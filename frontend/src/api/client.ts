@@ -18,6 +18,8 @@ export { buildApiUrl, buildGatewayUrl } from './url'
 
 // ==================== Axios Instance Configuration ====================
 
+export const API_BASE_URL = getAPIBaseURL()
+
 export const apiClient: AxiosInstance = axios.create({
   baseURL: getAPIBaseURL(),
   withCredentials: true,
@@ -36,6 +38,10 @@ const getUserTimezone = (): string => {
   } catch {
     return 'UTC'
   }
+}
+
+const getBackendErrorMessage = (apiData: Record<string, any>, fallback: string): string => {
+  return apiData.detail || apiData.error || apiData.message || fallback
 }
 
 apiClient.interceptors.request.use(
@@ -99,8 +105,9 @@ apiClient.interceptors.response.use(
         return Promise.reject({
           status: response.status,
           code: apiResponse.code,
-          message: apiResponse.message || 'Unknown error',
+          message: getBackendErrorMessage(resp, 'Unknown error'),
           reason: resp.reason,
+          error: resp.error,
           metadata: resp.metadata,
         })
       }
@@ -267,7 +274,7 @@ apiClient.interceptors.response.use(
         code: apiData.code,
         reason: apiData.reason,
         error: apiData.error,
-        message: apiData.message || apiData.detail || error.message,
+        message: getBackendErrorMessage(apiData, error.message),
         metadata: apiData.metadata,
         retry_after_seconds: parseRetryAfterSeconds(error.response.headers),
       })

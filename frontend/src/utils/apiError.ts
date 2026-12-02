@@ -5,19 +5,19 @@
  * This utility extracts the user-facing message from any error shape.
  */
 
-interface ApiErrorLike {
-  status?: number
-  code?: number | string
+interface ApiErrorPayload {
+  detail?: string
   message?: string
   error?: string
+  code?: number | string
   reason?: string
   metadata?: Record<string, unknown>
+}
+
+interface ApiErrorLike extends ApiErrorPayload {
+  status?: number
   response?: {
-    data?: {
-      detail?: string
-      message?: string
-      code?: number | string
-    }
+    data?: ApiErrorPayload
   }
 }
 
@@ -28,10 +28,40 @@ interface ApiErrorLike {
  * numeric HTTP `code`, because reason is granular enough to drive i18n lookup
  * while HTTP code is not.
  */
-export function extractApiErrorCode(err: unknown): string | undefined {
+function extractLegacyDebugReason(err: unknown): string | undefined {
+  if (typeof err !== 'string') return undefined
+  const match = err.match(/\breason="([^"]+)"/)
+  return match?.[1]
+}
+
+function isLegacyDebugErrorString(message: string): boolean {
+  return /^error:\s+code=\S+\s+reason="[^"]+".*\bmetadata=map\[\]/.test(message)
+}
+
+function fallbackUnlessLegacyDebugString(message: string, fallback: string): string {
+  return isLegacyDebugErrorString(message) ? fallback : message
+}
+
+function getApiErrorPayload(err: unknown): ApiErrorPayload | undefined {
   if (!err || typeof err !== 'object') return undefined
   const e = err as ApiErrorLike
-  const code = e.reason ?? e.code ?? e.response?.data?.code
+  return e.response?.data ?? e
+}
+
+/**
+ * Extract the error reason from an API error object or legacy debug string.
+ */
+function extractApiErrorReason(err: unknown): string | undefined {
+  const payload = getApiErrorPayload(err)
+  const reason = payload?.reason ?? extractLegacyDebugReason(err)
+  return reason != null ? String(reason) : undefined
+}
+
+export function extractApiErrorCode(err: unknown): string | undefined {
+  const reason = extractApiErrorReason(err)
+  if (reason) return reason
+  const payload = getApiErrorPayload(err)
+  const code = payload?.code
   return code != null ? String(code) : undefined
 }
 
@@ -40,9 +70,7 @@ export function extractApiErrorCode(err: unknown): string | undefined {
  * Backend errors carry `metadata` with template variables that fill i18n placeholders.
  */
 export function extractApiErrorMetadata(err: unknown): Record<string, unknown> | undefined {
-  if (!err || typeof err !== 'object') return undefined
-  const e = err as ApiErrorLike
-  return e.metadata
+  return getApiErrorPayload(err)?.metadata
 }
 
 type TranslateFn = (key: string, params?: Record<string, unknown>) => string
@@ -110,7 +138,37 @@ export function extractI18nErrorMessage(
     const te = (t as TranslateWithExistsFn).te
     if (te && te(key)) return translated
   }
-  return extractApiErrorMessage(err, fallback)
+  return fallbackUnlessLegacyDebugString(extractApiErrorMessage(err, fallback), fallback)
+}
+
+/**
+ * Extract a localized displayable error message from common API business errors.
+ * Explicit i18nMap mappings are preserved as highest priority for existing callers.
+ */
+export function extractLocalizedApiErrorMessage(
+  err: unknown,
+  fallback = 'Unknown error',
+  i18nMap?: Record<string, string>,
+): string {
+  if (!err) return fallback
+
+  if (i18nMap) {
+    const code = extractApiErrorCode(err)
+    if (code && i18nMap[code]) return i18nMap[code]
+  }
+
+  return fallbackUnlessLegacyDebugString(extractApiErrorMessage(err, fallback), fallback)
+}
+
+/** Extract a short usage-query error without exposing raw upstream responses. */
+export function extractUsageErrorMessage(err: unknown, fallback: string): string {
+  const message = extractApiErrorMessage(err, fallback)
+  // Usage endpoints may fail through an upstream proxy. Never render raw bodies,
+  // debug dumps or credentials, even in a tooltip.
+  if (typeof message !== 'string' || !message.trim() || message.length > 500 ||
+    /[<>]|[\r\n]|(?:bearer\s|sk-[\w-]+|(?:token|cookie|authorization|password|secret)\s*[:=])/i.test(message) ||
+    /^[\[{]/.test(message.trim()) || isLegacyDebugErrorString(message)) return fallback
+  return message
 }
 
 /**
@@ -133,15 +191,15 @@ export function extractApiErrorMessage(
     if (code && i18nMap[code]) return i18nMap[code]
   }
 
-  // Plain object from API client interceptor (most common case)
+  // Plain object from API client interceptor or legacy axios error shape
   if (typeof err === 'object' && err !== null) {
     const e = err as ApiErrorLike
-    // Interceptor shape: { message, error }
-    if (e.message) return e.message
+    const responseData = e.response?.data
+    if (responseData?.detail) return responseData.detail
+    if (responseData?.error) return responseData.error
+    if (responseData?.message) return responseData.message
     if (e.error) return e.error
-    // Legacy axios shape: { response.data.detail }
-    if (e.response?.data?.detail) return e.response.data.detail
-    if (e.response?.data?.message) return e.response.data.message
+    if (e.message) return e.message
   }
 
   // Standard Error

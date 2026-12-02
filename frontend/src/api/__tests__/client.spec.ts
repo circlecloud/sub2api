@@ -14,11 +14,11 @@ describe('API Client', () => {
     localStorage.clear()
     sessionStorage.clear()
     window.history.replaceState({}, '', '/')
-    // 每次测试重新导入以获取干净的模块状态
+    // 每次测试重新导入以获取干净的模块状态；全量并发跑时该导入链可能因冷启动超过默认 hookTimeout。
     vi.resetModules()
     const mod = await import('@/api/client')
     apiClient = mod.apiClient
-  })
+  }, 30000)
 
   afterEach(() => {
     vi.restoreAllMocks()
@@ -324,6 +324,67 @@ describe('API Client', () => {
       expect(localStorage.getItem('auth_token')).toBe('admin-token')
 
       window.removeEventListener('admin-compliance-required', listener)
+    })
+
+    it('code!=0 同时返回 message 和 error 时优先使用具体 error', async () => {
+      const adapter = vi.fn().mockResolvedValue({
+        status: 200,
+        data: { code: 1001, message: '参数错误', error: '字段 A 错误', data: null },
+        headers: {},
+        config: {},
+        statusText: 'OK',
+      })
+      apiClient.defaults.adapter = adapter
+
+      await expect(apiClient.get('/test')).rejects.toEqual(
+        expect.objectContaining({
+          code: 1001,
+          error: '字段 A 错误',
+          message: '字段 A 错误',
+        })
+      )
+    })
+
+    it('后端仅返回 error 字段时将其作为结构化错误 message', async () => {
+      const adapter = vi.fn().mockRejectedValue({
+        response: {
+          status: 502,
+          data: { error: 'upstream said no' },
+        },
+        config: { url: '/test' },
+        code: 'ERR_BAD_RESPONSE',
+        message: 'Request failed with status code 502',
+      })
+      apiClient.defaults.adapter = adapter
+
+      await expect(apiClient.get('/test')).rejects.toEqual(
+        expect.objectContaining({
+          status: 502,
+          error: 'upstream said no',
+          message: 'upstream said no',
+        })
+      )
+    })
+
+    it('HTTP 错误同时返回 message 和 error 时优先使用具体 error', async () => {
+      const adapter = vi.fn().mockRejectedValue({
+        response: {
+          status: 502,
+          data: { message: 'Bad Gateway', error: 'upstream said no' },
+        },
+        config: { url: '/test' },
+        code: 'ERR_BAD_RESPONSE',
+        message: 'Request failed with status code 502',
+      })
+      apiClient.defaults.adapter = adapter
+
+      await expect(apiClient.get('/test')).rejects.toEqual(
+        expect.objectContaining({
+          status: 502,
+          error: 'upstream said no',
+          message: 'upstream said no',
+        })
+      )
     })
   })
 
