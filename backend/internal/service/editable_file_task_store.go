@@ -561,6 +561,19 @@ func normalizeEditableFileArtifactRelativePath(rawPath string) (string, bool) {
 	}
 	rawPath = strings.TrimPrefix(rawPath, "/")
 	rawPath = strings.TrimPrefix(rawPath, "files/")
+	// Reject traversal before cleaning, including paths that would otherwise
+	// normalize into another task's registered bearer-link artifact.
+	if strings.ContainsAny(rawPath, "\\?#") || strings.IndexFunc(rawPath, func(r rune) bool { return r < 32 || r == 127 }) >= 0 {
+		return "", false
+	}
+	if decoded, err := url.PathUnescape(rawPath); err != nil || decoded != rawPath {
+		return "", false
+	}
+	for _, segment := range strings.Split(rawPath, "/") {
+		if segment == "" || segment == "." || segment == ".." {
+			return "", false
+		}
+	}
 	cleaned := path.Clean("/" + rawPath)
 	cleaned = strings.TrimPrefix(cleaned, "/")
 	if cleaned == "" || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
