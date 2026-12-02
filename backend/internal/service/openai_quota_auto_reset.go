@@ -606,6 +606,16 @@ func buildOpenAIAutoResetUsageUpdates(usage *OpenAIQuotaUsage, now time.Time) ma
 
 func (s *OpenAIQuotaAutoResetService) persistFreshUsage(ctx context.Context, accountID int64, usage *OpenAIQuotaUsage, now time.Time) error {
 	updates := buildOpenAIAutoResetUsageUpdates(usage, now)
+	if usage != nil {
+		if updates == nil {
+			updates = make(map[string]any)
+		}
+		updates[openaiQuotaCreditsKey] = openAICreditsSnapshot{Credits: usage.Credits, FetchedAt: usage.FetchedAt, ObservedAtUnixNano: usage.ObservedAtUnixNano}
+		updates[openAICodexCreditsScopeKey] = usage.creditsScope
+		if accepted, err := projectOpenAIWhamUsage(ctx, s.accountRepo, account, usage, updates); err != nil || !accepted {
+			return accepted, err
+		}
+	}
 	if len(updates) > 0 {
 		if err := s.accountRepo.UpdateExtra(ctx, accountID, updates); err != nil {
 			return err

@@ -83,6 +83,55 @@ func TestListSchedulableAccountLoadsUsesSingleProjectionQuery(t *testing.T) {
 	require.Contains(t, orderClause, `"priority" ASC`)
 }
 
+func TestGetWaitPlanAccountPreservesCodexRouteIdentity(t *testing.T) {
+	parentID := int64(90)
+	for _, tc := range []struct {
+		name      string
+		parent    *int64
+		dimension string
+		protocol  string
+		supported bool
+	}{
+		{name: "main OAuth", dimension: service.QuotaDimensionGlobal, protocol: service.UpstreamProtocolDefault, supported: true},
+		{name: "shadow", parent: &parentID, dimension: service.QuotaDimensionGlobal, protocol: service.UpstreamProtocolDefault},
+		{name: "Spark dimension", dimension: service.QuotaDimensionSpark, protocol: service.UpstreamProtocolDefault},
+		{name: "Excel protocol", dimension: service.QuotaDimensionGlobal, protocol: service.UpstreamProtocolExcel},
+		{name: "Spark shadow", parent: &parentID, dimension: service.QuotaDimensionSpark, protocol: service.UpstreamProtocolDefault},
+		{name: "Excel shadow", parent: &parentID, dimension: service.QuotaDimensionGlobal, protocol: service.UpstreamProtocolExcel},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var capturedSQL string
+			db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(captureEntQueryMatcher{actual: &capturedSQL}))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Close() })
+			client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+			t.Cleanup(func() { _ = client.Close() })
+			repo := newAccountRepositoryWithSQL(client, db, nil)
+			mock.ExpectQuery("wait plan route identity projection").
+				WithArgs(int64(91)).
+				WillReturnRows(sqlmock.NewRows([]string{
+					"id", "platform", "type", "parent_account_id", "quota_dimension", "upstream_protocol", "credentials", "extra", "status", "schedulable",
+				}).AddRow(int64(91), service.PlatformOpenAI, service.AccountTypeOAuth, tc.parent, tc.dimension, tc.protocol,
+					[]byte(`{"access_token":"token","chatgpt_account_id":"workspace"}`), []byte(`{"openai_allow_credits":false}`), service.StatusActive, true))
+
+			account, err := repo.GetWaitPlanAccount(context.Background(), 91)
+			require.NoError(t, err)
+			require.Equal(t, tc.parent, account.ParentAccountID)
+			require.Equal(t, tc.dimension, account.QuotaDimension)
+			require.Equal(t, tc.protocol, account.UpstreamProtocol)
+			require.Equal(t, "workspace", account.GetChatGPTAccountID())
+			require.Equal(t, tc.supported, service.SupportsOpenAICodexCredits(account))
+			require.NoError(t, mock.ExpectationsWereMet())
+
+			selectClause, _, found := strings.Cut(normalizeSQLWhitespace(capturedSQL), " FROM ")
+			require.True(t, found, "unexpected wait-plan SQL: %s", capturedSQL)
+			for _, column := range []string{"parent_account_id", "quota_dimension", "upstream_protocol"} {
+				require.Contains(t, selectClause, `"`+column+`"`, "route identity must be loaded by the production query")
+			}
+		})
+	}
+}
+
 func TestGetWaitPlanAccountUsesAuthoritativeLightweightProjection(t *testing.T) {
 	var capturedSQL string
 	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(captureEntQueryMatcher{actual: &capturedSQL}))

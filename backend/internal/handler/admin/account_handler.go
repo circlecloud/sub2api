@@ -3288,6 +3288,44 @@ func (h *AccountHandler) GetBatchUsage(c *gin.Context) {
 	})
 }
 
+// SetOpenAICredits updates only the local permission to use Codex credits.
+// PUT /api/v1/admin/accounts/:id/openai-credits
+func (h *AccountHandler) SetOpenAICredits(c *gin.Context) {
+	accountID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || accountID <= 0 {
+		response.BadRequest(c, "Invalid account ID")
+		return
+	}
+	var req struct {
+		AllowCredits *bool `json:"allow_credits" binding:"required"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, "Invalid request: "+err.Error())
+		return
+	}
+	ctx := c.Request.Context()
+	account, err := h.adminService.GetAccount(ctx, accountID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	updates := map[string]any{service.OpenAIAllowCreditsExtraKey: *req.AllowCredits}
+	if err := service.ValidateOpenAIAllowCreditsExtra(account, updates); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	if err := h.adminService.UpdateAccountExtra(ctx, accountID, updates); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	account, err = h.adminService.GetAccount(ctx, accountID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	h.writeAccountResponseWithRuntime(c, account)
+}
+
 // SetSchedulableRequest represents the request body for setting schedulable status
 type SetSchedulableRequest struct {
 	Schedulable bool `json:"schedulable"`

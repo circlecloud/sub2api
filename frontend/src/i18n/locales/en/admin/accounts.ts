@@ -501,6 +501,9 @@ export default {
         unschedulable: 'Unschedulable',
         rateLimitedUntil: 'Rate limited and removed from scheduling. Auto resumes at {time}',
         rateLimitedAutoResume: 'Auto resumes in {time}',
+        creditsBilling: 'Using credits',
+        creditsBillingHint: 'Subscription quota is exhausted. OpenAI credits are enabled for continued requests.',
+        textModels: 'Text models',
         modelRateLimitedUntil: '{model} rate limited until {time}',
         modelCreditOveragesUntil: '{model} using AI Credits until {time}',
         creditsExhausted: 'Credits Exhausted',
@@ -1597,6 +1600,15 @@ export default {
 	      failed: 'Reset request failed'
 	    }
 	  },
+      openaiCredits: {
+        title: 'Allow credit usage',
+        hint: 'Off by default. When enabled, valid credit availability can allow requests after subscription limits are exhausted. This is a local proxy policy, not an upstream billing setting: disabling cannot guarantee no upstream credit charges, and enabling does not clear existing rate limits.',
+        points: 'Credits',
+        unlimited: 'Unlimited',
+        available: 'Available',
+        enableHint: 'Status: Off. Credits will not be consumed after the plan quota is exhausted. Click to enable.',
+        disableHint: 'Status: On. Credits will be consumed after the plan quota is exhausted. Click to disable.'
+      },
       autoResetCredit: {
 	    title: 'Automatically use reset credits',
 	    hint: 'Uses the earliest-expiring available credit only when actual usage reaches a threshold. Off by default; the account remains paused if no credit is available or reset fails.',

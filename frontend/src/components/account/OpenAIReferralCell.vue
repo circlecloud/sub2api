@@ -34,6 +34,19 @@
         <p class="text-sm text-gray-600 dark:text-gray-300">
           {{ t('admin.accounts.openaiReferral.fromAccount') }} <strong>{{ account.name }}</strong>
         </p>
+        <div class="flex items-center justify-between rounded-lg bg-emerald-50 p-3 text-sm dark:bg-emerald-900/20">
+          <div>
+            <p class="font-medium text-emerald-800 dark:text-emerald-300">
+              {{ t('admin.accounts.openaiQuotaReset.pointsAvailable') }}{{ t('admin.accounts.openaiQuotaReset.points') }}
+            </p>
+            <p data-testid="codex-credits-value" class="mt-1 text-gray-600 dark:text-gray-300">
+              {{ t('admin.accounts.openaiQuotaReset.points') }} {{ creditsDisplay }}
+            </p>
+          </div>
+          <button type="button" data-testid="codex-credits" class="btn btn-secondary btn-sm" :disabled="quotaLoading || sending" :title="creditsButtonTitle" @click="refreshQuota">
+            {{ quotaLoading ? t('common.loading') : t('common.refresh') }}
+          </button>
+        </div>
         <div class="flex items-center justify-between rounded-lg bg-violet-50 p-3 text-sm dark:bg-violet-900/20">
           <div>
             <p class="font-medium text-violet-800 dark:text-violet-300">{{ programLabel }}</p>
@@ -110,7 +123,52 @@ const error = ref('')
 const warning = ref('')
 const sentEmail = ref('')
 let generation = 0
-const isShadow = computed(() => props.account.parent_account_id != null)
+let hasLiveEligibility = false
+
+function readCachedCredits(account: Account) {
+  const snapshot = readOpenAIOAuthResourceSnapshot(account, 'codex_credits_snapshot')
+  const credits = snapshot?.credits
+  if (!credits || typeof credits.has_credits !== 'boolean' || typeof credits.unlimited !== 'boolean') return null
+  if (credits.balance != null && typeof credits.balance !== 'string') return null
+  return { credits, fetched_at: snapshot.fetched_at }
+}
+creditsData.value = readCachedCredits(props.account)
+const creditsDisplay = computed(() => {
+  const credits = creditsData.value?.credits
+  if (!credits) return '—'
+  if (credits.unlimited) return t('admin.accounts.openaiQuotaReset.pointsUnlimited')
+  if (!credits.has_credits) return '0'
+  const balance = credits.balance?.trim()
+  if (balance && Number.isFinite(Number(balance)) && Number(balance) >= 0) return balance
+  return t('admin.accounts.openaiQuotaReset.pointsAvailable')
+})
+const creditsButtonTitle = computed(() => {
+  const fetchedAt = creditsData.value?.fetched_at
+  const refresh = t('admin.accounts.openaiQuotaReset.pointsTooltip')
+  if (!fetchedAt || !Number.isFinite(fetchedAt)) return refresh
+  return `${refresh}\n${t('admin.accounts.openaiQuotaReset.pointsUpdatedAt', { time: new Date(fetchedAt * 1000).toLocaleString() })}`
+})
+
+async function refreshQuota() {
+  if (quotaLoading.value || sending.value) return
+  const accountID = props.account.id
+  const request = ++quotaGeneration
+  const current = () => request === quotaGeneration && props.account.id === accountID
+  quotaLoading.value = true
+  try {
+    const result = await refreshOpenAIQuota(accountID)
+    if (!current()) return
+    hasLiveCredits = true
+    creditsData.value = result.credits ? { credits: result.credits, fetched_at: result.fetched_at } : null
+    if (result.credits_cache_persisted === false) warning.value = t('admin.accounts.openaiQuotaReset.pointsCachePersistFailed')
+  } catch (err) {
+    if (current()) warning.value = (err as { message?: string })?.message || t('common.error')
+  } finally {
+    if (current()) quotaLoading.value = false
+  }
+}
+const isExcelShadow = computed(() => props.account.parent_account_id != null && props.account.platform === 'openai' && props.account.type === 'oauth' && props.account.upstream_protocol === 'excel')
+const isShadow = computed(() => props.account.parent_account_id != null && !isExcelShadow.value)
 const formID = computed(() => `codex-referral-form-${props.account.id}`)
 const emailID = computed(() => `codex-referral-email-${props.account.id}`)
 const count = computed(() => {
@@ -210,6 +268,15 @@ async function sendInvite() {
     if (current === generation) sending.value = false
   }
 }
+
+watch(() => props.account.id, () => {
+  ++quotaGeneration
+  hasLiveCredits = false
+}, { flush: 'sync' })
+watch(() => readOpenAIOAuthResourceSnapshot(props.account, 'codex_credits_snapshot'), () => {
+  if (hasLiveCredits || quotaLoading.value) return
+  creditsData.value = readCachedCredits(props.account)
+})
 
 watch(() => readOpenAIOAuthResourceSnapshot(props.account, 'codex_referral_snapshot'), () => {
   if (hasLiveEligibility || loading.value || sending.value) return

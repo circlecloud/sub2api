@@ -40,6 +40,10 @@ type RateLimitService struct {
 	usageCacheMu          sync.RWMutex
 	usageCache            map[int64]*geminiUsageCacheEntry
 
+	// Actual Codex 429s share one forced WHAM observation per concurrent account.
+	openAICodexBalanceRefresh func(context.Context, *Account) (int, bool)
+	openAICodexBalanceFlight  singleflight.Group
+
 	// OpenAI Team 联动熔断的进程内去重：teamID → 去重窗口截止时间
 	openaiTeamLinkedMu     sync.Mutex
 	openaiTeamLinkedRecent map[string]time.Time
@@ -1338,6 +1342,11 @@ func (s *RateLimitService) handle429(ctx context.Context, account *Account, head
 	if account.IgnoresOpenAITransientSchedulingState() {
 		return
 	}
+	ctx = withOpenAICodex429BalanceState(ctx, nil)
+	var creditsBalance openAICodex429BalanceResult
+	if allowsOpenAICodexCredits(account) {
+		creditsBalance = s.refreshOpenAICodex429Balance(ctx, account)
+	}
 	// OpenAI OAuth stays on the same account for the gateway's bounded retry
 	// window. Persisting a rate-limit reset on the first 429 would make the next
 	// retry ineligible and silently turn same-account recovery into a switch.
@@ -1347,6 +1356,28 @@ func (s *RateLimitService) handle429(ctx context.Context, account *Account, head
 		}); ok && checker.ShouldRetryOpenAIOAuth429(account, headers, responseBody) {
 			return
 		}
+	}
+	if allowsOpenAICodexCredits(account) && !creditsBalance.exhausted() {
+		// Preserve the 429 and observations, but only use transient backoff when
+		// the freshly queried balance is positive, unknown, or unavailable.
+		persistOpenAI429PlanType(ctx, s.accountRepo, account, responseBody)
+		s.persistOpenAICodexSnapshot(ctx, account, headers)
+		if cooldown, enabled := s.get429FallbackCooldown(ctx, account); enabled {
+			resetAt := time.Now().Add(cooldown)
+			s.notifyAccountSchedulingBlocked(account, resetAt, "429_fallback")
+			// Atomically extend: another request may have installed a longer
+			// quota or administrator cooldown after this response was received.
+			if extender, ok := s.accountRepo.(interface {
+				SetRateLimitedIfLater(context.Context, int64, time.Time) error
+			}); ok {
+				if err := extender.SetRateLimitedIfLater(ctx, account.ID, resetAt); err != nil {
+					slog.Warn("codex_credits_transient_rate_limit_set_failed", "account_id", account.ID, "error", err)
+				}
+			} else {
+				slog.Warn("codex_credits_transient_rate_limit_extender_unavailable", "account_id", account.ID)
+			}
+		}
+		return
 	}
 	// Spark 影子：限流/熔断状态 100% 由 QueryUsage(/wham/usage body 的 codex_bengalfox)驱动。
 	// /responses 的 429 携带的 x-codex-*/usage_limit_reached 是 global codex 道(plan/spec §8),

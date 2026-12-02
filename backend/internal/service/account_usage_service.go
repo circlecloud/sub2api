@@ -262,18 +262,21 @@ type AICredit struct {
 
 // UsageInfo 账号使用量信息
 type UsageInfo struct {
-	Source             string         `json:"source,omitempty"`               // "passive" or "active"
-	UpdatedAt          *time.Time     `json:"updated_at,omitempty"`           // 更新时间
-	FiveHour           *UsageProgress `json:"five_hour"`                      // 5小时窗口
-	SevenDay           *UsageProgress `json:"seven_day,omitempty"`            // 7天窗口
-	SevenDaySonnet     *UsageProgress `json:"seven_day_sonnet,omitempty"`     // 7天Sonnet窗口
-	SevenDayFable      *UsageProgress `json:"seven_day_fable,omitempty"`      // 7天Fable窗口（响应头 7d_oi）
-	GeminiSharedDaily  *UsageProgress `json:"gemini_shared_daily,omitempty"`  // Gemini shared pool RPD (Google One / Code Assist)
-	GeminiProDaily     *UsageProgress `json:"gemini_pro_daily,omitempty"`     // Gemini Pro 日配额
-	GeminiFlashDaily   *UsageProgress `json:"gemini_flash_daily,omitempty"`   // Gemini Flash 日配额
-	GeminiSharedMinute *UsageProgress `json:"gemini_shared_minute,omitempty"` // Gemini shared pool RPM (Google One / Code Assist)
-	GeminiProMinute    *UsageProgress `json:"gemini_pro_minute,omitempty"`    // Gemini Pro RPM
-	GeminiFlashMinute  *UsageProgress `json:"gemini_flash_minute,omitempty"`  // Gemini Flash RPM
+	OpenAICreditsSnapshot *openAICreditsSnapshot `json:"openai_credits_snapshot,omitempty"`
+	FireFlyAdobe          *FireFlyAdobeUsage     `json:"firefly_adobe,omitempty"`
+	Source                string                 `json:"source,omitempty"`               // "passive" or "active"
+	UpdateMethod          string                 `json:"update_method,omitempty"`        // OpenAI OAuth 实际更新方式: "usage" or "response"
+	UpdatedAt             *time.Time             `json:"updated_at,omitempty"`           // 更新时间
+	FiveHour              *UsageProgress         `json:"five_hour"`                      // 5小时窗口
+	SevenDay              *UsageProgress         `json:"seven_day,omitempty"`            // 7天窗口
+	SevenDaySonnet        *UsageProgress         `json:"seven_day_sonnet,omitempty"`     // 7天Sonnet窗口
+	SevenDayFable         *UsageProgress         `json:"seven_day_fable,omitempty"`      // 7天Fable窗口（响应头 7d_oi）
+	GeminiSharedDaily     *UsageProgress         `json:"gemini_shared_daily,omitempty"`  // Gemini shared pool RPD (Google One / Code Assist)
+	GeminiProDaily        *UsageProgress         `json:"gemini_pro_daily,omitempty"`     // Gemini Pro 日配额
+	GeminiFlashDaily      *UsageProgress         `json:"gemini_flash_daily,omitempty"`   // Gemini Flash 日配额
+	GeminiSharedMinute    *UsageProgress         `json:"gemini_shared_minute,omitempty"` // Gemini shared pool RPM (Google One / Code Assist)
+	GeminiProMinute       *UsageProgress         `json:"gemini_pro_minute,omitempty"`    // Gemini Pro RPM
+	GeminiFlashMinute     *UsageProgress         `json:"gemini_flash_minute,omitempty"`  // Gemini Flash RPM
 
 	// Antigravity 多模型配额
 	AntigravityQuota map[string]*AntigravityModelQuota `json:"antigravity_quota,omitempty"`
@@ -1079,11 +1082,26 @@ func (s *AccountUsageService) getOpenAIUsage(ctx context.Context, account *Accou
 		}
 	}()
 
+	applySnapshot := func(updates map[string]any) {
 		localUpdates := make(map[string]any, len(updates)+1)
 		for key, value := range updates {
 			localUpdates[key] = value
 		}
 		mergeAccountExtra(account, localUpdates)
+		if s.accountRepo != nil {
+			if current, err := s.accountRepo.GetByID(ctx, account.ID); err == nil && current != nil {
+				account.RateLimitedAt = cloneTimePtr(current.RateLimitedAt)
+				account.RateLimitResetAt = cloneTimePtr(current.RateLimitResetAt)
+				account.OverloadUntil = cloneTimePtr(current.OverloadUntil)
+				account.UpdatedAt = current.UpdatedAt
+			}
+		}
+		applyExtraToUsage(usage, account.Extra, now)
+		if hasOpenAIQuotaObservation(updates) {
+			usage.Source = "active"
+		}
+	}
+
 	refreshShadowSnapshot := func() bool {
 		if !account.IsSparkShadow() || s.openAIQuotaService == nil {
 			return false
@@ -1214,6 +1232,10 @@ func shouldRefreshOpenAICodexSnapshot(account *Account, usage *UsageInfo, now ti
 		return true
 	}
 	if account.IsRateLimited() {
+		return true
+	}
+	// Re-observe unknown or depleted balances when the plan is exhausted.
+	if codexRateLimitResetAtFromExtra(account.Extra, now) != nil && !hasOpenAICodexCreditsBalance(account) {
 		return true
 	}
 	return isOpenAICodexSnapshotStale(account, now)
@@ -1695,7 +1717,17 @@ func (s *AccountUsageService) persistOpenAICodexProbeSnapshotContext(ctx context
 	}()
 }
 
-func extractOpenAICodexProbeUpdates(resp *http.Response) (map[string]any, error) {
+func extractOpenAICodexProbeSnapshotForAccount(resp *http.Response, account *Account) (map[string]any, *time.Time, error) {
+	updates, resetAt, err := extractOpenAICodexProbeSnapshot(resp)
+	// Successful observations do not project plan cooldowns for credit-enabled
+	// accounts. Actual 429s are classified after their forced balance refresh.
+	if err == nil && resp != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 && allowsOpenAICodexCredits(account) {
+		resetAt = nil
+	}
+	return updates, resetAt, err
+}
+
+func extractOpenAICodexProbeSnapshot(resp *http.Response) (map[string]any, *time.Time, error) {
 	if resp == nil {
 		return nil, nil, nil
 	}
@@ -1773,11 +1805,15 @@ func applyExtraToUsage(usage *UsageInfo, extra map[string]any, now time.Time) {
 			usage.UpdatedAt = &observedAt
 		}
 	}
-	if progress := buildCodexUsageProgressFromExtra(extra, "5h", now); progress != nil {
-		usage.FiveHour = progress
-	}
-	if progress := buildCodexUsageProgressFromExtra(extra, "7d", now); progress != nil {
-		usage.SevenDay = progress
+	// Preserve the WHAM observation time, including observations without credits.
+	// Usage refresh time is not evidence of a new credits observation.
+	usage.OpenAICreditsSnapshot = nil
+	if raw, ok := extra[openaiQuotaCreditsKey]; ok {
+		encoded, err := json.Marshal(raw)
+		var snapshot openAICreditsSnapshot
+		if err == nil && json.Unmarshal(encoded, &snapshot) == nil && snapshot.FetchedAt > 0 {
+			usage.OpenAICreditsSnapshot = &snapshot
+		}
 	}
 }
 

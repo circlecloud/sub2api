@@ -2766,6 +2766,14 @@ func (s *AccountTestService) reconcileOpenAI429State(ctx context.Context, accoun
 		return
 	}
 
+	if allowsOpenAICodexCredits(account) {
+		if s.openaiGatewayService != nil {
+			s.openaiGatewayService.handleOpenAIAccountUpstreamError(ctx, account, http.StatusTooManyRequests, headers, body)
+		} else if s.rateLimitService != nil {
+			s.rateLimitService.HandleUpstreamError(ctx, account, http.StatusTooManyRequests, headers, body)
+		}
+		return
+	}
 	persistOpenAI429PlanType(ctx, s.accountRepo, account, body)
 
 	var resetAt *time.Time

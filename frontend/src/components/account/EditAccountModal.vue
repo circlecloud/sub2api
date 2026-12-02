@@ -2914,6 +2914,14 @@
         </div>
       </div>
 
+      <div v-if="supportsOpenAICredits(account)" class="space-y-2 border-t border-gray-200 pt-4 dark:border-dark-600">
+        <label class="flex items-center gap-2">
+          <input v-model="openaiAllowCredits" type="checkbox" role="switch" :aria-checked="openaiAllowCredits" data-testid="edit-openai-allow-credits" />
+          <span class="input-label mb-0">{{ t('admin.accounts.openaiCredits.title') }}</span>
+        </label>
+        <p class="input-hint">{{ t('admin.accounts.openaiCredits.hint') }}</p>
+      </div>
+
       <div
         v-if="account?.platform === 'openai' && account?.type === 'oauth' && !isSparkShadow"
         class="space-y-4 border-t border-gray-200 pt-4 dark:border-dark-600"
@@ -3603,6 +3611,7 @@ import {
   isValidWildcardPattern,
   commonErrorCodes,
 } from '@/composables/useModelWhitelist'
+import { isOpenAIWebAccount, isOpenAIBackendOnlyWebAccount, isOpenAIWebAccountType, supportsOpenAICredits } from '@/utils/openaiWebAccount'
 import {
   OPENAI_WS_MODE_CTX_POOL,
   OPENAI_WS_MODE_OFF,
@@ -4224,6 +4233,7 @@ const autoPause5hThreshold = ref<number | null>(null)
 const autoPause7dThreshold = ref<number | null>(null)
 const autoPause5hDisabled = ref(false)
 const autoPause7dDisabled = ref(false)
+const openaiAllowCredits = ref(false)
 const autoResetCreditEnabled = ref(false)
 const autoResetCredit5hThreshold = ref(100)
 const autoResetCredit7dThreshold = ref(100)
@@ -4979,6 +4989,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
 	autoPause7dThreshold.value = typeof extra?.auto_pause_7d_threshold === 'number' ? extra.auto_pause_7d_threshold * 100 : null
 	autoPause5hDisabled.value = extra?.auto_pause_5h_disabled === true
 	autoPause7dDisabled.value = extra?.auto_pause_7d_disabled === true
+	openaiAllowCredits.value = extra?.openai_allow_credits === true
 	autoResetCreditEnabled.value = extra?.auto_reset_credit_enabled === true
 	autoResetCredit5hThreshold.value =
 		typeof extra?.auto_reset_credit_5h_threshold === 'number' ? extra.auto_reset_credit_5h_threshold * 100 : 100
@@ -6685,7 +6696,10 @@ const handleSubmit = async () => {
 		} else {
 			delete newExtra.auto_pause_7d_disabled
 		}
-		if (props.account.type === 'oauth' && !isSparkShadow.value) {
+		if (supportsOpenAICredits(props.account)) {
+			newExtra.openai_allow_credits = openaiAllowCredits.value
+		}
+		if (props.account.type === 'oauth' && !isShadow.value) {
 			newExtra.auto_reset_credit_enabled = autoResetCreditEnabled.value
 			newExtra.auto_reset_credit_5h_threshold = autoResetCredit5hThreshold.value / 100
 			newExtra.auto_reset_credit_7d_threshold = autoResetCredit7dThreshold.value / 100

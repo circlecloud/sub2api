@@ -1176,6 +1176,14 @@ export interface OpenAIQuotaRefreshResult extends OpenAIQuotaUsage {
   credits_cache_persisted?: boolean
 }
 
+/** Atomically update only the local Codex credit-usage permission. */
+export async function setOpenAIAllowCredits(id: number, allowCredits: boolean): Promise<Account> {
+  const { data } = await apiClient.put<Account>(`/admin/accounts/${id}/openai-credits`, {
+    allow_credits: allowCredits
+  })
+  return data
+}
+
 /**
  * Query the upstream quota AND persist the reset-credit snapshot on the account
  * so the card can be rehydrated without an upstream round-trip. It is a POST
@@ -1441,6 +1449,7 @@ export const accountsAPI = {
   revertProxyFallback,
   refreshOpenAIQuota,
   resetOpenAIQuota,
+  setOpenAIAllowCredits,
   createSparkShadow,
   createExcelShadow,
   getUpstreamBillingProbeSettings,

@@ -3171,6 +3171,25 @@ describe('EditAccountModal OpenAI 自动使用重置卡', () => {
     checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
   })
 
+  it.each([undefined, false, true, 'true'])('loads strict credit permission %s and saves its inverse', async initial => {
+    const account = buildOpenAIOAuthParentAccount()
+    account.extra = { openai_allow_credits: initial, retained: 'value' }
+    updateAccountMock.mockResolvedValue(account)
+    const wrapper = mountModal(account)
+    const toggle = wrapper.get('[data-testid="edit-openai-allow-credits"]')
+    expect((toggle.element as HTMLInputElement).checked).toBe(initial === true)
+    await toggle.setValue(initial !== true)
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).toMatchObject({ openai_allow_credits: initial !== true, retained: 'value' })
+    wrapper.unmount()
+  })
+
+  it.each([{ type: 'web' }, { upstream_protocol: 'excel' }, { quota_dimension: 'spark' }, { parent_account_id: 3 }])('hides credit permission for unsupported identity %j', identity => {
+    const wrapper = mountModal({ ...buildOpenAIOAuthParentAccount(), ...identity } as ReturnType<typeof buildOpenAIOAuthParentAccount>)
+    expect(wrapper.find('[data-testid="edit-openai-allow-credits"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('仅对 OpenAI OAuth 母账号显示，默认关闭且阈值为 100/100', () => {
     const parent = mountModal(buildOpenAIOAuthParentAccount())
     expect(parent.find('[data-testid="auto-reset-credit-settings"]').exists()).toBe(true)

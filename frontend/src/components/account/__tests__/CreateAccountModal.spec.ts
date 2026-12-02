@@ -263,6 +263,35 @@ async function openCodexImportStep(toggleClicks = 0) {
 }
 
 describe('CreateAccountModal OpenAI long-context billing', () => {
+  it.each(['session', 'pat'])('persists credit permission through %s import and resets it on reopen', async method => {
+    const wrapper = mountModal()
+    await selectButtonByText(wrapper, 'OpenAI')
+    const toggle = wrapper.get('[data-testid="create-openai-allow-credits"]')
+    expect((toggle.element as HTMLInputElement).checked).toBe(false)
+    await toggle.setValue(true)
+    await wrapper.get('form#create-account-form input[type="text"]').setValue('Codex credits')
+    await wrapper.get('form#create-account-form').trigger('submit.prevent')
+    await wrapper.get(`[data-testid="import-codex-${method}"]`).trigger('click')
+    await flushPromises()
+    const mock = method === 'session' ? importCodexSessionMock : createOpenAICodexPATMock
+    expect(mock.mock.calls[0]?.[0]?.extra?.openai_allow_credits).toBe(true)
+    await wrapper.setProps({ show: false })
+    await wrapper.setProps({ show: true })
+    await selectButtonByText(wrapper, 'OpenAI')
+    expect((wrapper.get('[data-testid="create-openai-allow-credits"]').element as HTMLInputElement).checked).toBe(false)
+    await selectButtonByText(wrapper, 'API Key')
+    expect(wrapper.find('[data-testid="create-openai-allow-credits"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('saves disabled credit permission by default for Codex import', async () => {
+    const wrapper = await openCodexImportStep()
+    await wrapper.get('[data-testid="import-codex-session"]').trigger('click')
+    await flushPromises()
+    expect(importCodexSessionMock.mock.calls[0]?.[0]?.extra?.openai_allow_credits).toBe(false)
+    wrapper.unmount()
+  })
+
   beforeEach(() => {
     authIsSimpleMode.value = true
     createAccountMock.mockReset().mockResolvedValue({ id: 42, platform: 'openai', type: 'apikey' })

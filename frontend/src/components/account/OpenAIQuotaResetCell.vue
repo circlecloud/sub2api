@@ -63,15 +63,23 @@
       </button>
 
       <button
+        v-if="supportsOpenAICredits(account) && creditsLabel !== null"
         type="button"
-        data-testid="codex-credits"
-        class="inline-flex max-w-full items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 transition-colors hover:bg-emerald-50 disabled:cursor-not-allowed disabled:opacity-50 dark:text-emerald-400 dark:hover:bg-emerald-900/30"
-        :disabled="loading || resetting"
-        :title="creditsButtonTitle"
-        @click="handleQuery()"
+        data-testid="openai-credits-toggle"
+        class="inline-flex cursor-pointer items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 transition-colors enabled:hover:bg-emerald-50 enabled:active:bg-emerald-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 disabled:cursor-not-allowed disabled:opacity-50 dark:text-emerald-300 dark:enabled:hover:bg-emerald-900/30 dark:enabled:active:bg-emerald-900/50"
+        :disabled="savingCredits || loading || resetting"
+        :aria-pressed="allowCredits"
+        :aria-busy="savingCredits"
+        :title="t(allowCredits ? 'admin.accounts.openaiCredits.disableHint' : 'admin.accounts.openaiCredits.enableHint')"
+        @click="toggleCredits"
       >
-        {{ t('admin.accounts.openaiQuotaReset.points') }}
-        <span class="truncate tabular-nums">{{ creditsDisplay }}</span>
+        <Icon
+          :name="allowCredits ? 'check' : 'ban'"
+          :class="{ 'text-red-600 dark:text-red-400': !allowCredits }"
+          size="xs"
+          aria-hidden="true"
+        />
+        {{ t('admin.accounts.openaiCredits.points') }} {{ creditsLabel }}
       </button>
       <OpenAIReferralCell :account="account" />
     </div>
@@ -183,10 +191,12 @@
 <script setup lang="ts">
 import { ref, computed, watch, onBeforeUnmount } from 'vue'
 import { useI18n } from 'vue-i18n'
-import type { Account } from '@/types'
+import type { Account, OpenAICreditsSnapshot } from '@/types'
+import { isOpenAIWebAccount, readOpenAIOAuthResourceSnapshot, supportsOpenAICredits } from '@/utils/openaiWebAccount'
 import {
   refreshOpenAIQuota,
   resetOpenAIQuota,
+  setOpenAIAllowCredits,
   type OpenAIQuotaUsage,
   type OpenAIQuotaResetResult
 } from '@/api/admin/accounts'
@@ -195,6 +205,7 @@ import OpenAIReferralCell from '@/components/account/OpenAIReferralCell.vue'
 
 const props = defineProps<{
   account: Account
+  usageCreditsSnapshot?: OpenAICreditsSnapshot | null
 }>()
 
 const emit = defineEmits<{
@@ -219,38 +230,6 @@ const resetMessage = ref<string | null>(null)
 const resetWarning = ref<string | null>(null)
 const showResetConfirm = ref(false)
 const showResetCreditDetails = ref(false)
-const creditsCacheWarning = ref(false)
-
-const readCachedCredits = (account: Account) => {
-  const snapshot = account.extra?.codex_credits_snapshot
-  const credits = snapshot?.credits
-  if (!credits || typeof credits.has_credits !== 'boolean' || typeof credits.unlimited !== 'boolean') return null
-  if (credits.balance != null && typeof credits.balance !== 'string') return null
-  return { credits, fetched_at: snapshot.fetched_at }
-}
-const creditsData = ref(readCachedCredits(props.account))
-const creditsDisplay = computed(() => {
-  const credits = creditsData.value?.credits
-  if (!credits) return '—'
-  if (credits.unlimited) return t('admin.accounts.openaiQuotaReset.pointsUnlimited')
-  if (!credits.has_credits) return '0'
-  const balance = credits.balance?.trim()
-  // Keep the upstream decimal string intact, including fractional points.
-  if (balance && Number.isFinite(Number(balance)) && Number(balance) >= 0) return balance
-  return t('admin.accounts.openaiQuotaReset.pointsAvailable')
-})
-const creditsButtonTitle = computed(() => {
-  const fetchedAt = creditsData.value?.fetched_at
-  const refresh = t('admin.accounts.openaiQuotaReset.pointsTooltip')
-  if (!fetchedAt || !Number.isFinite(fetchedAt)) return refresh
-  return `${refresh}\n${t('admin.accounts.openaiQuotaReset.pointsUpdatedAt', {
-    time: new Date(fetchedAt * 1000).toLocaleString()
-  })}`
-})
-
-const updateCredits = (usage: OpenAIQuotaUsage | null) => {
-  creditsData.value = usage?.credits ? { credits: usage.credits, fetched_at: usage.fetched_at } : null
-}
 
 type AutoResetCreditState = NonNullable<NonNullable<Account['extra']>['codex_auto_reset_credit_state']>
 const validAutoResetStatuses = new Set(['checking', 'available', 'resetting', 'success', 'no_credit', 'failed'])
@@ -333,8 +312,79 @@ const readCachedResetCredits = (account: Account): OpenAIQuotaUsage | null => {
 cachedData.value = readCachedResetCredits(props.account)
 data.value = cachedData.value
 
-// 影子账号的额度查询会 resolve 到母账号,但影子本身不支持重置(后端返回 409);
-// 重置必须在母账号上进行。前端据此禁用影子的重置入口(外审 F6)。
+const savingCredits = ref(false)
+const allowCredits = ref(props.account.extra?.openai_allow_credits === true)
+let creditsGeneration = 0
+onBeforeUnmount(() => { ++creditsGeneration })
+watch(() => props.account.extra?.openai_allow_credits, value => {
+  allowCredits.value = value === true
+})
+
+// Keep credits independent from reset-credit details: a WHAM observation does
+// not refresh the separate reset-credit endpoint. Retain the newest observation
+// even when an older request or account-list response arrives later.
+const creditsObservationOrder = (snapshot: OpenAICreditsSnapshot): bigint => {
+  const nanos = snapshot.observed_at_unix_nano
+  if (typeof nanos === 'string' && /^[1-9]\d{0,19}$/.test(nanos)) return BigInt(nanos)
+  // Legacy snapshots retain their original seconds precision.
+  return BigInt(Math.trunc(snapshot.fetched_at)) * 1_000_000_000n
+}
+const latestCredits = ref<OpenAICreditsSnapshot | null>(null)
+let previousAccountUsageSnapshot: OpenAICreditsSnapshot | null | undefined
+watch(
+  () => [props.account.id, readOpenAIOAuthResourceSnapshot(props.account, 'codex_credits_snapshot'), props.usageCreditsSnapshot, data.value] as const,
+  ([id, cached, usage, live], previous) => {
+    if (previous && id !== previous[0]) {
+      latestCredits.value = null
+      previousAccountUsageSnapshot = previous[2]
+    }
+    if (props.account.platform !== 'openai' || props.account.type !== 'oauth') return
+    const currentUsage = usage === previousAccountUsageSnapshot ? null : usage
+    for (const snapshot of [cached, currentUsage, hasLiveResult ? live : null]) {
+      if (!snapshot || !Number.isFinite(snapshot.fetched_at) || snapshot.fetched_at <= 0) continue
+      if (!latestCredits.value || creditsObservationOrder(snapshot) > creditsObservationOrder(latestCredits.value)) {
+        latestCredits.value = { fetched_at: snapshot.fetched_at, observed_at_unix_nano: snapshot.observed_at_unix_nano, credits: snapshot.credits ?? null }
+      }
+    }
+  },
+  { immediate: true }
+)
+
+const creditsLabel = computed(() => {
+  const credits = props.account.platform === 'openai' && props.account.type === 'oauth' && latestCredits.value
+    ? latestCredits.value.credits
+    : data.value?.credits ?? readOpenAIOAuthResourceSnapshot(props.account, 'codex_credits_snapshot')?.credits
+  if (!credits) return null
+  if (credits.unlimited === true) return t('admin.accounts.openaiCredits.unlimited')
+  const raw = credits.balance
+  if (raw != null && String(raw).trim() !== '') {
+    if (typeof raw !== 'string' && typeof raw !== 'number') return null
+    if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(String(raw).trim())) return null
+    const balance = Number(raw)
+    return Number.isFinite(balance) && balance > 0 ? String(Math.trunc(balance)) : null
+  }
+  return credits.has_credits === true ? t('admin.accounts.openaiCredits.available') : null
+})
+
+const toggleCredits = async () => {
+  if (savingCredits.value || loading.value || resetting.value || !supportsOpenAICredits(props.account)) return
+  const accountID = props.account.id
+  const request = ++creditsGeneration
+  const current = () => request === creditsGeneration && props.account.id === accountID
+  savingCredits.value = true
+  error.value = null
+  try {
+    const account = await setOpenAIAllowCredits(accountID, !allowCredits.value)
+    if (!current()) return
+    allowCredits.value = account.extra?.openai_allow_credits === true
+    emit('account-updated', account)
+  } catch (e) {
+    if (current()) error.value = extractErrorMessage(e)
+  } finally {
+    if (current()) savingCredits.value = false
+  }
+}
+
 const isShadow = computed(() => props.account.parent_account_id != null)
 const isExcelShadow = computed(() => isShadow.value && props.account.upstream_protocol === 'excel')
 const isRestrictedShadow = computed(() => isShadow.value && !isExcelShadow.value)
@@ -531,6 +581,11 @@ const confirmReset = async () => {
 watch(
   () => props.account.id,
   () => {
+    ++generation
+    ++creditsGeneration
+    savingCredits.value = false
+    allowCredits.value = props.account.extra?.openai_allow_credits === true
+    hasLiveResult = false
     // Account row may be reused across paginated lists; reset local state.
     cachedData.value = readCachedResetCredits(props.account)
     data.value = cachedData.value

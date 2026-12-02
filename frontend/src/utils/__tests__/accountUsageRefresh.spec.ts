@@ -40,6 +40,54 @@ describe('buildAccountUsageRefreshKey', () => {
   })
 })
 
+describe('OpenAI Web identity', () => {
+  it('accepts only the canonical Web account type', () => {
+    expect(isOpenAIWebAccount({ platform: 'openai', type: 'web' })).toBe(true)
+    expect(isOpenAIWebAccountType('web')).toBe(true)
+    expect(isOpenAIWebAccountType('openai-login')).toBe(false)
+    expect(isOpenAIWebAccount({ platform: 'openai', type: 'openai-login' } as unknown as Account)).toBe(false)
+  })
+
+  it('uses normalized auth_mode rather than client identity to classify backend-only Web', () => {
+    const account = { platform: 'openai', type: 'web', credentials: { client_id: 'any-client' } } as const
+    expect(isOpenAIBackendOnlyWebAccount(account)).toBe(true)
+    for (const clientId of [OPENAI_WEB_EXCEL_CLIENT_ID, OPENAI_WEB_PLATFORM_CLIENT_ID]) {
+      expect(isOpenAIBackendOnlyWebAccount({ ...account, credentials: { client_id: clientId } })).toBe(true)
+    }
+    expect(isOpenAIBackendOnlyWebAccount({ ...account, credentials: { auth_mode: ' AgentIdentity ' } })).toBe(false)
+    expect(isOpenAIBackendOnlyWebAccount({ ...account, credentials: { auth_mode: 'AGENTIDENTITY' } })).toBe(false)
+    expect(isOpenAIBackendOnlyWebAccount({ ...account, credentials: { auth_mode: 'agent_identity' } })).toBe(true)
+    expect(isOpenAIBackendOnlyWebAccount({ ...account, type: 'oauth' })).toBe(false)
+  })
+})
+
+describe('canonical OpenAI resources', () => {
+  it.each(['web', 'oauth', 'excel'] as const)('%s reads only canonical snapshots and preserves zero and null', type => {
+    const account = { id: 98000, platform: 'openai', type: type === 'excel' ? 'oauth' : type,
+      ...(type === 'excel' ? { parent_account_id: 97999, upstream_protocol: 'excel' } : {}), extra: {
+        openai_oauth_codex_reset_credit_snapshot: { available_count: 9 },
+        openai_oauth_codex_credits_snapshot: { credits: { balance: '999' } },
+        openai_oauth_codex_referral_snapshot: { available_invites: 9 },
+      } } as Account
+    for (const key of ['codex_reset_credit_snapshot', 'codex_credits_snapshot', 'codex_referral_snapshot'] as const) {
+      expect(readOpenAIOAuthResourceSnapshot(account, key)).toBeUndefined()
+    }
+    const original = JSON.stringify(account)
+    const before = buildOpenAIUsageRefreshKey(account)
+    expect(buildOpenAIUsageRefreshKey({ ...account, extra: { ...account.extra, openai_oauth_codex_5h_used_percent: 88 } })).toBe(before)
+    const canonical = { ...account, extra: { ...account.extra, codex_reset_credit_snapshot: { available_count: 0 }, codex_credits_snapshot: { credits: null, fetched_at: 1 }, codex_referral_snapshot: null } }
+    expect(readOpenAIOAuthResourceSnapshot(canonical, 'codex_reset_credit_snapshot')?.available_count).toBe(0)
+    expect(readOpenAIOAuthResourceSnapshot(canonical, 'codex_credits_snapshot')?.credits).toBeNull()
+    expect(readOpenAIOAuthResourceSnapshot(canonical, 'codex_referral_snapshot')).toBeNull()
+    expect(buildOpenAIUsageRefreshKey(canonical)).toBe(before)
+    const completed = buildOpenAIUsageRefreshKey({ ...account, extra: { codex_usage_complete_at: '2026-09-01T00:00:00Z' } })
+    if (account.type === 'oauth') expect(completed).not.toBe(before)
+    else expect(completed).toBe('')
+    expect(JSON.stringify(account)).toBe(original)
+  })
+
+})
+
 describe('buildOpenAIUsageRefreshKey', () => {
   it('会在 codex 快照变化时生成不同 key', () => {
     const base = {

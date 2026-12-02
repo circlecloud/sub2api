@@ -193,15 +193,17 @@ func (s *AntigravityGatewayService) attemptCreditsOveragesRetry(
 		return &creditsOveragesRetryResult{handled: true}
 	}
 
+	creditsStart := time.Now()
 	creditsResp, err := p.httpUpstream.Do(creditsReq, p.proxyURL, p.account.ID, p.account.Concurrency)
+	firstByteTracker := trackResponseFirstByte(creditsResp, creditsStart)
 	if err == nil && creditsResp != nil && creditsResp.StatusCode < 400 {
 		s.clearCreditsExhausted(p.ctx, p.account)
 		logger.LegacyPrintf("service.antigravity_gateway", "%s status=%d credit_overages_success model=%s account=%d",
 			p.prefix, creditsResp.StatusCode, modelKey, p.account.ID)
-		return &creditsOveragesRetryResult{handled: true, resp: creditsResp}
+		return &creditsOveragesRetryResult{handled: true, resp: creditsResp, firstByteTracker: firstByteTracker}
 	}
 
-	s.handleCreditsRetryFailure(p.ctx, p.prefix, modelKey, p.account, creditsResp, err)
+	s.handleCreditsRetryFailure(p.ctx, p.prefix, modelKey, p.account, creditsResp, err, p.errorBodyForLog)
 	return &creditsOveragesRetryResult{handled: true}
 }
 
@@ -212,6 +214,7 @@ func (s *AntigravityGatewayService) handleCreditsRetryFailure(
 	account *Account,
 	creditsResp *http.Response,
 	reqErr error,
+	errorBodyForLog ...func([]byte, int) string,
 ) {
 	var creditsRespBody []byte
 	creditsStatusCode := 0
@@ -223,14 +226,18 @@ func (s *AntigravityGatewayService) handleCreditsRetryFailure(
 		}
 	}
 
+	bodySummary := truncateForLog(creditsRespBody, 200)
+	if len(errorBodyForLog) > 0 && errorBodyForLog[0] != nil {
+		bodySummary = errorBodyForLog[0](creditsRespBody, 200)
+	}
 	if shouldMarkCreditsExhausted(creditsResp, creditsRespBody, reqErr) && account != nil {
 		s.setCreditsExhausted(ctx, account)
 		logger.LegacyPrintf("service.antigravity_gateway", "%s credit_overages_failed model=%s account=%d marked_exhausted=true status=%d body=%s",
-			prefix, modelKey, account.ID, creditsStatusCode, truncateForLog(creditsRespBody, 200))
+			prefix, modelKey, account.ID, creditsStatusCode, bodySummary)
 		return
 	}
 	if account != nil {
 		logger.LegacyPrintf("service.antigravity_gateway", "%s credit_overages_failed model=%s account=%d marked_exhausted=false status=%d err=%v body=%s",
-			prefix, modelKey, account.ID, creditsStatusCode, reqErr, truncateForLog(creditsRespBody, 200))
+			prefix, modelKey, account.ID, creditsStatusCode, reqErr, bodySummary)
 	}
 }

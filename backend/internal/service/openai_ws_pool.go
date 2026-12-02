@@ -2434,8 +2434,9 @@ func normalizeOpenAIWSBetaFeatures(headers http.Header) string {
 
 func normalizeOpenAIWSHandshakeCompatibility(account *Account, headers http.Header) openAIWSHandshakeCompatibilityKey {
 	key := openAIWSHandshakeCompatibilityKey{
-		betaFeatures:     normalizeOpenAIWSBetaFeatures(headers),
-		reportedIdentity: account.headerOverrideReportedIdentity(headers),
+		betaFeatures:       normalizeOpenAIWSBetaFeatures(headers),
+		reportedIdentity:   account.headerOverrideReportedIdentity(headers),
+		quotaIdentityScope: openAICodexCreditsScope(codexQuotaAccountForRequest(account, headers)),
 	}
 	mode := activeCodexFingerprintMode(account)
 	if mode == codexFingerprintOff {

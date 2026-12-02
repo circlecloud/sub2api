@@ -3531,6 +3531,14 @@
         </label>
       </div>
 
+      <div v-if="form.platform === 'openai' && accountCategory === 'oauth-based' && form.type === 'oauth'" class="space-y-2 border-t border-gray-200 pt-4 dark:border-dark-600">
+        <label class="flex items-center gap-2">
+          <input v-model="openaiAllowCredits" type="checkbox" role="switch" :aria-checked="openaiAllowCredits" data-testid="create-openai-allow-credits" />
+          <span class="input-label mb-0">{{ t('admin.accounts.openaiCredits.title') }}</span>
+        </label>
+        <p class="input-hint">{{ t('admin.accounts.openaiCredits.hint') }}</p>
+      </div>
+
       <!-- OpenAI Codex namespace 工具摊平（兼容开关，仅 OAuth） -->
       <div
         v-if="form.platform === 'openai' && form.type === 'oauth'"
@@ -5311,6 +5319,7 @@ const interceptWarmupRequests = ref(false)
 const autoPauseOnExpired = ref(true)
 const openaiPassthroughEnabled = ref(false)
 const openaiPassthroughModelFilterEnabled = ref(false)
+const openaiAllowCredits = ref(false)
 // OpenAI Codex namespace 工具摊平兼容开关（仅 OAuth），缺省关闭即原样保留
 const openaiFlattenNamespacesEnabled = ref(false)
 const openAIImagesEditsTextAsImage = ref(false)
@@ -5932,6 +5941,7 @@ watch(
     if (newPlatform !== 'openai') {
       openaiPassthroughEnabled.value = false
       openaiPassthroughModelFilterEnabled.value = false
+      openaiAllowCredits.value = false
       openaiFlattenNamespacesEnabled.value = false
       openaiOAuthImagesBackendEnabled.value = false
       openAIEndpointCapabilities.value = [...defaultOpenAIEndpointCapabilities]
@@ -6553,6 +6563,7 @@ const resetForm = () => {
   autoPauseOnExpired.value = true
   openaiPassthroughEnabled.value = false
   openaiPassthroughModelFilterEnabled.value = false
+  openaiAllowCredits.value = false
   openaiFlattenNamespacesEnabled.value = false
   openaiOAuthImagesBackendEnabled.value = false
   openAIImagesEditsTextAsImage.value = false
@@ -6640,6 +6651,12 @@ const buildOpenAIExtra = (base?: Record<string, unknown>): Record<string, unknow
   }
 
   const extra: Record<string, unknown> = { ...(base || {}) }
+  delete extra.openai_oauth_images_backend_enabled
+  if (accountCategory.value === 'oauth-based' && form.type === 'oauth') {
+    extra.openai_allow_credits = openaiAllowCredits.value
+  } else {
+    delete extra.openai_allow_credits
+  }
   if (accountCategory.value === 'oauth-based') {
     extra.openai_oauth_responses_websockets_v2_mode = openaiOAuthResponsesWebSocketV2Mode.value
     extra.openai_oauth_responses_websockets_v2_enabled = isOpenAIWSModeEnabled(openaiOAuthResponsesWebSocketV2Mode.value)

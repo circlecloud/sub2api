@@ -107,6 +107,114 @@ function makeExcelWebAccount(overrides: Partial<Account> = {}): Account {
 describe('AccountStatusIndicator', () => {
   const future = '2099-01-01T00:00:00Z'
   const modelLimit = { rate_limited_at: '2026-01-01T00:00:00Z', rate_limit_reset_at: future }
+  const codexCreditsExtra = {
+    openai_allow_credits: true,
+    codex_5h_used_percent: 100,
+    codex_5h_reset_at: future,
+    codex_credits_snapshot: {
+      credits: { has_credits: true, unlimited: false, balance: '10' },
+      fetched_at: 1,
+    },
+  }
+
+  it.each([
+    { locale: 'zh', hasCredits: true, unlimited: false, used5h: 100, used7d: 50, status: '限流中', billing: '点数扣费中', resume: '1h 0m 自动恢复', hint: '订阅额度已耗尽，已允许使用 OpenAI 点数继续请求' },
+    { locale: 'en', hasCredits: false, unlimited: true, used5h: 50, used7d: 100, status: 'Rate Limited', billing: 'Using credits', resume: 'Auto resumes in 2h 0m', hint: 'Subscription quota is exhausted. OpenAI credits are enabled for continued requests.' },
+  ] as const)('$locale 主 Codex 免费额度耗尽后保留限流主状态并显示蓝色点数扣费标识', async ({ locale, hasCredits, unlimited, used5h, used7d, status, billing, resume, hint }) => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-10-22T00:00:00Z'))
+    await loadLocaleMessages(locale)
+    i18n.global.locale.value = locale
+    testOptions.useRealI18n = true
+    testOptions.useRealCountdown = true
+    const wrapper = mount(AccountStatusIndicator, {
+      props: { account: makeAccount({
+        platform: 'openai',
+        extra: {
+          ...codexCreditsExtra,
+          codex_5h_used_percent: used5h,
+          codex_5h_reset_at: '2026-10-22T01:00:00Z',
+          codex_7d_used_percent: used7d,
+          codex_7d_reset_at: '2026-10-22T02:00:00Z',
+          codex_credits_snapshot: {
+            credits: { has_credits: hasCredits, unlimited, balance: null },
+            fetched_at: 1,
+          },
+        },
+      }) },
+      global: { plugins: [i18n] },
+    })
+    const badge = wrapper.get('.badge-warning')
+    expect(badge.text()).toBe(status)
+    expect(Array.from(badge.element.parentElement!.children).map(node => node.textContent?.trim())).toEqual([status, resume])
+    const button = wrapper.get('button.bg-sky-100')
+    expect(button.text()).toBe(billing)
+    expect(button.getComponent(Icon).props()).toMatchObject({ name: 'creditCard', size: 'xs', strokeWidth: 2 })
+    expect(button.classes()).toContain('text-sky-700')
+    expect(button.classes()).toContain('dark:bg-sky-900/30')
+    expect(button.classes()).toContain('dark:text-sky-400')
+    expect(wrapper.text()).not.toContain('429')
+    expect(wrapper.find('.bg-amber-100').exists()).toBe(false)
+    await button.trigger('click')
+    expect(tooltipFor(button).textContent?.trim()).toBe(hint)
+  })
+
+  it('Codex 两个免费窗口都耗尽时沿用最晚恢复时间', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-10-22T00:00:00Z'))
+    await loadLocaleMessages('zh')
+    i18n.global.locale.value = 'zh'
+    testOptions.useRealI18n = true
+    testOptions.useRealCountdown = true
+    const wrapper = mount(AccountStatusIndicator, {
+      props: { account: makeAccount({ platform: 'openai', extra: {
+        ...codexCreditsExtra,
+        codex_5h_reset_at: '2026-10-22T01:00:00Z',
+        codex_7d_used_percent: 100,
+        codex_7d_reset_at: '2026-10-22T02:00:00Z',
+      } }) },
+      global: { plugins: [i18n] },
+    })
+    expect(wrapper.get('.badge-warning').element.nextElementSibling?.textContent).toBe('2h 0m 自动恢复')
+    expect(wrapper.get('button.bg-sky-100').text()).toBe('点数扣费中')
+  })
+
+  it.each([
+    { openai_allow_credits: false },
+    { codex_5h_used_percent: 99 },
+  ])('Codex 点数开关关闭或免费额度未耗尽时保留正常状态：%j', (extra) => {
+    const wrapper = mount(AccountStatusIndicator, {
+      props: { account: makeAccount({ platform: 'openai', extra: { ...codexCreditsExtra, ...extra } }) },
+    })
+    expect(wrapper.get('.badge-success').text()).toBe('admin.accounts.status.active')
+    expect(wrapper.find('button[aria-haspopup="dialog"]').exists()).toBe(false)
+  })
+
+  it('Codex 有真实账号级 429 时保留原有黄色警告标识', () => {
+    const wrapper = mount(AccountStatusIndicator, {
+      props: { account: makeAccount({ platform: 'openai', rate_limit_reset_at: future, extra: codexCreditsExtra }) },
+    })
+    expect(wrapper.get('.badge-warning').text()).toBe('admin.accounts.status.rateLimited')
+    const button = wrapper.get('button.bg-amber-100')
+    expect(button.text()).toBe('429')
+    expect(button.getComponent(Icon).props('name')).toBe('exclamationTriangle')
+    expect(tooltipFor(button).textContent).toContain('admin.accounts.status.rateLimitedUntil')
+    expect(wrapper.find('.bg-sky-100').exists()).toBe(false)
+  })
+
+  it('Codex 点数标识随 props 中的点数开关更新', async () => {
+    const account = makeAccount({ platform: 'openai', extra: codexCreditsExtra })
+    const wrapper = mount(AccountStatusIndicator, { props: { account } })
+    expect(wrapper.get('button.bg-sky-100').text()).toBe('admin.accounts.status.creditsBilling')
+    await wrapper.setProps({ account: { ...account, extra: { ...codexCreditsExtra, openai_allow_credits: false } } })
+    expect(wrapper.get('.badge-success').text()).toBe('admin.accounts.status.active')
+    expect(wrapper.find('.bg-sky-100').exists()).toBe(false)
+    await wrapper.setProps({ account })
+    expect(wrapper.get('button.bg-sky-100').text()).toBe('admin.accounts.status.creditsBilling')
+  })
+
+  it('健康 Web 母账号保持正常状态', () => {
+    const type = 'web'
     const wrapper = mount(AccountStatusIndicator, {
       props: { account: makeAccount({ platform: 'openai', type }) },
     })
@@ -526,6 +634,8 @@ describe('AccountStatusIndicator', () => {
   it('普通账号沿用本行状态', () => {
     const wrapper = mount(AccountStatusIndicator, { props: { account: makeAccount({}) } })
     expect(wrapper.find('[data-testid="parent-credential-status"]').exists()).toBe(false)
+  })
+
   it('Claude 5 系列模型限流时显示 Opus 和 Sonnet 的短别名', () => {
     const wrapper = mount(AccountStatusIndicator, {
       props: {
