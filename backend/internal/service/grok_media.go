@@ -766,6 +766,7 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 		if countOpenAIResponseImageOutputsFromJSONBytes(respBody) <= 0 {
 			setOpsUpstreamError(c, http.StatusBadGateway, "xAI upstream returned no image output", truncateString(string(respBody), 512))
 			return nil, &UpstreamFailoverError{
+				Origin:          GatewayFailureOriginUpstream,
 				StatusCode:      http.StatusBadGateway,
 				ResponseBody:    respBody,
 				ResponseHeaders: resp.Header.Clone(),
@@ -1366,6 +1367,7 @@ func (s *OpenAIGatewayService) handleGrokMediaErrorResponse(
 	if kind == "failover" {
 		retryable, retryDelay, retryDeadline, retryMax := grokSameAccountRetryMetadata(account, resp.StatusCode, body)
 		return nil, &UpstreamFailoverError{
+			Origin:                   GatewayFailureOriginUpstream,
 			StatusCode:               resp.StatusCode,
 			ResponseBody:             body,
 			ResponseHeaders:          resp.Header.Clone(),

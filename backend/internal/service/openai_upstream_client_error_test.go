@@ -103,6 +103,8 @@ func TestFailoverOpenAIUpstreamHTTPError_ModelNotFoundIsNextAccountEligible(t *t
 	require.Equal(t, http.StatusBadRequest, failoverErr.StatusCode)
 	require.Equal(t, body, failoverErr.ResponseBody)
 	require.True(t, failoverErr.ShouldRetryNextAccount())
+	require.Equal(t, GatewayFailureOriginUpstream, failoverErr.Origin)
+	require.True(t, failoverErr.ShouldRetryNextBillingGroup())
 	require.False(t, IsResponseCommitted(c), "failover must remain eligible before writing downstream")
 }
 

@@ -124,6 +124,8 @@ export interface PaymentOrder {
 // ==================== Plans & Channels ====================
 
 export interface SubscriptionPlan {
+  usable_group_ids?: number[]
+  usable_groups?: import('./index').SubscriptionUsableGroup[]
   id: number
   group_id: number
   group_platform?: string

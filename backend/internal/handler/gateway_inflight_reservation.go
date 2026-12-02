@@ -128,7 +128,14 @@ func reserveInflightBalanceAttempt(
 	if billing == nil || estimator == nil || apiKey == nil || apiKey.User == nil || !billing.InflightReservationEnabled() {
 		return ctx, inflightNoop, nil
 	}
-	if apiKey.Group != nil && apiKey.Group.IsSubscriptionType() && subscription != nil {
+	if apiKey.BillingSubscriptionCandidates == nil && apiKey.Group != nil && apiKey.Group.IsSubscriptionType() && subscription != nil {
+		return ctx, inflightNoop, nil
+	}
+	hasSubscription, err := billing.HasAvailableBillingSubscription(ctx, apiKey, subscription)
+	if err != nil {
+		return ctx, inflightNoop, err
+	}
+	if hasSubscription {
 		return ctx, inflightNoop, nil
 	}
 	estimate, priced := estimator.EstimateInflightReservation(ctx, apiKey, req)
@@ -138,7 +145,7 @@ func reserveInflightBalanceAttempt(
 	if estimate <= 0 {
 		return ctx, inflightNoop, nil
 	}
-	res, err := billing.ReserveInflight(ctx, apiKey.User, apiKey.Group, subscription, estimate)
+	res, err := billing.ReserveInflight(ctx, apiKey.User, apiKey.Group, nil, estimate)
 	if err != nil {
 		return ctx, inflightNoop, err
 	}

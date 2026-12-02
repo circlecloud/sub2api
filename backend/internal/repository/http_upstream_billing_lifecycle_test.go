@@ -40,7 +40,11 @@ func (r *lifecycleBillingRepo) Apply(ctx context.Context, cmd *service.UsageBill
 		return nil, err
 	}
 	r.commands = append(r.commands, cmd)
-	return &service.UsageBillingApplyResult{Applied: true}, nil
+	return &service.UsageBillingApplyResult{
+		Applied:     true,
+		BillingType: service.BillingTypeBalance,
+		ActualCost:  cmd.ActualCost,
+	}, nil
 }
 
 type lifecycleDisconnectedWriter struct {
@@ -138,6 +142,10 @@ func TestHTTPUpstreamForwardDrainsUsageAfterClientDisconnect(t *testing.T) {
 	require.Len(t, usageRepo.logs, 1)
 	require.Equal(t, 17, usageRepo.logs[0].InputTokens)
 	require.Equal(t, 8, usageRepo.logs[0].OutputTokens)
+	require.True(t, billingRepo.commands[0].SelectFundingSource)
+	require.Greater(t, billingRepo.commands[0].ActualCost, 0.0)
+	require.Equal(t, billingRepo.commands[0].ActualCost, usageRepo.logs[0].ActualCost)
+	require.Equal(t, service.BillingTypeBalance, usageRepo.logs[0].BillingType)
 	require.Greater(t, usageRepo.logs[0].ActualCost, 0.0)
 	s, ok := upstream.(*httpUpstreamService)
 	require.True(t, ok)

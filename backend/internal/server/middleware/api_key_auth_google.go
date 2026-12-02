@@ -159,6 +159,7 @@ func APIKeyAuthWithSubscriptionGoogle(apiKeyService *service.APIKeyService, subs
 				selectedCopy.User = &selectedUser
 				selectedCopy.Group = selection.Group
 				selectedCopy.GroupID = &selection.Group.ID
+				selectedCopy.BillingSubscriptionCandidates = selection.SubscriptionCandidates
 				service.SetAPIKeyUserGroupRPMOverride(&selectedCopy, selection.Group.ID)
 				apiKey = &selectedCopy
 				c.Set(string(ContextKeyBillingGroupCandidates), candidates)

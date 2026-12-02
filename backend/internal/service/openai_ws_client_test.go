@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	coderws "github.com/coder/websocket"
 	"net/http"
@@ -12,6 +13,23 @@ import (
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestOpenAIWSClientLocalProxyErrorPreservesOrigin(t *testing.T) {
+	conn, _, _, err := (&coderOpenAIWSClientDialer{}).Dial(context.Background(), "wss://example.com/responses", nil, "://invalid")
+	require.Nil(t, conn)
+	var originErr *GatewayFailureOriginError
+	require.ErrorAs(t, err, &originErr)
+	require.Equal(t, GatewayFailureOriginLocal, originErr.Origin)
+	var handshakeErr *openAIWSHandshakeError
+	require.False(t, errors.As(err, &handshakeErr), "local client setup failure is not an HTTP handshake failure")
+	require.Equal(t, originErr.Err.Error(), err.Error())
+	require.ErrorIs(t, err, originErr.Err)
+
+	failoverErr := (*OpenAIGatewayService)(nil).newOpenAITransportFailoverError(context.Background(), nil, err, "")
+	require.Equal(t, GatewayFailureOriginLocal, failoverErr.Origin)
+	require.True(t, failoverErr.ShouldRetryNextAccount())
+	require.False(t, failoverErr.ShouldRetryNextBillingGroup())
+}
 
 func TestOpenAIWSApplicationReadCandidatePrecedesCompleteMessage(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/stretchr/testify/require"
@@ -419,6 +420,36 @@ func TestAPIKeyService_Create_DefaultDoesNotEnableRoute(t *testing.T) {
 	require.Empty(t, routeRepo.enabled)
 }
 
+func TestAPIKeyService_Create_RejectsSubscriptionScopeWithoutSelf(t *testing.T) {
+	for _, multi := range []bool{false, true} {
+		t.Run(map[bool]string{false: "single group", true: "multiple groups"}[multi], func(t *testing.T) {
+			gid := int64(2)
+			repo := &apiKeyRepoStubForGroupRoute{}
+			groupRepo := &groupRepoStubForGroupRoute{groups: map[int64]*Group{
+				1: {ID: 1, Status: StatusActive, SubscriptionType: "standard"},
+				2: {
+					ID: 2, Status: StatusActive, SubscriptionType: "subscription",
+					Extra: domain.GroupExtra{Subscription: &domain.GroupSubscriptionExtra{UsableGroupIDs: []int64{1}}},
+				},
+			}}
+			routeRepo := &groupRouteRepoStub{}
+			svc := testAPIKeyGroupRouteService(repo, groupRepo, routeRepo)
+			req := CreateAPIKeyRequest{Name: "scoped", GroupID: &gid, MultiGroupRoutingEnabled: multi}
+			if multi {
+				req.BillingGroupIDs = []int64{1, 2}
+			}
+
+			key, err := svc.Create(context.Background(), 7, req)
+
+			require.ErrorIs(t, err, ErrGroupNotAllowed)
+			require.Nil(t, key)
+			require.Nil(t, repo.created)
+			require.Zero(t, repo.txCalls)
+			require.Empty(t, routeRepo.enabled)
+		})
+	}
+}
+
 func TestAPIKeyService_Create_MultiGroupRoutingEnablesRoute(t *testing.T) {
 	repo := &apiKeyRepoStubForGroupRoute{}
 	groupRepo := &groupRepoStubForGroupRoute{groups: map[int64]*Group{
@@ -619,6 +650,48 @@ func TestAPIKeyService_Update_MultiGroupRoutingAllowsMixedBillingTypes(t *testin
 	require.True(t, routeRepo.enableSawTx)
 	require.NotNil(t, key.GroupRoute)
 	require.Equal(t, []int64{1, 2}, key.GroupRoute.GroupIDs)
+}
+
+func TestAPIKeyService_Update_RejectsSubscriptionScopeWithoutSelf(t *testing.T) {
+	for _, mode := range []string{"single group", "enable multiple groups", "update multiple groups"} {
+		t.Run(mode, func(t *testing.T) {
+			originalGroupID := int64(1)
+			repo := &apiKeyRepoStubForGroupRoute{key: &APIKey{ID: 101, UserID: 7, Key: "sk-test", GroupID: &originalGroupID}}
+			groupRepo := &groupRepoStubForGroupRoute{groups: map[int64]*Group{
+				1: {ID: 1, Status: StatusActive, SubscriptionType: "standard"},
+				2: {
+					ID: 2, Status: StatusActive, SubscriptionType: "subscription",
+					Extra: domain.GroupExtra{Subscription: &domain.GroupSubscriptionExtra{UsableGroupIDs: []int64{1}}},
+				},
+			}}
+			routeRepo := &groupRouteRepoStub{routes: map[int64]*APIKeyGroupRoute{}}
+			svc := testAPIKeyGroupRouteService(repo, groupRepo, routeRepo)
+			var req UpdateAPIKeyRequest
+			if mode == "single group" {
+				groupID := int64(2)
+				req.GroupID = &groupID
+			} else {
+				groupIDs := []int64{1, 2}
+				req.BillingGroupIDs = &groupIDs
+				if mode == "enable multiple groups" {
+					enabled := true
+					req.MultiGroupRoutingEnabled = &enabled
+				} else {
+					routeRepo.routes[101] = &APIKeyGroupRoute{APIKeyID: 101, GroupIDs: []int64{1}}
+				}
+			}
+
+			key, err := svc.Update(context.Background(), 101, 7, req)
+
+			require.ErrorIs(t, err, ErrGroupNotAllowed)
+			require.Nil(t, key)
+			require.Nil(t, repo.updated)
+			require.Equal(t, originalGroupID, *repo.key.GroupID)
+			require.Zero(t, repo.txCalls)
+			require.Empty(t, routeRepo.enabled)
+			require.Empty(t, routeRepo.disabledIDs)
+		})
+	}
 }
 
 func TestAPIKeyService_Update_EnableReturnsNormalizedPersistedGroupState(t *testing.T) {

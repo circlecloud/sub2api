@@ -43,7 +43,23 @@ const i18n = createI18n({
       },
     },
   },
-});
+})
+
+const mountPlanCard = (overrides: Partial<SubscriptionPlan> = {}) => {
+  const defaultPlan: SubscriptionPlan = {
+    id: 1,
+    group_id: 2,
+    group_platform: 'openai',
+    name: '基础套餐',
+    description: '适合日常使用',
+    price: 10,
+    validity_days: 30,
+    validity_unit: 'day',
+    features: [],
+    for_sale: true,
+    reset_enabled: false,
+    sort_order: 1,
+  }
 
   return mount(SubscriptionPlanCard, {
     props: {
@@ -53,43 +69,185 @@ const i18n = createI18n({
       },
     },
     global: { plugins: [i18n, createPinia()] },
-  });
+  })
+}
 
-describe("SubscriptionPlanCard", () => {
-  it("does not show Antigravity model scopes for OpenAI plans", () => {
-    const text = mountPlanCard("openai").text();
+describe('SubscriptionPlanCard', () => {
+  it('shows the original group only for empty shared scope', () => {
+    const wrapper = mountPlanCard({ group_name: 'Source A', usable_group_ids: [], usable_groups: [] })
+    expect(wrapper.get('[data-testid="plan-usable-groups"]').text()).toContain('Source A')
+  })
 
-    expect(text).not.toContain("Claude");
-    expect(text).not.toContain("Gemini");
-    expect(text).not.toContain("Imagen");
-  });
+  it('renders configured targets and preserves unavailable nonempty scope', () => {
+    const wrapper = mountPlanCard({
+      group_name: 'Source A',
+      usable_group_ids: [20, 21],
+      usable_groups: [{ id: 20, name: 'Target B', platform: 'openai', status: 'active' }],
+    })
+    const scope = wrapper.get('[data-testid="plan-usable-groups"]')
+    expect(scope.text()).toContain('Target B')
+    expect(scope.text()).toContain('Unavailable')
+    expect(scope.text()).toContain('All usable groups share this subscription’s quota')
+    expect(scope.text()).not.toContain('Source A')
+  })
 
-  it("shows model scopes for Antigravity plans", () => {
-    const text = mountPlanCard("antigravity").text();
+  it('uses the actual single target platform for the header and displays real prices and discount', () => {
+    const wrapper = mountPlanCard({
+      group_platform: 'composite',
+      price: 59,
+      original_price: 70,
+      validity_days: 7,
+      usable_group_ids: [20, 21],
+      usable_groups: [
+        { id: 20, name: 'Codex Official', platform: 'openai', status: 'active', rate_multiplier: 0.25 },
+        { id: 21, name: 'Codex Azure', platform: 'openai', status: 'active', rate_multiplier: 2.5 },
+      ],
+    })
+    expect(wrapper.get('[data-testid="plan-platform"]').text()).toBe('OpenAI')
+    expect(wrapper.get('h3').classes()).toEqual(expect.arrayContaining(['text-gray-900', 'dark:text-white']))
+    expect(wrapper.get('[data-testid="plan-price"] .text-2xl').classes()).toContain('text-emerald-600')
+    const price = wrapper.get('[data-testid="plan-price"]')
+    expect(price.text()).toContain('$59')
+    expect(price.text()).toContain('/ 7days')
+    expect(price.text()).toContain('$70')
+    expect(price.text()).toContain('-16%')
+    expect(wrapper.get('[data-testid="plan-usable-groups"]').text()).toContain('Codex Official · ×0.25')
+    expect(wrapper.get('[data-testid="plan-usable-groups"]').text()).toContain('Codex Azure · ×2.5')
+  })
 
-    expect(text).toContain("Claude");
-    expect(text).toContain("Gemini");
-    expect(text).toContain("Imagen");
-  });
+  it('uses the multi-model header for multiple actual platforms and wraps full group labels', () => {
+    const longName = 'Long configured target name '.repeat(8).trim()
+    const wrapper = mountPlanCard({
+      group_platform: 'openai',
+      usable_group_ids: [20, 21],
+      usable_groups: [
+        { id: 20, name: longName, platform: 'anthropic', status: 'active', rate_multiplier: 1.4 },
+        { id: 21, name: 'Gemini', platform: 'gemini', status: 'active', rate_multiplier: 0.3 },
+      ],
+    })
+    expect(wrapper.get('[data-testid="plan-platform"]').text()).toBe('Multi-model')
+    expect(wrapper.get('h3').classes()).toEqual(expect.arrayContaining(['text-gray-900', 'dark:text-white']))
+    expect(wrapper.get('[data-testid="plan-price"] .text-2xl').classes()).toContain('text-cyan-700')
+    const scope = wrapper.get('[data-testid="plan-usable-groups"]')
+    expect(scope.classes()).toEqual(expect.arrayContaining(['rounded-lg', 'bg-gray-50', 'dark:bg-dark-700/50']))
+    expect(scope.get('div').classes()).toEqual(expect.arrayContaining(['flex', 'flex-wrap', 'gap-1']))
+    expect(scope.text()).toContain(`${longName} · ×1.4`)
+    expect(scope.text()).toContain('All usable groups share this subscription’s quota')
+    const badges = wrapper.findAllComponents(GroupBadge)
+    expect(badges.every(badge => badge.props('truncate') === false && badge.classes().includes('max-w-full'))).toBe(true)
+    expect(badges[0].classes()).toContain('bg-amber-50')
+    expect(badges[1].classes()).toContain('bg-sky-50')
+  })
 
-  // #4607：管理端保存的单位是复数（months/weeks），此前用户侧只匹配单数
-  // 'month'，「1 个月」的套餐卡片被显示成「1天」。按上方测试消息渲染出的
-  // 单位文案断言各分支。
-  it("renders plural admin-form validity units instead of mislabeled days (#4607)", () => {
-    expect(mountPlanCard("openai", { validity_days: 1, validity_unit: "months" }).text()).toContain("/ month");
-    expect(mountPlanCard("openai", { validity_days: 3, validity_unit: "months" }).text()).toContain("/ 3months");
-    expect(mountPlanCard("openai", { validity_days: 2, validity_unit: "weeks" }).text()).toContain("/ 2weeks");
-    expect(mountPlanCard("openai", { validity_days: 30, validity_unit: "day" }).text()).toContain("/ 30days");
-  });
+  it('preserves zero rates, formats decimal rates and omits unknown or unavailable target rates', () => {
+    const wrapper = mountPlanCard({
+      usable_group_ids: [20, 21, 22, 23],
+      usable_groups: [
+        { id: 20, name: 'Zero', platform: 'openai', status: 'active', rate_multiplier: 0 },
+        { id: 21, name: 'Decimal', platform: 'openai', status: 'active', rate_multiplier: 0.30000000000000004 },
+        { id: 22, name: 'Unknown', platform: 'openai', status: 'active' },
+        { id: 23, name: 'Unavailable', platform: 'gemini', status: 'unavailable', rate_multiplier: 9 },
+      ],
+    })
+    expect(wrapper.findAllComponents(GroupBadge).map(badge => badge.props('name'))).toEqual([
+      'Zero · ×0', 'Decimal · ×0.3', 'Unknown', 'Unavailable · Unavailable',
+    ])
+    expect(wrapper.get('[data-testid="plan-platform"]').text()).toBe('OpenAI')
+    expect(mountPlanCard({ group_name: 'Original', rate_multiplier: 0.6 }).get('[data-testid="plan-usable-groups"]').text()).toContain('Original · ×0.6')
+    expect(mountPlanCard({ group_name: 'Original', rate_multiplier: 0 }).get('[data-testid="plan-usable-groups"]').text()).toContain('Original · ×0')
+    expect(mountPlanCard({ group_name: 'Original' }).findComponent(GroupBadge).props('name')).toBe('Original')
+  })
 
-  it("uses the configured currency symbol while preserving USD for legacy plans", () => {
-    const cnyPlan = mountPlanCard("openai", { currency: "CNY", original_price: 20 }).text();
+  it('keeps quota layout, reset and model scopes, features, and purchase behavior independent of the new header', async () => {
+    const wrapper = mountPlanCard({
+      group_platform: 'antigravity',
+      rate_multiplier: 1.25,
+      daily_limit_usd: 0,
+      weekly_limit_usd: 20,
+      monthly_limit_usd: 60,
+      reset_enabled: true,
+      supported_model_scopes: ['claude', 'gemini_text'],
+      features: ['Configured feature one', 'Configured feature two'],
+    })
+    const quotaPanel = wrapper.get('div.grid.grid-cols-2')
+    expect(quotaPanel.classes()).toEqual(['mb-3', 'grid', 'grid-cols-2', 'gap-x-3', 'gap-y-1', 'rounded-lg', 'bg-gray-50', 'px-3', 'py-2', 'text-xs', 'dark:bg-dark-700/50'])
+    expect(quotaPanel.text()).toContain('Daily$0')
+    expect(quotaPanel.text()).toContain('Weekly$20')
+    expect(quotaPanel.text()).toContain('Monthly$60')
+    expect(quotaPanel.text()).toContain('Usable for quota reset')
+    expect(quotaPanel.text()).toContain('Claude')
+    expect(quotaPanel.text()).toContain('Gemini')
+    expect(quotaPanel.text()).not.toContain('Unlimited')
+    const quotaBefore = quotaPanel.html()
+    const featuresBefore = wrapper.get('div.mb-3.space-y-1').html()
+    const purchaseBefore = wrapper.get('button').html()
+    await wrapper.setProps({ plan: { ...wrapper.props('plan'), usable_group_ids: [20, 21], usable_groups: [
+      { id: 20, name: 'Claude', platform: 'anthropic', status: 'active', rate_multiplier: 0.25 },
+      { id: 21, name: 'OpenAI', platform: 'openai', status: 'active', rate_multiplier: 0.5 },
+    ] } })
+    expect(wrapper.get('[data-testid="plan-platform"]').text()).toBe('Multi-model')
+    expect(wrapper.get('div.grid.grid-cols-2').html()).toBe(quotaBefore)
+    expect(wrapper.get('div.mb-3.space-y-1').html()).toBe(featuresBefore)
+    expect(wrapper.get('button').html()).toBe(purchaseBefore)
+    await wrapper.get('button').trigger('click')
+    expect(wrapper.emitted('select')?.[0]).toEqual([wrapper.props('plan')])
+    await wrapper.setProps({ activeSubscriptions: [{ group_id: 2, status: 'active' } as any] })
+    expect(wrapper.get('button').text()).toBe('Renew')
+    await wrapper.setProps({ plan: { ...wrapper.props('plan'), daily_limit_usd: null, weekly_limit_usd: null, monthly_limit_usd: null, reset_enabled: false, supported_model_scopes: [] } })
+    expect(quotaPanel.text()).toContain('Unlimited')
+    expect(quotaPanel.text()).not.toContain('Daily')
+    expect(quotaPanel.text()).not.toContain('Usable for quota reset')
+    expect(quotaPanel.text()).not.toContain('Models')
+  })
 
-    expect(cnyPlan).toContain("¥10CNY");
-    expect(cnyPlan).toContain("¥20CNY");
-    expect(mountPlanCard("openai", { currency: "USD" }).text()).toContain("$10USD");
-    expect(mountPlanCard("openai", { currency: "" }).text()).toContain("$10");
-  });
+  it('hides model scopes for OpenAI plans even when supported_model_scopes are provided', () => {
+    const wrapper = mountPlanCard({
+      group_platform: 'openai',
+      supported_model_scopes: ['claude', 'gemini_text', 'gemini_image'],
+    })
+
+    expect(wrapper.text()).not.toContain('Models')
+    expect(wrapper.text()).not.toContain('Claude')
+    expect(wrapper.text()).not.toContain('Gemini')
+    expect(wrapper.text()).not.toContain('Imagen')
+  })
+
+  it('shows model scopes for Antigravity plans', () => {
+    const wrapper = mountPlanCard({
+      group_platform: 'antigravity',
+      supported_model_scopes: ['claude', 'gemini_text', 'gemini_image'],
+    })
+
+    expect(wrapper.text()).toContain('Models')
+    expect(wrapper.text()).toContain('Claude')
+    expect(wrapper.text()).toContain('Gemini')
+    expect(wrapper.text()).toContain('Imagen')
+  })
+
+  // #4607：有效期展示必须与后端按 month/week/day 计费的语义一致；
+  // year 与未知单位在后端按天处理，因此不能显示成 perYear。
+  // 使用真实 i18n 消息断言展示文案，兼顾单复数和未知单位分支。
+  it('renders singular, plural, and fallback validity units with shared helper semantics', () => {
+    expect(mountPlanCard({ validity_days: 1, validity_unit: 'month' }).text()).toContain('/ month')
+    expect(mountPlanCard({ validity_days: 1, validity_unit: 'months' }).text()).toContain('/ month')
+    expect(mountPlanCard({ validity_days: 3, validity_unit: 'month' }).text()).toContain('/ 3months')
+    expect(mountPlanCard({ validity_days: 3, validity_unit: 'months' }).text()).toContain('/ 3months')
+    expect(mountPlanCard({ validity_days: 1, validity_unit: 'week' }).text()).toContain('/ 1weeks')
+    expect(mountPlanCard({ validity_days: 2, validity_unit: 'weeks' }).text()).toContain('/ 2weeks')
+    expect(mountPlanCard({ validity_days: 30, validity_unit: 'day' }).text()).toContain('/ 30days')
+    expect(mountPlanCard({ validity_days: 30, validity_unit: 'days' }).text()).toContain('/ 30days')
+    expect(mountPlanCard({ validity_days: 365, validity_unit: 'unknown' }).text()).toContain('/ 365days')
+    expect(mountPlanCard({ validity_days: 1, validity_unit: 'year' }).text()).toContain('/ 1days')
+  })
+
+  it('uses the configured currency symbol while preserving USD for legacy plans', () => {
+    const cnyPlan = mountPlanCard({ currency: 'CNY', original_price: 20 }).text()
+
+    expect(cnyPlan).toContain('¥10CNY')
+    expect(cnyPlan).toContain('¥20CNY')
+    expect(mountPlanCard({ currency: 'USD' }).text()).toContain('$10USD')
+    expect(mountPlanCard({ currency: '' }).text()).toContain('$10')
+  })
 
   it.each([
     ['long Chinese', '企业全球加速专业订阅套餐（含高级模型与优先支持）'],

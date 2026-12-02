@@ -147,6 +147,35 @@ func TestSimpleModeRecordUsageWindowRetryAndEligibility(t *testing.T) {
 	}
 }
 
+func TestSimpleModeRecordUsageWindowConflictDoesNotScheduleLastUsed(t *testing.T) {
+	for _, openAI := range []bool{false, true} {
+		t.Run(fmt.Sprintf("openai=%v", openAI), func(t *testing.T) {
+			logs := &openAIRecordUsageLogRepoStub{inserted: true}
+			ledger := &simpleModeUsageLedger{err: ErrUsageBillingRequestConflict}
+			record, deferred := simpleModeUsageRecorder(openAI, logs, ledger, &APIKey{ID: 1, RateLimit5h: 10})
+			require.ErrorIs(t, record(), ErrUsageBillingRequestConflict)
+			_, scheduled := deferred.lastUsedUpdates.Load(int64(3))
+			require.False(t, scheduled, "conflicting usage must not create account activity")
+			require.Zero(t, logs.calls)
+			require.Zero(t, ledger.applied)
+
+			ledger.err = nil
+			started := time.Now()
+			require.NoError(t, record())
+			requireSimpleModeLastUsedScheduled(t, deferred, started)
+			lastUsed, _ := deferred.lastUsedUpdates.Load(int64(3))
+
+			ledger.err = ErrUsageBillingRequestConflict
+			require.ErrorIs(t, record(), ErrUsageBillingRequestConflict)
+			currentLastUsed, _ := deferred.lastUsedUpdates.Load(int64(3))
+			require.Equal(t, lastUsed, currentLastUsed, "conflicting usage must not refresh account activity")
+			require.Equal(t, 1, logs.calls)
+			require.Equal(t, 3, ledger.calls)
+			require.Equal(t, 1, ledger.applied)
+		})
+	}
+}
+
 func TestSimpleModeRecordUsageWindowOptIn(t *testing.T) {
 	for _, openAI := range []bool{false, true} {
 		for _, enabled := range []bool{false, true} {

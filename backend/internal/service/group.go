@@ -15,6 +15,16 @@ type OpenAIMessagesDispatchModelConfig = domain.OpenAIMessagesDispatchModelConfi
 type GroupCodexModelsManifestConfig = domain.GroupCodexModelsManifestConfig
 type ReasoningEffortMapping = domain.ReasoningEffortMapping
 
+// SubscriptionUsableGroup describes a configured target, including unavailable
+// targets so a nonempty configuration is never presented as legacy fallback.
+type SubscriptionUsableGroup struct {
+	ID             int64    `json:"id"`
+	Name           string   `json:"name"`
+	Platform       string   `json:"platform"`
+	Status         string   `json:"status"`
+	RateMultiplier *float64 `json:"rate_multiplier,omitempty"`
+}
+
 type Group struct {
 	ID             int64
 	Name           string
@@ -35,6 +45,8 @@ type Group struct {
 	// an already committed one-click copy. It must never be mapped to API DTOs.
 	DuplicateOperationID string
 
+	// UsableGroups is a request-local display summary of the shared scope.
+	UsableGroups        []SubscriptionUsableGroup
 	SubscriptionType    string
 	DailyLimitUSD       *float64
 	WeeklyLimitUSD      *float64

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/stretchr/testify/require"
 )
 
@@ -95,6 +96,105 @@ func TestGetUserGroupVisibilityEmptyAndErrors(t *testing.T) {
 			if tc.userErr != nil {
 				require.Zero(t, subs.calls)
 			}
+		})
+	}
+}
+
+func TestIsGroupBindableBySubscriptionScope(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		subscriptionType string
+		ids              []int64
+		want             bool
+	}{
+		{name: "subscription includes self", subscriptionType: "subscription", ids: []int64{7, 42}, want: true},
+		{name: "subscription excludes self", subscriptionType: "subscription", ids: []int64{7}, want: false},
+		{name: "standard scope does not restrict binding", subscriptionType: "standard", ids: []int64{7}, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			group := &Group{
+				ID: 42, SubscriptionType: tc.subscriptionType,
+				Extra: domain.GroupExtra{Subscription: &domain.GroupSubscriptionExtra{UsableGroupIDs: tc.ids}},
+			}
+			require.Equal(t, tc.want, isGroupBindableBySubscriptionScope(group))
+		})
+	}
+}
+
+func TestAPIKeyService_GetAvailableGroups_SubscriptionScope(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		subscription *domain.GroupSubscriptionExtra
+		want         bool
+	}{
+		{name: "scope not configured", want: true},
+		{name: "nil usable groups", subscription: &domain.GroupSubscriptionExtra{}, want: true},
+		{name: "empty usable groups", subscription: &domain.GroupSubscriptionExtra{UsableGroupIDs: []int64{}}, want: true},
+		{name: "scope excludes self", subscription: &domain.GroupSubscriptionExtra{UsableGroupIDs: []int64{7}}, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			subs := &visibilitySubRepo{subscriptions: []UserSubscription{
+				{UserID: 1, GroupID: 42, Status: SubscriptionStatusActive, ExpiresAt: time.Now().Add(time.Hour)},
+			}}
+			svc := &APIKeyService{
+				userRepo:    &visibilityUserRepo{user: &User{ID: 1, AllowedGroups: []int64{42}, RestrictPublicGroups: true}},
+				userSubRepo: subs,
+				groupRepo: &visibilityGroupRepo{groups: []Group{{
+					ID: 42, IsExclusive: true, SubscriptionType: "subscription",
+					Extra: domain.GroupExtra{Subscription: tc.subscription},
+				}}},
+			}
+
+			available, err := svc.GetAvailableGroups(context.Background(), 1)
+			require.NoError(t, err)
+			if tc.want {
+				require.Len(t, available, 1)
+				require.Equal(t, int64(42), available[0].ID)
+			} else {
+				require.Empty(t, available)
+			}
+
+			visible, _, err := svc.GetUserGroupVisibility(context.Background(), 1)
+			require.NoError(t, err)
+			require.Contains(t, visible, int64(42))
+
+			subs.subscriptions = nil
+			available, err = svc.GetAvailableGroups(context.Background(), 1)
+			require.NoError(t, err)
+			require.Empty(t, available, "a subscription group still requires an active subscription")
+		})
+	}
+}
+
+func TestAPIKeyService_GroupBinding_StandardAuthorization(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		exclusive, restrict bool
+		allowedGroups       []int64
+		want                bool
+	}{
+		{name: "public", want: true},
+		{name: "restricted public", restrict: true},
+		{name: "allowed restricted public", restrict: true, allowedGroups: []int64{7}, want: true},
+		{name: "exclusive", exclusive: true},
+		{name: "allowed exclusive", exclusive: true, allowedGroups: []int64{7}, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			group := Group{
+				ID: 7, SubscriptionType: "standard", IsExclusive: tc.exclusive,
+				Extra: domain.GroupExtra{Subscription: &domain.GroupSubscriptionExtra{UsableGroupIDs: []int64{42}}},
+			}
+			user := &User{ID: 1, AllowedGroups: tc.allowedGroups, RestrictPublicGroups: tc.restrict}
+			svc := &APIKeyService{
+				userRepo:    &visibilityUserRepo{user: user},
+				userSubRepo: &visibilitySubRepo{},
+				groupRepo:   &visibilityGroupRepo{groups: []Group{group}},
+			}
+
+			available, err := svc.GetAvailableGroups(context.Background(), 1)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, len(available) == 1)
+			require.Equal(t, tc.want, svc.canUserBindGroup(context.Background(), user, &group))
 		})
 	}
 }

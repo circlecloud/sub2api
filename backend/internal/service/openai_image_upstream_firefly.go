@@ -875,6 +875,7 @@ func (s *OpenAIGatewayService) wrapFireFlyProxyError(ctx context.Context, accoun
 	}
 	if errors.Is(err, ErrNoProxyPoolMembersAvailable) {
 		return &UpstreamFailoverError{
+			Origin:       GatewayFailureOriginLocal,
 			StatusCode:   http.StatusBadGateway,
 			ResponseBody: []byte(`{"error":{"type":"server_error","message":"No proxy pool members are available"}}`),
 			Cause:        err,
@@ -886,6 +887,7 @@ func (s *OpenAIGatewayService) wrapFireFlyProxyError(ctx context.Context, accoun
 	}
 	s.proxyResolver.ReportTransportFailureForContext(ctx, account, "", err)
 	return &UpstreamFailoverError{
+		Origin:                 gatewayFailureOriginFromError(err, GatewayFailureOriginUpstream),
 		StatusCode:             http.StatusBadGateway,
 		ResponseBody:           []byte(`{"error":{"type":"server_error","message":"FireFly proxy transport failed"}}`),
 		RetryableOnSameAccount: true,
@@ -927,6 +929,13 @@ func openAIImageFireFlySessionFailoverError(err error, code string) error {
 	if err == nil {
 		return nil
 	}
+	origin := GatewayFailureOriginLocal
+	var transportErr *fireFlyTransportError
+	var responseErr *FireFlyImageUpstreamError
+	if errors.As(err, &transportErr) || errors.As(err, &responseErr) {
+		origin = GatewayFailureOriginUpstream
+	}
+	origin = gatewayFailureOriginFromError(err, origin)
 	if errors.Is(err, errFireFlyIMSTokenResponseMissingAccessToken) {
 		upstreamErr := &OpenAIImagesUpstreamError{
 			StatusCode: http.StatusBadGateway,
@@ -935,6 +944,7 @@ func openAIImageFireFlySessionFailoverError(err error, code string) error {
 			Message:    fireFlyIMSTokenMissingAccessTokenClientMessage,
 		}
 		return &UpstreamFailoverError{
+			Origin:           origin,
 			StatusCode:       http.StatusBadGateway,
 			ResponseBody:     openAIImagesUpstreamErrorBody(upstreamErr),
 			ClientStatusCode: http.StatusBadGateway,
@@ -946,6 +956,7 @@ func openAIImageFireFlySessionFailoverError(err error, code string) error {
 	hasFireFlyError := errors.As(err, &fireflyErr) && fireflyErr != nil
 	if hasFireFlyError && fireflyErr.StatusCode >= http.StatusInternalServerError && fireflyErr.StatusCode <= 599 {
 		return &UpstreamFailoverError{
+			Origin:          origin,
 			StatusCode:      fireflyErr.StatusCode,
 			ResponseBody:    append([]byte(nil), fireflyErr.Body...),
 			ResponseHeaders: cloneHTTPHeader(fireflyErr.Header),
@@ -959,6 +970,7 @@ func openAIImageFireFlySessionFailoverError(err error, code string) error {
 		Message:    err.Error(),
 	}
 	return &UpstreamFailoverError{
+		Origin:                   origin,
 		StatusCode:               http.StatusBadGateway,
 		ResponseBody:             openAIImagesUpstreamErrorBody(upstreamErr),
 		SafeToFailoverAfterWrite: hasFireFlyError && isFireFlyPreSubmissionFailoverStatus(fireflyErr.StatusCode),

@@ -182,6 +182,7 @@ func (h *OpenAIGatewayHandler) applyOpenAIImageTaskReasoningEffortPolicyForReque
 		return err
 	}
 	if apiKey != nil && apiKey.Group != nil && apiKey.Group.Platform == service.PlatformComposite && effectiveAPIKeyPlatform(c, apiKey) != service.PlatformOpenAI {
+		return service.ErrGroupEndpointNotSupported
 	}
 	maxEffort, mappings, overLimit, _ := openAIReasoningEffortPolicyForRequest(c, apiKey)
 	if err := service.ApplyOpenAIImageTaskReasoningEffortPolicy(task, maxEffort, mappings, overLimit); err != nil {

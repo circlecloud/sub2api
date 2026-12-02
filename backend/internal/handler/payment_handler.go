@@ -51,33 +51,41 @@ func (h *PaymentHandler) GetPlans(c *gin.Context) {
 	}
 	// Enrich plans with group platform for frontend color coding
 	type planWithPlatform struct {
-		ID                 int64    `json:"id"`
-		GroupID            int64    `json:"group_id"`
-		GroupPlatform      string   `json:"group_platform"`
-		GroupName          string   `json:"group_name"`
-		RateMultiplier     float64  `json:"rate_multiplier"`
-		PeakRateEnabled    bool     `json:"peak_rate_enabled"`
-		PeakStart          string   `json:"peak_start"`
-		PeakEnd            string   `json:"peak_end"`
-		PeakRateMultiplier float64  `json:"peak_rate_multiplier"`
-		Name               string   `json:"name"`
-		Description        string   `json:"description"`
-		Price              float64  `json:"price"`
-		OriginalPrice      *float64 `json:"original_price,omitempty"`
-		Currency           string   `json:"currency,omitempty"`
-		ValidityDays       int      `json:"validity_days"`
-		ValidityUnit       string   `json:"validity_unit"`
-		Features           string   `json:"features"`
-		ProductName        string   `json:"product_name"`
-		ForSale            bool     `json:"for_sale"`
-		SortOrder          int      `json:"sort_order"`
+		UsableGroupIDs     []int64                           `json:"usable_group_ids"`
+		UsableGroups       []service.SubscriptionUsableGroup `json:"usable_groups"`
+		ID                 int64                             `json:"id"`
+		GroupID            int64                             `json:"group_id"`
+		GroupPlatform      string                            `json:"group_platform"`
+		GroupName          string                            `json:"group_name"`
+		RateMultiplier     float64                           `json:"rate_multiplier"`
+		PeakRateEnabled    bool                              `json:"peak_rate_enabled"`
+		PeakStart          string                            `json:"peak_start"`
+		PeakEnd            string                            `json:"peak_end"`
+		PeakRateMultiplier float64                           `json:"peak_rate_multiplier"`
+		Name               string                            `json:"name"`
+		Description        string                            `json:"description"`
+		Price              float64                           `json:"price"`
+		OriginalPrice      *float64                          `json:"original_price,omitempty"`
+		Currency           string                            `json:"currency,omitempty"`
+		ValidityDays       int                               `json:"validity_days"`
+		ValidityUnit       string                            `json:"validity_unit"`
+		Features           string                            `json:"features"`
+		ProductName        string                            `json:"product_name"`
+		ForSale            bool                              `json:"for_sale"`
+		ResetEnabled       bool                              `json:"reset_enabled"`
+		SortOrder          int                               `json:"sort_order"`
 	}
-	groupInfo := h.configService.GetGroupInfoMap(c.Request.Context(), plans)
+	groupInfo, err := h.configService.GetGroupInfoMap(c.Request.Context(), plans)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
 	result := make([]planWithPlatform, 0, len(plans))
 	for _, p := range plans {
 		gi := groupInfo[p.GroupID]
 		result = append(result, planWithPlatform{
 			ID: int64(p.ID), GroupID: p.GroupID,
+			UsableGroupIDs: gi.UsableGroupIDs, UsableGroups: gi.UsableGroups,
 			GroupPlatform: gi.Platform, GroupName: gi.I18n.LocalizeName(c.GetHeader("Accept-Language"), gi.Name),
 			RateMultiplier: gi.RateMultiplier, PeakRateEnabled: gi.PeakRateEnabled,
 			PeakStart: gi.PeakStart, PeakEnd: gi.PeakEnd, PeakRateMultiplier: gi.PeakRateMultiplier,
@@ -134,6 +142,7 @@ func (h *PaymentHandler) GetCheckoutInfo(c *gin.Context) {
 		gi := groupInfo[p.GroupID]
 		planList = append(planList, checkoutPlan{
 			ID: int64(p.ID), GroupID: p.GroupID,
+			UsableGroupIDs: gi.UsableGroupIDs, UsableGroups: gi.UsableGroups,
 			GroupPlatform: gi.Platform, GroupName: gi.I18n.LocalizeName(c.GetHeader("Accept-Language"), gi.Name),
 			RateMultiplier:  gi.RateMultiplier,
 			PeakRateEnabled: gi.PeakRateEnabled, PeakStart: gi.PeakStart,
@@ -188,28 +197,31 @@ type checkoutInfoResponse struct {
 }
 
 type checkoutPlan struct {
-	ID                 int64    `json:"id"`
-	GroupID            int64    `json:"group_id"`
-	GroupPlatform      string   `json:"group_platform"`
-	GroupName          string   `json:"group_name"`
-	RateMultiplier     float64  `json:"rate_multiplier"`
-	PeakRateEnabled    bool     `json:"peak_rate_enabled"`
-	PeakStart          string   `json:"peak_start"`
-	PeakEnd            string   `json:"peak_end"`
-	PeakRateMultiplier float64  `json:"peak_rate_multiplier"`
-	DailyLimitUSD      *float64 `json:"daily_limit_usd"`
-	WeeklyLimitUSD     *float64 `json:"weekly_limit_usd"`
-	MonthlyLimitUSD    *float64 `json:"monthly_limit_usd"`
-	ModelScopes        []string `json:"supported_model_scopes"`
-	Name               string   `json:"name"`
-	Description        string   `json:"description"`
-	Price              float64  `json:"price"`
-	OriginalPrice      *float64 `json:"original_price,omitempty"`
-	Currency           string   `json:"currency,omitempty"`
-	ValidityDays       int      `json:"validity_days"`
-	ValidityUnit       string   `json:"validity_unit"`
-	Features           []string `json:"features"`
-	ProductName        string   `json:"product_name"`
+	UsableGroupIDs     []int64                           `json:"usable_group_ids"`
+	UsableGroups       []service.SubscriptionUsableGroup `json:"usable_groups"`
+	ID                 int64                             `json:"id"`
+	GroupID            int64                             `json:"group_id"`
+	GroupPlatform      string                            `json:"group_platform"`
+	GroupName          string                            `json:"group_name"`
+	RateMultiplier     float64                           `json:"rate_multiplier"`
+	PeakRateEnabled    bool                              `json:"peak_rate_enabled"`
+	PeakStart          string                            `json:"peak_start"`
+	PeakEnd            string                            `json:"peak_end"`
+	PeakRateMultiplier float64                           `json:"peak_rate_multiplier"`
+	DailyLimitUSD      *float64                          `json:"daily_limit_usd"`
+	WeeklyLimitUSD     *float64                          `json:"weekly_limit_usd"`
+	MonthlyLimitUSD    *float64                          `json:"monthly_limit_usd"`
+	ModelScopes        []string                          `json:"supported_model_scopes"`
+	Name               string                            `json:"name"`
+	Description        string                            `json:"description"`
+	Price              float64                           `json:"price"`
+	OriginalPrice      *float64                          `json:"original_price,omitempty"`
+	Currency           string                            `json:"currency,omitempty"`
+	ValidityDays       int                               `json:"validity_days"`
+	ValidityUnit       string                            `json:"validity_unit"`
+	Features           []string                          `json:"features"`
+	ProductName        string                            `json:"product_name"`
+	ResetEnabled       bool                              `json:"reset_enabled"`
 }
 
 // parseFeatures splits a newline-separated features string into a string slice.

@@ -21,6 +21,45 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestApplyRouteGroupSelectionRetainsEarlierActualCandidates(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	groups := []*service.Group{
+		{ID: 10, Name: "other dispatch", Platform: service.PlatformAnthropic, Status: service.StatusActive},
+		{ID: 11, Name: "Pro", Platform: service.PlatformOpenAI, Status: service.StatusActive},
+		{ID: 27, Name: "Luna", Platform: service.PlatformOpenAI, Status: service.StatusActive},
+	}
+	state := service.NewAPIKeyGroupRouteState(groups)
+	candidates := make([]*service.APIKeyGroupSelection, 0, len(groups))
+	for i, group := range groups {
+		candidate := &service.APIKeyGroupSelection{Group: group, SortOrder: i}
+		state.SetSelectionAt(i, candidate)
+		candidates = append(candidates, candidate)
+	}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-6.1-sol"}`))
+	c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{Group: groups[0], GroupID: &groups[0].ID})
+	c.Set(string(middleware.ContextKeyBillingGroupCandidates), candidates)
+	c.Set(string(middleware.ContextKeyBillingGroupRouteState), state)
+	c.Set(string(middleware.ContextKeyBillingGroupSelection), candidates[0])
+	_, done := middleware.CaptureBillingGroupRequestModels(c)
+	require.True(t, done)
+
+	// Model inventory preferred Luna, but has not checked Pro's real pool.
+	applyRouteGroupSelection(c, candidates[2])
+	selected, _ := middleware.GetBillingGroupSelectionFromContext(c)
+	require.Same(t, candidates[1], selected)
+	require.True(t, state.Statuses[0].PreselectedBypass)
+	require.Nil(t, state.Statuses[0].Failure)
+	require.Nil(t, state.Statuses[1].Failure)
+	require.Empty(t, state.PublicFailures())
+	require.False(t, state.Complete())
+	state.RecordSelectionFailureFromError(candidates[1], service.GroupFailurePhaseHandler, service.ErrNoAvailableAccounts)
+	state.RecordSelectionFailureFromError(candidates[2], service.GroupFailurePhaseHandler, service.ErrGroupModelNotSupported)
+	require.True(t, state.Complete())
+	require.Len(t, state.PublicFailures(), 2)
+	require.NotContains(t, state.SummaryForModel("gpt-6.1-sol"), "other dispatch")
+}
+
 func TestApplyRouteGroupSelectionModelInventoryHintPreservesCandidateOrder(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	groups := []*service.Group{
@@ -58,7 +97,51 @@ func TestApplyRouteGroupSelectionModelInventoryHintPreservesCandidateOrder(t *te
 	require.False(t, state.SelectionProcessed(selected))
 }
 
+func TestPreferRouteGroupForOpenAILiveRequestPreservesLiveAdmissionWithRouteState(t *testing.T) {
+	groups := []*service.Group{
+		{ID: 1, Platform: service.PlatformOpenAI, Status: service.StatusActive, AllowLive: false},
+		{ID: 2, Platform: service.PlatformOpenAI, Status: service.StatusActive, AllowLive: true},
+	}
+	state := service.NewAPIKeyGroupRouteState(groups)
+	candidates := []*service.APIKeyGroupSelection{{Group: groups[0], SortOrder: 0}, {Group: groups[1], SortOrder: 1}}
+	for i, candidate := range candidates {
+		state.SetSelectionAt(i, candidate)
+	}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/live", strings.NewReader(`{"session":{"model":"gpt-realtime"}}`))
+	c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{Group: groups[0], GroupID: &groups[0].ID})
+	c.Set(string(middleware.ContextKeyBillingGroupCandidates), candidates)
+	c.Set(string(middleware.ContextKeyBillingGroupRouteState), state)
+	c.Set(string(middleware.ContextKeyBillingGroupSelection), candidates[0])
+	preferRouteGroupForOpenAILiveRequest(c, nil)
+	selected, _ := middleware.GetBillingGroupSelectionFromContext(c)
+	require.Same(t, candidates[1], selected)
+	require.Empty(t, state.PublicFailures())
+}
 
+func TestFinalBoundSelectionRechecksItsOwnModelAllowlist(t *testing.T) {
+	first := &service.Group{ID: 1, Platform: service.PlatformOpenAI, Status: service.StatusActive, AllowLive: true}
+	bound := &service.Group{ID: 2, Platform: service.PlatformOpenAI, Status: service.StatusActive, AllowLive: true, ModelAllowlist: service.GroupModelAllowlist{Enabled: true, Models: []string{"other-model"}}}
+	state := service.NewAPIKeyGroupRouteState([]*service.Group{first, bound})
+	candidates := []*service.APIKeyGroupSelection{{Group: first, SortOrder: 0}, {Group: bound, SortOrder: 1}}
+	for i, candidate := range candidates {
+		state.SetSelectionAt(i, candidate)
+	}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodGet, "/v1/live/call-id?model=public-alias", nil)
+	c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{Group: first, GroupID: &first.ID})
+	c.Set(string(middleware.ContextKeyBillingGroupCandidates), candidates)
+	c.Set(string(middleware.ContextKeyBillingGroupRouteState), state)
+	c.Set(string(middleware.ContextKeyBillingGroupSelection), candidates[0])
+	_, done := middleware.CaptureBillingGroupRequestModels(c)
+	require.True(t, done)
+	applyRouteGroupSelection(c, candidates[1])
+	require.False(t, middleware.EnforceSelectedBillingGroupModelAllowlist(c))
+	require.Equal(t, http.StatusNotFound, c.Writer.Status())
+	selected, _ := middleware.GetBillingGroupSelectionFromContext(c)
+	require.Same(t, candidates[1], selected)
+	require.Empty(t, state.PublicFailures())
+}
 
 func TestPreferRouteGroupForRequestModel_SelectsOpenAIForOpenAIModel(t *testing.T) {
 	gin.SetMode(gin.TestMode)
@@ -435,6 +518,289 @@ func TestPreferRouteGroupForGemini_SelectsGeminiAfterOpenAI(t *testing.T) {
 	selection, ok := middleware.GetBillingGroupSelectionFromContext(c)
 	require.True(t, ok)
 	require.Same(t, geminiSelection, selection)
+}
+
+// 仅替换认证的数据源，执行生产选组、白名单、合成路由和分组校验链。
+func newGeminiModelsMiddlewareRouter(t *testing.T, candidates []*service.APIKeyGroupSelection, resolver *service.CompositeRouteResolver, method, path string, endpoint gin.HandlerFunc) *gin.Engine {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	group := router.Group("/v1beta")
+	group.Use(func(c *gin.Context) {
+		first := candidates[0]
+		user := &service.User{ID: 12}
+		key := &service.APIKey{ID: 6, UserID: user.ID, User: user, GroupID: &first.Group.ID, Group: first.Group}
+		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: user.ID})
+		c.Set(string(middleware.ContextKeyBillingGroupCandidates), candidates)
+		middleware.ApplyAPIKeyBillingGroupSelection(c, key, first)
+		c.Next()
+		require.Same(t, first.Group, key.Group, "request routing must not change the API key's configured group")
+		require.Equal(t, first.Group.ID, *key.GroupID)
+	})
+	group.Use(geminiModelsGroupMiddleware(resolver))
+	group.Use(geminiCachedContentsGroupMiddleware(nil))
+	group.Use(middleware.GroupModelAllowlist())
+	group.Use(compositeGeminiTargetPlatformMiddleware(resolver))
+	group.Use(middleware.RequireGroupAssignment(nil, middleware.GoogleErrorWriter))
+	group.Handle(method, path, endpoint)
+	return router
+}
+
+func TestGeminiModelsGroupMiddleware_SelectsCompatibleGroupBeforeAllowlist(t *testing.T) {
+	for _, platform := range []string{service.PlatformGemini, service.PlatformComposite} {
+		for _, route := range []struct {
+			method, path, url string
+		}{
+			{http.MethodGet, "/models", "/v1beta/models"},
+			{http.MethodGet, "/models/:model", "/v1beta/models/gemini-2.5-flash"},
+			{http.MethodPost, "/models/*modelAction", "/v1beta/models/gemini-2.5-flash:generateContent"},
+		} {
+			t.Run(platform+"/"+route.method+route.path, func(t *testing.T) {
+				first := &service.Group{ID: 61, Platform: service.PlatformOpenAI, Status: service.StatusActive, Hydrated: true,
+					ModelAllowlist: service.GroupModelAllowlist{Enabled: true, Models: []string{"gpt-5"}}}
+				selected := &service.Group{ID: 62, Platform: platform, Status: service.StatusActive, Hydrated: true,
+					ModelAllowlist: service.GroupModelAllowlist{Enabled: true, Models: []string{"gemini-2.5-flash"}}}
+				firstSubscription := &service.UserSubscription{ID: 610, GroupID: first.ID}
+				selectedSubscription := &service.UserSubscription{ID: 620, GroupID: selected.ID}
+				selection := &service.APIKeyGroupSelection{Group: selected, Subscription: selectedSubscription}
+				candidates := []*service.APIKeyGroupSelection{{Group: first, Subscription: firstSubscription}, selection}
+				called := false
+				router := newGeminiModelsMiddlewareRouter(t, candidates, nil, route.method, route.path, func(c *gin.Context) {
+					called = true
+					key, ok := middleware.GetAPIKeyFromContext(c)
+					require.True(t, ok)
+					require.Same(t, selected, key.Group)
+					require.Equal(t, selected.ID, *key.GroupID)
+					actualSelection, ok := middleware.GetBillingGroupSelectionFromContext(c)
+					require.True(t, ok)
+					require.Same(t, selection, actualSelection)
+					subscription, ok := middleware.GetSubscriptionFromContext(c)
+					require.True(t, ok)
+					require.Same(t, selectedSubscription, subscription)
+					require.Same(t, selected, c.Request.Context().Value(ctxkey.Group))
+					require.Equal(t, service.PlatformGemini, getGroupPlatform(c))
+					if platform == service.PlatformComposite {
+						target, ok := service.ResolvedTargetPlatformFromContext(c.Request.Context())
+						require.True(t, ok)
+						require.Equal(t, service.PlatformGemini, target)
+					}
+					body, err := io.ReadAll(c.Request.Body)
+					require.NoError(t, err)
+					require.Equal(t, `{"contents":[]}`, string(body))
+					c.Status(http.StatusNoContent)
+				})
+				req := httptest.NewRequest(route.method, route.url, strings.NewReader(`{"contents":[]}`))
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, req)
+				require.True(t, called)
+				require.Equal(t, http.StatusNoContent, rec.Code, rec.Body.String())
+			})
+		}
+	}
+}
+
+func TestGeminiModelsGroupMiddleware_UsesSelectedGroupAllowlist(t *testing.T) {
+	for _, platform := range []string{service.PlatformGemini, service.PlatformComposite} {
+		for _, method := range []string{http.MethodGet, http.MethodPost} {
+			for _, allowed := range []bool{true, false} {
+				name := platform + "/" + method + "/blocked"
+				if allowed {
+					name = platform + "/" + method + "/allowed"
+				}
+				t.Run(name, func(t *testing.T) {
+					first := &service.Group{ID: 61, Platform: service.PlatformOpenAI, Status: service.StatusActive,
+						ModelAllowlist: service.GroupModelAllowlist{Enabled: true, Models: []string{"gemini-2.5-flash"}}}
+					selected := &service.Group{ID: 62, Platform: platform, Status: service.StatusActive,
+						ModelAllowlist: service.GroupModelAllowlist{Enabled: true, Models: []string{"other-model"}}}
+					if allowed {
+						first.ModelAllowlist, selected.ModelAllowlist = selected.ModelAllowlist, first.ModelAllowlist
+					}
+					later := &service.Group{ID: 63, Platform: service.PlatformGemini, Status: service.StatusActive}
+					wantGroup, wantAllowed := selected, allowed
+					if method == http.MethodGet && !allowed {
+						// 详情与并集目录一致；生成仍受所选计费组白名单约束。
+						wantGroup, wantAllowed = later, true
+					}
+					called := false
+					path, url := "/models/:model", "/v1beta/models/gemini-2.5-flash"
+					if method == http.MethodPost {
+						path, url = "/models/*modelAction", url+":generateContent"
+					}
+					router := newGeminiModelsMiddlewareRouter(t, []*service.APIKeyGroupSelection{{Group: first}, {Group: selected}, {Group: later}}, nil, method, path, func(c *gin.Context) {
+						called = true
+						key, _ := middleware.GetAPIKeyFromContext(c)
+						require.Same(t, wantGroup, key.Group)
+						c.Status(http.StatusNoContent)
+					})
+					rec := httptest.NewRecorder()
+					router.ServeHTTP(rec, httptest.NewRequest(method, url, strings.NewReader(`{"contents":[]}`)))
+					require.Equal(t, wantAllowed, called)
+					if wantAllowed {
+						require.Equal(t, http.StatusNoContent, rec.Code)
+					} else {
+						require.Equal(t, http.StatusNotFound, rec.Code)
+						require.Contains(t, rec.Body.String(), "not available for this group")
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestGeminiModelsGroupMiddleware_DetailsRequiresAuthorizedAllowlist(t *testing.T) {
+	first := &service.Group{ID: 61, Platform: service.PlatformGemini, Status: service.StatusActive,
+		ModelAllowlist: service.GroupModelAllowlist{Enabled: true, Models: []string{"other-model"}}}
+	for _, later := range []*service.Group{
+		{ID: 62, Platform: service.PlatformGemini, Status: service.StatusActive,
+			ModelAllowlist: service.GroupModelAllowlist{Enabled: true, Models: []string{"other-model"}}},
+		{ID: 62, Platform: service.PlatformGemini, Status: service.StatusDisabled},
+		{ID: 62, Platform: service.PlatformAntigravity, Status: service.StatusActive},
+	} {
+		called := false
+		router := newGeminiModelsMiddlewareRouter(t, []*service.APIKeyGroupSelection{{Group: first}, {Group: later}}, nil, http.MethodGet, "/models/:model", func(c *gin.Context) {
+			called = true
+			c.Status(http.StatusNoContent)
+		})
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1beta/models/gemini-2.5-flash", nil))
+		require.False(t, called)
+		require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+		require.Contains(t, rec.Body.String(), "not available for this group")
+	}
+}
+
+func TestGeminiModelsGroupMiddleware_RebuildsCompositeDecisionForSelectedGroup(t *testing.T) {
+	for _, platform := range []string{service.PlatformGemini, service.PlatformComposite} {
+		t.Run(platform, func(t *testing.T) {
+			first := &service.Group{ID: 61, Platform: service.PlatformComposite, Status: service.StatusActive}
+			selected := &service.Group{ID: 62, Platform: platform, Status: service.StatusActive,
+				ModelAllowlist: service.GroupModelAllowlist{Enabled: true, Models: []string{"public-flash"}}}
+			resolver := service.NewCompositeRouteResolver(compositeRouteRepoStub{routes: []service.CompositeModelRoute{
+				{GroupID: first.ID, PublicModel: "public-flash", MatchType: service.CompositeRouteMatchExact, TargetPlatform: service.PlatformOpenAI, UpstreamModel: "gpt-5", Endpoint: service.CompositeRouteEndpointGemini, Enabled: true},
+				{GroupID: selected.ID, PublicModel: "public-flash", MatchType: service.CompositeRouteMatchExact, TargetPlatform: service.PlatformGemini, UpstreamModel: "gemini-2.5-flash", Endpoint: service.CompositeRouteEndpointGemini, Enabled: true},
+			}})
+			called := false
+			router := newGeminiModelsMiddlewareRouter(t, []*service.APIKeyGroupSelection{{Group: first}, {Group: selected}}, resolver, http.MethodGet, "/models/:model", func(c *gin.Context) {
+				called = true
+				key, _ := middleware.GetAPIKeyFromContext(c)
+				require.Same(t, selected, key.Group)
+				require.Equal(t, service.PlatformGemini, getGroupPlatform(c))
+				upstream, ok := service.ResolvedUpstreamModelFromContext(c.Request.Context())
+				if platform == service.PlatformComposite {
+					require.True(t, ok)
+					require.Equal(t, "gemini-2.5-flash", upstream)
+					public, ok := service.RequestedPublicModelFromContext(c.Request.Context())
+					require.True(t, ok)
+					require.Equal(t, "public-flash", public)
+				} else {
+					require.False(t, ok)
+					_, ok = service.ResolvedTargetPlatformFromContext(c.Request.Context())
+					require.False(t, ok)
+					_, ok = service.RequestedPublicModelFromContext(c.Request.Context())
+					require.False(t, ok)
+					_, ok = service.CompositeRouteSourceFromContext(c.Request.Context())
+					require.False(t, ok)
+				}
+				c.Status(http.StatusNoContent)
+			})
+			stale, err := resolver.Resolve(context.Background(), first.ID, "public-flash", service.CompositeRouteEndpointGemini)
+			require.NoError(t, err)
+			req := httptest.NewRequest(http.MethodGet, "/v1beta/models/public-flash", nil)
+			req = req.WithContext(service.WithCompositeRouteDecision(req.Context(), stale))
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			require.True(t, called)
+			require.Equal(t, http.StatusNoContent, rec.Code, rec.Body.String())
+		})
+	}
+}
+
+func TestGeminiModelsGroupMiddleware_PreservesPlatformGuardWithoutCompatibleCandidate(t *testing.T) {
+	for _, platform := range []string{service.PlatformOpenAI, service.PlatformAnthropic, service.PlatformAntigravity} {
+		for _, route := range []struct {
+			method, path, url string
+		}{
+			{http.MethodGet, "/models", "/v1beta/models"},
+			{http.MethodGet, "/models/:model", "/v1beta/models/gemini-2.5-flash"},
+			{http.MethodPost, "/models/*modelAction", "/v1beta/models/gemini-2.5-flash:generateContent"},
+		} {
+			t.Run(platform+"/"+route.method+route.path, func(t *testing.T) {
+				first := &service.Group{ID: 61, Platform: platform, Status: service.StatusActive}
+				disabled := &service.Group{ID: 62, Platform: service.PlatformGemini, Status: service.StatusDisabled}
+				// 选择范围限定在认证候选内，停用的 Gemini 分组不可接收请求。
+				candidates := []*service.APIKeyGroupSelection{{Group: first}, nil, {Group: disabled}}
+				h := &handler.GatewayHandler{}
+				endpoint := h.GeminiV1BetaGetModel
+				if route.path == "/models" {
+					endpoint = h.GeminiV1BetaListModels
+				} else if route.method == http.MethodPost {
+					endpoint = h.GeminiV1BetaModels
+				}
+				router := newGeminiModelsMiddlewareRouter(t, candidates, nil, route.method, route.path, endpoint)
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, httptest.NewRequest(route.method, route.url, strings.NewReader(`{"contents":[]}`)))
+				require.Equal(t, http.StatusBadRequest, rec.Code)
+				require.Contains(t, rec.Body.String(), "API key group platform is not gemini")
+			})
+		}
+	}
+}
+
+func TestGeminiModelsGroupMiddleware_RespectsCompositePlatformAndModel(t *testing.T) {
+	for _, tc := range []struct {
+		name, target, upstream string
+		wantStatus             int
+	}{
+		{"different platform", service.PlatformOpenAI, "gpt-5", http.StatusBadRequest},
+		{"unresolved alias", "", "", http.StatusBadRequest},
+		{"antigravity claude", service.PlatformAntigravity, "claude-sonnet-4-6", http.StatusBadRequest},
+		{"antigravity gemini", service.PlatformAntigravity, "gemini-2.5-flash", http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first := &service.Group{ID: 61, Platform: service.PlatformOpenAI, Status: service.StatusActive}
+			composite := &service.Group{ID: 62, Platform: service.PlatformComposite, Status: service.StatusActive}
+			repo := compositeRouteRepoStub{}
+			if tc.target != "" {
+				repo.routes = []service.CompositeModelRoute{{GroupID: composite.ID, PublicModel: "public-flash", MatchType: service.CompositeRouteMatchExact,
+					TargetPlatform: tc.target, UpstreamModel: tc.upstream, Endpoint: service.CompositeRouteEndpointGemini, Enabled: true}}
+			}
+			h := &handler.GatewayHandler{}
+			router := newGeminiModelsMiddlewareRouter(t, []*service.APIKeyGroupSelection{{Group: first}, {Group: composite}}, service.NewCompositeRouteResolver(repo), http.MethodGet, "/models/:model", h.GeminiV1BetaGetModel)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1beta/models/public-flash", nil))
+			require.Equal(t, tc.wantStatus, rec.Code, rec.Body.String())
+			if tc.wantStatus == http.StatusBadRequest {
+				require.Contains(t, rec.Body.String(), "API key group platform is not gemini")
+			} else {
+				require.Contains(t, rec.Body.String(), `"name":"models/public-flash"`)
+			}
+		})
+	}
+}
+
+func TestGeminiModelsGroupMiddleware_PreservesForcedAntigravityRoute(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	first := &service.Group{ID: 61, Platform: service.PlatformAntigravity, Status: service.StatusActive}
+	gemini := &service.Group{ID: 62, Platform: service.PlatformGemini, Status: service.StatusActive}
+	router.Use(middleware.ForcePlatform(service.PlatformAntigravity))
+	router.Use(func(c *gin.Context) {
+		key := &service.APIKey{ID: 6, GroupID: &first.ID, Group: first}
+		c.Set(string(middleware.ContextKeyAPIKey), key)
+		c.Set(string(middleware.ContextKeyBillingGroupCandidates), []*service.APIKeyGroupSelection{{Group: first}, {Group: gemini}})
+		c.Next()
+		actual, _ := middleware.GetAPIKeyFromContext(c)
+		require.Same(t, first, actual.Group)
+	})
+	router.Use(geminiModelsGroupMiddleware(nil))
+	router.Use(middleware.GroupModelAllowlist())
+	h := &handler.GatewayHandler{}
+	router.GET("/antigravity/v1beta/models/:model", h.GeminiV1BetaGetModel)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/antigravity/v1beta/models/gemini-2.5-flash", nil))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), "gemini-2.5-flash")
 }
 
 func TestPreferRouteGroupForPlatform_KeepsKiroWhenNoOpenAICandidate(t *testing.T) {

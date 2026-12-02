@@ -245,6 +245,26 @@ func TestUpstreamFailoverErrorNextAccountActionPreservesLegacyRetry(t *testing.T
 	require.False(t, (&UpstreamFailoverError{NextAccountAction: NextAccountStop}).ShouldRetryNextAccount())
 }
 
+func TestUpstreamFailoverErrorBillingGroupRequiresUpstreamOrigin(t *testing.T) {
+	t.Parallel()
+
+	var absent *UpstreamFailoverError
+	require.False(t, absent.ShouldRetryNextAccount())
+	require.False(t, absent.ShouldRetryNextBillingGroup())
+	for _, origin := range []GatewayFailureOrigin{GatewayFailureOriginUnknown, GatewayFailureOriginLocal, GatewayFailureOriginUpstream, "unrecognized"} {
+		for _, action := range []NextAccountAction{NextAccountLegacyRetry, NextAccountRetry, NextAccountStop} {
+			failoverErr := &UpstreamFailoverError{
+				Origin: origin, NextAccountAction: action,
+				StatusCode:   http.StatusServiceUnavailable,
+				ResponseBody: []byte(`{"error":"upstream failure"}`),
+				Stage:        GatewayFailureStageAccountAuth, Scope: GatewayFailureScopeProvider,
+			}
+			require.Equal(t, action != NextAccountStop, failoverErr.ShouldRetryNextAccount(), "origin=%q action=%d", origin, action)
+			require.Equal(t, origin == GatewayFailureOriginUpstream && action != NextAccountStop, failoverErr.ShouldRetryNextBillingGroup(), "origin=%q action=%d", origin, action)
+		}
+	}
+}
+
 func TestGetRequestCredentialMapsPermanentGrokOAuthFailureAndRedactsSecrets(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	account := expiredGrokOAuthAccountForCredentialTest(701)
@@ -268,6 +288,8 @@ func TestGetRequestCredentialMapsPermanentGrokOAuthFailureAndRedactsSecrets(t *t
 	require.Equal(t, GatewayFailureStageAccountAuth, failoverErr.Stage)
 	require.Equal(t, GatewayFailureScopeAccount, failoverErr.Scope)
 	require.Equal(t, GrokCredentialReasonRevoked, failoverErr.Reason)
+	require.Equal(t, GatewayFailureOriginLocal, failoverErr.Origin)
+	require.False(t, failoverErr.ShouldRetryNextBillingGroup())
 	require.True(t, failoverErr.ShouldRetryNextAccount())
 	require.Equal(t, 0, failoverErr.StatusCode)
 	require.Equal(t, http.StatusServiceUnavailable, failoverErr.ClientStatusCode)

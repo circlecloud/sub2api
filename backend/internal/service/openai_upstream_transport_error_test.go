@@ -80,6 +80,35 @@ func TestClassifyUpstreamTransportError(t *testing.T) {
 	}
 }
 
+func TestOpenAITransportFailoverPreservesFailureOrigin(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		err    error
+		origin GatewayFailureOrigin
+	}{
+		{name: "upstream transport", err: errors.New("EOF"), origin: GatewayFailureOriginUpstream},
+		{name: "local failover", err: &UpstreamFailoverError{Origin: GatewayFailureOriginLocal}, origin: GatewayFailureOriginLocal},
+		{name: "local HTTP preflight", err: &GatewayFailureOriginError{Origin: GatewayFailureOriginLocal, Err: errors.New("client setup")}, origin: GatewayFailureOriginLocal},
+		{name: "unknown failover", err: &UpstreamFailoverError{}, origin: GatewayFailureOriginUnknown},
+		{name: "upstream failover", err: &UpstreamFailoverError{Origin: GatewayFailureOriginUpstream}, origin: GatewayFailureOriginUpstream},
+		{name: "local websocket client", err: &GatewayFailureOriginError{Origin: GatewayFailureOriginLocal, Err: errors.New("proxy setup")}, origin: GatewayFailureOriginLocal},
+		{name: "upstream websocket handshake", err: &openAIWSHandshakeError{Origin: GatewayFailureOriginUpstream, Err: errors.New("EOF")}, origin: GatewayFailureOriginUpstream},
+		{name: "plugin before send", err: &PluginTransportError{Message: "plugin setup failed"}, origin: GatewayFailureOriginLocal},
+		{name: "plugin after send", err: &PluginTransportError{Message: "transport failed", RequestSent: true}, origin: GatewayFailureOriginUpstream},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wrapped := errors.Join(errors.New("wrapped"), tc.err)
+			failoverErr := (*OpenAIGatewayService)(nil).newOpenAITransportFailoverError(context.Background(), nil, wrapped, "")
+			if failoverErr.Origin != tc.origin {
+				t.Fatalf("Origin = %q, want %q", failoverErr.Origin, tc.origin)
+			}
+			if !failoverErr.ShouldRetryNextAccount() || failoverErr.ShouldRetryNextBillingGroup() != (tc.origin == GatewayFailureOriginUpstream) {
+				t.Fatalf("unexpected account/group retry policy for origin %q", tc.origin)
+			}
+		})
+	}
+}
+
 func errString(err error) string {
 	if err == nil {
 		return "<nil>"

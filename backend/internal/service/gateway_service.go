@@ -114,11 +114,6 @@ var (
 	// Redis cache TTL 过期或被清后该笔 cost 会丢失（与实际消费偏差）。
 	// oncall 通过 GatewayUserPlatformQuotaIncrStats() 暴露给 ops 面板做阈值告警。
 	userPlatformQuotaDBIncrErrorTotal atomic.Int64
-	// Deprecated: flusher_enabled=true 后不再增长(仅 flag=false 降级直写路径使用);新主路径见 FlusherMetrics。remove after 2026-09。
-	// userPlatformQuotaDBIncrLegacyErrorTotal 统计 legacy postUsageBilling
-	// （applyUsageBilling 在 repo==nil 时 fallback）路径下的失败次数；
-	// 与 DB Incr 失败分开计数，便于区分"主路径暂时故障"vs"基础设施长期未配齐"。
-	userPlatformQuotaDBIncrLegacyErrorTotal atomic.Int64
 	// userPlatformQuotaSentinelSetCacheErrorTotal 统计 checkUserPlatformQuotaEligibility
 	// 在 DB 无行时回填 sentinel cache entry 写 Redis 失败的次数（phase A）。
 	userPlatformQuotaSentinelSetCacheErrorTotal atomic.Int64
@@ -146,12 +141,12 @@ func GatewayModelsListCacheStats() (cacheHit, cacheMiss, store int64) {
 
 // GatewayUserPlatformQuotaIncrStats 返回 (mainPathErr, legacyPathErr, sentinelSetErr)。
 // mainPathErr：finalizePostUsageBilling 异步 goroutine 写 DB 失败累计次数；
-// legacyPathErr：postUsageBilling fallback 路径写 DB 失败累计次数；
+// legacyPathErr：保留现有监控返回值位置，固定为 0；
 // sentinelSetErr：DB 无行时回填 sentinel cache entry 写 Redis 失败累计次数。
 // ops 监控面板可以按"持续上升斜率"做告警阈值。
 func GatewayUserPlatformQuotaIncrStats() (mainPathErr, legacyPathErr, sentinelSetErr int64) {
 	return userPlatformQuotaDBIncrErrorTotal.Load(),
-		userPlatformQuotaDBIncrLegacyErrorTotal.Load(),
+		0,
 		userPlatformQuotaSentinelSetCacheErrorTotal.Load()
 }
 
@@ -1046,6 +1041,53 @@ func (r *ForwardResult) upstreamPriceFactor() float64 {
 	return r.UpstreamPriceMultiplier
 }
 
+// GatewayFailureOrigin identifies whether a failure came from an upstream attempt.
+// Unknown and local failures must not authorize switching billing groups.
+type GatewayFailureOrigin string
+
+const (
+	GatewayFailureOriginUnknown  GatewayFailureOrigin = ""
+	GatewayFailureOriginLocal    GatewayFailureOrigin = "local"
+	GatewayFailureOriginUpstream GatewayFailureOrigin = "upstream"
+)
+
+// GatewayFailureOriginError preserves a failure's source across transport
+// boundaries without changing its message or wrapped error.
+type GatewayFailureOriginError struct {
+	Origin GatewayFailureOrigin
+	Err    error
+}
+
+func (e *GatewayFailureOriginError) Error() string {
+	if e == nil || e.Err == nil {
+		return "gateway failure"
+	}
+	return e.Err.Error()
+}
+
+func (e *GatewayFailureOriginError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+func gatewayFailureOriginFromError(err error, fallback GatewayFailureOrigin) GatewayFailureOrigin {
+	var failoverErr *UpstreamFailoverError
+	if errors.As(err, &failoverErr) && failoverErr != nil {
+		return failoverErr.Origin
+	}
+	var originErr *GatewayFailureOriginError
+	if errors.As(err, &originErr) && originErr != nil {
+		return originErr.Origin
+	}
+	var handshakeErr *openAIWSHandshakeError
+	if errors.As(err, &handshakeErr) && handshakeErr != nil {
+		return handshakeErr.Origin
+	}
+	return fallback
+}
+
 // GatewayFailureStage identifies which request stage failed. The zero value is
 // intentionally treated as inference so existing UpstreamFailoverError callers
 // retain their current behavior.
@@ -1147,6 +1189,12 @@ func (e *UpstreamFailoverError) Error() string {
 
 func (e *UpstreamFailoverError) ShouldRetryNextAccount() bool {
 	return e != nil && e.NextAccountAction != NextAccountStop
+}
+
+// ShouldRetryNextBillingGroup requires an explicit upstream origin while
+// preserving the existing retry-next-account policy within a billing group.
+func (e *UpstreamFailoverError) ShouldRetryNextBillingGroup() bool {
+	return e != nil && e.Origin == GatewayFailureOriginUpstream && e.ShouldRetryNextAccount()
 }
 
 func (e *UpstreamFailoverError) IsCredentialFailure() bool {

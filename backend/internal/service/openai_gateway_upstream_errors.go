@@ -389,6 +389,7 @@ func newOpenAIUpstreamFailoverError(
 ) *UpstreamFailoverError {
 	requestScopedCapacity := isOpenAIRequestScopedCapacityShed(upstreamMsg, responseBody)
 	failoverErr := &UpstreamFailoverError{
+		Origin:                 GatewayFailureOriginUpstream,
 		StatusCode:             statusCode,
 		ResponseBody:           responseBody,
 		ResponseHeaders:        responseHeaders.Clone(),
@@ -790,6 +791,7 @@ func (s *OpenAIGatewayService) handleErrorResponseWithSink(
 	})
 	if shouldDisable || retryableOnSameAccount {
 		return nil, &UpstreamFailoverError{
+			Origin:                 GatewayFailureOriginUpstream,
 			StatusCode:             resp.StatusCode,
 			ResponseBody:           body,
 			ResponseHeaders:        resp.Header.Clone(),
@@ -1021,6 +1023,7 @@ func (s *OpenAIGatewayService) handleCompatErrorResponseWithSink(
 	})
 	if shouldDisable || retryableOnSameAccount {
 		return nil, &UpstreamFailoverError{
+			Origin:                 GatewayFailureOriginUpstream,
 			StatusCode:             resp.StatusCode,
 			ResponseBody:           body,
 			ResponseHeaders:        resp.Header.Clone(),

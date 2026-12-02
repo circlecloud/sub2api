@@ -86,6 +86,20 @@ func LocalizeBillingMessage(req *http.Request, code, reason string, metadata map
 func localizeBillingMessage(req *http.Request, code, reason string, metadata map[string]string, fallback string) string {
 	catalog := billingMessages[preferredAPILanguage(req)]
 	if code == "INSUFFICIENT_BALANCE" || reason == "INSUFFICIENT_BALANCE" {
+		if stringMetadata(metadata, "funding_message") != "" {
+			message := catalog.messages["INSUFFICIENT_SUBSCRIPTION_FUNDING"]
+			if message == "" {
+				message = catalog.insufficientBalance
+			}
+			reasonsKey := "funding_reasons"
+			if preferredAPILanguage(req) == languageEnglish {
+				reasonsKey = "funding_reasons_en"
+			}
+			if details := stringMetadata(metadata, reasonsKey); details != "" {
+				message += " " + details
+			}
+			return message
+		}
 		return catalog.insufficientBalance
 	}
 	if message := catalog.messages[code]; message != "" {

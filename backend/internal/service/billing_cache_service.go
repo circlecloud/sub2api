@@ -122,6 +122,7 @@ type BillingCacheService struct {
 	cacheWriteStopOnce sync.Once
 	cacheWriteMu       sync.RWMutex
 	stopped            atomic.Bool
+	subscriptionLoadSF singleflight.Group
 	balanceLoadSF      singleflight.Group
 	quotaLoadSF        singleflight.Group
 	// 丢弃日志节流计数器（减少高负载下日志噪音）
@@ -431,21 +432,19 @@ func (s *BillingCacheService) GetSubscriptionStatus(ctx context.Context, userID,
 		return s.convertFromPortsData(cacheData), nil
 	}
 
-	// 缓存未命中，从数据库读取
-	data, err := s.getSubscriptionFromDB(ctx, userID, groupID)
+	value, err, _ := s.subscriptionLoadSF.Do(subCacheKey(userID, groupID), func() (any, error) {
+		data, err := s.getSubscriptionFromDB(ctx, userID, groupID)
+		if err != nil {
+			return nil, err
+		}
+		s.setSubscriptionCache(ctx, userID, groupID, data)
+		return data, nil
+	})
 	if err != nil {
 		return nil, err
 	}
-
-	// 异步建立缓存
-	_ = s.enqueueCacheWrite(cacheWriteTask{
-		kind:             cacheWriteSetSubscription,
-		userID:           userID,
-		groupID:          groupID,
-		subscriptionData: data,
-	})
-
-	return data, nil
+	data := *value.(*subscriptionCacheData)
+	return &data, nil
 }
 
 func (s *BillingCacheService) convertFromPortsData(data *SubscriptionCacheData) *subscriptionCacheData {
@@ -772,16 +771,21 @@ func (s *BillingCacheService) CheckBillingEligibility(ctx context.Context, user 
 		return withBillingEligibilityMetadata(ErrBillingServiceUnavailable, user, apiKey, group)
 	}
 
-	// 判断计费模式
-	isSubscriptionMode := group != nil && group.IsSubscriptionType() && subscription != nil
-
-	if isSubscriptionMode {
-		if err := s.checkSubscriptionEligibility(ctx, user.ID, group, subscription); err != nil {
-			return err
-		}
-	} else {
+	if subscription != nil && subscription.Group == nil && (apiKey == nil || apiKey.BillingSubscriptionCandidates == nil) {
+		legacy := *subscription
+		legacy.Group = group
+		subscription = &legacy
+	}
+	isSubscriptionMode, fundingFailures, fundingErr := s.availableBillingSubscription(ctx, apiKey, subscription, user.ID)
+	if fundingErr != nil {
+		return withBillingEligibilityMetadata(fundingErr, user, apiKey, group)
+	}
+	if !isSubscriptionMode {
 		if err := s.checkBalanceEligibility(ctx, user.ID); err != nil {
-			return err
+			if errors.Is(err, ErrInsufficientBalance) && (apiKey != nil || len(fundingFailures) > 0) {
+				err = insufficientSubscriptionFunding(fundingFailures, user.Balance)
+			}
+			return withBillingEligibilityMetadata(err, user, apiKey, group)
 		}
 	}
 
@@ -821,36 +825,67 @@ func (s *BillingCacheService) ReserveFixedCharge(ctx context.Context, user *User
 	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
 		return nil, nil
 	}
-	subscriptionBill := group != nil && group.IsSubscriptionType() && subscription != nil
+	var candidates []*UserSubscription
+	if apiKey != nil {
+		candidates = apiKey.BillingSubscriptionCandidates
+	}
+	if candidates == nil && subscription != nil {
+		legacy := *subscription
+		if legacy.Group == nil {
+			legacy.Group = group
+		}
+		candidates = []*UserSubscription{&legacy}
+	}
+	var res *InflightReservation
+	var fundingFailures []subscriptionFundingFailure
+	subscriptionBill := false
+	for _, candidate := range candidates {
+		if candidate == nil || candidate.Group == nil {
+			continue
+		}
+		var pending float64
+		if candidate.Group.HasDailyLimit() || candidate.Group.HasWeeklyLimit() || candidate.Group.HasMonthlyLimit() {
+			res, pending = s.reserveInflightScope(ctx, nil, user.ID, inflightSubscriptionScope(candidate.ID), amount)
+		}
+		// Only other in-flight costs count toward the precharge threshold. The
+		// current complete request may take the selected subscription over quota.
+		err := s.checkFixedChargeSubscription(ctx, user.ID, candidate.Group, pending)
+		if err == nil {
+			subscriptionBill = true
+			break
+		}
+		res.Release()
+		res = nil
+		if !IsSubscriptionLimitError(err) && !errors.Is(err, ErrSubscriptionExpired) && !errors.Is(err, ErrSubscriptionInvalid) {
+			return nil, err
+		}
+		fundingFailures = append(fundingFailures, subscriptionFundingFailure{group: candidate.Group, cause: err})
+	}
 	if !subscriptionBill {
 		balance, err := s.GetUserBalance(ctx, user.ID)
 		if err != nil {
 			return nil, ErrBillingServiceUnavailable.WithCause(err)
 		}
 		if balance < amount {
-			return nil, ErrInsufficientBalance
+			return nil, insufficientSubscriptionFunding(fundingFailures, balance)
+		}
+		if err := s.checkUserPlatformQuotaEligibility(ctx, user.ID, QuotaPlatform(ctx, apiKey)); err != nil {
+			return nil, err
+		}
+		res, err = s.reserveInflight(ctx, user, group, nil, amount, false, false)
+		if err != nil {
+			return nil, err
 		}
 	}
-	res, err := s.reserveInflight(ctx, user, group, subscription, amount, false, false)
-	if err != nil {
-		return nil, err
-	}
-	var subscriptionPending, apiKeyPending float64
-	if subscriptionBill && (group.HasDailyLimit() || group.HasWeeklyLimit() || group.HasMonthlyLimit()) {
-		res, subscriptionPending = s.reserveInflightScope(ctx, res, user.ID, inflightSubscriptionScope(subscription.ID), amount)
-	}
+	var apiKeyPending float64
 	if apiKey != nil && (apiKey.Quota > 0 || apiKey.HasRateLimits()) {
 		res, apiKeyPending = s.reserveInflightScope(ctx, res, user.ID, inflightAPIKeyScope(apiKey.ID), amount)
 	}
-	if subscriptionBill {
-		err = s.checkFixedChargeSubscription(ctx, user.ID, group, amount+subscriptionPending)
-	}
-	if err == nil && apiKey != nil {
-		err = s.checkFixedChargeAPIKey(ctx, apiKey, amount+apiKeyPending)
-	}
-	if err != nil {
-		res.Release()
-		return nil, err
+	if apiKey != nil {
+		if err := s.checkFixedChargeAPIKey(ctx, apiKey, amount+apiKeyPending); err != nil {
+			res.Release()
+			return nil, err
+		}
 	}
 	return res, nil
 }
@@ -1067,10 +1102,60 @@ func (s *BillingCacheService) checkBalanceEligibility(ctx context.Context, userI
 }
 
 // checkSubscriptionEligibility 检查订阅模式资格
+// HasAvailableBillingSubscription rechecks the admitted finite set after a
+// concurrency wait and before balance reservation, without charging RPM twice.
+func (s *BillingCacheService) HasAvailableBillingSubscription(ctx context.Context, apiKey *APIKey, fallback *UserSubscription, userIDs ...int64) (bool, error) {
+	available, _, err := s.availableBillingSubscription(ctx, apiKey, fallback, userIDs...)
+	return available, err
+}
+
+func (s *BillingCacheService) availableBillingSubscription(ctx context.Context, apiKey *APIKey, fallback *UserSubscription, userIDs ...int64) (bool, []subscriptionFundingFailure, error) {
+	var failures []subscriptionFundingFailure
+	var candidates []*UserSubscription
+	if apiKey != nil {
+		candidates = apiKey.BillingSubscriptionCandidates
+	}
+	if candidates == nil && fallback != nil {
+		candidates = []*UserSubscription{fallback}
+	}
+	for _, sub := range candidates {
+		if sub == nil {
+			continue
+		}
+		group := sub.Group
+		if group == nil && apiKey != nil && apiKey.GroupID != nil && sub.GroupID == *apiKey.GroupID {
+			group = apiKey.Group
+		}
+		if group == nil {
+			continue
+		}
+		userID := sub.UserID
+		if len(userIDs) > 0 {
+			userID = userIDs[0]
+		} else if apiKey != nil && apiKey.User != nil {
+			userID = apiKey.User.ID
+		} else if apiKey != nil && apiKey.UserID > 0 {
+			userID = apiKey.UserID
+		}
+		err := s.checkSubscriptionEligibility(ctx, userID, group, sub)
+		if err == nil {
+			return true, nil, nil
+		}
+		if !IsSubscriptionLimitError(err) && !errors.Is(err, ErrSubscriptionExpired) && !errors.Is(err, ErrSubscriptionInvalid) {
+			return false, nil, err
+		}
+		failures = append(failures, subscriptionFundingFailure{group: group, cause: err})
+	}
+	return false, failures, nil
+}
+
 func (s *BillingCacheService) checkSubscriptionEligibility(ctx context.Context, userID int64, group *Group, subscription *UserSubscription) error {
 	// 获取订阅缓存数据
 	subData, err := s.GetSubscriptionStatus(ctx, userID, group.ID)
 	if err != nil {
+		if errors.Is(err, ErrSubscriptionNotFound) {
+			return ErrSubscriptionInvalid
+		}
 		if s.circuitBreaker != nil {
 			s.circuitBreaker.OnFailure(err)
 		}

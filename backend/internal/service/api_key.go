@@ -47,6 +47,9 @@ type APIKey struct {
 	Group               *Group
 	CurrentConcurrency  int
 	GroupRoute          *APIKeyGroupRoute
+	// Request-local admission snapshot; never persisted or stored in auth cache.
+	// A non-nil empty slice means balance-only admission has been evaluated.
+	BillingSubscriptionCandidates []*UserSubscription `json:"-"`
 
 	// Quota fields
 	Quota     float64    // Quota limit in USD (0 = unlimited)

@@ -1,6 +1,7 @@
 package service
 
 import (
+	"sort"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/domain"
@@ -317,7 +318,72 @@ func (s *UserSubscription) CheckMonthlyLimit(group *Group, additionalCost float6
 	if !group.HasMonthlyLimit() {
 		return true
 	}
-	return s.MonthlyUsageUSD+additionalCost <= *group.MonthlyLimitUSD
+	return s.MonthlyUsageUSD < *group.MonthlyLimitUSD
+}
+
+// PrepareBillingWindows applies the same original-group reset rules in memory.
+// Settlement persists these fields while holding the subscription row lock.
+func (s *UserSubscription) PrepareBillingWindows(now time.Time) {
+	if s == nil {
+		return
+	}
+	daily, weekly, monthly := subscriptionWindowStarts(s.Group, now)
+	if s.DailyWindowStart == nil {
+		s.DailyWindowStart, s.DailyUsageUSD = &daily, 0
+	} else if next, ok := s.automaticDailyWindowStartAt(now); ok {
+		s.DailyWindowStart, s.DailyUsageUSD = &next, 0
+	}
+	if s.WeeklyWindowStart == nil {
+		s.WeeklyWindowStart, s.WeeklyUsageUSD = &weekly, 0
+	} else if next, ok := s.automaticWeeklyWindowStartAt(now); ok {
+		s.WeeklyWindowStart, s.WeeklyUsageUSD = &next, 0
+	}
+	if s.MonthlyWindowStart == nil {
+		s.MonthlyWindowStart, s.MonthlyUsageUSD = &monthly, 0
+	} else if next, ok := s.automaticMonthlyWindowStartAt(now); ok {
+		s.MonthlyWindowStart, s.MonthlyUsageUSD = &next, 0
+	}
+}
+
+// NextBillingReset returns the next enabled quota reset, not the last reset.
+func (s *UserSubscription) NextBillingReset() *time.Time {
+	if s == nil || s.Group == nil {
+		return nil
+	}
+	var next *time.Time
+	for _, period := range []struct {
+		enabled bool
+		reset   *time.Time
+	}{
+		{s.Group.HasDailyLimit(), s.DailyResetTime()},
+		{s.Group.HasWeeklyLimit(), s.WeeklyResetTime()},
+		{s.Group.HasMonthlyLimit(), s.MonthlyResetTime()},
+	} {
+		if period.enabled && period.reset != nil && (next == nil || period.reset.Before(*next)) {
+			next = period.reset
+		}
+	}
+	return next
+}
+
+func SortBillingSubscriptions(subs []*UserSubscription) {
+	sort.SliceStable(subs, func(i, j int) bool {
+		a, b := subs[i], subs[j]
+		if !a.ExpiresAt.Equal(b.ExpiresAt) {
+			return a.ExpiresAt.Before(b.ExpiresAt)
+		}
+		ar, br := a.NextBillingReset(), b.NextBillingReset()
+		if ar == nil && br != nil {
+			return false
+		}
+		if ar != nil && br == nil {
+			return true
+		}
+		if ar != nil && br != nil && !ar.Equal(*br) {
+			return ar.Before(*br)
+		}
+		return a.ID < b.ID
+	})
 }
 
 func (s *UserSubscription) CheckAllLimits(group *Group, additionalCost float64) (daily, weekly, monthly bool) {

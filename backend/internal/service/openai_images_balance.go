@@ -82,6 +82,7 @@ func (s *OpenAIGatewayService) coolOpenAIImagesInsufficientBalance(ctx context.C
 
 func newOpenAIImagesInsufficientBalanceFailoverError(statusCode int, headers http.Header, body []byte) *UpstreamFailoverError {
 	return &UpstreamFailoverError{
+		Origin:            GatewayFailureOriginUpstream,
 		StatusCode:        statusCode,
 		ResponseHeaders:   headers.Clone(),
 		ResponseBody:      body,

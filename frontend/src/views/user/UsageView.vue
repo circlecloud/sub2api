@@ -41,8 +41,9 @@
           />
           <GroupDistributionChart
             v-model:metric="groupDistributionMetric"
+            :show-source-toggle="true"
             :group-stats="groupStats"
-            :loading="chartsLoading"
+            :loading="groupStatsLoading"
             :show-metric-toggle="true"
             :enable-breakdown="true"
             breakdown-mode="api_keys"
@@ -275,6 +276,7 @@ import { saveAs } from 'file-saver'
 import { useAppStore } from '@/stores/app'
 import { FeatureFlags, resolveFeatureFlag } from '@/utils/featureFlags'
 import { keysAPI, usageAPI, userGroupsAPI } from '@/api'
+import subscriptionsAPI from '@/api/subscriptions'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import Pagination from '@/components/common/Pagination.vue'
 import Select, { type SelectOption } from '@/components/common/Select.vue'
@@ -437,7 +439,6 @@ const filters = ref<UsageQueryParams>({
   end_date: endDate.value,
   request_type: undefined,
   native_compaction_v2: null,
-  billing_type: null,
   billing_mode: null,
 })
 
@@ -466,7 +467,7 @@ const compactionOptions = computed<SelectOption[]>(() => [
   { value: null, label: t('usage.allCompactionTypes') },
   { value: true, label: t('usage.compactionOnly') },
 ])
-// 订阅功能关闭后只剩余额计费，「计费类型」筛选（余额/订阅）失去意义，整块隐藏。
+// Keep the source selector visible when historical subscriptions are available.
 const subscriptionFeatureEnabled = computed(() => resolveFeatureFlag(appStore.cachedPublicSettings, FeatureFlags.subscription))
 const billingTypeOptions = computed<SelectOption[]>(() => [
   { value: null, label: t('admin.usage.allBillingTypes') },
@@ -596,10 +597,12 @@ const loadModelStats = async () => {
 
 const loadChartData = async () => {
   const seq = ++chartReqSeq
+  const groupSeq = ++groupStatsReqSeq
   chartsLoading.value = true
+  groupStatsLoading.value = true
   try {
     const snapshot = await usageAPI.getDashboardSnapshotV2({
-      ...normalizedFilters.value,
+      ...chartFilters.value,
       granularity: granularity.value,
       include_trend: true,
       include_model_stats: false,
@@ -607,14 +610,15 @@ const loadChartData = async () => {
     })
     if (seq !== chartReqSeq) return
     trendData.value = snapshot.trend || []
-    groupStats.value = snapshot.groups || []
+    if (groupSeq === groupStatsReqSeq) groupStats.value = snapshot.groups || []
   } catch (error) {
     if (seq !== chartReqSeq) return
     console.error('Failed to load chart data:', error)
     trendData.value = []
-    groupStats.value = []
+    if (groupSeq === groupStatsReqSeq) groupStats.value = []
   } finally {
     if (seq === chartReqSeq) chartsLoading.value = false
+    if (groupSeq === groupStatsReqSeq) groupStatsLoading.value = false
   }
 }
 
@@ -654,7 +658,6 @@ const resetFilters = () => {
     end_date: range.end,
     request_type: undefined,
     native_compaction_v2: null,
-    billing_type: null,
     billing_mode: null,
   }
   granularity.value = getGranularityForRange(range.start, range.end)
@@ -1210,12 +1213,23 @@ const loadApiKeys = async () => {
 
 const loadFilterOptions = async () => {
   try {
-    const [keys, availableGroups] = await Promise.all([
+    const [keys, availableGroups, subscriptions] = await Promise.all([
       loadApiKeys(),
       userGroupsAPI.getAvailable(),
+      subscriptionsAPI.getMySubscriptions().catch(() => []),
     ])
     apiKeys.value = keys
     groups.value = availableGroups
+    const sourceGroups = new Map(availableGroups.filter(group => group.subscription_type === 'subscription').map(group => [group.id, { id: group.id, name: group.name }]))
+    for (const subscription of subscriptions) {
+      if (!sourceGroups.has(subscription.group_id)) {
+        sourceGroups.set(subscription.group_id, {
+          id: subscription.group_id,
+          name: subscription.group?.name || t('payment.groupFallback', { id: subscription.group_id }),
+        })
+      }
+    }
+    subscriptionGroups.value = [...sourceGroups.values()]
   } catch (error) {
     console.error('Failed to load usage filter options:', error)
   }

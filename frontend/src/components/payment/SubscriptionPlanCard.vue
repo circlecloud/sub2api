@@ -3,16 +3,16 @@
     :class="[
       'group relative flex flex-col overflow-hidden rounded-2xl border transition-all',
       'hover:shadow-xl hover:-translate-y-0.5',
-      borderClass,
+      headerBorderClass,
       'bg-white dark:bg-dark-800',
     ]"
   >
     <!-- Colored top accent bar -->
-    <div :class="['h-1.5', accentClass]" />
+    <div :class="['h-1.5', headerAccentClass]" />
 
     <div class="flex flex-1 flex-col p-4">
-      <!-- Header: name + badge + price -->
-      <div class="mb-3 flex items-start justify-between gap-2">
+      <!-- Header: name + platform + description, price + validity + discount -->
+      <div class="mb-3 flex items-start justify-between gap-2" data-testid="plan-header">
         <div class="min-w-0 flex-1">
           <h3
             :title="plan.name"
@@ -20,27 +20,41 @@
           >
             {{ plan.name }}
           </h3>
-          <p v-if="plan.description" class="mt-0.5 text-xs leading-relaxed text-gray-500 dark:text-dark-400 line-clamp-2">
+          <span v-if="displayPlatform" data-testid="plan-platform" :class="['mt-1 inline-flex shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium', headerBadgeClass]">
+            {{ displayPlatform === 'composite' ? t('payment.planCard.multiModel') : platformLabel(displayPlatform) }}
+          </span>
+          <p v-if="plan.description" class="mt-1 text-xs leading-relaxed text-gray-500 dark:text-dark-400 line-clamp-2">
             {{ plan.description }}
           </p>
         </div>
-        <div class="shrink-0 text-right">
-          <div class="flex items-baseline gap-1">
+        <div class="shrink-0 text-right" data-testid="plan-price">
+          <div class="flex items-baseline justify-end gap-1">
             <span class="text-xs text-gray-400 dark:text-dark-500">{{ planCurrencySymbol }}</span>
-            <span :class="['text-2xl font-extrabold tracking-tight', textClass]">{{ plan.price }}</span>
+            <span :class="['text-2xl font-extrabold tracking-tight', headerTextClass]">{{ plan.price }}</span>
             <span v-if="plan.currency" class="text-xs font-medium text-gray-400 dark:text-dark-500">{{ plan.currency }}</span>
           </div>
-          <div class="flex items-center justify-end gap-1">
-            <span :class="['inline-flex shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium', badgeLightClass]">
-              {{ pLabel }}
-            </span>
-            <span class="text-[11px] text-gray-400 dark:text-dark-500">/ {{ validitySuffix }}</span>
-          </div>
+          <div class="mt-0.5 text-[11px] text-gray-400 dark:text-dark-500" data-testid="plan-validity">/ {{ validitySuffix }}</div>
           <div v-if="plan.original_price" class="mt-0.5 flex items-center justify-end gap-1.5">
             <span class="text-xs text-gray-400 line-through dark:text-dark-500">{{ planCurrencySymbol }}{{ plan.original_price }}<template v-if="plan.currency"> {{ plan.currency }}</template></span>
-            <span :class="['rounded px-1 py-0.5 text-[10px] font-semibold', discountClass]">{{ discountText }}</span>
+            <span v-if="discountText" :class="['rounded px-1 py-0.5 text-[10px] font-semibold', headerDiscountClass]">{{ discountText }}</span>
           </div>
         </div>
+      </div>
+
+      <div class="mb-3 space-y-2 rounded-lg bg-gray-50 px-3 py-2 text-xs dark:bg-dark-700/50" data-testid="plan-usable-groups">
+        <p class="sr-only">{{ t('payment.planCard.usableGroups') }}</p>
+        <div class="flex flex-wrap items-start gap-1">
+          <GroupBadge
+            v-for="group in usableGroups"
+            :key="group.id"
+            :name="usableGroupLabel(group)"
+            :platform="group.platform"
+            :show-rate="false"
+            :truncate="false"
+            class="max-w-full !gap-1 !rounded !px-1.5 !text-[10px]"
+          />
+        </div>
+        <p v-if="plan.usable_group_ids?.length" class="text-xs text-gray-400 dark:text-dark-500">{{ t('payment.planCard.sharedQuota') }}</p>
       </div>
 
       <!-- Group quota info (compact) -->
@@ -112,7 +126,8 @@
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { SubscriptionPlan } from '@/types/payment'
-import type { UserSubscription } from '@/types'
+import type { UserSubscription, SubscriptionUsableGroup } from '@/types'
+import GroupBadge from '@/components/common/GroupBadge.vue'
 import { useAppStore } from '@/stores/app'
 import { hasPeakRate as groupHasPeakRate, formatPeakRateWindow, serverTimezoneLabel } from '@/utils/peak-rate'
 import { planValiditySuffix } from './validity'
@@ -137,15 +152,34 @@ const isRenewal = computed(() =>
   props.activeSubscriptions?.some(s => s.group_id === props.plan.group_id && s.status === 'active') ?? false
 )
 
-// Derived color classes from central config
-const accentClass = computed(() => platformAccentBarClass(platform.value))
-const borderClass = computed(() => platformBorderClass(platform.value))
-const badgeLightClass = computed(() => platformBadgeLightClass(platform.value))
-const textClass = computed(() => platformTextClass(platform.value))
+// Existing quota, feature and purchase styling follows the source group.
 const iconClass = computed(() => platformIconClass(platform.value))
 const btnClass = computed(() => platformButtonClass(platform.value))
-const discountClass = computed(() => platformDiscountClass(platform.value))
-const pLabel = computed(() => platformLabel(platform.value))
+const groupName = computed(() => props.plan.group_name || t('payment.groupFallback', { id: props.plan.group_id }))
+const usableGroups = computed<SubscriptionUsableGroup[]>(() => {
+  const ids = props.plan.usable_group_ids ?? []
+  if (ids.length === 0) return [{ id: props.plan.group_id, name: groupName.value, platform: platform.value, status: 'active', rate_multiplier: props.plan.rate_multiplier }]
+  return ids.map(id => {
+    const group = props.plan.usable_groups?.find(group => group.id === id)
+    return group ? { ...group, name: group.name || t('payment.groupFallback', { id }) } : { id, name: t('payment.groupFallback', { id }), platform: '', status: 'unavailable' }
+  })
+})
+
+const displayPlatform = computed(() => {
+  const platforms = [...new Set(usableGroups.value.filter(group => group.status === 'active' && group.platform).map(group => group.platform))]
+  return platforms.length > 1 ? 'composite' : platforms[0] || ''
+})
+const headerAccentClass = computed(() => platformAccentBarClass(displayPlatform.value))
+const headerBorderClass = computed(() => platformBorderClass(displayPlatform.value))
+const headerBadgeClass = computed(() => platformBadgeLightClass(displayPlatform.value))
+const headerTextClass = computed(() => platformTextClass(displayPlatform.value))
+const headerDiscountClass = computed(() => platformDiscountClass(displayPlatform.value))
+
+function usableGroupLabel(group: SubscriptionUsableGroup): string {
+  if (group.status !== 'active') return `${group.name} · ${t('payment.planCard.groupUnavailable')}`
+  const rate = group.rate_multiplier
+  return rate == null ? group.name : `${group.name} · ×${Number(rate.toPrecision(10))}`
+}
 
 const discountText = computed(() => {
   if (!props.plan.original_price || props.plan.original_price <= 0) return ''

@@ -458,6 +458,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 					Message:            safeErr,
 				})
 				return nil, &UpstreamFailoverError{
+					Origin:                    gatewayFailureOriginFromError(err, GatewayFailureOriginUpstream),
 					StatusCode:                http.StatusBadGateway,
 					ResponseBody:              gatewayTransportFailoverBody,
 					RetryableOnSameAccount:    true,
@@ -781,6 +782,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 				}(),
 			})
 			return nil, &UpstreamFailoverError{
+				Origin:                 GatewayFailureOriginUpstream,
 				StatusCode:             resp.StatusCode,
 				ResponseBody:           respBody,
 				RetryableOnSameAccount: ShouldRetryFailoverOnSameAccount(account, resp.StatusCode),
@@ -817,6 +819,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			}(),
 		})
 		return nil, &UpstreamFailoverError{
+			Origin:                 GatewayFailureOriginUpstream,
 			StatusCode:             resp.StatusCode,
 			ResponseBody:           respBody,
 			RetryableOnSameAccount: ShouldRetryFailoverOnSameAccount(account, resp.StatusCode),
@@ -867,7 +870,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 					logger.LegacyPrintf("service.gateway", "Account %d: 400 error, attempting failover", account.ID)
 				}
 				s.handleFailoverSideEffects(ctx, resp, account, reqModel)
-				return nil, &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: respBody}
+				return nil, &UpstreamFailoverError{Origin: GatewayFailureOriginUpstream, StatusCode: resp.StatusCode, ResponseBody: respBody}
 			}
 		}
 		return s.handleErrorResponse(ctx, resp, c, account, reqModel)
@@ -1157,6 +1160,7 @@ func (s *GatewayService) sseStreamErrorEventFailover(ctx context.Context, c *gin
 	)
 
 	return &UpstreamFailoverError{
+		Origin:       GatewayFailureOriginUpstream,
 		StatusCode:   semanticStatus,
 		ResponseBody: body,
 	}

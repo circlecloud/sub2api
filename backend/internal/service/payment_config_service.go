@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"os"
@@ -173,46 +174,78 @@ type UpdateProviderInstanceRequest struct {
 	AllowUserRefund *bool             `json:"allow_user_refund"`
 }
 type CreatePlanRequest struct {
-	GroupID       int64    `json:"group_id"`
-	Name          string   `json:"name"`
-	Description   string   `json:"description"`
-	Price         float64  `json:"price"`
-	OriginalPrice *float64 `json:"original_price"`
-	Currency      string   `json:"currency"`
-	ValidityDays  int      `json:"validity_days"`
-	ValidityUnit  string   `json:"validity_unit"`
-	Features      string   `json:"features"`
-	ProductName   string   `json:"product_name"`
-	ForSale       bool     `json:"for_sale"`
-	SortOrder     int      `json:"sort_order"`
+	UsableGroupIDs []int64  `json:"usable_group_ids"`
+	GroupID        int64    `json:"group_id"`
+	Name           string   `json:"name"`
+	Description    string   `json:"description"`
+	Price          float64  `json:"price"`
+	OriginalPrice  *float64 `json:"original_price"`
+	Currency       string   `json:"currency"`
+	ValidityDays   int      `json:"validity_days"`
+	ValidityUnit   string   `json:"validity_unit"`
+	Features       string   `json:"features"`
+	ProductName    string   `json:"product_name"`
+	ForSale        bool     `json:"for_sale"`
+	ResetEnabled   *bool    `json:"reset_enabled"`
+	SortOrder      int      `json:"sort_order"`
 }
 
 type UpdatePlanRequest struct {
-	GroupID       *int64   `json:"group_id"`
-	Name          *string  `json:"name"`
-	Description   *string  `json:"description"`
-	Price         *float64 `json:"price"`
-	OriginalPrice *float64 `json:"original_price"`
-	Currency      *string  `json:"currency"`
-	ValidityDays  *int     `json:"validity_days"`
-	ValidityUnit  *string  `json:"validity_unit"`
-	Features      *string  `json:"features"`
-	ProductName   *string  `json:"product_name"`
-	ForSale       *bool    `json:"for_sale"`
-	SortOrder     *int     `json:"sort_order"`
+	UsableGroupIDs []int64  `json:"usable_group_ids"`
+	GroupID        *int64   `json:"group_id"`
+	Name           *string  `json:"name"`
+	Description    *string  `json:"description"`
+	Price          *float64 `json:"price"`
+	OriginalPrice  *float64 `json:"original_price"`
+	Currency       *string  `json:"currency"`
+	ValidityDays   *int     `json:"validity_days"`
+	ValidityUnit   *string  `json:"validity_unit"`
+	Features       *string  `json:"features"`
+	ProductName    *string  `json:"product_name"`
+	ForSale        *bool    `json:"for_sale"`
+	ResetEnabled   *bool    `json:"reset_enabled"`
+	SortOrder      *int     `json:"sort_order"`
+}
+
+func decodePlanScopePatch(data []byte, target any) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	if value, ok := fields["usable_group_ids"]; ok && strings.TrimSpace(string(value)) == "null" {
+		return infraerrors.BadRequest("INVALID_USABLE_GROUP_IDS", "usable_group_ids must be an array of positive integers")
+	}
+	return json.Unmarshal(data, target)
+}
+
+func (r *CreatePlanRequest) UnmarshalJSON(data []byte) error {
+	type request CreatePlanRequest
+	return decodePlanScopePatch(data, (*request)(r))
+}
+
+func (r *UpdatePlanRequest) UnmarshalJSON(data []byte) error {
+	type request UpdatePlanRequest
+	return decodePlanScopePatch(data, (*request)(r))
 }
 
 // PaymentConfigService manages payment configuration and CRUD for
 // provider instances, channels, and subscription plans.
 type PaymentConfigService struct {
-	entClient     *dbent.Client
-	settingRepo   SettingRepository
-	encryptionKey []byte
+	entClient               *dbent.Client
+	settingRepo             SettingRepository
+	encryptionKey           []byte
+	groupRepo               GroupRepository
+	subscriptionInvalidator subscriptionGroupInvalidator
+	authCacheInvalidator    APIKeyAuthCacheInvalidator
 }
 
 // NewPaymentConfigService creates a new PaymentConfigService.
-func NewPaymentConfigService(entClient *dbent.Client, settingRepo SettingRepository, encryptionKey []byte) *PaymentConfigService {
-	return &PaymentConfigService{entClient: entClient, settingRepo: settingRepo, encryptionKey: encryptionKey}
+func NewPaymentConfigService(entClient *dbent.Client, settingRepo SettingRepository, encryptionKey []byte, groupRepos ...GroupRepository) *PaymentConfigService {
+	svc := &PaymentConfigService{entClient: entClient, settingRepo: settingRepo, encryptionKey: encryptionKey}
+	if len(groupRepos) > 0 {
+		svc.groupRepo = groupRepos[0]
+	}
+	return svc
 }
 
 // IsPaymentEnabled returns whether the payment system is enabled.

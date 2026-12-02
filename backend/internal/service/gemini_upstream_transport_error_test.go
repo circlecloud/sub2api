@@ -45,6 +45,8 @@ func requireGeminiTransportFailover(t *testing.T, err error) *UpstreamFailoverEr
 	require.Equal(t, http.StatusBadGateway, failoverErr.StatusCode)
 	require.Equal(t, string(geminiTransportFailoverBody), string(failoverErr.ResponseBody))
 	require.True(t, failoverErr.ShouldRetryNextAccount())
+	require.Equal(t, GatewayFailureOriginUpstream, failoverErr.Origin)
+	require.True(t, failoverErr.ShouldRetryNextBillingGroup())
 	require.False(t, failoverErr.RetryableOnSameAccount, "传输层错误不做同账号重试")
 	return failoverErr
 }

@@ -301,8 +301,26 @@
                     }}</span
                   >
                 </div>
+                <div class="mt-0.5 text-gray-400 dark:text-gray-500">
+                  {{ t("admin.groups.subscription.concurrencyShort", { count: getGroupSubscriptionConcurrency(row) }) }}
+                </div>
               </div>
             </div>
+          </template>
+
+          <template #cell-usable_groups="{ row }">
+            <div v-if="row.subscription_type === 'subscription'" class="flex max-w-sm flex-wrap items-center gap-1.5" :data-testid="`group-usable-groups-${row.id}`">
+              <div v-for="target in usableGroupsForRow(row)" :key="target.id" class="inline-flex items-center gap-1">
+                <GroupBadge
+                  :name="target.group?.name || `#${target.id}`"
+                  :platform="target.group?.platform"
+                  :subscription-type="target.group?.subscription_type"
+                  :rate-multiplier="target.group?.rate_multiplier"
+                />
+                <span v-if="target.unavailable" class="text-xs text-amber-600 dark:text-amber-400">{{ t('payment.planCard.groupUnavailable') }}</span>
+              </div>
+            </div>
+            <span v-else class="text-gray-400">—</span>
           </template>
 
           <template #cell-rate_multiplier="{ value }">
@@ -2272,6 +2290,23 @@
             data-tour="group-form-platform"
           />
           <p class="input-hint">{{ t("admin.groups.platformNotEditable") }}</p>
+        </div>
+        <div v-if="!authStore.isSimpleMode && editForm.subscription_type === 'subscription'" data-testid="edit-usable-groups">
+          <GroupSelector
+            v-model="editSelectedAvailableGroupIds"
+            :groups="editUsableGroupOptions"
+            :virtual-groups="[]"
+            :label="t('admin.groups.columns.usableGroups')"
+          />
+          <p class="input-hint">{{ t('admin.groups.usableGroups.editHint') }}</p>
+          <div v-if="editUnavailableGroupIds.length" class="mt-2 flex flex-wrap gap-2">
+            <span v-for="id in editUnavailableGroupIds" :key="id" class="inline-flex items-center gap-1 rounded bg-amber-100 px-2 py-1 text-xs text-amber-800 dark:bg-amber-900/30 dark:text-amber-300">
+              {{ groupIndex.get(id)?.name || `#${id}` }} · {{ t('admin.groups.usableGroups.unavailable') }}
+              <button type="button" :aria-label="t('common.remove')" :data-testid="`edit-remove-usable-group-${id}`" @click="editUsableGroupIds = editUsableGroupIds.filter(value => value !== id)">
+                <Icon name="x" size="sm" />
+              </button>
+            </span>
+          </div>
         </div>
         <template v-if="!authStore.isSimpleMode">
         <!-- 从分组复制账号（编辑时） -->
@@ -4458,6 +4493,8 @@ import GroupRPMOverridesModal from "@/components/admin/group/GroupRPMOverridesMo
 import BulkEditGroupModal from "@/components/admin/group/BulkEditGroupModal.vue";
 import VirtualGroupManager from "@/components/admin/group/VirtualGroupManager.vue";
 import GroupCapacityBadge from "@/components/common/GroupCapacityBadge.vue";
+import GroupBadge from "@/components/common/GroupBadge.vue";
+import GroupSelector from "@/components/common/GroupSelector.vue";
 import ReasoningEffortPolicyFields from "@/components/admin/group/ReasoningEffortPolicyFields.vue";
 import CodexManifestAccountsField from "@/components/admin/group/CodexManifestAccountsField.vue";
 import PricingEntryCard from "@/components/admin/channel/PricingEntryCard.vue";
@@ -4643,6 +4680,7 @@ const columnCatalog = computed(() => {
   const standard: Column[] = [
     ...basic.slice(0, 4),
     { key: "billing_type", label: t("admin.groups.columns.billingType"), sortable: true },
+    { key: "usable_groups", label: t("admin.groups.columns.usableGroups"), sortable: false },
     { key: "rate_multiplier", label: t("admin.groups.columns.rateMultiplier"), sortable: true },
     { key: "is_exclusive", label: t("admin.groups.columns.type"), sortable: true },
     basic[4],
@@ -4992,6 +5030,10 @@ let completeGroupsLoaded = false;
 let completeGroupsRequest: Promise<AdminGroup[]> | null = null;
 // 完整索引请求期间确认的状态，在旧响应落盘时保留。
 const pendingIndexStatusUpdates = new Map<number, AdminGroup["status"]>();
+const groupIndex = computed(() => new Map(
+  [...completeGroups.value, ...groups.value].map((group) => [group.id, group]),
+));
+const bulkEditAllGroups = computed(() => [...groupIndex.value.values()]);
 
 // 列表、单编辑和批量编辑共用完整索引，同轮请求只加载一次。
 const loadCompleteGroups = (refresh = false): Promise<AdminGroup[]> => {
@@ -5018,6 +5060,22 @@ const loadCompleteGroups = (refresh = false): Promise<AdminGroup[]> => {
   return completeGroupsRequest;
 };
 
+const getGroupUsableIds = (group: AdminGroup): number[] =>
+  group.extra?.subscription?.usable_group_ids ?? [];
+
+const isUsableGroupTarget = (source: Pick<AdminGroup, "id" | "platform">, target: AdminGroup): boolean =>
+  (source.id > 0 && target.id === source.id) ||
+  (target.status === "active" && target.subscription_type === "standard" &&
+    (source.platform === "composite" || target.platform === source.platform));
+
+const usableGroupsForRow = (source: AdminGroup) => {
+  const ids = getGroupUsableIds(source);
+  if (ids.length === 0) return [{ id: source.id, group: source, unavailable: false }];
+  return ids.map((id) => {
+    const group = id === source.id ? source : groupIndex.value.get(id);
+    return { id, group, unavailable: !group || !isUsableGroupTarget(source, group) };
+  });
+};
 const virtualGroups = ref<VirtualGroup[]>([]);
 const virtualGroupsLoading = ref(false);
 const {
@@ -6073,6 +6131,7 @@ const loadGroups = async () => {
   abortController = currentController;
   const { signal } = currentController;
   loading.value = true;
+  if (!authStore.isSimpleMode) void loadCompleteGroups(true);
   try {
     const params = buildGroupListParams();
     const memberIds = selectedVirtualGroupMemberIds.value;
@@ -6815,6 +6874,10 @@ const handleEdit = async (group: AdminGroup) => {
         // 无法解析名称时由组件回退展示 #<id>，提示管理员清理脏 ID。
       });
   }
+  editForm.extra = normalizeGroupExtraForm(group);
+  loadedEditUsableGroupIds.value = [...getGroupUsableIds(group)];
+  editUsableGroupIds.value = [...loadedEditUsableGroupIds.value];
+  if (!authStore.isSimpleMode) void loadCompleteGroups();
   // 加载模型路由规则（异步加载账号名称）
   editModelRoutingRules.value = await convertApiFormatToRoutingRules(
     group.model_routing,
@@ -6833,6 +6896,9 @@ const closeEditModal = () => {
   editForm.max_reasoning_effort = "";
   editForm.max_reasoning_effort_over_limit = reasoningEffortOverLimitDowngrade;
   editForm.reasoning_effort_mappings = [];
+  editForm.extra = createDefaultGroupExtra();
+  editUsableGroupIds.value = [];
+  loadedEditUsableGroupIds.value = [];
   editReasoningEffortPolicyRef.value?.resetValidation();
   editModelRoutingRules.value = [];
   editForm.copy_accounts_from_group_ids = [];
@@ -6869,6 +6935,14 @@ const closeEditModal = () => {
 
 const handleUpdateGroup = async () => {
   if (!editingGroup.value) return;
+  if (
+    !authStore.isSimpleMode && editForm.subscription_type === "subscription" &&
+    (editUsableGroupsChanged.value || editForm.platform !== editingGroup.value.platform) &&
+    editUnavailableGroupIds.value.length > 0
+  ) {
+    appStore.showError(t("admin.groups.usableGroups.removeUnavailable"));
+    return;
+  }
   if (!editForm.name.trim()) {
     appStore.showError(t("admin.groups.nameRequired"));
     return;

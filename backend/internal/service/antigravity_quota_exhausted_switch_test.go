@@ -89,6 +89,56 @@ func TestAntigravityRetryLoop_QuotaExhausted_SwitchesWithoutSameAccountRetries(t
 	require.Contains(t, events[0].Message, "exhausted your capacity")
 }
 
+func TestAntigravityRetryLoop_QuotaExhausted_PreservesUpstreamBillingGroupFailover(t *testing.T) {
+	setupBare429Test(t)
+
+	for _, tc := range []struct {
+		name          string
+		body          string
+		allowOverages bool
+		upstreamCalls int
+	}{
+		{name: "quota reset delay", body: quotaExhaustedAntigravity429Body, upstreamCalls: 1},
+		{name: "message only", body: quotaExhaustedMessageOnly429Body, upstreamCalls: 1},
+		{name: "credits retry failed", body: quotaExhaustedAntigravity429Body, allowOverages: true, upstreamCalls: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newBare429TestContext()
+			account := bare429Account(61)
+			if tc.allowOverages {
+				account.Type = AccountTypeOAuth
+				account.Extra = map[string]any{"allow_overages": true}
+			}
+
+			out := runQuotaExhaustedLoop(t, c, account, tc.body, []byte(`{"model":"gemini-4-argon-high","request":{}}`))
+			switchErr, ok := IsAntigravityAccountSwitchError(out.err)
+			require.True(t, ok, "got %v", out.err)
+			require.Equal(t, GatewayFailureOriginUpstream, switchErr.Origin)
+			require.Equal(t, tc.upstreamCalls, out.calls)
+			require.Equal(t, 1, out.cooled)
+
+			wrapped := fmt.Errorf("wrapped: %w", out.err)
+			var compatFailover *UpstreamFailoverError
+			require.ErrorAs(t, (&AntigravityGatewayService{}).handleAntigravityCompatTransportError(c, wrapped), &compatFailover)
+			for _, path := range []struct {
+				name     string
+				failover *UpstreamFailoverError
+			}{
+				{name: "compat", failover: compatFailover},
+				{name: "claude retry", failover: antigravityRetrySwitchToFailover(c, account, wrapped)},
+			} {
+				t.Run(path.name, func(t *testing.T) {
+					require.NotNil(t, path.failover)
+					require.Equal(t, GatewayFailureOriginUpstream, path.failover.Origin)
+					require.Equal(t, http.StatusServiceUnavailable, path.failover.StatusCode)
+					require.True(t, path.failover.ShouldRetryNextAccount())
+					require.True(t, path.failover.ShouldRetryNextBillingGroup(), "upstream quota exhaustion must allow the next billing group after account failover is exhausted")
+				})
+			}
+		})
+	}
+}
+
 // 只有 message 的 QUOTA_EXHAUSTED 同时是裸 429：立即切换，但仍遵守"一个请求最多冷却一个账号"。
 func TestAntigravityRetryLoop_MessageOnlyQuotaExhausted_KeepsBare429Scope(t *testing.T) {
 	setupBare429Test(t)
@@ -164,11 +214,16 @@ func TestAntigravityRetrySwitchToFailover(t *testing.T) {
 	c := newBare429TestContext()
 	account := bare429Account(51)
 
-	switchErr := &AntigravityAccountSwitchError{OriginalAccountID: 51, RateLimitedModel: "m", IsStickySession: true}
-	failover := antigravityRetrySwitchToFailover(c, account, fmt.Errorf("wrapped: %w", switchErr))
-	require.NotNil(t, failover)
-	require.Equal(t, http.StatusServiceUnavailable, failover.StatusCode)
-	require.True(t, failover.ForceCacheBilling)
+	for _, origin := range []GatewayFailureOrigin{GatewayFailureOriginUpstream, GatewayFailureOriginLocal, GatewayFailureOriginUnknown} {
+		switchErr := &AntigravityAccountSwitchError{Origin: origin, OriginalAccountID: 51, RateLimitedModel: "m", IsStickySession: true}
+		failover := antigravityRetrySwitchToFailover(c, account, fmt.Errorf("wrapped: %w", switchErr))
+		require.NotNil(t, failover)
+		require.Equal(t, origin, failover.Origin)
+		require.Equal(t, http.StatusServiceUnavailable, failover.StatusCode)
+		require.True(t, failover.ForceCacheBilling)
+		require.True(t, failover.ShouldRetryNextAccount())
+		require.Equal(t, origin == GatewayFailureOriginUpstream, failover.ShouldRetryNextBillingGroup(), "origin=%q", origin)
+	}
 
 	require.Nil(t, antigravityRetrySwitchToFailover(c, account, errors.New("dial tcp: timeout")))
 	require.Nil(t, antigravityRetrySwitchToFailover(c, account, nil))

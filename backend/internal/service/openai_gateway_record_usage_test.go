@@ -33,11 +33,14 @@ func (s *openAIRecordUsageLogRepoStub) Create(ctx context.Context, log *UsageLog
 type openAIRecordUsageBillingRepoStub struct {
 	UsageBillingRepository
 
-	result     *UsageBillingApplyResult
-	err        error
-	calls      int
-	lastCmd    *UsageBillingCommand
-	lastCtxErr error
+	result           *UsageBillingApplyResult
+	err              error
+	calls            int
+	lastCmd          *UsageBillingCommand
+	lastCtxErr       error
+	balanceRepo      UserRepository
+	subscriptionRepo UserSubscriptionRepository
+	accountRepo      func() AccountRepository
 }
 
 type openAIRecordUsageAccountRepoStub struct {
@@ -58,10 +61,67 @@ func (s *openAIRecordUsageBillingRepoStub) Apply(ctx context.Context, cmd *Usage
 	if s.err != nil {
 		return nil, s.err
 	}
+	result := &UsageBillingApplyResult{Applied: true}
 	if s.result != nil {
-		return s.result, nil
+		clone := *s.result
+		result = &clone
 	}
-	return &UsageBillingApplyResult{Applied: true}, nil
+	if result.Applied && cmd.SelectFundingSource {
+		if result.ActualCost == 0 {
+			result.ActualCost = cmd.ActualCost
+		}
+		if result.NewBalance == nil && cmd.SubscriptionID != nil && cmd.SubscriptionCost > 0 && result.SubscriptionID == nil {
+			result.BillingType = BillingTypeSubscription
+			result.SubscriptionID = cmd.SubscriptionID
+			groupID := cmd.ActualGroupID
+			result.SubscriptionGroupID = &groupID
+		}
+	}
+	if result.Applied {
+		if cmd.SubscriptionCost > 0 && cmd.SubscriptionID != nil && s.subscriptionRepo != nil {
+			if err := s.subscriptionRepo.IncrementUsage(ctx, *cmd.SubscriptionID, cmd.SubscriptionCost); err != nil {
+				return nil, err
+			}
+		} else if cmd.BalanceCost > 0 && s.balanceRepo != nil {
+			if err := s.balanceRepo.DeductBalance(ctx, cmd.UserID, cmd.BalanceCost); err != nil {
+				return nil, err
+			}
+		}
+		if cmd.AccountQuotaCost > 0 && s.accountRepo != nil && s.accountRepo() != nil {
+			if err := s.accountRepo().IncrementQuotaUsed(ctx, cmd.AccountID, cmd.AccountQuotaCost); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return result, nil
+}
+
+type openAIRecordUsageDedupBillingRepoStub struct {
+	UsageBillingRepository
+
+	fingerprints map[string]string
+	calls        int
+	lastCmd      *UsageBillingCommand
+	requestIDs   []string
+}
+
+func (s *openAIRecordUsageDedupBillingRepoStub) Apply(_ context.Context, cmd *UsageBillingCommand) (*UsageBillingApplyResult, error) {
+	s.calls++
+	s.lastCmd = cmd
+	cmd.Normalize()
+	s.requestIDs = append(s.requestIDs, cmd.RequestID)
+	if s.fingerprints == nil {
+		s.fingerprints = make(map[string]string)
+	}
+	key := cmd.RequestID + "|" + strconv.FormatInt(cmd.APIKeyID, 10)
+	if existing, ok := s.fingerprints[key]; ok {
+		if existing != cmd.RequestFingerprint {
+			return nil, ErrUsageBillingRequestConflict
+		}
+		return &UsageBillingApplyResult{Applied: false}, nil
+	}
+	s.fingerprints[key] = cmd.RequestFingerprint
+	return &UsageBillingApplyResult{Applied: true, BillingType: cmd.BillingType, SubscriptionID: cmd.SubscriptionID, ActualCost: cmd.ActualCost}, nil
 }
 
 func TestOpenAIGatewayServiceRecordUsage_RejectsNilInput(t *testing.T) {
@@ -493,10 +553,13 @@ func TestOpenAIGatewayServiceRecordUsage_KiroCreditChannelPricingOverridesDefaul
 type openAIRecordUsageUserRepoStub struct {
 	UserRepository
 
-	deductCalls int
-	deductErr   error
-	lastAmount  float64
-	lastCtxErr  error
+	deductCalls      int
+	deductErr        error
+	lastAmount       float64
+	lastCtxErr       error
+	balanceRepo      UserRepository
+	subscriptionRepo UserSubscriptionRepository
+	accountRepo      func() AccountRepository
 }
 
 func (s *openAIRecordUsageUserRepoStub) DeductBalance(ctx context.Context, id int64, amount float64) error {
@@ -633,6 +696,7 @@ func newOpenAIRecordUsageServiceForTest(usageRepo UsageLogRepository, userRepo U
 		nil,
 		nil,
 	)
+	svc.usageBillingRepo = &openAIRecordUsageBillingRepoStub{balanceRepo: userRepo, subscriptionRepo: subRepo, accountRepo: func() AccountRepository { return svc.accountRepo }}
 	svc.userGroupRateResolver = newUserGroupRateResolver(
 		rateRepo,
 		nil,
@@ -1243,7 +1307,7 @@ func TestOpenAIGatewayServiceRecordUsage_DuplicateUsageLogSkipsBilling(t *testin
 
 	require.NoError(t, err)
 	require.Equal(t, 1, billingRepo.calls)
-	require.Equal(t, 1, usageRepo.calls)
+	require.Zero(t, usageRepo.calls, "dedup does not write a new guessed usage log")
 	require.Equal(t, 0, userRepo.deductCalls)
 	require.Equal(t, 0, subRepo.incrementCalls)
 }
@@ -1277,7 +1341,7 @@ func TestOpenAIGatewayServiceRecordUsage_DuplicateBillingKeySkipsBillingWithRepo
 
 	require.NoError(t, err)
 	require.Equal(t, 1, billingRepo.calls)
-	require.Equal(t, 1, usageRepo.calls)
+	require.Zero(t, usageRepo.calls, "dedup must skip log and quota effects")
 	require.Equal(t, 0, userRepo.deductCalls)
 	require.Equal(t, 0, subRepo.incrementCalls)
 	require.Equal(t, 0, quotaSvc.quotaCalls)
@@ -1402,7 +1466,10 @@ func TestOpenAIGatewayServiceRecordUsage_UsageLogWriteErrorDoesNotSkipBilling(t 
 	require.Equal(t, 1, usageRepo.calls)
 	require.Equal(t, 1, userRepo.deductCalls)
 	require.Equal(t, 0, subRepo.incrementCalls)
-	require.Equal(t, 1, quotaSvc.quotaCalls)
+	require.Zero(t, quotaSvc.quotaCalls)
+	atomicBilling := svc.usageBillingRepo.(*openAIRecordUsageBillingRepoStub)
+	require.Equal(t, usageRepo.lastLog.ActualCost, atomicBilling.lastCmd.APIKeyQuotaCost)
+	require.NoError(t, atomicBilling.lastCtxErr)
 }
 
 func TestOpenAIGatewayServiceRecordUsage_BillingUsesDetachedContext(t *testing.T) {
@@ -1435,7 +1502,10 @@ func TestOpenAIGatewayServiceRecordUsage_BillingUsesDetachedContext(t *testing.T
 	require.NoError(t, err)
 	require.Equal(t, 1, userRepo.deductCalls)
 	require.NoError(t, userRepo.lastCtxErr)
-	require.Equal(t, 1, quotaSvc.quotaCalls)
+	require.Zero(t, quotaSvc.quotaCalls)
+	atomicBilling := svc.usageBillingRepo.(*openAIRecordUsageBillingRepoStub)
+	require.Equal(t, usageRepo.lastLog.ActualCost, atomicBilling.lastCmd.APIKeyQuotaCost)
+	require.NoError(t, atomicBilling.lastCtxErr)
 	require.NoError(t, quotaSvc.lastQuotaCtxErr)
 }
 
@@ -1617,6 +1687,22 @@ func TestOpenAIGatewayServiceRecordUsage_GeneratesRequestIDWhenAllSourcesMissing
 	require.Equal(t, billingRepo.lastCmd.RequestID, usageRepo.lastLog.RequestID)
 }
 
+func TestOpenAIGatewayServiceRecordUsage_FingerprintConflictDoesNotWriteUsageLog(t *testing.T) {
+	usageRepo := &openAIRecordUsageLogRepoStub{}
+	billingRepo := &openAIRecordUsageBillingRepoStub{err: ErrUsageBillingRequestConflict}
+	userRepo := &openAIRecordUsageUserRepoStub{}
+	svc := newOpenAIRecordUsageServiceWithBillingRepoForTest(usageRepo, billingRepo, userRepo, &openAIRecordUsageSubRepoStub{}, nil)
+	result, err := svc.RecordUsageWithResult(context.Background(), &OpenAIRecordUsageInput{
+		Result: &OpenAIForwardResult{RequestID: "openai-conflict", Usage: OpenAIUsage{InputTokens: 8, OutputTokens: 4}, Model: "gpt-5.1", Duration: time.Second},
+		APIKey: &APIKey{ID: 10048}, User: &User{ID: 20048}, Account: &Account{ID: 30048},
+	})
+	require.ErrorIs(t, err, ErrUsageBillingRequestConflict)
+	require.Nil(t, result)
+	require.Equal(t, 1, billingRepo.calls)
+	require.Zero(t, usageRepo.calls)
+	require.Zero(t, userRepo.deductCalls)
+}
+
 func TestOpenAIGatewayServiceRecordUsage_BillingErrorWritesUnsettledUsageLog(t *testing.T) {
 	usageRepo := &openAIRecordUsageLogRepoStub{}
 	billingErr := errors.New("billing tx failed")
@@ -1677,10 +1763,13 @@ func TestOpenAIGatewayServiceRecordUsage_UpdatesAPIKeyQuotaWhenConfigured(t *tes
 	})
 
 	require.NoError(t, err)
-	require.Equal(t, 1, quotaSvc.quotaCalls)
+	require.Zero(t, quotaSvc.quotaCalls)
+	atomicBilling := svc.usageBillingRepo.(*openAIRecordUsageBillingRepoStub)
+	require.Equal(t, usageRepo.lastLog.ActualCost, atomicBilling.lastCmd.APIKeyQuotaCost)
+	require.NoError(t, atomicBilling.lastCtxErr)
 	require.Equal(t, 0, quotaSvc.rateLimitCalls)
 	expected := expectedOpenAICost(t, svc, "gpt-5.1", usage, 1.1)
-	require.InDelta(t, expected.ActualCost, quotaSvc.lastAmount, 1e-12)
+	require.InDelta(t, QuantizeUsageBillingAmount(expected.ActualCost), atomicBilling.lastCmd.APIKeyQuotaCost, 1e-12)
 }
 
 func TestOpenAIGatewayServiceRecordUsage_ClampsActualInputTokensToZero(t *testing.T) {
@@ -2469,7 +2558,7 @@ func TestOpenAIGatewayServiceRecordUsage_ChannelMappedDoesNotOverrideBillingMode
 
 	require.NoError(t, err)
 	require.NotNil(t, usageRepo.lastLog)
-	require.Equal(t, expectedCost.ActualCost, usageRepo.lastLog.ActualCost)
+	require.Equal(t, QuantizeUsageBillingAmount(expectedCost.ActualCost), usageRepo.lastLog.ActualCost)
 	require.True(t, usageRepo.lastLog.ActualCost > 0, "cost must not be zero")
 }
 
@@ -2510,7 +2599,7 @@ func TestOpenAIGatewayServiceRecordUsage_ChannelMappedOverridesBillingModelWhenM
 
 	require.NoError(t, err)
 	require.NotNil(t, usageRepo.lastLog)
-	require.Equal(t, expectedCost.ActualCost, usageRepo.lastLog.ActualCost)
+	require.Equal(t, QuantizeUsageBillingAmount(expectedCost.ActualCost), usageRepo.lastLog.ActualCost)
 	require.True(t, usageRepo.lastLog.ActualCost > 0, "cost must not be zero")
 }
 

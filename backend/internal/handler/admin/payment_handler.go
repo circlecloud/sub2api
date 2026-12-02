@@ -297,33 +297,40 @@ func (h *PaymentHandler) ListPlans(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
-	groupInfo := h.configService.GetGroupInfoMap(c.Request.Context(), plans)
+	groupInfo, err := h.configService.GetGroupInfoMap(c.Request.Context(), plans)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
 	response.Success(c, adminSubscriptionPlansForResponse(plans, groupInfo))
 }
 
 type AdminSubscriptionPlanResult struct {
-	ID              int64     `json:"id"`
-	GroupID         int64     `json:"group_id"`
-	GroupPlatform   string    `json:"group_platform,omitempty"`
-	GroupName       string    `json:"group_name,omitempty"`
-	RateMultiplier  float64   `json:"rate_multiplier,omitempty"`
-	DailyLimitUSD   *float64  `json:"daily_limit_usd,omitempty"`
-	WeeklyLimitUSD  *float64  `json:"weekly_limit_usd,omitempty"`
-	MonthlyLimitUSD *float64  `json:"monthly_limit_usd,omitempty"`
-	ModelScopes     []string  `json:"supported_model_scopes,omitempty"`
-	Name            string    `json:"name"`
-	Description     string    `json:"description"`
-	Price           float64   `json:"price"`
-	OriginalPrice   *float64  `json:"original_price,omitempty"`
-	Currency        string    `json:"currency,omitempty"`
-	ValidityDays    int       `json:"validity_days"`
-	ValidityUnit    string    `json:"validity_unit"`
-	Features        string    `json:"features"`
-	ProductName     string    `json:"product_name"`
-	ForSale         bool      `json:"for_sale"`
-	SortOrder       int       `json:"sort_order"`
-	CreatedAt       time.Time `json:"created_at,omitempty"`
-	UpdatedAt       time.Time `json:"updated_at,omitempty"`
+	UsableGroupIDs  []int64                           `json:"usable_group_ids"`
+	UsableGroups    []service.SubscriptionUsableGroup `json:"usable_groups"`
+	ID              int64                             `json:"id"`
+	GroupID         int64                             `json:"group_id"`
+	GroupPlatform   string                            `json:"group_platform,omitempty"`
+	GroupName       string                            `json:"group_name,omitempty"`
+	RateMultiplier  float64                           `json:"rate_multiplier,omitempty"`
+	DailyLimitUSD   *float64                          `json:"daily_limit_usd,omitempty"`
+	WeeklyLimitUSD  *float64                          `json:"weekly_limit_usd,omitempty"`
+	MonthlyLimitUSD *float64                          `json:"monthly_limit_usd,omitempty"`
+	ModelScopes     []string                          `json:"supported_model_scopes,omitempty"`
+	Name            string                            `json:"name"`
+	Description     string                            `json:"description"`
+	Price           float64                           `json:"price"`
+	OriginalPrice   *float64                          `json:"original_price,omitempty"`
+	Currency        string                            `json:"currency,omitempty"`
+	ValidityDays    int                               `json:"validity_days"`
+	ValidityUnit    string                            `json:"validity_unit"`
+	Features        string                            `json:"features"`
+	ProductName     string                            `json:"product_name"`
+	ForSale         bool                              `json:"for_sale"`
+	ResetEnabled    bool                              `json:"reset_enabled"`
+	SortOrder       int                               `json:"sort_order"`
+	CreatedAt       time.Time                         `json:"created_at,omitempty"`
+	UpdatedAt       time.Time                         `json:"updated_at,omitempty"`
 }
 
 func adminSubscriptionPlansForResponse(plans []*dbent.SubscriptionPlan, groupInfo map[int64]service.PlanGroupInfo) []AdminSubscriptionPlanResult {
@@ -334,6 +341,8 @@ func adminSubscriptionPlansForResponse(plans []*dbent.SubscriptionPlan, groupInf
 		}
 		gi := groupInfo[p.GroupID]
 		result = append(result, AdminSubscriptionPlanResult{
+			UsableGroupIDs:  gi.UsableGroupIDs,
+			UsableGroups:    gi.UsableGroups,
 			ID:              int64(p.ID),
 			GroupID:         p.GroupID,
 			GroupPlatform:   gi.Platform,

@@ -109,6 +109,25 @@ func TestKiroGatewayService_ConfiguredCatalogModelForwarding(t *testing.T) {
 	}
 }
 
+func TestKiroGatewayService_ClientErrorPreservesFailureOrigin(t *testing.T) {
+	for _, origin := range []GatewayFailureOrigin{GatewayFailureOriginLocal, GatewayFailureOriginUpstream, GatewayFailureOriginUnknown} {
+		for _, cause := range []error{
+			&kiro.HTTPStatusError{StatusCode: http.StatusServiceUnavailable, Body: `{"message":"overloaded"}`},
+			fmt.Errorf("transport unavailable"),
+		} {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			err := (&KiroGatewayService{}).handleKiroClientError(context.Background(), c, &Account{ID: 1, Platform: PlatformKiro}, cause, true, origin)
+			var failoverErr *UpstreamFailoverError
+			require.ErrorAs(t, err, &failoverErr)
+			require.Equal(t, origin, failoverErr.Origin)
+			require.True(t, failoverErr.ShouldRetryNextAccount())
+			require.True(t, failoverErr.RetryableOnSameAccount)
+			require.True(t, failoverErr.ForceCacheBilling)
+			require.Equal(t, origin == GatewayFailureOriginUpstream, failoverErr.ShouldRetryNextBillingGroup())
+		}
+	}
+}
+
 func TestKiroGatewayService_ForwardAnthropic_NonStreamingAggregatesEventStream(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -1015,6 +1034,8 @@ func TestKiroGatewayService_ForwardAsResponses_FreeSubscriptionRejectsPaidOnlyRe
 	require.ErrorAs(t, err, &failoverErr)
 	require.Equal(t, http.StatusPaymentRequired, failoverErr.StatusCode)
 	require.Equal(t, "model_selection", failoverErr.Phase)
+	require.Equal(t, GatewayFailureOriginLocal, failoverErr.Origin)
+	require.False(t, failoverErr.ShouldRetryNextBillingGroup())
 	require.Equal(t, int32(0), upstreamCalls.Load())
 }
 

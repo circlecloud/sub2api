@@ -143,6 +143,7 @@
 import { ref, reactive, computed, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
+import { useAuthStore } from '@/stores'
 import { adminPaymentAPI } from '@/api/admin/payment'
 import type { AdminPaymentConfig } from '@/api/admin/payment'
 import { extractApiErrorMessage } from '@/utils/apiError'
@@ -153,6 +154,7 @@ import BaseDialog from '@/components/common/BaseDialog.vue'
 import Select from '@/components/common/Select.vue'
 import Icon from '@/components/icons/Icon.vue'
 import GroupBadge from '@/components/common/GroupBadge.vue'
+import GroupSelector from '@/components/common/GroupSelector.vue'
 import { platformTextClass } from '@/utils/platformColors'
 
 const props = defineProps<{
@@ -169,6 +171,7 @@ const emit = defineEmits<{
 
 const { t } = useI18n()
 const appStore = useAppStore()
+const authStore = useAuthStore()
 
 const saving = ref(false)
 const planForm = reactive({
@@ -216,6 +219,41 @@ const groupOptions = computed(() =>
 const selectedGroupInfo = computed(() => {
   if (!planForm.group_id) return null
   return props.groups.find(g => g.id === planForm.group_id) || null
+})
+
+const usableGroupOptions = computed(() => props.groups.filter(group =>
+  selectedGroupInfo.value != null && (!authStore.isSimpleMode || group.platform !== 'composite') && (
+    (selectedGroupInfo.value.id > 0 && group.id === selectedGroupInfo.value.id)
+    || (group.subscription_type === 'standard' && group.status === 'active'
+      && (selectedGroupInfo.value.platform === 'composite' || group.platform === selectedGroupInfo.value.platform))
+  )
+))
+const unavailableGroupIds = computed(() => planForm.usable_group_ids.filter(id => !usableGroupOptions.value.some(group => group.id === id)))
+const selectedAvailableGroupIds = computed({
+  get: () => planForm.usable_group_ids.filter(id => usableGroupOptions.value.some(group => group.id === id)),
+  set: (ids: number[]) => { planForm.usable_group_ids = [...new Set([...unavailableGroupIds.value, ...ids])] },
+})
+const loadedUsableGroupIds = ref<number[]>([])
+const usableGroupsChanged = computed(() => planForm.usable_group_ids.length !== loadedUsableGroupIds.value.length || planForm.usable_group_ids.some(id => !loadedUsableGroupIds.value.includes(id)))
+
+function unavailableGroupName(id: number): string {
+  return props.groups.find(group => group.id === id)?.name
+    || props.plan?.usable_groups?.find(group => group.id === id)?.name
+    || t('payment.groupFallback', { id })
+}
+
+function loadUsableGroups() {
+  const group = selectedGroupInfo.value
+  const ids = group
+    ? group.extra?.subscription?.usable_group_ids ?? []
+    : props.plan?.group_id === planForm.group_id ? props.plan.usable_group_ids ?? [] : []
+  loadedUsableGroupIds.value = [...ids]
+  planForm.usable_group_ids = [...ids]
+}
+
+watch(() => planForm.group_id, loadUsableGroups, { flush: 'sync' })
+watch(() => props.groups, () => {
+  if (props.show && !usableGroupsChanged.value) loadUsableGroups()
 })
 
 function roundCnyAmount(value: number): number {
@@ -279,7 +317,8 @@ watch(() => props.show, (visible) => {
     })
     planFeaturesText.value = ''
   }
-})
+  loadUsableGroups()
+}, { immediate: true })
 
 /** Build request payload with snake_case keys matching backend JSON tags */
 function buildPlanPayload() {
@@ -288,6 +327,7 @@ function buildPlanPayload() {
     name: planForm.name,
     product_name: planForm.product_name.trim(),
     group_id: planForm.group_id,
+    ...(!props.plan || usableGroupsChanged.value ? { usable_group_ids: [...planForm.usable_group_ids] } : {}),
     description: planForm.description,
     price: planForm.price,
     original_price: planForm.original_price || 0,

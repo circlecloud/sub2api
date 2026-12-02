@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	middleware "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
@@ -67,6 +68,28 @@ func bindOpenAIIDEExtensionEventAllowance(c *gin.Context, h *OpenAIGatewayHandle
 	bindIDEExtensionEventAllowance(c, h.gatewayService)
 }
 
+type ideExtensionEventAllowance interface {
+	ShouldSendIDEExtensionEvents(context.Context, string) bool
+}
+
+func bindIDEExtensionEventAllowance(c *gin.Context, settings ideExtensionEventAllowance) {
+	allowed := c != nil && c.Request != nil && settings != nil &&
+		settings.ShouldSendIDEExtensionEvents(c.Request.Context(), strings.TrimSpace(c.GetHeader("User-Agent")))
+	setOpenAIIDEExtensionEventsAllowed(c, allowed)
+}
+
+func (h *GatewayHandler) bindIDEExtensionEventAllowance(c *gin.Context) {
+	if h != nil && h.settingService != nil {
+		bindIDEExtensionEventAllowance(c, h.settingService)
+	} else if h != nil && h.openAIGatewayService != nil {
+		bindIDEExtensionEventAllowance(c, h.openAIGatewayService)
+	} else {
+		setOpenAIIDEExtensionEventsAllowed(c, false)
+	}
+}
+
+const gatewayInitialQuotaStateKey = "gateway_initial_quota_state"
+
 // Optional usage detail must not delay a stream beyond a short metadata lookup.
 const gatewayInitialQuotaUsageStatsTimeout = 500 * time.Millisecond
 
@@ -81,6 +104,17 @@ func (p gatewayQuotaRequestUsageStatsProvider) GetUserActualCostSummary(_ contex
 	return p.provider.GetUserActualCostSummary(ctx, userID, dayStart, weekStart, monthStart, endTime)
 }
 
+// After a partial prefix, restoration still removes the injector, but leaves a
+// terminal write guard so handler fallbacks cannot append to the damaged frame.
+type gatewayInitialQuotaFailedWriter struct {
+	gin.ResponseWriter
+	err error
+}
+
+func (w *gatewayInitialQuotaFailedWriter) Write([]byte) (int, error)       { return 0, w.err }
+func (w *gatewayInitialQuotaFailedWriter) WriteString(string) (int, error) { return 0, w.err }
+func (w *gatewayInitialQuotaFailedWriter) Unwrap() http.ResponseWriter     { return w.ResponseWriter }
+
 // The state belongs to the request, not an account attempt. In particular, a
 // partial prefix must never be retried or followed by another SSE frame.
 type gatewayInitialQuotaState struct {
@@ -93,6 +127,49 @@ type gatewayInitialQuotaWriter struct {
 	context            *gin.Context
 	state              *gatewayInitialQuotaState
 	usageStatsProvider openAIQuotaBalanceUsageStatsProvider
+}
+
+func (h *GatewayHandler) wrapGatewayStreamInitialEvents(c *gin.Context, stream bool) func() {
+	var provider openAIQuotaBalanceUsageStatsProvider
+	if h != nil {
+		provider = h.usageService
+	}
+	return wrapGatewayStreamInitialEvents(c, stream, provider)
+}
+
+// Install only around a Forward (or local mock stream), after queue admission.
+// The captured writer is downstream of any protocol conversion in Forward.
+func wrapGatewayStreamInitialEvents(c *gin.Context, stream bool, provider openAIQuotaBalanceUsageStatsProvider) func() {
+	if c == nil || c.Writer == nil || !stream || !openAIIDEExtensionEventsAllowedForGin(c) {
+		return func() {}
+	}
+	value, _ := c.Get(gatewayInitialQuotaStateKey)
+	state, _ := value.(*gatewayInitialQuotaState)
+	if state == nil {
+		state = &gatewayInitialQuotaState{}
+		c.Set(gatewayInitialQuotaStateKey, state)
+	}
+	original := c.Writer
+	c.Writer = &gatewayInitialQuotaWriter{
+		ResponseWriter: original, context: c, state: state,
+		usageStatsProvider: provider,
+	}
+	return func() {
+		if err := state.writeErr; err != nil {
+			c.Writer = &gatewayInitialQuotaFailedWriter{ResponseWriter: original, err: err}
+		} else {
+			c.Writer = original
+		}
+	}
+}
+
+func gatewayStreamInitialQuotaBytes(c *gin.Context) int {
+	value, _ := c.Get(gatewayInitialQuotaStateKey)
+	state, _ := value.(*gatewayInitialQuotaState)
+	if state == nil {
+		return 0
+	}
+	return state.writtenBytes
 }
 
 func (w *gatewayInitialQuotaWriter) writeInitialQuota() error {
@@ -140,6 +217,36 @@ func (w *gatewayInitialQuotaWriter) writeInitialQuota() error {
 	}
 	w.state.writeErr = err
 	return err
+}
+
+func (w *gatewayInitialQuotaWriter) Write(data []byte) (int, error) {
+	if len(data) > 0 {
+		if err := w.writeInitialQuota(); err != nil {
+			return 0, err
+		}
+	}
+	n, err := w.ResponseWriter.Write(data)
+	if err == nil && n != len(data) {
+		err = io.ErrShortWrite
+	}
+	return n, err
+}
+
+func (w *gatewayInitialQuotaWriter) WriteString(data string) (int, error) {
+	if len(data) > 0 {
+		if err := w.writeInitialQuota(); err != nil {
+			return 0, err
+		}
+	}
+	n, err := w.ResponseWriter.WriteString(data)
+	if err == nil && n != len(data) {
+		err = io.ErrShortWrite
+	}
+	return n, err
+}
+
+func (w *gatewayInitialQuotaWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }
 
 func bindOpenAIStreamQueueNotifier(c *gin.Context, streamStarted *bool) {

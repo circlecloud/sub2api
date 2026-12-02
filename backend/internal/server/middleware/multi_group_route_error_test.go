@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -186,6 +187,36 @@ func TestMultiGroupRouteProtocolForPathMatchesRegisteredImageRoutes(t *testing.T
 	} {
 		t.Run("unregistered "+path, func(t *testing.T) {
 			require.Empty(t, multiGroupRouteProtocolForPath(path))
+		})
+	}
+}
+
+func TestAuthMultiGroupSummaryCapturesOriginalModelAcrossProtocols(t *testing.T) {
+	for _, tc := range []struct {
+		path  string
+		write func(*gin.Context, *service.APIKeyGroupRouteState) bool
+	}{
+		{"/v1/responses", abortWithMultiGroupRouteState},
+		{"/v1/messages", abortWithMultiGroupRouteState},
+		{"/v1beta/models/gemini:generateContent", abortWithGoogleMultiGroupRouteState},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			state := service.NewAPIKeyGroupRouteState([]*service.Group{{ID: 19, Name: "hidden-one"}, {ID: 21, Name: "hidden-two"}})
+			for i := range state.Statuses {
+				state.RecordFailure(i, service.GroupFailurePhaseSelector, service.GroupFailureCodeDisabled, "", nil)
+			}
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(`{"model":"gpt-6.1-sol"}`))
+			require.True(t, tc.write(c, state))
+			require.Equal(t, http.StatusForbidden, w.Code)
+			var payload map[string]any
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &payload))
+			err := payload["error"].(map[string]any)
+			require.Equal(t, "模型 gpt-6.1-sol 无可用分组", err["message"])
+			require.Empty(t, err["metadata"].(map[string]any)["group_failures"])
+			require.Contains(t, w.Body.String(), `"group_failures":[]`)
+			require.NotContains(t, w.Body.String(), "hidden-")
 		})
 	}
 }

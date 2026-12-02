@@ -1,5 +1,6 @@
 insufficient_balance: 账户余额不足，请充值后重试
 messages:
+  INSUFFICIENT_SUBSCRIPTION_FUNDING: 余额不足，请充值或等待订阅额度重置
   API_KEY_QUOTA_EXHAUSTED: API key 额度已用完
   API_KEY_EXPIRED: API key 已过期
   API_KEY_RATE_5H_EXCEEDED: API Key 5 小时限额已用完

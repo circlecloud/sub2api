@@ -155,6 +155,7 @@ func (s *GatewayService) ForwardAsChatCompletions(
 					Message:            safeErr,
 				})
 				return nil, &UpstreamFailoverError{
+					Origin:                    gatewayFailureOriginFromError(err, GatewayFailureOriginUpstream),
 					StatusCode:                http.StatusBadGateway,
 					ResponseBody:              gatewayTransportFailoverBody,
 					RetryableOnSameAccount:    true,
@@ -205,6 +206,7 @@ func (s *GatewayService) ForwardAsChatCompletions(
 				Message:            upstreamMsg,
 			})
 			return nil, &UpstreamFailoverError{
+				Origin:                 GatewayFailureOriginUpstream,
 				StatusCode:             resp.StatusCode,
 				ResponseBody:           respBody,
 				RetryableOnSameAccount: !shouldDisable && account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),

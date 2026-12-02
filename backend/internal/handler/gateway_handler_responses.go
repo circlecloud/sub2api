@@ -21,6 +21,7 @@ import (
 // This converts Responses API requests to Anthropic format, forwards to Anthropic
 // upstream, and converts responses back to Responses format.
 func (h *GatewayHandler) Responses(c *gin.Context) {
+	h.bindIDEExtensionEventAllowance(c)
 	streamStarted := false
 
 	requestStart := time.Now()
@@ -76,6 +77,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		return
 	}
 	reqModel := modelResult.String()
+	clientRequestModel := clientRequestedModel(c, reqModel)
 	bindRequestedReasoningEffort(c, body, reqModel)
 	ensureCompositeTargetPlatform(c, apiKey, reqModel)
 	if !compositeTargetPlatformResolved(c, apiKey, reqModel) {
@@ -227,6 +229,9 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		fs = NewFailoverState(h.maxAccountSwitches, false)
 	}
 	refreshBillingGroupRouteContext := func() {
+		bodyRef = service.NewRequestBodyRef(body)
+		parsedReq.Model = reqModel
+		parsedReq.ReplaceBody(body)
 		resetFailoverAfterBillingGroupAdvance()
 		requestCtx = c.Request.Context()
 		if service.IsImageGenerationIntent("/v1/responses", reqModel, body) {
@@ -238,9 +243,11 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		return tryAdvanceAPIKeyToNextBillingGroupValidated(c, &apiKey, &subscription, failure, streamStarted, false, func(nextKey *service.APIKey, nextSub *service.UserSubscription) error {
 			reqModel, body = rebindBillingGroupRequestModel(c, nextKey, clientRequestModel, body)
 			if nextKey.Group != nil && nextKey.Group.ClaudeCodeOnly {
+				return service.ErrGroupEndpointNotSupported
 			}
 			imageIntent := service.IsImageGenerationIntent("/v1/responses", reqModel, body)
 			if imageIntent && !service.GroupAllowsImageGeneration(nextKey.Group) {
+				return service.ErrGroupImageNotSupported
 			}
 			validationCtx := c.Request.Context()
 			if imageIntent {
@@ -387,19 +394,24 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		}
 		var result *service.ForwardResult
 		setActualUpstreamEndpoint(c, "")
-		if shouldUseAntigravityCompat(account) {
-			if h.antigravityGatewayService == nil {
-				h.responsesErrorResponse(c, http.StatusBadGateway, "upstream_error", "Antigravity compatibility service is not configured")
-				if accountReleaseFunc != nil {
-					accountReleaseFunc()
-				}
-				return
+		if shouldUseAntigravityCompat(account) && !h.hasAntigravityForwarder(account) {
+			h.responsesErrorResponse(c, http.StatusBadGateway, "upstream_error", "Antigravity compatibility service is not configured")
+			if accountReleaseFunc != nil {
+				accountReleaseFunc()
 			}
-			setActualUpstreamEndpoint(c, EndpointAntigravityGenerateContent)
-			result, err = h.antigravityGatewayService.ForwardAsResponses(requestCtx, c, account, forwardBody, parsedReq)
-		} else {
-			result, err = h.gatewayService.ForwardAsResponses(requestCtx, c, account, forwardBody, parsedReq)
+			return
 		}
+		func() {
+			restoreWriter := h.wrapGatewayStreamInitialEvents(c, reqStream)
+			defer restoreWriter()
+			if shouldUseAntigravityCompat(account) {
+				setActualUpstreamEndpoint(c, EndpointAntigravityGenerateContent)
+			} else if account.Platform == service.PlatformKiro && h.kiroGatewayService != nil {
+				result, err = h.kiroGatewayService.ForwardAsResponses(service.WithKiroCacheKey(requestCtx, sessionHash), c, account, forwardBody, parsedReq)
+			} else {
+				result, err = h.gatewayService.ForwardAsResponses(requestCtx, c, account, forwardBody, parsedReq)
+			}
+		}()
 
 		if accountReleaseFunc != nil {
 			accountReleaseFunc()
@@ -544,6 +556,10 @@ func (h *GatewayHandler) responsesNoAvailableAccountsResponse(c *gin.Context, st
 
 // handleResponsesFailoverExhausted writes a failover-exhausted error in Responses format.
 func (h *GatewayHandler) handleResponsesFailoverExhausted(c *gin.Context, lastErr *service.UpstreamFailoverError, streamStarted bool) {
+	if billingGroupValidationFailure(c) != nil {
+		h.handleResponsesMultiGroupRouteUnavailable(c, streamStarted)
+		return
+	}
 	if lastErr != nil {
 		applyRateLimitRetryAfter(c, lastErr, h.cfg)
 	}

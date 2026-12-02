@@ -279,6 +279,7 @@ func (s *AntigravityGatewayService) prepareAntigravityCompatCall(
 	accessToken, err := s.tokenProvider.GetAccessToken(ctx, account)
 	if err != nil {
 		return nil, &UpstreamFailoverError{
+			Origin:       GatewayFailureOriginLocal,
 			StatusCode:   http.StatusBadGateway,
 			ResponseBody: []byte(`{"error":{"type":"authentication_error","message":"Failed to get upstream access token"},"type":"error"}`),
 		}
@@ -421,6 +422,7 @@ func antigravityCompatProxyURL(account *Account) string {
 func (s *AntigravityGatewayService) handleAntigravityCompatTransportError(c *gin.Context, err error) error {
 	if switchErr, ok := IsAntigravityAccountSwitchError(err); ok {
 		return &UpstreamFailoverError{
+			Origin:            switchErr.Origin,
 			StatusCode:        http.StatusServiceUnavailable,
 			ForceCacheBilling: switchErr.IsStickySession,
 		}
@@ -542,6 +544,7 @@ func (s *AntigravityGatewayService) handleAntigravityCompatHTTPError(
 		}
 		appendOpsUpstreamError(c, event)
 		return &UpstreamFailoverError{
+			Origin:          GatewayFailureOriginUpstream,
 			StatusCode:      resp.StatusCode,
 			ResponseBody:    body,
 			ResponseHeaders: resp.Header.Clone(),
@@ -552,6 +555,7 @@ func (s *AntigravityGatewayService) handleAntigravityCompatHTTPError(
 
 func antigravityCredentialRejectedError(resp *http.Response, body []byte) *UpstreamFailoverError {
 	return &UpstreamFailoverError{
+		Origin:            GatewayFailureOriginUpstream,
 		StatusCode:        resp.StatusCode,
 		ResponseBody:      body,
 		ResponseHeaders:   resp.Header.Clone(),

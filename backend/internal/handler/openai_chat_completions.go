@@ -290,6 +290,19 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			delete(c.Keys, openAIQuotaBalanceEventWrittenKey)
 		}
 	}
+	advanceToNextEligibleChatCompletionsBillingGroup := func(failure error) bool {
+		return tryAdvanceAPIKeyToNextBillingGroupValidated(c, &apiKey, &subscription, failure, streamStarted, false, func(nextKey *service.APIKey, nextSub *service.UserSubscription) error {
+			reqModel, body = rebindBillingGroupRequestModel(c, nextKey, clientRequestModel, body)
+			reasoningPolicyBody = service.ReplaceModelInBody(reasoningPolicyBody, reqModel)
+			bodyRef = service.NewRequestBodyRef(body)
+			parsedReq.Model = reqModel
+			parsedReq.ReplaceBody(body)
+			if nextKey.Group != nil && nextKey.Group.ClaudeCodeOnly {
+				return service.ErrGroupEndpointNotSupported
+			}
+			return h.billingCacheService.CheckBillingEligibility(c.Request.Context(), nextKey.User, nextKey, nextKey.Group, nextSub, service.QuotaPlatform(c.Request.Context(), nextKey))
+		})
+	}
 
 	// 分组利润控制：chat completions 文本入口请求级装门并固定 pricingAt。
 	ccPricingCtx, pricingAt := h.gatewayService.WithOpenAIRequestPricingContext(c.Request.Context(), apiKey.GroupID)

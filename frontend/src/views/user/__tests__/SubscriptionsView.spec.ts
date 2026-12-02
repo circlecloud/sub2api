@@ -212,6 +212,30 @@ describe('SubscriptionsView', () => {
     })
   })
 
+  it('shows shared targets and unavailable IDs without falling back to the source group', async () => {
+    getMySubscriptions.mockResolvedValue([{ ...expiredSubscriptionFixture(),
+      usable_group_ids: [20, 21],
+      usable_groups: [
+        { id: 20, name: 'Target B', platform: 'openai', status: 'active' },
+        { id: 21, name: 'Deleted target', platform: '', status: 'unavailable' },
+      ],
+    }])
+    const wrapper = mountSubscriptionsView()
+    await flushPromises()
+    const scope = wrapper.get('[data-testid="subscription-usable-groups"]')
+    expect(scope.text()).toContain('Target B')
+    expect(scope.text()).toContain('Deleted target · payment.planCard.groupUnavailable')
+    expect(scope.text()).toContain('payment.planCard.sharedQuota')
+    expect(scope.text()).not.toContain('OpenAI Pro')
+  })
+
+  it('shows the source group for an empty shared scope', async () => {
+    getMySubscriptions.mockResolvedValue([{ ...expiredSubscriptionFixture(), usable_group_ids: [], usable_groups: [] }])
+    const wrapper = mountSubscriptionsView()
+    await flushPromises()
+    expect(wrapper.get('[data-testid="subscription-usable-groups"]').text()).toContain('OpenAI Pro')
+  })
+
   it('shows a top buy-more-subscriptions button that opens the subscription purchase tab', async () => {
     getMySubscriptions.mockResolvedValue([expiredSubscriptionFixture()])
 

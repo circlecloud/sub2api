@@ -650,6 +650,42 @@ func (s *HTTPUpstreamSuite) newService() *httpUpstreamService {
 	return svc
 }
 
+func (s *HTTPUpstreamSuite) TestPreflightFailuresPreserveLocalOrigin() {
+	for _, useTLS := range []bool{false, true} {
+		for _, failure := range []string{"host validation", "client creation"} {
+			s.Run(fmt.Sprintf("tls=%v/%s", useTLS, failure), func() {
+				svc := s.newService()
+				requestURL := &url.URL{Scheme: "https", Host: "upstream.example.test", Path: "/v1/messages"}
+				proxyURL := "://bad-proxy-url"
+				if failure == "host validation" {
+					requestURL.Host = ""
+					proxyURL = ""
+				}
+				req := &http.Request{Method: http.MethodGet, URL: requestURL, Header: http.Header{}}
+				if failure == "host validation" {
+					req = req.WithContext(service.WithHTTPUpstreamPublicHostsOnly(context.Background()))
+				}
+				var resp *http.Response
+				var err error
+				if useTLS {
+					resp, err = svc.DoWithTLS(req, proxyURL, 1, 1, &tlsfingerprint.Profile{Name: "preflight"})
+				} else {
+					resp, err = svc.Do(req, proxyURL, 1, 1)
+				}
+				require.Nil(s.T(), resp)
+				var originErr *service.GatewayFailureOriginError
+				require.ErrorAs(s.T(), err, &originErr)
+				require.Equal(s.T(), service.GatewayFailureOriginLocal, originErr.Origin)
+				require.Equal(s.T(), originErr.Err.Error(), err.Error())
+				require.ErrorIs(s.T(), err, originErr.Err)
+				if failure == "host validation" {
+					require.EqualError(s.T(), err, "request host is empty")
+				}
+			})
+		}
+	}
+}
+
 // TestDefaultResponseHeaderTimeout 测试默认响应头超时配置
 // 验证显式 0 会禁用等待响应头超时
 func (s *HTTPUpstreamSuite) TestDefaultResponseHeaderTimeout() {

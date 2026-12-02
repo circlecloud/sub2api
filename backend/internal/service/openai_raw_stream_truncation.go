@@ -93,6 +93,7 @@ func newOpenAIRawStreamTruncatedFailoverError(
 		headers.Set("x-request-id", id)
 	}
 	return &UpstreamFailoverError{
+		Origin:          GatewayFailureOriginUpstream,
 		StatusCode:      http.StatusBadGateway,
 		ResponseBody:    openAIRawStreamTruncatedErrorBody(cause),
 		ResponseHeaders: headers,

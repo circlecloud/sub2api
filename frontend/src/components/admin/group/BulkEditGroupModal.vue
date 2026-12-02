@@ -731,6 +731,8 @@ import { adminAPI } from '@/api/admin'
 import { useAppStore } from '@/stores/app'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import Select from '@/components/common/Select.vue'
+import GroupSelector from '@/components/common/GroupSelector.vue'
+import type { BulkUpdateGroupPatch } from '@/api/admin/groups'
 import type { AdminGroup } from '@/types'
 import {
   createDefaultMessagesDispatchFormState,

@@ -87,7 +87,7 @@
     </div>
 
     <!-- Plan Edit Dialog -->
-    <PlanEditDialog :show="showPlanDialog" :plan="editingPlan" :groups="groups" :payment-config="paymentConfig" @close="showPlanDialog = false" @saved="loadPlans" />
+    <PlanEditDialog :show="showPlanDialog" :plan="editingPlan" :groups="groups" :payment-config="paymentConfig" @close="showPlanDialog = false" @saved="handlePlanSaved" />
 
     <ConfirmDialog :show="showDeletePlanDialog" :title="t('payment.admin.deletePlan')" :message="t('payment.admin.deletePlanConfirm')" :confirm-text="t('common.delete')" danger @confirm="handleDeletePlan" @cancel="showDeletePlanDialog = false" />
   </AppLayout>
@@ -142,7 +142,7 @@ const paymentConfig = ref<AdminPaymentConfig | null>(null)
 
 async function loadGroups() {
   try {
-    groups.value = await adminAPI.groups.getAll()
+    groups.value = await adminAPI.groups.getAll({ include_inactive: true })
   } catch { /* ignore */ }
 }
 
@@ -202,6 +202,10 @@ async function loadPlans() {
   }
   catch (err: unknown) { appStore.showError(extractI18nErrorMessage(err, t, 'payment.errors', t('common.error'))) }
   finally { plansLoading.value = false }
+}
+
+async function handlePlanSaved() {
+  await Promise.all([loadPlans(), loadGroups()])
 }
 
 function openPlanEdit(plan: SubscriptionPlan | null) {

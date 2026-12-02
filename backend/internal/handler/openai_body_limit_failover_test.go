@@ -48,6 +48,7 @@ func TestOpenAIBodyLimitFailoverExhausted_ReturnsRedactedResponsesSSE(t *testing
 
 func bodyLimitFailoverTestError() *service.UpstreamFailoverError {
 	return &service.UpstreamFailoverError{
+		Origin:            service.GatewayFailureOriginUpstream,
 		StatusCode:        http.StatusRequestEntityTooLarge,
 		ResponseBody:      []byte(`{"error":{"message":"proxy limit secret=must-not-leak"}}`),
 		Scope:             service.GatewayFailureScopeAccount,

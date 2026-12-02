@@ -149,7 +149,14 @@ func (s *OpenAIGatewayService) newOpenAITransportFailoverError(ctx context.Conte
 	if err != nil {
 		safeErr = sanitizeUpstreamErrorMessage(err.Error())
 	}
+	origin := GatewayFailureOriginUpstream
+	var pluginOriginErr *PluginTransportError
+	if errors.As(err, &pluginOriginErr) && !pluginOriginErr.RequestSent {
+		origin = GatewayFailureOriginLocal
+	}
+	origin = gatewayFailureOriginFromError(err, origin)
 	failoverErr := &UpstreamFailoverError{
+		Origin:           origin,
 		StatusCode:       0,
 		ClientStatusCode: http.StatusBadGateway,
 		ClientMessage:    "Upstream request failed",

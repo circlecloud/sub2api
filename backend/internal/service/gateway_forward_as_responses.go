@@ -161,6 +161,7 @@ func (s *GatewayService) ForwardAsResponses(
 					Message:            safeErr,
 				})
 				return nil, &UpstreamFailoverError{
+					Origin:                 gatewayFailureOriginFromError(err, GatewayFailureOriginUpstream),
 					StatusCode:             http.StatusBadGateway,
 					ResponseBody:           gatewayTransportFailoverBody,
 					RetryableOnSameAccount: true,
@@ -218,6 +219,7 @@ func (s *GatewayService) ForwardAsResponses(
 				Message:            upstreamMsg,
 			})
 			return nil, &UpstreamFailoverError{
+				Origin:                 GatewayFailureOriginUpstream,
 				StatusCode:             resp.StatusCode,
 				ResponseBody:           respBody,
 				RetryableOnSameAccount: !shouldDisable && retryableOnSameAccount,

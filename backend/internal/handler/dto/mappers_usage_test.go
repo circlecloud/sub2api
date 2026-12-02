@@ -10,6 +10,52 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestUserSubscriptionFromService_UsableGroupSummary(t *testing.T) {
+	group := &service.Group{ID: 1, Name: "Origin", Platform: service.PlatformOpenAI, Status: service.StatusActive, RateMultiplier: 1.4}
+	sub := &service.UserSubscription{ID: 4, GroupID: group.ID, Group: group}
+	legacy := UserSubscriptionFromService(sub)
+	require.Equal(t, []int64{}, legacy.UsableGroupIDs)
+	require.Equal(t, []service.SubscriptionUsableGroup{{ID: 1, Name: "Origin", Platform: service.PlatformOpenAI, Status: service.StatusActive, RateMultiplier: &group.RateMultiplier}}, legacy.UsableGroups)
+	group.RateMultiplier = 0
+	zeroRate := UserSubscriptionFromService(sub)
+	require.NotNil(t, zeroRate.UsableGroups[0].RateMultiplier)
+	require.Zero(t, *zeroRate.UsableGroups[0].RateMultiplier)
+	group.Extra.Subscription = &domain.GroupSubscriptionExtra{UsableGroupIDs: []int64{2, 3}}
+	targetRate := 0.25
+	group.UsableGroups = []service.SubscriptionUsableGroup{{ID: 2, Name: "Target", Status: service.StatusActive, RateMultiplier: &targetRate}}
+	configured := UserSubscriptionFromService(sub)
+	require.Equal(t, []int64{2, 3}, configured.UsableGroupIDs)
+	require.Equal(t, []service.SubscriptionUsableGroup{{ID: 2, Name: "Target", Status: service.StatusActive, RateMultiplier: &targetRate}, {ID: 3, Status: "unavailable"}}, configured.UsableGroups)
+	configured.UsableGroupIDs[0] = 99
+	configured.UsableGroups[0].Name = "changed"
+	require.Equal(t, int64(2), group.Extra.Subscription.UsableGroupIDs[0])
+	require.Equal(t, "Target", group.UsableGroups[0].Name)
+	group.UsableGroups = nil
+	require.Equal(t, []service.SubscriptionUsableGroup{{ID: 2, Status: "unavailable"}, {ID: 3, Status: "unavailable"}}, UserSubscriptionFromService(sub).UsableGroups)
+	sub.Group = nil
+	missing := UserSubscriptionFromService(sub)
+	require.Equal(t, []int64{}, missing.UsableGroupIDs)
+	require.Equal(t, []service.SubscriptionUsableGroup{}, missing.UsableGroups)
+}
+
+func TestUsageLogFromService_SubscriptionPaymentGroup(t *testing.T) {
+	subID := int64(42)
+	log := &service.UsageLog{
+		BillingType:    service.BillingTypeSubscription,
+		SubscriptionID: &subID,
+		Group:          &service.Group{ID: 2, Name: "Consumed B"},
+		Subscription:   &service.UserSubscription{ID: subID, GroupID: 1, Group: &service.Group{ID: 1, Name: "Paid A"}},
+	}
+	require.Equal(t, "Paid A", UsageLogFromService(log).SubscriptionGroupName)
+	require.Equal(t, "Paid A", UsageLogFromServiceAdmin(log).SubscriptionGroupName)
+	log.Subscription.Group = nil
+	require.Empty(t, UsageLogFromService(log).SubscriptionGroupName)
+	require.Equal(t, &subID, UsageLogFromService(log).SubscriptionID)
+	log.Subscription.Group = &service.Group{Name: "Paid A"}
+	log.BillingType = service.BillingTypeBalance
+	require.Empty(t, UsageLogFromService(log).SubscriptionGroupName)
+}
+
 func TestUsageLogFromService_LatencyDetails(t *testing.T) {
 	t.Parallel()
 	auth, routing, prepare, upstream := 3, 17, 29, 1130
@@ -165,6 +211,63 @@ func TestUsageLogFromServiceAdmin_DisplayActualCostSemantics(t *testing.T) {
 			}
 			require.NotNil(t, dto.DisplayActualCost)
 			require.InDelta(t, *tt.expected, *dto.DisplayActualCost, 1e-12)
+		})
+	}
+}
+
+func TestUsageLogFromServiceAdmin_DisplayActualCostUsesSubscriptionGroup(t *testing.T) {
+	t.Parallel()
+
+	groupWithMultiplier := func(id int64, multiplier *float64) *service.Group {
+		return &service.Group{ID: id, Extra: domain.GroupExtra{Subscription: &domain.GroupSubscriptionExtra{
+			ActualCostMultiplier: multiplier,
+		}}}
+	}
+	requestGroup := groupWithMultiplier(2, f64Ptr(4))
+	requestGroup.SubscriptionType = service.SubscriptionTypeStandard
+	subscription := func(group *service.Group) *service.UserSubscription {
+		groupID := int64(1)
+		if group != nil {
+			groupID = group.ID
+		}
+		return &service.UserSubscription{ID: 42, GroupID: groupID, Group: group}
+	}
+	cases := []struct {
+		name         string
+		group        *service.Group
+		subscription *service.UserSubscription
+		billingType  int8
+		expected     *float64
+	}{
+		{"payer multiplier overrides request multiplier", requestGroup, subscription(groupWithMultiplier(1, f64Ptr(1.5))), service.BillingTypeSubscription, f64Ptr(3)},
+		{"payer explicit zero", requestGroup, subscription(groupWithMultiplier(1, f64Ptr(0))), service.BillingTypeSubscription, f64Ptr(0)},
+		{"payer fractional multiplier", requestGroup, subscription(groupWithMultiplier(1, f64Ptr(0.25))), service.BillingTypeSubscription, f64Ptr(0.5)},
+		{"payer null multiplier", requestGroup, subscription(groupWithMultiplier(1, nil)), service.BillingTypeSubscription, nil},
+		{"payer missing group", requestGroup, subscription(nil), service.BillingTypeSubscription, nil},
+		{"payer negative multiplier", requestGroup, subscription(groupWithMultiplier(1, f64Ptr(-1))), service.BillingTypeSubscription, nil},
+		{"payer NaN multiplier", requestGroup, subscription(groupWithMultiplier(1, f64Ptr(math.NaN()))), service.BillingTypeSubscription, nil},
+		{"payer infinite multiplier", requestGroup, subscription(groupWithMultiplier(1, f64Ptr(math.Inf(1)))), service.BillingTypeSubscription, nil},
+		{"missing subscription relationship", requestGroup, nil, service.BillingTypeSubscription, f64Ptr(8)},
+		{"same payer and request group", requestGroup, subscription(requestGroup), service.BillingTypeSubscription, f64Ptr(8)},
+		{"missing request group", nil, subscription(groupWithMultiplier(1, f64Ptr(1.5))), service.BillingTypeSubscription, f64Ptr(3)},
+		{"balance ignores payer multiplier", requestGroup, subscription(groupWithMultiplier(1, f64Ptr(1.5))), service.BillingTypeBalance, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			subscriptionID := int64(42)
+			log := &service.UsageLog{
+				BillingType: tc.billingType, Group: tc.group, SubscriptionID: &subscriptionID,
+				Subscription: tc.subscription, TotalCost: 2, ActualCost: 17.25,
+			}
+			mapped := UsageLogFromServiceAdmin(log)
+			require.Equal(t, 17.25, log.ActualCost)
+			require.Equal(t, 17.25, mapped.ActualCost)
+			if tc.expected == nil {
+				require.Nil(t, mapped.DisplayActualCost)
+				return
+			}
+			require.NotNil(t, mapped.DisplayActualCost)
+			require.InDelta(t, *tc.expected, *mapped.DisplayActualCost, 1e-12)
 		})
 	}
 }

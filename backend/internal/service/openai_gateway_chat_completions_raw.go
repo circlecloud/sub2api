@@ -257,6 +257,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithImageIntent(
 			if shouldFailover {
 				retryable, retryDelay, retryDeadline, retryMax := grokSameAccountRetryMetadata(account, resp.StatusCode, respBody)
 				return nil, &UpstreamFailoverError{
+					Origin:                   GatewayFailureOriginUpstream,
 					StatusCode:               resp.StatusCode,
 					ResponseBody:             respBody,
 					ResponseHeaders:          resp.Header.Clone(),

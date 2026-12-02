@@ -595,6 +595,21 @@ func setOpsUpstreamError(c *gin.Context, upstreamStatusCode int, upstreamMessage
 	}
 }
 
+type OpsOpenAIAccountSelectFailure struct {
+	GroupRouteFailures        []APIKeyGroupFailure              `json:"group_route_failures,omitempty"`
+	GroupRouteFailuresOmitted int                               `json:"group_route_failures_omitted,omitempty"`
+	ImageScheduling           *OpenAIImageSchedulingDiagnostics `json:"image_scheduling,omitempty"`
+	Layer                     string                            `json:"layer,omitempty"`
+	FailureReason             string                            `json:"failure_reason,omitempty"`
+	FailureDetail             string                            `json:"failure_detail,omitempty"`
+	Error                     string                            `json:"error,omitempty"`
+	CandidateCount            int                               `json:"candidate_count,omitempty"`
+	TopK                      int                               `json:"top_k,omitempty"`
+	LoadSkew                  float64                           `json:"load_skew,omitempty"`
+	WarmPoolTried             bool                              `json:"warm_pool_tried,omitempty"`
+	WarmPoolCandidateCount    int                               `json:"warm_pool_candidate_count,omitempty"`
+	ExcludedAccountCount      int                               `json:"excluded_account_count,omitempty"`
+}
 
 func SetOpsOpenAIAccountSelectFailure(c *gin.Context, decision OpenAIAccountScheduleDecision, err error, excludedAccountCount int) {
 	if c == nil {

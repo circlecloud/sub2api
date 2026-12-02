@@ -41,6 +41,7 @@ func checkAnthropicMessagesCredential(account *Account) error {
 		return nil
 	}
 	return &UpstreamFailoverError{
+		Origin:     GatewayFailureOriginLocal,
 		StatusCode: http.StatusBadGateway,
 		Reason:     anthropicMessagesForeignOAuthReason,
 	}

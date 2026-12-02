@@ -219,6 +219,8 @@ func TestForwardSystemOneErrorPolicy(t *testing.T) {
 			require.Equal(t, status, failoverErr.StatusCode)
 			require.Equal(t, "private upstream body ts-secret", string(failoverErr.ResponseBody))
 			require.True(t, failoverErr.HideResponseBodyInError)
+			require.Equal(t, GatewayFailureOriginUpstream, failoverErr.Origin)
+			require.True(t, failoverErr.ShouldRetryNextBillingGroup())
 			require.True(t, failoverErr.ShouldRetryNextAccount())
 			if status == http.StatusUnauthorized {
 				require.Equal(t, GatewayFailureStageAccountAuth, failoverErr.Stage)
@@ -262,6 +264,21 @@ func TestForwardSystemOneAppliesExistingAccountStatePolicy(t *testing.T) {
 			require.Equal(t, tc.wantError, repo.errorCalls)
 		})
 	}
+}
+
+func TestForwardSystemOneLocalTransportPreflightDoesNotAuthorizeBillingGroup(t *testing.T) {
+	cause := errors.New("local client configuration failed")
+	upstream := &systemOneHTTPUpstream{do: func(*http.Request) (*http.Response, error) {
+		return nil, &GatewayFailureOriginError{Origin: GatewayFailureOriginLocal, Err: cause}
+	}}
+	svc := newSystemOneTestService(upstream)
+	account := &Account{ID: 8, Platform: PlatformTypeSafe, Type: AccountTypeAPIKey, Credentials: map[string]any{"base_url": "http://typesafe.test", "api_key": "ts-secret"}}
+	_, err := svc.ForwardSystemOne(context.Background(), newSystemOneTestContext(), account, []byte(`{"model":"test"}`))
+	var failoverErr *UpstreamFailoverError
+	require.ErrorAs(t, err, &failoverErr)
+	require.Equal(t, GatewayFailureOriginLocal, failoverErr.Origin)
+	require.True(t, failoverErr.ShouldRetryNextAccount())
+	require.False(t, failoverErr.ShouldRetryNextBillingGroup())
 }
 
 func TestForwardSystemOneTransportAndTimeoutFailOver(t *testing.T) {

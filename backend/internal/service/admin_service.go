@@ -458,6 +458,9 @@ type BulkUpdateGroupPatch struct {
 
 	RPMLimit                *int `json:"rpm_limit"`
 	SubscriptionConcurrency *int `json:"subscription_concurrency"`
+	// UsableGroupIDs replaces only extra.subscription.usable_group_ids when masked.
+	// A non-nil empty list clears the scope; nil is invalid when the field is masked.
+	UsableGroupIDs []int64 `json:"usable_group_ids"`
 
 	CopyAccountsFromGroupIDs []int64 `json:"copy_accounts_from_group_ids"`
 }

@@ -237,7 +237,63 @@ func mergeGroupManagedExtra(ctx context.Context, executor sqlExecutor, item *ser
 		}
 		return fmt.Errorf("merge group extra: %w", err)
 	}
+	return mergeGroupUsableIDs(ctx, executor, item.ID, item.Extra.Subscription.UsableGroupIDs)
+}
+
+// mergeGroupUsableIDs is shared by group edits and transactional plan saves.
+// The database-side merge only changes the managed scope key.
+func mergeGroupUsableIDs(ctx context.Context, executor sqlExecutor, groupID int64, ids []int64) error {
+	if ids == nil {
+		return nil
+	}
+	normalized, err := domain.NormalizeUsableGroupIDs(ids)
+	if err != nil {
+		return err
+	}
+	value, err := json.Marshal(normalized)
+	if err != nil {
+		return err
+	}
+	result, err := executor.ExecContext(ctx, `UPDATE groups SET extra = jsonb_set(
+		COALESCE(extra, '{}'::jsonb), '{subscription}',
+		(CASE WHEN jsonb_typeof(extra->'subscription') = 'object' THEN extra->'subscription' ELSE '{}'::jsonb END)
+		|| jsonb_build_object('usable_group_ids', $2::jsonb), true), updated_at = NOW()
+		WHERE id = $1 AND deleted_at IS NULL`, groupID, string(value))
+	if err != nil {
+		return fmt.Errorf("merge subscription usable groups: %w", err)
+	}
+	if n, err := result.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return service.ErrGroupNotFound
+	}
 	return nil
+}
+
+func (r *groupRepository) MergeSubscriptionUsableGroups(ctx context.Context, groupID int64, ids []int64) error {
+	if err := mergeGroupUsableIDs(ctx, sqlExecutorFromContext(ctx, r.sql), groupID, ids); err != nil {
+		return err
+	}
+	return enqueueSchedulerOutbox(ctx, clientFromContext(ctx, r.client), service.SchedulerOutboxEventGroupChanged, nil, &groupID, nil)
+}
+
+// GetByIDs batches group configuration loading without account count queries.
+func (r *groupRepository) GetByIDs(ctx context.Context, ids []int64) ([]*service.Group, error) {
+	if len(ids) == 0 {
+		return []*service.Group{}, nil
+	}
+	rows, err := clientFromContext(ctx, r.client).Group.Query().Where(group.IDIn(ids...)).All(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*service.Group, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, groupEntityToService(row))
+	}
+	if err := hydrateGroupExtras(ctx, sqlExecutorFromContext(ctx, r.sql), out...); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (r *groupRepository) Create(ctx context.Context, groupIn *service.Group) error {

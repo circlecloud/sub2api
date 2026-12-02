@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/stretchr/testify/require"
@@ -846,4 +847,119 @@ func TestAdminService_AdminUpdateAPIKeyGroupID_DisableMultiGroupRouteFallbackReq
 	require.Equal(t, int64(42), userSubRepo.calledUserID)
 	require.Equal(t, int64(10), userSubRepo.calledGroupID)
 	require.False(t, routeRepo.disableCalled)
+}
+
+func TestAdminService_AdminUpdateAPIKeyGroupID_RejectsSubscriptionScopeWithoutSelf(t *testing.T) {
+	for _, operation := range []string{"single", "enable route", "replace route", "change primary", "disable with target", "disable with fallback"} {
+		t.Run(operation, func(t *testing.T) {
+			existing := &APIKey{ID: 1, UserID: 42, Key: "sk-test", GroupID: int64Ptr(5)}
+			apiKeyRepo := &apiKeyRepoStubForGroupUpdate{key: existing}
+			groupRepo := &groupRepoStubForGroupUpdate{groupsByID: map[int64]*Group{
+				5: {ID: 5, Status: StatusActive, SubscriptionType: SubscriptionTypeStandard},
+				9: {ID: 9, Name: "Exclusive", Status: StatusActive, IsExclusive: true, SubscriptionType: SubscriptionTypeStandard},
+				10: {
+					ID: 10, Name: "Source", Status: StatusActive, IsExclusive: true, SubscriptionType: SubscriptionTypeSubscription,
+					Extra: domain.GroupExtra{Subscription: &domain.GroupSubscriptionExtra{UsableGroupIDs: []int64{9}}},
+				},
+			}}
+			userRepo := &userRepoStubForGroupUpdate{}
+			userSubRepo := &userSubRepoStubForGroupUpdate{getActiveSub: &UserSubscription{
+				ID: 99, UserID: 42, GroupID: 10, Status: SubscriptionStatusActive, ExpiresAt: time.Now().Add(time.Hour),
+			}}
+			routeRepo := &apiKeyGroupRouteRepoStubForAdminUpdate{}
+			cache := &authCacheInvalidatorStub{}
+			svc := &adminServiceImpl{
+				apiKeyRepo: apiKeyRepo, groupRepo: groupRepo, userRepo: userRepo, userSubRepo: userSubRepo,
+				groupRouteRepo: routeRepo, authCacheInvalidator: cache,
+			}
+			groupID := int64Ptr(10)
+			var multi *bool
+			var billingGroupIDs *[]int64
+			switch operation {
+			case "enable route":
+				enabled, ids := true, []int64{9, 10}
+				groupID, multi, billingGroupIDs = nil, &enabled, &ids
+			case "replace route":
+				ids := []int64{9, 10}
+				groupID, billingGroupIDs = nil, &ids
+				routeRepo.currentRoute = &APIKeyGroupRoute{APIKeyID: 1, GroupIDs: []int64{5, 9}}
+			case "change primary":
+				routeRepo.currentRoute = &APIKeyGroupRoute{APIKeyID: 1, GroupIDs: []int64{5, 9}}
+			case "disable with target":
+				disabled := false
+				multi = &disabled
+				routeRepo.currentRoute = &APIKeyGroupRoute{APIKeyID: 1, GroupIDs: []int64{5, 9}}
+			case "disable with fallback":
+				disabled := false
+				groupID, multi = nil, &disabled
+				routeRepo.currentRoute = &APIKeyGroupRoute{APIKeyID: 1, GroupIDs: []int64{10, 9}}
+			}
+			originalRoute := routeRepo.currentRoute
+
+			got, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 1, groupID, multi, billingGroupIDs)
+
+			require.ErrorIs(t, err, ErrGroupNotAllowed)
+			require.Nil(t, got)
+			require.Nil(t, apiKeyRepo.updated)
+			require.Equal(t, int64(5), *existing.GroupID)
+			require.False(t, userRepo.addGroupCalled, "validation must finish before granting exclusive groups")
+			require.False(t, userSubRepo.called, "source-only groups are rejected before subscription lookup")
+			require.Empty(t, routeRepo.enableIDs)
+			require.False(t, routeRepo.disableCalled)
+			require.False(t, routeRepo.unbindCalled)
+			require.Equal(t, originalRoute, routeRepo.currentRoute)
+			require.Empty(t, cache.keys)
+		})
+	}
+}
+
+func TestAdminService_AdminUpdateAPIKeyGroupID_AllowsBindableSubscriptionScope(t *testing.T) {
+	for _, scope := range []string{"unset", "empty", "includes self"} {
+		for _, multi := range []bool{false, true} {
+			name := scope + "/single"
+			if multi {
+				name = scope + "/multi"
+			}
+			t.Run(name, func(t *testing.T) {
+				group := &Group{ID: 10, Name: "Subscription", Status: StatusActive, IsExclusive: true, SubscriptionType: SubscriptionTypeSubscription}
+				switch scope {
+				case "empty":
+					group.Extra.Subscription = &domain.GroupSubscriptionExtra{UsableGroupIDs: []int64{}}
+				case "includes self":
+					group.Extra.Subscription = &domain.GroupSubscriptionExtra{UsableGroupIDs: []int64{9, 10}}
+				}
+				apiKeyRepo := &apiKeyRepoStubForGroupUpdate{key: &APIKey{ID: 1, UserID: 42, Key: "sk-test"}}
+				groupRepo := &groupRepoStubForGroupUpdate{group: group}
+				userRepo := &userRepoStubForGroupUpdate{}
+				userSubRepo := &userSubRepoStubForGroupUpdate{getActiveSub: &UserSubscription{
+					ID: 99, UserID: 42, GroupID: 10, Status: SubscriptionStatusActive, ExpiresAt: time.Now().Add(time.Hour),
+				}}
+				routeRepo := &apiKeyGroupRouteRepoStubForAdminUpdate{}
+				svc := &adminServiceImpl{
+					apiKeyRepo: apiKeyRepo, groupRepo: groupRepo, userRepo: userRepo, userSubRepo: userSubRepo, groupRouteRepo: routeRepo,
+				}
+				var enabled *bool
+				var ids *[]int64
+				if multi {
+					routeIDs := []int64{10}
+					enabled, ids = &multi, &routeIDs
+				}
+
+				got, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 1, int64Ptr(10), enabled, ids)
+
+				require.NoError(t, err)
+				require.Equal(t, int64(10), *got.APIKey.GroupID)
+				require.True(t, userSubRepo.called)
+				require.Equal(t, int64(42), userSubRepo.calledUserID)
+				require.Equal(t, int64(10), userSubRepo.calledGroupID)
+				require.False(t, userRepo.addGroupCalled)
+				require.False(t, got.AutoGrantedGroupAccess)
+				if multi {
+					require.Equal(t, []int64{10}, routeRepo.enableIDs)
+				} else {
+					require.NotNil(t, apiKeyRepo.updated)
+				}
+			})
+		}
+	}
 }

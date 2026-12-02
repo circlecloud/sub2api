@@ -6353,6 +6353,16 @@ func TestOpenAIChatCompletions_AdvancesBillingGroupWhenSwitchBudgetExhaustedDuri
 	runOpenAITextBillingGroupForwardExhaustion(t, "chat_completions")
 }
 
+func TestOpenAITextBillingGroupCompositeMappingFollowsSelectedGroup(t *testing.T) {
+	for _, endpoint := range []string{"responses", "chat_completions"} {
+		for _, mode := range []string{"target", "source"} {
+			t.Run(endpoint+"/"+mode, func(t *testing.T) {
+				runOpenAITextBillingGroupForwardExhaustion(t, endpoint, mode)
+			})
+		}
+	}
+}
+
 func runOpenAITextBillingGroupForwardExhaustion(t *testing.T, endpoint string, compositeMode ...string) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
@@ -8764,6 +8774,7 @@ func TestOpenAIResponsesWebSocket_AdvancesBillingGroupWhenInitialGroupHasNoAccou
 		c.Set(string(middleware.ContextKeyBillingGroupSelection), &service.APIKeyGroupSelection{Group: firstGroup, SortOrder: 0})
 		c.Set(string(middleware.ContextKeyBillingGroupCandidates), []*service.APIKeyGroupSelection{
 			{Group: firstGroup, SortOrder: 0},
+			{Group: secondGroup, SortOrder: 1},
 		})
 		c.Next()
 	})

@@ -251,6 +251,7 @@ func observeRouting(tc routingMatrixCase) (obs routingObservation) {
 		// transport failover contract to the historical golden representation.
 		if failover, ok := err.(*UpstreamFailoverError); ok && len(upstream.requests) > 0 {
 			wantTransport := &UpstreamFailoverError{
+				Origin:           GatewayFailureOriginUpstream,
 				StatusCode:       0,
 				ClientStatusCode: http.StatusBadGateway,
 				ClientMessage:    "Upstream request failed",

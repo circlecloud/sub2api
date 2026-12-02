@@ -5,6 +5,7 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"regexp"
 	"strconv"
 	"strings"
@@ -115,6 +116,39 @@ func TestUsageLogStaticInsertShape_PlaceholdersMatchArgTypes(t *testing.T) {
 		require.Len(t, captured, 1)
 		requireStaticInsertMatchesArgTypes(t, captured[0])
 	})
+}
+
+func TestCreateBillingResult_RepairsOnlyZeroCostConflict(t *testing.T) {
+	for _, failUpdate := range []bool{false, true} {
+		t.Run(strconv.FormatBool(failUpdate), func(t *testing.T) {
+			var captured []string
+			db, mock := newSQLCapturingMock(t, &captured)
+			repo := &usageLogRepository{sql: db}
+			now := time.Now().UTC()
+			log := &service.UsageLog{UserID: 1, APIKeyID: 2, AccountID: 3, RequestID: "billing-result", Model: "model", BillingType: service.BillingTypeBalance, ActualCost: 4, CreatedAt: now}
+			mock.ExpectQuery("INSERT INTO usage_logs").WillReturnRows(sqlmock.NewRows([]string{"id", "created_at"}))
+			mock.ExpectQuery("SELECT id, created_at").WithArgs(log.RequestID, log.APIKeyID).
+				WillReturnRows(sqlmock.NewRows([]string{"id", "created_at"}).AddRow(int64(10), now))
+			update := mock.ExpectExec("UPDATE usage_logs").WithArgs(int16(service.BillingTypeBalance), nil, float64(4), log.RequestID, log.APIKeyID, log.UserID)
+			updateErr := errors.New("billing result update failed")
+			if failUpdate {
+				update.WillReturnError(updateErr)
+			} else {
+				update.WillReturnResult(sqlmock.NewResult(0, 1))
+			}
+			err := repo.CreateBillingResult(context.Background(), log)
+			if failUpdate {
+				require.ErrorIs(t, err, updateErr)
+			} else {
+				require.NoError(t, err)
+			}
+			require.NoError(t, mock.ExpectationsWereMet())
+			require.Len(t, captured, 3)
+			require.Contains(t, captured[0], "ON CONFLICT (request_id, api_key_id) DO NOTHING")
+			require.Contains(t, captured[2], "SET billing_type = $1, subscription_id = $2, actual_cost = $3")
+			require.Contains(t, captured[2], "request_id = $4 AND api_key_id = $5 AND user_id = $6 AND actual_cost = 0")
+		})
+	}
 }
 
 // TestPrepareUsageLogInsert_UpstreamRequestIDArgWiring 把 upstream_request_id 钉在

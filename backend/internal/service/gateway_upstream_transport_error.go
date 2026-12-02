@@ -66,7 +66,9 @@ func (s *GatewayService) handleUpstreamTransportError(ctx context.Context, c *gi
 		s.tempUnscheduleTransportError(ctx, account, safeErr)
 	}
 
+	origin := gatewayFailureOriginFromError(err, GatewayFailureOriginUpstream)
 	return &UpstreamFailoverError{
+		Origin:       origin,
 		StatusCode:   http.StatusBadGateway,
 		ResponseBody: gatewayTransportFailoverBody,
 	}

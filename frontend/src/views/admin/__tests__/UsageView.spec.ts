@@ -196,8 +196,8 @@ const ModelDistributionChartStub = {
   `,
 }
 const GroupDistributionChartStub = {
-  props: ['metric'],
-  emits: ['update:metric'],
+  props: { metric: String, compactZeroGroupCost: Boolean, source: String, showSourceToggle: Boolean, loading: Boolean, groupStats: Array, filters: Object },
+  emits: ['update:metric', 'update:source'],
   template: `
     <div data-test="group-chart">
       <span class="metric">{{ metric }}</span>
@@ -591,6 +591,36 @@ describe('admin UsageView route filters', () => {
   afterEach(() => {
     Object.keys(routeQuery).forEach((key) => delete routeQuery[key])
     vi.useRealTimers()
+  })
+
+  it('keeps source and consumption filters aligned across list, stats, charts and export', async () => {
+    const wrapper = mountRouteFilteredUsageView()
+    await flushPromises()
+    const state = (wrapper.vm as any).$?.setupState
+    state.filters.group_id = 20
+    state.filters.billing_type = 1
+    state.filters.subscription_group_id = 10
+    state.pagination.page = 4
+    state.applyFilters()
+    await flushPromises()
+    const source = { group_id: 20, billing_type: 1, subscription_group_id: 10 }
+    expect(list).toHaveBeenLastCalledWith(expect.objectContaining({ ...source, page: 1 }), expect.anything())
+    expect(getStats).toHaveBeenLastCalledWith(expect.objectContaining(source))
+    expect(getModelStats).toHaveBeenLastCalledWith(expect.objectContaining(source))
+    expect(getSnapshotV2).toHaveBeenLastCalledWith(expect.objectContaining(source))
+    expect(state.breakdownFilters).toMatchObject(source)
+    expect(state.buildUsageListParams(1, 100, true)).toMatchObject(source)
+    adminUsageList.mockResolvedValueOnce({ items: [], total: 0, pages: 0 })
+    await state.exportToExcel()
+    expect(adminUsageList).toHaveBeenLastCalledWith(expect.objectContaining(source), expect.anything())
+    const columns = state.allColumns.map((column: { key: string }) => column.key)
+    expect(columns[columns.indexOf('billing_mode') + 1]).toBe('billing_source')
+    state.openCleanupDialog()
+    expect(state.cleanupDialogVisible).toBe(false)
+    state.resetFilters()
+    await flushPromises()
+    expect(list.mock.calls.at(-1)?.[0].subscription_group_id).toBeUndefined()
+    wrapper.unmount()
   })
 
   it('shows the routed user while applying user_id to usage requests', async () => {

@@ -425,7 +425,7 @@ func (s *GatewayService) handleErrorResponse(ctx context.Context, resp *http.Res
 		}
 	}
 	if shouldDisable {
-		return nil, &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: body}
+		return nil, &UpstreamFailoverError{Origin: GatewayFailureOriginUpstream, StatusCode: resp.StatusCode, ResponseBody: body}
 	}
 
 	MarkResponseCommitted(c)
@@ -1218,6 +1218,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 						},
 					})
 					return nil, &UpstreamFailoverError{
+						Origin:                 GatewayFailureOriginUpstream,
 						StatusCode:             http.StatusBadGateway,
 						ResponseBody:           body,
 						RetryableOnSameAccount: true,

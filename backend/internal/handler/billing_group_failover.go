@@ -93,6 +93,11 @@ func advanceAPIKeyToNextBillingGroup(c *gin.Context, apiKey *service.APIKey) (*s
 		return apiKey, nil, false
 	}
 
+	dispatchPlatform := c.GetString("billing_group_dispatch_platform")
+	if dispatchPlatform == "" {
+		dispatchPlatform = effectiveAPIKeyPlatform(c, apiKey)
+		c.Set("billing_group_dispatch_platform", dispatchPlatform)
+	}
 	for i := currentIndex + 1; i < len(candidates); i++ {
 		candidate := candidates[i]
 		if candidate == nil || candidate.Group == nil {
@@ -133,10 +138,22 @@ func advanceAPIKeyToNextBillingGroup(c *gin.Context, apiKey *service.APIKey) (*s
 				recordBillingGroupQualificationFailure(c, candidate, compositeErr)
 				continue
 			}
+			c.Set(billingGroupValidationFailureKey, compositeErr)
+			c.Set(billingGroupUseUpstreamFailureKey, false)
+			return apiKey, nil, false
+		}
+		refreshed, err := candidate.Refresh(c.Request.Context(), apiKey.User)
+		if err != nil {
+			if billingGroupQualificationFailure(err, &candidate.Group.ID) {
+				recordBillingGroupQualificationFailure(c, candidate, err)
+				continue
+			}
 			c.Set(billingGroupValidationFailureKey, err)
 			c.Set(billingGroupUseUpstreamFailureKey, false)
 			return apiKey, nil, false
 		}
+		candidate = refreshed
+		candidates[i] = candidate
 		nextKey := cloneAPIKeyForBillingGroup(apiKey, candidate.Group)
 		if nextKey == nil {
 			return apiKey, nil, false
@@ -361,6 +378,7 @@ func applyBillingGroupContext(c *gin.Context, apiKey *service.APIKey, selection 
 	if c == nil || apiKey == nil || selection == nil || selection.Group == nil {
 		return
 	}
+	apiKey.BillingSubscriptionCandidates = selection.SubscriptionCandidates
 	c.Set(string(middleware2.ContextKeyAPIKey), apiKey)
 	c.Set(string(middleware2.ContextKeyBillingGroupSelection), selection)
 	if selection.Subscription != nil {
@@ -418,6 +436,7 @@ func recordCurrentBillingGroupAccountFailure(c *gin.Context, err error, streamSt
 		return false
 	}
 	if service.IsAPIKeyGroupRequestCompatibilityError(err) {
+		return state.RecordSelectionFailureFromError(selection, service.GroupFailurePhaseHandler, err)
 	}
 	code := service.GroupFailureCodeServiceUnavailable
 	message := "服务不可用"
@@ -444,11 +463,44 @@ func recordBillingGroupQualificationFailure(c *gin.Context, selection *service.A
 	if errors.As(err, &imagePolicyErr) && (selection.Group == nil || !billingGroupQualificationFailure(err, &selection.Group.ID)) {
 		return false
 	}
+	state, ok := middleware2.GetBillingGroupRouteStateFromContext(c)
+	if !ok || state == nil {
+		return false
+	}
 	if service.IsAPIKeyGroupRequestCompatibilityError(err) {
+		return state.RecordSelectionFailureFromError(selection, service.GroupFailurePhaseHandler, err)
+	}
+	if errors.Is(err, service.ErrGroupNotAllowed) {
+		return state.RecordSelectionFailure(selection, service.GroupFailurePhaseHandler, service.GroupFailureCodeNotAllowed, "", err)
+	}
+	if errors.Is(err, service.ErrNoAvailableBillingGroup) {
+		return state.RecordSelectionFailure(selection, service.GroupFailurePhaseHandler, service.GroupFailureCodeDisabled, "", err)
 	}
 	return state.RecordSelectionFailureFromError(selection, service.GroupFailurePhaseHandler, err)
 }
 
+// A previous group's upstream failure is response evidence only. Callers pass
+// the current group's failure explicitly, and clear it when the group changes.
+const billingGroupUpstreamFailureKey = "billing_group_upstream_failure"
+const billingGroupUpstreamPlatformKey = "billing_group_upstream_platform"
+const billingGroupValidationFailureKey = "billing_group_validation_failure"
+const billingGroupUseUpstreamFailureKey = "billing_group_use_upstream_failure"
+const billingGroupLocalFailureKey = "billing_group_local_failure"
+
+func billingGroupSelectionFailoverCause(selectionErr error, currentFailure *service.UpstreamFailoverError) error {
+	// A routing result must not turn an explicit account-level stop into a retry.
+	if currentFailure != nil && !currentFailure.ShouldRetryNextBillingGroup() {
+		return currentFailure
+	}
+	if currentFailure != nil && isBillingGroupAccountExhaustion(selectionErr) {
+		return currentFailure
+	}
+	return selectionErr
+}
+
+// Qualification failures belong to the selected group, not to the request or
+// its global identity. Keep the existing funding and compatibility categories;
+// the classifier's generic service-unavailable fallback is not retry authority.
 func billingGroupQualificationFailure(err error, groupID *int64) bool {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
@@ -500,6 +552,37 @@ func billingGroupQualificationFailure(err error, groupID *int64) bool {
 		errors.Is(err, service.ErrUserPlatformWeeklyQuotaExhausted) || errors.Is(err, service.ErrUserPlatformMonthlyQuotaExhausted)
 }
 
+func isBillingGroupAccountExhaustion(err error) bool {
+	if err == nil {
+		return false
+	}
+	for cause := err; cause != nil; cause = errors.Unwrap(cause) {
+		if _, joined := cause.(interface{ Unwrap() []error }); joined {
+			return false
+		}
+	}
+	var failure *service.UpstreamFailoverError
+	if errors.As(err, &failure) || service.IsAPIKeyGroupRequestCompatibilityError(err) || service.ChannelModelRestrictionClientMessage(err) != "" {
+		return false
+	}
+	if reason, _, typed := service.OpenAIAccountSelectionFailure(err); typed {
+		switch reason {
+		case service.OpenAISelectionFailureReasonEndpointIncompatible, service.OpenAISelectionFailureReasonModelUnsupported,
+			service.OpenAISelectionFailureReasonChannelModelRestricted, service.OpenAISelectionFailureReasonImageCapabilityMismatch:
+			return false
+		}
+	}
+	return errors.Is(err, service.ErrNoAvailableAccounts) || errors.Is(err, service.ErrNoAvailableCompactAccounts)
+}
+
+func billingGroupRetainedUpstreamFailure(c *gin.Context) *service.UpstreamFailoverError {
+	if c == nil || !c.GetBool(billingGroupUseUpstreamFailureKey) {
+		return nil
+	}
+	value, _ := c.Get(billingGroupUpstreamFailureKey)
+	failure, _ := value.(*service.UpstreamFailoverError)
+	return failure
+}
 
 func billingGroupValidationFailure(c *gin.Context) error {
 	if c == nil {
@@ -514,6 +597,35 @@ func tryAdvanceAPIKeyToNextBillingGroup(c *gin.Context, apiKey **service.APIKey,
 	if c == nil || c.Request == nil || apiKey == nil || *apiKey == nil {
 		return false
 	}
+	var upstreamFailure *service.UpstreamFailoverError
+	qualificationFailure := false
+	c.Set(billingGroupLocalFailureKey, false)
+	if errors.As(failure, &upstreamFailure) && upstreamFailure != nil {
+		c.Set(billingGroupUseUpstreamFailureKey, false)
+		c.Set(billingGroupLocalFailureKey, upstreamFailure.Origin != service.GatewayFailureOriginUpstream)
+		if upstreamFailure.Origin == service.GatewayFailureOriginUpstream {
+			c.Set(billingGroupUpstreamFailureKey, upstreamFailure)
+			c.Set(billingGroupUpstreamPlatformKey, effectiveAPIKeyPlatform(c, *apiKey))
+			c.Set(billingGroupUseUpstreamFailureKey, true)
+		}
+		if !upstreamFailure.ShouldRetryNextBillingGroup() {
+			return false
+		}
+	} else {
+		qualificationFailure = billingGroupQualificationFailure(failure, (*apiKey).GroupID)
+		c.Set(billingGroupUseUpstreamFailureKey, qualificationFailure)
+		c.Set(billingGroupLocalFailureKey, !qualificationFailure)
+		if !qualificationFailure {
+			return false
+		}
+	}
+	if c.Request.Context().Err() != nil || streamStarted || forcedAccount || errors.Is(failure, context.Canceled) || errors.Is(failure, context.DeadlineExceeded) {
+		if qualificationFailure {
+			c.Set(billingGroupUseUpstreamFailureKey, false)
+			c.Set(billingGroupLocalFailureKey, true)
+		}
+		return false
+	}
 	if qualificationFailure {
 		if isBillingGroupAccountExhaustion(failure) {
 			recordCurrentBillingGroupAccountFailure(c, failure, streamStarted, forcedAccount)
@@ -525,6 +637,9 @@ func tryAdvanceAPIKeyToNextBillingGroup(c *gin.Context, apiKey **service.APIKey,
 	if !switched {
 		return false
 	}
+	delete(c.Keys, billingGroupValidationFailureKey)
+	c.Set(billingGroupLocalFailureKey, false)
+	c.Set(billingGroupUseUpstreamFailureKey, false)
 	*apiKey = nextKey
 	if subscription != nil {
 		*subscription = nextSub
@@ -535,6 +650,17 @@ func tryAdvanceAPIKeyToNextBillingGroup(c *gin.Context, apiKey **service.APIKey,
 type billingGroupAdvanceValidator func(*service.APIKey, *service.UserSubscription) error
 
 func tryAdvanceAPIKeyToNextBillingGroupAfterValidationFailure(c *gin.Context, apiKey **service.APIKey, subscription **service.UserSubscription, validationErr error, streamStarted bool, forcedAccount bool, validator billingGroupAdvanceValidator) bool {
+	if apiKey != nil && *apiKey != nil {
+		if billingGroupQualificationFailure(validationErr, (*apiKey).GroupID) {
+			return tryAdvanceAPIKeyToNextBillingGroupValidated(c, apiKey, subscription, validationErr, streamStarted, forcedAccount, validator)
+		}
+	}
+	// Eligibility and request validation retain their local terminal response.
+	if c != nil && validationErr != nil {
+		c.Set(billingGroupLocalFailureKey, true)
+		c.Set(billingGroupUseUpstreamFailureKey, false)
+	}
+	return false
 }
 
 func tryAdvanceAPIKeyToNextBillingGroupValidated(c *gin.Context, apiKey **service.APIKey, subscription **service.UserSubscription, failure error, streamStarted bool, forcedAccount bool, validator billingGroupAdvanceValidator) bool {
@@ -549,6 +675,7 @@ func tryAdvanceAPIKeyToNextBillingGroupValidated(c *gin.Context, apiKey **servic
 	originalSelection, _ := middleware2.GetBillingGroupSelectionFromContext(c)
 	originalRequest := c.Request
 
+	for tryAdvanceAPIKeyToNextBillingGroup(c, apiKey, subscription, failure, streamStarted, forcedAccount) {
 		selection, _ := middleware2.GetBillingGroupSelectionFromContext(c)
 		if state, ok := middleware2.GetBillingGroupRouteStateFromContext(c); ok && state != nil && state.HasBalanceFailure() &&
 			selection != nil && selection.Group != nil && selection.Subscription == nil && !selection.Group.IsSubscriptionType() {
@@ -556,6 +683,26 @@ func tryAdvanceAPIKeyToNextBillingGroupValidated(c *gin.Context, apiKey **servic
 			failure = service.ErrInsufficientBalance
 			continue
 		}
+		var validationErr error
+		if validator != nil {
+			validationErr = validator(*apiKey, subscriptionValue(subscription))
+		}
+		if validationErr == nil && !compositePlatformYieldPending(c) {
+			validationErr = refreshBillingGroupInflightReservation(c, *apiKey, subscriptionValue(subscription))
+		}
+		if validationErr == nil {
+			return true
+		}
+		recordCurrentBillingGroupValidationFailure(c, validationErr)
+		if billingGroupQualificationFailure(validationErr, (*apiKey).GroupID) {
+			failure = validationErr
+			continue
+		}
+		c.Set(billingGroupValidationFailureKey, validationErr)
+		c.Set(billingGroupUseUpstreamFailureKey, false)
+		break
+	}
+
 	if service.IsReasoningEffortPolicyDenied(failure) && billingGroupQualificationFailure(failure, (*apiKey).GroupID) && billingGroupValidationFailure(c) == nil {
 		c.Set(billingGroupValidationFailureKey, failure)
 		c.Set(billingGroupUseUpstreamFailureKey, false)
@@ -582,11 +729,18 @@ func tryAdvanceAPIKeyToNextBillingGroupValidated(c *gin.Context, apiKey **servic
 }
 
 func multiGroupRouteUnavailableDetails(c *gin.Context) (int, string, gin.H, bool) {
+	if c == nil || c.GetBool(billingGroupLocalFailureKey) || billingGroupValidationFailure(c) != nil || billingGroupRetainedUpstreamFailure(c) != nil {
+		return 0, "", nil, false
+	}
 	state, ok := middleware2.GetBillingGroupRouteStateFromContext(c)
 	if !ok || state == nil || !state.Complete() {
 		return 0, "", nil, false
 	}
+	failures := state.PublicFailures()
 	model := c.GetString(billingGroupDisplayModelKey)
+	if originalModel, captured := middleware2.GetBillingGroupRequestModel(c); captured {
+		model = originalModel
+	}
 	message := state.SummaryForModel(model)
 	if errorType, code := state.ErrorClassification(); errorType != "api_error" {
 		service.SetOpsLocalErrorType(c, errorType, code)
@@ -629,6 +783,15 @@ func writeBillingGroupValidationFailure(c *gin.Context, write func(int, string, 
 }
 
 func (h *GatewayHandler) handleMultiGroupRouteUnavailable(c *gin.Context, streamStarted bool) bool {
+	if writeBillingGroupValidationFailure(c, func(status int, code, message, reason string, metadata gin.H) {
+		h.handleStreamingAwareErrorWithMetadata(c, status, code, message, reason, metadata, streamStarted)
+	}) {
+		return true
+	}
+	if failure := billingGroupRetainedUpstreamFailure(c); failure != nil {
+		h.handleFailoverExhausted(c, failure, c.GetString(billingGroupUpstreamPlatformKey), streamStarted)
+		return true
+	}
 	status, message, metadata, ok := multiGroupRouteUnavailableDetails(c)
 	if !ok || streamStarted {
 		return false
@@ -643,6 +806,10 @@ func (h *OpenAIGatewayHandler) handleOpenAIMultiGroupRouteUnavailable(c *gin.Con
 	}) {
 		return true
 	}
+	if failure := billingGroupRetainedUpstreamFailure(c); failure != nil {
+		h.handleFailoverExhausted(c, failure, streamStarted)
+		return true
+	}
 	status, message, metadata, ok := multiGroupRouteUnavailableDetails(c)
 	if !ok || streamStarted {
 		return false
@@ -651,7 +818,29 @@ func (h *OpenAIGatewayHandler) handleOpenAIMultiGroupRouteUnavailable(c *gin.Con
 	return true
 }
 
+func (h *OpenAIGatewayHandler) handleOpenAIResponsesMultiGroupRouteUnavailable(c *gin.Context, streamStarted, requestedStream bool) bool {
+	if failoverClientGone(c) {
+		return true
+	}
+	if billingGroupValidationFailure(c) == nil {
+		if failure := billingGroupRetainedUpstreamFailure(c); failure != nil {
+			h.handleFailoverExhausted(c, failure, shouldEmitOpenAIResponsesFailoverAsSSE(streamStarted, requestedStream, failure))
+			return true
+		}
+	}
+	return h.handleOpenAIMultiGroupRouteUnavailable(c, streamStarted)
+}
+
 func (h *OpenAIGatewayHandler) handleAnthropicMultiGroupRouteUnavailable(c *gin.Context, streamStarted bool) bool {
+	if writeBillingGroupValidationFailure(c, func(status int, code, message, reason string, metadata gin.H) {
+		h.anthropicStreamingAwareErrorWithMetadata(c, status, code, message, reason, metadata, streamStarted)
+	}) {
+		return true
+	}
+	if failure := billingGroupRetainedUpstreamFailure(c); failure != nil {
+		h.handleAnthropicFailoverExhausted(c, failure, streamStarted)
+		return true
+	}
 	status, message, metadata, ok := multiGroupRouteUnavailableDetails(c)
 	if !ok || streamStarted {
 		return false
@@ -679,6 +868,40 @@ func (h *GatewayHandler) handleGeminiMultiGroupRouteUnavailable(c *gin.Context, 
 	}
 	googleErrorWithMetadata(c, status, message, "multi_group_route_unavailable", metadata)
 	return true
+}
+
+func (h *GatewayHandler) handleResponsesMultiGroupRouteUnavailable(c *gin.Context, streamStarted bool) bool {
+	if writeBillingGroupValidationFailure(c, func(status int, code, message, reason string, metadata gin.H) {
+		h.responsesErrorResponseWithMetadata(c, status, code, message, reason, metadata)
+	}) {
+		return true
+	}
+	if failure := billingGroupRetainedUpstreamFailure(c); failure != nil {
+		h.handleResponsesFailoverExhausted(c, failure, streamStarted)
+		return true
+	}
+	if status, message, metadata, ok := multiGroupRouteUnavailableDetails(c); ok && !streamStarted {
+		h.responsesErrorResponseWithMetadata(c, status, "api_error", message, "multi_group_route_unavailable", metadata)
+		return true
+	}
+	return false
+}
+
+func (h *GatewayHandler) handleCCMultiGroupRouteUnavailable(c *gin.Context, streamStarted bool) bool {
+	if writeBillingGroupValidationFailure(c, func(status int, code, message, reason string, metadata gin.H) {
+		h.chatCompletionsErrorResponseWithMetadata(c, status, code, message, reason, metadata)
+	}) {
+		return true
+	}
+	if failure := billingGroupRetainedUpstreamFailure(c); failure != nil {
+		h.handleCCFailoverExhausted(c, failure, streamStarted)
+		return true
+	}
+	if status, message, metadata, ok := multiGroupRouteUnavailableDetails(c); ok && !streamStarted {
+		h.chatCompletionsErrorResponseWithMetadata(c, status, "api_error", message, "multi_group_route_unavailable", metadata)
+		return true
+	}
+	return false
 }
 
 func subscriptionValue(subscription **service.UserSubscription) *service.UserSubscription {

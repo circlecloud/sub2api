@@ -1550,8 +1550,13 @@ func ProvideUserPlatformQuotaUsageFlusher(cfg *config.Config, cache BillingCache
 
 // ProvidePaymentConfigService wraps NewPaymentConfigService to accept the named
 // payment.EncryptionKey type instead of raw []byte, avoiding Wire ambiguity.
-func ProvidePaymentConfigService(entClient *dbent.Client, settingRepo SettingRepository, key payment.EncryptionKey) *PaymentConfigService {
-	return NewPaymentConfigService(entClient, settingRepo, []byte(key))
+func ProvidePaymentConfigService(entClient *dbent.Client, settingRepo SettingRepository, key payment.EncryptionKey, groupRepo GroupRepository, subscriptions *SubscriptionService, authInvalidator APIKeyAuthCacheInvalidator) *PaymentConfigService {
+	svc := NewPaymentConfigService(entClient, settingRepo, []byte(key), groupRepo)
+	if subscriptions != nil {
+		svc.subscriptionInvalidator = subscriptions
+	}
+	svc.authCacheInvalidator = authInvalidator
+	return svc
 }
 
 // ProvideBalanceNotifyService creates BalanceNotifyService
