@@ -2295,6 +2295,22 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	explicitFailureHandled := false
 	imageIntent := openAIImageIntentBoundaryForAttempt(c, imageIntentOverride...)
 	upstreamRequestID := strings.TrimSpace(resp.Header.Get("x-request-id"))
+	rectifier, rectifierEnabled := getOpenAIStreamFirstTokenRectifier(ctx)
+	var firstEventGate *firstEventGate
+	var firstEventCh <-chan time.Time
+	var firstEventStoppedCh <-chan struct{}
+	stopFirstEventGate := func() {
+		if firstEventGate != nil {
+			firstEventGate.Stop()
+		}
+	}
+	if rectifierEnabled && rectifier.FirstTokenTimeout > 0 {
+		firstEventGate = newFirstEventGate(rectifier.FirstTokenTimeout)
+		firstEventCh = firstEventGate.C()
+		firstEventStoppedCh = firstEventGate.Stopped()
+		defer stopFirstEventGate()
+		resp.Body = wrapReadCloserOnFirstByte(resp.Body, stopFirstEventGate)
+	}
 	// pendingLines 在首个可见输出前保留前导事件，确保无输出失败仍可安全 failover。
 	pendingLines := make([]string, 0, 8)
 

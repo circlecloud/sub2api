@@ -244,30 +244,63 @@ type SystemSettings struct {
 	BackendModeEnabled bool
 
 	// Gateway forwarding behavior
-	OpenAITTFTMode                         string // Responses first_token_ms 统计口径（默认 semantic）
-	EnableFingerprintUnification           bool   // 是否统一 OAuth 账号的指纹头（默认 true）
-	EnableMetadataPassthrough              bool   // 是否透传客户端原始 metadata（默认 false）
-	EnableCCHSigning                       bool   // 已废弃 no-op：新版 CLI 取消 cch 签名后网关不再注入/签名 cch，开关无效果
-	EnableClaudeOAuthSystemPromptInjection bool   // 是否对 Claude OAuth mimic 路径注入 Claude Code system blocks（默认 true）
-	ClaudeOAuthSystemPrompt                string // Claude OAuth mimic 路径注入的通用扩展 system prompt；空值使用内置默认
-	ClaudeOAuthSystemPromptBlocks          string // Claude OAuth mimic 路径注入的 system blocks JSON 配置；空值使用内置默认
-	EnableAnthropicCacheTTL1hInjection     bool   // 是否对 Anthropic OAuth/SetupToken 请求体注入 1h cache_control ttl（默认 false）
-	EnableClientDatelineNormalization      bool   // 是否对 Anthropic OAuth/SetupToken 请求体做客户端 dateline 归一化（默认 true）
-	RewriteMessageCacheControl             bool   // 是否改写 messages[*].content[*].cache_control（默认 false）
-	AntigravityUserAgentVersion            string // Antigravity 上游 User-Agent 版本号；空值使用配置/默认值
-	OpenAICodexUserAgent                   string // OpenAI Codex 上游完整 User-Agent；空值由 Codex 客户端版本号拼出标准 CLI UA
-	OpenAICodexClientVersion               string // 出站声明的 Codex 客户端版本号（管理员覆写）；空值跟随自动同步值
-	OpenAICodexClientVersionSynced         string // 自动同步到的官方最新稳定版版本号（只读展示）
-	OpenAICodexVersionAutoSyncEnabled      bool   // 是否启用 Codex 客户端版本号自动同步（默认 true）
-	ClaudeCodeClientVersion                string // 出站声明的 Claude Code CLI 客户端版本号（管理员覆写）；空值跟随自动同步值
-	ClaudeCodeClientVersionSynced          string // 自动同步到的官方最新版本号（只读展示）
-	ClaudeCodeVersionAutoSyncEnabled       bool   // 是否启用 Claude Code 客户端版本号自动同步（默认 true）
-	MinCodexVersion                        string // codex_cli_only 最低 Codex 引擎版本；空=不检查
-	MaxCodexVersion                        string // codex_cli_only 最高 Codex 引擎版本；空=不检查
-	CodexCLIOnlyBlacklist                  string // codex_cli_only 全局黑名单 JSON（[]AllowedClientEntry，OR deny）
-	CodexCLIOnlyWhitelist                  string // codex_cli_only 全局白名单 JSON（[]AllowedClientEntry，AND allow）
-	CodexCLIOnlyAllowAppServerClients      bool   // codex_cli_only App Server 开关：对未列名客户端开闸（默认 false）
-	CodexCLIOnlyEngineFingerprintSignals   string // codex_cli_only 引擎指纹门信号列表 JSON（[]EngineFingerprintSignal）
+	ConnectionPoolGroupSharingEnabled           bool   // 是否启用本地连接池分组共享（默认 false）
+	OpenAITTFTMode                              string // Responses first_token_ms 统计口径（默认 semantic）
+	EnableFingerprintUnification                bool   // 是否统一 OAuth 账号的指纹头（默认 true）
+	EnableMetadataPassthrough                   bool   // 是否透传客户端原始 metadata（默认 false）
+	EnableCCHSigning                            bool   // 已废弃 no-op：新版 CLI 取消 cch 签名后网关不再注入/签名 cch，开关无效果
+	EnableClaudeOAuthSystemPromptInjection      bool   // 是否对 Claude OAuth mimic 路径注入 Claude Code system blocks（默认 true）
+	ClaudeOAuthSystemPrompt                     string // Claude OAuth mimic 路径注入的通用扩展 system prompt；空值使用内置默认
+	ClaudeOAuthSystemPromptBlocks               string // Claude OAuth mimic 路径注入的 system blocks JSON 配置；空值使用内置默认
+	EnableAnthropicCacheTTL1hInjection          bool   // 是否对 Anthropic OAuth/SetupToken 请求体注入 1h cache_control ttl（默认 false）
+	EnableClientDatelineNormalization           bool   // 是否对 Anthropic OAuth/SetupToken 请求体做客户端 dateline 归一化（默认 true）
+	RewriteMessageCacheControl                  bool   // 是否改写 messages[*].content[*].cache_control（默认 false）
+	AntigravityUserAgentVersion                 string // Antigravity 上游 User-Agent 版本号；空值使用配置/默认值
+	OpenAICodexUserAgent                        string // OpenAI Codex 上游完整 User-Agent；空值由 Codex 客户端版本号拼出标准 CLI UA
+	OpenAICodexClientVersion                    string // 出站声明的 Codex 客户端版本号（管理员覆写）；空值跟随自动同步值
+	OpenAICodexClientVersionSynced              string // 自动同步到的官方最新稳定版版本号（只读展示）
+	OpenAICodexVersionAutoSyncEnabled           bool   // 是否启用 Codex 客户端版本号自动同步（默认 true）
+	ClaudeCodeClientVersion                     string // 出站声明的 Claude Code CLI 客户端版本号（管理员覆写）；空值跟随自动同步值
+	ClaudeCodeClientVersionSynced               string // 自动同步到的官方最新版本号（只读展示）
+	ClaudeCodeVersionAutoSyncEnabled            bool   // 是否启用 Claude Code 客户端版本号自动同步（默认 true）
+	MinCodexVersion                             string
+	MaxCodexVersion                             string
+	CodexCLIOnlyBlacklist                       string
+	CodexCLIOnlyWhitelist                       string
+	CodexCLIOnlyAllowAppServerClients           bool
+	CodexCLIOnlyEngineFingerprintSignals        string
+	EnableOpenAIStreamRectifier                 bool
+	EnableOpenAIStreamRectifierAdaptive         bool
+	OpenAIStreamRectifierAdaptiveSettings       OpenAIStreamRectifierAdaptiveSettings
+	OpenAIStreamResponseHeaderRectifierTimeouts []int
+	OpenAIStreamFirstTokenRectifierTimeouts     []int
+	EnableOpenAIStreamResponseHeaderRectifier   bool
+	EnableOpenAIStreamFirstTokenRectifier       bool
+	OpenAIExcelToolTransport                    *OpenAIExcelToolTransportConfig
+	OpenAIExcelToolTransportSet                 bool `json:"-"` // Only explicit updates persist this whole object.
+	OpenAIExcelJSONRawFields                    *OpenAIExcelJSONRawFieldsConfig
+	OpenAIExcelJSONRawFieldsSet                 bool `json:"-"` // Only explicit updates persist this whole object.
+	OpenAIExcelToolFilter                       *OpenAIExcelToolFilterConfig
+	OpenAIExcelToolFilterSet                    bool `json:"-"` // Only explicit updates persist this whole object.
+	OpenAIExcelProtocolRepairEnabled            *bool
+	OpenAIExcelFastBillingEnabled               bool
+	OpenAIExcelFastBillingModels                []string
+	OpenAIExcelFreeModels                       []string
+	OpenAIExcelPaidModels                       []string
+	OpenAIExcelContextCompactThreshold          int
+	OpenAIExcelRetryIntervals                   []int
+	OpenAIExcelRetryStatusCodes                 []int
+	OpenAIExcelRetrySSEErrorCodes               []string
+	OpenAIExcelTempUnschedulableRules           []TempUnschedulableRule
+	OpenAIExcelBlankDeltaThreshold              int
+	OpenAIExcelBlankDeltaAction                 string
+	OpenAIUsageProbeMethod                      string
+	OpenAIIntelligenceDetection                 OpenAIIntelligenceDetectionConfig
+	OpenAIModelRouterBlock                      OpenAIModelRouterBlockConfig
+	OpenAIHideGroupNameInErrors                 bool
+	OpenAIImageStreamKeepaliveEnabled           bool
+	OpenAIImageStreamKeepaliveIntervalSeconds   int
+	OpenAILoginImageRequestCooldownSeconds      int
 
 	// Web Search Emulation
 	WebSearchEmulationEnabled bool // 是否启用 web search 模拟
@@ -361,6 +394,66 @@ type SystemSettings struct {
 type DefaultSubscriptionSetting struct {
 	GroupID      int64 `json:"group_id"`
 	ValidityDays int   `json:"validity_days"`
+}
+
+type OpenAIStreamRectifierAdaptiveSettings struct {
+	WindowSeconds                 int     `json:"window_seconds"`
+	WindowMaxSamples              int     `json:"window_max_samples"`
+	MinSamples                    int     `json:"min_samples"`
+	MinSuccessSamples             int     `json:"min_success_samples"`
+	ResponseHeaderQuantile        float64 `json:"response_header_quantile"`
+	FirstTokenQuantile            float64 `json:"first_token_quantile"`
+	EWMAAlpha                     float64 `json:"ewma_alpha"`
+	ResponseHeaderMinSeconds      int     `json:"response_header_min_seconds"`
+	ResponseHeaderMaxSeconds      int     `json:"response_header_max_seconds"`
+	ResponseHeaderHardMaxSeconds  int     `json:"response_header_hard_max_seconds"`
+	FirstTokenMinSeconds          int     `json:"first_token_min_seconds"`
+	FirstTokenMaxSeconds          int     `json:"first_token_max_seconds"`
+	FirstTokenHardMaxSeconds      int     `json:"first_token_hard_max_seconds"`
+	MaxIncreaseRatio              float64 `json:"max_increase_ratio"`
+	MaxDecreaseRatio              float64 `json:"max_decrease_ratio"`
+	RetryRateHighWatermark        float64 `json:"retry_rate_high_watermark"`
+	RetrySuccessIncreaseThreshold float64 `json:"retry_success_increase_threshold"`
+	RetrySuccessFreezeThreshold   float64 `json:"retry_success_freeze_threshold"`
+	UpstreamErrorRateGate         float64 `json:"upstream_error_rate_gate"`
+	ExhaustedRateGate             float64 `json:"exhausted_rate_gate"`
+	DecisionTTLSeconds            int     `json:"decision_ttl_seconds"`
+	FreezeMinSeconds              int     `json:"freeze_min_seconds"`
+	FreezeBadWindows              int     `json:"freeze_bad_windows"`
+	RecoveryGoodWindows           int     `json:"recovery_good_windows"`
+	ProbationSeconds              int     `json:"probation_seconds"`
+	MinRetrySamplesForGate        int     `json:"min_retry_samples_for_gate"`
+}
+
+func DefaultOpenAIStreamRectifierAdaptiveSettings() OpenAIStreamRectifierAdaptiveSettings {
+	return OpenAIStreamRectifierAdaptiveSettings{
+		WindowSeconds:                 120,
+		WindowMaxSamples:              300,
+		MinSamples:                    50,
+		MinSuccessSamples:             20,
+		ResponseHeaderQuantile:        0.90,
+		FirstTokenQuantile:            0.95,
+		EWMAAlpha:                     0.25,
+		ResponseHeaderMinSeconds:      3,
+		ResponseHeaderMaxSeconds:      30,
+		ResponseHeaderHardMaxSeconds:  120,
+		FirstTokenMinSeconds:          3,
+		FirstTokenMaxSeconds:          45,
+		FirstTokenHardMaxSeconds:      180,
+		MaxIncreaseRatio:              0.20,
+		MaxDecreaseRatio:              0.25,
+		RetryRateHighWatermark:        0.50,
+		RetrySuccessIncreaseThreshold: 0.60,
+		RetrySuccessFreezeThreshold:   0.30,
+		UpstreamErrorRateGate:         0.30,
+		ExhaustedRateGate:             0.20,
+		DecisionTTLSeconds:            20,
+		FreezeMinSeconds:              180,
+		FreezeBadWindows:              2,
+		RecoveryGoodWindows:           4,
+		ProbationSeconds:              120,
+		MinRetrySamplesForGate:        20,
+	}
 }
 
 type PublicSettings struct {

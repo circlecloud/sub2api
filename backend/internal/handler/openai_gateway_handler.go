@@ -574,6 +574,8 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
+	defer func() {
+	}()
 	reqLog = reqLog.With(zap.String("model", reqModel), zap.Bool("stream", reqStream))
 	previousResponseID := strings.TrimSpace(gjson.GetBytes(body, "previous_response_id").String())
 	if previousResponseID != "" {
@@ -719,6 +721,13 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	switchCount := 0
 	firstOutputTimeoutSwitchCount := 0
 	profitVetoCount := 0
+	rectifierScope := openAIStreamRectifierScope(EndpointResponses, reqModel, channelMapping, apiKey.GroupID)
+	requestRectifierCtx := service.WithOpenAIStreamRectifierAdaptiveScope(c.Request.Context(), rectifierScope)
+	rectifierPolicy := h.gatewayService.ResolveOpenAIStreamRectifierPolicy(requestRectifierCtx)
+	requestRectifierCtx = service.WithOpenAIStreamRectifierPolicy(requestRectifierCtx, rectifierPolicy)
+	recordRectifierSamples := shouldRecordOpenAIStreamRectifierSamples(reqStream, rectifierPolicy)
+	rectifierState := newOpenAIRectifierAttemptState()
+	schedulerBucket := h.gatewayService.ResolveOpenAISchedulerBucketString(apiKey.GroupID)
 	failedAccountIDs := make(map[int64]struct{})
 	sameAccountRetryCount := make(map[int64]int)
 	var lastFailoverErr *service.UpstreamFailoverError
@@ -759,6 +768,13 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			err                      error
 			reusedRectifierSelection bool
 		)
+		if rectifierRetrySelection != nil {
+			reusedRectifierSelection = true
+			selection = rectifierRetrySelection
+			rectifierRetrySelection = nil
+		} else {
+			reqLog.Debug("openai.account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
+		}
 		if err != nil {
 			if failoverClientGone(c) {
 				reqLog.Info("openai.account_select_aborted_client_disconnected", zap.Error(err))
@@ -884,9 +900,29 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 
 		// Forward request
 		service.SetOpsLatencyMs(c, service.OpsRoutingLatencyMsKey, time.Since(routingStart).Milliseconds())
+		rectifierScope = openAIStreamRectifierScopeForModel(rectifierUpstreamModel, apiKey.GroupID, EndpointResponses)
+		requestRectifierCtx = service.WithOpenAIStreamRectifierAdaptiveScope(c.Request.Context(), rectifierScope)
+		rectifierPolicy = h.gatewayService.ResolveOpenAIStreamRectifierPolicy(requestRectifierCtx)
+		requestRectifierCtx = service.WithOpenAIStreamRectifierPolicy(requestRectifierCtx, rectifierPolicy)
+		recordRectifierSamples = shouldRecordOpenAIStreamRectifierSamples(reqStream, rectifierPolicy)
 		forwardStart := time.Now()
-		// 用扣除非语义心跳字节的口径快照：心跳注释不构成语义响应，
-		// 不能因心跳字节变化而放弃 failover 换号（#3887）。
+		forwardCtx := h.gatewayService.PrepareOpenAIStreamFirstTokenRectifierContext(
+			requestRectifierCtx,
+			reqStream,
+			rectifierState.currentAttempt(service.OpenAIStreamRectifierPhaseResponseHeader),
+			rectifierState.currentAttempt(service.OpenAIStreamRectifierPhaseFirstToken),
+		)
+		if apiKey.GroupID != nil && *apiKey.GroupID > 0 {
+			forwardCtx = service.WithHTTPUpstreamPoolGroupID(forwardCtx, *apiKey.GroupID)
+		}
+		c.Request = c.Request.WithContext(service.WithIntelligenceConditionRequestModel(c.Request.Context(), reqModel))
+		forwardCtx = service.WithIntelligenceConditionRequestModel(forwardCtx, reqModel)
+		// 扩展余额事件必须先于上游终止事件，但不应阻止后续 failover。
+		h.writeOpenAIStreamInitialEvents(c, &streamStarted, reqStream, apiKey, subscription)
+
+		// 快照必须在额度事件之后取得；额度提示是 handler 自身的控制面事件，
+		// 不代表本次上游 Forward 已输出业务响应，不能阻止 Kiro/OpenAI failover。
+		// 同时扣除 compact 心跳注释字节，避免仅心跳写出被误判为业务输出（#3887）。
 		writerSizeBeforeForward := service.OpenAICompactKeepaliveAdjustedWrittenSize(c)
 		// 跨 passthrough 边界的 failover：从 Kiro 等透传账号切到 Bedrock 等非透传账号前，
 		// 从不可变的 canonical forwardBody 派生本次尝试 body 并整块剔除上游私有的加密
@@ -983,8 +1019,25 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					zap.Error(err),
 				)
 			} else {
-				var failoverErr *service.UpstreamFailoverError
-				if errors.As(err, &failoverErr) {
+				if timeoutErr, ok := service.AsOpenAIRectifierTimeoutError(err); ok && result == nil {
+					h.gatewayService.ReportOpenAIAccountScheduleResult(account, account.GetMappedModel(reqModel), false, nil)
+					recordOpenAIStreamRectifierSampleIf(recordRectifierSamples, c.Request.Context(), h.gatewayService, buildOpenAIStreamRectifierTimeoutSample(rectifierScope, timeoutErr, account.ID, "", service.GetOpsRectifierRetryCount(c), false))
+					maxAttempts := rectifierPolicy.MaxAttemptsForPhase(timeoutErr.Phase)
+					retryLimit := openAIRectifierRetryLimit(maxAttempts)
+					if rectifierState.currentAttempt(timeoutErr.Phase) < maxAttempts {
+						rectifierState.advance(timeoutErr.Phase)
+						retryCount := service.IncrementOpsRectifierRetryCount(c)
+						writeOpenAIStreamRectifierQueueEvent(c, &streamStarted, retryCount, maxAttempts)
+						logOpenAIRectifierTimeoutRetry(reqLog, "openai.rectifier_timeout_retry", account.ID, schedulerBucket, timeoutErr, rectifierState, retryCount, retryLimit)
+						rectifierRetrySelection = h.newRectifierRetrySelection(c.Request.Context(), account)
+						continue
+					}
+					recordOpenAIStreamRectifierSampleIf(recordRectifierSamples, c.Request.Context(), h.gatewayService, buildOpenAIStreamRectifierTimeoutSample(rectifierScope, timeoutErr, account.ID, "", service.GetOpsRectifierRetryCount(c), true))
+					logOpenAIRectifierTimeoutExhausted(reqLog, "openai.rectifier_timeout_exhausted", account.ID, schedulerBucket, timeoutErr, service.GetOpsRectifierRetryCount(c), retryLimit)
+					h.handleRectifierTimeoutExhausted(c, timeoutErr, streamStarted)
+					return
+				}
+				if failoverErr != nil {
 					if failoverClientGone(c) {
 						reqLog.Info("openai.failover_aborted_client_disconnected",
 							zap.Int64("account_id", account.ID),
@@ -1045,6 +1098,8 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					h.gatewayService.RecordOpenAIAccountSwitch()
 					failedAccountIDs[account.ID] = struct{}{}
 					lastFailoverErr = failoverErr
+					rectifierState.reset()
+					rectifierRetrySelection = nil
 					if switchCount >= maxAccountSwitches {
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)
 						return
@@ -1075,6 +1130,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				}
 				h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, forwardModel, requireCompact, result), false, nil, err)
 				upstreamErrorAlreadyCommunicated := openAIForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err)
+				recordOpenAIStreamRectifierSampleIf(recordRectifierSamples, c.Request.Context(), h.gatewayService, buildOpenAIStreamRectifierFailureSample(rectifierScope, account.ID, "", service.GetOpsRectifierRetryCount(c), rectifierState, openAIForwardFailureStatusCode(err)))
 				wroteFallback := false
 				if !upstreamErrorAlreadyCommunicated {
 					wroteFallback = h.ensureForwardErrorResponse(c, streamStarted)
@@ -1403,6 +1459,17 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 	maxAccountSwitches := h.maxAccountSwitches
 	switchCount := 0
 	profitVetoCount := 0
+	messageRectifierMapping := channelMappingMsg
+	if strings.TrimSpace(preferredMappedModel) != "" {
+		messageRectifierMapping = service.ChannelMappingResult{Mapped: true, MappedModel: preferredMappedModel}
+	}
+	rectifierScope := openAIStreamRectifierScope(EndpointMessages, reqModel, messageRectifierMapping, apiKey.GroupID)
+	requestRectifierCtx := service.WithOpenAIStreamRectifierAdaptiveScope(c.Request.Context(), rectifierScope)
+	rectifierPolicy := h.gatewayService.ResolveOpenAIStreamRectifierPolicy(requestRectifierCtx)
+	requestRectifierCtx = service.WithOpenAIStreamRectifierPolicy(requestRectifierCtx, rectifierPolicy)
+	recordRectifierSamples := shouldRecordOpenAIStreamRectifierSamples(reqStream, rectifierPolicy)
+	rectifierState := newOpenAIRectifierAttemptState()
+	schedulerBucket := h.gatewayService.ResolveOpenAISchedulerBucketString(apiKey.GroupID)
 	failedAccountIDs := make(map[int64]struct{})
 	sameAccountRetryCount := make(map[int64]int)
 	var lastFailoverErr *service.UpstreamFailoverError
@@ -1428,21 +1495,26 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		if effectiveMappedModel != "" {
 			currentRoutingModel = effectiveMappedModel
 		}
-		reqLog.Debug("openai_messages.account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
-		selection, scheduleDecision, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
-			c.Request.Context(),
-			apiKey.GroupID,
-			"", // no previous_response_id
-			sessionHash,
-			currentRoutingModel,
-			failedAccountIDs,
-			service.OpenAIUpstreamTransportAny,
-			service.OpenAIEndpointCapabilityChatCompletions,
-			false,
-			false,
-			true,
-			requestPlatform,
-		)
+		if rectifierRetrySelection != nil {
+			selection = rectifierRetrySelection
+			rectifierRetrySelection = nil
+		} else {
+			reqLog.Debug("openai_messages.account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
+			selection, scheduleDecision, err = h.gatewayService.SelectAccountWithSchedulerForCapability(
+				c.Request.Context(),
+				apiKey.GroupID,
+				"", // no previous_response_id
+				sessionHash,
+				currentRoutingModel,
+				failedAccountIDs,
+				service.OpenAIUpstreamTransportAny,
+				requiredCapability,
+				false,
+				false,
+				true,
+				requestPlatform,
+			)
+		}
 		if err != nil {
 			if failoverClientGone(c) {
 				reqLog.Info("openai_messages.account_select_aborted_client_disconnected", zap.Error(err))
@@ -1511,6 +1583,22 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		defaultMappedModel := strings.TrimSpace(effectiveMappedModel)
 		// 应用渠道模型映射到请求体
 		forwardBody := mappedBodyForMessages(channelMappingMsg.Mapped, channelMappingMsg.MappedModel)
+		rectifierUpstreamModel := service.ResolveOpenAIStreamRectifierUpstreamModel(account, strings.TrimSpace(gjson.GetBytes(forwardBody, "model").String()), defaultMappedModel)
+		rectifierScope = openAIStreamRectifierScopeForModel(rectifierUpstreamModel, apiKey.GroupID, EndpointMessages)
+		requestRectifierCtx = service.WithOpenAIStreamRectifierAdaptiveScope(c.Request.Context(), rectifierScope)
+		rectifierPolicy = h.gatewayService.ResolveOpenAIStreamRectifierPolicy(requestRectifierCtx)
+		requestRectifierCtx = service.WithOpenAIStreamRectifierPolicy(requestRectifierCtx, rectifierPolicy)
+		recordRectifierSamples = shouldRecordOpenAIStreamRectifierSamples(reqStream, rectifierPolicy)
+		forwardStart := time.Now()
+		forwardCtx := h.gatewayService.PrepareOpenAIStreamFirstTokenRectifierContext(
+			requestRectifierCtx,
+			reqStream,
+			rectifierState.currentAttempt(service.OpenAIStreamRectifierPhaseResponseHeader),
+			rectifierState.currentAttempt(service.OpenAIStreamRectifierPhaseFirstToken),
+		)
+		if apiKey.GroupID != nil && *apiKey.GroupID > 0 {
+			forwardCtx = service.WithHTTPUpstreamPoolGroupID(forwardCtx, *apiKey.GroupID)
+		}
 		writerSizeBeforeForward := service.OpenAICompactKeepaliveAdjustedWrittenSize(c)
 		result, err := func() (*service.OpenAIForwardResult, error) {
 			defer func() {
@@ -1593,7 +1681,24 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 					zap.Error(err),
 				)
 			} else {
-				var failoverErr *service.UpstreamFailoverError
+				if timeoutErr, ok := service.AsOpenAIRectifierTimeoutError(err); ok && result == nil {
+					h.gatewayService.ReportOpenAIAccountScheduleResult(account, account.GetMappedModel(reqModel), false, nil)
+					recordOpenAIStreamRectifierSampleIf(recordRectifierSamples, c.Request.Context(), h.gatewayService, buildOpenAIStreamRectifierTimeoutSample(rectifierScope, timeoutErr, account.ID, "", service.GetOpsRectifierRetryCount(c), false))
+					maxAttempts := rectifierPolicy.MaxAttemptsForPhase(timeoutErr.Phase)
+					retryLimit := openAIRectifierRetryLimit(maxAttempts)
+					if rectifierState.currentAttempt(timeoutErr.Phase) < maxAttempts {
+						rectifierState.advance(timeoutErr.Phase)
+						retryCount := service.IncrementOpsRectifierRetryCount(c)
+						writeOpenAIStreamRectifierQueueEvent(c, &streamStarted, retryCount, maxAttempts)
+						logOpenAIRectifierTimeoutRetry(reqLog, "openai_messages.rectifier_timeout_retry", account.ID, schedulerBucket, timeoutErr, rectifierState, retryCount, retryLimit)
+						rectifierRetrySelection = h.newRectifierRetrySelection(c.Request.Context(), account)
+						continue
+					}
+					recordOpenAIStreamRectifierSampleIf(recordRectifierSamples, c.Request.Context(), h.gatewayService, buildOpenAIStreamRectifierTimeoutSample(rectifierScope, timeoutErr, account.ID, "", service.GetOpsRectifierRetryCount(c), true))
+					logOpenAIRectifierTimeoutExhausted(reqLog, "openai_messages.rectifier_timeout_exhausted", account.ID, schedulerBucket, timeoutErr, service.GetOpsRectifierRetryCount(c), retryLimit)
+					h.handleAnthropicRectifierTimeoutExhausted(c, timeoutErr, streamStarted)
+					return
+				}
 				if errors.As(err, &failoverErr) {
 					if failoverClientGone(c) {
 						reqLog.Info("openai_messages.failover_aborted_client_disconnected",
@@ -1643,6 +1748,8 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 					h.gatewayService.RecordOpenAIAccountSwitch()
 					failedAccountIDs[account.ID] = struct{}{}
 					lastFailoverErr = failoverErr
+					rectifierState.reset()
+					rectifierRetrySelection = nil
 					if switchCount >= maxAccountSwitches {
 						h.handleAnthropicFailoverExhausted(c, failoverErr, streamStarted)
 						return
@@ -1671,6 +1778,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 					return
 				}
 				h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, currentRoutingModel, false, result), false, nil, err)
+				recordOpenAIStreamRectifierSampleIf(recordRectifierSamples, c.Request.Context(), h.gatewayService, buildOpenAIStreamRectifierFailureSample(rectifierScope, account.ID, "", service.GetOpsRectifierRetryCount(c), rectifierState, openAIForwardFailureStatusCode(err)))
 				wroteFallback := h.ensureAnthropicErrorResponse(c, streamStarted)
 				reqLog.Warn("openai_messages.forward_failed",
 					zap.Int64("account_id", account.ID),
@@ -1682,7 +1790,9 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 			}
 		}
 		if result != nil {
-			h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, currentRoutingModel, false, result), true, result.FirstTokenMs)
+			attachOpenAITimingBreakdownFromContext(c, result)
+			recordOpenAIStreamRectifierSuccessSamples(recordRectifierSamples, c, h.gatewayService, rectifierScope, result, account.ID, service.GetOpsRectifierRetryCount(c), rectifierState)
+			h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIForwardSchedulingModel(account, currentRoutingModel, result), openAIForwardSucceededForScheduling(result), result.FirstTokenMs, result.UpstreamErrorCause)
 		} else {
 			h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, currentRoutingModel, false, result), true, nil)
 		}
@@ -1786,8 +1896,13 @@ func (h *OpenAIGatewayHandler) ensureAnthropicErrorResponse(c *gin.Context, stre
 	if c == nil || c.Writer == nil || service.OpenAICompactKeepaliveAdjustedWrittenSize(c) >= 0 {
 		return false
 	}
-	h.anthropicStreamingAwareError(c, http.StatusBadGateway, "api_error", "Upstream request failed", streamStarted || c.Writer.Written())
-	return true
+	if maxAttempts < retryCount {
+		maxAttempts = retryCount
+	}
+	if maxAttempts <= 0 {
+		maxAttempts = 1
+	}
+	return fmt.Sprintf("当前模型响应较慢，正在为您自动重试（%d/%d）...", retryCount, maxAttempts)
 }
 
 func (h *OpenAIGatewayHandler) validateFunctionCallOutputRequest(c *gin.Context, body []byte, reqLog *zap.Logger) bool {
@@ -1833,11 +1948,11 @@ func normalizeCodexDelegationBootstrap(body []byte) ([]byte, bool) {
 	return normalizeCodexCallOutputBootstrap(body, isCodexDelegationCandidate, true)
 }
 
-func normalizeCodexAutomationBootstrap(body []byte) ([]byte, bool) {
-	if !mayContainCodexCallOutputCandidate(body, "automation_update") {
-		return body, false
+func writeOpenAIStreamRectifierRetrySucceededEvent(c *gin.Context, streamStarted *bool) bool {
+	if service.GetOpsRectifierRetryCount(c) <= 0 {
+		return false
 	}
-	return normalizeCodexCallOutputBootstrap(body, isCodexAutomationCandidate, false)
+	return writeOpenAIStreamQueueMessageEvent(c, streamStarted, "自动重试成功，正在继续响应...")
 }
 
 // mayContainCodexCallOutputCandidate is a necessary condition for a bootstrap

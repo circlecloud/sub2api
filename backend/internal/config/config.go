@@ -1122,6 +1122,20 @@ type GatewayConfig struct {
 	// OpenAICompactModel: /responses/compact 上游使用的模型。
 	// compact 端点支持模型滞后于普通 /responses 时，可用该配置降级规避上游错误。
 	OpenAICompactModel string `mapstructure:"openai_compact_model"`
+	// OpenAIStreamRectifierEnabled: 是否启用 OpenAI 流式整流器。
+	// 启用后对流式请求生效，分别控制响应头阶段与首 Token 阶段的独立超时策略。
+	OpenAIStreamRectifierEnabled               bool `mapstructure:"openai_stream_rectifier_enabled"`
+	OpenAIStreamResponseHeaderRectifierEnabled bool `mapstructure:"openai_stream_response_header_rectifier_enabled"`
+	OpenAIStreamFirstTokenRectifierEnabled     bool `mapstructure:"openai_stream_first_token_rectifier_enabled"`
+	// OpenAIStreamResponseHeaderRectifierTimeouts: OpenAI 流式响应头整流超时数组（秒）。
+	OpenAIStreamResponseHeaderRectifierTimeouts []int `mapstructure:"openai_stream_response_header_rectifier_timeouts"`
+	// OpenAIStreamFirstTokenRectifierTimeouts: OpenAI 流式首 Token 整流超时数组（秒）。
+	OpenAIStreamFirstTokenRectifierTimeouts []int `mapstructure:"openai_stream_first_token_rectifier_timeouts"`
+	// OpenAIStreamRectifierAdaptiveEnabled: 是否启用 OpenAI 流式动态整流器。
+	// settings service 中的 DB 设置项可覆盖运行时行为；config 层提供启动默认值/环境 fallback。
+	OpenAIStreamRectifierAdaptiveEnabled bool `mapstructure:"openai_stream_rectifier_adaptive_enabled"`
+	// OpenAIStreamRectifierAdaptive: OpenAI 流式动态整流器默认配置。
+	OpenAIStreamRectifierAdaptive GatewayOpenAIStreamRectifierAdaptiveConfig `mapstructure:"openai_stream_rectifier_adaptive"`
 	// OpenAIWS: OpenAI Responses WebSocket 配置（默认开启，可按需回滚到 HTTP）
 	OpenAIWS GatewayOpenAIWSConfig `mapstructure:"openai_ws"`
 	// Live: ChatGPT Frameless Live 会话配置。
@@ -1364,6 +1378,30 @@ func NormalizeOpenAIStickySessionNoSlotAction(value string) string {
 	default:
 		return OpenAIStickySessionNoSlotActionWait
 	}
+}
+
+// GatewayOpenAIStreamRectifierAdaptiveConfig OpenAI 流式动态整流器配置。
+type GatewayOpenAIStreamRectifierAdaptiveConfig struct {
+	WindowSeconds                 int     `mapstructure:"window_seconds"`
+	WindowMaxSamples              int     `mapstructure:"window_max_samples"`
+	MinSamples                    int     `mapstructure:"min_samples"`
+	MinSuccessSamples             int     `mapstructure:"min_success_samples"`
+	ResponseHeaderQuantile        float64 `mapstructure:"response_header_quantile"`
+	FirstTokenQuantile            float64 `mapstructure:"first_token_quantile"`
+	EWMAAlpha                     float64 `mapstructure:"ewma_alpha"`
+	ResponseHeaderMinSeconds      int     `mapstructure:"response_header_min_seconds"`
+	ResponseHeaderMaxSeconds      int     `mapstructure:"response_header_max_seconds"`
+	ResponseHeaderHardMaxSeconds  int     `mapstructure:"response_header_hard_max_seconds"`
+	FirstTokenMinSeconds          int     `mapstructure:"first_token_min_seconds"`
+	FirstTokenMaxSeconds          int     `mapstructure:"first_token_max_seconds"`
+	FirstTokenHardMaxSeconds      int     `mapstructure:"first_token_hard_max_seconds"`
+	MaxIncreaseRatio              float64 `mapstructure:"max_increase_ratio"`
+	MaxDecreaseRatio              float64 `mapstructure:"max_decrease_ratio"`
+	RetryRateHighWatermark        float64 `mapstructure:"retry_rate_high_watermark"`
+	RetrySuccessIncreaseThreshold float64 `mapstructure:"retry_success_increase_threshold"`
+	RetrySuccessFreezeThreshold   float64 `mapstructure:"retry_success_freeze_threshold"`
+	UpstreamErrorRateGate         float64 `mapstructure:"upstream_error_rate_gate"`
+	ExhaustedRateGate             float64 `mapstructure:"exhausted_rate_gate"`
 }
 
 // GatewayOpenAIWSConfig OpenAI Responses WebSocket 配置。
@@ -2750,8 +2788,32 @@ func setDefaults() {
 	viper.SetDefault("gateway.image_stream_data_interval_timeout", 900)
 	viper.SetDefault("gateway.image_stream_keepalive_interval", 10)
 	viper.SetDefault("gateway.image_nonstream_keepalive_interval", 0)
+	viper.SetDefault("gateway.openai_stream_rectifier_enabled", true)
 	viper.SetDefault("gateway.openai_stream_response_header_rectifier_enabled", true)
 	viper.SetDefault("gateway.openai_stream_first_token_rectifier_enabled", true)
+	viper.SetDefault("gateway.openai_stream_response_header_rectifier_timeouts", []int{8, 10, 12})
+	viper.SetDefault("gateway.openai_stream_first_token_rectifier_timeouts", []int{5, 8, 10})
+	viper.SetDefault("gateway.openai_stream_rectifier_adaptive_enabled", false)
+	viper.SetDefault("gateway.openai_stream_rectifier_adaptive.window_seconds", 120)
+	viper.SetDefault("gateway.openai_stream_rectifier_adaptive.window_max_samples", 300)
+	viper.SetDefault("gateway.openai_stream_rectifier_adaptive.min_samples", 50)
+	viper.SetDefault("gateway.openai_stream_rectifier_adaptive.min_success_samples", 20)
+	viper.SetDefault("gateway.openai_stream_rectifier_adaptive.response_header_quantile", 0.90)
+	viper.SetDefault("gateway.openai_stream_rectifier_adaptive.first_token_quantile", 0.95)
+	viper.SetDefault("gateway.openai_stream_rectifier_adaptive.ewma_alpha", 0.25)
+	viper.SetDefault("gateway.openai_stream_rectifier_adaptive.response_header_min_seconds", 3)
+	viper.SetDefault("gateway.openai_stream_rectifier_adaptive.response_header_max_seconds", 30)
+	viper.SetDefault("gateway.openai_stream_rectifier_adaptive.response_header_hard_max_seconds", 120)
+	viper.SetDefault("gateway.openai_stream_rectifier_adaptive.first_token_min_seconds", 3)
+	viper.SetDefault("gateway.openai_stream_rectifier_adaptive.first_token_max_seconds", 45)
+	viper.SetDefault("gateway.openai_stream_rectifier_adaptive.first_token_hard_max_seconds", 180)
+	viper.SetDefault("gateway.openai_stream_rectifier_adaptive.max_increase_ratio", 0.20)
+	viper.SetDefault("gateway.openai_stream_rectifier_adaptive.max_decrease_ratio", 0.25)
+	viper.SetDefault("gateway.openai_stream_rectifier_adaptive.retry_rate_high_watermark", 0.50)
+	viper.SetDefault("gateway.openai_stream_rectifier_adaptive.retry_success_increase_threshold", 0.60)
+	viper.SetDefault("gateway.openai_stream_rectifier_adaptive.retry_success_freeze_threshold", 0.30)
+	viper.SetDefault("gateway.openai_stream_rectifier_adaptive.upstream_error_rate_gate", 0.30)
+	viper.SetDefault("gateway.openai_stream_rectifier_adaptive.exhausted_rate_gate", 0.20)
 	viper.SetDefault("gateway.max_line_size", 500*1024*1024)
 	viper.SetDefault("gateway.sse_queue_max_bytes", int64(8*1024*1024))
 	viper.SetDefault("gateway.sse_event_max_bytes", int64(0))
@@ -3701,6 +3763,25 @@ func (c *Config) Validate() error {
 	if c.Gateway.ImageConcurrency.MaxWaitingRequests < 0 {
 		return fmt.Errorf("gateway.image_concurrency.max_waiting_requests must be non-negative")
 	}
+	if len(c.Gateway.OpenAIStreamResponseHeaderRectifierTimeouts) == 0 {
+		return fmt.Errorf("gateway.openai_stream_response_header_rectifier_timeouts must not be empty")
+	}
+	for idx, timeout := range c.Gateway.OpenAIStreamResponseHeaderRectifierTimeouts {
+		if timeout <= 0 {
+			return fmt.Errorf("gateway.openai_stream_response_header_rectifier_timeouts[%d] must be positive", idx)
+		}
+	}
+	if len(c.Gateway.OpenAIStreamFirstTokenRectifierTimeouts) == 0 {
+		return fmt.Errorf("gateway.openai_stream_first_token_rectifier_timeouts must not be empty")
+	}
+	for idx, timeout := range c.Gateway.OpenAIStreamFirstTokenRectifierTimeouts {
+		if timeout <= 0 {
+			return fmt.Errorf("gateway.openai_stream_first_token_rectifier_timeouts[%d] must be positive", idx)
+		}
+	}
+	if err := validateGatewayOpenAIStreamRectifierAdaptiveConfig(c.Gateway.OpenAIStreamRectifierAdaptive); err != nil {
+		return err
+	}
 	if c.Gateway.MaxIdleConns <= 0 {
 		return fmt.Errorf("gateway.max_idle_conns must be positive")
 	}
@@ -3759,6 +3840,9 @@ func (c *Config) Validate() error {
 	if c.Gateway.ImageNonstreamKeepaliveInterval != 0 &&
 		(c.Gateway.ImageNonstreamKeepaliveInterval < 5 || c.Gateway.ImageNonstreamKeepaliveInterval > 60) {
 		return fmt.Errorf("gateway.image_nonstream_keepalive_interval must be 0 or between 5-60 seconds")
+	}
+	if err := validateGatewayOpenAIStreamRectifierAdaptiveConfig(c.Gateway.OpenAIStreamRectifierAdaptive); err != nil {
+		return err
 	}
 	// 兼容旧键 sticky_previous_response_ttl_seconds
 	if c.Gateway.OpenAIWS.StickyResponseIDTTLSeconds <= 0 && c.Gateway.OpenAIWS.StickyPreviousResponseTTLSeconds > 0 {
@@ -4166,6 +4250,71 @@ func (c *Config) Validate() error {
 	}
 	if err := ValidateDingTalkConfig(c.DingTalk); err != nil {
 		return fmt.Errorf("dingtalk_connect: %w", err)
+	}
+	return nil
+}
+
+func validateGatewayOpenAIStreamRectifierAdaptiveConfig(cfg GatewayOpenAIStreamRectifierAdaptiveConfig) error {
+	const prefix = "gateway.openai_stream_rectifier_adaptive"
+	if cfg.WindowSeconds <= 0 {
+		return fmt.Errorf("%s.window_seconds must be positive", prefix)
+	}
+	if cfg.WindowMaxSamples <= 0 {
+		return fmt.Errorf("%s.window_max_samples must be positive", prefix)
+	}
+	if cfg.MinSamples <= 0 {
+		return fmt.Errorf("%s.min_samples must be positive", prefix)
+	}
+	if cfg.MinSuccessSamples <= 0 {
+		return fmt.Errorf("%s.min_success_samples must be positive", prefix)
+	}
+	if cfg.ResponseHeaderQuantile <= 0 || cfg.ResponseHeaderQuantile > 1 {
+		return fmt.Errorf("%s.response_header_quantile must be within (0,1]", prefix)
+	}
+	if cfg.FirstTokenQuantile <= 0 || cfg.FirstTokenQuantile > 1 {
+		return fmt.Errorf("%s.first_token_quantile must be within (0,1]", prefix)
+	}
+	if cfg.EWMAAlpha <= 0 || cfg.EWMAAlpha > 1 {
+		return fmt.Errorf("%s.ewma_alpha must be within (0,1]", prefix)
+	}
+	if cfg.ResponseHeaderMinSeconds <= 0 {
+		return fmt.Errorf("%s.response_header_min_seconds must be positive", prefix)
+	}
+	if cfg.ResponseHeaderMaxSeconds < cfg.ResponseHeaderMinSeconds {
+		return fmt.Errorf("%s.response_header_max_seconds must be >= response_header_min_seconds", prefix)
+	}
+	if cfg.ResponseHeaderHardMaxSeconds < cfg.ResponseHeaderMaxSeconds {
+		return fmt.Errorf("%s.response_header_hard_max_seconds must be >= response_header_max_seconds", prefix)
+	}
+	if cfg.FirstTokenMinSeconds <= 0 {
+		return fmt.Errorf("%s.first_token_min_seconds must be positive", prefix)
+	}
+	if cfg.FirstTokenMaxSeconds < cfg.FirstTokenMinSeconds {
+		return fmt.Errorf("%s.first_token_max_seconds must be >= first_token_min_seconds", prefix)
+	}
+	if cfg.FirstTokenHardMaxSeconds < cfg.FirstTokenMaxSeconds {
+		return fmt.Errorf("%s.first_token_hard_max_seconds must be >= first_token_max_seconds", prefix)
+	}
+	if cfg.MaxIncreaseRatio < 0 || cfg.MaxIncreaseRatio > 1 {
+		return fmt.Errorf("%s.max_increase_ratio must be within [0,1]", prefix)
+	}
+	if cfg.MaxDecreaseRatio < 0 || cfg.MaxDecreaseRatio > 1 {
+		return fmt.Errorf("%s.max_decrease_ratio must be within [0,1]", prefix)
+	}
+	if cfg.RetryRateHighWatermark < 0 || cfg.RetryRateHighWatermark > 1 {
+		return fmt.Errorf("%s.retry_rate_high_watermark must be within [0,1]", prefix)
+	}
+	if cfg.RetrySuccessIncreaseThreshold < 0 || cfg.RetrySuccessIncreaseThreshold > 1 {
+		return fmt.Errorf("%s.retry_success_increase_threshold must be within [0,1]", prefix)
+	}
+	if cfg.RetrySuccessFreezeThreshold < 0 || cfg.RetrySuccessFreezeThreshold > 1 {
+		return fmt.Errorf("%s.retry_success_freeze_threshold must be within [0,1]", prefix)
+	}
+	if cfg.UpstreamErrorRateGate < 0 || cfg.UpstreamErrorRateGate > 1 {
+		return fmt.Errorf("%s.upstream_error_rate_gate must be within [0,1]", prefix)
+	}
+	if cfg.ExhaustedRateGate < 0 || cfg.ExhaustedRateGate > 1 {
+		return fmt.Errorf("%s.exhausted_rate_gate must be within [0,1]", prefix)
 	}
 	return nil
 }

@@ -63,6 +63,187 @@ func TestSettingHandler_OpenAIResponsesDeveloperPrefixModels(t *testing.T) {
 	}
 }
 
+func TestApplyAdminOpenAISettingsUpdate_UsesRequestOverridesAndSanitizesWarmPool(t *testing.T) {
+	previous := &service.SystemSettings{
+		EnableOpenAIStreamRectifier:                 true,
+		EnableOpenAIStreamRectifierAdaptive:         false,
+		OpenAIStreamRectifierAdaptiveSettings:       service.DefaultOpenAIStreamRectifierAdaptiveSettings(),
+		OpenAIStreamResponseHeaderRectifierTimeouts: []int{8, 10, 12},
+		OpenAIStreamFirstTokenRectifierTimeouts:     []int{5, 8, 10},
+		OpenAIUsageProbeMethod:                      "responses",
+		OpenAIImageStreamKeepaliveEnabled:           true,
+		OpenAIImageStreamKeepaliveIntervalSeconds:   10,
+		OpenAIStickySessionNoSlotAction:             service.OpenAIStickySessionNoSlotActionSwitchAccount,
+		OpenAIWarmPoolEnabled:                       true,
+		OpenAIWarmPoolBucketTargetSize:              10,
+		OpenAIWarmPoolBucketRefillBelow:             3,
+		OpenAIWarmPoolBucketSyncFillMin:             1,
+		OpenAIWarmPoolBucketEntryTTLSeconds:         30,
+		OpenAIWarmPoolBucketRefillCooldownSeconds:   15,
+		OpenAIWarmPoolBucketRefillIntervalSeconds:   30,
+		OpenAIWarmPoolGlobalTargetSize:              30,
+		OpenAIWarmPoolGlobalRefillBelow:             10,
+		OpenAIWarmPoolGlobalEntryTTLSeconds:         300,
+		OpenAIWarmPoolGlobalRefillCooldownSeconds:   60,
+		OpenAIWarmPoolGlobalRefillIntervalSeconds:   300,
+		OpenAIWarmPoolNetworkErrorPoolSize:          3,
+		OpenAIWarmPoolNetworkErrorEntryTTLSeconds:   120,
+		OpenAIWarmPoolProbeMaxCandidates:            24,
+		OpenAIWarmPoolProbeConcurrency:              4,
+		OpenAIWarmPoolProbeTimeoutSeconds:           15,
+		OpenAIWarmPoolProbeFailureCooldownSeconds:   120,
+		OpenAIWarmPoolStartupGroupIDs:               []int64{5, 7},
+		OpenAIWarmPoolReleaseInactiveStartupGroups:  true,
+	}
+	requestTimeouts := []int{11, 13}
+	requestFirstToken := []int{7, 9}
+	responseHeaderEnabled := false
+	firstTokenEnabled := true
+	probeMethod := "WHAM"
+	imageKeepaliveEnabled := false
+	imageKeepaliveInterval := 25
+	adaptiveEnabled := true
+	adaptiveSettings := openAIStreamRectifierAdaptiveSettingsFromService(service.DefaultOpenAIStreamRectifierAdaptiveSettings())
+	adaptiveSettings.WindowSeconds = 240
+	adaptiveSettings.ResponseHeaderQuantile = 0.8
+	warmPoolEnabled := false
+	stickySessionNoSlotAction := service.OpenAIStickySessionNoSlotActionExceedConcurrency
+	warmPoolBucketTargetSize := 12
+	warmPoolBucketRefillBelow := 15
+	startupGroups := []int64{9, 3, 9}
+	releaseInactiveStartupGroups := false
+	settings := &service.SystemSettings{}
+
+	applyAdminOpenAISettingsUpdate(settings, previous, UpdateOpenAISettingsRequest{
+		EnableOpenAIStreamRectifier:                 openAISettingsBoolPtr(false),
+		EnableOpenAIStreamResponseHeaderRectifier:   &responseHeaderEnabled,
+		EnableOpenAIStreamFirstTokenRectifier:       &firstTokenEnabled,
+		EnableOpenAIStreamRectifierAdaptive:         &adaptiveEnabled,
+		OpenAIStreamRectifierAdaptive:               &adaptiveSettings,
+		OpenAIStreamResponseHeaderRectifierTimeouts: &requestTimeouts,
+		OpenAIStreamFirstTokenRectifierTimeouts:     &requestFirstToken,
+		OpenAIUsageProbeMethod:                      &probeMethod,
+		OpenAIImageStreamKeepaliveEnabled:           &imageKeepaliveEnabled,
+		OpenAIImageStreamKeepaliveIntervalSeconds:   &imageKeepaliveInterval,
+		OpenAIStickySessionNoSlotAction:             &stickySessionNoSlotAction,
+		OpenAIWarmPoolEnabled:                       &warmPoolEnabled,
+		OpenAIWarmPoolBucketTargetSize:              &warmPoolBucketTargetSize,
+		OpenAIWarmPoolBucketRefillBelow:             &warmPoolBucketRefillBelow,
+		OpenAIWarmPoolStartupGroupIDs:               &startupGroups,
+		OpenAIWarmPoolReleaseInactiveStartupGroups:  &releaseInactiveStartupGroups,
+	})
+
+	require.False(t, settings.EnableOpenAIStreamRectifier)
+	require.False(t, settings.EnableOpenAIStreamResponseHeaderRectifier)
+	require.True(t, settings.EnableOpenAIStreamFirstTokenRectifier)
+	require.True(t, settings.EnableOpenAIStreamRectifierAdaptive)
+	require.Equal(t, 240, settings.OpenAIStreamRectifierAdaptiveSettings.WindowSeconds)
+	require.Equal(t, 0.8, settings.OpenAIStreamRectifierAdaptiveSettings.ResponseHeaderQuantile)
+	require.Equal(t, []int{11, 13}, settings.OpenAIStreamResponseHeaderRectifierTimeouts)
+	require.Equal(t, []int{7, 9}, settings.OpenAIStreamFirstTokenRectifierTimeouts)
+	require.Equal(t, "wham", settings.OpenAIUsageProbeMethod)
+	require.False(t, settings.OpenAIImageStreamKeepaliveEnabled)
+	require.Equal(t, 25, settings.OpenAIImageStreamKeepaliveIntervalSeconds)
+	require.Equal(t, service.OpenAIStickySessionNoSlotActionExceedConcurrency, settings.OpenAIStickySessionNoSlotAction)
+	require.False(t, settings.OpenAIWarmPoolEnabled)
+	require.Equal(t, 12, settings.OpenAIWarmPoolBucketTargetSize)
+	require.Equal(t, 11, settings.OpenAIWarmPoolBucketRefillBelow)
+	require.Equal(t, []int64{3, 9}, settings.OpenAIWarmPoolStartupGroupIDs)
+	require.False(t, settings.OpenAIWarmPoolReleaseInactiveStartupGroups)
+}
+
+func TestApplyAdminOpenAISettingsUpdate_PreservesOmittedStickySessionNoSlotAction(t *testing.T) {
+	previous := &service.SystemSettings{
+		OpenAIStickySessionNoSlotAction: service.OpenAIStickySessionNoSlotActionSwitchAccount,
+	}
+	updated := &service.SystemSettings{}
+
+	applyAdminOpenAISettingsUpdate(updated, previous, UpdateOpenAISettingsRequest{})
+
+	require.Equal(t, service.OpenAIStickySessionNoSlotActionSwitchAccount, updated.OpenAIStickySessionNoSlotAction)
+}
+
+func TestApplyAdminOpenAISettingsUpdate_NormalizesInvalidStickySessionNoSlotAction(t *testing.T) {
+	invalid := "invalid_action"
+	updated := &service.SystemSettings{}
+
+	applyAdminOpenAISettingsUpdate(updated, &service.SystemSettings{}, UpdateOpenAISettingsRequest{
+		OpenAIStickySessionNoSlotAction: &invalid,
+	})
+
+	require.Equal(t, service.OpenAIStickySessionNoSlotActionWait, updated.OpenAIStickySessionNoSlotAction)
+}
+
+func TestApplyOpenAISettingsDTO_StartupGroupIDsAlwaysArray(t *testing.T) {
+	resp := buildOpenAISettingsDTO(&service.SystemSettings{})
+	require.NotNil(t, resp.OpenAIWarmPoolStartupGroupIDs)
+	require.Len(t, resp.OpenAIWarmPoolStartupGroupIDs, 0)
+	require.Equal(t, service.OpenAIStickySessionNoSlotActionWait, resp.OpenAIStickySessionNoSlotAction)
+	require.False(t, resp.OpenAIWarmPoolReleaseInactiveStartupGroups)
+}
+
+func TestApplyOpenAISettingsDTO_IncludesImageStreamKeepalive(t *testing.T) {
+	resp := buildOpenAISettingsDTO(&service.SystemSettings{
+		OpenAIImageStreamKeepaliveEnabled:         true,
+		OpenAIImageStreamKeepaliveIntervalSeconds: 15,
+	})
+
+	require.True(t, resp.OpenAIImageStreamKeepaliveEnabled)
+	require.Equal(t, 15, resp.OpenAIImageStreamKeepaliveIntervalSeconds)
+}
+
+func TestSettingHandler_GetOpenAISettings_ReturnsModelLists(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	repo := newSettingHandlerRepoStub(map[string]string{
+		service.SettingKeyOpenAIFreeModelIDs: `["free-text-a","free-image-a"]`,
+		service.SettingKeyOpenAIPaidModelIDs: `["paid-text-a","paid-image-a"]`,
+	})
+	handler := NewSettingHandler(service.NewSettingService(repo, &config.Config{}), nil, nil, nil, nil, nil)
+	router := gin.New()
+	router.GET("/api/v1/admin/settings/openai", handler.GetOpenAISettings)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/settings/openai", nil)
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	settings := decodeOpenAISettingsResponse(t, rec.Body.Bytes())
+	require.Equal(t, []string{"free-text-a", "free-image-a"}, settings.OpenAIFreeModelIDs)
+	require.Equal(t, []string{"paid-text-a", "paid-image-a"}, settings.OpenAIPaidModelIDs)
+}
+
+func TestSettingHandler_GetOpenAISettings_ReturnsReadOnlyWebImageCatalog(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name   string
+		config string
+		want   []string
+	}{
+		{name: "defaults", want: []string{"gpt-image-2", "gpt-image-2.5"}},
+		{name: "request aliases", config: `{"default_model":"internal-default","model_mapping":{" portrait ":"driver","portrait":"driver","landscape":"think","image-*":"auto"}}`, want: []string{"landscape", "portrait"}},
+		{name: "wildcard only", config: `{"default_model":"internal-default","model_mapping":{"image-*":"driver"}}`, want: []string{"gpt-image-2", "gpt-image-2.5"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := newSettingHandlerRepoStub(map[string]string{
+				service.SettingKeyOpenAIFreeModelIDs:           `["free-text"]`,
+				service.SettingKeyOpenAIPaidModelIDs:           `["paid-text"]`,
+				service.SettingKeyOpenAIWebBackendModelMapping: tc.config,
+			})
+			settingsService := service.NewSettingService(repo, &config.Config{})
+			handler := NewSettingHandler(settingsService, nil, nil, nil, nil, nil)
+			router := gin.New()
+			router.GET("/api/v1/admin/settings/openai", handler.GetOpenAISettings)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/admin/settings/openai", nil))
+			require.Equal(t, http.StatusOK, rec.Code)
+			settings := decodeOpenAISettingsResponse(t, rec.Body.Bytes())
+			require.Equal(t, tc.want, settings.OpenAIWebImageModelIDs)
+			require.Equal(t, service.AccountAvailableModelIDs(context.Background(), settingsService, &service.Account{Platform: service.PlatformOpenAI, Type: service.AccountTypeWeb}), settings.OpenAIWebImageModelIDs)
+			require.Contains(t, rec.Body.String(), `"openai_web_image_model_ids"`)
+			require.Zero(t, repo.setMultipleCalls)
+		})
+	}
+}
 
 func TestSettingHandler_GetOpenAISettings_ReturnsStickySessionNoSlotAction(t *testing.T) {
 	gin.SetMode(gin.TestMode)
@@ -166,6 +347,226 @@ func TestSettingHandler_OpenAISessionSchedulingRoundTrip(t *testing.T) {
 	}
 }
 
+func TestSettingHandler_UpdateOpenAISettings_SavesModelListsInUnifiedWrite(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	repo := newSettingHandlerRepoStub(map[string]string{})
+	repo.setErrByKey = map[string]error{
+		service.SettingKeyOpenAIFreeModelIDs: errors.New("separate free model list Set should not happen"),
+		service.SettingKeyOpenAIPaidModelIDs: errors.New("separate paid model list Set should not happen"),
+	}
+	handler := NewSettingHandler(service.NewSettingService(repo, &config.Config{}), nil, nil, nil, nil, nil)
+	router := gin.New()
+	router.PUT("/api/v1/admin/settings/openai", handler.UpdateOpenAISettings)
+
+	settings := performUpdateOpenAISettingsRequest(t, router, map[string]any{
+		"openai_usage_probe_method":  "responses",
+		"openai_web_image_model_ids": []string{"ignored-input"},
+		"openai_free_model_ids": []string{
+			" free-text-a ",
+			"free-image-a",
+			"free-text-a",
+			" ",
+		},
+		"openai_paid_model_ids": []string{
+			"paid-text-a",
+			" paid-image-a ",
+			"paid-text-a",
+		},
+	})
+
+	require.Equal(t, []string{"free-text-a", "free-image-a"}, settings.OpenAIFreeModelIDs)
+	require.Equal(t, []string{"paid-text-a", "paid-image-a"}, settings.OpenAIPaidModelIDs)
+	require.Equal(t, 1, repo.setMultipleCalls, "OpenAI settings PUT should save model lists in the unified write")
+	require.Empty(t, settings.OpenAIWebImageModelIDs)
+	require.NotContains(t, repo.values, "openai_web_image_model_ids")
+	for _, key := range []string{service.SettingKeyOpenAIWebBackendModelMapping, service.SettingKeyOpenAIImageBackendModelMapping, service.SettingKeyOpenAIImageBackendModelMappingConfig} {
+		require.NotContains(t, repo.getValueAfterSetMultiple, key)
+	}
+	require.JSONEq(t, `["free-text-a","free-image-a"]`, repo.values[service.SettingKeyOpenAIFreeModelIDs])
+	require.JSONEq(t, `["paid-text-a","paid-image-a"]`, repo.values[service.SettingKeyOpenAIPaidModelIDs])
+}
+
+func TestSettingHandler_UpdateOpenAISettings_ModelListsTriggerOnUpdate(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	repo := newSettingHandlerRepoStub(map[string]string{})
+	settingSvc := service.NewSettingService(repo, &config.Config{})
+	updateCalls := 0
+	settingSvc.SetOnUpdateCallback(func() { updateCalls++ })
+	handler := NewSettingHandler(settingSvc, nil, nil, nil, nil, nil)
+	router := gin.New()
+	router.PUT("/api/v1/admin/settings/openai", handler.UpdateOpenAISettings)
+
+	settings := performUpdateOpenAISettingsRequest(t, router, map[string]any{
+		"openai_usage_probe_method": "responses",
+		"openai_free_model_ids":     []string{"free-text-a"},
+		"openai_paid_model_ids":     []string{"paid-text-a"},
+	})
+
+	require.Equal(t, []string{"free-text-a"}, settings.OpenAIFreeModelIDs)
+	require.Equal(t, []string{"paid-text-a"}, settings.OpenAIPaidModelIDs)
+	require.Equal(t, 1, updateCalls)
+}
+
+func TestSettingHandler_UpdateOpenAISettings_OmittedModelListsPreservesExistingValues(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	repo := newSettingHandlerRepoStub(map[string]string{
+		service.SettingKeyOpenAIFreeModelIDs:              `["free-existing-a","free-existing-b"]`,
+		service.SettingKeyOpenAIPaidModelIDs:              `["paid-existing-a","paid-existing-b"]`,
+		service.SettingKeyOpenAIStickySessionNoSlotAction: service.OpenAIStickySessionNoSlotActionSwitchAccount,
+	})
+	handler := NewSettingHandler(service.NewSettingService(repo, &config.Config{}), nil, nil, nil, nil, nil)
+	router := gin.New()
+	router.PUT("/api/v1/admin/settings/openai", handler.UpdateOpenAISettings)
+
+	settings := performUpdateOpenAISettingsRequest(t, router, map[string]any{
+		"openai_usage_probe_method": "responses",
+	})
+
+	require.Equal(t, []string{"free-existing-a", "free-existing-b"}, settings.OpenAIFreeModelIDs)
+	require.Equal(t, []string{"paid-existing-a", "paid-existing-b"}, settings.OpenAIPaidModelIDs)
+	require.Equal(t, service.OpenAIStickySessionNoSlotActionSwitchAccount, settings.OpenAIStickySessionNoSlotAction)
+	require.Equal(t, service.OpenAIStickySessionNoSlotActionSwitchAccount, repo.values[service.SettingKeyOpenAIStickySessionNoSlotAction])
+	require.JSONEq(t, `["free-existing-a","free-existing-b"]`, repo.values[service.SettingKeyOpenAIFreeModelIDs])
+	require.JSONEq(t, `["paid-existing-a","paid-existing-b"]`, repo.values[service.SettingKeyOpenAIPaidModelIDs])
+}
+
+func TestSettingHandler_UpdateOpenAISettings_PartialModelListUpdatePreservesOtherList(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	cases := []struct {
+		name           string
+		payload        map[string]any
+		wantFree       []string
+		wantPaid       []string
+		wantStoredFree string
+		wantStoredPaid string
+	}{
+		{
+			name: "free only preserves paid",
+			payload: map[string]any{
+				"openai_usage_probe_method": "responses",
+				"openai_free_model_ids":     []string{"free-new-a", " free-new-b ", "free-new-a"},
+			},
+			wantFree:       []string{"free-new-a", "free-new-b"},
+			wantPaid:       []string{"paid-existing-a", "paid-existing-b"},
+			wantStoredFree: `["free-new-a","free-new-b"]`,
+			wantStoredPaid: `["paid-existing-a","paid-existing-b"]`,
+		},
+		{
+			name: "paid only preserves free",
+			payload: map[string]any{
+				"openai_usage_probe_method": "responses",
+				"openai_paid_model_ids":     []string{"paid-new-a", " paid-new-b ", "paid-new-a"},
+			},
+			wantFree:       []string{"free-existing-a", "free-existing-b"},
+			wantPaid:       []string{"paid-new-a", "paid-new-b"},
+			wantStoredFree: `["free-existing-a","free-existing-b"]`,
+			wantStoredPaid: `["paid-new-a","paid-new-b"]`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := newSettingHandlerRepoStub(map[string]string{
+				service.SettingKeyOpenAIFreeModelIDs: `["free-existing-a","free-existing-b"]`,
+				service.SettingKeyOpenAIPaidModelIDs: `["paid-existing-a","paid-existing-b"]`,
+			})
+			handler := NewSettingHandler(service.NewSettingService(repo, &config.Config{}), nil, nil, nil, nil, nil)
+			router := gin.New()
+			router.PUT("/api/v1/admin/settings/openai", handler.UpdateOpenAISettings)
+
+			settings := performUpdateOpenAISettingsRequest(t, router, tc.payload)
+
+			require.Equal(t, tc.wantFree, settings.OpenAIFreeModelIDs)
+			require.Equal(t, tc.wantPaid, settings.OpenAIPaidModelIDs)
+			require.JSONEq(t, tc.wantStoredFree, repo.values[service.SettingKeyOpenAIFreeModelIDs])
+			require.JSONEq(t, tc.wantStoredPaid, repo.values[service.SettingKeyOpenAIPaidModelIDs])
+			require.Equal(t, 1, repo.setMultipleCalls)
+		})
+	}
+}
+
+func TestSettingHandler_UpdateOpenAISettings_RejectsExplicitEmptyModelListsWithoutSaving(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	cases := []struct {
+		name    string
+		payload map[string]any
+	}{
+		{
+			name: "empty free list",
+			payload: map[string]any{
+				"openai_usage_probe_method": "responses",
+				"openai_free_model_ids":     []string{},
+			},
+		},
+		{
+			name: "empty paid list",
+			payload: map[string]any{
+				"openai_usage_probe_method": "responses",
+				"openai_paid_model_ids":     []string{},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := newSettingHandlerRepoStub(map[string]string{
+				service.SettingKeyOpenAIFreeModelIDs: `["free-existing-a"]`,
+				service.SettingKeyOpenAIPaidModelIDs: `["paid-existing-a"]`,
+			})
+			handler := NewSettingHandler(service.NewSettingService(repo, &config.Config{}), nil, nil, nil, nil, nil)
+			router := gin.New()
+			router.PUT("/api/v1/admin/settings/openai", handler.UpdateOpenAISettings)
+
+			body, err := json.Marshal(tc.payload)
+			require.NoError(t, err)
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPut, "/api/v1/admin/settings/openai", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			router.ServeHTTP(rec, req)
+
+			require.Equal(t, http.StatusBadRequest, rec.Code)
+			require.Equal(t, 0, repo.setMultipleCalls)
+			require.JSONEq(t, `["free-existing-a"]`, repo.values[service.SettingKeyOpenAIFreeModelIDs])
+			require.JSONEq(t, `["paid-existing-a"]`, repo.values[service.SettingKeyOpenAIPaidModelIDs])
+		})
+	}
+}
+
+func TestSettingHandler_UpdateOpenAISettings_AuditsAdaptiveRectifierDiff(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	var logs bytes.Buffer
+	previousLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previousLogger) })
+
+	repo := newSettingHandlerRepoStub(map[string]string{
+		service.SettingKeyEnableOpenAIStreamRectifierAdaptive: "false",
+		service.SettingKeyOpenAIStreamRectifierAdaptiveConfig: `{"window_seconds":120}`,
+	})
+	handler := NewSettingHandler(service.NewSettingService(repo, &config.Config{}), nil, nil, nil, nil, nil)
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 42, Concurrency: 3})
+		c.Set(string(middleware.ContextKeyUserRole), "admin")
+		c.Next()
+	})
+	router.PUT("/api/v1/admin/settings/openai", handler.UpdateOpenAISettings)
+
+	settings := performUpdateOpenAISettingsRequest(t, router, map[string]any{
+		"enable_openai_stream_rectifier_adaptive": true,
+		"openai_stream_rectifier_adaptive": map[string]any{
+			"window_seconds": 240,
+		},
+	})
+
+	require.True(t, settings.EnableOpenAIStreamRectifierAdaptive)
+	require.Equal(t, 240, settings.OpenAIStreamRectifierAdaptive.WindowSeconds)
+	logged := logs.String()
+	require.Contains(t, logged, "settings updated")
+	require.Contains(t, logged, "enable_openai_stream_rectifier_adaptive")
+	require.Contains(t, logged, "openai_stream_rectifier_adaptive")
+}
+
 type stubOpenAIStreamRectifierAdaptiveStatusProvider struct {
 	decision service.OpenAIStreamRectifierAdaptiveDecision
 }
@@ -182,6 +583,16 @@ func (s stubOpenAIStreamRectifierAdaptiveStatusProvider) ListOpenAIStreamRectifi
 		decision.Snapshot.Scope = service.OpenAIStreamRectifierStatsScope{Platform: service.PlatformOpenAI, Model: "gpt-test"}
 	}
 	return service.OpenAIStreamRectifierAdaptiveModelStatusList{Items: []service.OpenAIStreamRectifierAdaptiveDecision{decision}, Global: decision, Total: 1, UpdatedAt: decision.UpdatedAt}, nil
+}
+
+func TestSettingHandler_SetOpenAIGatewayService_HoldsAdaptiveStatusProvider(t *testing.T) {
+	provider := stubOpenAIStreamRectifierAdaptiveStatusProvider{decision: service.OpenAIStreamRectifierAdaptiveDecision{Source: "injected"}}
+	handler := NewSettingHandler(service.NewSettingService(newSettingHandlerRepoStub(map[string]string{}), &config.Config{}), nil, nil, nil, nil, nil)
+
+	handler.SetOpenAIGatewayService(provider)
+
+	require.NotNil(t, handler.openAIGatewayService)
+	require.Equal(t, "injected", handler.openAIGatewayService.GetOpenAIStreamRectifierAdaptiveStatus(context.Background(), service.OpenAIStreamRectifierStatsScope{}).Source)
 }
 
 func TestSettingHandler_GetOpenAIStreamRectifierAdaptiveStatus_ReturnsContractAndDurationMilliseconds(t *testing.T) {
@@ -369,4 +780,47 @@ func TestSettingHandler_GetOpenAIStreamRectifierAdaptiveStatus_ObserveOnlyFields
 	require.Equal(t, "disabled_observe_only", status.Reason)
 	require.Equal(t, []int64{9000}, status.SuggestedResponseHeaderTimeouts)
 	require.Equal(t, []int64{8000}, status.EffectiveResponseHeaderTimeouts)
+}
+
+func TestAppendAdminOpenAIDiff_ReportsOnlyOpenAIChanges(t *testing.T) {
+	before := &service.SystemSettings{
+		EnableOpenAIStreamRectifier:                 true,
+		EnableOpenAIStreamRectifierAdaptive:         false,
+		OpenAIStreamRectifierAdaptiveSettings:       service.DefaultOpenAIStreamRectifierAdaptiveSettings(),
+		OpenAIStreamResponseHeaderRectifierTimeouts: []int{8, 10, 12},
+		OpenAIStreamFirstTokenRectifierTimeouts:     []int{5, 8, 10},
+		OpenAIUsageProbeMethod:                      "responses",
+		OpenAIStickySessionNoSlotAction:             service.OpenAIStickySessionNoSlotActionWait,
+		OpenAIWarmPoolStartupGroupIDs:               []int64{3},
+		OpenAIWarmPoolReleaseInactiveStartupGroups:  false,
+	}
+	afterAdaptive := service.DefaultOpenAIStreamRectifierAdaptiveSettings()
+	afterAdaptive.WindowSeconds = 240
+	after := &service.SystemSettings{
+		EnableOpenAIStreamRectifier:                 false,
+		EnableOpenAIStreamRectifierAdaptive:         true,
+		OpenAIStreamRectifierAdaptiveSettings:       afterAdaptive,
+		OpenAIStreamResponseHeaderRectifierTimeouts: []int{11, 13},
+		OpenAIStreamFirstTokenRectifierTimeouts:     []int{5, 8, 10},
+		OpenAIUsageProbeMethod:                      "wham",
+		OpenAIStickySessionNoSlotAction:             service.OpenAIStickySessionNoSlotActionExceedConcurrency,
+		OpenAIWarmPoolStartupGroupIDs:               []int64{3, 9},
+		OpenAIWarmPoolReleaseInactiveStartupGroups:  true,
+	}
+
+	changed := appendAdminOpenAIDiff(nil, before, after)
+	require.Equal(t, []string{
+		"enable_openai_stream_rectifier",
+		"enable_openai_stream_rectifier_adaptive",
+		"openai_stream_rectifier_adaptive",
+		"openai_stream_response_header_rectifier_timeouts",
+		"openai_usage_probe_method",
+		"openai_sticky_session_no_slot_action",
+		"openai_warm_pool_startup_group_ids",
+		"openai_warm_pool_release_inactive_startup_groups",
+	}, changed)
+}
+
+func openAISettingsBoolPtr(v bool) *bool {
+	return &v
 }

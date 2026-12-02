@@ -578,6 +578,89 @@ func TestValidateOpenAIFirstOutputTimeoutMinimum(t *testing.T) {
 	require.NoError(t, cfg.Validate())
 }
 
+func TestLoadDefaultOpenAIStreamRectifierAdaptiveConfig(t *testing.T) {
+	resetViperWithJWTSecret(t)
+
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.False(t, cfg.Gateway.OpenAIStreamRectifierAdaptiveEnabled)
+	require.Equal(t, 120, cfg.Gateway.OpenAIStreamRectifierAdaptive.WindowSeconds)
+	require.Equal(t, 300, cfg.Gateway.OpenAIStreamRectifierAdaptive.WindowMaxSamples)
+	require.Equal(t, 50, cfg.Gateway.OpenAIStreamRectifierAdaptive.MinSamples)
+	require.Equal(t, 20, cfg.Gateway.OpenAIStreamRectifierAdaptive.MinSuccessSamples)
+	require.Equal(t, 0.90, cfg.Gateway.OpenAIStreamRectifierAdaptive.ResponseHeaderQuantile)
+	require.Equal(t, 0.95, cfg.Gateway.OpenAIStreamRectifierAdaptive.FirstTokenQuantile)
+	require.Equal(t, 0.25, cfg.Gateway.OpenAIStreamRectifierAdaptive.EWMAAlpha)
+	require.Equal(t, 3, cfg.Gateway.OpenAIStreamRectifierAdaptive.ResponseHeaderMinSeconds)
+	require.Equal(t, 30, cfg.Gateway.OpenAIStreamRectifierAdaptive.ResponseHeaderMaxSeconds)
+	require.Equal(t, 3, cfg.Gateway.OpenAIStreamRectifierAdaptive.FirstTokenMinSeconds)
+	require.Equal(t, 45, cfg.Gateway.OpenAIStreamRectifierAdaptive.FirstTokenMaxSeconds)
+	require.Equal(t, 0.20, cfg.Gateway.OpenAIStreamRectifierAdaptive.MaxIncreaseRatio)
+	require.Equal(t, 0.25, cfg.Gateway.OpenAIStreamRectifierAdaptive.MaxDecreaseRatio)
+	require.Equal(t, 0.50, cfg.Gateway.OpenAIStreamRectifierAdaptive.RetryRateHighWatermark)
+	require.Equal(t, 0.60, cfg.Gateway.OpenAIStreamRectifierAdaptive.RetrySuccessIncreaseThreshold)
+	require.Equal(t, 0.30, cfg.Gateway.OpenAIStreamRectifierAdaptive.RetrySuccessFreezeThreshold)
+	require.Equal(t, 0.30, cfg.Gateway.OpenAIStreamRectifierAdaptive.UpstreamErrorRateGate)
+	require.Equal(t, 0.20, cfg.Gateway.OpenAIStreamRectifierAdaptive.ExhaustedRateGate)
+	require.NoError(t, cfg.Validate())
+}
+
+func TestValidateOpenAIStreamRectifierAdaptiveConfig(t *testing.T) {
+	buildValid := func(t *testing.T) *Config {
+		t.Helper()
+		resetViperWithJWTSecret(t)
+		cfg, err := Load()
+		require.NoError(t, err)
+		return cfg
+	}
+
+	cases := []struct {
+		name    string
+		mutate  func(*GatewayOpenAIStreamRectifierAdaptiveConfig)
+		wantErr string
+	}{
+		{
+			name:    "非法 quantile 报错",
+			mutate:  func(c *GatewayOpenAIStreamRectifierAdaptiveConfig) { c.ResponseHeaderQuantile = 0 },
+			wantErr: "gateway.openai_stream_rectifier_adaptive.response_header_quantile",
+		},
+		{
+			name: "response header max 小于 min 报错",
+			mutate: func(c *GatewayOpenAIStreamRectifierAdaptiveConfig) {
+				c.ResponseHeaderMinSeconds = 10
+				c.ResponseHeaderMaxSeconds = 9
+			},
+			wantErr: "gateway.openai_stream_rectifier_adaptive.response_header_max_seconds",
+		},
+		{
+			name:    "min_samples 小于等于 0 报错",
+			mutate:  func(c *GatewayOpenAIStreamRectifierAdaptiveConfig) { c.MinSamples = 0 },
+			wantErr: "gateway.openai_stream_rectifier_adaptive.min_samples",
+		},
+		{
+			name:    "ratio 越界报错",
+			mutate:  func(c *GatewayOpenAIStreamRectifierAdaptiveConfig) { c.MaxIncreaseRatio = 1.1 },
+			wantErr: "gateway.openai_stream_rectifier_adaptive.max_increase_ratio",
+		},
+		{
+			name:    "rate 越界报错",
+			mutate:  func(c *GatewayOpenAIStreamRectifierAdaptiveConfig) { c.RetryRateHighWatermark = -0.1 },
+			wantErr: "gateway.openai_stream_rectifier_adaptive.retry_rate_high_watermark",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := buildValid(t)
+			cfg.Gateway.OpenAIStreamRectifierAdaptiveEnabled = false
+			tc.mutate(&cfg.Gateway.OpenAIStreamRectifierAdaptive)
+
+			err := cfg.Validate()
+			require.Error(t, err)
+			require.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
+}
 
 func TestLoadDefaultOpenAIWSConfig(t *testing.T) {
 	resetViperWithJWTSecret(t)

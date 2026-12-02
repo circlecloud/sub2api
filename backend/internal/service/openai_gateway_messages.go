@@ -94,6 +94,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	applyOpenAICompatModelNormalization(&anthropicReq)
 	normalizedModel := anthropicReq.Model
 	clientStream := anthropicReq.Stream // client's original stream preference
+	ctx = s.EnsureOpenAIStreamFirstTokenRectifierContext(ctx, clientStream, 1, 1)
 
 	// 2. Model mapping
 	billingModel := resolveOpenAIForwardModel(account, normalizedModel, defaultMappedModel)
@@ -395,6 +396,10 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		setOpenAICompatMessagesBridgeContext(c, true)
 	}
 	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
+	upstreamCtx = s.ApplyOpenAIStreamResponseHeaderRectifierContext(upstreamCtx, clientStream)
+	if rectifier, ok := getOpenAIStreamFirstTokenRectifier(ctx); ok && clientStream {
+		s.logOpenAIStreamResponseHeaderRectifierEnabled(ctx, account, rectifier)
+	}
 	var upstreamReq *http.Request
 	if account.Platform == PlatformGrok {
 		upstreamReq, err = buildGrokResponsesRequest(upstreamCtx, c, account, responsesBody, token, grokCacheIdentity, s.cfg, s.settingService)
@@ -1319,6 +1324,25 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 	searchCount := 0
 	streamSearchSeen := make(map[string]struct{})
 	countSearch := account != nil && account.IsGrok()
+	rectifier, rectifierEnabled := getOpenAIStreamFirstTokenRectifier(ctx)
+	firstByteTracker := streamResponseTiming(resp, startTime)
+	startTime = firstByteTracker.start
+	var firstEventGate *firstEventGate
+	var firstEventCh <-chan time.Time
+	var firstEventStoppedCh <-chan struct{}
+	stopFirstEventGate := func() {
+		if firstEventGate != nil {
+			firstEventGate.Stop()
+		}
+	}
+	if rectifierEnabled && rectifier.FirstTokenTimeout > 0 {
+		firstEventGate = newFirstEventGate(rectifier.FirstTokenTimeout)
+		firstEventCh = firstEventGate.C()
+		firstEventStoppedCh = firstEventGate.Stopped()
+		s.logOpenAIStreamFirstTokenRectifierEnabled(ctx, account, rectifier)
+		defer stopFirstEventGate()
+		resp.Body = wrapReadCloserOnFirstByte(resp.Body, stopFirstEventGate)
+	}
 
 	scanner := s.newUpstreamSSEScanner(resp.Body)
 
@@ -1688,8 +1712,8 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		keepaliveInterval = time.Duration(s.cfg.Gateway.StreamKeepaliveInterval) * time.Second
 	}
 
-	// ── No keepalive: fast synchronous path (no goroutine overhead) ──
-	if streamInterval <= 0 && keepaliveInterval <= 0 {
+	// ── No data interval / keepalive / first-token rectifier: fast synchronous path (no goroutine overhead) ──
+	if streamInterval <= 0 && keepaliveInterval <= 0 && firstEventCh == nil {
 		var parser openAICompatSSEFrameParser
 		for scanner.Scan() {
 			stopFirstEventGate()
@@ -1821,6 +1845,17 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			)
 			releaseHeld()
 			return resultWithUsage(), fmt.Errorf("stream data interval timeout")
+
+		case <-firstEventCh:
+			if firstTokenMs != nil {
+				continue
+			}
+			_ = resp.Body.Close()
+			return nil, s.newOpenAIStreamFirstTokenRectifierTimeoutError(ctx, c, account, rectifier, "first_token")
+
+		case <-firstEventStoppedCh:
+			firstEventCh = nil
+			firstEventStoppedCh = nil
 
 		case <-keepaliveCh:
 			if clientDisconnected {

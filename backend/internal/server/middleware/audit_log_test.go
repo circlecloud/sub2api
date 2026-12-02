@@ -224,3 +224,13 @@ func TestAuditRecordsEveryMCPOAuthReadWithGrant(t *testing.T) {
 	require.Equal(t, "grant-1", logs[0].Extra["mcp_grant_id"])
 	require.Equal(t, "admin_list_users", logs[0].Extra["mcp_tool"])
 }
+
+func TestOpenAIStreamRectifierDiagnosticsAreSensitiveAuditedReads(t *testing.T) {
+	expected := map[string]string{
+		"GET /api/v1/admin/settings/openai/stream-rectifier/adaptive-status":         "admin.settings.openai.stream_rectifier.adaptive_status.read",
+		"GET /api/v1/admin/settings/openai/stream-rectifier/adaptive-model-statuses": "admin.settings.openai.stream_rectifier.adaptive_model_statuses.read",
+	}
+	for route, action := range expected {
+		require.Equal(t, action, auditSensitiveReads[route])
+	}
+}

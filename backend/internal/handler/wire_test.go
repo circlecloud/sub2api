@@ -10,6 +10,23 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type stubOpenAIStreamRectifierAdaptiveStatusProvider struct {
+	decision service.OpenAIStreamRectifierAdaptiveDecision
+}
+
+func (s stubOpenAIStreamRectifierAdaptiveStatusProvider) GetOpenAIStreamRectifierAdaptiveStatus(ctx context.Context, scope service.OpenAIStreamRectifierStatsScope) service.OpenAIStreamRectifierAdaptiveDecision {
+	decision := s.decision
+	decision.Snapshot.Scope = scope
+	return decision
+}
+
+func (s stubOpenAIStreamRectifierAdaptiveStatusProvider) ListOpenAIStreamRectifierAdaptiveModelStatuses(ctx context.Context, filter service.OpenAIStreamRectifierModelStatsFilter) (service.OpenAIStreamRectifierAdaptiveModelStatusList, error) {
+	decision := s.decision
+	if decision.Snapshot.Scope.Model == "" {
+		decision.Snapshot.Scope = service.OpenAIStreamRectifierStatsScope{Platform: service.PlatformOpenAI, Model: "gpt-test"}
+	}
+	return service.OpenAIStreamRectifierAdaptiveModelStatusList{Items: []service.OpenAIStreamRectifierAdaptiveDecision{decision}, Global: decision, Total: 1, UpdatedAt: decision.UpdatedAt}, nil
+}
 
 type wireOpenAIModelListAdminStub struct {
 	accounts []service.Account

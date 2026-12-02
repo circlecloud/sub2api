@@ -26,6 +26,139 @@ type CustomEndpoint struct {
 	Description string `json:"description"`
 }
 
+type OpenAIChatImageObjectStorageSettings struct {
+	Enabled                   bool   `json:"enabled"`
+	Endpoint                  string `json:"endpoint"`
+	Region                    string `json:"region"`
+	Bucket                    string `json:"bucket"`
+	AccessKeyID               string `json:"access_key_id"`
+	SecretAccessKey           string `json:"secret_access_key,omitempty"`
+	SecretAccessKeyConfigured bool   `json:"secret_access_key_configured"`
+	Prefix                    string `json:"prefix"`
+	ProxyID                   *int64 `json:"proxy_id,omitempty"`
+	ForcePathStyle            bool   `json:"force_path_style"`
+	URLStrategy               string `json:"url_strategy"`
+	PublicBaseURL             string `json:"public_base_url"`
+	PresignTTLSeconds         int    `json:"presign_ttl_seconds"`
+	UploadTimeoutSeconds      int    `json:"upload_timeout_seconds"`
+	MaxBytes                  int64  `json:"max_bytes"`
+	MirrorRemoteURL           bool   `json:"mirror_remote_url"`
+	FallbackToDataURL         bool   `json:"fallback_to_data_url"`
+}
+
+type OpenAIImageBackendModelMappingSettings struct {
+	DefaultModel string            `json:"default_model"`
+	ModelMapping map[string]string `json:"model_mapping"`
+}
+
+
+type OpenAIImageResponsesModelMappingSettings struct {
+	DefaultModel string            `json:"default_model"`
+	ModelMapping map[string]string `json:"model_mapping"`
+}
+
+type OpenAIStreamRectifierPhaseMetrics struct {
+	SampleCount         int64   `json:"sample_count"`
+	SuccessCount        int64   `json:"success_count"`
+	TimeoutCount        int64   `json:"timeout_count"`
+	FailureCount        int64   `json:"failure_count"`
+	RetrySucceededCount int64   `json:"retry_succeeded_count"`
+	ExhaustedCount      int64   `json:"exhausted_count"`
+	P50Ms               int64   `json:"p50_ms"`
+	P90Ms               int64   `json:"p90_ms"`
+	P95Ms               int64   `json:"p95_ms"`
+	AvgMs               int64   `json:"avg_ms"`
+	TimeoutRate         float64 `json:"timeout_rate"`
+	RetryRate           float64 `json:"retry_rate"`
+	RetrySuccessRate    float64 `json:"retry_success_rate"`
+}
+
+type OpenAIStreamRectifierRequestMetrics struct {
+	RequestCount      int64   `json:"request_count"`
+	RetryCount        int64   `json:"retry_count"`
+	RetryRate         float64 `json:"retry_rate"`
+	RetrySuccessRate  float64 `json:"retry_success_rate"`
+	ExhaustedRate     float64 `json:"exhausted_rate"`
+	UpstreamErrorRate float64 `json:"upstream_error_rate"`
+}
+
+type OpenAIStreamRectifierAdaptiveStatus struct {
+	Model                           string                              `json:"model,omitempty"`
+	UpstreamModel                   string                              `json:"upstream_model,omitempty"`
+	Enabled                         bool                                `json:"enabled"`
+	ResponseHeaderEnabled           bool                                `json:"response_header_enabled"`
+	FirstTokenEnabled               bool                                `json:"first_token_enabled"`
+	Applied                         bool                                `json:"applied"`
+	Source                          string                              `json:"source"`
+	Reason                          string                              `json:"reason"`
+	UpdatedAt                       time.Time                           `json:"updated_at"`
+	StaticResponseHeaderTimeouts    []int64                             `json:"static_response_header_timeouts"`
+	StaticFirstTokenTimeouts        []int64                             `json:"static_first_token_timeouts"`
+	SuggestedResponseHeaderTimeouts []int64                             `json:"suggested_response_header_timeouts"`
+	SuggestedFirstTokenTimeouts     []int64                             `json:"suggested_first_token_timeouts"`
+	EffectiveResponseHeaderTimeouts []int64                             `json:"effective_response_header_timeouts"`
+	EffectiveFirstTokenTimeouts     []int64                             `json:"effective_first_token_timeouts"`
+	ResponseHeader                  *OpenAIStreamRectifierPhaseMetrics  `json:"response_header"`
+	FirstToken                      *OpenAIStreamRectifierPhaseMetrics  `json:"first_token"`
+	Request                         OpenAIStreamRectifierRequestMetrics `json:"request"`
+}
+
+type OpenAIStreamRectifierModelAdaptiveStatus struct {
+	Model                           string                              `json:"model"`
+	UpstreamModel                   string                              `json:"upstream_model"`
+	Enabled                         bool                                `json:"enabled"`
+	ResponseHeaderEnabled           bool                                `json:"response_header_enabled"`
+	FirstTokenEnabled               bool                                `json:"first_token_enabled"`
+	Applied                         bool                                `json:"applied"`
+	Source                          string                              `json:"source"`
+	Reason                          string                              `json:"reason"`
+	UpdatedAt                       time.Time                           `json:"updated_at"`
+	StaticResponseHeaderTimeouts    []int64                             `json:"static_response_header_timeouts"`
+	StaticFirstTokenTimeouts        []int64                             `json:"static_first_token_timeouts"`
+	SuggestedResponseHeaderTimeouts []int64                             `json:"suggested_response_header_timeouts"`
+	SuggestedFirstTokenTimeouts     []int64                             `json:"suggested_first_token_timeouts"`
+	EffectiveResponseHeaderTimeouts []int64                             `json:"effective_response_header_timeouts"`
+	EffectiveFirstTokenTimeouts     []int64                             `json:"effective_first_token_timeouts"`
+	ResponseHeader                  *OpenAIStreamRectifierPhaseMetrics  `json:"response_header"`
+	FirstToken                      *OpenAIStreamRectifierPhaseMetrics  `json:"first_token"`
+	Request                         OpenAIStreamRectifierRequestMetrics `json:"request"`
+}
+
+type OpenAIStreamRectifierModelAdaptiveStatusListResponse struct {
+	Items     []OpenAIStreamRectifierModelAdaptiveStatus `json:"items"`
+	Global    OpenAIStreamRectifierModelAdaptiveStatus   `json:"global"`
+	Total     int                                        `json:"total"`
+	UpdatedAt time.Time                                  `json:"updated_at"`
+}
+
+type OpenAIStreamRectifierAdaptiveSettings struct {
+	WindowSeconds                 int     `json:"window_seconds"`
+	WindowMaxSamples              int     `json:"window_max_samples"`
+	MinSamples                    int     `json:"min_samples"`
+	MinSuccessSamples             int     `json:"min_success_samples"`
+	ResponseHeaderQuantile        float64 `json:"response_header_quantile"`
+	FirstTokenQuantile            float64 `json:"first_token_quantile"`
+	EWMAAlpha                     float64 `json:"ewma_alpha"`
+	ResponseHeaderMinSeconds      int     `json:"response_header_min_seconds"`
+	ResponseHeaderMaxSeconds      int     `json:"response_header_max_seconds"`
+	ResponseHeaderHardMaxSeconds  int     `json:"response_header_hard_max_seconds"`
+	FirstTokenMinSeconds          int     `json:"first_token_min_seconds"`
+	FirstTokenMaxSeconds          int     `json:"first_token_max_seconds"`
+	FirstTokenHardMaxSeconds      int     `json:"first_token_hard_max_seconds"`
+	MaxIncreaseRatio              float64 `json:"max_increase_ratio"`
+	MaxDecreaseRatio              float64 `json:"max_decrease_ratio"`
+	RetryRateHighWatermark        float64 `json:"retry_rate_high_watermark"`
+	RetrySuccessIncreaseThreshold float64 `json:"retry_success_increase_threshold"`
+	RetrySuccessFreezeThreshold   float64 `json:"retry_success_freeze_threshold"`
+	UpstreamErrorRateGate         float64 `json:"upstream_error_rate_gate"`
+	ExhaustedRateGate             float64 `json:"exhausted_rate_gate"`
+	DecisionTTLSeconds            int     `json:"decision_ttl_seconds"`
+	FreezeMinSeconds              int     `json:"freeze_min_seconds"`
+	FreezeBadWindows              int     `json:"freeze_bad_windows"`
+	RecoveryGoodWindows           int     `json:"recovery_good_windows"`
+	ProbationSeconds              int     `json:"probation_seconds"`
+	MinRetrySamplesForGate        int     `json:"min_retry_samples_for_gate"`
+}
 
 // SystemSettings represents the admin settings API response payload.
 type SystemSettings struct {

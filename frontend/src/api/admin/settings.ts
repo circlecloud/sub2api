@@ -410,6 +410,109 @@ export function deriveWeChatConnectStoredMode(
 /**
  * System settings interface
  */
+export interface OpenAIStreamRectifierAdaptiveSettings {
+  window_seconds: number;
+  window_max_samples: number;
+  min_samples: number;
+  min_success_samples: number;
+  response_header_quantile: number;
+  first_token_quantile: number;
+  ewma_alpha: number;
+  response_header_min_seconds: number;
+  response_header_max_seconds: number;
+  response_header_hard_max_seconds: number;
+  first_token_min_seconds: number;
+  first_token_max_seconds: number;
+  first_token_hard_max_seconds: number;
+  max_increase_ratio: number;
+  max_decrease_ratio: number;
+  retry_rate_high_watermark: number;
+  retry_success_increase_threshold: number;
+  retry_success_freeze_threshold: number;
+  upstream_error_rate_gate: number;
+  exhausted_rate_gate: number;
+  decision_ttl_seconds: number;
+  freeze_min_seconds: number;
+  freeze_bad_windows: number;
+  recovery_good_windows: number;
+  probation_seconds: number;
+  min_retry_samples_for_gate: number;
+}
+
+export interface OpenAIStreamRectifierPhaseMetrics {
+  sample_count: number;
+  success_count: number;
+  timeout_count: number;
+  failure_count: number;
+  retry_succeeded_count: number;
+  exhausted_count: number;
+  p50_ms: number;
+  p90_ms: number;
+  p95_ms: number;
+  avg_ms: number;
+  timeout_rate: number;
+  retry_rate: number;
+  retry_success_rate: number;
+}
+
+export interface OpenAIStreamRectifierRequestMetrics {
+  request_count: number;
+  retry_count: number;
+  retry_rate: number;
+  retry_success_rate: number;
+  exhausted_rate: number;
+  upstream_error_rate: number;
+}
+
+export interface OpenAIStreamRectifierAdaptiveStatus {
+  model?: string;
+  upstream_model?: string;
+  enabled: boolean;
+  applied: boolean;
+  source: string;
+  reason: string;
+  updated_at: string;
+  response_header_enabled: boolean;
+  first_token_enabled: boolean;
+  static_response_header_timeouts: number[];
+  static_first_token_timeouts: number[];
+  suggested_response_header_timeouts: number[];
+  suggested_first_token_timeouts: number[];
+  effective_response_header_timeouts: number[];
+  effective_first_token_timeouts: number[];
+  response_header: OpenAIStreamRectifierPhaseMetrics;
+  first_token: OpenAIStreamRectifierPhaseMetrics;
+  request: OpenAIStreamRectifierRequestMetrics;
+}
+
+export interface OpenAIStreamRectifierModelAdaptiveStatus {
+  model: string;
+  upstream_model: string;
+  enabled: boolean;
+  applied: boolean;
+  source: string;
+  reason: string;
+  updated_at: string;
+  response_header_enabled: boolean;
+  first_token_enabled: boolean;
+  static_response_header_timeouts: number[];
+  static_first_token_timeouts: number[];
+  suggested_response_header_timeouts: number[];
+  suggested_first_token_timeouts: number[];
+  effective_response_header_timeouts: number[];
+  effective_first_token_timeouts: number[];
+  response_header: OpenAIStreamRectifierPhaseMetrics;
+  first_token: OpenAIStreamRectifierPhaseMetrics;
+  request: OpenAIStreamRectifierRequestMetrics;
+}
+
+export interface OpenAIStreamRectifierModelAdaptiveStatusListResponse {
+  items: OpenAIStreamRectifierModelAdaptiveStatus[];
+  global: OpenAIStreamRectifierModelAdaptiveStatus;
+  total: number;
+  updated_at: string;
+}
+
 export interface SystemSettings {
   // Registration settings
   frontend_access_verification_enabled: boolean;
@@ -674,6 +777,14 @@ export interface SystemSettings {
   codex_cli_only_whitelist: string;
   codex_cli_only_allow_app_server_clients: boolean;
   codex_cli_only_engine_fingerprint_signals: string;
+  enable_openai_stream_rectifier: boolean;
+  enable_openai_stream_response_header_rectifier: boolean;
+  enable_openai_stream_first_token_rectifier: boolean;
+  openai_stream_response_header_rectifier_timeouts: number[];
+  openai_stream_first_token_rectifier_timeouts: number[];
+  enable_openai_stream_rectifier_adaptive: boolean;
+  openai_stream_rectifier_adaptive: OpenAIStreamRectifierAdaptiveSettings;
+  openai_stream_rectifier_adaptive_status?: OpenAIStreamRectifierAdaptiveStatus;
   openai_usage_probe_method: "responses" | "wham" | string;
   openai_responses_developer_prefix_models: string[];
   openai_free_model_ids: string[];
@@ -813,6 +924,14 @@ export interface SystemSettings {
 }
 
 export interface OpenAISettings {
+  enable_openai_stream_rectifier: boolean;
+  enable_openai_stream_response_header_rectifier: boolean;
+  enable_openai_stream_first_token_rectifier: boolean;
+  openai_stream_response_header_rectifier_timeouts: number[];
+  openai_stream_first_token_rectifier_timeouts: number[];
+  enable_openai_stream_rectifier_adaptive: boolean;
+  openai_stream_rectifier_adaptive: OpenAIStreamRectifierAdaptiveSettings;
+  openai_stream_rectifier_adaptive_status?: OpenAIStreamRectifierAdaptiveStatus;
   openai_usage_probe_method: "responses" | "wham" | string;
   openai_responses_developer_prefix_models: string[];
   openai_free_model_ids: string[];
@@ -1213,6 +1332,33 @@ export async function updateSettings(
 
 export async function getOpenAISettings(): Promise<OpenAISettings> {
   const { data } = await apiClient.get<OpenAISettings>("/admin/settings/openai");
+  return data;
+}
+
+export async function getOpenAIStreamRectifierAdaptiveStatus(): Promise<OpenAIStreamRectifierAdaptiveStatus> {
+  const { data } = await apiClient.get<OpenAIStreamRectifierAdaptiveStatus>(
+    "/admin/settings/openai/stream-rectifier/adaptive-status",
+  );
+  return data;
+}
+
+export async function getOpenAIStreamRectifierAdaptiveModelStatuses(params?: {
+  model?: string | string[];
+  limit?: number;
+}): Promise<OpenAIStreamRectifierModelAdaptiveStatusListResponse> {
+  const query: Record<string, string | number> = {};
+  if (params?.model !== undefined) {
+    const models = Array.isArray(params.model) ? params.model : [params.model];
+    const value = models.map((model) => String(model).trim()).filter(Boolean).join(",");
+    if (value) query.model = value;
+  }
+  if (params?.limit !== undefined) {
+    query.limit = params.limit;
+  }
+  const { data } = await apiClient.get<OpenAIStreamRectifierModelAdaptiveStatusListResponse>(
+    "/admin/settings/openai/stream-rectifier/adaptive-model-statuses",
+    Object.keys(query).length > 0 ? { params: query } : undefined,
+  );
   return data;
 }
 
@@ -1768,6 +1914,8 @@ export async function resetWebSearchUsage(payload: {
 export const settingsAPI = {
   getSettings,
   getOpenAISettings,
+  getOpenAIStreamRectifierAdaptiveStatus,
+  getOpenAIStreamRectifierAdaptiveModelStatuses,
   updateSettings,
   updateOpenAISettings,
   getOpenAIModelListAccounts,

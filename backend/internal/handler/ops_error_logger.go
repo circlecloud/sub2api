@@ -2485,6 +2485,9 @@ func shouldSkipOpsErrorLog(ctx context.Context, ops *service.OpsService, message
 	// Get advanced settings to check filter configuration
 	_ = ctx
 	settings := ops.OpsAdvancedSettingsSnapshot()
+	if c != nil && service.IsOpsRectifierTimeoutExhausted(c) && settings.IgnoreOpenAIStreamRectifierTimeouts {
+		return true
+	}
 
 	msgLower := strings.ToLower(message)
 	bodyLower := strings.ToLower(body)

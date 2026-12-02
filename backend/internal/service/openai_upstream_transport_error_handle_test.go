@@ -503,3 +503,40 @@ func TestHandleOpenAIAccountUpstreamError_RecordsOllamaActivityOnly(t *testing.T
 	_, ok = deferred.lastUsedUpdates.Load(int64(505))
 	require.False(t, ok, "non-Ollama non-2xx must not schedule Ollama activity")
 }
+
+func TestForward_ResponseHeaderTimeoutUsesRectifierPhase(t *testing.T) {
+	repo := &openaiTransportAccountRepoStub{}
+	upstream := &failingOpenAIHTTPUpstream{
+		err: &UpstreamResponseHeaderTimeoutError{Timeout: 8 * time.Second, Err: context.DeadlineExceeded},
+	}
+	svc := &OpenAIGatewayService{
+		accountRepo:  repo,
+		httpUpstream: upstream,
+		cfg: &config.Config{
+			Security: config.SecurityConfig{
+				URLAllowlist: config.URLAllowlistConfig{Enabled: false},
+			},
+		},
+	}
+	account := &Account{
+		ID:          82,
+		Name:        "rectifier-openai",
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeAPIKey,
+		Credentials: map[string]any{"api_key": "sk-test", "base_url": "https://api.openai.com/v1"},
+	}
+	c, rec := newOpenAITransportErrTestContext()
+	body := []byte(`{"model":"gpt-5.4","input":"hello","stream":true}`)
+	ctx := WithOpenAIStreamFirstTokenRectifier(context.Background(), 2, 1, 8*time.Second, 5*time.Second)
+
+	_, err := svc.Forward(ctx, c, account, body)
+
+	require.Equal(t, 1, upstream.calls)
+	timeoutErr, ok := AsOpenAIRectifierTimeoutError(err)
+	require.True(t, ok, "typed response-header timeout must re-enter rectifier retry handling")
+	require.Equal(t, OpenAIStreamRectifierPhaseResponseHeader, timeoutErr.Phase)
+	require.Equal(t, 2, timeoutErr.Attempt)
+	require.Equal(t, 8*time.Second, timeoutErr.Timeout)
+	require.Empty(t, repo.tempUnschedCalls, "rectifier timeout must not be treated as a persistent transport fault")
+	require.Equal(t, 0, rec.Body.Len(), "rectifier retry path must retain response ownership")
+}

@@ -9989,6 +9989,37 @@ function platformQuotaRows(map: DefaultPlatformQuotasMap | undefined): string[] 
   return listPlatformIds().filter((platform) => !!map?.[platform]);
 }
 
+function createDefaultOpenAIStreamRectifierAdaptiveSettings() {
+  return {
+    window_seconds: 120,
+    window_max_samples: 300,
+    min_samples: 50,
+    min_success_samples: 20,
+    response_header_quantile: 0.9,
+    first_token_quantile: 0.95,
+    ewma_alpha: 0.25,
+    response_header_min_seconds: 3,
+    response_header_max_seconds: 30,
+    response_header_hard_max_seconds: 120,
+    first_token_min_seconds: 3,
+    first_token_max_seconds: 45,
+    first_token_hard_max_seconds: 180,
+    max_increase_ratio: 0.2,
+    max_decrease_ratio: 0.25,
+    retry_rate_high_watermark: 0.5,
+    retry_success_increase_threshold: 0.6,
+    retry_success_freeze_threshold: 0.3,
+    upstream_error_rate_gate: 0.3,
+    exhausted_rate_gate: 0.2,
+    decision_ttl_seconds: 20,
+    freeze_min_seconds: 180,
+    freeze_bad_windows: 2,
+    recovery_good_windows: 4,
+    probation_seconds: 120,
+    min_retry_samples_for_gate: 20,
+  };
+}
+
 function createDefaultOpenAISettings(): OpenAISettings {
   return {
     enable_openai_stream_rectifier: true,
@@ -11741,6 +11772,36 @@ const siteBillingModeHint = computed(() =>
   t(`admin.settings.features.siteBillingMode.hints.${SITE_BILLING_MODE_I18N_KEYS[siteBillingMode.value]}`),
 );
 
+function ensurePositiveIntArray(rawValues: unknown, fieldLabel: string): number[] {
+  if (!Array.isArray(rawValues) || rawValues.length === 0) {
+    throw new Error(
+      `${fieldLabel}${t("admin.settings.openaiRectifier.validationRequired")}`,
+    );
+  }
+
+  const values = rawValues.map((value) => Number(value));
+  if (values.some((value) => !Number.isInteger(value) || value <= 0)) {
+    throw new Error(
+      `${fieldLabel}${t(
+        "admin.settings.openaiRectifier.validationPositiveInteger",
+      )}`,
+    );
+  }
+
+  return values;
+}
+
+function normalizeRectifierPhaseTimeouts(
+  rawValues: unknown,
+  fieldLabel: string,
+  enabled: boolean,
+): number[] {
+  if (enabled) {
+    return ensurePositiveIntArray(rawValues, fieldLabel);
+  }
+
+  return normalizePositiveIntModelValue(rawValues);
+}
 
 function normalizePositiveIntModelValue(rawValues: unknown): number[] {
   if (!Array.isArray(rawValues)) {

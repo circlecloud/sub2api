@@ -214,6 +214,14 @@ function createModelListAccount(
 }
 
 
+async function openOpenAISection(
+  wrapper: ReturnType<typeof mountExtension>,
+  section: "request-processing" | "rectifier" | "model-list" | "warm-pool" | "web-capability",
+) {
+  await wrapper.get(`[data-testid="openai-section-tab-${section}"]`).trigger("click");
+  await flushPromises();
+}
+
 describe("SettingsOpenAIExtension", () => {
   beforeEach(() => {
     vi.useRealTimers();

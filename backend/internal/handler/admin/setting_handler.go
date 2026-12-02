@@ -50,6 +50,11 @@ func firstNonEmpty(values ...string) string {
 }
 
 // SettingHandler 系统设置处理器
+type OpenAIStreamRectifierAdaptiveStatusProvider interface {
+	GetOpenAIStreamRectifierAdaptiveStatus(ctx context.Context, scope service.OpenAIStreamRectifierStatsScope) service.OpenAIStreamRectifierAdaptiveDecision
+	ListOpenAIStreamRectifierAdaptiveModelStatuses(ctx context.Context, filter service.OpenAIStreamRectifierModelStatsFilter) (service.OpenAIStreamRectifierAdaptiveModelStatusList, error)
+}
+
 type SettingHandler struct {
 	imageUpscaleService                 *service.ImageUpscaleService
 	settingService                      *service.SettingService
@@ -328,6 +333,15 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		CodexCLIOnlyWhitelist:                                  settings.CodexCLIOnlyWhitelist,
 		CodexCLIOnlyAllowAppServerClients:                      settings.CodexCLIOnlyAllowAppServerClients,
 		CodexCLIOnlyEngineFingerprintSignals:                   settings.CodexCLIOnlyEngineFingerprintSignals,
+		EnableOpenAIStreamRectifier:                            settings.EnableOpenAIStreamRectifier,
+		EnableOpenAIStreamRectifierAdaptive:                    settings.EnableOpenAIStreamRectifierAdaptive,
+		OpenAIStreamRectifierAdaptive:                          openAIStreamRectifierAdaptiveSettingsFromService(settings.OpenAIStreamRectifierAdaptiveSettings),
+		OpenAIStreamResponseHeaderRectifierTimeouts:            settings.OpenAIStreamResponseHeaderRectifierTimeouts,
+		OpenAIStreamFirstTokenRectifierTimeouts:                settings.OpenAIStreamFirstTokenRectifierTimeouts,
+		OpenAIUsageProbeMethod:                                 settings.OpenAIUsageProbeMethod,
+		OpenAIImageStreamKeepaliveEnabled:                      settings.OpenAIImageStreamKeepaliveEnabled,
+		OpenAIImageStreamKeepaliveIntervalSeconds:              settings.OpenAIImageStreamKeepaliveIntervalSeconds,
+		OpenAILoginImageRequestCooldownSeconds:                 settings.OpenAILoginImageRequestCooldownSeconds,
 		OpenAIStickySessionNoSlotAction:                        service.NormalizeOpenAIStickySessionNoSlotAction(settings.OpenAIStickySessionNoSlotAction),
 		OpenAIWarmPoolEnabled:                                  settings.OpenAIWarmPoolEnabled,
 		OpenAIWarmPoolBucketTargetSize:                         settings.OpenAIWarmPoolBucketTargetSize,
