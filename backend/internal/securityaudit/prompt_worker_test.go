@@ -291,6 +291,43 @@ func TestEnqueuerStagingPayloadPublishProtocolAndFailureCleanup(t *testing.T) {
 	})
 }
 
+func TestLegacyModerationBodyNeverEntersPromptSnapshotRedisEventOrLogs(t *testing.T) {
+	const imageCanary = "OPENAI_WEB_IMAGE_CANARY_MUST_STAY_MEMORY_ONLY"
+	request := Request{
+		RequestID: "openai-web-canary",
+		Protocol: "openai_web_task",
+		Body: []byte(`{"prompt":"prompt only"}`),
+		LegacyModerationBody: []byte(`{"prompt":"prompt only","images":[{"image_url":"data:image/png;base64,` + imageCanary + `"}]}`),
+	}
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	serialized, err := json.Marshal(request)
+	require.NoError(t, err)
+	require.NotContains(t, string(serialized), imageCanary)
+	snapshot, err := ExtractPromptSnapshot(request)
+	require.NoError(t, err)
+	require.Equal(t, "prompt only", snapshot.ScanText)
+	require.NotContains(t, snapshot.FullPrompt, imageCanary)
+	require.NotContains(t, snapshot.RedactedPreview, imageCanary)
+
+	repo := &fakeJobRepository{createJob: &Job{ID: 45}}
+	payload := &fakePayloadStore{values: map[int64]string{}}
+	require.NoError(t, NewEnqueuer(&fakeConfigStore{cfg: asyncConfig(), active: true}, repo, payload).Enqueue(context.Background(), request))
+	require.Equal(t, "prompt only", payload.values[45])
+	require.NotContains(t, repo.createdSnapshot.FullPrompt, imageCanary)
+	require.NotContains(t, payload.values[45], imageCanary)
+
+	evaluator := NewGuardEvaluator(&scriptedScanner{}, repo, NewAtomicMetrics())
+	_, err = evaluator.Evaluate(context.Background(), guardConfig(ActiveEndpoint{ID: "guard", Enabled: true, TimeoutMS: 1000, InputLimit: 100}), snapshot)
+	require.NoError(t, err)
+	require.Equal(t, 1, repo.recordBlockingCalls)
+	require.NotContains(t, repo.recordBlockingSnapshot.FullPrompt, imageCanary)
+	require.NotContains(t, repo.recordBlockingSnapshot.RedactedPreview, imageCanary)
+	require.NotContains(t, logs.String(), imageCanary)
+}
 func TestEnqueuerSkipsOffOutOfScopeAndNoText(t *testing.T) {
 	tests := []struct {
 		name string

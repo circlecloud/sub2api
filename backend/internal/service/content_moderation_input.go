@@ -66,6 +66,11 @@ func extractContentModerationInputCore(protocol string, body []byte, filterRemin
 	case ContentModerationProtocolOpenAIImages:
 		collector.addModerationText(&parts, gjson.GetBytes(body, "prompt").String())
 		collector.collectContentValue(gjson.GetBytes(body, "images"), &parts, imagesPtr)
+	case ContentModerationProtocolOpenAIWebTask:
+		collector.addModerationText(&parts, gjson.GetBytes(body, "prompt").String())
+		if filterReminders {
+			collector.collectContentValue(gjson.GetBytes(body, "images"), &parts, imagesPtr)
+		}
 	case ContentModerationProtocolTypeSafeSystemOne:
 		// System One carries no client-harness reminder blocks, so a literal
 		// <system-reminder> is ordinary user text and must never be skipped.

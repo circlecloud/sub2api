@@ -237,3 +237,32 @@ func TestExtractContentModerationInput_AnthropicURLImageSources(t *testing.T) {
 		})
 	}
 }
+
+func TestExtractContentModerationInput_OpenAIWebTaskExtractsCanonicalPrompt(t *testing.T) {
+	input := ExtractContentModerationInput(ContentModerationProtocolOpenAIWebTask, []byte(`{"prompt":"build a quarterly deck"}`))
+
+	require.Equal(t, "build a quarterly deck", input.Text)
+	require.Empty(t, input.Images)
+}
+
+func TestExtractContentModerationInput_OpenAIWebTaskExtractsPromptAndImages(t *testing.T) {
+	const imageURL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB"
+	input := ExtractContentModerationInput(ContentModerationProtocolOpenAIWebTask, []byte(`{"prompt":"review deck","images":[{"image_url":"`+imageURL+`"}]}`))
+
+	require.Equal(t, "review deck", input.Text)
+	require.Equal(t, []string{imageURL}, input.Images)
+}
+
+func TestBuildOpenAIWebTaskModerationBodyCanonicalizesBareAndDataURLImages(t *testing.T) {
+	const imageBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+	for _, image := range []string{imageBase64, "data:image/png;base64," + imageBase64, "data:image/jpeg;base64," + imageBase64} {
+		body, err := BuildOpenAIWebTaskModerationBody("review deck", []string{image})
+		require.NoError(t, err)
+		input := ExtractContentModerationInput(ContentModerationProtocolOpenAIWebTask, body)
+		require.Equal(t, "review deck", input.Text)
+		require.Equal(t, []string{"data:image/png;base64," + imageBase64}, input.Images)
+	}
+
+	_, err := BuildOpenAIWebTaskModerationBody("review deck", []string{"aW1n"})
+	require.ErrorContains(t, err, "not an image")
+}
