@@ -12,12 +12,8 @@ const appStoreMocks = vi.hoisted(() => ({
 vi.mock('@/utils/ipGeoLookup', () => ipGeoMocks)
 vi.mock('@/stores/app', () => ({ useAppStore: () => appStoreMocks }))
 
-import { describe, expect, it, vi, beforeEach } from 'vitest'
-import { mount } from '@vue/test-utils'
-import { nextTick } from 'vue'
-
-import en from '@/i18n/locales/en/admin/resources'
-import zh from '@/i18n/locales/zh/admin/resources'
+import enDashboard from '@/i18n/locales/en/dashboard'
+import zhDashboard from '@/i18n/locales/zh/dashboard'
 import UsageTable from '../UsageTable.vue'
 
 let locale: 'en' | 'zh' = 'en'
@@ -202,23 +198,14 @@ describe('admin UsageTable tooltip', () => {
     const wrapper = mount(UsageTable, {
       props: {
         data: [
-          {
-            ...baseImageRow,
-            request_id: 'req-long-context-enabled',
-            long_context_billing_applied: true,
-          },
-          {
-            ...baseImageRow,
-            request_id: 'req-long-context-disabled',
-            long_context_billing_applied: false,
-          },
-          {
-            ...baseImageRow,
-            request_id: 'req-long-context-absent',
-          },
+          { ...row, request_id: 'first-token', first_token_ms: 1234 },
+          { ...row, request_id: 'zero-token', first_token_ms: 0 },
+          { ...row, request_id: 'zero-byte', first_byte_ms: 0 },
+          { ...row, request_id: 'stream', request_type: 'stream', stream: false },
+          { ...row, request_id: 'missing', first_byte_ms: null },
         ],
         loading: false,
-        columns: [],
+        columns: [{ key: 'billing_mode', label: 'Billing mode' }, { key: 'cost', label: 'Cost' }],
       },
       global: {
         stubs: {
@@ -230,13 +217,39 @@ describe('admin UsageTable tooltip', () => {
       },
     })
 
-    expect(wrapper.findAll('[data-testid="long-context-billing-marker"]')).toHaveLength(1)
-    const marker = wrapper.get('[data-request-id="req-long-context-enabled"] [data-testid="long-context-billing-marker"]')
-    expect(marker.text()).toBe(label)
-    expect(marker.attributes('title')).toBe(tooltip)
-    expect(wrapper.find('[data-request-id="req-long-context-disabled"] [data-testid="long-context-billing-marker"]').exists()).toBe(false)
-    expect(wrapper.find('[data-request-id="req-long-context-absent"] [data-testid="long-context-billing-marker"]').exists()).toBe(false)
-    expect(wrapper.text()).not.toContain('x2')
+    expect(wrapper.findAll('[data-testid="usage-cost-cell"]')).toHaveLength(cases.length)
+    expect(wrapper.findAll('[data-testid="usage-long-context-tag"]')).toHaveLength(3)
+    for (const { requestId, serviceTier, longContext, multiplier } of cases) {
+      const row = wrapper.get(`[data-request-id="${requestId}"]`)
+      const costCell = row.get('[data-testid="usage-cost-cell"]')
+      const amount = costCell.get('span.text-green-600')
+      const multiplierTag = costCell.find('[data-testid="usage-billing-multiplier"]')
+      expect(amount.text()).toBe('$0.400000')
+      expect(costCell.get('div.text-orange-500').text()).toBe('A $0.400000')
+      expect(costCell.text()).not.toContain(label)
+      if (multiplier) {
+        expect(multiplierTag.text()).toBe(multiplier)
+        expect(multiplierTag.element.previousElementSibling).toBe(amount.element)
+      } else {
+        expect(multiplierTag.exists()).toBe(false)
+      }
+
+      const billingMode = row.get('[data-testid="usage-billing-mode-cell"]')
+      expect(billingMode.get('[data-testid="usage-billing-mode-label"]').text()).toBe('Image')
+      const longContextTag = billingMode.find('[data-testid="usage-long-context-tag"]')
+      if (longContext) {
+        expect(longContextTag.text()).toBe(label)
+      } else {
+        expect(longContextTag.exists()).toBe(false)
+      }
+      const serviceTierTag = billingMode.find('[data-testid="usage-service-tier-tag"]')
+      if (serviceTier === 'fast' || serviceTier === 'priority') {
+        expect(serviceTierTag.text()).toBe('Fast')
+      } else {
+        expect(serviceTierTag.exists()).toBe(false)
+      }
+    }
+    wrapper.unmount()
   })
 
   it('keeps the request type badge and adds a separate badge only for native compaction rows', () => {
@@ -343,7 +356,8 @@ describe('admin UsageTable tooltip', () => {
       total_cost: 0.092883,
       account_rate_multiplier: 1,
       rate_multiplier: 1,
-      service_tier: 'priority',
+      service_tier: serviceTier,
+      long_context_billing_applied: true,
       input_cost: 0.020285,
       output_cost: 0.00303,
       cache_creation_cost: 0,
@@ -372,9 +386,13 @@ describe('admin UsageTable tooltip', () => {
     await tooltipTriggers[tooltipTriggers.length - 1].trigger('mouseenter')
     await nextTick()
 
+    const costCell = wrapper.get('[data-testid="usage-cost-cell"]')
+    expect(costCell.get('span.text-green-600').text()).toBe('$0.092883')
+    expect(costCell.get('div.text-orange-500').text()).toBe('A $0.092883')
+    expect(costCell.get('[data-testid="usage-billing-multiplier"]').text()).toBe(costMultiplier)
     const text = wrapper.text()
     expect(text).toContain('Service tier')
-    expect(text).toContain('Fast')
+    expect(text).toContain(tierLabel)
     expect(text).toContain('Rate')
     expect(text).toContain('1.00x')
     expect(text).toContain('Account rate')
@@ -384,6 +402,14 @@ describe('admin UsageTable tooltip', () => {
     expect(text).toContain('$5.0000 / 1M tokens')
     expect(text).toContain('$30.0000 / 1M tokens')
     expect(text).toContain('$0.069568')
+
+    const billingDetails = wrapper.get('[data-testid="usage-model-billing-details"]')
+    expect(billingDetails.text()).toContain(`Model input price${inputPrice} / 1M tokens`)
+    expect(billingDetails.text()).toContain(`Model output price${outputPrice} / 1M tokens`)
+    expect(billingDetails.text()).toContain(`Model input multiplier${inputMultiplier}`)
+    expect(billingDetails.text()).toContain(`Model output multiplier${outputMultiplier}`)
+    expect(wrapper.get('[data-testid="usage-input-billing-multiplier"]').text()).toBe(inputMultiplier)
+    expect(wrapper.get('[data-testid="usage-output-billing-multiplier"]').text()).toBe(outputMultiplier)
   })
 
   it.each(['token', 'image', 'per_request'])('keeps eight decimal places in %s cost details', async (billingMode) => {

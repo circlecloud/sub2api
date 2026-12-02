@@ -37,6 +37,10 @@ type dashboardSnapshotV2Response struct {
 }
 
 type dashboardSnapshotV2Filters struct {
+	// Groups historically use display pricing by default; other aggregates opt in.
+	GroupAdminDisplayCost bool
+	AdminDisplayCost      bool
+	ExactTimeRange        bool
 	UserID                int64
 	APIKeyID              int64
 	AccountID             int64
@@ -50,6 +54,9 @@ type dashboardSnapshotV2Filters struct {
 }
 
 type dashboardSnapshotV2CacheKey struct {
+	GroupAdminDisplayCost bool   `json:"group_admin_display_cost"`
+	AdminDisplayCost      bool   `json:"admin_display_cost"`
+	ExactTimeRange        bool   `json:"exact_time_range"`
 	StartTime             string `json:"start_time"`
 	EndTime               string `json:"end_time"`
 	Granularity           string `json:"granularity"`
@@ -97,6 +104,9 @@ func (h *DashboardHandler) GetSnapshotV2(c *gin.Context) {
 	}
 
 	keyRaw, _ := json.Marshal(dashboardSnapshotV2CacheKey{
+		GroupAdminDisplayCost: filters.GroupAdminDisplayCost,
+		AdminDisplayCost:      filters.AdminDisplayCost,
+		ExactTimeRange:        filters.ExactTimeRange,
 		StartTime:             startTime.UTC().Format(time.RFC3339),
 		EndTime:               endTime.UTC().Format(time.RFC3339),
 		Granularity:           granularity,
@@ -214,6 +224,7 @@ func (h *DashboardHandler) buildSnapshotV2Response(
 			filters.NativeCompactionV2,
 			filters.BillingType,
 			filters.UpstreamModelMismatch,
+			filters.AdminDisplayCost,
 		)
 		if err != nil {
 			return nil, errors.New("failed to get model statistics")

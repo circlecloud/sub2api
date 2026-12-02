@@ -78,6 +78,22 @@ func (s *userUsageRepoCapture) GetGroupStatsWithFilters(ctx context.Context, sta
 	return s.groupStats, nil
 }
 
+func (s *userUsageRepoCapture) GetGroupStatsWithUsageFilters(_ context.Context, _, _ time.Time, filters usagestats.UsageLogFilters) ([]usagestats.GroupStat, error) {
+	s.groupFilters = filters
+	return s.groupStats, nil
+}
+
+func TestUserGroupStatsCannotEnableAdminDisplayCost(t *testing.T) {
+	for _, query := range []string{"", "&admin_display_cost=true", "&admin_display_cost=false"} {
+		repo := &userUsageRepoCapture{}
+		router := newUserUsageRequestTypeTestRouter(repo)
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/usage/dashboard/snapshot-v2?start_date=2026-03-08&end_date=2026-03-08&include_group_stats=true"+query, nil))
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		require.Equal(t, int64(42), repo.groupFilters.UserID)
+		require.False(t, repo.groupFilters.AdminDisplayCost)
+	}
+}
 func newUserUsageRequestTypeTestRouter(repo *userUsageRepoCapture) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	usageSvc := service.NewUsageService(repo, nil, nil, nil)

@@ -186,6 +186,14 @@ func (g *Group) SubscriptionConcurrencyValue() int {
 	return *normalized.Subscription.Concurrency
 }
 
+func (g *Group) SubscriptionActualCostMultiplier() *float64 {
+	if g == nil {
+		return nil
+	}
+	multiplier, _ := g.Extra.SubscriptionActualCostMultiplier()
+	return multiplier
+}
+
 func (g *Group) SetSubscriptionConcurrency(value int) {
 	if g == nil {
 		return

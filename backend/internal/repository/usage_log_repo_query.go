@@ -417,8 +417,15 @@ func (r *usageLogRepository) loadGroups(ctx context.Context, ids []int64) (map[i
 	if err != nil {
 		return nil, err
 	}
+	groups := make([]*service.Group, 0, len(models))
 	for _, m := range models {
-		out[m.ID] = groupEntityToService(m)
+		groups = append(groups, groupEntityToService(m))
+	}
+	if err := hydrateGroupExtras(ctx, r.sql, groups...); err != nil {
+		return nil, err
+	}
+	for _, group := range groups {
+		out[group.ID] = group
 	}
 	return out, nil
 }

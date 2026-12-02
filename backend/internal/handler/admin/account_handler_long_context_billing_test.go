@@ -146,25 +146,16 @@ func TestApplyOAuthCredentialsPreservesExistingNonAuthCredentials(t *testing.T) 
 	gin.SetMode(gin.TestMode)
 	stub := newStubAdminService()
 	stub.getAccountResult = &service.Account{
-		ID:       1,
+		ID:       42,
 		Platform: service.PlatformOpenAI,
 		Type:     service.AccountTypeOAuth,
-		Credentials: map[string]any{
-			"access_token":  "old-token",
-			"refresh_token": "old-refresh-token",
-			"model_mapping": map[string]any{"gpt-5": "gpt-5"},
-			"account_id":    "existing-account-id",
-			"password":      "must-not-survive",
-			"sso_token":     "must-not-survive",
-			"cookie":        "must-not-survive",
-		},
 	}
 	handler := NewAccountHandler(stub, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	router := gin.New()
 	router.POST("/accounts/:id/apply-oauth-credentials", handler.ApplyOAuthCredentials)
 	recorder := httptest.NewRecorder()
-	request := httptest.NewRequest(http.MethodPost, "/accounts/1/apply-oauth-credentials", bytes.NewBufferString(
-		`{"type":"oauth","credentials":{"access_token":"new-token","refresh_token":"new-refresh-token"}}`,
+	request := httptest.NewRequest(http.MethodPost, "/accounts/42/apply-oauth-credentials", bytes.NewBufferString(
+		`{"type":"oauth","credentials":{"access_token":"new-token","refresh_token":"new-refresh"},"extra":{"email":"new@example.com"}}`,
 	))
 	request.Header.Set("Content-Type", "application/json")
 

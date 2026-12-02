@@ -68,3 +68,121 @@ func TestGroupExtraWritesFailClearlyBeforeMigration(t *testing.T) {
 		})
 	}
 }
+
+func TestMergeGroupManagedExtraPassesActualCostMultiplierArguments(t *testing.T) {
+	const mergeManagedExtraSQL = `
+		UPDATE groups
+		SET extra = jsonb_set(
+			COALESCE(extra, '{}'::jsonb),
+			'{subscription}',
+			CASE
+				WHEN $4::boolean THEN
+					(CASE WHEN jsonb_typeof(extra->'subscription') = 'object' THEN extra->'subscription' ELSE '{}'::jsonb END)
+					|| jsonb_build_object(
+						'reset_type', $2::text,
+						'concurrency', $3::integer,
+						'actual_cost_multiplier', $5::double precision
+					)
+				ELSE
+					(
+						(CASE WHEN jsonb_typeof(extra->'subscription') = 'object' THEN extra->'subscription' ELSE '{}'::jsonb END)
+						|| jsonb_build_object('reset_type', $2::text, 'concurrency', $3::integer)
+					) - 'actual_cost_multiplier'
+			END,
+			true
+		) || CASE WHEN $6::boolean IS NULL THEN '{}'::jsonb
+			ELSE jsonb_build_object('image_token_billing_enabled', $6::boolean) END,
+			subscription_concurrency = $3
+		WHERE id = $1
+	`
+
+	multiplier := 1.75
+	concurrency := 11
+	withMultiplier := &service.Group{ID: 9, Extra: domain.GroupExtra{Subscription: &domain.GroupSubscriptionExtra{
+		ResetType:            domain.SubscriptionResetTypeCalendar,
+		Concurrency:          &concurrency,
+		ActualCostMultiplier: &multiplier,
+	}}}
+
+	withoutMultiplierConcurrency := 7
+	withoutMultiplier := &service.Group{ID: 10, Extra: domain.GroupExtra{Subscription: &domain.GroupSubscriptionExtra{
+		ResetType:   domain.SubscriptionResetTypePurchase,
+		Concurrency: &withoutMultiplierConcurrency,
+	}}}
+
+	var explicitClearExtra domain.GroupExtra
+	require.NoError(t, json.Unmarshal([]byte(`{
+		"future_top":"keep",
+		"subscription":{
+			"reset_type":"request",
+			"concurrency":5,
+			"actual_cost_multiplier":null,
+			"future_subscription":true
+		}
+	}`), &explicitClearExtra))
+	explicitClear := &service.Group{ID: 11, Extra: explicitClearExtra}
+
+	cases := []struct {
+		name                string
+		group               *service.Group
+		expectedResetType   string
+		expectedConcurrency int
+		writeMultiplier     bool
+		expectedMultiplier  any
+	}{
+		{
+			name:                "configured multiplier writes marker and value",
+			group:               withMultiplier,
+			expectedResetType:   "calendar",
+			expectedConcurrency: 11,
+			writeMultiplier:     true,
+			expectedMultiplier:  1.75,
+		},
+		{
+			name:                "missing multiplier writes deletion marker and nil",
+			group:               withoutMultiplier,
+			expectedResetType:   "purchase",
+			expectedConcurrency: 7,
+			writeMultiplier:     false,
+			expectedMultiplier:  nil,
+		},
+		{
+			name:                "explicit clear writes deletion marker and nil",
+			group:               explicitClear,
+			expectedResetType:   "request",
+			expectedConcurrency: 5,
+			writeMultiplier:     false,
+			expectedMultiplier:  nil,
+		},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			db, mock := newGroupExtraSQLMock(t)
+			mock.ExpectExec(regexp.QuoteMeta(mergeManagedExtraSQL)).
+				WithArgs(
+					tt.group.ID,
+					tt.expectedResetType,
+					tt.expectedConcurrency,
+					tt.writeMultiplier,
+					tt.expectedMultiplier,
+					nil,
+				).
+				WillReturnResult(sqlmock.NewResult(0, 1))
+
+			require.NoError(t, mergeGroupManagedExtra(context.Background(), db, tt.group))
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+
+	raw, err := json.Marshal(explicitClear.Extra)
+	require.NoError(t, err)
+	require.JSONEq(t, `{
+		"future_top":"keep",
+		"subscription":{
+			"reset_type":"request",
+			"concurrency":5,
+			"future_subscription":true
+		}
+	}`, string(raw))
+}

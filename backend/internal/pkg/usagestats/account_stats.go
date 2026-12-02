@@ -4,7 +4,7 @@ package usagestats
 //
 // cost: 账号口径费用（使用 total_cost * account_rate_multiplier）
 // standard_cost: 标准费用（使用 total_cost，不含倍率）
-// user_cost: 用户/API Key 口径费用（使用 actual_cost，受分组倍率影响）
+// user_cost: 账号统计用户显示费用（订阅按 total_cost × 当前有效分组的成本显示倍率计算，其他情况回退日志 actual_cost；不改变实际扣款）
 type AccountStats struct {
 	Requests     int64   `json:"requests"`
 	Tokens       int64   `json:"tokens"`

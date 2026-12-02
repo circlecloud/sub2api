@@ -747,6 +747,24 @@ func TestUsageLogRepositoryGetModelStatsWithUsageFiltersAppliesRequestedModelFil
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
+func TestUsageLogRepositoryGetGroupStatsDisplayCostIsolation(t *testing.T) {
+	for _, admin := range []bool{false, true} {
+		db, mock := newSQLMock(t)
+		repo := &usageLogRepository{sql: db}
+		start := time.Date(2026, 3, 8, 0, 0, 0, 0, time.UTC)
+		end := start.Add(24 * time.Hour)
+		cost := "ul.actual_cost"
+		if admin {
+			cost = accountStatsDisplayCostSQL
+		}
+		mock.ExpectQuery(regexp.QuoteMeta("COALESCE(SUM(" + cost + "), 0) as actual_cost")).
+			WithArgs(start, end, int64(42)).
+			WillReturnRows(sqlmock.NewRows([]string{"group_id", "group_name", "requests", "total_tokens", "cost", "actual_cost", "account_cost"}))
+		_, err := repo.GetGroupStatsWithUsageFilters(context.Background(), start, end, usagestats.UsageLogFilters{UserID: 42, AdminDisplayCost: admin})
+		require.NoError(t, err)
+		require.NoError(t, mock.ExpectationsWereMet())
+	}
+}
 func TestUsageLogRepositoryGetGroupStatsAccountCostColumn(t *testing.T) {
 	db, mock := newSQLMock(t)
 	repo := &usageLogRepository{sql: db}
@@ -819,6 +837,26 @@ func TestUsageLogRepositoryGetStatsWithFiltersAlwaysReturnsAccountCost(t *testin
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
+func TestUsageLogRepositoryAdminDisplayCostSQL(t *testing.T) {
+	for _, admin := range []bool{false, true} {
+		t.Run(fmt.Sprint(admin), func(t *testing.T) {
+			db, mock := newSQLMock(t)
+			repo := &usageLogRepository{sql: db}
+			source, column := usageStatsCostSource(admin)
+			if admin {
+				require.Contains(t, source, accountStatsDisplayCostSQL)
+				require.Contains(t, source, accountStatsDisplayCostJoinSQL)
+			} else {
+				require.Equal(t, "usage_logs", source)
+				require.Equal(t, "actual_cost", column)
+			}
+			mock.ExpectQuery("(?s)" + regexp.QuoteMeta(column+" AS actual_cost") + ".*" + regexp.QuoteMeta("FROM "+source)).WillReturnRows(sqlmock.NewRows([]string{"a"}))
+			_, err := repo.GetStatsWithFilters(context.Background(), usagestats.UsageLogFilters{AdminDisplayCost: admin})
+			require.NoError(t, err)
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
 func TestUsageLogRepositoryGetUserSpendingRanking(t *testing.T) {
 	db, mock := newSQLMock(t)
 	repo := &usageLogRepository{sql: db}

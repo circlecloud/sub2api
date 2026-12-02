@@ -564,6 +564,7 @@ export type SubscriptionResetType = 'request' | 'calendar' | 'purchase'
 export interface GroupSubscriptionExtra {
   reset_type?: SubscriptionResetType
   concurrency?: number
+  actual_cost_multiplier?: number | null
   [key: string]: unknown
 }
 
@@ -1717,7 +1718,7 @@ export interface WindowStats {
   tokens: number
   cost: number // Account cost (account multiplier)
   standard_cost?: number
-  user_cost?: number
+  user_cost?: number // 管理员展示的用户侧成本；订阅日志可能受当前分组展示倍率影响
   upstream_errors?: number | null // Today stats only; absent when ops monitoring is disabled
 }
 
@@ -2294,6 +2295,7 @@ export interface PublicKeyUsageResponse {
 }
 
 export interface AdminUsageLog extends UsageLog {
+  display_actual_cost?: number | null
   upstream_model?: string | null
   upstream_reasoning_effort?: string | null
   upstream_response_model?: string | null
@@ -2746,7 +2748,7 @@ export interface AccountUsageHistory {
   tokens: number
   cost: number
   actual_cost: number // Account cost (account multiplier)
-  user_cost: number // User/API key billed cost (group multiplier)
+  user_cost: number // 管理员展示的用户侧成本；订阅日志可能受当前分组展示倍率影响
   upstream_errors?: number | null // Absent when ops monitoring is disabled
 }
 
@@ -2754,12 +2756,12 @@ export interface AccountUsageSummary {
   days: number
   actual_days_used: number
   total_cost: number // Account cost (account multiplier)
-  total_user_cost: number
+  total_user_cost: number // 管理员展示的用户侧总成本；订阅日志可能受当前分组展示倍率影响
   total_standard_cost: number
   total_requests: number
   total_tokens: number
   avg_daily_cost: number // Account cost
-  avg_daily_user_cost: number
+  avg_daily_user_cost: number // 管理员展示的用户侧日均成本；订阅日志可能受当前分组展示倍率影响
   avg_daily_requests: number
   avg_daily_tokens: number
   avg_duration_ms: number
@@ -2768,7 +2770,7 @@ export interface AccountUsageSummary {
   today: {
     date: string
     cost: number
-    user_cost: number
+    user_cost: number // 管理员展示的用户侧成本；订阅日志可能受当前分组展示倍率影响
     requests: number
     tokens: number
   } | null
@@ -2776,7 +2778,7 @@ export interface AccountUsageSummary {
     date: string
     label: string
     cost: number
-    user_cost: number
+    user_cost: number // 管理员展示的用户侧成本；订阅日志可能受当前分组展示倍率影响
     requests: number
   } | null
   highest_request_day: {
@@ -2784,14 +2786,19 @@ export interface AccountUsageSummary {
     label: string
     requests: number
     cost: number
-    user_cost: number
+    user_cost: number // 管理员展示的用户侧成本；订阅日志可能受当前分组展示倍率影响
   } | null
 }
 
 export interface AccountUsageStatsResponse {
+  // 服务端实际查询范围，YYYY-MM-DD，结束日期包含在内；兼容旧响应。
+  start_date?: string
+  end_date?: string
+  timezone?: string
   history: AccountUsageHistory[]
   summary: AccountUsageSummary
   models: ModelStat[]
+  groups: GroupStat[]
   endpoints: EndpointStat[]
   upstream_endpoints: EndpointStat[]
 }

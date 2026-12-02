@@ -124,6 +124,13 @@ type GroupUsageSummary struct {
 	TotalCost     float64 `json:"total_cost"`
 }
 
+// UserActualCostSummary represents user actual cost for common quota windows.
+type UserActualCostSummary struct {
+	TodayActualCost   float64 `json:"today_actual_cost"`
+	WeeklyActualCost  float64 `json:"weekly_actual_cost"`
+	MonthlyActualCost float64 `json:"monthly_actual_cost"`
+}
+
 // GroupStat represents usage statistics for a single group
 type GroupStat struct {
 	GroupID     int64   `json:"group_id"`
@@ -181,11 +188,16 @@ type UserBreakdownItem struct {
 
 // UserBreakdownDimension specifies the dimension to filter for user breakdown.
 type UserBreakdownDimension struct {
-	GroupID      int64  // filter by group_id (>0 to enable)
-	Model        string // filter by model name (non-empty to enable)
-	ModelType    string // "requested", "upstream", or "mapping"
-	Endpoint     string // filter by endpoint value (non-empty to enable)
-	EndpointType string // "inbound", "upstream", or "path"
+	AdminDisplayCost bool
+	CostScope        string // "account" uses account display cost; empty preserves logged actual cost
+	GroupID          int64  // filter by group_id (>0 to enable)
+	GroupIDSet       bool   // also enable the ungrouped request filter when GroupID is zero
+	GroupSource      string // request (default) or billing grouping
+	GroupDimensionID *int64 // selected grouping bucket; zero includes NULL and zero group IDs
+	Model            string // filter by model name (non-empty to enable)
+	ModelType        string // "requested", "upstream", or "mapping"
+	Endpoint         string // filter by endpoint value (non-empty to enable)
+	EndpointType     string // "inbound", "upstream", or "path"
 	// Additional filter conditions
 	UserID             int64  // filter by user_id (>0 to enable)
 	APIKeyID           int64  // filter by api_key_id (>0 to enable)
@@ -270,12 +282,21 @@ type PlatformDashboardStats struct {
 
 // UsageLogFilters represents filters for usage log queries
 type UsageLogFilters struct {
-	UserID    int64
-	APIKeyID  int64
-	AccountID int64
-	GroupID   int64
-	RequestID string
-	Model     string
+	// AdminDisplayCost opts aggregates, including group breakdowns, into subscription display pricing.
+	// False keeps group actual_cost equal to the stored actual_cost.
+	// Never use for billing.
+	AdminDisplayCost bool
+	UserID           int64
+	APIKeyID         int64
+	AccountID        int64
+	GroupID          int64
+	// GroupIDSet distinguishes an explicit group_id=0 (ungrouped) from no group filter.
+	GroupIDSet bool
+	// GroupSource and GroupDimensionID apply only to group statistics and their drilldowns.
+	GroupSource      string
+	GroupDimensionID *int64
+	RequestID        string
+	Model            string
 	// ModelFilterSource controls how Model is matched. Empty preserves raw usage_logs.model semantics.
 	ModelFilterSource     string
 	RequestType           *int16
@@ -386,9 +407,13 @@ type AccountUsageSummary struct {
 
 // AccountUsageStatsResponse represents the full usage statistics response for an account
 type AccountUsageStatsResponse struct {
+	StartDate         string                `json:"start_date"`
+	EndDate           string                `json:"end_date"` // Inclusive calendar date in Timezone.
+	Timezone          string                `json:"timezone"`
 	History           []AccountUsageHistory `json:"history"`
 	Summary           AccountUsageSummary   `json:"summary"`
 	Models            []ModelStat           `json:"models"`
+	Groups            []GroupStat           `json:"groups"`
 	Endpoints         []EndpointStat        `json:"endpoints"`
 	UpstreamEndpoints []EndpointStat        `json:"upstream_endpoints"`
 }

@@ -44,3 +44,37 @@ describe('AccountTodayStatsCell upstream errors', () => {
     ).toBe(false)
   })
 })
+
+describe('AccountTodayStatsCell', () => {
+  it('账号成本和订阅展示费用独立，不误用标准费用', () => {
+    const wrapper = mount(AccountTodayStatsCell, {
+      props: { stats: { requests: 3, tokens: 1200, cost: 12.34, standard_cost: 56.78, user_cost: 3.21 } }
+    })
+    const rows = wrapper.findAll('div.flex.items-center.gap-1')
+    expect(rows.find((row) => row.text().includes('usage.userBilled'))?.text()).toContain('$3.21')
+    expect(rows.find((row) => row.text().includes('usage.accountBilled'))?.text()).toContain('$12.34')
+    expect(wrapper.text()).not.toContain('$56.78')
+  })
+
+  it('原样展示为 0 的 user_cost，不回退到其他成本字段', () => {
+    const wrapper = mount(AccountTodayStatsCell, {
+      props: {
+        stats: {
+          requests: 3,
+          tokens: 1200,
+          cost: 12.34,
+          standard_cost: 56.78,
+          user_cost: 0
+        }
+      }
+    })
+
+    const userCostRow = wrapper
+      .findAll('div.flex.items-center.gap-1')
+      .find((row) => row.text().includes('usage.userBilled'))
+
+    expect(userCostRow?.text()).toContain('$0.00')
+    expect(userCostRow?.text()).not.toContain('$12.34')
+    expect(userCostRow?.text()).not.toContain('$56.78')
+  })
+})

@@ -54,6 +54,13 @@ type UsageStats struct {
 	AverageDurationMs        float64 `json:"average_duration_ms"`
 }
 
+// UserActualCostSummary 用户常用窗口实际消费汇总
+type UserActualCostSummary struct {
+	TodayActualCost   float64 `json:"today_actual_cost"`
+	WeeklyActualCost  float64 `json:"weekly_actual_cost"`
+	MonthlyActualCost float64 `json:"monthly_actual_cost"`
+}
+
 // UsageService 使用统计服务
 type UsageService struct {
 	usageRepo            UsageLogRepository
@@ -202,6 +209,20 @@ func (s *UsageService) GetStatsByUser(ctx context.Context, userID int64, startTi
 		TotalCost:                stats.TotalCost,
 		TotalActualCost:          stats.TotalActualCost,
 		AverageDurationMs:        stats.AverageDurationMs,
+	}, nil
+}
+
+// GetUserActualCostSummary 获取用户今日/本周/本月实际消费汇总
+func (s *UsageService) GetUserActualCostSummary(ctx context.Context, userID int64, dayStart, weekStart, monthStart, endTime time.Time) (*UserActualCostSummary, error) {
+	stats, err := s.usageRepo.GetUserActualCostSummary(ctx, userID, dayStart, weekStart, monthStart, endTime)
+	if err != nil {
+		return nil, fmt.Errorf("get user actual cost summary: %w", err)
+	}
+
+	return &UserActualCostSummary{
+		TodayActualCost:   stats.TodayActualCost,
+		WeeklyActualCost:  stats.WeeklyActualCost,
+		MonthlyActualCost: stats.MonthlyActualCost,
 	}, nil
 }
 

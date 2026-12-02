@@ -120,6 +120,58 @@ func newDashboardRequestTypeTestRouter(repo *dashboardUsageRepoCapture) *gin.Eng
 	return router
 }
 
+func TestDashboardLegacyGroupStatsPreservesAdminDisplayCost(t *testing.T) {
+	repo := &dashboardUsageRepoCapture{}
+	svc := service.NewDashboardService(repo, nil, nil, nil)
+	start := time.Date(2026, 3, 8, 0, 0, 0, 0, time.UTC)
+	_, err := svc.GetGroupStatsWithFilters(context.Background(), start, start.Add(24*time.Hour), 42, 0, 0, 0, nil, nil, nil)
+	require.NoError(t, err)
+	require.True(t, repo.groupFilters.AdminDisplayCost)
+	require.Equal(t, int64(42), repo.groupFilters.UserID)
+}
+
+func TestDashboardGroupDisplayCostCacheIsolation(t *testing.T) {
+	for _, path := range []string{
+		"/admin/dashboard/groups?",
+		"/admin/dashboard/snapshot-v2?include_stats=false&include_trend=false&include_model_stats=false&include_group_stats=true&",
+	} {
+		dashboardGroupStatsCache = newSnapshotCache(30 * time.Second)
+		dashboardSnapshotV2Cache = newSnapshotCache(30 * time.Second)
+		repo := &dashboardUsageRepoCapture{}
+		router := newDashboardRequestTypeTestRouter(repo)
+		for i, flag := range []string{"", "false", "true", "false"} {
+			rec := httptest.NewRecorder()
+			query := path + "user_id=42&start_date=2026-03-08&end_date=2026-03-08"
+			if flag != "" {
+				query += "&admin_display_cost=" + flag
+			}
+			router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, query, nil))
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			if i < 2 {
+				require.Equal(t, flag != "false", repo.groupFilters.AdminDisplayCost)
+			}
+			require.Equal(t, int64(42), repo.groupFilters.UserID)
+		}
+		require.Equal(t, 2, repo.groupCalls, "raw and display costs must have separate cache entries")
+	}
+}
+
+func TestDashboardUsagePageDisplayCostCacheIsolation(t *testing.T) {
+	dashboardTrendCache = newSnapshotCache(30 * time.Second)
+	dashboardModelStatsCache = newSnapshotCache(30 * time.Second)
+	dashboardSnapshotV2Cache = newSnapshotCache(30 * time.Second)
+	repo := &dashboardUsageRepoCapture{}
+	router := newDashboardRequestTypeTestRouter(repo)
+	for _, flag := range []string{"true", "false"} {
+		for _, path := range []string{"/admin/dashboard/models?", "/admin/dashboard/snapshot-v2?include_stats=false&include_model_stats=false&"} {
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path+"admin_display_cost="+flag, nil))
+			require.Equal(t, http.StatusOK, rec.Code)
+		}
+		require.Equal(t, flag == "true", repo.modelDisplayCost)
+		require.Equal(t, flag == "true", repo.trendDisplayCost)
+	}
+}
 func TestDashboardTrendRequestTypePriority(t *testing.T) {
 	repo := &dashboardUsageRepoCapture{}
 	router := newDashboardRequestTypeTestRouter(repo)

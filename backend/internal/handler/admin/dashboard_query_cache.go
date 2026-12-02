@@ -18,6 +18,8 @@ var (
 )
 
 type dashboardTrendCacheKey struct {
+	AdminDisplayCost      bool   `json:"admin_display_cost"`
+	ExactTimeRange        bool   `json:"exact_time_range"`
 	StartTime             string `json:"start_time"`
 	EndTime               string `json:"end_time"`
 	Granularity           string `json:"granularity"`
@@ -34,6 +36,7 @@ type dashboardTrendCacheKey struct {
 }
 
 type dashboardModelGroupCacheKey struct {
+	AdminDisplayCost      bool   `json:"admin_display_cost"`
 	StartTime             string `json:"start_time"`
 	EndTime               string `json:"end_time"`
 	UserID                int64  `json:"user_id"`
@@ -91,6 +94,7 @@ func (h *DashboardHandler) getUsageTrendCached(
 	nativeCompactionV2 *bool,
 	billingType *int8,
 	upstreamModelMismatch *bool,
+	adminDisplayCost ...bool,
 ) ([]usagestats.TrendDataPoint, bool, error) {
 	key := mustMarshalDashboardCacheKey(dashboardTrendCacheKey{
 		StartTime:             startTime.UTC().Format(time.RFC3339),
@@ -131,8 +135,11 @@ func (h *DashboardHandler) getModelStatsCached(
 	nativeCompactionV2 *bool,
 	billingType *int8,
 	upstreamModelMismatch *bool,
+	adminDisplayCost ...bool,
 ) ([]usagestats.ModelStat, bool, error) {
+	useDisplayCost := len(adminDisplayCost) > 0 && adminDisplayCost[0]
 	key := mustMarshalDashboardCacheKey(dashboardModelGroupCacheKey{
+		AdminDisplayCost:      useDisplayCost,
 		StartTime:             startTime.UTC().Format(time.RFC3339),
 		EndTime:               endTime.UTC().Format(time.RFC3339),
 		UserID:                userID,
@@ -148,8 +155,9 @@ func (h *DashboardHandler) getModelStatsCached(
 	})
 	entry, hit, err := dashboardModelStatsCache.GetOrLoad(key, func() (any, error) {
 		return h.dashboardService.GetModelStatsWithUsageFiltersBySource(ctx, startTime, endTime, usagestats.UsageLogFilters{
-			UserID: userID, APIKeyID: apiKeyID, AccountID: accountID, GroupID: groupID,
-			RequestType: requestType, Stream: stream, NativeCompactionV2: nativeCompactionV2, BillingType: billingType,
+			AdminDisplayCost: useDisplayCost,
+			UserID:           userID, APIKeyID: apiKeyID, AccountID: accountID, GroupID: groupID,
+			RequestType: requestType, Stream: stream, NativeCompactionV2: nativeCompactionV2, BillingType: billingType, SubscriptionGroupID: subscriptionGroupID,
 			UpstreamModelMismatch: upstreamModelMismatch,
 		}, modelSource)
 	})

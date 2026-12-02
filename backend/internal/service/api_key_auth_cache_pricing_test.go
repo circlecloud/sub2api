@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/stretchr/testify/require"
 )
 
@@ -12,11 +13,13 @@ func TestAPIKeyAuthSnapshotGroupPricingRoundtrip(t *testing.T) {
 	groupID := int64(50)
 	inputPrice := 1e-6
 	outputPrice := 2e-6
+	actualCostMultiplier := 0.4
 	apiKey := &APIKey{
 		ID: 82, UserID: 40, GroupID: &groupID, Key: "sk-pricing-roundtrip", Status: StatusActive,
 		User: &User{ID: 40, Status: StatusActive},
 		Group: &Group{
 			ID: groupID, Name: "pricing-roundtrip", Platform: PlatformAnthropic, Status: StatusActive,
+			Extra:                     domain.GroupExtra{Subscription: &domain.GroupSubscriptionExtra{ActualCostMultiplier: &actualCostMultiplier}},
 			LongContextPricingEnabled: true,
 			ModelPricing: []ChannelModelPricing{{
 				Models: []string{"claude-sonnet-*"}, BillingMode: BillingModeToken,
@@ -37,6 +40,7 @@ func TestAPIKeyAuthSnapshotGroupPricingRoundtrip(t *testing.T) {
 	require.NotNil(t, materialized.Group)
 	require.True(t, materialized.Group.LongContextPricingEnabled)
 	require.Equal(t, apiKey.Group.ModelPricing, materialized.Group.ModelPricing)
+	require.InDelta(t, actualCostMultiplier, *materialized.Group.SubscriptionActualCostMultiplier(), 1e-12)
 
 	billing := &BillingService{fallbackPrices: map[string]*ModelPricing{
 		"claude-sonnet-4": {InputPricePerToken: 3e-6, OutputPricePerToken: 15e-6},

@@ -13,6 +13,51 @@ export function formatUsageServiceTier(serviceTier?: string | null): string {
   return normalized
 }
 
+export function getUsageServiceTierInputBillingMultiplier(serviceTier?: string | null): number {
+  return normalizeUsageServiceTier(serviceTier) === 'priority' ? 2 : 1
+}
+
+export function getUsageServiceTierOutputBillingMultiplier(serviceTier?: string | null): number {
+  return normalizeUsageServiceTier(serviceTier) === 'priority' ? 2 : 1
+}
+
+export function getUsageLongContextInputBillingMultiplier(longContextBillingApplied?: boolean | null): number {
+  return longContextBillingApplied === true ? 2 : 1
+}
+
+export function getUsageLongContextOutputBillingMultiplier(longContextBillingApplied?: boolean | null): number {
+  return longContextBillingApplied === true ? 1.5 : 1
+}
+
+export function getUsageInputBillingMultiplier(
+  serviceTier?: string | null,
+  longContextBillingApplied?: boolean | null,
+): number {
+  return getUsageServiceTierInputBillingMultiplier(serviceTier)
+    * getUsageLongContextInputBillingMultiplier(longContextBillingApplied)
+}
+
+export function getUsageOutputBillingMultiplier(
+  serviceTier?: string | null,
+  longContextBillingApplied?: boolean | null,
+): number {
+  return getUsageServiceTierOutputBillingMultiplier(serviceTier)
+    * getUsageLongContextOutputBillingMultiplier(longContextBillingApplied)
+}
+
+/**
+ * Returns the compact unified multiplier used by the usage list tag.
+ * Tooltip details use the direction-specific input/output helpers above.
+ */
+export function getUsageBillingMultiplier(
+  serviceTier?: string | null,
+  longContextBillingApplied?: boolean | null,
+): number | null {
+  const multiplier = getUsageServiceTierInputBillingMultiplier(serviceTier)
+    * getUsageLongContextInputBillingMultiplier(longContextBillingApplied)
+  return multiplier === 1 ? null : multiplier
+}
+
 export function getUsageServiceTierLabel(
   serviceTier: string | null | undefined,
   translate: (key: string) => string,

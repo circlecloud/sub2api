@@ -1881,6 +1881,9 @@ func (h *AccountHandler) GetStats(c *gin.Context) {
 		return
 	}
 
+	stats.StartDate = startTime.Format("2006-01-02")
+	stats.EndDate = endTime.AddDate(0, 0, -1).Format("2006-01-02")
+	stats.Timezone = startTime.Location().String()
 	response.Success(c, stats)
 }
 

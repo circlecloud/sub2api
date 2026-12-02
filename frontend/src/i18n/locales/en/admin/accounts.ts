@@ -1866,6 +1866,7 @@ export default {
         noData: 'No usage data available for this account'
       },
       usageWindow: {
+        recentUsageLoadFailed: 'Failed to load recent usage',
         statsTitle: '5-Hour Window Usage Statistics',
         statsTitleDaily: 'Daily Usage Statistics',
         geminiProDaily: 'Pro',
