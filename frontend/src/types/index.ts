@@ -828,6 +828,7 @@ export interface ApiKey {
   updated_at: string
   current_concurrency: number
   group?: Group
+  model_allowlist?: ModelAllowlist
   multi_group_routing_enabled?: boolean
   group_route?: ApiKeyGroupRoute | null
   rate_limit_5h: number
@@ -855,6 +856,7 @@ export interface CreateApiKeyRequest {
   rate_limit_5h?: number
   rate_limit_1d?: number
   rate_limit_7d?: number
+  model_allowlist?: ModelAllowlist
   multi_group_routing_enabled?: boolean
   billing_group_ids?: number[]
 }
@@ -872,6 +874,7 @@ export interface UpdateApiKeyRequest {
   rate_limit_1d?: number
   rate_limit_7d?: number
   reset_rate_limit_usage?: boolean
+  model_allowlist?: ModelAllowlist
   multi_group_routing_enabled?: boolean
   billing_group_ids?: number[]
 }

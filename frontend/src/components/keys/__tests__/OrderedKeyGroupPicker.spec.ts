@@ -265,6 +265,50 @@ describe('OrderedKeyGroupPicker', () => {
     wrapper.unmount()
   })
 
+  it('forwards a shared model allowlist independently of the selected group queue', async () => {
+    const loader = vi.fn(async (id: number) => ({ group_id: id, models: ['shared-model'] }))
+    const source = { enabled: false, models: [] as string[] }
+    const wrapper = mountPicker({ modelValue: [1, 2], modelLoader: loader, modelAllowlist: source })
+    await flushPromises()
+    expect(wrapper.find('button[aria-pressed][data-testid="key-group-model-tag"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="key-model-selection-toolbar"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="key-model-allowlist-toggle"]').trigger('click')
+    expect(wrapper.emitted('update:modelAllowlist')).toEqual([[{ enabled: true, models: ['shared-model'] }]])
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+    await wrapper.setProps({ modelAllowlist: { enabled: true, models: ['shared-model'] } })
+    expect(wrapper.findAll('button[aria-pressed][data-testid="key-group-model-tag"]').every((option) => option.attributes('aria-pressed') === 'true')).toBe(true)
+    await wrapper.findAll('[data-testid="key-group-remove"]')[0].trigger('click')
+    await applySelection(wrapper)
+    expect(wrapper.props('modelAllowlist')).toEqual({ enabled: true, models: ['shared-model'] })
+    expect(wrapper.emitted('update:modelAllowlist')).toHaveLength(1)
+    expect(source.models).toEqual([])
+    wrapper.unmount()
+  })
+
+  it('keeps model search local and independent from group candidates and selection', async () => {
+    const loader = vi.fn(async (id: number) => ({ group_id: id, models: ['Exact-Model', 'other'] }))
+    const source = { enabled: true, models: ['Exact-Model'] }
+    const wrapper = mountPicker({ modelValue: [1, 2], modelLoader: loader, modelAllowlist: source })
+    await flushPromises()
+    const originalCandidates = candidateIds(wrapper)
+    await wrapper.get('[data-testid="key-model-search"]').setValue(' exact-model ')
+    expect(wrapper.findAll('[data-testid="key-group-model-tag"]').map((tag) => tag.text())).toEqual(['Exact-Model', 'Exact-Model'])
+    await wrapper.get('[data-testid="key-model-only-selected"]').setValue(true)
+    expect(candidateIds(wrapper)).toEqual(originalCandidates)
+    expect(selectedIds(wrapper)).toEqual([1, 2])
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+    expect(wrapper.emitted('update:modelAllowlist')).toBeUndefined()
+    expect(loader).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
+  it('guards model allowlist updates while the picker is disabled', async () => {
+    const wrapper = mountPicker({ modelValue: [1], disabled: true, modelAllowlist: { enabled: false, models: [] } })
+    wrapper.getComponent({ name: 'SelectedKeyGroupModels' }).vm.$emit('update:modelAllowlist', { enabled: true, models: ['model'] })
+    expect(wrapper.emitted('update:modelAllowlist')).toBeUndefined()
+    wrapper.unmount()
+  })
+
   it('reuses GroupBadge rates, user overrides and peak details for selected and available groups', () => {
     const rated = group(2, {
       subscription_type: 'subscription', rate_multiplier: 2,

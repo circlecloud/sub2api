@@ -13,13 +13,13 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-// GroupModelAllowlist 是分组级模型白名单准入中间件。
+// GroupModelAllowlist checks group and API key model permissions at ingress.
 //
 // 挂载位置：每条网关链的 apiKeyAuth 之后、compositeTarget 之前——
 // 保证校验发生在合成路由改写与调度之前，且只看客户端书写的公开模型名。
 //
 // 行为：
-//   - 快速路径：未绑定分组或白名单未开启时直接放行，不读请求体。
+//   - 快速路径：分组和 Key 均无需模型检查时直接放行，不读请求体。
 //   - Responses WebSocket 入口跳过（首帧与后续 turn 由 ResponsesWebSocket 逐帧
 //     校验）；Grok Realtime 的升级请求模型固定在查询参数里，仍走中间件校验，
 //     其他路由伪造 Upgrade 头不得绕过校验。
@@ -49,24 +49,72 @@ func GroupModelAllowlist() gin.HandlerFunc {
 			c.Next()
 			return
 		}
-		// models 收集该请求全部可被下游解析器绑定到的模型值（路径参数/查询参数
-		// 单值；请求体候选集含重复键与大小写变体），逐一校验，任一未命中即拒绝。
-		var models []string
-		if model := groupModelAllowlistModelFromParams(c); model != "" {
-			models = []string{model}
-		} else {
-			switch c.Request.Method {
-			case http.MethodPost, http.MethodPut, http.MethodPatch:
-				candidates, done := groupModelAllowlistModelsFromBody(c)
+		// Cache every original candidate before composite routing can rewrite it.
+		models, done := CaptureBillingGroupRequestModels(c)
+		if !done {
+			return
+		}
+		if keyRestricted && apiKeyRequestChecksModels(c) {
+			if apiKeyUnknownModelEndpoint(c) && !EnforceAPIKeyModelAllowlist(c) {
+				return
+			}
+			keyModels := append([]string(nil), models...)
+			geminiResource := apiKeyNativeGeminiProtocol(c)
+			if geminiResource && groupModelAllowlistModelFromParams(c) == "" {
+				// Body model fields use resource names; URL parameters have
+				// already had the static /models/ resource segment removed.
+				for i, model := range keyModels {
+					keyModels[i] = strings.TrimPrefix(strings.TrimSpace(model), "models/")
+				}
+			}
+			// URL, body and repeated query values may be consumed by different
+			// protocol handlers. Check all of them before any group rewrites.
+			if c.Request.Method == http.MethodPost || c.Request.Method == http.MethodPut || c.Request.Method == http.MethodPatch {
+				publicModel, captured := GetBillingGroupRequestModel(c)
+				_, done := groupModelAllowlistModelsFromBody(c)
 				if !done {
 					return
 				}
-				models = candidates
+				if captured {
+					c.Set(billingGroupRequestModelKey, publicModel)
+				}
+				body, readErr := httputil.ReadRequestBodyWithPrealloc(c.Request)
+				if readErr != nil {
+					if !RejectRequestBodyReadError(c, "middleware.group_model_allowlist", readErr) {
+						AbortWithRequestBodyReadFailure(c, "middleware.group_model_allowlist", readErr)
+					}
+					return
+				}
+				requestmodel.ResetRequestBody(c.Request, body)
+				path := strings.TrimSuffix(c.FullPath(), "/async")
+				if (strings.HasSuffix(path, "/images/generations") || strings.HasSuffix(path, "/images/edits")) && (apiKey.Group == nil || apiKey.Group.Platform != service.PlatformGrok) {
+					// Resolve the same effective image default on the original body;
+					// unrelated session/query models cannot authorize that default.
+					if model, err := service.ExtractOpenAIImagesRequestModel(c.GetHeader("Content-Type"), body); err == nil {
+						keyModels = append(keyModels, model)
+					}
+				}
+				bodyModels := requestmodel.FromBodyCandidates("", c.GetHeader("Content-Type"), body)
+				bodyModels = append(bodyModels, requestmodel.FromBodyCandidates("/v1/live", c.GetHeader("Content-Type"), body)...)
+				if geminiResource {
+					for i, model := range bodyModels {
+						bodyModels[i] = strings.TrimPrefix(strings.TrimSpace(model), "models/")
+					}
+				}
+				keyModels = append(keyModels, bodyModels...)
 			}
-			if len(models) == 0 {
-				// Grok Realtime 升级请求把模型固定在查询参数里。
-				if model := strings.TrimSpace(c.Query("model")); model != "" {
-					models = []string{model}
+			for _, model := range c.Request.URL.Query()["model"] {
+				if model = strings.TrimSpace(model); model != "" {
+					keyModels = append(keyModels, model)
+				}
+			}
+			if len(keyModels) > 0 {
+				if !EnforceAPIKeyModelAllowlist(c, keyModels...) {
+					return
+				}
+			} else if apiKeyRequestNeedsModel(c) && !apiKeyModelCheckedByHandler(c) {
+				if !EnforceAPIKeyModelAllowlist(c) {
+					return
 				}
 			}
 		}
@@ -106,6 +154,82 @@ func GroupModelAllowlist() gin.HandlerFunc {
 		groupModelAllowlistErrorWriter(c)(c, http.StatusNotFound, fmt.Sprintf("Model %q is not available for this group", blocked))
 		c.Abort()
 	}
+}
+
+// EnforceAPIKeyModelAllowlist checks effective public models before upstream
+// execution or task creation. An enabled key cannot execute an unknown model.
+func EnforceAPIKeyModelAllowlist(c *gin.Context, models ...string) bool {
+	apiKey, ok := GetAPIKeyFromContext(c)
+	if !ok || apiKey == nil || apiKey.ModelAllowlist == nil || !apiKey.ModelAllowlist.Enabled {
+		return true
+	}
+	message := "A public model is required for this API key"
+	allowed := len(models) > 0
+	for _, model := range models {
+		if !apiKey.ModelAllowlist.Allows(model) {
+			allowed = false
+			message = fmt.Sprintf("Model %q is not available for this API key", model)
+			break
+		}
+	}
+	if allowed {
+		return true
+	}
+	service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
+	MarkIngressRejected(c, IngressRejectModelNotAllowed)
+	groupModelAllowlistErrorWriter(c)(c, http.StatusNotFound, message)
+	c.Abort()
+	return false
+}
+
+// Native Gemini body model fields carry resource names. URL model parameters
+// are already IDs, and OpenAI-compatible aliases always retain their exact IDs.
+func apiKeyNativeGeminiProtocol(c *gin.Context) bool {
+	if c == nil || c.Request == nil {
+		return false
+	}
+	path := c.FullPath()
+	if path == "" {
+		path = c.Request.URL.Path
+	}
+	return strings.HasPrefix(path, "/v1beta/") || strings.HasPrefix(path, "/antigravity/v1beta/")
+}
+
+func apiKeyRequestChecksModels(c *gin.Context) bool {
+	if c == nil || c.Request == nil {
+		return false
+	}
+	return apiKeyRequestNeedsModel(c) || groupModelAllowlistModelFromParams(c) != "" ||
+		(c.Request.Method == http.MethodGet && strings.HasSuffix(c.FullPath(), "/realtime"))
+}
+
+func apiKeyRequestNeedsModel(c *gin.Context) bool {
+	if c.Request.Method != http.MethodPost && c.Request.Method != http.MethodPut && c.Request.Method != http.MethodPatch {
+		return false
+	}
+	path := c.FullPath()
+	// Resource uploads, updates and cancellation do not generate with a model.
+	return !strings.HasSuffix(path, "/files") && !strings.HasSuffix(path, "/images/preuploads") &&
+		!strings.HasSuffix(path, "/cancel") && !strings.Contains(path, "/cachedContents/:") &&
+		!strings.Contains(path, "/custom-voices/:")
+}
+
+func apiKeyUnknownModelEndpoint(c *gin.Context) bool {
+	if c.Request.Method != http.MethodPost {
+		return false
+	}
+	path := c.FullPath()
+	// These generation APIs do not accept an effective public model. A
+	// synthetic model field must not turn them into authorized model calls.
+	return (strings.HasSuffix(path, "/search") && !strings.HasSuffix(path, "/alpha/search")) ||
+		strings.HasSuffix(path, "/ppt/generations") || strings.HasSuffix(path, "/psd/generations") ||
+		strings.HasSuffix(path, "/tts") || strings.HasSuffix(path, "/stt") || strings.HasSuffix(path, "/custom-voices")
+}
+
+func apiKeyModelCheckedByHandler(c *gin.Context) bool {
+	path := strings.TrimSuffix(c.FullPath(), "/async")
+	return strings.HasSuffix(path, "/images/generations") || strings.HasSuffix(path, "/images/edits") ||
+		strings.HasSuffix(path, "/web_search") || strings.HasSuffix(path, "/x_search")
 }
 
 // isResponsesWebSocketRoute 判断当前请求是否命中 OpenAI Responses WebSocket

@@ -9658,7 +9658,8 @@ type openAIResponsesWSUsageLogCase struct {
 	accountModelMapping       map[string]any
 	afterFirstUpstreamRequest func(channelSvc *service.ChannelService) error
 	// group 覆盖 apiKey.Group（分组级模型白名单测试用）；nil 保持原有无分组行为。
-	group *service.Group
+	group          *service.Group
+	modelAllowlist *service.APIKeyModelAllowlist
 	// apiKeyService 非 nil 时模拟 API Key 认证中间件：连接认证快照经它按
 	// apiKeyCredential 取得，并把其分组放入请求 ctx；handler 也使用它。
 	apiKeyService    *service.APIKeyService
@@ -11179,6 +11180,11 @@ func runOpenAIResponsesWebSocketUsageLogCase(t *testing.T, tc openAIResponsesWSU
 	if tc.group != nil {
 		apiKey.Group = tc.group
 	}
+	if tc.modelAllowlist != nil {
+		apiKey.ModelAllowlist = tc.modelAllowlist
+	}
+	displayModelCh := make(chan string, 1)
+	handlerDone := make(chan struct{})
 	router := gin.New()
 	router.Use(func(c *gin.Context) {
 		defer close(handlerDone)
@@ -11238,9 +11244,18 @@ func runOpenAIResponsesWebSocketUsageLogCase(t *testing.T, tc openAIResponsesWSU
 	cancelWrite()
 	require.NoError(t, err)
 
-	for _, followup := range followups {
-		readCtx, cancelRead := context.WithTimeout(context.Background(), 5*time.Second)
-		_, event, readErr := clientConn.Read(readCtx)
+	if tc.closeReason == "" {
+		tc.closeReason = "not available for this group"
+		if tc.modelAllowlist != nil && tc.modelAllowlist.Enabled {
+			tc.closeReason = "not available for this API key"
+		}
+	}
+	if tc.closeStatus == 0 {
+		tc.closeStatus = coderws.StatusPolicyViolation
+	}
+	if tc.firstFrameCloseExpected {
+		readCtx, cancelRead := context.WithTimeout(context.Background(), 3*time.Second)
+		_, _, readErr := clientConn.Read(readCtx)
 		cancelRead()
 		require.Error(t, readErr, "first frame should have been rejected with a close")
 		var closeErr coderws.CloseError

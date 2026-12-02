@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
 )
 
 func newGroupModelAllowlistTestRouter(apiKey *service.APIKey, pathPrefix string) (*gin.Engine, *[]string) {
@@ -77,6 +79,43 @@ func (b *readTrackingBody) Read(p []byte) (int, error) {
 }
 
 func (b *readTrackingBody) Close() error { return nil }
+
+// Cancel precisely at the cached read used to resolve image defaults. Earlier
+// capture reads succeed, so this covers the distinct post-capture error branch.
+type allowlistCachedReadCancellation struct {
+	context.Context
+	request *http.Request
+	checks  int
+}
+
+func (c *allowlistCachedReadCancellation) Err() error {
+	if c.request != nil {
+		if _, ok := c.request.Body.(*httputil.PrereadBody); ok {
+			c.checks++
+			if c.checks >= 2 {
+				return context.Canceled
+			}
+		}
+	}
+	return nil
+}
+
+func TestGroupModelAllowlistPropagatesPostCaptureReadFailure(t *testing.T) {
+	key := allowlistAPIKey(false)
+	key.ModelAllowlist = &service.APIKeyModelAllowlist{Enabled: true, Models: []string{"gpt-5"}}
+	router, calls := newGroupModelAllowlistTestRouter(key, "/v1")
+	ctx := &allowlistCachedReadCancellation{Context: context.Background()}
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-5"}`)).WithContext(ctx)
+	ctx.request = req
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	require.GreaterOrEqual(t, ctx.checks, 2)
+	require.Equal(t, 499, rec.Code)
+	require.Empty(t, *calls)
+	body, ok := req.Body.(*httputil.PrereadBody)
+	require.True(t, ok)
+	require.NotEmpty(t, body.Bytes(), "a failed cached read must not reset the request to an empty body")
+}
 
 func TestGroupModelAllowlistMultiGroupAdvancesAndRetainsOriginalCandidates(t *testing.T) {
 	gin.SetMode(gin.TestMode)

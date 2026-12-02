@@ -55,6 +55,9 @@ func (h *GatewayHandler) WebSearch(c *gin.Context) {
 	}
 	maxResults = normalizeGrokWebSearchMaxResults(maxResults)
 	searchModel := resolveGrokStandaloneSearchModel()
+	if !middleware2.EnforceAPIKeyModelAllowlist(c, searchModel) {
+		return
+	}
 	searchLabel := "web_search"
 	if isXSearch {
 		searchLabel = "x_search"

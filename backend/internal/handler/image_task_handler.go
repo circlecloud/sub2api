@@ -93,6 +93,21 @@ func (h *AsyncImageHandler) Submit(c *gin.Context) {
 		imageTaskJSONError(c, http.StatusBadRequest, "invalid_request_error", "streaming image requests cannot be submitted as asynchronous tasks")
 		return
 	}
+	if apiKey.ModelAllowlist != nil && apiKey.ModelAllowlist.Enabled {
+		model := ""
+		if platform == service.PlatformGrok {
+			model = service.ParseGrokMediaRequest(c.GetHeader("Content-Type"), body).Model
+		} else {
+			model, err = service.ExtractOpenAIImagesRequestModel(c.GetHeader("Content-Type"), body)
+			if err != nil {
+				imageTaskJSONError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+				return
+			}
+		}
+		if !middleware2.EnforceAPIKeyModelAllowlist(c, clientRequestedModel(c, model)) {
+			return
+		}
+	}
 	if err := h.validateRequest(c, platform, body); err != nil {
 		imageTaskJSONError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return

@@ -36,6 +36,8 @@ func newAPIKeyRepoSQLite(t *testing.T) (*apiKeyRepository, *dbent.Client) {
 	// auto-migration add the compatibility column explicitly.
 	_, err = db.Exec(`ALTER TABLE groups ADD COLUMN extra TEXT NOT NULL DEFAULT '{}'`)
 	require.NoError(t, err)
+	_, err = db.Exec(`ALTER TABLE api_keys ADD COLUMN extra TEXT NOT NULL DEFAULT '{}'`)
+	require.NoError(t, err)
 
 	return &apiKeyRepository{client: client, sql: db}, client
 }

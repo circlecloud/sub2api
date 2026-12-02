@@ -130,6 +130,7 @@
 import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { VueDraggable } from 'vue-draggable-plus'
+import type { ModelAllowlist, Group, GroupPlatform } from '@/types'
 import type { getModels } from '@/api/groups'
 import GroupBadge from '@/components/common/GroupBadge.vue'
 import PlatformIcon from '@/components/common/PlatformIcon.vue'
@@ -158,6 +159,13 @@ const props = withDefaults(defineProps<{
   userGroupRates: () => ({}),
   disabled: false
 })
+const emit = defineEmits<{
+  'update:modelValue': [value: number[]]
+  'update:modelAllowlist': [value: ModelAllowlist]
+}>()
+const updateModelAllowlist = (value: ModelAllowlist) => {
+  if (!props.disabled) emit('update:modelAllowlist', value)
+}
 const { t } = useI18n()
 const search = ref('')
 const selectedIds = computed(() => [...new Set(props.modelValue)])
