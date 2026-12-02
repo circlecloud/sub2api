@@ -23,17 +23,17 @@ type UsageMapHook func(usageMap map[string]any)
 
 // StreamingProcessor 流式响应处理器
 type StreamingProcessor struct {
-	blockType         BlockType
-	blockIndex        int
-	messageStartSent  bool
-	messageStopSent   bool
-	usedTool          bool
-	pendingSignature  string
-	trailingSignature string
-	originalModel     string
-	webSearchQueries  []string
-	groundingChunks   []GeminiGroundingChunk
-	usageMapHook      UsageMapHook
+	blockType        BlockType
+	blockIndex       int
+	messageStartSent bool
+	messageStopSent  bool
+	usedTool         bool
+	pendingSignature string
+	signatureMode    SignatureMode
+	originalModel    string
+	webSearchQueries []string
+	groundingChunks  []GeminiGroundingChunk
+	usageMapHook     UsageMapHook
 
 	// 累计 usage
 	inputTokens       int
@@ -46,9 +46,15 @@ type StreamingProcessor struct {
 
 // NewStreamingProcessor 创建流式响应处理器
 func NewStreamingProcessor(originalModel string) *StreamingProcessor {
+	return NewStreamingProcessorWithSignatureMode(originalModel, SignatureModeMessages)
+}
+
+// NewStreamingProcessorWithSignatureMode explicitly selects the client signature mapping.
+func NewStreamingProcessorWithSignatureMode(originalModel string, signatureMode SignatureMode) *StreamingProcessor {
 	return &StreamingProcessor{
 		blockType:     BlockTypeNone,
 		originalModel: originalModel,
+		signatureMode: signatureMode,
 	}
 }
 
@@ -261,19 +267,12 @@ func (p *StreamingProcessor) processPart(part *GeminiPart) []byte {
 
 	// 1. FunctionCall 处理
 	if part.FunctionCall != nil {
-		// 先处理 trailingSignature
-		if p.trailingSignature != "" {
-			_, _ = result.Write(p.endBlock())
-			_, _ = result.Write(p.emitEmptyThinkingWithSignature(p.trailingSignature))
-			p.trailingSignature = ""
-		}
-
 		_, _ = result.Write(p.processFunctionCall(part.FunctionCall, signature))
 		return result.Bytes()
 	}
 
-	// 2. Text 处理
-	if part.Text != "" || part.Thought {
+	// 2. Text 处理。无 thought 的纯签名属于空 text；媒体保留原处理路径。
+	if part.Text != "" || part.Thought || (p.signatureMode != SignatureModeCompatibility && signature != "" && part.InlineData == nil) {
 		if part.Thought {
 			_, _ = result.Write(p.processThinking(part.Text, signature))
 		} else {
@@ -309,13 +308,6 @@ func (p *StreamingProcessor) captureGrounding(grounding *GeminiGroundingMetadata
 func (p *StreamingProcessor) processThinking(text, signature string) []byte {
 	var result bytes.Buffer
 
-	// 处理之前的 trailingSignature
-	if p.trailingSignature != "" {
-		_, _ = result.Write(p.endBlock())
-		_, _ = result.Write(p.emitEmptyThinkingWithSignature(p.trailingSignature))
-		p.trailingSignature = ""
-	}
-
 	// 开始或继续 thinking 块
 	if p.blockType != BlockTypeThinking {
 		_, _ = result.Write(p.startBlock(BlockTypeThinking, map[string]any{
@@ -344,33 +336,33 @@ func (p *StreamingProcessor) processThinking(text, signature string) []byte {
 func (p *StreamingProcessor) processText(text, signature string) []byte {
 	var result bytes.Buffer
 
-	// 空 text 带签名 - 暂存
-	if text == "" {
-		if signature != "" {
-			p.trailingSignature = signature
-		}
-		return nil
-	}
-
-	// 处理之前的 trailingSignature
-	if p.trailingSignature != "" {
-		_, _ = result.Write(p.endBlock())
-		_, _ = result.Write(p.emitEmptyThinkingWithSignature(p.trailingSignature))
-		p.trailingSignature = ""
-	}
-
-	// 非空 text 带签名 - 特殊处理
+	// A signed part owns its text block, even when text is empty. Keep the
+	// boundary so the next Messages request replays the signature on that part.
 	if signature != "" {
-		_, _ = result.Write(p.startBlock(BlockTypeText, map[string]any{
-			"type": "text",
-			"text": "",
-		}))
-		_, _ = result.Write(p.emitDelta("text_delta", map[string]any{
-			"text": text,
-		}))
+		if text == "" && p.signatureMode == SignatureModeCompatibility {
+			return nil
+		}
+		block := map[string]any{"type": "text", "text": ""}
+		if p.signatureMode != SignatureModeCompatibility {
+			block["signature"] = signature
+		}
+		_, _ = result.Write(p.startBlock(BlockTypeText, block))
+		if text != "" {
+			p.hasContent = true
+			_, _ = result.Write(p.emitDelta("text_delta", map[string]any{
+				"text": text,
+			}))
+		}
 		_, _ = result.Write(p.endBlock())
-		_, _ = result.Write(p.emitEmptyThinkingWithSignature(signature))
+		if p.signatureMode == SignatureModeCompatibility {
+			_, _ = result.Write(p.processThinking("", signature))
+			_, _ = result.Write(p.emitDelta("thinking_delta", map[string]any{"thinking": ""}))
+			_, _ = result.Write(p.endBlock())
+		}
 		return result.Bytes()
+	}
+	if text == "" {
+		return nil
 	}
 
 	// 普通 text (无签名)
@@ -494,38 +486,12 @@ func (p *StreamingProcessor) emitDelta(deltaType string, deltaContent map[string
 	return p.formatSSE("content_block_delta", event)
 }
 
-// emitEmptyThinkingWithSignature 发送空 thinking 块承载签名
-func (p *StreamingProcessor) emitEmptyThinkingWithSignature(signature string) []byte {
-	var result bytes.Buffer
-
-	_, _ = result.Write(p.startBlock(BlockTypeThinking, map[string]any{
-		"type":      "thinking",
-		"thinking":  "",
-		"signature": "",
-	}))
-	_, _ = result.Write(p.emitDelta("thinking_delta", map[string]any{
-		"thinking": "",
-	}))
-	_, _ = result.Write(p.emitDelta("signature_delta", map[string]any{
-		"signature": signature,
-	}))
-	_, _ = result.Write(p.endBlock())
-
-	return result.Bytes()
-}
-
 // emitFinish 发送结束事件
 func (p *StreamingProcessor) emitFinish(finishReason string) []byte {
 	var result bytes.Buffer
 
 	// 关闭最后一个块
 	_, _ = result.Write(p.endBlock())
-
-	// 处理 trailingSignature
-	if p.trailingSignature != "" {
-		_, _ = result.Write(p.emitEmptyThinkingWithSignature(p.trailingSignature))
-		p.trailingSignature = ""
-	}
 
 	if len(p.webSearchQueries) > 0 || len(p.groundingChunks) > 0 {
 		groundingText := buildGroundingText(&GeminiGroundingMetadata{

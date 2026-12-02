@@ -336,6 +336,7 @@ func TestResponseModelBillingDeclaration(t *testing.T) {
 		want        string
 	}{
 		{name: "opted_in_and_clean", source: BillingModelSourceResponse, model: " claude-sonnet-4 ", want: "claude-sonnet-4"},
+		{name: "gemini_variant_stays_raw", source: BillingModelSourceResponse, model: " Models/GEMINI-NEBULA-XHIGH ", want: "Models/GEMINI-NEBULA-XHIGH"},
 		{name: "other_source_never_looks_at_response", source: BillingModelSourceChannelMapped, model: "claude-sonnet-4"},
 		{name: "empty_source_never_looks_at_response", source: "", model: "claude-sonnet-4"},
 		{name: "upstream_source_never_looks_at_response", source: BillingModelSourceUpstream, model: "claude-sonnet-4"},
@@ -588,6 +589,59 @@ func TestOpenAIGatewayServiceRecordUsage_ResponseModelSkippedForSearchSurcharged
 }
 
 // --- 渠道配置透传 ---
+
+func TestAntigravityResponseAuditKeepsBillingAndRawFields(t *testing.T) {
+	const requested = "public-alias"
+	const sent = "gemini-3.1-pro-high"
+	tokens := UsageTokens{InputTokens: 20, OutputTokens: 10}
+	for _, gateway := range []string{"gateway", "openai"} {
+		for _, tc := range []struct {
+			name, response string
+			mismatch       *bool
+		}{
+			{"missing", "", nil},
+			{"base", "gemini-3.1-pro", boolPtrForModelAudit(false)},
+			{"raw prefix", "Models/GEMINI-3.1-PRO", boolPtrForModelAudit(false)},
+			{"explicit conflict", "gemini-3.1-pro-low", boolPtrForModelAudit(true)},
+		} {
+			t.Run(gateway+"/"+tc.name, func(t *testing.T) {
+				usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+				userRepo := &openAIRecordUsageUserRepoStub{}
+				account := &Account{ID: 30, Platform: PlatformAntigravity}
+				fields := ChannelUsageFields{OriginalModel: requested, ChannelMappedModel: sent, BillingModelSource: BillingModelSourceChannelMapped}
+				var billing *BillingService
+				if gateway == "gateway" {
+					svc := newGatewayRecordUsageServiceForTest(usageRepo, userRepo, &openAIRecordUsageSubRepoStub{})
+					billing = svc.billingService
+					require.NoError(t, svc.RecordUsage(context.Background(), &RecordUsageInput{
+						Result: &ForwardResult{RequestID: t.Name(), Model: sent, UpstreamModel: sent, UpstreamResponseModel: tc.response, Usage: ClaudeUsage{InputTokens: tokens.InputTokens, OutputTokens: tokens.OutputTokens}},
+						APIKey: &APIKey{ID: 10}, User: &User{ID: 20}, Account: account, ChannelUsageFields: fields,
+					}))
+				} else {
+					svc := newOpenAIRecordUsageServiceForTest(usageRepo, userRepo, &openAIRecordUsageSubRepoStub{}, nil)
+					billing = svc.billingService
+					require.NoError(t, svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+						Result: &OpenAIForwardResult{RequestID: t.Name(), Model: sent, UpstreamModel: sent, UpstreamResponseModel: tc.response, Usage: OpenAIUsage{InputTokens: tokens.InputTokens, OutputTokens: tokens.OutputTokens}},
+						APIKey: &APIKey{ID: 10}, User: &User{ID: 20}, Account: account, ChannelUsageFields: fields,
+					}))
+				}
+				expected, err := billing.CalculateCost(sent, tokens, 1.1)
+				require.NoError(t, err)
+				require.Greater(t, expected.ActualCost, 0.0)
+				log := usageRepo.lastLog
+				require.NotNil(t, log)
+				require.Equal(t, requested, log.RequestedModel)
+				require.Equal(t, optionalTrimmedStringPtr(sent), log.UpstreamModel)
+				require.Equal(t, optionalTrimmedStringPtr(tc.response), log.UpstreamResponseModel)
+				require.Equal(t, tc.mismatch, log.UpstreamModelMismatch)
+				require.Nil(t, log.ReasoningEffort)
+				require.Nil(t, log.RequestedReasoningEffort)
+				require.InDelta(t, expected.ActualCost, log.ActualCost, 1e-12)
+				require.InDelta(t, expected.ActualCost, userRepo.lastAmount, 1e-12)
+			})
+		}
+	}
+}
 
 func TestGrokResponseAuditDefaultSourceKeepsCost(t *testing.T) {
 	tokens := UsageTokens{InputTokens: 20, OutputTokens: 10}

@@ -133,7 +133,7 @@ func newAntigravityCompatStreamSession(
 	writer *antigravityClientWriter,
 ) *antigravityCompatStreamSession {
 	return &antigravityCompatStreamSession{
-		processor:                   antigravity.NewStreamingProcessor(model),
+		processor:                   antigravity.NewStreamingProcessorWithSignatureMode(model, antigravity.SignatureModeCompatibility),
 		adapter:                     adapter,
 		writer:                      writer,
 		usage:                       &ClaudeUsage{},
@@ -274,6 +274,7 @@ func mergeAntigravityCompatUsage(dst *ClaudeUsage, src *antigravity.ClaudeUsage)
 	}
 	dst.InputTokens = src.InputTokens
 	dst.OutputTokens = src.OutputTokens
+	dst.ThinkingTokens = src.ThinkingTokens
 	dst.CacheCreationInputTokens = src.CacheCreationInputTokens
 	dst.CacheReadInputTokens = src.CacheReadInputTokens
 	dst.ImageOutputTokens = src.ImageOutputTokens

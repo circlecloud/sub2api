@@ -112,7 +112,7 @@ func TestUpstreamModelMismatchTreatsGrokBuildRuntimeIDsAsAliases(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			mismatch := upstreamModelMismatch(tt.sentModel, tt.responseModel)
+			mismatch := upstreamModelMismatch(PlatformOpenAI, tt.sentModel, tt.responseModel)
 
 			require.NotNil(t, mismatch)
 			require.False(t, *mismatch)
@@ -155,10 +155,58 @@ func TestUpstreamModelMismatchDoesNotCollapseDifferentModels(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			mismatch := upstreamModelMismatch(tt.sentModel, tt.responseModel)
+			mismatch := upstreamModelMismatch(PlatformOpenAI, tt.sentModel, tt.responseModel)
 
 			require.NotNil(t, mismatch)
 			require.True(t, *mismatch)
+		})
+	}
+}
+
+func TestUpstreamModelMismatchAntigravityThinkingVariants(t *testing.T) {
+	const base = "gemini-4-hydrogen"
+	for _, suffix := range []string{"minimal", "low", "medium", "high", "xhigh", "max", "tiered"} {
+		for _, pair := range [][2]string{{base + "-" + suffix, base}, {base, base + "-" + suffix}, {base + "-" + suffix, base + "-" + suffix}} {
+			t.Run(pair[0]+"/"+pair[1], func(t *testing.T) {
+				mismatch := upstreamModelMismatch(PlatformAntigravity, pair[0], pair[1])
+				require.NotNil(t, mismatch)
+				require.False(t, *mismatch)
+			})
+		}
+	}
+
+	for _, tc := range []struct {
+		name, platform, sent, response string
+		want                           *bool
+	}{
+		{"new codename", PlatformAntigravity, "gemini-nebula-next-xhigh", "gemini-nebula-next", boolPtrForModelAudit(false)},
+		{"other version", PlatformAntigravity, "gemini-9.2-flash-minimal", "gemini-9.2-flash", boolPtrForModelAudit(false)},
+		{"case prefix whitespace", PlatformAntigravity, " Models/GEMINI-4-HYDROGEN-XHIGH ", " gemini-4-hydrogen ", boolPtrForModelAudit(false)},
+		{"bare prefix", PlatformAntigravity, "models/gemini-nebula", "GEMINI-NEBULA", boolPtrForModelAudit(false)},
+		{"channel prefixes", PlatformAntigravity, "kiro/" + base + "-high", "dms/" + base, boolPtrForModelAudit(false)},
+		{"prefixed different levels", PlatformAntigravity, "kiro/" + base + "-high", "dms/" + base + "-low", boolPtrForModelAudit(true)},
+		{"different levels", PlatformAntigravity, base + "-high", base + "-low", boolPtrForModelAudit(true)},
+		{"mode versus level", PlatformAntigravity, base + "-tiered", base + "-high", boolPtrForModelAudit(true)},
+		{"max versus xhigh", PlatformAntigravity, base + "-max", base + "-xhigh", boolPtrForModelAudit(true)},
+		{"different versions", PlatformAntigravity, "gemini-3.1-pro-high", "gemini-3.2-pro", boolPtrForModelAudit(true)},
+		{"different families", PlatformAntigravity, "gemini-3-flash-high", "gemini-3-pro", boolPtrForModelAudit(true)},
+		{"different providers", PlatformAntigravity, base + "-high", "claude-nebula", boolPtrForModelAudit(true)},
+		{"unknown suffix", PlatformAntigravity, base + "-ultra", base, boolPtrForModelAudit(true)},
+		{"thinking suffix", PlatformAntigravity, base + "-thinking", base, boolPtrForModelAudit(true)},
+		{"auto suffix", PlatformAntigravity, base + "-auto", base, boolPtrForModelAudit(true)},
+		{"latest suffix", PlatformAntigravity, base + "-latest", base, boolPtrForModelAudit(true)},
+		{"date suffix", PlatformAntigravity, base + "-20261001", base, boolPtrForModelAudit(true)},
+		{"custom name", PlatformAntigravity, "custom-nebula-high", "custom-nebula", boolPtrForModelAudit(true)},
+		{"openai isolated", PlatformOpenAI, base + "-high", base, boolPtrForModelAudit(true)},
+		{"gemini isolated", PlatformGemini, base + "-high", base, boolPtrForModelAudit(true)},
+		{"missing platform", "", base + "-high", base, boolPtrForModelAudit(true)},
+		{"exact outside antigravity", PlatformOpenAI, " Models/GEMINI-4-HYDROGEN-HIGH ", "models/gemini-4-hydrogen-high", boolPtrForModelAudit(false)},
+		{"grok alias retained", PlatformAntigravity, "grok-4.7", "grok-4.7-build", boolPtrForModelAudit(false)},
+		{"missing sent", PlatformAntigravity, " ", base, boolPtrForModelAudit(true)},
+		{"missing response", PlatformAntigravity, base + "-high", " ", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, upstreamModelMismatch(tc.platform, tc.sent, tc.response))
 		})
 	}
 }

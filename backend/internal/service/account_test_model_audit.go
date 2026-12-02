@@ -41,6 +41,7 @@ type accountTestModelAuditKey struct{}
 type accountTestModelAudit struct {
 	mu        sync.Mutex
 	requested string
+	platform  string
 	sent      string
 	observer  upstreamResponseModelObserver
 }

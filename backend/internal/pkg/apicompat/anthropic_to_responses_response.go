@@ -46,10 +46,25 @@ func anthropicCacheCreationInputTokens(usage AnthropicUsage) int {
 	return max(usage.CacheCreationInputTokens, 0)
 }
 
+// AnthropicToResponsesResponseOptions controls non-streaming output assembly.
+// Its zero value preserves the default Anthropic conversion behavior.
+type AnthropicToResponsesResponseOptions struct {
+	// PreserveContentOrder groups consecutive text blocks into message items and
+	// flushes them before thinking or tool blocks. Signature handling is unchanged.
+	PreserveContentOrder bool
+}
+
 // AnthropicToResponsesResponse converts an Anthropic Messages response into a
 // Responses API response. This is the reverse of ResponsesToAnthropic and
 // enables Anthropic upstream responses to be returned in OpenAI Responses format.
 func AnthropicToResponsesResponse(resp *AnthropicResponse) *ResponsesResponse {
+	return AnthropicToResponsesResponseWithOptions(resp, AnthropicToResponsesResponseOptions{})
+}
+
+// AnthropicToResponsesResponseWithOptions converts an Anthropic Messages response
+// with explicit output assembly options. PreserveContentOrder is used by the
+// Antigravity Responses bridge to retain the original text/thinking/tool order.
+func AnthropicToResponsesResponseWithOptions(resp *AnthropicResponse, options AnthropicToResponsesResponseOptions) *ResponsesResponse {
 	id := resp.ID
 	if id == "" {
 		id = generateResponsesID()
@@ -66,10 +81,26 @@ func AnthropicToResponsesResponse(resp *AnthropicResponse) *ResponsesResponse {
 
 	var outputs []ResponsesOutput
 	var msgParts []ResponsesContentPart
+	flushMessage := func() {
+		if len(msgParts) == 0 {
+			return
+		}
+		outputs = append(outputs, ResponsesOutput{
+			Type:    "message",
+			ID:      generateItemID(),
+			Role:    "assistant",
+			Content: msgParts,
+			Status:  "completed",
+		})
+		msgParts = nil
+	}
 
 	for _, block := range resp.Content {
 		switch block.Type {
 		case "thinking", "redacted_thinking":
+			if options.PreserveContentOrder {
+				flushMessage()
+			}
 			if block.Type == "redacted_thinking" && !claude.IsOpus55(resp.Model) && !claude.IsSonnet55(resp.Model) && !claude.IsHaiku55(resp.Model) && !claude.IsFable52(resp.Model) && !claude.IsMythos52(resp.Model) {
 				continue
 			}
@@ -92,7 +123,7 @@ func AnthropicToResponsesResponse(resp *AnthropicResponse) *ResponsesResponse {
 				})
 			}
 		case "text":
-			if (claude.IsOpus55(resp.Model) || claude.IsSonnet55(resp.Model) || claude.IsHaiku55(resp.Model) || claude.IsFable52(resp.Model) || claude.IsMythos52(resp.Model)) && block.Text != "" {
+			if !options.PreserveContentOrder && (claude.IsOpus55(resp.Model) || claude.IsSonnet55(resp.Model) || claude.IsHaiku55(resp.Model) || claude.IsFable52(resp.Model) || claude.IsMythos52(resp.Model)) && block.Text != "" {
 				outputs = append(outputs, ResponsesOutput{Type: "message", ID: generateItemID(), Role: "assistant", Status: "completed", Content: []ResponsesContentPart{{Type: "output_text", Text: block.Text}}})
 				continue
 			}
@@ -103,6 +134,9 @@ func AnthropicToResponsesResponse(resp *AnthropicResponse) *ResponsesResponse {
 				})
 			}
 		case "tool_use":
+			if options.PreserveContentOrder {
+				flushMessage()
+			}
 			args := "{}"
 			if len(block.Input) > 0 {
 				args = string(block.Input)
@@ -118,16 +152,7 @@ func AnthropicToResponsesResponse(resp *AnthropicResponse) *ResponsesResponse {
 		}
 	}
 
-	// Assemble message output item from text parts
-	if len(msgParts) > 0 {
-		outputs = append(outputs, ResponsesOutput{
-			Type:    "message",
-			ID:      generateItemID(),
-			Role:    "assistant",
-			Content: msgParts,
-			Status:  "completed",
-		})
-	}
+	flushMessage()
 
 	if len(outputs) == 0 {
 		outputs = append(outputs, ResponsesOutput{
@@ -557,16 +582,7 @@ func anthToResHandleContentBlockDelta(evt *AnthropicStreamEvent, state *Anthropi
 func anthToResHandleContentBlockStop(evt *AnthropicStreamEvent, state *AnthropicEventToResponsesState) []ResponsesStreamEvent {
 	switch state.CurrentItemType {
 	case "reasoning":
-		// Emit reasoning summary done + output item done
-		events := []ResponsesStreamEvent{
-			makeResponsesEvent(state, "response.reasoning_summary_text.done", &ResponsesStreamEvent{
-				OutputIndex:  state.OutputIndex,
-				SummaryIndex: 0,
-				ItemID:       state.CurrentItemID,
-			}),
-		}
-		events = append(events, closeCurrentResponsesItem(state)...)
-		return events
+		return closeCurrentResponsesItem(state)
 
 	case "function_call":
 		var events []ResponsesStreamEvent
@@ -701,6 +717,8 @@ func closeCurrentResponsesItem(state *AnthropicEventToResponsesState) []Response
 		return nil
 	}
 
+	var events []ResponsesStreamEvent
+
 	// Assemble the full item: both output_item.done and response.completed must
 	// carry its content. Emitting only {type,id,status} makes SDK-side
 	// accumulation produce an empty output.
@@ -722,6 +740,14 @@ func closeCurrentResponsesItem(state *AnthropicEventToResponsesState) []Response
 		}
 		item.Arguments = args
 	case "reasoning":
+		// All reasoning closures, including EOF and message_stop, finish the
+		// summary before publishing the item and resetting its accumulated text.
+		events = append(events, makeResponsesEvent(state, "response.reasoning_summary_text.done", &ResponsesStreamEvent{
+			OutputIndex:  state.OutputIndex,
+			SummaryIndex: 0,
+			ItemID:       state.CurrentItemID,
+			Text:         state.CurrentSummary,
+		}))
 		if state.PreserveThinkingSignatures && (state.CurrentThinking.Signature != "" || state.CurrentThinking.Data != "") {
 			state.CurrentThinking.Thinking = state.CurrentSummary
 			item.EncryptedContent = encodeAnthropicThinking(state.CurrentThinking)
@@ -750,10 +776,10 @@ func closeCurrentResponsesItem(state *AnthropicEventToResponsesState) []Response
 	state.OutputIndex++
 	state.ContentIndex = 0
 
-	return []ResponsesStreamEvent{makeResponsesEvent(state, "response.output_item.done", &ResponsesStreamEvent{
+	return append(events, makeResponsesEvent(state, "response.output_item.done", &ResponsesStreamEvent{
 		OutputIndex: state.OutputIndex - 1, // Use the index before increment
 		Item:        &item,
-	})}
+	}))
 }
 
 func makeResponsesCreatedEvent(state *AnthropicEventToResponsesState) ResponsesStreamEvent {

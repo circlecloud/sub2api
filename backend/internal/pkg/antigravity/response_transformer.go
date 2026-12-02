@@ -13,8 +13,30 @@ import (
 
 var ErrMalformedFunctionCall = errors.New("upstream returned MALFORMED_FUNCTION_CALL")
 
-// TransformGeminiToClaude 将 Gemini 响应转换为 Claude 格式（非流式）
+func nonNegativeTokenCount(v int) int {
+	if v < 0 {
+		return 0
+	}
+	return v
+}
+
+// SignatureMode selects the signature mapping for the client protocol.
+type SignatureMode uint8
+
+const (
+	// SignatureModeMessages retains each signature on its upstream text/thinking kind.
+	SignatureModeMessages SignatureMode = iota
+	// SignatureModeCompatibility retains the established Responses/Chat mapping.
+	SignatureModeCompatibility
+)
+
+// TransformGeminiToClaude 将 Gemini 响应转换为 Messages 格式（非流式）。
 func TransformGeminiToClaude(geminiResp []byte, originalModel string) ([]byte, *ClaudeUsage, error) {
+	return TransformGeminiToClaudeWithSignatureMode(geminiResp, originalModel, SignatureModeMessages)
+}
+
+// TransformGeminiToClaudeWithSignatureMode explicitly selects the client signature mapping.
+func TransformGeminiToClaudeWithSignatureMode(geminiResp []byte, originalModel string, signatureMode SignatureMode) ([]byte, *ClaudeUsage, error) {
 	// 解包 v1internal 响应
 	var v1Resp V1InternalResponse
 	if err := json.Unmarshal(geminiResp, &v1Resp); err != nil {
@@ -43,6 +65,7 @@ func TransformGeminiToClaude(geminiResp []byte, originalModel string) ([]byte, *
 
 	// 使用处理器转换
 	processor := NewNonStreamingProcessor()
+	processor.signatureMode = signatureMode
 	claudeResp := processor.Process(&v1Resp.Response, v1Resp.ResponseID, originalModel)
 
 	// 序列化
@@ -60,7 +83,7 @@ type NonStreamingProcessor struct {
 	textBuilder       string
 	thinkingBuilder   string
 	thinkingSignature string
-	trailingSignature string
+	signatureMode     SignatureMode
 	hasToolCall       bool
 }
 
@@ -94,15 +117,6 @@ func (p *NonStreamingProcessor) Process(geminiResp *GeminiResponse, responseID, 
 	p.flushThinking()
 	p.flushText()
 
-	// 处理 trailingSignature
-	if p.trailingSignature != "" {
-		p.contentBlocks = append(p.contentBlocks, ClaudeContentItem{
-			Type:      "thinking",
-			Thinking:  "",
-			Signature: p.trailingSignature,
-		})
-	}
-
 	// 构建响应
 	return p.buildResponse(geminiResp, responseID, originalModel)
 }
@@ -115,16 +129,6 @@ func (p *NonStreamingProcessor) processPart(part *GeminiPart) {
 	if part.FunctionCall != nil {
 		p.flushThinking()
 		p.flushText()
-
-		// 处理 trailingSignature
-		if p.trailingSignature != "" {
-			p.contentBlocks = append(p.contentBlocks, ClaudeContentItem{
-				Type:      "thinking",
-				Thinking:  "",
-				Signature: p.trailingSignature,
-			})
-			p.trailingSignature = ""
-		}
 
 		p.hasToolCall = true
 
@@ -149,63 +153,32 @@ func (p *NonStreamingProcessor) processPart(part *GeminiPart) {
 		return
 	}
 
-	// 2. Text 处理
-	if part.Text != "" || part.Thought {
+	// 2. Text 处理。无 thought 的纯签名属于空 text；媒体保留原处理路径。
+	if part.Text != "" || part.Thought || (p.signatureMode != SignatureModeCompatibility && signature != "" && part.InlineData == nil) {
 		if part.Thought {
-			// Thinking part
 			p.flushText()
-
-			// 处理 trailingSignature
-			if p.trailingSignature != "" {
-				p.flushThinking()
-				p.contentBlocks = append(p.contentBlocks, ClaudeContentItem{
-					Type:      "thinking",
-					Thinking:  "",
-					Signature: p.trailingSignature,
-				})
-				p.trailingSignature = ""
-			}
-
 			p.thinkingBuilder += part.Text
 			if signature != "" {
 				p.thinkingSignature = signature
 			}
 		} else {
-			// 普通 Text
-			if part.Text == "" {
-				// 空 text 带签名 - 暂存
-				if signature != "" {
-					p.trailingSignature = signature
-				}
-				return
-			}
-
 			p.flushThinking()
-
-			// 处理之前的 trailingSignature
-			if p.trailingSignature != "" {
-				p.flushText()
-				p.contentBlocks = append(p.contentBlocks, ClaudeContentItem{
-					Type:      "thinking",
-					Thinking:  "",
-					Signature: p.trailingSignature,
-				})
-				p.trailingSignature = ""
-			}
-
-			// 非空 text 带签名 - 特殊处理：先输出 text，再输出空 thinking 块
 			if signature != "" {
-				p.contentBlocks = append(p.contentBlocks, ClaudeContentItem{
-					Type: "text",
-					Text: part.Text,
-				})
-				p.contentBlocks = append(p.contentBlocks, ClaudeContentItem{
-					Type:      "thinking",
-					Thinking:  "",
-					Signature: signature,
-				})
+				p.flushText()
+				if p.signatureMode == SignatureModeCompatibility {
+					p.contentBlocks = append(p.contentBlocks,
+						ClaudeContentItem{Type: "text", Text: part.Text},
+						ClaudeContentItem{Type: "thinking", Signature: signature},
+					)
+				} else {
+					// Messages replay signed parts verbatim on their original kind.
+					p.contentBlocks = append(p.contentBlocks, ClaudeContentItem{
+						Type:      "text",
+						Text:      part.Text,
+						Signature: signature,
+					})
+				}
 			} else {
-				// 普通 text (无签名) - 累积到 builder
 				p.textBuilder += part.Text
 			}
 		}

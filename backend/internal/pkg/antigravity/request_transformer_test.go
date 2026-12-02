@@ -99,6 +99,34 @@ func TestBuildParts_ThinkingBlockWithoutSignature(t *testing.T) {
 	}
 }
 
+func TestBuildParts_SignedTextPreservesContentAndPartBoundaries(t *testing.T) {
+	content := json.RawMessage(`[
+		{"type":"text","text":"before"},
+		{"type":"text","text":"","signature":"synthetic-empty"},
+		{"type":"text","signature":"synthetic-absent-text"},
+		{"type":"text","text":"  ","signature":"synthetic-whitespace"},
+		{"type":"text","text":"(no content)","signature":"synthetic-literal"},
+		{"type":"thinking","thinking":"plan","signature":"synthetic-thought"},
+		{"type":"text","text":"answer","signature":"synthetic-answer"},
+		{"type":"text","text":"after"}
+	]`)
+	for _, allowDummy := range []bool{false, true} {
+		parts, stripped, err := buildParts(content, make(map[string]string), allowDummy, false)
+		require.NoError(t, err)
+		require.False(t, stripped)
+		require.Equal(t, []GeminiPart{
+			{Text: "before"},
+			{ThoughtSignature: "synthetic-empty"},
+			{ThoughtSignature: "synthetic-absent-text"},
+			{Text: "  ", ThoughtSignature: "synthetic-whitespace"},
+			{Text: "(no content)", ThoughtSignature: "synthetic-literal"},
+			{Text: "plan", Thought: true, ThoughtSignature: "synthetic-thought"},
+			{Text: "answer", ThoughtSignature: "synthetic-answer"},
+			{Text: "after"},
+		}, parts)
+	}
+}
+
 func TestBuildParts_ToolUseSignatureHandling(t *testing.T) {
 	content := `[
 		{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}, "signature": "sig_tool_abc"}

@@ -21,7 +21,36 @@ import (
 // 选中的后缀在映射表里不存在时按 high → medium → low → tiered 的顺序降级到存在的变体。
 // 显式映射（裸名本身在 model_mapping 里）始终优先，行为与现在完全一致。
 
-var geminiThinkingVariantSuffixes = []string{"-low", "-medium", "-high", "-tiered"}
+type geminiThinkingVariant struct {
+	base  string
+	level string
+	mode  string
+}
+
+// parseGeminiThinkingVariant only normalizes comparison copies. Unknown suffixes
+// remain part of the base; tiered is a mode, not a verified thinking level.
+func parseGeminiThinkingVariant(model string) geminiThinkingVariant {
+	name := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(model)), "models/")
+	variant := geminiThinkingVariant{base: name}
+	if !strings.HasPrefix(name, "gemini-") {
+		return variant
+	}
+	separator := strings.LastIndexByte(name, '-')
+	if separator <= len("gemini-") {
+		return variant
+	}
+	suffix := name[separator+1:]
+	switch suffix {
+	case "minimal", "low", "medium", "high", "xhigh", "max":
+		variant.level = suffix
+	case "tiered":
+		variant.mode = suffix
+	default:
+		return variant
+	}
+	variant.base = name[:separator]
+	return variant
+}
 
 const (
 	geminiThinkingBudgetLowMax    = 1024
@@ -39,12 +68,8 @@ type geminiThinkingConfigProbe struct {
 
 // hasGeminiThinkingVariantSuffix 判断模型名是否已经带了思考深度后缀。
 func hasGeminiThinkingVariantSuffix(model string) bool {
-	for _, suffix := range geminiThinkingVariantSuffixes {
-		if strings.HasSuffix(model, suffix) {
-			return true
-		}
-	}
-	return false
+	variant := parseGeminiThinkingVariant(model)
+	return variant.level != "" || variant.mode != ""
 }
 
 // geminiThinkingLevelFromBody 从 Gemini 原生请求体推导期望的思考档位（low/medium/high）。

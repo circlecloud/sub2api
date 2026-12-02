@@ -499,12 +499,21 @@ func (s *AntigravityGatewayService) TestConnectionWithPrompt(ctx context.Context
 		return nil, err
 	}
 
-	if result == nil || result.resp == nil {
+	if result == nil || result.resp == nil || result.resp.Body == nil {
 		return nil, errors.New("upstream returned empty response")
 	}
 	defer func() { _ = result.resp.Body.Close() }()
 
-	respBody, err := io.ReadAll(io.LimitReader(result.resp.Body, s.upstreamErrorBodyReadLimit()))
+	var respBody []byte
+	if result.resp.StatusCode >= 400 {
+		respBody, err = io.ReadAll(io.LimitReader(result.resp.Body, s.upstreamErrorBodyReadLimit()))
+	} else {
+		limit := resolveUpstreamResponseReadLimit(nil)
+		if s.settingService != nil {
+			limit = resolveUpstreamResponseReadLimit(s.settingService.cfg)
+		}
+		respBody, err = readUpstreamResponseBodyLimited(result.resp.Body, limit)
+	}
 	if err != nil {
 		if ctx.Value(antigravityTestAttachmentsKey{}) == true && !errors.Is(err, ErrUpstreamResponseBodyTooLarge) {
 			return nil, fmt.Errorf("读取响应失败: %s", antigravityTestAttachmentErrorSummary)
@@ -694,53 +703,63 @@ func antigravityTestPrompt(prompt string) string {
 func extractContentFromSSEResponse(respBody []byte) (string, []TestConnectionImage) {
 	var texts []string
 	var images []TestConnectionImage
+	var finishReason, blockReason string
 	lines := bytes.Split(respBody, []byte("\n"))
 
 	for _, line := range lines {
 		line = bytes.TrimSpace(line)
-		if len(line) == 0 {
+		if len(line) == 0 || line[0] == ':' || bytes.HasPrefix(line, []byte("id:")) || bytes.HasPrefix(line, []byte("retry:")) {
 			continue
 		}
-
-		// 跳过 SSE 前缀
+		if bytes.HasPrefix(line, []byte("event:")) {
+			if bytes.Equal(bytes.TrimSpace(bytes.TrimPrefix(line, []byte("event:"))), []byte("error")) {
+				return "", nil, &antigravityTestResponseError{code: "upstream_error", message: "上游响应包含错误事件"}
+			}
+			continue
+		}
 		if bytes.HasPrefix(line, []byte("data:")) {
-			line = bytes.TrimPrefix(line, []byte("data:"))
-			line = bytes.TrimSpace(line)
+			line = bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:")))
 		}
-
-		// 跳过非 JSON 行
-		if len(line) == 0 || line[0] != '{' {
+		if len(line) == 0 || bytes.Equal(line, []byte("[DONE]")) {
 			continue
 		}
 
-		// 解析 JSON
 		var data map[string]any
-		if err := json.Unmarshal(line, &data); err != nil {
-			continue
+		if err := json.Unmarshal(line, &data); err != nil || data == nil {
+			// 不回显 JSON 或解析错误，避免暴露生成内容、附件或上游错误原文。
+			return "", nil, &antigravityTestResponseError{code: "invalid_response", message: "上游响应包含无效或截断的 JSON"}
+		}
+		if data["error"] != nil {
+			return "", nil, &antigravityTestResponseError{code: "upstream_error", message: "上游响应包含错误事件"}
 		}
 
-		// 尝试从 response.candidates[0].content.parts[] 提取
 		response, ok := data["response"].(map[string]any)
 		if !ok {
-			// 尝试直接从 candidates 提取（某些响应格式）
 			response = data
+		}
+		if response["error"] != nil {
+		}
+		if feedback, ok := response["promptFeedback"].(map[string]any); ok {
+			if reason, ok := feedback["blockReason"].(string); ok && reason != "" {
+				blockReason = reason
+			}
 		}
 
 		candidates, ok := response["candidates"].([]any)
 		if !ok || len(candidates) == 0 {
 			continue
 		}
-
 		candidate, ok := candidates[0].(map[string]any)
 		if !ok {
 			continue
 		}
-
+		if reason, ok := candidate["finishReason"].(string); ok && reason != "" {
+			finishReason = reason
+		}
 		content, ok := candidate["content"].(map[string]any)
 		if !ok {
 			continue
 		}
-
 		parts, ok := content["parts"].([]any)
 		if !ok {
 			continue
@@ -748,6 +767,9 @@ func extractContentFromSSEResponse(respBody []byte) (string, []TestConnectionIma
 
 		for _, part := range parts {
 			if partMap, ok := part.(map[string]any); ok {
+				if thought, _ := partMap["thought"].(bool); thought {
+					continue
+				}
 				if text, ok := partMap["text"].(string); ok && text != "" {
 					texts = append(texts, text)
 				}

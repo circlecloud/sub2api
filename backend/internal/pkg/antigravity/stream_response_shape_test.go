@@ -46,7 +46,7 @@ func TestStreamingProcessorResponseShapesPreserveContent(t *testing.T) {
 						t.Errorf("missing %q in events: %s", marker, events)
 					}
 				}
-				if usage.InputTokens != 70 || usage.CacheReadInputTokens != 30 || usage.OutputTokens != 25 {
+				if usage.InputTokens != 70 || usage.CacheReadInputTokens != 30 || usage.OutputTokens != 25 || usage.ThinkingTokens != 5 {
 					t.Errorf("usage lost: %+v", usage)
 				}
 			})

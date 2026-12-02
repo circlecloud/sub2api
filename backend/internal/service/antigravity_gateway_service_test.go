@@ -236,6 +236,88 @@ func TestAntigravityTestConnectionWithPrompt_ForwardsTextAndAttachments(t *testi
 	}
 }
 
+func TestAntigravityTestConnectionWithPrompt_ValidatesSuccessfulResponses(t *testing.T) {
+	// A real JPEG keeps the image event larger than the diagnostic error-body limit.
+	picture := image.NewRGBA(image.Rect(0, 0, 1024, 1024))
+	state := uint32(1)
+	for i := range picture.Pix {
+		state ^= state << 13
+		state ^= state >> 17
+		state ^= state << 5
+		picture.Pix[i] = byte(state)
+		if i%4 == 3 {
+			picture.Pix[i] = 255
+		}
+	}
+	var jpegImage bytes.Buffer
+	require.NoError(t, jpeg.Encode(&jpegImage, picture, &jpeg.Options{Quality: 90}))
+	imageData := base64.StdEncoding.EncodeToString(jpegImage.Bytes())
+	imageResponse := fmt.Sprintf(`data: {"response":{"candidates":[{"content":{"parts":[{"inlineData":{"mimeType":"image/jpeg","data":%q}}]}}]}}`, imageData) + "\n" +
+		`data: {"response":{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"candidatesTokenCount":1}}}` + "\n"
+	require.Greater(t, int64(len(imageResponse)), gatewayUpstreamErrorBodyReadLimit)
+	const textResponse = `data: {"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}}` + "\n"
+
+	for _, tc := range []struct {
+		name         string
+		body         io.ReadCloser
+		limit        int64
+		opts         AccountTestOptions
+		wantError    string
+		wantTooLarge bool
+		wantImage    bool
+	}{
+		{name: "LargeImageDefaultLimit", body: io.NopCloser(strings.NewReader(imageResponse)), wantImage: true},
+		{name: "ConfiguredExactLimit", body: io.NopCloser(strings.NewReader(textResponse)), limit: int64(len(textResponse))},
+		{name: "ConfiguredLimitExceeded", body: io.NopCloser(strings.NewReader(textResponse)), limit: int64(len(textResponse) - 1), wantError: "upstream response body too large", wantTooLarge: true},
+		{name: "EmptyBody", body: io.NopCloser(strings.NewReader("")), wantError: "上游返回空响应"},
+		{name: "TruncatedJSONAfterText", body: io.NopCloser(strings.NewReader(textResponse + `data: {"response":{"text":"private generated output`)), wantError: "无效或截断的 JSON"},
+		{
+			name: "AttachmentReadFailure", body: errReadCloser{err: errors.New("private response read error")}, wantError: antigravityTestAttachmentErrorSummary,
+			opts: AccountTestOptions{TextFiles: []AccountTestTextFile{{Filename: "说明.txt", FileData: "data:text/plain;base64," + base64.StdEncoding.EncodeToString([]byte("private attachment"))}}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := &queuedHTTPUpstreamStub{responses: []*http.Response{{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       tc.body,
+			}}}
+			svc := &AntigravityGatewayService{tokenProvider: &AntigravityTokenProvider{}, httpUpstream: upstream}
+			if tc.limit > 0 {
+				svc.settingService = NewSettingService(&antigravitySettingRepoStub{}, &config.Config{Gateway: config.GatewayConfig{UpstreamResponseReadMaxBytes: tc.limit}})
+			}
+			account := &Account{
+				ID: 101, Platform: PlatformAntigravity, Type: AccountTypeOAuth, Concurrency: 1,
+				Credentials: map[string]any{"access_token": "test-token", "project_id": "test-project"},
+			}
+			model := "gemini-2.5-flash"
+			if tc.wantImage {
+				model = "gemini-3.1-flash-image"
+			}
+			result, err := svc.TestConnectionWithPrompt(context.Background(), account, model, "hi", tc.opts)
+			require.Equal(t, 1, upstream.callCount)
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				require.Nil(t, result)
+				require.NotContains(t, err.Error(), "private")
+				if tc.wantTooLarge {
+					require.ErrorIs(t, err, ErrUpstreamResponseBodyTooLarge)
+				}
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, model, result.MappedModel)
+			if tc.wantImage {
+				require.Empty(t, result.Text)
+				require.Equal(t, []TestConnectionImage{{ImageURL: "data:image/jpeg;base64," + imageData, MimeType: "image/jpeg"}}, result.Images)
+			} else {
+				require.Equal(t, "ok", result.Text)
+				require.Empty(t, result.Images)
+			}
+		})
+	}
+}
+
 func TestAntigravityTestConnectionWithPrompt_AttachmentErrorsUseSafeSummaries(t *testing.T) {
 	// Isolate the process-wide LegacyPrintf/stdlog sink from other tests.
 	const isolated = "SUB2API_ANTIGRAVITY_ATTACHMENT_LOG_TEST"
@@ -1415,7 +1497,7 @@ func TestAntigravityGatewayService_ForwardGemini_FallbackReportsActualUpstreamMo
 	require.Equal(t, fallbackModel, result.UpstreamModel)
 	require.Equal(t, fallbackModel, result.UpstreamResponseModel)
 	require.False(t, result.UpstreamResponseModelConflict)
-	mismatch := upstreamModelMismatch(result.UpstreamModel, result.UpstreamResponseModel)
+	mismatch := upstreamModelMismatch(PlatformAntigravity, result.UpstreamModel, result.UpstreamResponseModel)
 	require.NotNil(t, mismatch)
 	require.False(t, *mismatch)
 	require.Len(t, upstream.requestBodies, 2)

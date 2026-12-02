@@ -51,6 +51,33 @@ func TestAccountTestModelAudit(t *testing.T) {
 		})
 	}
 }
+func TestAccountTestModelAuditProviderScope(t *testing.T) {
+	for _, platform := range []string{PlatformAntigravity, PlatformGemini, PlatformOpenAI, ""} {
+		t.Run(platform, func(t *testing.T) {
+			const sent = "gemini-nebula-xhigh"
+			const response = "gemini-nebula"
+			audit := &accountTestModelAudit{requested: "picker-alias", platform: platform}
+			ctx := context.WithValue(context.Background(), accountTestModelAuditKey{}, audit)
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://example.com/v1internal:streamGenerateContent", strings.NewReader(`{"model":"`+sent+`"}`))
+			require.NoError(t, err)
+			resp, err := observeAccountTestExchange(req, func() (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"response":{"modelVersion":"` + response + `"}}`))}, nil
+			})
+			require.NoError(t, err)
+			_, err = io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = req
+			event := withAccountTestModelAudit(c, TestEvent{Type: "test_complete"})
+			require.Equal(t, "picker-alias", event.RequestedModel)
+			require.Equal(t, sent, event.UpstreamModel)
+			require.Equal(t, response, event.UpstreamResponseModel)
+			require.Equal(t, boolPtrForModelAudit(platform != PlatformAntigravity), event.UpstreamModelMismatch)
+		})
+	}
+}
+
 func boolPtrForModelAudit(value bool) *bool { return &value }
 
 func TestAccountTestModelAuditRequestScope(t *testing.T) {
