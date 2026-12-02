@@ -21,6 +21,89 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+// Each chunk is a separate delayed transport read, keeping first byte, first
+// output and completion distinguishable without relying on goroutine scheduling.
+type imageTimingChunkReader struct {
+	chunks  []string
+	pending *strings.Reader
+}
+
+func (r *imageTimingChunkReader) Read(p []byte) (int, error) {
+	if r.pending == nil || r.pending.Len() == 0 {
+		if len(r.chunks) == 0 {
+			return 0, io.EOF
+		}
+		time.Sleep(15 * time.Millisecond)
+		r.pending = strings.NewReader(r.chunks[0])
+		r.chunks = r.chunks[1:]
+	}
+	return r.pending.Read(p)
+}
+
+func TestForwardOpenAIImageToImages_UpstreamTiming(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name        string
+		contentType string
+		stream      bool
+	}{
+		{name: "seedream JSON", contentType: "application/json"},
+		{name: "SSE", contentType: "text/event-stream", stream: true},
+		{name: "SSE with JSON content type", contentType: "application/json", stream: true},
+		{name: "SSE without content type", stream: true},
+	} {
+		for _, orchestrated := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/orchestrated=%t", tc.name, orchestrated), func(t *testing.T) {
+				recorder := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(recorder)
+				writer := NewOpenAIResponsesImageProgressWriter(c, "gpt-image-2")
+				writer.reasoningTokenCounter = func(string, string) (int, error) { return 0, nil }
+				ctx := WithOpenAIResponsesImageProgressWriter(context.Background(), writer)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(ctx)
+				encoded := encodeOpenAIImageTestWebPVP8X(1536, 1024)
+				chunks := []string{fmt.Sprintf(`{"data":[{"b64_json":%q}],"usage":{"input_tokens":7,"output_tokens":11,"total_tokens":18}}`, encoded)}
+				if tc.stream {
+					chunks = []string{
+						": keepalive\n\n",
+						"data: {\"type\":\"image_generation.partial_image\",\"b64_json\":\"preview\"}\n\n",
+						fmt.Sprintf("data: {\"type\":\"image_generation.completed\",\"b64_json\":%q,\"usage\":{\"input_tokens\":7,\"output_tokens\":11,\"total_tokens\":18}}\n\n", encoded),
+					}
+				}
+				svc := &OpenAIGatewayService{httpUpstream: &httpUpstreamRecorder{resp: &http.Response{
+					StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {tc.contentType}},
+					Body: io.NopCloser(&imageTimingChunkReader{chunks: chunks}),
+				}}}
+				account := testOpenAIImageImagesAPIKeyAccount(nil)
+				account.Credentials[openAIEndpointCapabilitiesCredentialKey] = []string{"seedream"}
+				task := &OpenAIImageTask{Model: "gpt-image-2", Prompt: "draw", Stream: true, Downstream: OpenAIImageProtocolResponses}
+				var forward *OpenAIForwardResult
+				if orchestrated {
+					var err error
+					forward, err = svc.ForwardOpenAIImageByRoute(ctx, c, account, task, OpenAIImageRoutePlan{Upstream: OpenAIImageProtocolImages, Downstream: OpenAIImageProtocolResponses}, "")
+					require.NoError(t, err)
+				} else {
+					result, err := svc.ForwardOpenAIImageToImages(ctx, c, account, task, "")
+					require.NoError(t, err)
+					forward = openAIImageResultToForwardResult(task, result)
+					require.Equal(t, result.FirstByteMs, forward.FirstByteMs)
+					require.Equal(t, result.FirstTokenMs, forward.FirstTokenMs)
+					require.Equal(t, result.StreamFirstEventMs, forward.StreamFirstEventMs)
+				}
+				require.Contains(t, recorder.Body.String(), "event: response.created\n")
+				require.Contains(t, recorder.Body.String(), "event: response.reasoning_summary_text.delta\n")
+				// Without a TLS trace, Seedream leaves both readiness latencies unknown.
+				require.Nil(t, forward.FirstByteMs)
+				require.Nil(t, forward.FirstTokenMs)
+				require.Nil(t, forward.StreamFirstEventMs)
+				require.Equal(t, 1, forward.ImageCount)
+				require.Equal(t, 7, forward.Usage.InputTokens)
+				require.Equal(t, 11, forward.Usage.OutputTokens)
+				require.GreaterOrEqual(t, forward.Duration.Milliseconds(), int64(10*len(chunks)))
+			})
+		}
+	}
+}
+
 func TestParseOpenAIImageImagesUpstreamResponse_CreatedAt(t *testing.T) {
 	for _, tt := range []struct {
 		name, created string

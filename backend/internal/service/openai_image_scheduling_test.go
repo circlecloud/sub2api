@@ -58,6 +58,63 @@ func TestImageSchedulingBackendParametersAreAccountLocal(t *testing.T) {
 	}
 }
 
+func TestImageSchedulingPriorityAcrossProtocols(t *testing.T) {
+	for _, downstream := range []OpenAIImageProtocol{OpenAIImageProtocolImages, OpenAIImageProtocolResponses} {
+		t.Run(string(downstream), func(t *testing.T) {
+			resetOpenAIAdvancedSchedulerSettingCacheForTest()
+			t.Cleanup(resetOpenAIAdvancedSchedulerSettingCacheForTest)
+			gid := int64(98761)
+			firefly := testOpenAIImageRoutePlannerFireFlyAccount(1)
+			firefly.Status, firefly.Schedulable, firefly.Priority, firefly.Concurrency, firefly.GroupIDs = StatusActive, true, 20, 2, []int64{gid}
+			seedream := Account{ID: 2, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true, Priority: 1, Concurrency: 2, GroupIDs: []int64{gid}, Credentials: map[string]any{"api_key": "fixture", "model_mapping": map[string]any{"gpt-image-2": "doubao-seedream-5-0-pro-260628"}, "openai_capabilities": []any{"seedream"}}}
+			backend := testOpenAIImageRoutePlannerAccount(AccountTypeOAuth, "free")
+			backend.ID, backend.Status, backend.Schedulable, backend.Priority, backend.Concurrency, backend.GroupIDs = 3, StatusActive, true, 10, 2, []int64{gid}
+			repo := &schedulerTestOpenAIAccountRepo{accounts: []Account{*firefly, seedream, *backend}}
+			slots := &excelSharedSlotCache{active: map[int64]int{}}
+			svc := &OpenAIGatewayService{accountRepo: repo, cfg: &config.Config{}, cache: &schedulerTestGatewayCache{sessionBindings: map[string]int64{}}, concurrencyService: NewConcurrencyService(slots)}
+			task := &OpenAIImageTask{Downstream: downstream, Model: "gpt-image-2", RequestModel: "gpt-image-2", Prompt: "draw", N: 1, Endpoint: openAIImagesGenerationsEndpoint, OutputFormat: "jpeg", Size: "2048x2048"}
+			ctx := WithOpenAIImageSchedulingDiagnostics(WithOpenAIImageGenerationIntent(context.Background()), task)
+			selected, _, plan, err := svc.SelectAccountWithSchedulerForImageTask(ctx, &gid, "", "gpt-image-2", nil, NewOpenAIImageSchedulingRequirements(task, "", false, nil))
+			require.NoError(t, err)
+			require.NotNil(t, selected)
+			require.Equal(t, seedream.ID, selected.Account.ID)
+			require.Equal(t, OpenAIImageProtocolImages, plan.Upstream)
+			require.Zero(t, slots.active[firefly.ID])
+			selected.ReleaseFunc()
+			diagnostic := OpenAIImageSchedulingDiagnosticSnapshot(ctx)
+			require.NotEmpty(t, diagnostic.Accounts)
+			require.NotEmpty(t, diagnostic.Attempts)
+		})
+	}
+}
+
+func TestImageSchedulingFireFlyConstraintsAreAccountLocal(t *testing.T) {
+	seedream := &Account{ID: 2, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"model_mapping": map[string]any{"gpt-image-2": "doubao-seedream-5-0-pro-260628"}, "openai_capabilities": []any{"seedream"}}}
+	for _, downstream := range []OpenAIImageProtocol{OpenAIImageProtocolImages, OpenAIImageProtocolResponses} {
+		for _, size := range []int{30719, 30720} {
+			task := &OpenAIImageTask{Downstream: downstream, Model: "gpt-image-2", Prompt: "draw", N: 1, Endpoint: openAIImagesGenerationsEndpoint, Uploads: []OpenAIImagesUpload{{FieldName: "file", FileName: "notes.txt", ContentType: "text/plain", Data: []byte(strings.Repeat("a", size))}}}
+			requirements := NewOpenAIImageSchedulingRequirements(task, "", false, nil)
+			plan, reason := EvaluateOpenAIImageAccount(requirements, seedream)
+			require.Empty(t, reason)
+			require.Equal(t, OpenAIImageProtocolImages, plan.Upstream)
+			_, reason = EvaluateOpenAIImageAccount(requirements, testOpenAIImageRoutePlannerFireFlyAccount(1))
+			if size >= 30720 {
+				require.Equal(t, "image_firefly_"+string(requirements.constraint.Reason), reason)
+			}
+		}
+	}
+	for _, count := range []int{32000, 32001} {
+		task := &OpenAIImageTask{Downstream: OpenAIImageProtocolResponses, Model: "gpt-image-2", Prompt: strings.Repeat("a", count), N: 1, Endpoint: openAIImagesGenerationsEndpoint}
+		requirements := NewOpenAIImageSchedulingRequirements(task, "", false, nil)
+		_, reason := EvaluateOpenAIImageAccount(requirements, testOpenAIImageRoutePlannerFireFlyAccount(1))
+		if count == 32001 {
+			require.Equal(t, "image_firefly_"+string(requirements.constraint.Reason), reason)
+		} else {
+			require.Empty(t, reason)
+		}
+	}
+}
+
 func TestExcelImageAdaptationMatchesAdmissionAndOutgoingBody(t *testing.T) {
 	for _, downstream := range []OpenAIImageProtocol{OpenAIImageProtocolImages, OpenAIImageProtocolResponses} {
 		task := excelImageTaskFixture()

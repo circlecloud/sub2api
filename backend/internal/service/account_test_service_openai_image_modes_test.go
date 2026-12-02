@@ -444,6 +444,37 @@ func TestAccountTestExcelImageEndpointStatus(t *testing.T) {
 	}
 }
 
+func TestAccountTestSeedreamImageEndpointStatus(t *testing.T) {
+	for _, downstream := range []OpenAIImageProtocol{OpenAIImageProtocolImages, OpenAIImageProtocolResponses} {
+		for _, editing := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/edit=%t", downstream, editing), func(t *testing.T) {
+				upstream := &accountTestImageModeUpstream{responses: []*http.Response{accountTestImageModeResponse("application/json", `{"data":[{"b64_json":"aGVsbG8="}]}`)}}
+				svc := &AccountTestService{httpUpstream: upstream}
+				account := testAccountImageModeAPIKey([]any{"seedream"})
+				opts := AccountTestOptions{}
+				requestEndpoint := openAIImagesGenerationsEndpoint
+				if editing {
+					opts.ImageDataURL = "data:image/png;base64," + excelImageTestPNGBase64
+					requestEndpoint = openAIImagesEditsEndpoint
+				}
+				if downstream == OpenAIImageProtocolResponses {
+					requestEndpoint = openAIImageResponsesUpstreamEndpoint
+				}
+				recorder := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(recorder)
+				c.Request = httptest.NewRequest(http.MethodPost, "/test", nil)
+				require.NoError(t, svc.testOpenAIImageByDownstream(c, c.Request.Context(), account, "gpt-image-2", "draw", downstream, opts))
+				require.Len(t, upstream.requests, 1)
+				require.Equal(t, openAIImagesGenerationsEndpoint, upstream.requests[0].URL.Path)
+				status := collectAccountTestImageModeStatusText(parseAccountTestImageModeEvents(t, recorder.Body.String()))
+				require.Contains(t, status, "请求协议: "+requestEndpoint)
+				require.Contains(t, status, "上游协议: "+openAIImagesGenerationsEndpoint)
+				require.NotContains(t, status, "上游协议: "+openAIImagesEditsEndpoint)
+			})
+		}
+	}
+}
+
 func TestAccountTestReferenceImageMatrix(t *testing.T) {
 	reference := testFireFlyPNGBytes(t)
 	imageURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(reference)
@@ -1296,6 +1327,96 @@ func TestAccountTestOpenAIImageResponseWriterDeduplicatesFailure(t *testing.T) {
 	require.Equal(t, 1, countAccountTestImageModeEvents(events, "error"))
 	require.Equal(t, 0, countAccountTestImageModeEvents(events, "test_complete"))
 	require.Equal(t, "generation denied", firstAccountTestImageModeEvent(events, "error").Error)
+}
+
+func TestAccountTestSeedreamResponsesURLOnly(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, failure := range []bool{false, true} {
+		t.Run(fmt.Sprintf("download_failure=%t", failure), func(t *testing.T) {
+			image := string(testFireFlyPNGBytes(t))
+			if failure {
+				image = "not an image"
+			}
+			upstream := &accountTestImageModeUpstream{responses: []*http.Response{
+				accountTestImageModeResponse("application/json", `{"data":[{"url":"https://example.com/generated.png"}]}`),
+				accountTestImageModeResponse("image/png", image),
+			}}
+			svc := &AccountTestService{httpUpstream: upstream}
+			account := testAccountImageModeAPIKey([]any{"seedream"})
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/account/test", nil)
+			err := svc.testOpenAIAccountConnection(c, account, "doubao-seedream-4-0-250828", "draw a cat", AccountTestModeImageResponses)
+			require.Contains(t, recorder.Body.String(), "构建生成请求")
+			require.Contains(t, recorder.Body.String(), "正在请求上游")
+			require.Contains(t, recorder.Body.String(), "正在读取响应")
+			require.Contains(t, recorder.Body.String(), "下载第 1 张结果图")
+			events := parseAccountTestImageModeEvents(t, recorder.Body.String())
+			require.Len(t, upstream.requests, 2)
+			require.Equal(t, "b64_json", gjson.GetBytes(upstream.bodies[0], "response_format").String())
+			require.Equal(t, http.MethodGet, upstream.requests[1].Method)
+			if failure {
+				require.ErrorContains(t, err, "convert upstream image")
+				require.Zero(t, countAccountTestImageModeEvents(events, "image"))
+				require.Zero(t, countAccountTestImageModeEvents(events, "test_complete"))
+				require.Equal(t, 1, countAccountTestImageModeEvents(events, "error"))
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, 1, countAccountTestImageModeEvents(events, "image"))
+				require.Equal(t, 1, countAccountTestImageModeEvents(events, "test_complete"))
+				require.Zero(t, countAccountTestImageModeEvents(events, "error"))
+			}
+		})
+	}
+}
+
+func TestAccountTestSeedreamImageModes(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, capabilities := range [][]any{{"seedream"}, {"seedream", "chat_completions"}} {
+		for _, mode := range []string{AccountTestModeDefault, AccountTestModeImage, AccountTestModeImageResponses} {
+			for _, mapped := range []bool{false, true} {
+				for _, valid := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%v/%s/mapped=%t/valid=%t", capabilities, mode, mapped, valid), func(t *testing.T) {
+						imageBase64 := base64.StdEncoding.EncodeToString(testFireFlyPNGBytes(t))
+						body := fmt.Sprintf(`{"data":[{"b64_json":%q}]}`, imageBase64)
+						if !valid {
+							body = `{"data":`
+						}
+						upstream := &accountTestImageModeUpstream{responses: []*http.Response{accountTestImageModeResponse("application/json", body)}}
+						svc := &AccountTestService{httpUpstream: upstream}
+						account := testAccountImageModeAPIKey(capabilities)
+						account.Credentials["base_url"] = "https://ark.example.test/api/v3"
+						model := "doubao-seedream-4-0-250828"
+						requested := model
+						if mapped {
+							requested = "image-alias"
+							account.Credentials["model_mapping"] = map[string]any{requested: model}
+						}
+						recorder := httptest.NewRecorder()
+						c, _ := gin.CreateTestContext(recorder)
+						c.Request = httptest.NewRequest(http.MethodPost, "/account/test", nil)
+						err := svc.testOpenAIAccountConnection(c, account, requested, "draw a cat", mode)
+						events := parseAccountTestImageModeEvents(t, recorder.Body.String())
+						require.Len(t, upstream.requests, 1)
+						require.Equal(t, "/api/v3/images/generations", upstream.requests[0].URL.Path)
+						require.Equal(t, model, gjson.GetBytes(upstream.bodies[0], "model").String())
+						if valid {
+							require.NoError(t, err)
+							require.Equal(t, 1, countAccountTestImageModeEvents(events, "image"))
+							require.Equal(t, 1, countAccountTestImageModeEvents(events, "test_complete"))
+							require.Zero(t, countAccountTestImageModeEvents(events, "error"))
+						} else {
+							require.ErrorContains(t, err, "Upstream returned invalid JSON for image generation")
+							require.Contains(t, firstAccountTestImageModeEvent(events, "error").Error, "Upstream returned invalid JSON for image generation")
+							require.Zero(t, countAccountTestImageModeEvents(events, "image"))
+							require.Zero(t, countAccountTestImageModeEvents(events, "test_complete"))
+							require.Equal(t, 1, countAccountTestImageModeEvents(events, "error"))
+						}
+					})
+				}
+			}
+		}
+	}
 }
 
 func TestAccountTestServiceOpenAIImageExplicitModesUseFormalRoutes(t *testing.T) {

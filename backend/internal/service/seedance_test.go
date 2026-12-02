@@ -20,6 +20,18 @@ func seedanceTestAccount() *Account {
 	}}
 }
 
+func TestSeedanceEndpointClassification(t *testing.T) {
+	for _, endpoint := range []GrokMediaEndpoint{SeedanceEndpointCreate, SeedanceEndpointStatus, SeedanceEndpointDelete} {
+		t.Run(string(endpoint), func(t *testing.T) {
+			create := endpoint == SeedanceEndpointCreate
+			require.True(t, endpoint.IsSeedance())
+			require.Equal(t, create, endpoint.RequiresRequestBody())
+			require.Equal(t, create, endpoint.IsGenerationRequest())
+			require.Equal(t, !create, endpoint.IsVideoLookupRequest())
+		})
+	}
+}
+
 func TestSeedanceNativeForwarding(t *testing.T) {
 	body := []byte(`{"model":"video","content":[{"type":"text","text":"waves"},{"type":"image_url","image_url":{"url":"https://example.com/first.png"},"role":"first_frame"},{"type":"audio_url","audio_url":{"url":"https://example.com/audio.mp3"}}],"duration":-1,"generate_audio":true,"future_field":{"keep":true}}`)
 	upstream := &grokMediaContentUpstreamStub{response: grokMediaContentStatusResponse(`{"id":"task-1"}`)}
@@ -97,6 +109,35 @@ func TestSeedanceValidationAndCapability(t *testing.T) {
 	a.Type = AccountTypeAPIKey
 	delete(a.Credentials, "openai_capabilities")
 	require.False(t, a.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilitySeedance))
+}
+
+func TestSeedanceForwardRejectsIneligibleAccounts(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*Account)
+	}{
+		{"oauth", func(a *Account) { a.Type = AccountTypeOAuth }},
+		{"other platform", func(a *Account) { a.Platform = PlatformGrok }},
+		{"firefly", func(a *Account) { a.Type = AccountTypeFireFly }},
+		{"shadow", func(a *Account) { id := int64(1); a.ParentAccountID = &id }},
+		{"missing capability", func(a *Account) { delete(a.Credentials, "openai_capabilities") }},
+		{"disabled capability", func(a *Account) { a.Credentials["openai_capabilities"] = map[string]bool{"seedance": false} }},
+		{"missing base URL", func(a *Account) { delete(a.Credentials, "base_url") }},
+		{"invalid base URL", func(a *Account) { a.Credentials["base_url"] = "://invalid" }},
+		{"missing API key", func(a *Account) { delete(a.Credentials, "api_key") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := seedanceTestAccount()
+			tc.mutate(a)
+			upstream := &grokMediaContentUpstreamStub{}
+			svc := &OpenAIGatewayService{httpUpstream: upstream}
+			c, _ := grokMediaContentTestContext(http.MethodPost, "/api/v3/contents/generations/tasks", nil)
+			result, err := svc.ForwardSeedance(context.Background(), c, a, SeedanceEndpointCreate, "", []byte(`{"model":"video","content":[{"type":"text","text":"waves"}]}`))
+			require.Error(t, err)
+			require.Nil(t, result)
+			require.Empty(t, upstream.requests)
+		})
+	}
 }
 
 func TestSeedancePreservesUpstreamErrorsWithoutRetry(t *testing.T) {
