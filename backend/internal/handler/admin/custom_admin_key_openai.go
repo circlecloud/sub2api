@@ -4,6 +4,7 @@ import (
 	"context"
 	"strconv"
 
+	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -73,7 +74,8 @@ func (h *OpenAIOAuthHandler) scopedOpenAIQuota(c *gin.Context, refresh bool) {
 		response.BadRequest(c, "账户 ID 无效")
 		return
 	}
-	if !h.scopedOpenAIAllowed(c, id, "openai.quota.read", true) {
+	if !h.scopedOpenAIAllowed(c, id, "openai.quota.read", true) ||
+		!bindSIWCUsageSource(c, h.adminService, id, func(source *dto.OpenAIUsageSource) bool { return source.CanQueryQuota }) {
 		return
 	}
 	if h.quotaService == nil {
@@ -101,8 +103,17 @@ func (h *OpenAIOAuthHandler) scopedOpenAIQuota(c *gin.Context, refresh bool) {
 	}); ok {
 		result.CreditsCachePersisted = cache.CacheCreditsSnapshot(c.Request.Context(), id, safe) == nil
 	}
-	result.CachePersisted = h.quotaService.CacheResetCreditsSnapshot(c.Request.Context(), id, safe.RateLimitResetCredits) == nil
+	result.CachePersisted = h.cacheQuotaRefreshResetCredits(c.Request.Context(), id, safe) == nil
 	response.Success(c, result)
+}
+
+func (h *OpenAIOAuthHandler) cacheQuotaRefreshResetCredits(ctx context.Context, id int64, usage *service.OpenAIQuotaUsage) error {
+	if cache, ok := h.quotaService.(interface {
+		CacheQuotaRefreshResetCredits(context.Context, int64, *service.OpenAIQuotaUsage) error
+	}); ok {
+		return cache.CacheQuotaRefreshResetCredits(ctx, id, usage)
+	}
+	return h.quotaService.CacheResetCreditsSnapshot(ctx, id, usage.RateLimitResetCredits)
 }
 
 func (h *OpenAIOAuthHandler) scopedReferralDTO(c *gin.Context, e *service.OpenAIReferralEligibility) *service.OpenAIReferralEligibility {

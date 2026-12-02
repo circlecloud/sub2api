@@ -15,9 +15,12 @@ import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import accountAPI from '@/api/admin/accounts'
 import { apiClient } from '@/api/client'
 import BulkEditAccountModal from '@/components/account/BulkEditAccountModal.vue'
+import CreateAccountModal from '@/components/account/CreateAccountModal.vue'
 import AccountBulkActionsBar from '@/components/admin/account/AccountBulkActionsBar.vue'
 import AccountTableFilters from '@/components/admin/account/AccountTableFilters.vue'
 import Pagination from '@/components/common/Pagination.vue'
+import type { Account, AccountListItem, AccountUsageInfo } from '@/types'
+import { accountBatchUsageCache } from '@/utils/accountBatchUsageCache'
 
 // 外审 F2:AccountActionMenu emit 'create-spark-shadow',但 AccountsView 此前未监听,
 // 导致按钮点击无效。本测试通过真实组件引用 emit 该事件,断言父页面接线调用 API。
@@ -29,6 +32,7 @@ const {
   getAllProxies,
   getAllProxiesWithCount,
   getAllGroups,
+  createAccount,
   duplicateAccount,
   createSparkShadow,
   createExcelShadow,
@@ -46,6 +50,7 @@ const {
   getAllProxies: vi.fn(),
   getAllProxiesWithCount: vi.fn(),
   getAllGroups: vi.fn(),
+  createAccount: vi.fn(),
   duplicateAccount: vi.fn(),
   createSparkShadow: vi.fn(),
   createExcelShadow: vi.fn(),
@@ -64,6 +69,7 @@ vi.mock('@/api/admin', () => ({
       getById,
       listWithEtag,
       getBatchTodayStats,
+      create: createAccount,
       duplicate: duplicateAccount,
       getUpstreamBillingProbeSettings: async () => ({ enabled: true, interval_minutes: 30 }),
       createSparkShadow,
@@ -115,7 +121,7 @@ const resetAccountsViewMocks = () => {
   getAllProxies.mockResolvedValue([])
   getAllProxiesWithCount.mockResolvedValue([])
   getAllGroups.mockResolvedValue([])
-  createAccount.mockResolvedValue({ id: 997, name: 'SIWC (Copy)' })
+  createAccount.mockResolvedValue({ id: 997, name: 'Account' })
   duplicateAccount.mockResolvedValue({ id: 998, name: 'parent-acc (Copy)' })
   createSparkShadow.mockResolvedValue({ id: 999, name: 'parent-acc (Spark)' })
   createExcelShadow.mockResolvedValue({ id: 1000, name: 'parent-acc (Excel)', parent_account_id: 42, quota_dimension: 'global', upstream_protocol: 'excel' })
@@ -206,12 +212,227 @@ describe('admin AccountsView — 外审 F2:spark 影子创建接线', () => {
     const wrapper = mountView()
     excelWrappers.push(wrapper)
     await flushPromises()
+    const initialCalls = listAccounts.mock.calls.length
+    recoverState.mockResolvedValue({ ...shadow, rate_limit_reset_at: null })
+    wrapper.getComponent(AccountActionMenu).vm.$emit('recover-state', shadow)
+    await flushPromises()
+    expect(recoverState).toHaveBeenCalledWith(99)
+    expect(listAccounts).toHaveBeenCalledTimes(initialCalls)
+    expect(wrapper.findComponent({ name: 'DataTable' }).props('data')).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: 99, rate_limit_reset_at: null }),
+      expect.objectContaining({ id: 100, rate_limit_reset_at: sibling.rate_limit_reset_at }),
+    ]))
+  })
 
-    wrapper.findComponent(AccountActionMenu).vm.$emit('duplicate', { id: 42, name: 'parent-acc' })
+  it.each([42, 99])('refreshes parent and shadow server states after reauthorizing account %s', async (id) => {
+    const parent = { id: 42, name: 'parent', platform: 'openai', type: 'web', status: 'error', error_message: 'expired' }
+    const shadow = { ...parent, id: 99, parent_account_id: 42, upstream_protocol: 'excel' }
+    const result = (items: unknown[]) => ({ items, total: 2, page: 1, page_size: 20, pages: 1 })
+    listAccounts.mockResolvedValue(result([parent, shadow]))
+    const wrapper = mountView()
+    excelWrappers.push(wrapper)
+    await flushPromises()
+    const refreshed = [{ ...parent, status: 'active', error_message: '' }, { ...shadow, status: 'disabled', error_message: '' }]
+    listAccounts.mockResolvedValue(result(refreshed))
+    const callsBefore = listAccounts.mock.calls.length
+    const updated = id === parent.id ? refreshed[0] : refreshed[1]
+    wrapper.getComponent(ReAuthAccountModal).vm.$emit('reauthorized', { ...updated, status: 'active' })
+    await flushPromises()
+    if (id === parent.id) {
+      expect(recoverState).not.toHaveBeenCalled()
+    } else {
+      expect(recoverState).toHaveBeenCalledWith(id)
+      expect(recoverState.mock.invocationCallOrder[0]).toBeLessThan(listAccounts.mock.invocationCallOrder.at(-1)!)
+    }
+    expect(listAccounts).toHaveBeenCalledTimes(callsBefore + 1)
+    expect(wrapper.getComponent({ name: 'DataTable' }).props('data')).toEqual(refreshed)
+  })
+
+  it.each(['disabled', 'inactive'])('does not recover an originally %s account after authorization', async (status) => {
+    const account = { id: 42, platform: 'openai', type: 'web', status }
+    listAccounts.mockResolvedValue({ items: [account], total: 1, page: 1, page_size: 20, pages: 1 })
+    const wrapper = mountView()
+    excelWrappers.push(wrapper)
+    await flushPromises()
+    wrapper.getComponent(AccountActionMenu).vm.$emit('reauth', account)
+    await flushPromises()
+    wrapper.getComponent(ReAuthAccountModal).vm.$emit('reauthorized', account)
+    await flushPromises()
+    expect(recoverState).not.toHaveBeenCalled()
+    expect(wrapper.getComponent({ name: 'DataTable' }).props('data')).toEqual([account])
+  })
+
+  it('reports recovery failure and refreshes the Excel shadow error state', async () => {
+    const account = { id: 42, platform: 'openai', type: 'web', status: 'error', parent_account_id: 9, upstream_protocol: 'excel' }
+    listAccounts.mockResolvedValue({ items: [account], total: 1, page: 1, page_size: 20, pages: 1 })
+    const wrapper = mountView()
+    excelWrappers.push(wrapper)
+    await flushPromises()
+    recoverState.mockRejectedValueOnce(new Error('recovery failed'))
+    const callsBefore = listAccounts.mock.calls.length
+    wrapper.getComponent(ReAuthAccountModal).vm.$emit('reauthorized', account)
+    await flushPromises()
+    expect(recoverState).toHaveBeenCalledWith(42)
+    expect(showError).toHaveBeenCalled()
+    expect(listAccounts).toHaveBeenCalledTimes(callsBefore + 1)
+    expect(wrapper.getComponent({ name: 'DataTable' }).props('data')).toEqual([account])
+  })
+
+  it('retains the existing update event behavior for other platforms', async () => {
+    const account = { id: 42, name: 'account', platform: 'anthropic', type: 'oauth', status: 'error' }
+    listAccounts.mockResolvedValue({ items: [account], total: 1, page: 1, page_size: 20, pages: 1 })
+    const wrapper = mountView()
+    excelWrappers.push(wrapper)
+    await flushPromises()
+    const callsBefore = listAccounts.mock.calls.length
+    const updated = { ...account, status: 'active' }
+    wrapper.getComponent(ReAuthAccountModal).vm.$emit('reauthorized', updated)
+    await flushPromises()
+    expect(listAccounts).toHaveBeenCalledTimes(callsBefore)
+    expect(wrapper.getComponent({ name: 'DataTable' }).props('data')).toEqual([expect.objectContaining(updated)])
+  })
+
+  it('invalidates cross-page SIWC usage and reloads after ordinary Codex reauthorization', async () => {
+    const parent = { id: 42, name: 'parent', platform: 'openai', type: 'oauth', status: 'active', siwc_shadow_id: 990 }
+    listAccounts.mockResolvedValue({ items: [parent], total: 21, page: 1, page_size: 20, pages: 2 })
+    const wrapper = mountView()
+    excelWrappers.push(wrapper)
+    await flushPromises()
+    accountBatchUsageCache.set(990, { data: { seven_day: { utilization: 15 } } as AccountUsageInfo, version: 'previous', expiresAt: Date.now() + 60000 })
+    const callsBefore = listAccounts.mock.calls.length
+
+    wrapper.getComponent(ReAuthAccountModal).vm.$emit('reauthorized', parent)
+    await flushPromises()
+
+    expect(accountBatchUsageCache.get(990)).toBeUndefined()
+    expect(listAccounts).toHaveBeenCalledTimes(callsBefore + 1)
+    expect(listAccounts.mock.calls.at(-1)?.[0]).toBe(1)
+  })
+
+  it('preserves filters and pagination when reauthorization changes filter membership', async () => {
+    listAccounts.mockResolvedValue({ items: [], total: 60, page: 1, page_size: 20, pages: 3 })
+    const wrapper = mountView()
+    excelWrappers.push(wrapper)
+    await flushPromises()
+    const filters = wrapper.getComponent(AccountTableFilters)
+    filters.vm.$emit('update:filters', { status: 'error', shadow_type: 'excel', search: 'parent' })
+    filters.vm.$emit('change')
+    await flushPromises()
+    wrapper.getComponent(Pagination).vm.$emit('update:page', 2)
+    await flushPromises()
+    const before = listAccounts.mock.calls.at(-1)!
+    listAccounts.mockResolvedValue({ items: [], total: 59, page: 2, page_size: 20, pages: 3 })
+    wrapper.getComponent(ReAuthAccountModal).vm.$emit('reauthorized', { id: 42, platform: 'openai', type: 'web', status: 'active' })
+    await flushPromises()
+    const after = listAccounts.mock.calls.at(-1)!
+    expect(after.slice(0, 3)).toEqual(before.slice(0, 3))
+    expect(after[0]).toBe(2)
+    expect(after[2]).toMatchObject({ status: 'error', shadow_type: 'excel', search: 'parent' })
+    expect(wrapper.getComponent({ name: 'DataTable' }).props('data')).toEqual([])
+  })
+
+  it('uses the confirmed Web account snapshot when the post-authorization list request fails', async () => {
+    const parent = { id: 42, platform: 'openai', type: 'web', status: 'error', error_message: 'expired' }
+    const shadow = { ...parent, id: 99, parent_account_id: 42, upstream_protocol: 'excel' }
+    listAccounts.mockResolvedValue({ items: [parent, shadow], total: 2, page: 1, page_size: 20, pages: 1 })
+    const wrapper = mountView()
+    excelWrappers.push(wrapper)
+    await flushPromises()
+    listAccounts.mockRejectedValueOnce(new Error('list unavailable'))
+    const recovered = { ...parent, status: 'active', error_message: '' }
+    wrapper.getComponent(ReAuthAccountModal).vm.$emit('reauthorized', recovered)
+    await flushPromises()
+    expect(recoverState).not.toHaveBeenCalled()
+    expect(wrapper.getComponent({ name: 'DataTable' }).props('data')).toEqual([expect.objectContaining(recovered), shadow])
+    expect(showError).toHaveBeenCalledWith('admin.accounts.bulkActions.reloadFailed')
+  })
+
+  it.each(['web', 'oauth'])('Excel重新授权打开%s母账号授权页面', async (type) => {
+    const parent = { id: 42, name: 'parent', platform: 'openai', type, credentials: { client_id: 'app_fnr0pYvVwwFDocDumLG3H2Bp' } }
+    getById.mockResolvedValue(parent)
+    const wrapper = mountView()
+    excelWrappers.push(wrapper)
+    await flushPromises()
+    wrapper.getComponent(AccountActionMenu).vm.$emit('reauth', { id: 99, platform: 'openai', type: 'oauth', parent_account_id: 42, upstream_protocol: 'excel', quota_dimension: 'global' })
+    await flushPromises()
+    expect(getById).toHaveBeenCalledWith(42)
+    const modal = wrapper.getComponent(ReAuthAccountModal)
+    expect(modal.props('account')).toEqual(parent)
+    expect(modal.props('show')).toBe(true)
+  })
+
+  it.each([99, 100])('快速点击同母Excel影子%s复用在途母账号请求', async (secondShadowId) => {
+    const parent = { id: 42, platform: 'openai', type: 'web', credentials: {} }
+    let resolveParent!: (value: typeof parent) => void
+    getById.mockReturnValue(new Promise<typeof parent>(resolve => { resolveParent = resolve }))
+    const wrapper = mountView()
+    excelWrappers.push(wrapper)
+    await flushPromises()
+    const menu = wrapper.getComponent(AccountActionMenu)
+    const shadow = { id: 99, platform: 'openai', type: 'oauth', parent_account_id: 42, upstream_protocol: 'excel' }
+    menu.vm.$emit('reauth', shadow)
+    menu.vm.$emit('reauth', { ...shadow, id: secondShadowId })
+    await flushPromises()
+    expect(getById).toHaveBeenCalledTimes(1)
+    resolveParent(parent)
+    await flushPromises()
+    const modal = wrapper.getComponent(ReAuthAccountModal)
+    expect(modal.props('show')).toBe(true)
+    expect(modal.props('account')).toEqual(parent)
+    expect(showError).not.toHaveBeenCalled()
+  })
+
+  it.each(['resolve', 'reject'])('不同母账号快速切换后旧请求%s不覆盖最新授权页面', async (outcome) => {
+    const firstParent = { id: 42, platform: 'openai', type: 'web', credentials: {} }
+    const latestParent = { id: 43, platform: 'openai', type: 'oauth', credentials: {} }
+    let resolveFirst!: (value: typeof firstParent) => void
+    let rejectFirst!: (reason: Error) => void
+    let resolveLatest!: (value: typeof latestParent) => void
+    getById.mockImplementation((id: number) => id === 42
+      ? new Promise<typeof firstParent>((resolve, reject) => { resolveFirst = resolve; rejectFirst = reject })
+      : new Promise<typeof latestParent>(resolve => { resolveLatest = resolve }))
+    const wrapper = mountView()
+    excelWrappers.push(wrapper)
+    await flushPromises()
+    const menu = wrapper.getComponent(AccountActionMenu)
+    const shadow = { id: 99, platform: 'openai', type: 'oauth', parent_account_id: 42, upstream_protocol: 'excel' }
+    menu.vm.$emit('reauth', shadow)
+    menu.vm.$emit('reauth', { ...shadow, id: 100, parent_account_id: 43 })
+    resolveLatest(latestParent)
+    await flushPromises()
+    expect(wrapper.getComponent(ReAuthAccountModal).props('account')).toEqual(latestParent)
+    if (outcome === 'resolve') resolveFirst(firstParent)
+    else rejectFirst(new Error('stale parent unavailable'))
+    await flushPromises()
+    const modal = wrapper.getComponent(ReAuthAccountModal)
+    expect(modal.props('show')).toBe(true)
+    expect(modal.props('account')).toEqual(latestParent)
+    expect(showError).not.toHaveBeenCalled()
+  })
+
+  it('Excel母账号加载失败时提示错误且保持重新授权关闭', async () => {
+    getById.mockRejectedValue(new Error('parent unavailable'))
+    const wrapper = mountView()
+    excelWrappers.push(wrapper)
+    await flushPromises()
+    wrapper.getComponent(AccountActionMenu).vm.$emit('reauth', { id: 99, platform: 'openai', type: 'oauth', parent_account_id: 42, upstream_protocol: 'excel' })
+    await flushPromises()
+    expect(wrapper.getComponent(ReAuthAccountModal).props('show')).toBe(false)
+    expect(showError).toHaveBeenCalled()
+  })
+
+  it.each(['anthropic', 'openai', 'gemini'])('AccountActionMenu 的 duplicate 事件复制 %s 账号并刷新列表', async (platform) => {
+    const wrapper = mountView()
+    await flushPromises()
+
+    wrapper.findComponent(AccountActionMenu).vm.$emit('duplicate', { id: 42, name: 'parent-acc', platform, type: 'oauth', credentials: {} })
     await flushPromises()
 
     expect(duplicateAccount).toHaveBeenCalledTimes(1)
     expect(duplicateAccount).toHaveBeenCalledWith(42)
+    expect(getById).not.toHaveBeenCalled()
+    expect(createAccount).not.toHaveBeenCalled()
+    expect(wrapper.getComponent(CreateAccountModal).props('show')).toBe(false)
     expect(showSuccess).toHaveBeenCalledWith('admin.accounts.duplicateSuccess')
     expect(listAccounts.mock.calls.length).toBeGreaterThan(1)
     wrapper.unmount()
@@ -877,6 +1098,53 @@ describe('admin AccountsView — 账号行展示', () => {
     vi.unstubAllGlobals()
   })
 
+  it('SIWC 账号行保留类型徽标和异常授权标签', async () => {
+    const cases = [
+      { id: 901, status: 'authorized' },
+      { id: 902 },
+      { id: 903, status: 'reauthorization_required', label: 'reauthorization_required' },
+      { id: 904, status: 'revoked', label: 'revoked' },
+      { id: 905, status: 'scope_insufficient', label: 'scope_insufficient' },
+      { id: 906, status: 'unrecognized', label: 'unknown' }
+    ]
+    const items = cases.map(({ id, status }) => ({
+      id,
+      name: `SIWC account ${id}`,
+      platform: 'openai',
+      type: 'oauth',
+      parent_account_id: 42,
+      quota_dimension: 'global',
+      upstream_protocol: 'siwc',
+      parent_plan_type: 'plus',
+      parent_privacy_mode: 'training_off',
+      parent_subscription_expires_at: '2027-01-02T00:00:00Z',
+      parent_openai_compact_supported: false,
+      parent_openai_compact_checked_at: '2026-11-30T00:00:00Z',
+      credentials: { plan_type: 'free', ...(status === undefined ? {} : { siwc_authorization_status: status }) },
+      extra: { privacy_mode: 'training_set_failed', openai_compact_supported: true }
+    }))
+    listAccounts.mockResolvedValue({ items, total: items.length, page: 1, page_size: 20, pages: 1 })
+    const wrapper = mountViewWithRow()
+    try {
+      await flushPromises()
+      for (const { id, label } of cases) {
+        const row = wrapper.get(`[data-account-id="${id}"]`)
+        expect(row.getComponent(PlatformTypeBadge).props()).toMatchObject({
+          type: 'oauth', upstreamProtocol: 'siwc', planType: 'plus', privacyMode: 'training_off',
+          subscriptionExpiresAt: '2027-01-02T00:00:00Z', compactState: 'unsupported'
+        })
+        expect(row.getComponent(PlatformTypeBadge).props('compactTitle')).toContain('admin.accounts.openai.compactLastChecked')
+        if (label) {
+          expect(row.text()).toContain(`admin.accounts.siwc.status.${label}`)
+        } else {
+          expect(row.text()).not.toContain('admin.accounts.siwc.status.')
+        }
+      }
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it.each(['web', 'oauth'] as const)('%s 列表行传递真实套餐、隐私及父账号回退值', async (type) => {
     const items = [
       { id: 201, name: 'direct', platform: 'openai', type, credentials: { plan_type: 'free', chatgpt_plan_type: 'team' }, extra: { privacy_mode: 'training_off' }, parent_plan_type: 'plus', parent_privacy_mode: 'training_set_failed' },
@@ -943,6 +1211,9 @@ describe('admin AccountsView — 账号行展示', () => {
         parent_account_id: 42, quota_dimension: 'global', upstream_protocol: 'excel',
         parent_email: 'parent@example.com', parent_plan_type: 'plus', parent_privacy_mode: 'false',
         parent_subscription_expires_at: '2027-01-01T00:00:00Z',
+        parent_openai_compact_supported: true,
+        parent_openai_compact_checked_at: '2026-11-29T00:00:00Z',
+        extra: { openai_compact_supported: false },
       }],
       total: 1, page: 1, page_size: 20, pages: 1,
     })
@@ -956,6 +1227,8 @@ describe('admin AccountsView — 账号行展示', () => {
     expect(badge.props('planType')).toBe('plus')
     expect(badge.props('privacyMode')).toBe('false')
     expect(badge.props('subscriptionExpiresAt')).toBe('2027-01-01T00:00:00Z')
+    expect(badge.props('compactState')).toBe('supported')
+    expect(badge.props('compactTitle')).toContain('admin.accounts.openai.compactLastChecked')
     expect(badge.attributes('upstream_protocol')).toBeUndefined()
     wrapper.unmount()
   })

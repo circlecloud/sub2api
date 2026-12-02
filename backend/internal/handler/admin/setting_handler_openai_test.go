@@ -270,6 +270,120 @@ func TestSettingHandler_GetOpenAISettings_ReturnsModelLists(t *testing.T) {
 	require.Equal(t, []string{"paid-text-a", "paid-image-a"}, settings.OpenAIPaidModelIDs)
 }
 
+func TestSettingHandler_SIWCModelSettingsRoundTrip(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const codexFree, codexPaid = `[" codex-free "]`, `[" codex-paid "]`
+	const excelFree, excelPaid = `[" excel-free "]`, `[" excel-paid "]`
+	repo := newSettingHandlerRepoStub(map[string]string{
+		service.SettingKeyOpenAIFreeModelIDs:    codexFree,
+		service.SettingKeyOpenAIPaidModelIDs:    codexPaid,
+		service.SettingKeyOpenAIExcelFreeModels: excelFree,
+		service.SettingKeyOpenAIExcelPaidModels: excelPaid,
+	})
+	svc := service.NewSettingService(repo, &config.Config{})
+	handler := NewSettingHandler(svc, nil, nil, nil, nil, nil)
+	router := gin.New()
+	router.GET("/api/v1/admin/settings/openai", handler.GetOpenAISettings)
+	router.PUT("/api/v1/admin/settings/openai", handler.UpdateOpenAISettings)
+	router.GET("/api/v1/admin/settings", handler.GetSettings)
+	router.PUT("/api/v1/admin/settings", handler.UpdateSettings)
+
+	get := func(path string) []byte {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		return rec.Body.Bytes()
+	}
+	defaults := decodeOpenAISettingsResponse(t, get("/api/v1/admin/settings/openai"))
+	require.Equal(t, []string{"gpt-5.6-luna", "gpt-5.6-terra", "gpt-6-luna"}, defaults.OpenAISIWCFreeModelIDs)
+	require.Equal(t, []string{
+		"gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-6-astra", "gpt-6-luna",
+		"gpt-6-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-astra", "gpt-6.2-sol",
+	}, defaults.OpenAISIWCPaidModelIDs)
+	require.Zero(t, repo.setMultipleCalls)
+
+	updated := performUpdateOpenAISettingsRequest(t, router, map[string]any{
+		"openai_siwc_free_model_ids": []string{" z-free ", "", "a-free", "z-free"},
+	})
+	require.Equal(t, []string{"z-free", "a-free"}, updated.OpenAISIWCFreeModelIDs)
+	require.Equal(t, defaults.OpenAISIWCPaidModelIDs, updated.OpenAISIWCPaidModelIDs)
+	require.Equal(t, `["z-free","a-free"]`, repo.values[service.SettingKeyOpenAISIWCFreeModelIDs])
+	require.NotContains(t, repo.values, service.SettingKeyOpenAISIWCPaidModelIDs)
+	require.Equal(t, 1, repo.setMultipleCalls)
+
+	general := performUpdateSettingsRequest(t, router, map[string]any{
+		"openai_siwc_paid_model_ids": []string{" z-paid ", "a-paid", "z-paid"},
+	})
+	require.Equal(t, updated.OpenAISIWCFreeModelIDs, general.OpenAISIWCFreeModelIDs)
+	require.Equal(t, []string{"z-paid", "a-paid"}, general.OpenAISIWCPaidModelIDs)
+	require.Equal(t, `["z-paid","a-paid"]`, repo.values[service.SettingKeyOpenAISIWCPaidModelIDs])
+	require.Equal(t, codexFree, repo.values[service.SettingKeyOpenAIFreeModelIDs])
+	require.Equal(t, codexPaid, repo.values[service.SettingKeyOpenAIPaidModelIDs])
+	require.Equal(t, excelFree, repo.values[service.SettingKeyOpenAIExcelFreeModels])
+	require.Equal(t, excelPaid, repo.values[service.SettingKeyOpenAIExcelPaidModels])
+
+	// Preserve the original storage representation when neither tier is submitted.
+	const storedFree, storedPaid = `[" z-free ", "a-free"]`, `[" z-paid ", "a-paid"]`
+	repo.values[service.SettingKeyOpenAISIWCFreeModelIDs] = storedFree
+	repo.values[service.SettingKeyOpenAISIWCPaidModelIDs] = storedPaid
+	oldClient := performUpdateOpenAISettingsRequest(t, router, map[string]any{
+		"openai_free_model_ids":    []string{"codex-free-new"},
+		"openai_excel_paid_models": []string{"excel-paid-new"},
+	})
+	require.Equal(t, general.OpenAISIWCFreeModelIDs, oldClient.OpenAISIWCFreeModelIDs)
+	require.Equal(t, general.OpenAISIWCPaidModelIDs, oldClient.OpenAISIWCPaidModelIDs)
+	_ = performUpdateSettingsRequest(t, router, map[string]any{"site_name": "Older client"})
+	require.Equal(t, storedFree, repo.values[service.SettingKeyOpenAISIWCFreeModelIDs])
+	require.Equal(t, storedPaid, repo.values[service.SettingKeyOpenAISIWCPaidModelIDs])
+
+	readBack := decodeOpenAISettingsResponse(t, get("/api/v1/admin/settings/openai"))
+	require.Equal(t, general.OpenAISIWCFreeModelIDs, readBack.OpenAISIWCFreeModelIDs)
+	require.Equal(t, general.OpenAISIWCPaidModelIDs, readBack.OpenAISIWCPaidModelIDs)
+	require.Equal(t, []string{"codex-free-new"}, readBack.OpenAIFreeModelIDs)
+	require.Equal(t, defaults.OpenAIPaidModelIDs, readBack.OpenAIPaidModelIDs)
+	require.Equal(t, defaults.OpenAIExcelFreeModels, readBack.OpenAIExcelFreeModels)
+	require.Equal(t, []string{"excel-paid-new"}, readBack.OpenAIExcelPaidModels)
+	require.Equal(t, readBack.OpenAISIWCFreeModelIDs, svc.SIWCModelIDsForPlan(t.Context(), "free"))
+	require.Equal(t, readBack.OpenAISIWCPaidModelIDs, svc.SIWCModelIDsForPlan(t.Context(), "plus"))
+
+	var generalResponse struct {
+		Data dto.SystemSettings `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(get("/api/v1/admin/settings"), &generalResponse))
+	require.Equal(t, readBack.OpenAISIWCFreeModelIDs, generalResponse.Data.OpenAISIWCFreeModelIDs)
+	require.Equal(t, readBack.OpenAISIWCPaidModelIDs, generalResponse.Data.OpenAISIWCPaidModelIDs)
+}
+
+func TestSettingHandler_SIWCModelSettingsRejectInvalidLists(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	repo := newSettingHandlerRepoStub(map[string]string{
+		service.SettingKeyOpenAISIWCFreeModelIDs: `["existing"]`,
+	})
+	handler := NewSettingHandler(service.NewSettingService(repo, &config.Config{}), nil, nil, nil, nil, nil)
+	router := gin.New()
+	router.PUT("/api/v1/admin/settings/openai", handler.UpdateOpenAISettings)
+	router.PUT("/api/v1/admin/settings", handler.UpdateSettings)
+
+	for _, path := range []string{"/api/v1/admin/settings/openai", "/api/v1/admin/settings"} {
+		for _, body := range []string{
+			`{"openai_siwc_free_model_ids":[]}`,
+			`{"openai_siwc_free_model_ids":["new"],"openai_siwc_paid_model_ids":[" "]}`,
+			`{"openai_siwc_free_model_ids":["valid","bad model"]}`,
+			`{"openai_siwc_free_model_ids":["new"],"openai_siwc_paid_model_ids":[" gpt-* "]}`,
+		} {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPut, path, strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			router.ServeHTTP(rec, req)
+			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+		}
+	}
+	require.Zero(t, repo.setMultipleCalls)
+	require.Equal(t, `["existing"]`, repo.values[service.SettingKeyOpenAISIWCFreeModelIDs])
+	require.NotContains(t, repo.values, service.SettingKeyOpenAISIWCPaidModelIDs)
+}
+
 func TestSettingHandler_GetOpenAISettings_ReturnsReadOnlyWebImageCatalog(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, tc := range []struct {

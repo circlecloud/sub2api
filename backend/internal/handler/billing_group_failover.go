@@ -617,6 +617,9 @@ func billingGroupValidationFailure(c *gin.Context) error {
 }
 
 func tryAdvanceAPIKeyToNextBillingGroup(c *gin.Context, apiKey **service.APIKey, subscription **service.UserSubscription, failure error, streamStarted bool, forcedAccount bool) bool {
+	if service.OpenAISiwcRequestSelected(c) {
+		return false
+	}
 	if c == nil || c.Request == nil || apiKey == nil || *apiKey == nil {
 		return false
 	}

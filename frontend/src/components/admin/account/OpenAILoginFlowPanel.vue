@@ -35,7 +35,7 @@
     <div v-if="credentialsChallenge" class="rounded-lg border border-amber-200 p-4" data-testid="openai-credentials-required">
       <h4 class="mb-3 text-sm font-semibold">{{ t('admin.accounts.openaiLogin.passwordTotp.required') }}</h4>
       <OpenAILoginCredentialFields v-model="credentials" :presence="credentialsChallenge.credentials_status" :existing="existingAccount" :disabled="credentialsSubmitting" />
-      <button type="button" class="btn btn-primary mt-3" :disabled="credentialsSubmitting" @click="emit('submit-credentials', { ...credentials })">{{ t('admin.accounts.openaiLogin.passwordTotp.submit') }}</button>
+      <button type="button" class="btn btn-primary mt-3" :disabled="credentialsSubmitting || missingCredentials" @click="emit('submit-credentials', { ...credentials })">{{ t('admin.accounts.openaiLogin.passwordTotp.submit') }}</button>
       <p v-if="credentialsError" class="mt-2 text-sm text-red-600">{{ credentialsError }}</p>
     </div>
 
@@ -78,8 +78,8 @@
       <p class="mb-3 text-sm text-blue-700 dark:text-blue-300">{{ t('admin.accounts.openaiLogin.workspace.description') }}</p>
       <div class="space-y-2">
         <label
-          v-for="workspace in workspaceOptions"
-          :key="workspace.id"
+          v-for="(workspace, index) in workspaceOptions"
+          :key="`${workspace.id}:${index}`"
           class="flex cursor-pointer items-center gap-2 rounded border border-blue-100 bg-white p-2 text-sm dark:border-blue-900/40 dark:bg-dark-800"
         >
           <input
@@ -158,6 +158,7 @@ type FlowStatus = 'idle' | 'running' | 'success' | 'failed' | 'canceled'
 
 const props = defineProps<{
   credentialsChallenge?: OpenAILoginChallenge | null
+  credentialsEmail?: string
   credentialsSubmitting?: boolean
   credentialsError?: string
   existingAccount?: boolean
@@ -191,11 +192,15 @@ const emit = defineEmits<{
 const { t } = useI18n()
 const { copyToClipboard } = useClipboard()
 const otpCode = ref('')
-const credentials = ref<OpenAILoginCredentials>({ totp_mode: props.totpMode || 'auto' })
+const credentials = ref<OpenAILoginCredentials>({})
+const missingCredentials = computed(() => props.credentialsEmail !== undefined &&
+  props.credentialsChallenge?.required_fields?.some(field => field === 'password'
+    ? !credentials.value.password
+    : !credentials.value[field]?.trim()))
 watch(() => [props.credentialsChallenge?.session_id, props.credentialsChallenge?.challenge_id, props.interactionKey], () => {
-  credentials.value = { totp_mode: props.totpMode || 'auto' }
+  credentials.value = { email: props.credentialsEmail, totp_mode: props.totpMode || 'auto' }
   otpCode.value = ''
-})
+}, { immediate: true })
 watch(() => props.status, (status) => {
   if (status !== 'running') {
     credentials.value = { totp_mode: props.totpMode || 'auto' }

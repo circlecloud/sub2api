@@ -32,22 +32,35 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	body []byte,
 	promptCacheKey string,
 	defaultMappedModel string,
-) (*OpenAIForwardResult, error) {
-	// 工具 Schema 清洗必须先于所有分流：下游每条路径（原生 Anthropic 直通、
-	// Chat Completions 转换、Responses 转换）都会把 tools 原样带给上游，而
-	// xAI / Moonshot 等严格校验方会因 input_schema 里的 required:null 或
-	// type:null 直接 400。
-	if sanitized, changed, err := sanitizeOpenAIResponsesToolSchemasForPlatform(body, account.Platform); err != nil {
-		return nil, err
-	} else if changed {
-		body = sanitized
+) (forwardResult *OpenAIForwardResult, forwardErr error) {
+	if account.IsOpenAISiwc() {
+		markOpenAISiwcRequest(c, OpenAISiwcMessagesRequest, body)
+		if err := validateSiwcCompatCapabilities(body, OpenAISiwcMessagesRequest); err != nil {
+			return nil, s.finishOpenAISiwcError(ctx, c, account, nil, err, "messages", false)
+		}
+		identityCtx, err := withOpenAISiwcOriginalPromptCacheKey(ctx, body)
+		if err != nil {
+			return nil, s.finishOpenAISiwcError(ctx, c, account, nil, err, "messages", false)
+		}
+		ctx = identityCtx
+		stripped, err := stripSiwcCompatParameters(body)
+		if err != nil {
+			return nil, err
+		}
+		body = stripped
+	}
+	ctx = withOpenAICodex429BalanceState(ctx, c)
+	ResetExcelRetryExhaustion(c)
+	ctx = withModelRouterSchedulingModel(ctx, account, gjson.GetBytes(body, "model").String())
+	if account.IsBasispointsExcelShadow() {
+		return s.forwardExcelResponses(ctx, c, account, body, "messages", promptCacheKey)
 	}
 	rememberOpenCodeInboundBody(c, body)
 	beginUpstreamResponseModelObservation(c)
 	ClearActualOpenAIUpstreamEndpoint(c)
 	// Web Search 模拟：Chat Completions 转换会丢掉 web_search 工具，纯 web_search
 	// 请求在此直接调用搜索 API 构造 Anthropic 响应，不访问上游。
-	if groupID := getOpenAIGroupIDFromContext(c); shouldEmulateWebSearchFor(ctx, s.settingService, s.channelService, account, &groupID, body) {
+	if groupID := getOpenAIGroupIDFromContext(c); !account.IsOpenAISiwc() && shouldEmulateWebSearchFor(ctx, s.settingService, s.channelService, account, &groupID, body) {
 		stream := gjson.GetBytes(body, "stream").Bool()
 		res, err := writeEmulatedWebSearch(ctx, c, s.proxyResolver, account, body, gjson.GetBytes(body, "model").String(), stream)
 		if err != nil {
@@ -70,7 +83,11 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	if account.IsOpenCodeGo() && IsOpenCodeUnsupportedModel(routingModel) {
 		return nil, writeOpenCodeUnsupportedModelError(c, true, routingModel)
 	}
-	switch s.resolveUpstreamProtocolFor(ctx, account, APIProtocolAnthropic, routingModel) {
+	upstreamProtocol := APIProtocolResponses
+	if !account.IsOpenAISiwc() {
+		upstreamProtocol = s.resolveUpstreamProtocolFor(ctx, account, APIProtocolAnthropic, routingModel)
+	}
+	switch upstreamProtocol {
 	case APIProtocolAnthropic:
 		// 上游为供应商原生 Anthropic 端点：/v1/messages 零转换直通（仅模型名映射 +
 		// 少量 body 清洗），完整保留 thinking / tool_use / cache 语义。
@@ -120,7 +137,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 			compatPromptCacheInjected = true
 		}
 	}
-	if promptCacheKey == "" && shouldAutoInjectPromptCacheKeyForCompat(upstreamModel) {
+	if !account.IsOpenAISiwc() && promptCacheKey == "" && shouldAutoInjectPromptCacheKeyForCompat(upstreamModel) {
 		promptCacheKey = promptCacheKeyFromAnthropicMetadataSession(&anthropicReq)
 		if promptCacheKey == "" {
 			promptCacheKey = deriveAnthropicCacheControlPromptCacheKey(&anthropicReq)
@@ -137,8 +154,8 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		compatPromptCacheInjected = promptCacheKey != ""
 	}
 	compatReplayTrimmed := false
-	compatReplayGuardEnabled := shouldAutoInjectPromptCacheKeyForCompat(upstreamModel)
-	compatContinuationEnabled := openAICompatContinuationEnabled(account, upstreamModel)
+	compatReplayGuardEnabled := !account.IsOpenAISiwc() && shouldAutoInjectPromptCacheKeyForCompat(upstreamModel)
+	compatContinuationEnabled := !account.IsOpenAISiwc() && openAICompatContinuationEnabled(account, upstreamModel)
 	previousResponseID := ""
 	if compatContinuationEnabled {
 		previousResponseID = s.getOpenAICompatSessionResponseID(ctx, c, account, promptCacheKey)
@@ -233,6 +250,12 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	responsesBody, err := json.Marshal(responsesReq)
 	if err != nil {
 		return nil, fmt.Errorf("marshal responses request: %w", err)
+	}
+	if account.IsOpenAISiwc() {
+		responsesBody, err = adaptSiwcMessagesToolHistory(body, responsesBody)
+		if err != nil {
+			return nil, s.finishOpenAISiwcError(ctx, c, account, nil, err, "messages", false)
+		}
 	}
 	// responsesReq lives until billing after the stream; only its scalar
 	// fields are read from here on, so drop the body-sized input.
@@ -382,9 +405,17 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		}
 	}
 
+	ctx, releaseSIWCProxy, err := s.prepareSIWCHTTPProxyRequest(ctx, account)
+	if err != nil {
+		return nil, s.finishOpenAISiwcError(ctx, c, account, nil, err, "messages", false)
+	}
+	defer releaseSIWCProxy()
 	// 5. Get access token
 	token, _, err := s.getRequestCredential(ctx, c, account)
 	if err != nil {
+		if account.IsOpenAISiwc() {
+			return nil, s.finishOpenAISiwcError(ctx, c, account, nil, err, "messages", false)
+		}
 		return nil, fmt.Errorf("get access token: %w", err)
 	}
 
@@ -396,6 +427,9 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		setOpenAICompatMessagesBridgeContext(c, true)
 	}
 	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
+	if account.IsOpenAISiwc() {
+		upstreamCtx = ctx
+	}
 	upstreamCtx = s.ApplyOpenAIStreamResponseHeaderRectifierContext(upstreamCtx, clientStream)
 	if rectifier, ok := getOpenAIStreamFirstTokenRectifier(ctx); ok && clientStream {
 		s.logOpenAIStreamResponseHeaderRectifierEnabled(ctx, account, rectifier)
@@ -408,12 +442,15 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	}
 	releaseUpstreamCtx()
 	if err != nil {
+		if account.IsOpenAISiwc() {
+			return nil, s.finishOpenAISiwcError(ctx, c, account, nil, err, "messages", false)
+		}
 		return nil, fmt.Errorf("build upstream request: %w", err)
 	}
 
 	// Override session_id with a deterministic UUID derived from the isolated
 	// session key, ensuring different API keys produce different upstream sessions.
-	if account.Platform != PlatformGrok && promptCacheKey != "" {
+	if !account.IsOpenAISiwc() && account.Platform != PlatformGrok && promptCacheKey != "" {
 		isolatedSessionID := generateSessionUUID(isolateOpenAIUpstreamSessionID(apiKeyID, codexAccountIdentitySource(c, account), promptCacheKey))
 		upstreamReq.Header.Set("session_id", isolatedSessionID)
 		if upstreamReq.Header.Get("conversation_id") != "" {
@@ -439,6 +476,9 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		upstreamReq.Header.Set("x-codex-turn-state", compatTurnState)
 	}
 
+	if account.IsOpenAISiwc() {
+		account = siwcDispatchAccount(c, account)
+	}
 	// 7. Send request
 	prepareLatencyMs := time.Since(startTime).Milliseconds()
 	SetOpsLatencyMs(c, OpsGatewayPrepareLatencyMsKey, prepareLatencyMs)
@@ -513,6 +553,9 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	// 8. Handle error response with failover
 	if resp.StatusCode >= 400 {
 		respBody, upstreamMsg := s.readOpenAIUpstreamError(resp)
+		if account.IsOpenAISiwc() {
+			return s.handleOpenAISiwcHTTPError(ctx, c, account, resp, respBody, "messages", clientStream, originalModel, billingModel, upstreamModel, startTime)
+		}
 		if !agentIdentityTaskRecoveryWasTried(ctx) && s.isAgentIdentityAccount(ctx, account) && isAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, respBody) {
 			expectedTaskID := account.GetCredential("task_id")
 			if err := s.recoverAgentIdentityTask(ctx, account, expectedTaskID); err != nil {
@@ -601,7 +644,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		}
 	}
 
-	if handleErr == nil && account.IsShadow() && account.ParentAccountID != nil {
+	if handleErr == nil && account.IsCredentialShadow() {
 		notifyOpenAIAutoReset(*account.ParentAccountID)
 	}
 
@@ -651,6 +694,11 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 	upstreamModel string,
 	startTime time.Time,
 ) (*OpenAIForwardResult, error) {
+	if account != nil && account.IsOpenAISiwc() {
+		return s.handleOpenAISiwcResponse(c.Request.Context(), resp, c, account, "messages", false, originalModel, billingModel, upstreamModel, startTime)
+	}
+	bufferedExcel := excelBufferedProtocolRepairBody(resp.Body)
+	startTime = responseFirstByteTracker(resp, startTime).start
 	requestID := resp.Header.Get("x-request-id")
 
 	var payload []byte
@@ -1313,6 +1361,10 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 	upstreamModel string,
 	startTime time.Time,
 ) (*OpenAIForwardResult, error) {
+	if account != nil && account.IsOpenAISiwc() {
+		return s.handleOpenAISiwcResponse(ctx, resp, c, account, "messages", true, originalModel, billingModel, upstreamModel, startTime)
+	}
+	beginOpenAIStreamAttemptOutput(c)
 	requestID := resp.Header.Get("x-request-id")
 	writeStreamHeaders := s.newStreamHeaderWriter(c, resp.Header)
 

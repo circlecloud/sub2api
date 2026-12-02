@@ -43,7 +43,7 @@ func TestDashboardHandler_GroupSourceCacheIsolation(t *testing.T) {
 	resetDashboardReadCachesForTest()
 	gin.SetMode(gin.TestMode)
 	repo := &dashboardUsageRepoCacheProbe{}
-	handler := NewDashboardHandler(service.NewDashboardService(repo, nil, nil, nil), nil)
+	handler := NewDashboardHandler(service.NewDashboardService(repo, nil, nil, nil), nil, nil)
 	router := gin.New()
 	router.GET("/snapshot", handler.GetSnapshotV2)
 	router.GET("/groups", handler.GetGroupStats)
@@ -73,7 +73,7 @@ func TestDashboardHandler_GroupSourceValidationAndDrilldown(t *testing.T) {
 	resetDashboardReadCachesForTest()
 	gin.SetMode(gin.TestMode)
 	repo := &dashboardUsageRepoCacheProbe{}
-	handler := NewDashboardHandler(service.NewDashboardService(repo, nil, nil, nil), nil)
+	handler := NewDashboardHandler(service.NewDashboardService(repo, nil, nil, nil), nil, nil)
 	router := gin.New()
 	router.GET("/snapshot", handler.GetSnapshotV2)
 	router.GET("/groups", handler.GetGroupStats)
@@ -111,7 +111,7 @@ func TestDashboardHandler_GroupSourceValidationAndDrilldown(t *testing.T) {
 func TestDashboardHandler_GroupBreakdownFiltersMatchSnapshot(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	repo := &dashboardUsageRepoCacheProbe{}
-	handler := NewDashboardHandler(service.NewDashboardService(repo, nil, nil, nil), nil)
+	handler := NewDashboardHandler(service.NewDashboardService(repo, nil, nil, nil), nil, nil)
 	router := gin.New()
 	router.GET("/breakdown", handler.GetUserBreakdown)
 	for _, extra := range []string{
@@ -207,7 +207,7 @@ func TestDashboardHandler_GetUsageTrend_UsesCache(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	repo := &dashboardUsageRepoCacheProbe{}
 	dashboardSvc := service.NewDashboardService(repo, nil, nil, nil)
-	handler := NewDashboardHandler(dashboardSvc, nil)
+	handler := NewDashboardHandler(dashboardSvc, nil, nil)
 	router := gin.New()
 	router.GET("/admin/dashboard/trend", handler.GetUsageTrend)
 
@@ -232,7 +232,7 @@ func TestDashboardHandler_GetUserUsageTrend_UsesCache(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	repo := &dashboardUsageRepoCacheProbe{}
 	dashboardSvc := service.NewDashboardService(repo, nil, nil, nil)
-	handler := NewDashboardHandler(dashboardSvc, nil)
+	handler := NewDashboardHandler(dashboardSvc, nil, nil)
 	router := gin.New()
 	router.GET("/admin/dashboard/users-trend", handler.GetUserUsageTrend)
 

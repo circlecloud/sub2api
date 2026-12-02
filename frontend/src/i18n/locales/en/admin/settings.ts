@@ -878,6 +878,11 @@ export default {
         imageObjectStorage: 'Object Storage'
       },
       openaiModelList: {
+        siwcTitle: 'Sign In With ChatGPT Model List',
+        siwcUnavailable: 'Sign In With ChatGPT model settings are unavailable.',
+        siwcLoadAccountsFailed: 'Failed to load Sign In With ChatGPT accounts',
+        siwcEmpty: 'Enter at least one model for each Sign In With ChatGPT tier.',
+        siwcSaveUnconfirmed: 'Could not confirm that the Sign In With ChatGPT model lists were saved. Try again.',
         title: 'OpenAI Model List',
         description: 'Configure available models for Free and Paid OpenAI OAuth accounts separately, and fetch upstream model lists from candidate accounts.',
         freeModelList: 'Free Model List',

@@ -31,7 +31,6 @@ var (
 		service.OpenAIHasRefreshTokenCredentialKey,
 	}
 	schedulerCompactOpenAIExtraKeys = []string{
-		service.OpenAISiwcModelCatalogExtraKey,
 		"privacy_mode",
 		"mixed_scheduling",
 		"window_cost_limit",
@@ -137,7 +136,7 @@ func inheritSchedulerSubscriptionMetadata(accounts []service.Account) []service.
 	var projected []service.Account
 	for i := range accounts {
 		account := &accounts[i]
-		if !account.IsShadow() {
+		if !account.IsCredentialShadow() {
 			continue
 		}
 		parent := parents[*account.ParentAccountID]
@@ -355,6 +354,7 @@ func decodeCompactOpenAIChunk(val any) ([]*service.Account, error) {
 	}
 	accounts := make([]*service.Account, 0, len(compact))
 	for _, item := range compact {
+		removeLegacySIWCSchedulerCatalog(item.Extra)
 		accounts = append(accounts, item.toServiceAccount())
 	}
 	return accounts, nil

@@ -156,6 +156,8 @@ export interface OpenAILoginStartRequest extends OpenAILoginCredentialRequest {
 }
 
 export interface OpenAILoginCreateRequest extends OpenAILoginCredentialRequest {
+  oauth_flow?: 'siwc'
+  account_id?: number
   email: string
   extra?: Record<string, unknown>
   mail_provider_id?: number | null
@@ -218,6 +220,8 @@ export interface OpenAILoginRefreshRequest {
 }
 
 export interface OpenAILoginReauthorizeRequest extends OpenAILoginCredentialRequest {
+  oauth_flow?: 'siwc'
+  account_id?: number
   email?: string
   mail_provider_id?: number | null
   mailbox_id?: number | null

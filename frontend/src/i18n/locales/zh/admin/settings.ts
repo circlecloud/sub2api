@@ -871,6 +871,11 @@ export default {
         imageObjectStorage: '对象存储'
       },
       openaiModelList: {
+        siwcTitle: 'Sign In With ChatGPT 模型列表',
+        siwcUnavailable: 'Sign In With ChatGPT 模型设置暂不可用。',
+        siwcLoadAccountsFailed: '加载 Sign In With ChatGPT 账号失败',
+        siwcEmpty: '请为 Sign In With ChatGPT 免费和付费列表各填写至少一个模型。',
+        siwcSaveUnconfirmed: '无法确认 Sign In With ChatGPT 模型列表已保存，请重试。',
         title: 'OpenAI 模型列表',
         description: '分别配置 Free 与 Paid OpenAI OAuth 账号可用模型，并可从候选账号远程拉取上游模型列表。',
         freeModelList: 'Free 模型列表',

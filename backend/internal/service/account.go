@@ -74,6 +74,8 @@ type Account struct {
 	excelParentPlanType      string
 	excelParentResolved      bool
 	excelDefaultModelMapping map[string]string
+	// SIWC model settings and parent identity are resolved for the current request.
+	siwcModelProjection *siwcModelProjection
 	// Antigravity inheritance is resolved into a request-local account copy.
 	antigravityResolvedModelMapping map[string]string
 	// Freeze the Excel policy used by a request when it enters the queue.
@@ -252,7 +254,7 @@ func (a *Account) IsSchedulableAt(now time.Time) bool {
 // 手动 Schedulable 开关:spark 影子拥有独立 spark 配额窗口,母账号 global 429(走 RateLimitResetAt)
 // 不应连坐 spark(否则重新耦合影子架构本应解耦的两条 429 道)。nil receiver 返回 false。
 func (a *Account) IsCredentialUsableForShadow() bool {
-	if a == nil || !a.IsActive() {
+	if a == nil || a.IsOpenAISiwc() || !a.IsActive() {
 		return false
 	}
 	now := time.Now()
@@ -699,6 +701,9 @@ func stringMappingFromRaw(raw any) map[string]string {
 }
 
 func (a *Account) GetModelMapping() map[string]string {
+	if a.siwcModelProjection != nil {
+		return a.siwcModelProjection.mapping
+	}
 	if a.Platform == PlatformAntigravity {
 		return antigravityEffectiveModelMapping(a)
 	}
@@ -919,6 +924,9 @@ func (a *Account) IsModelSupported(requestedModel string) bool {
 }
 
 func (a *Account) isModelMappingSupported(requestedModel string) bool {
+	if a.IsOpenAISiwc() {
+		return openAISiwcConfiguredModelSupported(a, requestedModel)
+	}
 	if a.UsesAntigravityIDE() {
 		_, err := ResolveAntigravityIDEModel(a, requestedModel)
 		return err == nil
@@ -1014,6 +1022,9 @@ func (a *Account) GetOpenAICompactMode() string {
 // OpenAICompactSupportKnown reports whether compact capability is known for this
 // account and, when known, whether it is supported.
 func (a *Account) OpenAICompactSupportKnown() (supported bool, known bool) {
+	if a.IsOpenAISiwc() {
+		return false, true
+	}
 	if a == nil || !a.IsOpenAI() {
 		return false, false
 	}
@@ -1499,17 +1510,27 @@ func (a *Account) IsOpenAIOAuth() bool {
 // inference protocol. Setup tokens share that forwarding contract but do not
 // participate in the refreshable OAuth credential lifecycle.
 func (a *Account) IsOpenAIOAuthLike() bool {
-	return a != nil && a.IsOpenAI() && (a.Type == AccountTypeOAuth || a.Type == AccountTypeSetupToken)
+	return a != nil && !a.IsOpenAISiwc() && a.IsOpenAI() && (a.Type == AccountTypeOAuth || a.Type == AccountTypeSetupToken)
+}
+
+// IsOpenAISiwc identifies Sign in with ChatGPT independently of token availability.
+// OAuth accounts without the explicit flow marker retain their Codex behavior.
+func (a *Account) IsOpenAISiwc() bool {
+	if a == nil || a.Platform != PlatformOpenAI || a.Type != AccountTypeOAuth {
+		return false
+	}
+	flow, err := NormalizeOpenAIOAuthFlow(a.GetCredential("oauth_flow"))
+	return err == nil && flow == "siwc"
 }
 
 // UsesOpenAICodexProtocol preserves legacy OpenAI gateway OAuth routing for
 // accounts whose platform is implicit, while adding OpenAI SetupToken.
 func (a *Account) UsesOpenAICodexProtocol() bool {
-	return a != nil && (a.Type == AccountTypeOAuth || a.IsOpenAIOAuthLike())
+	return a != nil && !a.IsOpenAISiwc() && (a.Type == AccountTypeOAuth || a.IsOpenAIOAuthLike())
 }
 
 func (a *Account) IsOpenAIChatGPTSubscription() bool {
-	if !a.IsOpenAIOAuth() {
+	if a.IsOpenAISiwc() || !a.IsOpenAIOAuth() {
 		return false
 	}
 	switch a.GetOpenAIPlanType() {
@@ -3504,15 +3525,21 @@ func (a *Account) IsBasispointsExcelShadow() bool {
 }
 
 func (a *Account) IsSparkShadow() bool {
-	return a.IsShadow() && a.QuotaDimensionOrDefault() == QuotaDimensionSpark
+	return a.IsShadow() && a.UpstreamProtocolOrDefault() == UpstreamProtocolDefault && a.QuotaDimensionOrDefault() == QuotaDimensionSpark
 }
 
-// ResourceAccountID keeps the route identity separate from Excel's shared resources.
+// IsSIWCShadow identifies an independently authorized SIWC route with a resource parent.
+func (a *Account) IsSIWCShadow() bool {
+	return a.IsShadow() && *a.ParentAccountID > 0 && *a.ParentAccountID != a.ID &&
+		a.UpstreamProtocolOrDefault() == UpstreamProtocolSIWC && a.QuotaDimensionOrDefault() == QuotaDimensionGlobal && a.IsOpenAISiwc()
+}
+
+// ResourceAccountID returns the parent that owns resources shared by Excel and SIWC routes.
 func (a *Account) ResourceAccountID() int64 {
 	if a == nil {
 		return 0
 	}
-	if a.IsBasispointsExcelShadow() {
+	if a.IsBasispointsExcelShadow() || a.IsSIWCShadow() {
 		return *a.ParentAccountID
 	}
 	return a.ID
@@ -3521,8 +3548,11 @@ func (a *Account) ResourceAccountID() int64 {
 // IsShadow 报告账号是否为影子账号（parent_account_id 非空）。
 func (a *Account) IsShadow() bool { return a != nil && a.ParentAccountID != nil }
 
-// IsCredentialShadow 语义别名，供「凭据消费者跳过影子」处使用（管理/后台 OAuth 路径）。
-func (a *Account) IsCredentialShadow() bool { return a.IsShadow() }
+// IsCredentialShadow reports Excel and Spark routes that inherit the parent's credentials.
+func (a *Account) IsCredentialShadow() bool {
+	protocol := a.UpstreamProtocolOrDefault()
+	return a.IsShadow() && (protocol == UpstreamProtocolDefault || protocol == UpstreamProtocolExcel)
+}
 
 // QuotaDimensionOrDefault 返回账号的用量维度，未设置时回退 "global"。
 func (a *Account) QuotaDimensionOrDefault() string {

@@ -5,7 +5,7 @@
 
 import { apiClient, buildApiUrl } from '../client'
 import { ADMIN_UI_REQUEST_HEADER } from '@/api/adminUIRequest'
-import type { IntelligenceTestEvent } from '@/types'
+import type { IntelligenceTestEvent, OpenAISiwcCreateShadowOptions } from '@/types'
 
 /** Streaming requests use the server's bounded deadline, not the JSON client's timeout. */
 export async function testIntelligence(id: number, requestModel: string, signal: AbortSignal, onEvent: (event: IntelligenceTestEvent) => void, upstreamModel?: string): Promise<void> {
@@ -188,7 +188,7 @@ export interface AccountBatchDeletePreviewAccount {
   platform: string
   type: string
   parent_account_id?: number | null
-  upstream_protocol?: 'default' | 'excel'
+  upstream_protocol?: Account['upstream_protocol']
   is_shadow: boolean
 }
 
@@ -369,6 +369,11 @@ export async function getById(id: number, signal?: AbortSignal): Promise<Account
   const { data } = signal
     ? await apiClient.get<Account>(`/admin/accounts/${id}`, { signal })
     : await apiClient.get<Account>(`/admin/accounts/${id}`)
+  return data
+}
+
+export async function prepareOpenAISiwcParent(id: number): Promise<Account> {
+  const { data } = await apiClient.get<Account>(`/admin/accounts/${id}`, { params: { prepare_siwc_parent: 1 } })
   return data
 }
 
@@ -703,6 +708,52 @@ export async function exchangeCode(
   exchangeData: { session_id: string; code: string; state?: string; proxy_id?: number; client_id?: string }
 ): Promise<Record<string, unknown>> {
   const { data } = await apiClient.post<Record<string, unknown>>(endpoint, exchangeData)
+  return data
+}
+
+export interface OpenAISiwcAuthURL {
+  auth_url: string
+  session_id: string
+  client_id: string
+  redirect_uri: string
+  oauth_flow: 'siwc'
+  account_id?: number
+  agent_name: string
+}
+
+type OpenAISiwcAccountTarget =
+  | { account_id: number; create_shadow?: never }
+  | { create_shadow: OpenAISiwcCreateShadowOptions; account_id?: never }
+
+export type OpenAISiwcRefreshRequest = OpenAISiwcAccountTarget & {
+  oauth_flow: 'siwc'
+  refresh_token: string
+  client_id?: string
+  proxy_id?: number | null
+}
+
+export async function generateOpenAISiwcAuthUrl(target: number | OpenAISiwcCreateShadowOptions, proxyId?: number | null): Promise<OpenAISiwcAuthURL> {
+  const accountTarget: OpenAISiwcAccountTarget = typeof target === 'number' ? { account_id: target } : { create_shadow: target }
+  const { data } = await apiClient.post<OpenAISiwcAuthURL>('/admin/openai/generate-auth-url', {
+    oauth_flow: 'siwc', ...accountTarget, ...(proxyId ? { proxy_id: proxyId } : {})
+  })
+  return data
+}
+
+export async function exchangeOpenAISiwcCode(accountId: number | undefined, sessionId: string, callbackUrl: string, signal?: AbortSignal): Promise<Account> {
+  const { data } = await apiClient.post<Account>('/admin/openai/exchange-code', {
+    oauth_flow: 'siwc', ...(accountId !== undefined ? { account_id: accountId } : {}), session_id: sessionId, callback_url: callbackUrl
+  }, signal ? { signal } : undefined)
+  return data
+}
+
+export async function importOpenAISiwcRefreshToken(payload: OpenAISiwcRefreshRequest, signal?: AbortSignal): Promise<Account> {
+  const { data } = await apiClient.post<Account>('/admin/openai/refresh-token', payload, signal ? { signal } : undefined)
+  return data
+}
+
+export async function revokeOpenAISiwcAuthorization(accountId: number): Promise<Account> {
+  const { data } = await apiClient.post<Account>(`/admin/openai/accounts/${accountId}/revoke`)
   return data
 }
 
@@ -1292,10 +1343,11 @@ export interface OpenAIQuotaRefreshResult extends OpenAIQuotaUsage {
 }
 
 /** Atomically update only the local Codex credit-usage permission. */
-export async function setOpenAIAllowCredits(id: number, allowCredits: boolean): Promise<Account> {
-  const { data } = await apiClient.put<Account>(`/admin/accounts/${id}/openai-credits`, {
-    allow_credits: allowCredits
-  })
+export function setOpenAIAllowCredits(id: number, allowCredits: boolean): Promise<Account>
+export function setOpenAIAllowCredits(id: number, allowCredits: boolean, shadowID: number): Promise<{ allow_credits: boolean }>
+export async function setOpenAIAllowCredits(id: number, allowCredits: boolean, shadowID?: number): Promise<Account | { allow_credits: boolean }> {
+  const path = `/admin/accounts/${id}/openai-credits${siwcUsageSourceQuery(shadowID)}`
+  const { data } = await apiClient.put<Account | { allow_credits: boolean }>(path, { allow_credits: allowCredits })
   return data
 }
 
@@ -1308,9 +1360,13 @@ export async function setOpenAIAllowCredits(id: number, allowCredits: boolean): 
  * API consumers; the panel always wants the snapshot persisted, so it has no
  * client binding here.
  */
-export async function refreshOpenAIQuota(id: number): Promise<OpenAIQuotaRefreshResult> {
+function siwcUsageSourceQuery(shadowID?: number): string {
+  return shadowID === undefined ? '' : `?siwc_shadow_id=${encodeURIComponent(shadowID)}`
+}
+
+export async function refreshOpenAIQuota(id: number, shadowID?: number): Promise<OpenAIQuotaRefreshResult> {
   const { data } = await apiClient.post<OpenAIQuotaRefreshResult>(
-    `/admin/openai/accounts/${id}/quota/refresh`
+    `/admin/openai/accounts/${id}/quota/refresh${siwcUsageSourceQuery(shadowID)}`
   )
   return data
 }
@@ -1323,9 +1379,9 @@ export async function refreshOpenAIQuota(id: number): Promise<OpenAIQuotaRefresh
  * timeout: aborting locally would report a successful consumption as a failure
  * and invite a retry that spends a second credit.
  */
-export async function resetOpenAIQuota(id: number): Promise<OpenAIQuotaResetResult> {
+export async function resetOpenAIQuota(id: number, shadowID?: number): Promise<OpenAIQuotaResetResult> {
   const { data } = await apiClient.post<OpenAIQuotaResetResult>(
-    `/admin/openai/accounts/${id}/reset-quota`,
+    `/admin/openai/accounts/${id}/reset-quota${siwcUsageSourceQuery(shadowID)}`,
     undefined,
     { timeout: 90_000 }
   )
@@ -1488,17 +1544,18 @@ export async function refreshOpenCodeGoUsage(id: number): Promise<OpenCodeGoUsag
   return data
 }
 
-export async function refreshOpenAIReferrals(id: number): Promise<OpenAIReferralRefreshResult> {
-  const { data } = await apiClient.post<OpenAIReferralRefreshResult>(`/admin/openai/accounts/${id}/referrals/refresh`)
+export async function refreshOpenAIReferrals(id: number, shadowID?: number): Promise<OpenAIReferralRefreshResult> {
+  const { data } = await apiClient.post<OpenAIReferralRefreshResult>(`/admin/openai/accounts/${id}/referrals/refresh${siwcUsageSourceQuery(shadowID)}`)
   return data
 }
 
 export async function sendOpenAIReferralInvite(
   id: number,
-  payload: { email: string; program_id: string; confirmed: boolean }
+  payload: { email: string; program_id: string; confirmed: boolean },
+  shadowID?: number
 ): Promise<OpenAIReferralSendResult> {
   const { data } = await apiClient.post<OpenAIReferralSendResult>(
-    `/admin/openai/accounts/${id}/referrals/invite`,
+    `/admin/openai/accounts/${id}/referrals/invite${siwcUsageSourceQuery(shadowID)}`,
     payload,
     { timeout: 90_000 }
   )
@@ -1510,6 +1567,7 @@ export const accountsAPI = {
   listWithEtag,
   getUpstreamBillingRatesWithEtag,
   getById,
+  prepareOpenAISiwcParent,
   create,
   duplicate,
   update,
@@ -1541,6 +1599,10 @@ export const accountsAPI = {
   generateAuthUrl,
   exchangeCode,
   exchangeOpenAIWebOAuthCode,
+  generateOpenAISiwcAuthUrl,
+  exchangeOpenAISiwcCode,
+  importOpenAISiwcRefreshToken,
+  revokeOpenAISiwcAuthorization,
   refreshOpenAIToken,
   batchCreate,
   batchUpdateCredentials,

@@ -1,7 +1,75 @@
 <template>
+  <DefineProxyFields>
+    <div v-if="canEditProxy">
+      <div class="mb-1 flex items-center gap-2">
+        <label class="input-label mb-0">{{ t('admin.accounts.proxy') }}</label>
+        <ProxyAdBanner v-if="!isSIWC" />
+      </div>
+      <ProxySelector v-model="form.proxy_id" :proxies="proxies" />
+      <p v-if="proxyPoolConfigInvalid" data-testid="proxy-pool-config-error" role="alert" class="mt-2 text-sm text-red-600 dark:text-red-400">{{ t('admin.accounts.proxyPool.invalidConfig') }}</p>
+      <div v-if="selectedProxy?.protocol === 'pool'" class="mt-3 rounded-lg border border-gray-200 p-3 dark:border-dark-600">
+        <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div>
+            <div class="mb-1 flex items-center gap-2">
+              <label for="edit-account-proxy-pool-count" class="input-label mb-0">{{ t('admin.accounts.proxyPool.count') }}</label>
+              <HelpTooltip v-if="isSIWC" :content="t('admin.accounts.proxyPool.balanceHint')" trigger="both" trigger-class="inline-flex shrink-0" @visibility-change="proxyPoolHelpOpen.count = $event">
+                <template #trigger="{ expanded, tooltipId, toggle, close }">
+                  <button
+                    type="button"
+                    data-testid="siwc-proxy-pool-count-help"
+                    :aria-label="t('admin.accounts.proxyPool.count')"
+                    :aria-controls="tooltipId"
+                    :aria-describedby="tooltipId"
+                    :aria-expanded="expanded"
+                    class="inline-flex h-4 w-4 cursor-help items-center justify-center rounded-full bg-gray-200 text-xs text-gray-500 hover:bg-gray-300 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary-500 dark:bg-dark-600 dark:text-gray-400 dark:hover:bg-dark-500"
+                    @click.stop="toggle"
+                    @keydown.esc="closeProxyPoolHelp($event, expanded, close)"
+                  >?</button>
+                </template>
+              </HelpTooltip>
+            </div>
+            <input id="edit-account-proxy-pool-count" v-model.number="proxyPoolCount" :aria-describedby="isSIWC ? 'edit-account-proxy-pool-count-hint' : undefined" type="number" min="0" max="256" step="1" class="input" />
+            <span v-if="isSIWC" id="edit-account-proxy-pool-count-hint" class="sr-only">{{ t('admin.accounts.proxyPool.balanceHint') }}</span>
+          </div>
+          <div>
+            <div class="mb-1 flex items-center gap-2">
+              <label for="edit-account-proxy-pool-concurrency" class="input-label mb-0">{{ t('admin.accounts.proxyPool.concurrency') }}</label>
+              <HelpTooltip v-if="isSIWC" :content="t('admin.accounts.proxyPool.concurrencyHint')" trigger="both" trigger-class="inline-flex shrink-0" @visibility-change="proxyPoolHelpOpen.concurrency = $event">
+                <template #trigger="{ expanded, tooltipId, toggle, close }">
+                  <button
+                    type="button"
+                    data-testid="siwc-proxy-pool-concurrency-help"
+                    :aria-label="t('admin.accounts.proxyPool.concurrency')"
+                    :aria-controls="tooltipId"
+                    :aria-describedby="tooltipId"
+                    :aria-expanded="expanded"
+                    class="inline-flex h-4 w-4 cursor-help items-center justify-center rounded-full bg-gray-200 text-xs text-gray-500 hover:bg-gray-300 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary-500 dark:bg-dark-600 dark:text-gray-400 dark:hover:bg-dark-500"
+                    @click.stop="toggle"
+                    @keydown.esc="closeProxyPoolHelp($event, expanded, close)"
+                  >?</button>
+                </template>
+              </HelpTooltip>
+            </div>
+            <input id="edit-account-proxy-pool-concurrency" v-model.number="proxyPoolConcurrency" :aria-describedby="isSIWC ? 'edit-account-proxy-pool-concurrency-hint' : undefined" type="number" min="0" max="256" step="1" class="input" />
+            <span v-if="isSIWC" id="edit-account-proxy-pool-concurrency-hint" class="sr-only">{{ t('admin.accounts.proxyPool.concurrencyHint') }}</span>
+            <p v-if="!isSIWC" class="input-hint">{{ t('admin.accounts.proxyPool.concurrencyHint') }}</p>
+          </div>
+        </div>
+        <div class="mt-2 flex flex-wrap gap-3 text-xs text-gray-500 dark:text-gray-400">
+          <span data-testid="proxy-pool-effective-concurrency">{{ t('admin.accounts.proxyPool.effectiveConcurrency', { value: effectiveProxyPoolConcurrency }) }}</span>
+          <span v-if="currentProxyPoolAssignmentSummary" data-testid="proxy-pool-assignment-summary">
+            {{ t('admin.accounts.proxyPool.assigned', { assigned: currentProxyPoolAssignmentSummary.assignedCount, desired: proxyPoolCount }) }}
+          </span>
+          <span v-if="currentProxyPoolAssignmentSummary?.assignment.status === 'degraded'" data-testid="proxy-pool-assignment-status" class="text-amber-600 dark:text-amber-400">{{ t('admin.accounts.proxyPool.degraded') }}</span>
+        </div>
+        <p v-if="!isSIWC" class="mt-2 text-xs text-gray-500 dark:text-gray-400">{{ t('admin.accounts.proxyPool.balanceHint') }}</p>
+      </div>
+    </div>
+  </DefineProxyFields>
   <BaseDialog
     :show="show"
     :title="t('admin.accounts.editAccount')"
+    :close-on-escape="!isSIWC || !proxyPoolHelpExpanded"
     width="wide"
     @close="handleClose"
   >
@@ -12,14 +80,33 @@
       class="space-y-5"
     >
       <div v-if="isShadow" data-testid="shadow-inheritance-info" class="rounded-lg border border-blue-200 bg-blue-50 p-4 text-sm dark:border-blue-800 dark:bg-blue-900/20">
-        <p>{{ t('admin.accounts.parentAccount') }}: #{{ account.parent_account_id }}</p>
-        <p>{{ t('admin.accounts.upstreamProtocol') }}: {{ isExcelShadow ? t('admin.accounts.excelShadow') : t('admin.accounts.defaultProtocol') }}</p>
+        <p>
+          {{ t('admin.accounts.parentAccount') }}: #{{ account.parent_account_id }}
+          <span v-if="isSIWC && account.parent_email" class="ml-1">{{ account.parent_email }}</span>
+        </p>
+        <div v-if="isSIWC" class="flex flex-wrap items-center gap-2" data-testid="siwc-parent-attributes">
+          <span>{{ t('admin.accounts.upstreamProtocol') }}:</span>
+          <PlatformTypeBadge
+            :platform="account.platform"
+            :type="account.type"
+            :upstream-protocol="account.upstream_protocol"
+            :plan-type="account.parent_plan_type"
+            :privacy-mode="account.parent_privacy_mode"
+            :subscription-expires-at="account.parent_subscription_expires_at"
+            :compact-state="getOpenAIParentCompactState(account)"
+            :compact-checked-at="account.parent_openai_compact_checked_at"
+          />
+        </div>
+        <p v-else>{{ t('admin.accounts.upstreamProtocol') }}: {{ isExcelShadow ? t('admin.accounts.excelShadow') : t('admin.accounts.defaultProtocol') }}</p>
         <p v-if="isSparkShadow">{{ t('admin.accounts.sparkShadow') }}</p>
-        <p v-if="!isExcelShadow" class="mt-2">{{ t('admin.accounts.shadowCredentialInheritance') }}</p>
+        <p v-if="!isExcelShadow && !isSIWC" class="mt-2">{{ t('admin.accounts.shadowCredentialInheritance') }}</p>
+        <p v-if="siwcAuthorizationWarning" role="status" class="mt-2 text-amber-700 dark:text-amber-300">
+          {{ t(siwcAuthorizationWarning) }}
+        </p>
       </div>
       <div>
         <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
-          <label class="input-label mb-0">{{ t('common.name') }}</label>
+          <label for="edit-account-name" class="input-label mb-0">{{ t('common.name') }}</label>
           <UpstreamGroupSyncButton
             v-if="account.type === 'apikey' || (account.platform === 'antigravity' && account.type === 'upstream')"
             v-model:name="form.name"
@@ -30,14 +117,15 @@
             @update:auto="setUpstreamGroupSync"
           />
         </div>
-        <input v-model="form.name" type="text" required class="input" data-tour="edit-account-form-name" />
+        <input id="edit-account-name" v-model="form.name" type="text" required class="input" data-tour="edit-account-form-name" />
         <p v-if="account.type === 'apikey' && upstreamGroupSyncEnabled" class="input-hint">
           {{ t('admin.accounts.upstreamBilling.autoSyncGroupHint') }}
         </p>
       </div>
       <div>
-        <label class="input-label">{{ t('admin.accounts.notes') }}</label>
+        <label for="edit-account-notes" class="input-label">{{ t('admin.accounts.notes') }}</label>
         <textarea
+          id="edit-account-notes"
           v-model="form.notes"
           rows="3"
           class="input"
@@ -921,7 +1009,7 @@
       <div
         v-if="(account.platform === 'openai' && (account.type === 'oauth' || isOpenAILoginAccount)) || (account.platform === 'grok' && account.type === 'oauth')"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
-        :data-testid="account.platform === 'grok' ? 'grok-model-settings' : undefined"
+        :data-testid="account.platform === 'grok' ? 'grok-model-settings' : 'openai-model-settings'"
       >
         <label class="input-label">{{ t('admin.accounts.modelRestriction') }}</label>
 
@@ -1005,9 +1093,10 @@
             :account-id="account?.id"
             :account-type="account?.type || null"
             :available-models="effectiveAvailableModels"
-            :show-sync-button="account.platform !== 'grok' || !account.id"
+            :show-sync-button="!isSIWC && (account.platform !== 'grok' || !account.id)"
             :show-upstream-models-button="canFetchUpstreamModels"
             :upstream-models-loading="fetchingUpstreamModels"
+            :model-draft-key="String(show)"
             @upstream-catalog="acceptExcelUpstreamCatalog"
             @fetch-upstream-models="fetchUpstreamModelsIntoWhitelist"
             @upstream-sync-finished="refreshGrokDiagnostics"
@@ -1757,6 +1846,8 @@
         </div>
       </div>
 
+      <fieldset v-if="!isSIWC" :disabled="isShadow && !isExcelShadow" class="min-w-0 space-y-5" data-testid="shadow-runtime-settings">
+      <ExcelFastBillingFields v-if="isExcelShadow" v-model="excelFastBillingConfig" />
       <!-- Temp Unschedulable Rules -->
       <div class="border-t border-gray-200 pt-4 dark:border-dark-600 space-y-4">
         <div class="mb-3 flex items-center justify-between">
@@ -1947,6 +2038,7 @@
       </div>
 
 
+      <template v-if="!isExcelShadow">
       <div
         v-if="supportsAccountSchedulingThresholdOverride"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
@@ -2012,13 +2104,10 @@
         </div>
       </div>
 
-      <div v-if="!isSparkShadow">
-        <div class="mb-1 flex items-center gap-2">
-          <label class="input-label mb-0">{{ t('admin.accounts.proxy') }}</label>
-          <ProxyAdBanner />
-        </div>
-        <ProxySelector v-model="form.proxy_id" :proxies="proxies" />
-      </div>
+      </template>
+      </fieldset>
+
+      <ReuseProxyFields />
 
       <UpstreamRequestIdHeaderField
         v-if="!isShadow"
@@ -2046,7 +2135,7 @@
           <input
             v-model.number="form.priority"
             type="number"
-            min="1"
+            :min="isSIWC ? undefined : 1"
             class="input"
             data-tour="account-form-priority"
           />
@@ -2054,7 +2143,9 @@
         </div>
         <div>
           <label class="input-label">{{ t('admin.accounts.billingRateMultiplier') }}</label>
+          <p v-if="isSIWC" class="input-hint">{{ t('admin.accounts.parentAccount') }}</p>
           <input
+            v-else
             v-model.number="form.rate_multiplier"
             type="number"
             min="0"
@@ -2063,7 +2154,7 @@
             data-testid="account-rate-multiplier"
             :disabled="upstreamBillingRateSyncEnabled"
           />
-          <p v-if="!upstreamBillingRateSyncEnabled" class="input-hint">
+          <p v-if="!isSIWC && !upstreamBillingRateSyncEnabled" class="input-hint">
             {{ t(isShadow ? 'admin.accounts.shadowBillingRateMultiplierHint' : 'admin.accounts.billingRateMultiplierHint') }}
           </p>
         </div>
@@ -2109,9 +2200,21 @@
         </p>
       </div>
 
+      <!-- OpenAI images: account-local size tier routing -->
+      <div
+        v-if="account?.platform === 'openai' && !isSIWC"
+        class="border-t border-gray-200 pt-4 dark:border-dark-600"
+      >
+        <OpenAIImageSizeTiersField
+          v-model="openAIImageSizeTiers"
+          :disabled="!canEditOpenAIImageSizeTiers"
+        />
+      </div>
+
+      <fieldset v-if="!isExcelShadow && !isSIWC" :disabled="isShadow" class="min-w-0 space-y-5" data-testid="shadow-openai-settings">
       <!-- OpenAI 自动透传开关（OAuth/API Key） -->
       <div
-        v-if="account?.platform === 'openai' && (account?.type === 'oauth' || account?.type === 'setup-token' || account?.type === 'apikey')"
+        v-if="showOpenAICompatibilityControls"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
       >
         <div class="flex items-center justify-between">
@@ -2747,7 +2850,7 @@
 
       <!-- OpenAI 订阅档位手动覆盖（Free/K12/Team/Plus/ProLite/Pro），仅 OAuth 非影子账号 -->
       <div
-        v-if="account?.platform === 'openai' && account?.type === 'oauth' && !isSparkShadow"
+        v-if="account?.platform === 'openai' && account?.type === 'oauth' && !isShadow"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
       >
         <div class="flex items-center justify-between gap-4">
@@ -2763,6 +2866,9 @@
         </div>
       </div>
 
+      </fieldset>
+
+      <template v-if="!isExcelShadow && !isSIWC">
       <div
         v-if="supportsOpenAICompactConfig"
         class="border-t border-gray-200 pt-4 dark:border-dark-600 space-y-4"
@@ -2821,7 +2927,8 @@
         </div>
       </div>
 
-      <div>
+      </template>
+      <div v-if="!isOpenAILoginAccount">
         <div class="flex items-center justify-between">
           <div>
             <label class="input-label mb-0">{{
@@ -2833,6 +2940,8 @@
           </div>
           <button
             type="button"
+            :aria-label="t('admin.accounts.autoPauseOnExpired')"
+            :aria-pressed="autoPauseOnExpired"
             @click="autoPauseOnExpired = !autoPauseOnExpired"
             :class="[
               'relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2',
@@ -2936,7 +3045,7 @@
       </div>
 
       <div
-        v-if="account?.platform === 'openai' && account?.type === 'oauth' && !isSparkShadow"
+        v-if="account?.platform === 'openai' && account?.type === 'oauth' && !isShadow"
         class="space-y-4 border-t border-gray-200 pt-4 dark:border-dark-600"
         data-testid="auto-reset-credit-settings"
       >
@@ -3379,7 +3488,7 @@
       <div class="border-t border-gray-200 pt-4 dark:border-dark-600">
         <div>
           <label class="input-label">{{ t('common.status') }}</label>
-          <Select v-model="form.status" :options="statusOptions" />
+          <Select v-model="form.status" :options="statusOptions" :aria-label="t('common.status')" data-testid="account-status" />
         </div>
 
         <!-- Mixed Scheduling (only for antigravity accounts, read-only in edit mode) -->
@@ -3467,6 +3576,39 @@
         data-tour="account-form-groups"
       />
 
+      <div v-if="!isSIWC" class="border-t border-gray-200 pt-4 dark:border-dark-600">
+        <div class="mb-3">
+          <h3 class="input-label mb-1 text-base font-semibold">{{ t('admin.accounts.rawAccountPreview.title') }}</h3>
+          <p class="text-xs text-gray-500 dark:text-gray-400">
+            {{ t('admin.accounts.rawAccountPreview.description') }}
+          </p>
+        </div>
+        <div class="grid gap-4 lg:grid-cols-2">
+          <div>
+            <label class="input-label">{{ t('admin.accounts.rawAccountPreview.credentials') }}</label>
+            <textarea
+              :value="rawAccountCredentialsPreview"
+              readonly
+              rows="10"
+              data-testid="raw-account-credentials-preview"
+              class="input w-full resize-y font-mono text-xs leading-relaxed"
+              spellcheck="false"
+            />
+          </div>
+          <div>
+            <label class="input-label">{{ t('admin.accounts.rawAccountPreview.extra') }}</label>
+            <textarea
+              :value="rawAccountExtraPreview"
+              readonly
+              rows="10"
+              data-testid="raw-account-extra-preview"
+              class="input w-full resize-y font-mono text-xs leading-relaxed"
+              spellcheck="false"
+            />
+          </div>
+        </div>
+      </div>
+
     </form>
 
     <template #footer>
@@ -3521,7 +3663,13 @@
 </template>
 
 <script setup lang="ts">
+import { getAccountEditCapabilities, isExcelAccount } from '@/utils/accountEditCapabilities'
+import ExcelFastBillingFields, { normalizeExcelFastBilling, type ExcelFastBillingConfig } from './ExcelFastBillingFields.vue'
+import IntelligenceDetectionFields from './IntelligenceDetectionFields.vue'
+import { activeIntelligenceEngine, intelligenceAccountConfigKey } from '@/utils/intelligenceEngine'
+import { intelligenceAccountPayload, isIntelligenceEligible, validateIntelligenceAccount, type IntelligenceAccountConfig } from '@/utils/openaiIntelligenceDetection'
 import { ref, reactive, computed, watch, nextTick, onBeforeUnmount, onMounted } from 'vue'
+import { createReusableTemplate } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { useGoogleSettingsStore } from '@/stores/googleSettings'
@@ -3550,9 +3698,10 @@ import type {
   TempUnschedulableScope
 } from '@/types'
 import FireFlyAuthFields from './FireFlyAuthFields.vue'
-import { normalizeExcelFastBilling, type ExcelFastBillingConfig } from './ExcelFastBillingFields.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
+import GroupSelector from '@/components/common/GroupSelector.vue'
+import ProxySelector from '@/components/common/ProxySelector.vue'
 import Select from '@/components/common/Select.vue'
 import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import UpstreamRequestIdHeaderField from '@/components/account/UpstreamRequestIdHeaderField.vue'
@@ -3640,8 +3789,6 @@ import {
 import { extractApiErrorMessage, extractI18nErrorMessage } from '@/utils/apiError'
 import { createStableObjectKeyResolver } from '@/utils/stableObjectKey'
 import { supportsAccountQuota } from '@/utils/accountQuota'
-import { getAccountEditCapabilities, isExcelAccount } from '@/utils/accountEditCapabilities'
-import { isOpenAIWebAccount } from '@/utils/openaiWebAccount'
 import { buildTempUnschedRules } from '@/utils/tempUnschedRules'
 import { getAccountExpiryTimestamp } from '@/components/account/accountExpiry'
 import { allSelectedGroupsEnableLongContextPricing } from '@/components/account/longContextBilling'
@@ -3659,7 +3806,9 @@ import {
   isValidWildcardPattern,
   commonErrorCodes,
 } from '@/composables/useModelWhitelist'
-import { isOpenAIWebAccount, isOpenAIBackendOnlyWebAccount, isOpenAIWebAccountType, supportsOpenAICredits } from '@/utils/openaiWebAccount'
+import { isOpenAIWebAccount, isOpenAIBackendOnlyWebAccount, supportsOpenAICredits } from '@/utils/openaiWebAccount'
+import { isOpenAISiwcAccount, getOpenAIParentCompactState, getSIWCAuthorizationWarningKey } from '@/utils/openaiSiwc'
+import PlatformTypeBadge from '@/components/common/PlatformTypeBadge.vue'
 import {
   OPENAI_WS_MODE_CTX_POOL,
   OPENAI_WS_MODE_OFF,
@@ -3688,6 +3837,15 @@ const { t } = useI18n()
 const appStore = useAppStore()
 const googleSettingsStore = useGoogleSettingsStore()
 const browserTimeZone = getBrowserTimeZone()
+const [DefineProxyFields, ReuseProxyFields] = createReusableTemplate()
+const proxyPoolHelpOpen = reactive({ count: false, concurrency: false })
+const proxyPoolHelpExpanded = computed(() => proxyPoolHelpOpen.count || proxyPoolHelpOpen.concurrency)
+const closeProxyPoolHelp = (event: KeyboardEvent, expanded: boolean, close: () => void) => {
+  if (!expanded) return
+  event.preventDefault()
+  event.stopPropagation()
+  close()
+}
 
 const selectableGroups = computed(() => {
   const groups = new Map<number, Group>(props.groups.map(group => [group.id, group]))
@@ -3700,9 +3858,10 @@ const selectableGroups = computed(() => {
   return Array.from(groups.values())
 })
 
-// 所有影子继承母账号凭证和代理；Excel 还共享母账号资源与用量。
 const isShadow = computed(() => props.account?.parent_account_id != null)
 const isExcelShadow = computed(() => isExcelAccount(props.account))
+const isSIWC = computed(() => isOpenAISiwcAccount(props.account))
+const siwcAuthorizationWarning = computed(() => getSIWCAuthorizationWarningKey(props.account))
 const canEditOpenAIImageSizeTiers = computed(() => isOpenAIImageSizeTiersEditable(props.account))
 const canEditProxy = computed(() => getAccountEditCapabilities(props.account ? [props.account] : []).can_edit_proxy)
 const isSparkShadow = computed(() => isShadow.value && props.account?.quota_dimension === 'spark')
@@ -4028,8 +4187,10 @@ const acceptExcelUpstreamCatalog = (catalog: SyncUpstreamModelsResult) => {
   availableModelsLoadSeq.value++
   excelUpstreamCatalog.value = catalog
 }
-const upstreamAvailableModels = ref<string[] | null>(null)
+const upstreamModelOptions = ref<Array<{ value: string; label: string }> | null>(null)
+const upstreamAvailableModels = computed(() => upstreamModelOptions.value?.map(model => model.value) ?? null)
 const availableModelsLoadSeq = ref(0)
+let editSession = 0
 const DEFAULT_POOL_MODE_RETRY_COUNT = 3
 const MAX_POOL_MODE_RETRY_COUNT = 10
 const DEFAULT_POOL_MODE_RETRY_STATUS_CODES = [401, 403, 429]
@@ -4080,7 +4241,7 @@ const headerOverrideRows = ref<HeaderOverrideRow[]>([])
 // 身份上报变量仅 api_key 账号可用：OAuth 订阅上游不能收到网关用户身份
 const headerOverrideAllowVariables = computed(() => props.account?.type === 'apikey')
 const headerOverrideCapable = computed(
-  () => !!props.account && isHeaderOverrideCapable(props.account.platform, props.account.type)
+  () => !!props.account && !isSIWC.value && isHeaderOverrideCapable(props.account.platform, props.account.type)
 )
 
 // Grok OAuth 自定义上游地址（仅转发端点；OAuth 授权/令牌刷新不受影响）
@@ -4230,6 +4391,8 @@ watch(
 
 onBeforeUnmount(() => {
   resetGrokDiagnostics()
+  availableModelsLoadSeq.value++
+  editSession++
 })
 
 // Grok Free OAuth accounts use client-tool prompt caching by default. Keep an
@@ -4665,7 +4828,7 @@ const showOpenAICompatibilityControls = computed(
 const supportsOpenAICompactConfig = computed(() => showOpenAICompatibilityControls.value)
 const effectiveOpenAIPassthroughEnabled = computed(
   () => props.account?.platform === 'openai' &&
-    !isExcelShadow.value &&
+    !isExcelShadow.value && !isSIWC.value &&
     openaiPassthroughEnabled.value &&
     !usesOpenAIChatCompletionsUpstreamProtocol.value
 )
@@ -4709,9 +4872,24 @@ const openAIAvailableModels = computed(() => {
   }
   return []
 })
+const effectiveAvailableModels = computed(() => {
+  if (isExcelShadow.value && excelUpstreamCatalog.value) {
+    const catalog = excelUpstreamCatalog.value
+    return catalog.models.map(id => ({ value: id, label: catalog.metadata?.[id]?.display_name || id }))
+  }
+  if (isSIWC.value) return upstreamModelOptions.value ?? []
+  return upstreamAvailableModels.value ?? openAIAvailableModels.value
+})
+const canFetchUpstreamModels = computed(() => Boolean(props.account?.id) && props.account?.platform !== 'grok' && !isExcelShadow.value)
 
-const normalizeUpstreamModelIds = (models: Array<{ id?: string }>): string[] => {
-  return Array.from(new Set(models.map(model => model.id?.trim()).filter((id): id is string => Boolean(id))))
+const applyUpstreamAvailableModels = (models: Array<{ id?: string; display_name?: string }>) => {
+  const labels = new Map<string, string>()
+  for (const model of models) {
+    const id = model.id?.trim()
+    if (id && !labels.has(id)) labels.set(id, model.display_name?.trim() || id)
+  }
+  upstreamModelOptions.value = Array.from(labels, ([value, label]) => ({ value, label }))
+  return [...labels.keys()]
 }
 
 const loadOpenAIOAuthAvailableModels = async (account: Account) => {
@@ -4723,35 +4901,37 @@ const loadOpenAIOAuthAvailableModels = async (account: Account) => {
   const seq = availableModelsLoadSeq.value + 1
   availableModelsLoadSeq.value = seq
   try {
-    const models = await adminAPI.accounts.getAvailableModels(account.id)
-    if (availableModelsLoadSeq.value !== seq) return
-    upstreamAvailableModels.value = normalizeUpstreamModelIds(models)
+    const models = isOpenAISiwcAccount(account)
+      ? await adminAPI.accounts.getAvailableModels(account.id, { refresh: true })
+      : await adminAPI.accounts.getAvailableModels(account.id)
+    if (availableModelsLoadSeq.value !== seq || !props.show || props.account?.id !== account.id) return
+    applyUpstreamAvailableModels(models)
   } catch {
     if (availableModelsLoadSeq.value === seq) {
-      upstreamAvailableModels.value = null
+      upstreamModelOptions.value = null
     }
   }
 }
 
 const fetchUpstreamModelsIntoWhitelist = async () => {
-  if (!props.account || !canFetchUpstreamModels.value || fetchingUpstreamModels.value) return
+  if (!props.show || !props.account || !canFetchUpstreamModels.value || fetchingUpstreamModels.value) return
 
   const seq = ++availableModelsLoadSeq.value
   const accountId = props.account.id
+  const current = () => availableModelsLoadSeq.value === seq && props.show && props.account?.id === accountId
   fetchingUpstreamModels.value = true
   try {
     const models = await adminAPI.accounts.getAvailableModels(accountId, { refresh: true })
-    if (availableModelsLoadSeq.value !== seq || props.account?.id !== accountId) return
-    const modelIds = normalizeUpstreamModelIds(models)
-    upstreamAvailableModels.value = modelIds
+    if (!current()) return
+    const modelIds = applyUpstreamAvailableModels(models)
     allowedModels.value = Array.from(new Set([...allowedModels.value, ...modelIds]))
     appStore.showSuccess(t('admin.accounts.fetchUpstreamModelsSuccess', { count: modelIds.length }))
   } catch (error) {
-    if (availableModelsLoadSeq.value !== seq || props.account?.id !== accountId) return
+    if (!current()) return
     console.error('Failed to fetch upstream models:', error)
     appStore.showError(t('admin.accounts.fetchUpstreamModelsFailed'))
   } finally {
-    if (availableModelsLoadSeq.value === seq) fetchingUpstreamModels.value = false
+    if (current()) fetchingUpstreamModels.value = false
   }
 }
 
@@ -4771,7 +4951,7 @@ const applyOpenAICompactModelMapping = (credentials: Record<string, unknown>) =>
 }
 
 // Computed: current preset mappings based on platform
-const presetMappings = computed(() => isOpenAIBackendOnlyWebAccount(props.account)
+const presetMappings = computed(() => isSIWC.value || isOpenAIBackendOnlyWebAccount(props.account)
   ? getModelCatalogPresets(upstreamAvailableModels.value ?? [])
   : getPresetMappingsByPlatform(props.account?.platform || 'anthropic', googleSettingsStore.settings?.antigravity_model_ids))
 const tempUnschedScopeOptions = computed<Array<{ value: TempUnschedulableScope; label: string; description: string }>>(() => [
@@ -4868,10 +5048,13 @@ const form = reactive({
 const selectedProxy = computed(() => props.proxies.find(proxy => proxy.id === form.proxy_id) ?? null)
 const excelFastBillingConfig = ref<ExcelFastBillingConfig | null>(null)
 const intelligenceConfig = ref<IntelligenceAccountConfig | null>(null)
-watch(activeIntelligenceEngine, () => {
-  const saved = props.account?.extra?.[intelligenceAccountConfigKey()]
+let initialIntelligenceConfig = JSON.stringify(null)
+const loadIntelligenceConfig = (account: Account | null) => {
+  const saved = account?.extra?.[intelligenceAccountConfigKey()]
   intelligenceConfig.value = saved ? intelligenceAccountPayload(saved) : null
-})
+  initialIntelligenceConfig = JSON.stringify(intelligenceConfig.value)
+}
+watch(activeIntelligenceEngine, () => loadIntelligenceConfig(props.account))
 const currentProxyPoolAssignment = computed(() => {
   if (form.proxy_id !== props.account?.proxy_id) return null
   return props.account?.proxy_pool_assignment ?? null
@@ -4917,6 +5100,30 @@ const proxyPoolConfigInvalid = computed(() => {
     !Number.isInteger(value) || value < 0 || value > 256
   )
 })
+
+const applyProxySettings = (updatePayload: Record<string, unknown>): boolean => {
+  // 后端以 0 表示直连；无法确认代理类型时保留已保存的池配置。
+  updatePayload.proxy_id = form.proxy_id ?? 0
+  if (!canEditProxy.value) {
+    delete updatePayload.proxy_id
+    delete updatePayload.proxy_pool_config
+  } else if (selectedProxy.value?.protocol === 'pool') {
+    if (proxyPoolConfigInvalid.value) {
+      appStore.showError(t('admin.accounts.proxyPool.invalidConfig'))
+      return false
+    }
+    updatePayload.proxy_pool_config = {
+      count: proxyPoolCount.value,
+      concurrency: proxyPoolConcurrency.value
+    }
+  } else if ((form.proxy_id == null || form.proxy_id === 0 || selectedProxy.value) &&
+    (props.account?.proxy_pool_config || form.proxy_id !== props.account?.proxy_id)) {
+    updatePayload.proxy_pool_config = { count: 0, concurrency: 0 }
+  } else {
+    delete updatePayload.proxy_pool_config
+  }
+  return true
+}
 
 const handleUpstreamBillingRateSyncChange = (enabled: boolean) => {
   upstreamBillingRateSyncEnabled.value = enabled
@@ -5026,7 +5233,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   })
   antigravityMixedChannelConfirmed.value = false
   fetchingUpstreamModels.value = false
-  upstreamAvailableModels.value = null
+  upstreamModelOptions.value = null
   excelUpstreamCatalog.value = null
   showMixedChannelWarning.value = false
   mixedChannelWarningDetails.value = null
@@ -5070,8 +5277,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   // Load mixed scheduling setting (only for antigravity accounts)
   mixedScheduling.value = false
   allowOverages.value = false
-  const savedIntelligenceConfig = newAccount.extra?.[intelligenceAccountConfigKey()]
-  intelligenceConfig.value = savedIntelligenceConfig ? intelligenceAccountPayload(savedIntelligenceConfig) : null
+  loadIntelligenceConfig(newAccount)
   excelFastBillingConfig.value = normalizeExcelFastBilling(newAccount.credentials?.excel_fast_billing)
 	const extra = newAccount.extra as Record<string, unknown> | undefined
   upstreamRequestIdHeader.value = readUpstreamRequestIdHeader(extra)
@@ -5256,7 +5462,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   // Load header override state for eligible account platforms/types
   headerOverrideEnabled.value = false
   headerOverrideRows.value = []
-  if (newAccount.credentials && isHeaderOverrideCapable(newAccount.platform, newAccount.type)) {
+  if (newAccount.credentials && headerOverrideCapable.value) {
     const overrideCreds = newAccount.credentials as Record<string, unknown>
     headerOverrideEnabled.value = overrideCreds[HEADER_OVERRIDE_ENABLED_CREDENTIAL_KEY] === true
     headerOverrideRows.value = splitHeaderOverridesObject(
@@ -5486,11 +5692,23 @@ watch(
   [() => props.show, () => props.account],
   ([show, newAccount], [wasShow, previousAccount]) => {
     if (!show || !newAccount) {
+      availableModelsLoadSeq.value++
+      fetchingUpstreamModels.value = false
+      editSession++
+      submitting.value = false
       return
+    }
+    const sameAccount = wasShow && previousAccount?.id === newAccount.id &&
+      previousAccount?.upstream_protocol === newAccount.upstream_protocol
+    if (sameAccount && isOpenAISiwcAccount(newAccount)) return
+    if (!sameAccount) {
+      editSession++
+      submitting.value = false
     }
     if (!wasShow || newAccount !== previousAccount) {
       syncFormFromAccount(newAccount)
-      loadTLSProfiles()
+      if (!isOpenAISiwcAccount(newAccount)) loadTLSProfiles()
+      void loadOpenAIOAuthAvailableModels(newAccount)
       if (newAccount.platform === 'antigravity') {
         void googleSettingsStore.load({ force: true }).catch(() => {})
         void loadAntigravitySupportedModels().catch(error => {
@@ -5944,7 +6162,10 @@ const parseDateTimeLocal = parseDateTimeLocalInput
 
 // Methods
 const handleClose = () => {
-  if (isOpenAISiwcAccount(props.account)) { siwcEditSession++; submitting.value = false }
+  editSession++
+  availableModelsLoadSeq.value++
+  fetchingUpstreamModels.value = false
+  submitting.value = false
   fireflyCookie.value = ''
   antigravityMixedChannelConfirmed.value = false
   clearMixedChannelDialog()
@@ -5990,15 +6211,20 @@ const persistGrokMediaEligibility = async (accountID: number, updatedAccount: Ac
 
 const submitUpdateAccount = async (accountID: number, updatePayload: Record<string, unknown>) => {
   if (antigravityModelsPending.value) return
+  const session = editSession
+  const current = () => session === editSession && props.show && props.account?.id === accountID
   submitting.value = true
   try {
     let updatedAccount = await adminAPI.accounts.update(accountID, withAntigravityConfirmFlag(updatePayload))
-    updatedAccount = await persistGrokMediaEligibility(accountID, updatedAccount)
-    appStore.showSuccess(t('admin.accounts.accountUpdated'))
+    if (current()) updatedAccount = await persistGrokMediaEligibility(accountID, updatedAccount)
     emit('updated', updatedAccount)
-    handleClose()
+    if (current()) {
+      appStore.showSuccess(t('admin.accounts.accountUpdated'))
+      handleClose()
+    }
   } catch (error: any) {
-    if (error.status === 409 && error.error === 'mixed_channel_warning' && needsMixedChannelCheck()) {
+    if (!current()) return
+    if (error?.status === 409 && error.error === 'mixed_channel_warning' && needsMixedChannelCheck()) {
       openMixedChannelDialog({
         message: error.message,
         onConfirm: async () => {
@@ -6008,9 +6234,9 @@ const submitUpdateAccount = async (accountID: number, updatePayload: Record<stri
       })
       return
     }
-    appStore.showError(error.message || t('admin.accounts.failedToUpdate'))
+    appStore.showError(extractApiErrorMessage(error, t('admin.accounts.failedToUpdate')))
   } finally {
-    submitting.value = false
+    if (current()) submitting.value = false
   }
 }
 
@@ -6025,7 +6251,7 @@ const normalizeConcurrency = () => {
 }
 
 const handleSubmit = async () => {
-  if (antigravityModelsPending.value) return
+  if (submitting.value || antigravityModelsPending.value) return
   const intelligenceError = isIntelligenceEligible(props.account) && validateIntelligenceAccount(intelligenceConfig.value)
   if (intelligenceError) {
     appStore.showError(t(`admin.settings.openaiIntelligenceDetection.${intelligenceError}`))
@@ -6049,12 +6275,9 @@ const handleSubmit = async () => {
 		}
 	}
 
-  const updatePayload: Record<string, unknown> = { ...form }
+  const updatePayload: Record<string, unknown> = { ...form, group_ids: [...form.group_ids] }
   try {
-    // 后端期望 proxy_id: 0 表示清除代理，而不是 null
-    if (updatePayload.proxy_id === null) {
-      updatePayload.proxy_id = 0
-    }
+    if (!applyProxySettings(updatePayload)) return
     if (form.expires_at === null) {
       updatePayload.expires_at = 0
     }
@@ -6067,6 +6290,19 @@ const handleSubmit = async () => {
       delete updatePayload.auto_pause_on_expired
     } else {
       updatePayload.auto_pause_on_expired = autoPauseOnExpired.value
+    }
+    if (isSIWC.value) {
+      updatePayload.name = form.name.trim()
+      delete updatePayload.rate_multiplier
+      updatePayload.credentials = { model_mapping: buildModelRestrictionMapping() ?? {} }
+      if (isIntelligenceEligible(props.account) && intelligenceConfig.value) {
+        const config = intelligenceAccountPayload(intelligenceConfig.value)
+        if (JSON.stringify(config) !== initialIntelligenceConfig) {
+          updatePayload.extra = { ...props.account.extra, [intelligenceAccountConfigKey()]: config }
+        }
+      }
+      await submitUpdateAccount(accountID, updatePayload)
+      return
     }
     if (props.account.type === 'apikey') {
       if (form.name === props.account.name) delete updatePayload.name

@@ -2,8 +2,9 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 
-const { runStreamMock, apiPostMock } = vi.hoisted(() => ({
+const { runStreamMock, apiGetMock, apiPostMock } = vi.hoisted(() => ({
   runStreamMock: vi.fn(),
+  apiGetMock: vi.fn(),
   apiPostMock: vi.fn()
 }))
 
@@ -20,6 +21,7 @@ vi.mock('@/stores/app', () => ({
 
 vi.mock('@/api/client', () => ({
   apiClient: {
+    get: apiGetMock,
     post: apiPostMock
   }
 }))
@@ -36,7 +38,7 @@ vi.mock('vue-i18n', async () => {
 
 import OpenAILoginFlowLogModal from '../OpenAILoginFlowLogModal.vue'
 import { OPENAI_WEB_EXCEL_CLIENT_ID } from '@/composables/useOpenAIOAuth'
-import type { RunOpenAILoginFlowStreamOptions } from '@/composables/useOpenAILoginFlowStream'
+import type { OpenAIWorkspaceOption, RunOpenAILoginFlowStreamOptions } from '@/composables/useOpenAILoginFlowStream'
 
 const BaseDialogStub = defineComponent({
   name: 'BaseDialog',
@@ -67,9 +69,30 @@ function mountModal(props: Record<string, unknown> = {}) {
   })
 }
 
+const siwcParent = { id: 'parent-id', email: 'parent@example.invalid' }
+const workspaceSubmit = '[data-testid="openai-login-workspace-submit"]'
+const workspaceSession = 'workspace-session'
+const workspacePath = `/admin/openai/login/sessions/${workspaceSession}/select-workspace`
+
+async function mountSIWCWorkspaceFlow(props: Record<string, unknown> = {}) {
+  runStreamMock.mockImplementation(() => new Promise(() => {}))
+  const wrapper = mountModal({
+    mode: 'create-oauth',
+    payload: { oauth_flow: 'siwc', email: siwcParent.email },
+    siwcParentWorkspace: siwcParent,
+    ...props
+  })
+  await flushPromises()
+  const stream = runStreamMock.mock.calls[0][0] as RunOpenAILoginFlowStreamOptions
+  const requestWorkspace = (options: OpenAIWorkspaceOption[], challengeId = 'workspace-challenge') =>
+    stream.onWorkspaceRequired?.(workspaceSession, options, { session_id: workspaceSession, challenge_id: challengeId })
+  return { wrapper, stream, requestWorkspace }
+}
+
 describe('OpenAILoginFlowLogModal', () => {
   beforeEach(() => {
     runStreamMock.mockReset()
+    apiGetMock.mockReset()
     apiPostMock.mockReset()
     apiPostMock.mockResolvedValue({ data: { ok: true } })
   })
@@ -253,6 +276,93 @@ describe('OpenAILoginFlowLogModal', () => {
     await wrapper.get('[data-testid="openai-login-workspace-submit"]').trigger('click')
     await flushPromises()
     expect(apiPostMock).toHaveBeenCalledWith('/admin/openai/login/sessions/single-workspace/select-workspace', { workspace_id: ' personal-id ', challenge_id: 'single-challenge' }, { signal: expect.any(AbortSignal) })
+    wrapper.unmount()
+  })
+
+  it('waits for a challenge and submits the unique parent workspace once despite replays', async () => {
+    const { wrapper, stream, requestWorkspace } = await mountSIWCWorkspaceFlow()
+    const workspaces = [{ id: 'other-id', email: siwcParent.email }, { id: siwcParent.id, email: ' PARENT@example.invalid ' }]
+    await stream.onWorkspaceRequired?.(workspaceSession, workspaces)
+    expect(wrapper.get(workspaceSubmit).attributes()).not.toHaveProperty('disabled')
+    expect(apiPostMock).not.toHaveBeenCalled()
+
+    let finishSelection!: () => void
+    apiPostMock.mockImplementationOnce(() => new Promise<void>(resolve => { finishSelection = resolve }))
+    const selection = requestWorkspace(workspaces)
+    await flushPromises()
+    await requestWorkspace(workspaces)
+    await stream.onWorkspaceRequired?.(workspaceSession, workspaces)
+
+    expect(apiPostMock.mock.calls).toEqual([[workspacePath, {
+      workspace_id: siwcParent.id, challenge_id: 'workspace-challenge'
+    }, { signal: stream.signal }]])
+    expect(wrapper.find(workspaceSubmit).exists()).toBe(false)
+    finishSelection()
+    await selection
+    wrapper.unmount()
+  })
+
+  it.each([
+    { reason: 'ambiguous workspace IDs', options: [{ id: siwcParent.id }, { id: ` ${siwcParent.id} ` }] },
+    { reason: 'a conflicting workspace email', options: [{ id: siwcParent.id, email: 'other@example.invalid' }] },
+    { reason: 'a conflicting login email', options: [{ id: siwcParent.id }], email: 'other@example.invalid' }
+  ])('offers manual selection for $reason', async ({ options, email = siwcParent.email }) => {
+    const { wrapper, requestWorkspace } = await mountSIWCWorkspaceFlow({ payload: { oauth_flow: 'siwc', email } })
+    await requestWorkspace(options)
+
+    expect(wrapper.get(workspaceSubmit).attributes()).not.toHaveProperty('disabled')
+    expect(apiPostMock).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('allows manual retry after an automatic selection fails while an older submission is pending', async () => {
+    let rejectOlder!: (reason: Error) => void
+    let finishRetry!: () => void
+    apiPostMock
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectOlder = reject }))
+      .mockRejectedValueOnce(new Error('Workspace selection failed'))
+      .mockImplementationOnce(() => new Promise<void>(resolve => { finishRetry = resolve }))
+    const { wrapper, stream, requestWorkspace } = await mountSIWCWorkspaceFlow()
+    const workspaces = [{ id: 'other-id' }, { id: siwcParent.id }]
+    const older = requestWorkspace(workspaces, 'old-challenge')
+    await flushPromises()
+    await requestWorkspace(workspaces, 'current-challenge')
+    expect(wrapper.text()).toContain('Workspace selection failed')
+
+    await wrapper.get('input[value="parent-id"]').setValue(true)
+    await wrapper.get(workspaceSubmit).trigger('click')
+    rejectOlder(new Error('Previous challenge failed'))
+    await older
+    expect(wrapper.get(workspaceSubmit).attributes()).toHaveProperty('disabled')
+    expect(wrapper.text()).not.toContain('Previous challenge failed')
+    expect(apiPostMock).toHaveBeenLastCalledWith(workspacePath, {
+      workspace_id: siwcParent.id, challenge_id: 'current-challenge'
+    }, { signal: stream.signal })
+
+    finishRetry()
+    await flushPromises()
+    expect(wrapper.find(workspaceSubmit).exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('ignores workspace requests when the stream ends during a parent lookup', async () => {
+    let resolveParent!: (value: unknown) => void
+    apiGetMock.mockImplementationOnce(() => new Promise(resolve => { resolveParent = resolve }))
+    const { wrapper, stream, requestWorkspace } = await mountSIWCWorkspaceFlow({
+      mode: 'reauthorize-oauth', accountId: 41, siwcParentAccountId: 17, siwcParentWorkspace: undefined
+    })
+    const workspaces = [{ id: siwcParent.id }]
+    const pending = requestWorkspace(workspaces)
+    stream.onTerminal?.()
+    resolveParent({ data: {
+      id: 17, platform: 'openai', type: 'oauth', credentials: { chatgpt_account_id: siwcParent.id },
+      siwc_parent_login: { email: siwcParent.email }
+    } })
+    await pending
+    await requestWorkspace(workspaces, 'late-challenge')
+
+    expect(apiPostMock).not.toHaveBeenCalled()
+    expect(wrapper.find(workspaceSubmit).exists()).toBe(false)
     wrapper.unmount()
   })
 

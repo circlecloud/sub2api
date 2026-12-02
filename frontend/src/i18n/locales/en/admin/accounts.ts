@@ -1,5 +1,58 @@
 export default {
     accounts: {
+      siwc: {
+        title: 'Sign in with ChatGPT',
+        createShadow: 'Create SIWC shadow account',
+        shadowAlreadyExists: 'This account already has an SIWC shadow. Refresh the list to reauthorize it.',
+        parentAuthorizationRequired: 'The current credentials could not verify the parent account email. Try refreshing the parent account credentials first.',
+        parentIdentityMismatch: 'The parent account identity does not match. Check the account.',
+        parentVerificationUnavailable: 'Parent account verification is temporarily unavailable. Try again later.',
+        parentChanged: 'The parent account changed. Refresh the account list and try again.',
+        clientId: 'Issued Client ID',
+        clientIdLocked: 'Uses the client ID issued to this account',
+        startAuthorization: 'Start authorization',
+        viewProgress: 'View authorization progress',
+        collapse: 'Collapse',
+        callbackErrors: {
+          invalidSession: 'The authorization link has expired or is no longer valid. Generate a new link and complete authorization.',
+          invalidCallback: 'The callback URL is invalid or does not match this authorization. Check and paste the full URL again.',
+          accountChanged: 'The account changed. Check its status and generate a new authorization link.',
+          exchangeRejected: 'OpenAI rejected the token exchange. Generate a new authorization link and authorize again.',
+          upstreamUnavailable: 'OpenAI authorization is temporarily unavailable. Wait and generate a new authorization link.',
+          authorizationUnverified: 'The authorization information from OpenAI is incomplete or could not be verified. Generate a new authorization link and check which account you sign in to.',
+          temporarilyUnavailable: 'The system could not process this authorization right now. Wait and generate a new authorization link.',
+          saveUnconfirmed: 'The credential save could not be confirmed. Check the account status and generate a new authorization link if you need to retry.',
+          credentialsReadbackFailed: 'The authorization credentials were saved, but the account status could not be loaded. Refresh the account status later.',
+          credentialsCacheInvalidationFailed: 'The authorization credentials were saved, but the credential cache could not be cleared. Check the account status.',
+          outcomeUnknown: 'The authorization outcome could not be confirmed. Check the account status and generate a new authorization link if you need to retry.'
+        },
+        createOutcomeUnknown: 'Account creation could not be confirmed. Check the account list before trying again.',
+        authorizationComplete: 'SIWC authorization complete',
+        capabilityLimits: 'Inference uses models in this account’s catalog. Image generation, Files uploads, audio/video, compact, and official quota queries are unavailable.',
+        privacyUnavailable: 'This privacy setting is unavailable for SIWC.',
+        eligibility: {
+          unavailable: 'Inference eligibility is unconfirmed. Refresh the account status.',
+          registrationInvalid: 'This account requires a valid issued registration.',
+          identityUnverified: 'Account identity is unverified. Authorize again.',
+          refreshRequired: 'A refreshable credential is required. Authorize again.',
+          tokenTypeInvalid: 'The credential type is unsupported. Authorize again.',
+          accountMismatch: 'The SIWC account does not match the authorization target.'
+        },
+        manualAuthRequired: 'This refresh token lacks trusted identity verification. Switch to manual authorization.',
+        scopeInsufficient: 'Identity verified, but required permissions are missing. Please authorize again.',
+        singleRefreshToken: 'Import one refresh token for this account at a time.',
+        revoke: 'Revoke authorization',
+        revokeConfirm: 'This account will need authorization again before credentials can be refreshed.',
+        authCode: 'Full callback URL',
+        authCodeDesc: 'Paste the full callback URL from the browser address bar.',
+        authCodeHint: 'Keep all parameters. The server validates the callback against this authorization.',
+        authCodePlaceholder: 'http://127.0.0.1:1455/auth/callback?...',
+        step3EnterCode: 'Paste the full callback URL',
+        refreshTokenDesc: 'Use the refresh token and issued client ID belonging to this account.',
+        refreshTokenPlaceholder: 'Paste one refresh token for this account',
+        validateAndCreate: 'Verify and save authorization',
+        status: { pending: 'Awaiting authorization', authorized: 'Authorized', scope_insufficient: 'Insufficient permissions', revoked: 'Authorization revoked', reauthorization_required: 'Reauthorization required', unknown: 'Unknown authorization status' }
+      },
       editGroups: 'Configure account groups',
       failedToLoadGroups: 'Failed to load groups. Please retry.',
       intelligence: {
@@ -50,6 +103,7 @@ export default {
           output_tokens_exhausted: 'Upstream output reached the token limit (MAX_TOKENS).', upstream_error: 'Upstream response contains an error.', model_blocked: 'Upstream response was blocked by model policy.',
           mapping_target_unavailable: 'The mapped target is no longer in the bank. Use the same-name fingerprint if available; otherwise show predictions only.',
           no_history: 'No detection has completed yet.', configuration_invalid: 'Detection configuration is invalid.', configuration_changed: 'This target is no longer configured. Retained history is available for review.',
+          service_unavailable: 'Detection service unavailable.', configuration_unavailable: 'Detection configuration unavailable.', disabled: 'Automatic detection is disabled.', account_unavailable: 'Account currently unavailable.', account_disabled: 'Automatic detection is disabled for this account.', unsupported_model: 'Request model unsupported.', configuration_conflict: 'Detection rules conflict. Check configuration.', compact_unsupported: 'Compact targets do not support manual detection.', credentials_unavailable: 'Account credentials unavailable.', model_catalog_unavailable: 'Account model catalog unavailable. Sync the account’s models first.', bank_unavailable: 'Candidate bank unavailable.', unsupported_expected_model: 'The bank has no fingerprint bearing the request model name.', busy: 'Detection is already running. Check back shortly.', already_running: 'Detection is already running. Check back shortly.', concurrency_full: 'Detection concurrency is full. Retry later.', storage_unavailable: 'Detection storage unavailable; sampling did not start.', invalidated: 'Configuration or identity changed; this result is stale.', storage_error: 'Result saving is unconfirmed; obtained analysis remains visible.',
           policy_error: 'Detection result saved, but the policy update failed. Refresh to check the current restriction status.',
           policy_unconfirmed: 'Detection result saved; the policy update is unconfirmed. Refresh to check the current restriction status.',
           cooldown_apply_failed: 'Detection result saved, but model cooldown could not be applied. Refresh and check the current restriction status.',
@@ -1114,7 +1168,7 @@ export default {
       revertProxyFailed: 'Failed to revert proxy',
       shadowFilter: {
         allAccounts: 'All accounts', regular: 'Regular accounts', allShadows: 'All shadow accounts',
-        spark: 'Spark shadow accounts', excel: 'Excel shadow accounts'
+        spark: 'Spark shadow accounts', excel: 'Excel shadow accounts', siwc: 'SIWC shadow accounts'
       },
       bulkShadow: {
         confirm: 'Create {kind} shadows for {count} selected accounts? Ineligible accounts and existing shadows will be skipped.',

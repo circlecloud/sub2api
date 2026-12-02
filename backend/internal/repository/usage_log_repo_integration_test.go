@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
+	dbaccount "github.com/Wei-Shaw/sub2api/ent/account"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
@@ -1023,6 +1024,8 @@ func (s *UsageLogRepoSuite) TestDashboardStats_TodayTotalsAndPerformance() {
 	mustCreateAccount(s.T(), s.client, &service.Account{Name: "a-error", Status: service.StatusError, Schedulable: true})
 	mustCreateAccount(s.T(), s.client, &service.Account{Name: "a-rl", RateLimitedAt: &now, RateLimitResetAt: &resetAt, Schedulable: true})
 	mustCreateAccount(s.T(), s.client, &service.Account{Name: "a-ov", OverloadUntil: &resetAt, Schedulable: true})
+	deleted := mustCreateAccount(s.T(), s.client, &service.Account{Name: "a-deleted", Status: service.StatusError, Schedulable: true})
+	s.Require().NoError(s.client.Account.UpdateOneID(deleted.ID).SetDeletedAt(now).Exec(s.ctx))
 
 	d1, d2, d3 := 100, 200, 300
 	logToday := &service.UsageLog{
@@ -1289,6 +1292,49 @@ func (s *UsageLogRepoSuite) TestAccountUpstreamErrorCounts() {
 	s.Require().NoError(err)
 	s.Require().Equal(int64(3), daily[today.Format("2006-01-02")])
 	s.Require().Equal(int64(1), daily[yesterday.Format("2006-01-02")])
+}
+
+func (s *UsageLogRepoSuite) TestSharedAccountLedgerGroupsUpstreamErrorsByParent() {
+	parent := mustCreateAccount(s.T(), s.client, &service.Account{Name: "shared-error-ledger", Platform: service.PlatformOpenAI})
+	now := timezone.Today().Add(time.Hour)
+	createRoute := func(name, protocol, dimension string) int64 {
+		create := s.client.Account.Create().SetName(name).SetPlatform(service.PlatformOpenAI).
+			SetType(service.AccountTypeOAuth).SetParentAccountID(parent.ID).
+			SetUpstreamProtocol(dbaccount.UpstreamProtocol(protocol)).SetQuotaDimension(dbaccount.QuotaDimension(dimension))
+		if protocol == service.UpstreamProtocolSIWC {
+			create.SetCredentials(map[string]any{"oauth_flow": "siwc"})
+		}
+		route, err := create.Save(s.ctx)
+		s.Require().NoError(err)
+		return route.ID
+	}
+	excelID := createRoute("excel-error-route", service.UpstreamProtocolExcel, service.QuotaDimensionGlobal)
+	siwcID := createRoute("siwc-error-route", service.UpstreamProtocolSIWC, service.QuotaDimensionGlobal)
+	sparkID := createRoute("spark-error-route", service.UpstreamProtocolDefault, service.QuotaDimensionSpark)
+	s.Require().NoError(s.client.Account.UpdateOneID(siwcID).SetDeletedAt(now).Exec(s.ctx))
+
+	for _, id := range []int64{parent.ID, excelID, siwcID, sparkID} {
+		_, err := s.tx.ExecContext(s.ctx, `
+			INSERT INTO ops_error_logs (request_id, account_id, error_phase, error_type, severity, status_code, error_owner, is_business_limited, created_at)
+			VALUES ($1, $2, 'upstream', 'upstream_error', 'P2', 502, 'provider', false, $3)`, fmt.Sprintf("shared-error-%d", id), id, now)
+		s.Require().NoError(err)
+	}
+
+	counts, err := s.repo.GetAccountUpstreamErrorCountsBatch(s.ctx, []int64{parent.ID, excelID, siwcID, sparkID, parent.ID}, timezone.Today())
+	s.Require().NoError(err)
+	s.Require().Equal(map[int64]int64{parent.ID: 2, excelID: 1, siwcID: 0, sparkID: 1}, counts)
+	daily, err := s.repo.GetAccountDailyUpstreamErrorCounts(s.ctx, parent.ID, timezone.Today(), timezone.Today().AddDate(0, 0, 1))
+	s.Require().NoError(err)
+	s.Require().Equal(map[string]int64{now.Format("2006-01-02"): 2}, daily)
+
+	rows, err := s.tx.QueryContext(s.ctx, `SELECT account_id FROM ops_error_logs WHERE request_id = $1`, fmt.Sprintf("shared-error-%d", siwcID))
+	s.Require().NoError(err)
+	defer func() { _ = rows.Close() }()
+	s.Require().True(rows.Next())
+	var executionID int64
+	s.Require().NoError(rows.Scan(&executionID))
+	s.Require().Equal(siwcID, executionID)
+	s.Require().NoError(rows.Err())
 }
 
 func (s *UsageLogRepoSuite) TestAccountDailyUpstreamErrorsUseApplicationTimezone() {

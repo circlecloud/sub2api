@@ -219,6 +219,92 @@ function createDeferred<T>() {
 }
 
 describe('AccountUsageCell', () => {
+  it('matches OAuth parent and SIWC usage while distinguishing missing 5h from observed 0%', async () => {
+    const extra = {
+      codex_credits_snapshot: { credits: { has_credits: true, unlimited: false, balance: '41' }, fetched_at: 1800000000 },
+      codex_reset_credit_snapshot: { available_count: 1, credits: [{ expires_at: '2099-03-08T00:00:00Z' }] },
+    }
+    const parent = makeAccount({ id: 9, platform: 'openai', type: 'oauth', extra })
+    const source = { id: parent.id, name: parent.name, status: parent.status, type: 'oauth' as const, extra,
+      can_read_stats: true, can_query_quota: true, can_reset_quota: true, can_set_credits: true,
+      can_read_referral: true, can_send_referral: true }
+    const account = makeAccount({ id: 6400, platform: 'openai', type: 'oauth', parent_account_id: parent.id,
+      quota_dimension: 'global', upstream_protocol: 'siwc', siwc_usage_readable: true, siwc_usage_refreshable: true, siwc_usage_source: source })
+    const observed = makeOpenAIUsage(0)
+    const batchedUsage = { ...observed, five_hour: null }
+    const requestBatchedUsage = vi.fn()
+    const global = { stubs: { Icon: true } }
+    const wrapper = mount(AccountUsageCell, { props: { account, requestBatchedUsage, batchedUsage }, global })
+    const parentWrapper = mount(AccountUsageCell, { props: { account: parent, requestBatchedUsage, batchedUsage }, global })
+    await flushPromises()
+    const expectMatchingBars = () => {
+      const bars = wrapper.findAllComponents(UsageProgressBar)
+      expect(bars.map(bar => bar.text())).toEqual(parentWrapper.findAllComponents(UsageProgressBar).map(bar => bar.text()))
+      return bars
+    }
+    const idleBar = expectMatchingBars()[0]!
+    expect(idleBar.get('[data-testid="usage-progress-percentage"]').text()).toBe('0%')
+    expect(idleBar.get('[data-testid="usage-progress-reset"]').text()).toBe('现在')
+    await wrapper.setProps({ batchedUsage: observed })
+    await parentWrapper.setProps({ batchedUsage: observed })
+    const observedBar = expectMatchingBars()[0]!
+    expect(observedBar.get('[data-testid="usage-progress-percentage"]').text()).toBe('0%')
+    expect(observedBar.get('[data-testid="usage-progress-reset"]').text()).not.toBe('现在')
+    expect(observedBar.text()).toContain('9 req')
+    for (const button of ['quota-query', 'quota-reset', 'openai-credits-toggle', 'referral-open']) {
+      expect(wrapper.get(`[data-testid="${button}"]`).text()).toBe(parentWrapper.get(`[data-testid="${button}"]`).text())
+    }
+    await wrapper.get('[data-testid="openai-usage-active-query-button"]').trigger('click')
+    expect(requestBatchedUsage).toHaveBeenCalledWith(account, { force: true })
+    refreshOpenAIQuota.mockResolvedValueOnce({ fetched_at: 1800000001, cache_persisted: true })
+    await wrapper.get('[data-testid="quota-query"]').trigger('click')
+    expect(refreshOpenAIQuota).toHaveBeenCalledWith(parent.id, account.id)
+    await flushPromises()
+    expect(wrapper.get('[data-testid="quota-query"]').text()).not.toContain(' 0')
+    await parentWrapper.setProps({ resetCountStale: true })
+    expect(parentWrapper.get('[data-testid="quota-reset"]').attributes('disabled')).toBeDefined()
+    expect(parentWrapper.get('[data-testid="quota-query"]').text()).not.toContain(' 1')
+    await wrapper.setProps({ account: { ...account, siwc_usage_source: { ...source, can_reset_quota: false, can_set_credits: false, can_send_referral: false } } })
+    expect(wrapper.find('[data-testid="quota-reset"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="openai-credits-toggle"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="referral-open"]').exists()).toBe(true)
+    await wrapper.setProps({ batchedUsage: { siwc_parent_unavailable: true, updated_at: null, five_hour: null, seven_day: null, seven_day_sonnet: null } })
+    expect(wrapper.findAllComponents(UsageProgressBar)).toHaveLength(0)
+    expect(wrapper.find('[data-testid="referral-open"]').exists()).toBe(false)
+    wrapper.unmount()
+    parentWrapper.unmount()
+  })
+
+  it('keeps SIWC 5h unknown when only usage access is granted and its parent is hidden', async () => {
+    const account = makeAccount({ id: 6401, platform: 'openai', upstream_protocol: 'siwc',
+      siwc_usage_readable: true, siwc_usage_refreshable: false })
+    const batchedUsage = { ...makeOpenAIUsage(), five_hour: null }
+    const wrapper = mount(AccountUsageCell, {
+      props: { account, requestBatchedUsage: vi.fn(), batchedUsage },
+      global: { stubs: { OpenAIQuotaResetCell: true } }
+    })
+    try {
+      const [fiveHour, sevenDay] = wrapper.findAllComponents(UsageProgressBar)
+      expect(fiveHour!.get('[data-testid="usage-progress-percentage"]').text()).toBe('—')
+      expect(fiveHour!.find('[data-testid="usage-progress-reset"]').exists()).toBe(false)
+      expect(sevenDay!.get('[data-testid="usage-progress-percentage"]').text()).toBe('36%')
+    } finally { wrapper.unmount() }
+  })
+
+  it('leaves SIWC usage empty when its parent usage is unavailable', async () => {
+    const account = makeAccount({ id: 6400, platform: 'openai', type: 'oauth', parent_account_id: 9, quota_dimension: 'global', upstream_protocol: 'siwc', siwc_usage_readable: false, siwc_usage_refreshable: false })
+    const requestBatchedUsage = vi.fn()
+    const wrapper = mount(AccountUsageCell, {
+      props: { account, requestBatchedUsage, batchedUsage: { seven_day: { utilization: 50 } } as any }
+    })
+    await flushPromises()
+    expect(wrapper.text()).toBe('')
+    expect(wrapper.findAllComponents(UsageProgressBar)).toHaveLength(0)
+    expect(wrapper.find('[data-testid="openai-usage-active-query-button"]').exists()).toBe(false)
+    expect(requestBatchedUsage).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   let cacheClock = Date.now()
   let nowSpy: ReturnType<typeof vi.spyOn>
 
@@ -2541,7 +2627,7 @@ describe('AccountUsageCell', () => {
     }
   })
 
-  it.each([false, true])('Codex renders idle 5h beside 7d and preserves real window data, Excel=%s', async excel => {
+  it.each([false, true])('Codex renders missing 5h beside 7d and preserves real window data, Excel=%s', async excel => {
     const account = makeAccount({ id: excel ? 98802 : 98801, platform: 'openai', ...(excel ? { parent_account_id: 98800, upstream_protocol: 'excel' } : {}) })
     const usage = makeOpenAIUsage(0)
     const missing = { ...usage, five_hour: null }
@@ -2559,13 +2645,24 @@ describe('AccountUsageCell', () => {
         expect(fiveHour().props('showNowWhenIdle')).toBe(true)
         expect(fiveHour().props('resetsAt')).toBeUndefined()
         expect(fiveHour().props('windowStats')).toBeUndefined()
-        expect(fiveHour().text()).toContain('0%')
-        expect(fiveHour().text()).toContain('现在')
+        expect(fiveHour().get('[data-testid="usage-progress-percentage"]').text()).toBe('0%')
+        expect(fiveHour().get('[data-testid="usage-progress-reset"]').text()).toBe('现在')
         expect(fiveHour().props('showEmptyStats')).toBe(false)
         expect(fiveHour().findAll('[class~="gap-1.5"] > span')).toHaveLength(0)
       }
       expectIdle()
       expect(JSON.stringify(missing)).toBe(original)
+      const expectUnknown = (bar: ReturnType<typeof fiveHour>) => {
+        expect(bar.get('[data-testid="usage-progress-percentage"]').text()).toBe('—')
+        expect(bar.find('[data-testid="usage-progress-reset"]').exists()).toBe(false)
+      }
+      const unknownWeek = { ...usage.seven_day, utilization: 0, utilization_unknown: true, resets_at: null }
+      await wrapper.setProps({ batchedUsage: { ...missing, seven_day: unknownWeek } })
+      wrapper.findAllComponents(UsageProgressBar).forEach(expectUnknown)
+      const statsOnly = { utilization: 0, utilization_unknown: true, resets_at: null, remaining_seconds: 0, window_stats: usage.five_hour.window_stats }
+      await wrapper.setProps({ batchedUsage: { ...usage, five_hour: statsOnly } })
+      expectUnknown(fiveHour())
+      expect(fiveHour().text()).toContain('9 req')
       await wrapper.setProps({ batchedUsage: usage })
       expect(fiveHour().props('utilization')).toBe(0)
       expect(fiveHour().text()).toContain('0%')
@@ -6388,7 +6485,7 @@ describe('AccountUsageCell', () => {
 
     const bars = wrapper.findAllComponents({ name: 'UsageProgressBar' })
     expect(bars).toHaveLength(2)
-    expect(bars[0].props()).toMatchObject({ label: '5h', utilization: 0, showNowWhenIdle: true })
+    expect(bars[0].props()).toMatchObject({ label: '5h', utilization: 0, utilizationUnknown: true, showNowWhenIdle: true })
     expect(bars[1].props()).toMatchObject({
       label: 'admin.accounts.usageWindow.chatgptPlusPriority',
       utilization: 56,

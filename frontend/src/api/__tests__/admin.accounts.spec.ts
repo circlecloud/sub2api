@@ -22,6 +22,7 @@ import {
   createExcelShadow,
   update,
   getById,
+  prepareOpenAISiwcParent,
   getUsage,
   bulkUpdate,
   confirmBatchDelete,
@@ -181,6 +182,19 @@ describe('admin accounts api', () => {
     expect(get).toHaveBeenCalledOnce()
     expect(get.mock.calls[0]).toStrictEqual(['/admin/accounts/42', { signal }])
     expect(get.mock.calls[0][1].signal).toBe(signal)
+  })
+
+  it('requests SIWC parent preparation on the account detail endpoint', async () => {
+    const response = { id: 42, siwc_parent_login: { email: 'parent@example.invalid', has_password: true, has_totp_secret: false } }
+    get.mockResolvedValueOnce({ data: response }).mockResolvedValueOnce({ data: { id: 42 } })
+
+    expect(await prepareOpenAISiwcParent(42)).toBe(response)
+    await getById(42)
+
+    expect(get.mock.calls).toStrictEqual([
+      ['/admin/accounts/42', { params: { prepare_siwc_parent: 1 } }],
+      ['/admin/accounts/42'],
+    ])
   })
 
   it('round-trips local Excel proxy settings and explicit cleared assignments', async () => {

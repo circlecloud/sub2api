@@ -860,6 +860,10 @@ const (
 	SettingKeyOpenAIFreeModelIDs = "openai_free_model_ids" // OpenAI OAuth Free 账号允许使用的模型 ID 列表（JSON array）
 	SettingKeyOpenAIPaidModelIDs = "openai_paid_model_ids" // OpenAI OAuth Paid/未知账号允许使用的模型 ID 列表（JSON array）
 
+	// SIWC 模型列表设置
+	SettingKeyOpenAISIWCFreeModelIDs = "openai_siwc_free_model_ids"
+	SettingKeyOpenAISIWCPaidModelIDs = "openai_siwc_paid_model_ids"
+
 	// OpenAI 预热池设置
 	SettingKeyOpenAIWarmPoolEnabled                      = "openai_warm_pool_enabled"
 	SettingKeyOpenAIWarmPoolBucketTargetSize             = "openai_warm_pool_bucket_target_size"
@@ -915,6 +919,7 @@ func SettingKeyAuthSourcePlatformQuotas(source string) string {
 const (
 	UpstreamProtocolDefault = "default"
 	UpstreamProtocolExcel   = "excel"
+	UpstreamProtocolSIWC    = "siwc"
 )
 
 // QuotaDimension constants for shadow accounts.

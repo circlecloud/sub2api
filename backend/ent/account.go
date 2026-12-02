@@ -77,11 +77,11 @@ type Account struct {
 	SessionWindowEnd *time.Time `json:"session_window_end,omitempty"`
 	// SessionWindowStatus holds the value of the "session_window_status" field.
 	SessionWindowStatus *string `json:"session_window_status,omitempty"`
-	// Parent account id for a linked spark shadow (NULL = normal).
+	// Parent account ID for a linked Spark, Excel or SIWC shadow.
 	ParentAccountID *int64 `json:"parent_account_id,omitempty"`
 	// 'global' (default) or 'spark' (shadow reads codex_bengalfox).
 	QuotaDimension account.QuotaDimension `json:"quota_dimension,omitempty"`
-	// Upstream protocol adapter: 'default' (Codex/Platform) or 'excel'.
+	// Upstream protocol adapter: 'default' (Codex/Platform), 'excel' or 'siwc'.
 	UpstreamProtocol account.UpstreamProtocol `json:"upstream_protocol,omitempty"`
 	// Edges holds the relations/edges for other nodes in the graph.
 	// The values are being populated by the AccountQuery when eager-loading is set.

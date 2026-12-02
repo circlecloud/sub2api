@@ -50,6 +50,8 @@ type UpdateOpenAISettingsRequest struct {
 	OpenAILoginImageRequestCooldownSeconds      *int                                          `json:"openai_login_image_request_cooldown_seconds"`
 	OpenAIFreeModelIDs                          *[]string                                     `json:"openai_free_model_ids"`
 	OpenAIPaidModelIDs                          *[]string                                     `json:"openai_paid_model_ids"`
+	OpenAISIWCFreeModelIDs                      *[]string                                     `json:"openai_siwc_free_model_ids"`
+	OpenAISIWCPaidModelIDs                      *[]string                                     `json:"openai_siwc_paid_model_ids"`
 	OpenAISchedulingMode                        *string                                       `json:"openai_scheduling_mode"`
 	OpenAISubscriptionPriorityResetEnabled      *bool                                         `json:"openai_subscription_priority_reset_enabled"`
 	OpenAISubscriptionPriorityExpiryEnabled     *bool                                         `json:"openai_subscription_priority_expiry_enabled"`
@@ -245,6 +247,8 @@ func applyOpenAISettingsToSystemSettingsDTO(target *dto.SystemSettings, settings
 	target.OpenAIExcelFastBillingModels = append([]string{}, openAI.OpenAIExcelFastBillingModels...)
 	target.OpenAIExcelFreeModels = append([]string{}, openAI.OpenAIExcelFreeModels...)
 	target.OpenAIExcelPaidModels = append([]string{}, openAI.OpenAIExcelPaidModels...)
+	target.OpenAISIWCFreeModelIDs = openAI.OpenAISIWCFreeModelIDs
+	target.OpenAISIWCPaidModelIDs = openAI.OpenAISIWCPaidModelIDs
 	target.OpenAIExcelContextCompactThreshold = openAI.OpenAIExcelContextCompactThreshold
 	target.OpenAIExcelRetryIntervals = append([]int{}, openAI.OpenAIExcelRetryIntervals...)
 	target.OpenAIExcelRetryStatusCodes = append([]int{}, openAI.OpenAIExcelRetryStatusCodes...)
@@ -284,12 +288,29 @@ func applyOpenAISettingsToSystemSettingsDTO(target *dto.SystemSettings, settings
 	target.OpenAIWarmPoolReleaseInactiveStartupGroups = openAI.OpenAIWarmPoolReleaseInactiveStartupGroups
 }
 
+func adminOpenAISIWCModelListSettings(settings *service.SystemSettings) service.OpenAIModelListSettings {
+	catalogs := service.DefaultOpenAISIWCModelListSettings()
+	if settings == nil {
+		return catalogs
+	}
+	if len(settings.OpenAISIWCFreeModelIDs) > 0 {
+		catalogs.FreeModelIDs = slices.Clone(settings.OpenAISIWCFreeModelIDs)
+	}
+	if len(settings.OpenAISIWCPaidModelIDs) > 0 {
+		catalogs.PaidModelIDs = slices.Clone(settings.OpenAISIWCPaidModelIDs)
+	}
+	return catalogs
+}
+
 func buildOpenAISettingsDTO(settings *service.SystemSettings) dto.OpenAISettings {
 	defaultBackendModelMapping := defaultOpenAIImageBackendModelMappingSettingsDTO()
 	defaultBackendConfig := defaultOpenAIImageBackendConfigSettingsDTO()
 	sessionDefaults := service.DefaultOpenAISessionSchedulingSettings()
 	excelDefaults := (*service.SettingService)(nil).GetOpenAIExcelSettings(nil)
+	siwc := adminOpenAISIWCModelListSettings(settings)
 	response := dto.OpenAISettings{
+		OpenAISIWCFreeModelIDs:                  siwc.FreeModelIDs,
+		OpenAISIWCPaidModelIDs:                  siwc.PaidModelIDs,
 		OpenAIExcelToolTransport:                excelDefaults.ToolTransport.Clone(),
 		OpenAIExcelJSONRawFields:                excelDefaults.JSONRawFields.Clone(),
 		OpenAIExcelToolFilter:                   excelDefaults.ToolFilter.Clone(),
@@ -803,6 +824,10 @@ func (h *SettingHandler) UpdateOpenAISettings(c *gin.Context) {
 		}
 	}
 	updatedSettings := *previousSettings
+	if err := updatedSettings.SetOpenAISIWCModelListPatch(req.OpenAISIWCFreeModelIDs, req.OpenAISIWCPaidModelIDs); err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
 	applyAdminOpenAISettingsUpdate(&updatedSettings, previousSettings, req)
 	if err := (service.OpenAISessionSchedulingSettings{
 		Mode:           updatedSettings.OpenAISchedulingMode,
@@ -841,6 +866,11 @@ func (h *SettingHandler) UpdateOpenAISettings(c *gin.Context) {
 	updatedSettings.OpenAIExcelRetrySSEErrorCodes = excel.RetrySSEErrorCodes
 	updatedSettings.OpenAIExcelTempUnschedulableRules = cloneAdminOpenAIExcelTempUnschedulableRules(excel.TempUnschedulableRules)
 	h.auditOpenAISettingsUpdate(c, previousSettings, &updatedSettings)
+	// Read back both tiers so a concurrent update to the other tier is reflected.
+	if siwc, err := h.settingService.GetOpenAISIWCModelListSettings(ctx); err == nil {
+		updatedSettings.OpenAISIWCFreeModelIDs = siwc.FreeModelIDs
+		updatedSettings.OpenAISIWCPaidModelIDs = siwc.PaidModelIDs
+	}
 
 	payload := buildOpenAISettingsDTO(&updatedSettings)
 	payload.OpenAIResponsesDeveloperPrefixModels = h.settingService.GetOpenAIResponsesDeveloperPrefixModels(ctx)
@@ -1000,6 +1030,16 @@ func applyAdminOpenAISettingsUpdate(target *service.SystemSettings, previous *se
 	target.OpenAIWarmPoolReleaseInactiveStartupGroups = warmPoolSettings.ReleaseInactiveStartupGroups
 }
 
+func appendAdminOpenAISIWCModelListDiff(changed []string, before, after *service.SystemSettings) []string {
+	if !slices.Equal(before.OpenAISIWCFreeModelIDs, after.OpenAISIWCFreeModelIDs) {
+		changed = append(changed, service.SettingKeyOpenAISIWCFreeModelIDs)
+	}
+	if !slices.Equal(before.OpenAISIWCPaidModelIDs, after.OpenAISIWCPaidModelIDs) {
+		changed = append(changed, service.SettingKeyOpenAISIWCPaidModelIDs)
+	}
+	return changed
+}
+
 func appendAdminOpenAIDiff(changed []string, before *service.SystemSettings, after *service.SystemSettings) []string {
 	if before == nil || after == nil {
 		return changed
@@ -1031,6 +1071,7 @@ func appendAdminOpenAIDiff(changed []string, before *service.SystemSettings, aft
 	if before.OpenAIUsageProbeMethod != after.OpenAIUsageProbeMethod {
 		changed = append(changed, "openai_usage_probe_method")
 	}
+	changed = appendAdminOpenAISIWCModelListDiff(changed, before, after)
 	if !slices.Equal(before.OpenAIExcelFreeModels, after.OpenAIExcelFreeModels) {
 		changed = append(changed, service.SettingKeyOpenAIExcelFreeModels)
 	}

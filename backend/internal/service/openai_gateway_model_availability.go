@@ -57,6 +57,11 @@ func (s *OpenAIGatewayService) DiagnoseModelAvailabilityForPlatform(
 		return ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}
 	}
 
+	accounts, err = projectSIWCModels(ctx, s.accountRepo, s.settingService, accounts)
+	if err != nil {
+		return ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}
+	}
+
 	// Excel shadows only expose their inherited model defaults after parent
 	// projection; a transient parent read failure stays on the 503 branch.
 	pointers := make([]*Account, len(accounts))

@@ -2,6 +2,8 @@ import type { OpenAIIntelligenceAttachment, OpenAIIntelligenceDegradedModelRule,
 import { REASONING_EFFORT_LEVELS } from '@/constants/channel'
 import { intelligenceEngine } from './intelligenceEngine'
 import { isValidIntelligenceConditionRule } from './tempUnschedRules'
+import { canUseAccountInference } from './openaiSiwc'
+import type { OpenAISiwcEligibility } from '@/types'
 
 export type IntelligenceAccountMode = 'inherit' | 'enabled' | 'disabled'
 export interface IntelligenceAccountRule { model: string; mode: 'observe' | 'enable' | 'disabled' }
@@ -16,6 +18,9 @@ export function intelligenceAccountPayload(config?: { mode?: unknown; rules?: In
 export function validateIntelligenceAccount(config?: IntelligenceAccountConfig | null): string | null {
   if (config?.rules == null) return null
   return validateIntelligenceDetection({ ...defaultIntelligenceDetection(), enabled: true, rules: config.rules })
+}
+export function isIntelligenceEligible(account?: { platform: string; type: string; credentials?: Record<string, unknown>; openai_siwc_eligibility?: OpenAISiwcEligibility; parent_account_id?: number | null; upstream_protocol?: string; quota_dimension?: string | null } | null) {
+  return canUseAccountInference(account)
 }
 export function intelligenceAccountEffective(config: { mode?: unknown } | null | undefined, master: boolean, globalDefault: boolean) {
   const mode = intelligenceAccountMode(config)

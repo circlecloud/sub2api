@@ -36,7 +36,8 @@ func (s *OpenAIGatewayService) doOpenAIHTTPUpstream(request *http.Request, proxy
 }
 
 func (s *OpenAIGatewayService) doOpenAIUpstreamWithRouterGuard(request *http.Request, proxyURL string, account *Account, usePlugin bool) (response *http.Response, err error) {
-	if account != nil && account.IsOpenAISiwc() {
+	isSIWC := account.IsOpenAISiwc()
+	if isSIWC {
 		request, err = rebuildOpenAISiwcUpstreamHeaders(request, account.ID)
 		if err != nil {
 			return nil, err
@@ -58,7 +59,9 @@ func (s *OpenAIGatewayService) doOpenAIUpstreamWithRouterGuard(request *http.Req
 	}
 	defer func() {
 		if response != nil {
-			if response.Request == nil || ExcelDashboardHTTPKind(request.Context()) == "" {
+			// SIWC settlement needs the exact request snapshot even when the
+			// upstream adapter supplies a different response.Request.
+			if isSIWC || response.Request == nil || ExcelDashboardHTTPKind(request.Context()) == "" {
 				response.Request = request
 			}
 			if response.StatusCode >= http.StatusOK && response.StatusCode < http.StatusMultipleChoices {

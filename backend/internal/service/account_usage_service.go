@@ -179,6 +179,7 @@ type UsageCache struct {
 	antigravityFlight singleflight.Group // 防止同一 Antigravity 账号的并发请求击穿缓存
 	openAIProbeCache  sync.Map           // quota resource accountID -> last probe time
 	excelUsageFlight  singleflight.Group // Excel reads of the same parent snapshot
+	openAIUsageFlight singleflight.Group // Global quota reads keyed by parent identity
 	grokProbeCache    sync.Map           // accountID -> last billing probe attempt
 
 	openAIWebInitialUsageCache sync.Map // accountID -> map[string]any，供相邻首次查询复用
@@ -288,6 +289,7 @@ type AICredit struct {
 
 // UsageInfo 账号使用量信息
 type UsageInfo struct {
+	SIWCParentUnavailable bool                   `json:"siwc_parent_unavailable,omitempty"`
 	OpenAICreditsSnapshot *openAICreditsSnapshot `json:"openai_credits_snapshot,omitempty"`
 	FireFlyAdobe          *FireFlyAdobeUsage     `json:"firefly_adobe,omitempty"`
 	Source                string                 `json:"source,omitempty"`               // "passive" or "active"
@@ -559,11 +561,17 @@ func batchUsageErrorMessage(err error) string {
 }
 
 func (s *AccountUsageService) getUsageForAccount(ctx context.Context, account *Account, forceProbe bool) (*UsageInfo, error) {
+	if account.IsSIWCShadow() {
+		return s.getSIWCUsage(ctx, account, forceProbe, false)
+	}
 	if err := scopedAccountAccess(ctx, s.accountRepo, account, "accounts.usage.read", true); err != nil {
 		return nil, err
 	}
 	if account == nil {
 		return nil, fmt.Errorf("account is required")
+	}
+	if account.IsOpenAISiwc() {
+		return buildUnsupportedUsageInfo(ErrOpenAISiwcInferenceUnavailable.Error()), nil
 	}
 	if account.IsBasispointsExcelShadow() {
 		return s.getExcelUsage(ctx, account, forceProbe)
@@ -760,6 +768,9 @@ func (s *AccountUsageService) getExcelUsage(ctx context.Context, account *Accoun
 		if account.Status != StatusActive || (parent.Status != "" && parent.Status != StatusActive) || excelQuotaSnapshotParentBlockReason(parent) != "" {
 			return s.buildOpenAIResourceUsage(ctx, parent), nil
 		}
+		if openAIUsageBatchReads(ctx)[parent.ID] != nil {
+			return s.readSharedOpenAIResourceUsage(ctx, parent, force)
+		}
 		if !force {
 			missing := snapshot.FiveHour == nil && snapshot.SevenDay == nil
 			if !shouldRefreshOpenAICodexSnapshot(parent, snapshot, now) ||
@@ -796,17 +807,7 @@ func (s *AccountUsageService) getExcelUsage(ctx context.Context, account *Accoun
 		}
 		// Both OAuth and Web parents use the same WHAM refresh and ledger.
 		// Persist before releasing the existing Excel flight.
-		usage, err := s.getOpenAIUsage(ctx, parent, true)
-		if usage != nil {
-			// Local-statistics placeholders are not parent resource quota windows.
-			if usage.FiveHour != nil && usage.FiveHour.UtilizationUnknown {
-				usage.FiveHour = nil
-			}
-			if usage.SevenDay != nil && usage.SevenDay.UtilizationUnknown {
-				usage.SevenDay = nil
-			}
-		}
-		return usage, err
+		return s.readSharedOpenAIResourceUsage(ctx, parent, true)
 	}
 	if s.cache == nil {
 		result, err := read()
@@ -816,7 +817,7 @@ func (s *AccountUsageService) getExcelUsage(ctx context.Context, account *Accoun
 		return result.(*UsageInfo), nil
 	}
 	// A force request cannot join a normal cache hit.
-	key := fmt.Sprintf("%d:%t", *account.ParentAccountID, force)
+	key := fmt.Sprintf("%d:%t:%s", *account.ParentAccountID, force, openAIQuotaFlightScope(ctx))
 	result, err, _ := s.cache.excelUsageFlight.Do(key, read)
 	if err != nil {
 		return nil, err
@@ -842,6 +843,9 @@ func (s *AccountUsageService) buildOpenAIResourceUsage(ctx context.Context, acco
 // getCachedUsageForAccount 只读取既有缓存/被动快照，不探测上游，也不清除账号异常。
 // 缓存未命中时保留未知状态，不生成不存在的 Excel 额度窗口。
 func (s *AccountUsageService) getCachedUsageForAccount(ctx context.Context, account *Account) (*UsageInfo, error) {
+	if account.IsSIWCShadow() {
+		return s.getSIWCUsage(ctx, account, false, true)
+	}
 	if err := scopedAccountAccess(ctx, s.accountRepo, account, "accounts.usage.read", true); err != nil {
 		return nil, err
 	}
@@ -982,10 +986,52 @@ func (s *AccountUsageService) GetUsageBatch(ctx context.Context, accountIDs []in
 		accountsByID[account.ID] = account
 	}
 
+	parentReads := make(map[int64]*openAIUsageBatchRead)
+	var missingParents, bindingIDs []int64
+	for _, account := range accountsByID {
+		if account.IsSIWCShadow() {
+			parentID := account.ResourceAccountID()
+			parentReads[parentID] = &openAIUsageBatchRead{results: make(map[string]openAIUsageResult)}
+			bindingIDs = append(bindingIDs, account.ID, parentID)
+			if accountsByID[parentID] == nil {
+				missingParents = append(missingParents, parentID)
+			}
+		}
+	}
+	if len(parentReads) != 0 {
+		parents := make(map[int64]*Account, len(parentReads))
+		for id := range parentReads {
+			parents[id] = accountsByID[id]
+		}
+		if len(missingParents) > 0 {
+			rows, err := s.accountRepo.GetByIDs(ctx, NormalizePositiveInt64IDs(missingParents))
+			if err != nil {
+				return nil, nil, fmt.Errorf("get SIWC usage sources: %w", err)
+			}
+			for _, row := range rows {
+				if row != nil {
+					parents[row.ID] = row
+				}
+			}
+		}
+		ctx = context.WithValue(ctx, openAIUsageBatchKey{}, parentReads)
+		ctx = context.WithValue(ctx, siwcUsageBatchParentsKey{}, parents)
+	}
 	if adminaccess.RestrictedFromContext(ctx) != nil {
+		parents, _ := ctx.Value(siwcUsageBatchParentsKey{}).(map[int64]*Account)
 		for _, id := range uniqueIDs {
-			if err := scopedAccountAccess(ctx, s.accountRepo, accountsByID[id], "accounts.usage.read", true); err != nil {
+			account := accountsByID[id]
+			if err := scopedAccountAccess(ctx, s.accountRepo, account, "accounts.usage.read", !account.IsSIWCShadow()); err != nil {
 				return nil, nil, err
+			}
+			if account.IsSIWCShadow() {
+				parent := parents[account.ResourceAccountID()]
+				if parent != nil && parent.IsShadow() {
+					parent = nil
+				}
+				if err := scopedAccountAccess(ctx, s.accountRepo, parent, "accounts.usage.read", false); err != nil {
+					return nil, nil, err
+				}
 			}
 		}
 	}
@@ -1027,7 +1073,31 @@ func (s *AccountUsageService) GetUsageBatch(ctx context.Context, accountIDs []in
 	if err := g.Wait(); err != nil {
 		return nil, nil, err
 	}
-
+	if len(bindingIDs) != 0 {
+		rows, err := s.accountRepo.GetByIDs(ctx, NormalizePositiveInt64IDs(bindingIDs))
+		if err != nil {
+			return nil, nil, fmt.Errorf("recheck SIWC usage sources: %w", err)
+		}
+		current := make(map[int64]*Account, len(rows))
+		for _, row := range rows {
+			if row != nil {
+				current[row.ID] = row
+			}
+		}
+		for id, original := range accountsByID {
+			if !original.IsSIWCShadow() || usageByAccount[id] == nil {
+				continue
+			}
+			child, parent := current[id], current[original.ResourceAccountID()]
+			if !SIWCQuotaParentMatches(child, parent) || !matchesSIWCUsageSourceBinding(WithSIWCUsageSourceBinding(ctx, original), parent) ||
+				scopedAccountAccess(ctx, s.accountRepo, child, "accounts.usage.read", false) != nil ||
+				scopedAccountAccess(ctx, s.accountRepo, parent, "accounts.usage.read", false) != nil {
+				usageByAccount[id] = &UsageInfo{Source: "passive", SIWCParentUnavailable: true}
+				continue
+			}
+			s.redactSIWCUsage(ctx, child, parent, usageByAccount[id])
+		}
+	}
 	return usageByAccount, errorsByAccount, nil
 }
 
@@ -1053,6 +1123,9 @@ func (s *AccountUsageService) GetPassiveUsage(ctx context.Context, accountID int
 }
 
 func (s *AccountUsageService) getPassiveUsageForAccount(ctx context.Context, account *Account) (*UsageInfo, error) {
+	if account.IsSIWCShadow() {
+		return s.getSIWCUsage(ctx, account, false, true)
+	}
 	if err := scopedAccountAccess(ctx, s.accountRepo, account, "accounts.usage.read", false); err != nil {
 		return nil, err
 	}
@@ -1190,7 +1263,12 @@ func (s *AccountUsageService) syncActiveToPassive(ctx context.Context, account *
 	}
 }
 
-func (s *AccountUsageService) getOpenAIUsage(ctx context.Context, account *Account, force bool) (*UsageInfo, error) {
+// getOpenAIUsage reads and refreshes the global WHAM quota for OAuth and Web.
+// ChatGPT product quotas are composed separately by the Web caller.
+func (s *AccountUsageService) readOpenAIUsage(ctx context.Context, account *Account, forceRefresh bool) (*UsageInfo, error) {
+	if account.IsOpenAISiwc() {
+		return buildUnsupportedUsageInfo(ErrOpenAISiwcInferenceUnavailable.Error()), nil
+	}
 	now := time.Now()
 	usage := &UsageInfo{Source: "passive"}
 	if method := s.resolveOpenAIUsageUpdateMethod(ctx, account); method != "" {
@@ -1898,7 +1976,7 @@ func (s *AccountUsageService) persistOpenAICodexProbeSnapshotContext(ctx context
 		}
 		if err != nil {
 			slog.Warn("openai_codex_probe_snapshot_persist_failed", "account_id", accountID, "error", err)
-		} else if !restricted {
+		} else if !restricted && !isSIWCUsageSourceRequest(updateCtx) {
 			notifyOpenAIAutoReset(accountID)
 		}
 	}()
@@ -2516,31 +2594,61 @@ func (s *AccountUsageService) addWindowStats(ctx context.Context, account *Accou
 	s.addAnthropicWindowUsage(ctx, account, usage, time.Now())
 }
 
+type accountStatsIDs struct {
+	ledger, upstreamErrors int64
+}
+
+func (s *AccountUsageService) accountStatsIDs(ctx context.Context, accountID int64, account *Account) (accountStatsIDs, error) {
+	ids := accountStatsIDs{ledger: accountID, upstreamErrors: accountID}
+	if err := scopedAccountAccess(ctx, s.accountRepo, account, "accounts.stats.read", false); err != nil {
+		return ids, err
+	}
+	if account == nil {
+		return ids, nil
+	}
+	ledgerID := account.ResourceAccountID()
+	if ledgerID <= 0 || ledgerID == accountID {
+		return ids, nil
+	}
+	if account.IsSIWCShadow() {
+		parent, err := resolveSIWCQuotaParent(ctx, s.accountRepo, account, "accounts.stats.read")
+		if err != nil {
+			return ids, err
+		}
+		return accountStatsIDs{ledger: parent.ID, upstreamErrors: parent.ID}, nil
+	}
+	if err := scopedAccountIDAccess(ctx, s.accountRepo, ledgerID, "accounts.stats.read", false); err != nil {
+		return ids, err
+	}
+	ids.ledger = ledgerID
+	return ids, nil
+}
+
+func (s *AccountUsageService) loadAccountStatsIDs(ctx context.Context, accountID int64) (accountStatsIDs, error) {
+	var account *Account
+	if s.accountRepo != nil {
+		var err error
+		account, err = s.accountRepo.GetByID(ctx, accountID)
+		if err != nil && !errors.Is(err, ErrAccountNotFound) {
+			return accountStatsIDs{}, fmt.Errorf("get account for usage stats failed: %w", err)
+		}
+	}
+	return s.accountStatsIDs(ctx, accountID, account)
+}
+
 // GetTodayStats 获取账号今日统计
 func (s *AccountUsageService) GetTodayStats(ctx context.Context, accountID int64) (*WindowStats, error) {
-	if err := scopedAccountIDAccess(ctx, s.accountRepo, accountID, "accounts.stats.read", false); err != nil {
+	ids, err := s.loadAccountStatsIDs(ctx, accountID)
+	if err != nil {
 		return nil, err
 	}
-	ledgerID := accountID
-	if s.accountRepo != nil {
-		account, err := s.accountRepo.GetByID(ctx, accountID)
-		if err != nil && !errors.Is(err, ErrAccountNotFound) {
-			return nil, fmt.Errorf("get account for today stats failed: %w", err)
-		}
-		if err == nil && account != nil && account.IsBasispointsExcelShadow() && account.ResourceAccountID() > 0 {
-			if err := scopedAccountIDAccess(ctx, s.accountRepo, account.ResourceAccountID(), "accounts.stats.read", false); err != nil {
-				return nil, err
-			}
-			ledgerID = account.ResourceAccountID()
-		}
-	}
-	stats, err := s.usageLogRepo.GetAccountTodayStats(ctx, ledgerID)
+	stats, err := s.usageLogRepo.GetAccountTodayStats(ctx, ids.ledger)
 	if err != nil {
 		return nil, fmt.Errorf("get today stats failed: %w", err)
 	}
 
 	result := windowStatsFromAccountStats(stats)
-	s.attachTodayUpstreamErrors(ctx, map[int64]*WindowStats{accountID: result}, []int64{accountID})
+	s.attachTodayUpstreamErrors(ctx, map[int64]*WindowStats{accountID: result}, []int64{accountID}, map[int64]accountStatsIDs{accountID: ids})
 	return result, nil
 }
 
@@ -2557,35 +2665,50 @@ func (s *AccountUsageService) upstreamErrorStatsReader(ctx context.Context) acco
 	return reader
 }
 
-// attachTodayUpstreamErrors 按实际执行账号补充今日上游错误次数；查询失败不影响用量统计。
-func (s *AccountUsageService) attachTodayUpstreamErrors(ctx context.Context, result map[int64]*WindowStats, accountIDs []int64) {
+// attachTodayUpstreamErrors 按账本账号补充今日上游错误次数。
+func (s *AccountUsageService) attachTodayUpstreamErrors(ctx context.Context, result map[int64]*WindowStats, rowIDs []int64, statsIDs map[int64]accountStatsIDs) {
 	reader := s.upstreamErrorStatsReader(ctx)
-	if reader == nil || len(accountIDs) == 0 {
+	if reader == nil || len(rowIDs) == 0 {
 		return
 	}
-	counts, err := reader.GetAccountUpstreamErrorCountsBatch(ctx, accountIDs, timezone.Today())
+	failureIDs := make([]int64, 0, len(rowIDs))
+	seen := make(map[int64]struct{}, len(rowIDs))
+	for _, rowID := range rowIDs {
+		id := statsIDs[rowID].upstreamErrors
+		if _, exists := seen[id]; !exists {
+			seen[id] = struct{}{}
+			failureIDs = append(failureIDs, id)
+		}
+	}
+	counts, err := reader.GetAccountUpstreamErrorCountsBatch(ctx, failureIDs, timezone.Today())
 	if err != nil {
-		slog.Warn("account_today_upstream_errors_query_failed", "accounts", len(accountIDs), "error", err)
+		slog.Warn("account_today_upstream_errors_query_failed", "accounts", len(failureIDs), "error", err)
 		return
 	}
 	for rowID, stats := range result {
 		if stats == nil {
 			continue
 		}
-		count := counts[rowID]
+		count := counts[statsIDs[rowID].upstreamErrors]
 		stats.UpstreamErrors = &count
 	}
 }
 
 // GetTodayStatsBatch 批量获取账号今日统计，优先走批量 SQL，失败时回退单账号查询。
 func (s *AccountUsageService) GetTodayStatsBatch(ctx context.Context, accountIDs []int64) (map[int64]*WindowStats, error) {
+	stats, _, err := s.GetTodayStatsBatchWithCacheEligibility(ctx, accountIDs)
+	return stats, err
+}
+
+// GetTodayStatsBatchWithCacheEligibility marks SIWC data as requiring a fresh binding check on each request.
+func (s *AccountUsageService) GetTodayStatsBatchWithCacheEligibility(ctx context.Context, accountIDs []int64) (map[int64]*WindowStats, bool, error) {
 	if adminaccess.RestrictedFromContext(ctx) != nil {
 		if len(accountIDs) > 100 {
-			return nil, fmt.Errorf("账户数量超过限制")
+			return nil, false, fmt.Errorf("账户数量超过限制")
 		}
 		for _, id := range accountIDs {
-			if err := scopedAccountIDAccess(ctx, s.accountRepo, id, "accounts.stats.read", false); err != nil {
-				return nil, err
+			if id <= 0 {
+				return nil, false, ErrAccountNotFound
 			}
 		}
 	}
@@ -2604,51 +2727,81 @@ func (s *AccountUsageService) GetTodayStatsBatch(ctx context.Context, accountIDs
 
 	result := make(map[int64]*WindowStats, len(uniqueIDs))
 	if len(uniqueIDs) == 0 {
-		return result, nil
+		return result, true, nil
 	}
 
-	// Missing rows retain their historical ledger lookup; only resolved Excel
-	// shadows share their parent's ledger. A nil repository supports stats-only callers.
-	ledgerByRow := make(map[int64]int64, len(uniqueIDs))
-	for _, id := range uniqueIDs {
-		ledgerByRow[id] = id
-	}
+	accountsByID := make(map[int64]*Account, len(uniqueIDs))
 	if s.accountRepo != nil {
 		accounts, err := s.accountRepo.GetByIDs(ctx, uniqueIDs)
 		if err != nil {
-			return nil, fmt.Errorf("get accounts for today stats failed: %w", err)
+			return nil, false, fmt.Errorf("get accounts for today stats failed: %w", err)
 		}
 		for _, account := range accounts {
-			if account == nil {
-				continue
-			}
-			if _, requested := ledgerByRow[account.ID]; requested && account.IsBasispointsExcelShadow() && account.ResourceAccountID() > 0 {
-				if err := scopedAccountIDAccess(ctx, s.accountRepo, account.ResourceAccountID(), "accounts.stats.read", false); err != nil {
-					return nil, err
-				}
-				ledgerByRow[account.ID] = account.ResourceAccountID()
+			if account != nil {
+				accountsByID[account.ID] = account
 			}
 		}
 	}
+	cacheable := true
+	var missingSIWCParents []int64
+	siwcParents := make(map[int64]*Account)
+	for _, account := range accountsByID {
+		if account.IsOpenAISiwc() {
+			cacheable = false
+		}
+		if account.IsSIWCShadow() {
+			id := account.ResourceAccountID()
+			if parent := accountsByID[id]; parent != nil {
+				siwcParents[id] = parent
+			} else {
+				missingSIWCParents = append(missingSIWCParents, id)
+			}
+		}
+	}
+	if len(missingSIWCParents) > 0 {
+		rows, err := s.accountRepo.GetByIDs(ctx, NormalizePositiveInt64IDs(missingSIWCParents))
+		if err != nil {
+			return nil, false, fmt.Errorf("get SIWC accounts for today stats: %w", err)
+		}
+		for _, parent := range rows {
+			if parent != nil {
+				siwcParents[parent.ID] = parent
+			}
+		}
+	}
+	ctx = context.WithValue(ctx, siwcUsageBatchParentsKey{}, siwcParents)
+	statsIDs := make(map[int64]accountStatsIDs, len(uniqueIDs))
+	rowIDs := make([]int64, 0, len(uniqueIDs))
 	ledgerIDs := make([]int64, 0, len(uniqueIDs))
 	seenLedgers := make(map[int64]struct{}, len(uniqueIDs))
 	for _, id := range uniqueIDs {
-		ledgerID := ledgerByRow[id]
-		if _, exists := seenLedgers[ledgerID]; !exists {
-			seenLedgers[ledgerID] = struct{}{}
-			ledgerIDs = append(ledgerIDs, ledgerID)
+		ids, err := s.accountStatsIDs(ctx, id, accountsByID[id])
+		if errors.Is(err, errSIWCQuotaUnavailable) {
+			continue
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		rowIDs = append(rowIDs, id)
+		statsIDs[id] = ids
+		if _, exists := seenLedgers[ids.ledger]; !exists {
+			seenLedgers[ids.ledger] = struct{}{}
+			ledgerIDs = append(ledgerIDs, ids.ledger)
 		}
 	}
 
+	if len(rowIDs) == 0 {
+		return result, cacheable, nil
+	}
 	startTime := timezone.Today()
 	if batchReader, ok := s.usageLogRepo.(accountWindowStatsBatchReader); ok {
 		statsByAccount, err := batchReader.GetAccountWindowStatsBatch(ctx, ledgerIDs, startTime)
 		if err == nil {
-			for _, accountID := range uniqueIDs {
-				result[accountID] = windowStatsFromAccountStats(statsByAccount[ledgerByRow[accountID]])
+			for _, accountID := range rowIDs {
+				result[accountID] = windowStatsFromAccountStats(statsByAccount[statsIDs[accountID].ledger])
 			}
-			s.attachTodayUpstreamErrors(ctx, result, uniqueIDs)
-			return result, nil
+			s.attachTodayUpstreamErrors(ctx, result, rowIDs, statsIDs)
+			return result, cacheable, nil
 		}
 	}
 
@@ -2673,11 +2826,14 @@ func (s *AccountUsageService) GetTodayStatsBatch(ctx context.Context, accountIDs
 
 	_ = g.Wait()
 
-	for _, accountID := range uniqueIDs {
-		result[accountID] = windowStatsFromAccountStats(statsByLedger[ledgerByRow[accountID]])
+	for _, accountID := range rowIDs {
+		stats, observed := statsByLedger[statsIDs[accountID].ledger]
+		if observed || !accountsByID[accountID].IsSIWCShadow() {
+			result[accountID] = windowStatsFromAccountStats(stats)
+		}
 	}
-	s.attachTodayUpstreamErrors(ctx, result, uniqueIDs)
-	return result, nil
+	s.attachTodayUpstreamErrors(ctx, result, rowIDs, statsIDs)
+	return result, cacheable, nil
 }
 
 func windowStatsFromAccountStats(stats *usagestats.AccountStats) *WindowStats {
@@ -2890,15 +3046,16 @@ func codexWindowStatsStart(progress *UsageProgress, fallbackWindow time.Duration
 }
 
 func (s *AccountUsageService) GetAccountUsageStats(ctx context.Context, accountID int64, startTime, endTime time.Time) (*usagestats.AccountUsageStatsResponse, error) {
-	if err := scopedAccountIDAccess(ctx, s.accountRepo, accountID, "accounts.stats.read", false); err != nil {
+	ids, err := s.loadAccountStatsIDs(ctx, accountID)
+	if err != nil {
 		return nil, err
 	}
-	stats, err := s.usageLogRepo.GetAccountUsageStats(ctx, accountID, startTime, endTime)
+	stats, err := s.usageLogRepo.GetAccountUsageStats(ctx, ids.ledger, startTime, endTime)
 	if err != nil {
 		return nil, fmt.Errorf("get account usage stats failed: %w", err)
 	}
 	if reader := s.upstreamErrorStatsReader(ctx); reader != nil && stats != nil {
-		counts, err := reader.GetAccountDailyUpstreamErrorCounts(ctx, accountID, startTime, endTime)
+		counts, err := reader.GetAccountDailyUpstreamErrorCounts(ctx, ids.upstreamErrors, startTime, endTime)
 		if err != nil {
 			slog.Warn("account_daily_upstream_errors_query_failed", "account_id", accountID, "error", err)
 		} else {
@@ -3443,6 +3600,9 @@ func (s *AccountUsageService) refreshChatGPTFreeLoginUsage(ctx context.Context, 
 	if s == nil || account == nil || !IsOpenAIWebAccount(account) {
 		return nil, nil
 	}
+	if !matchesSIWCUsageSourceBinding(ctx, account) {
+		return nil, errSIWCQuotaUnavailable
+	}
 	accessToken, err := OpenAIWebAccessTokenFromAccount(account)
 	if err != nil {
 		return nil, err
@@ -3473,6 +3633,16 @@ func (s *AccountUsageService) refreshChatGPTFreeLoginUsage(ctx context.Context, 
 	}
 	if s.proxyResolver != nil {
 		s.proxyResolver.ReportResolvedSuccess(ctx, resolvedProxy)
+	}
+	if isSIWCUsageSourceRequest(ctx) && s.accountRepo != nil {
+		current, err := s.accountRepo.GetByID(ctx, account.ID)
+		if err != nil || !matchesSIWCUsageSourceBinding(ctx, current) || openAICodexCreditsScope(current) != openAICodexCreditsScope(account) {
+			return nil, errSIWCQuotaUnavailable
+		}
+		if err := scopedAccountAccess(ctx, s.accountRepo, current, "accounts.usage.read", false); err != nil {
+			return nil, err
+		}
+		account = current
 	}
 	updates := preserveChatGPTLimitsProgress(account.Extra, buildOpenAIChatGPTInitExtraUpdates(resp, observedAt))
 	if s.accountRepo != nil {

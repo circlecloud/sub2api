@@ -203,12 +203,23 @@
             <span class="shrink-0 text-[10px] opacity-70">{{ item.countdown }}</span>
           </button>
         </template>
-        <ul class="space-y-2 [overflow-wrap:anywhere]">
-          <li v-for="[key, cause] in item.causes" :key="key">
-            <p v-if="cause.lmPhase">{{ t(`admin.accounts.tempUnschedulable.${cause.lmPhase === 'confirmed' ? 'lmConfirmed' : 'lmPending'}`) }}</p>
-            <p v-if="cause.mode">{{ requestModeLabel(cause.mode) }}</p>
-            <p>{{ modelStatusTooltip(item.model, cause) }}</p>
-          </li>
+        <ul class="[overflow-wrap:anywhere]">
+          <template v-for="[upstream, route] in item.routes" :key="upstream">
+            <li v-if="route.limit">
+              <p v-if="route.limit.lmPhase && (route.limit.lmPhase === 'pending' || !route.restrictions.size)">
+                {{ t(`admin.accounts.tempUnschedulable.${route.limit.lmPhase === 'confirmed' ? 'lmConfirmed' : 'lmPending'}`) }}
+              </p>
+              <p>{{ modelRateLimitTooltip(route.label, route.limit) }}</p>
+            </li>
+            <li v-else><p>{{ route.label }}</p></li>
+            <template v-for="mode in requestModes" :key="mode">
+              <li v-if="route.restrictions.has(mode)">
+                <p>{{ t('admin.accounts.status.modelDegradedRequestUntil', {
+                  request: requestModeLabel(mode), time: formatDateTimeToMinute(route.restrictions.get(mode)),
+                }) }}</p>
+              </li>
+            </template>
+          </template>
         </ul>
       </HelpTooltip>
     </div>
@@ -226,7 +237,7 @@ import { OPENAI_WEB_EXCEL_CLIENT_ID } from '@/composables/useOpenAIOAuth'
 import { getOpenAIWebClientId, isOpenAIWebAccount, readOpenAIOAuthResourceSnapshot, supportsOpenAICredits } from '@/utils/openaiWebAccount'
 import { formatCountdown, formatDateTime, formatDateTimeToMinute, formatCountdownWithSuffix, formatTime } from '@/utils/format'
 import { intelligenceModelCooldowns } from '@/utils/intelligencePresentation'
-import { findIntelligenceEngine } from '@/utils/intelligenceEngine'
+import { isOpenAISiwcAccount } from '@/utils/openaiSiwc'
 
 const { t } = useI18n()
 const now = useNow({ interval: 1000 })
@@ -241,7 +252,7 @@ const emit = defineEmits<{
 
 // Credential ownership is independent of this row's routing status.
 const parentCredentialWarning = computed(() => {
-  if (props.account.parent_account_id == null) return ''
+  if (props.account.parent_account_id == null || isOpenAISiwcAccount(props.account)) return ''
   const state = props.account.parent_credential_status
   if (!state?.resolved) return t('admin.accounts.status.parentCredentialUnavailable')
   if (state.needs_reauth) return t('admin.accounts.status.parentCredentialNeedsReauth')
@@ -336,8 +347,14 @@ const rateLimitTooltip = computed(() => mainRateLimit.value?.source === 'credits
 const requestModes = ['standard', 'compact'] as const
 type RequestMode = typeof requestModes[number]
 
+const upstreamUnsupportedModelReasons = new Set([
+  'upstream_404_model_not_found',
+  'upstream_401_model_not_found',
+  'upstream_400_codex_plan_gated_model',
+])
+
 type ModelStatusCause = {
-  kind: 'rate_limit' | 'credits_active' | 'intelligence_degraded'
+  kind: 'rate_limit' | 'model_unsupported' | 'credits_active' | 'intelligence_degraded'
   resetAt: string
   lmPhase?: 'pending' | 'confirmed'
   mode?: RequestMode
@@ -348,6 +365,12 @@ type ModelStatusRow = {
   model: string
   resetAt: string
   causes: Map<string, ModelStatusCause>
+}
+
+type ModelStatusRoute = {
+  label: string
+  limit?: ModelStatusCause
+  restrictions: Map<RequestMode, string>
 }
 
 function isInternalCooldown(value?: string) {
@@ -391,8 +414,10 @@ const activeModelStatuses = computed(() => {
   for (const [scope, info] of activeModelLimits.value) {
     if (scope === 'AICredits') continue
     const condition = readModelCondition(scope, info.reason)
+    const unsupported = info.reason !== undefined && upstreamUnsupportedModelReasons.has(info.reason)
+    const kind = unsupported ? 'model_unsupported' : !condition && allowOverages ? 'credits_active' : 'rate_limit'
     addCause(condition?.requestModel || scope, {
-      kind: !condition && allowOverages ? 'credits_active' : 'rate_limit',
+      kind,
       resetAt: info.rate_limit_reset_at,
       lmPhase: condition?.phase,
       upstreamModel: scope
@@ -410,8 +435,20 @@ const activeModelStatuses = computed(() => {
 
   return [...rows.values()].map(row => {
     const causes = [...row.causes.values()]
+    const routes = new Map<string, ModelStatusRoute>()
+    for (const cause of causes) {
+      const upstream = cause.upstreamModel
+      let route = routes.get(upstream)
+      if (!route) {
+        route = { label: row.model === upstream ? row.model : `${row.model} → ${upstream}`, restrictions: new Map() }
+        routes.set(upstream, route)
+      }
+      if (cause.mode) route.restrictions.set(cause.mode, cause.resetAt)
+      else route.limit = cause
+    }
     return {
-      ...row,
+      model: row.model,
+      routes,
       countdown: formatCountdown(row.resetAt),
       modes: requestModes.filter(mode => causes.some(cause => cause.mode === mode)),
       usesCredits: causes.every(cause => cause.kind === 'credits_active')
@@ -423,16 +460,13 @@ function requestModeLabel(mode: RequestMode) {
   return t(`admin.accounts.intelligence.${mode === 'compact' ? 'compactTarget' : 'standardTarget'}`)
 }
 
-function modelStatusTooltip(model: string, cause: ModelStatusCause) {
-  const label = cause.kind === 'intelligence_degraded'
-    ? findIntelligenceEngine(props.account.intelligence_status?.engine)?.restrictionUntilLabel || 'admin.accounts.status.modelIntelligenceDegradedUntil'
+function modelRateLimitTooltip(model: string, cause: ModelStatusCause) {
+  const label = cause.kind === 'model_unsupported'
+    ? 'admin.accounts.status.modelUnsupportedUntil'
     : cause.kind === 'credits_active'
       ? 'admin.accounts.status.modelCreditOveragesUntil'
       : 'admin.accounts.status.modelRateLimitedUntil'
-  return t(label, {
-    model: model === cause.upstreamModel ? model : `${model} → ${cause.upstreamModel}`,
-    time: formatDateTimeToMinute(cause.resetAt)
-  })
+  return t(label, { model, time: formatDateTimeToMinute(cause.resetAt) })
 }
 
 const formatScopeName = (scope: string): string => {

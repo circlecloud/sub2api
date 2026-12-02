@@ -48,6 +48,7 @@ vi.mock('@/api/admin', () => ({
       createExcelShadow: vi.fn(),
       refreshCredentials: vi.fn(),
       getUsage: vi.fn(),
+      getBatchUsage: vi.fn(),
       setPrivacy: vi.fn(),
       bulkUpdate: vi.fn(),
       previewBulkUpdateTargets: vi.fn()
@@ -70,6 +71,7 @@ const makeAccount = (overrides: Partial<Account> = {}): Account => ({
   name: 'login@example.com',
   platform: 'openai',
   type: 'web',
+  upstream_protocol: 'default',
   status: 'active',
   schedulable: true,
   proxy_id: null,
@@ -122,6 +124,17 @@ describe('useAccountBulkOperations shadow creation', () => {
     vi.mocked(adminAPI.accounts.createSparkShadow).mockReset().mockResolvedValue(makeAccount({ id: 999 }))
     vi.mocked(adminAPI.accounts.createExcelShadow).mockReset().mockResolvedValue(makeAccount({ id: 998 }))
     getByIdMock.mockReset()
+  })
+
+  it.each(['spark', 'excel'] as const)('rejects %s shadow creation for a malformed SIWC account', async kind => {
+    const harness = mountHarness([makeAccount({ type: 'oauth', parent_account_id: null, credentials: { oauth_flow: 'siwc' } })])
+    expect(harness.bulk.openShadowCreationSelected(kind)).toBe(true)
+    await harness.bulk.confirmShadowCreation()
+    expect(adminAPI.accounts.createSparkShadow).not.toHaveBeenCalled()
+    expect(adminAPI.accounts.createExcelShadow).not.toHaveBeenCalled()
+    expect(getByIdMock).not.toHaveBeenCalled()
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({ total: 1, success: 0, skipped: 1, failed: 0 })
+    harness.wrapper.unmount()
   })
 
   it.each(['spark', 'excel'] as const)('checks mixed eligibility without a Pro restriction: %s', async kind => {
@@ -1508,6 +1521,7 @@ describe('useAccountBulkOperations failed subset retry', () => {
     expect(harness.bulk.retryBulkOperation('wrong-operation')).toBe(false)
     expect(harness.bulk.retryBulkOperation(operationId)).toBe(true)
     expect(harness.bulk.retryBulkOperation(operationId)).toBe(false)
+    if (operationId === 'refresh-usage-window') await flushPromises()
     expect(request.mock.calls.map(([id]) => id)).toEqual([2, 3])
     expect(finish).toHaveLength(2)
     expect(harness.bulk.progressItems.value[0]).toMatchObject({ id: operationId, total: 2, status: 'running' })
@@ -1613,7 +1627,7 @@ describe('useAccountBulkOperations failed subset retry', () => {
     harness.bulk.setPrivacySelected()
     await harness.bulk.confirmOperationOptions(1)
     expect(harness.bulk.bulkOperationRetryState.value.canRetry).toBe(true)
-    if (cleanup === 'dismiss') harness.bulk.dismissProgressItem('set-privacy')
+    if (cleanup === 'dismiss') harness.bulk.dismissProgressItem(harness.bulk.progressItems.value[0])
     else if (cleanup === 'dismiss-all') harness.bulk.dismissAllProgressItems()
     else if (cleanup === 'scope') harness.wrapper.unmount()
     else harness.bulk.progressItems.value = [{ ...harness.bulk.progressItems.value[0] }]
@@ -1908,6 +1922,211 @@ describe('useAccountBulkOperations bulk reauth', () => {
     runOpenAILoginFlowStreamMock.mockResolvedValue({ account: makeAccount({ id: 1, name: 'Updated' }) })
   })
 
+  it.each(['authorized', 'scope_insufficient'])('binds SIWC batch reauthorization to its account and reports %s accurately', async status => {
+    const account = makeAccount({ type: 'oauth', parent_account_id: 17, upstream_protocol: 'siwc', quota_dimension: 'global', credentials: { oauth_flow: 'siwc', email: 'login@example.com', client_id: 'own-registration' } })
+    const result = { ...account, credentials: { ...account.credentials, siwc_authorization_status: status }, openai_siwc_eligibility: { version: 1, eligible: status === 'authorized' } }
+    runOpenAILoginFlowStreamMock.mockResolvedValue({ account: result })
+    const harness = mountHarness([account])
+    harness.bulk.openBulkReauthSelected()
+    expect(harness.bulk.confirmBulkReauthOptions({ mailProviderId: 7, oauthProxyId: 9, concurrency: 1 })).toBe(true)
+    await flushPromises()
+    expect(runOpenAILoginFlowStreamMock.mock.calls[0][0]).toMatchObject({ path: '/admin/openai/login/accounts/1/reauthorize-oauth/stream', payload: { oauth_flow: 'siwc', account_id: 1, email: 'login@example.com' } })
+    expect(runOpenAILoginFlowStreamMock.mock.calls[0][0].payload).not.toHaveProperty('oauth_proxy_id')
+    expect(runOpenAILoginFlowStreamMock.mock.calls[0][0].payload).not.toHaveProperty('client_id')
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({ success: status === 'authorized' ? 1 : 0, failed: status === 'authorized' ? 0 : 1 })
+    expect(harness.updated).toContainEqual(result)
+    harness.wrapper.unmount()
+  })
+
+  it.each(['selected', 'filtered'])('uses the selected child for SIWC reauthorization in the %s scope', async scope => {
+    const parent = makeAccount({ id: 17, type: 'oauth', siwc_shadow_id: 1, credentials: { email: 'parent@example.com' } })
+    const child = makeAccount({ type: 'oauth', parent_account_id: parent.id, upstream_protocol: 'siwc', quota_dimension: 'global', credentials: { oauth_flow: 'siwc', email: 'child@example.com' } })
+    const restricted = makeAccount({ ...child, id: 2, siwc_authorization_manageable: false })
+    const rows = [parent, child, restricted]
+    const authorized = { ...child, credentials: { ...child.credentials, siwc_authorization_status: 'authorized' }, openai_siwc_eligibility: { version: 1, eligible: true } }
+    const harness = mountHarness(scope === 'selected' ? rows : [], rows.map(row => row.id))
+    runOpenAILoginFlowStreamMock.mockResolvedValueOnce({ account: parent }).mockResolvedValueOnce({ account: authorized })
+    if (scope === 'selected') harness.bulk.openBulkReauthSelected()
+    else {
+      resolveBulkUpdateTargetsMock.mockResolvedValue({ total: rows.length, items: rows })
+      getByIdMock.mockImplementation(async id => rows.find(row => row.id === id))
+      await harness.bulk.openBulkReauthFiltered()
+    }
+    expect(harness.bulk.confirmBulkReauthOptions({ mailProviderId: 7, concurrency: 1 })).toBe(true)
+    await flushPromises()
+
+    expect(runOpenAILoginFlowStreamMock.mock.calls.map(([options]) => ({ path: options.path, payload: options.payload }))).toEqual([
+      { path: '/admin/openai/login/accounts/17/reauthorize-oauth/stream', payload: { email: 'parent@example.com', mail_provider_id: 7 } },
+      { path: '/admin/openai/login/accounts/1/reauthorize-oauth/stream', payload: { oauth_flow: 'siwc', account_id: 1, email: 'child@example.com', mail_provider_id: 7 } }
+    ])
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({ success: 2, skipped: 1, failed: 0 })
+    expect(harness.updated).toEqual([parent, authorized])
+    harness.wrapper.unmount()
+  })
+
+  it.each([
+    { scope: 'selected', includeParent: false },
+    { scope: 'selected', includeParent: true },
+    { scope: 'filtered', includeParent: false },
+    { scope: 'filtered', includeParent: true }
+  ])('skips inherited credentials in the $scope scope (parent selected: $includeParent)', async ({ scope, includeParent }) => {
+    const parent = makeAccount({ id: 17, type: 'oauth', credentials: { email: 'parent@example.test' } })
+    const excel = makeAccount({ id: 10, type: 'oauth', parent_account_id: parent.id, upstream_protocol: 'excel' })
+    const spark = makeAccount({ id: 11, type: 'oauth', parent_account_id: parent.id, upstream_protocol: undefined, quota_dimension: 'spark' })
+    const targets = includeParent ? [excel, spark, parent] : [excel, spark]
+    const rows = [parent, excel, spark]
+    const harness = mountHarness(scope === 'selected' ? rows : [], targets.map(({ id }) => id))
+    runOpenAILoginFlowStreamMock.mockResolvedValue({ account: parent })
+    if (scope === 'selected') harness.bulk.openBulkReauthSelected()
+    else {
+      resolveBulkUpdateTargetsMock.mockResolvedValue({ total: targets.length, items: targets })
+      getByIdMock.mockImplementation(async (id) => rows.find((row) => row.id === id))
+      await harness.bulk.openBulkReauthFiltered()
+    }
+    expect(harness.bulk.confirmBulkReauthOptions({ loginMethod: 'password_totp', mailProviderId: null, oauthProxyId: null, concurrency: 1 })).toBe(true)
+    await flushPromises()
+
+    expect(runOpenAILoginFlowStreamMock.mock.calls.map(([options]) => options.path)).toEqual(
+      includeParent ? ['/admin/openai/login/accounts/17/reauthorize-oauth/stream'] : []
+    )
+    if (!includeParent) expect(getByIdMock).not.toHaveBeenCalledWith(parent.id)
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({ success: Number(includeParent), skipped: 2, failed: 0 })
+    expect(harness.updated).toEqual(includeParent ? [parent] : [])
+    harness.wrapper.unmount()
+  })
+
+  it.each([
+    { problem: 'missing account', result: {} },
+    { problem: 'null account', result: { account: null } },
+    { problem: 'different ID', result: { account: makeAccount({ id: 2, type: 'oauth' }) } },
+    { problem: 'different platform', result: { account: makeAccount({ platform: 'anthropic', type: 'oauth' }) } },
+    { problem: 'different type', result: { account: makeAccount({ type: 'web' }) } },
+    { problem: 'missing protocol', result: { account: makeAccount({ type: 'oauth', upstream_protocol: undefined }) } },
+    { problem: 'different protocol', result: { account: makeAccount({ type: 'oauth', upstream_protocol: 'excel' }) } },
+    { problem: 'different parent', result: { account: makeAccount({ type: 'oauth', parent_account_id: 17 }) } }
+  ])('rejects OAuth completion with $problem before syncing the row', async ({ result }) => {
+    const account = makeAccount({ type: 'oauth' })
+    const harness = mountHarness([account, makeAccount({ id: 2, type: 'oauth' })], [account.id])
+    runOpenAILoginFlowStreamMock.mockResolvedValueOnce(result)
+    harness.bulk.openBulkReauthSelected()
+    expect(harness.bulk.confirmBulkReauthOptions({ mailProviderId: 5, oauthProxyId: null, concurrency: 1 })).toBe(true)
+    await flushPromises()
+
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({ success: 0, failed: 1, logs: [{ accountId: account.id, status: 'error' }] })
+    expect(harness.updated).toEqual([])
+    expect(harness.reload).not.toHaveBeenCalled()
+    expect(harness.bulk.bulkOperationRetryState.value).toMatchObject({ count: 1, canRetry: true })
+    harness.wrapper.unmount()
+  })
+
+  it('rejects a failed Web stream even when it supplies the requested account', async () => {
+    const account = makeAccount()
+    const harness = mountHarness([account])
+    runOpenAILoginFlowStreamMock.mockImplementationOnce(async (options: RunOpenAILoginFlowStreamOptions) => {
+      options.onEvent?.({ type: 'done', ok: false })
+      return { account }
+    })
+    expect(harness.bulk.confirmBulkReauthOptions({ mailProviderId: 5, oauthProxyId: null, concurrency: 1 })).toBe(true)
+    await flushPromises()
+
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({ success: 0, failed: 1 })
+    expect(harness.updated).toEqual([])
+    harness.wrapper.unmount()
+  })
+
+  it.each(['oauth', 'web'] as const)('credits a confirmed %s reauthorization when the account remains disabled', async (type) => {
+    const account = makeAccount({ type, upstream_protocol: undefined, status: 'inactive', schedulable: false })
+    const updated = { ...account, upstream_protocol: 'default', updated_at: '2026-01-01T00:00:00Z' }
+    const harness = mountHarness([account])
+    runOpenAILoginFlowStreamMock.mockResolvedValueOnce({ account: updated })
+    expect(harness.bulk.confirmBulkReauthOptions({ mailProviderId: 5, oauthProxyId: null, concurrency: 1 })).toBe(true)
+    await flushPromises()
+
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({ success: 1, failed: 0 })
+    expect(harness.updated).toEqual([updated])
+    harness.wrapper.unmount()
+  })
+
+  it('revalidates the failed target on retry and skips it when it inherits credentials', async () => {
+    const targetId = 11
+    const parent = makeAccount({ id: 17, type: 'oauth' })
+    const target = makeAccount({ id: targetId, type: 'oauth' })
+    const harness = mountHarness([parent], [targetId])
+    const shadow = { ...target, parent_account_id: parent.id, upstream_protocol: 'excel' }
+    getByIdMock.mockResolvedValueOnce(target).mockResolvedValueOnce(shadow)
+    runOpenAILoginFlowStreamMock.mockResolvedValueOnce({ account: parent })
+    expect(harness.bulk.confirmBulkReauthOptions({ mailProviderId: 5, oauthProxyId: null, concurrency: 1 })).toBe(true)
+    await flushPromises()
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({ success: 0, failed: 1 })
+    expect(harness.bulk.retryBulkOperation('bulk-reauth')).toBe(true)
+    await flushPromises()
+
+    expect(getByIdMock.mock.calls).toEqual([[targetId, expect.any(AbortSignal)], [targetId, expect.any(AbortSignal)]])
+    expect(runOpenAILoginFlowStreamMock).toHaveBeenCalledTimes(1)
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({ success: 0, skipped: 1, failed: 0 })
+    expect(harness.updated).toEqual([])
+    expect(harness.bulk.bulkOperationRetryState.value).toMatchObject({ count: 0, canRetry: false })
+    harness.wrapper.unmount()
+  })
+
+  it('rejects an unsafe numeric target ID before loading or authorizing it', async () => {
+    const id = Number.MAX_SAFE_INTEGER + 1
+    const harness = mountHarness([], [id])
+    expect(harness.bulk.confirmBulkReauthOptions({ mailProviderId: null, oauthProxyId: null, concurrency: 1 })).toBe(true)
+    await flushPromises()
+
+    expect(getByIdMock).not.toHaveBeenCalled()
+    expect(runOpenAILoginFlowStreamMock).not.toHaveBeenCalled()
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({ success: 0, failed: 1 })
+    harness.wrapper.unmount()
+  })
+
+  it('does not start SIWC reauthorization when the fetched account ID differs from the selected ID', async () => {
+    const child = makeAccount({ id: 2, type: 'oauth', parent_account_id: 17, upstream_protocol: 'siwc', quota_dimension: 'global' })
+    getByIdMock.mockResolvedValue(child)
+    const harness = mountHarness([], [1])
+    expect(harness.bulk.confirmBulkReauthOptions({ mailProviderId: 7, concurrency: 1 })).toBe(true)
+    await flushPromises()
+    expect(getByIdMock).toHaveBeenCalledWith(1, expect.any(AbortSignal))
+    expect(runOpenAILoginFlowStreamMock).not.toHaveBeenCalled()
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({ success: 0, failed: 1 })
+    expect(harness.updated).toEqual([])
+    harness.wrapper.unmount()
+  })
+
+  it('rejects SIWC batch completion with a different parent ID', async () => {
+    const child = makeAccount({ type: 'oauth', parent_account_id: 17, upstream_protocol: 'siwc', quota_dimension: 'global' })
+    runOpenAILoginFlowStreamMock.mockResolvedValue({ account: { ...child, parent_account_id: 23 } })
+    const harness = mountHarness([child])
+    expect(harness.bulk.confirmBulkReauthOptions({ mailProviderId: 7, concurrency: 1 })).toBe(true)
+    await flushPromises()
+    expect(runOpenAILoginFlowStreamMock).toHaveBeenCalledOnce()
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({ success: 0, failed: 1 })
+    expect(harness.updated).toEqual([])
+    harness.wrapper.unmount()
+  })
+
+  it.each([
+    [undefined, 'unavailable'],
+    [{ version: 2, eligible: true }, 'unavailable'],
+    [{ version: 1, eligible: false, reason: 'OPENAI_SIWC_SCOPE_INSUFFICIENT' }, 'scopeInsufficient'],
+    [{ version: 1, eligible: false, reason: 'OPENAI_SIWC_REGISTRATION_INVALID' }, 'registrationInvalid'],
+    [{ version: 1, eligible: false, reason: 'OPENAI_SIWC_IDENTITY_UNVERIFIED' }, 'identityUnverified']
+  ] as const)('preserves the SIWC result but reports failed batch reauthorization for eligibility %j', async (eligibility, reason) => {
+    const account = makeAccount({ type: 'oauth', parent_account_id: 17, upstream_protocol: 'siwc', quota_dimension: 'global', credentials: { oauth_flow: 'siwc', email: 'login@example.com', client_id: 'own-registration' } })
+    const result = { ...account, credentials: { ...account.credentials, siwc_authorization_status: 'authorized' }, openai_siwc_eligibility: eligibility }
+    runOpenAILoginFlowStreamMock.mockResolvedValue({ account: result })
+    const harness = mountHarness([account])
+    harness.bulk.openBulkReauthSelected()
+    expect(harness.bulk.confirmBulkReauthOptions({ mailProviderId: 7, concurrency: 1 })).toBe(true)
+    await flushPromises()
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({ success: 0, failed: 1 })
+    expect(harness.updated).toContainEqual(result)
+    const expectedReason = reason === 'scopeInsufficient' ? 'admin.accounts.siwc.scopeInsufficient' : `admin.accounts.siwc.eligibility.${reason}`
+    expect(harness.bulk.progressItems.value[0].logs.some(log => log.message.includes(expectedReason))).toBe(true)
+    harness.wrapper.unmount()
+  })
+
   it('deduplicates parent credentials while retaining a selected shadow ID and row identity', async () => {
     const parent = makeAccount({ id: 100, type: 'web' })
     const shadow = makeAccount({ id: 7, type: 'oauth', parent_account_id: 100, upstream_protocol: 'excel' })
@@ -1934,6 +2153,40 @@ describe('useAccountBulkOperations bulk reauth', () => {
     expect(adminAPI.accounts.getUsage).toHaveBeenCalledWith(100, 'active', { force: true })
     expect(adminAPI.accounts.getUsage).toHaveBeenCalledWith(7, 'active', { force: true })
     expect(harness.updated).toEqual(expect.arrayContaining([parent, shadow]))
+  })
+
+  it('refreshes a parent, Excel and SIWC shadows in one request and retains per-row failures', async () => {
+    const parent = makeAccount({ id: 100, type: 'web' })
+    const excel = makeAccount({ id: 7, type: 'oauth', parent_account_id: 100, upstream_protocol: 'excel' })
+    const siwc = makeAccount({ id: 8, type: 'oauth', parent_account_id: 100, upstream_protocol: 'siwc', quota_dimension: 'global' })
+    const denied = makeAccount({ ...siwc, id: 9, parent_account_id: 101, siwc_usage_refreshable: false })
+    const failedExcel = makeAccount({ ...excel, id: 10 })
+    const anthropic = makeAccount({ id: 11, platform: 'anthropic', type: 'oauth' })
+    const accounts = [parent, excel, siwc, denied, failedExcel, anthropic]
+    const harness = mountHarness(accounts.filter(account => account !== siwc), accounts.map(account => account.id))
+    getByIdMock.mockImplementation(async id => accounts.find(account => account.id === id))
+    const usage = {} as Awaited<ReturnType<typeof adminAPI.accounts.getUsage>>
+    const batch = vi.mocked(adminAPI.accounts.getBatchUsage).mockReset().mockResolvedValue({
+      usage: { [parent.id]: usage, [excel.id]: usage, [siwc.id]: usage },
+      errors: { [failedExcel.id]: 'Refresh permission denied' }
+    })
+    const single = vi.mocked(adminAPI.accounts.getUsage).mockReset().mockResolvedValue(usage)
+
+    await harness.bulk.refreshUsageSelected()
+    await harness.bulk.confirmOperationOptions(1)
+
+    expect(batch.mock.calls).toEqual([[[parent.id, excel.id, siwc.id, failedExcel.id], true]])
+    expect(single.mock.calls).toEqual([[anthropic.id, 'active', { force: true }]])
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({ total: 6, processed: 6, success: 4, failed: 2 })
+    const errors = harness.bulk.progressItems.value[0].logs.filter(log => log.status === 'error')
+    expect(errors).toEqual(expect.arrayContaining([
+      expect.objectContaining({ accountId: denied.id, message: 'admin.accounts.usageWindow.quotaRefreshFailedUnknown' }),
+      expect.objectContaining({ accountId: failedExcel.id, message: 'Refresh permission denied' })
+    ]))
+    expect(harness.updated).toEqual(expect.arrayContaining([parent, excel, siwc, anthropic]))
+    expect(harness.reload).toHaveBeenCalledOnce()
+    expect(harness.clearSelection).not.toHaveBeenCalled()
+    harness.wrapper.unmount()
   })
 
   it('reports unsupported token refresh as failure instead of success', async () => {
@@ -1996,6 +2249,7 @@ describe('useAccountBulkOperations bulk reauth', () => {
       }
     })
     const harness = mountHarness([webAccount])
+    runOpenAILoginFlowStreamMock.mockResolvedValueOnce({ account: webAccount })
 
     harness.bulk.openBulkReauthSelected()
     expect(harness.bulk.confirmBulkReauthOptions({ mailProviderId: 7, oauthProxyId: null, concurrency: 1 })).toBe(true)

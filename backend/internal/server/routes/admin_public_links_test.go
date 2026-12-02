@@ -63,8 +63,10 @@ func TestRegisterSettingsRoutesIncludesOpenAIModelListEndpoints(t *testing.T) {
 	for _, route := range router.Routes() {
 		routesByMethodPath[route.Method+" "+route.Path] = struct{}{}
 	}
-	require.Contains(t, routesByMethodPath, "GET /api/v1/admin/settings/openai/model-lists/accounts")
-	require.Contains(t, routesByMethodPath, "POST /api/v1/admin/settings/openai/model-lists/sync")
+	for _, path := range []string{"openai/model-lists", "openai/excel/model-lists", "openai/siwc/model-lists"} {
+		require.Contains(t, routesByMethodPath, "GET /api/v1/admin/settings/"+path+"/accounts")
+		require.Contains(t, routesByMethodPath, "POST /api/v1/admin/settings/"+path+"/sync")
+	}
 }
 
 func TestOpenAIStreamRectifierDiagnosticRoutesRequireAdminAuthAndAudit(t *testing.T) {

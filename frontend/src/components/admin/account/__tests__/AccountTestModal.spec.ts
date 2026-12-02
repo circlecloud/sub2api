@@ -114,6 +114,57 @@ function mountModal(account: Record<string, unknown> = {
 }
 
 describe('AccountTestModal', () => {
+  it.each([
+    ['pending', { version: 1, eligible: false }],
+    ['scope_insufficient', { version: 1, eligible: false }],
+    ['revoked', { version: 1, eligible: false }],
+    ['unknown', { version: 1, eligible: false }],
+    ['authorized', undefined],
+    ['authorized', { version: 2, eligible: true }],
+    ['authorized', { version: 1, eligible: false, reason: 'OPENAI_SIWC_SCOPE_INSUFFICIENT' }],
+    ['authorized', { version: 1, eligible: false, reason: 'OPENAI_SIWC_IDENTITY_UNVERIFIED' }],
+    ['authorized', { version: 1, eligible: false, reason: 'OPENAI_SIWC_REGISTRATION_INVALID' }]
+  ] as const)('blocks SIWC %s when inference eligibility is %j', async (status, eligibility) => {
+    const wrapper = mountModal({ id: 41, name: 'SIWC', platform: 'openai', type: 'oauth', parent_account_id: 17, upstream_protocol: 'siwc', quota_dimension: 'global', credentials: { oauth_flow: 'siwc', siwc_authorization_status: status }, openai_siwc_eligibility: eligibility })
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+    expect(wrapper.get('[role="status"]').text()).toContain('admin.accounts.siwc.')
+    expect(getAvailableModels).not.toHaveBeenCalled()
+    ;(wrapper.vm as any).selectedModelId = 'synthetic-model'
+    await (wrapper.vm as any).startTest()
+    expect(global.fetch).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('uses ordered SIWC display names, submits slug/default, and keeps multimodal input separate from generation', async () => {
+    getAvailableModels.mockResolvedValue([{ id: 'slug-z', display_name: 'Display Z' }, { id: 'gpt-image-synthetic', display_name: 'Display A', capabilities: { image_generation: true } }])
+    global.fetch = vi.fn().mockResolvedValue(createStreamResponse(['data: {"type":"content","text":"OK"}\n', 'data: {"type":"test_complete","success":true}\n']))
+    const wrapper = mountModal({ id: 41, name: 'SIWC', platform: 'openai', type: 'oauth', parent_account_id: 17, upstream_protocol: 'siwc', quota_dimension: 'global', schedulable: false, credentials: { oauth_flow: 'siwc', siwc_authorization_status: 'authorized' }, openai_siwc_eligibility: { version: 1, eligible: true } })
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+    const state = wrapper.vm as any
+    expect(state.availableModels.map((model: any) => [model.id, model.display_name])).toEqual([['slug-z', 'Display Z'], ['gpt-image-synthetic', 'Display A']])
+    expect(state.selectedModelId).toBe('slug-z')
+    expect(wrapper.find('[data-testid="openai-test-mode"]').exists()).toBe(false)
+    state.selectedModelId = 'gpt-image-synthetic'
+    state.testMode = 'compact'
+    await flushPromises()
+    expect(wrapper.find('[data-testid="openai-image-api-mode"]').exists()).toBe(false)
+    expect(state.supportsOpenAIImageTest).toBe(false)
+    expect(state.supportsImageUpload).toBe(true)
+    state.testPrompt = 'SIWC text input'
+    await state.onImageFileChange({ target: { files: [new File(['png'], 'input.png', { type: 'image/png' }), new File(['notes'], 'input.txt', { type: 'text/plain' })], value: '' } })
+    await flushPromises()
+    await state.startTest()
+    const payload = JSON.parse((global.fetch as any).mock.calls[0][1].body)
+    expect(payload).toMatchObject({ model_id: 'gpt-image-synthetic', mode: 'default', prompt: 'SIWC text input' })
+    expect(payload).toHaveProperty('image_data_url')
+    expect(payload.text_files).toHaveLength(1)
+    expect(payload).not.toHaveProperty('image_size')
+    expect(wrapper.props('account')?.schedulable).toBe(false)
+    wrapper.unmount()
+  })
+
   beforeEach(() => {
     setActivePinia(createPinia())
     getAvailableModels.mockReset()

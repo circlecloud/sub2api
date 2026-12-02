@@ -13,6 +13,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/lib/pq"
 	"github.com/stretchr/testify/require"
 )
 
@@ -57,6 +58,21 @@ func (s *duplicateAccountRepoStub) CreateWithAccountGroups(ctx context.Context, 
 	return nil
 }
 
+func (s *duplicateAccountRepoStub) CreateShadowWithAccountGroups(ctx context.Context, parentID int64, account *Account, groups []AccountGroup) error {
+	parent, err := s.GetByID(ctx, parentID)
+	if err != nil {
+		return err
+	}
+	fingerprint, err := SIWCShadowParentIdentity(parent)
+	if err != nil {
+		return err
+	}
+	if err := ValidateSIWCShadowCreatePermit(ctx, account, fingerprint); err != nil {
+		return err
+	}
+	return s.CreateWithAccountGroups(ctx, account, groups)
+}
+
 func (s *duplicateAccountRepoStub) FindByExtraField(_ context.Context, key string, value any) ([]Account, error) {
 	wanted, ok := value.(string)
 	if !ok {
@@ -69,6 +85,82 @@ func (s *duplicateAccountRepoStub) FindByExtraField(_ context.Context, key strin
 		}
 	}
 	return matches, nil
+}
+
+func TestCreateVerifiedSIWCAccountPreservesSettingsAndPreventsCopy(t *testing.T) {
+	ctx := context.Background()
+	repo := newDuplicateAccountRepoStub()
+	parent := siwcTestParent(siwcTestParentID, "verified@example.com")
+	require.NoError(t, repo.Create(ctx, parent))
+	_, binding, err := readSIWCParentBinding(ctx, repo, parent.ID)
+	require.NoError(t, err)
+	proxy := &Proxy{ID: 17, Protocol: ProxyProtocolPool, Status: StatusActive}
+	admin := &adminServiceImpl{
+		accountRepo: repo, accountDuplicateRepo: repo,
+		groupRepo: &sparkShadowValidatingGroupRepoStub{existing: map[int64]bool{18: true, 8: true}},
+		proxyRepo: &siwcAuthorizationProxyRepo{proxies: map[int64]*Proxy{proxy.ID: proxy}},
+	}
+	oauth := NewOpenAIOAuthService(nil, nil)
+	t.Cleanup(oauth.Stop)
+	oauth.SetSIWCAccountCreator(admin)
+
+	credentials := siwcInferenceAccount(0).Credentials
+	credentials["email"] = "verified@example.com"
+	credentials["authorized_email"] = "verified@example.com"
+	credentials["password"] = "fixture-login-password"
+	credentials["totp_secret"] = "fixture-totp"
+	credentials["login_method"] = "password"
+	credentials["cookie"] = "fixture-session-cookie"
+	notes := " notes "
+	rate, load := 0.75, 9
+	expires := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC).Unix()
+	autoPause := false
+	config := &SIWCCreateShadowInput{
+		ParentAccountID: parent.ID, ConfirmMixedChannelRisk: true, Notes: &notes, ProxyID: &proxy.ID, ProxyPoolConfig: &AccountProxyPoolConfig{Count: 4, Concurrency: 2},
+		Concurrency: 3, Priority: 7, RateMultiplier: &rate, LoadFactor: &load,
+		GroupIDs: []int64{18, 8}, ExpiresAt: &expires, AutoPauseOnExpired: &autoPause,
+	}
+
+	repo.atomicCreateErr = &pq.Error{Code: "23514", Detail: "fixture-login-password"}
+	account, err := oauth.createVerifiedSIWCShadow(ctx, config, binding, credentials)
+	require.Equal(t, "OPENAI_SIWC_CREDENTIAL_SAVE_FAILED", infraerrors.Reason(err))
+	require.Equal(t, map[string]string{"stage": "credentials", "sqlstate": "23514"}, infraerrors.FromError(err).Metadata)
+	require.NotContains(t, err.Error(), "fixture-login-password")
+	require.Nil(t, errors.Unwrap(err))
+	require.Nil(t, account)
+	require.Len(t, repo.accounts, 1)
+
+	repo.atomicCreateErr = nil
+	account, err = oauth.createVerifiedSIWCShadow(ctx, config, binding, credentials)
+	require.NoError(t, err)
+	require.Equal(t, parent.Name+" (SIWC)", account.Name)
+	require.NotNil(t, account.Notes)
+	require.Equal(t, "notes", *account.Notes)
+	require.Equal(t, StatusActive, account.Status)
+	require.True(t, account.Schedulable)
+	require.Equal(t, 3, account.Concurrency)
+	require.Equal(t, 7, account.Priority)
+	require.Equal(t, &rate, account.RateMultiplier)
+	require.Equal(t, &load, account.LoadFactor)
+	require.Equal(t, expires, account.ExpiresAt.Unix())
+	require.False(t, account.AutoPauseOnExpired)
+	require.Equal(t, proxy, account.Proxy)
+	poolConfig, hasPool := account.GetProxyPoolConfig()
+	require.True(t, hasPool)
+	require.Equal(t, *config.ProxyPoolConfig, poolConfig)
+	require.Equal(t, config.GroupIDs, account.GroupIDs)
+	require.Equal(t, []AccountGroup{{AccountID: account.ID, GroupID: 18, Priority: 1}, {AccountID: account.ID, GroupID: 8, Priority: 2}}, account.AccountGroups)
+	require.NoError(t, ValidateOpenAISiwcInferenceAccount(account))
+	stored := repo.accounts[account.ID]
+	require.Equal(t, "fixture-login-password", stored.GetCredential("password"))
+	require.Equal(t, "fixture-totp", stored.GetCredential("totp_secret"))
+	require.Equal(t, "password", stored.GetCredential("login_method"))
+	require.NotContains(t, stored.Credentials, "cookie")
+	require.Positive(t, stored.GetCredentialAsInt64("_token_version"))
+
+	_, err = admin.DuplicateAccount(ctx, account.ID, "", "")
+	require.ErrorIs(t, err, ErrOpenAISiwcCreationAuthorizationRequired)
+	require.Len(t, repo.accounts, 2)
 }
 
 func TestDuplicateAccountCopiesConfigurationAndResetsRuntimeState(t *testing.T) {

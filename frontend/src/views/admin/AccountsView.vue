@@ -15,7 +15,7 @@
             :loading="loading"
             :disabled="isAnyBulkOperationRunning"
             @refresh="handleManualRefresh"
-            @create="showCreate = true"
+            @create="openCreateModal"
           >
             <template #after>
               <!-- Auto Refresh Dropdown -->
@@ -328,19 +328,18 @@
                   :platform="row.platform"
                   :type="row.type"
                   :auth-mode="getOpenAIAuthMode(row)"
-                  :oauth-flow="row.credentials?.oauth_flow"
                   :client-id="getOpenAIWebClientId(row.credentials)"
                   :plan-type="getAccountPlanType(row)"
                   :kiro-overage-status="getKiroOverageStatus(row)"
-                  :privacy-mode="row.extra?.privacy_mode || row.parent_privacy_mode"
-                  :subscription-expires-at="row.credentials?.subscription_expires_at || row.parent_subscription_expires_at"
+                  :privacy-mode="accountUsesParentAttributes(row) ? row.parent_privacy_mode : row.extra?.privacy_mode || row.parent_privacy_mode"
+                  :subscription-expires-at="accountUsesParentAttributes(row) ? row.parent_subscription_expires_at : row.credentials?.subscription_expires_at || row.parent_subscription_expires_at"
                   :compact-state="getOpenAICompactState(row)"
                   :compact-class="getOpenAICompactClass(row)"
                   :compact-title="getOpenAICompactTitle(row)"
                   :upstream-protocol="row.upstream_protocol"
                 />
-                <span v-if="isOpenAISiwcAccount(row)" class="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] text-amber-800 dark:bg-amber-900/30 dark:text-amber-200" :title="t(siwcInferenceHintKey(row))">
-                  {{ t(`admin.accounts.siwc.status.${siwcAuthorizationStatus(row)}`) }}
+                <span v-if="getSIWCAuthorizationWarningKey(row)" class="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] text-amber-800 dark:bg-amber-900/30 dark:text-amber-200" :title="t(siwcInferenceHintKey(row))">
+                  {{ t(getSIWCAuthorizationWarningKey(row)!) }}
                 </span>
                 <span
                   v-if="getAntigravityTierLabel(row)"
@@ -360,7 +359,7 @@
             </div>
           </template>
           <template #cell-schedulable="{ row }">
-            <button @click="handleToggleSchedulable(row)" :disabled="togglingSchedulable === row.id" class="relative inline-flex h-5 w-9 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 dark:focus:ring-offset-dark-800" :class="[row.schedulable ? 'bg-primary-500 hover:bg-primary-600' : 'bg-gray-200 hover:bg-gray-300 dark:bg-dark-600 dark:hover:bg-dark-500']" :title="row.schedulable ? t('admin.accounts.schedulableEnabled') : t('admin.accounts.schedulableDisabled')">
+            <button role="switch" :aria-checked="row.schedulable" :aria-label="t('admin.accounts.columns.schedulable')" @click="handleToggleSchedulable(row)" :disabled="togglingSchedulable === row.id || (!row.schedulable && !canUseAccountInference(row))" class="relative inline-flex h-5 w-9 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 dark:focus:ring-offset-dark-800" :class="[row.schedulable ? 'bg-primary-500 hover:bg-primary-600' : 'bg-gray-200 hover:bg-gray-300 dark:bg-dark-600 dark:hover:bg-dark-500']" :title="!row.schedulable && !canUseAccountInference(row) ? t(siwcInferenceHintKey(row)) : row.schedulable ? t('admin.accounts.schedulableEnabled') : t('admin.accounts.schedulableDisabled')">
               <span class="pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out" :class="[row.schedulable ? 'translate-x-4' : 'translate-x-0']" />
             </button>
           </template>
@@ -384,17 +383,22 @@
             <AccountUsageCell
               :class="{ 'antigravity-usage-cell': row.platform === 'antigravity' && row.type === 'oauth' }"
               :account="row"
-              :today-stats="todayStatsByAccountId[String(row.id)] ?? null"
-              :today-stats-loading="todayStatsLoading"
+              :today-stats="!isOpenAISiwcAccount(row) || row.siwc_usage_source?.can_read_stats ? todayStatsByAccountId[String(row.id)] ?? null : null"
+              :today-stats-loading="todayStatsLoading && (!isOpenAISiwcAccount(row) || row.siwc_usage_source?.can_read_stats === true)"
               :antigravity-hidden-quota-windows="antigravityHiddenQuotaWindows"
               :antigravity-quota-tag-prefixes="antigravityQuotaTagPrefixes"
               :manual-refresh-token="usageManualRefreshToken"
+              :shared-usage-refresh-token="sharedUsageRefreshByAccountId[String(row.id)]"
+              :reset-count-stale="staleSIWCResetCounts.has(row.siwc_usage_source?.id ?? row.id)"
               :batched-usage="usageBatchByAccountId[String(row.id)] ?? null"
               :batched-usage-error="usageBatchErrorByAccountId[String(row.id)] ?? null"
               :batched-usage-loading="usageBatchLoadingByAccountId[String(row.id)] === true"
               :request-batched-usage="isDesktopViewport ? queueBatchedUsage : null"
               @account-updated="handleAccountUpdated"
               @usage-loaded="handleAccountUsageLoaded(row.id, $event)"
+              @usage-refreshed="syncSIWCPairedUsage(row.id)"
+              @resources-updated="handleSIWCUsageResourcesUpdated"
+              @reset-count-stale="handleSIWCResetCountStale"
             />
           </template>
           <template #cell-proxy="{ row }">
@@ -534,9 +538,33 @@
         />
       </template>
     </TablePageLayout>
-    <CreateAccountModal :show="showCreate" :proxies="proxies" :groups="groups" :bulk-operation-running="isAnyBulkOperationRunning" :siwc-copy-config="siwcCopyConfig" @close="closeCreateModal" @created="handleAccountCreated" @batch-login="handleBatchCreateLogin" />
+    <CreateAccountModal :show="showCreate" :proxies="proxies" :groups="groups" :bulk-operation-running="isAnyBulkOperationRunning" @close="closeCreateModal" @created="handleAccountsCreated" @batch-login="handleBatchCreateLogin" />
+    <BaseDialog :show="!!siwcShadowTarget" :title="t('admin.accounts.siwc.createShadow')" width="wide" @close="closeSIWCShadowDialog">
+      <OpenAISiwcAuthorizationPanel
+        v-if="siwcShadowTarget"
+        :key="siwcShadowTarget.createShadow.parent_account_id"
+        :create-shadow="siwcShadowTarget.createShadow"
+        :parent-login="siwcShadowTarget.parentLogin"
+        :parent-workspace="siwcShadowTarget.parentWorkspace"
+        :proxies="proxies"
+        @creation-interrupted="handleSIWCShadowCreationInterrupted"
+        @created="handleSIWCShadowCreated"
+      />
+    </BaseDialog>
     <EditAccountModal :show="showEdit" :account="edAcc" :proxies="proxies" :groups="groups" @close="showEdit = false" @updated="handleAccountUpdated" />
-    <ReAuthAccountModal :show="showReAuth" :account="reAuthAcc" @close="closeReAuthModal" @reauthorized="handleAccountUpdated" />
+    <AccountGroupsEditModal
+      :show="groupEditAccount !== null"
+      :account="groupEditAccount"
+      :groups="groups"
+      :loading="groupsLoading"
+      :load-error="groupsLoadError"
+      @close="groupEditAccount = null"
+      @updated="handleAccountGroupsUpdated"
+      @retry="loadGroups"
+    />
+    <ReAuthAccountModal :show="showReAuth" :account="reAuthAcc" :proxies="proxies" managed-s-i-w-c :siwc-login-active="siwcLogin.active" :siwc-login-running="siwcLogin.running" :siwc-login-account-id="siwcLogin.account?.id" @start-siwc-login="startSIWCLogin" @view-siwc-login="siwcLogin.visible = true" @close="closeReAuthModal" @updated="handleAccountUpdated" @reauthorized="handleAccountReauthorized" />
+    <button v-if="siwcLogin.active && !siwcLogin.visible" type="button" class="btn btn-primary fixed bottom-6 right-6 z-40" data-testid="siwc-view-progress" @click="siwcLogin.visible = true">{{ t('admin.accounts.siwc.viewProgress') }}</button>
+    <OpenAILoginFlowLogModal v-if="siwcLogin.active && siwcLogin.account" :key="siwcLogin.runKey" :run-key="siwcLogin.runKey" managed :show="siwcLogin.visible" mode="reauthorize-oauth" :payload="siwcLogin.payload" :account-id="siwcLogin.account.id" :siwc-parent-account-id="siwcLogin.account.parent_account_id ?? undefined" :credentials-status="siwcLogin.account.credentials_status" :validate-account="validateSIWCLoginResult" @close="closeSIWCLogin" @completed="completeSIWCLogin" @settled="settleSIWCLogin" @retry="retrySIWCLogin" />
     <AccountTestModal :show="showTest" :account="testingAcc" @close="closeTestModal" />
     <IntelligenceTip :tip="intelligenceTip" />
     <AccountIntelligenceTestModal :show="!!intelligenceAccount" :account="intelligenceAccount" :request-model="intelligenceRequestModel" :selected-round="intelligenceSelectedRound" :initial-snapshot="intelligenceInitialSnapshot" :upstream-model="intelligenceUpstreamModel" :snapshot-scope="accountSnapshotScope" @close="intelligenceAccount = null" @open-source="(request, upstream) => intelligenceAccount && openIntelligenceTest(intelligenceAccount, request, undefined, upstream)" @terminal="finishIntelligenceObservation" @terminal-pending="beginIntelligenceCompletion" @refresh="refreshIntelligenceAccount" />
@@ -550,7 +578,7 @@
     />
     <AccountStatsModal :show="showStats" :account="statsAcc" @close="closeStatsModal" />
     <ScheduledTestsPanel :show="showSchedulePanel" :account-id="scheduleAcc?.id ?? null" :model-options="scheduleModelOptions" @close="closeSchedulePanel" />
-    <AccountActionMenu :show="menu.show" :account="menu.acc" :anchor-rect="menu.anchorRect" :refreshing-account-id="refreshingAccountId" :refreshing-usage-window-account-id="refreshingUsageWindowAccountId" :bulk-refreshing-token="bulkRefreshingTokens" :bulk-refreshing-usage-window="bulkRefreshingUsageWindows" :bulk-operation-running="isAnyBulkOperationRunning" @close="menu.show = false" @test="handleTest" @stats="handleViewStats" @schedule="handleSchedule" @duplicate="handleDuplicateAccount" @reauth="handleReAuth" @refresh-token="handleRefresh" @revoke="handleSIWCRevoke" @refresh-usage-window="handleRefreshUsageWindow" @recover-state="handleRecoverState" @reset-quota="handleResetQuota" @set-privacy="handleSetPrivacy" @create-spark-shadow="handleCreateSparkShadow" @create-excel-shadow="handleCreateExcelShadow" />
+    <AccountActionMenu :show="menu.show" :account="menu.acc" :anchor-rect="menu.anchorRect" :refreshing-account-id="refreshingAccountId" :refreshing-usage-window-account-id="refreshingUsageWindowAccountId" :bulk-refreshing-token="bulkRefreshingTokens" :bulk-refreshing-usage-window="bulkRefreshingUsageWindows" :bulk-operation-running="isAnyBulkOperationRunning" @close="menu.show = false" @test="handleTest" @stats="handleViewStats" @schedule="handleSchedule" @duplicate="handleDuplicateAccount" @reauth="handleReAuth" @refresh-token="handleRefresh" @revoke="handleSIWCRevoke" @refresh-usage-window="handleRefreshUsageWindow" @recover-state="handleRecoverState" @reset-quota="handleResetQuota" @set-privacy="handleSetPrivacy" @create-spark-shadow="handleCreateSparkShadow" @create-excel-shadow="handleCreateExcelShadow" @create-siwc-shadow="handleCreateSIWCShadow" />
     <SyncFromCrsModal :show="showSync" @close="showSync = false" @synced="reload" />
     <ImportDataModal :show="showImportData" @close="showImportData = false" @imported="handleDataImported" />
     <BulkEditAccountModal
@@ -679,6 +707,7 @@ import TablePageLayout from '@/components/layout/TablePageLayout.vue'
 import DataTable from '@/components/common/DataTable.vue'
 import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import Pagination from '@/components/common/Pagination.vue'
+import BaseDialog from '@/components/common/BaseDialog.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import ProxySelector from '@/components/common/ProxySelector.vue'
 import { normalizeProxyPoolConfigValue } from '@/components/account/proxyPoolConcurrency'
@@ -695,8 +724,10 @@ import AccountBulkReauthOptionsModal from '@/components/admin/account/AccountBul
 import AccountBulkReauthAuthorizationModal from '@/components/admin/account/AccountBulkReauthAuthorizationModal.vue'
 import AccountBulkOperationDetailsModal from '@/components/admin/account/AccountBulkOperationDetailsModal.vue'
 import AccountActionMenu from '@/components/admin/account/AccountActionMenu.vue'
+import OpenAISiwcAuthorizationPanel from '@/components/account/OpenAISiwcAuthorizationPanel.vue'
 import ImportDataModal from '@/components/admin/account/ImportDataModal.vue'
 import ReAuthAccountModal from '@/components/admin/account/ReAuthAccountModal.vue'
+import OpenAILoginFlowLogModal from '@/components/admin/account/OpenAILoginFlowLogModal.vue'
 import AccountTestModal from '@/components/admin/account/AccountTestModal.vue'
 import AccountIntelligenceTestModal from '@/components/admin/account/AccountIntelligenceTestModal.vue'
 import AccountBatchTestModal from '@/components/admin/account/AccountBatchTestModal.vue'
@@ -705,7 +736,7 @@ import ScheduledTestsPanel from '@/components/admin/account/ScheduledTestsPanel.
 import type { SelectOption } from '@/components/common/Select.vue'
 import type { SortDescriptor } from '@/components/common/types'
 import AccountStatusIndicator from '@/components/account/AccountStatusIndicator.vue'
-import AccountUsageCell from '@/components/account/AccountUsageCell.vue'
+import AccountUsageCell, { invalidateAccountUsageCellCache } from '@/components/account/AccountUsageCell.vue'
 import AccountTodayStatsCell from '@/components/account/AccountTodayStatsCell.vue'
 import AccountGroupsCell from '@/components/account/AccountGroupsCell.vue'
 import AccountGroupsEditModal from '@/components/account/AccountGroupsEditModal.vue'
@@ -801,11 +832,12 @@ function mergeCapacitySnapshot(accountId: number, account: AccountCapacitySnapsh
 import UpstreamBillingRateCell from '@/components/account/UpstreamBillingRateCell.vue'
 import AccountPriorityCell from '@/components/account/AccountPriorityCell.vue'
 import PlatformTypeBadge from '@/components/common/PlatformTypeBadge.vue'
+import { canCreateSIWCShadow, canManageSIWCAuthorization, canUseAccountInference, getOpenAIParentCompactState, getSIWCAuthorizationWarningKey, getSIWCParentWorkspace, isOpenAISiwcAccount, isOpenAISiwcShadow, isUnboundSIWCAccount, siwcInferenceHintKey, siwcParentErrorKey, type OpenAISiwcParentWorkspace } from '@/utils/openaiSiwc'
 import Icon from '@/components/icons/Icon.vue'
 import ErrorPassthroughRulesModal from '@/components/admin/ErrorPassthroughRulesModal.vue'
 import TLSFingerprintProfilesModal from '@/components/admin/TLSFingerprintProfilesModal.vue'
 import { buildGrokUsageRefreshKey, buildAccountUsageRefreshKey, buildOpenAIUsageRefreshKey } from '@/utils/accountUsageRefresh'
-import { extractApiErrorMessage, extractLocalizedApiErrorMessage, extractUsageErrorMessage } from '@/utils/apiError'
+import { extractApiErrorCode, extractApiErrorMessage, extractLocalizedApiErrorMessage, extractUsageErrorMessage } from '@/utils/apiError'
 import { getOpenAIWebClientId, isOpenAIWebAccount } from '@/utils/openaiWebAccount'
 import { formatDateTime, formatRelativeTime } from '@/utils/format'
 import { proxyExpiryBadgeClass, proxyExpiryLabelKey } from '@/utils/proxyExpiry'
@@ -819,7 +851,7 @@ import type { AccountBatchDeletePreview, BulkAccountFilters } from '@/api/admin/
 import { applyAccountUpdateToList, mergeRuntimeAccountFields } from './accounts/listState'
 import { useAccountBulkOperations, type AccountBulkOperationProgressItem, type AccountBulkReauthConfirmOptions } from './accounts/useAccountBulkOperations'
 import type { OpenAILoginBatchRow, OpenAILoginCreateSettings, OpenAILoginMethod } from '@/composables/useOpenAILogin'
-import type { IntelligenceResult, IntelligenceTaskSnapshot, Account, AccountListItem, AccountPlatform, AccountSchedulerGroupScore, AccountType, AccountUsageInfo, Proxy as AccountProxy, AdminGroup, WindowStats, ClaudeModel, CreateAccountRequest, UpstreamBillingProbeSnapshot } from '@/types'
+import type { IntelligenceResult, IntelligenceTaskSnapshot, Account, AccountListItem, AccountPlatform, AccountSchedulerGroupScore, AccountType, AccountUsageInfo, Proxy as AccountProxy, AdminGroup, WindowStats, ClaudeModel, OpenAISiwcCreateShadowOptions, OpenAISiwcParentLogin, UpstreamBillingProbeSnapshot } from '@/types'
 
 const { t } = useI18n()
 const appStore = useAppStore()
@@ -845,18 +877,40 @@ onActivated(() => {
 
 const proxies = ref<AccountProxy[]>([])
 const groups = ref<AdminGroup[]>([])
-const groupsByID = computed(() => new Map(groups.value.map(group => [group.id, group])))
-const accountGroupsForRow = (account: Pick<AccountListItem, 'group_ids'>): AdminGroup[] => {
-  const groupIDs = account.group_ids ?? []
-  if (groupIDs.length === 0) return []
-  return groupIDs.map(id => groupsByID.value.get(id)).filter((group): group is AdminGroup => Boolean(group))
+const groupsLoading = ref(false)
+const groupsLoadError = ref('')
+const loadGroups = async () => {
+  if (groupsLoading.value) return
+  groupsLoading.value = true
+  groupsLoadError.value = ''
+  try {
+    groups.value = await adminAPI.groups.getAll({ include_inactive: true })
+  } catch (error) {
+    groupsLoadError.value = extractApiErrorMessage(error, t('admin.accounts.failedToLoadGroups'))
+  } finally {
+    groupsLoading.value = false
+  }
 }
+const groupsByID = computed(() => new Map(groups.value.map(group => [group.id, group])))
+const accountGroupsForRow = (account: Pick<Account, 'group_ids' | 'groups'>) => (
+  (account.group_ids ?? [])
+    .map(id => groupsByID.value.get(id) ?? account.groups?.find(group => group.id === id))
+    .filter(group => group !== undefined)
+)
 const accountTableRef = ref<HTMLElement | null>(null)
 const accountTableFiltersRef = ref<InstanceType<typeof AccountTableFilters> | null>(null)
 const dataTableRef = ref<InstanceType<typeof DataTable> | null>(null)
 type SelectedAccountMetadata = Pick<Account, 'id' | 'platform' | 'type'> & Partial<Pick<Account, 'name' | 'credentials' | 'extra' | 'parent_account_id' | 'upstream_protocol' | 'quota_dimension'>>
 const selectedAccountMetadata = ref(new Map<number, SelectedAccountMetadata>())
 const showCreate = ref(false)
+const openCreateModal = () => { showCreate.value = true }
+const closeCreateModal = () => { showCreate.value = false }
+const siwcShadowTarget = ref<{
+  createShadow: OpenAISiwcCreateShadowOptions
+  parentLogin: OpenAISiwcParentLogin
+  parentWorkspace?: OpenAISiwcParentWorkspace
+} | null>(null)
+const closeSIWCShadowDialog = () => { siwcShadowTarget.value = null }
 const showEdit = ref(false)
 const showSync = ref(false)
 const showImportData = ref(false)
@@ -922,8 +976,78 @@ const excelShadowProxyPoolCount = ref(1)
 const excelShadowProxyPoolConcurrency = ref(0)
 const excelShadowSelectedProxy = computed(() => proxies.value.find(proxy => proxy.id === excelShadowProxyId.value))
 const reAuthAcc = ref<Account | null>(null)
+let siwcLoginSequence = 0
+const siwcLogin = ref({
+  active: false, visible: false, running: false, runKey: 0,
+  account: null as Account | null,
+  registration: '',
+  payload: null as Record<string, unknown> | null
+})
+function disposeSIWCLogin() {
+  siwcLogin.value = { active: false, visible: false, running: false, runKey: ++siwcLoginSequence, account: null, registration: '', payload: null }
+}
+function startSIWCLogin(request: { account: Account; payload: Record<string, unknown> }) {
+  if (siwcLogin.value.running) {
+    if (siwcLogin.value.account?.id === request.account.id) siwcLogin.value.visible = true
+    return
+  }
+  const account = reAuthAcc.value
+  if (!account || !canManageSIWCAuthorization(account) || request.account.id !== account.id ||
+    request.payload.account_id !== account.id || request.payload.oauth_flow !== 'siwc' || request.payload.create_shadow != null) return
+  siwcLogin.value = {
+    active: true, visible: true, running: true, runKey: ++siwcLoginSequence,
+    account,
+    registration: typeof account.credentials?.client_id === 'string' ? account.credentials.client_id : '',
+    payload: request.payload
+  }
+  closeReAuthModal()
+}
+function closeSIWCLogin() {
+  if (siwcLogin.value.running) siwcLogin.value.visible = false
+  else disposeSIWCLogin()
+}
+function settleSIWCLogin(_status: string, runKey?: number) {
+  if (!siwcLogin.value.active || runKey !== siwcLogin.value.runKey) return
+  siwcLogin.value.running = false
+  siwcLogin.value.payload = null
+}
+function matchesHostedSIWCAccount(account: Account) {
+  const hosted = siwcLogin.value
+  return account.id === hosted.account?.id && isOpenAISiwcShadow(account) &&
+    isOpenAISiwcShadow(hosted.account) && account.parent_account_id === hosted.account.parent_account_id &&
+    (!hosted.registration || account.credentials?.client_id === hosted.registration) &&
+    (!hosted.account.credentials?.client_id || account.credentials?.client_id === hosted.account.credentials.client_id)
+}
+function validateSIWCLoginResult(account: Account | undefined): string | undefined {
+  if (!account || !matchesHostedSIWCAccount(account)) return t('admin.accounts.oauth.authFailed')
+  if (!canUseAccountInference(account)) return t(siwcInferenceHintKey(account))
+}
+async function completeSIWCLogin(account: Account, runKey?: number) {
+  const hosted = siwcLogin.value
+  if (!hosted.active || !hosted.running || runKey !== hosted.runKey || !matchesHostedSIWCAccount(account)) return
+  await handleAccountUpdated(account)
+  if (!siwcLogin.value.active || runKey !== siwcLogin.value.runKey) return
+  if (canUseAccountInference(account)) appStore.showSuccess(t('admin.accounts.siwc.authorizationComplete'))
+}
+function retrySIWCLogin() {
+  const account = siwcLogin.value.account
+  if (!account || siwcLogin.value.running) return
+  disposeSIWCLogin()
+  void handleReAuth(account)
+}
+async function checkHostedAccountDeleted() {
+  const { account, runKey, active } = siwcLogin.value
+  if (!active || !account) return
+  try { await adminAPI.accounts.getById(account.id) }
+  catch (error) {
+    const failure = error as { status?: number; response?: { status?: number } }
+    if ((failure.status === 404 || failure.response?.status === 404) && siwcLogin.value.runKey === runKey) disposeSIWCLogin()
+  }
+}
+onUnmounted(disposeSIWCLogin)
 let reAuthFromExcel = false
 let reAuthRequestVersion = 0
+onUnmounted(() => { reAuthRequestVersion++ })
 const testingAcc = ref<Account | null>(null)
 const statsAcc = ref<Account | null>(null)
 const showSchedulePanel = ref(false)
@@ -1081,12 +1205,19 @@ const isDesktopViewport = ref(
 let desktopViewportMediaQuery: MediaQueryList | null = null
 let desktopViewportListener: ((event: MediaQueryListEvent) => void) | null = null
 
+const sharedUsageRefreshByAccountId = ref<Record<string, number>>({})
+const staleSIWCResetCounts = reactive(new Set<number>())
 const usageBatchByAccountId = ref<Record<string, AccountUsageInfo | null>>({})
 const usageBatchErrorByAccountId = ref<Record<string, string | null>>({})
 const usageBatchLoadingByAccountId = ref<Record<string, boolean>>({})
 const usageBatchRequestTokenByAccountId = ref<Record<string, number>>({})
 const usageBatchVersions = new Map<number, string>()
-const usageAccountVersion = (account: Account) => JSON.stringify([account.platform, account.type, account.updated_at, account.proxy_id, account.credentials, buildAccountUsageRefreshKey(account)])
+const usageAccountVersion = (account: Account) => JSON.stringify([
+  account.platform, account.type, account.updated_at, account.proxy_id, account.credentials,
+  account.parent_account_id, account.siwc_usage_readable, account.siwc_usage_source?.id,
+  account.siwc_usage_source?.type, account.siwc_usage_source?.can_read_stats,
+  account.siwc_usage_source?.updated_at, account.siwc_usage_stats_readable, account.siwc_usage_quota_readable, buildAccountUsageRefreshKey(account)
+])
 const usageCacheTTL = (account: Account) => account.type === 'firefly' && account.credentials?.auth_mode === 'adobe' ? 3 * 60 * 1000 : 5 * 60 * 1000
 const syncUsageAccountVersion = (account: Account) => {
   const version = usageAccountVersion(account)
@@ -1096,9 +1227,7 @@ const syncUsageAccountVersion = (account: Account) => {
   usageBatchCache.delete(account.id)
   pendingUsageBatchIds.delete(account.id)
   usageBatchRequestTokenByAccountId.value[String(account.id)] = ++usageBatchRequestToken
-  // Standard account edits retain the visible prediction while invalidating
-  // reuse. Firefly edits reset their credential-dependent display unless refreshing.
-  if (account.type === 'firefly' && usageBatchLoadingByAccountId.value[String(account.id)] !== true) {
+  if (isOpenAISiwcAccount(account) || (account.type === 'firefly' && usageBatchLoadingByAccountId.value[String(account.id)] !== true)) {
     setUsageBatchState(account.id, null, null)
   }
   setUsageBatchLoading(account.id, false)
@@ -1117,6 +1246,8 @@ watch(accountBatchUsageSession, () => {
   usageBatchByAccountId.value = {}
   usageBatchErrorByAccountId.value = {}
   usageBatchLoadingByAccountId.value = {}
+  sharedUsageRefreshByAccountId.value = {}
+  staleSIWCResetCounts.clear()
   usageBatchRequestTokenByAccountId.value = {}
 }, { flush: 'sync' })
 
@@ -1131,6 +1262,7 @@ const buildDefaultTodayStats = (): WindowStats => ({
 const getRequestErrorMessage = (error: unknown, fallback: string) => extractLocalizedApiErrorMessage(error, fallback)
 
 const accountSupportsBatchUsage = (account: Account) => {
+  if (isOpenAISiwcAccount(account) && account.siwc_usage_readable !== true) return false
   if (account.platform === 'anthropic') {
     return account.type === 'oauth' || account.type === 'setup-token'
   }
@@ -1186,6 +1318,7 @@ const runUsageBatch = async (requests: [number, UsageBatchRequest][]) => {
     const nextUsage = { ...usageBatchByAccountId.value }
     const nextErrors = { ...usageBatchErrorByAccountId.value }
     const nextLoading = { ...usageBatchLoadingByAccountId.value }
+    const refreshedIds = new Set<number>()
 
     for (const [accountID, request] of requests) {
       const key = String(accountID)
@@ -1196,6 +1329,12 @@ const runUsageBatch = async (requests: [number, UsageBatchRequest][]) => {
       const usageError = errorMap[key] || usage?.error
       nextErrors[key] = usageError ? extractUsageErrorMessage(usageError, t('common.error')) : null
       nextLoading[key] = false
+      if (usage?.siwc_parent_unavailable) {
+        usageBatchCache.delete(accountID)
+        invalidateAccountUsageCellCache(accountID)
+        nextUsage[key] = usage
+        continue
+      }
       if (usage?.firefly_adobe) nextUsage[key] = usage
       if (usageError && usage && !nextUsage[key] &&
           (usage.five_hour || usage.seven_day || usage.plus_priority)) {
@@ -1209,15 +1348,18 @@ const runUsageBatch = async (requests: [number, UsageBatchRequest][]) => {
         // new data and must not erase the last successful estimate during refresh.
         nextUsage[key] = usage
         usageBatchCache.set(accountID, { data: usage, version: request.version, expiresAt: now + request.ttl })
+        if (force) refreshedIds.add(accountID)
       }
     }
 
     usageBatchByAccountId.value = nextUsage
     usageBatchErrorByAccountId.value = nextErrors
     usageBatchLoadingByAccountId.value = nextLoading
+    for (const id of refreshedIds) syncSIWCPairedUsage(id, refreshedIds)
   } catch (error) {
     if (usageBatchDisposed || requestSession !== accountBatchUsageSession.value) return
     const safeError = extractUsageErrorMessage(error, t('common.error'))
+    const status = (error as { status?: number })?.status
     const nextErrors = { ...usageBatchErrorByAccountId.value }
     const nextLoading = { ...usageBatchLoadingByAccountId.value }
     for (const accountID of accountIDs) {
@@ -1225,7 +1367,14 @@ const runUsageBatch = async (requests: [number, UsageBatchRequest][]) => {
       if ((usageBatchRequestTokenByAccountId.value[key] ?? 0) !== requestTokensByAccount[key]) {
         continue
       }
-      nextErrors[key] = safeError
+      if ((status === 403 || status === 404) && isOpenAISiwcAccount(accounts.value.find(row => row.id === accountID))) {
+        usageBatchCache.delete(accountID)
+        invalidateAccountUsageCellCache(accountID)
+        setUsageBatchState(accountID, { siwc_parent_unavailable: true, updated_at: null, five_hour: null, seven_day: null, seven_day_sonnet: null }, null)
+        nextErrors[key] = null
+      } else {
+        nextErrors[key] = safeError
+      }
       nextLoading[key] = false
     }
     usageBatchErrorByAccountId.value = nextErrors
@@ -1249,12 +1398,11 @@ const flushQueuedUsageBatch = async () => {
 }
 
 const queueBatchedUsage = (account: Account, options?: { force?: boolean; bypassCache?: boolean }) => {
-  if (isOpenAISiwcAccount(account)) return
   if (!isDesktopViewport.value) return
   if (!accountSupportsBatchUsage(account)) return
 
   // 异常账号仍查询服务端缓存，但不强制刷新；关闭调度不影响用量查询。
-  const force = options?.force === true && account.status === 'active'
+  const force = options?.force === true && account.status === 'active' && account.siwc_usage_refreshable !== false
 
   syncUsageAccountVersion(account)
   const cacheKey = account.id
@@ -1312,7 +1460,9 @@ const refreshTodayStatsBatch = async () => {
     return
   }
 
-  const accountIDs = accounts.value.map(account => account.id)
+  const statsRows = accounts.value.filter(account => !isOpenAISiwcAccount(account) ||
+    (account.siwc_usage_stats_readable ?? account.siwc_usage_source?.can_read_stats))
+  const accountIDs = statsRows.map(account => account.id)
   const reqSeq = ++todayStatsReqSeq.value
   if (accountIDs.length === 0) {
     todayStatsByAccountId.value = {}
@@ -1329,9 +1479,10 @@ const refreshTodayStatsBatch = async () => {
     if (reqSeq !== todayStatsReqSeq.value) return
     const serverStats = result.stats ?? {}
     const nextStats: Record<string, WindowStats> = {}
-    for (const accountID of accountIDs) {
-      const key = String(accountID)
-      nextStats[key] = serverStats[key] ?? buildDefaultTodayStats()
+    for (const account of statsRows) {
+      const key = String(account.id)
+      if (serverStats[key]) nextStats[key] = serverStats[key]
+      else if (!isOpenAISiwcAccount(account)) nextStats[key] = buildDefaultTodayStats()
     }
     todayStatsByAccountId.value = nextStats
   } catch (error) {
@@ -1749,6 +1900,18 @@ const reload = async () => {
   await refreshTodayStatsBatch()
 }
 
+const handleSIWCShadowCreated = (account: Account) => {
+  if (account.parent_account_id !== siwcShadowTarget.value?.createShadow.parent_account_id) return
+  closeSIWCShadowDialog()
+  appStore.showSuccess(t('admin.accounts.siwc.authorizationComplete'))
+  handleAccountsCreated()
+}
+
+const handleSIWCShadowCreationInterrupted = () => {
+  appStore.showWarning(t('admin.accounts.siwc.createOutcomeUnknown'))
+  handleAccountsCreated()
+}
+
 const buildUpstreamBillingRateFilters = () => {
   const rawParams = toRaw(params) as Record<string, unknown>
   const primarySort = accountSorts.value[0]
@@ -2008,6 +2171,7 @@ const {
       })
   },
   onBulkAccountUpdated: (updatedAccount) => {
+    invalidateSIWCUsageRows(getSIWCUsagePair(updatedAccount.id, updatedAccount.siwc_shadow_id))
     patchAccountInList(updatedAccount)
     enterAutoRefreshSilentWindow()
   },
@@ -2189,7 +2353,9 @@ watch(accounts, (rows) => {
 const isAnyModalOpen = computed(() => {
   return (
     showCreate.value ||
+    !!siwcShadowTarget.value ||
     showEdit.value ||
+    groupEditAccount.value !== null ||
     showSync.value ||
     showImportData.value ||
     showExportDataDialog.value ||
@@ -2260,12 +2426,14 @@ const shouldReplaceAutoRefreshRow = (current: Account, next: Account) => {
     buildProxyPoolAssignmentRefreshKey(current) !== buildProxyPoolAssignmentRefreshKey(next) ||
     buildIntelligenceCooldownRefreshKey(current) !== buildIntelligenceCooldownRefreshKey(next) ||
     current.updated_at !== next.updated_at ||
+    !sameAccountIDOrder(current.group_ids ?? [], next.group_ids ?? []) ||
     current.current_concurrency !== next.current_concurrency ||
     current.current_window_cost !== next.current_window_cost ||
     current.active_sessions !== next.active_sessions ||
     current.current_rpm !== next.current_rpm ||
     current.schedulable !== next.schedulable ||
     current.status !== next.status ||
+    JSON.stringify(current.openai_siwc_eligibility) !== JSON.stringify(next.openai_siwc_eligibility) ||
     current.rate_limit_reset_at !== next.rate_limit_reset_at ||
     current.overload_until !== next.overload_until ||
     current.temp_unschedulable_until !== next.temp_unschedulable_until ||
@@ -2274,14 +2442,34 @@ const shouldReplaceAutoRefreshRow = (current: Account, next: Account) => {
     current.parent_credential_status?.usable !== next.parent_credential_status?.usable ||
     current.parent_credential_status?.needs_reauth !== next.parent_credential_status?.needs_reauth ||
     current.parent_credential_status?.expires_at !== next.parent_credential_status?.expires_at ||
+    current.siwc_shadow_id !== next.siwc_shadow_id ||
+    current.siwc_authorization_manageable !== next.siwc_authorization_manageable ||
+    current.siwc_usage_readable !== next.siwc_usage_readable ||
+    current.siwc_usage_stats_readable !== next.siwc_usage_stats_readable ||
+    current.siwc_usage_quota_readable !== next.siwc_usage_quota_readable ||
+    JSON.stringify(current.siwc_usage_source) !== JSON.stringify(next.siwc_usage_source) ||
+    current.siwc_usage_refreshable !== next.siwc_usage_refreshable ||
+    current.siwc_quota_queryable !== next.siwc_quota_queryable ||
+    current.parent_email !== next.parent_email ||
+    current.parent_plan_type !== next.parent_plan_type ||
+    current.parent_chatgpt_account_id !== next.parent_chatgpt_account_id ||
+    current.parent_privacy_mode !== next.parent_privacy_mode ||
+    current.parent_subscription_expires_at !== next.parent_subscription_expires_at ||
+    current.parent_openai_compact_supported !== next.parent_openai_compact_supported ||
+    current.parent_openai_compact_checked_at !== next.parent_openai_compact_checked_at ||
     buildAccountUsageRefreshKey(current) !== buildAccountUsageRefreshKey(next) ||
     buildGrokUsageRefreshKey(current) !== buildGrokUsageRefreshKey(next)
   )
 }
 
 const syncAccountRefs = (nextAccount: Account) => {
-  if (edAcc.value?.id === nextAccount.id) edAcc.value = nextAccount
-  if (reAuthAcc.value?.id === nextAccount.id) reAuthAcc.value = nextAccount
+  const mergeDetails = (current: Account) => isOpenAISiwcAccount(current)
+    ? { ...current, ...nextAccount, openai_siwc_eligibility: nextAccount.openai_siwc_eligibility, credentials: { ...current.credentials, ...nextAccount.credentials }, extra: { ...current.extra, ...nextAccount.extra } }
+    : nextAccount
+  if (intelligenceAccount.value?.id === nextAccount.id) intelligenceAccount.value = nextAccount
+  if (edAcc.value?.id === nextAccount.id) edAcc.value = mergeDetails(edAcc.value)
+  if (reAuthAcc.value?.id === nextAccount.id) reAuthAcc.value = mergeDetails(reAuthAcc.value)
+  if (siwcLogin.value.account?.id === nextAccount.id) siwcLogin.value.account = mergeDetails(siwcLogin.value.account)
   if (tempUnschedAcc.value?.id === nextAccount.id) tempUnschedAcc.value = nextAccount
   if (deletingAcc.value?.id === nextAccount.id) deletingAcc.value = nextAccount
   if (menu.show && menu.acc?.id === nextAccount.id) menu.acc = nextAccount
@@ -2325,11 +2513,13 @@ const mergeAccountsIncrementally = (nextRows: Account[], capacityPatches: Map<nu
   }
 }
 
+let accountGroupsVersion = 0
 const refreshAccountsIncrementally = async () => {
   if (autoRefreshFetching.value) return
   syncAccountListDerivedParams()
   autoRefreshFetching.value = true
   const scope = accountSnapshotScope.value
+  const groupsVersion = accountGroupsVersion
   const capacityPatches = new Map<number, Partial<Account>>()
   pendingAutoRefreshCapacityPatches = capacityPatches
   try {
@@ -2340,7 +2530,7 @@ const refreshAccountsIncrementally = async () => {
       { etag: autoRefreshETag.value }
     )
 
-    if (accountSnapshotsDisposed || scope !== accountSnapshotScope.value) return
+    if (accountSnapshotsDisposed || scope !== accountSnapshotScope.value || groupsVersion !== accountGroupsVersion) return
     if (result.etag) {
       autoRefreshETag.value = result.etag
     }
@@ -2515,7 +2705,7 @@ function getAccountPlanType(row: Account): string | undefined {
   if (!row) return undefined
   const extra = (row.extra || {}) as Record<string, any>
   if (row.platform === 'openai') {
-    return getAccountOpenAIPlanType(row) || undefined
+    return accountUsesParentAttributes(row) ? row.parent_plan_type : getAccountOpenAIPlanType(row) || undefined
   }
   if (row.platform === 'kiro') {
     const title = extra.kiro_subscription_title
@@ -2592,8 +2782,9 @@ function getAntigravityTierLabel(row: any): string | null {
 
 // 账号显示邮箱:优先账号自身(extra/credentials),影子账号回退母账号 parent_email。
 // 供名称单元格 v-if/标题/文本三处共用,避免同一回退链在模板里重复三次。
-function accountDisplayEmail(row: any): string {
-  return row.extra?.email_address || row.extra?.email || row.credentials?.email || row.parent_email || ''
+function accountDisplayEmail(row: Account): string {
+  if (isOpenAISiwcAccount(row)) return row.parent_email || ''
+  return firstNonBlankString(row.extra?.email_address, row.extra?.email, row.credentials?.email, row.parent_email) || ''
 }
 
 function accountHomepageUrl(row: Account): string {
@@ -2604,7 +2795,19 @@ function accountHomepageUrl(row: Account): string {
 
 type OpenAICompactBadgeState = 'supported' | 'unsupported' | 'unknown'
 
-function getOpenAICompactState(row: any): OpenAICompactBadgeState | null {
+function accountUsesParentAttributes(row: Account): boolean {
+  return isOpenAISiwcAccount(row) || (isExcelAccount(row) && row.parent_credential_status?.resolved === true)
+}
+
+function usesParentCompact(row: Account): boolean {
+  return isOpenAISiwcShadow(row) || (isExcelAccount(row) && (
+    typeof row.parent_openai_compact_supported === 'boolean' || Boolean(row.parent_openai_compact_checked_at)
+  ))
+}
+
+function getOpenAICompactState(row: Account): OpenAICompactBadgeState | null {
+  if (usesParentCompact(row)) return getOpenAIParentCompactState(row)
+  if (isOpenAISiwcAccount(row)) return null
   if (row.platform !== 'openai' || (row.type !== 'oauth' && row.type !== 'apikey')) return null
   const extra = row.extra as Record<string, unknown> | undefined
   const mode = typeof extra?.openai_compact_mode === 'string' ? extra.openai_compact_mode : 'auto'
@@ -2625,9 +2828,11 @@ function getOpenAICompactClass(row: Account): string {
   return getOpenAICompactMeta(row)?.className || ''
 }
 
-function getOpenAICompactTitle(row: any): string {
+function getOpenAICompactTitle(row: Account): string {
   const extra = row.extra as Record<string, unknown> | undefined
-  const checkedAt = typeof extra?.openai_compact_checked_at === 'string' ? extra.openai_compact_checked_at : ''
+  const checkedAt = usesParentCompact(row)
+    ? row.parent_openai_compact_checked_at
+    : typeof extra?.openai_compact_checked_at === 'string' ? extra.openai_compact_checked_at : undefined
   const meta = getOpenAICompactMeta(row)
   if (!meta) return ''
   const label = t(meta.labelKey)
@@ -2710,9 +2915,12 @@ const handleEdit = async (a: AccountListItem) => {
   edAcc.value = account
   showEdit.value = true
 }
+let groupEditRequestVersion = 0
 const handleEditGroups = async (row: AccountListItem) => {
+  if (groupEditAccount.value || accountDetailLoading.has(row.id)) return
+  const version = ++groupEditRequestVersion
   const account = await loadAccountDetails(row)
-  if (account) groupEditAccount.value = account
+  if (account && version === groupEditRequestVersion && !accountSnapshotsDisposed) groupEditAccount.value = account
 }
 const openMenu = (a: Account, e: MouseEvent) => {
   menu.acc = a
@@ -2823,6 +3031,9 @@ const handleBulkDelete = async () => {
   bulkDeletingAccounts.value = true
   try {
     const result = await adminAPI.accounts.batchDelete(accountIds)
+    const hostedId = siwcLogin.value.account?.id
+    if (hostedId && accountIds.includes(hostedId) && result.success > 0 &&
+      (result.failed === 0 || Array.isArray(result.failed_ids) && !result.failed_ids.includes(hostedId))) disposeSIWCLogin()
     if (result.failed > 0) {
       setSelectedIds(result.failed_ids ?? [])
       appStore.showError(t('admin.accounts.bulkActions.partialSuccess', {
@@ -3154,7 +3365,7 @@ const patchAccountInList = (updatedAccount: Account) => {
     ? { ...updatedAccount, intelligence_status: preserveIntelligenceHistory(updatedAccount.intelligence_status, accounts.value.find(row => row.id === updatedAccount.id)?.intelligence_status) }
     : updatedAccount
   const result = applyAccountUpdateToList(accounts.value, nextAccount, buildAccountQueryFilters())
-  if (!result.updated) return
+  if (!result.updated) return false
 
   accounts.value = result.accounts
   if (result.removed) {
@@ -3164,14 +3375,49 @@ const patchAccountInList = (updatedAccount: Account) => {
       menu.show = false
       menu.acc = null
     }
-    return
+    return true
   }
 
   const mergedAccount = result.accounts.find(account => account.id === updatedAccount.id)
   if (mergedAccount) {
     syncAccountRefs(mergedAccount)
   }
+  return false
 }
+
+const handleAccountGroupsUpdated = async (updatedAccount: Account) => {
+  ++accountGroupsVersion
+  autoRefreshETag.value = null
+  const current = getVisibleAccountById(updatedAccount.id)
+  if (!current) return
+
+  const previousPage = pagination.page
+  const wasPendingSync = hasPendingListSync.value
+  // The full update response omits the relationship fields for an ungrouped account.
+  const removed = patchAccountInList({
+    ...current,
+    group_ids: updatedAccount.group_ids ?? [],
+    groups: updatedAccount.groups ?? []
+  })
+  const remainingRows = pagination.total - (pagination.page - 1) * pagination.page_size
+  const needsRefill = removed && (
+    pagination.page !== previousPage || accounts.value.length < Math.min(pagination.page_size, remainingRows)
+  )
+  if (!loading.value && !needsRefill) {
+    if (removed) hasPendingListSync.value = wasPendingSync
+    return
+  }
+
+  // A list request already in flight can still contain the previous group bindings.
+  const scope = accountSnapshotScope.value
+  try {
+    await loadPreservingPage()
+  } catch (error) {
+    if (!accountSnapshotsDisposed && scope === accountSnapshotScope.value) hasPendingListSync.value = true
+    console.error('Failed to refill accounts after updating groups:', error)
+  }
+}
+
 const patchUpstreamBillingSnapshot = (accountID: number, snapshot: UpstreamBillingProbeSnapshot) => {
   const account = accounts.value.find(item => item.id === accountID)
   const syncedRateMultiplier = snapshot.synced_rate_multiplier
@@ -3218,7 +3464,73 @@ const handleProbeUpstreamBilling = async (account: Account) => {
   }
 }
 
+const getSIWCUsagePair = (parentId: number, shadowId?: number) => {
+  const ids = new Set<number>()
+  for (const account of accounts.value) {
+    if (account.id === parentId && account.siwc_shadow_id) ids.add(account.siwc_shadow_id)
+    if (isOpenAISiwcShadow(account) && account.parent_account_id === parentId) ids.add(account.id)
+  }
+  if (shadowId) ids.add(shadowId)
+  if (ids.size) ids.add(parentId)
+  return ids
+}
+
+const invalidateSIWCUsageRows = (ids: Set<number>) => {
+  for (const id of ids) {
+    usageBatchCache.delete(id)
+    invalidateAccountUsageCellCache(id)
+    pendingUsageBatchIds.delete(id)
+    inFlightUsageRequests.delete(id)
+    usageBatchRequestTokenByAccountId.value[String(id)] = ++usageBatchRequestToken
+    setUsageBatchState(id, null, null)
+    setUsageBatchLoading(id, false)
+  }
+}
+
+const refreshSIWCUsageRows = (ids: Set<number>) => {
+  if (isDesktopViewport.value) {
+    for (const account of accounts.value) {
+      if (ids.has(account.id)) queueBatchedUsage(account, { bypassCache: true })
+    }
+  } else {
+    for (const id of ids) sharedUsageRefreshByAccountId.value[String(id)] = usageBatchRequestToken
+  }
+}
+
+const syncSIWCPairedUsage = (rowId: number, refreshedIds = new Set([rowId])) => {
+  const account = accounts.value.find(row => row.id === rowId)
+  if (!account || (account.parent_account_id != null && !account.siwc_usage_source)) return
+  const ids = getSIWCUsagePair(account.siwc_usage_source?.id ?? rowId, account.siwc_shadow_id)
+  for (const id of refreshedIds) ids.delete(id)
+  invalidateSIWCUsageRows(ids)
+  refreshSIWCUsageRows(ids)
+}
+
+const handleSIWCResetCountStale = (parentId: number, stale: boolean) => {
+  if (!stale) staleSIWCResetCounts.delete(parentId)
+  else if (getSIWCUsagePair(parentId).size) staleSIWCResetCounts.add(parentId)
+}
+
+const handleSIWCUsageResourcesUpdated = async (parentId: number, refreshUsage: boolean) => {
+  const ids = getSIWCUsagePair(parentId)
+  if (!ids.size) return
+  if (refreshUsage) invalidateSIWCUsageRows(ids)
+  await loadPreservingPage()
+  if (refreshUsage) refreshSIWCUsageRows(ids)
+}
+
+const reloadAfterSIWCParentUpdate = async (parent: Account) => {
+  if (parent.platform !== 'openai' || parent.parent_account_id != null || isOpenAISiwcAccount(parent)) return false
+  const ids = getSIWCUsagePair(parent.id, parent.siwc_shadow_id)
+  if (!ids.size) return false
+  invalidateSIWCUsageRows(ids)
+  await loadPreservingPage()
+  refreshSIWCUsageRows(ids)
+  return true
+}
+
 const applyUpdatedAccountWithSortAwareness = async (updatedAccount: Account) => {
+  if (await reloadAfterSIWCParentUpdate(updatedAccount)) return true
   if (accountUpdateAffectsCurrentSort(updatedAccount)) {
     await reload()
     return true
@@ -3278,7 +3590,7 @@ const handleAccountReauthorized = async (updatedAccount: Account) => {
   }
   // Reconcile the page with the server's filter membership and ordering.
   try {
-    await loadPreservingPage()
+    if (!await reloadAfterSIWCParentUpdate(updatedAccount)) await loadPreservingPage()
     enterAutoRefreshSilentWindow()
   } catch (error) {
     console.error('Failed to reload accounts after reauthorization:', error)
@@ -3349,6 +3661,7 @@ const closeReAuthModal = () => { reAuthRequestVersion++; showReAuth.value = fals
 const handleTest = async (a: AccountListItem) => {
   const account = await loadAccountDetails(a)
   if (!account) return
+  if (!canUseAccountInference(account)) { appStore.showInfo(t(siwcInferenceHintKey(account))); return }
   testingAcc.value = account
   showTest.value = true
 }
@@ -3358,25 +3671,33 @@ const handleViewStats = async (a: AccountListItem) => {
   statsAcc.value = account
   showStats.value = true
 }
+let scheduleModelsGeneration = 0
 const handleSchedule = async (a: Account) => {
+  if (!canUseAccountInference(a)) { appStore.showInfo(t(siwcInferenceHintKey(a))); return }
+  const generation = ++scheduleModelsGeneration
+  const current = () => generation === scheduleModelsGeneration && showSchedulePanel.value && scheduleAcc.value?.id === a.id
   scheduleAcc.value = a
   scheduleModelOptions.value = []
   showSchedulePanel.value = true
   try {
     const models = await adminAPI.accounts.getAvailableModels(a.id)
+    if (!current()) return
     scheduleModelOptions.value = models.map((m: ClaudeModel) => ({ value: m.id, label: m.display_name || m.id }))
-  } catch {
+  } catch (error) {
+    if (!current()) return
     scheduleModelOptions.value = []
+    appStore.showError(getRequestErrorMessage(error, t('admin.accounts.syncUpstreamModelsFailed')))
   }
 }
 const closeSchedulePanel = () => { scheduleModelsGeneration++; showSchedulePanel.value = false; scheduleAcc.value = null; scheduleModelOptions.value = [] }
 const reAuthParentRequests = new Map<number, Promise<Account>>()
 const handleReAuth = async (a: Account) => {
+  if (isUnboundSIWCAccount(a) || (isOpenAISiwcAccount(a) && !canManageSIWCAuthorization(a))) return
+  const version = ++reAuthRequestVersion
   if (siwcLogin.value.active && siwcLogin.value.account?.id === a.id) {
     siwcLogin.value.visible = true
     return
   }
-  const version = ++reAuthRequestVersion
   showReAuth.value = false
   reAuthAcc.value = null
   let account = a
@@ -3405,9 +3726,55 @@ const handleReAuth = async (a: Account) => {
   reAuthFromExcel = isExcelAccount(a)
   showReAuth.value = true
 }
+const handleCreateSIWCShadow = async (parent: Account) => {
+  if (!canCreateSIWCShadow(parent)) return
+
+  closeReAuthModal()
+  closeSIWCShadowDialog()
+  const version = reAuthRequestVersion
+  try {
+    const detail = await adminAPI.accounts.prepareOpenAISiwcParent(parent.id)
+    if (version !== reAuthRequestVersion) return
+    if (detail?.id !== parent.id) {
+      appStore.showError(t('admin.accounts.siwc.eligibility.accountMismatch'))
+      return
+    }
+    if (detail.siwc_shadow_id != null) {
+      const current = accounts.value.find(account => account.id === parent.id)
+      if (current) patchAccountInList({ ...current, siwc_shadow_id: detail.siwc_shadow_id })
+      appStore.showInfo(t('admin.accounts.siwc.shadowAlreadyExists'))
+      return
+    }
+    if (!canCreateSIWCShadow(detail)) {
+      appStore.showError(t('admin.accounts.siwc.eligibility.accountMismatch'))
+      return
+    }
+    const login = detail.siwc_parent_login
+    if (!login?.email?.trim()) {
+      appStore.showError(t('admin.accounts.siwc.parentAuthorizationRequired'))
+      return
+    }
+    siwcShadowTarget.value = {
+      createShadow: { parent_account_id: detail.id },
+      parentLogin: {
+        email: login.email.trim(),
+        has_password: login.has_password === true,
+        has_totp_secret: login.has_totp_secret === true
+      },
+      parentWorkspace: getSIWCParentWorkspace(detail, parent.id)
+    }
+    void loadProxies()
+  } catch (error) {
+    if (version !== reAuthRequestVersion) return
+    const key = (error as { status?: number } | null)?.status === 0
+      ? 'admin.accounts.siwc.parentVerificationUnavailable'
+      : siwcParentErrorKey(extractApiErrorCode(error))
+    appStore.showError(key ? t(key) : extractApiErrorMessage(error, t('common.error')))
+  }
+}
 const duplicatingAccountIDs = new Set<number>()
 const handleDuplicateAccount = async (a: Account) => {
-  if (duplicatingAccountIDs.has(a.id)) return
+  if (a.parent_account_id != null || isUnboundSIWCAccount(a) || duplicatingAccountIDs.has(a.id)) return
   duplicatingAccountIDs.add(a.id)
   try {
     const duplicate = await adminAPI.accounts.duplicate(a.id)
@@ -3419,6 +3786,14 @@ const handleDuplicateAccount = async (a: Account) => {
   } finally {
     duplicatingAccountIDs.delete(a.id)
   }
+}
+const handleSIWCRevoke = async (account: Account) => {
+  if (!canManageSIWCAuthorization(account) || !window.confirm(t('admin.accounts.siwc.revokeConfirm'))) return
+  try {
+    const updated = await adminAPI.accounts.revokeOpenAISiwcAuthorization(account.id)
+    await applyUpdatedAccountWithSortAwareness(updated)
+    appStore.showSuccess(t('admin.accounts.siwc.status.revoked'))
+  } catch (error) { appStore.showError(extractApiErrorMessage(error, t('common.error'))) }
 }
 const lastManualRefreshAt = new Map<number, number>()
 const MANUAL_REFRESH_WARN_INTERVAL_MS = 60_000
@@ -3451,7 +3826,7 @@ const handleRefresh = async (a: Account) => {
   }
 }
 const handleRefreshUsageWindow = async (a: Account) => {
-  if (refreshingUsageWindowAccountId.value !== null || refreshingAccountId.value !== null || isAnyBulkOperationRunning.value) return
+  if (a.siwc_usage_refreshable === false || refreshingUsageWindowAccountId.value !== null || refreshingAccountId.value !== null || isAnyBulkOperationRunning.value) return
 
   refreshingUsageWindowAccountId.value = a.id
   try {
@@ -3645,9 +4020,20 @@ const confirmCreateExcelShadow = async () => {
   }
 }
 const handleDelete = (a: Account) => { deletingAcc.value = a; showDeleteDialog.value = true }
-const confirmDelete = async () => { if(!deletingAcc.value) return; try { await adminAPI.accounts.delete(deletingAcc.value.id); showDeleteDialog.value = false; deletingAcc.value = null; reload() } catch (error) { console.error('Failed to delete account:', error) } }
+const confirmDelete = async () => {
+  if (!deletingAcc.value) return
+  const accountId = deletingAcc.value.id
+  try {
+    await adminAPI.accounts.delete(accountId)
+    if (siwcLogin.value.account?.id === accountId) disposeSIWCLogin()
+    showDeleteDialog.value = false
+    deletingAcc.value = null
+    void reload()
+  } catch (error) { console.error('Failed to delete account:', error) }
+}
 const handleToggleSchedulable = async (a: Account) => {
   const nextSchedulable = !a.schedulable
+  if (nextSchedulable && !canUseAccountInference(a)) { appStore.showInfo(t(siwcInferenceHintKey(a))); return }
   togglingSchedulable.value = a.id
   try {
     const updated = await adminAPI.accounts.setSchedulable(a.id, nextSchedulable)
@@ -3655,7 +4041,7 @@ const handleToggleSchedulable = async (a: Account) => {
     enterAutoRefreshSilentWindow()
   } catch (error) {
     console.error('Failed to toggle schedulable:', error)
-    appStore.showError(t('admin.accounts.failedToToggleSchedulable'))
+    appStore.showError(getRequestErrorMessage(error, t('admin.accounts.failedToToggleSchedulable')))
   } finally {
     togglingSchedulable.value = null
   }
@@ -3713,7 +4099,7 @@ const handleClickOutside = (event: MouseEvent) => {
   }
 }
 
-onMounted(async () => {
+onMounted(() => {
   void loadIntelligenceEngine()
   loadGoogleUsageDisplaySettings()
   if (typeof window !== 'undefined') {
@@ -3731,15 +4117,8 @@ onMounted(async () => {
 
   load()
   loadUpstreamBillingProbeEnabled()
-  const [, groupsResult] = await Promise.allSettled([
-    loadProxies(),
-    adminAPI.groups.getAll({ include_inactive: true })
-  ])
-  if (groupsResult.status === 'fulfilled') {
-    groups.value = groupsResult.value
-  } else {
-    console.error('Failed to load groups:', groupsResult.reason)
-  }
+  void loadProxies()
+  void loadGroups()
   window.addEventListener('scroll', handleScroll, true)
   document.addEventListener('click', handleClickOutside)
 

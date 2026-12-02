@@ -12,11 +12,14 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
+	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
 	"github.com/gin-gonic/gin"
+	"github.com/go-playground/validator/v10"
 )
 
 // OpenAIOAuthHandler handles OpenAI OAuth-related operations
@@ -143,14 +146,15 @@ func NewOpenAIOAuthHandlerWithTokenCache(
 
 // OpenAIGenerateAuthURLRequest represents the request for generating OpenAI auth URL
 type OpenAIGenerateAuthURLRequest struct {
-	ProxyID     *int64 `json:"proxy_id"`
-	RedirectURI string `json:"redirect_uri"`
-	AccountType string `json:"account_type,omitempty"`
-	Mode        string `json:"mode,omitempty"`
-	Platform    string `json:"platform,omitempty"`
-	ClientID    string `json:"client_id,omitempty"`
-	OAuthFlow   string `json:"oauth_flow,omitempty"`
-	AccountID   int64  `json:"account_id,omitempty"`
+	ProxyID      *int64                         `json:"proxy_id"`
+	RedirectURI  string                         `json:"redirect_uri"`
+	AccountType  string                         `json:"account_type,omitempty"`
+	Mode         string                         `json:"mode,omitempty"`
+	Platform     string                         `json:"platform,omitempty"`
+	ClientID     string                         `json:"client_id,omitempty"`
+	OAuthFlow    string                         `json:"oauth_flow,omitempty"`
+	AccountID    int64                          `json:"account_id,omitempty"`
+	CreateShadow *service.SIWCCreateShadowInput `json:"create_shadow,omitempty"`
 }
 
 // GenerateAuthURL generates OpenAI OAuth authorization URL
@@ -162,6 +166,12 @@ func (h *OpenAIOAuthHandler) GenerateAuthURL(c *gin.Context) {
 		return
 	}
 
+	flow, _ := service.NormalizeOpenAIOAuthFlow(req.OAuthFlow)
+	if (req.CreateShadow != nil || flow == openai.SIWCFlow) && adminaccess.RestrictedFromContext(c.Request.Context()) != nil {
+		response.Error(c, http.StatusForbidden, "SIWC authorization requires an administrator")
+		return
+	}
+
 	platform := strings.TrimSpace(req.Platform)
 	if platform == "" {
 		platform = oauthPlatformFromPath(c)
@@ -170,15 +180,16 @@ func (h *OpenAIOAuthHandler) GenerateAuthURL(c *gin.Context) {
 	result, err := h.openaiOAuthService.GenerateAuthURLForContext(
 		c.Request.Context(),
 		service.OpenAIAuthURLInput{
-			ProxyID:     req.ProxyID,
-			RedirectURI: req.RedirectURI,
-			Platform:    platform,
-			AccountType: req.AccountType,
-			Mode:        req.Mode,
-			ClientID:    req.ClientID,
-			OAuthFlow:   req.OAuthFlow,
-			AccountID:   req.AccountID,
-			AdminID:     subject.UserID,
+			ProxyID:      req.ProxyID,
+			RedirectURI:  req.RedirectURI,
+			Platform:     platform,
+			AccountType:  req.AccountType,
+			Mode:         req.Mode,
+			ClientID:     req.ClientID,
+			OAuthFlow:    req.OAuthFlow,
+			AccountID:    req.AccountID,
+			CreateShadow: req.CreateShadow,
+			AdminID:      subject.UserID,
 		},
 	)
 	if err != nil {
@@ -192,10 +203,14 @@ func (h *OpenAIOAuthHandler) GenerateAuthURL(c *gin.Context) {
 // OpenAIExchangeCodeRequest represents the request for exchanging OpenAI auth code
 type OpenAIExchangeCodeRequest struct {
 	SessionID   string `json:"session_id" binding:"required"`
-	Code        string `json:"code" binding:"required"`
-	State       string `json:"state" binding:"required"`
+	Code        string `json:"code"`
+	State       string `json:"state"`
 	RedirectURI string `json:"redirect_uri"`
 	ProxyID     *int64 `json:"proxy_id"`
+	ClientID    string `json:"client_id,omitempty"`
+	OAuthFlow   string `json:"oauth_flow,omitempty"`
+	AccountID   int64  `json:"account_id,omitempty"`
+	CallbackURL string `json:"callback_url,omitempty"`
 }
 
 // ExchangeCode exchanges OpenAI authorization code for tokens
@@ -203,11 +218,43 @@ type OpenAIExchangeCodeRequest struct {
 func (h *OpenAIOAuthHandler) ExchangeCode(c *gin.Context) {
 	var req OpenAIExchangeCodeRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		response.BadRequest(c, "Invalid request: "+err.Error())
+		var fields validator.ValidationErrors
+		flow, flowErr := service.NormalizeOpenAIOAuthFlow(req.OAuthFlow)
+		// Only SIWC's missing-session validation reaches its structured session error.
+		if flowErr != nil || flow != openai.SIWCFlow || !errors.As(err, &fields) || len(fields) != 1 || fields[0].StructField() != "SessionID" || fields[0].Tag() != "required" {
+			response.BadRequest(c, "Invalid request")
+			return
+		}
+	}
+	flow, flowErr := service.NormalizeOpenAIOAuthFlow(req.OAuthFlow)
+	if flowErr != nil {
+		response.ErrorFrom(c, flowErr)
 		return
 	}
-
+	if flow == openai.SIWCFlow {
+		if adminaccess.RestrictedFromContext(c.Request.Context()) != nil {
+			response.Error(c, http.StatusForbidden, "SIWC authorization requires an administrator")
+			return
+		}
+		subject, _ := middleware.GetAuthSubjectFromContext(c)
+		account, err := h.openaiOAuthService.CompleteSIWCAuthorization(c.Request.Context(), &service.OpenAIExchangeCodeInput{
+			OAuthFlow: openai.SIWCFlow, SessionID: req.SessionID, AccountID: req.AccountID,
+			AdminID: subject.UserID, CallbackURL: req.CallbackURL,
+		})
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		response.Success(c, dto.AccountFromService(account))
+		return
+	}
+	if req.Code == "" || req.State == "" {
+		response.BadRequest(c, "code and state are required")
+		return
+	}
 	tokenInfo, err := h.openaiOAuthService.ExchangeCode(c.Request.Context(), &service.OpenAIExchangeCodeInput{
+		OAuthFlow:   req.OAuthFlow,
+		AccountID:   req.AccountID,
 		SessionID:   req.SessionID,
 		Code:        req.Code,
 		State:       req.State,
@@ -220,15 +267,19 @@ func (h *OpenAIOAuthHandler) ExchangeCode(c *gin.Context) {
 		return
 	}
 
+	h.openaiOAuthService.RememberAuthorizedIdentity(c.Request.Context(), tokenInfo)
 	response.Success(c, tokenInfo)
 }
 
 // OpenAIRefreshTokenRequest represents the request for refreshing OpenAI token
 type OpenAIRefreshTokenRequest struct {
-	RefreshToken string `json:"refresh_token"`
-	RT           string `json:"rt"`
-	ClientID     string `json:"client_id"`
-	ProxyID      *int64 `json:"proxy_id"`
+	RefreshToken string                         `json:"refresh_token"`
+	RT           string                         `json:"rt"`
+	ClientID     string                         `json:"client_id"`
+	ProxyID      *int64                         `json:"proxy_id"`
+	OAuthFlow    string                         `json:"oauth_flow,omitempty"`
+	AccountID    int64                          `json:"account_id,omitempty"`
+	CreateShadow *service.SIWCCreateShadowInput `json:"create_shadow,omitempty"`
 }
 
 type OpenAICodexPATCreateRequest struct {
@@ -265,6 +316,39 @@ func (h *OpenAIOAuthHandler) RefreshToken(c *gin.Context) {
 		return
 	}
 	refreshToken := strings.TrimSpace(req.RefreshToken)
+	flow, flowErr := service.NormalizeOpenAIOAuthFlow(req.OAuthFlow)
+	if flowErr != nil {
+		response.ErrorFrom(c, flowErr)
+		return
+	}
+	if flow == openai.SIWCFlow {
+		if scoped {
+			response.Error(c, http.StatusForbidden, "SIWC authorization requires an administrator")
+			return
+		}
+		if refreshToken == "" {
+			refreshToken = strings.TrimSpace(req.RT)
+		}
+		subject, _ := middleware.GetAuthSubjectFromContext(c)
+		account, err := h.openaiOAuthService.ImportSIWCRefreshToken(c.Request.Context(), service.OpenAISIWCRefreshInput{
+			AccountID: req.AccountID, AdminID: subject.UserID, CreateShadow: req.CreateShadow,
+			RefreshToken: refreshToken, ClientID: req.ClientID, ProxyID: req.ProxyID,
+		})
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		response.Success(c, dto.AccountFromService(account))
+		return
+	}
+	if req.CreateShadow != nil {
+		response.ErrorFrom(c, infraerrors.BadRequest("OPENAI_SIWC_FLOW_MISMATCH", "create_shadow requires the SIWC authorization flow"))
+		return
+	}
+	if err := h.openaiOAuthService.ValidateLegacyOAuthContext(c.Request.Context(), req.OAuthFlow, req.AccountID, req.ClientID); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
 	if refreshToken == "" {
 		refreshToken = strings.TrimSpace(req.RT)
 	}
@@ -311,6 +395,7 @@ func (h *OpenAIOAuthHandler) RefreshToken(c *gin.Context) {
 		return
 	}
 
+	h.openaiOAuthService.RememberAuthorizedIdentity(c.Request.Context(), tokenInfo)
 	response.Success(c, tokenInfo)
 }
 
@@ -336,6 +421,20 @@ func (h *OpenAIOAuthHandler) RefreshAccountToken(c *gin.Context) {
 		return
 	}
 
+	if account.IsOpenAISiwc() {
+		if adminaccess.RestrictedFromContext(c.Request.Context()) != nil {
+			response.ErrorFrom(c, infraerrors.Forbidden("OPENAI_SIWC_ADMIN_REQUIRED", "SIWC credential refresh requires an administrator"))
+			return
+		}
+		updatedAccount, err := h.openaiOAuthService.RefreshSIWCAccount(c.Request.Context(), account.ID)
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		response.Success(c, dto.AccountFromService(updatedAccount))
+		return
+	}
+
 	responseAccount := account
 	if account.IsBasispointsExcelShadow() {
 		account, err = excelCredentialOwner(c.Request.Context(), h.adminService, account)
@@ -353,8 +452,21 @@ func (h *OpenAIOAuthHandler) RefreshAccountToken(c *gin.Context) {
 
 	// spark 影子账号凭据透传母账号、自身恒空,刷新无意义;在调用上游前早拒,避免先打上游
 	// 再被凭据写守卫拦下的无谓副作用(外审第6轮)。
-	if account.IsCredentialShadow() {
+	if account.IsShadow() {
 		response.BadRequest(c, "Cannot refresh spark shadow account; its credentials are managed by the parent account")
+		return
+	}
+
+	if service.IsOpenAIWebAccount(account) {
+		updated, err := h.openaiOAuthService.RefreshWebAccountToken(c.Request.Context(), account)
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		if responseAccount.IsBasispointsExcelShadow() {
+			updated = responseAccount
+		}
+		response.Success(c, dto.AccountFromService(updated))
 		return
 	}
 
@@ -376,7 +488,8 @@ func (h *OpenAIOAuthHandler) RefreshAccountToken(c *gin.Context) {
 	}
 	newCredentials = service.NormalizeOpenAIPersonalAccessTokenCredentials(account, tokenInfo, newCredentials)
 
-	updatedAccount, err := h.adminService.UpdateAccount(c.Request.Context(), accountID, &service.UpdateAccountInput{
+	ctx := service.WithOpenAIOAuthAuthorizedIdentity(c.Request.Context(), tokenInfo, newCredentials)
+	updatedAccount, err := h.adminService.UpdateAccount(ctx, accountID, &service.UpdateAccountInput{
 		Credentials: newCredentials,
 	})
 	if err != nil {
@@ -390,8 +503,24 @@ func (h *OpenAIOAuthHandler) RefreshAccountToken(c *gin.Context) {
 	response.Success(c, dto.AccountFromService(updatedAccount))
 }
 
-// CreateAccountFromOAuth creates a new OpenAI OAuth account from token info
-// POST /api/v1/admin/openai/create-from-oauth
+func (h *OpenAIOAuthHandler) RevokeAccount(c *gin.Context) {
+	if adminaccess.RestrictedFromContext(c.Request.Context()) != nil {
+		response.ErrorFrom(c, infraerrors.Forbidden("OPENAI_SIWC_ADMIN_REQUIRED", "SIWC credential revocation requires an administrator"))
+		return
+	}
+	accountID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || accountID <= 0 {
+		response.BadRequest(c, "Invalid account ID")
+		return
+	}
+	account, err := h.openaiOAuthService.RevokeSIWCAccount(c.Request.Context(), accountID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, dto.AccountFromService(account))
+}
+
 func (h *OpenAIOAuthHandler) CreateAccountFromOAuth(c *gin.Context) {
 	var req struct {
 		SessionID       string                          `json:"session_id" binding:"required"`
@@ -441,7 +570,8 @@ func (h *OpenAIOAuthHandler) CreateAccountFromOAuth(c *gin.Context) {
 	}
 
 	// Create account
-	account, err := h.adminService.CreateAccount(c.Request.Context(), &service.CreateAccountInput{
+	ctx := service.WithOpenAIOAuthAuthorizedIdentity(c.Request.Context(), tokenInfo, credentials)
+	account, err := h.adminService.CreateAccount(ctx, &service.CreateAccountInput{
 		Name:            name,
 		Platform:        platform,
 		Type:            "oauth",
@@ -655,6 +785,9 @@ func (h *OpenAIOAuthHandler) RefreshQuota(c *gin.Context) {
 		return
 	}
 
+	if !bindSIWCUsageSource(c, h.adminService, accountID, func(source *dto.OpenAIUsageSource) bool { return source.CanQueryQuota }) {
+		return
+	}
 	usage, err := h.quotaService.QueryUsage(c.Request.Context(), accountID)
 	if err != nil {
 		response.ErrorFrom(c, err)
@@ -664,11 +797,13 @@ func (h *OpenAIOAuthHandler) RefreshQuota(c *gin.Context) {
 		response.Error(c, http.StatusInternalServerError, "openai quota query returned an empty result")
 		return
 	}
-	service.NotifyOpenAIAutoResetCredit(accountID)
+	if _, fromShadow := c.GetQuery("siwc_shadow_id"); !fromShadow {
+		service.NotifyOpenAIAutoResetCredit(accountID)
+	}
 
 	refreshResponse := openAIQuotaRefreshResponse{OpenAIQuotaUsage: *usage}
 	// Keep points independent of reset-credit expiration detail availability.
-	// The service resolves Excel's shared owner; the HTTP route retains its ID.
+	// The service resolves the shared quota owner using the requested account ID.
 	if cache, ok := h.quotaService.(interface {
 		CacheCreditsSnapshot(context.Context, int64, *service.OpenAIQuotaUsage) error
 	}); ok {
@@ -678,7 +813,7 @@ func (h *OpenAIOAuthHandler) RefreshQuota(c *gin.Context) {
 			refreshResponse.CreditsCachePersisted = true
 		}
 	}
-	cacheErr := h.quotaService.CacheResetCreditsSnapshot(c.Request.Context(), accountID, usage.RateLimitResetCredits)
+	cacheErr := h.cacheQuotaRefreshResetCredits(c.Request.Context(), accountID, usage)
 	// Snapshot failures are partial success: never discard a valid upstream read.
 	if cacheErr != nil {
 		slog.Warn("openai_quota_reset_credit_cache_persist_failed", "account_id", accountID, "error", cacheErr)
@@ -739,7 +874,8 @@ func (h *OpenAIOAuthHandler) ResetQuota(c *gin.Context) {
 		response.BadRequest(c, "Invalid account ID")
 		return
 	}
-	if !h.scopedOpenAIAllowed(c, accountID, "openai.quota.reset", false) {
+	if !h.scopedOpenAIAllowed(c, accountID, "openai.quota.reset", false) ||
+		!bindSIWCUsageSource(c, h.adminService, accountID, func(source *dto.OpenAIUsageSource) bool { return source.CanResetQuota }) {
 		return
 	}
 	if h.quotaService == nil {
@@ -774,7 +910,7 @@ func (h *OpenAIOAuthHandler) ResetQuota(c *gin.Context) {
 	resetResponse.CacheRefreshed = postResult.CacheRefreshed
 	resetResponse.AccountStateRecovered = postResult.AccountStateRecovered
 	resetResponse.WarningCode = postResult.WarningCode
-	if postResult.Account != nil {
+	if _, fromShadow := c.GetQuery("siwc_shadow_id"); !fromShadow && postResult.Account != nil {
 		account := postResult.Account
 		if account.IsBasispointsExcelShadow() {
 			parent, projectionErr := excelCredentialOwner(postCtx, h.adminService, account)

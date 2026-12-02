@@ -247,6 +247,13 @@ type ParentCredentialStatus struct {
 	NeedsReauth     bool       `json:"needs_reauth"`
 }
 
+// OpenAISiwcEligibility is the read-only authorization result for SIWC inference.
+type OpenAISiwcEligibility struct {
+	Version  int    `json:"version"`
+	Eligible bool   `json:"eligible"`
+	Reason   string `json:"reason,omitempty"`
+}
+
 type Account struct {
 	ID       int64   `json:"id"`
 	Name     string  `json:"name"`
@@ -361,11 +368,17 @@ type Account struct {
 	UpstreamProtocol string `json:"upstream_protocol,omitempty"`
 
 	// 影子账号回填的母账号信息（仅影子非空，源自母账号 Credentials/Extra）
-	ParentEmail                 string `json:"parent_email,omitempty"`
-	ParentPlanType              string `json:"parent_plan_type,omitempty"`
-	ParentPrivacyMode           string `json:"parent_privacy_mode,omitempty"`
-	ParentSubscriptionExpiresAt string `json:"parent_subscription_expires_at,omitempty"`
-	ParentChatGPTAccountID      string `json:"parent_chatgpt_account_id,omitempty"`
+	ParentEmail                  string             `json:"parent_email,omitempty"`
+	ParentPlanType               string             `json:"parent_plan_type,omitempty"`
+	ParentPrivacyMode            string             `json:"parent_privacy_mode,omitempty"`
+	ParentSubscriptionExpiresAt  string             `json:"parent_subscription_expires_at,omitempty"`
+	ParentChatGPTAccountID       string             `json:"parent_chatgpt_account_id,omitempty"`
+	ParentOpenAICompactSupported *bool              `json:"parent_openai_compact_supported,omitempty"`
+	ParentOpenAICompactCheckedAt string             `json:"parent_openai_compact_checked_at,omitempty"`
+	SIWCShadowID                 *int64             `json:"siwc_shadow_id,omitempty"`
+	SIWCUsageReadable            *bool              `json:"siwc_usage_readable,omitempty"`
+	SIWCUsageRefreshable         *bool              `json:"siwc_usage_refreshable,omitempty"`
+	SIWCUsageSource              *OpenAIUsageSource `json:"siwc_usage_source,omitempty"`
 
 	Proxy         *Proxy         `json:"proxy,omitempty"`
 	AccountGroups []AccountGroup `json:"account_groups,omitempty"`
@@ -466,17 +479,40 @@ type AccountListItem struct {
 	QuotaNotifyTotalEnabled    *bool    `json:"quota_notify_total_enabled,omitempty"`
 	QuotaNotifyTotalThreshold  *float64 `json:"quota_notify_total_threshold,omitempty"`
 
-	ParentAccountID             *int64 `json:"parent_account_id,omitempty"`
-	QuotaDimension              string `json:"quota_dimension,omitempty"`
-	UpstreamProtocol            string `json:"upstream_protocol,omitempty"`
-	ParentEmail                 string `json:"parent_email,omitempty"`
-	ParentPlanType              string `json:"parent_plan_type,omitempty"`
-	ParentPrivacyMode           string `json:"parent_privacy_mode,omitempty"`
-	ParentSubscriptionExpiresAt string `json:"parent_subscription_expires_at,omitempty"`
-	ParentChatGPTAccountID      string `json:"parent_chatgpt_account_id,omitempty"`
+	ParentAccountID              *int64             `json:"parent_account_id,omitempty"`
+	QuotaDimension               string             `json:"quota_dimension,omitempty"`
+	UpstreamProtocol             string             `json:"upstream_protocol,omitempty"`
+	ParentEmail                  string             `json:"parent_email,omitempty"`
+	ParentPlanType               string             `json:"parent_plan_type,omitempty"`
+	ParentPrivacyMode            string             `json:"parent_privacy_mode,omitempty"`
+	ParentSubscriptionExpiresAt  string             `json:"parent_subscription_expires_at,omitempty"`
+	ParentChatGPTAccountID       string             `json:"parent_chatgpt_account_id,omitempty"`
+	ParentOpenAICompactSupported *bool              `json:"parent_openai_compact_supported,omitempty"`
+	ParentOpenAICompactCheckedAt string             `json:"parent_openai_compact_checked_at,omitempty"`
+	SIWCShadowID                 *int64             `json:"siwc_shadow_id,omitempty"`
+	SIWCUsageReadable            *bool              `json:"siwc_usage_readable,omitempty"`
+	SIWCUsageRefreshable         *bool              `json:"siwc_usage_refreshable,omitempty"`
+	SIWCUsageSource              *OpenAIUsageSource `json:"siwc_usage_source,omitempty"`
 
 	Proxy    *Proxy  `json:"proxy,omitempty"`
 	GroupIDs []int64 `json:"group_ids,omitempty"`
+}
+
+// OpenAIUsageSource is the parent view used only by a SIWC row's usage cell.
+type OpenAIUsageSource struct {
+	ID               int64          `json:"id"`
+	Name             string         `json:"name"`
+	Type             string         `json:"type"`
+	Status           string         `json:"status"`
+	UpdatedAt        time.Time      `json:"updated_at"`
+	CanReadStats     bool           `json:"can_read_stats"`
+	CanQueryQuota    bool           `json:"can_query_quota"`
+	CanResetQuota    bool           `json:"can_reset_quota"`
+	CanSetCredits    bool           `json:"can_set_credits"`
+	CanReadReferral  bool           `json:"can_read_referral"`
+	CanQueryReferral bool           `json:"can_query_referral"`
+	CanSendReferral  bool           `json:"can_send_referral"`
+	Extra            map[string]any `json:"extra,omitempty"`
 }
 
 type AccountGroup struct {

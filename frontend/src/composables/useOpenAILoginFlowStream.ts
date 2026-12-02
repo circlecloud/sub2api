@@ -53,6 +53,7 @@ export interface RunOpenAILoginFlowStreamOptions {
   path: string
   payload: Record<string, unknown> | null
   onEvent?: (event: OpenAILoginFlowLogEvent) => void
+  onTerminal?: () => void
   onOTPRequired?: (sessionId: string, challenge?: OpenAILoginChallenge) => MaybePromise<void>
   onCredentialsRequired?: (challenge: OpenAILoginChallenge) => MaybePromise<void>
   onWorkspaceRequired?: (sessionId: string, workspaces: OpenAIWorkspaceOption[], challenge?: OpenAILoginChallenge) => MaybePromise<void>
@@ -148,6 +149,7 @@ export async function runOpenAILoginFlowStream<T>({
   path,
   payload,
   onEvent,
+  onTerminal,
   onOTPRequired,
   onCredentialsRequired,
   onWorkspaceRequired,
@@ -184,6 +186,12 @@ export async function runOpenAILoginFlowStream<T>({
   let buffer = ''
   let result: T | undefined
   let receivedDone = false
+  let terminalNotified = false
+  const notifyTerminal = () => {
+    if (terminalNotified) return
+    terminalNotified = true
+    onTerminal?.()
+  }
   const queueInteraction = (operation: MaybePromise<void>) => {
     // The server owns session completion. UI callbacks must not block the
     // reader or keep a completed/expired session alive; submit errors stay in UI.
@@ -195,6 +203,7 @@ export async function runOpenAILoginFlowStream<T>({
     if (!parsed) return
 
     const event = normalizeEvent(parsed.event, parsed.data)
+    if (event.type === 'result' || event.type === 'done' || parsed.event === 'error') notifyTerminal()
     if (event.type === 'done') receivedDone = true
     if (event.type === 'result') {
       result = extractResult<T>(event)
@@ -256,6 +265,7 @@ export async function runOpenAILoginFlowStream<T>({
       await consumeEvent(buffer)
     }
   } finally {
+    notifyTerminal()
     await reader.cancel().catch(() => {})
     reader.releaseLock()
   }

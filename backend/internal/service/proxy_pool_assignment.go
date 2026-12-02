@@ -136,6 +136,12 @@ type proxyPoolRequestLeaseKey struct {
 	memberID   int64
 }
 
+type proxyPoolRequestLease struct {
+	released       chan struct{}
+	holds          int
+	releasePending bool
+}
+
 type ProxyPoolAssignmentService struct {
 	requestLeases sync.Map // proxyPoolRequestLeaseKey -> *proxyPoolRequestLease; shared release ownership
 	members       ProxyPoolMemberRepository
@@ -883,6 +889,32 @@ func (s *ProxyPoolAssignmentService) releaseRequestLease(ctx context.Context, ke
 		defer close(lease.released)
 		_ = s.cache.ReleaseRequest(context.WithoutCancel(ctx), key.poolID, key.accountID, key.requestID, key.leaseToken, key.memberID)
 	}
+}
+
+// A returned refresh token may require bounded identity verification and CAS
+// persistence after cancellation. Keep the existing lease owned until that work ends.
+func (s *ProxyPoolAssignmentService) retainRequestLease(ctx context.Context, key proxyPoolRequestLeaseKey) (func(), error) {
+	unlock := proxyPoolAssignmentLock(key.poolID, key.accountID)
+	value, loaded := s.requestLeases.Load(key)
+	if !loaded {
+		unlock()
+		return nil, siwcProxyChanged()
+	}
+	lease := value.(*proxyPoolRequestLease)
+	lease.holds++
+	unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			unlock := proxyPoolAssignmentLock(key.poolID, key.accountID)
+			lease.holds--
+			pending := lease.holds == 0 && lease.releasePending
+			unlock()
+			if pending {
+				s.releaseRequestLease(ctx, key)
+			}
+		})
+	}, nil
 }
 
 // ClearAccount follows ordinary assignment indexes. Owners held only by legacy

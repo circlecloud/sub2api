@@ -131,6 +131,10 @@ func (r *accountRepository) CreateShadowWithAccountGroups(ctx context.Context, p
 	if r == nil || r.client == nil || shadow == nil || parentID <= 0 {
 		return service.ErrAccountNilInput
 	}
+	isSIWC := shadow.UpstreamProtocolOrDefault() == service.UpstreamProtocolSIWC
+	if isSIWC && (!shadow.IsSIWCShadow() || *shadow.ParentAccountID != parentID || shadow.ID != 0) {
+		return service.ErrOpenAISiwcCreationAuthorizationRequired
+	}
 	tx, err := r.client.Tx(ctx)
 	if err != nil {
 		return err
@@ -142,7 +146,16 @@ func (r *accountRepository) CreateShadowWithAccountGroups(ctx context.Context, p
 	if !ok {
 		return errors.New("shadow account transaction does not support SQL execution")
 	}
-	if txClient.Driver().Dialect() == entdialect.Postgres {
+	if isSIWC {
+		clientID := shadow.GetCredential("client_id")
+		if _, err := exec.ExecContext(txCtx, "SELECT pg_advisory_xact_lock($1)", openAIRegistrationLockID(clientID)); err != nil {
+			return err
+		}
+		// Acquire the ordinary write lock before the parent row, matching batch deletion's lock order.
+		if _, err := exec.ExecContext(txCtx, "LOCK TABLE accounts IN ROW EXCLUSIVE MODE"); err != nil {
+			return err
+		}
+	} else if txClient.Driver().Dialect() == entdialect.Postgres {
 		if _, err := exec.ExecContext(txCtx, `LOCK TABLE accounts, account_groups, groups IN SHARE ROW EXCLUSIVE MODE`); err != nil {
 			return err
 		}
@@ -160,49 +173,90 @@ func (r *accountRepository) CreateShadowWithAccountGroups(ctx context.Context, p
 	if shadow.UpstreamProtocolOrDefault() == service.UpstreamProtocolExcel {
 		errorPrefix = "EXCEL_SHADOW_"
 	}
-	if !parent.IsOpenAIOAuth() || (shadow.UpstreamProtocolOrDefault() != service.UpstreamProtocolExcel && parent.Type != service.AccountTypeOAuth) {
-		return infraerrors.BadRequest(errorPrefix+"INVALID_PARENT", "shadow requires an OpenAI OAuth parent account")
-	}
-	if parent.IsShadow() {
-		return infraerrors.BadRequest(errorPrefix+"PARENT_IS_SHADOW", "shadow parent must be a real account, not another shadow")
-	}
-	shadow.ParentAccountID = &parentID
-	if shadow.IsSparkShadow() {
-		shadow.ProxyID = parent.ProxyID
-		shadow.Proxy = parent.Proxy
-		if shadow.Extra == nil {
-			shadow.Extra = make(map[string]any)
+	if isSIWC {
+		if parent.ID != parentID {
+			return service.ErrAccountNotFound
 		}
-		shadow.Extra["openai_long_context_billing_enabled"] = parent.IsOpenAILongContextBillingEnabled()
-		delete(shadow.Extra, service.AccountProxyPoolConfigExtraKey)
+		identity, err := service.SIWCShadowParentIdentity(parent)
+		if err != nil {
+			return infraerrors.Conflict("OPENAI_SIWC_PARENT_CHANGED", "SIWC shadow parent identity has changed").WithCause(err)
+		}
+		if err := service.ValidateSIWCShadowCreatePermit(txCtx, shadow, identity); err != nil {
+			return err
+		}
+		if shadow.GetCredential(service.SIWCShadowParentIdentityCredentialKey) != identity {
+			return service.ErrOpenAISiwcCreationAuthorizationRequired
+		}
+		exists, err := txClient.Account.Query().Where(
+			dbaccount.ParentAccountIDEQ(parentID), dbaccount.UpstreamProtocolEQ(dbaccount.UpstreamProtocolSiwc), dbaccount.DeletedAtIsNil(),
+		).Exist(txCtx)
+		if err != nil {
+			return err
+		}
+		if exists {
+			return infraerrors.Conflict("OPENAI_SIWC_SHADOW_ALREADY_EXISTS", "parent account already has a SIWC shadow")
+		}
+		transactionRepo := &accountRepository{client: txClient, sql: txClient}
+		if err := service.ValidateOpenAISiwcClientIDOwnership(txCtx, transactionRepo, 0, shadow.GetCredential("client_id")); err != nil {
+			return err
+		}
+	} else {
+		if !parent.IsOpenAIOAuth() || (shadow.UpstreamProtocolOrDefault() != service.UpstreamProtocolExcel && parent.Type != service.AccountTypeOAuth) {
+			return infraerrors.BadRequest(errorPrefix+"INVALID_PARENT", "shadow requires an OpenAI OAuth parent account")
+		}
+		if parent.IsShadow() {
+			return infraerrors.BadRequest(errorPrefix+"PARENT_IS_SHADOW", "shadow parent must be a real account, not another shadow")
+		}
+	}
+	created := *shadow
+	created.ParentAccountID = &parentID
+	if created.IsSparkShadow() {
+		created.ProxyID = parent.ProxyID
+		created.Proxy = parent.Proxy
+		created.Extra = normalizeJSONMap(copyJSONMap(created.Extra))
+		created.Extra["openai_long_context_billing_enabled"] = parent.IsOpenAILongContextBillingEnabled()
+		delete(created.Extra, service.AccountProxyPoolConfigExtraKey)
 		if pool, configured := parent.GetProxyPoolConfig(); configured {
-			shadow.Extra[service.AccountProxyPoolConfigExtraKey] = map[string]any{"count": pool.Count, "concurrency": pool.Concurrency}
+			created.Extra[service.AccountProxyPoolConfigExtraKey] = map[string]any{"count": pool.Count, "concurrency": pool.Concurrency}
 		}
-	}
-	if err := createAccountRecord(txCtx, txClient, shadow); err != nil {
-		return err
 	}
 	groupIDs := make([]int64, 0, len(groups))
+	for _, group := range groups {
+		groupIDs = append(groupIDs, group.GroupID)
+	}
+	if isSIWC {
+		if err := lockLiveGroups(txCtx, exec, groupIDs); err != nil {
+			return err
+		}
+		if err := insertAccountRecord(txCtx, txClient, &created); err != nil {
+			return err
+		}
+	} else if err := createAccountRecord(txCtx, txClient, &created); err != nil {
+		return err
+	}
+	created.GroupIDs = append([]int64(nil), groupIDs...)
+	created.AccountGroups = append([]service.AccountGroup(nil), groups...)
 	if len(groups) > 0 {
 		builders := make([]*dbent.AccountGroupCreate, 0, len(groups))
-		for index := range groups {
-			groups[index].AccountID = shadow.ID
-			groupIDs = append(groupIDs, groups[index].GroupID)
+		for index, group := range groups {
+			created.AccountGroups[index].AccountID = created.ID
 			builders = append(builders, txClient.AccountGroup.Create().
-				SetAccountID(shadow.ID).
-				SetGroupID(groups[index].GroupID).
-				SetPriority(groups[index].Priority))
+				SetAccountID(created.ID).
+				SetGroupID(group.GroupID).
+				SetPriority(group.Priority))
 		}
 		if _, err := txClient.AccountGroup.CreateBulk(builders...).Save(txCtx); err != nil {
 			return err
 		}
 	}
-	shadow.GroupIDs = append([]int64(nil), groupIDs...)
-	shadow.AccountGroups = append([]service.AccountGroup(nil), groups...)
-	if err := enqueueSchedulerOutbox(txCtx, exec, service.SchedulerOutboxEventAccountChanged, &shadow.ID, nil, buildSchedulerGroupPayload(groupIDs)); err != nil {
+	if err := enqueueSchedulerOutbox(txCtx, exec, service.SchedulerOutboxEventAccountChanged, &created.ID, nil, buildSchedulerGroupPayload(groupIDs)); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	*shadow = created
+	return nil
 }
 
 func lockAccountBatchDeleteTables(ctx context.Context, client *dbent.Client, exec sqlExecutor) error {

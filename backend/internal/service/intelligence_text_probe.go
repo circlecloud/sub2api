@@ -30,7 +30,7 @@ func accountTestOutputTokens(opts AccountTestOptions, fallback int) int {
 func intelligenceUsesNativeOpenAIProbe(account *Account) bool {
 	return account != nil && account.Platform == PlatformOpenAI && !account.IsOpenAIAgentIdentity() &&
 		(account.IsOpenAIOAuth() || account.Type == AccountTypeAPIKey) &&
-		(!account.IsShadow() || account.IsBasispointsExcelShadow())
+		(!account.IsShadow() || account.IsBasispointsExcelShadow() || account.IsSIWCShadow())
 }
 
 func (s *AccountTestService) intelligenceAccountRuntimeBlocked(ctx context.Context, account *Account, model string, compact bool) bool {
@@ -77,6 +77,9 @@ func intelligenceUpstreamModel(account *Account, model string, compact bool) str
 	if account == nil {
 		return ""
 	}
+	if account.IsOpenAISiwc() {
+		return account.GetMappedModel(model)
+	}
 	if account.Platform == PlatformOpenAI {
 		return resolveOpenAIAccountUpstreamModelForRequest(account, model, compact)
 	}
@@ -94,6 +97,11 @@ func intelligenceUpstreamModel(account *Account, model string, compact bool) str
 // Media generation and embedding endpoints cannot provide numeric text samples.
 // Guard both the picker model and its mapped upstream before any paid request.
 func intelligenceTextModelUnsupported(account *Account, models ...string) string {
+	if account != nil && account.IsOpenAISiwc() {
+		// Public SIWC catalog admission owns model capability. Request aliases
+		// cannot turn a directory-approved text request into a media endpoint.
+		return ""
+	}
 	if account != nil && account.IsOpenAIFireFly() {
 		return "unsupported_model"
 	}

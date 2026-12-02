@@ -5,7 +5,8 @@
     width="normal"
     @close="handleClose"
   >
-    <div class="space-y-4">
+    <div v-if="account && !canUseAccountInference(account)" role="status" class="text-sm text-amber-700 dark:text-amber-300">{{ t(siwcInferenceHintKey(account)) }}</div>
+    <div v-else class="space-y-4">
       <!-- Account Info Card -->
       <div
         v-if="account"
@@ -218,6 +219,7 @@
           {{ t('common.close') }}
         </button>
         <button
+          v-if="canUseAccountInference(account)"
           @click="startTest"
           :disabled="status === 'connecting' || !selectedModelId || (supportsImageTest && (isReadingImage || !testPrompt.trim()))"
           :class="[
@@ -256,7 +258,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch, nextTick } from 'vue'
+import { computed, ref, watch, nextTick, onBeforeUnmount } from 'vue'
+import { accountTestAttachmentAccept, useAccountTestAttachments } from '@/composables/useAccountTestAttachments'
 import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import Select from '@/components/common/Select.vue'
@@ -266,6 +269,7 @@ import { useClipboard } from '@/composables/useClipboard'
 import { buildApiUrl } from '@/api/client'
 import { adminAPI } from '@/api/admin'
 import type { Account, ClaudeModel } from '@/types'
+import { isOpenAISiwcAccount, canUseAccountInference, siwcInferenceHintKey, siwcAuthorizationStatus } from '@/utils/openaiSiwc'
 
 const { t } = useI18n()
 const { copyToClipboard } = useClipboard()
@@ -299,6 +303,8 @@ const selectedModelId = ref('')
 const testPrompt = ref('')
 const loadingModels = ref(false)
 let abortController: AbortController | null = null
+let modelLoadGeneration = 0
+onBeforeUnmount(() => { modelLoadGeneration++; abortStream() })
 const generatedImages = ref<PreviewImage[]>([])
 const testMode = ref<'default' | 'compact'>('default')
 const canUseOpenAICompactTest = computed(() => props.account?.platform === 'openai' && props.account?.type === 'oauth' && !isOpenAISiwcAccount(props.account) && props.account?.upstream_protocol !== 'excel')
@@ -341,8 +347,10 @@ const sortTestModels = (models: ClaudeModel[]) => {
 
 // Load available models when modal opens
 watch(
-  () => props.show,
-  async (newVal) => {
+  [() => props.show, () => props.account?.id, () => siwcAuthorizationStatus(props.account), () => JSON.stringify(props.account?.openai_siwc_eligibility)],
+  async ([newVal]) => {
+    modelLoadGeneration++
+    abortStream()
     if (newVal && props.account) {
       testPrompt.value = ''
       testMode.value = 'default'
@@ -361,18 +369,24 @@ watch(selectedModelId, () => {
 })
 
 const loadAvailableModels = async () => {
-  if (!props.account) return
+  const account = props.account
+  const generation = ++modelLoadGeneration
+  availableModels.value = []
+  selectedModelId.value = ''
+  loadingModels.value = false
+  if (!account || !canUseAccountInference(account)) return
 
   loadingModels.value = true
   selectedModelId.value = '' // Reset selection before loading
   try {
-    const models = await adminAPI.accounts.getAvailableModels(props.account.id)
-    availableModels.value = props.account.platform === 'gemini' || props.account.platform === 'antigravity'
+    const models = await adminAPI.accounts.getAvailableModels(account.id)
+    if (generation !== modelLoadGeneration || !props.show) return
+    availableModels.value = account.platform === 'gemini' || account.platform === 'antigravity'
       ? sortTestModels(models)
       : models
     // Default selection by platform
     if (availableModels.value.length > 0) {
-      if (props.account.platform === 'gemini') {
+      if (account.platform === 'gemini' || isOpenAISiwcAccount(account)) {
         selectedModelId.value = availableModels.value[0].id
       } else {
         // Try to select Sonnet as default, otherwise use first model
@@ -381,12 +395,14 @@ const loadAvailableModels = async () => {
       }
     }
   } catch (error) {
+    if (generation !== modelLoadGeneration || !props.show) return
     console.error('Failed to load available models:', error)
-    // Fallback to empty list
     availableModels.value = []
     selectedModelId.value = ''
+    errorMessage.value = t('admin.accounts.syncUpstreamModelsFailed')
+    status.value = 'error'
   } finally {
-    loadingModels.value = false
+    if (generation === modelLoadGeneration) loadingModels.value = false
   }
 }
 
@@ -436,6 +452,7 @@ const startTest = async () => {
   abortStream()
 
   abortController = new AbortController()
+  const requestController = abortController
 
   try {
     // Use the configured API base; EventSource does not support POST.
@@ -454,8 +471,9 @@ const startTest = async () => {
         mode: canUseOpenAICompactTest.value ? testMode.value : 'default',
         ...(supportsImageTest.value ? attachmentRequest.value : {})
       }),
-      signal: abortController.signal
+      signal: requestController.signal
     })
+    if (requestController.signal.aborted) return
 
     if (!response.ok) {
       throw new Error(`HTTP error! status: ${response.status}`)
@@ -471,6 +489,7 @@ const startTest = async () => {
 
     while (true) {
       const { done, value } = await reader.read()
+      if (requestController.signal.aborted) return
       if (done) break
 
       buffer += decoder.decode(value, { stream: true })
@@ -491,7 +510,12 @@ const startTest = async () => {
         }
       }
     }
+    if (buffer.trim().startsWith('data:')) {
+      try { handleEvent(JSON.parse(buffer.trim().slice(5).trim())) } catch { /* An unfinished event remains a failed test. */ }
+    }
+    if (status.value === 'connecting') throw new Error(t('admin.accounts.bulkTest.incompleteResponse'))
   } catch (error: unknown) {
+    if (requestController !== abortController) return
     if (error instanceof DOMException && error.name === 'AbortError') {
       status.value = 'idle'
       return

@@ -25,6 +25,16 @@ type scopedStatisticsAccounts struct {
 func (s *scopedStatisticsAccounts) GetAccount(_ context.Context, id int64) (*service.Account, error) {
 	return s.accounts[id], nil
 }
+func (s *scopedStatisticsAccounts) GetAccountsByIDs(_ context.Context, ids []int64) ([]*service.Account, error) {
+	var rows []*service.Account
+	for _, id := range ids {
+		if account := s.accounts[id]; account != nil {
+			rows = append(rows, account)
+		}
+	}
+	return rows, nil
+}
+
 func statisticsPolicy(permission string) adminaccess.Policy {
 	return adminaccess.Policy{Rules: []adminaccess.Rule{{Permissions: []string{permission}, GroupIDs: []int64{1}, AccountTypes: []string{"oauth"}, Platforms: []string{"openai"}}}}
 }
@@ -80,6 +90,32 @@ func TestScopedAdminUsageProjectionKeepsPlatformQuotaAndHidesCosts(t *testing.T)
 	require.NotContains(t, string(raw), "SECRET")
 	require.NotContains(t, string(raw), "123")
 	require.NotNil(t, u.FiveHour.WindowStats, "裁剪不能更改共享缓存")
+}
+
+func TestScopedAdminSIWCUsageRequiresParentAndHidesRefreshDetails(t *testing.T) {
+	parent := &service.Account{ID: 2, Platform: "openai", Type: "oauth", GroupIDs: []int64{2}}
+	child := &service.Account{ID: 1, Platform: "openai", Type: "oauth", GroupIDs: []int64{1},
+		ParentAccountID: &parent.ID, UpstreamProtocol: service.UpstreamProtocolSIWC, Credentials: map[string]any{"oauth_flow": "siwc"}}
+	repo := &scopedStatisticsAccounts{accounts: map[int64]*service.Account{child.ID: child, parent.ID: parent}}
+	for _, action := range []string{"accounts.stats.read", "accounts.usage.read"} {
+		for _, includeParent := range []bool{false, true} {
+			rec := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(rec)
+			ctx.Request = httptest.NewRequest("GET", "/", nil)
+			policy := statisticsPolicy(action)
+			if includeParent {
+				policy.Rules[0].GroupIDs = append(policy.Rules[0].GroupIDs, 2)
+			}
+			ctx.Request = ctx.Request.WithContext(adminaccess.WithPrincipal(ctx.Request.Context(), &adminaccess.Principal{Policy: policy}))
+			_, ok := scopedAuthorizedAccount(ctx, repo, child.ID, action, action == "accounts.usage.read")
+			require.Equal(t, includeParent, ok)
+			if !includeParent {
+				require.Equal(t, 404, rec.Code)
+			}
+		}
+	}
+	out := scopedUsageDTO(&service.UsageInfo{Error: "private upstream details"}, statisticsPolicy("accounts.usage.read"), child)
+	require.Equal(t, "上游额度查询失败", out["error"])
 }
 
 func TestScopedAdminOpenAIQuotaActionsAndIdentity(t *testing.T) {

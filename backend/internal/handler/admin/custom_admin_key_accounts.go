@@ -42,7 +42,7 @@ func scopedAdminAccountDTO(a *service.Account, p adminaccess.Policy) gin.H {
 		}
 		result["credentials"] = gin.H{"model_mapping": mapping}
 	}
-	if p.AllowsAccount("accounts.identity.read", resource) {
+	if p.AllowsAccount("accounts.identity.read", resource) && a.UpstreamProtocol != service.UpstreamProtocolSIWC {
 		credentials, _ := result["credentials"].(gin.H)
 		if credentials == nil {
 			credentials = gin.H{}
@@ -88,6 +88,10 @@ func (h *AccountHandler) ScopedAdminKeyAccounts(c *gin.Context) {
 	}
 	c.Abort()
 	base := "/api/v1/admin/accounts"
+	if path == base+"/:id" && c.Request.Method == "GET" && c.Query("prepare_siwc_parent") == "1" {
+		response.ErrorFrom(c, infraerrors.Forbidden("OPENAI_SIWC_ADMIN_REQUIRED", "SIWC authorization requires an administrator"))
+		return
+	}
 	// 静态默认映射不读取任何账户；权限独立于账户查看及凭证写入。
 	if path == base+"/antigravity/default-model-mapping" && c.Request.Method == "GET" {
 		if !adminaccess.RouteAllowed(principal.Policy, c.Request.Method, path) {
@@ -134,11 +138,19 @@ func (h *AccountHandler) ScopedAdminKeyAccounts(c *gin.Context) {
 			response.Error(c, 503, "账户查询失败")
 			return
 		}
-		items := make([]gin.H, 0, len(accounts))
+		visible := make([]*service.Account, 0, len(accounts))
 		for i := range accounts {
-			if principal.Policy.AllowsAccount("accounts.read", adminaccess.Account{ID: accounts[i].ID, GroupIDs: accounts[i].GroupIDs, Type: accounts[i].Type, Platform: accounts[i].Platform}) {
-				items = append(items, scopedAdminAccountDTO(&accounts[i], principal.Policy))
+			if canReadShadowAccount(ctx, "accounts.read", &accounts[i]) {
+				visible = append(visible, &accounts[i])
 			}
+		}
+		shadowIDs := h.loadSIWCShadowIDs(ctx, visible)
+		sources := h.loadScopedOpenAIShadowSources(ctx, visible, true)
+		items := make([]gin.H, 0, len(visible))
+		for _, account := range visible {
+			item := scopedAdminAccountDTO(account, principal.Policy)
+			projectScopedOpenAIShadow(ctx, item, account, shadowIDs, sources)
+			items = append(items, item)
 		}
 		response.Paginated(c, items, total, page, size)
 		return
@@ -155,7 +167,10 @@ func (h *AccountHandler) ScopedAdminKeyAccounts(c *gin.Context) {
 			h.respondAvailableModels(c, a)
 			return
 		}
-		response.Success(c, scopedAdminAccountDTO(a, principal.Policy))
+		accounts := []*service.Account{a}
+		item := scopedAdminAccountDTO(a, principal.Policy)
+		projectScopedOpenAIShadow(ctx, item, a, h.loadSIWCShadowIDs(ctx, accounts), h.loadScopedOpenAIShadowSources(ctx, accounts, false))
+		response.Success(c, item)
 		return
 	}
 	if path == base+"/bulk-update" && c.Request.Method == "POST" {

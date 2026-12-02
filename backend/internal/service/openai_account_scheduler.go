@@ -3281,12 +3281,9 @@ func openAICostOverflowExpanded(req OpenAIAccountScheduleRequest, plan openAIAcc
 	return supported > plan.topK || unknown > plan.topK
 }
 
-// openAIAccountResourceID identifies shared upstream quota and cooldown resources.
+// openAIAccountResourceID identifies the route's transient quota and cooldown state.
 func openAIAccountResourceID(account *Account) int64 {
-	if account != nil && account.IsBasispointsExcelShadow() {
-		return account.ID
-	}
-	return account.ResourceAccountID()
+	return account.SchedulingAccountID()
 }
 
 func openAIAccountSchedulingID(account *Account) int64 {
@@ -4884,6 +4881,9 @@ func (s *OpenAIGatewayService) isOpenAIAccountTransportCompatible(account *Accou
 		return false
 	}
 	if requiredTransport == OpenAIUpstreamTransportResponsesWebsocketV2Ingress {
+		if account.IsOpenAISiwc() {
+			return s.getOpenAIWSProtocolResolver().Resolve(account).Transport == OpenAIUpstreamTransportResponsesWebsocketV2
+		}
 		if s.cfg == nil || !s.cfg.Gateway.OpenAIWS.ModeRouterV2Enabled {
 			return s.getOpenAIWSProtocolResolver().Resolve(account).Transport == OpenAIUpstreamTransportResponsesWebsocketV2
 		}
@@ -4900,6 +4900,9 @@ func (s *OpenAIGatewayService) isOpenAIAccountTransportCompatible(account *Accou
 
 func (s *OpenAIGatewayService) ReportOpenAIAccountScheduleResult(account *Account, model string, success bool, firstTokenMs *int, observedErr ...error) bool {
 	if account == nil {
+		return false
+	}
+	if account.IsOpenAISiwc() && len(observedErr) > 0 && IsOpenAISiwcEligibilityError(observedErr[0]) {
 		return false
 	}
 	accountID := account.ID

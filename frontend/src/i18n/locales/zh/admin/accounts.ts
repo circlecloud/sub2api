@@ -1,5 +1,58 @@
 export default {
     accounts: {
+      siwc: {
+        title: 'Sign in with ChatGPT',
+        createShadow: '创建 SIWC 影子账号',
+        shadowAlreadyExists: '该母账号已有 SIWC 影子账号。请刷新列表后重新授权。',
+        parentAuthorizationRequired: '现有凭证无法验证母账号邮箱。请先尝试刷新母账号凭证。',
+        parentIdentityMismatch: '母账号身份不匹配。请核对账号。',
+        parentVerificationUnavailable: '母账号身份验证暂不可用。请稍后重试。',
+        parentChanged: '母账号状态已变化。请刷新账号列表后重试。',
+        clientId: 'Issued Client ID',
+        clientIdLocked: '使用本账号已签发的 Client ID',
+        startAuthorization: '开始授权',
+        viewProgress: '查看授权进度',
+        collapse: '收起',
+        callbackErrors: {
+          invalidSession: '授权链接已过期或失效，请重新生成链接并完成授权。',
+          invalidCallback: '回调 URL 与本次授权不匹配或格式有误。请检查后重新粘贴完整 URL。',
+          accountChanged: '账号已发生变化。请检查账号状态并重新生成授权链接。',
+          exchangeRejected: 'OpenAI 拒绝换取授权凭证。请重新生成授权链接并完成授权。',
+          upstreamUnavailable: '暂时无法与 OpenAI 完成本次授权。请稍后重新生成授权链接。',
+          authorizationUnverified: 'OpenAI 返回的授权信息不完整或无法验证。请重新生成授权链接，并核对登录账号。',
+          temporarilyUnavailable: '系统暂时无法处理本次授权。请稍后重新生成授权链接。',
+          saveUnconfirmed: '授权信息的保存结果尚未确认。请检查账号状态，如需重试请重新生成授权链接。',
+          credentialsReadbackFailed: '授权凭证已保存，但暂时无法读取账号状态。请稍后刷新账号状态。',
+          credentialsCacheInvalidationFailed: '授权凭证已保存，但凭证缓存清理失败。请检查账号状态。',
+          outcomeUnknown: '本次授权结果尚未确认。请检查账号状态，如需重试请重新生成授权链接。'
+        },
+        createOutcomeUnknown: '暂时无法确认账号是否已创建。请先到账号列表检查，再尝试创建。',
+        authorizationComplete: 'SIWC 授权完成',
+        capabilityLimits: '支持账号目录内模型的推理；生图、Files 上传、音视频、compact 和官方额度查询不可用。',
+        privacyUnavailable: 'SIWC 不支持此隐私设置。',
+        eligibility: {
+          unavailable: '推理资格尚未确认，请刷新账号状态。',
+          registrationInvalid: '本账号缺少有效的已签发注册信息。',
+          identityUnverified: '账号身份尚未验证，请重新授权。',
+          refreshRequired: '账号缺少可刷新凭证，请重新授权。',
+          tokenTypeInvalid: '账号凭证类型不受支持，请重新授权。',
+          accountMismatch: 'SIWC 账号与本次授权目标不匹配。'
+        },
+        manualAuthRequired: '此 Refresh Token 缺少可信身份验证，请切换到手动授权。',
+        scopeInsufficient: '身份已验证，但授权权限不足，请重新授权。',
+        singleRefreshToken: '每次仅导入本账号的一个 Refresh Token。',
+        revoke: '解除授权',
+        revokeConfirm: '解除后本账号需要重新授权才能继续刷新凭证。',
+        authCode: '完整回调 URL',
+        authCodeDesc: '粘贴浏览器地址栏中的完整回调 URL。',
+        authCodeHint: '保留全部参数，服务器将校验回调与本次授权。',
+        authCodePlaceholder: 'http://127.0.0.1:1455/auth/callback?...',
+        step3EnterCode: '粘贴完整回调 URL',
+        refreshTokenDesc: '使用本账号对应的 Refresh Token 和 Issued Client ID。',
+        refreshTokenPlaceholder: '粘贴本账号的一个 Refresh Token',
+        validateAndCreate: '验证并保存授权',
+        status: { pending: '待授权', authorized: '授权完成', scope_insufficient: '权限不足', revoked: '已解除授权', reauthorization_required: '需要重新授权', unknown: '授权状态未知' }
+      },
       editGroups: '配置账号分组',
       failedToLoadGroups: '加载分组失败，请重试',
       intelligence: {
@@ -50,6 +103,7 @@ export default {
           output_tokens_exhausted: '上游输出达到长度上限（MAX_TOKENS）。', upstream_error: '上游响应包含错误。', model_blocked: '上游响应被模型策略拦截。',
           mapping_target_unavailable: '映射目标已不在当前指纹库中：有同名指纹时使用同名指纹，否则仅展示预测结果。',
           no_history: '尚无已完成的检测。', configuration_invalid: '检测配置无效。', configuration_changed: '该目标已不在当前配置中，可查看保留的历史记录。',
+          service_unavailable: '检测服务暂不可用。', configuration_unavailable: '检测配置暂不可用。', disabled: '自动检测未启用。', account_unavailable: '账号当前不可用。', account_disabled: '该账号自动检测未启用。', unsupported_model: '不支持该请求模型。', configuration_conflict: '检测规则冲突，请检查配置。', compact_unsupported: 'Compact 目标不支持手动检测。', credentials_unavailable: '账号凭据不可用。', model_catalog_unavailable: '账号模型目录不可用，请先同步模型。', bank_unavailable: '候选库不可用。', unsupported_expected_model: '候选库中没有请求模型的同名指纹。', busy: '正在检测，请稍后查看。', already_running: '正在检测，请稍后查看。', concurrency_full: '检测并发已满，请稍后重试。', storage_unavailable: '检测记录存储不可用，未开始采样。', invalidated: '配置或身份已变化，本次结果已失效。', storage_error: '检测结果保存未确认，已取得的分析保留显示。',
           policy_error: '检测结果已保存，但策略更新失败；请刷新查看当前限制状态。',
           policy_unconfirmed: '检测结果已保存，策略更新尚未确认；请刷新查看当前限制状态。',
           cooldown_apply_failed: '检测结果已保存，但模型冷却应用失败；请刷新并检查当前限制状态。',
@@ -1270,7 +1324,7 @@ export default {
       revertProxyFailed: '切回原代理失败',
       shadowFilter: {
         allAccounts: '全部账号', regular: '普通账号', allShadows: '所有影子账号',
-        spark: 'Spark 影子账号', excel: 'Excel 影子账号'
+        spark: 'Spark 影子账号', excel: 'Excel 影子账号', siwc: 'SIWC 影子账号'
       },
       bulkShadow: {
         confirm: '为已选的 {count} 个账号创建 {kind} 影子账号？不符合条件或已存在的账号会跳过。',

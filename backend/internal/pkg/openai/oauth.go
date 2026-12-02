@@ -60,12 +60,28 @@ const (
 
 // OAuthSession stores OAuth flow state for OpenAI
 type OAuthSession struct {
-	State        string    `json:"state"`
-	CodeVerifier string    `json:"code_verifier"`
-	ClientID     string    `json:"client_id,omitempty"`
-	ProxyURL     string    `json:"proxy_url,omitempty"`
-	RedirectURI  string    `json:"redirect_uri"`
-	CreatedAt    time.Time `json:"created_at"`
+	State               string          `json:"state"`
+	CodeVerifier        string          `json:"code_verifier"`
+	ClientID            string          `json:"client_id,omitempty"`
+	ProxyURL            string          `json:"proxy_url,omitempty"`
+	RedirectURI         string          `json:"redirect_uri"`
+	AccountType         string          `json:"account_type,omitempty"`
+	Mode                string          `json:"mode,omitempty"`
+	Platform            string          `json:"platform,omitempty"`
+	CreatedAt           time.Time       `json:"created_at"`
+	OAuthFlow           string          `json:"oauth_flow,omitempty"`
+	Nonce               string          `json:"-"`
+	AccountID           int64           `json:"account_id,omitempty"`
+	AdminID             int64           `json:"-"`
+	HostID              string          `json:"-"`
+	AgentName           string          `json:"-"`
+	CandidateClientIDs  []string        `json:"-"`
+	CredentialsSnapshot map[string]any  `json:"-"`
+	AccountProxyID      *int64          `json:"-"`
+	SIWCCreateShadow    json.RawMessage `json:"-"`
+	SIWCParentID        int64           `json:"-"`
+	SIWCParentIdentity  string          `json:"-"`
+	SIWCParentEmail     string          `json:"-"`
 }
 
 // SessionStore manages OAuth sessions in memory
@@ -91,7 +107,20 @@ func NewSessionStore() *SessionStore {
 func (s *SessionStore) Set(sessionID string, session *OAuthSession) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.sessions[sessionID] = session
+	if session.OAuthFlow == SIWCFlow {
+		if session.AccountID > 0 && len(session.SIWCCreateShadow) == 0 {
+			for id, previous := range s.sessions {
+				if previous.OAuthFlow == SIWCFlow && previous.AccountID == session.AccountID && len(previous.SIWCCreateShadow) == 0 {
+					delete(s.sessions, id)
+				}
+			}
+		}
+		s.sessions[sessionID] = cloneSIWCSession(session)
+		return
+	}
+	copy := *session
+	copy.CandidateClientIDs = append([]string(nil), session.CandidateClientIDs...)
+	s.sessions[sessionID] = &copy
 }
 
 // Get retrieves a session
@@ -103,8 +132,11 @@ func (s *SessionStore) Get(sessionID string) (*OAuthSession, bool) {
 		return nil, false
 	}
 	// Check if expired
-	if time.Since(session.CreatedAt) > SessionTTL {
+	if sessionExpired(session) {
 		return nil, false
+	}
+	if session.OAuthFlow == SIWCFlow {
+		return cloneSIWCSession(session), true
 	}
 	return session, true
 }
@@ -134,7 +166,7 @@ func (s *SessionStore) cleanup() {
 		case <-ticker.C:
 			s.mu.Lock()
 			for id, session := range s.sessions {
-				if time.Since(session.CreatedAt) > SessionTTL {
+				if sessionExpired(session) {
 					delete(s.sessions, id)
 				}
 			}

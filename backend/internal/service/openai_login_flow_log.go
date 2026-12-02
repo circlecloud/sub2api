@@ -10,6 +10,32 @@ import (
 const openAILoginFlowLogDefaultLevel = "info"
 
 type openAILoginFlowLoggerContextKey struct{}
+type openAILoginSIWCObserverContextKey struct{}
+
+// OpenAILoginSIWCObserver observes SIWC identity and phase for the initiating request.
+// It receives no flow event payloads or credential data.
+type OpenAILoginSIWCObserver struct {
+	KnownSIWC func(parentID int64)
+	Phase     func(phase string)
+}
+
+func WithOpenAILoginSIWCObserver(ctx context.Context, observer OpenAILoginSIWCObserver) context.Context {
+	return context.WithValue(ctx, openAILoginSIWCObserverContextKey{}, observer)
+}
+
+func observeOpenAILoginSIWCTarget(ctx context.Context, parentID int64) {
+	observer, _ := ctx.Value(openAILoginSIWCObserverContextKey{}).(OpenAILoginSIWCObserver)
+	if observer.KnownSIWC != nil {
+		observer.KnownSIWC(parentID)
+	}
+}
+
+func observeOpenAILoginSIWCPhase(ctx context.Context, phase string) {
+	observer, _ := ctx.Value(openAILoginSIWCObserverContextKey{}).(OpenAILoginSIWCObserver)
+	if observer.Phase != nil {
+		observer.Phase(phase)
+	}
+}
 
 // OpenAILoginFlowLogEvent is a structured, stream-friendly event emitted by
 // OpenAI Login account creation and Login-to-OAuth conversion flows.
@@ -62,6 +88,9 @@ func WithOpenAILoginFlowLogger(ctx context.Context, logger OpenAILoginFlowLogger
 func EmitOpenAILoginFlowEvent(ctx context.Context, event OpenAILoginFlowLogEvent) {
 	if ctx == nil {
 		return
+	}
+	if event.Type == "phase" {
+		observeOpenAILoginSIWCPhase(ctx, event.Phase)
 	}
 	logger, _ := ctx.Value(openAILoginFlowLoggerContextKey{}).(OpenAILoginFlowLogger)
 	if logger == nil {

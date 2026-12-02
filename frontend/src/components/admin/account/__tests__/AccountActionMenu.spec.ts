@@ -33,6 +33,7 @@ const mountMenu = (account: Record<string, unknown>) => mount(AccountActionMenu,
       name: 'Account',
       platform: 'openai',
       type: 'web',
+      ...((account.credentials as Record<string, unknown> | undefined)?.oauth_flow === 'siwc' ? { openai_siwc_eligibility: { version: 1, eligible: (account.credentials as Record<string, unknown>).siwc_authorization_status === 'authorized' } } : {}),
       ...account
     } as any
   },
@@ -44,7 +45,83 @@ const mountMenu = (account: Record<string, unknown>) => mount(AccountActionMenu,
   attachTo: document.body
 })
 
+const siwcShadow = { type: 'oauth', parent_account_id: 12, upstream_protocol: 'siwc', quota_dimension: 'global' }
+
 describe('admin/account/AccountActionMenu', () => {
+  it.each(['oauth', 'web'])('offers SIWC creation for an eligible %s parent without a shadow', async type => {
+    const wrapper = mountMenu({ type })
+    const action = wrapper.get('[data-testid="siwc-shadow-action"]')
+    expect(action.text()).toBe('admin.accounts.siwc.createShadow')
+    await action.trigger('click')
+    expect(wrapper.emitted('create-siwc-shadow')).toEqual([[wrapper.props('account')]])
+  })
+
+  it.each([{ siwc_shadow_id: 53 }, { siwc_authorization_manageable: false }])('hides SIWC creation for parent projection %j', projection => {
+    const wrapper = mountMenu({ type: 'oauth', ...projection })
+    expect(wrapper.find('[data-testid="siwc-shadow-action"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('admin.accounts.reAuthorize')
+  })
+
+  it('exposes authorization and parent usage actions on the SIWC shadow', async () => {
+    const wrapper = mountMenu({ ...siwcShadow, credentials: { oauth_flow: 'siwc' } })
+    for (const key of ['admin.accounts.testConnection', 'admin.scheduledTests.schedule']) {
+      const button = wrapper.findAll('button').find(button => button.text().includes(key))!
+      expect(button.attributes()).toHaveProperty('disabled')
+    }
+    for (const key of ['admin.accounts.setPrivacy', 'admin.accounts.createSparkShadow', 'admin.accounts.createExcelShadow', 'admin.accounts.duplicateAccount']) expect(wrapper.text()).not.toContain(key)
+    expect(wrapper.find('[data-testid="siwc-shadow-action"]').exists()).toBe(false)
+    const reauthorize = wrapper.findAll('button').find(button => button.text() === 'admin.accounts.reAuthorize')!
+    await reauthorize.trigger('click')
+    expect(wrapper.emitted('reauth')).toEqual([[wrapper.props('account')]])
+    expect(wrapper.text()).toContain('admin.accounts.siwc.revoke')
+    expect(wrapper.text()).toContain('admin.accounts.refreshToken')
+    expect(wrapper.text()).toContain('admin.accounts.refreshUsageWindow')
+  })
+
+  it.each([{ type: 'oauth' }, { ...siwcShadow, parent_account_id: undefined }])('blocks authorization actions without a verified parent relationship: %j', shape => {
+    const wrapper = mountMenu({ ...shape, credentials: { oauth_flow: 'siwc' } })
+    for (const key of ['admin.accounts.reAuthorize', 'admin.accounts.refreshToken', 'admin.accounts.siwc.revoke']) {
+      expect(wrapper.text()).not.toContain(key)
+    }
+    expect(wrapper.find('[data-testid="siwc-shadow-action"]').exists()).toBe(false)
+  })
+
+  it('honors separate SIWC authorization and quota refresh permissions', () => {
+    const restricted = mountMenu({ ...siwcShadow, siwc_authorization_manageable: false, siwc_usage_refreshable: true })
+    expect(restricted.text()).not.toContain('admin.accounts.reAuthorize')
+    expect(restricted.text()).not.toContain('admin.accounts.siwc.revoke')
+    expect(restricted.text()).not.toContain('admin.accounts.refreshToken')
+    expect(restricted.text()).toContain('admin.accounts.refreshUsageWindow')
+
+    const cachedOnly = mountMenu({ ...siwcShadow, siwc_usage_readable: true, siwc_usage_refreshable: false })
+    expect(cachedOnly.text()).toContain('admin.accounts.reAuthorize')
+    expect(cachedOnly.text()).not.toContain('admin.accounts.refreshUsageWindow')
+  })
+
+  it.each(['authorized', 'pending', 'scope_insufficient', 'revoked', 'unknown'])('gates SIWC test and scheduled test by %s authorization', async status => {
+    const wrapper = mountMenu({ ...siwcShadow, schedulable: false, credentials: { oauth_flow: 'siwc', siwc_authorization_status: status } })
+    for (const [label, event] of [['admin.accounts.testConnection', 'test'], ['admin.scheduledTests.schedule', 'schedule']]) {
+      const button = wrapper.findAll('button').find(item => item.text().includes(label!))!
+      expect(button.attributes('disabled') !== undefined).toBe(status !== 'authorized')
+      if (status === 'authorized') {
+        await button.trigger('click')
+        expect(wrapper.emitted(event!)).toHaveLength(1)
+        expect((wrapper.emitted(event!)![0]![0] as any).schedulable).toBe(false)
+      } else {
+        expect(button.attributes('title')).toBe(`admin.accounts.siwc.status.${status}`)
+      }
+    }
+    expect(wrapper.text()).not.toContain('admin.accounts.setPrivacy')
+    expect(wrapper.text()).toContain('admin.accounts.refreshUsageWindow')
+  })
+
+  it.each([undefined, { version: 2, eligible: true }, { version: 1, eligible: false, reason: 'OPENAI_SIWC_REGISTRATION_INVALID' }])('keeps authorized SIWC inference closed for projection %j', eligibility => {
+    const wrapper = mountMenu({ ...siwcShadow, credentials: { oauth_flow: 'siwc', siwc_authorization_status: 'authorized' }, openai_siwc_eligibility: eligibility })
+    for (const label of ['admin.accounts.testConnection', 'admin.scheduledTests.schedule']) {
+      expect(wrapper.findAll('button').find(button => button.text().includes(label))!.attributes()).toHaveProperty('disabled')
+    }
+  })
+
   const modelLimit = { rate_limited_at: '2026-01-01T00:00:00Z', rate_limit_reset_at: '2099-01-01T00:00:00Z' }
 
   it.each([null, '2000-01-01T00:00:00Z'])('Excel 自身冷却为空或到期时不提供恢复项：%s', (rate_limit_reset_at) => {

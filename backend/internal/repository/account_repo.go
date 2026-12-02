@@ -135,6 +135,12 @@ func newAccountRepositoryWithSQL(client *dbent.Client, sqlq sqlExecutor, schedul
 }
 
 func (r *accountRepository) Create(ctx context.Context, account *service.Account) error {
+	if err := validateOrdinaryAccountCreation(ctx, account); err != nil {
+		return err
+	}
+	if needsOpenAIRegistrationGuard(account.Platform, account.Credentials) && ctx.Value(openAIRegistrationTransactionKey{}) != true && dbent.TxFromContext(ctx) == nil {
+		return r.withOpenAIRegistrationTransaction(ctx, func(txCtx context.Context, scoped *accountRepository) error { return scoped.Create(txCtx, account) })
+	}
 	if scoped := r.accountTransactionScope(ctx); scoped != r {
 		return scoped.Create(ctx, account)
 	}
@@ -147,11 +153,51 @@ func (r *accountRepository) Create(ctx context.Context, account *service.Account
 	return nil
 }
 
-func createAccountRecord(ctx context.Context, client *dbent.Client, account *service.Account) error {
+func validateOrdinaryAccountCreation(ctx context.Context, account *service.Account) error {
 	if account == nil {
 		return service.ErrAccountNilInput
 	}
+	if hasSIWCFlow(account.Credentials) || account.UpstreamProtocolOrDefault() == service.UpstreamProtocolSIWC {
+		return service.ErrOpenAISiwcCreationAuthorizationRequired
+	}
+	if err := service.ValidateOpenAISiwcAccountCreation(ctx, account); err != nil {
+		return err
+	}
+	return validateAccountRouteShape(account)
+}
 
+func validateAccountRouteShape(account *service.Account) error {
+	dimension := account.QuotaDimensionOrDefault()
+	switch account.UpstreamProtocolOrDefault() {
+	case service.UpstreamProtocolDefault:
+		if account.IsShadow() && dimension == service.QuotaDimensionSpark || !account.IsShadow() && dimension == service.QuotaDimensionGlobal {
+			return nil
+		}
+	case service.UpstreamProtocolExcel:
+		if account.IsShadow() && dimension == service.QuotaDimensionGlobal {
+			return nil
+		}
+	case service.UpstreamProtocolSIWC:
+		if account.IsSIWCShadow() {
+			return nil
+		}
+	}
+	return infraerrors.BadRequest("ACCOUNT_ROUTE_INVALID", "account protocol, quota dimension and parent account are inconsistent")
+}
+
+func createAccountRecord(ctx context.Context, client *dbent.Client, account *service.Account) error {
+	if err := validateOrdinaryAccountCreation(ctx, account); err != nil {
+		return err
+	}
+	if account.Platform == service.PlatformOpenAI {
+		if err := lockOpenAIRegistrationWrite(ctx, client, account.ID, account.Credentials); err != nil {
+			return err
+		}
+	}
+	return insertAccountRecord(ctx, client, account)
+}
+
+func insertAccountRecord(ctx context.Context, client *dbent.Client, account *service.Account) error {
 	builder := client.Account.Create().
 		SetName(account.Name).
 		SetNillableNotes(account.Notes).
@@ -220,22 +266,18 @@ func createAccountRecord(ctx context.Context, client *dbent.Client, account *ser
 
 // CreateWithAccountGroups atomically persists an account, its exact per-group priorities,
 // and the scheduler outbox event used to publish the new routing snapshot.
-func (r *accountRepository) CreateWithAccountGroups(ctx context.Context, account *service.Account, groups []service.AccountGroup) error {
-	if account == nil {
-		return service.ErrAccountNilInput
+func (r *accountRepository) CreateWithAccountGroups(ctx context.Context, account *service.Account, groups []service.AccountGroup) (err error) {
+	if err := validateOrdinaryAccountCreation(ctx, account); err != nil {
+		return err
 	}
-	tx, err := r.client.Tx(ctx)
+	txClient := clientFromContext(ctx, r.client)
+	tx, err := txClient.Tx(ctx)
 	if err != nil && !errors.Is(err, dbent.ErrTxStarted) {
 		return err
 	}
-
-	var txClient *dbent.Client
-	if err == nil {
+	if tx != nil {
 		defer func() { _ = tx.Rollback() }()
 		txClient = tx.Client()
-	} else {
-		// Reuse a caller-owned transaction when this repository is already transactional.
-		txClient = r.client
 	}
 	groupIDs := make([]int64, 0, len(groups))
 	for i := range groups {
@@ -245,9 +287,16 @@ func (r *accountRepository) CreateWithAccountGroups(ctx context.Context, account
 		return err
 	}
 
+	id, createdAt, updatedAt := account.ID, account.CreatedAt, account.UpdatedAt
+	defer func() {
+		if err != nil {
+			account.ID, account.CreatedAt, account.UpdatedAt = id, createdAt, updatedAt
+		}
+	}()
 	if err := createAccountRecord(ctx, txClient, account); err != nil {
 		return err
 	}
+	groups = append([]service.AccountGroup(nil), groups...)
 	if len(groups) > 0 {
 		builders := make([]*dbent.AccountGroupCreate, 0, len(groups))
 		for i := range groups {
@@ -262,8 +311,6 @@ func (r *accountRepository) CreateWithAccountGroups(ctx context.Context, account
 			return err
 		}
 	}
-	account.GroupIDs = groupIDs
-	account.AccountGroups = append([]service.AccountGroup(nil), groups...)
 	if err := enqueueSchedulerOutbox(ctx, txClient, service.SchedulerOutboxEventAccountChanged, &account.ID, nil, buildSchedulerGroupPayload(groupIDs)); err != nil {
 		return err
 	}
@@ -276,6 +323,8 @@ func (r *accountRepository) CreateWithAccountGroups(ctx context.Context, account
 			r.syncSchedulerAccountSnapshotDetached(ctx, account.ID)
 		}
 	}
+	account.GroupIDs = groupIDs
+	account.AccountGroups = groups
 	return nil
 }
 
@@ -583,6 +632,12 @@ func (r *accountRepository) updateAccount(
 	if account == nil {
 		return nil
 	}
+	if err := validateAccountRouteShape(account); err != nil {
+		return err
+	}
+	if hasSIWCFlow(account.Credentials) && !account.IsSIWCShadow() && (!account.IsOpenAISiwc() || account.IsShadow()) {
+		return service.ErrOpenAISiwcCreationAuthorizationRequired
+	}
 
 	baseCtx := ctx
 	contextTx := dbent.TxFromContext(ctx)
@@ -603,6 +658,26 @@ func (r *accountRepository) updateAccount(
 		}
 	}
 
+	if account.Platform == service.PlatformOpenAI {
+		if err := lockOpenAIRegistrationWrite(ctx, client, account.ID, account.Credentials); err != nil {
+			return err
+		}
+	}
+	if account.IsOpenAISiwc() {
+		current, err := client.Account.Query().Where(dbaccount.IDEQ(account.ID)).ForUpdate().Only(ctx)
+		if err != nil {
+			return translatePersistenceError(err, service.ErrAccountNotFound, nil)
+		}
+		latest := accountEntityToService(current)
+		if !latest.IsOpenAISiwc() || latest.UpstreamProtocolOrDefault() != account.UpstreamProtocolOrDefault() ||
+			latest.IsShadow() != account.IsShadow() ||
+			(account.IsSIWCShadow() && (!latest.IsSIWCShadow() || *latest.ParentAccountID != *account.ParentAccountID)) {
+			return infraerrors.Conflict("OPENAI_SIWC_ACCOUNT_CHANGED", "SIWC account changed during editing")
+		}
+		account.Credentials = mergeOpenAISiwcConfiguration(latest.Credentials, account.Credentials)
+		account.Schedulable = latest.Schedulable
+	}
+	var authorized *service.Account
 	if len(loginGuard) > 0 {
 		current, err := client.Account.Query().Where(dbaccount.IDEQ(account.ID)).ForUpdate().Only(ctx)
 		if err != nil {
@@ -638,18 +713,26 @@ func (r *accountRepository) updateAccount(
 			}
 		}
 		account.Credentials = merged
+		if guard.authorizationBefore != nil {
+			authorized, err = r.updateLockedOpenAIOAuthAuthorization(ctx, client, current, guard.authorizationBefore, account, guard.authorizationExtra)
+			if err != nil {
+				return err
+			}
+		}
 	}
 
-	updated, err := r.updateLockedAccount(
-		ctx,
-		client,
-		account,
-		settings,
-	)
-	if err != nil {
-		return translatePersistenceError(err, service.ErrAccountNotFound, nil)
+	var updated *dbent.Account
+	groupIDs := account.GroupIDs
+	if authorized != nil {
+		groupIDs = authorized.GroupIDs
+	} else {
+		var err error
+		updated, err = r.updateLockedAccount(ctx, client, account, settings)
+		if err != nil {
+			return translatePersistenceError(err, service.ErrAccountNotFound, nil)
+		}
 	}
-	if err := enqueueSchedulerOutbox(ctx, client, service.SchedulerOutboxEventAccountChanged, &account.ID, nil, buildSchedulerGroupPayload(account.GroupIDs)); err != nil {
+	if err := enqueueSchedulerOutbox(ctx, client, service.SchedulerOutboxEventAccountChanged, &account.ID, nil, buildSchedulerGroupPayload(groupIDs)); err != nil {
 		return err
 	}
 	if tx != nil {
@@ -658,7 +741,11 @@ func (r *accountRepository) updateAccount(
 		}
 	}
 
-	account.UpdatedAt = updated.UpdatedAt
+	if authorized != nil {
+		*account = *authorized
+	} else {
+		account.UpdatedAt = updated.UpdatedAt
+	}
 	// 普通账号编辑（如 model_mapping / credentials）也需要立即刷新单账号快照，
 	// 否则网关在 outbox worker 延迟或异常时仍可能读到旧配置。
 	if contextTx == nil {
@@ -762,7 +849,15 @@ func (r *accountRepository) updateLockedAccount(
 	}
 	builder.SetQuotaDimension(dbaccount.QuotaDimension(account.QuotaDimensionOrDefault()))
 	builder.SetUpstreamProtocol(dbaccount.UpstreamProtocol(account.UpstreamProtocolOrDefault()))
-	builder.SetNillableParentAccountID(account.ParentAccountID)
+	if account.ParentAccountID == nil {
+		builder.Where(dbaccount.ParentAccountIDIsNil())
+	} else {
+		builder.SetParentAccountID(*account.ParentAccountID)
+		builder.Where(dbaccount.ParentAccountIDEQ(*account.ParentAccountID))
+	}
+	if !account.IsSIWCShadow() {
+		builder.Where(func(s *entsql.Selector) { s.Where(entsql.ExprP("upstream_protocol <> 'siwc'")) })
+	}
 
 	// lockAndMergeAccountProbeExtra already holds the parent row lock. Evaluate
 	// children in the UPDATE statement's fresh snapshot, not the admin preflight.
@@ -792,6 +887,16 @@ func lockAndMergeAccountProbeExtra(
 	var proxyID any
 	if account.ProxyID != nil {
 		proxyID = *account.ProxyID
+	}
+	args := []any{account.ID, account.Platform, account.Type, string(credentials), proxyID}
+	credentialsCAS := ""
+	if settings.ExpectedOpenAICredentials != nil {
+		expected, err := json.Marshal(settings.ExpectedOpenAICredentials)
+		if err != nil {
+			return nil, err
+		}
+		credentialsCAS = `, COALESCE(credentials, '{}'::jsonb) = $6::jsonb`
+		args = append(args, string(expected))
 	}
 	rows, err := client.QueryContext(ctx, `
 		SELECT
@@ -841,11 +946,11 @@ func lockAndMergeAccountProbeExtra(
 			extra -> 'grok_observed_models',
 			extra -> 'upstream_model_metadata',
 			extra -> 'upstream_billing_group_sync_enabled',
-			extra
+			extra`+credentialsCAS+`
 		FROM accounts
 		WHERE id = $1 AND deleted_at IS NULL
 		FOR NO KEY UPDATE
-	`, account.ID, account.Platform, account.Type, string(credentials), proxyID)
+	`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -875,7 +980,7 @@ func lockAndMergeAccountProbeExtra(
 		currentUpstreamModelMetadata   []byte
 		currentPolicyExtra             []byte
 	)
-	if err := rows.Scan(
+	scan := []any{
 		&identityUnchanged,
 		&ollamaGroupIdentityUnchanged,
 		&ollamaProxyIdentityUnchanged,
@@ -892,8 +997,16 @@ func lockAndMergeAccountProbeExtra(
 		&currentUpstreamModelMetadata,
 		&currentGroupSyncEnabled,
 		&currentPolicyExtra,
-	); err != nil {
+	}
+	credentialsUnchanged := true
+	if credentialsCAS != "" {
+		scan = append(scan, &credentialsUnchanged)
+	}
+	if err := rows.Scan(scan...); err != nil {
 		return nil, err
+	}
+	if !credentialsUnchanged {
+		return nil, infraerrors.Conflict("OPENAI_LOGIN_CREDENTIALS_CHANGED", "account credentials changed during editing")
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -908,6 +1021,13 @@ func lockAndMergeAccountProbeExtra(
 		}
 	}
 	extra = preserveIntelligenceCooldownExtra(currentExtra, extra)
+	// Preserve any legacy SIWC catalog fields from the locked row when editing account settings.
+	for _, key := range []string{service.OpenAISiwcModelCatalogExtraKey, service.OpenAISiwcModelCatalogRevisionExtraKey} {
+		delete(extra, key)
+		if value, ok := currentExtra[key]; ok {
+			extra[key] = value
+		}
+	}
 	for _, key := range []string{
 		service.UpstreamBillingProbeEnabledExtraKey,
 		service.UpstreamBillingRateSyncEnabledExtraKey,
@@ -1035,14 +1155,31 @@ func decodeAccountExtraJSON(raw []byte) (any, bool, error) {
 	return value, true, nil
 }
 
-// openAILoginFieldsSQL reads legacy nested fields only when their canonical
-// top-level counterparts are absent. UpdateLoginCredentials migrates them out of
-// session so an identity change cannot revive credentials from the old session.
+const openAILoginEmailSQL = `lower(btrim(COALESCE(CASE WHEN credentials ? 'email'
+	THEN credentials ->> 'email' ELSE credentials #>> '{session,email}' END, '')))`
+
+const openAILoginSessionIdentityMatchesSQL = `(NOT (COALESCE(credentials, '{}'::jsonb) ? 'email')
+	OR NULLIF(btrim(credentials #>> '{session,email}'), '') IS NULL
+	OR ` + openAILoginEmailSQL + ` = lower(btrim(credentials #>> '{session,email}')))`
+
+// Canonical fields take precedence over session copies, including explicit clears.
 const openAILoginFieldsSQL = `jsonb_strip_nulls(jsonb_build_object(
 	'email', COALESCE(credentials -> 'email', credentials #> '{session,email}'),
-	'password', COALESCE(credentials -> 'password', credentials #> '{session,password}'),
-	'totp_secret', COALESCE(credentials -> 'totp_secret', credentials #> '{session,totp_secret}')
+	'password', COALESCE(credentials -> 'password', CASE WHEN ` + openAILoginSessionIdentityMatchesSQL + ` THEN credentials #> '{session,password}' END),
+	'totp_secret', COALESCE(credentials -> 'totp_secret', CASE WHEN ` + openAILoginSessionIdentityMatchesSQL + ` THEN credentials #> '{session,totp_secret}' END)
 ))`
+
+func patchOpenAILoginFieldsSQL(merged, patch string) string {
+	return stripOpenAILoginFieldsSQL(merged) + ` || CASE
+		WHEN (` + patch + ` ? 'email' AND ` + openAILoginEmailSQL + ` <> lower(btrim(COALESCE(` + patch + ` ->> 'email', ''))))
+			OR (NULLIF(btrim(credentials ->> 'chatgpt_user_id'), '') IS NOT NULL
+				AND NULLIF(btrim(` + patch + ` ->> 'chatgpt_user_id'), '') IS NOT NULL
+				AND btrim(credentials ->> 'chatgpt_user_id') <> btrim(` + patch + ` ->> 'chatgpt_user_id'))
+		THEN ` + openAILoginFieldsSQL + ` - 'password' - 'totp_secret'
+		ELSE ` + openAILoginFieldsSQL + ` END
+		|| COALESCE((SELECT jsonb_object_agg(key, value) FROM jsonb_each(` + patch + `)
+			WHERE key IN ('email', 'password', 'totp_secret')), '{}'::jsonb)`
+}
 
 func stripOpenAILoginFieldsSQL(expression string) string {
 	return `((` + expression + `) - 'email' - 'password' - 'totp_secret'
@@ -1068,11 +1205,7 @@ func (r *accountRepository) UpdateLoginCredentials(ctx context.Context, id int64
 		return err
 	}
 	return r.executeLoginCredentialMutation(ctx, id, `
-		UPDATE accounts SET credentials = `+stripOpenAILoginFieldsSQL("COALESCE(credentials, '{}'::jsonb)")+`
-			|| CASE WHEN NOT ($1::jsonb ? 'email') OR lower(btrim(COALESCE(credentials ->> 'email', credentials #>> '{session,email}', '')))
-				= lower(btrim($1::jsonb ->> 'email'))
-				THEN `+openAILoginFieldsSQL+` ELSE '{}'::jsonb END
-			|| $1::jsonb,
+		UPDATE accounts SET credentials = `+patchOpenAILoginFieldsSQL("COALESCE(credentials, '{}'::jsonb)", "$1::jsonb")+`,
 			updated_at = NOW()
 		WHERE id = $2 AND deleted_at IS NULL
 	`, []any{string(payload), id}, service.ErrAccountNotFound)
@@ -1156,6 +1289,75 @@ type accountLoginUpdateGuard struct {
 	email                      *string
 	credentials                map[string]any
 	preserveAuthorizedIdentity bool
+	authorizationBefore        *service.Account
+	authorizationExtra         map[string]any
+}
+
+func (r *accountRepository) FinalizeOpenAIWebAuthorization(ctx context.Context, previous, authorized *service.Account, extra map[string]any) error {
+	if previous == nil || authorized == nil {
+		return service.ErrAccountNilInput
+	}
+	if !service.IsOpenAIWebAccount(previous) {
+		return infraerrors.Conflict("OPENAI_LOGIN_ACCOUNT_CHANGED", "account is not an OpenAI Web account")
+	}
+	return r.finalizeOpenAIOAuthAuthorization(ctx, previous, authorized, loginCredentialEmail(previous.Credentials), extra)
+}
+
+func (r *accountRepository) FinalizeOpenAIOAuthReauthorization(ctx context.Context, previous, authorized *service.Account, expectedEmail string, extra map[string]any) error {
+	if previous == nil || authorized == nil {
+		return service.ErrAccountNilInput
+	}
+	if previous.Type != service.AccountTypeOAuth {
+		return infraerrors.Conflict("OPENAI_LOGIN_ACCOUNT_CHANGED", "account is not an OpenAI OAuth account")
+	}
+	return r.finalizeOpenAIOAuthAuthorization(ctx, previous, authorized, expectedEmail, extra)
+}
+
+// The identity and token guards, recovery, and scheduler outbox share the row lock.
+func (r *accountRepository) finalizeOpenAIOAuthAuthorization(ctx context.Context, previous, authorized *service.Account, expectedEmail string, extra map[string]any) error {
+	return r.updateAccount(ctx, authorized, service.AccountBillingSettingsUpdate{}, accountLoginUpdateGuard{
+		email: &expectedEmail, credentials: normalizeJSONMap(previous.Credentials),
+		authorizationBefore: previous, authorizationExtra: extra,
+	})
+}
+
+func (r *accountRepository) updateLockedOpenAIOAuthAuthorization(ctx context.Context, client *dbent.Client, current *dbent.Account, previous, authorized *service.Account, extra map[string]any) (*service.Account, error) {
+	latest := accountEntityToService(current)
+	if current.ID != previous.ID || latest.Platform != service.PlatformOpenAI || latest.Type != previous.Type ||
+		latest.UpstreamProtocolOrDefault() != previous.UpstreamProtocolOrDefault() || latest.IsOpenAISiwc() || latest.IsShadow() {
+		return nil, infraerrors.Conflict("OPENAI_LOGIN_ACCOUNT_CHANGED", "account changed during OAuth authorization")
+	}
+	service.DiscardInvalidOpenAIWebRefreshToken(latest, authorized)
+	service.ApplyOpenAIOAuthAuthorizationRecovery(previous, latest)
+	builder := client.Account.UpdateOneID(current.ID).SetCredentials(normalizeJSONMap(authorized.Credentials))
+	if len(extra) != 0 {
+		if latest.Extra == nil {
+			latest.Extra = make(map[string]any, len(extra))
+		}
+		for key, value := range extra {
+			latest.Extra[key] = value
+		}
+		builder.SetExtra(latest.Extra)
+	}
+	if current.Status != latest.Status {
+		builder.SetStatus(latest.Status).SetErrorMessage(latest.ErrorMessage).SetSchedulable(latest.Schedulable)
+	}
+	if current.TempUnschedulableUntil != nil && latest.TempUnschedulableUntil == nil {
+		builder.ClearTempUnschedulableUntil().ClearTempUnschedulableReason()
+	}
+	if authorized.ProxyID != nil && (previous.ProxyID == nil || *authorized.ProxyID != *previous.ProxyID) &&
+		((current.ProxyID == nil && previous.ProxyID == nil) || (current.ProxyID != nil && previous.ProxyID != nil && *current.ProxyID == *previous.ProxyID)) {
+		builder.SetProxyID(*authorized.ProxyID)
+	}
+	saved, err := builder.Save(ctx)
+	if err != nil {
+		return nil, translatePersistenceError(err, service.ErrAccountNotFound, nil)
+	}
+	accounts, err := r.accountsToService(ctx, []*dbent.Account{saved})
+	if err != nil {
+		return nil, err
+	}
+	return &accounts[0], nil
 }
 
 // FinalizeAccountPreservingLogin binds upstream tokens to the identity that
@@ -1197,7 +1399,8 @@ func (r *accountRepository) CompareAndSwapAccountPreservingLogin(ctx context.Con
 }
 
 func loginCredentialEmail(credentials map[string]any) string {
-	if email, ok := credentials["email"].(string); ok {
+	if value, supplied := credentials["email"]; supplied {
+		email, _ := value.(string)
 		return strings.ToLower(strings.TrimSpace(email))
 	}
 	session, _ := credentials["session"].(map[string]any)
@@ -1223,6 +1426,11 @@ func mergeCurrentOpenAILoginFields(current, next map[string]any) map[string]any 
 		merged = make(map[string]any)
 	}
 	currentSession, _ := current["session"].(map[string]any)
+	if _, supplied := current["email"]; supplied {
+		if sessionEmail := loginCredentialEmail(currentSession); sessionEmail != "" && sessionEmail != loginCredentialEmail(current) {
+			currentSession = nil
+		}
+	}
 	if session, ok := merged["session"].(map[string]any); ok {
 		session = copyJSONMap(session)
 		for _, key := range []string{"email", "password", "totp_secret"} {
@@ -1244,6 +1452,10 @@ func mergeCurrentOpenAILoginFields(current, next map[string]any) map[string]any 
 // UpdateCredentials checks the authorized token identity independently of saved
 // login inputs. Legacy rows without a token identity use their observed email.
 func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, credentials map[string]any) error {
+	siwcTarget := ""
+	if hasSIWCFlow(credentials) {
+		siwcTarget = " AND (platform = 'openai' AND " + openAISiwcFlowSQL + ")"
+	}
 	payload, err := json.Marshal(normalizeJSONMap(credentials))
 	if err != nil {
 		return err
@@ -1266,15 +1478,19 @@ func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, cre
 			client = tx.Client()
 		}
 	}
+	if err := lockOpenAIRegistrationForAccounts(ctx, client, []int64{id}, credentials); err != nil {
+		return err
+	}
 	result, err := client.ExecContext(ctx, `
 		UPDATE accounts
 		SET
 			credentials = CASE
 				WHEN platform = 'openai' AND `+openAISiwcFlowSQL+`
 				THEN COALESCE(credentials, '{}'::jsonb) || `+openAISiwcConfigurationSQL("$1::jsonb")+`
-				ELSE CASE WHEN platform = 'openai'
-					AND NULLIF(btrim(COALESCE(credentials ->> 'email', credentials #>> '{session,email}', '')), '') IS NOT NULL
-				THEN `+stripOpenAILoginFieldsSQL("$1::jsonb")+` || `+openAILoginFieldsSQL+`
+			ELSE CASE WHEN platform = 'openai'
+				AND (credentials ?| ARRAY['email', 'password', 'totp_secret']
+					OR credentials -> 'session' ?| ARRAY['email', 'password', 'totp_secret'])
+			THEN `+stripOpenAILoginFieldsSQL("$1::jsonb")+` || `+openAILoginFieldsSQL+`
 				ELSE $1::jsonb
 			END || CASE
 				WHEN platform = 'openai' AND NULLIF(btrim(credentials ->> 'authorized_email'), '') IS NOT NULL
@@ -1346,16 +1562,16 @@ func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, cre
 			END,
 			updated_at = NOW()
 		WHERE id = $2 AND deleted_at IS NULL
+			AND (platform <> 'openai' OR `+openAISiwcFlowSQL+` OR CASE
 				WHEN NULLIF(btrim(credentials ->> 'authorized_email'), '') IS NOT NULL
 				THEN lower(btrim(credentials ->> 'authorized_email')) = lower(btrim(COALESCE(
 					NULLIF(btrim($1::jsonb ->> 'authorized_email'), ''),
 					$1::jsonb ->> 'email', $1::jsonb #>> '{session,email}', '')))
-				ELSE NULLIF(btrim(COALESCE(credentials ->> 'email', credentials #>> '{session,email}', '')), '') IS NULL
-					OR lower(btrim(COALESCE(credentials ->> 'email', credentials #>> '{session,email}', '')))
+				ELSE `+openAILoginEmailSQL+` = ''
+					OR `+openAILoginEmailSQL+`
 						= lower(btrim(COALESCE(NULLIF(btrim($1::jsonb ->> 'authorized_email'), ''),
 							$1::jsonb ->> 'email', $1::jsonb #>> '{session,email}', '')))
-				END)
-	`, string(payload), id)
+				END)`+siwcTarget, string(payload), id)
 	if err != nil {
 		return err
 	}
@@ -1770,6 +1986,7 @@ func (r *accountRepository) ListOAuthRefreshCandidatePage(ctx context.Context, o
 		WHERE deleted_at IS NULL
 			AND platform = ANY($1)
 			AND id > $2
+			AND (parent_account_id IS NULL OR (` + openAISiwcShadowSQL + `))
 	`)
 	if options.ActiveOnly {
 		query.WriteString(" AND status = 'active'\n")
@@ -2106,7 +2323,7 @@ func (r *accountRepository) UpdateGrokOAuthCredentialsIfUnchanged(
 	expectedProxyID *int64,
 	credentials map[string]any,
 ) (bool, error) {
-	return r.updateOAuthCredentialsIfUnchanged(ctx, id, service.PlatformGrok, expectedCredentials, expectedProxyID, credentials)
+	return r.updateOAuthCredentialsIfUnchanged(ctx, id, service.PlatformGrok, service.AccountTypeOAuth, expectedCredentials, expectedProxyID, credentials)
 }
 
 // UpdateOpenAIOAuthCredentialsIfUnchanged preserves a completed token rotation
@@ -2114,17 +2331,49 @@ func (r *accountRepository) UpdateGrokOAuthCredentialsIfUnchanged(
 func (r *accountRepository) UpdateOpenAIOAuthCredentialsIfUnchanged(
 	ctx context.Context,
 	id int64,
+	expectedType string,
 	expectedCredentials map[string]any,
 	expectedProxyID *int64,
 	credentials map[string]any,
 ) (bool, error) {
-	return r.updateOAuthCredentialsIfUnchanged(ctx, id, service.PlatformOpenAI, expectedCredentials, expectedProxyID, credentials)
+	if expectedType != service.AccountTypeOAuth && expectedType != service.AccountTypeWeb {
+		return false, nil
+	}
+	expectedFlow, flowErr := service.NormalizeOpenAIOAuthFlow(stringValueForSIWC(expectedCredentials["oauth_flow"]))
+	if flowErr != nil {
+		return false, flowErr
+	}
+	newFlow, flowErr := service.NormalizeOpenAIOAuthFlow(stringValueForSIWC(credentials["oauth_flow"]))
+	if flowErr != nil {
+		return false, flowErr
+	}
+	if expectedFlow == "siwc" || newFlow == "siwc" {
+		return false, errors.New("SIWC credential changes require the controlled SIWC repository")
+	}
+	if needsOpenAIRegistrationGuard(service.PlatformOpenAI, credentials) {
+		if ctx.Value(openAIRegistrationTransactionKey{}) != true {
+			var applied bool
+			err := r.withOpenAIRegistrationTransaction(ctx, func(txCtx context.Context, scoped *accountRepository) error {
+				var err error
+				applied, err = scoped.UpdateOpenAIOAuthCredentialsIfUnchanged(txCtx, id, expectedType, expectedCredentials, expectedProxyID, credentials)
+				return err
+			})
+			if err == nil && applied {
+				r.syncSchedulerAccountSnapshotDetached(ctx, id)
+			}
+			return applied, err
+		}
+		if err := lockOpenAIRegistrationWrite(ctx, r.client, id, credentials); err != nil {
+			return false, err
+		}
+	}
+	return r.updateOAuthCredentialsIfUnchanged(ctx, id, service.PlatformOpenAI, expectedType, expectedCredentials, expectedProxyID, credentials)
 }
 
 func (r *accountRepository) updateOAuthCredentialsIfUnchanged(
 	ctx context.Context,
 	id int64,
-	platform string,
+	platform, accountType string,
 	expectedCredentials map[string]any,
 	expectedProxyID *int64,
 	credentials map[string]any,
@@ -2160,7 +2409,7 @@ func (r *accountRepository) updateOAuthCredentialsIfUnchanged(
 		string(credentialsJSON),
 		id,
 		platform,
-		service.AccountTypeOAuth,
+		accountType,
 		string(expectedJSON),
 		expectedProxyID,
 		service.SchedulerOutboxEventAccountChanged,
@@ -2183,13 +2432,15 @@ func (r *accountRepository) updateOAuthCredentialsIfUnchanged(
 // counterpart to reconciliation's stricter missing-refresh-token mutation. It
 // matches the complete credential document used by the failed upstream attempt
 // but deliberately does not require the refresh token to be absent.
-func (r *accountRepository) SetGrokOAuthRefreshErrorIfCredentialsUnchanged(
-	ctx context.Context,
-	id int64,
-	expectedCredentials map[string]any,
-	expectedProxyID *int64,
-	errorMsg string,
-) (bool, error) {
+func (r *accountRepository) SetGrokOAuthRefreshErrorIfCredentialsUnchanged(ctx context.Context, id int64, expectedCredentials map[string]any, expectedProxyID *int64, errorMsg string) (bool, error) {
+	return r.setOAuthRefreshErrorIfCredentialsUnchanged(ctx, id, service.PlatformGrok, service.AccountTypeOAuth, expectedCredentials, expectedProxyID, errorMsg)
+}
+
+func (r *accountRepository) SetOpenAIWebRefreshErrorIfCredentialsUnchanged(ctx context.Context, id int64, expectedCredentials map[string]any, expectedProxyID *int64, errorMsg string) (bool, error) {
+	return r.setOAuthRefreshErrorIfCredentialsUnchanged(ctx, id, service.PlatformOpenAI, service.AccountTypeWeb, expectedCredentials, expectedProxyID, errorMsg)
+}
+
+func (r *accountRepository) setOAuthRefreshErrorIfCredentialsUnchanged(ctx context.Context, id int64, platform, accountType string, expectedCredentials map[string]any, expectedProxyID *int64, errorMsg string) (bool, error) {
 	if r == nil || r.sql == nil {
 		return false, errors.New("account repository SQL executor is not configured")
 	}
@@ -2211,6 +2462,7 @@ func (r *accountRepository) SetGrokOAuthRefreshErrorIfCredentialsUnchanged(
 			AND a.status = $6
 			AND a.credentials = $7::jsonb
 			AND a.proxy_id IS NOT DISTINCT FROM $8
+			AND ($4 <> 'openai' OR a.parent_account_id IS NULL)
 		RETURNING a.id
 		)
 		INSERT INTO scheduler_outbox (event_type, account_id, group_id, payload)
@@ -2219,8 +2471,8 @@ func (r *accountRepository) SetGrokOAuthRefreshErrorIfCredentialsUnchanged(
 		service.StatusError,
 		errorMsg,
 		id,
-		service.PlatformGrok,
-		service.AccountTypeOAuth,
+		platform,
+		accountType,
 		service.StatusActive,
 		string(expectedJSON),
 		expectedProxyID,
@@ -2398,11 +2650,10 @@ func (r *accountRepository) ClearError(ctx context.Context, id int64) error {
 	if scoped := r.accountTransactionScope(ctx); scoped != r {
 		return scoped.ClearError(ctx, id)
 	}
-	_, err := r.client.Account.Update().
-		Where(dbaccount.IDEQ(id)).
-		SetStatus(service.StatusActive).
-		SetErrorMessage("").
-		Save(ctx)
+	client := clientFromContext(ctx, r.client)
+	_, err := client.ExecContext(ctx, `UPDATE accounts SET status = $1, error_message = '',
+		schedulable = CASE WHEN platform = 'openai' AND `+openAISiwcFlowSQL+` THEN schedulable ELSE TRUE END,
+		updated_at = NOW() WHERE id = $2 AND deleted_at IS NULL`, service.StatusActive, id)
 	if err != nil {
 		return err
 	}
@@ -3361,7 +3612,11 @@ func (r *accountRepository) SetSchedulable(ctx context.Context, id int64, schedu
 		return scoped.SetSchedulable(ctx, id, schedulable)
 	}
 	_, err := r.client.Account.Update().
-		Where(dbaccount.IDEQ(id)).
+		Where(dbaccount.IDEQ(id), func(s *entsql.Selector) {
+			if schedulable {
+				s.Where(entsql.ExprP("NOT (platform = 'openai' AND " + openAISiwcFlowSQL + ")"))
+			}
+		}).
 		SetSchedulable(schedulable).
 		Save(ctx)
 	if err != nil {
@@ -3760,7 +4015,7 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 		idx++
 	}
 	if updates.Schedulable != nil {
-		setClauses = append(setClauses, "schedulable = $"+itoa(idx))
+		setClauses = append(setClauses, "schedulable = CASE WHEN platform = 'openai' AND "+openAISiwcFlowSQL+" THEN FALSE ELSE $"+itoa(idx)+" END")
 		args = append(args, *updates.Schedulable)
 		idx++
 	}
@@ -3794,9 +4049,12 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 			return 0, err
 		}
 		credentialPlaceholder = "$" + itoa(idx)
-		credentialsExpression := "COALESCE(credentials, '{}'::jsonb) || " + credentialPlaceholder + "::jsonb"
-		if updates.ReplaceCredentials {
-			credentialsExpression = credentialPlaceholder + "::jsonb"
+		credentialsJSON := credentialPlaceholder + "::jsonb"
+		credentialsExpression := "COALESCE(credentials, '{}'::jsonb) || " + credentialsJSON
+		if updates.PatchOpenAILoginInputs {
+			credentialsExpression = patchOpenAILoginFieldsSQL(credentialsExpression, credentialsJSON)
+		} else if updates.ReplaceCredentials {
+			credentialsExpression = credentialsJSON
 		}
 		credentialsExpression = "CASE WHEN platform = 'openai' AND " + openAISiwcFlowSQL + " THEN COALESCE(credentials, '{}'::jsonb) || " + openAISiwcConfigurationSQL(credentialPlaceholder+"::jsonb") + " ELSE " + credentialsExpression + " END"
 		setClauses = append(setClauses, "credentials = "+credentialsExpression)
@@ -3946,6 +4204,12 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 	whereClause := " WHERE id = ANY($" + itoa(idx) + ") AND deleted_at IS NULL"
 	args = append(args, pq.Array(ids))
 	idx++
+	if hasSIWCFlow(updates.Credentials) {
+		whereClause += " AND (platform = 'openai' AND " + openAISiwcFlowSQL + ")"
+	}
+	if updates.PatchOpenAILoginInputs {
+		whereClause += " AND platform = 'openai' AND type IN ('oauth', 'web') AND parent_account_id IS NULL AND NOT (" + openAISiwcFlowSQL + ")"
+	}
 	if updates.ProbeEnabled != nil {
 		whereClause += " AND type = $" + itoa(idx)
 		args = append(args, service.AccountTypeAPIKey)
@@ -3971,6 +4235,13 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 		}
 	}
 
+	registrationClient := r.client
+	if currentTx := dbent.TxFromContext(ctx); currentTx != nil {
+		registrationClient = currentTx.Client()
+	}
+	if err := lockOpenAIRegistrationForAccounts(ctx, registrationClient, ids, updates.Credentials); err != nil {
+		return 0, err
+	}
 	result, err := exec.ExecContext(ctx, query, args...)
 	if err != nil {
 		return 0, err
@@ -3979,7 +4250,7 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 	if err != nil {
 		return 0, err
 	}
-	if updates.ProbeEnabled != nil {
+	if updates.ProbeEnabled != nil || updates.PatchOpenAILoginInputs {
 		expectedRows := int64(0)
 		seenIDs := make(map[int64]struct{}, len(ids))
 		for _, id := range ids {
@@ -3990,6 +4261,9 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 			expectedRows++
 		}
 		if rows != expectedRows {
+			if updates.PatchOpenAILoginInputs {
+				return 0, infraerrors.Conflict("OPENAI_LOGIN_IDENTITY_CHANGED", "an account changed before login credentials were saved")
+			}
 			return 0, service.ErrUpstreamBillingProbeAccountInvalid
 		}
 	}

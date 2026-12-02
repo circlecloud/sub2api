@@ -281,7 +281,14 @@ type OpenAIWSIngressHooks struct {
 	ReasoningEffortMappings []ReasoningEffortMapping
 	TurnStarted             func(turn int, startedAt time.Time)
 	BeforeTurn              func(turn int) error
-	BeforeRequest           func(turn int, payload []byte, originalModel string) error
+	// SIWCAccountSnapshot publishes the authoritative account before per-turn
+	// slots are acquired, so changed concurrency limits apply to the next turn.
+	SIWCAccountSnapshot func(account *Account)
+	BeforeRequest       func(turn int, payload []byte, originalModel string) error
+	// ClientGenerationReceived is a new client response.create boundary, not
+	// an upstream attempt/replay. The first frame is admitted by the handler;
+	// session.update and other control frames never invoke this hook.
+	ClientGenerationReceived func() error
 	// MapRequestModel resolves the current turn's client model to the model
 	// that must be written into the upstream response.create frame.
 	MapRequestModel func(turn int, originalModel string) (string, error)
@@ -298,6 +305,14 @@ func (s *OpenAIGatewayService) getOpenAIWSConnPool() *openAIWSConnPool {
 		}
 	})
 	return s.openaiWSPool
+}
+
+// SetOpenAIWSClientDialer configures the dedicated socket transport at startup.
+// Callers must set it before serving requests; concurrent reconfiguration is not supported.
+func (s *OpenAIGatewayService) SetOpenAIWSClientDialer(dialer OpenAIWSClientDialer) {
+	if s != nil {
+		s.openaiWSPassthroughDialer = dialer
+	}
 }
 
 func (s *OpenAIGatewayService) getOpenAIWSPassthroughDialer() openAIWSClientDialer {

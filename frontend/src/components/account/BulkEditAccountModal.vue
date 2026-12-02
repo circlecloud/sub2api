@@ -1884,6 +1884,7 @@ import type { BulkAccountFilters } from '@/api/admin/accounts'
 import type {
   Proxy as ProxyConfig,
   AdminGroup,
+  Account,
   AccountPlatform,
   AccountType,
   OpenAICompactMode,
@@ -1950,7 +1951,7 @@ interface Props {
     platform: string
     type: string
     parent_account_id?: number | null
-    upstream_protocol?: 'default' | 'excel'
+    upstream_protocol?: Account['upstream_protocol']
     quota_dimension?: string
     credentials?: Record<string, unknown>
     extra?: Record<string, unknown> | null

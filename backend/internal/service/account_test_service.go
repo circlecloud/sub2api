@@ -312,6 +312,17 @@ func (s *AccountTestService) SetOpenAIGatewayService(gateway *OpenAIGatewayServi
 // It only fills picker-only gaps (local display-name fallbacks, OAuth image choices)
 // on its own copy; the shared catalog and its cache stay untouched.
 func (s *AccountTestService) FetchOpenAIAccountModels(ctx context.Context, account *Account) ([]openai.Model, error) {
+	if s != nil && account.IsOpenAISiwc() {
+		ids, err := ResolveSIWCModelIDs(ctx, s.siwcModelRepo(), s.siwcModelSettings(), account)
+		if err != nil {
+			return nil, err
+		}
+		models := make([]openai.Model, 0, len(ids))
+		for _, id := range ids {
+			models = append(models, openai.Model{ID: id, Type: "model", DisplayName: id})
+		}
+		return models, nil
+	}
 	if account != nil && account.IsBasispointsExcelShadow() {
 		ids := s.excelLocalModelInventory(ctx, account)
 		models := make([]openai.Model, 0, len(ids))
@@ -1199,6 +1210,9 @@ func (s *AccountTestService) testBedrockAccountConnection(c *gin.Context, ctx co
 func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account *Account, modelID string, prompt string, mode string, opts ...AccountTestOptions) error {
 	options := firstAccountTestOptions(opts)
 	mode = normalizeAccountTestMode(mode)
+	if account.IsOpenAISiwc() {
+		return s.testOpenAISiwcAccountConnection(c, account, modelID, prompt, mode, options)
+	}
 	if mode == AccountTestModeCompact && (isOpenAIImageAnimatedOrVectorFormat(options.OutputFormat) || options.FrameCount != nil || options.FrameDurationMS != nil || options.SVG != nil) {
 		return s.sendErrorAndEnd(c, "GIF/SVG options require an image test using the native Images endpoint")
 	}
@@ -1266,7 +1280,7 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	}
 
 	credentialAccount := account
-	if account.IsCredentialShadow() {
+	if account.IsShadow() {
 		resolved, err := resolveCredentialAccount(ctx, s.accountRepo, account)
 		if err != nil {
 			return s.sendErrorAndEnd(c, err.Error())

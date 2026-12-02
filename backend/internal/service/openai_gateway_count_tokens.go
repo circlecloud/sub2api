@@ -9,8 +9,10 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -53,6 +55,9 @@ func (s *OpenAIGatewayService) ForwardResponsesInputTokens(
 	if account == nil {
 		writeOpenAIResponsesInputTokensError(c, http.StatusServiceUnavailable, "api_error", "No available OpenAI accounts")
 		return fmt.Errorf("responses input_tokens: missing account")
+	}
+	if account.IsOpenAISiwc() {
+		return s.forwardOpenAISiwcCountTokens(ctx, c, account, body, false)
 	}
 
 	prepared, err := prepareNativeOpenAIInputTokensCountRequest(body, account)
@@ -128,6 +133,98 @@ func (s *OpenAIGatewayService) ForwardResponsesInputTokens(
 	return nil
 }
 
+// SIWC exposes inference, not a subscription input_tokens endpoint. Count
+// requests reuse the existing local estimator after authoritative admission;
+// neither token refresh nor model discovery may turn this into outbound I/O.
+func (s *OpenAIGatewayService) forwardOpenAISiwcCountTokens(ctx context.Context, c *gin.Context, account *Account, body []byte, anthropic bool) error {
+	writeError := func(status int, code, message string) error {
+		payload := gin.H{"error": gin.H{"type": "invalid_request_error", "code": code, "message": message}}
+		if anthropic {
+			payload["type"] = "error"
+		}
+		c.JSON(status, payload)
+		return fmt.Errorf("SIWC local token count: %s", code)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var repo AccountRepository
+	if s != nil {
+		repo = s.accountRepo
+		if repo == nil && s.openAITokenProvider != nil {
+			repo = s.openAITokenProvider.accountRepo
+		}
+	}
+	if repo == nil {
+		return writeError(http.StatusServiceUnavailable, "OPENAI_SIWC_ACCOUNT_STORAGE_UNAVAILABLE", "SIWC account admission is unavailable")
+	}
+	fresh, err := repo.GetByID(ctx, account.ID)
+	if err != nil {
+		return writeError(http.StatusServiceUnavailable, "OPENAI_SIWC_ACCOUNT_STORAGE_UNAVAILABLE", "SIWC account admission is unavailable")
+	}
+	if err = ValidateOpenAISiwcInferenceAccount(fresh); err != nil {
+		status := infraerrors.Code(err)
+		if status < 400 {
+			status = http.StatusForbidden
+		}
+		return writeError(status, infraerrors.Reason(err), err.Error())
+	}
+	if OpenAISiwcCredentialEpoch(fresh) != OpenAISiwcCredentialEpoch(account) {
+		return writeError(http.StatusConflict, "OPENAI_SIWC_CREDENTIAL_CHANGED", "SIWC credentials changed before token estimation")
+	}
+	if !fresh.IsSchedulable() {
+		if !fresh.IsActive() || !fresh.Schedulable {
+			return writeError(http.StatusForbidden, "OPENAI_SIWC_SCHEDULING_DISABLED", "SIWC account scheduling is disabled")
+		}
+		if fresh.RateLimitResetAt != nil && time.Now().Before(*fresh.RateLimitResetAt) {
+			return writeError(http.StatusTooManyRequests, "OPENAI_SIWC_ACCOUNT_RATE_LIMITED", "SIWC account is rate limited")
+		}
+		return writeError(http.StatusServiceUnavailable, "OPENAI_SIWC_ACCOUNT_COOLDOWN", "SIWC account is temporarily unavailable for scheduling")
+	}
+	requested := strings.TrimSpace(gjson.GetBytes(body, "model").String())
+	if requested == "" {
+		return writeError(http.StatusBadRequest, "invalid_request_error", "model is required")
+	}
+	parent, err := siwcModelParent(ctx, repo, fresh)
+	if err != nil {
+		return writeError(infraerrors.Code(err), infraerrors.Reason(err), err.Error())
+	}
+	slug, err := s.validateSIWCDispatchModel(ctx, fresh, parent, requested)
+	if err != nil {
+		return writeError(infraerrors.Code(err), infraerrors.Reason(err), err.Error())
+	}
+	var prepared *openAIInputTokensCountPrepared
+	if anthropic {
+		prepared, err = prepareOpenAIInputTokensCountRequest(body, fresh, "")
+	} else {
+		prepared, err = prepareNativeOpenAIInputTokensCountRequest(body, fresh)
+	}
+	if err != nil {
+		return writeError(http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
+	}
+	prepared.Request.Model = slug
+	prepared.UpstreamModel = slug
+	prepared.BillingModel = slug
+	estimated, err := estimateOpenAIInputTokens(prepared.Request)
+	if err != nil {
+		return writeError(http.StatusNotImplemented, "siwc_token_count_unsupported", "Local token estimation is unavailable for this request")
+	}
+	if estimated < openAIInputTokensFallbackMinimum {
+		estimated = openAIInputTokensFallbackMinimum
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.Header("X-Sub2api-Token-Count-Source", "local-estimate")
+	logger.L().Info("openai SIWC count_tokens: local estimate", zap.Int64("account_id", fresh.ID), zap.String("upstream_model", slug), zap.Int("estimated_input_tokens", estimated))
+	payload := gin.H{"input_tokens": estimated}
+	if !anthropic {
+		payload["object"] = "response.input_tokens"
+	}
+	c.JSON(http.StatusOK, payload)
+	return nil
+}
+
 func prepareNativeOpenAIInputTokensCountRequest(body []byte, account *Account) (*openAIInputTokensCountPrepared, error) {
 	var req openAIInputTokensCountRequest
 	if err := json.Unmarshal(body, &req); err != nil {
@@ -150,7 +247,7 @@ func prepareNativeOpenAIInputTokensCountRequest(body []byte, account *Account) (
 }
 
 func shouldEstimateOpenAIInputTokensLocally(account *Account) bool {
-	if account == nil || account.IsGrok() || account.RoutesProtocolByInbound() || account.Type == AccountTypeUpstream {
+	if account == nil || account.IsOpenAISiwc() || account.IsGrok() || account.RoutesProtocolByInbound() || account.Type == AccountTypeUpstream {
 		return true
 	}
 	if account.Type != AccountTypeAPIKey {
@@ -262,6 +359,9 @@ func (s *OpenAIGatewayService) ForwardCountTokensAsAnthropic(
 	if account == nil {
 		writeAnthropicCountTokensError(c, http.StatusServiceUnavailable, "api_error", "No available OpenAI accounts")
 		return fmt.Errorf("count_tokens: missing account")
+	}
+	if account.IsOpenAISiwc() {
+		return s.forwardOpenAISiwcCountTokens(ctx, c, account, body, true)
 	}
 
 	// 多协议 API Key 供应商（国产厂商与聚合平台，全部协议，含 anthropic）：一律本地估算，不发上游请求。
@@ -445,6 +545,9 @@ func (s *OpenAIGatewayService) buildInputTokensUpstreamRequest(
 	body []byte,
 	token string,
 ) (*http.Request, error) {
+	if account != nil && account.IsOpenAISiwc() {
+		return nil, siwcParameterError("endpoint", "SIWC token counting is available only as a local estimate")
+	}
 	targetURL := openaiPlatformAPIInputTokensURL
 	if account.Type == AccountTypeAPIKey {
 		if baseURL := account.GetOpenAIBaseURL(); strings.TrimSpace(baseURL) != "" {

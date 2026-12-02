@@ -600,7 +600,7 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 			if err := s.accountRepo.SetTempUnschedulable(ctx, authAccount.ID, until, msg); err != nil {
 				slog.Warn("oauth_401_set_temp_unschedulable_failed", "account_id", authAccount.ID, "error", err)
 			}
-			if authAccount.Platform == PlatformOpenAI && authAccount.Type == AccountTypeOAuth && s.openAIOAuthRecovery != nil && !recoveryEnqueued {
+			if authAccount.Platform == PlatformOpenAI && authAccount.Type == AccountTypeOAuth && !authAccount.IsOpenAISiwc() && s.openAIOAuthRecovery != nil && !recoveryEnqueued {
 				if err := s.openAIOAuthRecovery.TryEnqueueOpenAIOAuthRecovery(authAccount.ID, "oauth_401"); err != nil {
 					slog.Warn("openai_oauth_401_recovery_enqueue_failed", "account_id", authAccount.ID, "error", err)
 				}
@@ -2172,7 +2172,7 @@ func persistOpenAI429PlanType(ctx context.Context, repo AccountRepository, accou
 	// spark 影子账号恒不持凭据:即便收到带 plan_type 的 429,也不能把 plan_type 写进影子 credentials
 	// ——该路径走 repo.BulkUpdate 直写、不经 persistAccountCredentials 守卫(外审第7轮 P1)。
 	// plan_type 由母账号在自己的请求上维护,影子跳过。
-	if account.IsCredentialShadow() {
+	if account.IsShadow() || account.IsOpenAISiwc() {
 		return
 	}
 

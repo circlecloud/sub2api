@@ -192,6 +192,9 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 	if executor == nil {
 		return nil, errors.New("oauth refresh executor is nil")
 	}
+	if account.IsOpenAISiwc() {
+		return api.refreshSIWC(ctx, account, executor, refreshWindow)
+	}
 	requestPath := isOAuthRefreshRequestPath(ctx)
 	cacheKey := executor.CacheKey(account)
 
@@ -244,6 +247,9 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 			return nil, fmt.Errorf("%w: account not found", errOAuthRefreshAccountStateChanged)
 		}
 		return nil, &oauthRefreshStateUnavailableError{err: fmt.Errorf("account not found")}
+	}
+	if freshAccount.IsOpenAISiwc() {
+		return nil, siwcBadRequest("FLOW_MISMATCH", "SIWC refresh requires its owned account lock")
 	}
 	if freshAccount.ID != account.ID {
 		return nil, fmt.Errorf("%w: account identity mismatch", errOAuthRefreshAccountRereadFailed)

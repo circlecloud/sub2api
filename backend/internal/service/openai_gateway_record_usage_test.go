@@ -139,6 +139,150 @@ func (s *openAIRecordUsageDedupBillingRepoStub) Apply(_ context.Context, cmd *Us
 	return &UsageBillingApplyResult{Applied: true, BillingType: cmd.BillingType, SubscriptionID: cmd.SubscriptionID, ActualCost: cmd.ActualCost}, nil
 }
 
+func setSIWCLedgerTestIdentity(parent *Account, email string) {
+	parent.Credentials["access_token"] = "synthetic-ledger-owner-access-token-" + email
+	RecordOpenAIAuthorizedIdentity(parent.Credentials, email)
+}
+
+func TestOpenAIUsageDirectExcelAndSIWCShareParentLedger(t *testing.T) {
+	parent, excel, _ := excelResourceAccounts()
+	setSIWCLedgerTestIdentity(parent, "ledger@example.com")
+	parentRate, childRate := 1.7, 6.0
+	parent.RateMultiplier, excel.RateMultiplier = &parentRate, &childRate
+	identity, err := SIWCShadowParentIdentity(parent)
+	require.NoError(t, err)
+	siwc := &Account{
+		ID: 91004, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+		ParentAccountID: &parent.ID, UpstreamProtocol: UpstreamProtocolSIWC, RateMultiplier: &childRate,
+		Credentials: map[string]any{"oauth_flow": "siwc", SIWCShadowParentIdentityCredentialKey: identity},
+		Extra:       map[string]any{AccountExtraUpstreamRequestIDHeader: "X-Siwc-Request-Id"},
+	}
+	logs := &openAIRecordUsageLogRepoStub{inserted: true}
+	ledger := &openAIRecordUsageDedupBillingRepoStub{}
+	svc := newOpenAIRecordUsageServiceForTest(logs, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
+	svc.accountRepo = &excelResourceAccountRepo{parent: parent, route: excel}
+	svc.usageBillingRepo = ledger
+	svc.resolver = NewModelPricingResolver(nil, svc.billingService)
+	group := &Group{ID: 15, RateMultiplier: 1.4}
+	key := &APIKey{ID: 13, GroupID: &group.ID, Group: group}
+	user := &User{ID: 11}
+	pricingAt := time.Now()
+
+	var totalTokens int
+	var totalCost, paidCost float64
+	for i, account := range []*Account{parent, excel, siwc} {
+		input := &OpenAIRecordUsageInput{
+			Account: account, APIKey: key, User: user, PricingAt: pricingAt,
+			RequestPayloadHash: fmt.Sprintf("payload-%d", i),
+			Result: &OpenAIForwardResult{
+				RequestID: fmt.Sprintf("request-%d", i), Model: "gpt-5.6-sol", UpstreamModel: "gpt-5.6-sol",
+				Usage:           OpenAIUsage{InputTokens: 100, OutputTokens: 20, CacheReadInputTokens: 30},
+				UpstreamHeaders: http.Header{"X-Siwc-Request-Id": {"siwc-trace"}},
+			},
+		}
+		if account == excel {
+			input.Result.UpstreamEndpoint = excelResponsesEndpoint
+			input.Result.ResponsesFinalUsageCaptured = true
+		}
+		result, err := svc.RecordUsageWithResult(context.Background(), input)
+		require.NoError(t, err)
+		require.True(t, result.Billing.Applied)
+		log := result.UsageLog
+		require.Same(t, logs.lastLog, log)
+		require.Equal(t, parent.ID, log.AccountID)
+		require.Equal(t, parent.ID, ledger.lastCmd.AccountID)
+		require.Equal(t, parentRate, *log.AccountRateMultiplier)
+		require.Equal(t, group.RateMultiplier, log.RateMultiplier)
+		require.Equal(t, 70, log.InputTokens)
+		require.Equal(t, 20, log.OutputTokens)
+		require.Equal(t, 30, log.CacheReadTokens)
+		require.Positive(t, log.TotalCost)
+		require.InDelta(t, log.TotalCost*group.RateMultiplier, log.ActualCost, 1e-8)
+		require.InDelta(t, log.ActualCost, ledger.lastCmd.ActualCost, 1e-8)
+		if account == siwc {
+			require.NotNil(t, log.UpstreamRequestID)
+			require.Equal(t, "siwc-trace", *log.UpstreamRequestID)
+		}
+		totalTokens += log.TotalTokens()
+		totalCost += log.TotalCost
+		paidCost += log.ActualCost
+
+		replay, err := svc.RecordUsageWithResult(context.Background(), input)
+		require.NoError(t, err)
+		require.False(t, replay.Billing.Applied)
+		require.Nil(t, replay.UsageLog)
+	}
+	require.Equal(t, 3, logs.calls)
+	require.Len(t, ledger.fingerprints, 3)
+	require.Equal(t, 360, totalTokens)
+	require.InDelta(t, totalCost*group.RateMultiplier, paidCost, 3e-8)
+
+	// An execution snapshot may arrive at settlement after the parent reauthorizes.
+	setSIWCLedgerTestIdentity(parent, "replacement@example.com")
+	_, err = svc.RecordUsageWithResult(context.Background(), &OpenAIRecordUsageInput{
+		Account: siwc, APIKey: key, User: user,
+		Result: &OpenAIForwardResult{RequestID: "after-rebind", Model: "gpt-5.6-sol", Usage: OpenAIUsage{InputTokens: 100}},
+	})
+	require.ErrorContains(t, err, "changed identity")
+	require.Equal(t, 3, logs.calls)
+	require.Equal(t, 6, ledger.calls)
+}
+
+func TestOpenAISiwcUsageSettlesAgainstParentSnapshotAfterExecution(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		change      func(*excelResourceAccountRepo)
+		wantFailure bool
+	}{
+		{name: "parent lookup unavailable", change: func(repo *excelResourceAccountRepo) { repo.err = errors.New("temporary lookup failure") }, wantFailure: true},
+		{name: "parent reauthorized", change: func(repo *excelResourceAccountRepo) {
+			setSIWCLedgerTestIdentity(repo.parent, "replacement@example.com")
+			*repo.parent.RateMultiplier = 20
+		}},
+		{name: "parent soft deleted", change: func(repo *excelResourceAccountRepo) { repo.parent = nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent, _, _ := excelResourceAccounts()
+			setSIWCLedgerTestIdentity(parent, "original@example.com")
+			const parentRate = 1.45
+			rate := float64(parentRate)
+			parent.RateMultiplier = &rate
+			identity, err := SIWCShadowParentIdentity(parent)
+			require.NoError(t, err)
+			route := &Account{
+				ID: parent.ID + 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+				ParentAccountID: &parent.ID, UpstreamProtocol: UpstreamProtocolSIWC,
+				Credentials: map[string]any{"oauth_flow": "siwc", SIWCShadowParentIdentityCredentialKey: identity},
+			}
+			accountRepo := &excelResourceAccountRepo{parent: parent, route: route}
+			users := &openAIRecordUsageUserRepoStub{}
+			logs := &openAIRecordUsageLogRepoStub{inserted: true}
+			svc := newOpenAIRecordUsageServiceForTest(logs, users, &openAIRecordUsageSubRepoStub{}, nil)
+			svc.accountRepo = accountRepo
+			result := &OpenAIForwardResult{
+				RequestID: "siwc-executed-usage", Model: "gpt-5.6-sol", UpstreamModel: "gpt-5.6-sol",
+				Usage: OpenAIUsage{InputTokens: 100, OutputTokens: 20}, UpstreamError: tc.wantFailure,
+				BillableFailure: tc.wantFailure, siwcUsageLedger: newOpenAISiwcUsageLedger(route, parent),
+			}
+			tc.change(accountRepo)
+
+			recorded, err := svc.RecordUsageWithResult(context.Background(), &OpenAIRecordUsageInput{
+				Account: route, APIKey: &APIKey{ID: 27}, User: &User{ID: 19}, Result: result,
+			})
+			require.NoError(t, err)
+			require.True(t, recorded.Billing.Applied)
+			require.Equal(t, parent.ID, recorded.UsageLog.AccountID)
+			require.Equal(t, parentRate, *recorded.UsageLog.AccountRateMultiplier)
+			require.Equal(t, 120, recorded.UsageLog.TotalTokens())
+			require.Positive(t, recorded.UsageLog.ActualCost)
+			require.Equal(t, 1, users.deductCalls)
+			require.InDelta(t, recorded.UsageLog.ActualCost, users.lastAmount, 1e-8)
+			require.Equal(t, 1, logs.calls)
+			require.Empty(t, accountRepo.reads)
+		})
+	}
+}
+
 func TestOpenAIGatewayServiceRecordUsage_RejectsNilInput(t *testing.T) {
 	svc := &OpenAIGatewayService{}
 	require.Error(t, svc.RecordUsage(context.Background(), nil))

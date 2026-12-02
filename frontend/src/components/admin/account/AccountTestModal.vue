@@ -6,7 +6,8 @@
     :max-width="showImageComparison ? undefined : 640"
     @close="handleClose"
   >
-    <div class="space-y-4">
+    <div v-if="account && !canUseAccountInference(account)" role="status" class="text-sm text-amber-700 dark:text-amber-300">{{ t(siwcInferenceHintKey(account)) }}</div>
+    <div v-else class="space-y-4">
       <!-- Account Info Card -->
       <div
         v-if="account"
@@ -696,6 +697,7 @@ import { ADMIN_UI_REQUEST_HEADER } from '@/api/adminUIRequest'
 import { adminAPI } from '@/api/admin'
 import { useGoogleSettingsStore } from '@/stores/googleSettings'
 import type { Account, ClaudeModel } from '@/types'
+import { isOpenAISiwcAccount, canUseAccountInference, siwcAuthorizationStatus, siwcInferenceHintKey } from '@/utils/openaiSiwc'
 
 const { t } = useI18n()
 const googleSettings = useGoogleSettingsStore()
@@ -1629,9 +1631,13 @@ const loadAvailableModels = async (options: LoadAvailableModelsOptions = {}) => 
       return
     }
     console.error('Failed to load available models:', error)
-    // Fallback to empty list
-    availableModels.value = []
-    selectedModelId.value = ''
+    if (isOpenAISiwcAccount(account)) {
+      errorMessage.value = t('admin.accounts.syncUpstreamModelsFailed')
+      status.value = 'error'
+    } else {
+      availableModels.value = []
+      selectedModelId.value = ''
+    }
   } finally {
     if (generation === modelsGeneration) loadingModels.value = false
   }

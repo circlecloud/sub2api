@@ -18,6 +18,8 @@ func TestBulkAccountCapabilitiesIdentityIntersection(t *testing.T) {
 	parent := &Account{ID: 2, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
 	spark := *excel
 	spark.UpstreamProtocol, spark.QuotaDimension = UpstreamProtocolDefault, QuotaDimensionSpark
+	siwc := *excel
+	siwc.UpstreamProtocol = UpstreamProtocolSIWC
 	for _, tc := range []struct {
 		name                                         string
 		accounts                                     []*Account
@@ -27,6 +29,8 @@ func TestBulkAccountCapabilitiesIdentityIntersection(t *testing.T) {
 		{"empty", nil, false, false, false, false, false, false, false, 1},
 		{"excel", []*Account{excel}, true, true, false, true, true, false, false, 0},
 		{"ordinary", []*Account{parent}, false, false, false, true, true, true, true, 1},
+		{"siwc route", []*Account{&siwc}, false, false, true, true, false, false, false, 1},
+		{"parent with siwc", []*Account{parent, &siwc}, false, false, true, true, false, false, false, 1},
 		{"mixed parent", []*Account{excel, parent}, false, true, false, true, true, false, false, 1},
 		{"mixed spark", []*Account{excel, &spark}, false, true, true, false, false, false, false, 1},
 		{"parent with spark", []*Account{parent, &spark}, false, false, true, false, false, true, true, 1},

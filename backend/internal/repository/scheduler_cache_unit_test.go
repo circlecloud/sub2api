@@ -1597,6 +1597,100 @@ func TestSchedulerCacheOpenAICompactPassthroughModelFilter(t *testing.T) {
 	}
 }
 
+func TestSchedulerCacheOpenAIRejectsProjectionWithoutOAuthFlowVersion(t *testing.T) {
+	for _, encoding := range []string{"metadata", "compact"} {
+		t.Run(encoding, func(t *testing.T) {
+			ctx := context.Background()
+			cache := newSchedulerCacheUnit(t)
+			bucket := service.SchedulerBucket{
+				GroupID: 18, Platform: service.PlatformOpenAI, Mode: service.SchedulerModeSingle,
+				Capability: service.AccountInterfaceCapabilityOpenAIChat,
+			}
+			accounts := []service.Account{
+				{
+					ID: 8750, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+					Status: service.StatusActive, Schedulable: true,
+					Credentials: map[string]any{"oauth_flow": "siwc"},
+				},
+				{
+					ID: 8751, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+					Status: service.StatusActive, Schedulable: true,
+				},
+			}
+			const version = "1"
+			require.NoError(t, cache.rdb.Set(ctx, schedulerBucketKey(schedulerReadyPrefix, bucket), "1", schedulerBucketMetaTTL).Err())
+			require.NoError(t, cache.rdb.Set(ctx, schedulerBucketKey(schedulerActivePrefix, bucket), version, schedulerBucketMetaTTL).Err())
+			require.NoError(t, cache.rdb.Set(ctx, schedulerBucketKey(schedulerVersionPrefix, bucket), version, schedulerBucketMetaTTL).Err())
+			// Previous projections dropped oauth_flow from SIWC accounts, making
+			// them indistinguishable from accounts originally authorized for Codex.
+			legacyAccounts := append([]service.Account(nil), accounts...)
+			legacyAccounts[0].Credentials = nil
+			if encoding == "metadata" {
+				for _, account := range legacyAccounts {
+					payload, err := json.Marshal(buildSchedulerMetadataAccount(account))
+					require.NoError(t, err)
+					id := strconv.FormatInt(account.ID, 10)
+					require.NoError(t, cache.rdb.Set(ctx, "sched:meta:"+id, payload, schedulerAccountCacheTTL).Err())
+				}
+				require.NoError(t, cache.rdb.ZAdd(ctx, schedulerSnapshotKey(bucket, version), schedulerSnapshotMembers([]int64{8750, 8751})...).Err())
+			} else {
+				meta, err := json.Marshal(compactSnapshotMeta{Encoding: "openai_compact_v2", ChunkCount: 1, Count: len(legacyAccounts)})
+				require.NoError(t, err)
+				payload, err := encodeCompactOpenAIChunk(legacyAccounts)
+				require.NoError(t, err)
+				require.NoError(t, cache.rdb.Set(ctx, schedulerCompactSnapshotMetaKey(bucket, version), meta, schedulerAccountCacheTTL).Err())
+				require.NoError(t, cache.rdb.Set(ctx, schedulerCompactSnapshotChunkKey(bucket, version, 0), payload, schedulerAccountCacheTTL).Err())
+			}
+
+			reader := NewSchedulerCache(cache.rdb).(*schedulerCache)
+			restored, hit, err := reader.GetSnapshot(ctx, bucket)
+			if encoding == "metadata" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "unexpected compact snapshot encoding: openai_compact_v2")
+			}
+			require.False(t, hit)
+			require.Nil(t, restored)
+
+			// Rewrite from authoritative accounts as the existing fallback does.
+			if encoding == "metadata" {
+				for i := range accounts {
+					require.NoError(t, cache.SetAccount(ctx, &accounts[i]))
+				}
+			} else {
+				token, err := cache.CaptureBucketWriteToken(ctx, bucket)
+				require.NoError(t, err)
+				require.NoError(t, cache.SetSnapshot(ctx, bucket, token, accounts))
+			}
+			for _, read := range []string{"pointers", "values"} {
+				var got []service.Account
+				if read == "pointers" {
+					restored, hit, err = reader.GetSnapshot(ctx, bucket)
+					for _, account := range restored {
+						got = append(got, *account)
+					}
+				} else {
+					got, hit, err = reader.GetSnapshotValues(ctx, bucket)
+				}
+				require.NoError(t, err, read)
+				require.True(t, hit, read)
+				require.Len(t, got, 2, read)
+				byID := make(map[int64]service.Account, len(got))
+				for _, account := range got {
+					byID[account.ID] = account
+				}
+				siwc, codex := byID[8750], byID[8751]
+				require.True(t, siwc.IsOpenAISiwc(), read)
+				require.False(t, siwc.IsSchedulableAt(time.Now()), read)
+				require.False(t, codex.IsOpenAISiwc(), read)
+				require.Empty(t, codex.GetCredential("oauth_flow"), read)
+				require.True(t, codex.IsSchedulableAt(time.Now()), read)
+				require.True(t, codex.UsesOpenAICodexProtocol(), read)
+			}
+		})
+	}
+}
+
 func TestSchedulerCacheOpenAICompactRejectsLegacyPassthroughProjection(t *testing.T) {
 	ctx := context.Background()
 	cache := newSchedulerCacheUnit(t)

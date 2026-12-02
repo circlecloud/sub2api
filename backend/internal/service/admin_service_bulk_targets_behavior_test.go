@@ -278,6 +278,10 @@ func TestAdminService_BulkUpdateAccounts_FiltersModeUsesResolvedTargets(t *testi
 			{ID: 7, Platform: PlatformOpenAI, Type: AccountTypeOAuth},
 			{ID: 11, Platform: PlatformOpenAI, Type: AccountTypeOAuth},
 		},
+		getByIDsAccounts: []*Account{
+			{ID: 7, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive},
+			{ID: 11, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive},
+		},
 	}
 	svc := &adminServiceImpl{accountRepo: repo}
 	schedulable := true
@@ -291,6 +295,7 @@ func TestAdminService_BulkUpdateAccounts_FiltersModeUsesResolvedTargets(t *testi
 
 	require.NoError(t, err)
 	require.Equal(t, []int64{7, 11}, repo.bulkUpdateIDs)
+	require.Equal(t, []int64{7, 11}, repo.getByIDsInput)
 	require.Equal(t, AccountBulkFilter{Platform: PlatformOpenAI, GroupIDs: "12", GroupExact: true}, repo.resolveFilter)
 	require.Equal(t, 2, result.Success)
 	require.Equal(t, []int64{7, 11}, result.SuccessIDs)

@@ -118,7 +118,33 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	promptCacheKey string,
 	defaultMappedModel string,
 	compatPromptCacheTenantIsolated bool,
-) (*OpenAIForwardResult, error) {
+	canonicalImageIntent bool,
+) (forwardResult *OpenAIForwardResult, forwardErr error) {
+	if account.IsOpenAISiwc() {
+		markOpenAISiwcRequest(c, OpenAISiwcChatRequest, body)
+		if err := validateSiwcCompatCapabilities(body, OpenAISiwcChatRequest); err != nil {
+			return nil, s.finishOpenAISiwcError(ctx, c, account, nil, err, "chat", false)
+		}
+		identityCtx, err := withOpenAISiwcOriginalPromptCacheKey(ctx, body)
+		if err != nil {
+			return nil, s.finishOpenAISiwcError(ctx, c, account, nil, err, "chat", false)
+		}
+		ctx = identityCtx
+		stripped, err := stripSiwcCompatParameters(body)
+		if err != nil {
+			return nil, err
+		}
+		body = stripped
+	}
+	ctx = withOpenAICodex429BalanceState(ctx, c)
+	ResetExcelRetryExhaustion(c)
+	ctx = withModelRouterSchedulingModel(ctx, account, gjson.GetBytes(body, "model").String())
+	if account.IsBasispointsExcelShadow() {
+		if task := openAIForcedImageToolTaskFromContext(ctx); task != nil {
+			return s.forwardExcelForcedImageTool(ctx, c, account, task)
+		}
+		return s.forwardExcelResponses(ctx, c, account, body, "chat", promptCacheKey)
+	}
 	rememberOpenCodeInboundBody(c, body)
 	if upstreamResponseModelObserverFromContext(c) == nil {
 		beginUpstreamResponseModelObservation(c)
@@ -178,7 +204,11 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	if account.IsOpenCodeGo() && IsOpenCodeUnsupportedModel(routingModel) {
 		return nil, writeOpenCodeUnsupportedModelError(c, false, routingModel)
 	}
-	switch s.resolveUpstreamProtocolFor(ctx, account, inbound, routingModel) {
+	upstreamProtocol := APIProtocolResponses
+	if !account.IsOpenAISiwc() {
+		upstreamProtocol = s.resolveUpstreamProtocolFor(ctx, account, inbound, routingModel)
+	}
+	switch upstreamProtocol {
 	case APIProtocolAnthropic:
 		if convertResponsesShape {
 			return s.forwardResponsesViaNativeAnthropic(ctx, c, account, body, "")
@@ -321,6 +351,12 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		responsesReq.Input = nil
 	}
 
+	if account.IsOpenAISiwc() && !isResponsesShape {
+		responsesBody, err = adaptSiwcChatTools(body, responsesBody)
+		if err != nil {
+			return nil, s.finishOpenAISiwcError(ctx, c, account, nil, err, "chat", false)
+		}
+	}
 	logFields := []zap.Field{
 		zap.Int64("account_id", account.ID),
 		zap.String("original_model", originalModel),
@@ -411,14 +447,25 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	responsesBody = updatedBody
 	responsesReq.ServiceTier = normalizedOpenAIServiceTierValue(gjson.GetBytes(responsesBody, "service_tier").String())
 
+	ctx, releaseSIWCProxy, err := s.prepareSIWCHTTPProxyRequest(ctx, account)
+	if err != nil {
+		return nil, s.finishOpenAISiwcError(ctx, c, account, nil, err, "chat", false)
+	}
+	defer releaseSIWCProxy()
 	// 5. Get access token
 	token, _, err := s.GetAccessToken(ctx, account)
 	if err != nil {
+		if account.IsOpenAISiwc() {
+			return nil, s.finishOpenAISiwcError(ctx, c, account, nil, err, "chat", false)
+		}
 		return nil, fmt.Errorf("get access token: %w", err)
 	}
 
 	// 6. Build upstream request
 	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
+	if account.IsOpenAISiwc() {
+		upstreamCtx = ctx
+	}
 	cancelUpstream := func() {}
 	if clientStream {
 		upstreamCtx, cancelUpstream = context.WithCancel(upstreamCtx)
@@ -431,10 +478,13 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	upstreamReq, err := s.buildUpstreamRequest(upstreamCtx, c, account, responsesBody, token, true, promptCacheKey, false)
 	releaseUpstreamCtx()
 	if err != nil {
+		if account.IsOpenAISiwc() {
+			return nil, s.finishOpenAISiwcError(ctx, c, account, nil, err, "chat", false)
+		}
 		return nil, fmt.Errorf("build upstream request: %w", err)
 	}
 
-	if promptCacheKey != "" {
+	if !account.IsOpenAISiwc() && promptCacheKey != "" {
 		apiKeyID := getAPIKeyIDFromContext(c)
 		sessionKey := promptCacheKey
 		if !compatPromptCacheTenantIsolated {
@@ -477,6 +527,9 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	// 8. Handle error response with failover
 	if resp.StatusCode >= 400 {
 		respBody, upstreamMsg, completeErrorBody := s.readOpenAIUpstreamErrorWithCompleteness(resp)
+		if account.IsOpenAISiwc() {
+			return s.handleOpenAISiwcHTTPError(ctx, c, account, resp, respBody, "chat", clientStream, originalModel, billingModel, upstreamModel, startTime)
+		}
 		if !agentIdentityTaskRecoveryWasTried(ctx) && s.isAgentIdentityAccount(ctx, account) && isAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, respBody) {
 			expectedTaskID := account.GetCredential("task_id")
 			if err := s.recoverAgentIdentityTask(ctx, account, expectedTaskID); err != nil {
@@ -551,7 +604,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		}
 	}
 
-	if handleErr == nil && account.IsShadow() && account.ParentAccountID != nil {
+	if handleErr == nil && account.IsCredentialShadow() {
 		notifyOpenAIAutoReset(*account.ParentAccountID)
 	}
 
@@ -776,6 +829,11 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 	startTime time.Time,
 	canonicalImageIntent bool,
 ) (*OpenAIForwardResult, error) {
+	if account != nil && account.IsOpenAISiwc() {
+		return s.handleOpenAISiwcResponse(c.Request.Context(), resp, c, account, "chat", false, originalModel, billingModel, upstreamModel, startTime)
+	}
+	bufferedExcel := excelBufferedProtocolRepairBody(resp.Body)
+	startTime = responseFirstByteTracker(resp, startTime).start
 	requestID := resp.Header.Get("x-request-id")
 
 	var payload []byte
@@ -975,6 +1033,10 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 	requestBodyLen int,
 	canonicalImageIntent bool,
 ) (*OpenAIForwardResult, error) {
+	if account != nil && account.IsOpenAISiwc() {
+		return s.handleOpenAISiwcResponse(ctx, resp, c, account, "chat", true, originalModel, billingModel, upstreamModel, startTime)
+	}
+	beginOpenAIStreamAttemptOutput(c)
 	requestID := resp.Header.Get("x-request-id")
 	writeStreamHeaders := s.newStreamHeaderWriter(c, resp.Header)
 

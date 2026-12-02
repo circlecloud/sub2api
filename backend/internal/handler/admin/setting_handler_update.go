@@ -33,6 +33,8 @@ type UpdateSettingsRequest struct {
 	OpenAIExcelFastBillingModels       *[]string `json:"openai_excel_fast_billing_models"`
 	OpenAIExcelFreeModels              *[]string `json:"openai_excel_free_models"`
 	OpenAIExcelPaidModels              *[]string `json:"openai_excel_paid_models"`
+	OpenAISIWCFreeModelIDs             *[]string `json:"openai_siwc_free_model_ids"`
+	OpenAISIWCPaidModelIDs             *[]string `json:"openai_siwc_paid_model_ids"`
 	OpenAIExcelContextCompactThreshold *int      `json:"openai_excel_context_compact_threshold" binding:"omitempty,min=1"`
 	OpenAIExcelRetryIntervals          *[]int    `json:"openai_excel_retry_intervals" binding:"omitempty,max=10,dive,min=1,max=300"`
 	OpenAIExcelRetryStatusCodes        *[]int    `json:"openai_excel_retry_status_codes" binding:"omitempty,max=20,dive,min=400,max=599"`
@@ -2227,6 +2229,12 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		},
 		ForceEmailOnThirdPartySignup: boolValueOrDefault(req.ForceEmailOnThirdPartySignup, previousAuthSourceDefaults.ForceEmailOnThirdPartySignup),
 	}
+	settings.OpenAISIWCFreeModelIDs = previousSettings.OpenAISIWCFreeModelIDs
+	settings.OpenAISIWCPaidModelIDs = previousSettings.OpenAISIWCPaidModelIDs
+	if err := settings.SetOpenAISIWCModelListPatch(req.OpenAISIWCFreeModelIDs, req.OpenAISIWCPaidModelIDs); err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
 	applyAdminOpenAIExcelToolTransportUpdate(settings, previousSettings, req.OpenAIExcelToolTransport)
 	applyAdminOpenAIExcelJSONRawFieldsUpdate(settings, previousSettings, req.OpenAIExcelJSONRawFields)
 	applyAdminOpenAIExcelToolFilterUpdate(settings, previousSettings, req.OpenAIExcelToolFilter)
@@ -2320,8 +2328,11 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		updatedPaymentCfg = &service.PaymentConfig{}
 	}
 	passkeyConfigured, passkeyRPID, passkeyRPOrigins := h.settingService.PasskeyConfiguration()
+	siwc := adminOpenAISIWCModelListSettings(updatedSettings)
 
 	payload := dto.SystemSettings{
+		OpenAISIWCFreeModelIDs:                                 siwc.FreeModelIDs,
+		OpenAISIWCPaidModelIDs:                                 siwc.PaidModelIDs,
 		OpenAIExcelFreeModels:                                  append([]string{}, updatedSettings.OpenAIExcelFreeModels...),
 		OpenAIExcelPaidModels:                                  append([]string{}, updatedSettings.OpenAIExcelPaidModels...),
 		OpenAIExcelToolTransport:                               adminOpenAIExcelToolTransportConfig(updatedSettings),

@@ -1,3 +1,5 @@
+import { isOpenAISiwcShadow } from './openaiSiwc'
+
 export interface AccountEditIdentity {
   id: number
   platform: string
@@ -29,6 +31,7 @@ export function isExcelAccount(account?: AccountEditIdentity | null): boolean {
 // Omitted parent IDs are legitimate for ordinary accounts. A declared child needs protocol metadata.
 export function isAccountIdentityReliable(account?: AccountEditIdentity | null): boolean {
   if (!account?.platform || !account.type) return false
+  if (account.upstream_protocol === 'siwc') return isOpenAISiwcShadow(account)
   if (account.parent_account_id == null) return account.upstream_protocol !== 'excel' && account.quota_dimension !== 'spark'
   return Number.isInteger(account.parent_account_id) && account.parent_account_id > 0 &&
     (account.upstream_protocol === 'default' || account.upstream_protocol === 'excel') &&
@@ -43,10 +46,10 @@ export function getAccountEditCapabilities(accounts: Array<AccountEditIdentity |
   const openAI = complete && accounts.every(a => a?.platform === 'openai' && ['oauth', 'setup-token', 'apikey'].includes(a.type))
   return {
     identity_complete: complete, all_excel: allExcel, has_excel: hasExcel, has_other_shadow: otherShadow,
-    can_edit_proxy: complete && !otherShadow,
+    can_edit_proxy: complete && !accounts.some(a => a?.parent_account_id != null && !isExcelAccount(a) && !isOpenAISiwcShadow(a)),
     can_edit_excel_fast_billing: allExcel,
     can_edit_temp_unschedulable: complete && !otherShadow,
-    can_edit_compact: openAI && !accounts.some(a => a?.parent_account_id != null && a.upstream_protocol === 'excel'),
+    can_edit_compact: openAI && !accounts.some(a => a?.parent_account_id != null && (a.upstream_protocol === 'excel' || a.upstream_protocol === 'siwc')),
     can_edit_long_context: openAI && accounts.some(a => a?.parent_account_id == null) &&
       accounts.every(a => a?.parent_account_id == null || (a.type === 'oauth' && a.upstream_protocol === 'default')),
     min_concurrency: allExcel ? 0 : 1

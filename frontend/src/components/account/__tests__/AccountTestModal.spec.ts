@@ -118,6 +118,54 @@ describe('AccountTestModal', () => {
     localStorage.clear()
   })
 
+  it.each(['pending', 'scope_insufficient', 'revoked', 'unknown', 'reauthorization_required'])('blocks SIWC %s tests without loading a catalog', async authorization => {
+    const wrapper = mount(AccountTestModal, {
+      props: { show: false, account: { ...buildAccount(), parent_account_id: 17, upstream_protocol: 'siwc', quota_dimension: 'global', openai_siwc_eligibility: { version: 1, eligible: false }, credentials: { oauth_flow: 'siwc', siwc_authorization_status: authorization, access_token: 'synthetic' } } },
+      global: { stubs: { BaseDialog: BaseDialogStub, Select: SelectStub, TextArea: TextAreaStub, Icon: true } }
+    })
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+    expect(wrapper.get('[role="status"]').text()).toBe(`admin.accounts.siwc.status.${authorization}`)
+    expect(getAvailableModelsMock).not.toHaveBeenCalled()
+    ;(wrapper.vm as any).selectedModelId = 'stale-model'
+    await (wrapper.vm as any).startTest()
+    expect(global.fetch).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('uses the ordered SIWC catalog and sends a slug with default test mode', async () => {
+    getAvailableModelsMock.mockResolvedValue([{ id: 'slug-z', display_name: 'Display Z' }, { id: 'slug-a', display_name: 'Display A' }])
+    const wrapper = mount(AccountTestModal, {
+      props: { show: false, account: { ...buildAccount(), parent_account_id: 17, upstream_protocol: 'siwc', quota_dimension: 'global', schedulable: false, openai_siwc_eligibility: { version: 1, eligible: true }, credentials: { oauth_flow: 'siwc', siwc_authorization_status: 'authorized' } } },
+      global: { stubs: { BaseDialog: BaseDialogStub, Select: SelectStub, TextArea: TextAreaStub, Icon: true } }
+    })
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+    expect(wrapper.find('select').findAll('option').map(option => [option.attributes('value'), option.text()])).toEqual([['slug-z', 'Display Z'], ['slug-a', 'Display A']])
+    expect((wrapper.vm as any).selectedModelId).toBe('slug-z')
+    expect(wrapper.text()).not.toContain('admin.accounts.openai.testMode')
+    ;(wrapper.vm as any).testMode = 'compact'
+    await (wrapper.vm as any).startTest()
+    expect(JSON.parse((global.fetch as any).mock.calls[0][1].body)).toEqual({ model_id: 'slug-z', prompt: '', mode: 'default' })
+    expect((wrapper.vm as any).status).toBe('error')
+    expect(wrapper.text()).toContain('admin.accounts.bulkTest.incompleteResponse')
+    expect(wrapper.props('account').schedulable).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('does not expose image generation for an SIWC catalog entry', async () => {
+    getAvailableModelsMock.mockResolvedValue([{ id: 'gpt-image-synthetic', display_name: 'Synthetic' }])
+    const wrapper = mount(AccountTestModal, {
+      props: { show: false, account: { ...buildAccount(), parent_account_id: 17, upstream_protocol: 'siwc', quota_dimension: 'global', openai_siwc_eligibility: { version: 1, eligible: true }, credentials: { oauth_flow: 'siwc', siwc_authorization_status: 'authorized' } } },
+      global: { stubs: { BaseDialog: BaseDialogStub, Select: SelectStub, TextArea: TextAreaStub, Icon: true } }
+    })
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+    expect(wrapper.find('textarea').exists()).toBe(false)
+    expect((wrapper.vm as any).supportsImageTest).toBe(false)
+    wrapper.unmount()
+  })
+
   it.each(['doubao-seedream-4-0-250828', 'seedream-4.0'])('shows image prompt for %s and submits automatic image test', async (model) => {
     getAvailableModelsMock.mockResolvedValue([{ id: model, display_name: model }])
     const wrapper = mount(AccountTestModal, {

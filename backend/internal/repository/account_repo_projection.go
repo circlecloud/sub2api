@@ -206,6 +206,7 @@ func accountModelProjectionFields() []string {
 		dbaccount.FieldPlatform,
 		dbaccount.FieldType,
 		dbaccount.FieldCredentials,
+		dbaccount.FieldProxyID,
 		dbaccount.FieldParentAccountID,
 		dbaccount.FieldQuotaDimension,
 		dbaccount.FieldUpstreamProtocol,

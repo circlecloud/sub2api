@@ -192,11 +192,13 @@ func (c *openAILoginToOAuthClient) AuthorizeOAuthFromLoginSession(ctx context.Co
 				return nil, infraerrors.New(http.StatusBadGateway, service.OpenAILoginToOAuthAuthorizationFailedReason, "failed to request openai oauth authorization page")
 			}
 		}
+		workspaceSubmissionResponse := flow.siwc && pendingResponse && openAILoginResponseURL(resp, currentURL) == openAILoginToOAuthWorkspaceSelectURL
+		var siwcResponseURL string
 		if flow.siwc {
 			if err := flow.inspectSIWCResponse(session, resp); err != nil {
 				return nil, err
 			}
-			if pendingResponse && openAILoginResponseURL(resp, currentURL) == openAILoginToOAuthWorkspaceSelectURL && openAILoginExtractPageType(resp) == openAILoginSIWCPageConsent {
+			if workspaceSubmissionResponse && openAILoginExtractPageType(resp) == openAILoginSIWCPageConsent {
 				resp, err = flow.getSIWCConsentRoute(ctx, session, resp)
 				if err != nil {
 					return nil, err
@@ -204,10 +206,12 @@ func (c *openAILoginToOAuthClient) AuthorizeOAuthFromLoginSession(ctx context.Co
 				currentURL = openAILoginResponseURL(resp, currentURL)
 				siwcConsentPage = true
 			}
-			if callback, err := openAILoginSIWCResponseURL(resp); err != nil {
+			siwcResponseURL, err = openAILoginSIWCResponseURL(resp)
+			if err != nil {
 				return nil, err
-			} else if callback != "" {
-				if result, ok, err := flow.callbackFromURL(callback, redirectURI, input.State); ok || err != nil {
+			}
+			if siwcResponseURL != "" {
+				if result, ok, err := flow.callbackFromURL(siwcResponseURL, redirectURI, input.State); ok || err != nil {
 					if err != nil {
 						return nil, err
 					}
@@ -334,6 +338,14 @@ func (c *openAILoginToOAuthClient) AuthorizeOAuthFromLoginSession(ctx context.Co
 			}
 			currentURL = nextURL
 		case openAILoginToOAuthPageWorkspaceSelection:
+			// The submission URL can still look like a workspace page after a response with no next step.
+			if workspaceSubmissionResponse && siwcResponseURL == "" && openAILoginExtractPageType(resp) == "" {
+				payload := openAILoginResponseMap(resp)
+				_, hasWorkspaceCandidates := openAILoginToOAuthWorkspaceCandidatesFromPayload(payload)
+				if !hasWorkspaceCandidates && openAILoginToOAuthWorkspaceID(resp) == "" && (payload != nil || openAILoginToOAuthPageTypeFromHTML(resp.Body) == "") {
+					return nil, infraerrors.New(http.StatusBadGateway, service.OpenAILoginToOAuthCallbackNotReachedReason, "openai oauth workspace selection did not return a continuation")
+				}
+			}
 			emitOpenAILoginFlowPhase(ctx, "oauth", "workspace_selection", "select openai oauth workspace", nil)
 			nextURL, err := c.runOAuthWorkspaceSelection(ctx, session, resp, currentURL, input.WorkspaceSelector, flow)
 			if err != nil {

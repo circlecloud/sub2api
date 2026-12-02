@@ -116,14 +116,11 @@ func (h *AccountHandler) ExportData(c *gin.Context) {
 		return
 	}
 
-	// 排除所有影子账号:影子不持凭据,通用凭据型导出无法表达父子链接、导入侧又强制 credentials
-	// 非空——若混入会产出无法还原的坏备份(导入即失败)。影子的独立调度配置(priority/并发/分组/
-	// status,管理员可单独调)随之不进备份,还原后需在重建的影子上重新调优;前端按 skipped_shadows
-	// 提示用户(外审第5轮发现、第6轮裁决:保持排除 + 警告,不做完整往返)。
+	// 通用账号备份只包含可独立导入的账号。影子依赖母账号，统一计入 skipped_shadows。
 	skippedShadows := 0
 	exportable := make([]service.Account, 0, len(accounts))
 	for i := range accounts {
-		if accounts[i].IsCredentialShadow() {
+		if accounts[i].IsShadow() {
 			skippedShadows++
 			continue
 		}
@@ -692,6 +689,9 @@ func validateDataAccount(item DataAccount) error {
 	}
 	if len(item.Credentials) == 0 && item.Type != service.AccountTypeFireFly {
 		return errors.New("account credentials is required")
+	}
+	if candidate := (&service.Account{Platform: item.Platform, Type: item.Type, Credentials: item.Credentials}); candidate.IsOpenAISiwc() {
+		return service.ErrOpenAISiwcCreationAuthorizationRequired
 	}
 	switch item.Type {
 	case service.AccountTypeOAuth, service.AccountTypeWeb, service.AccountTypeSetupToken, service.AccountTypeAPIKey, service.AccountTypeUpstream, service.AccountTypeFireFly:

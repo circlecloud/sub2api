@@ -15,6 +15,7 @@
       <slot name="pre-actions" />
 
       <button
+        v-if="canQuery !== false"
         type="button"
         class="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium text-blue-600 transition-colors hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-50 dark:text-blue-400 dark:hover:bg-blue-900/30"
         :disabled="loading || resetting || savingCredits"
@@ -36,10 +37,14 @@
             d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"
           />
         </svg>
-        {{ t('admin.accounts.openaiQuotaReset.count') }}<span v-if="data"> {{ availableResetCount }}</span>
+        {{ t('admin.accounts.openaiQuotaReset.count') }}<span v-if="hasResetCount"> {{ availableResetCount }}</span>
       </button>
+      <span v-else-if="source && hasResetCount" class="text-[10px] text-gray-500 dark:text-gray-400">
+        {{ t('admin.accounts.openaiQuotaReset.count') }} {{ availableResetCount }}
+      </span>
 
       <button
+        v-if="!readOnly && source?.can_reset_quota !== false"
         type="button"
         class="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium text-orange-600 transition-colors hover:bg-orange-50 disabled:cursor-not-allowed disabled:opacity-50 dark:text-orange-400 dark:hover:bg-orange-900/30"
         :disabled="resetting || loading || savingCredits || !canReset"
@@ -65,7 +70,7 @@
       </button>
 
       <button
-        v-if="supportsOpenAICredits(account) && creditsLabel !== null"
+        v-if="!readOnly && source?.can_set_credits !== false && supportsOpenAICredits(account) && creditsLabel !== null"
         type="button"
         data-testid="openai-credits-toggle"
         class="inline-flex cursor-pointer items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 transition-colors enabled:hover:bg-emerald-50 enabled:active:bg-emerald-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 disabled:cursor-not-allowed disabled:opacity-50 dark:text-emerald-300 dark:enabled:hover:bg-emerald-900/30 dark:enabled:active:bg-emerald-900/50"
@@ -84,7 +89,18 @@
         {{ t('admin.accounts.openaiCredits.points') }} {{ creditsLabel }}
       </button>
 
-      <OpenAIReferralCell :account="account" />
+      <span v-if="(readOnly || source?.can_set_credits === false) && creditsLabel !== null && (readOnly || supportsOpenAICredits(account))" class="text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+        {{ t('admin.accounts.openaiCredits.points') }} {{ creditsLabel }}
+      </span>
+      <OpenAIReferralCell
+        v-if="!readOnly && source?.can_read_referral !== false"
+        :account="account"
+        :shadow-id="shadowId"
+        :can-send-invite="source?.can_send_referral"
+        :can-query-referral="source?.can_query_referral"
+        :can-query-quota="canQuery"
+        @resources-updated="emit('resources-updated', account.id, false)"
+      />
     </div>
 
     <div
@@ -176,7 +192,7 @@
 
     <ConfirmDialog
       :show="showResetConfirm"
-      :title="t('admin.accounts.openaiQuotaReset.confirmTitle')"
+      :title="source ? `${t('admin.accounts.openaiQuotaReset.confirmTitle')} · ${account.name}` : t('admin.accounts.openaiQuotaReset.confirmTitle')"
       :message="t('admin.accounts.openaiQuotaReset.confirmMessage', { count: availableResetCount })"
       :confirm-text="t('admin.accounts.openaiQuotaReset.reset')"
       :cancel-text="t('common.cancel')"
@@ -190,8 +206,8 @@
 <script setup lang="ts">
 import { ref, computed, watch, onBeforeUnmount } from 'vue'
 import { useI18n } from 'vue-i18n'
-import type { Account, OpenAICreditsSnapshot } from '@/types'
-import { isOpenAIWebAccount, readOpenAIOAuthResourceSnapshot, supportsOpenAICredits } from '@/utils/openaiWebAccount'
+import type { Account, OpenAICreditsSnapshot, OpenAIUsageSource } from '@/types'
+import { isOpenAIWebAccount, readOpenAIOAuthResourceSnapshot, supportsOpenAICredits, type OpenAIUsageResourceAccount } from '@/utils/openaiWebAccount'
 import {
   refreshOpenAIQuota,
   resetOpenAIQuota,
@@ -203,13 +219,20 @@ import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import Icon from '@/components/icons/Icon.vue'
 import OpenAIReferralCell from '@/components/account/OpenAIReferralCell.vue'
 
-const props = defineProps<{
-  account: Account
+const props = withDefaults(defineProps<{
+  account: OpenAIUsageResourceAccount
   usageCreditsSnapshot?: OpenAICreditsSnapshot | null
-}>()
+  readOnly?: boolean
+  canQuery?: boolean
+  source?: OpenAIUsageSource
+  shadowId?: number
+  resetCountStale?: boolean
+}>(), { canQuery: true })
 
 const emit = defineEmits<{
   'account-updated': [account: Account]
+  'resources-updated': [parentID: number, refreshUsage: boolean]
+  'reset-count-stale': [parentID: number, stale: boolean]
 }>()
 
 let generation = 0
@@ -234,7 +257,7 @@ const showResetCreditDetails = ref(false)
 type AutoResetCreditState = NonNullable<NonNullable<Account['extra']>['codex_auto_reset_credit_state']>
 const validAutoResetStatuses = new Set(['checking', 'available', 'resetting', 'success', 'no_credit', 'failed'])
 const autoResetState = computed<AutoResetCreditState | null>(() => {
-  if (props.account.extra?.auto_reset_credit_enabled !== true) return null
+  if (props.readOnly || props.account.extra?.auto_reset_credit_enabled !== true) return null
   const state = props.account.extra?.codex_auto_reset_credit_state
   if (!state || typeof state !== 'object' || !validAutoResetStatuses.has(String(state.status))) return null
   return state
@@ -272,7 +295,8 @@ const autoResetStateClass = computed(() => {
 // freshness signal, so an unfiltered read would offer to consume credits that no
 // longer exist. A snapshot claiming credits with no usable expiration left is
 // treated as absent, which keeps the reset button gated on a live query.
-const readCachedResetCredits = (account: Account): OpenAIQuotaUsage | null => {
+const readCachedResetCredits = (account: OpenAIUsageResourceAccount): OpenAIQuotaUsage | null => {
+  if (props.readOnly || props.resetCountStale) return null
   const cached = readOpenAIOAuthResourceSnapshot(account, 'codex_reset_credit_snapshot')
   if (!cached || typeof cached !== 'object' || Array.isArray(cached)) return null
 
@@ -311,6 +335,21 @@ const readCachedResetCredits = (account: Account): OpenAIQuotaUsage | null => {
 
 cachedData.value = readCachedResetCredits(props.account)
 data.value = cachedData.value
+watch(() => props.resetCountStale, (stale) => {
+  if (!stale) return
+  ++generation
+  loading.value = false
+  resetting.value = false
+  cachedData.value = null
+  if (data.value) data.value = { ...data.value, rate_limit_reset_credits: undefined }
+  showResetConfirm.value = false
+})
+watch(() => JSON.stringify(readOpenAIOAuthResourceSnapshot(props.account, 'codex_reset_credit_snapshot')), () => {
+  if ((!props.source && !props.account.siwc_shadow_id) || loading.value || resetting.value) return
+  cachedData.value = readCachedResetCredits(props.account)
+  data.value = cachedData.value
+  if (!data.value) showResetConfirm.value = false
+})
 
 const savingCredits = ref(false)
 const allowCredits = ref(props.account.extra?.openai_allow_credits === true)
@@ -330,9 +369,10 @@ const creditsObservationOrder = (snapshot: OpenAICreditsSnapshot): bigint => {
   return BigInt(Math.trunc(snapshot.fetched_at)) * 1_000_000_000n
 }
 const latestCredits = ref<OpenAICreditsSnapshot | null>(null)
+const accountCreditsSnapshot = computed(() => props.readOnly ? undefined : readOpenAIOAuthResourceSnapshot(props.account, 'codex_credits_snapshot'))
 let previousAccountUsageSnapshot: OpenAICreditsSnapshot | null | undefined
 watch(
-  () => [props.account.id, readOpenAIOAuthResourceSnapshot(props.account, 'codex_credits_snapshot'), props.usageCreditsSnapshot, data.value] as const,
+  () => [props.account.id, accountCreditsSnapshot.value, props.usageCreditsSnapshot, data.value] as const,
   ([id, cached, usage, live], previous) => {
     if (previous && id !== previous[0]) {
       latestCredits.value = null
@@ -353,7 +393,7 @@ watch(
 const creditsLabel = computed(() => {
   const credits = props.account.platform === 'openai' && props.account.type === 'oauth' && latestCredits.value
     ? latestCredits.value.credits
-    : data.value?.credits ?? readOpenAIOAuthResourceSnapshot(props.account, 'codex_credits_snapshot')?.credits
+    : data.value?.credits ?? accountCreditsSnapshot.value?.credits
   if (!credits) return null
   if (credits.unlimited === true) return t('admin.accounts.openaiCredits.unlimited')
   const raw = credits.balance
@@ -366,18 +406,27 @@ const creditsLabel = computed(() => {
   return credits.has_credits === true ? t('admin.accounts.openaiCredits.available') : null
 })
 
+const shadowArgs = (): [] | [number] => props.shadowId === undefined ? [] : [props.shadowId]
+
 const toggleCredits = async () => {
-  if (savingCredits.value || loading.value || resetting.value || !supportsOpenAICredits(props.account)) return
+  if (props.readOnly || props.source?.can_set_credits === false || savingCredits.value || loading.value || resetting.value || !supportsOpenAICredits(props.account)) return
   const accountID = props.account.id
   const request = ++creditsGeneration
   const current = () => request === creditsGeneration && props.account.id === accountID
   savingCredits.value = true
   error.value = null
   try {
-    const account = await setOpenAIAllowCredits(accountID, !allowCredits.value)
-    if (!current()) return
-    allowCredits.value = account.extra?.openai_allow_credits === true
-    emit('account-updated', account)
+    if (props.shadowId !== undefined) {
+      const result = await setOpenAIAllowCredits(accountID, !allowCredits.value, props.shadowId)
+      if (!current()) return
+      allowCredits.value = result.allow_credits
+      emit('resources-updated', accountID, false)
+    } else {
+      const account = await setOpenAIAllowCredits(accountID, !allowCredits.value)
+      if (!current()) return
+      allowCredits.value = account.extra?.openai_allow_credits === true
+      emit('account-updated', account)
+    }
   } catch (e) {
     if (current()) error.value = extractErrorMessage(e)
   } finally {
@@ -389,6 +438,7 @@ const isShadow = computed(() => props.account.parent_account_id != null)
 const isExcelShadow = computed(() => isShadow.value && props.account.upstream_protocol === 'excel')
 const isRestrictedShadow = computed(() => isShadow.value && !isExcelShadow.value)
 
+const hasResetCount = computed(() => data.value?.rate_limit_reset_credits != null || (isShadow.value && data.value != null))
 const availableResetCount = computed(() => data.value?.rate_limit_reset_credits?.available_count ?? 0)
 // Prefer the live payload and fall back to the persisted snapshot only when the
 // live state is unknown, so the count and the expirations never come from two
@@ -401,7 +451,7 @@ const resetCreditExpirations = computed(() =>
 )
 const primaryResetCreditExpiry = computed(() => resetCreditExpirations.value[0] ?? '')
 const hiddenResetCreditCount = computed(() => Math.max(resetCreditExpirations.value.length - 1, 0))
-const canReset = computed(() => availableResetCount.value > 0 && !isRestrictedShadow.value)
+const canReset = computed(() => !props.readOnly && props.source?.can_reset_quota !== false && availableResetCount.value > 0 && !isRestrictedShadow.value)
 
 const resetCreditDetailsTitle = computed(() =>
   resetCreditExpirations.value
@@ -489,7 +539,7 @@ const toggleResetCreditDetails = () => {
 }
 
 const handleQuery = async () => {
-  if (loading.value || resetting.value || savingCredits.value) return
+  if (!props.canQuery || loading.value || resetting.value || savingCredits.value) return
   const accountID = props.account.id
   const request = ++generation
   const current = () => request === generation && props.account.id === accountID
@@ -499,7 +549,7 @@ const handleQuery = async () => {
   resetWarning.value = null
   showResetCreditDetails.value = false
   try {
-    const result = await refreshOpenAIQuota(accountID)
+    const result = await refreshOpenAIQuota(accountID, ...shadowArgs())
     if (!current()) return
     hasLiveResult = true
     // The upstream read succeeded even when the snapshot write was rejected, so
@@ -508,9 +558,11 @@ const handleQuery = async () => {
     data.value = result
     if (result.cache_persisted) {
       cachedData.value = result
+      if (result.rate_limit_reset_credits) emit('reset-count-stale', accountID, false)
     } else {
       resetWarning.value = t('admin.accounts.openaiQuotaReset.refreshCachePersistFailed')
     }
+    if (result.cache_persisted || result.credits_cache_persisted) emit('resources-updated', accountID, false)
   } catch (e) {
     if (!current()) return
     error.value = extractErrorMessage(e)
@@ -543,7 +595,7 @@ const confirmReset = async () => {
   resetMessage.value = null
   resetWarning.value = null
   try {
-    const result: OpenAIQuotaResetResult = await resetOpenAIQuota(accountID)
+    const result: OpenAIQuotaResetResult = await resetOpenAIQuota(accountID, ...shadowArgs())
     if (!current()) return
     hasLiveResult = true
     showResetCreditDetails.value = false
@@ -556,7 +608,9 @@ const confirmReset = async () => {
       // unknown instead of letting a second consumption start from stale data.
       data.value = null
     }
+    emit('reset-count-stale', accountID, !result.cache_refreshed || !result.quota?.rate_limit_reset_credits)
     if (result.account) emit('account-updated', result.account)
+    else emit('resources-updated', accountID, true)
 
     if (result.warning_code === 'reset_credit_cache_refresh_failed') {
       resetWarning.value = t('admin.accounts.openaiQuotaReset.resetCacheRefreshFailed')

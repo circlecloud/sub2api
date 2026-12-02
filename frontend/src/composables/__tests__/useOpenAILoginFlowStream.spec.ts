@@ -51,11 +51,13 @@ describe('runOpenAILoginFlowStream', () => {
       'event: done\ndata: {"at":"2026-05-04T00:00:01Z","message":"done"}\n\n'
     ])
     const onEvent = vi.fn()
+    const onTerminal = vi.fn()
 
     const result = await runOpenAILoginFlowStream<{ account: { id: number; name: string } }>({
       path: '/admin/openai/login/create/stream',
       payload: { email: 'login@example.com' },
-      onEvent
+      onEvent,
+      onTerminal
     })
 
     expect(fetch).toHaveBeenCalledWith('/api/v1/admin/openai/login/create/stream', expect.objectContaining({
@@ -72,6 +74,8 @@ describe('runOpenAILoginFlowStream', () => {
     expect(onEvent).toHaveBeenNthCalledWith(1, expect.objectContaining({ type: 'log', phase: 'otp', message: 'waiting' }))
     expect(onEvent).toHaveBeenNthCalledWith(2, expect.objectContaining({ type: 'done', message: 'done' }))
     expect(result.account.id).toBe(123)
+    expect(onTerminal).toHaveBeenCalledOnce()
+    expect(onTerminal.mock.invocationCallOrder[0]).toBeLessThan(onEvent.mock.invocationCallOrder[1])
   })
 
   it('preserves structured log payload types emitted inside log SSE events', async () => {
@@ -99,17 +103,20 @@ describe('runOpenAILoginFlowStream', () => {
       'event: error\ndata: {"message":"failed","reason":"OPENAI_LOGIN_FAILED","metadata":{"step":"otp"}}'
     ])
     const onEvent = vi.fn()
+    const onTerminal = vi.fn()
 
     await expect(runOpenAILoginFlowStream({
       path: '/admin/openai/login/create/stream',
       payload: {},
-      onEvent
+      onEvent,
+      onTerminal
     })).rejects.toMatchObject({
       message: 'failed',
       reason: 'OPENAI_LOGIN_FAILED',
       metadata: { step: 'otp' }
     })
 
+    expect(onTerminal).toHaveBeenCalledOnce()
     expect(onEvent).toHaveBeenCalledTimes(1)
     expect(onEvent).toHaveBeenCalledWith(expect.objectContaining({ type: 'log', message: 'start' }))
   })

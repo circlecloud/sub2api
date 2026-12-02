@@ -40,6 +40,18 @@ vi.mock('@/components/icons/Icon.vue', () => ({
 }))
 
 describe('PlatformTypeBadge', () => {
+  it('uses the Excel protocol segment for SIWC alongside OAuth', async () => {
+    const wrapper = mount(PlatformTypeBadge, { props: { platform: 'openai', type: 'oauth', upstreamProtocol: 'excel' } })
+    const excelClass = wrapper.get('[data-testid="excel-protocol-badge"]').classes()
+    await wrapper.setProps({ upstreamProtocol: 'siwc' })
+    expect(wrapper.get('[data-testid="type-badge"]').text()).toBe('OAuth')
+    expect(wrapper.get('[data-testid="siwc-protocol-badge"]').text()).toBe('SIWC')
+    expect(wrapper.get('[data-testid="siwc-protocol-badge"]').classes()).toEqual(excelClass)
+    await wrapper.setProps({ upstreamProtocol: 'default' })
+    expect(wrapper.find('[data-testid="siwc-protocol-badge"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   beforeEach(() => {
     badgeLocale.value = 'zh'
   })

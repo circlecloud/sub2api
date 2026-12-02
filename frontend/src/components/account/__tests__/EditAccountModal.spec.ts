@@ -13,6 +13,9 @@ import {
   resetPlatformCatalog,
   setPlatformCatalog
 } from '@/constants/platformCatalog'
+import { getGoogleSettings, updateGoogleSettings } from '@/api/admin/settings'
+import { useGoogleSettingsStore } from '@/stores/googleSettings'
+import zhAccountMessages from '@/i18n/locales/zh/admin/accounts'
 
 const { updateAccountMock, checkMixedChannelRiskMock, previewUpstreamGroup, getAvailableModelsMock, syncUpstreamModelsMock, showErrorMock, authIsSimpleMode } = vi.hoisted(() => ({
   updateAccountMock: vi.fn(),
@@ -274,6 +277,18 @@ function buildProxyPoolAccount({
   } as any
 }
 
+function buildSIWCProxyPoolAccount(overrides: Record<string, unknown> = {}) {
+  return {
+    ...buildProxyPoolAccount(),
+    type: 'oauth',
+    parent_account_id: 2,
+    upstream_protocol: 'siwc',
+    quota_dimension: 'global',
+    credentials: { oauth_flow: 'siwc', siwc_authorization_status: 'pending' },
+    ...overrides
+  } as any
+}
+
 function buildOpenAISparkShadowAccount() {
   const account = buildAccount()
   return {
@@ -420,6 +435,7 @@ function mountModal(account = buildAccount(), proxies: any[] = [], renderGroupSe
       groups: []
     },
     global: {
+      ...(idPrefix ? { config: { idPrefix } } : {}),
       stubs: {
         BaseDialog: realDialog ? false : BaseDialogStub,
         Select: realSelect ? false : SelectStub,
@@ -1139,6 +1155,477 @@ describe('EditAccountModal', () => {
     expect(countInput!.element.value).toBe('257')
     expect(concurrencyInput!.element.value).toBe('999')
     expect(wrapper.get('[data-testid="proxy-pool-config-error"]').text()).toBe('admin.accounts.proxyPool.invalidConfig')
+
+    await countInput!.setValue('256')
+    await concurrencyInput!.setValue('256')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock.mock.calls[0]?.[1]?.proxy_pool_config).toEqual({ count: 256, concurrency: 256 })
+    wrapper.unmount()
+  })
+
+  describe('proxy pool submission validation', () => {
+    const invalidValues = [
+      { label: 'fraction', value: 1.5 }, { label: 'negative', value: -1 },
+      { label: 'NaN', value: Number.NaN }, { label: 'positive infinity', value: Infinity },
+      { label: 'negative infinity', value: -Infinity }, { label: 'over maximum', value: 257 }
+    ]
+    const cases = ['ordinary', 'excel', 'siwc'].flatMap(kind => ['count', 'concurrency'].flatMap(field =>
+      invalidValues.map(invalid => ({ kind, field, ...invalid }))
+    ))
+    const buildAccountWithPool = (kind: string, config: { count: number; concurrency: number }) => kind === 'excel'
+      ? { ...buildOpenAISparkShadowAccount(), upstream_protocol: 'excel', quota_dimension: 'global', proxy_id: 9, proxy_pool_config: config }
+      : kind === 'siwc'
+        ? buildSIWCProxyPoolAccount({ proxy_pool_config: config })
+        : { ...buildProxyPoolAccount(), proxy_pool_config: config }
+
+    it.each(cases)('rejects $kind pool $field with $label without updating', async ({ kind, field, value }) => {
+      const config = { count: 1, concurrency: 0, [field]: value }
+      const account = buildAccountWithPool(kind, config)
+      updateAccountMock.mockReset().mockResolvedValue(account)
+      checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+      const wrapper = mountModal(account, proxyPools)
+      await flushPromises()
+      expect(wrapper.get('[data-testid="proxy-pool-config-error"]').text()).toBe('admin.accounts.proxyPool.invalidConfig')
+      await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+      expect(updateAccountMock).not.toHaveBeenCalled()
+      expect(wrapper.emitted('updated')).toBeUndefined()
+      expect(account.proxy_pool_config).toEqual(config)
+      const inputs = wrapper.findAll('input[max="256"]')
+      await inputs[field === 'count' ? 0 : 1]!.setValue('0')
+      await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+      expect(updateAccountMock).toHaveBeenCalledTimes(1)
+      expect(updateAccountMock.mock.calls[0][1].proxy_pool_config).toEqual({ ...config, [field]: 0 })
+      wrapper.unmount()
+    })
+
+    it.each(['count', 'concurrency'])('rejects fractional %s typed into the pool form without changing the draft', async field => {
+      const account = buildAccountWithPool('excel', { count: 1, concurrency: 0 })
+      updateAccountMock.mockReset().mockResolvedValue(account)
+      const wrapper = mountModal(account, proxyPools)
+      await flushPromises()
+      const input = wrapper.findAll<HTMLInputElement>('input[max="256"]')[field === 'count' ? 0 : 1]!
+      await input.setValue('1.5')
+      await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+      expect(input.element.value).toBe('1.5')
+      expect(updateAccountMock).not.toHaveBeenCalled()
+      wrapper.unmount()
+    })
+
+    it.each(['fixed', 'direct', 'unresolved'])('keeps %s proxy behavior independent of hidden pool draft values', async mode => {
+      const account = buildAccountWithPool('excel', { count: 1.5, concurrency: Infinity })
+      updateAccountMock.mockReset().mockResolvedValue(account)
+      const wrapper = mountModal(account, [...proxyPools, { id: 11, name: 'fixed', protocol: 'http' }])
+      await flushPromises()
+      if (mode === 'unresolved') await wrapper.setProps({ proxies: [] })
+      else await wrapper.get('[data-testid="proxy-selector"]').setValue(mode === 'fixed' ? '11' : '')
+      expect(wrapper.find('[data-testid="proxy-pool-config-error"]').exists()).toBe(false)
+      await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+      expect(updateAccountMock).toHaveBeenCalledTimes(1)
+      const payload = updateAccountMock.mock.calls[0][1]
+      expect(payload.proxy_id).toBe(mode === 'unresolved' ? 9 : mode === 'fixed' ? 11 : 0)
+      if (mode === 'unresolved') expect(payload).not.toHaveProperty('proxy_pool_config')
+      else expect(payload.proxy_pool_config).toEqual({ count: 0, concurrency: 0 })
+      wrapper.unmount()
+    })
+  })
+
+  it('does not reuse the original assignment summary after switching pools', async () => {
+    const account = buildProxyPoolAccount({
+      assignment: { assigned_count: 1, status: 'degraded' }
+    })
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account, proxyPools)
+    expectProxyPoolEffectiveConcurrency(wrapper, 8)
+    expect(wrapper.find('[data-testid="proxy-pool-assignment-summary"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="proxy-pool-assignment-status"]').exists()).toBe(true)
+
+    await wrapper.get('[data-testid="proxy-selector"]').setValue('10')
+
+    expectProxyPoolEffectiveConcurrency(wrapper, 64)
+    expect(wrapper.find('[data-testid="proxy-pool-assignment-summary"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="proxy-pool-assignment-status"]').exists()).toBe(false)
+
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+
+    expect(updateAccountMock.mock.calls[0]?.[1]).toMatchObject({
+      proxy_id: 10,
+      proxy_pool_config: { count: 8, concurrency: 8 }
+    })
+    expect(updateAccountMock.mock.calls[0]?.[1]).not.toHaveProperty('effective_concurrency')
+    expect(updateAccountMock.mock.calls[0]?.[1]).not.toHaveProperty('proxy_pool_assignment')
+  })
+
+  describe('SIWC proxy pool editing', () => {
+    beforeEach(() => {
+      updateAccountMock.mockReset()
+      showErrorMock.mockReset()
+      checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    })
+
+    const poolInputs = (wrapper: ReturnType<typeof mountModal>) => {
+      const inputs = wrapper.findAll<HTMLInputElement>('input[max="256"]')
+      expect(inputs).toHaveLength(2)
+      return { count: inputs[0]!, concurrency: inputs[1]! }
+    }
+
+    it.each([
+      { field: 'count', label: zhAccountMessages.accounts.proxyPool.count, description: zhAccountMessages.accounts.proxyPool.balanceHint },
+      { field: 'concurrency', label: zhAccountMessages.accounts.proxyPool.concurrency, description: zhAccountMessages.accounts.proxyPool.concurrencyHint }
+    ])('exposes SIWC $field pool help to keyboard, touch and screen readers', async ({ field, label, description }) => {
+      // 每次 mount 都创建独立 Vue app；为 Teleport 的 useId 关联分配独立前缀。
+      const wrapper = mountModal(buildSIWCProxyPoolAccount(), proxyPools, false, false, true, false, `siwc-pool-${field}`)
+      try {
+        await flushPromises()
+        expect(wrapper.findAll('[data-testid^="siwc-proxy-pool-"]')).toHaveLength(2)
+        const trigger = wrapper.get<HTMLButtonElement>(`[data-testid="siwc-proxy-pool-${field}-help"]`)
+        const input = wrapper.get<HTMLInputElement>(`#edit-account-proxy-pool-${field}`)
+        await input.setValue('4')
+        await wrapper.get('#edit-account-name').setValue('Tooltip draft')
+        expect(trigger.element.tagName).toBe('BUTTON')
+        expect(trigger.attributes('type')).toBe('button')
+        expect(trigger.element.tabIndex).toBe(0)
+        expect(trigger.attributes('aria-label')).toBe(label)
+        const tooltipId = trigger.attributes('aria-controls')
+        const tooltip = document.getElementById(tooltipId)!
+        expect(tooltip).not.toBeNull()
+        expect(tooltip.getAttribute('role')).toBe('tooltip')
+        expect(tooltip.textContent).toContain(description)
+        expect(trigger.attributes('aria-describedby')).toBe(tooltipId)
+        const hint = document.getElementById(input.attributes('aria-describedby'))!
+        expect(hint).not.toBeNull()
+        expect(hint.classList.contains('sr-only')).toBe(true)
+        expect(hint.textContent).toBe(description)
+        if (field === 'concurrency') expect(hint.textContent).toContain('0 = 不限制')
+        expect(tooltip.style.display).toBe('none')
+        trigger.element.focus()
+        await nextTick()
+        expect(document.activeElement).toBe(trigger.element)
+        expect(tooltip.style.display).not.toBe('none')
+        expect(trigger.attributes('aria-expanded')).toBe('true')
+
+        // JSDOM 不合成按钮的键盘/触摸 click，显式回放浏览器的兼容 click。
+        for (const key of ['Enter', ' ']) {
+          await trigger.trigger('keydown', { key })
+          await trigger.trigger('click')
+          expect(tooltip.style.display).not.toBe('none')
+          await trigger.trigger('keydown', { key: 'Escape' })
+          expect(tooltip.style.display).toBe('none')
+          expect(trigger.attributes('aria-expanded')).toBe('false')
+          expect(document.activeElement).toBe(trigger.element)
+          expect(wrapper.emitted('close')).toBeUndefined()
+        }
+
+        input.element.focus()
+        await nextTick()
+        const container = new DOMWrapper(trigger.element.parentElement!)
+        await container.trigger('mouseenter')
+        expect(tooltip.style.display).not.toBe('none')
+        await container.trigger('mouseleave')
+        expect(tooltip.style.display).toBe('none')
+        for (const open of [true, false]) {
+          await trigger.trigger('touchstart')
+          await trigger.trigger('touchend')
+          await trigger.trigger('click')
+          expect(tooltip.style.display !== 'none').toBe(open)
+          expect(trigger.attributes('aria-expanded')).toBe(String(open))
+          await container.trigger('mouseleave')
+          expect(tooltip.style.display !== 'none').toBe(open)
+        }
+        expect(input.element.value).toBe('4')
+        expect(wrapper.get<HTMLInputElement>('#edit-account-name').element.value).toBe('Tooltip draft')
+        expect(updateAccountMock).not.toHaveBeenCalled()
+        expect(wrapper.emitted('close')).toBeUndefined()
+      } finally {
+        wrapper.unmount()
+      }
+    })
+
+    it.each(['count', 'concurrency'])('dismisses hovered SIWC %s help before the real editor on Escape with input focus', async field => {
+      const wrapper = mountModal(buildSIWCProxyPoolAccount(), proxyPools, false, false, true, true, `siwc-hover-escape-${field}`)
+      try {
+        await wrapper.setProps({ onClose: () => { void wrapper.setProps({ show: false }) } })
+        await settleDialogTransitions()
+        const dialog = new DOMWrapper(document.querySelector<HTMLElement>('[aria-modal="true"]')!)
+        expect(dialog.findAll('[data-testid^="siwc-proxy-pool-"]')).toHaveLength(2)
+        const name = dialog.get<HTMLInputElement>('#edit-account-name')
+        const input = dialog.get<HTMLInputElement>(`#edit-account-proxy-pool-${field}`)
+        const trigger = dialog.get<HTMLButtonElement>(`[data-testid="siwc-proxy-pool-${field}-help"]`)
+        const tooltip = document.getElementById(trigger.attributes('aria-controls'))!
+        await name.setValue('Unsaved SIWC hover draft')
+        await input.setValue('4')
+        input.element.focus()
+        await nextTick()
+        await new DOMWrapper(trigger.element.parentElement!).trigger('mouseenter')
+        expect(document.activeElement).toBe(input.element)
+        expect(tooltip.style.display).not.toBe('none')
+        expect(trigger.attributes('aria-expanded')).toBe('true')
+
+        await input.trigger('keydown', { key: 'Escape' })
+        await settleDialogTransitions()
+        expect(wrapper.emitted('close')).toBeUndefined()
+        expect(document.querySelector('[aria-modal="true"]')).toBe(dialog.element)
+        expect(tooltip.style.display).toBe('none')
+        expect(trigger.attributes('aria-expanded')).toBe('false')
+        expect(document.activeElement).toBe(input.element)
+        expect(name.element.value).toBe('Unsaved SIWC hover draft')
+        expect(input.element.value).toBe('4')
+        expect(updateAccountMock).not.toHaveBeenCalled()
+
+        await input.trigger('keydown', { key: 'Escape' })
+        await settleDialogTransitions()
+        expect(wrapper.emitted('close')).toHaveLength(1)
+        expect(document.querySelector('[aria-modal="true"]')).toBeNull()
+      } finally {
+        wrapper.unmount()
+      }
+    })
+
+    it.each(['ordinary', 'siwc'])('saves the default pool count and concurrency for %s accounts', async kind => {
+      const account = kind === 'siwc'
+        ? buildSIWCProxyPoolAccount({ proxy_pool_config: null, proxy_pool_assignment: null })
+        : { ...buildProxyPoolAccount({ assignment: null }), proxy_pool_config: null }
+      updateAccountMock.mockResolvedValue(account)
+      const wrapper = mountModal(account, proxyPools)
+      await flushPromises()
+      const inputs = poolInputs(wrapper)
+      expect(inputs.count.element.value).toBe('1')
+      expect(inputs.concurrency.element.value).toBe('0')
+      expectProxyPoolEffectiveConcurrency(wrapper, 64)
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(updateAccountMock).toHaveBeenCalledWith(account.id, expect.objectContaining({
+        proxy_id: 9, proxy_pool_config: { count: 1, concurrency: 0 }
+      }))
+      expect(account.proxy_pool_config).toBeNull()
+      wrapper.unmount()
+    })
+
+    it('restores SIWC pool inputs and calculates capacity from the current assignment', async () => {
+      const account = buildSIWCProxyPoolAccount({
+        proxy_pool_config: { count: 6, concurrency: 3 },
+        proxy_pool_assignment: { assigned_count: 2, status: 'degraded' }
+      })
+      const wrapper = mountModal(account, proxyPools)
+      await flushPromises()
+      const inputs = poolInputs(wrapper)
+      expect(inputs.count.element.value).toBe('6')
+      expect(inputs.concurrency.element.value).toBe('3')
+      expectProxyPoolEffectiveConcurrency(wrapper, 6)
+      expect(wrapper.get('[data-testid="proxy-pool-assignment-summary"]').text()).toBe('admin.accounts.proxyPool.assigned:2/6')
+      expect(wrapper.get('[data-testid="proxy-pool-assignment-status"]').text()).toBe('admin.accounts.proxyPool.degraded')
+      wrapper.unmount()
+    })
+
+    it('uses the SIWC target count when its assignment count is invalid', async () => {
+      const wrapper = mountModal(buildSIWCProxyPoolAccount({
+        proxy_pool_config: { count: 3, concurrency: 4 },
+        proxy_pool_assignment: { assigned_count: Number.NaN, status: 'degraded' }
+      }), proxyPools)
+      await flushPromises()
+      expectProxyPoolEffectiveConcurrency(wrapper, 12)
+      expect(wrapper.find('[data-testid="proxy-pool-assignment-summary"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="proxy-pool-assignment-status"]').exists()).toBe(false)
+      wrapper.unmount()
+    })
+
+    it('drops the original SIWC assignment feedback when switching pools and saves the edited values', async () => {
+      const account = buildSIWCProxyPoolAccount()
+      updateAccountMock.mockResolvedValue(account)
+      const wrapper = mountModal(account, proxyPools)
+      await flushPromises()
+      expectProxyPoolEffectiveConcurrency(wrapper, 8)
+      await wrapper.get('[data-testid="proxy-selector"]').setValue('10')
+      const inputs = poolInputs(wrapper)
+      await inputs.count.setValue('4')
+      await inputs.concurrency.setValue('3')
+      expectProxyPoolEffectiveConcurrency(wrapper, 12)
+      expect(wrapper.find('[data-testid="proxy-pool-assignment-summary"]').exists()).toBe(false)
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      const payload = updateAccountMock.mock.calls[0]?.[1]
+      expect(payload).toMatchObject({ proxy_id: 10, proxy_pool_config: { count: 4, concurrency: 3 } })
+      expect(payload).not.toHaveProperty('proxy_pool_assignment')
+      expect(payload).not.toHaveProperty('effective_concurrency')
+      expect(account.proxy_pool_config).toEqual({ count: 8, concurrency: 8 })
+      wrapper.unmount()
+    })
+
+    it.each(['count', 'concurrency'])('keeps invalid SIWC %s input until corrected to the upper bound', async field => {
+      const account = buildSIWCProxyPoolAccount()
+      updateAccountMock.mockResolvedValue(account)
+      const wrapper = mountModal(account, proxyPools)
+      await flushPromises()
+      const input = poolInputs(wrapper)[field as 'count' | 'concurrency']
+      for (const value of ['1.5', '-1', '257', '']) {
+        await input.setValue(value)
+        await wrapper.get('form').trigger('submit')
+        await flushPromises()
+        expect(updateAccountMock).not.toHaveBeenCalled()
+        expect(input.element.value).toBe(value)
+        expect(wrapper.get('[data-testid="proxy-pool-config-error"]').text()).toBe('admin.accounts.proxyPool.invalidConfig')
+      }
+      await input.setValue('256')
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(updateAccountMock.mock.calls[0]?.[1]?.proxy_pool_config).toEqual({ count: 8, concurrency: 8, [field]: 256 })
+      wrapper.unmount()
+    })
+
+    it.each(['direct', 'fixed'])('clears SIWC pool settings when selecting %s', async mode => {
+      const account = buildSIWCProxyPoolAccount({ proxy_pool_config: { count: 1.5, concurrency: Infinity } })
+      updateAccountMock.mockResolvedValue(account)
+      const wrapper = mountModal(account, [...proxyPools, { id: 11, name: 'fixed', protocol: 'http' }])
+      await flushPromises()
+      await wrapper.get('[data-testid="proxy-selector"]').setValue(mode === 'fixed' ? '11' : '')
+      expect(wrapper.find('[data-testid="proxy-pool-config-error"]').exists()).toBe(false)
+      expect(wrapper.findAll('input[max="256"]')).toHaveLength(0)
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(updateAccountMock.mock.calls[0]?.[1]).toMatchObject({
+        proxy_id: mode === 'fixed' ? 11 : 0,
+        proxy_pool_config: { count: 0, concurrency: 0 }
+      })
+      wrapper.unmount()
+    })
+
+    it.each(['not loaded', 'unknown ID', 'list disappears'])('preserves SIWC pool configuration when the proxy list is %s', async mode => {
+      const account = buildSIWCProxyPoolAccount()
+      updateAccountMock.mockResolvedValue(account)
+      const wrapper = mountModal(account, mode === 'not loaded' ? [] : mode === 'unknown ID' ? [proxyPools[1]] : proxyPools)
+      await flushPromises()
+      if (mode === 'list disappears') await wrapper.setProps({ proxies: [] })
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(updateAccountMock.mock.calls[0]?.[1]).toMatchObject({ proxy_id: 9 })
+      expect(updateAccountMock.mock.calls[0]?.[1]).not.toHaveProperty('proxy_pool_config')
+      wrapper.unmount()
+    })
+
+    it('restores SIWC pool inputs when the proxy list finishes loading', async () => {
+      const account = buildSIWCProxyPoolAccount()
+      updateAccountMock.mockResolvedValue(account)
+      const wrapper = mountModal(account)
+      await flushPromises()
+      expect(wrapper.findAll('input[max="256"]')).toHaveLength(0)
+      await wrapper.setProps({ proxies: proxyPools })
+      expect(poolInputs(wrapper).count.element.value).toBe('8')
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(updateAccountMock.mock.calls[0]?.[1]?.proxy_pool_config).toEqual({ count: 8, concurrency: 8 })
+      wrapper.unmount()
+    })
+
+    it('omits inherited proxy fields for a Spark shadow', async () => {
+      const account = { ...buildOpenAISparkShadowAccount(), proxy_id: 9 }
+      updateAccountMock.mockResolvedValue(account)
+      const wrapper = mountModal(account, proxyPools)
+      await flushPromises()
+      expect(wrapper.find('[data-testid="proxy-selector"]').exists()).toBe(false)
+      expect(wrapper.findAll('input[max="256"]')).toHaveLength(0)
+      await wrapper.get('#edit-account-name').setValue('Scheduling draft')
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      const payload = updateAccountMock.mock.calls[0]?.[1]
+      expect(payload).toMatchObject({ name: 'Scheduling draft' })
+      expect(payload).not.toHaveProperty('proxy_id')
+      expect(payload).not.toHaveProperty('proxy_pool_config')
+      wrapper.unmount()
+    })
+
+    it('retains SIWC proxy and scheduling drafts after a failed save and retries them', async () => {
+      const account = buildSIWCProxyPoolAccount()
+      updateAccountMock.mockRejectedValueOnce(new Error('synthetic save failure')).mockResolvedValueOnce(account)
+      const wrapper = mountModal(account, proxyPools)
+      await flushPromises()
+      await wrapper.get('#edit-account-name').setValue('Unsaved SIWC')
+      await wrapper.get('#edit-account-notes').setValue('Unsaved notes')
+      await wrapper.get('[data-testid="account-concurrency"]').setValue('24')
+      await wrapper.get('[data-testid="proxy-selector"]').setValue('10')
+      await poolInputs(wrapper).count.setValue('4')
+      await poolInputs(wrapper).concurrency.setValue('3')
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(showErrorMock).toHaveBeenCalledWith('synthetic save failure')
+      expect(wrapper.emitted('close')).toBeUndefined()
+      expect(wrapper.emitted('updated')).toBeUndefined()
+      expect(wrapper.get<HTMLInputElement>('#edit-account-name').element.value).toBe('Unsaved SIWC')
+      expect(wrapper.get<HTMLTextAreaElement>('#edit-account-notes').element.value).toBe('Unsaved notes')
+      expect(wrapper.get<HTMLInputElement>('[data-testid="account-concurrency"]').element.value).toBe('24')
+      expect(wrapper.get<HTMLSelectElement>('[data-testid="proxy-selector"]').element.value).toBe('10')
+      expect(poolInputs(wrapper).count.element.value).toBe('4')
+      expect(poolInputs(wrapper).concurrency.element.value).toBe('3')
+      expect(wrapper.get('[data-tour="account-form-submit"]').attributes('disabled')).toBeUndefined()
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(updateAccountMock).toHaveBeenCalledTimes(2)
+      expect(updateAccountMock.mock.calls[1]?.[1]).toMatchObject({
+        name: 'Unsaved SIWC', notes: 'Unsaved notes', concurrency: 24,
+        proxy_id: 10, proxy_pool_config: { count: 4, concurrency: 3 }
+      })
+      expect(wrapper.emitted('close')).toHaveLength(1)
+      wrapper.unmount()
+    })
+  })
+
+  it('reopening the same account rehydrates the OpenAI whitelist from props', async () => {
+    const account = buildAccount()
+    updateAccountMock.mockReset()
+    checkMixedChannelRiskMock.mockReset()
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+    updateAccountMock.mockResolvedValue(account)
+
+    const wrapper = mountModal(account)
+
+    expect(wrapper.get('[data-testid="model-whitelist-value"]').text()).toBe('gpt-5.2')
+
+    await wrapper.get('[data-testid="rewrite-to-snapshot"]').trigger('click')
+    expect(wrapper.get('[data-testid="model-whitelist-value"]').text()).toBe('gpt-5.2-2025-12-11')
+
+    await wrapper.setProps({ show: false })
+    await wrapper.setProps({ show: true })
+
+    expect(wrapper.get('[data-testid="model-whitelist-value"]').text()).toBe('gpt-5.2')
+
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(updateAccountMock.mock.calls[0]?.[1]?.credentials?.model_mapping).toEqual({
+      'gpt-5.2': 'gpt-5.2'
+    })
+  })
+
+  it('preserves OpenCode Zen account type and endpoints on submit', async () => {
+    const account = buildAccount()
+    account.platform = 'opencode_go'
+    account.credentials = {
+      api_key: 'sk-opencode',
+      account_mode: 'zen',
+      api_protocol: 'adaptive',
+      base_url: 'https://opencode.ai/zen/v1',
+      api_base_urls: {
+        chat_completions: 'https://opencode.ai/zen/v1',
+        anthropic: 'https://opencode.ai/zen',
+        responses: 'https://opencode.ai/zen/v1'
+      },
+      protocol_rules: [
+        { pattern: 'grok-*', protocol: 'responses' },
+        { pattern: 'gpt-*', protocol: 'responses' },
+        { pattern: 'muse-spark-*', protocol: 'responses' },
+        { pattern: 'claude-*', protocol: 'anthropic' },
+        { pattern: 'qwen*', protocol: 'anthropic' }
+      ]
+    }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+
+    const wrapper = mountModal(account)
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
 
     expect(updateAccountMock).toHaveBeenCalledTimes(1)
     expect(updateAccountMock.mock.calls[0]?.[1]?.credentials).toMatchObject({

@@ -4,9 +4,15 @@ package repository
 
 import (
 	"context"
+	"net/url"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/Wei-Shaw/sub2api/ent/setting"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/google/uuid"
+	"github.com/lib/pq"
 	"github.com/stretchr/testify/suite"
 )
 
@@ -24,6 +30,146 @@ func (s *SettingRepoSuite) SetupTest() {
 
 func TestSettingRepoSuite(t *testing.T) {
 	suite.Run(t, new(SettingRepoSuite))
+}
+
+func (s *SettingRepoSuite) TestGetOrCreateValue_Creates() {
+	key := service.SettingKeyOpenAISIWCHostID
+	initial := "urn:uuid:" + uuid.NewString()
+
+	got, err := s.repo.GetOrCreateValue(s.ctx, key, initial)
+	s.Require().NoError(err)
+	s.Require().Equal(initial, got)
+	stored, err := s.repo.Get(s.ctx, key)
+	s.Require().NoError(err)
+	s.Require().Equal(initial, stored.Value)
+}
+
+func (s *SettingRepoSuite) TestGetOrCreateValue_Idempotent() {
+	for _, existing := range []string{"urn:uuid:" + uuid.NewString(), ""} {
+		key := "get_or_create_existing_" + uuid.NewString()
+		s.Require().NoError(s.repo.Set(s.ctx, key, existing))
+		before, err := s.repo.Get(s.ctx, key)
+		s.Require().NoError(err)
+
+		for range 3 {
+			got, err := s.repo.GetOrCreateValue(s.ctx, key, "urn:uuid:"+uuid.NewString())
+			s.Require().NoError(err, "reuse existing value %q", existing)
+			s.Require().Equal(existing, got)
+		}
+
+		after, err := s.repo.Get(s.ctx, key)
+		s.Require().NoError(err)
+		s.Require().Equal(before, after, "initialization must not change the row or its timestamp")
+	}
+}
+
+func (s *SettingRepoSuite) TestGetOrCreateValue_Concurrent() {
+	ctx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
+	defer cancel()
+	// Use the harness's connection pool so callers contend across independent transactions.
+	t := s.T()
+	repo := NewSettingRepository(testEntClient(t)).(*settingRepository)
+	key := "get_or_create_concurrent_" + uuid.NewString()
+	t.Cleanup(func() {
+		if err := repo.Delete(context.Background(), key); err != nil {
+			t.Errorf("delete concurrent setting: %v", err)
+		}
+	})
+
+	const callers = 16
+	type result struct {
+		value string
+		err   error
+	}
+	initials := make([]string, callers)
+	results := make(chan result, callers)
+	start := make(chan struct{})
+	var workers sync.WaitGroup
+	for i := range callers {
+		initials[i] = "urn:uuid:" + uuid.NewString()
+		workers.Add(1)
+		go func(initial string) {
+			defer workers.Done()
+			<-start
+			value, err := repo.GetOrCreateValue(ctx, key, initial)
+			results <- result{value: value, err: err}
+		}(initials[i])
+	}
+	close(start)
+	workers.Wait()
+	close(results)
+
+	stored, err := repo.GetValue(ctx, key)
+	s.Require().NoError(err)
+	s.Require().Contains(initials, stored)
+	for got := range results {
+		s.Require().NoError(got.err)
+		s.Require().Equal(stored, got.value)
+	}
+	count, err := repo.client.Setting.Query().Where(setting.KeyEQ(key)).Count(ctx)
+	s.Require().NoError(err)
+	s.Require().Equal(1, count)
+
+	got, err := repo.GetOrCreateValue(ctx, key, "urn:uuid:"+uuid.NewString())
+	s.Require().NoError(err)
+	s.Require().Equal(stored, got)
+}
+
+func (s *SettingRepoSuite) TestGetOrCreateValue_SIWCGenerateAuthURLReusesHost() {
+	host := "urn:uuid:" + uuid.NewString()
+	s.Require().NoError(s.repo.Set(s.ctx, service.SettingKeyOpenAISIWCHostID, host))
+	account := mustCreateAccount(s.T(), s.repo.client, &service.Account{
+		Name:        "siwc-settings-regression",
+		Platform:    service.PlatformOpenAI,
+		Type:        service.AccountTypeOAuth,
+		Credentials: map[string]any{"oauth_flow": "siwc"},
+	})
+	accounts := NewAccountRepository(s.repo.client, integrationDB, nil)
+	oauth := service.NewOpenAIOAuthService(nil, nil)
+	s.T().Cleanup(oauth.Stop)
+	oauth.SetSIWCDependencies(accounts, s.repo, nil, nil)
+
+	var previousSession string
+	for range 2 {
+		result, err := oauth.GenerateAuthURLForContext(s.ctx, service.OpenAIAuthURLInput{
+			OAuthFlow: "siwc", AccountID: account.ID, AdminID: 20,
+		})
+		s.Require().NoError(err)
+		parsed, err := url.Parse(result.AuthURL)
+		s.Require().NoError(err)
+		s.Require().Equal(host, parsed.Query().Get("ext_agent_host_id"))
+		s.Require().NotEmpty(result.SessionID)
+		s.Require().NotEqual(previousSession, result.SessionID)
+		previousSession = result.SessionID
+	}
+	stored, err := s.repo.GetValue(s.ctx, service.SettingKeyOpenAISIWCHostID)
+	s.Require().NoError(err)
+	s.Require().Equal(host, stored)
+}
+
+func (s *SettingRepoSuite) TestGetOrCreateValue_ContextCanceled() {
+	key := "get_or_create_canceled"
+	s.Require().NoError(s.repo.Set(s.ctx, key, "existing"))
+	ctx, cancel := context.WithCancel(s.ctx)
+	cancel()
+
+	got, err := s.repo.GetOrCreateValue(ctx, key, "replacement")
+	s.Require().ErrorIs(err, context.Canceled)
+	s.Require().Empty(got)
+	stored, err := s.repo.GetValue(s.ctx, key)
+	s.Require().NoError(err)
+	s.Require().Equal("existing", stored)
+}
+
+func (s *SettingRepoSuite) TestGetOrCreateValue_DatabaseError() {
+	key := "get_or_create_db_error"
+	s.Require().NoError(s.repo.Set(s.ctx, key, "existing"))
+
+	got, err := s.repo.GetOrCreateValue(s.ctx, key, "invalid\x00value")
+	var dbErr *pq.Error
+	s.Require().ErrorAs(err, &dbErr)
+	s.Require().Equal(pq.ErrorCode("22021"), dbErr.Code, "PostgreSQL must reject NUL in a text value")
+	s.Require().Empty(got)
 }
 
 func (s *SettingRepoSuite) TestSetAndGetValue() {

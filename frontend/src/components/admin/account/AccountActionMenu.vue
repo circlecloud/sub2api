@@ -11,7 +11,7 @@
       >
         <div class="py-1">
           <template v-if="account">
-            <button @click="$emit('test', account); $emit('close')" class="flex w-full items-center gap-2 px-4 py-2 text-sm hover:bg-gray-100 dark:hover:bg-dark-700">
+            <button :disabled="!canUseAccountInference(account)" :title="isSIWC ? t(siwcInferenceHintKey(account)) : undefined" @click="$emit('test', account); $emit('close')" class="flex w-full items-center gap-2 px-4 py-2 text-sm hover:bg-gray-100 dark:hover:bg-dark-700">
               <Icon name="play" size="sm" class="text-green-500" :stroke-width="2" />
               {{ t('admin.accounts.testConnection') }}
             </button>
@@ -19,7 +19,7 @@
               <Icon name="chart" size="sm" class="text-indigo-500" />
               {{ t('admin.accounts.viewStats') }}
             </button>
-            <button @click="$emit('schedule', account); $emit('close')" class="flex w-full items-center gap-2 px-4 py-2 text-sm hover:bg-gray-100 dark:hover:bg-dark-700">
+            <button :disabled="!canUseAccountInference(account)" :title="isSIWC ? t(siwcInferenceHintKey(account)) : undefined" @click="$emit('schedule', account); $emit('close')" class="flex w-full items-center gap-2 px-4 py-2 text-sm hover:bg-gray-100 dark:hover:bg-dark-700">
               <Icon name="clock" size="sm" class="text-orange-500" />
               {{ t('admin.scheduledTests.schedule') }}
             </button>
@@ -27,12 +27,12 @@
               <Icon name="copy" size="sm" class="text-sky-500" />
               {{ t('admin.accounts.duplicateAccount') }}
             </button>
-            <button v-if="supportsReauth && (!isShadow || isExcelShadow)" @click="$emit('reauth', account); $emit('close')" class="flex w-full items-center gap-2 px-4 py-2 text-sm text-blue-600 hover:bg-gray-100 dark:hover:bg-dark-700">
+            <button v-if="supportsReauth && (!isShadow || isExcelShadow || isSIWC)" @click="$emit('reauth', account); $emit('close')" class="flex w-full items-center gap-2 px-4 py-2 text-sm text-blue-600 hover:bg-gray-100 dark:hover:bg-dark-700">
               <Icon name="link" size="sm" />
               {{ t('admin.accounts.reAuthorize') }}
             </button>
             <button
-              v-if="supportsTokenRefresh && (!isShadow || isExcelShadow)"
+              v-if="supportsTokenRefresh && (!isShadow || isExcelShadow || isSIWC)"
               @click="$emit('refresh-token', account)"
               :title="t('admin.accounts.refreshTokenHint')"
               :disabled="isRefreshTokenDisabled"
@@ -41,7 +41,7 @@
               <Icon name="refresh" size="sm" :class="isRefreshingToken ? 'animate-spin' : ''" />
               {{ isRefreshingToken ? t('common.loading') : t('admin.accounts.refreshToken') }}
             </button>
-            <button v-if="isSIWC" @click="$emit('revoke', account); $emit('close')" class="flex w-full items-center gap-2 px-4 py-2 text-sm text-red-600 hover:bg-gray-100 dark:hover:bg-dark-700">
+            <button v-if="canManageSIWC" @click="$emit('revoke', account); $emit('close')" class="flex w-full items-center gap-2 px-4 py-2 text-sm text-red-600 hover:bg-gray-100 dark:hover:bg-dark-700">
               <Icon name="link" size="sm" />{{ t('admin.accounts.siwc.revoke') }}
             </button>
             <button
@@ -60,6 +60,10 @@
             <button v-if="canCreateExcelShadow" @click="$emit('create-excel-shadow', account); $emit('close')" class="flex w-full items-center gap-2 px-4 py-2 text-sm text-emerald-600 hover:bg-gray-100 dark:hover:bg-dark-700">
               <Icon name="sparkles" size="sm" />
               {{ t('admin.accounts.createExcelShadow') }}
+            </button>
+            <button v-if="canCreateSIWCShadow(account)" type="button" data-testid="siwc-shadow-action" @click="emit('create-siwc-shadow', account); emit('close')" class="flex w-full items-center gap-2 px-4 py-2 text-sm text-blue-600 hover:bg-gray-100 dark:hover:bg-dark-700">
+              <Icon name="link" size="sm" />
+              {{ t('admin.accounts.siwc.createShadow') }}
             </button>
             <button v-if="supportsPrivacy" @click="$emit('set-privacy', account); $emit('close')" class="flex w-full items-center gap-2 px-4 py-2 text-sm text-emerald-600 hover:bg-gray-100 dark:hover:bg-dark-700">
               <Icon name="shield" size="sm" />
@@ -90,7 +94,7 @@ import type { Account } from '@/types'
 import { supportsAccountQuota } from '@/utils/accountQuota'
 import { isOpenAIWebAccount, isWebOAuthClientRefreshSupported } from '@/utils/openaiWebAccount'
 import { intelligenceModelCooldowns } from '@/utils/intelligencePresentation'
-import { isOpenAISiwcAccount, canUseAccountInference, siwcInferenceHintKey } from '@/utils/openaiSiwc'
+import { canCreateSIWCShadow, canManageSIWCAuthorization, canUseAccountInference, isOpenAISiwcAccount, isOpenAISiwcShadow, isUnboundSIWCAccount, siwcInferenceHintKey } from '@/utils/openaiSiwc'
 
 const props = defineProps<{
   show: boolean
@@ -102,7 +106,7 @@ const props = defineProps<{
   bulkRefreshingUsageWindow?: boolean
   bulkOperationRunning?: boolean
 }>()
-const emit = defineEmits(['close', 'test', 'stats', 'schedule', 'duplicate', 'reauth', 'refresh-token', 'refresh-usage-window', 'recover-state', 'reset-quota', 'set-privacy', 'create-spark-shadow', 'create-excel-shadow', 'revoke'])
+const emit = defineEmits(['close', 'test', 'stats', 'schedule', 'duplicate', 'reauth', 'refresh-token', 'refresh-usage-window', 'recover-state', 'reset-quota', 'set-privacy', 'create-spark-shadow', 'create-excel-shadow', 'create-siwc-shadow', 'revoke'])
 const { t } = useI18n()
 const menuRef = ref<HTMLElement | null>(null)
 const { width: viewportWidth, height: viewportHeight } = useWindowSize()
@@ -137,8 +141,9 @@ const updatePosition = () => {
 watch([menuRef, () => props.anchorRect, viewportWidth, viewportHeight], updatePosition, { flush: 'post' })
 useResizeObserver(menuRef, updatePosition)
 
+const isSIWC = computed(() => isOpenAISiwcAccount(props.account))
 const canDuplicate = computed(() => {
-  if (!props.account || props.account.parent_account_id != null) return false
+  if (!props.account || props.account.parent_account_id != null || isUnboundSIWCAccount(props.account)) return false
   return ['apikey', 'upstream', 'bedrock', 'service_account'].includes(props.account.type)
 })
 const now = useNow({ interval: 1000 })
@@ -158,19 +163,25 @@ const isTempUnschedulable = computed(() => props.account?.temp_unschedulable_unt
 const hasRecoverableState = computed(() => {
   return props.account?.status === 'error' || Boolean(isRateLimited.value) || Boolean(isOverloaded.value) || Boolean(isTempUnschedulable.value)
 })
-const supportsTokenRefresh = computed(() => props.account?.type === 'oauth' || props.account?.type === 'setup-token' || isWebOAuthClientRefreshSupported(props.account))
-const supportsReauth = computed(() => supportsTokenRefresh.value || isOpenAIWebAccount(props.account))
+const isUnboundSIWC = computed(() => isUnboundSIWCAccount(props.account))
+const canManageSIWC = computed(() => canManageSIWCAuthorization(props.account))
+const supportsTokenRefresh = computed(() => {
+  if (isSIWC.value) return canManageSIWC.value
+  return !isUnboundSIWC.value && (props.account?.type === 'oauth' || props.account?.type === 'setup-token' || isWebOAuthClientRefreshSupported(props.account))
+})
+const supportsReauth = computed(() => !isUnboundSIWC.value && (supportsTokenRefresh.value || isOpenAIWebAccount(props.account)))
 const isAntigravityOAuth = computed(() => props.account?.platform === 'antigravity' && props.account?.type === 'oauth')
-const isOpenAIOAuth = computed(() => props.account?.platform === 'openai' && props.account?.type === 'oauth')
-// 影子账号(链接型,持 parent_account_id)不持凭据、type 不可变,凭据/隐私类操作对其无效。
+const isOpenAIOAuth = computed(() => props.account?.platform === 'openai' && props.account?.type === 'oauth' && !isSIWC.value && !isUnboundSIWC.value)
 const isShadow = computed(() => props.account?.parent_account_id != null)
 const isExcelShadow = computed(() => isShadow.value && isOpenAIOAuth.value && props.account?.upstream_protocol === 'excel')
-const canCreateExcelShadow = computed(() => !isShadow.value && (isOpenAIOAuth.value || isOpenAIWebAccount(props.account)))
+const canCreateExcelShadow = computed(() => !isUnboundSIWC.value && !isShadow.value && (isOpenAIOAuth.value || isOpenAIWebAccount(props.account)))
 // A "parent" OpenAI OAuth account is one that is NOT itself a shadow (parent_account_id == null)
 const isOpenAIOAuthParent = computed(() => isOpenAIOAuth.value && !isShadow.value)
 const supportsPrivacy = computed(() => (isAntigravityOAuth.value || isOpenAIOAuth.value || isOpenAIWebAccount(props.account)) && !isShadow.value)
 const supportsUsageRefresh = computed(() => {
-  if (!props.account || isSIWC.value) return false
+  if (!props.account) return false
+  if (isSIWC.value) return isOpenAISiwcShadow(props.account) && props.account.siwc_usage_refreshable !== false
+  if (isUnboundSIWC.value) return false
   if (props.account.platform === 'anthropic') {
     return props.account.type === 'oauth' || props.account.type === 'setup-token'
   }

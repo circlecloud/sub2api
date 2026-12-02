@@ -110,11 +110,14 @@ func (r *OpenAITokenRefresher) CacheKey(account *Account) string {
 
 // CanRefresh 检查是否能处理此账号
 func (r *OpenAITokenRefresher) CanRefresh(account *Account) bool {
-	if account.IsCredentialShadow() {
-		return false
+	if account != nil && account.IsOpenAISiwc() {
+		status := account.GetCredential("siwc_authorization_status")
+		return account.IsSIWCShadow() && (status == "authorized" || status == "scope_insufficient") &&
+			openai.ValidSIWCIssuedClientID(account.GetCredential("client_id")) && account.GetCredential("verified_issuer") == openai.SIWCIssuer &&
+			strings.TrimSpace(account.GetCredential("verified_subject")) != "" && strings.TrimSpace(account.GetCredential("refresh_token")) != ""
 	}
 	return account != nil &&
-		!account.IsCredentialShadow() &&
+		!account.IsShadow() &&
 		account.Platform == PlatformOpenAI &&
 		(account.Type == AccountTypeOAuth || IsOpenAIWebAccount(account))
 }
@@ -124,6 +127,13 @@ func (r *OpenAITokenRefresher) CanRefresh(account *Account) bool {
 func (r *OpenAITokenRefresher) NeedsRefresh(account *Account, refreshWindow time.Duration) bool {
 	if account == nil || account.IsOpenAIPersonalAccessToken() {
 		return false
+	}
+	if account.IsOpenAISiwc() {
+		if strings.TrimSpace(account.GetCredential("refresh_token")) == "" {
+			return false
+		}
+		expiresAt := account.GetCredentialAsTime("expires_at")
+		return strings.TrimSpace(account.GetCredential("access_token")) == "" || expiresAt == nil || time.Until(*expiresAt) < refreshWindow
 	}
 	if IsOpenAIWebAccount(account) {
 		return openAIAccountNeedsRefreshForProvider(account, refreshWindow)

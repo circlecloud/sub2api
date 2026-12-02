@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"runtime/debug"
 	"slices"
 	"strconv"
@@ -27,7 +28,7 @@ const (
 	schedulerBucketSetKey          = "sched:buckets"
 	schedulerOutboxWatermarkKey    = "sched:outbox:watermark"
 	schedulerAccountPrefix         = "sched:acc:"
-	schedulerAccountMetaPrefix     = "sched:meta:"
+	schedulerAccountMetaPrefix     = "sched:meta:v3:" // SIWC资格投影；旧记录未命中后回源重建。
 	schedulerAccountLastUsedPrefix = "sched:acc:last_used:"
 	schedulerActivePrefix          = "sched:active:"
 	schedulerReadyPrefix           = "sched:ready:"
@@ -36,7 +37,7 @@ const (
 	schedulerRetiredPrefix         = "sched:retired:"
 	schedulerSnapshotPrefix        = "sched:"
 	schedulerLockPrefix            = "sched:lock:"
-	// 账号精简记录（sched:meta:<id>）的修订号：全局修订号与按平台划分的修订号（前缀后接平台名）。
+	// 账号精简记录（schedulerAccountMetaPrefix + id）的修订号：全局修订号与按平台划分的修订号（前缀后接平台名）。
 	// 改写精简记录后写入所涉平台的修订号；删除记录、改写平台为空或平台发生变化的记录、写入出错时写入全局修订号。
 	// 取值都是新的随机串，读侧只比较是否相等，键丢失后重建也不会与旧取值相同；
 	// Redis 回滚恢复出缓存记录过的旧取值时，由进程内快照缓存的直接复用时长与宽限期兜底。
@@ -1438,7 +1439,14 @@ func decodeCachedAccountPayload(payload string) (*service.Account, error) {
 	if err := json.Unmarshal([]byte(payload), &account); err != nil {
 		return nil, err
 	}
+	removeLegacySIWCSchedulerCatalog(account.Extra)
 	return &account, nil
+}
+
+// Old Redis records can still contain these fields until the next write.
+func removeLegacySIWCSchedulerCatalog(extra map[string]any) {
+	delete(extra, service.OpenAISiwcModelCatalogExtraKey)
+	delete(extra, service.OpenAISiwcModelCatalogRevisionExtraKey)
 }
 
 // schedulerAccountCacheWrite 是一个已编码、待写入的账号载荷。
@@ -1732,6 +1740,12 @@ func marshalSchedulerCacheAccount(account service.Account) ([]byte, []byte, erro
 	// group objects (also repeated in AccountGroups). Keep the caller's graph intact.
 	account.Groups = nil
 	account.AccountGroups = filterSchedulerAccountGroups(account.AccountGroups)
+	_, hasCatalog := account.Extra[service.OpenAISiwcModelCatalogExtraKey]
+	_, hasCatalogRevision := account.Extra[service.OpenAISiwcModelCatalogRevisionExtraKey]
+	if hasCatalog || hasCatalogRevision {
+		account.Extra = maps.Clone(account.Extra)
+		removeLegacySIWCSchedulerCatalog(account.Extra)
+	}
 	fullPayload, err := json.Marshal(account)
 	if err != nil {
 		return nil, nil, fmt.Errorf("marshal account: %w", err)
@@ -1776,6 +1790,13 @@ func (c *schedulerCache) mgetChunked(ctx context.Context, keys []string) ([]any,
 }
 
 func buildSchedulerMetadataAccount(account service.Account) service.Account {
+	credentials := filterSchedulerCredentials(account.Credentials)
+	if account.IsOpenAISiwc() {
+		if credentials == nil {
+			credentials = make(map[string]any)
+		}
+		credentials[service.OpenAISiwcEligibilityCredentialKey] = service.ProjectOpenAISiwcEligibility(&account)
+	}
 	metadata := service.Account{
 		ID:                      account.ID,
 		Name:                    account.Name,
@@ -1800,9 +1821,10 @@ func buildSchedulerMetadataAccount(account service.Account) service.Account {
 		SessionWindowStatus:     account.SessionWindowStatus,
 		ParentAccountID:         account.ParentAccountID,
 		QuotaDimension:          account.QuotaDimension,
+		UpstreamProtocol:        account.UpstreamProtocol,
 		AccountGroups:           filterSchedulerAccountGroups(account.AccountGroups),
 		GroupIDs:                filterSchedulerGroupIDs(account.GroupIDs, account.AccountGroups),
-		Credentials:             filterSchedulerCredentials(account.Credentials),
+		Credentials:             credentials,
 		Extra:                   filterSchedulerExtra(account.Extra),
 	}
 	// Media admission runs on this projection before full-account hydration.

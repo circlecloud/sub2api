@@ -68,6 +68,9 @@ func (s *OpenAIQuotaService) referralAccount(ctx context.Context, id int64, send
 	if a == nil {
 		return nil, ErrAccountNotFound
 	}
+	if !matchesSIWCUsageSourceBinding(ctx, a) {
+		return nil, errSIWCQuotaUnavailable
+	}
 	action := scopedAccountOperation(ctx, "openai.referrals.read")
 	if sending {
 		action = "openai.referrals.invite"
@@ -75,7 +78,10 @@ func (s *OpenAIQuotaService) referralAccount(ctx context.Context, id int64, send
 	if err := scopedAccountAccess(ctx, s.accountRepo, a, action, !sending); err != nil {
 		return nil, err
 	}
-	if a.Platform != PlatformOpenAI || a.Type != AccountTypeOAuth {
+	if a.IsOpenAISiwc() {
+		return nil, ErrOpenAISiwcInferenceUnavailable
+	}
+	if !a.IsOpenAIOAuth() {
 		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_REFERRAL_INVALID_ACCOUNT", "referrals require an OpenAI OAuth account")
 	}
 	if a.IsShadow() {

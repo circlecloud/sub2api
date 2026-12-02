@@ -35,6 +35,9 @@ func AccountAvailableModelDescriptors(ctx context.Context, settingService *Setti
 		return []AvailableModelDescriptor{}
 	}
 
+	if account.IsOpenAISiwc() {
+		return siwcModelDescriptors(siwcConfiguredModelIDs(account))
+	}
 	if account.IsBasispointsExcelShadow() {
 		return excelShadowAvailableModelDescriptors(hydrateExcelModelDefaults(ctx, settingService, account))
 	}
@@ -445,6 +448,9 @@ func AccountAvailableModelIDs(ctx context.Context, settingService *SettingServic
 func AccountAvailableModelsSignature(account *Account) string {
 	if account == nil {
 		return ""
+	}
+	if account.IsOpenAISiwc() {
+		return "siwc|models=" + strings.Join(siwcConfiguredModelIDs(account), ",") + "|mapping=" + stableAccountModelMappingSignature(account.GetModelMapping())
 	}
 	if account.IsBasispointsExcelShadow() {
 		return "excel|plan=" + account.excelParentPlanType + "|mapping=" + stableAccountModelMappingSignature(excelEffectiveModelMapping(account))

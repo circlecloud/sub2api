@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	openaipkg "github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/stretchr/testify/require"
 )
@@ -232,6 +233,135 @@ func TestOpenAIModelListSettings_NilContextUsesBackgroundAndRequestSnapshot(t *t
 	require.Equal(t, 2, repo.getMultipleCalls)
 }
 
+func TestSIWCSettingsModelListSelectsAndSyncsBasicAsFree(t *testing.T) {
+	ctx := t.Context()
+	admin := newSIWCModelListAdminFixture(t)
+	_, basic := admin.addAccount(1, " BaSiC ")
+	_, free := admin.addAccount(2, "free")
+	_, paid := admin.addAccount(3, "plus")
+	_, unknown := admin.addAccount(4, "unknown")
+	_, unrecorded := admin.addAccount(5, "")
+	repo := newKiroTestSettingRepo()
+	repo.data[SettingKeyOpenAISIWCFreeModelIDs] = `["old-free"]`
+	repo.data[SettingKeyOpenAISIWCPaidModelIDs] = `["saved-paid"]`
+	settings := newKiroTestSettingService(repo)
+	fetcher := siwcModelListFetcherFunc(func(_ context.Context, selected *Account) ([]string, error) {
+		require.Equal(t, basic.ID, selected.ID)
+		return []string{"synced-free"}, nil
+	})
+	svc := NewOpenAISIWCModelListService(admin, settings, fetcher)
+
+	candidates, err := svc.SearchCandidates(ctx, "free", "")
+	require.NoError(t, err)
+	require.Equal(t, []int64{basic.ID, free.ID}, openAIModelListServiceCandidateIDs(candidates))
+	candidates, err = svc.SearchCandidates(ctx, "paid", "")
+	require.NoError(t, err)
+	require.Equal(t, []int64{paid.ID, unknown.ID, unrecorded.ID}, openAIModelListServiceCandidateIDs(candidates))
+
+	_, err = svc.Sync(ctx, "paid", basic.ID)
+	require.Equal(t, "SIWC_MODEL_ACCOUNT_TIER", infraerrors.Reason(err))
+	synced, err := svc.Sync(ctx, "free", basic.ID)
+	require.NoError(t, err)
+	require.Equal(t, []string{"synced-free"}, synced)
+
+	readBack := settings.WithSIWCModelListSnapshot(ctx)
+	require.Equal(t, []string{"synced-free"}, settings.SIWCModelIDsForPlan(readBack, "basic"))
+	require.Equal(t, []string{"synced-free"}, settings.SIWCModelIDsForPlan(readBack, "free"))
+	require.Equal(t, []string{"saved-paid"}, settings.SIWCModelIDsForPlan(readBack, "plus"))
+}
+
+func TestSIWCModelIDsForPlanDefaultsAndFallback(t *testing.T) {
+	wantFree := []string{"gpt-5.6-luna", "gpt-5.6-terra", "gpt-6-luna"}
+	wantPaid := []string{
+		"gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-6-astra", "gpt-6-luna",
+		"gpt-6-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-astra", "gpt-6.2-sol",
+	}
+	repo := newKiroTestSettingRepo()
+	repo.data[SettingKeyOpenAIFreeModelIDs] = `["codex-free"]`
+	repo.data[SettingKeyOpenAIExcelPaidModels] = `["excel-paid"]`
+	storedSettings := newKiroTestSettingService(repo)
+	for _, settings := range []*SettingService{nil, storedSettings} {
+		ctx := settings.WithSIWCModelListSnapshot(nil)
+		for _, plan := range []string{" FrEe ", " BaSiC "} {
+			require.Equal(t, wantFree, settings.SIWCModelIDsForPlan(ctx, plan))
+		}
+		for _, plan := range []string{"plus", "unknown", ""} {
+			require.Equal(t, wantPaid, settings.SIWCModelIDsForPlan(ctx, plan))
+		}
+	}
+
+	repo.data[SettingKeyOpenAISIWCFreeModelIDs] = `not-json`
+	repo.data[SettingKeyOpenAISIWCPaidModelIDs] = `[" "]`
+	require.Empty(t, storedSettings.SIWCModelIDsForPlan(nil, "free"))
+	require.Empty(t, storedSettings.SIWCModelIDsForPlan(nil, "plus"))
+	require.Equal(t, `not-json`, repo.data[SettingKeyOpenAISIWCFreeModelIDs])
+	require.Equal(t, `[" "]`, repo.data[SettingKeyOpenAISIWCPaidModelIDs])
+}
+
+func TestSIWCModelIDsForPlanClosesTierWithInvalidStoredID(t *testing.T) {
+	repo := newKiroTestSettingRepo()
+	svc := newKiroTestSettingService(repo)
+	repo.data[SettingKeyOpenAISIWCPaidModelIDs] = `[" z-paid ", "a-paid", "z-paid"]`
+
+	for _, raw := range []string{
+		`["valid","has space"]`,
+		`["valid","gpt-*"]`,
+		`["valid","gpt-?"]`,
+		`["valid","bad\\path"]`,
+		`["valid","bad\u0000id"]`,
+	} {
+		repo.data[SettingKeyOpenAISIWCFreeModelIDs] = raw
+		ctx := svc.WithSIWCModelListSnapshot(t.Context())
+		require.Empty(t, svc.SIWCModelIDsForPlan(ctx, "free"), raw)
+		require.Equal(t, []string{"z-paid", "a-paid"}, svc.SIWCModelIDsForPlan(ctx, "plus"))
+		require.Equal(t, raw, repo.data[SettingKeyOpenAISIWCFreeModelIDs])
+	}
+}
+
+func TestSIWCModelIDsForPlanDoesNotExpandCatalogOnReadError(t *testing.T) {
+	repo := &openAIModelListContextCheckingRepo{
+		kiroTestSettingRepo: newKiroTestSettingRepo(),
+		getMultipleErr:      errors.New("settings temporarily unavailable"),
+	}
+	repo.data[SettingKeyOpenAISIWCFreeModelIDs] = `["configured-free"]`
+	repo.data[SettingKeyOpenAISIWCPaidModelIDs] = `["configured-paid"]`
+	repo.data[SettingKeyOpenAIPaidModelIDs] = `["codex-paid"]`
+	svc := &SettingService{settingRepo: repo}
+	request := svc.WithSIWCModelListSnapshot(t.Context())
+	require.Nil(t, svc.SIWCModelIDsForPlan(request, "free"))
+
+	repo.getMultipleErr = nil
+	require.Nil(t, svc.SIWCModelIDsForPlan(request, "plus"))
+	require.Equal(t, 1, repo.getMultipleCalls)
+
+	nextRequest := svc.WithSIWCModelListSnapshot(t.Context())
+	require.Equal(t, []string{"configured-free"}, svc.SIWCModelIDsForPlan(nextRequest, "free"))
+	require.Equal(t, []string{"configured-paid"}, svc.SIWCModelIDsForPlan(nextRequest, "plus"))
+	require.Equal(t, 2, repo.getMultipleCalls)
+}
+
+func TestSIWCModelIDsForPlanSharesOneCatalogReadPerRequest(t *testing.T) {
+	repo := &openAIModelListContextCheckingRepo{kiroTestSettingRepo: newKiroTestSettingRepo()}
+	settings := &SettingService{settingRepo: repo}
+	repo.data[SettingKeyOpenAISIWCFreeModelIDs] = `["free-v1"]`
+	repo.data[SettingKeyOpenAISIWCPaidModelIDs] = `["paid-v1"]`
+	ctx := settings.WithSIWCModelListSnapshot(t.Context())
+
+	free := settings.SIWCModelIDsForPlan(ctx, "free")
+	require.Equal(t, []string{"free-v1"}, free)
+	free[0] = "mutated"
+	repo.data[SettingKeyOpenAISIWCFreeModelIDs] = `["free-v2"]`
+	repo.data[SettingKeyOpenAISIWCPaidModelIDs] = `["paid-v2"]`
+	require.Equal(t, []string{"free-v1"}, settings.SIWCModelIDsForPlan(ctx, "free"))
+	require.Equal(t, []string{"paid-v1"}, settings.SIWCModelIDsForPlan(settings.WithSIWCModelListSnapshot(ctx), "plus"))
+	require.Equal(t, 1, repo.getMultipleCalls)
+
+	newRequest := settings.WithSIWCModelListSnapshot(t.Context())
+	require.Equal(t, []string{"free-v2"}, settings.SIWCModelIDsForPlan(newRequest, "free"))
+	require.Equal(t, []string{"paid-v2"}, settings.SIWCModelIDsForPlan(newRequest, "plus"))
+	require.Equal(t, 2, repo.getMultipleCalls)
+}
+
 func TestGetAvailableModels_OpenAIOAuthPassthroughExplicitMappingWins(t *testing.T) {
 	ctx := context.Background()
 	groupID := int64(77)
@@ -351,6 +481,7 @@ func newOpenAIModelsListGatewayServiceForTest(accountRepo AccountRepository, set
 type openAIModelListContextCheckingRepo struct {
 	*kiroTestSettingRepo
 	getMultipleCalls int
+	getMultipleErr   error
 }
 
 func (r *openAIModelListContextCheckingRepo) GetMultiple(ctx context.Context, keys []string) (map[string]string, error) {
@@ -358,5 +489,8 @@ func (r *openAIModelListContextCheckingRepo) GetMultiple(ctx context.Context, ke
 		panic("nil context passed to OpenAI model list settings repository")
 	}
 	r.getMultipleCalls++
+	if r.getMultipleErr != nil {
+		return nil, r.getMultipleErr
+	}
 	return r.kiroTestSettingRepo.GetMultiple(ctx, keys)
 }

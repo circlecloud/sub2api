@@ -927,18 +927,22 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     wrapper.unmount()
   })
 
-  it('keeps platform rows on one line and all OpenAI account types together on desktop', async () => {
+  it('uses the wide form layout with responsive platform and account type groups', async () => {
     const wrapper = mountModal()
     const primary = wrapper.get('[data-tour="account-form-platform"]')
-    const groups = primary.element.parentElement!.querySelectorAll(':scope > div')
+    const domestic = wrapper.get('[data-testid="platform-row-cn"]')
+    const aggregators = wrapper.get('[data-testid="platform-row-aggregators"]')
 
-    expect(groups).toHaveLength(3)
-    expect(Array.from(groups, group => group.querySelectorAll(':scope > button').length)).toEqual([7, 4, 3])
-    for (const group of groups) {
-      expect(Array.from(group.classList)).toEqual(expect.arrayContaining([
-      ]))
-      expect(group.classList.contains('flex-wrap')).toBe(false)
-    }
+    expect(wrapper.getComponent(BaseDialogStub).attributes('width')).toBe('wide')
+    expect(primary.classes()).toEqual(expect.arrayContaining(['grid-cols-2', 'sm:grid-cols-4', 'lg:flex-wrap']))
+    expect(domestic.classes()).toEqual(expect.arrayContaining(['grid-cols-2', 'sm:grid-cols-4']))
+    expect(aggregators.classes()).toEqual(expect.arrayContaining(['grid-cols-2', 'sm:flex-wrap']))
+
+    await selectButtonByText(wrapper, 'OpenAI')
+    const accountTypes = wrapper.get('[data-tour="account-form-type"]')
+    expect(accountTypes.classes()).toEqual(expect.arrayContaining(['grid-cols-1', 'sm:grid-cols-2', 'lg:grid-cols-4']))
+    expect(accountTypes.findAll('button')).toHaveLength(4)
+    expect(accountTypes.get('[data-testid="openai-firefly-type-option"]').exists()).toBe(true)
     wrapper.unmount()
   })
 

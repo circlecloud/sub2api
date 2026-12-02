@@ -2848,7 +2848,7 @@
 
       <!-- OpenAI OAuth Model Mapping (仅 OpenAI OAuth) -->
       <div
-        v-if="form.platform === 'openai' && isOAuthFlow && !isOpenAISiwcCreateFlow"
+        v-if="form.platform === 'openai' && isOAuthFlow"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
       >
         <OpenAIOAuthDefaultsFields
@@ -4011,19 +4011,12 @@
         />
       </div>
 
+      <IntelligenceDetectionFields v-model="intelligenceConfig" />
     </form>
 
     <!-- Step 2: OAuth Authorization -->
     <div v-else class="space-y-5">
-      <OpenAISiwcAuthorizationPanel
-        v-if="isOpenAISiwcCreateFlow && siwcPendingAccount"
-        :account="siwcPendingAccount"
-        :proxies="props.proxies"
-        is-new
-        @updated="handleSIWCUpdated"
-        @authorized="handleSIWCAuthorized"
-      />
-      <template v-else-if="form.platform === 'kiro'">
+      <template v-if="form.platform === 'kiro'">
         <KiroOAuthPanel
           v-model:credentials="form.credentials"
           :proxy-id="form.proxy_id"
@@ -4343,7 +4336,7 @@
         </button>
       </div>
       <div v-else class="flex justify-between gap-3">
-        <button @click="step = 1" type="button" class="btn btn-secondary" data-testid="account-oauth-step-back">
+        <button @click="handleBack" type="button" class="btn btn-secondary" data-testid="account-oauth-step-back">
           {{ t('common.back') }}
         </button>
         <button @click="handleClose" type="button" class="btn btn-secondary">
@@ -4871,7 +4864,6 @@ interface Props {
   proxies: Proxy[]
   groups: AdminGroup[]
   bulkOperationRunning?: boolean
-  siwcCopyConfig?: CreateAccountRequest | null
 }
 
 const props = withDefaults(defineProps<Props>(), { bulkOperationRunning: false })
@@ -4949,7 +4941,7 @@ interface TempUnschedRuleForm {
 // State
 const step = ref(1)
 const submitting = ref(false)
-const accountCategory = ref<'oauth-based' | 'siwc' | 'apikey' | 'bedrock' | 'service_account' | 'web' | 'firefly'>('oauth-based') // UI selection for account category
+const accountCategory = ref<'oauth-based' | 'apikey' | 'bedrock' | 'service_account' | 'web' | 'firefly'>('oauth-based') // UI selection for account category
 const addMethod = ref<AddMethod>('oauth') // For oauth-based: 'oauth' or 'setup-token'
 const apiKeyBaseUrl = ref('https://api.anthropic.com')
 const apiKeyValue = ref('')
@@ -5825,26 +5817,53 @@ const tempUnschedPresets = computed(() => [
   }
 ])
 
-const form = reactive({
-  name: '',
-  notes: '',
-  platform: 'anthropic' as AccountPlatform,
-  type: 'oauth' as AccountType, // Will be 'oauth', 'setup-token', or 'apikey'
-  credentials: {} as Record<string, unknown>,
-  proxy_id: null as number | null,
-  concurrency: 10,
-  load_factor: null as number | null,
-  priority: 1,
-  rate_multiplier: 1,
-  group_ids: [] as number[],
-  expires_at: null as number | null
+// Helper to check if current type needs OAuth/import second step
+const isOpenAILoginCreateFlow = computed(() => form.platform === 'openai' && accountCategory.value === 'web')
+const oauthFlowKey = computed(() =>
+  isOpenAILoginCreateFlow.value
+    ? `openai-web-create-${openAIWebOAuthClientId.value}`
+    : 'create-oauth-flow'
+)
+const oauthFlowInitialInputMethod = computed<AuthInputMethod | undefined>(() =>
+  isOpenAILoginCreateFlow.value
+    ? (openAIWebOAuthFlowInitialized.value ? oauthInputMethod.value : undefined)
+    : 'manual'
+)
+
+const openAIEmailOtpProxyIdModel = computed({
+  get: () => openAIEmailOtpOAuthProxyId.value,
+  set: (value: number | null) => {
+    openAIEmailOtpOAuthProxyId.value = value
+    writeStoredOpenAIEmailOtpOAuthProxyId(value)
+  }
+})
+const openAIEmailOtpAuthLabel = computed(() =>
+  isOpenAILoginCreateFlow.value ? t('admin.accounts.openaiLogin.emailOtp') : ''
+)
+const openAIEmailOtpDescription = computed(() =>
+  isOpenAILoginCreateFlow.value
+    ? t('admin.accounts.openaiLogin.emailOtp')
+    : t('admin.accounts.oauth.openai.emailOtpOAuthDesc')
+)
+const openAIEmailOtpStartLabel = computed(() => {
+  if (isOpenAIBatchLogin.value) {
+    return t(isOpenAIEmailBatchLogin.value ? 'admin.accounts.openaiLogin.batchCreate.emailStart' : 'admin.accounts.openaiLogin.batchCreate.start', { count: openAIBatchCredentialForm.value?.count ?? 0 })
+  }
+  if (oauthInputMethod.value === 'password_totp') {
+    return isOpenAILoginCreateFlow.value
+      ? t('admin.accounts.openaiLogin.passwordTotp.createButton')
+      : t('admin.accounts.openaiLogin.passwordTotp.createOAuthButton')
+  }
+  return isOpenAILoginCreateFlow.value
+    ? t('admin.accounts.openaiLogin.createButton')
+    : t('admin.accounts.oauth.openai.emailOtpOAuthStart')
 })
 
 const isOAuthFlow = computed(() => {
   if (isOpenAIFireFlyFlow.value) {
     return false
   }
-  if (isOpenAILoginCreateFlow.value || isOpenAISiwcCreateFlow.value) {
+  if (isOpenAILoginCreateFlow.value) {
     return true
   }
   // Antigravity upstream 类型不需要 OAuth 流程
@@ -5873,7 +5892,7 @@ watch([isOpenAIFireFlyFlow, fireflyAuthMode, () => props.show], ([firefly, mode,
   if (!firefly || mode !== 'adobe' || !show) fireflyCookie.value = ''
 })
 const isAccountNameRequiredOnStep1 = computed(
-  () => !(isOpenAIOAuthCreateFlow.value || isOpenAILoginCreateFlow.value || isOpenAISiwcCreateFlow.value || isGrokSSOInputMethod.value)
+  () => !(isOpenAIOAuthCreateFlow.value || isOpenAILoginCreateFlow.value || isGrokSSOInputMethod.value)
 )
 
 const resolveDefaultAllowedModels = (platform: string) => {
@@ -5883,22 +5902,36 @@ const resolveDefaultAllowedModels = (platform: string) => {
   return [...getModelsByPlatform(platform, googleSettingsStore.settings?.antigravity_model_ids)]
 }
 
-const canExchangeCode = computed(() => {
-  const authCode = oauthFlowRef.value?.authCode || ''
-  if (form.platform === 'openai') {
-    return authCode.trim() && openaiOAuth.sessionId.value && !openaiOAuth.loading.value
+const handleOpenAIOAuthAllowedModelsUpdate = (models: string[]) => {
+  openAIOAuthAllowedModelsEdited = true
+  allowedModels.value = models
+}
+
+const loadOpenAIOAuthAvailableModels = async () => {
+  const requestId = ++openAIOAuthInventoryRequest
+  try {
+    const settings = await adminAPI.settings.getOpenAISettings()
+    if (requestId !== openAIOAuthInventoryRequest) return
+    openAIOAuthPaidModels.value = normalizeConfiguredModelIDs(settings.openai_paid_model_ids)
+    openAIWebImageModels.value = normalizeConfiguredModelIDs(settings.openai_web_image_model_ids)
+  } catch {
+    if (requestId === openAIOAuthInventoryRequest) {
+      openAIOAuthPaidModels.value = []
+      openAIWebImageModels.value = []
+    }
   }
-  if (form.platform === 'gemini') {
-    return authCode.trim() && geminiOAuth.sessionId.value && !geminiOAuth.loading.value
-  }
-  if (form.platform === 'antigravity') {
-    return authCode.trim() && antigravityOAuth.sessionId.value && !antigravityOAuth.loading.value
-  }
-  if (form.platform === 'grok') {
-    return authCode.trim() && grokOAuth.sessionId.value && !grokOAuth.loading.value
-  }
-  return authCode.trim() && oauth.sessionId.value && !oauth.loading.value
-})
+}
+
+const initializeFormOnOpen = () => {
+  // Load TLS fingerprint profiles
+  adminAPI.tlsFingerprintProfiles.list()
+    .then(profiles => { tlsFingerprintProfiles.value = profiles.map(p => ({ id: p.id, name: p.name })) })
+    .catch(() => { tlsFingerprintProfiles.value = [] })
+  loadOpenAIOAuthAvailableModels()
+  // Modal opened - fill related models
+  allowedModels.value = resolveDefaultAllowedModels(form.platform)
+  antigravityModelDraft.reset()
+}
 
 // Watchers
 watch(
@@ -6010,7 +6043,7 @@ watch(
     if (newPlatform !== 'gemini' && newPlatform !== 'anthropic' && accountCategory.value === 'service_account') {
       accountCategory.value = 'oauth-based'
     }
-    if (newPlatform !== 'openai' && (accountCategory.value === 'web' || accountCategory.value === 'firefly' || accountCategory.value === 'siwc')) {
+    if (newPlatform !== 'openai' && (accountCategory.value === 'web' || accountCategory.value === 'firefly')) {
       accountCategory.value = 'oauth-based'
     }
     if (newPlatform !== 'anthropic' && accountCategory.value === 'bedrock') {
@@ -6583,6 +6616,9 @@ const submitCreateAccount = async (payload: CreateAccountRequest, isCurrentConte
 
 // Methods
 const resetForm = () => {
+  intelligenceConfig.value = null
+  upstreamRequestIdHeader.value = ''
+  openAIImagesUrlToB64JsonEnabled.value = false
   step.value = 1
   form.name = ''
   form.notes = ''
@@ -6744,7 +6780,13 @@ if (props.show) {
   initializeFormOnOpen()
 }
 
+const handleBack = () => {
+  step.value = 1
+}
+
 const handleClose = () => {
+  resetOpenAIPasswordLoginDrafts()
+  fireflyCookie.value = ''
   antigravityMixedChannelConfirmed.value = false
   clearMixedChannelDialog()
   emit('close')

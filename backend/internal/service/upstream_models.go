@@ -38,6 +38,7 @@ type UpstreamModelMetadata struct {
 	DisplayName              string                     `json:"display_name,omitempty"`
 	Description              string                     `json:"description,omitempty"`
 	Reasoning                *bool                      `json:"reasoning,omitempty"`
+	Capabilities             map[string]bool            `json:"capabilities,omitempty"`
 	DefaultReasoningLevel    string                     `json:"default_reasoning_level,omitempty"`
 	SupportedReasoningLevels []string                   `json:"supported_reasoning_levels,omitempty"`
 	InputModalities          []string                   `json:"input_modalities,omitempty"`
@@ -227,6 +228,19 @@ func (s *AccountTestService) FetchUpstreamSupportedModels(ctx context.Context, a
 // untouched. Original AG thinking capabilities are saved independently, without
 // weakening this complete metadata contract.
 func (s *AccountTestService) SyncUpstreamModelCatalog(ctx context.Context, account *Account) (*UpstreamModelCatalog, error) {
+	if account.IsOpenAISiwc() {
+		if s == nil {
+			return nil, newUpstreamModelSyncConfigError("Account test service is not configured", nil)
+		}
+		_, parent, err := resolveSIWCModelAccount(ctx, s.siwcModelRepo(), account)
+		if err != nil {
+			return nil, err
+		}
+		return &UpstreamModelCatalog{
+			Models:          s.siwcModelSettings().SIWCModelIDsForPlan(ctx, parent.GetOpenAIPlanType()),
+			DiscoverySource: "openai_siwc_settings",
+		}, nil
+	}
 	if isExcelModelDiscoveryAccount(account) {
 		return s.FetchExcelModelCatalog(ctx, account)
 	}
@@ -866,6 +880,14 @@ func (s *AccountTestService) fetchUpstreamModelListWithObservation(ctx context.C
 }
 
 func (s *AccountTestService) fetchUpstreamModelListRequest(ctx context.Context, account *Account) ([]string, []byte, *http.Request, error) {
+	if account.IsOpenAISiwc() {
+		catalog, err := s.SyncUpstreamModelCatalog(ctx, account)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		body, err := siwcModelsListBody(catalog.Models)
+		return catalog.Models, body, nil, err
+	}
 	if s == nil {
 		return nil, nil, nil, newUpstreamModelSyncConfigError("Account test service is not configured", nil)
 	}

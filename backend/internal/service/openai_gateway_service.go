@@ -352,6 +352,9 @@ type OpenAIForwardResult struct {
 	ClientDisconnected          bool
 	StreamEndReason             OpenAIImageStreamEndReason
 
+	// siwcUsageLedger is fixed at dispatch and follows measured usage to settlement.
+	siwcUsageLedger *openAISiwcUsageLedger
+
 	wsReplayInput                []json.RawMessage
 	wsReplayInputExists          bool
 	wsAccountFailoverReplayInput []json.RawMessage
@@ -831,7 +834,7 @@ func (s *OpenAIGatewayService) ResolveChannelMappingAndRestrict(ctx context.Cont
 // MiniMax 等经 OpenAI 网关转发的原生 Responses 上游不识别，注入后会被 400 拒绝，
 // 因此非 OpenAI 平台账号一律不桥接，后续再按账号 → 渠道 → 全局的优先级取开关。
 func (s *OpenAIGatewayService) isCodexImageGenerationBridgeEnabled(ctx context.Context, account *Account, apiKey *APIKey) bool {
-	if account == nil || account.Platform != PlatformOpenAI {
+	if account == nil || account.Platform != PlatformOpenAI || account.IsOpenAISiwc() {
 		return false
 	}
 	if override := account.CodexImageGenerationBridgeOverride(); override != nil {
@@ -1456,6 +1459,13 @@ func (s *OpenAIGatewayService) ShouldRetryOpenAIResponseHeaderTimeoutOnSameAccou
 
 // GetAccessToken gets the access token for an OpenAI account
 func (s *OpenAIGatewayService) GetAccessToken(ctx context.Context, account *Account) (string, string, error) {
+	if account.IsOpenAISiwc() {
+		if s.openAITokenProvider == nil {
+			return "", "", errors.New("SIWC token provider is unavailable")
+		}
+		token, err := s.openAITokenProvider.GetAccessToken(ctx, account)
+		return token, "siwc", err
+	}
 	if account.IsShadow() {
 		credAccount, err := resolveCredentialAccount(ctx, s.accountRepo, account)
 		if err != nil {

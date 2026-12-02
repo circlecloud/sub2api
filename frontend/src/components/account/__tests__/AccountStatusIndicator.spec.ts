@@ -581,6 +581,17 @@ describe('AccountStatusIndicator', () => {
     expect(account.status).toBe('active')
   })
 
+  it('SIWC 使用自身授权，母凭证状态缺省时仍显示本行真实状态', async () => {
+    const account = makeAccount({ platform: 'openai', type: 'oauth', upstream_protocol: 'siwc', parent_account_id: 2, quota_dimension: 'global' })
+    const wrapper = mount(AccountStatusIndicator, { props: { account } })
+    expect(wrapper.find('[data-testid="parent-credential-status"]').exists()).toBe(false)
+    expect(wrapper.get('.badge-success').text()).toBe('admin.accounts.status.active')
+
+    await wrapper.setProps({ account: { ...account, status: 'error', error_message: 'SIWC authorization revoked' } })
+    expect(wrapper.find('[data-testid="parent-credential-status"]').exists()).toBe(false)
+    expect(tooltipFor(wrapper.get('[data-testid="account-credential-status"] button')).textContent).toContain('SIWC authorization revoked')
+  })
+
   it('Excel 继承母错误时只展示诊断问号，恢复后移除错误', async () => {
     const account = makeAccount({
       platform: 'openai', upstream_protocol: 'excel', parent_account_id: 100,

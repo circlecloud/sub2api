@@ -201,6 +201,13 @@ func (q *OpenAIOAuthRecoveryQueue) process(ctx context.Context, task openAIOAuth
 		return nil
 	}
 
+	if account.IsOpenAISiwc() {
+		if q.refreshAPI == nil || q.refresher == nil {
+			return errors.New("SIWC recovery requires the unified refresh API")
+		}
+		_, err := q.refreshAPI.RefreshIfNeeded(ctx, account, &forcedOAuthRecoveryRefresher{OAuthRefreshExecutor: q.refresher}, 0)
+		return err
+	}
 	tempUntil := q.recoveryTempUntil()
 	reason := openAIOAuthRecoveryQueueReason(task.trigger)
 	if err := q.accountRepo.SetTempUnschedulable(ctx, account.ID, tempUntil, reason); err != nil {
@@ -319,6 +326,9 @@ func (q *OpenAIOAuthRecoveryQueue) forceRefreshWithRefreshAPI(ctx context.Contex
 		return nil, fmt.Errorf("account is nil")
 	}
 
+	if account.IsOpenAISiwc() {
+		return q.refreshAPI.RefreshIfNeeded(ctx, account, &forcedOAuthRecoveryRefresher{OAuthRefreshExecutor: q.refresher}, 0)
+	}
 	api := q.refreshAPI
 	if api.accountRepo == nil {
 		return nil, fmt.Errorf("oauth refresh api account repository unavailable")

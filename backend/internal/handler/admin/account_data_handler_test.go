@@ -357,9 +357,7 @@ func TestExportDataWithoutProxies(t *testing.T) {
 	require.Nil(t, resp.Data.Accounts[0].ProxyKey)
 }
 
-// TestExportDataExcludesSparkShadow 验证外审第5轮 P1/P2:导出时排除 spark 影子账号
-// (影子无凭据、导入侧强制 credentials 非空,混入会产出无法还原的坏备份),并透出跳过计数。
-func TestExportDataExcludesSparkShadow(t *testing.T) {
+func TestExportDataExcludesShadowsAndInternalIdentity(t *testing.T) {
 	router, adminSvc := setupAccountDataRouter()
 
 	parentID := int64(21)
@@ -377,10 +375,15 @@ func TestExportDataExcludesSparkShadow(t *testing.T) {
 			Name:            "mother (Spark)",
 			Platform:        service.PlatformOpenAI,
 			Type:            service.AccountTypeOAuth,
-			Credentials:     map[string]any{}, // 影子恒空凭据
-			ParentAccountID: &parentID,        // 影子标记
+			Credentials:     map[string]any{},
+			ParentAccountID: &parentID,
 			QuotaDimension:  service.QuotaDimensionSpark,
 			Status:          service.StatusActive,
+		},
+		{
+			ID: 23, Name: "mother (SIWC)", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+			ParentAccountID: &parentID, QuotaDimension: service.QuotaDimensionGlobal, UpstreamProtocol: service.UpstreamProtocolSIWC,
+			Credentials: map[string]any{"oauth_flow": "siwc", "refresh_token": "synthetic-siwc-token"},
 		},
 	}
 
@@ -394,9 +397,10 @@ func TestExportDataExcludesSparkShadow(t *testing.T) {
 	require.Equal(t, 0, resp.Code)
 	require.Len(t, resp.Data.Accounts, 1, "影子应被排除,仅导出母账号")
 	require.Equal(t, "mother", resp.Data.Accounts[0].Name)
-	require.Equal(t, 1, resp.Data.SkippedShadows, "跳过的影子数量应透出")
+	require.Equal(t, 2, resp.Data.SkippedShadows)
 	require.Equal(t, "synthetic-parent-token", resp.Data.Accounts[0].Credentials["access_token"])
 	require.NotContains(t, resp.Data.Accounts[0].Credentials, service.OpenAIAuthorizedIdentityCredentialKey)
+	require.NotContains(t, rec.Body.String(), "synthetic-siwc-token")
 }
 
 func TestExportDataPassesAccountFiltersAndSort(t *testing.T) {
@@ -506,6 +510,37 @@ func TestImportDataAcceptsOpenAIWebAndFireFlyAccounts(t *testing.T) {
 	require.Equal(t, "firefly", adminSvc.createdAccounts[1].Type)
 	require.Empty(t, adminSvc.createdAccounts[1].Credentials)
 	require.NotNil(t, adminSvc.createdAccounts[1].ProxyID)
+}
+
+func TestSIWCDataImportRequiresIndividualAuthorization(t *testing.T) {
+	router, svc := setupAccountDataRouter()
+	payload := map[string]any{
+		"data": DataPayload{
+			Type:    dataType,
+			Version: dataVersion,
+			Proxies: []DataProxy{},
+			Accounts: []DataAccount{{
+				Name:        "synthetic",
+				Platform:    service.PlatformOpenAI,
+				Type:        service.AccountTypeOAuth,
+				Credentials: map[string]any{"oauth_flow": "siwc"},
+			}},
+		},
+		"skip_default_group_bind": true,
+	}
+	body, err := json.Marshal(payload)
+	require.NoError(t, err)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/data", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, req)
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	require.Empty(t, svc.createdAccounts)
+	var resp struct {
+		Data DataImportResult `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &resp))
+	require.Equal(t, 1, resp.Data.AccountFailed)
 }
 
 func TestAdminAccountContractsRejectUnsupportedType(t *testing.T) {

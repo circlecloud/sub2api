@@ -217,6 +217,9 @@ func compositePlatformReplaySafe(c *gin.Context, streamStarted, forcedAccount, p
 // A true result transfers ownership to the dispatcher: callers MUST return
 // without writing, aborting, marking the group failed, or switching groups.
 func tryYieldCompositePlatform(c *gin.Context, failure error, streamStarted, forcedAccount, partialResult bool) bool {
+	if service.OpenAISiwcRequestSelected(c) {
+		return false
+	}
 	if !compositePlatformReplaySafe(c, streamStarted, forcedAccount, partialResult) || failure == nil ||
 		errors.Is(failure, context.Canceled) || errors.Is(failure, context.DeadlineExceeded) {
 		return false

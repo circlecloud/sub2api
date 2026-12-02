@@ -84,7 +84,7 @@ func newAdminTimeRangeRouter(t *testing.T) (*gin.Engine, *adminTimeRangeRepo) {
 		ranges: make(map[string][2]time.Time), filters: make(map[string]usagestats.UsageLogFilters), calls: make(map[string]int),
 	}
 	usage := NewUsageHandler(service.NewUsageService(repo, nil, nil, nil), nil, nil, nil)
-	dashboard := NewDashboardHandler(service.NewDashboardService(repo, nil, nil, nil), nil)
+	dashboard := NewDashboardHandler(service.NewDashboardService(repo, nil, nil, nil), nil, nil)
 	router := gin.New()
 	router.GET("/usage", usage.List)
 	router.GET("/stats", usage.Stats)

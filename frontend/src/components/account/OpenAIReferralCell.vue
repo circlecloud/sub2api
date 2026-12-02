@@ -31,7 +31,7 @@
               {{ t('admin.accounts.openaiQuotaReset.points') }} {{ creditsDisplay }}
             </p>
           </div>
-          <button type="button" data-testid="codex-credits" class="btn btn-secondary btn-sm" :disabled="quotaLoading || sending" :title="creditsButtonTitle" @click="refreshQuota">
+          <button v-if="canQueryQuota !== false" type="button" data-testid="codex-credits" class="btn btn-secondary btn-sm" :disabled="quotaLoading || sending" :title="creditsButtonTitle" @click="refreshQuota">
             {{ quotaLoading ? t('common.loading') : t('common.refresh') }}
           </button>
         </div>
@@ -40,7 +40,7 @@
             <p class="font-medium text-violet-800 dark:text-violet-300">{{ programLabel }}</p>
             <p class="mt-1 text-gray-600 dark:text-gray-300">{{ t('admin.accounts.openaiReferral.available') }} {{ countDisplay }}</p>
           </div>
-          <button type="button" data-testid="referral-refresh" class="btn btn-secondary btn-sm" :disabled="loading || sending" @click="refresh()">
+          <button v-if="canQueryReferral" type="button" data-testid="referral-refresh" class="btn btn-secondary btn-sm" :disabled="loading || sending" @click="refresh()">
             {{ loading ? t('common.loading') : t('common.refresh') }}
           </button>
         </div>
@@ -54,7 +54,7 @@
         <p v-if="fresh && (!eligibility?.should_show || count === null || count <= 0)" class="text-sm text-amber-700 dark:text-amber-400">
           {{ t('admin.accounts.openaiReferral.unavailable') }}
         </p>
-        <div>
+        <div v-if="canSendInvite !== false">
           <label :for="emailID" class="input-label">{{ t('admin.accounts.openaiReferral.email') }}</label>
           <input
             :id="emailID"
@@ -69,7 +69,7 @@
             data-testid="referral-email"
           />
         </div>
-        <label v-if="needsConsent" class="flex items-start gap-2 text-sm text-gray-600 dark:text-gray-300">
+        <label v-if="canSendInvite !== false && needsConsent" class="flex items-start gap-2 text-sm text-gray-600 dark:text-gray-300">
           <input v-model="confirmed" type="checkbox" class="mt-1" :disabled="sending" data-testid="referral-consent" />
           {{ t('admin.accounts.openaiReferral.consent') }}
         </label>
@@ -81,7 +81,7 @@
       </form>
       <template #footer>
         <button type="button" class="btn btn-secondary" :disabled="sending" @click="closeDialog">{{ t('common.close') }}</button>
-        <button type="submit" :form="formID" class="btn btn-primary" :disabled="!canSend" data-testid="referral-send">
+        <button v-if="canSendInvite !== false" type="submit" :form="formID" class="btn btn-primary" :disabled="!canSend" data-testid="referral-send">
           {{ sending ? t('admin.accounts.openaiReferral.sending') : t('admin.accounts.openaiReferral.send') }}
         </button>
       </template>
@@ -92,16 +92,23 @@
 <script setup lang="ts">
 import { computed, ref, watch, onBeforeUnmount } from 'vue'
 import { useI18n } from 'vue-i18n'
-import type { Account } from '@/types'
-import { readOpenAIOAuthResourceSnapshot } from '@/utils/openaiWebAccount'
+import { readOpenAIOAuthResourceSnapshot, type OpenAIUsageResourceAccount } from '@/utils/openaiWebAccount'
 import type { OpenAIReferralEligibility } from '@/types/openaiReferrals'
 import { refreshOpenAIQuota, refreshOpenAIReferrals, sendOpenAIReferralInvite, type OpenAIQuotaUsage } from '@/api/admin/accounts'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 
-const props = defineProps<{ account: Account }>()
+const props = withDefaults(defineProps<{
+  account: OpenAIUsageResourceAccount
+  shadowId?: number
+  canSendInvite?: boolean
+  canQueryQuota?: boolean
+  canQueryReferral?: boolean
+}>(), { canSendInvite: true, canQueryQuota: true, canQueryReferral: true })
+const emit = defineEmits<{ 'resources-updated': [] }>()
+const shadowArgs = (): [] | [number] => props.shadowId === undefined ? [] : [props.shadowId]
 let quotaGeneration = 0
 let hasLiveCredits = false
-onBeforeUnmount(() => { ++quotaGeneration })
+onBeforeUnmount(() => { ++quotaGeneration; ++generation })
 const { t } = useI18n()
 const eligibility = ref<OpenAIReferralEligibility | null>(readOpenAIOAuthResourceSnapshot(props.account, 'codex_referral_snapshot') ?? null)
 const show = ref(false)
@@ -118,7 +125,7 @@ const creditsData = ref<{ credits: NonNullable<OpenAIQuotaUsage['credits']>; fet
 let generation = 0
 let hasLiveEligibility = false
 
-function readCachedCredits(account: Account) {
+function readCachedCredits(account: OpenAIUsageResourceAccount) {
   const snapshot = readOpenAIOAuthResourceSnapshot(account, 'codex_credits_snapshot')
   const credits = snapshot?.credits
   if (!credits || typeof credits.has_credits !== 'boolean' || typeof credits.unlimited !== 'boolean') return null
@@ -143,17 +150,18 @@ const creditsButtonTitle = computed(() => {
 })
 
 async function refreshQuota() {
-  if (quotaLoading.value || sending.value) return
+  if (props.canQueryQuota === false || quotaLoading.value || sending.value) return
   const accountID = props.account.id
   const request = ++quotaGeneration
   const current = () => request === quotaGeneration && props.account.id === accountID
   quotaLoading.value = true
   try {
-    const result = await refreshOpenAIQuota(accountID)
+    const result = await refreshOpenAIQuota(accountID, ...shadowArgs())
     if (!current()) return
     hasLiveCredits = true
     creditsData.value = result.credits ? { credits: result.credits, fetched_at: result.fetched_at } : null
     if (result.credits_cache_persisted === false) warning.value = t('admin.accounts.openaiQuotaReset.pointsCachePersistFailed')
+    if (result.credits_cache_persisted || result.cache_persisted) emit('resources-updated')
   } catch (err) {
     if (current()) warning.value = (err as { message?: string })?.message || t('common.error')
   } finally {
@@ -162,8 +170,9 @@ async function refreshQuota() {
 }
 const isExcelShadow = computed(() => props.account.parent_account_id != null && props.account.platform === 'openai' && props.account.type === 'oauth' && props.account.upstream_protocol === 'excel')
 const isShadow = computed(() => props.account.parent_account_id != null && !isExcelShadow.value)
-const formID = computed(() => `codex-referral-form-${props.account.id}`)
-const emailID = computed(() => `codex-referral-email-${props.account.id}`)
+const rowID = computed(() => props.shadowId ?? props.account.id)
+const formID = computed(() => `codex-referral-form-${rowID.value}`)
+const emailID = computed(() => `codex-referral-email-${rowID.value}`)
 const count = computed(() => {
   const value = eligibility.value?.available_invites
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null
@@ -172,7 +181,7 @@ const countDisplay = computed(() => count.value ?? '—')
 const programLabel = computed(() => t(eligibility.value?.program_id === 'codex_referral_workspace'
   ? 'admin.accounts.openaiReferral.workspace' : 'admin.accounts.openaiReferral.personal'))
 const needsConsent = computed(() => eligibility.value?.requires_explicit_confirmation !== false)
-const canSend = computed(() => fresh.value && !isShadow.value && !loading.value && !sending.value
+const canSend = computed(() => props.canSendInvite && fresh.value && !isShadow.value && !loading.value && !sending.value
   && eligibility.value?.should_show === true && count.value !== null && count.value > 0
   && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.value.trim()) && (!needsConsent.value || confirmed.value))
 
@@ -195,19 +204,20 @@ function errorMessage(value: unknown, duringSend = false): string {
 }
 
 async function refresh() {
-  if (loading.value || sending.value) return
+  if (!props.canQueryReferral || loading.value || sending.value) return
   const current = generation
   loading.value = true
   fresh.value = false
   error.value = ''
   warning.value = ''
   try {
-    const result = await refreshOpenAIReferrals(props.account.id)
+    const result = await refreshOpenAIReferrals(props.account.id, ...shadowArgs())
     if (current !== generation) return
     hasLiveEligibility = true
     eligibility.value = result.eligibility
     fresh.value = result.eligibility !== null
-    if (!result.cache_persisted) warning.value = t('admin.accounts.openaiReferral.cacheFailed')
+    if (result.cache_persisted) emit('resources-updated')
+    else warning.value = t('admin.accounts.openaiReferral.cacheFailed')
   } catch (err) {
     if (current === generation) error.value = errorMessage(err)
   } finally {
@@ -237,7 +247,7 @@ async function sendInvite() {
   try {
     const result = await sendOpenAIReferralInvite(props.account.id, {
       email: email.value.trim(), program_id: eligibility.value.program_id, confirmed: confirmed.value,
-    })
+    }, ...shadowArgs())
     if (current !== generation) return
     if (!result.sent) throw { code: 'OPENAI_REFERRAL_SEND_UNKNOWN' }
     hasLiveEligibility = true
@@ -246,6 +256,7 @@ async function sendInvite() {
     sentEmail.value = result.email
     email.value = ''
     confirmed.value = false
+    emit('resources-updated')
     if (result.refresh_failed) warning.value = t('admin.accounts.openaiReferral.refreshFailed')
     else if (!result.cache_persisted) warning.value = t('admin.accounts.openaiReferral.cacheFailed')
   } catch (err) {
@@ -266,9 +277,12 @@ watch(() => readOpenAIOAuthResourceSnapshot(props.account, 'codex_credits_snapsh
   creditsData.value = readCachedCredits(props.account)
 })
 
-watch(() => readOpenAIOAuthResourceSnapshot(props.account, 'codex_referral_snapshot'), () => {
-  if (hasLiveEligibility || loading.value || sending.value) return
-  eligibility.value = readOpenAIOAuthResourceSnapshot(props.account, 'codex_referral_snapshot') ?? null
+watch(() => JSON.stringify(readOpenAIOAuthResourceSnapshot(props.account, 'codex_referral_snapshot')), () => {
+  if (loading.value || sending.value) return
+  const snapshot = readOpenAIOAuthResourceSnapshot(props.account, 'codex_referral_snapshot') ?? null
+  if (hasLiveEligibility && props.shadowId === undefined && !props.account.siwc_shadow_id) return
+  if (fresh.value && JSON.stringify(snapshot) !== JSON.stringify(eligibility.value)) fresh.value = false
+  eligibility.value = snapshot
 })
 
 watch(email, () => { confirmed.value = false })

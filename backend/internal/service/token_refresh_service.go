@@ -74,6 +74,7 @@ type TokenRefreshService struct {
 	// OpenAI privacy: 刷新成功后检查并设置 training opt-out
 	privacyClientFactory PrivacyClientFactory
 	proxyRepo            ProxyRepository
+	proxyResolver        *ProxyResolver
 
 	stopCh        chan struct{}
 	stopOnce      sync.Once
@@ -749,6 +750,10 @@ func (s *TokenRefreshService) processProviderAccounts(
 					results <- refreshResult{accountID: account.ID, err: errRefreshSkipped}
 					continue
 				}
+				if account.IsOpenAISiwc() && !state.registration.refresher.NeedsRefresh(account, refreshWindow) {
+					results <- refreshResult{accountID: account.ID, err: errRefreshSkipped}
+					continue
+				}
 				err := s.refreshWithRetryWithRateGate(ctx, account, state.registration.refresher, state.registration.executor, refreshWindow, state)
 				state.recordResult(err)
 				results <- refreshResult{accountID: account.ID, err: err}
@@ -903,6 +908,9 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 	refreshWindow time.Duration,
 	gate refreshAttemptGate,
 ) error {
+	if account.IsOpenAISiwc() && (s.refreshAPI == nil || executor == nil) {
+		return errors.New("SIWC requires the unified refresh API")
+	}
 	var lastErr error
 	maxRetries := s.maxRetries()
 
@@ -1037,6 +1045,11 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 		}
 		if errors.Is(err, errRefreshSkipped) {
 			return errRefreshSkipped
+		}
+		// SIWC failure state is already conditionally persisted by its account API.
+		// Keep legacy recovery and unconditional status mutations outside this flow.
+		if account.IsOpenAISiwc() {
+			return err
 		}
 		if isProviderScopedTerminalRefreshError(err) {
 			return err
@@ -1556,6 +1569,9 @@ func isNonRetryableRefreshError(err error) bool {
 // ensureOpenAIPrivacy 检查 OpenAI OAuth 账号是否已设置 privacy_mode，
 // 未设置则调用 disableOpenAITraining 并持久化结果到 Extra。
 func (s *TokenRefreshService) ensureOpenAIPrivacy(ctx context.Context, account *Account) {
+	if account.IsOpenAISiwc() {
+		return
+	}
 	if account.Platform != PlatformOpenAI || account.Type != AccountTypeOAuth {
 		return
 	}

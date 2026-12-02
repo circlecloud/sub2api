@@ -153,6 +153,7 @@ func (s *OpenAIIntelligenceService) runRound(ctx context.Context) {
 	if err != nil {
 		return
 	}
+	accounts, _ = projectSIWCModels(ctx, s.accounts, s.settings, accounts)
 	parentIDs := []int64{}
 	seen := map[int64]bool{}
 	for i := range accounts {

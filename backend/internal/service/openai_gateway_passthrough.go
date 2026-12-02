@@ -570,7 +570,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	serviceTier := extractOpenAIServiceTierFromBody(body)
 	s.bindHTTPResponseAccount(ctx, c, account, responseID)
 
-	if account.ParentAccountID != nil && !(account.Platform == PlatformOpenAI && IsOpenAIChatGPTCodexAccount(account) && !account.IsShadow()) {
+	if account.IsCredentialShadow() {
 		notifyOpenAIAutoReset(*account.ParentAccountID)
 	}
 

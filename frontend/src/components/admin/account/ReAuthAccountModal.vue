@@ -124,6 +124,7 @@
         </div>
       </div>
 
+      <OpenAISiwcAuthorizationPanel v-if="isSIWC" :account="account" :proxies="props.proxies" :managed="managedSIWC" :managed-active="siwcLoginActive" :managed-running="siwcLoginRunning" :managed-account-id="siwcLoginAccountId" @start-login="emit('start-siwc-login', $event)" @view-login="emit('view-siwc-login')" @updated="emit('updated', $event)" @authorized="handleSIWCAuthorized" />
       <!-- Kiro Auth -->
       <div v-else-if="isKiro" class="space-y-4">
         <fieldset class="rounded-lg border border-[#b07fff] bg-[#211d25] p-4 text-[#ffffff]" data-testid="reauth-kiro-method-selector">
@@ -361,7 +362,7 @@
           </button>
         </div>
         <button
-          v-if="isManualInputMethod"
+          v-if="!isSIWC && isManualInputMethod"
           type="button"
           :disabled="!canExchangeCode"
           class="btn btn-primary"
@@ -449,6 +450,8 @@ import type { Account, Proxy } from '@/types'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import Icon from '@/components/icons/Icon.vue'
 import OAuthAuthorizationFlow from '@/components/account/OAuthAuthorizationFlow.vue'
+import OpenAISiwcAuthorizationPanel from '@/components/account/OpenAISiwcAuthorizationPanel.vue'
+import { isOpenAISiwcAccount } from '@/utils/openaiSiwc'
 import KiroOAuthPanel from '@/components/account/KiroOAuthPanel.vue'
 import KiroTokenImportPanel from '@/components/account/KiroTokenImportPanel.vue'
 import OpenAILoginFlowLogModal from '@/components/admin/account/OpenAILoginFlowLogModal.vue'
@@ -476,12 +479,26 @@ interface OAuthFlowExposed {
 interface Props {
   show: boolean
   account: Account | null
+  proxies?: Proxy[]
+  managedSIWC?: boolean
+  siwcLoginActive?: boolean
+  siwcLoginRunning?: boolean
+  siwcLoginAccountId?: number | null
 }
 
-const props = defineProps<Props>()
+const props = withDefaults(defineProps<Props>(), {
+  proxies: () => [],
+  managedSIWC: false,
+  siwcLoginActive: false,
+  siwcLoginRunning: false,
+  siwcLoginAccountId: null
+})
 const emit = defineEmits<{
   close: []
   reauthorized: [account: Account]
+  updated: [account: Account]
+  'start-siwc-login': [request: { account: Account; payload: Record<string, unknown> }]
+  'view-siwc-login': []
 }>()
 
 const appStore = useAppStore()
@@ -540,6 +557,12 @@ const kiroCredentials = ref<Record<string, unknown>>({})
 const kiroAuthorizing = ref(false)
 
 // Computed - check platform
+const isSIWC = computed(() => isOpenAISiwcAccount(props.account))
+const handleSIWCAuthorized = (account: Account) => {
+  appStore.showSuccess(t('admin.accounts.siwc.authorizationComplete'))
+  emit('reauthorized', account)
+  handleClose()
+}
 const isOpenAI = computed(() => props.account?.platform === 'openai')
 const isOpenAIWeb = computed(() => props.account?.platform === 'openai' && props.account?.type === 'web')
 const isOpenAILogin = computed(() => isOpenAIWebAccount(props.account))

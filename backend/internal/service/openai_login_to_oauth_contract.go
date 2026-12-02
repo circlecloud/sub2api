@@ -34,6 +34,7 @@ type OpenAILoginToOAuthInput struct {
 type OpenAILoginCreateOAuthInput struct {
 	OAuthFlow      string                      `json:"oauth_flow,omitempty"`
 	AccountID      int64                       `json:"account_id,omitempty"`
+	CreateShadow   *SIWCCreateShadowInput      `json:"create_shadow,omitempty"`
 	AdminID        int64                       `json:"-"`
 	LoginMethod    string                      `json:"login_method,omitempty"`
 	TOTPSecret     string                      `json:"totp_secret,omitempty"`
@@ -123,6 +124,12 @@ type OpenAILoginToOAuthAuthorizeInput struct {
 	ManualOTPProvider OpenAIEmailOTPManualProvider
 }
 
+type OpenAILoginToOAuthAuthorizeResult struct {
+	Code               string
+	State              string
+	RedirectURL        string
+	CandidateClientIDs []string
+}
 
 type OpenAILoginToOAuthClient interface {
 	AuthorizeOAuthFromLoginSession(ctx context.Context, input OpenAILoginToOAuthAuthorizeInput) (*OpenAILoginToOAuthAuthorizeResult, error)

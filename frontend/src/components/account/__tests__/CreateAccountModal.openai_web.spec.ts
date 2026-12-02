@@ -9,9 +9,9 @@ import type { OpenAILoginCreateSettings } from '@/composables/useOpenAILogin'
 const {
   createAccountMock,
   updateAccountMock,
-  cancelSIWCDraftMock,
   showErrorMock,
   showSuccessMock,
+  showWarningMock,
   checkMixedChannelRiskMock,
   getWebSearchEmulationConfigMock,
   getSettingsMock,
@@ -35,9 +35,9 @@ const {
 } = vi.hoisted(() => ({
   createAccountMock: vi.fn(),
   updateAccountMock: vi.fn(),
-  cancelSIWCDraftMock: vi.fn(),
   showErrorMock: vi.fn(),
   showSuccessMock: vi.fn(),
+  showWarningMock: vi.fn(),
   checkMixedChannelRiskMock: vi.fn(),
   getWebSearchEmulationConfigMock: vi.fn(),
   getSettingsMock: vi.fn(),
@@ -71,7 +71,7 @@ vi.mock('@/stores/app', () => ({
     showError: showErrorMock,
     showSuccess: showSuccessMock,
     showInfo: vi.fn(),
-    showWarning: vi.fn()
+    showWarning: showWarningMock
   })
 }))
 
@@ -92,7 +92,6 @@ vi.mock('@/api/admin', () => ({
     accounts: {
       create: createAccountMock,
       update: updateAccountMock,
-      cancelOpenAISiwcDraft: cancelSIWCDraftMock,
       checkMixedChannelRisk: checkMixedChannelRiskMock,
       importCodexSession: importCodexSessionMock
     },
@@ -216,6 +215,7 @@ vi.mock('vue-i18n', async () => {
 })
 
 import CreateAccountModal from '../CreateAccountModal.vue'
+import OAuthAuthorizationFlow from '../OAuthAuthorizationFlow.vue'
 import OpenAIOAuthDefaultsFields from '../OpenAIOAuthDefaultsFields.vue'
 import enAccounts from '@/i18n/locales/en/admin/accounts'
 import zhAccounts from '@/i18n/locales/zh/admin/accounts'
@@ -811,9 +811,9 @@ describe('CreateAccountModal', () => {
   beforeEach(() => {
     createAccountMock.mockReset()
     updateAccountMock.mockReset()
-    cancelSIWCDraftMock.mockReset().mockResolvedValue(undefined)
     showErrorMock.mockReset()
     showSuccessMock.mockReset()
+    showWarningMock.mockReset()
     updateAccountMock.mockResolvedValue({ id: 1 })
     checkMixedChannelRiskMock.mockReset()
     getWebSearchEmulationConfigMock.mockReset()
@@ -881,381 +881,6 @@ describe('CreateAccountModal', () => {
     })
     openAILoginCompleteMock.mockResolvedValue({ id: 99 })
     openAILoginCreateMock.mockResolvedValue({ id: 99 })
-  })
-
-  it('authorizes an SIWC configuration copy with its own draft and clears it before a normal create', async () => {
-    const copy = { name: 'Copied SIWC', notes: 'copied notes', platform: 'openai', type: 'oauth', credentials: { oauth_flow: 'siwc', access_token: 'synthetic-source-token' }, proxy_id: 7, proxy_pool_config: { count: 2, concurrency: 3 }, concurrency: 8, load_factor: 4, priority: 6, rate_multiplier: 0, group_ids: [9], expires_at: 1800000123, auto_pause_on_expired: false }
-    createAccountMock.mockImplementationOnce(async payload => ({ id: 41, ...payload }))
-    const wrapper = mountModal({ siwcCopyConfig: copy, proxies: [{ id: 7, name: 'Pool', protocol: 'pool' }] }, { OpenAISiwcAuthorizationPanel: true })
-    await flushPromises()
-    expect((wrapper.vm as any).$.setupState.accountCategory).toBe('siwc')
-    await wrapper.get('form').trigger('submit')
-    await flushPromises()
-    expect(createAccountMock).toHaveBeenCalledWith(expect.objectContaining({ ...copy, credentials: { oauth_flow: 'siwc' }, schedulable: false, siwc_draft_token: expect.stringMatching(/^[a-f0-9]{64}$/) }))
-    expect(wrapper.emitted('created')).toBeUndefined()
-    const panel = wrapper.findComponent({ name: 'OpenAISiwcAuthorizationPanel' })
-    panel.vm.$emit('authorized', authorizedSIWC({ ...panel.props('account'), credentials: { oauth_flow: 'siwc', email: 'new@example.invalid' } }))
-    await flushPromises()
-    expect(wrapper.emitted('created')).toHaveLength(1)
-    expect(updateAccountMock).not.toHaveBeenCalled()
-    expect(cancelSIWCDraftMock).not.toHaveBeenCalled()
-    expect(copy.credentials.access_token).toBe('synthetic-source-token')
-    await wrapper.setProps({ show: false, siwcCopyConfig: null })
-    await wrapper.setProps({ show: true })
-    await flushPromises()
-    const state = (wrapper.vm as any).$.setupState
-    expect(state.form.name).toBe('')
-    expect(state.form.platform).toBe('anthropic')
-    expect(state.form.proxy_id).toBeNull()
-    expect(state.form.group_ids).toEqual([])
-    wrapper.unmount()
-  })
-
-  it('keeps an unauthenticated SIWC draft out of the created-account result', async () => {
-    const wrapper = await openSIWCDraft()
-    expect(wrapper.emitted('created')).toBeUndefined()
-    const panel = wrapper.findComponent({ name: 'OpenAISiwcAuthorizationPanel' })
-    panel.vm.$emit('updated', { ...panel.props('account'), credentials: { oauth_flow: 'siwc', siwc_authorization_status: 'scope_insufficient' } })
-    await flushPromises()
-    expect(wrapper.emitted('created')).toBeUndefined()
-    expect(wrapper.emitted('close')).toBeUndefined()
-    wrapper.unmount()
-  })
-
-  it.each(['close', 'hide', 'unmount', 'provider'])('cancels only its own unauthenticated SIWC draft on %s', async action => {
-    const wrapper = await openSIWCDraft()
-    const token = createAccountMock.mock.calls[0][0].siwc_draft_token
-    if (action === 'close') (wrapper.vm as any).$.setupState.handleClose()
-    else if (action === 'hide') await wrapper.setProps({ show: false })
-    else if (action === 'provider') (wrapper.vm as any).$.setupState.form.platform = 'anthropic'
-    else wrapper.unmount()
-    await flushPromises()
-    expect(cancelSIWCDraftMock).toHaveBeenCalledWith(41, expect.stringMatching(/^[a-f0-9]{64}$/))
-    expect(cancelSIWCDraftMock).toHaveBeenCalledWith(41, token)
-    expect(wrapper.emitted('created')).toBeUndefined()
-    if (action !== 'unmount') wrapper.unmount()
-    expect(cancelSIWCDraftMock).toHaveBeenCalledTimes(1)
-  })
-
-  it('rejects an authorized event without the authoritative SIWC eligibility result', async () => {
-    const wrapper = await openSIWCDraft('My account')
-    const panel = wrapper.findComponent({ name: 'OpenAISiwcAuthorizationPanel' })
-    panel.vm.$emit('authorized', { ...panel.props('account'), credentials: { oauth_flow: 'siwc', siwc_authorization_status: 'authorized', access_token: 'synthetic' } })
-    await flushPromises()
-    expect(wrapper.emitted('created')).toBeUndefined()
-    expect(wrapper.emitted('close')).toBeUndefined()
-    wrapper.unmount()
-  })
-
-  it.each(['missing flow', 'different provider', 'different draft ID'])('ignores a completion for %s', async scenario => {
-    const wrapper = await openSIWCDraft('My account')
-    const panel = wrapper.findComponent({ name: 'OpenAISiwcAuthorizationPanel' })
-    const result = authorizedSIWC({ ...panel.props('account'), credentials: { oauth_flow: 'siwc' } })
-    if (scenario === 'missing flow') delete (result.credentials as Record<string, unknown>).oauth_flow
-    if (scenario === 'different provider') result.platform = 'anthropic'
-    if (scenario === 'different draft ID') result.id = 99
-    panel.vm.$emit('updated', result)
-    panel.vm.$emit('authorized', result)
-    await flushPromises()
-    expect(wrapper.emitted('created')).toBeUndefined()
-    expect(wrapper.emitted('close')).toBeUndefined()
-    expect((wrapper.vm as any).$.setupState.siwcPendingAccount.id).toBe(41)
-    wrapper.unmount()
-    expect(cancelSIWCDraftMock).toHaveBeenCalledWith(41, createAccountMock.mock.calls[0][0].siwc_draft_token)
-  })
-
-  it('creates a disabled SIWC draft before authorization and reuses it after going back', async () => {
-    const draft = { id: 41, name: 'SIWC draft', platform: 'openai', type: 'oauth', credentials: { oauth_flow: 'siwc' }, schedulable: false, proxy_id: 7 }
-    createAccountMock.mockResolvedValue(draft)
-    updateAccountMock.mockImplementationOnce(async (_id, payload) => ({ ...draft, ...payload }))
-    const proxies = [{ id: 9, name: 'Authorization proxy', protocol: 'direct' }]
-    const wrapper = mountModal({ proxies }, { OpenAISiwcAuthorizationPanel: true })
-    await findButtonByText(wrapper, 'OpenAI').trigger('click')
-    await wrapper.get('[data-testid="openai-siwc-type-option"]').trigger('click')
-    await flushPromises()
-    const state = (wrapper.vm as any).$.setupState
-    state.form.name = 'SIWC draft'
-    state.form.proxy_id = 7
-    await wrapper.get('form').trigger('submit')
-    await flushPromises()
-    expect(createAccountMock).toHaveBeenCalledTimes(1)
-    expect(createAccountMock.mock.calls[0][0]).toMatchObject({ platform: 'openai', type: 'oauth', schedulable: false, credentials: { oauth_flow: 'siwc' }, proxy_id: 7 })
-    expect(wrapper.findComponent({ name: 'OpenAISiwcAuthorizationPanel' }).props('account')).toEqual(draft)
-    expect(wrapper.findComponent({ name: 'OpenAISiwcAuthorizationPanel' }).props('proxies')).toEqual(proxies)
-    await wrapper.get('[data-testid="account-oauth-step-back"]').trigger('click')
-    state.form.proxy_id = 9
-    await wrapper.get('form').trigger('submit')
-    await flushPromises()
-    expect(createAccountMock).toHaveBeenCalledTimes(1)
-    expect(updateAccountMock).toHaveBeenCalledWith(41, expect.objectContaining({ proxy_id: 9 }))
-    expect(updateAccountMock).toHaveBeenCalledWith(41, expect.not.objectContaining({ credentials: expect.anything() }))
-    expect(wrapper.findComponent({ name: 'OpenAISiwcAuthorizationPanel' }).props('account').proxy_id).toBe(9)
-    wrapper.unmount()
-  })
-
-  it('creates an SIWC draft with the OAuth fallback when the account name is empty', async () => {
-    const wrapper = await openSIWCDraft()
-    expect(createAccountMock).toHaveBeenCalledWith(expect.objectContaining({ name: 'OpenAI OAuth Account', credentials: { oauth_flow: 'siwc' } }))
-    expect((wrapper.vm as any).$.setupState.form.name).toBe('')
-    expect(wrapper.findComponent({ name: 'OpenAISiwcAuthorizationPanel' }).props('account').name).toBe('OpenAI OAuth Account')
-    wrapper.unmount()
-  })
-
-  it.each(['authorized', 'scope_insufficient'])('saves the claims email as the SIWC name for %s before completing authorization', async status => {
-    const wrapper = await openSIWCDraft()
-    const panel = wrapper.findComponent({ name: 'OpenAISiwcAuthorizationPanel' })
-    const result = { ...panel.props('account'), credentials: { oauth_flow: 'siwc', email: 'claims@example.invalid', siwc_authorization_status: status }, openai_siwc_eligibility: { version: 1, eligible: status === 'authorized', credential_epoch: 'synthetic-epoch' } }
-    let resolve!: (value: unknown) => void
-    updateAccountMock.mockImplementationOnce(() => new Promise(done => { resolve = done }))
-    panel.vm.$emit('updated', result)
-    if (status === 'authorized') panel.vm.$emit('authorized', result)
-    await flushPromises()
-    expect(updateAccountMock).toHaveBeenCalledTimes(1)
-    expect(updateAccountMock).toHaveBeenCalledWith(41, { name: 'claims@example.invalid' })
-    expect(wrapper.emitted('close')).toBeUndefined()
-    expect((wrapper.vm as any).$.setupState.siwcPendingAccount.credentials.email).toBe('claims@example.invalid')
-    resolve({ ...result, name: 'claims@example.invalid' })
-    await flushPromises()
-    expect((wrapper.vm as any).$.setupState.form.name).toBe('claims@example.invalid')
-    expect((wrapper.vm as any).$.setupState.siwcPendingAccount.name).toBe('claims@example.invalid')
-    expect(wrapper.emitted('close')?.length ?? 0).toBe(status === 'authorized' ? 1 : 0)
-    expect(wrapper.emitted('created')?.length ?? 0).toBe(status === 'authorized' ? 1 : 0)
-    wrapper.unmount()
-  })
-
-  it('preserves an explicitly entered SIWC name after claims arrive', async () => {
-    const wrapper = await openSIWCDraft('My SIWC account')
-    const panel = wrapper.findComponent({ name: 'OpenAISiwcAuthorizationPanel' })
-    const result = authorizedSIWC({ ...panel.props('account'), credentials: { oauth_flow: 'siwc', email: 'claims@example.invalid' } })
-    panel.vm.$emit('updated', result)
-    panel.vm.$emit('authorized', result)
-    await flushPromises()
-    expect(updateAccountMock).not.toHaveBeenCalled()
-    expect((wrapper.vm as any).$.setupState.form.name).toBe('My SIWC account')
-    expect(wrapper.emitted('close')).toHaveLength(1)
-    wrapper.unmount()
-  })
-
-  it('keeps the SIWC fallback when claims email is absent despite other email fields', async () => {
-    const wrapper = await openSIWCDraft()
-    const panel = wrapper.findComponent({ name: 'OpenAISiwcAuthorizationPanel' })
-    const result = authorizedSIWC({ ...panel.props('account'), credentials: { oauth_flow: 'siwc', client_email: 'other@example.invalid' }, extra: { email: 'extra@example.invalid', client_email: 'extra-client@example.invalid' } })
-    panel.vm.$emit('updated', result)
-    panel.vm.$emit('authorized', result)
-    await flushPromises()
-    expect(updateAccountMock).not.toHaveBeenCalled()
-    expect((wrapper.vm as any).$.setupState.siwcPendingAccount.name).toBe('OpenAI OAuth Account')
-    expect(wrapper.emitted('close')).toHaveLength(1)
-    wrapper.unmount()
-  })
-
-  it('keeps the SIWC fallback when returning to a draft with only other email fields', async () => {
-    const wrapper = await openSIWCDraft()
-    const panel = wrapper.findComponent({ name: 'OpenAISiwcAuthorizationPanel' })
-    const result = { ...panel.props('account'), credentials: { oauth_flow: 'siwc', client_email: 'other@example.invalid' }, extra: { email: 'extra@example.invalid' } }
-    panel.vm.$emit('updated', result)
-    await flushPromises()
-    expect(updateAccountMock).not.toHaveBeenCalled()
-    await wrapper.get('[data-testid="account-oauth-step-back"]').trigger('click')
-    updateAccountMock.mockResolvedValueOnce(result)
-    await wrapper.get('form').trigger('submit')
-    await flushPromises()
-    expect(updateAccountMock).toHaveBeenCalledWith(41, expect.objectContaining({ name: 'OpenAI OAuth Account' }))
-    expect(createAccountMock).toHaveBeenCalledTimes(1)
-    wrapper.unmount()
-  })
-
-  it('saves an explicit SIWC name after the pending automatic name write settles', async () => {
-    const wrapper = await openSIWCDraft()
-    const panel = wrapper.findComponent({ name: 'OpenAISiwcAuthorizationPanel' })
-    const result = authorizedSIWC({ ...panel.props('account'), credentials: { oauth_flow: 'siwc', email: 'claims@example.invalid' } })
-    let resolveAutomatic!: (value: unknown) => void
-    let resolveExplicit!: (value: unknown) => void
-    updateAccountMock.mockImplementationOnce(() => new Promise(done => { resolveAutomatic = done }))
-      .mockImplementationOnce(() => new Promise(done => { resolveExplicit = done }))
-    panel.vm.$emit('updated', result)
-    panel.vm.$emit('authorized', result)
-    await flushPromises()
-    expect(updateAccountMock).toHaveBeenCalledTimes(1)
-    await wrapper.get('[data-testid="account-oauth-step-back"]').trigger('click')
-    await wrapper.get('[data-tour="account-form-name"]').setValue('My explicit name')
-    await wrapper.get('form').trigger('submit')
-    await flushPromises()
-    expect(updateAccountMock).toHaveBeenCalledTimes(1)
-    expect((wrapper.vm as any).$.setupState.submitting).toBe(true)
-
-    resolveAutomatic({ ...result, name: 'claims@example.invalid' })
-    await flushPromises()
-    expect(updateAccountMock).toHaveBeenCalledTimes(2)
-    expect(updateAccountMock).toHaveBeenLastCalledWith(41, expect.objectContaining({ name: 'My explicit name' }))
-    expect((wrapper.vm as any).$.setupState.form.name).toBe('My explicit name')
-    expect(wrapper.emitted('close')).toBeUndefined()
-    resolveExplicit({ ...result, name: 'My explicit name' })
-    await flushPromises()
-    expect((wrapper.vm as any).$.setupState.siwcPendingAccount.name).toBe('My explicit name')
-    expect(createAccountMock).toHaveBeenCalledTimes(1)
-    wrapper.unmount()
-  })
-
-  it('drops a draft update waiting for its automatic name write after the modal is reopened', async () => {
-    const wrapper = await openSIWCDraft()
-    const panel = wrapper.findComponent({ name: 'OpenAISiwcAuthorizationPanel' })
-    const result = authorizedSIWC({ ...panel.props('account'), credentials: { oauth_flow: 'siwc', email: 'old@example.invalid' } })
-    let resolve!: (value: unknown) => void
-    updateAccountMock.mockImplementationOnce(() => new Promise(done => { resolve = done }))
-    panel.vm.$emit('updated', result)
-    await flushPromises()
-    await wrapper.get('[data-testid="account-oauth-step-back"]').trigger('click')
-    await wrapper.get('[data-tour="account-form-name"]').setValue('Old explicit name')
-    await wrapper.get('form').trigger('submit')
-    await flushPromises()
-    expect(updateAccountMock).toHaveBeenCalledTimes(1)
-    await wrapper.setProps({ show: false })
-    await wrapper.setProps({ show: true })
-    await wrapper.get('[data-tour="account-form-name"]').setValue('Current draft')
-    resolve({ ...result, name: 'old@example.invalid' })
-    await flushPromises()
-    expect(updateAccountMock).toHaveBeenCalledTimes(1)
-    expect((wrapper.vm as any).$.setupState.form.name).toBe('Current draft')
-    expect((wrapper.vm as any).$.setupState.siwcPendingAccount).toBeNull()
-    expect(wrapper.emitted('close')).toBeUndefined()
-    wrapper.unmount()
-  })
-
-  it('preserves a completed SIWC account when closing after its automatic name save fails', async () => {
-    const wrapper = await openSIWCDraft()
-    const panel = wrapper.findComponent({ name: 'OpenAISiwcAuthorizationPanel' })
-    const result = authorizedSIWC({ ...panel.props('account'), credentials: { oauth_flow: 'siwc', email: 'claims@example.invalid' } })
-    updateAccountMock.mockRejectedValueOnce({ message: 'synthetic name update failure' })
-    panel.vm.$emit('updated', result)
-    panel.vm.$emit('authorized', result)
-    await flushPromises()
-    expect(wrapper.emitted('created')).toBeUndefined()
-    ;(wrapper.vm as any).$.setupState.handleClose()
-    await flushPromises()
-    expect(wrapper.emitted('created')).toHaveLength(1)
-    expect(cancelSIWCDraftMock).not.toHaveBeenCalled()
-    wrapper.unmount()
-    expect(cancelSIWCDraftMock).not.toHaveBeenCalled()
-  })
-
-  it('retains authorized credentials after a name save failure and reuses the draft for a manual name', async () => {
-    const wrapper = await openSIWCDraft()
-    const panel = wrapper.findComponent({ name: 'OpenAISiwcAuthorizationPanel' })
-    const result = authorizedSIWC({ ...panel.props('account'), credentials: { oauth_flow: 'siwc', email: `${'x'.repeat(100)}@example.invalid`, access_token: 'synthetic-authorized', siwc_authorization_status: 'authorized' } })
-    updateAccountMock.mockRejectedValueOnce({ message: 'Name exceeds 100 characters' })
-    panel.vm.$emit('updated', result)
-    panel.vm.$emit('authorized', result)
-    await flushPromises()
-    expect(showErrorMock).toHaveBeenCalledWith('admin.accounts.accountName: Name exceeds 100 characters')
-    expect(wrapper.emitted('close')).toBeUndefined()
-    expect((wrapper.vm as any).$.setupState.siwcPendingAccount.credentials).toEqual(result.credentials)
-    expect(createAccountMock).toHaveBeenCalledTimes(1)
-
-    await wrapper.get('[data-testid="account-oauth-step-back"]').trigger('click')
-    await wrapper.get('[data-tour="account-form-name"]').setValue('Short account name')
-    updateAccountMock.mockResolvedValueOnce({ ...result, name: 'Short account name' })
-    await wrapper.get('form').trigger('submit')
-    await flushPromises()
-    expect(updateAccountMock).toHaveBeenLastCalledWith(41, expect.objectContaining({ name: 'Short account name' }))
-    expect(createAccountMock).toHaveBeenCalledTimes(1)
-    const retriedPanel = wrapper.findComponent({ name: 'OpenAISiwcAuthorizationPanel' })
-    retriedPanel.vm.$emit('updated', { ...result, name: 'Short account name' })
-    retriedPanel.vm.$emit('authorized', { ...result, name: 'Short account name' })
-    await flushPromises()
-    expect(updateAccountMock).toHaveBeenCalledTimes(2)
-    expect(wrapper.emitted('close')).toHaveLength(1)
-    wrapper.unmount()
-  })
-
-  it.each(['back', 'reopen'])('ignores a stale SIWC name save after %s', async action => {
-    const wrapper = await openSIWCDraft()
-    const panel = wrapper.findComponent({ name: 'OpenAISiwcAuthorizationPanel' })
-    const result = authorizedSIWC({ ...panel.props('account'), credentials: { oauth_flow: 'siwc', email: 'old@example.invalid' } })
-    let resolve!: (value: unknown) => void
-    updateAccountMock.mockImplementationOnce(() => new Promise(done => { resolve = done }))
-    panel.vm.$emit('updated', result)
-    panel.vm.$emit('authorized', result)
-    await flushPromises()
-    if (action === 'back') {
-      await wrapper.get('[data-testid="account-oauth-step-back"]').trigger('click')
-    } else {
-      await wrapper.setProps({ show: false })
-      await wrapper.setProps({ show: true })
-    }
-    await wrapper.get('[data-tour="account-form-name"]').setValue('Current draft name')
-    resolve({ ...result, name: 'old@example.invalid' })
-    await flushPromises()
-    expect((wrapper.vm as any).$.setupState.form.name).toBe('Current draft name')
-    expect(wrapper.emitted('close')).toBeUndefined()
-    expect(showSuccessMock).not.toHaveBeenCalledWith('admin.accounts.siwc.authorizationComplete')
-    wrapper.unmount()
-  })
-
-  it.each(['close', 'unmount'])('cleans up a late SIWC creation response after %s', async action => {
-    let resolve!: (account: unknown) => void
-    createAccountMock.mockImplementationOnce(() => new Promise(done => { resolve = done }))
-    const wrapper = mountModal({}, { OpenAISiwcAuthorizationPanel: true })
-    await findButtonByText(wrapper, 'OpenAI').trigger('click')
-    await wrapper.get('[data-testid="openai-siwc-type-option"]').trigger('click')
-    await wrapper.get('form').trigger('submit')
-    if (action === 'close') (wrapper.vm as any).$.setupState.handleClose()
-    else wrapper.unmount()
-    resolve({ id: 41, platform: 'openai', type: 'oauth', credentials: { oauth_flow: 'siwc' } })
-    await flushPromises()
-    expect(cancelSIWCDraftMock).toHaveBeenCalledWith(41, createAccountMock.mock.calls[0][0].siwc_draft_token)
-    expect(wrapper.emitted('created')).toBeUndefined()
-    if (action === 'close') wrapper.unmount()
-    expect(cancelSIWCDraftMock).toHaveBeenCalledTimes(1)
-  })
-
-  it.each([true, false].flatMap(oldFirst => [true, false].map(sameId => ({ oldFirst, sameId }))))('isolates stale SIWC draft responses after reopening (old first: $oldFirst, same ID: $sameId)', async ({ oldFirst, sameId }) => {
-    let resolveOld!: (account: unknown) => void
-    let resolveNew!: (account: unknown) => void
-    createAccountMock.mockImplementationOnce(() => new Promise(resolve => { resolveOld = resolve }))
-      .mockImplementationOnce(() => new Promise(resolve => { resolveNew = resolve }))
-    const wrapper = mountModal({}, { OpenAISiwcAuthorizationPanel: true })
-    const state = (wrapper.vm as any).$.setupState
-    await findButtonByText(wrapper, 'OpenAI').trigger('click')
-    await wrapper.get('[data-testid="openai-siwc-type-option"]').trigger('click')
-    state.form.name = 'Old draft'
-    await wrapper.get('form').trigger('submit')
-    expect(state.submitting).toBe(true)
-    await wrapper.setProps({ show: false })
-    await wrapper.setProps({ show: true })
-    await flushPromises()
-    expect(state.submitting).toBe(false)
-    await findButtonByText(wrapper, 'OpenAI').trigger('click')
-    await wrapper.get('[data-testid="openai-siwc-type-option"]').trigger('click')
-    state.form.name = 'New draft'
-    await wrapper.get('form').trigger('submit')
-    const oldDraft = { id: 41, platform: 'openai', type: 'oauth', credentials: { oauth_flow: 'siwc' } }
-    const newDraft = { id: sameId ? 41 : 42, platform: 'openai', type: 'oauth', credentials: { oauth_flow: 'siwc' } }
-    if (oldFirst) {
-      resolveOld(oldDraft)
-      await flushPromises()
-      expect(state.siwcPendingAccount).toBeNull()
-      expect(state.step).toBe(1)
-      expect(state.submitting).toBe(true)
-      resolveNew(newDraft)
-    } else {
-      resolveNew(newDraft)
-      await flushPromises()
-      resolveOld(oldDraft)
-    }
-    await flushPromises()
-    expect(createAccountMock).toHaveBeenCalledTimes(2)
-    expect(state.siwcPendingAccount).toEqual(newDraft)
-    expect(state.step).toBe(2)
-    expect(state.submitting).toBe(false)
-    const oldToken = createAccountMock.mock.calls[0][0].siwc_draft_token
-    const newToken = createAccountMock.mock.calls[1][0].siwc_draft_token
-    expect(oldToken).not.toBe(newToken)
-    expect(cancelSIWCDraftMock).toHaveBeenCalledTimes(1)
-    expect(cancelSIWCDraftMock).toHaveBeenCalledWith(41, oldToken)
-    expect(wrapper.emitted('created')).toBeUndefined()
-    wrapper.unmount()
-    expect(cancelSIWCDraftMock).toHaveBeenLastCalledWith(newDraft.id, newToken)
   })
 
   it('creates Adobe Firefly with only login credentials and clears Cookie when leaving login mode', async () => {

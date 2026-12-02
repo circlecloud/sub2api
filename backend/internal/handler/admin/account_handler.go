@@ -145,7 +145,6 @@ func NewAccountHandler(
 
 // CreateAccountRequest represents create account request
 type CreateAccountRequest struct {
-	SIWCDraftKey            string                          `json:"siwc_draft_token"`
 	Name                    string                          `json:"name" binding:"required_unless=Platform openai"`
 	Notes                   *string                         `json:"notes"`
 	Platform                string                          `json:"platform" binding:"required"`
@@ -259,9 +258,16 @@ type CheckMixedChannelRequest struct {
 	AccountID *int64  `json:"account_id"`
 }
 
+type siwcParentLoginHint struct {
+	Email         string `json:"email"`
+	HasPassword   bool   `json:"has_password"`
+	HasTOTPSecret bool   `json:"has_totp_secret"`
+}
+
 // AccountWithConcurrency extends Account with real-time concurrency info
 type AccountWithConcurrency struct {
 	*dto.Account
+	SIWCParentLogin     *siwcParentLoginHint                `json:"siwc_parent_login,omitempty"`
 	simpleMode          bool                                `json:"-"`
 	CurrentConcurrency  int                                 `json:"current_concurrency"`
 	ProxyPoolAssignment *service.ProxyPoolAssignmentSummary `json:"proxy_pool_assignment,omitempty"`
@@ -493,6 +499,8 @@ func (h *AccountHandler) buildAccountResponseWithRuntime(ctx context.Context, ac
 
 	items := []AccountWithConcurrency{item}
 	enrichShadowParentInfo(items, parents)
+	enrichSIWCShadowUsage(ctx, item.Account, account, parents)
+	setSIWCShadowID(item.Account, h.loadSIWCShadowIDs(ctx, []*service.Account{account}))
 
 	return items[0], nil
 }
@@ -1096,6 +1104,11 @@ func (h *AccountHandler) List(c *gin.Context) {
 	}
 
 	enrichShadowParentInfo(result, parents)
+	shadowIDs := h.loadSIWCShadowIDs(c.Request.Context(), parentAccounts)
+	for i := range result {
+		enrichSIWCShadowUsage(c.Request.Context(), result[i].Account, parentAccounts[i], parents)
+		setSIWCShadowID(result[i].Account, shadowIDs)
+	}
 
 	if lite {
 		compact := make([]AccountListItemWithConcurrency, len(result))
@@ -1198,6 +1211,15 @@ func ifNoneMatchMatched(ifNoneMatch, etag string) bool {
 // GetByID handles getting an account by ID
 // GET /api/v1/admin/accounts/:id
 func (h *AccountHandler) GetByID(c *gin.Context) {
+	ctx := c.Request.Context()
+	prepareSIWCParent := c.Query("prepare_siwc_parent") == "1"
+	if prepareSIWCParent {
+		c.Header("Cache-Control", "no-store")
+		if adminaccess.RestrictedFromContext(ctx) != nil {
+			response.ErrorFrom(c, infraerrors.Forbidden("OPENAI_SIWC_ADMIN_REQUIRED", "SIWC authorization requires an administrator"))
+			return
+		}
+	}
 	accountID, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil {
 		response.BadRequest(c, "Invalid account ID")
@@ -1226,6 +1248,24 @@ func (h *AccountHandler) GetByID(c *gin.Context) {
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
+	}
+	if adminaccess.RestrictedFromContext(ctx) == nil {
+		email, hasPassword, hasTOTP := service.SIWCShadowParentLoginHints(account)
+		if prepareSIWCParent && result.SIWCShadowID == nil && email == "" {
+			if h.openaiOAuthService == nil {
+				response.ErrorFrom(c, infraerrors.ServiceUnavailable("OPENAI_SIWC_PARENT_VERIFICATION_UNAVAILABLE", "Parent identity verification is unavailable"))
+				return
+			}
+			parent, err := h.openaiOAuthService.EnsureSIWCShadowParentIdentity(ctx, account)
+			if err != nil {
+				response.ErrorFrom(c, err)
+				return
+			}
+			email, hasPassword, hasTOTP = service.SIWCShadowParentLoginHints(parent)
+		}
+		if email != "" {
+			result.SIWCParentLogin = &siwcParentLoginHint{Email: email, HasPassword: hasPassword, HasTOTPSecret: hasTOTP}
+		}
 	}
 	if h.accountTestService != nil && account != nil && account.IsGrok() {
 		result.GrokModelDiagnostics = h.accountTestService.GetGrokModelDiagnostics(c.Request.Context(), account)
@@ -1331,6 +1371,10 @@ func (h *AccountHandler) Create(c *gin.Context) {
 	var req CreateAccountRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "Invalid request: "+err.Error())
+		return
+	}
+	if candidate := (&service.Account{Platform: req.Platform, Type: req.Type, Credentials: req.Credentials}); candidate.IsOpenAISiwc() {
+		response.ErrorFrom(c, service.ErrOpenAISiwcCreationAuthorizationRequired)
 		return
 	}
 	req.Name = service.ResolveOpenAIAccountCreateName(req.Platform, req.Name, req.Credentials, req.Extra)
@@ -1864,7 +1908,7 @@ func (h *AccountHandler) refreshSingleAccount(ctx context.Context, account *serv
 	}
 	// spark 影子凭据由母账号管理、自身恒空,刷新无意义且会先打上游;在调用上游前早拒
 	// (覆盖单账号与批量两入口;批量侧将其计为 failed 并附说明)(外审第6轮)。
-	if account.IsCredentialShadow() {
+	if account.IsShadow() {
 		return nil, "", infraerrors.BadRequest("SPARK_SHADOW_NO_REFRESH",
 			"cannot refresh spark shadow account; its credentials are managed by the parent account")
 	}
@@ -2100,7 +2144,7 @@ func (h *AccountHandler) ApplyOAuthCredentials(c *gin.Context) {
 		return
 	}
 	responseAccount := existing
-	if existing.IsCredentialShadow() && !existing.IsBasispointsExcelShadow() {
+	if existing.IsShadow() && !existing.IsBasispointsExcelShadow() && !existing.IsSIWCShadow() {
 		response.BadRequest(c, "Cannot reauthorize this shadow account")
 		return
 	}
@@ -2642,6 +2686,11 @@ func (h *AccountHandler) BatchCreate(c *gin.Context) {
 		var openaiPrivacyAccounts []*service.Account
 
 		for _, item := range req.Accounts {
+			if candidate := (&service.Account{Platform: item.Platform, Type: item.Type, Credentials: item.Credentials}); candidate.IsOpenAISiwc() {
+				failed++
+				results = append(results, gin.H{"name": item.Name, "success": false, "error": service.ErrOpenAISiwcCreationAuthorizationRequired.Error()})
+				continue
+			}
 			if item.RateMultiplier != nil && *item.RateMultiplier < 0 {
 				failed++
 				results = append(results, gin.H{
@@ -3325,13 +3374,18 @@ func (h *AccountHandler) GetBatchTodayStats(c *gin.Context) {
 		return
 	}
 
-	stats, err := h.accountUsageService.GetTodayStatsBatch(c.Request.Context(), accountIDs)
+	stats, cacheable, err := h.accountUsageService.GetTodayStatsBatchWithCacheEligibility(c.Request.Context(), accountIDs)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
 
 	payload := gin.H{"stats": stats}
+	if !cacheable {
+		c.Header("Cache-Control", "no-store")
+		response.Success(c, payload)
+		return
+	}
 	cached := accountTodayStatsBatchCache.Set(cacheKey, payload)
 	if cached.ETag != "" {
 		c.Header("ETag", cached.ETag)
@@ -3392,6 +3446,10 @@ func (h *AccountHandler) SetOpenAICredits(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
+	if !bindSIWCUsageSource(c, h.adminService, accountID, func(source *dto.OpenAIUsageSource) bool { return source.CanSetCredits }) {
+		return
+	}
+	ctx = c.Request.Context()
 	updates := map[string]any{service.OpenAIAllowCreditsExtraKey: *req.AllowCredits}
 	if err := service.ValidateOpenAIAllowCreditsExtra(account, updates); err != nil {
 		response.ErrorFrom(c, err)
@@ -3399,6 +3457,10 @@ func (h *AccountHandler) SetOpenAICredits(c *gin.Context) {
 	}
 	if err := h.adminService.UpdateAccountExtra(ctx, accountID, updates); err != nil {
 		response.ErrorFrom(c, err)
+		return
+	}
+	if _, fromShadow := c.GetQuery("siwc_shadow_id"); fromShadow {
+		response.Success(c, gin.H{"allow_credits": *req.AllowCredits})
 		return
 	}
 	account, err = h.adminService.GetAccount(ctx, accountID)
@@ -3479,6 +3541,18 @@ func (h *AccountHandler) respondAccountTestAvailableModels(c *gin.Context, accou
 }
 
 func (h *AccountHandler) respondAvailableModels(c *gin.Context, account *service.Account) {
+	if account.IsOpenAISiwc() {
+		ctx := c.Request.Context()
+		plan := h.projectSIWCAdminModelPlans(ctx, []*service.Account{account})[account.ID]
+		var items []service.AvailableModelDescriptor
+		if strings.EqualFold(strings.TrimSpace(c.Query("refresh")), "true") {
+			items = service.SIWCModelCandidateDescriptorsForPlan(ctx, h.settingService, plan)
+		} else {
+			items = service.SIWCModelAvailableDescriptorsForPlan(ctx, h.settingService, account, plan)
+		}
+		response.Success(c, availableModelItemsFromDescriptors(items))
+		return
+	}
 	if account.IsBasispointsExcelShadow() {
 		account = service.ProjectAccountsForModelInventory(c.Request.Context(), h.settingService, []*service.Account{account}, h.adminService.GetAccount)[0]
 		response.Success(c, h.buildAvailableModelsForAccount(account))
@@ -3545,7 +3619,7 @@ func (h *AccountHandler) respondAvailableModels(c *gin.Context, account *service
 	response.Success(c, h.buildAvailableModelsForAccount(account))
 }
 
-// SyncUpstreamModels handles syncing live supported models from an account's upstream.
+// SyncUpstreamModels refreshes the model candidates used by the account editor.
 // POST /api/v1/admin/accounts/:id/models/sync-upstream
 func (h *AccountHandler) SyncUpstreamModels(c *gin.Context) {
 	accountID, err := strconv.ParseInt(c.Param("id"), 10, 64)
@@ -3557,6 +3631,22 @@ func (h *AccountHandler) SyncUpstreamModels(c *gin.Context) {
 	account, err := h.adminService.GetAccount(c.Request.Context(), accountID)
 	if err != nil {
 		response.NotFound(c, "Account not found")
+		return
+	}
+
+	if account.IsOpenAISiwc() {
+		ctx := c.Request.Context()
+		plan := h.projectSIWCAdminModelPlans(ctx, []*service.Account{account})[account.ID]
+		items := service.SIWCModelCandidateDescriptorsForPlan(ctx, h.settingService, plan)
+		catalog := service.UpstreamModelCatalog{
+			Models:   make([]string, 0, len(items)),
+			Metadata: make(map[string]service.UpstreamModelMetadata, len(items)),
+		}
+		for _, item := range items {
+			catalog.Models = append(catalog.Models, item.ID)
+			catalog.Metadata[item.ID] = service.UpstreamModelMetadata{ID: item.ID, DisplayName: item.DisplayName}
+		}
+		response.Success(c, catalog)
 		return
 	}
 

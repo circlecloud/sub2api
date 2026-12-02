@@ -4,7 +4,7 @@ package service
 // dto 层做响应脱敏、service 层做更新合并都引用此清单——新增凭证类型时务必同步。
 var SensitiveCredentialKeys = []string{
 	// OAuth / client 凭据
-	"access_token", "refresh_token", "id_token", "client_secret", OpenAISiwcCreationDraftKey,
+	"access_token", "refresh_token", "id_token", "client_secret",
 	// OpenAI Web、Kiro 与通用 API Key / session 凭据
 	"password", "totp_secret", "otp", "code", "session", "session_token",
 	"api_key", "session_key", "cookie", "cookie_header", "cookies",

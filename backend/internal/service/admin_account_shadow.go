@@ -34,13 +34,16 @@ func (s *adminServiceImpl) CreateShadow(ctx context.Context, parentID int64, opt
 	if err != nil {
 		return nil, fmt.Errorf("get parent account: %w", err)
 	}
+	if parent.IsOpenAISiwc() {
+		return nil, ErrOpenAISiwcInferenceUnavailable
+	}
 	if !parent.IsOpenAIOAuth() || (shadowType == "spark" && parent.Type != AccountTypeOAuth) {
 		return nil, infraerrors.New(http.StatusBadRequest, errorPrefix+"INVALID_PARENT",
 			"shadow requires an OpenAI OAuth parent account")
 	}
 	// G6:母账号本身不能是影子,否则会建出二级影子——resolveCredentialAccount 只解一层,
 	// 会解析到无凭据的一级影子,进入坏调度/上游失败。
-	if parent.IsCredentialShadow() {
+	if parent.IsShadow() {
 		return nil, infraerrors.New(http.StatusBadRequest, errorPrefix+"PARENT_IS_SHADOW",
 			"shadow parent must be a real account, not another shadow")
 	}
@@ -209,6 +212,10 @@ func (s *adminServiceImpl) CreateShadow(ctx context.Context, parentID int64, opt
 }
 
 // Proxy editing requires the full supported Excel identity, not just a protocol tag.
+func hasRestrictedShadowSettings(account *Account) bool {
+	return account.IsShadow() && !account.IsSIWCShadow()
+}
+
 func isExcelProxyEditable(account *Account) bool {
 	return account != nil && account.ParentAccountID != nil && *account.ParentAccountID > 0 &&
 		account.Platform == PlatformOpenAI && account.Type == AccountTypeOAuth &&

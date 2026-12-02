@@ -1103,6 +1103,10 @@ func (s *GroupRepoSuite) TestListWithFilters_ActiveAccountCount_LessThanTotal() 
 	link(insertAccount("acc-disabled", service.StatusDisabled, true), 2)
 	// account 3: active + not schedulable → counts toward total only
 	link(insertAccount("acc-unschedulable", service.StatusActive, false), 3)
+	deletedID := insertAccount("acc-deleted", service.StatusActive, true)
+	link(deletedID, 4)
+	_, err := s.tx.ExecContext(s.ctx, "UPDATE accounts SET deleted_at = NOW() WHERE id = $1", deletedID)
+	s.Require().NoError(err)
 
 	// --- ListWithFilters path ---
 	isExclusive := false
@@ -1119,7 +1123,7 @@ func (s *GroupRepoSuite) TestListWithFilters_ActiveAccountCount_LessThanTotal() 
 		}
 	}
 	s.Require().NotNil(found, "created group must appear in ListWithFilters result")
-	s.Assert().Equal(int64(3), found.AccountCount, "AccountCount must count all 3 accounts")
+	s.Assert().Equal(int64(3), found.AccountCount, "AccountCount must exclude soft-deleted accounts")
 	s.Assert().Equal(int64(1), found.ActiveAccountCount, "ActiveAccountCount must count only the active+schedulable account")
 
 	// --- GetAccountCount must return identical values ---

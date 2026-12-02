@@ -16,6 +16,7 @@
       :error-message="errorMessage"
       :logs="logs"
       :credentials-challenge="credentialsChallenge"
+      :credentials-email="runCredentialsEmail"
       :credentials-submitting="credentialsSubmitting"
       :credentials-error="credentialsError"
       :existing-account="!!accountId"
@@ -53,7 +54,7 @@
           {{ t('admin.accounts.openaiLogin.flowLog.close') }}
         </button>
         <button
-          v-if="status === 'failed' || status === 'canceled'"
+          v-if="!retryDisabled && (status === 'failed' || status === 'canceled')"
           type="button"
           class="btn btn-primary"
           data-testid="openai-login-flow-start"
@@ -68,11 +69,12 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { useOpenAILogin, type OpenAILoginChallenge, type OpenAILoginCredentials } from '@/composables/useOpenAILogin'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { apiClient } from '@/api/client'
+import { getById } from '@/api/admin/accounts'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import OpenAILoginFlowPanel from '@/components/admin/account/OpenAILoginFlowPanel.vue'
 import {
@@ -82,19 +84,30 @@ import {
 } from '@/composables/useOpenAILoginFlowStream'
 import type { Account } from '@/types'
 import { codexOAuthProgressKey } from '@/utils/openaiLoginFlowProgress'
+import { getSIWCParentWorkspace, type OpenAISiwcParentWorkspace } from '@/utils/openaiSiwc'
 
 type Mode = 'create-login' | 'create-oauth' | 'convert-to-oauth' | 'reauthorize' | 'reauthorize-oauth'
 type FlowStatus = 'idle' | 'running' | 'success' | 'failed' | 'canceled'
+
+type WorkspaceInteraction = {
+  sessionId: string
+  challengeId?: string
+  options: OpenAIWorkspaceOption[]
+}
 
 const props = defineProps<{
   show: boolean
   mode: Mode
   payload: Record<string, unknown> | null
   accountId?: number | null
+  siwcParentAccountId?: number
+  siwcParentWorkspace?: OpenAISiwcParentWorkspace
   credentialsStatus?: Record<string, boolean>
   managed?: boolean
   runKey?: number
-  validateAccount?: (account: Account) => string | undefined
+  retryDisabled?: boolean
+  formatRunError?: (error: unknown) => string
+  validateAccount?: (account: Account | undefined) => string | undefined
 }>()
 
 const emit = defineEmits<{
@@ -120,6 +133,7 @@ function cancelSessions() {
 }
 onBeforeUnmount(() => {
   runGeneration++
+  hideWorkspaceInput()
   cancelSessions()
   abortController.value?.abort()
 })
@@ -140,9 +154,8 @@ const otpError = ref('')
 
 // Workspace state
 const showWorkspaceInput = ref(false)
-const workspaceSessionId = ref('')
-const workspaceChallenge = ref<OpenAILoginChallenge | undefined>()
-const workspaceOptions = ref<OpenAIWorkspaceOption[]>([])
+const workspaceInteraction = shallowRef<WorkspaceInteraction>()
+const workspaceOptions = computed(() => workspaceInteraction.value?.options ?? [])
 const selectedWorkspaceId = ref('')
 const workspaceSubmitting = ref(false)
 const workspaceError = ref('')
@@ -153,6 +166,18 @@ const canStart = computed(() => {
   return !!props.payload
 })
 
+// Keep only presentation metadata after the host clears the request's secrets.
+const runLoginMethod = ref<unknown>()
+const runTotpMode = ref<'auto' | 'manual'>('auto')
+const runCredentialsEmail = ref<string>()
+watch(() => props.payload, payload => {
+  if (!payload) return
+  runLoginMethod.value = payload.login_method
+  runTotpMode.value = payload.totp_mode === 'manual' ? 'manual' : 'auto'
+  runCredentialsEmail.value = props.mode === 'create-oauth' && payload.oauth_flow === 'siwc'
+    ? (typeof payload.email === 'string' ? payload.email : '')
+    : undefined
+}, { immediate: true })
 const titleForMode = computed(() => {
   if (runLoginMethod.value === 'password_totp') {
     if (props.mode === 'create-oauth') return t('admin.accounts.openaiLogin.passwordTotp.titleCreateOAuth')
@@ -217,13 +242,7 @@ function resetState() {
   otpSessionId.value = ''
   otpSubmitting.value = false
   otpError.value = ''
-  showWorkspaceInput.value = false
-  workspaceSessionId.value = ''
-  workspaceChallenge.value = undefined
-  workspaceOptions.value = []
-  selectedWorkspaceId.value = ''
-  workspaceSubmitting.value = false
-  workspaceError.value = ''
+  hideWorkspaceInput()
 }
 
 function pathForMode() {
@@ -323,39 +342,96 @@ function httpFlowLogKey(event: OpenAILoginFlowLogEvent) {
 }
 
 async function startRun() {
-  if (!canStart.value || status.value === 'running') return
+  if (!canStart.value || status.value === 'running' || (props.retryDisabled && status.value !== 'idle')) return
 
   const generation = ++runGeneration
   credentialsChallenge.value = null
   hideOTPInput()
-  showWorkspaceInput.value = false
+  hideWorkspaceInput()
   logs.value = []
   pendingPhaseEvent.value = null
   currentMessage.value = t('admin.accounts.openaiLogin.flowLog.running')
   errorMessage.value = ''
   status.value = 'running'
   abortController.value = new AbortController()
+  const signal = abortController.value.signal
+  const isSIWC = props.payload?.oauth_flow === 'siwc' && ['create-oauth', 'reauthorize-oauth'].includes(props.mode)
+  const parentHint = props.mode === 'create-oauth' ? props.siwcParentWorkspace : undefined
+  const parentId = props.mode === 'reauthorize-oauth' ? props.siwcParentAccountId : undefined
+  const requestedEmail = props.payload?.email
+  const loginEmail = typeof requestedEmail === 'string' ? requestedEmail.trim().toLowerCase() : ''
+  let parentLookup: Promise<OpenAISiwcParentWorkspace | undefined> | undefined
+  const seenWorkspaceChallenges = new Map<string, Set<string | undefined>>()
+  let streamDone = false
+
+  async function matchParentWorkspace(options: OpenAIWorkspaceOption[]) {
+    if (!options.length) return
+    // Read the parent through the existing admin detail endpoint only for a workspace challenge.
+    if (parentId && !parentLookup) {
+      parentLookup = getById(parentId, signal)
+        .then(account => getSIWCParentWorkspace(account, parentId))
+        .catch(() => undefined)
+    }
+    const parent = parentHint ?? await parentLookup
+    if (!parent || (loginEmail && loginEmail !== parent.email)) return
+
+    const matches = options.filter(option => option.id.trim() === parent.id)
+    const [match] = matches
+    if (matches.length !== 1 || match.id !== parent.id) return
+    if (match.email != null && typeof match.email !== 'string') return
+    const email = match.email?.trim().toLowerCase()
+    if (!email || email === parent.email) return match
+  }
 
   try {
     const result = await runOpenAILoginFlowStream<{ account: Account }>({
       path: pathForMode(),
       payload: props.payload ?? {},
-      signal: abortController.value.signal,
+      signal,
       onEvent: (event) => { if (generation === runGeneration) appendEvent(event) },
+      onTerminal: () => {
+        if (generation !== runGeneration) return
+        streamDone = true
+        hideWorkspaceInput()
+      },
       onOTPRequired: (sessionId, challenge) => { if (generation === runGeneration) handleOTPRequired(sessionId, challenge) },
       onCredentialsRequired: (challenge) => {
         if (generation !== runGeneration) return
         activeSessionIds.add(challenge.session_id)
         hideOTPInput()
-        showWorkspaceInput.value = false
-        credentialsChallenge.value = { ...challenge, credentials_status: challenge.credentials_status || props.credentialsStatus }
+        hideWorkspaceInput()
+        const presence = challenge.credentials_status || props.credentialsStatus
+        credentialsChallenge.value = {
+          ...challenge,
+          credentials_status: runCredentialsEmail.value === undefined ? presence : {
+            ...presence,
+            ...(challenge.required_fields?.includes('password') ? { has_password: false } : {}),
+            ...(challenge.required_fields?.includes('totp_secret') ? { has_totp_secret: false } : {})
+          }
+        }
         credentialsError.value = ''
         credentialsSubmitting.value = false
       },
-      onWorkspaceRequired: (sessionId, workspaces, challenge) => { if (generation === runGeneration) handleWorkspaceRequired(sessionId, workspaces, challenge) }
+      onWorkspaceRequired: (sessionId, workspaces, challenge) => {
+        if (generation !== runGeneration || streamDone || (!props.show && !props.managed) || typeof sessionId !== 'string' || !sessionId.trim()) return
+
+        const challengeId = challenge?.session_id === sessionId && typeof challenge.challenge_id === 'string' && challenge.challenge_id.trim()
+          ? challenge.challenge_id
+          : undefined
+        const seen = seenWorkspaceChallenges.get(sessionId)
+        // A legacy frame has no challenge ID and cannot replace an identified challenge.
+        if (seen && (!challengeId || seen.has(challengeId))) return
+        if (seen) seen.add(challengeId)
+        else seenWorkspaceChallenges.set(sessionId, new Set([challengeId]))
+
+        const options = workspaces.filter(workspace => typeof workspace?.id === 'string' && workspace.id.trim())
+        const matchParent = isSIWC && challengeId && (parentHint || parentId) ? matchParentWorkspace : undefined
+        return handleWorkspaceRequired({ sessionId, challengeId, options }, matchParent)
+      }
     })
     if (generation !== runGeneration) return
-    const validationError = result.account ? props.validateAccount?.(result.account) : props.managed ? t('admin.accounts.oauth.authFailed') : undefined
+    const validationError = props.validateAccount?.(result.account) ??
+      (!result.account && props.managed ? t('admin.accounts.oauth.authFailed') : undefined)
     status.value = validationError ? 'failed' : 'success'
     activeSessionIds.clear()
     errorMessage.value = validationError || ''
@@ -373,7 +449,7 @@ async function startRun() {
       return
     }
     status.value = 'failed'
-    errorMessage.value = flowErrorMessage(error)
+    errorMessage.value = props.formatRunError?.(error) ?? flowErrorMessage(error)
     currentMessage.value = errorMessage.value
     appStore.showError(errorMessage.value)
   } finally {
@@ -387,20 +463,15 @@ async function startRun() {
       hideOTPInput()
       otpChallenge.value = undefined
       otpSessionId.value = ''
-      showWorkspaceInput.value = false
-      workspaceChallenge.value = undefined
-      workspaceSessionId.value = ''
-      workspaceSubmitting.value = false
-      selectedWorkspaceId.value = ''
-      workspaceOptions.value = []
-      if (props.managed) emit('settled', status.value, props.runKey)
+      hideWorkspaceInput()
+      if (props.managed || props.retryDisabled) emit('settled', status.value, props.runKey)
     }
   }
 }
 
 function handleOTPRequired(sessionId: string, challenge?: OpenAILoginChallenge) {
   credentialsChallenge.value = null
-  showWorkspaceInput.value = false
+  hideWorkspaceInput()
   activeSessionIds.add(sessionId)
   otpChallenge.value = challenge
   otpSessionId.value = sessionId
@@ -410,40 +481,61 @@ function handleOTPRequired(sessionId: string, challenge?: OpenAILoginChallenge) 
   otpSubmitting.value = false
 }
 
-function handleWorkspaceRequired(sessionId: string, workspaces: OpenAIWorkspaceOption[], challenge?: OpenAILoginChallenge) {
-  credentialsChallenge.value = null
-  hideOTPInput()
-  workspaceChallenge.value = challenge
-  activeSessionIds.add(sessionId)
-  workspaceSessionId.value = sessionId
-  workspaceOptions.value = workspaces
-  selectedWorkspaceId.value = workspaces[0]?.id || ''
-  showWorkspaceInput.value = true
+function hideWorkspaceInput() {
+  showWorkspaceInput.value = false
+  workspaceInteraction.value = undefined
+  selectedWorkspaceId.value = ''
   workspaceSubmitting.value = false
   workspaceError.value = ''
 }
 
-async function submitWorkspaceSelection() {
-  const workspaceId = selectedWorkspaceId.value
-  if (!workspaceId.trim() || !workspaceSessionId.value) return
+function isCurrentWorkspace(interaction: WorkspaceInteraction) {
+  return workspaceInteraction.value === interaction && status.value === 'running' && (props.show || props.managed)
+}
 
-  const generation = runGeneration
-  const challenge = workspaceChallenge.value
+async function handleWorkspaceRequired(
+  interaction: WorkspaceInteraction,
+  matchParent?: (options: OpenAIWorkspaceOption[]) => Promise<OpenAIWorkspaceOption | undefined>
+) {
+  credentialsChallenge.value = null
+  hideOTPInput()
+  hideWorkspaceInput()
+  activeSessionIds.add(interaction.sessionId)
+  workspaceInteraction.value = interaction
+  selectedWorkspaceId.value = interaction.options[0]?.id ?? ''
+
+  const match = matchParent && await matchParent(interaction.options)
+  if (!isCurrentWorkspace(interaction)) return
+  if (match) await postWorkspaceSelection(interaction, match.id)
+  else showWorkspaceInput.value = true
+}
+
+function submitWorkspaceSelection() {
+  const interaction = workspaceInteraction.value
+  if (showWorkspaceInput.value && interaction && selectedWorkspaceId.value) {
+    return postWorkspaceSelection(interaction, selectedWorkspaceId.value)
+  }
+}
+
+async function postWorkspaceSelection(interaction: WorkspaceInteraction, workspaceId: string) {
+  if (!isCurrentWorkspace(interaction) || workspaceSubmitting.value) return
+
+  const { sessionId, challengeId } = interaction
   workspaceSubmitting.value = true
   workspaceError.value = ''
   try {
-    await apiClient.post(`/admin/openai/login/sessions/${workspaceSessionId.value}/select-workspace`, {
+    await apiClient.post(`/admin/openai/login/sessions/${sessionId}/select-workspace`, {
       workspace_id: workspaceId,
-      ...(challenge?.challenge_id ? { challenge_id: challenge.challenge_id } : {})
+      ...(challengeId ? { challenge_id: challengeId } : {})
     }, { signal: abortController.value?.signal })
-    if (generation !== runGeneration || workspaceChallenge.value !== challenge) return
-    showWorkspaceInput.value = false
-    workspaceOptions.value = []
-    selectedWorkspaceId.value = ''
-  } catch (error: any) {
-    if (generation === runGeneration && workspaceChallenge.value === challenge) workspaceError.value = flowErrorMessage(error)
+    if (isCurrentWorkspace(interaction)) hideWorkspaceInput()
+  } catch (error: unknown) {
+    if (isCurrentWorkspace(interaction)) {
+      workspaceError.value = flowErrorMessage(error)
+      showWorkspaceInput.value = true
+    }
   } finally {
-    if (generation === runGeneration && workspaceChallenge.value === challenge) workspaceSubmitting.value = false
+    if (isCurrentWorkspace(interaction)) workspaceSubmitting.value = false
   }
 }
 
@@ -487,18 +579,14 @@ function cancelRun() {
   cancelSessions()
   credentialsChallenge.value = null
   hideOTPInput()
-  showWorkspaceInput.value = false
+  hideWorkspaceInput()
   abortController.value?.abort()
   abortController.value = null
   otpChallenge.value = undefined
   otpSessionId.value = ''
-  workspaceChallenge.value = undefined
-  workspaceSessionId.value = ''
-  workspaceOptions.value = []
-  selectedWorkspaceId.value = ''
   status.value = 'canceled'
   currentMessage.value = t('admin.accounts.openaiLogin.flowLog.canceled')
-  if (props.managed) emit('settled', 'canceled', props.runKey)
+  if (props.managed || props.retryDisabled) emit('settled', 'canceled', props.runKey)
 }
 
 function handleClose() {

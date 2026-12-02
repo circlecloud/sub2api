@@ -10,6 +10,85 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestSchedulerCacheProjectionPreservesOpenAIOAuthFlow(t *testing.T) {
+	now := time.Date(2026, time.November, 28, 12, 0, 0, 0, time.UTC)
+	encodings := []struct {
+		name   string
+		encode func(service.Account) ([]byte, error)
+		decode func([]byte) ([]*service.Account, error)
+	}{
+		{
+			name: "metadata",
+			encode: func(account service.Account) ([]byte, error) {
+				_, payload, err := marshalSchedulerCacheAccount(account)
+				return payload, err
+			},
+			decode: func(payload []byte) ([]*service.Account, error) {
+				account, err := decodeCachedAccount(payload)
+				return []*service.Account{account}, err
+			},
+		},
+		{
+			name: "compact",
+			encode: func(account service.Account) ([]byte, error) {
+				return encodeCompactOpenAIChunk([]service.Account{account})
+			},
+			decode: func(payload []byte) ([]*service.Account, error) {
+				return decodeCompactOpenAIChunk(payload)
+			},
+		},
+	}
+	for _, encoding := range encodings {
+		for _, tc := range []struct {
+			name string
+			flow string
+			siwc bool
+		}{
+			{name: "siwc", flow: "siwc", siwc: true},
+			{name: "siwc normalized", flow: " SiWc ", siwc: true},
+			{name: "codex", flow: "codex"},
+			{name: "legacy codex"},
+		} {
+			t.Run(encoding.name+"/"+tc.name, func(t *testing.T) {
+				account := service.Account{
+					ID: 1003, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+					Status: service.StatusActive, Schedulable: true,
+					Credentials: map[string]any{
+						"access_token":  "secret-access-token",
+						"refresh_token": "secret-refresh-token",
+						"id_token":      "secret-id-token",
+						"session_token": "secret-session-token",
+					},
+				}
+				wantCredentials := map[string]any{service.OpenAIHasRefreshTokenCredentialKey: true}
+				if tc.flow != "" {
+					account.Credentials["oauth_flow"] = tc.flow
+					wantCredentials["oauth_flow"] = tc.flow
+				}
+
+				payload, err := encoding.encode(account)
+				require.NoError(t, err)
+				for _, key := range []string{"access_token", "refresh_token", "id_token", "session_token"} {
+					require.NotContains(t, string(payload), account.Credentials[key])
+				}
+				accounts, err := encoding.decode(payload)
+				require.NoError(t, err)
+				require.Len(t, accounts, 1)
+				got := accounts[0]
+				if tc.siwc {
+					require.Contains(t, got.Credentials, service.OpenAISiwcEligibilityCredentialKey)
+					require.False(t, service.ProjectOpenAISiwcEligibility(got).Eligible)
+					delete(got.Credentials, service.OpenAISiwcEligibilityCredentialKey)
+				}
+				require.Equal(t, wantCredentials, got.Credentials)
+				require.Equal(t, tc.siwc, got.IsOpenAISiwc())
+				require.Equal(t, !tc.siwc, got.IsSchedulableAt(now))
+				require.Equal(t, !tc.siwc, got.UsesOpenAICodexProtocol())
+			})
+		}
+	}
+}
+
 func TestFilterSchedulerCredentialsKeepsSubscriptionPlanType(t *testing.T) {
 	filtered := filterSchedulerCredentials(map[string]any{
 		"plan_type":     "plus",
