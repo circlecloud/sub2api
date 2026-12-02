@@ -282,6 +282,8 @@
                 v-model="allowedModels"
                 :model-mappings="modelMappings"
                 :platforms="targetSelectedPlatforms"
+                :account-type="selectedOpenAIModelAccountType"
+                :available-models="bulkAvailableModels"
               />
 
               <p class="text-xs text-gray-500 dark:text-gray-400">
@@ -2005,6 +2007,44 @@ const isOpenAIModelRestrictionDisabled = computed(
     openaiPassthroughEnabled.value &&
     enableOpenAIPassthroughModelFilter.value &&
     !openaiPassthroughModelFilterEnabled.value
+)
+// Catalog classification is independent of WS/passthrough eligibility.
+const selectedOpenAIModelAccountType = computed<AccountType | null>(() => {
+  if (targetSelectedPlatforms.value.length !== 1 || targetSelectedPlatforms.value[0] !== 'openai' ||
+    targetSelectedTypes.value.length !== 1) return null
+  return targetSelectedTypes.value[0]
+})
+const usesOpenAIBackendCatalog = computed(() =>
+  targetSelectedPlatforms.value.includes('openai') &&
+  targetSelectedTypes.value.some(type => ['oauth', 'web', 'setup-token'].includes(type))
+)
+const openAIOAuthAvailableModels = ref<string[]>([])
+let openAIOAuthInventoryRequest = 0
+watch(
+  [() => props.show, usesOpenAIBackendCatalog, allExcelTargets, targetSignature],
+  async ([show, usesCatalog, excel]) => {
+    const requestId = ++openAIOAuthInventoryRequest
+    openAIOAuthAvailableModels.value = []
+    if (!show || !usesCatalog || excel) return
+    try {
+      const resolvedTargets = targetMode.value === 'filtered' && props.target?.filters
+        ? (await adminAPI.accounts.resolveBulkUpdateTargets(props.target.filters)).items
+        : null
+      const ids = resolvedTargets
+        ? resolvedTargets.filter(account => !isMixedPlatform.value || account.platform === 'openai').map(account => account.id)
+        : props.accountIds.filter(id => !isMixedPlatform.value || props.selectedAccounts?.some(account => account.id === id && account.platform === 'openai'))
+      if (requestId !== openAIOAuthInventoryRequest || ids.length === 0) return
+      // Intersect OpenAI account catalogs before merging other platform sources.
+      const catalog = await adminAPI.accounts.getBatchAvailableModels(ids)
+      if (requestId !== openAIOAuthInventoryRequest) return
+      openAIOAuthAvailableModels.value = Array.from(new Set(catalog.models.map(model => model.id)
+        .filter((id): id is string => typeof id === 'string' && Boolean(id.trim()))
+        .map(id => id.trim())))
+    } catch {
+      if (requestId === openAIOAuthInventoryRequest) openAIOAuthAvailableModels.value = []
+    }
+  },
+  { immediate: true }
 )
 
 const openAIWSModeOptions = computed(() => [

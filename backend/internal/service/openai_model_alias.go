@@ -171,3 +171,26 @@ func firstUsageBillingModel(candidates []string) string {
 func isOpenAIGPT6Model(model string) bool {
 	return openai.GPT62ModelID(model) != "" || openai.IsGPT61TerraModelSpelling(model) || isOpenAIGPT6AstraModel(model) || openai.IsGPT6SolOrLunaModelSpelling(model) || openai.IsGPT61SolModelSpelling(model)
 }
+
+func preferTextBillingModelCandidates(candidates []string) []string {
+	if len(candidates) <= 1 {
+		return candidates
+	}
+	nonImage := make([]string, 0, len(candidates))
+	image := make([]string, 0, len(candidates))
+	for _, candidate := range candidates {
+		trimmed := strings.TrimSpace(candidate)
+		if isOpenAIImageGenerationModel(trimmed) || isOpenAIImageGenerationModel(lastOpenAIModelSegment(trimmed)) {
+			image = append(image, candidate)
+			continue
+		}
+		nonImage = append(nonImage, candidate)
+	}
+	if len(nonImage) == 0 || len(image) == 0 {
+		return candidates
+	}
+	ordered := make([]string, 0, len(candidates))
+	ordered = append(ordered, nonImage...)
+	ordered = append(ordered, image...)
+	return ordered
+}

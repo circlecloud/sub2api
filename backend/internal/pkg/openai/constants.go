@@ -18,7 +18,7 @@ type Model struct {
 	DisplayName string `json:"display_name"`
 }
 
-// DefaultModels OpenAI models list
+// DefaultModels OpenAI 完整模型目录（主要给 API Key 账号的默认候选集使用）。
 var DefaultModels = []Model{
 	{ID: "gpt-5.6-sol", Object: "model", Created: 1780876800, OwnedBy: "openai", Type: "model", DisplayName: "GPT-5.6 Sol"},
 	{ID: "gpt-6", Object: "model", Created: 1788480000, OwnedBy: "openai", Type: "model", DisplayName: "GPT-6 (Astra)"},
@@ -71,6 +71,11 @@ const CodexUsageProbeModel = "codex-auto-review"
 //
 //go:embed instructions.txt
 var DefaultInstructions string
+
+// instructionsGPT5Codex 为 GPT-5 Codex 系模型的精简 base prompt。
+//
+//go:embed instructions_gpt5_codex.txt
+var instructionsGPT5Codex string
 
 // instructionsGPT51 / instructionsGPT52 / instructionsGPT55 / instructionsGPT56 /
 // instructionsGPT6Astra / instructionsGPT6Sol / instructionsGPT6Luna are official
@@ -218,7 +223,9 @@ func CodexBaseInstructionsForModel(model string) string {
 			return instructionsGPT6Astra
 		}
 	case strings.Contains(canonical, "codex"):
-		return DefaultInstructions
+		if v := strings.TrimSpace(instructionsGPT5Codex); v != "" {
+			return instructionsGPT5Codex
+		}
 	case strings.HasPrefix(canonical, "gpt-5.6"):
 		if v := strings.TrimSpace(instructionsGPT56); v != "" {
 			return instructionsGPT56

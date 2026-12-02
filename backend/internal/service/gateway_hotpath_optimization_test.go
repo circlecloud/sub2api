@@ -907,6 +907,122 @@ func TestGetAvailableModels_OpenAIOAuthWithoutMappingUsesCuratedDefaults(t *test
 	require.Equal(t, int64(1), repo.listByGroupCalls.Load())
 }
 
+func TestGetAvailableModels_OpenAIOAuthWithoutMappingUsesConfiguredModelList(t *testing.T) {
+	resetGatewayHotpathStatsForTest()
+
+	groupID := int64(27)
+	repo := &modelsListAccountRepoStub{
+		byGroup: map[int64][]Account{
+			groupID: {
+				{
+					ID:          1,
+					Platform:    PlatformOpenAI,
+					Type:        AccountTypeOAuth,
+					Credentials: map[string]any{"plan_type": "free"},
+				},
+				{
+					ID:          2,
+					Platform:    PlatformOpenAI,
+					Type:        AccountTypeOAuth,
+					Credentials: map[string]any{"plan_type": "plus"},
+				},
+				{
+					ID:       3,
+					Platform: PlatformOpenAI,
+					Type:     AccountTypeWeb,
+				},
+			},
+		},
+	}
+	settingRepo := &gatewayModelsSettingRepoStub{values: map[string]string{
+		SettingKeyOpenAIFreeModelIDs:                   `["free-text-a","shared-text"]`,
+		SettingKeyOpenAIPaidModelIDs:                   `["paid-text-a","shared-text"]`,
+		SettingKeyOpenAIImageBackendModelMappingConfig: `{"default_model":"auto","model_mapping":{"gpt-image-alpha":"auto"}}`,
+	}}
+
+	svc := &GatewayService{
+		accountRepo:        repo,
+		settingService:     NewSettingService(settingRepo, &config.Config{}),
+		modelsListCache:    gocache.New(time.Minute, time.Minute),
+		modelsListCacheTTL: time.Minute,
+	}
+
+	models := svc.GetAvailableModels(context.Background(), &groupID, PlatformOpenAI)
+	require.Equal(t, []string{"free-text-a", "shared-text", "paid-text-a", "gpt-image-alpha"}, models)
+	require.Equal(t, int64(1), repo.listByGroupCalls.Load())
+}
+
+func TestGetAvailableModels_OpenAIOAuthUsesSingleModelListSettingsSnapshotPerRequest(t *testing.T) {
+	resetGatewayHotpathStatsForTest()
+
+	groupID := int64(37)
+	repo := &modelsListAccountRepoStub{
+		byGroup: map[int64][]Account{
+			groupID: {
+				{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"plan_type": "free"}},
+				{ID: 2, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"plan_type": "plus"}},
+				{ID: 3, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"plan_type": "enterprise-ish"}},
+			},
+		},
+	}
+	settingRepo := &gatewayModelsSettingRepoStub{values: map[string]string{
+		SettingKeyOpenAIFreeModelIDs: `["free-v1","shared-v1"]`,
+		SettingKeyOpenAIPaidModelIDs: `["paid-v1","shared-v1"]`,
+	}}
+	settingRepo.afterGetMultiple = func(call int64, repo *gatewayModelsSettingRepoStub) {
+		if call != 1 {
+			return
+		}
+		repo.values[SettingKeyOpenAIFreeModelIDs] = `["free-v2","shared-v2"]`
+		repo.values[SettingKeyOpenAIPaidModelIDs] = `["paid-v2","shared-v2"]`
+	}
+	svc := &GatewayService{
+		accountRepo:        repo,
+		settingService:     NewSettingService(settingRepo, &config.Config{}),
+		modelsListCache:    gocache.New(time.Minute, time.Minute),
+		modelsListCacheTTL: time.Minute,
+	}
+
+	models := svc.GetAvailableModels(context.Background(), &groupID, PlatformOpenAI)
+
+	require.Equal(t, []string{"free-v1", "shared-v1", "paid-v1"}, models)
+	require.Equal(t, int64(1), settingRepo.getMultipleCalls.Load())
+	require.Equal(t, int64(1), repo.listByGroupCalls.Load())
+}
+
+func TestGetAvailableModels_OpenAIOAuthWithWebWithoutMappingUsesCombinedDefaults(t *testing.T) {
+	resetGatewayHotpathStatsForTest()
+
+	groupID := int64(17)
+	repo := &modelsListAccountRepoStub{
+		byGroup: map[int64][]Account{
+			groupID: {
+				{
+					ID:          1,
+					Platform:    PlatformOpenAI,
+					Type:        AccountTypeWeb,
+					Credentials: map[string]any{},
+				},
+				{
+					ID:          2,
+					Platform:    PlatformOpenAI,
+					Type:        AccountTypeOAuth,
+					Credentials: map[string]any{},
+				},
+			},
+		},
+	}
+	svc := &GatewayService{
+		accountRepo:        repo,
+		modelsListCache:    gocache.New(time.Minute, time.Minute),
+		modelsListCacheTTL: time.Minute,
+	}
+
+	models := svc.GetAvailableModels(context.Background(), &groupID, PlatformOpenAI)
+	require.ElementsMatch(t, defaultOpenAIModelListSettings().PaidModelIDs, models)
+	require.Equal(t, int64(1), repo.listByGroupCalls.Load())
+}
+
 func TestGetAvailableModels_FiltersChannelRestrictedModels(t *testing.T) {
 	resetGatewayHotpathStatsForTest()
 

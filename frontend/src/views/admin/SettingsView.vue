@@ -6462,6 +6462,7 @@
           <SettingsOpenAIExtension
             ref="settingsOpenAIExtensionRef"
             :form="form"
+            :responses-developer-prefix-model-options="openAIResponsesDeveloperPrefixModelOptions"
             :active-groups="activeGroups"
           />
         </div>
@@ -9157,6 +9158,7 @@ import {
 import RegistrationEmailBlacklistEditor from "@/components/admin/settings/RegistrationEmailBlacklistEditor.vue";
 import OpenAIFastPolicyUserSelector from "@/views/admin/settings/OpenAIFastPolicyUserSelector.vue";
 import { useClipboard } from "@/composables/useClipboard";
+import { getModelsByPlatform } from "@/composables/useModelWhitelist";
 import {
   useStepUp,
   isStepUpCancelled,
@@ -9328,6 +9330,13 @@ const settingsFormRef = ref<HTMLFormElement | null>(null);
 const settingsOpenAIExtensionRef = ref<InstanceType<
   typeof SettingsOpenAIExtension
 > | null>(null);
+const openAIResponsesDeveloperPrefixModelOptions = computed(() => normalizeStringList([
+  ...getModelsByPlatform("openai"),
+  ...form.openai_free_model_ids,
+  ...form.openai_paid_model_ids,
+  ...form.openai_excel_free_models,
+  ...form.openai_excel_paid_models,
+]));
 const testingSmtp = ref(false);
 const sendingTestEmail = ref(false);
 const smtpPasswordManuallyEdited = ref(false);
@@ -9933,6 +9942,12 @@ const schedulingThresholdPlatforms = SCHEDULING_THRESHOLD_PLATFORMS;
 // 不渲染尚未归一化的平台，保持模板非空绑定）。
 function platformQuotaRows(map: DefaultPlatformQuotasMap | undefined): string[] {
   return listPlatformIds().filter((platform) => !!map?.[platform]);
+}
+
+
+
+function isOpenAISettingsKey(key: string): key is keyof OpenAISettings {
+  return openAISettingsKeys.has(key as keyof OpenAISettings);
 }
 
 const form = reactive<SettingsForm>({
@@ -11526,6 +11541,49 @@ const siteBillingMode = computed<SiteBillingMode>({
 const siteBillingModeHint = computed(() =>
   t(`admin.settings.features.siteBillingMode.hints.${SITE_BILLING_MODE_I18N_KEYS[siteBillingMode.value]}`),
 );
+
+
+
+function normalizeStringList(rawValues: unknown): string[] {
+  if (!Array.isArray(rawValues)) {
+    return [];
+  }
+
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const value of rawValues) {
+    const item = String(value).trim();
+    if (!item || seen.has(item)) continue;
+    seen.add(item);
+    result.push(item);
+  }
+  return result;
+}
+
+function applySettingsAutofillSuppression() {
+  const formElement = settingsFormRef.value;
+  if (!formElement) {
+    return;
+  }
+
+  const fields = formElement.querySelectorAll<
+    HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement
+  >(
+    'input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([data-autofill-decoy="true"]), textarea, select',
+  );
+
+  fields.forEach((field) => {
+    if (!field.hasAttribute("autocomplete")) {
+      field.setAttribute("autocomplete", "off");
+    }
+    field.setAttribute("data-lpignore", "true");
+    field.setAttribute("data-1p-ignore", "true");
+    field.setAttribute("data-form-type", "other");
+  });
+}
+
+
+
 
 async function saveSettings() {
   saving.value = true;

@@ -11,6 +11,8 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/kiro"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -40,12 +42,14 @@ func setupAvailableModelsRouter(adminSvc service.AdminService) *gin.Engine {
 }
 
 type syncUpstreamHTTPUpstream struct {
+	calls     int
 	resp      *http.Response
 	responses []*http.Response
 	err       error
 }
 
 func (u *syncUpstreamHTTPUpstream) Do(req *http.Request, proxyURL string, accountID int64, accountConcurrency int) (*http.Response, error) {
+	u.calls++
 	if u.err != nil {
 		return nil, u.err
 	}
@@ -80,6 +84,97 @@ func setupSyncUpstreamModelsRouter(adminSvc service.AdminService, upstream servi
 	router.POST("/api/v1/admin/accounts/:id/models/sync-upstream", handler.SyncUpstreamModels)
 	router.POST("/api/v1/admin/accounts/models/sync-upstream-preview", handler.SyncUpstreamModelsPreview)
 	return router
+}
+
+func TestAccountHandlerGetAvailableModels_OpenAIOAuthRefreshReturnsCandidates(t *testing.T) {
+	for _, plan := range []string{"free", "self_serve_business_prolite", "self_serve_business_pro"} {
+		t.Run(plan, func(t *testing.T) {
+			svc := &availableModelsAdminService{account: service.Account{
+				ID: 1, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+				Credentials: map[string]any{
+					"plan_type":     plan,
+					"model_mapping": map[string]any{"old-model": "old-model"},
+				},
+			}}
+			router := setupAvailableModelsRouter(svc)
+			for _, refresh := range []bool{false, true, false} {
+				url := "/api/v1/admin/accounts/1/models"
+				want := []string{"old-model"}
+				if refresh {
+					url += "?refresh=true"
+					want = (*service.SettingService)(nil).OpenAIModelIDsForAccount(context.Background(), &svc.account)
+				}
+				recorder := httptest.NewRecorder()
+				router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, url, nil))
+				require.Equal(t, http.StatusOK, recorder.Code)
+				var body struct {
+					Data []availableModelItem `json:"data"`
+				}
+				require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &body))
+				ids := make([]string, 0, len(body.Data))
+				for _, item := range body.Data {
+					ids = append(ids, item.ID)
+				}
+				require.Equal(t, want, ids)
+			}
+		})
+	}
+}
+
+func TestAccountHandlerGetAvailableModels_OpenAIConfiguredCatalog(t *testing.T) {
+	settings := service.NewSettingService(newSettingHandlerRepoStub(map[string]string{
+		service.SettingKeyOpenAIFreeModelIDs:           `["free-model"]`,
+		service.SettingKeyOpenAIPaidModelIDs:           `["paid-model"]`,
+		service.SettingKeyOpenAIWebBackendModelMapping: `{"default_model":"internal-driver","model_mapping":{"portrait":"internal-driver","images-*":"auto"}}`,
+	}), &config.Config{})
+	for _, accountType := range []string{service.AccountTypeOAuth, service.AccountTypeWeb} {
+		for _, plan := range []string{"free", "plus", "unknown"} {
+			t.Run(accountType+"/"+plan, func(t *testing.T) {
+				svc := &availableModelsAdminService{account: service.Account{
+					ID: 1, Platform: service.PlatformOpenAI, Type: accountType,
+					Credentials: map[string]any{"plan_type": plan, "access_token": "test-token"},
+				}}
+				upstream := &syncUpstreamHTTPUpstream{resp: &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(`{"models":[{"slug":"live-model"}]}`)),
+				}}
+				testSvc := service.NewAccountTestService(nil, nil, nil, nil, nil, upstream, &config.Config{}, nil, nil)
+				handler := &AccountHandler{adminService: svc, settingService: settings, accountTestService: testSvc}
+				router := gin.New()
+				router.GET("/accounts/:id/models", handler.GetAvailableModels)
+				for _, mapped := range []bool{false, true} {
+					if mapped {
+						svc.account.Credentials["model_mapping"] = map[string]any{"public-alias": "upstream-model"}
+					}
+					for _, query := range []string{"", "?refresh=true", ""} {
+						want := []string{"paid-model"}
+						if plan == "free" {
+							want = []string{"free-model"}
+						}
+						if accountType == service.AccountTypeWeb {
+							want = []string{"portrait"}
+						}
+						if mapped && query == "" {
+							want = []string{"public-alias"}
+						}
+						rec := httptest.NewRecorder()
+						router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/accounts/1/models"+query, nil))
+						require.Equal(t, http.StatusOK, rec.Code)
+						var body struct {
+							Data []availableModelItem `json:"data"`
+						}
+						require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+						ids := make([]string, 0, len(body.Data))
+						for _, item := range body.Data {
+							ids = append(ids, item.ID)
+						}
+						require.Equal(t, want, ids)
+					}
+				}
+				require.Zero(t, upstream.calls)
+			})
+		}
+	}
 }
 
 func TestAccountHandlerGetAvailableModels_GrokUsesXAIModels(t *testing.T) {
@@ -164,7 +259,7 @@ func TestAccountHandlerGetAvailableModels_OpenAIOAuthUsesExplicitModelMapping(t 
 			Status:   service.StatusActive,
 			Credentials: map[string]any{
 				"model_mapping": map[string]any{
-					"gpt-5": "gpt-5.1",
+					"gpt-5.4": "gpt-5.5",
 				},
 			},
 		},
@@ -220,8 +315,7 @@ func TestAccountHandlerGetAvailableModels_OpenAIOAuthPassthroughFallsBackToDefau
 		} `json:"data"`
 	}
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
-	require.NotEmpty(t, resp.Data)
-	require.NotEqual(t, "gpt-5", resp.Data[0].ID)
+	require.Equal(t, []string{"gpt-5"}, collectAvailableModelIDs(resp.Data))
 }
 
 func TestAccountHandlerGetAvailableModels_OpenAIAPIKeyDefaultsToConcreteGPT56Sol(t *testing.T) {

@@ -21,8 +21,11 @@ vi.mock('@/stores/app', () => ({
 
 vi.mock('@/api/admin', () => ({
   adminAPI: {
+    settings: { getOpenAISettings: vi.fn().mockResolvedValue({ openai_free_model_ids: [], openai_paid_model_ids: [] }) },
     accounts: {
       bulkUpdate: vi.fn(),
+      getBatchAvailableModels: vi.fn().mockResolvedValue({ models: [{ id: 'replacement' }] }),
+      resolveBulkUpdateTargets: vi.fn().mockResolvedValue({ items: [{ id: 7 }, { id: 8 }], total: 2 }),
       checkMixedChannelRisk: vi.fn()
     }
   }
@@ -120,6 +123,8 @@ function expectElementsInDomOrder(wrapper: ReturnType<typeof mountModal>, select
 
 describe('BulkEditAccountModal', () => {
   beforeEach(() => {
+    vi.mocked(adminAPI.settings.getOpenAISettings).mockReset().mockResolvedValue({ openai_free_model_ids: [], openai_paid_model_ids: [] } as any)
+    vi.mocked(adminAPI.accounts.getBatchAvailableModels).mockReset().mockResolvedValue({ models: [{ id: 'replacement' }] } as any)
     vi.mocked(adminAPI.accounts.bulkUpdate).mockReset()
     vi.mocked(adminAPI.accounts.checkMixedChannelRisk).mockReset()
     showError.mockReset()
@@ -186,6 +191,128 @@ describe('BulkEditAccountModal', () => {
     expect(wrapper.get('[data-testid="bulk-rate-sync-warning"]').text()).toContain(
       'admin.accounts.bulkEdit.rateSyncWarning'
     )
+  })
+
+  it('后端拒绝修改同步账号倍率时展示专用错误', async () => {
+    vi.mocked(adminAPI.accounts.bulkUpdate).mockRejectedValueOnce({
+      status: 409,
+      reason: 'UPSTREAM_BILLING_RATE_SYNC_BULK_CONFLICT',
+      metadata: { count: '2' },
+      message: 'conflict'
+    })
+    const wrapper = mountModal()
+
+    await wrapper.get('#bulk-edit-rate-multiplier-enabled').setValue(true)
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(showError).toHaveBeenCalledWith('admin.accounts.bulkEdit.rateSyncConflict')
+  })
+
+  it.each(['oauth', 'web', 'setup-token'])('OpenAI %s 批量候选使用实际账号目录并保留手动选择', async (type) => {
+    let resolveCatalog!: (value: any) => void
+    vi.mocked(adminAPI.accounts.getBatchAvailableModels).mockImplementationOnce(() => new Promise(resolve => { resolveCatalog = resolve }))
+    const wrapper = mountModal({
+      selectedPlatforms: ['openai'], selectedTypes: [type],
+      selectedAccounts: [1, 2].map(id => ({ id, platform: 'openai', type, credentials: {}, extra: {} }))
+    })
+    const selector = wrapper.getComponent(ModelWhitelistSelector)
+    expect(selector.props('availableModels')).toEqual([])
+    selector.vm.$emit('update:modelValue', ['manual-model'])
+    await nextTick()
+    resolveCatalog({ models: [{ id: ' image-alias ' }, { id: 'gpt-image-2' }, { id: 'image-alias' }] })
+    await flushPromises()
+    expect(adminAPI.settings.getOpenAISettings).not.toHaveBeenCalled()
+    expect(adminAPI.accounts.getBatchAvailableModels).toHaveBeenCalledWith([1, 2])
+    expect(selector.props('availableModels')).toEqual(['image-alias', 'gpt-image-2'])
+    expect(selector.props('modelValue')).toEqual(['manual-model'])
+    wrapper.unmount()
+  })
+
+  it.each(['setup-token', 'web'])('OpenAI %s 实际目录失败时保留空候选和已有值', async (type) => {
+    vi.mocked(adminAPI.accounts.getBatchAvailableModels).mockRejectedValueOnce(new Error('unavailable'))
+    const wrapper = mountModal({ selectedPlatforms: ['openai'], selectedTypes: [type] })
+    const selector = wrapper.getComponent(ModelWhitelistSelector)
+    selector.vm.$emit('update:modelValue', ['saved-model'])
+    await flushPromises()
+    expect(selector.props('availableModels')).toEqual([])
+    expect(selector.props('modelValue')).toEqual(['saved-model'])
+    expect(adminAPI.settings.getOpenAISettings).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('筛选模式先解析实际账号再加载账号目录', async () => {
+    const filters = { platform: 'openai', type: 'web' }
+    const wrapper = mountModal({ accountIds: [], target: {
+      mode: 'filtered', filters, selectedPlatforms: ['openai'], selectedTypes: ['web'],
+      capabilities: getAccountEditCapabilities([{ id: 7, platform: 'openai', type: 'web', credentials: {}, extra: {} }])
+    } })
+    await flushPromises()
+    expect(adminAPI.accounts.resolveBulkUpdateTargets).toHaveBeenCalledWith(filters)
+    expect(adminAPI.accounts.getBatchAvailableModels).toHaveBeenCalledWith([7, 8])
+    expect(wrapper.getComponent(ModelWhitelistSelector).props('availableModels')).toEqual(['replacement'])
+    wrapper.unmount()
+  })
+
+  it('混合 Web/OAuth 目标仅使用批量 API 的共同目录生成预设', async () => {
+    vi.mocked(adminAPI.accounts.getBatchAvailableModels).mockResolvedValue({ models: [{ id: 'common-image-alias' }] } as any)
+    const wrapper = mountModal({
+      selectedPlatforms: ['openai'], selectedTypes: ['oauth', 'web'],
+      selectedAccounts: [{ id: 1, platform: 'openai', type: 'oauth' }, { id: 2, platform: 'openai', type: 'web' }]
+    })
+    await flushPromises()
+    const selector = wrapper.getComponent(ModelWhitelistSelector)
+    expect(selector.props('accountType')).toBeNull()
+    expect(selector.props('availableModels')).toEqual(['common-image-alias'])
+    expect(adminAPI.settings.getOpenAISettings).not.toHaveBeenCalled()
+    expect(adminAPI.accounts.getBatchAvailableModels).toHaveBeenCalledWith([1, 2])
+    await wrapper.get('#bulk-edit-model-restriction-enabled').setValue(true)
+    await wrapper.findAll('button').find(button => button.text() === 'admin.accounts.modelMapping')!.trigger('click')
+    expect(wrapper.findAll('button').some(button => button.text().includes('GPT-5'))).toBe(false)
+    await wrapper.findAll('button').find(button => button.text() === '+ common-image-alias')!.trigger('click')
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(getLastBulkUpdatePayload().credentials.model_mapping).toEqual({ 'common-image-alias': 'common-image-alias' })
+    wrapper.unmount()
+  })
+
+  it.each(['empty', 'failure'])('批量目录 %s 时保持空候选和已有选择', async (result) => {
+    if (result === 'failure') vi.mocked(adminAPI.accounts.getBatchAvailableModels).mockRejectedValueOnce(new Error('unavailable'))
+    else vi.mocked(adminAPI.accounts.getBatchAvailableModels).mockResolvedValueOnce({ models: [] } as any)
+    const wrapper = mountModal({ selectedPlatforms: ['openai'], selectedTypes: ['oauth'] })
+    const selector = wrapper.getComponent(ModelWhitelistSelector)
+    selector.vm.$emit('update:modelValue', ['manual-model'])
+    await flushPromises()
+    expect(selector.props('availableModels')).toEqual([])
+    expect(selector.props('modelValue')).toEqual(['manual-model'])
+    wrapper.unmount()
+  })
+
+  it('批量关闭后忽略晚到的目录响应', async () => {
+    let resolveCatalog!: (value: any) => void
+    vi.mocked(adminAPI.accounts.getBatchAvailableModels).mockImplementationOnce(() => new Promise(resolve => { resolveCatalog = resolve }))
+    const wrapper = mountModal({ selectedPlatforms: ['openai'], selectedTypes: ['web'] })
+    await wrapper.setProps({ show: false })
+    resolveCatalog({ models: [{ id: 'stale' }] })
+    await flushPromises()
+    expect(wrapper.getComponent(ModelWhitelistSelector).props('availableModels')).toEqual([])
+    wrapper.unmount()
+  })
+
+  it('OpenAI OAuth 批量编辑关键选项顺序应跟最终模板一致', () => {
+    const wrapper = mountModal({
+      selectedPlatforms: ['openai'],
+      selectedTypes: ['oauth']
+    })
+
+    expectElementsInDomOrder(wrapper, [
+      '#bulk-edit-openai-passthrough-enabled',
+      '#bulk-edit-openai-flatten-namespaces-enabled',
+      '#bulk-edit-openai-ws-mode-enabled',
+      '#bulk-edit-openai-images-backend-enabled',
+      '#bulk-edit-openai-codex-cli-only-enabled',
+      '#bulk-edit-openai-compact-mode-enabled'
+    ])
   })
 
   it('OpenAI API Key 批量编辑关键选项顺序应跟最终模板一致', () => {

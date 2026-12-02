@@ -1316,16 +1316,37 @@ func (h *GatewayHandler) Models(c *gin.Context) {
 			writeAllowlistedModelsList(c, service.PlatformComposite, apiKey.Group.ModelAllowlist.FilterForListing(source))
 			return
 		}
-		if len(availableModels) > 0 {
-			writeModelsList(c, service.PlatformComposite, availableModels)
+		if err != nil {
+			writeOpenAIModelsError(c, pkgerrors.Code(err), groupModelsCatalogErrorType(err), pkgerrors.Message(err))
 			return
 		}
 		writeModelsList(c, service.PlatformComposite, defaultModelIDsForPlatform(service.PlatformComposite))
 		return
 	}
 
-	// Get available models from account configurations for the selected group platform.
-	availableModels := h.gatewayService.GetAvailableModels(c.Request.Context(), groupID, platform)
+	// Get available models from account configurations.
+	availableModels := []string(nil)
+	restrictedInventory := false
+	if platform == service.PlatformComposite {
+		var err error
+		availableModels, restrictedInventory, err = h.compositeModelsCatalog(c.Request.Context(), groupID, "", true, true, modelCatalogMode(c))
+		if err != nil {
+			writeOpenAIModelsError(c, pkgerrors.Code(err), "api_error", pkgerrors.Message(err))
+			return
+		}
+	} else {
+		var err error
+		if modelCatalogMode(c) == groupModelsDiscovery {
+			availableModels, err = h.gatewayService.GetDiscoveryModelsWithError(c.Request.Context(), groupID, platform)
+		} else {
+			availableModels, err = h.gatewayService.GetAvailableModelsWithError(c.Request.Context(), groupID, platform)
+		}
+		if err != nil {
+			writeOpenAIModelsError(c, pkgerrors.Code(err), "api_error", pkgerrors.Message(err))
+			return
+		}
+		restrictedInventory = (availableModels != nil && len(availableModels) == 0) || h.gatewayService.HasRestrictedChannelModelInventory(c.Request.Context(), groupID, platform)
+	}
 	if platform == service.PlatformAnthropic {
 		var group *service.Group
 		if apiKey != nil {
@@ -1364,15 +1385,10 @@ func (h *GatewayHandler) Models(c *gin.Context) {
 		return
 	}
 	if platform == service.PlatformGrok {
-		writeGrokModelsList(c, xai.DefaultModelIDs())
+		writeGrokModelsList(c, fallbackModels)
 		return
 	}
-	if platform == service.PlatformTypeSafe {
-		writeModelsList(c, platform, []string{typesafe.JevLatestModel})
-		return
-	}
-
-	writeModelsListResponse(c, claude.DefaultModels)
+	writeModelsListResponse(c, buildCompatibleModelsListResponse(fallbackModels, platform).Data)
 }
 
 // CodexModels returns the effective group model list using the manifest shape
@@ -1460,11 +1476,100 @@ func (h *GatewayHandler) codexModelIDsForGroup(ctx context.Context, group *servi
 		return nil, err
 	}
 	fallbackModels := defaultCodexModelIDsForPlatform(platform)
+	if (availableModels != nil && len(availableModels) == 0) || h.gatewayService.HasRestrictedChannelModelInventory(ctx, groupID, platform) {
+		fallbackModels = nil
+	}
 	if group.ModelAllowlistEnabled() {
 		return group.ModelAllowlist.FilterForListing(modelListingSource(platform, availableModels, fallbackModels))
 	}
 	if len(availableModels) > 0 {
-		return availableModels
+		return availableModels, nil
+	}
+	return fallbackModels, nil
+}
+
+func (h *GatewayHandler) SelectFirstRouteGroupSupportingModel(ctx context.Context, groups []*service.Group, requestedModel string) *service.Group {
+	if h == nil || h.gatewayService == nil {
+		return nil
+	}
+	return h.gatewayService.SelectFirstRouteGroupSupportingModel(ctx, groups, requestedModel)
+}
+
+func modelRouteGroupsFromContext(c *gin.Context, apiKey *service.APIKey) []*service.Group {
+	if candidates, ok := middleware2.GetBillingGroupCandidatesFromContext(c); ok {
+		groups := make([]*service.Group, 0, len(candidates))
+		seen := make(map[int64]bool)
+		for _, candidate := range candidates {
+			if candidate == nil || candidate.Group == nil || candidate.Group.ID <= 0 || seen[candidate.Group.ID] {
+				continue
+			}
+			seen[candidate.Group.ID] = true
+			groups = append(groups, candidate.Group)
+		}
+		return groups
+	}
+	// A route without an authorized preview must not expose its raw members.
+	if apiKey != nil && apiKey.GroupRoute != nil {
+		return []*service.Group{}
+	}
+	return nil
+}
+
+type compatibleModelResponse struct {
+	ID          string `json:"id"`
+	Object      string `json:"object"`
+	Created     int64  `json:"created"`
+	OwnedBy     string `json:"owned_by"`
+	Type        string `json:"type"`
+	DisplayName string `json:"display_name"`
+}
+
+type compatibleModelsListResponse struct {
+	Object string                    `json:"object"`
+	Data   []compatibleModelResponse `json:"data"`
+}
+
+func stableModelCreatedAt(model string) int64 {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(model))
+	return int64(1704067200 + h.Sum32()%(10*365*24*60*60))
+}
+
+func buildCompatibleModelsListResponse(models []string, platform string) compatibleModelsListResponse {
+	return buildCompatibleModelsListResponseWithOwner(models, modelOwnerForPlatform(platform))
+}
+
+func buildCompatibleModelsListResponseWithOwner(models []string, owner string) compatibleModelsListResponse {
+	data := make([]compatibleModelResponse, 0, len(models))
+	for _, model := range models {
+		model = strings.TrimSpace(model)
+		if model == "" {
+			continue
+		}
+		data = append(data, compatibleModelResponse{
+			ID:          model,
+			Object:      "model",
+			Created:     stableModelCreatedAt(model),
+			OwnedBy:     owner,
+			Type:        "model",
+			DisplayName: model,
+		})
+	}
+	return compatibleModelsListResponse{Object: "list", Data: data}
+}
+
+func modelOwnerForPlatform(platform string) string {
+	switch platform {
+	case service.PlatformOpenAI:
+		return "openai"
+	case service.PlatformKiro:
+		return "kiro"
+	case service.PlatformGemini, service.PlatformAntigravity:
+		return "google"
+	case service.PlatformGrok:
+		return "xai"
+	default:
+		return "anthropic"
 	}
 }
 
@@ -1473,10 +1578,12 @@ func (h *GatewayHandler) codexModelIDsForGroup(ctx context.Context, group *servi
 // LLM client catalogs (Codex) must exclude them.
 func (h *GatewayHandler) compositeAvailableModels(ctx context.Context, groupID *int64, endpoint string, includeSystemOne bool) []string {
 	if h == nil || h.gatewayService == nil {
-		return nil
+		return nil, false, nil
 	}
 	seen := make(map[string]struct{})
 	models := make([]string, 0)
+	restrictedInventory := false
+	var loadErr error
 	schedulablePlatforms := h.gatewayService.GetSchedulablePlatforms(ctx, groupID)
 	for _, platform := range domain.CompositePrecedencePlatformIDs() {
 		if platform == service.PlatformTypeSafe && !includeSystemOne {
@@ -1512,7 +1619,7 @@ func (h *GatewayHandler) compositeAvailableModels(ctx context.Context, groupID *
 			}
 		}
 	}
-	return models
+	return models, restrictedInventory, loadErr
 }
 
 func writeModelsList(c *gin.Context, platform string, modelIDs []string) {
@@ -1683,7 +1790,7 @@ func defaultModelIDsForPlatform(platform string) []string {
 	case service.PlatformOpenCodeGo:
 		return service.DefaultOpenCodeGoModelIDs()
 	case service.PlatformTypeSafe:
-		return []string{"jev-latest"}
+		return []string{typesafe.JevLatestModel}
 	case service.PlatformComposite:
 		ids := make([]string, 0)
 		seen := make(map[string]struct{})

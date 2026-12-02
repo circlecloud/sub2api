@@ -1,7 +1,6 @@
 package service
 
 import (
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -60,9 +59,31 @@ func TestApplyCodexClientMetadata(t *testing.T) {
 
 // defaultCodexSynthInstructions：按模型选用真实 Codex base prompt。
 func TestDefaultCodexSynthInstructionsModelAware(t *testing.T) {
-	require.True(t, strings.Contains(defaultCodexSynthInstructions("gpt-5-codex"), "You are Codex, based on GPT-5"))
-	require.True(t, strings.Contains(defaultCodexSynthInstructions("gpt-5.5"), "You are Codex, a coding agent based on GPT-5"))
-	require.False(t, strings.Contains(defaultCodexSynthInstructions("gpt-5.5"), "You are GPT-5.1 running in the Codex CLI"))
-	require.True(t, strings.Contains(defaultCodexSynthInstructions("gpt-5.2"), "You are GPT-5.2 running in the Codex CLI"))
-	require.True(t, strings.Contains(defaultCodexSynthInstructions("gpt-5.1"), "You are GPT-5.1 running in the Codex CLI"))
+	for _, tc := range []struct {
+		model    string
+		wantText string
+	}{
+		{"gpt-5-codex", "You are Codex, based on GPT-5"},
+		{"gpt-5.1-codex-max", "You are Codex, based on GPT-5"},
+		{"gpt-5.2-codex", "You are Codex, based on GPT-5"},
+		{"gpt-5.3-codex", "You are Codex, based on GPT-5"},
+		{"openai/gpt-5.3-codex-spark", "You are Codex, based on GPT-5"},
+		{"gpt-5.5", "You are Codex, a coding agent based on GPT-5"},
+		{"gpt-5.2", "You are GPT-5.2 running in the Codex CLI"},
+		{"gpt-5.1", "You are GPT-5.1 running in the Codex CLI"},
+		{"gpt-6", "You are Codex, an agent based on GPT-6"},
+		{"gpt-6-astra", "You are Codex, an agent based on GPT-6"},
+		{"openai/gpt-6-astra-2026-09-01", "You are Codex, an agent based on GPT-6"},
+		{"gpt-6.1-sol", "# When to ask the user for permission"},
+		{"openai/gpt-6.1-sol-max", "# When to ask the user for permission"},
+		{"GPT_6.1_SOL", "# When to ask the user for permission"},
+		{"gpt-6.1-sol-openai-compact", "# When to ask the user for permission"},
+		{"some-unknown-model", "You are Codex, a coding agent based on GPT-5"},
+		{"", "You are Codex, a coding agent based on GPT-5"},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			require.Contains(t, defaultCodexSynthInstructions(tc.model), tc.wantText)
+		})
+	}
+	require.NotContains(t, defaultCodexSynthInstructions("gpt-5.5"), "You are GPT-5.1 running in the Codex CLI")
 }

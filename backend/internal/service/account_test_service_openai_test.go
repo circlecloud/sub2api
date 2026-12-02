@@ -53,6 +53,74 @@ func newJSONResponse(status int, body string) *http.Response {
 
 // --- test functions ---
 
+func TestAccountTestService_GPT62ResponsesInstructionsWire(t *testing.T) {
+	for _, kind := range []string{AccountTypeOAuth, AccountTypeAPIKey} {
+		for _, tc := range []struct {
+			requested, mapped, wire, configured string
+			migrate                             bool
+		}{
+			{"gpt-6.2-sol", "", "gpt-6.2-sol", "", true},
+			{"public", "gpt-6.2-astra", "gpt-6.2-astra", "", true},
+			{"gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-sol", "", false},
+			{"gpt-6.2-foo", "", "gpt-6.2-foo", "", false},
+			{"gpt-6.2-sol", "", "gpt-6.2-sol", `[]`, false},
+			{"public", "custom", "custom", `["custom"]`, true},
+			{"public", "custom", "custom", `["public"]`, false},
+		} {
+			t.Run(kind+"/"+tc.requested+"-to-"+tc.mapped+"/config="+tc.configured, func(t *testing.T) {
+				settings, _ := newOpenAIInstructionsSettingService(t, tc.configured)
+				c, _ := newTestContext()
+				resp := newJSONResponse(http.StatusOK, "data: {\"type\":\"response.completed\"}\n\n")
+				upstream := &queuedHTTPUpstream{responses: []*http.Response{resp}}
+				svc := &AccountTestService{httpUpstream: upstream, cfg: &config.Config{}, settingService: settings}
+				account := &Account{
+					ID: 90, Platform: PlatformOpenAI, Type: kind, Concurrency: 1,
+					Credentials: map[string]any{"access_token": "fixture-token", "api_key": "fixture-key", "base_url": "https://api.openai.com"},
+					Extra:       map[string]any{openai_compat.ExtraKeyResponsesSupported: true},
+				}
+				if tc.mapped != "" {
+					account.Credentials["model_mapping"] = map[string]any{tc.requested: tc.mapped}
+				}
+				require.NoError(t, svc.testOpenAIAccountConnection(c, account, tc.requested, "probe message", ""))
+				require.Len(t, upstream.requestBodies, 1)
+				wire := upstream.requestBodies[0]
+				require.Equal(t, tc.wire, gjson.GetBytes(wire, "model").String())
+				input := gjson.GetBytes(wire, "input").Array()
+				if tc.migrate {
+					require.False(t, gjson.GetBytes(wire, "instructions").Exists())
+					require.Len(t, input, 2)
+					require.Equal(t, "developer", input[0].Get("role").String())
+					require.Equal(t, createOpenAITestPayload(tc.wire, kind == AccountTypeOAuth)["instructions"], input[0].Get("content").String())
+					input = input[1:]
+				} else {
+					require.NotEmpty(t, gjson.GetBytes(wire, "instructions").String())
+					require.Len(t, input, 1)
+				}
+				require.Equal(t, "user", input[0].Get("role").String())
+				require.Contains(t, input[0].Get("content").Raw, "probe message")
+			})
+		}
+	}
+}
+
+func TestAccountTestService_GPT62CompactInstructionsWireUnchanged(t *testing.T) {
+	for _, kind := range []string{AccountTypeOAuth, AccountTypeAPIKey} {
+		c, _ := newTestContext()
+		resp := newJSONResponse(http.StatusOK, compactProbeSSESuccessBody)
+		upstream := &queuedHTTPUpstream{responses: []*http.Response{resp}}
+		svc := &AccountTestService{httpUpstream: upstream, cfg: &config.Config{}}
+		account := &Account{
+			ID: 91, Platform: PlatformOpenAI, Type: kind, Concurrency: 1,
+			Credentials: map[string]any{"access_token": "fixture-token", "api_key": "fixture-key", "base_url": "https://api.openai.com"},
+		}
+		require.NoError(t, svc.testOpenAIAccountConnection(c, account, "gpt-6.2-sol", "", AccountTestModeCompact))
+		require.Len(t, upstream.requestBodies, 1)
+		want, err := json.Marshal(createOpenAICompactProbePayload("gpt-6.2-sol", kind == AccountTypeOAuth))
+		require.NoError(t, err)
+		require.JSONEq(t, string(want), string(upstream.requestBodies[0]))
+	}
+}
+
 func newTestContext() (*gin.Context, *httptest.ResponseRecorder) {
 	gin.SetMode(gin.TestMode)
 	rec := httptest.NewRecorder()

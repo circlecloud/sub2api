@@ -1,0 +1,62 @@
+package handler
+
+import (
+
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
+)
+
+
+type wireOpenAIModelListAdminStub struct {
+}
+
+func TestProvideAdminSettingHandlerInjectsOpenAIModelListService(t *testing.T) {
+	adminSvc := &wireOpenAIModelListAdminStub{accounts: []service.Account{{
+		ID:       11,
+		Name:     "Free OAuth",
+		Platform: service.PlatformOpenAI,
+		Type:     service.AccountTypeOAuth,
+		Status:   service.StatusActive,
+		Credentials: map[string]any{
+			"access_token": "token",
+			"plan_type":    "free",
+			"email":        "free@example.com",
+		},
+	}}}
+	modelListSvc := service.NewOpenAIModelListService(adminSvc, service.NewSettingService(nil, &config.Config{}), nil)
+	settingHandler := ProvideAdminSettingHandler(
+		service.NewSettingService(nil, &config.Config{}),
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		modelListSvc,
+		nil,
+		nil,
+	)
+
+	require.NotNil(t, settingHandler)
+	router := gin.New()
+	router.GET("/model-list-accounts", settingHandler.SearchOpenAIModelListAccounts)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/model-list-accounts?tier=free", nil)
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	var resp response.Response
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, 0, resp.Code)
+}

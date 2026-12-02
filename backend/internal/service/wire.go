@@ -395,6 +395,11 @@ func ProvideAccountTestServiceForWire(
 	return svc
 }
 
+// ProvideOpenAIModelListService wires the OpenAI model-list service with AccountTestService as upstream fetcher.
+func ProvideOpenAIModelListService(adminService AdminService, settingService *SettingService, accountTestService *AccountTestService) *OpenAIModelListService {
+	return NewOpenAIModelListService(adminService, settingService, accountTestService)
+}
+
 // ProvideAccountUsageService wires account usage without depending on the
 // OpenAI gateway. The gateway injects the gateway-dependent agent identity
 // invalidator after both services have been constructed.

@@ -77,7 +77,10 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 		prewarmPayload[k] = v
 	}
 	prewarmPayload["generate"] = false
-	prewarmPayloadJSON := payloadAsJSONBytes(prewarmPayload)
+	prewarmPayloadJSON, err := s.settingService.migrateOpenAIResponsesInstructions(ctx, account, payloadAsJSONBytes(prewarmPayload), "")
+	if err != nil {
+		return wrapOpenAIWSFallback("prewarm_write", err)
+	}
 
 	if err := lease.WriteJSONWithContextTimeout(ctx, prewarmPayload, s.openAIWSWriteTimeout()); err != nil {
 		lease.MarkBroken()

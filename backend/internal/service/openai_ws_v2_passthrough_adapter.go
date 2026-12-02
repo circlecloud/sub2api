@@ -1285,6 +1285,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		restoreToolNames: func(payload []byte) []byte {
 			return restoreCodexToolNamesFromContext(c, payload)
 		},
+		restoreInstructionsEcho: func(payload []byte) []byte {
+			return restoreOpenAIResponsesInstructionsEchoInEvent(c, payload)
+		},
 		rewriteModelsETag: func(payload []byte) []byte {
 			return rewriteCodexResponseMetadataModelsETag(getOpenAIGroupIDFromContext(c), payload)
 		},
@@ -1437,6 +1440,12 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			//     覆盖（Store(nil)），因为 OpenAI 上游对该帧实际不传
 			//     service_tier 时按 default 处理，billing 应如实反映。
 			if policyErr == nil && blocked == nil && isResponseCreate {
+				instructionsSource := out
+				out, policyErr = s.settingService.migrateOpenAIResponsesInstructions(ctx, account, instructionsSource, capturedSessionModel)
+				if policyErr != nil {
+					return out, nil, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", policyErr)
+				}
+				instructionsMigrated := !bytes.Equal(instructionsSource, out)
 				usageMeta.updateFromResponseCreate(out, model, requestModelForThisFrame)
 				_, actualModel := usageMeta.turnModels(requestModelForThisFrame)
 				SetOpsUpstreamModel(c, actualModel)
@@ -1454,6 +1463,10 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				if termination.closing.Load() {
 					termination.upstreamWrite.Unlock()
 					return nil, nil, errOpenAIWSConnClosed
+				}
+				rememberOpenAIResponsesClientInstructions(c, clientInstructionsSource)
+				if instructionsMigrated {
+					syncOpenAIResponsesInstructionsEcho(c, out)
 				}
 				termination.upstreamWrite.Unlock()
 				acceptedTurn = true
@@ -1502,6 +1515,12 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	if err := trackedUpstreamFrameConn.registerTurnTracker(1, firstTurnTrackerStartAt, firstTurnTracker); err != nil {
 		_ = upstreamConn.Close()
 		return wrapOpenAIWSIngressTurnError("write_upstream", err, false)
+	}
+	if strings.TrimSpace(gjson.GetBytes(firstClientMessage, "type").String()) == "response.create" {
+		rememberOpenAIResponsesClientInstructions(c, firstClientInstructionsSource)
+		if firstInstructionsMigrated {
+			syncOpenAIResponsesInstructionsEcho(c, firstClientMessage)
+		}
 	}
 	firstWriteCtx, cancelFirstWrite := context.WithTimeout(ctx, s.openAIWSWriteTimeout())
 	firstWriteErr := relayUpstreamFrameConn.WriteFrame(firstWriteCtx, coderws.MessageText, firstClientMessage)

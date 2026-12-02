@@ -495,6 +495,41 @@ describe('EditAccountModal', () => {
     wrapper.unmount()
   })
 
+  it.each([
+    { name: 'explicit Chat Completions', mode: 'force_chat_completions', supported: true },
+    { name: 'unsupported Responses', mode: 'auto', supported: false }
+  ])('preserves the $name protocol when a saved passthrough flag exists', async ({ mode, supported }) => {
+    const account = buildAccount()
+    account.extra = {
+      openai_responses_mode: mode,
+      openai_responses_supported: supported,
+      openai_passthrough: true,
+      openai_passthrough_model_filter: true,
+      custom_setting: 'keep'
+    }
+    account.group_ids = [17]
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+
+    expect(wrapper.find('[data-testid="edit-openai-passthrough-toggle"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="edit-openai-passthrough-model-filter"]').exists()).toBe(false)
+    expect(wrapper.findComponent(ModelWhitelistSelectorStub).exists()).toBe(true)
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+
+    const payload = updateAccountMock.mock.calls[0]?.[1]
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    if (mode === 'auto') expect(payload.extra).not.toHaveProperty('openai_responses_mode')
+    else expect(payload.extra.openai_responses_mode).toBe(mode)
+    expect(payload.extra.openai_responses_supported).toBe(supported)
+    expect(payload.extra.custom_setting).toBe('keep')
+    expect(payload.extra).not.toHaveProperty('openai_passthrough')
+    expect(payload.extra).not.toHaveProperty('openai_passthrough_model_filter')
+    expect(payload.credentials.model_mapping).toEqual(account.credentials.model_mapping)
+    expect(payload.group_ids).toEqual([17])
+    wrapper.unmount()
+  })
+
   it('passes existing non-identity mappings to the whitelist selector and preserves them on save', async () => {
     const account = buildAccount()
     account.credentials.model_mapping = { 'gpt-5.2': 'gpt-5.2', 'gpt-latest': 'deepseek-chat' }

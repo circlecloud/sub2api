@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -11,8 +12,9 @@ import (
 // DiagnoseModelAvailabilityForPlatform reports whether the requested model
 // is configured to be served by any persistently eligible OpenAI-compatible
 // account in the group for the given platform (e.g. PlatformOpenAI,
-// PlatformGrok). The platform scopes the candidate pool so distinct
-// OpenAI-compatible platforms do not cross-contaminate diagnosis results.
+// PlatformGrok, PlatformKiro). The platform scopes the candidate pool using
+// the same platform eligibility as scheduling, with each concrete target
+// using its own account pool.
 // The query bypasses scheduler snapshots and ignores transient runtime state.
 //
 // Safe to call on the error path: returns {true,true} on any internal
@@ -46,12 +48,30 @@ func (s *OpenAIGatewayService) DiagnoseModelAvailabilityForPlatform(
 	accounts, err := s.accountRepo.ListModelAvailabilityCandidates(
 		ctx,
 		queryGroupID,
-		[]string{platform},
+		openAIModelAvailabilityCandidatePlatforms(platform),
 		includeGrouped,
 	)
 	if err != nil {
 		// Conservative fallback so the caller keeps returning 503; we do not
 		// want a transient lookup failure to flip into 404 model_not_found.
+		return ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}
+	}
+
+	// Excel shadows only expose their inherited model defaults after parent
+	// projection; a transient parent read failure stays on the 503 branch.
+	pointers := make([]*Account, len(accounts))
+	for i := range accounts {
+		pointers[i] = &accounts[i]
+	}
+	parentReadFailed := false
+	projected := ProjectAccountsForModelInventory(ctx, s.settingService, pointers, func(ctx context.Context, id int64) (*Account, error) {
+		parent, err := s.accountRepo.GetByID(ctx, id)
+		if err != nil && !errors.Is(err, ErrAccountNotFound) {
+			parentReadFailed = true
+		}
+		return parent, err
+	})
+	if parentReadFailed {
 		return ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}
 	}
 
@@ -61,18 +81,24 @@ func (s *OpenAIGatewayService) DiagnoseModelAvailabilityForPlatform(
 	// filter (quota, RPM, window cost, ...) whose recovery time is unknown, so
 	// the pool-level hint must be omitted rather than inflated by a cooling peer.
 	hasUncooledCandidate := false
-	for i := range accounts {
+	for _, account := range projected {
+		if account == nil {
+			continue
+		}
+		if !isOpenAICompatibleAccountPlatformEligible(account, platform) {
+			continue
+		}
 		diag.HasAccountsInPool = true
-		if isRetiredOpenAISubscriptionModel(&accounts[i], resolveOpenAIAccountUpstreamModelForRequest(&accounts[i], requestedModel, false)) {
+		if isRetiredOpenAISubscriptionModel(account, resolveOpenAIAccountUpstreamModelForRequest(account, requestedModel, false)) {
 			diag.HasRetiredSubscriptionModel = true
 		}
-		// Mirrors the per-candidate filter used during account selection
-		// (openai_account_scheduler.isAccountRequestCompatible): empty
-		// model_mapping accepts everything; otherwise the explicit / wildcard
-		// mapping must match.
-		if accounts[i].IsModelSupported(requestedModel) {
+		// Keep persistent model support and subscription retirement aligned
+		// with scheduling. Transient limits, endpoint capability and
+		// request-scoped image admission remain outside this 404-vs-503 diagnostic.
+		if (account.Platform == PlatformKiro || supportsOpenAIRequestModel(account, requestedModel, false)) &&
+			isOpenAIAccountPersistentModelCompatible(ctx, account, requestedModel, false, s.settingService) {
 			diag.HasModelSupport = true
-			if remaining := accountCooldownRemaining(ctx, &accounts[i], requestedModel); remaining > 0 {
+			if remaining := accountCooldownRemaining(ctx, account, requestedModel); remaining > 0 {
 				if earliestRecovery == 0 || remaining < earliestRecovery {
 					earliestRecovery = remaining
 				}
@@ -86,4 +112,9 @@ func (s *OpenAIGatewayService) DiagnoseModelAvailabilityForPlatform(
 	}
 	diag.RetryAfterSeconds = ceilRetryAfterSeconds(earliestRecovery, DownstreamRetryAfterMaxSeconds(s.cfg))
 	return diag
+}
+
+func openAIModelAvailabilityCandidatePlatforms(platform string) []string {
+	platform = NormalizeOpenAICompatiblePlatform(platform)
+	return []string{platform}
 }
