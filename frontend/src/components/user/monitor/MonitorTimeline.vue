@@ -1,10 +1,10 @@
 <template>
-  <div class="mt-4 pt-3 border-t border-gray-100 dark:border-dark-700/60">
+  <div class="mt-4 min-w-0 overflow-hidden pt-3 border-t border-gray-100 dark:border-dark-700/60">
     <div
-      class="flex justify-between text-[10px] font-semibold uppercase tracking-widest text-gray-400 mb-2"
+      class="mb-2 flex min-w-0 justify-between gap-3 overflow-hidden text-[10px] font-semibold uppercase tracking-widest text-gray-400"
     >
-      <span>{{ t('monitorCommon.history60pts', { n: length }) }}</span>
-      <span class="tabular-nums">{{ t('monitorCommon.nextUpdateIn', { n: countdownSeconds }) }}</span>
+      <span class="min-w-0 truncate">{{ t('monitorCommon.history60pts', { n: length }) }}</span>
+      <span class="flex-shrink-0 tabular-nums">{{ t('monitorCommon.nextUpdateIn', { n: countdownSeconds }) }}</span>
     </div>
 
     <div
@@ -13,7 +13,7 @@
     >
       {{ t('monitorCommon.maintenancePaused') }}
     </div>
-    <div v-else class="flex items-end gap-[2px] h-5 w-full">
+    <div v-else class="flex min-w-0 items-end justify-end gap-[2px] h-5 w-full overflow-hidden">
       <div
         v-for="(bar, idx) in displayBars"
         :key="idx"
