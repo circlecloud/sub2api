@@ -50,6 +50,8 @@ vi.mock('@/api/admin', () => ({
   }
 }))
 
+vi.mock('@/api/admin/settings', () => ({ getGoogleSettings: vi.fn().mockResolvedValue({ antigravity_model_ids: ['configured-ag'], antigravity_hidden_quota_windows: [] }), updateGoogleSettings: vi.fn(), getOpenAISettings: vi.fn().mockResolvedValue({ openai_intelligence_detection: { engine: 'lm-detector', enabled: true, rules: [{ model: 'global', mode: 'observe' }] },     }) }))
+
 vi.mock('@/api/admin/accounts', () => ({
   getAntigravityDefaultModelMapping: vi.fn()
 }))
@@ -549,6 +551,8 @@ describe('EditAccountModal', () => {
       { from: 'gpt-latest', to: 'deepseek-chat' }
     ])
   })
+
+
 
   it('sets expiry presets from now instead of extending the saved expiry', async () => {
     vi.useFakeTimers({ toFake: ['Date'] })
@@ -1590,6 +1594,467 @@ describe('EditAccountModal', () => {
 
     expect(updateAccountMock).toHaveBeenCalledTimes(1)
     expect(updateAccountMock.mock.calls[0]?.[1]?.credentials?.base_url).toBe('https://api.x.ai/v1')
+  })
+
+  it.each(['loaded', 'empty', 'failure'])('普通 OAuth 账号目录 %s 时保留已有白名单', async (result) => {
+    const account = { ...buildOpenAISparkShadowAccount(), parent_account_id: null, credentials: { model_mapping: { saved: 'saved' } } }
+    let resolveModels!: (models: Array<{ id: string }>) => void
+    let rejectModels!: (error: Error) => void
+    getAvailableModelsMock.mockImplementationOnce(() => new Promise((resolve, reject) => { resolveModels = resolve; rejectModels = reject }))
+    const wrapper = mountModal(account)
+    const selector = wrapper.getComponent(ModelWhitelistSelectorStub)
+    expect(selector.props('availableModels')).toEqual([])
+    expect(selector.props('modelValue')).toEqual(['saved'])
+    selector.vm.$emit('update:modelValue', ['manual'])
+    await flushPromises()
+    if (result === 'failure') rejectModels(new Error('unavailable'))
+    else resolveModels(result === 'loaded' ? [{ id: ' account-model ' }, { id: 'account-model' }] : [])
+    await flushPromises()
+    expect(getAvailableModelsMock).toHaveBeenCalledWith(account.id)
+    expect(selector.props('availableModels')).toEqual(result === 'loaded' ? ['account-model'] : [])
+    expect(selector.props('modelValue')).toEqual(['manual'])
+    wrapper.unmount()
+  })
+
+  it('切换账号后忽略旧账号的刷新响应', async () => {
+    const account = { ...buildOpenAISparkShadowAccount(), parent_account_id: null, credentials: {} }
+    getAvailableModelsMock.mockResolvedValueOnce([{ id: 'initial' }])
+    const wrapper = mountModal(account)
+    await flushPromises()
+    let resolveRefresh!: (models: Array<{ id: string }>) => void
+    getAvailableModelsMock.mockImplementationOnce(() => new Promise(resolve => { resolveRefresh = resolve }))
+    await wrapper.get('[data-testid="fetch-upstream-models"]').trigger('click')
+    getAvailableModelsMock.mockResolvedValueOnce([{ id: 'next-account' }])
+    await wrapper.setProps({ account: { ...account, id: account.id + 1, credentials: { model_mapping: { saved: 'saved' } } } })
+    await flushPromises()
+    resolveRefresh([{ id: 'stale-refresh' }])
+    await flushPromises()
+    const selector = wrapper.getComponent(ModelWhitelistSelectorStub)
+    expect(selector.props('availableModels')).toEqual(['next-account'])
+    expect(selector.props('modelValue')).toEqual(['saved'])
+    wrapper.unmount()
+  })
+
+  describe('Excel configured model inheritance', () => {
+    const excel = (modelMapping?: Record<string, string>) => ({ ...buildOpenAISparkShadowAccount(),
+      upstream_protocol: 'excel', quota_dimension: 'global', credentials: modelMapping ? { model_mapping: modelMapping } : {} })
+
+    it.each([false, true])('keeps configured candidates separate from local models when loading fails=%s', async failed => {
+      const account = excel()
+      if (failed) getAvailableModelsMock.mockRejectedValue(new Error('unavailable'))
+      else getAvailableModelsMock.mockResolvedValue([{ id: 'configured-free-model' }])
+      updateAccountMock.mockReset().mockResolvedValue(account)
+      const wrapper = mountModal(account)
+      await flushPromises()
+      const selector = wrapper.getComponent(ModelWhitelistSelectorStub)
+      expect(selector.props('availableModels')).toEqual(failed ? [] : ['configured-free-model'])
+      expect(selector.props('modelValue')).toEqual([])
+      expect(selector.props('showUpstreamModelsButton')).toBe(false)
+      expect(wrapper.find('[data-testid="fetch-upstream-models"]').exists()).toBe(false)
+      expect(wrapper.text()).not.toContain('admin.accounts.excelModelInheritanceHint')
+      expect(wrapper.text()).not.toContain('admin.accounts.shadowInheritedSettings')
+      expect(wrapper.text()).not.toContain('admin.accounts.excelIndependentProxyHint')
+      expect(wrapper.text()).not.toContain('admin.accounts.openai.testMode')
+      expect(wrapper.text()).not.toContain('admin.accounts.openai.compactMode')
+      getAvailableModelsMock.mockClear()
+      selector.vm.$emit('fetch-upstream-models')
+      await flushPromises()
+      expect(getAvailableModelsMock).not.toHaveBeenCalled()
+      await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+      expect(updateAccountMock.mock.calls[0][1].credentials.model_mapping).toEqual({})
+      wrapper.unmount()
+    })
+
+    it('uses the Excel shadow ID and keeps live candidates separate until account save', async () => {
+      const account = excel({ custom: 'custom', alias: 'target' })
+      getAvailableModelsMock.mockResolvedValue([{ id: 'local-model' }])
+      updateAccountMock.mockReset().mockResolvedValue(account)
+      const wrapper = mountModal(account)
+      await flushPromises()
+      const selector = wrapper.getComponent(ModelWhitelistSelectorStub)
+      expect(selector.props('accountId')).toBe(account.id)
+      expect(selector.props('accountId')).not.toBe(account.parent_account_id)
+      selector.vm.$emit('upstream-catalog', { models: ['future-model'], metadata: { 'future-model': { id: 'future-model', display_name: 'Future', supported_reasoning_levels: ['high'] } } })
+      await flushPromises()
+      expect(selector.props('availableModels')).toEqual([{ value: 'future-model', label: 'Future' }])
+      expect(selector.props('modelValue')).toEqual(['custom'])
+      expect(updateAccountMock).not.toHaveBeenCalled()
+      selector.vm.$emit('update:modelValue', ['custom', 'future-model'])
+      await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+      expect(updateAccountMock.mock.calls.at(-1)?.[1].credentials.model_mapping).toEqual({ custom: 'custom', alias: 'target', 'future-model': 'future-model' })
+      selector.vm.$emit('upstream-catalog', { models: [] })
+      await flushPromises()
+      expect(selector.props('availableModels')).toEqual([])
+      expect(selector.props('modelValue')).toEqual(['custom', 'future-model'])
+      wrapper.unmount()
+    })
+
+    it('saves manual models and explicitly clears them to resume inheritance on reopen', async () => {
+      let account = excel({ custom: 'custom' })
+      getAvailableModelsMock.mockResolvedValue([{ id: 'configured-paid-model' }])
+      updateAccountMock.mockReset().mockResolvedValue(account)
+      const wrapper = mountModal(account)
+      await flushPromises()
+      expect(wrapper.getComponent(ModelWhitelistSelectorStub).props('modelValue')).toEqual(['custom'])
+      wrapper.getComponent(ModelWhitelistSelectorStub).vm.$emit('update:modelValue', ['manual'])
+      await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+      expect(updateAccountMock.mock.calls.at(-1)?.[1].credentials.model_mapping).toEqual({ manual: 'manual' })
+      wrapper.getComponent(ModelWhitelistSelectorStub).vm.$emit('update:modelValue', [])
+      await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+      const clearedMapping = updateAccountMock.mock.calls.at(-1)?.[1].credentials.model_mapping
+      expect(clearedMapping).toEqual({})
+      account = excel(clearedMapping)
+      await wrapper.setProps({ show: false })
+      await wrapper.setProps({ show: true, account })
+      await flushPromises()
+      expect(wrapper.getComponent(ModelWhitelistSelectorStub).props('modelValue')).toEqual([])
+      expect(wrapper.getComponent(ModelWhitelistSelectorStub).props('availableModels')).toEqual(['configured-paid-model'])
+      wrapper.unmount()
+    })
+
+    it('retains upstream fetching for ordinary OAuth accounts', async () => {
+      const account = { ...buildOpenAISparkShadowAccount(), parent_account_id: null, credentials: {} }
+      getAvailableModelsMock.mockResolvedValue([{ id: 'upstream-model' }])
+      const wrapper = mountModal(account)
+      await flushPromises()
+      expect(wrapper.getComponent(ModelWhitelistSelectorStub).props('showUpstreamModelsButton')).toBe(true)
+      await wrapper.get('[data-testid="fetch-upstream-models"]').trigger('click')
+      await flushPromises()
+      expect(getAvailableModelsMock).toHaveBeenCalledWith(account.id, { refresh: true })
+      expect(wrapper.getComponent(ModelWhitelistSelectorStub).props('modelValue')).toEqual(['upstream-model'])
+      wrapper.unmount()
+    })
+  })
+
+  describe('Excel independent proxy', () => {
+    const excel = () => ({ ...buildOpenAISparkShadowAccount(), upstream_protocol: 'excel', quota_dimension: 'global',
+      proxy_id: 9, proxy_pool_config: { count: 2, concurrency: 4 },
+      proxy_pool_assignment: { desired_count: 2, assigned_count: 1, available_count: 2, effective_concurrency: 4, status: 'degraded' } })
+    const proxies = [...proxyPools, { id: 11, name: 'fixed', protocol: 'http' }]
+
+    it.each(['10', '11', ''])('saves local proxy %s and clears stale assignment display', async (target) => {
+      const account = excel()
+      updateAccountMock.mockReset().mockResolvedValue(account)
+      const wrapper = mountModal(account, proxies)
+      await flushPromises()
+      expect(wrapper.find('[data-testid="proxy-pool-assignment-summary"]').exists()).toBe(true)
+      await wrapper.get('[data-testid="proxy-selector"]').setValue(target)
+      expect(wrapper.find('[data-testid="proxy-pool-assignment-summary"]').exists()).toBe(false)
+      await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+      expect(updateAccountMock).toHaveBeenCalledTimes(1)
+      const payload = updateAccountMock.mock.calls[0][1]
+      expect(payload.proxy_id).toBe(Number(target))
+      expect(payload.proxy_pool_config).toEqual(target === '10' ? { count: 2, concurrency: 4 } : { count: 0, concurrency: 0 })
+      expect(payload).not.toHaveProperty('proxy_pool_assignment')
+      expect(payload.extra).toEqual({ openai_image_size_tiers: [] })
+      expect(payload).toMatchObject({ concurrency: account.concurrency, load_factor: 0, priority: account.priority, rate_multiplier: account.rate_multiplier })
+      expect(payload.credentials).not.toHaveProperty('access_token')
+      expect(account.proxy_id).toBe(9)
+      wrapper.unmount()
+    })
+
+    it('preserves unresolved local proxy ID and its pool config on failed list loading', async () => {
+      const account = excel()
+      updateAccountMock.mockReset().mockResolvedValue(account)
+      const wrapper = mountModal(account, [])
+      await flushPromises()
+      await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+      expect(updateAccountMock.mock.calls[0][1].proxy_id).toBe(9)
+      expect(updateAccountMock.mock.calls[0][1]).not.toHaveProperty('proxy_pool_config')
+      await wrapper.setProps({ proxies })
+      expect(wrapper.find('[data-testid="proxy-pool-assignment-summary"]').exists()).toBe(true)
+      const [count, concurrency] = wrapper.findAll('input[max="256"]')
+      await count!.setValue('0')
+      await concurrency!.setValue('256')
+      await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+      expect(updateAccountMock.mock.calls.at(-1)?.[1]).toMatchObject({ proxy_id: 9, proxy_pool_config: { count: 0, concurrency: 256 } })
+      wrapper.unmount()
+    })
+
+    it('uses default pool settings for an Excel account with no custom config', async () => {
+      const account = { ...excel(), proxy_pool_config: null }
+      updateAccountMock.mockReset().mockResolvedValue(account)
+      const wrapper = mountModal(account, proxies)
+      await flushPromises()
+      await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+      expect(updateAccountMock.mock.calls[0][1]).toMatchObject({ proxy_id: 9, proxy_pool_config: { count: 1, concurrency: 0 } })
+      wrapper.unmount()
+    })
+
+    it.each([{ upstream_protocol: undefined }, { type: 'apikey' }, { platform: 'anthropic' }, { quota_dimension: 'spark' }])('keeps invalid or unknown shadows restricted: %j', async override => {
+      const account = { ...excel(), ...override }
+      updateAccountMock.mockReset().mockResolvedValue(account)
+      const wrapper = mountModal(account, proxies)
+      await flushPromises()
+      expect(wrapper.find('[data-testid="proxy-selector"]').exists()).toBe(false)
+      await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+      expect(updateAccountMock).toHaveBeenCalledTimes(1)
+      for (const key of ['proxy_id', 'proxy_pool_config', 'extra']) expect(updateAccountMock.mock.calls[0][1]).not.toHaveProperty(key)
+      wrapper.unmount()
+    })
+  })
+
+  it('saves Excel Fast billing overrides and restores inheritance', async () => {
+    const account = { ...buildOpenAISparkShadowAccount(), upstream_protocol: 'excel', quota_dimension: 'global',
+      credentials: { model_mapping: { 'gpt-5.6-sol': 'gpt-5.6-sol' }, excel_fast_billing: { enabled: true, models: ['gpt-5.6-sol'] } } }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    await flushPromises()
+    const mode = wrapper.get('[data-testid="excel-fast-billing-mode"]')
+    expect((mode.element as HTMLSelectElement).value).toBe('enabled')
+    expect(wrapper.get('[data-testid="excel-fast-billing"]').classes()).toEqual(expect.arrayContaining(['border-t', 'pt-4']))
+    expect(wrapper.get('[data-testid="excel-fast-billing-models"]').text()).toContain('gpt-5.6-sol')
+    expect(wrapper.get('[data-testid="excel-fast-billing"]').element.compareDocumentPosition(wrapper.get('[data-testid="temp-unsched-toggle"]').element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock.mock.calls.at(-1)?.[1].credentials.excel_fast_billing).toEqual({ enabled: true, models: ['gpt-5.6-sol'] })
+    await mode.setValue('disabled')
+    expect(wrapper.find('[data-testid="excel-fast-billing-models"]').exists()).toBe(false)
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock.mock.calls.at(-1)?.[1].credentials.excel_fast_billing).toEqual({ enabled: false, models: ['gpt-5.6-sol'] })
+    await mode.setValue('inherit')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock.mock.calls.at(-1)?.[1].credentials.excel_fast_billing).toBeNull()
+    await mode.setValue('enabled')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock.mock.calls.at(-1)?.[1].credentials.excel_fast_billing).toEqual({ enabled: true, models: [] })
+    expect(account.credentials.excel_fast_billing).toEqual({ enabled: true, models: ['gpt-5.6-sol'] })
+    await wrapper.setProps({ account: buildOpenAISparkShadowAccount() })
+    expect(wrapper.find('[data-testid="excel-fast-billing"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it.each(['disabled', 'empty'])('restores Excel global temporary rules for %s local configuration by removing credential keys', async mode => {
+    const account = { ...buildOpenAISparkShadowAccount(), upstream_protocol: 'excel', quota_dimension: 'global',
+      credentials: { temp_unschedulable_enabled: true, temp_unschedulable_rules: [{ error_code: 503, keywords: [], duration_minutes: 9, description: 'local' }] } }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    await flushPromises()
+    expect(wrapper.text()).toContain('admin.accounts.tempUnschedulable.excelInheritanceHint')
+    if (mode === 'disabled') await wrapper.get('[data-testid="temp-unsched-toggle"]').trigger('click')
+    else (wrapper.vm as any).$.setupState.tempUnschedRules = []
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    const credentials = updateAccountMock.mock.calls[0][1].credentials
+    expect(credentials).not.toHaveProperty('temp_unschedulable_enabled')
+    expect(credentials).not.toHaveProperty('temp_unschedulable_rules')
+    expect(credentials).not.toHaveProperty('openai_excel_temp_unschedulable_rules')
+    wrapper.unmount()
+  })
+
+  it.each(['ordinary', 'spark', 'parentless-excel'])('keeps the ordinary temporary-rule guidance for %s accounts', async kind => {
+    const account = { ...buildOpenAISparkShadowAccount(),
+      parent_account_id: kind === 'spark' ? 10 : null,
+      upstream_protocol: kind === 'parentless-excel' ? 'excel' : 'default',
+      quota_dimension: kind === 'spark' ? 'spark' : 'global' }
+    const wrapper = mountModal(account)
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('admin.accounts.tempUnschedulable.excelInheritanceHint')
+    expect(wrapper.text()).toContain('admin.accounts.tempUnschedulable.hint')
+    wrapper.unmount()
+  })
+  it('saves Excel local scheduling and routing while retaining inherited extra settings', async () => {
+    authIsSimpleMode.value = false
+    const inheritedExtra = { openai_passthrough: true, auto_reset_credit_enabled: true,
+      auto_reset_credit_5h_threshold: 0, quota_limit: 100, openai_compact_mode: 'force_on' }
+    const account = {
+      ...buildOpenAISparkShadowAccount(), name: 'Excel route',
+      upstream_protocol: 'excel', quota_dimension: 'global',
+      proxy_id: 9, proxy_pool_config: { count: 2, concurrency: 4 },
+      concurrency: 8, load_factor: 3, priority: 2, rate_multiplier: 1.5,
+      extra: inheritedExtra
+    }
+    const rule = { error_code: 403, keywords: ['excel'], duration_minutes: 5, description: '' }
+    Object.assign(account.credentials, { temp_unschedulable_enabled: true, temp_unschedulable_rules: [rule] })
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal({ ...account, parent_account_id: null, upstream_protocol: 'default' })
+    await flushPromises()
+    await wrapper.setProps({ account })
+    await flushPromises()
+    for (const selector of ['[data-testid="shadow-openai-settings"]', '[data-testid="account-compact-mode"]', '[data-testid="account-scheduling-threshold-section"]']) {
+      expect(wrapper.find(selector).exists()).toBe(false)
+    }
+    expect(wrapper.get('[data-testid="temp-unsched-toggle"]').element.matches(':disabled')).toBe(false)
+    expect(wrapper.text()).toContain('admin.accounts.tempUnschedulable.excelInheritanceHint')
+    await wrapper.get('[data-tour="account-form-priority"]').setValue(7)
+    await wrapper.get('[data-testid="temp-unsched-error-code-0"]').setValue(429)
+    await wrapper.get('[data-testid="rewrite-to-snapshot"]').trigger('click')
+    expect(wrapper.find('[data-testid="proxy-selector"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="openai-long-context-billing-toggle"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('admin.accounts.autoPause5hThreshold')
+    await wrapper.get('[data-tour="edit-account-form-name"]').setValue('Excel routing name')
+    await wrapper.get('[data-testid="set-shadow-group"]').trigger('click')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    const payload = updateAccountMock.mock.calls[0][1]
+    expect(payload.name).toBe('Excel routing name')
+    expect(payload.group_ids).toEqual([7])
+    expect(payload.priority).toBe(7)
+    expect(payload.proxy_id).toBe(9)
+    expect(payload).not.toHaveProperty('proxy_pool_config') // The proxy list is unavailable; preserve its config.
+    expect(payload).toMatchObject({ concurrency: 8, load_factor: 3, rate_multiplier: 1.5 })
+    expect(payload.extra).toEqual({ openai_image_size_tiers: [] })
+    expect(payload.credentials).toEqual({ model_mapping: { 'gpt-5.2-2025-12-11': 'gpt-5.2-2025-12-11' },
+      temp_unschedulable_enabled: true, temp_unschedulable_rules: [{ ...rule, error_code: 429, scope: 'model' }] })
+    await wrapper.get('[data-testid="temp-unsched-toggle"]').trigger('click')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock.mock.calls.at(-1)?.[1].credentials).toEqual({ model_mapping: payload.credentials.model_mapping })
+    expect(account.extra).toEqual(inheritedExtra)
+    wrapper.unmount()
+  })
+
+  it.each(['spark', 'excel'])('initializes and saves %s shadow local scheduling fields including zero multiplier', async kind => {
+    const parent = { ...buildOpenAISparkShadowAccount(), id: 50, parent_account_id: null, concurrency: 99, load_factor: 88, priority: 77, rate_multiplier: 9 }
+    const shadow = { ...buildOpenAISparkShadowAccount(), id: 51, parent_account_id: 50,
+      upstream_protocol: kind === 'excel' ? 'excel' : 'default', quota_dimension: kind === 'excel' ? 'global' : 'spark',
+      concurrency: 7, load_factor: 4, priority: 3, rate_multiplier: 0 }
+    updateAccountMock.mockReset().mockResolvedValue(shadow)
+    const wrapper = mountModal(parent)
+    await flushPromises()
+    await wrapper.setProps({ account: shadow })
+    await flushPromises()
+    for (const [selector, value] of [
+      ['[data-testid="account-concurrency"]', '7'], ['[data-testid="account-load-factor"]', '4'],
+      ['[data-tour="account-form-priority"]', '3'], ['[data-testid="account-rate-multiplier"]', '0']
+    ]) {
+      const input = wrapper.get(selector)
+      expect((input.element as HTMLInputElement).value).toBe(value)
+      expect(input.element.matches(':disabled')).toBe(false)
+    }
+    await wrapper.get('[data-testid="account-concurrency"]').setValue(6)
+    await wrapper.get('[data-testid="account-load-factor"]').setValue(2)
+    await wrapper.get('[data-tour="account-form-priority"]').setValue(5)
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock).toHaveBeenCalledWith(51, expect.objectContaining({ concurrency: 6, load_factor: 2, priority: 5, rate_multiplier: 0 }))
+    expect(parent).toMatchObject({ concurrency: 99, load_factor: 88, priority: 77, rate_multiplier: 9 })
+    expect(wrapper.text()).toContain('admin.accounts.shadowBillingRateMultiplierHint')
+    wrapper.unmount()
+  })
+
+  it('keeps default-protocol Spark resources independently editable', async () => {
+    const account = { ...buildOpenAISparkShadowAccount(), quota_dimension: 'spark' }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    const wrapper = mountModal(account)
+    await flushPromises()
+    expect(wrapper.get('[data-testid="account-concurrency"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.get('[data-testid="account-rate-multiplier"]').attributes('disabled')).toBeUndefined()
+    await wrapper.get('[data-testid="account-concurrency"]').setValue(5)
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock.mock.calls[0][1].concurrency).toBe(5)
+    expect(updateAccountMock.mock.calls[0][1]).not.toHaveProperty('proxy_id')
+    wrapper.unmount()
+  })
+
+  describe.each(['spark', 'excel'])('%s shadow header overrides', (kind) => {
+    function buildShadow() {
+      return {
+        ...buildOpenAISparkShadowAccount(),
+        upstream_protocol: kind === 'excel' ? 'excel' : undefined,
+        quota_dimension: kind === 'excel' ? 'global' : 'spark',
+        proxy_id: 9,
+        proxy_pool_config: { count: 2, concurrency: 4 },
+        extra: { openai_passthrough: false, quota_limit: 100 }
+      }
+    }
+
+    it('enables, reloads, edits and disables its own headers without writing inherited settings', async () => {
+      const account = buildShadow()
+      const originalCredentials = structuredClone(account.credentials)
+      updateAccountMock.mockReset().mockResolvedValue(account)
+      checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+      let wrapper = mountModal(account)
+      await flushPromises()
+      const getToggle = () => wrapper.findAll('button').find(button =>
+        button.element.parentElement?.textContent?.includes('admin.accounts.headerOverride.title')
+      )!
+      const submit = async (expectedHeaders?: Record<string, string>) => {
+        updateAccountMock.mockClear()
+        await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+        await flushPromises()
+        expect(updateAccountMock).toHaveBeenCalledTimes(1)
+        const payload = updateAccountMock.mock.calls[0][1]
+        expect(payload.credentials).toEqual({
+          model_mapping: originalCredentials.model_mapping,
+          ...(kind === 'spark' ? { compact_model_mapping: originalCredentials.compact_model_mapping } : {}),
+          ...(expectedHeaders ? { header_override_enabled: true, header_overrides: expectedHeaders } : {})
+        })
+        for (const key of kind === 'excel' ? ['proxy_pool_config'] : ['extra', 'proxy_id', 'proxy_pool_config']) expect(payload).not.toHaveProperty(key)
+        if (kind === 'excel') {
+          expect(payload.proxy_id).toBe(9)
+          expect(payload.extra).toEqual({ openai_image_size_tiers: [] })
+        }
+        return payload
+      }
+
+      expect(wrapper.findComponent({ name: 'HeaderOverrideEditor' }).exists()).toBe(false)
+      expect(getToggle().element.matches(':disabled')).toBe(false)
+      await getToggle().trigger('click')
+      const editor = wrapper.getComponent({ name: 'HeaderOverrideEditor' })
+      expect(editor.props('rows')).toEqual([])
+      editor.vm.$emit('update:rows', [
+        { name: ' X-Shadow ', value: ' own-value ' },
+        { name: 'X-Custom-Header: Model-A ', value: ' state ' },
+        { name: 'X-Remove', value: '' }
+      ])
+      const headers = { 'x-shadow': 'own-value', 'x-custom-header:Model-A': 'state', 'x-remove': '' }
+      const saved = await submit(headers)
+      expect(account.credentials).toEqual(originalCredentials)
+      wrapper.unmount()
+
+      wrapper = mountModal({ ...account, credentials: saved.credentials })
+      await flushPromises()
+      expect(wrapper.getComponent({ name: 'HeaderOverrideEditor' }).props('rows')).toEqual(
+        Object.entries(headers).sort(([a], [b]) => a.localeCompare(b)).map(([name, value]) => ({ name, value }))
+      )
+      await submit(headers)
+      const names = wrapper.findAll<HTMLInputElement>('input[placeholder="admin.accounts.headerOverride.namePlaceholder"]')
+      const rowIndex = names.findIndex(input => input.element.value === 'x-shadow')
+      await wrapper.findAll('input[placeholder="admin.accounts.headerOverride.valuePlaceholder"]')[rowIndex].setValue('edited')
+      await submit({ ...headers, 'x-shadow': 'edited' })
+      await getToggle().trigger('click')
+      expect(wrapper.findComponent({ name: 'HeaderOverrideEditor' }).exists()).toBe(false)
+      await submit()
+      wrapper.unmount()
+    })
+
+    it.each([
+      { name: 'Invalid Header Name', value: 'value' },
+      { name: 'Authorization', value: 'secret' },
+      { name: 'X-Shadow', value: 'bad\r\nvalue' }
+    ])('rejects invalid headers: $name / $value', async ({ name, value }) => {
+      const account = buildShadow()
+      account.credentials.header_override_enabled = true
+      account.credentials.header_overrides = { [name]: value }
+      updateAccountMock.mockReset().mockResolvedValue(account)
+      checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+      const wrapper = mountModal(account)
+      await flushPromises()
+      expect(wrapper.findComponent({ name: 'HeaderOverrideEditor' }).exists()).toBe(true)
+      await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+      expect(updateAccountMock).not.toHaveBeenCalled()
+      wrapper.unmount()
+    })
   })
 
   it('only submits model mapping credentials when saving an OpenAI spark shadow account', async () => {

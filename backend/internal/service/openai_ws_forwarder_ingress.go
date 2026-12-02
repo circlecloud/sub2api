@@ -1280,6 +1280,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketFromClient(
 			}
 			if account.Platform == PlatformOpenAI {
 				if blocked := checkOpenAIModelRouterPayload(routerSnapshot, routerModel, upstreamMessage, true, lease.HandshakeHeader("x-request-id")); blocked != nil {
+					confirmRouterBlock(blocked)
 					lease.MarkBroken()
 					return nil, blocked
 				}

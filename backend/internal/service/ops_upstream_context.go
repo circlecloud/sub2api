@@ -786,10 +786,9 @@ func ParseOpsUpstreamErrors(raw string) ([]*OpsUpstreamErrorEvent, error) {
 	return out, nil
 }
 
-// normalizeOpsUpstreamErrorsJSON materializes missing proxy attribution on
-// stored JSON for detail reads. It edits only the attribution keys of events
-// that lack them, so keys written by older struct versions and the original
-// key order survive; nothing is re-marshaled through the current struct.
+// normalizeOpsUpstreamErrorsJSON projects stored error details with proxy
+// attribution and removes the retired turn_state extension. Other historical
+// fields and their order survive without marshaling through the current struct.
 func normalizeOpsUpstreamErrorsJSON(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -808,6 +807,13 @@ func normalizeOpsUpstreamErrorsJSON(raw string) (string, error) {
 			continue
 		}
 		prefix := strconv.Itoa(i) + "."
+		for gjson.Get(out, prefix+"turn_state").Exists() {
+			var err error
+			out, err = sjson.Delete(out, prefix+"turn_state")
+			if err != nil {
+				return "", err
+			}
+		}
 		proxyID := ev.Get("proxy_id")
 		proxyName := strings.TrimSpace(ev.Get("proxy_name").String())
 		hasValidID := proxyID.Exists() && proxyID.Type == gjson.Number && proxyID.Int() > 0

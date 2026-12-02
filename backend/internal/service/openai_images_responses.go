@@ -38,6 +38,13 @@ type OpenAIImagesUpstreamError struct {
 	Message           string
 	Param             string
 	UpstreamRequestID string
+	UpstreamEndpoint  string
+	ResponseHeaders   http.Header
+
+	// httpDisplayCode preserves flat HTTP error codes for client output only.
+	// Account policies and failover continue to use the structured Code field.
+	httpDisplayCode string
+
 
 	// SynthesizedFromModelText marks an error the gateway inferred from the
 	// model's plain-text output instead of reading it off a structured upstream
@@ -45,6 +52,7 @@ type OpenAIImagesUpstreamError struct {
 	// with words instead of an image"), not the account — see
 	// shouldCoolOpenAIImagesToolForError.
 	SynthesizedFromModelText bool
+	Cause                    error
 }
 
 func (e *OpenAIImagesUpstreamError) Error() string {
@@ -66,6 +74,34 @@ func (e *OpenAIImagesUpstreamError) Error() string {
 		return "openai images upstream error: " + code
 	}
 	return "openai images upstream error"
+}
+
+func (e *OpenAIImagesUpstreamError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Cause
+}
+
+func openAIImagesResponseHeaderTimeoutError(ctx context.Context, message string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if ctx != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+	}
+	if _, ok := AsUpstreamResponseHeaderTimeoutError(err); !ok {
+		return nil
+	}
+	return &OpenAIImagesUpstreamError{
+		StatusCode: http.StatusBadGateway,
+		ErrorType:  "upstream_error",
+		Code:       "upstream_timeout",
+		Message:    strings.TrimSpace(message),
+		Cause:      err,
+	}
 }
 
 func (e *OpenAIImagesUpstreamError) clientStatusCode() int {

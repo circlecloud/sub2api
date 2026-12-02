@@ -225,6 +225,20 @@ func (_c *UsageLogCreate) SetNillableOutputTokens(v *int) *UsageLogCreate {
 	return _c
 }
 
+// SetThinkingTokens sets the "thinking_tokens" field.
+func (_c *UsageLogCreate) SetThinkingTokens(v int) *UsageLogCreate {
+	_c.mutation.SetThinkingTokens(v)
+	return _c
+}
+
+// SetNillableThinkingTokens sets the "thinking_tokens" field if the given value is not nil.
+func (_c *UsageLogCreate) SetNillableThinkingTokens(v *int) *UsageLogCreate {
+	if v != nil {
+		_c.SetThinkingTokens(*v)
+	}
+	return _c
+}
+
 // SetCacheCreationTokens sets the "cache_creation_tokens" field.
 func (_c *UsageLogCreate) SetCacheCreationTokens(v int) *UsageLogCreate {
 	_c.mutation.SetCacheCreationTokens(v)
@@ -761,6 +775,10 @@ func (_c *UsageLogCreate) defaults() {
 		v := usagelog.DefaultOutputTokens
 		_c.mutation.SetOutputTokens(v)
 	}
+	if _, ok := _c.mutation.ThinkingTokens(); !ok {
+		v := usagelog.DefaultThinkingTokens
+		_c.mutation.SetThinkingTokens(v)
+	}
 	if _, ok := _c.mutation.CacheCreationTokens(); !ok {
 		v := usagelog.DefaultCacheCreationTokens
 		_c.mutation.SetCacheCreationTokens(v)
@@ -913,6 +931,9 @@ func (_c *UsageLogCreate) check() error {
 	}
 	if _, ok := _c.mutation.OutputTokens(); !ok {
 		return &ValidationError{Name: "output_tokens", err: errors.New(`ent: missing required field "UsageLog.output_tokens"`)}
+	}
+	if _, ok := _c.mutation.ThinkingTokens(); !ok {
+		return &ValidationError{Name: "thinking_tokens", err: errors.New(`ent: missing required field "UsageLog.thinking_tokens"`)}
 	}
 	if _, ok := _c.mutation.CacheCreationTokens(); !ok {
 		return &ValidationError{Name: "cache_creation_tokens", err: errors.New(`ent: missing required field "UsageLog.cache_creation_tokens"`)}
@@ -1098,6 +1119,10 @@ func (_c *UsageLogCreate) createSpec() (*UsageLog, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.OutputTokens(); ok {
 		_spec.SetField(usagelog.FieldOutputTokens, field.TypeInt, value)
 		_node.OutputTokens = value
+	}
+	if value, ok := _c.mutation.ThinkingTokens(); ok {
+		_spec.SetField(usagelog.FieldThinkingTokens, field.TypeInt, value)
+		_node.ThinkingTokens = value
 	}
 	if value, ok := _c.mutation.CacheCreationTokens(); ok {
 		_spec.SetField(usagelog.FieldCacheCreationTokens, field.TypeInt, value)
@@ -1651,6 +1676,24 @@ func (u *UsageLogUpsert) UpdateOutputTokens() *UsageLogUpsert {
 // AddOutputTokens adds v to the "output_tokens" field.
 func (u *UsageLogUpsert) AddOutputTokens(v int) *UsageLogUpsert {
 	u.Add(usagelog.FieldOutputTokens, v)
+	return u
+}
+
+// SetThinkingTokens sets the "thinking_tokens" field.
+func (u *UsageLogUpsert) SetThinkingTokens(v int) *UsageLogUpsert {
+	u.Set(usagelog.FieldThinkingTokens, v)
+	return u
+}
+
+// UpdateThinkingTokens sets the "thinking_tokens" field to the value that was provided on create.
+func (u *UsageLogUpsert) UpdateThinkingTokens() *UsageLogUpsert {
+	u.SetExcluded(usagelog.FieldThinkingTokens)
+	return u
+}
+
+// AddThinkingTokens adds v to the "thinking_tokens" field.
+func (u *UsageLogUpsert) AddThinkingTokens(v int) *UsageLogUpsert {
+	u.Add(usagelog.FieldThinkingTokens, v)
 	return u
 }
 
@@ -2625,6 +2668,27 @@ func (u *UsageLogUpsertOne) AddOutputTokens(v int) *UsageLogUpsertOne {
 func (u *UsageLogUpsertOne) UpdateOutputTokens() *UsageLogUpsertOne {
 	return u.Update(func(s *UsageLogUpsert) {
 		s.UpdateOutputTokens()
+	})
+}
+
+// SetThinkingTokens sets the "thinking_tokens" field.
+func (u *UsageLogUpsertOne) SetThinkingTokens(v int) *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.SetThinkingTokens(v)
+	})
+}
+
+// AddThinkingTokens adds v to the "thinking_tokens" field.
+func (u *UsageLogUpsertOne) AddThinkingTokens(v int) *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.AddThinkingTokens(v)
+	})
+}
+
+// UpdateThinkingTokens sets the "thinking_tokens" field to the value that was provided on create.
+func (u *UsageLogUpsertOne) UpdateThinkingTokens() *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.UpdateThinkingTokens()
 	})
 }
 
@@ -3865,6 +3929,27 @@ func (u *UsageLogUpsertBulk) AddOutputTokens(v int) *UsageLogUpsertBulk {
 func (u *UsageLogUpsertBulk) UpdateOutputTokens() *UsageLogUpsertBulk {
 	return u.Update(func(s *UsageLogUpsert) {
 		s.UpdateOutputTokens()
+	})
+}
+
+// SetThinkingTokens sets the "thinking_tokens" field.
+func (u *UsageLogUpsertBulk) SetThinkingTokens(v int) *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.SetThinkingTokens(v)
+	})
+}
+
+// AddThinkingTokens adds v to the "thinking_tokens" field.
+func (u *UsageLogUpsertBulk) AddThinkingTokens(v int) *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.AddThinkingTokens(v)
+	})
+}
+
+// UpdateThinkingTokens sets the "thinking_tokens" field to the value that was provided on create.
+func (u *UsageLogUpsertBulk) UpdateThinkingTokens() *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.UpdateThinkingTokens()
 	})
 }
 

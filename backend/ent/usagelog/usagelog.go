@@ -48,6 +48,8 @@ const (
 	FieldInputTokens = "input_tokens"
 	// FieldOutputTokens holds the string denoting the output_tokens field in the database.
 	FieldOutputTokens = "output_tokens"
+	// FieldThinkingTokens holds the string denoting the thinking_tokens field in the database.
+	FieldThinkingTokens = "thinking_tokens"
 	// FieldCacheCreationTokens holds the string denoting the cache_creation_tokens field in the database.
 	FieldCacheCreationTokens = "cache_creation_tokens"
 	// FieldCacheReadTokens holds the string denoting the cache_read_tokens field in the database.
@@ -185,6 +187,7 @@ var Columns = []string{
 	FieldSubscriptionID,
 	FieldInputTokens,
 	FieldOutputTokens,
+	FieldThinkingTokens,
 	FieldCacheCreationTokens,
 	FieldCacheReadTokens,
 	FieldCacheCreation5mTokens,
@@ -252,6 +255,8 @@ var (
 	DefaultInputTokens int
 	// DefaultOutputTokens holds the default value on creation for the "output_tokens" field.
 	DefaultOutputTokens int
+	// DefaultThinkingTokens holds the default value on creation for the "thinking_tokens" field.
+	DefaultThinkingTokens int
 	// DefaultCacheCreationTokens holds the default value on creation for the "cache_creation_tokens" field.
 	DefaultCacheCreationTokens int
 	// DefaultCacheReadTokens holds the default value on creation for the "cache_read_tokens" field.
@@ -403,6 +408,11 @@ func ByInputTokens(opts ...sql.OrderTermOption) OrderOption {
 // ByOutputTokens orders the results by the output_tokens field.
 func ByOutputTokens(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldOutputTokens, opts...).ToFunc()
+}
+
+// ByThinkingTokens orders the results by the thinking_tokens field.
+func ByThinkingTokens(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldThinkingTokens, opts...).ToFunc()
 }
 
 // ByCacheCreationTokens orders the results by the cache_creation_tokens field.

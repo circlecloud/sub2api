@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"strconv"
 	"strings"
 	"time"
@@ -529,6 +530,7 @@ func (h *AccountHandler) listCodexImportExistingAccounts(ctx context.Context, ac
 		AccountType: accountType,
 	}, "created_at", "desc")
 }
+
 func parseCodexSessionImportEntries(req CodexSessionImportRequest) ([]codexImportEntry, error) {
 	contents := make([]string, 0, 1+len(req.Contents))
 	if strings.TrimSpace(req.Content) != "" {

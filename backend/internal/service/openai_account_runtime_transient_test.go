@@ -196,10 +196,37 @@ func TestHandleOpenAITransientError_HardDisableStillBlocksWholeAccount(t *testin
 	svc.BlockAccountScheduling(account, time.Now().Add(time.Minute), "upstream_disable")
 
 	require.True(t, svc.isOpenAIAccountRuntimeBlocked(account))
-	require.False(t, svc.isOpenAIAccountRequestRuntimeBlocked(account, "gpt-5.5"))
-	require.False(t, svc.isOpenAIAccountRequestRuntimeBlocked(account, "gpt-5.6-sol"))
+	require.False(t, svc.isOpenAIAccountRequestRuntimeBlocked(account, "gpt-5.5", false))
+	require.False(t, svc.isOpenAIAccountRequestRuntimeBlocked(account, "gpt-5.6-sol", false))
 	require.False(t, svc.isOpenAIAccountRuntimeBlocked(account))
 }
+
+func TestClearAccountSchedulingBlockClearsAccountAndAllModelTransientState(t *testing.T) {
+	svc := &OpenAIGatewayService{}
+	account := &Account{ID: 5107, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
+	otherAccount := &Account{ID: 5108, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
+	now := time.Now()
+
+	until := now.Add(time.Minute)
+	account.TempUnschedulableUntil = &until
+	svc.BlockAccountScheduling(account, until, "upstream_disable")
+	for _, model := range []string{"gpt-5.5", "gpt-5.6-sol"} {
+		svc.recordOpenAIAccountModelTransientFailure(account, model, now)
+		svc.recordOpenAIAccountModelTransientFailure(account, model, now.Add(time.Second))
+	}
+	svc.recordOpenAIAccountModelTransientFailure(otherAccount, "gpt-5.5", now)
+	svc.recordOpenAIAccountModelTransientFailure(otherAccount, "gpt-5.5", now.Add(time.Second))
+
+	require.Equal(t, openAIAccountRequestRuntimeBlockAccount, svc.openAIAccountRequestRuntimeBlockReason(account, "gpt-5.5"))
+	require.Equal(t, openAIAccountRequestRuntimeBlockModel, svc.openAIAccountRequestRuntimeBlockReason(otherAccount, "gpt-5.5"))
+
+	svc.ClearAccountSchedulingBlock(account.ID)
+
+	require.Equal(t, openAIAccountRequestRuntimeBlockNone, svc.openAIAccountRequestRuntimeBlockReason(account, "gpt-5.5"))
+	require.False(t, svc.isOpenAIAccountModelRuntimeBlocked(account, "gpt-5.6-sol"))
+	require.Equal(t, openAIAccountRequestRuntimeBlockModel, svc.openAIAccountRequestRuntimeBlockReason(otherAccount, "gpt-5.5"))
+}
+
 func TestOpenAIRuntimeBlock_ClearSerializesAndRejectsPreClearModelTransientFailure(t *testing.T) {
 	svc := &OpenAIGatewayService{}
 	account := &Account{ID: 49, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
@@ -264,3 +291,54 @@ func TestOpenAIRuntimeBlock_ClearSerializesAndRejectsPreClearModelTransientFailu
 	require.True(t, svc.isOpenAIAccountModelRuntimeBlocked(account, model))
 }
 
+func TestOpenAIPoolModeProtectionKeepsGenericModelTransientState(t *testing.T) {
+	now := time.Now()
+	future := now.Add(30 * time.Minute)
+	account := &Account{
+		ID:                     5108,
+		Platform:               PlatformOpenAI,
+		Type:                   AccountTypeAPIKey,
+		Status:                 StatusActive,
+		Schedulable:            true,
+		TempUnschedulableUntil: &future,
+		RateLimitResetAt:       &future,
+		OverloadUntil:          &future,
+		Extra: map[string]any{
+			modelRateLimitsKey: map[string]any{
+				"gpt-5.5": map[string]any{
+					"rate_limit_reset_at": future.Format(time.RFC3339),
+				},
+			},
+		},
+	}
+	svc := &OpenAIGatewayService{}
+	svc.rateLimitService = NewRateLimitService(transientCooldownAccountRepo{}, nil, &config.Config{}, nil, nil)
+
+	svc.BlockAccountScheduling(account, future, "existing_runtime_block")
+	for range 2 {
+		svc.handleOpenAIAccountUpstreamError(context.Background(), account, http.StatusBadGateway, http.Header{}, []byte(`{"error":{"message":"temporary upstream failure"}}`), "gpt-5.5")
+	}
+
+	require.False(t, account.IsSchedulableAt(now))
+	require.Greater(t, account.GetRateLimitRemainingTimeWithContext(context.Background(), "gpt-5.5"), time.Duration(0))
+	require.True(t, svc.isOpenAIAccountRuntimeBlocked(account))
+	require.True(t, svc.isOpenAIAccountModelRuntimeBlocked(account, "gpt-5.5"))
+
+	account.Credentials = map[string]any{"pool_mode": true}
+	req := OpenAIAccountScheduleRequest{RequestedModel: "gpt-5.5"}
+
+	require.True(t, account.IgnoresOpenAITransientSchedulingState())
+	require.True(t, account.IsSchedulableAt(now), "stored account-level cooldowns remain covered by local pool-mode protection")
+	require.True(t, isOpenAIAccountSchedulableForScheduleRequest(account, req, now))
+	require.Zero(t, account.GetRateLimitRemainingTimeWithContext(context.Background(), req.RequestedModel))
+	require.True(t, isOpenAIAccountModelRateLimitCompatible(context.Background(), account, req))
+	require.False(t, svc.isOpenAIAccountRuntimeBlocked(account))
+	require.True(t, svc.isOpenAIAccountModelRuntimeBlocked(account, req.RequestedModel), "generic account+model transient cooldown remains authoritative")
+	require.True(t, svc.isOpenAIAccountRequestRuntimeBlocked(account, req.RequestedModel))
+
+	account.Status = StatusError
+	require.False(t, account.IsSchedulableAt(now), "permanent account error status must remain authoritative")
+	account.Status = StatusActive
+	account.Schedulable = false
+	require.False(t, account.IsSchedulableAt(now), "manual scheduling disable must remain authoritative")
+}

@@ -3,11 +3,17 @@
 package service
 
 import (
+	"bytes"
 	"context"
+	"fmt"
+	"mime/multipart"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
 
@@ -17,6 +23,175 @@ func headerOverrideTestAccount(platform, accountType string, credentials map[str
 		Type:        accountType,
 		Credentials: credentials,
 	}
+}
+
+func TestHeaderOverrideModelScope(t *testing.T) {
+	creds := map[string]any{
+		credKeyHeaderOverrideEnabled: true,
+		credKeyHeaderOverrides: map[string]any{
+			"X-Routing-Hint":             "base",
+			" X-Routing-Hint : Model-A ": " scoped ",
+			"x-routing-hint:model-a":     "lowercase",
+			"x-extra:Model-A":            "extra",
+		},
+	}
+	require.NoError(t, NormalizeHeaderOverrideCredentials(creds))
+	acc := headerOverrideTestAccount(PlatformOpenAI, AccountTypeOAuth, creds)
+	for _, tt := range []struct{ model, want string }{{"Model-A", "scoped"}, {"model-a", "lowercase"}, {"Model-B", "base"}, {"", "base"}} {
+		t.Run(tt.model, func(t *testing.T) {
+			for i := 0; i < 20; i++ {
+				h := http.Header{"X-ROUTING-HINT": {"old"}}
+				acc.ApplyHeaderOverrides(context.Background(), h, tt.model)
+				require.Equal(t, tt.want, getHeaderRaw(h, "x-routing-hint"))
+				value, ok := acc.HeaderOverrideValue("x-routing-hint", tt.model)
+				require.True(t, ok)
+				require.Equal(t, tt.want, value)
+				for name := range h {
+					require.NotContains(t, name, ":")
+				}
+			}
+		})
+	}
+	for _, key := range []string{"x-test:", "x-test:  ", ":Model-A", "Authorization:Model-A", "Cookie:Model-A", "Session_ID:Model-A", "X-Codex-Turn-Metadata:Model-A", "Sec-WebSocket-Key:Model-A"} {
+		t.Run(key, func(t *testing.T) {
+			invalid := map[string]any{credKeyHeaderOverrides: map[string]any{key: "value"}}
+			require.Error(t, NormalizeHeaderOverrideCredentials(invalid))
+		})
+	}
+	dupes := map[string]any{credKeyHeaderOverrides: map[string]any{"X-Test:Model-A": "a", "x-test: Model-A ": "b"}}
+	require.Error(t, NormalizeHeaderOverrideCredentials(dupes))
+}
+
+func TestHeaderOverrideModelScopeVariables(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		accountType string
+		withScope   bool
+		base        string
+		scoped      string
+		want        string
+		static      bool
+		reported    string
+	}{
+		{
+			name: "trusted identity", accountType: AccountTypeAPIKey, withScope: true,
+			base: "base", scoped: "{{user_id}}", want: "7", reported: "7",
+		},
+		{
+			name: "missing identity removes client and default values", accountType: AccountTypeAPIKey,
+			base: "base", scoped: "{{user_id}}",
+		},
+		{
+			name: "oauth cannot expand identity", accountType: AccountTypeOAuth, withScope: true,
+			base: "base", scoped: "{{user_id}}",
+		},
+		{
+			name: "static model override replaces reported default", accountType: AccountTypeAPIKey, withScope: true,
+			base: "{{user_id}}", scoped: "static-state", want: "static-state", static: true,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			if tt.withScope {
+				groupID := int64(13)
+				ctx = WithHeaderOverrideRequestScope(ctx, 7, 11, &groupID)
+			}
+			acc := headerOverrideTestAccount(PlatformOpenAI, tt.accountType, map[string]any{
+				credKeyHeaderOverrideEnabled: true,
+				credKeyHeaderOverrides: map[string]any{
+					"x-routing-hint":         tt.base,
+					"x-routing-hint:Model-A": tt.scoped,
+					"x-extra":                "unaffected",
+				},
+			})
+			acc.ID = 23
+			h := http.Header{
+				"X-ROUTING-HINT": {"client-state"},
+				"x-routing-hint": {"spoofed-state"},
+			}
+			acc.ApplyHeaderOverrides(ctx, h, "Model-A")
+			require.Equal(t, "unaffected", getHeaderRaw(h, "x-extra"))
+			if tt.want == "" {
+				require.Empty(t, headerValuesFold(h, "x-routing-hint"))
+				require.Len(t, h, 1)
+			} else {
+				require.Equal(t, []string{tt.want}, headerValuesFold(h, "x-routing-hint"))
+				require.Len(t, h, 2)
+			}
+			value, ok := acc.HeaderOverrideValue("x-routing-hint", "Model-A")
+			require.Equal(t, tt.static, ok)
+			if tt.static {
+				require.Equal(t, tt.want, value)
+			} else {
+				require.Empty(t, value)
+			}
+			reported := headerOverrideReportedHeaders(ctx, acc.ID)
+			if tt.reported == "" {
+				require.Empty(t, reported)
+			} else {
+				require.Equal(t, map[string]string{"x-routing-hint": tt.reported}, reported)
+			}
+		})
+	}
+}
+
+func TestHeaderOverrideOutboundModel(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	account := headerOverrideTestAccount(PlatformOpenAI, AccountTypeOAuth, map[string]any{
+		"chatgpt_account_id":         "account-test",
+		credKeyHeaderOverrideEnabled: true,
+		credKeyHeaderOverrides: map[string]any{
+			"x-routing-hint":              "base",
+			"x-routing-hint:Final-A":      "final-state",
+			"x-routing-hint:client-alias": "wrong-state",
+			"x-custom:Final-A":            "custom-value",
+		},
+	})
+	svc := &OpenAIGatewayService{cfg: &config.Config{}}
+	for _, path := range []string{"/v1/responses", "/v1/responses/compact"} {
+		for _, passthrough := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/passthrough=%v", path, passthrough), func(t *testing.T) {
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"client-alias"}`))
+				body := []byte(`{"model":"Final-A","input":[]}`)
+				var req *http.Request
+				var err error
+				if passthrough {
+					req, err = svc.buildUpstreamRequestOpenAIPassthrough(context.Background(), c, account, body, "token")
+				} else {
+					req, err = svc.buildUpstreamRequest(context.Background(), c, account, body, "token", false, "", true)
+				}
+				require.NoError(t, err)
+				require.Equal(t, "final-state", getHeaderRaw(req.Header, "x-routing-hint"))
+				require.Equal(t, "custom-value", getHeaderRaw(req.Header, "x-custom"))
+			})
+		}
+	}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+	headers, _, err := svc.buildOpenAIWSHeaders(context.Background(), c, account, "token", OpenAIWSProtocolDecision{Transport: OpenAIUpstreamTransportResponsesWebsocketV2}, true, "session-state", "", "", "Final-A", "")
+	require.NoError(t, err)
+	require.Equal(t, "final-state", getHeaderRaw(headers, "x-routing-hint"))
+
+	anthropic := headerOverrideTestAccount(PlatformAnthropic, AccountTypeAPIKey, map[string]any{
+		credKeyHeaderOverrideEnabled: true,
+		credKeyHeaderOverrides:       map[string]any{"x-custom:Claude-Final": "native-value"},
+	})
+	req, _, err := svc.buildNativeAnthropicUpstreamRequest(context.Background(), c, anthropic,
+		[]byte(`{"model":"Claude-Final","messages":[]}`), "key", "https://example.com/v1/messages")
+	require.NoError(t, err)
+	require.Equal(t, "native-value", getHeaderRaw(req.Header, "x-custom"))
+}
+
+func TestHeaderOverrideBodyModel(t *testing.T) {
+	require.Equal(t, "Model-A", headerOverrideBodyModel([]byte(`{"model":"Model-A"}`)))
+	require.Empty(t, headerOverrideBodyModel([]byte(`{"model":3}`)))
+	require.Empty(t, headerOverrideBodyModel([]byte(`{}`)))
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	require.NoError(t, writer.WriteField("model", "Image-A"))
+	require.NoError(t, writer.Close())
+	require.Equal(t, "Image-A", headerOverrideBodyModel(body.Bytes(), writer.FormDataContentType()))
 }
 
 func TestIsHeaderOverrideEligible(t *testing.T) {
@@ -33,7 +208,9 @@ func TestIsHeaderOverrideEligible(t *testing.T) {
 		{"deepseek apikey", PlatformDeepseek, AccountTypeAPIKey, true},
 		{"opencode go apikey", PlatformOpenCodeGo, AccountTypeAPIKey, true},
 		{"anthropic oauth", PlatformAnthropic, AccountTypeOAuth, false},
-		{"openai oauth", PlatformOpenAI, AccountTypeOAuth, false},
+		{"openai oauth", PlatformOpenAI, AccountTypeOAuth, true},
+		{"openai setup token", PlatformOpenAI, AccountTypeSetupToken, false},
+		{"openai web", PlatformOpenAI, AccountTypeWeb, false},
 		{"kimi oauth", PlatformKimi, AccountTypeOAuth, false},
 		{"zhipu oauth", PlatformZhipu, AccountTypeOAuth, false},
 		{"deepseek oauth", PlatformDeepseek, AccountTypeOAuth, false},
@@ -270,7 +447,7 @@ func TestNormalizeHeaderOverrideCredentials(t *testing.T) {
 	})
 
 	t.Run("rejects invalid header name", func(t *testing.T) {
-		for _, name := range []string{"bad name", "bad:name", "bad\nname", "值"} {
+		for _, name := range []string{"bad name", "bad:", "bad\nname", "值"} {
 			err := NormalizeHeaderOverrideCredentials(map[string]any{
 				credKeyHeaderOverrides: map[string]any{name: "v"},
 			})
@@ -289,7 +466,7 @@ func TestNormalizeHeaderOverrideCredentials(t *testing.T) {
 		for _, name := range []string{
 			"Authorization", "x-api-key", "Host", "content-length", "Transfer-Encoding",
 			"connection", "accept-encoding", "Sec-WebSocket-Key", "session_id",
-			"conversation_id", "x-codex-turn-state", "chatgpt-account-id",
+			"conversation_id", "chatgpt-account-id",
 			"Content-Type", "Cookie", "x-goog-api-key",
 			"X-Claude-Code-Session-Id", "x-client-request-id",
 		} {

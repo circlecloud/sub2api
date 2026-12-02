@@ -351,6 +351,27 @@ func (_u *UsageLogUpdate) AddOutputTokens(v int) *UsageLogUpdate {
 	return _u
 }
 
+// SetThinkingTokens sets the "thinking_tokens" field.
+func (_u *UsageLogUpdate) SetThinkingTokens(v int) *UsageLogUpdate {
+	_u.mutation.ResetThinkingTokens()
+	_u.mutation.SetThinkingTokens(v)
+	return _u
+}
+
+// SetNillableThinkingTokens sets the "thinking_tokens" field if the given value is not nil.
+func (_u *UsageLogUpdate) SetNillableThinkingTokens(v *int) *UsageLogUpdate {
+	if v != nil {
+		_u.SetThinkingTokens(*v)
+	}
+	return _u
+}
+
+// AddThinkingTokens adds value to the "thinking_tokens" field.
+func (_u *UsageLogUpdate) AddThinkingTokens(v int) *UsageLogUpdate {
+	_u.mutation.AddThinkingTokens(v)
+	return _u
+}
+
 // SetCacheCreationTokens sets the "cache_creation_tokens" field.
 func (_u *UsageLogUpdate) SetCacheCreationTokens(v int) *UsageLogUpdate {
 	_u.mutation.ResetCacheCreationTokens()
@@ -1288,6 +1309,12 @@ func (_u *UsageLogUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	if value, ok := _u.mutation.AddedOutputTokens(); ok {
 		_spec.AddField(usagelog.FieldOutputTokens, field.TypeInt, value)
 	}
+	if value, ok := _u.mutation.ThinkingTokens(); ok {
+		_spec.SetField(usagelog.FieldThinkingTokens, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.AddedThinkingTokens(); ok {
+		_spec.AddField(usagelog.FieldThinkingTokens, field.TypeInt, value)
+	}
 	if value, ok := _u.mutation.CacheCreationTokens(); ok {
 		_spec.SetField(usagelog.FieldCacheCreationTokens, field.TypeInt, value)
 	}
@@ -1970,6 +1997,27 @@ func (_u *UsageLogUpdateOne) SetNillableOutputTokens(v *int) *UsageLogUpdateOne 
 // AddOutputTokens adds value to the "output_tokens" field.
 func (_u *UsageLogUpdateOne) AddOutputTokens(v int) *UsageLogUpdateOne {
 	_u.mutation.AddOutputTokens(v)
+	return _u
+}
+
+// SetThinkingTokens sets the "thinking_tokens" field.
+func (_u *UsageLogUpdateOne) SetThinkingTokens(v int) *UsageLogUpdateOne {
+	_u.mutation.ResetThinkingTokens()
+	_u.mutation.SetThinkingTokens(v)
+	return _u
+}
+
+// SetNillableThinkingTokens sets the "thinking_tokens" field if the given value is not nil.
+func (_u *UsageLogUpdateOne) SetNillableThinkingTokens(v *int) *UsageLogUpdateOne {
+	if v != nil {
+		_u.SetThinkingTokens(*v)
+	}
+	return _u
+}
+
+// AddThinkingTokens adds value to the "thinking_tokens" field.
+func (_u *UsageLogUpdateOne) AddThinkingTokens(v int) *UsageLogUpdateOne {
+	_u.mutation.AddThinkingTokens(v)
 	return _u
 }
 
@@ -2939,6 +2987,12 @@ func (_u *UsageLogUpdateOne) sqlSave(ctx context.Context) (_node *UsageLog, err 
 	}
 	if value, ok := _u.mutation.AddedOutputTokens(); ok {
 		_spec.AddField(usagelog.FieldOutputTokens, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.ThinkingTokens(); ok {
+		_spec.SetField(usagelog.FieldThinkingTokens, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.AddedThinkingTokens(); ok {
+		_spec.AddField(usagelog.FieldThinkingTokens, field.TypeInt, value)
 	}
 	if value, ok := _u.mutation.CacheCreationTokens(); ok {
 		_spec.SetField(usagelog.FieldCacheCreationTokens, field.TypeInt, value)

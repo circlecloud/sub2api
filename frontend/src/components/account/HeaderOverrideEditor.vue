@@ -155,6 +155,9 @@
   </div>
 
   <p class="text-xs text-gray-500 dark:text-gray-400">
+    {{ t('admin.accounts.headerOverride.modelScopeHint') }}
+  </p>
+  <p class="text-xs text-gray-500 dark:text-gray-400">
     {{ t('admin.accounts.headerOverride.emptyValueHint') }}
   </p>
 </template>

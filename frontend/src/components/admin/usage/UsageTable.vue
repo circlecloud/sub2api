@@ -59,31 +59,33 @@
 
         <template #cell-model="{ row }">
           <div class="space-y-0.5 text-xs">
+            <div class="flex items-center gap-1">
+              <span class="break-all font-medium text-gray-900 dark:text-white">
+                {{ row.model_mapping_chain?.includes('→') ? row.model_mapping_chain.split('→')[0] : row.model }}
+              </span>
+              <span
+                v-if="row.upstream_model_mismatch === true && row.upstream_response_model"
+                class="inline-flex shrink-0 rounded px-1 py-px text-[10px] font-medium ring-1 ring-inset"
+                :class="isLikelyModelVariant(row)
+                  ? 'bg-amber-50 text-amber-700 ring-amber-200 dark:bg-amber-500/10 dark:text-amber-300 dark:ring-amber-500/30'
+                  : 'bg-orange-50 text-orange-700 ring-orange-200 dark:bg-orange-500/10 dark:text-orange-300 dark:ring-orange-500/30'"
+              >
+                {{ isLikelyModelVariant(row) ? t('usage.modelVariant') : t('usage.modelMismatch') }}
+              </span>
+            </div>
             <div v-if="row.model_mapping_chain && row.model_mapping_chain.includes('→')" class="space-y-0.5">
-              <div v-for="(step, i) in row.model_mapping_chain.split('→')" :key="i"
-                   class="break-all"
-                   :class="i === 0 ? 'font-medium text-gray-900 dark:text-white' : 'text-gray-500 dark:text-gray-400'"
-                   :style="i > 0 ? `padding-left: ${i * 0.75}rem` : ''">
-                <span v-if="i > 0" class="mr-0.5">↳</span>{{ step }}
+              <div v-for="(step, i) in row.model_mapping_chain.split('→').slice(1)" :key="i"
+                   class="break-all text-gray-500 dark:text-gray-400"
+                   :style="`padding-left: ${(i + 1) * 0.75}rem`">
+                <span class="mr-0.5">↳</span>{{ step }}
               </div>
             </div>
-            <div v-else-if="row.upstream_model && row.upstream_model !== row.model" class="space-y-0.5">
-              <div class="break-all font-medium text-gray-900 dark:text-white">
-                {{ row.model }}
-              </div>
-              <div class="break-all text-gray-500 dark:text-gray-400">
-                <span class="mr-0.5">↳</span>{{ row.upstream_model }}
-              </div>
+            <div v-else-if="row.upstream_model && row.upstream_model !== row.model" class="break-all text-gray-500 dark:text-gray-400">
+              <span class="mr-0.5">↳</span>{{ row.upstream_model }}
             </div>
-            <div v-else-if="row.response_model && row.response_model !== row.model" class="space-y-0.5">
-              <div class="break-all font-medium text-gray-900 dark:text-white">
-                {{ row.model }}
-              </div>
-              <div class="break-all text-gray-500 dark:text-gray-400" :title="t('usage.responseModel')">
-                <span class="mr-0.5">↳</span>{{ row.response_model }}
-              </div>
+            <div v-else-if="row.response_model && row.response_model !== row.model" class="break-all text-gray-500 dark:text-gray-400" :title="t('usage.responseModel')">
+              <span class="mr-0.5">↳</span>{{ row.response_model }}
             </div>
-            <span v-else class="font-medium text-gray-900 dark:text-white">{{ row.model }}</span>
             <div
               v-if="row.upstream_model_mismatch === true && row.upstream_response_model"
               class="break-all pl-3 text-[11px]"
@@ -661,6 +663,7 @@ interface Props {
   serverSideSort?: boolean
   defaultSortKey?: string
   defaultSortOrder?: 'asc' | 'desc'
+  /** Only the administrator usage page opts into transient State details. */
   showAccountBilling?: boolean
   showUpstreamEndpoint?: boolean
   /** 嵌入统一卡片内使用：去掉自身卡片外观 */
@@ -698,18 +701,8 @@ const hasReasoningEffortMapping = (row: AdminUsageLog): boolean => {
 
 const sentUpstreamModel = (row: AdminUsageLog): string => row.upstream_model?.trim() || row.model?.trim() || ''
 
-const normalizeModelVariant = (model: string): string => model
-  .trim()
-  .toLowerCase()
-  .replace(/-latest$/, '')
-  .replace(/-\d{4}-\d{2}-\d{2}$/, '')
-  .replace(/-\d{8}$/, '')
-
-const isLikelyModelVariant = (row: AdminUsageLog): boolean => {
-  const sent = sentUpstreamModel(row)
-  const response = row.upstream_response_model?.trim() || ''
-  return sent !== '' && response !== '' && normalizeModelVariant(sent) === normalizeModelVariant(response)
-}
+const isLikelyModelVariant = (row: AdminUsageLog): boolean =>
+  classifyModelVariant(sentUpstreamModel(row), row.upstream_response_model)
 
 const modelAuditTitle = (row: AdminUsageLog): string => [
   `${t('usage.requestedModel')}: ${row.model || '-'}`,

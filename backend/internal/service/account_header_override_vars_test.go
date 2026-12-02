@@ -274,6 +274,102 @@ func TestOpenAIWSHandshakeCompatibilitySeparatesReportedIdentity(t *testing.T) {
 	require.Empty(t, plain.headerOverrideReportedIdentity(http.Header{"x-static": []string{"plain"}}))
 }
 
+func TestHeaderOverrideReportedIdentityNormalizesModelHeaders(t *testing.T) {
+	acc := headerOverrideVarsAccount(PlatformOpenAI, AccountTypeAPIKey, map[string]any{
+		"x-end-user":         "{{api_key_id}}",
+		"X-End-User:Model-A": "{{user_id}}",
+		"x-end-user:Model-B": "{{api_key_id}}",
+		"x-z-trace:Model-A":  "u={{user_id}}",
+		"x-a-key:Model-A":    "{{api_key_id}}",
+	})
+	h := http.Header{}
+	acc.ApplyHeaderOverrides(withHeaderOverrideConnectionScope(headerOverrideUserContext()), h, "Model-A")
+
+	require.Equal(t, "x-a-key=31\nx-end-user=7\nx-z-trace=u=7\n", acc.headerOverrideReportedIdentity(h))
+}
+
+func TestOpenAIWSHandshakeCompatibilitySeparatesModelReportedIdentity(t *testing.T) {
+	tests := []struct {
+		name           string
+		overrides      map[string]any
+		wantIdentity   string
+		separatesUsers bool
+	}{
+		{
+			name: "model variable only",
+			overrides: map[string]any{
+				"x-end-user:Model-A": "{{user_id}}",
+			},
+			wantIdentity:   "x-end-user=7\n",
+			separatesUsers: true,
+		},
+		{
+			name: "model variable replaces static default",
+			overrides: map[string]any{
+				"x-end-user":         "shared",
+				"x-end-user:Model-A": "{{user_id}}",
+			},
+			wantIdentity:   "x-end-user=7\n",
+			separatesUsers: true,
+		},
+		{
+			name: "model static replaces variable default",
+			overrides: map[string]any{
+				"x-end-user":         "{{user_id}}",
+				"x-end-user:Model-A": "shared",
+			},
+			wantIdentity: "x-end-user=shared\n",
+		},
+		{
+			name: "other model variable keeps static default",
+			overrides: map[string]any{
+				"x-end-user":         "shared",
+				"x-end-user:Model-B": "{{user_id}}",
+			},
+			wantIdentity: "x-end-user=shared\n",
+		},
+		{
+			name: "current model static wins over other model variable",
+			overrides: map[string]any{
+				"x-end-user:Model-A": "shared",
+				"x-end-user:Model-B": "{{user_id}}",
+			},
+			wantIdentity: "x-end-user=shared\n",
+		},
+		{
+			name: "other model static keeps variable default",
+			overrides: map[string]any{
+				"x-end-user":         "{{user_id}}",
+				"x-end-user:Model-B": "shared",
+			},
+			wantIdentity:   "x-end-user=7\n",
+			separatesUsers: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			acc := headerOverrideVarsAccount(PlatformOpenAI, AccountTypeAPIKey, tt.overrides)
+			require.Equal(t, codexFingerprintOff, activeCodexFingerprintMode(acc))
+			build := func(userID int64) openAIWSHandshakeCompatibilityKey {
+				ctx := WithHeaderOverrideRequestScope(context.Background(), userID, 31, nil)
+				h := http.Header{}
+				acc.ApplyHeaderOverrides(withHeaderOverrideConnectionScope(ctx), h, "Model-A")
+				return normalizeOpenAIWSHandshakeCompatibility(acc, h)
+			}
+			userA := build(7)
+			userB := build(8)
+			require.Equal(t, tt.wantIdentity, userA.reportedIdentity)
+			require.Equal(t, userA.quotaIdentityScope, userB.quotaIdentityScope)
+			require.Equal(t, userA, build(7), "same user and final model may reuse a connection")
+			if tt.separatesUsers {
+				require.NotEqual(t, userA, userB, "different wire identities must separate connections with fingerprints off")
+			} else {
+				require.Equal(t, userA, userB, "static final headers must preserve connection reuse across users")
+			}
+		})
+	}
+}
+
 func TestAppendOpsUpstreamErrorCapturesReportedHeaders(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	acc := headerOverrideVarsAccount(PlatformOpenAI, AccountTypeAPIKey, map[string]any{

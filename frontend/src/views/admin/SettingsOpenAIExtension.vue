@@ -346,6 +346,7 @@
           </div>
         </div>
       </div>
+
     </section>
 
     <section
@@ -1162,6 +1163,7 @@ import type {
   OpenAIModelListTier,
   SystemSettings,
 } from '@/api/admin/settings'
+import type { AdminGroup } from '@/types'
 import Toggle from '@/components/common/Toggle.vue'
 import Select from '@/components/common/Select.vue'
 import HelpTooltip from '@/components/common/HelpTooltip.vue'
@@ -1183,10 +1185,13 @@ const { t } = useI18n()
 const appStore = useAppStore()
 
 const modelRouterBlockError = computed(() => {
+  const { rules } = form.value.openai_model_router_block
   if (rules.length > 100) return t('admin.settings.openaiModelRouterBlock.tooManyRules')
   const pairs = new Set<string>()
   const encoder = new TextEncoder()
   for (const [index, rule] of rules.entries()) {
+    const minutes = rule.cooldown_minutes
+    if (!Number.isInteger(minutes) || minutes < 0 || minutes > 1440) return t('admin.settings.openaiModelRouterBlock.invalidCooldown', { row: index + 1 })
     for (const model of [rule.request_model, rule.response_model]) {
       const bytes = encoder.encode(model).length
       if (bytes < 1 || bytes > 256 || /^\p{White_Space}|\p{White_Space}$/u.test(model) || /\p{Cc}/u.test(model)) {
@@ -1202,6 +1207,7 @@ const modelRouterBlockError = computed(() => {
 
 function addModelRouterBlockRule() {
   if (form.value.openai_model_router_block.rules.length < 100) {
+    form.value.openai_model_router_block.rules.push({ request_model: '', response_model: '', cooldown_minutes: 0 })
   }
 }
 

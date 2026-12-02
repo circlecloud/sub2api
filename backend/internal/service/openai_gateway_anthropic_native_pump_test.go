@@ -6,6 +6,7 @@ package service
 
 import (
 	"bufio"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -18,6 +19,119 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/gin-gonic/gin"
 )
+
+func TestResponsesFromNativeAnthropic_ThinkingEnvelopeModelMapping(t *testing.T) {
+	payload := strings.Join([]string{
+		"event: message_start\n" + `data: {"type":"message_start","message":{"id":"msg_signed","model":"upstream-alias","content":[],"usage":{"input_tokens":10}}}`,
+		"event: content_block_start\n" + `data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`,
+		"event: content_block_delta\n" + `data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"  original thinking  "}}`,
+		"event: content_block_delta\n" + `data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"signed-"}}`,
+		"event: content_block_delta\n" + `data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"complete"}}`,
+		"event: content_block_stop\n" + `data: {"type":"content_block_stop","index":0}`,
+		"event: content_block_start\n" + `data: {"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"opaque-redacted"}}`,
+		"event: content_block_stop\n" + `data: {"type":"content_block_stop","index":1}`,
+		"event: content_block_start\n" + `data: {"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}`,
+		"event: content_block_delta\n" + `data: {"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"ok"}}`,
+		"event: content_block_stop\n" + `data: {"type":"content_block_stop","index":2}`,
+		"event: message_delta\n" + `data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}`,
+		"event: message_stop\n" + `data: {"type":"message_stop"}`,
+	}, "\n\n") + "\n\n"
+	for _, upstreamModel := range []string{"claude-opus-5-5", "claude-sonnet-4-5"} {
+		for _, mode := range []string{"buffered", "stream"} {
+			t.Run(upstreamModel+"/"+mode, func(t *testing.T) {
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+				resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(payload))}
+				svc := newNativeAnthropicHangTestService(1)
+				var result *OpenAIForwardResult
+				var err error
+				if mode == "stream" {
+					result, err = svc.handleResponsesStreamingFromNativeAnthropic(resp, c, "client-alias", "billing-alias", upstreamModel, nil, time.Now(), apicompat.ResponsesClientToolMapping{})
+				} else {
+					result, err = svc.handleResponsesBufferedFromNativeAnthropic(resp, c, "client-alias", "billing-alias", upstreamModel, nil, time.Now(), apicompat.ResponsesClientToolMapping{})
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if result == nil || result.Model != "client-alias" || result.UpstreamModel != upstreamModel {
+					t.Fatalf("forward result model mismatch: %#v", result)
+				}
+				var response *apicompat.ResponsesResponse
+				if mode == "buffered" {
+					if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					for _, line := range strings.Split(rec.Body.String(), "\n") {
+						if !strings.HasPrefix(line, "data: ") {
+							continue
+						}
+						var event apicompat.ResponsesStreamEvent
+						if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &event); err != nil {
+							t.Fatal(err)
+						}
+						if event.Response != nil && event.Response.Model != "client-alias" {
+							t.Fatalf("stream response model = %q", event.Response.Model)
+						}
+						if event.Type == "response.completed" {
+							response = event.Response
+						}
+					}
+				}
+				if response == nil || response.Model != "client-alias" {
+					t.Fatalf("client response model mismatch: %#v", response)
+				}
+				var decoded []apicompat.AnthropicContentBlock
+				for _, item := range response.Output {
+					if item.EncryptedContent == "" {
+						continue
+					}
+					const prefix = "anthropic-thinking-v1:"
+					if !strings.HasPrefix(item.EncryptedContent, prefix) {
+						t.Fatalf("unexpected thinking envelope: %q", item.EncryptedContent)
+					}
+					raw, err := base64.RawStdEncoding.DecodeString(strings.TrimPrefix(item.EncryptedContent, prefix))
+					if err != nil {
+						t.Fatal(err)
+					}
+					var block apicompat.AnthropicContentBlock
+					if err := json.Unmarshal(raw, &block); err != nil {
+						t.Fatal(err)
+					}
+					decoded = append(decoded, block)
+				}
+				if upstreamModel != "claude-opus-5-5" {
+					if len(decoded) != 0 || strings.Contains(rec.Body.String(), "anthropic-thinking-v1:") {
+						t.Fatal("non-Opus model preserved thinking envelope")
+					}
+					return
+				}
+				if len(decoded) != 2 || decoded[0].Type != "thinking" || decoded[0].Thinking != "  original thinking  " || decoded[0].Signature != "signed-complete" || decoded[1].Type != "redacted_thinking" || decoded[1].Data != "opaque-redacted" {
+					t.Fatalf("decoded signed blocks mismatch: %#v", decoded)
+				}
+				input, err := json.Marshal(response.Output)
+				if err != nil {
+					t.Fatal(err)
+				}
+				next, err := apicompat.ResponsesToAnthropicRequest(&apicompat.ResponsesRequest{Model: upstreamModel, Input: input})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(next.Messages) != 1 || next.Messages[0].Role != "assistant" {
+					t.Fatalf("next turn messages mismatch: %#v", next.Messages)
+				}
+				var blocks []apicompat.AnthropicContentBlock
+				if err := json.Unmarshal(next.Messages[0].Content, &blocks); err != nil {
+					t.Fatal(err)
+				}
+				if len(blocks) != 3 || blocks[0].Thinking != decoded[0].Thinking || blocks[0].Signature != decoded[0].Signature || blocks[1].Type != "redacted_thinking" || blocks[1].Data != decoded[1].Data || blocks[2].Type != "text" || blocks[2].Text != "ok" {
+					t.Fatalf("next turn blocks mismatch: %#v", blocks)
+				}
+			})
+		}
+	}
+}
 
 func newNativeAnthropicHangTestService(intervalSec int) *OpenAIGatewayService {
 	return &OpenAIGatewayService{

@@ -406,6 +406,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		if buildErr != nil {
 			return nil, buildErr
 		}
+		proxyURL, resolveErr := s.resolveOpenAIRequestProxyURL(ctx, account, upstreamReq)
 		if resolveErr != nil {
 			return nil, fmt.Errorf("resolve proxy: %w", resolveErr)
 		}
@@ -550,6 +551,18 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			responseID = strings.TrimSpace(result.responseID)
 			imageCount = result.imageCount
 			imageOutputSizes = result.imageOutputSizes
+		}
+		if imageCount > 0 {
+			imageIntentBoundary = promoteOpenAIImageIntentBoundary(c, imageIntentBoundary, true)
+			imageIntent = imageIntentBoundary.value
+			imageIntentKnown = imageIntentBoundary.known
+		}
+		if imageIntentKnown && !imageIntent {
+			imageCount = 0
+			imageSizeTier = ""
+			imageInputSize = ""
+			imageOutputSizes = nil
+			imageBillingModel = ""
 		}
 		break
 	}
@@ -742,9 +755,16 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 	// 与请求体 client_metadata 共享同一份 IDs（与非透传路径相同的相对位置：
 	// 会话隔离之后、终态身份收口之前）。
 	applyStagedCodexFingerprintHeaders(c, account, req.Header)
-	// 终态收口：透传路径的 OAuth 与非透传完全一致，同样强制统一出站身份
-	// （User-Agent / originator / version 同源自洽），客户端自报身份不会到达上游。
-	if account.UsesOpenAICodexProtocol() {
+	// Agent Identity Web 不是 OAuth 类型，但同样走 Codex 上游；补充读取同一份 staged IDs。
+	if IsOpenAIChatGPTCodexAccount(account) && account.Type != AccountTypeOAuth && c != nil {
+		if fpIDs, ok := c.Get("codex_fingerprint_ids"); ok {
+			if ids, ok := fpIDs.(*codexFingerprintIDs); ok {
+				applyCodexFingerprintHeaders(req.Header, ids)
+			}
+		}
+	}
+	// 终态收口：透传路径与非透传完全一致，同样强制统一出站身份。
+	if (account.UsesOpenAICodexProtocol() && account.Platform != PlatformGrok) || IsOpenAIChatGPTCodexAccount(account) {
 		enforceCodexIdentityHeadersWithUA(req.Header, s.codexIdentityOverrideUA(account))
 	}
 
@@ -753,9 +773,8 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 	}
 
 	applyOpenCodeUpstreamUserAgent(account, targetURL, req.Header)
-
-	// 账号级请求头覆写（仅 openai api_key 账号启用时生效；OAuth 路径 no-op）
-	account.ApplyHeaderOverrides(req.Context(), req.Header)
+	// 账号请求头覆写：按最终 payload 模型选择模型级配置。
+	account.ApplyHeaderOverrides(req.Context(), req.Header, headerOverrideBodyModel(body))
 	applyOpenCodeSessionHeader(c, account, targetURL, req.Header, body)
 	// x-codex-beta-features：按真实 Codex 的会话级行为补注（在账号级覆写之后，
 	// 保证不被覆盖丢失）。

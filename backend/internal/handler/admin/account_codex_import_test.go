@@ -795,6 +795,7 @@ func TestBuildCodexImportCredentialsPreservesWebRefreshMetadata(t *testing.T) {
 		t.Fatalf("client_id = %v, want web-client-id", credentials["client_id"])
 	}
 }
+
 func TestMergeCodexImportCredentialsPreservesExistingRefreshFieldsWhenIncomingHasNoRefreshToken(t *testing.T) {
 	existing := map[string]any{
 		"access_token":       "old-access-token",

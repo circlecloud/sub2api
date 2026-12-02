@@ -515,6 +515,67 @@ func TestOpenCodeUpstreamUserAgentYieldsToExplicitAccountOverride(t *testing.T) 
 	require.Equal(t, "custom-relay-agent/2.0", req.Header.Get("User-Agent"))
 }
 
+func TestPassthroughBuilderUpstreamUserAgentIdentity(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name     string
+		platform string
+		baseURL  string
+		wantUA   string
+	}{
+		{"opencode", PlatformOpenCodeGo, "https://opencode.ai/zen/go/v1", openCodeUpstreamUserAgent},
+		{"commandcode", PlatformOpenAI, "https://api.commandcode.ai/provider/v1", CodexCanonicalUserAgent()},
+		{"other upstream", PlatformOpenAI, "https://api.openai.com/v1", "Python-urllib/3.13"},
+		{"lookalike origin", PlatformOpenAI, "https://opencode.ai.evil.example/v1", "Python-urllib/3.13"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, override := range []string{"", "custom-relay-agent/2.0"} {
+				name := "canonical identity"
+				if override != "" {
+					name = "explicit account override"
+				}
+				t.Run(name, func(t *testing.T) {
+					svc := openCodeSessionTestService()
+					account := &Account{
+						ID: 1, Platform: tc.platform, Type: AccountTypeAPIKey,
+						Credentials: map[string]any{"base_url": tc.baseURL},
+					}
+					wantUA := tc.wantUA
+					if override != "" {
+						account.Credentials[credKeyHeaderOverrideEnabled] = true
+						account.Credentials[credKeyHeaderOverrides] = map[string]any{"user-agent": override}
+						wantUA = override
+					}
+					body := []byte(`{"model":"gpt-5","input":"hello"}`)
+					originalBody := string(body)
+					c := newOpenCodeSessionTestContext(t, "")
+					c.Request.Body = io.NopCloser(strings.NewReader(originalBody))
+					c.Request.Header.Set("User-Agent", "Python-urllib/3.13")
+					ingressHeaders := c.Request.Header.Clone()
+
+					req, err := svc.buildUpstreamRequestOpenAIPassthrough(context.Background(), c, account, body, "token")
+					require.NoError(t, err)
+					require.Equal(t, wantUA, req.Header.Get("User-Agent"))
+					require.Equal(t, ingressHeaders, c.Request.Header)
+					require.Equal(t, originalBody, string(body))
+					ingressBody, err := io.ReadAll(c.Request.Body)
+					require.NoError(t, err)
+					require.Equal(t, originalBody, string(ingressBody))
+					upstreamBody, err := io.ReadAll(req.Body)
+					require.NoError(t, err)
+					require.NoError(t, req.Body.Close())
+					if tc.platform == PlatformOpenCodeGo {
+						// Native OpenCode Responses requests are stateless upstream.
+						require.JSONEq(t, `{"model":"gpt-5","input":"hello","store":false}`, string(upstreamBody))
+					} else {
+						require.Equal(t, originalBody, string(upstreamBody))
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestOpenCodeSessionForwardedByRawChatCompletionsAfterAccountOverride(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	upstream := &openCodeSessionHTTPUpstream{}

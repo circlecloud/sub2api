@@ -402,6 +402,7 @@
         </div>
       </div>
 
+      <fieldset v-if="!allExcelTargets" :disabled="!canEditInheritedSettings" class="min-w-0 space-y-5">
       <!-- Custom error codes -->
       <div class="border-t border-gray-200 pt-4 dark:border-dark-600">
         <div class="mb-3 flex items-center justify-between">
@@ -542,7 +543,9 @@
         </div>
       </div>
 
-      <!-- Header Override (eligible API-key platforms + grok OAuth) -->
+      </fieldset>
+
+      <!-- Header Override (eligible accounts, including shadows) -->
       <div v-if="allHeaderOverrideCapable" class="border-t border-gray-200 pt-4 dark:border-dark-600">
         <div class="flex items-center justify-between">
           <div class="flex-1 pr-4">
@@ -1879,6 +1882,7 @@ interface Props {
     id: number
     platform: string
     type: string
+    parent_account_id?: number | null
     credentials?: Record<string, unknown>
     extra?: Record<string, unknown> | null
   }>
@@ -2569,7 +2573,7 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
     credentialsChanged = true
   }
 
-  if (enableHeaderOverride.value) {
+  if (enableHeaderOverride.value && allHeaderOverrideCapable.value) {
     // 后端使用 JSONB || merge 语义：关闭时显式写入 false + 空对象以清除旧配置
     credentials[HEADER_OVERRIDE_ENABLED_CREDENTIAL_KEY] = headerOverrideEnabled.value
     credentials[HEADER_OVERRIDES_CREDENTIAL_KEY] = headerOverrideEnabled.value
@@ -2773,7 +2777,7 @@ const handleSubmit = async () => {
     }
   }
 
-  if (enableHeaderOverride.value && headerOverrideEnabled.value) {
+  if (allHeaderOverrideCapable.value && enableHeaderOverride.value && headerOverrideEnabled.value) {
     // 批量保存对 header_overrides 是整键替换：开启但没有任何有效行会把所选账号的
     // 既有覆写配置静默清空，必须显式拦截（清空请走关闭开关的路径，有专门提示）
     if (!headerOverrideRows.value.some((row) => row.name.trim())) {

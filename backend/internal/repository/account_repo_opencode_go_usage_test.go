@@ -76,7 +76,7 @@ func openCodeGoMergeMockColumns() []string {
 		"enabled", "rate_sync_enabled", "snapshot",
 		"ollama_session", "ollama_auto", "ollama_snapshot",
 		"opencode_group_unchanged", "opencode_auto", "opencode_snapshot",
-		"grok_observed_models", "upstream_model_metadata", "group_sync_enabled",
+		"grok_observed_models", "upstream_model_metadata", "group_sync_enabled", "extra",
 	}
 }
 
@@ -189,10 +189,14 @@ func TestLockAndMergeAccountProbeExtraPreservesOpenCodeGoManagedState(t *testing
 			mock.ExpectQuery(`(?s)`+regexp.QuoteMeta("SELECT")+`.*`+regexp.QuoteMeta("FOR NO KEY UPDATE")).
 				WithArgs(tt.account.ID, tt.account.Platform, tt.account.Type, string(credentials), nil).
 				WillReturnRows(sqlmock.NewRows(openCodeGoMergeMockColumns()).
-					AddRow(false, false, tt.proxyUnchanged, nil, nil, nil, nil, nil, nil, tt.groupUnchanged, tt.databaseAuto, tt.databaseSnapshot, nil, nil, nil))
+					AddRow(false, false, tt.proxyUnchanged, nil, nil, nil, nil, nil, nil, tt.groupUnchanged, tt.databaseAuto, tt.databaseSnapshot, nil, nil, nil, nil))
 
+			tt.account.Extra = tt.inputExtra
 			got, err := lockAndMergeAccountProbeExtra(context.Background(), client, tt.account, service.AccountBillingSettingsUpdate{})
 			require.NoError(t, err)
+			if custom, ok := tt.inputExtra["custom"]; ok {
+				require.Equal(t, custom, got["custom"])
+			}
 			if tt.wantAuto == nil {
 				require.NotContains(t, got, service.OpenCodeGoUsageAutoRefreshExtraKey)
 			} else {
@@ -435,12 +439,28 @@ func TestBulkUpdateOpenCodeGoProxyChangeClearsSnapshotOnly(t *testing.T) {
 }
 
 func TestInvalidateProxyProbeSnapshotsClearsOpenCodeGoSnapshot(t *testing.T) {
-	client, mock := newOllamaCloudUsageRepositoryTestClient(t)
-	mock.ExpectQuery(`(?s)UPDATE accounts.*opencode_go_usage_snapshot.*RETURNING id`).
+	matcher := sqlmock.QueryMatcherFunc(func(expectedSQL, actualSQL string) error {
+		setClause, whereClause, found := strings.Cut(normalizeSQLWhitespace(actualSQL), " WHERE ")
+		require.True(t, found, "snapshot invalidation must have a WHERE clause")
+		require.Contains(t, setClause, "SET extra = COALESCE(extra, '{}'::jsonb)")
+		require.Contains(t, setClause, "- 'upstream_billing_probe'")
+		require.Contains(t, setClause, "- 'ollama_cloud_usage_snapshot'")
+		require.Contains(t, setClause, "- 'opencode_go_usage_snapshot'")
+		require.NotContains(t, setClause, "opencode_go_usage_auto_refresh")
+		require.NotContains(t, setClause, "ollama_cloud_usage_auto_refresh")
+		require.Contains(t, whereClause, "proxy_id = $1 AND type = 'apikey' AND (")
+		require.Contains(t, whereClause, "OR ((platform = 'opencode_go' OR platform IN ("+opencodeGoUsageMountPlatformsSQL+")) AND extra ? 'opencode_go_usage_snapshot' AND extra -> 'opencode_go_usage_snapshot' <> 'null'::jsonb)")
+		require.Contains(t, whereClause, "AND deleted_at IS NULL RETURNING id")
+		return sqlmock.QueryMatcherRegexp.Match(expectedSQL, actualSQL)
+	})
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(matcher))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	mock.ExpectQuery(`(?s)UPDATE accounts.*RETURNING id`).
 		WithArgs(int64(9)).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(17)))
 
-	ids, err := invalidateProxyProbeSnapshots(context.Background(), client, 9)
+	ids, err := invalidateProxyProbeSnapshots(context.Background(), db, 9)
 
 	require.NoError(t, err)
 	require.Equal(t, []int64{17}, ids)

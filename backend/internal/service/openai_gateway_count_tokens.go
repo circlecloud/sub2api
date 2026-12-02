@@ -485,8 +485,8 @@ func (s *OpenAIGatewayService) buildInputTokensUpstreamRequest(
 		}
 	}
 
-	// 账号级请求头覆写（仅 openai api_key 账号启用时生效；OAuth 路径 no-op）
-	account.ApplyHeaderOverrides(req.Context(), req.Header)
+	// 账号请求头覆写：按最终 payload 模型选择模型级配置。
+	account.ApplyHeaderOverrides(req.Context(), req.Header, headerOverrideBodyModel(body))
 
 	return req, nil
 }

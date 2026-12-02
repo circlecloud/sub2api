@@ -1687,6 +1687,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				return snapshot
 			},
 			OnTurnComplete: func(turn openaiwsv2.RelayTurnResult) {
+				responseHeaders := handshakeHeaders
 				turnNo := int(completedTurns.Add(1))
 				if hooks != nil && hooks.TurnStarted != nil && !turn.StartedAt.IsZero() {
 					hooks.TurnStarted(turnNo, turn.StartedAt)
@@ -1714,7 +1715,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					Stream:                        true,
 					OpenAIWSMode:                  true,
 					UpstreamTerminalEvent:         normalizeOpenAIWSTerminalEvent(turn.TerminalEventType),
-					ResponseHeaders:               cloneHeader(handshakeHeaders),
+					ResponseHeaders:               cloneHeader(responseHeaders),
 					Duration:                      turn.Duration,
 					FirstTokenMs:                  turn.FirstTokenMs,
 					FirstByteMs:                   turn.FirstByteSnapshot.Ms,
@@ -1834,7 +1835,22 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				_ = clientConn.Close(status, reason)
 				_ = clientConn.CloseNow()
 			},
-			BeforeWriteClient: func(msgType coderws.MessageType, payload []byte, wroteDownstream bool) error {
+			BeforeWriteClient: func(msgType coderws.MessageType, payload []byte, wroteDownstream bool) (frameErr error) {
+				// This hook runs for every read frame, before guard rejection or drain
+				// drops, keeping quota observation independent of client delivery.
+				if msgType == coderws.MessageText {
+					s.observeCodexQuotaEvent(ctx, quotaObservationAccount, payload)
+				}
+				if account.Platform == PlatformOpenAI && msgType == coderws.MessageText {
+					state := routerTurn.Load()
+					model := state.model
+					if blocked := checkOpenAIModelRouterPayload(state.snapshot, model, payload, true, handshakeHeaders.Get("x-request-id")); blocked != nil {
+						state.confirmBlocked(blocked)
+						return blocked
+					}
+				}
+				// Relay marks the first response-scoped meaningful frame through OnFirstByte.
+				_ = msgType
 				if msgType != coderws.MessageText {
 					return nil
 				}

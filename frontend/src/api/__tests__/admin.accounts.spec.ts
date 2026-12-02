@@ -3,22 +3,29 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 const { get, post, put } = vi.hoisted(() => ({
   get: vi.fn(),
   post: vi.fn(),
+  put: vi.fn(),
 }))
 
 vi.mock('@/api/client', () => ({
   apiClient: {
     get,
     post,
+    put,
   },
 }))
 
 import {
+  update,
+  getById,
+  bulkUpdate,
   confirmBatchDelete,
   exchangeOpenAIWebOAuthCode,
   exportData,
   getAvailableModels,
   previewBatchDelete,
   refreshCredentials,
+  refreshOpenAIReferrals,
+  sendOpenAIReferralInvite,
   setPrivacy,
 } from '@/api/admin/accounts'
 
@@ -26,6 +33,46 @@ describe('admin accounts api', () => {
   beforeEach(() => {
     get.mockReset()
     post.mockReset()
+    put.mockReset()
+  })
+
+  it('sends a referral invitation once with a 90-second timeout and returns its data', async () => {
+    const payload = { email: 'invitee@example.com', program_id: 'program-1', confirmed: true }
+    const response = {
+      email: payload.email, sent: true, refresh_failed: false, eligibility: null, cache_persisted: true,
+    }
+    post.mockResolvedValueOnce({ data: response })
+
+    expect(await sendOpenAIReferralInvite(42, payload)).toBe(response)
+    expect(post).toHaveBeenCalledOnce()
+    expect(post.mock.calls[0]).toStrictEqual([
+      '/admin/openai/accounts/42/referrals/invite',
+      payload,
+      { timeout: 90_000 },
+    ])
+  })
+
+  it('propagates invitation failures unchanged without retrying', async () => {
+    const payload = { email: 'invitee@example.com', program_id: 'program-1', confirmed: true }
+    const error = new Error('Invitation result unknown')
+    post.mockRejectedValueOnce(error)
+
+    await expect(sendOpenAIReferralInvite(42, payload)).rejects.toBe(error)
+    expect(post).toHaveBeenCalledOnce()
+    expect(post.mock.calls[0]).toStrictEqual([
+      '/admin/openai/accounts/42/referrals/invite',
+      payload,
+      { timeout: 90_000 },
+    ])
+  })
+
+  it('refreshes referrals using the default request configuration', async () => {
+    const response = { eligibility: null, cache_persisted: true }
+    post.mockResolvedValueOnce({ data: response })
+
+    expect(await refreshOpenAIReferrals(42)).toBe(response)
+    expect(post).toHaveBeenCalledOnce()
+    expect(post.mock.calls[0]).toStrictEqual(['/admin/openai/accounts/42/referrals/refresh'])
   })
 
   it('passes refresh-token filters through account data export', async () => {

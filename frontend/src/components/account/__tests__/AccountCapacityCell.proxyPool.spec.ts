@@ -1,3 +1,11 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { flushPromises, mount } from '@vue/test-utils'
+import { getById, getCapacity, testIntelligence } from '@/api/admin/accounts'
+
+const toast = vi.hoisted(() => ({ showSuccess: vi.fn(), showInfo: vi.fn(), showError: vi.fn() }))
+beforeEach(() => { toast.showSuccess.mockClear(); toast.showInfo.mockClear() })
+vi.mock('@/stores/app', () => ({ useAppStore: () => toast }))
+vi.mock('@/api/admin/accounts', () => ({ default: {}, getById: vi.fn(), testIntelligence: vi.fn(), getCapacity: vi.fn() }))
 import AccountCapacityCell from '../AccountCapacityCell.vue'
 import CapacityBadge from '../CapacityBadge.vue'
 import HelpTooltip from '@/components/common/HelpTooltip.vue'
@@ -55,6 +63,9 @@ const account = (slots: ProxyPoolConcurrencySlot[], effectiveConcurrency = 10): 
     proxy_concurrency_slots: slots
   }
 })
+
+
+
 
 describe('AccountCapacityCell proxy pool slots', () => {
   afterEach(() => {

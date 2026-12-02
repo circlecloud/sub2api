@@ -70,7 +70,7 @@ export function useStepUp() {
   let resolver: ((ok: boolean) => void) | null = null
   let pendingPrompt: Promise<boolean> | null = null
 
-  /** Open the TOTP dialog and resolve true once a grant is obtained. */
+  /** Concurrent actions share the same verification and resume independently. */
   function prompt(): Promise<boolean> {
     if (pendingPrompt) return pendingPrompt
     visible.value = true

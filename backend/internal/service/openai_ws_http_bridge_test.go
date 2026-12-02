@@ -837,6 +837,7 @@ func TestProxyOpenAIWSHTTPBridgeTurnHTTPStatusFailoverSafety(t *testing.T) {
 		wantWrites   int
 	}{
 		{name: "first_turn_401", turn: 1, status: http.StatusUnauthorized, wantFailover: true},
+		{name: "first_turn_403", turn: 1, status: http.StatusForbidden, wantFailover: true},
 		{name: "first_turn_429", turn: 1, status: http.StatusTooManyRequests, wantFailover: true},
 		{name: "first_turn_500", turn: 1, status: http.StatusInternalServerError, wantFailover: true},
 		{name: "later_turn_500_does_not_replay", turn: 2, status: http.StatusInternalServerError, wantWrites: 1},
@@ -1005,6 +1006,95 @@ func TestProxyOpenAIWSHTTPBridgeTurnSSEErrorFailoverSafety(t *testing.T) {
 			require.Equal(t, http.StatusTooManyRequests, failoverErr.StatusCode)
 			require.Empty(t, writes)
 		})
+	}
+}
+
+func TestProxyOpenAIWSHTTPBridgeTurnStream403RequiresAccountEvidence(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, eventType := range []string{"error", "response.failed"} {
+		for _, errorPath := range []string{"error.status", "response.error.status"} {
+			for _, tc := range []struct {
+				name            string
+				code            string
+				message         string
+				accountEvidence bool
+			}{
+				{name: "permission denial", code: "forbidden", message: "access denied for this request"},
+				{name: "request rejection", code: "server_error", message: "request was rejected"},
+				{name: "invalid credential", code: "invalid_api_key", message: "credential rejected", accountEvidence: true},
+				{name: "account access state", code: "workspace_suspended", message: "workspace is suspended", accountEvidence: true},
+			} {
+				for _, afterOutput := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%s/%s/%s/after_output_%t", eventType, errorPath, tc.name, afterOutput), func(t *testing.T) {
+						errorJSON := fmt.Sprintf(`{"status":403,"type":"permission_error","code":%q,"message":%q}`, tc.code, tc.message)
+						responseJSON := `"id":"resp_403","status":"failed","usage":{"input_tokens":3,"output_tokens":2}`
+						event := fmt.Sprintf(`{"type":%q,"error":%s,"response":{%s}}`, eventType, errorJSON, responseJSON)
+						if errorPath == "response.error.status" {
+							event = fmt.Sprintf(`{"type":%q,"response":{%s,"error":%s}}`, eventType, responseJSON, errorJSON)
+						}
+						body := "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_403\"}}\n\n" +
+							"data: {\"type\":\"keepalive\"}\n\n"
+						if afterOutput {
+							body += "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n"
+						}
+						body += "data: " + event + "\n\n"
+						upstream := &httpUpstreamRecorder{resp: &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}}
+						repo := &openAIAuthPolicyAccountRepo{}
+						counter := &openAIAuthPolicy403Counter{counts: []int64{1}}
+						rateLimits := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
+						rateLimits.openAI403CounterCache = counter
+						svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream, rateLimitService: rateLimits}
+						account := &Account{ID: 111, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Concurrency: 1}
+						c, _ := gin.CreateTestContext(httptest.NewRecorder())
+						c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+						payload := []byte(`{"type":"response.create","model":"gpt-5","input":"hi"}`)
+						var writes [][]byte
+						result, err := svc.proxyOpenAIWSHTTPBridgeTurn(context.Background(), c, account, "sk-test", payload, len(payload), "gpt-5", false, "", "", "", "", 1, nil, func(message []byte) error {
+							writes = append(writes, append([]byte(nil), message...))
+							return nil
+						})
+
+						require.NotNil(t, result)
+						var failoverErr *UpstreamFailoverError
+						if tc.accountEvidence && !afterOutput {
+							require.ErrorAs(t, err, &failoverErr)
+							require.Equal(t, http.StatusForbidden, failoverErr.StatusCode)
+							require.Len(t, writes, 1)
+							require.JSONEq(t, `{"type":"keepalive"}`, string(writes[0]))
+						} else {
+							require.False(t, errors.As(err, &failoverErr))
+							if eventType == "error" {
+								require.EqualError(t, err, tc.message)
+							} else {
+								require.NoError(t, err)
+							}
+							wantWrites := 3
+							if afterOutput {
+								wantWrites++
+							}
+							require.Len(t, writes, wantWrites)
+							if afterOutput {
+								require.Equal(t, "response.output_text.delta", gjson.GetBytes(writes[2], "type").String())
+							}
+							require.Equal(t, "keepalive", gjson.GetBytes(writes[0], "type").String())
+							require.Equal(t, "response.created", gjson.GetBytes(writes[1], "type").String())
+							require.Equal(t, "response.failed", gjson.GetBytes(writes[len(writes)-1], "type").String())
+							require.Equal(t, "response.failed", result.UpstreamTerminalEvent)
+						}
+						if afterOutput {
+							require.NotNil(t, result.FirstTokenMs)
+						} else {
+							require.Nil(t, result.FirstTokenMs)
+						}
+						if !tc.accountEvidence {
+							require.Zero(t, repo.setErrorCalls)
+							require.Zero(t, repo.tempCalls)
+							require.Equal(t, []int64{1}, counter.counts, "request rejection must not consume an account 403 strike")
+						}
+					})
+				}
+			}
+		}
 	}
 }
 

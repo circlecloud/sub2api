@@ -3,6 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import AccountTestModal from '../AccountTestModal.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import Select from '@/components/common/Select.vue'
+vi.mock('@/components/auth/TotpStepUpDialog.vue', () => ({
+  default: { template: '<div data-testid="step-up-dialog" />' }
+}))
 
 const { getAvailableModels, copyToClipboard } = vi.hoisted(() => ({
   getAvailableModels: vi.fn(),
@@ -26,7 +29,14 @@ vi.mock('@/composables/useClipboard', () => ({
 vi.mock('vue-i18n', async () => {
   const actual = await vi.importActual<typeof import('vue-i18n')>('vue-i18n')
   const messages: Record<string, string> = {
-    'admin.accounts.imagePromptDefault': 'Generate a cute orange cat astronaut sticker on a clean pastel background.'
+    'admin.accounts.imagePromptDefault': 'Generate a cute orange cat astronaut sticker on a clean pastel background.',
+    'admin.accounts.testModelAuditRequestedModel': 'Requested model',
+    'admin.accounts.testModelAuditUpstreamModel': 'Sent upstream',
+    'admin.accounts.testModelAuditResponseModel': 'Response model',
+    'admin.accounts.testModelAuditPlaceholder': '—',
+    'admin.accounts.testUpstreamStatus': 'Upstream HTTP status: {status}',
+    'admin.accounts.testAdminStatus': 'Admin API HTTP status: {status}',
+    'admin.accounts.testErrorBodyLimit': 'Response body reached the read limit ({limit} bytes)'
   }
   return {
     ...actual,
@@ -70,7 +80,7 @@ function mountModal(account: Record<string, unknown> = {
   platform: 'gemini',
   type: 'apikey',
   status: 'active'
-}) {
+}, realSelect = false, realDialog = false) {
   return mount(AccountTestModal, {
     props: {
       show: false,
@@ -90,6 +100,7 @@ function mountModal(account: Record<string, unknown> = {
           emits: ['update:modelValue'],
           template: '<textarea class="textarea-stub" :value="modelValue" @input="$emit(\'update:modelValue\', $event.target.value)" />'
         },
+        TotpStepUpDialog: true,
         Icon: true
       }
     }
@@ -494,8 +505,30 @@ describe('AccountTestModal', () => {
     const startButton = buttons.find((button) => button.text().includes('admin.accounts.startTest'))
     expect(startButton).toBeTruthy()
 
-    await startButton!.trigger('click')
+  it.each([
+    ['sent', 'sent-2026-01-01', true, 'usage.modelVariant'],
+    ['sent', 'other', true, 'usage.modelMismatch'],
+    ['sent', 'sent', false, ''],
+    ['sent', '', true, ''],
+    ['sent', 'other', null, '']
+  ])('audits sent %s and response %s with mismatch %s', async (sent, response, mismatch, warning) => {
+    vi.mocked(fetch).mockResolvedValue(createStreamResponse([
+      `data: ${JSON.stringify({ type: 'test_complete', success: true, requested_model: 'alias', upstream_model: sent, upstream_response_model: response, upstream_model_mismatch: mismatch })}\n`
+    ]))
+    const wrapper = mountModal()
+    await wrapper.setProps({ show: true })
     await flushPromises()
+    await submitTest(wrapper)
+    await flushPromises()
+    expect(wrapper.find('[data-testid="test-model-warning"]').exists()).toBe(!!warning)
+    if (warning) expect(wrapper.get('[data-testid="test-model-warning"]').text()).toBe(warning)
+    const audit = wrapper.get('[data-testid="test-model-audit"]')
+    expect(audit.findAll('span')).toHaveLength(5)
+    expect(audit.text()).toContain(`Requested model: alias → Sent upstream: sent → Response model: ${response || '—'}`)
+    await wrapper.get('select').setValue('gemini-2.0-flash')
+    expect(wrapper.find('[data-testid="test-model-audit"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
 
   it('shows placeholders for missing model audit fields', async () => {
     vi.mocked(fetch).mockResolvedValue(createStreamResponse([

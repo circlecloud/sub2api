@@ -22,6 +22,15 @@ type scopedSelectionProxyRepo struct {
 	id    int64
 }
 
+func (r *scopedSelectionProxyRepo) GetByID(_ context.Context, id int64) (*Proxy, error) {
+	switch id {
+	case 7, 8:
+		return &Proxy{ID: id, Protocol: ProxyProtocolHTTP, Host: "127.0.0.1", Port: 8080, Status: StatusActive}, nil
+	default:
+		return nil, ErrProxyNotFound
+	}
+}
+
 func (r *scopedSelectionProxyRepo) SelectAccountProxy(ctx context.Context, mode string) (int64, error) {
 	if dbent.TxFromContext(ctx) == nil {
 		panic("选择必须位于账户事务中")
@@ -95,6 +104,17 @@ func TestScopedAccountProxySelectionPermissionsAndRollback(t *testing.T) {
 		proxy.calls = 0
 	}
 	principal.Policy.Rules[0].Permissions = append(principal.Policy.Rules[0].Permissions, "accounts.network", "accounts.schedule", "accounts.groups")
+	t.Run("不存在的指定代理不得创建账户", func(t *testing.T) {
+		missingID := int64(9)
+		calls := proxy.calls
+		created, err := s.ScopedAdminCreateCodex(ctx, &CreateAccountInput{Name: "不存在的代理", Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"access_token": "fixture"}, GroupIDs: []int64{1}, ProxyID: &missingID})
+		require.ErrorIs(t, err, ErrProxyNotFound)
+		require.Nil(t, created)
+		require.Equal(t, calls, proxy.calls, "指定代理不存在时不得自动选择其他代理")
+		var count int
+		require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM accounts WHERE name='不存在的代理'`).Scan(&count))
+		require.Zero(t, count)
+	})
 	for _, mode := range []string{"random", "least_used"} {
 		input := &CreateAccountInput{Name: "导入代理", Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"access_token": "fixture"}, GroupIDs: []int64{1}, ProxyMode: mode}
 		a, err := s.ScopedAdminCreateCodex(ctx, input)
@@ -142,6 +162,13 @@ func TestScopedAccountProxySelectionPermissionsAndRollback(t *testing.T) {
 	stored, err := repo.GetByID(ctx, 1001)
 	require.NoError(t, err)
 	require.EqualValues(t, 8, *stored.ProxyID)
+	calls = proxy.calls
+	_, err = s.ScopedAdminWrite(ctx, 1001, "", map[string]json.RawMessage{"proxy_id": json.RawMessage(`9`)}, nil)
+	require.ErrorIs(t, err, ErrProxyNotFound)
+	require.Equal(t, calls, proxy.calls, "指定代理不存在时不得自动选择其他代理")
+	stored, err = repo.GetByID(ctx, 1001)
+	require.NoError(t, err)
+	require.EqualValues(t, 8, *stored.ProxyID, "代理不存在时必须保留原绑定")
 	proxy.id = 0
 	_, err = s.ScopedAdminCreateCodex(ctx, &CreateAccountInput{Name: "空池禁止直连", Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"access_token": "fixture"}, GroupIDs: []int64{1}, ProxyMode: "random"})
 	require.Equal(t, 400, infraerrors.Code(err))

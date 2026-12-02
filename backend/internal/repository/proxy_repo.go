@@ -265,6 +265,21 @@ func (r *proxyRepository) updateOnClient(ctx context.Context, client *dbent.Clie
 		builder.ClearBackupProxyID()
 	}
 
+	// The row lock serializes identity edits. Preserve the existing version for
+	// availability/display edits so already-issued State bindings remain valid.
+	// Advance by at least one millisecond (the binding's precision), even when
+	// multiple identity changes occur within one transaction or clock tick.
+	nextIdentity := proxyProbeIdentityFromService(proxyIn)
+	endpointIdentity := currentIdentity
+	endpointIdentity.status = nextIdentity.status
+	if endpointIdentity != nextIdentity {
+		now := time.Now()
+		identityUpdatedAt = identityUpdatedAt.Add(time.Millisecond)
+		if now.After(identityUpdatedAt) {
+			identityUpdatedAt = now
+		}
+	}
+	builder.SetUpdatedAt(identityUpdatedAt)
 	updated, err := builder.Save(ctx)
 	if dbent.IsNotFound(err) {
 		return nil, service.ErrProxyNotFound
@@ -285,28 +300,29 @@ func (r *proxyRepository) updateOnClient(ctx context.Context, client *dbent.Clie
 	return updated, nil
 }
 
-func lockProxyProbeIdentity(ctx context.Context, client *dbent.Client, proxyID int64) (proxyProbeIdentity, error) {
+func lockProxyProbeIdentity(ctx context.Context, client *dbent.Client, proxyID int64) (proxyProbeIdentity, time.Time, error) {
 	rows, err := client.QueryContext(ctx, `
-		SELECT protocol, host, port, COALESCE(username, ''), COALESCE(password, ''), status
+		SELECT protocol, host, port, COALESCE(username, ''), COALESCE(password, ''), status, updated_at
 		FROM proxies
 		WHERE id = $1 AND deleted_at IS NULL
 		FOR NO KEY UPDATE
 	`, proxyID)
 	if err != nil {
-		return proxyProbeIdentity{}, err
+		return proxyProbeIdentity{}, time.Time{}, err
 	}
 	defer func() { _ = rows.Close() }()
 	if !rows.Next() {
 		if err := rows.Err(); err != nil {
-			return proxyProbeIdentity{}, err
+			return proxyProbeIdentity{}, time.Time{}, err
 		}
-		return proxyProbeIdentity{}, service.ErrProxyNotFound
+		return proxyProbeIdentity{}, time.Time{}, service.ErrProxyNotFound
 	}
 	var identity proxyProbeIdentity
-	if err := rows.Scan(&identity.protocol, &identity.host, &identity.port, &identity.username, &identity.password, &identity.status); err != nil {
-		return proxyProbeIdentity{}, err
+	var updatedAt time.Time
+	if err := rows.Scan(&identity.protocol, &identity.host, &identity.port, &identity.username, &identity.password, &identity.status, &updatedAt); err != nil {
+		return proxyProbeIdentity{}, time.Time{}, err
 	}
-	return identity, rows.Err()
+	return identity, updatedAt, rows.Err()
 }
 
 func invalidateProxyProbeSnapshots(ctx context.Context, exec sqlExecutor, proxyID int64) ([]int64, error) {
@@ -325,7 +341,6 @@ func invalidateProxyProbeSnapshots(ctx context.Context, exec sqlExecutor, proxyI
 				OR (platform IN (`+ollamaCloudUsagePlatformsSQL+`)
 					AND extra ? 'ollama_cloud_usage_snapshot'
 					AND extra -> 'ollama_cloud_usage_snapshot' <> 'null'::jsonb)
-				-- OpenCode 快照可能挂在 opencode_go 平台账号或挂载白名单平台账号上。
 				OR ((platform = 'opencode_go' OR platform IN (`+opencodeGoUsageMountPlatformsSQL+`))
 					AND extra ? 'opencode_go_usage_snapshot'
 					AND extra -> 'opencode_go_usage_snapshot' <> 'null'::jsonb)
@@ -1221,10 +1236,10 @@ func (r *proxyRepository) sweepOneExpiredProxy(ctx context.Context, snapshot ser
 func (r *proxyRepository) sweepOneExpiredProxyOnExec(ctx context.Context, exec sqlExecutor, snapshot service.Proxy, now time.Time, target *int64, change bool) ([]int64, error) {
 	proxyID := snapshot.ID
 	// The UPDATE locks the row and rechecks its predicates after concurrent writes.
-	// If an administrator renewed, disabled or reconfigured the proxy after the
-	// snapshot, leave its accounts untouched and reconsider it on the next sweep.
+	// Renewed, disabled or reconfigured proxies must leave their accounts untouched.
+	// Availability changes preserve updated_at, which is the proxy identity version.
 	result, err := exec.ExecContext(ctx, `
-		UPDATE proxies SET status=$1, updated_at=NOW()
+		UPDATE proxies SET status=$1
 		WHERE id=$2 AND deleted_at IS NULL AND status=$3
 		  AND expires_at <= $4 AND expires_at = $5
 		  AND fallback_mode=$6 AND backup_proxy_id IS NOT DISTINCT FROM $7`,

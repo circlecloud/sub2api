@@ -304,9 +304,16 @@ func (a *Account) headerOverrideReportedIdentity(h http.Header) string {
 		return ""
 	}
 	var names []string
+	seen := make(map[string]struct{})
 	for name, value := range a.GetHeaderOverrides() {
 		if headerOverrideHasVariable(value) {
-			names = append(names, name)
+			// 模型后缀仅用于配置选择，身份取实际出站的裸头名和值。
+			wireName, _, _ := strings.Cut(name, ":")
+			if _, ok := seen[wireName]; ok {
+				continue
+			}
+			seen[wireName] = struct{}{}
+			names = append(names, wireName)
 		}
 	}
 	if len(names) == 0 {

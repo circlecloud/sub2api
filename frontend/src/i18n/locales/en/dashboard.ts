@@ -422,6 +422,7 @@ export default {
     preparingExport: 'Preparing export...',
     model: 'Model',
     requestedModel: 'Requested',
+    modelAuditUnknown: 'Unknown',
     upstreamModel: 'Upstream',
     responseModel: 'Actual response model',
 	  sentUpstreamModel: 'Sent upstream',

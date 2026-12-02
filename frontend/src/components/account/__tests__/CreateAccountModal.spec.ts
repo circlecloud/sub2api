@@ -71,6 +71,18 @@ vi.mock('@/api/admin', () => ({
   },
 }))
 
+vi.mock('@/api/admin/settings', async () => ({
+  ...await vi.importActual('@/api/admin/settings'),
+  getGoogleSettings: vi.fn().mockResolvedValue({
+    antigravity_model_ids: ['configured-ag'],
+    antigravity_hidden_quota_windows: [],
+  }),
+  updateGoogleSettings: vi.fn(),
+  getOpenAISettings: vi.fn().mockResolvedValue({
+    openai_intelligence_detection: { engine: 'lm-detector', enabled: false, rules: [] },
+  }),
+}))
+
 vi.mock('@/api/admin/accounts', () => ({
   getAntigravityDefaultModelMapping: vi.fn().mockResolvedValue([]),
 }))
@@ -102,6 +114,11 @@ const OAuthAuthorizationFlowStub = defineComponent({
   },
   data: () => ({ inputMethod: 'manual' }),
   emits: ['import-codex-session', 'import-codex-pat', 'validate-refresh-token'],
+  methods: {
+    reset() {
+      this.inputMethod = 'manual'
+    },
+  },
   template: `
     <div>
       <button data-testid="import-codex-session" @click="$emit('import-codex-session', 'session-json')">session</button>
@@ -262,7 +279,9 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     createOpenAICodexPATMock.mockReset().mockResolvedValue({})
   })
 
-  afterEach(() => vi.useRealTimers())
+  afterEach(() => {
+    vi.useRealTimers()
+  })
 
   it('fills the name and notes from the unsaved API key and its adaptive Chat URL', async () => {
     const wrapper = mountModal()

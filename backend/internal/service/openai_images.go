@@ -1426,8 +1426,8 @@ func (s *OpenAIGatewayService) buildOpenAIImagesRequest(
 	if strings.TrimSpace(contentType) != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
-	// 账号级请求头覆写（仅 openai api_key 账号启用时生效；OAuth 路径 no-op）
-	account.ApplyHeaderOverrides(req.Context(), req.Header)
+	// 账号请求头覆写：兼容 JSON 与 multipart 的最终模型。
+	account.ApplyHeaderOverrides(req.Context(), req.Header, headerOverrideBodyModel(body, contentType))
 	return req, nil
 }
 

@@ -122,6 +122,13 @@ func accountReadableSnapshotJSON(account *Account) []byte {
 // identity headers and proxy the host would attach to a live request for the
 // account. It returns (nil, nil) for accounts outside the plugin's scope, for
 // account kinds it cannot mint tokens for, or when no token can be resolved.
+func resolveAccountProxyURL(account *Account) string {
+	if account == nil || account.ProxyID == nil || account.Proxy == nil {
+		return ""
+	}
+	return account.Proxy.URL()
+}
+
 func (s *OpenAIGatewayService) ResolvePluginOutboundIdentity(ctx context.Context, scope PluginAccountScope, accountID int64) (*PluginOutboundIdentity, error) {
 	if s == nil || s.accountRepo == nil || accountID <= 0 || scope.Empty() {
 		return nil, nil

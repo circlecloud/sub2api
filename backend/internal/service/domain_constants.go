@@ -773,12 +773,12 @@ const (
 	SettingKeyOpenAICodexClientVersionSynced = "openai_codex_client_version_synced"
 	// SettingKeyOpenAICodexVersionAutoSyncEnabled 是否启用 Codex 客户端版本号自动同步（默认 true）。
 	SettingKeyOpenAICodexVersionAutoSyncEnabled = "openai_codex_version_auto_sync_enabled"
-	// SettingKeyClaudeCodeClientVersion 网关对 Anthropic 上游声明的 Claude Code CLI 客户端版本号（管理员覆写）。
-	// 空值表示跟随自动同步值；自动同步也没有结果时回退到 claude.CLIVersion()（环境变量覆盖 + 内置基线）。
-	// 版本太旧会被 Anthropic 拒绝（claude_code_version_too_old），故该值需保持跟随官方发布。
+	// SettingKeyClaudeCodeClientVersion 网关对 Claude Code 上游声明的客户端版本号（管理员覆写）。
+	// 空值表示跟随自动同步值；自动同步也没有结果时回退到内置常量。
 	SettingKeyClaudeCodeClientVersion = "claude_code_client_version"
-	// SettingKeyClaudeCodeClientVersionSynced 自动同步任务写入的官方 Claude Code CLI 最新版本号。
-	// 由同步任务独占写入，面板只读展示；管理员覆写请用 SettingKeyClaudeCodeClientVersion。
+	// SettingKeyClaudeCodeClientVersionSynced 自动同步任务写入的官方 Claude Code 最新稳定版版本号。
+	// 由 ClaudeCodeVersionSyncService 独占写入，面板只读展示；管理员覆写请使用
+	// SettingKeyClaudeCodeClientVersion。
 	SettingKeyClaudeCodeClientVersionSynced = "claude_code_client_version_synced"
 	// SettingKeyClaudeCodeVersionAutoSyncEnabled 是否启用 Claude Code 客户端版本号自动同步（默认 true）。
 	SettingKeyClaudeCodeVersionAutoSyncEnabled = "claude_code_version_auto_sync_enabled"
@@ -823,7 +823,13 @@ const (
 	// SettingKeyOpenAILoginImageRequestCooldownSeconds OpenAI Login 生图账号请求后临时冷却秒数（0=关闭）
 	SettingKeyOpenAILoginImageRequestCooldownSeconds = "openai_login_image_request_cooldown_seconds"
 	// OpenAI sticky session 无槽位动作。
+	SettingKeyOpenAIStickySessionNoSlotAction         = "openai_sticky_session_no_slot_action"
+	SettingKeyOpenAISubscriptionPriorityResetEnabled  = "openai_subscription_priority_reset_enabled"
 	SettingKeyOpenAISubscriptionPriorityExpiryEnabled = "openai_subscription_priority_expiry_enabled"
+	SettingKeyOpenAISchedulingMode                    = "openai_scheduling_mode"
+	SettingKeyOpenAIStickySessionCapacityRatio        = "openai_sticky_session_capacity_ratio"
+	SettingKeyOpenAIStickySessionTTLSeconds           = "openai_sticky_session_ttl_seconds"
+	SettingKeyOpenAIStickySessionRenewalSeconds       = "openai_sticky_session_renewal_seconds"
 	// OpenAI OAuth 模型列表设置
 	SettingKeyOpenAIFreeModelIDs = "openai_free_model_ids" // OpenAI OAuth Free 账号允许使用的模型 ID 列表（JSON array）
 	SettingKeyOpenAIPaidModelIDs = "openai_paid_model_ids" // OpenAI OAuth Paid/未知账号允许使用的模型 ID 列表（JSON array）

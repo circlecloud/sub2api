@@ -48,16 +48,28 @@ func TestUpstreamResponseModelObservationAttemptReset(t *testing.T) {
 }
 
 func TestUpstreamModelMismatchThreeStateAndCaseInsensitiveComparison(t *testing.T) {
-	require.Nil(t, upstreamModelMismatch("gpt-5.5", ""))
-	require.Nil(t, upstreamModelMismatch("grok-4.7", ""))
-
-	matched := upstreamModelMismatch("gpt-5.5", "GPT-5.5")
-	require.NotNil(t, matched)
-	require.False(t, *matched)
-
-	mismatched := upstreamModelMismatch("gpt-5.5", "gpt-5.4")
-	require.NotNil(t, mismatched)
-	require.True(t, *mismatched)
+	for _, tc := range []struct {
+		name, sent, response string
+		want                 *bool
+	}{
+		{"missing response", "gpt-5.5", "", nil},
+		{"missing grok response", "grok-4.7", "", nil},
+		{"case insensitive", "gpt-5.5", "GPT-5.5", boolPtrForModelAudit(false)},
+		{"different models", "gpt-5.5", "gpt-5.4", boolPtrForModelAudit(true)},
+		{"sent prefix", "kiro/claude-sonnet-4", "claude-sonnet-4", boolPtrForModelAudit(false)},
+		{"response prefix", "claude-sonnet-4", "dms/claude-sonnet-4", boolPtrForModelAudit(false)},
+		{"different prefixes", "kiro/claude-sonnet-4", "dms/CLAUDE-SONNET-4", boolPtrForModelAudit(false)},
+		{"nested prefix", "provider/kiro/claude-sonnet-4", "claude-sonnet-4", boolPtrForModelAudit(false)},
+		{"prefixed different models", "kiro/gpt-5.5", "dms/gpt-5.4", boolPtrForModelAudit(true)},
+		{"missing sent", "", "dms/claude-sonnet-4", boolPtrForModelAudit(true)},
+		{"empty sent bare model", "kiro/", "claude-sonnet-4", boolPtrForModelAudit(true)},
+		{"empty response bare model", "claude-sonnet-4", "dms/ ", boolPtrForModelAudit(true)},
+		{"both bare models empty", "kiro/", "kiro/", boolPtrForModelAudit(true)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, upstreamModelMismatch(PlatformOpenAI, tc.sent, tc.response))
+		})
+	}
 }
 
 func TestUpstreamModelMismatchTreatsGrokBuildRuntimeIDsAsAliases(t *testing.T) {
@@ -90,6 +102,11 @@ func TestUpstreamModelMismatchTreatsGrokBuildRuntimeIDsAsAliases(t *testing.T) {
 			name:          "grok 4.7 build alias",
 			sentModel:     "grok-4.7",
 			responseModel: "grok-4.7-build",
+		},
+		{
+			name:          "prefixed grok build alias",
+			sentModel:     "kiro/grok-4.7-latest",
+			responseModel: "dms/grok-4.7-build",
 		},
 	}
 

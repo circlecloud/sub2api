@@ -88,6 +88,7 @@ func TestStreamAccumulationAnthropicCopiedStateBranches(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			original := NewAnthropicEventToResponsesState()
 			original.PreserveThinkingSignatures = true
+			AnthropicEventToResponsesEvents(&AnthropicStreamEvent{Type: "content_block_start", ContentBlock: &AnthropicContentBlock{Type: tc.blockType, ID: "call_seed", Name: "tool"}}, original)
 			appendDelta := func(state *AnthropicEventToResponsesState, value string) {
 				AnthropicEventToResponsesEvents(&AnthropicStreamEvent{Type: "content_block_delta", Delta: tc.delta(value)}, state)
 			}
@@ -310,6 +311,7 @@ func BenchmarkStreamAccumulationAnthropic64ByteDeltas(b *testing.B) {
 				for i := 0; i < b.N; i++ {
 					state := NewAnthropicEventToResponsesState()
 					state.PreserveThinkingSignatures = true
+					AnthropicEventToResponsesEvents(&AnthropicStreamEvent{Type: "content_block_start", ContentBlock: &AnthropicContentBlock{Type: tc.blockType, ID: "call_benchmark", Name: "tool"}}, state)
 					for received := 0; received < size; received += len(payload) {
 						AnthropicEventToResponsesEvents(event, state)
 					}

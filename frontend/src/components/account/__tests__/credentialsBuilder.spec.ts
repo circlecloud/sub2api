@@ -87,6 +87,37 @@ describe('explicit OpenAI endpoint capability serialization', () => {
   })
 })
 
+describe('model-scoped header overrides', () => {
+  it('preserves model casing while normalizing header names', () => {
+    const rows = [
+      { name: ' X-Custom-Header : Model-A ', value: ' state ' },
+      { name: 'x-custom-header:model-a', value: 'other' }
+    ]
+    expect(validateHeaderOverrideRows(rows)).toBeNull()
+    expect(buildHeaderOverridesObject(rows)).toEqual({
+      'x-custom-header:Model-A': 'state',
+      'x-custom-header:model-a': 'other'
+    })
+    expect(parseHeaderOverridesJson(serializeHeaderOverrideRows(rows))).toEqual([
+      { name: 'X-Custom-Header : Model-A', value: 'state' },
+      { name: 'x-custom-header:model-a', value: 'other' }
+    ].sort((a, b) => a.name.localeCompare(b.name)))
+  })
+
+  it('validates the actual header and requires a nonempty model suffix', () => {
+    for (const name of ['x-state:', 'x-state:  ', ':Model-A']) {
+      expect(validateHeaderOverrideRows([{ name, value: 'value' }])).toBe('invalidName')
+    }
+    for (const name of ['Authorization:Model-A', 'Cookie:Model-A', 'Session_ID:Model-A', 'X-Codex-Turn-Metadata:Model-A']) {
+      expect(validateHeaderOverrideRows([{ name, value: 'value' }])).toBe('blockedName')
+    }
+    expect(validateHeaderOverrideRows([
+      { name: 'X-Test:Model-A', value: 'a' },
+      { name: 'x-test: Model-A ', value: 'b' }
+    ])).toBe('duplicateName')
+  })
+})
+
 describe('applyInterceptWarmup', () => {
   it('create + enabled=true: should set intercept_warmup_requests to true', () => {
     const creds: Record<string, unknown> = { access_token: 'tok' }
@@ -243,7 +274,7 @@ describe('isHeaderOverrideCapable', () => {
     expect(isHeaderOverrideCapable('anthropic', 'apikey')).toBe(true)
     expect(isHeaderOverrideCapable('openai', 'apikey')).toBe(true)
     expect(isHeaderOverrideCapable('anthropic', 'oauth')).toBe(false)
-    expect(isHeaderOverrideCapable('openai', 'oauth')).toBe(false)
+    expect(isHeaderOverrideCapable('openai', 'oauth')).toBe(true)
   })
 
   it('kimi/zhipu/deepseek only support apikey accounts', () => {
@@ -384,7 +415,7 @@ describe('validateHeaderOverrideRows', () => {
 
   it('rejects invalid header names', () => {
     expect(validateHeaderOverrideRows([{ name: 'bad name', value: '' }])).toBe('invalidName')
-    expect(validateHeaderOverrideRows([{ name: 'bad:name', value: '' }])).toBe('invalidName')
+    expect(validateHeaderOverrideRows([{ name: 'bad:', value: '' }])).toBe('invalidName')
     expect(validateHeaderOverrideRows([{ name: '名称', value: '' }])).toBe('invalidName')
   })
 
@@ -524,9 +555,7 @@ describe('validateHeaderOverrideRows session isolation headers', () => {
   it('rejects per-request session headers', () => {
     expect(validateHeaderOverrideRows([{ name: 'session_id', value: '' }])).toBe('blockedName')
     expect(validateHeaderOverrideRows([{ name: 'Conversation_ID', value: '' }])).toBe('blockedName')
-    expect(validateHeaderOverrideRows([{ name: 'x-codex-turn-state', value: '' }])).toBe(
-      'blockedName'
-    )
+    expect(validateHeaderOverrideRows([{ name: 'x-codex-turn-state', value: '' }])).toBe('blockedName')
     expect(validateHeaderOverrideRows([{ name: 'X-Claude-Code-Session-Id', value: '' }])).toBe(
       'blockedName'
     )

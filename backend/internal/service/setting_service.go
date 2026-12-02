@@ -321,6 +321,7 @@ func NewSettingService(settingRepo SettingRepository, cfg *config.Config) *Setti
 		kiroSettings:    newKiroSettingsState(),
 		fireFlySettings: newFireFlySettingsState(),
 	}
+	return s
 }
 
 // SetDefaultSubscriptionGroupReader injects an optional group reader for default subscription validation.
@@ -410,13 +411,12 @@ func (s *SettingService) GetAllSettings(ctx context.Context) (*SystemSettings, e
 		return nil, fmt.Errorf("get all settings: %w", err)
 	}
 
-	return s.parseSettings(settings), nil
-}
-
-// SetOnUpdateCallback sets a callback function to be called when settings are updated
-// This is used for cache invalidation (e.g., HTML cache in frontend server)
-func (s *SettingService) SetOnUpdateCallback(callback func()) {
-	s.onUpdate = callback
+	result := s.parseSettings(settings)
+	result.OpenAIIntelligenceDetection, err = s.GetOpenAIIntelligenceDetectionConfig(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 // SubscribeChannelMonitorRuntime registers a listener that is invoked after

@@ -1,6 +1,24 @@
 package service
 
-import "net/http"
+import (
+	"context"
+	"net/http"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/proberequest"
+)
+
+func (s *OpenAIGatewayService) resolveOpenAIRequestProxyURL(ctx context.Context, account *Account, req *http.Request) (string, error) {
+	return s.ResolveAccountProxyURL(ctx, account, req.URL.String())
+}
+
+// prepareOpenAIAccountTestRequest resolves the account's ordinary request proxy.
+func (s *AccountTestService) prepareOpenAIAccountTestRequest(req *http.Request, account *Account) (string, error) {
+	gateway := s.openaiGatewayService
+	if gateway == nil {
+		gateway = &OpenAIGatewayService{proxyResolver: s.proxyResolver, settingService: s.settingService}
+	}
+	return gateway.resolveOpenAIRequestProxyURL(req.Context(), account, req)
+}
 
 func (s *OpenAIGatewayService) SetPluginManager(manager *PluginManager) {
 	s.pluginManager = manager
@@ -83,7 +101,14 @@ func (s *OpenAIGatewayService) doOpenAIUpstreamWithRouterGuard(request *http.Req
 
 // doOpenAIAccountTestUpstream 让 OpenAI OAuth 账号测试与真实转发使用同一插件路径。
 // API Key 和未命中插件的账号保持各自原有的 HTTPUpstream 行为。
-func (s *AccountTestService) doOpenAIAccountTestUpstream(
+func (s *AccountTestService) doOpenAIAccountTestUpstream(request *http.Request, proxyURL string, account *Account, useTLSFallback bool) (*http.Response, error) {
+	rememberAccountTestDiagnosticProxy(request, proxyURL)
+	return observeAccountTestExchange(request, func() (*http.Response, error) {
+		return s.doOpenAIAccountTestUpstreamRaw(request, proxyURL, account, useTLSFallback)
+	})
+}
+
+func (s *AccountTestService) doOpenAIAccountTestUpstreamRaw(
 	request *http.Request,
 	proxyURL string,
 	account *Account,

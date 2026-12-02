@@ -40,6 +40,7 @@ type StreamingProcessor struct {
 	outputTokens      int
 	cacheReadTokens   int
 	imageOutputTokens int
+	thinkingTokens    int
 	hasContent        bool
 }
 
@@ -69,6 +70,9 @@ func usageToMap(u ClaudeUsage) map[string]any {
 	}
 	if u.ImageOutputTokens > 0 {
 		m["image_output_tokens"] = u.ImageOutputTokens
+	}
+	if u.ThinkingTokens > 0 {
+		m["thinking_tokens"] = u.ThinkingTokens
 	}
 	return m
 }
@@ -121,9 +125,13 @@ func (p *StreamingProcessor) ProcessLine(line string) []byte {
 	// 但 Claude 的 input_tokens 不包含 cache_read_input_tokens，需要减去。
 	// prompt 被拦截时上游可能只报 cachedContentTokenCount，差值下限为 0。
 	if geminiResp.UsageMetadata != nil {
-		cached := geminiResp.UsageMetadata.CachedContentTokenCount
-		p.inputTokens = max(geminiResp.UsageMetadata.PromptTokenCount-cached, 0)
-		p.outputTokens = geminiResp.UsageMetadata.CandidatesTokenCount + geminiResp.UsageMetadata.ThoughtsTokenCount
+		cached := nonNegativeTokenCount(geminiResp.UsageMetadata.CachedContentTokenCount)
+		prompt := nonNegativeTokenCount(geminiResp.UsageMetadata.PromptTokenCount)
+		candidates := nonNegativeTokenCount(geminiResp.UsageMetadata.CandidatesTokenCount)
+		thoughts := nonNegativeTokenCount(geminiResp.UsageMetadata.ThoughtsTokenCount)
+		p.inputTokens = nonNegativeTokenCount(prompt - cached)
+		p.outputTokens = nonNegativeTokenCount(candidates + thoughts)
+		p.thinkingTokens = thoughts
 		p.cacheReadTokens = cached
 		p.imageOutputTokens = geminiResp.UsageMetadata.ImageOutputTokens()
 	}
@@ -167,6 +175,7 @@ func (p *StreamingProcessor) Finish() ([]byte, *ClaudeUsage) {
 		OutputTokens:         p.outputTokens,
 		CacheReadInputTokens: p.cacheReadTokens,
 		ImageOutputTokens:    p.imageOutputTokens,
+		ThinkingTokens:       p.thinkingTokens,
 	}
 
 	if !p.messageStartSent {
@@ -199,9 +208,13 @@ func (p *StreamingProcessor) emitMessageStart(v1Resp *V1InternalResponse) []byte
 
 	usage := ClaudeUsage{}
 	if v1Resp.Response.UsageMetadata != nil {
-		cached := v1Resp.Response.UsageMetadata.CachedContentTokenCount
-		usage.InputTokens = max(v1Resp.Response.UsageMetadata.PromptTokenCount-cached, 0)
-		usage.OutputTokens = v1Resp.Response.UsageMetadata.CandidatesTokenCount + v1Resp.Response.UsageMetadata.ThoughtsTokenCount
+		cached := nonNegativeTokenCount(v1Resp.Response.UsageMetadata.CachedContentTokenCount)
+		prompt := nonNegativeTokenCount(v1Resp.Response.UsageMetadata.PromptTokenCount)
+		candidates := nonNegativeTokenCount(v1Resp.Response.UsageMetadata.CandidatesTokenCount)
+		thoughts := nonNegativeTokenCount(v1Resp.Response.UsageMetadata.ThoughtsTokenCount)
+		usage.InputTokens = nonNegativeTokenCount(prompt - cached)
+		usage.OutputTokens = nonNegativeTokenCount(candidates + thoughts)
+		usage.ThinkingTokens = thoughts
 		usage.CacheReadInputTokens = cached
 		usage.ImageOutputTokens = v1Resp.Response.UsageMetadata.ImageOutputTokens()
 	}

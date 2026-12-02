@@ -5,6 +5,61 @@ import (
 	"testing"
 )
 
+func TestTransformGeminiToClaude_ThoughtsTokenCountSetsThinkingTokens(t *testing.T) {
+	body := []byte(`{"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":11,"candidatesTokenCount":7,"thoughtsTokenCount":13,"cachedContentTokenCount":3}}}`)
+
+	claudeBody, usage, err := TransformGeminiToClaude(body, "claude-sonnet-4-6-thinking")
+	if err != nil {
+		t.Fatalf("TransformGeminiToClaude returned error: %v", err)
+	}
+	if usage == nil {
+		t.Fatal("expected usage")
+	}
+	if usage.OutputTokens != 20 {
+		t.Fatalf("OutputTokens = %d, want 20", usage.OutputTokens)
+	}
+	if usage.ThinkingTokens != 13 {
+		t.Fatalf("ThinkingTokens = %d, want 13", usage.ThinkingTokens)
+	}
+	usageMap := usageToMap(*usage)
+	if usageMap["thinking_tokens"] != 13 {
+		t.Fatalf("usageToMap thinking_tokens = %#v, want 13", usageMap["thinking_tokens"])
+	}
+
+	var resp map[string]any
+	if err := json.Unmarshal(claudeBody, &resp); err != nil {
+		t.Fatalf("unmarshal claude response: %v", err)
+	}
+	respUsage, ok := resp["usage"].(map[string]any)
+	if !ok {
+		t.Fatalf("response usage missing: %#v", resp["usage"])
+	}
+	if got := respUsage["thinking_tokens"]; got != float64(13) {
+		t.Fatalf("response usage thinking_tokens = %#v, want 13", got)
+	}
+}
+
+func TestTransformGeminiToClaude_ThoughtsTokenCountClampsInvalidValues(t *testing.T) {
+	body := []byte(`{"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":-4,"thoughtsTokenCount":-7,"cachedContentTokenCount":9}}}`)
+
+	_, usage, err := TransformGeminiToClaude(body, "claude-sonnet-4-6-thinking")
+	if err != nil {
+		t.Fatalf("TransformGeminiToClaude returned error: %v", err)
+	}
+	if usage == nil {
+		t.Fatal("expected usage")
+	}
+	if usage.InputTokens != 0 {
+		t.Fatalf("InputTokens = %d, want 0", usage.InputTokens)
+	}
+	if usage.OutputTokens != 0 {
+		t.Fatalf("OutputTokens = %d, want 0", usage.OutputTokens)
+	}
+	if usage.ThinkingTokens != 0 {
+		t.Fatalf("ThinkingTokens = %d, want 0", usage.ThinkingTokens)
+	}
+}
+
 func TestDefaultModels_ContainsNewAndLegacyImageModels(t *testing.T) {
 	t.Parallel()
 

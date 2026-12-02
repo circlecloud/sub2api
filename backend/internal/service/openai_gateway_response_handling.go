@@ -278,7 +278,8 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningAndImageInten
 	capacityFailoverSuppressedLogged := false
 	failedMessage := ""
 	clientOutputStarted := false
-	codexFailureTerminal := account != nil && account.IsOpenAIOAuthLike()
+	codexFailureTerminal := account != nil && account.Platform == PlatformOpenAI && !account.IsBasispointsExcelShadow()
+	openAI429EffectHandled := false
 	upstreamRequestID := strings.TrimSpace(resp.Header.Get("x-request-id"))
 	var streamEarlyErr error
 	terminalFailurePending := false
@@ -286,9 +287,11 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningAndImageInten
 	suppressCurrentEvent := false
 	var bareErrorPayload []byte
 	bareErrorAccountSideEffectsPending := false
+	explicitFailureHandled := false
 	pendingSSEEventType := ""
 	eventInProgress := false
 	eventStartsClientOutput := false
+	eventStartsVisibleOutput := false
 	eventStartsTTFTOutput := false
 	eventShouldFlush := false
 	handlePendingWriteError := func(err error) {
@@ -1637,24 +1640,112 @@ func openAIUsageFromGJSON(value gjson.Result) (OpenAIUsage, bool) {
 		usageValue.Get("output_tokens_details.reasoning_tokens"),
 	), 0)
 	if reasoningTokens > 0 {
-		outputTokens = xai.IncludeIndependentReasoningTokens(
-			inputTokens, outputTokens, value.Get("total_tokens").Int(), int64(reasoningTokens),
-		)
+		adjustedOutputTokens := int(xai.IncludeIndependentReasoningTokens(
+			int64(usage.InputTokens),
+			int64(usage.OutputTokens),
+			usageValue.Get("total_tokens").Int(),
+			int64(reasoningTokens),
+		))
+		if adjustedOutputTokens != usage.OutputTokens {
+			usage.OutputTokens = usageTokenCountNonNegative(adjustedOutputTokens)
+			if _, textOutputPresent := openAIUsageGJSONIntWithPresence(usageValue, "output_tokens_details.text_tokens", "completion_tokens_details.text_tokens"); !textOutputPresent {
+				usage.TextOutputTokens = usage.OutputTokens - usage.ImageOutputTokens - usage.ThinkingTokens
+				if usage.TextOutputTokens < 0 {
+					usage.TextOutputTokens = 0
+				}
+			}
+		}
 	}
+	_, nestedThinkingPresent := openAIUsageGJSONIntWithPresence(
+		usageValue,
+		"output_tokens_details.reasoning_tokens",
+		"output_tokens_details.thinking_tokens",
+		"completion_tokens_details.reasoning_tokens",
+		"completion_tokens_details.thinking_tokens",
+		"thinking_tokens",
+	)
+	if nestedThinkingPresent {
+		return
+	}
+	outerThinkingTokens, outerThinkingPresent := openAIUsageGJSONIntWithPresence(container, "thinking_tokens")
+	if !outerThinkingPresent {
+		return
+	}
+	usage.ThinkingTokens = outerThinkingTokens
+	if _, textOutputPresent := openAIUsageGJSONIntWithPresence(usageValue, "output_tokens_details.text_tokens", "completion_tokens_details.text_tokens"); !textOutputPresent {
+		usage.TextOutputTokens = usage.OutputTokens - usage.ImageOutputTokens - usage.ThinkingTokens
+		if usage.TextOutputTokens < 0 {
+			usage.TextOutputTokens = 0
+		}
+	}
+}
+
+func usageTokenCountNonNegative(value int) int {
+	if value < 0 {
+		return 0
+	}
+	return value
+}
+
+func openAIUsageGJSONIntWithZeroFallback(value gjson.Result, paths ...string) int {
+	for _, path := range paths {
+		node := value.Get(path)
+		if !node.Exists() {
+			continue
+		}
+		result := int(node.Int())
+		if result < 0 {
+			result = 0
+		}
+		if result != 0 {
+			return result
+		}
+	}
+	return 0
+}
+
+func openAIUsageGJSONIntWithPresence(value gjson.Result, paths ...string) (int, bool) {
+	for _, path := range paths {
+		node := value.Get(path)
+		if !node.Exists() {
+			continue
+		}
+		result := int(node.Int())
+		if result < 0 {
+			result = 0
+		}
+		return result, true
+	}
+	return 0, false
+}
+
+func openAIUsageFromUsageGJSON(value gjson.Result) OpenAIUsage {
+	inputTokens := openAIUsageGJSONIntWithZeroFallback(value, "input_tokens", "prompt_tokens")
+	outputTokens := openAIUsageGJSONIntWithZeroFallback(value, "output_tokens", "completion_tokens")
 	cacheReadTokens := openAICacheReadTokensFromUsage(value)
 	cacheCreationTokens := openAICacheCreationTokensFromUsage(value)
 	cache30m, cache12h := openAICacheCreationTTLTokensFromUsage(value, cacheCreationTokens)
-	imageOutputTokens := value.Get("output_tokens_details.image_tokens").Int()
-	if imageOutputTokens == 0 {
-		imageOutputTokens = value.Get("completion_tokens_details.image_tokens").Int()
+	imageInputTokens, imageInputPresent := openAIUsageGJSONIntWithPresence(value, "input_tokens_details.image_tokens", "prompt_tokens_details.image_tokens")
+	textInputTokens, textInputPresent := openAIUsageGJSONIntWithPresence(value, "input_tokens_details.text_tokens", "prompt_tokens_details.text_tokens")
+	if !textInputPresent && !imageInputPresent {
+		textInputTokens = inputTokens
 	}
-	// 图片输入 token（如 gpt-image-2 的 /v1/images/edits 带图请求），
-	// 上游在 input_tokens_details.image_tokens 单独回传，用于图/文输入分价计费。
-	// 普通文本请求该字段为 0，走原路径行为不变。
-	imageInputTokens := firstPositiveGJSONInt(
-		value.Get("input_tokens_details.image_tokens"),
-		value.Get("prompt_tokens_details.image_tokens"),
+	imageOutputTokens := openAIUsageGJSONIntWithZeroFallback(value, "output_tokens_details.image_tokens", "completion_tokens_details.image_tokens")
+	thinkingTokens, _ := openAIUsageGJSONIntWithPresence(
+		value,
+		"output_tokens_details.reasoning_tokens",
+		"output_tokens_details.thinking_tokens",
+		"completion_tokens_details.reasoning_tokens",
+		"completion_tokens_details.thinking_tokens",
+		"thinking_tokens",
 	)
+	textOutputTokens, textOutputPresent := openAIUsageGJSONIntWithPresence(value, "output_tokens_details.text_tokens", "completion_tokens_details.text_tokens")
+	if !textOutputPresent {
+		textOutputTokens = outputTokens - imageOutputTokens - thinkingTokens
+		if textOutputTokens < 0 {
+			textOutputTokens = 0
+		}
+	}
 	return OpenAIUsage{
 		InputTokens:                 inputTokens,
 		OutputTokens:                outputTokens,
@@ -1662,8 +1753,12 @@ func openAIUsageFromGJSON(value gjson.Result) (OpenAIUsage, bool) {
 		CacheCreation30mInputTokens: cache30m,
 		CacheCreation12hInputTokens: cache12h,
 		CacheReadInputTokens:        cacheReadTokens,
-		ImageOutputTokens:           int(imageOutputTokens),
-	}, true
+		TextInputTokens:             textInputTokens,
+		ImageInputTokens:            imageInputTokens,
+		TextOutputTokens:            textOutputTokens,
+		ImageOutputTokens:           imageOutputTokens,
+		ThinkingTokens:              thinkingTokens,
+	}
 }
 
 func openAICacheReadTokensFromUsage(value gjson.Result) int {

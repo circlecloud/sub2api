@@ -70,6 +70,9 @@ func AnthropicToResponsesResponse(resp *AnthropicResponse) *ResponsesResponse {
 	for _, block := range resp.Content {
 		switch block.Type {
 		case "thinking", "redacted_thinking":
+			if block.Type == "redacted_thinking" && !claude.IsOpus55(resp.Model) && !claude.IsSonnet55(resp.Model) && !claude.IsHaiku55(resp.Model) && !claude.IsFable52(resp.Model) && !claude.IsMythos52(resp.Model) {
+				continue
+			}
 			if (claude.IsOpus55(resp.Model) || claude.IsSonnet55(resp.Model) || claude.IsHaiku55(resp.Model) || claude.IsFable52(resp.Model) || claude.IsMythos52(resp.Model)) && (block.Signature != "" || block.Data != "") {
 				item := ResponsesOutput{Type: "reasoning", ID: generateItemID(), EncryptedContent: encodeAnthropicThinking(block)}
 				if block.Thinking != "" {
@@ -225,10 +228,12 @@ type AnthropicEventToResponsesState struct {
 	CurrentName   string
 
 	// Content of the currently open item, folded into Outputs when it closes.
-	CurrentContent             []ResponsesContentPart // message
-	CurrentArgs                string                 // function_call
-	CurrentSummary             string                 // reasoning
-	CurrentThinking            AnthropicContentBlock
+	CurrentContent  []ResponsesContentPart // message
+	CurrentArgs     string                 // function_call
+	CurrentSummary  string                 // reasoning
+	CurrentThinking AnthropicContentBlock  // reasoning envelope
+	// PreserveThinkingSignatures is enabled for upstreams whose thinking
+	// signatures must survive the Anthropic → Responses conversion.
 	PreserveThinkingSignatures bool
 	textAccumBuffer            *strings.Builder
 	currentArgsBuffer          *strings.Builder
@@ -393,6 +398,9 @@ func anthToResHandleContentBlockStart(evt *AnthropicStreamEvent, state *Anthropi
 
 	switch evt.ContentBlock.Type {
 	case "thinking", "redacted_thinking":
+		if evt.ContentBlock.Type == "redacted_thinking" && !state.PreserveThinkingSignatures {
+			return nil
+		}
 		// 开新 item 前必须先关掉在开的那个，与下面的 tool_use 分支一致。
 		// 一个 message item 在它的 text 块 content_block_stop 时是刻意保持打开的
 		// （同一 item 里可能还有后续 text 块），所以 thinking 块到来时它仍然开着：
@@ -537,7 +545,7 @@ func anthToResHandleContentBlockDelta(evt *AnthropicStreamEvent, state *Anthropi
 
 	case "signature_delta":
 		// Keep signatures in the opaque bridge envelope, never in visible text.
-		if state.PreserveThinkingSignatures {
+		if state.PreserveThinkingSignatures && state.CurrentItemType == "reasoning" {
 			state.CurrentThinking.Signature = appendStreamString(&state.currentSignatureBuffer, state.CurrentThinking.Signature, evt.Delta.Signature)
 		}
 		return nil
