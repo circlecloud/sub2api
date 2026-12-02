@@ -593,8 +593,19 @@ func (s *OpenAIGatewayService) RecordUsageWithResult(ctx context.Context, input 
 		usageLog.AccountStatsCost = &kiroCreditAccountCost
 	}
 
-	simpleModeKeyRateLimitOnly := simpleModeKeyRateLimitBillingEnabled(s.cfg, apiKey)
-	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple && !simpleModeKeyRateLimitOnly {
+	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
+		billingResult, billingErr := applySimpleModeRateLimitUsage(ctx, s.cfg, usageLog, &postUsageBillingParams{
+			Cost: cost, User: user, APIKey: apiKey, Account: billingAccount,
+			RequestPayloadHash: resolveUsageBillingPayloadFingerprint(ctx, input.RequestPayloadHash),
+		}, s.usageBillingRepo)
+		if errors.Is(billingErr, ErrUsageBillingRequestConflict) {
+			return nil, billingErr
+		}
+		// Accepted upstream usage marks account activity even when billing is deduplicated.
+		s.deferredService.ScheduleLastUsedUpdate(billingAccount.ID)
+		if billingErr == nil && billingResult != nil && !billingResult.Applied {
+			return &OpenAIRecordUsageResult{Billing: billingResult}, nil
+		}
 		writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.openai_gateway")
 		writeOpenAIZeroCostSSELog(result, usageLog, account, apiKey)
 		if billingErr != nil {
@@ -625,11 +636,18 @@ func (s *OpenAIGatewayService) RecordUsageWithResult(ctx context.Context, input 
 	}, s.billingDeps(), s.usageBillingRepo)
 
 	if billingErr != nil {
-		usageLog.ActualCost = 0
-		writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.openai_gateway")
-		return billingErr
+		logger.LegacyPrintf("service.openai_gateway", "usage settlement failed request_id=%s api_key_id=%d payable=%f: %v", requestID, apiKey.ID, cost.ActualCost, billingErr)
+		if !errors.Is(billingErr, ErrUsageBillingRequestConflict) {
+			usageLog.ActualCost = 0
+			writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.openai_gateway")
+		}
+		return nil, billingErr
 	}
-	writeUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.openai_gateway")
+	if !applied {
+		return &OpenAIRecordUsageResult{Billing: billingApplyResult}, nil
+	}
+	writeSettledUsageLogBestEffort(ctx, s.usageLogRepo, usageLog, "service.openai_gateway")
+	writeOpenAIZeroCostSSELog(result, usageLog, account, apiKey)
 
 	return &OpenAIRecordUsageResult{UsageLog: usageLog, Billing: billingApplyResult}, nil
 }

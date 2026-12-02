@@ -708,14 +708,15 @@ func TestGeminiCachedContentsPatch_UnsettledChargeHoldsKeyQuotaAndBalance(t *tes
 	}
 }
 
-// 订阅模式的确定金额费用按订阅维度预留：第一笔未入账时第二笔超出日剩余额度被拒绝，释放后放行。
+// 订阅模式允许完整费用跨过剩余额度：两笔占满预留且余额为零时第三笔被拒绝，释放后放行。
 func TestReserveGeminiCachedContentCharge_UnsettledChargeHoldsSubscriptionHeadroom(t *testing.T) {
-	env := newCachedBillingEnv(t, 1000, 900)
+	env := newCachedBillingEnv(t, 0, 900)
 	limit := 110.0
 	env.group.SubscriptionType = service.SubscriptionTypeSubscription
 	env.group.DailyLimitUSD = &limit
-	enableCachedBillingReservations(t, env, &cachedBillingReservationCache{balance: 1000,
-		sub: &service.SubscriptionCacheData{Status: service.SubscriptionStatusActive, ExpiresAt: time.Now().Add(time.Hour)}})
+	cache := &cachedBillingReservationCache{balance: 0,
+		sub: &service.SubscriptionCacheData{Status: service.SubscriptionStatusActive, ExpiresAt: time.Now().Add(time.Hour)}}
+	enableCachedBillingReservations(t, env, cache)
 	sub := &service.UserSubscription{ID: 1, UserID: env.apiKey.UserID, GroupID: env.group.ID, Status: service.SubscriptionStatusActive,
 		ExpiresAt: time.Now().Add(time.Hour)}
 	reserve := func() (func(), error) {
@@ -729,12 +730,21 @@ func TestReserveGeminiCachedContentCharge_UnsettledChargeHoldsSubscriptionHeadro
 
 	firstDone, err := reserve()
 	require.NoError(t, err)
-	_, err = reserve()
-	require.ErrorIs(t, err, service.ErrDailyLimitExceeded)
-	firstDone()
+	defer firstDone()
 	secondDone, err := reserve()
-	require.NoError(t, err)
+	require.NoError(t, err, "完整的一笔费用可以跨过剩余订阅额度")
+	defer secondDone()
+	rejectedDone, err := reserve()
+	require.ErrorIs(t, err, service.ErrInsufficientBalance)
+	rejectedDone()
+	firstDone()
 	secondDone()
+	freshDone, err := reserve()
+	require.NoError(t, err)
+	freshDone()
+	for scope, reservations := range cache.reserved {
+		require.Empty(t, reservations, "拒绝和释放都不应留下预留：%s", scope)
+	}
 }
 
 func TestGeminiCachedContentsPatch_UnaffordableExtensionRejectedBeforeUpstream(t *testing.T) {

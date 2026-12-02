@@ -1,7 +1,13 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
+import { createPinia } from 'pinia'
 import BulkEditGroupModal from '../BulkEditGroupModal.vue'
 import { adminAPI } from '@/api/admin'
+
+const { showError, showSuccess } = vi.hoisted(() => ({
+  showError: vi.fn(),
+  showSuccess: vi.fn(),
+}))
 
 vi.mock('@/stores/app', () => ({
   useAppStore: () => ({ showError, showSuccess })

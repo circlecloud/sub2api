@@ -532,6 +532,7 @@ func (s *OpenAIGatewayService) mapOpenAIImageByRouteUpstreamError(
 			outcome = s.handleOpenAIImageAccountUpstreamError(ctx, account, fireflyErr.StatusCode, fireflyErr.Header, fireflyErr.Body, channelMappedModel)
 		}
 		return (&UpstreamFailoverError{
+			Origin:                   gatewayFailureOriginFromError(err, GatewayFailureOriginUpstream),
 			StatusCode:               fireflyErr.StatusCode,
 			ResponseBody:             append([]byte(nil), body...),
 			ResponseHeaders:          cloneHTTPHeader(fireflyErr.Header),
@@ -598,6 +599,7 @@ func (s *OpenAIGatewayService) mapFireFlyImageSubmitTerminalError(
 				outcome = s.handleOpenAIImageAccountUpstreamError(ctx, account, fireflyErr.StatusCode, fireflyErr.Header, fireflyErr.Body, channelMappedModel)
 			}
 			return (&UpstreamFailoverError{
+				Origin:                   gatewayFailureOriginFromError(originalErr, GatewayFailureOriginUpstream),
 				StatusCode:               fireflyErr.StatusCode,
 				ResponseBody:             append([]byte(nil), body...),
 				ResponseHeaders:          cloneHTTPHeader(header),
@@ -619,6 +621,7 @@ func (s *OpenAIGatewayService) mapFireFlyImageSubmitTerminalError(
 			Detail:             message,
 		})
 		return &UpstreamFailoverError{
+			Origin:                   gatewayFailureOriginFromError(originalErr, GatewayFailureOriginUpstream),
 			StatusCode:               http.StatusBadGateway,
 			ResponseBody:             []byte(`{"error":{"type":"server_error","message":"Upstream request failed"}}`),
 			SafeToFailoverAfterWrite: true,
@@ -691,6 +694,7 @@ func openAIImageFireFlyReferenceUploadTimeoutRouteError(ctx context.Context, c *
 		Detail:             err.Error(),
 	})
 	return &UpstreamFailoverError{
+		Origin:                    gatewayFailureOriginFromError(err, GatewayFailureOriginUpstream),
 		StatusCode:                upstreamErr.StatusCode,
 		ResponseBody:              body,
 		RetryableOnSameAccount:    account != nil && ShouldRetryFailoverOnSameAccount(account, upstreamErr.StatusCode),
@@ -759,6 +763,7 @@ func (s *OpenAIGatewayService) openAIImageFireFlyTransientFailoverError(
 		s.handleOpenAIAccountUpstreamError(ctx, account, http.StatusBadGateway, nil, body, channelMappedModel)
 	}
 	return &UpstreamFailoverError{
+		Origin:                 gatewayFailureOriginFromError(err, GatewayFailureOriginUpstream),
 		StatusCode:             http.StatusBadGateway,
 		ResponseBody:           body,
 		RetryableOnSameAccount: account != nil && ShouldRetryFailoverOnSameAccount(account, http.StatusBadGateway),

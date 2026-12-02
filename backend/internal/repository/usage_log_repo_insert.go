@@ -184,6 +184,29 @@ func (r *usageLogRepository) Create(ctx context.Context, log *service.UsageLog) 
 	return r.createBatched(ctx, log)
 }
 
+// CreateBillingResult is reserved for the first successful funds application.
+// Ordinary and failed writes retain DO NOTHING semantics so they cannot replace
+// an authoritative result, even if a queued failed write arrives afterwards.
+func (r *usageLogRepository) CreateBillingResult(ctx context.Context, log *service.UsageLog) error {
+	if log == nil {
+		return nil
+	}
+	sqlq := r.sql
+	if tx := dbent.TxFromContext(ctx); tx != nil {
+		sqlq = tx.Client()
+	}
+	inserted, err := r.createSingle(ctx, sqlq, log)
+	if err != nil || inserted || strings.TrimSpace(log.RequestID) == "" {
+		return err
+	}
+	_, err = sqlq.ExecContext(ctx, `UPDATE usage_logs
+		SET billing_type = $1, subscription_id = $2, actual_cost = $3
+		WHERE request_id = $4 AND api_key_id = $5 AND user_id = $6 AND actual_cost = 0`,
+		int16(log.BillingType), nullInt64(log.SubscriptionID), log.ActualCost,
+		strings.TrimSpace(log.RequestID), log.APIKeyID, log.UserID)
+	return err
+}
+
 func (r *usageLogRepository) CreateBestEffort(ctx context.Context, log *service.UsageLog) error {
 	if log == nil {
 		return nil

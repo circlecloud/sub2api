@@ -110,6 +110,14 @@
             </div>
           </div>
 
+          <div class="space-y-2 px-4 pt-4" data-testid="subscription-usable-groups">
+            <p class="text-xs text-gray-500 dark:text-dark-400">{{ t('payment.planCard.usableGroups') }}</p>
+            <div class="flex flex-wrap gap-1">
+              <GroupBadge v-for="group in subscriptionUsableGroups(subscription)" :key="group.id" :name="group.status === 'unavailable' ? `${group.name} · ${t('payment.planCard.groupUnavailable')}` : group.name" :platform="group.platform" :show-rate="false" :truncate="false" />
+            </div>
+            <p v-if="(subscription.usable_group_ids ?? subscription.group?.extra?.subscription?.usable_group_ids)?.length" class="text-xs text-gray-400 dark:text-dark-500">{{ t('payment.planCard.sharedQuota') }}</p>
+          </div>
+
           <!-- Usage Progress -->
           <div class="space-y-4 p-4">
             <!-- Expiration Info -->
@@ -434,7 +442,10 @@ import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import { useAppStore } from '@/stores/app'
 import subscriptionsAPI from '@/api/subscriptions'
-import type { UserSubscription } from '@/types'
+import { getResetOptions, resetQuota } from '@/api/subscriptions'
+import type { ResetOption, ResetOptionsResponse } from '@/api/subscriptions'
+import type { UserSubscription, SubscriptionUsableGroup } from '@/types'
+import GroupBadge from '@/components/common/GroupBadge.vue'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import Icon from '@/components/icons/Icon.vue'
 import HelpTooltip from '@/components/common/HelpTooltip.vue'
@@ -465,6 +476,20 @@ function platformAccentDotClass(p: string): string {
 const { t } = useI18n()
 const router = useRouter()
 const appStore = useAppStore()
+
+function subscriptionUsableGroups(subscription: UserSubscription): SubscriptionUsableGroup[] {
+  const ids = subscription.usable_group_ids ?? subscription.group?.extra?.subscription?.usable_group_ids ?? []
+  if (ids.length === 0) return [{
+    id: subscription.group_id,
+    name: subscription.group?.name || t('payment.groupFallback', { id: subscription.group_id }),
+    platform: subscription.group?.platform || '',
+    status: subscription.group?.status || 'active',
+  }]
+  return ids.map(id => {
+    const group = subscription.usable_groups?.find(group => group.id === id)
+    return group ? { ...group, name: group.name || t('payment.groupFallback', { id }) } : { id, name: t('payment.groupFallback', { id }), platform: '', status: 'unavailable' }
+  })
+}
 
 const subscriptions = ref<UserSubscription[]>([])
 const loading = ref(true)

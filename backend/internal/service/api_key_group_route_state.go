@@ -466,6 +466,51 @@ func (s *APIKeyGroupRouteState) SummaryForModel(model string) string {
 	return prefix + ": " + strings.Join(parts, ", ")
 }
 
+func singleLineGroupRouteText(value string, maxRunes int) string {
+	runes := []rune(strings.TrimSpace(value))
+	if maxRunes > 0 && len(runes) > maxRunes {
+		runes = append(runes[:maxRunes], '…')
+	}
+	value = string(runes)
+	if strings.ContainsFunc(value, func(r rune) bool { return unicode.IsControl(r) || r == '\u2028' || r == '\u2029' }) {
+		quoted := strconv.Quote(value)
+		return quoted[1 : len(quoted)-1]
+	}
+	return value
+}
+
+// ErrorClassification identifies funding-only exhaustion without changing the
+// original route failure codes or HTTP status. Other routing failures retain
+// their existing API-error classification, even alongside a funding failure.
+func (s *APIKeyGroupRouteState) ErrorClassification() (errorType, code string) {
+	if !s.Complete() {
+		return "api_error", "api_error"
+	}
+	balanceFailed, subscriptionFailed := false, false
+	for _, failure := range s.Failures() {
+		switch failure.Code {
+		case GroupFailureCodeDisabled:
+		case GroupFailureCodeInsufficientBalance:
+			if subscriptionFundingQuotaExhausted(failure.Cause) {
+				subscriptionFailed = true
+			} else {
+				balanceFailed = true
+			}
+		case GroupFailureCodeUsageLimitExceeded:
+			subscriptionFailed = true
+		default:
+			return "api_error", "api_error"
+		}
+	}
+	if subscriptionFailed {
+		return "subscription_error", GroupFailureCodeUsageLimitExceeded
+	}
+	if balanceFailed {
+		return "billing_error", GroupFailureCodeInsufficientBalance
+	}
+	return "api_error", "api_error"
+}
+
 func (s *APIKeyGroupRouteState) HTTPStatus() int {
 	failures := s.Failures()
 	if len(failures) == 0 && s.Complete() {
@@ -552,6 +597,12 @@ func ClassifyAPIKeyGroupFailure(err error) (string, string) {
 	default:
 		return GroupFailureCodeServiceUnavailable, "服务不可用"
 	}
+}
+
+func subscriptionFundingQuotaExhausted(err error) bool {
+	var appErr *infraerrors.ApplicationError
+	return errors.Is(err, ErrInsufficientBalance) && errors.As(err, &appErr) &&
+		appErr.Metadata[subscriptionQuotaExhaustedMetadataKey] == "true"
 }
 
 func stableAPIKeyGroupFailure(code, message string, cause error) (string, string) {

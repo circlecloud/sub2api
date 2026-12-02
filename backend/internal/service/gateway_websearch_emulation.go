@@ -189,6 +189,7 @@ func writeEmulatedWebSearch(
 		// Proxy unavailable → trigger account switch via UpstreamFailoverError
 		if errors.Is(err, websearch.ErrProxyUnavailable) {
 			return nil, &UpstreamFailoverError{
+				Origin:       GatewayFailureOriginLocal,
 				StatusCode:   http.StatusBadGateway,
 				ResponseBody: []byte(err.Error()),
 			}

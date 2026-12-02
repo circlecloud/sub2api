@@ -14,10 +14,40 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestApplyUsageBillingRequiresAtomicRepositoryAndIdentity(t *testing.T) {
+	for _, candidates := range [][]*UserSubscription{nil, make([]*UserSubscription, 0)} {
+		params := &postUsageBillingParams{User: &User{ID: 1}, APIKey: &APIKey{ID: 2, BillingSubscriptionCandidates: candidates}, Account: &Account{ID: 3}, Cost: &CostBreakdown{TotalCost: 1, ActualCost: 1}}
+		result, applied, err := applyUsageBilling(context.Background(), "request", &UsageLog{}, params, &billingDeps{}, nil)
+		require.ErrorIs(t, err, ErrBillingServiceUnavailable)
+		require.Nil(t, result)
+		require.False(t, applied)
+	}
+	repo := &openAIRecordUsageBillingRepoStub{}
+	params := &postUsageBillingParams{User: &User{ID: 1}, APIKey: &APIKey{ID: 2}, Account: &Account{ID: 3}, Cost: &CostBreakdown{TotalCost: 1, ActualCost: 1}}
+	for _, test := range []struct {
+		requestID string
+		params    *postUsageBillingParams
+		log       *UsageLog
+		deps      *billingDeps
+	}{
+		{"", params, &UsageLog{}, &billingDeps{}},
+		{"request", &postUsageBillingParams{}, &UsageLog{}, &billingDeps{}},
+		{"request", nil, &UsageLog{}, &billingDeps{}},
+		{"request", params, nil, &billingDeps{}},
+		{"request", params, &UsageLog{}, nil},
+	} {
+		result, applied, err := applyUsageBilling(context.Background(), test.requestID, test.log, test.params, test.deps, repo)
+		require.ErrorIs(t, err, ErrBillingServiceUnavailable)
+		require.Nil(t, result)
+		require.False(t, applied)
+	}
+	require.Zero(t, repo.calls, "missing billing prerequisites must not apply any effects")
+}
+
 func newGatewayRecordUsageServiceForTest(usageRepo UsageLogRepository, userRepo UserRepository, subRepo UserSubscriptionRepository) *GatewayService {
 	cfg := &config.Config{}
 	cfg.Default.RateMultiplier = 1.1
-	return NewGatewayService(
+	svc := NewGatewayService(
 		nil,
 		nil,
 		usageRepo,
@@ -47,6 +77,8 @@ func newGatewayRecordUsageServiceForTest(usageRepo UsageLogRepository, userRepo 
 		nil,
 		nil, // userPlatformQuotaRepo
 	)
+	svc.usageBillingRepo = &openAIRecordUsageBillingRepoStub{balanceRepo: userRepo, subscriptionRepo: subRepo, accountRepo: func() AccountRepository { return svc.accountRepo }}
+	return svc
 }
 
 func newGatewayRecordUsageServiceWithBillingRepoForTest(usageRepo UsageLogRepository, billingRepo UsageBillingRepository, userRepo UserRepository, subRepo UserSubscriptionRepository) *GatewayService {
@@ -113,7 +145,10 @@ func TestGatewayServiceRecordUsage_BillingUsesDetachedContext(t *testing.T) {
 	require.Equal(t, 1, usageRepo.calls)
 	require.Equal(t, 1, userRepo.deductCalls)
 	require.NoError(t, userRepo.lastCtxErr)
-	require.Equal(t, 1, quotaSvc.quotaCalls)
+	require.Zero(t, quotaSvc.quotaCalls)
+	atomicBilling := svc.usageBillingRepo.(*openAIRecordUsageBillingRepoStub)
+	require.Equal(t, usageRepo.lastLog.ActualCost, atomicBilling.lastCmd.APIKeyQuotaCost)
+	require.NoError(t, atomicBilling.lastCtxErr)
 	require.NoError(t, quotaSvc.lastQuotaCtxErr)
 }
 
@@ -267,8 +302,9 @@ func TestGatewayServiceRecordUsage_GeminiFlashThinkingTierUsesCatalogPrice(t *te
 			require.NotNil(t, usageRepo.lastLog)
 			require.Equal(t, model, usageRepo.lastLog.Model)
 			require.InDelta(t, 0.02007585, usageRepo.lastLog.TotalCost, 1e-12)
-			require.InDelta(t, 0.0030113775, usageRepo.lastLog.ActualCost, 1e-12)
-			require.InDelta(t, 0.0030113775, userRepo.lastAmount, 1e-12)
+			expectedActualCost := QuantizeUsageBillingAmount(0.0030113775)
+			require.InDelta(t, expectedActualCost, usageRepo.lastLog.ActualCost, 1e-12)
+			require.InDelta(t, expectedActualCost, userRepo.lastAmount, 1e-12)
 		})
 	}
 }
@@ -597,7 +633,10 @@ func TestGatewayServiceRecordUsage_UsageLogWriteErrorDoesNotSkipBilling(t *testi
 	require.NoError(t, err)
 	require.Equal(t, 1, usageRepo.calls)
 	require.Equal(t, 1, userRepo.deductCalls)
-	require.Equal(t, 1, quotaSvc.quotaCalls)
+	require.Zero(t, quotaSvc.quotaCalls)
+	atomicBilling := svc.usageBillingRepo.(*openAIRecordUsageBillingRepoStub)
+	require.Equal(t, usageRepo.lastLog.ActualCost, atomicBilling.lastCmd.APIKeyQuotaCost)
+	require.NoError(t, atomicBilling.lastCtxErr)
 }
 
 func TestGatewayServiceRecordUsage_UsesFallbackRequestIDForUsageLog(t *testing.T) {
@@ -712,6 +751,21 @@ func TestGatewayServiceRecordUsage_DroppedUsageLogFallsBackToSyncCreate(t *testi
 	require.Equal(t, 1, usageRepo.createCalls)
 	// 兜底调用使用的 ctx 必须仍然存活，不能带着已死的 ctx 走过场。
 	require.NoError(t, usageRepo.lastCtxErr)
+}
+
+func TestGatewayServiceRecordUsage_FingerprintConflictDoesNotWriteUsageLog(t *testing.T) {
+	usageRepo := &openAIRecordUsageLogRepoStub{}
+	billingRepo := &openAIRecordUsageBillingRepoStub{err: ErrUsageBillingRequestConflict}
+	userRepo := &openAIRecordUsageUserRepoStub{}
+	svc := newGatewayRecordUsageServiceWithBillingRepoForTest(usageRepo, billingRepo, userRepo, &openAIRecordUsageSubRepoStub{})
+	err := svc.RecordUsage(context.Background(), &RecordUsageInput{
+		Result: &ForwardResult{RequestID: "gateway-conflict", Usage: ClaudeUsage{InputTokens: 10, OutputTokens: 6}, Model: "claude-sonnet-4", Duration: time.Second},
+		APIKey: &APIKey{ID: 505}, User: &User{ID: 605}, Account: &Account{ID: 705},
+	})
+	require.ErrorIs(t, err, ErrUsageBillingRequestConflict)
+	require.Equal(t, 1, billingRepo.calls)
+	require.Zero(t, usageRepo.calls)
+	require.Zero(t, userRepo.deductCalls)
 }
 
 func TestGatewayServiceRecordUsage_BillingErrorWritesUnsettledUsageLog(t *testing.T) {

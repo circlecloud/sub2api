@@ -44,7 +44,7 @@
             :show-source-toggle="true"
             compact-zero-group-cost
             :group-stats="groupStats"
-            :loading="chartsLoading"
+            :loading="groupStatsLoading"
             :show-metric-toggle="true"
             :start-date="rangeQuery.start_date"
             :end-date="rangeQuery.end_date"
@@ -225,6 +225,7 @@ import OpsErrorLogTable from '@/views/admin/ops/components/OpsErrorLogTable.vue'
 import OpsErrorDetailModal from '@/views/admin/ops/components/OpsErrorDetailModal.vue'
 import { listErrorLogs } from '@/api/admin/ops'
 import type { OpsErrorLog } from '@/api/admin/ops'
+import type { UserBreakdownParams } from '@/api/admin/dashboard'
 import ModelDistributionChart from '@/components/charts/ModelDistributionChart.vue'; import GroupDistributionChart from '@/components/charts/GroupDistributionChart.vue'; import TokenUsageTrend from '@/components/charts/TokenUsageTrend.vue'
 import EndpointDistributionChart from '@/components/charts/EndpointDistributionChart.vue'
 import Icon from '@/components/icons/Icon.vue'
@@ -275,6 +276,7 @@ const breakdownFilters = computed(() => {
   if (filters.value.request_type != null) f.request_type = filters.value.request_type
   if (filters.value.native_compaction_v2 != null) f.native_compaction_v2 = filters.value.native_compaction_v2
   if (filters.value.billing_type != null) f.billing_type = filters.value.billing_type
+  if (filters.value.subscription_group_id) f.subscription_group_id = filters.value.subscription_group_id
   return f
 })
 
@@ -505,6 +507,7 @@ const loadModelStats = async (source: ModelDistributionSource, force = false) =>
       stream: legacyStream === null ? undefined : legacyStream,
       native_compaction_v2: filters.value.native_compaction_v2,
       billing_type: filters.value.billing_type,
+      subscription_group_id: filters.value.subscription_group_id,
 	  upstream_model_mismatch: filters.value.upstream_model_mismatch,
     }
 
@@ -540,10 +543,10 @@ const loadModelStats = async (source: ModelDistributionSource, force = false) =>
 const loadChartData = async () => {
   if (rangeInvalid.value) return
   const seq = ++chartReqSeq
+  const groupSeq = ++groupStatsReqSeq
   chartsLoading.value = true
+  groupStatsLoading.value = true
   try {
-    const requestType = filters.value.request_type
-    const legacyStream = requestType ? requestTypeToLegacyStream(requestType) : filters.value.stream
     const snapshot = await adminAPI.dashboard.getSnapshotV2({
       start_date: filters.value.start_date || startDate.value,
       end_date: filters.value.end_date || endDate.value,
@@ -560,14 +563,19 @@ const loadChartData = async () => {
 	  upstream_model_mismatch: filters.value.upstream_model_mismatch,
       include_stats: false,
       include_trend: true,
-      include_model_stats: false,
       include_group_stats: true,
-      include_users_trend: false
     })
     if (seq !== chartReqSeq) return
     trendData.value = snapshot.trend || []
-    groupStats.value = snapshot.groups || []
-  } catch (error) { console.error('Failed to load chart data:', error) } finally { if (seq === chartReqSeq) chartsLoading.value = false }
+    if (groupSeq === groupStatsReqSeq) groupStats.value = snapshot.groups || []
+  } catch (error) {
+    if (seq !== chartReqSeq) return
+    console.error('Failed to load chart data:', error)
+    if (groupSeq === groupStatsReqSeq) groupStats.value = []
+  } finally {
+    if (seq === chartReqSeq) chartsLoading.value = false
+    if (groupSeq === groupStatsReqSeq) groupStatsLoading.value = false
+  }
 }
 const applyFilters = () => {
   errorReqSeq += 1

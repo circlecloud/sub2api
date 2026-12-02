@@ -208,6 +208,33 @@ func multipartModelCandidates(contentType string, body []byte) (models, sessions
 	}
 }
 
+// ValidMultipartBody reports whether the entire multipart body can be parsed.
+// Display-only model extraction must not trust a partial form before a parse error.
+func ValidMultipartBody(contentType string, body []byte) bool {
+	mediaType, params, err := mime.ParseMediaType(strings.TrimSpace(contentType))
+	if err != nil || !strings.EqualFold(mediaType, "multipart/form-data") || params["boundary"] == "" {
+		return false
+	}
+	reader := multipart.NewReader(bytes.NewReader(body), params["boundary"])
+	for {
+		part, err := reader.NextPart()
+		if errors.Is(err, io.EOF) {
+			return true
+		}
+		if err != nil {
+			return false
+		}
+		if part.FormName() == "session" && part.FileName() == "" {
+			data, err := io.ReadAll(part)
+			if err != nil || !gjson.ValidBytes(data) {
+				return false
+			}
+		} else if _, err := io.Copy(io.Discard, part); err != nil {
+			return false
+		}
+	}
+}
+
 // isMultipartContentType 判断请求是否声明为 multipart/form-data。
 func isMultipartContentType(contentType string) bool {
 	mediaType, _, err := mime.ParseMediaType(strings.TrimSpace(contentType))

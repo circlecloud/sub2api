@@ -510,6 +510,13 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		// A newly created group has no concurrent database value to protect, so
 		// preserve the complete forward-compatible document supplied by clients.
 		extra = input.Extra.Clone()
+		if extra.Subscription != nil && extra.Subscription.UsableGroupIDs != nil {
+			ids, err := validateSubscriptionUsableGroups(ctx, s.groupRepo, &Group{Platform: platform, SubscriptionType: subscriptionType}, extra.Subscription.UsableGroupIDs)
+			if err != nil {
+				return nil, err
+			}
+			extra.Subscription.UsableGroupIDs = ids
+		}
 	}
 	if extra.Subscription == nil || extra.Subscription.Concurrency == nil {
 		if input.SubscriptionConcurrency < 0 {
@@ -1115,6 +1122,15 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 		if err := input.Extra.ValidateManagedPatch(); err != nil {
 			return nil, err
 		}
+		patch := input.Extra.Clone()
+		if patch.Subscription != nil && patch.Subscription.UsableGroupIDs != nil {
+			ids, err := validateSubscriptionUsableGroups(ctx, s.groupRepo, group, patch.Subscription.UsableGroupIDs)
+			if err != nil {
+				return nil, err
+			}
+			patch.Subscription.UsableGroupIDs = ids
+		}
+		group.Extra = group.Extra.MergeManaged(patch)
 	}
 	// The nested extra value wins when both compatibility forms are supplied.
 	extraConcurrencyProvided := input.Extra != nil && input.Extra.Subscription != nil && input.Extra.Subscription.Concurrency != nil
@@ -1125,6 +1141,14 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 		group.SetSubscriptionConcurrency(*input.SubscriptionConcurrency)
 	}
 	group.NormalizeExtra()
+	scopeProvided := input.Extra != nil && input.Extra.Subscription != nil && input.Extra.Subscription.UsableGroupIDs != nil
+	if !scopeProvided && group.IsSubscriptionType() && group.Platform != previousPlatform {
+		// A platform change must validate the retained scope even when it is omitted.
+		// Other edits keep historical unavailable targets without revalidating them.
+		if _, err := validateSubscriptionUsableGroups(ctx, s.groupRepo, group, group.Extra.Subscription.UsableGroupIDs); err != nil {
+			return nil, err
+		}
+	}
 	if err := group.Extra.Validate(); err != nil {
 		return nil, err
 	}
@@ -1144,10 +1168,21 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 		}
 	}
 
-	if err := s.groupRepo.Update(ctx, group); err != nil {
+	// Only an explicit scope patch may overwrite the shared list. In particular,
+	// an unrelated edit must not write a stale list read before a plan save.
+	usableIDs := group.Extra.Subscription.UsableGroupIDs
+	if !scopeProvided {
+		group.Extra.Subscription.UsableGroupIDs = nil
+	}
+	err = s.groupRepo.Update(ctx, group)
+	group.Extra.Subscription.UsableGroupIDs = usableIDs
+	if err != nil {
 		return nil, err
 	}
 
+	if invalidator, ok := s.subscriptionConcurrencyRecalculator.(subscriptionGroupInvalidator); ok {
+		invalidator.InvalidateGroupSubscriptions(ctx, id)
+	}
 	if s.authCacheInvalidator != nil {
 		s.authCacheInvalidator.InvalidateAuthCacheByGroupID(ctx, id)
 	}
@@ -1326,6 +1361,13 @@ func (s *adminServiceImpl) deleteGroup(ctx context.Context, id int64, requireEmp
 	}
 	// 注意：user_group_rate_multipliers 表通过外键 ON DELETE CASCADE 自动清理
 	uniqueAffectedUserIDs := dedupeInt64PreserveOrder(affectedUserIDs)
+	if invalidator, ok := s.subscriptionConcurrencyRecalculator.(interface{ invalidateSubscriptionCaches(int64, int64) error }); ok {
+		for _, userID := range uniqueAffectedUserIDs {
+			if err := invalidator.invalidateSubscriptionCaches(userID, id); err != nil {
+				logger.LegacyPrintf("service.admin", "invalidate subscription qualification after group delete failed: group_id=%d user_id=%d err=%v", id, userID, err)
+			}
+		}
+	}
 	if s.subscriptionConcurrencyRecalculator != nil {
 		for _, userID := range uniqueAffectedUserIDs {
 			if err := s.subscriptionConcurrencyRecalculator.RecalculateUserConcurrency(ctx, userID); err != nil {

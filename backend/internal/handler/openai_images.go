@@ -239,6 +239,7 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 		recordCurrentBillingGroupAccountFailure(c, groupErr, streamStarted, preuploadBinding != nil)
 		if !tryAdvanceAPIKeyToNextBillingGroupValidated(c, &apiKey, &subscription, groupErr, streamStarted, preuploadBinding != nil, func(nextKey *service.APIKey, nextSub *service.UserSubscription) error {
 			if !service.GroupAllowsImageGeneration(nextKey.Group) {
+				return service.ErrGroupImageNotSupported
 			}
 			if err := h.applyOpenAIImageTaskReasoningEffortPolicyForRequest(c, nextKey, task); err != nil {
 				return err
@@ -292,6 +293,8 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 					h.handleStreamingAwareError(c, http.StatusBadRequest, "invalid_request_error", service.OpenAIImageSizeTierUnsupportedMessage(parsed.Size, tier), streamStarted)
 					return
 				}
+			}
+			if len(failedAccountIDs) == 0 || !isBillingGroupAccountExhaustion(err) {
 				cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, clientRequestModel, routingModel, service.PlatformOpenAI)
 				if !cls.ModelNotFound {
 					markOpsRoutingCapacityLimitedIfNoAvailable(c, err)

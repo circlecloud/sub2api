@@ -140,6 +140,7 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 					Message:            safeErr,
 				})
 				return nil, &UpstreamFailoverError{
+					Origin:                    gatewayFailureOriginFromError(err, GatewayFailureOriginUpstream),
 					StatusCode:                http.StatusBadGateway,
 					ResponseBody:              gatewayTransportFailoverBody,
 					RetryableOnSameAccount:    true,
@@ -237,6 +238,7 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 				}(),
 			})
 			return nil, &UpstreamFailoverError{
+				Origin:                 GatewayFailureOriginUpstream,
 				StatusCode:             resp.StatusCode,
 				ResponseBody:           respBody,
 				RetryableOnSameAccount: ShouldRetryFailoverOnSameAccount(account, resp.StatusCode),
@@ -273,6 +275,7 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 			}(),
 		})
 		return nil, &UpstreamFailoverError{
+			Origin:                 GatewayFailureOriginUpstream,
 			StatusCode:             resp.StatusCode,
 			ResponseBody:           respBody,
 			RetryableOnSameAccount: ShouldRetryFailoverOnSameAccount(account, resp.StatusCode),
@@ -850,6 +853,7 @@ func invalidNonStreamingJSONFailoverError(
 	}
 
 	return &UpstreamFailoverError{
+		Origin:                 GatewayFailureOriginUpstream,
 		StatusCode:             statusCode,
 		ResponseBody:           body,
 		ResponseHeaders:        resp.Header,

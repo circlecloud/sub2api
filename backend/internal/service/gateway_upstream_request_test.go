@@ -51,6 +51,8 @@ func TestGatewayBuildUpstreamRequestRejectsForeignOAuthWithoutPenalty(t *testing
 	var failoverErr *UpstreamFailoverError
 	require.True(t, errors.As(err, &failoverErr))
 	require.True(t, failoverErr.ShouldRetryNextAccount())
+	require.Equal(t, GatewayFailureOriginLocal, failoverErr.Origin)
+	require.False(t, failoverErr.ShouldRetryNextBillingGroup())
 	require.False(t, failoverErr.RetryableOnSameAccount, "same-account retry would end in temp-unschedulable")
 	require.False(t, failoverErr.IsCredentialFailure())
 	require.Equal(t, anthropicMessagesForeignOAuthReason, failoverErr.Reason)

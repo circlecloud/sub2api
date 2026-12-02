@@ -684,10 +684,25 @@ func (s *APIKeyService) incrementAPIKeyErrorCount(ctx context.Context, userID in
 	_ = s.cache.IncrementCreateAttemptCount(ctx, userID)
 }
 
+func isGroupBindableBySubscriptionScope(group *Group) bool {
+	if !group.IsSubscriptionType() || group.Extra.Subscription == nil || len(group.Extra.Subscription.UsableGroupIDs) == 0 {
+		return true
+	}
+	for _, groupID := range group.Extra.Subscription.UsableGroupIDs {
+		if groupID == group.ID {
+			return true
+		}
+	}
+	return false
+}
+
 // canUserBindGroup 检查用户是否可以绑定指定分组
-// 对于订阅类型分组：检查用户是否有有效订阅
+// 对于订阅类型分组：检查用户是否有有效订阅且可用分组列表未排除自身
 // 对于标准类型分组：使用原有的 AllowedGroups 和 IsExclusive 逻辑
 func (s *APIKeyService) canUserBindGroup(ctx context.Context, user *User, group *Group) bool {
+	if !isGroupBindableBySubscriptionScope(group) {
+		return false
+	}
 	// 订阅类型分组：需要有效订阅
 	if group.IsSubscriptionType() {
 		_, err := s.userSubRepo.GetActiveByUserIDAndGroupID(ctx, user.ID, group.ID)
@@ -1468,7 +1483,7 @@ func (s *APIKeyService) GetBillingGroupInfo(ctx context.Context, groupID int64, 
 // GetAvailableGroups 获取用户有权限绑定的分组列表
 // 返回用户可以选择的分组：
 // - 标准类型分组：公开的（非专属）或用户被明确允许的
-// - 订阅类型分组：用户有有效订阅的
+// - 订阅类型分组：用户有有效订阅且可用分组列表未排除自身的
 func (s *APIKeyService) GetAvailableGroups(ctx context.Context, userID int64) ([]Group, error) {
 	// 获取用户信息
 	user, err := s.userRepo.GetByID(ctx, userID)
@@ -1507,6 +1522,9 @@ func (s *APIKeyService) GetAvailableGroups(ctx context.Context, userID int64) ([
 
 // canUserBindGroupInternal 内部方法，检查用户是否可以绑定分组（使用预加载的订阅数据）
 func (s *APIKeyService) canUserBindGroupInternal(user *User, group *Group, subscribedGroupIDs map[int64]bool) bool {
+	if !isGroupBindableBySubscriptionScope(group) {
+		return false
+	}
 	// 订阅类型分组：需要有效订阅
 	if group.IsSubscriptionType() {
 		return subscribedGroupIDs[group.ID]

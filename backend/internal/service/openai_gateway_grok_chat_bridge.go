@@ -641,6 +641,7 @@ func (s *OpenAIGatewayService) forwardGrokChatCompletionsViaResponses(
 		if s.shouldFailoverGrokUpstreamError(resp.StatusCode, respBody) {
 			retryable, retryDelay, retryDeadline, retryMax := grokSameAccountRetryMetadata(account, resp.StatusCode, respBody)
 			return nil, &UpstreamFailoverError{
+				Origin:                   GatewayFailureOriginUpstream,
 				StatusCode:               resp.StatusCode,
 				ResponseBody:             respBody,
 				ResponseHeaders:          resp.Header.Clone(),

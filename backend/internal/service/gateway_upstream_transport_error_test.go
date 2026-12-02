@@ -64,6 +64,9 @@ func TestHandleUpstreamTransportError_TransientFailsOverWithoutEviction(t *testi
 	if !failoverErr.ShouldRetryNextAccount() {
 		t.Fatal("transient transport error must allow retrying the next account")
 	}
+	if failoverErr.Origin != GatewayFailureOriginUpstream || !failoverErr.ShouldRetryNextBillingGroup() {
+		t.Fatal("upstream transport failure must retain billing-group failover eligibility")
+	}
 	if repo.calls != 0 {
 		t.Fatalf("SetTempUnschedulable called %d times for a transient error, want 0", repo.calls)
 	}

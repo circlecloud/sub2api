@@ -806,6 +806,7 @@ readLoop:
 					retryableOnSameAccount := ShouldRetryFailoverOnSameAccount(account, statusCode) &&
 						!upstreamErrorEffect.AccountStateChanged && !s.isOpenAIAccountRequestRuntimeBlocked(account, mappedModel)
 					return nil, upstreamErrorEffect.attachTo(&UpstreamFailoverError{
+						Origin:                 GatewayFailureOriginUpstream,
 						StatusCode:             statusCode,
 						ResponseBody:           append([]byte(nil), message...),
 						ResponseHeaders:        cloneHeader(lease.HandshakeHeaders()),

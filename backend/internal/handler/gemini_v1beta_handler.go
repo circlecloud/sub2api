@@ -767,6 +767,7 @@ func geminiModelResult(model any) *service.UpstreamHTTPResult {
 // POST /v1beta/models/{model}:generateContent
 // POST /v1beta/models/{model}:streamGenerateContent?alt=sse
 func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
+	h.bindIDEExtensionEventAllowance(c)
 	apiKey, ok := middleware.GetAPIKeyFromContext(c)
 	if !ok || apiKey == nil {
 		googleError(c, http.StatusUnauthorized, "Invalid API key")
@@ -1092,7 +1093,16 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 				googleError(c, http.StatusServiceUnavailable, geminiCachedContentUnavailableMessage)
 				return
 			}
-			if len(fs.FailedAccountIDs) == 0 {
+			if len(fs.FailedAccountIDs) == 0 || !isBillingGroupAccountExhaustion(err) {
+				if advanceGeminiBillingGroup(billingGroupSelectionFailoverCause(err, fs.LastFailoverErr)) {
+					if compositePlatformYieldPending(c) {
+						return
+					}
+					continue
+				}
+				if h.handleGeminiMultiGroupRouteUnavailable(c, streamStarted) {
+					return
+				}
 				diagPlatform := service.PlatformGemini
 				if p := effectiveAPIKeyPlatform(c, apiKey); p == service.PlatformAntigravity {
 					diagPlatform = service.PlatformAntigravity
@@ -1120,6 +1130,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 				failoverClientGone(c)
 				return
 			default: // FailoverExhausted
+				terminalErr := billingGroupSelectionFailoverCause(err, fs.LastFailoverErr)
 				if advanceGeminiBillingGroup(terminalErr) {
 					continue
 				}
@@ -1251,21 +1262,25 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 			requestCtx = service.WithAccountSwitchCount(requestCtx, fs.SwitchCount, h.metadataBridgeEnabled())
 		}
 		sessionGroupID := derefGroupID(apiKey.GroupID)
-		if account.Platform == service.PlatformAntigravity && account.Type != service.AccountTypeAPIKey {
-			result, err = h.antigravityGatewayService.ForwardGemini(
-				requestCtx,
-				c,
-				account,
-				modelName,
-				action,
-				stream,
-				body,
-				hasBoundSession,
-				service.WithForwardGeminiSession(sessionGroupID, sessionKey),
-			)
-		} else {
-			result, err = h.geminiCompatService.ForwardNative(requestCtx, c, account, modelName, action, stream, body)
-		}
+		func() {
+			restoreWriter := h.wrapGatewayStreamInitialEvents(c, stream)
+			defer restoreWriter()
+			if account.Platform == service.PlatformAntigravity && account.Type != service.AccountTypeAPIKey {
+				result, err = h.antigravityForwarder(account).ForwardGemini(
+					antigravityForwardContext(requestCtx, account, apiKey.GroupID),
+					c,
+					account,
+					modelName,
+					action,
+					stream,
+					body,
+					hasBoundSession,
+					service.WithForwardGeminiSession(sessionGroupID, sessionKey),
+				)
+			} else {
+				result, err = h.geminiCompatService.ForwardNative(requestCtx, c, account, modelName, action, stream, body)
+			}
+		}()
 		if accountReleaseFunc != nil {
 			accountReleaseFunc()
 		}
@@ -1383,6 +1398,10 @@ func parseGeminiModelAction(rest string) (model string, action string, err error
 }
 
 func (h *GatewayHandler) handleGeminiFailoverExhausted(c *gin.Context, failoverErr *service.UpstreamFailoverError) {
+	if billingGroupValidationFailure(c) != nil {
+		h.handleGeminiMultiGroupRouteUnavailable(c, false)
+		return
+	}
 	if failoverErr == nil {
 		googleError(c, http.StatusBadGateway, "Upstream request failed")
 		return

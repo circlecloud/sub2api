@@ -99,6 +99,33 @@ func TestGroupExtraWritesFailClearlyBeforeMigration(t *testing.T) {
 	}
 }
 
+func TestMergeGroupUsableIDsPreservesManagedAndUnknownKeys(t *testing.T) {
+	for _, tc := range []struct {
+		ids  []int64
+		want string
+	}{
+		{[]int64{9, 10, 9}, "[9,10]"}, {[]int64{}, "[]"},
+	} {
+		db, mock := newGroupExtraSQLMock(t)
+		mock.ExpectExec(`UPDATE groups SET extra = jsonb_set\([\s\S]*extra->'subscription'[\s\S]*jsonb_build_object\('usable_group_ids', \$2::jsonb\)[\s\S]*WHERE id = \$1 AND deleted_at IS NULL`).
+			WithArgs(int64(3), tc.want).WillReturnResult(sqlmock.NewResult(0, 1))
+		require.NoError(t, mergeGroupUsableIDs(context.Background(), db, 3, tc.ids))
+		require.NoError(t, mock.ExpectationsWereMet())
+	}
+	db, mock := newGroupExtraSQLMock(t)
+	require.NoError(t, mergeGroupUsableIDs(context.Background(), db, 3, nil))
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestMergeGroupManagedExtraWritesUsableGroupPatch(t *testing.T) {
+	db, mock := newGroupExtraSQLMock(t)
+	g := &service.Group{ID: 3, Extra: domain.GroupExtra{Subscription: &domain.GroupSubscriptionExtra{UsableGroupIDs: []int64{5}}}}
+	mock.ExpectExec(`UPDATE groups`).WithArgs(int64(3), "request", 0, false, nil, nil).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`UPDATE groups SET extra`).WithArgs(int64(3), "[5]").WillReturnResult(sqlmock.NewResult(0, 1))
+	require.NoError(t, mergeGroupManagedExtra(context.Background(), db, g))
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
 func TestMergeGroupManagedExtraImageTokenBillingArguments(t *testing.T) {
 	for _, enabled := range []bool{true, false} {
 		db, mock := newGroupExtraSQLMock(t)

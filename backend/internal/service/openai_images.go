@@ -2943,6 +2943,7 @@ const (
 )
 
 type openAIImageStatusError struct {
+	Origin          GatewayFailureOrigin
 	StatusCode      int
 	Message         string
 	ResponseBody    []byte
@@ -3118,6 +3119,7 @@ func newOpenAIImageStatusError(resp *req.Response, fallback string, errorBodyRea
 	}
 
 	return &openAIImageStatusError{
+		Origin:          GatewayFailureOriginUpstream,
 		StatusCode:      statusCode,
 		Message:         message,
 		ResponseBody:    body,

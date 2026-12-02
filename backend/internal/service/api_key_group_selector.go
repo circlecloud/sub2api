@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 )
 
@@ -15,6 +16,44 @@ var (
 	ErrNoAvailableBillingGroup = infraerrors.Forbidden("NO_AVAILABLE_BILLING_GROUP", "no available billing group")
 )
 
+type APIKeyGroupSelection struct {
+	Group                  *Group
+	Subscription           *UserSubscription
+	SubscriptionCandidates []*UserSubscription
+	subscriptionService    *SubscriptionService
+	qualificationSnapshot  []subscriptionFundingScope
+	SortOrder              int
+}
+
+// subscriptionFundingScope freezes identity and single-level applicability only;
+// mutable windows, usage and payer selection are never duplicated into it.
+type subscriptionFundingScope struct {
+	ID             int64
+	GroupID        int64
+	UsableGroupIDs []int64
+}
+
+// Refresh re-admits a failover group with its own current funding candidates.
+func (s *APIKeyGroupSelection) Refresh(ctx context.Context, user *User) (*APIKeyGroupSelection, error) {
+	if s == nil {
+		return nil, ErrGroupRequired
+	}
+	if s.subscriptionService == nil {
+		return s, nil
+	}
+	return selectCandidateGroup(ctx, user, s.Group, s.subscriptionService, s.SortOrder, false, s.qualificationSnapshot)
+}
+
+// SelectFallbackGroup reuses admission dependencies for an explicitly configured
+// fallback while independently checking its target permissions and funding scope.
+func (s *APIKeyGroupSelection) SelectFallbackGroup(ctx context.Context, user *User, group *Group) (*APIKeyGroupSelection, error) {
+	var subscriptions *SubscriptionService
+	if s != nil {
+		subscriptions = s.subscriptionService
+		return selectCandidateGroup(ctx, user, group, subscriptions, 0, false, s.qualificationSnapshot)
+	}
+	return selectCandidateGroup(ctx, user, group, subscriptions, 0, false)
+}
 
 // SelectAPIKeyGroup chooses the first billing-eligible group for an API key.
 //
@@ -185,7 +224,195 @@ func apiKeyGroupsInBillingOrder(apiKey *APIKey) ([]*Group, bool) {
 	return nil, false
 }
 
+func selectCandidateGroup(ctx context.Context, user *User, group *Group, subscriptionService *SubscriptionService, sortOrder int, preview bool, frozenScopes ...[]subscriptionFundingScope) (*APIKeyGroupSelection, error) {
+	if group == nil || !group.IsActive() {
+		return nil, ErrNoAvailableBillingGroup
+	}
+	if user == nil {
+		return nil, ErrInsufficientBalance
+	}
+	if !group.IsSubscriptionType() && !user.CanBindGroup(group.ID, group.IsExclusive) {
+		return nil, ErrGroupNotAllowed
+	}
+	selection := &APIKeyGroupSelection{Group: group, SortOrder: sortOrder, SubscriptionCandidates: make([]*UserSubscription, 0), subscriptionService: subscriptionService, qualificationSnapshot: make([]subscriptionFundingScope, 0)}
+	var fundingFailures []subscriptionFundingFailure
+	var allowed map[int64]subscriptionFundingScope
+	if len(frozenScopes) > 0 {
+		allowed = make(map[int64]subscriptionFundingScope, len(frozenScopes[0]))
+		for _, scope := range frozenScopes[0] {
+			allowed[scope.ID] = scope
+		}
+		selection.qualificationSnapshot = frozenScopes[0]
+	}
+	if subscriptionService != nil {
+		subs, err := subscriptionService.ListBillingSubscriptions(ctx, user.ID)
+		if err != nil {
+			return nil, err
+		}
+		now := subscriptionService.currentTime()
+		for i := range subs {
+			sub := &subs[i]
+			if sub.UserID != user.ID || sub.Status != SubscriptionStatusActive || now.Before(sub.StartsAt) || !sub.ExpiresAt.After(now) || sub.Group == nil || !sub.Group.IsActive() || !sub.Group.IsSubscriptionType() {
+				continue
+			}
+			if allowed != nil {
+				scope, ok := allowed[sub.ID]
+				if !ok || scope.GroupID != sub.GroupID {
+					continue
+				}
+				if sub.Group.Extra.Subscription == nil {
+					sub.Group.Extra.Subscription = &domain.GroupSubscriptionExtra{}
+				}
+				sub.Group.Extra.Subscription.UsableGroupIDs = append([]int64(nil), scope.UsableGroupIDs...)
+			} else {
+				var ids []int64
+				if sub.Group.Extra.Subscription != nil {
+					ids = append([]int64(nil), sub.Group.Extra.Subscription.UsableGroupIDs...)
+				}
+				selection.qualificationSnapshot = append(selection.qualificationSnapshot, subscriptionFundingScope{ID: sub.ID, GroupID: sub.GroupID, UsableGroupIDs: ids})
+			}
+			if !SubscriptionCoversGroup(sub, group) {
+				continue
+			}
+			needsMaintenance, _ := subscriptionService.validateAndCheckLimitsAt(sub, sub.Group, now)
+			if needsMaintenance && !preview {
+				originalGroup := sub.Group
+				if err := subscriptionService.EnsureWindowMaintenance(ctx, sub, now); err != nil {
+					return nil, err
+				}
+				sub.Group = originalGroup
+			}
+			sub.PrepareBillingWindows(now)
+			selection.SubscriptionCandidates = append(selection.SubscriptionCandidates, sub)
+		}
+		SortBillingSubscriptions(selection.SubscriptionCandidates)
+		for _, sub := range selection.SubscriptionCandidates {
+			var err error
+			if subscriptionService.billingCacheService != nil && !preview {
+				data, loadErr := subscriptionService.billingCacheService.GetSubscriptionStatus(ctx, user.ID, sub.GroupID)
+				if loadErr != nil {
+					if errors.Is(loadErr, ErrSubscriptionNotFound) {
+						sub.Status = SubscriptionStatusExpired
+						continue
+					}
+					return nil, ErrBillingServiceUnavailable.WithCause(loadErr)
+				}
+				sub.DailyUsageUSD, sub.WeeklyUsageUSD, sub.MonthlyUsageUSD = data.DailyUsage, data.WeeklyUsage, data.MonthlyUsage
+				sub.Status, sub.ExpiresAt = data.Status, data.ExpiresAt
+				if sub.Status != SubscriptionStatusActive {
+					err = ErrSubscriptionInvalid
+				} else {
+					_, err = subscriptionService.validateAndCheckLimitsAt(sub, sub.Group, now)
+				}
+			} else {
+				_, err = subscriptionService.validateAndCheckLimitsAt(sub, sub.Group, now)
+			}
+			if err == nil {
+				selection.Subscription = sub
+				break
+			}
+			if !IsSubscriptionLimitError(err) && !errors.Is(err, ErrSubscriptionExpired) && !errors.Is(err, ErrSubscriptionInvalid) {
+				return nil, err
+			}
+			fundingFailures = append(fundingFailures, subscriptionFundingFailure{group: sub.Group, cause: err})
+		}
+	}
+	validCandidates := make([]*UserSubscription, 0, len(selection.SubscriptionCandidates))
+	for _, sub := range selection.SubscriptionCandidates {
+		if sub.Status == SubscriptionStatusActive && sub.ExpiresAt.After(subscriptionService.currentTime()) {
+			validCandidates = append(validCandidates, sub)
+		}
+	}
+	selection.SubscriptionCandidates = validCandidates
+	// An original subscription group keeps its own subscription authorization.
+	if group.IsSubscriptionType() && len(selection.SubscriptionCandidates) == 0 {
+		// Preserve the original group's renewal/status diagnostics. A historical
+		// subscription never grants scope when its current configuration excludes it.
+		if subscriptionService != nil {
+			historical, err := subscriptionService.userSubRepo.GetByUserIDAndGroupID(ctx, user.ID, group.ID)
+			if err != nil && !errors.Is(err, ErrSubscriptionNotFound) {
+				return nil, err
+			}
+			if historical != nil && historical.UserID == user.ID && historical.GroupID == group.ID {
+				if _, err := subscriptionService.validateAndCheckLimitsAt(historical, group, subscriptionService.currentTime()); err != nil && !IsSubscriptionLimitError(err) {
+					return nil, withSubscriptionStatusMetadata(err, historical, group)
+				}
+			}
+		}
+		return nil, ErrSubscriptionNotFound
+	}
+	if selection.Subscription == nil && user.Balance <= 0 {
+		return nil, insufficientSubscriptionFunding(fundingFailures, user.Balance)
+	}
+	return selection, nil
+}
 
+// SubscriptionCoversGroup does not grant access to the target group.
+func SubscriptionCoversGroup(sub *UserSubscription, target *Group) bool {
+	if sub == nil || sub.Group == nil || target == nil || !sub.Group.IsActive() || !sub.Group.IsSubscriptionType() {
+		return false
+	}
+	var ids []int64
+	if sub.Group.Extra.Subscription != nil {
+		ids = sub.Group.Extra.Subscription.UsableGroupIDs
+	}
+	if len(ids) == 0 {
+		return sub.GroupID == target.ID
+	}
+	for _, id := range ids {
+		if id == target.ID {
+			return sub.GroupID == target.ID || (target.SubscriptionType == SubscriptionTypeStandard && target.IsActive())
+		}
+	}
+	return false
+}
+
+const subscriptionQuotaExhaustedMetadataKey = "subscription_quota_exhausted"
+
+// Keep the actual eligibility result: admitted subscription snapshots may have
+// stale usage when the billing cache or in-flight reservations reject funding.
+type subscriptionFundingFailure struct {
+	group *Group
+	cause error
+}
+
+func insufficientSubscriptionFunding(failures []subscriptionFundingFailure, balance float64) error {
+	reasons := make([]string, 0, len(failures)+1)
+	englishReasons := make([]string, 0, len(failures)+1)
+	quotaExhausted := false
+	for _, failure := range failures {
+		if failure.group == nil {
+			continue
+		}
+		var dimension, englishDimension string
+		switch {
+		case errors.Is(failure.cause, ErrDailyLimitExceeded):
+			dimension, englishDimension = "日额度已达上限", "daily quota reached"
+		case errors.Is(failure.cause, ErrWeeklyLimitExceeded):
+			dimension, englishDimension = "周额度已达上限", "weekly quota reached"
+		case errors.Is(failure.cause, ErrMonthlyLimitExceeded):
+			dimension, englishDimension = "月额度已达上限", "monthly quota reached"
+		default:
+			continue
+		}
+		quotaExhausted = true
+		reasons = append(reasons, "订阅 "+failure.group.Name+"："+dimension)
+		englishReasons = append(englishReasons, "Subscription "+failure.group.Name+": "+englishDimension)
+	}
+	balanceReason, englishBalanceReason := "账户余额不足", "Account balance insufficient"
+	if balance < 0 {
+		debt := strconv.FormatFloat(-balance, 'f', -1, 64)
+		balanceReason += "（欠费 " + debt + " USD）"
+		englishBalanceReason += " (debt " + debt + " USD)"
+	}
+	reasons = append(reasons, balanceReason)
+	englishReasons = append(englishReasons, englishBalanceReason)
+	metadata := map[string]string{"funding_reasons": strings.Join(reasons, "; "), "funding_reasons_en": strings.Join(englishReasons, "; "), "balance": strconv.FormatFloat(balance, 'f', -1, 64), "funding_message": "余额不足，请充值或等待订阅额度重置"}
+	if quotaExhausted {
+		metadata[subscriptionQuotaExhaustedMetadataKey] = "true"
+	}
+	return ErrInsufficientBalance.WithMetadata(metadata)
+}
 
 func IsSubscriptionLimitError(err error) bool {
 	return errors.Is(err, ErrDailyLimitExceeded) ||

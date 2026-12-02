@@ -94,8 +94,9 @@ type coderOpenAIWSClientDialer struct {
 // Agent Identity recovery path can distinguish an invalid task from other
 // 401 handshake failures.
 type openAIWSHandshakeError struct {
-	Body []byte
-	Err  error
+	Origin GatewayFailureOrigin
+	Body   []byte
+	Err    error
 }
 
 func (e *openAIWSHandshakeError) Error() string {
@@ -125,7 +126,7 @@ func (d *coderOpenAIWSClientDialer) Dial(
 ) (openAIWSClientConn, int, http.Header, error) {
 	targetURL := strings.TrimSpace(wsURL)
 	if targetURL == "" {
-		return nil, 0, nil, errors.New("ws url is empty")
+		return nil, 0, nil, &GatewayFailureOriginError{Origin: GatewayFailureOriginLocal, Err: errors.New("ws url is empty")}
 	}
 
 	wrapped := &coderOpenAIWSClientConn{}
@@ -140,7 +141,7 @@ func (d *coderOpenAIWSClientDialer) Dial(
 	if proxy := strings.TrimSpace(proxyURL); proxy != "" {
 		proxyClient, err := d.proxyHTTPClient(proxy)
 		if err != nil {
-			return nil, 0, nil, err
+			return nil, 0, nil, &GatewayFailureOriginError{Origin: GatewayFailureOriginLocal, Err: err}
 		}
 		opts.HTTPClient = proxyClient
 	}
@@ -173,7 +174,7 @@ func (d *coderOpenAIWSClientDialer) Dial(
 			body, _ = io.ReadAll(io.LimitReader(resp.Body, 8<<10))
 			_ = resp.Body.Close()
 		}
-		return nil, status, respHeaders, &openAIWSHandshakeError{Body: body, Err: err}
+		return nil, status, respHeaders, &openAIWSHandshakeError{Origin: GatewayFailureOriginUpstream, Body: body, Err: err}
 	}
 	// coder/websocket 默认单消息读取上限为 32KB，Codex WS 事件（如 rate_limits/大 delta）
 	// 可能超过该阈值，需显式提高上限，避免本地 read_fail(message too big)。

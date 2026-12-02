@@ -71,6 +71,7 @@ func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
 		return
 	}
 	reqModel := modelResult.String()
+	clientRequestModel := clientRequestedModel(c, reqModel)
 	ensureCompositeTargetPlatform(c, apiKey, reqModel)
 	reqLog = reqLog.With(zap.String("model", reqModel))
 	setOpsRequestContext(c, reqModel, false)
@@ -159,6 +160,7 @@ func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
 			return false
 		}
 		channelMapping, _ = h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, reqModel)
+		forwardModel = openAIChannelForwardModel(channelMapping, reqModel)
 		embPricingCtx, pricingAt = h.gatewayService.WithOpenAIRequestPricingContext(c.Request.Context(), apiKey.GroupID)
 		c.Request = c.Request.WithContext(embPricingCtx)
 		failedAccountIDs = make(map[int64]struct{})

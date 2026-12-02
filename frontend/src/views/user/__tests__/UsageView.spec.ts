@@ -29,6 +29,7 @@ const {
   getSummaryAPIKeys,
   list,
   getAvailable,
+  getMySubscriptions,
   showError,
   showWarning,
   showSuccess,
@@ -43,6 +44,7 @@ const {
   getSummaryAPIKeys: vi.fn(),
   list: vi.fn(),
   getAvailable: vi.fn(),
+  getMySubscriptions: vi.fn().mockResolvedValue([]),
   showError: vi.fn(),
   showWarning: vi.fn(),
   showSuccess: vi.fn(),
@@ -83,7 +85,7 @@ const messages: Record<string, string> = {
   'admin.dashboard.billingGroup': 'Billing Group',
   'admin.users.columnSettings': 'Columns',
   'admin.usage.group': 'Group',
-  'admin.usage.billingType': 'Billing type',
+  'admin.usage.billingType': 'Payment source',
   'admin.usage.billingMode': 'Billing mode',
   'admin.usage.allTypes': 'All types',
   'admin.usage.allBillingTypes': 'All billing types',
@@ -249,6 +251,8 @@ const messages: Record<string, string> = {
   'common.reset': 'Reset',
 }
 
+vi.mock('@/api/subscriptions', () => ({ default: { getMySubscriptions } }))
+
 vi.mock('@/api', () => ({
   usageAPI: {
     query,
@@ -285,7 +289,7 @@ vi.mock('vue-i18n', async () => {
   return {
     ...actual,
     useI18n: () => ({
-      t: (key: string) => messages[key] ?? key,
+      t: (key: string, params?: Record<string, unknown>) => Object.entries(params ?? {}).reduce((text, [name, value]) => text.replaceAll(`{${name}}`, String(value)), messages[key] ?? key),
     }),
   }
 })
@@ -418,6 +422,7 @@ describe('user UsageView', () => {
     saveAs.mockClear()
     list.mockReset()
     getAvailable.mockReset()
+    getMySubscriptions.mockReset().mockResolvedValue([])
     showError.mockReset()
     showWarning.mockReset()
     showSuccess.mockReset()
@@ -556,6 +561,7 @@ describe('user UsageView', () => {
     expect(query).toHaveBeenCalled()
     expect(getStats).toHaveBeenCalled()
     expect(getDashboardModels).toHaveBeenCalled()
+    expect(getDashboardSnapshotV2).toHaveBeenCalledTimes(1)
     expect(getDashboardSnapshotV2).toHaveBeenCalledWith(expect.objectContaining({
       include_trend: true,
       include_model_stats: false,
@@ -2021,17 +2027,30 @@ describe('user UsageView', () => {
 })
 
 describe('UsageView subscription feature flag', () => {
+  beforeEach(() => {
+    localStorage.clear()
+    delete window.__APP_CONFIG__
+    appStoreState.cachedPublicSettings = { allow_user_view_error_requests: true }
+    query.mockResolvedValue({ items: [], total: 0, pages: 0 })
+    getStats.mockResolvedValue({ endpoints: [] })
+    getDashboardModels.mockResolvedValue({ models: [] })
+    getDashboardSnapshotV2.mockResolvedValue({ trend: [], groups: [] })
+    list.mockResolvedValue({ items: [], total: 0, page: 1, pages: 0 })
+    getAvailable.mockResolvedValue([])
+    getMySubscriptions.mockResolvedValue([])
+  })
+
   afterEach(() => {
     appStoreState.cachedPublicSettings = { allow_user_view_error_requests: true }
   })
 
   function billingTypeSelect(wrapper: ReturnType<typeof mountUsageView>) {
     return wrapper.findAllComponents(Select).find((select) =>
-      select.props('options').some((option: SelectOption) => option.label === 'Subscription')
+      select.props('options').some((option: SelectOption) => option.value === 'balance')
     )
   }
 
-  it('offers the balance / subscription billing-type filter by default', async () => {
+  it('offers the payment-source filter by default', async () => {
     const wrapper = mountUsageView()
     await flushPromises()
 
@@ -2040,7 +2059,7 @@ describe('UsageView subscription feature flag', () => {
     wrapper.unmount()
   })
 
-  it('hides the billing-type filter entirely when subscriptions are disabled', async () => {
+  it('hides the source filter when subscriptions are disabled and no historical groups are available', async () => {
     appStoreState.cachedPublicSettings = { allow_user_view_error_requests: true, subscription_enabled: false }
 
     const wrapper = mountUsageView()

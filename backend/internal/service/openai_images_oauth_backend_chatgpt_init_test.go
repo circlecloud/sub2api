@@ -17,6 +17,21 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestOpenAIImageBackendFailoverPreservesFailureOrigin(t *testing.T) {
+	for _, origin := range []GatewayFailureOrigin{GatewayFailureOriginLocal, GatewayFailureOriginUpstream, GatewayFailureOriginUnknown} {
+		svc := &OpenAIGatewayService{}
+		account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		statusErr := newOpenAIImageSyntheticStatusError(origin, http.StatusBadGateway, "image backend failure", "https://example.com/backend-api")
+		err := svc.wrapOpenAIImageBackendError(context.Background(), c, account, statusErr)
+		var failoverErr *UpstreamFailoverError
+		require.ErrorAs(t, err, &failoverErr)
+		require.Equal(t, origin, failoverErr.Origin)
+		require.True(t, failoverErr.ShouldRetryNextAccount())
+		require.Equal(t, origin == GatewayFailureOriginUpstream, failoverErr.ShouldRetryNextBillingGroup())
+	}
+}
+
 func TestOpenAIImageBackendTimezoneSnapshot(t *testing.T) {
 	winter := time.Date(2026, 1, 15, 12, 0, 0, 0, time.UTC)
 	summer := time.Date(2026, 7, 15, 12, 0, 0, 0, time.UTC)

@@ -76,6 +76,7 @@ func newGrokMissingUsageFailoverError(c *gin.Context, account *Account, upstream
 		headers.Set("x-request-id", requestID)
 	}
 	return &UpstreamFailoverError{
+		Origin:          GatewayFailureOriginUpstream,
 		StatusCode:      http.StatusBadGateway,
 		ResponseBody:    body,
 		ResponseHeaders: headers,

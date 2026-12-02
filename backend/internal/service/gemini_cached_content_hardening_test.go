@@ -428,6 +428,31 @@ func (r *fixedChargeSubscriptionRepoStub) GetActiveByUserIDAndGroupID(context.Co
 	return r.sub, nil
 }
 
+func TestReserveFixedCharge_CrossGroupSubscriptionWinsNegativeBalance(t *testing.T) {
+	originalLimit, targetLimit := 10.0, 0.1
+	original := &Group{ID: 11, Status: StatusActive, SubscriptionType: SubscriptionTypeSubscription, DailyLimitUSD: &originalLimit}
+	target := &Group{ID: 12, Status: StatusActive, SubscriptionType: SubscriptionTypeStandard, DailyLimitUSD: &targetLimit}
+	user := &User{ID: 13, Balance: -5}
+	sub := &UserSubscription{ID: 14, UserID: user.ID, GroupID: original.ID, Group: original}
+	key := &APIKey{ID: 15, User: user, Group: target, GroupID: &target.ID, BillingSubscriptionCandidates: []*UserSubscription{sub}}
+	cache := &fixedChargeCacheStub{balance: -5, sub: &SubscriptionCacheData{Status: SubscriptionStatusActive, ExpiresAt: time.Now().Add(time.Hour), DailyUsage: 9}}
+	cfg := &config.Config{}
+	cfg.Billing.InflightReservation.Enabled = true
+	svc := NewBillingCacheService(cache, nil, nil, nil, nil, nil, cfg, nil)
+	t.Cleanup(svc.Stop)
+	first, err := svc.ReserveFixedCharge(context.Background(), user, key, target, sub, 5)
+	require.NoError(t, err, "original subscription may pay one entire charge despite negative balance")
+	_, err = svc.ReserveFixedCharge(context.Background(), user, key, target, sub, 5)
+	require.ErrorIs(t, err, ErrInsufficientBalance, "other reserved charges still consume preflight headroom")
+	first.Release()
+	key.Quota = 4
+	_, err = svc.ReserveFixedCharge(context.Background(), user, key, target, sub, 5)
+	require.ErrorIs(t, err, ErrAPIKeyQuotaExhausted, "subscription payment does not bypass key quota")
+	for scope, reservations := range cache.reserved {
+		require.Empty(t, reservations, scope)
+	}
+}
+
 func TestReserveFixedCharge(t *testing.T) {
 	ctx := context.Background()
 	user := &User{ID: 1}
@@ -491,7 +516,7 @@ func TestReserveFixedCharge(t *testing.T) {
 		group := &Group{ID: 2, SubscriptionType: SubscriptionTypeSubscription, DailyLimitUSD: &daily}
 		subRepo := &fixedChargeSubscriptionRepoStub{sub: &UserSubscription{Status: SubscriptionStatusActive, ExpiresAt: now.Add(time.Hour), DailyUsageUSD: 5}}
 		svc = reservingSvc(&fixedChargeCacheStub{sub: &SubscriptionCacheData{Status: SubscriptionStatusActive}}, subRepo, nil)
-		require.ErrorIs(t, reserve(svc, nil, group, &UserSubscription{ID: 1}, 2), ErrDailyLimitExceeded, "订阅缓存用量可能滞后")
+		require.ErrorIs(t, reserve(svc, nil, group, &UserSubscription{ID: 1}, 2), ErrInsufficientBalance, "数据库订阅已达限且余额不足，不能使用滞后缓存放行")
 	})
 
 	t.Run("unsettled charges hold subscription and api key headroom", func(t *testing.T) {
@@ -505,13 +530,14 @@ func TestReserveFixedCharge(t *testing.T) {
 		second, err := svc.ReserveFixedCharge(ctx, user, nil, group, sub, 103.5)
 		require.NoError(t, err, "one complete charge can cross the remaining quota")
 		_, err = svc.ReserveFixedCharge(ctx, user, nil, group, sub, 103.5)
-		require.ErrorIs(t, err, ErrDailyLimitExceeded)
+		require.ErrorIs(t, err, ErrInsufficientBalance, "all precharge headroom is reserved and balance is unavailable")
 		first.Release()
 		second.Release()
 		fresh, err := svc.ReserveFixedCharge(ctx, user, nil, group, sub, 103.5)
 		require.NoError(t, err)
 		fresh.Release()
 
+		cache.balance = 1000
 		apiKey := &APIKey{ID: 5, Quota: 110}
 		first, err = svc.ReserveFixedCharge(ctx, user, apiKey, nil, nil, 103.5)
 		require.NoError(t, err)

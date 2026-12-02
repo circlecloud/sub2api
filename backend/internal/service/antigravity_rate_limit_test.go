@@ -966,6 +966,7 @@ func TestAntigravityRetryLoop_PreCheck_SwitchesWhenRateLimited(t *testing.T) {
 	require.Equal(t, account.ID, switchErr.OriginalAccountID)
 	require.Equal(t, "claude-sonnet-4-5", switchErr.RateLimitedModel)
 	require.True(t, switchErr.IsStickySession)
+	require.Equal(t, GatewayFailureOriginLocal, switchErr.Origin)
 	require.Equal(t, 0, upstream.calls, "should not call upstream when switching on pre-check")
 }
 
@@ -1009,7 +1010,26 @@ func TestAntigravityRetryLoop_PreCheck_SwitchesWhenRemainingLong(t *testing.T) {
 	require.Equal(t, account.ID, switchErr.OriginalAccountID)
 	require.Equal(t, "claude-sonnet-4-5", switchErr.RateLimitedModel)
 	require.True(t, switchErr.IsStickySession)
+	require.Equal(t, GatewayFailureOriginLocal, switchErr.Origin)
 	require.Equal(t, 0, upstream.calls, "should not call upstream when switching on pre-check")
+}
+
+func TestAntigravityAccountSwitchPreservesFailureOrigin(t *testing.T) {
+	for _, origin := range []GatewayFailureOrigin{GatewayFailureOriginLocal, GatewayFailureOriginUpstream, GatewayFailureOriginUnknown} {
+		switchErr := &AntigravityAccountSwitchError{Origin: origin, OriginalAccountID: 1, IsStickySession: true}
+		err := (&AntigravityGatewayService{}).handleAntigravityCompatTransportError(nil, fmt.Errorf("wrapped: %w", switchErr))
+		var failoverErr *UpstreamFailoverError
+		require.ErrorAs(t, err, &failoverErr)
+		require.Equal(t, origin, failoverErr.Origin)
+		require.True(t, failoverErr.ShouldRetryNextAccount())
+		require.True(t, failoverErr.ForceCacheBilling)
+		require.Equal(t, origin == GatewayFailureOriginUpstream, failoverErr.ShouldRetryNextBillingGroup())
+	}
+
+	failoverErr := antigravityCredentialRejectedError(&http.Response{StatusCode: http.StatusUnauthorized, Header: http.Header{}}, []byte(`{"error":"rejected"}`))
+	require.Equal(t, GatewayFailureStageAccountAuth, failoverErr.Stage)
+	require.Equal(t, GatewayFailureOriginUpstream, failoverErr.Origin)
+	require.True(t, failoverErr.ShouldRetryNextBillingGroup())
 }
 
 func TestIsAntigravityAccountSwitchError(t *testing.T) {

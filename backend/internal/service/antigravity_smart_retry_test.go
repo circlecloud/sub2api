@@ -182,6 +182,7 @@ func TestHandleSmartRetry_LongDelay_ReturnsSwitchError(t *testing.T) {
 	require.Nil(t, result.resp, "should not return resp when switchError is set")
 	require.Nil(t, result.err)
 	require.NotNil(t, result.switchError, "should return switchError for long delay")
+	require.Equal(t, GatewayFailureOriginUpstream, result.switchError.Origin)
 	require.Equal(t, account.ID, result.switchError.OriginalAccountID)
 	require.Equal(t, "claude-sonnet-4-5", result.switchError.RateLimitedModel)
 	require.True(t, result.switchError.IsStickySession)

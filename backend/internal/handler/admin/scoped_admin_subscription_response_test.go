@@ -119,8 +119,13 @@ func TestScopedAdminSubscriptionExtendReplayRejectsChangedAuthorization(t *testi
 			require.NotContains(t, result.Data, "assigned_by_user")
 			if mode == "write" {
 				require.Len(t, result.Data, 1)
+				require.Contains(t, result.Data, "id")
 			} else {
 				require.Contains(t, result.Data, "daily_usage_usd")
+				for _, field := range []string{"usable_group_ids", "daily_reset_time", "weekly_reset_time", "monthly_reset_time"} {
+					require.Contains(t, result.Data, field)
+				}
+				require.NotContains(t, result.Data, "usable_groups")
 			}
 		}
 	}
@@ -133,7 +138,13 @@ func TestScopedAdminSubscriptionBulkProjectionPreservesIDs(t *testing.T) {
 	c.Request = c.Request.WithContext(adminaccess.WithPrincipal(c.Request.Context(), &adminaccess.Principal{}))
 	sub, _ := (&scopedSubscriptionRepo{}).GetByID(context.Background(), 1)
 	sub.ID = 9007199254740993
-	data := &dto.BulkAssignResult{SuccessCount: 1, Subscriptions: []dto.AdminUserSubscription{*dto.UserSubscriptionFromServiceAdmin(sub)}}
+	subscription := dto.UserSubscriptionFromServiceAdmin(sub)
+	subscription.UsableGroupIDs = []int64{3, 9007199254740995}
+	subscription.UsableGroups = []service.SubscriptionUsableGroup{{ID: 3, Name: "private-usable-group", RateMultiplier: &sub.Group.RateMultiplier}}
+	dailyReset := time.Date(2026, time.October, 29, 12, 0, 0, 0, time.UTC)
+	weeklyReset, monthlyReset := dailyReset.AddDate(0, 0, 7), dailyReset.AddDate(0, 1, 0)
+	subscription.DailyResetTime, subscription.WeeklyResetTime, subscription.MonthlyResetTime = &dailyReset, &weeklyReset, &monthlyReset
+	data := &dto.BulkAssignResult{SuccessCount: 1, Subscriptions: []dto.AdminUserSubscription{*subscription}}
 	raw, err := json.Marshal(adminSubscriptionResponse(c, data))
 	require.NoError(t, err)
 	require.Contains(t, string(raw), `"id":9007199254740993`)
@@ -141,6 +152,29 @@ func TestScopedAdminSubscriptionBulkProjectionPreservesIDs(t *testing.T) {
 	for _, field := range []string{"daily_usage_usd", "user_id", "balance", "group", "private-user"} {
 		require.NotContains(t, string(raw), field)
 	}
+
+	c.Request = c.Request.WithContext(adminaccess.WithPrincipal(c.Request.Context(), &adminaccess.Principal{Policy: adminaccess.Policy{GlobalPermissions: []string{"subscriptions.read"}}}))
+	raw, err = json.Marshal(adminSubscriptionResponse(c, data))
+	require.NoError(t, err)
+	var result struct {
+		Subscriptions []map[string]json.RawMessage `json:"subscriptions"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &result))
+	require.Len(t, result.Subscriptions, 1)
+	projected := result.Subscriptions[0]
+	var usableGroupIDs []int64
+	require.NoError(t, json.Unmarshal(projected["usable_group_ids"], &usableGroupIDs))
+	require.Equal(t, subscription.UsableGroupIDs, usableGroupIDs)
+	for field, reset := range map[string]*time.Time{"daily_reset_time": &dailyReset, "weekly_reset_time": &weeklyReset, "monthly_reset_time": &monthlyReset} {
+		expected, err := json.Marshal(reset)
+		require.NoError(t, err)
+		require.JSONEq(t, string(expected), string(projected[field]))
+	}
+	for _, field := range []string{"usable_groups", "user", "group", "assigned_by_user"} {
+		require.NotContains(t, projected, field)
+	}
+	require.NotContains(t, string(raw), `"rate_multiplier"`)
+	require.NotContains(t, string(raw), "private-usable-group")
 }
 
 func TestScopedAdminQuotaResetRequiresReadToReturnUsage(t *testing.T) {

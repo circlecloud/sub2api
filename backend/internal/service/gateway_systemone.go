@@ -81,6 +81,7 @@ func (s *GatewayService) ForwardSystemOne(ctx context.Context, c *gin.Context, a
 				Message:     safeErr,
 			})
 			return nil, &UpstreamFailoverError{
+				Origin:                    gatewayFailureOriginFromError(err, GatewayFailureOriginUpstream),
 				StatusCode:                http.StatusBadGateway,
 				ResponseBody:              gatewayTransportFailoverBody,
 				RetryableOnSameAccount:    true,

@@ -1,5 +1,6 @@
 insufficient_balance: Insufficient account balance. Please top up and try again.
 messages:
+  INSUFFICIENT_SUBSCRIPTION_FUNDING: Insufficient balance. Please top up or wait for subscription quota to reset.
   API_KEY_QUOTA_EXHAUSTED: API key quota exhausted
   API_KEY_EXPIRED: API key has expired
   API_KEY_RATE_5H_EXCEEDED: API key 5-hour rate limit exhausted

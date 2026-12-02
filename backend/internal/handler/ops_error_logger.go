@@ -579,6 +579,23 @@ func attachOpsRectifierRetryCount(c *gin.Context, entry *service.OpsInsertErrorL
 	entry.ErrorBody = trimmedBody + fmt.Sprintf("\n\n%s=%d", payloadKey, retryCount)
 }
 
+func attachOpsOpenAIAccountSelectFailure(c *gin.Context, entry *service.OpsInsertErrorLogInput) {
+	if c == nil || entry == nil {
+		return
+	}
+	failure := service.GetOpsOpenAIAccountSelectFailure(c)
+	if state, ok := middleware2.GetBillingGroupRouteStateFromContext(c); ok && state != nil {
+		if diagnostics := state.Diagnostics(); len(diagnostics) > 0 {
+			if failure == nil {
+				failure = &service.OpsOpenAIAccountSelectFailure{}
+			}
+			failure.GroupRouteFailures = diagnostics
+		}
+	}
+	if failure != nil {
+		entry.ErrorBody = service.MergeOpsOpenAIAccountSelectFailure(entry.ErrorBody, failure)
+	}
+}
 
 func setOpsSelectedAccount(c *gin.Context, accountID int64, platform ...string) {
 	if c == nil || accountID <= 0 {
@@ -1328,6 +1345,18 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 			parsed.ErrorType = errType
 			if code != "" {
 				parsed.Code = code
+			}
+		}
+		// Compact keepalives may commit 200 before a local multi-group rejection
+		// is emitted as response.failed. Only the matching trusted route and
+		// writer classification may override this terminal stream error.
+		if parsed.StreamFailure && parsed.Reason == "multi_group_route_unavailable" {
+			if state, ok := middleware2.GetBillingGroupRouteStateFromContext(c); ok && state != nil {
+				errType, code := state.ErrorClassification()
+				localType, localCode := service.OpsLocalErrorType(c)
+				if errType != "api_error" && localType == errType && localCode == code {
+					parsed.ErrorType, parsed.Code = errType, code
+				}
 			}
 		}
 		normalizedType := normalizeOpsErrorType(parsed.ErrorType, parsed.Code)
@@ -2336,6 +2365,12 @@ func parseOpsSSEFailure(body []byte) (parsedOpsError, bool) {
 				parsed.ErrorType = ""
 			}
 			parsed.Message, _ = errObj["message"].(string)
+			if reason, _ := errObj["reason"].(string); reason == "multi_group_route_unavailable" {
+				parsed.Reason = reason
+				parsed.Metadata, _ = errObj["metadata"].(map[string]any)
+			} else if reason == errorReasonFailoverExhausted {
+				parsed.GatewayFailoverExhausted = true
+			}
 			switch code := errObj["code"].(type) {
 			case string:
 				parsed.Code = strings.TrimSpace(code)

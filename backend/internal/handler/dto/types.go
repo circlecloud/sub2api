@@ -679,8 +679,9 @@ type UsageLog struct {
 	// UpstreamEndpoint is the normalized upstream endpoint path, e.g. /v1/responses.
 	UpstreamEndpoint *string `json:"upstream_endpoint,omitempty"`
 
-	GroupID        *int64 `json:"group_id"`
-	SubscriptionID *int64 `json:"subscription_id"`
+	GroupID               *int64 `json:"group_id"`
+	SubscriptionID        *int64 `json:"subscription_id"`
+	SubscriptionGroupName string `json:"subscription_group_name,omitempty"`
 
 	InputTokens         int `json:"input_tokens"`
 	OutputTokens        int `json:"output_tokens"`
@@ -845,9 +846,11 @@ type Setting struct {
 }
 
 type UserSubscription struct {
-	ID      int64 `json:"id"`
-	UserID  int64 `json:"user_id"`
-	GroupID int64 `json:"group_id"`
+	ID             int64                             `json:"id"`
+	UserID         int64                             `json:"user_id"`
+	GroupID        int64                             `json:"group_id"`
+	UsableGroupIDs []int64                           `json:"usable_group_ids"`
+	UsableGroups   []service.SubscriptionUsableGroup `json:"usable_groups"`
 
 	StartsAt  time.Time `json:"starts_at"`
 	ExpiresAt time.Time `json:"expires_at"`

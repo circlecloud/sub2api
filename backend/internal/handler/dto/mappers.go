@@ -803,6 +803,7 @@ func usageLogFromServiceUser(l *service.UsageLog) UsageLog {
 		InboundEndpoint:           l.InboundEndpoint,
 		GroupID:                   l.GroupID,
 		SubscriptionID:            l.SubscriptionID,
+		SubscriptionGroupName:     usageLogSubscriptionGroupName(l),
 		InputTokens:               l.InputTokens,
 		OutputTokens:              l.OutputTokens,
 		ThinkingTokens:            l.ThinkingTokens,
@@ -866,6 +867,13 @@ func usageLogFromServiceUser(l *service.UsageLog) UsageLog {
 	}
 }
 
+func usageLogSubscriptionGroupName(l *service.UsageLog) string {
+	if l.BillingType != service.BillingTypeSubscription || l.SubscriptionID == nil || l.Subscription == nil || l.Subscription.Group == nil {
+		return ""
+	}
+	return l.Subscription.Group.Name
+}
+
 // UsageLogFromService converts a service UsageLog to DTO for regular users.
 // It excludes admin-only account/upstream internals while keeping user billing and request metadata.
 func UsageLogFromService(l *service.UsageLog) *UsageLog {
@@ -898,6 +906,26 @@ func (u *UsageLog) ApplyResponseModel(l *service.UsageLog) {
 	u.ResponseModel = &final
 }
 
+func adminDisplayActualCost(l *service.UsageLog) *float64 {
+	if l == nil || l.BillingType != service.BillingTypeSubscription {
+		return nil
+	}
+	// A recorded subscription identifies the payer even when its group has no
+	// display multiplier. Only logs without that relationship use the request group.
+	group := l.Group
+	if l.Subscription != nil {
+		group = l.Subscription.Group
+	}
+	if group == nil {
+		return nil
+	}
+	multiplier := group.SubscriptionActualCostMultiplier()
+	if multiplier == nil || math.IsNaN(*multiplier) || math.IsInf(*multiplier, 0) || *multiplier < 0 {
+		return nil
+	}
+	value := l.TotalCost * *multiplier
+	return &value
+}
 
 // UsageLogFromServiceAdmin converts a service UsageLog to DTO for admin users.
 // It includes minimal Account info (ID, Name only) and IP address.
@@ -1054,11 +1082,41 @@ func UserSubscriptionFromServiceAdmin(sub *service.UserSubscription) *AdminUserS
 	}
 }
 
+func userSubscriptionUsableGroups(group *service.Group) ([]int64, []service.SubscriptionUsableGroup) {
+	ids := []int64{}
+	groups := []service.SubscriptionUsableGroup{}
+	if group == nil {
+		return ids, groups
+	}
+	if group.Extra.Subscription != nil {
+		ids = append(ids, group.Extra.Subscription.UsableGroupIDs...)
+	}
+	if len(ids) == 0 {
+		rate := group.RateMultiplier
+		return ids, append(groups, service.SubscriptionUsableGroup{ID: group.ID, Name: group.Name, Platform: group.Platform, Status: group.Status, RateMultiplier: &rate})
+	}
+	byID := make(map[int64]service.SubscriptionUsableGroup, len(group.UsableGroups))
+	for _, summary := range group.UsableGroups {
+		byID[summary.ID] = summary
+	}
+	for _, id := range ids {
+		if summary, ok := byID[id]; ok {
+			groups = append(groups, summary)
+		} else {
+			groups = append(groups, service.SubscriptionUsableGroup{ID: id, Status: "unavailable"})
+		}
+	}
+	return ids, groups
+}
+
 func userSubscriptionFromServiceBase(sub *service.UserSubscription) UserSubscription {
+	usableGroupIDs, usableGroups := userSubscriptionUsableGroups(sub.Group)
 	return UserSubscription{
 		ID:                 sub.ID,
 		UserID:             sub.UserID,
 		GroupID:            sub.GroupID,
+		UsableGroupIDs:     usableGroupIDs,
+		UsableGroups:       usableGroups,
 		StartsAt:           sub.StartsAt,
 		ExpiresAt:          sub.ExpiresAt,
 		Status:             sub.Status,

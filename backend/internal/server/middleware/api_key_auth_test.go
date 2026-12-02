@@ -174,6 +174,11 @@ func TestSimpleModeBypassesQuotaCheck(t *testing.T) {
 		}
 		maintenanceCalled := make(chan struct{}, 1)
 		subscriptionRepo := &stubUserSubscriptionRepo{
+			listActive: func(context.Context, int64) ([]service.UserSubscription, error) {
+				clone := *sub
+				clone.Group = group
+				return []service.UserSubscription{clone}, nil
+			},
 			getByID: func(ctx context.Context, id int64) (*service.UserSubscription, error) {
 				clone := *sub
 				return &clone, nil
@@ -219,6 +224,9 @@ func TestSimpleModeBypassesQuotaCheck(t *testing.T) {
 	})
 
 	t.Run("standard_mode_revalidates_cas_loser_from_database", func(t *testing.T) {
+		previousBalance := user.Balance
+		user.Balance = 0
+		defer func() { user.Balance = previousBalance }()
 		cfg := &config.Config{RunMode: config.RunModeStandard}
 		apiKeyService := service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg)
 
@@ -242,6 +250,11 @@ func TestSimpleModeBypassesQuotaCheck(t *testing.T) {
 		fresh.DailyUsageUSD = 2
 
 		subscriptionRepo := &stubUserSubscriptionRepo{
+			listActive: func(context.Context, int64) ([]service.UserSubscription, error) {
+				clone := *stale
+				clone.Group = group
+				return []service.UserSubscription{clone}, nil
+			},
 			getActive: func(context.Context, int64, int64) (*service.UserSubscription, error) {
 				clone := *stale
 				return &clone, nil
@@ -262,7 +275,9 @@ func TestSimpleModeBypassesQuotaCheck(t *testing.T) {
 		req.Header.Set("x-api-key", apiKey.Key)
 		router.ServeHTTP(w, req)
 
-		require.Equal(t, http.StatusTooManyRequests, w.Code)
+		require.Equal(t, http.StatusForbidden, w.Code)
+		require.Contains(t, w.Body.String(), "INSUFFICIENT_BALANCE")
+		require.Contains(t, w.Body.String(), "日额度已达上限")
 	})
 
 	t.Run("simple_mode_bypasses_quota_check", func(t *testing.T) {
@@ -294,20 +309,30 @@ func TestSimpleModeBypassesQuotaCheck(t *testing.T) {
 	})
 
 	t.Run("standard_mode_enforces_quota_check", func(t *testing.T) {
+		previousBalance := user.Balance
+		user.Balance = 0
+		defer func() { user.Balance = previousBalance }()
 		cfg := &config.Config{RunMode: config.RunModeStandard}
 		apiKeyService := service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg)
 
 		now := time.Now()
 		sub := &service.UserSubscription{
-			ID:               55,
-			UserID:           user.ID,
-			GroupID:          group.ID,
-			Status:           service.SubscriptionStatusActive,
-			ExpiresAt:        now.Add(24 * time.Hour),
-			DailyWindowStart: &now,
-			DailyUsageUSD:    10,
+			ID:                 55,
+			UserID:             user.ID,
+			GroupID:            group.ID,
+			Status:             service.SubscriptionStatusActive,
+			ExpiresAt:          now.Add(24 * time.Hour),
+			DailyWindowStart:   &now,
+			WeeklyWindowStart:  &now,
+			MonthlyWindowStart: &now,
+			DailyUsageUSD:      10,
 		}
 		subscriptionRepo := &stubUserSubscriptionRepo{
+			listActive: func(context.Context, int64) ([]service.UserSubscription, error) {
+				clone := *sub
+				clone.Group = group
+				return []service.UserSubscription{clone}, nil
+			},
 			getActive: func(ctx context.Context, userID, groupID int64) (*service.UserSubscription, error) {
 				if userID != sub.UserID || groupID != sub.GroupID {
 					return nil, service.ErrSubscriptionNotFound
@@ -329,18 +354,40 @@ func TestSimpleModeBypassesQuotaCheck(t *testing.T) {
 		req.Header.Set("x-api-key", apiKey.Key)
 		router.ServeHTTP(w, req)
 
-		require.Equal(t, http.StatusTooManyRequests, w.Code)
-		require.Contains(t, w.Body.String(), "USAGE_LIMIT_EXCEEDED")
+		require.Equal(t, http.StatusForbidden, w.Code)
+		require.Contains(t, w.Body.String(), "INSUFFICIENT_BALANCE")
+		require.Contains(t, w.Body.String(), "sub")
+		require.Contains(t, w.Body.String(), "日额度已达上限")
+		require.Contains(t, w.Body.String(), `"api_key_id":"100"`)
+		require.Contains(t, w.Body.String(), `"user_id":"7"`)
+		require.Contains(t, w.Body.String(), `"group_id":"42"`)
 	})
 
 	t.Run("standard_mode_enforces_quota_check_uses_english_when_requested", func(t *testing.T) {
+		previousBalance := user.Balance
+		user.Balance = 0
+		defer func() { user.Balance = previousBalance }()
 		cfg := &config.Config{RunMode: config.RunModeStandard}
 		apiKeyService := service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg)
 
 		now := time.Now()
 		sub := &service.UserSubscription{
+			ID:                 56,
+			UserID:             user.ID,
+			GroupID:            group.ID,
+			Status:             service.SubscriptionStatusActive,
+			ExpiresAt:          now.Add(24 * time.Hour),
+			DailyWindowStart:   &now,
+			WeeklyWindowStart:  &now,
+			MonthlyWindowStart: &now,
+			DailyUsageUSD:      10,
 		}
 		subscriptionRepo := &stubUserSubscriptionRepo{
+			listActive: func(context.Context, int64) ([]service.UserSubscription, error) {
+				clone := *sub
+				clone.Group = group
+				return []service.UserSubscription{clone}, nil
+			},
 			getActive: func(ctx context.Context, userID, groupID int64) (*service.UserSubscription, error) {
 				if userID != sub.UserID || groupID != sub.GroupID {
 					return nil, service.ErrSubscriptionNotFound
@@ -363,7 +410,10 @@ func TestSimpleModeBypassesQuotaCheck(t *testing.T) {
 		req.Header.Set("Accept-Language", "en-US,en;q=0.9")
 		router.ServeHTTP(w, req)
 
+		require.Equal(t, http.StatusForbidden, w.Code)
+		require.Contains(t, w.Body.String(), "INSUFFICIENT_BALANCE")
 		require.Contains(t, w.Body.String(), "sub")
+		require.Contains(t, w.Body.String(), "daily quota reached")
 	})
 }
 
@@ -1218,6 +1268,67 @@ func TestAPIKeyAuthMultiGroupRouteOpenAIEndpointsUseOpenAIEnvelopeOnEarlyAbort(t
 			require.NotContains(t, w.Body.String(), "first")
 			require.NotContains(t, w.Body.String(), "second")
 		})
+	}
+}
+
+func TestMultiGroupRouteFundingOpsContextPreservesProtocolEnvelopes(t *testing.T) {
+	for _, writer := range []struct {
+		name   string
+		path   string
+		google bool
+		write  func(*gin.Context, *service.APIKeyGroupRouteState) bool
+	}{
+		{"OpenAI", "/v1/chat/completions", false, abortWithMultiGroupRouteState},
+		{"Responses", "/v1/responses", false, abortWithMultiGroupRouteState},
+		{"Anthropic", "/v1/messages", false, abortWithMultiGroupRouteState},
+		{"Google common auth", "/v1beta/models/gemini:generateContent", true, abortWithMultiGroupRouteState},
+		{"Google auth", "/v1beta/models/gemini:generateContent", true, abortWithGoogleMultiGroupRouteState},
+	} {
+		for _, tc := range []struct {
+			name     string
+			cause    error
+			second   string
+			wantType string
+			wantCode string
+		}{
+			{"subscription exhausted", service.ErrInsufficientBalance.WithMetadata(map[string]string{"subscription_quota_exhausted": "true"}), service.GroupFailureCodeDisabled, "subscription_error", service.GroupFailureCodeUsageLimitExceeded},
+			{"balance insufficient", service.ErrInsufficientBalance, service.GroupFailureCodeDisabled, "billing_error", service.GroupFailureCodeInsufficientBalance},
+			{"account unavailable", service.ErrInsufficientBalance, service.GroupFailureCodeNoAvailableAccounts, "", ""},
+			{"service unavailable", service.ErrInsufficientBalance, service.GroupFailureCodeServiceUnavailable, "", ""},
+		} {
+			t.Run(writer.name+"/"+tc.name, func(t *testing.T) {
+				state := service.NewAPIKeyGroupRouteState([]*service.Group{{ID: 5, Name: "NarraFork"}, {ID: 21, Name: "福利分组(随时暴毙)"}, {ID: 4, Name: "Plus"}, {ID: 19, Name: "特价 Plus"}})
+				state.RecordFailureFromError(0, service.GroupFailurePhaseSelector, tc.cause)
+				state.RecordFailure(1, service.GroupFailurePhaseSelector, tc.second, "", nil)
+				state.RecordFailure(2, service.GroupFailurePhaseSelector, service.GroupFailureCodeDisabled, "", nil)
+				state.RecordFailure(3, service.GroupFailurePhaseSelector, service.GroupFailureCodeDisabled, "", nil)
+				w := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(w)
+				c.Request = httptest.NewRequest(http.MethodPost, writer.path, nil)
+				require.True(t, writer.write(c, state))
+				require.True(t, c.IsAborted())
+				require.Equal(t, state.HTTPStatus(), w.Code)
+				errorType, code := service.OpsLocalErrorType(c)
+				require.Equal(t, tc.wantType, errorType)
+				require.Equal(t, tc.wantCode, code)
+				var payload map[string]any
+				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &payload))
+				errorPayload := payload["error"].(map[string]any)
+				require.Equal(t, "multi_group_route_unavailable", errorPayload["reason"])
+				require.Equal(t, state.Summary(), errorPayload["message"])
+				if writer.google {
+					require.Equal(t, float64(state.HTTPStatus()), errorPayload["code"])
+					require.NotContains(t, errorPayload, "type")
+				} else {
+					require.Equal(t, "api_error", errorPayload["type"])
+				}
+				if tc.wantType == "subscription_error" {
+					require.Contains(t, w.Body.String(), "订阅额度已用完")
+					require.NotContains(t, w.Body.String(), "账户余额不足")
+					require.Equal(t, http.StatusForbidden, w.Code)
+				}
+			})
+		}
 	}
 }
 
@@ -2311,6 +2422,7 @@ func (r *stubApiKeyRepo) GetRateLimitData(ctx context.Context, id int64) (*servi
 }
 
 type stubUserSubscriptionRepo struct {
+	listActive     func(context.Context, int64) ([]service.UserSubscription, error)
 	getByID        func(ctx context.Context, id int64) (*service.UserSubscription, error)
 	getActive      func(ctx context.Context, userID, groupID int64) (*service.UserSubscription, error)
 	getByUserGroup func(ctx context.Context, userID, groupID int64) (*service.UserSubscription, error)
@@ -2410,7 +2522,10 @@ func (r *stubUserSubscriptionRepo) ListByUserID(ctx context.Context, userID int6
 }
 
 func (r *stubUserSubscriptionRepo) ListActiveByUserID(ctx context.Context, userID int64) ([]service.UserSubscription, error) {
-	return nil, errors.New("not implemented")
+	if r.listActive != nil {
+		return r.listActive(ctx, userID)
+	}
+	return nil, nil
 }
 
 func (r *stubUserSubscriptionRepo) ListByGroupID(ctx context.Context, groupID int64, params pagination.PaginationParams) ([]service.UserSubscription, *pagination.PaginationResult, error) {

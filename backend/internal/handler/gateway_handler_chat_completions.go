@@ -21,6 +21,7 @@ import (
 // This converts Chat Completions requests to Anthropic format (via Responses format chain),
 // forwards to Anthropic upstream, and converts responses back to Chat Completions format.
 func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
+	h.bindIDEExtensionEventAllowance(c)
 	streamStarted := false
 
 	requestStart := time.Now()
@@ -76,6 +77,7 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 		return
 	}
 	reqModel := modelResult.String()
+	clientRequestModel := clientRequestedModel(c, reqModel)
 	bindRequestedReasoningEffort(c, body, reqModel)
 	ensureCompositeTargetPlatform(c, apiKey, reqModel)
 	if !compositeTargetPlatformResolved(c, apiKey, reqModel) {
@@ -222,6 +224,9 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 		}
 	}
 	refreshBillingGroupRouteContext := func() {
+		bodyRef = service.NewRequestBodyRef(body)
+		parsedReq.Model = reqModel
+		parsedReq.ReplaceBody(body)
 		channelMapping, _ = h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, reqModel)
 		groupPlatform = ""
 		if apiKey.Group != nil {
@@ -237,6 +242,7 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 		return tryAdvanceAPIKeyToNextBillingGroupValidated(c, &apiKey, &subscription, failure, streamStarted, false, func(nextKey *service.APIKey, nextSub *service.UserSubscription) error {
 			reqModel, body = rebindBillingGroupRequestModel(c, nextKey, clientRequestModel, body)
 			if nextKey.Group != nil && nextKey.Group.ClaudeCodeOnly {
+				return service.ErrGroupEndpointNotSupported
 			}
 			return h.billingCacheService.CheckBillingEligibility(c.Request.Context(), nextKey.User, nextKey, nextKey.Group, nextSub, service.QuotaPlatform(c.Request.Context(), nextKey))
 		})
@@ -387,28 +393,34 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 		}
 		var result *service.ForwardResult
 		setActualUpstreamEndpoint(c, "")
-		if account.Platform == service.PlatformGemini {
-			if h.geminiCompatService == nil {
-				h.chatCompletionsErrorResponse(c, http.StatusBadGateway, "upstream_error", "Gemini compatibility service is not configured")
-				if accountReleaseFunc != nil {
-					accountReleaseFunc()
-				}
-				return
+		if account.Platform == service.PlatformGemini && h.geminiCompatService == nil {
+			fs.finalizePendingOpenAIImageCooldownBeforeUpstreamAttempt(c.Request.Context())
+			h.chatCompletionsErrorResponse(c, http.StatusBadGateway, "upstream_error", "Gemini compatibility service is not configured")
+			if accountReleaseFunc != nil {
+				accountReleaseFunc()
 			}
-			result, err = h.geminiCompatService.ForwardAsChatCompletions(c.Request.Context(), c, account, forwardBody)
-		} else if shouldUseAntigravityCompat(account) {
-			if h.antigravityGatewayService == nil {
-				h.chatCompletionsErrorResponse(c, http.StatusBadGateway, "upstream_error", "Antigravity compatibility service is not configured")
-				if accountReleaseFunc != nil {
-					accountReleaseFunc()
-				}
-				return
-			}
-			setActualUpstreamEndpoint(c, EndpointAntigravityGenerateContent)
-			result, err = h.antigravityGatewayService.ForwardAsChatCompletions(c.Request.Context(), c, account, forwardBody, parsedReq)
-		} else {
-			result, err = h.gatewayService.ForwardAsChatCompletions(c.Request.Context(), c, account, forwardBody, parsedReq)
+			return
 		}
+		if account.Platform != service.PlatformGemini && shouldUseAntigravityCompat(account) && !h.hasAntigravityForwarder(account) {
+			h.chatCompletionsErrorResponse(c, http.StatusBadGateway, "upstream_error", "Antigravity compatibility service is not configured")
+			if accountReleaseFunc != nil {
+				accountReleaseFunc()
+			}
+			return
+		}
+		func() {
+			restoreWriter := h.wrapGatewayStreamInitialEvents(c, reqStream)
+			defer restoreWriter()
+			if account.Platform == service.PlatformGemini {
+				result, err = h.geminiCompatService.ForwardAsChatCompletions(c.Request.Context(), c, account, forwardBody)
+			} else if shouldUseAntigravityCompat(account) {
+				setActualUpstreamEndpoint(c, EndpointAntigravityGenerateContent)
+			} else if account.Platform == service.PlatformKiro && h.kiroGatewayService != nil {
+				result, err = h.kiroGatewayService.ForwardAsChatCompletions(service.WithKiroCacheKey(c.Request.Context(), sessionHash), c, account, forwardBody, parsedReq)
+			} else {
+				result, err = h.gatewayService.ForwardAsChatCompletions(c.Request.Context(), c, account, forwardBody, parsedReq)
+			}
+		}()
 
 		if accountReleaseFunc != nil {
 			accountReleaseFunc()
@@ -547,6 +559,10 @@ func (h *GatewayHandler) chatCompletionsNoAvailableAccountsResponse(c *gin.Conte
 
 // handleCCFailoverExhausted writes a failover-exhausted error in CC format.
 func (h *GatewayHandler) handleCCFailoverExhausted(c *gin.Context, lastErr *service.UpstreamFailoverError, streamStarted bool) {
+	if billingGroupValidationFailure(c) != nil {
+		h.handleCCMultiGroupRouteUnavailable(c, streamStarted)
+		return
+	}
 	if streamStarted {
 		return
 	}

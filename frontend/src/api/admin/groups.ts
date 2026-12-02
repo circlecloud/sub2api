@@ -263,6 +263,18 @@ export async function update(id: number, updates: UpdateGroupRequest): Promise<A
   return data
 }
 
+export type BulkUpdateGroupPatch = Pick<UpdateGroupRequest,
+  'copy_accounts_from_group_ids' | 'rate_multiplier' | 'rpm_limit' | 'status' |
+  'is_exclusive' | 'daily_limit_usd' | 'weekly_limit_usd' | 'monthly_limit_usd' |
+  'allow_image_generation' | 'image_rate_independent' | 'image_rate_multiplier' |
+  'image_price_1k' | 'image_price_2k' | 'image_price_4k' |
+  'require_oauth_only' | 'require_privacy_set' | 'claude_code_only' |
+  'fallback_group_id' | 'fallback_group_id_on_invalid_request' | 'mcp_xml_inject' |
+  'supported_model_scopes' | 'allow_messages_dispatch' | 'messages_dispatch_model_config'
+> & {
+  usable_group_ids?: number[]
+}
+
 export interface BulkUpdateGroupsResponse {
   success: number
   failed: number

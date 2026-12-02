@@ -23,6 +23,88 @@ func (s *billingCacheSubscriptionRepoStub) GetActiveByUserIDAndGroupID(context.C
 	return &cp, nil
 }
 
+type fundingDiagnosticCacheStub struct {
+	billingCacheWorkerStub
+	balance float64
+}
+
+func (s *fundingDiagnosticCacheStub) GetUserBalance(context.Context, int64) (float64, error) {
+	return s.balance, nil
+}
+
+func TestBillingEligibilitySubscriptionFundingUsesLiveDiagnostics(t *testing.T) {
+	limit := 10.0
+	now := time.Now()
+	group := &Group{ID: 2, Name: "Live plan", DailyLimitUSD: &limit, WeeklyLimitUSD: &limit, MonthlyLimitUSD: &limit}
+	for _, tc := range []struct {
+		name       string
+		live       *UserSubscription
+		balance    float64
+		available  bool
+		wantQuota  bool
+		wantReason string
+	}{
+		{"daily exhausted", &UserSubscription{Status: SubscriptionStatusActive, ExpiresAt: now.Add(time.Hour), DailyUsageUSD: limit}, 0, false, true, "日额度已达上限"},
+		{"weekly exhausted", &UserSubscription{Status: SubscriptionStatusActive, ExpiresAt: now.Add(time.Hour), WeeklyUsageUSD: limit}, 0, false, true, "周额度已达上限"},
+		{"monthly exhausted", &UserSubscription{Status: SubscriptionStatusActive, ExpiresAt: now.Add(time.Hour), MonthlyUsageUSD: limit}, 0, false, true, "月额度已达上限"},
+		{"expired snapshot has quota usage", &UserSubscription{Status: SubscriptionStatusActive, ExpiresAt: now.Add(-time.Hour), DailyUsageUSD: limit}, 0, false, false, ""},
+		{"invalid snapshot has quota usage", &UserSubscription{Status: SubscriptionStatusExpired, ExpiresAt: now.Add(time.Hour), DailyUsageUSD: limit}, 0, false, false, ""},
+		{"missing subscription", nil, 0, false, false, ""},
+		{"available subscription negative balance", &UserSubscription{Status: SubscriptionStatusActive, ExpiresAt: now.Add(time.Hour)}, -5, true, false, ""},
+		{"exhausted subscription balance fallback", &UserSubscription{Status: SubscriptionStatusActive, ExpiresAt: now.Add(time.Hour), DailyUsageUSD: limit}, 2, false, true, "日额度已达上限"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cache := &fundingDiagnosticCacheStub{balance: tc.balance}
+			svc := NewBillingCacheService(cache, nil, &billingCacheSubscriptionRepoStub{sub: tc.live}, nil, nil, nil, &config.Config{})
+			t.Cleanup(svc.Stop)
+			user := &User{ID: 1, Balance: tc.balance}
+			// Deliberately disagree with the live check in both directions.
+			snapshot := &UserSubscription{ID: 3, UserID: user.ID, GroupID: group.ID, Group: group, Status: SubscriptionStatusActive, ExpiresAt: now.Add(time.Hour)}
+			if !tc.wantQuota {
+				snapshot.DailyUsageUSD = limit
+			}
+			key := &APIKey{User: user, Group: group, GroupID: &group.ID, BillingSubscriptionCandidates: []*UserSubscription{snapshot}}
+			available, err := svc.HasAvailableBillingSubscription(context.Background(), key, snapshot, user.ID)
+			require.NoError(t, err)
+			require.Equal(t, tc.available, available)
+
+			err = svc.CheckBillingEligibility(context.Background(), user, key, group, snapshot)
+			if tc.available || tc.balance > 0 {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, ErrInsufficientBalance)
+				require.Equal(t, tc.wantQuota, subscriptionFundingQuotaExhausted(err))
+				code, message := ClassifyAPIKeyGroupFailure(err)
+				require.Equal(t, GroupFailureCodeInsufficientBalance, code)
+				if tc.wantQuota {
+					require.Equal(t, "订阅额度已用完", message)
+					require.Contains(t, pkgerrors.FromError(err).Metadata["funding_reasons"], tc.wantReason)
+				} else {
+					require.Equal(t, "账户余额不足", message)
+					require.NotContains(t, pkgerrors.FromError(err).Metadata["funding_reasons"], "额度已达上限")
+				}
+			}
+
+			if tc.live == nil {
+				return // Fixed-charge missing-subscription behavior remains service-unavailable.
+			}
+			reservation, fixedErr := svc.ReserveFixedCharge(context.Background(), user, key, group, snapshot, 0.5)
+			if reservation != nil {
+				reservation.HandlerDone()
+			}
+			if tc.available || tc.balance > 0 {
+				require.NoError(t, fixedErr)
+			} else {
+				require.ErrorIs(t, fixedErr, ErrInsufficientBalance)
+				require.Equal(t, tc.wantQuota, subscriptionFundingQuotaExhausted(fixedErr))
+				if tc.wantQuota {
+					require.Contains(t, pkgerrors.FromError(fixedErr).Metadata["funding_reasons"], tc.wantReason)
+				}
+			}
+		})
+	}
+}
+
 func TestBillingEligibilityMetadataAddsUserAPIKeyAndGroupContext(t *testing.T) {
 	err := withBillingEligibilityMetadata(ErrDailyLimitExceeded.WithMetadata(map[string]string{"group_name": "已有分组名"}),
 		&User{ID: 23},

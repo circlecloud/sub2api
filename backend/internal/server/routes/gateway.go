@@ -901,6 +901,17 @@ func preferRouteGroupForExtractedModel(
 	applyRouteGroupSelection(c, selectRouteGroupForRequestModel(c.Request.Context(), gatewayHandler, candidates, model))
 }
 
+// Gemini models 在白名单和合成路由解析之前选择协议兼容的已授权分组。
+func geminiModelsGroupMiddleware(resolver *service.CompositeRouteResolver) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		switch c.FullPath() {
+		case "/v1beta/models", "/v1beta/models/:model", "/v1beta/models/*modelAction":
+			preferRouteGroupForGemini(c, resolver)
+		}
+		c.Next()
+	}
+}
+
 // 显式缓存在白名单准入之前选组；资源操作必须先绑定缓存归属组。
 func geminiCachedContentsGroupMiddleware(h *handler.GatewayHandler) gin.HandlerFunc {
 	return func(c *gin.Context) {
@@ -1008,6 +1019,69 @@ func selectRouteGroupForPlatform(candidates []*service.APIKeyGroupSelection, pla
 	return nil
 }
 
+func applyRouteGroupSelection(c *gin.Context, selection *service.APIKeyGroupSelection) {
+	if c == nil || selection == nil || selection.Group == nil || selection.Group.ID <= 0 {
+		return
+	}
+	apiKey, ok := middleware.GetAPIKeyFromContext(c)
+	if !ok || apiKey == nil {
+		return
+	}
+	state, _ := middleware.GetBillingGroupRouteStateFromContext(c)
+	if state != nil && orderedModelRoute(c) {
+		// Inventory is a dispatch hint, not a diagnosis. Keep the first
+		// unprocessed candidate handled by the same protocol implementation.
+		candidates, _ := middleware.GetBillingGroupCandidatesFromContext(c)
+		_, replayCaptured := handler.CompositePlatformRequestModel(c)
+		hasComposite := false
+		for _, candidate := range candidates {
+			if candidate != nil && candidate.Group != nil && candidate.Group.Platform == service.PlatformComposite {
+				hasComposite = true
+				break
+			}
+		}
+		replayCaptured = replayCaptured && hasComposite
+		for _, candidate := range candidates {
+			if candidate == nil || candidate.Group == nil || !candidate.Group.IsActive() || state.SelectionProcessed(candidate) || (replayCaptured && candidate != selection) || !sameRouteDispatchFamily(c, candidate.Group, selection.Group) {
+				continue
+			}
+			if err := middleware.ValidateBillingGroupModelAllowlist(c, candidate.Group); err != nil {
+				state.RecordSelectionFailureFromError(candidate, service.GroupFailurePhaseHandler, err)
+				continue
+			}
+			selection = candidate
+			break
+		}
+		if state.SelectionProcessed(selection) || middleware.ValidateBillingGroupModelAllowlist(c, selection.Group) != nil {
+			return
+		}
+		state.BypassBeforeSelection(selection)
+	}
+	previousGroupID := int64(0)
+	if apiKey.Group != nil {
+		previousGroupID = apiKey.Group.ID
+	}
+	middleware.ApplyAPIKeyBillingGroupSelection(c, apiKey, selection)
+	c.Request = c.Request.WithContext(service.WithCompositeBillingSelection(c.Request.Context(), selection))
+	if previousGroupID != selection.Group.ID {
+		c.Request = c.Request.WithContext(service.ClearCompositeRouteContext(c.Request.Context()))
+	}
+}
+
+func orderedModelRoute(c *gin.Context) bool {
+	if c == nil || c.Request == nil || c.Request.Method != http.MethodPost {
+		return false
+	}
+	path := c.FullPath()
+	if path == "" {
+		path = c.Request.URL.Path
+	}
+	return strings.HasSuffix(path, "/messages") || strings.HasSuffix(path, "/chat/completions") ||
+		strings.HasSuffix(path, "/responses") || strings.Contains(path, "/responses/") ||
+		strings.HasSuffix(path, "/images/generations") || strings.HasSuffix(path, "/images/edits") ||
+		strings.HasSuffix(path, "/embeddings") ||
+		strings.HasSuffix(path, "/models/*modelAction")
+}
 
 func sameRouteDispatchFamily(c *gin.Context, first, second *service.Group) bool {
 	if first.Platform == service.PlatformComposite || second.Platform == service.PlatformComposite {
@@ -1113,6 +1187,10 @@ func compositeTargetPlatformMiddleware(resolver *service.CompositeRouteResolver)
 		resolver = service.NewCompositeRouteResolver(nil)
 	}
 	return func(c *gin.Context) {
+		c.Set(middleware.BillingGroupCompositeResolverKey, resolver)
+		if c.Request != nil {
+			c.Set(middleware.BillingGroupCompositeEndpointKey, compositeRouteEndpointForPath(c.Request.URL.Path))
+		}
 		apiKey, ok := middleware.GetAPIKeyFromContext(c)
 		if !ok || apiKey == nil || apiKey.Group == nil || apiKey.Group.Platform != service.PlatformComposite {
 			c.Next()

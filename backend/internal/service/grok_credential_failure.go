@@ -660,6 +660,7 @@ func (s *OpenAIGatewayService) newGrokCredentialFailover(c *gin.Context, account
 		Message:   class.message,
 	})
 	return &UpstreamFailoverError{
+		Origin:            GatewayFailureOriginLocal,
 		Stage:             GatewayFailureStageAccountAuth,
 		Scope:             class.scope,
 		Reason:            class.reason,

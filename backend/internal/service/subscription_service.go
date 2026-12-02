@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"log"
 	"math/rand/v2"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
@@ -61,10 +63,12 @@ type SubscriptionService struct {
 	redeemRepo           RedeemCodeRepository
 
 	// L1 缓存：加速中间件热路径的订阅查询
-	subCacheL1     *ristretto.Cache
-	subCacheGroup  singleflight.Group
-	subCacheTTL    time.Duration
-	subCacheJitter int // 抖动百分比
+	subCacheL1         *ristretto.Cache
+	subCacheGroup      singleflight.Group
+	subCacheTTL        time.Duration
+	subCacheJitter     int        // 抖动百分比
+	subCacheMu         sync.Mutex // Coordinates invalidation with in-flight cache fills only.
+	subCacheGeneration uint64
 
 	maintenanceQueue *SubscriptionMaintenanceQueue
 	now              func() time.Time
@@ -209,12 +213,30 @@ func (s *SubscriptionService) jitteredTTL(ttl time.Duration) time.Duration {
 	return time.Duration(float64(ttl) * factor)
 }
 
-// InvalidateSubCache 失效指定用户+分组的订阅 L1 缓存
-func (s *SubscriptionService) InvalidateSubCache(userID, groupID int64) {
-	if s.subCacheL1 == nil {
+// InvalidateGroupSubscriptions refreshes only users holding active subscriptions
+// of the changed original group. Both removed and added target scopes share this key.
+func (s *SubscriptionService) InvalidateGroupSubscriptions(ctx context.Context, groupID int64) {
+	if s == nil || s.userSubRepo == nil {
 		return
 	}
-	s.subCacheL1.Del(subCacheKey(userID, groupID))
+	userIDs, err := s.userSubRepo.ListActiveUserIDsByGroupID(ctx, groupID)
+	if err != nil {
+		log.Printf("[SubscriptionCache] enumerate group subscriptions failed group_id=%d err=%v", groupID, err)
+		return
+	}
+	for _, userID := range userIDs {
+		if err := s.invalidateSubscriptionCaches(userID, groupID); err != nil {
+			log.Printf("[SubscriptionCache] group invalidation failed user_id=%d group_id=%d err=%v", userID, groupID, err)
+		}
+		if s.authCacheInvalidator != nil {
+			s.authCacheInvalidator.InvalidateAuthCacheByUserID(ctx, userID)
+		}
+	}
+}
+
+// InvalidateSubCache 失效指定用户+分组的订阅 L1 缓存
+func (s *SubscriptionService) InvalidateSubCache(userID, groupID int64) {
+	s.invalidateSubCacheKeySync(subCacheKey(userID, groupID))
 }
 
 // InvalidateSubCacheSync 失效订阅 L1 缓存并等待 Ristretto 删除操作生效。
@@ -223,11 +245,23 @@ func (s *SubscriptionService) InvalidateSubCacheSync(userID, groupID int64) {
 }
 
 func (s *SubscriptionService) invalidateSubCacheKeySync(key string) {
-	if s.subCacheL1 == nil {
-		return
+	s.subCacheMu.Lock()
+	defer s.subCacheMu.Unlock()
+	s.subCacheGeneration++
+	s.subCacheGroup.Forget(key)
+	// Existing notifications contain userID:groupID; invalidate the same user's
+	// qualification list without broadcasting a new cache protocol.
+	parts := strings.Split(key, ":")
+	userKey := key
+	if len(parts) == 3 {
+		userKey = parts[0] + ":" + parts[1] + ":candidates"
 	}
-	s.subCacheL1.Del(key)
-	s.subCacheL1.Wait()
+	s.subCacheGroup.Forget(userKey)
+	if s.subCacheL1 != nil {
+		s.subCacheL1.Del(key)
+		s.subCacheL1.Del(userKey)
+		s.subCacheL1.Wait()
+	}
 }
 
 // StartSubCacheInvalidationSubscriber 启动跨实例订阅 L1 缓存失效订阅。
@@ -1387,6 +1421,70 @@ func (s *SubscriptionService) GetActiveSubscription(ctx context.Context, userID,
 	return &cp, nil
 }
 
+// ListBillingSubscriptions caches qualification data, never a selected payer or
+// authoritative usage. Returned objects own all of their mutable data.
+func (s *SubscriptionService) ListBillingSubscriptions(ctx context.Context, userID int64) ([]UserSubscription, error) {
+	key := "sub:" + strconv.FormatInt(userID, 10) + ":candidates"
+	if s.subCacheL1 != nil {
+		if value, ok := s.subCacheL1.Get(key); ok {
+			if subs, ok := value.([]UserSubscription); ok {
+				return cloneBillingSubscriptions(subs), nil
+			}
+		}
+	}
+	value, err, _ := s.subCacheGroup.Do(key, func() (any, error) {
+		s.subCacheMu.Lock()
+		// A previous flight may have filled the cache after the outer miss.
+		if s.subCacheL1 != nil {
+			if value, ok := s.subCacheL1.Get(key); ok {
+				if subs, ok := value.([]UserSubscription); ok {
+					s.subCacheMu.Unlock()
+					return subs, nil
+				}
+			}
+		}
+		generation := s.subCacheGeneration
+		s.subCacheMu.Unlock()
+		subs, err := s.userSubRepo.ListActiveByUserID(ctx, userID)
+		if err != nil {
+			return nil, err
+		}
+		subs = cloneBillingSubscriptions(subs)
+		s.subCacheMu.Lock()
+		defer s.subCacheMu.Unlock()
+		if s.subCacheL1 != nil && generation == s.subCacheGeneration {
+			s.subCacheL1.SetWithTTL(key, subs, 1, s.jitteredTTL(s.subCacheTTL))
+			s.subCacheL1.Wait()
+		}
+		return subs, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return cloneBillingSubscriptions(value.([]UserSubscription)), nil
+}
+
+func cloneBillingSubscriptions(subs []UserSubscription) []UserSubscription {
+	out := make([]UserSubscription, len(subs))
+	for i := range subs {
+		out[i] = subs[i]
+		out[i].DailyWindowStart = cloneGroupValuePointer(subs[i].DailyWindowStart)
+		out[i].WeeklyWindowStart = cloneGroupValuePointer(subs[i].WeeklyWindowStart)
+		out[i].MonthlyWindowStart = cloneGroupValuePointer(subs[i].MonthlyWindowStart)
+		out[i].AssignedBy = cloneGroupValuePointer(subs[i].AssignedBy)
+		out[i].DeletedAt = cloneGroupValuePointer(subs[i].DeletedAt)
+		out[i].User, out[i].AssignedByUser = nil, nil
+		if g := subs[i].Group; g != nil {
+			out[i].Group = &Group{ID: g.ID, Name: g.Name, Status: g.Status,
+				SubscriptionType: g.SubscriptionType, Extra: g.Extra.Clone(),
+				DailyLimitUSD:   cloneGroupValuePointer(g.DailyLimitUSD),
+				WeeklyLimitUSD:  cloneGroupValuePointer(g.WeeklyLimitUSD),
+				MonthlyLimitUSD: cloneGroupValuePointer(g.MonthlyLimitUSD)}
+		}
+	}
+	return out
+}
+
 // ListUserSubscriptions 获取用户的所有订阅
 func (s *SubscriptionService) ListUserSubscriptions(ctx context.Context, userID int64) ([]UserSubscription, error) {
 	subs, err := s.userSubRepo.ListByUserID(ctx, userID)
@@ -1395,6 +1493,9 @@ func (s *SubscriptionService) ListUserSubscriptions(ctx context.Context, userID 
 	}
 	normalizeExpiredWindows(subs)
 	normalizeSubscriptionStatus(subs)
+	if err := s.hydrateSubscriptionDisplay(ctx, subs); err != nil {
+		return nil, err
+	}
 	return subs, nil
 }
 
@@ -1405,6 +1506,9 @@ func (s *SubscriptionService) ListActiveUserSubscriptions(ctx context.Context, u
 		return nil, err
 	}
 	normalizeExpiredWindows(subs)
+	if err := s.hydrateSubscriptionDisplay(ctx, subs); err != nil {
+		return nil, err
+	}
 	return subs, nil
 }
 
@@ -1417,6 +1521,9 @@ func (s *SubscriptionService) ListGroupSubscriptions(ctx context.Context, groupI
 	}
 	normalizeExpiredWindows(subs)
 	normalizeSubscriptionStatus(subs)
+	if err := s.hydrateSubscriptionDisplay(ctx, subs); err != nil {
+		return nil, nil, err
+	}
 	return subs, pag, nil
 }
 
@@ -1429,7 +1536,20 @@ func (s *SubscriptionService) List(ctx context.Context, page, pageSize int, user
 	}
 	normalizeExpiredWindows(subs)
 	normalizeSubscriptionStatus(subs)
+	if err := s.hydrateSubscriptionDisplay(ctx, subs); err != nil {
+		return nil, nil, err
+	}
 	return subs, pag, nil
+}
+
+func (s *SubscriptionService) hydrateSubscriptionDisplay(ctx context.Context, subs []UserSubscription) error {
+	groups := make([]*Group, 0, len(subs))
+	for i := range subs {
+		if subs[i].Group != nil {
+			groups = append(groups, subs[i].Group)
+		}
+	}
+	return HydrateSubscriptionUsableGroups(ctx, s.groupRepo, groups...)
 }
 
 // normalizeExpiredWindows 将已过期窗口的数据清零（仅影响返回数据，不影响数据库）
@@ -1891,6 +2011,9 @@ func (s *SubscriptionService) GetSubscriptionProgress(ctx context.Context, subsc
 		}
 	}
 
+	if err := HydrateSubscriptionUsableGroups(ctx, s.groupRepo, group); err != nil {
+		return nil, err
+	}
 	return s.calculateProgress(sub, group), nil
 }
 
@@ -1997,6 +2120,9 @@ func (s *SubscriptionService) GetUserSubscriptionsWithProgress(ctx context.Conte
 		return nil, err
 	}
 
+	if err := s.hydrateSubscriptionDisplay(ctx, subs); err != nil {
+		return nil, err
+	}
 	progresses := make([]SubscriptionProgress, 0, len(subs))
 	for i := range subs {
 		sub := &subs[i]

@@ -8,6 +8,40 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestGroupExtraUsableGroupsPatchRoundTrip(t *testing.T) {
+	var base GroupExtra
+	require.NoError(t, json.Unmarshal([]byte(`{"future":1,"subscription":{"future_key":2,"usable_group_ids":[4,5,4]}}`), &base))
+	require.Equal(t, []int64{4, 5}, base.Subscription.UsableGroupIDs)
+	omitted := base.MergeManaged(GroupExtra{Subscription: &GroupSubscriptionExtra{ResetType: SubscriptionResetTypeCalendar}})
+	require.Equal(t, []int64{4, 5}, omitted.Subscription.UsableGroupIDs)
+	cloned := omitted.Clone()
+	cloned.Subscription.UsableGroupIDs[0] = 99
+	require.Equal(t, int64(4), omitted.Subscription.UsableGroupIDs[0])
+	var patch GroupExtra
+	require.NoError(t, json.Unmarshal([]byte(`{"subscription":{"usable_group_ids":[]}}`), &patch))
+	cleared := base.MergeManaged(patch)
+	require.NotNil(t, cleared.Subscription.UsableGroupIDs)
+	require.Empty(t, cleared.Subscription.UsableGroupIDs)
+	raw, err := json.Marshal(cleared)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"future":1,"subscription":{"future_key":2,"usable_group_ids":[]}}`, string(raw))
+	var restored GroupExtra
+	require.NoError(t, json.Unmarshal(raw, &restored))
+	require.NotNil(t, restored.Subscription.UsableGroupIDs)
+}
+
+func TestGroupExtraUsableGroupsRejectInvalidValues(t *testing.T) {
+	for _, value := range []string{`null`, `{}`, `true`, `"1"`, `[0]`, `[-1]`, `[1.5]`, `["1"]`, `[null]`} {
+		t.Run(value, func(t *testing.T) {
+			var extra GroupExtra
+			require.Error(t, json.Unmarshal([]byte(`{"subscription":{"usable_group_ids":`+value+`}}`), &extra))
+		})
+	}
+	var omitted GroupExtra
+	require.NoError(t, json.Unmarshal([]byte(`{"subscription":{}}`), &omitted))
+	require.Nil(t, omitted.Subscription.UsableGroupIDs)
+}
+
 func TestGroupExtraImageTokenBillingPatchRoundTrip(t *testing.T) {
 	var base GroupExtra
 	require.NoError(t, json.Unmarshal([]byte(`{"future":1,"subscription":{"future_key":2}}`), &base))

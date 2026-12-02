@@ -1296,6 +1296,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				selection.ReleaseFunc = nil
 			}
 			lastFailoverErr = &service.UpstreamFailoverError{
+				Origin:           service.GatewayFailureOriginLocal,
 				StatusCode:       http.StatusBadRequest,
 				Stage:            service.GatewayFailureStageInference,
 				Scope:            service.GatewayFailureScopeRequest,
@@ -6752,6 +6753,10 @@ func shouldEmitOpenAIResponsesFailoverAsSSE(streamStarted, reqStream bool, failo
 }
 
 func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverErr *service.UpstreamFailoverError, streamStarted bool) {
+	if billingGroupValidationFailure(c) != nil {
+		h.handleOpenAIMultiGroupRouteUnavailable(c, streamStarted)
+		return
+	}
 	if failoverErr == nil {
 		h.handleFailoverExhaustedSimple(c, http.StatusBadGateway, streamStarted)
 		return

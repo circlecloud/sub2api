@@ -47,6 +47,39 @@ func (s *GroupRepoSuite) SetupTest() {
 	s.repo = newGroupRepositoryWithSQL(tx.Client(), tx)
 }
 
+func (s *GroupRepoSuite) TestUsableGroupScopePreservesExtraAndBatchReads() {
+	g := &service.Group{Name: "scope-source", Platform: service.PlatformOpenAI, Status: service.StatusActive, RateMultiplier: 1, SubscriptionType: service.SubscriptionTypeSubscription}
+	s.Require().NoError(s.repo.Create(s.ctx, g))
+	_, err := s.tx.ExecContext(s.ctx, `UPDATE groups SET extra = '{"future":true,"subscription":{"reset_type":"calendar","concurrency":7,"actual_cost_multiplier":1.5,"future_key":"keep"}}'::jsonb WHERE id=$1`, g.ID)
+	s.Require().NoError(err)
+	s.Require().NoError(s.repo.MergeSubscriptionUsableGroups(s.ctx, g.ID, []int64{23, 24, 23}))
+	groups, err := s.repo.GetByIDs(s.ctx, []int64{g.ID})
+	s.Require().NoError(err)
+	s.Require().Len(groups, 1)
+	s.Require().Equal([]int64{23, 24}, groups[0].Extra.Subscription.UsableGroupIDs)
+	raw, err := json.Marshal(groups[0].Extra)
+	s.Require().NoError(err)
+	s.Require().JSONEq(`{"future":true,"subscription":{"reset_type":"calendar","concurrency":7,"actual_cost_multiplier":1.5,"future_key":"keep","usable_group_ids":[23,24]}}`, string(raw))
+	s.Require().NoError(s.repo.MergeSubscriptionUsableGroups(s.ctx, g.ID, []int64{}))
+	groups, err = s.repo.GetByIDs(s.ctx, []int64{g.ID})
+	s.Require().NoError(err)
+	s.Require().NotNil(groups[0].Extra.Subscription.UsableGroupIDs)
+	s.Require().Empty(groups[0].Extra.Subscription.UsableGroupIDs)
+}
+
+func (s *GroupRepoSuite) TestUsableGroupScopeUsesTransactionContext() {
+	g := &service.Group{Name: "scope-tx", Platform: service.PlatformOpenAI, Status: service.StatusActive, RateMultiplier: 1}
+	s.Require().NoError(s.repo.Create(s.ctx, g))
+	_, err := s.tx.ExecContext(s.ctx, "SAVEPOINT scope_patch")
+	s.Require().NoError(err)
+	s.Require().NoError(s.repo.MergeSubscriptionUsableGroups(s.ctx, g.ID, []int64{32}))
+	_, err = s.tx.ExecContext(s.ctx, "ROLLBACK TO SAVEPOINT scope_patch")
+	s.Require().NoError(err)
+	groups, err := s.repo.GetByIDs(s.ctx, []int64{g.ID})
+	s.Require().NoError(err)
+	s.Require().Nil(groups[0].Extra.Subscription.UsableGroupIDs)
+}
+
 func TestGroupRepoSuite(t *testing.T) {
 	suite.Run(t, new(GroupRepoSuite))
 }

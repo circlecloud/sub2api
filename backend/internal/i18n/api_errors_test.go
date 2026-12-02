@@ -9,6 +9,32 @@ import (
 	i18nresources "github.com/Wei-Shaw/sub2api/resources/i18n"
 )
 
+func TestLocalizeBillingMessageSubscriptionFunding(t *testing.T) {
+	for _, language := range []string{"zh-CN", "en-US"} {
+		t.Run(language, func(t *testing.T) {
+			req, _ := http.NewRequest(http.MethodGet, "/v1/test", nil)
+			req.Header.Set("Accept-Language", language)
+			metadata := map[string]string{"funding_message": "余额不足，请充值或等待订阅额度重置", "funding_reasons": "订阅 A：日额度已达上限; 账户余额不足", "funding_reasons_en": "Subscription A: daily quota reached; Account balance insufficient"}
+			got := LocalizeBillingMessage(req, "INSUFFICIENT_BALANCE", "", metadata, "fallback")
+			if language == "en-US" {
+				if !strings.Contains(got, "wait for subscription quota to reset") || !strings.Contains(got, "Subscription A: daily quota reached") || strings.Contains(got, "余额") {
+					t.Fatalf("English funding error = %q", got)
+				}
+			} else if !strings.Contains(got, "等待订阅额度重置") || !strings.Contains(got, "订阅 A：日额度已达上限") {
+				t.Fatalf("Chinese funding error = %q", got)
+			}
+			without := LocalizeBillingMessage(req, "INSUFFICIENT_BALANCE", "", nil, "fallback")
+			if without != billingMessages[preferredAPILanguage(req)].insufficientBalance {
+				t.Fatalf("ordinary balance error changed: %q", without)
+			}
+			delete(metadata, "funding_reasons_en")
+			if language == "en-US" && strings.Contains(LocalizeBillingMessage(req, "INSUFFICIENT_BALANCE", "", metadata, "fallback"), "订阅") {
+				t.Fatal("missing translated detail must not force Chinese into an English response")
+			}
+		})
+	}
+}
+
 func TestLoadBillingMessagesFromResources(t *testing.T) {
 	if _, err := fs.Stat(i18nresources.FS, "zh-CN.yaml"); err != nil {
 		t.Fatalf("zh-CN.yaml missing: %v", err)

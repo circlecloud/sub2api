@@ -563,7 +563,16 @@ export type SubscriptionType = 'standard' | 'subscription'
 
 export type SubscriptionResetType = 'request' | 'calendar' | 'purchase'
 
+export interface SubscriptionUsableGroup {
+  id: number
+  name: string
+  platform: string
+  status: string
+  rate_multiplier?: number | null
+}
+
 export interface GroupSubscriptionExtra {
+  usable_group_ids?: number[]
   reset_type?: SubscriptionResetType
   concurrency?: number
   actual_cost_multiplier?: number | null
@@ -2330,6 +2339,7 @@ export interface UsageLog {
   upstream_usage_source?: string | null
   context_usage_percentage?: number | null
   billing_type: number
+  subscription_group_name?: string | null
 
   request_type?: UsageRequestType
   stream: boolean
@@ -2789,6 +2799,8 @@ export interface ChangePasswordRequest {
 export type SubscriptionStatus = 'active' | 'expired' | 'suspended' | 'revoked'
 
 export interface UserSubscription {
+  usable_group_ids?: number[]
+  usable_groups?: SubscriptionUsableGroup[]
   id: number
   user_id: number
   group_id: number
@@ -2936,6 +2948,7 @@ export interface UsageQueryParams {
   stream?: boolean
   native_compaction_v2?: boolean | null
   billing_type?: number | null
+  subscription_group_id?: number
   billing_mode?: string | null
   start_date?: string
   end_date?: string

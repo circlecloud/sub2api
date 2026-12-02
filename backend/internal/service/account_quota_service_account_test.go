@@ -133,16 +133,20 @@ func (s *accountQuotaIncrementRepoStub) IncrementQuotaUsed(_ context.Context, _ 
 	return nil
 }
 
-func TestPostUsageBillingLegacyAccumulatesServiceAccountQuota(t *testing.T) {
+func TestApplyUsageBillingAccumulatesServiceAccountQuota(t *testing.T) {
 	repo := &accountQuotaIncrementRepoStub{}
-	postUsageBilling(context.Background(), &postUsageBillingParams{
+	ledger := &openAIRecordUsageBillingRepoStub{accountRepo: func() AccountRepository { return repo }}
+	_, applied, err := applyUsageBilling(context.Background(), "req-sa-quota", &UsageLog{}, &postUsageBillingParams{
 		Cost:                  &CostBreakdown{TotalCost: 2},
 		User:                  &User{ID: 7},
 		APIKey:                &APIKey{ID: 13},
 		Account:               &Account{ID: 9, Platform: PlatformGemini, Type: AccountTypeServiceAccount, Extra: map[string]any{"quota_limit": 100.0}},
 		AccountRateMultiplier: 1.25,
-	}, &billingDeps{accountRepo: repo})
+	}, &billingDeps{deferredService: &DeferredService{}}, ledger)
 
+	require.NoError(t, err)
+	require.True(t, applied)
+	require.Equal(t, 1, ledger.calls)
 	require.Len(t, repo.calls, 1)
 	require.InDelta(t, 2.5, repo.calls[0], 1e-9)
 }

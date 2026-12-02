@@ -13,6 +13,13 @@ const { updatePlan, createPlan, showError, showSuccess, authState } = vi.hoisted
   authState: { isSimpleMode: false },
 }))
 
+vi.mock('@/api/admin/payment', () => {
+  const adminPaymentAPI = { updatePlan, createPlan }
+  return { adminPaymentAPI, default: adminPaymentAPI }
+})
+
+vi.mock('@/stores', () => ({ useAuthStore: () => authState }))
+
 vi.mock('@/stores/app', () => ({
   useAppStore: () => ({
     showError,
@@ -80,6 +87,32 @@ const SelectStub = defineComponent({
   `,
 })
 
+const GroupSelectorStub = defineComponent({
+  name: 'GroupSelectorStub',
+  props: {
+    modelValue: { type: Array, default: () => [] },
+    groups: { type: Array, default: () => [] },
+    label: String,
+  },
+  emits: ['update:modelValue'],
+  setup(props, { emit }) {
+    const onChange = (id: number, event: Event) => {
+      const ids = props.modelValue as number[]
+      const checked = (event.target as HTMLInputElement).checked
+      emit('update:modelValue', checked ? [...ids, id] : ids.filter(value => value !== id))
+    }
+    return { onChange }
+  },
+  template: `
+    <div>
+      <label v-for="group in groups" :key="group.id">
+        <input type="checkbox" :value="group.id" :checked="modelValue.includes(group.id)" @change="onChange(group.id, $event)" />
+        {{ group.name }}
+      </label>
+    </div>
+  `,
+})
+
 const groupFixture = (overrides: Partial<AdminGroup>): AdminGroup => ({
   id: 1,
   name: 'OpenAI',
@@ -138,6 +171,7 @@ function mountDialog({
         Select: SelectStub,
         Icon: true,
         GroupBadge: true,
+        GroupSelector: GroupSelectorStub,
       },
     },
   })

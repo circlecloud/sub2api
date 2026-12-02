@@ -594,6 +594,7 @@ func writeAntigravityCompatStreamError(
 func antigravityCompatEmptyStreamError() error {
 	logger.LegacyPrintf("service.antigravity_gateway", "Empty Antigravity compatibility stream, triggering failover")
 	return &UpstreamFailoverError{
+		Origin:                 GatewayFailureOriginUpstream,
 		StatusCode:             http.StatusBadGateway,
 		ResponseBody:           []byte(`{"error":"empty stream response from upstream"}`),
 		RetryableOnSameAccount: true,

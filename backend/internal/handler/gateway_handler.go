@@ -428,6 +428,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					failoverClientGone(c)
 					return
 				default: // FailoverExhausted
+					terminalErr := billingGroupSelectionFailoverCause(err, fs.LastFailoverErr)
 					if advanceMessagesBillingGroup(terminalErr) {
 						fs = NewFailoverState(h.maxAccountSwitchesGemini, false)
 						continue
@@ -457,7 +458,11 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						selection.ReleaseFunc()
 					}
 					if reqStream {
-						sendMockInterceptStream(c, reqModel, interceptType)
+						func() {
+							restoreWriter := h.wrapGatewayStreamInitialEvents(c, true)
+							defer restoreWriter()
+							sendMockInterceptStream(c, reqModel, interceptType)
+						}()
 					} else {
 						sendMockInterceptResponse(c, reqModel, interceptType)
 					}
@@ -566,21 +571,26 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			}
 			// 记录 Forward 前已写入字节数，Forward 后若增加则说明 SSE 内容已发，禁止 failover
 			writerSizeBeforeForward := c.Writer.Size()
-			if account.Platform == service.PlatformAntigravity {
-				result, err = h.antigravityGatewayService.ForwardGemini(
-					requestCtx,
-					c,
-					account,
-					reqModel,
-					"generateContent",
-					reqStream,
-					body,
-					hasBoundSession,
-					service.WithForwardGeminiSession(derefGroupID(apiKey.GroupID), sessionKey),
-				)
-			} else {
-				result, err = h.geminiCompatService.Forward(requestCtx, c, account, body)
-			}
+			setContextLatencyMsIfAbsent(c, service.OpsRoutingLatencyMsKey, time.Since(routingStart).Milliseconds())
+			func() {
+				restoreWriter := h.wrapGatewayStreamInitialEvents(c, reqStream)
+				defer restoreWriter()
+				if account.Platform == service.PlatformAntigravity {
+					result, err = h.antigravityForwarder(account).ForwardGemini(
+						antigravityForwardContext(requestCtx, account, apiKey.GroupID),
+						c,
+						account,
+						reqModel,
+						"generateContent",
+						reqStream,
+						body,
+						hasBoundSession,
+						service.WithForwardGeminiSession(derefGroupID(apiKey.GroupID), sessionKey),
+					)
+				} else {
+					result, err = h.geminiCompatService.Forward(requestCtx, c, account, body)
+				}
+			}()
 			if accountReleaseFunc != nil {
 				accountReleaseFunc()
 			}
@@ -809,6 +819,7 @@ billingGroupLoop:
 					failoverClientGone(c)
 					return
 				default: // FailoverExhausted
+					terminalErr := billingGroupSelectionFailoverCause(err, fs.LastFailoverErr)
 					recordCurrentBillingGroupAccountFailure(c, terminalErr, streamStarted, false)
 					if tryAdvanceAPIKeyToNextBillingGroupValidated(c, &currentAPIKey, &currentSubscription, terminalErr, streamStarted, false, func(nextKey *service.APIKey, nextSub *service.UserSubscription) error {
 						return h.billingCacheService.CheckBillingEligibility(c.Request.Context(), nextKey.User, nextKey, nextKey.Group, nextSub, service.QuotaPlatform(c.Request.Context(), nextKey))
@@ -862,7 +873,11 @@ billingGroupLoop:
 						selection.ReleaseFunc()
 					}
 					if reqStream {
-						sendMockInterceptStream(c, reqModel, interceptType)
+						func() {
+							restoreWriter := h.wrapGatewayStreamInitialEvents(c, true)
+							defer restoreWriter()
+							sendMockInterceptStream(c, reqModel, interceptType)
+						}()
 					} else {
 						sendMockInterceptResponse(c, reqModel, interceptType)
 					}
@@ -1065,12 +1080,30 @@ billingGroupLoop:
 			}
 			// 记录 Forward 前已写入字节数，Forward 后若增加则说明 SSE 内容已发，禁止 failover
 			writerSizeBeforeForward := c.Writer.Size()
-			if account.Platform == service.PlatformAntigravity && account.Type != service.AccountTypeAPIKey {
-				result, err = h.antigravityGatewayService.Forward(requestCtx, c, account, attemptBody, hasBoundSession)
-			} else {
-				result, err = h.gatewayService.Forward(requestCtx, c, account, attemptParsedReq)
+			if account.Platform == service.PlatformKiro && h.kiroGatewayService == nil {
+				reqLog.Error("gateway.kiro_gateway_service_missing", zap.Int64("account_id", account.ID))
+				if queueRelease != nil {
+					queueRelease()
+				}
+				attemptParsedReq.OnUpstreamAccepted = nil
+				if accountReleaseFunc != nil {
+					accountReleaseFunc()
+				}
+				h.handleStreamingAwareError(c, http.StatusInternalServerError, "api_error", "Kiro gateway service is not configured", streamStarted)
+				return
 			}
 			setContextLatencyMsIfAbsent(c, service.OpsRoutingLatencyMsKey, time.Since(routingStart).Milliseconds())
+			func() {
+				restoreWriter := h.wrapGatewayStreamInitialEvents(c, reqStream)
+				defer restoreWriter()
+				if account.Platform == service.PlatformKiro {
+					kiroParsedReq := kiro.AnthropicRequest{Model: attemptParsedReq.Model, OriginalModel: reqModel, MaxTokens: attemptParsedReq.MaxTokens}
+					result, err = h.kiroGatewayService.ForwardAnthropic(service.WithKiroCacheKey(requestCtx, sessionHash), c, account, attemptBody, kiroParsedReq, hasBoundSession)
+				} else if account.Platform == service.PlatformAntigravity && account.Type != service.AccountTypeAPIKey {
+				} else {
+					result, err = h.gatewayService.Forward(requestCtx, c, account, attemptParsedReq)
+				}
+			}()
 
 			// 兜底释放串行锁（正常情况已通过回调提前释放）
 			if queueRelease != nil {
@@ -1168,9 +1201,20 @@ billingGroupLoop:
 							_ = h.antigravityGatewayService.WriteMappedClaudeError(c, account, promptTooLongErr.StatusCode, promptTooLongErr.RequestID, promptTooLongErr.Body)
 							return
 						}
+						previousSelection, _ := middleware2.GetBillingGroupSelectionFromContext(c)
+						fallbackSelection, selectionErr := previousSelection.SelectFallbackGroup(c.Request.Context(), apiKey.User, fallbackGroup)
+						if selectionErr != nil {
+							status, code, message, reason, metadata, retryAfter := billingErrorDetailsWithMetadata(c.Request, selectionErr)
+							if retryAfter > 0 {
+								c.Header("Retry-After", strconv.Itoa(retryAfter))
+							}
+							h.handleStreamingAwareErrorWithMetadata(c, status, code, message, reason, metadata, streamStarted)
+							return
+						}
 						fallbackAPIKey := cloneAPIKeyWithGroup(apiKey, fallbackGroup)
-						if err := h.billingCacheService.CheckBillingEligibility(c.Request.Context(), fallbackAPIKey.User, fallbackAPIKey, fallbackGroup, nil, service.PlatformFromAPIKey(fallbackAPIKey)); err != nil {
-							status, code, message, retryAfter := billingErrorDetails(err)
+						fallbackAPIKey.BillingSubscriptionCandidates = fallbackSelection.SubscriptionCandidates
+						if err := h.billingCacheService.CheckBillingEligibility(c.Request.Context(), fallbackAPIKey.User, fallbackAPIKey, fallbackGroup, fallbackSelection.Subscription, service.PlatformFromAPIKey(fallbackAPIKey)); err != nil {
+							status, code, message, reason, metadata, retryAfter := billingErrorDetailsWithMetadata(c.Request, err)
 							if retryAfter > 0 {
 								c.Header("Retry-After", strconv.Itoa(retryAfter))
 							}
@@ -1181,6 +1225,12 @@ billingGroupLoop:
 						ctx := context.WithValue(c.Request.Context(), ctxkey.ForcePlatform, "")
 						c.Request = c.Request.WithContext(ctx)
 						applyFallbackGroupContext(c, fallbackAPIKey)
+						applyBillingGroupContext(c, fallbackAPIKey, fallbackSelection)
+						if err := refreshBillingGroupInflightReservation(c, fallbackAPIKey, fallbackSelection.Subscription); err != nil {
+							status, code, message, reason, metadata, _ := billingErrorDetailsWithMetadata(c.Request, err)
+							h.handleStreamingAwareErrorWithMetadata(c, status, code, message, reason, metadata, streamStarted)
+							return
+						}
 						currentAPIKey = fallbackAPIKey
 						currentSubscription = fallbackSelection.Subscription
 						platform = fallbackGroup.Platform
@@ -2306,6 +2356,10 @@ func failoverClientStatusCode(failoverErr *service.UpstreamFailoverError) int {
 }
 
 func (h *GatewayHandler) handleFailoverExhausted(c *gin.Context, failoverErr *service.UpstreamFailoverError, platform string, streamStarted bool) {
+	if billingGroupValidationFailure(c) != nil {
+		h.handleMultiGroupRouteUnavailable(c, streamStarted)
+		return
+	}
 	statusCode := failoverErr.StatusCode
 	clientStatusCode := failoverClientStatusCode(failoverErr)
 	responseBody := failoverErr.ResponseBody

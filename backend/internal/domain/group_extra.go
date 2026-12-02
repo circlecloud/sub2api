@@ -24,6 +24,7 @@ type GroupExtra struct {
 }
 
 type GroupSubscriptionExtra struct {
+	UsableGroupIDs          []int64               `json:"usable_group_ids,omitempty"`
 	ResetType               SubscriptionResetType `json:"reset_type,omitempty"`
 	Concurrency             *int                  `json:"concurrency,omitempty"`
 	ActualCostMultiplier    *float64              `json:"actual_cost_multiplier,omitempty"`
@@ -83,6 +84,7 @@ func (e GroupExtra) MarshalJSON() ([]byte, error) {
 
 func (e *GroupSubscriptionExtra) UnmarshalJSON(data []byte) error {
 	e.ResetType = ""
+	e.UsableGroupIDs = nil
 	e.Concurrency = nil
 	e.ActualCostMultiplier = nil
 	e.actualCostMultiplierSet = false
@@ -95,6 +97,20 @@ func (e *GroupSubscriptionExtra) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	e.unknown = raw
+	if value, ok := raw["usable_group_ids"]; ok {
+		if string(value) == "null" {
+			return errors.New("subscription.usable_group_ids must be an array of positive integers")
+		}
+		if err := json.Unmarshal(value, &e.UsableGroupIDs); err != nil {
+			return fmt.Errorf("decode subscription.usable_group_ids: %w", err)
+		}
+		ids, err := NormalizeUsableGroupIDs(e.UsableGroupIDs)
+		if err != nil {
+			return err
+		}
+		e.UsableGroupIDs = ids
+		delete(e.unknown, "usable_group_ids")
+	}
 	if value, ok := raw["reset_type"]; ok {
 		if err := json.Unmarshal(value, &e.ResetType); err != nil {
 			return err
@@ -127,6 +143,13 @@ func (e *GroupSubscriptionExtra) UnmarshalJSON(data []byte) error {
 
 func (e GroupSubscriptionExtra) MarshalJSON() ([]byte, error) {
 	raw := cloneRawMap(e.unknown)
+	if e.UsableGroupIDs != nil {
+		value, err := json.Marshal(e.UsableGroupIDs)
+		if err != nil {
+			return nil, err
+		}
+		raw["usable_group_ids"] = value
+	}
 	if e.ResetType != "" {
 		value, _ := json.Marshal(e.ResetType)
 		raw["reset_type"] = value
@@ -140,6 +163,26 @@ func (e GroupSubscriptionExtra) MarshalJSON() ([]byte, error) {
 		raw["actual_cost_multiplier"] = value
 	}
 	return json.Marshal(raw)
+}
+
+// NormalizeUsableGroupIDs validates and deduplicates a patch without losing
+// the distinction between omission and an explicitly empty list.
+func NormalizeUsableGroupIDs(ids []int64) ([]int64, error) {
+	if ids == nil {
+		return nil, nil
+	}
+	out := make([]int64, 0, len(ids))
+	seen := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		if id <= 0 {
+			return nil, errors.New("subscription.usable_group_ids must contain positive integers")
+		}
+		if !seen[id] {
+			out = append(out, id)
+			seen[id] = true
+		}
+	}
+	return out, nil
 }
 
 func cloneRawMap(src map[string]json.RawMessage) map[string]json.RawMessage {
@@ -158,6 +201,9 @@ func (e GroupExtra) Clone() GroupExtra {
 	}
 	if e.Subscription != nil {
 		subscription := *e.Subscription
+		if e.Subscription.UsableGroupIDs != nil {
+			subscription.UsableGroupIDs = append([]int64{}, e.Subscription.UsableGroupIDs...)
+		}
 		subscription.unknown = cloneRawMap(e.Subscription.unknown)
 		if e.Subscription.Concurrency != nil {
 			value := *e.Subscription.Concurrency
@@ -209,6 +255,9 @@ func (e GroupExtra) Validate() error {
 	if e.Subscription == nil {
 		return nil
 	}
+	if _, err := NormalizeUsableGroupIDs(e.Subscription.UsableGroupIDs); err != nil {
+		return err
+	}
 	if e.Subscription.ResetType != "" && e.Subscription.ResetType != SubscriptionResetTypeRequest && e.Subscription.ResetType != SubscriptionResetTypeCalendar && e.Subscription.ResetType != SubscriptionResetTypePurchase {
 		return errors.New("subscription.reset_type must be request, calendar, or purchase")
 	}
@@ -237,6 +286,15 @@ func (e GroupExtra) MergeManaged(patch GroupExtra) GroupExtra {
 	}
 	if out.Subscription == nil {
 		out.Subscription = &GroupSubscriptionExtra{}
+	}
+	if patch.Subscription.UsableGroupIDs != nil {
+		// Keep invalid programmatic input visible to Validate rather than turning
+		// it into an empty scope. API patches are validated before this merge.
+		ids, err := NormalizeUsableGroupIDs(patch.Subscription.UsableGroupIDs)
+		if err != nil {
+			ids = append([]int64{}, patch.Subscription.UsableGroupIDs...)
+		}
+		out.Subscription.UsableGroupIDs = ids
 	}
 	if patch.Subscription.ResetType != "" {
 		out.Subscription.ResetType = patch.Subscription.ResetType

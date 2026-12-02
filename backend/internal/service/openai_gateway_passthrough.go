@@ -2554,6 +2554,7 @@ func (s *OpenAIGatewayService) applyOpenAIStream429AccountEffect(
 	canonicalModel string,
 ) (*UpstreamFailoverError, bool) {
 	if failoverErr == nil {
+		failoverErr = &UpstreamFailoverError{Origin: GatewayFailureOriginUpstream, StatusCode: statusCode}
 	}
 	if account == nil || account.Platform != PlatformOpenAI || len(payload) == 0 || statusCode != http.StatusTooManyRequests {
 		return failoverErr, false
@@ -2606,6 +2607,7 @@ func (s *OpenAIGatewayService) finalizeOpenAIStream429AccountEffectAfterOutput(
 		payload,
 		imageIntent,
 		&UpstreamFailoverError{
+			Origin:          GatewayFailureOriginUpstream,
 			StatusCode:      statusCode,
 			ResponseBody:    append([]byte(nil), payload...),
 			ResponseHeaders: headers.Clone(),

@@ -49,7 +49,9 @@ func (s *GeminiMessagesCompatService) handleUpstreamTransportError(ctx context.C
 		tempUnscheduleAccountForTransportError(ctx, s.accountRepo, account, safeErr)
 	}
 
+	origin := gatewayFailureOriginFromError(err, GatewayFailureOriginUpstream)
 	return &UpstreamFailoverError{
+		Origin:       origin,
 		StatusCode:   http.StatusBadGateway,
 		ResponseBody: geminiTransportFailoverBody,
 	}

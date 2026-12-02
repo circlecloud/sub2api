@@ -256,6 +256,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsChatCompletions(
 				Message:            upstreamMsg,
 			})
 			return nil, &UpstreamFailoverError{
+				Origin:                 GatewayFailureOriginUpstream,
 				StatusCode:             resp.StatusCode,
 				ResponseBody:           evBody,
 				RetryableOnSameAccount: account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),

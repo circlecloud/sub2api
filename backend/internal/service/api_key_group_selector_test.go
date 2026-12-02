@@ -17,6 +17,20 @@ type selectorUserSubRepo struct {
 	subs map[int64]*UserSubscription
 }
 
+func (r *selectorUserSubRepo) ListActiveByUserID(_ context.Context, userID int64) ([]UserSubscription, error) {
+	var subs []UserSubscription
+	for _, sub := range r.subs {
+		if sub != nil && sub.UserID == userID && sub.Status == SubscriptionStatusActive {
+			subs = append(subs, *sub)
+		}
+	}
+	return subs, nil
+}
+
+func (r *selectorUserSubRepo) GetByUserIDAndGroupID(ctx context.Context, userID, groupID int64) (*UserSubscription, error) {
+	return r.GetActiveByUserIDAndGroupID(ctx, userID, groupID)
+}
+
 func (r *selectorUserSubRepo) GetByID(_ context.Context, id int64) (*UserSubscription, error) {
 	for _, sub := range r.subs {
 		if sub != nil && sub.ID == id {
@@ -499,6 +513,77 @@ func TestAPIKeyGroupRouteStateAllRequestCompatibilitySkippedUsesGenericSummary(t
 	require.Equal(t, "当前请求无可用分组", state.Summary())
 }
 
+func TestAPIKeyGroupRoutePublicFailuresRetainActualReasonsAndOrder(t *testing.T) {
+	groups := []*Group{{ID: 101, Name: "Pro"}, {ID: 27, Name: "Luna专用分组"}, {ID: 19, Name: "特价Plus"}, {ID: 21, Name: "福利分组(随时暴毙)"}, {ID: 4, Name: "Plus"}}
+	state := NewAPIKeyGroupRouteState(groups)
+	state.RecordFailureFromError(0, GroupFailurePhaseHandler, ErrNoAvailableAccounts)
+	state.RecordFailureFromError(1, GroupFailurePhaseHandler, NewChannelModelRestrictionError(27, groups[1].Name, "gpt-6.1-sol", "mapped-model"))
+	for i := 2; i < len(groups); i++ {
+		state.RecordFailure(i, GroupFailurePhaseSelector, GroupFailureCodeDisabled, "", nil)
+	}
+	require.True(t, state.Complete())
+	require.Equal(t, "模型 gpt-6.1-sol 无可用分组: 分组 Pro(#101) 无可用账号, 分组 Luna专用分组(#27) 不支持当前模型", state.SummaryForModel("gpt-6.1-sol"))
+	require.Len(t, state.PublicFailures(), 2)
+	require.Equal(t, GroupFailureCodeNoAvailableAccounts, state.PublicFailures()[0].Code)
+	require.Equal(t, GroupFailureCodeRequestNotSupported, state.PublicFailures()[1].Code)
+	require.Len(t, state.Diagnostics(), 5)
+	require.Equal(t, http.StatusServiceUnavailable, state.HTTPStatus())
+}
+
+func TestAPIKeyGroupRouteCompatibilityPreservesHTTPAndFundingSemantics(t *testing.T) {
+	for _, first := range []string{"", GroupFailureCodeDisabled, GroupFailureCodeUsageLimitExceeded, GroupFailureCodeInsufficientBalance, GroupFailureCodeNoAvailableAccounts} {
+		t.Run(first, func(t *testing.T) {
+			groups := []*Group{{ID: 1, Name: "first"}, {ID: 2, Name: "Composite实际名称"}}
+			oldState, state := NewAPIKeyGroupRouteState(groups), NewAPIKeyGroupRouteState(groups)
+			for _, route := range []*APIKeyGroupRouteState{oldState, state} {
+				if first == "" {
+					route.SkipFailure(0)
+				} else {
+					route.RecordFailure(0, GroupFailurePhaseHandler, first, "", nil)
+				}
+			}
+			oldState.SkipFailure(1)
+			state.RecordFailureFromError(1, GroupFailurePhaseHandler, ErrGroupEndpointNotSupported)
+			require.Equal(t, oldState.HTTPStatus(), state.HTTPStatus())
+			oldType, oldCode := oldState.ErrorClassification()
+			typ, code := state.ErrorClassification()
+			require.Equal(t, oldType, typ)
+			require.Equal(t, oldCode, code)
+			require.Contains(t, state.SummaryForModel("public-alias"), "分组 Composite实际名称(#2) 不支持当前接口")
+		})
+	}
+}
+
+func TestAPIKeyGroupRouteAllDisabledHasEmptyPublicList(t *testing.T) {
+	state := NewAPIKeyGroupRouteState([]*Group{{ID: 19, Name: "特价Plus"}, {ID: 21, Name: "福利"}})
+	for i := range state.Statuses {
+		state.RecordFailure(i, GroupFailurePhaseSelector, GroupFailureCodeDisabled, "", nil)
+	}
+	require.True(t, state.Complete())
+	require.Equal(t, http.StatusForbidden, state.HTTPStatus())
+	require.Equal(t, "模型 gpt-6.1-sol 无可用分组", state.SummaryForModel("gpt-6.1-sol"))
+	require.Equal(t, "当前请求无可用分组", state.Summary())
+	require.NotNil(t, state.PublicFailures())
+	require.Empty(t, state.PublicFailures())
+	require.Len(t, state.Diagnostics(), 2)
+}
+
+func TestAPIKeyGroupRouteSelectionReasonDistinguishesWrappedNoAccounts(t *testing.T) {
+	for _, tc := range []struct{ reason, wantCode, wantMessage string }{
+		{"no_available_accounts", GroupFailureCodeNoAvailableAccounts, "无可用账号"},
+		{OpenAISelectionFailureReasonModelUnsupported, GroupFailureCodeRequestNotSupported, "不支持当前模型"},
+		{OpenAISelectionFailureReasonEndpointIncompatible, GroupFailureCodeRequestNotSupported, "不支持当前接口"},
+		{OpenAISelectionFailureReasonImageCapabilityMismatch, GroupFailureCodeRequestNotSupported, "不支持当前图片能力"},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			state := NewAPIKeyGroupRouteState([]*Group{{ID: 1}})
+			state.RecordFailureFromError(0, GroupFailurePhaseHandler, &OpenAIAccountSelectionError{Reason: tc.reason, Cause: ErrNoAvailableAccounts})
+			require.Equal(t, tc.wantCode, state.PublicFailures()[0].Code)
+			require.Equal(t, tc.wantMessage, state.PublicFailures()[0].Message)
+		})
+	}
+}
+
 func TestAPIKeyGroupRouteStateEmptyNameAndAllLimitStatus(t *testing.T) {
 	first := &Group{ID: 5, Status: StatusActive}
 	second := &Group{ID: 3, Status: StatusActive}
@@ -508,6 +593,81 @@ func TestAPIKeyGroupRouteStateEmptyNameAndAllLimitStatus(t *testing.T) {
 
 	require.Equal(t, http.StatusTooManyRequests, state.HTTPStatus())
 	require.Equal(t, "当前请求无可用分组: 分组 #5 订阅额度已用完, 分组 #3 订阅额度已用完", state.Summary())
+}
+
+func TestSelectAPIKeyGroupRouteSubscriptionExhaustionWithDisabledGroups(t *testing.T) {
+	now := time.Now()
+	limit := 10.0
+	primary := &Group{ID: 5, Name: "NarraFork", Status: StatusActive, SubscriptionType: SubscriptionTypeSubscription, DailyLimitUSD: &limit}
+	groups := []*Group{primary,
+		{ID: 21, Name: "福利分组(随时暴毙)", Status: StatusDisabled},
+		{ID: 4, Name: "Plus", Status: StatusDisabled},
+		{ID: 19, Name: "特价 Plus", Status: StatusDisabled},
+	}
+	user := &User{ID: 7, Balance: 0}
+	sub := &UserSubscription{ID: 8, UserID: user.ID, GroupID: primary.ID, Group: primary, Status: SubscriptionStatusActive,
+		StartsAt: now.Add(-time.Hour), ExpiresAt: now.Add(time.Hour), DailyWindowStart: &now, DailyUsageUSD: limit}
+	svc := NewSubscriptionService(nil, &selectorUserSubRepo{subs: map[int64]*UserSubscription{primary.ID: sub}}, nil, nil, &configForSelector)
+	key := &APIKey{User: user, GroupRoute: &APIKeyGroupRoute{Groups: groups}}
+
+	selections, state, err := SelectAPIKeyGroupCandidatesDetailed(context.Background(), key, user, svc, true)
+	require.ErrorIs(t, err, ErrInsufficientBalance)
+	require.Empty(t, selections)
+	require.True(t, state.Complete())
+	require.Equal(t, "当前请求无可用分组: 分组 NarraFork(#5) 订阅额度已用完", state.Summary())
+	require.Equal(t, GroupFailureCodeInsufficientBalance, state.Failures()[0].Code)
+	require.Equal(t, http.StatusForbidden, state.HTTPStatus())
+	errorType, code := state.ErrorClassification()
+	require.Equal(t, "subscription_error", errorType)
+	require.Equal(t, GroupFailureCodeUsageLimitExceeded, code)
+}
+
+func TestAPIKeyGroupRouteStateFundingClassification(t *testing.T) {
+	quotaErr := insufficientSubscriptionFunding([]subscriptionFundingFailure{{group: &Group{Name: "plan"}, cause: ErrDailyLimitExceeded}}, 0)
+	for _, tc := range []struct {
+		name      string
+		first     error
+		second    string
+		wantType  string
+		wantCode  string
+		wantFirst string
+	}{
+		{"subscription and disabled", quotaErr, GroupFailureCodeDisabled, "subscription_error", GroupFailureCodeUsageLimitExceeded, "订阅额度已用完"},
+		{"balance and disabled", ErrInsufficientBalance, GroupFailureCodeDisabled, "billing_error", GroupFailureCodeInsufficientBalance, "账户余额不足"},
+		{"subscription and balance", quotaErr, GroupFailureCodeInsufficientBalance, "subscription_error", GroupFailureCodeUsageLimitExceeded, "订阅额度已用完"},
+		{"all subscriptions exhausted", quotaErr, GroupFailureCodeUsageLimitExceeded, "subscription_error", GroupFailureCodeUsageLimitExceeded, "订阅额度已用完"},
+		{"quota and unavailable accounts", quotaErr, GroupFailureCodeNoAvailableAccounts, "api_error", "api_error", "订阅额度已用完"},
+		{"quota and service failure", quotaErr, GroupFailureCodeServiceUnavailable, "api_error", "api_error", "订阅额度已用完"},
+		{"quota and request unsupported", quotaErr, GroupFailureCodeRequestNotSupported, "api_error", "api_error", "订阅额度已用完"},
+		{"quota and permission denied", quotaErr, GroupFailureCodeNotAllowed, "api_error", "api_error", "订阅额度已用完"},
+		{"quota and expired subscription", quotaErr, GroupFailureCodeSubscriptionExpired, "api_error", "api_error", "订阅额度已用完"},
+		{"expired and disabled", ErrSubscriptionExpired, GroupFailureCodeDisabled, "api_error", "api_error", "订阅已过期"},
+		{"untrusted funding message", ErrInsufficientBalance.WithMetadata(map[string]string{"funding_reasons": "订阅额度已用完; secret upstream details"}), GroupFailureCodeDisabled, "billing_error", GroupFailureCodeInsufficientBalance, "账户余额不足"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := NewAPIKeyGroupRouteState([]*Group{{ID: 1}, {ID: 2}})
+			state.RecordFailureFromError(0, GroupFailurePhaseSelector, tc.first)
+			state.RecordFailure(1, GroupFailurePhaseHandler, tc.second, "secret upstream details", nil)
+			require.Equal(t, tc.wantFirst, state.Failures()[0].Message)
+			require.NotContains(t, state.Summary(), "secret upstream details")
+			errorType, code := state.ErrorClassification()
+			require.Equal(t, tc.wantType, errorType)
+			require.Equal(t, tc.wantCode, code)
+			if tc.wantType != "api_error" {
+				require.Equal(t, http.StatusForbidden, state.HTTPStatus())
+			}
+		})
+	}
+
+	state := NewAPIKeyGroupRouteState([]*Group{{ID: 1}, {ID: 2}})
+	state.RecordFailure(0, GroupFailurePhaseSelector, GroupFailureCodeDisabled, "", nil)
+	state.RecordFailure(1, GroupFailurePhaseSelector, GroupFailureCodeDisabled, "", nil)
+	errorType, code := state.ErrorClassification()
+	require.Equal(t, "api_error", errorType)
+	require.Equal(t, "api_error", code)
+	state.SetSelectionAt(1, &APIKeyGroupSelection{Group: &Group{ID: 2}})
+	errorType, _ = state.ErrorClassification()
+	require.Equal(t, "api_error", errorType)
 }
 
 var configForSelector = config.Config{}
