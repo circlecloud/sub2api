@@ -381,6 +381,7 @@ WHERE filename IN ('237_add_minimax_platform.sql', '238_opencode_go_platform.sql
 	}
 	return strings.ReplaceAll(content, oldList, oldList+extra), nil
 }
+
 type migrationConnection interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)

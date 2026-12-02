@@ -62,6 +62,22 @@ func TestMigrationsRunner_IsIdempotent_AndSchemaIsUpToDate(t *testing.T) {
 	requireColumn(t, tx, "groups", "force_openai_ultrafast", "boolean", 0, false)
 	requireColumn(t, tx, "groups", "free_openai_fast", "boolean", 0, false)
 
+	// Platform validation belongs to the application catalog, not a schema allowlist.
+	var targetPlatformConstraintExists bool
+	require.NoError(t, tx.QueryRowContext(context.Background(), `
+SELECT EXISTS (
+	SELECT 1
+	FROM pg_constraint c
+	JOIN pg_class tbl ON tbl.oid = c.conrelid
+	JOIN pg_namespace ns ON ns.oid = tbl.relnamespace
+	WHERE ns.nspname = 'public'
+	  AND tbl.relname = 'composite_model_routes'
+	  AND c.conname = 'composite_model_routes_target_platform_check'
+)
+`).Scan(&targetPlatformConstraintExists))
+	require.False(t, targetPlatformConstraintExists, "platform allowlist must be maintained by the application catalog")
+	require.True(t, domain.IsConcretePlatform(domain.PlatformKiro), "Kiro must remain an allowed concrete route target")
+
 	// api_keys: key length should be 128
 	requireColumn(t, tx, "api_keys", "key", "character varying", 128, false)
 
@@ -209,6 +225,7 @@ VALUES ($1, 'integration/unknown', 'unknown', 'unknown-model')
 `, groupID)
 	require.NoError(t, err)
 }
+
 func TestMigrationsRunner_AuthIdentityAndPaymentSchemaStayAligned(t *testing.T) {
 	tx := testTx(t)
 

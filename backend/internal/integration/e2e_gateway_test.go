@@ -16,7 +16,7 @@ import (
 )
 
 var (
-	baseURL = getEnv("BASE_URL", "http://localhost:8080")
+	baseURL string
 	// ENDPOINT_PREFIX: 端点前缀，支持混合模式和非混合模式测试
 	// - "" (默认): 使用 /v1/messages, /v1beta/models（混合模式，可调度 antigravity 账户）
 	// - "/antigravity": 使用 /antigravity/v1/messages, /antigravity/v1beta/models（非混合模式，仅 antigravity 账户）
@@ -68,6 +68,13 @@ var geminiModels = []string{
 }
 
 func TestMain(m *testing.M) {
+	var err error
+	baseURL, err = validateE2EBaseURL(os.Getenv("BASE_URL"))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+
 	mode := "混合模式"
 	if endpointPrefix != "" {
 		mode = "Antigravity 模式"
@@ -115,22 +122,21 @@ func TestClaudeModelsList(t *testing.T) {
 	client := &http.Client{Timeout: 30 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		t.Fatalf("请求失败: %v", err)
+		t.Fatal("网关请求失败")
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != 200 {
-		body, _ := io.ReadAll(resp.Body)
-		t.Fatalf("HTTP %d: %s", resp.StatusCode, string(body))
+		t.Fatalf("HTTP %d: 期望网关返回 HTTP 200", resp.StatusCode)
 	}
 
 	var result map[string]any
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		t.Fatalf("解析响应失败: %v", err)
+		t.Fatalf("HTTP %d: 解析网关 JSON 响应失败", resp.StatusCode)
 	}
 
 	if result["object"] != "list" {
-		t.Errorf("期望 object=list, 得到 %v", result["object"])
+		t.Errorf("HTTP %d: 期望 object=list", resp.StatusCode)
 	}
 
 	data, ok := result["data"].([]any)
@@ -151,18 +157,17 @@ func TestGeminiModelsList(t *testing.T) {
 	client := &http.Client{Timeout: 30 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		t.Fatalf("请求失败: %v", err)
+		t.Fatal("网关请求失败")
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != 200 {
-		body, _ := io.ReadAll(resp.Body)
-		t.Fatalf("HTTP %d: %s", resp.StatusCode, string(body))
+		t.Fatalf("HTTP %d: 期望网关返回 HTTP 200", resp.StatusCode)
 	}
 
 	var result map[string]any
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		t.Fatalf("解析响应失败: %v", err)
+		t.Fatalf("HTTP %d: 解析网关 JSON 响应失败", resp.StatusCode)
 	}
 
 	models, ok := result["models"].([]any)
@@ -210,13 +215,12 @@ func testClaudeMessage(t *testing.T, claudeKey string, model string, stream bool
 	client := &http.Client{Timeout: 60 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		t.Fatalf("请求失败: %v", err)
+		t.Fatal("网关请求失败")
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != 200 {
-		respBody, _ := io.ReadAll(resp.Body)
-		t.Fatalf("HTTP %d: %s", resp.StatusCode, string(respBody))
+		t.Fatalf("HTTP %d: 期望网关返回 HTTP 200", resp.StatusCode)
 	}
 
 	if stream {
@@ -240,12 +244,12 @@ func testClaudeMessage(t *testing.T, claudeKey string, model string, stream bool
 		// 非流式：解析 JSON 响应
 		var result map[string]any
 		if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-			t.Fatalf("解析响应失败: %v", err)
+			t.Fatalf("HTTP %d: 解析网关 JSON 响应失败", resp.StatusCode)
 		}
 		if result["type"] != "message" {
-			t.Errorf("期望 type=message, 得到 %v", result["type"])
+			t.Errorf("HTTP %d: 期望 type=message", resp.StatusCode)
 		}
-		t.Logf("✅ 收到消息响应 id=%v", result["id"])
+		t.Log("收到消息响应")
 	}
 }
 
@@ -298,13 +302,12 @@ func testGeminiGenerate(t *testing.T, geminiKey string, model string, stream boo
 	client := &http.Client{Timeout: 60 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		t.Fatalf("请求失败: %v", err)
+		t.Fatal("网关请求失败")
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != 200 {
-		respBody, _ := io.ReadAll(resp.Body)
-		t.Fatalf("HTTP %d: %s", resp.StatusCode, string(respBody))
+		t.Fatalf("HTTP %d: 期望网关返回 HTTP 200", resp.StatusCode)
 	}
 
 	if stream {
@@ -328,7 +331,7 @@ func testGeminiGenerate(t *testing.T, geminiKey string, model string, stream boo
 		// 非流式：解析 JSON 响应
 		var result map[string]any
 		if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-			t.Fatalf("解析响应失败: %v", err)
+			t.Fatalf("HTTP %d: 解析网关 JSON 响应失败", resp.StatusCode)
 		}
 		if _, ok := result["candidates"]; !ok {
 			t.Error("响应缺少 candidates 字段")
@@ -519,40 +522,33 @@ func testClaudeMessageWithTools(t *testing.T, claudeKey string, model string) {
 	client := &http.Client{Timeout: 60 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		t.Fatalf("请求失败: %v", err)
+		t.Fatal("网关请求失败")
 	}
 	defer resp.Body.Close()
 
-	respBody, _ := io.ReadAll(resp.Body)
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("HTTP %d: 读取网关响应失败", resp.StatusCode)
+	}
 
 	// 400 错误说明 schema 清理不完整
 	if resp.StatusCode == 400 {
-		t.Fatalf("Schema 清理失败，收到 400 错误: %s", string(respBody))
-	}
-
-	// 503 可能是账号限流，不算测试失败
-	if resp.StatusCode == 503 {
-		t.Skipf("账号暂时不可用 (503): %s", string(respBody))
-	}
-
-	// 429 是限流
-	if resp.StatusCode == 429 {
-		t.Skipf("请求被限流 (429): %s", string(respBody))
+		t.Fatal("HTTP 400: Schema 清理失败")
 	}
 
 	if resp.StatusCode != 200 {
-		t.Fatalf("HTTP %d: %s", resp.StatusCode, string(respBody))
+		t.Fatalf("HTTP %d: 期望网关返回 HTTP 200", resp.StatusCode)
 	}
 
 	var result map[string]any
 	if err := json.Unmarshal(respBody, &result); err != nil {
-		t.Fatalf("解析响应失败: %v", err)
+		t.Fatalf("HTTP %d: 解析网关 JSON 响应失败", resp.StatusCode)
 	}
 
 	if result["type"] != "message" {
-		t.Errorf("期望 type=message, 得到 %v", result["type"])
+		t.Errorf("HTTP %d: 期望 type=message", resp.StatusCode)
 	}
-	t.Logf("✅ 复杂工具 schema 测试通过, id=%v", result["id"])
+	t.Log("复杂工具 schema 测试通过")
 }
 
 // TestClaudeMessagesWithThinkingAndTools 测试 thinking 模式下带工具调用的场景
@@ -647,40 +643,33 @@ func testClaudeThinkingWithToolHistory(t *testing.T, claudeKey string, model str
 	client := &http.Client{Timeout: 60 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		t.Fatalf("请求失败: %v", err)
+		t.Fatal("网关请求失败")
 	}
 	defer resp.Body.Close()
 
-	respBody, _ := io.ReadAll(resp.Body)
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("HTTP %d: 读取网关响应失败", resp.StatusCode)
+	}
 
 	// 400 错误说明 thought_signature 处理失败
 	if resp.StatusCode == 400 {
-		t.Fatalf("thought_signature 处理失败，收到 400 错误: %s", string(respBody))
-	}
-
-	// 503 可能是账号限流，不算测试失败
-	if resp.StatusCode == 503 {
-		t.Skipf("账号暂时不可用 (503): %s", string(respBody))
-	}
-
-	// 429 是限流
-	if resp.StatusCode == 429 {
-		t.Skipf("请求被限流 (429): %s", string(respBody))
+		t.Fatal("HTTP 400: thought_signature 处理失败")
 	}
 
 	if resp.StatusCode != 200 {
-		t.Fatalf("HTTP %d: %s", resp.StatusCode, string(respBody))
+		t.Fatalf("HTTP %d: 期望网关返回 HTTP 200", resp.StatusCode)
 	}
 
 	var result map[string]any
 	if err := json.Unmarshal(respBody, &result); err != nil {
-		t.Fatalf("解析响应失败: %v", err)
+		t.Fatalf("HTTP %d: 解析网关 JSON 响应失败", resp.StatusCode)
 	}
 
 	if result["type"] != "message" {
-		t.Errorf("期望 type=message, 得到 %v", result["type"])
+		t.Errorf("HTTP %d: 期望 type=message", resp.StatusCode)
 	}
-	t.Logf("✅ thinking 模式工具调用测试通过, id=%v", result["id"])
+	t.Log("thinking 模式工具调用测试通过")
 }
 
 // TestClaudeMessagesWithGeminiModel 测试在 Claude 端点使用 Gemini 模型
@@ -781,37 +770,32 @@ func testClaudeWithNoSignature(t *testing.T, claudeKey string, model string) {
 	client := &http.Client{Timeout: 60 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		t.Fatalf("请求失败: %v", err)
+		t.Fatal("网关请求失败")
 	}
 	defer resp.Body.Close()
 
-	respBody, _ := io.ReadAll(resp.Body)
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("HTTP %d: 读取网关响应失败", resp.StatusCode)
+	}
 
 	if resp.StatusCode == 400 {
-		t.Fatalf("无 signature thinking 处理失败，收到 400 错误: %s", string(respBody))
-	}
-
-	if resp.StatusCode == 503 {
-		t.Skipf("账号暂时不可用 (503): %s", string(respBody))
-	}
-
-	if resp.StatusCode == 429 {
-		t.Skipf("请求被限流 (429): %s", string(respBody))
+		t.Fatal("HTTP 400: thinking signature 处理失败")
 	}
 
 	if resp.StatusCode != 200 {
-		t.Fatalf("HTTP %d: %s", resp.StatusCode, string(respBody))
+		t.Fatalf("HTTP %d: 期望网关返回 HTTP 200", resp.StatusCode)
 	}
 
 	var result map[string]any
 	if err := json.Unmarshal(respBody, &result); err != nil {
-		t.Fatalf("解析响应失败: %v", err)
+		t.Fatalf("HTTP %d: 解析网关 JSON 响应失败", resp.StatusCode)
 	}
 
 	if result["type"] != "message" {
-		t.Errorf("期望 type=message, 得到 %v", result["type"])
+		t.Errorf("HTTP %d: 期望 type=message", resp.StatusCode)
 	}
-	t.Logf("✅ 无 signature thinking 处理测试通过, id=%v", result["id"])
+	t.Log("thinking signature 处理测试通过")
 }
 
 // TestGeminiEndpointWithClaudeModel 测试通过 Gemini 端点调用 Claude 模型

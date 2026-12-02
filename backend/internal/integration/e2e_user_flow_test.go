@@ -3,316 +3,192 @@
 package integration
 
 import (
-	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"testing"
-	"time"
 )
 
-// E2E 用户流程测试
-// 测试完整的用户操作链路：注册 → 登录 → 创建 API Key → 调用网关 → 查询用量
+type e2eUser struct {
+	ID     int64  `json:"id"`
+	Email  string `json:"email"`
+	Role   string `json:"role"`
+	Status string `json:"status"`
+}
 
-var (
-	testUserEmail    = "e2e-test-" + fmt.Sprintf("%d", time.Now().UnixMilli()) + "@test.local"
-	testUserPassword = "E2eTest@12345"
-	testUserName     = "e2e-test-user"
-)
+type e2eAuthResponse struct {
+	AccessToken string   `json:"access_token"`
+	TokenType   string   `json:"token_type"`
+	User        *e2eUser `json:"user"`
+}
 
-// TestUserRegistrationAndLogin 测试用户注册和登录流程
+type e2eTestAccount struct {
+	user        e2eUser
+	accessToken string
+}
+
+type e2eAPIKey struct {
+	ID      int64  `json:"id"`
+	UserID  int64  `json:"user_id"`
+	GroupID int64  `json:"group_id"`
+	Key     string `json:"key"`
+	Name    string `json:"name"`
+	Status  string `json:"status"`
+}
+
+// TestUserRegistrationAndLogin verifies authentication using its own fresh user.
 func TestUserRegistrationAndLogin(t *testing.T) {
-	// 步骤 1: 注册新用户
-	t.Run("注册新用户", func(t *testing.T) {
-		payload := map[string]string{
-			"email":    testUserEmail,
-			"password": testUserPassword,
-			"username": testUserName,
-		}
-		body, _ := json.Marshal(payload)
-
-		resp, err := doRequest(t, "POST", "/api/auth/register", body, "")
-		if err != nil {
-			t.Skipf("注册接口不可用，跳过用户流程测试: %v", err)
-			return
-		}
-		defer resp.Body.Close()
-
-		respBody, _ := io.ReadAll(resp.Body)
-
-		// 注册可能返回 200（成功）或 400（邮箱已存在）或 403（注册已关闭）
-		switch resp.StatusCode {
-		case 200:
-			t.Logf("✅ 用户注册成功: %s", testUserEmail)
-		case 400:
-			t.Logf("⚠️ 用户可能已存在: %s", string(respBody))
-		case 403:
-			t.Skipf("注册功能已关闭: %s", string(respBody))
-		default:
-			t.Logf("⚠️ 注册返回 HTTP %d: %s（继续尝试登录）", resp.StatusCode, string(respBody))
-		}
-	})
-
-	// 步骤 2: 登录获取 JWT
-	var accessToken string
-	t.Run("用户登录获取JWT", func(t *testing.T) {
-		payload := map[string]string{
-			"email":    testUserEmail,
-			"password": testUserPassword,
-		}
-		body, _ := json.Marshal(payload)
-
-		resp, err := doRequest(t, "POST", "/api/auth/login", body, "")
-		if err != nil {
-			t.Fatalf("登录请求失败: %v", err)
-		}
-		defer resp.Body.Close()
-
-		respBody, _ := io.ReadAll(resp.Body)
-
-		if resp.StatusCode != 200 {
-			t.Skipf("登录失败 HTTP %d: %s（可能需要先注册用户）", resp.StatusCode, string(respBody))
-			return
-		}
-
-		var result map[string]any
-		if err := json.Unmarshal(respBody, &result); err != nil {
-			t.Fatalf("解析登录响应失败: %v", err)
-		}
-
-		// 尝试从标准响应格式获取 token
-		if token, ok := result["access_token"].(string); ok && token != "" {
-			accessToken = token
-		} else if data, ok := result["data"].(map[string]any); ok {
-			if token, ok := data["access_token"].(string); ok {
-				accessToken = token
-			}
-		}
-
-		if accessToken == "" {
-			t.Skipf("未获取到 access_token，响应: %s", string(respBody))
-			return
-		}
-
-		// 验证 token 不为空且格式基本正确
-		if len(accessToken) < 10 {
-			t.Fatalf("access_token 格式异常: %s", accessToken)
-		}
-
-		t.Logf("✅ 登录成功，获取 JWT（长度: %d）", len(accessToken))
-	})
-
-	if accessToken == "" {
-		t.Skip("未获取到 JWT，跳过后续测试")
-		return
-	}
-
-	// 步骤 3: 使用 JWT 获取当前用户信息
-	t.Run("获取当前用户信息", func(t *testing.T) {
-		resp, err := doRequest(t, "GET", "/api/user/me", nil, accessToken)
-		if err != nil {
-			t.Fatalf("请求失败: %v", err)
-		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode != 200 {
-			body, _ := io.ReadAll(resp.Body)
-			t.Fatalf("HTTP %d: %s", resp.StatusCode, string(body))
-		}
-
-		t.Logf("✅ 成功获取用户信息")
-	})
+	account := registerAndLoginE2EUser(t)
+	assertE2ECurrentUser(t, account.accessToken, account.user)
 }
 
-// TestAPIKeyLifecycle 测试 API Key 的创建和使用
+// TestAPIKeyLifecycle verifies local key management and usage with an independent user.
+// Real upstream requests are covered separately by the credential-gated gateway tests.
 func TestAPIKeyLifecycle(t *testing.T) {
-	// 先登录获取 JWT
-	accessToken := loginTestUser(t)
-	if accessToken == "" {
-		t.Skip("无法登录，跳过 API Key 生命周期测试")
-		return
+	account := registerAndLoginE2EUser(t)
+	assertE2ECurrentUser(t, account.accessToken, account.user)
+
+	groupID := availableE2EGroupID(t, account.accessToken)
+	keyName := fmt.Sprintf("e2e-test-key-%d", account.user.ID)
+	var created e2eAPIKey
+	requestE2EJSON(t, http.MethodPost, "/api/v1/keys", map[string]any{
+		"name": keyName, "group_id": groupID,
+	}, account.accessToken, &created)
+	if created.ID <= 0 {
+		t.Fatal("created API key must have a positive ID")
+	}
+	if created.UserID != account.user.ID || created.Name != keyName {
+		t.Fatal("created API key must belong to this test user and request")
 	}
 
-	var apiKey string
-
-	// 步骤 1: 创建 API Key
-	t.Run("创建API_Key", func(t *testing.T) {
-		payload := map[string]string{
-			"name": "e2e-test-key-" + fmt.Sprintf("%d", time.Now().UnixMilli()),
+	keyPath := fmt.Sprintf("/api/v1/keys/%d", created.ID)
+	t.Cleanup(func() {
+		var deleted struct {
+			Message string `json:"message"`
 		}
-		body, _ := json.Marshal(payload)
-
-		resp, err := doRequest(t, "POST", "/api/keys", body, accessToken)
-		if err != nil {
-			t.Fatalf("创建 API Key 请求失败: %v", err)
+		requestE2EJSON(t, http.MethodDelete, keyPath, nil, account.accessToken, &deleted)
+		if strings.TrimSpace(deleted.Message) == "" {
+			t.Error("API key deletion response must confirm the deletion")
 		}
-		defer resp.Body.Close()
-
-		respBody, _ := io.ReadAll(resp.Body)
-
-		if resp.StatusCode != 200 {
-			t.Skipf("创建 API Key 失败 HTTP %d: %s", resp.StatusCode, string(respBody))
-			return
-		}
-
-		var result map[string]any
-		if err := json.Unmarshal(respBody, &result); err != nil {
-			t.Fatalf("解析响应失败: %v", err)
-		}
-
-		// 从响应中提取 key
-		if key, ok := result["key"].(string); ok {
-			apiKey = key
-		} else if data, ok := result["data"].(map[string]any); ok {
-			if key, ok := data["key"].(string); ok {
-				apiKey = key
-			}
-		}
-
-		if apiKey == "" {
-			t.Skipf("未获取到 API Key，响应: %s", string(respBody))
-			return
-		}
-
-		// 验证 API Key 脱敏日志（只显示前 8 位）
-		masked := apiKey
-		if len(masked) > 8 {
-			masked = masked[:8] + "..."
-		}
-		t.Logf("✅ API Key 创建成功: %s", masked)
+		requestE2E(t, http.MethodGet, keyPath, nil, account.accessToken, http.StatusNotFound)
 	})
 
-	if apiKey == "" {
-		t.Skip("未创建 API Key，跳过后续测试")
-		return
+	if created.GroupID != groupID || created.Status != "active" {
+		t.Fatal("created API key must be active and bound to the selected group")
+	}
+	// Generated keys contain a configurable prefix and 32 random bytes encoded as hex.
+	if len(created.Key) <= 64 || created.Key != strings.TrimSpace(created.Key) {
+		t.Fatal("created API key must contain its complete generated value")
+	}
+	if suffix, err := hex.DecodeString(created.Key[len(created.Key)-64:]); err != nil || len(suffix) != 32 {
+		t.Fatal("created API key has an invalid generated value")
 	}
 
-	// 步骤 2: 使用 API Key 调用网关（需要 Claude 或 Gemini 可用）
-	t.Run("使用API_Key调用网关", func(t *testing.T) {
-		// 尝试调用 models 列表（最轻量的 API 调用）
-		resp, err := doRequest(t, "GET", "/v1/models", nil, apiKey)
-		if err != nil {
-			t.Fatalf("网关请求失败: %v", err)
-		}
-		defer resp.Body.Close()
+	var stored e2eAPIKey
+	requestE2EJSON(t, http.MethodGet, keyPath, nil, account.accessToken, &stored)
+	if stored != created {
+		t.Fatal("retrieved API key does not match the key created by this test")
+	}
 
-		respBody, _ := io.ReadAll(resp.Body)
-
-		// 可能返回 200（成功）或 402（余额不足）或 403（无可用账户）
-		switch {
-		case resp.StatusCode == 200:
-			t.Logf("✅ API Key 网关调用成功")
-		case resp.StatusCode == 402:
-			t.Logf("⚠️ 余额不足，但 API Key 认证通过")
-		case resp.StatusCode == 403:
-			t.Logf("⚠️ 无可用账户，但 API Key 认证通过")
-		default:
-			t.Logf("⚠️ 网关返回 HTTP %d: %s", resp.StatusCode, string(respBody))
-		}
-	})
-
-	// 步骤 3: 查询用量记录
-	t.Run("查询用量记录", func(t *testing.T) {
-		resp, err := doRequest(t, "GET", "/api/usage/dashboard", nil, accessToken)
-		if err != nil {
-			t.Fatalf("用量查询请求失败: %v", err)
-		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode != 200 {
-			body, _ := io.ReadAll(resp.Body)
-			t.Logf("⚠️ 用量查询返回 HTTP %d: %s", resp.StatusCode, string(body))
-			return
-		}
-
-		t.Logf("✅ 用量查询成功")
-	})
+	var stats map[string]json.RawMessage
+	requestE2EJSON(t, http.MethodGet, "/api/v1/usage/dashboard/stats", nil, account.accessToken, &stats)
+	assertE2EUsageStats(t, stats)
 }
 
-// =============================================================================
-// 辅助函数
-// =============================================================================
-
-func doRequest(t *testing.T, method, path string, body []byte, token string) (*http.Response, error) {
+func registerAndLoginE2EUser(t *testing.T) e2eTestAccount {
 	t.Helper()
-
-	url := baseURL + path
-	var bodyReader io.Reader
-	if body != nil {
-		bodyReader = bytes.NewReader(body)
+	var suffix [16]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		t.Fatalf("could not generate a unique test user: %v", err)
+	}
+	email := fmt.Sprintf("e2e-%x@test.local", suffix)
+	credentials := map[string]string{
+		"email":    email,
+		"password": "E2eTest@12345",
 	}
 
-	req, err := http.NewRequest(method, url, bodyReader)
-	if err != nil {
-		return nil, fmt.Errorf("创建请求失败: %w", err)
-	}
+	var registered e2eAuthResponse
+	requestE2EJSON(t, http.MethodPost, "/api/v1/auth/register", credentials, "", &registered)
+	assertE2EAuth(t, registered, email, 0)
+	assertE2ECurrentUser(t, registered.AccessToken, *registered.User)
 
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-
-	client := &http.Client{Timeout: 30 * time.Second}
-	return client.Do(req)
+	var loggedIn e2eAuthResponse
+	requestE2EJSON(t, http.MethodPost, "/api/v1/auth/login", credentials, "", &loggedIn)
+	assertE2EAuth(t, loggedIn, email, registered.User.ID)
+	return e2eTestAccount{user: *loggedIn.User, accessToken: loggedIn.AccessToken}
 }
 
-func loginTestUser(t *testing.T) string {
+func assertE2EAuth(t *testing.T, result e2eAuthResponse, email string, userID int64) {
 	t.Helper()
-
-	// 先尝试用管理员账户登录
-	// 管理员邮箱不再有固定默认值（未设置时安装阶段随机生成），需同时提供邮箱与密码。
-	adminEmail := getEnv("ADMIN_EMAIL", "")
-	adminPassword := getEnv("ADMIN_PASSWORD", "")
-
-	if adminEmail == "" || adminPassword == "" {
-		// 尝试用测试用户
-		adminEmail = testUserEmail
-		adminPassword = testUserPassword
+	if result.User == nil || result.User.ID <= 0 || result.User.Email != email ||
+		result.User.Role != "user" || result.User.Status != "active" {
+		t.Fatal("authentication response must identify the active test user")
 	}
-
-	payload := map[string]string{
-		"email":    adminEmail,
-		"password": adminPassword,
+	if userID > 0 && result.User.ID != userID {
+		t.Fatal("login must return the newly registered test user's ID")
 	}
-	body, _ := json.Marshal(payload)
-
-	resp, err := doRequest(t, "POST", "/api/auth/login", body, "")
-	if err != nil {
-		return ""
+	if result.TokenType != "Bearer" || strings.TrimSpace(result.AccessToken) == "" {
+		t.Fatal("authentication response must include a Bearer access_token")
 	}
-	defer resp.Body.Close()
+	assertE2EJWT(t, result.AccessToken, *result.User)
+}
 
-	if resp.StatusCode != 200 {
-		return ""
+func assertE2ECurrentUser(t *testing.T, token string, expected e2eUser) {
+	t.Helper()
+	var current e2eUser
+	requestE2EJSON(t, http.MethodGet, "/api/v1/auth/me", nil, token, &current)
+	if current != expected {
+		t.Fatal("authenticated user identity does not match the newly registered test user")
 	}
+}
 
-	respBody, _ := io.ReadAll(resp.Body)
-	var result map[string]any
-	if err := json.Unmarshal(respBody, &result); err != nil {
-		return ""
+func availableE2EGroupID(t *testing.T, token string) int64 {
+	t.Helper()
+	var groups []struct {
+		ID               int64  `json:"id"`
+		Status           string `json:"status"`
+		SubscriptionType string `json:"subscription_type"`
+		IsExclusive      *bool  `json:"is_exclusive"`
 	}
-
-	if token, ok := result["access_token"].(string); ok {
-		return token
-	}
-	if data, ok := result["data"].(map[string]any); ok {
-		if token, ok := data["access_token"].(string); ok {
-			return token
+	requestE2EJSON(t, http.MethodGet, "/api/v1/groups/available", nil, token, &groups)
+	for _, group := range groups {
+		if group.ID <= 0 || group.Status != "active" || group.IsExclusive == nil {
+			t.Fatal("available groups must have positive IDs, active status and an exclusivity flag")
+		}
+		if group.SubscriptionType == "standard" && !*group.IsExclusive {
+			return group.ID
 		}
 	}
-
-	return ""
+	t.Fatal("isolated test service must provide an active public standard group for new users")
+	return 0
 }
 
-// redactAPIKey API Key 脱敏，只显示前 8 位
-func redactAPIKey(key string) string {
-	key = strings.TrimSpace(key)
-	if len(key) <= 8 {
-		return "***"
+func assertE2EUsageStats(t *testing.T, stats map[string]json.RawMessage) {
+	t.Helper()
+	integerFields := []string{
+		"total_api_keys", "active_api_keys",
+		"total_requests", "total_input_tokens", "total_output_tokens",
+		"total_cache_creation_tokens", "total_cache_read_tokens", "total_tokens",
+		"today_requests", "today_input_tokens", "today_output_tokens",
+		"today_cache_creation_tokens", "today_cache_read_tokens", "today_tokens",
+		"rpm", "tpm",
 	}
-	return key[:8] + "..."
+	for _, field := range integerFields {
+		var value *int64
+		if err := json.Unmarshal(stats[field], &value); err != nil || value == nil || *value < 0 {
+			t.Fatalf("usage statistics field %q must be a non-negative integer", field)
+		}
+		if (field == "total_api_keys" || field == "active_api_keys") && *value != 1 {
+			t.Fatalf("usage statistics field %q must count this test user's one active API key", field)
+		}
+	}
+	for _, field := range []string{"total_cost", "total_actual_cost", "today_cost", "today_actual_cost", "average_duration_ms"} {
+		var value *float64
+		if err := json.Unmarshal(stats[field], &value); err != nil || value == nil || *value < 0 {
+			t.Fatalf("usage statistics field %q must be a non-negative number", field)
+		}
+	}
 }
