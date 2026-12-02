@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -91,6 +92,35 @@ func (r *deadlineAwareAdobeRepo) GetByID(ctx context.Context, id int64) (*Accoun
 	return r.adobeAuthRepo.GetByID(ctx, id)
 }
 
+func TestFireFlyAdobeCreditsSharedTimeoutPreservesSnapshot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := adobeTestAccount()
+		a.Credentials = adobeTestCredentials()
+		repo := &deadlineAwareAdobeRepo{&adobeAuthRepo{account: a}}
+		s := NewFireFlyAdobeCreditsService(NewFireFlyAdobeAuthService(repo, nil, nil), nil, nil)
+		calls := 0
+		s.fetch = func(ctx context.Context, _ *Account, _ *FireFlyAdobeIdentity) (*FireFlyAdobeUsage, error) {
+			calls++
+			if calls == 1 {
+				return parseFireFlyAdobeCredits([]byte(`{"total":{"quota":{"available":90}}}`))
+			}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		first := s.Get(context.Background(), a, true, true)
+		started := time.Now()
+		failed := s.Get(context.Background(), a, true, true)
+		require.Equal(t, 20*time.Second, time.Since(started))
+		require.EqualValues(t, 90, *failed.FireFlyAdobe.Available)
+		require.Equal(t, first.UpdatedAt, failed.UpdatedAt)
+		require.True(t, failed.FireFlyAdobe.Stale)
+		require.NotNil(t, failed.FireFlyAdobe.AttemptedAt)
+		require.NotEmpty(t, failed.ErrorCode)
+		require.EqualValues(t, 90, *s.Get(context.Background(), a, true, false).FireFlyAdobe.Available)
+		synctest.Wait()
+		require.Equal(t, 2, calls)
+	})
+}
 
 func TestFireFlyAdobeCreditsInFlightInvalidation(t *testing.T) {
 	a := adobeTestAccount()

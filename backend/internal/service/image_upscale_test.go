@@ -133,6 +133,10 @@ func TestImageUpscaleMultipartWebP90(t *testing.T) {
 	require.EqualValues(t, 1, calls.Load())
 }
 
+func TestImageUpscaleInputGeometry(t *testing.T) {
+	runImageUpscaleInputGeometry(t, 16, 32)
+}
+
 func runImageUpscaleInputGeometry(t *testing.T, sourceEdge, targetEdge int) {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

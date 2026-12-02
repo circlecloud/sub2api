@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
@@ -68,28 +69,42 @@ func TestSingleAccountRetryConstants(t *testing.T) {
 // 核心场景：503 + retryDelay >= 7s + SingleAccountRetry 标记
 // → 不设模型限流、不切换账号，改为原地重试
 func TestHandleSmartRetry_503_LongDelay_SingleAccountRetry_RetryInPlace(t *testing.T) {
-	// 原地重试成功
-	successResp := &http.Response{
-		StatusCode: http.StatusOK,
-		Header:     http.Header{},
-		Body:       io.NopCloser(strings.NewReader(`{"result":"ok"}`)),
-	}
-	upstream := &mockSmartRetryUpstream{
-		responses: []*http.Response{successResp},
-		errors:    []error{nil},
-	}
+	synctest.Test(t, func(t *testing.T) {
+		modelCapacityExhaustedMu.Lock()
+		previousCooldown, hadCooldown := modelCapacityExhaustedUntil["gemini-3-pro-high"]
+		delete(modelCapacityExhaustedUntil, "gemini-3-pro-high")
+		modelCapacityExhaustedMu.Unlock()
+		t.Cleanup(func() {
+			modelCapacityExhaustedMu.Lock()
+			defer modelCapacityExhaustedMu.Unlock()
+			if hadCooldown {
+				modelCapacityExhaustedUntil["gemini-3-pro-high"] = previousCooldown
+			} else {
+				delete(modelCapacityExhaustedUntil, "gemini-3-pro-high")
+			}
+		})
+		// 原地重试成功
+		successResp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{},
+			Body:       io.NopCloser(strings.NewReader(`{"result":"ok"}`)),
+		}
+		upstream := &mockSmartRetryUpstream{
+			responses: []*http.Response{successResp},
+			errors:    []error{nil},
+		}
 
-	repo := &stubAntigravityAccountRepo{}
-	account := &Account{
-		ID:          1,
-		Name:        "acc-single",
-		Type:        AccountTypeOAuth,
-		Platform:    PlatformAntigravity,
-		Concurrency: 1,
-	}
+		repo := &stubAntigravityAccountRepo{}
+		account := &Account{
+			ID:          1,
+			Name:        "acc-single",
+			Type:        AccountTypeOAuth,
+			Platform:    PlatformAntigravity,
+			Concurrency: 1,
+		}
 
-	// 503 + 39s >= 7s 阈值 + MODEL_CAPACITY_EXHAUSTED
-	respBody := []byte(`{
+		// 503 + 39s >= 7s 阈值 + MODEL_CAPACITY_EXHAUSTED
+		respBody := []byte(`{
 		"error": {
 			"code": 503,
 			"status": "UNAVAILABLE",
@@ -100,45 +115,46 @@ func TestHandleSmartRetry_503_LongDelay_SingleAccountRetry_RetryInPlace(t *testi
 			"message": "No capacity available for model gemini-3-pro-high on the server"
 		}
 	}`)
-	resp := &http.Response{
-		StatusCode: http.StatusServiceUnavailable,
-		Header:     http.Header{},
-		Body:       io.NopCloser(bytes.NewReader(respBody)),
-	}
+		resp := &http.Response{
+			StatusCode: http.StatusServiceUnavailable,
+			Header:     http.Header{},
+			Body:       io.NopCloser(bytes.NewReader(respBody)),
+		}
 
-	params := antigravityRetryLoopParams{
-		ctx:          ctxWithSingleAccountRetry(), // 关键：设置单账号标记
-		prefix:       "[test]",
-		account:      account,
-		accessToken:  "token",
-		action:       "generateContent",
-		body:         []byte(`{"input":"test"}`),
-		httpUpstream: upstream,
-		accountRepo:  repo,
-		handleError: func(ctx context.Context, prefix string, account *Account, statusCode int, headers http.Header, body []byte, requestedModel string, groupID int64, sessionHash string, isStickySession bool) *handleModelRateLimitResult {
-			return nil
-		},
-	}
+		params := antigravityRetryLoopParams{
+			ctx:          ctxWithSingleAccountRetry(), // 关键：设置单账号标记
+			prefix:       "[test]",
+			account:      account,
+			accessToken:  "token",
+			action:       "generateContent",
+			body:         []byte(`{"input":"test"}`),
+			httpUpstream: upstream,
+			accountRepo:  repo,
+			handleError: func(ctx context.Context, prefix string, account *Account, statusCode int, headers http.Header, body []byte, requestedModel string, groupID int64, sessionHash string, isStickySession bool) *handleModelRateLimitResult {
+				return nil
+			},
+		}
 
-	availableURLs := []string{"https://ag-1.test"}
+		availableURLs := []string{"https://ag-1.test"}
 
-	svc := &AntigravityGatewayService{}
-	result := svc.handleSmartRetry(params, resp, respBody, "https://ag-1.test", 0, availableURLs)
+		svc := &AntigravityGatewayService{}
+		result := svc.handleSmartRetry(params, resp, respBody, "https://ag-1.test", 0, availableURLs)
 
-	require.NotNil(t, result)
-	require.Equal(t, smartRetryActionBreakWithResp, result.action)
-	// 关键断言：返回 resp（原地重试成功），而非 switchError（切换账号）
-	require.NotNil(t, result.resp, "should return successful response from in-place retry")
-	require.Equal(t, http.StatusOK, result.resp.StatusCode)
-	require.Nil(t, result.switchError, "should NOT return switchError in single account mode")
-	require.Nil(t, result.err)
+		require.NotNil(t, result)
+		require.Equal(t, smartRetryActionBreakWithResp, result.action)
+		// 关键断言：返回 resp（原地重试成功），而非 switchError（切换账号）
+		require.NotNil(t, result.resp, "should return successful response from in-place retry")
+		require.Equal(t, http.StatusOK, result.resp.StatusCode)
+		require.Nil(t, result.switchError, "should NOT return switchError in single account mode")
+		require.Nil(t, result.err)
 
-	// 验证未设模型限流（单账号模式不应设限流）
-	require.Len(t, repo.modelRateLimitCalls, 0,
-		"should NOT set model rate limit in single account retry mode")
+		// 验证未设模型限流（单账号模式不应设限流）
+		require.Len(t, repo.modelRateLimitCalls, 0,
+			"should NOT set model rate limit in single account retry mode")
 
-	// 验证确实调用了 upstream（原地重试）
-	require.GreaterOrEqual(t, len(upstream.calls), 1, "should have made at least one retry call")
+		// 验证确实调用了 upstream（原地重试）
+		require.GreaterOrEqual(t, len(upstream.calls), 1, "should have made at least one retry call")
+	})
 }
 
 // TestHandleSmartRetry_503_LongDelay_NoSingleAccountRetry_StillSwitches
@@ -264,8 +280,9 @@ func TestHandleSmartRetry_429_LongDelay_SingleAccountRetry_StillSwitches(t *test
 // 503 + retryDelay < 7s + SingleAccountRetry → 智能重试耗尽后直接返回 503，不设限流
 // 使用 RATE_LIMIT_EXCEEDED（走 1 次智能重试），避免 MODEL_CAPACITY_EXHAUSTED 的 60 次重试导致测试超时
 func TestHandleSmartRetry_503_ShortDelay_SingleAccountRetry_NoRateLimit(t *testing.T) {
-	// 智能重试也返回 503
-	failRespBody := `{
+	synctest.Test(t, func(t *testing.T) {
+		// 智能重试也返回 503
+		failRespBody := `{
 		"error": {
 			"code": 503,
 			"status": "RESOURCE_EXHAUSTED",
@@ -275,27 +292,27 @@ func TestHandleSmartRetry_503_ShortDelay_SingleAccountRetry_NoRateLimit(t *testi
 			]
 		}
 	}`
-	failResp := &http.Response{
-		StatusCode: http.StatusServiceUnavailable,
-		Header:     http.Header{},
-		Body:       io.NopCloser(strings.NewReader(failRespBody)),
-	}
-	upstream := &mockSmartRetryUpstream{
-		responses:  []*http.Response{failResp},
-		errors:     []error{nil},
-		repeatLast: true,
-	}
+		failResp := &http.Response{
+			StatusCode: http.StatusServiceUnavailable,
+			Header:     http.Header{},
+			Body:       io.NopCloser(strings.NewReader(failRespBody)),
+		}
+		upstream := &mockSmartRetryUpstream{
+			responses:  []*http.Response{failResp},
+			errors:     []error{nil},
+			repeatLast: true,
+		}
 
-	repo := &stubAntigravityAccountRepo{}
-	account := &Account{
-		ID:       4,
-		Name:     "acc-short-503",
-		Type:     AccountTypeOAuth,
-		Platform: PlatformAntigravity,
-	}
+		repo := &stubAntigravityAccountRepo{}
+		account := &Account{
+			ID:       4,
+			Name:     "acc-short-503",
+			Type:     AccountTypeOAuth,
+			Platform: PlatformAntigravity,
+		}
 
-	// 0.1s < 7s 阈值
-	respBody := []byte(`{
+		// 0.1s < 7s 阈值
+		respBody := []byte(`{
 		"error": {
 			"code": 503,
 			"status": "RESOURCE_EXHAUSTED",
@@ -305,48 +322,50 @@ func TestHandleSmartRetry_503_ShortDelay_SingleAccountRetry_NoRateLimit(t *testi
 			]
 		}
 	}`)
-	resp := &http.Response{
-		StatusCode: http.StatusServiceUnavailable,
-		Header:     http.Header{},
-		Body:       io.NopCloser(bytes.NewReader(respBody)),
-	}
+		resp := &http.Response{
+			StatusCode: http.StatusServiceUnavailable,
+			Header:     http.Header{},
+			Body:       io.NopCloser(bytes.NewReader(respBody)),
+		}
 
-	params := antigravityRetryLoopParams{
-		ctx:          ctxWithSingleAccountRetry(),
-		prefix:       "[test]",
-		account:      account,
-		accessToken:  "token",
-		action:       "generateContent",
-		body:         []byte(`{"input":"test"}`),
-		httpUpstream: upstream,
-		accountRepo:  repo,
-		handleError: func(ctx context.Context, prefix string, account *Account, statusCode int, headers http.Header, body []byte, requestedModel string, groupID int64, sessionHash string, isStickySession bool) *handleModelRateLimitResult {
-			return nil
-		},
-	}
+		params := antigravityRetryLoopParams{
+			ctx:          ctxWithSingleAccountRetry(),
+			prefix:       "[test]",
+			account:      account,
+			accessToken:  "token",
+			action:       "generateContent",
+			body:         []byte(`{"input":"test"}`),
+			httpUpstream: upstream,
+			accountRepo:  repo,
+			handleError: func(ctx context.Context, prefix string, account *Account, statusCode int, headers http.Header, body []byte, requestedModel string, groupID int64, sessionHash string, isStickySession bool) *handleModelRateLimitResult {
+				return nil
+			},
+		}
 
-	availableURLs := []string{"https://ag-1.test"}
+		availableURLs := []string{"https://ag-1.test"}
 
-	svc := &AntigravityGatewayService{}
-	result := svc.handleSmartRetry(params, resp, respBody, "https://ag-1.test", 0, availableURLs)
+		svc := &AntigravityGatewayService{}
+		result := svc.handleSmartRetry(params, resp, respBody, "https://ag-1.test", 0, availableURLs)
 
-	require.NotNil(t, result)
-	require.Equal(t, smartRetryActionBreakWithResp, result.action)
-	// 关键断言：单账号 503 模式下，智能重试耗尽后直接返回 503 响应，不切换
-	require.NotNil(t, result.resp, "should return 503 response directly for single account mode")
-	require.Equal(t, http.StatusServiceUnavailable, result.resp.StatusCode)
-	require.Nil(t, result.switchError, "should NOT switch account in single account mode")
+		require.NotNil(t, result)
+		require.Equal(t, smartRetryActionBreakWithResp, result.action)
+		// 关键断言：单账号 503 模式下，智能重试耗尽后直接返回 503 响应，不切换
+		require.NotNil(t, result.resp, "should return 503 response directly for single account mode")
+		require.Equal(t, http.StatusServiceUnavailable, result.resp.StatusCode)
+		require.Nil(t, result.switchError, "should NOT switch account in single account mode")
 
-	// 关键断言：不设模型限流
-	require.Len(t, repo.modelRateLimitCalls, 0,
-		"should NOT set model rate limit for 503 in single account mode")
+		// 关键断言：不设模型限流
+		require.Len(t, repo.modelRateLimitCalls, 0,
+			"should NOT set model rate limit for 503 in single account mode")
+	})
 }
 
 // TestHandleSmartRetry_503_ShortDelay_NoSingleAccountRetry_SetsRateLimit
 // 对照组：503 + retryDelay < 7s + 无 SingleAccountRetry → 智能重试耗尽后照常设限流
 // 使用 RATE_LIMIT_EXCEEDED 而非 MODEL_CAPACITY_EXHAUSTED，因为后者走独立的 60 次重试路径
 func TestHandleSmartRetry_503_ShortDelay_NoSingleAccountRetry_SetsRateLimit(t *testing.T) {
-	failRespBody := `{
+	synctest.Test(t, func(t *testing.T) {
+		failRespBody := `{
 		"error": {
 			"code": 503,
 			"status": "RESOURCE_EXHAUSTED",
@@ -356,25 +375,25 @@ func TestHandleSmartRetry_503_ShortDelay_NoSingleAccountRetry_SetsRateLimit(t *t
 			]
 		}
 	}`
-	failResp := &http.Response{
-		StatusCode: http.StatusServiceUnavailable,
-		Header:     http.Header{},
-		Body:       io.NopCloser(strings.NewReader(failRespBody)),
-	}
-	upstream := &mockSmartRetryUpstream{
-		responses: []*http.Response{failResp},
-		errors:    []error{nil},
-	}
+		failResp := &http.Response{
+			StatusCode: http.StatusServiceUnavailable,
+			Header:     http.Header{},
+			Body:       io.NopCloser(strings.NewReader(failRespBody)),
+		}
+		upstream := &mockSmartRetryUpstream{
+			responses: []*http.Response{failResp},
+			errors:    []error{nil},
+		}
 
-	repo := &stubAntigravityAccountRepo{}
-	account := &Account{
-		ID:       5,
-		Name:     "acc-multi-503",
-		Type:     AccountTypeOAuth,
-		Platform: PlatformAntigravity,
-	}
+		repo := &stubAntigravityAccountRepo{}
+		account := &Account{
+			ID:       5,
+			Name:     "acc-multi-503",
+			Type:     AccountTypeOAuth,
+			Platform: PlatformAntigravity,
+		}
 
-	respBody := []byte(`{
+		respBody := []byte(`{
 		"error": {
 			"code": 503,
 			"status": "RESOURCE_EXHAUSTED",
@@ -384,40 +403,41 @@ func TestHandleSmartRetry_503_ShortDelay_NoSingleAccountRetry_SetsRateLimit(t *t
 			]
 		}
 	}`)
-	resp := &http.Response{
-		StatusCode: http.StatusServiceUnavailable,
-		Header:     http.Header{},
-		Body:       io.NopCloser(bytes.NewReader(respBody)),
-	}
+		resp := &http.Response{
+			StatusCode: http.StatusServiceUnavailable,
+			Header:     http.Header{},
+			Body:       io.NopCloser(bytes.NewReader(respBody)),
+		}
 
-	params := antigravityRetryLoopParams{
-		ctx:          context.Background(), // 无单账号标记
-		prefix:       "[test]",
-		account:      account,
-		accessToken:  "token",
-		action:       "generateContent",
-		body:         []byte(`{"input":"test"}`),
-		httpUpstream: upstream,
-		accountRepo:  repo,
-		handleError: func(ctx context.Context, prefix string, account *Account, statusCode int, headers http.Header, body []byte, requestedModel string, groupID int64, sessionHash string, isStickySession bool) *handleModelRateLimitResult {
-			return nil
-		},
-	}
+		params := antigravityRetryLoopParams{
+			ctx:          context.Background(), // 无单账号标记
+			prefix:       "[test]",
+			account:      account,
+			accessToken:  "token",
+			action:       "generateContent",
+			body:         []byte(`{"input":"test"}`),
+			httpUpstream: upstream,
+			accountRepo:  repo,
+			handleError: func(ctx context.Context, prefix string, account *Account, statusCode int, headers http.Header, body []byte, requestedModel string, groupID int64, sessionHash string, isStickySession bool) *handleModelRateLimitResult {
+				return nil
+			},
+		}
 
-	availableURLs := []string{"https://ag-1.test"}
+		availableURLs := []string{"https://ag-1.test"}
 
-	svc := &AntigravityGatewayService{}
-	result := svc.handleSmartRetry(params, resp, respBody, "https://ag-1.test", 0, availableURLs)
+		svc := &AntigravityGatewayService{}
+		result := svc.handleSmartRetry(params, resp, respBody, "https://ag-1.test", 0, availableURLs)
 
-	require.NotNil(t, result)
-	require.Equal(t, smartRetryActionBreakWithResp, result.action)
-	// 对照：多账号模式应返回 switchError
-	require.NotNil(t, result.switchError, "multi-account mode should return switchError for 503")
-	// 对照：多账号模式应设模型限流
-	require.Len(t, repo.modelRateLimitCalls, 2,
-		"multi-account mode should set model rate limit")
-	require.Equal(t, "gemini-3-flash", repo.modelRateLimitCalls[0].modelKey)
-	require.Equal(t, antigravityGeminiModelRateLimitKey, repo.modelRateLimitCalls[1].modelKey)
+		require.NotNil(t, result)
+		require.Equal(t, smartRetryActionBreakWithResp, result.action)
+		// 对照：多账号模式应返回 switchError
+		require.NotNil(t, result.switchError, "multi-account mode should return switchError for 503")
+		// 对照：多账号模式应设模型限流
+		require.Len(t, repo.modelRateLimitCalls, 2,
+			"multi-account mode should set model rate limit")
+		require.Equal(t, "gemini-3-flash", repo.modelRateLimitCalls[0].modelKey)
+		require.Equal(t, antigravityGeminiModelRateLimitKey, repo.modelRateLimitCalls[1].modelKey)
+	})
 }
 
 // ---------------------------------------------------------------------------
@@ -426,60 +446,63 @@ func TestHandleSmartRetry_503_ShortDelay_NoSingleAccountRetry_SetsRateLimit(t *t
 
 // TestHandleSingleAccountRetryInPlace_Success 原地重试成功
 func TestHandleSingleAccountRetryInPlace_Success(t *testing.T) {
-	successResp := &http.Response{
-		StatusCode: http.StatusOK,
-		Header:     http.Header{},
-		Body:       io.NopCloser(strings.NewReader(`{"result":"ok"}`)),
-	}
-	upstream := &mockSmartRetryUpstream{
-		responses: []*http.Response{successResp},
-		errors:    []error{nil},
-	}
+	synctest.Test(t, func(t *testing.T) {
+		successResp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{},
+			Body:       io.NopCloser(strings.NewReader(`{"result":"ok"}`)),
+		}
+		upstream := &mockSmartRetryUpstream{
+			responses: []*http.Response{successResp},
+			errors:    []error{nil},
+		}
 
-	account := &Account{
-		ID:          10,
-		Name:        "acc-inplace-ok",
-		Type:        AccountTypeOAuth,
-		Platform:    PlatformAntigravity,
-		Concurrency: 1,
-	}
+		account := &Account{
+			ID:          10,
+			Name:        "acc-inplace-ok",
+			Type:        AccountTypeOAuth,
+			Platform:    PlatformAntigravity,
+			Concurrency: 1,
+		}
 
-	resp := &http.Response{
-		StatusCode: http.StatusServiceUnavailable,
-		Header:     http.Header{},
-	}
+		resp := &http.Response{
+			StatusCode: http.StatusServiceUnavailable,
+			Header:     http.Header{},
+		}
 
-	params := antigravityRetryLoopParams{
-		ctx:          ctxWithSingleAccountRetry(),
-		prefix:       "[test]",
-		account:      account,
-		accessToken:  "token",
-		action:       "generateContent",
-		body:         []byte(`{"input":"test"}`),
-		httpUpstream: upstream,
-	}
+		params := antigravityRetryLoopParams{
+			ctx:          ctxWithSingleAccountRetry(),
+			prefix:       "[test]",
+			account:      account,
+			accessToken:  "token",
+			action:       "generateContent",
+			body:         []byte(`{"input":"test"}`),
+			httpUpstream: upstream,
+		}
 
-	svc := &AntigravityGatewayService{}
-	result := svc.handleSingleAccountRetryInPlace(params, resp, nil, "https://ag-1.test", 1*time.Second, "gemini-3-pro")
+		svc := &AntigravityGatewayService{}
+		result := svc.handleSingleAccountRetryInPlace(params, resp, nil, "https://ag-1.test", 1*time.Second, "gemini-3-pro")
 
-	require.NotNil(t, result)
-	require.Equal(t, smartRetryActionBreakWithResp, result.action)
-	require.NotNil(t, result.resp, "should return successful response")
-	require.Equal(t, http.StatusOK, result.resp.StatusCode)
-	require.Nil(t, result.switchError, "should not switch account on success")
-	require.Nil(t, result.err)
+		require.NotNil(t, result)
+		require.Equal(t, smartRetryActionBreakWithResp, result.action)
+		require.NotNil(t, result.resp, "should return successful response")
+		require.Equal(t, http.StatusOK, result.resp.StatusCode)
+		require.Nil(t, result.switchError, "should not switch account on success")
+		require.Nil(t, result.err)
+	})
 }
 
 // TestHandleSingleAccountRetryInPlace_AllRetriesFail 所有重试都失败，返回 503（不设限流）
 func TestHandleSingleAccountRetryInPlace_AllRetriesFail(t *testing.T) {
-	// 构造 3 个 503 响应（对应 3 次原地重试）
-	var responses []*http.Response
-	var errors []error
-	for i := 0; i < antigravitySingleAccountSmartRetryMaxAttempts; i++ {
-		responses = append(responses, &http.Response{
-			StatusCode: http.StatusServiceUnavailable,
-			Header:     http.Header{},
-			Body: io.NopCloser(strings.NewReader(`{
+	synctest.Test(t, func(t *testing.T) {
+		// 构造 3 个 503 响应（对应 3 次原地重试）
+		var responses []*http.Response
+		var errors []error
+		for i := 0; i < antigravitySingleAccountSmartRetryMaxAttempts; i++ {
+			responses = append(responses, &http.Response{
+				StatusCode: http.StatusServiceUnavailable,
+				Header:     http.Header{},
+				Body: io.NopCloser(strings.NewReader(`{
 				"error": {
 					"code": 503,
 					"status": "UNAVAILABLE",
@@ -489,99 +512,104 @@ func TestHandleSingleAccountRetryInPlace_AllRetriesFail(t *testing.T) {
 					]
 				}
 			}`)),
-		})
-		errors = append(errors, nil)
-	}
-	upstream := &mockSmartRetryUpstream{
-		responses: responses,
-		errors:    errors,
-	}
+			})
+			errors = append(errors, nil)
+		}
+		upstream := &mockSmartRetryUpstream{
+			responses: responses,
+			errors:    errors,
+		}
 
-	account := &Account{
-		ID:          11,
-		Name:        "acc-inplace-fail",
-		Type:        AccountTypeOAuth,
-		Platform:    PlatformAntigravity,
-		Concurrency: 1,
-	}
+		account := &Account{
+			ID:          11,
+			Name:        "acc-inplace-fail",
+			Type:        AccountTypeOAuth,
+			Platform:    PlatformAntigravity,
+			Concurrency: 1,
+		}
 
-	origBody := []byte(`{"error":{"code":503,"status":"UNAVAILABLE"}}`)
-	resp := &http.Response{
-		StatusCode: http.StatusServiceUnavailable,
-		Header:     http.Header{"X-Test": {"original"}},
-	}
+		origBody := []byte(`{"error":{"code":503,"status":"UNAVAILABLE"}}`)
+		resp := &http.Response{
+			StatusCode: http.StatusServiceUnavailable,
+			Header:     http.Header{"X-Test": {"original"}},
+		}
 
-	params := antigravityRetryLoopParams{
-		ctx:          ctxWithSingleAccountRetry(),
-		prefix:       "[test]",
-		account:      account,
-		accessToken:  "token",
-		action:       "generateContent",
-		body:         []byte(`{"input":"test"}`),
-		httpUpstream: upstream,
-	}
+		params := antigravityRetryLoopParams{
+			ctx:          ctxWithSingleAccountRetry(),
+			prefix:       "[test]",
+			account:      account,
+			accessToken:  "token",
+			action:       "generateContent",
+			body:         []byte(`{"input":"test"}`),
+			httpUpstream: upstream,
+		}
 
-	svc := &AntigravityGatewayService{}
-	result := svc.handleSingleAccountRetryInPlace(params, resp, origBody, "https://ag-1.test", 1*time.Second, "gemini-3-pro")
+		svc := &AntigravityGatewayService{}
+		result := svc.handleSingleAccountRetryInPlace(params, resp, origBody, "https://ag-1.test", 1*time.Second, "gemini-3-pro")
 
-	require.NotNil(t, result)
-	require.Equal(t, smartRetryActionBreakWithResp, result.action)
-	// 关键：返回 503 resp，不返回 switchError
-	require.NotNil(t, result.resp, "should return 503 response directly")
-	require.Equal(t, http.StatusServiceUnavailable, result.resp.StatusCode)
-	require.Nil(t, result.switchError, "should NOT return switchError - let Handler handle it")
-	require.Nil(t, result.err)
+		require.NotNil(t, result)
+		require.Equal(t, smartRetryActionBreakWithResp, result.action)
+		// 关键：返回 503 resp，不返回 switchError
+		require.NotNil(t, result.resp, "should return 503 response directly")
+		require.Equal(t, http.StatusServiceUnavailable, result.resp.StatusCode)
+		require.Nil(t, result.switchError, "should NOT return switchError - let Handler handle it")
+		require.Nil(t, result.err)
 
-	// 验证确实重试了指定次数
-	require.Len(t, upstream.calls, antigravitySingleAccountSmartRetryMaxAttempts,
-		"should have made exactly maxAttempts retry calls")
+		// 验证确实重试了指定次数
+		require.Len(t, upstream.calls, antigravitySingleAccountSmartRetryMaxAttempts,
+			"should have made exactly maxAttempts retry calls")
+	})
 }
 
 // TestHandleSingleAccountRetryInPlace_WaitDurationClamped 等待时间被限制在 [min, max] 范围
 func TestHandleSingleAccountRetryInPlace_WaitDurationClamped(t *testing.T) {
-	// 用短延迟的成功响应，只验证不 panic
-	successResp := &http.Response{
-		StatusCode: http.StatusOK,
-		Header:     http.Header{},
-		Body:       io.NopCloser(strings.NewReader(`{"result":"ok"}`)),
-	}
-	upstream := &mockSmartRetryUpstream{
-		responses: []*http.Response{successResp},
-		errors:    []error{nil},
-	}
+	synctest.Test(t, func(t *testing.T) {
+		// 用短延迟的成功响应，只验证不 panic
+		successResp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{},
+			Body:       io.NopCloser(strings.NewReader(`{"result":"ok"}`)),
+		}
+		upstream := &mockSmartRetryUpstream{
+			responses: []*http.Response{successResp},
+			errors:    []error{nil},
+		}
 
-	account := &Account{
-		ID:          12,
-		Name:        "acc-clamp",
-		Type:        AccountTypeOAuth,
-		Platform:    PlatformAntigravity,
-		Concurrency: 1,
-	}
+		account := &Account{
+			ID:          12,
+			Name:        "acc-clamp",
+			Type:        AccountTypeOAuth,
+			Platform:    PlatformAntigravity,
+			Concurrency: 1,
+		}
 
-	resp := &http.Response{
-		StatusCode: http.StatusServiceUnavailable,
-		Header:     http.Header{},
-	}
+		resp := &http.Response{
+			StatusCode: http.StatusServiceUnavailable,
+			Header:     http.Header{},
+		}
 
-	params := antigravityRetryLoopParams{
-		ctx:          ctxWithSingleAccountRetry(),
-		prefix:       "[test]",
-		account:      account,
-		accessToken:  "token",
-		action:       "generateContent",
-		body:         []byte(`{"input":"test"}`),
-		httpUpstream: upstream,
-	}
+		params := antigravityRetryLoopParams{
+			ctx:          ctxWithSingleAccountRetry(),
+			prefix:       "[test]",
+			account:      account,
+			accessToken:  "token",
+			action:       "generateContent",
+			body:         []byte(`{"input":"test"}`),
+			httpUpstream: upstream,
+		}
 
-	svc := &AntigravityGatewayService{}
+		svc := &AntigravityGatewayService{}
 
-	// waitDuration=0 会被 clamp 到 antigravitySmartRetryMinWait=1s。
-	// 首次重试即成功（200），总耗时 ~1s。
-	result := svc.handleSingleAccountRetryInPlace(params, resp, nil, "https://ag-1.test", 0, "gemini-3-pro")
-	require.NotNil(t, result)
-	require.Equal(t, smartRetryActionBreakWithResp, result.action)
-	require.NotNil(t, result.resp)
-	require.Equal(t, http.StatusOK, result.resp.StatusCode)
+		// waitDuration=0 会被 clamp 到 antigravitySmartRetryMinWait=1s。
+		// 首次重试即成功（200），总耗时 ~1s。
+		started := time.Now()
+		result := svc.handleSingleAccountRetryInPlace(params, resp, nil, "https://ag-1.test", 0, "gemini-3-pro")
+		require.Equal(t, antigravitySmartRetryMinWait, time.Since(started))
+		require.NotNil(t, result)
+		require.Equal(t, smartRetryActionBreakWithResp, result.action)
+		require.NotNil(t, result.resp)
+		require.Equal(t, http.StatusOK, result.resp.StatusCode)
+	})
 }
 
 // TestHandleSingleAccountRetryInPlace_ContextCanceled context 取消时立即返回
@@ -630,48 +658,50 @@ func TestHandleSingleAccountRetryInPlace_ContextCanceled(t *testing.T) {
 
 // TestHandleSingleAccountRetryInPlace_NetworkError_ContinuesRetry 网络错误时继续重试
 func TestHandleSingleAccountRetryInPlace_NetworkError_ContinuesRetry(t *testing.T) {
-	successResp := &http.Response{
-		StatusCode: http.StatusOK,
-		Header:     http.Header{},
-		Body:       io.NopCloser(strings.NewReader(`{"result":"ok"}`)),
-	}
-	upstream := &mockSmartRetryUpstream{
-		// 第1次网络错误（nil resp），第2次成功
-		responses: []*http.Response{nil, successResp},
-		errors:    []error{nil, nil},
-	}
+	synctest.Test(t, func(t *testing.T) {
+		successResp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{},
+			Body:       io.NopCloser(strings.NewReader(`{"result":"ok"}`)),
+		}
+		upstream := &mockSmartRetryUpstream{
+			// 第1次网络错误（nil resp），第2次成功
+			responses: []*http.Response{nil, successResp},
+			errors:    []error{nil, nil},
+		}
 
-	account := &Account{
-		ID:          14,
-		Name:        "acc-net-retry",
-		Type:        AccountTypeOAuth,
-		Platform:    PlatformAntigravity,
-		Concurrency: 1,
-	}
+		account := &Account{
+			ID:          14,
+			Name:        "acc-net-retry",
+			Type:        AccountTypeOAuth,
+			Platform:    PlatformAntigravity,
+			Concurrency: 1,
+		}
 
-	resp := &http.Response{
-		StatusCode: http.StatusServiceUnavailable,
-		Header:     http.Header{},
-	}
+		resp := &http.Response{
+			StatusCode: http.StatusServiceUnavailable,
+			Header:     http.Header{},
+		}
 
-	params := antigravityRetryLoopParams{
-		ctx:          ctxWithSingleAccountRetry(),
-		prefix:       "[test]",
-		account:      account,
-		accessToken:  "token",
-		action:       "generateContent",
-		body:         []byte(`{"input":"test"}`),
-		httpUpstream: upstream,
-	}
+		params := antigravityRetryLoopParams{
+			ctx:          ctxWithSingleAccountRetry(),
+			prefix:       "[test]",
+			account:      account,
+			accessToken:  "token",
+			action:       "generateContent",
+			body:         []byte(`{"input":"test"}`),
+			httpUpstream: upstream,
+		}
 
-	svc := &AntigravityGatewayService{}
-	result := svc.handleSingleAccountRetryInPlace(params, resp, nil, "https://ag-1.test", 1*time.Second, "gemini-3-pro")
+		svc := &AntigravityGatewayService{}
+		result := svc.handleSingleAccountRetryInPlace(params, resp, nil, "https://ag-1.test", 1*time.Second, "gemini-3-pro")
 
-	require.NotNil(t, result)
-	require.Equal(t, smartRetryActionBreakWithResp, result.action)
-	require.NotNil(t, result.resp, "should return successful response after network error recovery")
-	require.Equal(t, http.StatusOK, result.resp.StatusCode)
-	require.Len(t, upstream.calls, 2, "first call fails (network error), second succeeds")
+		require.NotNil(t, result)
+		require.Equal(t, smartRetryActionBreakWithResp, result.action)
+		require.NotNil(t, result.resp, "should return successful response after network error recovery")
+		require.Equal(t, http.StatusOK, result.resp.StatusCode)
+		require.Len(t, upstream.calls, 2, "first call fails (network error), second succeeds")
+	})
 }
 
 // ---------------------------------------------------------------------------
@@ -778,8 +808,9 @@ func TestAntigravityRetryLoop_PreCheck_NoSingleAccountRetry_SwitchesOnRateLimit(
 // TestHandleSmartRetry_503_SingleAccount_RetryInPlace_ThenSuccess_E2E
 // 端到端场景：503 + 单账号 + 原地重试第2次成功
 func TestHandleSmartRetry_503_SingleAccount_RetryInPlace_ThenSuccess_E2E(t *testing.T) {
-	// 第1次原地重试仍返回 503，第2次成功
-	fail503Body := `{
+	synctest.Test(t, func(t *testing.T) {
+		// 第1次原地重试仍返回 503，第2次成功
+		fail503Body := `{
 		"error": {
 			"code": 503,
 			"status": "UNAVAILABLE",
@@ -789,61 +820,64 @@ func TestHandleSmartRetry_503_SingleAccount_RetryInPlace_ThenSuccess_E2E(t *test
 			]
 		}
 	}`
-	resp503 := &http.Response{
-		StatusCode: http.StatusServiceUnavailable,
-		Header:     http.Header{},
-		Body:       io.NopCloser(strings.NewReader(fail503Body)),
-	}
-	successResp := &http.Response{
-		StatusCode: http.StatusOK,
-		Header:     http.Header{},
-		Body:       io.NopCloser(strings.NewReader(`{"result":"ok"}`)),
-	}
+		resp503 := &http.Response{
+			StatusCode: http.StatusServiceUnavailable,
+			Header:     http.Header{},
+			Body:       io.NopCloser(strings.NewReader(fail503Body)),
+		}
+		successResp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{},
+			Body:       io.NopCloser(strings.NewReader(`{"result":"ok"}`)),
+		}
 
-	upstream := &mockSmartRetryUpstream{
-		responses: []*http.Response{resp503, successResp},
-		errors:    []error{nil, nil},
-	}
+		upstream := &mockSmartRetryUpstream{
+			responses: []*http.Response{resp503, successResp},
+			errors:    []error{nil, nil},
+		}
 
-	account := &Account{
-		ID:          30,
-		Name:        "acc-e2e",
-		Type:        AccountTypeOAuth,
-		Platform:    PlatformAntigravity,
-		Concurrency: 1,
-	}
+		account := &Account{
+			ID:          30,
+			Name:        "acc-e2e",
+			Type:        AccountTypeOAuth,
+			Platform:    PlatformAntigravity,
+			Concurrency: 1,
+		}
 
-	resp := &http.Response{
-		StatusCode: http.StatusServiceUnavailable,
-		Header:     http.Header{},
-	}
+		resp := &http.Response{
+			StatusCode: http.StatusServiceUnavailable,
+			Header:     http.Header{},
+		}
 
-	params := antigravityRetryLoopParams{
-		ctx:          ctxWithSingleAccountRetry(),
-		prefix:       "[test]",
-		account:      account,
-		accessToken:  "token",
-		action:       "generateContent",
-		body:         []byte(`{"input":"test"}`),
-		httpUpstream: upstream,
-	}
+		params := antigravityRetryLoopParams{
+			ctx:          ctxWithSingleAccountRetry(),
+			prefix:       "[test]",
+			account:      account,
+			accessToken:  "token",
+			action:       "generateContent",
+			body:         []byte(`{"input":"test"}`),
+			httpUpstream: upstream,
+		}
 
-	svc := &AntigravityGatewayService{}
-	result := svc.handleSingleAccountRetryInPlace(params, resp, nil, "https://ag-1.test", 1*time.Second, "gemini-3-pro")
+		svc := &AntigravityGatewayService{}
+		result := svc.handleSingleAccountRetryInPlace(params, resp, nil, "https://ag-1.test", 1*time.Second, "gemini-3-pro")
 
-	require.NotNil(t, result)
-	require.Equal(t, smartRetryActionBreakWithResp, result.action)
-	require.NotNil(t, result.resp, "should return successful response after 2nd attempt")
-	require.Equal(t, http.StatusOK, result.resp.StatusCode)
-	require.Nil(t, result.switchError)
-	require.Len(t, upstream.calls, 2, "first 503, second OK")
+		require.NotNil(t, result)
+		require.Equal(t, smartRetryActionBreakWithResp, result.action)
+		require.NotNil(t, result.resp, "should return successful response after 2nd attempt")
+		require.Equal(t, http.StatusOK, result.resp.StatusCode)
+		require.Nil(t, result.switchError)
+		require.Len(t, upstream.calls, 2, "first 503, second OK")
+	})
 }
 
 // TestAntigravityRetryLoop_503_SingleAccount_InPlaceRetryUsed_E2E
 // 通过 antigravityRetryLoop → handleSmartRetry → handleSingleAccountRetryInPlace 完整链路
 func TestAntigravityRetryLoop_503_SingleAccount_InPlaceRetryUsed_E2E(t *testing.T) {
-	// 初始请求返回 503 + 长延迟
-	initial503Body := []byte(`{
+	synctest.Test(t, func(t *testing.T) {
+		isolateAntigravityRetryAvailability(t)
+		// 初始请求返回 503 + 长延迟
+		initial503Body := []byte(`{
 		"error": {
 			"code": 503,
 			"status": "UNAVAILABLE",
@@ -854,58 +888,59 @@ func TestAntigravityRetryLoop_503_SingleAccount_InPlaceRetryUsed_E2E(t *testing.
 			"message": "No capacity available"
 		}
 	}`)
-	initial503Resp := &http.Response{
-		StatusCode: http.StatusServiceUnavailable,
-		Header:     http.Header{},
-		Body:       io.NopCloser(bytes.NewReader(initial503Body)),
-	}
+		initial503Resp := &http.Response{
+			StatusCode: http.StatusServiceUnavailable,
+			Header:     http.Header{},
+			Body:       io.NopCloser(bytes.NewReader(initial503Body)),
+		}
 
-	// 原地重试成功
-	successResp := &http.Response{
-		StatusCode: http.StatusOK,
-		Header:     http.Header{},
-		Body:       io.NopCloser(strings.NewReader(`{"result":"ok"}`)),
-	}
+		// 原地重试成功
+		successResp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{},
+			Body:       io.NopCloser(strings.NewReader(`{"result":"ok"}`)),
+		}
 
-	upstream := &mockSmartRetryUpstream{
-		// 第1次调用（retryLoop 主循环）返回 503
-		// 第2次调用（handleSingleAccountRetryInPlace 原地重试）返回 200
-		responses: []*http.Response{initial503Resp, successResp},
-		errors:    []error{nil, nil},
-	}
+		upstream := &mockSmartRetryUpstream{
+			// 第1次调用（retryLoop 主循环）返回 503
+			// 第2次调用（handleSingleAccountRetryInPlace 原地重试）返回 200
+			responses: []*http.Response{initial503Resp, successResp},
+			errors:    []error{nil, nil},
+		}
 
-	repo := &stubAntigravityAccountRepo{}
-	account := &Account{
-		ID:          31,
-		Name:        "acc-e2e-loop",
-		Type:        AccountTypeOAuth,
-		Platform:    PlatformAntigravity,
-		Schedulable: true,
-		Status:      StatusActive,
-		Concurrency: 1,
-	}
+		repo := &stubAntigravityAccountRepo{}
+		account := &Account{
+			ID:          31,
+			Name:        "acc-e2e-loop",
+			Type:        AccountTypeOAuth,
+			Platform:    PlatformAntigravity,
+			Schedulable: true,
+			Status:      StatusActive,
+			Concurrency: 1,
+		}
 
-	svc := &AntigravityGatewayService{}
-	result, err := svc.antigravityRetryLoop(antigravityRetryLoopParams{
-		ctx:          ctxWithSingleAccountRetry(),
-		prefix:       "[test]",
-		account:      account,
-		accessToken:  "token",
-		action:       "generateContent",
-		body:         []byte(`{"input":"test"}`),
-		httpUpstream: upstream,
-		accountRepo:  repo,
-		handleError: func(ctx context.Context, prefix string, account *Account, statusCode int, headers http.Header, body []byte, requestedModel string, groupID int64, sessionHash string, isStickySession bool) *handleModelRateLimitResult {
-			return nil
-		},
+		svc := &AntigravityGatewayService{}
+		result, err := svc.antigravityRetryLoop(antigravityRetryLoopParams{
+			ctx:          ctxWithSingleAccountRetry(),
+			prefix:       "[test]",
+			account:      account,
+			accessToken:  "token",
+			action:       "generateContent",
+			body:         []byte(`{"input":"test"}`),
+			httpUpstream: upstream,
+			accountRepo:  repo,
+			handleError: func(ctx context.Context, prefix string, account *Account, statusCode int, headers http.Header, body []byte, requestedModel string, groupID int64, sessionHash string, isStickySession bool) *handleModelRateLimitResult {
+				return nil
+			},
+		})
+
+		require.NoError(t, err, "should not return error on successful retry")
+		require.NotNil(t, result, "should return result")
+		require.NotNil(t, result.resp, "should return response")
+		require.Equal(t, http.StatusOK, result.resp.StatusCode)
+
+		// 验证未设模型限流
+		require.Len(t, repo.modelRateLimitCalls, 0,
+			"should NOT set model rate limit in single account retry mode")
 	})
-
-	require.NoError(t, err, "should not return error on successful retry")
-	require.NotNil(t, result, "should return result")
-	require.NotNil(t, result.resp, "should return response")
-	require.Equal(t, http.StatusOK, result.resp.StatusCode)
-
-	// 验证未设模型限流
-	require.Len(t, repo.modelRateLimitCalls, 0,
-		"should NOT set model rate limit in single account retry mode")
 }

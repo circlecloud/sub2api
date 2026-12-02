@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
@@ -986,7 +987,70 @@ func TestExcelPublicBlankFailureAcrossIngress(t *testing.T) {
 	}
 }
 
+func TestExcelSSEHTTPRetryHintPausesFirstOutputBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		attempts := 0
+		started := time.Now()
+		transport := &excelTestHTTP{do: func(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+			attempts++
+			wire := excelFrame(t, map[string]any{"type": "error", "error": map[string]any{"code": "rate_limit_exceeded"}})
+			if attempts == 2 {
+				wire = excelFrame(t, map[string]any{"type": "response.completed", "response": excelCompletedResponse([]any{})})
+			}
+			return &http.Response{StatusCode: 200, Header: http.Header{"Retry-After-Ms": []string{"1500"}}, Body: io.NopCloser(strings.NewReader(wire))}, nil
+		}}
+		s := excelPublicTestService(t, transport)
+		s.settingService = excelRuntimeSettings(t, "[1]", "50", "error")
+		s.cfg.Gateway.OpenAIFirstOutputTimeoutSeconds = 1
+		raw := excelJSON(t, excelPublicRequest("responses", true))
+		c, w := excelTestContext(string(raw))
+		result, err := excelPublicForward(s, c, excelTestAccount(), raw, "responses")
+		require.NoError(t, err, w.Body.String())
+		require.True(t, result.StreamCompleted)
+		require.Equal(t, 2, attempts)
+		require.GreaterOrEqual(t, time.Since(started), 1400*time.Millisecond)
+	})
+}
 
+func TestExcelPublicHTTPAndSSEShareRetryTags(t *testing.T) {
+	for _, tags := range []string{"[]", "[1]", "[1,1]"} {
+		t.Run(tags, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				attempts := 0
+				transport := &excelTestHTTP{do: func(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+					attempts++
+					if attempts == 1 {
+						return &http.Response{StatusCode: 429, Header: http.Header{"Retry-After-Ms": []string{"23"}}, Body: io.NopCloser(strings.NewReader(`{"error":{"code":"rate_limit_exceeded"}}`))}, nil
+					}
+					wire := excelFrame(t, map[string]any{"type": "response.created", "response": map[string]any{"id": "discarded"}})
+					if attempts == 2 {
+						wire += excelFrame(t, map[string]any{"type": "response.failed", "response": map[string]any{"status": "failed", "error": map[string]any{"code": "rate_limit_exceeded"}}})
+					} else {
+						wire = excelFrame(t, map[string]any{"type": "response.completed", "response": excelCompletedResponse([]any{})})
+					}
+					return &http.Response{StatusCode: 200, Header: http.Header{"X-Request-Id": []string{"attempt-" + strconv.Itoa(attempts)}}, Body: io.NopCloser(strings.NewReader(wire))}, nil
+				}}
+				s := excelPublicTestService(t, transport)
+				s.settingService = excelRuntimeSettings(t, tags, "50", "error")
+				s.cfg.Gateway.OpenAIFirstOutputTimeoutSeconds = 1
+				raw := excelJSON(t, excelPublicRequest("responses", true))
+				c, w := excelTestContext(string(raw))
+				result, err := excelPublicForward(s, c, excelTestAccount(), raw, "responses")
+				expected := map[string]int{"[]": 1, "[1]": 2, "[1,1]": 3}[tags]
+				require.Equal(t, expected, attempts)
+				if expected == 3 {
+					require.NoError(t, err, w.Body.String())
+					require.True(t, result.StreamCompleted)
+					require.NotContains(t, w.Body.String(), "discarded")
+					require.Equal(t, "attempt-3", result.RequestID)
+					require.NotEqual(t, "attempt-2", w.Header().Get("X-Request-Id"))
+				} else {
+					require.Error(t, err)
+				}
+			})
+		})
+	}
+}
 
 func TestExcelLocalUsageRequiresSuccessfulDelivery(t *testing.T) {
 	result := &OpenAIForwardResult{ExcelLocalUsageCaptured: true, UpstreamEndpoint: excelResponsesEndpoint, UpstreamTerminalEvent: "response.completed"}

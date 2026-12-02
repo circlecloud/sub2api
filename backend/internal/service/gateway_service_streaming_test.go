@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -56,6 +57,10 @@ func TestGatewayService_StreamingReusesScannerBufferAndStillParsesUsage(t *testi
 }
 
 func TestGatewayService_StreamingKeepaliveUsesIdleTimer(t *testing.T) {
+	synctest.Test(t, runGatewayServiceStreamingKeepaliveUsesIdleTimer)
+}
+
+func runGatewayServiceStreamingKeepaliveUsesIdleTimer(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	svc := newStreamingResponseTestGatewayService()
 	svc.cfg.Gateway.StreamKeepaliveInterval = 1
@@ -67,11 +72,18 @@ func TestGatewayService_StreamingKeepaliveUsesIdleTimer(t *testing.T) {
 	pr, pw := io.Pipe()
 	resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: pr}
 
+	writerDone := make(chan struct{})
 	go func() {
+		defer close(writerDone)
 		defer func() { _ = pw.Close() }()
 		_, _ = pw.Write([]byte("data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\n"))
 		time.Sleep(1100 * time.Millisecond)
 		_, _ = pw.Write([]byte("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"))
+	}()
+	defer func() {
+		_ = pw.Close()
+		_ = pr.Close()
+		<-writerDone
 	}()
 
 	result, err := svc.handleStreamingResponse(context.Background(), resp, c, &Account{ID: 1}, time.Now(), "model", "model", false)
@@ -82,6 +94,10 @@ func TestGatewayService_StreamingKeepaliveUsesIdleTimer(t *testing.T) {
 }
 
 func TestGatewayService_StreamingKeepaliveUsesNoopDeltaForAffectedClaudeCodeVersion(t *testing.T) {
+	synctest.Test(t, runGatewayServiceStreamingKeepaliveUsesNoopDeltaForAffectedClaudeCodeVersion)
+}
+
+func runGatewayServiceStreamingKeepaliveUsesNoopDeltaForAffectedClaudeCodeVersion(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	svc := newStreamingResponseTestGatewayService()
 	svc.cfg.Gateway.StreamKeepaliveInterval = 1
@@ -94,13 +110,20 @@ func TestGatewayService_StreamingKeepaliveUsesNoopDeltaForAffectedClaudeCodeVers
 	pr, pw := io.Pipe()
 	resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: pr}
 
+	writerDone := make(chan struct{})
 	go func() {
+		defer close(writerDone)
 		defer func() { _ = pw.Close() }()
 		_, _ = pw.Write([]byte("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\n"))
 		_, _ = pw.Write([]byte("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"))
 		time.Sleep(1100 * time.Millisecond)
 		_, _ = pw.Write([]byte("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"))
 		_, _ = pw.Write([]byte("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"))
+	}()
+	defer func() {
+		_ = pw.Close()
+		_ = pr.Close()
+		<-writerDone
 	}()
 
 	result, err := svc.handleStreamingResponse(context.Background(), resp, c, &Account{ID: 1}, time.Now(), "model", "model", false)
@@ -113,6 +136,10 @@ func TestGatewayService_StreamingKeepaliveUsesNoopDeltaForAffectedClaudeCodeVers
 }
 
 func TestGatewayService_StreamingKeepaliveUsesNoopDeltaDuringToolUseForAffectedClaudeCodeVersion(t *testing.T) {
+	synctest.Test(t, runGatewayServiceStreamingKeepaliveUsesNoopDeltaDuringToolUseForAffectedClaudeCodeVersion)
+}
+
+func runGatewayServiceStreamingKeepaliveUsesNoopDeltaDuringToolUseForAffectedClaudeCodeVersion(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	svc := newStreamingResponseTestGatewayService()
 	svc.cfg.Gateway.StreamKeepaliveInterval = 1
@@ -125,13 +152,20 @@ func TestGatewayService_StreamingKeepaliveUsesNoopDeltaDuringToolUseForAffectedC
 	pr, pw := io.Pipe()
 	resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: pr}
 
+	writerDone := make(chan struct{})
 	go func() {
+		defer close(writerDone)
 		defer func() { _ = pw.Close() }()
 		_, _ = pw.Write([]byte("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\n"))
 		_, _ = pw.Write([]byte("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"Edit\",\"input\":{}}}\n\n"))
 		time.Sleep(1100 * time.Millisecond)
 		_, _ = pw.Write([]byte("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n"))
 		_, _ = pw.Write([]byte("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"))
+	}()
+	defer func() {
+		_ = pw.Close()
+		_ = pr.Close()
+		<-writerDone
 	}()
 
 	result, err := svc.handleStreamingResponse(context.Background(), resp, c, &Account{ID: 1}, time.Now(), "model", "model", false)
@@ -145,6 +179,10 @@ func TestGatewayService_StreamingKeepaliveUsesNoopDeltaDuringToolUseForAffectedC
 }
 
 func TestGatewayService_StreamingKeepaliveKeepsPingForOlderClaudeCodeVersion(t *testing.T) {
+	synctest.Test(t, runGatewayServiceStreamingKeepaliveKeepsPingForOlderClaudeCodeVersion)
+}
+
+func runGatewayServiceStreamingKeepaliveKeepsPingForOlderClaudeCodeVersion(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	svc := newStreamingResponseTestGatewayService()
 	svc.cfg.Gateway.StreamKeepaliveInterval = 1
@@ -157,13 +195,20 @@ func TestGatewayService_StreamingKeepaliveKeepsPingForOlderClaudeCodeVersion(t *
 	pr, pw := io.Pipe()
 	resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: pr}
 
+	writerDone := make(chan struct{})
 	go func() {
+		defer close(writerDone)
 		defer func() { _ = pw.Close() }()
 		_, _ = pw.Write([]byte("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\n"))
 		_, _ = pw.Write([]byte("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"))
 		time.Sleep(1100 * time.Millisecond)
 		_, _ = pw.Write([]byte("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"))
 		_, _ = pw.Write([]byte("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"))
+	}()
+	defer func() {
+		_ = pw.Close()
+		_ = pr.Close()
+		<-writerDone
 	}()
 
 	result, err := svc.handleStreamingResponse(context.Background(), resp, c, &Account{ID: 1}, time.Now(), "model", "model", false)

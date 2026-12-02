@@ -226,6 +226,62 @@ func TestOpenAIImagePostprocessStreamInvalidOriginalFails(t *testing.T) {
 	}
 }
 
+func TestOpenAIImagePostprocessDirectWaitDisconnect(t *testing.T) {
+	testOpenAIImagePostprocessDirectWait(t, true)
+}
+
+func testOpenAIImagePostprocessDirectWait(t *testing.T, disconnect bool) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	original := postprocessFixture(t, 8, 8)
+	t.Run(map[bool]string{false: "heartbeat", true: "disconnect"}[disconnect], func(t *testing.T) {
+		writer := &postprocessObservedWriter{ResponseRecorder: httptest.NewRecorder(), heartbeat: make(chan struct{}, 4), failPreview: disconnect}
+		c, _ := gin.CreateTestContext(writer)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		p := postprocessor(16, 16)
+		p.ctx, p.cancel = context.WithCancel(c.Request.Context())
+		defer p.Cancel()
+		calls := 0
+		p.upscale = func(ctx context.Context, _ image.Image, _, _ int) (image.Image, error) {
+			calls++
+			for i := 0; i < 1; i++ {
+				select {
+				case <-writer.heartbeat:
+				case <-time.After(7 * time.Second):
+					return nil, errors.New("heartbeat did not arrive")
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			return image.NewNRGBA(image.Rect(0, 0, 16, 16)), nil
+		}
+		item := map[string]any{"type": "image_generation_call", "id": "ig_wait", "result": original.B64JSON, "output_format": "png", "status": "completed"}
+		events := []string{postprocessStreamEvent(t, map[string]any{"type": "response.output_item.done", "item": item, "output_index": 0}), postprocessStreamEvent(t, map[string]any{"type": "response.completed", "response": map[string]any{"output": []any{item}, "usage": map[string]int{"input_tokens": 9, "output_tokens": 11}}})}
+		resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("data: " + strings.Join(events, "\n\ndata: ") + "\n\ndata: [DONE]\n\n"))}
+		cfg := &config.Config{}
+		cfg.Gateway.ImageStreamKeepaliveInterval = 1
+		cfg.Gateway.ImageStreamDataIntervalTimeout = 1
+		svc := &OpenAIGatewayService{cfg: cfg}
+		task := &OpenAIImageTask{Stream: true, Downstream: OpenAIImageProtocolResponses, PartialImages: postprocessPartialImages(3), Model: "gpt-image-2", imagePostProcessor: p}
+		result, err := svc.streamOpenAIImageResponsesToClient(c, resp, task, "gpt-image-2", "gpt-image-2", &Account{ID: 1}, time.Now(), NewFirstByteTracker(time.Now()), "https://upstream.test/responses")
+		require.NoError(t, err)
+		require.Equal(t, 9, result.Usage.InputTokens)
+		require.Equal(t, 11, result.Usage.OutputTokens)
+		require.True(t, result.ResponsesFinalUsageCaptured)
+		require.False(t, result.UpstreamError)
+		if disconnect {
+			require.Zero(t, calls)
+			require.True(t, result.ClientDisconnected)
+			require.ErrorIs(t, p.ctx.Err(), context.Canceled)
+			require.NotContains(t, writer.Body.String(), "response.completed")
+		} else {
+			require.Equal(t, 1, calls)
+			require.True(t, result.StreamCompleted)
+			require.False(t, result.ClientDisconnected)
+			require.Contains(t, writer.Body.String(), ":\n\n")
+		}
+	})
+}
 
 func postprocessPartialImages(value int) *int { return &value }
 

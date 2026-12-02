@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
@@ -121,45 +122,51 @@ func TestGeminiForwardNative_VertexSharedCapacity429RetriesSameAccountWithoutCoo
 	gin.SetMode(gin.TestMode)
 	sharedCapacity := `{"error":{"code":429,"message":"Resource exhausted. Please try again later.","status":"RESOURCE_EXHAUSTED"}}`
 	tests := []struct {
-		name string
-		ctx  context.Context
+		name  string
+		bound bool
 	}{
-		{name: "unbound", ctx: context.Background()},
-		{name: "bound_cached_content", ctx: WithGeminiCachedContentBound(context.Background())},
+		{name: "unbound"},
+		{name: "bound_cached_content", bound: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			upstream := &geminiVertex429SequenceUpstream{responses: []*http.Response{
-				{
-					StatusCode: http.StatusTooManyRequests,
-					Header:     http.Header{"Content-Type": []string{"application/json"}},
-					Body:       io.NopCloser(strings.NewReader(sharedCapacity)),
-				},
-				{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": []string{"application/json"}},
-					Body:       io.NopCloser(strings.NewReader(geminiVertexAPIKeyTestResponse)),
-				},
-			}}
-			repo := &geminiBoundCacheRateLimitRepo{}
-			svc := &GeminiMessagesCompatService{
-				httpUpstream:     upstream,
-				cfg:              &config.Config{Gateway: config.GatewayConfig{MaxSameAccountRetriesGemini: 1}},
-				accountRepo:      repo,
-				rateLimitService: NewRateLimitService(repo, nil, &config.Config{}, nil, nil),
-			}
-			c, rec := newGeminiNativeTestContext(t)
+			synctest.Test(t, func(t *testing.T) {
+				upstream := &geminiVertex429SequenceUpstream{responses: []*http.Response{
+					{
+						StatusCode: http.StatusTooManyRequests,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(sharedCapacity)),
+					},
+					{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(geminiVertexAPIKeyTestResponse)),
+					},
+				}}
+				repo := &geminiBoundCacheRateLimitRepo{}
+				svc := &GeminiMessagesCompatService{
+					httpUpstream:     upstream,
+					cfg:              &config.Config{Gateway: config.GatewayConfig{MaxSameAccountRetriesGemini: 1}},
+					accountRepo:      repo,
+					rateLimitService: NewRateLimitService(repo, nil, &config.Config{}, nil, nil),
+				}
+				c, rec := newGeminiNativeTestContext(t)
 
-			result, err := svc.ForwardNative(tt.ctx, c, geminiVertexAPIKeyTestAccount("my-project"),
-				"gemini-3.7-flash", "generateContent", false, []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`))
-			require.NoError(t, err)
-			require.NotNil(t, result)
-			require.Equal(t, http.StatusOK, rec.Code)
-			require.Equal(t, 2, upstream.calls, "429 后在同一账号上重试")
-			require.Zero(t, repo.rateLimitedCalls, "不写账号级限流")
-			require.Zero(t, repo.tempCalls)
-			require.Zero(t, repo.setErrCalls)
-			require.Empty(t, repo.modelRateLimitCalls)
+				ctx := context.Background()
+				if tt.bound {
+					ctx = WithGeminiCachedContentBound(ctx)
+				}
+				result, err := svc.ForwardNative(ctx, c, geminiVertexAPIKeyTestAccount("my-project"),
+					"gemini-3.7-flash", "generateContent", false, []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`))
+				require.NoError(t, err)
+				require.NotNil(t, result)
+				require.Equal(t, http.StatusOK, rec.Code)
+				require.Equal(t, 2, upstream.calls, "429 后在同一账号上重试")
+				require.Zero(t, repo.rateLimitedCalls, "不写账号级限流")
+				require.Zero(t, repo.tempCalls)
+				require.Zero(t, repo.setErrCalls)
+				require.Empty(t, repo.modelRateLimitCalls)
+			})
 		})
 	}
 }

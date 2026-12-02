@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -313,27 +314,28 @@ func TestGeminiForwardAsChatCompletions_DropsHistoryReasoningContent(t *testing.
 }
 
 func TestGeminiMessagesForward_SignatureRetryKeepsClientThinkingParams(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	okBody := "data: " + `{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":1}}` + "\n\n"
-	upstream := &queuedHTTPUpstreamStub{responses: []*http.Response{
-		{
-			StatusCode: http.StatusBadRequest,
-			Header:     http.Header{"Content-Type": []string{"application/json"}},
-			Body:       io.NopCloser(strings.NewReader(`{"error":{"code":400,"message":"Function call is missing a thought_signature","status":"INVALID_ARGUMENT"}}`)),
-		},
-		{
-			StatusCode: http.StatusBadRequest,
-			Header:     http.Header{"Content-Type": []string{"application/json"}},
-			Body:       io.NopCloser(strings.NewReader(`{"error":{"code":400,"message":"Function call is missing a thought_signature","status":"INVALID_ARGUMENT"}}`)),
-		},
-		{
-			StatusCode: http.StatusOK,
-			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
-			Body:       io.NopCloser(strings.NewReader(okBody)),
-		},
-	}}
-	svc := &GeminiMessagesCompatService{httpUpstream: upstream, cfg: &config.Config{}}
-	body := []byte(`{"model":"claude-sonnet-4-5","stream":true,"max_tokens":1024,"thinking":{"type":"adaptive"},"output_config":{"effort":"low"},"messages":[
+	synctest.Test(t, func(t *testing.T) {
+		gin.SetMode(gin.TestMode)
+		okBody := "data: " + `{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":1}}` + "\n\n"
+		upstream := &queuedHTTPUpstreamStub{responses: []*http.Response{
+			{
+				StatusCode: http.StatusBadRequest,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"error":{"code":400,"message":"Function call is missing a thought_signature","status":"INVALID_ARGUMENT"}}`)),
+			},
+			{
+				StatusCode: http.StatusBadRequest,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"error":{"code":400,"message":"Function call is missing a thought_signature","status":"INVALID_ARGUMENT"}}`)),
+			},
+			{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(okBody)),
+			},
+		}}
+		svc := &GeminiMessagesCompatService{httpUpstream: upstream, cfg: &config.Config{}}
+		body := []byte(`{"model":"claude-sonnet-4-5","stream":true,"max_tokens":1024,"thinking":{"type":"adaptive"},"output_config":{"effort":"low"},"messages":[
 		{"role":"user","content":"hi"},
 		{"role":"assistant","content":[{"type":"thinking","thinking":"RETRY_THOUGHT","signature":""},{"type":"tool_use","id":"toolu_1","name":"lookup","input":{"q":"x"}}]},
 		{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"found"}]},
@@ -344,30 +346,31 @@ func TestGeminiMessagesForward_SignatureRetryKeepsClientThinkingParams(t *testin
 		{"role":"assistant","content":[{"type":"thinking","thinking":"RETRY_SPACE_THOUGHT","signature":""},{"type":"text","text":"   "}]},
 		{"role":"user","content":"last"}
 	]}`)
-	account := geminiCompatThinkingTestAccount()
-	account.Credentials["model_mapping"] = map[string]any{"claude-sonnet-4-5": "gemini-3.8-flash"}
-	c, recorder := newAntigravityCompatContext(http.MethodPost, "/v1/messages", body)
+		account := geminiCompatThinkingTestAccount()
+		account.Credentials["model_mapping"] = map[string]any{"claude-sonnet-4-5": "gemini-3.8-flash"}
+		c, recorder := newAntigravityCompatContext(http.MethodPost, "/v1/messages", body)
 
-	result, err := svc.Forward(context.Background(), c, account, body)
-	require.NoError(t, err)
-	require.Equal(t, http.StatusOK, recorder.Code)
-	require.Len(t, upstream.requestBodies, 3)
-	for i, sent := range upstream.requestBodies {
-		require.NotContains(t, string(sent), "RETRY_THOUGHT", "request %d", i)
-		require.NotContains(t, string(sent), "RETRY_ONLY_THOUGHT", "request %d", i)
-		require.NotContains(t, string(sent), "RETRY_BLANK_THOUGHT", "request %d", i)
-		require.NotContains(t, string(sent), "RETRY_SPACE_THOUGHT", "request %d", i)
-		for j, content := range gjson.GetBytes(sent, "contents").Array() {
-			require.NotEmpty(t, content.Get("parts").Array(), "request %d contents[%d] has empty parts", i, j)
-			for k, part := range content.Get("parts").Array() {
-				if text := part.Get("text"); text.Exists() {
-					require.NotEmpty(t, strings.TrimSpace(text.String()), "request %d contents[%d].parts[%d] is blank text", i, j, k)
+		result, err := svc.Forward(context.Background(), c, account, body)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, recorder.Code)
+		require.Len(t, upstream.requestBodies, 3)
+		for i, sent := range upstream.requestBodies {
+			require.NotContains(t, string(sent), "RETRY_THOUGHT", "request %d", i)
+			require.NotContains(t, string(sent), "RETRY_ONLY_THOUGHT", "request %d", i)
+			require.NotContains(t, string(sent), "RETRY_BLANK_THOUGHT", "request %d", i)
+			require.NotContains(t, string(sent), "RETRY_SPACE_THOUGHT", "request %d", i)
+			for j, content := range gjson.GetBytes(sent, "contents").Array() {
+				require.NotEmpty(t, content.Get("parts").Array(), "request %d contents[%d] has empty parts", i, j)
+				for k, part := range content.Get("parts").Array() {
+					if text := part.Get("text"); text.Exists() {
+						require.NotEmpty(t, strings.TrimSpace(text.String()), "request %d contents[%d].parts[%d] is blank text", i, j, k)
+					}
 				}
 			}
+			cfg := gjson.GetBytes(sent, "generationConfig.thinkingConfig")
+			require.Equal(t, "low", cfg.Get("thinkingLevel").String(), "request %d: %s", i, cfg.Raw)
+			require.True(t, cfg.Get("includeThoughts").Bool(), "request %d: %s", i, cfg.Raw)
 		}
-		cfg := gjson.GetBytes(sent, "generationConfig.thinkingConfig")
-		require.Equal(t, "low", cfg.Get("thinkingLevel").String(), "request %d: %s", i, cfg.Raw)
-		require.True(t, cfg.Get("includeThoughts").Bool(), "request %d: %s", i, cfg.Raw)
-	}
-	require.Equal(t, "low", optionalStringValue(result.ReasoningEffort))
+		require.Equal(t, "low", optionalStringValue(result.ReasoningEffort))
+	})
 }

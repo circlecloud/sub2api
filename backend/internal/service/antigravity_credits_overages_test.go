@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
@@ -147,27 +148,28 @@ func TestHandleSmartRetry_QuotaExhausted_UsesCreditsAndStoresIndependentState(t 
 }
 
 func TestHandleSmartRetry_RateLimited_DoesNotUseCredits(t *testing.T) {
-	successResp := &http.Response{
-		StatusCode: http.StatusOK,
-		Header:     http.Header{},
-		Body:       io.NopCloser(strings.NewReader(`{"ok":true}`)),
-	}
-	upstream := &mockSmartRetryUpstream{
-		responses: []*http.Response{successResp},
-		errors:    []error{nil},
-	}
-	repo := &stubAntigravityAccountRepo{}
-	account := &Account{
-		ID:       102,
-		Name:     "acc-102",
-		Type:     AccountTypeOAuth,
-		Platform: PlatformAntigravity,
-		Extra: map[string]any{
-			"allow_overages": true,
-		},
-	}
+	synctest.Test(t, func(t *testing.T) {
+		successResp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{},
+			Body:       io.NopCloser(strings.NewReader(`{"ok":true}`)),
+		}
+		upstream := &mockSmartRetryUpstream{
+			responses: []*http.Response{successResp},
+			errors:    []error{nil},
+		}
+		repo := &stubAntigravityAccountRepo{}
+		account := &Account{
+			ID:       102,
+			Name:     "acc-102",
+			Type:     AccountTypeOAuth,
+			Platform: PlatformAntigravity,
+			Extra: map[string]any{
+				"allow_overages": true,
+			},
+		}
 
-	respBody := []byte(`{
+		respBody := []byte(`{
 		"error": {
 			"status": "RESOURCE_EXHAUSTED",
 			"details": [
@@ -176,35 +178,36 @@ func TestHandleSmartRetry_RateLimited_DoesNotUseCredits(t *testing.T) {
 			]
 		}
 	}`)
-	resp := &http.Response{
-		StatusCode: http.StatusTooManyRequests,
-		Header:     http.Header{},
-		Body:       io.NopCloser(bytes.NewReader(respBody)),
-	}
-	params := antigravityRetryLoopParams{
-		ctx:          context.Background(),
-		prefix:       "[test]",
-		account:      account,
-		accessToken:  "token",
-		action:       "generateContent",
-		body:         []byte(`{"model":"claude-sonnet-4-5","request":{}}`),
-		httpUpstream: upstream,
-		accountRepo:  repo,
-		handleError: func(ctx context.Context, prefix string, account *Account, statusCode int, headers http.Header, body []byte, requestedModel string, groupID int64, sessionHash string, isStickySession bool) *handleModelRateLimitResult {
-			return nil
-		},
-	}
+		resp := &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     http.Header{},
+			Body:       io.NopCloser(bytes.NewReader(respBody)),
+		}
+		params := antigravityRetryLoopParams{
+			ctx:          context.Background(),
+			prefix:       "[test]",
+			account:      account,
+			accessToken:  "token",
+			action:       "generateContent",
+			body:         []byte(`{"model":"claude-sonnet-4-5","request":{}}`),
+			httpUpstream: upstream,
+			accountRepo:  repo,
+			handleError: func(ctx context.Context, prefix string, account *Account, statusCode int, headers http.Header, body []byte, requestedModel string, groupID int64, sessionHash string, isStickySession bool) *handleModelRateLimitResult {
+				return nil
+			},
+		}
 
-	svc := &AntigravityGatewayService{}
-	result := svc.handleSmartRetry(params, resp, respBody, "https://ag-1.test", 0, []string{"https://ag-1.test"})
+		svc := &AntigravityGatewayService{}
+		result := svc.handleSmartRetry(params, resp, respBody, "https://ag-1.test", 0, []string{"https://ag-1.test"})
 
-	require.NotNil(t, result)
-	require.Equal(t, smartRetryActionBreakWithResp, result.action)
-	require.NotNil(t, result.resp)
-	require.Len(t, upstream.requestBodies, 1)
-	require.NotContains(t, string(upstream.requestBodies[0]), "enabledCreditTypes")
-	require.Empty(t, repo.extraUpdateCalls)
-	require.Empty(t, repo.modelRateLimitCalls)
+		require.NotNil(t, result)
+		require.Equal(t, smartRetryActionBreakWithResp, result.action)
+		require.NotNil(t, result.resp)
+		require.Len(t, upstream.requestBodies, 1)
+		require.NotContains(t, string(upstream.requestBodies[0]), "enabledCreditTypes")
+		require.Empty(t, repo.extraUpdateCalls)
+		require.Empty(t, repo.modelRateLimitCalls)
+	})
 }
 
 func TestAntigravityRetryLoop_ModelRateLimited_InjectsCredits(t *testing.T) {

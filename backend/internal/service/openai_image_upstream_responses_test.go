@@ -1659,6 +1659,105 @@ func TestForwardOpenAIImageToResponses(t *testing.T) {
 	})
 }
 
+func testForwardOpenAIImageToResponsesSSEImageEvent(t *testing.T, resultBytes int) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(nil))
+
+	imageResult := strings.Repeat("a", resultBytes)
+	body := &trackingReadCloser{Reader: strings.NewReader(
+		"event: response.output_item.done\n" +
+			`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"ig_large","type":"image_generation_call","status":"completed","result":"` + imageResult + `","output_format":"png"}}` + "\n\n" +
+			"event: response.completed\n" +
+			`data: {"type":"response.completed","response":{"id":"resp_large","model":"gpt-image-2","output":[],"status":"completed","usage":{"input_tokens":1,"output_tokens":2}}}` + "\n\n",
+	)}
+	upstream := &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: http.StatusOK,
+		Header: http.Header{
+			"Content-Type": []string{"text/event-stream"},
+			"X-Request-Id": []string{"req_large_image_event"},
+		},
+		Body: body,
+	}}
+	svc := &OpenAIGatewayService{
+		cfg:          &config.Config{Gateway: config.GatewayConfig{MaxLineSize: 12 * 1024 * 1024}},
+		httpUpstream: upstream,
+	}
+
+	result, err := svc.ForwardOpenAIImageToResponses(context.Background(), c, testOpenAIImageResponsesAPIKeyAccount(), &OpenAIImageTask{
+		Downstream: OpenAIImageProtocolResponses,
+		Model:      "gpt-image-2",
+		Prompt:     "draw a cat",
+		Endpoint:   openAIImagesGenerationsEndpoint,
+		Body:       []byte(`{"model":"gpt-image-2","stream":true}`),
+		N:          1,
+		Stream:     true,
+	}, "")
+
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.True(t, result.StreamedDirect)
+	require.Equal(t, "req_large_image_event", result.RequestID)
+	require.Contains(t, rec.Body.String(), "response.output_item.done")
+	require.NotContains(t, rec.Body.String(), "token too long")
+	require.Equal(t, imageResult, gjson.Get(extractSSEEventDataForTest(rec.Body.String(), "response.output_item.done"), "item.result").String())
+	require.Equal(t, 1, result.ImageCount)
+	require.Equal(t, 1, result.Usage.InputTokens)
+	require.Equal(t, 2, result.Usage.OutputTokens)
+	require.True(t, result.ResponsesFinalUsageCaptured)
+	require.Equal(t, OpenAIImageStreamEndReasonCompleted, result.StreamEndReason)
+	require.True(t, body.closed)
+}
+
+func testForwardOpenAIImageToResponsesDisconnectDrainTimeout(t *testing.T) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(&openAIImageResponsesFailingWriter{})
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(nil))
+	body := newOpenAIImageResponsesBlockingBody(
+		"event: response.created\n" +
+			"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_timeout\",\"model\":\"gpt-image-2\",\"output\":[],\"status\":\"in_progress\"}}\n\n",
+	)
+	upstream := &openAIImageResponsesContextProbeUpstream{resp: &http.Response{
+		StatusCode: http.StatusOK,
+		Header: http.Header{
+			"Content-Type": []string{"text/event-stream"},
+			"X-Request-Id": []string{"req_drain_timeout"},
+		},
+		Body: body,
+	}}
+	svc := &OpenAIGatewayService{
+		cfg:          &config.Config{Gateway: config.GatewayConfig{ImageStreamDataIntervalTimeout: 1}},
+		httpUpstream: upstream,
+	}
+
+	result, err := svc.ForwardOpenAIImageToResponses(context.Background(), c, testOpenAIImageResponsesAPIKeyAccount(), &OpenAIImageTask{
+		Downstream: OpenAIImageProtocolResponses,
+		Model:      "gpt-image-2",
+		Prompt:     "draw a cat",
+		Endpoint:   openAIImagesGenerationsEndpoint,
+		Body:       []byte(`{"model":"gpt-image-2","stream":true}`),
+		N:          1,
+		Stream:     true,
+	}, "")
+
+	require.ErrorContains(t, err, "image stream data interval timeout")
+	require.NotNil(t, result)
+	require.True(t, result.ClientDisconnected)
+	require.False(t, result.StreamCompleted)
+	require.True(t, result.StreamIncomplete)
+	require.Equal(t, OpenAIImageStreamEndReasonClientDisconnected, result.StreamEndReason)
+	require.Equal(t, 0, result.ImageCount)
+	require.False(t, result.UpstreamError)
+	select {
+	case <-body.closed:
+	default:
+		t.Fatal("upstream body was not closed after the drain timeout")
+	}
+}
+
 type trackingReadCloser struct {
 	*strings.Reader
 	closed bool

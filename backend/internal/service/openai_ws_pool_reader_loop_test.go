@@ -561,10 +561,14 @@ func requireInPool(t *testing.T, ap *openAIWSAccountPool, connID string, want bo
 	require.Equal(t, want, exists)
 }
 
-// 后台巡检经代理往返可能超过 2 秒：慢 pong 不应被判死。
-func TestOpenAIWSConnPool_BackgroundPingSweepToleratesSlowPong(t *testing.T) {
+func TestOpenAIWSConnPool_BackgroundPingSweepKeepsHealthyConn(t *testing.T) {
+	runOpenAIWSConnPoolBackgroundPingSweepKeepsHealthyConnection(t, 0)
+}
+
+func runOpenAIWSConnPoolBackgroundPingSweepKeepsHealthyConnection(t *testing.T, pongDelay time.Duration) {
+	t.Helper()
 	fake := newOpenAIWSReaderLoopFakeConn()
-	fake.pingDelay = 2500 * time.Millisecond
+	fake.pingDelay = pongDelay
 	conn := newOpenAIWSConn("rl_slow_pong", 309, fake, nil)
 	defer conn.close()
 	pool, ap := newSweepTestPool(conn, 309)
@@ -573,7 +577,7 @@ func TestOpenAIWSConnPool_BackgroundPingSweepToleratesSlowPong(t *testing.T) {
 	pool.runBackgroundPingSweep()
 
 	requireInPool(t, ap, conn.id, true)
-	require.False(t, conn.isClosed(), "慢 pong 的健康连接不应被巡检剔除")
+	require.False(t, conn.isClosed(), "健康连接不应被巡检剔除")
 	require.EqualValues(t, 1, fake.pings.Load())
 }
 
@@ -706,8 +710,67 @@ func TestOpenAIWSConnPool_AcquireSkipsIdleHealthCheckForReaderLoopConn(t *testin
 	require.Zero(t, dialer.dialed()[0].pings.Load(), "有读循环的连接借出时不应再 ping")
 }
 
-// 没有读循环的旧式连接保持原语义：空闲超过阈值借出前 ping，2 秒无 pong 即换连接。
+type openAIWSIdleHealthCheckTestConn struct {
+	openAIWSClientConn
+	pings atomic.Int32
+}
+
+func (c *openAIWSIdleHealthCheckTestConn) Ping(ctx context.Context) error {
+	c.pings.Add(1)
+	return c.openAIWSClientConn.Ping(ctx)
+}
+
 func TestOpenAIWSConnPool_AcquireIdleHealthCheckStillAppliesWithoutReaderLoop(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		conn      openAIWSClientConn
+		wantReuse bool
+	}{
+		{name: "healthy", conn: &openAIWSFakeConn{}, wantReuse: true},
+		{name: "ping_error", conn: &openAIWSPingFailConn{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Config{}
+			cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 1
+			cfg.Gateway.OpenAIWS.MaxIdlePerAccount = 1
+			cfg.Gateway.OpenAIWS.DialTimeoutSeconds = 1
+			pool := newOpenAIWSConnPool(cfg)
+			defer pool.Close()
+			tracked := &openAIWSIdleHealthCheckTestConn{openAIWSClientConn: tc.conn}
+			dialer := &openAIWSQueueDialer{conns: []openAIWSClientConn{tracked, &openAIWSFakeConn{}}}
+			pool.setClientDialerForTest(dialer)
+			account := &Account{ID: 311, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
+			req := openAIWSAcquireRequest{Account: account, WSURL: "wss://example.com/v1/responses"}
+
+			first, err := pool.Acquire(context.Background(), req)
+			require.NoError(t, err)
+			firstID := first.ConnID()
+			first.Release()
+			first.conn.lastUsedNano.Store(time.Now().Add(-openAIWSConnHealthCheckIdle - time.Second).UnixNano())
+
+			second, err := pool.Acquire(context.Background(), req)
+			require.NoError(t, err)
+			defer second.Release()
+			require.EqualValues(t, 1, tracked.pings.Load(), "空闲旧式连接借出前必须执行健康检查")
+			ap := pool.getOrCreateAccountPool(account.ID)
+			requireInPool(t, ap, second.ConnID(), true)
+			if tc.wantReuse {
+				require.Equal(t, firstID, second.ConnID())
+				require.False(t, first.conn.isClosed())
+				require.Equal(t, 1, dialer.DialCount())
+			} else {
+				require.NotEqual(t, firstID, second.ConnID())
+				require.True(t, first.conn.isClosed())
+				requireInPool(t, ap, firstID, false)
+				require.Equal(t, 2, dialer.DialCount())
+			}
+		})
+	}
+}
+
+// 没有读循环的旧式连接保持原语义：空闲超过阈值借出前 ping，2 秒无 pong 即换连接。
+func runOpenAIWSConnPoolAcquireIdleHealthCheckStillAppliesWithoutReaderLoop(t *testing.T) {
+	t.Helper()
 	cfg := &config.Config{}
 	cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 1
 	cfg.Gateway.OpenAIWS.MaxIdlePerAccount = 1

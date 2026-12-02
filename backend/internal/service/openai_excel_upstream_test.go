@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -1224,6 +1225,11 @@ func TestExcelContextCompactThresholdIngress(t *testing.T) {
 }
 
 func TestExcelContextCompactThresholdRetrySnapshot(t *testing.T) {
+	synctest.Test(t, excelTestContextCompactThresholdRetrySnapshot)
+}
+
+func excelTestContextCompactThresholdRetrySnapshot(t *testing.T) {
+	t.Helper()
 	settings := excelRuntimeSettings(t, "[1,1]", "50", "error")
 	require.NoError(t, settings.settingRepo.Set(context.Background(), SettingKeyOpenAIExcelContextCompactThreshold, "456789"))
 	attempts := 0

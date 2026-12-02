@@ -430,6 +430,13 @@ func TestExcelImageMultipartAttachmentsForward(t *testing.T) {
 	}
 }
 
+func TestExcelImageIngressPreservesTextLimits(t *testing.T) {
+	runExcelImageIngressTextParts(t, 32)
+	task := excelImageTaskFixture()
+	task.Uploads = []OpenAIImagesUpload{{FieldName: "file", FileName: "notes.txt", ContentType: "text/plain", Data: []byte{0xff}}}
+	_, err := PlanOpenAIImageRoute(OpenAIImageRoutePlanInput{Task: task, Account: excelImageAccountFixture()})
+	require.Error(t, err)
+}
 
 func runExcelImageIngressTextParts(t *testing.T, size int) {
 	t.Helper()
@@ -468,6 +475,10 @@ func runExcelImageIngressTextParts(t *testing.T, size int) {
 			require.NoError(t, err)
 		}
 	}
+}
+
+func TestExcelImageMultipartReferenceImagePolicy(t *testing.T) {
+	runExcelImageMultipartReferenceImagePolicy(t, 0)
 }
 
 func runExcelImageMultipartReferenceImagePolicy(t *testing.T, trailingBytes int) {
@@ -510,6 +521,10 @@ func TestExcelImageSingleReferenceAboveFormerPixelBudget(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, img.Bounds().Size(), target)
 	require.EqualValues(t, 1, cfg.MaxImageBytes)
+}
+
+func TestExcelImageReferenceBytesIgnoreLocalImageBudget(t *testing.T) {
+	runExcelImageReferenceBytesIgnoreLocalImageBudget(t, 0)
 }
 
 func runExcelImageReferenceBytesIgnoreLocalImageBudget(t *testing.T, trailingBytes int) {

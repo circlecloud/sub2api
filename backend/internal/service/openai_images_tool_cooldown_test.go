@@ -212,6 +212,146 @@ func TestImageRepairSelfBuiltCapabilityLoss(t *testing.T) {
 	})
 }
 
+type imageRepairReadStartedBody struct {
+	io.ReadCloser
+	started chan struct{}
+	once    sync.Once
+}
+
+func (b *imageRepairReadStartedBody) Read(p []byte) (int, error) {
+	b.once.Do(func() { close(b.started) })
+	return b.ReadCloser.Read(p)
+}
+
+func TestImageRepairCancelledSilentNative(t *testing.T) {
+	testImageRepairCancelledSilentNative(t, false)
+}
+
+func testImageRepairCancelledSilentNative(t *testing.T, realWait bool) {
+	t.Helper()
+	previousCache, _ := gatewayForwardingCache.Load().(*cachedGatewayForwardingSettings)
+	gatewayForwardingCache.Store(&cachedGatewayForwardingSettings{
+		openAIImageStreamKeepaliveEnabled:  realWait,
+		openAIImageStreamKeepaliveInterval: 1,
+		expiresAt:                          time.Now().Add(time.Minute).UnixNano(),
+	})
+	gatewayForwardingSF.Forget("gateway_forwarding")
+	t.Cleanup(func() {
+		gatewayForwardingSF.Forget("gateway_forwarding")
+		gatewayForwardingCache.Store(previousCache)
+	})
+	for _, drain := range []bool{false, true} {
+		t.Run(fmt.Sprint(drain), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			c, recorder := newImagesCooldownContext(t)
+			c.Request = c.Request.WithContext(ctx)
+			reader, writer := io.Pipe()
+			defer reader.Close()
+			defer writer.Close()
+			svc := &OpenAIGatewayService{settingService: NewSettingService(&gatewayForwardingSettingRepoStub{}, &config.Config{}), cfg: &config.Config{Gateway: config.GatewayConfig{ImageStreamDataIntervalTimeout: 2}}}
+			readStarted := make(chan struct{})
+			response := &http.Response{StatusCode: 200, Header: http.Header{}, Body: reader}
+			if !realWait {
+				response.Body = &imageRepairReadStartedBody{ReadCloser: reader, started: readStarted}
+			} else {
+				cancelTimer := time.AfterFunc(50*time.Millisecond, cancel)
+				defer cancelTimer.Stop()
+			}
+			native := &openAIImageNativeAttempt{result: &OpenAIImageResult{}}
+			producerDone := make(chan struct{})
+			abortProducer := make(chan struct{})
+			defer func() {
+				close(abortProducer)
+				_ = reader.Close()
+				_ = writer.Close()
+				<-producerDone
+			}()
+			go func() {
+				defer close(producerDone)
+				if realWait {
+					if !drain {
+						return
+					}
+					timer := time.NewTimer(1200 * time.Millisecond)
+					defer timer.Stop()
+					select {
+					case <-timer.C:
+					case <-abortProducer:
+						return
+					}
+				} else {
+					select {
+					case <-readStarted:
+					case <-abortProducer:
+						return
+					}
+					cancel()
+					if !drain {
+						_ = writer.CloseWithError(io.ErrUnexpectedEOF)
+						return
+					}
+				}
+				_, _ = io.WriteString(writer, "data: {\"type\":\"image_generation.completed\",\"b64_json\":\"aGVsbG8=\",\"usage\":{\"input_tokens\":12,\"output_tokens\":34}}\n\n")
+				_ = writer.Close()
+			}()
+			u, _, _, _, err := svc.handleOpenAIImagesStreamingResponse(response, c, time.Now(), &OpenAIImagesRequest{Model: "gpt-image-2"}, testOpenAIImageResponsesOAuthAccount(), native)
+			if drain {
+				require.NoError(t, err)
+				require.Equal(t, 12, u.InputTokens)
+				require.Equal(t, 34, u.OutputTokens)
+			} else {
+				require.Error(t, err)
+				if realWait {
+					require.ErrorContains(t, err, "image stream incomplete after timeout")
+				} else {
+					require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+				}
+			}
+			require.Empty(t, recorder.Body.String())
+			require.True(t, native.result.ClientDisconnected)
+			require.False(t, native.safeToFailover)
+			require.False(t, OpenAIImageStreamErrorCommunicated(c))
+		})
+	}
+	connectedCase := "connected_immediate_failure_allows_safe_failover"
+	if realWait {
+		connectedCase = "connected_heartbeat_allows_safe_failover"
+	}
+	t.Run(connectedCase, func(t *testing.T) {
+		c, recorder := newImagesCooldownContext(t)
+		reader, writer := io.Pipe()
+		defer reader.Close()
+		defer writer.Close()
+		svc := &OpenAIGatewayService{settingService: NewSettingService(&gatewayForwardingSettingRepoStub{}, &config.Config{}), cfg: &config.Config{Gateway: config.GatewayConfig{ImageStreamDataIntervalTimeout: 2}}}
+		native := &openAIImageNativeAttempt{result: &OpenAIImageResult{}}
+		producerDone := make(chan struct{})
+		defer func() {
+			_ = reader.Close()
+			_ = writer.Close()
+			<-producerDone
+		}()
+		go func() {
+			defer close(producerDone)
+			if realWait {
+				timer := time.NewTimer(1200 * time.Millisecond)
+				defer timer.Stop()
+				<-timer.C
+			}
+			_, _ = io.WriteString(writer, "data: {\"type\":\"error\",\"error\":{\"type\":\"server_error\",\"message\":\"failed\"}}\n\n")
+			_ = writer.Close()
+		}()
+		_, _, _, _, err := svc.handleOpenAIImagesStreamingResponse(&http.Response{StatusCode: 200, Header: http.Header{}, Body: reader}, c, time.Now(), &OpenAIImagesRequest{Model: "gpt-image-2"}, testOpenAIImageResponsesOAuthAccount(), native)
+		require.Error(t, err)
+		if realWait {
+			require.Equal(t, ":\n\n", recorder.Body.String())
+		} else {
+			require.Empty(t, recorder.Body.String())
+		}
+		require.True(t, native.safeToFailover)
+		require.False(t, native.result.ClientDisconnected)
+	})
+}
 
 type imageRepairCancelOnFlushWriter struct {
 	gin.ResponseWriter

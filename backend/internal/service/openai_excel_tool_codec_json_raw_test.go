@@ -938,6 +938,34 @@ func TestExcelToolCodecReconstructedBudgets(t *testing.T) {
 	}
 }
 
+func runExcelToolCodecReconstructedBudget(t *testing.T, protocol ExcelToolProtocol, kind, text string, valid bool) {
+	t.Helper()
+	var payload any = map[string]any{"code": text}
+	if kind == "custom" {
+		payload = text
+	}
+	outer, err := excelEncodeToolOuter(protocol, strings.Repeat("a", 32), "tool", kind, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	native := map[string]any{"type": "function_call", "name": "run_officejs", "id": "fc_limit", "call_id": "call_limit", "arguments": outer, "status": "completed"}
+	catalog := excelTestCatalog(map[string]string{"tool": kind})
+	opts := excelToolOptions{Protocol: protocol}
+	_, _, err = decodeExcelToolBatch(native, catalog, opts)
+	if valid != (err == nil) {
+		t.Fatalf("reconstructed limit valid=%v: %v", valid, err)
+	}
+	// A pure terminal snapshot must enforce the same budget as stages.
+	body := newExcelStreamBodyWithOptions(context.Background(), io.NopCloser(strings.NewReader(excelFrame(t, earlyParityCompleted(native)))), catalog, t.Name(), time.Hour, false, opts)
+	_, _ = io.Copy(io.Discard, body)
+	<-body.done
+	terminal, _, _, streamErr := body.state.snapshot()
+	_ = body.Close()
+	if valid != (terminal == "response.completed" && streamErr == nil) {
+		t.Fatalf("terminal budget differs valid=%v terminal=%s: %v", valid, terminal, streamErr)
+	}
+}
+
 func TestExcelRAWIndependentPayloadAndSummaryBudgets(t *testing.T) {
 	nonce := strings.Repeat("a", 32)
 	base := excelRAWMarkerPrefix + "function/" + nonce + "/tool"

@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -2478,6 +2479,11 @@ func TestOpenAISelectAccountWithLoadAwareness_ContinuesAfterFinalSnapshotFallbac
 }
 
 func TestOpenAIStreamingTimeout(t *testing.T) {
+	synctest.Test(t, runOpenAIStreamingTimeout)
+}
+
+func runOpenAIStreamingTimeout(t *testing.T) {
+	setOpenAITTFTModeForStreamTest(t, OpenAITTFTModeSemantic)
 	gin.SetMode(gin.TestMode)
 	cfg := &config.Config{
 		Gateway: config.GatewayConfig{
@@ -3155,6 +3161,11 @@ func TestOpenAIStreamingPreambleOnlyMissingTerminalReturnsFailover(t *testing.T)
 }
 
 func TestOpenAIStreamingPreambleKeepaliveUsesDownstreamIdle(t *testing.T) {
+	synctest.Test(t, runOpenAIStreamingPreambleKeepaliveUsesDownstreamIdle)
+}
+
+func runOpenAIStreamingPreambleKeepaliveUsesDownstreamIdle(t *testing.T) {
+	setOpenAITTFTModeForStreamTest(t, OpenAITTFTModeSemantic)
 	gin.SetMode(gin.TestMode)
 	cfg := &config.Config{
 		Gateway: config.GatewayConfig{
@@ -3178,10 +3189,12 @@ func TestOpenAIStreamingPreambleKeepaliveUsesDownstreamIdle(t *testing.T) {
 		Header:     http.Header{},
 	}
 
+	writerDone := make(chan struct{})
 	go func() {
+		defer close(writerDone)
 		defer func() { _ = pw.Close() }()
 		// Emit preamble/progress quickly so clientOutputStarted is true, then
-		// leave a real downstream idle gap longer than keepaliveInterval so the
+		// leave a downstream idle gap longer than keepaliveInterval so the
 		// ticker can write ":\n\n". Frequent upstream ticks used to refresh
 		// lastDownstreamWriteAt and flake on loaded CI runners.
 		_, _ = pw.Write([]byte("data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}\n\n"))
@@ -3189,6 +3202,11 @@ func TestOpenAIStreamingPreambleKeepaliveUsesDownstreamIdle(t *testing.T) {
 		_, _ = pw.Write([]byte("data: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_1\"}}\n\n"))
 		time.Sleep(1300 * time.Millisecond)
 		_, _ = pw.Write([]byte("data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n"))
+	}()
+	defer func() {
+		_ = pw.Close()
+		_ = pr.Close()
+		<-writerDone
 	}()
 
 	result, err := svc.handleStreamingResponse(c.Request.Context(), resp, c, &Account{ID: 1, Platform: PlatformOpenAI, Name: "acc"}, time.Now(), "model", "model")

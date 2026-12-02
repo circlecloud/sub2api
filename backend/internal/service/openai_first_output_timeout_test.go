@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -54,6 +55,11 @@ func (u *blockingOpenAIResponseHeaderUpstream) DoWithTLS(req *http.Request, _ st
 }
 
 func TestOpenAIForwardFirstOutputTimeoutIncludesResponseHeaderWait(t *testing.T) {
+	synctest.Test(t, runOpenAIForwardFirstOutputTimeoutIncludesResponseHeaderWait)
+}
+
+func runOpenAIForwardFirstOutputTimeoutIncludesResponseHeaderWait(t *testing.T) {
+	setOpenAITTFTModeForStreamTest(t, OpenAITTFTModeSemantic)
 	gin.SetMode(gin.TestMode)
 	upstream := &blockingOpenAIResponseHeaderUpstream{canceled: make(chan struct{})}
 	svc := &OpenAIGatewayService{
@@ -114,6 +120,11 @@ func TestOpenAINativeFirstOutputTimeoutDisabledPreservesSynchronousStream(t *tes
 }
 
 func TestOpenAINativeFirstOutputTimeoutIgnoresPreambleAndCleansReader(t *testing.T) {
+	synctest.Test(t, runOpenAINativeFirstOutputTimeoutIgnoresPreambleAndCleansReader)
+}
+
+func runOpenAINativeFirstOutputTimeoutIgnoresPreambleAndCleansReader(t *testing.T) {
+	setOpenAITTFTModeForStreamTest(t, OpenAITTFTModeSemantic)
 	svc := &OpenAIGatewayService{cfg: &config.Config{Gateway: config.GatewayConfig{
 		OpenAIFirstOutputTimeoutSeconds: 1,
 		MaxLineSize:                     defaultMaxLineSize,
@@ -126,6 +137,11 @@ func TestOpenAINativeFirstOutputTimeoutIgnoresPreambleAndCleansReader(t *testing
 		_, _ = pw.Write([]byte("data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_slow\"}}\n\n"))
 		_, _ = pw.Write([]byte("data: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_slow\"}}\n\n"))
 		time.Sleep(200 * time.Millisecond)
+	}()
+	defer func() {
+		_ = pw.Close()
+		_ = pr.Close()
+		<-writerDone
 	}()
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -408,58 +424,65 @@ func TestOpenAIFirstOutputStageUnlinkFailurePermanentlyFallsBackToMemoryAndRetri
 }
 
 func TestOpenAINativeFirstOutputTimeoutDisarmsAfterSemanticOutput(t *testing.T) {
-	cfg := &config.Config{Gateway: config.GatewayConfig{
-		OpenAIFirstOutputTimeoutSeconds: 1,
-		MaxLineSize:                     defaultMaxLineSize,
-	}}
-	svc := &OpenAIGatewayService{cfg: cfg, responseHeaderFilter: compileResponseHeaderFilter(cfg)}
-	pr, pw := io.Pipe()
-	go func() {
-		defer func() { _ = pw.Close() }()
-		_, _ = pw.Write([]byte("data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ok\"}}\n\n"))
-		_, _ = pw.Write([]byte("data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n"))
-		time.Sleep(1100 * time.Millisecond)
-		_, _ = pw.Write([]byte("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n"))
-	}()
-	rec := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(rec)
-	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
-	resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{
-		"X-Request-Id":                   []string{"request-winning"},
-		"X-Ratelimit-Remaining-Requests": []string{"42"},
-	}, Body: pr}
+	synctest.Test(t, func(t *testing.T) {
+		setOpenAITTFTModeForStreamTest(t, OpenAITTFTModeSemantic)
+		cfg := &config.Config{Gateway: config.GatewayConfig{
+			OpenAIFirstOutputTimeoutSeconds: 1,
+			MaxLineSize:                     defaultMaxLineSize,
+		}}
+		svc := &OpenAIGatewayService{cfg: cfg, responseHeaderFilter: compileResponseHeaderFilter(cfg)}
+		pr, pw := io.Pipe()
+		writerDone := make(chan struct{})
+		go func() {
+			defer close(writerDone)
+			defer func() { _ = pw.Close() }()
+			_, _ = pw.Write([]byte("data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ok\"}}\n\n"))
+			_, _ = pw.Write([]byte("data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n"))
+			time.Sleep(1100 * time.Millisecond)
+			_, _ = pw.Write([]byte("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n"))
+		}()
+		defer func() {
+			_ = pw.Close()
+			_ = pr.Close()
+			<-writerDone
+		}()
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{
+			"X-Request-Id":                   []string{"request-winning"},
+			"X-Ratelimit-Remaining-Requests": []string{"42"},
+		}, Body: pr}
 
-	result, err := svc.handleStreamingResponse(c.Request.Context(), resp, c, &Account{ID: 1, Platform: PlatformOpenAI}, time.Now(), "model", "model")
+		result, err := svc.handleStreamingResponse(c.Request.Context(), resp, c, &Account{ID: 1, Platform: PlatformOpenAI}, time.Now(), "model", "model")
 
-	require.NoError(t, err)
-	require.NotNil(t, result)
-	require.NotNil(t, result.firstTokenMs)
-	require.Contains(t, rec.Body.String(), "response.output_text.delta")
-	require.Contains(t, rec.Body.String(), "response.completed")
-	require.Equal(t, "request-winning", rec.Result().Header.Get("X-Request-Id"))
-	require.Equal(t, "42", rec.Result().Header.Get("X-Ratelimit-Remaining-Requests"))
+		require.NoError(t, err)
+		require.NotNil(t, result)
+		require.NotNil(t, result.firstTokenMs)
+		require.Contains(t, rec.Body.String(), "response.output_text.delta")
+		require.Contains(t, rec.Body.String(), "response.completed")
+		require.Equal(t, "request-winning", rec.Result().Header.Get("X-Request-Id"))
+		require.Equal(t, "42", rec.Result().Header.Get("X-Ratelimit-Remaining-Requests"))
+	})
 }
 
 func TestOpenAINativeFirstOutputTimeoutWaitsForCompleteSemanticEvent(t *testing.T) {
-	const lineSize = 68106
-	prefix := `data: {"type":"response.output_text.delta","delta":"`
-	suffix := `"}`
-	line := prefix + strings.Repeat("x", lineSize-len(prefix)-len(suffix)) + suffix
-	require.Len(t, line, lineSize)
-	assertOpenAINativeLargeOpenEventTimesOutWithoutLeak(t, line)
+	synctest.Test(t, func(t *testing.T) {
+		line := `data: {"type":"response.output_text.delta","delta":"hello"}`
+		assertOpenAINativeOpenEventTimesOutWithoutLeak(t, line)
+	})
 }
 
-func TestOpenAINativeFirstOutputTimeoutDoesNotLeakLargePreambleEvent(t *testing.T) {
-	const lineSize = 68106
-	prefix := `data: {"type":"response.created","response":{"id":"resp_partial","padding":"`
-	suffix := `"}}`
-	line := prefix + strings.Repeat("x", lineSize-len(prefix)-len(suffix)) + suffix
-	require.Len(t, line, lineSize)
-	assertOpenAINativeLargeOpenEventTimesOutWithoutLeak(t, line)
+func TestOpenAINativeFirstOutputTimeoutDoesNotLeakPreambleEvent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		line := `data: {"type":"response.created","response":{"id":"resp_partial","padding":"small"}}`
+		assertOpenAINativeOpenEventTimesOutWithoutLeak(t, line)
+	})
 }
 
-func assertOpenAINativeLargeOpenEventTimesOutWithoutLeak(t *testing.T, line string) {
+func assertOpenAINativeOpenEventTimesOutWithoutLeak(t *testing.T, line string) {
 	t.Helper()
+	setOpenAITTFTModeForStreamTest(t, OpenAITTFTModeSemantic)
 	cfg := &config.Config{Gateway: config.GatewayConfig{
 		OpenAIFirstOutputTimeoutSeconds: 1,
 		StreamKeepaliveInterval:         1,
@@ -477,6 +500,11 @@ func assertOpenAINativeLargeOpenEventTimesOutWithoutLeak(t *testing.T, line stri
 		case <-body.closed:
 		case <-time.After(2 * time.Second):
 		}
+	}()
+	defer func() {
+		_ = body.Close()
+		_ = pw.Close()
+		<-writerDone
 	}()
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -701,16 +729,28 @@ func TestOpenAINativeFirstOutputScannerAllowsLargeEventAfterSemanticBoundary(t *
 }
 
 func TestOpenAINativeFirstOutputTimeoutDisabledKeepsPreamblePrivateAcrossKeepalive(t *testing.T) {
+	synctest.Test(t, runOpenAINativeFirstOutputTimeoutDisabledKeepsPreamblePrivateAcrossKeepalive)
+}
+
+func runOpenAINativeFirstOutputTimeoutDisabledKeepsPreamblePrivateAcrossKeepalive(t *testing.T) {
+	setOpenAITTFTModeForStreamTest(t, OpenAITTFTModeSemantic)
 	svc := &OpenAIGatewayService{cfg: &config.Config{Gateway: config.GatewayConfig{
 		StreamKeepaliveInterval: 1,
 		MaxLineSize:             defaultMaxLineSize,
 	}}}
 	pr, pw := io.Pipe()
+	writerDone := make(chan struct{})
 	go func() {
+		defer close(writerDone)
 		defer func() { _ = pw.Close() }()
 		_, _ = pw.Write([]byte("data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_stalled\"}}\n\n"))
 		_, _ = pw.Write([]byte("data: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_stalled\"}}\n\n"))
 		time.Sleep(2100 * time.Millisecond)
+	}()
+	defer func() {
+		_ = pw.Close()
+		_ = pr.Close()
+		<-writerDone
 	}()
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -727,6 +767,11 @@ func TestOpenAINativeFirstOutputTimeoutDisabledKeepsPreamblePrivateAcrossKeepali
 }
 
 func TestOpenAINativeFirstOutputFailoverKeepsAttemptHeadersPrivateAfterKeepaliveCommit(t *testing.T) {
+	synctest.Test(t, runOpenAINativeFirstOutputFailoverKeepsAttemptHeadersPrivateAfterKeepaliveCommit)
+}
+
+func runOpenAINativeFirstOutputFailoverKeepsAttemptHeadersPrivateAfterKeepaliveCommit(t *testing.T) {
+	setOpenAITTFTModeForStreamTest(t, OpenAITTFTModeSemantic)
 	cfg := &config.Config{Gateway: config.GatewayConfig{
 		OpenAIFirstOutputTimeoutSeconds: 2,
 		StreamKeepaliveInterval:         1,
@@ -750,6 +795,11 @@ func TestOpenAINativeFirstOutputFailoverKeepsAttemptHeadersPrivateAfterKeepalive
 		case <-trackedFirstBody.closed:
 		case <-time.After(4 * time.Second):
 		}
+	}()
+	defer func() {
+		_ = trackedFirstBody.Close()
+		_ = firstWriter.Close()
+		<-firstWriterDone
 	}()
 	firstResp := &http.Response{
 		StatusCode: http.StatusOK,

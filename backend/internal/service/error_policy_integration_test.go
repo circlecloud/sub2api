@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -331,39 +332,41 @@ func TestRetryLoop_ErrorPolicy_NilRateLimitService(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestRetryLoop_ErrorPolicy_NoPolicy_OriginalBehavior(t *testing.T) {
-	saveAndSetBaseURLs(t)
+	synctest.Test(t, func(t *testing.T) {
+		saveAndSetBaseURLs(t)
 
-	upstream := &epFixedUpstream{statusCode: 429, body: `{"error":"rate limited"}`}
-	repo := &epAccountRepo{}
-	rlSvc := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
-	svc := &AntigravityGatewayService{rateLimitService: rlSvc}
+		upstream := &epFixedUpstream{statusCode: 429, body: `{"error":"rate limited"}`}
+		repo := &epAccountRepo{}
+		rlSvc := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
+		svc := &AntigravityGatewayService{rateLimitService: rlSvc}
 
-	// Plain OAuth account with no error policy configured
-	account := &Account{
-		ID:          400,
-		Type:        AccountTypeOAuth,
-		Platform:    PlatformAntigravity,
-		Schedulable: true,
-		Status:      StatusActive,
-		Concurrency: 1,
-	}
+		// Plain OAuth account with no error policy configured
+		account := &Account{
+			ID:          400,
+			Type:        AccountTypeOAuth,
+			Platform:    PlatformAntigravity,
+			Schedulable: true,
+			Status:      StatusActive,
+			Concurrency: 1,
+		}
 
-	var handleErrorCount int
-	p := newRetryParams(account, upstream, func(_ context.Context, _ string, _ *Account, _ int, _ http.Header, _ []byte, _ string, _ int64, _ string, _ bool) *handleModelRateLimitResult {
-		handleErrorCount++
-		return nil
+		var handleErrorCount int
+		p := newRetryParams(account, upstream, func(_ context.Context, _ string, _ *Account, _ int, _ http.Header, _ []byte, _ string, _ int64, _ string, _ bool) *handleModelRateLimitResult {
+			handleErrorCount++
+			return nil
+		})
+
+		result, err := svc.antigravityRetryLoop(p)
+
+		require.NoError(t, err)
+		require.NotNil(t, result)
+		require.NotNil(t, result.resp)
+		defer func() { _ = result.resp.Body.Close() }()
+
+		require.Equal(t, http.StatusTooManyRequests, result.resp.StatusCode)
+		require.Equal(t, antigravityMaxRetries, upstream.calls, "should exhaust all retries")
+		require.Equal(t, 1, handleErrorCount, "handleError should be called once after retries exhausted")
 	})
-
-	result, err := svc.antigravityRetryLoop(p)
-
-	require.NoError(t, err)
-	require.NotNil(t, result)
-	require.NotNil(t, result.resp)
-	defer func() { _ = result.resp.Body.Close() }()
-
-	require.Equal(t, http.StatusTooManyRequests, result.resp.StatusCode)
-	require.Equal(t, antigravityMaxRetries, upstream.calls, "should exhaust all retries")
-	require.Equal(t, 1, handleErrorCount, "handleError should be called once after retries exhausted")
 }
 
 // ---------------------------------------------------------------------------

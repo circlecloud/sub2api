@@ -174,12 +174,32 @@ func TestGetOpenAIUsage_SparkShadow_WritesExtraAndReturnsNonEmptyWindows(t *test
 	}}
 	tokenProvider := NewOpenAITokenProvider(repo, tokenCache, nil)
 
-	// httptest server: records the chatgpt-account-id header and returns a
-	// synthetic OpenAIQuotaUsage with codex_bengalfox 5h+7d windows.
-	var capturedAccountID string
+	// Capture the WHAM identity once; the separate reset-credit request has its
+	// own response and must not block on the single-observation channel.
+	capturedAccountID := make(chan string, 1)
+	var usageCalls, creditCalls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		capturedAccountID = r.Header.Get("chatgpt-account-id")
+		if r.Method != http.MethodGet {
+			t.Errorf("quota method = %s, want GET", r.Method)
+		}
 		w.Header().Set("content-type", "application/json")
+		switch r.URL.Path {
+		case "/backend-api/wham/usage":
+			usageCalls.Add(1)
+			select {
+			case capturedAccountID <- r.Header.Get("chatgpt-account-id"):
+			default:
+				t.Error("unexpected duplicate WHAM request")
+			}
+		case "/backend-api/wham/rate-limit-reset-credits":
+			creditCalls.Add(1)
+			_, _ = w.Write([]byte(`{"available_count":0,"credits":[]}`))
+			return
+		default:
+			t.Errorf("unexpected quota endpoint: %s", r.URL)
+			http.NotFound(w, r)
+			return
+		}
 		resp := OpenAIQuotaUsage{
 			AdditionalRateLimits: []OpenAIAdditionalRateLimit{
 				{
@@ -214,6 +234,8 @@ func TestGetOpenAIUsage_SparkShadow_WritesExtraAndReturnsNonEmptyWindows(t *test
 	usage, err := svc.getOpenAIUsage(ctx, shadow, true /*force*/)
 	require.NoError(t, err)
 
+	require.EqualValues(t, 1, usageCalls.Load())
+	require.EqualValues(t, 1, creditCalls.Load())
 	// Assertion A-1: upstream received the PARENT's chatgpt-account-id.
 	require.Equal(t, "org-spark-parent", <-capturedAccountID,
 		"QueryUsage must use parent's chatgpt-account-id for spark shadow accounts")

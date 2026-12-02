@@ -24,6 +24,12 @@ import (
 	"github.com/tidwall/sjson"
 )
 
+type imageTextRouteFormat struct{ name, mime, content string }
+
+func TestImageTextRouteMatrix(t *testing.T) {
+	runImageTextRouteMatrix(t, []imageTextRouteFormat{{"brief.txt", "text/plain", "绘制蓝色海报"}})
+}
+
 func runImageTextRouteMatrix(t *testing.T, formats []imageTextRouteFormat) {
 	t.Helper()
 	for _, format := range formats {
@@ -254,6 +260,10 @@ func assertSeedreamTextPNG(t *testing.T, value string) []byte {
 	return data
 }
 
+func TestSeedreamTextReferenceResponsesForwardAndRetry(t *testing.T) {
+	runSeedreamTextReferenceResponsesForwardAndRetry(t, "商品材料说明，最后一行必须保留", 1, []bool{true})
+}
+
 func runSeedreamTextReferenceResponsesForwardAndRetry(t *testing.T, text string, pages int, withImages []bool) {
 	t.Helper()
 	for _, withImage := range withImages {
@@ -423,6 +433,12 @@ func TestSeedreamTextReferenceMultipartForward(t *testing.T) {
 			require.Equal(t, body, task.Body)
 		}
 	}
+}
+
+func TestImageTextMultipartRouteMatrix(t *testing.T) {
+	runImageTextMultipartRouteMatrix(t, []openAIImagesMultipartTestFile{
+		{fieldName: "file[]", fileName: "brief.txt", contentType: "text/plain", data: []byte("中文说明")},
+	})
 }
 
 func runImageTextMultipartRouteMatrix(t *testing.T, textFiles []openAIImagesMultipartTestFile) {

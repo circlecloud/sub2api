@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -219,3 +220,43 @@ func TestExcelExplicitStatusPublicCompatibility(t *testing.T) {
 	}
 }
 
+func TestExcelExplicitStatusPublicSharedBudget(t *testing.T) {
+	for _, mode := range []string{"http_sse", "sse_http", "success", "sse_only"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				attempts := 0
+				transport := &excelTestHTTP{do: func(_ *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+					attempts++
+					status, wire := 200, excelExplicitFailure("403", "rate_limit_exceeded", "product blocked")
+					if mode == "http_sse" && attempts == 1 || mode == "sse_http" && attempts == 2 {
+						status, wire = 503, `{"error":{"message":"busy"}}`
+					}
+					if mode == "success" && attempts == 2 {
+						wire = excelFrame(t, map[string]any{"type": "response.completed", "response": excelCompletedResponse([]any{})})
+					}
+					return &http.Response{StatusCode: status, Header: http.Header{"X-Request-Id": []string{fmt.Sprint(attempts)}}, Body: io.NopCloser(strings.NewReader(wire))}, nil
+				}}
+				s := excelPublicTestService(t, transport)
+				s.settingService = excelConfiguredRetries(t, "[1]", "[403,503]", "[]")
+				repo := &excelHTTPSharedPolicyRepo{}
+				s.rateLimitService = NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
+				raw := excelJSON(t, excelPublicRequest("responses", true))
+				c, w := excelTestContext(string(raw))
+				result, err := excelPublicForward(s, c, excelTestAccount(), raw, "responses")
+				require.Equal(t, 2, attempts)
+				require.Empty(t, repo.rateLimitedIDs)
+				require.Empty(t, repo.errorIDs)
+				if mode == "success" {
+					require.NoError(t, err, w.Body.String())
+					require.True(t, result.StreamCompleted)
+					require.False(t, excelRetryExhausted(c))
+				} else {
+					require.Error(t, err)
+					require.True(t, excelRetryExhausted(c))
+					require.Equal(t, 1, strings.Count(w.Body.String(), `"type":"response.failed"`))
+					require.NotContains(t, w.Body.String(), `"type":"error"`)
+				}
+			})
+		})
+	}
+}

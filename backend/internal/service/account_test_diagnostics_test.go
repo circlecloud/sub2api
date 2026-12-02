@@ -35,6 +35,27 @@ func TestAccountTestDiagnosticsHTTP(t *testing.T) {
 	}
 }
 
+func runAccountTestDiagnosticsHTTP(t *testing.T, status, vendorBytes int) {
+	t.Helper()
+	c, _ := diagnosticTestContext(4 << 20)
+	c.Request.Header.Set("Authorization", "Bearer exact-request-secret")
+	body := " \n{\"error\":{\"message\":\"denied exact-request-secret\"},\"vendor\":\"" + strings.Repeat("x", vendorBytes) + "\",\"tail\":true}\n"
+	response, err := observeAccountTestExchange(c.Request, func() (*http.Response, error) {
+		return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	require.NoError(t, err)
+	replay, err := io.ReadAll(response.Body)
+	require.NoError(t, err)
+	require.Equal(t, body, string(replay))
+	event := withAccountTestDiagnostics(c, TestEvent{Type: "error", Error: "API error exact-request-secret"})
+	require.Equal(t, status, event.UpstreamStatusCode)
+	require.NotNil(t, event.UpstreamResponseReceived)
+	require.True(t, *event.UpstreamResponseReceived)
+	require.Equal(t, strings.ReplaceAll(body, "exact-request-secret", "[REDACTED]"), *event.ErrorResponseBody)
+	require.False(t, event.ErrorResponseBodyTruncated)
+	require.NotContains(t, event.Error, "exact-request-secret")
+}
+
 func TestAccountTestDiagnosticsBoundsAndReplay(t *testing.T) {
 	c, _ := diagnosticTestContext(64)
 	raw := strings.Repeat("界", 100)
@@ -164,6 +185,33 @@ func TestAccountTestDiagnosticsSharedExcelImage(t *testing.T) {
 			})
 		}
 	}
+}
+
+func runAccountTestDiagnosticsSharedExcelImage(t *testing.T, downstream OpenAIImageProtocol, status, bodyBytes int) {
+	t.Helper()
+	raw := "<html>\nupstream diagnostic " + strings.Repeat("x", bodyBytes) + "\nTAIL</html>"
+	transport := &excelTestHTTP{do: func(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+		return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {"text/html"}}, Body: io.NopCloser(strings.NewReader(raw))}, nil
+	}}
+	gateway := excelImageServiceFixture(transport)
+	svc := &AccountTestService{openaiGatewayService: gateway}
+	c, writer := excelTestContext("{}")
+	svc.initAccountTestDiagnostics(c)
+	err := svc.testOpenAIImageByDownstream(c, c.Request.Context(), excelImageAccountFixture(), "gpt-image-2", "draw a cat", downstream)
+	require.Error(t, err)
+	events := accountTestErrorEvents(t, writer.Body.String())
+	found := false
+	for _, event := range events {
+		if event.Type == "error" {
+			found = true
+			require.Equal(t, status, event.UpstreamStatusCode)
+			require.True(t, *event.UpstreamResponseReceived)
+			require.Equal(t, raw, *event.ErrorResponseBody)
+			require.False(t, event.ErrorResponseBodyTruncated)
+		}
+	}
+	require.True(t, found)
+	require.Same(t, transport, gateway.httpUpstream)
 }
 
 func TestAccountTestDiagnosticsIsolation(t *testing.T) {

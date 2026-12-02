@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -183,6 +184,84 @@ func TestExcelResponsesStreamingTimingAndFirstEvents(t *testing.T) {
 	require.NotNil(t, result.StreamFirstEventMs)
 }
 
+func TestExcelFirstByteSelectedRetry(t *testing.T) {
+	cases := []struct {
+		ingress string
+		stream  bool
+		outcome string
+	}{
+		{ingress: "responses", stream: false, outcome: "success"},
+		{ingress: "chat", stream: true, outcome: "empty"},
+		{ingress: "messages", stream: false, outcome: "http_error"},
+		{ingress: "responses", stream: true, outcome: "transport_error"},
+	}
+	for _, tc := range cases {
+		t.Run(fmt.Sprintf("%s/stream=%v/%s", tc.ingress, tc.stream, tc.outcome), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				excelTestFirstByteSelectedRetry(t, tc.ingress, tc.stream, tc.outcome)
+			})
+		})
+	}
+}
+
+func excelTestFirstByteSelectedRetry(t *testing.T, ingress string, stream bool, outcome string) {
+	t.Helper()
+	completed := excelFrame(t, map[string]any{"type": "response.completed", "response": excelCompletedResponse([]any{})})
+	limited := excelFrame(t, map[string]any{"type": "error", "error": map[string]any{"code": "rate_limit_exceeded"}})
+	var selected *excelFirstByteBody
+	var selectedAt time.Time
+	attempts := 0
+	transport := &excelTestHTTP{do: func(_ *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+		attempts++
+		at := time.Now()
+		status, wire := 200, completed
+		if attempts == 1 {
+			time.Sleep(60 * time.Millisecond)
+			status, wire = 429, `{"error":{"code":"rate_limit_exceeded"}}`
+		} else if attempts == 2 {
+			time.Sleep(60 * time.Millisecond)
+			wire = limited
+		} else {
+			switch outcome {
+			case "empty":
+				wire = ""
+			case "http_error":
+				status, wire = 400, `{"error":{"message":"invalid request"}}`
+			case "transport_error":
+				return nil, errors.New("fixture transport failure")
+			}
+		}
+		b := &excelFirstByteBody{delay: 5 * time.Millisecond, err: io.EOF}
+		if wire != "" {
+			b.chunks = []string{wire}
+		}
+		selected, selectedAt = b, at
+		return &http.Response{StatusCode: status, Header: http.Header{"X-Request-Id": []string{fmt.Sprintf("attempt-%d", attempts)}, "Retry-After-Ms": []string{"30"}}, Body: b}, nil
+	}}
+	s := excelPublicTestService(t, transport)
+	s.settingService = excelRuntimeSettings(t, "[1,1]", "50", "error")
+	raw := excelJSON(t, excelPublicRequest(ingress, stream))
+	c, w := excelTestContext(string(raw))
+	result, err := excelPublicForward(s, c, excelTestAccount(), raw, ingress)
+	if outcome == "success" {
+		require.NoError(t, err, w.Body.String())
+	} else {
+		require.Error(t, err)
+	}
+	require.Equal(t, 3, attempts)
+	require.NotNil(t, result)
+	expectedID := "attempt-3"
+	if outcome == "transport_error" {
+		expectedID = "attempt-2"
+	}
+	require.Equal(t, expectedID, result.RequestID)
+	if outcome == "empty" {
+		require.Nil(t, result.FirstByteMs, "discard the previous attempt and synthetic adapter error bytes")
+	} else {
+		require.NotNil(t, result.FirstByteMs)
+		require.InDelta(t, selected.firstAt.Sub(selectedAt).Milliseconds(), *result.FirstByteMs, 20, "exclude previous attempts and retry delays")
+	}
+}
 
 func TestExcelFirstByteReadBoundaries(t *testing.T) {
 	for _, ingress := range []string{"responses", "chat", "messages"} {

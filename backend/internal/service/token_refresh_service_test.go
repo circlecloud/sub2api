@@ -604,6 +604,7 @@ func TestTokenRefreshService_RefreshWithRetry_Antigravity(t *testing.T) {
 		ID:       8,
 		Platform: PlatformAntigravity,
 		Type:     AccountTypeOAuth,
+		Extra:    map[string]any{"privacy_mode": AntigravityPrivacySet},
 	}
 	refresher := &tokenRefresherStub{
 		credentials: map[string]any{
@@ -614,6 +615,7 @@ func TestTokenRefreshService_RefreshWithRetry_Antigravity(t *testing.T) {
 	err := service.refreshWithRetry(context.Background(), account, refresher, refresher, time.Hour)
 	require.NoError(t, err)
 	require.Equal(t, 1, repo.updateCalls)
+	require.Equal(t, "ag-token", repo.lastAccount.Credentials["access_token"])
 	require.Equal(t, 1, invalidator.calls) // Antigravity 也应触发缓存失效
 }
 

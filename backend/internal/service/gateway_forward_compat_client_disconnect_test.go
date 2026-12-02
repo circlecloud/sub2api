@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -162,35 +163,37 @@ func TestAnthropicCompatStreaming_IdleUpstreamEndsWithinInterval(t *testing.T) {
 	for name, handle := range compatStreamHandlers() {
 		for _, disconnect := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/client_disconnected=%t", name, disconnect), func(t *testing.T) {
-				gin.SetMode(gin.TestMode)
-				marker := "\x00never-written"
-				if disconnect {
-					marker = "second"
-				}
-				writer := &disconnectOnMarkerResponseWriter{ResponseRecorder: httptest.NewRecorder(), marker: marker}
-				c, _ := gin.CreateTestContext(writer)
-				resp, pw := stallingAnthropicUpstream(t, anthropicStreamTruncatedBeforeMessageDelta())
+				synctest.Test(t, func(t *testing.T) {
+					gin.SetMode(gin.TestMode)
+					marker := "\x00never-written"
+					if disconnect {
+						marker = "second"
+					}
+					writer := &disconnectOnMarkerResponseWriter{ResponseRecorder: httptest.NewRecorder(), marker: marker}
+					c, _ := gin.CreateTestContext(writer)
+					resp, pw := stallingAnthropicUpstream(t, anthropicStreamTruncatedBeforeMessageDelta())
 
-				got := runCompatStreamWithDeadline(t, handle, newCompatStreamIdleTestService(1), resp, c)
+					got := runCompatStreamWithDeadline(t, handle, newCompatStreamIdleTestService(1), resp, c)
 
-				if disconnect {
-					require.NoError(t, got.err)
-				} else {
-					require.ErrorIs(t, got.err, errAnthropicNativeStreamIdle)
-					body := writer.Body.String()
-					require.NotContains(t, body, compatStreamTerminalMarkers[name], "a stream cut by idle timeout must not be reported as completed")
-					require.Contains(t, body, compatStreamFailureMarkers[name])
-					require.Contains(t, body, "stream_timeout")
-					require.True(t, IsResponseCommitted(c))
-				}
-				require.NotNil(t, got.result)
-				require.Equal(t, disconnect, got.result.ClientDisconnect)
-				require.Equal(t, disconnect, writer.failed)
-				require.Equal(t, 20, got.result.Usage.InputTokens)
-				require.Equal(t, 1, got.result.Usage.OutputTokens)
-				require.Zero(t, writer.writesAfterError)
-				_, werr := io.WriteString(pw, "event: ping\n")
-				require.Error(t, werr, "upstream body must be closed after idle timeout")
+					if disconnect {
+						require.NoError(t, got.err)
+					} else {
+						require.ErrorIs(t, got.err, errAnthropicNativeStreamIdle)
+						body := writer.Body.String()
+						require.NotContains(t, body, compatStreamTerminalMarkers[name], "a stream cut by idle timeout must not be reported as completed")
+						require.Contains(t, body, compatStreamFailureMarkers[name])
+						require.Contains(t, body, "stream_timeout")
+						require.True(t, IsResponseCommitted(c))
+					}
+					require.NotNil(t, got.result)
+					require.Equal(t, disconnect, got.result.ClientDisconnect)
+					require.Equal(t, disconnect, writer.failed)
+					require.Equal(t, 20, got.result.Usage.InputTokens)
+					require.Equal(t, 1, got.result.Usage.OutputTokens)
+					require.Zero(t, writer.writesAfterError)
+					_, werr := io.WriteString(pw, "event: ping\n")
+					require.Error(t, werr, "upstream body must be closed after idle timeout")
+				})
 			})
 		}
 	}
@@ -203,18 +206,20 @@ func TestAnthropicCompatStreaming_IdleAfterTerminalEventCompletes(t *testing.T) 
 			"stop_reason":  anthropicStreamWithoutMessageStop(),
 		} {
 			t.Run(name+"/"+streamName, func(t *testing.T) {
-				gin.SetMode(gin.TestMode)
-				rec := httptest.NewRecorder()
-				c, _ := gin.CreateTestContext(rec)
-				resp, _ := stallingAnthropicUpstream(t, stream)
+				synctest.Test(t, func(t *testing.T) {
+					gin.SetMode(gin.TestMode)
+					rec := httptest.NewRecorder()
+					c, _ := gin.CreateTestContext(rec)
+					resp, _ := stallingAnthropicUpstream(t, stream)
 
-				got := runCompatStreamWithDeadline(t, handle, newCompatStreamIdleTestService(1), resp, c)
+					got := runCompatStreamWithDeadline(t, handle, newCompatStreamIdleTestService(1), resp, c)
 
-				require.NoError(t, got.err)
-				require.NotNil(t, got.result)
-				require.Equal(t, 42, got.result.Usage.OutputTokens)
-				require.Contains(t, rec.Body.String(), compatStreamTerminalMarkers[name])
-				require.NotContains(t, rec.Body.String(), compatStreamFailureMarkers[name])
+					require.NoError(t, got.err)
+					require.NotNil(t, got.result)
+					require.Equal(t, 42, got.result.Usage.OutputTokens)
+					require.Contains(t, rec.Body.String(), compatStreamTerminalMarkers[name])
+					require.NotContains(t, rec.Body.String(), compatStreamFailureMarkers[name])
+				})
 			})
 		}
 	}
@@ -728,47 +733,49 @@ func TestForwardAsCompatStreaming_IdleTimeoutTriggersStreamTimeoutHandling(t *te
 			{name: "after_stop_reason", stream: anthropicStreamWithoutMessageStop(), marker: "\x00never-written", wantOutput: 42},
 		} {
 			t.Run(endpoint+"/"+tc.name, func(t *testing.T) {
-				gin.SetMode(gin.TestMode)
-				writer := &disconnectOnMarkerResponseWriter{ResponseRecorder: httptest.NewRecorder(), marker: tc.marker}
-				c, _ := gin.CreateTestContext(writer)
-				body := `{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hi"}],"stream":true}`
-				path := "/v1/chat/completions"
-				if endpoint == "responses" {
-					body = `{"model":"claude-sonnet-4-6","input":"hi","stream":true}`
-					path = "/v1/responses"
-				}
-				c.Request = httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
-				resp, _ := stallingAnthropicUpstream(t, tc.stream)
-				resp.StatusCode = http.StatusOK
-				repo := &errorPolicyRepoStub{}
-				settings := NewSettingService(&settingRepoStub{values: map[string]string{
-					SettingKeyStreamTimeoutSettings: `{"enabled":true,"action":"temp_unsched","temp_unsched_minutes":1,"threshold_count":1,"threshold_window_minutes":1}`,
-				}}, nil)
-				cfg := rawChatCompletionsTestConfig()
-				cfg.Gateway.StreamDataIntervalTimeout = 1
-				svc := &GatewayService{
-					cfg:              cfg,
-					httpUpstream:     &anthropicHTTPUpstreamRecorder{resp: resp},
-					rateLimitService: &RateLimitService{accountRepo: repo, settingService: settings},
-				}
-				account := &Account{ID: 1, Platform: PlatformAnthropic, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "sk-test"}}
+				synctest.Test(t, func(t *testing.T) {
+					gin.SetMode(gin.TestMode)
+					writer := &disconnectOnMarkerResponseWriter{ResponseRecorder: httptest.NewRecorder(), marker: tc.marker}
+					c, _ := gin.CreateTestContext(writer)
+					body := `{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hi"}],"stream":true}`
+					path := "/v1/chat/completions"
+					if endpoint == "responses" {
+						body = `{"model":"claude-sonnet-4-6","input":"hi","stream":true}`
+						path = "/v1/responses"
+					}
+					c.Request = httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+					resp, _ := stallingAnthropicUpstream(t, tc.stream)
+					resp.StatusCode = http.StatusOK
+					repo := &errorPolicyRepoStub{}
+					settings := NewSettingService(&settingRepoStub{values: map[string]string{
+						SettingKeyStreamTimeoutSettings: `{"enabled":true,"action":"temp_unsched","temp_unsched_minutes":1,"threshold_count":1,"threshold_window_minutes":1}`,
+					}}, nil)
+					cfg := rawChatCompletionsTestConfig()
+					cfg.Gateway.StreamDataIntervalTimeout = 1
+					svc := &GatewayService{
+						cfg:              cfg,
+						httpUpstream:     &anthropicHTTPUpstreamRecorder{resp: resp},
+						rateLimitService: &RateLimitService{accountRepo: repo, settingService: settings},
+					}
+					account := &Account{ID: 1, Platform: PlatformAnthropic, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "sk-test"}}
 
-				var result *ForwardResult
-				var err error
-				if endpoint == "responses" {
-					result, err = svc.ForwardAsResponses(context.Background(), c, account, []byte(body), nil)
-				} else {
-					result, err = svc.ForwardAsChatCompletions(context.Background(), c, account, []byte(body), nil)
-				}
+					var result *ForwardResult
+					var err error
+					if endpoint == "responses" {
+						result, err = svc.ForwardAsResponses(context.Background(), c, account, []byte(body), nil)
+					} else {
+						result, err = svc.ForwardAsChatCompletions(context.Background(), c, account, []byte(body), nil)
+					}
 
-				if tc.wantErr {
-					require.ErrorIs(t, err, errAnthropicNativeStreamIdle)
-				} else {
-					require.NoError(t, err)
-				}
-				require.NotNil(t, result)
-				require.Equal(t, tc.wantOutput, result.Usage.OutputTokens)
-				require.Equal(t, tc.wantPenalty, repo.tempCalls)
+					if tc.wantErr {
+						require.ErrorIs(t, err, errAnthropicNativeStreamIdle)
+					} else {
+						require.NoError(t, err)
+					}
+					require.NotNil(t, result)
+					require.Equal(t, tc.wantOutput, result.Usage.OutputTokens)
+					require.Equal(t, tc.wantPenalty, repo.tempCalls)
+				})
 			})
 		}
 	}

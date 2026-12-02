@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/dgraph-io/ristretto"
@@ -153,17 +154,19 @@ func TestAuthCacheInvalidationWorker_RetriesRedisAndPublishFailures(t *testing.T
 }
 
 func TestAuthCacheInvalidationWorker_RedisSlowIsTimedOut(t *testing.T) {
-	repo := &authInvalidationRepoStub{}
-	cache := &authInvalidationCacheStub{deleteFn: func(ctx context.Context, _ string) error {
-		<-ctx.Done()
-		return ctx.Err()
-	}}
-	worker := NewAuthCacheInvalidationWorker(repo, cache)
-	started := time.Now()
-	worker.processEvent(context.Background(), AuthCacheInvalidationEvent{ID: 10, CacheKey: "hash"})
-	require.Less(t, time.Since(started), 3*time.Second)
-	require.Equal(t, []int64{10}, repo.retried)
-	require.Contains(t, repo.retryError, "deadline")
+	synctest.Test(t, func(t *testing.T) {
+		repo := &authInvalidationRepoStub{}
+		cache := &authInvalidationCacheStub{deleteFn: func(ctx context.Context, _ string) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}}
+		worker := NewAuthCacheInvalidationWorker(repo, cache)
+		started := time.Now()
+		worker.processEvent(context.Background(), AuthCacheInvalidationEvent{ID: 10, CacheKey: "hash"})
+		require.Less(t, time.Since(started), 3*time.Second)
+		require.Equal(t, []int64{10}, repo.retried)
+		require.Contains(t, repo.retryError, "deadline")
+	})
 }
 
 func TestAuthCacheInvalidationWorker_BoundedBatchAndHealth(t *testing.T) {
@@ -217,67 +220,73 @@ func TestAuthInvalidationRetryDelayIsBoundedAndJittered(t *testing.T) {
 }
 
 func TestAuthCacheInvalidationSubscriber_RetriesInitialFailureAndStops(t *testing.T) {
-	ready := make(chan struct{})
-	var calls int
-	cache := &authInvalidationCacheStub{subscribeFn: func(ctx context.Context, _ func(string)) error {
-		calls++
-		if calls == 1 {
-			return errors.New("redis starting")
+	synctest.Test(t, func(t *testing.T) {
+		ready := make(chan struct{})
+		var calls int
+		cache := &authInvalidationCacheStub{subscribeFn: func(ctx context.Context, _ func(string)) error {
+			calls++
+			if calls == 1 {
+				return errors.New("redis starting")
+			}
+			NotifyAuthCacheSubscriptionReady(ctx)
+			close(ready)
+			<-ctx.Done()
+			return ctx.Err()
+		}}
+		svc := NewAPIKeyService(nil, nil, nil, nil, nil, cache, nil)
+		localCache, err := ristretto.NewCache(&ristretto.Config{NumCounters: 10, MaxCost: 1, BufferItems: 64})
+		require.NoError(t, err)
+		defer localCache.Close()
+		svc.authNegativeCacheL1 = localCache
+		svc.StartAuthCacheInvalidationSubscriber(context.Background())
+		defer svc.StopAuthCacheInvalidationSubscriber()
+		select {
+		case <-ready:
+		case <-time.After(2 * time.Second):
+			t.Fatal("subscriber did not retry")
 		}
-		NotifyAuthCacheSubscriptionReady(ctx)
-		close(ready)
-		<-ctx.Done()
-		return ctx.Err()
-	}}
-	svc := NewAPIKeyService(nil, nil, nil, nil, nil, cache, nil)
-	localCache, err := ristretto.NewCache(&ristretto.Config{NumCounters: 10, MaxCost: 1, BufferItems: 64})
-	require.NoError(t, err)
-	defer localCache.Close()
-	svc.authNegativeCacheL1 = localCache
-	svc.StartAuthCacheInvalidationSubscriber(context.Background())
-	select {
-	case <-ready:
-	case <-time.After(2 * time.Second):
-		t.Fatal("subscriber did not retry")
-	}
-	require.Eventually(t, func() bool { return svc.AuthCacheInvalidationSubscriberHealth().Connected }, time.Second, 10*time.Millisecond)
-	require.Equal(t, uint64(1), svc.AuthCacheInvalidationSubscriberHealth().Failures)
-	require.NotPanics(t, func() { svc.StopAuthCacheInvalidationSubscriber(); svc.StopAuthCacheInvalidationSubscriber() })
+		require.Eventually(t, func() bool { return svc.AuthCacheInvalidationSubscriberHealth().Connected }, time.Second, 10*time.Millisecond)
+		require.Equal(t, uint64(1), svc.AuthCacheInvalidationSubscriberHealth().Failures)
+		require.NotPanics(t, func() { svc.StopAuthCacheInvalidationSubscriber(); svc.StopAuthCacheInvalidationSubscriber() })
+	})
 }
 
 func TestAuthCacheInvalidationSubscriber_ReconnectsAfterRuntimeDisconnect(t *testing.T) {
-	ready := make(chan int, 2)
-	var calls int
-	cache := &authInvalidationCacheStub{subscribeFn: func(ctx context.Context, _ func(string)) error {
-		calls++
-		NotifyAuthCacheSubscriptionReady(ctx)
-		ready <- calls
-		if calls == 1 {
-			return errors.New("connection dropped")
-		}
-		<-ctx.Done()
-		return ctx.Err()
-	}}
-	svc := NewAPIKeyService(nil, nil, nil, nil, nil, cache, nil)
-	localCache, err := ristretto.NewCache(&ristretto.Config{NumCounters: 10, MaxCost: 1, BufferItems: 64})
-	require.NoError(t, err)
-	defer localCache.Close()
-	svc.authNegativeCacheL1 = localCache
-	svc.StartAuthCacheInvalidationSubscriber(context.Background())
+	synctest.Test(t, func(t *testing.T) {
+		ready := make(chan int, 2)
+		var calls int
+		cache := &authInvalidationCacheStub{subscribeFn: func(ctx context.Context, _ func(string)) error {
+			calls++
+			NotifyAuthCacheSubscriptionReady(ctx)
+			ready <- calls
+			if calls == 1 {
+				return errors.New("connection dropped")
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		}}
+		svc := NewAPIKeyService(nil, nil, nil, nil, nil, cache, nil)
+		localCache, err := ristretto.NewCache(&ristretto.Config{NumCounters: 10, MaxCost: 1, BufferItems: 64})
+		require.NoError(t, err)
+		defer localCache.Close()
+		svc.authNegativeCacheL1 = localCache
+		svc.StartAuthCacheInvalidationSubscriber(context.Background())
+		defer svc.StopAuthCacheInvalidationSubscriber()
 
-	select {
-	case call := <-ready:
-		require.Equal(t, 1, call)
-	case <-time.After(time.Second):
-		t.Fatal("initial subscription did not start")
-	}
-	select {
-	case call := <-ready:
-		require.Equal(t, 2, call)
-	case <-time.After(2 * time.Second):
-		t.Fatal("subscriber did not reconnect after runtime disconnect")
-	}
-	require.Eventually(t, func() bool { return svc.AuthCacheInvalidationSubscriberHealth().Connected }, time.Second, 10*time.Millisecond)
-	require.Equal(t, uint64(1), svc.AuthCacheInvalidationSubscriberHealth().Failures)
-	svc.StopAuthCacheInvalidationSubscriber()
+		select {
+		case call := <-ready:
+			require.Equal(t, 1, call)
+		case <-time.After(time.Second):
+			t.Fatal("initial subscription did not start")
+		}
+		select {
+		case call := <-ready:
+			require.Equal(t, 2, call)
+		case <-time.After(2 * time.Second):
+			t.Fatal("subscriber did not reconnect after runtime disconnect")
+		}
+		require.Eventually(t, func() bool { return svc.AuthCacheInvalidationSubscriberHealth().Connected }, time.Second, 10*time.Millisecond)
+		require.Equal(t, uint64(1), svc.AuthCacheInvalidationSubscriberHealth().Failures)
+		svc.StopAuthCacheInvalidationSubscriber()
+	})
 }

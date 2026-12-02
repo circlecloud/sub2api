@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -178,6 +179,70 @@ func TestExcelRetrySSEEligibilityAndAttribution(t *testing.T) {
 	}
 }
 
+func TestExcelSSELimitRetryWithoutEOF(t *testing.T) {
+	for _, repair := range []bool{false, true} {
+		for _, sharedBudget := range []bool{false, true} {
+			t.Run(fmt.Sprintf("repair=%t/shared_budget=%t", repair, sharedBudget), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					reader, writer := io.Pipe()
+					defer writer.Close()
+					old := &excelRepairTestBlockingBody{reader: reader}
+					defer old.Close()
+					wire := excelFrame(t, map[string]any{"type": "response.created", "response": map[string]any{"id": "old_attempt", "status": "in_progress", "output": []any{}}})
+					wire += excelFrame(t, map[string]any{"type": "response.in_progress", "response": map[string]any{"id": "old_attempt", "status": "in_progress", "output": []any{}}})
+					wire += ": upstream heartbeat\n\n" + excelFrame(t, map[string]any{"type": "error", "error": map[string]any{"code": "rate_limit_exceeded", "headers": map[string]any{"Retry-After-Ms": "1"}}})
+					written := make(chan error, 1)
+					go func() {
+						_, err := io.WriteString(writer, wire)
+						written <- err // Keep the upstream open after the limit event.
+					}()
+					success := excelFrame(t, map[string]any{"type": "response.created", "response": map[string]any{"id": "resp_excel", "status": "in_progress", "output": []any{}}})
+					success += excelFrame(t, map[string]any{"type": "response.in_progress", "response": map[string]any{"id": "resp_excel", "status": "in_progress", "output": []any{}}})
+					success += excelFrame(t, map[string]any{"type": "response.completed", "response": excelCompletedResponse([]any{})})
+					attempts := 0
+					transport := &excelTestHTTP{do: func(*http.Request, string, int64, int) (*http.Response, error) {
+						attempts++
+						if sharedBudget && attempts == 1 {
+							return &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"error":{"code":"rate_limit_exceeded"}}`))}, nil
+						}
+						if attempts == 1 || sharedBudget && attempts == 2 {
+							return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: old}, nil
+						}
+						require.True(t, old.closed.Load(), "the previous connection must close before reconnecting")
+						return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(success))}, nil
+					}}
+					svc := excelPublicTestService(t, transport)
+					settings := excelConfiguredRetries(t, "[1]", "[429]", `["rate_limit_exceeded"]`)
+					require.NoError(t, settings.settingRepo.Set(context.Background(), SettingKeyOpenAIExcelProtocolRepairEnabled, fmt.Sprint(repair)))
+					svc.settingService = settings
+					svc.cfg.Gateway.OpenAIFirstOutputTimeoutSeconds = 3
+					raw := excelJSON(t, excelPublicRequest("responses", true))
+					c, w := excelTestContext(string(raw))
+					ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+					defer cancel()
+					c.Request = c.Request.WithContext(ctx)
+					result, err := excelPublicForward(svc, c, excelTestAccount(), raw, "responses")
+					require.Equal(t, 2, attempts)
+					require.NoError(t, ctx.Err(), "retry must complete before the open upstream times out")
+					require.NoError(t, <-written)
+					require.True(t, old.closed.Load())
+					if sharedBudget {
+						require.Error(t, err)
+						require.True(t, excelRetryExhausted(c))
+						require.Contains(t, w.Body.String(), "rate_limit_exceeded")
+					} else {
+						require.NoError(t, err, w.Body.String())
+						require.True(t, result.StreamCompleted)
+						require.NotContains(t, w.Body.String(), "old_attempt")
+						for _, typ := range []string{"response.created", "response.in_progress", "response.completed"} {
+							require.Equal(t, 1, strings.Count(w.Body.String(), "event: "+typ+"\n"), typ)
+						}
+					}
+				})
+			})
+		}
+	}
+}
 
 func TestExcelSSELimitExplicitStatusPolicy(t *testing.T) {
 	for _, repair := range []bool{false, true} {
@@ -353,7 +418,144 @@ func TestExcelSSELimitRetryOpenStreamCancellation(t *testing.T) {
 	}
 }
 
+func TestExcelRetryPublicHTTPConfiguration(t *testing.T) {
+	for _, tc := range []struct {
+		name, intervals, statuses string
+		status, want              int
+	}{
+		{"default_429", "[1]", "", 429, 2},
+		{"default_503", "[1]", "", 503, 1},
+		{"explicit_503", "[1]", "[503]", 503, 2},
+		{"explicit_400", "[1]", "[400]", 400, 2},
+		{"explicit_422", "[1]", "[422]", 422, 2},
+		{"empty_statuses", "[1]", "[]", 429, 1},
+		{"empty_intervals", "[]", "[503]", 503, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var bodies []*excelReasoningBody
+				transport := &excelTestHTTP{do: func(req *http.Request, _ string, parent int64, _ int) (*http.Response, error) {
+					require.Equal(t, excelTestParent().ID, parent)
+					status, wire := tc.status, `{"error":{"code":"server_busy","message":"retry later"}}`
+					if len(bodies) > 0 {
+						status, wire = 200, excelFrame(t, map[string]any{"type": "response.completed", "response": excelCompletedResponse([]any{})})
+					}
+					body := &excelReasoningBody{Reader: strings.NewReader(wire)}
+					bodies = append(bodies, body)
+					return &http.Response{StatusCode: status, Header: http.Header{}, Body: body}, nil
+				}}
+				s := excelPublicTestService(t, transport)
+				s.settingService = excelConfiguredRetries(t, tc.intervals, tc.statuses, "")
+				raw := excelJSON(t, excelPublicRequest("responses", false))
+				c, w := excelTestContext(string(raw))
+				result, err := excelPublicForward(s, c, excelTestAccount(), raw, "responses")
+				require.Len(t, bodies, tc.want)
+				require.NotContains(t, w.Body.String(), `"retryable":true`)
+				if tc.want == 2 {
+					require.NoError(t, err, w.Body.String())
+					require.True(t, result.StreamCompleted)
+				} else {
+					require.Error(t, err)
+				}
+				for _, body := range bodies {
+					require.True(t, body.closed.Load())
+				}
+			})
+		})
+	}
+}
 
+func TestExcelRetryExhaustionPublicOutputs(t *testing.T) {
+	cases := []struct {
+		ingress string
+		stream  bool
+		mode    string
+	}{
+		{ingress: "responses", stream: false, mode: "http"},
+		{ingress: "chat", stream: true, mode: "sse"},
+		{ingress: "messages", stream: false, mode: "failed"},
+		{ingress: "responses", stream: true, mode: "http_sse"},
+		{ingress: "messages", stream: true, mode: "sse_http"},
+		{ingress: "chat", stream: false, mode: "unmatched"},
+		{ingress: "messages", stream: false, mode: "disabled"},
+		{ingress: "chat", stream: false, mode: "success"},
+		{ingress: "responses", stream: false, mode: "final_unmatched"},
+	}
+	for _, tc := range cases {
+		t.Run(fmt.Sprintf("%s/%t/%s", tc.ingress, tc.stream, tc.mode), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				excelTestRetryExhaustionPublicOutputs(t, tc.ingress, tc.stream, tc.mode)
+			})
+		})
+	}
+}
+
+func excelTestRetryExhaustionPublicOutputs(t *testing.T, ingress string, stream bool, mode string) {
+	t.Helper()
+	attempts := 0
+	transport := &excelTestHTTP{do: func(_ *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+		attempts++
+		status := 200
+		wire := excelFrame(t, map[string]any{"type": "error", "error": map[string]any{"code": "server_busy", "message": "retry later"}})
+		if mode == "failed" {
+			wire = excelFrame(t, map[string]any{"type": "response.failed", "response": map[string]any{"id": "failed_response", "status": "failed", "error": map[string]any{"code": "server_busy", "message": "retry later"}}})
+		}
+		if mode == "http" || mode == "http_sse" && attempts == 1 || mode == "sse_http" && attempts == 2 {
+			status, wire = 422, `{"error":{"code":"server_busy","message":"retry later","type":"invalid_request_error"}}`
+		}
+		if mode == "final_unmatched" && attempts == 2 {
+			wire = excelFrame(t, map[string]any{"type": "error", "error": map[string]any{"code": "other_failure", "message": "different failure"}})
+		}
+		if mode == "success" && attempts == 2 {
+			wire = excelFrame(t, map[string]any{"type": "response.completed", "response": excelCompletedResponse([]any{})})
+		}
+		return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(wire))}, nil
+	}}
+	s := excelPublicTestService(t, transport)
+	intervals, codes := "[1]", `["server_busy"]`
+	if mode == "disabled" {
+		intervals = "[]"
+	}
+	if mode == "unmatched" {
+		codes = `["other"]`
+	}
+	s.settingService = excelConfiguredRetries(t, intervals, "[422]", codes)
+	raw := excelJSON(t, excelPublicRequest(ingress, stream))
+	c, w := excelTestContext(string(raw))
+	_, err := excelPublicForward(s, c, excelTestAccount(), raw, ingress)
+	wantAttempts := 2
+	if mode == "unmatched" || mode == "disabled" {
+		wantAttempts = 1
+	}
+	require.Equal(t, wantAttempts, attempts)
+	if mode == "success" {
+		require.NoError(t, err, w.Body.String())
+	} else {
+		require.Error(t, err, w.Body.String())
+	}
+	marked := mode != "success" && mode != "unmatched" && mode != "disabled" && mode != "final_unmatched"
+	var payloads []map[string]any
+	if strings.Contains(w.Header().Get("Content-Type"), "text/event-stream") {
+		for _, line := range strings.Split(w.Body.String(), "\n") {
+			if !strings.HasPrefix(line, "data: ") || strings.TrimPrefix(line, "data: ") == "[DONE]" {
+				continue
+			}
+			var payload map[string]any
+			require.NoError(t, json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &payload))
+			payloads = append(payloads, payload)
+		}
+	} else {
+		var payload map[string]any
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &payload), w.Body.String())
+		payloads = append(payloads, payload)
+	}
+	require.NotEmpty(t, payloads, w.Body.String())
+	for _, payload := range payloads {
+		_, known := excelResponseRetryable(payload)
+		require.False(t, known, "missing upstream permission remains absent: %s", w.Body.String())
+	}
+	require.Equal(t, marked, excelRetryExhausted(c), "exhaustion is tracked independently")
+}
 
 func TestExcelRetryCanceledLateResponseClosesBody(t *testing.T) {
 	for _, reconnect := range []bool{false, true} {
@@ -398,5 +600,206 @@ func TestExcelRetryCanceledLateResponseClosesBody(t *testing.T) {
 	}
 }
 
+func TestExcelRetryReasoningThenImagePriority(t *testing.T) {
+	for _, budget := range []string{"[1]", "[1,1]"} {
+		t.Run(budget, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var sent []map[string]any
+				var bodies []*excelReasoningBody
+				uploads := 0
+				transport := &excelTestHTTP{do: func(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+					if req.URL.Path == "/basispoints/api/attachments" {
+						uploads++
+						return excelTestResponse(200, `{"openai_file_id":"file-priority"}`), nil
+					}
+					raw, err := io.ReadAll(req.Body)
+					require.NoError(t, err)
+					sent = append(sent, excelObject(t, raw))
+					status, wire := 200, excelFrame(t, map[string]any{"type": "error", "error": map[string]any{"code": "server_busy"}})
+					switch len(sent) {
+					case 2, 4:
+						status, wire = 400, `{"error":{"code":"invalid_encrypted_content"}}`
+					case 3:
+						status, wire = 422, `{"error":{"code":"invalid_image"}}`
+					}
+					body := &excelReasoningBody{Reader: strings.NewReader(wire)}
+					bodies = append(bodies, body)
+					return &http.Response{StatusCode: status, Header: http.Header{}, Body: body}, nil
+				}}
+				s := excelPublicTestService(t, transport)
+				s.cfg.Excel.PictureRetryLimit = 1
+				s.cfg.Gateway.LogUpstreamErrorBody = true
+				s.settingService = excelConfiguredRetries(t, budget, "[400,422]", `["server_busy"]`)
+				payload := excelPublicRequest("responses", true)
+				payload["input"] = append(excelReasoningHistory(), excelTestBody("message", excelTestImage(0))["input"].([]any)[0])
+				raw := excelJSON(t, payload)
+				c, w := excelTestContext(string(raw))
+				result, err := excelPublicForward(s, c, excelTestAccount(), raw, "responses")
+				require.Error(t, err)
+				require.False(t, result.StreamCompleted)
+				want := map[string]int{"[1]": 4, "[1,1]": 5}[budget]
+				require.Len(t, sent, want)
+				require.Equal(t, 1, uploads)
+				require.Equal(t, sent[0], sent[1])
+				kept, changed := excelWithoutEncryptedReasoning(sent[1])
+				require.True(t, changed)
+				require.Equal(t, kept, sent[2], "reasoning recovery must retain the uploaded image")
+				third := string(excelJSON(t, sent[2]))
+				require.Contains(t, third, "file-priority")
+				fourth := string(excelJSON(t, sent[3]))
+				require.NotContains(t, fourth, "file-priority")
+				require.NotContains(t, fourth, "encrypted_content")
+				require.Contains(t, fourth, "upstream_rejected_image")
+				require.Equal(t, sent[0]["metadata"], sent[3]["metadata"])
+				if want == 5 {
+					require.Equal(t, sent[3], sent[4])
+					require.Error(t, err)
+					require.NotContains(t, err.Error(), "Excel upstream emitted an error event")
+					require.Contains(t, w.Body.String(), "server_busy")
+					event := requireExcelDiagnostic(t, c, "Excel upstream emitted an error event", http.StatusOK)
+					require.Contains(t, event.Detail, "server_busy")
+					require.NotContains(t, w.Body.String(), "rate_limit_exceeded")
+				} else {
+					require.NotContains(t, w.Body.String(), "Excel retry HTTP status 400")
+					require.Contains(t, w.Body.String(), `"status_code":400`)
+					event := requireExcelDiagnostic(t, c, "Excel retry HTTP status 400", http.StatusBadRequest)
+					require.Contains(t, event.Detail, "invalid_encrypted_content")
+				}
+				for _, body := range bodies {
+					require.True(t, body.closed.Load())
+				}
+			})
+		})
+	}
+}
 
+func TestExcelRetryCachedImageRecoveryAcrossSSE(t *testing.T) {
+	for _, status := range []int{400, 422} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var sent []map[string]any
+				var bodies []*excelReasoningBody
+				uploads := 0
+				transport := &excelTestHTTP{do: func(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+					if req.URL.Path == "/basispoints/api/attachments" {
+						uploads++
+						return excelTestResponse(200, fmt.Sprintf(`{"openai_file_id":"file-refresh-%d"}`, uploads)), nil
+					}
+					raw, err := io.ReadAll(req.Body)
+					require.NoError(t, err)
+					sent = append(sent, excelObject(t, raw))
+					code, wire := status, `{"error":{"code":"invalid_image"}}`
+					if len(sent) == 2 {
+						code, wire = 200, excelFrame(t, map[string]any{"type": "error", "error": map[string]any{"code": "server_busy"}})
+					}
+					body := &excelReasoningBody{Reader: strings.NewReader(wire)}
+					bodies = append(bodies, body)
+					return &http.Response{StatusCode: code, Header: http.Header{}, Body: body}, nil
+				}}
+				s := excelPublicTestService(t, transport)
+				s.cfg.Excel.PictureRetryLimit = 2
+				s.settingService = excelConfiguredRetries(t, "[1]", fmt.Sprintf("[%d]", status), `["server_busy"]`)
+				payload := excelPublicRequest("responses", true)
+				payload["input"] = excelTestBody("message", excelTestImage(0))["input"]
+				_, err := s.excelPictureProcessor().Rewrite(context.Background(), payload, excelTestParent().ID, nil, func(req *http.Request) (*http.Response, error) {
+					return transport.do(req, "", excelTestParent().ID, 0)
+				}, excelPictureOptions{})
+				require.NoError(t, err)
+				raw := excelJSON(t, payload)
+				c, _ := excelTestContext(string(raw))
+				_, err = excelPublicForward(s, c, excelTestAccount(), raw, "responses")
+				require.Error(t, err)
+				require.Len(t, sent, 4)
+				require.Equal(t, 2, uploads)
+				require.Contains(t, string(excelJSON(t, sent[0])), "file-refresh-1")
+				require.Contains(t, string(excelJSON(t, sent[1])), "file-refresh-2")
+				require.Equal(t, sent[1], sent[2], "SSE reconnect reuses the prepared fresh image")
+				require.Contains(t, string(excelJSON(t, sent[3])), "upstream_rejected_image")
+				require.NotContains(t, string(excelJSON(t, sent[3])), "file-refresh-")
+				for _, body := range bodies {
+					require.True(t, body.closed.Load())
+				}
+			})
+		})
+	}
+}
 
+func TestExcelRetryImageRecoverySharedBudget(t *testing.T) {
+	cases := []struct {
+		status  int
+		prelude string
+		budget  string
+	}{
+		{status: 400, prelude: "http", budget: "[1]"},
+		{status: 422, prelude: "sse", budget: "[1,1,1]"},
+	}
+	for _, tc := range cases {
+		t.Run(fmt.Sprintf("%d/%s/%s", tc.status, tc.prelude, tc.budget), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				excelTestRetryImageRecoverySharedBudget(t, tc.status, tc.prelude, tc.budget)
+			})
+		})
+	}
+}
+
+func excelTestRetryImageRecoverySharedBudget(t *testing.T, status int, prelude, budget string) {
+	t.Helper()
+	var sent []map[string]any
+	var bodies []*excelReasoningBody
+	uploads := 0
+	transport := &excelTestHTTP{do: func(req *http.Request, _ string, parent int64, _ int) (*http.Response, error) {
+		require.Equal(t, excelTestParent().ID, parent)
+		if req.URL.Path == "/basispoints/api/attachments" {
+			uploads++
+			return excelTestResponse(200, `{"openai_file_id":"file-shared-budget"}`), nil
+		}
+		raw, err := io.ReadAll(req.Body)
+		require.NoError(t, err)
+		sent = append(sent, excelObject(t, raw))
+		code, wire := 200, excelFrame(t, map[string]any{"type": "response.completed", "response": excelCompletedResponse([]any{})})
+		switch len(sent) {
+		case 1:
+			if prelude == "http" {
+				code, wire = 503, `{"error":{"code":"server_busy"}}`
+			} else {
+				wire = excelFrame(t, map[string]any{"type": "error", "error": map[string]any{"code": "server_busy"}})
+			}
+		case 2, 4:
+			code, wire = status, `{"error":{"code":"invalid_image","message":"rejected"}}`
+		case 3:
+			wire = excelFrame(t, map[string]any{"type": "response.failed", "response": map[string]any{"status": "failed", "error": map[string]any{"code": "server_busy"}}})
+		}
+		body := &excelReasoningBody{Reader: strings.NewReader(wire)}
+		bodies = append(bodies, body)
+		return &http.Response{StatusCode: code, Header: http.Header{"X-Request-Id": []string{fmt.Sprintf("attempt-%d", len(sent))}}, Body: body}, nil
+	}}
+	s := excelPublicTestService(t, transport)
+	s.cfg.Excel.PictureRetryLimit = 1
+	s.settingService = excelConfiguredRetries(t, budget, fmt.Sprintf("[503,%d]", status), `["server_busy"]`)
+	payload := excelPublicRequest("responses", true)
+	payload["input"] = excelTestBody("message", excelTestImage(0))["input"]
+	raw := excelJSON(t, payload)
+	c, w := excelTestContext(string(raw))
+	result, err := excelPublicForward(s, c, excelTestAccount(), raw, "responses")
+	want := map[string]int{"[1]": 3, "[1,1]": 4, "[1,1,1]": 5}[budget]
+	require.Len(t, sent, want)
+	require.Equal(t, 1, uploads)
+	require.Equal(t, sent[0], sent[1])
+	require.Contains(t, string(excelJSON(t, sent[1])), "file-shared-budget")
+	require.NotContains(t, string(excelJSON(t, sent[2])), "file-shared-budget")
+	require.Contains(t, string(excelJSON(t, sent[2])), "upstream_rejected_image")
+	require.Equal(t, sent[0]["metadata"], sent[2]["metadata"])
+	for _, request := range sent[3:] {
+		require.Equal(t, sent[2], request)
+	}
+	if want == 5 {
+		require.NoError(t, err, w.Body.String())
+		require.True(t, result.StreamCompleted)
+	} else {
+		require.Error(t, err)
+	}
+	require.Equal(t, fmt.Sprintf("attempt-%d", want), result.RequestID)
+	for _, body := range bodies {
+		require.True(t, body.closed.Load())
+	}
+}

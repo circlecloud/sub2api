@@ -341,6 +341,51 @@ func (r *usageBatchLogRepoStub) GetDailyStatsAggregated(context.Context, int64, 
 	return nil, nil
 }
 
+func mockOpenAIWebBatchWham(t *testing.T, account *Account, initURL string) *atomic.Int32 {
+	t.Helper()
+	account.Proxy = &Proxy{ID: account.ID, Protocol: "http", Host: fmt.Sprintf("openai-web-batch-%d.invalid", account.ID), Port: 18702}
+	client, err := httppool.GetClient(httppool.Options{
+		ProxyURL: account.Proxy.URL(), Timeout: 15 * time.Second, ResponseHeaderTimeout: 10 * time.Second,
+	})
+	require.NoError(t, err)
+	originalTransport := client.Transport
+	direct := http.DefaultTransport.(*http.Transport).Clone()
+	direct.Proxy = nil
+	t.Cleanup(func() {
+		client.Transport = originalTransport
+		direct.CloseIdleConnections()
+	})
+	calls := &atomic.Int32{}
+	client.Transport = usagePredictionRoundTripper(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.String() {
+		case chatgptWhamUsageURL:
+			calls.Add(1)
+			if req.Method != http.MethodGet {
+				t.Errorf("WHAM method = %s, want GET", req.Method)
+			}
+			return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"detail":"WHAM unavailable"}`)), Request: req}, nil
+		default:
+			t.Errorf("unexpected OpenAI Web batch URL: %s", req.URL)
+			return nil, fmt.Errorf("unexpected OpenAI Web batch URL: %s", req.URL)
+		}
+	})
+	withOpenAIWebBackendAPIClientFactory(t, func(proxyURL string) (*req.Client, error) {
+		require.Equal(t, account.Proxy.URL(), proxyURL)
+		client := req.C().SetTimeout(time.Second)
+		client.GetTransport().WrapRoundTripFunc(func(http.RoundTripper) req.HttpRoundTripFunc {
+			return func(request *http.Request) (*http.Response, error) {
+				if request.URL.String() != initURL {
+					t.Errorf("unexpected OpenAI Web init URL: %s", request.URL)
+					return nil, fmt.Errorf("unexpected OpenAI Web init URL: %s", request.URL)
+				}
+				return direct.RoundTrip(request)
+			}
+		})
+		return client, nil
+	})
+	return calls
+}
+
 func TestAccountUsageService_GetUsageBatch_OpenAIWebWithoutHistoryQueriesAndPersistsUsage(t *testing.T) {
 	var requestCount atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

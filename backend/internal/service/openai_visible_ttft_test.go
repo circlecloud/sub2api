@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -48,10 +49,14 @@ func TestOpenAIResponsesTTFTStartsAtVisibleOutput(t *testing.T) {
 			name = "passthrough"
 		}
 		t.Run(name, func(t *testing.T) {
-			result := runSyntheticVisibleTTFTStream(t, passthrough, 120*time.Millisecond, 0, OpenAITTFTModeVisible,
-				`{"type":"response.output_text.delta","delta":"test output"}`)
-			require.NotNil(t, result.firstTokenMs)
-			require.GreaterOrEqual(t, *result.firstTokenMs, 100)
+			synctest.Test(t, func(t *testing.T) {
+				result := runSyntheticVisibleTTFTStream(t, passthrough, 120*time.Millisecond, 0, OpenAITTFTModeVisible,
+					`{"type":"response.output_text.delta","delta":"test output"}`)
+				require.NotNil(t, result.firstTokenMs)
+				require.GreaterOrEqual(t, *result.firstTokenMs, 100)
+				require.NotNil(t, result.streamFirstEventMs)
+				require.GreaterOrEqual(t, *result.streamFirstEventMs, 100)
+			})
 		})
 	}
 }
@@ -63,15 +68,24 @@ func TestOpenAIResponsesTTFTStartsAtCompletedImage(t *testing.T) {
 			name = "passthrough"
 		}
 		t.Run(name, func(t *testing.T) {
-			result := runSyntheticVisibleTTFTStream(t, passthrough, 120*time.Millisecond, 0, OpenAITTFTModeVisible,
-				`{"type":"response.output_item.done","item":{"id":"item_test","type":"image_generation_call","result":"dGVzdA=="}}`)
-			require.NotNil(t, result.firstTokenMs)
-			require.GreaterOrEqual(t, *result.firstTokenMs, 100)
+			synctest.Test(t, func(t *testing.T) {
+				result := runSyntheticVisibleTTFTStream(t, passthrough, 120*time.Millisecond, 0, OpenAITTFTModeVisible,
+					`{"type":"response.output_item.done","item":{"id":"item_test","type":"image_generation_call","result":"dGVzdA=="}}`)
+				require.NotNil(t, result.firstTokenMs)
+				require.GreaterOrEqual(t, *result.firstTokenMs, 100)
+				require.NotNil(t, result.streamFirstEventMs)
+				require.GreaterOrEqual(t, *result.streamFirstEventMs, 100)
+			})
 		})
 	}
 }
 
 func TestOpenAINativeMetadataAndKeepaliveDoNotDisarmFirstOutputTimeout(t *testing.T) {
+	synctest.Test(t, runOpenAINativeMetadataAndKeepaliveDoNotDisarmFirstOutputTimeout)
+}
+
+func runOpenAINativeMetadataAndKeepaliveDoNotDisarmFirstOutputTimeout(t *testing.T) {
+	setOpenAITTFTModeForStreamTest(t, OpenAITTFTModeSemantic)
 	gin.SetMode(gin.TestMode)
 	svc := &OpenAIGatewayService{cfg: &config.Config{Gateway: config.GatewayConfig{
 		MaxLineSize:                     defaultMaxLineSize,
@@ -86,6 +100,11 @@ func TestOpenAINativeMetadataAndKeepaliveDoNotDisarmFirstOutputTimeout(t *testin
 		_, _ = io.WriteString(writer, "data: {\"type\":\"response.output_item.added\",\"item\":{\"id\":\"item_test\",\"type\":\"reasoning\",\"summary\":[]}}\n\n")
 		_, _ = io.WriteString(writer, "data: {\"type\":\"keepalive\"}\n\n")
 		time.Sleep(1200 * time.Millisecond)
+	}()
+	defer func() {
+		_ = writer.Close()
+		_ = reader.Close()
+		<-writerDone
 	}()
 
 	recorder := httptest.NewRecorder()
@@ -115,12 +134,21 @@ func TestOpenAIResponsesTTFTDefaultsToSemanticOutput(t *testing.T) {
 			name = "passthrough"
 		}
 		t.Run(name, func(t *testing.T) {
-			result := runSyntheticVisibleTTFTStream(t, passthrough, 120*time.Millisecond, 0, "",
-				`{"type":"response.output_text.delta","delta":"test output"}`)
-			require.NotNil(t, result.firstTokenMs)
-			require.Less(t, *result.firstTokenMs, 100)
+			synctest.Test(t, func(t *testing.T) {
+				result := runSyntheticVisibleTTFTStream(t, passthrough, 120*time.Millisecond, 0, "",
+					`{"type":"response.output_text.delta","delta":"test output"}`)
+				require.NotNil(t, result.firstTokenMs)
+				require.Less(t, *result.firstTokenMs, 100)
+			})
 		})
 	}
+}
+
+func setOpenAITTFTModeForStreamTest(t *testing.T, mode string) {
+	t.Helper()
+	previous, _ := gatewayForwardingCache.Load().(*cachedGatewayForwardingSettings)
+	gatewayForwardingCache.Store(&cachedGatewayForwardingSettings{openAITTFTMode: mode, expiresAt: time.Now().Add(time.Minute).UnixNano()})
+	t.Cleanup(func() { gatewayForwardingCache.Store(previous) })
 }
 
 func runSyntheticVisibleTTFTStream(t *testing.T, passthrough bool, visibleDelay time.Duration, timeoutSeconds int, ttftMode string, visibleEvent string) *openaiStreamingResult {
@@ -130,10 +158,7 @@ func runSyntheticVisibleTTFTStream(t *testing.T, passthrough bool, visibleDelay 
 	if mode == "" {
 		mode = OpenAITTFTModeSemantic
 	}
-	gatewayForwardingCache.Store(&cachedGatewayForwardingSettings{openAITTFTMode: mode, expiresAt: time.Now().Add(time.Minute).UnixNano()})
-	t.Cleanup(func() {
-		gatewayForwardingCache.Store(&cachedGatewayForwardingSettings{openAITTFTMode: OpenAITTFTModeSemantic, expiresAt: time.Now().Add(time.Minute).UnixNano()})
-	})
+	setOpenAITTFTModeForStreamTest(t, mode)
 	svc := &OpenAIGatewayService{cfg: &config.Config{Gateway: config.GatewayConfig{
 		MaxLineSize:                     defaultMaxLineSize,
 		OpenAIFirstOutputTimeoutSeconds: timeoutSeconds,
@@ -148,6 +173,11 @@ func runSyntheticVisibleTTFTStream(t *testing.T, passthrough bool, visibleDelay 
 		time.Sleep(visibleDelay)
 		_, _ = io.WriteString(writer, "data: "+visibleEvent+"\n\n")
 		_, _ = io.WriteString(writer, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_test\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n")
+	}()
+	defer func() {
+		_ = writer.Close()
+		_ = reader.Close()
+		<-writerDone
 	}()
 
 	recorder := httptest.NewRecorder()

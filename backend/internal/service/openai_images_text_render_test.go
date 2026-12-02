@@ -107,6 +107,13 @@ func TestOpenAITextRenderBudgets(t *testing.T) {
 	require.ErrorContains(t, err, "8 MiB")
 }
 
+func runOpenAITextRenderPageBudget(t *testing.T, content string, images, pages int) {
+	t.Helper()
+	uploads, err := renderOpenAITextReferences(context.Background(), []fireFlyTextFileReference{{Content: content}}, images)
+	require.NoError(t, err)
+	require.Len(t, uploads, pages)
+}
+
 func TestOpenAITextConfiguredRequestBudget(t *testing.T) {
 	svc := &OpenAIGatewayService{cfg: &config.Config{}}
 	require.Equal(t, openAITextMaxRequestBytes, svc.openAITextRequestLimit())

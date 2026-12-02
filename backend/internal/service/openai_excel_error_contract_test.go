@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -91,6 +92,43 @@ func TestExcelQuotaSSEPublicScopeSettlement(t *testing.T) {
 	}
 }
 
+func TestExcelHTTPQuotaStopsAutomaticRetry(t *testing.T) {
+	for _, field := range []string{"type", "code"} {
+		for _, permission := range []string{"true", "false", "missing"} {
+			for _, reconnect := range []bool{false, true} {
+				t.Run(field+"/"+permission+"/reconnect="+strconv.FormatBool(reconnect), func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						calls := 0
+						transport := &excelTestHTTP{do: func(*http.Request, string, int64, int) (*http.Response, error) {
+							calls++
+							if reconnect && calls == 1 {
+								return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(excelExplicitFailure("429", "rate_limit_exceeded", "temporary")))}, nil
+							}
+							payload := map[string]any{"error": map[string]any{field: "usage_limit_reached", "message": "The usage limit has been reached", "plan_type": "free", "resets_in_seconds": 2456635}}
+							if permission != "missing" {
+								payload["response"] = map[string]any{"retryable": permission == "true"}
+							}
+							return &http.Response{StatusCode: 429, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(string(excelJSON(t, payload))))}, nil
+						}}
+						svc := excelPublicTestService(t, transport)
+						svc.settingService = excelConfiguredRetries(t, "[1,1]", "[429]", `["usage_limit_reached","rate_limit_exceeded"]`)
+						raw := excelJSON(t, excelPublicRequest("responses", false))
+						c, w := excelTestContext(string(raw))
+						_, err := excelPublicForward(svc, c, excelTestAccount(), raw, "responses")
+						require.Error(t, err)
+						expected := 1
+						if reconnect {
+							expected++
+						}
+						require.Equal(t, expected, transport.calls)
+						require.Contains(t, w.Body.String(), "usage_limit_reached")
+						require.NotContains(t, w.Body.String(), `"retryable":true`)
+					})
+				})
+			}
+		}
+	}
+}
 
 func TestExcelHTTPExplicitFalseStopsAutomaticRetry(t *testing.T) {
 	transport := &excelTestHTTP{do: func(*http.Request, string, int64, int) (*http.Response, error) {

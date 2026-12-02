@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -198,36 +199,56 @@ func toolAnthropicSSEStream() string {
 }
 
 func TestAnthropicNativeLinePump_TimesOutWithoutData(t *testing.T) {
-	pr, _ := io.Pipe()
-	scanner := bufio.NewScanner(pr)
-	defer func() { _ = pr.Close() }()
+	synctest.Test(t, func(t *testing.T) {
+		pr, pw := io.Pipe()
+		defer func() { _ = pw.Close() }()
+		scanner := bufio.NewScanner(pr)
+		defer func() { _ = pr.Close() }()
 
-	pump := newAnthropicNativeLinePump(scanner, 50*time.Millisecond)
-	defer pump.stop()
+		pump := newAnthropicNativeLinePump(scanner, 50*time.Millisecond)
+		defer pump.stop()
 
-	start := time.Now()
-	_, err := pump.next()
-	if err == nil || !strings.Contains(err.Error(), "stream data interval timeout") {
-		t.Fatalf("expected interval timeout, got %v", err)
-	}
-	if elapsed := time.Since(start); elapsed > 5*time.Second {
-		t.Fatalf("timeout not respected: %v", elapsed)
-	}
+		start := time.Now()
+		_, err := pump.next()
+		if err == nil || !strings.Contains(err.Error(), "stream data interval timeout") {
+			t.Fatalf("expected interval timeout, got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 5*time.Second {
+			t.Fatalf("timeout not respected: %v", elapsed)
+		}
+	})
 }
 
 func TestAnthropicNativeLinePump_DataResetsTimer(t *testing.T) {
+	synctest.Test(t, runAnthropicNativeLinePumpDataResetsTimer)
+}
+
+func runAnthropicNativeLinePumpDataResetsTimer(t *testing.T) {
 	pr, pw := io.Pipe()
 	scanner := bufio.NewScanner(pr)
 	pump := newAnthropicNativeLinePump(scanner, 1*time.Second)
 	defer pump.stop()
 
+	stopWriter := make(chan struct{})
+	writerDone := make(chan struct{})
 	go func() {
+		defer close(writerDone)
+		defer func() { _ = pw.Close() }()
 		_, _ = pw.Write([]byte("event: ping\n"))
-		// 保持流打开且不再发数据：第二次 next 必须超时。
-		time.Sleep(3 * time.Second)
-		_ = pw.Close()
+		// 保持流打开且不再发数据：第二次 next 必须先因 idle 超时。
+		timer := time.NewTimer(3 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-stopWriter:
+		}
 	}()
-	defer func() { _ = pr.Close() }()
+	defer func() {
+		close(stopWriter)
+		_ = pw.Close()
+		_ = pr.Close()
+		<-writerDone
+	}()
 
 	line, err := pump.next()
 	if err != nil || line != "event: ping" {
@@ -245,6 +266,10 @@ func TestAnthropicNativeLinePump_DataResetsTimer(t *testing.T) {
 }
 
 func TestAnthropicNativeLinePump_SlowConsumerGetsBufferedLineInsteadOfIdle(t *testing.T) {
+	synctest.Test(t, runAnthropicNativeLinePumpSlowConsumerGetsBufferedLineInsteadOfIdle)
+}
+
+func runAnthropicNativeLinePumpSlowConsumerGetsBufferedLineInsteadOfIdle(t *testing.T) {
 	// 计时器与缓冲行同时就绪时 select 随机选择，多轮重复以覆盖两种选择。
 	for round := 0; round < 64; round++ {
 		pump := &anthropicNativeLinePump{
@@ -291,7 +316,12 @@ func TestAnthropicNativeLinePump_ClientGoneKeepsPumpReadable(t *testing.T) {
 }
 
 func TestAnthropicNativeLinePump_EnableIntervalBoundsDisabledPump(t *testing.T) {
-	pr, _ := io.Pipe()
+	synctest.Test(t, runAnthropicNativeLinePumpEnableIntervalBoundsDisabledPump)
+}
+
+func runAnthropicNativeLinePumpEnableIntervalBoundsDisabledPump(t *testing.T) {
+	pr, pw := io.Pipe()
+	defer func() { _ = pw.Close() }()
 	scanner := bufio.NewScanner(pr)
 	defer func() { _ = pr.Close() }()
 
@@ -309,7 +339,12 @@ func TestAnthropicNativeLinePump_EnableIntervalBoundsDisabledPump(t *testing.T) 
 }
 
 func TestAnthropicNativeLinePump_EnableIntervalKeepsConfiguredInterval(t *testing.T) {
-	pr, _ := io.Pipe()
+	synctest.Test(t, runAnthropicNativeLinePumpEnableIntervalKeepsConfiguredInterval)
+}
+
+func runAnthropicNativeLinePumpEnableIntervalKeepsConfiguredInterval(t *testing.T) {
+	pr, pw := io.Pipe()
+	defer func() { _ = pw.Close() }()
 	scanner := bufio.NewScanner(pr)
 	defer func() { _ = pr.Close() }()
 
@@ -326,6 +361,10 @@ func TestAnthropicNativeLinePump_EnableIntervalKeepsConfiguredInterval(t *testin
 }
 
 func TestCCStreamingFromNativeAnthropic_HangTimesOut(t *testing.T) {
+	synctest.Test(t, runCCStreamingFromNativeAnthropicHangTimesOut)
+}
+
+func runCCStreamingFromNativeAnthropicHangTimesOut(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	svc := newNativeAnthropicHangTestService(1)
 
@@ -351,6 +390,10 @@ func TestCCStreamingFromNativeAnthropic_HangTimesOut(t *testing.T) {
 }
 
 func TestCCBufferedFromNativeAnthropic_HangTimesOut(t *testing.T) {
+	synctest.Test(t, runCCBufferedFromNativeAnthropicHangTimesOut)
+}
+
+func runCCBufferedFromNativeAnthropicHangTimesOut(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	svc := newNativeAnthropicHangTestService(1)
 
@@ -376,6 +419,10 @@ func TestCCBufferedFromNativeAnthropic_HangTimesOut(t *testing.T) {
 }
 
 func TestResponsesStreamingFromNativeAnthropic_HangTimesOut(t *testing.T) {
+	synctest.Test(t, runResponsesStreamingFromNativeAnthropicHangTimesOut)
+}
+
+func runResponsesStreamingFromNativeAnthropicHangTimesOut(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	svc := newNativeAnthropicHangTestService(1)
 
