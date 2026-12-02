@@ -1025,6 +1025,155 @@ export interface ProxyAccountSummary {
   notes?: string | null
 }
 
+export type ProxyPoolObservabilityStatus =
+  | 'all'
+  | 'enabled'
+  | 'rate_limited'
+  | 'unreachable'
+  | 'disabled'
+  | 'in_use'
+  | 'available'
+  | 'limited'
+  | 'inactive'
+
+export type ProxyPoolMemberDisplayStatus = 'enabled' | 'rate_limited' | 'unreachable' | 'disabled'
+
+export interface ProxyPoolObservabilityPoolInfo {
+  pool_id: number
+  pool_name: string
+  strategy: string
+  engine: string
+}
+
+export interface ProxyPoolObservabilitySummary {
+  member_count: number
+  enabled_count: number
+  rate_limited_count: number
+  available_count: number
+  limited_count: number
+  disabled_count: number
+  inactive_count: number
+  unreachable_count: number
+  in_use_count: number
+  recent_switch_count: number
+}
+
+export interface ProxyPoolCandidateStats {
+  enabled: boolean
+  ready_count: number
+  probing_count: number
+  probe_failure_count: number
+  quarantined_count: number
+  candidate_size: number
+  refill_below: number
+  entry_ttl_seconds: number
+  probe_interval_seconds: number
+  probe_timeout_seconds: number
+  probe_concurrency: number
+  last_refill_at?: string
+}
+
+export interface ProxyPoolSwitchLogEntry {
+  seq: number
+  created_at: string
+  pool_id: number
+  event_type?: string
+  member_id?: number
+  account_id?: number
+  target_host?: string
+  target_url?: string
+  from_member_id?: number
+  to_member_id?: number
+  status_code?: number
+  reason?: string
+  error?: string
+  latency_ms?: number | null
+  retry_after_raw?: string
+  retry_after_seconds?: number
+  disabled_until?: string
+  response_headers?: Record<string, string>
+}
+
+export interface ProxyPoolObservabilitySnapshot {
+  generated_at: string
+  pool: ProxyPoolObservabilityPoolInfo
+  summary: ProxyPoolObservabilitySummary
+  warm_pool: ProxyPoolCandidateStats
+  recent_logs: ProxyPoolSwitchLogEntry[]
+}
+
+export interface ProxyPoolObservabilityMember {
+  member_id: number
+  proxy_id: number
+  name?: string
+  raw_url?: string
+  normalized_url?: string
+  display_address?: string | null
+  scheme?: string
+  assigned_account_id?: number | null
+  member_status: string
+  enabled: boolean
+  weight?: number
+  priority?: number
+  sort_order?: number
+  exit_ip?: string | null
+  country?: string | null
+  country_code?: string | null
+  region?: string | null
+  city?: string | null
+  geo_checked_at?: string | null
+  latency_ms?: number | null
+  last_error?: string | null
+  last_checked_at?: string | null
+  disabled_until?: string | null
+  success_count?: number
+  failure_count: number
+  consecutive_failures: number
+  status: Exclude<ProxyPoolObservabilityStatus, 'all'> | string
+  status_label?: string | null
+  display_status?: ProxyPoolMemberDisplayStatus | string
+  display_status_reason?: string | null
+  current_state_label?: string | null
+  in_use: number
+  total_selections: number
+  last_selected_at?: string | null
+  last_failure_at?: string | null
+  last_status_code?: number
+  last_target_url?: string
+  last_target_host?: string
+  last_retry_after_raw?: string
+  last_retry_after_seconds?: number
+  recent_switch_count?: number
+  last_disabled_until?: string | null
+}
+
+export interface ProxyPoolObservabilityMemberDetail {
+  member: ProxyPoolObservabilityMember
+  logs: ProxyPoolObservabilityLogPage
+}
+
+export interface ProxyPoolObservabilityMemberPage {
+  data: ProxyPoolObservabilityMember[]
+  total: number
+  page: number
+  page_size: number
+}
+
+export interface ProxyPoolObservabilityLogPage {
+  items: ProxyPoolSwitchLogEntry[]
+  capacity: number
+  limit: number
+}
+
+export interface ProxyPoolObservabilityMemberQuery {
+  status?: ProxyPoolObservabilityStatus
+  search?: string
+  sort_by?: string
+  sort_order?: 'asc' | 'desc'
+  page?: number
+  page_size?: number
+}
+
 export interface ProxyQualityCheckItem {
   target: string
   status: 'pass' | 'warn' | 'fail' | 'challenge'

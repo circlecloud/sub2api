@@ -16,13 +16,28 @@ import (
 
 // ProxyHandler handles admin proxy management
 type ProxyHandler struct {
-	adminService service.AdminService
+	adminService      service.AdminService
+	poolObservability *service.ProxyPoolObservabilityService
 }
 
 // NewProxyHandler creates a new admin proxy handler
-func NewProxyHandler(adminService service.AdminService) *ProxyHandler {
-	return &ProxyHandler{
+func NewProxyHandler(adminService service.AdminService, opts ...*service.ProxyPoolObservabilityService) *ProxyHandler {
+	h := &ProxyHandler{
 		adminService: adminService,
+	}
+	if len(opts) > 0 {
+		h.poolObservability = opts[0]
+	}
+	return h
+}
+
+
+func (f *proxyPoolRequestFields) applyLegacySwitchOn429(raw json.RawMessage) {
+	var payload struct {
+		PoolSwitchOn429 *bool `json:"pool_switch_on_429"`
+	}
+	if json.Unmarshal(raw, &payload) == nil && payload.PoolSwitchOn429 != nil {
+		f.PoolSwitchOnStatus = *payload.PoolSwitchOn429
 	}
 }
 
@@ -257,6 +272,25 @@ func (h *ProxyHandler) Create(c *gin.Context) {
 			BackupProxyID:  req.BackupProxyID,
 			ExpiryWarnDays: req.ExpiryWarnDays,
 
+			PoolLinks:                           req.PoolLinks,
+			PoolStrategy:                        strings.TrimSpace(req.PoolStrategy),
+			PoolEngine:                          strings.TrimSpace(req.PoolEngine),
+			PoolHealthCheckURL:                  strings.TrimSpace(req.PoolHealthCheckURL),
+			PoolCheckIntervalSeconds:            req.PoolCheckIntervalSeconds,
+			PoolFailThreshold:                   req.PoolFailThreshold,
+			PoolRecoverySeconds:                 req.PoolRecoverySeconds,
+			PoolSwitchOnStatus:                  req.PoolSwitchOnStatus,
+			PoolAutoDisableOnFailure:            req.PoolAutoDisableOnFailure,
+			PoolSwitchStatusCodes:               req.PoolSwitchStatusCodes,
+			PoolCandidateEnabled:                req.PoolCandidateEnabled,
+			PoolCandidateSize:                   req.PoolCandidateSize,
+			PoolCandidateRefillBelow:            req.PoolCandidateRefillBelow,
+			PoolCandidateEntryTTLSeconds:        req.PoolCandidateEntryTTLSeconds,
+			PoolCandidateProbeIntervalSeconds:   req.PoolCandidateProbeIntervalSeconds,
+			PoolCandidateProbeTimeoutSeconds:    req.PoolCandidateProbeTimeoutSeconds,
+			PoolCandidateProbeConcurrency:       req.PoolCandidateProbeConcurrency,
+			PoolCandidateFailureCooldownSeconds: req.PoolCandidateFailureCooldownSeconds,
+			PoolCandidateScanBatchSize:          req.PoolCandidateScanBatchSize,
 		})
 		if err != nil {
 			return nil, err
@@ -307,6 +341,25 @@ func (h *ProxyHandler) Update(c *gin.Context) {
 		ClearBackupID:  req.BackupProxyID.Set && req.BackupProxyID.Value == nil,
 		ExpiryWarnDays: req.ExpiryWarnDays,
 
+		PoolLinks:                           req.PoolLinks,
+		PoolStrategy:                        strings.TrimSpace(req.PoolStrategy),
+		PoolEngine:                          strings.TrimSpace(req.PoolEngine),
+		PoolHealthCheckURL:                  strings.TrimSpace(req.PoolHealthCheckURL),
+		PoolCheckIntervalSeconds:            req.PoolCheckIntervalSeconds,
+		PoolFailThreshold:                   req.PoolFailThreshold,
+		PoolRecoverySeconds:                 req.PoolRecoverySeconds,
+		PoolSwitchOnStatus:                  req.PoolSwitchOnStatus,
+		PoolAutoDisableOnFailure:            req.PoolAutoDisableOnFailure,
+		PoolSwitchStatusCodes:               req.PoolSwitchStatusCodes,
+		PoolCandidateEnabled:                req.PoolCandidateEnabled,
+		PoolCandidateSize:                   req.PoolCandidateSize,
+		PoolCandidateRefillBelow:            req.PoolCandidateRefillBelow,
+		PoolCandidateEntryTTLSeconds:        req.PoolCandidateEntryTTLSeconds,
+		PoolCandidateProbeIntervalSeconds:   req.PoolCandidateProbeIntervalSeconds,
+		PoolCandidateProbeTimeoutSeconds:    req.PoolCandidateProbeTimeoutSeconds,
+		PoolCandidateProbeConcurrency:       req.PoolCandidateProbeConcurrency,
+		PoolCandidateFailureCooldownSeconds: req.PoolCandidateFailureCooldownSeconds,
+		PoolCandidateScanBatchSize:          req.PoolCandidateScanBatchSize,
 	})
 	if err != nil {
 		response.ErrorFrom(c, err)
@@ -390,6 +443,108 @@ func (h *ProxyHandler) CheckQuality(c *gin.Context) {
 	}
 
 	response.Success(c, result)
+}
+
+// GetPoolObservability handles getting proxy pool observability snapshot.
+// GET /api/v1/admin/proxies/:id/pool-observability
+func (h *ProxyHandler) GetPoolObservability(c *gin.Context) {
+	proxyID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		response.BadRequest(c, "Invalid proxy ID")
+		return
+	}
+	if h.poolObservability == nil {
+		response.InternalError(c, "proxy pool observability service unavailable")
+		return
+	}
+	snapshot, err := h.poolObservability.GetSnapshot(c.Request.Context(), proxyID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, snapshot)
+}
+
+// ListPoolObservabilityMembers handles getting paginated proxy pool members.
+// GET /api/v1/admin/proxies/:id/pool-observability/members
+func (h *ProxyHandler) ListPoolObservabilityMembers(c *gin.Context) {
+	proxyID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		response.BadRequest(c, "Invalid proxy ID")
+		return
+	}
+	if h.poolObservability == nil {
+		response.InternalError(c, "proxy pool observability service unavailable")
+		return
+	}
+	page := parsePositiveIntDefault(c.Query("page"), 1)
+	pageSize := parsePositiveIntDefault(c.Query("page_size"), service.DefaultProxyPoolObservabilityPageSize)
+	members, err := h.poolObservability.ListMembers(c.Request.Context(), service.ProxyPoolObservabilityMemberQuery{
+		PoolID:    proxyID,
+		Page:      page,
+		PageSize:  pageSize,
+		Status:    c.Query("status"),
+		Search:    c.Query("search"),
+		SortBy:    c.Query("sort_by"),
+		SortOrder: c.Query("sort_order"),
+	})
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, members)
+}
+
+// GetPoolObservabilityMemberDetail handles getting proxy pool member detail.
+// GET /api/v1/admin/proxies/:id/pool-observability/members/:member_id
+func (h *ProxyHandler) GetPoolObservabilityMemberDetail(c *gin.Context) {
+	proxyID, memberID, ok := parseProxyPoolMemberParams(c)
+	if !ok {
+		return
+	}
+	if h.poolObservability == nil {
+		response.InternalError(c, "proxy pool observability service unavailable")
+		return
+	}
+	limit := parsePositiveIntDefault(c.Query("limit"), service.DefaultProxyPoolSwitchLogQueryLimit)
+	detail, err := h.poolObservability.GetMemberDetail(c.Request.Context(), proxyID, memberID, limit)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, detail)
+}
+
+// GetPoolObservabilityLogs handles getting proxy pool switch logs.
+// GET /api/v1/admin/proxies/:id/pool-observability/logs
+func (h *ProxyHandler) GetPoolObservabilityLogs(c *gin.Context) {
+	proxyID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		response.BadRequest(c, "Invalid proxy ID")
+		return
+	}
+	if h.poolObservability == nil {
+		response.InternalError(c, "proxy pool observability service unavailable")
+		return
+	}
+	limit := parsePositiveIntDefault(c.Query("limit"), service.DefaultProxyPoolSwitchLogQueryLimit)
+	logs, err := h.poolObservability.ListLogs(c.Request.Context(), proxyID, limit)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, logs)
+}
+
+func parsePositiveIntDefault(raw string, fallback int) int {
+	if raw == "" {
+		return fallback
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil || value <= 0 {
+		return fallback
+	}
+	return value
 }
 
 // GetStats handles getting proxy statistics

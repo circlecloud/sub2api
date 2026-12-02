@@ -585,6 +585,18 @@ const routes: RouteRecordRaw[] = [
     }
   },
   {
+    path: '/admin/proxies/:id/pool-observability',
+    name: 'AdminProxyPoolObservability',
+    component: () => import('@/views/admin/ProxyPoolObservabilityView.vue'),
+    meta: {
+      requiresAuth: true,
+      requiresAdmin: true,
+      title: 'Proxy Pool Observability',
+      titleKey: 'admin.proxies.poolObservability.pageTitle',
+      descriptionKey: 'admin.proxies.poolObservability.pageDescription'
+    }
+  },
+  {
     path: '/admin/redeem',
     name: 'AdminRedeem',
     component: () => import('@/views/admin/RedeemView.vue'),

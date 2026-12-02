@@ -26,6 +26,7 @@ export default {
     export: '导出',
     import: '导入',
     actions: '操作',
+    details: '详情',
     status: '状态',
     name: '名称',
     email: '邮箱',

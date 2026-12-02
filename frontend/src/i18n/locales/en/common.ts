@@ -26,6 +26,7 @@ export default {
     export: 'Export',
     import: 'Import',
     actions: 'Actions',
+    details: 'Details',
     status: 'Status',
     name: 'Name',
     email: 'Email',

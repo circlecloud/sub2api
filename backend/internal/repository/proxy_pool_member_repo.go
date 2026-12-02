@@ -318,6 +318,188 @@ func (r *proxyPoolMemberRepository) ListMembersByProxyID(ctx context.Context, po
 	return scanProxyPoolMembers(rows)
 }
 
+func (r *proxyPoolMemberRepository) CountMembersByProxyID(ctx context.Context, poolID int64, now time.Time) (service.ProxyPoolMemberCounts, error) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	var counts service.ProxyPoolMemberCounts
+	err := r.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) AS total,
+		       COUNT(*) FILTER (WHERE status = $3 AND enabled = true AND (disabled_until IS NULL OR disabled_until <= $2) AND last_error IS NULL) AS enabled_count,
+		       COUNT(*) FILTER (WHERE status != $3 OR enabled = false) AS disabled_count
+		FROM proxy_pool_members
+		WHERE proxy_id = $1 AND deleted_at IS NULL
+	`, poolID, now, service.ProxyPoolMemberStatusActive).Scan(&counts.Total, &counts.Enabled, &counts.Disabled)
+	counts.Available = counts.Enabled
+	counts.Inactive = counts.Disabled
+
+	return counts, err
+}
+
+func (r *proxyPoolMemberRepository) ListMembersByProxyIDPage(ctx context.Context, input service.ProxyPoolMemberPageQuery) ([]service.ProxyPoolMember, int64, error) {
+	now := input.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	page := input.Page
+	if page <= 0 {
+		page = 1
+	}
+	pageSize := input.PageSize
+	if pageSize <= 0 {
+		pageSize = 50
+	}
+	offset := proxyPoolMemberPageOffset(page, pageSize)
+	whereSQL, args := proxyPoolMemberPageWhereSQL(input.PoolID, now, input.Status, input.Search, input.MemberIDs, input.ExcludeMemberIDs, input.RuntimeStatusMemberIDs)
+	var total int64
+	countSQL := "SELECT COUNT(*) FROM proxy_pool_members " + whereSQL
+	if err := r.db.QueryRowContext(ctx, countSQL, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	runtimeSortSQL, runtimeSortArgs := proxyPoolMemberRuntimeSortSQL(input, len(args)+1)
+	orderSQL := proxyPoolMemberPageOrderSQL(input.SortBy, input.SortOrder, runtimeSortSQL != "")
+	queryArgs := append([]any(nil), args...)
+	queryArgs = append(queryArgs, runtimeSortArgs...)
+	queryArgs = append(queryArgs, pageSize, offset)
+	limitSQL := `
+		LIMIT $` + strconv.Itoa(len(args)+len(runtimeSortArgs)+1) + ` OFFSET $` + strconv.Itoa(len(args)+len(runtimeSortArgs)+2)
+	query := `
+		SELECT id, proxy_id, raw_url, normalized_url, scheme, name, status, enabled, weight, priority, sort_order,
+		       latency_ms, last_error, last_checked_at, disabled_until, success_count, failure_count, consecutive_failures,
+		       created_at, updated_at, deleted_at
+		FROM proxy_pool_members ` + runtimeSortSQL + whereSQL + ` ` + orderSQL + limitSQL
+	rows, err := r.db.QueryContext(ctx, query, queryArgs...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer func() { _ = rows.Close() }()
+	members, err := scanProxyPoolMembers(rows)
+	if err != nil {
+		return nil, 0, err
+	}
+	return members, total, nil
+}
+
+func proxyPoolMemberPageWhereSQL(poolID int64, now time.Time, status, search string, memberIDs, excludeMemberIDs, runtimeStatusMemberIDs []int64) (string, []any) {
+	args := []any{poolID}
+	clauses := []string{"proxy_id = $1", "deleted_at IS NULL"}
+	addArg := func(v any) string {
+		args = append(args, v)
+		return "$" + strconv.Itoa(len(args))
+	}
+	activeStatusArg := func() string {
+		return addArg(service.ProxyPoolMemberStatusActive)
+	}
+	nowArg := func() string {
+		return addArg(now)
+	}
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case service.ProxyPoolObservabilityStatusEnabled, "available":
+		activeIdx := activeStatusArg()
+		nowIdx := nowArg()
+		clauses = append(clauses,
+			"status = "+activeIdx,
+			"enabled = true",
+			"(disabled_until IS NULL OR disabled_until <= "+nowIdx+")",
+			"last_error IS NULL",
+		)
+
+	case service.ProxyPoolObservabilityStatusRateLimited:
+		activeIdx := activeStatusArg()
+		nowIdx := nowArg()
+		persisted := "(disabled_until > " + nowIdx + " AND last_error = 'upstream status 429')"
+		if len(runtimeStatusMemberIDs) > 0 {
+			runtimeIdx := addArg(pq.Array(runtimeStatusMemberIDs))
+			persisted = "(" + persisted + " OR id = ANY(" + runtimeIdx + "::bigint[]))"
+		}
+		clauses = append(clauses, "status = "+activeIdx, "enabled = true", persisted)
+	case service.ProxyPoolObservabilityStatusUnreachable:
+		activeIdx := activeStatusArg()
+		nowIdx := nowArg()
+		persisted := "((last_error IS NOT NULL AND (last_error != 'upstream status 429' OR disabled_until IS NULL OR disabled_until <= " + nowIdx + ")) OR (disabled_until > " + nowIdx + " AND (last_error IS NULL OR last_error != 'upstream status 429')))"
+		if len(runtimeStatusMemberIDs) > 0 {
+			runtimeIdx := addArg(pq.Array(runtimeStatusMemberIDs))
+			persisted = "(" + persisted + " OR id = ANY(" + runtimeIdx + "::bigint[]))"
+		}
+		clauses = append(clauses, "status = "+activeIdx, "enabled = true", persisted)
+	case service.ProxyPoolObservabilityStatusInUse:
+		activeIdx := activeStatusArg()
+		nowIdx := nowArg()
+		clauses = append(clauses,
+			"status = "+activeIdx,
+			"enabled = true",
+			"(disabled_until IS NULL OR disabled_until <= "+nowIdx+")",
+			"last_error IS NULL",
+		)
+	case service.ProxyPoolObservabilityStatusDisabled:
+		activeIdx := activeStatusArg()
+		clauses = append(clauses, "(status != "+activeIdx+" OR enabled = false)")
+	}
+	if len(memberIDs) > 0 {
+		idx := addArg(pq.Array(memberIDs))
+		clauses = append(clauses, "id = ANY("+idx+"::bigint[])")
+	}
+	if len(excludeMemberIDs) > 0 {
+		idx := addArg(pq.Array(excludeMemberIDs))
+		clauses = append(clauses, "NOT (id = ANY("+idx+"::bigint[]))")
+	}
+	search = strings.TrimSpace(search)
+	if search != "" {
+		idx := addArg("%" + search + "%")
+		clauses = append(clauses, "(id::text ILIKE "+idx+" OR name ILIKE "+idx+" OR normalized_url ILIKE "+idx+")")
+	}
+	return "WHERE " + strings.Join(clauses, " AND "), args
+}
+
+func proxyPoolMemberRuntimeSortSQL(input service.ProxyPoolMemberPageQuery, startArg int) (string, []any) {
+	sortBy := strings.ToLower(strings.TrimSpace(input.SortBy))
+	switch sortBy {
+	case "in_use", "total_selections", "last_selected_at", "last_failure_at":
+	default:
+		return "", nil
+	}
+	memberIDs := input.RuntimeSortMemberIDs
+	values := input.RuntimeSortValues
+	if len(memberIDs) != len(values) {
+		memberIDs = nil
+		values = nil
+	}
+	return "LEFT JOIN unnest($" + strconv.Itoa(startArg) + "::bigint[], $" + strconv.Itoa(startArg+1) + "::bigint[]) AS runtime_sort(member_id, sort_value) ON runtime_sort.member_id = id ", []any{pq.Array(memberIDs), pq.Array(values)}
+}
+
+func proxyPoolMemberPageOrderSQL(sortBy, sortOrder string, hasRuntimeSort bool) string {
+	column := "id"
+	nulls := ""
+	switch strings.ToLower(strings.TrimSpace(sortBy)) {
+	case "member_id", "id", "":
+		column = "id"
+	case "disabled_until":
+		column = "disabled_until"
+		nulls = " NULLS LAST"
+	case "failure_count":
+		column = "failure_count"
+	case "last_checked_at":
+		column = "last_checked_at"
+		nulls = " NULLS LAST"
+	case "latency_ms":
+		column = "latency_ms"
+		nulls = " NULLS LAST"
+	case "in_use", "total_selections", "last_selected_at", "last_failure_at":
+		if hasRuntimeSort {
+			column = "runtime_sort.sort_value"
+			nulls = " NULLS LAST"
+		}
+	}
+	direction := "ASC"
+	if strings.EqualFold(strings.TrimSpace(sortOrder), "desc") {
+		direction = "DESC"
+	}
+	if column == "id" {
+		return "ORDER BY id " + direction
+	}
+	return "ORDER BY " + column + " " + direction + nulls + ", id " + direction
+}
+
 func scanProxyPoolMembers(rows *sql.Rows) ([]service.ProxyPoolMember, error) {
 	out := make([]service.ProxyPoolMember, 0)
 	for rows.Next() {
@@ -415,3 +597,5 @@ func truncateProxyPoolError(msg string) string {
 }
 
 var _ service.ProxyPoolMemberRepository = (*proxyPoolMemberRepository)(nil)
+var _ service.ProxyPoolMemberCandidateRepository = (*proxyPoolMemberRepository)(nil)
+var _ service.ProxyPoolMemberObservabilityRepository = (*proxyPoolMemberRepository)(nil)
