@@ -28,6 +28,13 @@ func TestUsageStatsCacheKey_StableAndDistinct(t *testing.T) {
 	other.Model = "gpt-4o"
 	require.NotEqual(t, k1, usageStatsCacheKey(other), "different model must change key")
 
+	withPayer := base
+	withPayer.SubscriptionGroupID = 5
+	require.NotEqual(t, k1, usageStatsCacheKey(withPayer), "payer group must change key")
+	otherPayer := withPayer
+	otherPayer.SubscriptionGroupID = 6
+	require.NotEqual(t, usageStatsCacheKey(withPayer), usageStatsCacheKey(otherPayer))
+
 	withUser := base
 	withUser.UserID = 7
 	require.NotEqual(t, k1, usageStatsCacheKey(withUser), "different user must change key")

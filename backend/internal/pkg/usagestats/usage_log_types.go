@@ -7,7 +7,21 @@ const (
 	ModelSourceRequested = "requested"
 	ModelSourceUpstream  = "upstream"
 	ModelSourceMapping   = "mapping"
+
+	GroupSourceRequest = "request"
+	GroupSourceBilling = "billing"
 )
+
+func IsValidGroupSource(source string) bool {
+	return source == GroupSourceRequest || source == GroupSourceBilling
+}
+
+func NormalizeGroupSource(source string) string {
+	if source == GroupSourceBilling {
+		return source
+	}
+	return GroupSourceRequest
+}
 
 func IsValidModelSource(source string) bool {
 	switch source {
@@ -239,13 +253,15 @@ type UserBreakdownDimension struct {
 	Endpoint         string // filter by endpoint value (non-empty to enable)
 	EndpointType     string // "inbound", "upstream", or "path"
 	// Additional filter conditions
-	UserID             int64  // filter by user_id (>0 to enable)
-	APIKeyID           int64  // filter by api_key_id (>0 to enable)
-	AccountID          int64  // filter by account_id (>0 to enable)
-	RequestType        *int16 // filter by request_type (non-nil to enable)
-	Stream             *bool  // filter by stream flag (non-nil to enable)
-	NativeCompactionV2 *bool  // filter by native compaction v2 flag (non-nil to enable)
-	BillingType        *int8  // filter by billing_type (non-nil to enable)
+	UserID                int64  // filter by user_id (>0 to enable)
+	APIKeyID              int64  // filter by api_key_id (>0 to enable)
+	AccountID             int64  // filter by account_id (>0 to enable)
+	RequestType           *int16 // filter by request_type (non-nil to enable)
+	Stream                *bool  // filter by stream flag (non-nil to enable)
+	NativeCompactionV2    *bool  // filter by native compaction v2 flag (non-nil to enable)
+	BillingType           *int8  // filter by billing_type (non-nil to enable)
+	SubscriptionGroupID   int64  // filter by the paying subscription's original group
+	UpstreamModelMismatch *bool  // filter by the logged model mismatch; nil keeps all observations
 	// SortBy 指定排序列(空 = 默认按 actual_cost)。合法值由 repo 层 allowlist 校验。
 	SortBy string
 }
@@ -343,6 +359,7 @@ type UsageLogFilters struct {
 	Stream                *bool
 	NativeCompactionV2    *bool
 	BillingType           *int8
+	SubscriptionGroupID   int64
 	BillingMode           string
 	UpstreamModelMismatch *bool
 	StartTime             *time.Time

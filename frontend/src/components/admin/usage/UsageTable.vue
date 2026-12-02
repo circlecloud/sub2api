@@ -691,6 +691,11 @@ const showAccountBilling = props.showAccountBilling
 const showUpstreamEndpoint = props.showUpstreamEndpoint
 const ipGeoBatchLoading = ref(false)
 
+const getSubscriptionSourceName = (row: AdminUsageLog): string =>
+  row.subscription_group_name?.trim()
+  || row.subscription?.group?.name?.trim()
+  || (row.subscription_id ? t('usage.subscriptionFallback', { id: row.subscription_id }) : '')
+
 const showIpGeoToolbar = computed(() => props.columns.some((col) => col.key === 'ip_address'))
 
 const hasReasoningEffortMapping = (row: AdminUsageLog): boolean => {
@@ -823,6 +828,8 @@ const placeTooltip = async (
   position.value = { x: left, y: top }
   placement.value = left >= rect.right ? 'right' : 'left'
 }
+
+const formatOutputRate = (rate: number): string => `${rate.toFixed(2)} t/s`
 
 const getFirstLatencyHint = (row: AdminUsageLog): string => {
   const hint = t('usage.latencyFirstTokenHint')

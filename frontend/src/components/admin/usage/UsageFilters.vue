@@ -133,10 +133,10 @@
           <Select v-model="filters.native_compaction_v2" :options="compactionOptions" @change="emitChange" />
         </div>
 
-        <!-- Billing Type Filter (usage only) -->
+        <!-- Payment Source Filter (usage only) -->
         <div v-if="mode !== 'errors'" class="w-full sm:w-auto sm:min-w-[200px]">
-          <label class="input-label">{{ t('admin.usage.billingType') }}</label>
-          <Select v-model="filters.billing_type" :options="billingTypeOptions" @change="emitChange" />
+          <label class="input-label">{{ t('usage.billingSource') }}</label>
+          <Select v-model="billingSource" :options="billingSourceOptions" searchable @change="emitChange" />
         </div>
 
         <!-- Billing Mode Filter (usage only；用户排行的 user-breakdown 接口不支持该维度) -->
@@ -186,9 +186,10 @@
         </button>
         <slot name="after-reset" />
         <template v-if="mode === 'usage'">
-          <button type="button" @click="$emit('cleanup')" class="btn btn-danger">
+          <button type="button" @click="$emit('cleanup')" :disabled="!!filters.subscription_group_id" :title="filters.subscription_group_id ? t('usage.sourceCleanupUnavailable') : undefined" class="btn btn-danger">
             {{ t('admin.usage.cleanup.button') }}
           </button>
+          <span v-if="filters.subscription_group_id" class="text-xs text-gray-500 dark:text-gray-400">{{ t('usage.sourceCleanupUnavailable') }}</span>
           <button type="button" @click="$emit('export')" :disabled="exporting" class="btn btn-primary">
             {{ t('usage.exportExcel') }}
           </button>
@@ -285,11 +286,27 @@ const compactionOptions = ref<SelectOption[]>([
   { value: true, label: t('usage.compactionOnly') }
 ])
 
-const billingTypeOptions = ref<SelectOption[]>([
-  { value: null, label: t('admin.usage.allBillingTypes') },
-  { value: 0, label: t('admin.usage.billingTypeBalance') },
-  { value: 1, label: t('admin.usage.billingTypeSubscription') }
+const subscriptionGroups = ref<Array<{ id: number; name: string }>>([])
+const billingSourceOptions = computed<SelectOption[]>(() => [
+  { value: null, label: t('usage.allDeductionSources') },
+  { value: 'balance', label: t('usage.balanceSource') },
+  ...subscriptionGroups.value.map(group => ({
+    value: group.id,
+    label: t('usage.subscriptionSourceOption', { name: group.name || t('payment.groupFallback', { id: group.id }) }),
+  })),
 ])
+const billingSource = computed<string | number | null>({
+  get: () => filters.value.billing_type === 0 ? 'balance' : filters.value.subscription_group_id ?? null,
+  set: (value) => {
+    delete filters.value.billing_type
+    delete filters.value.subscription_group_id
+    if (value === 'balance') filters.value.billing_type = 0
+    else if (typeof value === 'number' && value > 0) {
+      filters.value.billing_type = 1
+      filters.value.subscription_group_id = value
+    }
+  },
+})
 
 // 错误类型对应后端 phase 参数(与错误表"类型"徽章同语义)
 const errorPhaseOptions = computed<SelectOption[]>(() => [
@@ -527,7 +544,8 @@ onMounted(async () => {
   document.addEventListener('click', onDocumentClick)
   try {
     const gs = await adminAPI.groups.list(1, 1000)
-    groupOptions.value.push(...gs.items.map((g: any) => ({ value: g.id, label: g.name })))
+    groupOptions.value.push(...gs.items.map(g => ({ value: g.id, label: g.name })))
+    subscriptionGroups.value = gs.items.filter(g => g.subscription_type === 'subscription')
   } catch {
     // Ignore filter option loading errors (page still usable)
   }

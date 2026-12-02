@@ -12,6 +12,26 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestUsageBillingSourceWhereCondition(t *testing.T) {
+	balance, subscription := int8(service.BillingTypeBalance), int8(service.BillingTypeSubscription)
+	conditions, args := appendUsageBillingSourceWhereCondition(nil, nil, nil, 0, "")
+	require.Empty(t, conditions)
+	require.Empty(t, args)
+	conditions, args = appendUsageBillingSourceWhereCondition(nil, nil, &balance, 0, "")
+	require.Equal(t, []string{"billing_type = $1"}, conditions)
+	require.Equal(t, []any{int16(balance)}, args)
+	for _, bt := range []*int8{nil, &subscription} {
+		conditions, args = appendUsageBillingSourceWhereCondition([]string{"ul.group_id = $1"}, []any{int64(2)}, bt, 41, "ul")
+		require.Len(t, conditions, 3)
+		require.Contains(t, strings.Join(conditions, " AND "), "ul.billing_type = $2")
+		require.Contains(t, conditions[2], "us.id = ul.subscription_id AND us.group_id = $3")
+		require.NotContains(t, conditions[2], "deleted_at")
+		require.NotContains(t, conditions[2], "expires_at")
+		require.NotContains(t, conditions[2], "status")
+		require.Equal(t, []any{int64(2), int16(subscription), int64(41)}, args)
+	}
+}
+
 func TestSafeDateFormat(t *testing.T) {
 	tests := []struct {
 		name        string

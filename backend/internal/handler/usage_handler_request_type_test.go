@@ -66,6 +66,16 @@ func (s *userUsageRepoCapture) GetUsageTrendWithFilters(ctx context.Context, sta
 	return []usagestats.TrendDataPoint{}, nil
 }
 
+func (s *userUsageRepoCapture) GetUsageTrendWithUsageFilters(_ context.Context, _, _ time.Time, _ string, filters usagestats.UsageLogFilters) ([]usagestats.TrendDataPoint, error) {
+	s.trendFilters = filters
+	return []usagestats.TrendDataPoint{}, nil
+}
+
+func (s *userUsageRepoCapture) GetModelStatsWithUsageFiltersBySource(_ context.Context, _, _ time.Time, filters usagestats.UsageLogFilters, _ string) ([]usagestats.ModelStat, error) {
+	s.modelFilters = filters
+	return s.modelStats, nil
+}
+
 func (s *userUsageRepoCapture) GetModelStatsWithFilters(ctx context.Context, startTime, endTime time.Time, userID, apiKeyID, accountID, groupID int64, requestType *int16, stream *bool, billingType *int8) ([]usagestats.ModelStat, error) {
 	return s.modelStats, nil
 }
@@ -86,6 +96,81 @@ func (s *userUsageRepoCapture) GetGroupStatsWithFilters(ctx context.Context, sta
 func (s *userUsageRepoCapture) GetGroupStatsWithUsageFilters(_ context.Context, _, _ time.Time, filters usagestats.UsageLogFilters) ([]usagestats.GroupStat, error) {
 	s.groupFilters = filters
 	return s.groupStats, nil
+}
+
+func TestUserUsageGroupSourceAndDimension(t *testing.T) {
+	for _, endpoint := range []string{"/usage/dashboard/snapshot-v2", "/usage/summary/api-keys"} {
+		t.Run(endpoint, func(t *testing.T) {
+			for _, source := range []string{"", "&group_source=request", "&group_source=billing"} {
+				repo := &userUsageRepoCapture{groupStats: []usagestats.GroupStat{{GroupID: 9, AccountCost: 99}}}
+				router := newUserUsageRequestTypeTestRouter(repo)
+				rec := httptest.NewRecorder()
+				query := "?include_group_stats=true&user_id=99&group_id=7&subscription_group_id=9&group_dimension_id=0" + source
+				router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, endpoint+query, nil))
+				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+				filters := repo.groupFilters
+				if endpoint == "/usage/summary/api-keys" {
+					filters = repo.summaryFilters
+					require.NotNil(t, filters.GroupDimensionID)
+					require.Zero(t, *filters.GroupDimensionID)
+				} else {
+					require.Nil(t, filters.GroupDimensionID, "dimension restriction belongs to drilldown only")
+					require.Empty(t, repo.trendFilters.GroupSource)
+					require.Empty(t, repo.modelFilters.GroupSource)
+				}
+				wantSource := usagestats.GroupSourceRequest
+				if source == "&group_source=billing" {
+					wantSource = usagestats.GroupSourceBilling
+				}
+				require.Equal(t, wantSource, filters.GroupSource)
+				require.Equal(t, int64(42), filters.UserID)
+				require.Equal(t, int64(7), filters.GroupID)
+				require.Equal(t, int64(9), filters.SubscriptionGroupID)
+				require.False(t, filters.AdminDisplayCost)
+				require.NotContains(t, rec.Body.String(), "account_cost")
+			}
+			for _, query := range []string{"group_source=", "group_source=invalid", "group_source=REQUEST"} {
+				rec := httptest.NewRecorder()
+				newUserUsageRequestTypeTestRouter(&userUsageRepoCapture{}).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, endpoint+"?"+query, nil))
+				require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+			}
+		})
+	}
+	for _, query := range []string{"group_dimension_id=", "group_dimension_id=-1", "group_dimension_id=x", "group_dimension_id=9223372036854775808"} {
+		rec := httptest.NewRecorder()
+		newUserUsageRequestTypeTestRouter(&userUsageRepoCapture{}).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/usage/summary/api-keys?"+query, nil))
+		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	}
+}
+
+func TestUserUsageGroupSourceKeepsAPIKeyOwnership(t *testing.T) {
+	for _, endpoint := range []string{"/usage/dashboard/snapshot-v2", "/usage/summary", "/usage/summary/api-keys"} {
+		for _, owner := range []int64{42, 99} {
+			repo := &userUsageRepoCapture{}
+			keys := &dailyUsageAPIKeyRepoStub{keys: map[int64]*service.APIKey{7: {ID: 7, UserID: owner}}}
+			handler := NewUsageHandler(service.NewUsageService(repo, nil, nil, nil), nil, service.NewAPIKeyService(keys, nil, nil, nil, nil, nil, nil), nil, nil, nil, nil)
+			router := gin.New()
+			router.Use(func(c *gin.Context) { c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: 42}) })
+			router.GET("/usage/dashboard/snapshot-v2", handler.DashboardSnapshotV2)
+			router.GET("/usage/summary", handler.Summary)
+			router.GET("/usage/summary/api-keys", handler.SummaryAPIKeys)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, endpoint+"?api_key_id=7&user_id=99&group_source=billing&group_dimension_id=0&include_group_stats=true", nil))
+			if owner == 99 {
+				require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+				require.Zero(t, repo.groupFilters.UserID)
+				require.Zero(t, repo.summaryFilters.UserID)
+			} else {
+				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+				filters := repo.groupFilters
+				if endpoint == "/usage/summary" || endpoint == "/usage/summary/api-keys" {
+					filters = repo.summaryFilters
+				}
+				require.Equal(t, int64(42), filters.UserID)
+				require.Equal(t, int64(7), filters.APIKeyID)
+			}
+		}
+	}
 }
 
 func TestUserGroupStatsCannotEnableAdminDisplayCost(t *testing.T) {
@@ -127,8 +212,50 @@ func newUserUsageRequestTypeTestRouter(repo *userUsageRepoCapture) *gin.Engine {
 	router.GET("/usage/summary", handler.Summary)
 	router.GET("/usage/summary/api-keys", handler.SummaryAPIKeys)
 	router.GET("/usage/dashboard/models", handler.DashboardModels)
+	router.GET("/usage/dashboard/trend", handler.DashboardTrend)
 	router.GET("/usage/dashboard/snapshot-v2", handler.DashboardSnapshotV2)
 	return router
+}
+
+func TestUserUsageSubscriptionGroupFilter(t *testing.T) {
+	for _, endpoint := range []string{"/usage", "/usage/stats", "/usage/summary", "/usage/summary/api-keys", "/usage/dashboard/trend", "/usage/dashboard/models", "/usage/dashboard/snapshot-v2"} {
+		t.Run(endpoint, func(t *testing.T) {
+			repo := &userUsageRepoCapture{}
+			router := newUserUsageRequestTypeTestRouter(repo)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, endpoint+"?include_group_stats=true&user_id=99&group_id=7&subscription_group_id=9", nil))
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			filters := repo.listFilters
+			if endpoint == "/usage/stats" {
+				filters = repo.statsFilters
+			}
+			if endpoint == "/usage/summary" || endpoint == "/usage/summary/api-keys" {
+				filters = repo.summaryFilters
+			}
+			if endpoint == "/usage/dashboard/models" {
+				filters = repo.modelFilters
+			}
+			if endpoint == "/usage/dashboard/trend" || endpoint == "/usage/dashboard/snapshot-v2" {
+				filters = repo.trendFilters
+			}
+			if endpoint == "/usage/dashboard/snapshot-v2" {
+				require.Equal(t, int64(42), repo.modelFilters.UserID)
+				require.Equal(t, int64(42), repo.groupFilters.UserID)
+				require.Equal(t, int64(9), repo.modelFilters.SubscriptionGroupID)
+				require.Equal(t, int64(9), repo.groupFilters.SubscriptionGroupID)
+			}
+			require.Equal(t, int64(42), filters.UserID)
+			require.Equal(t, int64(7), filters.GroupID)
+			require.Equal(t, int64(9), filters.SubscriptionGroupID)
+			require.NotNil(t, filters.BillingType)
+			require.Equal(t, service.BillingTypeSubscription, *filters.BillingType)
+			for _, invalid := range []string{"billing_type=0&subscription_group_id=9", "subscription_group_id=0", "subscription_group_id=-3", "subscription_group_id=bad"} {
+				rec = httptest.NewRecorder()
+				router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, endpoint+"?"+invalid, nil))
+				require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+			}
+		})
+	}
 }
 
 func TestUserUsageSummaryRequiresAuthentication(t *testing.T) {

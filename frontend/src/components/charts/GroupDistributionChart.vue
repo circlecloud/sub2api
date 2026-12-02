@@ -1,9 +1,38 @@
 <template>
-  <div class="card p-4">
-    <div class="mb-4 flex items-center justify-between gap-3">
-      <h3 class="text-sm font-semibold text-gray-900 dark:text-white">
-        {{ t('admin.dashboard.groupDistribution') }}
-      </h3>
+  <div class="distribution-card card min-w-0 p-4">
+    <div class="distribution-header mb-4 grid items-center gap-2">
+      <div class="contents">
+        <h3 class="distribution-title whitespace-nowrap text-sm font-semibold text-gray-900 dark:text-white">
+          {{ t('admin.dashboard.groupDistribution') }}
+        </h3>
+        <div
+          v-if="showSourceToggle"
+          class="distribution-toggle distribution-source inline-flex rounded-lg border border-gray-200 bg-gray-50 p-0.5 dark:border-dark-700 dark:bg-dark-800"
+        >
+          <button
+            type="button"
+            class="rounded-md px-2.5 py-1 text-xs font-medium transition-colors"
+            :class="source === 'request'
+              ? 'bg-white text-gray-900 shadow-sm dark:bg-dark-700 dark:text-white'
+              : 'text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'"
+            :aria-pressed="source === 'request'"
+            @click="emit('update:source', 'request')"
+          >
+            {{ t('admin.dashboard.requestGroup') }}
+          </button>
+          <button
+            type="button"
+            class="rounded-md px-2.5 py-1 text-xs font-medium transition-colors"
+            :class="source === 'billing'
+              ? 'bg-white text-gray-900 shadow-sm dark:bg-dark-700 dark:text-white'
+              : 'text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'"
+            :aria-pressed="source === 'billing'"
+            @click="emit('update:source', 'billing')"
+          >
+            {{ t('admin.dashboard.billingGroup') }}
+          </button>
+        </div>
+      </div>
       <div
         v-if="showMetricToggle"
         class="distribution-toggle distribution-metric inline-flex rounded-lg border border-gray-200 bg-gray-50 p-0.5 dark:border-dark-700 dark:bg-dark-800"
@@ -162,6 +191,8 @@ const props = withDefaults(defineProps<{
   groupStats: GroupStat[]
   loading?: boolean
   metric?: DistributionMetric
+  source?: UsageGroupSource
+  showSourceToggle?: boolean
   showMetricToggle?: boolean
   enableBreakdown?: boolean
   showAccountCost?: boolean
@@ -174,6 +205,8 @@ const props = withDefaults(defineProps<{
 }>(), {
   loading: false,
   metric: 'tokens',
+  source: 'request',
+  showSourceToggle: false,
   showMetricToggle: false,
   enableBreakdown: true,
   showAccountCost: true,
@@ -183,6 +216,7 @@ const props = withDefaults(defineProps<{
 
 const emit = defineEmits<{
   'update:metric': [value: DistributionMetric]
+  'update:source': [value: UsageGroupSource]
 }>()
 
 const expandedKey = ref<string | null>(null)
@@ -196,6 +230,8 @@ const breakdownMode = computed(() => props.breakdownMode)
 const sortedAPIKeyBreakdownItems = computed(() => [...apiKeyBreakdownItems.value].sort((a, b) => getMetricValue(b) - getMetricValue(a)))
 const distributionColspan = computed(() => showAccountCost.value ? 6 : 5)
 
+const canExpandGroup = (groupId: number) => props.enableBreakdown && groupId >= 0 && (props.showSourceToggle || props.breakdownMode === 'api_keys' || groupId > 0)
+const groupName = (group: GroupStat) => group.group_name || (group.group_id === 0 ? t('admin.dashboard.noGroup') : `#${group.group_id}`)
 
 const metricHighlightClass = (value: DistributionMetric) => props.metric === value
   ? 'font-semibold text-primary-600 dark:text-primary-400'
@@ -221,6 +257,11 @@ const toggleBreakdown = async (type: string, id: number | string) => {
   expandedKey.value = key
   breakdownLoading.value = true
   breakdownItems.value = []
+  apiKeyBreakdownItems.value = []
+  apiKeyBreakdownTruncated.value = false
+  const groupParams = props.showSourceToggle
+    ? { group_source: props.source, group_dimension_id: Number(id) }
+    : { group_source: props.source, group_id: Number(id) }
   try {
     if (props.breakdownMode === 'api_keys') {
       const res = await getSummaryAPIKeys({
@@ -292,7 +333,7 @@ const chartData = computed(() => {
   if (!props.groupStats?.length) return null
 
   return {
-    labels: displayGroupStats.value.map((g) => g.group_name || String(g.group_id)),
+    labels: displayGroupStats.value.map(groupName),
     datasets: [
       {
         data: displayGroupStats.value.map((g) => getMetricValue(g)),

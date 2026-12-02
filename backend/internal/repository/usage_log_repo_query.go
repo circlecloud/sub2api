@@ -123,10 +123,7 @@ func (r *usageLogRepository) ListWithFilters(ctx context.Context, params paginat
 	conditions, args = appendUsageLogModelWhereCondition(conditions, args, filters.Model, filters.ModelFilterSource)
 	conditions, args = appendRequestTypeOrStreamWhereCondition(conditions, args, filters.RequestType, filters.Stream)
 	conditions, args = appendNativeCompactionV2WhereCondition(conditions, args, filters.NativeCompactionV2, "")
-	if filters.BillingType != nil {
-		conditions = append(conditions, fmt.Sprintf("billing_type = $%d", len(args)+1))
-		args = append(args, int16(*filters.BillingType))
-	}
+	conditions, args = appendUsageBillingSourceWhereCondition(conditions, args, filters.BillingType, filters.SubscriptionGroupID, "")
 	conditions, args = appendUsageLogBillingModeWhereCondition(conditions, args, filters.BillingMode)
 	if filters.UpstreamModelMismatch != nil {
 		conditions = append(conditions, upstreamModelMismatchCondition("upstream_model_mismatch", *filters.UpstreamModelMismatch))
@@ -159,6 +156,39 @@ func (r *usageLogRepository) ListWithFilters(ctx context.Context, params paginat
 		return nil, nil, err
 	}
 	return logs, page, nil
+}
+
+// appendUsageBillingSourceWhereCondition adds a historical payer filter only
+// when requested. The correlated EXISTS cannot multiply usage rows and does
+// not consult the subscription's present status or soft-delete state.
+func appendUsageBillingSourceWhereCondition(conditions []string, args []any, billingType *int8, subscriptionGroupID int64, alias string) ([]string, []any) {
+	billingColumn := "billing_type"
+	if alias == "" {
+		alias = "usage_logs"
+	} else {
+		billingColumn = alias + ".billing_type"
+	}
+	if billingType != nil {
+		conditions = append(conditions, fmt.Sprintf("%s = $%d", billingColumn, len(args)+1))
+		args = append(args, int16(*billingType))
+	}
+	if subscriptionGroupID > 0 {
+		if billingType == nil || *billingType != service.BillingTypeSubscription {
+			conditions = append(conditions, fmt.Sprintf("%s.billing_type = $%d", alias, len(args)+1))
+			args = append(args, int16(service.BillingTypeSubscription))
+		}
+		conditions = append(conditions, fmt.Sprintf("EXISTS (SELECT 1 FROM user_subscriptions AS us WHERE us.id = %s.subscription_id AND us.group_id = $%d)", alias, len(args)+1))
+		args = append(args, subscriptionGroupID)
+	}
+	return conditions, args
+}
+
+func appendUsageBillingSourceQueryFilter(query string, args []any, billingType *int8, subscriptionGroupID int64, alias string) (string, []any) {
+	conditions, args := appendUsageBillingSourceWhereCondition(nil, args, billingType, subscriptionGroupID, alias)
+	if len(conditions) > 0 {
+		query += " AND " + strings.Join(conditions, " AND ")
+	}
+	return query, args
 }
 
 func upstreamModelMismatchCondition(column string, mismatch bool) string {
@@ -435,12 +465,24 @@ func (r *usageLogRepository) loadSubscriptions(ctx context.Context, ids []int64)
 	if len(ids) == 0 {
 		return out, nil
 	}
-	models, err := r.client.UserSubscription.Query().Where(dbusersub.IDIn(ids...)).All(ctx)
+	// IDs come from the already-authorized page. Historical payer identity must
+	// remain available after expiration or soft deletion of the subscription/group.
+	models, err := r.client.UserSubscription.Query().Where(dbusersub.IDIn(ids...)).WithGroup().All(mixins.SkipSoftDelete(ctx))
 	if err != nil {
 		return nil, err
 	}
+	groups := make([]*service.Group, 0, len(models))
 	for _, m := range models {
-		out[m.ID] = userSubscriptionEntityToService(m)
+		sub := userSubscriptionEntityToService(m)
+		out[m.ID] = sub
+		// Keep historical payer identity, but only active groups supply a display
+		// multiplier, matching the display-cost SQL's deleted_at predicate.
+		if m.Edges.Group != nil && m.Edges.Group.DeletedAt == nil {
+			groups = append(groups, sub.Group)
+		}
+	}
+	if err := hydrateGroupExtras(ctx, r.sql, groups...); err != nil {
+		return nil, err
 	}
 	return out, nil
 }

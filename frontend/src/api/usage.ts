@@ -13,6 +13,7 @@ import type {
   ModelStat,
   GroupStat,
   UsageRequestType,
+  UsageGroupSource,
   UserErrorRequest,
   UserErrorRequestDetail,
   UserErrorListParams,
@@ -86,6 +87,7 @@ export interface TrendParams {
   stream?: boolean
   native_compaction_v2?: boolean | null
   billing_type?: number | null
+  subscription_group_id?: number
   billing_mode?: string | null
   timezone?: string
 }
@@ -100,6 +102,11 @@ export interface TrendResponse {
 export interface UsageSummaryParams extends TrendParams {
   group_by_api_key?: boolean
   group_source?: UsageGroupSource
+}
+
+export interface UsageGroupBreakdownParams extends TrendParams {
+  group_source?: UsageGroupSource
+  group_dimension_id?: number
 }
 
 export interface ModelStatsResponse {
@@ -128,6 +135,7 @@ export interface ApiKeyDailyUsageResponse {
 }
 
 export interface UsageDashboardSnapshotV2Params extends TrendParams {
+  group_source?: UsageGroupSource
   include_trend?: boolean
   include_model_stats?: boolean
   include_group_stats?: boolean
@@ -322,6 +330,7 @@ export async function getDashboardModels(params?: {
   stream?: boolean
   native_compaction_v2?: boolean | null
   billing_type?: number | null
+  subscription_group_id?: number
   billing_mode?: string | null
   timezone?: string
 }): Promise<ModelStatsResponse> {
@@ -351,7 +360,7 @@ export async function getDashboardSnapshotV2(
 ): Promise<UsageDashboardSnapshotV2Response> {
   const { data } = await apiClient.get<UsageDashboardSnapshotV2Response>(
     '/usage/dashboard/snapshot-v2',
-    { params }
+    { params: { ...params, group_source: params?.group_source ?? 'request' } }
   )
   return data
 }
@@ -361,6 +370,12 @@ export async function getSummary(params: UsageSummaryParams): Promise<UserUsageS
   return data
 }
 
+export async function getSummaryAPIKeys(params: UsageGroupBreakdownParams): Promise<UserUsageAPIKeyBreakdownResponse> {
+  const { data } = await apiClient.get<UserUsageAPIKeyBreakdownResponse>('/usage/summary/api-keys', {
+    params: { ...params, group_source: params.group_source ?? 'request' },
+  })
+  return data
+}
 
 export interface BatchApiKeyUsageStats {
   api_key_id: number

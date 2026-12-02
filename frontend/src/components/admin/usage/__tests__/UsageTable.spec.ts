@@ -19,6 +19,8 @@ vi.mock('@/stores/app', () => ({ useAppStore: () => appStoreMocks }))
 import enDashboard from '@/i18n/locales/en/dashboard'
 import zhDashboard from '@/i18n/locales/zh/dashboard'
 import UsageTable from '../UsageTable.vue'
+import GroupBadge from '@/components/common/GroupBadge.vue'
+import PlatformIcon from '@/components/common/PlatformIcon.vue'
 
 let locale: 'en' | 'zh' = 'en'
 const localizedMessages: Record<'en' | 'zh', Record<string, string>> = {
@@ -54,6 +56,9 @@ vi.mock('vue-i18n', async () => {
   const actual = await vi.importActual<typeof import('vue-i18n')>('vue-i18n')
   const messages: Record<string, string> = {
     'usage.serviceTierUltrafast': 'Ultrafast',
+    'usage.subscriptionSource': 'Subscription',
+    'usage.balanceSource': 'Balance',
+    'usage.subscriptionFallback': 'Subscription #{id}',
     'admin.usage.userDeletedBadge': 'Deleted',
     'usage.imageUnit': '张',
     'usage.fileCountUnit': '个',
@@ -165,7 +170,7 @@ vi.mock('vue-i18n', async () => {
   return {
     ...actual,
     useI18n: () => ({
-      t: (key: string) => localizedMessages[locale][key] ?? messages[key] ?? key,
+      t: (key: string, params?: Record<string, unknown>) => Object.entries(params ?? {}).reduce((text, [name, value]) => text.replaceAll(`{${name}}`, String(value)), localizedMessages[locale][key] ?? messages[key] ?? key),
     }),
   }
 })
@@ -254,11 +259,82 @@ describe('admin UsageTable request type, token cells and tooltip', () => {
     }
   })
 
-  it('shows output TPS in the latency cell using total duration', () => {
-    const row = { ...baseImageRow, image_count: 0, billing_mode: 'token', output_tokens: 1000, duration_ms: 20_000, first_token_ms: 10_000 }
+  it('shows the actual paying subscription group independently of the consumption group with historical fallbacks', () => {
     const wrapper = mount(UsageTable, {
       props: {
-        data: [row, { ...row, request_id: 'no-duration', duration_ms: null }, { ...row, request_id: 'image', image_count: 1 }],
+        data: [
+          { ...baseImageRow, request_id: 'source-a', billing_type: 1, subscription_id: 7, subscription_group_name: 'Source A', subscription: { id: 7, group: { name: 'Associated name', platform: 'anthropic' } }, group: { id: 2, name: 'Target B', platform: 'openai', subscription_type: 'standard' } },
+          { ...baseImageRow, request_id: 'associated-name', billing_type: 1, subscription_id: 9, subscription_group_name: ' ', subscription: { id: 9, group: { name: 'Source C', platform: 'gemini' } }, group: { id: 3, name: 'Target D', platform: 'grok' } },
+          { ...baseImageRow, request_id: 'missing-name', billing_type: 1, subscription_id: 8, group: { name: 'Consumed group only', platform: 'openai' } },
+          { ...baseImageRow, request_id: 'missing-id', billing_type: 1, subscription_id: null },
+          { ...baseImageRow, request_id: 'balance', billing_type: 0, subscription_id: 7, subscription_group_name: 'Source A', subscription: { id: 7, group: { name: 'Source A', platform: 'anthropic' } } },
+        ],
+        loading: false,
+        columns: [{ key: 'billing_mode', label: 'Mode' }, { key: 'billing_source', label: 'Source' }, { key: 'group', label: 'Group' }],
+      },
+      global: { stubs: { DataTable: DataTableStub, EmptyState: true, Icon: true, Teleport: true } },
+    })
+    const cells = wrapper.findAll('[data-testid="usage-billing-source-cell"]')
+    expect(cells.map(cell => Array.from(cell.element.children).map(tag => tag.textContent?.trim()))).toEqual([
+      ['Subscription', 'Source A'], ['Subscription', 'Source C'], ['Subscription', 'Subscription #8'], ['Subscription'], ['Balance'],
+    ])
+    const subscriptionType = cells[0].get('[data-testid="usage-billing-source-type"]')
+    const balanceType = cells[4].get('[data-testid="usage-billing-source-type"]')
+    expect(subscriptionType.classes()).toEqual(expect.arrayContaining(['bg-violet-100', 'text-violet-700', 'dark:bg-violet-900/30', 'dark:text-violet-300']))
+    expect(balanceType.classes()).toEqual(expect.arrayContaining(['bg-emerald-100', 'text-emerald-700', 'dark:bg-emerald-900/30', 'dark:text-emerald-300']))
+    expect(subscriptionType.classes()).not.toContain('bg-blue-100')
+    expect(balanceType.classes()).not.toContain('bg-blue-100')
+    const sourceBadge = cells[0].findComponent(GroupBadge)
+    const consumedBadge = wrapper.get('[data-request-id="source-a"]').findAllComponents(GroupBadge).find(badge => badge.props('name') === 'Target B')!
+    expect(sourceBadge.props()).toMatchObject({ name: 'Source A', platform: 'anthropic', subscriptionType: 'subscription', showRate: false })
+    expect(sourceBadge.classes()).toEqual(expect.arrayContaining(['bg-orange-100', 'dark:bg-orange-900/30']))
+    expect(sourceBadge.findComponent(PlatformIcon).props('platform')).toBe('anthropic')
+    expect(sourceBadge.element.firstElementChild?.tagName.toLowerCase()).toBe('svg')
+    expect(consumedBadge.findComponent(PlatformIcon).props('platform')).toBe('openai')
+    expect(consumedBadge.classes()).toContain('bg-green-50')
+    expect(cells[1].findComponent(GroupBadge).props('name')).toBe('Source C')
+    expect(cells[1].findComponent(PlatformIcon).props('platform')).toBe('gemini')
+    expect(cells[2].findComponent(GroupBadge).props('name')).toBe('Subscription #8')
+    expect(cells[2].findComponent(PlatformIcon).exists()).toBe(false)
+    expect(cells[3].findComponent(GroupBadge).exists()).toBe(false)
+    expect(cells[4].findComponent(GroupBadge).exists()).toBe(false)
+    expect(cells[0].text()).not.toMatch(/[\[\]]/)
+    wrapper.unmount()
+  })
+
+  it('reuses the source slot in mobile cards and keeps long source names accessible', async () => {
+    vi.spyOn(window, 'matchMedia').mockReturnValue({
+      matches: false, media: '(min-width: 768px)', onchange: null,
+      addEventListener: vi.fn(), removeEventListener: vi.fn(), addListener: vi.fn(), removeListener: vi.fn(), dispatchEvent: vi.fn(),
+    })
+    const sourceName = 'Long subscription source '.repeat(12)
+    const wrapper = mount(UsageTable, {
+      props: {
+        data: [{ ...baseImageRow, billing_type: 1, subscription_id: 7, subscription_group_name: sourceName }],
+        loading: false,
+        columns: [{ key: 'billing_mode', label: 'Mode' }, { key: 'billing_source', label: 'Source' }],
+      },
+      global: { stubs: { EmptyState: true, Icon: true, Teleport: true } },
+    })
+    await nextTick()
+    expect(wrapper.findAll('[data-field]').map(field => field.attributes('data-field'))).toEqual(['billing_mode', 'billing_source'])
+    const source = wrapper.get('[data-testid="usage-billing-source-cell"]')
+    expect(source.text()).toContain(sourceName.trim())
+    expect(source.get('[title]').attributes('title')).toBe(sourceName.trim())
+    expect(source.get('[data-testid="usage-billing-source-type"]').classes()).toContain('dark:bg-violet-900/30')
+    expect(source.findComponent(GroupBadge).findComponent(PlatformIcon).exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('shows image and mixed output TPS using output duration and hides it without duration', () => {
+    const row = { ...baseImageRow, request_type: 'sync', output_tokens: 1000, duration_ms: 20_000, first_token_ms: 10_000 }
+    const wrapper = mount(UsageTable, {
+      props: {
+        data: [
+          row,
+          { ...row, request_id: 'mixed', output_tokens: 1200, text_output_tokens: 200, image_output_tokens: 1000 },
+          { ...row, request_id: 'no-duration', duration_ms: null },
+        ],
         loading: false,
         columns: [{ key: 'latency', label: 'Latency' }],
       },

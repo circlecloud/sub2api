@@ -19,6 +19,175 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
+func TestUsageBillingRepositoryApply_AdmittedBalanceConcurrent100(t *testing.T) {
+	ctx := context.Background()
+	client := testEntClient(t)
+	repo := NewUsageBillingRepository(client, integrationDB)
+	user := mustCreateUser(t, client, &service.User{Email: uuid.NewString() + "@example.com", PasswordHash: "hash", Balance: 0.1})
+	key := mustCreateApiKey(t, client, &service.APIKey{UserID: user.ID, Key: "sk-admitted-" + uuid.NewString(), Name: "admitted-balance", Quota: 1000})
+	const requests = 100
+	requestIDs := make([]string, requests)
+	command := func(requestID string) *service.UsageBillingCommand {
+		return &service.UsageBillingCommand{RequestID: requestID, UserID: user.ID, APIKeyID: key.ID, SelectFundingSource: true, ActualCost: 1, APIKeyQuotaCost: 1}
+	}
+	type outcome struct {
+		result *service.UsageBillingApplyResult
+		err    error
+	}
+	outcomes := make(chan outcome, requests)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range requestIDs {
+		requestIDs[i] = uuid.NewString()
+		wg.Add(1)
+		go func(requestID string) {
+			defer wg.Done()
+			<-start
+			// These requests have already passed admission. Settlement must not
+			// rerun a positive-balance guard after another request creates debt.
+			result, err := repo.Apply(ctx, command(requestID))
+			outcomes <- outcome{result, err}
+		}(requestIDs[i])
+	}
+	close(start)
+	wg.Wait()
+	close(outcomes)
+	applied := 0
+	for outcome := range outcomes {
+		require.NoError(t, outcome.err)
+		require.NotNil(t, outcome.result)
+		require.True(t, outcome.result.Applied)
+		require.Equal(t, service.BillingTypeBalance, outcome.result.BillingType)
+		require.Equal(t, 1.0, outcome.result.ActualCost)
+		require.Nil(t, outcome.result.SubscriptionID)
+		applied++
+	}
+	require.Equal(t, requests, applied)
+	assertTotals := func() {
+		var balance, quotaUsed float64
+		require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT balance FROM users WHERE id=$1`, user.ID).Scan(&balance))
+		require.Equal(t, -99.9, balance)
+		require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT quota_used FROM api_keys WHERE id=$1`, key.ID).Scan(&quotaUsed))
+		require.Equal(t, 100.0, quotaUsed)
+	}
+	assertTotals()
+	for _, requestID := range requestIDs {
+		result, err := repo.Apply(ctx, command(requestID))
+		require.NoError(t, err)
+		require.False(t, result.Applied)
+	}
+	assertTotals()
+}
+
+func TestUsageBillingRepositoryApply_LegacySourceCompatibility(t *testing.T) {
+	for _, withLog := range []bool{false, true} {
+		t.Run(fmt.Sprintf("with_log=%v", withLog), func(t *testing.T) {
+			ctx := context.Background()
+			client := testEntClient(t)
+			repo := NewUsageBillingRepository(client, integrationDB)
+			user := mustCreateUser(t, client, &service.User{Email: uuid.NewString() + "@example.com", PasswordHash: "hash", Balance: 10})
+			key := mustCreateApiKey(t, client, &service.APIKey{UserID: user.ID, Key: "sk-legacy-" + uuid.NewString(), Name: "legacy"})
+			account := mustCreateAccount(t, client, &service.Account{Name: "legacy-" + uuid.NewString(), Type: service.AccountTypeAPIKey})
+			group := mustCreateGroup(t, client, &service.Group{Name: "legacy-" + uuid.NewString(), Platform: service.PlatformAnthropic, SubscriptionType: service.SubscriptionTypeSubscription})
+			sub := mustCreateSubscription(t, client, &service.UserSubscription{UserID: user.ID, GroupID: group.ID})
+			requestID := uuid.NewString()
+			legacy := &service.UsageBillingCommand{RequestID: requestID, APIKeyID: key.ID, UserID: user.ID, AccountID: account.ID, Model: "model", BillingType: service.BillingTypeSubscription, SubscriptionID: &sub.ID, SubscriptionCost: 1}
+			first, err := repo.Apply(ctx, legacy)
+			require.NoError(t, err)
+			require.True(t, first.Applied)
+			if withLog {
+				_, err := NewUsageLogRepository(client, integrationDB).Create(ctx, &service.UsageLog{RequestID: requestID, UserID: user.ID, APIKeyID: key.ID, AccountID: account.ID, GroupID: &group.ID, Model: "model", SubscriptionID: &sub.ID, BillingType: service.BillingTypeSubscription, ActualCost: 1, TotalCost: 1, RateMultiplier: 1, CreatedAt: time.Now()})
+				require.NoError(t, err)
+			}
+			retry := &service.UsageBillingCommand{RequestID: requestID, APIKeyID: key.ID, UserID: user.ID, AccountID: account.ID, Model: "model", SelectFundingSource: true, ActualGroupID: group.ID, ActualCost: 1}
+			result, err := repo.Apply(ctx, retry)
+			if withLog {
+				require.NoError(t, err)
+				require.False(t, result.Applied)
+			} else {
+				require.ErrorIs(t, err, service.ErrUsageBillingRequestConflict)
+			}
+			var usage, balance float64
+			require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT daily_usage_usd FROM user_subscriptions WHERE id=$1`, sub.ID).Scan(&usage))
+			require.Equal(t, 1.0, usage)
+			require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT balance FROM users WHERE id=$1`, user.ID).Scan(&balance))
+			require.Equal(t, 10.0, balance)
+		})
+	}
+}
+
+func TestUsageBillingRepositoryApply_SubscriptionCandidatesConcurrent(t *testing.T) {
+	ctx := context.Background()
+	client := testEntClient(t)
+	repo := NewUsageBillingRepository(client, integrationDB)
+	user := mustCreateUser(t, client, &service.User{Email: uuid.NewString() + "@example.com", PasswordHash: "hash", Balance: 0.1})
+	key := mustCreateApiKey(t, client, &service.APIKey{UserID: user.ID, Key: "sk-funding-" + uuid.NewString(), Name: "funding", Quota: 1000})
+	account := mustCreateAccount(t, client, &service.Account{Name: "funding-" + uuid.NewString(), Type: service.AccountTypeAPIKey})
+	limit := 1.0
+	var ids []int64
+	for i := 0; i < 2; i++ {
+		group := mustCreateGroup(t, client, &service.Group{Name: "funding-" + uuid.NewString(), Platform: service.PlatformAnthropic, SubscriptionType: service.SubscriptionTypeSubscription, DailyLimitUSD: &limit})
+		sub := mustCreateSubscription(t, client, &service.UserSubscription{UserID: user.ID, GroupID: group.ID})
+		_, err := integrationDB.ExecContext(ctx, `UPDATE user_subscriptions SET starts_at=NOW()-INTERVAL '1 hour', expires_at=NOW()+INTERVAL '10 days', status='active', daily_window_start=NOW(), weekly_window_start=NOW(), monthly_window_start=NOW(), daily_usage_usd=0.9 WHERE id=$1`, sub.ID)
+		require.NoError(t, err)
+		ids = append(ids, sub.ID)
+	}
+	const count = 20
+	type outcome struct {
+		result *service.UsageBillingApplyResult
+		err    error
+	}
+	outcomes := make(chan outcome, count)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < count; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			cmd := &service.UsageBillingCommand{RequestID: uuid.NewString(), APIKeyID: key.ID, UserID: user.ID, AccountID: account.ID, ActualCost: 2, APIKeyQuotaCost: 2, SelectFundingSource: true, SubscriptionCandidateIDs: []int64{ids[1], ids[0]}}
+			result, err := repo.Apply(ctx, cmd)
+			outcomes <- outcome{result, err}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(outcomes)
+	subscriptionCharges := 0
+	for outcome := range outcomes {
+		require.NoError(t, outcome.err)
+		require.True(t, outcome.result.Applied)
+		require.Equal(t, 2.0, outcome.result.ActualCost)
+		if outcome.result.BillingType == service.BillingTypeSubscription {
+			subscriptionCharges++
+			require.NotNil(t, outcome.result.SubscriptionID)
+			require.NotNil(t, outcome.result.SubscriptionGroupID)
+		} else {
+			require.Nil(t, outcome.result.SubscriptionID)
+		}
+	}
+	require.Equal(t, 2, subscriptionCharges)
+	var balance, quota float64
+	require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT balance FROM users WHERE id=$1`, user.ID).Scan(&balance))
+	require.InDelta(t, -35.9, balance, 1e-8)
+	require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT quota_used FROM api_keys WHERE id=$1`, key.ID).Scan(&quota))
+	require.Equal(t, 40.0, quota)
+	for _, id := range ids {
+		var usage float64
+		require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT daily_usage_usd FROM user_subscriptions WHERE id=$1`, id).Scan(&usage))
+		require.Equal(t, 2.9, usage)
+	}
+	cmd := &service.UsageBillingCommand{RequestID: uuid.NewString(), APIKeyID: key.ID, UserID: user.ID, ActualCost: 1, SelectFundingSource: true, SubscriptionCandidateIDs: ids}
+	first, err := repo.Apply(ctx, cmd)
+	require.NoError(t, err)
+	require.True(t, first.Applied)
+	cmd.SubscriptionCandidateIDs = nil
+	cmd.RequestFingerprint = ""
+	duplicate, err := repo.Apply(ctx, cmd)
+	require.NoError(t, err)
+	require.False(t, duplicate.Applied)
+}
+
 func TestUsageBillingRepositoryApply_SimpleModeWindowsConcurrentAndRetry(t *testing.T) {
 	for _, expired := range []bool{false, true} {
 		t.Run(fmt.Sprintf("expired=%v", expired), func(t *testing.T) {

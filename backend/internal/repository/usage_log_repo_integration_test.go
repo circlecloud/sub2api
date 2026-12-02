@@ -64,6 +64,306 @@ func (s *UsageLogRepoSuite) createUsageLog(user *service.User, apiKey *service.A
 	return log
 }
 
+func (s *UsageLogRepoSuite) TestBillingResultRepairsFailedLog() {
+	user := mustCreateUser(s.T(), s.client, &service.User{Email: "payer-repair@test.com"})
+	key := mustCreateApiKey(s.T(), s.client, &service.APIKey{UserID: user.ID, Key: "sk-payer-repair", Name: "k"})
+	account := mustCreateAccount(s.T(), s.client, &service.Account{Name: "payer-repair"})
+	group := mustCreateGroup(s.T(), s.client, &service.Group{Name: "payer-repair"})
+	now := time.Now().UTC()
+	sub, err := s.client.UserSubscription.Create().SetUserID(user.ID).SetGroupID(group.ID).
+		SetStartsAt(now.Add(-time.Hour)).SetExpiresAt(now.Add(time.Hour)).SetStatus(service.SubscriptionStatusActive).SetAssignedAt(now).Save(s.ctx)
+	s.Require().NoError(err)
+	failed := &service.UsageLog{UserID: user.ID, APIKeyID: key.ID, AccountID: account.ID, RequestID: "payer-repair", Model: "model", TotalCost: 2, ActualCost: 0}
+	_, err = s.repo.Create(s.ctx, failed)
+	s.Require().NoError(err)
+	success := *failed
+	success.BillingType = service.BillingTypeSubscription
+	success.SubscriptionID = &sub.ID
+	success.ActualCost = 2
+	s.Require().NoError(s.repo.CreateBillingResult(s.ctx, &success))
+	stored, err := s.repo.GetByID(s.ctx, failed.ID)
+	s.Require().NoError(err)
+	s.Require().Equal(service.BillingTypeSubscription, stored.BillingType)
+	s.Require().Equal(&sub.ID, stored.SubscriptionID)
+	s.Require().Equal(float64(2), stored.ActualCost)
+	// A delayed ordinary failure cannot replace the authoritative result.
+	_, err = s.repo.Create(s.ctx, failed)
+	s.Require().NoError(err)
+	stored, err = s.repo.GetByID(s.ctx, failed.ID)
+	s.Require().NoError(err)
+	s.Require().Equal(float64(2), stored.ActualCost)
+	s.Require().Equal(&sub.ID, stored.SubscriptionID)
+
+	failed.ID = 0
+	failed.RequestID = "payer-repair-balance"
+	failed.SubscriptionID = &sub.ID
+	failed.BillingType = service.BillingTypeSubscription
+	_, err = s.repo.Create(s.ctx, failed)
+	s.Require().NoError(err)
+	balance := *failed
+	balance.SubscriptionID = nil
+	balance.BillingType = service.BillingTypeBalance
+	balance.ActualCost = 3
+	s.Require().NoError(s.repo.CreateBillingResult(s.ctx, &balance))
+	stored, err = s.repo.GetByID(s.ctx, failed.ID)
+	s.Require().NoError(err)
+	s.Require().Equal(service.BillingTypeBalance, stored.BillingType)
+	s.Require().Nil(stored.SubscriptionID)
+	s.Require().Equal(float64(3), stored.ActualCost)
+}
+
+func (s *UsageLogRepoSuite) TestSubscriptionGroupHistoricalFilters() {
+	user := mustCreateUser(s.T(), s.client, &service.User{Email: "payer-filter@test.com"})
+	other := mustCreateUser(s.T(), s.client, &service.User{Email: "payer-filter-other@test.com"})
+	key := mustCreateApiKey(s.T(), s.client, &service.APIKey{UserID: user.ID, Key: "sk-payer-filter", Name: "k"})
+	otherKey := mustCreateApiKey(s.T(), s.client, &service.APIKey{UserID: other.ID, Key: "sk-payer-filter-other", Name: "k"})
+	account := mustCreateAccount(s.T(), s.client, &service.Account{Name: "payer-filter"})
+	payer := mustCreateGroup(s.T(), s.client, &service.Group{Name: "Payer A"})
+	consumed := mustCreateGroup(s.T(), s.client, &service.Group{Name: "Consumed B"})
+	now := time.Now().UTC()
+	sub, err := s.client.UserSubscription.Create().SetUserID(user.ID).SetGroupID(payer.ID).
+		SetStartsAt(now.Add(-48 * time.Hour)).SetExpiresAt(now.Add(-time.Hour)).SetStatus(service.SubscriptionStatusExpired).SetAssignedAt(now).Save(s.ctx)
+	s.Require().NoError(err)
+	for _, fixture := range []struct {
+		userID, keyID  int64
+		billing        int8
+		subscriptionID *int64
+	}{
+		{user.ID, key.ID, service.BillingTypeSubscription, &sub.ID},
+		{user.ID, key.ID, service.BillingTypeBalance, &sub.ID},
+		{other.ID, otherKey.ID, service.BillingTypeSubscription, &sub.ID},
+	} {
+		_, err := s.repo.Create(s.ctx, &service.UsageLog{UserID: fixture.userID, APIKeyID: fixture.keyID, AccountID: account.ID,
+			RequestID: uuid.NewString(), Model: "model", GroupID: &consumed.ID, SubscriptionID: fixture.subscriptionID,
+			BillingType: fixture.billing, TotalCost: 2, ActualCost: 2, CreatedAt: now})
+		s.Require().NoError(err)
+	}
+	_, err = s.client.UserSubscription.UpdateOneID(sub.ID).SetDeletedAt(now).Save(s.ctx)
+	s.Require().NoError(err)
+	_, err = s.client.Group.UpdateOneID(payer.ID).SetDeletedAt(now).Save(s.ctx)
+	s.Require().NoError(err)
+	start, end := now.Add(-time.Hour), now.Add(time.Hour)
+	filters := UsageLogFilters{UserID: user.ID, GroupID: consumed.ID, SubscriptionGroupID: payer.ID, StartTime: &start, EndTime: &end, ExactTotal: true}
+	logs, page, err := s.repo.ListWithFilters(s.ctx, pagination.PaginationParams{Page: 1, PageSize: 10}, filters)
+	s.Require().NoError(err)
+	s.Require().Equal(int64(1), page.Total)
+	s.Require().Len(logs, 1)
+	s.Require().NotNil(logs[0].Subscription)
+	s.Require().NotNil(logs[0].Subscription.Group)
+	s.Require().Equal("Payer A", logs[0].Subscription.Group.Name)
+	stats, err := s.repo.GetStatsWithFilters(s.ctx, filters)
+	s.Require().NoError(err)
+	s.Require().Equal(int64(1), stats.TotalRequests)
+	trends, err := s.repo.GetUsageTrendWithUsageFilters(s.ctx, start, end, "day", filters)
+	s.Require().NoError(err)
+	s.Require().Len(trends, 1)
+	s.Require().Equal(int64(1), trends[0].Requests)
+	models, err := s.repo.GetModelStatsWithUsageFiltersBySource(s.ctx, start, end, filters, usagestats.ModelSourceRequested)
+	s.Require().NoError(err)
+	s.Require().Len(models, 1)
+	s.Require().Equal(int64(1), models[0].Requests)
+	groups, err := s.repo.GetGroupStatsWithUsageFilters(s.ctx, start, end, filters)
+	s.Require().NoError(err)
+	s.Require().Len(groups, 1)
+	s.Require().Equal(int64(1), groups[0].Requests)
+	users, err := s.repo.GetUserBreakdownStats(s.ctx, start, end, usagestats.UserBreakdownDimension{UserID: user.ID, GroupID: consumed.ID, SubscriptionGroupID: payer.ID}, 100)
+	s.Require().NoError(err)
+	s.Require().Len(users, 1)
+	s.Require().Equal(int64(1), users[0].Requests)
+	_, aggregate, _, err := s.repo.GetUserUsageSummary(s.ctx, "UTC", "day", false, filters, 100)
+	s.Require().NoError(err)
+	s.Require().Equal(int64(1), aggregate.Requests)
+	filters.ExactTotal = false
+	filters.UserID = 0
+	s.Require().True(shouldUseFastUsageLogTotal(filters))
+	logs, page, err = s.repo.ListWithFilters(s.ctx, pagination.PaginationParams{Page: 1, PageSize: 1}, filters)
+	s.Require().NoError(err)
+	s.Require().Len(logs, 1)
+	s.Require().Equal(int64(2), page.Total)
+	filters.UserID = user.ID
+	filters.GroupID = payer.ID
+	logs, _, err = s.repo.ListWithFilters(s.ctx, pagination.PaginationParams{Page: 1, PageSize: 10}, filters)
+	s.Require().NoError(err)
+	s.Require().Empty(logs)
+}
+
+func (s *UsageLogRepoSuite) TestGroupSourceHistoricalDistributionAndDrilldown() {
+	user := mustCreateUser(s.T(), s.client, &service.User{Email: "group-source@test.com"})
+	other := mustCreateUser(s.T(), s.client, &service.User{Email: "group-source-other@test.com"})
+	key := mustCreateApiKey(s.T(), s.client, &service.APIKey{UserID: user.ID, Key: "sk-group-source", Name: "owned"})
+	otherKey := mustCreateApiKey(s.T(), s.client, &service.APIKey{UserID: other.ID, Key: "sk-group-source-other"})
+	account := mustCreateAccount(s.T(), s.client, &service.Account{Name: "group-source"})
+	payer := mustCreateGroup(s.T(), s.client, &service.Group{Name: "Payer A"})
+	request := mustCreateGroup(s.T(), s.client, &service.Group{Name: "Request B"})
+	now := time.Now().UTC()
+	sub, err := s.client.UserSubscription.Create().SetUserID(user.ID).SetGroupID(payer.ID).
+		SetStartsAt(now.Add(-48 * time.Hour)).SetExpiresAt(now.Add(-time.Hour)).SetStatus(service.SubscriptionStatusExpired).SetAssignedAt(now).Save(s.ctx)
+	s.Require().NoError(err)
+	missingSub, err := s.client.UserSubscription.Create().SetUserID(user.ID).SetGroupID(request.ID).
+		SetStartsAt(now.Add(-48 * time.Hour)).SetExpiresAt(now.Add(-time.Hour)).SetStatus(service.SubscriptionStatusExpired).SetAssignedAt(now).Save(s.ctx)
+	s.Require().NoError(err)
+	_, err = s.tx.ExecContext(s.ctx, `UPDATE groups SET extra = '{"subscription":{"actual_cost_multiplier":0.25}}'::jsonb WHERE id = $1`, request.ID)
+	s.Require().NoError(err)
+	_, err = s.tx.ExecContext(s.ctx, `UPDATE groups SET extra = '{"subscription":{"actual_cost_multiplier":3}}'::jsonb WHERE id = $1`, payer.ID)
+	s.Require().NoError(err)
+	for i, fixture := range []struct {
+		userID, keyID  int64
+		billing        int8
+		groupID, subID *int64
+	}{
+		{user.ID, key.ID, service.BillingTypeSubscription, &request.ID, &sub.ID},
+		{user.ID, key.ID, service.BillingTypeBalance, &request.ID, &sub.ID},
+		{user.ID, key.ID, service.BillingTypeSubscription, &request.ID, nil},
+		{user.ID, key.ID, service.BillingTypeSubscription, &request.ID, &missingSub.ID},
+		{user.ID, key.ID, service.BillingTypeBalance, nil, nil},
+		{other.ID, otherKey.ID, service.BillingTypeSubscription, &request.ID, &sub.ID},
+	} {
+		cost := float64(i + 1)
+		mismatch := i%2 == 0
+		_, err := s.repo.Create(s.ctx, &service.UsageLog{
+			UserID: fixture.userID, APIKeyID: fixture.keyID, AccountID: account.ID,
+			RequestID: uuid.NewString(), Model: "group-source-model", GroupID: fixture.groupID,
+			SubscriptionID: fixture.subID, BillingType: fixture.billing,
+			UpstreamModelMismatch: &mismatch, Stream: mismatch,
+			InputTokens: 5, OutputTokens: 3, TotalCost: cost * 2, ActualCost: cost, CreatedAt: now,
+		})
+		s.Require().NoError(err)
+	}
+	s.Require().NoError(s.client.UserSubscription.DeleteOneID(missingSub.ID).Exec(s.ctx))
+	_, err = s.client.UserSubscription.UpdateOneID(sub.ID).SetDeletedAt(now).Save(s.ctx)
+	s.Require().NoError(err)
+	_, err = s.client.Group.UpdateOneID(payer.ID).SetDeletedAt(now).Save(s.ctx)
+	s.Require().NoError(err)
+	start, end := now.Add(-time.Hour), now.Add(time.Hour)
+	for _, admin := range []bool{false, true} {
+		var baseline usagestats.GroupStat
+		for _, source := range []string{usagestats.GroupSourceRequest, usagestats.GroupSourceBilling} {
+			filters := UsageLogFilters{UserID: user.ID, APIKeyID: key.ID, GroupSource: source, AdminDisplayCost: admin, StartTime: &start, EndTime: &end}
+			groups, err := s.repo.GetGroupStatsWithUsageFilters(s.ctx, start, end, filters)
+			s.Require().NoError(err)
+			byID := make(map[int64]usagestats.GroupStat)
+			var totals usagestats.GroupStat
+			for _, row := range groups {
+				byID[row.GroupID] = row
+				totals.Requests += row.Requests
+				totals.TotalTokens += row.TotalTokens
+				totals.Cost += row.Cost
+				totals.ActualCost += row.ActualCost
+				totals.AccountCost += row.AccountCost
+			}
+			s.Require().Equal(int64(5), totals.Requests)
+			s.Require().Equal(int64(40), totals.TotalTokens)
+			s.Require().Equal(float64(30), totals.Cost)
+			wantActual := float64(15)
+			if admin {
+				wantActual = 11.5 // The deleted payer group falls back to its logged actual cost.
+			}
+			s.Require().Equal(wantActual, totals.ActualCost)
+			s.Require().Equal(int64(1), byID[0].Requests)
+			selected := request.ID
+			wantRequests := int64(4)
+			if source == usagestats.GroupSourceRequest {
+				s.Require().Len(groups, 2)
+				s.Require().Equal(int64(4), byID[request.ID].Requests)
+				baseline = totals
+			} else {
+				s.Require().Len(groups, 3)
+				s.Require().Equal(int64(1), byID[payer.ID].Requests)
+				s.Require().Equal("Payer A", byID[payer.ID].GroupName)
+				s.Require().Equal(int64(3), byID[request.ID].Requests)
+				s.Require().Equal(baseline, totals)
+				selected, wantRequests = payer.ID, 1
+			}
+			filters.GroupDimensionID = &selected
+			filters.GroupID = request.ID
+			if source == usagestats.GroupSourceBilling {
+				filters.SubscriptionGroupID = payer.ID
+			}
+			keys, total, _, err := s.repo.GetUserUsageAPIKeyBreakdown(s.ctx, filters, 100)
+			s.Require().NoError(err)
+			s.Require().Len(keys, 1)
+			s.Require().Equal(selected, keys[0].GroupID)
+			s.Require().Equal(wantRequests, total.Requests)
+			s.Require().Equal(total.Requests, keys[0].Requests)
+			s.Require().Equal(total.ActualCost, keys[0].ActualCost)
+			users, err := s.repo.GetUserBreakdownStats(s.ctx, start, end, usagestats.UserBreakdownDimension{
+				UserID: user.ID, APIKeyID: key.ID, GroupID: request.ID, SubscriptionGroupID: filters.SubscriptionGroupID,
+				GroupSource: source, GroupDimensionID: &selected, AdminDisplayCost: admin,
+			}, 100)
+			s.Require().NoError(err)
+			s.Require().Len(users, 1)
+			s.Require().Equal(wantRequests, users[0].Requests)
+			s.Require().Equal(byID[selected].ActualCost, users[0].ActualCost)
+		}
+	}
+	for _, mismatch := range []bool{true, false} {
+		for _, explicitRequestType := range []bool{false, true} {
+			stream := mismatch
+			var requestType *int16
+			if explicitRequestType {
+				value := int16(service.RequestTypeSync)
+				if mismatch {
+					value = int16(service.RequestTypeStream)
+				}
+				requestType = &value
+				stream = !mismatch // An explicit request type takes precedence over legacy stream.
+			}
+			for _, source := range []string{usagestats.GroupSourceRequest, usagestats.GroupSourceBilling} {
+				filters := UsageLogFilters{
+					UserID: user.ID, APIKeyID: key.ID, GroupID: request.ID, GroupIDSet: true,
+					GroupSource: source, AdminDisplayCost: true, Model: "group-source-model",
+					UpstreamModelMismatch: &mismatch, RequestType: requestType, Stream: &stream,
+				}
+				groups, err := s.repo.GetGroupStatsWithUsageFilters(s.ctx, start, end, filters)
+				s.Require().NoError(err)
+				var requests int64
+				var cost, actualCost float64
+				for _, group := range groups {
+					users, err := s.repo.GetUserBreakdownStats(s.ctx, start, end, usagestats.UserBreakdownDimension{
+						UserID: user.ID, APIKeyID: key.ID, GroupID: request.ID, GroupIDSet: true,
+						GroupSource: source, GroupDimensionID: &group.GroupID, AdminDisplayCost: true,
+						Model: filters.Model, ModelType: usagestats.ModelSourceRequested,
+						UpstreamModelMismatch: &mismatch, RequestType: requestType, Stream: &stream,
+					}, 100)
+					s.Require().NoError(err)
+					s.Require().Len(users, 1)
+					s.Require().Equal(group.Requests, users[0].Requests)
+					s.Require().Equal(group.TotalTokens, users[0].TotalTokens)
+					s.Require().Equal(group.Cost, users[0].Cost)
+					s.Require().Equal(group.ActualCost, users[0].ActualCost)
+					s.Require().Equal(group.AccountCost, users[0].AccountCost)
+					requests += group.Requests
+					cost += group.Cost
+					actualCost += group.ActualCost
+				}
+				s.Require().Equal(int64(2), requests)
+				if mismatch {
+					s.Require().Equal(float64(8), cost)
+					s.Require().Equal(float64(2.5), actualCost)
+				} else {
+					s.Require().Equal(float64(12), cost)
+					s.Require().Equal(float64(4), actualCost)
+				}
+			}
+		}
+	}
+	for _, source := range []string{usagestats.GroupSourceRequest, usagestats.GroupSourceBilling} {
+		selected := int64(0)
+		rows, total, _, err := s.repo.GetUserUsageAPIKeyBreakdown(s.ctx, UsageLogFilters{UserID: user.ID, GroupSource: source, GroupDimensionID: &selected, StartTime: &start, EndTime: &end}, 100)
+		s.Require().NoError(err)
+		s.Require().Len(rows, 1)
+		s.Require().Zero(rows[0].GroupID)
+		s.Require().Equal(int64(1), total.Requests)
+		s.Require().Equal(float64(5), total.ActualCost)
+		expr, join := resolveGroupDimensionSQL(source)
+		query := `SELECT ` + expr + `, COUNT(*) FROM (VALUES (NULL::bigint, 0::smallint, NULL::bigint), (0::bigint, 0::smallint, NULL::bigint)) ul(group_id, billing_type, subscription_id) ` + join + ` GROUP BY ` + expr
+		var groupID, count int64
+		s.Require().NoError(scanSingleRow(s.ctx, s.tx, query, nil, &groupID, &count))
+		s.Require().Zero(groupID)
+		s.Require().Equal(int64(2), count)
+	}
+}
+
 // --- Create / GetByID ---
 
 func (s *UsageLogRepoSuite) TestCreate() {

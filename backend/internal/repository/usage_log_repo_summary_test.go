@@ -174,4 +174,27 @@ func TestAppendUserUsageAggregateFiltersDistinguishesMissingGroupFromExplicitZer
 	require.Equal(t, []any{int64(42)}, args)
 }
 
+func TestGetUserUsageAPIKeyBreakdownGroupDimensionPreservesFiltersAndTotal(t *testing.T) {
+	for _, source := range []string{usagestats.GroupSourceRequest, usagestats.GroupSourceBilling} {
+		for _, selected := range []int64{0, 9} {
+			db, mock := newSQLMock(t)
+			repo := &usageLogRepository{sql: db}
+			expr, join := resolveGroupDimensionSQL(source)
+			where := "WHERE ul.user_id = $1 AND ul.api_key_id = $2 AND ul.group_id = $3 AND ul.billing_type = $4 AND EXISTS (SELECT 1 FROM user_subscriptions AS us WHERE us.id = ul.subscription_id AND us.group_id = $5) AND " + expr + " = $6"
+			pattern := `(?s)` + regexp.QuoteMeta("SELECT "+expr+", COALESCE(dimension_group.name, '')") + `.*` + regexp.QuoteMeta(join) + `\s*` + regexp.QuoteMeta("LEFT JOIN groups dimension_group ON dimension_group.id = "+expr) + `.*` + regexp.QuoteMeta(where) + `.*` + regexp.QuoteMeta("GROUP BY "+expr+", dimension_group.name, ul.api_key_id, ak.name")
+			mock.ExpectQuery(pattern).WithArgs(int64(42), int64(8), int64(7), int16(1), int64(9), selected, 11).WillReturnRows(sqlmock.NewRows([]string{"group_id", "group_name", "api_key_id", "api_key_name", "requests", "total_tokens", "cost", "actual_cost"}).AddRow(selected, "", 8, "owned key", 3, 40, 4.75, 2.5))
+			mock.ExpectQuery(`(?s)`+regexp.QuoteMeta("SELECT COUNT(*)")+`.*`+regexp.QuoteMeta("FROM usage_logs ul "+join+" "+where)).WithArgs(int64(42), int64(8), int64(7), int16(1), int64(9), selected).WillReturnRows(sqlmock.NewRows([]string{"requests", "total_tokens", "actual_cost"}).AddRow(3, 40, 2.5))
+			rows, total, truncated, err := repo.GetUserUsageAPIKeyBreakdown(context.Background(), usagestats.UsageLogFilters{UserID: 42, APIKeyID: 8, GroupID: 7, SubscriptionGroupID: 9, GroupSource: source, GroupDimensionID: &selected}, 10)
+			require.NoError(t, err)
+			require.False(t, truncated)
+			require.Equal(t, selected, rows[0].GroupID)
+			require.Equal(t, int64(8), rows[0].APIKeyID)
+			require.Equal(t, total.Requests, rows[0].Requests)
+			require.Equal(t, total.TotalTokens, rows[0].TotalTokens)
+			require.Equal(t, total.ActualCost, rows[0].ActualCost)
+			require.NoError(t, mock.ExpectationsWereMet())
+		}
+	}
+}
+
 func userUsageSummaryRowLimitForTest() int { return 11 }

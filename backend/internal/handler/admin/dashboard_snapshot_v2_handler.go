@@ -47,11 +47,14 @@ type dashboardSnapshotV2Filters struct {
 	APIKeyID              int64
 	AccountID             int64
 	GroupID               int64
+	GroupIDSet            bool
+	GroupSource           string
 	Model                 string
 	RequestType           *int16
 	Stream                *bool
 	NativeCompactionV2    *bool
 	BillingType           *int8
+	SubscriptionGroupID   int64
 	UpstreamModelMismatch *bool
 }
 
@@ -66,11 +69,14 @@ type dashboardSnapshotV2CacheKey struct {
 	APIKeyID              int64  `json:"api_key_id"`
 	AccountID             int64  `json:"account_id"`
 	GroupID               int64  `json:"group_id"`
+	GroupIDSet            bool   `json:"group_id_set"`
+	GroupSource           string `json:"group_source"`
 	Model                 string `json:"model"`
 	RequestType           *int16 `json:"request_type"`
 	Stream                *bool  `json:"stream"`
 	NativeCompactionV2    *bool  `json:"native_compaction_v2"`
 	BillingType           *int8  `json:"billing_type"`
+	SubscriptionGroupID   int64  `json:"subscription_group_id"`
 	UpstreamModelMismatch *bool  `json:"upstream_model_mismatch"`
 	IncludeStats          bool   `json:"include_stats"`
 	IncludeTrend          bool   `json:"include_trend"`
@@ -121,11 +127,14 @@ func (h *DashboardHandler) GetSnapshotV2(c *gin.Context) {
 		APIKeyID:              filters.APIKeyID,
 		AccountID:             filters.AccountID,
 		GroupID:               filters.GroupID,
+		GroupIDSet:            filters.GroupIDSet,
+		GroupSource:           filters.GroupSource,
 		Model:                 filters.Model,
 		RequestType:           filters.RequestType,
 		Stream:                filters.Stream,
 		NativeCompactionV2:    filters.NativeCompactionV2,
 		BillingType:           filters.BillingType,
+		SubscriptionGroupID:   filters.SubscriptionGroupID,
 		UpstreamModelMismatch: filters.UpstreamModelMismatch,
 		IncludeStats:          includeStats,
 		IncludeTrend:          includeTrend,
@@ -227,6 +236,7 @@ func (h *DashboardHandler) buildSnapshotV2Response(
 			filters.Stream,
 			filters.NativeCompactionV2,
 			filters.BillingType,
+			filters.SubscriptionGroupID,
 			filters.UpstreamModelMismatch,
 			filters.AdminDisplayCost,
 		)
@@ -237,20 +247,15 @@ func (h *DashboardHandler) buildSnapshotV2Response(
 	}
 
 	if includeGroups {
-		groups, _, err := h.getGroupStatsCached(
-			ctx,
-			startTime,
-			endTime,
-			filters.UserID,
-			filters.APIKeyID,
-			filters.AccountID,
-			filters.GroupID,
-			filters.RequestType,
-			filters.Stream,
-			filters.NativeCompactionV2,
-			filters.BillingType,
-			filters.UpstreamModelMismatch,
-		)
+		groups, _, err := h.getGroupStatsCached(ctx, startTime, endTime, usagestats.UsageLogFilters{
+			AdminDisplayCost: filters.GroupAdminDisplayCost,
+			ExactTimeRange:   filters.ExactTimeRange,
+			UserID:           filters.UserID, APIKeyID: filters.APIKeyID, AccountID: filters.AccountID,
+			GroupID: filters.GroupID, GroupIDSet: filters.GroupIDSet, GroupSource: filters.GroupSource,
+			Model: filters.Model, RequestType: filters.RequestType, Stream: filters.Stream,
+			NativeCompactionV2: filters.NativeCompactionV2, BillingType: filters.BillingType,
+			SubscriptionGroupID: filters.SubscriptionGroupID, UpstreamModelMismatch: filters.UpstreamModelMismatch,
+		})
 		if err != nil {
 			return nil, errors.New("failed to get group statistics")
 		}
@@ -270,8 +275,16 @@ func (h *DashboardHandler) buildSnapshotV2Response(
 
 func parseDashboardSnapshotV2Filters(c *gin.Context) (*dashboardSnapshotV2Filters, error) {
 	filters := &dashboardSnapshotV2Filters{
-		Model: strings.TrimSpace(c.Query("model")),
+		AdminDisplayCost:      parseBoolQueryWithDefault(c.Query("admin_display_cost"), false),
+		GroupAdminDisplayCost: parseBoolQueryWithDefault(c.Query("admin_display_cost"), true),
+		Model:                 strings.TrimSpace(c.Query("model")),
 	}
+
+	groupSource, err := service.ParseUsageGroupSource(c.Query("group_source"), c.Request.URL.Query().Has("group_source"))
+	if err != nil {
+		return nil, err
+	}
+	filters.GroupSource = groupSource
 
 	if userIDStr := strings.TrimSpace(c.Query("user_id")); userIDStr != "" {
 		id, err := strconv.ParseInt(userIDStr, 10, 64)
@@ -300,6 +313,7 @@ func parseDashboardSnapshotV2Filters(c *gin.Context) (*dashboardSnapshotV2Filter
 			return nil, err
 		}
 		filters.GroupID = id
+		filters.GroupIDSet = true
 	}
 
 	if requestTypeStr := strings.TrimSpace(c.Query("request_type")); requestTypeStr != "" {
@@ -325,14 +339,12 @@ func parseDashboardSnapshotV2Filters(c *gin.Context) (*dashboardSnapshotV2Filter
 		filters.NativeCompactionV2 = &value
 	}
 
-	if billingTypeStr := strings.TrimSpace(c.Query("billing_type")); billingTypeStr != "" {
-		v, err := strconv.ParseInt(billingTypeStr, 10, 8)
-		if err != nil {
-			return nil, err
-		}
-		bt := int8(v)
-		filters.BillingType = &bt
+	billingType, subscriptionGroupID, err := service.ParseUsageBillingSource(c.Query("billing_type"), c.Query("subscription_group_id"))
+	if err != nil {
+		return nil, err
 	}
+	filters.BillingType = billingType
+	filters.SubscriptionGroupID = subscriptionGroupID
 
 	if mismatchStr := strings.TrimSpace(c.Query("upstream_model_mismatch")); mismatchStr != "" {
 		value, err := strconv.ParseBool(mismatchStr)

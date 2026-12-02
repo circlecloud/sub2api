@@ -371,6 +371,13 @@ export default {
 
   // Usage
   usage: {
+    billingSource: '计费来源',
+    allDeductionSources: '全部',
+    balanceSource: '余额',
+    subscriptionSource: '订阅',
+    subscriptionSourceOption: '{name}',
+    subscriptionFallback: '订阅 #{id}',
+    sourceCleanupUnavailable: '当前计费来源筛选暂不支持批量清理',
     title: '使用记录',
     description: '查看和分析您的 API 使用历史',
     costDetails: '费用明细',

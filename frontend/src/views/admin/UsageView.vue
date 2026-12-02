@@ -40,6 +40,7 @@
             :filters="breakdownFilters"
           />
           <GroupDistributionChart
+            v-model:source="groupDistributionSource"
             v-model:metric="groupDistributionMetric"
             :show-source-toggle="true"
             compact-zero-group-cost
@@ -251,6 +252,9 @@ const loadedModelSources = reactive<Record<ModelDistributionSource, boolean>>({
   mapping: false,
 })
 const groupDistributionMetric = ref<DistributionMetric>('tokens')
+const groupDistributionSource = ref<UsageGroupSource>('request')
+const groupStatsLoading = ref(false)
+let groupStatsReqSeq = 0
 const endpointDistributionMetric = ref<DistributionMetric>('tokens')
 const endpointDistributionSource = ref<EndpointSource>('inbound')
 const inboundEndpointStats = ref<EndpointStat[]>([])
@@ -540,6 +544,71 @@ const loadModelStats = async (source: ModelDistributionSource, force = false) =>
   }
 }
 
+const chartParams = () => {
+  const requestType = filters.value.request_type
+  const legacyStream = requestType ? requestTypeToLegacyStream(requestType) : filters.value.stream
+  return {
+    admin_display_cost: true,
+    ...rangeQuery.value,
+    granularity: granularity.value,
+    user_id: filters.value.user_id,
+    model: filters.value.model,
+    api_key_id: filters.value.api_key_id,
+    account_id: filters.value.account_id,
+    group_id: filters.value.group_id,
+    request_type: requestType,
+    stream: legacyStream === null ? undefined : legacyStream,
+    native_compaction_v2: filters.value.native_compaction_v2,
+    billing_type: filters.value.billing_type,
+    subscription_group_id: filters.value.subscription_group_id,
+    upstream_model_mismatch: filters.value.upstream_model_mismatch,
+    include_stats: false,
+    include_model_stats: false,
+    include_users_trend: false,
+  }
+}
+
+const groupBreakdownFilters = computed<UserBreakdownParams>(() => {
+  const params = chartParams()
+  return {
+    admin_display_cost: params.admin_display_cost,
+    ...rangeQuery.value,
+    user_id: params.user_id,
+    model: params.model,
+    api_key_id: params.api_key_id,
+    account_id: params.account_id,
+    group_id: params.group_id,
+    request_type: params.request_type,
+    stream: params.stream,
+    native_compaction_v2: params.native_compaction_v2,
+    billing_type: params.billing_type,
+    subscription_group_id: params.subscription_group_id,
+    upstream_model_mismatch: params.upstream_model_mismatch,
+  }
+})
+
+const loadGroupStats = async () => {
+  if (rangeInvalid.value) return
+  const seq = ++groupStatsReqSeq
+  groupStatsLoading.value = true
+  try {
+    const snapshot = await adminAPI.dashboard.getSnapshotV2({
+      ...chartParams(),
+      group_source: groupDistributionSource.value,
+      include_trend: false,
+      include_group_stats: true,
+    })
+    if (seq !== groupStatsReqSeq) return
+    groupStats.value = snapshot.groups || []
+  } catch (error) {
+    if (seq !== groupStatsReqSeq) return
+    console.error('Failed to load group stats:', error)
+    groupStats.value = []
+  } finally {
+    if (seq === groupStatsReqSeq) groupStatsLoading.value = false
+  }
+}
+
 const loadChartData = async () => {
   if (rangeInvalid.value) return
   const seq = ++chartReqSeq
@@ -548,20 +617,8 @@ const loadChartData = async () => {
   groupStatsLoading.value = true
   try {
     const snapshot = await adminAPI.dashboard.getSnapshotV2({
-      start_date: filters.value.start_date || startDate.value,
-      end_date: filters.value.end_date || endDate.value,
-      granularity: granularity.value,
-      user_id: filters.value.user_id,
-      model: filters.value.model,
-      api_key_id: filters.value.api_key_id,
-      account_id: filters.value.account_id,
-      group_id: filters.value.group_id,
-      request_type: requestType,
-      stream: legacyStream === null ? undefined : legacyStream,
-      native_compaction_v2: filters.value.native_compaction_v2,
-      billing_type: filters.value.billing_type,
-	  upstream_model_mismatch: filters.value.upstream_model_mismatch,
-      include_stats: false,
+      ...chartParams(),
+      group_source: groupDistributionSource.value,
       include_trend: true,
       include_group_stats: true,
     })
@@ -621,7 +678,13 @@ const handleIpGeoBatchFailed = () => {
   appStore.showError(t('usage.ipGeo.batchFailed'))
 }
 const cancelExport = () => exportAbortController?.abort()
-const openCleanupDialog = () => { cleanupDialogVisible.value = true }
+const openCleanupDialog = () => {
+  if (filters.value.subscription_group_id) {
+    appStore.showError(t('usage.sourceCleanupUnavailable'))
+    return
+  }
+  cleanupDialogVisible.value = true
+}
 const getRequestTypeLabel = (log: AdminUsageLog): string => {
   if (resolveUsageRequestType(log) === 'live') return t('usage.live')
   return formatUsageRequestTypeLabel(log, t)
@@ -735,6 +798,7 @@ const allColumns = computed(() => [
   { key: 'group', label: t('admin.usage.group'), sortable: false },
   { key: 'stream', label: t('usage.type'), sortable: false },
   { key: 'billing_mode', label: t('admin.usage.billingMode'), sortable: false },
+  { key: 'billing_source', label: t('usage.billingSource'), sortable: false },
   { key: 'tokens', label: t('usage.tokens'), sortable: false },
   { key: 'cost', label: t('usage.cost'), sortable: false },
   { key: 'latency', label: t('usage.latency'), sortable: false },
@@ -976,6 +1040,10 @@ onMounted(() => {
   document.addEventListener('click', handleColumnClickOutside)
 })
 onUnmounted(() => { abortController?.abort(); exportAbortController?.abort(); document.removeEventListener('click', handleColumnClickOutside) })
+
+watch(groupDistributionSource, () => {
+  void loadGroupStats()
+})
 
 watch(modelDistributionSource, (source) => {
   void loadModelStats(source)

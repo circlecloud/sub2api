@@ -313,14 +313,10 @@ func (h *DashboardHandler) GetUsageTrend(c *gin.Context) {
 			return
 		}
 	}
-	if billingTypeStr := c.Query("billing_type"); billingTypeStr != "" {
-		if v, err := strconv.ParseInt(billingTypeStr, 10, 8); err == nil {
-			bt := int8(v)
-			billingType = &bt
-		} else {
-			response.BadRequest(c, "Invalid billing_type")
-			return
-		}
+	billingType, subscriptionGroupID, err := service.ParseUsageBillingSource(c.Query("billing_type"), c.Query("subscription_group_id"))
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
 	}
 	nativeCompactionV2, err := parseOptionalBoolDashboardFilter(c, "native_compaction_v2")
 	if err != nil {
@@ -333,7 +329,7 @@ func (h *DashboardHandler) GetUsageTrend(c *gin.Context) {
 		return
 	}
 
-	trend, hit, err := h.getUsageTrendCached(c.Request.Context(), startTime, endTime, granularity, userID, apiKeyID, accountID, groupID, model, requestType, stream, nativeCompactionV2, billingType, upstreamModelMismatch)
+	trend, hit, err := h.getUsageTrendCached(c.Request.Context(), startTime, endTime, granularity, userID, apiKeyID, accountID, groupID, model, requestType, stream, nativeCompactionV2, billingType, subscriptionGroupID, upstreamModelMismatch)
 	if err != nil {
 		response.Error(c, 500, "Failed to get usage trend")
 		return
@@ -409,14 +405,10 @@ func (h *DashboardHandler) GetModelStats(c *gin.Context) {
 			return
 		}
 	}
-	if billingTypeStr := c.Query("billing_type"); billingTypeStr != "" {
-		if v, err := strconv.ParseInt(billingTypeStr, 10, 8); err == nil {
-			bt := int8(v)
-			billingType = &bt
-		} else {
-			response.BadRequest(c, "Invalid billing_type")
-			return
-		}
+	billingType, subscriptionGroupID, err := service.ParseUsageBillingSource(c.Query("billing_type"), c.Query("subscription_group_id"))
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
 	}
 	nativeCompactionV2, err := parseOptionalBoolDashboardFilter(c, "native_compaction_v2")
 	if err != nil {
@@ -489,14 +481,10 @@ func (h *DashboardHandler) GetGroupStats(c *gin.Context) {
 			return
 		}
 	}
-	if billingTypeStr := c.Query("billing_type"); billingTypeStr != "" {
-		if v, err := strconv.ParseInt(billingTypeStr, 10, 8); err == nil {
-			bt := int8(v)
-			billingType = &bt
-		} else {
-			response.BadRequest(c, "Invalid billing_type")
-			return
-		}
+	billingType, subscriptionGroupID, err := service.ParseUsageBillingSource(c.Query("billing_type"), c.Query("subscription_group_id"))
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
 	}
 	nativeCompactionV2, err := parseOptionalBoolDashboardFilter(c, "native_compaction_v2")
 	if err != nil {
@@ -509,7 +497,18 @@ func (h *DashboardHandler) GetGroupStats(c *gin.Context) {
 		return
 	}
 
-	stats, hit, err := h.getGroupStatsCached(c.Request.Context(), startTime, endTime, userID, apiKeyID, accountID, groupID, requestType, stream, nativeCompactionV2, billingType, upstreamModelMismatch)
+	groupSource, err := service.ParseUsageGroupSource(c.Query("group_source"), c.Request.URL.Query().Has("group_source"))
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
+	stats, hit, err := h.getGroupStatsCached(c.Request.Context(), startTime, endTime, usagestats.UsageLogFilters{
+		AdminDisplayCost: parseBoolQueryWithDefault(c.Query("admin_display_cost"), true),
+		UserID:           userID, APIKeyID: apiKeyID, AccountID: accountID, GroupID: groupID,
+		GroupIDSet: c.Query("group_id") == "0", GroupSource: groupSource,
+		RequestType: requestType, Stream: stream, NativeCompactionV2: nativeCompactionV2,
+		BillingType: billingType, SubscriptionGroupID: subscriptionGroupID, UpstreamModelMismatch: upstreamModelMismatch,
+	})
 	if err != nil {
 		response.Error(c, 500, "Failed to get group statistics")
 		return
@@ -740,10 +739,24 @@ func (h *DashboardHandler) GetUserBreakdown(c *gin.Context) {
 		return
 	}
 
-	dim := usagestats.UserBreakdownDimension{}
+	groupSource, err := service.ParseUsageGroupSource(c.Query("group_source"), c.Request.URL.Query().Has("group_source"))
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
+	groupDimensionID, err := service.ParseUsageGroupDimensionID(c.Query("group_dimension_id"), c.Request.URL.Query().Has("group_dimension_id"))
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
+	dim := usagestats.UserBreakdownDimension{
+		AdminDisplayCost: parseBoolQueryWithDefault(c.Query("admin_display_cost"), false),
+		GroupSource:      groupSource, GroupDimensionID: groupDimensionID,
+	}
 	if v := c.Query("group_id"); v != "" {
 		if id, err := strconv.ParseInt(v, 10, 64); err == nil {
 			dim.GroupID = id
+			dim.GroupIDSet = true
 		}
 	}
 	dim.Model = c.Query("model")
@@ -789,11 +802,13 @@ func (h *DashboardHandler) GetUserBreakdown(c *gin.Context) {
 		}
 		rtVal := int16(parsed)
 		dim.RequestType = &rtVal
-	}
-	if v := c.Query("stream"); v != "" {
-		if s, err := strconv.ParseBool(v); err == nil {
-			dim.Stream = &s
+	} else if v := strings.TrimSpace(c.Query("stream")); v != "" {
+		stream, err := strconv.ParseBool(v)
+		if err != nil {
+			response.BadRequest(c, "Invalid stream value, use true or false")
+			return
 		}
+		dim.Stream = &stream
 	}
 	if v := strings.TrimSpace(c.Query("native_compaction_v2")); v != "" {
 		value, err := strconv.ParseBool(v)
@@ -803,11 +818,17 @@ func (h *DashboardHandler) GetUserBreakdown(c *gin.Context) {
 		}
 		dim.NativeCompactionV2 = &value
 	}
-	if v := c.Query("billing_type"); v != "" {
-		if bt, err := strconv.ParseInt(v, 10, 8); err == nil {
-			btVal := int8(bt)
-			dim.BillingType = &btVal
-		}
+	billingType, subscriptionGroupID, err := service.ParseUsageBillingSource(c.Query("billing_type"), c.Query("subscription_group_id"))
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
+	dim.BillingType = billingType
+	dim.SubscriptionGroupID = subscriptionGroupID
+	dim.UpstreamModelMismatch, err = parseOptionalBoolDashboardFilter(c, "upstream_model_mismatch")
+	if err != nil {
+		response.BadRequest(c, "Invalid upstream_model_mismatch value, use true or false")
+		return
 	}
 
 	// sort_by 由 repo 层 allowlist 校验;非法值静默回退默认排序(actual_cost)。

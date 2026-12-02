@@ -837,6 +837,15 @@ const statusOptions = computed(() => [
 ])
 
 const selectedGroupIdSet = computed(() => new Set(props.groupIds))
+const noCommonUsablePlatform = computed(() => selectedPlatforms.value.filter(platform => platform !== 'composite').length > 1)
+const usableGroupOptions = computed(() => props.allGroups.filter(group =>
+  group.status === 'active' && group.subscription_type === 'standard' &&
+  !selectedGroupIdSet.value.has(group.id) &&
+  props.selectedGroups.every(source => source.platform === 'composite' || source.platform === group.platform)
+))
+const canSubmitMixedPlatformScope = computed(() => allSubscriptionGroups.value && enabled.usableGroups &&
+  Object.entries(enabled).every(([field, value]) => field === 'usableGroups' || !value)
+)
 const copyAccountsGroupOptions = computed(() => {
   if (!singlePlatform.value) return []
   return props.allGroups

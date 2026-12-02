@@ -97,6 +97,7 @@ func (f batchBillingFixture) commands(prefix string, steps []batchBillingStep) [
 		}
 		if s.subscription > 0 {
 			subscriptionID := f.subscriptionID
+			cmd.BillingType = service.BillingTypeSubscription
 			cmd.SubscriptionID = &subscriptionID
 			cmd.SubscriptionCost = s.subscription
 		}
@@ -166,12 +167,14 @@ func TestUsageBillingRepositoryApplyBatch_MatchesSequentialApply(t *testing.T) {
 
 	sequential := newBatchBillingFixture(t, client, 10)
 	batched := newBatchBillingFixture(t, client, 10)
+	require.NotEqual(t, sequential.subscriptionID, batched.subscriptionID)
 
 	seqCmds := sequential.commands("seq-"+uuid.NewString(), steps)
 	seqResults := make([]*service.UsageBillingApplyResult, len(seqCmds))
 	for i, cmd := range seqCmds {
 		res, err := repo.Apply(ctx, cmd)
 		require.NoError(t, err, "sequential step %d", i)
+		require.NotNil(t, res, "sequential step %d", i)
 		seqResults[i] = res
 	}
 
@@ -179,9 +182,20 @@ func TestUsageBillingRepositoryApplyBatch_MatchesSequentialApply(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, outcomes, len(steps))
 
-	for i := range steps {
+	for i, step := range steps {
 		require.NoError(t, outcomes[i].Err, "step %d", i)
-		require.Equal(t, seqResults[i], outcomes[i].Result, "step %d", i)
+		want, got := *seqResults[i], outcomes[i].Result
+		require.NotNil(t, got, "batch step %d", i)
+		if step.subscription > 0 {
+			require.Equal(t, &sequential.subscriptionID, want.SubscriptionID, "sequential step %d", i)
+			require.Equal(t, &batched.subscriptionID, got.SubscriptionID, "batch step %d", i)
+			require.Equal(t, service.BillingTypeSubscription, want.BillingType, "step %d", i)
+			want.SubscriptionID = &batched.subscriptionID
+		} else {
+			require.Nil(t, want.SubscriptionID, "sequential step %d", i)
+			require.Nil(t, got.SubscriptionID, "batch step %d", i)
+		}
+		require.Equal(t, &want, got, "step %d", i)
 	}
 
 	seqState := readBatchBillingState(t, ctx, sequential)
@@ -195,6 +209,9 @@ func TestUsageBillingRepositoryApplyBatch_MatchesSequentialApply(t *testing.T) {
 	require.Equal(t, 1, batchState.qOutbox)
 	seqState.pOutbox, seqState.qOutbox, batchState.pOutbox, batchState.qOutbox = 0, 0, 0, 0
 	require.Equal(t, seqState, batchState)
+	require.Equal(t, "1.0000000000", batchState.subDaily)
+	require.Equal(t, "1.0000000000", batchState.subWeekly)
+	require.Equal(t, "1.0000000000", batchState.subMonth)
 	require.Equal(t, len(steps), batchState.dedupRows)
 	require.Equal(t, service.StatusAPIKeyQuotaExhausted, batchState.keyAStatus)
 }

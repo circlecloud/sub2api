@@ -22,20 +22,27 @@ type UsageBillingCommand struct {
 	RequestFingerprint string
 	RequestPayloadHash string
 
-	UserID              int64
-	AccountID           int64
-	SubscriptionID      *int64
-	AccountType         string
-	Model               string
-	ServiceTier         string
-	ReasoningEffort     string
-	BillingType         int8
-	InputTokens         int
-	OutputTokens        int
-	CacheCreationTokens int
-	CacheReadTokens     int
-	ImageCount          int
-	MediaType           string
+	UserID         int64
+	AccountID      int64
+	SubscriptionID *int64
+	// Candidate IDs are frozen at admission; settlement never adds funding sources.
+	SubscriptionCandidateIDs []int64
+	ActualGroupID            int64
+	ActualCost               float64
+	SelectFundingSource      bool
+	LegacyFingerprints       []string
+	legacySourceFacts        *UsageBillingCommand
+	AccountType              string
+	Model                    string
+	ServiceTier              string
+	ReasoningEffort          string
+	BillingType              int8
+	InputTokens              int
+	OutputTokens             int
+	CacheCreationTokens      int
+	CacheReadTokens          int
+	ImageCount               int
+	MediaType                string
 
 	BalanceCost         float64
 	SubscriptionCost    float64
@@ -55,7 +62,14 @@ func (c *UsageBillingCommand) Normalize() {
 	}
 	c.RequestID = strings.TrimSpace(c.RequestID)
 	if strings.TrimSpace(c.RequestFingerprint) == "" {
+		c.LegacyFingerprints = nil
 		c.RequestFingerprint = buildUsageBillingFingerprint(c)
+		if c.SelectFundingSource {
+			facts := *c
+			facts.legacySourceFacts = nil
+			c.legacySourceFacts = &facts
+			c.LegacyFingerprints = legacyUsageBillingFingerprints(c)
+		}
 	}
 	// 量化必须在指纹计算之后：指纹是请求幂等键，保持由原始金额派生可以避免
 	// 升级前后同一 request_id 的重试算出不同指纹而被判为 fingerprint conflict。
@@ -86,6 +100,7 @@ const UsageBillingMonetaryScale = 8
 // 在参数进入 SQL 之前量化一次，两条语句就都拿到已经落在 8 位刻度上的同一个金额，
 // 存储阶段不再发生任何舍入，delta 精确相等。
 func (c *UsageBillingCommand) quantizeMonetaryFields() {
+	c.ActualCost = QuantizeUsageBillingAmount(c.ActualCost)
 	c.BalanceCost = QuantizeUsageBillingAmount(c.BalanceCost)
 	c.SubscriptionCost = QuantizeUsageBillingAmount(c.SubscriptionCost)
 	c.APIKeyQuotaCost = QuantizeUsageBillingAmount(c.APIKeyQuotaCost)
@@ -108,6 +123,58 @@ func QuantizeUsageBillingAmount(v float64) float64 {
 }
 
 func buildUsageBillingFingerprint(c *UsageBillingCommand) string {
+	if c == nil || !c.SelectFundingSource {
+		return buildLegacyUsageBillingFingerprint(c)
+	}
+	stable := *c
+	stable.SubscriptionID = nil
+	stable.BillingType = 0
+	stable.BalanceCost, stable.SubscriptionCost = c.ActualCost, 0
+	// Routing and total charge are facts; candidate ordering and payer are not.
+	raw := fmt.Sprintf("v2|%d|%s", c.ActualGroupID, buildLegacyUsageBillingFingerprint(&stable))
+	sum := sha256.Sum256([]byte(raw))
+	// The domain separator versions the facts while preserving VARCHAR(64).
+	return hex.EncodeToString(sum[:])
+}
+
+func legacyUsageBillingFingerprints(c *UsageBillingCommand) []string {
+	legacy := *c
+	legacy.SubscriptionID = nil
+	legacy.BillingType = BillingTypeBalance
+	legacy.BalanceCost, legacy.SubscriptionCost = c.ActualCost, 0
+	out := []string{buildLegacyUsageBillingFingerprint(&legacy)}
+	ids := append([]int64(nil), c.SubscriptionCandidateIDs...)
+	if c.SubscriptionID != nil {
+		ids = append(ids, *c.SubscriptionID)
+	}
+	for _, id := range ids {
+		legacy.SubscriptionID = &id
+		legacy.BillingType = BillingTypeSubscription
+		legacy.BalanceCost, legacy.SubscriptionCost = 0, c.ActualCost
+		out = append(out, buildLegacyUsageBillingFingerprint(&legacy))
+	}
+	return out
+}
+
+// LegacyFingerprintForSource validates an existing v1 payer recovered from its
+// usage log. It preserves pre-quantization facts from the original command.
+func (c *UsageBillingCommand) LegacyFingerprintForSource(billingType int8, subscriptionID *int64) string {
+	if c == nil {
+		return ""
+	}
+	facts := *c
+	if c.legacySourceFacts != nil {
+		facts = *c.legacySourceFacts
+	}
+	facts.BillingType, facts.SubscriptionID = billingType, subscriptionID
+	facts.BalanceCost, facts.SubscriptionCost = facts.ActualCost, 0
+	if billingType == BillingTypeSubscription {
+		facts.BalanceCost, facts.SubscriptionCost = 0, facts.ActualCost
+	}
+	return buildLegacyUsageBillingFingerprint(&facts)
+}
+
+func buildLegacyUsageBillingFingerprint(c *UsageBillingCommand) string {
 	if c == nil {
 		return ""
 	}
@@ -175,6 +242,10 @@ type SubscriptionUsageState struct {
 
 type UsageBillingApplyResult struct {
 	Applied              bool
+	BillingType          int8
+	SubscriptionID       *int64
+	SubscriptionGroupID  *int64
+	ActualCost           float64
 	APIKeyQuotaExhausted bool
 	NewBalance           *float64                // post-deduction balance (nil = no balance deduction)
 	BalanceOverdrafted   bool                    // true when the sufficient-balance guard missed and debt was still recorded

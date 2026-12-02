@@ -269,7 +269,7 @@ func (r *usageLogRepository) GetUserUsageTrendByUserID(ctx context.Context, user
 
 // GetUserModelStats 获取指定用户的模型统计
 func (r *usageLogRepository) GetUserModelStats(ctx context.Context, userID int64, startTime, endTime time.Time) (results []ModelStat, err error) {
-	return r.getModelStatsWithFiltersBySource(ctx, startTime, endTime, userID, 0, 0, 0, "", nil, nil, nil, usagestats.ModelSourceRequested, "", nil, nil)
+	return r.getModelStatsWithFiltersBySource(ctx, startTime, endTime, userID, 0, 0, 0, "", nil, nil, nil, usagestats.ModelSourceRequested, "", nil, nil, 0)
 }
 
 // GetUsageTrendWithFilters returns usage trend data with optional filters
@@ -332,10 +332,7 @@ func (r *usageLogRepository) getUsageTrendWithFilters(ctx context.Context, start
 	query, args = appendUsageLogModelQueryFilter(query, args, model, modelSource)
 	query, args = appendRequestTypeOrStreamQueryFilter(query, args, requestType, stream)
 	query, args = appendNativeCompactionV2QueryFilter(query, args, nativeCompactionV2, "")
-	if billingType != nil {
-		query += fmt.Sprintf(" AND billing_type = $%d", len(args)+1)
-		args = append(args, int16(*billingType))
-	}
+	query, args = appendUsageBillingSourceQueryFilter(query, args, billingType, subscriptionGroupID, "")
 	query, args = appendUsageLogBillingModeQueryFilter(query, args, billingMode, "")
 	if upstreamModelMismatch != nil {
 		query += " AND " + upstreamModelMismatchCondition("upstream_model_mismatch", *upstreamModelMismatch)
@@ -441,13 +438,13 @@ func (r *usageLogRepository) getUsageTrendFromAggregates(ctx context.Context, st
 
 // GetModelStatsWithFilters returns model statistics with optional filters
 func (r *usageLogRepository) GetModelStatsWithFilters(ctx context.Context, startTime, endTime time.Time, userID, apiKeyID, accountID, groupID int64, requestType *int16, stream *bool, billingType *int8) (results []ModelStat, err error) {
-	return r.getModelStatsWithFiltersBySource(ctx, startTime, endTime, userID, apiKeyID, accountID, groupID, "", requestType, stream, billingType, usagestats.ModelSourceRequested, "", nil, nil)
+	return r.getModelStatsWithFiltersBySource(ctx, startTime, endTime, userID, apiKeyID, accountID, groupID, "", requestType, stream, billingType, usagestats.ModelSourceRequested, "", nil, nil, 0)
 }
 
 // GetModelStatsWithFiltersBySource returns model statistics with optional filters and model source dimension.
 // source: requested | upstream | mapping.
 func (r *usageLogRepository) GetModelStatsWithFiltersBySource(ctx context.Context, startTime, endTime time.Time, userID, apiKeyID, accountID, groupID int64, requestType *int16, stream *bool, billingType *int8, source string) (results []ModelStat, err error) {
-	return r.getModelStatsWithFiltersBySource(ctx, startTime, endTime, userID, apiKeyID, accountID, groupID, "", requestType, stream, billingType, source, "", nil, nil)
+	return r.getModelStatsWithFiltersBySource(ctx, startTime, endTime, userID, apiKeyID, accountID, groupID, "", requestType, stream, billingType, source, "", nil, nil, 0)
 }
 
 func (r *usageLogRepository) GetModelStatsWithUsageFiltersBySource(ctx context.Context, startTime, endTime time.Time, filters UsageLogFilters, source string) (results []ModelStat, err error) {
@@ -498,10 +495,7 @@ func (r *usageLogRepository) getModelStatsWithFiltersBySource(ctx context.Contex
 	}
 	query, args = appendRequestTypeOrStreamQueryFilter(query, args, requestType, stream)
 	query, args = appendNativeCompactionV2QueryFilter(query, args, nativeCompactionV2, "")
-	if billingType != nil {
-		query += fmt.Sprintf(" AND billing_type = $%d", len(args)+1)
-		args = append(args, int16(*billingType))
-	}
+	query, args = appendUsageBillingSourceQueryFilter(query, args, billingType, subscriptionGroupID, "")
 	query, args = appendUsageLogBillingModeQueryFilter(query, args, billingMode, "")
 	if upstreamModelMismatch != nil {
 		query += " AND " + upstreamModelMismatchCondition("upstream_model_mismatch", *upstreamModelMismatch)
@@ -531,7 +525,10 @@ func (r *usageLogRepository) getModelStatsWithFiltersBySource(ctx context.Contex
 // GetGroupStatsWithFilters returns raw group usage statistics.
 // Administrators opt into display pricing through GetGroupStatsWithUsageFilters.
 func (r *usageLogRepository) GetGroupStatsWithFilters(ctx context.Context, startTime, endTime time.Time, userID, apiKeyID, accountID, groupID int64, requestType *int16, stream *bool, billingType *int8) (results []usagestats.GroupStat, err error) {
-	return r.getGroupStatsWithFilters(ctx, startTime, endTime, userID, apiKeyID, accountID, groupID, "", requestType, stream, billingType, "", nil, nil)
+	return r.GetGroupStatsWithUsageFilters(ctx, startTime, endTime, UsageLogFilters{
+		UserID: userID, APIKeyID: apiKeyID, AccountID: accountID, GroupID: groupID,
+		RequestType: requestType, Stream: stream, BillingType: billingType,
+	})
 }
 
 func (r *usageLogRepository) GetGroupStatsWithUsageFilters(ctx context.Context, startTime, endTime time.Time, filters UsageLogFilters) (results []usagestats.GroupStat, err error) {
@@ -542,8 +539,8 @@ func (r *usageLogRepository) GetGroupStatsWithUsageFilters(ctx context.Context, 
 	groupExpr, groupJoin := resolveGroupDimensionSQL(filters.GroupSource)
 	query := `
 		SELECT
-			COALESCE(ul.group_id, 0) as group_id,
-			COALESCE(g.name, '') as group_name,
+			` + groupExpr + ` as group_id,
+			COALESCE(dimension_group.name, '') as group_name,
 			COUNT(*) as requests,
 			COALESCE(SUM(ul.input_tokens + ul.output_tokens + ul.cache_creation_tokens + ul.cache_read_tokens), 0) as total_tokens,
 			COALESCE(SUM(ul.total_cost), 0) as cost,
@@ -557,38 +554,37 @@ func (r *usageLogRepository) GetGroupStatsWithUsageFilters(ctx context.Context, 
 	`
 
 	args := []any{startTime, endTime}
-	if userID > 0 {
+	if filters.UserID > 0 {
 		query += fmt.Sprintf(" AND ul.user_id = $%d", len(args)+1)
-		args = append(args, userID)
+		args = append(args, filters.UserID)
 	}
-	if apiKeyID > 0 {
+	if filters.APIKeyID > 0 {
 		query += fmt.Sprintf(" AND ul.api_key_id = $%d", len(args)+1)
-		args = append(args, apiKeyID)
+		args = append(args, filters.APIKeyID)
 	}
-	if accountID > 0 {
+	if filters.AccountID > 0 {
 		query += fmt.Sprintf(" AND ul.account_id = $%d", len(args)+1)
-		args = append(args, accountID)
+		args = append(args, filters.AccountID)
 	}
-	if groupID > 0 {
+	if filters.GroupIDSet && filters.GroupID == 0 {
+		query += " AND (ul.group_id IS NULL OR ul.group_id = 0)"
+	} else if filters.GroupID > 0 {
 		query += fmt.Sprintf(" AND ul.group_id = $%d", len(args)+1)
-		args = append(args, groupID)
+		args = append(args, filters.GroupID)
 	}
-	if strings.TrimSpace(model) != "" {
+	if strings.TrimSpace(filters.Model) != "" {
 		modelExpr := resolveModelDimensionExpressionWithAlias(usagestats.ModelSourceRequested, "ul")
 		query += fmt.Sprintf(" AND %s = $%d", modelExpr, len(args)+1)
-		args = append(args, model)
+		args = append(args, filters.Model)
 	}
-	query, args = appendRequestTypeOrStreamQueryFilter(query, args, requestType, stream)
-	query, args = appendNativeCompactionV2QueryFilter(query, args, nativeCompactionV2, "ul")
-	if billingType != nil {
-		query += fmt.Sprintf(" AND ul.billing_type = $%d", len(args)+1)
-		args = append(args, int16(*billingType))
+	query, args = appendRequestTypeOrStreamQueryFilter(query, args, filters.RequestType, filters.Stream)
+	query, args = appendNativeCompactionV2QueryFilter(query, args, filters.NativeCompactionV2, "ul")
+	query, args = appendUsageBillingSourceQueryFilter(query, args, filters.BillingType, filters.SubscriptionGroupID, "ul")
+	query, args = appendUsageLogBillingModeQueryFilter(query, args, filters.BillingMode, "ul")
+	if filters.UpstreamModelMismatch != nil {
+		query += " AND " + upstreamModelMismatchCondition("ul.upstream_model_mismatch", *filters.UpstreamModelMismatch)
 	}
-	query, args = appendUsageLogBillingModeQueryFilter(query, args, billingMode, "ul")
-	if upstreamModelMismatch != nil {
-		query += " AND " + upstreamModelMismatchCondition("ul.upstream_model_mismatch", *upstreamModelMismatch)
-	}
-	query += " GROUP BY ul.group_id, g.name ORDER BY total_tokens DESC"
+	query += " GROUP BY " + groupExpr + ", dimension_group.name ORDER BY total_tokens DESC"
 
 	rows, err := r.sql.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -631,6 +627,10 @@ func (r *usageLogRepository) GetUserBreakdownStats(ctx context.Context, startTim
 		displayCostSQL = accountStatsDisplayCostSQL
 		displayCostJoinSQL = accountStatsDisplayCostJoinSQL
 	}
+	groupJoin := ""
+	if dim.GroupDimensionID != nil {
+		_, groupJoin = resolveGroupDimensionSQL(dim.GroupSource)
+	}
 	query := `
 		SELECT
 			COALESCE(ul.user_id, 0) as user_id,
@@ -651,7 +651,9 @@ func (r *usageLogRepository) GetUserBreakdownStats(ctx context.Context, startTim
 	`
 	args := []any{startTime, endTime}
 
-	if dim.GroupID > 0 {
+	if dim.GroupIDSet && dim.GroupID == 0 {
+		query += " AND (ul.group_id IS NULL OR ul.group_id = 0)"
+	} else if dim.GroupID > 0 {
 		query += fmt.Sprintf(" AND ul.group_id = $%d", len(args)+1)
 		args = append(args, dim.GroupID)
 	}
@@ -680,16 +682,16 @@ func (r *usageLogRepository) GetUserBreakdownStats(ctx context.Context, startTim
 		condition, conditionArgs := buildRequestTypeFilterConditionWithAlias(len(args)+1, *dim.RequestType, "ul")
 		query += " AND " + condition
 		args = append(args, conditionArgs...)
-	}
-	if dim.Stream != nil {
+	} else if dim.Stream != nil {
 		query += fmt.Sprintf(" AND ul.stream = $%d", len(args)+1)
 		args = append(args, *dim.Stream)
 	}
 	query, args = appendNativeCompactionV2QueryFilter(query, args, dim.NativeCompactionV2, "ul")
-	if dim.BillingType != nil {
-		query += fmt.Sprintf(" AND ul.billing_type = $%d", len(args)+1)
-		args = append(args, *dim.BillingType)
+	query, args = appendUsageBillingSourceQueryFilter(query, args, dim.BillingType, dim.SubscriptionGroupID, "ul")
+	if dim.UpstreamModelMismatch != nil {
+		query += " AND " + upstreamModelMismatchCondition("ul.upstream_model_mismatch", *dim.UpstreamModelMismatch)
 	}
+	query, args = appendGroupDimensionQueryFilter(query, args, dim.GroupSource, dim.GroupDimensionID)
 
 	// ORDER BY 列来自固定 allowlist(非用户原样字符串),避免 SQL 注入。
 	orderBy := "actual_cost"
@@ -741,6 +743,33 @@ func (r *usageLogRepository) GetUserBreakdownStats(ctx context.Context, startTim
 // GetAllGroupUsageSummary 返回所有分组在服务端配置时区内的今日、昨日与当前保留记录累计金额。
 func (r *usageLogRepository) GetAllGroupUsageSummary(ctx context.Context, todayStart time.Time) ([]usagestats.GroupUsageSummary, error) {
 	return r.getAllGroupUsageSummaryFromRollups(ctx, todayStart)
+}
+
+// resolveGroupDimensionSQL uses historical attribution without subscription/group status filters.
+// The request-group alias g remains reserved for accountStatsDisplayCostSQL.
+func resolveGroupDimensionSQL(source string) (expression, join string) {
+	if usagestats.NormalizeGroupSource(source) == usagestats.GroupSourceBilling {
+		return `CASE WHEN ul.billing_type = 1 THEN COALESCE(payer_subscription.group_id, ul.group_id, 0) ELSE COALESCE(ul.group_id, 0) END`,
+			`LEFT JOIN user_subscriptions payer_subscription ON payer_subscription.id = ul.subscription_id`
+	}
+	return `COALESCE(ul.group_id, 0)`, ""
+}
+
+func appendGroupDimensionQueryFilter(query string, args []any, source string, dimensionID *int64) (string, []any) {
+	conditions, args := appendGroupDimensionWhereCondition(nil, args, source, dimensionID)
+	if len(conditions) > 0 {
+		query += " AND " + conditions[0]
+	}
+	return query, args
+}
+
+func appendGroupDimensionWhereCondition(conditions []string, args []any, source string, dimensionID *int64) ([]string, []any) {
+	if dimensionID != nil {
+		expression, _ := resolveGroupDimensionSQL(source)
+		conditions = append(conditions, fmt.Sprintf("%s = $%d", expression, len(args)+1))
+		args = append(args, *dimensionID)
+	}
+	return conditions, args
 }
 
 // resolveModelDimensionExpression maps model source type to a safe SQL expression.

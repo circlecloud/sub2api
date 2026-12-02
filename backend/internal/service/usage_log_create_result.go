@@ -1,6 +1,15 @@
 package service
 
-import "errors"
+import (
+	"context"
+	"errors"
+)
+
+// UsageLogBillingResultWriter persists the authoritative source after a first
+// successful billing application. Callers must never invoke it for Applied=false.
+type UsageLogBillingResultWriter interface {
+	CreateBillingResult(ctx context.Context, log *UsageLog) error
+}
 
 type usageLogCreateDisposition int
 

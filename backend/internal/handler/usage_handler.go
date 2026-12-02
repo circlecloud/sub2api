@@ -180,15 +180,10 @@ func (h *UsageHandler) parseUserUsageFilters(c *gin.Context, requireRange bool) 
 		nativeCompactionV2 = &value
 	}
 
-	var billingType *int8
-	if billingTypeStr := strings.TrimSpace(c.Query("billing_type")); billingTypeStr != "" {
-		val, err := strconv.ParseInt(billingTypeStr, 10, 8)
-		if err != nil {
-			response.BadRequest(c, "Invalid billing_type")
-			return nil, false
-		}
-		bt := int8(val)
-		billingType = &bt
+	billingType, subscriptionGroupID, err := service.ParseUsageBillingSource(c.Query("billing_type"), c.Query("subscription_group_id"))
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return nil, false
 	}
 
 	billingMode := strings.TrimSpace(c.Query("billing_mode"))
@@ -249,18 +244,20 @@ func (h *UsageHandler) parseUserUsageFilters(c *gin.Context, requireRange bool) 
 
 	return &userUsageFilters{
 		Filters: usagestats.UsageLogFilters{
-			UserID:             subject.UserID,
-			APIKeyID:           apiKeyID,
-			GroupID:            groupID,
-			Model:              strings.TrimSpace(c.Query("model")),
-			ModelFilterSource:  usagestats.ModelSourceRequested,
-			RequestType:        requestType,
-			Stream:             stream,
-			NativeCompactionV2: nativeCompactionV2,
-			BillingType:        billingType,
-			BillingMode:        billingMode,
-			StartTime:          startPtr,
-			EndTime:            endPtr,
+			UserID:              subject.UserID,
+			APIKeyID:            apiKeyID,
+			GroupID:             groupID,
+			GroupIDSet:          groupIDSet,
+			Model:               strings.TrimSpace(c.Query("model")),
+			ModelFilterSource:   usagestats.ModelSourceRequested,
+			RequestType:         requestType,
+			Stream:              stream,
+			NativeCompactionV2:  nativeCompactionV2,
+			BillingType:         billingType,
+			SubscriptionGroupID: subscriptionGroupID,
+			BillingMode:         billingMode,
+			StartTime:           startPtr,
+			EndTime:             endPtr,
 		},
 		StartTime: derefTime(startPtr),
 		EndTime:   derefTime(endPtr),
@@ -668,6 +665,11 @@ func (h *UsageHandler) DashboardSnapshotV2(c *gin.Context) {
 	if !ok {
 		return
 	}
+	groupSource, err := service.ParseUsageGroupSource(c.Query("group_source"), c.Request.URL.Query().Has("group_source"))
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
 
 	granularity := strings.TrimSpace(c.DefaultQuery("granularity", "day"))
 	if granularity != "hour" {
@@ -710,7 +712,9 @@ func (h *UsageHandler) DashboardSnapshotV2(c *gin.Context) {
 		resp["models"] = userModelStatsFromUsageStats(models)
 	}
 	if includeGroups {
-		groups, err := h.usageService.GetGroupStatsWithFilters(c.Request.Context(), parsed.StartTime, parsed.EndTime, parsed.Filters)
+		groupFilters := parsed.Filters
+		groupFilters.GroupSource = groupSource
+		groups, err := h.usageService.GetGroupStatsWithFilters(c.Request.Context(), parsed.StartTime, parsed.EndTime, groupFilters)
 		if err != nil {
 			response.ErrorFrom(c, err)
 			return
