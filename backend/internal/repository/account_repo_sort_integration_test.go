@@ -4,13 +4,103 @@ package repository
 
 import (
 	"fmt"
+	"sort"
 	"time"
+
+	dbaccount "github.com/Wei-Shaw/sub2api/ent/account"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
+func (s *AccountRepoSuite) TestListWithFilters_SortUsage7dCanonicalExcelResources() {
+	type expectedRow struct {
+		id        int64
+		remaining *float64
+	}
+	var expected []expectedRow
+	for _, parentType := range []string{service.AccountTypeOAuth, service.AccountTypeWeb} {
+		for _, tc := range []struct {
+			name      string
+			used      any
+			present   bool
+			remaining *float64
+		}{
+			{name: "high-usage", used: 85.0, present: true, remaining: float64Pointer(15)},
+			{name: "low-usage", used: 20.0, present: true, remaining: float64Pointer(80)},
+			{name: "zero-usage", used: 0.0, present: true, remaining: float64Pointer(100)},
+			{name: "missing-canonical"},
+			{name: "null-canonical", present: true},
+		} {
+			// Historical fields deliberately disagree with the canonical value.
+			extra := map[string]any{
+				"openai_oauth_codex_7d_used_percent": 99.0,
+				"openai_oauth_7d_used_percent":       98.0,
+			}
+			if tc.present {
+				extra["codex_7d_used_percent"] = tc.used
+			}
+			parent := mustCreateAccount(s.T(), s.client, &service.Account{
+				Name: parentType + "-" + tc.name, Platform: service.PlatformOpenAI, Type: parentType, Extra: extra,
+			})
+			// Parent linkage and Excel protocol must satisfy the database constraint atomically.
+			shadow, err := s.client.Account.Create().
+				SetName("excel-" + parent.Name).SetPlatform(service.PlatformOpenAI).SetType(service.AccountTypeOAuth).
+				SetParentAccountID(parent.ID).SetUpstreamProtocol(dbaccount.UpstreamProtocolExcel).
+				SetQuotaDimension(dbaccount.QuotaDimensionGlobal).SetCredentials(map[string]any{}).
+				SetExtra(map[string]any{"codex_7d_used_percent": 97.0, "openai_oauth_codex_7d_used_percent": 96.0}).
+				Save(s.ctx)
+			s.Require().NoError(err)
+			parentRemaining := tc.remaining
+			if parentType == service.AccountTypeWeb {
+				// The Web row represents ChatGPT; only its Excel projection uses Codex.
+				parentRemaining = nil
+			}
+			expected = append(expected, expectedRow{parent.ID, parentRemaining}, expectedRow{shadow.ID, tc.remaining})
+		}
+	}
 
+	for _, order := range []string{"asc", "desc"} {
+		want := append([]expectedRow(nil), expected...)
+		sort.Slice(want, func(i, j int) bool {
+			a, b := want[i], want[j]
+			if a.remaining == nil || b.remaining == nil {
+				if a.remaining != nil {
+					return true
+				}
+				if b.remaining != nil {
+					return false
+				}
+			} else if *a.remaining != *b.remaining {
+				if order == "desc" {
+					return *a.remaining > *b.remaining
+				}
+				return *a.remaining < *b.remaining
+			}
+			return a.id > b.id // Existing deterministic secondary order.
+		})
+		for _, pageSize := range []int{3, len(want)} {
+			var gotIDs []int64
+			for page := 1; page <= (len(want)+pageSize-1)/pageSize; page++ {
+				accounts, result, err := s.repo.ListWithFilters(s.ctx, pagination.PaginationParams{
+					Page: page, PageSize: pageSize, SortBy: "usage_7d_remaining", SortOrder: order,
+				}, service.AccountListFilters{})
+				s.Require().NoError(err, "%s page=%d size=%d", order, page, pageSize)
+				s.Require().Equal(int64(len(want)), result.Total)
+				for _, account := range accounts {
+					gotIDs = append(gotIDs, account.ID)
+				}
+			}
+			wantIDs := make([]int64, len(want))
+			for i, row := range want {
+				wantIDs[i] = row.id
+			}
+			s.Require().Equal(wantIDs, gotIDs, "%s size=%d: sorting must precede pagination; NULL stays last and zero stays numeric", order, pageSize)
+		}
+	}
+}
+
+func float64Pointer(value float64) *float64 { return &value }
 
 func (s *AccountRepoSuite) TestList_DefaultSortByNameAsc() {
 	mustCreateAccount(s.T(), s.client, &service.Account{Name: "z-account"})

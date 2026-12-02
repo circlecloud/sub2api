@@ -395,6 +395,7 @@ const accountListGroupUngroupedQueryValue = "ungrouped"
 
 func (h *AccountHandler) accountResponseFromService(account *service.Account) *dto.Account {
 	out := dto.AccountFromService(account)
+	restoreExcelResponseCredentials(out, account)
 	if h != nil && h.ollamaCloudUsage != nil && out != nil {
 		h.ollamaCloudUsage.EnrichState(out.OllamaCloudUsage)
 	}
@@ -403,6 +404,7 @@ func (h *AccountHandler) accountResponseFromService(account *service.Account) *d
 
 func (h *AccountHandler) accountListResponseFromService(account *service.Account) *dto.Account {
 	out := dto.AccountFromServiceShallow(account)
+	restoreExcelResponseCredentials(out, account)
 	if out != nil && account != nil {
 		out.Proxy = dto.ProxyFromService(account.Proxy)
 	}
@@ -416,19 +418,35 @@ func (h *AccountHandler) isSimpleMode() bool {
 	return h != nil && h.cfg != nil && h.cfg.RunMode == config.RunModeSimple
 }
 
-func (h *AccountHandler) buildAccountResponseWithRuntime(ctx context.Context, account *service.Account) AccountWithConcurrency {
+func (h *AccountHandler) writeAccountResponseWithRuntime(c *gin.Context, account *service.Account) {
+	item, err := h.buildAccountResponseWithRuntime(c.Request.Context(), account)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, item)
+}
+
+func (h *AccountHandler) buildAccountResponseWithRuntime(ctx context.Context, account *service.Account) (AccountWithConcurrency, error) {
+	parents := h.loadShadowRuntimeParents(ctx, []*service.Account{account})
+	account = excelRuntimeDisplayAccount(account, parents)
 	item := AccountWithConcurrency{
 		Account:            h.accountResponseFromService(account),
 		simpleMode:         h.isSimpleMode(),
 		CurrentConcurrency: 0,
 	}
 	if account == nil {
-		return item
+		return item, nil
 	}
 
 	if h.concurrencyService != nil {
-		if counts, err := h.concurrencyService.GetAccountConcurrencyBatch(ctx, []int64{account.ID}); err == nil {
-			item.CurrentConcurrency = counts[account.ID]
+		if counts, err := h.concurrencyService.GetAccountConcurrencyBatch(ctx, []int64{account.SchedulingAccountID()}); err == nil {
+			item.CurrentConcurrency = counts[account.SchedulingAccountID()]
+		}
+	}
+	if _, configured := account.EffectiveProxyPoolConfig(); configured && h.proxyResolver != nil {
+		if summary, err := h.proxyResolver.AccountProxyPoolAssignmentSnapshot(ctx, account); err == nil {
+			item.ProxyPoolAssignment = &summary
 		}
 	}
 
@@ -458,9 +476,10 @@ func (h *AccountHandler) buildAccountResponseWithRuntime(ctx context.Context, ac
 		}
 	}
 
-	h.enrichShadowParents(ctx, []AccountWithConcurrency{item})
+	items := []AccountWithConcurrency{item}
+	enrichShadowParentInfo(items, parents)
 
-	return item
+	return items[0], nil
 }
 
 // scoreOpenAIAccountSchedulerPool 对池内 OpenAI 账号计算调度分数快照。
@@ -517,12 +536,13 @@ func (h *AccountHandler) fetchOpenAIAccountLoadMap(ctx context.Context, openAIAc
 		if account == nil {
 			continue
 		}
-		if _, ok := seen[account.ID]; ok {
+		resourceID := account.SchedulingAccountID()
+		if _, ok := seen[resourceID]; ok {
 			continue
 		}
-		seen[account.ID] = struct{}{}
+		seen[resourceID] = struct{}{}
 		loadReq = append(loadReq, service.AccountWithConcurrency{
-			ID:             account.ID,
+			ID:             resourceID,
 			MaxConcurrency: account.EffectiveLoadFactor(),
 		})
 	}
@@ -592,6 +612,8 @@ func (h *AccountHandler) buildOpenAIAccountSchedulerScores(
 			groupPools[gid] = pool
 		}
 	}
+
+	filterPool, groupPools = h.projectExcelSchedulerPools(ctx, filterPool, groupPools)
 
 	loadUnion := make([]*service.Account, 0, len(filterPool))
 	collectOpenAIAccounts := func(pool []service.Account) {
@@ -893,10 +915,23 @@ func (h *AccountHandler) List(c *gin.Context) {
 		}
 	}
 
-	// Get current concurrency counts for all accounts
-	accountIDs := make([]int64, len(accounts))
-	for i, acc := range accounts {
-		accountIDs[i] = acc.ID
+	parentAccounts := make([]*service.Account, len(accounts))
+	for i := range accounts {
+		parentAccounts[i] = &accounts[i]
+	}
+	parents := h.loadShadowRuntimeParents(c.Request.Context(), parentAccounts)
+	accounts = projectExcelRuntimeAccounts(accounts, parents)
+
+	// Query each route's independent scheduling counters once.
+	accountIDs := make([]int64, 0, len(accounts))
+	seenResources := make(map[int64]struct{}, len(accounts))
+	for i := range accounts {
+		resourceID := accounts[i].SchedulingAccountID()
+		if _, exists := seenResources[resourceID]; exists {
+			continue
+		}
+		seenResources[resourceID] = struct{}{}
+		accountIDs = append(accountIDs, resourceID)
 	}
 
 	concurrencyCounts := make(map[int64]int)
@@ -1010,7 +1045,7 @@ func (h *AccountHandler) List(c *gin.Context) {
 		item := AccountWithConcurrency{
 			Account:            accountResponse,
 			simpleMode:         h.isSimpleMode(),
-			CurrentConcurrency: concurrencyCounts[acc.ID],
+			CurrentConcurrency: concurrencyCounts[acc.SchedulingAccountID()],
 			SchedulerScore:     schedulerScores[acc.ID],
 			SchedulerScores:    schedulerGroupScores[acc.ID],
 		}
@@ -1044,7 +1079,7 @@ func (h *AccountHandler) List(c *gin.Context) {
 		result[i] = item
 	}
 
-	h.enrichShadowParents(c.Request.Context(), result)
+	enrichShadowParentInfo(result, parents)
 
 	if lite {
 		compact := make([]AccountListItemWithConcurrency, len(result))
@@ -1171,7 +1206,11 @@ func (h *AccountHandler) GetByID(c *gin.Context) {
 		}
 	}
 
-	result := h.buildAccountResponseWithRuntime(c.Request.Context(), account)
+	result, err := h.buildAccountResponseWithRuntime(c.Request.Context(), account)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
 	if h.accountTestService != nil && account != nil && account.IsGrok() {
 		result.GrokModelDiagnostics = h.accountTestService.GetGrokModelDiagnostics(c.Request.Context(), account)
 	}
@@ -1342,7 +1381,7 @@ func (h *AccountHandler) Create(c *gin.Context) {
 		h.adminService.ForceAntigravityPrivacy(ctx, account)
 		// OpenAI OAuth: 新账号直接设置隐私
 		h.adminService.ForceOpenAIPrivacy(ctx, account)
-		return h.buildAccountResponseWithRuntime(ctx, account), nil
+		return h.buildAccountResponseWithRuntime(ctx, account)
 	})
 	if err != nil {
 		// 检查是否为混合渠道错误
@@ -1395,7 +1434,7 @@ func (h *AccountHandler) Duplicate(c *gin.Context) {
 			if execErr != nil {
 				return nil, execErr
 			}
-			return h.buildAccountResponseWithRuntime(ctx, account), nil
+			return h.buildAccountResponseWithRuntime(ctx, account)
 		},
 	)
 	if err != nil {
@@ -1406,7 +1445,7 @@ func (h *AccountHandler) Duplicate(c *gin.Context) {
 				slog.Warn("account_duplicate_recovery_failed", "account_id", accountID, "actor_scope", actorScope, "reason", reason, "error", recoverErr)
 			} else if recovered != nil {
 				c.Header("X-Idempotency-Recovered", "true")
-				response.Success(c, h.buildAccountResponseWithRuntime(c.Request.Context(), recovered))
+				h.writeAccountResponseWithRuntime(c, recovered)
 				return
 			}
 		}
@@ -1506,7 +1545,7 @@ func (h *AccountHandler) Update(c *gin.Context) {
 		h.scheduleOpenAIResponsesProbe(account)
 	}
 
-	response.Success(c, h.buildAccountResponseWithRuntime(c.Request.Context(), account))
+	h.writeAccountResponseWithRuntime(c, account)
 }
 
 // scheduleOpenAIResponsesProbe 异步触发 OpenAI APIKey 账号的 Responses API 能力探测。
@@ -1675,7 +1714,7 @@ func (h *AccountHandler) RecoverState(c *gin.Context) {
 		return
 	}
 
-	response.Success(c, h.buildAccountResponseWithRuntime(c.Request.Context(), account))
+	h.writeAccountResponseWithRuntime(c, account)
 }
 
 // SyncFromCRS handles syncing accounts from claude-relay-service (CRS)
@@ -1734,7 +1773,32 @@ func (h *AccountHandler) PreviewFromCRS(c *gin.Context) {
 // refreshSingleAccount refreshes credentials for a single OAuth account.
 // Returns (updatedAccount, warning, error) where warning is used for Antigravity ProjectIDMissing scenario.
 func (h *AccountHandler) refreshSingleAccount(ctx context.Context, account *service.Account) (*service.Account, string, error) {
-	if !account.IsOAuth() {
+	if account.IsOpenAISiwc() {
+		if adminaccess.RestrictedFromContext(ctx) != nil {
+			return nil, "", infraerrors.Forbidden("OPENAI_SIWC_ADMIN_REQUIRED", "SIWC credential refresh requires an administrator")
+		}
+		updated, err := h.openaiOAuthService.RefreshSIWCAccount(ctx, account.ID)
+		return updated, "", err
+	}
+	if account.IsBasispointsExcelShadow() {
+		parent, err := excelCredentialOwner(ctx, h.adminService, account)
+		if err != nil {
+			return nil, "", err
+		}
+		_, warning, err := h.refreshSingleAccount(ctx, parent)
+		if err != nil {
+			return nil, warning, err
+		}
+		return account, warning, nil
+	}
+	if account.IsFireFlyAdobe() {
+		if _, err := h.fireFlyAdobeAuth.EnsureIdentity(ctx, account.ID, true); err != nil {
+			return nil, "", err
+		}
+		updated, err := h.adminService.GetAccount(ctx, account.ID)
+		return updated, "", err
+	}
+	if !account.IsOAuth() && !service.IsOpenAIWebAccount(account) {
 		return nil, "", infraerrors.BadRequest("NOT_OAUTH", "cannot refresh non-OAuth account")
 	}
 	// spark 影子凭据由母账号管理、自身恒空,刷新无意义且会先打上游;在调用上游前早拒
@@ -1903,15 +1967,20 @@ func (h *AccountHandler) Refresh(c *gin.Context) {
 	}
 
 	if warning == "missing_project_id_temporary" {
+		item, err := h.buildAccountResponseWithRuntime(c.Request.Context(), updatedAccount)
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
 		response.Success(c, gin.H{
-			"account": h.buildAccountResponseWithRuntime(c.Request.Context(), updatedAccount),
+			"account": item,
 			"message": "Token refreshed successfully, but project_id could not be retrieved (will retry automatically)",
 			"warning": "missing_project_id_temporary",
 		})
 		return
 	}
 
-	response.Success(c, h.buildAccountResponseWithRuntime(c.Request.Context(), updatedAccount))
+	h.writeAccountResponseWithRuntime(c, updatedAccount)
 }
 
 // ApplyOAuthCredentialsRequest is the payload for persisting re-authorized OAuth credentials.
@@ -1954,7 +2023,38 @@ func (h *AccountHandler) ApplyOAuthCredentials(c *gin.Context) {
 		response.NotFound(c, "Account not found")
 		return
 	}
-	if !existing.IsOAuth() {
+	responseAccount := existing
+	if existing.IsCredentialShadow() && !existing.IsBasispointsExcelShadow() {
+		response.BadRequest(c, "Cannot reauthorize this shadow account")
+		return
+	}
+	if existing.IsBasispointsExcelShadow() {
+		existing, err = excelCredentialOwner(ctx, h.adminService, existing)
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		accountID = existing.ID
+		req.Type = existing.Type
+		// Reauthorization through a route may only update shared authentication.
+		// Never merge the shadow's routing, headers or scheduling settings into its parent.
+		authentication := make(map[string]any)
+		for _, key := range []string{"access_token", "refresh_token", "id_token", "expires_at", "token_type", "client_id", "email", "chatgpt_account_id", "chatgpt_user_id", "organization_id", "plan_type", "subscription_expires_at", "chatgpt_account_is_fedramp"} {
+			if value, ok := req.Credentials[key]; ok {
+				authentication[key] = value
+			}
+		}
+		req.Credentials = authentication
+		metadata := make(map[string]any)
+		for _, key := range []string{"email", "plan_type", "subscription_expires_at"} {
+			if value, ok := req.Extra[key]; ok {
+				metadata[key] = value
+			}
+		}
+		req.Extra = metadata
+	}
+	isWebAccount := service.IsOpenAIWebAccount(existing)
+	if !existing.IsOAuth() && !isWebAccount {
 		response.ErrorFrom(c, infraerrors.BadRequest("NOT_OAUTH", "cannot apply oauth credentials to non-OAuth account"))
 		return
 	}
@@ -2074,7 +2174,7 @@ func (h *AccountHandler) ClearError(c *gin.Context) {
 		}
 	}
 
-	response.Success(c, h.buildAccountResponseWithRuntime(c.Request.Context(), account))
+	h.writeAccountResponseWithRuntime(c, account)
 }
 
 // RevertProxyFallback handles reverting account proxy to original before fallback.
@@ -2354,14 +2454,38 @@ func (h *AccountHandler) BatchRefresh(c *gin.Context) {
 		}
 	}
 
+	type refreshResult struct {
+		once    sync.Once
+		warning string
+		err     error
+	}
+	resources := make(map[int64]*refreshResult)
+	for _, account := range accounts {
+		if account == nil {
+			continue
+		}
+		id := account.ID
+		if account.IsBasispointsExcelShadow() {
+			id = *account.ParentAccountID
+		}
+		if resources[id] == nil {
+			resources[id] = &refreshResult{}
+		}
+	}
 	// 注意：所有 goroutine 必须 return nil，避免 errgroup cancel 其他并发任务
 	for _, account := range accounts {
 		acc := account // 闭包捕获
 		if acc == nil {
 			continue
 		}
+		resourceID := acc.ID
+		if acc.IsBasispointsExcelShadow() {
+			resourceID = *acc.ParentAccountID
+		}
+		result := resources[resourceID]
 		g.Go(func() error {
-			_, warning, err := h.refreshSingleAccount(gctx, acc)
+			result.once.Do(func() { _, result.warning, result.err = h.refreshSingleAccount(gctx, acc) })
+			warning, err := result.warning, result.err
 			mu.Lock()
 			if err != nil {
 				failedCount++
@@ -2771,7 +2895,12 @@ func toServiceBulkUpdateAccountFilters(filters *BulkUpdateAccountFilters) (*serv
 	if err != nil {
 		return nil, err
 	}
+	shadowType, err := service.ParseAccountShadowTypeFilter(string(filters.ShadowType))
+	if err != nil {
+		return nil, err
+	}
 	return &service.AccountBulkFilter{
+		ShadowType:      shadowType,
 		OpenAIPlanType:  openAIPlanType,
 		Platform:        strings.TrimSpace(filters.Platform),
 		AccountType:     strings.TrimSpace(filters.Type),
@@ -2986,7 +3115,7 @@ func (h *AccountHandler) ClearRateLimit(c *gin.Context) {
 		return
 	}
 
-	response.Success(c, h.buildAccountResponseWithRuntime(c.Request.Context(), account))
+	h.writeAccountResponseWithRuntime(c, account)
 }
 
 // ResetQuota handles resetting account quota usage
@@ -3009,7 +3138,7 @@ func (h *AccountHandler) ResetQuota(c *gin.Context) {
 		return
 	}
 
-	response.Success(c, h.buildAccountResponseWithRuntime(c.Request.Context(), account))
+	h.writeAccountResponseWithRuntime(c, account)
 }
 
 // GetTempUnschedulable handles getting temporary unschedulable status
@@ -3185,7 +3314,7 @@ func (h *AccountHandler) SetSchedulable(c *gin.Context) {
 		return
 	}
 
-	response.Success(c, h.buildAccountResponseWithRuntime(c.Request.Context(), account))
+	h.writeAccountResponseWithRuntime(c, account)
 }
 
 // GetAvailableModels handles getting available models for an account
@@ -3206,71 +3335,39 @@ func (h *AccountHandler) GetAvailableModels(c *gin.Context) {
 	h.respondAvailableModels(c, account)
 }
 
+type accountTestAvailableModelItem struct {
+	availableModelItem
+	GeminiImageCapabilities *service.GeminiImageCapabilities `json:"gemini_image_capabilities,omitempty"`
+}
+
+func (h *AccountHandler) respondAccountTestAvailableModels(c *gin.Context, account *service.Account, items []availableModelItem) {
+	ids := make([]string, len(items))
+	for i := range items {
+		ids[i] = items[i].ID
+	}
+	capabilities, err := service.AccountTestGeminiImageCapabilities(c.Request.Context(), h.settingService, account, ids)
+	if err != nil {
+		response.InternalError(c, "Failed to load model directory: "+err.Error())
+		return
+	}
+	result := make([]accountTestAvailableModelItem, len(items))
+	for i := range items {
+		result[i] = accountTestAvailableModelItem{availableModelItem: items[i], GeminiImageCapabilities: capabilities[items[i].ID]}
+	}
+	response.Success(c, result)
+}
+
 func (h *AccountHandler) respondAvailableModels(c *gin.Context, account *service.Account) {
-	// Handle OpenAI accounts
-	if account.IsOpenAI() {
-		// Prefer the shared, account-keyed upstream catalog. If discovery fails,
-		// retain the legacy local catalog below so the test dialog remains usable.
-		if h.accountTestService != nil {
-			if models, fetchErr := h.accountTestService.FetchOpenAIAccountModels(c.Request.Context(), account); fetchErr == nil {
-				response.Success(c, models)
-				return
-			}
-		}
-		// OpenAI 自动透传会绕过常规模型改写，测试/模型列表也应回落到默认模型集。
-		if account.IsOpenAIPassthroughEnabled() {
-			response.Success(c, openai.DefaultModels)
-			return
-		}
-
-		mapping := account.GetModelMapping()
-		if len(mapping) == 0 {
-			response.Success(c, openai.DefaultModels)
-			return
-		}
-
-		// Return mapped models
-		var models []openai.Model
-		for requestedModel := range mapping {
-			var found bool
-			for _, dm := range openai.DefaultModels {
-				if dm.ID == requestedModel {
-					models = append(models, dm)
-					found = true
-					break
-				}
-			}
-			if !found {
-				models = append(models, openai.Model{
-					ID:          requestedModel,
-					Object:      "model",
-					Type:        "model",
-					DisplayName: requestedModel,
-				})
-			}
-		}
-		response.Success(c, models)
+	if account.IsBasispointsExcelShadow() {
+		account = service.ProjectAccountsForModelInventory(c.Request.Context(), h.settingService, []*service.Account{account}, h.adminService.GetAccount)[0]
+		response.Success(c, h.buildAvailableModelsForAccount(account))
 		return
 	}
 
-	// Handle Gemini accounts
-	if account.IsGemini() {
-		// Consumer Google One OAuth still uses the legacy Gemini CLI / Code
-		// Assist channel. Do not advertise newer 3.x or image models that the
-		// channel cannot serve.
-		if account.IsOAuth() {
-			if account.IsGeminiGoogleOne() {
-				response.Success(c, geminicli.GoogleOneModels)
-				return
-			}
-			response.Success(c, geminicli.DefaultModels)
-			return
-		}
-
-		// For API Key accounts: return models based on model_mapping
-		mapping := account.GetModelMapping()
-		if len(mapping) == 0 {
-			response.Success(c, geminicli.DefaultModels)
+	if account.Platform == service.PlatformKiro && strings.EqualFold(strings.TrimSpace(c.Query("refresh")), "true") && h.kiroModelService != nil {
+		models, err := h.kiroModelService.FetchAvailableModelsForAccount(c.Request.Context(), account)
+		if err != nil {
+			response.InternalError(c, "Failed to refresh Kiro models: "+err.Error())
 			return
 		}
 		items := service.KiroAvailableModelDescriptorsFromModels(c.Request.Context(), h.settingService, account, models)
@@ -3292,15 +3389,17 @@ func (h *AccountHandler) respondAvailableModels(c *gin.Context, account *service
 			response.InternalError(c, "Failed to load model directory: "+err.Error())
 			return
 		}
+		h.respondAccountTestAvailableModels(c, account, availableModelItemsFromDescriptors(items))
+		return
+	}
 
-		defaultByID := make(map[string]xai.Model, len(defaultModels))
-		for _, model := range defaultModels {
-			defaultByID[model.ID] = model
-		}
-
-		requestedModels := make([]string, 0, len(mapping))
-		for requestedModel := range mapping {
-			requestedModels = append(requestedModels, requestedModel)
+	// OAuth/Web catalogs follow Free/Paid settings; refresh returns candidates without the whitelist.
+	if service.IsOpenAIModelListAccount(account) && !account.IsOpenAIFireFly() {
+		var items []service.AvailableModelDescriptor
+		if strings.EqualFold(strings.TrimSpace(c.Query("refresh")), "true") {
+			items = service.AccountModelCandidateDescriptors(c.Request.Context(), h.settingService, account)
+		} else {
+			items = service.AccountAvailableModelDescriptors(c.Request.Context(), h.settingService, account)
 		}
 		response.Success(c, availableModelItemsFromDescriptors(items))
 		return
@@ -3542,10 +3641,10 @@ func (h *AccountHandler) SetPrivacy(c *gin.Context) {
 			account.Extra = make(map[string]any)
 		}
 		account.Extra["privacy_mode"] = mode
-		response.Success(c, h.buildAccountResponseWithRuntime(c.Request.Context(), account))
+		h.writeAccountResponseWithRuntime(c, account)
 		return
 	}
-	response.Success(c, h.buildAccountResponseWithRuntime(c.Request.Context(), updated))
+	h.writeAccountResponseWithRuntime(c, updated)
 }
 
 // RefreshTier handles refreshing Google One tier for a single account

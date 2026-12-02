@@ -22,6 +22,18 @@ import (
 
 // UpdateSettingsRequest 更新设置请求
 type UpdateSettingsRequest struct {
+	OpenAIExcelTempUnschedulableRules *service.OpenAIExcelTempUnschedulableRulesInput `json:"openai_excel_temp_unschedulable_rules"`
+
+	OpenAIExcelFastBillingEnabled      *bool     `json:"openai_excel_fast_billing_enabled"`
+	OpenAIExcelFastBillingModels       *[]string `json:"openai_excel_fast_billing_models"`
+	OpenAIExcelFreeModels              *[]string `json:"openai_excel_free_models"`
+	OpenAIExcelPaidModels              *[]string `json:"openai_excel_paid_models"`
+	OpenAIExcelContextCompactThreshold *int      `json:"openai_excel_context_compact_threshold" binding:"omitempty,min=1"`
+	OpenAIExcelRetryIntervals          *[]int    `json:"openai_excel_retry_intervals" binding:"omitempty,max=10,dive,min=1,max=300"`
+	OpenAIExcelRetryStatusCodes        *[]int    `json:"openai_excel_retry_status_codes" binding:"omitempty,max=20,dive,min=400,max=599"`
+	OpenAIExcelRetrySSEErrorCodes      *[]string `json:"openai_excel_retry_sse_error_codes" binding:"omitempty,max=20"`
+	OpenAIExcelBlankDeltaThreshold     *int      `json:"openai_excel_blank_delta_threshold" binding:"omitempty,min=1,max=10000"`
+	OpenAIExcelBlankDeltaAction        *string   `json:"openai_excel_blank_delta_action" binding:"omitempty,oneof=error complete_tools"`
 	// 注册设置
 	RegistrationEnabled                 bool                         `json:"registration_enabled"`
 	EmailVerifyEnabled                  bool                         `json:"email_verify_enabled"`
@@ -2283,6 +2295,17 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	passkeyConfigured, passkeyRPID, passkeyRPOrigins := h.settingService.PasskeyConfiguration()
 
 	payload := dto.SystemSettings{
+		OpenAIExcelFreeModels:                                  append([]string{}, updatedSettings.OpenAIExcelFreeModels...),
+		OpenAIExcelPaidModels:                                  append([]string{}, updatedSettings.OpenAIExcelPaidModels...),
+		OpenAIExcelFastBillingEnabled:                          updatedSettings.OpenAIExcelFastBillingEnabled,
+		OpenAIExcelFastBillingModels:                           updatedSettings.OpenAIExcelFastBillingModels,
+		OpenAIExcelContextCompactThreshold:                     updatedSettings.OpenAIExcelContextCompactThreshold,
+		OpenAIExcelRetryIntervals:                              append([]int{}, updatedSettings.OpenAIExcelRetryIntervals...),
+		OpenAIExcelRetryStatusCodes:                            append([]int{}, updatedSettings.OpenAIExcelRetryStatusCodes...),
+		OpenAIExcelRetrySSEErrorCodes:                          append([]string{}, updatedSettings.OpenAIExcelRetrySSEErrorCodes...),
+		OpenAIExcelTempUnschedulableRules:                      cloneAdminOpenAIExcelTempUnschedulableRules(updatedSettings.OpenAIExcelTempUnschedulableRules),
+		OpenAIExcelBlankDeltaThreshold:                         updatedSettings.OpenAIExcelBlankDeltaThreshold,
+		OpenAIExcelBlankDeltaAction:                            updatedSettings.OpenAIExcelBlankDeltaAction,
 		OpenAIModelRouterBlock:                                 updatedSettings.OpenAIModelRouterBlock.Clone(),
 		FrontendAccessVerificationEnabled:                      updatedSettings.FrontendAccessVerificationEnabled,
 		RegistrationEnabled:                                    updatedSettings.RegistrationEnabled,

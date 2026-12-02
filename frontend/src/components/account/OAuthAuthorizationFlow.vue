@@ -1224,9 +1224,12 @@ watch(authCodeInput, (newVal) => {
   if (trimmed.includes('code=')) {
     try {
       // Try to parse as URL
-      const url = trimmed.includes('?') ? new URL(trimmed) : new URL(`http://localhost/callback?${trimmed.replace(/^\?/, '')}`)
-      const code = url.searchParams.get('code')
-      const stateParam = url.searchParams.get('state')
+      const url = trimmed.includes('?') || /^[a-z][a-z\d+.-]*:\/\//i.test(trimmed)
+        ? new URL(trimmed)
+        : new URL(`http://localhost/callback?${trimmed.replace(/^[?#]/, '')}`)
+      const fragmentParams = new URLSearchParams(url.hash.replace(/^#/, ''))
+      const code = url.searchParams.get('code') || fragmentParams.get('code')
+      const stateParam = url.searchParams.get('state') || fragmentParams.get('state')
       if ((props.platform === 'openai' || props.platform === 'gemini' || props.platform === 'antigravity' || props.platform === 'grok') && stateParam) {
         oauthState.value = stateParam
       }
@@ -1236,8 +1239,8 @@ watch(authCodeInput, (newVal) => {
       }
     } catch {
       // If URL parsing fails, try regex extraction
-      const match = trimmed.match(/[?&]code=([^&]+)/)
-      const stateMatch = trimmed.match(/[?&]state=([^&]+)/)
+      const match = trimmed.match(/[?#&]code=([^&#]+)/)
+      const stateMatch = trimmed.match(/[?#&]state=([^&#]+)/)
       if ((props.platform === 'openai' || props.platform === 'gemini' || props.platform === 'antigravity' || props.platform === 'grok') && stateMatch && stateMatch[1]) {
         oauthState.value = stateMatch[1]
       }

@@ -29,6 +29,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/kiro"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
@@ -193,6 +194,14 @@ func (s *AccountTestService) SetOpenAIGatewayService(gateway *OpenAIGatewayServi
 // It only fills picker-only gaps (local display-name fallbacks, OAuth image choices)
 // on its own copy; the shared catalog and its cache stay untouched.
 func (s *AccountTestService) FetchOpenAIAccountModels(ctx context.Context, account *Account) ([]openai.Model, error) {
+	if account != nil && account.IsBasispointsExcelShadow() {
+		ids := s.excelLocalModelInventory(ctx, account)
+		models := make([]openai.Model, 0, len(ids))
+		for _, id := range ids {
+			models = append(models, openai.Model{ID: id, Type: "model", DisplayName: id})
+		}
+		return models, nil
+	}
 	if s == nil || s.openaiGatewayService == nil {
 		return nil, errors.New("OpenAI model discovery service is unavailable")
 	}
@@ -845,7 +854,7 @@ func (s *AccountTestService) testClaudeAccountConnection(c *gin.Context, account
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := readAccountTestResponseBody(c, resp.Body)
 		errMsg := fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body))
 
 		// 403 表示账号被上游封禁，标记为 error 状态
@@ -917,7 +926,7 @@ func (s *AccountTestService) testClaudeVertexServiceAccountConnection(c *gin.Con
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := readAccountTestResponseBody(c, resp.Body)
 		errMsg := fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body))
 		if resp.StatusCode == http.StatusForbidden {
 			_ = s.accountRepo.SetError(ctx, account.ID, accountTestStoredError(c, errMsg))
@@ -1059,6 +1068,10 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	if account.IsBasispointsExcelShadow() && isOpenAIImageAnimatedOrVectorFormat(options.OutputFormat) {
 		return s.sendErrorAndEnd(c, "GIF/SVG output requires the native Images endpoint")
 	}
+	if account.IsBasispointsExcelShadow() {
+		return s.testExcelAccountConnection(c, account, modelID, prompt, mode, opts...)
+	}
+	ctx := c.Request.Context()
 	input, err := prepareAccountTestTextInput(prompt, options)
 	if err != nil {
 		return s.sendErrorAndEnd(c, err.Error())
@@ -1245,6 +1258,7 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to prepare account test: %s", err.Error()))
 	}
 
+	rememberAccountTestSecrets(c, req, proxyURL)
 	resp, err := s.doOpenAIAccountTestUpstream(req, proxyURL, account, true)
 	if err != nil {
 		return s.sendAccountTestRequestError(c, fmt.Sprintf("Request failed: %s", err))
@@ -1262,7 +1276,7 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := readAccountTestResponseBody(c, resp.Body)
 		body = redactAgentIdentitySensitiveBodyForAccount(ctx, s.accountRepo, credentialAccount, body)
 		if !agentIdentityTaskRecoveryWasTried(ctx) && credentialAccount.IsOpenAIAgentIdentity() && isAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, body) {
 			expectedTaskID := credentialAccount.GetCredential("task_id")
@@ -1518,7 +1532,7 @@ func (s *AccountTestService) observeGrokTestResponse(ctx context.Context, accoun
 	// for the user-facing test result.
 	var responseBody []byte
 	if resp.StatusCode >= http.StatusBadRequest && resp.Body != nil {
-		responseBody, _ = io.ReadAll(resp.Body)
+		responseBody, _ = io.ReadAll(io.LimitReader(resp.Body, resolveUpstreamResponseReadLimit(s.cfg)+1))
 		_ = resp.Body.Close()
 		resp.Body = io.NopCloser(bytes.NewReader(responseBody))
 	}
@@ -1827,7 +1841,7 @@ func (s *AccountTestService) testGrokVideoGeneration(c *gin.Context, ctx context
 	defer func() { _ = resp.Body.Close() }()
 	s.observeGrokTestResponse(ctx, account, resp)
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := readAccountTestResponseBody(c, resp.Body)
 	if err != nil {
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to read Grok video response: %s", err.Error()))
 	}
@@ -1865,7 +1879,7 @@ func (s *AccountTestService) testGrokVideoGeneration(c *gin.Context, ctx context
 		if err != nil {
 			return s.sendErrorAndEnd(c, fmt.Sprintf("Grok video status failed: %s", err.Error()))
 		}
-		statusBody, _ := io.ReadAll(statusResp.Body)
+		statusBody, _ := readAccountTestResponseBody(c, statusResp.Body)
 		_ = statusResp.Body.Close()
 		if statusResp.StatusCode != http.StatusOK && statusResp.StatusCode != http.StatusAccepted {
 			return s.sendErrorAndEnd(c, fmt.Sprintf("Grok video status returned %d: %s", statusResp.StatusCode, string(statusBody)))
@@ -1992,16 +2006,16 @@ User query:
 	if err != nil {
 		return s.sendErrorAndEnd(c, "Failed to create standalone web_search probe request")
 	}
-	s.applyGrokTestRequestHeaders(req, account, authToken, "application/json")
+	s.applyGrokTestRequestHeaders(req, account, authToken, "application/json", headerOverrideBodyModel(payloadBytes))
 
-	resp, err := s.httpUpstream.Do(req, s.grokTestProxyURL(account), account.ID, account.Concurrency)
+	resp, err := s.accountTestHTTPUpstream().Do(req, proxyURL, account.ID, account.Concurrency)
 	if err != nil {
 		return s.sendErrorAndEnd(c, fmt.Sprintf("standalone web_search probe failed: %s", err.Error()))
 	}
 	defer func() { _ = resp.Body.Close() }()
 	s.observeGrokTestResponse(withGrokTeamRateLimitModel(ctx, grokDefaultResponsesModel), account, resp)
 
-	body, _ := io.ReadAll(resp.Body)
+	body, _ := readAccountTestResponseBody(c, resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		return s.sendErrorAndEnd(c, fmt.Sprintf("standalone web_search probe returned %d: %s", resp.StatusCode, string(body)))
 	}
@@ -2083,7 +2097,7 @@ func (s *AccountTestService) testGrokTTS(c *gin.Context, ctx context.Context, ac
 		if err != nil {
 			return s.sendErrorAndEnd(c, fmt.Sprintf("Grok TTS failed: %s", err.Error()))
 		}
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := readAccountTestResponseBody(c, resp.Body)
 		_ = resp.Body.Close()
 		s.observeGrokTestResponse(ctx, account, resp)
 		lastCode = resp.StatusCode
@@ -2180,7 +2194,7 @@ func (s *AccountTestService) testGrokSTT(c *gin.Context, ctx context.Context, ac
 	}
 	defer func() { _ = resp.Body.Close() }()
 	s.observeGrokTestResponse(ctx, account, resp)
-	respBody, _ := io.ReadAll(resp.Body)
+	respBody, _ := readAccountTestResponseBody(c, resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		// 4xx on synthetic audio still proves the STT endpoint is wired; report clearly.
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Grok STT returned %d: %s", resp.StatusCode, string(respBody)))
@@ -2561,7 +2575,7 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := readAccountTestResponseBody(c, resp.Body)
 		if resp.StatusCode == http.StatusTooManyRequests {
 			s.reconcileOpenAI429State(ctx, account, resp.Header, body)
 		}
@@ -2698,7 +2712,7 @@ func (s *AccountTestService) testOpenAICompactConnection(c *gin.Context, account
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	body, _ := readAccountTestResponseBody(c, resp.Body)
 	body = redactAgentIdentitySensitiveBodyForAccount(ctx, s.accountRepo, credentialAccount, body)
 	if !agentIdentityTaskRecoveryWasTried(ctx) && credentialAccount.IsOpenAIAgentIdentity() && isAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, body) {
 		expectedTaskID := credentialAccount.GetCredential("task_id")
@@ -3363,7 +3377,11 @@ func (s *AccountTestService) processOpenAIChatCompletionsStream(c *gin.Context, 
 
 // processOpenAIStream processes the SSE stream from OpenAI Responses API
 func (s *AccountTestService) processOpenAIStream(c *gin.Context, body io.Reader) error {
-	reader := bufio.NewReader(body)
+	var textParts accountTestResponseText
+	var parser accountTestSSEFrameParser
+	limit := resolveUpstreamResponseReadLimit(s.cfg)
+	bounded := &io.LimitedReader{R: body, N: limit + 1}
+	reader := bufio.NewReader(bounded)
 	seenCompleted := false
 	consume := func(frame openAICompatSSEFrame) error {
 		payload := []byte(openAICompatPayloadWithEventType(frame.Data, frame.EventType))
@@ -4594,6 +4612,15 @@ func (s *AccountTestService) testOpenAIImageAPIKey(c *gin.Context, ctx context.C
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	body, err := readAccountTestResponseBody(c, resp.Body)
+	if err != nil {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to read response: %s", err.Error()))
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body)))
+	}
+
 	return s.emitOpenAIImageTestEventsFromResponseBody(c, body)
 }
 
@@ -5168,7 +5195,7 @@ func (s *AccountTestService) RunTestBackground(ctx context.Context, accountID in
 	return &ScheduledTestResult{
 		Status:       status,
 		ResponseText: responseText,
-		ErrorMessage: errMsg,
+		ErrorMessage: sanitizeAccountTestLog(ginCtx, errMsg),
 		LatencyMs:    finishedAt.Sub(startedAt).Milliseconds(),
 		StartedAt:    startedAt,
 		FinishedAt:   finishedAt,

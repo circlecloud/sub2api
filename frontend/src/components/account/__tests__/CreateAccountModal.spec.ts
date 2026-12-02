@@ -47,6 +47,7 @@ vi.mock('@/api/admin', () => ({
   adminAPI: {
     accounts: {
       create: createAccountMock,
+      exchangeCode: vi.fn().mockResolvedValue({ access_token: 'cookie-access' }),
       probeUpstreamBilling: probeUpstreamBillingMock,
       previewUpstreamGroup,
       syncUpstreamModels: syncUpstreamModelsMock,
@@ -1078,6 +1079,74 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
       duration_minutes: 10,
       scope: 'model',
     })
+  })
+
+  it.each(['429,503', '429,', '429,nope'])('validates multi-code creation input %s before saving any rows', async codes => {
+    const wrapper = mountModal()
+    await selectButtonByText(wrapper, 'OpenAI')
+    await selectButtonByText(wrapper, 'API Key')
+    await wrapper.get('form#create-account-form input[type="text"]').setValue('multi-code')
+    await wrapper.get('form#create-account-form input[type="password"]').setValue('test-key')
+    await wrapper.get('[data-testid="temp-unsched-toggle"]').trigger('click')
+    await selectButtonByText(wrapper, 'admin.accounts.tempUnschedulable.presets.transportLabel')
+    await selectButtonByText(wrapper, 'admin.accounts.tempUnschedulable.presets.rateLimitLabel')
+    await wrapper.get('[data-testid="temp-unsched-error-code-1"]').setValue(codes)
+    await wrapper.get('form#create-account-form').trigger('submit.prevent')
+    await flushPromises()
+    if (codes === '429,503') {
+      expect(createAccountMock.mock.calls[0]?.[0]?.credentials?.temp_unschedulable_rules.map((rule: any) => rule.error_code)).toEqual([0, 429, 503])
+    } else {
+      expect(createAccountMock).not.toHaveBeenCalled()
+    }
+    wrapper.unmount()
+  })
+
+  it('rejects missing codes and invalid durations while accepting explicit transport zero', () => {
+    const wrapper = mountModal()
+    const setup = (wrapper.vm as any).$.setupState
+    const rule = { error_code: 0, keywords: '', duration_minutes: 10, description: '', scope: 'model' }
+    setup.tempUnschedEnabled = true
+    setup.tempUnschedRules = [rule]
+    expect(setup.applyTempUnschedConfig({})).toBe(true)
+    for (const patch of [{ error_code: null }, { error_code: '' }, { error_code: 429.5 }, { duration_minutes: 0 }, { duration_minutes: 0.5 }]) {
+      setup.tempUnschedRules = [rule, { ...rule, ...patch }]
+      expect(setup.applyTempUnschedConfig({})).toBe(false)
+    }
+    wrapper.unmount()
+  })
+
+  it.each(['api', 'shared', 'openai-rt', 'antigravity-rt', 'cookie', 'grok-sso'])('creates multi-code status-only scoped rules through %s', async path => {
+    const wrapper = mountModal()
+    const setup = (wrapper.vm as any).$.setupState
+    await selectButtonByText(wrapper, path === 'antigravity-rt' ? 'Antigravity' : path === 'cookie' ? 'Anthropic' : path === 'grok-sso' ? 'Grok' : 'OpenAI')
+    if (path === 'api') await selectButtonByText(wrapper, 'API Key')
+    setup.form.name = 'status-only'
+    setup.tempUnschedEnabled = true
+    setup.tempUnschedRules = [{ error_code: '429,503', keywords: '', duration_minutes: 10, description: '', scope: 'account' }]
+    if (path === 'api') {
+      await wrapper.get('form#create-account-form input[type="password"]').setValue('test-key')
+      await wrapper.get('form#create-account-form').trigger('submit.prevent')
+    } else if (path === 'shared') {
+      await setup.createAccountAndFinish('openai', 'oauth', { access_token: 'test' })
+    } else if (path === 'grok-sso') {
+      await setup.handleGrokImportSSO('sso-one\nsso-two')
+    } else if (path === 'cookie') {
+      setup.oauth.parseSessionKeys = () => ['session-one', 'session-two']
+      setup.oauth.buildExtraInfo = () => ({})
+      await setup.handleCookieAuth('session-one\nsession-two')
+    } else {
+      const client = path === 'openai-rt' ? setup.openaiOAuth : setup.antigravityOAuth
+      client.validateRefreshToken = vi.fn().mockResolvedValue({ access_token: 'test' })
+      client.buildCredentials = () => ({ access_token: 'test' })
+      if (path === 'openai-rt') client.buildExtraInfo = () => ({})
+      await setup[path === 'openai-rt' ? 'handleOpenAIBatchRT' : 'handleAntigravityValidateRT']('rt-one\nrt-two')
+    }
+    await flushPromises()
+    expect(createAccountMock).toHaveBeenCalledTimes(['api', 'shared', 'grok-sso'].includes(path) ? 1 : 2)
+    for (const [payload] of createAccountMock.mock.calls) {
+      expect(payload.credentials).toMatchObject({ temp_unschedulable_enabled: true, temp_unschedulable_rules: [429, 503].map(error_code => ({ error_code, keywords: [], duration_minutes: 10, description: '', scope: 'account' })) })
+    }
+    wrapper.unmount()
   })
 
   it('enables upstream billing probes by default for new OpenAI API key accounts', async () => {

@@ -790,6 +790,9 @@ watch(
         openAILoginEmailInputSource.value = openAILoginAutoFilledEmailInput.value ? 'account' : (openAILoginEmailInput.value ? 'manual' : 'empty')
         openAILoginProxyId.value = null
         openAIOAuthLoginProxyId.value = null
+        oauthInputMethod.value = openAIWebOAuthClientId.value === OPENAI_WEB_EXCEL_CLIENT_ID
+          ? 'manual'
+          : 'email_otp_oauth'
         restoreStoredOpenAIEmailOtpProxySelection()
         void loadOpenAILoginProviders()
       }

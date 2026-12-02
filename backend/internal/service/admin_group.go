@@ -105,9 +105,23 @@ func (s *adminServiceImpl) GetGroupModelsListCandidates(ctx context.Context, id 
 		return candidates, nil
 	}
 
-	accounts, err := s.accountRepo.ListSchedulableByGroupID(ctx, id)
+	var accounts []Account
+	if reader, ok := s.accountRepo.(accountModelsListProjectionRepository); ok {
+		accounts, err = reader.ListSchedulableModelProjectionByGroupID(ctx, id, nil)
+	} else {
+		accounts, err = s.accountRepo.ListSchedulableByGroupID(ctx, id)
+	}
 	if err != nil {
 		return nil, err
+	}
+
+	pointers := make([]*Account, len(accounts))
+	for i := range accounts {
+		pointers[i] = &accounts[i]
+	}
+	projected := ProjectAccountsForModelInventory(ctx, s.settingService, pointers, s.accountRepo.GetByID)
+	for i := range projected {
+		accounts[i] = *projected[i]
 	}
 
 	seen := make(map[string]struct{}, len(candidates))
@@ -1232,6 +1246,47 @@ func normalizeGroupModelPricing(platform string, pricing []ChannelModelPricing) 
 	return out, nil
 }
 
+func (s *adminServiceImpl) recalculateActiveSubscriptionUsersForGroup(ctx context.Context, groupID int64) error {
+	if s.userSubRepo == nil || s.subscriptionConcurrencyRecalculator == nil {
+		return nil
+	}
+	userIDs, err := s.userSubRepo.ListActiveUserIDsByGroupID(ctx, groupID)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, userID := range dedupeInt64PreserveOrder(userIDs) {
+		if err := s.subscriptionConcurrencyRecalculator.RecalculateUserConcurrency(ctx, userID); err != nil {
+			err = fmt.Errorf("user %d: %w", userID, err)
+			logger.LegacyPrintf("service.admin", "recalculate subscription concurrency for group failed: group_id=%d %v", groupID, err)
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (s *adminServiceImpl) recalculateActiveSubscriptionUsersForGroupBestEffort(ctx context.Context, groupID int64) {
+	if err := s.recalculateActiveSubscriptionUsersForGroup(ctx, groupID); err != nil {
+		logger.LegacyPrintf("service.admin", "recalculate subscription concurrency for group best-effort failed: group_id=%d err=%v", groupID, err)
+	}
+}
+
+func dedupeInt64PreserveOrder(values []int64) []int64 {
+	if len(values) == 0 {
+		return nil
+	}
+	seen := make(map[int64]struct{}, len(values))
+	out := make([]int64, 0, len(values))
+	for _, value := range values {
+		if _, ok := seen[value]; ok {
+			continue
+		}
+		seen[value] = struct{}{}
+		out = append(out, value)
+	}
+	return out
+}
+
 func (s *adminServiceImpl) DeleteGroup(ctx context.Context, id int64) error {
 	return s.deleteGroup(ctx, id, false)
 }
@@ -1384,6 +1439,91 @@ func (s *adminServiceImpl) UpdateGroupSortOrders(ctx context.Context, updates []
 		return err
 	}
 	return s.groupRepo.UpdateSortOrders(ctx, updates)
+}
+
+type apiKeyGroupRouteRepositoryProvider interface {
+	APIKeyGroupRouteRepository() APIKeyGroupRouteRepository
+}
+
+func (s *adminServiceImpl) apiKeyGroupRouteRepository() APIKeyGroupRouteRepository {
+	if s == nil {
+		return nil
+	}
+	if s.groupRouteRepo != nil {
+		return s.groupRouteRepo
+	}
+	if provider, ok := s.authCacheInvalidator.(apiKeyGroupRouteRepositoryProvider); ok {
+		if repo := provider.APIKeyGroupRouteRepository(); repo != nil {
+			return repo
+		}
+	}
+	if repo, ok := s.apiKeyRepo.(APIKeyGroupRouteRepository); ok {
+		return repo
+	}
+	return nil
+}
+
+func normalizeAdminAPIKeyRouteGroupIDs(groupIDs []int64) ([]int64, error) {
+	seen := make(map[int64]struct{}, len(groupIDs))
+	out := make([]int64, 0, len(groupIDs))
+	for _, id := range groupIDs {
+		if id <= 0 {
+			return nil, infraerrors.BadRequest("INVALID_GROUP_ID", "billing_group_ids must contain positive group ids")
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	if len(out) == 0 {
+		return nil, ErrAPIKeyBillingGroupsRequired
+	}
+	return out, nil
+}
+
+type adminAPIKeyGroupGrant struct {
+	GroupID   int64
+	GroupName string
+}
+
+func (s *adminServiceImpl) loadAndValidateAdminRouteGroups(ctx context.Context, apiKey *APIKey, groupIDs []int64) ([]*Group, []adminAPIKeyGroupGrant, error) {
+	groups := make([]*Group, 0, len(groupIDs))
+	grants := make([]adminAPIKeyGroupGrant, 0, len(groupIDs))
+	for _, id := range groupIDs {
+		group, err := s.groupRepo.GetByID(ctx, id)
+		if err != nil {
+			return nil, nil, err
+		}
+		if group.Status != StatusActive {
+			return nil, nil, infraerrors.BadRequest("GROUP_NOT_ACTIVE", "target group is not active")
+		}
+		if !isGroupBindableBySubscriptionScope(group) {
+			return nil, nil, ErrGroupNotAllowed
+		}
+		if group.IsSubscriptionType() {
+			if s.userSubRepo == nil {
+				return nil, nil, infraerrors.InternalServer("SUBSCRIPTION_REPOSITORY_UNAVAILABLE", "subscription repository is not configured")
+			}
+			if _, err := s.userSubRepo.GetActiveByUserIDAndGroupID(ctx, apiKey.UserID, id); err != nil {
+				if errors.Is(err, ErrSubscriptionNotFound) {
+					return nil, nil, infraerrors.BadRequest("SUBSCRIPTION_REQUIRED", "user does not have an active subscription for this group")
+				}
+				return nil, nil, err
+			}
+		} else if group.IsExclusive && !apiKeyUserAllowsGroup(apiKey, id) {
+			if s.userRepo == nil {
+				return nil, nil, infraerrors.InternalServer("USER_REPOSITORY_UNAVAILABLE", "user repository is not configured")
+			}
+			grants = append(grants, adminAPIKeyGroupGrant{GroupID: id, GroupName: group.Name})
+		}
+		groups = append(groups, group)
+	}
+	return groups, grants, nil
+}
+
+func apiKeyUserAllowsGroup(apiKey *APIKey, groupID int64) bool {
+	return apiKey != nil && apiKey.User != nil && containsInt64(apiKey.User.AllowedGroups, groupID)
 }
 
 // AdminUpdateAPIKeyGroupID 管理员修改 API Key 分组绑定
@@ -1631,6 +1771,68 @@ func (s *adminServiceImpl) AdminUpdateAPIKeyGroupID(ctx context.Context, keyID i
 
 	result.APIKey = apiKey
 	return result, nil
+}
+
+func (s *adminServiceImpl) compensateAdminAPIKeyGroupMutation(
+	ctx context.Context,
+	groupRouteRepo APIKeyGroupRouteRepository,
+	originalAPIKey *APIKey,
+	currentRoute *APIKeyGroupRoute,
+	routeMutation bool,
+	granted []adminAPIKeyGroupGrant,
+) error {
+	var compensationErrs []error
+	for i := len(granted) - 1; i >= 0; i-- {
+		if err := s.userRepo.RemoveGroupFromUserAllowedGroups(ctx, originalAPIKey.UserID, granted[i].GroupID); err != nil {
+			compensationErrs = append(compensationErrs, fmt.Errorf("remove granted group %d: %w", granted[i].GroupID, err))
+		}
+	}
+
+	if routeMutation {
+		var err error
+		switch {
+		case currentRoute != nil && len(currentRoute.GroupIDs) > 0:
+			err = groupRouteRepo.EnableByAPIKeyID(ctx, originalAPIKey.ID, currentRoute.GroupIDs)
+		case originalAPIKey.GroupID != nil:
+			err = groupRouteRepo.DisableByAPIKeyID(ctx, originalAPIKey.ID, *originalAPIKey.GroupID)
+		default:
+			err = groupRouteRepo.UnbindByAPIKeyID(ctx, originalAPIKey.ID)
+		}
+		if err != nil {
+			compensationErrs = append(compensationErrs, fmt.Errorf("restore api key route: %w", err))
+		}
+	} else if err := s.apiKeyRepo.Update(ctx, originalAPIKey, APIKeyUpdateFields{GroupID: true}); err != nil {
+		compensationErrs = append(compensationErrs, fmt.Errorf("restore api key: %w", err))
+	}
+	return errors.Join(compensationErrs...)
+}
+
+func validateAdminAPIKeyBindableGroups(ctx context.Context, groupRepo GroupRepository, userSubRepo UserSubscriptionRepository, user *User, groupIDs []int64) ([]*Group, error) {
+	groups := make([]*Group, 0, len(groupIDs))
+	for _, groupID := range groupIDs {
+		group, err := groupRepo.GetByID(ctx, groupID)
+		if err != nil {
+			return nil, fmt.Errorf("get group: %w", err)
+		}
+		if group.Status != StatusActive {
+			return nil, infraerrors.BadRequest("GROUP_NOT_ACTIVE", "target group is not active")
+		}
+		if group.IsSubscriptionType() {
+			if userSubRepo == nil {
+				return nil, infraerrors.InternalServer("SUBSCRIPTION_REPOSITORY_UNAVAILABLE", "subscription repository is not configured")
+			}
+			if _, err := userSubRepo.GetActiveByUserIDAndGroupID(ctx, user.ID, groupID); err != nil {
+				if errors.Is(err, ErrSubscriptionNotFound) {
+					return nil, infraerrors.BadRequest("SUBSCRIPTION_REQUIRED", "user does not have an active subscription for this group")
+				}
+				return nil, err
+			}
+		} else if group.IsExclusive && !containsInt64(user.AllowedGroups, groupID) {
+			return nil, ErrGroupNotAllowed
+		}
+		groups = append(groups, group)
+	}
+	return groups, nil
 }
 
 // AdminResetAPIKeyRateLimitUsage resets all API key rate-limit usage windows.

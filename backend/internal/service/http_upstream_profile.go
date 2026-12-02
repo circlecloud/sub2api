@@ -16,6 +16,17 @@ const (
 type httpUpstreamProfileContextKey struct{}
 type httpUpstreamDisableRedirectsContextKey struct{}
 type httpUpstreamPublicHostsOnlyContextKey struct{}
+type httpUpstreamPinnedPublicDownloadContextKey struct{}
+
+// WithHTTPUpstreamPinnedPublicDownload requests credential-free direct downloads
+// whose HTTP(S) destination is pinned to a validated public IP at every hop.
+func WithHTTPUpstreamPinnedPublicDownload(ctx context.Context) context.Context {
+	return context.WithValue(WithHTTPUpstreamPublicHostsOnly(ctx), httpUpstreamPinnedPublicDownloadContextKey{}, true)
+}
+
+func HTTPUpstreamPinnedPublicDownload(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(httpUpstreamPinnedPublicDownloadContextKey{}) == true
+}
 
 // WithHTTPUpstreamProfile injects an upstream transport profile into ctx.
 func WithHTTPUpstreamProfile(ctx context.Context, profile HTTPUpstreamProfile) context.Context {

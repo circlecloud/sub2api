@@ -24,6 +24,13 @@ const (
 	// ChatGPTWebOAuthClientID is the ChatGPT web OAuth client used by chatgpt.com.
 	ChatGPTWebOAuthClientID = "app_X8zY6vW2pQ9tR3dE7nK1jL5gH"
 
+	// ExcelWebOAuthClientID is the Excel Platform OAuth client.
+	ExcelWebOAuthClientID     = "app_fnr0pYvVwwFDocDumLG3H2Bp"
+	ExcelWebOAuthAuthorizeURL = "https://auth.openai.com/api/accounts/authorize"
+	ExcelWebOAuthTokenURL     = "https://auth.openai.com/oauth/token?unified=true"
+	ExcelWebOAuthRedirectURI  = "https://bps.openai.com/basispoints/extension/360590d7-f8f9-4d88-bf75-0edfe0a4b9f3/auth/callback"
+	ExcelWebOAuthScopes       = "openid offline_access email profile organization.read"
+
 	// WebOAuthRedirectURI is the OpenAI Platform web OAuth callback.
 	WebOAuthRedirectURI = "https://platform.openai.com/auth/callback"
 
@@ -235,6 +242,13 @@ func BuildAuthorizationURLForContext(ctx AuthorizationURLContext) (string, error
 	params.Set("state", ctx.State)
 	params.Set("code_challenge", ctx.CodeChallenge)
 	params.Set("code_challenge_method", "S256")
+	if clientID == ExcelWebOAuthClientID {
+		params.Set("scope", ExcelWebOAuthScopes)
+		params.Set("audience", "https://api.openai.com/v1")
+		params.Set("platform", "PC")
+		return fmt.Sprintf("%s?%s", ExcelWebOAuthAuthorizeURL, params.Encode()), nil
+	}
+
 	// OpenAI specific parameters
 	params.Set("id_token_add_organizations", "true")
 	if codexFlow {

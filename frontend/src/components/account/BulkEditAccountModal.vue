@@ -34,7 +34,7 @@
       <template v-if="!allExcelTargets">
       <!-- OpenAI API long-context billing -->
       <div
-        v-if="allOpenAIPassthroughCapable"
+        v-if="allOpenAIPassthroughCapable && capabilities.can_edit_long_context"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
       >
         <div class="mb-3 flex items-center justify-between gap-4">
@@ -130,6 +130,7 @@
         </div>
       </div>
 
+      <fieldset v-if="!allExcelTargets" :disabled="!canEditInheritedSettings" class="min-w-0 space-y-5" data-testid="bulk-shadow-credential-settings">
       <!-- Base URL (API Key only) -->
       <div class="border-t border-gray-200 pt-4 dark:border-dark-600">
         <div class="mb-3 flex items-center justify-between">
@@ -143,6 +144,7 @@
           <input
             v-model="enableBaseUrl"
             id="bulk-edit-base-url-enabled"
+            :disabled="!canEditInheritedSettings"
             type="checkbox"
             aria-controls="bulk-edit-base-url"
             class="rounded border-gray-300 text-primary-600 focus:ring-primary-500"
@@ -152,7 +154,7 @@
           v-model="baseUrl"
           id="bulk-edit-base-url"
           type="text"
-          :disabled="!enableBaseUrl"
+          :disabled="!canEditInheritedSettings || !enableBaseUrl"
           class="input"
           :class="!enableBaseUrl && 'cursor-not-allowed opacity-50'"
           :placeholder="t('admin.accounts.bulkEdit.baseUrlPlaceholder')"
@@ -167,6 +169,8 @@
           {{ t('admin.accounts.bulkEdit.baseUrlNotice') }}
         </p>
       </div>
+
+      </fieldset>
 
       <!-- Model restriction -->
       <div class="border-t border-gray-200 pt-4 dark:border-dark-600">
@@ -278,6 +282,7 @@
                 </p>
               </div>
 
+              <p v-if="capabilities.has_excel" class="input-hint">{{ t('admin.accounts.bulkEdit.excelModelResetHint') }}</p>
               <ModelWhitelistSelector
                 v-model="allowedModels"
                 :model-mappings="modelMappings"
@@ -288,7 +293,7 @@
 
               <p class="text-xs text-gray-500 dark:text-gray-400">
                 {{ t('admin.accounts.selectedModels', { count: allowedModels.length }) }}
-                <span v-if="allowedModels.length === 0">{{
+                <span v-if="!allExcelTargets && allowedModels.length === 0">{{
                   t('admin.accounts.supportsAllModels')
                 }}</span>
               </p>
@@ -609,8 +614,45 @@
         </div>
       </div>
 
+      <section v-if="capabilities.can_edit_excel_fast_billing" class="space-y-3">
+        <div class="mb-3 flex items-center justify-between gap-4">
+          <label id="bulk-edit-excel-fast-label" for="bulk-edit-excel-fast-enabled" class="input-label mb-0">
+            {{ t('admin.accounts.bulkEdit.modifyFast') }}
+          </label>
+          <input
+            id="bulk-edit-excel-fast-enabled"
+            v-model="enableExcelFastBilling"
+            type="checkbox"
+            aria-controls="bulk-edit-excel-fast-body"
+            class="rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+          />
+        </div>
+        <fieldset id="bulk-edit-excel-fast-body" :disabled="!enableExcelFastBilling" class="min-w-0" :class="!enableExcelFastBilling && 'opacity-50'" aria-labelledby="bulk-edit-excel-fast-label">
+          <ExcelFastBillingFields v-model="excelFastBillingConfig" />
+        </fieldset>
+      </section>
+      <section v-if="capabilities.can_edit_temp_unschedulable" class="space-y-3 border-t border-gray-200 pt-4 dark:border-dark-600">
+        <div class="mb-3 flex items-center justify-between gap-4">
+          <label id="bulk-edit-temp-unsched-label" for="bulk-edit-temp-unsched-enabled" class="input-label mb-0">
+            {{ t('admin.accounts.bulkEdit.modifyTempRules') }}
+          </label>
+          <input
+            id="bulk-edit-temp-unsched-enabled"
+            v-model="enableTempUnsched"
+            type="checkbox"
+            aria-controls="bulk-edit-temp-unsched-body"
+            class="rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+          />
+        </div>
+        <p v-if="capabilities.has_excel" class="input-hint" data-testid="excel-temp-unsched-inheritance">{{ t('admin.accounts.tempUnschedulable.excelInheritanceHint') }}</p>
+        <fieldset id="bulk-edit-temp-unsched-body" :disabled="!enableTempUnsched" class="min-w-0" :class="!enableTempUnsched && 'opacity-50'" aria-labelledby="bulk-edit-temp-unsched-label">
+          <TempUnschedRulesFields v-model="tempUnschedRules" v-model:enabled="tempUnschedEnabled" />
+        </fieldset>
+        <p v-if="enableTempUnsched && (!tempUnschedEnabled || (allExcelTargets && tempUnschedRules.length === 0))" class="input-hint">{{ t(capabilities.has_excel ? 'admin.accounts.tempUnschedulable.excelClearHint' : 'admin.accounts.bulkEdit.clearTempRules') }}</p>
+      </section>
+
       <!-- Proxy -->
-      <div class="border-t border-gray-200 pt-4 dark:border-dark-600">
+      <fieldset :disabled="!canEditProxy" class="min-w-0 border-t border-gray-200 pt-4 dark:border-dark-600">
         <div class="mb-3 flex items-center justify-between">
           <label
             id="bulk-edit-proxy-label"
@@ -622,6 +664,7 @@
           <input
             v-model="enableProxy"
             id="bulk-edit-proxy-enabled"
+            :disabled="!canEditProxy"
             type="checkbox"
             aria-controls="bulk-edit-proxy-body"
             class="rounded border-gray-300 text-primary-600 focus:ring-primary-500"
@@ -631,11 +674,13 @@
           <ProxySelector
             v-model="proxyId"
             :proxies="proxies"
+            :disabled="!enableProxy || !canEditProxy"
             aria-labelledby="bulk-edit-proxy-label"
           />
           <div v-if="selectedProxy?.protocol === 'pool'" class="mt-3 grid grid-cols-1 gap-3 rounded-lg border border-gray-200 p-3 dark:border-dark-600 sm:grid-cols-2">
             <div>
               <label class="input-label">{{ t('admin.accounts.proxyPool.count') }}</label>
+              <input data-testid="bulk-edit-proxy-pool-count" v-model.number="proxyPoolCount" type="number" min="0" max="256" class="input" @input="proxyPoolCount = normalizeProxyPoolConfigValue(proxyPoolCount)" />
             </div>
             <div>
               <label class="input-label">{{ t('admin.accounts.proxyPool.concurrency') }}</label>
@@ -644,7 +689,7 @@
             </div>
           </div>
         </div>
-      </div>
+      </fieldset>
 
       <!-- Concurrency & Priority -->
       <div class="grid grid-cols-2 gap-4 border-t border-gray-200 pt-4 dark:border-dark-600 lg:grid-cols-4">
@@ -669,12 +714,12 @@
             v-model.number="concurrency"
             id="bulk-edit-concurrency"
             type="number"
-            min="1"
+            :min="capabilities.min_concurrency"
             :disabled="!enableConcurrency"
             class="input"
             :class="!enableConcurrency && 'cursor-not-allowed opacity-50'"
             aria-labelledby="bulk-edit-concurrency-label"
-            @input="concurrency = Math.max(1, concurrency || 1)"
+            @input="concurrency = Math.max(capabilities.min_concurrency, concurrency || 0)"
           />
         </div>
         <div>
@@ -763,7 +808,7 @@
             :class="!enableRateMultiplier && 'cursor-not-allowed opacity-50'"
             aria-labelledby="bulk-edit-rate-multiplier-label"
           />
-          <p class="input-hint">{{ t('admin.accounts.billingRateMultiplierHint') }}</p>
+          <p class="input-hint">{{ t(canEditInheritedSettings ? 'admin.accounts.billingRateMultiplierHint' : 'admin.accounts.shadowBillingRateMultiplierHint') }}</p>
           <p
             v-if="enableRateMultiplier"
             class="mt-2 flex items-start gap-1 text-xs text-amber-700 dark:text-amber-300"
@@ -1836,15 +1881,22 @@ import Toggle from '@/components/common/Toggle.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import Select from '@/components/common/Select.vue'
 import ProxySelector from '@/components/common/ProxySelector.vue'
+import { normalizeProxyPoolConfigValue } from '@/components/account/proxyPoolConcurrency'
 import GroupSelector from '@/components/common/GroupSelector.vue'
 import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'
 import OpenAIImagesBackendToggle from '@/components/account/OpenAIImagesBackendToggle.vue'
 import Icon from '@/components/icons/Icon.vue'
 import {
   buildModelMappingObject as buildModelMappingPayload,
-  getPresetMappingsByPlatform
+  getPresetMappingsByPlatform,
+  getModelCatalogPresets,
+  getDefaultModelSelection
 } from '@/composables/useModelWhitelist'
 import HeaderOverrideEditor from '@/components/account/HeaderOverrideEditor.vue'
+import ExcelFastBillingFields, { normalizeExcelFastBilling, type ExcelFastBillingConfig } from './ExcelFastBillingFields.vue'
+import { getAccountEditCapabilities } from '@/utils/accountEditCapabilities'
+import TempUnschedRulesFields from './TempUnschedRulesFields.vue'
+import { buildTempUnschedRules, isValidTempUnschedRule, type TempUnschedRuleForm } from '@/utils/tempUnschedRules'
 import {
   buildHeaderOverridesObject,
   isHeaderOverrideCapable,
@@ -1883,6 +1935,8 @@ interface Props {
     platform: string
     type: string
     parent_account_id?: number | null
+    upstream_protocol?: 'default' | 'excel'
+    quota_dimension?: string
     credentials?: Record<string, unknown>
     extra?: Record<string, unknown> | null
   }>
@@ -1892,6 +1946,7 @@ interface Props {
     mode: 'selected' | 'filtered'
     filters?: BulkAccountFilters
     previewCount?: number
+    capabilities?: import('@/utils/accountEditCapabilities').AccountEditCapabilities
     selectedPlatforms?: AccountPlatform[]
     selectedTypes?: AccountType[]
   }
@@ -1903,6 +1958,7 @@ const props = defineProps<Props>()
 const emit = defineEmits<{
   close: []
   updated: []
+  refreshCapabilities: []
 }>()
 
 const { t } = useI18n()
@@ -1913,6 +1969,19 @@ const targetMode = computed(() => props.target?.mode ?? 'selected')
 const targetPreviewCount = computed(() => props.target?.previewCount ?? props.accountIds.length)
 const targetSelectedPlatforms = computed(() => props.target?.selectedPlatforms ?? props.selectedPlatforms)
 const targetSelectedTypes = computed(() => props.target?.selectedTypes ?? props.selectedTypes)
+const capabilityRejected = ref(false)
+watch([() => props.target, () => props.selectedAccounts], () => { capabilityRejected.value = false })
+const capabilities = computed(() => capabilityRejected.value ? getAccountEditCapabilities([]) : targetMode.value === 'filtered'
+  ? (props.target?.capabilities ?? getAccountEditCapabilities([]))
+  : getAccountEditCapabilities(props.accountIds.map(id => props.selectedAccounts?.find(account => account.id === id))))
+const targetSignature = computed(() => JSON.stringify([targetMode.value, props.accountIds, props.target?.filters,
+  props.target?.previewCount, targetSelectedPlatforms.value, targetSelectedTypes.value, capabilities.value,
+  props.selectedAccounts?.map(a => [a.id, a.platform, a.type, a.parent_account_id, a.upstream_protocol, a.quota_dimension,
+    a.credentials?.auth_mode, a.credentials?.model_mapping])]))
+const allExcelTargets = computed(() => capabilities.value.all_excel)
+const canEditProxy = computed(() => capabilities.value.can_edit_proxy)
+const canEditInheritedSettings = computed(() => capabilities.value.identity_complete &&
+  !capabilities.value.has_excel && !capabilities.value.has_other_shadow)
 // Grok 快捷端点仅在所选账号全部为 grok 平台时展示（其他平台不显示）
 const allTargetsGrok = computed(
   () =>
@@ -2025,6 +2094,11 @@ interface ModelMapping {
 }
 
 // State - field enable flags
+const enableExcelFastBilling = ref(false)
+const excelFastBillingConfig = ref<ExcelFastBillingConfig | null>(null)
+const enableTempUnsched = ref(false)
+const tempUnschedEnabled = ref(false)
+const tempUnschedRules = ref<TempUnschedRuleForm[]>([])
 const enableBaseUrl = ref(false)
 const enableModelRestriction = ref(false)
 const enableCustomErrorCodes = ref(false)
@@ -2412,7 +2486,7 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
   const credentials: Record<string, unknown> = {}
   let credentialsChanged = false
   const applyOpenAILongContextBilling =
-    enableOpenAILongContextBilling.value && allOpenAIPassthroughCapable.value
+    enableOpenAILongContextBilling.value && allOpenAIPassthroughCapable.value && capabilities.value.can_edit_long_context
   const applyOpenAIEndpointCapabilities =
     enableOpenAIEndpointCapabilities.value && allOpenAIAPIKey.value
   const applyOpenAIResponsesMode = enableOpenAIResponsesMode.value && allOpenAIAPIKey.value
@@ -2423,12 +2497,15 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
     return updates.extra as Record<string, unknown>
   }
 
-  if (enableProxy.value) {
+  if (enableProxy.value && canEditProxy.value) {
     // 后端期望 proxy_id: 0 表示清除代理，而不是 null
     updates.proxy_id = proxyId.value === null ? 0 : proxyId.value
     if (selectedProxy.value?.protocol === 'pool') {
       updates.proxy_pool_config = {
+        count: normalizeProxyPoolConfigValue(proxyPoolCount.value),
+        concurrency: normalizeProxyPoolConfigValue(proxyPoolConcurrency.value)
       }
+    } else if (proxyId.value == null || proxyId.value === 0 || selectedProxy.value) {
       updates.proxy_pool_config = { count: 0, concurrency: 0 }
     }
   }
@@ -2471,7 +2548,7 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
     updates.group_ids = groupIds.value
   }
 
-  if (enableBaseUrl.value) {
+  if (enableBaseUrl.value && canEditInheritedSettings.value) {
     const baseUrlValue = baseUrl.value.trim()
     if (baseUrlValue) {
       credentials.base_url = baseUrlValue
@@ -2672,10 +2749,56 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
     umqExtra.user_msg_queue_enabled = false  // 清理旧字段（JSONB merge）
   }
 
+  if (enableExcelFastBilling.value && capabilities.value.can_edit_excel_fast_billing) {
+    credentials.excel_fast_billing = normalizeExcelFastBilling(excelFastBillingConfig.value)
+    credentialsChanged = true
+  }
+  if (enableTempUnsched.value && capabilities.value.can_edit_temp_unschedulable) {
+    const enabled = tempUnschedEnabled.value && (!allExcelTargets.value || tempUnschedRules.value.length > 0)
+    credentials.temp_unschedulable_enabled = enabled
+    credentials.temp_unschedulable_rules = enabled ? buildTempUnschedRules(tempUnschedRules.value) : []
+    credentialsChanged = true
+  }
   if (credentialsChanged) {
     updates.credentials = credentials
   }
 
+
+  // 同步校验提交数据，避免勾选后切换目标把继承字段写回影子。
+  if (!canEditProxy.value) {
+    delete updates.proxy_id
+    delete updates.proxy_pool_config
+  }
+  if (!canEditInheritedSettings.value) {
+    // 影子仅保存独立模型映射和请求头配置，不写回母账号凭证。
+    const shadowCredentialKeys = new Set([
+      'model_mapping', 'compact_model_mapping',
+      HEADER_OVERRIDE_ENABLED_CREDENTIAL_KEY, HEADER_OVERRIDES_CREDENTIAL_KEY
+    ])
+    if (capabilities.value.can_edit_excel_fast_billing) shadowCredentialKeys.add('excel_fast_billing')
+    if (capabilities.value.can_edit_temp_unschedulable) {
+      shadowCredentialKeys.add('temp_unschedulable_enabled')
+      shadowCredentialKeys.add('temp_unschedulable_rules')
+    }
+    for (const field of Object.keys(credentials)) {
+      if (!shadowCredentialKeys.has(field)) delete credentials[field]
+    }
+    const extra = updates.extra as Record<string, unknown> | undefined
+    if (extra) {
+      // 长上下文批改沿用后端按母账号执行、影子计入 inherited_count 的机制。
+      for (const field of Object.keys(extra)) {
+      }
+    }
+  }
+  if (!capabilities.value.can_edit_compact) {
+    delete credentials.compact_model_mapping
+    if (updates.extra) delete (updates.extra as Record<string, unknown>).openai_compact_mode
+  }
+  if (!capabilities.value.can_edit_long_context && updates.extra) {
+    delete (updates.extra as Record<string, unknown>).openai_long_context_billing_enabled
+  }
+  if (updates.credentials && Object.keys(credentials).length === 0) delete updates.credentials
+  if (updates.extra && Object.keys(updates.extra as Record<string, unknown>).length === 0) delete updates.extra
   return Object.keys(updates).length > 0 ? updates : null
 }
 
@@ -2725,7 +2848,17 @@ const handleSubmit = async () => {
     return
   }
 
+  if (enableConcurrency.value && (!Number.isInteger(concurrency.value) || concurrency.value < capabilities.value.min_concurrency)) {
+    appStore.showError(t('admin.accounts.bulkEdit.invalidConcurrency', { min: capabilities.value.min_concurrency }))
+    return
+  }
+  if (enableTempUnsched.value && capabilities.value.can_edit_temp_unschedulable && tempUnschedEnabled.value &&
+    ((!tempUnschedRules.value.length && !allExcelTargets.value) || !tempUnschedRules.value.every(isValidTempUnschedRule))) {
+    appStore.showError(t('admin.accounts.tempUnschedulable.rulesInvalid'))
+    return
+  }
   const hasAnyFieldEnabled =
+    enableExcelFastBilling.value || enableTempUnsched.value ||
     enableBaseUrl.value ||
     enableOpenAIPassthrough.value ||
     (enableOpenAIPassthroughModelFilter.value && allOpenAIPassthroughCapable.value) ||
@@ -2769,7 +2902,7 @@ const handleSubmit = async () => {
 
   // base_url 现在也会作用于 Grok OAuth 订阅账号的转发端点；坏值会让请求期
   // 校验失败、账号请求全挂，因此保存前强制格式校验（与单账号编辑一致）。
-  if (enableBaseUrl.value) {
+  if (enableBaseUrl.value && canEditInheritedSettings.value) {
     const trimmedBaseUrl = baseUrl.value.trim()
     if (trimmedBaseUrl && !/^https?:\/\//i.test(trimmedBaseUrl)) {
       appStore.showError(t('admin.accounts.grokCustomBaseUrl.invalid'))
@@ -2807,17 +2940,29 @@ const handleSubmit = async () => {
     return
   }
 
+  const signature = targetSignature.value
   const canContinue = await preCheckMixedChannelRisk(built)
+  if (signature !== targetSignature.value || !props.show) {
+    pendingUpdatesForConfirm.value = null
+    showMixedChannelWarning.value = false
+    return
+  }
   if (!canContinue) return
 
   await submitBulkUpdate(built)
 }
 
 const submitBulkUpdate = async (baseUpdates: Record<string, unknown>) => {
+  const submittedSignature = targetSignature.value
   // 无论是预检查确认还是 409 兜底确认，只要 mixedChannelConfirmed 为 true 就带上 flag
-  const updates = mixedChannelConfirmed.value
+  const updates: Record<string, unknown> = mixedChannelConfirmed.value
     ? { ...baseUpdates, confirm_mixed_channel_risk: true }
-    : baseUpdates
+    : { ...baseUpdates }
+  // Recheck after asynchronous preflight/confirmation; stale drafts cannot authorize proxies.
+  if (!canEditProxy.value || !enableProxy.value) {
+    delete updates.proxy_id
+    delete updates.proxy_pool_config
+  }
 
   submitting.value = true
 
@@ -2828,6 +2973,7 @@ const submitBulkUpdate = async (baseUpdates: Record<string, unknown>) => {
         ...updates
       })
       : await adminAPI.accounts.bulkUpdate(props.accountIds, updates)
+    if (submittedSignature !== targetSignature.value || !props.show) return
     const success = res.success || 0
     const failed = res.failed || 0
     const inherited = res.long_context_inherited_count || 0
@@ -2856,6 +3002,16 @@ const submitBulkUpdate = async (baseUpdates: Record<string, unknown>) => {
       handleClose()
     }
   } catch (error: any) {
+    if (submittedSignature !== targetSignature.value || !props.show) return
+    if (['ACCOUNT_BULK_CAPABILITY_MISMATCH', 'ACCOUNT_NOT_FOUND', 'SPARK_SHADOW_EXTRA_INHERITED',
+      'SPARK_SHADOW_NO_CREDENTIALS', 'SPARK_SHADOW_PROXY_INHERITED', 'OPENAI_BULK_TARGET_INVALID'].includes(error.reason)) {
+      capabilityRejected.value = true
+      pendingUpdatesForConfirm.value = null
+      showMixedChannelWarning.value = false
+      emit('refreshCapabilities')
+      appStore.showError(t('admin.accounts.bulkEdit.capabilitiesChanged'))
+      return
+    }
     // 兜底：多平台混合场景下，预检查跳过，由后端 409 触发确认框
     if (error.status === 409 && error.error === 'mixed_channel_warning') {
       pendingUpdatesForConfirm.value = baseUpdates
@@ -2880,7 +3036,9 @@ const handleMixedChannelConfirm = async () => {
   showMixedChannelWarning.value = false
   mixedChannelConfirmed.value = true
   if (pendingUpdatesForConfirm.value) {
-    await submitBulkUpdate(pendingUpdatesForConfirm.value)
+    // Rebuild against the current capability intersection, never submit the saved draft.
+    const updates = buildUpdatePayload()
+    if (updates) await submitBulkUpdate(updates)
   }
 }
 
@@ -2891,10 +3049,15 @@ const handleMixedChannelCancel = () => {
 
 // Reset form when modal closes
 watch(
-  () => props.show,
-  (newShow) => {
-    if (!newShow) {
+  [() => props.show, targetSignature],
+  ([newShow, signature], [, previousSignature]) => {
+    if (!newShow || signature !== previousSignature) {
       // Reset all enable flags
+      enableExcelFastBilling.value = false
+      excelFastBillingConfig.value = null
+      enableTempUnsched.value = false
+      tempUnschedEnabled.value = false
+      tempUnschedRules.value = []
       enableBaseUrl.value = false
       enableModelRestriction.value = false
       enableCustomErrorCodes.value = false

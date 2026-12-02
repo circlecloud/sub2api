@@ -121,6 +121,20 @@ func classifyOpenAIResponsesImagesReferencesWithImagePolicy(task *OpenAIImageTas
 	return images, files, nil
 }
 
+func readOpenAIImagesMultipartFilePart(name string, part *multipart.Part) ([]byte, error) {
+	if part == nil {
+		return nil, fmt.Errorf("multipart field %s is missing", strings.TrimSpace(name))
+	}
+	data, err := io.ReadAll(io.LimitReader(part, openAIImageMaxUploadPartSize+1))
+	if err != nil {
+		return nil, fmt.Errorf("read multipart field %s: %w", strings.TrimSpace(name), err)
+	}
+	limit, label := openAIReferenceInputByteLimit(data)
+	if len(data) > limit {
+		return nil, fmt.Errorf("multipart field %s exceeds %s limit", strings.TrimSpace(name), label)
+	}
+	return data, nil
+}
 
 func readOpenAIImagesMultipartReferenceTextPart(name string, part *multipart.Part) ([]byte, error) {
 	return readOpenAIImagesMultipartPartWithLimit(name, part, maxOpenAIImagesMultipartReferenceTextPartSize(), "max encoded 50MB image")
@@ -416,6 +430,82 @@ func openAIImageTaskHasFileReference(task *OpenAIImageTask) bool {
 	return false
 }
 
+// validateOpenAIImageTaskReferenceByteLimits applies the ordinary providers'
+// typed byte limits without fetching URLs. Images using the larger allowance
+// pass bounded decoding; Excel retains its own image byte policy.
+func validateOpenAIImageTaskReferenceByteLimits(task *OpenAIImageTask) error {
+	if task == nil {
+		return fmt.Errorf("openai image task is required")
+	}
+	inputs, err := collectOpenAIReferenceInputs(&OpenAIImagesRequest{
+		referenceInputs: task.referenceInputs, Uploads: task.Uploads,
+		InputImageURLs: task.InputImageURLs, MaskUpload: task.MaskUpload, MaskImageURL: task.MaskImageURL,
+	})
+	if err != nil {
+		return err
+	}
+	for _, input := range inputs {
+		if input.Upload != nil {
+			if err := validateOpenAIReferenceInputDataSize(input.Upload.Data); err != nil {
+				return err
+			}
+			continue
+		}
+		value := strings.TrimSpace(input.Value)
+		if !strings.HasPrefix(strings.ToLower(value), "data:") {
+			continue
+		}
+		comma := strings.IndexByte(value, ',')
+		if comma < 0 {
+			continue
+		}
+		payload := strings.TrimRight(strings.TrimSpace(value[comma+1:]), "=")
+		payload += strings.Repeat("=", (4-len(payload)%4)%4)
+		decodedLen := base64.StdEncoding.DecodedLen(len(payload))
+		if decodedLen <= openAIImageMaxTextPartSize {
+			continue
+		}
+		decoder := base64.NewDecoder(base64.StdEncoding, strings.NewReader(payload))
+		// Decode at most the ordinary image limit plus one byte for validation;
+		// a short magic header alone must not promote text to the image allowance.
+		data, err := io.ReadAll(io.LimitReader(decoder, openAIImageMaxUploadPartSize+1))
+		if err != nil {
+			return fmt.Errorf("decode reference input: %w", err)
+		}
+		if err := validateOpenAIReferenceInputDataSize(data); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateOpenAIReferenceInputSize(size int) error {
+	if size > openAIImageMaxUploadPartSize {
+		return fmt.Errorf("reference input exceeds 50MB limit")
+	}
+	return nil
+}
+
+func isOpenAIReferenceInputImage(data []byte) bool {
+	if !strings.HasPrefix(http.DetectContentType(data), "image/") {
+		return false
+	}
+	if len(data) <= openAIImageMaxTextPartSize {
+		return true
+	}
+	// Only a fully decoded image may use the larger byte allowance. Reuse the
+	// dimension and allocation guards before decoding compressed image pixels.
+	_, err := validateExcelReferenceImageBytes(data)
+	return err == nil
+}
+
+func openAIReferenceInputByteLimit(data []byte) (int, string) {
+	if isOpenAIReferenceInputImage(data) {
+		return openAIImageMaxUploadPartSize, "50MB"
+	}
+	return openAIImageMaxTextPartSize, "20MB"
+}
+
 func validateOpenAIReferenceTextInputSize(size int) error {
 	if size > openAIImageMaxTextPartSize {
 		return fmt.Errorf("reference input exceeds 20MB limit")
@@ -423,11 +513,20 @@ func validateOpenAIReferenceTextInputSize(size int) error {
 	return nil
 }
 
+func validateOpenAIReferenceInputDataSize(data []byte) error {
+	limit, _ := openAIReferenceInputByteLimit(data)
+	if limit == openAIImageMaxUploadPartSize {
+		return validateOpenAIReferenceInputSize(len(data))
+	}
+	return validateOpenAIReferenceTextInputSize(len(data))
+}
+
 // normalizeOpenAIImageReferenceURL validates and canonicalizes an image/mask
 // reference. File references intentionally do not use this helper.
 func normalizeOpenAIImageReferenceURL(raw string) (string, error) {
 	return normalizeOpenAIImageReferenceURLWithImagePolicy(raw, false)
 }
+
 func normalizeOpenAIImageReferenceURLWithImagePolicy(raw string, unlimitedImages bool) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -484,6 +583,10 @@ func normalizeOpenAIImageReferenceURLWithImagePolicy(raw string, unlimitedImages
 		}
 	}
 	return "data:" + contentType + ";base64," + base64.StdEncoding.EncodeToString(decoded), nil
+}
+
+func normalizeOpenAIImageDataURL(raw string) (string, error) {
+	return normalizeOpenAIImageDataURLWithImagePolicy(raw, false)
 }
 
 func normalizeOpenAIImageDataURLWithImagePolicy(raw string, unlimitedImages bool) (string, error) {
@@ -1063,6 +1166,10 @@ func (s *OpenAIGatewayService) decodeOpenAIReferenceInput(ctx context.Context, i
 	}, nil
 }
 
+func (s *OpenAIGatewayService) downloadOpenAIReferenceInput(ctx context.Context, rawURL string, requireImage bool) ([]byte, string, error) {
+	return s.downloadOpenAIReferenceInputLimited(ctx, rawURL, requireImage, openAIImageMaxDownloadBytes)
+}
+
 func (s *OpenAIGatewayService) downloadOpenAIReferenceInputLimited(ctx context.Context, rawURL string, requireImage bool, maxBytes int64) ([]byte, string, error) {
 	if s == nil || s.httpUpstream == nil {
 		return nil, "", fmt.Errorf("http upstream is required for remote reference inputs")
@@ -1115,6 +1222,10 @@ func (s *OpenAIGatewayService) downloadOpenAIReferenceInputLimited(ctx context.C
 		return nil, "", err
 	}
 	return data, contentType, nil
+}
+
+func decodeOpenAIReferenceInputDataURL(raw string, requireImage bool) ([]byte, string, error) {
+	return decodeOpenAIReferenceInputDataURLWithImagePolicy(raw, requireImage, false)
 }
 
 func decodeOpenAIReferenceInputDataURLWithImagePolicy(raw string, requireImage, unlimitedImages bool) ([]byte, string, error) {

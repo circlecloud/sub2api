@@ -202,6 +202,7 @@ func createAccountRecord(ctx context.Context, client *dbent.Client, account *ser
 	}
 
 	builder.SetQuotaDimension(dbaccount.QuotaDimension(account.QuotaDimensionOrDefault()))
+	builder.SetUpstreamProtocol(dbaccount.UpstreamProtocol(account.UpstreamProtocolOrDefault()))
 	if account.ParentAccountID != nil {
 		builder.SetParentAccountID(*account.ParentAccountID)
 	}
@@ -760,9 +761,22 @@ func (r *accountRepository) updateLockedAccount(
 		builder.ClearSessionWindowStatus()
 	}
 	builder.SetQuotaDimension(dbaccount.QuotaDimension(account.QuotaDimensionOrDefault()))
+	builder.SetUpstreamProtocol(dbaccount.UpstreamProtocol(account.UpstreamProtocolOrDefault()))
 	builder.SetNillableParentAccountID(account.ParentAccountID)
 
-	return builder.Save(ctx)
+	// lockAndMergeAccountProbeExtra already holds the parent row lock. Evaluate
+	// children in the UPDATE statement's fresh snapshot, not the admin preflight.
+	// Shadow creation locks that same parent, so neither ordering can commit an
+	// OpenAI OAuth parent downgrade with a live child.
+	guardShadowParent := !account.IsOpenAIOAuth()
+	if guardShadowParent {
+		builder.Where(dbaccount.Not(dbaccount.HasChildrenWith(dbaccount.DeletedAtIsNil())))
+	}
+	updated, err := builder.Save(ctx)
+	if guardShadowParent && dbent.IsNotFound(err) {
+		return nil, infraerrors.BadRequest("SPARK_SHADOW_PARENT_IMMUTABLE_TYPE", "cannot change account type or platform while it has a shadow; delete the shadow first")
+	}
+	return updated, err
 }
 
 func lockAndMergeAccountProbeExtra(
@@ -1612,19 +1626,20 @@ func (r *accountRepository) ListOpsAccountsForStats(ctx context.Context, platfor
 func accountListOrder(params pagination.PaginationParams) []func(*entsql.Selector) {
 	sortBy := strings.ToLower(strings.TrimSpace(params.SortBy))
 	sortOrder := params.NormalizedSortOrder(pagination.SortOrderAsc)
-	if sortBy == "upstream_billing_rate" {
-		direction := "ASC"
-		tieOrder := entsql.Asc
-		if sortOrder == pagination.SortOrderDesc {
-			direction = "DESC"
-			tieOrder = entsql.Desc
+	if strings.Contains(sortBy, ",") || sortBy == "usage_7d_remaining" {
+		options := buildAccountOrderOptions(params.SortBy, params.SortOrder)
+		orders := make([]func(*entsql.Selector), 0, len(options))
+		for _, option := range options {
+			orders = append(orders, option)
 		}
-		return []func(*entsql.Selector){func(s *entsql.Selector) {
-			extra := s.C(dbaccount.FieldExtra)
-			expression := upstreamBillingRateSortExpression(extra)
-			s.OrderExpr(entsql.Expr(expression + " " + direction + " NULLS LAST"))
-			s.OrderBy(tieOrder(s.C(dbaccount.FieldID)))
-		}}
+		return orders
+	}
+	if runtimeOrder, ok := buildAccountExcelRuntimeOrder(sortBy, sortOrder); ok {
+		tieOrder := dbent.Asc(dbaccount.FieldID)
+		if sortOrder == pagination.SortOrderDesc {
+			tieOrder = dbent.Desc(dbaccount.FieldID)
+		}
+		return []func(*entsql.Selector){runtimeOrder, tieOrder}
 	}
 
 	field := dbaccount.FieldName
@@ -3016,6 +3031,31 @@ func (r *accountRepository) SetModelRateLimit(ctx context.Context, id int64, sco
 	return nil
 }
 
+// Admin DTOs omit internal cooldown scopes. Preserve their locked database
+// values during ordinary edits rather than trusting a client round-trip.
+func preserveIntelligenceCooldownExtra(current, next map[string]any) map[string]any {
+	limits := map[string]any{}
+	incoming, _ := next["model_rate_limits"].(map[string]any)
+	for key, value := range incoming {
+		if !service.IsIntelligenceCooldownScope(key) {
+			limits[key] = value
+		}
+	}
+	existing, _ := current["model_rate_limits"].(map[string]any)
+	for key, value := range existing {
+		if service.IsIntelligenceCooldownScope(key) {
+			limits[key] = value
+		}
+	}
+	if len(limits) > 0 || incoming != nil {
+		if next == nil {
+			next = map[string]any{}
+		}
+		next["model_rate_limits"] = limits
+	}
+	return next
+}
+
 func (r *accountRepository) SetOverloaded(ctx context.Context, id int64, until time.Time) error {
 	_, err := r.client.Account.Update().
 		Where(dbaccount.IDEQ(id)).
@@ -3791,7 +3831,12 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 			if err != nil {
 				return 0, err
 			}
-			extraExpression += " || $" + itoa(idx) + "::jsonb"
+			extraMergeExpression := extraExpression + " || $" + itoa(idx) + "::jsonb"
+			if updates.SkipExtraForShadows {
+				extraExpression = "CASE WHEN parent_account_id IS NULL THEN " + extraMergeExpression + " ELSE " + extraExpression + " END"
+			} else {
+				extraExpression = extraMergeExpression
+			}
 			args = append(args, payload)
 			idx++
 			if upstreamBillingProbeExplicitlyDisabled(updates.Extra) || upstreamBillingProbeSnapshotClearRequested(updates.Extra) {
@@ -4355,6 +4400,7 @@ func accountEntityToService(m *dbent.Account) *service.Account {
 		SessionWindowStatus:     derefString(m.SessionWindowStatus),
 		ParentAccountID:         m.ParentAccountID,
 		QuotaDimension:          string(m.QuotaDimension),
+		UpstreamProtocol:        string(m.UpstreamProtocol),
 	}
 }
 
@@ -4771,16 +4817,14 @@ func (r *accountRepository) RevertProxyFallback(ctx context.Context, accountID i
 	return nil
 }
 
-// ListShadowsByParent 返回指定父账号的影子账号；当前实现仅查 quota_dimension='spark'（唯一预设）。
-// 同时过滤 parent_account_id 和 quota_dimension='spark'，防止未来其它 linked 维度被误伤。
-// ⚠️ 新增影子维度时：须更新此函数（或新增维度专用列举），并检查所有调用点（级联删除/一母一影校验/type 守卫），否则会静默漏掉新维度。
-// 软删除行由 SoftDeleteMixin 拦截器自动排除，无需手写 deleted_at IS NULL。
+// ListShadowsByParent returns all active children for lifecycle propagation.
+// SoftDeleteMixin excludes deleted accounts.
 func (r *accountRepository) ListShadowsByParent(ctx context.Context, parentID int64) ([]*service.Account, error) {
 	if scoped := r.accountTransactionScope(ctx); scoped != r {
 		return scoped.ListShadowsByParent(ctx, parentID)
 	}
 	rows, err := r.client.Account.Query().
-		Where(dbaccount.ParentAccountIDEQ(parentID), dbaccount.QuotaDimensionEQ(dbaccount.QuotaDimensionSpark)).
+		Where(dbaccount.ParentAccountIDEQ(parentID)).
 		All(ctx)
 	if err != nil {
 		return nil, err

@@ -7,7 +7,7 @@ import {
   setPlatformCatalog
 } from '@/constants/platformCatalog'
 
-const { updateAccountMock, checkMixedChannelRiskMock, previewUpstreamGroup, authIsSimpleMode } = vi.hoisted(() => ({
+const { updateAccountMock, checkMixedChannelRiskMock, previewUpstreamGroup, getAvailableModelsMock, syncUpstreamModelsMock, showErrorMock, authIsSimpleMode } = vi.hoisted(() => ({
   updateAccountMock: vi.fn(),
   previewUpstreamGroup: vi.fn(),
   checkMixedChannelRiskMock: vi.fn(),
@@ -35,6 +35,7 @@ vi.mock('@/api/admin', () => ({
     accounts: {
       update: updateAccountMock,
       previewUpstreamGroup,
+      getAvailableModels: getAvailableModelsMock,
       checkMixedChannelRisk: checkMixedChannelRiskMock
     },
     settings: {
@@ -98,14 +99,18 @@ const ModelWhitelistSelectorStub = defineComponent({
   name: 'ModelWhitelistSelector',
   props: {
     modelMappings: { type: Array, default: () => [] },
+    availableModels: Array,
+    accountId: Number,
+    showUpstreamModelsButton: Boolean,
     modelValue: {
       type: Array,
       default: () => []
     }
   },
-  emits: ['update:modelValue'],
+  emits: ['update:modelValue', 'fetch-upstream-models', 'upstream-catalog'],
   template: `
     <div>
+      <button v-if="showUpstreamModelsButton" type="button" data-testid="fetch-upstream-models" @click="$emit('fetch-upstream-models')">fetch</button>
       <button
         type="button"
         data-testid="rewrite-to-snapshot"
@@ -692,6 +697,11 @@ describe('EditAccountModal', () => {
     await countInput!.setValue('257')
     await concurrencyInput!.setValue('999')
     await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock).not.toHaveBeenCalled()
+    expect(countInput!.element.value).toBe('257')
+    expect(concurrencyInput!.element.value).toBe('999')
+    expect(wrapper.get('[data-testid="proxy-pool-config-error"]').text()).toBe('admin.accounts.proxyPool.invalidConfig')
 
     expect(updateAccountMock).toHaveBeenCalledTimes(1)
     expect(updateAccountMock.mock.calls[0]?.[1]?.credentials).toMatchObject({
@@ -1393,9 +1403,7 @@ describe('EditAccountModal', () => {
     await wrapper.get('form#edit-account-form').trigger('submit.prevent')
 
     expect(updateAccountMock).toHaveBeenCalledTimes(1)
-    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty(
-      'openai_long_context_billing_enabled'
-    )
+    expect(updateAccountMock.mock.calls[0]?.[1]).not.toHaveProperty('extra')
   })
 
   it('preserves an explicit OpenAI long-context billing opt-out', async () => {
@@ -3348,6 +3356,40 @@ describe('EditAccountModal temp-unschedulable rule scope', () => {
     await wrapper.get('form#edit-account-form').trigger('submit.prevent')
 
     expect(savedRules().map((rule: { scope: string }) => rule.scope)).toEqual(['model', 'model'])
+    wrapper.unmount()
+  })
+
+  it.each([' 429,503,429 ', '429,', '429,600'])('validates multi-code edits %s before saving any rows', async codes => {
+    const account = buildAccountWithTempUnschedRules([
+      { error_code: 0, keywords: [], duration_minutes: 10, scope: 'model' },
+      { error_code: 429, keywords: [], duration_minutes: 20, scope: 'account', description: 'retry' }
+    ])
+    updateAccountMock.mockResolvedValue(account)
+    const wrapper = mountModal(account)
+    await wrapper.get('[data-testid="temp-unsched-error-code-1"]').setValue(codes)
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    if (codes === ' 429,503,429 ') {
+      expect(savedRules()).toEqual([
+        expect.objectContaining({ error_code: 0, scope: 'model' }),
+        ...[429, 503].map(error_code => ({ error_code, keywords: [], duration_minutes: 20, scope: 'account', description: 'retry' }))
+      ])
+    } else {
+      expect(updateAccountMock).not.toHaveBeenCalled()
+    }
+    wrapper.unmount()
+  })
+
+  it('saves status-only rules and rejects empty status codes', async () => {
+    const account = buildAccountWithTempUnschedRules([{ error_code: 429, keywords: [], duration_minutes: 10, scope: 'account' }])
+    updateAccountMock.mockResolvedValue(account)
+    const wrapper = mountModal(account)
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(savedRules()).toEqual([expect.objectContaining({ error_code: 429, keywords: [], scope: 'account' })])
+    updateAccountMock.mockClear()
+    await wrapper.get('[data-testid="temp-unsched-error-code-0"]').setValue('')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 

@@ -92,13 +92,14 @@
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { Account } from '@/types'
+import { readOpenAIOAuthResourceSnapshot } from '@/utils/openaiWebAccount'
 import type { OpenAIReferralEligibility } from '@/types/openaiReferrals'
 import { refreshOpenAIReferrals, sendOpenAIReferralInvite } from '@/api/admin/accounts'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 
 const props = defineProps<{ account: Account }>()
 const { t } = useI18n()
-const eligibility = ref<OpenAIReferralEligibility | null>(props.account.extra?.codex_referral_snapshot ?? null)
+const eligibility = ref<OpenAIReferralEligibility | null>(readOpenAIOAuthResourceSnapshot(props.account, 'codex_referral_snapshot') ?? null)
 const show = ref(false)
 const loading = ref(false)
 const sending = ref(false)
@@ -156,6 +157,7 @@ async function refresh() {
   try {
     const result = await refreshOpenAIReferrals(props.account.id)
     if (current !== generation) return
+    hasLiveEligibility = true
     eligibility.value = result.eligibility
     fresh.value = result.eligibility !== null
     if (!result.cache_persisted) warning.value = t('admin.accounts.openaiReferral.cacheFailed')
@@ -192,6 +194,7 @@ async function sendInvite() {
     })
     if (current !== generation) return
     if (!result.sent) throw { code: 'OPENAI_REFERRAL_SEND_UNKNOWN' }
+    hasLiveEligibility = true
     eligibility.value = result.eligibility
     fresh.value = !result.refresh_failed && result.eligibility !== null
     sentEmail.value = result.email
@@ -208,10 +211,16 @@ async function sendInvite() {
   }
 }
 
+watch(() => readOpenAIOAuthResourceSnapshot(props.account, 'codex_referral_snapshot'), () => {
+  if (hasLiveEligibility || loading.value || sending.value) return
+  eligibility.value = readOpenAIOAuthResourceSnapshot(props.account, 'codex_referral_snapshot') ?? null
+})
+
 watch(email, () => { confirmed.value = false })
 watch(() => props.account.id, () => {
   generation++
-  eligibility.value = props.account.extra?.codex_referral_snapshot ?? null
+  hasLiveEligibility = false
+  eligibility.value = readOpenAIOAuthResourceSnapshot(props.account, 'codex_referral_snapshot') ?? null
   show.value = false
   fresh.value = false
   loading.value = false

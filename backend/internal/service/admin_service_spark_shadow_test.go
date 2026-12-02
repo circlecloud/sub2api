@@ -56,7 +56,7 @@ func (s *sparkShadowRepoStub) GetByID(_ context.Context, id int64) (*Account, er
 func (s *sparkShadowRepoStub) ListShadowsByParent(_ context.Context, parentID int64) ([]*Account, error) {
 	var result []*Account
 	for _, acc := range s.accounts {
-		if acc.ParentAccountID != nil && *acc.ParentAccountID == parentID && acc.QuotaDimension == QuotaDimensionSpark {
+		if acc.ParentAccountID != nil && *acc.ParentAccountID == parentID {
 			cp := *acc
 			result = append(result, &cp)
 		}
@@ -113,7 +113,7 @@ func (s *sparkShadowRepoStub) BatchUpdateLastUsed(_ context.Context, _ map[int64
 func (s *sparkShadowRepoStub) ListByGroup(_ context.Context, _ int64) ([]Account, error) {
 	return nil, nil
 }
-func (s *sparkShadowRepoStub) ListWithFilters(_ context.Context, _ pagination.PaginationParams, _, _, _, _ string, _ int64, _ string) ([]Account, *pagination.PaginationResult, error) {
+func (s *sparkShadowRepoStub) ListWithFilters(_ context.Context, _ pagination.PaginationParams, _ AccountListFilters) ([]Account, *pagination.PaginationResult, error) {
 	return nil, nil, nil
 }
 
@@ -225,12 +225,11 @@ func TestCreateShadow_BindGroups(t *testing.T) {
 
 // TestDeleteAccount_CascadeToShadow verifies that deleting a parent account also
 // deletes its spark shadow account.
-// TestCreateShadow_InheritsParentConcurrency 验证外审 F3:未指定并发时
-// 影子继承母账号并发,避免 Concurrency=0 被限流器当作"无限并发"。
-func TestCreateShadow_InheritsParentConcurrency(t *testing.T) {
+// Shadows have independent safe scheduling defaults.
+func TestCreateShadowOwnConcurrencyDefault(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("unspecified_inherits_parent", func(t *testing.T) {
+	t.Run("unspecified_uses_local_default", func(t *testing.T) {
 		repo := newSparkShadowRepoStub()
 		svc := &adminServiceImpl{accountRepo: repo}
 		parent := &Account{
@@ -242,8 +241,8 @@ func TestCreateShadow_InheritsParentConcurrency(t *testing.T) {
 
 		shadow, err := svc.CreateShadow(ctx, parent.ID, ShadowOptions{Name: "conc-shadow"})
 		require.NoError(t, err)
-		require.Equal(t, 3, shadow.Concurrency, "未指定并发应继承母账号(非 0=无限)")
-		require.Equal(t, 3, repo.accounts[shadow.ID].Concurrency)
+		require.Equal(t, 1, shadow.Concurrency)
+		require.Equal(t, 1, repo.accounts[shadow.ID].Concurrency)
 	})
 
 	t.Run("explicit_positive_kept", func(t *testing.T) {
@@ -262,13 +261,10 @@ func TestCreateShadow_InheritsParentConcurrency(t *testing.T) {
 	})
 }
 
-// TestCreateShadow_InheritsParentPriorityWhenOmitted 验证外审第5轮 P1:未指定优先级时
-// 影子继承母账号 priority,而非直写 0 抢到最高调度优先级(repo SetPriority 绕过 ent 默认 50,
-// 调度比较数值越小越优先;前端一键创建只传 name 即触发该路径)。
-func TestCreateShadow_InheritsParentPriorityWhenOmitted(t *testing.T) {
+func TestCreateShadowOwnPriorityDefault(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("unspecified_inherits_parent", func(t *testing.T) {
+	t.Run("unspecified_uses_local_default", func(t *testing.T) {
 		repo := newSparkShadowRepoStub()
 		svc := &adminServiceImpl{accountRepo: repo}
 		parent := &Account{
@@ -281,8 +277,8 @@ func TestCreateShadow_InheritsParentPriorityWhenOmitted(t *testing.T) {
 		// 模拟前端一键创建:只传 name,priority 省略=0。
 		shadow, err := svc.CreateShadow(ctx, parent.ID, ShadowOptions{Name: "prio-shadow"})
 		require.NoError(t, err)
-		require.Equal(t, 30, shadow.Priority, "未指定优先级应继承母账号(而非 0=最高优先级)")
-		require.Equal(t, 30, repo.accounts[shadow.ID].Priority)
+		require.Equal(t, 50, shadow.Priority)
+		require.Equal(t, 50, repo.accounts[shadow.ID].Priority)
 	})
 
 	t.Run("explicit_positive_kept", func(t *testing.T) {

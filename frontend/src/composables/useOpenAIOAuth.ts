@@ -30,6 +30,7 @@ export type OpenAIOAuthPlatform = 'openai'
 
 export const OPENAI_WEB_PLATFORM_CLIENT_ID = 'app_2SKx67EdpoN0G6j64rFvigXD'
 export const OPENAI_WEB_CHATGPT_CLIENT_ID = 'app_X8zY6vW2pQ9tR3dE7nK1jL5gH'
+export const OPENAI_WEB_EXCEL_CLIENT_ID = 'app_fnr0pYvVwwFDocDumLG3H2Bp'
 
 export interface OpenAIWebAuthUrlOptions {
   proxyId?: number | null

@@ -23,6 +23,28 @@ type openaiOAuthService struct {
 	tokenURL string
 }
 
+// tokenURLForClientID preserves endpoint overrides while applying client-specific query parameters.
+func (s *openaiOAuthService) tokenURLForClientID(clientID string) string {
+	endpoint := s.tokenURL
+	if endpoint == "" {
+		endpoint = openai.TokenURL
+	}
+	if strings.TrimSpace(clientID) != openai.ExcelWebOAuthClientID {
+		return endpoint
+	}
+	if endpoint == openai.TokenURL {
+		return openai.ExcelWebOAuthTokenURL
+	}
+	parsed, err := url.Parse(endpoint)
+	if err != nil {
+		return endpoint
+	}
+	query := parsed.Query()
+	query.Set("unified", "true")
+	parsed.RawQuery = query.Encode()
+	return parsed.String()
+}
+
 func (s *openaiOAuthService) ExchangeCode(ctx context.Context, code, codeVerifier, redirectURI, proxyURL, clientID string) (*openai.TokenResponse, error) {
 	client, err := createOpenAIReqClient(proxyURL)
 	if err != nil {
@@ -53,7 +75,7 @@ func (s *openaiOAuthService) ExchangeCode(ctx context.Context, code, codeVerifie
 		SetHeader("originator", authOriginator).
 		SetFormDataFromValues(formData).
 		SetSuccessResult(&tokenResp).
-		Post(s.tokenURL)
+		Post(s.tokenURLForClientID(clientID))
 
 	if err != nil {
 		if shouldReturnOpenAINoProxyHint(ctx, proxyURL, err) {
@@ -103,7 +125,7 @@ func (s *openaiOAuthService) refreshTokenWithClientID(ctx context.Context, refre
 		SetHeader("originator", authOriginator).
 		SetFormDataFromValues(formData).
 		SetSuccessResult(&tokenResp).
-		Post(s.tokenURL)
+		Post(s.tokenURLForClientID(clientID))
 
 	if err != nil {
 		if shouldReturnOpenAINoProxyHint(ctx, proxyURL, err) {

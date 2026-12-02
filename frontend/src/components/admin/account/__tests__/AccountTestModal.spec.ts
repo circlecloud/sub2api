@@ -48,13 +48,13 @@ vi.mock('vue-i18n', async () => {
         if (key === 'admin.accounts.imagePreviewAlt' && params?.index) {
           return `test-image-${params.index}`
         }
-        return messages[key] || key
+        return (messages[key] || key).replace(/\{(\w+)\}/g, (match, name) => String(params?.[name] ?? match))
       }
     })
   }
 })
 
-function createStreamResponse(lines: string[]) {
+function createStreamResponse(lines: string[], readError?: Error) {
   const encoder = new TextEncoder()
   const chunks = lines.map((line) => encoder.encode(line))
   let index = 0
@@ -67,6 +67,7 @@ function createStreamResponse(lines: string[]) {
           if (index < chunks.length) {
             return { done: false, value: chunks[index++] }
           }
+          if (readError) throw readError
           return { done: true, value: undefined }
         })
       })
@@ -82,6 +83,7 @@ function mountModal(account: Record<string, unknown> = {
   status: 'active'
 }, realSelect = false, realDialog = false) {
   return mount(AccountTestModal, {
+    ...(realDialog ? { attachTo: document.body } : {}),
     props: {
       show: false,
       account
@@ -491,19 +493,56 @@ describe('AccountTestModal', () => {
       ])
     ) as any
 
-    const wrapper = mountModal({
-      id: 13,
-      name: 'Grok Account',
-      platform: 'grok',
-      type: 'oauth',
-      status: 'active'
-    })
+  it('does not show an empty reference collage for streams without a collage', async () => {
+    const wrapper = await runCollageTest([completeFrame])
+    expect(wrapper.find('[data-testid="reference-collage"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('retains Excel image previews and progress alongside HTTP 200 terminal error diagnostics', async () => {
+    getAvailableModels.mockResolvedValue([{ id: 'gpt-image-2', display_name: 'Image' }])
+    const image = 'data:image/png;base64,QUJD'
+    const body = 'event: error\ndata: {"error":"generation failed"}\n'
+    vi.mocked(fetch).mockResolvedValue(createStreamResponse([
+      { type: 'test_start', model: 'gpt-image-2' },
+      { type: 'status', text: '上游协议: /basispoints/api/images/generations' },
+      { type: 'content', text: '等待生成结果… 耗时: 5ms' },
+      { type: 'image', image_url: image },
+      { type: 'error', error: 'generation failed', upstream_status_code: 200, upstream_response_received: true, error_response_body: body }
+    ].map(event => `data: ${JSON.stringify(event)}\n`)))
+    const wrapper = mountModal({ id: 1, platform: 'openai', type: 'apikey', upstream_protocol: 'excel' }, false, true)
     await wrapper.setProps({ show: true })
     await flushPromises()
+    await submitTest(wrapper)
+    await wrapper.get('[data-testid="test-raw-response"]').trigger('click')
+    expect(wrapper.get('[data-testid="test-upstream-status"]').text()).toBe('Upstream HTTP status: 200')
+    expect(wrapper.get('[data-testid="test-error-body"]').element.textContent).toBe(body)
+    expect(wrapper.text()).toContain('等待生成结果… 耗时: 5ms')
+    await wrapper.get('[data-testid="generated-images"] img').trigger('click')
+    expect(wrapper.get('img[alt="admin.accounts.imageLightboxAlt"]').attributes('src')).toBe(image)
+    await wrapper.get('button[title="admin.accounts.copyOutput"]').trigger('click')
+    expect(copyToClipboard.mock.calls[0][0]).toContain(body)
+    expect(copyToClipboard.mock.calls[0][0]).toContain('上游协议: /basispoints/api/images/generations')
+    wrapper.unmount()
+  })
 
-    const buttons = wrapper.findAll('button')
-    const startButton = buttons.find((button) => button.text().includes('admin.accounts.startTest'))
-    expect(startButton).toBeTruthy()
+  it.each([401, 500])('labels non-SSE HTTP %i as an admin API failure and retains its body', async status => {
+    const body = `<html>admin error</html>\n${'detail'.repeat(300)}`
+    vi.mocked(fetch).mockResolvedValue(new Response(body, { status }))
+    const wrapper = mountModal()
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+    await submitTest(wrapper)
+    await flushPromises()
+    await wrapper.get('[data-testid="test-raw-response"]').trigger('click')
+    expect(wrapper.get('[data-testid="test-upstream-status"]').text()).toBe(`Admin API HTTP status: ${status}`)
+    expect(wrapper.get('[data-testid="test-error-body"]').element.textContent).toBe(body)
+    expect(wrapper.get('[data-testid="test-error-body-section"]').text()).toContain('admin.accounts.testAdminErrorBody')
+    expect(wrapper.get('[data-testid="test-error-body"]').find('html').exists()).toBe(false)
+    await wrapper.get('button[title="admin.accounts.copyOutput"]').trigger('click')
+    expect(copyToClipboard).toHaveBeenCalledWith(expect.stringContaining(body), 'admin.accounts.outputCopied')
+    wrapper.unmount()
+  })
 
   it.each([
     ['sent', 'sent-2026-01-01', true, 'usage.modelVariant'],

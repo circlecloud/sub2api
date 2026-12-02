@@ -1,6 +1,6 @@
 package service
 
-// parentHealthyForShadow 报告 spark 影子账号的母账号凭据是否可用(影子据此可被调度)。
+// parentHealthyForShadow checks the shared parent credentials and protocol-specific resource health.
 //
 // 非影子账号直接返回 true（不受此检查约束）。
 // lookup 将母账号 ID 解析为当前 Account（来自调度快照 map 或 repo）。
@@ -10,18 +10,74 @@ package service
 // 未过期、且**未处于 TempUnschedulableUntil 冷却期**——对 OpenAI 账号该字段由 401/token 刷新耗尽/
 // transport·proxy 故障写入,代表共享凭据或传输坏死,故**连坐**影子。
 //
-// **刻意排除** global 维度的 RateLimitResetAt/OverloadUntil 与母账号手动 Schedulable 开关:
+// Spark **刻意排除** global 维度的 RateLimitResetAt/OverloadUntil 与母账号手动 Schedulable 开关:
 // 母账号 global 429 不得连坐 spark 影子,否则会重新耦合影子架构本应解耦的两条 429 道。
 // 母账号未找到(nil)、非 OpenAI OAuth、或凭据不可用时影子被挡。
+//
+// Excel 只复用合法母账号凭据，业务调度状态属于影子自身。
 func parentHealthyForShadow(account *Account, lookup func(int64) *Account) bool {
 	if account == nil || !account.IsShadow() {
 		return true
 	}
 	parent := lookup(*account.ParentAccountID)
-	if parent == nil {
+	if parent == nil || !parent.IsOpenAIOAuth() {
 		return false
 	}
-	return parent.IsOpenAIOAuth() && parent.IsCredentialUsableForShadow()
+	if account.IsBasispointsExcelShadow() {
+		return parent.ID == *account.ParentAccountID && parent.IsCredentialUsableForExcel()
+	}
+	return parent.IsCredentialUsableForShadow()
+}
+
+// Excel credential/resource diagnostics are shared by inference and management.
+const (
+	openAIExcelParentUnresolvableReason = "excel_parent_unresolvable"
+	openAIExcelParentRateLimitedReason  = "excel_parent_rate_limited"
+	openAIExcelParentOverloadedReason   = "excel_parent_overloaded"
+	openAIExcelParentCredentialReason   = "excel_parent_credential_unusable"
+	openAIExcelParentStatusErrorReason  = "excel_parent_status_error"
+	openAIExcelParentQuotaPauseReason   = "excel_parent_quota_auto_pause"
+	openAIExcelResourcesFallbackReason  = "excel_resources_unavailable"
+)
+
+// orExcelResourceReason keeps filter statistics attributable if a future
+// rejection path forgets to name its reason.
+func orExcelResourceReason(reason string) string {
+	if reason == "" {
+		return openAIExcelResourcesFallbackReason
+	}
+	return reason
+}
+
+// excelShadowParentBlockReason validates the shared credential source only.
+func excelShadowParentBlockReason(parent *Account) string {
+	if parent == nil {
+		return openAIExcelParentUnresolvableReason
+	}
+	switch {
+	case parent.Status == StatusError:
+		return openAIExcelParentStatusErrorReason
+	case !parent.IsCredentialUsableForExcel():
+		return openAIExcelParentCredentialReason
+	}
+	return ""
+}
+
+// excelShadowModelIDs retains historical catalog metadata and identity fixtures.
+// Runtime defaults come from the independently configured free/paid model lists.
+func excelShadowModelIDs() []string {
+	return []string{"gpt-5.6-sol", "gpt-5.6-luna", "gpt-5.6-terra", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"}
+}
+
+// defaultExcelShadowModelMapping builds the historical identity mapping used by
+// compatibility fixtures. New accounts inherit the configured model lists.
+func defaultExcelShadowModelMapping() map[string]any {
+	models := excelShadowModelIDs()
+	mapping := make(map[string]any, len(models))
+	for _, model := range models {
+		mapping[model] = model
+	}
+	return mapping
 }
 
 // sparkModelVariants 返回所有归一到 spark 的模型 ID（当前仅 base：spark 无 effort 变体）。

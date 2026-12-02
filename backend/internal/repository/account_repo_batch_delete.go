@@ -1,8 +1,16 @@
 package repository
 
 import (
+	"context"
+	"errors"
+	"sort"
+	"time"
+
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	dbaccount "github.com/Wei-Shaw/sub2api/ent/account"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/lib/pq"
 
 	entdialect "entgo.io/ent/dialect"
 )
@@ -113,6 +121,88 @@ func (r *accountRepository) DeleteBatchAccounts(ctx context.Context, target serv
 	r.deleteSchedulerAccountSnapshots(cacheCtx, preview.TargetIDs)
 	cancel()
 	return accountBatchDeleteResult(preview, groupIDs, pricingChanged, accounts), nil
+}
+
+// CreateShadowWithAccountGroups serializes linked-shadow creation with batch
+// account deletion. It re-checks the parent under the same table lock used by
+// delete confirmation, preventing a shadow from being inserted after its parent
+// has been soft-deleted.
+func (r *accountRepository) CreateShadowWithAccountGroups(ctx context.Context, parentID int64, shadow *service.Account, groups []service.AccountGroup) error {
+	if r == nil || r.client == nil || shadow == nil || parentID <= 0 {
+		return service.ErrAccountNilInput
+	}
+	tx, err := r.client.Tx(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	txCtx := dbent.NewTxContext(ctx, tx)
+	txClient := tx.Client()
+	exec, ok := txClient.Driver().(sqlExecutor)
+	if !ok {
+		return errors.New("shadow account transaction does not support SQL execution")
+	}
+	if txClient.Driver().Dialect() == entdialect.Postgres {
+		if _, err := exec.ExecContext(txCtx, `LOCK TABLE accounts, account_groups, groups IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+			return err
+		}
+	}
+	parentEntity, err := txClient.Account.Query().
+		Where(dbaccount.IDEQ(parentID), dbaccount.DeletedAtIsNil()).
+		ForUpdate().
+		Only(txCtx)
+	if err != nil {
+		return translatePersistenceError(err, service.ErrAccountNotFound, nil)
+	}
+	// The preflight account may have changed before this transaction obtained its lock.
+	parent := accountEntityToService(parentEntity)
+	errorPrefix := "SPARK_SHADOW_"
+	if shadow.UpstreamProtocolOrDefault() == service.UpstreamProtocolExcel {
+		errorPrefix = "EXCEL_SHADOW_"
+	}
+	if !parent.IsOpenAIOAuth() || (shadow.UpstreamProtocolOrDefault() != service.UpstreamProtocolExcel && parent.Type != service.AccountTypeOAuth) {
+		return infraerrors.BadRequest(errorPrefix+"INVALID_PARENT", "shadow requires an OpenAI OAuth parent account")
+	}
+	if parent.IsShadow() {
+		return infraerrors.BadRequest(errorPrefix+"PARENT_IS_SHADOW", "shadow parent must be a real account, not another shadow")
+	}
+	shadow.ParentAccountID = &parentID
+	if shadow.IsSparkShadow() {
+		shadow.ProxyID = parent.ProxyID
+		shadow.Proxy = parent.Proxy
+		if shadow.Extra == nil {
+			shadow.Extra = make(map[string]any)
+		}
+		shadow.Extra["openai_long_context_billing_enabled"] = parent.IsOpenAILongContextBillingEnabled()
+		delete(shadow.Extra, service.AccountProxyPoolConfigExtraKey)
+		if pool, configured := parent.GetProxyPoolConfig(); configured {
+			shadow.Extra[service.AccountProxyPoolConfigExtraKey] = map[string]any{"count": pool.Count, "concurrency": pool.Concurrency}
+		}
+	}
+	if err := createAccountRecord(txCtx, txClient, shadow); err != nil {
+		return err
+	}
+	groupIDs := make([]int64, 0, len(groups))
+	if len(groups) > 0 {
+		builders := make([]*dbent.AccountGroupCreate, 0, len(groups))
+		for index := range groups {
+			groups[index].AccountID = shadow.ID
+			groupIDs = append(groupIDs, groups[index].GroupID)
+			builders = append(builders, txClient.AccountGroup.Create().
+				SetAccountID(shadow.ID).
+				SetGroupID(groups[index].GroupID).
+				SetPriority(groups[index].Priority))
+		}
+		if _, err := txClient.AccountGroup.CreateBulk(builders...).Save(txCtx); err != nil {
+			return err
+		}
+	}
+	shadow.GroupIDs = append([]int64(nil), groupIDs...)
+	shadow.AccountGroups = append([]service.AccountGroup(nil), groups...)
+	if err := enqueueSchedulerOutbox(txCtx, exec, service.SchedulerOutboxEventAccountChanged, &shadow.ID, nil, buildSchedulerGroupPayload(groupIDs)); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func lockAccountBatchDeleteTables(ctx context.Context, client *dbent.Client, exec sqlExecutor) error {

@@ -1,3 +1,5 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { exportData } from '@/api/admin/accounts'
 
 import {
   buildActiveAccountFilters,
@@ -6,6 +8,13 @@ import {
   buildBulkAccountFilters,
   type AccountQuerySource
 } from '../query'
+
+const { get } = vi.hoisted(() => ({ get: vi.fn() }))
+vi.mock('@/api/client', () => ({ apiClient: { get } }))
+
+const invalidShadowStrings = [' ', '\t\n', ' spark ', 'excel ', ' none', 'all ', 'unknown', 'SPARK']
+const invalidShadowValues = [null, 0, 1, false, true, [], ['spark'], {}, { toString: () => 'spark' }]
+const shadowSource = (shadow_type: unknown) => ({ shadow_type } as AccountQuerySource)
 
 describe('admin account query helpers', () => {
   describe.each([

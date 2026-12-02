@@ -11,6 +11,12 @@
       @submit.prevent="handleSubmit"
       class="space-y-5"
     >
+      <div v-if="isShadow" data-testid="shadow-inheritance-info" class="rounded-lg border border-blue-200 bg-blue-50 p-4 text-sm dark:border-blue-800 dark:bg-blue-900/20">
+        <p>{{ t('admin.accounts.parentAccount') }}: #{{ account.parent_account_id }}</p>
+        <p>{{ t('admin.accounts.upstreamProtocol') }}: {{ isExcelShadow ? t('admin.accounts.excelShadow') : t('admin.accounts.defaultProtocol') }}</p>
+        <p v-if="isSparkShadow">{{ t('admin.accounts.sparkShadow') }}</p>
+        <p v-if="!isExcelShadow" class="mt-2">{{ t('admin.accounts.shadowCredentialInheritance') }}</p>
+      </div>
       <div>
         <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
           <label class="input-label mb-0">{{ t('common.name') }}</label>
@@ -1736,12 +1742,13 @@
           <div>
             <label class="input-label mb-0">{{ t('admin.accounts.tempUnschedulable.title') }}</label>
             <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-              {{ t('admin.accounts.tempUnschedulable.hint') }}
+              {{ t(isExcelShadow ? 'admin.accounts.tempUnschedulable.excelInheritanceHint' : 'admin.accounts.tempUnschedulable.hint') }}
             </p>
           </div>
           <button
             type="button"
             @click="tempUnschedEnabled = !tempUnschedEnabled"
+            data-testid="temp-unsched-toggle"
             :class="[
               'relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2',
               tempUnschedEnabled ? 'bg-primary-600' : 'bg-gray-200 dark:bg-dark-600'
@@ -1819,10 +1826,9 @@
                 <div>
                   <label class="input-label">{{ t('admin.accounts.tempUnschedulable.errorCode') }}</label>
                   <input
-                    v-model.number="rule.error_code"
-                    type="number"
-                    min="100"
-                    max="599"
+                    v-model="rule.error_code"
+                    type="text"
+                    :data-testid="`temp-unsched-error-code-${index}`"
                     class="input"
                     :placeholder="t('admin.accounts.tempUnschedulable.errorCodePlaceholder')"
                   />
@@ -1994,6 +2000,7 @@
       </div>
 
       <UpstreamRequestIdHeaderField
+        v-if="!isShadow"
         v-model="upstreamRequestIdHeader"
         :platform="account.platform"
         :type="account.type"
@@ -2008,7 +2015,7 @@
         </div>
         <div>
           <label class="input-label">{{ t('admin.accounts.loadFactor') }}</label>
-          <input v-model.number="form.load_factor" type="number" min="1"
+          <input v-model.number="form.load_factor" type="number" min="1" data-testid="account-load-factor"
             class="input" :placeholder="String(form.concurrency || 1)"
             @input="form.load_factor = (form.load_factor &amp;&amp; form.load_factor >= 1) ? form.load_factor : null" />
           <p class="input-hint">{{ t('admin.accounts.loadFactorHint') }}</p>
@@ -2607,7 +2614,7 @@
 
       <!-- OpenAI API 长上下文计费开关 -->
       <div
-        v-if="account?.platform === 'openai' && !isSparkShadow && !hideAccountLongContextBilling && (account?.type === 'oauth' || account?.type === 'setup-token' || account?.type === 'apikey')"
+        v-if="account?.platform === 'openai' && !isShadow && !hideAccountLongContextBilling && (account?.type === 'oauth' || account?.type === 'setup-token' || account?.type === 'apikey')"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
       >
         <div class="flex items-center justify-between gap-4">
@@ -2754,7 +2761,7 @@
             </p>
           </div>
           <div class="w-44">
-            <Select v-model="openAICompactMode" :options="openAICompactModeOptions" />
+            <Select v-model="openAICompactMode" :options="openAICompactModeOptions" :disabled="isShadow" data-testid="account-compact-mode" />
           </div>
         </div>
         <div class="rounded-lg bg-gray-50 px-3 py-2 text-xs text-gray-600 dark:bg-dark-700 dark:text-gray-300">
@@ -3466,6 +3473,7 @@ import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 
 import { adminAPI } from '@/api/admin'
+import type { SyncUpstreamModelsResult } from '@/api/admin/accounts'
 import { SCHEDULING_THRESHOLD_PLATFORMS } from '@/api/admin/settings'
 import { useQuotaNotifyState } from '@/composables/useQuotaNotifyState'
 import type {
@@ -3488,6 +3496,7 @@ import type {
   TempUnschedulableScope
 } from '@/types'
 import FireFlyAuthFields from './FireFlyAuthFields.vue'
+import { normalizeExcelFastBilling, type ExcelFastBillingConfig } from './ExcelFastBillingFields.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import Select from '@/components/common/Select.vue'
@@ -3573,7 +3582,9 @@ import {
 import { extractApiErrorMessage, extractI18nErrorMessage } from '@/utils/apiError'
 import { createStableObjectKeyResolver } from '@/utils/stableObjectKey'
 import { supportsAccountQuota } from '@/utils/accountQuota'
+import { getAccountEditCapabilities, isExcelAccount } from '@/utils/accountEditCapabilities'
 import { isOpenAIWebAccount } from '@/utils/openaiWebAccount'
+import { buildTempUnschedRules } from '@/utils/tempUnschedRules'
 import { getAccountExpiryTimestamp } from '@/components/account/accountExpiry'
 import { allSelectedGroupsEnableLongContextPricing } from '@/components/account/longContextBilling'
 import {
@@ -3629,9 +3640,12 @@ const selectableGroups = computed(() => {
   return Array.from(groups.values())
 })
 
-// Spark 影子账号(parent_account_id 非空):代理恒继承母账号,不可独立编辑(外审 B/P1),
-// 故隐藏代理选择器。
-const isSparkShadow = computed(() => props.account?.parent_account_id != null)
+// 所有影子继承母账号凭证和代理；Excel 还共享母账号资源与用量。
+const isShadow = computed(() => props.account?.parent_account_id != null)
+const isExcelShadow = computed(() => isExcelAccount(props.account))
+const canEditOpenAIImageSizeTiers = computed(() => isOpenAIImageSizeTiersEditable(props.account))
+const canEditProxy = computed(() => getAccountEditCapabilities(props.account ? [props.account] : []).can_edit_proxy)
+const isSparkShadow = computed(() => isShadow.value && props.account?.quota_dimension === 'spark')
 
 const hideAccountLongContextBilling = computed(() => {
   return allSelectedGroupsEnableLongContextPricing(form.group_ids, props.groups)
@@ -3753,7 +3767,7 @@ interface ModelMapping {
 }
 
 interface TempUnschedRuleForm {
-  error_code: number | null
+  error_code: string | number | null
   keywords: string
   duration_minutes: number | null
   description: string
@@ -3948,6 +3962,12 @@ const openAICompactModelMappings = ref<ModelMapping[]>([])
 const modelRestrictionMode = ref<'whitelist' | 'mapping'>('whitelist')
 const allowedModels = ref<string[]>([])
 const fetchingUpstreamModels = ref(false)
+const excelUpstreamCatalog = ref<SyncUpstreamModelsResult | null>(null)
+const acceptExcelUpstreamCatalog = (catalog: SyncUpstreamModelsResult) => {
+  if (!isExcelShadow.value) return
+  availableModelsLoadSeq.value++
+  excelUpstreamCatalog.value = catalog
+}
 const upstreamAvailableModels = ref<string[] | null>(null)
 const availableModelsLoadSeq = ref(0)
 const DEFAULT_POOL_MODE_RETRY_COUNT = 3
@@ -4747,6 +4767,8 @@ const form = reactive({
 })
 
 const selectedProxy = computed(() => props.proxies.find(proxy => proxy.id === form.proxy_id) ?? null)
+const excelFastBillingConfig = ref<ExcelFastBillingConfig | null>(null)
+const intelligenceConfig = ref<IntelligenceAccountConfig | null>(null)
 const currentProxyPoolAssignment = computed(() => {
   if (form.proxy_id !== props.account?.proxy_id) return null
   return props.account?.proxy_pool_assignment ?? null
@@ -4786,6 +4808,12 @@ const normalizeNonNegativeFinite = (value: number): number => {
   return Number.isFinite(normalized) ? Math.max(0, normalized) : 0
 }
 
+const proxyPoolConfigInvalid = computed(() => {
+  const config = form.proxy_pool_config
+  return canEditProxy.value && selectedProxy.value?.protocol === 'pool' && config != null && [config.count, config.concurrency].some(value =>
+    !Number.isInteger(value) || value < 0 || value > 256
+  )
+})
 
 const handleUpstreamBillingRateSyncChange = (enabled: boolean) => {
   upstreamBillingRateSyncEnabled.value = enabled
@@ -4872,8 +4900,8 @@ const applyOpenAIModelMappingCredentials = (credentials: Record<string, unknown>
 
   if (shouldApplyModelMapping) {
     const modelMapping = buildModelRestrictionMapping()
-    if (modelMapping) {
-      credentials.model_mapping = modelMapping
+    if (modelMapping || isExcelShadow.value) {
+      credentials.model_mapping = modelMapping ?? {}
     } else {
       delete credentials.model_mapping
     }
@@ -4896,6 +4924,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   antigravityMixedChannelConfirmed.value = false
   fetchingUpstreamModels.value = false
   upstreamAvailableModels.value = null
+  excelUpstreamCatalog.value = null
   showMixedChannelWarning.value = false
   mixedChannelWarningDetails.value = null
   mixedChannelWarningRawMessage.value = ''
@@ -5134,6 +5163,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
 
   loadTempUnschedRules(credentials)
   loadAccountSchedulingThresholdOverride(newAccount.platform, newAccount.type, credentials)
+  excelFastBillingConfig.value = isExcelShadow.value ? normalizeExcelFastBilling(credentials?.excel_fast_billing) : null
 
   // Load header override state for eligible account platforms/types
   headerOverrideEnabled.value = false
@@ -5549,42 +5579,8 @@ const moveTempUnschedRule = (index: number, direction: number) => {
   rules[target] = current
 }
 
-const buildTempUnschedRules = (rules: TempUnschedRuleForm[]) => {
-  const out: Array<{
-    error_code: number
-    keywords: string[]
-    duration_minutes: number
-    description: string
-    scope: TempUnschedulableScope
-  }> = []
-
-  for (const rule of rules) {
-    const errorCode = Number(rule.error_code)
-    const duration = Number(rule.duration_minutes)
-    const keywords = splitTempUnschedKeywords(rule.keywords)
-    if (!Number.isFinite(errorCode) || errorCode < 100 || errorCode > 599) {
-      continue
-    }
-    if (!Number.isFinite(duration) || duration <= 0) {
-      continue
-    }
-    if (keywords.length === 0) {
-      continue
-    }
-    out.push({
-      error_code: Math.trunc(errorCode),
-      keywords,
-      duration_minutes: Math.trunc(duration),
-      description: rule.description.trim(),
-      scope: rule.scope
-    })
-  }
-
-  return out
-}
-
 const applyTempUnschedConfig = (credentials: Record<string, unknown>) => {
-  if (!tempUnschedEnabled.value) {
+  if (!tempUnschedEnabled.value || (isExcelShadow.value && tempUnschedRules.value.length === 0)) {
     delete credentials.temp_unschedulable_enabled
     delete credentials.temp_unschedulable_rules
     return true
@@ -5606,7 +5602,7 @@ function supportsAccountSchedulingThresholdOverridePlatform(
   platform: Account['platform'] | undefined,
   type: Account['type'] | undefined
 ) {
-  if (!platform || !type) return false
+  if (isShadow.value || !platform || !type) return false
   return !isOpenAIWebAccount({ platform, type }) &&
     (SCHEDULING_THRESHOLD_PLATFORMS as readonly string[]).includes(platform)
 }
@@ -5794,13 +5790,6 @@ function resolveTempUnschedScope(value: unknown, errorCode: number | null): Temp
     return scope
   }
   return errorCode === 401 ? 'account' : 'model'
-}
-
-const splitTempUnschedKeywords = (value: string) => {
-  return value
-    .split(/[,;]/)
-    .map((item) => item.trim())
-    .filter((item) => item.length > 0)
 }
 
 function toPositiveNumber(value: unknown) {
@@ -5993,7 +5982,7 @@ const handleSubmit = async () => {
     appStore.showError(t('admin.accounts.pleaseSelectStatus'))
     return
   }
-	if (autoResetCreditEnabled.value) {
+	if (!isShadow.value && autoResetCreditEnabled.value) {
 		const thresholds = [autoResetCredit5hThreshold.value, autoResetCredit7dThreshold.value]
 		if (thresholds.some((value) => !Number.isFinite(value) || value < 0.1 || value > 100)) {
 			appStore.showError(t('admin.accounts.autoResetCredit.thresholdInvalid'))
@@ -6361,8 +6350,11 @@ const handleSubmit = async () => {
     }
 
     // OpenAI/Grok OAuth: persist model mapping to credentials
-    if ((props.account.platform === 'openai' || props.account.platform === 'grok') && props.account.type === 'oauth') {
-      const currentCredentials = isSparkShadow.value
+    if ((props.account.platform === 'openai' || props.account.platform === 'grok') && props.account.type === 'oauth' && !isOpenAIFireFlyAccount.value) {
+      const currentCredentials = isExcelShadow.value
+        ? Object.fromEntries(Object.entries((updatePayload.credentials as Record<string, unknown>) || {})
+          .filter(([key]) => key === 'temp_unschedulable_enabled' || key === 'temp_unschedulable_rules'))
+        : isShadow.value
         ? {}
         : (updatePayload.credentials as Record<string, unknown>) ||
           ((props.account.credentials as Record<string, unknown>) || {})
@@ -6438,7 +6430,7 @@ const handleSubmit = async () => {
 
     // OpenAI: 手动覆盖八档订阅 plan_type，保留凭据原始值。仅 OAuth 非影子账号：
     // 影子账号凭据由母账号管理(且后端会 sanitize),setup-token 无订阅调度语义。
-    if (props.account.platform === 'openai' && props.account.type === 'oauth' && !isSparkShadow.value) {
+    if (props.account.platform === 'openai' && props.account.type === 'oauth' && !isShadow.value) {
       const currentCredentials = (updatePayload.credentials as Record<string, unknown>) ||
         ((props.account.credentials as Record<string, unknown>) || {})
       updatePayload.credentials = applyPlanType({ ...currentCredentials }, editPlanType.value)
@@ -6638,7 +6630,7 @@ const handleSubmit = async () => {
       } else {
         delete newExtra.openai_responses_flatten_namespaces
       }
-      if (isSparkShadow.value) {
+      if (isShadow.value) {
         delete newExtra.openai_long_context_billing_enabled
       } else {
         newExtra.openai_long_context_billing_enabled = openAILongContextBillingEnabled.value
@@ -6849,6 +6841,16 @@ const handleSubmit = async () => {
     }
 
 
+    if (isExcelShadow.value && (excelFastBillingConfig.value !== null || props.account.credentials?.excel_fast_billing !== undefined)) {
+      updatePayload.credentials = { ...(updatePayload.credentials || {}), excel_fast_billing: normalizeExcelFastBilling(excelFastBillingConfig.value) }
+    }
+    // 编辑表单会包含继承的展示值；不得把它们写回影子账号。
+    if (isShadow.value) {
+      if (!canEditProxy.value) {
+        delete updatePayload.proxy_id
+        delete updatePayload.proxy_pool_config
+      }
+    }
     const canContinue = await ensureAntigravityMixedChannelConfirmed(async () => {
       await submitUpdateAccount(accountID, updatePayload)
     })

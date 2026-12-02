@@ -84,6 +84,10 @@ func filterRetiredOpenAIPublicModelsBody(body []byte, accounts []Account, codex 
 // Compact-only administrator mappings are evaluated against their actual
 // target, without treating an old client-visible name as a retired target.
 func supportsOpenAIRequestModel(account *Account, requestedModel string, requireCompact bool) bool {
+	if account != nil && account.IsBasispointsExcelShadow() {
+		upstreamModel, err := resolveExcelUpstreamModel(account, requestedModel)
+		return err == nil && !isRetiredOpenAISubscriptionModel(account, upstreamModel)
+	}
 	if isRetiredOpenAISubscriptionModel(account, resolveOpenAIAccountUpstreamModelForRequest(account, requestedModel, requireCompact)) {
 		return false
 	}

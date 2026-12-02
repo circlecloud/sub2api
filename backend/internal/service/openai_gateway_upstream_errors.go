@@ -581,6 +581,10 @@ func (s *OpenAIGatewayService) handleFailoverSideEffects(ctx context.Context, re
 	return s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, responseBody)
 }
 
+// An optional sink owns the final write and its successful-write marker.
+// Account health, passthrough policy and failover decisions remain shared.
+type openAIHTTPErrorSink func(*gin.Context, int, gin.H)
+
 func (s *OpenAIGatewayService) handleErrorResponse(
 	ctx context.Context,
 	resp *http.Response,
@@ -589,6 +593,30 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 	requestBody []byte,
 	requestedModel ...string,
 ) (*OpenAIForwardResult, error) {
+	return s.handleErrorResponseWithSink(ctx, resp, c, account, requestBody, nil, requestedModel...)
+}
+
+func (s *OpenAIGatewayService) handleErrorResponseWithSink(
+	ctx context.Context,
+	resp *http.Response,
+	c *gin.Context,
+	account *Account,
+	requestBody []byte,
+	sink openAIHTTPErrorSink,
+	requestedModel ...string,
+) (*OpenAIForwardResult, error) {
+	markCommitted := func() {
+		if sink == nil {
+			MarkResponseCommitted(c)
+		}
+	}
+	writeJSON := func(status int, payload gin.H) {
+		if sink != nil {
+			sink(c, status, payload)
+		} else {
+			c.JSON(status, payload)
+		}
+	}
 	body := s.readUpstreamErrorBody(resp)
 	body = s.redactAgentIdentitySensitiveBody(ctx, account, body)
 
@@ -608,7 +636,11 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		if contentType == "" {
 			contentType = "application/json"
 		}
-		c.Data(resp.StatusCode, contentType, body)
+		if sink != nil {
+			writeJSON(resp.StatusCode, gin.H{"error": gin.H{"type": "invalid_request_error", "message": cyberMsg, "code": code}})
+		} else {
+			c.Data(resp.StatusCode, contentType, body)
+		}
 		if cyberMsg == "" {
 			return nil, fmt.Errorf("openai cyber_policy: %d", resp.StatusCode)
 		}
@@ -618,8 +650,8 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		clientMsg := grokContentPolicyClientMessage(body)
 		setOpsUpstreamError(c, resp.StatusCode, clientMsg, truncateString(string(body), 2048))
 		writeOpenAIPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
-		MarkResponseCommitted(c)
-		c.JSON(http.StatusForbidden, gin.H{
+		markCommitted()
+		writeJSON(http.StatusForbidden, gin.H{
 			"error": gin.H{
 				"type":    "invalid_request_error",
 				"message": clientMsg,
@@ -684,8 +716,8 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		"upstream_error",
 		"Upstream request failed",
 	); matched {
-		MarkResponseCommitted(c)
-		c.JSON(status, gin.H{
+		markCommitted()
+		writeJSON(status, gin.H{
 			"error": gin.H{
 				"type":    errType,
 				"message": errMsg,
@@ -714,8 +746,8 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 			Message:            upstreamMsg,
 			Detail:             upstreamDetail,
 		})
-		MarkResponseCommitted(c)
-		c.JSON(http.StatusInternalServerError, gin.H{
+		markCommitted()
+		writeJSON(http.StatusInternalServerError, gin.H{
 			"error": gin.H{
 				"type":    "upstream_error",
 				"message": "Upstream gateway error",
@@ -763,7 +795,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		}
 	}
 
-	MarkResponseCommitted(c)
+	markCommitted()
 
 	// 上游 400 是确定性的请求错误：同一份请求体换账号、重试多少次都会失败。归一成
 	// 502 upstream_error 会让下游网关把它当成可重试的上游故障反复重放（#5479 实测
@@ -776,7 +808,17 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 	// 回真实状态码 + invalid_request_error + 真实 message；/v1/images 还额外透传
 	// code/param。原生 Responses 是唯一漏掉的一条。
 	if isOpenAIDeterministicClientError(resp.StatusCode) {
-		writeOpenAIUpstreamClientError(c, resp.StatusCode, body, upstreamMsg)
+		if sink != nil {
+			errorFields := gin.H{"type": "invalid_request_error", "message": upstreamMsg}
+			for _, key := range []string{"code", "param"} {
+				if value := gjson.GetBytes(body, "error."+key); value.Type == gjson.String {
+					errorFields[key] = value.String()
+				}
+			}
+			writeJSON(resp.StatusCode, gin.H{"error": errorFields})
+		} else {
+			writeOpenAIUpstreamClientError(c, resp.StatusCode, body, upstreamMsg)
+		}
 		if upstreamMsg == "" {
 			return nil, fmt.Errorf("upstream error: %d", resp.StatusCode)
 		}
@@ -817,7 +859,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 	// own cooldown hint is safe to forward (see UpstreamRateLimitRetryAfterSeconds).
 	SetUpstreamRateLimitRetryAfter(c, resp.StatusCode, resp.Header, body, s.cfg)
 
-	c.JSON(statusCode, gin.H{
+	writeJSON(statusCode, gin.H{
 		"error": gin.H{
 			"type":    errType,
 			"message": errMsg,
@@ -846,6 +888,22 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 	writeError compatErrorWriter,
 	requestedModel ...string,
 ) (*OpenAIForwardResult, error) {
+	return s.handleCompatErrorResponseWithSink(resp, c, account, writeError, false, requestedModel...)
+}
+
+func (s *OpenAIGatewayService) handleCompatErrorResponseWithSink(
+	resp *http.Response,
+	c *gin.Context,
+	account *Account,
+	writeError compatErrorWriter,
+	sinkOwnsCommit bool,
+	requestedModel ...string,
+) (*OpenAIForwardResult, error) {
+	markCommitted := func() {
+		if !sinkOwnsCommit {
+			MarkResponseCommitted(c)
+		}
+	}
 	body := s.readUpstreamErrorBody(resp)
 	body = s.redactAgentIdentitySensitiveBody(context.Background(), account, body)
 
@@ -874,7 +932,7 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 	if account != nil && account.Platform == PlatformGrok && isGrokContentPolicyRejection(resp.StatusCode, body) {
 		clientMsg := grokContentPolicyClientMessage(body)
 		setOpsUpstreamError(c, resp.StatusCode, clientMsg, truncateString(string(body), 2048))
-		MarkResponseCommitted(c)
+		markCommitted()
 		writeError(c, http.StatusForbidden, "invalid_request_error", clientMsg)
 		return nil, fmt.Errorf("grok content policy rejection: %s", clientMsg)
 	}
@@ -900,7 +958,7 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 		c, account.Platform, resp.StatusCode, body,
 		http.StatusBadGateway, "api_error", "Upstream request failed",
 	); matched {
-		MarkResponseCommitted(c)
+		markCommitted()
 		writeError(c, status, errType, errMsg)
 		if upstreamMsg == "" {
 			upstreamMsg = errMsg
@@ -926,7 +984,7 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 			Message:            upstreamMsg,
 			Detail:             upstreamDetail,
 		})
-		MarkResponseCommitted(c)
+		markCommitted()
 		writeError(c, http.StatusInternalServerError, "api_error", "Upstream gateway error")
 		if upstreamMsg == "" {
 			return nil, fmt.Errorf("upstream error: %d (not in custom error codes)", resp.StatusCode)
@@ -968,7 +1026,7 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 		}
 	}
 
-	MarkResponseCommitted(c)
+	markCommitted()
 
 	// Map status code to error type and write response
 	errType := "api_error"

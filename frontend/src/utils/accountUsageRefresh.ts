@@ -41,6 +41,7 @@ export const buildOpenAIUsageRefreshKey = (account: Pick<Account, 'id' | 'platfo
     account.last_used_at,
     account.rate_limit_reset_at,
     extra.codex_usage_updated_at,
+    extra.codex_usage_complete_at,
     extra.codex_5h_used_percent,
     extra.codex_5h_reset_at,
     extra.codex_5h_reset_after_seconds,

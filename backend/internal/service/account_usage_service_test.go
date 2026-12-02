@@ -213,6 +213,21 @@ func TestAccountUsageService_GetUsage_KiroAPIKeyReturnsCreditUsage(t *testing.T)
 	require.Nil(t, usage.SevenDay)
 }
 
+// Web product tests keep WHAM offline; shared quota windows have separate coverage.
+func stubWebCodexProbe(t *testing.T) {
+	t.Helper()
+	client, err := httppool.GetClient(httppool.Options{Timeout: 15 * time.Second, ResponseHeaderTimeout: 10 * time.Second})
+	require.NoError(t, err)
+	transport := client.Transport
+	t.Cleanup(func() { client.Transport = transport })
+	client.Transport = usagePredictionRoundTripper(func(req *http.Request) (*http.Response, error) {
+		if req.Method != http.MethodGet || req.URL.String() != chatgptWhamUsageURL {
+			return nil, fmt.Errorf("unexpected quota request: %s %s", req.Method, req.URL)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{}`)), Request: req}, nil
+	})
+}
+
 func TestOpenAIWebUsageForceRefreshProbeErrorReturnsUsageError(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusTooManyRequests)
@@ -367,14 +382,14 @@ func TestShouldRefreshOpenAICodexSnapshot_SparkShadowIgnoresWSv2(t *testing.T) {
 		t.Fatal("expected fresh spark shadow to skip refresh (TTL not elapsed)")
 	}
 
-	// 反向对照:普通账号无 WSv2 + 过期时间戳→仍不刷(WSv2 门控普通账号的 probe 刷新)。
+	// Global WHAM discovery is independent of the inference transport.
 	normalNoWS := &Account{
 		Platform: PlatformOpenAI,
 		Type:     AccountTypeOAuth,
 		Extra:    map[string]any{"codex_usage_updated_at": staleAt},
 	}
-	if shouldRefreshOpenAICodexSnapshot(normalNoWS, usage, now) {
-		t.Fatal("expected non-WSv2 normal account to skip codex probe refresh")
+	if !shouldRefreshOpenAICodexSnapshot(normalNoWS, usage, now) {
+		t.Fatal("expected stale global quota to refresh without WSv2")
 	}
 }
 
@@ -1040,6 +1055,17 @@ func TestAccountUsageService_OpenAIWebConcurrentForceAndNonForceShareInFlightPro
 
 func TestAccountUsageService_OpenAIWebConcurrentForceRefreshesShareInFlightProbe(t *testing.T) {
 	testOpenAIWebConcurrentRefreshesShareProbe(t, true, true)
+}
+
+type webUsageFlightWaitContext struct {
+	context.Context
+	entered chan struct{}
+	once    sync.Once
+}
+
+func (c *webUsageFlightWaitContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.entered) })
+	return c.Context.Done()
 }
 
 func testOpenAIWebConcurrentRefreshesShareProbe(t *testing.T, firstForce, secondForce bool) {

@@ -3,11 +3,13 @@ package handler
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 )
@@ -42,6 +44,7 @@ type responsesFailedBody struct {
 // 后面不会再续流。
 type responsesFailedEvent struct {
 	Type           string              `json:"type"`
+	Retryable      bool                `json:"retryable,omitempty"`
 	SequenceNumber int                 `json:"sequence_number"`
 	Response       responsesFailedBody `json:"response"`
 }
@@ -122,6 +125,7 @@ func writeResponsesFailedSSEWithDetails(c *gin.Context, errType, code, message, 
 	if errType == service.ModelRouterBlockedErrorType && code == service.ModelRouterBlockedErrorCode {
 		errorType = errType
 	}
+	retryable, _ := metadata["retryable"].(bool)
 	payload, err := json.Marshal(responsesFailedEvent{
 		Type:      "response.failed",
 		Retryable: retryable,

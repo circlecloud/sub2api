@@ -6520,6 +6520,8 @@
             ref="settingsOpenAIExtensionRef"
             :form="form"
             :responses-developer-prefix-model-options="openAIResponsesDeveloperPrefixModelOptions"
+            v-model:excel-temp-rules="openaiExcelTempRules"
+            :excel-temp-rules-loaded="openaiExcelTempRulesLoaded"
             :active-groups="activeGroups"
           />
         </div>
@@ -9230,6 +9232,7 @@ import Toggle from "@/components/common/Toggle.vue";
 import ProxySelector from "@/components/common/ProxySelector.vue";
 import ImageUpload from "@/components/common/ImageUpload.vue";
 import SettingsOpenAIExtension from "@/views/admin/SettingsOpenAIExtension.vue";
+import { normalizeExcelRetryTags } from "@/components/common/ExcelRetryTagsInput.vue";
 import SettingsImageGeneration from "@/views/admin/SettingsImageGeneration.vue";
 import SettingsKiroExtension from "@/views/admin/SettingsKiroExtension.vue";
 import SettingsIDEExtension from "@/views/admin/SettingsIDEExtension.vue";
@@ -9258,6 +9261,7 @@ import TotpStepUpDialog from "@/components/auth/TotpStepUpDialog.vue";
 import { affiliatesAPI, type AffiliateAdminEntry, type SimpleUser as AffiliateSimpleUser } from "@/api/admin/affiliates";
 import { extractApiErrorMessage, extractI18nErrorMessage } from "@/utils/apiError";
 import { formatBalanceRechargeMultiplier } from "@/utils/rechargeBonus";
+import { buildTempUnschedRules, isValidTempUnschedRule, type TempUnschedRuleForm } from "@/utils/tempUnschedRules";
 import { useAppStore } from "@/stores";
 import { useAdminSettingsStore } from "@/stores/adminSettings";
 import { normalizeVisibleMethod } from "@/components/payment/paymentFlow";
@@ -9557,6 +9561,8 @@ const openaiFastPolicyForm = reactive({
 // 标记 openai_fast_policy_settings 是否已成功从后端加载，
 // 避免后端 GET 出错或字段缺失时，保存把默认规则覆盖成空数组。
 const openaiFastPolicyLoaded = ref(false);
+const openaiExcelTempRulesLoaded = ref(false);
+const openaiExcelTempRules = ref<TempUnschedRuleForm[]>([]);
 
 const tablePageSizeMin = 5;
 const tablePageSizeMax = 1000;
@@ -12158,6 +12164,7 @@ async function loadSettings() {
     if (openAISettingsResult.status === "fulfilled") {
       applyReturnedSettings(openAISettingsResult.value);
     } else {
+      const defaults = createDefaultOpenAISettings();
       appStore.showError(
         extractApiErrorMessage(openAISettingsResult.reason, t("common.error")),
       );

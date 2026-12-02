@@ -4,6 +4,7 @@ package service
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/url"
 	"reflect"
@@ -58,13 +59,22 @@ type Account struct {
 	SessionWindowEnd    *time.Time
 	SessionWindowStatus string
 
-	ParentAccountID *int64 // non-nil → 影子账号（不持凭据，透传母账号凭据）
-	QuotaDimension  string // 用量维度："" / "global" / "spark"
+	ParentAccountID  *int64 // non-nil → 影子账号（不持凭据，透传母账号凭据）
+	QuotaDimension   string // 用量维度："" / "global" / "spark"
+	UpstreamProtocol string // 上游协议："default" / "excel"
 
 	Proxy         *Proxy
 	AccountGroups []AccountGroup
 	GroupIDs      []int64
 	Groups        []*Group
+
+	// Excel runtime projections retain the parent's ledger rate independently of
+	// the route's persisted rate. The outer pointer distinguishes an unset parent rate.
+	excelBillingRateMultiplier **float64
+	// Excel model defaults are request-local and never become account configuration.
+	excelParentPlanType      string
+	excelParentResolved      bool
+	excelDefaultModelMapping map[string]string
 
 	// model_mapping 热路径缓存（非持久化字段）
 	modelMappingCache               map[string]string
@@ -161,6 +171,26 @@ func (a *Account) BillingRateMultiplier() float64 {
 	return *a.RateMultiplier
 }
 
+// effectiveLedgerRateMultiplier preserves Excel's parent billing semantics in
+// request-local projections without replacing the route's configured rate.
+func (a *Account) effectiveLedgerRateMultiplier() *float64 {
+	if a == nil {
+		return nil
+	}
+	if a.IsBasispointsExcelShadow() && a.excelBillingRateMultiplier != nil {
+		return *a.excelBillingRateMultiplier
+	}
+	return a.RateMultiplier
+}
+
+// SchedulingAccountID identifies the independent concurrency and load bucket.
+func (a *Account) SchedulingAccountID() int64 {
+	if a == nil {
+		return 0
+	}
+	return a.ID
+}
+
 func (a *Account) EffectiveLoadFactor() int {
 	if a == nil {
 		return 1
@@ -229,6 +259,23 @@ func (a *Account) IsCredentialUsableForShadow() bool {
 		return false
 	}
 	return true
+}
+
+// IsCredentialUsableForExcel checks only the credential source, not its business
+// scheduling state. Expired access tokens remain refreshable by the token provider.
+func (a *Account) IsCredentialUsableForExcel() bool {
+	if a == nil || a.IsOpenAISiwc() || a.IsShadow() || !a.IsOpenAIOAuth() || a.Status == StatusError {
+		return false
+	}
+	if a.TempUnschedulableUntil != nil && time.Now().Before(*a.TempUnschedulableUntil) &&
+		isExcelCredentialTempUnschedReason(a.TempUnschedulableReason) {
+		return false
+	}
+	if IsOpenAIWebAccount(a) {
+		token, err := OpenAIWebAccessTokenFromAccount(a)
+		return (err == nil && token != "") || OpenAIWebRefreshTokenFromAccount(a) != ""
+	}
+	return strings.TrimSpace(a.GetOpenAIAccessToken()) != "" || strings.TrimSpace(a.GetCredential("refresh_token")) != ""
 }
 
 func (a *Account) KiroCreditCooldownRemaining(now time.Time) time.Duration {
@@ -482,8 +529,13 @@ func (a *Account) GetTempUnschedulableRules() []TempUnschedulableRule {
 			continue
 		}
 
+		// Require an explicit integer code: an absent/invalid value must not become transport code 0.
+		errorCode, err := strconv.Atoi(strings.TrimSpace(fmt.Sprint(entry["error_code"])))
+		if err != nil {
+			continue
+		}
 		rule := TempUnschedulableRule{
-			ErrorCode:       parseTempUnschedInt(entry["error_code"]),
+			ErrorCode:       errorCode,
 			Keywords:        parseTempUnschedStrings(entry["keywords"]),
 			DurationMinutes: parseTempUnschedInt(entry["duration_minutes"]),
 			Description:     parseTempUnschedString(entry["description"]),
@@ -2249,6 +2301,12 @@ func (a *Account) ResolveOpenAIImagesOAuthRoute() OpenAIImagesOAuthRoute {
 }
 
 func (a *Account) SupportsOpenAIImageCapability(capability OpenAIImagesCapability) bool {
+	if a.IsOpenAISiwc() {
+		return capability == ""
+	}
+	if a != nil && a.IsBasispointsExcelShadow() {
+		return capability == "" || (len(a.GetModelMapping()) > 0 && (capability == OpenAIImagesCapabilityBasic || capability == OpenAIImagesCapabilityNative))
+	}
 	if capability == "" {
 		return true
 	}
@@ -3551,7 +3609,34 @@ func parseExtraInt(value any) int {
 	return 0
 }
 
-// IsShadow 报告账号是否为影子账号（parent_account_id 非空；当前唯一预设是 spark 维度）。
+// UpstreamProtocolOrDefault returns the protocol, preserving legacy accounts as default.
+func (a *Account) UpstreamProtocolOrDefault() string {
+	if a == nil || strings.TrimSpace(a.UpstreamProtocol) == "" {
+		return UpstreamProtocolDefault
+	}
+	return a.UpstreamProtocol
+}
+
+func (a *Account) IsBasispointsExcelShadow() bool {
+	return a.IsShadow() && a.UpstreamProtocolOrDefault() == UpstreamProtocolExcel
+}
+
+func (a *Account) IsSparkShadow() bool {
+	return a.IsShadow() && a.QuotaDimensionOrDefault() == QuotaDimensionSpark
+}
+
+// ResourceAccountID keeps the route identity separate from Excel's shared resources.
+func (a *Account) ResourceAccountID() int64 {
+	if a == nil {
+		return 0
+	}
+	if a.IsBasispointsExcelShadow() {
+		return *a.ParentAccountID
+	}
+	return a.ID
+}
+
+// IsShadow 报告账号是否为影子账号（parent_account_id 非空）。
 func (a *Account) IsShadow() bool { return a != nil && a.ParentAccountID != nil }
 
 // IsCredentialShadow 语义别名，供「凭据消费者跳过影子」处使用（管理/后台 OAuth 路径）。

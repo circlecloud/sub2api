@@ -1620,6 +1620,14 @@ export interface Account {
   // 改为通过 credentials_status.has_<key> 暴露存在性。
   credentials?: AccountCredentials
   credentials_status?: Record<string, boolean>
+  error_from_parent?: boolean
+  parent_credential_status?: {
+    source_account_id: number
+    resolved: boolean
+    usable?: boolean
+    expires_at?: string
+    needs_reauth: boolean
+  }
   ollama_cloud_usage?: OllamaCloudUsageState
   opencode_go_usage?: OpenCodeGoUsageState
   codex_turn_tickets?: Array<{
@@ -1641,11 +1649,12 @@ export interface Account {
     codex_reset_credit_snapshot?: {
       available_count?: number
       credits?: { expires_at?: string }[]
-    }
+    } | null
     codex_credits_snapshot?: {
       credits: { has_credits: boolean; unlimited: boolean; balance: string | null } | null
       fetched_at: number
-    }
+      observed_at_unix_nano?: string
+    } | null
     codex_referral_snapshot?: import('./openaiReferrals').OpenAIReferralEligibility | null
     auto_reset_credit_enabled?: boolean
     auto_reset_credit_5h_threshold?: number
@@ -1756,9 +1765,10 @@ export interface Account {
   active_sessions?: number | null // 当前活跃会话数
   current_rpm?: number | null // 当前分钟 RPM 计数
 
-  // 影子账号关系（spark 维度影子）
+  // 影子账号关系与上游协议（缺省为 default，与额度维度独立）
   parent_account_id?: number | null
   quota_dimension?: string
+  upstream_protocol?: 'default' | 'excel'
   // 影子账号回填的母账号信息（仅影子非空）
   parent_email?: string
   parent_plan_type?: string
@@ -1942,17 +1952,7 @@ export interface AccountUsageInfo {
 
 // OpenAI Codex usage snapshot (from response headers)
 export interface CodexUsageSnapshot {
-  // Legacy fields (kept for backwards compatibility)
-  // NOTE: The naming is ambiguous - actual window type is determined by window_minutes value
-  codex_primary_used_percent?: number // Usage percentage (check window_minutes for actual window type)
-  codex_primary_reset_after_seconds?: number // Seconds until reset
-  codex_primary_window_minutes?: number // Window in minutes
-  codex_secondary_used_percent?: number // Usage percentage (check window_minutes for actual window type)
-  codex_secondary_reset_after_seconds?: number // Seconds until reset
-  codex_secondary_window_minutes?: number // Window in minutes
-  codex_primary_over_secondary_percent?: number // Overflow ratio
-
-  // Canonical fields (normalized by backend, use these preferentially)
+  // Canonical resource fields shared by Web, OAuth and Excel projections.
   codex_5h_used_percent?: number // 5-hour window usage percentage
   codex_5h_reset_after_seconds?: number // Seconds until 5h window reset
   codex_5h_reset_at?: string // 5-hour window absolute reset time (RFC3339)
@@ -1962,7 +1962,8 @@ export interface CodexUsageSnapshot {
   codex_7d_reset_at?: string // 7-day window absolute reset time (RFC3339)
   codex_7d_window_minutes?: number // 7d window in minutes (should be ~10080)
 
-  codex_usage_updated_at?: string // Last update timestamp
+  codex_usage_updated_at?: string // Last resource update timestamp
+  codex_usage_complete_at?: string // Last complete WHAM snapshot (including absent windows)
 }
 
 export type OpenAICompactMode = 'auto' | 'force_on' | 'force_off'

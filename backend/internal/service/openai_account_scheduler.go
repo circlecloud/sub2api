@@ -1534,6 +1534,50 @@ func buildOpenAIWeightedSelectionOrder(
 	return order
 }
 
+// deduplicateOpenAIExcelResourceCandidates deduplicates repeated Excel routes.
+// Parent and shadow routes each retain their independent scheduling capacity.
+func deduplicateOpenAIExcelResourceCandidates(accounts []*Account, req OpenAIAccountScheduleRequest) []*Account {
+	resources := make(map[int64]bool)
+	for _, account := range accounts {
+		if account != nil && account.IsBasispointsExcelShadow() {
+			resources[account.SchedulingAccountID()] = true
+		}
+	}
+	if len(resources) == 0 {
+		return accounts
+	}
+	result := make([]*Account, 0, len(accounts))
+	indices := make(map[int64]int)
+	stickyRank := func(account *Account) int {
+		if req.StickyPreviousAccountID > 0 && account.ID == req.StickyPreviousAccountID {
+			return 2
+		}
+		if req.StickyAccountID > 0 && account.ID == req.StickyAccountID {
+			return 1
+		}
+		return 0
+	}
+	for _, account := range accounts {
+		if account == nil {
+			continue
+		}
+		resourceID := account.SchedulingAccountID()
+		if !resources[resourceID] {
+			result = append(result, account)
+			continue
+		}
+		if index, exists := indices[resourceID]; exists {
+			if stickyRank(account) > stickyRank(result[index]) {
+				result[index] = account
+			}
+			continue
+		}
+		indices[resourceID] = len(result)
+		result = append(result, account)
+	}
+	return result
+}
+
 func (s *defaultOpenAIAccountScheduler) buildOpenAIAccountLoadPlan(
 	ctx context.Context,
 	req OpenAIAccountScheduleRequest,
@@ -1553,9 +1597,9 @@ func (s *defaultOpenAIAccountScheduler) buildOpenAIAccountLoadPlan(
 	}
 	busyWaitCandidates := make([]openAIAccountCandidateScore, 0, busyWaitLimit)
 	for _, account := range filtered {
-		loadInfo, loadKnown := loadMap[account.ID]
+		loadInfo, loadKnown := loadMap[openAIAccountSchedulingID(account)]
 		if !loadKnown || loadInfo == nil {
-			loadInfo = &AccountLoadInfo{AccountID: account.ID}
+			loadInfo = &AccountLoadInfo{AccountID: openAIAccountSchedulingID(account)}
 			loadKnown = false
 		}
 		errorRate, ttft, hasTTFT := 0.0, 0.0, false
@@ -2125,7 +2169,7 @@ func (s *defaultOpenAIAccountScheduler) tryAcquireOpenAISelectionOrderWithBudget
 
 		if fresh.Concurrency != candidate.account.Concurrency {
 			release(result)
-			result, attempted, acquireErr = s.tryAcquireOpenAIAccountSlot(ctx, fresh.ID, fresh.Concurrency, budget)
+			result, attempted, acquireErr = s.tryAcquireOpenAIAccountSlot(ctx, openAIAccountSchedulingID(fresh), fresh.Concurrency, budget)
 			if !attempted {
 				continue
 			}
@@ -2875,14 +2919,30 @@ func (s *defaultOpenAIAccountScheduler) selectByLoadBalanceCandidates(
 		if errors.Is(err, ErrKiroAccountQueueTooLong) || errors.Is(err, ErrKiroAccountQueueTimeout) {
 			return kiroOpenAIFlowErrorWithDetail(err, filterStats.summary("kiro_flow"))
 		}
-		if !s.isAccountTransportCompatible(account, req.RequiredTransport) {
-			filterStats.exclude("transport_incompatible")
+		return err
+	}
+	filtered := make([]*Account, 0, len(candidateBase))
+	loadReq := make([]AccountWithConcurrency, 0, len(candidateBase))
+	for _, account := range candidateBase {
+		filterStats.imageAccount = account
+		if account != nil && account.IsBasispointsExcelShadow() {
+			var excelReason string
+			var resourceErr error
+			account, excelReason, resourceErr = s.service.resolveOpenAIExcelSchedulingAccountWithReason(ctx, account)
+			if resourceErr != nil || account == nil {
+				recordOpenAIImageSizeScanError(ctx, resourceErr)
+				filterStats.exclude(orExcelResourceReason(excelReason))
+				continue
+			}
+		}
+		if reason := s.openAIAccountScheduleCandidateExclusionReason(ctx, account, req); reason != "" {
+			filterStats.exclude(reason)
 			continue
 		}
 		filterStats.imageDiagnostics.account(account, "", OpenAIImageRoutePlan{}, filterStats.imageTask)
 		filtered = append(filtered, account)
 		loadReq = append(loadReq, AccountWithConcurrency{
-			ID:             account.ID,
+			ID:             openAIAccountSchedulingID(account),
 			MaxConcurrency: account.EffectiveLoadFactor(),
 		})
 	}
@@ -2897,6 +2957,7 @@ func (s *defaultOpenAIAccountScheduler) selectByLoadBalanceCandidates(
 			}
 			backendFiltered = append(backendFiltered, account)
 			backendLoadReq = append(backendLoadReq, AccountWithConcurrency{
+				ID:             openAIAccountSchedulingID(account),
 				MaxConcurrency: account.EffectiveLoadFactor(),
 			})
 		}
@@ -2915,6 +2976,7 @@ func (s *defaultOpenAIAccountScheduler) selectByLoadBalanceCandidates(
 		return nil, 0, 0, 0, failureInfo, noAvailableOpenAISelectionError(req.RequestedModel, false, detail)
 	}
 
+	loadReq = buildOpenAIAccountLoadRequest(filtered)
 	loadMap := map[int64]*AccountLoadInfo{}
 	if s.service.concurrencyService != nil {
 		batchLoad, loadErr := s.service.concurrencyService.GetAccountsLoadBatch(ctx, loadReq)
@@ -3126,16 +3188,31 @@ func openAICostOverflowExpanded(req OpenAIAccountScheduleRequest, plan openAIAcc
 	return supported > plan.topK || unknown > plan.topK
 }
 
+// openAIAccountResourceID identifies shared upstream quota and cooldown resources.
+func openAIAccountResourceID(account *Account) int64 {
+	if account != nil && account.IsBasispointsExcelShadow() {
+		return account.ID
+	}
+	return account.ResourceAccountID()
+}
+
+func openAIAccountSchedulingID(account *Account) int64 {
+	return account.SchedulingAccountID()
+}
+
 func buildOpenAIAccountLoadRequest(accounts []*Account) []AccountWithConcurrency {
 	loadReq := make([]AccountWithConcurrency, 0, len(accounts))
+	seen := make(map[int64]struct{}, len(accounts))
 	for _, account := range accounts {
 		if account == nil {
 			continue
 		}
-		loadReq = append(loadReq, AccountWithConcurrency{
-			ID:             account.ID,
-			MaxConcurrency: account.EffectiveLoadFactor(),
-		})
+		resourceID := openAIAccountSchedulingID(account)
+		if _, exists := seen[resourceID]; exists {
+			continue
+		}
+		seen[resourceID] = struct{}{}
+		loadReq = append(loadReq, AccountWithConcurrency{ID: resourceID, MaxConcurrency: account.EffectiveLoadFactor()})
 	}
 	return loadReq
 }
@@ -3187,6 +3264,7 @@ func (s *defaultOpenAIAccountScheduler) finishLoadBalanceSelectionFallback(
 	var waitSelection *AccountSelectionResult
 	newWaitSelection := func(account *Account) (*AccountSelectionResult, error) {
 		return s.newSelectionResult(ctx, account, false, nil, &AccountWaitPlan{
+			AccountID:      openAIAccountSchedulingID(account),
 			MaxConcurrency: account.Concurrency,
 			Timeout:        cfg.FallbackWaitTimeout,
 			MaxWaiting:     cfg.FallbackMaxWaiting,
@@ -3207,7 +3285,7 @@ func (s *defaultOpenAIAccountScheduler) finishLoadBalanceSelectionFallback(
 			if budget != nil && budget.limited {
 				knownFull := candidate.loadKnown && candidate.account.Concurrency > 0 &&
 					candidate.loadInfo.CurrentConcurrency >= candidate.account.Concurrency
-				if budget.wasAttempted(candidate.account.ID) != wantAttempted || knownFull != wantKnownFull {
+				if budget.wasAttempted(openAIAccountSchedulingID(candidate.account)) != wantAttempted || knownFull != wantKnownFull {
 					continue
 				}
 			}
@@ -3510,6 +3588,9 @@ func (s *defaultOpenAIAccountScheduler) isAccountRequestCompatibleReason(ctx con
 		imageDiagnosticCollector(ctx).evaluated(account, plan, routes)
 		return reason == "", reason
 	}
+	if req.RequireExcelImages && !account.IsBasispointsExcelShadow() {
+		return false, OpenAISelectionFailureReasonEndpointIncompatible
+	}
 	if req.RequireResponsesImagesFallback && !account.SupportsOpenAIResponsesImagesFallback(req.RequiredAPIKeyImagesEndpointCapability) {
 		return false, OpenAISelectionFailureReasonEndpointIncompatible
 	}
@@ -3519,6 +3600,9 @@ func (s *defaultOpenAIAccountScheduler) isAccountRequestCompatibleReason(ctx con
 	}
 	if !accountSupportsOpenAICompatibleEndpointCapability(account, req.RequiredCapability) {
 		return false, OpenAISelectionFailureReasonEndpointIncompatible
+	}
+	if !excelImageAdmissionCompatible(ctx, account) {
+		return false, OpenAISelectionFailureReasonImageCapabilityMismatch
 	}
 	if !account.SupportsOpenAIImageCapability(req.RequiredImageCapability) {
 		return false, "image_capability_mismatch"
@@ -4662,6 +4746,9 @@ func cloneExcludedAccountIDs(excludedIDs map[int64]struct{}) map[int64]struct{} 
 }
 
 func (s *OpenAIGatewayService) isOpenAIAccountTransportCompatible(account *Account, requiredTransport OpenAIUpstreamTransport) bool {
+	if account != nil && account.IsBasispointsExcelShadow() {
+		return requiredTransport == OpenAIUpstreamTransportAny || requiredTransport == OpenAIUpstreamTransportHTTPSSE
+	}
 	if requiredTransport == OpenAIUpstreamTransportAny || requiredTransport == OpenAIUpstreamTransportHTTPSSE {
 		return true
 	}
@@ -4949,9 +5036,9 @@ func buildOpenAIAccountSchedulerScoreSnapshot(
 		if account == nil {
 			continue
 		}
-		loadInfo := loadMap[account.ID]
+		loadInfo := loadMap[openAIAccountSchedulingID(account)]
 		if loadInfo == nil {
-			loadInfo = &AccountLoadInfo{AccountID: account.ID}
+			loadInfo = &AccountLoadInfo{AccountID: openAIAccountSchedulingID(account)}
 		}
 		candidates = append(candidates, openAIAccountCandidateScore{
 			account:   account,
@@ -5211,7 +5298,7 @@ func openAIFreshUpstreamBillingRate(account *Account, now time.Time) (float64, b
 }
 
 func openAIQuotaHeadroomFactor(account *Account, now time.Time) float64 {
-	if account == nil || len(account.Extra) == 0 || openAIQuotaHeadroomSnapshotStale(account.Extra, now) {
+	if account == nil || account.IsBasispointsExcelShadow() || len(account.Extra) == 0 || openAIQuotaHeadroomSnapshotStale(account.Extra, now) {
 		return openAIQuotaHeadroomNeutralFactor
 	}
 	window5h, window7d := openAICanonicalQuotaWindows(account.Extra, now)
@@ -5288,8 +5375,10 @@ func openAISchedulingResetWindowEnd(account *Account, now time.Time) (time.Time,
 	if account == nil {
 		return time.Time{}, false
 	}
-	if end, ok := openAICodexWindowResetAt(account.Extra, "5h"); ok && now.Before(end) {
-		return end, true
+	if !account.IsBasispointsExcelShadow() {
+		if end, ok := openAICodexWindowResetAt(account.Extra, "5h"); ok && now.Before(end) {
+			return end, true
+		}
 	}
 	if end := account.SessionWindowEnd; end != nil && now.Before(*end) {
 		return *end, true

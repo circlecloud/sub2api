@@ -47,6 +47,23 @@ func (f *flushBeforeUpstreamRead) Read(p []byte) (int, error) {
 	return f.r.Read(p)
 }
 
+func isExcelStreamBody(body io.ReadCloser) bool {
+	if tracked, ok := body.(*firstByteReadCloser); ok {
+		body = tracked.ReadCloser
+	}
+	_, ok := body.(*excelStreamBody)
+	return ok
+}
+
+// Excel handles post-header stream termination in its adapter. There may be
+// long gaps between its public frames while the native stream is still active.
+func (s *OpenAIGatewayService) openAICompatStreamIdleTimeout(excelStream bool) time.Duration {
+	if excelStream || s.cfg == nil || s.cfg.Gateway.StreamDataIntervalTimeout <= 0 {
+		return 0
+	}
+	return time.Duration(s.cfg.Gateway.StreamDataIntervalTimeout) * time.Second
+}
+
 // newUpstreamSSEScanner 构造读取上游 SSE 流的行扫描器，按配置放大单行上限。
 func (s *OpenAIGatewayService) newUpstreamSSEScanner(r io.Reader) *bufio.Scanner {
 	scanner := bufio.NewScanner(r)

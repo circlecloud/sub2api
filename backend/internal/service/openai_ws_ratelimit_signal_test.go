@@ -61,6 +61,13 @@ type openAICodexSnapshotAsyncRepo struct {
 	rateLimitCh   chan time.Time
 }
 
+func (r *openAICodexSnapshotAsyncRepo) GetByID(ctx context.Context, id int64) (*Account, error) {
+	if r.account != nil {
+		return r.account, nil
+	}
+	return &Account{ID: id, Platform: PlatformOpenAI, Type: AccountTypeOAuth}, nil
+}
+
 type openAICodexExtraListRepo struct {
 	stubOpenAIAccountRepo
 	rateLimitCh chan time.Time

@@ -564,6 +564,20 @@ func (_u *AccountUpdate) SetNillableQuotaDimension(v *account.QuotaDimension) *A
 	return _u
 }
 
+// SetUpstreamProtocol sets the "upstream_protocol" field.
+func (_u *AccountUpdate) SetUpstreamProtocol(v account.UpstreamProtocol) *AccountUpdate {
+	_u.mutation.SetUpstreamProtocol(v)
+	return _u
+}
+
+// SetNillableUpstreamProtocol sets the "upstream_protocol" field if the given value is not nil.
+func (_u *AccountUpdate) SetNillableUpstreamProtocol(v *account.UpstreamProtocol) *AccountUpdate {
+	if v != nil {
+		_u.SetUpstreamProtocol(*v)
+	}
+	return _u
+}
+
 // AddGroupIDs adds the "groups" edge to the Group entity by IDs.
 func (_u *AccountUpdate) AddGroupIDs(ids ...int64) *AccountUpdate {
 	_u.mutation.AddGroupIDs(ids...)
@@ -787,6 +801,11 @@ func (_u *AccountUpdate) check() error {
 			return &ValidationError{Name: "quota_dimension", err: fmt.Errorf(`ent: validator failed for field "Account.quota_dimension": %w`, err)}
 		}
 	}
+	if v, ok := _u.mutation.UpstreamProtocol(); ok {
+		if err := account.UpstreamProtocolValidator(v); err != nil {
+			return &ValidationError{Name: "upstream_protocol", err: fmt.Errorf(`ent: validator failed for field "Account.upstream_protocol": %w`, err)}
+		}
+	}
 	return nil
 }
 
@@ -945,6 +964,9 @@ func (_u *AccountUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if value, ok := _u.mutation.QuotaDimension(); ok {
 		_spec.SetField(account.FieldQuotaDimension, field.TypeEnum, value)
+	}
+	if value, ok := _u.mutation.UpstreamProtocol(); ok {
+		_spec.SetField(account.FieldUpstreamProtocol, field.TypeEnum, value)
 	}
 	if _u.mutation.GroupsCleared() {
 		edge := &sqlgraph.EdgeSpec{
@@ -1704,6 +1726,20 @@ func (_u *AccountUpdateOne) SetNillableQuotaDimension(v *account.QuotaDimension)
 	return _u
 }
 
+// SetUpstreamProtocol sets the "upstream_protocol" field.
+func (_u *AccountUpdateOne) SetUpstreamProtocol(v account.UpstreamProtocol) *AccountUpdateOne {
+	_u.mutation.SetUpstreamProtocol(v)
+	return _u
+}
+
+// SetNillableUpstreamProtocol sets the "upstream_protocol" field if the given value is not nil.
+func (_u *AccountUpdateOne) SetNillableUpstreamProtocol(v *account.UpstreamProtocol) *AccountUpdateOne {
+	if v != nil {
+		_u.SetUpstreamProtocol(*v)
+	}
+	return _u
+}
+
 // AddGroupIDs adds the "groups" edge to the Group entity by IDs.
 func (_u *AccountUpdateOne) AddGroupIDs(ids ...int64) *AccountUpdateOne {
 	_u.mutation.AddGroupIDs(ids...)
@@ -1940,6 +1976,11 @@ func (_u *AccountUpdateOne) check() error {
 			return &ValidationError{Name: "quota_dimension", err: fmt.Errorf(`ent: validator failed for field "Account.quota_dimension": %w`, err)}
 		}
 	}
+	if v, ok := _u.mutation.UpstreamProtocol(); ok {
+		if err := account.UpstreamProtocolValidator(v); err != nil {
+			return &ValidationError{Name: "upstream_protocol", err: fmt.Errorf(`ent: validator failed for field "Account.upstream_protocol": %w`, err)}
+		}
+	}
 	return nil
 }
 
@@ -2115,6 +2156,9 @@ func (_u *AccountUpdateOne) sqlSave(ctx context.Context) (_node *Account, err er
 	}
 	if value, ok := _u.mutation.QuotaDimension(); ok {
 		_spec.SetField(account.FieldQuotaDimension, field.TypeEnum, value)
+	}
+	if value, ok := _u.mutation.UpstreamProtocol(); ok {
+		_spec.SetField(account.FieldUpstreamProtocol, field.TypeEnum, value)
 	}
 	if _u.mutation.GroupsCleared() {
 		edge := &sqlgraph.EdgeSpec{

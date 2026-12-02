@@ -1,9 +1,16 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { mount } from '@vue/test-utils'
 import PlatformTypeBadge from '../PlatformTypeBadge.vue'
 import { getOpenAIWebClientId } from '@/utils/openaiWebAccount'
+import enAccounts from '@/i18n/locales/en/admin/accounts'
+import zhAccounts from '@/i18n/locales/zh/admin/accounts'
 import {
   OPENAI_WEB_PLATFORM_CLIENT_ID,
+  OPENAI_WEB_CHATGPT_CLIENT_ID,
+  OPENAI_WEB_EXCEL_CLIENT_ID
 } from '@/composables/useOpenAIOAuth'
+
+const badgeLocale = vi.hoisted(() => ({ value: 'zh' }))
 
 vi.mock('vue-i18n', async () => {
   const actual = await vi.importActual<typeof import('vue-i18n')>('vue-i18n')
@@ -65,13 +72,29 @@ describe('PlatformTypeBadge', () => {
       [OPENAI_WEB_EXCEL_CLIENT_ID, 'Excel', 'excel']
     ])('按客户端 %s 追加短名称和图标', (clientId, label, icon) => {
       const wrapper = mount(PlatformTypeBadge, { props: { platform: 'openai', type, clientId } })
+      const row = wrapper.get('[data-testid="platform-auth-row"]')
+      expect(Array.from(row.element.children).map(el => el.textContent?.trim())).toEqual(['OpenAI', 'Web', label])
+      const badge = row.get('[data-testid="web-client-badge"]')
       expect(badge.get('[data-testid="icon"]').attributes('name')).toBe(icon)
+      expect(badge.classes()).toEqual(expect.arrayContaining([
+        'bg-emerald-100', 'text-emerald-600', 'dark:bg-emerald-900/30', 'dark:text-emerald-400'
+      ]))
+      expect(badge.classes().filter(cls => !cls.startsWith('rounded-'))).toEqual(
+        row.get('[data-testid="type-badge"]').classes().filter(cls => !cls.startsWith('rounded-'))
+      )
+      expect(badge.get('[data-testid="icon"]').classes()).toEqual([])
+      expect(badge.classes()).toContain('rounded-r-md')
+      expect(row.get('[data-testid="type-badge"]').classes()).not.toContain('rounded-r-md')
       wrapper.unmount()
     })
 
     it.each([
       [{ session: { client_id: OPENAI_WEB_CHATGPT_CLIENT_ID } }, 'ChatGPT'],
+      [{ session: { client_id: OPENAI_WEB_EXCEL_CLIENT_ID } }, 'Excel'],
       [{ client_id: ' ', session: { client_id: OPENAI_WEB_CHATGPT_CLIENT_ID } }, 'ChatGPT'],
+      [{ client_id: OPENAI_WEB_PLATFORM_CLIENT_ID, session: { client_id: OPENAI_WEB_EXCEL_CLIENT_ID } }, 'Platform'],
+      [{ client_id: OPENAI_WEB_CHATGPT_CLIENT_ID, session: { client_id: OPENAI_WEB_EXCEL_CLIENT_ID } }, 'ChatGPT'],
+      [{ client_id: 'unknown-client', session: { client_id: OPENAI_WEB_EXCEL_CLIENT_ID } }, null],
       [{}, 'Platform']
     ] as const)('使用账号有效客户端 %j 展示 %s', (credentials, label) => {
       const wrapper = mount(PlatformTypeBadge, {
@@ -96,8 +119,23 @@ describe('PlatformTypeBadge', () => {
       expect(wrapper.get('[data-testid="web-client-badge"]').text()).toBe('ChatGPT')
       await wrapper.setProps({ clientId: 'unknown-client' })
       expect(wrapper.find('[data-testid="web-client-badge"]').exists()).toBe(false)
+      expect(wrapper.get('[data-testid="type-badge"]').classes()).toContain('rounded-r-md')
       wrapper.unmount()
     })
+
+    it.each([undefined, OPENAI_WEB_PLATFORM_CLIENT_ID, OPENAI_WEB_CHATGPT_CLIENT_ID, OPENAI_WEB_EXCEL_CLIENT_ID])(
+      'Excel shadow 客户端 %s 保持单一协议标签', (clientId) => {
+        const wrapper = mount(PlatformTypeBadge, {
+          props: { platform: 'openai', type, clientId, upstreamProtocol: 'excel' }
+        })
+        expect(wrapper.find('[data-testid="web-client-badge"]').exists()).toBe(false)
+        expect(wrapper.findAll('[data-testid="excel-protocol-badge"]')).toHaveLength(1)
+        expect(wrapper.get('[data-testid="excel-protocol-badge"]').text()).toBe('Excel')
+        expect(wrapper.get('[data-testid="excel-protocol-badge"]').classes()).toContain('rounded-r-md')
+        expect(wrapper.get('[data-testid="platform-auth-row"]').element.children).toHaveLength(3)
+        wrapper.unmount()
+      }
+    )
   })
 
   it.each([
@@ -105,8 +143,11 @@ describe('PlatformTypeBadge', () => {
     ['anthropic', 'oauth'], ['antigravity', 'web']
   ] as const)('%s %s 不追加客户端标签', (platform, type) => {
     const wrapper = mount(PlatformTypeBadge, {
+      props: { platform, type, clientId: OPENAI_WEB_EXCEL_CLIENT_ID }
     })
     expect(wrapper.find('[data-testid="web-client-badge"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="platform-auth-row"]').element.children).toHaveLength(2)
+    expect(wrapper.get('[data-testid="type-badge"]').classes()).toContain('rounded-r-md')
     wrapper.unmount()
   })
 
@@ -420,6 +461,53 @@ describe('PlatformTypeBadge', () => {
     const typeBadge = wrapper.get('[data-testid="type-badge"]')
     expect(typeBadge.classes()).toContain('rounded-r-md')
     expect(typeBadge.classes()).not.toContain('rounded-l-md')
+  })
+
+  it('Excel 协议在第一行 type 之后渲染徽标并接管末位圆角', () => {
+    const wrapper = mount(PlatformTypeBadge, {
+      props: { platform: 'openai', type: 'oauth', upstreamProtocol: 'excel' }
+    })
+
+    const primaryRow = wrapper.get('[data-testid="platform-auth-row"]')
+    const order = primaryRow.findAll('span[data-testid]').map((el) => el.attributes('data-testid'))
+    expect(order.filter((id) => id !== 'platform-icon' && id !== 'icon')).toEqual([
+      'platform-badge',
+      'type-badge',
+      'excel-protocol-badge'
+    ])
+
+    const excelBadge = primaryRow.get('[data-testid="excel-protocol-badge"]')
+    expect(excelBadge.text()).toBe('Excel')
+    expect(excelBadge.classes()).toEqual(
+      expect.arrayContaining(['bg-emerald-100', 'text-emerald-700', 'gap-1', 'px-1.5', 'py-1'])
+    )
+    expect(excelBadge.classes()).not.toContain('text-[10px]')
+    expect(wrapper.classes()).toEqual(expect.arrayContaining(['text-xs', 'font-medium']))
+    const icon = excelBadge.get('[data-testid="icon"]')
+    expect(icon.attributes()).toMatchObject({ name: 'excel', size: 'xs', 'aria-hidden': 'true' })
+    expect(excelBadge.element.firstElementChild).toBe(icon.element)
+    expect(excelBadge.classes()).toContain('rounded-r-md')
+    expect(excelBadge.classes()).not.toContain('rounded-l-md')
+
+    const platformBadge = primaryRow.get('[data-testid="platform-badge"]')
+    expect(platformBadge.classes()).toContain('rounded-l-md')
+    expect(platformBadge.classes()).not.toContain('rounded-r-md')
+
+    const typeBadge = primaryRow.get('[data-testid="type-badge"]')
+    expect(typeBadge.classes()).not.toContain('rounded-l-md')
+    expect(typeBadge.classes()).not.toContain('rounded-r-md')
+    expect(typeBadge.classes()).not.toContain('rounded-md')
+  })
+
+  it.each([undefined, null, '', 'default'] as const)('协议为 %s 时第一行不渲染 Excel 徽标且 type 保持右圆角', (upstreamProtocol) => {
+    const wrapper = mount(PlatformTypeBadge, {
+      props: { platform: 'openai', type: 'oauth', upstreamProtocol }
+    })
+
+    expect(wrapper.find('[data-testid="excel-protocol-badge"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('Excel')
+    expect(wrapper.get('[data-testid="type-badge"]').classes()).toContain('rounded-r-md')
+    expect(wrapper.get('[data-testid="platform-badge"]').classes()).toContain('rounded-l-md')
   })
 
   it('订阅到期第三行不参与第二行账号属性的组合圆角', () => {

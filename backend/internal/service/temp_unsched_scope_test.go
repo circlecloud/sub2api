@@ -123,6 +123,50 @@ func TestGetTempUnschedulableRules_ParsesScope(t *testing.T) {
 	require.Empty(t, rules[3].Scope)
 }
 
+func TestTempUnschedStatusOnlyMatching(t *testing.T) {
+	for _, code := range []int{0, 429, 503} {
+		account := newTempUnschedScopeAccount(TempUnschedScopeModel, map[string]any{"error_code": code, "keywords": []any{}})
+		require.Len(t, matchTempUnschedulableRules(account, code, nil), 1)
+		require.Empty(t, matchTempUnschedulableRules(account, code+1, nil))
+	}
+	account := newTempUnschedScopeAccount(TempUnschedScopeModel, nil)
+	require.Empty(t, matchTempUnschedulableRules(account, 503, nil))
+	require.Empty(t, matchTempUnschedulableRules(account, 503, []byte("different error")))
+	require.Empty(t, matchTempUnschedulableRules(account, 429, tempUnschedScopeBody))
+	require.Len(t, matchTempUnschedulableRules(account, 503, tempUnschedScopeBody), 1)
+	for _, code := range []any{nil, "", "invalid", 429.5, -1, 99, 600} {
+		account := newTempUnschedScopeAccount("", map[string]any{"error_code": code, "keywords": []any{}})
+		require.Empty(t, account.GetTempUnschedulableRules())
+	}
+}
+
+func TestTempUnschedStatusOnly401CredentialSafety(t *testing.T) {
+	account := newTempUnschedScopeAccount(TempUnschedScopeModel, map[string]any{"error_code": 401, "keywords": []any{}})
+	require.True(t, tempUnschedRulesApply(account, 401, nil, "gpt-5.4"))
+	require.False(t, tempUnschedRulesApply(account, 401, tempUnschedScopeRevoked401Body, "gpt-5.4"))
+	account.Type = AccountTypeOAuth
+	require.False(t, tempUnschedRulesApply(account, 401, nil, "gpt-5.4"))
+}
+
+func TestTempUnschedStatusOnlyScopes(t *testing.T) {
+	for _, scope := range []string{TempUnschedScopeModel, TempUnschedScopeAccount} {
+		t.Run(scope, func(t *testing.T) {
+			repo := &tempUnschedScopeRepoStub{}
+			svc := &RateLimitService{accountRepo: repo}
+			account := newTempUnschedScopeAccount(scope, map[string]any{"keywords": []any{}})
+			require.True(t, svc.HandleTempUnschedulable(context.Background(), account, 503, nil, "gpt-5.4"))
+			if scope == TempUnschedScopeModel {
+				require.Zero(t, repo.tempCalls)
+				require.Len(t, repo.modelRateLimitCalls, 1)
+				require.Equal(t, "gpt-5.4", repo.modelRateLimitCalls[0].scope)
+			} else {
+				require.Equal(t, 1, repo.tempCalls)
+				require.Empty(t, repo.modelRateLimitCalls)
+			}
+		})
+	}
+}
+
 func TestTempUnschedRuleUsesModelScope(t *testing.T) {
 	cases := []struct {
 		name   string

@@ -1605,6 +1605,26 @@ func QuotaDimensionNotIn(vs ...QuotaDimension) predicate.Account {
 	return predicate.Account(sql.FieldNotIn(FieldQuotaDimension, vs...))
 }
 
+// UpstreamProtocolEQ applies the EQ predicate on the "upstream_protocol" field.
+func UpstreamProtocolEQ(v UpstreamProtocol) predicate.Account {
+	return predicate.Account(sql.FieldEQ(FieldUpstreamProtocol, v))
+}
+
+// UpstreamProtocolNEQ applies the NEQ predicate on the "upstream_protocol" field.
+func UpstreamProtocolNEQ(v UpstreamProtocol) predicate.Account {
+	return predicate.Account(sql.FieldNEQ(FieldUpstreamProtocol, v))
+}
+
+// UpstreamProtocolIn applies the In predicate on the "upstream_protocol" field.
+func UpstreamProtocolIn(vs ...UpstreamProtocol) predicate.Account {
+	return predicate.Account(sql.FieldIn(FieldUpstreamProtocol, vs...))
+}
+
+// UpstreamProtocolNotIn applies the NotIn predicate on the "upstream_protocol" field.
+func UpstreamProtocolNotIn(vs ...UpstreamProtocol) predicate.Account {
+	return predicate.Account(sql.FieldNotIn(FieldUpstreamProtocol, vs...))
+}
+
 // HasGroups applies the HasEdge predicate on the "groups" edge.
 func HasGroups() predicate.Account {
 	return predicate.Account(func(s *sql.Selector) {

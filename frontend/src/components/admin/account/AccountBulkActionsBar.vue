@@ -191,6 +191,7 @@ const dropdownStyle = useAccountDropdownPosition(showOperationsDropdown, dropdow
 const hasSelection = computed(() => props.selectedIds.length > 0)
 const isSelectedDisabled = computed(() => props.disabled || !hasSelection.value)
 
+type SelectedBulkOperationEvent = 'edit-selected' | 'test-selected' | 'reauth-selected' | 'refresh-selected' | 'probe-upstream-billing' | 'refresh-usage-selected' | 'set-privacy' | 'create-spark-shadow' | 'create-excel-shadow'
 
 const closeOperationsDropdown = () => {
   showOperationsDropdown.value = false

@@ -816,6 +816,19 @@ const (
 	SettingKeyOpenAIResponsesDeveloperPrefixModels = "openai_responses_developer_prefix_models"
 
 	// SettingKeyOpenAIUsageProbeMethod OpenAI OAuth 用量探测方式（responses|wham）
+	SettingKeyOpenAIUsageProbeMethod             = "openai_usage_probe_method"
+	SettingKeyOpenAIHideGroupNameInErrors        = "openai_hide_group_name_in_errors"
+	SettingKeyOpenAIExcelFastBillingEnabled      = "openai_excel_fast_billing_enabled"
+	SettingKeyOpenAIExcelFastBillingModels       = "openai_excel_fast_billing_models"
+	SettingKeyOpenAIExcelFreeModels              = "openai_excel_free_models"
+	SettingKeyOpenAIExcelPaidModels              = "openai_excel_paid_models"
+	SettingKeyOpenAIExcelContextCompactThreshold = "openai_excel_context_compact_threshold"
+	SettingKeyOpenAIExcelRetryIntervals          = "openai_excel_retry_intervals"
+	SettingKeyOpenAIExcelRetryStatusCodes        = "openai_excel_retry_status_codes"
+	SettingKeyOpenAIExcelRetrySSEErrorCodes      = "openai_excel_retry_sse_error_codes"
+	SettingKeyOpenAIExcelTempUnschedulableRules  = "openai_excel_temp_unschedulable_rules"
+	SettingKeyOpenAIExcelBlankDeltaThreshold     = "openai_excel_blank_delta_threshold"
+	SettingKeyOpenAIExcelBlankDeltaAction        = "openai_excel_blank_delta_action"
 	// SettingKeyOpenAIImageStreamKeepaliveEnabled 是否向 OpenAI 生图 SSE 下游发送 comment 心跳
 	SettingKeyOpenAIImageStreamKeepaliveEnabled = "openai_image_stream_keepalive_enabled"
 	// SettingKeyOpenAIImageStreamKeepaliveIntervalSeconds OpenAI 生图 SSE comment 心跳间隔（秒）
@@ -885,7 +898,13 @@ func SettingKeyAuthSourcePlatformQuotas(source string) string {
 	return fmt.Sprintf("auth_source_default_%s_platform_quotas", source)
 }
 
-// QuotaDimension constants for spark shadow accounts.
+// Upstream protocols are independent from quota dimensions.
+const (
+	UpstreamProtocolDefault = "default"
+	UpstreamProtocolExcel   = "excel"
+)
+
+// QuotaDimension constants for shadow accounts.
 const (
 	QuotaDimensionGlobal = "global"
 	QuotaDimensionSpark  = "spark"

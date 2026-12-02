@@ -450,6 +450,9 @@ func noAvailableOpenAISelectionError(requestedModel string, compactBlocked bool,
 // openAICompactSupportTier classifies an OpenAI-compatible account by compact capability.
 // 0 = explicitly unsupported, 1 = unknown / not yet probed, 2 = explicitly supported.
 func openAICompactSupportTier(account *Account) int {
+	if account != nil && account.IsBasispointsExcelShadow() {
+		return 0
+	}
 	if account == nil {
 		return 0
 	}
@@ -620,7 +623,19 @@ func openAICompatibleAccountEligibilityFailureReasonBeforeProfit(ctx context.Con
 			return "quota_auto_pause"
 		}
 	}
-	if requestedModel != "" && !supportsOpenAIRequestModel(account, requestedModel, requireCompact) {
+	requestedModel = strings.TrimSpace(openAIForcedImageToolSchedulingModel(ctx, account, requestedModel))
+	var settingService *SettingService
+	if len(settings) > 0 {
+		settingService = settings[0]
+	}
+	if settingService.openAIModelListSupportForRequest(ctx, account, requestedModel, requireCompact) == openAIModelListUnsupported {
+		return "model_not_supported"
+	}
+	if account.Platform == PlatformKiro {
+		if !isKiroAccountModelCompatible(ctx, account, requestedModel, settingService) {
+			return "model_not_supported"
+		}
+	} else if requestedModel != "" && !supportsOpenAIRequestModel(account, requestedModel, requireCompact) {
 		return "model_not_supported"
 	}
 	interfaceCapability := accountInterfaceCapabilityFromOpenAIEndpoint(requiredCapability, false)
@@ -1008,6 +1023,19 @@ func prioritizeOpenAICompactAccounts(accounts []*Account) []*Account {
 // would be sent for a given request, honoring the legacy compact-only mapping
 // when the caller is on the /responses/compact path.
 func resolveOpenAIAccountUpstreamModelForRequest(account *Account, requestedModel string, requireCompact bool) string {
+	if account != nil && account.Platform == PlatformKiro {
+		return resolveKiroMappedModel(account, requestedModel)
+	}
+	if account != nil && account.IsBasispointsExcelShadow() {
+		if requireCompact {
+			return ""
+		}
+		model, err := resolveExcelUpstreamModel(account, requestedModel)
+		if err != nil {
+			return ""
+		}
+		return model
+	}
 	// Forward checks the raw Chat Completions fallback before passthrough.
 	// These API-key accounts therefore apply normal account model_mapping and
 	// upstream normalization, but never compact_model_mapping.
@@ -1066,6 +1094,11 @@ func ResolveOpenAIAccountUpstreamModelForRequest(account *Account, requestedMode
 // Forward callers. billingModel retains the ordinary mapping used for usage
 // accounting, while upstreamModel is the model the scheduler has admitted.
 func resolveOpenAIForwardMappedModels(account *Account, requestedModel string, requireCompact bool) (billingModel, upstreamModel string) {
+	if account != nil && account.IsBasispointsExcelShadow() {
+		upstreamModel = resolveOpenAIAccountUpstreamModelForRequest(account, requestedModel, requireCompact)
+		billingModel, _ = resolveExcelBillingModel(upstreamModel)
+		return billingModel, upstreamModel
+	}
 	requestedModel = strings.TrimSpace(requestedModel)
 	if account != nil && account.IsOpenAIPassthroughEnabled() {
 		billingModel = requestedModel
@@ -1466,7 +1499,7 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 			return s.newAcquiredSelectionResultForRequest(ctx, account, result.ReleaseFunc, platform, requestedModel, requireCompact, requiredCapability)
 		}
 		if stickyAccountID > 0 && stickyAccountID == account.ID && s.concurrencyService != nil {
-			waitingCount, _ := s.concurrencyService.GetAccountWaitingCount(ctx, account.ID)
+			waitingCount, _ := s.concurrencyService.GetAccountWaitingCount(ctx, openAIAccountSchedulingID(account))
 			if waitingCount < cfg.StickySessionMaxWaiting {
 				return s.newSelectionResult(ctx, account, false, nil, &AccountWaitPlan{
 					AccountID:      openAIAccountSchedulingID(account),
@@ -1525,7 +1558,12 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 	filterStats := openAISelectionFilterStats{pool: len(accounts)}
 	candidates := make([]*Account, 0, len(accounts))
 	for i := range accounts {
-		acc := &accounts[i]
+		acc, excelReason, resourceErr := s.resolveOpenAIExcelSchedulingAccountWithReason(ctx, &accounts[i])
+		if resourceErr != nil || acc == nil {
+			recordOpenAIImageSizeScanError(ctx, resourceErr)
+			filterStats.exclude(orExcelResourceReason(excelReason))
+			continue
+		}
 		if isExcluded(acc.ID) {
 			filterStats.exclude("excluded")
 			continue
@@ -1555,6 +1593,9 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 	if len(candidates) == 0 {
 		return nil, noAvailableOpenAISelectionError(requestedModel, false, filterStats.summary(""))
 	}
+	// Sticky routing was handled above; the load-balanced pool gets one entry
+	// per shared Excel resource before randomizing equally ranked candidates.
+	candidates = deduplicateOpenAIExcelResourceCandidates(candidates, OpenAIAccountScheduleRequest{})
 	rateOrder := openAILegacyUpstreamRateOrder{}
 	if preferLowUpstreamRate {
 		rateOrder = newOpenAILegacyUpstreamRateOrder(candidates, time.Now(), s.openAIOAuthSchedulingRateMultiplier(ctx))
@@ -1565,9 +1606,9 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 	tryAcquireFromLoadMap := func(loadMap map[int64]*AccountLoadInfo) (*AccountSelectionResult, bool, error) {
 		available := make([]accountWithLoad, 0, len(candidates))
 		for _, acc := range candidates {
-			loadInfo := loadMap[acc.ID]
+			loadInfo := loadMap[openAIAccountSchedulingID(acc)]
 			if loadInfo == nil {
-				loadInfo = &AccountLoadInfo{AccountID: acc.ID}
+				loadInfo = &AccountLoadInfo{AccountID: openAIAccountSchedulingID(acc)}
 			}
 			if loadInfo.LoadRate < 100 {
 				available = append(available, accountWithLoad{account: acc, loadInfo: loadInfo})
@@ -1768,7 +1809,7 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 			continue
 		}
 		return s.newSelectionResult(ctx, fresh, false, nil, &AccountWaitPlan{
-			AccountID:      fresh.ID,
+			AccountID:      openAIAccountSchedulingID(fresh),
 			MaxConcurrency: fresh.Concurrency,
 			Timeout:        cfg.FallbackWaitTimeout,
 			MaxWaiting:     cfg.FallbackMaxWaiting,
@@ -2281,6 +2322,10 @@ func (s *OpenAIGatewayService) getSchedulableAccount(ctx context.Context, accoun
 	} else {
 		account, err = s.accountRepo.GetByID(ctx, accountID)
 	}
+	if err != nil || account == nil {
+		return account, err
+	}
+	account, err = s.resolveOpenAIExcelSchedulingAccount(ctx, account)
 	if err != nil || account == nil {
 		return account, err
 	}

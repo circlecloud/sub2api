@@ -150,6 +150,63 @@ describe('OpenAIQuotaResetCell — Codex 点数', () => {
 })
 
 describe('OpenAIQuotaResetCell — 外审 F6:影子禁用重置', () => {
+  it.each([
+    { type: 'web' },
+    { type: 'oauth' },
+    { type: 'oauth', parent_account_id: 100, upstream_protocol: 'excel' }
+  ] as const)('$type hydrates canonical snapshots across updates and remounts', async (identity) => {
+    const key = 'codex_reset_credit_snapshot'
+    const other = 'openai_oauth_codex_reset_credit_snapshot'
+    const make = (count: number, expiresAt: string) => makeAccount({ ...identity, extra: {
+      [key]: { available_count: count, credits: Array.from({ length: count }, () => ({ expires_at: expiresAt })) },
+      [other]: { available_count: 9, credits: Array.from({ length: 9 }, () => ({ expires_at: FUTURE_EXPIRY_EARLY })) }
+    } })
+    const initial = make(1, FUTURE_EXPIRY_EARLY)
+    const original = JSON.stringify(initial)
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account: initial } })
+    expect(wrapper.get('[data-testid="quota-query"]').text()).toBe('admin.accounts.openaiQuotaReset.count1')
+    const expiry = wrapper.get('[title^="admin.accounts.openaiQuotaReset.expiresAtFull"]').attributes('title')
+    const updated = make(2, FUTURE_EXPIRY_LATE)
+    await wrapper.setProps({ account: updated })
+    expect(wrapper.get('[data-testid="quota-query"]').text()).toBe('admin.accounts.openaiQuotaReset.count2')
+    const updatedExpiry = wrapper.get('[title^="admin.accounts.openaiQuotaReset.expiresAtFull"]').attributes('title')
+    expect(updatedExpiry).not.toBe(expiry)
+    expect(JSON.stringify(initial)).toBe(original)
+    wrapper.unmount()
+    const reloaded = mount(OpenAIQuotaResetCell, { props: { account: updated } })
+    expect(reloaded.get('[data-testid="quota-query"]').text()).toBe('admin.accounts.openaiQuotaReset.count2')
+    expect(reloaded.get('[title^="admin.accounts.openaiQuotaReset.expiresAtFull"]').attributes('title')).toBe(updatedExpiry)
+    expect(refreshOpenAIQuota).not.toHaveBeenCalled()
+    reloaded.unmount()
+  })
+
+  it.each(['web', 'oauth'] as const)('%s treats historical-only reset credits as unknown', (type) => {
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account: makeAccount({ type, extra: {
+      openai_oauth_codex_reset_credit_snapshot: { available_count: 1, credits: [{ expires_at: FUTURE_EXPIRY_EARLY }] }
+    } }) } })
+    expect(wrapper.get('[data-testid="quota-query"]').text()).toBe('admin.accounts.openaiQuotaReset.count')
+    expect(wrapper.get('[data-testid="quota-reset"]').attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('Web shares reset credits and requires confirmation', async () => {
+    const type = 'web'
+    const account = makeAccount({ id: 8, type, extra: { codex_reset_credit_snapshot: { available_count: 1, credits: [{ expires_at: FUTURE_EXPIRY_EARLY }] } } })
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account } })
+    expect(wrapper.find('[data-testid="referral-open"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="quota-query"]').text()).toContain('1')
+    expect(refreshOpenAIQuota).not.toHaveBeenCalled()
+    vi.mocked(resetOpenAIQuota).mockResolvedValue({ success: true, account } as Awaited<ReturnType<typeof resetOpenAIQuota>>)
+    await wrapper.get('[data-testid="quota-reset"]').trigger('click')
+    expect(resetOpenAIQuota).not.toHaveBeenCalled()
+    const dialog = wrapper.getComponent(ConfirmDialog)
+    expect(dialog.props('show')).toBe(true)
+    dialog.vm.$emit('confirm')
+    await flushPromises()
+    expect(resetOpenAIQuota).toHaveBeenCalledWith(8)
+    expect(wrapper.emitted('account-updated')?.[0]).toEqual([account])
+    wrapper.unmount()
+  })
   it('影子账号(parent_account_id 非空)的 reset 按钮被禁用且提示在母账号重置', () => {
     const account = makeAccount({ parent_account_id: 100 })
     const wrapper = mount(OpenAIQuotaResetCell, { props: { account } })
@@ -157,6 +214,36 @@ describe('OpenAIQuotaResetCell — 外审 F6:影子禁用重置', () => {
     const btn = resetButton(wrapper)
     expect(btn.attributes('disabled')).toBeDefined()
     expect(btn.attributes('title')).toBe('admin.accounts.openaiQuotaReset.resetTooltipShadow')
+    wrapper.unmount()
+  })
+
+  it('successful Excel reset without an account DTO preserves the recovery warning', async () => {
+    const account = makeAccount({ id: 98501, parent_account_id: 98500, upstream_protocol: 'excel', extra: { codex_reset_credit_snapshot: { available_count: 1, credits: [{ expires_at: FUTURE_EXPIRY_LATE }] } } })
+    vi.mocked(resetOpenAIQuota).mockResolvedValue({ code: 'success', windows_reset: 1, cache_refreshed: false, account_state_recovered: false, warning_code: 'account_state_refresh_failed' } as Awaited<ReturnType<typeof resetOpenAIQuota>>)
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account } })
+    await wrapper.get('[data-testid="quota-reset"]').trigger('click')
+    wrapper.getComponent(ConfirmDialog).vm.$emit('confirm')
+    await flushPromises()
+    expect(resetOpenAIQuota).toHaveBeenCalledWith(account.id)
+    expect(wrapper.text()).toContain('admin.accounts.openaiQuotaReset.resetAccountRefreshFailed')
+    expect(wrapper.emitted('account-updated')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('Excel影子重置保留操作确认和影子ID', async () => {
+    const account = makeAccount({ id: 7, parent_account_id: 100, upstream_protocol: 'excel', extra: {
+      codex_reset_credit_snapshot: { available_count: 1, credits: [{ expires_at: FUTURE_EXPIRY_EARLY }] }
+    } })
+    vi.mocked(resetOpenAIQuota).mockResolvedValue({ success: true, account } as Awaited<ReturnType<typeof resetOpenAIQuota>>)
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account } })
+    expect(resetButton(wrapper).attributes('disabled')).toBeUndefined()
+    await resetButton(wrapper).trigger('click')
+    expect(resetOpenAIQuota).not.toHaveBeenCalled()
+    const dialog = wrapper.findComponent(ConfirmDialog)
+    expect(dialog.props('message')).toBe('admin.accounts.openaiQuotaReset.confirmMessage:1')
+    dialog.vm.$emit('confirm')
+    await flushPromises()
+    expect(resetOpenAIQuota).toHaveBeenCalledWith(7)
     wrapper.unmount()
   })
 
@@ -429,6 +516,71 @@ describe('OpenAIQuotaResetCell — 外审 F6:影子禁用重置', () => {
     expect(resetButton(wrapper).attributes('disabled')).toBeDefined()
     expect(wrapper.emitted('account-updated')).toBeUndefined()
     wrapper.unmount()
+  })
+})
+
+describe('OpenAIQuotaResetCell live queries and lifecycle', () => {
+  const cached = (count: number) => makeAccount({ extra: { codex_reset_credit_snapshot: {
+    available_count: count, credits: Array.from({ length: count }, () => ({ expires_at: FUTURE_EXPIRY_EARLY }))
+  } } })
+  const countText = (wrapper: ReturnType<typeof mount>) => wrapper.findAll('button')[0].text()
+
+  it('rehydrates same-id snapshots and clears removed cache without an upstream query', async () => {
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account: cached(2) } })
+    await wrapper.setProps({ account: cached(1) })
+    expect(countText(wrapper)).toContain('count1')
+    await wrapper.setProps({ account: makeAccount({ extra: {} }) })
+    expect(countText(wrapper)).not.toMatch(/count\d/)
+    expect(refreshOpenAIQuota).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it.each([true, false])('preserves successful live query against stale props when cache_persisted=%s', async cache_persisted => {
+    const live = { fetched_at: 1770000000, cache_persisted, rate_limit_reset_credits: { available_count: 3 } }
+    vi.mocked(refreshOpenAIQuota).mockResolvedValue(live)
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account: cached(1) } })
+    await wrapper.findAll('button')[0].trigger('click')
+    await flushPromises()
+    expect(wrapper.emitted('account-updated')).toBeUndefined()
+    await wrapper.setProps({ account: cached(2) })
+    expect(countText(wrapper)).toContain('count3')
+    if (!cache_persisted) expect(wrapper.text()).toContain('admin.accounts.openaiQuotaReset.refreshCachePersistFailed')
+    wrapper.unmount()
+  })
+
+  it.each(['resolve', 'reject'])('fences late query %s across A to B to A', async outcome => {
+    let resolve!: (value: Awaited<ReturnType<typeof refreshOpenAIQuota>>) => void
+    let reject!: (reason: Error) => void
+    vi.mocked(refreshOpenAIQuota).mockImplementationOnce(() => new Promise((yes, no) => { resolve = yes; reject = no }))
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account: cached(1) } })
+    await wrapper.findAll('button')[0].trigger('click')
+    await wrapper.setProps({ account: { ...cached(2), id: 2 } })
+    await wrapper.setProps({ account: cached(0) })
+    vi.mocked(refreshOpenAIQuota).mockResolvedValue({ fetched_at: 2, cache_persisted: false, rate_limit_reset_credits: { available_count: 4 } })
+    await wrapper.findAll('button')[0].trigger('click')
+    await flushPromises()
+    if (outcome === 'resolve') resolve({ fetched_at: 1, cache_persisted: true, rate_limit_reset_credits: { available_count: 9 } })
+    else reject(new Error('obsolete query'))
+    await flushPromises()
+    expect(countText(wrapper)).toContain('count4')
+    expect(wrapper.text()).not.toContain('obsolete query')
+    wrapper.unmount()
+  })
+
+  it.each(['account', 'unmount'])('fences an in-flight reset after %s changes', async change => {
+    let finish!: (value: Awaited<ReturnType<typeof resetOpenAIQuota>>) => void
+    vi.mocked(resetOpenAIQuota).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account: cached(1) } })
+    await resetButton(wrapper).trigger('click')
+    wrapper.getComponent(ConfirmDialog).vm.$emit('confirm')
+    if (change === 'account') {
+      await wrapper.setProps({ account: { ...cached(2), id: 2 } })
+      await wrapper.setProps({ account: cached(1) })
+    } else wrapper.unmount()
+    finish({ code: 'success', windows_reset: 1, cache_refreshed: true, account_state_recovered: true, account: cached(0) })
+    await flushPromises()
+    expect(wrapper.emitted('account-updated')).toBeUndefined()
+    if (change !== 'unmount') { expect(countText(wrapper)).toContain('count1'); wrapper.unmount() }
   })
 })
 

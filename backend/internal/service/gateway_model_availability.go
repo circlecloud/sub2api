@@ -109,6 +109,24 @@ func (s *GatewayService) DiagnoseModelAvailabilityForPlatform(
 		return ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}
 	}
 
+	pointers := make([]*Account, len(accounts))
+	for i := range accounts {
+		pointers[i] = &accounts[i]
+	}
+	parentReadFailed := false
+	projected := ProjectAccountsForModelInventory(ctx, s.settingService, pointers, func(ctx context.Context, id int64) (*Account, error) {
+		parent, err := s.accountRepo.GetByID(ctx, id)
+		if err != nil && !errors.Is(err, ErrAccountNotFound) {
+			parentReadFailed = true
+		}
+		return parent, err
+	})
+	if parentReadFailed {
+		return ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}
+	}
+	for i := range projected {
+		accounts[i] = *projected[i]
+	}
 	diag := ModelAvailabilityDiagnosis{}
 	var earliestRecovery time.Duration
 	// A supporting account with no persisted cooldown is waiting on a runtime
@@ -120,7 +138,7 @@ func (s *GatewayService) DiagnoseModelAvailabilityForPlatform(
 			continue
 		}
 		diag.HasAccountsInPool = true
-		if s.isModelSupportedByAccountWithContext(ctx, &accounts[i], requestedModel) {
+		if s.modelInventoryAccountSupports(ctx, &accounts[i], requestedModel) {
 			diag.HasModelSupport = true
 			if remaining := accountCooldownRemaining(ctx, &accounts[i], requestedModel); remaining > 0 {
 				if earliestRecovery == 0 || remaining < earliestRecovery {
@@ -164,13 +182,212 @@ func accountCooldownRemaining(ctx context.Context, account *Account, requestedMo
 	return remaining
 }
 
+func (s *GatewayService) modelInventoryAccountSupports(ctx context.Context, account *Account, model string) bool {
+	if account != nil && account.IsBasispointsExcelShadow() {
+		_, err := resolveExcelUpstreamModel(account, model)
+		return err == nil
+	}
+	return s.isModelSupportedByAccountWithContext(ctx, account, model)
+}
 
+func (s *GatewayService) filterAvailableModelsByChannelRestriction(ctx context.Context, groupID *int64, platform string, models []string, accounts []Account) []string {
+	if s == nil || s.channelService == nil || groupID == nil || len(models) == 0 {
+		return models
+	}
+	ch, err := s.channelService.GetChannelForGroup(ctx, *groupID)
+	if err != nil || ch == nil || !ch.RestrictModels {
+		return models
+	}
 
+	allowed := make([]string, 0, len(models))
+	for _, model := range models {
+		model = strings.TrimSpace(model)
+		if model == "" {
+			continue
+		}
+		source := ch.BillingModelSource
+		if source == "" {
+			source = BillingModelSourceChannelMapped
+		}
+		switch source {
+		case BillingModelSourceRequested:
+			if !s.channelService.IsModelRestricted(ctx, *groupID, model) {
+				allowed = append(allowed, model)
+			}
+		case BillingModelSourceUpstream:
+			if s.availableModelAllowedByUpstreamChannel(ctx, *groupID, model, accounts) {
+				allowed = append(allowed, model)
+			}
+		default:
+			mapping := s.channelService.ResolveChannelMapping(ctx, *groupID, model)
+			billingModel := strings.TrimSpace(mapping.MappedModel)
+			if billingModel == "" {
+				billingModel = model
+			}
+			if !s.channelService.IsModelRestricted(ctx, *groupID, billingModel) {
+				allowed = append(allowed, model)
+			}
+		}
+	}
+	return allowed
+}
 
+func (s *GatewayService) availableModelAllowedByUpstreamChannel(ctx context.Context, groupID int64, requestedModel string, accounts []Account) bool {
+	for i := range accounts {
+		account := &accounts[i]
+		if !s.modelInventoryAccountSupports(ctx, account, requestedModel) {
+			continue
+		}
+		upstreamModel := strings.TrimSpace(resolveAccountUpstreamModel(account, requestedModel))
+		if upstreamModel == "" {
+			continue
+		}
+		if !s.channelService.IsModelRestricted(ctx, groupID, upstreamModel) {
+			return true
+		}
+	}
+	return false
+}
 
+func (s *GatewayService) restrictedChannelModelIDsForModelsList(ctx context.Context, groupID *int64, platform string) ([]string, bool) {
+	if s == nil || s.channelService == nil || groupID == nil {
+		return nil, false
+	}
+	ch, err := s.channelService.GetChannelForGroup(ctx, *groupID)
+	if err != nil || ch == nil || !ch.RestrictModels {
+		return nil, false
+	}
+	effectivePlatform := strings.TrimSpace(platform)
+	if effectivePlatform == "" {
+		effectivePlatform = strings.TrimSpace(s.channelService.GetGroupPlatform(ctx, *groupID))
+	}
+	ids := make([]string, 0)
+	seen := make(map[string]struct{})
+	for _, model := range ch.SupportedModels() {
+		if effectivePlatform != "" && model.Platform != effectivePlatform {
+			continue
+		}
+		id := strings.TrimSpace(model.Name)
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	return ids, true
+}
 
+// HasRestrictedChannelModelInventory reports whether /models must avoid an
+// unrestricted platform fallback for the group.
+func (s *GatewayService) HasRestrictedChannelModelInventory(ctx context.Context, groupID *int64, platform string) bool {
+	_, restricted := s.restrictedChannelModelIDsForModelsList(ctx, groupID, platform)
+	return restricted
+}
 
+func (s *GatewayService) kiroAvailableModelsForAccounts(ctx context.Context, accounts []Account) []string {
+	if len(accounts) == 0 {
+		return nil
+	}
+	ids := make([]string, 0)
+	seen := make(map[string]struct{})
+	add := func(id string) {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return
+		}
+		if _, ok := seen[id]; ok {
+			return
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	for i := range accounts {
+		account := &accounts[i]
+		if account.Platform != PlatformKiro {
+			continue
+		}
+		for _, id := range AccountAvailableModelIDs(ctx, s.settingService, account) {
+			add(id)
+		}
+	}
+	return ids
+}
 
+// ProjectAccountsForModelInventory resolves Excel parent tiers without applying
+// transient scheduler health. Results are request-local and must never be persisted.
+func ProjectAccountsForModelInventory(ctx context.Context, settings *SettingService, accounts []*Account, loadParent func(context.Context, int64) (*Account, error)) []*Account {
+	out := make([]*Account, 0, len(accounts))
+	parents := make(map[int64]*Account)
+	for _, account := range accounts {
+		if account == nil || !account.IsBasispointsExcelShadow() {
+			out = append(out, account)
+			continue
+		}
+		id := *account.ParentAccountID
+		parent, found := parents[id]
+		if !found {
+			if loadParent != nil {
+				var err error
+				parent, err = loadParent(ctx, id)
+				if err != nil {
+					parent = nil
+				}
+			}
+			parents[id] = parent
+		}
+		projected, err := ComposeExcelShadowRuntimeAccount(account, parent)
+		if err != nil {
+			closed := *account
+			closed.Credentials = nil
+			closed.modelMappingCache = nil
+			closed.modelMappingCacheReady = false
+			closed.excelParentResolved = false
+			projected = &closed
+		}
+		out = append(out, hydrateExcelModelDefaults(ctx, settings, projected))
+	}
+	return out
+}
+
+func (s *GatewayService) projectModelInventoryAccounts(ctx context.Context, accounts []Account) []Account {
+	pointers := make([]*Account, len(accounts))
+	for i := range accounts {
+		pointers[i] = &accounts[i]
+	}
+	projected := ProjectAccountsForModelInventory(ctx, s.settingService, pointers, s.accountRepo.GetByID)
+	out := make([]Account, 0, len(projected))
+	for _, account := range projected {
+		if account != nil {
+			out = append(out, *account)
+		}
+	}
+	return out
+}
+
+type accountModelsListProjectionRepository interface {
+	ListSchedulableModelProjection(ctx context.Context, platforms []string) ([]Account, error)
+	ListSchedulableModelProjectionByGroupID(ctx context.Context, groupID int64, platforms []string) ([]Account, error)
+}
+
+func (s *GatewayService) listAccountsForAvailableModels(ctx context.Context, groupID *int64, platform string) ([]Account, error) {
+	if s == nil || s.accountRepo == nil {
+		return nil, nil
+	}
+	platforms := modelListProjectionPlatforms(platform)
+	if reader, ok := s.accountRepo.(accountModelsListProjectionRepository); ok {
+		if groupID != nil {
+			return reader.ListSchedulableModelProjectionByGroupID(ctx, *groupID, platforms)
+		}
+		return reader.ListSchedulableModelProjection(ctx, platforms)
+	}
+	if groupID != nil {
+		return s.accountRepo.ListSchedulableByGroupID(ctx, *groupID)
+	}
+	return s.accountRepo.ListSchedulable(ctx)
+}
 
 func modelListProjectionPlatforms(platform string) []string {
 	platform = strings.TrimSpace(platform)
@@ -194,6 +411,19 @@ func modelListProjectionPlatforms(platform string) []string {
 func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64, platform string) []string {
 	var loadErr error
 	return s.getAvailableModels(ctx, groupID, platform, &loadErr)
+}
+
+// GetAvailableModelsWithError distinguishes an empty raw capability inventory
+// from a failed repository lookup. Discovery uses its separate projection.
+func (s *GatewayService) GetAvailableModelsWithError(ctx context.Context, groupID *int64, platform string) ([]string, error) {
+	if s != nil && s.channelService != nil && groupID != nil {
+		if _, err := s.channelService.GetChannelForGroup(ctx, *groupID); err != nil {
+			return nil, err
+		}
+	}
+	var loadErr error
+	models := s.getAvailableModels(ctx, groupID, platform, &loadErr)
+	return models, loadErr
 }
 
 func (s *GatewayService) getModelsInventory(ctx context.Context, groupID *int64, platform string, loadErr *error, discovery bool, projection *discoveryAccountProjection) []string {
@@ -485,4 +715,207 @@ func (s *GatewayService) getModelsInventory(ctx context.Context, groupID *int64,
 		modelsListCacheStoreTotal.Add(1)
 	}
 	return cloneStringSlice(models)
+}
+
+type accountModelInventoryDecision struct {
+	skipMapping bool
+}
+
+// accountModelCanContributeInventory checks the effective upstream model, not
+// the public alias: Gemini endpoints must not advertise Antigravity Claude models.
+// Other platforms retain their existing inventory contracts.
+func accountModelCanContributeInventory(account *Account, interfacePlatform, model string) bool {
+	if account == nil {
+		return false
+	}
+	if account.IsOpenAISiwc() {
+		return openAISiwcConfiguredModelSupported(account, model)
+	}
+	if interfacePlatform == PlatformGemini && account.UsesAntigravityIDE() {
+		return antigravityIDECanContributeGeminiModel(account, model)
+	}
+	if interfacePlatform == PlatformGemini && account.Platform == PlatformAntigravity {
+		return isAntigravityGeminiModel(mapAntigravityModel(account, model))
+	}
+	return true
+}
+
+func accountCanContributeModelInventory(account *Account, interfacePlatform string, capability AccountInterfaceCapability, useMixed bool) bool {
+	if account == nil || !modelInventoryAccountMatchesScheduler(account, interfacePlatform) {
+		return false
+	}
+	if strings.TrimSpace(interfacePlatform) == PlatformOpenAI &&
+		(account.IsOpenAIFireFly() || IsOpenAIWebAccount(account)) {
+		// Web/image-backend accounts do not serve the generic text capability used by
+		// /models aggregation, but still contribute their configured model inventory.
+		return true
+	}
+	return AccountCanServeInterface(account, interfacePlatform, capability, useMixed)
+}
+
+func modelInventoryAccountMatchesScheduler(account *Account, interfacePlatform string) bool {
+	if account == nil {
+		return false
+	}
+	interfacePlatform = strings.TrimSpace(interfacePlatform)
+	switch interfacePlatform {
+	case PlatformAnthropic:
+		return account.Platform == PlatformAnthropic ||
+			(account.Platform == PlatformAntigravity && account.IsMixedSchedulingEnabled())
+	case PlatformGemini:
+		return account.Platform == PlatformGemini ||
+			(account.Platform == PlatformAntigravity && account.IsMixedSchedulingEnabled())
+	default:
+		return account.Platform == interfacePlatform
+	}
+}
+
+func (s *GatewayService) appendDefaultModelInventoryForAccount(ctx context.Context, interfacePlatform string, acc Account, add func([]string), openAIModelIDsForAccount func(*Account) []string) accountModelInventoryDecision {
+	decision := accountModelInventoryDecision{}
+	if acc.IsOpenAISiwc() {
+		add(OpenAISiwcConfiguredModelIDs(&acc))
+		decision.skipMapping = true
+		return decision
+	}
+	if acc.IsBasispointsExcelShadow() {
+		add(AccountAvailableModelIDs(ctx, s.settingService, &acc))
+		decision.skipMapping = true
+		return decision
+	}
+	if interfacePlatform != PlatformOpenAI || acc.Platform != PlatformOpenAI {
+		return decision
+	}
+	mapping := acc.GetModelMapping()
+	if acc.IsOpenAIFireFly() {
+		add(AccountAvailableModelIDs(ctx, s.settingService, &acc))
+		decision.skipMapping = true
+		return decision
+	}
+	if isOpenAIBackendOnlyWebAccount(&acc) {
+		add(AccountAvailableModelIDs(ctx, s.settingService, &acc))
+		decision.skipMapping = true
+		return decision
+	}
+	// Passthrough accounts contribute defaults independently of stale mappings;
+	// ordinary account mappings and specialized inventories remain unchanged.
+	if acc.IsOpenAIPassthroughEnabled() && !acc.IsOpenAIPassthroughModelFilterEnabled() {
+		s.appendOpenAIDefaultModelInventory(ctx, acc, add, openAIModelIDsForAccount)
+		decision.skipMapping = true
+		return decision
+	}
+	if len(mapping) == 0 {
+		s.appendOpenAIDefaultModelInventory(ctx, acc, add, openAIModelIDsForAccount)
+		decision.skipMapping = true
+	}
+	return decision
+}
+
+func (s *GatewayService) appendOpenAIDefaultModelInventory(ctx context.Context, acc Account, add func([]string), openAIModelIDsForAccount func(*Account) []string) {
+	if add == nil {
+		return
+	}
+	if acc.IsOpenAISiwc() {
+		add(OpenAISiwcConfiguredModelIDs(&acc))
+		return
+	}
+	if IsOpenAIModelListAccount(&acc) {
+		if openAIModelIDsForAccount == nil {
+			var settingService *SettingService
+			if s != nil {
+				settingService = s.settingService
+			}
+			openAIModelIDsForAccount = func(account *Account) []string {
+				return settingService.OpenAIModelIDsForAccount(ctx, account)
+			}
+		}
+		add(openAIModelIDsForAccount(&acc))
+		return
+	}
+	add(openaipkg.DefaultModelIDs())
+}
+
+func (s *GatewayService) openAIModelIDsForAvailableModelsRequest(ctx context.Context) func(*Account) []string {
+	var settingService *SettingService
+	if s != nil {
+		settingService = s.settingService
+	}
+	return settingService.openAIModelIDsForAccountRequestSnapshot(ctx)
+}
+
+func (s *GatewayService) IsModelAvailableInGroup(ctx context.Context, group *Group, requestedModel string) bool {
+	ctx = WithAntigravityModelRequestSnapshot(ctx)
+	requestedModel = strings.TrimSpace(requestedModel)
+	if s == nil || group == nil || group.ID <= 0 || requestedModel == "" {
+		return false
+	}
+	groupID := group.ID
+	cacheKey := modelsAvailabilitySetCacheKey(&groupID, group.Platform)
+	useModelsListCache := group.Platform != PlatformKiro && group.Platform != PlatformOpenAI && group.Platform != "" &&
+		!s.HasRestrictedChannelModelInventory(ctx, &groupID, group.Platform)
+	if useModelsListCache && s.modelsListCache != nil {
+		if cached, found := s.modelsListCache.Get(cacheKey); found {
+			if modelSet, ok := cached.(map[string]struct{}); ok {
+				_, exists := modelSet[requestedModel]
+				return exists
+			}
+		}
+	}
+	modelSet := make(map[string]struct{})
+	for _, model := range s.GetAvailableModels(ctx, &groupID, group.Platform) {
+		model = strings.TrimSpace(model)
+		if model == "" {
+			continue
+		}
+		modelSet[model] = struct{}{}
+	}
+	if useModelsListCache && s.modelsListCache != nil {
+		// Only cache the membership set when the source inventory was cacheable.
+		// Antigravity-backed inventories deliberately leave no shared list entry.
+		if _, cacheable := s.modelsListCache.Get(modelsListCacheKey(&groupID, group.Platform)); cacheable {
+			s.modelsListCache.Set(cacheKey, modelSet, s.modelsListCacheTTL)
+		}
+	}
+	_, exists := modelSet[requestedModel]
+	return exists
+}
+
+func (s *GatewayService) SelectFirstRouteGroupSupportingModel(ctx context.Context, groups []*Group, requestedModel string) *Group {
+	ctx = WithAntigravityModelRequestSnapshot(ctx)
+	requestedModel = strings.TrimSpace(requestedModel)
+	if requestedModel == "" || len(groups) == 0 {
+		return nil
+	}
+	for _, group := range groups {
+		if s.IsModelAvailableInGroup(ctx, group, requestedModel) {
+			return group
+		}
+	}
+	return nil
+}
+
+func (s *GatewayService) GetAvailableModelsForRouteGroups(ctx context.Context, groups []*Group) []string {
+	ctx = WithAntigravityModelRequestSnapshot(ctx)
+	if len(groups) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var models []string
+	for _, group := range groups {
+		if group == nil || group.ID <= 0 {
+			continue
+		}
+		groupID := group.ID
+		groupModels := s.GetAvailableModels(ctx, &groupID, group.Platform)
+		if groupModels != nil && models == nil {
+			models = make([]string, 0)
+		}
+		for _, model := range groupModels {
+			if _, ok := seen[model]; ok {
+				continue
+			}
+			seen[model] = struct{}{}
+			models = append(models, model)
+		}
+	}
+	return models
 }

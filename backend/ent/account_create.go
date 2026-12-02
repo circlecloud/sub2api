@@ -419,6 +419,20 @@ func (_c *AccountCreate) SetNillableQuotaDimension(v *account.QuotaDimension) *A
 	return _c
 }
 
+// SetUpstreamProtocol sets the "upstream_protocol" field.
+func (_c *AccountCreate) SetUpstreamProtocol(v account.UpstreamProtocol) *AccountCreate {
+	_c.mutation.SetUpstreamProtocol(v)
+	return _c
+}
+
+// SetNillableUpstreamProtocol sets the "upstream_protocol" field if the given value is not nil.
+func (_c *AccountCreate) SetNillableUpstreamProtocol(v *account.UpstreamProtocol) *AccountCreate {
+	if v != nil {
+		_c.SetUpstreamProtocol(*v)
+	}
+	return _c
+}
+
 // AddGroupIDs adds the "groups" edge to the Group entity by IDs.
 func (_c *AccountCreate) AddGroupIDs(ids ...int64) *AccountCreate {
 	_c.mutation.AddGroupIDs(ids...)
@@ -581,6 +595,10 @@ func (_c *AccountCreate) defaults() error {
 		v := account.DefaultQuotaDimension
 		_c.mutation.SetQuotaDimension(v)
 	}
+	if _, ok := _c.mutation.UpstreamProtocol(); !ok {
+		v := account.DefaultUpstreamProtocol
+		_c.mutation.SetUpstreamProtocol(v)
+	}
 	return nil
 }
 
@@ -656,6 +674,14 @@ func (_c *AccountCreate) check() error {
 	if v, ok := _c.mutation.QuotaDimension(); ok {
 		if err := account.QuotaDimensionValidator(v); err != nil {
 			return &ValidationError{Name: "quota_dimension", err: fmt.Errorf(`ent: validator failed for field "Account.quota_dimension": %w`, err)}
+		}
+	}
+	if _, ok := _c.mutation.UpstreamProtocol(); !ok {
+		return &ValidationError{Name: "upstream_protocol", err: errors.New(`ent: missing required field "Account.upstream_protocol"`)}
+	}
+	if v, ok := _c.mutation.UpstreamProtocol(); ok {
+		if err := account.UpstreamProtocolValidator(v); err != nil {
+			return &ValidationError{Name: "upstream_protocol", err: fmt.Errorf(`ent: validator failed for field "Account.upstream_protocol": %w`, err)}
 		}
 	}
 	return nil
@@ -800,6 +826,10 @@ func (_c *AccountCreate) createSpec() (*Account, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.QuotaDimension(); ok {
 		_spec.SetField(account.FieldQuotaDimension, field.TypeEnum, value)
 		_node.QuotaDimension = value
+	}
+	if value, ok := _c.mutation.UpstreamProtocol(); ok {
+		_spec.SetField(account.FieldUpstreamProtocol, field.TypeEnum, value)
+		_node.UpstreamProtocol = value
 	}
 	if nodes := _c.mutation.GroupsIDs(); len(nodes) > 0 {
 		edge := &sqlgraph.EdgeSpec{
@@ -1431,6 +1461,18 @@ func (u *AccountUpsert) UpdateQuotaDimension() *AccountUpsert {
 	return u
 }
 
+// SetUpstreamProtocol sets the "upstream_protocol" field.
+func (u *AccountUpsert) SetUpstreamProtocol(v account.UpstreamProtocol) *AccountUpsert {
+	u.Set(account.FieldUpstreamProtocol, v)
+	return u
+}
+
+// UpdateUpstreamProtocol sets the "upstream_protocol" field to the value that was provided on create.
+func (u *AccountUpsert) UpdateUpstreamProtocol() *AccountUpsert {
+	u.SetExcluded(account.FieldUpstreamProtocol)
+	return u
+}
+
 // UpdateNewValues updates the mutable fields using the new values that were set on create.
 // Using this option is equivalent to using:
 //
@@ -2047,6 +2089,20 @@ func (u *AccountUpsertOne) SetQuotaDimension(v account.QuotaDimension) *AccountU
 func (u *AccountUpsertOne) UpdateQuotaDimension() *AccountUpsertOne {
 	return u.Update(func(s *AccountUpsert) {
 		s.UpdateQuotaDimension()
+	})
+}
+
+// SetUpstreamProtocol sets the "upstream_protocol" field.
+func (u *AccountUpsertOne) SetUpstreamProtocol(v account.UpstreamProtocol) *AccountUpsertOne {
+	return u.Update(func(s *AccountUpsert) {
+		s.SetUpstreamProtocol(v)
+	})
+}
+
+// UpdateUpstreamProtocol sets the "upstream_protocol" field to the value that was provided on create.
+func (u *AccountUpsertOne) UpdateUpstreamProtocol() *AccountUpsertOne {
+	return u.Update(func(s *AccountUpsert) {
+		s.UpdateUpstreamProtocol()
 	})
 }
 
@@ -2832,6 +2888,20 @@ func (u *AccountUpsertBulk) SetQuotaDimension(v account.QuotaDimension) *Account
 func (u *AccountUpsertBulk) UpdateQuotaDimension() *AccountUpsertBulk {
 	return u.Update(func(s *AccountUpsert) {
 		s.UpdateQuotaDimension()
+	})
+}
+
+// SetUpstreamProtocol sets the "upstream_protocol" field.
+func (u *AccountUpsertBulk) SetUpstreamProtocol(v account.UpstreamProtocol) *AccountUpsertBulk {
+	return u.Update(func(s *AccountUpsert) {
+		s.SetUpstreamProtocol(v)
+	})
+}
+
+// UpdateUpstreamProtocol sets the "upstream_protocol" field to the value that was provided on create.
+func (u *AccountUpsertBulk) UpdateUpstreamProtocol() *AccountUpsertBulk {
+	return u.Update(func(s *AccountUpsert) {
+		s.UpdateUpstreamProtocol()
 	})
 }
 

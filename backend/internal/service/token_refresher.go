@@ -113,7 +113,10 @@ func (r *OpenAITokenRefresher) CanRefresh(account *Account) bool {
 	if account.IsCredentialShadow() {
 		return false
 	}
-	return account.Platform == PlatformOpenAI && account.Type == AccountTypeOAuth
+	return account != nil &&
+		!account.IsCredentialShadow() &&
+		account.Platform == PlatformOpenAI &&
+		(account.Type == AccountTypeOAuth || IsOpenAIWebAccount(account))
 }
 
 // NeedsRefresh 检查token是否需要刷新

@@ -136,6 +136,51 @@ func TestImageUsageBufferedFormalRoutes(t *testing.T) {
 	}
 }
 
+func TestCodexImageLoggedDimensions(t *testing.T) {
+	for _, size := range []string{"", "auto", "1024x1024"} {
+		t.Run("size="+size, func(t *testing.T) {
+			body := `{"data":[{"b64_json":"` + excelImageTestPNGBase64 + `","size":"2048x2048"},{"b64_json":"aGVsbG8="}],"usage":{"input_tokens":3,"output_tokens":5}}`
+			svc := &OpenAIGatewayService{httpUpstream: &httpUpstreamRecorder{resp: codexImageTestResponse(200, body, "application/json")}}
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest("POST", openAIImagesGenerationsEndpoint, nil)
+			task := &OpenAIImageTask{Downstream: OpenAIImageProtocolImages, Model: "gpt-image-2", Prompt: "draw", Size: size, N: 2}
+			result, err := svc.forwardOpenAIImageToCodexImages(context.Background(), c, testOpenAIImageResponsesOAuthAccount(), task, "")
+			require.NoError(t, err)
+			require.Equal(t, size, result.ImageInputSize)
+			require.True(t, result.imageInputSizeCaptured)
+			require.Equal(t, []string{"1x1", ""}, result.ImageOutputSizes)
+			require.Equal(t, 2, result.ImageCount)
+			require.Equal(t, 3, result.Usage.InputTokens)
+			require.Equal(t, 5, result.Usage.OutputTokens)
+			require.Zero(t, result.Images[0].Width)
+			require.Zero(t, result.Images[0].Height)
+		})
+	}
+}
+
+func TestCodexImageStreamingLoggedDimensions(t *testing.T) {
+	for _, size := range []string{"", "1024x1024"} {
+		t.Run("size="+size, func(t *testing.T) {
+			body := "data: {\"type\":\"image_generation.partial_image\",\"b64_json\":\"" + excelImageTestPNGBase64 + "\"}\n\n" +
+				"data: {\"type\":\"image_generation.completed\",\"b64_json\":\"" + excelImageTestPNGBase64 + "\",\"size\":\"2048x2048\"}\n\n" +
+				"data: {\"type\":\"image_generation.completed\",\"b64_json\":\"aGVsbG8=\",\"usage\":{\"input_tokens\":3,\"output_tokens\":5}}\n\n" +
+				"data: [DONE]\n\n"
+			svc := &OpenAIGatewayService{httpUpstream: &httpUpstreamRecorder{resp: codexImageTestResponse(200, body, "text/event-stream")}}
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest("POST", openAIImagesGenerationsEndpoint, nil)
+			task := &OpenAIImageTask{Downstream: OpenAIImageProtocolImages, Model: "gpt-image-2", Prompt: "draw", Size: size, N: 2, Stream: true}
+			result, err := svc.forwardOpenAIImageToCodexImages(context.Background(), c, testOpenAIImageResponsesOAuthAccount(), task, "")
+			require.NoError(t, err)
+			require.Equal(t, size, result.ImageInputSize)
+			require.True(t, result.imageInputSizeCaptured)
+			require.Equal(t, []string{"1x1", ""}, result.ImageOutputSizes)
+			require.Equal(t, 2, result.ImageCount)
+			require.Equal(t, 3, result.Usage.InputTokens)
+			require.Equal(t, 5, result.Usage.OutputTokens)
+		})
+	}
+}
+
 func TestCodexImageReadFailureResult(t *testing.T) {
 	for _, mode := range []string{"json", "sse", "partial"} {
 		t.Run(mode, func(t *testing.T) {

@@ -503,6 +503,39 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	if before.AntigravityUserAgentVersion != after.AntigravityUserAgentVersion {
 		changed = append(changed, "antigravity_user_agent_version")
 	}
+	if after.OpenAIExcelFreeModels != nil && !slices.Equal(before.OpenAIExcelFreeModels, after.OpenAIExcelFreeModels) {
+		changed = append(changed, service.SettingKeyOpenAIExcelFreeModels)
+	}
+	if after.OpenAIExcelPaidModels != nil && !slices.Equal(before.OpenAIExcelPaidModels, after.OpenAIExcelPaidModels) {
+		changed = append(changed, service.SettingKeyOpenAIExcelPaidModels)
+	}
+	if before.OpenAIExcelFastBillingEnabled != after.OpenAIExcelFastBillingEnabled {
+		changed = append(changed, service.SettingKeyOpenAIExcelFastBillingEnabled)
+	}
+	if !slices.Equal(before.OpenAIExcelFastBillingModels, after.OpenAIExcelFastBillingModels) {
+		changed = append(changed, service.SettingKeyOpenAIExcelFastBillingModels)
+	}
+	if before.OpenAIExcelContextCompactThreshold != after.OpenAIExcelContextCompactThreshold {
+		changed = append(changed, service.SettingKeyOpenAIExcelContextCompactThreshold)
+	}
+	if !slices.Equal(before.OpenAIExcelRetryIntervals, after.OpenAIExcelRetryIntervals) {
+		changed = append(changed, service.SettingKeyOpenAIExcelRetryIntervals)
+	}
+	if !slices.Equal(before.OpenAIExcelRetryStatusCodes, after.OpenAIExcelRetryStatusCodes) {
+		changed = append(changed, service.SettingKeyOpenAIExcelRetryStatusCodes)
+	}
+	if !slices.Equal(before.OpenAIExcelRetrySSEErrorCodes, after.OpenAIExcelRetrySSEErrorCodes) {
+		changed = append(changed, service.SettingKeyOpenAIExcelRetrySSEErrorCodes)
+	}
+	if !equalAdminOpenAIExcelTempUnschedulableRules(before.OpenAIExcelTempUnschedulableRules, after.OpenAIExcelTempUnschedulableRules) {
+		changed = append(changed, service.SettingKeyOpenAIExcelTempUnschedulableRules)
+	}
+	if before.OpenAIExcelBlankDeltaThreshold != after.OpenAIExcelBlankDeltaThreshold {
+		changed = append(changed, service.SettingKeyOpenAIExcelBlankDeltaThreshold)
+	}
+	if before.OpenAIExcelBlankDeltaAction != after.OpenAIExcelBlankDeltaAction {
+		changed = append(changed, service.SettingKeyOpenAIExcelBlankDeltaAction)
+	}
 	if before.OpenAICodexUserAgent != after.OpenAICodexUserAgent {
 		changed = append(changed, "openai_codex_user_agent")
 	}

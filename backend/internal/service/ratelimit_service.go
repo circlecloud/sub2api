@@ -306,6 +306,9 @@ const (
 // 自定义错误码开启时覆盖后续所有逻辑（包括临时不可调度）。
 func (s *RateLimitService) CheckErrorPolicy(ctx context.Context, account *Account, statusCode int, responseBody []byte, requestedModel ...string) ErrorPolicyResult {
 	ctx = withTempUnschedulableModel(ctx, requestedModel)
+	if account.IsBasispointsExcelShadow() && statusCode == http.StatusTooManyRequests {
+		return ErrorPolicyNone // Excel quota is settled by the product-specific handler.
+	}
 	if account.IsCustomErrorCodesEnabled() {
 		if account.ShouldHandleErrorCode(statusCode) {
 			return ErrorPolicyMatched
@@ -337,6 +340,14 @@ func (s *RateLimitService) CheckErrorPolicy(ctx context.Context, account *Accoun
 // 返回是否应该停止该账号的调度
 func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Account, statusCode int, headers http.Header, responseBody []byte, requestedModel ...string) (shouldDisable bool) {
 	ctx = withTempUnschedulableModel(ctx, requestedModel)
+	if account.IsBasispointsExcelShadow() && statusCode == http.StatusTooManyRequests {
+		parent, err := resolveCredentialAccount(ctx, s.accountRepo, account)
+		if err != nil {
+			slog.Warn("excel_rate_limit_parent_resolution_failed", "account_id", account.ID, "error", err)
+			return false
+		}
+		return s.handleExcelUpstreamError(ctx, account, parent, statusCode, headers, responseBody, firstRequestedModel(requestedModel))
+	}
 	// Team 联动熔断必须先于池模式/自定义错误码/临时不可调度的各类早退；
 	// 同请求内与 fastpath 调用点的重复触发由方法内去重吸收。
 	s.maybeHandleOpenAITeamLinkedError(ctx, account, statusCode, responseBody)
@@ -507,8 +518,8 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 			shouldDisable = true
 			break
 		}
-		// OAuth 账号在 401 错误时临时不可调度（给 token 刷新窗口）；非 OAuth 账号保持原有 SetError 行为。
-		if authAccount.Type == AccountTypeOAuth {
+		// Refreshable OAuth/Web credentials retain a recovery window after 401.
+		if authAccount.Type == AccountTypeOAuth || IsOpenAIWebAccount(authAccount) {
 			// 1. 失效缓存
 			if s.tokenCacheInvalidator != nil {
 				if err := s.tokenCacheInvalidator.InvalidateToken(ctx, authAccount); err != nil {
@@ -1342,10 +1353,19 @@ func (s *RateLimitService) handle429(ctx context.Context, account *Account, head
 	// 套到影子会把 spark 误耦合到 global 窗口——即便 spark 仍有配额也会被冷却到 global reset,
 	// 单影子场景直接变成无可用账号(外审第8轮 P1)。整段跳过;影子的 codex_* 仅由 account_usage 的
 	// QueryUsage→persistOpenAICodexProbeSnapshot 维护,枯竭由调度守卫处理。
-	if account.IsShadow() {
+	if account.IsSparkShadow() {
 		if account.ParentAccountID != nil {
 			notifyOpenAIAutoReset(*account.ParentAccountID)
 		}
+		return
+	}
+	if account.IsBasispointsExcelShadow() {
+		parent, err := resolveCredentialAccount(ctx, s.accountRepo, account)
+		if err != nil {
+			slog.Warn("excel_rate_limit_parent_resolution_failed", "account_id", account.ID, "error", err)
+			return
+		}
+		s.handleExcelUpstreamError(ctx, account, parent, http.StatusTooManyRequests, headers, responseBody, "")
 		return
 	}
 	// 真实 Ollama Cloud 用量账号（credentials base_url 指向 ollama.com）的 429 由
@@ -1947,13 +1967,18 @@ func (s *RateLimitService) persistOpenAICodexSnapshot(ctx context.Context, accou
 	}
 	// spark 影子的 codex_* 仅由 QueryUsage(/wham/usage bengalfox 道)更新,不能被 /responses 的
 	// x-codex-* 全局头快照污染(外审第7轮 P1,与 updateCodexUsageSnapshot 同口径)。
-	if account.IsShadow() {
+	if account.IsShadow() && !account.IsBasispointsExcelShadow() {
 		return
 	}
 	snapshot := ParseCodexRateLimitHeaders(headers)
 	if snapshot == nil {
 		return
 	}
+	owner, err := resolveExcelQuotaSnapshotAccount(ctx, s.accountRepo, account)
+	if err != nil || owner == nil {
+		return
+	}
+	account = owner
 	updates := buildCodexUsageExtraUpdates(snapshot, time.Now())
 	if len(updates) == 0 {
 		return
@@ -2345,6 +2370,7 @@ func (s *RateLimitService) samplePassiveUsageFromHeaders(ctx context.Context, ac
 
 // ClearRateLimit 清除账号的限流状态
 func (s *RateLimitService) ClearRateLimit(ctx context.Context, accountID int64) error {
+
 	if err := s.accountRepo.ClearRateLimit(ctx, accountID); err != nil {
 		return err
 	}
@@ -2379,6 +2405,11 @@ func (s *RateLimitService) ResetOpenAI403Counter(ctx context.Context, accountID 
 
 // RecoverAccountState 按需恢复账号的可恢复运行时状态。
 func (s *RateLimitService) RecoverAccountState(ctx context.Context, accountID int64, options AccountRecoveryOptions) (*SuccessfulTestRecoveryResult, error) {
+	return s.recoverAccountState(ctx, accountID, options)
+}
+
+func (s *RateLimitService) recoverAccountState(ctx context.Context, accountID int64, options AccountRecoveryOptions) (*SuccessfulTestRecoveryResult, error) {
+	preserveIntelligence := options.PreserveIntelligenceCooldown
 	account, err := s.accountRepo.GetByID(ctx, accountID)
 	if err != nil {
 		return nil, err
@@ -2397,8 +2428,8 @@ func (s *RateLimitService) RecoverAccountState(ctx context.Context, accountID in
 		}
 	}
 
-	if hasRecoverableRuntimeState(account) {
-		if err := s.ClearRateLimit(ctx, accountID); err != nil {
+	if hasRecoverableRuntimeStateForRecovery(account, preserveIntelligence) {
+		if err := s.clearRateLimit(ctx, accountID, preserveIntelligence); err != nil {
 			return nil, err
 		}
 		result.ClearedRateLimit = true
@@ -2416,7 +2447,7 @@ func (s *RateLimitService) RecoverAccountState(ctx context.Context, accountID in
 // RecoverAccountAfterSuccessfulTest 将一次成功测试视为正常请求，
 // 按需恢复 error / rate-limit / overload / temp-unsched / model-rate-limit 等运行时状态。
 func (s *RateLimitService) RecoverAccountAfterSuccessfulTest(ctx context.Context, accountID int64) (*SuccessfulTestRecoveryResult, error) {
-	return s.RecoverAccountState(ctx, accountID, AccountRecoveryOptions{})
+	return s.recoverAccountState(ctx, accountID, AccountRecoveryOptions{PreserveIntelligenceCooldown: true})
 }
 
 func (s *RateLimitService) ClearTempUnschedulable(ctx context.Context, accountID int64) error {
@@ -2448,8 +2479,30 @@ func hasRecoverableRuntimeState(account *Account) bool {
 	if len(account.Extra) == 0 {
 		return false
 	}
-	return hasNonEmptyMapValue(account.Extra, "model_rate_limits") ||
-		hasNonEmptyMapValue(account.Extra, "antigravity_quota_scopes")
+	if hasNonEmptyMapValue(account.Extra, "antigravity_quota_scopes") {
+		return true
+	}
+	if !preserveIntelligence {
+		return hasNonEmptyMapValue(account.Extra, "model_rate_limits")
+	}
+	switch limits := account.Extra[modelRateLimitsKey].(type) {
+	case map[string]any:
+		for scope := range limits {
+			if !IsIntelligenceCooldownScope(scope) {
+				return true
+			}
+		}
+		return false
+	case map[string]string:
+		for scope := range limits {
+			if !IsIntelligenceCooldownScope(scope) {
+				return true
+			}
+		}
+		return false
+	default:
+		return hasNonEmptyMapValue(account.Extra, "model_rate_limits")
+	}
 }
 
 func hasNonEmptyMapValue(extra map[string]any, key string) bool {
@@ -2891,8 +2944,11 @@ func matchTempUnschedulableRules(account *Account, statusCode int, responseBody 
 	if account == nil || !account.IsTempUnschedulableEnabled() || statusCode < 0 {
 		return nil
 	}
-	rules := account.GetTempUnschedulableRules()
-	if len(rules) == 0 {
+	return matchTempUnschedulableRuleSet(account.GetTempUnschedulableRules(), statusCode, responseBody)
+}
+
+func matchTempUnschedulableRuleSet(rules []TempUnschedulableRule, statusCode int, responseBody []byte) []tempUnschedulableRuleMatch {
+	if statusCode < 0 || len(rules) == 0 {
 		return nil
 	}
 	body := responseBody
@@ -2902,11 +2958,11 @@ func matchTempUnschedulableRules(account *Account, statusCode int, responseBody 
 	bodyLower := strings.ToLower(string(body))
 	matches := make([]tempUnschedulableRuleMatch, 0, 1)
 	for idx, rule := range rules {
-		if rule.ErrorCode != statusCode || len(rule.Keywords) == 0 {
+		if rule.ErrorCode != statusCode {
 			continue
 		}
 		matchedKeyword := matchTempUnschedKeyword(bodyLower, rule.Keywords)
-		if matchedKeyword == "" {
+		if len(rule.Keywords) > 0 && matchedKeyword == "" {
 			continue
 		}
 		matches = append(matches, tempUnschedulableRuleMatch{rule: rule, ruleIndex: idx, matchedKeyword: matchedKeyword})
@@ -2918,10 +2974,8 @@ func (s *RateLimitService) tryTempUnschedulable(ctx context.Context, account *Ac
 	if account == nil {
 		return false
 	}
-	if !account.IsTempUnschedulableEnabled() {
-		return false
-	}
-	matches := matchTempUnschedulableRules(account, statusCode, responseBody)
+	s.observeIntelligenceCondition(ctx, account, statusCode, responseBody, tempUnschedulableModel(ctx, requestedModel))
+	matches := matchTempUnschedulableRuleSet(s.tempUnschedulableRules(ctx, account), statusCode, responseBody)
 	if len(matches) == 0 {
 		return false
 	}
@@ -3034,7 +3088,18 @@ func (s *RateLimitService) triggerTempUnschedulable(ctx context.Context, account
 		return true
 	}
 
-	s.notifyAccountSchedulingBlocked(account, until, "temp_unschedulable")
+	blockReason := "temp_unschedulable"
+	if localExcelRule || (account.Platform == PlatformOpenAI && statusCode >= 400 && statusCode < 600 && !excelSharedHTTPFailure(statusCode, responseBody)) {
+		blockReason = openAIAccountRuntimeBlockLocalRuleReason
+	}
+	s.notifyAccountSchedulingBlocked(account, until, blockReason)
+	if blockReason == openAIAccountRuntimeBlockLocalRuleReason {
+		if notification, ok := ctx.Value(openAILocalTempRuleNotificationKey{}).(*openAILocalTempRuleNotification); ok {
+			if notification.accountID != account.ID || until.After(notification.until) {
+				notification.accountID, notification.until = account.ID, until
+			}
+		}
+	}
 	if err := s.accountRepo.SetTempUnschedulable(ctx, account.ID, until, reason); err != nil {
 		slog.Warn("temp_unsched_set_failed", "account_id", account.ID, "error", err)
 		return false

@@ -1,6 +1,16 @@
 package admin
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -29,6 +39,16 @@ func (r *batchUsageAccountRepo) GetByIDs(_ context.Context, ids []int64) ([]*ser
 	return result, nil
 }
 
+func (r *batchUsageAccountRepo) GetByID(_ context.Context, id int64) (*service.Account, error) {
+	for _, account := range r.accounts {
+		if account.ID == id {
+			copy := account
+			return &copy, nil
+		}
+	}
+	return nil, fmt.Errorf("account %d not found", id)
+}
+
 type batchResourceUsageLogRepo struct {
 	service.UsageLogRepository
 	mu       sync.Mutex
@@ -37,6 +57,137 @@ type batchResourceUsageLogRepo struct {
 	queries  []struct {
 		id    int64
 		start time.Time
+	}
+}
+
+func (r *batchResourceUsageLogRepo) GetAccountWindowStats(_ context.Context, id int64, start time.Time) (*usagestats.AccountStats, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.queries = append(r.queries, struct {
+		id    int64
+		start time.Time
+	}{id, start})
+	if id != r.parentID || r.stats[start.Unix()] == nil {
+		return nil, fmt.Errorf("unexpected ledger account %d or window %s", id, start)
+	}
+	return r.stats[start.Unix()], nil
+}
+
+func TestAccountHandlerGetBatchUsage_OpenAIResourceRowsAndWindowStats(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, parentType := range []string{service.AccountTypeOAuth, service.AccountTypeWeb} {
+		for _, windows := range []struct {
+			longMinutes int
+			fiveHour    bool
+		}{
+			{longMinutes: 7 * 24 * 60, fiveHour: true},
+			{longMinutes: 30 * 24 * 60, fiveHour: true},
+			{longMinutes: 7 * 24 * 60, fiveHour: false},
+		} {
+			longMinutes := windows.longMinutes
+			for _, ids := range [][]int64{{8201, 8202}, {8202, 8201}, {8202}} {
+				for _, force := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%s/%dm/5h=%t/%v/force=%t", parentType, longMinutes, windows.fiveHour, ids, force), func(t *testing.T) {
+						now := time.Now().UTC().Truncate(time.Second)
+						shortReset, longReset := now.Add(time.Hour), now.Add(24*time.Hour)
+						shortStart := shortReset.Add(-5 * time.Hour)
+						longStart := longReset.Add(-time.Duration(longMinutes) * time.Minute)
+						parentID := int64(8201)
+						accounts := []service.Account{
+							{ID: parentID, Platform: service.PlatformOpenAI, Type: parentType, Status: service.StatusError, Extra: map[string]any{
+								"codex_usage_updated_at": now.Format(time.RFC3339), "codex_usage_complete_at": now.Format(time.RFC3339),
+								"codex_5h_used_percent": 12.0, "codex_5h_window_minutes": 300, "codex_5h_reset_at": shortReset.Format(time.RFC3339),
+								"codex_7d_used_percent": 34.0, "codex_7d_window_minutes": longMinutes, "codex_7d_reset_at": longReset.Format(time.RFC3339),
+								"openai_oauth_codex_7d_used_percent": 99.0,
+								"chatgpt_init_updated_at":            now.Format(time.RFC3339), "chatgpt_limits_image_gen_remaining": 4.0,
+								"chatgpt_limits_file_upload_remaining": 9.0,
+							}},
+							{ID: 8202, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, Status: service.StatusActive,
+								ParentAccountID: &parentID, UpstreamProtocol: service.UpstreamProtocolExcel, Extra: map[string]any{"codex_7d_used_percent": 98.0}},
+						}
+						logs := &batchResourceUsageLogRepo{parentID: parentID, stats: map[int64]*usagestats.AccountStats{
+							shortStart.Unix(): {Requests: 3, Tokens: 1200, Cost: 1.5, StandardCost: 3, UserCost: 2.25},
+							longStart.Unix():  {Requests: 17, Tokens: 9400, Cost: 7.5, StandardCost: 15, UserCost: 11.25},
+						}}
+						if !windows.fiveHour {
+							for _, key := range []string{"codex_5h_used_percent", "codex_5h_window_minutes", "codex_5h_reset_at"} {
+								delete(accounts[0].Extra, key)
+							}
+							delete(logs.stats, shortStart.Unix())
+						}
+						svc := service.NewAccountUsageService(&batchUsageAccountRepo{accounts: accounts}, logs, nil, nil, nil, nil, service.NewUsageCache())
+						handler := &AccountHandler{accountUsageService: svc}
+						body, err := json.Marshal(map[string]any{"account_ids": ids, "force": force})
+						require.NoError(t, err)
+						recorder := httptest.NewRecorder()
+						ctx, _ := gin.CreateTestContext(recorder)
+						ctx.Request = httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/usage/batch", bytes.NewReader(body))
+						ctx.Request.Header.Set("Content-Type", "application/json")
+						handler.GetBatchUsage(ctx)
+						require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+						var envelope struct {
+							Data struct {
+								Usage  map[string]*service.UsageInfo `json:"usage"`
+								Errors map[string]string             `json:"errors"`
+							} `json:"data"`
+						}
+						require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &envelope))
+						require.Empty(t, envelope.Data.Errors)
+						require.Len(t, envelope.Data.Usage, len(ids))
+						for _, id := range ids {
+							require.Contains(t, envelope.Data.Usage, strconv.FormatInt(id, 10))
+						}
+						child := envelope.Data.Usage["8202"]
+						require.NotNil(t, child)
+						if windows.fiveHour {
+							require.NotNil(t, child.FiveHour)
+							require.Equal(t, 12.0, child.FiveHour.Utilization)
+							require.Equal(t, &service.WindowStats{Requests: 3, Tokens: 1200, Cost: 1.5, StandardCost: 3, UserCost: 2.25}, child.FiveHour.WindowStats)
+						} else {
+							require.Nil(t, child.FiveHour, "a complete 7d-only snapshot must not synthesize an Excel 5h window")
+						}
+						require.NotNil(t, child.SevenDay)
+						require.Equal(t, 34.0, child.SevenDay.Utilization)
+						require.Equal(t, &service.WindowStats{Requests: 17, Tokens: 9400, Cost: 7.5, StandardCost: 15, UserCost: 11.25}, child.SevenDay.WindowStats)
+						require.NotNil(t, child.SevenDay.WindowMinutes)
+						require.Equal(t, longMinutes, *child.SevenDay.WindowMinutes)
+						require.Nil(t, child.OpenAIImageGen, "Excel must not reuse the Web display object")
+						require.Nil(t, child.OpenAIFileUpload)
+						if parent := envelope.Data.Usage["8201"]; parent != nil {
+							if windows.fiveHour {
+								require.NotNil(t, parent.FiveHour)
+								require.Equal(t, child.FiveHour.Utilization, parent.FiveHour.Utilization)
+								require.Equal(t, child.FiveHour.WindowStats, parent.FiveHour.WindowStats)
+							} else {
+								require.Nil(t, parent.FiveHour)
+							}
+							require.NotNil(t, parent.SevenDay)
+							require.Equal(t, child.SevenDay.Utilization, parent.SevenDay.Utilization)
+							require.Equal(t, child.SevenDay.WindowStats, parent.SevenDay.WindowStats)
+							require.Equal(t, child.SevenDay.WindowMinutes, parent.SevenDay.WindowMinutes)
+							if parentType == service.AccountTypeWeb {
+								require.NotNil(t, parent.OpenAIImageGen)
+								require.NotNil(t, parent.OpenAIImageGen.RemainingRequests)
+								require.Equal(t, 4.0, *parent.OpenAIImageGen.RemainingRequests)
+								require.NotNil(t, parent.OpenAIFileUpload)
+								require.NotNil(t, parent.OpenAIFileUpload.RemainingRequests)
+								require.Equal(t, 9.0, *parent.OpenAIFileUpload.RemainingRequests)
+							} else {
+								require.Nil(t, parent.OpenAIImageGen)
+								require.Nil(t, parent.OpenAIFileUpload)
+							}
+						}
+						logs.mu.Lock()
+						defer logs.mu.Unlock()
+						require.NotEmpty(t, logs.queries)
+						for _, query := range logs.queries {
+							require.Equal(t, parentID, query.id)
+							require.True(t, (windows.fiveHour && query.start.Equal(shortStart)) || query.start.Equal(longStart), "window start: %s", query.start)
+						}
+					})
+				}
+			}
+		}
 	}
 }
 

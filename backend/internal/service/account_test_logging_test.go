@@ -79,12 +79,17 @@ func TestAccountTestErrorLogRedaction(t *testing.T) {
 	initAccountTestLogger(c, 1, "", "")
 	message := `API returned 403: {"api_key":"secret-key","access_token":"secret-token","message":"denied"}`
 	err := (&AccountTestService{}).sendErrorAndEnd(c, message)
-	require.EqualError(t, err, message)
-	entry := logs.FilterMessage("account_test.failed").All()[0]
+	require.EqualError(t, err, `API returned 403: {"api_key":"[REDACTED]","access_token":"[REDACTED]","message":"denied"}`)
+	require.NotContains(t, err.Error(), "secret-key")
+	require.NotContains(t, err.Error(), "secret-token")
+	entries := logs.FilterMessage("account_test.failed").All()
+	require.Len(t, entries, 1)
+	entry := entries[0]
 	logged, ok := entry.ContextMap()["error"].(string)
 	require.True(t, ok)
 	require.NotContains(t, logged, "secret-key")
 	require.NotContains(t, logged, "secret-token")
+	require.Contains(t, logged, "API returned 403")
 	require.Contains(t, logged, "denied")
 	logAccountTestError(c, strings.Repeat("x", 10000))
 	last, ok := logs.All()[1].ContextMap()["error"].(string)

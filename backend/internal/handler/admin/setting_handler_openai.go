@@ -1,6 +1,12 @@
 package admin
 
 import (
+	"encoding/json"
+	"log/slog"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
 )
 
 type UpdateOpenAISettingsRequest struct {
@@ -70,6 +76,73 @@ type UpdateOpenAISettingsRequest struct {
 	OpenAIImageBackendModelMapping              *dto.OpenAIImageBackendModelMappingSettings   `json:"openai_image_backend_model_mapping"`
 	OpenAIImageBackendConfig                    *openAIImageBackendConfigPatch                `json:"openai_image_backend_config"`
 	OpenAIImageResponsesModelMapping            *dto.OpenAIImageResponsesModelMappingSettings `json:"openai_image_responses_model_mapping"`
+}
+
+func cloneAdminOpenAIExcelTempUnschedulableRules(rules []service.TempUnschedulableRule) []service.TempUnschedulableRule {
+	cloned := make([]service.TempUnschedulableRule, len(rules))
+	for i, rule := range rules {
+		cloned[i] = rule
+		cloned[i].Keywords = append([]string{}, rule.Keywords...)
+	}
+	return cloned
+}
+
+func equalAdminOpenAIExcelTempUnschedulableRules(before, after []service.TempUnschedulableRule) bool {
+	return slices.EqualFunc(before, after, func(a, b service.TempUnschedulableRule) bool {
+		return a.ErrorCode == b.ErrorCode && a.DurationMinutes == b.DurationMinutes && a.Description == b.Description && a.Scope == b.Scope && slices.Equal(a.Keywords, b.Keywords)
+	})
+}
+
+func applyAdminOpenAIExcelSettingsUpdate(target, previous *service.SystemSettings, intervals, statuses *[]int, codes *[]string, threshold *int, action *string, rules *service.OpenAIExcelTempUnschedulableRulesInput, protocolRepairEnabled *bool) {
+	value := resolveBoolSetting(protocolRepairEnabled, resolveBoolSetting(previous.OpenAIExcelProtocolRepairEnabled, false))
+	target.OpenAIExcelProtocolRepairEnabled = &value
+	target.OpenAIExcelTempUnschedulableRules = cloneAdminOpenAIExcelTempUnschedulableRules(previous.OpenAIExcelTempUnschedulableRules)
+	if rules != nil {
+		target.OpenAIExcelTempUnschedulableRules = cloneAdminOpenAIExcelTempUnschedulableRules(*rules)
+	}
+	target.OpenAIExcelRetryIntervals = append([]int{}, previous.OpenAIExcelRetryIntervals...)
+	if intervals != nil {
+		target.OpenAIExcelRetryIntervals = append([]int{}, (*intervals)...)
+	}
+	target.OpenAIExcelRetryStatusCodes = append([]int{}, previous.OpenAIExcelRetryStatusCodes...)
+	if statuses != nil {
+		target.OpenAIExcelRetryStatusCodes = append([]int{}, (*statuses)...)
+	}
+	target.OpenAIExcelRetrySSEErrorCodes = append([]string{}, previous.OpenAIExcelRetrySSEErrorCodes...)
+	if codes != nil {
+		target.OpenAIExcelRetrySSEErrorCodes = append([]string{}, (*codes)...)
+	}
+	target.OpenAIExcelBlankDeltaThreshold = previous.OpenAIExcelBlankDeltaThreshold
+	if threshold != nil {
+		target.OpenAIExcelBlankDeltaThreshold = *threshold
+	}
+	target.OpenAIExcelBlankDeltaAction = previous.OpenAIExcelBlankDeltaAction
+	if action != nil {
+		target.OpenAIExcelBlankDeltaAction = *action
+	}
+}
+
+func applyAdminOpenAIExcelModelSettingsUpdate(target, previous *service.SystemSettings, free, paid *[]string, threshold *int, fastEnabled *bool, fastModels *[]string) {
+	target.OpenAIExcelFastBillingEnabled = previous.OpenAIExcelFastBillingEnabled
+	if fastEnabled != nil {
+		target.OpenAIExcelFastBillingEnabled = *fastEnabled
+	}
+	target.OpenAIExcelFastBillingModels = append([]string{}, previous.OpenAIExcelFastBillingModels...)
+	if fastModels != nil {
+		target.OpenAIExcelFastBillingModels = append([]string{}, (*fastModels)...)
+	}
+	target.OpenAIExcelFreeModels = nil
+	if free != nil {
+		target.OpenAIExcelFreeModels = append([]string{}, (*free)...)
+	}
+	target.OpenAIExcelPaidModels = nil
+	if paid != nil {
+		target.OpenAIExcelPaidModels = append([]string{}, (*paid)...)
+	}
+	target.OpenAIExcelContextCompactThreshold = previous.OpenAIExcelContextCompactThreshold
+	if threshold != nil {
+		target.OpenAIExcelContextCompactThreshold = *threshold
+	}
 }
 
 func applyOpenAISettingsToSystemSettingsDTO(target *dto.SystemSettings, settings *service.SystemSettings) {

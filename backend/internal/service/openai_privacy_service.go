@@ -157,7 +157,7 @@ func fetchChatGPTAccountInfoWithSelection(ctx context.Context, clientFactory Pri
 	}
 
 	if !resp.IsSuccessState() {
-		slog.Warn("chatgpt_account_check_failed", "status", resp.StatusCode, "cf_challenge", isCloudflareChallengeResponse(resp.Header.Get("cf-mitigated"), resp.String()), "body", truncate(resp.String(), 200))
+		slog.Warn("chatgpt_account_check_failed", "status", resp.StatusCode, "cf_challenge", isCloudflareChallengeResponse(resp.Header.Get("cf-mitigated"), resp.String()))
 		return nil
 	}
 
@@ -165,7 +165,7 @@ func fetchChatGPTAccountInfoWithSelection(ctx context.Context, clientFactory Pri
 
 	accounts, ok := result["accounts"].(map[string]any)
 	if !ok {
-		slog.Debug("chatgpt_account_check_no_accounts", "body", truncate(resp.String(), 300))
+		slog.Debug("chatgpt_account_check_no_accounts")
 		return nil
 	}
 	if preferDefaultAccount {

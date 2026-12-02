@@ -2855,6 +2855,9 @@
             <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
               {{ t('admin.accounts.tempUnschedulable.hint') }}
             </p>
+            <p v-if="form.platform === 'openai' && accountCategory === 'web'" class="mt-1 text-xs text-gray-500 dark:text-gray-400" data-testid="excel-temp-unsched-create-hint">
+              {{ t('admin.accounts.tempUnschedulable.excelCreateHint') }}
+            </p>
           </div>
           <button
             type="button"
@@ -2937,10 +2940,9 @@
                 <div>
                   <label class="input-label">{{ t('admin.accounts.tempUnschedulable.errorCode') }}</label>
                   <input
-                    v-model.number="rule.error_code"
-                    type="number"
-                    min="100"
-                    max="599"
+                    v-model="rule.error_code"
+                    type="text"
+                    :data-testid="`temp-unsched-error-code-${index}`"
                     class="input"
                     :placeholder="t('admin.accounts.tempUnschedulable.errorCodePlaceholder')"
                   />
@@ -4675,6 +4677,7 @@ import {
 import { listPlatforms } from '@/constants/platformCatalog'
 import { createStableObjectKeyResolver } from '@/utils/stableObjectKey'
 import { supportsAccountQuota } from '@/utils/accountQuota'
+import { buildTempUnschedRules } from '@/utils/tempUnschedRules'
 import { getAccountExpiryTimestamp } from '@/components/account/accountExpiry'
 import { getBrowserTimeZone } from '@/utils/format'
 import {
@@ -4882,7 +4885,7 @@ interface ModelMapping {
 }
 
 interface TempUnschedRuleForm {
-  error_code: number | null
+  error_code: string | number | null
   keywords: string
   duration_minutes: number | null
   description: string
@@ -6324,40 +6327,6 @@ const moveTempUnschedRule = (index: number, direction: number) => {
   rules[target] = current
 }
 
-const buildTempUnschedRules = (rules: TempUnschedRuleForm[]) => {
-  const out: Array<{
-    error_code: number
-    keywords: string[]
-    duration_minutes: number
-    description: string
-    scope: TempUnschedulableScope
-  }> = []
-
-  for (const rule of rules) {
-    const errorCode = Number(rule.error_code)
-    const duration = Number(rule.duration_minutes)
-    const keywords = splitTempUnschedKeywords(rule.keywords)
-    if (!Number.isFinite(errorCode) || errorCode < 100 || errorCode > 599) {
-      continue
-    }
-    if (!Number.isFinite(duration) || duration <= 0) {
-      continue
-    }
-    if (keywords.length === 0) {
-      continue
-    }
-    out.push({
-      error_code: Math.trunc(errorCode),
-      keywords,
-      duration_minutes: Math.trunc(duration),
-      description: rule.description.trim(),
-      scope: rule.scope
-    })
-  }
-
-  return out
-}
-
 const applyTempUnschedConfig = (credentials: Record<string, unknown>) => {
   if (!tempUnschedEnabled.value) {
     delete credentials.temp_unschedulable_enabled
@@ -6374,13 +6343,6 @@ const applyTempUnschedConfig = (credentials: Record<string, unknown>) => {
   credentials.temp_unschedulable_enabled = true
   credentials.temp_unschedulable_rules = rules
   return true
-}
-
-const splitTempUnschedKeywords = (value: string) => {
-  return value
-    .split(/[,;]/)
-    .map((item) => item.trim())
-    .filter((item) => item.length > 0)
 }
 
 const needsMixedChannelCheck = (platform: AccountPlatform) => platform === 'antigravity' || platform === 'anthropic'

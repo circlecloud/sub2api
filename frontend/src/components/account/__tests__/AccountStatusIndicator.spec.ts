@@ -1,5 +1,36 @@
-import { describe, expect, it, vi } from 'vitest'
-import { mount } from '@vue/test-utils'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
+import { h, nextTick } from 'vue'
+import Icon from '@/components/icons/Icon.vue'
+import { i18n, loadLocaleMessages } from '@/i18n'
+import { formatDateTime, formatDateTimeToMinute } from '@/utils/format'
+import { OPENAI_WEB_CHATGPT_CLIENT_ID, OPENAI_WEB_EXCEL_CLIENT_ID, OPENAI_WEB_PLATFORM_CLIENT_ID } from '@/composables/useOpenAIOAuth'
+
+vi.hoisted(() => { vi.stubGlobal('__INTLIFY_JIT_COMPILATION__', true) })
+const testOptions = vi.hoisted(() => ({ useRealI18n: false, useRealCountdown: false }))
+const initialLocale = i18n.global.locale.value
+
+beforeEach(() => { vi.stubGlobal('__INTLIFY_JIT_COMPILATION__', true) })
+enableAutoUnmount((unmount) => {
+  afterEach(async () => {
+    // Keep translation globals available until mounted and locale work has settled.
+    unmount()
+    await nextTick()
+    await flushPromises()
+    i18n.global.locale.value = initialLocale
+    await nextTick()
+    await flushPromises()
+    testOptions.useRealI18n = false
+    testOptions.useRealCountdown = false
+    vi.restoreAllMocks()
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  })
+})
+
+function tooltipFor(button: { attributes: (name: string) => string }) {
+  return document.getElementById(button.attributes('aria-controls'))!
+}
 import AccountStatusIndicator from '../AccountStatusIndicator.vue'
 import type { Account } from '@/types'
 
@@ -7,7 +38,7 @@ vi.mock('vue-i18n', async () => {
   const actual = await vi.importActual<typeof import('vue-i18n')>('vue-i18n')
   return {
     ...actual,
-    useI18n: () => ({
+    useI18n: () => testOptions.useRealI18n ? actual.useI18n() : ({
       t: (key: string) => key
     })
   }
@@ -17,7 +48,8 @@ vi.mock('@/utils/format', async () => {
   const actual = await vi.importActual<typeof import('@/utils/format')>('@/utils/format')
   return {
     ...actual,
-    formatCountdown: () => '1h'
+    formatCountdown: (targetDate: Parameters<typeof actual.formatCountdown>[0]) =>
+      testOptions.useRealCountdown ? actual.formatCountdown(targetDate) : '1h'
   }
 })
 
@@ -50,14 +82,273 @@ function makeAccount(overrides: Partial<Account>): Account {
   }
 }
 
+function makeExcelAccount(overrides: Partial<Account> = {}): Account {
+  return makeAccount({
+    platform: 'openai',
+    type: 'oauth',
+    parent_account_id: 2,
+    upstream_protocol: 'excel',
+    quota_dimension: 'global',
+    parent_credential_status: { source_account_id: 2, resolved: true, needs_reauth: false },
+    ...overrides,
+  })
+}
+
+function makeExcelWebAccount(overrides: Partial<Account> = {}): Account {
+  return makeAccount({
+    platform: 'openai',
+    type: 'web',
+    parent_account_id: null,
+    credentials: { client_id: OPENAI_WEB_EXCEL_CLIENT_ID },
+    ...overrides,
+  })
+}
+
 describe('AccountStatusIndicator', () => {
   const future = '2099-01-01T00:00:00Z'
   const modelLimit = { rate_limited_at: '2026-01-01T00:00:00Z', rate_limit_reset_at: future }
+    const wrapper = mount(AccountStatusIndicator, {
+      props: { account: makeAccount({ platform: 'openai', type }) },
+    })
+    expect(wrapper.text()).not.toContain('admin.accounts.status.textModels')
+    expect(wrapper.find('button[aria-haspopup="dialog"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('admin.accounts.status.rateLimited')
+  })
+
+  it('Web 母账号混合 scope 只展示自身模型限流', () => {
+    const type = 'web'
+    const wrapper = mount(AccountStatusIndicator, {
+      props: { account: makeAccount({ platform: 'openai', type, extra: { model_rate_limits: {
+        'web-model': modelLimit,
+      } } }) },
+    })
+    expect(wrapper.text()).not.toContain('admin.accounts.status.textModels')
+    expect(wrapper.text()).toContain('web-model')
+    expect(wrapper.findAll('button[aria-haspopup="dialog"]')).toHaveLength(1)
+  })
+
+  it.each([
+    { locale: 'zh', status: '限流中', resume: '25d 14h 自动恢复', tooltipTemplate: '限流中，当前不参与调度，预计 {time} 自动恢复' },
+    { locale: 'en', status: 'Rate Limited', resume: 'Auto resumes in 25d 14h', tooltipTemplate: 'Rate limited and removed from scheduling. Auto resumes at {time}' },
+  ] as const)('$locale Excel 影子主限流使用自身截止时间展示两行状态和通用提示', async ({ locale, status, resume, tooltipTemplate }) => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-10-22T00:00:00Z'))
+    await loadLocaleMessages(locale)
+    i18n.global.locale.value = locale
+    testOptions.useRealI18n = true
+    testOptions.useRealCountdown = true
+    const resetAt = '2026-11-16T14:00:00Z'
+    const account = makeExcelAccount({
+      rate_limit_reset_at: resetAt,
+      extra: { model_rate_limits: { 'own-model': modelLimit } },
+    })
+    const snapshot = structuredClone(account)
+    const wrapper = mount(AccountStatusIndicator, { props: { account }, global: { plugins: [i18n] } })
+    const badge = wrapper.get('.badge-warning')
+    expect(badge.text()).toBe(status)
+    expect(badge.element.parentElement?.classList.contains('flex-col')).toBe(true)
+    expect(Array.from(badge.element.parentElement!.children).map(node => node.textContent?.trim())).toEqual([status, resume])
+    expect(wrapper.text().match(/429/g)).toHaveLength(1)
+    expect(wrapper.get('.bg-purple-100').text()).toContain('own-model')
+    expect(wrapper.findAll('.bg-amber-100')).toHaveLength(1)
+    const button = wrapper.get('button.bg-amber-100')
+    const icon = button.getComponent(Icon)
+    expect(icon.props()).toMatchObject({ name: 'exclamationTriangle', size: 'xs', strokeWidth: 2 })
+    expect(button.element.firstChild).toBe(icon.element)
+    expect(icon.element.nextSibling?.textContent?.trim()).toBe('429')
+    expect(button.text()).toBe('429')
+    expect(button.classes()).toContain('dark:bg-amber-900/30')
+    expect(button.classes()).toContain('dark:text-amber-400')
+    await button.trigger('click')
+    expect(tooltipFor(button).textContent?.trim()).toBe(tooltipTemplate.replace('{time}', formatDateTime(resetAt)))
+    expect(account.rate_limit_reset_at).toBe(resetAt)
+    expect(account).toEqual(snapshot)
+  })
+
+  it('Excel 影子普通冷却恢复后展示自身临时停调，随后回到正常状态', async () => {
+    const account = makeExcelAccount({
+      rate_limit_reset_at: future,
+      temp_unschedulable_until: future,
+      temp_unschedulable_reason: 'shadow temporary pause',
+      parent_credential_status: { source_account_id: 2, resolved: true, needs_reauth: true },
+    })
+    const snapshot = structuredClone(account)
+    const wrapper = mount(AccountStatusIndicator, { props: { account } })
+    expect(wrapper.get('.badge-warning').text()).toBe('admin.accounts.status.rateLimited')
+    expect(wrapper.get('button.bg-amber-100').text()).toBe('429')
+    expect(tooltipFor(wrapper.get('[data-testid="parent-credential-status"] button')).textContent).toContain('admin.accounts.status.parentCredentialNeedsReauth')
+    await wrapper.setProps({ account: { ...account, rate_limit_reset_at: null } })
+    expect(wrapper.get('button.badge-warning').text()).toBe('admin.accounts.status.tempUnschedulable')
+    expect(wrapper.text()).toContain('admin.accounts.status.tempUnschedulableUntil')
+    expect(wrapper.find('button.bg-amber-100').exists()).toBe(false)
+    await wrapper.get('button.badge-warning').trigger('click')
+    expect(wrapper.emitted('show-temp-unsched')?.[0]?.[0]).toBe(wrapper.props('account'))
+    await wrapper.setProps({ account: { ...account, rate_limit_reset_at: null, temp_unschedulable_until: null } })
+    expect(wrapper.get('.badge-success').text()).toBe('admin.accounts.status.active')
+    expect(account).toEqual(snapshot)
+  })
+
+  it('Web 母账号自身 429 仍显示限流状态', () => {
+    const wrapper = mount(AccountStatusIndicator, {
+      props: { account: makeAccount({ platform: 'openai', type: 'web', rate_limit_reset_at: future }) },
+    })
+    expect(wrapper.text()).toContain('admin.accounts.status.rateLimited')
+    expect(wrapper.text()).toContain('429')
+    expect(wrapper.text()).not.toContain('admin.accounts.status.textModels')
+  })
+
+  it.each([
+    ['web', { client_id: OPENAI_WEB_EXCEL_CLIENT_ID }],
+    ['web', { session: { client_id: OPENAI_WEB_EXCEL_CLIENT_ID } }],
+    ['web', { client_id: ' ', session: { client_id: ` ${OPENAI_WEB_EXCEL_CLIENT_ID} ` } }],
+    ['web', { client_id: 123, session: { client_id: OPENAI_WEB_EXCEL_CLIENT_ID } }],
+  ] as const)('%s Excel Web 母账号兼容顶层和嵌套客户端并紧凑展示自身 429：%j', (type, credentials) => {
+    const wrapper = mount(AccountStatusIndicator, {
+      props: { account: makeExcelWebAccount({
+        type, credentials, rate_limit_reset_at: future,
+      }) },
+    })
+    expect(wrapper.get('.badge-success').text()).toBe('admin.accounts.status.active')
+    expect(wrapper.find('.badge-warning').exists()).toBe(false)
+    const button = wrapper.get('button.bg-amber-100')
+    const icon = button.getComponent(Icon)
+    expect(button.element.firstChild).toBe(icon.element)
+    expect(icon.element.nextSibling?.textContent?.trim()).toBe('admin.accounts.status.textModels 429')
+    expect(icon.element.nextSibling?.nextSibling).toBe(button.get('.opacity-70').element)
+    expect(button.text().replace(/\s+/g, ' ')).toBe('admin.accounts.status.textModels 429 1h')
+    expect(tooltipFor(button).textContent).toContain('admin.accounts.status.modelRateLimitedUntil')
+    expect(wrapper.text()).not.toContain('admin.accounts.status.rateLimitedAutoResume')
+    expect(wrapper.findAll('button[aria-haspopup="dialog"]')).toHaveLength(1)
+  })
+
+  it.each([
+    { credentials: undefined },
+    { credentials: { client_id: OPENAI_WEB_PLATFORM_CLIENT_ID } },
+    { credentials: { client_id: OPENAI_WEB_CHATGPT_CLIENT_ID, session: { client_id: OPENAI_WEB_EXCEL_CLIENT_ID } } },
+    { credentials: { client_id: 'unknown-client', session: { client_id: OPENAI_WEB_EXCEL_CLIENT_ID } } },
+    { credentials: { session: [{ client_id: OPENAI_WEB_EXCEL_CLIENT_ID }] } },
+    { parent_account_id: 2 },
+    { parent_account_id: 0 },
+    { platform: 'anthropic' },
+    { type: 'oauth' },
+  ] as const)('其他客户端、平台及非母账号保留原有账号级主限流：%j', (overrides) => {
+    const wrapper = mount(AccountStatusIndicator, {
+      props: { account: makeExcelWebAccount({ ...overrides, rate_limit_reset_at: future }) },
+    })
+    expect(wrapper.get('.badge-warning').text()).toBe('admin.accounts.status.rateLimited')
+    expect(wrapper.text()).toContain('admin.accounts.status.rateLimitedAutoResume')
+    expect(wrapper.get('button.bg-amber-100').text()).toBe('429')
+  })
+
+  it.each([
+    ['正常', {}, 'active'],
+    ['错误', { status: 'error', error_message: 'Credential failure' }, 'error'],
+    ['停用', { status: 'inactive' }, 'inactive'],
+    ['暂停', { schedulable: false }, 'paused'],
+    ['临时不可调度', { temp_unschedulable_until: future }, 'tempUnschedulable'],
+    ['额度耗尽', { quota_limit: 10, quota_used: 10 }, 'quotaExceeded'],
+    ['日额度耗尽', { quota_daily_limit: 10, quota_daily_used: 10 }, 'quotaExceeded'],
+    ['周额度耗尽', { quota_weekly_limit: 10, quota_weekly_used: 10 }, 'quotaExceeded'],
+    ['529', { overload_until: future }, 'overloaded'],
+  ] as const)('Excel Web 母账号紧凑 429 与真实%s主状态共存', (_name, overrides, status) => {
+    const wrapper = mount(AccountStatusIndicator, {
+      props: { account: makeExcelWebAccount({
+        ...overrides, rate_limit_reset_at: future,
+      }) },
+    })
+    expect(wrapper.get('.badge').text()).toBe(`admin.accounts.status.${status}`)
+    expect(wrapper.get('button.bg-amber-100').text().replace(/\s+/g, ' ')).toBe('admin.accounts.status.textModels 429 1h')
+    expect(wrapper.text()).not.toContain('admin.accounts.status.rateLimitedAutoResume')
+    if (status === 'overloaded') expect(wrapper.text()).toContain('529')
+    if (status === 'error') {
+      expect(tooltipFor(wrapper.get('[data-testid="account-credential-status"] button')).textContent).toContain('Credential failure')
+    }
+  })
+
+  it.each(['zh', 'en'] as const)('%s Excel 母子行分别使用自身截止时间，母账号提示展示文本模型限流', async (locale) => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-10-22T00:00:00Z'))
+    await loadLocaleMessages(locale)
+    i18n.global.locale.value = locale
+    testOptions.useRealI18n = true
+    testOptions.useRealCountdown = true
+    const accountReset = '2026-10-22T01:00:00Z'
+    const textReset = '2026-10-23T02:00:00Z'
+    const motherAccount = makeExcelWebAccount({
+      id: 2, rate_limit_reset_at: accountReset,
+    })
+    const shadowAccount = makeExcelAccount({ rate_limit_reset_at: textReset })
+    const motherSnapshot = structuredClone(motherAccount)
+    const shadowSnapshot = structuredClone(shadowAccount)
+    const wrapper = mount({
+      render: () => h('div', [
+        h(AccountStatusIndicator, { account: motherAccount, 'data-testid': 'mother-status' }),
+        h(AccountStatusIndicator, { account: shadowAccount, 'data-testid': 'shadow-status' }),
+      ]),
+    }, { global: { plugins: [i18n] } })
+    const mother = wrapper.getComponent('[data-testid="mother-status"]')
+    const shadow = wrapper.getComponent('[data-testid="shadow-status"]')
+    expect(mother.get('.badge-success').text()).toBe(locale === 'zh' ? '正常' : 'Active')
+    const motherButton = mother.get('button.bg-amber-100')
+    expect(motherButton.text().replace(/\s+/g, ' ')).toBe(`${locale === 'zh' ? '文本模型' : 'Text models'} 429 1h 0m`)
+    await motherButton.trigger('click')
+    const motherTooltip = tooltipFor(motherButton)
+    expect(motherButton.attributes('aria-expanded')).toBe('true')
+    expect(motherTooltip.style.display).not.toBe('none')
+    expect(motherTooltip.classList.contains('w-max')).toBe(true)
+    expect(motherTooltip.classList.contains('w-56')).toBe(false)
+    expect(motherTooltip.querySelector('.whitespace-nowrap.overflow-x-auto')?.textContent?.trim()).toBe(motherTooltip.textContent?.trim())
+    expect(motherTooltip.textContent?.trim()).toBe(i18n.global.t('admin.accounts.status.modelRateLimitedUntil', {
+      model: i18n.global.t('admin.accounts.status.textModels'), time: formatDateTime(accountReset),
+    }))
+    expect(motherTooltip.textContent).not.toContain(locale === 'zh' ? '不参与调度' : 'removed from scheduling')
+    const shadowButton = shadow.get('button.bg-amber-100')
+    expect(shadowButton.attributes('aria-controls')).not.toBe(motherButton.attributes('aria-controls'))
+    expect(shadow.get('.badge-warning').element.nextElementSibling?.textContent).toBe(locale === 'zh' ? '1d 2h 自动恢复' : 'Auto resumes in 1d 2h')
+    expect(shadowButton.text()).toBe('429')
+    expect(tooltipFor(shadowButton).textContent?.trim()).toBe(i18n.global.t('admin.accounts.status.rateLimitedUntil', {
+      time: formatDateTime(textReset),
+    }))
+    expect(motherAccount).toEqual(motherSnapshot)
+    expect(shadowAccount).toEqual(shadowSnapshot)
+  })
+
+  it.each([undefined, null, '', 'not-a-date', '2000-01-01T00:00:00Z', '2026-10-22T00:00:00Z'])('Excel 母账号无有效自身 429 时保持正常状态：%s', (rate_limit_reset_at) => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-10-22T00:00:00Z'))
+    const wrapper = mount(AccountStatusIndicator, {
+      props: { account: makeExcelWebAccount({ rate_limit_reset_at }) },
+    })
+    expect(wrapper.get('.badge-success').text()).toBe('admin.accounts.status.active')
+    expect(wrapper.find('button[aria-haspopup="dialog"]').exists()).toBe(false)
+  })
+
+  it('Excel 母账号随 props 客户端、账号身份和 429 快照变化重新派生布局', async () => {
+    const account = makeExcelWebAccount({ rate_limit_reset_at: future })
+    const wrapper = mount(AccountStatusIndicator, { props: { account } })
+    expect(wrapper.get('button.bg-amber-100').text().replace(/\s+/g, ' ')).toBe('admin.accounts.status.textModels 429 1h')
+    await wrapper.setProps({ account: { ...account, credentials: { client_id: OPENAI_WEB_PLATFORM_CLIENT_ID } } })
+    expect(wrapper.get('.badge-warning').text()).toBe('admin.accounts.status.rateLimited')
+    expect(wrapper.get('button.bg-amber-100').text()).toBe('429')
+    await wrapper.setProps({ account: { ...account, type: 'web', credentials: { session: { client_id: OPENAI_WEB_EXCEL_CLIENT_ID } } } })
+    expect(wrapper.get('.badge-success').text()).toBe('admin.accounts.status.active')
+    expect(wrapper.get('button.bg-amber-100').text().replace(/\s+/g, ' ')).toBe('admin.accounts.status.textModels 429 1h')
+    await wrapper.setProps({ account: { ...account, parent_account_id: 3 } })
+    expect(wrapper.get('.badge-warning').text()).toBe('admin.accounts.status.rateLimited')
+    await wrapper.setProps({ account: { ...account, status: 'inactive' } })
+    expect(wrapper.get('.badge-gray').text()).toBe('admin.accounts.status.inactive')
+    expect(wrapper.get('button.bg-amber-100').text().replace(/\s+/g, ' ')).toBe('admin.accounts.status.textModels 429 1h')
+    await wrapper.setProps({ account: { ...account, rate_limit_reset_at: null } })
+    expect(wrapper.get('.badge-success').text()).toBe('admin.accounts.status.active')
+    expect(wrapper.find('.bg-amber-100').exists()).toBe(false)
+  })
 
   it.each([
     ['账号错误', { status: 'error', error_message: 'Full error details' }, 'Full error details'],
     ['429', { rate_limit_reset_at: future }, 'admin.accounts.status.rateLimitedUntil'],
     ['529', { overload_until: future }, 'admin.accounts.status.overloadedUntil'],
+    ['Excel 影子普通限流', makeExcelAccount({ rate_limit_reset_at: future }), 'admin.accounts.status.rateLimitedUntil'],
+    ['Excel 母账号紧凑 429', makeExcelWebAccount({ rate_limit_reset_at: future }), 'admin.accounts.status.modelRateLimitedUntil'],
     ['模型限流', { extra: { model_rate_limits: { model: modelLimit } } }, 'admin.accounts.status.modelRateLimitedUntil'],
     ['积分超量', { extra: { allow_overages: true, model_rate_limits: { model: modelLimit } } }, 'admin.accounts.status.modelCreditOveragesUntil'],
     ['积分耗尽', { extra: { model_rate_limits: { AICredits: modelLimit } } }, 'admin.accounts.status.creditsExhaustedUntil'],
@@ -133,11 +424,108 @@ describe('AccountStatusIndicator', () => {
     expect(panel.querySelector('.whitespace-pre-wrap')?.classList.contains('[overflow-wrap:anywhere]')).toBe(true)
   })
 
+  it.each(['excel', 'default'] as const)('展示 %s 母凭证认证异常并保留子路由状态', async (protocol) => {
     const account = makeAccount({
+      platform: 'openai', upstream_protocol: protocol, parent_account_id: 100,
+      parent_credential_status: { source_account_id: 100, resolved: true, needs_reauth: true }
     })
+    const wrapper = mount(AccountStatusIndicator, { props: { account } })
+    expect(wrapper.text()).toContain('admin.accounts.status.active')
+    const indicator = wrapper.get('[data-testid="parent-credential-status"]')
+    expect(indicator.find('.badge').exists()).toBe(false)
+    expect(indicator.get('svg').classes()).toContain('text-red-500')
+    expect(indicator.get('svg').classes()).toContain('cursor-help')
+    const button = indicator.get('button')
+    await button.trigger('click')
+    expect(tooltipFor(button).textContent).toContain('admin.accounts.status.parentCredentialNeedsReauth')
+    expect(button.attributes('aria-expanded')).toBe('true')
+    expect(account.status).toBe('active')
+  })
+
+  it('Excel 继承母错误时只展示诊断问号，恢复后移除错误', async () => {
+    const account = makeAccount({
+      platform: 'openai', upstream_protocol: 'excel', parent_account_id: 100,
+      parent_credential_status: { source_account_id: 100, resolved: true, needs_reauth: true },
+      status: 'error', error_message: 'OAuth 401: refresh_token_reused', error_from_parent: true
+    })
+    const wrapper = mount(AccountStatusIndicator, { props: { account } })
+    expect(wrapper.find('[data-testid="parent-credential-status"]').exists()).toBe(false)
+    expect(wrapper.findAll('button[aria-haspopup="dialog"]')).toHaveLength(1)
+    const button = wrapper.get('[data-testid="account-credential-status"] button')
+    await button.trigger('click')
+    expect(tooltipFor(button).textContent).toContain(account.error_message)
+    await wrapper.setProps({ account: { ...account, status: 'active', error_message: null, error_from_parent: undefined,
+      parent_credential_status: { source_account_id: 100, resolved: true, needs_reauth: false } } })
+    expect(wrapper.findAll('button[aria-haspopup="dialog"]')).toHaveLength(0)
+    expect(wrapper.text()).toContain('admin.accounts.status.active')
+  })
+
+  it('母凭证与本行异常共用问号及交互提示，并保留限流状态', async () => {
+    const wrapper = mount(AccountStatusIndicator, {
+      props: {
+        account: makeAccount({
+          parent_account_id: 100,
+          parent_credential_status: { source_account_id: 100, resolved: true, needs_reauth: true },
+          status: 'error',
+          error_message: 'Account authentication failed',
+          rate_limit_reset_at: '2099-01-01T00:00:00Z'
+        })
+      }
+    })
+    const parentIndicator = wrapper.get('[data-testid="parent-credential-status"]')
+    const accountIndicator = wrapper.get('[data-testid="account-credential-status"]')
+    expect(parentIndicator.get('svg').html()).toBe(accountIndicator.get('svg').html())
+    const button = accountIndicator.get('button')
+    await button.trigger('click')
+    expect(tooltipFor(button).textContent).toContain('Account authentication failed')
+    expect(wrapper.get('.badge-warning').text()).toBe('admin.accounts.status.rateLimited')
+    expect(wrapper.text()).toContain('429')
+  })
+
+  it('已解析但不可用的父凭据独立提示，并随凭据恢复更新', async () => {
+    const state = { source_account_id: 2, resolved: true, needs_reauth: false, usable: false }
+    const account = makeExcelAccount({ parent_credential_status: state })
+    const wrapper = mount(AccountStatusIndicator, { props: { account } })
+    const parentMessage = () => tooltipFor(wrapper.get('[data-testid="parent-credential-status"] button')).textContent
+    expect(parentMessage()).toContain('admin.accounts.status.parentCredentialUnavailable')
+    expect(wrapper.get('.badge-success').text()).toBe('admin.accounts.status.active')
+    await wrapper.setProps({ account: { ...account, parent_credential_status: { ...state, needs_reauth: true } } })
+    expect(parentMessage()).toContain('admin.accounts.status.parentCredentialNeedsReauth')
+    await wrapper.setProps({ account: { ...account, parent_credential_status: { ...state, usable: true } } })
+    expect(wrapper.find('[data-testid="parent-credential-status"]').exists()).toBe(false)
+    expect(wrapper.get('.badge-success').text()).toBe('admin.accounts.status.active')
+    expect(account.parent_credential_status).toEqual(state)
+  })
+
+  it('母凭证过期、刷新与不可用独立于运营到期及子旧凭证', async () => {
+    const account = makeAccount({
+      platform: 'openai', parent_account_id: 100, expires_at: '2099-01-01T00:00:00Z',
+      credentials: { expires_at: '2099-01-01T00:00:00Z' },
+      parent_credential_status: { source_account_id: 100, resolved: true, needs_reauth: false, expires_at: '2000-01-01T00:00:00Z' }
+    })
+    const wrapper = mount(AccountStatusIndicator, { props: { account } })
+    expect(tooltipFor(wrapper.get('[data-testid="parent-credential-status"] button')).textContent).toContain('admin.accounts.status.parentCredentialExpired')
+    await wrapper.setProps({ account: { ...account, parent_credential_status: { ...account.parent_credential_status!, expires_at: '2099-01-01T00:00:00Z' } } })
+    expect(wrapper.find('[data-testid="parent-credential-status"]').exists()).toBe(false)
+    await wrapper.setProps({ account: { ...account, parent_credential_status: { source_account_id: 100, resolved: false, needs_reauth: false } } })
+    expect(tooltipFor(wrapper.get('[data-testid="parent-credential-status"] button')).textContent).toContain('admin.accounts.status.parentCredentialUnavailable')
+    expect(wrapper.text()).toContain('admin.accounts.status.active')
+  })
+
+  it.each([
+    ['普通账号', makeAccount({ temp_unschedulable_until: future, temp_unschedulable_reason: 'Upstream unavailable' })],
+    ['Excel 临时停调影子', makeExcelAccount({ temp_unschedulable_until: future })],
+    ['Excel 429 母账号', makeExcelWebAccount({ temp_unschedulable_until: future, rate_limit_reset_at: future })],
+  ] as const)('%s 临时不可调度入口保留原账号详情操作', async (_name, account) => {
     const wrapper = mount(AccountStatusIndicator, { props: { account } })
     await wrapper.get('button.badge').trigger('click')
     expect(wrapper.emitted('show-temp-unsched')).toEqual([[account]])
+    expect(wrapper.emitted('show-temp-unsched')?.[0]?.[0]).toBe(wrapper.props('account'))
+  })
+
+  it('普通账号沿用本行状态', () => {
+    const wrapper = mount(AccountStatusIndicator, { props: { account: makeAccount({}) } })
+    expect(wrapper.find('[data-testid="parent-credential-status"]').exists()).toBe(false)
   it('Claude 5 系列模型限流时显示 Opus 和 Sonnet 的短别名', () => {
     const wrapper = mount(AccountStatusIndicator, {
       props: {

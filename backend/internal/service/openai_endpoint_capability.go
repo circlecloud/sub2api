@@ -127,6 +127,9 @@ func (a *Account) OpenAIEndpointCapabilitySupport(capability OpenAIEndpointCapab
 		}
 	}
 	if capability == OpenAIEndpointCapabilityImagesGenerations || capability == OpenAIEndpointCapabilityImagesEdits {
+		if a.IsBasispointsExcelShadow() && len(a.GetModelMapping()) > 0 {
+			return OpenAIEndpointSupportSupported
+		}
 		if !a.IsOpenAIApiKey() {
 			return OpenAIEndpointSupportUnsupported
 		}

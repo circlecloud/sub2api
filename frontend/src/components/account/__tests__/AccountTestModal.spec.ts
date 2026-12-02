@@ -178,6 +178,24 @@ describe('AccountTestModal', () => {
     })
   })
 
+  it('Excel shadow uses default mode even after a compact selection', async () => {
+    const wrapper = mount(AccountTestModal, {
+      props: { show: true, account: buildAccount() },
+      global: { stubs: { BaseDialog: BaseDialogStub, Select: SelectStub, TextArea: TextAreaStub, Icon: true } }
+    })
+    await flushPromises()
+    expect(wrapper.text()).toContain('admin.accounts.openai.testMode')
+    ;(wrapper.vm as any).testMode = 'compact'
+    await wrapper.setProps({ account: { ...buildAccount(), id: 2, parent_account_id: 1, upstream_protocol: 'excel' } })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('admin.accounts.openai.testMode')
+    ;(wrapper.vm as any).selectedModelId = 'gpt-5.4'
+    ;(wrapper.vm as any).testMode = 'compact'
+    await (wrapper.vm as any).startTest()
+    expect(JSON.parse((global.fetch as any).mock.calls[0][1].body).mode).toBe('default')
+    wrapper.unmount()
+  })
+
   it('renders Chat Completions path status from test SSE', async () => {
     const encoder = new TextEncoder()
     const chunks = [

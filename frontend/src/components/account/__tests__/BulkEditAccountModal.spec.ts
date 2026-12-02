@@ -3,6 +3,9 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import BulkEditAccountModal from '../BulkEditAccountModal.vue'
 import ModelWhitelistSelector from '../ModelWhitelistSelector.vue'
+import ExcelFastBillingFields from '../ExcelFastBillingFields.vue'
+import TempUnschedRulesFields from '../TempUnschedRulesFields.vue'
+import { getAccountEditCapabilities } from '@/utils/accountEditCapabilities'
 import { adminAPI } from '@/api/admin'
 
 const { showError, showSuccess, translate } = vi.hoisted(() => ({
@@ -1904,6 +1907,7 @@ describe('BulkEditAccountModal', () => {
         mode: 'filtered',
         filters: { platform: 'openai', type: 'oauth', status: 'active' },
         previewCount: 20,
+        capabilities: getAccountEditCapabilities([{ id: 1, platform: 'openai', type: 'oauth' }]),
         selectedPlatforms: ['openai'],
         selectedTypes: ['oauth']
       }
@@ -1920,6 +1924,26 @@ describe('BulkEditAccountModal', () => {
       filters: { platform: 'openai', type: 'oauth', status: 'active' },
       extra: { openai_long_context_billing_enabled: true }
     })
+  })
+
+  it.each(['selected', 'filtered'].flatMap(mode => ['global', 'spark', undefined].map(quota_dimension => ({ mode, quota_dimension }))))('updates parent long-context billing and reports inherited shadows for $mode targets with $quota_dimension quota', async ({ mode, quota_dimension }) => {
+    const accounts = [{ id: 1, platform: 'openai', type: 'oauth' },
+      { id: 2, platform: 'openai', type: 'oauth', parent_account_id: 1, upstream_protocol: 'default', quota_dimension }]
+    const filters = { platform: 'openai', type: 'oauth' }
+    const wrapper = mountModal({ selectedAccounts: accounts, selectedPlatforms: ['openai'], selectedTypes: ['oauth'],
+      ...(mode === 'filtered' ? { target: { mode, filters, previewCount: 2, selectedPlatforms: ['openai'], selectedTypes: ['oauth'], capabilities: getAccountEditCapabilities(accounts) } } : {}) })
+    expect(wrapper.get<HTMLInputElement>('#bulk-edit-openai-long-context-billing-enabled').element.checked).toBe(false)
+    expect(wrapper.get('#bulk-edit-proxy-enabled').element.matches(':disabled')).toBe(true)
+    await wrapper.get('#bulk-edit-openai-long-context-billing-enabled').setValue(true)
+    await wrapper.get('[data-testid="bulk-edit-openai-long-context-billing-toggle"]').trigger('click')
+    vi.mocked(adminAPI.accounts.bulkUpdate).mockResolvedValueOnce({ success: 1, failed: 0, long_context_inherited_count: 1, results: [] } as any)
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    const updates = { extra: { openai_long_context_billing_enabled: true } }
+    if (mode === 'filtered') expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith({ filters, ...updates })
+    else expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], updates)
+    expect(translate).toHaveBeenCalledWith('admin.accounts.bulkEdit.successWithInherited', { count: 1, inherited: 1 })
+    wrapper.unmount()
   })
 
   it('成功响应包含影子继承数量时展示专用提示', async () => {
@@ -2097,27 +2121,15 @@ describe('BulkEditAccountModal', () => {
       }
     })
 
-    await wrapper.get('#bulk-edit-openai-compact-mode-enabled').setValue(true)
-    await wrapper.get('[data-testid="bulk-edit-openai-compact-mode-select"]').setValue('force_on')
-    await wrapper.get('#bulk-edit-openai-compact-model-mapping-enabled').setValue(true)
-    await wrapper.get('[data-testid="bulk-edit-openai-compact-model-mapping-add"]').trigger('click')
-    const inputs = wrapper.findAll('[data-testid="bulk-edit-openai-compact-model-mapping-input"]')
-    await inputs[0].setValue('gpt-5.4')
-    await inputs[1].setValue('gpt-5.4-openai-compact')
+    expect(wrapper.find('#bulk-edit-openai-compact-section').exists()).toBe(false)
+    await wrapper.get('#bulk-edit-groups-enabled').setValue(true)
     await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
     await flushPromises()
 
     expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledTimes(1)
     expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith({
-      filters: { platform: 'openai' },
-      extra: {
-        openai_compact_mode: 'force_on'
-      },
-      credentials: {
-        compact_model_mapping: {
-          'gpt-5.4': 'gpt-5.4-openai-compact'
-        }
-      }
+      filters: { platform: 'openai', type: 'oauth' },
+      group_ids: []
     })
   })
 
@@ -2217,24 +2229,73 @@ describe('BulkEditAccountModal', () => {
   })
 
   it('can independently disable model filtering for filtered results', async () => {
+    const accounts = [
+      { id: 1, platform: 'openai', type: 'oauth' },
+      { id: 2, platform: 'openai', type: 'apikey' }
+    ]
     const wrapper = mountModal({
       accountIds: [],
       target: {
         mode: 'filtered',
         filters: { platform: 'openai', status: 'active' },
         previewCount: 12,
+        capabilities: getAccountEditCapabilities(accounts),
         selectedPlatforms: ['openai'],
         selectedTypes: ['oauth', 'apikey']
       }
     })
-    await wrapper.get('#bulk-edit-openai-passthrough-model-filter-enabled').setValue(true)
-    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
-    await flushPromises()
+    try {
+      await flushPromises()
+      const modification = wrapper.get('#bulk-edit-openai-passthrough-model-filter-enabled')
+      expect(modification.element.matches(':disabled')).toBe(false)
+      expect(wrapper.find('#bulk-edit-openai-compact-section').exists()).toBe(false)
+      await modification.setValue(true)
+      await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+      await flushPromises()
 
-    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith({
-      filters: { platform: 'openai', status: 'active' },
-      extra: { openai_passthrough_model_filter: false }
-    })
+      expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledTimes(1)
+      expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith({
+        filters: { platform: 'openai', status: 'active' },
+        extra: { openai_passthrough_model_filter: false }
+      })
+      expect(showError).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
+  })
+
+  it.each(['unknown', 'excel', 'spark'] as const)('omits a stale independent model-filter draft after filtered capabilities change to %s', async kind => {
+    const accounts = [1, 2].map(id => ({ id, platform: 'openai', type: 'oauth' }))
+    const target = {
+      mode: 'filtered', filters: { platform: 'openai' }, previewCount: 12,
+      selectedPlatforms: ['openai'], selectedTypes: ['oauth'],
+      capabilities: getAccountEditCapabilities(accounts)
+    }
+    const wrapper = mountModal({ accountIds: [], target })
+    try {
+      await flushPromises()
+      const modification = wrapper.get('#bulk-edit-openai-passthrough-model-filter-enabled')
+      expect(modification.element.matches(':disabled')).toBe(false)
+      await modification.setValue(true)
+      await wrapper.get('[data-testid="bulk-openai-passthrough-model-filter"]').setValue(true)
+      const capabilities = kind === 'unknown' ? undefined : getAccountEditCapabilities(accounts.map(account => ({
+        ...account, parent_account_id: 10, upstream_protocol: kind === 'excel' ? 'excel' : 'default',
+        quota_dimension: kind === 'excel' ? 'global' : 'spark'
+      })))
+      await wrapper.setProps({ target: { ...target, capabilities } } as any)
+      const staleModification = wrapper.find('#bulk-edit-openai-passthrough-model-filter-enabled')
+      if (kind === 'excel') expect(staleModification.exists()).toBe(false)
+      else expect(staleModification.element.matches(':disabled')).toBe(true)
+      expect(wrapper.find('#bulk-edit-openai-compact-section').exists()).toBe(kind === 'spark')
+      if (kind === 'spark') {
+        expect(wrapper.get('#bulk-edit-openai-compact-mode-enabled').element.matches(':disabled')).toBe(true)
+        expect(wrapper.get('#bulk-edit-openai-compact-model-mapping-enabled').element.matches(':disabled')).toBe(false)
+      }
+      await wrapper.get('#bulk-edit-priority-enabled').setValue(true)
+      await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+      expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledTimes(1)
+      expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith({ filters: target.filters, priority: 1 })
+      expect(showError).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
   })
 
   it('omits model filtering after its modification checkbox is cleared', async () => {

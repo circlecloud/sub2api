@@ -338,10 +338,19 @@ func (s *OpenAIGatewayService) ForwardOpenAIImageByRoute(
 	forwardResult.Usage = result.Usage
 	applyFireFlyAttemptTimingToImageResult(result, fireFlyTiming)
 	applyFireFlyAttemptTimingToForwardResult(forwardResult, fireFlyTiming)
+	if result.UpstreamProtocol == OpenAIImageProtocolExcel && (writeErr != nil || ctx.Err() != nil) {
+		forwardResult.ClientDisconnected = true
+		if writeErr == nil {
+			writeErr = ctx.Err()
+		}
+	}
 	if writeErr != nil {
 		return forwardResult, writeErr
 	}
 
+	if result.UpstreamProtocol == OpenAIImageProtocolExcel && effectiveTask.Stream {
+		forwardResult.StreamCompleted = true
+	}
 	return forwardResult, nil
 }
 
@@ -379,7 +388,12 @@ func (s *OpenAIGatewayService) forwardOpenAIImageByRouteUpstream(
 	upstream OpenAIImageProtocol,
 	channelMappedModel string,
 ) (*OpenAIImageResult, error) {
+	if account != nil && account.IsBasispointsExcelShadow() && upstream != OpenAIImageProtocolExcel {
+		return nil, fmt.Errorf("Excel image tasks require the Excel Images protocol")
+	}
 	switch upstream {
+	case OpenAIImageProtocolExcel:
+		return s.forwardExcelImages(ctx, c, account, task, channelMappedModel)
 	case OpenAIImageProtocolBackend:
 		return s.ForwardOpenAIImageToBackend(ctx, account, task, channelMappedModel)
 	case OpenAIImageProtocolResponses:
@@ -817,6 +831,7 @@ func openAIImageResultToForwardResult(task *OpenAIImageTask, result *OpenAIImage
 		imageUsagePresence:            result.usagePresence,
 		Model:                         model,
 		UpstreamModel:                 strings.TrimSpace(result.UpstreamModel),
+		BillingModel:                  result.BillingModel,
 		UpstreamResponseModel:         result.UpstreamResponseModel,
 		UpstreamResponseModelConflict: result.UpstreamResponseModelConflict,
 		UpstreamHeaders:               cloneHTTPHeader(result.ResponseHeaders),

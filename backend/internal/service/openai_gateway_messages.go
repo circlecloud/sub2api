@@ -666,6 +666,12 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 	}
 	finalResponse, usage, acc, prior, err := s.readOpenAICompatBufferedTerminal(resp, c, account, "openai messages buffered", requestID, terminalPayload)
 	if err != nil {
+		if IsModelRouterBlocked(err) {
+			return nil, err
+		}
+		if account.IsBasispointsExcelShadow() {
+			return nil, writeExcelCompatTerminalError(c, "messages", "invalid upstream stream", excelBlankErrorCode(err))
+		}
 		var readErr *openAICompatBufferedReadError
 		if errors.As(err, &readErr) && readErr != nil {
 			return nil, readErr.cause
@@ -685,6 +691,9 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 	observer.Observe(finalResponse.Model, true)
 	observer.ObserveServiceTier(finalResponse.ServiceTier, true)
 
+	if account.IsBasispointsExcelShadow() && !excelCompatTerminalAccepted(finalResponse) {
+		return nil, writeExcelCompatTerminalError(c, "messages", "response."+strings.TrimSpace(finalResponse.Status), excelResponseErrorCode(finalResponse))
+	}
 	if strings.TrimSpace(finalResponse.Status) == "failed" {
 		if _, explicit := openAIExplicitStreamFailureStatus(payload); !explicit {
 			payload, _ = json.Marshal(gin.H{"type": "response.failed", "response": finalResponse})
@@ -1696,6 +1705,20 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		s.recordOpenAIMessagesStreamUpstreamError(c, account, requestID, "stream_missing_terminal", message)
 		return result, fmt.Errorf("stream usage incomplete: missing terminal event")
 	}
+	excelComment := func(line string) bool {
+		if account == nil || !account.IsBasispointsExcelShadow() || !strings.HasPrefix(line, ":") {
+			return false
+		}
+		if !clientDisconnected {
+			writeStreamHeaders()
+			if _, err := fmt.Fprint(c.Writer, "event: ping\ndata: {\"type\":\"ping\"}\n\n"); err != nil {
+				clientDisconnected = true
+			} else {
+				c.Writer.Flush()
+			}
+		}
+		return true
+	}
 	processFrame := func(frame openAICompatSSEFrame) bool {
 		payload := openAICompatPayloadWithEventType(frame.Data, frame.EventType)
 		if !account.IsBasispointsExcelShadow() && shouldDeferOpenAICompatBareError(payload, openAIStreamClientOutputStarted(c, clientOutputStarted)) {
@@ -1724,6 +1747,9 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			line := scanner.Text()
 			if isOpenAICompatDoneSentinelLine(line) {
 				return missingTerminalErr()
+			}
+			if excelComment(line) {
+				continue
 			}
 			frame, ok := parser.AddLine(line)
 			if !ok {
@@ -1831,6 +1857,9 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			line := ev.line
 			if isOpenAICompatDoneSentinelLine(line) {
 				return missingTerminalErr()
+			}
+			if excelComment(line) {
+				continue
 			}
 			frame, ok := parser.AddLine(line)
 			if !ok {

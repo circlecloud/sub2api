@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"strconv"
 	"testing"
 	"time"
 
@@ -150,4 +151,114 @@ func TestGetAccountUsageStats_OmitsUpstreamErrorsWhenMonitoringDisabled(t *testi
 	require.Len(t, stats.History, 1)
 	require.Nil(t, stats.History[0].UpstreamErrors)
 	require.Nil(t, stats.Summary.TotalUpstreamErrors)
+}
+
+type excelUpstreamErrorLogRepo struct {
+	*excelTodayLogRepo
+	counts   map[int64]int64
+	errorIDs []int64
+}
+
+func (r *excelUpstreamErrorLogRepo) GetAccountUpstreamErrorCountsBatch(_ context.Context, ids []int64, _ time.Time) (map[int64]int64, error) {
+	r.errorIDs = append([]int64(nil), ids...)
+	return r.counts, nil
+}
+
+func (r *excelUpstreamErrorLogRepo) GetAccountDailyUpstreamErrorCounts(context.Context, int64, time.Time, time.Time) (map[string]int64, error) {
+	return nil, nil
+}
+
+type excelUpstreamErrorBatchLogRepo struct {
+	*excelUpstreamErrorLogRepo
+	batchIDs []int64
+	batchErr error
+}
+
+func (r *excelUpstreamErrorBatchLogRepo) GetAccountWindowStatsBatch(_ context.Context, ids []int64, _ time.Time) (map[int64]*usagestats.AccountStats, error) {
+	r.batchIDs = append([]int64(nil), ids...)
+	return r.stats, r.batchErr
+}
+
+func TestAccountUsageServiceExcelToday_UpstreamErrorsSingleExecutionAccount(t *testing.T) {
+	for _, rowID := range []int64{841, 842, 847} {
+		t.Run(strconv.FormatInt(rowID, 10), func(t *testing.T) {
+			parentID := int64(841)
+			rows := excelTodayRows()
+			rows[847] = &Account{ID: 847, ParentAccountID: &parentID, UpstreamProtocol: UpstreamProtocolExcel}
+			logs := &excelUpstreamErrorLogRepo{
+				excelTodayLogRepo: &excelTodayLogRepo{stats: map[int64]*usagestats.AccountStats{
+					841: {Requests: 7, Tokens: 100, Cost: 2, StandardCost: 3, UserCost: 4},
+					842: {Requests: 99},
+					847: {Requests: 88},
+				}},
+				counts: map[int64]int64{841: 9, 842: 2, 847: 5},
+			}
+			svc := &AccountUsageService{
+				accountRepo:   &excelTodayAccountRepo{accounts: rows},
+				usageLogRepo:  logs,
+				opsMonitoring: opsMonitoringStatusStub(true),
+			}
+
+			got, err := svc.GetTodayStats(context.Background(), rowID)
+			require.NoError(t, err)
+			want := windowStatsFromAccountStats(logs.stats[841])
+			count := logs.counts[rowID]
+			want.UpstreamErrors = &count
+			require.Equal(t, want, got)
+			require.Equal(t, []int64{841}, logs.singleIDs, "usage remains on the shared resource ledger")
+			require.Equal(t, []int64{rowID}, logs.errorIDs, "errors belong to the account that executed the request")
+		})
+	}
+}
+
+func TestAccountUsageServiceExcelToday_UpstreamErrorsBatchExecutionAccounts(t *testing.T) {
+	for _, mode := range []string{"batch", "batch_failure", "single_fallback"} {
+		t.Run(mode, func(t *testing.T) {
+			parentID := int64(841)
+			rows := excelTodayRows()
+			rows[847] = &Account{ID: 847, ParentAccountID: &parentID, UpstreamProtocol: UpstreamProtocolExcel}
+			logs := &excelUpstreamErrorLogRepo{
+				excelTodayLogRepo: &excelTodayLogRepo{stats: map[int64]*usagestats.AccountStats{
+					841: {Requests: 7, Tokens: 100, Cost: 2, StandardCost: 3, UserCost: 4},
+					842: {Requests: 99},
+					847: {Requests: 88},
+					844: {Requests: 3},
+				}},
+				counts: map[int64]int64{841: 9, 842: 2, 847: 5},
+			}
+			batch := &excelUpstreamErrorBatchLogRepo{excelUpstreamErrorLogRepo: logs}
+			svc := &AccountUsageService{
+				accountRepo:   &excelTodayAccountRepo{accounts: rows},
+				usageLogRepo:  batch,
+				opsMonitoring: opsMonitoringStatusStub(true),
+			}
+			if mode == "batch_failure" {
+				batch.batchErr = errors.New("batch unavailable")
+			}
+			if mode == "single_fallback" {
+				svc.usageLogRepo = logs
+			}
+
+			got, err := svc.GetTodayStatsBatch(context.Background(), []int64{842, 841, 847, 844, 842, 0, -1})
+			require.NoError(t, err)
+			require.Len(t, got, 4)
+			for _, rowID := range []int64{842, 841, 847, 844} {
+				ledgerID := int64(841)
+				if rowID == 844 {
+					ledgerID = rowID
+				}
+				want := windowStatsFromAccountStats(logs.stats[ledgerID])
+				count := logs.counts[rowID]
+				want.UpstreamErrors = &count
+				require.Equal(t, want, got[rowID])
+			}
+			require.Equal(t, []int64{842, 841, 847, 844}, logs.errorIDs)
+			if mode != "single_fallback" {
+				require.Equal(t, []int64{841, 844}, batch.batchIDs)
+			}
+			if mode != "batch" {
+				require.ElementsMatch(t, []int64{841, 844}, logs.singleIDs)
+			}
+		})
+	}
 }

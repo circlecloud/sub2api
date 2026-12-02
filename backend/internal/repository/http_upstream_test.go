@@ -25,6 +25,77 @@ import (
 	"github.com/stretchr/testify/suite"
 )
 
+type pinnedDownloadTestResolver func(context.Context, string) ([]net.IPAddr, error)
+
+func (f pinnedDownloadTestResolver) LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error) {
+	return f(ctx, host)
+}
+
+func TestPinnedPublicDownloadTransport(t *testing.T) {
+	for _, destination := range []string{"/ok", "/private", "/redirect", "/scheme", "/timeout"} {
+		t.Run(destination, func(t *testing.T) {
+			calls, lookups := 0, 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				require.Empty(t, r.Header.Get("Authorization"))
+				require.Empty(t, r.Header.Get("Cookie"))
+				require.Empty(t, r.Header.Get("Referer"))
+				switch r.URL.Path {
+				case "/redirect":
+					http.Redirect(w, r, "http://private.example.test/image", 302)
+				case "/scheme":
+					http.Redirect(w, r, "ftp://public.example.test/image", 302)
+				case "/timeout":
+					<-r.Context().Done()
+				default:
+					_, _ = w.Write([]byte("image"))
+				}
+			}))
+			defer server.Close()
+			base := &http.Transport{DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+				require.Equal(t, "93.184.216.34:80", address, "socket must use validated IP, never resolve the hostname again")
+				return (&net.Dialer{}).DialContext(ctx, network, strings.TrimPrefix(server.URL, "http://"))
+			}}
+			resolver := pinnedDownloadTestResolver(func(ctx context.Context, host string) ([]net.IPAddr, error) {
+				lookups++
+				if host == "private.example.test" {
+					return []net.IPAddr{{IP: net.ParseIP("127.0.0.1")}}, nil
+				}
+				return []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil
+			})
+			ctx, cancel := context.WithTimeout(service.WithHTTPUpstreamPinnedPublicDownload(context.Background()), 100*time.Millisecond)
+			defer cancel()
+			host := "public.example.test"
+			if destination == "/private" {
+				host = "private.example.test"
+			}
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+host+destination, nil)
+			require.NoError(t, err)
+			req.Header.Set("Authorization", "Bearer secret")
+			req.Header.Set("Cookie", "session=secret")
+			client := httpClientForUpstreamRequest(&http.Client{Transport: base}, req)
+			client.Transport.(*pinnedPublicDownloadTransport).resolver = resolver
+			resp, err := client.Do(req)
+			if destination == "/ok" {
+				require.NoError(t, err)
+				defer resp.Body.Close()
+				require.Equal(t, 1, calls)
+				require.Equal(t, 1, lookups)
+			} else {
+				require.Error(t, err)
+				if destination == "/private" {
+					require.Zero(t, calls)
+				} else {
+					require.Equal(t, 1, calls)
+				}
+				if destination == "/timeout" {
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+				}
+			}
+		})
+	}
+}
+
 func TestHTTPUpstreamDoCanDisableRedirectsPerRequest(t *testing.T) {
 	var redirectedCalls atomic.Int64
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

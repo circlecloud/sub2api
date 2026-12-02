@@ -1,6 +1,12 @@
 package repository
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"strconv"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/redis/go-redis/v9"
@@ -118,6 +124,7 @@ type compactOpenAIAccount struct {
 	Credentials             map[string]any              `json:"credentials,omitempty"`
 	Extra                   map[string]any              `json:"extra,omitempty"`
 }
+
 // Inherit only subscription metadata already available in this snapshot batch.
 // Never fetch parent credentials or substitute the shadow's token expiry.
 func inheritSchedulerSubscriptionMetadata(accounts []service.Account) []service.Account {

@@ -350,6 +350,197 @@
     </section>
 
     <section
+      v-show="activeOpenAISection === 'excel'"
+      id="openai-section-panel-excel"
+      data-testid="openai-section-excel"
+      role="tabpanel"
+      aria-labelledby="openai-section-tab-excel"
+      class="space-y-6"
+    >
+      <div class="card" data-testid="openai-excel-models-card">
+        <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
+          <h2 class="text-lg font-semibold text-gray-900 dark:text-white">
+            {{ t('admin.settings.openaiExcel.modelsTitle') }}
+          </h2>
+        </div>
+        <div class="space-y-6 p-6">
+          <div class="grid min-w-0 grid-cols-1 gap-6 lg:grid-cols-2" data-testid="openai-excel-model-list-grid">
+            <div v-for="tier in excelModelTiers" :key="tier" class="min-w-0 max-w-full space-y-3 rounded-lg border border-gray-200 p-4 dark:border-dark-700" :data-testid="`openai-excel-${tier}-model-card`">
+              <div class="min-w-0">
+                <label :for="`openai-excel-${tier}-models`" class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">
+                  {{ t(`admin.settings.openaiExcel.${tier}Models`) }}
+                </label>
+                <textarea :id="`openai-excel-${tier}-models`" :value="tier === 'free' ? excelFreeModelsText : excelPaidModelsText" rows="8" class="input min-w-0 max-w-full font-mono text-sm" :data-testid="`openai-excel-${tier}-models`" :placeholder="t('admin.settings.openaiModelList.modelListPlaceholder')" @input="setExcelModelText(tier, ($event.target as HTMLTextAreaElement).value)"></textarea>
+                <p class="mt-1.5 text-xs text-gray-500 dark:text-gray-400">{{ t('admin.settings.openaiExcel.modelsHint') }}</p>
+              </div>
+              <div class="flex min-w-0 max-w-full flex-col gap-3 sm:flex-row">
+                <Select
+                  v-model="excelModelSync[tier].selected"
+                  :remote="true"
+                  :options="openAIModelListAccountOptions(excelModelSync[tier].accounts, t(`admin.settings.openaiModelList.${tier === 'free' ? 'selectFreeAccount' : 'selectPaidAccount'}`))"
+                  :searchable="true"
+                  :search-placeholder="t('admin.settings.openaiModelList.searchPlaceholder')"
+                  :empty-text="t('admin.settings.openaiExcel.noAccounts')"
+                  :placeholder="t(`admin.settings.openaiModelList.${tier === 'free' ? 'selectFreeAccount' : 'selectPaidAccount'}`)"
+                  :dropdown-match-trigger="true"
+                  class="w-full min-w-0 max-w-full flex-1 text-sm"
+                  :data-testid="`openai-excel-${tier}-account-select`"
+                  @search="loadExcelModelListAccounts(tier, $event)"
+                />
+                <button type="button" class="btn btn-secondary min-w-0 w-full max-w-full whitespace-normal break-words sm:w-auto sm:flex-none sm:whitespace-nowrap" :data-testid="`openai-excel-${tier}-sync-button`" :disabled="excelModelSync[tier].syncing || excelModelSync[tier].loading || !excelModelSync[tier].selected || excelModelSync[tier].accounts.length === 0" @click="syncExcelModelList(tier)">
+                  {{ excelModelSync[tier].syncing ? t('common.loading') : t('admin.settings.openaiModelList.fetchModelList') }}
+                </button>
+              </div>
+              <p v-if="excelModelSync[tier].error" role="alert" class="text-xs text-red-600 dark:text-red-400">{{ excelModelSync[tier].error }}</p>
+              <p v-else-if="!excelModelSync[tier].loading && excelModelSync[tier].accounts.length === 0" class="text-xs text-gray-500 dark:text-gray-400">{{ t('admin.settings.openaiExcel.noAccounts') }}</p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card" data-testid="openai-excel-fast-billing-card">
+        <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
+          <h2 class="text-lg font-semibold text-gray-900 dark:text-white">{{ t('admin.settings.openaiExcel.fastBillingTitle') }}</h2>
+        </div>
+        <div class="p-6">
+          <ExcelFastBillingFields v-model="excelFastBillingConfig" :allow-inherit="false" :suggested-models="[...new Set([...(form.openai_excel_free_models ?? []), ...(form.openai_excel_paid_models ?? [])])]" />
+        </div>
+      </div>
+
+      <div class="card" data-testid="openai-excel-context-card">
+        <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
+          <h2 class="text-lg font-semibold text-gray-900 dark:text-white">{{ t('admin.settings.openaiExcel.contextCompactTitle') }}</h2>
+        </div>
+        <div class="p-6">
+          <div>
+            <label for="openai-excel-context-compact-threshold" class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">
+              {{ t('admin.settings.openaiExcel.contextCompactThreshold') }}
+            </label>
+            <input id="openai-excel-context-compact-threshold" v-model.number="form.openai_excel_context_compact_threshold" data-testid="openai-excel-context-compact-threshold" type="number" min="1" step="1" class="input" />
+            <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">{{ t('admin.settings.openaiExcel.contextCompactThresholdHint') }}</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="card" data-testid="openai-excel-temp-unsched-card">
+        <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
+          <h2 class="text-lg font-semibold text-gray-900 dark:text-white">{{ t('admin.settings.openaiExcel.tempUnschedTitle') }}</h2>
+          <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">{{ t('admin.settings.openaiExcel.tempUnschedHint') }}</p>
+        </div>
+        <div class="space-y-4 p-6">
+          <p v-if="!excelTempRulesLoaded" role="alert" class="text-sm text-amber-700 dark:text-amber-400" data-testid="openai-excel-temp-unsched-unavailable">{{ t('admin.settings.openaiExcel.tempUnschedUnavailable') }}</p>
+          <fieldset :disabled="!excelTempRulesLoaded" class="min-w-0 disabled:opacity-50" data-testid="openai-excel-temp-unsched-fields">
+            <TempUnschedRulesFields v-model="excelTempRulesModel" :enabled="true" hide-enabled-toggle />
+          </fieldset>
+        </div>
+      </div>
+
+      <div class="card" data-testid="openai-excel-retry-card">
+        <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
+          <h2 class="text-lg font-semibold text-gray-900 dark:text-white">{{ t('admin.settings.openaiExcel.autoRetry') }}</h2>
+        </div>
+        <div class="space-y-6 p-6">
+          <div class="grid min-w-0 grid-cols-1 gap-6 lg:grid-cols-2" data-testid="openai-excel-retry-basics">
+            <div class="min-w-0">
+              <label class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('admin.settings.openaiExcel.retryIntervals') }}</label>
+              <ExcelRetryTagsInput
+                ref="excelRetryIntervalsRef"
+                v-model="form.openai_excel_retry_intervals"
+                kind="intervals"
+                data-testid="openai-excel-retry-intervals"
+                :error-message="t('admin.settings.openaiExcel.invalidRetryIntervals')"
+                :placeholder="t('admin.settings.openaiExcel.retryIntervalsPlaceholder')"
+                :input-aria-label="t('admin.settings.openaiExcel.retryIntervals')"
+                :remove-aria-label="t('common.delete')"
+              />
+              <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">{{ t('admin.settings.openaiExcel.retryIntervalsHint') }}</p>
+            </div>
+            <div>
+              <label for="openai-excel-retry-count" class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('admin.settings.openaiExcel.retryCount') }}</label>
+              <input id="openai-excel-retry-count" data-testid="openai-excel-retry-count" class="input" type="number" readonly :value="form.openai_excel_retry_intervals?.length ?? 0" />
+              <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">{{ t('admin.settings.openaiExcel.retryCountHint') }}</p>
+            </div>
+          </div>
+          <div class="grid min-w-0 grid-cols-1 gap-6 lg:grid-cols-2" data-testid="openai-excel-retry-triggers">
+            <div class="min-w-0 rounded-lg border border-gray-200 p-4 dark:border-dark-600" data-testid="openai-excel-retry-http-region">
+              <label class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('admin.settings.openaiExcel.retryStatusCodes') }}</label>
+              <ExcelRetryTagsInput
+                ref="excelRetryStatusCodesRef"
+                v-model="form.openai_excel_retry_status_codes"
+                kind="status"
+                data-testid="openai-excel-retry-status-codes"
+                :error-message="t('admin.settings.openaiExcel.invalidRetryStatusCodes')"
+                :placeholder="t('admin.settings.openaiExcel.retryStatusCodesPlaceholder')"
+                :input-aria-label="t('admin.settings.openaiExcel.retryStatusCodes')"
+                :remove-aria-label="t('common.delete')"
+              />
+              <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">{{ t('admin.settings.openaiExcel.retryStatusCodesHint') }}</p>
+            </div>
+            <div class="min-w-0 rounded-lg border border-gray-200 p-4 dark:border-dark-600" data-testid="openai-excel-retry-sse-region">
+              <label class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('admin.settings.openaiExcel.retrySseErrorCodes') }}</label>
+              <ExcelRetryTagsInput
+                ref="excelRetrySseErrorCodesRef"
+                v-model="form.openai_excel_retry_sse_error_codes"
+                kind="sse"
+                data-testid="openai-excel-retry-sse-error-codes"
+                :error-message="t('admin.settings.openaiExcel.invalidRetrySseErrorCodes')"
+                :placeholder="t('admin.settings.openaiExcel.retrySseErrorCodesPlaceholder')"
+                :input-aria-label="t('admin.settings.openaiExcel.retrySseErrorCodes')"
+                :remove-aria-label="t('common.delete')"
+              />
+              <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">{{ t('admin.settings.openaiExcel.retrySseErrorCodesHint') }}</p>
+            </div>
+          </div>
+          <p class="text-xs text-gray-500 dark:text-gray-400">{{ t('admin.settings.openaiExcel.retryWaitHint') }}</p>
+          <p class="text-xs text-amber-700 dark:text-amber-400">{{ t('admin.settings.openaiExcel.retrySafetyHint') }}</p>
+        </div>
+      </div>
+
+      <div class="card" data-testid="openai-excel-blank-output-card">
+        <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
+          <h2 class="text-lg font-semibold text-gray-900 dark:text-white">{{ t('admin.settings.openaiExcel.blankOutputTitle') }}</h2>
+        </div>
+        <div class="grid grid-cols-1 gap-6 p-6 lg:grid-cols-2">
+          <div>
+            <label for="openai-excel-blank-delta-threshold" class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">
+              {{ t('admin.settings.openaiExcel.blankDeltaThreshold') }}
+            </label>
+            <input
+              id="openai-excel-blank-delta-threshold"
+              v-model.number="form.openai_excel_blank_delta_threshold"
+              data-testid="openai-excel-blank-delta-threshold"
+              type="number"
+              min="1"
+              max="10000"
+              step="1"
+              class="input"
+            />
+            <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">
+              {{ t('admin.settings.openaiExcel.blankDeltaThresholdHint') }}
+            </p>
+          </div>
+          <div>
+            <label class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">
+              {{ t('admin.settings.openaiExcel.blankDeltaAction') }}
+            </label>
+            <Select
+              v-model="form.openai_excel_blank_delta_action"
+              :options="[
+                { value: 'complete_tools', label: t('admin.settings.openaiExcel.completeTools') },
+                { value: 'error', label: t('admin.settings.openaiExcel.error') },
+              ]"
+              data-testid="openai-excel-blank-delta-action"
+              class="w-full"
+            />
+            <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">
+              {{ t('admin.settings.openaiExcel.blankDeltaActionHint') }}
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section
       v-show="activeOpenAISection === 'rectifier'"
       id="openai-section-panel-rectifier"
       data-testid="openai-section-rectifier-panel"
@@ -1149,6 +1340,8 @@ import {
   computed,
   nextTick,
   onMounted,
+  onBeforeUnmount,
+  reactive,
   ref,
   toRef,
   watch,
@@ -1164,11 +1357,15 @@ import type {
   SystemSettings,
 } from '@/api/admin/settings'
 import type { AdminGroup } from '@/types'
+import ExcelFastBillingFields, { type ExcelFastBillingConfig } from '@/components/account/ExcelFastBillingFields.vue'
+import TempUnschedRulesFields from '@/components/account/TempUnschedRulesFields.vue'
+import type { TempUnschedRuleForm } from '@/utils/tempUnschedRules'
 import Toggle from '@/components/common/Toggle.vue'
 import Select from '@/components/common/Select.vue'
 import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import GroupSelector from '@/components/common/GroupSelector.vue'
 import PositiveIntegerTagsInput from '@/components/common/PositiveIntegerTagsInput.vue'
+import ExcelRetryTagsInput from '@/components/common/ExcelRetryTagsInput.vue'
 import { extractApiErrorMessage } from '@/utils/apiError'
 import { openAIPlanTypeLabel } from '@/utils/planType'
 import { useAppStore } from '@/stores'
@@ -1177,7 +1374,13 @@ const props = defineProps<{
   form: Omit<SystemSettings, 'openai_oauth_scheduling_rate_multiplier'>
   responsesDeveloperPrefixModelOptions: string[]
   activeGroups: AdminGroup[]
+  excelTempRules: TempUnschedRuleForm[]
+  excelTempRulesLoaded: boolean
 }>()
+const excelTempRulesModel = computed({
+  get: () => props.excelTempRules,
+  set: value => emit('update:excelTempRules', value),
+})
 
 const form = toRef(props, 'form')
 const activeGroups = toRef(props, 'activeGroups')
@@ -1230,6 +1433,89 @@ const openAISchedulingHint = computed(() => {
   }
 })
 
+const excelFastBillingConfig = computed<ExcelFastBillingConfig | null>({
+  get: () => ({ enabled: form.value.openai_excel_fast_billing_enabled, models: form.value.openai_excel_fast_billing_models ?? [] }),
+  set: value => {
+    form.value.openai_excel_fast_billing_enabled = value?.enabled === true
+    form.value.openai_excel_fast_billing_models = value?.models ?? []
+  },
+})
+const excelRetryIntervalsRef = ref<{ validate: () => void } | null>(null)
+const excelRetryStatusCodesRef = ref<{ validate: () => void } | null>(null)
+const excelRetrySseErrorCodesRef = ref<{ validate: () => void } | null>(null)
+function validateExcelRetrySettings() {
+  excelRetryIntervalsRef.value?.validate()
+  excelRetryStatusCodesRef.value?.validate()
+  excelRetrySseErrorCodesRef.value?.validate()
+}
+const excelFreeModelsText = ref('')
+const excelPaidModelsText = ref('')
+const excelModelTiers = ['free', 'paid'] as const
+const newExcelModelSyncState = () => ({
+  accounts: [] as OpenAIModelListAccountCandidate[], selected: 0,
+  loading: false, syncing: false, error: '', searchSeq: 0, syncSeq: 0,
+})
+const excelModelSync = reactive({ free: newExcelModelSyncState(), paid: newExcelModelSyncState() })
+let excelModelsDisposed = false
+function setExcelModelText(tier: OpenAIModelListTier, text: string) {
+  if (tier === 'free') excelFreeModelsText.value = text
+  else excelPaidModelsText.value = text
+}
+for (const tier of excelModelTiers) {
+  watch(() => excelModelSync[tier].selected, () => {
+    excelModelSync[tier].syncSeq++
+    excelModelSync[tier].error = ''
+  }, { flush: 'sync' })
+}
+async function loadExcelModelListAccounts(tier: OpenAIModelListTier, q = '') {
+  const state = excelModelSync[tier]
+  const seq = ++state.searchSeq
+  state.syncSeq++
+  state.loading = true
+  state.error = ''
+  try {
+    const accounts = await adminAPI.settings.getOpenAIExcelModelListAccounts({ tier, q })
+    if (excelModelsDisposed || seq !== state.searchSeq) return
+    state.accounts = accounts
+    if (!accounts.some(account => account.id === state.selected)) state.selected = accounts[0]?.id ?? 0
+  } catch (error) {
+    if (excelModelsDisposed || seq !== state.searchSeq) return
+    state.accounts = []
+    state.selected = 0
+    state.error = extractApiErrorMessage(error, t('admin.settings.openaiExcel.loadAccountsFailed'))
+  } finally {
+    if (!excelModelsDisposed && seq === state.searchSeq) state.loading = false
+  }
+}
+async function syncExcelModelList(tier: OpenAIModelListTier) {
+  const state = excelModelSync[tier]
+  if (!state.selected || state.syncing || state.loading) return
+  const accountID = state.selected
+  const seq = ++state.syncSeq
+  const originalText = tier === 'free' ? excelFreeModelsText.value : excelPaidModelsText.value
+  state.syncing = true
+  state.error = ''
+  try {
+    const result = await adminAPI.settings.syncOpenAIExcelModelList({ tier, account_id: accountID })
+    if (excelModelsDisposed || seq !== state.syncSeq || accountID !== state.selected) return
+    if (result.tier !== tier || !result.models?.length) throw new Error(t('admin.settings.openaiExcel.emptyModels'))
+    // Preserve edits made while discovery was in flight as well as other settings.
+    if (originalText === (tier === 'free' ? excelFreeModelsText.value : excelPaidModelsText.value)) {
+      if (tier === 'free') form.value.openai_excel_free_models = [...result.models]
+      else form.value.openai_excel_paid_models = [...result.models]
+      setExcelModelText(tier, result.models.join('\n'))
+    }
+    appStore.showSuccess(t('admin.settings.openaiExcel.syncSuccess'))
+  } catch (error) {
+    if (excelModelsDisposed || seq !== state.syncSeq) return
+    state.error = extractApiErrorMessage(error, t('admin.settings.openaiModelList.syncFailed'))
+    appStore.showError(state.error)
+  } finally {
+    // Only one save per tier may be in flight, including across account changes.
+    if (!excelModelsDisposed) state.syncing = false
+  }
+}
+onBeforeUnmount(() => { excelModelsDisposed = true })
 const freeModelListText = ref('')
 const paidModelListText = ref('')
 const freeModelListAccounts = ref<OpenAIModelListAccountCandidate[]>([])
@@ -1270,6 +1556,11 @@ const openAISectionDefinitions = [
     key: 'webCapability',
     testId: 'web-capability',
     labelKey: 'admin.settings.openaiSectionTabs.webCapability',
+  },
+  {
+    key: 'excel',
+    testId: 'excel',
+    labelKey: 'admin.settings.openaiSectionTabs.excel',
   },
 ] as const
 
@@ -1496,6 +1787,8 @@ function validateOpenAIModelLists() {
     throw new Error(t('admin.settings.openaiModelList.modelListEmpty'))
   }
 
+  form.value.openai_excel_free_models = parseOpenAIModelList(excelFreeModelsText.value)
+  form.value.openai_excel_paid_models = parseOpenAIModelList(excelPaidModelsText.value)
   form.value.openai_free_model_ids = freeModelIds
   form.value.openai_paid_model_ids = paidModelIds
   updateOpenAIModelListText()
@@ -1814,6 +2107,7 @@ function validateOpenAIImageResponsesModelMapping() {
 }
 
 defineExpose({
+  validateExcelRetrySettings,
   validateOpenAIModelRouterBlock,
   validateOpenAISessionScheduling,
   validateOpenAIModelLists,
@@ -1827,8 +2121,20 @@ watch(
   { immediate: true },
 )
 
+watch(
+  () => form.value.openai_excel_free_models,
+  models => { excelFreeModelsText.value = (models ?? []).join('\n') },
+  { immediate: true },
+)
+watch(
+  () => form.value.openai_excel_paid_models,
+  models => { excelPaidModelsText.value = (models ?? []).join('\n') },
+  { immediate: true },
+)
+
 onMounted(() => {
   void loadOpenAIModelListCandidates()
+  for (const tier of excelModelTiers) void loadExcelModelListAccounts(tier)
 })
 
 watch(

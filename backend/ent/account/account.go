@@ -78,6 +78,8 @@ const (
 	FieldParentAccountID = "parent_account_id"
 	// FieldQuotaDimension holds the string denoting the quota_dimension field in the database.
 	FieldQuotaDimension = "quota_dimension"
+	// FieldUpstreamProtocol holds the string denoting the upstream_protocol field in the database.
+	FieldUpstreamProtocol = "upstream_protocol"
 	// EdgeGroups holds the string denoting the groups edge name in mutations.
 	EdgeGroups = "groups"
 	// EdgeProxy holds the string denoting the proxy edge name in mutations.
@@ -162,6 +164,7 @@ var Columns = []string{
 	FieldSessionWindowStatus,
 	FieldParentAccountID,
 	FieldQuotaDimension,
+	FieldUpstreamProtocol,
 }
 
 var (
@@ -245,6 +248,32 @@ func QuotaDimensionValidator(qd QuotaDimension) error {
 		return nil
 	default:
 		return fmt.Errorf("account: invalid enum value for quota_dimension field: %q", qd)
+	}
+}
+
+// UpstreamProtocol defines the type for the "upstream_protocol" enum field.
+type UpstreamProtocol string
+
+// UpstreamProtocolDefault is the default value of the UpstreamProtocol enum.
+const DefaultUpstreamProtocol = UpstreamProtocolDefault
+
+// UpstreamProtocol values.
+const (
+	UpstreamProtocolDefault UpstreamProtocol = "default"
+	UpstreamProtocolExcel   UpstreamProtocol = "excel"
+)
+
+func (up UpstreamProtocol) String() string {
+	return string(up)
+}
+
+// UpstreamProtocolValidator is a validator for the "upstream_protocol" field enum values. It is called by the builders before save.
+func UpstreamProtocolValidator(up UpstreamProtocol) error {
+	switch up {
+	case UpstreamProtocolDefault, UpstreamProtocolExcel:
+		return nil
+	default:
+		return fmt.Errorf("account: invalid enum value for upstream_protocol field: %q", up)
 	}
 }
 
@@ -399,6 +428,11 @@ func ByParentAccountID(opts ...sql.OrderTermOption) OrderOption {
 // ByQuotaDimension orders the results by the quota_dimension field.
 func ByQuotaDimension(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldQuotaDimension, opts...).ToFunc()
+}
+
+// ByUpstreamProtocol orders the results by the upstream_protocol field.
+func ByUpstreamProtocol(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldUpstreamProtocol, opts...).ToFunc()
 }
 
 // ByGroupsCount orders the results by groups count.

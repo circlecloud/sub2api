@@ -18,6 +18,9 @@ import (
 
 type openaiOAuthClientRefreshStub struct {
 	refreshCalls int32
+	refreshErr   error
+	lastClientID string
+	response     *openai.TokenResponse
 }
 
 func (s *openaiOAuthClientRefreshStub) ExchangeCode(ctx context.Context, code, codeVerifier, redirectURI, proxyURL, clientID string) (*openai.TokenResponse, error) {
@@ -31,8 +34,12 @@ func (s *openaiOAuthClientRefreshStub) RefreshToken(ctx context.Context, refresh
 
 func (s *openaiOAuthClientRefreshStub) RefreshTokenWithClientID(ctx context.Context, refreshToken, proxyURL string, clientID string) (*openai.TokenResponse, error) {
 	atomic.AddInt32(&s.refreshCalls, 1)
+	s.lastClientID = clientID
 	if s.refreshErr != nil {
 		return nil, s.refreshErr
+	}
+	if s.response != nil {
+		return s.response, nil
 	}
 	return nil, errors.New("not implemented")
 }
@@ -223,12 +230,11 @@ func TestOpenAIOAuthService_RefreshAccountToken_AccessOnlyRequiresReauthorizatio
 	}
 
 	info, err := svc.RefreshAccountToken(context.Background(), account)
-	require.NoError(t, err)
-	require.NotNil(t, info)
-	require.Equal(t, "existing-access-token", info.AccessToken)
-	require.Equal(t, "client-id-1", info.ClientID)
-	require.Zero(t, atomic.LoadInt32(&client.refreshCalls), "existing access token should be reused without calling refresh")
-	require.Positive(t, atomic.LoadInt32(&privacyClientCalls), "existing access token should still run enrichment")
+	require.ErrorContains(t, err, "OPENAI_OAUTH_REAUTH_REQUIRED")
+	require.Nil(t, info)
+	require.Zero(t, atomic.LoadInt32(&client.refreshCalls))
+	require.Zero(t, atomic.LoadInt32(&privacyClientCalls))
+	require.Equal(t, "existing-access-token", account.GetCredential("access_token"))
 }
 
 func TestOpenAIOAuthService_RefreshAccountToken_PATIgnoresStaleRefreshToken(t *testing.T) {

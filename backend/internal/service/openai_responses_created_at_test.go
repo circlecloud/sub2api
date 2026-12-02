@@ -333,6 +333,63 @@ func TestHandleNonStreamingResponse_StampsMissingCreatedAt(t *testing.T) {
 	require.Equal(t, present, run(t, present))
 }
 
+func TestHandleNonStreamingResponse_ExcelCreatedAt(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, status := range []string{"completed", "failed"} {
+		for _, tc := range []struct {
+			name      string
+			field     string
+			createdAt int64
+		}{
+			{name: "missing"},
+			{name: "null", field: `,"created_at":null`},
+			{name: "upstream", field: `,"created_at":1700000000`, createdAt: 1700000000},
+		} {
+			t.Run(status+"/"+tc.name, func(t *testing.T) {
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+				parentID := int64(8118)
+				account := &Account{
+					ID: 8119, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
+					ParentAccountID: &parentID, UpstreamProtocol: UpstreamProtocolExcel,
+				}
+				require.True(t, account.IsBasispointsExcelShadow())
+				svc := &OpenAIGatewayService{cfg: &config.Config{}, toolCorrector: NewCodexToolCorrector()}
+				body := `data: {"type":"response.` + status + `","response":{"id":"resp_excel","object":"response","model":"upstream-model","status":"` + status + `"` + tc.field + `,"output":[],"usage":{"input_tokens":3,"output_tokens":1,"total_tokens":4}}}` + "\n\n"
+				resp := &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body:       io.NopCloser(strings.NewReader(body)),
+				}
+
+				result, err := svc.handleNonStreamingResponse(context.Background(), resp, c, account, "client-model", "upstream-model")
+
+				require.NoError(t, err)
+				require.NotNil(t, result)
+				require.Equal(t, "resp_excel", result.responseID)
+				require.Equal(t, 3, result.usage.InputTokens)
+				require.Equal(t, 1, result.usage.OutputTokens)
+				require.Equal(t, http.StatusOK, rec.Code)
+				require.Contains(t, rec.Header().Get("Content-Type"), "application/json")
+				out := rec.Body.String()
+				require.Equal(t, "resp_excel", gjson.Get(out, "id").String())
+				require.Equal(t, "client-model", gjson.Get(out, "model").String())
+				require.Equal(t, status, gjson.Get(out, "status").String())
+				require.Equal(t, "[]", gjson.Get(out, "output").Raw)
+				require.JSONEq(t, `{"input_tokens":3,"output_tokens":1,"total_tokens":4}`, gjson.Get(out, "usage").Raw)
+				createdAt := gjson.Get(out, "created_at")
+				require.Equal(t, gjson.Number, createdAt.Type)
+				if tc.createdAt != 0 {
+					require.Equal(t, tc.createdAt, createdAt.Int())
+				} else {
+					require.Positive(t, createdAt.Int())
+				}
+			})
+		}
+	}
+}
+
 func TestHandleSSEToJSON_StampsMissingCreatedAt(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	rec := httptest.NewRecorder()

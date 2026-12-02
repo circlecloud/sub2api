@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/stretchr/testify/require"
 )
 
@@ -20,6 +21,29 @@ func (s *stubCredRepo) GetByID(_ context.Context, _ int64) (*Account, error) {
 
 func newStubCredRepo(parent *Account) AccountRepository {
 	return &stubCredRepo{parent: parent}
+}
+
+func TestResolveCredentialAccountExcelWebOAuthUsesParentCredentials(t *testing.T) {
+	parent := &Account{ID: 100, Platform: PlatformOpenAI, Type: AccountTypeWeb, Status: StatusActive, Credentials: map[string]any{
+		"access_token": "excel-at", "refresh_token": "excel-rt", "client_id": openai.ExcelWebOAuthClientID,
+	}}
+	shadow := &Account{ID: 200, ParentAccountID: &parent.ID, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+		UpstreamProtocol: UpstreamProtocolExcel, QuotaDimension: QuotaDimensionGlobal, Credentials: map[string]any{},
+	}
+	repo := newStubCredRepo(parent)
+	resolved, err := resolveCredentialAccount(context.Background(), repo, shadow)
+	require.NoError(t, err)
+	require.Same(t, parent, resolved)
+	require.Equal(t, openai.ExcelWebOAuthClientID, OpenAIWebClientIDFromAccount(resolved))
+	require.Equal(t, "excel-rt", OpenAIWebRefreshTokenFromAccount(resolved))
+	parent.Credentials = MergeOpenAIWebOAuthTokenCredentials(parent, &OpenAITokenInfo{
+		AccessToken: "renewed-at", RefreshToken: "renewed-rt", ClientID: openai.ExcelWebOAuthClientID,
+	})
+	resolved, err = resolveCredentialAccount(context.Background(), repo, shadow)
+	require.NoError(t, err)
+	require.Equal(t, "renewed-at", resolved.GetCredential("access_token"))
+	require.Equal(t, "renewed-rt", OpenAIWebRefreshTokenFromAccount(resolved))
+	require.Empty(t, shadow.Credentials)
 }
 
 func TestResolveCredentialAccount(t *testing.T) {

@@ -91,6 +91,7 @@ const DataTableStub = defineComponent({
       <template v-if="!loading"><div v-for="row in data" :key="row.id" :data-account-name="row.name">
         <slot name="cell-name" :row="row" :value="row.name" />
         <slot name="cell-capacity" :row="row" />
+        <slot name="cell-usage_7d_remaining" :row="row" />
         <slot name="cell-groups" :row="row" />
         <slot name="cell-usage" :row="row" />
         <slot name="cell-actions" :row="row" />
@@ -194,12 +195,15 @@ const fullAccount = {
 describe('admin AccountsView lite account list', () => {
   beforeEach(() => {
     localStorage.clear()
+    vi.mocked(getCapacity).mockReset().mockResolvedValue({})
+    vi.mocked(refreshOpenAIQuota).mockReset()
+    vi.mocked(resetOpenAIQuota).mockReset()
     vi.mocked(getOpenAISettings).mockReset().mockResolvedValue({   } as Awaited<ReturnType<typeof getOpenAISettings>>)
     listAccounts.mockReset().mockResolvedValue({ items: [listRow], total: 1, page: 1, page_size: 20, pages: 1 })
     listWithEtag.mockReset().mockResolvedValue({ notModified: true, etag: 'compact-etag', data: null })
     getById.mockReset().mockResolvedValue(fullAccount)
     getBatchTodayStats.mockReset().mockResolvedValue({ stats: {} })
-    getBatchUsage.mockReset().mockResolvedValue({ usage: { '42': { five_hour: { utilization: 21 }, seven_day: { utilization: 31 } } }, errors: {} })
+    getBatchUsage.mockReset().mockResolvedValue({ usage: {}, errors: {} })
     getUpstreamBillingProbeSettings.mockReset().mockResolvedValue({ enabled: true })
     getAllProxies.mockReset().mockResolvedValue([])
     getAllGroups.mockReset().mockResolvedValue([{ id: 7, name: 'codex', platform: 'openai' }])
@@ -792,6 +796,11 @@ describe('admin AccountsView lite account list', () => {
       await wrapper.findAll('[data-testid="capacity-refresh"]')[0]!.trigger('click')
       await flushPromises()
       const cells = wrapper.findAllComponents(AccountCapacityCell)
+      expect(getCapacity).toHaveBeenCalledWith(42, expect.any(AbortSignal))
+      expect(getById).not.toHaveBeenCalled()
+      expect(cells[0]!.props('account').name).toBe(listRow.name)
+      expect(cells[0]!.props('account').credentials).toEqual(listRow.credentials)
+      expect(cells[0]!.props('account').extra).toEqual(listRow.extra)
       expect(cells[0]!.props('account').current_concurrency).toBe(1)
       expect(cells[0]!.props('account').proxy_pool_assignment?.proxy_concurrency_slots?.[0]?.address).toBe('192.0.2.9')
       expect(cells[1]!.props('account').current_concurrency).toBeUndefined()
