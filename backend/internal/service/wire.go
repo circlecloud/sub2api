@@ -1405,6 +1405,7 @@ var ProviderSet = wire.NewSet(
 	ProvideGoogleQuotaBucketService,
 	ProvideOpenAIExcelModelListService,
 	ProvideImageStorageSettingService,
+	NewImageUpscaleService,
 	ProvideImageTaskService,
 	ProvideBatchImageModelPricingResolver,
 	NewBatchImagePublicService,

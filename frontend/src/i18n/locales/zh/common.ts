@@ -12,6 +12,7 @@ export default {
     delete: '删除',
     edit: '编辑',
     create: '创建',
+    custom: '自定义',
     apply: '应用',
     clear: '清除',
     creating: '创建中...',

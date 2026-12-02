@@ -12,6 +12,7 @@ export default {
     delete: 'Delete',
     edit: 'Edit',
     create: 'Create',
+    custom: 'Custom',
     apply: 'Apply',
     clear: 'Clear',
     creating: 'Creating...',

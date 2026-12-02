@@ -146,6 +146,10 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 		return
 	}
 	task.SetOpenAIImagePreuploadGroupID(apiKey.GroupID)
+	if err := task.SetOpenAIImageUpscalePolicyHeaders(apiKey.GroupID, c.Request.Header); err != nil {
+		h.errorResponse(c, http.StatusUnprocessableEntity, "invalid_request_error", err.Error())
+		return
+	}
 	preuploadBinding, err := h.gatewayService.BindOpenAIImagePreuploads(c.Request.Context(), openAIImagePreuploadOwner(subject), task)
 	if err != nil {
 		h.handleOpenAIImagePreuploadBindingError(c, err, streamStarted)
@@ -245,6 +249,10 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 		}
 		channelMapping, _ = h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, routingModel)
 		task.SetOpenAIImagePreuploadGroupID(apiKey.GroupID)
+		if err := task.SetOpenAIImageUpscalePolicyHeaders(apiKey.GroupID, c.Request.Header); err != nil {
+			h.errorResponse(c, http.StatusUnprocessableEntity, "invalid_request_error", err.Error())
+			return false
+		}
 		failedAccountIDs = make(map[int64]struct{})
 		sameAccountRetryCount = make(map[int64]int)
 		switchCount = 0

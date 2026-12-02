@@ -226,6 +226,21 @@ func (s *OpenAIGatewayService) ForwardOpenAIImageByRoute(
 		return nil, fmt.Errorf("unsupported openai image downstream: %q", finalDownstream)
 	}
 
+	if err := s.prepareOpenAIImagePostProcessor(ctx, account, task); err != nil {
+		return nil, err
+	}
+	defer task.imagePostProcessor.Cancel()
+	// This policy header is local-only, including permissive upstream adapters.
+	if c.Request != nil {
+		originalHeader := c.Request.Header
+		c.Request.Header = originalHeader.Clone()
+		for key := range c.Request.Header {
+			if IsOpenAIImageUpscaleHeader(key) {
+				delete(c.Request.Header, key)
+			}
+		}
+		defer func() { c.Request.Header = originalHeader }()
+	}
 	preparedTask, err := prepareOpenAIImageRouteTextTask(task, plan.Upstream)
 	if err != nil {
 		return nil, err
@@ -290,6 +305,28 @@ func (s *OpenAIGatewayService) ForwardOpenAIImageByRoute(
 	// 流式透传已完成，跳过 egress 和 object storage
 	if result.StreamedDirect {
 		return openAIImageResultToForwardResult(&effectiveTask, result), nil
+	}
+	if effectiveTask.imagePostProcessor != nil {
+		effectiveTask.imagePostProcessor.preview.bindFinalImages(result.Images)
+		for i := range result.Images {
+			result.Images[i] = effectiveTask.imagePostProcessor.ProcessWithPreview(result.Images[i], func(original OpenAIImageArtifact) {
+				effectiveTask.imagePostProcessor.preview.emit(original, i, true)
+			})
+		}
+		result.ImageOutputSizes = make([]string, len(result.Images))
+		for i, artifact := range result.Images {
+			result.ImageOutputSizes[i] = artifact.outputSize
+			if result.ImageOutputSizes[i] == "" {
+				result.ImageOutputSizes[i] = detectOpenAIImageResultSize(artifact.B64JSON)
+			}
+		}
+		result.ImageOutputSize = firstDisplayImageOutputSize(result.ImageOutputSizes)
+		if cancelErr := effectiveTask.imagePostProcessor.ctx.Err(); cancelErr != nil {
+			result.ClientDisconnected = true
+			result.StreamIncomplete = effectiveTask.Stream
+			result.StreamEndReason = OpenAIImageStreamEndReasonClientDisconnected
+			return openAIImageResultToForwardResult(&effectiveTask, result), cancelErr
+		}
 	}
 	if shouldMaterializeOpenAIImageForObjectStorage(finalDownstream, &effectiveTask) && s.openAIChatImageObjectStorage != nil {
 		if err := s.openAIChatImageObjectStorage.MaterializeChatImages(ctx, &effectiveTask, result); err != nil {
@@ -776,6 +813,9 @@ func validateOpenAIImageByRouteEgressCompatibility(result *OpenAIImageResult, do
 }
 
 func writeOpenAIImageByRouteEgress(c *gin.Context, task *OpenAIImageTask, result *OpenAIImageResult, downstream OpenAIImageProtocol) error {
+	if c != nil && c.Request != nil && result != nil {
+		bindAccountTestImageDeliveryMetadata(c.Request.Context(), result.Images)
+	}
 	switch downstream {
 	case OpenAIImageProtocolResponses:
 		return WriteOpenAIImageResponsesEgress(c, task, result)

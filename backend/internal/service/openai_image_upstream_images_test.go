@@ -869,6 +869,118 @@ func TestForwardOpenAIImageToImages(t *testing.T) {
 	})
 }
 
+func TestForwardOpenAIImageToImages_ResponseFormat(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		requestModel   string
+		upstreamModel  string
+		endpoint       string
+		responseFormat string
+		upstreamFormat string
+	}{
+		{name: "alias to gpt generation url", requestModel: "image-alias", upstreamModel: "gpt-image-2", endpoint: openAIImagesGenerationsEndpoint, responseFormat: "url"},
+		{name: "alias to gpt json edit base64", requestModel: "image-alias", upstreamModel: "gpt-image-2", endpoint: openAIImagesEditsEndpoint, responseFormat: "b64_json"},
+		{name: "gpt to dall-e generation url", requestModel: "gpt-image-2", upstreamModel: "dall-e-3", endpoint: openAIImagesGenerationsEndpoint, responseFormat: "url", upstreamFormat: "url"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := map[string]any{
+				"model": tc.requestModel, "prompt": "draw", "response_format": tc.responseFormat,
+				"extension": map[string]any{"keep": true},
+			}
+			if tc.endpoint == openAIImagesEditsEndpoint {
+				payload["images"] = []map[string]string{{"image_url": "data:image/png;base64,aW1hZ2U="}}
+			}
+			requestBody, err := json.Marshal(payload)
+			require.NoError(t, err)
+			c, rec := newOpenAIImagesTestContext(t, requestBody)
+			c.Request.URL.Path = tc.endpoint
+			upstream := &httpUpstreamRecorder{resp: &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"data":[{"b64_json":"aGVsbG8="}]}`)),
+			}}
+			task := &OpenAIImageTask{
+				Downstream: OpenAIImageProtocolImages, Model: tc.requestModel, Prompt: "draw",
+				Endpoint: tc.endpoint, ContentType: "application/json", ResponseFormat: tc.responseFormat,
+				Body: append([]byte(nil), requestBody...),
+			}
+			account := testOpenAIImageImagesAPIKeyAccount(map[string]any{tc.requestModel: tc.upstreamModel})
+			result, err := (&OpenAIGatewayService{httpUpstream: upstream}).ForwardOpenAIImageToImages(context.Background(), c, account, task, "")
+			require.NoError(t, err)
+			require.Equal(t, tc.upstreamModel, gjson.GetBytes(upstream.lastBody, "model").String())
+			require.Equal(t, tc.upstreamFormat, gjson.GetBytes(upstream.lastBody, "response_format").String())
+			require.Equal(t, tc.upstreamFormat != "", gjson.GetBytes(upstream.lastBody, "response_format").Exists())
+			require.True(t, gjson.GetBytes(upstream.lastBody, "extension.keep").Bool())
+			if tc.endpoint == openAIImagesEditsEndpoint {
+				require.Equal(t, "data:image/png;base64,aW1hZ2U=", gjson.GetBytes(upstream.lastBody, "images.0.image_url").String())
+			}
+			require.Equal(t, requestBody, task.Body)
+			require.Equal(t, tc.responseFormat, task.ResponseFormat)
+			require.NoError(t, WriteOpenAIImageImagesEgress(c, task, result))
+			if tc.responseFormat == "url" {
+				require.Equal(t, "data:image/png;base64,aGVsbG8=", gjson.GetBytes(rec.Body.Bytes(), "data.0.url").String())
+				require.False(t, gjson.GetBytes(rec.Body.Bytes(), "data.0.b64_json").Exists())
+			} else {
+				require.Equal(t, "aGVsbG8=", gjson.GetBytes(rec.Body.Bytes(), "data.0.b64_json").String())
+				require.False(t, gjson.GetBytes(rec.Body.Bytes(), "data.0.url").Exists())
+			}
+		})
+	}
+}
+
+func TestBuildOpenAIImagesUpstreamBody_MultipartResponseFormat(t *testing.T) {
+	var original bytes.Buffer
+	writer := multipart.NewWriter(&original)
+	for _, field := range []struct{ name, value string }{
+		{"model", "gpt-image-2"}, {"prompt", "  edit unchanged  "}, {"response_format", "url"},
+		{"vendor_option", "first"}, {"vendor_option", "second"},
+	} {
+		require.NoError(t, writer.WriteField(field.name, field.value))
+	}
+	file, err := writer.CreateFormFile("image", "source.bin")
+	require.NoError(t, err)
+	image := []byte{0, 0xff, '\r', '\n', 0x80, 'i', 'm', 'a', 'g', 'e'}
+	_, err = file.Write(image)
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+
+	for _, model := range []string{"gpt-image-2", "dall-e-2"} {
+		t.Run(model, func(t *testing.T) {
+			parsed := &OpenAIImagesRequest{
+				Model: "gpt-image-2", Prompt: "edit unchanged", ResponseFormat: "url",
+				Endpoint: openAIImagesEditsEndpoint, ContentType: writer.FormDataContentType(),
+				Body: append([]byte(nil), original.Bytes()...),
+			}
+			body, contentType, err := (&OpenAIGatewayService{}).buildOpenAIImageImagesUpstreamBody(context.Background(), nil, parsed, model)
+			require.NoError(t, err)
+			req := httptest.NewRequest(http.MethodPost, parsed.Endpoint, bytes.NewReader(body))
+			req.Header.Set("Content-Type", contentType)
+			require.NoError(t, req.ParseMultipartForm(1<<20))
+			t.Cleanup(func() { _ = req.MultipartForm.RemoveAll() })
+			if model == "gpt-image-2" {
+				require.NotContains(t, req.MultipartForm.Value, "response_format")
+			} else {
+				require.Equal(t, "url", req.FormValue("response_format"))
+			}
+			require.Equal(t, model, req.FormValue("model"))
+			require.Equal(t, "  edit unchanged  ", req.FormValue("prompt"))
+			require.Equal(t, []string{"first", "second"}, req.MultipartForm.Value["vendor_option"])
+			require.Len(t, req.MultipartForm.File["image"], 1)
+			upload := req.MultipartForm.File["image"][0]
+			require.Equal(t, "source.bin", upload.Filename)
+			require.Equal(t, "application/octet-stream", upload.Header.Get("Content-Type"))
+			file, err := upload.Open()
+			require.NoError(t, err)
+			defer file.Close()
+			data, err := io.ReadAll(file)
+			require.NoError(t, err)
+			require.Equal(t, image, data)
+			require.Equal(t, original.Bytes(), parsed.Body)
+			require.Equal(t, "url", parsed.ResponseFormat)
+		})
+	}
+}
+
 func TestBuildOpenAIImagesUpstreamBodyNativeFileResponseFormat(t *testing.T) {
 	for _, withImage := range []bool{false, true} {
 		for _, format := range []string{"", "url", "b64_json"} {
@@ -909,6 +1021,46 @@ func TestBuildOpenAIImagesUpstreamBodyNativeFileResponseFormat(t *testing.T) {
 	}
 }
 
+func TestBuildOpenAIResponsesImagesBridgeResponseFormat(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		model          string
+		edit           bool
+		format         string
+		upstreamFormat string
+	}{
+		{name: "gpt generation default", model: "gpt-image-2"},
+		{name: "gpt generation url", model: "gpt-image-2", format: "url"},
+		{name: "gpt edit base64", model: "gpt-image-2", edit: true, format: "b64_json"},
+		{name: "dall-e generation default", model: "dall-e-3", upstreamFormat: "b64_json"},
+		{name: "dall-e generation url", model: "dall-e-3", format: "url", upstreamFormat: "url"},
+		{name: "dall-e edit base64", model: "dall-e-2", edit: true, format: "b64_json", upstreamFormat: "b64_json"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := &OpenAIImageTask{Downstream: OpenAIImageProtocolResponses, Model: "gpt-image-2", Prompt: "draw", ResponseFormat: tc.format}
+			if tc.edit {
+				task.referenceInputs = []openAIReferenceInput{{FieldName: "image", Value: "data:image/png;base64,aW1hZ2U="}}
+			}
+			parsed := task.ToImagesRequest()
+			body, contentType, err := (&OpenAIGatewayService{}).buildOpenAIResponsesImagesBridgeBody(context.Background(), task, parsed, tc.model)
+			require.NoError(t, err)
+			if tc.edit {
+				req := httptest.NewRequest(http.MethodPost, openAIImagesEditsEndpoint, bytes.NewReader(body))
+				req.Header.Set("Content-Type", contentType)
+				require.NoError(t, req.ParseMultipartForm(1<<20))
+				t.Cleanup(func() { _ = req.MultipartForm.RemoveAll() })
+				require.Equal(t, tc.upstreamFormat, req.FormValue("response_format"))
+				_, exists := req.MultipartForm.Value["response_format"]
+				require.Equal(t, tc.upstreamFormat != "", exists)
+			} else {
+				require.Equal(t, tc.upstreamFormat, gjson.GetBytes(body, "response_format").String())
+				require.Equal(t, tc.upstreamFormat != "", gjson.GetBytes(body, "response_format").Exists())
+			}
+			require.Equal(t, tc.format, task.ResponseFormat)
+			require.Equal(t, tc.format, parsed.ResponseFormat)
+		})
+	}
+}
 
 func TestBuildOpenAIImagesUpstreamPayload_ResponsesBridge(t *testing.T) {
 	t.Run("generation json", func(t *testing.T) {

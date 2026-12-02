@@ -22,6 +22,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -5113,6 +5114,7 @@ func withAccountTestModelAudit(c *gin.Context, event TestEvent) TestEvent {
 
 // sendEvent sends a SSE event to the client
 func (s *AccountTestService) sendEvent(c *gin.Context, event TestEvent) {
+	event = withAccountTestImageByteSize(event)
 	event = withAccountTestModelAudit(c, event)
 	if event.Type == "test_complete" || (event.Type == "error" && event.Error == "") {
 		if previous, ok := c.Get(accountTestLastErrorKey); ok {

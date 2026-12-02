@@ -2,7 +2,8 @@
   <BaseDialog
     :show="show"
     :title="t('admin.accounts.testAccountConnection')"
-    width="normal"
+    :width="showImageComparison ? 'wide' : 'normal'"
+    :max-width="showImageComparison ? undefined : 640"
     @close="handleClose"
   >
     <div class="space-y-4">
@@ -173,14 +174,11 @@
           >
             {{ t(isOAuthNativeImageFormat ? 'admin.accounts.grok.chooseImageFile' : 'admin.accounts.attachments.choose') }}
           </button>
-          <span class="min-w-0 truncate text-xs text-gray-500 dark:text-gray-400">
-            {{
-              uploadImageName
-                ? t('common.selectedFile', { name: uploadImageName })
-                : t('common.noFileSelected')
-            }}
+          <span v-if="isReadingImage || !attachments.length" class="min-w-0 truncate text-xs text-gray-500 dark:text-gray-400">
+            {{ isReadingImage ? t('common.loading') : t('common.noFileSelected') }}
           </span>
           <button
+            v-if="attachments.length || isReadingImage"
             type="button"
             class="btn btn-secondary btn-sm shrink-0"
             :disabled="status === 'connecting'"
@@ -199,13 +197,184 @@
             @change="onImageFileChange"
           />
         </div>
-        <p class="text-xs text-gray-500 dark:text-gray-400">{{ imageUploadHint }}</p>
-        <div v-if="uploadImagePreview" class="overflow-hidden rounded-lg border border-gray-200 dark:border-dark-500">
-          <img
-            :src="uploadImagePreview"
-            :alt="t('admin.accounts.grok.uploadPreviewAlt')"
-            class="max-h-40 w-full object-contain bg-gray-50 dark:bg-dark-700"
-          />
+        <p v-if="!isOAuthNativeImageFormat" class="text-xs text-gray-500 dark:text-gray-400">{{ imageUploadHint }}</p>
+        <VueDraggable
+          v-model="sortableAttachments"
+          :animation="200"
+          :disabled="attachmentsLocked"
+          filter=".attachment-remove"
+          :prevent-on-filter="false"
+          class="flex flex-wrap gap-2"
+          data-testid="test-attachments"
+        >
+          <div
+            v-for="(attachment, index) in attachments"
+            :key="attachmentKey(attachment)"
+            class="group relative flex h-20 w-20 shrink-0 items-center justify-center rounded-lg border border-gray-200 p-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary-500 dark:border-dark-500"
+            :class="{ 'cursor-grab active:cursor-grabbing': !attachmentsLocked }"
+            :title="attachment.filename"
+            :aria-label="`${attachment.filename}. ${t('admin.accounts.attachments.sortHint')}`"
+            :aria-disabled="attachmentsLocked"
+            aria-keyshortcuts="Alt+ArrowLeft Alt+ArrowRight"
+            role="group"
+            :tabindex="attachmentsLocked ? -1 : 0"
+            data-testid="test-attachment"
+            @keydown.alt.left.prevent.stop="moveAttachment(index, -1, $event)"
+            @keydown.alt.right.prevent.stop="moveAttachment(index, 1, $event)"
+          >
+            <img v-if="attachment.kind === 'image'" :src="attachment.dataURL" :alt="t('admin.accounts.grok.uploadPreviewAlt')" :draggable="false" class="h-16 w-16 object-contain" />
+            <div v-else class="flex min-w-0 flex-col items-center gap-1">
+              <Icon name="document" class="shrink-0 text-gray-400" />
+              <span class="line-clamp-2 w-full break-all text-center text-[10px] leading-tight text-gray-600 dark:text-gray-300" data-testid="text-attachment-filename">{{ attachment.filename }}</span>
+            </div>
+            <button
+              type="button"
+              class="attachment-remove absolute -right-1 -top-1 flex h-6 w-6 items-center justify-center rounded-full bg-gray-800 text-white opacity-100 transition-opacity focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary-500 disabled:cursor-not-allowed [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:group-focus-within:opacity-100"
+              :disabled="attachmentsLocked"
+              :title="`${t('common.remove')}: ${attachment.filename}`"
+              :aria-label="`${t('common.remove')}: ${attachment.filename}`"
+              data-testid="remove-attachment"
+              @pointerdown.stop
+              @mousedown.stop
+              @touchstart.stop
+              @click.stop="removeTestAttachment(index)"
+            >
+              <Icon name="x" size="sm" />
+            </button>
+          </div>
+        </VueDraggable>
+      </div>
+
+      <div v-if="supportsGeminiImageParameters" class="space-y-1.5" data-testid="gemini-image-parameters">
+        <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div class="space-y-1.5">
+            <label for="account-test-gemini-aspect-ratio" class="text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('admin.accounts.geminiImageAspectRatio') }}</label>
+            <Select id="account-test-gemini-aspect-ratio" v-model="geminiAspectRatio" :options="geminiAspectRatioOptions" :aria-label="t('admin.accounts.geminiImageAspectRatio')" :aria-describedby="geminiImageParametersError ? 'account-test-gemini-parameters-error' : undefined" :error="!!geminiImageParametersError" :disabled="loadingModels || status === 'connecting'" data-testid="gemini-aspect-ratio-select" />
+          </div>
+          <div v-if="geminiImageSizeOptions.length > 1" class="space-y-1.5">
+            <label for="account-test-gemini-image-size" class="text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('admin.accounts.geminiImageResolution') }}</label>
+            <Select id="account-test-gemini-image-size" v-model="geminiImageSize" :options="geminiImageSizeOptions" :aria-label="t('admin.accounts.geminiImageResolution')" :aria-describedby="geminiImageParametersError ? 'account-test-gemini-parameters-error' : undefined" :error="!!geminiImageParametersError" :disabled="loadingModels || status === 'connecting'" data-testid="gemini-image-size-select" />
+          </div>
+        </div>
+        <p v-if="geminiImageParametersError" id="account-test-gemini-parameters-error" class="text-sm text-red-500" role="alert">{{ geminiImageParametersError }}</p>
+      </div>
+
+      <div v-if="supportsOpenAIImageTest" class="space-y-1.5" data-testid="image-size-field">
+        <ImageSizeSelector
+          id="account-test-image-size"
+          :key="`${show}-${account?.id}`"
+          v-model="imageSize"
+          :label="t('admin.accounts.imageSize')"
+          :hint="t('admin.accounts.imageSizeHint')"
+          placeholder="WxH"
+          :disabled="status === 'connecting'"
+          :valid="isImageSizeValid"
+          test-id="image-size"
+        />
+      </div>
+
+      <div v-if="supportsOpenAIImageTest" class="grid grid-cols-2 gap-3">
+        <div class="space-y-1.5">
+          <label for="account-test-image-quality" class="text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('admin.accounts.imageQuality') }}</label>
+          <Select id="account-test-image-quality" v-model="imageQuality" :options="imageQualityOptions" :aria-label="t('admin.accounts.imageQuality')" :disabled="status === 'connecting'" data-testid="image-quality-select" />
+        </div>
+        <div class="space-y-1.5">
+          <div class="flex items-center gap-1">
+            <label for="account-test-image-output-format" class="text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('admin.accounts.imageOutputFormat') }}</label>
+            <HelpTooltip v-if="supportsAdvancedImageFormats || (imageAccountRoute === 'codex' && hasTextAttachments)" :content="t(isWebBackendImageAccount ? 'admin.accounts.imageWebFormatsHint' : imageAccountRoute === 'codex' && hasTextAttachments ? 'admin.accounts.imageOAuthNativeNoText' : 'admin.accounts.imageNativeFormatsHint')" trigger="both" />
+          </div>
+          <Select id="account-test-image-output-format" v-model="imageOutputFormat" :options="imageOutputFormatOptions" :aria-label="t('admin.accounts.imageOutputFormat')" :disabled="status === 'connecting' || (imageAccountRoute === 'codex' && isReadingImage)" data-testid="image-output-format-select" />
+        </div>
+      </div>
+
+      <div v-if="isGIFOutput" class="grid grid-cols-2 gap-3" data-testid="image-gif-fields">
+        <div class="space-y-1.5">
+          <label for="account-test-image-frame-count" class="text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('admin.accounts.imageFrameCount') }}</label>
+          <input id="account-test-image-frame-count" v-model.number="imageFrameCount" type="number" min="2" :max="isWebBackendImageAccount ? 120 : 16" step="1" :placeholder="isWebBackendImageAccount ? t('common.optional') : undefined" class="input" :disabled="status === 'connecting'" :aria-invalid="!isImageFrameCountValid" :aria-describedby="imageFormatError ? 'account-test-image-format-error' : undefined" data-testid="image-frame-count" />
+        </div>
+        <div class="space-y-1.5">
+          <label for="account-test-image-frame-duration" class="text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('admin.accounts.imageFrameDuration') }}</label>
+          <input id="account-test-image-frame-duration" v-model.number="imageFrameDuration" type="number" min="20" :max="isWebBackendImageAccount ? 10000 : 2000" :step="isWebBackendImageAccount ? 1 : 10" :placeholder="isWebBackendImageAccount ? t('common.optional') : undefined" class="input" :disabled="status === 'connecting'" :aria-invalid="!isImageFrameDurationValid" :aria-describedby="imageFormatError ? 'account-test-image-format-error' : undefined" data-testid="image-frame-duration" />
+        </div>
+      </div>
+      <details v-if="isNativeSVGOutput" class="space-y-3" data-testid="image-svg-fields">
+        <summary class="cursor-pointer text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('admin.accounts.imageSVGAdvanced') }}</summary>
+        <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div class="space-y-1.5">
+            <div class="flex items-center gap-1">
+              <label for="account-test-image-svg-model" class="text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('admin.accounts.imageSVGModel') }}</label>
+              <HelpTooltip :content="t('admin.accounts.imageSVGModelHint')" trigger="both" />
+            </div>
+            <input id="account-test-image-svg-model" v-model="imageSVGModel" type="text" class="input" :placeholder="t('common.optional')" :disabled="status === 'connecting'" data-testid="image-svg-model" />
+          </div>
+          <div class="space-y-1.5">
+            <label for="account-test-image-svg-reasoning" class="text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('admin.accounts.imageSVGReasoning') }}</label>
+            <Select id="account-test-image-svg-reasoning" v-model="imageSVGReasoningEffort" :options="imageSVGReasoningOptions" :searchable="false" :disabled="status === 'connecting' || !imageSVGModel.trim()" :aria-label="t('admin.accounts.imageSVGReasoning')" data-testid="image-svg-reasoning" />
+          </div>
+        </div>
+      </details>
+      <p v-if="imageFormatNotice" role="status" class="text-xs text-amber-700 dark:text-amber-300" data-testid="image-format-notice">{{ imageFormatNotice }}</p>
+      <p v-if="imageFormatError" id="account-test-image-format-error" role="alert" class="text-xs text-red-600 dark:text-red-400" data-testid="image-format-error">{{ imageFormatError }}</p>
+
+      <div v-if="supportsOpenAIImageTest" class="space-y-1.5">
+        <div class="flex items-center justify-between gap-3">
+          <label for="account-test-image-upscale" class="text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('admin.accounts.imageUpscale') }}</label>
+          <Toggle id="account-test-image-upscale" v-model="imageUpscale" :aria-label="t('admin.accounts.imageUpscale')" aria-describedby="account-test-image-upscale-hint" :disabled="status === 'connecting' || !supportsImageUpscale" data-testid="image-upscale-switch" />
+        </div>
+        <p id="account-test-image-upscale-hint" class="text-xs text-gray-500 dark:text-gray-400">{{ t(supportsImageUpscale ? 'admin.accounts.imageUpscaleHint' : 'admin.accounts.imageNativeNoUpscale') }}</p>
+        <div v-if="imageUpscale && supportsImageUpscale" class="space-y-3" data-testid="image-upscale-fields">
+          <ImageSizeSelector
+            id="account-test-image-upscale-size"
+            :key="`${show}-${account?.id}`"
+            v-model="imageUpscaleSizeInput"
+            :label="t('admin.accounts.imageUpscaleSize')"
+            :hint="t('admin.accounts.imageUpscaleSizeHint')"
+            placeholder="1024x1024 / 1024*1024"
+            :disabled="status === 'connecting'"
+            :valid="isImageUpscaleSizeValid"
+            test-id="image-upscale-size"
+          >
+            <template #extra>
+              <div class="min-w-0 space-y-1.5">
+                <label for="account-test-image-upscale-quality" class="text-sm text-gray-700 dark:text-gray-300">{{ t('admin.accounts.imageUpscaleQuality') }}</label>
+                <Select id="account-test-image-upscale-quality" v-model="imageUpscaleQuality" :options="imageUpscaleQualityOptions" :searchable="false" :aria-label="t('admin.accounts.imageUpscaleQuality')" :disabled="status === 'connecting'" data-testid="image-upscale-quality-select" />
+              </div>
+            </template>
+          </ImageSizeSelector>
+          <div class="min-w-0 max-w-full space-y-1.5" data-testid="image-upscale-model-field">
+            <label for="account-test-image-upscale-model" class="block text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('admin.accounts.imageUpscaleModel') }}</label>
+            <Select id="account-test-image-upscale-model" v-model="imageUpscaleModel" :options="imageUpscaleModelOptions" :searchable="false" dropdown-match-trigger wrap-option-labels class="min-w-0 max-w-full" :aria-label="t('admin.accounts.imageUpscaleModel')" aria-describedby="account-test-image-upscale-model-hint" :disabled="status === 'connecting'" data-testid="image-upscale-model-select" />
+            <p id="account-test-image-upscale-model-hint" class="text-xs text-gray-500 dark:text-gray-400">{{ t('admin.accounts.imageUpscaleModelHint') }}</p>
+          </div>
+          <div class="min-w-0 max-w-full space-y-1.5" data-testid="image-upscale-text-restore-field">
+            <label for="account-test-image-upscale-text-restore" class="block text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('admin.accounts.imageUpscaleTextRestore') }}</label>
+            <Select id="account-test-image-upscale-text-restore" v-model="imageUpscaleTextRestore" :options="imageUpscaleTextRestoreOptions" :searchable="false" dropdown-match-trigger class="min-w-0 max-w-full" :aria-label="t('admin.accounts.imageUpscaleTextRestore')" :disabled="status === 'connecting'" data-testid="image-upscale-text-restore-select" />
+          </div>
+          <div class="flex items-center justify-between gap-3">
+            <label for="account-test-image-upscale-original" class="text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('admin.accounts.imageUpscaleOriginal') }}</label>
+            <Toggle id="account-test-image-upscale-original" v-model="imageUpscaleOriginal" :aria-label="t('admin.accounts.imageUpscaleOriginal')" :disabled="status === 'connecting'" data-testid="image-upscale-original-switch" />
+          </div>
+          <p class="text-xs text-gray-500 dark:text-gray-400">{{ t('admin.accounts.imageUpscaleOriginalHint') }}</p>
+          <div v-if="imageUpscaleOriginal" class="space-y-1.5" data-testid="image-upscale-encoding-fields">
+            <div class="grid grid-cols-1 items-end gap-3 sm:grid-cols-3" data-testid="image-upscale-encoding-row">
+              <div class="min-w-0 space-y-1.5">
+                <label for="account-test-image-upscale-output-format" class="block text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('admin.accounts.imageUpscaleOutputFormat') }}</label>
+                <Select id="account-test-image-upscale-output-format" v-model="imageUpscaleOutputFormat" :options="imageUpscaleOutputFormatOptions" :searchable="false" :disabled="status === 'connecting'" data-testid="image-upscale-output-format-select" />
+              </div>
+              <div class="min-w-0 space-y-1.5">
+                <label for="account-test-image-upscale-output-compression" class="block text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('admin.accounts.imageUpscaleOutputCompression') }}</label>
+                <input id="account-test-image-upscale-output-compression" v-model.number="imageUpscaleOutputCompression" type="number" min="0" max="100" step="1" class="input" :disabled="status === 'connecting' || imageUpscaleOutputFormat === 'png'" :aria-invalid="!isImageUpscaleEncodingValid" aria-describedby="account-test-image-upscale-compression-hint" data-testid="image-upscale-output-compression-input" />
+              </div>
+              <div class="min-w-0 space-y-1.5">
+                <label for="account-test-image-upscale-background" class="block text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('admin.accounts.imageUpscaleBackground') }}</label>
+                <Select id="account-test-image-upscale-background" v-model="imageUpscaleBackground" :options="imageUpscaleBackgroundOptions" :searchable="false" :disabled="status === 'connecting'" aria-describedby="account-test-image-upscale-background-hint" data-testid="image-upscale-background-select" />
+              </div>
+            </div>
+            <p class="text-xs text-gray-500 dark:text-gray-400">
+              <span id="account-test-image-upscale-compression-hint">{{ t(imageUpscaleOutputFormat === 'png' ? 'admin.accounts.imageUpscaleCompressionNotApplicable' : 'admin.accounts.imageUpscaleCompressionHint') }}</span>
+              {{ ' ' }}<span id="account-test-image-upscale-background-hint">{{ t('admin.accounts.imageUpscaleBackgroundHint') }}</span>
+            </p>
+          </div>
         </div>
       </div>
 
@@ -320,33 +489,43 @@
             <span data-testid="test-error" class="min-w-0 whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{{ errorMessage }}</span>
           </div>
         </div>
+      </div>
 
-        <!-- Copy Button -->
-        <button
-          v-if="outputLines.length > 0"
-          @click="copyOutput"
-          class="absolute right-2 top-2 rounded-lg bg-gray-800/80 p-1.5 text-gray-400 opacity-0 transition-all hover:bg-gray-700 hover:text-white group-hover:opacity-100"
-          :title="t('admin.accounts.copyOutput')"
-        >
-          <Icon name="link" size="sm" :stroke-width="2" />
-        </button>
+      <div v-for="collage in referenceCollage ? [referenceCollage] : []" :key="`${referenceCollageVersion}:${collage.url.length}`" data-testid="reference-collage" class="space-y-2">
+        <div class="text-xs font-medium text-gray-600 dark:text-gray-300">
+          {{ t('admin.accounts.referenceCollagePreview') }}
+        </div>
+        <div class="flex justify-center">
+          <div class="overflow-hidden rounded-xl border border-gray-200 bg-white shadow-sm dark:border-dark-500 dark:bg-dark-700">
+            <AccountImageStage :src="collage.url" :alt="t('admin.accounts.referenceCollagePreview')"
+              @open="selectedPreviewImage = collage" @load="onReferenceCollageLoad(collage, $event)" @error="onReferenceCollageError(collage)" />
+            <div class="border-t border-gray-100 px-3 py-1.5 text-xs text-gray-500 dark:border-dark-500 dark:text-gray-300">
+              {{ collage.mimeType || 'image/*' }}<span v-if="collage.dimensions" data-testid="image-natural-size"> · {{ collage.dimensions }}</span>
+              · {{ collage.byteSize === undefined ? t('admin.accounts.imageSizeUnknown') : formatBytes(collage.byteSize) }}
+            </div>
+          </div>
+        </div>
       </div>
 
       <div v-if="generatedImages.length > 0" class="space-y-2">
         <div class="text-xs font-medium text-gray-600 dark:text-gray-300">
           {{ t('admin.accounts.imagePreview') }}
         </div>
-        <div class="flex flex-wrap justify-center gap-3">
+        <div
+          data-testid="generated-images"
+          :class="showImageComparison ? 'grid grid-cols-1 gap-3 sm:grid-cols-2' : 'flex flex-wrap justify-center gap-3'"
+        >
           <div
             v-for="(image, index) in generatedImages"
-            :key="`${image.url}-${index}`"
-            class="group/img relative cursor-pointer overflow-hidden rounded-xl border border-gray-200 bg-white shadow-sm transition hover:border-primary-300 hover:shadow-md dark:border-dark-500 dark:bg-dark-700"
-            @click="previewImageUrl = image.url"
+            :key="`${testGeneration}-${index}`"
+            :class="{ 'min-w-0 w-full': showImageComparison }"
+            class="overflow-hidden rounded-xl border border-gray-200 bg-white shadow-sm dark:border-dark-500 dark:bg-dark-700"
           >
-            <img
-              :src="image.url"
-              :alt="t('admin.accounts.imagePreviewAlt', { index: index + 1 })"
-              class="max-h-[360px] w-full object-contain"
+            <AccountImageStage
+              :src="image.url" :alt="t('admin.accounts.imagePreviewAlt', { index: index + 1 })"
+              :square="showImageComparison" :view="inlineViewFor(image)"
+              @open="selectedPreviewImage = image" @load="onGeneratedImageLoad(image, $event)"
+              @error="image.dimensions = undefined"
             />
             <div class="absolute inset-0 flex items-center justify-center bg-black/0 transition-colors group-hover/img:bg-black/20">
               <Icon name="eye" size="lg" class="text-white opacity-0 drop-shadow-lg transition-opacity group-hover/img:opacity-100" :stroke-width="2" />
@@ -388,28 +567,11 @@
         </div>
       </div>
 
-      <!-- Image Lightbox -->
-      <Teleport to="body">
-        <Transition name="fade">
-          <div
-            v-if="previewImageUrl"
-            class="fixed inset-0 z-[100] flex items-center justify-center bg-black/80 p-4"
-            @click.self="previewImageUrl = ''"
-          >
-            <button
-              class="absolute right-4 top-4 rounded-full bg-black/50 p-2 text-white transition-colors hover:bg-black/70"
-              @click="previewImageUrl = ''"
-            >
-              <Icon name="x" size="lg" :stroke-width="2" />
-            </button>
-            <img
-              :src="previewImageUrl"
-              :alt="t('admin.accounts.imageLightboxAlt')"
-              class="max-h-[90vh] max-w-[90vw] rounded-lg object-contain shadow-2xl"
-            />
-          </div>
-        </Transition>
-      </Teleport>
+      <AccountImageViewer
+        v-if="selectedPreviewImage"
+        :images="previewImages"
+        @close="selectedPreviewImage = undefined"
+      />
 
       <!-- Test Info -->
       <div class="flex items-center justify-between px-1 text-xs text-gray-500 dark:text-gray-400">
@@ -509,6 +671,12 @@ import { isLikelyModelVariant, type ModelAudit } from '@/utils/modelAudit'
 import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import Select from '@/components/common/Select.vue'
+import Toggle from '@/components/common/Toggle.vue'
+import ImageSizeSelector from './ImageSizeSelector.vue'
+import AccountImageViewer from './AccountImageViewer.vue'
+import AccountImageStage from './AccountImageStage.vue'
+import { createImageViewport, type ImageViewport } from '@/composables/useImageViewport'
+import { formatBytes } from '@/utils/format'
 import TextArea from '@/components/common/TextArea.vue'
 import { Icon } from '@/components/icons'
 import { useClipboard } from '@/composables/useClipboard'
@@ -526,9 +694,11 @@ interface OutputLine {
   isResponseHeader?: boolean
 }
 
-interface PreviewMedia {
-  url: string
-  mimeType?: string
+const onGeneratedImageLoad = (image: PreviewMedia, event: Event) => {
+  const element = event.target as HTMLImageElement
+  image.dimensions = element.naturalWidth > 0 && element.naturalHeight > 0
+    ? `${element.naturalWidth}x${element.naturalHeight}`
+    : undefined
 }
 
 const props = defineProps<{
@@ -594,14 +764,80 @@ let modelsRefreshPending = false
 const modelAudit = ref<ModelAudit>({})
 const modelVariant = computed(() => isLikelyModelVariant(modelAudit.value.upstream_model, modelAudit.value.upstream_response_model))
 const generatedImages = ref<PreviewMedia[]>([])
+const inlineViews = new Map<string | PreviewMedia, ImageViewport>()
+const inlineViewFor = (image: PreviewMedia) => {
+  const key = image.imagePairId && image.imageRole ? image.imagePairId : image
+  let view = inlineViews.get(key)
+  if (!view) {
+    view = createImageViewport()
+    inlineViews.set(key, view)
+  }
+  return view
+}
 const generatedAudios = ref<PreviewMedia[]>([])
 const generatedVideos = ref<PreviewMedia[]>([])
-const previewImageUrl = ref('')
+const selectedPreviewImage = ref<PreviewMedia>()
+const referenceCollage = ref<PreviewMedia>()
+const referenceCollageVersion = ref(0)
+const onReferenceCollageLoad = (image: PreviewMedia, event: Event) => {
+  if (image !== referenceCollage.value) return
+  onGeneratedImageLoad(image, event)
+}
+const onReferenceCollageError = (image: PreviewMedia) => {
+  if (image !== referenceCollage.value) return
+  image.dimensions = undefined
+}
+const previewImages = computed(() => selectedPreviewImage.value
+  ? pairedPreviewImages(selectedPreviewImage.value, generatedImages.value)
+  : [])
+const clearReferenceCollage = () => {
+  referenceCollageVersion.value++
+  if (selectedPreviewImage.value === referenceCollage.value) selectedPreviewImage.value = undefined
+  referenceCollage.value = undefined
+}
+watch(status, value => {
+  if (value === 'error' || value === 'idle') {
+    selectedPreviewImage.value = undefined
+    clearReferenceCollage()
+  }
+}, { flush: 'sync' })
 const testMode = ref<'default' | 'compact'>('default')
 const openAIImageTestMode = ref<'image' | 'image_responses'>('image')
 const imageSize = ref('auto')
+const imageUpscale = ref(false)
+const imageUpscaleSizeInput = ref('auto')
+const imageUpscaleSize = computed(() => imageUpscaleSizeInput.value.trim().replace('*', 'x'))
+const imageUpscaleOriginal = ref(false)
+const imageUpscaleOutputFormat = ref('webp')
+const imageUpscaleOutputCompression = ref<number | string>(90)
+const imageUpscaleBackground = ref('auto')
+const imageUpscaleBackgroundOptions = computed(() => ['auto', 'opaque', 'transparent'].map(value => ({
+  value, label: value, disabled: value === 'transparent' && imageUpscaleOutputFormat.value === 'jpeg'
+})))
+const isImageUpscaleEncodingValid = computed(() =>
+  ['png', 'jpeg', 'webp'].includes(imageUpscaleOutputFormat.value) &&
+  (imageUpscaleOutputFormat.value === 'png' || (typeof imageUpscaleOutputCompression.value === 'number' && Number.isInteger(imageUpscaleOutputCompression.value) && imageUpscaleOutputCompression.value >= 0 && imageUpscaleOutputCompression.value <= 100)) &&
+  ['auto', 'opaque', 'transparent'].includes(imageUpscaleBackground.value) &&
+  !(imageUpscaleOutputFormat.value === 'jpeg' && imageUpscaleBackground.value === 'transparent'))
+const imageUpscaleQuality = ref('auto')
+const imageUpscaleQualityOptions = ['auto', 'low', 'medium', 'high'].map(value => ({ value, label: value }))
+const imageUpscaleModel = ref('auto')
+const imageUpscaleModelOptions = computed(() => ['auto', 'realesr-general-x4v3', 'RealESRGAN_x2plus', 'RealESRGAN_x4plus', 'RealESRNet_x4plus'].map(value => ({
+  value, label: value === 'auto' ? t('admin.accounts.imageUpscaleModelAuto') : value
+})))
+const imageUpscaleTextRestore = ref<'off' | 'auto'>('off')
+const imageUpscaleTextRestoreOptions = computed(() => [
+  { value: 'off', label: t('admin.accounts.imageUpscaleTextRestoreOff') },
+  { value: 'auto', label: t('admin.accounts.imageUpscaleTextRestoreAuto') }
+])
+const isImageUpscaleSizeValid = computed(() => {
+  if (/^(?:auto|[124]k)$/.test(imageUpscaleSize.value)) return true
+  if (!/^[1-9][0-9]*x[1-9][0-9]*$/.test(imageUpscaleSize.value)) return false
+  return imageUpscaleSize.value.split('x').every(value => Number(value) <= 4096)
+})
 const imageQuality = ref('auto')
 const imageOutputFormat = ref('png')
+const isImageSizeValid = computed(() => /^(?:auto|[124]k|[1-9][0-9]*x[1-9][0-9]*)$/.test(imageSize.value.trim()))
 const grokTestMode = ref<'text' | 'image' | 'video' | 'search' | 'tts' | 'stt' | 'realtime'>('text')
 const { attachments, isReadingImage, imageFileInput, clearImageUpload, removeAttachment, onImageFileChange, attachmentRequest } = useAccountTestAttachments({
   enabled: () => supportsImageUpload.value && !isNativeSVGOutput.value && status.value !== 'connecting',
@@ -672,6 +908,7 @@ const supportsOpenAIImageTest = computed(() => {
   if (!modelID.startsWith('gpt-image-')) return false
   return props.account?.platform === 'openai'
 })
+
 const canUseOpenAICompactTest = computed(
   () => isOpenAIAccount.value && props.account?.type === 'oauth' && !isOpenAISiwcAccount(props.account) && props.account?.upstream_protocol !== 'excel' && !supportsOpenAIImageTest.value
 )
@@ -909,7 +1146,17 @@ const testModeSummary = computed(() => {
 })
 
 const canStartTest = computed(() => {
-  if (status.value === 'connecting') return false
+  if (!canUseAccountInference(props.account)) return false
+  if (loadingModels.value && (props.account?.platform === 'gemini' || props.account?.platform === 'antigravity')) return false
+  if (geminiImageParametersError.value) return false
+  if (supportsOpenAIImageTest.value && (!isImageSizeValid.value ||
+    !imageQualityOptions.value.some(option => option.value === imageQuality.value) ||
+    !imageOutputFormatOptions.value.some(option => option.value === imageOutputFormat.value) || imageFormatError.value)) return false
+  if (supportsOpenAIImageTest.value && imageUpscale.value && supportsImageUpscale.value && (!isImageUpscaleSizeValid.value ||
+    !imageUpscaleQualityOptions.some(option => option.value === imageUpscaleQuality.value) ||
+    !imageUpscaleModelOptions.value.some(option => option.value === imageUpscaleModel.value) ||
+    (imageUpscaleOriginal.value && !isImageUpscaleEncodingValid.value))) return false
+  if (status.value === 'connecting' || (supportsImageUpload.value && isReadingImage.value)) return false
   if (isGrokAccount.value) {
     if (
       grokTestMode.value === 'search' ||
@@ -975,6 +1222,15 @@ watch(
       testMode.value = 'default'
       openAIImageTestMode.value = 'image'
       imageSize.value = 'auto'
+      imageUpscale.value = false
+      imageUpscaleOriginal.value = false
+      imageUpscaleOutputFormat.value = 'webp'
+      imageUpscaleOutputCompression.value = 90
+      imageUpscaleBackground.value = 'auto'
+      imageUpscaleSizeInput.value = 'auto'
+      imageUpscaleQuality.value = 'auto'
+      imageUpscaleModel.value = 'auto'
+      imageUpscaleTextRestore.value = 'off'
       imageQuality.value = 'auto'
       imageOutputFormat.value = 'png'
       grokTestMode.value = 'text'
@@ -1073,9 +1329,10 @@ const resetState = () => {
   adminHttpStatus.value = undefined
   clearReferenceCollage()
   generatedImages.value = []
+  inlineViews.clear()
   generatedAudios.value = []
   generatedVideos.value = []
-  previewImageUrl.value = ''
+  selectedPreviewImage.value = undefined
 }
 
 const handleClose = () => {
@@ -1157,6 +1414,15 @@ const startTest = async () => {
       prompt: string
       mode?: string
       image_size?: string
+      image_upscale?: boolean
+      image_upscale_size?: string
+      image_upscale_quality?: string
+      image_upscale_model?: string
+      image_upscale_text_restore?: 'auto'
+      image_upscale_original?: boolean
+      image_upscale_output_format?: string
+      image_upscale_output_compression?: number
+      image_upscale_background?: string
       quality?: string
       output_format?: string
       image_data_url?: string
@@ -1169,8 +1435,40 @@ const startTest = async () => {
         ? (testPrompt.value.trim() ? testPrompt.value : '')
         : supportsPromptInput.value ? testPrompt.value.trim() : ''
     }
-    if (isOpenAIAccount.value) {
-      requestBody.mode = testMode.value
+    if (supportsGeminiImageParameters.value) {
+      requestBody.gemini_aspect_ratio = geminiAspectRatio.value
+      if (geminiImageSize.value) requestBody.gemini_image_size = geminiImageSize.value
+    }
+    if (supportsOpenAIImageTest.value) {
+      requestBody.mode = openAIImageTestMode.value
+      requestBody.image_size = imageSize.value.trim()
+      requestBody.image_upscale = supportsImageUpscale.value && imageUpscale.value
+      if (requestBody.image_upscale) {
+        requestBody.image_upscale_size = imageUpscaleSize.value
+        requestBody.image_upscale_quality = imageUpscaleQuality.value
+        requestBody.image_upscale_model = imageUpscaleModel.value
+        if (imageUpscaleTextRestore.value === 'auto') requestBody.image_upscale_text_restore = 'auto'
+        requestBody.image_upscale_original = imageUpscaleOriginal.value
+        if (imageUpscaleOriginal.value) {
+          requestBody.image_upscale_output_format = imageUpscaleOutputFormat.value
+          if (imageUpscaleOutputFormat.value !== 'png') {
+            requestBody.image_upscale_output_compression = Number(imageUpscaleOutputCompression.value)
+          }
+          requestBody.image_upscale_background = imageUpscaleBackground.value
+        }
+      }
+      requestBody.quality = imageQuality.value
+      requestBody.output_format = imageOutputFormat.value
+      if (isGIFOutput.value) {
+        if (imageFrameCount.value !== '') requestBody.frame_count = Number(imageFrameCount.value)
+        if (imageFrameDuration.value !== '') requestBody.frame_duration_ms = Number(imageFrameDuration.value)
+      }
+      if (isNativeSVGOutput.value && imageSVGModel.value.trim()) {
+        requestBody.svg = { model: imageSVGModel.value.trim() }
+        if (imageSVGReasoningEffort.value) requestBody.svg.reasoning = { effort: imageSVGReasoningEffort.value }
+      }
+    } else if (canUseOpenAICompactTest.value || isOpenAISiwcAccount(props.account)) {
+      requestBody.mode = isOpenAISiwcAccount(props.account) ? 'default' : testMode.value
     }
     if (isGrokAccount.value) {
       // Always send explicit Grok mode. search/tts/stt/realtime are standalone
@@ -1268,9 +1566,12 @@ const startTest = async () => {
         if (generation !== testGeneration) { await reader.cancel(); return }
         if (done) {
           // A final SSE frame may not include a trailing newline.
+          consumeChunk(decoder.decode())
+          if (lineParts.length) processSSELine(lineParts.join(''))
           break
         }
 
+        consumeChunk(decoder.decode(value, { stream: true }))
       }
       if (!sawCompletion && status.value !== 'error') {
         flushStreamingContent()
@@ -1371,12 +1672,16 @@ const handleEvent = (event: ModelAudit & UpstreamErrorDetails & {
       }
       break
 
+    case 'reference_collage':
+      if (status.value !== 'error' && typeof event.image_url === 'string' && /^data:image\/[\w.+-]+;base64,/.test(event.image_url)) {
+        clearReferenceCollage()
+        referenceCollage.value = imagePreviewMetadata(event.image_url, event)
+      }
+      break
+
     case 'image':
       if (event.image_url) {
-        generatedImages.value.push({
-          url: event.image_url,
-          mimeType: event.mime_type
-        })
+        generatedImages.value.push(imagePreviewMetadata(event.image_url, event))
         addLine(t('admin.accounts.imageReceived', { count: generatedImages.value.length }), 'text-purple-300')
       }
       break

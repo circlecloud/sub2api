@@ -96,6 +96,7 @@ func TestProvideAdminSettingHandlerInjectsOpenAIModelListService(t *testing.T) {
 		nil,
 		nil,
 		service.NewOpenAIExcelModelListService(adminSvc, service.NewSettingService(nil, &config.Config{}), nil),
+		nil,
 	)
 
 	require.NotNil(t, settingHandler)

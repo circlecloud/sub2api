@@ -18,6 +18,50 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func TestAccountTestOptionsImageUpscaleTextRestore(t *testing.T) {
+	for _, value := range []string{"off", "auto", ""} {
+		t.Run(value, func(t *testing.T) {
+			task := &OpenAIImageTask{}
+			err := (AccountTestOptions{ImageUpscaleTextRestore: &value}).ApplyImageUpscaleEncoding(task)
+			if value == "" {
+				require.ErrorContains(t, err, "image_upscale_text_restore")
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, value, task.imageUpscaleOptions.TextRestore)
+			}
+		})
+	}
+}
+
+func TestAccountTestOptionsImageUpscaleOriginal(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		opts            AccountTestOptions
+		wantOriginal    bool
+		wantFormat      string
+		wantCompression int
+		wantBackground  string
+	}{
+		{"compatible defaults", AccountTestOptions{}, false, "webp", 90, "auto"},
+		{"explicit compatible", AccountTestOptions{ImageUpscaleOriginal: new(false)}, false, "webp", 90, "auto"},
+		{"original defaults", AccountTestOptions{ImageUpscaleOriginal: new(true)}, true, "webp", 90, "auto"},
+		{"explicit zero", AccountTestOptions{ImageUpscaleOriginal: new(true), ImageUpscaleOutputCompression: new(0)}, true, "webp", 0, "auto"},
+		{"png transparency", AccountTestOptions{ImageUpscaleOriginal: new(true), ImageUpscaleOutputFormat: new("png"), ImageUpscaleBackground: new("transparent")}, true, "png", 90, "transparent"},
+		{"jpeg opaque", AccountTestOptions{ImageUpscaleOriginal: new(true), ImageUpscaleOutputFormat: new("jpeg"), ImageUpscaleOutputCompression: new(100), ImageUpscaleBackground: new("opaque")}, true, "jpeg", 100, "opaque"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := &OpenAIImageTask{imageUpscaleSize: "2k", imageUpscaleQuality: "high"}
+			require.NoError(t, tc.opts.ApplyImageUpscaleEncoding(task))
+			require.Equal(t, tc.wantOriginal, task.imageUpscaleOriginal)
+			require.Equal(t, tc.wantFormat, task.imageUpscaleOptions.OutputFormat)
+			require.Equal(t, tc.wantCompression, *task.imageUpscaleOptions.OutputCompression)
+			require.Equal(t, tc.wantBackground, task.imageUpscaleOptions.Background)
+			require.Equal(t, "2k", task.imageUpscaleSize)
+			require.Equal(t, "high", task.imageUpscaleQuality)
+		})
+	}
+}
+
 func TestAccountTestService_OpenAIImageFireFlyUsesNativeRouteWithoutOpenAIAccessToken(t *testing.T) {
 	withTestFireFlyBFPDeviceMinter(t)
 	gin.SetMode(gin.TestMode)

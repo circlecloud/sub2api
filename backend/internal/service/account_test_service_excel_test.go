@@ -2,12 +2,14 @@ package service
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -74,6 +76,100 @@ func TestExcelConnectionImageModes(t *testing.T) {
 			require.Contains(t, rec.Body.String(), `"success":true`)
 			require.Contains(t, rec.Body.String(), excelImageTestPNGBase64)
 		})
+	}
+}
+
+func TestExcelConnectionImageModesUpscaleModel(t *testing.T) {
+	output := upscaleWebP(t, 2, 2)
+	for _, mode := range []string{AccountTestModeImage, AccountTestModeImageResponses} {
+		for _, originalMode := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/original=%t", mode, originalMode), func(t *testing.T) {
+				var dispatches atomic.Int32
+				dispatcher := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if postprocessLegacyProbe(w, r) {
+						return
+					}
+					dispatches.Add(1)
+					require.NoError(t, r.ParseMultipartForm(1<<20))
+					defer r.MultipartForm.RemoveAll()
+					require.Equal(t, "RealESRNet_x4plus", r.FormValue("model"))
+					require.Equal(t, "medium", r.FormValue("quality"))
+					require.Equal(t, "auto", r.FormValue("size"))
+					file, header, err := r.FormFile("image")
+					require.NoError(t, err)
+					defer file.Close()
+					if originalMode {
+						require.Equal(t, "image/png", header.Header.Get("Content-Type"))
+						data, err := io.ReadAll(file)
+						require.NoError(t, err)
+						require.Equal(t, excelImageTestPNGBase64, base64.StdEncoding.EncodeToString(data))
+					} else {
+						require.Equal(t, "image/webp", header.Header.Get("Content-Type"))
+					}
+					w.Header().Set("Content-Type", "image/webp")
+					_, _ = w.Write(output)
+				}))
+				defer dispatcher.Close()
+				upscale, _ := newUpscaleFixture(t, dispatcher.URL)
+				child, parent := excelImageAccountFixture(), excelTestParent()
+				repo := &excelRuntimeProbeRepo{parent: parent, child: child}
+				transport := &excelTestHTTP{do: func(req *http.Request, _ string, id int64, concurrency int) (*http.Response, error) {
+					require.Equal(t, parent.ID, id)
+					require.Equal(t, parent.Concurrency, concurrency)
+					require.Equal(t, excelImagesEndpointPrefix+"generations", req.URL.Path)
+					for key := range req.Header {
+						require.False(t, IsOpenAIImageUpscaleHeader(key), key)
+					}
+					body, err := io.ReadAll(req.Body)
+					require.NoError(t, err)
+					require.NotContains(t, string(body), "RealESRNet_x4plus")
+					require.NotContains(t, string(body), "image_upscale")
+					return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(excelImageResponseFixture(`{"input_tokens":1,"output_tokens":2}`)))}, nil
+				}}
+				gateway := excelImageServiceFixture(transport)
+				gateway.SetImageUpscaleService(upscale)
+				svc := &AccountTestService{accountRepo: repo, httpUpstream: transport, openaiGatewayService: gateway}
+				c, rec := excelTestContext("{}")
+				c.Request.Header.Set("X-Image-Upscale-Model", "invalid-inbound-model")
+				opts := AccountTestOptions{ImageSize: "auto", ImageUpscale: new(true), ImageUpscaleSize: "auto", ImageUpscaleQuality: "medium", ImageUpscaleModel: "RealESRNet_x4plus", ImageUpscaleOriginal: new(originalMode)}
+				require.NoError(t, svc.TestAccountConnection(c, child.ID, "gpt-image-2", "draw a cat", mode, opts))
+				require.Equal(t, 1, transport.calls)
+				require.EqualValues(t, 1, dispatches.Load())
+				events := parseAccountTestImageModeEvents(t, rec.Body.String())
+				require.Zero(t, countAccountTestImageModeEvents(events, "error"))
+				require.Equal(t, 1, countAccountTestImageModeEvents(events, "test_complete"))
+				require.Equal(t, 2, countAccountTestImageModeEvents(events, "image"))
+				var previewEvent, imageEvent TestEvent
+				for _, event := range events {
+					if event.Type != "image" {
+						continue
+					}
+					switch event.ImageRole {
+					case "original":
+						previewEvent = event
+					case "upscaled":
+						imageEvent = event
+					}
+				}
+				require.NotEmpty(t, previewEvent.ImagePairID)
+				require.Equal(t, previewEvent.ImagePairID, imageEvent.ImagePairID)
+				previewData, previewMIME, err := decodeAccountTestDataURL(previewEvent.ImageURL)
+				require.NoError(t, err)
+				require.Equal(t, "image/png", previewMIME)
+				require.Equal(t, excelImageTestPNGBase64, base64.StdEncoding.EncodeToString(previewData))
+				data, mime, err := decodeAccountTestDataURL(imageEvent.ImageURL)
+				require.NoError(t, err)
+				img, _ := postprocessDecode(t, OpenAIImageArtifact{B64JSON: base64.StdEncoding.EncodeToString(data)})
+				require.Equal(t, 2, img.Bounds().Dx())
+				require.Equal(t, 2, img.Bounds().Dy())
+				if originalMode {
+					require.Equal(t, "image/webp", mime)
+					require.Equal(t, output, data)
+				} else {
+					require.Equal(t, "image/png", mime)
+				}
+			})
+		}
 	}
 }
 

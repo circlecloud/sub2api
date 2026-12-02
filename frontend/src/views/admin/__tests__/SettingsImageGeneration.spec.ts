@@ -1,3 +1,4 @@
+import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, h } from 'vue'
 import SettingsImageGeneration from '../SettingsImageGeneration.vue'
@@ -5,8 +6,10 @@ import AdobeExperienceCloudIcon from '@/components/common/AdobeExperienceCloudIc
 import Icon from '@/components/icons/Icon.vue'
 import type { OpenAIChatImageObjectStorageSettings } from '@/api/admin/settings'
 
+const { saveFireFly, saveUpscale, saveObjectStorage } = vi.hoisted(() => ({ saveFireFly: vi.fn(), saveUpscale: vi.fn(), saveObjectStorage: vi.fn() }))
 vi.mock('vue-i18n', async () => ({ ...await vi.importActual<typeof import('vue-i18n')>('vue-i18n'), useI18n: () => ({ t: (key: string) => key }) }))
 const FireFlyStub = defineComponent({ setup(_, { expose }) { expose({ saveFireFlySettings: saveFireFly }); return () => h('div', 'firefly') } })
+const UpscaleStub = defineComponent({ setup(_, { expose }) { expose({ saveSettings: saveUpscale }); return () => h('div', 'upscale') } })
 function mountView(attachTo?: HTMLElement) {
   return mount(SettingsImageGeneration, {
     attachTo,

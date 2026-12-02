@@ -19,6 +19,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -1484,17 +1485,30 @@ func buildOpenAIImagesURL(base string, endpoint string) string {
 
 func rewriteOpenAIImagesModel(body []byte, contentType string, model string) ([]byte, string, error) {
 	model = strings.TrimSpace(model)
-	if model == "" {
-		return body, contentType, nil
-	}
 	mediaType, _, err := mime.ParseMediaType(contentType)
 	if err == nil && strings.EqualFold(mediaType, "multipart/form-data") {
 		rewrittenBody, rewrittenType, rewriteErr := rewriteOpenAIImagesMultipartModel(body, contentType, model)
 		return rewrittenBody, rewrittenType, rewriteErr
 	}
-	rewritten, err := sjson.SetBytes(body, "model", model)
-	if err != nil {
-		return nil, "", fmt.Errorf("rewrite image request model: %w", err)
+	rewritten := body
+	if model != "" {
+		rewritten, err = sjson.SetBytes(rewritten, "model", model)
+		if err != nil {
+			return nil, "", fmt.Errorf("rewrite image request model: %w", err)
+		}
+	}
+	// GPT Image always returns base64; response_format is a downstream preference.
+	if IsGPTImageGenerationModel(model) {
+		rewritten, err = sjson.DeleteBytes(rewritten, "response_format")
+		if err != nil {
+			return nil, "", fmt.Errorf("rewrite image request response_format: %w", err)
+		}
+	}
+	if imageUpscaleTierEdge(gjson.GetBytes(rewritten, "size").String()) > 0 {
+		rewritten, err = sjson.SetBytes(rewritten, "size", "auto")
+		if err != nil {
+			return nil, "", fmt.Errorf("rewrite image request size: %w", err)
+		}
 	}
 	return rewritten, contentType, nil
 }
@@ -1524,6 +1538,10 @@ func rewriteOpenAIImagesMultipartModel(body []byte, contentType string, model st
 		}
 
 		formName := strings.TrimSpace(part.FormName())
+		if formName == "response_format" && part.FileName() == "" && IsGPTImageGenerationModel(model) {
+			_ = part.Close()
+			continue
+		}
 		partHeader := cloneMultipartHeader(part.Header)
 		target, err := writer.CreatePart(partHeader)
 		if err != nil {
@@ -1531,13 +1549,27 @@ func rewriteOpenAIImagesMultipartModel(body []byte, contentType string, model st
 			return nil, "", fmt.Errorf("create multipart part: %w", err)
 		}
 
-		if formName == "model" && part.FileName() == "" {
+		if formName == "model" && part.FileName() == "" && model != "" {
 			if _, err := target.Write([]byte(model)); err != nil {
 				_ = part.Close()
 				return nil, "", fmt.Errorf("rewrite multipart model: %w", err)
 			}
 			modelWritten = true
 			_ = part.Close()
+			continue
+		}
+		if formName == "size" && part.FileName() == "" {
+			value, readErr := io.ReadAll(part)
+			_ = part.Close()
+			if readErr != nil {
+				return nil, "", readErr
+			}
+			if imageUpscaleTierEdge(string(value)) > 0 {
+				value = []byte("auto")
+			}
+			if _, err := target.Write(value); err != nil {
+				return nil, "", err
+			}
 			continue
 		}
 		if _, err := io.Copy(target, part); err != nil {
@@ -1547,7 +1579,7 @@ func rewriteOpenAIImagesMultipartModel(body []byte, contentType string, model st
 		_ = part.Close()
 	}
 
-	if !modelWritten {
+	if !modelWritten && model != "" {
 		if err := writer.WriteField("model", model); err != nil {
 			return nil, "", fmt.Errorf("append multipart model field: %w", err)
 		}
@@ -1601,6 +1633,22 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 	account *Account,
 	nativeAttempts ...*openAIImageNativeAttempt,
 ) (OpenAIUsage, int, []string, *int, error) {
+	var native *openAIImageNativeAttempt
+	if len(nativeAttempts) > 0 {
+		native = nativeAttempts[0]
+	}
+	downstreamMu := &sync.Mutex{}
+	var previewEmitter *openAIImagePreviewEmitter
+	if native != nil && native.task != nil && native.task.imagePostProcessor != nil && native.task.imagePostProcessor.preview != nil {
+		previewEmitter = native.task.imagePostProcessor.preview
+		downstreamMu = previewEmitter.mu
+	}
+	writerSize := func() int {
+		downstreamMu.Lock()
+		defer downstreamMu.Unlock()
+		return max(c.Writer.Size(), 0)
+	}
+	downstreamMu.Lock()
 	responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
 	if direct != nil || contentType == "" {
@@ -1608,16 +1656,35 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 	}
 	c.Status(resp.StatusCode)
 	c.Header("Content-Type", contentType)
+	downstreamMu.Unlock()
 
 	flusher, ok := c.Writer.(http.Flusher)
 	if !ok {
 		return OpenAIUsage{}, 0, nil, nil, fmt.Errorf("streaming is not supported by response writer")
 	}
 
+	writeEvent := func(eventType string, body []byte) error {
+		downstreamMu.Lock()
+		defer downstreamMu.Unlock()
+		if previewEmitter != nil && previewEmitter.disconnected {
+			return context.Canceled
+		}
+		err := s.writeOpenAIImagesStreamEvent(c, flusher, eventType, body)
+		if err != nil && previewEmitter != nil {
+			previewEmitter.disconnect()
+		}
+		return err
+	}
 	usage := OpenAIUsage{}
 	imageCounter := newOpenAIImageOutputCounter()
 	var firstTokenMs *int
 	clientDisconnected := false
+	var imagePostProcessor *openAIImageStreamPostProcessor
+	cancelPostProcessing := func() {
+		if imagePostProcessor != nil {
+			imagePostProcessor.task.imagePostProcessor.Cancel()
+		}
+	}
 	requestDone := c.Request.Context().Done()
 	observeCancellation := func() {
 		downstreamMu.Lock()
@@ -1625,10 +1692,20 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 		downstreamMu.Unlock()
 		if c.Request.Context().Err() != nil || previewDisconnected {
 			clientDisconnected = true
+			cancelPostProcessing()
 			requestDone = nil // Continue draining without spinning on a closed channel.
 		}
 	}
 	var usagePresence openAIImageUsagePresence
+	if native != nil && native.task != nil {
+		imagePostProcessor = newOpenAIImageStreamPostProcessor(native.task, s.openAIChatImageObjectStorage)
+		if imagePostProcessor != nil {
+			imagePostProcessor.preserveNativeBase64 = true
+		}
+		stopCancel := context.AfterFunc(c.Request.Context(), cancelPostProcessing)
+		defer stopCancel()
+	}
+	startSize := writerSize()
 	knownHeartbeatBytes := c.GetInt(openAIImageNativeHeartbeatBytesKey)
 	heartbeatBytes := 0
 	defer func() {
@@ -1778,13 +1855,39 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 			eventType = strings.Replace(eventType, "image_generation.", "image_edit.", 1)
 			dataBytes, _ = sjson.SetBytes(dataBytes, "type", eventType)
 		}
+		if imagePostProcessor != nil && !clientDisconnected {
+			rewritten := imagePostProcessor.Rewrite(string(dataBytes), func(preview string) error {
+				observeCancellation()
+				if clientDisconnected {
+					return context.Canceled
+				}
+				err := writeEvent(gjson.Get(preview, "type").String(), []byte(preview))
+				if err != nil {
+					clientDisconnected = true
+					cancelPostProcessing()
+				} else {
+					native.businessOutput = true
+					streamImageOutputWritten = true
+					lastDownstreamWriteAt = time.Now()
+				}
+				return err
+			})
+			atomic.StoreInt64(&lastReadAt, time.Now().UnixNano())
+			observeCancellation()
+			if rewritten == "" {
+				return
+			}
+			dataBytes = []byte(rewritten)
+		}
 		if direct.ResponseFormat == "url" {
 			b64 := gjson.GetBytes(dataBytes, "b64_json").String()
 			format := gjson.GetBytes(dataBytes, "output_format").String()
 			if format == "" {
 				format = direct.OutputFormat
 			}
-			dataBytes = codexDirectImageURL(dataBytes, "", format)
+			if imagePostProcessor == nil || imagePostProcessor.task.imagePostProcessor == nil || gjson.GetBytes(dataBytes, "url").String() == "" {
+				dataBytes = codexDirectImageURL(dataBytes, "", format)
+			}
 			// 既有流式契约在 url 模式同时保留 b64_json。
 			if b64 != "" {
 				dataBytes, _ = sjson.SetBytes(dataBytes, "b64_json", b64)
@@ -1799,6 +1902,7 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 			}
 			if err := writeEvent(eventType, dataBytes); err != nil {
 				clientDisconnected = true
+				cancelPostProcessing()
 			} else {
 				lastDownstreamWriteAt = time.Now()
 			}
@@ -1950,7 +2054,6 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 			return false
 		}
 	}
-	var lastReadAt int64
 	atomic.StoreInt64(&lastReadAt, time.Now().UnixNano())
 	go func() {
 		defer close(events)
@@ -2051,8 +2154,15 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 			if clientDisconnected || time.Since(lastDownstreamWriteAt) < keepaliveInterval {
 				continue
 			}
-			if _, writeErr := io.WriteString(c.Writer, ":\n\n"); writeErr != nil {
+			downstreamMu.Lock()
+			n, writeErr := io.WriteString(c.Writer, ":\n\n")
+			if writeErr == nil && n == 3 {
+				flusher.Flush()
+			}
+			downstreamMu.Unlock()
+			if writeErr != nil || n != 3 {
 				clientDisconnected = true
+				cancelPostProcessing()
 				logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Images stream client disconnected during keepalive, continue draining upstream for billing")
 				continue
 			}
