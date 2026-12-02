@@ -274,7 +274,7 @@ func (s *RedeemCodeRepoSuite) TestBatchUpdate_PartialFieldsAndClear() {
 		Status:    &status,
 		ExpiresAt: service.NullableTimeUpdate{Set: true, Value: &expiresAt},
 		Notes:     &notes,
-		GroupID:   service.NullableInt64Update{Set: true, Value: &groupID},
+		GroupID:   service.RedeemNullableInt64Update{Set: true, Value: &groupID},
 	})
 	s.Require().NoError(err)
 	s.Require().Equal(int64(2), updated)
@@ -305,7 +305,7 @@ func (s *RedeemCodeRepoSuite) TestBatchUpdate_PartialFieldsAndClear() {
 
 	updated, err = s.repo.BatchUpdate(s.ctx, []int64{codeA.ID}, service.RedeemCodeBatchUpdateFields{
 		ExpiresAt: service.NullableTimeUpdate{Set: true},
-		GroupID:   service.NullableInt64Update{Set: true},
+		GroupID:   service.RedeemNullableInt64Update{Set: true},
 	})
 	s.Require().NoError(err)
 	s.Require().Equal(int64(1), updated)

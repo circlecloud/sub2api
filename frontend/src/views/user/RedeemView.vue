@@ -236,50 +236,31 @@
                 <div
                   :class="[
                     'flex h-10 w-10 items-center justify-center rounded-xl',
-                    isBalanceType(item.type)
-                      ? item.value >= 0
-                        ? 'bg-emerald-100 dark:bg-emerald-900/30'
-                        : 'bg-red-100 dark:bg-red-900/30'
-                      : isSubscriptionType(item.type)
-                        ? 'bg-purple-100 dark:bg-purple-900/30'
-                        : item.value >= 0
-                          ? 'bg-blue-100 dark:bg-blue-900/30'
-                          : 'bg-orange-100 dark:bg-orange-900/30'
+                    toneBgClass(getHistoryDisplay(item).tone)
                   ]"
                 >
-                  <!-- 余额类型图标 -->
                   <Icon
-                    v-if="isBalanceType(item.type)"
-                    name="dollar"
+                    :name="getHistoryDisplay(item).icon"
                     size="md"
-                    :class="
-                      item.value >= 0
-                        ? 'text-emerald-600 dark:text-emerald-400'
-                        : 'text-red-600 dark:text-red-400'
-                    "
-                  />
-                  <!-- 订阅类型图标 -->
-                  <Icon
-                    v-else-if="isSubscriptionType(item.type)"
-                    name="badge"
-                    size="md"
-                    class="text-purple-600 dark:text-purple-400"
-                  />
-                  <!-- 并发类型图标 -->
-                  <Icon
-                    v-else
-                    name="bolt"
-                    size="md"
-                    :class="
-                      item.value >= 0
-                        ? 'text-blue-600 dark:text-blue-400'
-                        : 'text-orange-600 dark:text-orange-400'
-                    "
+                    :class="toneTextClass(getHistoryDisplay(item).tone)"
                   />
                 </div>
                 <div>
-                  <p class="text-sm font-medium text-gray-900 dark:text-white">
-                    {{ getHistoryItemTitle(item) }}
+                  <div class="flex items-center gap-1.5">
+                    <p class="text-sm font-medium text-gray-900 dark:text-white">
+                      {{ getHistoryDisplay(item).title }}
+                    </p>
+                    <RedeemQuotaEventTooltip
+                      v-if="getHistoryDisplay(item).tooltip"
+                      :type="getHistoryTooltipType(item)"
+                      :notes="item.notes"
+                      :value="item.value"
+                      :validity-days="item.validity_days"
+                      :group-name="getHistoryTooltipGroupName(item)"
+                    />
+                  </div>
+                  <p v-if="getHistoryDisplay(item).subtitle" class="text-xs text-gray-500 dark:text-dark-400">
+                    {{ getHistoryDisplay(item).subtitle }}
                   </p>
                   <p class="text-xs text-gray-500 dark:text-dark-400">
                     {{ formatDateTime(item.used_at) }}
@@ -290,36 +271,21 @@
                 <p
                   :class="[
                     'text-sm font-semibold',
-                    isBalanceType(item.type)
-                      ? item.value >= 0
-                        ? 'text-emerald-600 dark:text-emerald-400'
-                        : 'text-red-600 dark:text-red-400'
-                      : isSubscriptionType(item.type)
-                        ? 'text-purple-600 dark:text-purple-400'
-                        : item.value >= 0
-                          ? 'text-blue-600 dark:text-blue-400'
-                          : 'text-orange-600 dark:text-orange-400'
+                    toneTextClass(getHistoryDisplay(item).tone)
                   ]"
                 >
-                  {{ formatHistoryValue(item) }}
+                  {{ getHistoryDisplay(item).valueText }}
+                </p>
+                <p v-if="getHistoryDisplay(item).rightLabel" class="text-xs text-gray-400 dark:text-dark-500">
+                  {{ getHistoryDisplay(item).rightLabel }}
                 </p>
                 <p
-                  v-if="!isAdminAdjustment(item.type)"
+                  v-else-if="!getHistoryDisplay(item).rightLabel"
                   class="font-mono text-xs text-gray-400 dark:text-dark-500"
                 >
                   {{ item.code.slice(0, 8) }}...
                 </p>
-                <p v-else class="text-xs text-gray-400 dark:text-dark-500">
-                  {{ t('redeem.adminAdjustment') }}
-                </p>
-                <!-- Display notes for admin adjustments -->
-                <p
-                  v-if="item.notes"
-                  class="mt-1 text-xs text-gray-500 dark:text-dark-400 italic max-w-[200px] truncate"
-                  :title="item.notes"
-                >
-                  {{ item.notes }}
-                </p>
+
               </div>
             </div>
           </div>
@@ -374,7 +340,9 @@ import { useSubscriptionStore } from '@/stores/subscriptions'
 import { redeemAPI, authAPI, type RedeemHistoryItem } from '@/api'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import Icon from '@/components/icons/Icon.vue'
+import RedeemQuotaEventTooltip from '@/components/redeem/RedeemQuotaEventTooltip.vue'
 import { formatDateTime } from '@/utils/format'
+import { getRedeemHistoryDisplay } from '@/utils/redeemHistoryDisplay'
 
 const { t } = useI18n()
 const authStore = useAuthStore()
@@ -407,45 +375,37 @@ let loadedHistoryPageSize = 20
 const contactInfo = ref('')
 
 // Helper functions for history display
-const isBalanceType = (type: string) => {
-  return type === 'balance' || type === 'admin_balance'
-}
+const getHistoryDisplay = (item: RedeemHistoryItem) => getRedeemHistoryDisplay(item, t, { mode: 'user-history' })
+const getHistoryTooltipType = (item: RedeemHistoryItem) => getHistoryDisplay(item).tooltip?.type || 'subscription'
+const getHistoryTooltipGroupName = (item: RedeemHistoryItem) => getHistoryDisplay(item).tooltip?.groupName || null
 
-const isSubscriptionType = (type: string) => {
-  return type === 'subscription'
-}
-
-const isAdminAdjustment = (type: string) => {
-  return type === 'admin_balance' || type === 'admin_concurrency'
-}
-
-const getHistoryItemTitle = (item: RedeemHistoryItem) => {
-  if (item.type === 'balance') {
-    return t('redeem.balanceAddedRedeem')
-  } else if (item.type === 'admin_balance') {
-    return item.value >= 0 ? t('redeem.balanceAddedAdmin') : t('redeem.balanceDeductedAdmin')
-  } else if (item.type === 'concurrency') {
-    return t('redeem.concurrencyAddedRedeem')
-  } else if (item.type === 'admin_concurrency') {
-    return item.value >= 0 ? t('redeem.concurrencyAddedAdmin') : t('redeem.concurrencyReducedAdmin')
-  } else if (item.type === 'subscription') {
-    return t('redeem.subscriptionAssigned')
+const toneBgClass = (tone: string) => {
+  switch (tone) {
+    case 'success':
+      return 'bg-emerald-100 dark:bg-emerald-900/30'
+    case 'danger':
+      return 'bg-red-100 dark:bg-red-900/30'
+    case 'warning':
+      return 'bg-orange-100 dark:bg-orange-900/30'
+    case 'primary':
+      return 'bg-blue-100 dark:bg-blue-900/30'
+    default:
+      return 'bg-gray-100 dark:bg-dark-700'
   }
-  return t('common.unknown')
 }
 
-const formatHistoryValue = (item: RedeemHistoryItem) => {
-  if (isBalanceType(item.type)) {
-    const sign = item.value >= 0 ? '+' : ''
-    return `${sign}$${item.value.toFixed(2)}`
-  } else if (isSubscriptionType(item.type)) {
-    // 订阅类型显示有效天数和分组名称
-    const days = item.validity_days || Math.round(item.value)
-    const groupName = item.group?.name || ''
-    return groupName ? `${days}${t('redeem.days')} - ${groupName}` : `${days}${t('redeem.days')}`
-  } else {
-    const sign = item.value >= 0 ? '+' : ''
-    return `${sign}${item.value} ${t('redeem.requests')}`
+const toneTextClass = (tone: string) => {
+  switch (tone) {
+    case 'success':
+      return 'text-emerald-600 dark:text-emerald-400'
+    case 'danger':
+      return 'text-red-600 dark:text-red-400'
+    case 'warning':
+      return 'text-orange-600 dark:text-orange-400'
+    case 'primary':
+      return 'text-blue-600 dark:text-blue-400'
+    default:
+      return 'text-gray-600 dark:text-gray-400'
   }
 }
 
