@@ -390,6 +390,40 @@ func TestOpenAIExcelProtocolRepairDefaultsAndParsing(t *testing.T) {
 	require.Nil(t, copied.OpenAIExcelProtocolRepairEnabled)
 }
 
+func TestOpenAIExcelCapturePersistenceAndColdStart(t *testing.T) {
+	gatewayForwardingCache.Store((*cachedGatewayForwardingSettings)(nil))
+	t.Cleanup(func() { gatewayForwardingCache.Store((*cachedGatewayForwardingSettings)(nil)) })
+	repo := &gatewayForwardingSettingRepoStub{values: make(map[string]string)}
+	settings := NewSettingService(repo, &config.Config{})
+	assertGates := func(instance *SettingService, wantText, wantImage bool) {
+		t.Helper()
+		text, image := instance.GetOpenAIExcelCaptureSettings(t.Context())
+		require.Equal(t, wantText, text)
+		require.Equal(t, wantImage, image)
+	}
+	assertGates(settings, false, false)
+	stale, err := settings.GetAllSettings(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, settings.UpdateOpenAISettingsWithAdditionalUpdates(t.Context(), stale, map[string]string{
+		SettingKeyOpenAIExcelCaptureTextEnabled: "true",
+	}))
+	assertGates(settings, true, false)
+	require.NoError(t, settings.UpdateOpenAISettingsWithAdditionalUpdates(t.Context(), stale, map[string]string{
+		SettingKeyOpenAIExcelCaptureImageEnabled: "true",
+	}))
+	assertGates(settings, true, true)
+	require.NoError(t, settings.UpdateSettings(t.Context(), stale))
+	assertGates(settings, true, true)
+
+	gatewayForwardingCache.Store((*cachedGatewayForwardingSettings)(nil))
+	restarted := NewSettingService(repo, &config.Config{})
+	assertGates(restarted, true, true)
+	require.NoError(t, restarted.UpdateOpenAISettingsWithAdditionalUpdates(t.Context(), stale, map[string]string{
+		SettingKeyOpenAIExcelCaptureTextEnabled: "false",
+	}))
+	assertGates(restarted, false, true)
+}
+
 func TestOpenAIExcelProtocolRepairPersistenceAndSnapshots(t *testing.T) {
 	for _, entry := range []string{"general", "openai"} {
 		t.Run(entry, func(t *testing.T) {

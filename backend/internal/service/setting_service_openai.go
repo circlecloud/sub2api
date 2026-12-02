@@ -174,6 +174,8 @@ func applyOpenAISettingsFromMap(result *SystemSettings, settings map[string]stri
 	result.OpenAIExcelToolFilterSet = false
 	protocolRepairEnabled := excel.ProtocolRepairEnabled
 	result.OpenAIExcelProtocolRepairEnabled = &protocolRepairEnabled
+	result.OpenAIExcelCaptureTextEnabled = excel.CaptureTextEnabled
+	result.OpenAIExcelCaptureImageEnabled = excel.CaptureImageEnabled
 	result.OpenAIExcelFastBillingEnabled = excel.FastBillingEnabled
 	result.OpenAIExcelFastBillingModels = excel.FastBillingModels
 	result.OpenAIExcelFreeModels = excel.FreeModels
@@ -303,6 +305,8 @@ func copyOpenAISettings(target *SystemSettings, source *SystemSettings) {
 		target.OpenAIExcelToolFilter = &value
 	}
 	target.OpenAIExcelToolFilterSet = false
+	target.OpenAIExcelCaptureTextEnabled = source.OpenAIExcelCaptureTextEnabled
+	target.OpenAIExcelCaptureImageEnabled = source.OpenAIExcelCaptureImageEnabled
 	if source.OpenAIExcelProtocolRepairEnabled != nil {
 		value := *source.OpenAIExcelProtocolRepairEnabled
 		target.OpenAIExcelProtocolRepairEnabled = &value
@@ -515,6 +519,14 @@ func (s *SettingService) UpdateOpenAISettingsWithAdditionalUpdates(ctx context.C
 		}
 		updates[key] = value
 	}
+	// Serialize explicit writes through publication. The two keys stay independent
+	// in storage, so requests that omit one cannot overwrite it with an old value.
+	_, writesTextCapture := updates[SettingKeyOpenAIExcelCaptureTextEnabled]
+	_, writesImageCapture := updates[SettingKeyOpenAIExcelCaptureImageEnabled]
+	if writesTextCapture || writesImageCapture {
+		s.openAIExcelCaptureWriteMu.Lock()
+		defer s.openAIExcelCaptureWriteMu.Unlock()
+	}
 	previousSettings, err := s.GetAllSettings(ctx)
 	if err != nil {
 		return err
@@ -525,6 +537,9 @@ func (s *SettingService) UpdateOpenAISettingsWithAdditionalUpdates(ctx context.C
 	s.refreshOpenAIExcelToolFilterAfterWrite(ctx, updates)
 	if previousSettings == nil {
 		previousSettings = &SystemSettings{}
+	}
+	if writesTextCapture || writesImageCapture {
+		s.refreshOpenAIExcelCaptureAfterWrite(previousSettings, updates)
 	}
 	refreshedSettings := *previousSettings
 	copyOpenAISettings(&refreshedSettings, settings)

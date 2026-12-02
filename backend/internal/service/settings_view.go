@@ -283,6 +283,8 @@ type SystemSettings struct {
 	OpenAIExcelToolFilter                       *OpenAIExcelToolFilterConfig
 	OpenAIExcelToolFilterSet                    bool `json:"-"` // Only explicit updates persist this whole object.
 	OpenAIExcelProtocolRepairEnabled            *bool
+	OpenAIExcelCaptureTextEnabled               bool
+	OpenAIExcelCaptureImageEnabled              bool
 	OpenAIExcelFastBillingEnabled               bool
 	OpenAIExcelFastBillingModels                []string
 	OpenAIExcelFreeModels                       []string

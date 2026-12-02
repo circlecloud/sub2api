@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/servertiming"
 	"github.com/gin-gonic/gin"
 )
@@ -69,9 +70,19 @@ func (w *serverTimingResponseWriter) WriteString(data string) (int, error) {
 	return w.ResponseWriter.WriteString(data)
 }
 
-func (w *serverTimingResponseWriter) Flush() {
+func (w *serverTimingResponseWriter) Flush() { _ = w.FlushError() }
+
+func (w *serverTimingResponseWriter) FlushError() error {
+	err := w.FlushObserved()
+	if err == httputil.ErrFlushUnobserved {
+		return nil
+	}
+	return err
+}
+
+func (w *serverTimingResponseWriter) FlushObserved() error {
 	w.finalize()
-	w.ResponseWriter.Flush()
+	return httputil.FlushResponseWriter(w.ResponseWriter)
 }
 
 func (w *serverTimingResponseWriter) finalize() {

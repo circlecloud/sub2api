@@ -147,6 +147,7 @@ type SettingService struct {
 	kiroSettings                *kiroSettingsState
 	fireFlySettings             *fireFlySettingsState
 	fireFlySettingsWriteMu      sync.Mutex
+	openAIExcelCaptureWriteMu   sync.Mutex
 
 	connectionPoolGroupSharingCache      atomic.Pointer[cachedConnectionPoolGroupSharing]
 	connectionPoolGroupSharingSF         singleflight.Group

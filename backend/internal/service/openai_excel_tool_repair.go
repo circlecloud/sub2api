@@ -8,18 +8,21 @@ import (
 	"io"
 	"math"
 	"math/big"
+	"net/http"
 	"reflect"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/exceldashboard"
 )
 
 const (
-	excelHiddenMaxBytes        = 32 << 20
-	excelHiddenMaxItems        = 1024
-	excelHiddenMaxItemBytes    = 8 << 20
-	excelHiddenActivityTimeout = 2 * time.Minute
+	excelHiddenMaxBytes          = 32 << 20
+	excelHiddenMaxItems          = 1024
+	excelHiddenMaxItemBytes      = 8 << 20
+	excelRepairHeaderWaitTimeout = 2 * time.Minute
 )
 
 // Hidden rounds contain upstream snapshots, never client identities or adapter SSE.
@@ -38,6 +41,17 @@ type excelHiddenRound struct {
 	dashboard       excelDashboardEvidence
 }
 
+type excelHiddenReadOptions struct {
+	Protocol         ExcelToolProtocol
+	BlockUpstreamIDE bool
+	HeaderTimeout    time.Duration
+	BlankLimit       int
+	AllowTruncated   bool
+	OnStart          func(excelDashboardEvidence)
+	OnEvent          func(context.Context, map[string]any) error
+	ValidationError  func() error
+	RetryBareError   func(map[string]any) bool
+}
 
 type excelProtocolRepairConfig struct {
 	PreparedBody []byte
@@ -249,7 +263,6 @@ func excelConfirmedUsageProjection(usage map[string]any) map[string]any {
 type excelHiddenSource struct {
 	io.Reader
 	bytes    int
-	activity chan<- struct{}
 	overflow atomic.Bool
 }
 
@@ -260,12 +273,6 @@ func (r *excelHiddenSource) Read(p []byte) (int, error) {
 	}
 	n, err := r.Reader.Read(p)
 	r.bytes += n
-	if n > 0 {
-		select {
-		case r.activity <- struct{}{}:
-		default:
-		}
-	}
 	if r.bytes > excelHiddenMaxBytes {
 		r.overflow.Store(true)
 		return n, fmt.Errorf("Excel hidden response byte limit exceeded")
@@ -449,22 +456,65 @@ func excelHiddenTextValue(item map[string]any, key excelHiddenTextKey) (string, 
 	return text, ok
 }
 
+func excelHiddenTerminalResponse(event map[string]any, typ string, responseID any) map[string]any {
+	if !excelSSETerminalEvent(typ) {
+		return nil
+	}
+	response, _ := event["response"].(map[string]any)
+	if response["status"] != strings.TrimPrefix(typ, "response.") {
+		return nil
+	}
+	if id := response["id"]; responseID != nil && id != nil && !reflect.DeepEqual(responseID, id) {
+		return nil
+	}
+	return response
+}
+
+func excelDrainHiddenRound(ctx context.Context, frames <-chan excelSSEFrame, round *excelHiddenRound, protocol ExcelToolProtocol, evidence excelDashboardEvidence, redactor *excelErrorRedactor, responseID any) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case frame, ok := <-frames:
+			if !ok || frame.err != nil || ctx.Err() != nil {
+				return
+			}
+			if frame.activity {
+				continue
+			}
+			event, typ, err := decodeExcelSSEFrame(frame, protocol, excelDashboardEvidence{}, redactor)
+			if err != nil {
+				var eventErr excelSSETypeError
+				if errors.As(err, &eventErr) {
+					evidence.diagnostic().report("stream_event_type", "", nil, eventErr)
+				}
+				continue
+			}
+			response := excelHiddenTerminalResponse(event, typ, responseID)
+			if response == nil {
+				continue
+			}
+			for _, snapshot := range []any{response["usage"], event["usage"]} {
+				if usage, ok := snapshot.(map[string]any); ok {
+					if merged, err := excelUsageMaximum(round.Usage, usage); err == nil {
+						round.Usage = merged
+					}
+				}
+			}
+			return
+		}
+	}
+}
+
 // Reads raw SSE with bounded state. Optional observers receive validated frame
 // data; the response owner alone decides which previews may be published.
 func excelReadHiddenRound(parent context.Context, source io.ReadCloser, opts excelHiddenReadOptions) (_ *excelHiddenRound, resultErr error) {
 	evidence := excelDashboardObserve(parent).forBody(source)
 	round := &excelHiddenRound{dashboard: evidence}
-	var input string
-	downstreamFailure := false
-	defer func() {
-		source := evidence
-		if downstreamFailure || parent.Err() != nil && (resultErr == parent.Err() || excelDashboardOnlyCanceled(resultErr)) {
-			source = source.diagnostic()
-		}
-		source.report("hidden_stream_assembly", "", input, resultErr)
-	}()
 	if source == nil {
-		return round, fmt.Errorf("missing Excel hidden response body")
+		err := fmt.Errorf("missing Excel hidden response body")
+		evidence.report("hidden_stream_assembly", "", nil, err)
+		return round, err
 	}
 	if opts.OnStart != nil {
 		opts.OnStart(evidence)
@@ -474,37 +524,7 @@ func excelReadHiddenRound(parent context.Context, source io.ReadCloser, opts exc
 	defer source.Close()
 	stop := context.AfterFunc(ctx, func() { _ = source.Close() })
 	defer stop()
-	timeout := opts.HardTimeout
-	if timeout < excelHiddenActivityTimeout {
-		timeout = excelHiddenActivityTimeout
-	}
-	deadline := opts.HardDeadline
-	if deadline.IsZero() {
-		deadline = time.Now().Add(timeout)
-	}
-	if d, ok := parent.Deadline(); ok && d.Before(deadline) {
-		deadline = d
-	}
-	hard := time.NewTimer(time.Until(deadline))
-	defer hard.Stop()
-	idleTimeout := opts.ActivityTimeout
-	if idleTimeout <= 0 || idleTimeout > excelHiddenActivityTimeout {
-		idleTimeout = excelHiddenActivityTimeout
-	}
-	idle := time.NewTimer(idleTimeout)
-	defer idle.Stop()
-	var heartbeat <-chan time.Time
-	if opts.OnKeepalive != nil {
-		interval := opts.Keepalive
-		if interval <= 0 {
-			interval = 15 * time.Second
-		}
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		heartbeat = ticker.C
-	}
-	activity := make(chan struct{}, 1)
-	bounded := &excelHiddenSource{Reader: source, activity: activity}
+	bounded := &excelHiddenSource{Reader: source}
 	frames := make(chan excelSSEFrame, 1)
 	go readExcelSSEFrames(ctx, bounded, frames, opts.BlockUpstreamIDE)
 	items := map[int]*excelHiddenItem{}
@@ -516,32 +536,34 @@ func excelReadHiddenRound(parent context.Context, source io.ReadCloser, opts exc
 	if blankLimit <= 0 {
 		blankLimit = defaultOpenAIExcelSettings().BlankDeltaThreshold
 	}
+	redactor := excelErrorRedactorFromContext(ctx)
 	var responseID any
 	var pendingError map[string]any
+	var input string
+	readFinished, downstreamFailure := false, false
+	defer func() {
+		diagnostic := evidence
+		if downstreamFailure || parent.Err() != nil && (resultErr == parent.Err() || excelDashboardOnlyCanceled(resultErr)) {
+			diagnostic = diagnostic.diagnostic()
+		}
+		diagnostic.report("hidden_stream_assembly", "", input, resultErr)
+		if resultErr == nil || readFinished || downstreamFailure || ctx.Err() != nil {
+			return
+		}
+		// The first protocol error owns the failure. Read any remaining usage
+		// from this attempt without publishing more output or initiating repair.
+		excelDrainHiddenRound(ctx, frames, round, opts.Protocol, evidence, redactor, responseID)
+	}()
 	for {
 		select {
 		case <-ctx.Done():
 			return round, ctx.Err()
-		case <-hard.C:
-			return round, fmt.Errorf("Excel hidden round deadline exceeded")
-		case <-idle.C:
-			return round, fmt.Errorf("Excel hidden upstream activity timeout")
-		case <-heartbeat:
-			opts.OnKeepalive()
-		case <-activity:
-			if !idle.Stop() {
-				select {
-				case <-idle.C:
-				default:
-				}
-			}
-			idle.Reset(idleTimeout)
-			if opts.OnActivity != nil {
-				opts.OnActivity()
-			}
 		case frame, ok := <-frames:
+			if err := ctx.Err(); err != nil {
+				return round, err
+			}
 			if !ok {
-				downstreamFailure = parent.Err() != nil
+				readFinished = true
 				if pendingError != nil {
 					round.RetryEvent = cloneExcelObject(pendingError)
 					return round, fmt.Errorf("Excel hidden upstream error")
@@ -549,37 +571,29 @@ func excelReadHiddenRound(parent context.Context, source io.ReadCloser, opts exc
 				return round, fmt.Errorf("Excel hidden stream ended without a terminal response")
 			}
 			if bounded.overflow.Load() {
+				readFinished = true
 				return round, fmt.Errorf("Excel hidden response byte limit exceeded")
 			}
 			if frame.err != nil {
+				readFinished = true
 				downstreamFailure = frame.err == http.ErrBodyReadAfterClose
 				return round, frame.err
 			}
-			if frame.data == "[DONE]" || strings.TrimSpace(frame.data) == "" {
+			if frame.activity || (strings.TrimSpace(frame.data) == "" && (frame.event == "" || excelLegalSSEEvent(frame.event))) {
+				continue
+			}
+			event, typ, err := decodeExcelSSEFrame(frame, opts.Protocol, evidence, redactor)
+			if err != nil {
+				input = ""
+				return round, err
+			}
+			if event == nil {
 				continue
 			}
 			input = frame.data
-			var event map[string]any
-			if err := evidence.decodeTool("stream_event_json", "", []byte(frame.data), &event); err != nil || event == nil {
-				if err == nil {
-					evidence.report("stream_event_json", "", frame.data, fmt.Errorf("expected a JSON object"))
-				}
-				if opts.Protocol == ExcelToolProtocolRAW && (frame.event == "" || !excelKnownSSEEvent(frame.event) && excelOrdinaryExtensionEvent(frame.event)) {
-					continue
-				}
-				return round, fmt.Errorf("invalid Excel hidden SSE event")
-			}
-			typ, _ := event["type"].(string)
-			if typ == "" {
-				typ = frame.event
-				event["type"] = typ
-			}
-			if frame.event != "" && frame.event != typ && !(!excelKnownSSEEvent(frame.event) && excelOrdinaryExtensionEvent(frame.event) && !excelKnownSSEEvent(typ) && excelOrdinaryExtensionEvent(typ)) {
-				return round, fmt.Errorf("Excel hidden SSE event type mismatch")
-			}
-			if !excelLegalSSEEvent(typ) {
-				return round, fmt.Errorf("unsupported Excel hidden SSE event")
-			}
+			terminal := excelSSETerminalEvent(typ)
+			readFinished = excelHiddenTerminalResponse(event, typ, responseID) != nil
+			acceptUsage := !terminal || readFinished
 			if !excelKnownSSEEvent(typ) {
 				if excelExtensionHasToolData(event) {
 					return round, excelToolError("catalog_mismatch")
@@ -603,7 +617,15 @@ func excelReadHiddenRound(parent context.Context, source io.ReadCloser, opts exc
 				}
 			}
 			if response, _ := event["response"].(map[string]any); response != nil {
-				if usage, exists := response["usage"]; exists && usage != nil {
+				if id := response["id"]; id != nil {
+					if responseID != nil && !reflect.DeepEqual(responseID, id) {
+						return round, fmt.Errorf("Excel hidden response identity changed")
+					}
+					if acceptUsage {
+						responseID = id
+					}
+				}
+				if usage, exists := response["usage"]; exists && usage != nil && acceptUsage {
 					value, ok := usage.(map[string]any)
 					if !ok {
 						return round, fmt.Errorf("invalid Excel hidden usage")
@@ -643,14 +665,8 @@ func excelReadHiddenRound(parent context.Context, source io.ReadCloser, opts exc
 						}
 					}
 				}
-				if id := response["id"]; id != nil {
-					if responseID != nil && !reflect.DeepEqual(responseID, id) {
-						return round, fmt.Errorf("Excel hidden response identity changed")
-					}
-					responseID = id
-				}
 			}
-			if usage, ok := event["usage"].(map[string]any); ok {
+			if usage, ok := event["usage"].(map[string]any); ok && acceptUsage {
 				merged, err := excelUsageMaximum(round.Usage, usage)
 				if err != nil {
 					return round, err
@@ -681,7 +697,7 @@ func excelReadHiddenRound(parent context.Context, source io.ReadCloser, opts exc
 				}
 				continue // Without early retry, a real terminal owns settlement.
 			}
-			if typ != "response.created" && typ != "response.in_progress" && typ != "response.completed" && typ != "response.failed" && typ != "response.incomplete" && typ != "response.cancelled" {
+			if typ != "response.created" && typ != "response.in_progress" && !terminal {
 				round.BusinessSeen = true
 			}
 			if !excelKnownSSEEvent(typ) {
@@ -695,6 +711,7 @@ func excelReadHiddenRound(parent context.Context, source io.ReadCloser, opts exc
 						blanks[id] = 0
 					}
 					if blanks[id] >= blankLimit {
+						readFinished = true
 						return round, fmt.Errorf("upstream_blank_delta_limit")
 					}
 				}
@@ -704,7 +721,7 @@ func excelReadHiddenRound(parent context.Context, source io.ReadCloser, opts exc
 				round.NativeExecution = true
 				continue
 			}
-			if typ == "response.completed" || typ == "response.failed" || typ == "response.incomplete" || typ == "response.cancelled" {
+			if terminal {
 				if typ != "response.completed" {
 					evidence.upstream().report("stream_upstream_terminal", "", frame.data, fmt.Errorf("Excel upstream returned %s", typ))
 				}
@@ -1056,6 +1073,7 @@ func excelReadHiddenRound(parent context.Context, source io.ReadCloser, opts exc
 						blanks[key] = 0
 					}
 					if blanks[key] >= blankLimit {
+						readFinished = true
 						return round, fmt.Errorf("upstream_blank_delta_limit")
 					}
 				}
@@ -1484,11 +1502,11 @@ func excelRepairOriginalIdentities(round *excelHiddenRound, catalog excelToolCat
 	return nil
 }
 
-// The header wait also observes the upstream inactivity bound. The unbuffered
-// handoff ensures a response arriving after cancellation has its body closed.
-func excelRequestProtocolRepair(ctx context.Context, request func(context.Context, []byte) (io.ReadCloser, error), body []byte, activityTimeout time.Duration) (io.ReadCloser, error) {
-	if activityTimeout <= 0 || activityTimeout > excelHiddenActivityTimeout {
-		activityTimeout = excelHiddenActivityTimeout
+// Bound the wait for a correction response's headers. The unbuffered handoff
+// closes any body that arrives after the header wait has been canceled.
+func excelRequestProtocolRepair(ctx context.Context, request func(context.Context, []byte) (io.ReadCloser, error), body []byte, headerTimeout time.Duration) (io.ReadCloser, error) {
+	if headerTimeout <= 0 || headerTimeout > excelRepairHeaderWaitTimeout {
+		headerTimeout = excelRepairHeaderWaitTimeout
 	}
 	requestCtx, cancel := context.WithCancel(ctx)
 	type result struct {
@@ -1506,7 +1524,7 @@ func excelRequestProtocolRepair(ctx context.Context, request func(context.Contex
 			}
 		}
 	}()
-	timer := time.NewTimer(activityTimeout)
+	timer := time.NewTimer(headerTimeout)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
@@ -1529,6 +1547,14 @@ type excelRepairResponseBody struct {
 	cancel context.CancelFunc
 }
 
+func (b *excelRepairResponseBody) Close() error {
+	if attempt, ok := b.ReadCloser.(*excelDashboardAttemptBody); ok {
+		finish := exceldashboard.BeginResponseClose(attempt.ctx, attempt.number)
+		defer finish()
+	}
+	b.cancel()
+	return b.ReadCloser.Close()
+}
 
 func excelRepairProtocol(ctx context.Context, original *excelHiddenRound, validationErr error, cfg excelProtocolRepairConfig) (_ *excelHiddenRound, resultErr error) {
 	evidence := cfg.Options.dashboard
@@ -1600,16 +1626,11 @@ func excelRepairProtocol(ctx context.Context, original *excelHiddenRound, valida
 			return failure, err
 		}
 		readOptions := cfg.ReadOptions
-		timeout := readOptions.HardTimeout
-		if timeout < excelHiddenActivityTimeout {
-			timeout = excelHiddenActivityTimeout
-		}
-		readOptions.HardDeadline = time.Now().Add(timeout)
-		roundCtx, cancel := context.WithDeadline(ctx, readOptions.HardDeadline)
+		roundCtx := ctx
 		roundCtx, correctionPrompt = excelDashboardWithRepairPrompt(roundCtx, body, correctionPrompt)
 		var sendAttempt atomic.Int64
 		roundCtx = exceldashboard.WithAttemptObserver(roundCtx, func(number int) { sendAttempt.Store(int64(number)) })
-		source, err := excelRequestProtocolRepair(roundCtx, cfg.Request, body, readOptions.ActivityTimeout)
+		source, err := excelRequestProtocolRepair(roundCtx, cfg.Request, body, readOptions.HeaderTimeout)
 		evidence = excelDashboardObserve(roundCtx)
 		evidence.attempt = int(sendAttempt.Load())
 		if err != nil {
@@ -1617,11 +1638,9 @@ func excelRepairProtocol(ctx context.Context, original *excelHiddenRound, valida
 			if source != nil {
 				_ = source.Close()
 			}
-			cancel()
 			return failure, excelProtocolRepairFailure("request")
 		}
 		corrected, readErr := excelReadHiddenRound(roundCtx, source, readOptions)
-		cancel()
 		evidence = evidence.forBody(source)
 		repairOptions.dashboard = evidence
 		if corrected != nil {

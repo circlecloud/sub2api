@@ -167,6 +167,85 @@
           </div>
         </div>
       </div>
+
+      <section class="card" aria-labelledby="openai-siwc-model-list-title" data-testid="openai-siwc-model-list-card">
+        <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
+          <h2 id="openai-siwc-model-list-title" class="text-lg font-semibold text-gray-900 dark:text-white">
+            {{ t('admin.settings.openaiModelList.siwcTitle') }}
+          </h2>
+        </div>
+        <div class="min-w-0 space-y-3 p-6">
+          <p v-if="!siwcModelLists" role="status" class="text-sm text-amber-700 dark:text-amber-400">
+            {{ t('admin.settings.openaiModelList.siwcUnavailable') }}
+          </p>
+          <fieldset
+            :disabled="!siwcModelLists || saving"
+            class="grid min-w-0 grid-cols-1 gap-6 disabled:opacity-60 lg:grid-cols-2"
+            data-testid="openai-siwc-model-list-grid"
+          >
+            <div
+              v-for="{ tier, field, label, accountLabel } in siwcModelListTiers"
+              :key="tier"
+              :data-testid="`openai-siwc-${tier}-model-card`"
+              class="min-w-0 max-w-full space-y-3 rounded-lg border border-gray-200 p-4 dark:border-dark-700"
+            >
+              <label :for="`openai-siwc-${tier}-model-list`" class="block text-sm font-medium text-gray-700 dark:text-gray-300">
+                {{ t(label) }}
+              </label>
+              <textarea
+                :id="`openai-siwc-${tier}-model-list`"
+                :value="siwcModelListDrafts[field] ?? siwcModelLists?.[field].join('\n') ?? ''"
+                rows="8"
+                class="input min-w-0 max-w-full font-mono text-sm"
+                :data-testid="`openai-siwc-${tier}-model-list`"
+                data-lpignore="true"
+                data-1p-ignore="true"
+                :placeholder="t('admin.settings.openaiModelList.modelListPlaceholder')"
+                @input="editSiwcModelList(tier, field, ($event.target as HTMLTextAreaElement).value)"
+              ></textarea>
+              <template v-if="siwcModelLists">
+                <div class="flex min-w-0 max-w-full flex-col gap-3 sm:flex-row">
+                  <Select
+                    :model-value="siwcModelSync[tier].selected"
+                    :options="siwcModelSync[tier].accounts.length ? openAIModelListAccountOptions(siwcModelSync[tier].accounts, t(accountLabel)) : []"
+                    :remote="true"
+                    :searchable="true"
+                    :search-placeholder="t('admin.settings.openaiModelList.searchPlaceholder')"
+                    :empty-text="t(siwcModelSync[tier].emptyLabel)"
+                    :placeholder="t(accountLabel)"
+                    :aria-label="t(accountLabel)"
+                    :loading="siwcModelSync[tier].loading"
+                    :disabled="saving || siwcModelSync[tier].syncing"
+                    :dropdown-match-trigger="true"
+                    class="w-full min-w-0 max-w-full flex-1 text-sm"
+                    :data-testid="`openai-siwc-${tier}-account-select`"
+                    @update:model-value="siwcModelSync[tier].selected = Number($event)"
+                    @search="loadSiwcModelListAccounts(tier, $event)"
+                  />
+                  <button
+                    type="button"
+                    class="btn btn-secondary min-w-0 w-full max-w-full whitespace-normal break-words sm:w-auto sm:flex-none sm:whitespace-nowrap"
+                    :data-testid="`openai-siwc-${tier}-sync-button`"
+                    :disabled="siwcModelSync[tier].syncing || siwcModelSync[tier].loading || !siwcModelSync[tier].selected"
+                    @click="syncSiwcModelList(tier, field)"
+                  >
+                    {{ siwcModelSync[tier].syncing ? t('common.loading') : t('admin.settings.openaiModelList.fetchModelList') }}
+                  </button>
+                </div>
+                <p v-if="siwcModelSync[tier].loading" role="status" class="text-xs text-gray-500 dark:text-gray-400">
+                  {{ t('common.loading') }}
+                </p>
+                <p v-else-if="siwcModelSync[tier].error" role="alert" class="text-xs text-red-600 dark:text-red-400">
+                  {{ siwcModelSync[tier].error }}
+                </p>
+                <p v-else-if="siwcModelSync[tier].accounts.length === 0" role="status" class="text-xs text-gray-500 dark:text-gray-400">
+                  {{ t(siwcModelSync[tier].emptyLabel) }}
+                </p>
+              </template>
+            </div>
+          </fieldset>
+        </div>
+      </section>
     </section>
 
     <section
@@ -357,6 +436,36 @@
       aria-labelledby="openai-section-tab-excel"
       class="space-y-6"
     >
+      <router-link to="/admin/excel-dashboard" class="btn btn-secondary">
+        {{ t('admin.excelDashboard.title') }}
+      </router-link>
+
+      <section class="card" aria-labelledby="openai-excel-capture-title" data-testid="openai-excel-capture-card">
+        <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
+          <h2 id="openai-excel-capture-title" class="text-lg font-semibold text-gray-900 dark:text-white">
+            {{ t('admin.settings.openaiExcel.captureTitle') }}
+          </h2>
+        </div>
+        <div class="space-y-3 px-6 py-4">
+          <p v-if="!excelCaptureAvailable" role="status" class="text-sm text-amber-700 dark:text-amber-400">
+            {{ t('admin.settings.openaiExcel.captureUnavailable') }}
+          </p>
+          <fieldset :disabled="!excelCaptureAvailable || saving" class="flex flex-wrap gap-x-8 gap-y-3 disabled:opacity-60">
+            <div class="flex items-center gap-3">
+              <label for="openai-excel-capture-text" class="text-sm font-medium text-gray-700 dark:text-gray-300">
+                {{ t('admin.settings.openaiExcel.captureText') }}
+              </label>
+              <Toggle id="openai-excel-capture-text" v-model="excelCaptureTextEnabled" data-testid="openai-excel-capture-text" />
+            </div>
+            <div class="flex items-center gap-3">
+              <label for="openai-excel-capture-image" class="text-sm font-medium text-gray-700 dark:text-gray-300">
+                {{ t('admin.settings.openaiExcel.captureImage') }}
+              </label>
+              <Toggle id="openai-excel-capture-image" v-model="excelCaptureImageEnabled" data-testid="openai-excel-capture-image" />
+            </div>
+          </fieldset>
+        </div>
+      </section>
 
       <div class="card" data-testid="openai-excel-models-card">
         <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
@@ -1468,6 +1577,7 @@ import type {
   OpenAIImageResponsesModelMappingSettings,
   OpenAIModelListAccountCandidate,
   OpenAIModelListTier,
+  OpenAISiwcModelLists,
   SystemSettings,
 } from '@/api/admin/settings'
 import type { AdminGroup } from '@/types'
@@ -1494,10 +1604,14 @@ import { extractApiErrorMessage } from '@/utils/apiError'
 import { openAIPlanTypeLabel } from '@/utils/planType'
 import { useAppStore } from '@/stores'
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   form: Omit<SystemSettings, 'openai_oauth_scheduling_rate_multiplier'>
   responsesDeveloperPrefixModelOptions: string[]
   activeGroups: AdminGroup[]
+  panelVisible?: boolean
+  siwcModelLists?: OpenAISiwcModelLists | null
+  excelCaptureAvailable?: boolean
+  saving?: boolean
   excelTempRules: TempUnschedRuleForm[]
   excelTempRulesLoaded: boolean
   excelToolTransportRows: ExcelToolTransportRow[]
@@ -1506,8 +1620,11 @@ const props = defineProps<{
   excelJSONRawFieldsLoaded: boolean
   excelToolFilterLoaded: boolean
   excelToolFilterNamesDraft: string
-}>()
+}>(), { panelVisible: true })
+const excelCaptureTextEnabled = defineModel<boolean>('excelCaptureTextEnabled', { default: false })
+const excelCaptureImageEnabled = defineModel<boolean>('excelCaptureImageEnabled', { default: false })
 const emit = defineEmits<{
+  'siwc-model-list-synced': [field: keyof OpenAISiwcModelLists, models: string[]]
   'update:excelTempRules': [TempUnschedRuleForm[]]
   'update:excelToolTransportRows': [ExcelToolTransportRow[]]
   'update:excelJSONRawMethodRows': [ExcelJSONRawMethodRow[]]
@@ -1697,12 +1814,13 @@ function validateExcelRetrySettings() {
 const excelFreeModelsText = ref('')
 const excelPaidModelsText = ref('')
 const excelModelTiers = ['free', 'paid'] as const
-const newExcelModelSyncState = () => ({
+const newModelListSyncState = () => ({
   accounts: [] as OpenAIModelListAccountCandidate[], selected: 0,
-  loading: false, syncing: false, error: '', searchSeq: 0, syncSeq: 0,
+  loading: false, syncing: false, error: '', searchSeq: 0,
 })
+const newExcelModelSyncState = () => ({ ...newModelListSyncState(), syncSeq: 0 })
 const excelModelSync = reactive({ free: newExcelModelSyncState(), paid: newExcelModelSyncState() })
-let excelModelsDisposed = false
+let modelListSyncDisposed = false
 function setExcelModelText(tier: OpenAIModelListTier, text: string) {
   if (tier === 'free') excelFreeModelsText.value = text
   else excelPaidModelsText.value = text
@@ -1721,16 +1839,16 @@ async function loadExcelModelListAccounts(tier: OpenAIModelListTier, q = '') {
   state.error = ''
   try {
     const accounts = await adminAPI.settings.getOpenAIExcelModelListAccounts({ tier, q })
-    if (excelModelsDisposed || seq !== state.searchSeq) return
+    if (modelListSyncDisposed || seq !== state.searchSeq) return
     state.accounts = accounts
     if (!accounts.some(account => account.id === state.selected)) state.selected = accounts[0]?.id ?? 0
   } catch (error) {
-    if (excelModelsDisposed || seq !== state.searchSeq) return
+    if (modelListSyncDisposed || seq !== state.searchSeq) return
     state.accounts = []
     state.selected = 0
     state.error = extractApiErrorMessage(error, t('admin.settings.openaiExcel.loadAccountsFailed'))
   } finally {
-    if (!excelModelsDisposed && seq === state.searchSeq) state.loading = false
+    if (!modelListSyncDisposed && seq === state.searchSeq) state.loading = false
   }
 }
 async function syncExcelModelList(tier: OpenAIModelListTier) {
@@ -1743,7 +1861,7 @@ async function syncExcelModelList(tier: OpenAIModelListTier) {
   state.error = ''
   try {
     const result = await adminAPI.settings.syncOpenAIExcelModelList({ tier, account_id: accountID })
-    if (excelModelsDisposed || seq !== state.syncSeq || accountID !== state.selected) return
+    if (modelListSyncDisposed || seq !== state.syncSeq || accountID !== state.selected) return
     if (result.tier !== tier || !result.models?.length) throw new Error(t('admin.settings.openaiExcel.emptyModels'))
     // Preserve edits made while discovery was in flight as well as other settings.
     if (originalText === (tier === 'free' ? excelFreeModelsText.value : excelPaidModelsText.value)) {
@@ -1753,17 +1871,83 @@ async function syncExcelModelList(tier: OpenAIModelListTier) {
     }
     appStore.showSuccess(t('admin.settings.openaiExcel.syncSuccess'))
   } catch (error) {
-    if (excelModelsDisposed || seq !== state.syncSeq) return
+    if (modelListSyncDisposed || seq !== state.syncSeq) return
     state.error = extractApiErrorMessage(error, t('admin.settings.openaiModelList.syncFailed'))
     appStore.showError(state.error)
   } finally {
     // Only one save per tier may be in flight, including across account changes.
-    if (!excelModelsDisposed) state.syncing = false
+    if (!modelListSyncDisposed) state.syncing = false
   }
 }
-onBeforeUnmount(() => { excelModelsDisposed = true })
+onBeforeUnmount(() => { modelListSyncDisposed = true })
 const freeModelListText = ref('')
 const paidModelListText = ref('')
+const siwcModelListTiers = [
+  { tier: 'free', field: 'openai_siwc_free_model_ids', label: 'admin.settings.openaiModelList.freeModelList', accountLabel: 'admin.settings.openaiModelList.selectFreeAccount' },
+  { tier: 'paid', field: 'openai_siwc_paid_model_ids', label: 'admin.settings.openaiModelList.paidModelList', accountLabel: 'admin.settings.openaiModelList.selectPaidAccount' },
+] as const
+const siwcModelListDrafts = reactive<Partial<Record<keyof OpenAISiwcModelLists, string>>>({})
+const newSiwcModelSyncState = () => ({
+  ...newModelListSyncState(), editSeq: 0, emptyLabel: 'admin.settings.openaiModelList.noAvailableAccount',
+})
+const siwcModelSync = reactive({ free: newSiwcModelSyncState(), paid: newSiwcModelSyncState() })
+const siwcModelListSyncing = computed(() => siwcModelSync.free.syncing || siwcModelSync.paid.syncing)
+
+function editSiwcModelList(tier: OpenAIModelListTier, field: keyof OpenAISiwcModelLists, text: string) {
+  siwcModelSync[tier].editSeq++
+  siwcModelListDrafts[field] = text
+}
+
+function clearOpenAISiwcModelListDrafts() {
+  for (const { field } of siwcModelListTiers) delete siwcModelListDrafts[field]
+}
+
+async function loadSiwcModelListAccounts(tier: OpenAIModelListTier, q = '') {
+  const state = siwcModelSync[tier]
+  if (!props.siwcModelLists || state.syncing) return
+  const seq = ++state.searchSeq
+  state.loading = true
+  state.error = ''
+  state.emptyLabel = q ? 'admin.settings.openaiModelList.emptySearchResult' : 'admin.settings.openaiModelList.noAvailableAccount'
+  try {
+    const accounts = await adminAPI.settings.getOpenAISiwcModelListAccounts({ tier, q })
+    if (modelListSyncDisposed || seq !== state.searchSeq) return
+    state.accounts = accounts
+    if (!accounts.some(account => account.id === state.selected)) state.selected = accounts[0]?.id ?? 0
+  } catch (error) {
+    if (modelListSyncDisposed || seq !== state.searchSeq) return
+    state.accounts = []
+    state.selected = 0
+    state.error = extractApiErrorMessage(error, t('admin.settings.openaiModelList.siwcLoadAccountsFailed'))
+  } finally {
+    if (!modelListSyncDisposed && seq === state.searchSeq) state.loading = false
+  }
+}
+
+async function syncSiwcModelList(tier: OpenAIModelListTier, field: keyof OpenAISiwcModelLists) {
+  const state = siwcModelSync[tier]
+  if (!props.siwcModelLists || props.saving || state.syncing || state.loading || !state.selected) return
+  const editSeq = state.editSeq
+  state.syncing = true
+  state.error = ''
+  try {
+    const result = await adminAPI.settings.syncOpenAISiwcModelList({ tier, account_id: state.selected })
+    if (modelListSyncDisposed) return
+    if (result.tier !== tier || !Array.isArray(result.models) || !result.models.length ||
+      result.models.some(model => typeof model !== 'string' || !model.trim())) {
+      throw new Error(t('admin.settings.openaiModelList.syncFailed'))
+    }
+    emit('siwc-model-list-synced', field, result.models)
+    if (editSeq === state.editSeq) delete siwcModelListDrafts[field]
+    appStore.showSuccess(t('admin.settings.openaiModelList.syncSuccess'))
+  } catch (error) {
+    if (modelListSyncDisposed) return
+    state.error = extractApiErrorMessage(error, t('admin.settings.openaiModelList.syncFailed'))
+    appStore.showError(state.error)
+  } finally {
+    if (!modelListSyncDisposed) state.syncing = false
+  }
+}
 const freeModelListAccounts = ref<OpenAIModelListAccountCandidate[]>([])
 const paidModelListAccounts = ref<OpenAIModelListAccountCandidate[]>([])
 const selectedFreeModelListAccountId = ref(0)
@@ -2038,6 +2222,21 @@ function validateOpenAIModelLists() {
   form.value.openai_free_model_ids = freeModelIds
   form.value.openai_paid_model_ids = paidModelIds
   updateOpenAIModelListText()
+}
+
+function buildOpenAISiwcModelListPatch(): Partial<OpenAISiwcModelLists> {
+  const saved = props.siwcModelLists
+  const patch: Partial<OpenAISiwcModelLists> = {}
+  if (!saved) return patch
+
+  for (const { field } of siwcModelListTiers) {
+    const draft = siwcModelListDrafts[field]
+    if (draft === undefined) continue
+    const models = parseOpenAIModelList(draft)
+    if (models.length === 0) throw new Error(t('admin.settings.openaiModelList.siwcEmpty'))
+    if (JSON.stringify(models) !== JSON.stringify(saved[field])) patch[field] = models
+  }
+  return patch
 }
 
 function getModelListAccountsRef(tier: OpenAIModelListTier) {
@@ -2363,6 +2562,9 @@ defineExpose({
   validateOpenAIModelRouterBlock,
   validateOpenAISessionScheduling,
   validateOpenAIModelLists,
+  buildOpenAISiwcModelListPatch,
+  clearOpenAISiwcModelListDrafts,
+  siwcModelListSyncing,
   validateOpenAIImageBackendModelMapping,
   validateOpenAIImageResponsesModelMapping,
 })
@@ -2370,6 +2572,18 @@ defineExpose({
 watch(
   () => [form.value.openai_free_model_ids, form.value.openai_paid_model_ids],
   updateOpenAIModelListText,
+  { immediate: true },
+)
+
+watch(
+  () => props.panelVisible && activeOpenAISection.value === 'modelList' && Boolean(props.siwcModelLists),
+  visible => {
+    if (!visible) return
+    for (const { tier } of siwcModelListTiers) {
+      const state = siwcModelSync[tier]
+      if (!state.loading && state.accounts.length === 0) void loadSiwcModelListAccounts(tier)
+    }
+  },
   { immediate: true },
 )
 

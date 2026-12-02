@@ -60,6 +60,7 @@ func (h *OpenAIGatewayHandler) ImagesPreuploads(c *gin.Context) {
 		return
 	}
 	if len(body) == 0 {
+		middleware2.RecordExcelDashboardIngressMessage(c, "Request body is empty")
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Request body is empty")
 		return
 	}
@@ -97,6 +98,7 @@ func (h *OpenAIGatewayHandler) ImagesPreuploads(c *gin.Context) {
 
 	parsed, err := h.gatewayService.ParseOpenAIImagePreuploadRequest(c.Request.Context(), body, c.GetHeader("Content-Type"))
 	if err != nil {
+		middleware2.RecordExcelDashboardIngressError(c, err)
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}

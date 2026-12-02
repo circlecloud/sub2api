@@ -20,6 +20,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -909,14 +910,22 @@ func (w *opsCaptureWriter) Written() bool {
 	defer state.mu.RUnlock()
 	return rw.Written()
 }
-func (w *opsCaptureWriter) Flush() {
+func (w *opsCaptureWriter) Flush() { _ = w.FlushError() }
+func (w *opsCaptureWriter) FlushError() error {
+	err := w.FlushObserved()
+	if err == httputil.ErrFlushUnobserved {
+		return nil
+	}
+	return err
+}
+func (w *opsCaptureWriter) FlushObserved() error {
 	state, rw := w.beginDelegatedCall()
 	if state == nil {
-		return
+		return httputil.ErrFlushUnobserved
 	}
 	state.mu.Unlock()
 	defer finishDelegatedCall(state)
-	rw.Flush()
+	return httputil.FlushResponseWriter(rw)
 }
 func (w *opsCaptureWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	state, rw := w.beginDelegatedCall()

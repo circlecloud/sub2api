@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -78,6 +79,8 @@ func TestOpsCaptureWriter_NilInnerWriter_NoPanic(t *testing.T) {
 	})
 	assert.NotPanics(t, func() {
 		w.Flush()
+		assert.NoError(t, w.FlushError())
+		assert.ErrorIs(t, w.FlushObserved(), httputil.ErrFlushUnobserved)
 	})
 	assert.NotPanics(t, func() {
 		conn, rw, err := w.Hijack()

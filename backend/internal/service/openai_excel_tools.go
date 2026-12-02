@@ -795,6 +795,10 @@ type excelPreparedTools struct {
 	jsonRawBindings  map[string]excelJSONRawFieldBinding
 }
 
+func prepareExcelTools(raw map[string]any, protocols ...ExcelToolProtocol) (*excelPreparedTools, error) {
+	return prepareExcelToolsObserved(raw, excelDashboardEvidence{}, protocols...)
+}
+
 func prepareExcelToolsObserved(raw map[string]any, evidence excelDashboardEvidence, protocols ...ExcelToolProtocol) (*excelPreparedTools, error) {
 	declarations := map[string]any{"tools": raw["tools"], "input": raw["input"]}
 	if err := excelCollectRequestTools(declarations); err != nil {
@@ -921,6 +925,90 @@ func excelJSONEqual(a, b any) bool {
 	}
 }
 
+// decodeExcelToolMember shares complete-member validation and stable identity between
+// streaming delivery and terminal decoding. It never commits replay-cache state.
+// Direct native calls ignore envelope; transported calls require the complete member.
+func decodeExcelToolMember(native map[string]any, envelope any, catalog excelToolCatalog, opts excelToolOptions, member int, batch bool) (_ map[string]any, resultErr error) {
+	var name string
+	switch value := envelope.(type) {
+	case *excelRawToolEnvelope:
+		name = value.name
+	case map[string]any:
+		name, _ = value["name"].(string)
+	}
+	evidence := opts.dashboardCall(native, name)
+	var reconstructed any
+	stage := "tool_selection"
+	defer func() {
+		if resultErr != nil && stage != "schema_validate" {
+			evidence.report(stage, "/arguments", excelDashboardNativePayload(native), resultErr)
+		}
+		if resultErr != nil || !evidence.preview {
+			evidence.snapshot(opts.Protocol, excelDashboardNativePayload(native), reconstructed)
+		}
+	}()
+	if member < 0 {
+		return nil, excelToolError("batch_item_type")
+	}
+	if batch && !opts.parallel {
+		return nil, excelToolError("parallel_not_enabled")
+	}
+	var call map[string]any
+	var err error
+	if excelSelectedTransportCall(native, opts) {
+		if raw, ok := envelope.(*excelRawToolEnvelope); ok && opts.Protocol == ExcelToolProtocolJSONRaw {
+			key, _, resolveErr := excelResolveJSONRawTool(raw.name, raw.mode, catalog, opts)
+			if resolveErr != nil {
+				return nil, resolveErr
+			}
+			evidence = opts.dashboardCall(native, key)
+			resolved := *raw
+			resolved.name = key
+			resolved.envelope = cloneExcelObject(raw.envelope)
+			resolved.envelope["name"] = key
+			envelope = &resolved
+		}
+		call, err = decodeExcelTransportMember(native, envelope, catalog, batch, opts)
+	} else {
+		if batch {
+			return nil, excelToolError("nested_batch_transport")
+		}
+		call, err = decodeExcelDirectCall(native, catalog, opts)
+	}
+	if err != nil {
+		return nil, err
+	}
+	name = excelCallQualifiedName(call)
+	evidence = opts.dashboardCall(native, name)
+	if call["type"] == "custom_tool_call" && !excelSelectedTransportCall(native, opts) {
+		if resolved, _, resolveErr := excelResolveNativeCustomTool(native, catalog, opts); resolveErr == nil {
+			evidence = opts.dashboardCall(native, resolved)
+		}
+	}
+	reconstructed = excelDashboardNativePayload(call)
+	var rebuilt any
+	if call["type"] == "function_call" {
+		stage = "restored_arguments_json"
+		if err := evidence.decodeTool(stage, "/arguments", []byte(call["arguments"].(string)), &rebuilt); err != nil {
+			return nil, err
+		}
+		stage = "schema_validate"
+		if err := validateExcelToolArguments(name, rebuilt, opts.compiledSchemas, evidence); err != nil {
+			return nil, err
+		}
+	} else {
+		rebuilt = map[string]any{"input": call["input"]}
+	}
+	// Count the reconstructed JSON, including Go's HTML and line-separator
+	// escapes, rather than raw text or the preserved JSON-envelope token spelling.
+	stage = "restored_arguments_size"
+	encoded, encodeErr := json.Marshal(rebuilt)
+	if encodeErr != nil || len(encoded) > excelToolClientMaxBytes {
+		evidence.issue(stage, "/arguments", reconstructed, excelToolClientMaxBytes, len(encoded), 0, encodeErr)
+		return nil, excelToolError("client_arguments_size_limit")
+	}
+	return call, nil
+}
 
 func decodeExcelToolBatch(native map[string]any, catalog excelToolCatalog, opts excelToolOptions) ([]map[string]any, bool, error) {
 	if !excelSelectedTransportCall(native, opts) {

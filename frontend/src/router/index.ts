@@ -450,6 +450,17 @@ const routes: RouteRecordRaw[] = [
     }
   },
   {
+    path: '/admin/excel-dashboard',
+    name: 'AdminExcelDashboard',
+    component: () => import('@/views/admin/excel-dashboard/ExcelDashboardView.vue'),
+    meta: {
+      requiresAuth: true,
+      requiresAdmin: true,
+      title: 'Excel Request Observability',
+      titleKey: 'admin.excelDashboard.title'
+    }
+  },
+  {
     path: '/admin/audit-logs',
     name: 'AdminAuditLogs',
     component: () => import('@/views/admin/AuditLogView.vue'),

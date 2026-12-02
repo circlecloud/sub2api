@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
 	"github.com/gin-gonic/gin"
@@ -239,6 +240,7 @@ func respondOpenAIImageTaskPreparationError(c *gin.Context, err error, write fun
 		respondOpenAIReasoningEffortPolicyError(c, err, write)
 		return
 	}
+	middleware.RecordExcelDashboardIngressError(c, err)
 	write(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 }
 

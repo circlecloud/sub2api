@@ -114,3 +114,20 @@ func validateExcelToolNumberBudget(value any) error {
 	return visit(value, 0)
 }
 
+func validateExcelToolArguments(name string, arguments any, compiled excelCompiledToolSchemas, observations ...excelDashboardEvidence) error {
+	var evidence excelDashboardEvidence
+	if len(observations) > 0 {
+		evidence = observations[0]
+	}
+	if err := validateExcelToolNumberBudget(arguments); err != nil {
+		evidence.report("arguments_number_budget", "", arguments, err)
+		return excelToolError("schema_mismatch")
+	}
+	if schema := compiled[name]; schema != nil {
+		if err := schema.Validate(arguments); err != nil {
+			evidence.schemaFailure("schema_validate", arguments, err)
+			return excelToolError("schema_mismatch")
+		}
+	}
+	return nil
+}

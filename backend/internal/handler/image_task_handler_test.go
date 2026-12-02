@@ -179,7 +179,16 @@ func TestAsyncImageHandlerTaskUsesOwnBodyReservation(t *testing.T) {
 // A body the request already holds moves to the task instead of being charged
 // twice.
 func TestAsyncImageHandlerSubmitRejectsWhenBodyCannotBeRetained(t *testing.T) {
-	requestBody := `{"model":"gpt-image-1","prompt":"cat"}`
+	const path = "/v1/images/generations/async"
+	newRequest := func() *http.Request {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"gpt-image-1","prompt":"cat"}`))
+		req.Header.Set("Content-Type", "application/json")
+		return req
+	}
+	// Size the budget to the actual backing buffer returned by the ingress reader.
+	borrowedBody, err := pkghttputil.ReadRequestBodyWithPrealloc(newRequest())
+	require.NoError(t, err)
+	bodyCapacity := int64(cap(borrowedBody))
 	for _, tt := range []struct {
 		name          string
 		chargeRequest bool
@@ -194,15 +203,18 @@ func TestAsyncImageHandlerSubmitRejectsWhenBodyCannotBeRetained(t *testing.T) {
 			tasks := service.NewImageTaskServiceWithUploader(store, nil, time.Hour, time.Minute)
 			h := &AsyncImageHandler{tasks: tasks}
 			ran := make(chan struct{})
+			finish := make(chan struct{})
+			finishTask := sync.OnceFunc(func() { close(finish) })
+			defer finishTask()
 			h.execute = func(_ string, c *gin.Context) {
-				if !tt.chargeRequest {
-					t.Error("task must not run")
-				}
 				close(ran)
+				<-finish
+				c.JSON(http.StatusOK, gin.H{"data": []gin.H{{"url": "https://example.test/image.png"}}})
 			}
 
-			budget := pkghttputil.NewBodyMemoryBudget(int64(len(requestBody)))
+			budget := pkghttputil.NewBodyMemoryBudget(bodyCapacity)
 			router := gin.New()
+			router.Use(middleware2.RequestBodyLimit(1<<20, budget))
 			router.Use(func(c *gin.Context) {
 				groupID := int64(3)
 				c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{
@@ -211,42 +223,47 @@ func TestAsyncImageHandlerSubmitRejectsWhenBodyCannotBeRetained(t *testing.T) {
 					GroupID: &groupID,
 					Group:   &service.Group{ID: groupID, Platform: service.PlatformOpenAI, AllowImageGeneration: true},
 				})
-				ctx, release := pkghttputil.WithRequestBodyMemoryBudget(c.Request.Context(), budget)
-				defer release()
-				c.Request = c.Request.WithContext(ctx)
-				c.Request.Body = pkghttputil.NewPrereadBody([]byte(requestBody))
+				body := borrowedBody
 				if tt.chargeRequest {
-					require.NoError(t, pkghttputil.ReserveRequestBodyMemory(ctx, int64(len(requestBody))))
+					var err error
+					body, err = pkghttputil.ReadRequestBodyWithPrealloc(c.Request)
+					require.NoError(t, err)
+					require.Equal(t, bodyCapacity, int64(cap(body)))
 				} else {
-					// Another in-flight request holds all remaining capacity.
+					// The borrowed body has no charge on this request. Another request owns the budget.
 					other, releaseOther := pkghttputil.WithRequestBodyMemoryBudget(context.Background(), budget)
 					defer releaseOther()
-					require.NoError(t, pkghttputil.ReserveRequestBodyMemory(other, int64(len(requestBody))))
+					require.NoError(t, pkghttputil.ReserveRequestBodyMemory(other, bodyCapacity))
 				}
+				c.Request.Body = pkghttputil.NewPrereadBody(body)
 				c.Next()
 			})
-			router.POST("/v1/images/generations/async", h.Submit)
+			router.POST(path, h.Submit)
 
-			req := httptest.NewRequest(http.MethodPost, "/v1/images/generations/async", strings.NewReader(requestBody))
-			req.Header.Set("Content-Type", "application/json")
 			w := httptest.NewRecorder()
-			router.ServeHTTP(w, req)
+			router.ServeHTTP(w, newRequest())
 			require.Equal(t, tt.want, w.Code)
 			if !tt.chargeRequest {
 				require.Equal(t, "1", w.Header().Get("Retry-After"))
+				store.mu.RLock()
+				defer store.mu.RUnlock()
 				require.Empty(t, store.tasks)
-				return
-			}
-			select {
-			case <-ran:
-			case <-time.After(time.Second):
-				t.Fatal("accepted task did not run")
+			} else {
+				select {
+				case <-ran:
+				case <-time.After(time.Second):
+					t.Fatal("accepted task did not run")
+				}
+				probe, releaseProbe := pkghttputil.WithRequestBodyMemoryBudget(context.Background(), budget)
+				defer releaseProbe()
+				require.ErrorIs(t, pkghttputil.ReserveRequestBodyMemory(probe, 1), pkghttputil.ErrRequestBodyMemoryBudget)
+				finishTask()
 			}
 			require.Eventually(t, func() bool {
 				ctx, release := pkghttputil.WithRequestBodyMemoryBudget(context.Background(), budget)
 				defer release()
-				return pkghttputil.ReserveRequestBodyMemory(ctx, int64(len(requestBody))) == nil
-			}, time.Second, 10*time.Millisecond, "task must release the body it took over")
+				return pkghttputil.ReserveRequestBodyMemory(ctx, bodyCapacity) == nil
+			}, time.Second, 10*time.Millisecond, "shared budget must be reusable after request and task cleanup")
 		})
 	}
 }

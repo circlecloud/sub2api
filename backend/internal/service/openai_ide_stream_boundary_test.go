@@ -10,9 +10,11 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/exceldashboard"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
@@ -70,6 +72,121 @@ func TestOpenAIIDEUpstreamEventFramesFiltered(t *testing.T) {
 					}
 					require.Equal(t, run(clean, true), run(wire, true), "blocked upstream frame must leave no event/id/retry or delimiter bytes")
 					require.Contains(t, run(wire, false), strings.TrimSpace(strings.Split(extension, "\n")[0]))
+				}
+			})
+		}
+	}
+}
+
+func TestOpenAIIDEConcatenatedUpstreamDocuments(t *testing.T) {
+	const queue = `{"type":"queueEvent","position":2}`
+	const quota = `{"type":"quotaBalanceEvent","quotaBalance":42}`
+	const content = `{"type":"response.output_text.delta","delta":"retained content","output_index":0,"content_index":0}`
+	const terminal = `{"type":"response.completed","response":{"id":"resp_ide","status":"completed","created_at":1700000000,"output":[],"usage":{"input_tokens":3,"output_tokens":2}}}`
+	for _, path := range []string{"responses", "passthrough"} {
+		for _, documents := range [][]string{{queue, terminal}, {terminal, queue}, {content, quota, terminal}, {quota, content, terminal}} {
+			t.Run(path+"/"+strings.Join(documents, "+"), func(t *testing.T) {
+				svc := &OpenAIGatewayService{cfg: &config.Config{}, settingService: &SettingService{ideExtensionBlockUpstreamEventsCached: true, ideExtensionBlockUpstreamEvents: true}}
+				account := &Account{ID: 91, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
+				run := func(wire string) string {
+					rec := httptest.NewRecorder()
+					c, _ := gin.CreateTestContext(rec)
+					c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+					resp := &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(wire))}
+					if path == "responses" {
+						result, err := svc.handleStreamingResponse(c.Request.Context(), resp, c, account, time.Now(), "gpt-5.4", "gpt-5.4")
+						require.NoError(t, err)
+						require.Equal(t, 3, result.usage.InputTokens)
+						require.Equal(t, 2, result.usage.OutputTokens)
+					} else {
+						result, err := svc.handleStreamingResponsePassthrough(c.Request.Context(), resp, c, account, time.Now(), "gpt-5.4", "gpt-5.4")
+						require.NoError(t, err)
+						require.Equal(t, 3, result.usage.InputTokens)
+						require.Equal(t, 2, result.usage.OutputTokens)
+					}
+					return rec.Body.String()
+				}
+				var clean strings.Builder
+				for _, document := range documents {
+					if document == queue || document == quota {
+						continue
+					}
+					clean.WriteString("event: " + effectiveOpenAISSEEventType([]byte(document), "") + "\ndata: " + document + "\n\n")
+				}
+				require.Equal(t, run(clean.String()), run("data: "+strings.Join(documents, "")+"\n\n"))
+			})
+		}
+	}
+}
+
+func TestOpenAIIDEFilteredActivityKeepsReadClock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reader, writer := io.Pipe()
+		defer reader.Close()
+		defer writer.Close()
+		writesDone := make(chan error, 1)
+		go func() {
+			for range 8 {
+				time.Sleep(250 * time.Millisecond)
+				if _, err := io.WriteString(writer, "event: queueEvent\ndata: {}\n\n"); err != nil {
+					writesDone <- err
+					return
+				}
+			}
+			_, err := io.WriteString(writer, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"retained\",\"output_index\":0,\"content_index\":0}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ide\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}}\n\n")
+			writesDone <- err
+		}()
+		svc := &OpenAIGatewayService{cfg: &config.Config{Gateway: config.GatewayConfig{StreamDataIntervalTimeout: 1}}, settingService: &SettingService{ideExtensionBlockUpstreamEventsCached: true, ideExtensionBlockUpstreamEvents: true}}
+		account := &Account{ID: 91, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		start := time.Now()
+		resp := &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: reader}
+		result, err := svc.handleStreamingResponse(c.Request.Context(), resp, c, account, start, "gpt-5.4", "gpt-5.4")
+		require.NoError(t, err)
+		require.NoError(t, <-writesDone)
+		require.NotNil(t, result.firstTokenMs)
+		require.GreaterOrEqual(t, *result.firstTokenMs, 2000, "extension reads are activity, not model output")
+		require.NotContains(t, rec.Body.String(), "queueEvent")
+		require.Contains(t, rec.Body.String(), "retained")
+	})
+}
+
+func TestOpenAIIDEExcelUpstreamEventsBeforeValidation(t *testing.T) {
+	for _, mode := range []string{"stream", "hidden"} {
+		for _, blocked := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/blocked=%t", mode, blocked), func(t *testing.T) {
+				extension := "event: quotaBalanceEvent\nid: upstream-ide\nretry: 1234\ndata: {\"quotaBalance\":42}\n\nevent: queueEvent\ndata: {\"position\":2}\n\n"
+				response := excelCompletedResponse([]any{})
+				response["created_at"] = 1700000000
+				wire := extension + excelFrame(t, map[string]any{"type": "response.completed", "response": response})
+				transport := &excelTestHTTP{do: func(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+					_, _ = io.Copy(io.Discard, req.Body)
+					return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, ContentLength: int64(len(wire)), Body: io.NopCloser(strings.NewReader(wire))}, nil
+				}}
+				gateway := excelPublicTestService(t, transport)
+				gateway.settingService = excelRuntimeSettings(t, "[]", "50", "error")
+				require.NoError(t, gateway.settingService.settingRepo.Set(t.Context(), SettingKeyIDEExtensionBlockUpstreamEvents, fmt.Sprint(blocked)))
+				if mode == "hidden" {
+					require.NoError(t, gateway.settingService.settingRepo.Set(t.Context(), SettingKeyOpenAIExcelProtocolRepairEnabled, "true"))
+				}
+				account := excelTestAccount()
+				detail, output := excelDashboardTestDetail(t, func(c *gin.Context) {
+					result, err := gateway.forwardExcelResponses(c.Request.Context(), c, account, excelJSON(t, excelRepairIngressRequest("responses", true)), "responses", "")
+					if blocked {
+						require.NoError(t, err)
+						require.True(t, result.StreamCompleted)
+					} else {
+						require.Error(t, err, "Excel keeps its existing unknown-event validation when filtering is off")
+					}
+				})
+				if blocked {
+					require.NotContains(t, output.Body.String(), "quotaBalanceEvent")
+					require.NotContains(t, output.Body.String(), "queueEvent")
+					require.False(t, detail.HasError, "%+v", detail.Errors)
+					require.Equal(t, int64(len(wire)), detail.Attempts[0].Response.Size, "Dashboard keeps raw upstream extension bytes")
+					require.Contains(t, []string{exceldashboard.StateComplete, exceldashboard.StateEndedAfterTerminal}, detail.Attempts[0].Response.State)
 				}
 			})
 		}

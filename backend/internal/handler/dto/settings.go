@@ -704,6 +704,8 @@ type OpenAISettings struct {
 	OpenAIExcelJSONRawFields                    service.OpenAIExcelJSONRawFieldsConfig   `json:"openai_excel_json_raw_fields"`
 	OpenAIExcelToolFilter                       service.OpenAIExcelToolFilterConfig      `json:"openai_excel_tool_filter"`
 	OpenAIExcelProtocolRepairEnabled            bool                                     `json:"openai_excel_protocol_repair_enabled"`
+	OpenAIExcelCaptureTextEnabled               bool                                     `json:"openai_excel_capture_text_enabled"`
+	OpenAIExcelCaptureImageEnabled              bool                                     `json:"openai_excel_capture_image_enabled"`
 	OpenAIExcelFastBillingEnabled               bool                                     `json:"openai_excel_fast_billing_enabled"`
 	OpenAIExcelFastBillingModels                []string                                 `json:"openai_excel_fast_billing_models"`
 	OpenAIExcelFreeModels                       []string                                 `json:"openai_excel_free_models"`

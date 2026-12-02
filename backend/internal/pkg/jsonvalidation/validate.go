@@ -84,6 +84,14 @@ func Validate(ctx context.Context, body []byte) error {
 	})
 }
 
+type syntaxObserverKey struct{}
+
+// WithSyntaxObserver reports the decoder's original error and byte offset to
+// internal request diagnostics while Validate keeps returning safe errors.
+func WithSyntaxObserver(ctx context.Context, observe func(error, int64)) context.Context {
+	return context.WithValue(ctx, syntaxObserverKey{}, observe)
+}
+
 // frame records the currently open containers and object-key budget boundaries.
 type frame struct {
 	object    bool
@@ -121,9 +129,11 @@ func validate(ctx context.Context, body []byte, reserve func(int64) error) error
 			if complete {
 				return nil
 			}
+			observeSyntax(ctx, decoder, io.ErrUnexpectedEOF)
 			return ErrInvalidJSON
 		}
 		if err != nil {
+			observeSyntax(ctx, decoder, err)
 			// Go 1.27's jsonv2-backed Token may enforce the same depth limit
 			// before returning the delimiter. Retain our independent stack
 			// limit below, including for the original Token implementation.
@@ -134,6 +144,7 @@ func validate(ctx context.Context, body []byte, reserve func(int64) error) error
 			return ErrInvalidJSON
 		}
 		if complete {
+			observeSyntax(ctx, decoder, errors.New("unexpected JSON value after the first complete value"))
 			return ErrInvalidJSON
 		}
 
@@ -163,6 +174,7 @@ func validate(ctx context.Context, body []byte, reserve func(int64) error) error
 			switch delim {
 			case '{', '[':
 				if len(stack) == MaxDepth {
+					observeSyntax(ctx, decoder, ErrDepthExceeded)
 					return ErrDepthExceeded
 				}
 				if err := reserve(memoryContainerBytes); err != nil {
@@ -178,5 +190,16 @@ func validate(ctx context.Context, body []byte, reserve func(int64) error) error
 			}
 		}
 		complete = len(stack) == 0
+	}
+}
+
+func observeSyntax(ctx context.Context, decoder *json.Decoder, err error) {
+	if observe, _ := ctx.Value(syntaxObserverKey{}).(func(error, int64)); observe != nil {
+		offset := decoder.InputOffset()
+		var syntax *json.SyntaxError
+		if errors.As(err, &syntax) && syntax.Offset > 0 {
+			offset = syntax.Offset
+		}
+		observe(err, offset)
 	}
 }

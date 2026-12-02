@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	middleware "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/coder/websocket"
@@ -243,6 +244,18 @@ func (w *gatewayInitialQuotaWriter) WriteString(data string) (int, error) {
 		err = io.ErrShortWrite
 	}
 	return n, err
+}
+
+func (w *gatewayInitialQuotaWriter) FlushObserved() error {
+	return httputil.FlushResponseWriter(w.ResponseWriter)
+}
+
+func (w *gatewayInitialQuotaWriter) FlushError() error {
+	err := w.FlushObserved()
+	if err == httputil.ErrFlushUnobserved {
+		return nil
+	}
+	return err
 }
 
 func (w *gatewayInitialQuotaWriter) Unwrap() http.ResponseWriter {

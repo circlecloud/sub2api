@@ -225,6 +225,7 @@ func excelSelectedToolDefinitions(prepared *excelPreparedTools) []any {
 	}
 	return definitions
 }
+
 func excelSelectedToolInstructions(prepared *excelPreparedTools, raw any, choice map[string]any, parallel bool) (string, error) {
 	encoded, err := json.Marshal(excelSelectedToolDefinitions(prepared))
 	if err != nil {

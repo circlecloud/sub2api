@@ -831,6 +831,8 @@ const (
 	SettingKeyOpenAIExcelJSONRawFields           = "openai_excel_json_raw_fields"
 	SettingKeyOpenAIExcelToolFilter              = "openai_excel_tool_filter"
 	SettingKeyOpenAIExcelProtocolRepairEnabled   = "openai_excel_protocol_repair_enabled"
+	SettingKeyOpenAIExcelCaptureTextEnabled      = "openai_excel_capture_text_enabled"
+	SettingKeyOpenAIExcelCaptureImageEnabled     = "openai_excel_capture_image_enabled"
 	SettingKeyOpenAIExcelFastBillingEnabled      = "openai_excel_fast_billing_enabled"
 	SettingKeyOpenAIExcelFastBillingModels       = "openai_excel_fast_billing_models"
 	SettingKeyOpenAIExcelFreeModels              = "openai_excel_free_models"

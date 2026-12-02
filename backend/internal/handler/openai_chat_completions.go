@@ -60,18 +60,21 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		return
 	}
 	if len(body) == 0 {
+		middleware2.RecordExcelDashboardIngressMessage(c, "Request body is empty")
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Request body is empty")
 		return
 	}
 
 	if !gjson.ValidBytes(body) {
 		logRequestBodyParseFailure(reqLog, body, nil)
+		middleware2.RecordExcelDashboardIngressMessage(c, "Failed to parse request body")
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
 		return
 	}
 
 	modelResult := gjson.GetBytes(body, "model")
 	if !modelResult.Exists() || modelResult.Type != gjson.String || modelResult.String() == "" {
+		middleware2.RecordExcelDashboardIngressMessage(c, "model is required")
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "model is required")
 		return
 	}
@@ -98,10 +101,12 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 	}
 	reqStream, ok := parseOpenAICompatibleStream(body)
 	if !ok {
+		middleware2.RecordExcelDashboardIngressMessage(c, invalidStreamFieldTypeMessage)
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", invalidStreamFieldTypeMessage)
 		return
 	}
 	if _, err := service.ValidateOpenAIServiceTierField(body); err != nil {
+		middleware2.RecordExcelDashboardIngressError(c, err)
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
@@ -447,6 +452,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		sessionHash = ensureOpenAIPoolModeSessionHash(sessionHash, account)
 		reqLog.Debug("openai_chat_completions.account_selected", zap.Int64("account_id", account.ID), zap.String("account_name", account.Name))
 		setOpsSelectedAccount(c, account.ID, account.Platform)
+		service.StartExcelDashboardToolAccount(c.Request.Context(), account)
 
 		var imageAdmissionPlan *service.OpenAIImageRoutePlan
 		if imageSizeRouted {

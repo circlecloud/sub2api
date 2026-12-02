@@ -1,5 +1,7 @@
+import { flushPromises, mount, RouterLinkStub } from "@vue/test-utils";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { defineComponent, h, reactive } from "vue";
+import { createMemoryHistory, createRouter, type Router } from "vue-router";
 
 import { adminAPI } from "@/api";
 import type { OpenAIExcelToolProtocol, OpenAIModelListAccountCandidate, SystemSettings } from "@/api/admin/settings";

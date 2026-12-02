@@ -17,6 +17,8 @@ type OpenAIExcelSettings struct {
 	JSONRawFields           OpenAIExcelJSONRawFieldsConfig
 	ToolFilter              OpenAIExcelToolFilterConfig
 	ProtocolRepairEnabled   bool
+	CaptureTextEnabled      bool
+	CaptureImageEnabled     bool
 	FastBillingEnabled      bool
 	FastBillingModels       []string
 	RetryIntervals          []int
@@ -178,6 +180,8 @@ func cloneOpenAIExcelTempUnschedulableRules(rules []TempUnschedulableRule) []Tem
 
 func openAIExcelSettingsFromSystem(settings *SystemSettings) OpenAIExcelSettings {
 	result := defaultOpenAIExcelSettings()
+	result.CaptureTextEnabled = settings.OpenAIExcelCaptureTextEnabled
+	result.CaptureImageEnabled = settings.OpenAIExcelCaptureImageEnabled
 	if settings.OpenAIExcelToolTransport != nil {
 		result.ToolTransport = settings.OpenAIExcelToolTransport.Clone()
 	}
@@ -223,6 +227,8 @@ func openAIExcelSettingsFromSystem(settings *SystemSettings) OpenAIExcelSettings
 func parseOpenAIExcelSettings(values map[string]string) OpenAIExcelSettings {
 	result := defaultOpenAIExcelSettings()
 	result.ProtocolRepairEnabled = values[SettingKeyOpenAIExcelProtocolRepairEnabled] == "true"
+	result.CaptureTextEnabled = values[SettingKeyOpenAIExcelCaptureTextEnabled] == "true"
+	result.CaptureImageEnabled = values[SettingKeyOpenAIExcelCaptureImageEnabled] == "true"
 	result.FastBillingEnabled = values[SettingKeyOpenAIExcelFastBillingEnabled] == "true"
 	for key, target := range map[string]*[]string{SettingKeyOpenAIExcelFastBillingModels: &result.FastBillingModels, SettingKeyOpenAIExcelFreeModels: &result.FreeModels, SettingKeyOpenAIExcelPaidModels: &result.PaidModels} {
 		var models []string
@@ -411,6 +417,46 @@ func (s *SettingService) UpdateOpenAIExcelModelList(ctx context.Context, tier st
 	gatewayForwardingCache.Store((*cachedGatewayForwardingSettings)(nil))
 	s.triggerOnUpdate()
 	return nil
+}
+
+// GetOpenAIExcelCaptureSettings reads the two gates from one gateway snapshot.
+func (s *SettingService) GetOpenAIExcelCaptureSettings(ctx context.Context) (textEnabled, imageEnabled bool) {
+	if s == nil || s.settingRepo == nil {
+		return false, false
+	}
+	if cached, ok := gatewayForwardingCache.Load().(*cachedGatewayForwardingSettings); ok && cached != nil && time.Now().UnixNano() < cached.expiresAt {
+		return cached.openAIExcel.CaptureTextEnabled, cached.openAIExcel.CaptureImageEnabled
+	}
+	settings := s.getGatewayForwardingSettings(ctx).openAIExcel
+	return settings.CaptureTextEnabled, settings.CaptureImageEnabled
+}
+
+// Publish the committed keys as the fallback if the next batch read fails.
+func (s *SettingService) refreshOpenAIExcelCaptureAfterWrite(previous *SystemSettings, updates map[string]string) {
+	textEnabled, hasText := updates[SettingKeyOpenAIExcelCaptureTextEnabled]
+	imageEnabled, hasImage := updates[SettingKeyOpenAIExcelCaptureImageEnabled]
+	for {
+		loaded := gatewayForwardingCache.Load()
+		cached, _ := loaded.(*cachedGatewayForwardingSettings)
+		next := cachedGatewayForwardingSettings{openAIExcel: defaultOpenAIExcelSettings()}
+		if cached != nil {
+			next = *cached
+		} else {
+			next.openAIExcel.ConfigUnavailable = true
+			next.openAIExcel.CaptureTextEnabled = previous.OpenAIExcelCaptureTextEnabled
+			next.openAIExcel.CaptureImageEnabled = previous.OpenAIExcelCaptureImageEnabled
+		}
+		next.expiresAt = 0
+		if hasText {
+			next.openAIExcel.CaptureTextEnabled = textEnabled == "true"
+		}
+		if hasImage {
+			next.openAIExcel.CaptureImageEnabled = imageEnabled == "true"
+		}
+		if gatewayForwardingCache.CompareAndSwap(loaded, &next) {
+			return
+		}
+	}
 }
 
 func (s *SettingService) GetOpenAIExcelSettings(ctx context.Context) OpenAIExcelSettings {
