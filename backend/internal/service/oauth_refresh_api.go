@@ -133,10 +133,12 @@ func snapshotOAuthRefreshAccount(account *Account) *Account {
 // OAuthRefreshAPI 统一的 OAuth Token 刷新入口
 // 封装分布式锁、进程内互斥锁、DB 重读、已刷新检查、竞争恢复等通用逻辑
 type OAuthRefreshAPI struct {
-	accountRepo AccountRepository
-	tokenCache  GeminiTokenCache // 可选，nil = 无分布式锁
-	lockTTL     time.Duration
-	localLocks  sync.Map // key: cacheKey string -> value: *contextMutex
+	accountRepo               AccountRepository
+	tokenCache                GeminiTokenCache // 可选，nil = 无分布式锁
+	lockTTL                   time.Duration
+	localLocks                sync.Map // key: cacheKey string -> value: *contextMutex
+	siwcModelCatalogMu        sync.RWMutex
+	siwcModelCatalogRefresher func(context.Context, *Account) error
 }
 
 // NewOAuthRefreshAPI 创建统一刷新 API
@@ -187,6 +189,9 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 	}
 	if executor == nil {
 		return nil, errors.New("oauth refresh executor is nil")
+	}
+	if account.IsOpenAISiwc() {
+		return api.refreshSIWC(ctx, account, executor, refreshWindow)
 	}
 	requestPath := isOAuthRefreshRequestPath(ctx)
 	cacheKey := executor.CacheKey(account)
@@ -240,6 +245,9 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 			return nil, fmt.Errorf("%w: account not found", errOAuthRefreshAccountStateChanged)
 		}
 		return nil, &oauthRefreshStateUnavailableError{err: fmt.Errorf("account not found")}
+	}
+	if freshAccount.IsOpenAISiwc() {
+		return nil, siwcBadRequest("FLOW_MISMATCH", "SIWC refresh requires its owned account lock")
 	}
 	if freshAccount.ID != account.ID {
 		return nil, fmt.Errorf("%w: account identity mismatch", errOAuthRefreshAccountRereadFailed)

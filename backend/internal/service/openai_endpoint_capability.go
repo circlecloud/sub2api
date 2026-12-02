@@ -117,6 +117,12 @@ func (a *Account) OpenAIEndpointCapabilitySupport(capability OpenAIEndpointCapab
 	if capability == OpenAIEndpointCapabilityAny || a == nil {
 		return OpenAIEndpointSupportUnsupported
 	}
+	if a.IsOpenAISiwc() {
+		if a.SupportsOpenAIEndpointCapability(capability) {
+			return OpenAIEndpointSupportSupported
+		}
+		return OpenAIEndpointSupportUnsupported
+	}
 	if capability == OpenAIEndpointCapabilitySeedream && (!a.IsOpenAIApiKey() || a.IsShadow()) {
 		return OpenAIEndpointSupportUnsupported
 	}
@@ -151,6 +157,16 @@ func (a *Account) SupportsOpenAIEndpointCapability(capability OpenAIEndpointCapa
 	}
 	if a == nil || a.IsOpenAIFireFly() {
 		return false
+	}
+	if a.IsOpenAISiwc() {
+		switch capability {
+		case OpenAIEndpointCapabilityResponses, OpenAIEndpointCapabilityResponsesNative,
+			OpenAIEndpointCapabilityChatCompletions, OpenAIEndpointCapabilityMessages,
+			OpenAIEndpointCapabilityResponsesWebSocket:
+			return true
+		default:
+			return false
+		}
 	}
 	// Seedream serves both public Images entrances through its unified upstream.
 	if (capability == OpenAIEndpointCapabilityImagesGenerations || capability == OpenAIEndpointCapabilityImagesEdits) && a.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilitySeedream) {

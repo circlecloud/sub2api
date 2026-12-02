@@ -272,8 +272,26 @@ func AccountFromServiceShallow(a *service.Account) *Account {
 	if a == nil {
 		return nil
 	}
-	redactedCreds, credsStatus := RedactCredentials(a.Credentials)
-	extra := redactAccountManagedExtra(a.Extra)
+	var siwcEligibility *OpenAISiwcEligibility
+	if a.IsOpenAISiwc() {
+		projection := service.ProjectOpenAISiwcAuthoritativeEligibility(a)
+		siwcEligibility = &OpenAISiwcEligibility{
+			Version: projection.Version, Eligible: projection.Eligible, Reason: projection.Reason,
+		}
+	}
+	redactedCreds, credsStatus := RedactCredentials(accountCredentialsFromService(a))
+	extra := redactAccountManagedExtra(service.IntelligenceAccountCanonicalView(a).Extra)
+	if siwcEligibility != nil {
+		delete(redactedCreds, "verified_issuer")
+		delete(redactedCreds, "verified_subject")
+		delete(redactedCreds, service.OpenAISiwcEligibilityCredentialKey)
+		delete(extra, service.OpenAISiwcModelCatalogExtraKey)
+		delete(extra, service.OpenAISiwcModelCatalogRevisionExtraKey)
+	}
+	if limits, ok := extra["model_rate_limits"].(map[string]any); ok {
+		// Scheduling state uses account fields; legacy product scopes are not displayed.
+		delete(limits, "openai:excel_image_quota")
+	}
 	var ollamaCloudUsage *service.OllamaCloudUsageState
 	if state := service.OllamaCloudUsageStateFromAccount(a); state.Eligible {
 		ollamaCloudUsage = state
@@ -290,6 +308,7 @@ func AccountFromServiceShallow(a *service.Account) *Account {
 		Type:                    a.Type,
 		Credentials:             redactedCreds,
 		CredentialsStatus:       credsStatus,
+		OpenAISiwcEligibility:   siwcEligibility,
 		Extra:                   extra,
 		OllamaCloudUsage:        ollamaCloudUsage,
 		OpenCodeGoUsage:         openCodeGoUsage,

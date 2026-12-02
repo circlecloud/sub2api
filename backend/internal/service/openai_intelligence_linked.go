@@ -76,6 +76,9 @@ func normalizeIntelligenceLinkedRules(c *OpenAIIntelligenceDetectionConfig) erro
 
 func intelligenceLinkedAccountAllowed(account *Account, cfg OpenAIIntelligenceDetectionConfig) bool {
 	cfg = cfg.withLinkedModelRulesDefaults()
+	if account != nil && account.IsOpenAISiwc() && ValidateOpenAISiwcInferenceAccount(account) != nil {
+		return false
+	}
 	return account != nil && (!cfg.LinkedModelRulesOAuthOnly || account.IsOAuth())
 }
 

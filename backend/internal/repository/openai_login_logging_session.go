@@ -238,6 +238,22 @@ func openAILoginFlowSanitizeValues(values url.Values) map[string]any {
 	return out
 }
 
+func openAILoginFlowStringOrSlice(values []string, key string) any {
+	if openAILoginFlowSensitiveKey(key) {
+		return openAILoginFlowRedacted
+	}
+	out := make([]string, len(values))
+	for i, value := range values {
+		out[i] = openAILoginFlowSanitizeMetadataValue(key, value)
+		if strings.HasPrefix(value, "https://") || strings.HasPrefix(value, "http://") || strings.EqualFold(key, "Location") || strings.EqualFold(key, "Referer") {
+			out[i] = openAILoginFlowSanitizeURL(value)
+		}
+	}
+	if len(out) == 1 {
+		return out[0]
+	}
+	return out
+}
 
 func openAILoginFlowSanitizeAny(value any, key string) any {
 	return openAILoginFlowSanitizeAnyWithKeyFunc(value, key, openAILoginFlowSensitiveKey)

@@ -247,6 +247,13 @@ type ParentCredentialStatus struct {
 	NeedsReauth     bool       `json:"needs_reauth"`
 }
 
+// OpenAISiwcEligibility is the read-only authorization result for SIWC inference.
+type OpenAISiwcEligibility struct {
+	Version  int    `json:"version"`
+	Eligible bool   `json:"eligible"`
+	Reason   string `json:"reason,omitempty"`
+}
+
 type Account struct {
 	ID       int64   `json:"id"`
 	Name     string  `json:"name"`

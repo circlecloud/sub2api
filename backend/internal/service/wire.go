@@ -129,6 +129,11 @@ func ProvideOpenAIOAuthService(
 	proxyRepo ProxyRepository,
 	oauthClient OpenAIOAuthClient,
 	privacyClientFactory PrivacyClientFactory,
+	proxyResolver *ProxyResolver,
+	accountRepo AccountRepository,
+	settingRepo SettingRepository,
+	tokenCache GeminiTokenCache,
+	refreshAPI *OAuthRefreshAPI,
 ) *OpenAIOAuthService {
 	svc := NewOpenAIOAuthService(proxyRepo, oauthClient)
 	svc.SetPrivacyClientFactory(privacyClientFactory)

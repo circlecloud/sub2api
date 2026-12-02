@@ -123,6 +123,9 @@ func (h *AccountHandler) ExportData(c *gin.Context) {
 	skippedShadows := 0
 	exportable := make([]service.Account, 0, len(accounts))
 	for i := range accounts {
+		if accounts[i].GetCredential(service.OpenAISiwcCreationDraftKey) != "" {
+			continue
+		}
 		if accounts[i].IsCredentialShadow() {
 			skippedShadows++
 			continue
@@ -692,6 +695,9 @@ func validateDataAccount(item DataAccount) error {
 	}
 	if len(item.Credentials) == 0 && item.Type != service.AccountTypeFireFly {
 		return errors.New("account credentials is required")
+	}
+	if candidate := (&service.Account{Platform: item.Platform, Type: item.Type, Credentials: item.Credentials}); candidate.IsOpenAISiwc() {
+		return service.ErrOpenAISiwcCreationAuthorizationRequired
 	}
 	switch item.Type {
 	case service.AccountTypeOAuth, service.AccountTypeWeb, service.AccountTypeSetupToken, service.AccountTypeAPIKey, service.AccountTypeUpstream, service.AccountTypeFireFly:

@@ -57,6 +57,9 @@ func guardCRSShadowParentInvariant(ctx context.Context, repo AccountRepository, 
 	if existing == nil {
 		return nil
 	}
+	if existing.IsOpenAISiwc() {
+		return ErrOpenAISiwcInferenceUnavailable
+	}
 	// 目标仍是合法影子父(OpenAI OAuth)→ 放行(常见:OpenAI OAuth 分支重新同步母账号),免去一次查询。
 	if newPlatform == PlatformOpenAI && newType == AccountTypeOAuth {
 		return nil
@@ -662,6 +665,20 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 		if err != nil {
 			item.Action = "failed"
 			item.Error = err.Error()
+			result.Failed++
+			result.Items = append(result.Items, item)
+			continue
+		}
+		if flowErr := validateOpenAISiwcCredentialEdit(existing, PlatformOpenAI, AccountTypeOAuth, credentials, false); flowErr != nil {
+			item.Action = "failed"
+			item.Error = flowErr.Error()
+			result.Failed++
+			result.Items = append(result.Items, item)
+			continue
+		}
+		if existing.IsOpenAISiwc() || (&Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: credentials}).IsOpenAISiwc() {
+			item.Action = "failed"
+			item.Error = ErrOpenAISiwcInferenceUnavailable.Error()
 			result.Failed++
 			result.Items = append(result.Items, item)
 			continue
@@ -1423,7 +1440,7 @@ func crsExportAccounts(ctx context.Context, client *http.Client, baseURL, adminT
 // refreshOAuthToken attempts to refresh OAuth token for a synced account
 // Returns updated credentials or nil if refresh failed/not applicable
 func (s *CRSSyncService) refreshOAuthToken(ctx context.Context, account *Account) map[string]any {
-	if account.Type != AccountTypeOAuth {
+	if account.IsOpenAISiwc() || account.Type != AccountTypeOAuth {
 		return nil
 	}
 

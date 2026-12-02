@@ -283,6 +283,12 @@ func verifyOpenAITOTPResult(ctx context.Context, session openAIAuthHTTPSession, 
 			verifiedChallenges[challenge] = true
 		}
 		result := openAIAuthVerificationResult(verified, currentURL)
+		if strings.ToLower(strings.TrimSpace(input.OAuthFlow)) == "siwc" && result.ContinueURL == "" && result.MFAChallenge == nil {
+			switch openAILoginToOAuthResolvePageType(result.ResponseURL, verified) {
+			case openAILoginToOAuthPageWorkspaceSelection, openAILoginSIWCPageConsent, "external_url":
+				result.ContinueURL = result.ResponseURL
+			}
+		}
 		if result.ContinueURL == "" || result.MFAChallenge != nil {
 			return nil, infraerrors.New(http.StatusBadGateway, "OPENAI_LOGIN_VERIFICATION_UNKNOWN", "TOTP response did not confirm authorization progress")
 		}

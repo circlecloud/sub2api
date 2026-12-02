@@ -415,6 +415,7 @@ function mountModal(account: any = makeOpenAILoginAccount(), props: Record<strin
         Icon: true,
         OAuthAuthorizationFlow: realFlow ? false : OAuthAuthorizationFlowStub,
         ProxySelector: ProxySelectorStub,
+        OpenAISiwcAuthorizationPanel: true,
         KiroOAuthPanel: {
           template: '<div data-testid="admin-kiro-oauth-panel"><button data-testid="admin-kiro-oauth-authorize" @click="$emit(\'authorized\', { region: \'us-east-1\', access_token: \'kiro-oauth-access\' })">authorize</button></div>',
           props: ['credentials'],
@@ -432,6 +433,35 @@ function mountModal(account: any = makeOpenAILoginAccount(), props: Record<strin
 }
 
 describe('admin/account/ReAuthAccountModal', () => {
+  it('forwards an SIWC state update while keeping the reauthorization dialog open', async () => {
+    const account = { ...makeOpenAIOAuthAccount(), credentials: { oauth_flow: 'siwc', client_id: 'own-registration' } }
+    const proxies = [{ id: 9, name: 'Authorization proxy', protocol: 'direct' }]
+    const wrapper = mountModal(account, { proxies })
+    expect(wrapper.findComponent({ name: 'OpenAISiwcAuthorizationPanel' }).props('proxies')).toEqual(proxies)
+    expect(wrapper.findComponent({ name: 'OpenAISiwcAuthorizationPanel' }).props('managed')).toBe(false)
+    const result = { ...account, credentials: { ...account.credentials, siwc_authorization_status: 'authorized' }, openai_siwc_eligibility: { version: 1, eligible: false, reason: 'OPENAI_SIWC_SCOPE_INSUFFICIENT' } }
+    wrapper.findComponent({ name: 'OpenAISiwcAuthorizationPanel' }).vm.$emit('updated', result)
+    await flushPromises()
+    expect(wrapper.emitted('updated')).toEqual([[result]])
+    expect(wrapper.emitted('reauthorized')).toBeUndefined()
+    expect(wrapper.emitted('close')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('forwards hosted startup and progress requests only through its explicit opt-in', async () => {
+    const account = { ...makeOpenAIOAuthAccount(), credentials: { oauth_flow: 'siwc' } }
+    const wrapper = mountModal(account, { managedSIWC: true, siwcLoginActive: true, siwcLoginRunning: true, siwcLoginAccountId: account.id })
+    const panel = wrapper.getComponent({ name: 'OpenAISiwcAuthorizationPanel' })
+    expect(panel.props()).toMatchObject({ managed: true, managedActive: true, managedRunning: true, managedAccountId: account.id })
+    const request = { account, payload: { account_id: account.id, oauth_flow: 'siwc' } }
+    panel.vm.$emit('start-login', request)
+    panel.vm.$emit('view-login')
+    await flushPromises()
+    expect(wrapper.emitted('start-siwc-login')).toEqual([[request]])
+    expect(wrapper.emitted('view-siwc-login')).toEqual([[]])
+    wrapper.unmount()
+  })
+
   beforeEach(() => {
     vi.mocked(adminAPI.antigravity.generateAuthUrl).mockReset().mockResolvedValue({
       auth_url: 'https://auth.example', session_id: 'ag-session', state: 'ag-state'

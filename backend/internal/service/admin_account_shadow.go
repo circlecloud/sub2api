@@ -34,6 +34,9 @@ func (s *adminServiceImpl) CreateShadow(ctx context.Context, parentID int64, opt
 	if err != nil {
 		return nil, fmt.Errorf("get parent account: %w", err)
 	}
+	if parent.IsOpenAISiwc() {
+		return nil, ErrOpenAISiwcInferenceUnavailable
+	}
 	if !parent.IsOpenAIOAuth() || (shadowType == "spark" && parent.Type != AccountTypeOAuth) {
 		return nil, infraerrors.New(http.StatusBadRequest, errorPrefix+"INVALID_PARENT",
 			"shadow requires an OpenAI OAuth parent account")

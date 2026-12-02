@@ -21,6 +21,20 @@ vi.mock('@/composables/useClipboard', () => ({
 }))
 
 describe('OAuthAuthorizationFlow', () => {
+  it.each(['openai', 'grok'] as const)('preserves the local callback notice for %s authorization', (platform) => {
+    const wrapper = mount(OAuthAuthorizationFlow, {
+      props: {
+        addMethod: 'oauth',
+        platform,
+        showCookieOption: false,
+        initialInputMethod: 'manual'
+      },
+      global: { stubs: { Icon: true } }
+    })
+
+    expect(wrapper.get('div.border-amber-300').text()).toBe(`admin.accounts.oauth.${platform}.importantNotice`)
+  })
+
   it.each(['?', '#'])('extracts Excel callback code and state from %s parameters', async (separator) => {
     const wrapper = mount(OAuthAuthorizationFlow, {
       props: {

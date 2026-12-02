@@ -252,7 +252,7 @@ func (a *Account) IsSchedulableAt(now time.Time) bool {
 // 手动 Schedulable 开关:spark 影子拥有独立 spark 配额窗口,母账号 global 429(走 RateLimitResetAt)
 // 不应连坐 spark(否则重新耦合影子架构本应解耦的两条 429 道)。nil receiver 返回 false。
 func (a *Account) IsCredentialUsableForShadow() bool {
-	if a == nil || !a.IsActive() {
+	if a == nil || a.IsOpenAISiwc() || !a.IsActive() {
 		return false
 	}
 	now := time.Now()
@@ -919,6 +919,9 @@ func (a *Account) IsModelSupported(requestedModel string) bool {
 }
 
 func (a *Account) isModelMappingSupported(requestedModel string) bool {
+	if a.IsOpenAISiwc() {
+		return openAISiwcConfiguredModelSupported(a, requestedModel)
+	}
 	if a.UsesAntigravityIDE() {
 		_, err := ResolveAntigravityIDEModel(a, requestedModel)
 		return err == nil
@@ -1014,6 +1017,9 @@ func (a *Account) GetOpenAICompactMode() string {
 // OpenAICompactSupportKnown reports whether compact capability is known for this
 // account and, when known, whether it is supported.
 func (a *Account) OpenAICompactSupportKnown() (supported bool, known bool) {
+	if a.IsOpenAISiwc() {
+		return false, true
+	}
 	if a == nil || !a.IsOpenAI() {
 		return false, false
 	}
@@ -1499,17 +1505,27 @@ func (a *Account) IsOpenAIOAuth() bool {
 // inference protocol. Setup tokens share that forwarding contract but do not
 // participate in the refreshable OAuth credential lifecycle.
 func (a *Account) IsOpenAIOAuthLike() bool {
-	return a != nil && a.IsOpenAI() && (a.Type == AccountTypeOAuth || a.Type == AccountTypeSetupToken)
+	return a != nil && !a.IsOpenAISiwc() && a.IsOpenAI() && (a.Type == AccountTypeOAuth || a.Type == AccountTypeSetupToken)
+}
+
+// IsOpenAISiwc identifies Sign in with ChatGPT independently of token availability.
+// OAuth accounts without the explicit flow marker retain their Codex behavior.
+func (a *Account) IsOpenAISiwc() bool {
+	if a == nil || a.Platform != PlatformOpenAI || a.Type != AccountTypeOAuth {
+		return false
+	}
+	flow, err := NormalizeOpenAIOAuthFlow(a.GetCredential("oauth_flow"))
+	return err == nil && flow == "siwc"
 }
 
 // UsesOpenAICodexProtocol preserves legacy OpenAI gateway OAuth routing for
 // accounts whose platform is implicit, while adding OpenAI SetupToken.
 func (a *Account) UsesOpenAICodexProtocol() bool {
-	return a != nil && (a.Type == AccountTypeOAuth || a.IsOpenAIOAuthLike())
+	return a != nil && !a.IsOpenAISiwc() && (a.Type == AccountTypeOAuth || a.IsOpenAIOAuthLike())
 }
 
 func (a *Account) IsOpenAIChatGPTSubscription() bool {
-	if !a.IsOpenAIOAuth() {
+	if a.IsOpenAISiwc() || !a.IsOpenAIOAuth() {
 		return false
 	}
 	switch a.GetOpenAIPlanType() {

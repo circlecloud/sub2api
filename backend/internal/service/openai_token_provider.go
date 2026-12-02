@@ -149,7 +149,17 @@ func (p *OpenAITokenProvider) GetAccessToken(ctx context.Context, account *Accou
 	if account == nil {
 		return "", errors.New("account is nil")
 	}
-	if account.Platform != PlatformOpenAI || account.Type != AccountTypeOAuth {
+	if _, err := NormalizeOpenAIOAuthFlow(account.GetCredential("oauth_flow")); err != nil {
+		return "", err
+	}
+	if account.IsOpenAISiwc() {
+		snapshot, err := p.GetSIWCAuthSnapshot(ctx, account)
+		if err != nil {
+			return "", err
+		}
+		return snapshot.AccessToken, nil
+	}
+	if account.Platform != PlatformOpenAI || (account.Type != AccountTypeOAuth && !IsOpenAIWebAccount(account)) {
 		return "", errors.New("not an openai oauth account")
 	}
 	cacheKey := OpenAITokenCacheKey(account)
@@ -271,7 +281,10 @@ func (p *OpenAITokenProvider) GetAccessToken(ctx context.Context, account *Accou
 		}
 	}
 
-	accessToken := account.GetCredential("access_token")
+	if account.IsOpenAISiwc() {
+		return "", ErrOpenAISiwcInferenceUnavailable
+	}
+	accessToken := openAIAccessTokenForProvider(account)
 	if strings.TrimSpace(accessToken) == "" {
 		return "", errors.New("access_token not found in credentials")
 	}
@@ -346,6 +359,7 @@ func (p *OpenAITokenProvider) disableAccountMissingRefreshToken(account *Account
 	}
 	if p.tokenCache != nil {
 		cacheKey := OpenAITokenCacheKey(account)
+
 		if err := p.tokenCache.DeleteAccessToken(bgCtx, cacheKey); err != nil {
 			slog.Warn("openai_token_provider.cache_delete_failed",
 				"account_id", account.ID,

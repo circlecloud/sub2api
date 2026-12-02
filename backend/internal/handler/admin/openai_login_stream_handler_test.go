@@ -65,6 +65,29 @@ func TestOpenAILoginStreamErrorPayload(t *testing.T) {
 	}, payload["metadata"])
 }
 
+func TestOpenAILoginStreamSIWCStateRedactionPreservesInteraction(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/stream", nil)
+	streamOpenAILoginWithHeartbeat(ctx, func(runCtx context.Context) (*service.Account, error) {
+		service.EmitOpenAILoginFlowEvent(runCtx, service.OpenAILoginFlowLogEvent{
+			Type: "phase", Phase: "workspace_required", SessionID: "synthetic-local-interaction", ChallengeID: "synthetic-local-challenge",
+			Metadata: map[string]string{"session_id": "synthetic-local-interaction", "auth_session_id": "synthetic-upstream-auth-session", "context": "synthetic-opaque-context", "continue_url": "http://127.0.0.1:1455/auth/callback?code=synthetic-code&state=synthetic-state"},
+		})
+		return &service.Account{ID: 42, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, Credentials: map[string]any{"oauth_flow": "siwc"}}, nil
+	}, time.Hour)
+	body := recorder.Body.String()
+	require.Contains(t, body, "synthetic-local-interaction")
+	require.Contains(t, body, "synthetic-local-challenge")
+	for _, sensitive := range []string{"synthetic-upstream-auth-session", "synthetic-opaque-context", "synthetic-code", "synthetic-state"} {
+		require.NotContains(t, body, sensitive)
+	}
+	frames := parseOpenAILoginStreamFrames(t, body)
+	require.Equal(t, "result", frames[len(frames)-2].event)
+	require.Equal(t, float64(42), frames[len(frames)-2].data["account"].(map[string]any)["id"])
+}
+
 // Exercise actual HTTP framing and flushing while authorization is waiting for input.
 func TestOpenAILoginStreamHeartbeatNetwork(t *testing.T) {
 	gin.SetMode(gin.TestMode)

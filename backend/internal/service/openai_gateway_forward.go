@@ -19,7 +19,25 @@ import (
 )
 
 // Forward forwards request to OpenAI API
-func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte) (*OpenAIForwardResult, error) {
+func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte) (forwardResult *OpenAIForwardResult, forwardErr error) {
+	if account.IsOpenAISiwc() {
+		markOpenAISiwcRequest(c, OpenAISiwcResponsesRequest, body)
+		if isOpenAIResponsesCompactPath(c) {
+			err := siwcParameterError("endpoint", "SIWC does not support Responses compact")
+			return nil, s.finishOpenAISiwcError(ctx, c, account, nil, err, "responses", false)
+		}
+		if _, err := NormalizeOpenAISiwcRequest(body, OpenAISiwcResponsesRequest); err != nil {
+			return nil, s.finishOpenAISiwcError(ctx, c, account, nil, err, "responses", false)
+		}
+		identityCtx, err := withOpenAISiwcOriginalPromptCacheKey(ctx, body)
+		if err != nil {
+			return nil, s.finishOpenAISiwcError(ctx, c, account, nil, err, "responses", false)
+		}
+		ctx = identityCtx
+	}
+	ctx = withOpenAICodex429BalanceState(ctx, c)
+	ResetExcelRetryExhaustion(c)
+	ctx = withModelRouterSchedulingModel(ctx, account, gjson.GetBytes(body, "model").String())
 	beginUpstreamResponseModelObservation(c)
 	if account.IsBasispointsExcelShadow() {
 		if task := openAIForcedImageToolTaskFromContext(ctx); task != nil {
@@ -97,7 +115,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			body = reasoningBody
 		}
 	}
-	responsesLite := account.IsOpenAI() && isOpenAIResponsesLiteHeader(c.GetHeader(responsesLiteHeader))
+	responsesLite := !account.IsOpenAISiwc() && account.IsOpenAI() && isOpenAIResponsesLiteHeader(c.GetHeader(responsesLiteHeader))
 	if responsesLite {
 		liteBody, changed, liteErr := normalizeOpenAIResponsesLitePayloadForAccount(body, account)
 		if liteErr != nil {
@@ -119,9 +137,12 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	wsDecision := s.getOpenAIWSProtocolResolver().Resolve(account)
 	// 仅允许 WS 入站请求走 WS 上游，避免出现 HTTP -> WS 协议混用。
 	wsDecision = resolveOpenAIWSDecisionByClientTransport(wsDecision, GetOpenAIClientTransport(c))
-	passthroughEnabled := account.IsOpenAIPassthroughEnabled()
+	if account.IsOpenAISiwc() {
+		wsDecision.Transport = OpenAIUpstreamTransportHTTPSSE
+	}
+	passthroughEnabled := !account.IsOpenAISiwc() && account.IsOpenAIPassthroughEnabled()
 	compactPath := isOpenAIResponsesCompactPath(c)
-	if shouldFlattenOpenAIResponsesNamespaces(account, wsDecision.Transport, passthroughEnabled, compactPath) {
+	if !account.IsOpenAISiwc() && shouldFlattenOpenAIResponsesNamespaces(account, wsDecision.Transport, passthroughEnabled, compactPath) {
 		body, err = flattenOpenAIResponsesNamespaces(c, body)
 		if err != nil {
 			setOpsUpstreamError(c, http.StatusBadRequest, err.Error(), "")
@@ -131,7 +152,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			return nil, err
 		}
 	}
-	if shouldStripOpenAIResponsesInputNamespaces(account, wsDecision.Transport, passthroughEnabled) {
+	if !account.IsOpenAISiwc() && shouldStripOpenAIResponsesInputNamespaces(account, wsDecision.Transport, passthroughEnabled) {
 		keepToolCallNamespaces := shouldKeepOpenAIResponsesToolCallNamespaces(
 			account, wsDecision.Transport, passthroughEnabled, compactPath, body,
 		)
@@ -191,7 +212,11 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	if account.IsOpenCodeGo() && IsOpenCodeUnsupportedModel(routingModel) {
 		return nil, writeOpenCodeUnsupportedModelError(c, false, routingModel)
 	}
-	switch s.resolveUpstreamProtocolFor(ctx, account, APIProtocolResponses, routingModel) {
+	upstreamProtocol := APIProtocolResponses
+	if !account.IsOpenAISiwc() {
+		upstreamProtocol = s.resolveUpstreamProtocolFor(ctx, account, APIProtocolResponses, routingModel)
+	}
+	switch upstreamProtocol {
 	case APIProtocolAnthropic:
 		// Responses 客户端 × Anthropic 上游：转成 Anthropic 请求走原生端点。不能落到
 		// raw-CC 分支——其 URL 构造会把 anthropic base 当 CC base 用。
@@ -201,7 +226,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		return s.forwardResponsesViaRawChatCompletions(ctx, c, account, body, startTime)
 	}
 	SetActualOpenAIUpstreamEndpoint(c, openAIResponsesUpstreamEndpoint)
-	if account.IsOpenAI() && (account.IsOpenAIApiKey() || account.IsOpenAIOAuthLike()) {
+	if !account.IsOpenAISiwc() && account.IsOpenAI() && (account.IsOpenAIApiKey() || account.IsOpenAIOAuthLike()) {
 		normalizedReasoningBody, reasoningChanged, reasoningErr := normalizeOpenAIResponsesReasoningContentReplay(body)
 		if reasoningErr != nil {
 			return nil, fmt.Errorf("normalize OpenAI Responses reasoning content replay: %w", reasoningErr)
@@ -381,7 +406,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	if apiKey != nil {
 		imageGenerationAllowed = GroupAllowsImageGeneration(apiKey.Group)
 	}
-	codexImageGenerationBridgeEnabled := isCodexCLI &&
+	codexImageGenerationBridgeEnabled := !account.IsOpenAISiwc() && isCodexCLI &&
 		!isOpenAIResponsesLiteHeader(c.GetHeader(responsesLiteHeader)) &&
 		imageGenerationAllowed &&
 		codexImageGenerationExplicitToolPolicy != codexImageGenerationExplicitToolPolicyStrip &&
@@ -441,7 +466,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Upstream model resolved: %s -> %s (account: %s, type: %s, isCodexCLI: %v)", billingModel, upstreamModel, account.Name, account.Type, isCodexCLI)
 		}
 	}
-	if strings.TrimSpace(gjson.GetBytes(body, "reasoning.effort").String()) == "minimal" {
+	if !account.IsOpenAISiwc() && strings.TrimSpace(gjson.GetBytes(body, "reasoning.effort").String()) == "minimal" {
 		markPatchSet("reasoning.effort", "none")
 		logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Normalized reasoning.effort: minimal -> none (account: %s)", account.Name)
 	}
@@ -495,7 +520,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 
 	// /responses/compact 是会话压缩请求：上游不接受 tool_choice（400 unknown_parameter），
 	// 注入 image_generation 工具也没有意义，整块豁免。
-	if imageGenerationAllowed && !isCompactRequest && (codexImageGenerationBridgeEnabled || isOpenAIImageGenerationModel(requestView.Model) || openAIRequestBodyImageGenerationToolNeedsNormalization(body) || isOpenAIImageGenerationModel(upstreamModel)) {
+	if !account.IsOpenAISiwc() && imageGenerationAllowed && !isCompactRequest && (codexImageGenerationBridgeEnabled || isOpenAIImageGenerationModel(requestView.Model) || openAIRequestBodyImageGenerationToolNeedsNormalization(body) || isOpenAIImageGenerationModel(upstreamModel)) {
 		decoded, decodeErr := ensureReqBody()
 		if decodeErr != nil {
 			return nil, decodeErr
@@ -538,7 +563,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	}
 	imageIntentBoundary := openAIImageIntentBoundary{known: imageIntentKnown, value: imageIntent}
 
-	if isCodexSparkModel(upstreamModel) && openAIRequestBodyMayContainImageInput(body) {
+	if !account.IsOpenAISiwc() && isCodexSparkModel(upstreamModel) && openAIRequestBodyMayContainImageInput(body) {
 		decoded, decodeErr := ensureReqBody()
 		if decodeErr != nil {
 			return nil, decodeErr
@@ -650,7 +675,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		}
 	}
 
-	if !SupportsVerbosity(upstreamModel) && gjson.GetBytes(body, "text.verbosity").Exists() {
+	if !account.IsOpenAISiwc() && !SupportsVerbosity(upstreamModel) && gjson.GetBytes(body, "text.verbosity").Exists() {
 		markPatchDelete("text.verbosity")
 	}
 
@@ -768,7 +793,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			markDecodedModified()
 		}
 	}
-	if reqBody != nil || openAIResponsesInputMayNeedTruncation(body) {
+	if !account.IsOpenAISiwc() && (reqBody != nil || openAIResponsesInputMayNeedTruncation(body)) {
 		decoded, decodeErr := ensureReqBody()
 		if decodeErr != nil {
 			return nil, decodeErr
@@ -811,7 +836,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	lineageGroupID := getOpenAIGroupIDFromContext(c)
 	lineageEntryBody := body
 	lineageSessionHash := ""
-	if stateStore := s.getOpenAIWSStateStore(); stateStore != nil && stateStore.HasAnySessionInvalidEncryptedContent() {
+	if stateStore := s.getOpenAIWSStateStore(); !account.IsOpenAISiwc() && stateStore != nil && stateStore.HasAnySessionInvalidEncryptedContent() {
 		lineageSessionHash = s.GenerateSessionHash(c, body)
 		if invalidDigests := stateStore.GetSessionInvalidEncryptedContentDigests(lineageGroupID, lineageSessionHash); len(invalidDigests) > 0 {
 			strippedBody, strippedCount := s.stripSessionInvalidEncryptedContentLogged(
@@ -844,9 +869,18 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		imageSizeTier = imageCfg.SizeTier
 		imageInputSize = imageCfg.InputSize
 	}
+	// Acquire the SIWC route before the first token refresh.
+	ctx, releaseSIWCProxy, err := s.prepareSIWCHTTPProxyRequest(ctx, account)
+	if err != nil {
+		return nil, s.finishOpenAISiwcError(ctx, c, account, nil, err, "responses", false)
+	}
+	defer releaseSIWCProxy()
 	// Get access token
 	token, _, err := s.GetAccessToken(ctx, account)
 	if err != nil {
+		if account.IsOpenAISiwc() {
+			return nil, s.finishOpenAISiwcError(ctx, c, account, nil, err, "responses", false)
+		}
 		return nil, err
 	}
 	SetOpsUpstreamModel(c, upstreamModel)
@@ -1145,6 +1179,10 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		// applied before the broader first-output guard so a typed response-header
 		// timeout can re-enter the rectifier retry budget instead of generic failover.
 		upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
+		if account.IsOpenAISiwc() {
+			upstreamCtx = ctx
+		}
+		upstreamCtx = s.ApplyOpenAIStreamResponseHeaderRectifierContext(upstreamCtx, reqStream)
 		var headerGuard *openAIFirstOutputHeaderGuard
 		if firstOutputTimeout > 0 {
 			upstreamCtx, headerGuard = newOpenAIFirstOutputHeaderGuard(
@@ -1159,6 +1197,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		if err != nil {
 			if headerGuard != nil {
 				headerGuard.close()
+			}
+			if account.IsOpenAISiwc() {
+				return nil, s.finishOpenAISiwcError(ctx, c, account, nil, err, "responses", false)
 			}
 			return nil, err
 		}
@@ -1177,7 +1218,12 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		// retry below can prove this attempt wrote nothing (keepalive comments are
 		// excluded, matching the first-output failover accounting).
 		attemptOutputSizeBefore := OpenAICompactKeepaliveAdjustedWrittenSize(c)
-		resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+		var resp *http.Response
+		if account.IsOpenAISiwc() {
+			resp, err = s.doOpenAIHTTPUpstream(upstreamReq, proxyURL, account)
+		} else {
+			resp, err = s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+		}
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 		if headerGuard != nil && headerGuard.stopHeaderWait() {
 			if resp != nil && resp.Body != nil {
@@ -1230,6 +1276,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			_ = resp.Body.Close()
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
 
+			if account.IsOpenAISiwc() {
+				return s.handleOpenAISiwcHTTPError(ctx, c, account, resp, respBody, "responses", reqStream, originalModel, billingModel, upstreamModel, startTime)
+			}
 			upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(respBody))
 			upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
 			upstreamCode := extractUpstreamErrorCode(respBody)
@@ -1345,6 +1394,15 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			return s.handleErrorResponse(ctx, resp, c, account, body, resolveOpenAIErrorSchedulingModel(billingModel, upstreamModel))
 		}
 		defer func() { _ = resp.Body.Close() }()
+		if account.IsOpenAISiwc() {
+			result, err := s.handleOpenAISiwcResponse(ctx, resp, c, account, "responses", reqStream, originalModel, billingModel, upstreamModel, startTime)
+			if result != nil {
+				result.ServiceTier = resolvedOpenAIUpstreamServiceTier(c, extractOpenAIServiceTierFromBody(body))
+				result.ReasoningEffort = reasoningEffort
+			}
+			stampOpenAIResponsesUpstreamEndpoint(c, result)
+			return result, err
+		}
 
 		if mapping, ok := openAIResponsesClientToolMapping(c); ok && isEventStreamResponse(resp.Header) {
 			maxLineSize := defaultMaxLineSize

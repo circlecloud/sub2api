@@ -917,13 +917,24 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     const primary = wrapper.get('[data-tour="account-form-platform"]')
     const groups = primary.element.parentElement!.querySelectorAll(':scope > div')
 
+    expect(wrapper.getComponent(BaseDialogStub).attributes('width')).toBe('extra-wide')
     expect(groups).toHaveLength(3)
     expect(Array.from(groups, group => group.querySelectorAll(':scope > button').length)).toEqual([7, 4, 3])
     for (const group of groups) {
       expect(Array.from(group.classList)).toEqual(expect.arrayContaining([
+        'flex', 'min-w-0', 'max-w-full', 'flex-nowrap', 'overflow-x-auto',
+        'max-sm:[&>button]:flex-none', '[&>button]:whitespace-nowrap',
       ]))
       expect(group.classList.contains('flex-wrap')).toBe(false)
+      expect(group.classList.contains('sm:flex-wrap')).toBe(false)
+      expect(group.classList.contains('sm:overflow-x-visible')).toBe(false)
     }
+
+    await selectButtonByText(wrapper, 'OpenAI')
+    const accountTypes = wrapper.get('[data-tour="account-form-type"]')
+    expect(accountTypes.classes()).toEqual(expect.arrayContaining(['grid-cols-1', 'sm:grid-cols-2', 'xl:grid-cols-5']))
+    expect(accountTypes.findAll('button')).toHaveLength(5)
+    expect(accountTypes.get('[data-testid="openai-firefly-type-option"]').exists()).toBe(true)
     wrapper.unmount()
   })
 

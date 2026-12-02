@@ -498,12 +498,20 @@ const plans = ref<ScheduledTestPlan[]>([])
 const results = ref<ScheduledTestResult[]>([])
 const expandedPlanId = ref<number | null>(null)
 let resultsRequestId = 0
+let panelGeneration = 0
+let plansRequestId = 0
+const captureSession = () => {
+  const generation = panelGeneration
+  const accountId = props.accountId
+  return () => props.show && accountId != null && generation === panelGeneration && props.accountId === accountId
+}
+const ownsPlan = (plan: ScheduledTestPlan) => props.show && plan.account_id === props.accountId && plans.value.some(current => current.id === plan.id)
 watch(expandedPlanId, () => {
   resultsRequestId++
   results.value = []
   loadingResults.value = false
 }, { flush: 'sync' })
-onBeforeUnmount(() => { resultsRequestId++ })
+onBeforeUnmount(() => { panelGeneration++; plansRequestId++; resultsRequestId++ })
 const expandedResultIds = reactive(new Set<number>())
 const showAddForm = ref(false)
 const showDeleteConfirm = ref(false)
@@ -534,37 +542,50 @@ const resetNewPlan = () => {
   newPlan.auto_recover = false
 }
 
-// Load plans when dialog opens
 watch(
-  () => props.show,
-  async (visible) => {
-    if (visible && props.accountId) {
-      await loadPlans()
-    } else {
-      plans.value = []
-      results.value = []
-      expandedPlanId.value = null
-      expandedResultIds.clear()
-      showAddForm.value = false
-      showDeleteConfirm.value = false
-    }
-  }
+  [() => props.show, () => props.accountId],
+  ([visible, accountId]) => {
+    panelGeneration++
+    plansRequestId++
+    resultsRequestId++
+    loading.value = false
+    creating.value = false
+    updating.value = false
+    loadingResults.value = false
+    plans.value = []
+    results.value = []
+    expandedPlanId.value = null
+    expandedResultIds.clear()
+    showAddForm.value = false
+    showDeleteConfirm.value = false
+    deletingPlan.value = null
+    editingPlanId.value = null
+    resetNewPlan()
+    if (visible && accountId) void loadPlans()
+  },
+  { immediate: true, flush: 'sync' }
 )
 
-const loadPlans = async () => {
-  if (!props.accountId) return
+async function loadPlans() {
+  const accountId = props.accountId
+  if (!props.show || !accountId) return
+  const current = captureSession()
+  const requestId = ++plansRequestId
   loading.value = true
   try {
-    plans.value = await adminAPI.scheduledTests.listByAccount(props.accountId)
+    const data = await adminAPI.scheduledTests.listByAccount(accountId)
+    if (!current() || requestId !== plansRequestId) return
+    plans.value = data.filter(plan => plan.account_id === accountId)
   } catch (error: any) {
-    appStore.showError(error?.message || 'Failed to load plans')
+    if (current() && requestId === plansRequestId) appStore.showError(error?.message || 'Failed to load plans')
   } finally {
-    loading.value = false
+    if (current() && requestId === plansRequestId) loading.value = false
   }
 }
 
 const handleCreate = async () => {
-  if (!props.accountId || !newPlan.model_id || !newPlan.cron_expression) return
+  if (!props.show || !props.accountId || creating.value || !newPlan.model_id || !newPlan.cron_expression) return
+  const current = captureSession()
   creating.value = true
   try {
     const maxResults = Number(newPlan.max_results) || 100
@@ -576,31 +597,36 @@ const handleCreate = async () => {
       max_results: maxResults,
       auto_recover: newPlan.auto_recover
     })
+    if (!current()) return
     appStore.showSuccess(t('admin.scheduledTests.createSuccess'))
     showAddForm.value = false
     resetNewPlan()
     await loadPlans()
   } catch (error: any) {
-    appStore.showError(error?.message || 'Failed to create plan')
+    if (current()) appStore.showError(error?.message || 'Failed to create plan')
   } finally {
-    creating.value = false
+    if (current()) creating.value = false
   }
 }
 
 const handleToggleEnabled = async (plan: ScheduledTestPlan, enabled: boolean) => {
+  if (!ownsPlan(plan)) return
+  const current = captureSession()
   try {
     const updated = await adminAPI.scheduledTests.update(plan.id, { enabled })
+    if (!current()) return
     const index = plans.value.findIndex((p) => p.id === plan.id)
     if (index !== -1) {
       plans.value[index] = updated
     }
     appStore.showSuccess(t('admin.scheduledTests.updateSuccess'))
   } catch (error: any) {
-    appStore.showError(error?.message || 'Failed to update plan')
+    if (current()) appStore.showError(error?.message || 'Failed to update plan')
   }
 }
 
 const startEdit = (plan: ScheduledTestPlan) => {
+  if (!ownsPlan(plan)) return
   editingPlanId.value = plan.id
   editForm.model_id = plan.model_id
   editForm.cron_expression = plan.cron_expression
@@ -614,53 +640,66 @@ const cancelEdit = () => {
 }
 
 const handleEdit = async () => {
-  if (!editingPlanId.value || !editForm.model_id || !editForm.cron_expression) return
+  const planId = editingPlanId.value
+  const plan = plans.value.find(item => item.id === planId)
+  if (!plan || !ownsPlan(plan) || updating.value || !editForm.model_id || !editForm.cron_expression) return
+  const current = captureSession()
   updating.value = true
   try {
-    const updated = await adminAPI.scheduledTests.update(editingPlanId.value, {
+    const updated = await adminAPI.scheduledTests.update(plan.id, {
       model_id: editForm.model_id,
       cron_expression: editForm.cron_expression,
       max_results: Number(editForm.max_results) || 100,
       enabled: editForm.enabled,
       auto_recover: editForm.auto_recover
     })
-    const index = plans.value.findIndex((p) => p.id === editingPlanId.value)
+    if (!current()) return
+    const index = plans.value.findIndex((p) => p.id === planId)
     if (index !== -1) {
       plans.value[index] = updated
     }
     appStore.showSuccess(t('admin.scheduledTests.updateSuccess'))
-    editingPlanId.value = null
+    if (editingPlanId.value === planId) editingPlanId.value = null
   } catch (error: any) {
-    appStore.showError(error?.message || 'Failed to update plan')
+    if (current()) appStore.showError(error?.message || 'Failed to update plan')
   } finally {
-    updating.value = false
+    if (current()) updating.value = false
   }
 }
 
 const confirmDeletePlan = (plan: ScheduledTestPlan) => {
+  if (!ownsPlan(plan)) return
   deletingPlan.value = plan
   showDeleteConfirm.value = true
 }
 
 const handleDelete = async () => {
-  if (!deletingPlan.value) return
+  const plan = deletingPlan.value
+  if (!plan || !ownsPlan(plan)) return
+  const current = captureSession()
   try {
-    await adminAPI.scheduledTests.delete(deletingPlan.value.id)
+    await adminAPI.scheduledTests.delete(plan.id)
+    if (!current()) return
     appStore.showSuccess(t('admin.scheduledTests.deleteSuccess'))
-    plans.value = plans.value.filter((p) => p.id !== deletingPlan.value!.id)
-    if (expandedPlanId.value === deletingPlan.value.id) {
+    plans.value = plans.value.filter((p) => p.id !== plan.id)
+    if (expandedPlanId.value === plan.id) {
       expandedPlanId.value = null
       results.value = []
     }
   } catch (error: any) {
-    appStore.showError(error?.message || 'Failed to delete plan')
+    if (current()) appStore.showError(error?.message || 'Failed to delete plan')
   } finally {
-    showDeleteConfirm.value = false
-    deletingPlan.value = null
+    if (current() && deletingPlan.value?.id === plan.id) {
+      showDeleteConfirm.value = false
+      deletingPlan.value = null
+    }
   }
 }
 
 const toggleExpand = async (planId: number) => {
+  const plan = plans.value.find(item => item.id === planId)
+  if (!plan || !ownsPlan(plan)) return
+  const current = captureSession()
   if (expandedPlanId.value === planId) {
     expandedPlanId.value = null
     results.value = []
@@ -674,14 +713,14 @@ const toggleExpand = async (planId: number) => {
   const requestId = resultsRequestId
   try {
     const data = await adminAPI.scheduledTests.listResults(planId, 20)
-    if (requestId !== resultsRequestId) return
+    if (!current() || requestId !== resultsRequestId) return
     results.value = data
   } catch (error: any) {
-    if (requestId !== resultsRequestId) return
+    if (!current() || requestId !== resultsRequestId) return
     appStore.showError(error?.message || 'Failed to load results')
     results.value = []
   } finally {
-    if (requestId === resultsRequestId) loadingResults.value = false
+    if (current() && requestId === resultsRequestId) loadingResults.value = false
   }
 }
 

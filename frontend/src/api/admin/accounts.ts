@@ -706,6 +706,53 @@ export async function exchangeCode(
   return data
 }
 
+export interface OpenAISiwcAuthURL {
+  auth_url: string
+  session_id: string
+  client_id: string
+  redirect_uri: string
+  oauth_flow: 'siwc'
+  account_id: number
+  agent_name: string
+}
+
+export interface OpenAISiwcRefreshRequest {
+  oauth_flow: 'siwc'
+  account_id: number
+  refresh_token: string
+  client_id?: string
+  id_token?: string
+  proxy_id?: number | null
+}
+
+export async function generateOpenAISiwcAuthUrl(accountId: number, proxyId?: number | null): Promise<OpenAISiwcAuthURL> {
+  const { data } = await apiClient.post<OpenAISiwcAuthURL>('/admin/openai/generate-auth-url', {
+    oauth_flow: 'siwc', account_id: accountId, ...(proxyId ? { proxy_id: proxyId } : {})
+  })
+  return data
+}
+
+export async function exchangeOpenAISiwcCode(accountId: number, sessionId: string, callbackUrl: string): Promise<Account> {
+  const { data } = await apiClient.post<Account>('/admin/openai/exchange-code', {
+    oauth_flow: 'siwc', account_id: accountId, session_id: sessionId, callback_url: callbackUrl
+  })
+  return data
+}
+
+export async function importOpenAISiwcRefreshToken(payload: OpenAISiwcRefreshRequest): Promise<Account> {
+  const { data } = await apiClient.post<Account>('/admin/openai/refresh-token', payload)
+  return data
+}
+
+export async function cancelOpenAISiwcDraft(accountId: number, token: string): Promise<void> {
+  await apiClient.post(`/admin/openai/accounts/${accountId}/cancel-siwc-draft`, { siwc_draft_token: token })
+}
+
+export async function revokeOpenAISiwcAuthorization(accountId: number): Promise<Account> {
+  const { data } = await apiClient.post<Account>(`/admin/openai/accounts/${accountId}/revoke`)
+  return data
+}
+
 export interface OpenAIWebOAuthExchangeCodePayload {
   session_id: string
   code: string
@@ -1541,6 +1588,11 @@ export const accountsAPI = {
   generateAuthUrl,
   exchangeCode,
   exchangeOpenAIWebOAuthCode,
+  generateOpenAISiwcAuthUrl,
+  exchangeOpenAISiwcCode,
+  importOpenAISiwcRefreshToken,
+  revokeOpenAISiwcAuthorization,
+  cancelOpenAISiwcDraft,
   refreshOpenAIToken,
   batchCreate,
   batchUpdateCredentials,

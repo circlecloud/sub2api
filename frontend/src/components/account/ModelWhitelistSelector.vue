@@ -3,6 +3,12 @@
     <!-- Multi-select Dropdown -->
     <div v-if="showSelection" class="relative mb-3">
       <div
+        role="button"
+        tabindex="0"
+        :aria-expanded="showDropdown"
+        :aria-label="t('admin.accounts.modelWhitelist')"
+        @keydown.enter.prevent="toggleDropdown"
+        @keydown.space.prevent="toggleDropdown"
         @click="toggleDropdown"
         class="cursor-pointer rounded-lg border border-gray-300 bg-white px-3 py-2 dark:border-dark-500 dark:bg-dark-700"
       >
@@ -14,7 +20,7 @@
           >
             <span class="flex items-center gap-1 truncate">
               <ModelIcon :model="model" size="14px" />
-              <span class="truncate">{{ model }}</span>
+              <span class="truncate" :title="model">{{ availableOptions.find(option => option.value === model)?.label || model }}</span>
             </span>
             <button
               type="button"
@@ -45,6 +51,7 @@
             type="text"
             class="input w-full text-sm"
             :placeholder="t('admin.accounts.searchModels')"
+            :aria-label="t('admin.accounts.searchModels')"
             @click.stop
             @keydown.enter.prevent.stop
           />
@@ -76,7 +83,7 @@
                 </svg>
               </span>
               <ModelIcon :model="model.value" size="18px" />
-              <span class="truncate text-gray-900 dark:text-white">{{ model.value }}</span>
+              <span class="truncate text-gray-900 dark:text-white" :title="model.value">{{ model.label }}</span>
             </button>
             <button
               type="button"

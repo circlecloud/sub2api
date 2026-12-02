@@ -1024,6 +1024,16 @@ func prioritizeOpenAICompactAccounts(accounts []*Account) []*Account {
 // would be sent for a given request, honoring the legacy compact-only mapping
 // when the caller is on the /responses/compact path.
 func resolveOpenAIAccountUpstreamModelForRequest(account *Account, requestedModel string, requireCompact bool) string {
+	if account.IsOpenAISiwc() {
+		if requireCompact {
+			return ""
+		}
+		model, matched := account.ResolveMappedModel(strings.TrimSpace(requestedModel))
+		if len(account.GetModelMapping()) > 0 && !matched {
+			return ""
+		}
+		return model
+	}
 	if account != nil && account.Platform == PlatformKiro {
 		return resolveKiroMappedModel(account, requestedModel)
 	}
@@ -1095,6 +1105,10 @@ func ResolveOpenAIAccountUpstreamModelForRequest(account *Account, requestedMode
 // Forward callers. billingModel retains the ordinary mapping used for usage
 // accounting, while upstreamModel is the model the scheduler has admitted.
 func resolveOpenAIForwardMappedModels(account *Account, requestedModel string, requireCompact bool) (billingModel, upstreamModel string) {
+	if account.IsOpenAISiwc() {
+		upstreamModel = resolveOpenAIAccountUpstreamModelForRequest(account, requestedModel, requireCompact)
+		return upstreamModel, upstreamModel
+	}
 	if account != nil && account.IsBasispointsExcelShadow() {
 		upstreamModel = resolveOpenAIAccountUpstreamModelForRequest(account, requestedModel, requireCompact)
 		billingModel, _ = resolveExcelBillingModel(upstreamModel)

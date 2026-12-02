@@ -11,7 +11,7 @@
       >
         <div class="py-1">
           <template v-if="account">
-            <button @click="$emit('test', account); $emit('close')" class="flex w-full items-center gap-2 px-4 py-2 text-sm hover:bg-gray-100 dark:hover:bg-dark-700">
+            <button :disabled="!canUseAccountInference(account)" :title="isSIWC ? t(siwcInferenceHintKey(account)) : undefined" @click="$emit('test', account); $emit('close')" class="flex w-full items-center gap-2 px-4 py-2 text-sm hover:bg-gray-100 dark:hover:bg-dark-700">
               <Icon name="play" size="sm" class="text-green-500" :stroke-width="2" />
               {{ t('admin.accounts.testConnection') }}
             </button>
@@ -19,7 +19,7 @@
               <Icon name="chart" size="sm" class="text-indigo-500" />
               {{ t('admin.accounts.viewStats') }}
             </button>
-            <button @click="$emit('schedule', account); $emit('close')" class="flex w-full items-center gap-2 px-4 py-2 text-sm hover:bg-gray-100 dark:hover:bg-dark-700">
+            <button :disabled="!canUseAccountInference(account)" :title="isSIWC ? t(siwcInferenceHintKey(account)) : undefined" @click="$emit('schedule', account); $emit('close')" class="flex w-full items-center gap-2 px-4 py-2 text-sm hover:bg-gray-100 dark:hover:bg-dark-700">
               <Icon name="clock" size="sm" class="text-orange-500" />
               {{ t('admin.scheduledTests.schedule') }}
             </button>
@@ -137,9 +137,10 @@ const updatePosition = () => {
 watch([menuRef, () => props.anchorRect, viewportWidth, viewportHeight], updatePosition, { flush: 'post' })
 useResizeObserver(menuRef, updatePosition)
 
+const isSIWC = computed(() => isOpenAISiwcAccount(props.account))
 const canDuplicate = computed(() => {
   if (!props.account || props.account.parent_account_id != null) return false
-  return ['apikey', 'upstream', 'bedrock', 'service_account'].includes(props.account.type)
+  return isSIWC.value || ['apikey', 'upstream', 'bedrock', 'service_account'].includes(props.account.type)
 })
 const now = useNow({ interval: 1000 })
 const isRateLimited = computed(() => {
@@ -161,8 +162,7 @@ const hasRecoverableState = computed(() => {
 const supportsTokenRefresh = computed(() => props.account?.type === 'oauth' || props.account?.type === 'setup-token' || isWebOAuthClientRefreshSupported(props.account))
 const supportsReauth = computed(() => supportsTokenRefresh.value || isOpenAIWebAccount(props.account))
 const isAntigravityOAuth = computed(() => props.account?.platform === 'antigravity' && props.account?.type === 'oauth')
-const isOpenAIOAuth = computed(() => props.account?.platform === 'openai' && props.account?.type === 'oauth')
-// 影子账号(链接型,持 parent_account_id)不持凭据、type 不可变,凭据/隐私类操作对其无效。
+const isOpenAIOAuth = computed(() => props.account?.platform === 'openai' && props.account?.type === 'oauth' && !isSIWC.value)
 const isShadow = computed(() => props.account?.parent_account_id != null)
 const isExcelShadow = computed(() => isShadow.value && isOpenAIOAuth.value && props.account?.upstream_protocol === 'excel')
 const canCreateExcelShadow = computed(() => !isShadow.value && (isOpenAIOAuth.value || isOpenAIWebAccount(props.account)))

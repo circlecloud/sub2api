@@ -22,12 +22,137 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 )
 
-// Account management implementations
-func (s *adminServiceImpl) ListAccounts(ctx context.Context, page, pageSize int, platform, accountType, status, search string, groupID int64, privacyMode string, sortBy, sortOrder string) ([]Account, int64, error) {
-	if groupID > 0 {
-		if err := s.ValidateAccountGroupBindings(ctx, []int64{groupID}); err != nil {
-			return nil, 0, err
+const adminTokenCacheInvalidateTimeout = 2 * time.Second
+
+// Private Codex/account operations remain isolated from SIWC credentials.
+var ErrOpenAISiwcInferenceUnavailable = infraerrors.BadRequest("OPENAI_SIWC_INFERENCE_UNAVAILABLE", "this OpenAI operation is unavailable for Sign in with ChatGPT accounts")
+
+// OpenAISiwcClientIDOwnerReader checks registration ownership across every
+// undeleted OpenAI account, including disabled and errored accounts.
+type OpenAISiwcClientIDOwnerReader interface {
+	HasOtherOpenAIClientID(context.Context, int64, string) (bool, error)
+}
+
+// ValidateOpenAISiwcClientIDOwnership includes accounts of every status and must
+// run inside the caller's serialized registration transaction; querying alone
+// cannot prevent simultaneous claims.
+func ValidateOpenAISiwcClientIDOwnership(ctx context.Context, repo AccountRepository, accountID int64, clientID string) error {
+	clientID = strings.TrimSpace(clientID)
+	if clientID == "" || clientID == "dynamic_agent_client" {
+		return infraerrors.BadRequest("OPENAI_SIWC_CLIENT_ID_INVALID", "an issued client ID is required")
+	}
+	if repo == nil {
+		return errors.New("SIWC account repository is unavailable")
+	}
+	conflict := infraerrors.BadRequest("OPENAI_SIWC_CLIENT_ID_IN_USE", "this client ID belongs to another account")
+	if reader, ok := repo.(OpenAISiwcClientIDOwnerReader); ok {
+		owned, err := reader.HasOtherOpenAIClientID(ctx, accountID, clientID)
+		if err != nil {
+			return fmt.Errorf("check SIWC client ownership: %w", err)
 		}
+		if owned {
+			return conflict
+		}
+		return nil
+	}
+	accounts, err := repo.ListAllWithFilters(ctx, AccountListFilters{Platform: PlatformOpenAI})
+	if err != nil {
+		return fmt.Errorf("check SIWC client ownership: %w", err)
+	}
+	for _, account := range accounts {
+		if account.ID != accountID && strings.TrimSpace(account.GetCredential("client_id")) == clientID {
+			return conflict
+		}
+	}
+	return nil
+}
+
+// IsOpenAISiwcConfigurationCredential identifies the only SIWC credential keys
+// ordinary edits may change. Persistence retains every other key from the locked row.
+func IsOpenAISiwcConfigurationCredential(key string) bool {
+	switch key {
+	case "model_mapping", "compact_model_mapping", "header_overrides", "protocol_rules":
+		return true
+	default:
+		return false
+	}
+}
+
+// NormalizeOpenAIOAuthFlow canonicalizes the ASCII protocol markers. Unicode
+// case-fold equivalents are not protocol names; whitespace follows Go TrimSpace.
+func NormalizeOpenAIOAuthFlow(flow string) (string, error) {
+	flow = strings.TrimSpace(flow)
+	for _, char := range flow {
+		if char > 127 {
+			return "", infraerrors.BadRequest("OPENAI_OAUTH_FLOW_INVALID", "oauth_flow must be codex or siwc")
+		}
+	}
+	flow = strings.ToLower(flow)
+	switch flow {
+	case "", "codex", "siwc":
+		return flow, nil
+	default:
+		return "", infraerrors.BadRequest("OPENAI_OAUTH_FLOW_INVALID", "oauth_flow must be codex or siwc")
+	}
+}
+
+// validateOpenAISiwcCredentialEdit keeps registration, tokens and verified
+// identity exclusively in the controlled SIWC authorization persistence path.
+func validateOpenAISiwcCredentialEdit(current *Account, platform, accountType string, incoming map[string]any, replace bool) error {
+	if platform != PlatformOpenAI {
+		return nil
+	}
+	marker, hasMarker := incoming["oauth_flow"]
+	flow := ""
+	if hasMarker {
+		var ok bool
+		flow, ok = marker.(string)
+		if !ok {
+			return infraerrors.BadRequest("OPENAI_OAUTH_FLOW_INVALID", "oauth_flow must be a string")
+		}
+	} else if current != nil {
+		flow = current.GetCredential("oauth_flow")
+	}
+	flow, err := NormalizeOpenAIOAuthFlow(flow)
+	if err != nil {
+		return err
+	}
+	if hasMarker {
+		incoming["oauth_flow"] = flow
+	}
+	isSIWC := current.IsOpenAISiwc()
+	if isSIWC && (accountType != AccountTypeOAuth || (hasMarker && flow != "siwc")) {
+		return infraerrors.BadRequest("OPENAI_SIWC_FLOW_IMMUTABLE", "SIWC account authorization flow is immutable")
+	}
+	if flow == "siwc" {
+		if platform != PlatformOpenAI || accountType != AccountTypeOAuth {
+			return infraerrors.BadRequest("OPENAI_SIWC_ACCOUNT_INVALID", "SIWC requires an OpenAI OAuth account")
+		}
+		if current != nil && !isSIWC {
+			return infraerrors.BadRequest("OPENAI_SIWC_FLOW_IMMUTABLE", "create a separate SIWC account for this authorization flow")
+		}
+		isSIWC = true
+	}
+	if !isSIWC {
+		return nil
+	}
+	if current != nil && replace {
+		return infraerrors.BadRequest("OPENAI_SIWC_CREDENTIALS_MANAGED", "SIWC credentials are managed by authorization")
+	}
+	for key, value := range incoming {
+		if key == "oauth_flow" || IsOpenAISiwcConfigurationCredential(key) {
+			continue
+		}
+		if current != nil {
+			if existing, exists := current.Credentials[key]; exists && reflect.DeepEqual(value, existing) {
+				continue
+			}
+		}
+		return infraerrors.BadRequest("OPENAI_SIWC_CREDENTIALS_MANAGED", "SIWC registration, credentials and identity must be updated through authorization")
+	}
+	return nil
+}
+
 type bulkUpdateResolvedTargetsContextKey struct{}
 
 type accountBulkFilterUpdater interface {
@@ -39,6 +164,13 @@ type accountBatchGroupBinder interface {
 }
 
 // Account management implementations
+func (s *adminServiceImpl) ListAccounts(ctx context.Context, page, pageSize int, filters AccountListFilters, sortBy, sortOrder string) ([]Account, int64, error) {
+	_, groupIDs, err := ParseAccountGroupFilter(filters.GroupIDs)
+	if err != nil {
+		return nil, 0, err
+	}
+	if err := s.ValidateAccountGroupBindings(ctx, groupIDs); err != nil {
+		return nil, 0, err
 	}
 	params := pagination.PaginationParams{Page: page, PageSize: pageSize, SortBy: sortBy, SortOrder: sortOrder}
 	accounts, result, err := s.accountRepo.ListWithFilters(ctx, params, filters)
@@ -281,7 +413,10 @@ func (s *adminServiceImpl) DuplicateAccount(ctx context.Context, id int64, actor
 			"linked credential shadow accounts cannot be duplicated; duplicate the parent account instead",
 		)
 	}
-	if !canDuplicateAccountType(source.Type) {
+	if source.IsOpenAISiwc() {
+		return nil, ErrOpenAISiwcCreationAuthorizationRequired
+	}
+	if source.IsFireFlyAdobe() || !canDuplicateAccountType(source.Type) {
 		return nil, infraerrors.BadRequest(
 			"ACCOUNT_DUPLICATE_CREDENTIAL_TYPE_UNSUPPORTED",
 			"accounts with rotating or unsupported credential types cannot be duplicated",
@@ -556,6 +691,12 @@ func buildAccountForCreate(input *CreateAccountInput, accountExtra map[string]an
 			account.Extra[UpstreamBillingGroupSyncEnabledExtraKey] = true
 		}
 	}
+	if err := EnsureOpenAISiwcCreationDraft(account, input.SIWCDraftKey); err != nil {
+		return nil, err
+	}
+	if account.IsOpenAISiwc() || (IsOpenAIWebAccount(account) && strings.TrimSpace(account.GetCredential("access_token")) == "") {
+		account.Schedulable = false
+	}
 	// 预计算固定时间重置的下次重置时间
 	if account.Extra != nil {
 		if err := ValidateQuotaResetConfig(account.Extra); err != nil {
@@ -734,7 +875,7 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 
 		// OAuth 账号：创建后异步设置隐私。
 		// 使用 Ensure（幂等）而非 Force：新建账号 Extra 为空时效果相同，但更安全。
-		if account.Type == AccountTypeOAuth {
+		if account.Type == AccountTypeOAuth && !account.IsOpenAISiwc() {
 			switch account.Platform {
 			case PlatformOpenAI:
 				go func() {
@@ -1034,6 +1175,9 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		// 目录观察和能力 metadata 只由同步写入。表单里的旧值或注入值不能进入本次更新。
 		delete(normalizedExtra, grokObservedModelsExtraKey)
 		delete(normalizedExtra, UpstreamModelMetadataExtraKey)
+		delete(normalizedExtra, AntigravityModelCapabilitiesExtraKey)
+		delete(normalizedExtra, OpenAISiwcModelCatalogExtraKey)
+		delete(normalizedExtra, OpenAISiwcModelCatalogRevisionExtraKey)
 		// 保留配额用量和专用服务受管字段，防止普通账号编辑意外覆盖。
 		for _, key := range []string{
 			"quota_used",
@@ -1044,6 +1188,9 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 			grokBillingExtraKey,
 			grokObservedModelsExtraKey,
 			UpstreamModelMetadataExtraKey,
+			AntigravityModelCapabilitiesExtraKey,
+			OpenAISiwcModelCatalogExtraKey,
+			OpenAISiwcModelCatalogRevisionExtraKey,
 			UpstreamBillingProbeEnabledExtraKey,
 			UpstreamBillingRateSyncEnabledExtraKey,
 			UpstreamBillingGroupSyncEnabledExtraKey,
@@ -1847,6 +1994,32 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 			targetsByID[account.ID] = account
 		}
 	}
+	if input.Schedulable != nil && *input.Schedulable {
+		eligibleIDs := make([]int64, 0, len(input.AccountIDs))
+		eligibleTargets := make([]*Account, 0, len(cachedTargets))
+		for _, id := range input.AccountIDs {
+			account := targetsByID[id]
+			var admissionErr error
+			if account == nil {
+				admissionErr = ErrAccountNotFound
+			} else if account.IsOpenAISiwc() {
+				admissionErr = ValidateOpenAISiwcInferenceAccount(account)
+			}
+			if admissionErr != nil {
+				result.Failed++
+				result.FailedIDs = append(result.FailedIDs, id)
+				result.Results = append(result.Results, BulkUpdateAccountResult{AccountID: id, Error: admissionErr.Error()})
+				delete(targetsByID, id)
+				continue
+			}
+			eligibleIDs = append(eligibleIDs, id)
+			eligibleTargets = append(eligibleTargets, account)
+		}
+		input.AccountIDs, cachedTargets = eligibleIDs, eligibleTargets
+		if len(input.AccountIDs) == 0 {
+			return result, nil
+		}
+	}
 	if _, selected := input.Extra[OpenAIAllowCreditsExtraKey]; selected {
 		for _, id := range input.AccountIDs {
 			account := targetsByID[id]
@@ -2412,6 +2585,13 @@ func (s *adminServiceImpl) RefreshAccountCredentials(ctx context.Context, id int
 }
 
 func (s *adminServiceImpl) ClearAccountError(ctx context.Context, id int64) (*Account, error) {
+	current, err := s.accountRepo.GetByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if current == nil {
+		return nil, ErrAccountNotFound
+	}
 	if err := s.accountRepo.ClearError(ctx, id); err != nil {
 		return nil, err
 	}
@@ -2444,6 +2624,17 @@ func (s *adminServiceImpl) SetAccountError(ctx context.Context, id int64, errorM
 }
 
 func (s *adminServiceImpl) SetAccountSchedulable(ctx context.Context, id int64, schedulable bool) (*Account, error) {
+	if schedulable {
+		account, err := s.accountRepo.GetByID(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if account.IsOpenAISiwc() {
+			if err := ValidateOpenAISiwcInferenceAccount(account); err != nil {
+				return nil, err
+			}
+		}
+	}
 	if err := s.accountRepo.SetSchedulable(ctx, id, schedulable); err != nil {
 		return nil, err
 	}
@@ -2621,7 +2812,7 @@ func (s *adminServiceImpl) ResetAccountQuota(ctx context.Context, id int64) erro
 // 未设置则调用 disableOpenAITraining 并持久化到 Extra，返回设置的 mode 值。
 func (s *adminServiceImpl) EnsureOpenAIPrivacy(ctx context.Context, account *Account) string {
 	// 影子账号不持凭据，隐私设置由母账号管理，直接跳过。
-	if account.IsCredentialShadow() {
+	if account == nil || account.IsOpenAISiwc() || account.IsCredentialShadow() {
 		return ""
 	}
 	if account.Platform != PlatformOpenAI || (account.Type != AccountTypeOAuth && !IsOpenAIWebAccount(account)) {
@@ -2657,7 +2848,7 @@ func (s *adminServiceImpl) EnsureOpenAIPrivacy(ctx context.Context, account *Acc
 // ForceOpenAIPrivacy 强制重新设置 OpenAI OAuth/Web 账号隐私，无论当前状态。
 func (s *adminServiceImpl) ForceOpenAIPrivacy(ctx context.Context, account *Account) string {
 	// 影子账号不持凭据,隐私由母账号管理,直接跳过(与 EnsureOpenAIPrivacy 一致——外审第4轮)。
-	if account.IsCredentialShadow() {
+	if account == nil || account.IsOpenAISiwc() || account.IsCredentialShadow() {
 		return ""
 	}
 	if account.Platform != PlatformOpenAI || (account.Type != AccountTypeOAuth && !IsOpenAIWebAccount(account)) {

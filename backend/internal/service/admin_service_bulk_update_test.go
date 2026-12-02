@@ -181,7 +181,11 @@ func (s *accountRepoStubForBulkUpdate) ResolveBulkUpdateTargets(_ context.Contex
 
 // TestAdminService_BulkUpdateAccounts_AllSuccessIDs 验证批量更新成功时返回 success_ids/failed_ids。
 func TestAdminService_BulkUpdateAccounts_AllSuccessIDs(t *testing.T) {
-	repo := &accountRepoStubForBulkUpdate{}
+	repo := &accountRepoStubForBulkUpdate{getByIDsAccounts: []*Account{
+		{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive},
+		{ID: 2, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive},
+		{ID: 3, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Status: StatusActive},
+	}}
 	svc := &adminServiceImpl{accountRepo: repo}
 
 	schedulable := true
@@ -197,6 +201,12 @@ func TestAdminService_BulkUpdateAccounts_AllSuccessIDs(t *testing.T) {
 	require.ElementsMatch(t, []int64{1, 2, 3}, result.SuccessIDs)
 	require.Empty(t, result.FailedIDs)
 	require.Len(t, result.Results, 3)
+	require.True(t, repo.getByIDsCalled)
+	require.Equal(t, []int64{1, 2, 3}, repo.getByIDsIDs)
+	require.Equal(t, 1, repo.bulkUpdateCalls)
+	require.Equal(t, []int64{1, 2, 3}, repo.bulkUpdateIDs)
+	require.NotNil(t, repo.lastBulkUpdate.Schedulable)
+	require.True(t, *repo.lastBulkUpdate.Schedulable)
 }
 
 func TestAdminService_BulkUpdateAccounts_RejectsRateChangeForSyncedAccounts(t *testing.T) {
@@ -383,8 +393,12 @@ func TestAdminService_BulkUpdateAccounts_LeavesExpiryAndAutoPauseUnsetWhenAbsent
 func TestAdminServiceBulkUpdateAccounts_ResolvesIDsFromFilters(t *testing.T) {
 	repo := &accountRepoStubForBulkUpdate{
 		listData: []Account{
-			{ID: 7},
-			{ID: 11},
+			{ID: 7, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive},
+			{ID: 11, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive},
+		},
+		getByIDsAccounts: []*Account{
+			{ID: 7, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive},
+			{ID: 11, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive},
 		},
 		listResult: &pagination.PaginationResult{Total: 2},
 	}

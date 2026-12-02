@@ -480,6 +480,7 @@ type BulkUpdateGroupResult struct {
 }
 
 type CreateAccountInput struct {
+	SIWCDraftKey       string
 	ProxyMode          string // 受限写入在验权后选择代理。
 	Name               string
 	Notes              *string

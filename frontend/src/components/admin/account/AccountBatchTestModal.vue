@@ -147,6 +147,7 @@ import Select from '@/components/common/Select.vue'
 import TextArea from '@/components/common/TextArea.vue'
 import { adminAPI } from '@/api/admin'
 import type { ClaudeModel } from '@/types'
+import { isOpenAISiwcAccount } from '@/utils/openaiSiwc'
 
 type BatchTestScope = 'selected' | 'filtered' | 'all'
 

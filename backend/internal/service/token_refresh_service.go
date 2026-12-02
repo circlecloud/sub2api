@@ -74,17 +74,20 @@ type TokenRefreshService struct {
 	// OpenAI privacy: 刷新成功后检查并设置 training opt-out
 	privacyClientFactory PrivacyClientFactory
 	proxyRepo            ProxyRepository
+	proxyResolver        *ProxyResolver
 
-	stopCh        chan struct{}
-	stopOnce      sync.Once
-	wg            sync.WaitGroup
-	runCtx        context.Context
-	runCancel     context.CancelFunc
-	candidateMu   sync.Mutex
-	afterID       int64
-	providerMu    sync.Mutex
-	providerGates map[string]*tokenRefreshRateGate
-	providerPools map[string]*tokenRefreshConcurrencyGate
+	stopCh             chan struct{}
+	stopOnce           sync.Once
+	wg                 sync.WaitGroup
+	runCtx             context.Context
+	runCancel          context.CancelFunc
+	candidateMu        sync.Mutex
+	afterID            int64
+	providerMu         sync.Mutex
+	providerGates      map[string]*tokenRefreshRateGate
+	providerPools      map[string]*tokenRefreshConcurrencyGate
+	siwcCatalogRetryMu sync.Mutex
+	siwcCatalogRetries map[int64]siwcCatalogRetryState
 
 	// Test-only duration seam; production uses TokenRefreshConfig seconds.
 	attemptTimeoutOverride time.Duration
@@ -684,6 +687,9 @@ func (s *TokenRefreshService) processCandidatePage(
 		}
 		stats.oauth++
 		if !state.registration.refresher.NeedsRefresh(account, refreshWindow) {
+			if s.needsSIWCModelCatalogMaintenance(account) {
+				groups[account.Platform] = append(groups[account.Platform], account)
+			}
 			continue
 		}
 		stats.needsRefresh++
@@ -746,6 +752,11 @@ func (s *TokenRefreshService) processProviderAccounts(
 					continue
 				}
 				if state.isTripped() {
+					results <- refreshResult{accountID: account.ID, err: errRefreshSkipped}
+					continue
+				}
+				if account.IsOpenAISiwc() && !state.registration.refresher.NeedsRefresh(account, refreshWindow) {
+					s.maintainSIWCModelCatalog(ctx, account, state)
 					results <- refreshResult{accountID: account.ID, err: errRefreshSkipped}
 					continue
 				}
@@ -903,6 +914,9 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 	refreshWindow time.Duration,
 	gate refreshAttemptGate,
 ) error {
+	if account.IsOpenAISiwc() && (s.refreshAPI == nil || executor == nil) {
+		return errors.New("SIWC requires the unified refresh API")
+	}
 	var lastErr error
 	maxRetries := s.maxRetries()
 
@@ -1037,6 +1051,11 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 		}
 		if errors.Is(err, errRefreshSkipped) {
 			return errRefreshSkipped
+		}
+		// SIWC failure state is already conditionally persisted by its account API.
+		// Keep legacy recovery and unconditional status mutations outside this flow.
+		if account.IsOpenAISiwc() {
+			return err
 		}
 		if isProviderScopedTerminalRefreshError(err) {
 			return err
@@ -1544,6 +1563,9 @@ func isNonRetryableRefreshError(err error) bool {
 // ensureOpenAIPrivacy 检查 OpenAI OAuth 账号是否已设置 privacy_mode，
 // 未设置则调用 disableOpenAITraining 并持久化结果到 Extra。
 func (s *TokenRefreshService) ensureOpenAIPrivacy(ctx context.Context, account *Account) {
+	if account.IsOpenAISiwc() {
+		return
+	}
 	if account.Platform != PlatformOpenAI || account.Type != AccountTypeOAuth {
 		return
 	}

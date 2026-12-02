@@ -170,6 +170,11 @@ func (r *lmDetectorRound) Accept(s intelligenceAcceptedSample) {
 	r.result.Samples = append(r.result.Samples, LMDetectorSample{IntelligenceSample: *s.Sample, TargetCount: s.Challenge.ExpectedCount, Completion: completion})
 	r.result.Execution.CompletedSamples = len(r.result.Samples)
 	r.outputs = append(r.outputs, lmdetector.Output{Text: text, ExpectedCount: s.Challenge.ExpectedCount})
+	if s.Parameters != nil {
+		for _, key := range intelligenceWireParameterNames {
+			delete(r.result.RequestParameters, key)
+		}
+	}
 	for key, value := range s.Parameters {
 		r.result.RequestParameters[key] = value
 	}

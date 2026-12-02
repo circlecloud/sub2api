@@ -204,10 +204,13 @@ import {
 import { useOpenAIOAuth } from '@/composables/useOpenAIOAuth'
 import { useGeminiOAuth } from '@/composables/useGeminiOAuth'
 import { useAntigravityOAuth } from '@/composables/useAntigravityOAuth'
-import type { Account } from '@/types'
+import type { Account, Proxy } from '@/types'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import Icon from '@/components/icons/Icon.vue'
 import OAuthAuthorizationFlow from './OAuthAuthorizationFlow.vue'
+import OpenAISiwcAuthorizationPanel from './OpenAISiwcAuthorizationPanel.vue'
+import { isOpenAISiwcAccount } from '@/utils/openaiSiwc'
+import KiroOAuthPanel from './KiroOAuthPanel.vue'
 
 // Type for exposed OAuthAuthorizationFlow component
 // Note: defineExpose automatically unwraps refs, so we use the unwrapped types
@@ -223,12 +226,16 @@ interface OAuthFlowExposed {
 interface Props {
   show: boolean
   account: Account | null
+  proxies?: Proxy[]
 }
 
-const props = defineProps<Props>()
+const props = withDefaults(defineProps<Props>(), {
+  proxies: () => []
+})
 const emit = defineEmits<{
   close: []
   reauthorized: []
+  updated: [account: Account]
 }>()
 
 const appStore = useAppStore()
@@ -248,6 +255,12 @@ const addMethod = ref<AddMethod>('oauth')
 const geminiOAuthType = ref<'code_assist' | 'google_one' | 'ai_studio'>('code_assist')
 const kiroCredentials = ref<Record<string, unknown>>({})
 // Computed - check platform
+const isSIWC = computed(() => isOpenAISiwcAccount(props.account))
+const handleSIWCAuthorized = () => {
+  appStore.showSuccess(t('admin.accounts.siwc.authorizationComplete'))
+  emit('reauthorized')
+  handleClose()
+}
 const isOpenAI = computed(() => props.account?.platform === 'openai')
 const isOpenAILike = computed(() => isOpenAI.value)
 const isGemini = computed(() => props.account?.platform === 'gemini')

@@ -1,6 +1,7 @@
 <template>
   <div class="relative">
     <input
+      :id="inputId"
       :value="modelValue"
       type="email"
       class="input"
@@ -52,6 +53,7 @@ const props = withDefaults(defineProps<{
   mailboxes: Mailbox[]
   providerType?: MailProviderType
   disabled?: boolean
+  inputId?: string
   inputTestId?: string
   optionTestIdPrefix?: string
   placeholder?: string

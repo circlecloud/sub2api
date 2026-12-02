@@ -1206,6 +1206,7 @@ const openAILoginMediaImageCount = computed(() => {
   return typeof count === 'number' && Number.isFinite(count) ? Math.max(0, count) : null
 })
 
+const isSIWC = computed(() => isOpenAISiwcAccount(props.account))
 const showUsageWindows = computed(() => {
   if (isSIWC.value) return false
   if (isOpenAILoginAccount.value || isFireFlyAdobeAccount.value) return true
@@ -1222,6 +1223,7 @@ const showUsageWindows = computed(() => {
 })
 
 const shouldFetchUsage = computed(() => {
+  if (isSIWC.value) return false
   if (props.account.platform === 'anthropic') {
     return props.account.type === 'oauth' || props.account.type === 'setup-token'
   }

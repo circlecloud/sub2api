@@ -18,6 +18,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestScopedAdminSIWCCreateRejectsUnmanagedAuthorizationBeforeTransaction(t *testing.T) {
+	ctx := adminaccess.WithPrincipal(context.Background(), &adminaccess.Principal{Policy: adminaccess.Policy{Rules: []adminaccess.Rule{{Permissions: []string{"accounts.create", "accounts.credentials"}, GroupIDs: []int64{1}, AccountTypes: []string{"oauth"}, Platforms: []string{"openai"}}}}})
+	var fields map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal([]byte(`{"name":"synthetic","platform":"openai","type":"oauth","credentials":{"oauth_flow":"siwc"},"group_ids":[1]}`), &fields))
+	admin := &adminServiceImpl{}
+	account, err := admin.ScopedAdminWrite(ctx, 0, "", fields, nil)
+	require.Nil(t, account)
+	require.Equal(t, 400, infraerrors.Code(err))
+	require.Equal(t, "SCOPED_ACCOUNT_FIELD", infraerrors.Reason(err), "the SIWC marker must be rejected before opening a transaction or selecting a proxy")
+}
+
 func TestScopedAdminAccountFieldsRejectUnknown(t *testing.T) {
 	for _, body := range []string{`{"credentials":{}}`, `{"extra":{}}`, `{"platform":"openai"}`} {
 		var fields map[string]json.RawMessage

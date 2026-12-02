@@ -565,6 +565,9 @@ func (s *AccountUsageService) getUsageForAccount(ctx context.Context, account *A
 	if account == nil {
 		return nil, fmt.Errorf("account is required")
 	}
+	if account.IsOpenAISiwc() {
+		return buildUnsupportedUsageInfo(ErrOpenAISiwcInferenceUnavailable.Error()), nil
+	}
 	if account.IsBasispointsExcelShadow() {
 		return s.getExcelUsage(ctx, account, forceProbe)
 	}
@@ -1190,7 +1193,12 @@ func (s *AccountUsageService) syncActiveToPassive(ctx context.Context, account *
 	}
 }
 
-func (s *AccountUsageService) getOpenAIUsage(ctx context.Context, account *Account, force bool) (*UsageInfo, error) {
+// getOpenAIUsage reads and refreshes the global WHAM quota for OAuth and Web.
+// ChatGPT product quotas are composed separately by the Web caller.
+func (s *AccountUsageService) getOpenAIUsage(ctx context.Context, account *Account, forceRefresh bool) (*UsageInfo, error) {
+	if account.IsOpenAISiwc() {
+		return buildUnsupportedUsageInfo(ErrOpenAISiwcInferenceUnavailable.Error()), nil
+	}
 	now := time.Now()
 	usage := &UsageInfo{Source: "passive"}
 	if method := s.resolveOpenAIUsageUpdateMethod(ctx, account); method != "" {

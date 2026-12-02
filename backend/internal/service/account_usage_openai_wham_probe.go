@@ -15,6 +15,9 @@ import (
 const chatgptWhamUsageURL = "https://chatgpt.com/backend-api/wham/usage"
 
 func (s *AccountUsageService) probeOpenAICodexSnapshotViaWham(ctx context.Context, account *Account, onRejected ...func(*Account)) (map[string]any, *time.Time, error) {
+	if account.IsOpenAISiwc() {
+		return nil, nil, ErrOpenAISiwcInferenceUnavailable
+	}
 	if account == nil || !account.IsOpenAIOAuth() {
 		return nil, nil, nil
 	}

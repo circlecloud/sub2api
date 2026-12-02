@@ -23,6 +23,11 @@ type OpenAIOAuthService struct {
 	proxyResolver        *ProxyResolver
 	oauthClient          OpenAIOAuthClient
 	privacyClientFactory PrivacyClientFactory // 用于调用 chatgpt.com/backend-api（ImpersonateChrome）
+	siwcClient           SIWCOAuthClient
+	siwcAccountRepo      AccountRepository
+	siwcSettingRepo      SettingRepository
+	siwcTokenCache       GeminiTokenCache
+	siwcRefreshAPI       *OAuthRefreshAPI
 }
 
 // NewOpenAIOAuthService creates a new OpenAI OAuth service
@@ -31,6 +36,7 @@ func NewOpenAIOAuthService(proxyRepo ProxyRepository, oauthClient OpenAIOAuthCli
 		sessionStore: openai.NewSessionStore(),
 		proxyRepo:    proxyRepo,
 		oauthClient:  oauthClient,
+		siwcClient:   openai.NewSIWCClient(),
 	}
 }
 
@@ -125,6 +131,17 @@ func (s *OpenAIOAuthService) GenerateAuthURL(ctx context.Context, proxyID *int64
 
 // GenerateAuthURLForContext generates an OpenAI OAuth authorization URL with account context.
 func (s *OpenAIOAuthService) GenerateAuthURLForContext(ctx context.Context, input OpenAIAuthURLInput) (*OpenAIAuthURLResult, error) {
+	flow, flowErr := NormalizeOpenAIOAuthFlow(input.OAuthFlow)
+	if flowErr != nil {
+		return nil, flowErr
+	}
+	input.OAuthFlow = flow
+	if flow == openai.SIWCFlow {
+		return s.generateSIWCAuthURL(ctx, input)
+	}
+	if err := s.ValidateLegacyOAuthContext(ctx, input.OAuthFlow, input.AccountID, input.ClientID); err != nil {
+		return nil, err
+	}
 	// Generate PKCE values
 	state, err := openai.GenerateState()
 	if err != nil {
@@ -204,11 +221,18 @@ func (s *OpenAIOAuthService) GenerateAuthURLForContext(ctx context.Context, inpu
 
 // OpenAIExchangeCodeInput represents the input for code exchange
 type OpenAIExchangeCodeInput struct {
-	SessionID   string
-	Code        string
-	State       string
-	RedirectURI string
-	ProxyID     *int64
+	SessionID          string
+	Code               string
+	State              string
+	RedirectURI        string
+	ProxyID            *int64
+	ClientID           string
+	OAuthFlow          string
+	CallbackURL        string
+	AccountID          int64
+	AdminID            int64
+	CandidateClientIDs []string
+	LoginCredentials   map[string]any `json:"-"`
 }
 
 // OpenAITokenInfo represents the token information for OpenAI
@@ -241,10 +265,19 @@ func (s *OpenAIOAuthService) ExchangeCode(ctx context.Context, input *OpenAIExch
 }
 
 func (s *OpenAIOAuthService) exchangeCodeWithProxyOverride(ctx context.Context, input *OpenAIExchangeCodeInput, proxyURLOverride string, allowInputProxyID bool) (*OpenAITokenInfo, error) {
+	if input == nil {
+		return nil, infraerrors.BadRequest("OPENAI_OAUTH_INPUT_REQUIRED", "OAuth exchange input is required")
+	}
+	if err := s.ValidateLegacyOAuthContext(ctx, input.OAuthFlow, input.AccountID, input.ClientID); err != nil {
+		return nil, err
+	}
 	// Get session
 	session, ok := s.sessionStore.Get(input.SessionID)
 	if !ok {
 		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_SESSION_NOT_FOUND", "session not found or expired")
+	}
+	if session.OAuthFlow == openai.SIWCFlow || input.OAuthFlow == openai.SIWCFlow {
+		return nil, infraerrors.BadRequest("OPENAI_SIWC_BOUND_ACCOUNT_REQUIRED", "complete SIWC authorization through its bound account")
 	}
 	if input.State == "" {
 		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_STATE_REQUIRED", "oauth state is required")
@@ -329,6 +362,9 @@ func (s *OpenAIOAuthService) RefreshToken(ctx context.Context, refreshToken stri
 
 // RefreshTokenWithClientID refreshes an OpenAI OAuth token with optional client_id.
 func (s *OpenAIOAuthService) RefreshTokenWithClientID(ctx context.Context, refreshToken string, proxyURL string, clientID string) (*OpenAITokenInfo, error) {
+	if err := s.ValidateLegacyOAuthContext(ctx, "", 0, clientID); err != nil {
+		return nil, err
+	}
 	tokenResp, err := s.oauthClient.RefreshTokenWithClientID(ctx, refreshToken, proxyURL, clientID)
 	if err != nil {
 		return nil, normalizeOpenAIRefreshError(err)
@@ -570,6 +606,14 @@ func normalizeOpenAIRefreshError(err error) error {
 }
 
 func (s *OpenAIOAuthService) RefreshAccountToken(ctx context.Context, account *Account) (*OpenAITokenInfo, error) {
+	if account != nil {
+		if _, err := NormalizeOpenAIOAuthFlow(account.GetCredential("oauth_flow")); err != nil {
+			return nil, err
+		}
+	}
+	if account.IsOpenAISiwc() {
+		return nil, infraerrors.BadRequest("OPENAI_SIWC_BOUND_ACCOUNT_REQUIRED", "use the unified SIWC account refresh")
+	}
 	if account.Platform != PlatformOpenAI {
 		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_INVALID_ACCOUNT", "account is not an OpenAI account")
 	}

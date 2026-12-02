@@ -40,6 +40,14 @@ vi.mock('@/components/icons/Icon.vue', () => ({
 }))
 
 describe('PlatformTypeBadge', () => {
+  it('identifies SIWC by flow while preserving OAuth for existing Codex accounts', async () => {
+    const wrapper = mount(PlatformTypeBadge, { props: { platform: 'openai', type: 'oauth', oauthFlow: 'siwc', clientId: 'issued-client' } })
+    expect(wrapper.get('[data-testid="type-badge"]').text()).toBe('SIWC')
+    await wrapper.setProps({ oauthFlow: undefined })
+    expect(wrapper.get('[data-testid="type-badge"]').text()).toBe('OAuth')
+    wrapper.unmount()
+  })
+
   beforeEach(() => {
     badgeLocale.value = 'zh'
   })

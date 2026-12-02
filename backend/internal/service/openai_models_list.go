@@ -25,6 +25,9 @@ func (s *OpenAIGatewayService) FetchOpenAIModelsList(ctx context.Context, accoun
 	if err != nil {
 		return nil, fmt.Errorf("resolve model list credentials: %w", err)
 	}
+	if credentialAccount.IsOpenAISiwc() {
+		return s.FetchSIWCModelCatalog(ctx, credentialAccount, false)
+	}
 	if credentialAccount.IsOpenAIOAuth() {
 		clientVersion := CodexCanonicalClientVersion()
 		if s.settingService != nil {
@@ -182,7 +185,7 @@ func projectAccountModelsBody(body []byte, account *Account, group *Group, codex
 // projectAccountModelAliases retains the source entry's metadata, never changes
 // the shared response, and never synthesizes models absent from this account.
 func projectAccountModelAliases(body []byte, account *Account, group *Group, codex bool) ([]byte, error) {
-	passthrough := account.IsOpenAIPassthroughEnabled()
+	passthrough := !account.IsOpenAISiwc() && account.IsOpenAIPassthroughEnabled()
 	if (passthrough && !account.IsOpenAIPassthroughModelFilterEnabled()) || len(account.GetModelMapping()) == 0 {
 		return body, nil
 	}
@@ -241,7 +244,20 @@ func projectAccountModelAliasesForTarget(body []byte, account *Account, group *G
 		}
 	}
 	sort.Strings(aliases)
-	candidates = append(candidates, aliases...)
+	if account.IsOpenAISiwc() {
+		ordered := make([]string, 0, len(candidates)+len(aliases))
+		for _, target := range candidates {
+			ordered = append(ordered, target)
+			for _, alias := range aliases {
+				if mapped, matched := resolveTarget(alias); matched && mapped == target {
+					ordered = append(ordered, alias)
+				}
+			}
+		}
+		candidates = ordered
+	} else {
+		candidates = append(candidates, aliases...)
+	}
 	if group.ModelAllowlistEnabled() {
 		candidates = append(candidates, group.ModelAllowlist.Models...)
 	}
@@ -270,7 +286,7 @@ func projectAccountModelAliasesForTarget(body []byte, account *Account, group *G
 			return nil, err
 		}
 		entry[idField], _ = json.Marshal(id)
-		if id != target {
+		if id != target && !account.IsOpenAISiwc() {
 			entry["display_name"], _ = json.Marshal(id)
 		}
 		encoded, err := json.Marshal(entry)

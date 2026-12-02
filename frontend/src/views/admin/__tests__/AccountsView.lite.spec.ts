@@ -32,6 +32,9 @@ const {
   refreshCredentials,
   previewUpstreamGroup,
   updateAccount,
+  setSchedulable,
+  bulkUpdate,
+  getAvailableModels,
   showError,
   showWarning
 } = vi.hoisted(() => ({
@@ -46,6 +49,9 @@ const {
   refreshCredentials: vi.fn(),
   previewUpstreamGroup: vi.fn(),
   updateAccount: vi.fn(),
+  setSchedulable: vi.fn(),
+  bulkUpdate: vi.fn(),
+  getAvailableModels: vi.fn(),
   showError: vi.fn(),
   showWarning: vi.fn()
 }))
@@ -63,6 +69,9 @@ vi.mock('@/api/admin', () => ({
       batchClearError: vi.fn(),
       batchRefresh: vi.fn(),
       toggleSchedulable: vi.fn(),
+      setSchedulable,
+      bulkUpdate,
+      getAvailableModels,
       refreshCredentials,
       previewUpstreamGroup,
       update: updateAccount
@@ -91,6 +100,7 @@ const DataTableStub = defineComponent({
     <div>
       <template v-if="!loading"><div v-for="row in data" :key="row.id" :data-account-name="row.name">
         <slot name="cell-name" :row="row" :value="row.name" />
+        <slot name="cell-schedulable" :row="row" />
         <slot name="cell-capacity" :row="row" />
         <slot name="cell-usage_7d_remaining" :row="row" />
         <slot name="cell-groups" :row="row" />
@@ -221,6 +231,9 @@ describe('admin AccountsView lite account list', () => {
     getAllProxies.mockReset().mockResolvedValue([])
     getAllGroups.mockReset().mockResolvedValue([{ id: 7, name: 'codex', platform: 'openai' }])
     refreshCredentials.mockReset()
+    setSchedulable.mockReset()
+    bulkUpdate.mockReset()
+    getAvailableModels.mockReset().mockResolvedValue([])
     showError.mockReset()
     showWarning.mockReset()
   })
@@ -311,7 +324,7 @@ describe('admin AccountsView lite account list', () => {
     wrapper.unmount()
   })
 
-  it('refreshes proxy account counts after accounts are created while the dialog stays open', async () => {
+  it('refreshes proxy counts and clears the SIWC copy draft after creation while keeping the dialog open', async () => {
     const before = [{ id: 2, name: 'Shared proxy', account_count: 7 }]
     const after = [{ id: 2, name: 'Shared proxy', account_count: 9 }]
     getAllProxies.mockResolvedValueOnce(before).mockResolvedValueOnce(before).mockResolvedValueOnce(after)
@@ -321,11 +334,136 @@ describe('admin AccountsView lite account list', () => {
     await flushPromises()
     const createModal = wrapper.findComponent({ name: 'CreateAccountModal' })
     expect(createModal.props('proxies')).toEqual(before)
+    const state = wrapper.vm as any
+    const copyConfig = { name: 'SIWC copy', platform: 'openai', type: 'oauth', credentials: { oauth_flow: 'siwc' } }
+    state.siwcCopyConfig = copyConfig
+    await flushPromises()
+    expect(createModal.props('siwcCopyConfig')).toEqual(copyConfig)
 
     createModal.vm.$emit('created')
     await flushPromises()
     expect(getAllProxies).toHaveBeenCalledTimes(3)
     expect(createModal.props('proxies')).toEqual(after)
+    expect(createModal.props('siwcCopyConfig')).toBeNull()
+    expect(createModal.props('show')).toBe(true)
+    wrapper.unmount()
+  })
+
+  it.each(['authorized', 'pending', 'scope_insufficient', 'revoked', 'unknown'])('keeps SIWC %s authorization separate from explicit scheduling', async status => {
+    const account = { ...listRow, schedulable: false, openai_siwc_eligibility: { version: 1, eligible: status === 'authorized' }, credentials: { oauth_flow: 'siwc', siwc_authorization_status: status } }
+    listAccounts.mockResolvedValue({ items: [account], total: 1, page: 1, page_size: 20, pages: 1 })
+    setSchedulable.mockImplementation(async (_id, schedulable) => ({ ...account, schedulable }))
+    const wrapper = mountView()
+    await flushPromises()
+    const toggle = wrapper.get('[role="switch"]')
+    expect(toggle.attributes('aria-checked')).toBe('false')
+    expect(toggle.attributes('disabled') !== undefined).toBe(status !== 'authorized')
+    expect(setSchedulable).not.toHaveBeenCalled()
+    await toggle.trigger('click')
+    await flushPromises()
+    if (status === 'authorized') expect(setSchedulable).toHaveBeenCalledWith(account.id, true)
+    else expect(setSchedulable).not.toHaveBeenCalled()
+    wrapper.unmount()
+
+    listAccounts.mockResolvedValue({ items: [{ ...account, schedulable: true }], total: 1, page: 1, page_size: 20, pages: 1 })
+    const enabled = mountView()
+    await flushPromises()
+    expect(enabled.get('[role="switch"]').attributes('disabled')).toBeUndefined()
+    await enabled.get('[role="switch"]').trigger('click')
+    await flushPromises()
+    expect(setSchedulable).toHaveBeenLastCalledWith(account.id, false)
+    enabled.unmount()
+  })
+
+  it.each([
+    undefined,
+    { version: 2, eligible: true },
+    { version: 1, eligible: false, reason: 'OPENAI_SIWC_REGISTRATION_INVALID' },
+    { version: 1, eligible: false, reason: 'OPENAI_SIWC_IDENTITY_UNVERIFIED' },
+    { version: 1, eligible: false, reason: 'OPENAI_SIWC_SCOPE_INSUFFICIENT' }
+  ])('keeps enabling closed for an authorized SIWC account with eligibility %j', async eligibility => {
+    const account = { ...listRow, schedulable: false, openai_siwc_eligibility: eligibility, credentials: { oauth_flow: 'siwc', siwc_authorization_status: 'authorized' } }
+    listAccounts.mockResolvedValue({ items: [account], total: 1, page: 1, page_size: 20, pages: 1 })
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.get('[role="switch"]').attributes()).toHaveProperty('disabled')
+    await (wrapper.vm as any).handleToggleSchedulable(account)
+    expect(setSchedulable).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it.each([{}, { openai_compact_mode: 'force_on', openai_compact_supported: true }])('keeps SIWC compact capability independent of legacy options: %j', async extra => {
+    const account = { ...listRow, credentials: { oauth_flow: 'siwc' }, extra }
+    listAccounts.mockResolvedValue({ items: [account], total: 1, page: 1, page_size: 20, pages: 1 })
+    const wrapper = mountView()
+    await flushPromises()
+    expect((wrapper.vm as any).getOpenAICompactState(account)).toBeNull()
+    expect((wrapper.vm as any).getOpenAICompactState({ ...account, credentials: {}, extra: { openai_compact_mode: 'force_on' } })).toBe('supported')
+    expect(wrapper.text()).not.toContain('admin.accounts.openai.compactSupported')
+    expect(wrapper.text()).not.toContain('admin.accounts.openai.compactAuto')
+    wrapper.unmount()
+  })
+
+  it('sends every selected scheduling target to backend and retains rejected SIWC targets', async () => {
+    const account = { ...listRow, schedulable: false, openai_siwc_eligibility: { version: 1, eligible: true }, credentials: { oauth_flow: 'siwc', siwc_authorization_status: 'authorized' } }
+    listAccounts.mockResolvedValue({ items: [account], total: 2, page: 1, page_size: 20, pages: 1 })
+    bulkUpdate.mockResolvedValue({ success_ids: [42], failed_ids: [99], success: 1, failed: 1 })
+    const wrapper = mountView()
+    await flushPromises()
+    const state = wrapper.vm as any
+    state.setSelectedIds([42, 99])
+    await state.handleBulkToggleSchedulable(true)
+    await flushPromises()
+    expect(bulkUpdate).toHaveBeenCalledWith([42, 99], { schedulable: true })
+    expect(state.selIds).toEqual([99])
+    expect(wrapper.get('[role="switch"]').attributes('aria-checked')).toBe('true')
+    wrapper.unmount()
+  })
+
+  it('merges SIWC list projections into the open account details', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    const state = wrapper.vm as any
+    state.edAcc = { ...fullAccount, notes: 'Saved notes', credentials: { oauth_flow: 'siwc', client_id: 'own-registration', model_mapping: { alias: 'slug' }, siwc_authorization_status: 'authorized' }, extra: { saved: true } }
+    state.syncAccountRefs({ ...listRow, current_concurrency: 3, credentials: { oauth_flow: 'siwc', siwc_authorization_status: 'revoked' } })
+    expect(state.edAcc).toMatchObject({ notes: 'Saved notes', current_concurrency: 3, credentials: { client_id: 'own-registration', model_mapping: { alias: 'slug' }, siwc_authorization_status: 'revoked' }, extra: { saved: true } })
+    wrapper.unmount()
+  })
+
+  it.each(['success', 'failure'])('ignores a late scheduled-test catalog %s after opening another account', async outcome => {
+    let settle!: (value: unknown) => void
+    let reject!: (reason: unknown) => void
+    getAvailableModels.mockImplementationOnce(() => new Promise((resolve, fail) => { settle = resolve; reject = fail }))
+    getAvailableModels.mockResolvedValueOnce([{ id: 'b-slug', display_name: 'B display' }])
+    const wrapper = mountView()
+    await flushPromises()
+    const state = wrapper.vm as any
+    const first = state.handleSchedule({ ...listRow, id: 1 })
+    await state.handleSchedule({ ...listRow, id: 2 })
+    expect(state.scheduleModelOptions).toEqual([{ value: 'b-slug', label: 'B display' }])
+    if (outcome === 'success') settle([{ id: 'a-slug', display_name: 'A display' }])
+    else reject(new Error('A unavailable'))
+    await first
+    await flushPromises()
+    expect(state.scheduleModelOptions).toEqual([{ value: 'b-slug', label: 'B display' }])
+    expect(state.scheduleAcc.id).toBe(2)
+    expect(showError).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('ignores a scheduled-test catalog response after the panel closes', async () => {
+    let settle!: (value: unknown) => void
+    getAvailableModels.mockImplementationOnce(() => new Promise(resolve => { settle = resolve }))
+    const wrapper = mountView()
+    await flushPromises()
+    const state = wrapper.vm as any
+    const pending = state.handleSchedule({ ...listRow, id: 1 })
+    state.closeSchedulePanel()
+    settle([{ id: 'late-slug' }])
+    await pending
+    await flushPromises()
+    expect(state.scheduleModelOptions).toEqual([])
+    expect(state.scheduleAcc).toBeNull()
     wrapper.unmount()
   })
 

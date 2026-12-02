@@ -20,6 +20,7 @@ import {
 } from '@/composables/useOpenAILoginFlowStream'
 import { extractApiErrorMessage } from '@/utils/apiError'
 import { isOpenAIWebAccount } from '@/utils/openaiWebAccount'
+import { isOpenAISiwcAccount, siwcAuthorizationStatus, siwcInferenceHintKey, canUseAccountInference } from '@/utils/openaiSiwc'
 import { matchOpenAIWorkspaceSelection, resolveOpenAIWorkspaceSelection, type OpenAIWorkspaceSelection } from '@/utils/openaiWorkspace'
 import { useAppStore } from '@/stores/app'
 import type { Account, AccountPlatform, AccountType } from '@/types'

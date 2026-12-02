@@ -9,6 +9,10 @@ import CreateAccountModal from '@/components/account/CreateAccountModal.vue'
 import AccountBulkReauthOptionsModal from '@/components/admin/account/AccountBulkReauthOptionsModal.vue'
 import AccountBulkOperationDetailsModal from '@/components/admin/account/AccountBulkOperationDetailsModal.vue'
 import AccountBulkReauthAuthorizationModal from '@/components/admin/account/AccountBulkReauthAuthorizationModal.vue'
+import ReAuthAccountModal from '@/components/admin/account/ReAuthAccountModal.vue'
+import OpenAISiwcAuthorizationPanel from '@/components/account/OpenAISiwcAuthorizationPanel.vue'
+import OpenAILoginFlowLogModal from '@/components/admin/account/OpenAILoginFlowLogModal.vue'
+import type { Account } from '@/types'
 import type { OpenAILoginCreateSettings } from '@/composables/useOpenAILogin'
 import type { RunOpenAILoginFlowStreamOptions } from '@/composables/useOpenAILoginFlowStream'
 
@@ -154,6 +158,225 @@ async function completeCreateBatchWithOneFailure(page: ReturnType<typeof mount>)
   expect(runLoginStream).toHaveBeenCalledTimes(2)
   return bulk
 }
+
+const savedSIWC = (id = 42) => ({
+  ...account, id, name: `Saved SIWC ${id}`, platform: 'openai', type: 'oauth',
+  credentials: { oauth_flow: 'siwc', client_id: `fixture-client-${id}`, siwc_authorization_status: 'pending' },
+  openai_siwc_eligibility: { version: 1, eligible: false }
+}) as unknown as Account
+const pageState = (page: ReturnType<typeof mount>) => (page.vm as any).$.setupState
+async function startSavedSIWC(page: ReturnType<typeof mount>, target = savedSIWC()) {
+  await pageState(page).handleReAuth(target)
+  await flushPromises()
+  const reauth = page.getComponent(ReAuthAccountModal)
+  expect(reauth.props('managedSIWC')).toBe(true)
+  const panel = reauth.getComponent(OpenAISiwcAuthorizationPanel)
+  expect(panel.props('managed')).toBe(true)
+  await body().get('[data-testid="siwc-email"]').setValue('saved@example.invalid')
+  await click('[data-testid="siwc-login-start"]')
+  expect(reauth.props('show')).toBe(false)
+  return page.findAllComponents(OpenAILoginFlowLogModal).find(modal => modal.props('managed'))!
+}
+
+describe('AccountsView hosted SIWC authorization', () => {
+  it('retains one stream and unsent challenge across collapse, updates the original account while another dialog is open', async () => {
+    listedAccount = savedSIWC()
+    let finish!: (value: unknown) => void
+    runLoginStream.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const page = await mountPage()
+    const modal = await startSavedSIWC(page)
+    const stream = runLoginStream.mock.calls[0][0] as RunOpenAILoginFlowStreamOptions
+    stream.onOTPRequired?.('hosted-session', { session_id: 'hosted-session', challenge_id: 'hosted-challenge' })
+    stream.onEvent?.({ type: 'request', method: 'GET', url: 'https://fixture.invalid/hosted', message: 'hosted log' })
+    await flushPromises()
+    const otp = body().get('input[autocomplete="one-time-code"]')
+    await otp.setValue('123456')
+    await click('[data-testid="openai-login-collapse"]')
+    expect(modal.props('show')).toBe(false)
+    expect(stream.signal?.aborted).toBe(false)
+    expect(body().get('input[autocomplete="one-time-code"]').element).toBe(otp.element)
+    expect(body().get('[data-testid="siwc-view-progress"]').exists()).toBe(true)
+    await click('[data-testid="siwc-view-progress"]')
+    expect((body().get('input[autocomplete="one-time-code"]').element as HTMLInputElement).value).toBe('123456')
+    expect(runLoginStream).toHaveBeenCalledTimes(1)
+    await click('[data-testid="openai-login-collapse"]')
+    await pageState(page).handleReAuth(savedSIWC(43))
+    await flushPromises()
+    const other = page.getComponent(ReAuthAccountModal)
+    expect(other.props('account')).toMatchObject({ id: 43 })
+    expect(other.getComponent(OpenAISiwcAuthorizationPanel).get('fieldset').attributes()).toHaveProperty('disabled')
+    expect(body().get('[data-testid="siwc-login-start"]').attributes()).toHaveProperty('disabled')
+    other.vm.$emit('start-siwc-login', { account: savedSIWC(43), payload: { account_id: 43, oauth_flow: 'siwc' } })
+    await flushPromises()
+    expect(runLoginStream).toHaveBeenCalledTimes(1)
+    const result = { ...savedSIWC(), credentials: { ...savedSIWC().credentials, siwc_authorization_status: 'authorized' }, openai_siwc_eligibility: { version: 1, eligible: true } }
+    finish({ account: result })
+    await flushPromises()
+    expect(pageState(page).accounts.find((item: Account) => item.id === 42)).toMatchObject(result)
+    expect(other.props('show')).toBe(true)
+    expect(other.props('account')).toMatchObject({ id: 43 })
+    expect(modal.props('payload')).toBeNull()
+    expect(pageState(page).siwcLogin).toMatchObject({ active: true, running: false, visible: false })
+    await pageState(page).handleReAuth(savedSIWC())
+    await flushPromises()
+    expect(modal.props('show')).toBe(true)
+    expect(runLoginStream).toHaveBeenCalledTimes(1)
+  })
+
+  it('cancels once, clears secrets, retries with a new payload and ignores the previous generation', async () => {
+    listedAccount = savedSIWC()
+    let finishOld!: (value: unknown) => void
+    runLoginStream.mockImplementationOnce(() => new Promise(resolve => { finishOld = resolve }))
+    const page = await mountPage()
+    const oldModal = await startSavedSIWC(page)
+    const oldKey = oldModal.props('runKey')
+    const oldStream = runLoginStream.mock.calls[0][0] as RunOpenAILoginFlowStreamOptions
+    oldStream.onOTPRequired?.('cancel-hosted', { session_id: 'cancel-hosted', challenge_id: 'cancel-fixture' })
+    await flushPromises()
+    await click('[data-testid="openai-login-cancel-task"]')
+    expect(oldStream.signal?.aborted).toBe(true)
+    expect(oldModal.props('payload')).toBeNull()
+    await click('[data-testid="openai-login-flow-start"]')
+    expect(page.getComponent(ReAuthAccountModal).props('show')).toBe(true)
+    expect(runLoginStream).toHaveBeenCalledTimes(1)
+    await body().get('[data-testid="siwc-email"]').setValue('retry@example.invalid')
+    await click('[data-testid="siwc-login-start"]')
+    expect(runLoginStream).toHaveBeenCalledTimes(2)
+    expect(runLoginStream.mock.calls[1][0].payload).toMatchObject({ email: 'retry@example.invalid', account_id: 42 })
+    expect(pageState(page).siwcLogin.runKey).not.toBe(oldKey)
+    finishOld({ account: { ...savedSIWC(), name: 'late result' } })
+    oldStream.onEvent?.({ type: 'request', method: 'POST', url: 'https://fixture.invalid/late' })
+    await flushPromises()
+    expect(pageState(page).accounts[0].name).toBe('Saved SIWC 42')
+    expect(post.mock.calls.filter(([url]) => url === '/admin/openai/login/sessions/cancel-hosted/cancel')).toHaveLength(1)
+  })
+
+  it.each(['wrong-id', 'wrong-type', 'wrong-client', 'ineligible'] as const)('validates %s results without showing authorization success', async kind => {
+    listedAccount = savedSIWC()
+    let finish!: (value: unknown) => void
+    runLoginStream.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const page = await mountPage()
+    const modal = await startSavedSIWC(page)
+    finish({ account: { ...savedSIWC(),
+      id: kind === 'wrong-id' ? 99 : 42, type: kind === 'wrong-type' ? 'web' : 'oauth',
+      credentials: { ...savedSIWC().credentials, client_id: kind === 'wrong-client' ? 'foreign-client' : 'fixture-client-42', siwc_authorization_status: 'authorized' },
+      openai_siwc_eligibility: { version: 1, eligible: kind !== 'ineligible' }
+    } })
+    await flushPromises()
+    expect(body().text()).toContain('admin.accounts.openaiLogin.flowLog.failed')
+    expect(modal.props('payload')).toBeNull()
+    expect(pageState(page).accounts[0].credentials.siwc_authorization_status).toBe(kind === 'ineligible' ? 'authorized' : 'pending')
+  })
+
+  it('aborts and cancels the hosted session when the target is deleted', async () => {
+    listedAccount = savedSIWC()
+    const page = await mountPage()
+    await startSavedSIWC(page)
+    const stream = runLoginStream.mock.calls[0][0] as RunOpenAILoginFlowStreamOptions
+    stream.onOTPRequired?.('delete-hosted', { session_id: 'delete-hosted', challenge_id: 'delete-fixture' })
+    await flushPromises()
+    pageState(page).handleDelete(savedSIWC())
+    await pageState(page).confirmDelete()
+    await flushPromises()
+    expect(stream.signal?.aborted).toBe(true)
+    expect(pageState(page).siwcLogin.active).toBe(false)
+    expect(post).toHaveBeenCalledWith('/admin/openai/login/sessions/delete-hosted/cancel', {})
+  })
+
+  it('keeps a failed bulk deletion target running and clears it only after its confirmed success', async () => {
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    listedAccount = savedSIWC()
+    const page = await mountPage()
+    await startSavedSIWC(page)
+    const stream = runLoginStream.mock.calls[0][0] as RunOpenAILoginFlowStreamOptions
+    const fallbackPost = post.getMockImplementation()!
+    let failedIds = [42]
+    post.mockImplementation((url: string, ...args: unknown[]) => url === '/admin/accounts/batch-delete'
+      ? Promise.resolve({ data: { success: 1, failed: 1, failed_ids: failedIds } })
+      : fallbackPost(url, ...args))
+    pageState(page).setSelectedIds([42, 43])
+    await pageState(page).handleBulkDelete()
+    await flushPromises()
+    expect(stream.signal?.aborted).toBe(false)
+    expect(pageState(page).siwcLogin.active).toBe(true)
+    failedIds = [43]
+    pageState(page).setSelectedIds([42, 43])
+    await pageState(page).handleBulkDelete()
+    await flushPromises()
+    expect(stream.signal?.aborted).toBe(true)
+    expect(pageState(page).siwcLogin.active).toBe(false)
+  })
+
+  it('checks the original account after filtered deletion even when the current page no longer contains it', async () => {
+    listedAccount = savedSIWC()
+    const page = await mountPage()
+    await startSavedSIWC(page)
+    const stream = runLoginStream.mock.calls[0][0] as RunOpenAILoginFlowStreamOptions
+    const fallbackPost = post.getMockImplementation()!
+    const fallbackGet = get.getMockImplementation()!
+    let deleted = false
+    post.mockImplementation((url: string, ...args: unknown[]) => url === '/admin/accounts/batch-delete'
+      ? Promise.resolve({ data: { deleted_count: 1 } }) : fallbackPost(url, ...args))
+    get.mockImplementation((url: string, ...args: unknown[]) => url === '/admin/accounts/42'
+      ? deleted ? Promise.reject({ status: 404 }) : Promise.resolve({ data: savedSIWC() })
+      : fallbackGet(url, ...args))
+    listedAccount = { ...account, id: 43 }
+    await pageState(page).openBulkDeleteFiltered()
+    await pageState(page).confirmBulkDeleteFiltered()
+    await flushPromises()
+    expect(get).toHaveBeenCalledWith('/admin/accounts/42')
+    expect(stream.signal?.aborted).toBe(false)
+    expect(pageState(page).accounts.map((item: Account) => item.id)).toEqual([43])
+    deleted = true
+    await pageState(page).openBulkDeleteFiltered()
+    await pageState(page).confirmBulkDeleteFiltered()
+    await flushPromises()
+    expect(stream.signal?.aborted).toBe(true)
+    expect(pageState(page).siwcLogin.active).toBe(false)
+  })
+
+  it('keeps draft authorization local and aborts, cancels and reclaims it when creation closes', async () => {
+    const fallbackPost = post.getMockImplementation()!
+    post.mockImplementation((url: string, ...args: unknown[]) => url === '/admin/accounts'
+      ? Promise.resolve({ data: { ...savedSIWC(91), credentials: { oauth_flow: 'siwc' } } })
+      : fallbackPost(url, ...args))
+    const page = await mountPage()
+    await clickText('admin.accounts.createAccount')
+    await body().get('[data-tour="account-form-platform"]').findAll('button').find(button => button.text() === 'OpenAI')!.trigger('click')
+    await flushPromises()
+    await click('[data-testid="openai-siwc-type-option"]')
+    await body().get('[data-tour="account-form-name"]').setValue('Fixture draft')
+    await body().get('form#create-account-form').trigger('submit')
+    await flushPromises()
+    const create = page.getComponent(CreateAccountModal)
+    const panel = create.getComponent(OpenAISiwcAuthorizationPanel)
+    expect(panel.props()).toMatchObject({ isNew: true, managed: false })
+    await body().get('[data-testid="siwc-email"]').setValue('draft@example.invalid')
+    await click('[data-testid="siwc-login-start"]')
+    const stream = runLoginStream.mock.calls[0][0] as RunOpenAILoginFlowStreamOptions
+    stream.onOTPRequired?.('draft-session', { session_id: 'draft-session', challenge_id: 'draft-fixture' })
+    await flushPromises()
+    create.vm.$emit('close')
+    await flushPromises()
+    expect(stream.signal?.aborted).toBe(true)
+    expect(post).toHaveBeenCalledWith('/admin/openai/login/sessions/draft-session/cancel', {})
+    expect(post).toHaveBeenCalledWith('/admin/openai/accounts/91/cancel-siwc-draft', { siwc_draft_token: expect.any(String) })
+    expect(pageState(page).siwcLogin.active).toBe(false)
+  })
+
+  it('cleans up the connection and session on page unmount', async () => {
+    listedAccount = savedSIWC()
+    const page = await mountPage()
+    await startSavedSIWC(page)
+    const stream = runLoginStream.mock.calls[0][0] as RunOpenAILoginFlowStreamOptions
+    stream.onOTPRequired?.('unmount-hosted', { session_id: 'unmount-hosted', challenge_id: 'unmount-fixture' })
+    await flushPromises()
+    page.unmount()
+    wrapper = undefined
+    expect(stream.signal?.aborted).toBe(true)
+    expect(post).toHaveBeenCalledWith('/admin/openai/login/sessions/unmount-hosted/cancel', {})
+  })
+})
 
 describe('AccountsView real toolbar integration', () => {
   it('keeps flat filters and actions in the reverse-wrapping toolbar', async () => {

@@ -1810,7 +1810,14 @@ export interface IntelligenceStatus {
   models: IntelligenceModelStatus[]
 }
 
+export interface OpenAISiwcEligibility {
+  readonly version: number
+  readonly eligible: boolean
+  readonly reason?: string
+}
+
 export interface Account {
+  readonly openai_siwc_eligibility?: OpenAISiwcEligibility
   intelligence_status?: IntelligenceStatus
   id: number
   name: string
@@ -2242,6 +2249,8 @@ export interface OpenAIResponsesState {
 }
 
 export interface CreateAccountRequest {
+  siwc_draft_token?: string
+  schedulable?: boolean
   name: string
   notes?: string | null
   platform: AccountPlatform

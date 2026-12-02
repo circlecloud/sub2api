@@ -182,6 +182,7 @@ interface Props {
   platform: AccountPlatform
   type: AccountType
   authMode?: string
+  oauthFlow?: string
   clientId?: string | null
   planType?: string
   privacyMode?: string
@@ -239,6 +240,7 @@ const normalizedAuthMode = computed(() =>
 
 const typeLabel = computed(() => {
   if (props.platform === 'openai' && props.type === 'oauth') {
+    if (props.oauthFlow === 'siwc') return 'SIWC'
     if (normalizedAuthMode.value === 'agentidentity') return 'Agent Identity'
     if (normalizedAuthMode.value === 'personalaccesstoken') return 'PAT'
   }

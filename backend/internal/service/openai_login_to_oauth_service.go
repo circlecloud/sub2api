@@ -17,6 +17,7 @@ type OpenAILoginToOAuthService struct {
 	providerRepo   MailCodeProviderRepository
 	proxyRepo      ProxyRepository
 	oauthService   *OpenAIOAuthService
+	siwcOAuth      openAILoginSIWCAuthorization
 	authClient     OpenAILoginToOAuthClient
 	tokenCache     OpenAITokenCache
 	fetcher        MailCodeFetcher
@@ -239,6 +240,19 @@ func (s *OpenAILoginToOAuthService) Convert(ctx context.Context, input OpenAILog
 }
 
 func (s *OpenAILoginToOAuthService) CreateOAuthFromEmailOTP(ctx context.Context, input OpenAILoginCreateOAuthInput) (account *Account, err error) {
+	input.OAuthFlow, err = NormalizeOpenAIOAuthFlow(input.OAuthFlow)
+	if err != nil {
+		return nil, err
+	}
+	if input.OAuthFlow == "siwc" {
+		return s.authorizeSIWCFromLogin(ctx, OpenAILoginReauthorizeOAuthInput{
+			OAuthFlow: input.OAuthFlow, AccountID: input.AccountID, AdminID: input.AdminID,
+			LoginMethod: input.LoginMethod, Email: input.Email, Password: input.Password,
+			TOTPSecret: input.TOTPSecret, TOTPMode: input.TOTPMode, MailProviderID: input.MailProviderID,
+			MailboxID: input.MailboxID, ProxyID: input.ProxyID, OAuthProxyID: input.OAuthProxyID,
+			Profile: input.Profile,
+		})
+	}
 	emitOpenAILoginServiceFlowPhase(ctx, "oauth_create", "start_login", "start openai login for oauth account", map[string]string{"email": normalizeOpenAILoginEmail(input.Email)})
 	defer func() {
 		if err != nil {
@@ -319,6 +333,10 @@ func (s *OpenAILoginToOAuthService) CreateOAuthFromEmailOTP(ctx context.Context,
 }
 
 func (s *OpenAILoginToOAuthService) ReauthorizeOAuthFromEmailOTP(ctx context.Context, input OpenAILoginReauthorizeOAuthInput) (account *Account, err error) {
+	input.OAuthFlow, err = NormalizeOpenAIOAuthFlow(input.OAuthFlow)
+	if err != nil {
+		return nil, err
+	}
 	emitOpenAILoginServiceFlowPhase(ctx, "oauth_reauthorize", "load_account", "load openai oauth account", map[string]string{"account_id": strconv.FormatInt(input.AccountID, 10)})
 	defer func() {
 		if err != nil {
@@ -340,6 +358,18 @@ func (s *OpenAILoginToOAuthService) ReauthorizeOAuthFromEmailOTP(ctx context.Con
 	}
 	if account.Platform != PlatformOpenAI || account.Type != AccountTypeOAuth {
 		return nil, infraerrors.New(http.StatusBadRequest, OpenAILoginToOAuthInvalidAccountReason, "account is not an OpenAI OAuth account")
+	}
+	if _, flowErr := NormalizeOpenAIOAuthFlow(account.GetCredential("oauth_flow")); flowErr != nil {
+		return nil, flowErr
+	}
+	if account.IsOpenAISiwc() {
+		if input.OAuthFlow != "" && input.OAuthFlow != "siwc" {
+			return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_FLOW_MISMATCH", "authorization flow does not match the account")
+		}
+		return s.authorizeSIWCFromLogin(ctx, input)
+	}
+	if input.OAuthFlow != "" && input.OAuthFlow != "codex" {
+		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_FLOW_MISMATCH", "authorization flow does not match the account")
 	}
 	if workspaceID, unattended := openAILoginUnattendedWorkspace(ctx); unattended && (workspaceID == "" || workspaceID != account.GetCredential("chatgpt_account_id")) {
 		return nil, openAILoginManualRequired()

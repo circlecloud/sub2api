@@ -176,7 +176,7 @@
                 <Icon name="key" size="sm" class="text-blue-500" />
                 Refresh Token
                 <span
-                  v-if="parsedRefreshTokenCount > 1"
+                  v-if="parsedRefreshTokenCount > 1 && oauthFlow !== 'siwc'"
                   class="rounded-full bg-blue-500 px-2 py-0.5 text-xs text-white"
                 >
                   {{ t('admin.accounts.oauth.keysCount', { count: parsedRefreshTokenCount }) }}
@@ -189,7 +189,7 @@
                 :placeholder="t(getOAuthKey('refreshTokenPlaceholder'))"
               ></textarea>
               <p
-                v-if="parsedRefreshTokenCount > 1"
+                v-if="parsedRefreshTokenCount > 1 && oauthFlow !== 'siwc'"
                 class="mt-1 text-xs text-blue-600 dark:text-blue-400"
               >
                 {{ t('admin.accounts.oauth.batchCreateAccounts', { count: parsedRefreshTokenCount }) }}
@@ -821,7 +821,7 @@
                 </p>
                 <!-- Local callback notice -->
                 <div
-                  v-if="showLocalCallbackNotice"
+                  v-if="showLocalCallbackNotice && oauthImportantNotice"
                   class="mt-2 rounded border border-amber-300 bg-amber-50 p-3 dark:border-amber-700 dark:bg-amber-900/30"
                 >
                   <p
@@ -911,6 +911,7 @@
                   <button
                     type="button"
                     class="btn btn-primary w-full"
+                    :disabled="loading || !authCodeInput.trim() || (oauthFlow === 'siwc' && !sessionId)"
                     @click="emit('exchange-code', authCodeInput)"
                   >
                     <svg
@@ -961,6 +962,7 @@ import { adminAPI } from '@/api/admin'
 
 interface Props {
   addMethod: AddMethod
+  oauthFlow?: 'siwc'
   authUrl?: string
   sessionId?: string
   loading?: boolean
@@ -1058,6 +1060,7 @@ const canShowCodexPatOption = computed(() => props.showCodexPatOption)
 
 // Get translation key based on platform
 const getOAuthKey = (key: string) => {
+  if (props.platform === 'openai' && props.oauthFlow === 'siwc' && ['title', 'authCode', 'authCodeDesc', 'authCodeHint', 'authCodePlaceholder', 'step3EnterCode', 'refreshTokenDesc', 'refreshTokenPlaceholder', 'validateAndCreate'].includes(key)) return `admin.accounts.siwc.${key}`
   if (props.platform === 'openai') return `admin.accounts.oauth.openai.${key}`
   if (props.platform === 'gemini') return `admin.accounts.oauth.gemini.${key}`
   if (props.platform === 'antigravity') return `admin.accounts.oauth.antigravity.${key}`
@@ -1078,6 +1081,7 @@ const oauthAuthCode = computed(() => t(getOAuthKey('authCode')))
 const oauthAuthCodePlaceholder = computed(() => t(getOAuthKey('authCodePlaceholder')))
 const oauthAuthCodeHint = computed(() => t(getOAuthKey('authCodeHint')))
 const oauthImportantNotice = computed(() => {
+  if (props.oauthFlow === 'siwc') return ''
   if (props.platform === 'openai') return t('admin.accounts.oauth.openai.importantNotice')
   if (props.platform === 'antigravity') return t('admin.accounts.oauth.antigravity.importantNotice')
   if (props.platform === 'grok') return t('admin.accounts.oauth.grok.importantNotice')
@@ -1217,6 +1221,7 @@ watch(inputMethod, (newVal) => {
 // Auto-extract code from callback URL (OpenAI/Gemini/Antigravity/Grok)
 // e.g., http://localhost:8085/callback?code=xxx...&state=...
 watch(authCodeInput, (newVal) => {
+  if (props.oauthFlow === 'siwc') return
   if (props.platform !== 'openai' && props.platform !== 'gemini' && props.platform !== 'antigravity' && props.platform !== 'grok') return
 
   const trimmed = newVal.trim()
@@ -1263,7 +1268,7 @@ const handleCopyUrl = () => {
 }
 
 const handleRegenerate = () => {
-  authCodeInput.value = ''
+  if (props.oauthFlow !== 'siwc') authCodeInput.value = ''
   emit('generate-url')
 }
 
@@ -1315,7 +1320,7 @@ defineExpose({
   ssoCookie: ssoCookieInput,
   emailPassword: emailPasswordInput,
   inputMethod,
-  reset: () => {
+  reset: (options?: { preserveInputMethod?: boolean }) => {
     authCodeInput.value = ''
     oauthState.value = ''
     projectId.value = ''

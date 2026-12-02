@@ -1333,6 +1333,10 @@ func (h *AccountHandler) Create(c *gin.Context) {
 		response.BadRequest(c, "Invalid request: "+err.Error())
 		return
 	}
+	if candidate := (&service.Account{Platform: req.Platform, Type: req.Type, Credentials: req.Credentials}); candidate.IsOpenAISiwc() && req.SIWCDraftKey == "" {
+		response.ErrorFrom(c, service.ErrOpenAISiwcCreationAuthorizationRequired)
+		return
+	}
 	req.Name = service.ResolveOpenAIAccountCreateName(req.Platform, req.Name, req.Credentials, req.Extra)
 	if req.Platform == service.PlatformOpenAI && strings.TrimSpace(req.Name) == "" {
 		response.BadRequest(c, "Account name is required when email is unavailable")
@@ -1370,6 +1374,7 @@ func (h *AccountHandler) Create(c *gin.Context) {
 
 	result, err := executeAdminIdempotent(c, "admin.accounts.create", req, service.DefaultWriteIdempotencyTTL(), func(ctx context.Context) (any, error) {
 		account, execErr := h.adminService.CreateAccount(ctx, &service.CreateAccountInput{
+			SIWCDraftKey:          req.SIWCDraftKey,
 			Name:                  req.Name,
 			Notes:                 req.Notes,
 			Platform:              req.Platform,
@@ -2619,6 +2624,11 @@ func (h *AccountHandler) BatchCreate(c *gin.Context) {
 		var openaiPrivacyAccounts []*service.Account
 
 		for _, item := range req.Accounts {
+			if candidate := (&service.Account{Platform: item.Platform, Type: item.Type, Credentials: item.Credentials}); candidate.IsOpenAISiwc() {
+				failed++
+				results = append(results, gin.H{"name": item.Name, "success": false, "error": service.ErrOpenAISiwcCreationAuthorizationRequired.Error()})
+				continue
+			}
 			if item.RateMultiplier != nil && *item.RateMultiplier < 0 {
 				failed++
 				results = append(results, gin.H{

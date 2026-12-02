@@ -68,4 +68,13 @@ func (s *AccountExpiryService) runOnce() {
 	if updated > 0 {
 		log.Printf("[AccountExpiry] Auto paused %d expired accounts", updated)
 	}
+	if cleaner, ok := s.accountRepo.(interface {
+		CleanupExpiredOpenAISiwcDrafts(context.Context, time.Time) error
+	}); ok {
+		draftCtx, draftCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer draftCancel()
+		if err := cleaner.CleanupExpiredOpenAISiwcDrafts(draftCtx, time.Now()); err != nil {
+			log.Printf("[AccountExpiry] SIWC draft cleanup failed: %v", err)
+		}
+	}
 }

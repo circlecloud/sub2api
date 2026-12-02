@@ -702,6 +702,22 @@ function findButtonByText(wrapper: ReturnType<typeof mount>, text: string) {
   return button!
 }
 
+function authorizedSIWC<T extends { credentials: Record<string, unknown> }>(account: T) {
+  return { ...account, credentials: { ...account.credentials, siwc_authorization_status: 'authorized' }, openai_siwc_eligibility: { version: 1, eligible: true, credential_epoch: 'synthetic-epoch' } }
+}
+
+async function openSIWCDraft(name = '') {
+  createAccountMock.mockImplementationOnce(async payload => ({ id: 41, ...payload }))
+  const wrapper = mountModal({}, { OpenAISiwcAuthorizationPanel: true })
+  await findButtonByText(wrapper, 'OpenAI').trigger('click')
+  await wrapper.get('[data-testid="openai-siwc-type-option"]').trigger('click')
+  await wrapper.get('[data-tour="account-form-name"]').setValue(name)
+  expect(wrapper.get('[data-tour="account-form-name"]').attributes()).not.toHaveProperty('required')
+  await wrapper.get('form').trigger('submit')
+  await flushPromises()
+  return wrapper
+}
+
 async function selectOpenAILoginFirstStep(wrapper: ReturnType<typeof mount>) {
   await findButtonByText(wrapper, 'OpenAI').trigger('click')
   await flushPromises()

@@ -75,6 +75,12 @@ func (h *GatewayHandler) groupModelsCatalog(ctx context.Context, group *service.
 	if err != nil {
 		return nil, nil, infraerrors.New(http.StatusInternalServerError, "", "Failed to encode model catalogue").WithCause(err)
 	}
+	if platform == service.PlatformOpenAI && h.gatewayService != nil {
+		body, err = h.gatewayService.ApplySIWCModelsListMetadata(ctx, &group.ID, body)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
 	return &service.OpenAIModelsResponse{Body: body, ETag: service.CodexModelsManifestETag(body)}, nil, nil
 }
 

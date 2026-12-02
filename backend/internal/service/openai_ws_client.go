@@ -33,6 +33,11 @@ type OpenAIWSTransportMetricsSnapshot struct {
 	TransportReuseRatio    float64 `json:"transport_reuse_ratio"`
 }
 
+// OpenAIWSClientConn and OpenAIWSClientDialer expose the existing transport
+// seam for startup dependency injection, including offline gateway tests.
+type OpenAIWSClientConn = openAIWSClientConn
+type OpenAIWSClientDialer = openAIWSClientDialer
+
 // openAIWSClientConn 抽象 WS 客户端连接，便于替换底层实现。
 type openAIWSClientConn interface {
 	WriteJSON(ctx context.Context, value any) error
@@ -146,6 +151,15 @@ func (d *coderOpenAIWSClientDialer) Dial(
 		opts.HTTPClient = proxyClient
 	}
 
+	if HTTPUpstreamRedirectsDisabled(ctx) {
+		client := opts.HTTPClient
+		if client == nil {
+			client = http.DefaultClient
+		}
+		clone := *client
+		clone.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		opts.HTTPClient = &clone
+	}
 	if diagnostic, _ := ctx.Value(accountTestDiagnosticsKey{}).(*accountTestDiagnostics); diagnostic != nil {
 		// Clone the client, not its transport: retain proxy/TLS/redirect policy
 		// without changing the shared client's behavior for ordinary requests.

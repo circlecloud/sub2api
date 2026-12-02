@@ -77,6 +77,21 @@ function makeAccount(overrides: Partial<Account>): Account {
 }
 
 describe('ReAuthAccountModal', () => {
+  it('forwards saved SIWC state without closing an incomplete authorization', async () => {
+    const account = makeAccount({ platform: 'openai', credentials: { oauth_flow: 'siwc' } })
+    const proxies = [{ id: 9, name: 'Authorization proxy', protocol: 'direct' }] as any
+    const wrapper = mount(ReAuthAccountModal, { props: { show: true, account, proxies }, global: { stubs: { BaseDialog: { template: '<div><slot /></div>' }, OpenAISiwcAuthorizationPanel: true } } })
+    expect(wrapper.findComponent({ name: 'OpenAISiwcAuthorizationPanel' }).props('proxies')).toEqual(proxies)
+    expect(wrapper.findComponent({ name: 'OpenAISiwcAuthorizationPanel' }).props('managed')).toBe(false)
+    const result = { ...account, credentials: { oauth_flow: 'siwc', siwc_authorization_status: 'authorized' } }
+    wrapper.findComponent({ name: 'OpenAISiwcAuthorizationPanel' }).vm.$emit('updated', result)
+    await flushPromises()
+    expect(wrapper.emitted('updated')).toEqual([[result]])
+    expect(wrapper.emitted('reauthorized')).toBeUndefined()
+    expect(wrapper.emitted('close')).toBeUndefined()
+    wrapper.unmount()
+  })
+
   beforeEach(() => {
     vi.clearAllMocks()
     updateAccount.mockResolvedValue({})

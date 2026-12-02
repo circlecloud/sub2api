@@ -135,6 +135,9 @@ func newAccountRepositoryWithSQL(client *dbent.Client, sqlq sqlExecutor, schedul
 }
 
 func (r *accountRepository) Create(ctx context.Context, account *service.Account) error {
+	if account != nil && needsOpenAIRegistrationGuard(account.Platform, account.Credentials) && ctx.Value(openAIRegistrationTransactionKey{}) != true && dbent.TxFromContext(ctx) == nil {
+		return r.withOpenAIRegistrationTransaction(ctx, func(txCtx context.Context, scoped *accountRepository) error { return scoped.Create(txCtx, account) })
+	}
 	if scoped := r.accountTransactionScope(ctx); scoped != r {
 		return scoped.Create(ctx, account)
 	}
@@ -151,7 +154,15 @@ func createAccountRecord(ctx context.Context, client *dbent.Client, account *ser
 	if account == nil {
 		return service.ErrAccountNilInput
 	}
+	if err := service.EnsureOpenAISiwcCreationDraft(account, ""); err != nil {
+		return err
+	}
 
+	if account.Platform == service.PlatformOpenAI {
+		if err := lockOpenAIRegistrationWrite(ctx, client, account.ID, account.Credentials); err != nil {
+			return err
+		}
+	}
 	builder := client.Account.Create().
 		SetName(account.Name).
 		SetNillableNotes(account.Notes).
@@ -603,6 +614,23 @@ func (r *accountRepository) updateAccount(
 		}
 	}
 
+	if account.Platform == service.PlatformOpenAI {
+		if err := lockOpenAIRegistrationWrite(ctx, client, account.ID, account.Credentials); err != nil {
+			return err
+		}
+	}
+	if account.IsOpenAISiwc() {
+		current, err := client.Account.Query().Where(dbaccount.IDEQ(account.ID)).ForUpdate().Only(ctx)
+		if err != nil {
+			return translatePersistenceError(err, service.ErrAccountNotFound, nil)
+		}
+		latest := accountEntityToService(current)
+		if !latest.IsOpenAISiwc() {
+			return infraerrors.Conflict("OPENAI_SIWC_ACCOUNT_CHANGED", "SIWC account changed during editing")
+		}
+		account.Credentials = mergeOpenAISiwcConfiguration(latest.Credentials, account.Credentials)
+		account.Schedulable = latest.Schedulable
+	}
 	if len(loginGuard) > 0 {
 		current, err := client.Account.Query().Where(dbaccount.IDEQ(account.ID)).ForUpdate().Only(ctx)
 		if err != nil {
@@ -908,6 +936,14 @@ func lockAndMergeAccountProbeExtra(
 		}
 	}
 	extra = preserveIntelligenceCooldownExtra(currentExtra, extra)
+	// SIWC discovery owns these fields. Preserve the latest locked row even
+	// when a configuration form was loaded before a concurrent catalog refresh.
+	for _, key := range []string{service.OpenAISiwcModelCatalogExtraKey, service.OpenAISiwcModelCatalogRevisionExtraKey} {
+		delete(extra, key)
+		if value, ok := currentExtra[key]; ok {
+			extra[key] = value
+		}
+	}
 	for _, key := range []string{
 		service.UpstreamBillingProbeEnabledExtraKey,
 		service.UpstreamBillingRateSyncEnabledExtraKey,
@@ -1266,6 +1302,9 @@ func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, cre
 			client = tx.Client()
 		}
 	}
+	if err := lockOpenAIRegistrationForAccounts(ctx, client, []int64{id}, credentials); err != nil {
+		return err
+	}
 	result, err := client.ExecContext(ctx, `
 		UPDATE accounts
 		SET
@@ -1346,6 +1385,7 @@ func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, cre
 			END,
 			updated_at = NOW()
 		WHERE id = $2 AND deleted_at IS NULL
+			AND (platform <> 'openai' OR `+openAISiwcFlowSQL+` OR CASE
 				WHEN NULLIF(btrim(credentials ->> 'authorized_email'), '') IS NOT NULL
 				THEN lower(btrim(credentials ->> 'authorized_email')) = lower(btrim(COALESCE(
 					NULLIF(btrim($1::jsonb ->> 'authorized_email'), ''),
@@ -1593,7 +1633,7 @@ func (r *accountRepository) ListOpsAccountsForStats(ctx context.Context, platfor
 		return []service.Account{}, nil
 	}
 
-	q := r.client.Account.Query()
+	q := r.client.Account.Query().Where(formalAccountPredicate())
 	if platformFilter = strings.TrimSpace(platformFilter); platformFilter != "" {
 		q = q.Where(dbaccount.PlatformEQ(platformFilter))
 	}
@@ -1728,7 +1768,7 @@ func (r *accountRepository) ListByGroup(ctx context.Context, groupID int64) ([]s
 
 func (r *accountRepository) ListActive(ctx context.Context) ([]service.Account, error) {
 	accounts, err := r.client.Account.Query().
-		Where(dbaccount.StatusEQ(service.StatusActive)).
+		Where(dbaccount.StatusEQ(service.StatusActive), formalAccountPredicate()).
 		Order(dbent.Asc(dbaccount.FieldPriority)).
 		All(ctx)
 	if err != nil {
@@ -1875,6 +1915,7 @@ func (r *accountRepository) ListOAuthRefreshCandidatePage(ctx context.Context, o
 func (r *accountRepository) ListByPlatform(ctx context.Context, platform string) ([]service.Account, error) {
 	accounts, err := r.client.Account.Query().
 		Where(
+			formalAccountPredicate(),
 			dbaccount.PlatformEQ(platform),
 			dbaccount.StatusEQ(service.StatusActive),
 		).
@@ -2118,6 +2159,34 @@ func (r *accountRepository) UpdateOpenAIOAuthCredentialsIfUnchanged(
 	expectedProxyID *int64,
 	credentials map[string]any,
 ) (bool, error) {
+	expectedFlow, flowErr := service.NormalizeOpenAIOAuthFlow(stringValueForSIWC(expectedCredentials["oauth_flow"]))
+	if flowErr != nil {
+		return false, flowErr
+	}
+	newFlow, flowErr := service.NormalizeOpenAIOAuthFlow(stringValueForSIWC(credentials["oauth_flow"]))
+	if flowErr != nil {
+		return false, flowErr
+	}
+	if expectedFlow == "siwc" || newFlow == "siwc" {
+		return false, errors.New("SIWC credential changes require the controlled SIWC repository")
+	}
+	if needsOpenAIRegistrationGuard(service.PlatformOpenAI, credentials) {
+		if ctx.Value(openAIRegistrationTransactionKey{}) != true {
+			var applied bool
+			err := r.withOpenAIRegistrationTransaction(ctx, func(txCtx context.Context, scoped *accountRepository) error {
+				var err error
+				applied, err = scoped.UpdateOpenAIOAuthCredentialsIfUnchanged(txCtx, id, expectedCredentials, expectedProxyID, credentials)
+				return err
+			})
+			if err == nil && applied {
+				r.syncSchedulerAccountSnapshotDetached(ctx, id)
+			}
+			return applied, err
+		}
+		if err := lockOpenAIRegistrationWrite(ctx, r.client, id, credentials); err != nil {
+			return false, err
+		}
+	}
 	return r.updateOAuthCredentialsIfUnchanged(ctx, id, service.PlatformOpenAI, expectedCredentials, expectedProxyID, credentials)
 }
 
@@ -2398,11 +2467,10 @@ func (r *accountRepository) ClearError(ctx context.Context, id int64) error {
 	if scoped := r.accountTransactionScope(ctx); scoped != r {
 		return scoped.ClearError(ctx, id)
 	}
-	_, err := r.client.Account.Update().
-		Where(dbaccount.IDEQ(id)).
-		SetStatus(service.StatusActive).
-		SetErrorMessage("").
-		Save(ctx)
+	client := clientFromContext(ctx, r.client)
+	_, err := client.ExecContext(ctx, `UPDATE accounts SET status = $1, error_message = '',
+		schedulable = CASE WHEN platform = 'openai' AND `+openAISiwcFlowSQL+` THEN schedulable ELSE TRUE END,
+		updated_at = NOW() WHERE id = $2 AND deleted_at IS NULL`, service.StatusActive, id)
 	if err != nil {
 		return err
 	}
@@ -3361,7 +3429,11 @@ func (r *accountRepository) SetSchedulable(ctx context.Context, id int64, schedu
 		return scoped.SetSchedulable(ctx, id, schedulable)
 	}
 	_, err := r.client.Account.Update().
-		Where(dbaccount.IDEQ(id)).
+		Where(dbaccount.IDEQ(id), func(s *entsql.Selector) {
+			if schedulable {
+				s.Where(entsql.ExprP("NOT (platform = 'openai' AND " + openAISiwcFlowSQL + ")"))
+			}
+		}).
 		SetSchedulable(schedulable).
 		Save(ctx)
 	if err != nil {
@@ -3760,7 +3832,7 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 		idx++
 	}
 	if updates.Schedulable != nil {
-		setClauses = append(setClauses, "schedulable = $"+itoa(idx))
+		setClauses = append(setClauses, "schedulable = CASE WHEN platform = 'openai' AND "+openAISiwcFlowSQL+" THEN FALSE ELSE $"+itoa(idx)+" END")
 		args = append(args, *updates.Schedulable)
 		idx++
 	}
@@ -3971,6 +4043,13 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 		}
 	}
 
+	registrationClient := r.client
+	if currentTx := dbent.TxFromContext(ctx); currentTx != nil {
+		registrationClient = currentTx.Client()
+	}
+	if err := lockOpenAIRegistrationForAccounts(ctx, registrationClient, ids, updates.Credentials); err != nil {
+		return 0, err
+	}
 	result, err := exec.ExecContext(ctx, query, args...)
 	if err != nil {
 		return 0, err

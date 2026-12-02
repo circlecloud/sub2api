@@ -1310,7 +1310,13 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			continue
 		}
 		account := selection.Account
-		if previousResponseID != "" && requestPlatform == service.PlatformOpenAI && !account.IsOpenAIApiKey() {
+		if account.IsOpenAISiwc() {
+			body = restoreOpenAISiwcInput(body, siwcOriginalBody)
+			forwardBody = restoreOpenAISiwcInput(forwardBody, siwcOriginalBody)
+			bodyRef = service.NewRequestBodyRef(body)
+			parsedReq.ReplaceBody(body)
+		}
+		if previousResponseID != "" && requestPlatform == service.PlatformOpenAI && !account.IsOpenAIApiKey() && !account.IsOpenAISiwc() {
 			// The public Responses HTTP API supports previous_response_id on API-key
 			// accounts. OAuth/SetupToken upstreams do not, so keep searching instead
 			// of silently deleting continuation state from a mixed account pool.
@@ -2287,6 +2293,9 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 			h.anthropicStreamingAwareError(c, cls.Status, cls.ErrType, cls.Message, streamStarted)
 			return
 		}
+		if !admitOpenAISiwcCandidate(c, selection, service.OpenAISiwcMessagesRequest, body, failedAccountIDs) {
+			continue
+		}
 		account := selection.Account
 		if rejectSelectedAccountIfModerated(c, account.ID, selectionReleaseFunc(selection), h.anthropicSecurityAuditError) {
 			return
@@ -2714,6 +2723,13 @@ func (h *OpenAIGatewayHandler) anthropicStreamingAwareError(c *gin.Context, stat
 
 // handleAnthropicFailoverExhausted maps upstream failover errors to Anthropic format.
 func (h *OpenAIGatewayHandler) handleAnthropicFailoverExhausted(c *gin.Context, failoverErr *service.UpstreamFailoverError, streamStarted bool) {
+	if handleOpenAISiwcFailoverExhausted(c, failoverErr, true) {
+		return
+	}
+	if billingGroupValidationFailure(c) != nil {
+		h.handleAnthropicMultiGroupRouteUnavailable(c, streamStarted)
+		return
+	}
 	if failoverErr != nil {
 		applyRateLimitRetryAfter(c, failoverErr, h.cfg)
 		copyFailoverRequestIDs(c, failoverErr.ResponseHeaders)
@@ -5932,6 +5948,9 @@ accountSelectionLoop:
 			return
 		}
 
+		if !admitOpenAISiwcCandidate(c, selection, service.OpenAISiwcWebSocketRequest, firstMessage, failedAccountIDs) {
+			continue
+		}
 		account := selection.Account
 		accountMaxConcurrency := account.Concurrency
 		if selection.WaitPlan != nil && selection.WaitPlan.MaxConcurrency > 0 {
@@ -6086,7 +6105,11 @@ accountSelectionLoop:
 			}
 		}
 
-		token, _, err := h.gatewayService.GetRequestCredential(ctx, c, account)
+		token := ""
+		err = nil
+		if !account.IsOpenAISiwc() {
+			token, _, err = h.gatewayService.GetRequestCredential(ctx, c, account)
+		}
 		if err != nil {
 			resolvePendingBeforeUpstreamAttempt(err)
 			reqLog.Warn("openai.websocket_get_access_token_failed", zap.Int64("account_id", account.ID), zap.Error(err))
@@ -6161,7 +6184,32 @@ accountSelectionLoop:
 			MaxReasoningEffortOverLimit: maxReasoningEffortOverLimit,
 			ReasoningEffortMappings:     reasoningEffortMappings,
 			TurnStarted:                 recordTurnStart,
-			BeforeRequest: func(turn int, payload []byte, originalModel string) error {
+			SIWCAccountSnapshot: func(latest *service.Account) {
+				turnWaitPlan.MaxConcurrency = latest.Concurrency
+				turnWaitPlan.MaxWaiting = service.CalculateMaxWait(latest.Concurrency)
+			},
+			BeforeRequest: func(turn int, payload []byte, originalModel string) (hookErr error) {
+				defer func() {
+					if hookErr != nil {
+						wsPreUpstreamFailure.Store(true)
+					}
+				}()
+				if account.IsOpenAISiwc() {
+					latestKey, admissionErr := revalidateOpenAISiwcWSKey(ctx, generationKeyLookup, apiKey)
+					if admissionErr != nil {
+						return admissionErr
+					}
+					wsQuotaBalanceMu.Lock()
+					apiKey = latestKey
+					wsQuotaBalanceMu.Unlock()
+					c.Set(string(middleware2.ContextKeyAPIKey), latestKey)
+					if len(latestKey.IPWhitelist) > 0 || len(latestKey.IPBlacklist) > 0 {
+						securityIP := ip.GetSecurityClientIP(c, h.cfg != nil && h.cfg.TrustForwardedIPForAPIKeyACL())
+						if allowed, _ := ip.CheckIPRestrictionWithCompiledRules(securityIP, latestKey.CompiledIPWhitelist, latestKey.CompiledIPBlacklist); !allowed {
+							return &service.OpenAISiwcProtocolError{StatusCode: http.StatusForbidden, Type: "authentication_error", Code: "access_denied", Message: "API key IP access denied"}
+						}
+					}
+				}
 				c.Set(securityAuditWSTurnContextKey, turn)
 				if turn > 1 {
 					wsPreUpstreamFailure.Store(false)
@@ -6190,6 +6238,9 @@ accountSelectionLoop:
 					return service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, fmt.Sprintf("Model %q is not available for this API key", blocked), nil)
 				}
 				if turn == 1 {
+					if account.IsOpenAISiwc() {
+						return h.billingCacheService.CheckBillingEligibility(ctx, apiKey.User, apiKey, apiKey.Group, subscription, service.QuotaPlatform(ctx, apiKey))
+					}
 					return nil
 				}
 				if !gjson.ValidBytes(payload) {
@@ -6279,7 +6330,7 @@ accountSelectionLoop:
 				if previous := turnChannelMapping.Load(); previous != nil && previous.turn < turn {
 					mappedModelUnchanged = strings.TrimSpace(previous.mapping.MappedModel) == strings.TrimSpace(mapping.MappedModel)
 				}
-				if turn > 1 && !mappedModelUnchanged && !account.IsModelSupported(model) && !account.IsModelSupported(mapping.MappedModel) {
+				if turn > 1 && !account.IsOpenAISiwc() && !mappedModelUnchanged && !account.IsModelSupported(model) && !account.IsModelSupported(mapping.MappedModel) {
 					return "", newOpenAIWSUnsupportedModelSwitchError(mapping.MappedModel)
 				}
 				turnChannelMapping.Store(&openAIWSTurnChannelMappingSnapshot{turn: turn, mapping: mapping})
@@ -6370,7 +6421,10 @@ accountSelectionLoop:
 				cyberBlockPendingAfterFailover = nextCyberPending
 				siwcBillableFailure := account.IsOpenAISiwc() && result != nil && result.BillableFailure
 				if turnErr != nil {
-					if result == nil || result.ImageCount <= 0 {
+					if result == nil || result.ImageCount <= 0 && !siwcBillableFailure {
+						if account.IsOpenAISiwc() && service.OpenAISiwcWSAccountFailure(c) {
+							h.gatewayService.ReportOpenAIAccountScheduleResult(account, turnUpstreamModel, false, nil, turnErr)
+						}
 						return
 					}
 					// cyber 命中时该 turn 的用量已由 recordCyberPolicyIfMarked(forwardErrored=true)
@@ -6378,11 +6432,13 @@ accountSelectionLoop:
 					if cyberBlocked {
 						return
 					}
-					reqLog.Warn("openai.websocket_partial_error_with_image_result",
-						zap.Int64("account_id", account.ID),
-						zap.Int("image_count", result.ImageCount),
-						zap.Error(turnErr),
-					)
+					if result.ImageCount > 0 {
+						reqLog.Warn("openai.websocket_partial_error_with_image_result",
+							zap.Int64("account_id", account.ID),
+							zap.Int("image_count", result.ImageCount),
+							zap.Error(turnErr),
+						)
+					}
 				}
 				if result == nil {
 					return
@@ -7146,6 +7202,9 @@ func shouldEmitOpenAIResponsesFailoverAsSSE(streamStarted, reqStream bool, failo
 }
 
 func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverErr *service.UpstreamFailoverError, streamStarted bool) {
+	if handleOpenAISiwcFailoverExhausted(c, failoverErr, false) {
+		return
+	}
 	if billingGroupValidationFailure(c) != nil {
 		h.handleOpenAIMultiGroupRouteUnavailable(c, streamStarted)
 		return
@@ -7598,7 +7657,7 @@ func openAIForwardErrorAlreadyCommunicated(c *gin.Context, writerSizeBeforeForwa
 }
 
 func openAIForwardMayFailover(c *gin.Context, writerSizeBeforeForward int, failoverErr *service.UpstreamFailoverError) bool {
-	if c == nil || c.Writer == nil {
+	if c == nil || c.Writer == nil || !openAISiwcFailureMayRetry(c, failoverErr) {
 		return false
 	}
 	if service.OpenAICompactKeepaliveAdjustedWrittenSize(c) == writerSizeBeforeForward {

@@ -124,6 +124,17 @@ describe('useAccountBulkOperations shadow creation', () => {
     getByIdMock.mockReset()
   })
 
+  it.each(['spark', 'excel'] as const)('keeps the SIWC flow marker in selection snapshots and skips %s shadows', async kind => {
+    const harness = mountHarness([makeAccount({ type: 'oauth', parent_account_id: null, credentials: { oauth_flow: 'siwc' } })])
+    expect(harness.bulk.openShadowCreationSelected(kind)).toBe(true)
+    await harness.bulk.confirmShadowCreation()
+    expect(adminAPI.accounts.createSparkShadow).not.toHaveBeenCalled()
+    expect(adminAPI.accounts.createExcelShadow).not.toHaveBeenCalled()
+    expect(getByIdMock).not.toHaveBeenCalled()
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({ total: 1, success: 0, skipped: 1, failed: 0 })
+    harness.wrapper.unmount()
+  })
+
   it.each(['spark', 'excel'] as const)('checks mixed eligibility without a Pro restriction: %s', async kind => {
     const accounts = [
       makeAccount({ id: 1, type: 'oauth', parent_account_id: null, credentials: { plan_type: 'free' } }),
@@ -1877,6 +1888,43 @@ describe('useAccountBulkOperations bulk reauth', () => {
     apiPostMock.mockReset()
     showErrorMock.mockReset()
     runOpenAILoginFlowStreamMock.mockResolvedValue({ account: makeAccount({ id: 1, name: 'Updated' }) })
+  })
+
+  it.each(['authorized', 'scope_insufficient'])('binds SIWC batch reauthorization to its account and reports %s accurately', async status => {
+    const account = makeAccount({ type: 'oauth', credentials: { oauth_flow: 'siwc', email: 'login@example.com', client_id: 'own-registration' } })
+    const result = { ...account, credentials: { ...account.credentials, siwc_authorization_status: status }, openai_siwc_eligibility: { version: 1, eligible: status === 'authorized' } }
+    runOpenAILoginFlowStreamMock.mockResolvedValue({ account: result })
+    const harness = mountHarness([account])
+    harness.bulk.openBulkReauthSelected()
+    expect(harness.bulk.confirmBulkReauthOptions({ mailProviderId: 7, oauthProxyId: 9, concurrency: 1 })).toBe(true)
+    await flushPromises()
+    expect(runOpenAILoginFlowStreamMock.mock.calls[0][0]).toMatchObject({ path: '/admin/openai/login/accounts/1/reauthorize-oauth/stream', payload: { oauth_flow: 'siwc', account_id: 1, email: 'login@example.com' } })
+    expect(runOpenAILoginFlowStreamMock.mock.calls[0][0].payload).not.toHaveProperty('oauth_proxy_id')
+    expect(runOpenAILoginFlowStreamMock.mock.calls[0][0].payload).not.toHaveProperty('client_id')
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({ success: status === 'authorized' ? 1 : 0, failed: status === 'authorized' ? 0 : 1 })
+    expect(harness.updated).toContainEqual(result)
+    harness.wrapper.unmount()
+  })
+
+  it.each([
+    [undefined, 'unavailable'],
+    [{ version: 2, eligible: true }, 'unavailable'],
+    [{ version: 1, eligible: false, reason: 'OPENAI_SIWC_SCOPE_INSUFFICIENT' }, 'scopeInsufficient'],
+    [{ version: 1, eligible: false, reason: 'OPENAI_SIWC_REGISTRATION_INVALID' }, 'registrationInvalid'],
+    [{ version: 1, eligible: false, reason: 'OPENAI_SIWC_IDENTITY_UNVERIFIED' }, 'identityUnverified']
+  ] as const)('preserves the SIWC result but reports failed batch reauthorization for eligibility %j', async (eligibility, reason) => {
+    const account = makeAccount({ type: 'oauth', credentials: { oauth_flow: 'siwc', email: 'login@example.com', client_id: 'own-registration' } })
+    const result = { ...account, credentials: { ...account.credentials, siwc_authorization_status: 'authorized' }, openai_siwc_eligibility: eligibility }
+    runOpenAILoginFlowStreamMock.mockResolvedValue({ account: result })
+    const harness = mountHarness([account])
+    harness.bulk.openBulkReauthSelected()
+    expect(harness.bulk.confirmBulkReauthOptions({ mailProviderId: 7, concurrency: 1 })).toBe(true)
+    await flushPromises()
+    expect(harness.bulk.progressItems.value[0]).toMatchObject({ success: 0, failed: 1 })
+    expect(harness.updated).toContainEqual(result)
+    const expectedReason = reason === 'scopeInsufficient' ? 'admin.accounts.siwc.scopeInsufficient' : `admin.accounts.siwc.eligibility.${reason}`
+    expect(harness.bulk.progressItems.value[0].logs.some(log => log.message.includes(expectedReason))).toBe(true)
+    harness.wrapper.unmount()
   })
 
   it('deduplicates parent credentials while retaining a selected shadow ID and row identity', async () => {

@@ -123,6 +123,12 @@ type OpenAILoginToOAuthAuthorizeInput struct {
 	ManualOTPProvider OpenAIEmailOTPManualProvider
 }
 
+type OpenAILoginToOAuthAuthorizeResult struct {
+	Code               string
+	State              string
+	RedirectURL        string
+	CandidateClientIDs []string
+}
 
 type OpenAILoginToOAuthClient interface {
 	AuthorizeOAuthFromLoginSession(ctx context.Context, input OpenAILoginToOAuthAuthorizeInput) (*OpenAILoginToOAuthAuthorizeResult, error)

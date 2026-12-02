@@ -179,7 +179,7 @@ func (s *OpenAIGatewayService) BuildGroupConfiguredCodexModelsManifest(
 		return nil, false, fmt.Errorf("load group configured Codex models: %w", err)
 	}
 	configuredModels := openAIConfiguredCodexModelIDsForGroup(visible, group)
-	if len(configuredModels) == 0 {
+	if len(configuredModels) == 0 && !onlySIWCDiscoveryAccounts(visible) {
 		return nil, false, nil
 	}
 
@@ -203,6 +203,10 @@ func (s *OpenAIGatewayService) BuildGroupConfiguredCodexModelsManifest(
 	)
 	if err != nil {
 		return nil, false, fmt.Errorf("build group configured Codex models: %w", err)
+	}
+	body, _, err = s.mergeSIWCClientDiscovery(ctx, body, visible, group)
+	if err != nil {
+		return nil, false, err
 	}
 	manifest := &OpenAIModelsResponse{
 		Body: body,
@@ -262,7 +266,12 @@ func (s *OpenAIGatewayService) MergeGroupConfiguredCodexModels(
 		return fmt.Errorf("filter retired Codex models: %w", err)
 	}
 	body = filtered
-	if changed || retired {
+	var siwcChanged bool
+	body, siwcChanged, err = s.mergeSIWCClientDiscovery(ctx, body, visible, group)
+	if err != nil {
+		return err
+	}
+	if changed || retired || siwcChanged {
 		manifest.Body = body
 		manifest.ETag = codexModelsManifestBodyETag(body)
 	}
@@ -319,7 +328,7 @@ func openAIConfiguredCodexModelIDs(accounts []Account) []string {
 	models := make([]string, 0)
 	for i := range accounts {
 		account := &accounts[i]
-		if account.Platform != PlatformOpenAI {
+		if account.Platform != PlatformOpenAI || account.IsOpenAISiwc() {
 			continue
 		}
 		for modelID := range account.GetModelMapping() {
@@ -355,7 +364,7 @@ func openAIConfiguredCodexModelIDsForGroup(accounts []Account, group *Group) []s
 		}
 		for i := range accounts {
 			account := &accounts[i]
-			if account.Platform != PlatformOpenAI {
+			if account.Platform != PlatformOpenAI || account.IsOpenAISiwc() {
 				continue
 			}
 			mappedModel, matched := account.ResolveMappedModel(selectedModel)
@@ -1861,6 +1870,9 @@ func (s *OpenAIGatewayService) FetchCodexModelsManifest(ctx context.Context, acc
 	credAccount, err := resolveCredentialAccount(ctx, s.accountRepo, account)
 	if err != nil {
 		return nil, infraerrors.Newf(http.StatusInternalServerError, "OPENAI_CODEX_MODELS_CREDENTIALS_FAILED", "resolve credential account: %v", err)
+	}
+	if credAccount.IsOpenAISiwc() {
+		return nil, ErrOpenAISiwcInferenceUnavailable
 	}
 
 	clientVersion = strings.TrimSpace(clientVersion)

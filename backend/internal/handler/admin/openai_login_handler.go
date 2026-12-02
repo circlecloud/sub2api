@@ -85,6 +85,7 @@ func (h *OpenAILoginHandler) CreateOAuth(c *gin.Context) {
 		response.BadRequest(c, "Invalid request: "+err.Error())
 		return
 	}
+	req.AdminID = openAILoginAdminID(c)
 	account, err := h.openAILoginToOAuthService.CreateOAuthFromEmailOTP(openAILoginRequestContext(c), req)
 	if err != nil {
 		response.ErrorFrom(c, err)
@@ -99,6 +100,7 @@ func (h *OpenAILoginHandler) CreateOAuthStream(c *gin.Context) {
 		writeOpenAILoginStreamError(c, infraerrors.New(http.StatusBadRequest, "INVALID_REQUEST", "Invalid request: "+err.Error()))
 		return
 	}
+	req.AdminID = openAILoginAdminID(c)
 	h.streamOpenAILogin(c, func(ctx context.Context) (*service.Account, error) {
 		return h.openAILoginToOAuthService.CreateOAuthFromEmailOTP(ctx, req)
 	})
@@ -154,6 +156,7 @@ func (h *OpenAILoginHandler) ReauthorizeOAuth(c *gin.Context) {
 		return
 	}
 	req.AccountID = accountID
+	req.AdminID = openAILoginAdminID(c)
 	account, err := h.openAILoginToOAuthService.ReauthorizeOAuthFromEmailOTP(openAILoginRequestContext(c), req)
 	if err != nil {
 		response.ErrorFrom(c, err)
@@ -174,6 +177,7 @@ func (h *OpenAILoginHandler) ReauthorizeOAuthStream(c *gin.Context) {
 		return
 	}
 	req.AccountID = accountID
+	req.AdminID = openAILoginAdminID(c)
 	h.streamOpenAILogin(c, func(ctx context.Context) (*service.Account, error) {
 		return h.openAILoginToOAuthService.ReauthorizeOAuthFromEmailOTP(ctx, req)
 	})
@@ -421,6 +425,11 @@ func flushOpenAILoginStream(w gin.ResponseWriter) error {
 
 // SubmitOTP submits a manually-entered OTP code for a login session.
 // POST /api/v1/admin/openai/login/sessions/:id/submit-otp
+func openAILoginAdminID(c *gin.Context) int64 {
+	subject, _ := middleware.GetAuthSubjectFromContext(c)
+	return subject.UserID
+}
+
 func openAILoginRequestContext(c *gin.Context) context.Context {
 	subject, _ := middleware.GetAuthSubjectFromContext(c)
 	return service.WithOpenAILoginOwner(c.Request.Context(), subject.UserID)

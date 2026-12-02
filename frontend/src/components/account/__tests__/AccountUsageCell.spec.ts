@@ -219,6 +219,31 @@ function createDeferred<T>() {
 }
 
 describe('AccountUsageCell', () => {
+  it('shows SIWC local requests, tokens, and costs alongside official Usage', async () => {
+    getStats.mockResolvedValue({ start_date: '2026-11-18', end_date: '2026-11-28', history: [] })
+    const requestBatchedUsage = vi.fn()
+    const wrapper = mount(AccountUsageCell, {
+      props: { account: makeAccount({ platform: 'openai', type: 'oauth', credentials: { oauth_flow: 'siwc', siwc_authorization_status: 'authorized' } }), requestBatchedUsage, todayStats: { requests: 12, tokens: 456, cost: 1.23, user_cost: 2.34 } },
+      global: { stubs: { Icon: true } }
+    })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="siwc-local-usage"]').text()).toContain('admin.accounts.siwc.localUsage')
+    expect(wrapper.text()).toContain('12 req')
+    expect(wrapper.text()).toContain('456')
+    expect(wrapper.text()).toContain('A $1.23')
+    expect(wrapper.text()).toContain('U $2.34')
+    expect(wrapper.get('a').attributes()).toMatchObject({ href: 'https://chatgpt.com/settings/usage', target: '_blank', rel: 'noopener noreferrer' })
+    await wrapper.get('[data-testid="apikey-today-usage"]').trigger('click')
+    await flushPromises()
+    expect(getStats).toHaveBeenCalledWith(1, 11)
+    await wrapper.setProps({ manualRefreshToken: 1 })
+    await flushPromises()
+    expect(getUsage).not.toHaveBeenCalled()
+    expect(refreshOpenAIQuota).not.toHaveBeenCalled()
+    expect(requestBatchedUsage).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   let cacheClock = Date.now()
   let nowSpy: ReturnType<typeof vi.spyOn>
 

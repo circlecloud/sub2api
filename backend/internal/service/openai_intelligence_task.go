@@ -917,3 +917,57 @@ func (s *OpenAIIntelligenceService) intelligenceExecutionGuard(ctx context.Conte
 	return nil
 }
 
+func (s *OpenAIIntelligenceService) executeIntelligence(ctx context.Context, target IntelligenceAccountTarget, previous *IntelligenceModel, emit IntelligenceEventSink) (IntelligenceResult, bool, string) {
+	var admissionErr error
+	if target.Account != nil && target.Account.IsOpenAISiwc() {
+		admissionErr = s.intelligenceExecutionGuard(ctx, target)
+		if admissionErr == nil {
+			proxyCtx, release, err := beginSIWCProxyRequest(ctx, s.tests.proxyResolver, nil, target.Account)
+			if err != nil {
+				return intelligenceRejectedResult(target.Target.Engine, target.Rule.Model, "proxy_unavailable"), false, "proxy_unavailable"
+			}
+			defer release()
+			ctx = proxyCtx
+			prepared, err := s.prepareSIWCIntelligenceTarget(ctx, target)
+			if err != nil {
+				reason := intelligenceErrorReason(err)
+				return intelligenceRejectedResult(target.Target.Engine, target.Rule.Model, reason), false, reason
+			}
+			target = prepared
+			if task, _ := ctx.Value(intelligenceTaskKey{}).(*intelligenceTask); task != nil {
+				// Observation publishes the same identity used by the guard and save.
+				task.publishMu.Lock()
+				task.setTarget(target)
+				task.publishMu.Unlock()
+			}
+		}
+	}
+	if target.request != nil {
+		ctx = context.WithValue(ctx, intelligenceRequestSnapshotKey{}, target.request)
+	}
+	detector := intelligenceDetector(target.Target.Engine)
+	if detector == nil {
+		return IntelligenceResult{}, false, "unknown_engine"
+	}
+	started, roundID := time.Now(), uuid.NewString()
+	round := detector.NewRound(target, started, roundID)
+	var result IntelligenceResult
+	if admissionErr != nil {
+		// Preflight health failures use the original failed-round lifecycle,
+		// including cancellation, owner/lease checks and zero-sample 429 discard.
+		result = round.Finish(intelligenceErrorReason(admissionErr), intelligenceRoundStats{RoundID: roundID, CheckedAt: time.Now().UTC()})
+	} else {
+		result = s.tests.executeIntelligenceProbe(ctx, target.Account, target.Target.Model, target.Rule, emit, func(check context.Context) error {
+			return s.intelligenceExecutionGuard(check, target)
+		}, intelligenceSampleBudget{initial: intelligenceSampleTimeout, extended: intelligenceSampleExtendedTimeout}, round)
+	}
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	requested := s.intelligenceTaskCancelled(saveCtx)
+	if ctx.Err() != nil && intelligenceContextReason(ctx) != "unknown" {
+		result = detector.Interrupt(result, intelligenceContextReason(ctx))
+	} else if requested {
+		result = detector.Interrupt(result, "cancelled")
+	}
+	return detector.Persist(saveCtx, s, target, previous, result)
+}

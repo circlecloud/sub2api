@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"slices"
 	"time"
@@ -61,6 +62,15 @@ func (r *settingRepository) Get(ctx context.Context, key string) (*service.Setti
 		Value:     m.Value,
 		UpdatedAt: m.UpdatedAt,
 	}, nil
+}
+
+// GetOrCreateValue initializes an installation setting without replacing an existing value.
+func (r *settingRepository) GetOrCreateValue(ctx context.Context, key, initial string) (string, error) {
+	// Ent scans RETURNING id; PostgreSQL returns no row when DO NOTHING skips an existing key.
+	if err := r.client.Setting.Create().SetKey(key).SetValue(initial).SetUpdatedAt(time.Now()).OnConflictColumns(setting.FieldKey).DoNothing().Exec(ctx); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	return r.GetValue(ctx, key)
 }
 
 func (r *settingRepository) GetValue(ctx context.Context, key string) (string, error) {

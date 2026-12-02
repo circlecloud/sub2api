@@ -347,7 +347,11 @@ func (s *AccountTestService) FetchOpenAIAccountModels(ctx context.Context, accou
 	for i := range payload.Data {
 		model := &payload.Data[i]
 		if strings.TrimSpace(model.DisplayName) == "" {
-			model.DisplayName = openaiCodexDisplayName(model.ID)
+			if account.IsOpenAISiwc() {
+				model.DisplayName = model.ID
+			} else {
+				model.DisplayName = openaiCodexDisplayName(model.ID)
+			}
 		}
 		if strings.TrimSpace(model.Type) == "" {
 			model.Type = "model"
@@ -1199,6 +1203,9 @@ func (s *AccountTestService) testBedrockAccountConnection(c *gin.Context, ctx co
 func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account *Account, modelID string, prompt string, mode string, opts ...AccountTestOptions) error {
 	options := firstAccountTestOptions(opts)
 	mode = normalizeAccountTestMode(mode)
+	if account.IsOpenAISiwc() {
+		return s.testOpenAISiwcAccountConnection(c, account, modelID, prompt, mode, options)
+	}
 	if mode == AccountTestModeCompact && (isOpenAIImageAnimatedOrVectorFormat(options.OutputFormat) || options.FrameCount != nil || options.FrameDurationMS != nil || options.SVG != nil) {
 		return s.sendErrorAndEnd(c, "GIF/SVG options require an image test using the native Images endpoint")
 	}

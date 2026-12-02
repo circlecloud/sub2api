@@ -5,8 +5,10 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -23,28 +25,42 @@ import (
 )
 
 func TestScopedAdminAccountListScopesCountAndPageInSQL(t *testing.T) {
+	const modelMapping = `"accounts"."credentials"->'model_mapping' AS model_mapping`
+	sensitiveProjection := regexp.MustCompile(`(?i)\b(credentials|extra)\b|\*`)
 	var countScope string
 	matcher := sqlmock.QueryMatcherFunc(func(expected, actual string) error {
-		if !strings.Contains(actual, `"type"`) || !strings.Contains(actual, `"account_groups"`) || !strings.Contains(actual, " OR ") {
-			return fmt.Errorf("查询缺少完整规则: %s", actual)
+		projection, clauses, ok := strings.Cut(actual, ` FROM "accounts" WHERE `)
+		if !ok {
+			return fmt.Errorf("查询缺少账号表或过滤条件: %s", actual)
 		}
-		where := actual[strings.Index(actual, " WHERE "):]
-		if i := strings.Index(where, " ORDER BY "); i >= 0 {
-			where = where[:i]
-		}
-		if i := strings.Index(where, " LIMIT "); i >= 0 {
-			where = where[:i]
+		where, _, hasOrder := strings.Cut(clauses, " ORDER BY ")
+		where, _, _ = strings.Cut(where, " LIMIT ")
+		for _, condition := range []string{
+			`"platform"`, `"type"`, `"status"`, `"name"`, `"account_groups"`, " OR ",
+			`"deleted_at" IS NULL`, `COALESCE("accounts"."credentials" ->> '_siwc_creation_draft', '') = ''`,
+		} {
+			if !strings.Contains(where, condition) {
+				return fmt.Errorf("查询缺少账号过滤条件 %s: %s", condition, actual)
+			}
 		}
 		if expected == "count" {
-			countScope = where
-		} else {
-			if where != countScope {
-				return fmt.Errorf("分页和统计范围不同")
+			if !strings.HasPrefix(projection, "SELECT COUNT(") || hasOrder || strings.Contains(clauses, " LIMIT ") || strings.Contains(clauses, " OFFSET ") {
+				return fmt.Errorf("统计查询错误: %s", actual)
 			}
-			// 允许模型映射子字段投影，禁止读取完整 credentials。
-			projected := strings.ReplaceAll(actual, `"accounts"."credentials"->'model_mapping' AS model_mapping`, "model_mapping")
-			if strings.Contains(projected, `"credentials"`) || strings.Contains(projected, `"extra"`) {
-				return fmt.Errorf("读取了敏感字段")
+			countScope = where
+			return nil
+		}
+		if where != countScope {
+			return fmt.Errorf("分页和统计范围不同: %s", actual)
+		}
+		if !strings.Contains(clauses, " LIMIT ") || !strings.Contains(clauses, " OFFSET ") {
+			return fmt.Errorf("列表未应用分页: %s", actual)
+		}
+		// WHERE 可读取 SIWC 草稿标记，列表投影只允许读取 model_mapping 子字段。
+		fields := strings.TrimPrefix(strings.TrimPrefix(projection, "SELECT "), "DISTINCT ")
+		for _, field := range strings.Split(fields, ",") {
+			if strings.TrimSpace(field) != modelMapping && sensitiveProjection.MatchString(field) {
+				return fmt.Errorf("列表投影包含敏感字段或通配符: %s", field)
 			}
 		}
 		return nil
@@ -57,8 +73,9 @@ func TestScopedAdminAccountListScopesCountAndPageInSQL(t *testing.T) {
 	client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
 	defer client.Close()
 	repo := newAccountRepositoryWithSQL(client, db, nil)
-	mock.ExpectQuery("count").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
-	mock.ExpectQuery("page").WillReturnRows(sqlmock.NewRows([]string{"id"}))
+	args := []driver.Value{service.PlatformOpenAI, service.AccountTypeOAuth, "disabled", "oauth", int64(1), "apikey", int64(2), "%scoped%"}
+	mock.ExpectQuery("count").WithArgs(args...).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
+	mock.ExpectQuery("page").WithArgs(args...).WillReturnRows(sqlmock.NewRows([]string{"id"}))
 	principal := &adminaccess.Principal{Policy: adminaccess.Policy{Rules: []adminaccess.Rule{
 		{Permissions: []string{"accounts.read"}, GroupIDs: []int64{1}, AccountTypes: []string{"oauth"}},
 		{Permissions: []string{"accounts.read"}, GroupIDs: []int64{2}, AccountTypes: []string{"apikey"}},

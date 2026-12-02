@@ -152,6 +152,14 @@ const canStart = computed(() => {
   return !!props.payload
 })
 
+// Keep only presentation metadata after the host clears the request's secrets.
+const runLoginMethod = ref(props.payload?.login_method)
+const runTotpMode = ref<'auto' | 'manual'>(props.payload?.totp_mode === 'manual' ? 'manual' : 'auto')
+watch(() => props.payload, payload => {
+  if (!payload) return
+  runLoginMethod.value = payload.login_method
+  runTotpMode.value = payload.totp_mode === 'manual' ? 'manual' : 'auto'
+})
 const titleForMode = computed(() => {
   if (runLoginMethod.value === 'password_totp') {
     if (props.mode === 'create-oauth') return t('admin.accounts.openaiLogin.passwordTotp.titleCreateOAuth')

@@ -15,7 +15,7 @@
             :loading="loading"
             :disabled="isAnyBulkOperationRunning"
             @refresh="handleManualRefresh"
-            @create="showCreate = true"
+            @create="openCreateModal"
           >
             <template #after>
               <!-- Auto Refresh Dropdown -->
@@ -355,7 +355,7 @@
             </div>
           </template>
           <template #cell-schedulable="{ row }">
-            <button @click="handleToggleSchedulable(row)" :disabled="togglingSchedulable === row.id" class="relative inline-flex h-5 w-9 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 dark:focus:ring-offset-dark-800" :class="[row.schedulable ? 'bg-primary-500 hover:bg-primary-600' : 'bg-gray-200 hover:bg-gray-300 dark:bg-dark-600 dark:hover:bg-dark-500']" :title="row.schedulable ? t('admin.accounts.schedulableEnabled') : t('admin.accounts.schedulableDisabled')">
+            <button role="switch" :aria-checked="row.schedulable" :aria-label="t('admin.accounts.columns.schedulable')" @click="handleToggleSchedulable(row)" :disabled="togglingSchedulable === row.id || (!row.schedulable && !canUseAccountInference(row))" class="relative inline-flex h-5 w-9 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 dark:focus:ring-offset-dark-800" :class="[row.schedulable ? 'bg-primary-500 hover:bg-primary-600' : 'bg-gray-200 hover:bg-gray-300 dark:bg-dark-600 dark:hover:bg-dark-500']" :title="!row.schedulable && !canUseAccountInference(row) ? t(siwcInferenceHintKey(row)) : row.schedulable ? t('admin.accounts.schedulableEnabled') : t('admin.accounts.schedulableDisabled')">
               <span class="pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out" :class="[row.schedulable ? 'translate-x-4' : 'translate-x-0']" />
             </button>
           </template>
@@ -531,7 +531,10 @@
     </TablePageLayout>
     <CreateAccountModal :show="showCreate" :proxies="proxies" :groups="groups" :bulk-operation-running="isAnyBulkOperationRunning" :siwc-copy-config="siwcCopyConfig" @close="closeCreateModal" @created="handleAccountCreated" @batch-login="handleBatchCreateLogin" />
     <EditAccountModal :show="showEdit" :account="edAcc" :proxies="proxies" :groups="groups" @close="showEdit = false" @updated="handleAccountUpdated" />
-    <ReAuthAccountModal :show="showReAuth" :account="reAuthAcc" @close="closeReAuthModal" @reauthorized="handleAccountUpdated" />
+    <AccountGroupsEditModal :show="groupEditAccount !== null" :account="groupEditAccount" @close="groupEditAccount = null" @updated="handleAccountUpdated" @groups-loaded="groups = $event" />
+    <ReAuthAccountModal :show="showReAuth" :account="reAuthAcc" :proxies="proxies" managed-s-i-w-c :siwc-login-active="siwcLogin.active" :siwc-login-running="siwcLogin.running" :siwc-login-account-id="siwcLogin.account?.id" @start-siwc-login="startSIWCLogin" @view-siwc-login="siwcLogin.visible = true" @close="closeReAuthModal" @updated="handleAccountUpdated" @reauthorized="handleAccountReauthorized" />
+    <button v-if="siwcLogin.active && !siwcLogin.visible" type="button" class="btn btn-primary fixed bottom-6 right-6 z-40" data-testid="siwc-view-progress" @click="siwcLogin.visible = true">{{ t('admin.accounts.siwc.viewProgress') }}</button>
+    <OpenAILoginFlowLogModal v-if="siwcLogin.active && siwcLogin.account" :key="siwcLogin.runKey" :run-key="siwcLogin.runKey" managed :show="siwcLogin.visible" mode="reauthorize-oauth" :payload="siwcLogin.payload" :account-id="siwcLogin.account.id" :credentials-status="siwcLogin.account.credentials_status" :validate-account="validateSIWCLoginResult" @close="closeSIWCLogin" @completed="completeSIWCLogin" @settled="settleSIWCLogin" @retry="retrySIWCLogin" />
     <AccountTestModal :show="showTest" :account="testingAcc" @close="closeTestModal" />
     <IntelligenceTip :tip="intelligenceTip" />
     <AccountIntelligenceTestModal :show="!!intelligenceAccount" :account="intelligenceAccount" :request-model="intelligenceRequestModel" :selected-round="intelligenceSelectedRound" :initial-snapshot="intelligenceInitialSnapshot" :upstream-model="intelligenceUpstreamModel" :snapshot-scope="accountSnapshotScope" @close="intelligenceAccount = null" @open-source="(request, upstream) => intelligenceAccount && openIntelligenceTest(intelligenceAccount, request, undefined, upstream)" @terminal="finishIntelligenceObservation" @terminal-pending="beginIntelligenceCompletion" @refresh="refreshIntelligenceAccount" />
@@ -692,6 +695,7 @@ import AccountBulkOperationDetailsModal from '@/components/admin/account/Account
 import AccountActionMenu from '@/components/admin/account/AccountActionMenu.vue'
 import ImportDataModal from '@/components/admin/account/ImportDataModal.vue'
 import ReAuthAccountModal from '@/components/admin/account/ReAuthAccountModal.vue'
+import OpenAILoginFlowLogModal from '@/components/admin/account/OpenAILoginFlowLogModal.vue'
 import AccountTestModal from '@/components/admin/account/AccountTestModal.vue'
 import AccountIntelligenceTestModal from '@/components/admin/account/AccountIntelligenceTestModal.vue'
 import AccountBatchTestModal from '@/components/admin/account/AccountBatchTestModal.vue'
@@ -796,6 +800,7 @@ function mergeCapacitySnapshot(accountId: number, account: AccountCapacitySnapsh
 import UpstreamBillingRateCell from '@/components/account/UpstreamBillingRateCell.vue'
 import AccountPriorityCell from '@/components/account/AccountPriorityCell.vue'
 import PlatformTypeBadge from '@/components/common/PlatformTypeBadge.vue'
+import { isOpenAISiwcAccount, siwcAuthorizationStatus, buildSIWCAccountCopy, canUseAccountInference, siwcInferenceHintKey } from '@/utils/openaiSiwc'
 import Icon from '@/components/icons/Icon.vue'
 import ErrorPassthroughRulesModal from '@/components/admin/ErrorPassthroughRulesModal.vue'
 import TLSFingerprintProfilesModal from '@/components/admin/TLSFingerprintProfilesModal.vue'
@@ -851,6 +856,19 @@ const dataTableRef = ref<InstanceType<typeof DataTable> | null>(null)
 type SelectedAccountMetadata = Pick<Account, 'id' | 'platform' | 'type'> & Partial<Pick<Account, 'name' | 'credentials' | 'extra' | 'parent_account_id' | 'upstream_protocol' | 'quota_dimension'>>
 const selectedAccountMetadata = ref(new Map<number, SelectedAccountMetadata>())
 const showCreate = ref(false)
+const siwcCopyConfig = ref<CreateAccountRequest | null>(null)
+let siwcCopyRequestVersion = 0
+const openCreateModal = () => {
+  siwcCopyRequestVersion++
+  siwcCopyConfig.value = null
+  showCreate.value = true
+}
+const closeCreateModal = () => {
+  siwcCopyRequestVersion++
+  showCreate.value = false
+  siwcCopyConfig.value = null
+}
+onUnmounted(() => { siwcCopyRequestVersion++ })
 const showEdit = ref(false)
 const showSync = ref(false)
 const showImportData = ref(false)
@@ -916,6 +934,74 @@ const excelShadowProxyPoolCount = ref(1)
 const excelShadowProxyPoolConcurrency = ref(0)
 const excelShadowSelectedProxy = computed(() => proxies.value.find(proxy => proxy.id === excelShadowProxyId.value))
 const reAuthAcc = ref<Account | null>(null)
+let siwcLoginSequence = 0
+const siwcLogin = ref({
+  active: false, visible: false, running: false, runKey: 0,
+  account: null as Account | null,
+  registration: '',
+  payload: null as Record<string, unknown> | null
+})
+function disposeSIWCLogin() {
+  siwcLogin.value = { active: false, visible: false, running: false, runKey: ++siwcLoginSequence, account: null, registration: '', payload: null }
+}
+function startSIWCLogin(request: { account: Account; payload: Record<string, unknown> }) {
+  if (siwcLogin.value.running) {
+    if (siwcLogin.value.account?.id === request.account.id) siwcLogin.value.visible = true
+    return
+  }
+  if (request.account.id !== reAuthAcc.value?.id || !isOpenAISiwcAccount(request.account) ||
+    request.payload.account_id !== request.account.id || request.payload.oauth_flow !== 'siwc') return
+  siwcLogin.value = {
+    active: true, visible: true, running: true, runKey: ++siwcLoginSequence,
+    account: request.account,
+    registration: typeof request.account.credentials?.client_id === 'string' ? request.account.credentials.client_id : '',
+    payload: request.payload
+  }
+  closeReAuthModal()
+}
+function closeSIWCLogin() {
+  if (siwcLogin.value.running) siwcLogin.value.visible = false
+  else disposeSIWCLogin()
+}
+function settleSIWCLogin(_status: string, runKey?: number) {
+  if (!siwcLogin.value.active || runKey !== siwcLogin.value.runKey) return
+  siwcLogin.value.running = false
+  siwcLogin.value.payload = null
+}
+function matchesHostedSIWCAccount(account: Account) {
+  const hosted = siwcLogin.value
+  return account.id === hosted.account?.id && isOpenAISiwcAccount(account) &&
+    isOpenAISiwcAccount(hosted.account) &&
+    (!hosted.registration || account.credentials?.client_id === hosted.registration) &&
+    (!hosted.account.credentials?.client_id || account.credentials?.client_id === hosted.account.credentials.client_id)
+}
+function validateSIWCLoginResult(account: Account): string | undefined {
+  if (!matchesHostedSIWCAccount(account)) return t('admin.accounts.oauth.authFailed')
+  if (!canUseAccountInference(account)) return t(siwcInferenceHintKey(account))
+}
+async function completeSIWCLogin(account: Account, runKey?: number) {
+  const hosted = siwcLogin.value
+  if (!hosted.active || !hosted.running || runKey !== hosted.runKey || !matchesHostedSIWCAccount(account)) return
+  await handleAccountUpdated(account)
+  if (!siwcLogin.value.active || runKey !== siwcLogin.value.runKey) return
+  if (canUseAccountInference(account)) appStore.showSuccess(t('admin.accounts.siwc.authorizationComplete'))
+}
+function retrySIWCLogin() {
+  const account = siwcLogin.value.account
+  if (!account || siwcLogin.value.running) return
+  disposeSIWCLogin()
+  void handleReAuth(account)
+}
+async function checkHostedAccountDeleted() {
+  const { account, runKey, active } = siwcLogin.value
+  if (!active || !account) return
+  try { await adminAPI.accounts.getById(account.id) }
+  catch (error) {
+    const failure = error as { status?: number; response?: { status?: number } }
+    if ((failure.status === 404 || failure.response?.status === 404) && siwcLogin.value.runKey === runKey) disposeSIWCLogin()
+  }
+}
+onUnmounted(disposeSIWCLogin)
 let reAuthFromExcel = false
 let reAuthRequestVersion = 0
 const testingAcc = ref<Account | null>(null)
@@ -1125,6 +1211,7 @@ const buildDefaultTodayStats = (): WindowStats => ({
 const getRequestErrorMessage = (error: unknown, fallback: string) => extractLocalizedApiErrorMessage(error, fallback)
 
 const accountSupportsBatchUsage = (account: Account) => {
+  if (isOpenAISiwcAccount(account)) return false
   if (account.platform === 'anthropic') {
     return account.type === 'oauth' || account.type === 'setup-token'
   }
@@ -1743,6 +1830,12 @@ const reload = async () => {
   await refreshTodayStatsBatch()
 }
 
+const handleAccountCreated = () => {
+  siwcCopyRequestVersion++
+  siwcCopyConfig.value = null
+  return handleAccountsCreated()
+}
+
 const buildUpstreamBillingRateFilters = () => {
   const rawParams = toRaw(params) as Record<string, unknown>
   const primarySort = accountSorts.value[0]
@@ -2260,6 +2353,7 @@ const shouldReplaceAutoRefreshRow = (current: Account, next: Account) => {
     current.current_rpm !== next.current_rpm ||
     current.schedulable !== next.schedulable ||
     current.status !== next.status ||
+    JSON.stringify(current.openai_siwc_eligibility) !== JSON.stringify(next.openai_siwc_eligibility) ||
     current.rate_limit_reset_at !== next.rate_limit_reset_at ||
     current.overload_until !== next.overload_until ||
     current.temp_unschedulable_until !== next.temp_unschedulable_until ||
@@ -2274,8 +2368,13 @@ const shouldReplaceAutoRefreshRow = (current: Account, next: Account) => {
 }
 
 const syncAccountRefs = (nextAccount: Account) => {
-  if (edAcc.value?.id === nextAccount.id) edAcc.value = nextAccount
-  if (reAuthAcc.value?.id === nextAccount.id) reAuthAcc.value = nextAccount
+  const mergeDetails = (current: Account) => isOpenAISiwcAccount(current)
+    ? { ...current, ...nextAccount, openai_siwc_eligibility: nextAccount.openai_siwc_eligibility, credentials: { ...current.credentials, ...nextAccount.credentials }, extra: { ...current.extra, ...nextAccount.extra } }
+    : nextAccount
+  if (intelligenceAccount.value?.id === nextAccount.id) intelligenceAccount.value = nextAccount
+  if (edAcc.value?.id === nextAccount.id) edAcc.value = mergeDetails(edAcc.value)
+  if (reAuthAcc.value?.id === nextAccount.id) reAuthAcc.value = mergeDetails(reAuthAcc.value)
+  if (siwcLogin.value.account?.id === nextAccount.id) siwcLogin.value.account = mergeDetails(siwcLogin.value.account)
   if (tempUnschedAcc.value?.id === nextAccount.id) tempUnschedAcc.value = nextAccount
   if (deletingAcc.value?.id === nextAccount.id) deletingAcc.value = nextAccount
   if (menu.show && menu.acc?.id === nextAccount.id) menu.acc = nextAccount
@@ -2599,6 +2698,7 @@ function accountHomepageUrl(row: Account): string {
 type OpenAICompactBadgeState = 'supported' | 'unsupported' | 'unknown'
 
 function getOpenAICompactState(row: any): OpenAICompactBadgeState | null {
+  if (isOpenAISiwcAccount(row)) return null
   if (row.platform !== 'openai' || (row.type !== 'oauth' && row.type !== 'apikey')) return null
   const extra = row.extra as Record<string, unknown> | undefined
   const mode = typeof extra?.openai_compact_mode === 'string' ? extra.openai_compact_mode : 'auto'
@@ -2832,6 +2932,9 @@ const handleBulkDelete = async () => {
   bulkDeletingAccounts.value = true
   try {
     const result = await adminAPI.accounts.batchDelete(accountIds)
+    const hostedId = siwcLogin.value.account?.id
+    if (hostedId && accountIds.includes(hostedId) && result.success > 0 &&
+      (result.failed === 0 || Array.isArray(result.failed_ids) && !result.failed_ids.includes(hostedId))) disposeSIWCLogin()
     if (result.failed > 0) {
       setSelectedIds(result.failed_ids ?? [])
       appStore.showError(t('admin.accounts.bulkActions.partialSuccess', {
@@ -3354,6 +3457,7 @@ const closeReAuthModal = () => { reAuthRequestVersion++; showReAuth.value = fals
 const handleTest = async (a: AccountListItem) => {
   const account = await loadAccountDetails(a)
   if (!account) return
+  if (!canUseAccountInference(account)) { appStore.showInfo(t(siwcInferenceHintKey(account))); return }
   testingAcc.value = account
   showTest.value = true
 }
@@ -3363,15 +3467,22 @@ const handleViewStats = async (a: AccountListItem) => {
   statsAcc.value = account
   showStats.value = true
 }
+let scheduleModelsGeneration = 0
 const handleSchedule = async (a: Account) => {
+  if (!canUseAccountInference(a)) { appStore.showInfo(t(siwcInferenceHintKey(a))); return }
+  const generation = ++scheduleModelsGeneration
+  const current = () => generation === scheduleModelsGeneration && showSchedulePanel.value && scheduleAcc.value?.id === a.id
   scheduleAcc.value = a
   scheduleModelOptions.value = []
   showSchedulePanel.value = true
   try {
     const models = await adminAPI.accounts.getAvailableModels(a.id)
+    if (!current()) return
     scheduleModelOptions.value = models.map((m: ClaudeModel) => ({ value: m.id, label: m.display_name || m.id }))
-  } catch {
+  } catch (error) {
+    if (!current()) return
     scheduleModelOptions.value = []
+    appStore.showError(getRequestErrorMessage(error, t('admin.accounts.syncUpstreamModelsFailed')))
   }
 }
 const closeSchedulePanel = () => { scheduleModelsGeneration++; showSchedulePanel.value = false; scheduleAcc.value = null; scheduleModelOptions.value = [] }
@@ -3413,17 +3524,39 @@ const handleReAuth = async (a: Account) => {
 const duplicatingAccountIDs = new Set<number>()
 const handleDuplicateAccount = async (a: Account) => {
   if (duplicatingAccountIDs.has(a.id)) return
+  const version = ++siwcCopyRequestVersion
+  const isSIWC = isOpenAISiwcAccount(a)
   duplicatingAccountIDs.add(a.id)
   try {
+    if (isSIWC) {
+      const source = await adminAPI.accounts.getById(a.id)
+      if (version !== siwcCopyRequestVersion) return
+      if (source?.id !== a.id || !isOpenAISiwcAccount(source)) {
+        appStore.showError(t('admin.accounts.duplicateFailed'))
+        return
+      }
+      siwcCopyConfig.value = buildSIWCAccountCopy(source, `${a.name} (${t('common.copy')})`)
+      showCreate.value = true
+      return
+    }
     const duplicate = await adminAPI.accounts.duplicate(a.id)
     appStore.showSuccess(t('admin.accounts.duplicateSuccess', { name: duplicate.name }))
     reload()
   } catch (error: any) {
+    if (isSIWC && version !== siwcCopyRequestVersion) return
     console.error('Failed to duplicate account:', error)
     appStore.showError(error?.message || t('admin.accounts.duplicateFailed'))
   } finally {
     duplicatingAccountIDs.delete(a.id)
   }
+}
+const handleSIWCRevoke = async (account: Account) => {
+  if (!isOpenAISiwcAccount(account) || !window.confirm(t('admin.accounts.siwc.revokeConfirm'))) return
+  try {
+    const updated = await adminAPI.accounts.revokeOpenAISiwcAuthorization(account.id)
+    await applyUpdatedAccountWithSortAwareness(updated)
+    appStore.showSuccess(t('admin.accounts.siwc.status.revoked'))
+  } catch (error) { appStore.showError(extractApiErrorMessage(error, t('common.error'))) }
 }
 const lastManualRefreshAt = new Map<number, number>()
 const MANUAL_REFRESH_WARN_INTERVAL_MS = 60_000
@@ -3650,9 +3783,20 @@ const confirmCreateExcelShadow = async () => {
   }
 }
 const handleDelete = (a: Account) => { deletingAcc.value = a; showDeleteDialog.value = true }
-const confirmDelete = async () => { if(!deletingAcc.value) return; try { await adminAPI.accounts.delete(deletingAcc.value.id); showDeleteDialog.value = false; deletingAcc.value = null; reload() } catch (error) { console.error('Failed to delete account:', error) } }
+const confirmDelete = async () => {
+  if (!deletingAcc.value) return
+  const accountId = deletingAcc.value.id
+  try {
+    await adminAPI.accounts.delete(accountId)
+    if (siwcLogin.value.account?.id === accountId) disposeSIWCLogin()
+    showDeleteDialog.value = false
+    deletingAcc.value = null
+    void reload()
+  } catch (error) { console.error('Failed to delete account:', error) }
+}
 const handleToggleSchedulable = async (a: Account) => {
   const nextSchedulable = !a.schedulable
+  if (nextSchedulable && !canUseAccountInference(a)) { appStore.showInfo(t(siwcInferenceHintKey(a))); return }
   togglingSchedulable.value = a.id
   try {
     const updated = await adminAPI.accounts.setSchedulable(a.id, nextSchedulable)
@@ -3660,7 +3804,7 @@ const handleToggleSchedulable = async (a: Account) => {
     enterAutoRefreshSilentWindow()
   } catch (error) {
     console.error('Failed to toggle schedulable:', error)
-    appStore.showError(t('admin.accounts.failedToToggleSchedulable'))
+    appStore.showError(getRequestErrorMessage(error, t('admin.accounts.failedToToggleSchedulable')))
   } finally {
     togglingSchedulable.value = null
   }
