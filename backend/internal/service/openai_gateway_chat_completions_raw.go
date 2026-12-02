@@ -91,6 +91,11 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithImageIntent(
 		return nil, err
 	}
 	SetOpsUpstreamModel(c, upstreamModel)
+	if !GroupAllowsImageGeneration(apiKeyGroup(getAPIKeyFromContext(c))) && isOpenAIImageGenerationModel(upstreamModel) {
+		MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalFeatureGate)
+		writeChatCompletionsError(c, http.StatusForbidden, "permission_error", ImageGenerationPermissionMessage())
+		return nil, errors.New("image generation disabled for group")
+	}
 	grokCacheIdentity := ""
 	if account.Platform == PlatformGrok {
 		// Resolve before image bridging or other body rewrites so the fallback is
@@ -102,11 +107,18 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithImageIntent(
 		writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, err
 	}
-	if openai.IsGPT6SolOrLunaModelSpelling(upstreamModel) && (len(gjson.GetBytes(body, "tools").Array()) > 0 || len(gjson.GetBytes(body, "functions").Array()) > 0) && gjson.GetBytes(body, "reasoning_effort").String() != "none" {
-		err := fmt.Errorf("%s requires Responses for tool calls with reasoning; this account only supports Chat Completions. Use reasoning_effort=none or a Responses-capable account", upstreamModel)
+	reasoningEffort := extractOpenAIReasoningEffortFromBody(body, upstreamModel, billingModel, originalModel)
+	// 国产模型默认 effort 补充：需要 mappedModel 判定，推迟到 billingModel 算出之后。
+	reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, body, billingModel)
+
+	if openai.IsGPT6SolOrLunaModelSpelling(upstreamModel) &&
+		(len(gjson.GetBytes(body, "tools").Array()) > 0 || len(gjson.GetBytes(body, "functions").Array()) > 0) &&
+		(reasoningEffort == nil || *reasoningEffort != "none") {
+		err := fmt.Errorf("model %s with reasoning tool calls requires Responses API", upstreamModel)
 		writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, err
 	}
+
 	// 3. Rewrite model in body (no protocol conversion)
 	upstreamBody := body
 	if upstreamModel != originalModel {
@@ -114,6 +126,8 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithImageIntent(
 	}
 	if normalizedBody, normalized := NormalizeGLMOpenAIReasoningEffort(upstreamBody, upstreamModel); normalized {
 		upstreamBody = normalizedBody
+		// Billing follows the GLM effort actually forwarded to the upstream.
+		reasoningEffort = extractOpenAIReasoningEffortFromBody(upstreamBody, upstreamModel, billingModel, originalModel)
 	}
 
 	// 4. Apply OpenAI fast policy on the CC body
@@ -211,11 +225,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithImageIntent(
 	if customUA == "" && account.IsGrokOAuth() {
 		customUA = defaultGrokUpstreamUserAgent()
 	}
-	// Record the final provider-normalized effort, so usage and pricing match
-	// the outbound request (for example GLM xhigh is forwarded as max).
-	reasoningEffort := extractOpenAIReasoningEffortFromBody(upstreamBody, upstreamModel, billingModel, originalModel)
-	reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, upstreamBody, upstreamModel)
-	resp, err := s.sendCCUpstreamRequest(ctx, c, account, targetURL, upstreamBody, clientStream, token, customUA, grokCacheIdentity)
+	resp, firstByteTracker, err := s.sendCCUpstreamRequest(ctx, c, account, targetURL, upstreamBody, clientStream, token, customUA, grokCacheIdentity)
 	if err != nil {
 		return nil, err
 	}
@@ -225,8 +235,9 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithImageIntent(
 	if resp.StatusCode >= 400 {
 		respBody, upstreamMsg := s.readOpenAIUpstreamError(resp)
 		if account.Platform == PlatformGrok {
+			shouldFailover := s.shouldFailoverGrokUpstreamError(resp.StatusCode, respBody)
 			kind := "http_error"
-			if s.shouldFailoverGrokUpstreamError(resp.StatusCode, respBody) {
+			if shouldFailover {
 				kind = "failover"
 			}
 			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
@@ -240,14 +251,16 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithImageIntent(
 				Kind:               kind,
 				Message:            upstreamMsg,
 			})
-			s.handleGrokAccountUpstreamError(withGrokTeamRateLimitModel(ctx, upstreamModel), account, resp.StatusCode, resp.Header, respBody)
-			if s.shouldFailoverGrokUpstreamError(resp.StatusCode, respBody) {
+			if !ShouldRetryProxyPoolSwitchFailover(account, resp.StatusCode) {
+				s.handleGrokAccountUpstreamError(withGrokTeamRateLimitModel(ctx, upstreamModel), account, resp.StatusCode, resp.Header, respBody)
+			}
+			if shouldFailover {
 				retryable, retryDelay, retryDeadline, retryMax := grokSameAccountRetryMetadata(account, resp.StatusCode, respBody)
 				return nil, &UpstreamFailoverError{
 					StatusCode:               resp.StatusCode,
 					ResponseBody:             respBody,
 					ResponseHeaders:          resp.Header.Clone(),
-					RetryableOnSameAccount:   retryable,
+					RetryableOnSameAccount:   retryable && ShouldRetryFailoverOnSameAccount(account, resp.StatusCode),
 					RequestScopedTransient:   retryable && resp.StatusCode == http.StatusTooManyRequests,
 					SameAccountRetryDelay:    retryDelay,
 					SameAccountRetryDeadline: retryDeadline,
@@ -256,7 +269,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithImageIntent(
 			}
 			return s.handleChatCompletionsErrorResponse(resp, c, account, billingModel)
 		}
-		if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel); foErr != nil {
+		if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel, canonicalImageIntent...); foErr != nil {
 			return nil, foErr
 		}
 		return s.handleChatCompletionsErrorResponse(resp, c, account, billingModel)
@@ -270,13 +283,27 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithImageIntent(
 	var result *OpenAIForwardResult
 	var forwardErr error
 	if clientStream {
-		result, forwardErr = s.streamRawChatCompletions(c, resp, account, originalModel, billingModel, upstreamModel, reasoningEffort, serviceTier, startTime, len(body))
+		result, forwardErr = s.streamRawChatCompletions(
+			ctx,
+			c,
+			resp,
+			account,
+			originalModel,
+			billingModel,
+			upstreamModel,
+			reasoningEffort,
+			serviceTier,
+			startTime,
+			len(body),
+			openAIImageIntentBoundaryForAttempt(c, canonicalImageIntent...),
+		)
 	} else {
 		result, forwardErr = s.bufferRawChatCompletions(c, resp, account, originalModel, billingModel, upstreamModel, reasoningEffort, serviceTier, startTime)
 	}
 	if result != nil {
 		addOpenAIUsage(&result.Usage, bridgeUsage)
 		result.UpstreamEndpoint = grokChatRawEndpoint
+		result.FirstByteMs = firstByteTracker.Value()
 	}
 	return result, forwardErr
 }
@@ -311,6 +338,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	serviceTier *string,
 	startTime time.Time,
 	requestBodyLen int,
+	imageIntent openAIImageIntentBoundary,
 ) (*OpenAIForwardResult, error) {
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {
@@ -472,6 +500,8 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 							requestID,
 							payloadBytes,
 							message,
+							imageIntent,
+							upstreamModel,
 						)
 						// Raw Chat Completions must expose the exact upstream SSE error
 						// payload to the handler's failover/passthrough state machine.
@@ -489,6 +519,15 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 							grokErrorHandled = true
 						}
 						if account != nil && account.Platform == PlatformOpenAI && !openAI429EffectHandled {
+							openAI429EffectHandled = s.finalizeOpenAIStream429AccountEffectAfterOutput(
+								c,
+								account,
+								initialResponseHeaders,
+								payloadBytes,
+								message,
+								imageIntent,
+								upstreamModel,
+							)
 						}
 					}
 					s.recordOpenAIStreamUpstreamError(c, account, false, requestID, streamErrorKind, payloadBytes, message)

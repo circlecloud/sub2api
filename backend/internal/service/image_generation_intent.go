@@ -2,6 +2,8 @@ package service
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"strings"
 
 	"github.com/tidwall/gjson"
@@ -192,6 +194,78 @@ func explicitImageGenerationDeclarationsFromRoot(root gjson.Result) bool {
 	return imageIntent
 }
 
+// OpenAIImageGenerationToolMode classifies a text-model request's native
+// image_generation tool: absent, declared but optional, or forced by tool_choice.
+type OpenAIImageGenerationToolMode int
+
+const (
+	OpenAIImageGenerationToolNone OpenAIImageGenerationToolMode = iota
+	OpenAIImageGenerationToolOptional
+	OpenAIImageGenerationToolForced
+)
+
+type openAIImageGenerationToolModeKey struct{}
+
+// ClassifyOpenAIImageGenerationTool inspects structured tool signals only.
+// Image models are excluded: they are converted to image tasks instead.
+func ClassifyOpenAIImageGenerationTool(requestedModel string, body []byte) OpenAIImageGenerationToolMode {
+	if isOpenAIImageGenerationModel(strings.TrimSpace(requestedModel)) || len(body) == 0 || !gjson.ValidBytes(body) {
+		return OpenAIImageGenerationToolNone
+	}
+	if isOpenAIImageGenerationModel(strings.TrimSpace(gjson.GetBytes(body, "model").String())) {
+		return OpenAIImageGenerationToolNone
+	}
+	if openAIJSONToolChoiceSelectsExplicitImageGeneration(gjson.GetBytes(body, "tool_choice")) {
+		return OpenAIImageGenerationToolForced
+	}
+	if openAIJSONToolsContainNativeImageGeneration(gjson.GetBytes(body, "tools")) {
+		return OpenAIImageGenerationToolOptional
+	}
+	return OpenAIImageGenerationToolNone
+}
+
+// WithOpenAIImageGenerationToolMode records the request's tool mode for Excel
+// image admission. None explicitly clears a previous routing scope.
+func WithOpenAIImageGenerationToolMode(ctx context.Context, mode OpenAIImageGenerationToolMode) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, openAIImageGenerationToolModeKey{}, mode)
+}
+
+func openAIImageGenerationToolModeFromContext(ctx context.Context) OpenAIImageGenerationToolMode {
+	if ctx == nil {
+		return OpenAIImageGenerationToolNone
+	}
+	mode, _ := ctx.Value(openAIImageGenerationToolModeKey{}).(OpenAIImageGenerationToolMode)
+	return mode
+}
+
+// OpenAIImageGenerationToolForcedFromContext reports a text request whose
+// tool_choice requires image_generation.
+func OpenAIImageGenerationToolForcedFromContext(ctx context.Context) bool {
+	return openAIImageGenerationToolModeFromContext(ctx) == OpenAIImageGenerationToolForced
+}
+
+// stripOptionalOpenAIImageGenerationTools removes declared-but-optional native
+// image tools for upstreams that only serve text. Forced choices and image
+// models are returned unchanged. The input slice is never modified.
+func stripOptionalOpenAIImageGenerationTools(body []byte) []byte {
+	if ClassifyOpenAIImageGenerationTool("", body) != OpenAIImageGenerationToolOptional {
+		return body
+	}
+	policyBody := cloneRequestMapForImageIntent(body)
+	changed, blocked := ApplyOpenAIImageGenerationDisabledPolicy("", "", policyBody)
+	if blocked || !changed {
+		return body
+	}
+	stripped, err := marshalOpenAIUpstreamJSON(policyBody)
+	if err != nil {
+		return body
+	}
+	return stripped
+}
+
 // IsImageGenerationIntentMap is the map-backed variant used after service-side request mutation.
 func IsImageGenerationIntentMap(endpoint string, requestedModel string, reqBody map[string]any) bool {
 	if IsImageGenerationEndpoint(endpoint) {
@@ -211,6 +285,46 @@ func IsImageGenerationIntentMap(endpoint string, requestedModel string, reqBody 
 	}
 	return openAIAnyToolChoiceSelectsImageGeneration(reqBody["tool_choice"])
 }
+
+// ApplyOpenAIImageGenerationDisabledPolicy applies the disabled-group policy for OpenAI image generation.
+// It returns changed=true when the request body was softened, and blocked=true when the request must be rejected.
+func ApplyOpenAIImageGenerationDisabledPolicy(endpoint string, requestedModel string, reqBody map[string]any) (bool, bool) {
+	if IsImageGenerationEndpoint(endpoint) {
+		return false, true
+	}
+	if isOpenAIImageGenerationModel(requestedModel) {
+		return false, true
+	}
+	if reqBody == nil {
+		return false, false
+	}
+	if isOpenAIImageGenerationModel(firstNonEmptyString(reqBody["model"])) {
+		return false, true
+	}
+	if format, _ := reqBody["output_format"].(string); isOpenAIImageAnimatedOrVectorFormat(format) {
+		return false, true
+	}
+	changed := false
+	if removeOpenAIImageGenerationTools(reqBody) {
+		changed = true
+	}
+	if removeOpenAIImageGenerationToolChoice(reqBody) {
+		changed = true
+	}
+	return changed, false
+}
+
+func removeOpenAIImageGenerationTools(reqBody map[string]any) bool {
+	if reqBody == nil {
+		return false
+	}
+	changed := stripOpenAIImageGenerationToolList(reqBody, "tools")
+	if stripOpenAIImageGenerationToolsFromInput(reqBody) {
+		changed = true
+	}
+	return changed
+}
+
 
 // IsImageGenerationEndpoint identifies dedicated generated-image endpoints.
 func IsImageGenerationEndpoint(endpoint string) bool {
@@ -281,7 +395,7 @@ func isImageGenNamespaceTool(tool gjson.Result) bool {
 }
 
 // openAIJSONInputContainsImageGenTool scans Responses input items for
-// additional_tools entries that declare the image_gen namespace. This covers
+// additional_tools entries that declare an image-generation tool. This covers
 // the "Responses Lite" format where tools are embedded inside input items
 // rather than top-level tools.
 func openAIJSONInputContainsImageGenTool(input gjson.Result) bool {
@@ -358,9 +472,6 @@ func openAIJSONToolChoiceSelectsImageGeneration(choice gjson.Result) bool {
 	if tool := choice.Get("tool"); tool.IsObject() && openAIJSONToolChoiceSelectsImageGeneration(tool) {
 		return true
 	}
-	if isOpenAIImageGenerationType(openAIJSONString(choice.Get("function.name"))) {
-		return true
-	}
 	return false
 }
 
@@ -420,9 +531,6 @@ func openAIAnyToolChoiceSelectsImageGeneration(choice any) bool {
 		if tool, ok := v["tool"].(map[string]any); ok && openAIAnyToolChoiceSelectsImageGeneration(tool) {
 			return true
 		}
-		if fn, ok := v["function"].(map[string]any); ok && isOpenAIImageGenerationType(firstNonEmptyString(fn["name"])) {
-			return true
-		}
 	}
 	return false
 }
@@ -444,6 +552,23 @@ func apiKeyGroup(apiKey *APIKey) *Group {
 		return nil
 	}
 	return apiKey.Group
+}
+
+func CloneRequestMapForImageIntent(body []byte) map[string]any {
+	return cloneRequestMapForImageIntent(body)
+}
+
+func cloneRequestMapForImageIntent(body []byte) map[string]any {
+	if len(body) == 0 || !json.Valid(body) {
+		return nil
+	}
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.UseNumber()
+	var out map[string]any
+	if err := decoder.Decode(&out); err != nil {
+		return nil
+	}
+	return out
 }
 
 type OpenAIResponsesImageBillingConfig struct {

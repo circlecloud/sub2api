@@ -2021,14 +2021,8 @@
             data-testid="account-rate-multiplier"
             :disabled="upstreamBillingRateSyncEnabled"
           />
-          <p class="input-hint">
-            {{
-              t(
-                upstreamBillingRateSyncEnabled
-                  ? 'admin.accounts.upstreamBilling.syncRateManagedHint'
-                  : 'admin.accounts.billingRateMultiplierHint'
-              )
-            }}
+          <p v-if="!upstreamBillingRateSyncEnabled" class="input-hint">
+            {{ t(isShadow ? 'admin.accounts.shadowBillingRateMultiplierHint' : 'admin.accounts.billingRateMultiplierHint') }}
           </p>
         </div>
       </div>
@@ -2286,34 +2280,18 @@
         </div>
       </div>
 
-      <!-- OpenAI APIKey images: backfill b64_json from url -->
-      <div
-        v-if="account?.platform === 'openai' && account?.type === 'apikey'"
-        class="flex items-center justify-between gap-4 border-t border-gray-200 pt-4 dark:border-dark-600"
-      >
-        <div>
+      <div v-if="account.platform === 'openai' && account.type === 'apikey'" class="flex items-center justify-between gap-4 border-t border-gray-200 pt-4 dark:border-dark-600">
+        <div class="min-w-0 flex-1">
           <label class="input-label mb-0">{{ t('admin.accounts.openai.imagesUrlToB64Json') }}</label>
-          <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-            {{ t('admin.accounts.openai.imagesUrlToB64JsonDesc') }}
-          </p>
+          <p class="input-hint">{{ t('admin.accounts.openai.imagesUrlToB64JsonDesc') }}</p>
         </div>
-        <button
-          type="button"
-          data-testid="openai-images-url-to-b64-json-toggle"
-          role="switch"
+        <button type="button" role="switch" data-testid="openai-images-url-to-b64-json-toggle"
           :aria-checked="openAIImagesUrlToB64JsonEnabled"
-          @click="openAIImagesUrlToB64JsonEnabled = !openAIImagesUrlToB64JsonEnabled"
-          :class="[
-            'relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2',
-            openAIImagesUrlToB64JsonEnabled ? 'bg-primary-600' : 'bg-gray-200 dark:bg-dark-600'
-          ]"
-        >
-          <span
-            :class="[
-              'pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out',
-              openAIImagesUrlToB64JsonEnabled ? 'translate-x-5' : 'translate-x-0'
-            ]"
-          />
+          :aria-label="t('admin.accounts.openai.imagesUrlToB64Json')"
+          class="relative inline-flex h-6 w-11 shrink-0 rounded-full border-2 border-transparent transition-colors focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2"
+          :class="openAIImagesUrlToB64JsonEnabled ? 'bg-primary-600' : 'bg-gray-200 dark:bg-dark-600'"
+          @click="openAIImagesUrlToB64JsonEnabled = !openAIImagesUrlToB64JsonEnabled">
+          <span class="h-5 w-5 rounded-full bg-white shadow transition-transform" :class="openAIImagesUrlToB64JsonEnabled ? 'translate-x-5' : 'translate-x-0'" />
         </button>
       </div>
 
@@ -2638,6 +2616,19 @@
         </div>
       </div>
 
+      <!-- OpenAI OAuth Web Backend 调度开关 -->
+      <div
+        v-if="account?.platform === 'openai' && account?.type === 'oauth'"
+        class="border-t border-gray-200 pt-4 dark:border-dark-600"
+      >
+        <OpenAIImagesBackendToggle
+          v-model="openaiOAuthImagesBackendEnabled"
+          :label="t('admin.accounts.openai.imagesBackend')"
+          :description="t('admin.accounts.openai.imagesBackendDesc')"
+        />
+      </div>
+
+      <!-- OpenAI OAuth Codex 官方客户端限制开关 -->
       <div
         v-if="account?.platform === 'openai' && (account?.type === 'oauth' || account?.type === 'setup-token')"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
@@ -3492,6 +3483,7 @@ import Icon from '@/components/icons/Icon.vue'
 import ProxyAdBanner from '@/components/common/ProxyAdBanner.vue'
 import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'
 import GrokModelDiagnosticsPanel from '@/components/account/GrokModelDiagnosticsPanel.vue'
+import OpenAIImagesBackendToggle from '@/components/account/OpenAIImagesBackendToggle.vue'
 import QuotaLimitCard from '@/components/account/QuotaLimitCard.vue'
 import GrokBaseUrlPresets from '@/components/account/GrokBaseUrlPresets.vue'
 import CnBaseUrlPresets from '@/components/account/CnBaseUrlPresets.vue'
@@ -3525,6 +3517,11 @@ import {
   resolveOpenCodeAccountMode,
   isCustomGrokBaseUrl,
   isHeaderOverrideCapable,
+  defaultOpenAIEndpointCapabilities,
+  visibleOpenAIEndpointCapabilities,
+  normalizeOpenAIEndpointCapabilities,
+  resolveOpenAIEndpointCapabilities,
+  serializeOpenAIEndpointCapabilities,
   splitHeaderOverridesObject,
   validateHeaderOverrideRows,
   cnSupportsNativeResponses,
@@ -4263,7 +4260,7 @@ const openAIResponsesMode = ref<OpenAIResponsesMode>('auto')
 // Images 非流式响应缺 b64_json 时由网关下载 url 回填（仅 OpenAI API Key）。
 const openAIImagesUrlToB64JsonEnabled = ref(false)
 const openAIImageSizeTiers = ref<OpenAIImageSizeTier[]>([...OPENAI_IMAGE_SIZE_TIERS])
-const openAIEndpointCapabilities = ref<OpenAIEndpointCapability[]>(['chat_completions', 'embeddings'])
+const openAIEndpointCapabilities = ref<OpenAIEndpointCapability[]>([...defaultOpenAIEndpointCapabilities])
 const openaiOAuthResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
 const openaiAPIKeyResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
 const codexCLIOnlyEnabled = ref(false)
@@ -4272,6 +4269,7 @@ type CodexFingerprintMode = 'off' | 'device' | 'session' | 'full'
 const codexFingerprintMode = ref<CodexFingerprintMode>('off')
 type CodexImageToolMode = 'inherit' | 'enabled' | 'disabled' | 'block'
 const codexImageToolMode = ref<CodexImageToolMode>('inherit')
+const openaiOAuthImagesBackendEnabled = ref(false)
 type AnthropicAPIKeyAuthScheme = 'x_api_key' | 'authorization_bearer'
 const anthropicPassthroughEnabled = ref(false)
 const anthropicAPIKeyAuthScheme = ref<AnthropicAPIKeyAuthScheme>('x_api_key')
@@ -4425,36 +4423,36 @@ const openAITextEndpointCapabilityLabel = computed(() => {
 const openAIEndpointCapabilityOptions = computed<{ value: OpenAIEndpointCapability; label: string }[]>(() => [
   { value: 'chat_completions', label: openAITextEndpointCapabilityLabel.value },
   { value: 'embeddings', label: t('admin.accounts.openai.capabilityEmbeddings') },
+  { value: 'images_generations', label: t('admin.accounts.openai.capabilityImagesGenerations') },
+  { value: 'images_edits', label: t('admin.accounts.openai.capabilityImagesEdits') },
+  { value: 'seedream', label: t('admin.accounts.openai.capabilitySeedream') },
   { value: 'seedance', label: 'Seedance (Ark)' }
 ])
 const openAITextGenerationCapabilityEnabled = computed(() =>
   openAIEndpointCapabilities.value.includes('chat_completions')
 )
 
-const normalizeOpenAIEndpointCapabilities = (values: OpenAIEndpointCapability[]) => {
-  const allowed: OpenAIEndpointCapability[] = ['chat_completions', 'embeddings', 'seedance']
-  const selected = allowed.filter((value) => values.includes(value))
-  return selected.length > 0 ? selected : ['chat_completions', 'embeddings'] as OpenAIEndpointCapability[]
-}
+const openAIEndpointCapabilitiesEdited = ref(false)
 
-const readOpenAIEndpointCapabilities = (credentials?: Record<string, unknown>): OpenAIEndpointCapability[] => {
-  const raw = credentials?.openai_capabilities
-  if (Array.isArray(raw)) {
-    return normalizeOpenAIEndpointCapabilities(
-      raw.filter((value): value is OpenAIEndpointCapability =>
-        value === 'chat_completions' || value === 'embeddings' || value === 'seedance'
-      )
-    )
+const readOpenAIEndpointCapabilities = (credentials?: Record<string, unknown>) =>
+  normalizeOpenAIEndpointCapabilities(resolveOpenAIEndpointCapabilities(credentials?.openai_capabilities))
+
+// Preserve the stored representation until a capability is edited. Unknown
+// extension keys remain outside this form's ownership.
+const buildOpenAIEndpointCapabilities = () => {
+  const raw = props.account?.credentials?.openai_capabilities
+  if (!openAIEndpointCapabilitiesEdited.value) return raw
+  const isVisible = (key: string) => visibleOpenAIEndpointCapabilities.includes(key.trim().toLowerCase() as OpenAIEndpointCapability)
+  const selected = normalizeOpenAIEndpointCapabilities(openAIEndpointCapabilities.value)
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const result = Object.fromEntries(Object.entries(raw).filter(([key]) => !isVisible(key)))
+    for (const key of visibleOpenAIEndpointCapabilities) result[key] = selected.includes(key)
+    return result
   }
-  if (raw !== null && typeof raw === 'object') {
-    const capabilityMap = raw as Record<string, unknown>
-    return normalizeOpenAIEndpointCapabilities(
-      openAIEndpointCapabilityOptions.value
-        .map((option) => option.value)
-        .filter((value) => capabilityMap[value] === true)
-    )
-  }
-  return ['chat_completions', 'embeddings']
+  const hidden = Array.isArray(raw)
+    ? raw.filter(value => typeof value !== 'string' || !isVisible(value))
+    : []
+  return serializeOpenAIEndpointCapabilities([...selected, ...hidden])
 }
 
 const toggleOpenAIEndpointCapability = (capability: OpenAIEndpointCapability, event?: Event) => {
@@ -4464,6 +4462,7 @@ const toggleOpenAIEndpointCapability = (capability: OpenAIEndpointCapability, ev
       if (input) input.checked = true
       return
     }
+    openAIEndpointCapabilitiesEdited.value = true
     openAIEndpointCapabilities.value = openAIEndpointCapabilities.value.filter(
       (value) => value !== capability
     )
@@ -4479,12 +4478,9 @@ const toggleOpenAIEndpointCapability = (capability: OpenAIEndpointCapability, ev
 }
 
 const applyOpenAIEndpointCapabilities = (credentials: Record<string, unknown>) => {
-  const capabilities = normalizeOpenAIEndpointCapabilities(openAIEndpointCapabilities.value)
-  if (capabilities.length === 2 && !capabilities.includes('seedance')) {
-    delete credentials.openai_capabilities
-    return
+  if (openAIEndpointCapabilitiesEdited.value) {
+    credentials.openai_capabilities = buildOpenAIEndpointCapabilities()
   }
-  credentials.openai_capabilities = capabilities
 }
 const normalizeOpenAIResponsesMode = (mode: unknown): OpenAIResponsesMode => {
   if (mode === 'force_responses' || mode === 'force_chat_completions') {
@@ -4928,7 +4924,8 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   editPlanType.value = ''
   openAICompactMode.value = 'auto'
   openAIResponsesMode.value = 'auto'
-  openAIEndpointCapabilities.value = ['chat_completions', 'embeddings']
+  openAIEndpointCapabilitiesEdited.value = false
+  openAIEndpointCapabilities.value = [...defaultOpenAIEndpointCapabilities]
   openAICompactModelMappings.value = []
   openaiOAuthResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
   openaiAPIKeyResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
@@ -4936,6 +4933,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   codexCLIOnlyAppServerEnabled.value = false
   codexFingerprintMode.value = 'off'
   codexImageToolMode.value = 'inherit'
+  openaiOAuthImagesBackendEnabled.value = false
   anthropicPassthroughEnabled.value = false
   anthropicAPIKeyAuthScheme.value = 'x_api_key'
   webSearchEmulationMode.value = 'default'
@@ -4988,6 +4986,12 @@ const syncFormFromAccount = (newAccount: Account | null) => {
       codexCLIOnlyEnabled.value = extra?.codex_cli_only === true
       codexCLIOnlyAppServerEnabled.value =
         extra?.codex_cli_only_allow_app_server === true
+      // Claude Code 插件放行已迁移到全局 codex_cli_only_whitelist；账号级快捷字段仅在保存时清理。
+      if (newAccount.type === 'oauth') {
+        openaiOAuthImagesBackendEnabled.value = extra?.openai_oauth_web_backend_enabled === true || extra?.openai_oauth_images_backend_enabled === true
+      }
+    } else if (isOpenAIWebAccount(newAccount)) {
+      openaiOAuthImagesBackendEnabled.value = true
     }
     if (newAccount.type === 'oauth') {
       const fpMode = extra?.codex_fingerprint_mode as string | undefined
@@ -6521,6 +6525,10 @@ const handleSubmit = async () => {
       const currentExtra = (props.account.extra as Record<string, unknown>) || {}
       const newExtra: Record<string, unknown> = { ...currentExtra }
       const hadCodexCLIOnlyEnabled = currentExtra.codex_cli_only === true
+      const hadOpenAIWebBackendConfigured = Object.prototype.hasOwnProperty.call(
+        currentExtra,
+        'openai_oauth_web_backend_enabled'
+      ) || Object.prototype.hasOwnProperty.call(currentExtra, 'openai_oauth_images_backend_enabled')
       if (props.account.type === 'oauth' || props.account.type === 'setup-token') {
         newExtra.openai_oauth_responses_websockets_v2_mode = openaiOAuthResponsesWebSocketV2Mode.value
         newExtra.openai_oauth_responses_websockets_v2_enabled = isOpenAIWSModeEnabled(openaiOAuthResponsesWebSocketV2Mode.value)
@@ -6638,7 +6646,15 @@ const handleSubmit = async () => {
         } else {
           delete newExtra.codex_cli_only_allow_app_server
         }
+
         delete newExtra.openai_oauth_images_backend_enabled
+        if (openaiOAuthImagesBackendEnabled.value) {
+          newExtra.openai_oauth_web_backend_enabled = true
+        } else if (hadOpenAIWebBackendConfigured) {
+          newExtra.openai_oauth_web_backend_enabled = false
+        } else {
+          delete newExtra.openai_oauth_web_backend_enabled
+        }
       }
 
       // 指纹收敛模式：默认 off（不写入）；device/session/full 是显式 opt-in，

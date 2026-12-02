@@ -170,7 +170,7 @@ func TestOpenAIImagesJSONKeepalive_KeepsOAuthNonStreamResponseValid(t *testing.T
 		Body:       reader,
 	}
 	svc := &OpenAIGatewayService{}
-	_, imageCount, _, err := svc.handleOpenAIImagesOAuthNonStreamingResponse(resp, c, "b64_json", "gpt-image-2")
+	_, imageCount, _, err := svc.handleOpenAIImagesOAuthNonStreamingResponse(context.Background(), resp, c, nil, "b64_json", "gpt-image-2")
 	stop()
 
 	require.NoError(t, err)
@@ -248,10 +248,13 @@ func TestOpenAIImagesJSONKeepalive_HeartbeatBeforeForwardStillFailsOver(t *testi
 		Type:     AccountTypeOAuth,
 		Credentials: map[string]any{
 			"access_token": "token-123",
+			"plan_type":    "plus",
 		},
 	}
 
 	result, err := svc.ForwardImages(context.Background(), c, account, body, parsed, "")
+	// Stop takes the heartbeat mutex, waiting for an in-flight write and preventing later writes.
+	stop()
 
 	require.Nil(t, result)
 	var failoverErr *UpstreamFailoverError

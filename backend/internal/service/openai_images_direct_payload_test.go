@@ -93,7 +93,7 @@ func TestCodexImagesLunaErrorDoesNotCoolImageAccount(t *testing.T) {
 			svc := newOpenAIImagesTestService(upstream)
 			parsed, err := svc.ParseOpenAIImagesRequest(c, body)
 			require.NoError(t, err)
-			result, err := svc.ForwardImages(context.Background(), c, directImagesTestAccount(), body, parsed, "")
+			result, err := svc.ForwardImages(context.Background(), c, directImagesTestAccount(t), body, parsed, "")
 			require.Nil(t, result)
 			var upstreamErr *OpenAIImagesUpstreamError
 			require.ErrorAs(t, err, &upstreamErr)
@@ -105,7 +105,7 @@ func TestCodexImagesLunaErrorDoesNotCoolImageAccount(t *testing.T) {
 }
 
 func TestCodexDirectImagesShadowCredentials(t *testing.T) {
-	parent := directImagesTestAccount()
+	parent := directImagesTestAccount(t)
 	parent.Status = StatusActive
 	shadow := &Account{ID: 99, ParentAccountID: &parent.ID, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
 	body := []byte(`{"model":"gpt-image-2","prompt":"draw"}`)

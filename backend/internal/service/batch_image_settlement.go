@@ -149,6 +149,7 @@ func (s *BatchImageSettlementService) Settle(ctx context.Context, batchID string
 		return nil, ErrBatchImageSettlementCostExceedsHold
 	}
 
+	inputSize, outputSize := s.logImageSizes(ctx, job)
 	if err := captureBatchImageBalanceHold(ctx, s.BillingRepo, job, actualCost, manifestHash); err != nil {
 		msg := truncateBatchImageMessage(err.Error(), batchImageMaxErrorMessageLength)
 		if failErr := s.recordSettlementFailure(ctx, job, "SETTLEMENT_BILLING_FAILED", msg); failErr != nil {
@@ -177,7 +178,7 @@ func (s *BatchImageSettlementService) Settle(ctx context.Context, batchID string
 	}); err != nil {
 		return nil, err
 	}
-	s.recordUsageLog(ctx, job, actualCost, result.RequestID, now)
+	s.recordUsageLog(ctx, job, actualCost, result.RequestID, now, inputSize, outputSize)
 
 	return result, nil
 }
@@ -249,7 +250,22 @@ func (s *BatchImageSettlementService) failExhaustedSettlement(ctx context.Contex
 	return ErrBatchImageSettlementBillingFailed
 }
 
-func (s *BatchImageSettlementService) recordUsageLog(ctx context.Context, job *BatchImageJob, actualCost float64, requestID string, createdAt time.Time) {
+func (s *BatchImageSettlementService) logImageSizes(ctx context.Context, job *BatchImageJob) (string, string) {
+	var inputSize, outputSize string
+	if sizes, ok := s.Repo.(interface {
+		GetBatchImageLogSizes(context.Context, string) (string, string, error)
+	}); ok {
+		var err error
+		inputSize, outputSize, err = sizes.GetBatchImageLogSizes(ctx, job.BatchID)
+		if err != nil {
+			inputSize, outputSize = "", ""
+			logger.L().Warn("batch_image.usage_log_sizes_failed", zap.String("batch_id", job.BatchID), zap.Error(err))
+		}
+	}
+	return inputSize, outputSize
+}
+
+func (s *BatchImageSettlementService) recordUsageLog(ctx context.Context, job *BatchImageJob, actualCost float64, requestID string, createdAt time.Time, inputSize, outputSize string) {
 	if s == nil || s.UsageLogRepo == nil || job == nil || job.APIKeyID == nil || job.AccountID == nil {
 		return
 	}
@@ -277,6 +293,8 @@ func (s *BatchImageSettlementService) recordUsageLog(ctx context.Context, job *B
 		RequestType:           RequestTypeSync,
 		BillingMode:           &billingMode,
 		ImageSize:             &imageSize,
+		ImageInputSize:        batchImageOptionalStringPtr(inputSize),
+		ImageOutputSize:       batchImageOptionalStringPtr(outputSize),
 		SessionID:             job.SessionID,
 		CreatedAt:             createdAt,
 	}

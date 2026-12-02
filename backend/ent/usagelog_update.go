@@ -815,6 +815,48 @@ func (_u *UsageLogUpdate) AddImageCount(v int) *UsageLogUpdate {
 	return _u
 }
 
+// SetImageInputCount sets the "image_input_count" field.
+func (_u *UsageLogUpdate) SetImageInputCount(v int) *UsageLogUpdate {
+	_u.mutation.ResetImageInputCount()
+	_u.mutation.SetImageInputCount(v)
+	return _u
+}
+
+// SetNillableImageInputCount sets the "image_input_count" field if the given value is not nil.
+func (_u *UsageLogUpdate) SetNillableImageInputCount(v *int) *UsageLogUpdate {
+	if v != nil {
+		_u.SetImageInputCount(*v)
+	}
+	return _u
+}
+
+// AddImageInputCount adds value to the "image_input_count" field.
+func (_u *UsageLogUpdate) AddImageInputCount(v int) *UsageLogUpdate {
+	_u.mutation.AddImageInputCount(v)
+	return _u
+}
+
+// SetFileInputCount sets the "file_input_count" field.
+func (_u *UsageLogUpdate) SetFileInputCount(v int) *UsageLogUpdate {
+	_u.mutation.ResetFileInputCount()
+	_u.mutation.SetFileInputCount(v)
+	return _u
+}
+
+// SetNillableFileInputCount sets the "file_input_count" field if the given value is not nil.
+func (_u *UsageLogUpdate) SetNillableFileInputCount(v *int) *UsageLogUpdate {
+	if v != nil {
+		_u.SetFileInputCount(*v)
+	}
+	return _u
+}
+
+// AddFileInputCount adds value to the "file_input_count" field.
+func (_u *UsageLogUpdate) AddFileInputCount(v int) *UsageLogUpdate {
+	_u.mutation.AddFileInputCount(v)
+	return _u
+}
+
 // SetImageSize sets the "image_size" field.
 func (_u *UsageLogUpdate) SetImageSize(v string) *UsageLogUpdate {
 	_u.mutation.SetImageSize(v)
@@ -1380,6 +1422,18 @@ func (_u *UsageLogUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if value, ok := _u.mutation.AddedImageCount(); ok {
 		_spec.AddField(usagelog.FieldImageCount, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.ImageInputCount(); ok {
+		_spec.SetField(usagelog.FieldImageInputCount, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.AddedImageInputCount(); ok {
+		_spec.AddField(usagelog.FieldImageInputCount, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.FileInputCount(); ok {
+		_spec.SetField(usagelog.FieldFileInputCount, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.AddedFileInputCount(); ok {
+		_spec.AddField(usagelog.FieldFileInputCount, field.TypeInt, value)
 	}
 	if value, ok := _u.mutation.ImageSize(); ok {
 		_spec.SetField(usagelog.FieldImageSize, field.TypeString, value)
@@ -2383,6 +2437,48 @@ func (_u *UsageLogUpdateOne) AddImageCount(v int) *UsageLogUpdateOne {
 	return _u
 }
 
+// SetImageInputCount sets the "image_input_count" field.
+func (_u *UsageLogUpdateOne) SetImageInputCount(v int) *UsageLogUpdateOne {
+	_u.mutation.ResetImageInputCount()
+	_u.mutation.SetImageInputCount(v)
+	return _u
+}
+
+// SetNillableImageInputCount sets the "image_input_count" field if the given value is not nil.
+func (_u *UsageLogUpdateOne) SetNillableImageInputCount(v *int) *UsageLogUpdateOne {
+	if v != nil {
+		_u.SetImageInputCount(*v)
+	}
+	return _u
+}
+
+// AddImageInputCount adds value to the "image_input_count" field.
+func (_u *UsageLogUpdateOne) AddImageInputCount(v int) *UsageLogUpdateOne {
+	_u.mutation.AddImageInputCount(v)
+	return _u
+}
+
+// SetFileInputCount sets the "file_input_count" field.
+func (_u *UsageLogUpdateOne) SetFileInputCount(v int) *UsageLogUpdateOne {
+	_u.mutation.ResetFileInputCount()
+	_u.mutation.SetFileInputCount(v)
+	return _u
+}
+
+// SetNillableFileInputCount sets the "file_input_count" field if the given value is not nil.
+func (_u *UsageLogUpdateOne) SetNillableFileInputCount(v *int) *UsageLogUpdateOne {
+	if v != nil {
+		_u.SetFileInputCount(*v)
+	}
+	return _u
+}
+
+// AddFileInputCount adds value to the "file_input_count" field.
+func (_u *UsageLogUpdateOne) AddFileInputCount(v int) *UsageLogUpdateOne {
+	_u.mutation.AddFileInputCount(v)
+	return _u
+}
+
 // SetImageSize sets the "image_size" field.
 func (_u *UsageLogUpdateOne) SetImageSize(v string) *UsageLogUpdateOne {
 	_u.mutation.SetImageSize(v)
@@ -2978,6 +3074,18 @@ func (_u *UsageLogUpdateOne) sqlSave(ctx context.Context) (_node *UsageLog, err 
 	}
 	if value, ok := _u.mutation.AddedImageCount(); ok {
 		_spec.AddField(usagelog.FieldImageCount, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.ImageInputCount(); ok {
+		_spec.SetField(usagelog.FieldImageInputCount, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.AddedImageInputCount(); ok {
+		_spec.AddField(usagelog.FieldImageInputCount, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.FileInputCount(); ok {
+		_spec.SetField(usagelog.FieldFileInputCount, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.AddedFileInputCount(); ok {
+		_spec.AddField(usagelog.FieldFileInputCount, field.TypeInt, value)
 	}
 	if value, ok := _u.mutation.ImageSize(); ok {
 		_spec.SetField(usagelog.FieldImageSize, field.TypeString, value)

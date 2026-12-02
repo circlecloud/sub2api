@@ -25,7 +25,7 @@ func (s *settingHandlerRepoStub) Get(ctx context.Context, key string) (*service.
 	panic("unexpected Get call")
 }
 
-func (s *settingHandlerRepoStub) GetValue(ctx context.Context, key string) (string, error) {
+func (s *authSourceDefaultsRepoStub) GetValue(ctx context.Context, key string) (string, error) {
 	if s.values != nil {
 		if value, ok := s.values[key]; ok {
 			return value, nil
@@ -48,7 +48,7 @@ func (s *settingHandlerRepoStub) GetMultiple(ctx context.Context, keys []string)
 	return out, nil
 }
 
-func (s *settingHandlerRepoStub) SetMultiple(ctx context.Context, settings map[string]string) error {
+func (s *authSourceDefaultsRepoStub) SetMultiple(ctx context.Context, settings map[string]string) error {
 	s.lastUpdates = make(map[string]string, len(settings))
 	for key, value := range settings {
 		s.lastUpdates[key] = value

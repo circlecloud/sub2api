@@ -1,0 +1,1765 @@
+package service
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/iotest"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
+	"github.com/gin-gonic/gin"
+	"github.com/imroc/req/v3"
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
+)
+
+type accountTestImageModeUpstream struct {
+	responses []*http.Response
+	requests  []*http.Request
+	bodies    [][]byte
+	onRequest func(*http.Request)
+}
+
+func (u *accountTestImageModeUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+	var body []byte
+	if req.Body != nil {
+		body, _ = io.ReadAll(req.Body)
+		_ = req.Body.Close()
+		req.Body = io.NopCloser(bytes.NewReader(body))
+	}
+	u.requests = append(u.requests, req)
+	u.bodies = append(u.bodies, body)
+	if u.onRequest != nil {
+		u.onRequest(req)
+	}
+	if len(u.responses) == 0 {
+		return nil, nil
+	}
+	response := u.responses[0]
+	u.responses = u.responses[1:]
+	return response, nil
+}
+
+func (u *accountTestImageModeUpstream) DoWithTLS(req *http.Request, proxyURL string, accountID int64, accountConcurrency int, _ *tlsfingerprint.Profile) (*http.Response, error) {
+	return u.Do(req, proxyURL, accountID, accountConcurrency)
+}
+
+type accountTestImageModeWSInvalidator struct {
+	accountIDs []int64
+}
+
+func (w *accountTestImageModeWSInvalidator) InvalidateAgentIdentityWSConnections(accountID int64) {
+	w.accountIDs = append(w.accountIDs, accountID)
+}
+
+type accountTestSynchronizedResponseWriter struct {
+	gin.ResponseWriter
+	active atomic.Int32
+	raced  atomic.Bool
+}
+
+func (w *accountTestSynchronizedResponseWriter) enter() func() {
+	if w.active.Add(1) > 1 {
+		w.raced.Store(true)
+	}
+	time.Sleep(100 * time.Microsecond)
+	return func() { w.active.Add(-1) }
+}
+
+func (w *accountTestSynchronizedResponseWriter) Write(data []byte) (int, error) {
+	leave := w.enter()
+	defer leave()
+	return w.ResponseWriter.Write(data)
+}
+
+func (w *accountTestSynchronizedResponseWriter) Flush() {
+	leave := w.enter()
+	defer leave()
+	w.ResponseWriter.Flush()
+}
+
+type accountTestImageModeSettingRepo struct {
+	values map[string]string
+}
+
+func (r *accountTestImageModeSettingRepo) Get(_ context.Context, key string) (*Setting, error) {
+	value, ok := r.values[key]
+	if !ok {
+		return nil, ErrSettingNotFound
+	}
+	return &Setting{Key: key, Value: value}, nil
+}
+
+func (r *accountTestImageModeSettingRepo) GetValue(_ context.Context, key string) (string, error) {
+	value, ok := r.values[key]
+	if !ok {
+		return "", ErrSettingNotFound
+	}
+	return value, nil
+}
+
+func (r *accountTestImageModeSettingRepo) Set(_ context.Context, key, value string) error {
+	if r.values == nil {
+		r.values = make(map[string]string)
+	}
+	r.values[key] = value
+	return nil
+}
+
+func (r *accountTestImageModeSettingRepo) GetMultiple(_ context.Context, keys []string) (map[string]string, error) {
+	values := make(map[string]string)
+	for _, key := range keys {
+		if value, ok := r.values[key]; ok {
+			values[key] = value
+		}
+	}
+	return values, nil
+}
+
+func (r *accountTestImageModeSettingRepo) SetMultiple(_ context.Context, values map[string]string) error {
+	for key, value := range values {
+		if err := r.Set(context.Background(), key, value); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *accountTestImageModeSettingRepo) GetAll(_ context.Context) (map[string]string, error) {
+	values := make(map[string]string, len(r.values))
+	for key, value := range r.values {
+		values[key] = value
+	}
+	return values, nil
+}
+
+func (r *accountTestImageModeSettingRepo) Delete(_ context.Context, key string) error {
+	delete(r.values, key)
+	return nil
+}
+
+func TestAccountTestGeminiCompatibleImageUpstream(t *testing.T) {
+	models := []string{
+		"gemini-2.5-flash-image", "gemini-2.5-flash-image-preview",
+		"gemini-3-pro-image", "gemini-3-pro-image-preview",
+		"gemini-3.1-flash-image", "gemini-3.1-flash-image-preview", "gemini-3.1-flash-image-vip",
+	}
+	reference := testFireFlyPNGBytes(t)
+	imageURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(reference)
+	for _, model := range models {
+		for _, mode := range []string{"", AccountTestModeImage, AccountTestModeImageResponses} {
+			for _, route := range []string{"images_generations", "images_edits", "responses"} {
+				for _, mapped := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%s/%s/%s/mapped=%t", model, mode, route, mapped), func(t *testing.T) {
+						type capturedRequest struct {
+							path, model, toolModel, image string
+							file                          []byte
+							err                           error
+						}
+						captured := make(chan capturedRequest, 1)
+						server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+							got := capturedRequest{path: r.URL.Path}
+							if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/") {
+								got.err = r.ParseMultipartForm(10 << 20)
+								if got.err == nil {
+									defer r.MultipartForm.RemoveAll()
+									got.model = r.FormValue("model")
+									files := r.MultipartForm.File["image[]"]
+									if len(files) == 0 {
+										files = r.MultipartForm.File["image"]
+									}
+									if len(files) != 1 {
+										got.err = fmt.Errorf("expected one reference image, got %d", len(files))
+									} else if f, err := files[0].Open(); err != nil {
+										got.err = err
+									} else {
+										got.file, got.err = io.ReadAll(f)
+										_ = f.Close()
+									}
+								}
+							} else {
+								body, err := io.ReadAll(r.Body)
+								got.err = err
+								got.model = gjson.GetBytes(body, "model").String()
+								got.toolModel = gjson.GetBytes(body, "tools.0.model").String()
+								got.image = gjson.GetBytes(body, "image").String()
+								if route == "responses" {
+									got.image = gjson.GetBytes(body, "input.0.content.1.image_url").String()
+								}
+							}
+							captured <- got
+							if route == "responses" {
+								w.Header().Set("Content-Type", "text/event-stream")
+								item := map[string]any{"id": "ig_gemini", "type": "image_generation_call", "status": "completed", "result": base64.StdEncoding.EncodeToString(reference)}
+								done, _ := json.Marshal(map[string]any{"type": "response.output_item.done", "output_index": 0, "item": item})
+								completed, _ := json.Marshal(map[string]any{"type": "response.completed", "response": map[string]any{"id": "resp_gemini", "model": model, "status": "completed", "output": []any{item}}})
+								_, _ = fmt.Fprintf(w, "event: response.output_item.done\ndata: %s\n\nevent: response.completed\ndata: %s\n\ndata: [DONE]\n\n", done, completed)
+							} else {
+								w.Header().Set("Content-Type", "application/json")
+								_, _ = io.WriteString(w, `{"data":[{"b64_json":"aGVsbG8="}]}`)
+							}
+						}))
+						defer server.Close()
+						capability := route
+						if route == "responses" {
+							// Native Responses is enabled through the text capability;
+							// "responses" is not a configurable API-key capability.
+							capability = "chat_completions"
+						}
+						account := testAccountImageModeAPIKey([]any{capability})
+						if route == "responses" {
+							require.True(t, account.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityResponsesNative))
+							require.False(t, account.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityImagesGenerations))
+							require.False(t, account.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityImagesEdits))
+						}
+						account.Credentials["base_url"] = server.URL + "/v1"
+						requested := model
+						if mapped {
+							requested = "image-alias"
+							account.Credentials["model_mapping"] = map[string]any{requested: model}
+						}
+						cfg := &config.Config{}
+						cfg.Security.URLAllowlist.AllowInsecureHTTP = true
+						svc := &AccountTestService{cfg: cfg, httpUpstream: openAIImageMaterializeTestHTTPUpstream{client: server.Client()}}
+						recorder := httptest.NewRecorder()
+						c, _ := gin.CreateTestContext(recorder)
+						c.Request = httptest.NewRequest(http.MethodPost, "/test", nil)
+						opts := AccountTestOptions{}
+						if route != "images_generations" {
+							opts.ImageDataURL = imageURL
+						}
+						require.NoError(t, svc.testOpenAIAccountConnection(c, account, requested, "draw a cat", mode, opts))
+						var got capturedRequest
+						select {
+						case got = <-captured:
+						default:
+							t.Fatal("no upstream request received")
+						}
+						require.NoError(t, got.err)
+						require.Equal(t, model, got.model)
+						if route == "responses" {
+							require.Equal(t, "/v1/responses", got.path)
+							require.Equal(t, model, got.toolModel)
+							require.Equal(t, imageURL, got.image)
+						} else if route == "images_edits" {
+							require.Equal(t, "/v1/images/edits", got.path)
+							require.Equal(t, reference, got.file)
+						} else {
+							require.Equal(t, "/v1/images/generations", got.path)
+							require.Empty(t, got.image)
+						}
+						require.Contains(t, recorder.Body.String(), `"success":true`)
+						require.Contains(t, recorder.Body.String(), `"type":"image"`)
+						if route == "responses" {
+							require.Contains(t, recorder.Body.String(), imageURL)
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+func TestAccountTestImageOutputUpstreamJSON(t *testing.T) {
+	for _, mode := range []string{AccountTestModeImage, AccountTestModeImageResponses} {
+		t.Run(mode, func(t *testing.T) {
+			account := testAccountImageModeAPIKey([]any{"images_generations"})
+			account.Credentials["model_mapping"] = map[string]any{"paint": "gpt-image-2.5-flare"}
+			upstream := &accountTestImageModeUpstream{responses: []*http.Response{
+				accountTestImageModeResponse("application/json", `{"data":[{"b64_json":"aGVsbG8="}]}`),
+			}}
+			svc := &AccountTestService{httpUpstream: upstream}
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/test", nil)
+			err := svc.testOpenAIAccountConnection(c, account, "paint", "draw", mode, AccountTestOptions{Quality: "max", OutputFormat: "jpeg"})
+			require.NoError(t, err, recorder.Body.String())
+			require.Len(t, upstream.bodies, 1)
+			require.Equal(t, "max", gjson.GetBytes(upstream.bodies[0], "quality").String())
+			require.Equal(t, "jpeg", gjson.GetBytes(upstream.bodies[0], "output_format").String())
+			require.Equal(t, "gpt-image-2.5-flare", gjson.GetBytes(upstream.bodies[0], "model").String())
+		})
+	}
+}
+
+func TestAccountTestAPIKeyImageEditsMultipart(t *testing.T) {
+	reference := testFireFlyPNGBytes(t)
+	imageURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(reference)
+	for _, mode := range []string{"", AccountTestModeImage, AccountTestModeImageResponses} {
+		t.Run("mode="+mode, func(t *testing.T) {
+			type capturedRequest struct {
+				path, contentType, prompt, model, n, responseFormat, quality, outputFormat string
+				file                                                                       []byte
+				err                                                                        error
+			}
+			captured := make(chan capturedRequest, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				got := capturedRequest{path: r.URL.Path, contentType: r.Header.Get("Content-Type")}
+				got.err = r.ParseMultipartForm(10 << 20)
+				if got.err == nil {
+					defer r.MultipartForm.RemoveAll()
+					got.prompt = r.FormValue("prompt")
+					got.model = r.FormValue("model")
+					got.n = r.FormValue("n")
+					got.responseFormat = r.FormValue("response_format")
+					got.quality = r.FormValue("quality")
+					got.outputFormat = r.FormValue("output_format")
+					file, _, err := r.FormFile("image")
+					got.err = err
+					if err == nil {
+						got.file, got.err = io.ReadAll(file)
+						_ = file.Close()
+					}
+				}
+				captured <- got
+				w.Header().Set("Content-Type", "application/json")
+				if got.prompt == "" {
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = io.WriteString(w, `{"error":{"message":"prompt is required"}}`)
+					return
+				}
+				if got.err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = io.WriteString(w, `{"error":{"message":"multipart image is required"}}`)
+					return
+				}
+				_, _ = fmt.Fprintf(w, `{"data":[{"b64_json":%q}]}`, base64.StdEncoding.EncodeToString(reference))
+			}))
+			defer server.Close()
+			account := testAccountImageModeAPIKey([]any{"images_edits"})
+			account.Credentials["base_url"] = server.URL + "/v1"
+			account.Credentials["model_mapping"] = map[string]any{"image-alias": "gpt-image-2", "gpt-image-2": "gpt-image-1"}
+			cfg := &config.Config{}
+			cfg.Security.URLAllowlist.AllowInsecureHTTP = true
+			svc := &AccountTestService{cfg: cfg, httpUpstream: openAIImageMaterializeTestHTTPUpstream{client: server.Client()}}
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/test", nil)
+			err := svc.testOpenAIAccountConnection(c, account, "image-alias", "  edit this cat  ", mode, AccountTestOptions{ImageDataURL: imageURL, Quality: "high", OutputFormat: "webp"})
+			require.NoError(t, err, recorder.Body.String())
+			var got capturedRequest
+			select {
+			case got = <-captured:
+			default:
+				t.Fatal("no upstream request received")
+			}
+			require.NoError(t, got.err)
+			require.Equal(t, "/v1/images/edits", got.path)
+			require.True(t, strings.HasPrefix(got.contentType, "multipart/form-data;"), got.contentType)
+			require.Equal(t, "edit this cat", got.prompt)
+			require.Equal(t, "gpt-image-2", got.model)
+			require.Equal(t, "1", got.n)
+			require.Empty(t, got.responseFormat)
+			require.Equal(t, "high", got.quality)
+			require.Equal(t, "webp", got.outputFormat)
+			require.Equal(t, reference, got.file)
+			events := parseAccountTestImageModeEvents(t, recorder.Body.String())
+			require.Equal(t, 1, countAccountTestImageModeEvents(events, "test_complete"))
+			require.Equal(t, 1, countAccountTestImageModeEvents(events, "image"))
+			require.Equal(t, 0, countAccountTestImageModeEvents(events, "error"))
+			require.Contains(t, recorder.Body.String(), `"success":true`)
+		})
+	}
+}
+
+func TestAccountTestGeminiCompatibleImageValidation(t *testing.T) {
+	for _, model := range []string{"gemini-2.5-flash", "gemini-3-pro-preview", "gemini-3.1-flash", "gpt-image"} {
+		require.False(t, isOpenAIImageGenerationModel(model), model)
+		for _, protocol := range []OpenAIImageProtocol{OpenAIImageProtocolImages, OpenAIImageProtocolResponses} {
+			_, _, err := buildAccountTestOpenAIImageTask(testAccountImageModeAPIKey(nil), model, "draw", protocol)
+			require.Error(t, err, model)
+		}
+	}
+	require.False(t, IsGPTImageGenerationModel("gemini-3.1-flash-image-vip"))
+}
+
+func TestAccountTestOpenAIImageEndpoint(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		protocol   OpenAIImageProtocol
+		endpoint   string
+		capability OpenAIEndpointCapability
+		images     []string
+		want       string
+	}{
+		{name: "responses with reference", protocol: OpenAIImageProtocolResponses, images: []string{"image"}, want: "/v1/responses"},
+		{name: "chat", protocol: OpenAIImageProtocolChatCompletions, want: "/v1/chat/completions"},
+		{name: "unknown", protocol: OpenAIImageProtocol("future"), want: "未知端点 (future)"},
+		{name: "backend", protocol: OpenAIImageProtocolBackend, want: "/backend-api/f/conversation"},
+		{name: "generations", protocol: OpenAIImageProtocolImages, want: "/v1/images/generations"},
+		{name: "edits endpoint", protocol: OpenAIImageProtocolImages, endpoint: "/v1/images/edits", want: "/v1/images/edits"},
+		{name: "edits capability", protocol: OpenAIImageProtocolImages, capability: OpenAIEndpointCapabilityImagesEdits, want: "/v1/images/edits"},
+		{name: "edits reference", protocol: OpenAIImageProtocolImages, images: []string{"image"}, want: "/v1/images/edits"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := &OpenAIImageTask{Endpoint: tc.endpoint, InputImageURLs: tc.images}
+			require.Equal(t, tc.want, accountTestOpenAIImageEndpoint(task, tc.protocol, tc.capability))
+		})
+	}
+}
+
+func TestAccountTestReferenceImageMatrix(t *testing.T) {
+	reference := testFireFlyPNGBytes(t)
+	imageURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(reference)
+	for _, caps := range [][]any{{"images_edits"}, {"images_generations", "images_edits"}} {
+		for _, protocol := range []OpenAIImageProtocol{OpenAIImageProtocolImages, OpenAIImageProtocolResponses} {
+			t.Run(fmt.Sprint(caps)+string(protocol), func(t *testing.T) {
+				upstream := &accountTestImageModeUpstream{responses: []*http.Response{accountTestImageModeResponse("application/json", `{"data":[{"b64_json":"aGVsbG8="}]}`)}}
+				svc := &AccountTestService{httpUpstream: upstream}
+				account := testAccountImageModeAPIKey(caps)
+				recorder := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(recorder)
+				c.Request = httptest.NewRequest("POST", "/test", nil)
+				err := svc.testOpenAIImageByDownstream(c, c.Request.Context(), account, "gpt-image-2", "edit this", protocol, AccountTestOptions{ImageDataURL: imageURL})
+				require.NoError(t, err)
+				require.Len(t, upstream.requests, 1)
+				req := upstream.requests[0]
+				require.Equal(t, "/v1/images/edits", req.URL.Path)
+				events := parseAccountTestImageModeEvents(t, recorder.Body.String())
+				requestEndpoint := "/v1/images/edits"
+				if protocol == OpenAIImageProtocolResponses {
+					requestEndpoint = "/v1/responses"
+				}
+				require.Equal(t, TestEvent{Type: "status", Text: "请求协议: " + requestEndpoint}, events[1])
+				require.Contains(t, events, TestEvent{Type: "status", Text: "上游协议: /v1/images/edits"})
+				require.NoError(t, req.ParseMultipartForm(10<<20))
+				defer req.MultipartForm.RemoveAll()
+				require.Equal(t, "gpt-image-2", req.FormValue("model"))
+				require.Equal(t, "edit this", req.FormValue("prompt"))
+				files := req.MultipartForm.File["image[]"]
+				if len(files) == 0 {
+					files = req.MultipartForm.File["image"]
+				}
+				require.Len(t, files, 1)
+				f, err := files[0].Open()
+				require.NoError(t, err)
+				defer f.Close()
+				data, err := io.ReadAll(f)
+				require.NoError(t, err)
+				require.Equal(t, reference, data)
+			})
+		}
+	}
+}
+
+func TestAccountTestReferenceImageFormalRoutes(t *testing.T) {
+	imageURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(testFireFlyPNGBytes(t))
+	for _, account := range []*Account{testAccountImageModeAPIKey([]any{"chat_completions"}), testAccountImageModeOAuth("plus")} {
+		for _, protocol := range []OpenAIImageProtocol{OpenAIImageProtocolImages, OpenAIImageProtocolResponses} {
+			t.Run(account.Type+string(protocol), func(t *testing.T) {
+				upstream := &accountTestImageModeUpstream{responses: []*http.Response{accountTestImageModeResponse("text/event-stream", "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"image_generation_call\",\"result\":\"aGVsbG8=\"}]}}\n\n")}}
+				native := account.IsOpenAIOAuth() && protocol == OpenAIImageProtocolImages
+				if native {
+					upstream.responses[0] = accountTestImageModeResponse("application/json", `{"data":[{"b64_json":"aGVsbG8="}]}`)
+				}
+				svc := &AccountTestService{httpUpstream: upstream}
+				r := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(r)
+				c.Request = httptest.NewRequest("POST", "/test", nil)
+				require.NoError(t, svc.testOpenAIImageByDownstream(c, c.Request.Context(), account, "gpt-image-2", "edit", protocol, AccountTestOptions{ImageDataURL: imageURL}))
+				require.Len(t, upstream.requests, 1)
+				events := parseAccountTestImageModeEvents(t, r.Body.String())
+				require.Equal(t, 1, countAccountTestImageModeEvents(events, "test_complete"))
+				require.Equal(t, 1, countAccountTestImageModeEvents(events, "image"))
+				require.Equal(t, 0, countAccountTestImageModeEvents(events, "error"))
+				if native {
+					require.Equal(t, "/backend-api/codex/images/edits", upstream.requests[0].URL.Path)
+					require.Equal(t, "edit", gjson.GetBytes(upstream.bodies[0], "prompt").String())
+					require.Equal(t, "gpt-image-2", gjson.GetBytes(upstream.bodies[0], "model").String())
+					require.Contains(t, collectAccountTestImageModeStatusText(events), "上游协议: /backend-api/codex/images/edits")
+				} else {
+					require.True(t, strings.HasSuffix(upstream.requests[0].URL.Path, "/responses"))
+					require.True(t, gjson.GetBytes(upstream.bodies[0], "stream").Bool())
+					require.Contains(t, collectAccountTestImageModeStatusText(events), "上游协议: /v1/responses")
+				}
+				require.NotEmpty(t, upstream.requests[0].Header.Get("Authorization"))
+				require.Contains(t, string(upstream.bodies[0]), imageURL)
+			})
+		}
+	}
+}
+
+func TestAccountTestEditsOnlyNeedsReference(t *testing.T) {
+	account := testAccountImageModeAPIKey([]any{"images_edits"})
+	task, _, err := buildAccountTestOpenAIImageTask(account, "gpt-image-2", "draw", OpenAIImageProtocolResponses)
+	require.NoError(t, err)
+	_, err = planAccountTestOpenAIImageRoute(account, task)
+	require.ErrorContains(t, err, "requires a reference image")
+}
+
+func TestAccountTestReferenceImageValidation(t *testing.T) {
+	for _, raw := range []string{"data:text/plain;base64,YQ==", "data:image/png;base64,!!", "data:image/png;base64,", "https://example.test/image", "data:image/png;base64," + base64.StdEncoding.EncodeToString(make([]byte, (6<<20)+1))} {
+		_, err := validateAccountTestReferenceImage(raw)
+		require.Error(t, err)
+	}
+	_, err := validateAccountTestReferenceImage("data:image/png;base64," + base64.StdEncoding.EncodeToString(make([]byte, 6<<20)))
+	require.NoError(t, err)
+}
+
+func TestAccountTestResponseTextParts(t *testing.T) {
+	cases := []struct {
+		name   string
+		events []string
+		want   string
+	}{
+		{"reasoning stages use single separator", []string{
+			`{"type":"response.reasoning_summary_text.delta","summary_index":0,"delta":"正在准备"}`,
+			`{"type":"response.reasoning_summary_text.done","summary_index":0,"text":"正在准备"}`,
+			`{"type":"response.reasoning_summary_text.delta","summary_index":1,"delta":"准备会话"}`,
+			`{"type":"response.reasoning_summary_text.done","summary_index":1,"text":"准备会话 耗时: 12ms"}`,
+			`{"type":"response.reasoning_summary_text.delta","summary_index":2,"delta":"正在上传"}`,
+		}, "正在准备\n准备会话 耗时: 12ms\n正在上传"},
+		{"reasoning preserves upstream paragraphs and code", []string{
+			`{"type":"response.reasoning_summary_text.delta","summary_index":0,"delta":"first\n"}`,
+			`{"type":"response.reasoning_summary_text.delta","summary_index":0,"delta":"\nsecond\n"}`,
+			`{"type":"response.reasoning_summary_text.done","summary_index":0,"text":"first\n\nsecond\n"}`,
+			`{"type":"response.reasoning_summary_text.delta","summary_index":1,"delta":"\n  code\n    indented\n"}`,
+		}, "first\n\nsecond\n\n  code\n    indented\n"},
+		{"reasoning snapshot stages", []string{
+			`{"type":"response.completed","response":{"output":[{"id":"r","type":"reasoning","summary":[{"type":"summary_text","text":"准备"},{"type":"summary_text","text":"上传"}]}]}}`,
+		}, "准备\n上传"},
+		{"progress existing newline is enough", []string{
+			`{"type":"response.progress.done","content_index":0,"text":"prepare\n"}`,
+			`{"type":"response.progress.delta","content_index":1,"delta":"upload"}`,
+		}, "prepare\nupload"},
+		{"reasoning text stages", []string{
+			`{"type":"response.reasoning_text.done","content_index":0,"text":"prepare"}`,
+			`{"type":"response.reasoning_text.delta","content_index":1,"delta":"upload"}`,
+		}, "prepare\nupload"},
+		{"newlines split across deltas", []string{`{"type":"response.output_text.delta","content_index":0,"delta":"A\n"}`, `{"type":"response.output_text.delta","content_index":0,"delta":"\n"}`, `{"type":"response.output_text.done","content_index":0,"text":"A\n\n"}`, `{"type":"response.output_text.delta","content_index":1,"delta":"B"}`}, "A\n\nB"},
+		{"completed fills earlier part before buffered later part", []string{`{"type":"response.output_text.delta","item_id":"m","content_index":0,"delta":"hel"}`, `{"type":"response.output_text.delta","item_id":"m","content_index":1,"delta":"B"}`, `{"type":"response.completed","response":{"output":[{"id":"m","content":[{"type":"output_text","text":"hello"},{"type":"output_text","text":"B"}]}]}}`}, "hello\n\nB"},
+		{"missing part done and completed snapshot", []string{`{"type":"response.output_text.delta","content_index":0,"delta":"A"}`, `{"type":"response.output_text.delta","content_index":1,"delta":"B"}`, `{"type":"response.completed"}`}, "A\n\nB"},
+		{"tokens and original newlines", []string{`{"type":"response.output_text.delta","delta":"\nhello"}`, `{"type":"response.output_text.delta","delta":" world\n"}`, `{"type":"response.output_text.done","text":"\nhello world\n"}`}, "\nhello world\n"},
+		{"same text different parts", []string{`{"type":"response.output_text.delta","item_id":"m","output_index":0,"content_index":0,"delta":"same"}`, `{"type":"response.content_part.done","item_id":"m","output_index":0,"content_index":0,"part":{"type":"output_text","text":"same"}}`, `{"type":"response.output_text.delta","item_id":"m","output_index":0,"content_index":1,"delta":"same"}`, `{"type":"response.completed","response":{"output":[{"id":"m","type":"message","content":[{"type":"output_text","text":"same"},{"type":"output_text","text":"same"}]}]}}`}, "same\n\nsame"},
+		{"items without output index", []string{`{"type":"response.output_item.done","item":{"id":"a","content":[{"type":"output_text","text":"same"}]}}`, `{"type":"response.output_item.done","item":{"id":"b","content":[{"type":"output_text","text":"same"}]}}`}, "same\n\nsame"},
+		{"completed only", []string{`{"type":"response.completed","response":{"output":[{"id":"a","content":[{"type":"output_text","text":"A\n"}]},{"id":"b","content":[{"type":"output_text","text":"\nB"}]}]}}`}, "A\n\nB"},
+		{"id only snapshot suffix", []string{`{"type":"response.output_text.delta","item_id":"a","delta":"he"}`, `{"type":"response.completed","response":{"output":[{"id":"a","content":[{"type":"output_text","text":"hello\n"}]}]}}`}, "hello\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var tracker accountTestResponseText
+			var text strings.Builder
+			for _, event := range tc.events {
+				tracker.consume(gjson.Parse(event), func(s string) { text.WriteString(s) })
+			}
+			require.Equal(t, tc.want, text.String())
+			imageRecorder := httptest.NewRecorder()
+			imageContext, _ := gin.CreateTestContext(imageRecorder)
+			baseContext, _ := gin.CreateTestContext(httptest.NewRecorder())
+			adapter := newAccountTestOpenAIImageResponseWriter(baseContext.Writer, imageContext, OpenAIImageProtocolResponses)
+			adapter.hasFinalImage = true
+			for _, event := range tc.events {
+				frame := "data: " + event + "\n\n"
+				for _, chunk := range []string{frame[:len(frame)/2], frame[len(frame)/2:]} {
+					_, err := adapter.Write([]byte(chunk))
+					require.NoError(t, err)
+				}
+			}
+			require.Equal(t, tc.want, collectAccountTestImageModeText(parseAccountTestImageModeEvents(t, imageRecorder.Body.String())))
+			// Ordinary Responses consumes the same boundaries and final snapshots.
+			r := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(r)
+			var stream strings.Builder
+			for _, event := range tc.events {
+				stream.WriteString("data: " + event + "\n\n")
+			}
+			stream.WriteString("data: {\"type\":\"response.completed\"}\n\n")
+			require.NoError(t, (&AccountTestService{}).processOpenAIStream(c, strings.NewReader(stream.String())))
+			require.Equal(t, tc.want, collectAccountTestImageModeText(parseAccountTestImageModeEvents(t, r.Body.String())))
+		})
+	}
+}
+
+func TestAccountTestResponseTextImageProgress(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	target, _ := gin.CreateTestContext(recorder)
+	upstream, _ := gin.CreateTestContext(httptest.NewRecorder())
+	upstream.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	upstream.Writer = newAccountTestOpenAIImageResponseWriter(upstream.Writer, target, OpenAIImageProtocolResponses)
+	writer := NewOpenAIResponsesImageProgressWriter(upstream, "gpt-image-2")
+
+	var want string
+	for i, stage := range []string{"正在准备", "准备会话", "正在上传参考图"} {
+		if i > 0 {
+			want += "\n"
+		}
+		want += stage
+		require.NoError(t, writer.EmitReasoningDelta(stage, false))
+		require.Equal(t, want, collectAccountTestImageModeText(parseAccountTestImageModeEvents(t, recorder.Body.String())), "stage text must appear before completion")
+		want += " 耗时: 12ms"
+		require.NoError(t, writer.EmitReasoningDelta(" 耗时: 12ms", true))
+		require.Equal(t, want, collectAccountTestImageModeText(parseAccountTestImageModeEvents(t, recorder.Body.String())))
+	}
+	require.NoError(t, writer.CloseReasoning())
+	require.Equal(t, want, collectAccountTestImageModeText(parseAccountTestImageModeEvents(t, recorder.Body.String())), "final snapshots must not repeat stage text")
+}
+
+func TestAccountTestResponseTextBuffersLaterPartUntilEarlierDone(t *testing.T) {
+	var tracker accountTestResponseText
+	var text strings.Builder
+	send := func(s string) { text.WriteString(s) }
+	tracker.consume(gjson.Parse(`{"type":"response.output_text.delta","content_index":0,"delta":"hel"}`), send)
+	require.Equal(t, "hel", text.String())
+	tracker.consume(gjson.Parse(`{"type":"response.output_text.delta","content_index":1,"delta":"B"}`), send)
+	require.Equal(t, "hel", text.String(), "later part must remain buffered while earlier snapshot can grow")
+	tracker.consume(gjson.Parse(`{"type":"response.output_text.done","content_index":0,"text":"hello"}`), send)
+	require.Equal(t, "hello\n\nB", text.String())
+}
+
+func TestAccountTestImagesPartialFinalFallback(t *testing.T) {
+	for _, prefix := range []string{"image_generation", "image_edit"} {
+		t.Run(prefix, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			target, _ := gin.CreateTestContext(recorder)
+			route, _ := gin.CreateTestContext(httptest.NewRecorder())
+			writer := newAccountTestOpenAIImageResponseWriter(route.Writer, target, OpenAIImageProtocolImages)
+			writer.Header().Set("Content-Type", "text/event-stream")
+			writer.consumeResponsesPayloadLocked([]byte(`{"type":"` + prefix + `.partial_image","b64_json":"b3JpZ2luYWw=","output_format":"png"}`))
+			require.False(t, writer.hasFinalImage)
+			require.False(t, writer.completed)
+			// A failed enhancement can return the original as the final artifact.
+			writer.consumeResponsesPayloadLocked([]byte(`{"type":"` + prefix + `.completed","b64_json":"b3JpZ2luYWw=","output_format":"png"}`))
+			require.True(t, writer.hasFinalImage)
+			require.True(t, writer.completed)
+			require.NoError(t, writer.finalize())
+			events := parseAccountTestImageModeEvents(t, recorder.Body.String())
+			require.Equal(t, 1, countAccountTestImageModeEvents(events, "image"))
+			require.Equal(t, 1, countAccountTestImageModeEvents(events, "test_complete"))
+		})
+	}
+}
+
+func TestBuildAccountTestOpenAIImageTask(t *testing.T) {
+	t.Run("images downstream", func(t *testing.T) {
+		task, body, err := buildAccountTestOpenAIImageTask(testAccountImageModeAPIKey(nil), "gpt-image-2", "draw a cat", OpenAIImageProtocolImages)
+		require.NoError(t, err)
+		require.Equal(t, OpenAIImageProtocolImages, task.Downstream)
+		require.Equal(t, openAIImagesGenerationsEndpoint, task.Endpoint)
+		require.Equal(t, "gpt-image-2", task.Model)
+		require.Equal(t, "draw a cat", task.Prompt)
+		require.False(t, task.Stream)
+		require.Equal(t, "b64_json", task.ResponseFormat)
+		require.Equal(t, "gpt-image-2", gjson.GetBytes(body, "model").String())
+		require.Equal(t, "draw a cat", gjson.GetBytes(body, "prompt").String())
+	})
+
+	t.Run("responses downstream", func(t *testing.T) {
+		task, body, err := buildAccountTestOpenAIImageTask(testAccountImageModeAPIKey(nil), "gpt-image-2", "draw a cat", OpenAIImageProtocolResponses)
+		require.NoError(t, err)
+		require.Equal(t, OpenAIImageProtocolResponses, task.Downstream)
+		require.Equal(t, "gpt-image-2", task.Model)
+		require.Equal(t, "draw a cat", task.Prompt)
+		require.True(t, task.Stream)
+		require.Equal(t, "image_generation", gjson.GetBytes(body, "tools.0.type").String())
+		require.Equal(t, "gpt-image-2", gjson.GetBytes(body, "tools.0.model").String())
+		require.Equal(t, "image_generation", gjson.GetBytes(body, "tool_choice.type").String())
+		require.Equal(t, "draw a cat", gjson.GetBytes(body, "input.0.content.0.text").String())
+	})
+
+	for _, downstream := range []OpenAIImageProtocol{OpenAIImageProtocolImages, OpenAIImageProtocolResponses} {
+		t.Run("account mapped image alias "+string(downstream), func(t *testing.T) {
+			account := testAccountImageModeAPIKey(nil)
+			account.Credentials["model_mapping"] = map[string]any{"customer-art": "gpt-image-2"}
+			task, body, err := buildAccountTestOpenAIImageTask(account, "customer-art", "draw a cat", downstream)
+			require.NoError(t, err)
+			require.Equal(t, "customer-art", task.Model)
+			require.Equal(t, "customer-art", task.RequestModel)
+			require.Equal(t, "customer-art", gjson.GetBytes(body, "model").String())
+			if downstream == OpenAIImageProtocolImages {
+				require.Equal(t, OpenAIImagesCapabilityNative, task.ImagesCapability)
+			}
+		})
+
+		t.Run("firefly arbitrary model "+string(downstream), func(t *testing.T) {
+			account := &Account{Platform: PlatformOpenAI, Type: AccountTypeFireFly}
+			task, _, err := buildAccountTestOpenAIImageTask(account, "imagen-4", "draw a cat", downstream)
+			require.NoError(t, err)
+			require.Equal(t, "imagen-4", task.Model)
+			require.Equal(t, downstream, task.Downstream)
+		})
+	}
+}
+
+func TestAccountImageWriterDefersSuccessUntilForwardCompletes(t *testing.T) {
+	for _, protocol := range []OpenAIImageProtocol{OpenAIImageProtocolImages, OpenAIImageProtocolResponses} {
+		t.Run(string(protocol), func(t *testing.T) {
+			r := httptest.NewRecorder()
+			target, _ := gin.CreateTestContext(r)
+			inner, _ := gin.CreateTestContext(httptest.NewRecorder())
+			w := newAccountTestOpenAIImageResponseWriter(inner.Writer, target, protocol)
+			w.Header().Set("Content-Type", "text/event-stream")
+			frame := `data: {"type":"image_generation.completed","b64_json":"aGVsbG8="}`
+			if protocol == OpenAIImageProtocolResponses {
+				frame = `data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"image_generation_call","result":"aGVsbG8="}]}}`
+			}
+			_, err := w.Write([]byte(frame + "\n\n"))
+			require.NoError(t, err)
+			require.NotContains(t, r.Body.String(), "test_complete")
+			w.fail("late forwarding failure")
+			require.ErrorContains(t, w.finalize(), "late forwarding failure")
+			require.NotContains(t, r.Body.String(), "test_complete")
+		})
+	}
+}
+
+func TestAccountTestServiceOpenAIImageLateForwardError(t *testing.T) {
+	for _, terminal := range []bool{false, true} {
+		t.Run(fmt.Sprintf("terminal_%v", terminal), func(t *testing.T) {
+			body := "data: {\"type\":\"image_generation.completed\",\"b64_json\":\"aGVsbG8=\"}\n\n"
+			if terminal {
+				body += "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n"
+			}
+			response := accountTestImageModeResponse("text/event-stream", body)
+			if terminal {
+				response.Body = io.NopCloser(io.MultiReader(strings.NewReader(body), iotest.ErrReader(io.ErrUnexpectedEOF)))
+			}
+			upstream := &accountTestImageModeUpstream{responses: []*http.Response{response}}
+			svc := &AccountTestService{httpUpstream: upstream}
+			events, err := runAccountTestImageMode(t, svc, testAccountImageModeOAuth("plus"), OpenAIImageProtocolResponses)
+			require.Error(t, err)
+			require.Len(t, upstream.requests, 1)
+			require.Equal(t, "/backend-api/codex/responses", upstream.requests[0].URL.Path)
+			require.Equal(t, 1, countAccountTestImageModeEvents(events, "image"))
+			require.Equal(t, 1, countAccountTestImageModeEvents(events, "error"))
+			require.Equal(t, 0, countAccountTestImageModeEvents(events, "test_complete"))
+		})
+	}
+}
+
+func TestAccountImageFormalEgress(t *testing.T) {
+	for _, mode := range []string{"generation", "reference", "upload", "mask_fidelity", "fallback_json", "images_sse", "responses_sse", "failure"} {
+		t.Run(mode, func(t *testing.T) {
+			account := testAccountImageModeOAuth("plus")
+			account.Credentials["model_mapping"] = map[string]any{"image-alias": "gpt-image-2", "gpt-image-2": "gpt-image-1"}
+			task := &OpenAIImageTask{Downstream: OpenAIImageProtocolImages, Model: "image-alias", RequestModel: "image-alias", Prompt: "draw", Endpoint: openAIImagesGenerationsEndpoint, N: 1}
+			response := accountTestImageModeResponse("application/json", `{"data":[{"b64_json":"aGVsbG8="}]}`)
+			if mode == "reference" || mode == "mask_fidelity" {
+				task.Endpoint = openAIImagesEditsEndpoint
+				task.InputImageURLs = []string{"https://example.com/reference.png"}
+			}
+			if mode == "upload" {
+				task.Endpoint = openAIImagesEditsEndpoint
+				task.Uploads = []OpenAIImagesUpload{{FieldName: "image", FileName: "reference.png", ContentType: "image/png", Data: testFireFlyPNGBytes(t)}}
+			}
+			if mode == "mask_fidelity" {
+				task.MaskImageURL = "https://example.com/mask.png"
+				task.InputFidelity = "high"
+			}
+			if mode == "images_sse" {
+				task.Stream = true
+				response = accountTestImageModeResponse("text/event-stream", "data: {\"type\":\"image_generation.completed\",\"b64_json\":\"aGVsbG8=\"}\n\n")
+			}
+			if mode == "responses_sse" {
+				task.Downstream = OpenAIImageProtocolResponses
+				task.Stream = true
+				response = accountTestImageModeResponse("text/event-stream", "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"image_generation_call\",\"result\":\"aGVsbG8=\"}]}}\n\n")
+			}
+			upstream := &accountTestImageModeUpstream{responses: []*http.Response{response}}
+			if mode == "fallback_json" {
+				missing := accountTestImageModeResponse("application/json", `{"error":{"message":"missing"}}`)
+				missing.StatusCode = 404
+				upstream.responses = []*http.Response{missing, accountTestImageModeResponse("text/event-stream", "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"image_generation_call\",\"result\":\"aGVsbG8=\"}]}}\n\n")}
+			}
+			if mode == "failure" {
+				response.StatusCode = 500
+			}
+			original := cloneOpenAIImageTask(task)
+			plan, err := planAccountTestOpenAIImageRoute(account, task)
+			require.NoError(t, err)
+			formal, err := PlanOpenAIImageRoute(OpenAIImageRoutePlanInput{Task: original, Account: account})
+			require.NoError(t, err)
+			require.Equal(t, formal, plan)
+			r := httptest.NewRecorder()
+			target, _ := gin.CreateTestContext(r)
+			innerRecorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(innerRecorder)
+			adapter := newAccountTestOpenAIImageResponseWriter(c.Writer, target, task.Downstream)
+			c.Writer = adapter
+			c.Request = httptest.NewRequest(http.MethodPost, task.Endpoint, nil)
+			gateway := &OpenAIGatewayService{httpUpstream: upstream}
+			_, err = gateway.ForwardOpenAIImageByRoute(c.Request.Context(), c, account, task, plan, "")
+			if mode == "failure" {
+				require.Error(t, err)
+				adapter.fail(err.Error())
+				require.Error(t, adapter.finalize())
+				require.NotContains(t, r.Body.String(), "test_complete")
+				return
+			}
+			require.NoError(t, err)
+			require.NotContains(t, r.Body.String(), "test_complete")
+			require.NoError(t, adapter.finalize())
+			require.Equal(t, original.Downstream, task.Downstream)
+			require.Equal(t, original.Stream, task.Stream)
+			require.Equal(t, original.Model, task.Model)
+			if task.Stream {
+				require.Contains(t, innerRecorder.Header().Get("Content-Type"), "text/event-stream")
+				if task.Downstream == OpenAIImageProtocolResponses {
+					require.Contains(t, innerRecorder.Body.String(), "response.completed")
+				} else {
+					require.Contains(t, innerRecorder.Body.String(), "image_generation.completed")
+				}
+			} else {
+				require.Contains(t, innerRecorder.Header().Get("Content-Type"), "application/json")
+				require.True(t, gjson.Valid(innerRecorder.Body.String()))
+				require.Equal(t, "aGVsbG8=", gjson.Get(innerRecorder.Body.String(), "data.0.b64_json").String())
+			}
+			if mode != "responses_sse" {
+				require.Equal(t, "/backend-api/codex/images/"+strings.TrimPrefix(task.Endpoint, "/v1/images/"), upstream.requests[0].URL.Path)
+				require.Equal(t, "gpt-image-2", gjson.GetBytes(upstream.bodies[0], "model").String())
+			}
+			if mode == "reference" {
+				require.Contains(t, string(upstream.bodies[0]), task.InputImageURLs[0])
+			}
+			if mode == "upload" {
+				require.Contains(t, string(upstream.bodies[0]), base64.StdEncoding.EncodeToString(task.Uploads[0].Data))
+			}
+			if mode == "mask_fidelity" {
+				require.Equal(t, task.MaskImageURL, gjson.GetBytes(upstream.bodies[0], "mask.image_url").String())
+				require.Equal(t, "high", gjson.GetBytes(upstream.bodies[0], "input_fidelity").String())
+			}
+			if mode == "fallback_json" {
+				require.Len(t, upstream.requests, 2)
+				require.Equal(t, "/backend-api/codex/responses", upstream.requests[1].URL.Path)
+				require.True(t, gjson.GetBytes(upstream.bodies[1], "stream").Bool())
+			} else {
+				require.Len(t, upstream.requests, 1)
+			}
+		})
+	}
+}
+
+func TestAccountImagePlannerReferenceRestrictionsMatchFormal(t *testing.T) {
+	for _, mode := range []string{"input_file", "preupload"} {
+		t.Run(mode, func(t *testing.T) {
+			account := testAccountImageModeOAuth("plus")
+			task := &OpenAIImageTask{Downstream: OpenAIImageProtocolImages, Model: "gpt-image-2", Endpoint: openAIImagesEditsEndpoint, Prompt: "edit"}
+			if mode == "input_file" {
+				task.referenceInputs = []openAIReferenceInput{{FieldName: "file", Value: "https://example.com/document.pdf"}}
+				task.HasMask = true
+			} else {
+				task.SetOpenAIImagePreuploadBinding(&OpenAIImagePreuploadBinding{AccountID: 99})
+			}
+			formal, formalErr := PlanOpenAIImageRoute(OpenAIImageRoutePlanInput{Task: task, Account: account})
+			require.NoError(t, formalErr)
+			actual, err := planAccountTestOpenAIImageRoute(account, task)
+			require.NoError(t, err)
+			require.Equal(t, formal, actual)
+			require.Equal(t, OpenAIImageProtocolResponses, actual.Upstream)
+			// Invalid tasks must retain the formal planner error even with references.
+			task.Model = "invalid-model"
+			_, formalErr = PlanOpenAIImageRoute(OpenAIImageRoutePlanInput{Task: task, Account: account})
+			require.Error(t, formalErr)
+			_, err = planAccountTestOpenAIImageRoute(account, task)
+			require.EqualError(t, err, formalErr.Error())
+			require.Equal(t, OpenAIImageProtocolImages, task.Downstream)
+			require.False(t, task.Stream)
+		})
+	}
+}
+
+func TestAccountImagePlannerPreservesRequest(t *testing.T) {
+	account := testAccountImageModeOAuth("plus")
+	task := &OpenAIImageTask{Downstream: OpenAIImageProtocolImages, Model: "gpt-image-2", Endpoint: openAIImagesEditsEndpoint, InputImageURLs: []string{"https://example.com/ref.png"}}
+	formal, err := PlanOpenAIImageRoute(OpenAIImageRoutePlanInput{Task: task, Account: account})
+	require.NoError(t, err)
+	actual, err := planAccountTestOpenAIImageRoute(account, task)
+	require.NoError(t, err)
+	require.Equal(t, formal, actual)
+	require.Equal(t, OpenAIImageProtocolImages, task.Downstream)
+	require.False(t, task.Stream)
+}
+
+func TestPlanAccountTestOpenAIImageBackendRoutePreservesTask(t *testing.T) {
+	for _, downstream := range []OpenAIImageProtocol{OpenAIImageProtocolImages, OpenAIImageProtocolResponses} {
+		for _, options := range []AccountTestOptions{{}, {ImageSize: "1536x1024", Quality: "high", OutputFormat: "png"}} {
+			t.Run(string(downstream)+"/"+options.ImageSize, func(t *testing.T) {
+				account := testAccountImageModeOAuth("free")
+				task, body, err := buildAccountTestOpenAIImageTask(account, "gpt-image-2", "draw a cat", downstream, options)
+				require.NoError(t, err)
+				if options.ImageSize == "" {
+					require.Equal(t, "auto", task.Size)
+					require.Equal(t, "auto", task.Quality)
+					require.Equal(t, "png", task.OutputFormat)
+				}
+				billingSize, billingQuality := "2048x1536", "medium"
+				task.originalSize, task.originalQuality, task.originalQualitySource = &billingSize, &billingQuality, "request"
+				upscale := false
+				task.imageUpscaleOverride, task.imageUpscaleSize = &upscale, "4K"
+				before := *task
+				plan, err := planAccountTestOpenAIImageRoute(account, task)
+				require.NoError(t, err)
+				require.Equal(t, OpenAIImageProtocolBackend, plan.Upstream)
+				require.Equal(t, OpenAIImagesCapabilityBasic, plan.ImagesCapability)
+				require.Equal(t, &before, task)
+				require.Equal(t, body, task.Body)
+				require.Equal(t, "2048x1536", task.imageInputSize())
+				require.Equal(t, &billingQuality, task.originalQuality)
+
+				prepared, err := PrepareOpenAIImageBackendRouteTask(task)
+				require.NoError(t, err)
+				require.Contains(t, prepared.Prompt, "Image size: "+task.Size)
+				require.Contains(t, prepared.Prompt, "Quality: "+task.Quality)
+				require.Equal(t, 1, strings.Count(prepared.Prompt, "Image size: "))
+				require.Equal(t, 1, strings.Count(prepared.Prompt, "Quality: "))
+				require.Equal(t, "2048x1536", prepared.imageInputSize())
+				require.Equal(t, &billingQuality, prepared.originalQuality)
+				require.Equal(t, task.imageUpscaleOverride, prepared.imageUpscaleOverride)
+				require.Equal(t, task.decodedPrompt, prepared.ToImagesRequest().decodedPrompt)
+				require.Equal(t, &before, task)
+			})
+		}
+	}
+}
+
+func TestPlanAccountTestOpenAIImageBackendRouteRejectsParameters(t *testing.T) {
+	for _, downstream := range []OpenAIImageProtocol{OpenAIImageProtocolImages, OpenAIImageProtocolResponses} {
+		t.Run(string(downstream)+"/multiple images", func(t *testing.T) {
+			account := testAccountImageModeOAuth("free")
+			task, _, err := buildAccountTestOpenAIImageTask(account, "gpt-image-2", "draw", downstream)
+			require.NoError(t, err)
+			task.N = 2
+			_, err = planAccountTestOpenAIImageRoute(account, task)
+			if downstream == OpenAIImageProtocolResponses {
+				require.ErrorContains(t, err, "only one image per request")
+			} else {
+				require.ErrorContains(t, err, "n=2")
+			}
+		})
+		for _, count := range []int{openAIImagesMaxTranscodedReferenceInputs, openAIImagesMaxTranscodedReferenceInputs + 1} {
+			t.Run(fmt.Sprintf("%s/references=%d", downstream, count), func(t *testing.T) {
+				account := testAccountImageModeOAuth("free")
+				task, _, err := buildAccountTestOpenAIImageTask(account, "gpt-image-2", "draw", downstream)
+				require.NoError(t, err)
+				for index := 0; index < count; index++ {
+					task.InputImageURLs = append(task.InputImageURLs, fmt.Sprintf("https://example.com/ref-%d.png", index))
+				}
+				before := *task
+				_, err = planAccountTestOpenAIImageRoute(account, task)
+				if count > openAIImagesMaxTranscodedReferenceInputs {
+					require.ErrorContains(t, err, "reference inputs")
+				} else {
+					require.NoError(t, err)
+				}
+				require.Equal(t, &before, task)
+			})
+		}
+	}
+}
+
+func TestPlanAccountTestOpenAIImageRouteMatrix(t *testing.T) {
+	seedream := testAccountImageModeAPIKey([]any{"seedream", "chat_completions"})
+	seedream.Credentials["model_mapping"] = map[string]any{"gpt-image-2": "doubao-seedream-5-0-pro-260628"}
+	tests := []struct {
+		name       string
+		account    *Account
+		model      string
+		downstream OpenAIImageProtocol
+		upstream   OpenAIImageProtocol
+	}{
+		{name: "api key images native", account: testAccountImageModeAPIKey(nil), model: "gpt-image-2", downstream: OpenAIImageProtocolImages, upstream: OpenAIImageProtocolImages},
+		{name: "api key responses native", account: testAccountImageModeAPIKey(nil), model: "gpt-image-2", downstream: OpenAIImageProtocolResponses, upstream: OpenAIImageProtocolResponses},
+		{name: "api key images converted to responses", account: testAccountImageModeAPIKey([]any{"chat_completions"}), model: "gpt-image-2", downstream: OpenAIImageProtocolImages, upstream: OpenAIImageProtocolResponses},
+		{name: "api key responses converted to images", account: testAccountImageModeAPIKey([]any{"images_generations"}), model: "gpt-image-2", downstream: OpenAIImageProtocolResponses, upstream: OpenAIImageProtocolImages},
+		{name: "oauth paid native images", account: testAccountImageModeOAuth("plus"), model: "gpt-image-2", downstream: OpenAIImageProtocolImages, upstream: OpenAIImageProtocolImages},
+		{name: "oauth paid responses native", account: testAccountImageModeOAuth("plus"), model: "gpt-image-2", downstream: OpenAIImageProtocolResponses, upstream: OpenAIImageProtocolResponses},
+		{name: "oauth free images converted to backend", account: testAccountImageModeOAuth("free"), model: "gpt-image-2", downstream: OpenAIImageProtocolImages, upstream: OpenAIImageProtocolBackend},
+		{name: "oauth free responses converted to backend", account: testAccountImageModeOAuth("free"), model: "gpt-image-2", downstream: OpenAIImageProtocolResponses, upstream: OpenAIImageProtocolBackend},
+		{name: "seedream images", account: seedream, model: "gpt-image-2", downstream: OpenAIImageProtocolImages, upstream: OpenAIImageProtocolImages},
+		{name: "seedream responses prefers images", account: seedream, model: "gpt-image-2", downstream: OpenAIImageProtocolResponses, upstream: OpenAIImageProtocolImages},
+		{name: "excel images", account: excelImageAccountFixture(), model: "gpt-image-2", downstream: OpenAIImageProtocolImages, upstream: OpenAIImageProtocolExcel},
+		{name: "excel responses", account: excelImageAccountFixture(), model: "gpt-image-2", downstream: OpenAIImageProtocolResponses, upstream: OpenAIImageProtocolExcel},
+		{name: "firefly images native", account: &Account{Platform: PlatformOpenAI, Type: AccountTypeFireFly}, model: "imagen-4", downstream: OpenAIImageProtocolImages, upstream: OpenAIImageProtocolFireFly},
+		{name: "firefly responses converted", account: &Account{Platform: PlatformOpenAI, Type: AccountTypeFireFly}, model: "imagen-4", downstream: OpenAIImageProtocolResponses, upstream: OpenAIImageProtocolFireFly},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			task, _, err := buildAccountTestOpenAIImageTask(test.account, test.model, "draw a cat", test.downstream)
+			require.NoError(t, err)
+			plan, err := planAccountTestOpenAIImageRoute(test.account, task)
+			require.NoError(t, err)
+			require.Equal(t, test.downstream, plan.Downstream)
+			require.Equal(t, test.upstream, plan.Upstream)
+		})
+	}
+}
+
+func TestAccountTestOpenAIImageResponseWriterMapsResponsesEvents(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	targetRecorder := httptest.NewRecorder()
+	target, _ := gin.CreateTestContext(targetRecorder)
+	target.Request = httptest.NewRequest(http.MethodPost, "/account/test", nil)
+
+	innerRecorder := httptest.NewRecorder()
+	inner, _ := gin.CreateTestContext(innerRecorder)
+	writer := newAccountTestOpenAIImageResponseWriter(inner.Writer, target, OpenAIImageProtocolResponses)
+
+	frames := []string{
+		"event: response.reasoning_summary_text.delta\ndata: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"preparing\"}\n\n",
+		"data: {\"type\":\"response.output_text.delta\",\"delta\":\"assistant text\"}\n\n",
+		"data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"ig_1\",\"type\":\"image_generation_call\",\"status\":\"completed\",\"result\":\"aGVsbG8=\",\"output_format\":\"png\"}}\n\n",
+		"data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"id\":\"ig_1\",\"type\":\"image_generation_call\",\"status\":\"completed\",\"result\":\"aGVsbG8=\",\"output_format\":\"png\"}]}}\n\n",
+		"data: [DONE]\n\n",
+	}
+	for _, frame := range frames {
+		midpoint := len(frame) / 2
+		_, err := writer.Write([]byte(frame[:midpoint]))
+		require.NoError(t, err)
+		_, err = writer.Write([]byte(frame[midpoint:]))
+		require.NoError(t, err)
+	}
+	require.NoError(t, writer.finalize())
+
+	events := parseAccountTestImageModeEvents(t, targetRecorder.Body.String())
+	require.Equal(t, 1, countAccountTestImageModeEvents(events, "test_complete"))
+	require.Equal(t, 0, countAccountTestImageModeEvents(events, "error"))
+	require.Equal(t, 1, countAccountTestImageModeEvents(events, "image"))
+	require.Contains(t, collectAccountTestImageModeText(events), "preparing")
+	require.Contains(t, collectAccountTestImageModeText(events), "assistant text")
+	require.Equal(t, "data:image/png;base64,aGVsbG8=", firstAccountTestImageModeEvent(events, "image").ImageURL)
+}
+
+func TestAccountTestOpenAIImageResponseWriterRequiresFinalImageAndTerminal(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	tests := []struct {
+		name   string
+		frames []string
+		want   string
+	}{
+		{
+			name: "partial image is not final output",
+			frames: []string{
+				`data: {"type":"response.image_generation_call.partial_image","partial_image_b64":"cGFydGlhbA==","output_format":"png"}` + "\n\n",
+				`data: {"type":"response.completed","response":{"status":"completed","output":[]}}` + "\n\n",
+			},
+			want: "No final image returned",
+		},
+		{
+			name: "final image without completed terminal",
+			frames: []string{
+				`data: {"type":"response.image_generation_call.completed","result":"ZmluYWw=","output_format":"png"}` + "\n\n",
+				"data: [DONE]\n\n",
+			},
+			want: "before a completed terminal event",
+		},
+		{
+			name: "assistant output without image",
+			frames: []string{
+				`data: {"type":"response.output_text.done","text":"no image generated"}` + "\n\n",
+				`data: {"type":"response.completed","response":{"status":"completed","output":[]}}` + "\n\n",
+			},
+			want: "No final image returned",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			targetRecorder := httptest.NewRecorder()
+			target, _ := gin.CreateTestContext(targetRecorder)
+			target.Request = httptest.NewRequest(http.MethodPost, "/account/test", nil)
+			innerRecorder := httptest.NewRecorder()
+			inner, _ := gin.CreateTestContext(innerRecorder)
+			writer := newAccountTestOpenAIImageResponseWriter(inner.Writer, target, OpenAIImageProtocolResponses)
+
+			for _, frame := range test.frames {
+				_, err := writer.Write([]byte(frame))
+				require.NoError(t, err)
+			}
+			require.ErrorContains(t, writer.finalize(), test.want)
+
+			events := parseAccountTestImageModeEvents(t, targetRecorder.Body.String())
+			require.Equal(t, 0, countAccountTestImageModeEvents(events, "test_complete"))
+			require.Equal(t, 1, countAccountTestImageModeEvents(events, "error"))
+		})
+	}
+}
+
+func TestAccountTestOpenAIImageResponseWriterSerializesWriteAndFlush(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	targetRecorder := httptest.NewRecorder()
+	target, _ := gin.CreateTestContext(targetRecorder)
+	innerRecorder := httptest.NewRecorder()
+	inner, _ := gin.CreateTestContext(innerRecorder)
+	detector := &accountTestSynchronizedResponseWriter{ResponseWriter: inner.Writer}
+	writer := newAccountTestOpenAIImageResponseWriter(detector, target, OpenAIImageProtocolResponses)
+
+	var wg sync.WaitGroup
+	for range 20 {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, _ = writer.Write([]byte(":\n\n"))
+		}()
+		go func() {
+			defer wg.Done()
+			writer.Flush()
+		}()
+	}
+	wg.Wait()
+	require.False(t, detector.raced.Load())
+}
+
+func TestAccountTestOpenAIImageResponseWriterMapsFormalProgressAndBackendText(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("progress and image", func(t *testing.T) {
+		targetRecorder := httptest.NewRecorder()
+		target, _ := gin.CreateTestContext(targetRecorder)
+		target.Request = httptest.NewRequest(http.MethodPost, "/account/test", nil)
+		innerRecorder := httptest.NewRecorder()
+		inner, _ := gin.CreateTestContext(innerRecorder)
+		adapter := newAccountTestOpenAIImageResponseWriter(inner.Writer, target, OpenAIImageProtocolResponses)
+		inner.Writer = adapter
+		inner.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		progress := NewOpenAIResponsesImageProgressWriter(inner, "gpt-image-2")
+		inner.Request = inner.Request.WithContext(WithOpenAIResponsesImageProgressWriter(inner.Request.Context(), progress))
+
+		require.NoError(t, progress.EmitReasoning("acquiring session"))
+		require.NoError(t, WriteOpenAIImageResponsesEgress(inner, &OpenAIImageTask{
+			Downstream:     OpenAIImageProtocolResponses,
+			Model:          "gpt-image-2",
+			Stream:         true,
+			ResponseFormat: "b64_json",
+		}, &OpenAIImageResult{
+			Model: "gpt-image-2",
+			Images: []OpenAIImageArtifact{{
+				B64JSON:      "aGVsbG8=",
+				OutputFormat: "png",
+			}},
+		}))
+		require.NoError(t, adapter.finalize())
+
+		events := parseAccountTestImageModeEvents(t, targetRecorder.Body.String())
+		require.Contains(t, collectAccountTestImageModeText(events), "acquiring session")
+		require.Equal(t, 1, countAccountTestImageModeEvents(events, "image"))
+		require.Equal(t, 1, countAccountTestImageModeEvents(events, "test_complete"))
+	})
+
+	t.Run("backend assistant text without image is not success", func(t *testing.T) {
+		targetRecorder := httptest.NewRecorder()
+		target, _ := gin.CreateTestContext(targetRecorder)
+		target.Request = httptest.NewRequest(http.MethodPost, "/account/test", nil)
+		innerRecorder := httptest.NewRecorder()
+		inner, _ := gin.CreateTestContext(innerRecorder)
+		adapter := newAccountTestOpenAIImageResponseWriter(inner.Writer, target, OpenAIImageProtocolResponses)
+		inner.Writer = adapter
+		inner.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+
+		require.NoError(t, WriteOpenAIImageResponsesEgress(inner, &OpenAIImageTask{
+			Downstream: OpenAIImageProtocolResponses,
+			Model:      "gpt-image-2",
+			Stream:     true,
+		}, &OpenAIImageResult{
+			Model:         "gpt-image-2",
+			AssistantText: "backend assistant explanation",
+		}))
+		require.ErrorContains(t, adapter.finalize(), "No final image returned")
+
+		events := parseAccountTestImageModeEvents(t, targetRecorder.Body.String())
+		require.Contains(t, collectAccountTestImageModeText(events), "backend assistant explanation")
+		require.Equal(t, 0, countAccountTestImageModeEvents(events, "image"))
+		require.Equal(t, 0, countAccountTestImageModeEvents(events, "test_complete"))
+		require.Equal(t, 1, countAccountTestImageModeEvents(events, "error"))
+	})
+}
+
+func TestAccountTestOpenAIImageResponseWriterDeduplicatesFailure(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	targetRecorder := httptest.NewRecorder()
+	target, _ := gin.CreateTestContext(targetRecorder)
+	target.Request = httptest.NewRequest(http.MethodPost, "/account/test", nil)
+	innerRecorder := httptest.NewRecorder()
+	inner, _ := gin.CreateTestContext(innerRecorder)
+	writer := newAccountTestOpenAIImageResponseWriter(inner.Writer, target, OpenAIImageProtocolResponses)
+
+	_, err := writer.Write([]byte("data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"generation denied\"}}}\n\n"))
+	require.NoError(t, err)
+	_, err = writer.Write([]byte("data: {\"type\":\"error\",\"error\":{\"message\":\"duplicate\"}}\n\n"))
+	require.NoError(t, err)
+	require.ErrorContains(t, writer.finalize(), "generation denied")
+
+	events := parseAccountTestImageModeEvents(t, targetRecorder.Body.String())
+	require.Equal(t, 1, countAccountTestImageModeEvents(events, "error"))
+	require.Equal(t, 0, countAccountTestImageModeEvents(events, "test_complete"))
+	require.Equal(t, "generation denied", firstAccountTestImageModeEvent(events, "error").Error)
+}
+
+func TestAccountTestServiceOpenAIImageExplicitModesUseFormalRoutes(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("images downstream to images upstream", func(t *testing.T) {
+		upstream := &accountTestImageModeUpstream{responses: []*http.Response{accountTestImageModeResponse("application/json", `{"data":[{"b64_json":"aGVsbG8=","revised_prompt":"draw a cat"}]}`)}}
+		upstream.onRequest = func(req *http.Request) {
+			require.IsType(t, (func(string, int))(nil), req.Context().Value(openAIImageRouteObserverKey{}))
+			notifyOpenAIImageRoute(req.Context(), req.URL.Path, 0)
+			notifyOpenAIImageRoute(req.Context(), req.URL.Path, 0)
+		}
+		svc := &AccountTestService{httpUpstream: upstream}
+		account := testAccountImageModeAPIKey(nil)
+		events, err := runAccountTestImageMode(t, svc, account, OpenAIImageProtocolImages)
+		require.NoError(t, err)
+		require.Len(t, upstream.requests, 1)
+		require.Equal(t, "/v1/images/generations", upstream.requests[0].URL.Path)
+		statusText := collectAccountTestImageModeStatusText(events)
+		require.Contains(t, statusText, "请求协议: "+openAIImagesGenerationsEndpoint)
+		require.Contains(t, statusText, "上游协议: "+openAIImagesGenerationsEndpoint)
+		require.Equal(t, 1, strings.Count(statusText, "上游协议: "))
+		require.NotContains(t, statusText, "图片上游路由")
+		require.Equal(t, "gpt-image-2", gjson.GetBytes(upstream.bodies[0], "model").String())
+		require.Equal(t, "draw a cat", gjson.GetBytes(upstream.bodies[0], "prompt").String())
+		require.Equal(t, 1, countAccountTestImageModeEvents(events, "image"))
+		require.Equal(t, 1, countAccountTestImageModeEvents(events, "test_complete"))
+	})
+
+	t.Run("images downstream applies arbitrary provider account mapping", func(t *testing.T) {
+		upstream := &accountTestImageModeUpstream{responses: []*http.Response{accountTestImageModeResponse("application/json", `{"data":[{"b64_json":"aGVsbG8="}]}`)}}
+		svc := &AccountTestService{httpUpstream: upstream}
+		account := testAccountImageModeAPIKey(nil)
+		account.Credentials["base_url"] = "https://ark.example.test/api/v3"
+		account.Credentials["model_mapping"] = map[string]any{
+			"gpt-image-2": "doubao-seedream-5-0-pro-260628",
+		}
+
+		events, err := runAccountTestImageMode(t, svc, account, OpenAIImageProtocolImages)
+		require.NoError(t, err)
+		require.Len(t, upstream.requests, 1)
+		require.Equal(t, "/api/v3/images/generations", upstream.requests[0].URL.Path)
+		require.Equal(t, "doubao-seedream-5-0-pro-260628", gjson.GetBytes(upstream.bodies[0], "model").String())
+		require.Equal(t, 1, countAccountTestImageModeEvents(events, "image"))
+		require.Equal(t, 1, countAccountTestImageModeEvents(events, "test_complete"))
+	})
+
+	t.Run("responses downstream to responses upstream with split mappings", func(t *testing.T) {
+		upstream := &accountTestImageModeUpstream{responses: []*http.Response{accountTestImageModeResponse("text/event-stream", strings.Join([]string{
+			`data: {"type":"response.reasoning_summary_text.delta","delta":"thinking"}`,
+			``,
+			`data: {"type":"response.output_text.delta","delta":"assistant"}`,
+			``,
+			`data: {"type":"response.output_item.done","item":{"id":"ig_1","type":"image_generation_call","status":"completed","result":"aGVsbG8=","output_format":"png"}}`,
+			``,
+			`data: {"type":"response.completed","response":{"status":"completed","output":[]}}`,
+			``,
+			`data: [DONE]`,
+			``,
+		}, "\n"))}}
+		settingRepo := &accountTestImageModeSettingRepo{values: map[string]string{
+			SettingKeyOpenAIImageResponsesModelMappingConfig: `{"default_model":"gpt-5.4-mini","model_mapping":{"gpt-image-2":"gpt-5.9-image-orchestrator"}}`,
+		}}
+		svc := &AccountTestService{
+			httpUpstream:   upstream,
+			settingService: &SettingService{settingRepo: settingRepo},
+		}
+		account := testAccountImageModeAPIKey(nil)
+		account.Credentials["model_mapping"] = map[string]any{"gpt-image-2": "gpt-image-1.5"}
+		events, err := runAccountTestImageMode(t, svc, account, OpenAIImageProtocolResponses)
+		require.NoError(t, err)
+		require.Len(t, upstream.requests, 1)
+		require.Equal(t, "/v1/responses", upstream.requests[0].URL.Path)
+		require.Contains(t, collectAccountTestImageModeStatusText(events), "上游协议: "+openAIImageResponsesUpstreamEndpoint)
+		require.Equal(t, "gpt-5.9-image-orchestrator", gjson.GetBytes(upstream.bodies[0], "model").String())
+		require.Equal(t, "gpt-image-1.5", gjson.GetBytes(upstream.bodies[0], "tools.0.model").String())
+		require.Equal(t, "image_generation", gjson.GetBytes(upstream.bodies[0], "tool_choice.type").String())
+		require.Equal(t, "draw a cat", gjson.GetBytes(upstream.bodies[0], "input.0.content.0.text").String())
+		require.Contains(t, collectAccountTestImageModeText(events), "thinking")
+		require.Contains(t, collectAccountTestImageModeText(events), "assistant")
+		require.Equal(t, 1, countAccountTestImageModeEvents(events, "image"))
+		require.Equal(t, 1, countAccountTestImageModeEvents(events, "test_complete"))
+	})
+
+	t.Run("responses downstream falls back to images upstream", func(t *testing.T) {
+		upstream := &accountTestImageModeUpstream{responses: []*http.Response{accountTestImageModeResponse("application/json", `{"data":[{"b64_json":"aGVsbG8="}]}`)}}
+		svc := &AccountTestService{httpUpstream: upstream}
+		account := testAccountImageModeAPIKey([]any{"images_generations"})
+		events, err := runAccountTestImageMode(t, svc, account, OpenAIImageProtocolResponses)
+		require.NoError(t, err)
+		require.Len(t, upstream.requests, 1)
+		require.Equal(t, "/v1/images/generations", upstream.requests[0].URL.Path)
+		require.Contains(t, collectAccountTestImageModeStatusText(events), "上游协议: "+openAIImagesGenerationsEndpoint)
+		require.Equal(t, 1, countAccountTestImageModeEvents(events, "image"))
+		require.Equal(t, 1, countAccountTestImageModeEvents(events, "test_complete"))
+	})
+
+	t.Run("images downstream converts to responses upstream", func(t *testing.T) {
+		upstream := &accountTestImageModeUpstream{responses: []*http.Response{accountTestImageModeResponse("text/event-stream", strings.Join([]string{
+			`data: {"type":"response.output_item.done","item":{"id":"ig_1","type":"image_generation_call","status":"completed","result":"aGVsbG8=","output_format":"png"}}`,
+			``,
+			`data: {"type":"response.completed","response":{"status":"completed","output":[]}}`,
+			``,
+			`data: [DONE]`,
+			``,
+		}, "\n"))}}
+		svc := &AccountTestService{httpUpstream: upstream}
+		account := testAccountImageModeAPIKey([]any{"chat_completions"})
+		events, err := runAccountTestImageMode(t, svc, account, OpenAIImageProtocolImages)
+		require.NoError(t, err)
+		require.Len(t, upstream.requests, 1)
+		require.Equal(t, "/v1/responses", upstream.requests[0].URL.Path)
+		require.Contains(t, collectAccountTestImageModeStatusText(events), "上游协议: "+openAIImageResponsesUpstreamEndpoint)
+		require.Equal(t, 1, countAccountTestImageModeEvents(events, "image"))
+		require.Equal(t, 1, countAccountTestImageModeEvents(events, "test_complete"))
+	})
+}
+
+func TestAccountTestServiceOpenAIImageDefaultOAuthUsesNativeImages(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	upstream := &accountTestImageModeUpstream{responses: []*http.Response{accountTestImageModeResponse("application/json", `{"data":[{"b64_json":"aGVsbG8=","output_format":"png"}]}`)}}
+	svc := &AccountTestService{httpUpstream: upstream}
+	account := testAccountImageModeOAuth("plus")
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/102/test", nil)
+
+	err := svc.testOpenAIAccountConnection(c, account, "gpt-image-2", "draw a default cat", AccountTestModeDefault)
+	require.NoError(t, err)
+	require.Len(t, upstream.requests, 1)
+	require.Equal(t, "/backend-api/codex/images/generations", upstream.requests[0].URL.Path)
+
+	events := parseAccountTestImageModeEvents(t, recorder.Body.String())
+	statusText := collectAccountTestImageModeStatusText(events)
+	require.Contains(t, statusText, "请求协议: /v1/images/generations")
+	require.Contains(t, statusText, "上游协议: /backend-api/codex/images/generations")
+	require.Equal(t, 1, strings.Count(statusText, "上游协议: "))
+	require.NotContains(t, statusText, "图片上游路由")
+	require.Equal(t, 1, countAccountTestImageModeEvents(events, "image"))
+	require.Equal(t, 1, countAccountTestImageModeEvents(events, "test_complete"))
+}
+
+func TestAccountTestServiceOpenAIImageAPIKeyAliasMappedOnce(t *testing.T) {
+	upstream := &accountTestImageModeUpstream{responses: []*http.Response{accountTestImageModeResponse("application/json", `{"data":[{"b64_json":"aGVsbG8="}]}`)}}
+	svc := &AccountTestService{httpUpstream: upstream}
+	account := testAccountImageModeAPIKey(nil)
+	account.Credentials["model_mapping"] = map[string]any{"image-alias": "gpt-image-2", "gpt-image-2": "gpt-image-1"}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("POST", "/test", nil)
+	require.NoError(t, svc.testOpenAIAccountConnection(c, account, "image-alias", "draw", AccountTestModeDefault))
+	require.Len(t, upstream.requests, 1)
+	require.Equal(t, "gpt-image-2", gjson.GetBytes(upstream.bodies[0], "model").String())
+	require.Equal(t, "/v1/images/generations", upstream.requests[0].URL.Path)
+}
+
+func TestAccountTestServiceOpenAIImageInjectedGatewayFallback(t *testing.T) {
+	for _, status := range []int{404, 405} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			unavailable := accountTestImageModeResponse("application/json", `{"error":{"message":"unavailable"}}`)
+			unavailable.StatusCode = status
+			upstream := &accountTestImageModeUpstream{responses: []*http.Response{unavailable, accountTestImageModeResponse("application/json", `{"output":[{"type":"image_generation_call","result":"aGVsbG8=","output_format":"png"}]}`)}}
+			gateway := &OpenAIGatewayService{httpUpstream: upstream}
+			svc := &AccountTestService{openaiGatewayService: gateway}
+			require.Same(t, gateway, svc.newOpenAIImageTestGateway())
+			account := testAccountImageModeOAuth("plus")
+			account.Credentials["model_mapping"] = map[string]any{"image-alias": "gpt-image-2", "gpt-image-2": "gpt-image-1"}
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest("POST", "/test", nil)
+			err := svc.testOpenAIAccountConnection(c, account, "image-alias", "draw", AccountTestModeDefault)
+			require.NoError(t, err)
+			require.Len(t, upstream.requests, 2)
+			require.Equal(t, "gpt-image-2", gjson.GetBytes(upstream.bodies[0], "model").String())
+			require.Equal(t, "gpt-image-2", gjson.GetBytes(upstream.bodies[1], "tools.0.model").String())
+			events := parseAccountTestImageModeEvents(t, recorder.Body.String())
+			statusText := collectAccountTestImageModeStatusText(events)
+			require.Equal(t, "/backend-api/codex/images/generations", upstream.requests[0].URL.Path)
+			require.Equal(t, "/backend-api/codex/responses", upstream.requests[1].URL.Path)
+			require.Contains(t, statusText, "请求协议: "+openAIImagesGenerationsEndpoint)
+			require.Contains(t, statusText, "上游协议: "+upstream.requests[0].URL.Path)
+			require.Equal(t, 1, strings.Count(statusText, "上游协议: "))
+			require.NotContains(t, statusText, "图片上游路由")
+			require.Equal(t, 1, countAccountTestImageModeEvents(events, "image"))
+			require.Equal(t, "data:image/png;base64,aGVsbG8=", firstAccountTestImageModeEvent(events, "image").ImageURL)
+			require.Equal(t, 1, countAccountTestImageModeEvents(events, "test_complete"))
+			require.Zero(t, countAccountTestImageModeEvents(events, "error"))
+		})
+	}
+}
+
+func TestAccountTestServiceOpenAIImageGatewayCarriesProductionAuthDependencies(t *testing.T) {
+	provider := &OpenAITokenProvider{}
+	invalidator := &accountTestImageModeWSInvalidator{}
+	svc := &AccountTestService{
+		openAITokenProvider: provider,
+		agentIdentityWS:     invalidator,
+	}
+
+	gateway := svc.newOpenAIImageTestGateway()
+	require.Same(t, provider, gateway.openAITokenProvider)
+	require.Same(t, invalidator, gateway.agentIdentityWS)
+	require.Same(t, invalidator, gateway.agentIdentityWSInvalidator())
+}
+
+type accountTestBackendImageRepo struct {
+	chatgptInitProbeRepoStub
+	account *Account
+}
+
+func (r *accountTestBackendImageRepo) GetByID(_ context.Context, _ int64) (*Account, error) {
+	return r.account, nil
+}
+
+func TestAccountTestConnectionOpenAIImageBackend(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	// These subtests replace a global factory and must remain serial. The
+	// shared mock transport rejects every unmatched URL instead of using the network.
+	for _, mode := range []string{AccountTestModeImage, AccountTestModeImageResponses} {
+		for _, test := range []struct {
+			name      string
+			options   AccountTestOptions
+			remaining int
+			blocked   bool
+			status    int
+			parameter string
+		}{
+			{name: "normalized defaults", remaining: 20},
+			{name: "size and quality", options: AccountTestOptions{ImageSize: "1536x1024", Quality: "high"}, remaining: 20},
+			{name: "nine remaining for one image", remaining: 9},
+			{name: "jpeg rejected", options: AccountTestOptions{OutputFormat: "jpeg"}, parameter: "output_format=jpeg"},
+			{name: "webp rejected", options: AccountTestOptions{OutputFormat: "webp"}, parameter: "output_format=webp"},
+			{name: "local quota precheck", blocked: true},
+			{name: "upstream 429", remaining: 20, status: http.StatusTooManyRequests},
+		} {
+			t.Run(mode+"/"+test.name, func(t *testing.T) {
+				account := testAccountImageModeOAuth("free")
+				account.Type, account.Status, account.Schedulable = AccountTypeWeb, StatusActive, true
+				account.Credentials["access_token"] = "backend-admin-access-private"
+				account.Credentials["session"] = map[string]any{"cookie_header": "session=backend-admin-cookie-private"}
+				account.Extra["openai_device_id"] = "backend-admin-device-private"
+				account.Extra["openai_session_id"] = "backend-admin-session-private"
+				repo := &accountTestBackendImageRepo{account: account}
+				reset := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+				initResponse := map[string]any{
+					"type":            "conversation_detail_metadata",
+					"limits_progress": []any{map[string]any{"feature_name": "image_gen", "remaining": test.remaining, "reset_after": reset}},
+				}
+				if test.blocked {
+					initResponse["blocked_features"] = []any{map[string]any{
+						"name": "image_gen", "resets_after": reset, "description": "fixture image quota exhausted",
+					}}
+				}
+				initBody := marshalOpenAIImagesTestJSON(t, initResponse)
+				client, _ := newOpenAIImageBackendSuccessClient(t, openAIImageBackendTestConversationSSE(false, "conv_backend"))
+				var mu sync.Mutex
+				calls := make(map[string]int)
+				var prepareBody, conversationBody []byte
+				client.GetTransport().WrapRoundTripFunc(func(base http.RoundTripper) req.HttpRoundTripFunc {
+					return func(request *http.Request) (*http.Response, error) {
+						var body []byte
+						if request.Body != nil {
+							var err error
+							body, err = io.ReadAll(request.Body)
+							if err != nil {
+								return nil, err
+							}
+							_ = request.Body.Close()
+							request.Body = io.NopCloser(bytes.NewReader(body))
+						}
+						mu.Lock()
+						calls[request.URL.String()]++
+						switch request.URL.String() {
+						case openAIChatGPTConversationPrepareURL:
+							prepareBody = append([]byte(nil), body...)
+						case openAIChatGPTConversationURL:
+							conversationBody = append([]byte(nil), body...)
+						}
+						mu.Unlock()
+						if request.URL.String() == openAIChatGPTConversationInitURL {
+							return newOpenAIImageTestHTTPResponse(request, http.StatusOK, nil, initBody), nil
+						}
+						if request.URL.String() == openAIChatGPTConversationURL && test.status != 0 {
+							require.Equal(t, "Bearer backend-admin-access-private", request.Header.Get("Authorization"))
+							require.Contains(t, request.Header.Get("Cookie"), "backend-admin-cookie-private")
+							require.Equal(t, "chat-token", request.Header.Get("openai-sentinel-chat-requirements-token"))
+							upstreamBody := marshalOpenAIImagesTestJSON(t, map[string]any{"error": map[string]any{
+								"message": "fixture upstream rate limit", "authorization": request.Header.Get("Authorization"),
+								"cookie": request.Header.Get("Cookie"), "sentinel_token": request.Header.Get("openai-sentinel-chat-requirements-token"),
+							}})
+							return newOpenAIImageTestHTTPResponse(request, test.status, nil, upstreamBody), nil
+						}
+						return base.RoundTrip(request)
+					}
+				})
+				withOpenAIWebBackendAPIClientFactory(t, func(string) (*req.Client, error) { return client, nil })
+				// Native protocol requests are captured locally too, so a route
+				// regression cannot accidentally contact a public upstream.
+				nativeUpstream := &accountTestImageModeUpstream{responses: []*http.Response{
+					{StatusCode: http.StatusBadGateway, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("unexpected native image route"))},
+				}}
+				svc := &AccountTestService{accountRepo: repo, httpUpstream: nativeUpstream}
+				recorder := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(recorder)
+				c.Request = httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/v1/admin/accounts/%d/test", account.ID), nil)
+				err := svc.TestAccountConnection(c, account.ID, "gpt-image-2", "draw a cat", mode, test.options)
+				events := parseAccountTestImageModeEvents(t, recorder.Body.String())
+				require.Empty(t, nativeUpstream.requests)
+				require.Equal(t, 1, countAccountTestImageModeEvents(events, "test_start"))
+				if test.parameter != "" {
+					require.ErrorContains(t, err, test.parameter)
+					require.Contains(t, firstAccountTestImageModeEvent(events, "error").Error, test.parameter)
+					require.Empty(t, calls)
+				} else if test.blocked {
+					require.Error(t, err)
+					var failover *UpstreamFailoverError
+					require.ErrorAs(t, err, &failover)
+					require.Equal(t, GatewayFailureOriginLocal, failover.Origin)
+					require.Equal(t, "chatgpt_init_precheck", failover.Phase)
+					require.Equal(t, GatewayFailureReason("blocked_feature"), failover.Reason)
+					require.Empty(t, failover.ResponseBody)
+					require.Empty(t, failover.ResponseHeaders)
+					resetAt, parseErr := time.Parse(time.RFC3339, reset)
+					require.NoError(t, parseErr)
+					require.Equal(t, resetAt, repo.modelUntil)
+					require.Equal(t, int32(1), atomic.LoadInt32(&repo.modelCalls))
+					if mode == AccountTestModeImageResponses {
+						require.Contains(t, collectAccountTestImageModeText(events), failover.ClientMessage)
+					}
+					errorEvent := firstAccountTestImageModeEvent(events, "error")
+					for _, detail := range []string{"本地配额预检", "feature=image_gen", "requested=1", "remaining=0", "reset=", "reason="} {
+						require.Contains(t, errorEvent.Error, detail)
+					}
+					require.Equal(t, failover.ClientMessage, errorEvent.Error)
+					require.Nil(t, errorEvent.ErrorResponseBody)
+					require.Zero(t, errorEvent.UpstreamStatusCode)
+					if errorEvent.UpstreamResponseReceived != nil {
+						require.False(t, *errorEvent.UpstreamResponseReceived)
+					}
+					require.Equal(t, 1, calls[openAIChatGPTConversationInitURL])
+					require.Zero(t, calls[openAIChatGPTConversationPrepareURL])
+					require.Zero(t, calls[openAIChatGPTConversationURL])
+				} else if test.status != 0 {
+					require.Error(t, err)
+					var failover *UpstreamFailoverError
+					require.ErrorAs(t, err, &failover)
+					require.Equal(t, GatewayFailureOriginUpstream, failover.Origin)
+					errorEvent := firstAccountTestImageModeEvent(events, "error")
+					require.Equal(t, http.StatusTooManyRequests, errorEvent.UpstreamStatusCode)
+					require.NotNil(t, errorEvent.UpstreamResponseReceived)
+					require.True(t, *errorEvent.UpstreamResponseReceived)
+					require.NotNil(t, errorEvent.ErrorResponseBody)
+					require.Contains(t, *errorEvent.ErrorResponseBody, "fixture upstream rate limit")
+					require.NotContains(t, *errorEvent.ErrorResponseBody, "backend-admin-access-private")
+					require.NotContains(t, *errorEvent.ErrorResponseBody, "backend-admin-cookie-private")
+					require.NotContains(t, *errorEvent.ErrorResponseBody, "backend-admin-device-private")
+					require.NotContains(t, *errorEvent.ErrorResponseBody, "chat-token")
+					require.Contains(t, *errorEvent.ErrorResponseBody, "[REDACTED]")
+					for _, secret := range []string{"backend-admin-access-private", "backend-admin-cookie-private", "backend-admin-device-private", "chat-token"} {
+						require.NotContains(t, recorder.Body.String(), secret)
+					}
+					require.False(t, errorEvent.ErrorResponseBodyTruncated)
+					require.Equal(t, 1, calls[openAIChatGPTConversationURL])
+				} else {
+					require.NoError(t, err)
+					require.Equal(t, 1, calls[openAIChatGPTConversationInitURL])
+					require.Equal(t, 1, calls[openAIChatGPTConversationPrepareURL])
+					require.Equal(t, 1, calls[openAIChatGPTConversationURL])
+					// Images keeps its decoded prompt, while Responses receives the
+					// adapter hints once. Preserve both established execution contracts.
+					expectedPrompt := "draw a cat"
+					if mode == AccountTestModeImageResponses {
+						size, quality := test.options.ImageSize, test.options.Quality
+						if size == "" {
+							size = "auto"
+						}
+						if quality == "" {
+							quality = "auto"
+						}
+						expectedPrompt += "\n\nImage size: " + size + "\nQuality: " + quality
+					}
+					require.Equal(t, expectedPrompt, gjson.GetBytes(prepareBody, "partial_query.content.parts.0").String())
+					require.Equal(t, expectedPrompt, gjson.GetBytes(conversationBody, "messages.0.content.parts.0").String())
+					require.Equal(t, 1, countAccountTestImageModeEvents(events, "image"))
+					require.Equal(t, 1, countAccountTestImageModeEvents(events, "test_complete"))
+					require.True(t, firstAccountTestImageModeEvent(events, "test_complete").Success)
+					require.Zero(t, countAccountTestImageModeEvents(events, "error"))
+					require.Contains(t, collectAccountTestImageModeStatusText(events), "上游协议: "+openAIImageBackendUpstreamEndpoint)
+					return
+				}
+				require.Equal(t, 1, countAccountTestImageModeEvents(events, "error"))
+				require.Zero(t, countAccountTestImageModeEvents(events, "test_complete"))
+				require.Zero(t, countAccountTestImageModeEvents(events, "image"))
+			})
+		}
+	}
+}
+
+func TestAccountTestConnectionOpenAIImageBackendActiveUnknownResetPersists(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	account := testAccountImageModeOAuth("free")
+	account.Type = AccountTypeWeb
+	now := time.Now().UTC()
+	account.Extra["chatgpt_blocked_image_gen_active"] = true
+	account.Extra["chatgpt_blocked_image_gen_resets_at"] = now.Add(-time.Hour).Format(time.RFC3339)
+	account.Extra["chatgpt_limits_image_gen_remaining"] = 0.0
+	account.Extra["chatgpt_limits_image_gen_reset_at"] = now.Add(-time.Hour).Format(time.RFC3339)
+	account.Extra["chatgpt_limits_image_gen_observed_at"] = now.Add(-2 * time.Hour).Format(time.RFC3339)
+	repo := &accountTestBackendImageRepo{account: account}
+	gateway := &OpenAIGatewayService{accountRepo: repo, chatgptInitProbeThrottle: newAccountWriteThrottle(time.Hour)}
+	svc := &AccountTestService{accountRepo: repo, openaiGatewayService: gateway}
+	var initCalls atomic.Int32
+	client := newOpenAIImageTestReqClient(t, func(request *http.Request) (*http.Response, error) {
+		switch request.URL.String() {
+		case openAIChatGPTStartURL:
+			return newOpenAIImageTestHTTPResponse(request, http.StatusOK, http.Header{"Content-Type": []string{"text/html"}}, nil), nil
+		case openAIChatGPTChatRequirementsURL:
+			return newOpenAIImageTestHTTPResponse(request, http.StatusOK, nil, []byte(`{"token":"chat-token","arkose":{"required":false},"proofofwork":{"required":false}}`)), nil
+		case openAIChatGPTConversationInitURL:
+			if initCalls.Add(1) == 1 {
+				return newOpenAIImageTestHTTPResponse(request, http.StatusOK, nil, []byte(`{"blocked_features":[{"name":"image_gen","title":"fixture active image quota"}]}`)), nil
+			}
+			return newOpenAIImageTestHTTPResponse(request, http.StatusServiceUnavailable, nil, []byte(`{"error":{"message":"init fixture unavailable"}}`)), nil
+		default:
+			t.Fatalf("unexpected backend request: %s %s", request.Method, request.URL.String())
+			return nil, fmt.Errorf("unexpected request")
+		}
+	})
+	withOpenAIWebBackendAPIClientFactory(t, func(string) (*req.Client, error) { return client, nil })
+	for _, attempt := range []string{"fresh init", "throttled init", "failed init"} {
+		t.Run(attempt, func(t *testing.T) {
+			if attempt == "throttled init" {
+				update := []byte(fmt.Sprintf(`{"type":"conversation_detail_metadata","limits_progress":[{"feature_name":"file_upload","remaining":9,"reset_after":%q}]}`, now.Add(time.Hour).Format(time.RFC3339)))
+				mergeAccountExtra(account, chatGPTLimitsProgressUpdates(update, time.Now()))
+			}
+			if attempt == "failed init" {
+				gateway.chatgptInitProbeThrottle = newAccountWriteThrottle(time.Hour)
+			}
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/102/test", nil)
+			err := svc.TestAccountConnection(c, account.ID, "gpt-image-2", "draw a cat", AccountTestModeImageResponses)
+			var failover *UpstreamFailoverError
+			require.ErrorAs(t, err, &failover)
+			require.Equal(t, GatewayFailureOriginLocal, failover.Origin)
+			require.Equal(t, "chatgpt_init_precheck", failover.Phase)
+			require.Contains(t, failover.ClientMessage, "reset=unknown")
+			require.Empty(t, failover.ResponseBody)
+			events := parseAccountTestImageModeEvents(t, recorder.Body.String())
+			require.Equal(t, 1, countAccountTestImageModeEvents(events, "error"))
+			require.Zero(t, countAccountTestImageModeEvents(events, "test_complete"))
+			errorEvent := firstAccountTestImageModeEvent(events, "error")
+			require.Equal(t, failover.ClientMessage, errorEvent.Error)
+			require.Nil(t, errorEvent.ErrorResponseBody)
+			require.Zero(t, errorEvent.UpstreamStatusCode)
+			if attempt == "failed init" {
+				require.Equal(t, int32(2), initCalls.Load())
+			} else {
+				require.Equal(t, int32(1), initCalls.Load())
+			}
+			require.Zero(t, atomic.LoadInt32(&repo.modelCalls), "unknown reset must not invent a cooldown")
+			value, present := account.Extra["chatgpt_blocked_image_gen_resets_at"]
+			require.True(t, present)
+			require.Nil(t, value)
+		})
+	}
+}
+
+func runAccountTestImageMode(t *testing.T, svc *AccountTestService, account *Account, downstream OpenAIImageProtocol) ([]TestEvent, error) {
+	t.Helper()
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/1/test", nil)
+	err := svc.testOpenAIImageByDownstream(c, c.Request.Context(), account, "gpt-image-2", "draw a cat", downstream)
+	return parseAccountTestImageModeEvents(t, recorder.Body.String()), err
+}
+
+func accountTestImageModeResponse(contentType, body string) *http.Response {
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{contentType}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+}
+
+func testAccountImageModeAPIKey(capabilities []any) *Account {
+	credentials := map[string]any{
+		"api_key":  "test-key",
+		"base_url": "https://image.example.test/v1",
+	}
+	if capabilities != nil {
+		credentials[openAIEndpointCapabilitiesCredentialKey] = capabilities
+	}
+	return &Account{
+		ID:          101,
+		Name:        "image-api-key",
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeAPIKey,
+		Credentials: credentials,
+		Concurrency: 1,
+	}
+}
+
+func testAccountImageModeOAuth(planType string) *Account {
+	return &Account{
+		ID:       102,
+		Name:     "image-oauth",
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Credentials: map[string]any{
+			"access_token": "test-token",
+			"plan_type":    planType,
+		},
+		Extra: map[string]any{openAIOAuthWebBackendEnabledExtraKey: true},
+	}
+}
+
+func parseAccountTestImageModeEvents(t *testing.T, body string) []TestEvent {
+	t.Helper()
+	var events []TestEvent
+	for _, line := range strings.Split(body, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		var event TestEvent
+		require.NoError(t, json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &event))
+		events = append(events, event)
+	}
+	return events
+}
+
+func countAccountTestImageModeEvents(events []TestEvent, eventType string) int {
+	count := 0
+	for _, event := range events {
+		if event.Type == eventType {
+			count++
+		}
+	}
+	return count
+}
+
+func firstAccountTestImageModeEvent(events []TestEvent, eventType string) TestEvent {
+	for _, event := range events {
+		if event.Type == eventType {
+			return event
+		}
+	}
+	return TestEvent{}
+}
+
+func collectAccountTestImageModeStatusText(events []TestEvent) string {
+	var text strings.Builder
+	for _, event := range events {
+		if event.Type == "status" {
+			text.WriteString(event.Text)
+		}
+	}
+	return text.String()
+}
+
+func collectAccountTestImageModeText(events []TestEvent) string {
+	var text strings.Builder
+	for _, event := range events {
+		if event.Type == "content" {
+			text.WriteString(event.Text)
+		}
+	}
+	return text.String()
+}

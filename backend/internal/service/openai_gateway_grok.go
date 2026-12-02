@@ -248,6 +248,7 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 		usage = &OpenAIUsage{}
 	}
 	reasoningEffort := extractOpenAIReasoningEffortFromBody(patchedBody, originalModel)
+	imageConfig, _ := resolveOpenAIResponsesImageBillingConfigDetailedFromBody(body, originalModel)
 	result := &OpenAIForwardResult{
 		RequestID:                     firstNonEmpty(resp.Header.Get("x-request-id"), resp.Header.Get("xai-request-id")),
 		UpstreamHeaders:               resp.Header,
@@ -258,6 +259,8 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 		UpstreamResponseModel:         observedUpstreamResponseModel(c),
 		UpstreamResponseModelConflict: observedUpstreamResponseModelConflict(c),
 		ReasoningEffort:               reasoningEffort,
+		ImageInputSize:                imageConfig.InputSize,
+		imageInputSizeCaptured:        true,
 		Stream:                        reqStream,
 		OpenAIWSMode:                  false,
 		ResponseHeaders:               resp.Header.Clone(),

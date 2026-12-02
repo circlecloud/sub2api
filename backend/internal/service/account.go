@@ -1040,6 +1040,9 @@ func (a *Account) OpenAICompactSupportKnown() (supported bool, known bool) {
 	if a == nil || !a.IsOpenAI() {
 		return false, false
 	}
+	if a.IsOpenAIBackendImageLogin() {
+		return false, true
+	}
 
 	switch a.GetOpenAICompactMode() {
 	case OpenAICompactModeForceOn:
@@ -2110,11 +2113,17 @@ func (a *Account) openAIEndpointCapabilitySet() (map[string]bool, bool) {
 	return result, true
 }
 
+type OpenAIImagesOAuthRoute string
+
 const (
 	OpenAIWebBackendRoute           OpenAIImagesOAuthRoute = "backend"
 	OpenAIImagesOAuthRouteBackend   OpenAIImagesOAuthRoute = OpenAIWebBackendRoute
 	OpenAIImagesOAuthRouteResponses OpenAIImagesOAuthRoute = "responses"
 )
+
+func normalizeOpenAIPlanType(raw string) string {
+	return strings.ToLower(strings.TrimSpace(raw))
+}
 
 func normalizedOpenAIPlanTypeCredential(credentials map[string]any, key string) string {
 	raw, ok := credentials[key].(string)
@@ -2122,6 +2131,28 @@ func normalizedOpenAIPlanTypeCredential(credentials map[string]any, key string) 
 		return ""
 	}
 	return normalizeOpenAIPlanType(raw)
+}
+
+func (a *Account) GetOpenAIPlanType() string {
+	if a == nil || !a.IsOpenAIOAuth() {
+		return ""
+	}
+	if planType := normalizedOpenAIPlanTypeCredential(a.Credentials, "plan_type"); planType != "" {
+		return planType
+	}
+	return normalizedOpenAIPlanTypeCredential(a.Credentials, "chatgpt_plan_type")
+}
+
+func (a *Account) IsOpenAIOAuthPaidImagePlan() bool {
+	if a == nil || a.IsOpenAISiwc() || a.Type != AccountTypeOAuth || !a.IsOpenAI() {
+		return false
+	}
+	switch a.GetOpenAIPlanType() {
+	case "plus", "team", "self_serve_business_prolite", "self_serve_business_pro", "pro", "chatgptpro", "prolite", "chatgptprolite", "k12":
+		return true
+	default:
+		return false
+	}
 }
 
 func (a *Account) ResolveOpenAIWebBackendRoute() OpenAIImagesOAuthRoute {
@@ -2140,20 +2171,33 @@ func (a *Account) ResolveOpenAIWebBackendRoute() OpenAIImagesOAuthRoute {
 	return OpenAIWebBackendRoute
 }
 
+func (a *Account) ResolveOpenAIImagesOAuthRoute() OpenAIImagesOAuthRoute {
+	return a.ResolveOpenAIWebBackendRoute()
+}
+
 func (a *Account) SupportsOpenAIImageCapability(capability OpenAIImagesCapability) bool {
 	if capability == "" {
 		return true
 	}
-	if !a.IsOpenAI() {
+	if a == nil || !a.IsOpenAI() {
 		return false
 	}
 	switch capability {
-	case OpenAIImagesCapabilityAPIKey:
-		return a.Type == AccountTypeAPIKey
-	case OpenAIImagesCapabilityBasic, OpenAIImagesCapabilityNative:
-		return a.Type == AccountTypeOAuth || a.Type == AccountTypeSetupToken || a.Type == AccountTypeAPIKey
+	case OpenAIImagesCapabilityBasic:
+		return a.Type == AccountTypeOAuth || a.Type == AccountTypeWeb || a.Type == AccountTypeSetupToken || a.Type == AccountTypeAPIKey
+	case OpenAIImagesCapabilityNative:
+		if a.IsOpenAIBackendImageLogin() {
+			return false
+		}
+		if a.IsOpenAIApiKey() || a.Type == AccountTypeSetupToken {
+			return true
+		}
+		if a.Type == AccountTypeOAuth {
+			return a.IsOpenAIOAuthPaidImagePlan()
+		}
+		return false
 	default:
-		return true
+		return !a.IsOpenAIBackendImageLogin()
 	}
 }
 

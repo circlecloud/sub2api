@@ -162,6 +162,11 @@ func (g *Group) IsSubscriptionType() bool {
 	return g.SubscriptionType == SubscriptionTypeSubscription
 }
 
+// IsImageTokenBillingEnabled reports whether image requests prefer real token usage.
+func (g *Group) IsImageTokenBillingEnabled() bool {
+	return g != nil && g.Extra.ImageTokenBillingEnabled != nil && *g.Extra.ImageTokenBillingEnabled
+}
+
 func (g *Group) NormalizeExtra() {
 	if g == nil {
 		return

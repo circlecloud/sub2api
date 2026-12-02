@@ -335,7 +335,7 @@ func TestAdminServiceBulkUpdateAccounts_NormalizesOpenAISettings(t *testing.T) {
 	require.Zero(t, result.LongContextInheritedCount)
 	require.Equal(t, 1, repo.bulkUpdateCalls)
 	require.Contains(t, repo.lastBulkUpdate.Credentials, openAIEndpointCapabilitiesCredentialKey)
-	require.Nil(t, repo.lastBulkUpdate.Credentials[openAIEndpointCapabilitiesCredentialKey])
+	require.Equal(t, []string{"chat_completions", "embeddings"}, repo.lastBulkUpdate.Credentials[openAIEndpointCapabilitiesCredentialKey])
 	require.Equal(t, true, repo.lastBulkUpdate.Extra[openAILongContextBillingEnabledKey])
 	require.Contains(t, repo.lastBulkUpdate.Extra, "openai_responses_mode")
 	require.Nil(t, repo.lastBulkUpdate.Extra["openai_responses_mode"])
@@ -391,6 +391,16 @@ func TestAdminServiceBulkUpdateAccounts_RejectsInvalidOpenAISettingValuesBeforeW
 		{name: "empty capabilities", credentials: map[string]any{openAIEndpointCapabilitiesCredentialKey: []any{}}, reason: "OPENAI_ENDPOINT_CAPABILITIES_INVALID"},
 		{name: "unknown capability", credentials: map[string]any{openAIEndpointCapabilitiesCredentialKey: []any{"responses"}}, reason: "OPENAI_ENDPOINT_CAPABILITIES_INVALID"},
 		{name: "capabilities type", credentials: map[string]any{openAIEndpointCapabilitiesCredentialKey: "chat_completions"}, reason: "OPENAI_ENDPOINT_CAPABILITIES_INVALID"},
+		{name: "empty string array", credentials: map[string]any{openAIEndpointCapabilitiesCredentialKey: []string{}}, reason: "OPENAI_ENDPOINT_CAPABILITIES_INVALID"},
+		{name: "empty map", credentials: map[string]any{openAIEndpointCapabilitiesCredentialKey: map[string]any{}}, reason: "OPENAI_ENDPOINT_CAPABILITIES_INVALID"},
+		{name: "empty boolean map", credentials: map[string]any{openAIEndpointCapabilitiesCredentialKey: map[string]bool{}}, reason: "OPENAI_ENDPOINT_CAPABILITIES_INVALID"},
+		{name: "non string item", credentials: map[string]any{openAIEndpointCapabilitiesCredentialKey: []any{"images_edits", true}}, reason: "OPENAI_ENDPOINT_CAPABILITIES_INVALID"},
+		{name: "unknown alongside images", credentials: map[string]any{openAIEndpointCapabilitiesCredentialKey: []string{"images_generations", "responses"}}, reason: "OPENAI_ENDPOINT_CAPABILITIES_INVALID"},
+		{name: "unknown map key false", credentials: map[string]any{openAIEndpointCapabilitiesCredentialKey: map[string]any{"seedance": true, "future_endpoint": false}}, reason: "OPENAI_ENDPOINT_CAPABILITIES_INVALID"},
+		{name: "unknown boolean map key", credentials: map[string]any{openAIEndpointCapabilitiesCredentialKey: map[string]bool{"images_edits": true, "responses": true}}, reason: "OPENAI_ENDPOINT_CAPABILITIES_INVALID"},
+		{name: "string boolean", credentials: map[string]any{openAIEndpointCapabilitiesCredentialKey: map[string]any{"images_edits": "false"}}, reason: "OPENAI_ENDPOINT_CAPABILITIES_INVALID"},
+		{name: "numeric boolean", credentials: map[string]any{openAIEndpointCapabilitiesCredentialKey: map[string]any{"images_edits": float64(1)}}, reason: "OPENAI_ENDPOINT_CAPABILITIES_INVALID"},
+		{name: "null boolean", credentials: map[string]any{openAIEndpointCapabilitiesCredentialKey: map[string]any{"seedance": true, "chat_completions": nil}}, reason: "OPENAI_ENDPOINT_CAPABILITIES_INVALID"},
 		{name: "responses mode", extra: map[string]any{"openai_responses_mode": "sometimes"}, reason: "OPENAI_RESPONSES_MODE_INVALID"},
 		{name: "responses type", extra: map[string]any{"openai_responses_mode": true}, reason: "OPENAI_RESPONSES_MODE_INVALID"},
 		{

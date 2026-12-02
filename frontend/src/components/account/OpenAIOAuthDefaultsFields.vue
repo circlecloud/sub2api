@@ -226,6 +226,8 @@ import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import Icon from '@/components/icons/Icon.vue'
 import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'
+import OpenAIImagesBackendToggle from '@/components/account/OpenAIImagesBackendToggle.vue'
+import Select from '@/components/common/Select.vue'
 import { useAppStore } from '@/stores'
 import type { SyncUpstreamPreviewParams } from '@/api/admin/accounts'
 import { createStableObjectKeyResolver } from '@/utils/stableObjectKey'
@@ -234,6 +236,13 @@ import {
   getModelCatalogPresets,
   isValidWildcardPattern
 } from '@/composables/useModelWhitelist'
+import {
+  OPENAI_WS_MODE_CTX_POOL,
+  OPENAI_WS_MODE_OFF,
+  OPENAI_WS_MODE_PASSTHROUGH,
+  resolveOpenAIWSModeHintKey,
+  type OpenAIWSMode
+} from '@/utils/openaiWsMode'
 
 interface ModelMapping {
   from: string
@@ -258,6 +267,15 @@ interface Props {
   syncCredentials?: SyncUpstreamPreviewParams
 }
 
+const props = withDefaults(defineProps<Props>(), {
+  accountType: 'oauth',
+  presetsFromCatalog: false,
+  openaiImagesBackendEnabled: false,
+  showImagesBackendToggle: false,
+  showPassthrough: true,
+  showWsMode: true,
+  showCodexOnly: true
+})
 const emit = defineEmits<{
   'update:openaiPassthroughEnabled': [value: boolean]
   'update:openaiResponsesWebSocketV2Mode': [value: OpenAIWSMode]
@@ -277,6 +295,21 @@ const openaiPassthroughEnabledModel = computed({
   set: (value: boolean) => emit('update:openaiPassthroughEnabled', value)
 })
 
+const openaiResponsesWebSocketV2ModeModel = computed({
+  get: () => props.openaiResponsesWebSocketV2Mode,
+  set: (value: OpenAIWSMode) => emit('update:openaiResponsesWebSocketV2Mode', value)
+})
+
+const codexCliOnlyEnabledModel = computed({
+  get: () => props.codexCliOnlyEnabled,
+  set: (value: boolean) => emit('update:codexCliOnlyEnabled', value)
+})
+
+const openaiImagesBackendEnabledModel = computed({
+  get: () => props.openaiImagesBackendEnabled === true,
+  set: (value: boolean) => emit('update:openaiImagesBackendEnabled', value)
+})
+
 const modelRestrictionModeModel = computed({
   get: () => props.modelRestrictionMode,
   set: (value: 'whitelist' | 'mapping') => emit('update:modelRestrictionMode', value)
@@ -286,6 +319,16 @@ const allowedModelsModel = computed({
   get: () => props.allowedModels,
   set: (value: string[]) => emit('update:allowedModels', value)
 })
+
+const wsModeOptions = computed(() => [
+  { value: OPENAI_WS_MODE_OFF, label: t('admin.accounts.openai.wsModeOff') },
+  { value: OPENAI_WS_MODE_CTX_POOL, label: t('admin.accounts.openai.wsModeCtxPool') },
+  { value: OPENAI_WS_MODE_PASSTHROUGH, label: t('admin.accounts.openai.wsModePassthrough') }
+])
+
+const wsModeHintKey = computed(() =>
+  resolveOpenAIWSModeHintKey(openaiResponsesWebSocketV2ModeModel.value)
+)
 
 const availableOpenAIModels = computed(() => props.availableModels ?? [])
 

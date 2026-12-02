@@ -3721,34 +3721,18 @@
         </div>
       </div>
 
-      <!-- OpenAI APIKey images: backfill b64_json from url -->
-      <div
-        v-if="form.platform === 'openai' && accountCategory === 'apikey'"
-        class="flex items-center justify-between gap-4 border-t border-gray-200 pt-4 dark:border-dark-600"
-      >
-        <div>
+      <div v-if="form.platform === 'openai' && accountCategory === 'apikey'" class="flex items-center justify-between gap-4 border-t border-gray-200 pt-4 dark:border-dark-600">
+        <div class="min-w-0 flex-1">
           <label class="input-label mb-0">{{ t('admin.accounts.openai.imagesUrlToB64Json') }}</label>
-          <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
-            {{ t('admin.accounts.openai.imagesUrlToB64JsonDesc') }}
-          </p>
+          <p class="input-hint">{{ t('admin.accounts.openai.imagesUrlToB64JsonDesc') }}</p>
         </div>
-        <button
-          type="button"
-          data-testid="openai-images-url-to-b64-json-toggle"
-          role="switch"
+        <button type="button" role="switch" data-testid="openai-images-url-to-b64-json-toggle"
           :aria-checked="openAIImagesUrlToB64JsonEnabled"
-          @click="openAIImagesUrlToB64JsonEnabled = !openAIImagesUrlToB64JsonEnabled"
-          :class="[
-            'relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2',
-            openAIImagesUrlToB64JsonEnabled ? 'bg-primary-600' : 'bg-gray-200 dark:bg-dark-600'
-          ]"
-        >
-          <span
-            :class="[
-              'pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out',
-              openAIImagesUrlToB64JsonEnabled ? 'translate-x-5' : 'translate-x-0'
-            ]"
-          />
+          :aria-label="t('admin.accounts.openai.imagesUrlToB64Json')"
+          class="relative inline-flex h-6 w-11 shrink-0 rounded-full border-2 border-transparent transition-colors focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2"
+          :class="openAIImagesUrlToB64JsonEnabled ? 'bg-primary-600' : 'bg-gray-200 dark:bg-dark-600'"
+          @click="openAIImagesUrlToB64JsonEnabled = !openAIImagesUrlToB64JsonEnabled">
+          <span class="h-5 w-5 rounded-full bg-white shadow transition-transform" :class="openAIImagesUrlToB64JsonEnabled ? 'translate-x-5' : 'translate-x-0'" />
         </button>
       </div>
 
@@ -4529,6 +4513,11 @@ import {
   providerNativeProtocols,
   providerRoutesByModel,
   resolveProviderAccountMode,
+  isOpenAITextAsImageEligible,
+  defaultOpenAIEndpointCapabilities,
+  normalizeOpenAIEndpointCapabilities,
+  enableOpenAIEndpointCapability,
+  serializeOpenAIEndpointCapabilities,
   validateHeaderOverrideRows,
   type CnAccountMode,
   type CnApiProtocol,
@@ -5190,7 +5179,8 @@ const openAIResponsesMode = ref<OpenAIResponsesMode>('auto')
 // Images 非流式响应缺 b64_json 时由网关下载 url 回填（仅 OpenAI API Key）。
 const openAIImagesUrlToB64JsonEnabled = ref(false)
 const openAIImageSizeTiers = ref<OpenAIImageSizeTier[]>([...OPENAI_IMAGE_SIZE_TIERS])
-const openAIEndpointCapabilities = ref<OpenAIEndpointCapability[]>(['chat_completions', 'embeddings'])
+const openAIImageSizeTiersEdited = ref(false)
+const openAIEndpointCapabilities = ref<OpenAIEndpointCapability[]>([...defaultOpenAIEndpointCapabilities])
 const openaiOAuthResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
 const openaiAPIKeyResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
 const codexCLIOnlyEnabled = ref(false)
@@ -5295,17 +5285,20 @@ const openAITextEndpointCapabilityLabel = computed(() => {
 const openAIEndpointCapabilityOptions = computed<{ value: OpenAIEndpointCapability; label: string }[]>(() => [
   { value: 'chat_completions', label: openAITextEndpointCapabilityLabel.value },
   { value: 'embeddings', label: t('admin.accounts.openai.capabilityEmbeddings') },
+  { value: 'images_generations', label: t('admin.accounts.openai.capabilityImagesGenerations') },
+  { value: 'images_edits', label: t('admin.accounts.openai.capabilityImagesEdits') },
+  { value: 'seedream', label: t('admin.accounts.openai.capabilitySeedream') },
   { value: 'seedance', label: 'Seedance (Ark)' }
 ])
 const openAITextGenerationCapabilityEnabled = computed(() =>
   openAIEndpointCapabilities.value.includes('chat_completions')
 )
 
-const normalizeOpenAIEndpointCapabilities = (values: OpenAIEndpointCapability[]) => {
-  const allowed: OpenAIEndpointCapability[] = ['chat_completions', 'embeddings', 'seedance']
-  const selected = allowed.filter((value) => values.includes(value))
-  return selected.length > 0 ? selected : ['chat_completions', 'embeddings'] as OpenAIEndpointCapability[]
-}
+const openAITextAsImageEligible = computed(() => isOpenAITextAsImageEligible(
+  form.platform, accountCategory.value === 'apikey' ? 'apikey' : form.type,
+  serializeOpenAIEndpointCapabilities(openAIEndpointCapabilities.value),
+  { openai_responses_mode: openAIResponsesMode.value }
+))
 
 const toggleOpenAIEndpointCapability = (capability: OpenAIEndpointCapability, event?: Event) => {
   if (openAIEndpointCapabilities.value.includes(capability)) {
@@ -5329,12 +5322,9 @@ const toggleOpenAIEndpointCapability = (capability: OpenAIEndpointCapability, ev
 }
 
 const applyOpenAIEndpointCapabilities = (credentials: Record<string, unknown>) => {
-  const capabilities = normalizeOpenAIEndpointCapabilities(openAIEndpointCapabilities.value)
-  if (capabilities.length === 2 && !capabilities.includes('seedance')) {
-    delete credentials.openai_capabilities
-    return
-  }
-  credentials.openai_capabilities = capabilities
+  credentials.openai_capabilities = serializeOpenAIEndpointCapabilities(
+    normalizeOpenAIEndpointCapabilities(openAIEndpointCapabilities.value)
+  )
 }
 
 function buildAntigravityExtra(): Record<string, unknown> | undefined {
@@ -5690,6 +5680,8 @@ watch(
 watch(
   () => form.platform,
   (newPlatform) => {
+    openAIImagesUrlToB64JsonEnabled.value = false
+    openAIEndpointCapabilities.value = [...defaultOpenAIEndpointCapabilities]
     // Reset base URL based on platform
     if (isMultiProtocolApiKeyPlatform(newPlatform)) {
       const mode = newPlatform === 'opencode_go' ? openCodeAccountMode.value : accountMode.value
@@ -5767,7 +5759,8 @@ watch(
       openaiPassthroughEnabled.value = false
       openaiPassthroughModelFilterEnabled.value = false
       openaiFlattenNamespacesEnabled.value = false
-      openAIEndpointCapabilities.value = ['chat_completions', 'embeddings']
+      openaiOAuthImagesBackendEnabled.value = false
+      openAIEndpointCapabilities.value = [...defaultOpenAIEndpointCapabilities]
       openaiOAuthResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
       openaiAPIKeyResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
       codexCLIOnlyEnabled.value = false
@@ -6427,11 +6420,13 @@ const resetForm = () => {
   openaiPassthroughEnabled.value = false
   openaiPassthroughModelFilterEnabled.value = false
   openaiFlattenNamespacesEnabled.value = false
+  openaiOAuthImagesBackendEnabled.value = false
+  openAIImagesEditsTextAsImage.value = false
   openAILongContextBillingEnabled.value = false
   openAILongContextBillingTouched.value = false
   openAICompactMode.value = 'auto'
   openAIResponsesMode.value = 'auto'
-  openAIEndpointCapabilities.value = ['chat_completions', 'embeddings']
+  openAIEndpointCapabilities.value = [...defaultOpenAIEndpointCapabilities]
   openaiOAuthResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
   openaiAPIKeyResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
   codexCLIOnlyEnabled.value = false
@@ -6559,7 +6554,12 @@ const buildOpenAIExtra = (base?: Record<string, unknown>): Record<string, unknow
   } else {
     delete extra.codex_fingerprint_mode
   }
-  if (openAICompactMode.value !== 'auto') {
+  if (isOpenAIOAuthCreateMode.value && openaiOAuthImagesBackendEnabled.value) {
+    extra.openai_oauth_web_backend_enabled = true
+  } else {
+    delete extra.openai_oauth_web_backend_enabled
+  }
+  if (supportsOpenAICompactConfig.value && openAICompactMode.value !== 'auto') {
     extra.openai_compact_mode = openAICompactMode.value
   } else {
     delete extra.openai_compact_mode

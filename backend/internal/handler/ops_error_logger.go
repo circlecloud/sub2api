@@ -1278,6 +1278,8 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 			}
 		}
 		suppressOpsUpstreamAttributionForLocalModelConfiguration(c, entry)
+		attachOpsRectifierRetryCount(c, entry)
+		attachOpsOpenAIAccountSelectFailure(c, entry)
 
 		if apiKey != nil {
 			entry.APIKeyID = &apiKey.ID
@@ -1587,6 +1589,8 @@ func logOpsStreamErrorValue(c *gin.Context, ops *service.OpsService, wireStatus 
 	if streamErr.Turn > 0 && !streamErr.RequestScoped {
 		applyOpsStreamErrorSnapshot(entry, streamErr)
 	}
+	attachOpsRectifierRetryCount(c, entry)
+	attachOpsOpenAIAccountSelectFailure(c, entry)
 
 	if apiKey != nil {
 		entry.APIKeyID = &apiKey.ID
@@ -1818,6 +1822,7 @@ type parsedOpsError struct {
 	Code          string
 	StatusCode    int
 	StreamFailure bool
+
 }
 
 func parseOpsErrorResponse(body []byte) parsedOpsError {

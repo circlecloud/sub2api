@@ -825,6 +825,7 @@ const isMixedPlatform = computed(() => selectedPlatforms.value.length > 1)
 const singlePlatform = computed(() => selectedPlatforms.value.length === 1 ? selectedPlatforms.value[0] : '')
 const allSubscriptionGroups = computed(() => props.selectedGroups.length > 0 && props.selectedGroups.every((group) => group.subscription_type === 'subscription'))
 const allStandardGroups = computed(() => props.selectedGroups.length > 0 && props.selectedGroups.every((group) => group.subscription_type !== 'subscription'))
+const supportsImagePricing = computed(() => ['openai', 'gemini', 'antigravity'].includes(singlePlatform.value))
 const supportsInvalidRequestFallback = computed(() => ['anthropic', 'antigravity'].includes(singlePlatform.value) && allStandardGroups.value)
 
 const statusOptions = computed(() => [
@@ -909,6 +910,51 @@ const normalizeOptionalNumber = (value: number | string | null | undefined) => {
   const parsed = Number(value)
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : null
 }
+
+const normalizeImageRateMultiplier = (value: number | string | null | undefined) => {
+  if (value === null || value === undefined || value === '') return 1
+  const parsed = Number(value)
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 1
+}
+
+const imagePricingTiers = [
+  { key: 'image_price_1k', label: '1K' },
+  { key: 'image_price_2k', label: '2K' },
+  { key: 'image_price_4k', label: '4K' },
+] as const
+
+const normalizePreviewNumber = (value: number | string | null | undefined, fallback = 0) => {
+  if (value === null || value === undefined || value === '') return fallback
+  const parsed = Number(value)
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback
+}
+
+const formatImagePricePreview = (value: number | string | null | undefined) => {
+  if (value === null || value === undefined || value === '') {
+    return t('admin.groups.imagePricing.notConfigured')
+  }
+  const price = Number(value)
+  if (!Number.isFinite(price) || price < 0) {
+    return t('admin.groups.imagePricing.notConfigured')
+  }
+  return `$${price.toFixed(6).replace(/0+$/, '').replace(/\.$/, '')}`
+}
+
+const bulkImageFinalPricePreview = computed(() => {
+  const multiplier = form.image_rate_independent
+    ? normalizePreviewNumber(form.image_rate_multiplier, 1)
+    : normalizePreviewNumber(form.rate_multiplier, 1)
+
+  return imagePricingTiers.map((tier) => {
+    const basePrice = normalizePreviewNumber(form[tier.key])
+    return {
+      label: tier.label,
+      value: basePrice > 0
+        ? formatImagePricePreview(basePrice * multiplier)
+        : t('admin.groups.imagePricing.notConfigured'),
+    }
+  })
+})
 
 const removeCopyAccountsSource = (groupId: number) => {
   form.copy_accounts_from_group_ids = form.copy_accounts_from_group_ids.filter((id) => id !== groupId)

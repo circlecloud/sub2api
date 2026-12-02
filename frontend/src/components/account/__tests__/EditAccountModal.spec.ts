@@ -78,6 +78,8 @@ vi.mock('vue-i18n', async () => {
 })
 
 import EditAccountModal from '../EditAccountModal.vue'
+import { getAntigravityDefaultModelMapping } from '@/api/admin/accounts'
+import { resolveOpenAIEndpointCapabilities, isOpenAITextAsImageEligible } from '../credentialsBuilder'
 
 const BaseDialogStub = defineComponent({
   name: 'BaseDialog',
@@ -1262,6 +1264,7 @@ describe('EditAccountModal', () => {
     updateAccountMock.mockResolvedValue(account)
 
     const wrapper = mountModal(account)
+    expect(wrapper.findAll('[data-testid="openai-images-url-to-b64-json-toggle"]')).toHaveLength(1)
     const toggle = wrapper.get('[data-testid="openai-images-url-to-b64-json-toggle"]')
     expect(toggle.attributes('aria-checked')).toBe('false')
     await toggle.trigger('click')
@@ -1269,6 +1272,24 @@ describe('EditAccountModal', () => {
 
     expect(updateAccountMock).toHaveBeenCalledTimes(1)
     expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.images_url_to_b64_json).toBe(true)
+    const extra = updateAccountMock.mock.calls[0][1].extra
+    await wrapper.setProps({ show: false })
+    await wrapper.setProps({ account: { ...account, extra }, show: true })
+    expect(wrapper.findAll('[data-testid="openai-images-url-to-b64-json-toggle"]')).toHaveLength(1)
+    expect(wrapper.get('[data-testid="openai-images-url-to-b64-json-toggle"]').attributes('aria-checked')).toBe('true')
+    wrapper.unmount()
+  })
+
+  it.each([
+    { platform: 'openai', type: 'oauth' },
+    { platform: 'anthropic', type: 'apikey' }
+  ] as const)('hides URL conversion for an ineligible account: %j', ({ platform, type }) => {
+    const account = buildAccount()
+    account.platform = platform
+    account.type = type
+    const wrapper = mountModal(account)
+    expect(wrapper.findAll('[data-testid="openai-images-url-to-b64-json-toggle"]')).toHaveLength(0)
+    wrapper.unmount()
   })
 
   it('removes images_url_to_b64_json from extra when toggled off', async () => {
@@ -1280,6 +1301,7 @@ describe('EditAccountModal', () => {
     updateAccountMock.mockResolvedValue(account)
 
     const wrapper = mountModal(account)
+    expect(wrapper.findAll('[data-testid="openai-images-url-to-b64-json-toggle"]')).toHaveLength(1)
     const toggle = wrapper.get('[data-testid="openai-images-url-to-b64-json-toggle"]')
     expect(toggle.attributes('aria-checked')).toBe('true')
     await toggle.trigger('click')
@@ -1392,6 +1414,8 @@ describe('EditAccountModal', () => {
     expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.openai_long_context_billing_enabled).toBe(false)
   })
 
+    await flushPromises()
+    wrapper.unmount()
   it('fails closed for malformed OpenAI long-context billing values', async () => {
     const account = buildAccount()
     account.extra = {
@@ -1577,6 +1601,7 @@ describe('EditAccountModal', () => {
     expect(inputGrid.find('[data-testid="account-rate-multiplier"]').exists()).toBe(true)
     expect(inputGrid.find('[data-testid="upstream-billing-rate-sync-section"]').exists()).toBe(false)
     expect(syncSection.element.parentElement).toBe(inputGrid.element.parentElement)
+    expect(syncSection.element.lastElementChild?.getAttribute('data-testid')).toBe('upstream-billing-rate-sync')
   })
 
   it('enabling rate sync also enables probing and stops submitting a manual rate', async () => {
@@ -1601,6 +1626,8 @@ describe('EditAccountModal', () => {
     expect(probeToggle.attributes('aria-checked')).toBe('true')
     expect(rateInput.element.disabled).toBe(true)
     expect(wrapper.text()).toContain('admin.accounts.upstreamBilling.syncRateManagedHint')
+    expect(wrapper.get('[data-testid="upstream-billing-rate-sync-section"]').find('[data-testid="upstream-billing-rate-managed-hint"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="account-billing-input-grid"]').text()).not.toContain('admin.accounts.upstreamBilling.syncRateManagedHint')
     expect(wrapper.text()).not.toContain('admin.accounts.billingRateMultiplierHint')
     await wrapper.get('form#edit-account-form').trigger('submit.prevent')
 
@@ -1710,8 +1737,12 @@ describe('EditAccountModal', () => {
     await wrapper.get('form#edit-account-form').trigger('submit.prevent')
 
     expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    const credentials = updateAccountMock.mock.calls[0]?.[1]?.credentials
+    if (raw === undefined) expect(credentials).not.toHaveProperty('openai_capabilities')
+    else expect(credentials.openai_capabilities).toEqual(raw)
   })
 
+  it('preserves an untouched OpenAI text-only capability subset in stored order', async () => {
     const account = buildAccount()
     account.credentials.openai_capabilities = ['embeddings', 'chat_completions']
     updateAccountMock.mockReset()
@@ -1726,6 +1757,7 @@ describe('EditAccountModal', () => {
     await wrapper.get('form#edit-account-form').trigger('submit.prevent')
 
     expect(updateAccountMock.mock.calls[0]?.[1]?.credentials?.openai_capabilities).toEqual([
+      'embeddings',
       'chat_completions'
     ])
   })
@@ -1749,6 +1781,7 @@ describe('EditAccountModal', () => {
 
     await wrapper.get('form#edit-account-form').trigger('submit.prevent')
 
+    expect(updateAccountMock.mock.calls[0]?.[1]?.credentials?.openai_capabilities).toEqual(account.credentials.openai_capabilities)
   })
 
   it('preserves an all-false legacy capability map until edited', async () => {
@@ -1774,7 +1807,11 @@ describe('EditAccountModal', () => {
     expect(updateAccountMock.mock.calls[0]?.[1]?.credentials?.openai_capabilities).toEqual(raw)
 
     updateAccountMock.mockClear()
+    await getOpenAICapabilityCheckbox(wrapper, 'seedance').setValue(true)
     await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+
+    expect(updateAccountMock.mock.calls[0]?.[1]?.credentials?.openai_capabilities).toEqual({ ...raw, seedance: true, seedream: false })
+  })
 
 	it('submits OpenAI quota auto-pause thresholds in extra', async () => {
 	  const account = buildAccount()
@@ -1821,15 +1858,322 @@ describe('EditAccountModal', () => {
 
   it('adds text and Seedance while retaining the selected image subset', async () => {
     const account = buildAccount()
-    account.credentials.openai_capabilities = ['chat_completions', 'seedance']
-    updateAccountMock.mockReset()
-    checkMixedChannelRiskMock.mockReset()
-    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
-    updateAccountMock.mockResolvedValue(account)
+    account.credentials.openai_capabilities = ['embeddings', 'images_generations']
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
     const wrapper = mountModal(account)
-    expect(wrapper.get<HTMLInputElement>('[data-testid="openai-endpoint-capability-seedance"]').element.checked).toBe(true)
+    expectOpenAICapabilitySelection(wrapper, ['embeddings', 'images_generations'])
+    await getOpenAICapabilityCheckbox(wrapper, 'seedance').setValue(true)
+    await getOpenAICapabilityCheckbox(wrapper, 'chat_completions').setValue(true)
     await wrapper.get('form#edit-account-form').trigger('submit.prevent')
-    expect(updateAccountMock.mock.calls[0]?.[1]?.credentials?.openai_capabilities).toEqual(['chat_completions', 'seedance'])
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    const credentials = updateAccountMock.mock.calls[0][1].credentials
+    expect(credentials.openai_capabilities).toEqual(['chat_completions', 'embeddings', 'images_generations', 'seedance'])
+    await wrapper.setProps({ show: false })
+    await wrapper.setProps({ account: { ...account, credentials }, show: true })
+    expectOpenAICapabilitySelection(wrapper, ['chat_completions', 'embeddings', 'images_generations', 'seedance'])
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['seedream'],
+    ['seedream', 'images_edits', 'future_endpoint'],
+    { seedream: true, images_generations: true, images_edits: true, future_endpoint: { version: 2 } },
+    { ' SEEDREAM ': true, images_edits: false }
+  ].map(raw => ({ raw })))('preserves untouched Seedream configuration and custom base URL: %j', async ({ raw }) => {
+    const account = buildAccount()
+    account.credentials.openai_capabilities = raw
+    account.credentials.base_url = 'https://custom.example/ark/v3'
+    const original = structuredClone(account.credentials)
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    expectOpenAICapabilitySelection(wrapper, ['seedream'])
+    await wrapper.get('form#edit-account-form input[type="text"]').setValue('Renamed Seedream account')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock).toHaveBeenCalledOnce()
+    expect(updateAccountMock.mock.calls[0][1].credentials.openai_capabilities).toEqual(raw)
+    expect(updateAccountMock.mock.calls[0][1].credentials.base_url).toBe(original.base_url)
+    expect(account.credentials).toEqual(original)
+    wrapper.unmount()
+  })
+
+  it.each([undefined, false, true])('saves and reopens Seedream-only text conversion opt-in %s', async initial => {
+    const account = buildAccount()
+    account.credentials.openai_capabilities = { seedream: true, images_edits: false }
+    account.extra = { openai_responses_supported: false, custom_setting: 'keep',
+      ...(initial === undefined ? {} : { openai_images_edits_text_as_image: initial }) }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    const selector = '[data-testid="openai-images-edits-text-as-image"]'
+    expect(wrapper.get(selector).attributes('disabled')).toBeUndefined()
+    expect(wrapper.get(selector).attributes('aria-checked')).toBe(String(initial === true))
+    for (const enabled of [initial === true, true]) {
+      if (wrapper.get(selector).attributes('aria-checked') !== String(enabled)) {
+        await wrapper.get(selector).trigger('click')
+      }
+      updateAccountMock.mockClear()
+      await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+      expect(updateAccountMock).toHaveBeenCalledOnce()
+      const payload = updateAccountMock.mock.calls[0][1]
+      expect(payload.extra.openai_images_edits_text_as_image).toBe(enabled ? true : undefined)
+      expect(payload.extra.custom_setting).toBe('keep')
+      expect(resolveOpenAIEndpointCapabilities(payload.credentials.openai_capabilities)).toEqual(['seedream'])
+      await wrapper.setProps({ show: false })
+      await wrapper.setProps({ account: { ...account, credentials: payload.credentials, extra: payload.extra }, show: true })
+      expect(wrapper.get(selector).attributes('disabled')).toBeUndefined()
+      expect(wrapper.get(selector).attributes('aria-checked')).toBe(String(enabled))
+    }
+    wrapper.unmount()
+  })
+
+  it.each(['images_generations', 'images_edits'] as const)('qualifies saved text conversion after switching from Seedream to %s', async image => {
+    const account = buildAccount()
+    account.credentials.openai_capabilities = ['seedream']
+    account.extra = { openai_images_edits_text_as_image: true, openai_responses_supported: false }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    const selector = '[data-testid="openai-images-edits-text-as-image"]'
+    await getOpenAICapabilityCheckbox(wrapper, image).setValue(true)
+    const eligible = image === 'images_edits'
+    expect(wrapper.get(selector).attributes('disabled') !== undefined).toBe(!eligible)
+    expect(wrapper.get(selector).attributes('aria-checked')).toBe('true')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    const payload = updateAccountMock.mock.calls[0][1]
+    expect(resolveOpenAIEndpointCapabilities(payload.credentials.openai_capabilities)).toEqual([image])
+    expect(payload.extra.openai_images_edits_text_as_image).toBe(eligible ? true : undefined)
+    await wrapper.setProps({ show: false })
+    await wrapper.setProps({ account: { ...account, credentials: payload.credentials, extra: payload.extra }, show: true })
+    expect(wrapper.get(selector).attributes('aria-checked')).toBe(String(eligible))
+    await getOpenAICapabilityCheckbox(wrapper, 'seedream').setValue(true)
+    expect(wrapper.get(selector).attributes('disabled')).toBeUndefined()
+    expect(wrapper.get(selector).attributes('aria-checked')).toBe(String(eligible))
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock.mock.calls[1][1].extra.openai_images_edits_text_as_image).toBe(eligible ? true : undefined)
+    wrapper.unmount()
+  })
+
+  it.each(['images_generations', 'images_edits'] as const)('switches Seedream and %s, saves and reloads the chosen route', async image => {
+    const account = buildAccount()
+    account.credentials.openai_capabilities = { seedream: true, future_endpoint: { version: 2 } }
+    account.credentials.base_url = 'https://custom.example/ark/v3'
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    await getOpenAICapabilityCheckbox(wrapper, image).setValue(true)
+    expectOpenAICapabilitySelection(wrapper, [image])
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    const standard = updateAccountMock.mock.calls[0][1].credentials
+    expect(standard.openai_capabilities).toEqual({
+      chat_completions: false, embeddings: false, images_generations: image === 'images_generations',
+      images_edits: image === 'images_edits', seedance: false, seedream: false, future_endpoint: { version: 2 }
+    })
+    await wrapper.setProps({ show: false })
+    await wrapper.setProps({ account: { ...account, credentials: standard }, show: true })
+    expectOpenAICapabilitySelection(wrapper, [image])
+    await getOpenAICapabilityCheckbox(wrapper, 'seedream').setValue(true)
+    expectOpenAICapabilitySelection(wrapper, ['seedream'])
+    expect(wrapper.get('[data-testid="openai-images-edits-text-as-image"]').attributes('disabled')).toBeUndefined()
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    const credentials = updateAccountMock.mock.calls[1][1].credentials
+    expect(credentials.base_url).toBe('https://custom.example/ark/v3')
+    expect(credentials.openai_capabilities).toEqual({
+      chat_completions: false, embeddings: false, images_generations: false, images_edits: false,
+      seedance: false, seedream: true, future_endpoint: { version: 2 }
+    })
+    await wrapper.setProps({ show: false })
+    await wrapper.setProps({ account: { ...account, credentials }, show: true })
+    expectOpenAICapabilitySelection(wrapper, ['seedream'])
+    wrapper.unmount()
+  })
+
+  it.each([
+    { raw: ['seedance'] },
+    { raw: ['embeddings', 'seedance'] },
+    { raw: ['images_edits', 'seedance', 'future_endpoint'] },
+    { raw: { seedance: true, chat_completions: false, images_edits: false, future_endpoint: { version: 2 } } }
+  ])('preserves untouched Seedance and extension credentials: %j', async ({ raw }) => {
+    const account = buildAccount()
+    account.credentials.openai_capabilities = raw
+    const original = structuredClone(raw)
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    expect(getOpenAICapabilityCheckbox(wrapper, 'seedance').element.checked).toBe(true)
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock).toHaveBeenCalledOnce()
+    expect(updateAccountMock.mock.calls[0][1].credentials.openai_capabilities).toEqual(original)
+    expect(account.credentials.openai_capabilities).toEqual(original)
+    wrapper.unmount()
+  })
+
+  it.each([
+    { raw: ['embeddings', 'images_edits', 'future_endpoint'], expected: ['chat_completions', 'embeddings', 'images_edits', 'seedance', 'future_endpoint'] },
+    { raw: { embeddings: true, images_edits: true, images_generations: false, future_endpoint: { version: 2 } }, expected: { chat_completions: true, embeddings: true, seedance: true, seedream: false, images_edits: true, images_generations: false, future_endpoint: { version: 2 } } },
+    { raw: { embeddings: true, images_edits: false, future_endpoint: false }, expected: { chat_completions: true, embeddings: true, seedance: true, seedream: false, images_edits: false, images_generations: false, future_endpoint: false } }
+  ])('updates only visible permissions and retains extensions: %j', async ({ raw, expected }) => {
+    const account = buildAccount()
+    account.credentials.openai_capabilities = raw
+    const original = structuredClone(raw)
+    updateAccountMock.mockReset().mockRejectedValueOnce(new Error('save failed')).mockResolvedValueOnce(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    await getOpenAICapabilityCheckbox(wrapper, 'seedance').setValue(true)
+    await getOpenAICapabilityCheckbox(wrapper, 'chat_completions').setValue(true)
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock.mock.calls[0][1].credentials.openai_capabilities).toEqual(expected)
+    expect(wrapper.emitted('updated')).toBeUndefined()
+    expectOpenAICapabilitySelection(wrapper, openAIEndpointCapabilities.filter(value => resolveOpenAIEndpointCapabilities(expected).includes(value)))
+    expect(account.credentials.openai_capabilities).toEqual(original)
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock.mock.calls[1][1].credentials.openai_capabilities).toEqual(expected)
+    expect(wrapper.emitted('updated')).toHaveLength(1)
+    await wrapper.setProps({ show: false })
+    await wrapper.setProps({ account: { ...account, credentials: { ...account.credentials, openai_capabilities: expected } }, show: true })
+    expectOpenAICapabilitySelection(wrapper, openAIEndpointCapabilities.filter(value => resolveOpenAIEndpointCapabilities(expected).includes(value)))
+    wrapper.unmount()
+  })
+
+  it.each([undefined, null, [], {}, { future_endpoint: true }].map(raw => ({ raw })))('retains effective image permissions on the first visible edit: %j', async ({ raw }) => {
+    const account = buildAccount()
+    if (raw !== undefined) account.credentials.openai_capabilities = raw
+    account.extra = { openai_images_edits_text_as_image: true, openai_responses_supported: false }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    await getOpenAICapabilityCheckbox(wrapper, 'chat_completions').setValue(false)
+    expectOpenAICapabilitySelection(wrapper, ['embeddings', 'images_generations', 'images_edits'])
+    const toggle = wrapper.get('[data-testid="openai-images-edits-text-as-image"]')
+    expect(toggle.attributes('disabled')).toBeUndefined()
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock).toHaveBeenCalledOnce()
+    const payload = updateAccountMock.mock.calls[0][1]
+    expect(payload.credentials.openai_capabilities).toEqual(raw && !Array.isArray(raw)
+      ? { ...raw, chat_completions: false, embeddings: true, seedance: false, seedream: false, images_generations: true, images_edits: true }
+      : ['embeddings', 'images_generations', 'images_edits'])
+    expect(payload.extra.openai_images_edits_text_as_image).toBe(true)
+    wrapper.unmount()
+  })
+
+  it.each([
+    { raw: ['seedance'], extensions: {} },
+    { raw: { seedance: true }, extensions: {} },
+    { raw: ['chat_completions', 'embeddings'], extensions: {} },
+    { raw: ['embeddings', 'seedance'], extensions: {} },
+    { raw: ['embeddings', 'seedance', 'future_endpoint'], extensions: { future_endpoint: true } },
+    { raw: { embeddings: true, seedance: true, images_edits: false, future_endpoint: { version: 2 } }, extensions: { future_endpoint: { version: 2 } } }
+  ])('saves and reopens Seedance-only selection without enabling hidden endpoints: %j', async ({ raw, extensions }) => {
+    const account = buildAccount()
+    account.credentials.openai_capabilities = raw
+    account.extra = { openai_images_edits_text_as_image: true }
+    const original = structuredClone(raw)
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    await getOpenAICapabilityCheckbox(wrapper, 'seedance').setValue(true)
+    await getOpenAICapabilityCheckbox(wrapper, 'embeddings').setValue(true)
+    for (const capability of ['chat_completions', 'embeddings'] as const) {
+      if (getOpenAICapabilityCheckbox(wrapper, capability).element.checked) {
+        await getOpenAICapabilityCheckbox(wrapper, capability).setValue(false)
+      }
+    }
+    await getOpenAICapabilityCheckbox(wrapper, 'seedance').setValue(false)
+    expectOpenAICapabilitySelection(wrapper, ['seedance'])
+    expect(wrapper.get('[data-testid="openai-images-edits-text-as-image"]').attributes('disabled')).toBeDefined()
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock).toHaveBeenCalledOnce()
+    const payload = updateAccountMock.mock.calls[0][1]
+    const expected = {
+      ...extensions, ...(raw && !Array.isArray(raw) ? { seedream: false } : {}),
+      seedance: true, chat_completions: false, embeddings: false, images_generations: false, images_edits: false
+    }
+    expect(payload.credentials.openai_capabilities).toEqual(expected)
+    expect(resolveOpenAIEndpointCapabilities(payload.credentials.openai_capabilities)).toEqual(['seedance'])
+    expect(isOpenAITextAsImageEligible('openai', 'apikey', payload.credentials.openai_capabilities)).toBe(false)
+    expect(payload.extra).not.toHaveProperty('openai_images_edits_text_as_image')
+    expect(account.credentials.openai_capabilities).toEqual(original)
+    await wrapper.setProps({ show: false })
+    await wrapper.setProps({ account: { ...account, credentials: payload.credentials, extra: payload.extra }, show: true })
+    expectOpenAICapabilitySelection(wrapper, ['seedance'])
+    expect(wrapper.get('[data-testid="openai-images-edits-text-as-image"]').attributes('disabled')).toBeDefined()
+    updateAccountMock.mockClear()
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock.mock.calls[0][1].credentials.openai_capabilities).toEqual(expected)
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['images_generations'],
+    ['images_edits'],
+    ['images_generations', 'images_edits'],
+    ['chat_completions', 'embeddings'],
+    ['images_generations', 'seedance'],
+    openAIEndpointCapabilities.filter(value => value !== 'seedream'),
+    ['chat_completions', 'embeddings', 'seedance', 'seedream']
+  ].map(selected => ({ selected })))('saves visible image selections and reopens them: %j', async ({ selected }) => {
+    const account = buildAccount()
+    account.credentials.openai_capabilities = ['chat_completions', 'embeddings', 'images_generations', 'images_edits', 'future_endpoint']
+    account.extra = { openai_images_edits_text_as_image: true, openai_responses_mode: 'force_chat_completions' }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    for (const capability of openAIEndpointCapabilities) {
+      if (selected.includes(capability)) await getOpenAICapabilityCheckbox(wrapper, capability).setValue(true)
+    }
+    for (const capability of openAIEndpointCapabilities) {
+      if (!selected.includes(capability)) await getOpenAICapabilityCheckbox(wrapper, capability).setValue(false)
+    }
+    const expected = [...selected, 'future_endpoint']
+    const eligible = selected.includes('images_edits') || selected.includes('seedream')
+    expect(wrapper.get('[data-testid="openai-images-edits-text-as-image"]').attributes('disabled') !== undefined).toBe(!eligible)
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    const payload = updateAccountMock.mock.calls[0][1]
+    expect(payload.credentials.openai_capabilities).toEqual(expected)
+    expect(payload.extra.openai_images_edits_text_as_image).toBe(eligible ? true : undefined)
+    await wrapper.setProps({ show: false })
+    await wrapper.setProps({ account: { ...account, credentials: payload.credentials, extra: payload.extra }, show: true })
+    expectOpenAICapabilitySelection(wrapper, openAIEndpointCapabilities.filter(value => selected.includes(value)))
+    updateAccountMock.mockClear()
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock.mock.calls[0][1].credentials.openai_capabilities).toEqual(expected)
+    wrapper.unmount()
+  })
+
+  it.each([
+    { chat_completions: true, ' IMAGES_EDITS ': true, images_generations: true, future_endpoint: false },
+    { chat_completions: true, images_edits: true, images_generations: false, future_endpoint: { version: 2 } }
+  ])('turns image permissions off in a legacy map and preserves unknown values: %j', async raw => {
+    const account = buildAccount()
+    account.credentials.openai_capabilities = raw
+    account.extra = { openai_responses_mode: 'force_chat_completions', openai_images_edits_text_as_image: true }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    await getOpenAICapabilityCheckbox(wrapper, 'images_edits').setValue(false)
+    await getOpenAICapabilityCheckbox(wrapper, 'images_generations').setValue(false)
+    expectOpenAICapabilitySelection(wrapper, ['chat_completions'])
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    const payload = updateAccountMock.mock.calls[0][1]
+    expect(payload.credentials.openai_capabilities).toEqual({
+      chat_completions: true, embeddings: false, images_generations: false, images_edits: false, seedance: false, seedream: false, future_endpoint: raw.future_endpoint
+    })
+    expect(payload.extra).not.toHaveProperty('openai_images_edits_text_as_image')
+    await wrapper.setProps({ show: false })
+    await wrapper.setProps({ account: { ...account, credentials: payload.credentials, extra: payload.extra }, show: true })
+    expectOpenAICapabilitySelection(wrapper, ['chat_completions'])
+    wrapper.unmount()
   })
 
   it('keeps at least one OpenAI APIKey endpoint capability selected', async () => {

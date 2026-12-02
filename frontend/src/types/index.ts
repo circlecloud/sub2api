@@ -569,6 +569,7 @@ export interface GroupSubscriptionExtra {
 }
 
 export interface GroupExtra {
+  image_token_billing_enabled?: boolean
   subscription?: GroupSubscriptionExtra
   [key: string]: unknown
 }

@@ -8,6 +8,35 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestGroupExtraImageTokenBillingPatchRoundTrip(t *testing.T) {
+	var base GroupExtra
+	require.NoError(t, json.Unmarshal([]byte(`{"future":1,"subscription":{"future_key":2}}`), &base))
+	require.Nil(t, base.ImageTokenBillingEnabled)
+	for _, enabled := range []bool{true, false} {
+		merged := base.MergeManaged(GroupExtra{ImageTokenBillingEnabled: &enabled})
+		require.Equal(t, enabled, *merged.ImageTokenBillingEnabled)
+		require.NotSame(t, &enabled, merged.ImageTokenBillingEnabled)
+		cloned := merged.Clone()
+		require.NotSame(t, merged.ImageTokenBillingEnabled, cloned.ImageTokenBillingEnabled)
+		raw, err := json.Marshal(merged)
+		require.NoError(t, err)
+		var restored GroupExtra
+		require.NoError(t, json.Unmarshal(raw, &restored))
+		require.Equal(t, enabled, *restored.ImageTokenBillingEnabled)
+		require.Contains(t, string(raw), `"future":1`)
+		require.Contains(t, string(raw), `"future_key":2`)
+		base = restored
+		require.Equal(t, enabled, *base.MergeManaged(GroupExtra{}).ImageTokenBillingEnabled)
+	}
+}
+
+func TestGroupExtraImageTokenBillingRejectsNonBoolean(t *testing.T) {
+	for _, value := range []string{`null`, `1`, `"true"`, `{}`, `[]`} {
+		var extra GroupExtra
+		require.Error(t, json.Unmarshal([]byte(`{"image_token_billing_enabled":`+value+`}`), &extra), value)
+	}
+}
+
 func TestGroupExtraPreservesUnknownFieldsAndNormalizesDefaults(t *testing.T) {
 	var extra GroupExtra
 	require.NoError(t, json.Unmarshal([]byte(`{"future":{"enabled":true},"subscription":{"future_key":"keep","concurrency":7}}`), &extra))

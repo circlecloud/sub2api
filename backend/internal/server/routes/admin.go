@@ -655,6 +655,8 @@ func registerSettingsRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpA
 	{
 		adminSettings.GET("", h.Admin.Setting.GetSettings)
 		adminSettings.PUT("", h.Admin.Setting.UpdateSettings)
+		adminSettings.GET("/openai", h.Admin.Setting.GetOpenAISettings)
+		adminSettings.PUT("/openai", h.Admin.Setting.UpdateOpenAISettings)
 		adminSettings.GET("/openai/model-lists/accounts", h.Admin.Setting.SearchOpenAIModelListAccounts)
 		adminSettings.POST("/openai/model-lists/sync", h.Admin.Setting.SyncOpenAIModelList)
 		adminSettings.GET("/openai/stream-rectifier/adaptive-status", h.Admin.Setting.GetOpenAIStreamRectifierAdaptiveStatus)

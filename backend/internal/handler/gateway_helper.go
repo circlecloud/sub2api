@@ -151,6 +151,11 @@ type ConcurrencyError struct {
 type WaitQueueFullError struct {
 	Scope string
 }
+
+func (e *WaitQueueFullError) Error() string {
+	return waitQueueFullReason(e.Scope)
+}
+
 func (e *ConcurrencyError) Error() string {
 	if e.IsTimeout {
 		return fmt.Sprintf("timeout waiting for %s concurrency slot", e.SlotType)
@@ -217,6 +222,17 @@ func (h *ConcurrencyHelper) EnableOpenAIQueueEvents() {
 	}
 	h.queueEventWriter = writeOpenAIStreamQueueMessageEvent
 }
+
+func releaseAcquiredAccountSelection(selection *service.AccountSelectionResult) {
+	if selection == nil || !selection.Acquired || selection.ReleaseFunc == nil {
+		return
+	}
+	releaseFunc := selection.ReleaseFunc
+	selection.Acquired = false
+	selection.ReleaseFunc = nil
+	releaseFunc()
+}
+
 // wrapReleaseOnDone ensures release runs at most once and still triggers on context cancellation.
 // 用于避免客户端断开或上游超时导致的并发槽位泄漏。
 // 优化：基于 context.AfterFunc 注册回调，避免每请求额外守护 goroutine。
@@ -392,6 +408,7 @@ func (h *ConcurrencyHelper) AcquireUserSlotWithQueue(c *gin.Context, userID int6
 	h.writeQueueClearEvent(c, isStream, streamStarted)
 	return h.withAPIKeySlotFromGin(c, releaseFunc), nil
 }
+
 // AcquireUserSlotWithWait acquires a user concurrency slot, waiting if necessary.
 // For streaming requests, sends ping events during the wait.
 // streamStarted is updated if streaming response has begun.

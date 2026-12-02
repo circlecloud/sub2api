@@ -198,6 +198,27 @@ const adminMappedLog = {
   upstream_reasoning_effort: 'xhigh',
 }
 
+const effortDisplayCases = [
+  {
+    kind: 'text',
+    row: { model: 'gpt-5.4', reasoning_effort: 'max', image_count: 0, billing_mode: 'token' },
+    forwardedEffort: 'xhigh',
+    requestedLabel: 'Max',
+    forwardedLabel: 'XHigh',
+    plainEffort: 'high',
+    plainLabel: 'High',
+  },
+  {
+    kind: 'image',
+    row: { model: 'gpt-image-1', reasoning_effort: 'high', image_count: 1, billing_mode: 'image' },
+    forwardedEffort: 'medium',
+    requestedLabel: 'High',
+    forwardedLabel: 'Medium',
+    plainEffort: 'medium',
+    plainLabel: 'Medium',
+  },
+]
+
 const sharedPageStubs = {
   AppLayout: layoutStub,
   Pagination: true,
@@ -246,20 +267,26 @@ describe('usage reasoning effort page display', () => {
     localStorage.clear()
   })
 
-  it('user usage page only shows the requested reasoning effort', async () => {
+  it.each(effortDisplayCases)('user usage page only shows the requested $kind effort', async ({ row, requestedLabel, forwardedLabel }) => {
+    userQuery.mockResolvedValue({
+      items: [{ ...userMappedLog, ...row }], total: 1, pages: 1,
+    })
     const wrapper = mount(UserUsageView, {
       global: { stubs: sharedPageStubs },
     })
     await flushPromises()
 
     const cell = reasoningCellText(wrapper)
-    expect(cell).toContain('Max')
-    expect(cell).not.toContain('XHigh')
+    expect(cell).toContain(requestedLabel)
+    expect(cell).not.toContain(forwardedLabel)
     expect(cell).not.toContain('↳')
-    expect(wrapper.text()).not.toContain('XHigh')
+    expect(wrapper.text()).not.toContain(forwardedLabel)
   })
 
-  it('admin usage page shows requested and mapped effort after the column is enabled', async () => {
+  it.each(effortDisplayCases)('admin usage page shows requested and forwarded $kind effort after the column is enabled', async ({ row, forwardedEffort, requestedLabel, forwardedLabel }) => {
+    adminList.mockResolvedValue({
+      items: [{ ...adminMappedLog, ...row, upstream_reasoning_effort: forwardedEffort }], total: 1, pages: 1,
+    })
     const wrapper = mount(AdminUsageView, {
       global: {
         stubs: {
@@ -283,14 +310,14 @@ describe('usage reasoning effort page display', () => {
     await flushPromises()
 
     const cell = reasoningCellText(wrapper)
-    expect(cell).toContain('Max')
-    expect(cell).toContain('XHigh')
+    expect(cell).toContain(requestedLabel)
+    expect(cell).toContain(forwardedLabel)
     expect(cell).toContain('↳')
   })
 
-  it('admin usage page shows a single value when reasoning effort was not mapped', async () => {
+  it.each(effortDisplayCases)('admin usage page shows a single unmapped $kind effort', async ({ row, plainEffort, plainLabel }) => {
     adminList.mockResolvedValue({
-      items: [{ ...adminMappedLog, request_id: 'req-admin-plain', reasoning_effort: 'high', upstream_reasoning_effort: null }],
+      items: [{ ...adminMappedLog, ...row, request_id: 'req-admin-plain', reasoning_effort: plainEffort, upstream_reasoning_effort: null }],
       total: 1,
       pages: 1,
     })
@@ -316,7 +343,7 @@ describe('usage reasoning effort page display', () => {
     await flushPromises()
 
     const cell = reasoningCellText(wrapper)
-    expect(cell).toContain('High')
+    expect(cell).toBe(plainLabel)
     expect(cell).not.toContain('↳')
   })
 })

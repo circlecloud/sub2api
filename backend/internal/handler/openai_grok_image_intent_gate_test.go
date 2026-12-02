@@ -29,31 +29,24 @@ func TestOpenAIGatewayHandlerResponses_GrokResponsesLiteImageToolDeclarationBypa
 	require.NotContains(t, rec.Body.String(), service.ImageGenerationPermissionMessage())
 }
 
-func TestOpenAIGatewayHandlerResponses_ImagePermissionHardSignalsStillRejected(t *testing.T) {
+func TestOpenAIGatewayHandlerResponses_DisabledGroupSoftensPassiveImageTools(t *testing.T) {
 	tests := []struct {
-		name     string
-		platform string
-		body     string
+		name       string
+		platform   string
+		body       string
+		wantStatus int
 	}{
 		{
-			name:     "Grok native image_generation declaration",
-			platform: service.PlatformGrok,
-			body:     `{"model":"grok-4.5","tools":[{"type":"image_generation"}],"input":"draw"}`,
+			name:       "Grok native image_generation declaration",
+			platform:   service.PlatformGrok,
+			body:       `{"model":"grok-4.5","tools":[{"type":"image_generation"},{"type":"function","name":"shell"}],"tool_choice":"auto","input":"write code"}`,
+			wantStatus: http.StatusBadGateway,
 		},
 		{
-			name:     "Grok explicit image_gen tool choice",
-			platform: service.PlatformGrok,
-			body:     `{"model":"grok-4.5","tools":[{"type":"namespace","name":"image_gen"}],"tool_choice":{"type":"namespace","name":"image_gen"},"input":"draw"}`,
-		},
-		{
-			name:     "OpenAI native image_generation tool",
-			platform: service.PlatformOpenAI,
-			body:     `{"model":"gpt-5.5","tools":[{"type":"image_generation","model":"gpt-image-2"}],"input":"draw a cat"}`,
-		},
-		{
-			name:     "OpenAI image model",
-			platform: service.PlatformOpenAI,
-			body:     `{"model":"gpt-image-2","input":"draw a cat"}`,
+			name:       "OpenAI image wording with native image_generation declaration",
+			platform:   service.PlatformOpenAI,
+			body:       `{"model":"gpt-5.5","tools":[{"type":"image_generation","model":"gpt-image-2"},{"type":"function","name":"shell"}],"tool_choice":"auto","input":"draw a cat"}`,
+			wantStatus: http.StatusServiceUnavailable,
 		},
 	}
 
@@ -61,12 +54,54 @@ func TestOpenAIGatewayHandlerResponses_ImagePermissionHardSignalsStillRejected(t
 		t.Run(tt.name, func(t *testing.T) {
 			rec := runOpenAIResponsesImagePermissionGateTest(t, tt.platform, tt.body)
 
-			require.Equal(t, http.StatusForbidden, rec.Code)
-			require.Contains(t, rec.Body.String(), service.ImageGenerationPermissionMessage())
+			// The image limiter is deliberately saturated by the helper. Reaching
+			// account selection proves the passive image tool was removed and the
+			// request no longer carries image intent at the handler boundary.
+			require.Equal(t, tt.wantStatus, rec.Code)
+			require.NotContains(t, rec.Body.String(), service.ImageGenerationPermissionMessage())
+			require.NotContains(t, rec.Body.String(), "Image generation concurrency limit exceeded")
 		})
 	}
 }
 
+func TestOpenAIGatewayHandlerResponses_DisabledGroupSoftensImageToolChoice(t *testing.T) {
+	tests := []struct {
+		name       string
+		platform   string
+		body       string
+		wantStatus int
+	}{
+		{
+			name:       "native tool choice",
+			platform:   service.PlatformOpenAI,
+			body:       `{"model":"gpt-5.5","tools":[{"type":"image_generation"}],"tool_choice":{"type":"image_generation"},"input":"draw a cat"}`,
+			wantStatus: http.StatusServiceUnavailable,
+		},
+		{
+			name:       "namespace tool choice",
+			platform:   service.PlatformGrok,
+			body:       `{"model":"grok-4.5","tools":[{"type":"namespace","name":"image_gen"}],"tool_choice":{"type":"namespace","name":"image_gen"},"input":"write code"}`,
+			wantStatus: http.StatusBadGateway,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := runOpenAIResponsesImagePermissionGateTest(t, tt.platform, tt.body)
+
+			require.Equal(t, tt.wantStatus, rec.Code)
+			require.NotContains(t, rec.Body.String(), service.ImageGenerationPermissionMessage())
+			require.NotContains(t, rec.Body.String(), "Image generation concurrency limit exceeded")
+		})
+	}
+}
+
+func TestOpenAIGatewayHandlerResponses_DisabledGroupStillRejectsImageModel(t *testing.T) {
+	rec := runOpenAIResponsesImagePermissionGateTest(t, service.PlatformOpenAI, `{"model":"gpt-image-2","input":"draw a cat"}`)
+
+	require.Equal(t, http.StatusForbidden, rec.Code)
+	require.Contains(t, rec.Body.String(), service.ImageGenerationPermissionMessage())
+}
 func TestOpenAIGatewayHandlerResponses_PassiveNamespaceDoesNotTrigger403(t *testing.T) {
 	passiveNamespace := `{"model":"gpt-5.5","tools":[{"type":"namespace","name":"image_gen","tools":[{"type":"function","name":"imagegen"}]}],"tool_choice":"auto","input":"write code"}`
 	rec := runOpenAIResponsesImagePermissionGateTest(t, service.PlatformOpenAI, passiveNamespace)

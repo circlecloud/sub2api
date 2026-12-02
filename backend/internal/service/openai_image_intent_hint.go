@@ -15,6 +15,15 @@ func SetOpenAIImageIntentHint(c *gin.Context, imageIntent bool) {
 	c.Set(openAIImageIntentHintContextKey, imageIntent)
 }
 
+// SetOpenAIImageIntentHintIfUnknown seeds a canonical hint without replacing a value
+// already established by an Images, Responses, or WebSocket caller.
+func SetOpenAIImageIntentHintIfUnknown(c *gin.Context, imageIntent bool) {
+	if _, known := getOpenAIImageIntentHint(c); known {
+		return
+	}
+	SetOpenAIImageIntentHint(c, imageIntent)
+}
+
 func getOpenAIImageIntentHint(c *gin.Context) (imageIntent bool, known bool) {
 	if c == nil || GetOpenAIClientTransport(c) != OpenAIClientTransportHTTP {
 		return false, false
@@ -27,33 +36,112 @@ func getOpenAIImageIntentHint(c *gin.Context) (imageIntent bool, known bool) {
 	return imageIntent, ok
 }
 
+func promoteOpenAIImageIntentHint(c *gin.Context, candidate bool) (imageIntent bool, known bool) {
+	if imageIntent, known = getOpenAIImageIntentHint(c); known || !candidate {
+		return imageIntent, known
+	}
+	SetOpenAIImageIntentHint(c, true)
+	if imageIntent, known = getOpenAIImageIntentHint(c); known {
+		return imageIntent, true
+	}
+	// 非 HTTP transport 不持有请求级 hint，但当前 attempt 仍可使用命中的 true。
+	return true, false
+}
+
+func resolveOpenAIImageIntentHintState(
+	c *gin.Context,
+	requestedModel string,
+	canonicalBody []byte,
+	classify openAIImageIntentClassifier,
+) (imageIntent bool, known bool) {
+	if imageIntent, known = getOpenAIImageIntentHint(c); known {
+		return imageIntent, true
+	}
+	return promoteOpenAIImageIntentHint(c, classify(openAIResponsesEndpoint, requestedModel, canonicalBody))
+}
+
 func resolveOpenAIImageIntentHint(
 	c *gin.Context,
 	requestedModel string,
 	canonicalBody []byte,
 	classify openAIImageIntentClassifier,
 ) bool {
-	if imageIntent, known := getOpenAIImageIntentHint(c); known {
-		return imageIntent
-	}
-	imageIntent := classify(openAIResponsesEndpoint, requestedModel, canonicalBody)
-	SetOpenAIImageIntentHint(c, imageIntent)
+	imageIntent, _ := resolveOpenAIImageIntentHintState(c, requestedModel, canonicalBody, classify)
 	return imageIntent
 }
 
-func resolveOpenAIPassthroughImageIntent(
+func resolveOpenAIImageIntentForAttempt(
 	c *gin.Context,
-	canonicalRequestedModel string,
+	canonicalModel string,
 	canonicalBody []byte,
-	attemptRequestedModel string,
+	attemptModel string,
 	attemptBody []byte,
-	attemptInvalidated bool,
+	attemptImageIntentInvalidated bool,
 	classify openAIImageIntentClassifier,
 ) bool {
-	imageIntent := resolveOpenAIImageIntentHint(c, canonicalRequestedModel, canonicalBody, classify)
-	if attemptInvalidated {
-		// strip/compact 改写只重算当前 attempt，不得把变换后的结果写回请求级 canonical hint。
-		imageIntent = classify(openAIResponsesEndpoint, attemptRequestedModel, attemptBody)
-	}
+	imageIntent, _, _ := resolveOpenAIImageIntentForAttemptState(
+		c,
+		canonicalModel,
+		canonicalBody,
+		attemptModel,
+		attemptBody,
+		attemptImageIntentInvalidated,
+		classify,
+	)
 	return imageIntent
+}
+
+func resolveOpenAIImageIntentForAttemptState(
+	c *gin.Context,
+	canonicalModel string,
+	canonicalBody []byte,
+	attemptModel string,
+	attemptBody []byte,
+	attemptImageIntentInvalidated bool,
+	classify openAIImageIntentClassifier,
+) (imageIntent bool, known bool, explicitCanonical bool) {
+	if hintedIntent, hintedKnown := getOpenAIImageIntentHint(c); hintedKnown && !hintedIntent {
+		// An explicit false hint is authoritative for every account attempt.
+		return false, true, false
+	}
+
+	explicitCanonical = IsExplicitImageGenerationIntent(openAIResponsesEndpoint, canonicalModel, canonicalBody)
+	imageIntent, known = resolveOpenAIImageIntentHintState(c, canonicalModel, canonicalBody, classify)
+	if !attemptImageIntentInvalidated || explicitCanonical {
+		return imageIntent, known, explicitCanonical
+	}
+
+	// Account policy and model/body rewrites are attempt-local. A passive
+	// canonical image_gen declaration may disappear for this account, so use the
+	// final attempt model/body without writing a heuristic false back to the
+	// request-level hint. Native canonical image intent remains authoritative.
+	if classify(openAIResponsesEndpoint, attemptModel, attemptBody) {
+		return true, true, false
+	}
+	return false, false, false
+}
+
+func promoteOpenAIImageIntentBoundary(c *gin.Context, boundary openAIImageIntentBoundary, candidate bool) openAIImageIntentBoundary {
+	if boundary.known {
+		return boundary
+	}
+	if value, known := promoteOpenAIImageIntentHint(c, candidate); known {
+		return openAIImageIntentBoundary{known: true, value: value}
+	}
+	if candidate {
+		return openAIImageIntentBoundary{known: true, value: true}
+	}
+	return boundary
+}
+
+func upgradeOpenAIImageIntentBoundaryFromUpstream(
+	c *gin.Context,
+	boundary openAIImageIntentBoundary,
+	statusCode int,
+	body []byte,
+) openAIImageIntentBoundary {
+	if boundary.known || !isOpenAIImageRateLimitError(statusCode, body) {
+		return boundary
+	}
+	return promoteOpenAIImageIntentBoundary(c, boundary, true)
 }

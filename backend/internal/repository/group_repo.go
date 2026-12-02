@@ -226,6 +226,9 @@ func mergeGroupManagedExtra(ctx context.Context, executor sqlExecutor, item *ser
 					) - 'actual_cost_multiplier'
 			END,
 			true
+		) || CASE WHEN $6::boolean IS NULL THEN '{}'::jsonb
+			ELSE jsonb_build_object('image_token_billing_enabled', $6::boolean) END,
+			subscription_concurrency = $3
 		WHERE id = $1
 	`, item.ID, string(item.SubscriptionResetType()), item.SubscriptionConcurrencyValue(), actualCostMultiplier != nil, actualCostMultiplier, item.Extra.ImageTokenBillingEnabled)
 	if err != nil {

@@ -42,6 +42,13 @@ func isGeminiImageGenerationIntent(geminiBody []byte, models ...string) bool {
 	return slices.ContainsFunc(models, isGeminiImageOutputModel) || geminiRequestAsksForImageOutput(geminiBody)
 }
 
+// isGeminiCompatibleImageModel 匹配 Gemini 图片模型的通用命名约定。
+func isGeminiCompatibleImageModel(model string) bool {
+	model = strings.ToLower(strings.TrimSpace(model))
+	return strings.HasPrefix(model, "gemini-") &&
+		(strings.HasSuffix(model, "-image") || strings.Contains(model, "-image-"))
+}
+
 // isGeminiImageOutputModel 匹配以图片为输出的 Gemini 模型名，与图片接口共用
 // isGeminiCompatibleImageModel 判定。
 func isGeminiImageOutputModel(model string) bool {

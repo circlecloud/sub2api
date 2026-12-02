@@ -2,6 +2,7 @@ package routes
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"io"
 	"mime/multipart"
@@ -290,6 +291,84 @@ func TestGatewayRoutesLiveSidebandRejectsStoredGroupOutsideAPIKeyCandidates(t *t
 	require.NotNil(t, capture.apiKey)
 	require.Equal(t, allowedGroup.ID, *capture.apiKey.GroupID)
 	require.Same(t, allowedSelection, capture.selection)
+}
+
+func TestPreferRouteGroupForOpenAIImagesRequest_FormatsAliasesAndBodyRestoration(t *testing.T) {
+	var gzipBody bytes.Buffer
+	gzipWriter := gzip.NewWriter(&gzipBody)
+	require.NoError(t, func() error {
+		_, err := gzipWriter.Write([]byte(`{"prompt":"draw a compressed cat"}`))
+		return err
+	}())
+	require.NoError(t, gzipWriter.Close())
+
+	var multipartBody bytes.Buffer
+	multipartWriter := multipart.NewWriter(&multipartBody)
+	require.NoError(t, multipartWriter.WriteField("model", "gpt-image-2"))
+	require.NoError(t, multipartWriter.WriteField("prompt", "draw a multipart cat"))
+	require.NoError(t, multipartWriter.Close())
+
+	formats := []struct {
+		name            string
+		wireBody        []byte
+		contentType     string
+		contentEncoding string
+	}{
+		{name: "omitted-model-json", wireBody: []byte(`{"prompt":"draw a cat"}`), contentType: "application/json"},
+		{name: "empty-model-json", wireBody: []byte(`{"model":"  ","prompt":"draw a cat"}`), contentType: "application/json"},
+		{name: "gzip-json", wireBody: gzipBody.Bytes(), contentType: "application/json; charset=utf-8", contentEncoding: "gzip"},
+		{name: "multipart-model", wireBody: multipartBody.Bytes(), contentType: multipartWriter.FormDataContentType()},
+	}
+	paths := []string{
+		"/v1/images/generations",
+		"/v1/images/edits",
+		"/images/generations",
+		"/images/edits",
+		"/v1/images/generations/async",
+		"/v1/images/edits/async",
+		"/images/generations/async",
+		"/images/edits/async",
+	}
+
+	for _, path := range paths {
+		for _, format := range formats {
+			t.Run(path+"/"+format.name, func(t *testing.T) {
+				gin.SetMode(gin.TestMode)
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, path, bytes.NewReader(format.wireBody))
+				c.Request.Header.Set("Content-Type", format.contentType)
+				if format.contentEncoding != "" {
+					c.Request.Header.Set("Content-Encoding", format.contentEncoding)
+				}
+				originalContentLength := c.Request.ContentLength
+
+				kiroGroup := &service.Group{ID: 25, Platform: service.PlatformKiro, Status: service.StatusActive, Hydrated: true, AllowImageGeneration: true}
+				openAIGroup := &service.Group{ID: 26, Platform: service.PlatformOpenAI, Status: service.StatusActive, Hydrated: true, AllowImageGeneration: true}
+				kiroSelection := &service.APIKeyGroupSelection{Group: kiroGroup, SortOrder: 0}
+				openAISelection := &service.APIKeyGroupSelection{Group: openAIGroup, SortOrder: 1}
+				apiKey := &service.APIKey{ID: 4, GroupID: &kiroGroup.ID, Group: kiroGroup, User: &service.User{ID: 10}}
+				c.Set(string(middleware.ContextKeyAPIKey), apiKey)
+				c.Set(string(middleware.ContextKeyBillingGroupSelection), kiroSelection)
+				c.Set(string(middleware.ContextKeyBillingGroupCandidates), []*service.APIKeyGroupSelection{kiroSelection, openAISelection})
+
+				preferRouteGroupForOpenAIImagesRequest(c, nil)
+
+				selected, ok := middleware.GetAPIKeyFromContext(c)
+				require.True(t, ok)
+				require.Equal(t, openAIGroup.ID, *selected.GroupID)
+				selection, ok := middleware.GetBillingGroupSelectionFromContext(c)
+				require.True(t, ok)
+				require.Same(t, openAISelection, selection)
+				require.Equal(t, format.contentType, c.Request.Header.Get("Content-Type"))
+				require.Equal(t, format.contentEncoding, c.Request.Header.Get("Content-Encoding"))
+				require.Equal(t, originalContentLength, c.Request.ContentLength)
+				restored, err := io.ReadAll(c.Request.Body)
+				require.NoError(t, err)
+				require.Equal(t, format.wireBody, restored)
+			})
+		}
+	}
 }
 
 func TestPreferRouteGroupForGemini_SelectsGeminiAfterOpenAI(t *testing.T) {

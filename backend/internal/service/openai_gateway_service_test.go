@@ -1218,6 +1218,159 @@ func TestAttachAccountWaitPlanValidatorInvalidationReasons(t *testing.T) {
 	}
 }
 
+type waitPlanStateReaderTestRepo struct {
+	*sequentialOpenAIAccountRepo
+	readWaitPlanAccount func(context.Context, int64) (*Account, error)
+	waitPlanReads       int
+}
+
+func (r *waitPlanStateReaderTestRepo) GetWaitPlanAccount(ctx context.Context, id int64) (*Account, error) {
+	r.waitPlanReads++
+	return r.readWaitPlanAccount(ctx, id)
+}
+
+func TestAttachAccountWaitPlanValidatorComposesFreshSnapshotBeforePreviousHook(t *testing.T) {
+	for _, lightweightReader := range []bool{false, true} {
+		for _, hookFails := range []bool{false, true} {
+			t.Run(fmt.Sprintf("lightweight=%t/hookFails=%t", lightweightReader, hookFails), func(t *testing.T) {
+				ctx := context.Background()
+				selected := &Account{ID: 8802, Status: StatusActive, Schedulable: true}
+				fresh := *selected
+				fallback := &sequentialOpenAIAccountRepo{
+					getByIDResults: []sequentialOpenAIAccountRepoGetByIDResult{
+						{account: &fresh}, {account: &fresh}, {account: &fresh},
+					},
+				}
+				reader := &waitPlanStateReaderTestRepo{
+					sequentialOpenAIAccountRepo: fallback,
+					readWaitPlanAccount: func(readCtx context.Context, id int64) (*Account, error) {
+						require.Equal(t, ctx, readCtx)
+						require.Equal(t, selected.ID, id)
+						current := fresh
+						return &current, nil
+					},
+				}
+				var repo AccountRepository = fallback
+				readCalls := func() int { return fallback.getByIDCalls }
+				if lightweightReader {
+					repo = reader
+					readCalls = func() int { return reader.waitPlanReads }
+				}
+				var events []string
+				checks, previousCalls := 0, 0
+				var hookErr error
+				if hookFails {
+					hookErr = errors.New("previous admission rejected")
+				}
+				plan := attachAccountWaitPlanValidator(repo, &AccountWaitPlan{
+					AccountID: selected.ID,
+					ValidateAccountForWait: func(waitCtx context.Context) error {
+						require.Equal(t, ctx, waitCtx)
+						require.Equal(t, checks, readCalls())
+						events = append(events, "previous")
+						previousCalls++
+						return hookErr
+					},
+				}, func(current *Account, now time.Time) bool {
+					checks++
+					require.Equal(t, checks, readCalls(), "each check must follow exactly one authoritative read")
+					require.NotSame(t, selected, current)
+					require.Equal(t, fresh, *current)
+					require.WithinDuration(t, time.Now(), now, time.Second)
+					events = append(events, "check")
+					return current.Schedulable
+				})
+
+				for attempt := 0; attempt < 3; attempt++ {
+					fresh.Schedulable = attempt != 1
+					err := plan.Validate(ctx)
+					if attempt == 1 {
+						var invalid *AccountWaitPlanInvalidError
+						require.ErrorAs(t, err, &invalid)
+						require.Equal(t, AccountWaitPlanInvalidUnschedulable, invalid.Reason)
+					} else if hookErr != nil {
+						require.Same(t, hookErr, err)
+					} else {
+						require.NoError(t, err)
+					}
+				}
+				require.Equal(t, []string{"check", "previous", "check", "check", "previous"}, events)
+				require.Equal(t, 3, readCalls())
+				require.Equal(t, 2, previousCalls)
+				require.True(t, selected.Schedulable, "fresh snapshots must not be replaced by the selected account")
+				if lightweightReader {
+					require.Zero(t, fallback.getByIDCalls, "lightweight repository snapshots take precedence")
+				}
+			})
+		}
+	}
+}
+
+func TestAttachAccountWaitPlanValidatorRequiresAdmissionCheck(t *testing.T) {
+	account := &Account{ID: 8803, Status: StatusActive, Schedulable: true}
+	repo := &sequentialOpenAIAccountRepo{
+		getByIDResults: []sequentialOpenAIAccountRepoGetByIDResult{{account: account}},
+	}
+	previousCalls := 0
+	plan := attachAccountWaitPlanValidator(repo, &AccountWaitPlan{
+		AccountID: account.ID,
+		ValidateAccountForWait: func(context.Context) error {
+			previousCalls++
+			return nil
+		},
+	}, nil)
+
+	err := plan.Validate(context.Background())
+	require.EqualError(t, err, "account admission check is required")
+	require.False(t, IsAccountWaitPlanInvalid(err))
+	require.Equal(t, 1, repo.getByIDCalls)
+	require.Zero(t, previousCalls)
+}
+
+func TestPrepareAccountWaitPlanPreservesCompleteValidator(t *testing.T) {
+	for _, preparedBySelection := range []bool{false, true} {
+		t.Run(fmt.Sprintf("selection=%t", preparedBySelection), func(t *testing.T) {
+			account := &Account{ID: 8804, Status: StatusActive, Schedulable: true}
+			repo := &waitPlanStateReaderTestRepo{
+				sequentialOpenAIAccountRepo: &sequentialOpenAIAccountRepo{},
+				readWaitPlanAccount: func(context.Context, int64) (*Account, error) {
+					current := *account
+					return &current, nil
+				},
+			}
+			svc := &OpenAIGatewayService{accountRepo: repo}
+			previousCalls := 0
+			plan := &AccountWaitPlan{AccountID: account.ID, MaxConcurrency: 1}
+			if preparedBySelection {
+				plan.ValidateAccountForWait = func(context.Context) error { previousCalls++; return nil }
+				selection, err := svc.newSelectionResult(context.Background(), account, false, nil, plan)
+				require.NoError(t, err)
+				plan = selection.WaitPlan
+			}
+			require.Nil(t, svc.PrepareAccountWaitPlan(nil))
+			for turn := 0; turn < 3; turn++ {
+				require.Same(t, plan, svc.PrepareAccountWaitPlan(plan))
+			}
+			require.Zero(t, repo.waitPlanReads)
+			for turn := 0; turn < 2; turn++ {
+				require.Same(t, plan, svc.PrepareAccountWaitPlan(plan))
+				require.NoError(t, plan.Validate(context.Background()))
+				require.Equal(t, turn+1, repo.waitPlanReads, "preparing each WebSocket turn must not stack snapshot reads")
+				if preparedBySelection {
+					require.Equal(t, turn+1, previousCalls)
+				}
+			}
+			account.Schedulable = false
+			require.True(t, IsAccountWaitPlanInvalid(plan.Validate(context.Background())))
+			require.Equal(t, 3, repo.waitPlanReads)
+			require.Zero(t, repo.getByIDCalls)
+			if preparedBySelection {
+				require.Equal(t, 2, previousCalls)
+			}
+		})
+	}
+}
+
 func TestAccountWaitPlanCompleteAcquireReleaseIsIdempotent(t *testing.T) {
 	accountReleases := 0
 	proxyReleases := 0
@@ -3540,6 +3693,69 @@ func TestOpenAIStreamingPassthroughResponseIncompleteWithoutDoneMarkerStillSucce
 	require.Equal(t, 1, result.usage.CacheReadInputTokens)
 }
 
+func TestOpenAINonStreamingPassthroughCountsResponseOutputImagesWithZeroTokens(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc := &OpenAIGatewayService{cfg: &config.Config{}}
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+
+	body := []byte(`{
+		"id":"resp_image_zero_tokens",
+		"object":"response",
+		"model":"gpt-5.4",
+		"output":[
+			{"type":"message","role":"assistant","content":[{"type":"output_image","image_url":"data:image/png;base64,Zm9v"}]}
+		],
+		"usage":{"input_tokens":0,"output_tokens":0}
+	}`)
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       io.NopCloser(bytes.NewReader(body)),
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+	}
+
+	result, err := svc.handleNonStreamingResponsePassthrough(c.Request.Context(), resp, c, nil, "gpt-5.4", "")
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.NotNil(t, result.usage)
+	require.Zero(t, result.usage.InputTokens)
+	require.Zero(t, result.usage.OutputTokens)
+	require.Equal(t, 1, result.imageCount)
+}
+
+func TestOpenAIStreamingPassthroughCountsResponseOutputImagesWithZeroTokens(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	cfg := &config.Config{Gateway: config.GatewayConfig{MaxLineSize: defaultMaxLineSize}}
+	svc := &OpenAIGatewayService{cfg: cfg}
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+
+	pr, pw := io.Pipe()
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       pr,
+		Header:     http.Header{},
+	}
+
+	go func() {
+		defer func() { _ = pw.Close() }()
+		_, _ = pw.Write([]byte("data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_image\",\"image_url\":\"data:image/png;base64,Zm9v\"}]}],\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\n"))
+	}()
+
+	result, err := svc.handleStreamingResponsePassthrough(c.Request.Context(), resp, c, &Account{ID: 1}, time.Now(), "", "")
+	_ = pr.Close()
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.NotNil(t, result.usage)
+	require.Zero(t, result.usage.InputTokens)
+	require.Zero(t, result.usage.OutputTokens)
+	require.Equal(t, 1, result.imageCount)
+}
+
 func TestOpenAIStreamingTooLong(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	cfg := &config.Config{
@@ -4571,6 +4787,47 @@ func TestExtractOpenAIUsageFromJSONBytes_ThinkingTokensAliasesAndInvalidValues(t
 	require.Equal(t, 0, usage.OutputTokens)
 	require.Equal(t, 0, usage.ThinkingTokens)
 	require.Equal(t, 0, usage.TextOutputTokens)
+}
+
+func TestParseSSEUsage_OpenAIResponsesImageGenBreakdown(t *testing.T) {
+	svc := &OpenAIGatewayService{}
+	usage := &OpenAIUsage{}
+
+	svc.parseSSEUsage(`{"type":"response.completed","response":{"usage":{"input_tokens":2528,"input_tokens_details":{"cached_tokens":0},"output_tokens":141,"output_tokens_details":{"reasoning_tokens":24},"total_tokens":2669},"tool_usage":{"image_gen":{"input_tokens":102,"input_tokens_details":{"image_tokens":0,"text_tokens":102},"output_tokens":2058,"output_tokens_details":{"image_tokens":2058,"text_tokens":0},"total_tokens":2160}},"tools":[{"type":"image_generation"}],"output":[]}}`, usage)
+
+	require.Equal(t, 2528, usage.InputTokens)
+	require.Equal(t, 141, usage.OutputTokens)
+	require.Equal(t, 2528, usage.TextInputTokens)
+	require.Equal(t, 0, usage.ImageInputTokens)
+	require.Equal(t, 24, usage.ThinkingTokens)
+	require.Equal(t, 117, usage.TextOutputTokens)
+	require.Equal(t, 2058, usage.ImageOutputTokens)
+}
+
+func TestExtractOpenAIUsageFromJSONBytes_OpenAIResponsesImageGenBreakdown(t *testing.T) {
+	usage, ok := extractOpenAIUsageFromJSONBytes([]byte(`{"usage":{"input_tokens":2528,"input_tokens_details":{"cached_tokens":0},"output_tokens":141,"output_tokens_details":{"reasoning_tokens":24},"total_tokens":2669},"tool_usage":{"image_gen":{"input_tokens":102,"input_tokens_details":{"image_tokens":0,"text_tokens":102},"output_tokens":2058,"output_tokens_details":{"image_tokens":2058,"text_tokens":0},"total_tokens":2160}},"tools":[{"type":"image_generation"}],"output":[]}`))
+	require.True(t, ok)
+	require.Equal(t, 2528, usage.InputTokens)
+	require.Equal(t, 141, usage.OutputTokens)
+	require.Equal(t, 2528, usage.TextInputTokens)
+	require.Equal(t, 0, usage.ImageInputTokens)
+	require.Equal(t, 24, usage.ThinkingTokens)
+	require.Equal(t, 117, usage.TextOutputTokens)
+	require.Equal(t, 2058, usage.ImageOutputTokens)
+}
+
+func TestParseSSEUsage_OpenAIResponsesOutputItemDoneTopLevelUsage(t *testing.T) {
+	svc := &OpenAIGatewayService{}
+	usage := &OpenAIUsage{}
+
+	svc.parseSSEUsage(`{"type":"response.output_item.done","item":{"type":"image_generation_call","result":"aGVsbG8="},"usage":{"input_tokens":100,"input_tokens_details":{"image_tokens":20},"output_tokens":50,"output_tokens_details":{"image_tokens":30}}}`, usage)
+
+	require.Equal(t, 100, usage.InputTokens)
+	require.Equal(t, 50, usage.OutputTokens)
+	require.Equal(t, 0, usage.TextInputTokens)
+	require.Equal(t, 20, usage.ImageInputTokens)
+	require.Equal(t, 20, usage.TextOutputTokens)
+	require.Equal(t, 30, usage.ImageOutputTokens)
 }
 
 func TestNormalizeOpenAITextOutputBreakdown_ExcludesThinkingTokens(t *testing.T) {

@@ -3,9 +3,11 @@ package handler
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strconv"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -109,22 +111,197 @@ func advanceAPIKeyToNextBillingGroup(c *gin.Context, apiKey *service.APIKey) (*s
 			if state, ok := middleware2.GetBillingGroupRouteStateFromContext(c); ok && state != nil {
 				state.BypassSelection(candidate)
 			}
+			continue
+		}
+		if err := middleware2.ValidateBillingGroupEndpoint(c, candidate.Group); err != nil {
+			recordBillingGroupQualificationFailure(c, candidate, err)
+			continue
+		}
+		if err := middleware2.ValidateBillingGroupModelAllowlist(c, candidate.Group); err != nil {
+			recordBillingGroupQualificationFailure(c, candidate, err)
+			continue
+		}
+		decision, compositeErr := resolveBillingGroupCompositeCandidate(c, candidate.Group, dispatchPlatform)
+		if errors.Is(compositeErr, errBillingGroupDispatchBypass) {
+			if state, ok := middleware2.GetBillingGroupRouteStateFromContext(c); ok && state != nil {
+				state.BypassSelection(candidate)
+			}
+			continue
+		}
+		if compositeErr != nil {
+			if billingGroupQualificationFailure(compositeErr, &candidate.Group.ID) {
+				recordBillingGroupQualificationFailure(c, candidate, compositeErr)
+				continue
+			}
 			c.Set(billingGroupValidationFailureKey, err)
 			c.Set(billingGroupUseUpstreamFailureKey, false)
 			return apiKey, nil, false
+		}
 		nextKey := cloneAPIKeyForBillingGroup(apiKey, candidate.Group)
 		if nextKey == nil {
 			return apiKey, nil, false
 		}
 		applyBillingGroupContext(c, nextKey, candidate)
+		if decision.Matched {
+			c.Request = c.Request.WithContext(service.WithCompositeRouteDecision(c.Request.Context(), decision))
+		}
 		return nextKey, candidate.Subscription, true
 	}
 
 	return apiKey, nil, false
 }
 
+var errBillingGroupDispatchBypass = errors.New("billing group requires another protocol handler")
+
+type billingGroupRequestValidationError struct {
+	status  int
+	code    string
+	message string
+	cause   error
+}
+
+func (e *billingGroupRequestValidationError) Error() string { return e.message }
+func (e *billingGroupRequestValidationError) Unwrap() error { return e.cause }
+
+// Only a policy rejection attributed to this candidate is retry authority.
+// Keep the policy cause available for the terminal permission-error response.
+type billingGroupImagePolicyError struct {
+	groupID int64
+	cause   error
+}
+
+func (e *billingGroupImagePolicyError) Error() string { return e.cause.Error() }
+func (e *billingGroupImagePolicyError) Unwrap() error { return e.cause }
+func (e *billingGroupImagePolicyError) Is(target error) bool {
+	return target == service.ErrGroupRequestNotSupported
+}
+
+func resolveBillingGroupCompositeCandidate(c *gin.Context, group *service.Group, dispatchPlatform string) (service.CompositeRouteDecision, error) {
+	var decision service.CompositeRouteDecision
+	if c == nil || c.Request == nil || group == nil || group.Platform != service.PlatformComposite || middleware2.HasForcePlatform(c) {
+		return decision, nil
+	}
+	model, captured := middleware2.GetBillingGroupRequestModel(c)
+	if !captured {
+		model = c.GetString(billingGroupDisplayModelKey)
+	}
+	if model == "" {
+		return decision, nil
+	}
+	endpoint := c.GetString(middleware2.BillingGroupCompositeEndpointKey)
+	if endpoint == "" {
+		path := c.Request.URL.Path
+		switch {
+		case strings.Contains(path, "/v1beta/"):
+			endpoint = service.CompositeRouteEndpointGemini
+		case strings.Contains(path, "/embeddings"):
+			endpoint = service.CompositeRouteEndpointEmbeddings
+		case strings.Contains(path, "/images/"):
+			endpoint = service.CompositeRouteEndpointImages
+		case strings.Contains(path, "/chat/completions"):
+			endpoint = service.CompositeRouteEndpointChatCompletions
+		case strings.Contains(path, "/messages/count_tokens"):
+			endpoint = service.CompositeRouteEndpointCountTokens
+		case strings.Contains(path, "/messages"):
+			endpoint = service.CompositeRouteEndpointMessages
+		default:
+			endpoint = service.CompositeRouteEndpointResponses
+		}
+	}
+	value, _ := c.Get(middleware2.BillingGroupCompositeResolverKey)
+	resolver, _ := value.(*service.CompositeRouteResolver)
+	if resolver == nil {
+		resolver = service.NewCompositeRouteResolver(nil)
+	}
+	resolved, err := resolver.Resolve(c.Request.Context(), group.ID, model, endpoint)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return decision, err
+		}
+		return decision, &billingGroupRequestValidationError{status: http.StatusInternalServerError, code: "server_error", message: "Failed to resolve composite model route", cause: err}
+	}
+	if resolved.OAuthAmbiguous() {
+		service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
+		return decision, &billingGroupRequestValidationError{status: http.StatusBadRequest, code: "invalid_request_error", message: resolved.AmbiguousMessage()}
+	}
+	if !resolved.Matched {
+		// Unknown aliases and ambiguous ownership are not a capability diagnosis.
+		return decision, errBillingGroupDispatchBypass
+	}
+	if taskModel := c.GetString(billingGroupImageTaskModelKey); taskModel != "" && !billingGroupCanRebindRequestModel(c) {
+		if resolved.UpstreamModel != taskModel {
+			// Prepared image tasks retain their target even on endpoints that can
+			// otherwise rebuild text requests for another group's public alias.
+			return decision, errBillingGroupDispatchBypass
+		}
+		if resolved.TargetPlatform != service.PlatformOpenAI {
+			return decision, service.ErrGroupEndpointNotSupported
+		}
+	}
+	if resolved.UpstreamModel != model && !billingGroupCanRebindRequestModel(c) &&
+		!billingGroupCanReuseImageTask(c, resolved.UpstreamModel, resolved.TargetPlatform) {
+		// Preserve existing frame/task/resource replay boundaries when this
+		// handler cannot rebuild a mapped request for the selected group.
+		return decision, errBillingGroupDispatchBypass
+	}
+	switch endpoint {
+	case service.CompositeRouteEndpointGemini:
+		if resolved.TargetPlatform != service.PlatformGemini && resolved.TargetPlatform != service.PlatformAntigravity {
+			return decision, service.ErrGroupEndpointNotSupported
+		}
+	case service.CompositeRouteEndpointEmbeddings, service.CompositeRouteEndpointImages:
+		if resolved.TargetPlatform != service.PlatformOpenAI {
+			return decision, service.ErrGroupEndpointNotSupported
+		}
+	default:
+		if !billingGroupUsesCurrentDispatch(c, dispatchPlatform, &service.Group{Platform: resolved.TargetPlatform}) {
+			return decision, errBillingGroupDispatchBypass
+		}
+	}
+	return resolved, nil
+}
+
+func billingGroupCanRebindRequestModel(c *gin.Context) bool {
+	if c == nil || c.Request == nil || c.Request.Method != http.MethodPost || c.GetBool("billing_group_mapped_task") {
+		return false
+	}
+	path := c.Request.URL.Path
+	if strings.HasSuffix(path, "/chat/completions") && c.GetString(billingGroupImageTaskModelKey) != "" {
+		// Chat's eligibility callback reuses its already prepared image task.
+		return false
+	}
+	return strings.HasSuffix(path, "/responses") || strings.HasSuffix(path, "/chat/completions") ||
+		strings.HasSuffix(path, "/embeddings") || strings.Contains(path, "/v1beta/models/")
+}
+
+func rebindBillingGroupRequestModel(c *gin.Context, apiKey *service.APIKey, clientModel string, body []byte) (string, []byte) {
+	if model := c.GetString(billingGroupImageTaskModelKey); model != "" && c.GetBool(billingGroupImageTaskCompositeMappingKey) &&
+		(apiKey == nil || apiKey.Group == nil || apiKey.Group.Platform != service.PlatformComposite) {
+		// Concrete groups reuse the former Composite image target. Ordinary
+		// channel aliases still reach their eligibility-stage task rebuilder.
+		return model, service.ReplaceModelInBody(body, model)
+	}
+	model := clientModel
+	if original, captured := middleware2.GetBillingGroupRequestModel(c); captured && original != "" {
+		model = original
+	}
+	if apiKey != nil && apiKey.Group != nil && apiKey.Group.Platform == service.PlatformComposite {
+		if upstream, resolved := service.ResolvedUpstreamModelFromContext(c.Request.Context()); resolved && upstream != "" {
+			model = upstream
+		}
+	}
+	return model, service.ReplaceModelInBody(body, model)
+}
+
+func billingGroupUsesCurrentDispatch(c *gin.Context, currentPlatform string, candidate *service.Group) bool {
 	if c == nil || c.Request == nil || candidate == nil || middleware2.HasForcePlatform(c) || currentPlatform == service.PlatformComposite || candidate.Platform == service.PlatformComposite {
 		return true
+	}
+	path := c.Request.URL.Path
+	if !strings.HasSuffix(path, "/messages") && !strings.HasSuffix(path, "/chat/completions") && !strings.Contains(path, "/responses") {
+		return true
+	}
+	openAI := func(platform string) bool {
 	}
 }
 
@@ -255,6 +432,67 @@ func recordBillingGroupQualificationFailure(c *gin.Context, selection *service.A
 	return state.RecordSelectionFailureFromError(selection, service.GroupFailurePhaseHandler, err)
 }
 
+func billingGroupQualificationFailure(err error, groupID *int64) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	for cause := err; cause != nil; cause = errors.Unwrap(cause) {
+		switch failure := cause.(type) {
+		case interface{ Unwrap() []error }, *service.UpstreamFailoverError:
+			return false
+		case *billingGroupImagePolicyError:
+			if failure == nil || failure.groupID <= 0 || groupID == nil || failure.groupID != *groupID || !service.IsReasoningEffortPolicyDenied(failure.cause) {
+				return false
+			}
+		case *service.ChannelModelRestrictionError:
+			if failure == nil || groupID == nil || failure.GroupID != *groupID {
+				return false
+			}
+		case *service.OpenAIAccountSelectionError:
+			if failure == nil {
+				return false
+			}
+			if !service.IsAPIKeyGroupRequestCompatibilityError(failure) {
+				switch failure.Reason {
+				case "no_available_accounts", "no_available_compact_accounts", "all_excluded", "all_candidates_filtered", "all_candidates_became_unschedulable":
+				default:
+					return false
+				}
+			}
+		}
+	}
+	if errors.Is(err, service.ErrBillingServiceUnavailable) || errors.Is(err, service.ErrUserRPMExceeded) ||
+		errors.Is(err, service.ErrAPIKeyRateLimit5hExceeded) || errors.Is(err, service.ErrAPIKeyRateLimit1dExceeded) || errors.Is(err, service.ErrAPIKeyRateLimit7dExceeded) {
+		return false
+	}
+	if service.IsAPIKeyGroupRequestCompatibilityError(err) || errors.Is(err, service.ErrNoAvailableAccounts) || errors.Is(err, service.ErrNoAvailableCompactAccounts) {
+		return true
+	}
+	if groupID != nil && (errors.Is(err, service.ErrGroupNotAllowed) || errors.Is(err, service.ErrNoAvailableBillingGroup)) {
+		return true
+	}
+	code, _ := service.ClassifyAPIKeyGroupFailure(err)
+	switch code {
+	case service.GroupFailureCodeInsufficientBalance, service.GroupFailureCodeUsageLimitExceeded,
+		service.GroupFailureCodeSubscriptionExpired, service.GroupFailureCodeSubscriptionInvalid,
+		service.GroupFailureCodeSubscriptionSuspend, service.GroupFailureCodeSubscriptionMissing,
+		service.GroupFailureCodeRequestNotSupported:
+		return true
+	}
+	return errors.Is(err, service.ErrGroupRPMExceeded) || errors.Is(err, service.ErrUserPlatformDailyQuotaExhausted) ||
+		errors.Is(err, service.ErrUserPlatformWeeklyQuotaExhausted) || errors.Is(err, service.ErrUserPlatformMonthlyQuotaExhausted)
+}
+
+
+func billingGroupValidationFailure(c *gin.Context) error {
+	if c == nil {
+		return nil
+	}
+	value, _ := c.Get(billingGroupValidationFailureKey)
+	err, _ := value.(error)
+	return err
+}
+
 func tryAdvanceAPIKeyToNextBillingGroup(c *gin.Context, apiKey **service.APIKey, subscription **service.UserSubscription, failure error, streamStarted bool, forcedAccount bool) bool {
 	if c == nil || c.Request == nil || apiKey == nil || *apiKey == nil {
 		return false
@@ -301,6 +539,10 @@ func tryAdvanceAPIKeyToNextBillingGroupValidated(c *gin.Context, apiKey **servic
 			failure = service.ErrInsufficientBalance
 			continue
 		}
+	if service.IsReasoningEffortPolicyDenied(failure) && billingGroupQualificationFailure(failure, (*apiKey).GroupID) && billingGroupValidationFailure(c) == nil {
+		c.Set(billingGroupValidationFailureKey, failure)
+		c.Set(billingGroupUseUpstreamFailureKey, false)
+	}
 	*apiKey = originalKey
 	if subscription != nil {
 		*subscription = originalSub
@@ -333,6 +575,40 @@ func multiGroupRouteUnavailableDetails(c *gin.Context) (int, string, gin.H, bool
 		service.SetOpsLocalErrorType(c, errorType, code)
 	}
 	return state.HTTPStatus(), message, gin.H{"group_failures": failures}, true
+}
+
+func writeBillingGroupValidationFailure(c *gin.Context, write func(int, string, string, string, gin.H)) bool {
+	if failoverClientGone(c) {
+		return true
+	}
+	err := billingGroupValidationFailure(c)
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if !c.Writer.Written() {
+			c.Status(statusClientClosedRequest)
+		}
+		return true
+	}
+	status, code, message, reason, metadata, retryAfter := billingErrorDetailsWithMetadata(c.Request, err)
+	var requestErr *billingGroupRequestValidationError
+	if errors.As(err, &requestErr) {
+		status, code, message = requestErr.status, requestErr.code, requestErr.message
+	}
+	if errors.Is(err, service.ErrGroupRequestNotSupported) {
+		status, code, message = http.StatusBadRequest, "invalid_request_error", "Model is not supported by this group"
+	}
+	var imagePolicyErr *billingGroupImagePolicyError
+	if errors.As(err, &imagePolicyErr) && imagePolicyErr != nil && billingGroupQualificationFailure(err, &imagePolicyErr.groupID) {
+		service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalPolicyDenied)
+		status, code, message = http.StatusForbidden, "permission_error", err.Error()
+	}
+	if retryAfter > 0 {
+		c.Header("Retry-After", strconv.Itoa(retryAfter))
+	}
+	write(status, code, message, reason, metadata)
+	return true
 }
 
 func (h *GatewayHandler) handleMultiGroupRouteUnavailable(c *gin.Context, streamStarted bool) bool {

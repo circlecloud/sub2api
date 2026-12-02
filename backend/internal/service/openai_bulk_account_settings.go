@@ -75,7 +75,9 @@ func normalizeBulkOpenAIEndpointCapabilities(raw any) (any, bool, error) {
 		return nil, true, nil
 	}
 
-	values := make([]string, 0, 2)
+	values := make([]string, 0, 5)
+	selected := make(map[string]bool, 5)
+	isMap := false
 	switch typed := raw.(type) {
 	case []any:
 		for _, item := range typed {
@@ -87,37 +89,56 @@ func normalizeBulkOpenAIEndpointCapabilities(raw any) (any, bool, error) {
 		}
 	case []string:
 		values = append(values, typed...)
+	case map[string]any:
+		isMap = true
+		for capability, value := range typed {
+			enabled, ok := value.(bool)
+			if !ok || !isConfigurableOpenAIAPIKeyEndpointCapability(capability) {
+				return nil, false, invalidBulkOpenAIEndpointCapabilities()
+			}
+			selected[capability] = enabled
+		}
+	case map[string]bool:
+		isMap = true
+		for capability, enabled := range typed {
+			if !isConfigurableOpenAIAPIKeyEndpointCapability(capability) {
+				return nil, false, invalidBulkOpenAIEndpointCapabilities()
+			}
+			selected[capability] = enabled
+		}
 	default:
 		return nil, false, invalidBulkOpenAIEndpointCapabilities()
 	}
 
-	selected := make(map[string]bool, 2)
+	normalized := make([]string, 0, len(values))
 	for _, value := range values {
-		switch OpenAIEndpointCapability(value) {
-		case OpenAIEndpointCapabilityChatCompletions, OpenAIEndpointCapabilityEmbeddings:
-			selected[value] = true
-		default:
+		if !isConfigurableOpenAIAPIKeyEndpointCapability(value) {
 			return nil, false, invalidBulkOpenAIEndpointCapabilities()
+		}
+		if !selected[value] {
+			normalized = append(normalized, value)
+			selected[value] = true
 		}
 	}
 	if len(selected) == 0 {
 		return nil, false, invalidBulkOpenAIEndpointCapabilities()
 	}
 
+	if selected[string(OpenAIEndpointCapabilitySeedream)] && (selected[string(OpenAIEndpointCapabilityImagesGenerations)] || selected[string(OpenAIEndpointCapabilityImagesEdits)]) {
+		return nil, false, infraerrors.BadRequest("OPENAI_ENDPOINT_CAPABILITIES_INVALID", "seedream is mutually exclusive with images_generations and images_edits")
+	}
 	includeChat := selected[string(OpenAIEndpointCapabilityChatCompletions)]
-	if includeChat && selected[string(OpenAIEndpointCapabilityEmbeddings)] {
-		return nil, true, nil
+	if isMap {
+		// Keep explicit false entries: an empty container would inherit defaults.
+		return selected, includeChat, nil
 	}
-	if includeChat {
-		return []string{string(OpenAIEndpointCapabilityChatCompletions)}, true, nil
-	}
-	return []string{string(OpenAIEndpointCapabilityEmbeddings)}, false, nil
+	return normalized, includeChat, nil
 }
 
 func invalidBulkOpenAIEndpointCapabilities() error {
 	return infraerrors.BadRequest(
 		"OPENAI_ENDPOINT_CAPABILITIES_INVALID",
-		"openai_capabilities must contain chat_completions, embeddings, or both",
+		"openai_capabilities must be null, a non-empty array of chat_completions, embeddings, images_generations, images_edits, seedance, or seedream, or a non-empty boolean map of those capabilities",
 	)
 }
 

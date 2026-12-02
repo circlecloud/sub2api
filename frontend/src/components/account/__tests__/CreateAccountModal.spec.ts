@@ -483,6 +483,56 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     await flushPromises()
 
     expect(createAccountMock).toHaveBeenCalledTimes(1)
+    expect(createAccountMock.mock.calls[0]?.[0]?.credentials?.openai_capabilities).toEqual(['chat_completions', 'embeddings', 'images_generations', 'images_edits'])
+  })
+
+  it('submits explicit four-endpoint defaults through the shared creation path', async () => {
+    const wrapper = mountModal()
+    await selectButtonByText(wrapper, 'OpenAI')
+    await selectButtonByText(wrapper, 'API Key')
+    await wrapper.get('form#create-account-form input[type="text"]').setValue('Shared create defaults')
+    const setup = (wrapper.vm as unknown as { $: { setupState: {
+      createAccountAndFinish: (platform: string, type: string, credentials: Record<string, unknown>) => Promise<void>
+    } } }).$.setupState
+    await setup.createAccountAndFinish('openai', 'apikey', { api_key: 'test-key' })
+    await flushPromises()
+    expect(createAccountMock).toHaveBeenCalledOnce()
+    expect(createAccountMock.mock.calls[0][0].credentials.openai_capabilities).toEqual(['chat_completions', 'embeddings', 'images_generations', 'images_edits'])
+    wrapper.unmount()
+  })
+
+  it.each(['form', 'shared'] as const)('saves Seedance-only through the %s creation path with known endpoints explicitly disabled', async path => {
+    const wrapper = mountModal()
+    await selectButtonByText(wrapper, 'OpenAI')
+    await selectButtonByText(wrapper, 'API Key')
+    await wrapper.get('[data-testid="openai-endpoint-capability-seedance"]').setValue(true)
+    await wrapper.get('[data-testid="openai-endpoint-capability-chat_completions"]').setValue(false)
+    await wrapper.get('[data-testid="openai-endpoint-capability-embeddings"]').setValue(false)
+    await wrapper.get('[data-testid="openai-endpoint-capability-images_generations"]').setValue(false)
+    await wrapper.get('[data-testid="openai-endpoint-capability-images_edits"]').setValue(false)
+    await wrapper.get('[data-testid="openai-endpoint-capability-seedance"]').setValue(false)
+    expect(wrapper.get<HTMLInputElement>('[data-testid="openai-endpoint-capability-seedance"]').element.checked).toBe(true)
+    expect(wrapper.get('[data-testid="openai-images-edits-text-as-image"]').attributes('disabled')).toBeDefined()
+    await wrapper.get('form#create-account-form input[type="text"]').setValue('Seedance only')
+    await wrapper.get('form#create-account-form input[type="password"]').setValue('test-key')
+    if (path === 'form') {
+      await wrapper.get('form#create-account-form').trigger('submit.prevent')
+    } else {
+      const setup = (wrapper.vm as unknown as { $: { setupState: {
+        createAccountAndFinish: (platform: string, type: string, credentials: Record<string, unknown>) => Promise<void>
+      } } }).$.setupState
+      await setup.createAccountAndFinish('openai', 'apikey', { api_key: 'test-key' })
+    }
+    await flushPromises()
+    expect(createAccountMock).toHaveBeenCalledOnce()
+    const payload = createAccountMock.mock.calls[0][0]
+    expect(payload.credentials.openai_capabilities).toEqual({
+      seedance: true, chat_completions: false, embeddings: false, images_generations: false, images_edits: false
+    })
+    expect(resolveOpenAIEndpointCapabilities(payload.credentials.openai_capabilities)).toEqual(['seedance'])
+    expect(isOpenAITextAsImageEligible('openai', 'apikey', payload.credentials.openai_capabilities)).toBe(false)
+    expect(payload.extra ?? {}).not.toHaveProperty('openai_images_edits_text_as_image')
+    wrapper.unmount()
   })
 
   it('submits a non-empty OpenAI endpoint subset in fixed order', async () => {
@@ -496,13 +546,23 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
       '[data-testid="openai-endpoint-capability-embeddings"]'
     ).setValue(false)
     await wrapper.get<HTMLInputElement>(
+      '[data-testid="openai-endpoint-capability-seedance"]'
+    ).setValue(true)
+    await wrapper.get<HTMLInputElement>(
+      '[data-testid="openai-endpoint-capability-chat_completions"]'
     ).setValue(false)
+    await wrapper.get<HTMLInputElement>(
+      '[data-testid="openai-endpoint-capability-chat_completions"]'
+    ).setValue(true)
 
     await wrapper.get('form#create-account-form').trigger('submit.prevent')
     await flushPromises()
 
     expect(createAccountMock.mock.calls[0]?.[0]?.credentials?.openai_capabilities).toEqual([
       'chat_completions',
+      'images_generations',
+      'images_edits',
+      'seedance'
     ])
   })
 
@@ -523,6 +583,13 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     await chat.setValue(false)
 
     expect(chat.element.checked).toBe(true)
+    await wrapper.get('form#create-account-form input[type="text"]').setValue('Last capability')
+    await wrapper.get('form#create-account-form input[type="password"]').setValue('test-api-key')
+    await wrapper.get('form#create-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(createAccountMock).toHaveBeenCalledOnce()
+    expect(createAccountMock.mock.calls[0]?.[0]?.credentials?.openai_capabilities).toEqual(['chat_completions'])
+    wrapper.unmount()
   it('clears proxy pool config when switching from pool proxy to non-pool proxy', async () => {
     const wrapper = mountModal([], [
       { id: 9, name: 'pool', protocol: 'pool' },
@@ -573,6 +640,28 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     expect(createAccountMock.mock.calls[0]?.[0]?.extra?.upstream_request_id_header).toBe('X-Oneapi-Request-Id')
   })
 
+  it('shows one URL conversion control only for OpenAI API Key and resets on reopen', async () => {
+    const wrapper = mountModal()
+    const selector = '[data-testid="openai-images-url-to-b64-json-toggle"]'
+    expect(wrapper.findAll(selector)).toHaveLength(0)
+    await selectButtonByText(wrapper, 'OpenAI')
+    expect(wrapper.findAll(selector)).toHaveLength(0)
+    await selectButtonByText(wrapper, 'API Key')
+    expect(wrapper.findAll(selector)).toHaveLength(1)
+    expect(wrapper.get(selector).attributes('aria-label')).toBeTruthy()
+    await wrapper.get(selector).trigger('click')
+    expect(wrapper.get(selector).attributes('aria-checked')).toBe('true')
+    await wrapper.setProps({ show: false })
+    await wrapper.setProps({ show: true })
+    await selectButtonByText(wrapper, 'OpenAI')
+    await selectButtonByText(wrapper, 'API Key')
+    expect(wrapper.findAll(selector)).toHaveLength(1)
+    expect(wrapper.get(selector).attributes('aria-checked')).toBe('false')
+    await selectButtonByText(wrapper, 'Anthropic')
+    expect(wrapper.findAll(selector)).toHaveLength(0)
+    wrapper.unmount()
+  })
+
   it('omits images_url_to_b64_json from extra by default', async () => {
     await submitApiKeyAccount('openai')
 
@@ -586,6 +675,7 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     await selectButtonByText(wrapper, 'API Key')
     await wrapper.get('form#create-account-form input[type="text"]').setValue('openai account')
     await wrapper.get('form#create-account-form input[type="password"]').setValue('test-api-key')
+    expect(wrapper.findAll('[data-testid="openai-images-url-to-b64-json-toggle"]')).toHaveLength(1)
     await wrapper.get('[data-testid="openai-images-url-to-b64-json-toggle"]').trigger('click')
     await wrapper.get('form#create-account-form').trigger('submit.prevent')
     await flushPromises()

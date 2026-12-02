@@ -37,6 +37,26 @@ func TestExtractOpenAIUsageFromJSONBytes_MergesHostedImageGenToolUsage(t *testin
 	assert.Equal(t, 7620, usage.ImageInputTokens, "image input tokens merged from tool_usage.image_gen")
 }
 
+func TestExtractOpenAIUsageFromJSONBytes_ToolOnlyImageGenAcrossResponseLayers(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{"root", `{"tool_usage":{"image_gen":{"input_tokens_details":{"image_tokens":17},"output_tokens_details":{"image_tokens":19}}}}`},
+		{"response", `{"response":{"tool_usage":{"image_gen":{"input_tokens_details":{"image_tokens":17},"output_tokens_details":{"image_tokens":19}}}}}`},
+		{"data", `{"data":{"tool_usage":{"image_gen":{"input_tokens_details":{"image_tokens":17},"output_tokens_details":{"image_tokens":19}}}}}`},
+		{"data.response", `{"data":{"response":{"tool_usage":{"image_gen":{"input_tokens_details":{"image_tokens":17},"output_tokens_details":{"image_tokens":19}}}}}}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			usage, ok := extractOpenAIUsageFromJSONBytes([]byte(tt.body))
+			assert.True(t, ok)
+			assert.Equal(t, 17, usage.ImageInputTokens)
+			assert.Equal(t, 19, usage.ImageOutputTokens)
+		})
+	}
+}
+
 func TestExtractOpenAIUsageFromJSONBytes_NonStreamingMergesImageGen(t *testing.T) {
 	// Non-streaming response with top-level usage + tool_usage
 	body := []byte(`{

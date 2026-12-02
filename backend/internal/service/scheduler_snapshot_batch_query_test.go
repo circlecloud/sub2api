@@ -324,7 +324,29 @@ func TestSchedulerRebuildBatchSharesOpenAIPlatformQuery(t *testing.T) {
 		require.Zero(t, full)
 		require.Equal(t, run, idOnly)
 	}
-	require.Equal(t, 2, repo.callCount(batchAccountQueryKey{groupID: groupID, platform: PlatformOpenAI}), "账号载荷不得跨重建批次复用")
+	require.Equal(t, 2, repo.callCount(batchAccountQueryKey{groupID: groupID, platform: PlatformGrok}), "账号载荷不得跨重建批次复用")
+}
+
+func TestSchedulerRebuildBatchKeepsCompactOpenAICapabilityBucketsOnFullWrites(t *testing.T) {
+	const groupID int64 = 219
+	single := SchedulerBucket{GroupID: groupID, Platform: PlatformOpenAI, Mode: SchedulerModeSingle, Capability: AccountInterfaceCapabilityOpenAIImages}
+	forced := SchedulerBucket{GroupID: groupID, Platform: PlatformOpenAI, Mode: SchedulerModeForced, Capability: AccountInterfaceCapabilityOpenAIImages}
+	cache := newBatchSnapshotAccountIDCache()
+	cache.idOnlyError[forced] = errors.New("scheduler compact snapshot requires full accounts")
+	repo := newBatchAccountQueryRepo()
+	svc := newBatchQueryTestService(cache, repo, config.RunModeStandard)
+
+	require.NoError(t, svc.rebuildBuckets(context.Background(), []SchedulerBucket{single, forced}, "compact"))
+	require.Equal(t, 1, repo.callCount(batchAccountQueryKey{groupID: groupID, platform: PlatformOpenAI}), "相同 capability 查询仍应在批次内复用")
+	for _, bucket := range []SchedulerBucket{single, forced} {
+		full, idOnly := cache.reuseCounts(bucket)
+		require.Zero(t, full, bucket.String())
+		require.Zero(t, idOnly, "OpenAI compact 快照不得使用 ID-only 写入: %s", bucket.String())
+		_, attempts, _, writes := cache.bucketState(bucket)
+		require.Equal(t, 1, attempts, bucket.String())
+		require.Len(t, writes, 1, bucket.String())
+		require.Equal(t, "source", writes[0].accounts[0].Name, "OpenAI compact 快照必须接收完整账号: %s", bucket.String())
+	}
 }
 
 func TestSchedulerRebuildBatchDoesNotReuseAccountPayloadAfterFirstWriterFailure(t *testing.T) {

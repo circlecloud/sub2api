@@ -646,6 +646,8 @@ import {
 import { useI18n } from 'vue-i18n'
 import { adminAPI } from '@/api'
 import type {
+  OpenAIImageBackendModelMappingSettings,
+  OpenAIImageResponsesModelMappingSettings,
   OpenAIModelListAccountCandidate,
   OpenAIModelListTier,
   SystemSettings,
@@ -721,6 +723,11 @@ const openAISectionDefinitions = [
     testId: 'warm-pool',
     labelKey: 'admin.settings.openaiSectionTabs.warmPool',
   },
+  {
+    key: 'webCapability',
+    testId: 'web-capability',
+    labelKey: 'admin.settings.openaiSectionTabs.webCapability',
+  },
 ] as const
 
 type OpenAISectionKey = (typeof openAISectionDefinitions)[number]['key']
@@ -728,8 +735,29 @@ type OpenAISectionKey = (typeof openAISectionDefinitions)[number]['key']
 const activeOpenAISection = ref<OpenAISectionKey>('requestProcessing')
 
 
+const activeWebCapabilityTab = ref<WebCapabilityTabKey>('webSettings')
 
+const webCapabilityTabDefinitions = [
+  {
+    key: 'webSettings',
+    testId: 'web-settings',
+    labelKey: 'admin.settings.openaiWebCapabilityTabs.webSettings',
+  },
+  {
+    key: 'imageModelMapping',
+    testId: 'image-model-mapping',
+    labelKey: 'admin.settings.openaiWebCapabilityTabs.imageModelMapping',
+  },
+] as const
 
+const webCapabilityTabs = computed(() =>
+  webCapabilityTabDefinitions.map((tab) => ({
+    ...tab,
+    label: t(tab.labelKey),
+    tabId: `openai-web-capability-tab-${tab.testId}`,
+    panelId: `openai-web-capability-panel-${tab.testId}`,
+  })),
+)
 
 const openAISectionTabs = computed(() =>
   openAISectionDefinitions.map((section) => ({
@@ -739,13 +767,76 @@ const openAISectionTabs = computed(() =>
     panelId: `openai-section-panel-${section.testId}`,
   })),
 )
+const webCapabilityTabRefs: Partial<
+  Record<WebCapabilityTabKey, HTMLButtonElement | null>
+> = {}
 const openAISectionTabRefs: Partial<
   Record<OpenAISectionKey, HTMLButtonElement | null>
 > = {}
 
+function setWebCapabilityTabRef(
+  tabKey: WebCapabilityTabKey,
+  element: Element | ComponentPublicInstance | null,
+) {
+  webCapabilityTabRefs[tabKey] =
+    element instanceof HTMLButtonElement ? element : null
+}
 
+function focusWebCapabilityTab(tabKey: WebCapabilityTabKey) {
+  void nextTick(() => {
+    webCapabilityTabRefs[tabKey]?.focus()
+  })
+}
 
+function activateWebCapabilityTab(
+  tabKey: WebCapabilityTabKey,
+  options: { focus?: boolean } = {},
+) {
+  activeWebCapabilityTab.value = tabKey
+  if (options.focus) {
+    focusWebCapabilityTab(tabKey)
+  }
+}
 
+function onWebCapabilityTabKeydown(
+  event: KeyboardEvent,
+  tabKey: WebCapabilityTabKey,
+) {
+  const currentIndex = webCapabilityTabDefinitions.findIndex(
+    (tab) => tab.key === tabKey,
+  )
+  if (currentIndex === -1) {
+    return
+  }
+
+  let targetIndex = currentIndex
+
+  switch (event.key) {
+    case 'ArrowRight':
+    case 'ArrowDown':
+      targetIndex = (currentIndex + 1) % webCapabilityTabDefinitions.length
+      break
+    case 'ArrowLeft':
+    case 'ArrowUp':
+      targetIndex =
+        (currentIndex - 1 + webCapabilityTabDefinitions.length) %
+        webCapabilityTabDefinitions.length
+      break
+    case 'Home':
+      targetIndex = 0
+      break
+    case 'End':
+      targetIndex = webCapabilityTabDefinitions.length - 1
+      break
+    default:
+      return
+  }
+
+  event.preventDefault()
+  activateWebCapabilityTab(webCapabilityTabDefinitions[targetIndex].key, {
+    focus: true,
+  })
+}
 
 function setOpenAISectionTabRef(
   sectionKey: OpenAISectionKey,
@@ -986,9 +1077,203 @@ async function syncOpenAIModelList(tier: OpenAIModelListTier) {
 }
 
 
+interface OpenAIImageBackendModelMappingRow {
+  id: number
+  source: string
+  target: string
+}
+
+const mappingRows = ref<OpenAIImageBackendModelMappingRow[]>([])
+let nextMappingRowID = 0
+
+function createMappingRow(source = '', target = ''): OpenAIImageBackendModelMappingRow {
+  return {
+    id: nextMappingRowID++,
+    source,
+    target,
+  }
+}
+
+function buildImageBackendModelMappingRecord(
+  rows: OpenAIImageBackendModelMappingRow[],
+): Record<string, string> {
+  return Object.fromEntries(
+    rows.flatMap(({ source, target }) => {
+      const normalizedSource = source.trim()
+      if (!normalizedSource) {
+        return []
+      }
+
+      const normalizedTarget = target.trim() || 'auto'
+      return [[normalizedSource, normalizedTarget] as const]
+    }),
+  )
+}
+
+function replaceMappingRows(
+  settings: OpenAIImageBackendModelMappingSettings | null | undefined,
+) {
+  mappingRows.value = Object.entries(settings?.model_mapping ?? {}).map(
+    ([source, target]) => createMappingRow(source, target),
+  )
+}
+
+function syncMappingRowsToForm() {
+  form.value.openai_image_backend_model_mapping.model_mapping =
+    buildImageBackendModelMappingRecord(mappingRows.value)
+}
+
+function addMappingRow() {
+  mappingRows.value.push(createMappingRow())
+}
+
+function removeMappingRow(index: number) {
+  mappingRows.value.splice(index, 1)
+}
+
+function applyImageBackendPreset(source: string, target: string) {
+  const normalizedSource = source.trim()
+  const normalizedTarget = target.trim() || 'auto'
+  const existingRow = mappingRows.value.find(
+    (row) => row.source.trim() === normalizedSource,
+  )
+
+  if (existingRow) {
+    existingRow.source = normalizedSource
+    existingRow.target = normalizedTarget
+    return
+  }
+
+  mappingRows.value.push(createMappingRow(normalizedSource, normalizedTarget))
+}
+
+function getDuplicateImageBackendModelSource(): string | null {
+  const seenSources = new Set<string>()
+
+  for (const row of mappingRows.value) {
+    const normalizedSource = row.source.trim()
+    if (!normalizedSource) {
+      continue
+    }
+
+    if (seenSources.has(normalizedSource)) {
+      return normalizedSource
+    }
+
+    seenSources.add(normalizedSource)
+  }
+
+  return null
+}
+
+function validateOpenAIImageBackendModelMapping() {
+  const duplicateSource = getDuplicateImageBackendModelSource()
+  if (duplicateSource) {
+    throw new Error(
+      t('admin.settings.openaiImageBackendModelMapping.duplicateSource', {
+        model: duplicateSource,
+      }),
+    )
+  }
+
+  syncMappingRowsToForm()
+}
+
+interface OpenAIImageResponsesModelMappingRow {
+  id: number
+  source: string
+  target: string
+}
+
+const responsesMappingRows = ref<OpenAIImageResponsesModelMappingRow[]>([])
+let nextResponsesMappingRowID = 0
+
+function createResponsesMappingRow(source = '', target = ''): OpenAIImageResponsesModelMappingRow {
+  return {
+    id: nextResponsesMappingRowID++,
+    source,
+    target,
+  }
+}
+
+function buildImageResponsesModelMappingRecord(
+  rows: OpenAIImageResponsesModelMappingRow[],
+): Record<string, string> {
+  return Object.fromEntries(
+    rows.flatMap(({ source, target }) => {
+      const normalizedSource = source.trim()
+      if (!normalizedSource) {
+        return []
+      }
+      const normalizedTarget = target.trim()
+      return [[normalizedSource, normalizedTarget] as const]
+    }),
+  )
+}
+
+function replaceResponsesMappingRows(
+  settings: OpenAIImageResponsesModelMappingSettings | null | undefined,
+) {
+  responsesMappingRows.value = Object.entries(settings?.model_mapping ?? {}).map(
+    ([source, target]) => createResponsesMappingRow(source, target),
+  )
+}
+
+function syncResponsesMappingRowsToForm() {
+  form.value.openai_image_responses_model_mapping.model_mapping =
+    buildImageResponsesModelMappingRecord(responsesMappingRows.value)
+}
+
+function addResponsesMappingRow() {
+  responsesMappingRows.value.push(createResponsesMappingRow())
+}
+
+function removeResponsesMappingRow(index: number) {
+  responsesMappingRows.value.splice(index, 1)
+}
+
+function applyImageResponsesPreset(source: string, target: string) {
+  const normalizedSource = source.trim()
+  const normalizedTarget = target.trim()
+  const existingRow = responsesMappingRows.value.find(
+    (row) => row.source.trim() === normalizedSource,
+  )
+  if (existingRow) {
+    existingRow.source = normalizedSource
+    existingRow.target = normalizedTarget
+    return
+  }
+  responsesMappingRows.value.push(createResponsesMappingRow(normalizedSource, normalizedTarget))
+}
+
+function getDuplicateImageResponsesModelSource(): string | null {
+  const seenSources = new Set<string>()
+  for (const row of responsesMappingRows.value) {
+    const normalizedSource = row.source.trim()
+    if (!normalizedSource) continue
+    if (seenSources.has(normalizedSource)) return normalizedSource
+    seenSources.add(normalizedSource)
+  }
+  return null
+}
+
+function validateOpenAIImageResponsesModelMapping() {
+  const duplicateSource = getDuplicateImageResponsesModelSource()
+  if (duplicateSource) {
+    throw new Error(
+      t('admin.settings.openaiImageResponsesModelMapping.duplicateSource', {
+        model: duplicateSource,
+      }),
+    )
+  }
+  syncResponsesMappingRowsToForm()
+}
+
 defineExpose({
   validateOpenAISessionScheduling,
   validateOpenAIModelLists,
+  validateOpenAIImageBackendModelMapping,
+  validateOpenAIImageResponsesModelMapping,
 })
 
 watch(
@@ -1001,9 +1286,25 @@ onMounted(() => {
   void loadOpenAIModelListCandidates()
 })
 
+watch(
+  () => form.value.openai_image_backend_model_mapping,
+  (settings) => {
+    replaceMappingRows(settings)
+  },
+  { immediate: true },
+)
 
+watch(mappingRows, syncMappingRowsToForm, { deep: true })
 
+watch(
+  () => form.value.openai_image_responses_model_mapping,
+  (settings) => {
+    replaceResponsesMappingRows(settings)
+  },
+  { immediate: true },
+)
 
+watch(responsesMappingRows, syncResponsesMappingRowsToForm, { deep: true })
 
 type AdaptiveConfigKey = keyof SystemSettings['openai_stream_rectifier_adaptive']
 

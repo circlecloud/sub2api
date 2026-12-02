@@ -1001,6 +1001,83 @@
         </div>
       </div>
 
+      <!-- OpenAI API Key WS mode -->
+      <div v-if="allOpenAIAPIKey" class="border-t border-gray-200 pt-4 dark:border-dark-600">
+        <div class="mb-3 flex items-center justify-between">
+          <label
+            id="bulk-edit-openai-apikey-ws-mode-label"
+            class="input-label mb-0"
+            for="bulk-edit-openai-apikey-ws-mode-enabled"
+          >
+            {{ t('admin.accounts.openai.wsMode') }}
+          </label>
+          <input
+            v-model="enableOpenAIAPIKeyWSMode"
+            id="bulk-edit-openai-apikey-ws-mode-enabled"
+            type="checkbox"
+            aria-controls="bulk-edit-openai-apikey-ws-mode"
+            class="rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+          />
+        </div>
+        <div
+          id="bulk-edit-openai-apikey-ws-mode"
+          :class="!enableOpenAIAPIKeyWSMode && 'pointer-events-none opacity-50'"
+        >
+          <p class="mb-3 text-xs text-gray-500 dark:text-gray-400">
+            {{ t('admin.accounts.openai.wsModeDesc') }}
+          </p>
+          <p v-if="openAIAPIKeyWSModeHintKey" class="mb-3 text-xs text-gray-500 dark:text-gray-400">
+            {{ t(openAIAPIKeyWSModeHintKey) }}
+          </p>
+          <Select
+            v-model="openaiAPIKeyResponsesWebSocketV2Mode"
+            data-testid="bulk-edit-openai-apikey-ws-mode-select"
+            :options="openAIWSModeOptions"
+            aria-labelledby="bulk-edit-openai-apikey-ws-mode-label"
+          />
+        </div>
+      </div>
+
+      <!-- OpenAI OAuth images backend scheduling -->
+      <div
+        class="border-t border-gray-200 pt-4 dark:border-dark-600"
+      >
+        <div class="mb-3 flex items-center justify-between">
+          <div class="flex-1 pr-4">
+            <label
+              id="bulk-edit-openai-images-backend-label"
+              class="input-label mb-0"
+              for="bulk-edit-openai-images-backend-enabled"
+            >
+              {{ t('admin.accounts.openai.imagesBackendBulkEnable') }}
+            </label>
+            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+              {{ t('admin.accounts.openai.imagesBackendBulkEnableDesc') }}
+            </p>
+          </div>
+          <input
+            v-model="enableOpenAIImagesBackend"
+            id="bulk-edit-openai-images-backend-enabled"
+            type="checkbox"
+            aria-controls="bulk-edit-openai-images-backend-body"
+            class="rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+          />
+        </div>
+        <div
+          id="bulk-edit-openai-images-backend-body"
+          :class="!enableOpenAIImagesBackend && 'pointer-events-none opacity-50'"
+          role="group"
+          aria-labelledby="bulk-edit-openai-images-backend-label"
+        >
+          <OpenAIImagesBackendToggle
+            v-model="openaiImagesBackendEnabled"
+            :disabled="!enableOpenAIImagesBackend"
+            :label="t('admin.accounts.openai.imagesBackend')"
+            :description="t('admin.accounts.openai.imagesBackendDesc')"
+          />
+        </div>
+      </div>
+
       <!-- OpenAI OAuth Codex CLI only -->
       <div v-if="allOpenAIOAuth" class="border-t border-gray-200 pt-4 dark:border-dark-600">
         <div class="mb-3 flex items-center justify-between">
@@ -1699,6 +1776,7 @@ import Select from '@/components/common/Select.vue'
 import ProxySelector from '@/components/common/ProxySelector.vue'
 import GroupSelector from '@/components/common/GroupSelector.vue'
 import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'
+import OpenAIImagesBackendToggle from '@/components/account/OpenAIImagesBackendToggle.vue'
 import Icon from '@/components/icons/Icon.vue'
 import {
   buildModelMappingObject as buildModelMappingPayload,
@@ -1708,6 +1786,10 @@ import HeaderOverrideEditor from '@/components/account/HeaderOverrideEditor.vue'
 import {
   buildHeaderOverridesObject,
   isHeaderOverrideCapable,
+  isOpenAITextAsImageEligible,
+  defaultOpenAIEndpointCapabilities,
+  enableOpenAIEndpointCapability,
+  serializeOpenAIEndpointCapabilities,
   validateHeaderOverrideRows,
   HEADER_OVERRIDE_ENABLED_CREDENTIAL_KEY,
   HEADER_OVERRIDES_CREDENTIAL_KEY,
@@ -1734,6 +1816,13 @@ import { formatDateTimeLocalInput, parseDateTimeLocalInput } from '@/utils/forma
 interface Props {
   show: boolean
   accountIds: number[]
+  selectedAccounts?: Array<{
+    id: number
+    platform: string
+    type: string
+    credentials?: Record<string, unknown>
+    extra?: Record<string, unknown> | null
+  }>
   selectedPlatforms: AccountPlatform[]
   selectedTypes: AccountType[]
   target?: {
@@ -1941,10 +2030,7 @@ const openaiPassthroughModelFilterEnabled = ref(false)
 const openaiFlattenNamespacesEnabled = ref(false)
 const openAILongContextBillingEnabled = ref(false)
 const openAIImageSizeTiers = ref<OpenAIImageSizeTier[]>([...OPENAI_IMAGE_SIZE_TIERS])
-const openAIEndpointCapabilities = ref<OpenAIEndpointCapability[]>([
-  'chat_completions',
-  'embeddings'
-])
+const openAIEndpointCapabilities = ref<OpenAIEndpointCapability[]>([...defaultOpenAIEndpointCapabilities])
 const openAIResponsesMode = ref<OpenAIResponsesMode>('auto')
 const openaiImagesBackendEnabled = ref(false)
 const openAICompactMode = ref<OpenAICompactMode>('auto')
@@ -2080,6 +2166,9 @@ const openAIEndpointCapabilityOptions = computed<
 >(() => [
   { value: 'chat_completions', label: openAITextEndpointCapabilityLabel.value },
   { value: 'embeddings', label: t('admin.accounts.openai.capabilityEmbeddings') },
+  { value: 'images_generations', label: t('admin.accounts.openai.capabilityImagesGenerations') },
+  { value: 'images_edits', label: t('admin.accounts.openai.capabilityImagesEdits') },
+  { value: 'seedream', label: t('admin.accounts.openai.capabilitySeedream') },
   { value: 'seedance', label: 'Seedance (Ark)' }
 ])
 const openAITextGenerationCapabilityEnabled = computed(() =>
@@ -2316,10 +2405,7 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
   }
 
   if (applyOpenAIEndpointCapabilities) {
-    credentials.openai_capabilities =
-      openAIEndpointCapabilities.value.length === 2 && !openAIEndpointCapabilities.value.includes('seedance')
-        ? null
-        : [...openAIEndpointCapabilities.value]
+    credentials.openai_capabilities = serializeOpenAIEndpointCapabilities(openAIEndpointCapabilities.value)
     credentialsChanged = true
   }
 
@@ -2332,6 +2418,11 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
       !openAIResponsesModeApplicable.value || openAIResponsesMode.value === 'auto'
         ? null
         : openAIResponsesMode.value
+  }
+
+  if (enableOpenAIImagesBackend.value && allOpenAIOAuthAccounts.value) {
+    const extra = ensureExtra()
+    extra.openai_oauth_web_backend_enabled = openaiImagesBackendEnabled.value
   }
 
   if (updateOpenAICompactMode.value && showOpenAICompactSection.value) {
@@ -2719,7 +2810,7 @@ watch(
       openaiFlattenNamespacesEnabled.value = false
       openAILongContextBillingEnabled.value = false
       openAIImageSizeTiers.value = [...OPENAI_IMAGE_SIZE_TIERS]
-      openAIEndpointCapabilities.value = ['chat_completions', 'embeddings']
+      openAIEndpointCapabilities.value = [...defaultOpenAIEndpointCapabilities]
       openAIResponsesMode.value = 'auto'
       openaiImagesBackendEnabled.value = false
       openAICompactMode.value = 'auto'

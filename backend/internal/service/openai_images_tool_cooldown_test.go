@@ -5,6 +5,12 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"sync"
+
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -43,6 +49,230 @@ func newImagesCooldownContext(t *testing.T) (*gin.Context, *httptest.ResponseRec
 
 func imagesCooldownAccount() *Account {
 	return &Account{ID: 77, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Name: "img-oauth"}
+}
+
+func TestOpenAIImagesHTTPErrorCodePresentation(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, wantCode, trustedCode string
+	}{
+		{"flat moderation", `{"code":"moderation_blocked","message":"blocked"}`, "moderation_blocked", ""},
+		{"numeric flat", `{"code":400,"message":"blocked"}`, "400", ""},
+		{"trimmed flat", `{"code":" moderation_blocked ","message":"blocked"}`, "moderation_blocked", ""},
+		{"nested wins", `{"error":{"code":"nested","message":"blocked"},"code":"flat"}`, "nested", "nested"},
+		{"detail wins", `{"error":{"message":"blocked"},"detail":{"code":"nested"},"code":"flat"}`, "nested", "nested"},
+		{"embedded wins", `{"error":{"message":"{\"error\":{\"code\":\"nested\",\"message\":\"blocked\"}}"},"code":"flat"}`, "nested", "nested"},
+		{"object omitted", `{"code":{"private":"diagnostic"},"message":"blocked"}`, "", ""},
+		{"array omitted", `{"code":["private"],"message":"blocked"}`, "", ""},
+		{"boolean omitted", `{"code":true,"message":"blocked"}`, "", ""},
+		{"null omitted", `{"code":null,"message":"blocked"}`, "", ""},
+		{"flat unavailable is display only", `{"code":"image_generation_unavailable","message":"blocked"}`, "image_generation_unavailable", ""},
+		{"flat server error is display only", `{"code":"server_error","message":"blocked"}`, "server_error", ""},
+		{"flat revoked is display only", `{"code":"token_revoked","message":"blocked"}`, "token_revoked", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, recorder := newImagesCooldownContext(t)
+			upstreamErr := openAIImagesUpstreamErrorFromHTTP(http.StatusBadRequest, http.Header{"X-Request-Id": {"req_http_error"}}, []byte(tc.body))
+			require.Equal(t, tc.trustedCode, upstreamErr.Code, "HTTP presentation must not change policy classification")
+			require.Equal(t, "req_http_error", upstreamErr.UpstreamRequestID)
+			require.True(t, writeOpenAIImagesUpstreamErrorResponse(c, upstreamErr))
+			require.Equal(t, http.StatusBadRequest, recorder.Code)
+			wantError := `{"error":{"type":"invalid_request_error","message":"blocked"}}`
+			if tc.wantCode != "" {
+				wantError = fmt.Sprintf(`{"error":{"type":"invalid_request_error","message":"blocked","code":%q}}`, tc.wantCode)
+			}
+			require.JSONEq(t, wantError, recorder.Body.String())
+			streamError := string(buildOpenAIImagesStreamErrorBodyFromUpstream(upstreamErr))
+			if tc.wantCode != "" {
+				require.Contains(t, streamError, fmt.Sprintf(`"code":%q`, tc.wantCode))
+			} else {
+				require.NotContains(t, streamError, `"code"`)
+			}
+			if tc.trustedCode == "" {
+				require.NotContains(t, string(openAIImagesUpstreamErrorBody(upstreamErr)), `"code"`, "display-only codes must not be promoted into structured failover bodies")
+			}
+			require.NotContains(t, recorder.Body.String(), "private")
+		})
+	}
+}
+
+func TestOpenAIImagesHTTPFlatCodeDoesNotCoolAccount(t *testing.T) {
+	for _, code := range []string{"image_generation_unavailable", "server_error", "token_revoked"} {
+		t.Run(code, func(t *testing.T) {
+			body := []byte(fmt.Sprintf(`{"code":%q,"message":"blocked"}`, code))
+			upstreamErr := openAIImagesUpstreamErrorFromHTTP(http.StatusBadRequest, nil, body)
+			repo := &countingModelRateLimitRepo{}
+			svc := &OpenAIGatewayService{accountRepo: repo}
+			failover := svc.newOpenAIImagesUpstreamFailoverError(context.Background(), imagesCooldownAccount(), http.StatusBadRequest, nil, body, "gpt-image-2", false, upstreamErr)
+			require.NotNil(t, failover)
+			require.Zero(t, repo.calls, "display-only top-level code must not write tool cooldown")
+			require.False(t, failover.IsCredentialFailure())
+			require.False(t, IsOpenAIImagesRetryableUpstreamError(upstreamErr))
+			require.Empty(t, extractUpstreamErrorCode(body), "shared account policy must still ignore flat codes")
+		})
+	}
+}
+
+func TestImageRepairStructuredSSECooldown(t *testing.T) {
+	for _, message := range []string{"image generation tool is not available for this account", "Image generation temporarily unavailable"} {
+		for _, synthesized := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/synthesized=%v", message, synthesized), func(t *testing.T) {
+				c, _ := newImagesCooldownContext(t)
+				repo := &countingModelRateLimitRepo{}
+				svc := &OpenAIGatewayService{accountRepo: repo}
+				upstreamErr := openAIImagesUpstreamErrorFromSSEPayload([]byte(fmt.Sprintf(`{"type":"response.failed","response":{"error":{"type":"upstream_error","code":"image_generation_unavailable","message":%q}}}`, message)))
+				require.NotNil(t, upstreamErr)
+				upstreamErr.SynthesizedFromModelText = synthesized
+				failover := svc.openAIImagesSSEUpstreamFailoverError(context.Background(), c, imagesCooldownAccount(), &http.Response{StatusCode: 200, Header: http.Header{}}, "https://upstream.example/responses", "gpt-image-2", upstreamErr, true)
+				require.NotNil(t, failover)
+				require.Equal(t, 502, failover.StatusCode)
+				want := 1
+				if synthesized {
+					want = 0
+				}
+				require.Equal(t, want, repo.calls)
+			})
+		}
+	}
+}
+
+func TestImageRepairResponsesToolUsage(t *testing.T) {
+	t.Run("source_presence", func(t *testing.T) {
+		usage := OpenAIUsage{InputTokens: 2528, OutputTokens: 141, TextInputTokens: 2528}
+		presence := openAIImageUsagePresence{input: true, output: true, textInput: true, imageInput: true, imageOutput: true}
+		(&OpenAIGatewayService{}).parseImageUsageSnapshot([]byte(`{"type":"response.completed","response":{"tool_usage":{"image_gen":{"input_tokens":102,"output_tokens":2058,"output_tokens_details":{"image_tokens":2058}}}}}`), &usage, &presence)
+		require.Equal(t, 102, usage.InputTokens)
+		require.Equal(t, 2058, usage.OutputTokens)
+		require.Equal(t, openAIImageUsagePresence{input: true, output: true, imageOutput: true}, presence)
+	})
+	for _, stream := range []bool{false, true} {
+		for _, tool := range []string{
+			`{"input_tokens":102,"output_tokens":2058,"input_tokens_details":{"text_tokens":82,"image_tokens":20},"output_tokens_details":{"image_tokens":2058}}`,
+			`{"input_tokens":0,"output_tokens":0,"input_tokens_details":{"text_tokens":0,"image_tokens":0},"output_tokens_details":{"image_tokens":0}}`,
+			`{"input_tokens":102,"output_tokens":2,"output_tokens_details":{"image_tokens":2058}}`,
+		} {
+			t.Run(fmt.Sprintf("stream=%v/%s", stream, tool), func(t *testing.T) {
+				controller := `{"input_tokens":2528,"output_tokens":141,"input_tokens_details":{"text_tokens":2528,"image_tokens":0},"output_tokens_details":{"image_tokens":0}}`
+				body := "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"image_generation_call\",\"result\":\"aGVsbG8=\"}],\"usage\":" + controller + ",\"tool_usage\":{\"image_gen\":" + tool + "}}}\n\n"
+				svc := &OpenAIGatewayService{httpUpstream: &httpUpstreamRecorder{resp: codexImageTestResponse(200, body, "text/event-stream")}}
+				c, _ := newImagesCooldownContext(t)
+				task := &OpenAIImageTask{Downstream: OpenAIImageProtocolResponses, Model: "gpt-image-2", Prompt: "draw", Endpoint: openAIImagesGenerationsEndpoint, Stream: stream}
+				result, err := svc.ForwardOpenAIImageByRoute(context.Background(), c, testOpenAIImageResponsesOAuthAccount(), task, OpenAIImageRoutePlan{Downstream: task.Downstream, Upstream: OpenAIImageProtocolResponses}, "")
+				require.NoError(t, err)
+				want := []int{102, 2058, 82, 20, 2058}
+				if strings.Contains(tool, `"input_tokens":0`) {
+					want = []int{0, 0, 0, 0, 0}
+				}
+				if strings.Contains(tool, `"output_tokens":2,`) {
+					want = []int{2528, 141, 2528, 0, 0}
+				}
+				u := result.Usage
+				require.Equal(t, want, []int{u.InputTokens, u.OutputTokens, u.TextInputTokens, u.ImageInputTokens, u.ImageOutputTokens})
+			})
+		}
+	}
+}
+
+func TestImageRepairSelfBuiltCapabilityLoss(t *testing.T) {
+	for _, fallback := range []bool{false, true} {
+		t.Run(fmt.Sprint(fallback), func(t *testing.T) {
+			body := `{"error":{"message":"Tool choice 'image_generation' not found in 'tools' parameter.","param":"tool_choice","type":"invalid_request_error"}}`
+			responses := []*http.Response{codexImageTestResponse(400, body, "application/json")}
+			if fallback {
+				responses = append([]*http.Response{codexImageTestResponse(404, `{}`, "application/json")}, responses...)
+			}
+			transport := &httpUpstreamRecorder{responses: responses}
+			repo := &countingModelRateLimitRepo{}
+			svc := &OpenAIGatewayService{httpUpstream: transport, accountRepo: repo, rateLimitService: &RateLimitService{accountRepo: repo}}
+			c, _ := newImagesCooldownContext(t)
+			task := &OpenAIImageTask{Downstream: OpenAIImageProtocolImages, Model: "gpt-image-2", Prompt: "draw", Endpoint: openAIImagesGenerationsEndpoint}
+			protocol := OpenAIImageProtocolResponses
+			if fallback {
+				protocol = OpenAIImageProtocolImages
+			}
+			_, err := svc.ForwardOpenAIImageByRoute(context.Background(), c, testOpenAIImageResponsesOAuthAccount(), task, OpenAIImageRoutePlan{Downstream: task.Downstream, Upstream: protocol}, "")
+			require.Error(t, err)
+			var failover *UpstreamFailoverError
+			require.False(t, errors.As(err, &failover))
+			require.Equal(t, 1, repo.calls)
+			require.True(t, isOpenAIImagesSelfBuiltRequest(transport.lastReq.Context()))
+			require.False(t, isOpenAIImagesSelfBuiltRequest(c.Request.Context()))
+			wantRequests := 1
+			if fallback {
+				wantRequests = 2
+			}
+			require.Len(t, transport.requests, wantRequests)
+		})
+	}
+	t.Run("passthrough", func(t *testing.T) {
+		repo := &countingModelRateLimitRepo{}
+		svc := &OpenAIGatewayService{accountRepo: repo, rateLimitService: &RateLimitService{accountRepo: repo}}
+		body := []byte(`{"error":{"message":"Tool choice 'image_generation' not found in 'tools' parameter.","param":"tool_choice","type":"invalid_request_error"}}`)
+		svc.handleOpenAIAccountUpstreamErrorOutcomeWithImageIntent(context.Background(), imagesCooldownAccount(), 400, http.Header{}, body, knownOpenAIImageIntent(true), true, "gpt-image-2")
+		require.Zero(t, repo.calls)
+	})
+}
+
+
+type imageRepairCancelOnFlushWriter struct {
+	gin.ResponseWriter
+	cancel context.CancelFunc
+}
+
+func (w *imageRepairCancelOnFlushWriter) Flush() {
+	w.ResponseWriter.Flush()
+	w.cancel()
+}
+
+func TestImageRepairLegacyImageThenCancelError(t *testing.T) {
+	for _, cancelled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cancelled=%v", cancelled), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			c, recorder := newImagesCooldownContext(t)
+			c.Request = c.Request.WithContext(ctx)
+			if cancelled {
+				c.Writer = &imageRepairCancelOnFlushWriter{ResponseWriter: c.Writer, cancel: cancel}
+			}
+			reader, writer := io.Pipe()
+			defer reader.Close()
+			drained := make(chan error, 1)
+			image := "data: {\"type\":\"response.image_generation_call.completed\",\"result\":\"aGVsbG8=\"}\n"
+			go func() {
+				defer writer.Close()
+				_, err := io.WriteString(writer, image+"\n"+
+					"data: {\"type\":\"error\",\"error\":{\"type\":\"server_error\",\"message\":\"failed\"},\"usage\":{\"input_tokens\":12,\"output_tokens\":34}}\n\n")
+				if err == nil {
+					_, err = io.WriteString(writer, "data: [DONE]\n\n")
+				}
+				drained <- err
+			}()
+			svc := &OpenAIGatewayService{}
+			usage, _, _, _, err := svc.handleOpenAIImagesStreamingResponse(
+				&http.Response{StatusCode: 200, Header: http.Header{}, Body: reader},
+				c, time.Now(), nil, imagesCooldownAccount())
+			require.Error(t, err)
+			var failover *UpstreamFailoverError
+			require.ErrorAs(t, err, &failover)
+			require.NoError(t, <-drained)
+			require.Equal(t, 12, usage.InputTokens)
+			require.Equal(t, 34, usage.OutputTokens)
+			require.Equal(t, !cancelled, OpenAIImageStreamErrorCommunicated(c))
+			if cancelled {
+				require.Equal(t, image+"\n", recorder.Body.String(), "cancellation must preserve the complete image SSE frame without writing an error or terminal event")
+			} else {
+				require.Contains(t, recorder.Body.String(), "event: error\n")
+			}
+		})
+	}
+}
+
+func TestImageRepairTerminalErrorAPI(t *testing.T) {
+	c, _ := newImagesCooldownContext(t)
+	var typed *openAIImageStreamUpstreamError
+	require.True(t, errors.As(newOpenAIImageStreamUpstreamError("failed"), &typed))
+	require.False(t, OpenAIImageStreamErrorCommunicated(c))
+	MarkOpenAIImageStreamErrorCommunicated(c)
+	require.True(t, OpenAIImageStreamErrorCommunicated(c))
 }
 
 func TestShouldCoolOpenAIImagesToolForError(t *testing.T) {

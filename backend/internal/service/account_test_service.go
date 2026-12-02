@@ -105,9 +105,9 @@ const (
 	grokRealtimeProbeTimeout     = DefaultGrokRealtimeDialTimeout
 )
 
-// isOpenAIImageModel checks if the model is an OpenAI image generation model (e.g. gpt-image-2).
+// isOpenAIImageModel checks models supported by the OpenAI-compatible image routes.
 func isOpenAIImageModel(model string) bool {
-	return strings.HasPrefix(strings.ToLower(model), "gpt-image-")
+	return isOpenAIImageGenerationModel(model)
 }
 
 func isGrokVideoGenerationModel(model string) bool {
@@ -375,7 +375,13 @@ func generateSessionString() (string, error) {
 }
 
 // createTestPayload creates a Claude Code style test request payload
-func createTestPayload(modelID string) (map[string]any, error) {
+func createTestPayload(modelID string, opts ...AccountTestOptions) (map[string]any, error) {
+	input, err := accountTestTextInputFromOptions(opts...)
+	if err != nil {
+		return nil, err
+	}
+	content := input.AnthropicContent("hi")
+	content[len(content)-1]["cache_control"] = map[string]string{"type": "ephemeral"}
 	sessionID, err := generateSessionString()
 	if err != nil {
 		return nil, err
@@ -385,16 +391,8 @@ func createTestPayload(modelID string) (map[string]any, error) {
 		"model": modelID,
 		"messages": []map[string]any{
 			{
-				"role": "user",
-				"content": []map[string]any{
-					{
-						"type": "text",
-						"text": "hi",
-						"cache_control": map[string]string{
-							"type": "ephemeral",
-						},
-					},
-				},
+				"role":    "user",
+				"content": content,
 			},
 		},
 		"system": []map[string]any{
@@ -489,7 +487,11 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
 		return s.testTypeSafeAccountConnection(c, account, prompt)
 	}
 
-	return s.testClaudeAccountConnection(c, account, modelID)
+	if account.Platform == PlatformKiro {
+		return s.testKiroAccountConnection(c, account, modelID, testOpts)
+	}
+
+	return s.testClaudeAccountConnection(c, account, modelID, opts...)
 }
 
 // testModelRoutedAccountConnection probes the native endpoint for the selected
@@ -541,7 +543,7 @@ func (s *AccountTestService) testModelRoutedResponsesConnection(c *gin.Context, 
 	return s.testCNProviderAdaptiveResponsesConnection(c, account, testModelID, authToken)
 }
 
-func (s *AccountTestService) testCNProviderChatCompletionsConnection(c *gin.Context, account *Account, modelID string, prompt string) error {
+func (s *AccountTestService) testCNProviderChatCompletionsConnection(c *gin.Context, account *Account, modelID string, prompt string, opts ...AccountTestOptions) error {
 	testModelID := strings.TrimSpace(modelID)
 	if testModelID == "" {
 		testModelID = account.providerDefaultTestModel()
@@ -670,7 +672,7 @@ func (s *AccountTestService) testClaudeAccountConnection(c *gin.Context, account
 
 	resp, err := s.httpUpstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
 	if err != nil {
-		return s.sendErrorAndEnd(c, fmt.Sprintf("Request failed: %s", err.Error()))
+		return s.sendAccountTestRequestError(c, fmt.Sprintf("Request failed: %s", err.Error()))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -868,35 +870,60 @@ func (s *AccountTestService) testBedrockAccountConnection(c *gin.Context, ctx co
 }
 
 // testOpenAIAccountConnection tests an OpenAI account's connection
-func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account *Account, modelID string, prompt string, mode string) error {
-	ctx := c.Request.Context()
+func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account *Account, modelID string, prompt string, mode string, opts ...AccountTestOptions) error {
+	options := firstAccountTestOptions(opts)
 	mode = normalizeAccountTestMode(mode)
-
-	// Default to openai.DefaultTestModel for OpenAI testing
-	testModelID := modelID
-	if testModelID == "" {
-		testModelID = openai.DefaultTestModel
+	if mode == AccountTestModeCompact && (isOpenAIImageAnimatedOrVectorFormat(options.OutputFormat) || options.FrameCount != nil || options.FrameDurationMS != nil || options.SVG != nil) {
+		return s.sendErrorAndEnd(c, "GIF/SVG options require an image test using the native Images endpoint")
+	}
+	if account.IsBasispointsExcelShadow() && isOpenAIImageAnimatedOrVectorFormat(options.OutputFormat) {
+		return s.sendErrorAndEnd(c, "GIF/SVG output requires the native Images endpoint")
 	}
 
-	// Align test routing with gateway behavior: OpenAI accounts apply normal
-	// account model mapping. Native remote compaction v2 rides the ordinary
-	// /responses wire and does NOT apply the legacy compact-only mapping
-	// (post-#5641 semantics: compact_model_mapping is /responses/compact-only).
-	testModelID = account.GetMappedModel(testModelID)
-	if mode == AccountTestModeCompact {
-		return s.testOpenAICompactConnection(c, account, testModelID)
+	requestedModelID := strings.TrimSpace(modelID)
+	if requestedModelID == "" {
+		if strings.EqualFold(strings.TrimSpace(options.OutputFormat), "svg") && isOpenAIBackendImageRouteAccount(account) {
+			return s.sendErrorAndEnd(c, "WebBackend SVG requires an explicit text model or auto")
+		}
+		if mode == AccountTestModeImage || mode == AccountTestModeImageResponses {
+			requestedModelID = DefaultOpenAIImageGenerationModel
+		} else {
+			requestedModelID = openai.DefaultTestModel
+		}
 	}
 
-	// Route to image generation test if an image model is selected
-	if isOpenAIImageModel(testModelID) {
+	if mode == AccountTestModeImage || mode == AccountTestModeImageResponses {
 		imagePrompt := strings.TrimSpace(prompt)
 		if imagePrompt == "" {
 			imagePrompt = defaultOpenAIImageTestPrompt
 		}
-		if account.Type == "apikey" {
-			return s.testOpenAIImageAPIKey(c, ctx, account, testModelID, imagePrompt)
+		downstream := OpenAIImageProtocolImages
+		if mode == AccountTestModeImageResponses {
+			downstream = OpenAIImageProtocolResponses
 		}
-		return s.testOpenAIImageOAuth(c, ctx, account, testModelID, imagePrompt)
+		return s.testOpenAIImageByDownstream(c, ctx, account, requestedModelID, imagePrompt, downstream, opts...)
+	}
+
+	// Ordinary compact/text probes keep the established account-level mapping.
+	// Image probes pass the requested name into the formal image task and provide
+	// the mapped image model separately, matching production image forwarding.
+	testModelID := account.GetMappedModel(requestedModelID)
+	if mode == AccountTestModeCompact {
+		return s.testOpenAICompactConnection(c, account, testModelID)
+	}
+
+	// Route to image generation test if either the selected model or its account
+	// mapping is image-capable. FireFly remains image-only with arbitrary names.
+	if IsOpenAIFireFlyAccount(account) || isOpenAIImageModel(requestedModelID) || isOpenAIImageModel(testModelID) {
+		imagePrompt := strings.TrimSpace(prompt)
+		if imagePrompt == "" {
+			imagePrompt = defaultOpenAIImageTestPrompt
+		}
+		downstream := OpenAIImageProtocolImages
+		return s.testOpenAIImageByDownstream(c, ctx, account, requestedModelID, imagePrompt, downstream, opts...)
+	}
+	if isOpenAIImageAnimatedOrVectorFormat(options.OutputFormat) || options.FrameCount != nil || options.FrameDurationMS != nil || options.SVG != nil {
+		return s.sendErrorAndEnd(c, "GIF/SVG options require an image test using the native Images endpoint")
 	}
 
 	credentialAccount := account
@@ -1024,10 +1051,9 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
 	credentialAccount.ApplyHeaderOverrides(req.Context(), req.Header)
 
-	// Get proxy URL
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
+	proxyURL, err := s.prepareOpenAIAccountTestRequest(req, account)
+	if err != nil {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to prepare account test: %s", err.Error()))
 	}
 
 	resp, err := s.doOpenAIAccountTestUpstream(req, proxyURL, account, true)
@@ -1395,7 +1421,7 @@ func (s *AccountTestService) testGrokResponsesConnection(c *gin.Context, ctx con
 	s.observeGrokTestResponse(withGrokTeamRateLimitModel(ctx, testModelID), account, resp)
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := readAccountTestResponseBody(c, resp.Body)
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Grok Responses API returned %d: %s", resp.StatusCode, string(body)))
 	}
 
@@ -1485,7 +1511,7 @@ func (s *AccountTestService) testGrokImageGeneration(c *gin.Context, ctx context
 	defer func() { _ = resp.Body.Close() }()
 	s.observeGrokTestResponse(ctx, account, resp)
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := readAccountTestResponseBody(c, resp.Body)
 	if err != nil {
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to read Grok image response: %s", err.Error()))
 	}
@@ -1638,7 +1664,7 @@ func (s *AccountTestService) testGrokVideoGeneration(c *gin.Context, ctx context
 }
 
 // emitGrokVideoResult surfaces a playable video URL or downloads /content as data URL.
-func (s *AccountTestService) emitGrokVideoResult(c *gin.Context, ctx context.Context, account *Account, authToken, requestID string, statusBody []byte) error {
+func (s *AccountTestService) emitGrokVideoResult(c *gin.Context, ctx context.Context, account *Account, authToken, requestID string, statusBody []byte, proxyURL string) error {
 	videoURL := firstNonEmpty(
 		strings.TrimSpace(gjson.GetBytes(statusBody, "video.url").String()),
 		strings.TrimSpace(gjson.GetBytes(statusBody, "url").String()),
@@ -1663,7 +1689,7 @@ func (s *AccountTestService) emitGrokVideoResult(c *gin.Context, ctx context.Con
 		return s.sendErrorAndEnd(c, "Failed to create Grok video content request")
 	}
 	s.applyGrokTestRequestHeaders(req, account, authToken, "video/*, application/octet-stream, */*")
-	resp, err := s.httpUpstream.Do(req, s.grokTestProxyURL(account), account.ID, account.Concurrency)
+	resp, err := s.accountTestHTTPUpstream().Do(req, proxyURL, account.ID, account.Concurrency)
 	if err != nil {
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Grok video content download failed: %s", err.Error()))
 	}
@@ -2417,7 +2443,7 @@ func (s *AccountTestService) testOpenAICompactConnection(c *gin.Context, account
 			_ = s.accountRepo.UpdateExtra(ctx, account.ID, updates)
 			mergeAccountExtra(account, updates)
 		}
-		return s.sendErrorAndEnd(c, fmt.Sprintf("Request failed: %s", err.Error()))
+		return s.sendAccountTestRequestError(c, fmt.Sprintf("Request failed: %s", err.Error()))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -2573,12 +2599,12 @@ func (s *AccountTestService) testGeminiAccountConnection(c *gin.Context, account
 
 	resp, err := s.httpUpstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
 	if err != nil {
-		return s.sendErrorAndEnd(c, fmt.Sprintf("Request failed: %s", err.Error()))
+		return s.sendAccountTestRequestError(c, fmt.Sprintf("Request failed: %s", err.Error()))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := readAccountTestResponseBody(c, resp.Body)
 		return s.sendErrorAndEnd(c, fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body)))
 	}
 
@@ -3110,45 +3136,1128 @@ func (s *AccountTestService) processOpenAIStream(c *gin.Context, body io.Reader)
 				s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
 				return nil
 			}
-			return s.sendErrorAndEnd(c, "Stream ended before response.completed")
+			break
 		}
-
-		var data map[string]any
-		if err := json.Unmarshal([]byte(jsonStr), &data); err != nil {
-			continue
+	}
+	if frame, ready := parser.Finish(); ready {
+		if err := consume(frame); err != nil {
+			return err
 		}
+	}
+	if c.Request != nil && c.Request.Context().Err() != nil {
+		return s.sendErrorAndEnd(c, "cancelled")
+	}
+	if !seenCompleted {
+		return s.sendErrorAndEnd(c, "missing_terminal")
+	}
+	s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
+	return nil
+}
 
-		eventType, _ := data["type"].(string)
+// accountTestResponseText tracks snapshots per item/part, never across unrelated text.
+// Missing identifiers use output/part zero for compatibility with older upstreams.
+type accountTestResponseText struct {
+	parts   map[string]*accountTestResponseTextPart
+	order   []string
+	aliases map[string]string
+	last    string
+	tail    int
+}
 
-		switch eventType {
-		case "response.output_text.delta":
-			// OpenAI Responses API uses "delta" field for text content
-			if delta, ok := data["delta"].(string); ok && delta != "" {
-				s.sendEvent(c, TestEvent{Type: "content", Text: delta})
-			}
-		case "response.completed", "response.done":
-			s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
-			return nil
-		case "response.failed":
-			errorMsg := "OpenAI response failed"
-			if responseData, ok := data["response"].(map[string]any); ok {
-				if errData, ok := responseData["error"].(map[string]any); ok {
-					if msg, ok := errData["message"].(string); ok && msg != "" {
-						errorMsg = msg
+type accountTestResponseTextPart struct {
+	text string
+	sent int
+	done bool
+}
+
+func (t *accountTestResponseText) key(event gjson.Result, kind string) string {
+	if t.aliases == nil {
+		t.aliases = make(map[string]string)
+	}
+	id := event.Get("item_id").String()
+	if id == "" {
+		id = event.Get("item.id").String()
+	}
+	index := event.Get("output_index").String()
+	if index == "" {
+		index = "0"
+	}
+	if id != "" {
+		if event.Get("output_index").Exists() {
+			t.aliases[id] = index
+			for key, text := range t.parts {
+				if strings.HasPrefix(key, id+"/") {
+					newKey := index + strings.TrimPrefix(key, id)
+					t.parts[newKey] = text
+					delete(t.parts, key)
+					for i := range t.order {
+						if t.order[i] == key {
+							t.order[i] = newKey
+						}
+					}
+					if t.last == key {
+						t.last = newKey
 					}
 				}
 			}
-			return s.sendErrorAndEnd(c, errorMsg)
-		case "error":
-			errorMsg := "Unknown error"
-			if errData, ok := data["error"].(map[string]any); ok {
-				if msg, ok := errData["message"].(string); ok {
-					errorMsg = msg
-				}
-			}
-			return s.sendErrorAndEnd(c, errorMsg)
+		}
+		if alias, ok := t.aliases[id]; ok {
+			index = alias
+		} else {
+			index = id
 		}
 	}
+	part := event.Get("content_index").String()
+	if part == "" {
+		part = event.Get("summary_index").String()
+	}
+	if part == "" {
+		part = "0"
+	}
+	return index + "/" + part + "/" + kind
+}
+
+func (t *accountTestResponseText) emit(key, text string, snapshot bool, send func(string)) {
+	if t.parts == nil {
+		t.parts = make(map[string]*accountTestResponseTextPart)
+	}
+
+	baseURL := account.GetOpenAIBaseURL()
+	if baseURL == "" {
+		baseURL = "https://api.openai.com"
+	}
+	normalizedBaseURL, err := s.validateUpstreamBaseURL(baseURL)
+	if err != nil {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Invalid base URL: %s", err.Error()))
+	}
+	part.text += text
+	t.flush(send)
+}
+
+// Keep later parts buffered until earlier parts are final: append-only content
+// cannot insert a completed snapshot's missing suffix before text already sent.
+func (t *accountTestResponseText) flush(send func(string)) {
+	for _, key := range t.order {
+		part := t.parts[key]
+		text := part.text[part.sent:]
+		if text != "" {
+			prefix := ""
+			if t.last != "" && t.last != key {
+				separator := 2
+				kind := key[strings.LastIndex(key, "/")+1:]
+				// Reasoning/progress parts render as consecutive log lines. Only
+				// adjust our synthetic separator; keep upstream whitespace intact.
+				if (kind == "reasoning_summary_text" || kind == "reasoning_text" || kind == "progress") && strings.HasSuffix(t.last, "/"+kind) {
+					separator = 1
+				}
+				n := t.tail + len(text) - len(strings.TrimLeft(text, "\n"))
+				if n < separator {
+					prefix = strings.Repeat("\n", separator-n)
+				}
+			}
+			send(prefix + text)
+			chunk := prefix + text
+			n := len(chunk) - len(strings.TrimRight(chunk, "\n"))
+			if n == len(chunk) {
+				t.tail += n
+			} else {
+				t.tail = n
+			}
+			part.sent = len(part.text)
+			t.last = key
+		}
+		if !part.done {
+			break
+		}
+	}
+}
+
+func (t *accountTestResponseText) finish(key string, send func(string)) {
+	if part := t.parts[key]; part != nil {
+		part.done = true
+	}
+	t.flush(send)
+}
+
+func (t *accountTestResponseText) item(item gjson.Result, index int, send func(string)) {
+	meta := map[string]any{"item_id": item.Get("id").String()}
+	if index >= 0 {
+		meta["output_index"] = index
+	}
+	for i, part := range item.Get("content").Array() {
+		kind := part.Get("type").String()
+		if kind != "output_text" && kind != "text" {
+			continue
+		}
+		meta["content_index"] = i
+		event, _ := json.Marshal(meta)
+		text := part.Get("text").String()
+		if !part.Get("text").Exists() {
+			text = part.Get("value").String()
+		}
+		key := t.key(gjson.ParseBytes(event), "output_text")
+		t.emit(key, text, true, send)
+		t.finish(key, send)
+	}
+	for i, part := range item.Get("summary").Array() {
+		meta["content_index"] = i
+		event, _ := json.Marshal(meta)
+		key := t.key(gjson.ParseBytes(event), "reasoning_summary_text")
+		t.emit(key, part.Get("text").String(), true, send)
+		t.finish(key, send)
+	}
+}
+
+func (t *accountTestResponseText) consume(event gjson.Result, send func(string)) {
+	typ := event.Get("type").String()
+	kind := strings.TrimSuffix(strings.TrimSuffix(strings.TrimPrefix(typ, "response."), ".delta"), ".done")
+	switch typ {
+	case "response.output_text.delta", "response.reasoning_summary_text.delta", "response.reasoning_text.delta", "response.progress.delta":
+		t.emit(t.key(event, kind), event.Get("delta").String(), false, send)
+	case "response.output_text.done", "response.reasoning_summary_text.done", "response.reasoning_text.done", "response.progress.done":
+		key := t.key(event, kind)
+		t.emit(key, event.Get("text").String(), true, send)
+		t.finish(key, send)
+	case "response.content_part.added", "response.content_part.done":
+		part := event.Get("part")
+		if part.Get("type").String() == "output_text" {
+			key := t.key(event, "output_text")
+			t.emit(key, part.Get("text").String(), true, send)
+			if typ == "response.content_part.done" {
+				t.finish(key, send)
+			}
+		}
+	case "response.output_item.added":
+		t.key(event, "output_text")
+	case "response.output_item.done":
+		index := -1
+		if event.Get("output_index").Exists() {
+			index = int(event.Get("output_index").Int())
+		}
+		t.item(event.Get("item"), index, send)
+	case "response.completed", "response.done":
+		for i, item := range event.Get("response.output").Array() {
+			t.item(item, i, send)
+		}
+		// Older upstreams omit per-part done events (and sometimes snapshots).
+		for _, part := range t.parts {
+			part.done = true
+		}
+		t.flush(send)
+	}
+}
+
+type accountTestOpenAIImageResponseWriter struct {
+	gin.ResponseWriter
+	target              *gin.Context
+	downstream          OpenAIImageProtocol
+	requestOutputFormat string
+	mu                  sync.Mutex
+	raw                 bytes.Buffer
+	pending             string
+	terminal            bool
+	terminalSuccess     bool
+	errorMessage        string
+	targetWriteErr      error
+	hasFinalImage       bool
+	completed           bool
+	textParts           accountTestResponseText
+	emittedImages       map[string]struct{}
+	imageMetadata       *accountTestImageMetadata
+}
+
+func newAccountTestOpenAIImageResponseWriter(base gin.ResponseWriter, target *gin.Context, downstream OpenAIImageProtocol) *accountTestOpenAIImageResponseWriter {
+	return &accountTestOpenAIImageResponseWriter{
+		ResponseWriter: base,
+		target:         target,
+		downstream:     downstream,
+		emittedImages:  make(map[string]struct{}),
+	}
+}
+
+func (w *accountTestOpenAIImageResponseWriter) Write(data []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if _, err := w.ResponseWriter.Write(data); err != nil {
+		return 0, err
+	}
+	_, _ = w.raw.Write(data)
+	// Streaming formal egress can be emitted for Images/Chat as well as
+	// Responses. Decode SSE frames locally so account tests validate the
+	// selected downstream protocol instead of the upstream wire protocol.
+	normalized := strings.ReplaceAll(string(data), "\r\n", "\n")
+	if w.downstream == OpenAIImageProtocolResponses || strings.Contains(w.Header().Get("Content-Type"), "text/event-stream") {
+		w.pending += normalized
+		w.consumeSSEFramesLocked(false)
+	}
+	if w.targetWriteErr != nil {
+		return 0, w.targetWriteErr
+	}
+	return len(data), nil
+}
+
+func (w *accountTestOpenAIImageResponseWriter) WriteString(data string) (int, error) {
+	return w.Write([]byte(data))
+}
+
+func (w *accountTestOpenAIImageResponseWriter) Flush() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.ResponseWriter.Flush()
+}
+
+func (w *accountTestOpenAIImageResponseWriter) emitEventLocked(event TestEvent) bool {
+	if w.targetWriteErr != nil || w.terminal || w.target == nil || w.target.Writer == nil {
+		return false
+	}
+	eventJSON, err := json.Marshal(withAccountTestDiagnostics(w.target, withAccountTestModelAudit(w.target, event)))
+	if err == nil {
+		_, err = fmt.Fprintf(w.target.Writer, "data: %s\n\n", eventJSON)
+	}
+	if err != nil {
+		w.targetWriteErr = err
+		w.errorMessage = err.Error()
+		w.terminal = true
+		return false
+	}
+	w.target.Writer.Flush()
+	return true
+}
+
+func (w *accountTestOpenAIImageResponseWriter) consumeSSEFramesLocked(final bool) {
+	for {
+		index := strings.Index(w.pending, "\n\n")
+		if index < 0 {
+			break
+		}
+		frame := w.pending[:index]
+		w.pending = w.pending[index+2:]
+		w.consumeSSEFrameLocked(frame)
+	}
+	if final && strings.TrimSpace(w.pending) != "" {
+		w.consumeSSEFrameLocked(w.pending)
+		w.pending = ""
+	}
+}
+
+func (w *accountTestOpenAIImageResponseWriter) consumeSSEFrameLocked(frame string) {
+	var dataLines []string
+	for _, line := range strings.Split(frame, "\n") {
+		line = strings.TrimSpace(line)
+		if !sseDataPrefix.MatchString(line) {
+			continue
+		}
+		dataLines = append(dataLines, sseDataPrefix.ReplaceAllString(line, ""))
+	}
+	if len(dataLines) == 0 {
+		return
+	}
+	payload := strings.TrimSpace(strings.Join(dataLines, "\n"))
+	if payload == "" || payload == "[DONE]" || !gjson.Valid(payload) {
+		return
+	}
+	w.consumeResponsesPayloadLocked([]byte(payload))
+}
+
+func (w *accountTestOpenAIImageResponseWriter) consumeResponsesPayloadLocked(payload []byte) {
+	eventType := strings.TrimSpace(gjson.GetBytes(payload, "type").String())
+	w.textParts.consume(gjson.ParseBytes(payload), w.emitContentLocked)
+	switch eventType {
+	case "response.image_generation_call.partial_image", "image_generation.partial_image", "image_edit.partial_image":
+		w.emitImageLocked(
+			gjson.GetBytes(payload, "url").String(),
+			firstNonEmpty(gjson.GetBytes(payload, "partial_image_b64").String(), gjson.GetBytes(payload, "b64_json").String()),
+			gjson.GetBytes(payload, "output_format").String(),
+			false,
+		)
+	case "response.image_generation_call.completed":
+		w.emitImageLocked(
+			gjson.GetBytes(payload, "url").String(),
+			gjson.GetBytes(payload, "result").String(),
+			gjson.GetBytes(payload, "output_format").String(),
+			true,
+		)
+	case "image_generation.completed", "image_edit.completed":
+		w.emitImageLocked(
+			gjson.GetBytes(payload, "url").String(),
+			firstNonEmpty(gjson.GetBytes(payload, "b64_json").String(), gjson.GetBytes(payload, "result").String()),
+			gjson.GetBytes(payload, "output_format").String(),
+			true,
+		)
+		if w.downstream != OpenAIImageProtocolResponses {
+			w.completed = true
+		}
+	case "response.output_item.done":
+		w.consumeResponsesOutputItemLocked(gjson.GetBytes(payload, "item"))
+	case "response.completed", "response.done":
+		response := gjson.GetBytes(payload, "response")
+		if response.Exists() {
+			w.consumeResponsesEnvelopeLocked(response)
+		}
+		if w.terminal {
+			return
+		}
+		if !w.hasFinalImage {
+			w.failLocked("No final image returned from responses API")
+			return
+		}
+	case "response.failed", "response.incomplete", "error":
+		w.failLocked(extractAccountTestOpenAIImageResponseError(payload, eventType))
+	}
+}
+
+func (w *accountTestOpenAIImageResponseWriter) consumeResponsesEnvelopeLocked(response gjson.Result) {
+	if !response.Exists() {
+		return
+	}
+	if status := strings.ToLower(strings.TrimSpace(response.Get("status").String())); status == "failed" || status == "incomplete" {
+		message := strings.TrimSpace(response.Get("error.message").String())
+		if message == "" {
+			message = "OpenAI image response " + status
+		}
+		w.failLocked(message)
+		return
+	}
+	for i, item := range response.Get("output").Array() {
+		w.textParts.item(item, i, w.emitContentLocked)
+		w.consumeResponsesOutputItemLocked(item)
+	}
+}
+
+func (w *accountTestOpenAIImageResponseWriter) consumeResponsesJSONEnvelopeLocked(response gjson.Result) {
+	w.consumeResponsesEnvelopeLocked(response)
+	if w.terminal {
+		return
+	}
+	status := strings.ToLower(strings.TrimSpace(response.Get("status").String()))
+	if status != "completed" {
+		return
+	}
+	if !w.hasFinalImage {
+		w.failLocked("No final image returned from responses API")
+		return
+	}
+	w.completed = true
+}
+
+func (w *accountTestOpenAIImageResponseWriter) consumeResponsesOutputItemLocked(item gjson.Result) {
+	if !item.Exists() {
+		return
+	}
+	switch strings.TrimSpace(item.Get("type").String()) {
+	case "image_generation_call", "image_generation":
+		if revisedPrompt := item.Get("revised_prompt").String(); revisedPrompt != "" {
+			w.textParts.emit("revised_prompt/"+item.Get("id").String(), revisedPrompt, true, w.emitContentLocked)
+		}
+		w.emitImageLocked(item.Get("url").String(), item.Get("result").String(), item.Get("output_format").String(), true)
+	case "message":
+		// Text snapshots are consumed with item/part metadata by textParts.
+	}
+}
+
+func (w *accountTestOpenAIImageResponseWriter) emitContentLocked(text string) {
+	if text == "" || w.terminal {
+		return
+	}
+	if !w.emitEventLocked(TestEvent{Type: "content", Text: text}) {
+		return
+	}
+}
+
+func (w *accountTestOpenAIImageResponseWriter) emitImageLocked(imageURL, base64Payload, outputFormat string, finalImage bool) {
+	if w.terminal {
+		return
+	}
+	imageURL = strings.TrimSpace(imageURL)
+	base64Payload = strings.TrimSpace(base64Payload)
+	mimeType := openAIImageOutputMIMEType(firstNonEmpty(strings.TrimSpace(outputFormat), w.requestOutputFormat))
+	if mimeType == "" {
+		mimeType = "image/png"
+	}
+	if imageURL == "" && base64Payload != "" {
+		imageURL = "data:" + mimeType + ";base64," + stripOpenAIImageDataURLBase64Payload(base64Payload)
+	}
+	if imageURL == "" {
+		return
+	}
+	if finalImage {
+		w.hasFinalImage = true
+	}
+	if dataMIME := openAIImageDataURLMIMEType(imageURL); dataMIME != "" {
+		mimeType = dataMIME
+	}
+	if _, exists := w.emittedImages[imageURL]; exists {
+		return
+	}
+	w.emittedImages[imageURL] = struct{}{}
+	event := withAccountTestImageByteSize(TestEvent{Type: "image", ImageURL: imageURL, MimeType: mimeType})
+	_ = w.emitEventLocked(w.imageMetadata.enrich(event))
+}
+
+func (w *accountTestOpenAIImageResponseWriter) completeLocked() {
+	if w.terminal {
+		return
+	}
+	if !w.emitEventLocked(TestEvent{Type: "test_complete", Success: true}) {
+		return
+	}
+	w.terminal = true
+	w.terminalSuccess = true
+}
+
+func (w *accountTestOpenAIImageResponseWriter) failLocked(message string) {
+	if w.terminal {
+		return
+	}
+	message = strings.TrimSpace(message)
+	if message == "" {
+		message = "OpenAI image test failed"
+	}
+	w.errorMessage = message
+	if !w.emitEventLocked(TestEvent{Type: "error", Error: message}) {
+		return
+	}
+	w.terminal = true
+}
+
+func (w *accountTestOpenAIImageResponseWriter) fail(message string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.failLocked(message)
+}
+
+func (w *accountTestOpenAIImageResponseWriter) finalize() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.downstream == OpenAIImageProtocolResponses {
+		w.consumeSSEFramesLocked(true)
+		if !w.terminal && gjson.ValidBytes(w.raw.Bytes()) {
+			envelope := gjson.ParseBytes(w.raw.Bytes())
+			if nested := envelope.Get("response"); nested.Exists() {
+				envelope = nested
+			}
+			w.consumeResponsesJSONEnvelopeLocked(envelope)
+		}
+		if !w.terminal {
+			if w.completed {
+				w.completeLocked()
+			} else {
+				w.failLocked("Responses image stream ended before a completed terminal event")
+			}
+		}
+	} else if !w.terminal {
+		if strings.Contains(w.Header().Get("Content-Type"), "text/event-stream") {
+			w.consumeSSEFramesLocked(true)
+			if !w.terminal && !w.completed {
+				w.failLocked("Images stream ended before a completed terminal event")
+			}
+		} else {
+			w.consumeImagesBodyLocked(w.raw.Bytes())
+		}
+		if !w.terminal {
+			if w.hasFinalImage {
+				w.completeLocked()
+			} else {
+				w.failLocked("No images returned from API")
+			}
+		}
+	}
+	if w.targetWriteErr != nil {
+		return w.targetWriteErr
+	}
+	if w.terminalSuccess {
+		return nil
+	}
+	return fmt.Errorf("%s", w.errorMessage)
+}
+
+func (w *accountTestOpenAIImageResponseWriter) consumeImagesBodyLocked(body []byte) {
+	if !gjson.ValidBytes(body) {
+		w.failLocked("Failed to parse image response")
+		return
+	}
+	if message := strings.TrimSpace(gjson.GetBytes(body, "error.message").String()); message != "" {
+		w.failLocked(message)
+		return
+	}
+	for _, item := range gjson.GetBytes(body, "data").Array() {
+		if revisedPrompt := item.Get("revised_prompt").String(); revisedPrompt != "" {
+			w.textParts.emit("revised_prompt/"+item.Get("id").String(), revisedPrompt, true, w.emitContentLocked)
+		}
+		w.emitImageLocked(item.Get("url").String(), item.Get("b64_json").String(), firstNonEmpty(item.Get("output_format").String(), item.Get("mime_type").String(), gjson.GetBytes(body, "output_format").String()), true)
+	}
+}
+
+func (w *accountTestOpenAIImageResponseWriter) terminalState() (bool, bool, string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.terminal, w.terminalSuccess, w.errorMessage
+}
+
+func extractAccountTestOpenAIImageResponseError(payload []byte, eventType string) string {
+	for _, path := range []string{"response.error.message", "response.error", "error.message", "error", "message", "response.incomplete_details.reason"} {
+		if message := strings.TrimSpace(gjson.GetBytes(payload, path).String()); message != "" {
+			return message
+		}
+	}
+	if eventType == "response.incomplete" {
+		return "OpenAI image response incomplete"
+	}
+	return "OpenAI image response failed"
+}
+
+func (s *AccountTestService) testOpenAIImageByDownstream(c *gin.Context, ctx context.Context, account *Account, modelID, prompt string, downstream OpenAIImageProtocol, opts ...AccountTestOptions) error {
+	return s.testOpenAIImageByDownstreamWithIntro(c, ctx, account, modelID, prompt, downstream, false, opts...)
+}
+
+func (s *AccountTestService) testOpenAIImageByDownstreamWithIntro(c *gin.Context, ctx context.Context, account *Account, modelID, prompt string, downstream OpenAIImageProtocol, emitResponsesIntro bool, opts ...AccountTestOptions) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if account == nil {
+		return s.sendErrorAndEnd(c, "OpenAI image account is required")
+	}
+	if downstream != OpenAIImageProtocolImages && downstream != OpenAIImageProtocolResponses {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Unsupported OpenAI image test downstream: %s", downstream))
+	}
+
+	modelID = strings.TrimSpace(modelID)
+	prompt = strings.TrimSpace(prompt)
+	s.startOpenAIImageTestStream(c, modelID)
+	requestedSize := strings.TrimSpace(firstAccountTestOptions(opts).ImageSize)
+	if _, err := NormalizeAccountTestImageSize(requestedSize); err != nil {
+		return s.sendErrorAndEnd(c, err.Error())
+	}
+
+	task, body, err := buildAccountTestOpenAIImageTask(account, modelID, prompt, downstream, opts...)
+	if err != nil {
+		return s.sendErrorAndEnd(c, err.Error())
+	}
+	plan, err := planAccountTestOpenAIImageRoute(account, task)
+	if err != nil {
+		return s.sendErrorAndEnd(c, err.Error())
+	}
+	s.sendEvent(c, TestEvent{Type: "status", Text: "请求协议: " + accountTestOpenAIImageEndpoint(task, downstream, "")})
+	if requestedSize == "" {
+		s.sendEvent(c, TestEvent{Type: "status", Text: "请求图片尺寸: 未填写（auto）"})
+	} else {
+		s.sendEvent(c, TestEvent{Type: "status", Text: "请求图片尺寸: " + requestedSize})
+	}
+	ctx = PrepareOpenAIImageSizeRouting(ctx, task)
+	if !openAIImageSizeIsExplicit(requestedSize) {
+		s.sendEvent(c, TestEvent{Type: "status", Text: "默认测试尺寸: " + task.imageInputSize() + "（按当前线路与账号允许集合选择，不代表最终生成分辨率）"})
+	}
+	if err := ValidateOpenAIImageSizeForAccount(ctx, account, task, plan); err != nil {
+		if !IsOpenAIImageSizePolicyRejection(err) {
+			return s.sendErrorAndEnd(c, err.Error())
+		}
+		s.sendEvent(c, TestEvent{Type: "content", Text: "管理员指定账号探测：请求尺寸或线路生成档位超出当前图片尺寸调度配置，仍继续验证指定账号；不会自动修改尺寸配置。原因: " + err.Error() + "\n"})
+	}
+	// Only this internal admin flow may bypass account scheduling policy. Route
+	// parsing, protocol validation, authentication and upstream quota still apply.
+	ctx = WithOpenAIImageSizePolicyProbe(ctx)
+
+	path := task.Endpoint
+	if plan.Upstream == OpenAIImageProtocolResponses {
+		path = openAIImageResponsesUpstreamEndpoint
+	}
+	recorder := httptest.NewRecorder()
+	routeContext, _ := gin.CreateTestContext(recorder)
+	// The adapter consumes the formal egress emitted to the account-test
+	// client, not the selected upstream protocol. Responses is buffered and
+	// converted before an Images/Chat downstream test sees it.
+	responseProtocol := downstream
+	adapter := newAccountTestOpenAIImageResponseWriter(routeContext.Writer, c, responseProtocol)
+	adapter.requestOutputFormat = task.OutputFormat
+	adapter.imageMetadata = &accountTestImageMetadata{}
+	ctx = context.WithValue(ctx, accountTestImageMetadataKey{}, adapter.imageMetadata)
+	routeContext.Writer = adapter
+	routeRequest := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body)).WithContext(ctx)
+	contentType := task.ContentType
+	if contentType == "" {
+		contentType = "application/json"
+	}
+	routeRequest.Header.Set("Content-Type", contentType)
+	if upscale := firstAccountTestOptions(opts).ImageUpscale; upscale != nil {
+		routeRequest.Header.Set("x-image-upscale", strconv.FormatBool(*upscale))
+	}
+	if isOpenAIImageAnimatedOrVectorFormat(task.OutputFormat) {
+		routeRequest.Header.Set("x-image-upscale", "false")
+	}
+	// Typed admin options keep their explicit opt-in semantics; normalized defaults
+	// are not public request headers and must not implicitly enable postprocessing.
+	if err := task.SetOpenAIImageUpscalePolicy(nil, routeRequest.Header.Get("x-image-upscale")); err != nil {
+		return err
+	}
+	if err := firstAccountTestOptions(opts).ApplyImageUpscaleEncoding(task); err != nil {
+		return err
+	}
+	task.imageUpscaleQuality, err = NormalizeImageUpscaleQuality(firstAccountTestOptions(opts).ImageUpscaleQuality)
+	if err != nil {
+		return err
+	}
+	task.imageUpscaleSize, err = NormalizeImageUpscaleSize(firstAccountTestOptions(opts).ImageUpscaleSize)
+	if err != nil {
+		return err
+	}
+	if downstream == OpenAIImageProtocolResponses {
+		progressWriter := NewOpenAIResponsesImageProgressWriter(routeContext, modelID)
+		routeRequest = routeRequest.WithContext(WithOpenAIResponsesImageProgressWriter(routeRequest.Context(), progressWriter))
+	}
+	var upstreamProtocolOnce sync.Once
+	routeRequest = routeRequest.WithContext(context.WithValue(routeRequest.Context(), openAIImageRouteObserverKey{}, func(endpoint string, status int) {
+		// Report only the first actual endpoint; later fallback diagnostics stay in logs.
+		upstreamProtocolOnce.Do(func() {
+			s.sendEvent(c, TestEvent{Type: "status", Text: "上游协议: " + endpoint})
+		})
+		if status != 0 {
+			log.Printf("account image test fallback: account_id=%d codex_images_status=%d endpoint=%s", account.ID, status, endpoint)
+		}
+	}))
+	routeContext.Request = routeRequest
+
+	gateway := s.newOpenAIImageTestGateway()
+	routeTask := task
+	if downstream == OpenAIImageProtocolImages && !account.IsBasispointsExcelShadow() {
+		// Keep the upstream probe request at b64_json while asking the internal
+		// Images egress to expose a data URL. This preserves the actual artifact
+		// MIME type (notably FireFly JPEG/WebP) for the admin preview adapter.
+		routeTask = cloneOpenAIImageTask(task)
+		routeTask.ResponseFormat = "url"
+	}
+	mappedModelID := "" // Account mapping is applied once by the upstream adapter.
+	_, forwardErr := gateway.ForwardOpenAIImageByRoute(routeRequest.Context(), routeContext, account, routeTask, plan, mappedModelID)
+	if forwardErr != nil {
+		terminal, _, _ := adapter.terminalState()
+		if !terminal {
+			adapter.fail(accountTestOpenAIImageErrorMessage(c, forwardErr))
+		}
+		return forwardErr
+	}
+	return adapter.finalize()
+}
+
+// Map request protocols to endpoint paths. Upstream paths are reported by the
+// adapter observer because route protocols alone cannot identify the final endpoint.
+func accountTestOpenAIImageEndpoint(task *OpenAIImageTask, protocol OpenAIImageProtocol, capability OpenAIEndpointCapability) string {
+	switch protocol {
+	case OpenAIImageProtocolResponses:
+		return openAIImageResponsesUpstreamEndpoint
+	case OpenAIImageProtocolChatCompletions:
+		return "/v1/chat/completions"
+	case OpenAIImageProtocolBackend:
+		return openAIImageBackendUpstreamEndpoint
+	case OpenAIImageProtocolImages:
+		if capability == OpenAIEndpointCapabilityImagesEdits || task.Endpoint == openAIImagesEditsEndpoint || len(task.InputImageURLs) > 0 {
+			return openAIImagesEditsEndpoint
+		}
+		return openAIImagesGenerationsEndpoint
+	default:
+		return "未知端点 (" + string(protocol) + ")"
+	}
+}
+
+func (s *AccountTestService) newOpenAIImageTestGateway() *OpenAIGatewayService {
+	if s == nil {
+		return &OpenAIGatewayService{}
+	}
+	if s.openaiGatewayService != nil {
+		return s.openaiGatewayService
+	}
+	return &OpenAIGatewayService{
+		accountRepo:          s.accountRepo,
+		rateLimitService:     s.rateLimitService,
+		httpUpstream:         s.accountTestHTTPUpstream(),
+		proxyResolver:        s.proxyResolver,
+		cfg:                  s.cfg,
+		settingService:       s.settingService,
+		openAITokenProvider:  s.openAITokenProvider,
+		grokTokenProvider:    s.grokTokenProvider,
+		agentIdentityWS:      s.agentIdentityWS,
+		fireFlyAdobeAuth:     s.fireFlyAdobeAuth,
+		fireFlyAdobeCredits:  s.fireFlyAdobeCredits,
+		fireFlyImageClient:   NewFireFlyImageClient(s.httpUpstream, s.proxyResolver),
+		fireFlyAnonymousPool: NewFireFlyAnonymousPool(),
+	}
+}
+
+func validateAccountTestReferenceImage(raw string) (string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return "", nil
+	}
+	const limit = 6 * 1024 * 1024
+	if len(raw) > base64.StdEncoding.EncodedLen(limit)+256 {
+		return "", fmt.Errorf("reference image exceeds 6 MiB limit")
+	}
+	data, mime, err := decodeAccountTestDataURL(raw)
+	if err != nil {
+		return "", fmt.Errorf("invalid reference image: %w", err)
+	}
+	mime = strings.ToLower(strings.TrimSpace(mime))
+	switch mime {
+	case "image/png", "image/jpeg", "image/webp", "image/gif":
+	default:
+		return "", fmt.Errorf("reference image must use PNG, JPEG, WebP or GIF MIME type")
+	}
+	if len(data) > limit {
+		return "", fmt.Errorf("reference image exceeds 6 MiB limit")
+	}
+	return "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data), nil
+}
+
+var accountTestImageSizePattern = regexp.MustCompile(`^[1-9][0-9]*x[1-9][0-9]*$`)
+
+// NormalizeAccountTestImageSize validates syntax only; the selected upstream owns size constraints.
+func NormalizeAccountTestImageSize(size string) (string, error) {
+	size = strings.TrimSpace(size)
+	if size == "" {
+		size = "auto"
+	}
+	if size != "auto" && imageUpscaleTierEdge(size) == 0 && !accountTestImageSizePattern.MatchString(size) {
+		return "", fmt.Errorf("invalid image_size: expected auto, 1k, 2k, 4k or positive WIDTHxHEIGHT (for example 2048x2048)")
+	}
+	return size, nil
+}
+
+// NormalizeAccountTestImageOutput keeps omitted fields compatible with older clients.
+func NormalizeAccountTestImageOutput(quality, outputFormat string) (string, string, error) {
+	quality = strings.TrimSpace(quality)
+	outputFormat = strings.TrimSpace(outputFormat)
+	if quality == "" {
+		quality = "auto"
+	}
+	if outputFormat == "" {
+		outputFormat = "png"
+	}
+	switch quality {
+	case "auto", "low", "medium", "high", "xhigh", "max":
+	default:
+		return "", "", fmt.Errorf("invalid quality: expected auto, low, medium, high, xhigh or max")
+	}
+	switch outputFormat {
+	case "png", "jpeg", "webp", "gif", "svg":
+	default:
+		return "", "", fmt.Errorf("invalid output_format: expected png, jpeg, webp, gif or svg")
+	}
+	return quality, outputFormat, nil
+}
+
+func buildAccountTestOpenAIImageTask(account *Account, modelID, prompt string, downstream OpenAIImageProtocol, opts ...AccountTestOptions) (*OpenAIImageTask, []byte, error) {
+	options := firstAccountTestOptions(opts)
+	task, body, err := buildAccountTestOpenAIImageTaskWithDefaultSize(account, modelID, prompt, downstream, options, "")
+	if err != nil {
+		return nil, nil, err
+	}
+	if openAIImageSizeIsExplicit(options.ImageSize) || len(account.OpenAIImageSizeTiers()) == 0 {
+		return task, body, nil
+	}
+	plan, err := planAccountTestOpenAIImageRoute(account, task)
+	if err != nil {
+		return nil, nil, err
+	}
+	// Candidates belong to the actual route profile. Validate both the requested
+	// tier and its normalized generation tier before spending any image quota.
+	for _, size := range OpenAIImageSizeProbeCandidates(account, plan) {
+		candidate, candidateBody, err := buildAccountTestOpenAIImageTaskWithDefaultSize(account, modelID, prompt, downstream, options, size)
+		if err != nil {
+			continue
+		}
+		candidatePlan, err := planAccountTestOpenAIImageRoute(account, candidate)
+		if err != nil {
+			continue
+		}
+		ctx := PrepareOpenAIImageSizeRouting(context.Background(), candidate)
+		if err := ValidateOpenAIImageSizeForAccount(ctx, account, candidate, candidatePlan); err == nil {
+			return candidate, candidateBody, nil
+		}
+	}
+	return nil, nil, fmt.Errorf("当前图片尺寸调度配置内没有该线路可执行的默认测试样例；请显式选择 image_size 继续指定账号能力探测（尚未请求上游）")
+}
+
+func buildAccountTestOpenAIImageTaskWithDefaultSize(account *Account, modelID, prompt string, downstream OpenAIImageProtocol, options AccountTestOptions, defaultSize string) (*OpenAIImageTask, []byte, error) {
+	if err := options.validateImageOutputOptionsForAccount(account); err != nil {
+		return nil, nil, err
+	}
+	nativeFormat := isOpenAIImageAnimatedOrVectorFormat(options.OutputFormat)
+	// The admin comparison explicitly opts in; public requests retain their zero default.
+	partialImages := 0
+	if options.ImageUpscale != nil && *options.ImageUpscale {
+		partialImages = 1
+	}
+	size, err := NormalizeAccountTestImageSize(options.ImageSize)
+	if err != nil {
+		return nil, nil, err
+	}
+	if defaultSize != "" {
+		size, err = NormalizeAccountTestImageSize(defaultSize)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	quality, outputFormat, err := NormalizeAccountTestImageOutput(options.Quality, options.OutputFormat)
+	if err != nil {
+		return nil, nil, err
+	}
+	imageURLs, textFiles, err := validateAccountTestAttachments(options)
+	if err != nil {
+		return nil, nil, err
+	}
+	modelID = strings.TrimSpace(modelID)
+	prompt = strings.TrimSpace(prompt)
+	if modelID == "" {
+		return nil, nil, fmt.Errorf("openai image route requires an image model")
+	}
+	if prompt == "" {
+		return nil, nil, fmt.Errorf("prompt is required")
+	}
+	if downstream == OpenAIImageProtocolResponses {
+		content := []any{map[string]any{"type": "input_text", "text": prompt}}
+		for _, imageURL := range imageURLs {
+			content = append(content, map[string]any{"type": "input_image", "image_url": imageURL})
+		}
+		for _, file := range textFiles {
+			content = append(content, map[string]any{"type": "input_file", "filename": file.FileName, "file_data": "data:" + file.ContentType + ";base64," + base64.StdEncoding.EncodeToString(file.Data)})
+		}
+		imageTool := map[string]any{"type": "image_generation", "model": modelID, "size": size,
+			"quality": quality, "output_format": outputFormat}
+		if !nativeFormat {
+			imageTool["partial_images"] = partialImages
+		}
+		if options.FrameCount != nil {
+			imageTool["frame_count"] = *options.FrameCount
+		}
+		if options.FrameDurationMS != nil {
+			imageTool["frame_duration_ms"] = *options.FrameDurationMS
+		}
+		if options.SVG != nil {
+			imageTool["svg"] = cloneOpenAIImagesSVGOptions(options.SVG)
+		}
+		body, err := json.Marshal(map[string]any{
+			"model": modelID,
+			"input": []any{map[string]any{
+				"type":    "message",
+				"role":    "user",
+				"content": content,
+			}},
+			"stream":      true,
+			"tool_choice": map[string]any{"type": "image_generation"},
+			"tools":       []any{imageTool},
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("build responses image test request: %w", err)
+		}
+		task, err := parseAccountTestOpenAIResponsesImageTask(body, account)
+		if err != nil {
+			return nil, nil, err
+		}
+		upstreamPartialImages := 0
+		task.imageUpstreamPartialImages = &upstreamPartialImages
+		return task, body, nil
+	}
+
+	request := map[string]any{
+		"model": modelID, "prompt": prompt, "n": 1, "response_format": "b64_json", "size": size,
+		"quality": quality, "output_format": outputFormat,
+	}
+	var partialImagesOption *int
+	if !nativeFormat {
+		partialImagesOption = &partialImages
+		request["partial_images"] = partialImages
+		if partialImages > 0 {
+			request["stream"] = true
+		}
+	}
+	if options.FrameCount != nil {
+		request["frame_count"] = *options.FrameCount
+	}
+	if options.FrameDurationMS != nil {
+		request["frame_duration_ms"] = *options.FrameDurationMS
+	}
+	svg := cloneOpenAIImagesSVGOptions(options.SVG)
+	if svg != nil {
+		svg.Model = strings.TrimSpace(svg.Model)
+		if svg.Reasoning != nil {
+			svg.Reasoning.Effort = strings.TrimSpace(svg.Reasoning.Effort)
+		}
+		request["svg"] = svg
+	}
+	endpoint := openAIImagesGenerationsEndpoint
+	if len(imageURLs) > 0 {
+		request["image"] = imageURLs
+		endpoint = openAIImagesEditsEndpoint
+	}
+	body, err := json.Marshal(request)
+	if err != nil {
+		return nil, nil, fmt.Errorf("build images test request: %w", err)
+	}
+	contentType := "application/json"
+	if len(textFiles) > 0 || (len(imageURLs) > 0 && account != nil && account.IsOpenAIApiKey() && account.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityImagesEdits)) {
+		// Native edits use image parts; documents remain file parts until the
+		// selected route applies its text policy. This builder is admin-only.
+		uploads := make([]OpenAIImagesUpload, 0, len(imageURLs))
+		for _, imageURL := range imageURLs {
+			data, mime, err := decodeAccountTestDataURL(imageURL)
+			if err != nil {
+				return nil, nil, err
+			}
+			uploads = append(uploads, OpenAIImagesUpload{FieldName: "image", ContentType: mime, Data: data})
+		}
+		if len(uploads) > 0 {
+			body, contentType, err = buildOpenAIResponsesImagesEditMultipartBody(
+				&OpenAIImagesRequest{Prompt: prompt, N: 1, Size: size, Quality: quality, OutputFormat: outputFormat, ResponseFormat: "b64_json", PartialImages: partialImagesOption, Stream: partialImages > 0, FrameCount: options.FrameCount, FrameDurationMS: options.FrameDurationMS}, uploads, modelID)
+		} else {
+			body, contentType, err = buildAccountTestTextOnlyMultipart(request)
+		}
+		if err == nil {
+			body, contentType, err = appendAccountTestMultipartTextFiles(body, contentType, textFiles)
+		}
+		if err != nil {
+			return nil, nil, fmt.Errorf("build images edit test request: %w", err)
+		}
+	}
+	parsed := &OpenAIImagesRequest{
+		Endpoint:    endpoint,
+		ContentType: contentType,
+		N:           1,
+		Body:        body,
+	}
+	if err := parseOpenAIImagesRequestBody(parsed.ContentType, body, parsed); err != nil {
+		return nil, nil, err
+	}
+	applyOpenAIImagesDefaults(parsed)
+	if strings.TrimSpace(parsed.RequestModel) == "" {
+		parsed.RequestModel = strings.TrimSpace(parsed.Model)
+	}
+	webSVG := account != nil && isOpenAIBackendImageRouteAccount(account) && strings.EqualFold(outputFormat, "svg") && parsed.ExplicitModel && parsed.SVG == nil && !IsOpenAIImageGenerationModel(parsed.Model)
+	if (account == nil || !account.IsOpenAIFireFly()) && !webSVG {
+		if err := validateOpenAIImagesModel(resolveAccountTestOpenAIImageValidationModel(account, parsed.Model)); err != nil {
+			return nil, nil, err
+		}
+	}
+	parsed.SizeTier = normalizeOpenAIImageSizeTier(parsed.Size)
+	// The admin builder supplies wire defaults for both JSON and multipart.
+	// Capability selection must reflect user choices, not those defaults.
+	parsed.ExplicitSize = strings.TrimSpace(options.ImageSize) != ""
+	parsed.HasNativeOptions = strings.TrimSpace(options.Quality) != "" ||
+		strings.TrimSpace(options.OutputFormat) != "" || partialImages > 0
+	parsed.RequiredCapability = classifyOpenAIImagesCapability(parsed)
+	task, err := OpenAIImagesRequestToTask(parsed, body)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !nativeFormat {
+		upstreamPartialImages := 0
+		task.imageUpstreamPartialImages = &upstreamPartialImages
+	}
+	return task, body, nil
+}
+
+func resolveAccountTestOpenAIImageValidationModel(account *Account, model string) string {
+	model = strings.TrimSpace(model)
+	if IsOpenAIImageGenerationModel(model) {
+		return model
+	}
+	if account != nil {
+		if mapped := strings.TrimSpace(account.GetMappedModel(model)); IsOpenAIImageGenerationModel(mapped) {
+			return mapped
+		}
+		if account.IsOpenAIFireFly() && model != "" {
+			return DefaultOpenAIImageGenerationModel
+		}
+	}
+	return model
+}
+
+func parseAccountTestOpenAIResponsesImageTask(body []byte, account *Account) (*OpenAIImageTask, error) {
+	model := strings.TrimSpace(gjson.GetBytes(body, "model").String())
+	if model == "" {
+		return nil, fmt.Errorf("responses image route requires an image model")
+	}
+	validationModel := resolveAccountTestOpenAIImageValidationModel(account, model)
+	if validationModel == model {
+		return ParseOpenAIResponsesImageTask(body)
+	}
+
+	var validation map[string]any
+	if err := json.Unmarshal(body, &validation); err != nil {
+		return nil, fmt.Errorf("failed to parse request body")
+	}
+	validation["model"] = validationModel
+	if tools, ok := validation["tools"].([]any); ok {
+		validatedTools := make([]any, 0, len(tools))
+		for _, rawTool := range tools {
+			tool, ok := rawTool.(map[string]any)
+			if !ok {
+				validatedTools = append(validatedTools, rawTool)
+				continue
+			}
+			clonedTool := make(map[string]any, len(tool))
+			for key, value := range tool {
+				clonedTool[key] = value
+			}
+			if strings.EqualFold(strings.TrimSpace(fmt.Sprint(clonedTool["type"])), "image_generation") {
+				clonedTool["model"] = validationModel
+			}
+			validatedTools = append(validatedTools, clonedTool)
+		}
+		validation["tools"] = validatedTools
+	}
+	validationBody, err := json.Marshal(validation)
+	if err != nil {
+		return nil, err
+	}
+	task, err := ParseOpenAIResponsesImageTask(validationBody)
+	if err != nil {
+		return nil, err
+	}
+	task.Model = model
+	task.RequestModel = model
+	task.Body = cloneOpenAIImageBytes(body)
+	task.bodyHash = hashOpenAIImageBody(body)
+	task.normalize()
+	return task, nil
+}
+
+func planAccountTestOpenAIImageRoute(account *Account, task *OpenAIImageTask) (OpenAIImageRoutePlan, error) {
+	if isOpenAIBackendImageRouteAccount(account) {
+		prepared, err := prepareOpenAIImageBackendRoutePlanTask(task)
+		if err != nil {
+			return OpenAIImageRoutePlan{}, err
+		}
+		task = prepared
+	}
+	forceBackend := account != nil && account.IsOpenAIOAuth() && account.ResolveOpenAIWebBackendRoute() == OpenAIWebBackendRoute
+	// Seedream's Images adapter is account-capability based, including mapped
+	// model aliases. Mixed chat capability must not select native Responses.
+	seedream := account != nil && account.IsOpenAIApiKey() && account.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilitySeedream)
+	plan, err := PlanOpenAIImageRoute(OpenAIImageRoutePlanInput{
+		Task:                    task,
+		ForceBackend:            forceBackend,
+		Account:                 account,
+		ResponsesImagesFallback: seedream,
+	})
+	if err == nil {
+		if plan.Upstream == OpenAIImageProtocolBackend {
+			// Validation must not replace the canonical task forwarded later:
+			// the backend adapter still needs its original options and snapshots.
+			_, err = PrepareOpenAIImageBackendRouteTask(task)
+		}
+		return plan, err
+	}
+	if task == nil || task.Downstream != OpenAIImageProtocolResponses || account == nil || !account.IsOpenAIApiKey() {
+		return plan, err
+	}
+	plan, err = PlanOpenAIImageRoute(OpenAIImageRoutePlanInput{
+		Task:                    task,
+		Account:                 account,
+		ResponsesImagesFallback: true,
+	})
+	if err != nil && len(task.InputImageURLs) == 0 && account.SupportsOpenAIResponsesImagesFallback(OpenAIEndpointCapabilityImagesEdits) && !account.SupportsOpenAIResponsesImagesFallback(OpenAIEndpointCapabilityImagesGenerations) {
+		return plan, fmt.Errorf("this account requires a reference image (images_edits only): %w", err)
+	}
+	return plan, err
 }
 
 // testOpenAIImageAPIKey tests OpenAI image generation using an API Key account.
@@ -3197,62 +4306,91 @@ func (s *AccountTestService) testOpenAIImageAPIKey(c *gin.Context, ctx context.C
 	req.Header.Set("Authorization", "Bearer "+authToken)
 
 	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
-	account.ApplyHeaderOverrides(req.Context(), req.Header)
+	account.ApplyHeaderOverrides(req.Context(), req.Header, headerOverrideBodyModel(payloadBytes))
 
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
+	proxyURL, err := ResolveAccountProxyURL(ctx, s.proxyResolver, account, req.URL.String())
+	if err != nil {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to resolve proxy: %s", err.Error()))
 	}
 
-	resp, err := s.httpUpstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
+	var resp *http.Response
+	if s.tlsFPProfileService == nil {
+	} else {
+	}
 	if err != nil {
-		return s.sendErrorAndEnd(c, fmt.Sprintf("Request failed: %s", err.Error()))
+		return s.sendAccountTestRequestError(c, fmt.Sprintf("Request failed: %s", err.Error()))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, err := io.ReadAll(resp.Body)
+	return s.emitOpenAIImageTestEventsFromResponseBody(c, body)
+}
+
+// testOpenAIImageOAuth tests OpenAI image generation using an OAuth account.
+func (s *AccountTestService) testOpenAIImageOAuth(c *gin.Context, ctx context.Context, account *Account, modelID, prompt string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	credentialAccount, err := resolveCredentialAccount(ctx, s.accountRepo, account)
 	if err != nil {
-		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to read response: %s", err.Error()))
+		return s.sendErrorAndEnd(c, "Failed to resolve account credentials")
 	}
+	switch credentialAccount.ResolveOpenAIImagesOAuthRoute() {
+	case OpenAIImagesOAuthRouteResponses:
+		return s.testOpenAIImageOAuthResponses(c, ctx, account, modelID, prompt)
+	case OpenAIImagesOAuthRouteBackend:
+		fallthrough
+	default:
+		return s.testOpenAIImageOAuthBackend(c, ctx, account, modelID, prompt)
+	}
+}
 
-	if resp.StatusCode != http.StatusOK {
-		return s.sendErrorAndEnd(c, fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body)))
+func (s *AccountTestService) testOpenAIImageOAuthBackend(c *gin.Context, ctx context.Context, account *Account, modelID, prompt string) error {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-
-	// Parse {"data": [{"b64_json": "...", "revised_prompt": "..."}]}
-	var result struct {
-		Data []struct {
-			B64JSON       string `json:"b64_json"`
-			RevisedPrompt string `json:"revised_prompt"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(body, &result); err != nil {
-		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to parse response: %s", err.Error()))
-	}
-
-	if len(result.Data) == 0 {
-		return s.sendErrorAndEnd(c, "No images returned from API")
-	}
-
-	for _, item := range result.Data {
-		if item.RevisedPrompt != "" {
-			s.sendEvent(c, TestEvent{Type: "content", Text: item.RevisedPrompt})
+	credentialAccount := account
+	if account.IsShadow() {
+		resolved, err := resolveCredentialAccount(ctx, s.accountRepo, account)
+		if err != nil {
+			return s.sendErrorAndEnd(c, "Failed to resolve account credentials")
 		}
-		if item.B64JSON != "" {
-			s.sendEvent(c, TestEvent{
-				Type:     "image",
-				ImageURL: "data:image/png;base64," + item.B64JSON,
-				MimeType: "image/png",
-			})
-		}
+		credentialAccount = resolved
+	}
+	if credentialAccount.GetOpenAIAccessToken() == "" && !credentialAccount.IsOpenAIAgentIdentity() {
+		return s.sendErrorAndEnd(c, "No access token available")
 	}
 
-	s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
-	return nil
+	s.startOpenAIImageTestStream(c, modelID)
+
+	parsed := &OpenAIImagesRequest{
+		Endpoint: openAIImagesGenerationsEndpoint,
+		Model:    strings.TrimSpace(modelID),
+		Prompt:   prompt,
+	}
+	applyOpenAIImagesDefaults(parsed)
+
+	backendRecorder := httptest.NewRecorder()
+	backendCtx, _ := gin.CreateTestContext(backendRecorder)
+	if c != nil && c.Request != nil {
+		backendCtx.Request = c.Request.Clone(ctx)
+	} else {
+		backendCtx.Request = httptest.NewRequest(http.MethodPost, parsed.Endpoint, nil).WithContext(ctx)
+	}
+
+	gateway := s.newOpenAIImageTestGateway()
+	if _, err := gateway.forwardOpenAIImagesOAuthBackend(ctx, backendCtx, account, parsed, ""); err != nil {
+		return s.sendErrorAndEnd(c, err.Error())
+	}
+
+	return s.emitOpenAIImageTestEventsFromResponseBody(c, backendRecorder.Body.Bytes())
 }
 
 // OAuth 图片测试与正式转发共用 Codex Images / Responses 分流规则。
-func (s *AccountTestService) testOpenAIImageOAuth(c *gin.Context, ctx context.Context, account *Account, modelID, prompt string) error {
+func (s *AccountTestService) testOpenAIImageOAuthResponses(c *gin.Context, ctx context.Context, account *Account, modelID, prompt string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	credentialAccount := account
 	if account.IsShadow() {
 		resolved, err := resolveCredentialAccount(ctx, s.accountRepo, account)
@@ -3269,19 +4407,7 @@ func (s *AccountTestService) testOpenAIImageOAuth(c *gin.Context, ctx context.Co
 		return s.sendErrorAndEnd(c, "No access token available")
 	}
 
-	// Set SSE headers
-	c.Writer.Header().Set("Content-Type", "text/event-stream")
-	c.Writer.Header().Set("Cache-Control", "no-cache")
-	c.Writer.Header().Set("Connection", "keep-alive")
-	c.Writer.Header().Set("X-Accel-Buffering", "no")
-	c.Writer.Flush()
-
-	s.sendEvent(c, TestEvent{Type: "test_start", Model: modelID})
-
-	proxyURL, err := ResolveAccountProxyURL(ctx, s.proxyResolver, account, req.URL.String())
-	if err != nil {
-		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to resolve proxy: %s", err.Error()))
-	}
+	s.startOpenAIImageTestStream(c, modelID)
 
 	parsed := &OpenAIImagesRequest{
 		Endpoint: openAIImagesGenerationsEndpoint,
@@ -3293,12 +4419,16 @@ func (s *AccountTestService) testOpenAIImageOAuth(c *gin.Context, ctx context.Co
 	applyOpenAIImagesDefaults(parsed)
 
 	upstreamModel := account.GetMappedModel(parsed.Model)
+	direct := usesCodexDirectImages(upstreamModel) && !isOpenAIImagesForceResponses(ctx)
 	responsesBody, targetURL, err := buildOpenAIImagesOAuthPayload(parsed, upstreamModel)
+	if !direct {
+		responsesBody, err = buildOpenAIImagesResponsesRequest(parsed, upstreamModel)
+		targetURL = chatgptCodexURL
+	}
 	if err != nil {
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to build image request: %s", err.Error()))
 	}
 
-	direct := usesCodexDirectImages(upstreamModel)
 	if direct {
 		s.sendEvent(c, TestEvent{Type: "content", Text: fmt.Sprintf("Calling Codex /images/generations; image model: %s\n", upstreamModel)})
 	} else {
@@ -3356,7 +4486,11 @@ func (s *AccountTestService) testOpenAIImageOAuth(c *gin.Context, ctx context.Co
 		}
 	}()
 	if resp.StatusCode >= 400 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		body, _ := readAccountTestResponseBody(c, resp.Body)
+		if direct && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed) {
+			_ = resp.Body.Close()
+			return s.testOpenAIImageOAuthResponses(c, withOpenAIImagesForceResponses(ctx), account, modelID, prompt)
+		}
 		body = redactAgentIdentitySensitiveBodyForAccount(ctx, s.accountRepo, credentialAccount, body)
 		message := strings.TrimSpace(extractUpstreamErrorMessage(body))
 		if message == "" {
@@ -3365,7 +4499,7 @@ func (s *AccountTestService) testOpenAIImageOAuth(c *gin.Context, ctx context.Co
 		return s.sendErrorAndEnd(c, message)
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := readAccountTestResponseBody(c, resp.Body)
 	if err != nil {
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to read image response: %s", err.Error()))
 	}
@@ -3403,6 +4537,114 @@ func (s *AccountTestService) testOpenAIImageOAuth(c *gin.Context, ctx context.Co
 			ImageURL: "data:" + mimeType + ";base64," + item.Result,
 			MimeType: mimeType,
 		})
+	}
+
+	s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
+	return nil
+}
+
+type openAIImageTestResponse struct {
+	Data         []openAIImageTestResponseItem `json:"data"`
+	OutputFormat string                        `json:"output_format"`
+}
+
+type openAIImageTestResponseItem struct {
+	B64JSON       string `json:"b64_json"`
+	URL           string `json:"url"`
+	RevisedPrompt string `json:"revised_prompt"`
+	OutputFormat  string `json:"output_format"`
+}
+
+func (s *AccountTestService) startOpenAIImageTestStream(c *gin.Context, modelID string) {
+	c.Writer.Header().Set("Content-Type", "text/event-stream")
+	c.Writer.Header().Set("Cache-Control", "no-cache")
+	c.Writer.Header().Set("Connection", "keep-alive")
+	c.Writer.Header().Set("X-Accel-Buffering", "no")
+	c.Writer.Flush()
+
+	s.sendEvent(c, TestEvent{Type: "test_start", Model: modelID})
+}
+
+func (s *AccountTestService) emitOpenAIImageTestEventsFromResult(c *gin.Context, result *OpenAIImageResult) error {
+	if result == nil || len(result.Images) == 0 {
+		return s.sendErrorAndEnd(c, "No images returned from API")
+	}
+
+	emitted := 0
+	for _, item := range result.Images {
+		if item.RevisedPrompt != "" {
+			s.sendEvent(c, TestEvent{Type: "content", Text: item.RevisedPrompt})
+		}
+
+		imageURL := strings.TrimSpace(firstNonEmpty(item.PublicURL, item.URL))
+		mimeType := strings.TrimSpace(item.MIMEType)
+		if mimeType == "" {
+			mimeType = openAIImageOutputMIMEType(item.OutputFormat)
+		}
+		if mimeType == "" {
+			mimeType = "image/png"
+		}
+		if imageURL == "" {
+			if strings.TrimSpace(item.B64JSON) == "" {
+				continue
+			}
+			imageURL = "data:" + mimeType + ";base64," + item.B64JSON
+		}
+
+		s.sendEvent(c, TestEvent{
+			Type:     "image",
+			ImageURL: imageURL,
+			MimeType: mimeType,
+		})
+		emitted++
+	}
+	if emitted == 0 {
+		return s.sendErrorAndEnd(c, "No images returned from API")
+	}
+
+	s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
+	return nil
+}
+
+func (s *AccountTestService) emitOpenAIImageTestEventsFromResponseBody(c *gin.Context, body []byte) error {
+	var result openAIImageTestResponse
+	if err := json.Unmarshal(body, &result); err != nil {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to parse response: %s", err.Error()))
+	}
+	if len(result.Data) == 0 {
+		return s.sendErrorAndEnd(c, "No images returned from API")
+	}
+
+	emitted := 0
+	for _, item := range result.Data {
+		if item.RevisedPrompt != "" {
+			s.sendEvent(c, TestEvent{Type: "content", Text: item.RevisedPrompt})
+		}
+
+		imageURL := strings.TrimSpace(item.URL)
+		mimeType := openAIImageOutputMIMEType(firstNonEmpty(item.OutputFormat, result.OutputFormat))
+		if imageURL == "" {
+			if strings.TrimSpace(item.B64JSON) == "" {
+				continue
+			}
+			imageURL = "data:" + mimeType + ";base64," + item.B64JSON
+		} else if strings.HasPrefix(strings.ToLower(imageURL), "data:") {
+			if rest := strings.TrimPrefix(imageURL, "data:"); rest != "" {
+				if idx := strings.Index(rest, ";"); idx > 0 {
+					mimeType = rest[:idx]
+				}
+			}
+		}
+
+		s.sendEvent(c, TestEvent{
+			Type:     "image",
+			ImageURL: imageURL,
+			MimeType: mimeType,
+		})
+		emitted++
+	}
+	if emitted == 0 {
+		return s.sendErrorAndEnd(c, "No images returned from API")
 	}
 
 	s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
@@ -3464,6 +4706,12 @@ func buildOpenAIBackendAPIHeadersForTest(ctx context.Context, account *Account, 
 	return headers
 }
 
+// buildOpenAIImageTestConversationRequest creates a simplified image generation conversation request.
+func openAITimezoneOffsetMinutes() int {
+	_, offsetSeconds := time.Now().Zone()
+	return offsetSeconds / 60
+}
+
 func openAITimezoneName() string {
 	if name := strings.TrimSpace(time.Now().Location().String()); name != "" {
 		return name
@@ -3474,8 +4722,85 @@ func openAITimezoneName() string {
 	return "UTC"
 }
 
+func buildOpenAIImageTestConversationRequest(prompt, parentMessageID string) map[string]any {
+	promptText := strings.TrimSpace(prompt)
+	if promptText == "" {
+		promptText = "Generate an image."
+	}
+	metadata := map[string]any{
+		"developer_mode_connector_ids": []any{},
+		"selected_github_repos":        []any{},
+		"selected_all_github_repos":    false,
+		"system_hints":                 []string{"picture_v2"},
+		"serialization_metadata": map[string]any{
+			"custom_symbol_offsets": []any{},
+		},
+	}
+	message := map[string]any{
+		"id":     uuid.NewString(),
+		"author": map[string]any{"role": "user"},
+		"content": map[string]any{
+			"content_type": "text",
+			"parts":        []any{promptText},
+		},
+		"metadata":    metadata,
+		"create_time": float64(time.Now().UnixMilli()) / 1000,
+	}
+	return map[string]any{
+		"action":                   "next",
+		"client_prepare_state":     "sent",
+		"parent_message_id":        parentMessageID,
+		"messages":                 []any{message},
+		"model":                    "auto",
+		"timezone_offset_min":      openAITimezoneOffsetMinutes(),
+		"timezone":                 openAITimezoneName(),
+		"conversation_mode":        map[string]any{"kind": "primary_assistant"},
+		"system_hints":             []string{"picture_v2"},
+		"supports_buffering":       true,
+		"supported_encodings":      []string{"v1"},
+		"client_contextual_info":   map[string]any{"app_name": "chatgpt.com"},
+		"force_nulligen":           false,
+		"force_paragen":            false,
+		"force_paragen_model_slug": "",
+		"force_rate_limit":         false,
+		"websocket_request_id":     uuid.NewString(),
+	}
+}
+
+func withAccountTestModelAudit(c *gin.Context, event TestEvent) TestEvent {
+	if c.Request != nil {
+		if audit, _ := c.Request.Context().Value(accountTestModelAuditKey{}).(*accountTestModelAudit); audit != nil {
+			audit.mu.Lock()
+			defer audit.mu.Unlock()
+			event.RequestedModel = audit.requested
+			event.UpstreamModel = audit.sent
+			event.UpstreamResponseModel = audit.observer.Model()
+			if audit.sent != "" {
+				event.UpstreamModelMismatch = upstreamModelMismatch(audit.platform, audit.sent, event.UpstreamResponseModel)
+			}
+		}
+	}
+	return event
+}
+
 // sendEvent sends a SSE event to the client
 func (s *AccountTestService) sendEvent(c *gin.Context, event TestEvent) {
+	if event.Type == "test_complete" || (event.Type == "error" && event.Error == "") {
+		if previous, ok := c.Get(accountTestLastErrorKey); ok {
+			failure := previous.(TestEvent)
+			event.Success, event.Error = false, failure.Error
+			if event.Type == "test_complete" || event.Code == "" {
+				event.Code = failure.Code
+			}
+		}
+	}
+	if event.Error != "" {
+		if event.Code == "" {
+			event.Code, _ = safeAccountTestError(event.Error)
+		}
+	}
+	event = withAccountTestDiagnostics(c, event)
+	event = withAccountTestAttachmentPrivacy(c, event)
 	if event.Type == "test_complete" {
 		if suppress, ok := c.Get(accountTestSuppressCompletionContextKey); ok {
 			if suppressCompletion, _ := suppress.(bool); suppressCompletion {

@@ -656,7 +656,7 @@ func (s *OpenAIGatewayService) forwardGrokChatCompletionsViaResponses(
 	if clientStream {
 		result, err = s.handleChatStreamingResponse(ctx, resp, c, account, originalModel, billingModel, upstreamModel, startTime, len(body), canonicalImageIntent)
 	} else {
-		result, err = s.handleChatBufferedStreamingResponse(resp, c, account, originalModel, billingModel, upstreamModel, startTime)
+		result, err = s.handleChatBufferedStreamingResponse(resp, c, account, originalModel, billingModel, upstreamModel, startTime, canonicalImageIntent)
 	}
 	if result != nil {
 		result.UpstreamEndpoint = grokChatResponsesEndpoint

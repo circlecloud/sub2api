@@ -233,6 +233,33 @@ func TestExtractContentModerationKeywordText_FallbackSources(t *testing.T) {
 	}
 }
 
+func TestExtractContentModerationKeywordText_ImagesText(t *testing.T) {
+	body := []byte(`{"prompt":"draw","images":["caption",{"type":"text","text":"今晚打老虎"},{"type":"image_url","image_url":{"url":"https://example.com/image.png"}}]}`)
+	require.Equal(t, "draw caption 今晚打老虎", extractContentModerationKeywordText(ContentModerationProtocolOpenAIImages, body))
+	input := ExtractContentModerationInput(ContentModerationProtocolOpenAIImages, body)
+	require.Equal(t, "draw caption 今晚打老虎", input.Text)
+	require.Contains(t, input.Images, "https://example.com/image.png")
+}
+
+func TestExtractContentModerationKeywordText_LongSourceTail(t *testing.T) {
+	text := strings.Repeat("x", maxModerationInputRunes+1) + "今晚打老虎"
+	for _, tc := range []struct {
+		name, protocol string
+		body           any
+	}{
+		{"fallback_contents", "", map[string]any{"contents": []any{map[string]any{"role": "user", "parts": []any{map[string]string{"text": text}}}}}},
+		{"fallback_messages", "unknown", map[string]any{"input": "safe", "messages": []any{map[string]string{"role": "user", "content": text}}}},
+		{"images", ContentModerationProtocolOpenAIImages, map[string]any{"prompt": "safe", "images": []any{map[string]string{"type": "text", "text": text}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body, err := json.Marshal(tc.body)
+			require.NoError(t, err)
+			require.Contains(t, extractContentModerationKeywordText(tc.protocol, body), "今晚打老虎")
+			require.NotContains(t, ExtractContentModerationText(tc.protocol, body), "今晚打老虎")
+		})
+	}
+}
+
 func TestExtractContentModerationKeywordText_AnthropicTrailingSystemExtractsLatestUser(t *testing.T) {
 	body := []byte(`{"messages":[{"role":"user","content":"今晚打老虎"},{"role":"system","content":"context"}]}`)
 	require.Equal(t, "今晚打老虎", extractContentModerationKeywordText(ContentModerationProtocolAnthropicMessages, body))

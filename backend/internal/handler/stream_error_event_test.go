@@ -3,12 +3,14 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -146,13 +148,33 @@ func TestOpenAIHandleStreamingAwareError_ResponsesImageProgressEmitsCreatedBefor
 
 func TestOpenAIHandleStreamingAwareError_ResponsesImageTokenCountFailureStillEmitsFailed(t *testing.T) {
 	c, w := newGinContextForEndpoint(t, EndpointResponses)
-	setOpsRequestContext(c, "gpt-5.5", true)
+	progressWriter := service.NewOpenAIResponsesImageProgressWriter(c, "gpt-image-2")
+	c.Request = c.Request.WithContext(service.WithOpenAIResponsesImageProgressWriter(c.Request.Context(), progressWriter))
+	require.NoError(t, progressWriter.EmitReasoning("正在生成图片"))
+
+	originalTokenCount := responsesImageReasoningTokenCount
+	responsesImageReasoningTokenCount = func(*service.OpenAIResponsesImageProgressWriter) (int, error) {
+		return 0, errors.New("tokenizer unavailable")
+	}
+	t.Cleanup(func() { responsesImageReasoningTokenCount = originalTokenCount })
 
 	h := &OpenAIGatewayHandler{}
 	h.handleStreamingAwareError(c, http.StatusBadGateway, "upstream_error", "boom", true)
 
-	resp, _ := parseResponsesFailedSSE(t, w.Body.String())
-	assert.Equal(t, "gpt-5.5", resp["model"])
+	body := w.Body.String()
+	failedIdx := strings.Index(body, "event: response.failed\n")
+	require.GreaterOrEqual(t, failedIdx, 0, "body=%s", body)
+	failedResponse, errObj := parseResponsesFailedSSE(t, body[failedIdx:])
+	assert.Equal(t, "upstream_error", errObj["code"])
+	usage, ok := failedResponse["usage"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, float64(0), usage["output_tokens"])
+	assert.Equal(t, float64(0), usage["total_tokens"])
+	details, ok := usage["output_tokens_details"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, float64(0), details["reasoning_tokens"])
+	require.NotEmpty(t, c.Errors)
+	assert.ErrorContains(t, c.Errors.Last(), "tokenizer unavailable")
 }
 
 // 没有 model 时 model 字段不应出现（避免发空字符串污染下游解析）。

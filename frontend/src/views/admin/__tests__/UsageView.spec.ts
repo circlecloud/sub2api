@@ -558,7 +558,13 @@ describe('admin UsageView distribution metric toggles', () => {
           user: { email: 'user@example.com' },
           api_key: { name: 'key' },
           account: { name: 'account' },
+          model: 'gpt-image-1',
+          upstream_model: 'gpt-image-1',
+          reasoning_effort: 'high',
+          upstream_reasoning_effort: 'medium',
+          billing_mode: 'image',
           group: { name: 'group' },
+          inbound_endpoint: '/v1/images/generations',
           upstream_endpoint: '/v1/responses',
           request_type: 'sync',
           input_tokens: 1,
@@ -606,6 +612,8 @@ describe('admin UsageView distribution metric toggles', () => {
       'Input File Count',
     ])
     expect(rows[0].slice(outputImageCountIndex, outputImageCountIndex + 3)).toEqual([2, 10, 3])
+    expect(rows[0][headers.indexOf('usage.requestedReasoningEffort')]).toBe('high')
+    expect(rows[0][headers.indexOf('usage.reasoningEffort')]).toBe('medium')
     expect(rows[0][headers.indexOf('usage.type')]).toBe('Sync Paid')
     expect(rows[0][headers.indexOf('usage.rate')]).toBe('0.031')
     expect(rows[0][headers.indexOf('usage.accountMultiplier')]).toBe('0.031')

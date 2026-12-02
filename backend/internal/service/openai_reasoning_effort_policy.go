@@ -492,6 +492,30 @@ func mapReasoningEffort(raw string, mappings []ReasoningEffortMapping, requestMo
 	return strings.TrimSpace(mapping.To), true
 }
 
+// applyReasoningEffortValuePolicy applies exactly one mapping before the ceiling.
+// The caller owns protocol-specific defaults and conversion of the final value.
+func applyReasoningEffortValuePolicy(original, requestModel, maxEffort string, mappings []ReasoningEffortMapping, overLimit string) (string, bool, error) {
+	effective, mapped := mapReasoningEffort(original, mappings, requestModel)
+	if mapped && isReasoningEffortMappingDeny(effective) {
+		requested := normalizeReasoningEffortMappingSource(original)
+		if requested == "" {
+			requested = original
+		}
+		return original, false, &ReasoningEffortMappingDeniedError{Requested: requested}
+	}
+	if currentRank, recognized := reasoningEffortRank(effective); recognized {
+		effective = NormalizeMaxReasoningEffort(effective)
+		if maxRank, hasMax := reasoningEffortRank(maxEffort); hasMax && currentRank > maxRank {
+			canonicalMax := NormalizeMaxReasoningEffort(maxEffort)
+			if NormalizeMaxReasoningEffortOverLimit(overLimit) == ReasoningEffortOverLimitDeny {
+				return original, false, &ReasoningEffortOverLimitError{Requested: effective, Max: canonicalMax}
+			}
+			effective = canonicalMax
+		}
+	}
+	return effective, effective != original, nil
+}
+
 func sanitizeGroupReasoningEffortPolicy(group *Group) {
 	if group == nil {
 		return
@@ -521,12 +545,10 @@ func sanitizeGroupReasoningEffortPolicy(group *Group) {
 // so upstream defaults stay in control. It understands both OpenAI and
 // Anthropic request field shapes.
 func ApplyReasoningEffortPolicy(body []byte, maxEffort string, mappings []ReasoningEffortMapping, overLimit string) ([]byte, bool, error) {
-	maxRank, hasMax := reasoningEffortRank(maxEffort)
+	_, hasMax := reasoningEffortRank(maxEffort)
 	if len(body) == 0 || (!hasMax && len(mappings) == 0) {
 		return body, false, nil
 	}
-	deny := hasMax && NormalizeMaxReasoningEffortOverLimit(overLimit) == ReasoningEffortOverLimitDeny
-	canonicalMax := NormalizeMaxReasoningEffort(maxEffort)
 
 	requestModel := strings.TrimSpace(gjson.GetBytes(body, "model").String())
 	result := body
@@ -541,22 +563,9 @@ func ApplyReasoningEffortPolicy(body []byte, maxEffort string, mappings []Reason
 			continue
 		}
 
-		effective, mapped := mapReasoningEffort(original, mappings, requestModel)
-		if mapped && isReasoningEffortMappingDeny(effective) {
-			requested := normalizeReasoningEffortMappingSource(original)
-			if requested == "" {
-				requested = original
-			}
-			return body, false, &ReasoningEffortMappingDeniedError{Requested: requested}
-		}
-		if currentRank, recognized := reasoningEffortRank(effective); recognized {
-			effective = NormalizeMaxReasoningEffort(effective)
-			if hasMax && currentRank > maxRank {
-				if deny {
-					return body, false, &ReasoningEffortOverLimitError{Requested: effective, Max: canonicalMax}
-				}
-				effective = canonicalMax
-			}
+		effective, _, err := applyReasoningEffortValuePolicy(original, requestModel, maxEffort, mappings, overLimit)
+		if err != nil {
+			return body, false, err
 		}
 		if effective == original {
 			continue

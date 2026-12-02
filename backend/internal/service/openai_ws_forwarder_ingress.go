@@ -834,6 +834,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketFromClient(
 				bridgePayloadRaw,
 				bridgePayloadBytes,
 				currentBridgePayload.originalModel,
+				currentBridgePayload.imageIntent,
 				currentBridgePayload.imageBillingModel,
 				currentBridgePayload.imageSizeTier,
 				currentBridgePayload.imageInputSize,

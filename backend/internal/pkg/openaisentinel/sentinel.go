@@ -173,6 +173,23 @@ func GenerateRequirementsToken(userAgent string) string {
 	return ""
 }
 
+// GenerateRequirementsTokenAt uses the supplied instant and location for image requests.
+func GenerateRequirementsTokenAt(userAgent string, now time.Time, location *time.Location) string {
+	config := buildSentinelConfigAt(userAgent, now, sentinelDateAt(now, location))
+	answer, solved := GenerateChallengeAnswer(strconv.FormatInt(now.UnixNano(), 10), DefaultDiff, config)
+	if solved {
+		return "gAAAAAC" + answer
+	}
+	return ""
+}
+
+func sentinelDateAt(now time.Time, location *time.Location) string {
+	if location == nil {
+		location = time.UTC
+	}
+	return now.In(location).Format("Mon Jan 02 2006 15:04:05 GMT-0700")
+}
+
 func GenerateChallengeAnswer(seed string, difficulty string, config []any) (string, bool) {
 	if len(config) < 11 {
 		return "", false
@@ -209,6 +226,20 @@ func GenerateProofToken(required bool, seed string, difficulty string, userAgent
 	return proofTokenFallback(seed)
 }
 
+// GenerateProofTokenAt uses the supplied instant and location for image requests.
+func GenerateProofTokenAt(required bool, seed, difficulty, userAgent string, now time.Time, location *time.Location) string {
+	seed = strings.TrimSpace(seed)
+	difficulty = strings.TrimSpace(difficulty)
+	if !required || seed == "" || difficulty == "" {
+		return ""
+	}
+	payload := buildProofPayloadWithDate(seed, userAgent, chatGPTImageMarker, sentinelDateAt(now, location))
+	if encoded, solved := solveProofToken(seed, difficulty, payload); solved {
+		return proofTokenPrefix + encoded
+	}
+	return proofTokenFallback(seed)
+}
+
 func GenerateChatGPTWebProofToken(required bool, seed string, difficulty string, userAgent string) string {
 	seed = strings.TrimSpace(seed)
 	difficulty = strings.TrimSpace(difficulty)
@@ -219,6 +250,10 @@ func GenerateChatGPTWebProofToken(required bool, seed string, difficulty string,
 		return proofTokenPrefix + encoded
 	}
 	return proofTokenFallback(seed)
+}
+
+func buildProofPayload(seed, userAgent, marker string) []any {
+	return buildProofPayloadWithDate(seed, userAgent, marker, time.Now().UTC().Format(time.RFC1123))
 }
 
 func buildProofPayloadWithDate(seed, userAgent, marker, date string) []any {
@@ -274,6 +309,7 @@ func buildSentinelConfig(userAgent string) []any {
 	now := time.Now()
 	return buildSentinelConfigAt(userAgent, now, now.UTC().Format(time.RFC1123))
 }
+
 func buildSentinelConfigAt(userAgent string, now time.Time, date string) []any {
 	return []any{
 		"core" + strconv.Itoa(3008),

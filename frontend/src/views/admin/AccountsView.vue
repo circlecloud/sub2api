@@ -542,6 +542,7 @@
     <BulkEditAccountModal
       :show="showBulkEdit"
       :account-ids="selIds"
+      :selected-accounts="selectedAccountMetadataValues"
       :selected-platforms="selPlatforms"
       :selected-types="selTypes"
       :target="bulkEditTarget ?? undefined"

@@ -237,10 +237,17 @@ func (s *OpenAIGatewayService) RecordUsageWithResult(ctx context.Context, input 
 	}
 	logServiceTierBillingDowngrade("service.openai_gateway", account, result.RequestID, ApplyOpenAIServiceTierBillingResolution(billingAccount, result))
 
+	if !result.webBackendTextImage && apiKey.Group.IsImageTokenBillingEnabled() && (result.ImageCount > 0 || result.BillableFailure) && hasTrustedImageTokenUsage(result) {
+		// Keep estimates for display elsewhere; the ledger uses the immutable upstream snapshot.
+		result.Usage = *result.measuredImageUsage
+	}
 	// OpenAI input_tokens 是总输入，包含缓存读取和缓存写入明细。
 	// 将三类 token 拆成互斥桶，避免缓存写入同时按普通输入和 cache_write 重复计费。
 	tokens := result.Usage.billingUsageTokens()
 	actualInputTokens := tokens.InputTokens
+	textInputTokens, imageInputTokens := adjustOpenAIInputBreakdownForCache(result.Usage.TextInputTokens, result.Usage.ImageInputTokens, actualInputTokens, result.Usage.CacheReadInputTokens, result.Usage.ImageCacheReadTokens)
+	textOutputTokens := normalizeOpenAITextOutputBreakdown(result.Usage.OutputTokens, result.Usage.TextOutputTokens, result.Usage.ImageOutputTokens, result.Usage.ThinkingTokens)
+	tokens.ImageInputTokens = imageInputTokens
 
 	// Get rate multiplier
 	multiplier := 1.0
@@ -746,12 +753,45 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageCost(
 		return s.billingService.CalculateAudioCost(result.AudioUsage.Mode, result.AudioUsage.DurationOrUnits, cfg, webSearchMultiplier), nil
 	}
 
-	if result != nil && result.ImageCount > 0 {
-		// 分组显式开启按张计费且来自图片端点时强制走图片计费；否则渠道 token 定价优先。
-		// 混合的 Responses/Chat/WS 请求即使产出了图片，也不能因开关丢失文本 token 费用。
-		if imageCountBillingApplies(apiKey, result.ImageEndpoint) {
-			return s.calculateOpenAIImageCost(ctx, billingModel, apiKey, result, imageMultiplier), nil
+	// 专用图片端点按张优先；混合请求不受此开关影响。
+	// Excel 的按张价格仍由下方逐尺寸逻辑结算。
+	forceImageCount := result != nil && !result.webBackendTextImage && result.ImageCount > 0 && imageCountBillingApplies(apiKey, result.ImageEndpoint)
+	if !forceImageCount && result != nil && !result.webBackendTextImage && (result.ImageCount > 0 || (result.BillableFailure && hasTrustedImageTokenUsage(result))) && apiKey != nil && apiKey.Group.IsImageTokenBillingEnabled() {
+		if hasTrustedImageTokenUsage(result) {
+			result.imageBillingReason = "measured_image_tokens"
+			resolver := s.resolver
+			if resolver == nil {
+				resolver = NewModelPricingResolver(nil, s.billingService)
+			}
+			resolved := resolver.ResolveImageTokens(ctx, PricingInput{Model: billingModel, GroupID: apiKey.GroupID, Group: apiKey.Group})
+			u := result.measuredImageUsage
+			actual := max(u.InputTokens-u.CacheReadInputTokens-u.CacheCreationInputTokens, 0)
+			_, image := adjustOpenAIInputBreakdownForCache(u.TextInputTokens, u.ImageInputTokens, actual, u.CacheReadInputTokens, u.ImageCacheReadTokens)
+			measuredTokens := UsageTokens{InputTokens: actual, OutputTokens: u.OutputTokens, ImageInputTokens: image, ImageOutputTokens: u.ImageOutputTokens, CacheReadTokens: u.CacheReadInputTokens, ImageCacheReadTokens: u.ImageCacheReadTokens, CacheCreationTokens: u.CacheCreationInputTokens, CacheCreation30mTokens: u.CacheCreation30mInputTokens, CacheCreation12hTokens: u.CacheCreation12hInputTokens}
+			return s.billingService.CalculateCostUnified(CostInput{Ctx: ctx, Model: billingModel, GroupID: apiKey.GroupID, Group: apiKey.Group, Tokens: measuredTokens, RateMultiplier: multiplier, PricingAt: pricingAt, ServiceTier: serviceTier, ReasoningEffort: optionalStringValue(result.ReasoningEffort), LongContextBillingEnabled: longContextBillingGate, Resolver: resolver, Resolved: resolved})
 		}
+		result.imageBillingReason = "missing_trusted_image_tokens"
+		logger.L().Info("openai_usage.image_token_billing_fallback", zap.String("reason", result.imageBillingReason), zap.String("model", billingModel), zap.String("billing_mode", "image"))
+		if !IsExcelImagesEndpoint(result.UpstreamEndpoint) {
+			return s.calculateOpenAIImageCostBySizes(ctx, billingModel, apiKey, result, imageMultiplier), nil
+		}
+	}
+	if forceImageCount {
+		if apiKey.Group.IsImageTokenBillingEnabled() && len(result.ImageOutputSizes) == result.ImageCount {
+			total := &CostBreakdown{BillingMode: string(BillingModeImage)}
+			for _, size := range result.ImageOutputSizes {
+				one := *result
+				one.ImageCount, one.ImageSize = 1, size
+				cost := s.calculateOpenAIImageCost(ctx, billingModel, apiKey, &one, imageMultiplier)
+				total.TotalCost += cost.TotalCost
+				total.ActualCost += cost.ActualCost
+				total.ImageOutputCost += cost.ImageOutputCost
+			}
+			return total, nil
+		}
+		return s.calculateOpenAIImageCost(ctx, billingModel, apiKey, result, imageMultiplier), nil
+	}
+	if result != nil && !result.webBackendTextImage && result.ImageCount > 0 && (!IsExcelImagesEndpoint(result.UpstreamEndpoint) || s.excelImagesHaveCountPricing(ctx, billingModel, apiKey)) {
 		if resolved := s.resolveOpenAIChannelPricing(ctx, billingModel, apiKey); resolved == nil || resolved.Mode != BillingModeToken {
 			return s.calculateOpenAIImageCost(ctx, billingModel, apiKey, result, imageMultiplier), nil
 		}
@@ -828,6 +868,37 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageCost(
 	tokenCost.TotalCost += searchCost.TotalCost
 	tokenCost.ActualCost += searchCost.ActualCost
 	return tokenCost, nil
+}
+
+func hasTrustedImageTokenUsage(result *OpenAIForwardResult) bool {
+	if result == nil || result.measuredImageUsage == nil {
+		return false
+	}
+	p, u := result.imageUsagePresence, result.measuredImageUsage
+	return !p.invalid && p.input && p.output && p.imageInput && p.imageOutput &&
+		u.InputTokens >= 0 && u.OutputTokens >= 0 && u.ImageInputTokens >= 0 && u.ImageOutputTokens >= 0 &&
+		u.ImageInputTokens <= u.InputTokens && u.ImageOutputTokens <= u.OutputTokens &&
+		u.CacheReadInputTokens >= 0 && u.CacheCreationInputTokens >= 0 &&
+		u.CacheReadInputTokens <= u.InputTokens && u.CacheCreationInputTokens <= u.InputTokens-u.CacheReadInputTokens &&
+		u.ImageCacheReadTokens >= 0 && u.ImageCacheReadTokens <= u.ImageInputTokens && u.ImageCacheReadTokens <= u.CacheReadInputTokens
+}
+
+func (s *OpenAIGatewayService) calculateOpenAIImageCostBySizes(ctx context.Context, model string, key *APIKey, result *OpenAIForwardResult, multiplier float64) *CostBreakdown {
+	if len(result.ImageOutputSizes) != result.ImageCount {
+		cost := s.calculateOpenAIImageCost(ctx, model, key, result, multiplier)
+		cost.BillingMode = string(BillingModeImage)
+		cost.ImageOutputCost = 0
+		return cost
+	}
+	total := &CostBreakdown{BillingMode: string(BillingModeImage)}
+	for _, size := range result.ImageOutputSizes {
+		one := *result
+		one.ImageCount, one.ImageSize = 1, size
+		cost := s.calculateOpenAIImageCost(ctx, model, key, &one, multiplier)
+		total.TotalCost += cost.TotalCost
+		total.ActualCost += cost.ActualCost
+	}
+	return total
 }
 
 func isGrokVideoBillingModel(model string) bool {

@@ -218,9 +218,10 @@ func (p *BatchImageProviderProcessor) indexAndSettle(ctx context.Context, job *B
 	if err := p.Repo.TransitionBatchImageJobStatus(ctx, job.BatchID, BatchImageJobStatusSettling, BatchImageTransitionOptions{
 		EventType: "indexing_completed",
 		EventPayload: map[string]any{
-			"success_count": result.SuccessCount,
-			"fail_count":    result.FailCount,
-			"total_count":   result.TotalCount,
+			"success_count":     result.SuccessCount,
+			"fail_count":        result.FailCount,
+			"total_count":       result.TotalCount,
+			"image_output_size": result.ImageOutputSize,
 		},
 	}); err != nil {
 		return BatchImageProcessResult{}, err
@@ -274,9 +275,10 @@ func isBatchImageProcessorDoneStatus(status string) bool {
 }
 
 type BatchImageIndexResult struct {
-	SuccessCount int
-	FailCount    int
-	TotalCount   int
+	SuccessCount    int
+	FailCount       int
+	TotalCount      int
+	ImageOutputSize string
 }
 
 type BatchImageResultIndexer struct {
@@ -350,6 +352,9 @@ func (i *BatchImageResultIndexer) Index(ctx context.Context, job *BatchImageJob,
 			item.MimeType = batchImageOptionalStringPtr(parsed.MimeType)
 			item.FileExtension = batchImageOptionalStringPtr(parsed.FileExtension)
 			result.SuccessCount++
+			if result.ImageOutputSize == "" {
+				result.ImageOutputSize = parsed.ImageOutputSize
+			}
 		} else {
 			item.ErrorCode = batchImageOptionalStringPtr(parsed.ErrorCode)
 			item.ErrorMessage = batchImageOptionalStringPtr(parsed.ErrorMessage)
@@ -443,11 +448,12 @@ func (i *BatchImageResultIndexer) listExpectedCustomIDs(ctx context.Context, bat
 }
 
 type ParsedBatchImageResult struct {
-	CustomID      string
-	Status        string
-	MimeType      string
-	FileExtension string
-	ImageCount    int
+	CustomID        string
+	Status          string
+	MimeType        string
+	FileExtension   string
+	ImageCount      int
+	ImageOutputSize string
 
 	ErrorCode    string
 	ErrorMessage string
@@ -475,7 +481,8 @@ func ParseBatchImageResultLine(line []byte, lineNumber int) (*ParsedBatchImageRe
 		CustomID:         customID,
 		SourceLineNumber: lineNumber,
 	}
-	imageCount, mimeType := batchImageFindImageParts(obj)
+	imageCount, mimeType, outputSize := batchImageFindImageParts(obj)
+	parsed.ImageOutputSize = outputSize
 	if imageCount > 0 {
 		parsed.Status = BatchImageParsedStatusSucceeded
 		parsed.ImageCount = imageCount
@@ -504,21 +511,22 @@ func ParseBatchImageResultLine(line []byte, lineNumber int) (*ParsedBatchImageRe
 	return parsed, nil
 }
 
-func batchImageFindImageParts(obj map[string]any) (int, string) {
-	count, mimeType := batchImageFindImagePartsInCandidates(batchImageNestedAny(obj, "response", "candidates"))
+func batchImageFindImageParts(obj map[string]any) (int, string, string) {
+	count, mimeType, outputSize := batchImageFindImagePartsInCandidates(batchImageNestedAny(obj, "response", "candidates"))
 	if count > 0 {
-		return count, mimeType
+		return count, mimeType, outputSize
 	}
 	return batchImageFindImagePartsInCandidates(obj["candidates"])
 }
 
-func batchImageFindImagePartsInCandidates(raw any) (int, string) {
+func batchImageFindImagePartsInCandidates(raw any) (int, string, string) {
 	candidates, ok := raw.([]any)
 	if !ok {
-		return 0, ""
+		return 0, "", ""
 	}
 	count := 0
 	firstMime := ""
+	firstSize := ""
 	for _, candidateRaw := range candidates {
 		candidate, ok := candidateRaw.(map[string]any)
 		if !ok {
@@ -544,12 +552,15 @@ func batchImageFindImagePartsInCandidates(raw any) (int, string) {
 				continue
 			}
 			count++
+			if firstSize == "" {
+				firstSize = detectOpenAIImageResultSize(data)
+			}
 			if firstMime == "" {
 				firstMime = strings.TrimSpace(mime)
 			}
 		}
 	}
-	return count, firstMime
+	return count, firstMime, firstSize
 }
 
 func batchImageFailureFromProviderFields(obj map[string]any) (string, string, bool) {

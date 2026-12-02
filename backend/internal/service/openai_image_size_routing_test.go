@@ -436,6 +436,82 @@ func TestSelectAccountWithSchedulerForImages_StickyAccountUnderSizeRouting(t *te
 	}
 }
 
+func TestSelectAccountWithSchedulerForImages_EndpointSizeContextKeepsSticky(t *testing.T) {
+	for _, mode := range openAIImageSizeSchedulerModes {
+		t.Run(mode.name, func(t *testing.T) {
+			groupID := int64(93016)
+			sessionHash := "endpoint-image-size-sticky"
+			accounts := []Account{newOpenAIImageSizeTestAccount(81201, 0), newOpenAIImageSizeTestAccount(81202, 10, "1K")}
+			for i := range accounts {
+				accounts[i].GroupIDs = []int64{groupID}
+			}
+			cache := &schedulerTestGatewayCache{sessionBindings: map[string]int64{"openai:" + sessionHash: 81202}}
+			svc := newOpenAIImageSizeSchedulerTestService(mode, accounts, cache, schedulerTestConcurrencyCache{})
+			ctx := WithOpenAIImageSizeRouting(context.Background(), "auto")
+			selection, decision, err := svc.SelectAccountWithSchedulerForEndpointAndImages(ctx, &groupID, "", sessionHash, "gpt-image-2", nil, OpenAIUpstreamTransportHTTPSSE, OpenAIEndpointCapabilityResponsesNative, OpenAIImagesCapabilityNative)
+			require.NoError(t, err)
+			require.NotNil(t, selection)
+			require.Equal(t, int64(81202), selection.Account.ID)
+			require.True(t, decision.StickySessionHit)
+			require.Equal(t, int64(81202), cache.sessionBindings["openai:"+sessionHash])
+		})
+	}
+}
+
+func TestSelectAccountWithSchedulerForImages_TaskStickyWithinPriority(t *testing.T) {
+	for _, mode := range openAIImageSizeSchedulerModes {
+		for _, tc := range []struct {
+			name           string
+			stickyPriority int
+			wantAccount    int64
+		}{
+			{name: "same_priority_affinity", wantAccount: 81212},
+			{name: "administrator_priority_first", stickyPriority: 10, wantAccount: 81211},
+		} {
+			t.Run(mode.name+"/"+tc.name, func(t *testing.T) {
+				groupID := int64(93017)
+				sessionHash := "task-priority-sticky"
+				accounts := []Account{newOpenAIImageSizeTestAccount(81211, 0), newOpenAIImageSizeTestAccount(81212, tc.stickyPriority)}
+				for i := range accounts {
+					accounts[i].GroupIDs = []int64{groupID}
+				}
+				cache := &schedulerTestGatewayCache{sessionBindings: map[string]int64{"openai:" + sessionHash: 81212}}
+				svc := newOpenAIImageSizeSchedulerTestService(mode, accounts, cache, schedulerTestConcurrencyCache{})
+				task := &OpenAIImageTask{Downstream: OpenAIImageProtocolImages, Model: "gpt-image-2", Prompt: "draw", Endpoint: openAIImagesGenerationsEndpoint, N: 1}
+				requirements := NewOpenAIImageSchedulingRequirements(task, "", false, nil)
+				selection, decision, _, err := svc.SelectAccountWithSchedulerForImageTask(context.Background(), &groupID, sessionHash, task.Model, nil, requirements)
+				require.NoError(t, err)
+				require.NotNil(t, selection)
+				require.Equal(t, tc.wantAccount, selection.Account.ID)
+				require.Equal(t, openAIAccountScheduleLayerLoadBalance, decision.Layer)
+				require.Positive(t, cache.getSessionCalls["openai:"+sessionHash])
+			})
+		}
+	}
+}
+
+func TestSelectAccountWithSchedulerForImages_TaskQueueDefersStickyBinding(t *testing.T) {
+	for _, mode := range openAIImageSizeSchedulerModes {
+		t.Run(mode.name, func(t *testing.T) {
+			groupID := int64(93018)
+			sessionHash := "task-queued-sticky"
+			account := newOpenAIImageSizeTestAccount(81221, 0)
+			account.GroupIDs = []int64{groupID}
+			cache := &schedulerTestGatewayCache{}
+			svc := newOpenAIImageSizeSchedulerTestService(mode, []Account{account}, cache, schedulerTestConcurrencyCache{acquireResults: map[int64]bool{account.ID: false}})
+			task := &OpenAIImageTask{Downstream: OpenAIImageProtocolImages, Model: "gpt-image-2", Prompt: "draw", Endpoint: openAIImagesGenerationsEndpoint, N: 1}
+			ctx := WithOpenAIImageSizeRouting(context.Background(), "auto")
+			selection, _, _, err := svc.SelectAccountWithSchedulerForImageTask(ctx, &groupID, sessionHash, task.Model, nil, NewOpenAIImageSchedulingRequirements(task, "", false, nil))
+			require.NoError(t, err)
+			require.NotNil(t, selection)
+			require.NotNil(t, selection.WaitPlan)
+			require.Equal(t, account.ID, selection.Account.ID)
+			require.Zero(t, cache.sessionBindings["openai:"+sessionHash])
+			require.Zero(t, cache.setSessionCalls["openai:"+sessionHash])
+		})
+	}
+}
+
 func TestSelectAccountWithSchedulerForImages_BusyStickyAccountMatchesUnroutedSelection(t *testing.T) {
 	for _, mode := range openAIImageSizeSchedulerModes {
 		t.Run(mode.name, func(t *testing.T) {
@@ -455,7 +531,15 @@ func TestSelectAccountWithSchedulerForImages_BusyStickyAccountMatchesUnroutedSel
 					loadMap:        map[int64]*AccountLoadInfo{81151: {AccountID: 81151, LoadRate: 100}},
 				}
 				svc := newOpenAIImageSizeSchedulerTestService(mode, accounts, cache, concurrency)
-				selection, _, err := svc.SelectAccountWithSchedulerForImages(ctx, &groupID, sessionHash, "gpt-image-2", nil, OpenAIImagesCapabilityNative)
+				var selection *AccountSelectionResult
+				var err error
+				if _, sizeRouted := openAIImageSizeRoutingFromContext(ctx); sizeRouted {
+					selection, _, err = svc.SelectAccountWithSchedulerForImages(ctx, &groupID, sessionHash, "gpt-image-2", nil, OpenAIImagesCapabilityNative)
+				} else {
+					// The generic scheduler is the ordinary sticky baseline; Images
+					// without a size-routing context opts out of generic affinity.
+					selection, _, err = svc.SelectAccountWithScheduler(ctx, &groupID, "", sessionHash, "gpt-image-2", nil, OpenAIUpstreamTransportHTTPSSE, false)
+				}
 				require.NoError(t, err)
 				require.NotNil(t, selection.Account)
 				return selection.Account.ID, selection.Acquired

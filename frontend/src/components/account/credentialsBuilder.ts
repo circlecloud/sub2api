@@ -6,6 +6,55 @@ import {
   type ProviderProtocolRule
 } from '@/constants/platformCatalog'
 
+export const defaultOpenAIEndpointCapabilities: OpenAIEndpointCapability[] = [
+  'chat_completions', 'embeddings', 'images_generations', 'images_edits'
+]
+export const visibleOpenAIEndpointCapabilities: OpenAIEndpointCapability[] = [
+  ...defaultOpenAIEndpointCapabilities, 'seedance', 'seedream'
+]
+
+// Match Account.openAIEndpointCapabilitySet: ineffective values use defaults,
+// while a recognized boolean map can explicitly disable every capability.
+export function resolveOpenAIEndpointCapabilities(raw: unknown): string[] {
+  const defaults = defaultOpenAIEndpointCapabilities
+  const entries: [string, unknown][] = Array.isArray(raw)
+    ? raw.filter((value): value is string => typeof value === 'string').map(value => [value, true])
+    : raw !== null && typeof raw === 'object' ? Object.entries(raw) : []
+  const valid = entries
+    .map(([key, value]) => [key.trim().toLowerCase(), value] as const)
+    .filter(([key, value]) => visibleOpenAIEndpointCapabilities.includes(key as OpenAIEndpointCapability) && typeof value === 'boolean')
+  return valid.length ? excludeSeedreamConflicts(valid.filter(([, value]) => value).map(([key]) => key)) : defaults
+}
+
+// Explicitly selected extensions must not turn an empty known-capability set
+// into the backend defaults. Only use this for newly created or edited values.
+export function serializeOpenAIEndpointCapabilities(values: readonly unknown[]): unknown[] | Record<string, boolean> {
+  values = excludeSeedreamConflicts(values)
+  const known: readonly string[] = defaultOpenAIEndpointCapabilities
+  if (values.some(value => typeof value === 'string' && known.includes(value.trim().toLowerCase()))) {
+    return [...values]
+  }
+  return {
+    ...Object.fromEntries(values.filter((value): value is string => typeof value === 'string').map(value => [value, true])),
+    ...Object.fromEntries(known.map(value => [value, false]))
+  }
+}
+
+export function isOpenAITextAsImageEligible(
+  platform: string,
+  type: string,
+  capabilities: unknown,
+  extra?: Record<string, unknown> | null
+): boolean {
+  if (platform !== 'openai' || type !== 'apikey') return false
+  const enabled = resolveOpenAIEndpointCapabilities(capabilities)
+  const mode = typeof extra?.openai_responses_mode === 'string'
+    ? extra.openai_responses_mode.trim().toLowerCase() : 'auto'
+  const nativeResponses = mode === 'force_responses' ||
+    (mode !== 'force_chat_completions' && extra?.openai_responses_supported !== false)
+  return enabled.includes('seedream') || enabled.includes('images_edits') || (enabled.includes('chat_completions') && nativeResponses)
+}
+
 export function applyInterceptWarmup(
   credentials: Record<string, unknown>,
   enabled: boolean,

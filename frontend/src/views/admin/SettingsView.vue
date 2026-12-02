@@ -9930,6 +9930,8 @@ type SettingsForm = Omit<
   | "wechat_connect_mp_enabled"
   | "wechat_connect_mobile_enabled"
   | "openai_oauth_scheduling_rate_multiplier"
+  | "openai_web_backend_model_mapping"
+  | "openai_web_backend_config"
 > & {
   /** Form always binds a concrete boolean (SystemSettings marks this optional). */
   connection_pool_group_sharing_enabled: boolean;

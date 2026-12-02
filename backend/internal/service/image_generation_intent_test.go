@@ -57,6 +57,13 @@ func TestIsImageGenerationIntent(t *testing.T) {
 			want:     false,
 		},
 		{
+			name:     "legacy function named image_generation is text",
+			endpoint: "/v1/responses",
+			model:    "gpt-5.4",
+			body:     []byte(`{"model":"gpt-5.4","tools":[{"type":"function","function":{"name":"image_generation"}}],"tool_choice":{"type":"function","function":{"name":"image_generation"}}}`),
+			want:     false,
+		},
+		{
 			name:     "required tool choice alone is text",
 			endpoint: "/v1/responses",
 			model:    "gpt-5.4",
@@ -255,6 +262,17 @@ func TestIsImageGenerationIntentMap_NamespaceImageGen(t *testing.T) {
 			},
 			want: false,
 		},
+		{
+			name: "legacy function named image_generation is text",
+			reqBody: map[string]any{
+				"model": "gpt-5.4",
+				"tools": []any{
+					map[string]any{"type": "function", "function": map[string]any{"name": "image_generation"}},
+				},
+				"tool_choice": map[string]any{"type": "function", "function": map[string]any{"name": "image_generation"}},
+			},
+			want: false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -262,6 +280,167 @@ func TestIsImageGenerationIntentMap_NamespaceImageGen(t *testing.T) {
 			require.Equal(t, tt.want, IsImageGenerationIntentMap("/v1/responses", "gpt-5.5", tt.reqBody))
 		})
 	}
+}
+
+func TestOpenAIImageGenerationDisabledPolicy(t *testing.T) {
+	t.Run("rejects image model", func(t *testing.T) {
+		reqBody := map[string]any{"model": "gpt-image-2", "input": "draw"}
+
+		changed, blocked := ApplyOpenAIImageGenerationDisabledPolicy("/v1/responses", "gpt-image-2", reqBody)
+
+		require.False(t, changed)
+		require.True(t, blocked)
+		require.Equal(t, map[string]any{"model": "gpt-image-2", "input": "draw"}, reqBody)
+	})
+
+	t.Run("rejects dedicated image endpoint", func(t *testing.T) {
+		reqBody := map[string]any{"model": "gpt-5.4", "prompt": "draw"}
+
+		changed, blocked := ApplyOpenAIImageGenerationDisabledPolicy("https://api.openai.com/v1/images/edits?stream=true", "gpt-5.4", reqBody)
+
+		require.False(t, changed)
+		require.True(t, blocked)
+		require.Equal(t, map[string]any{"model": "gpt-5.4", "prompt": "draw"}, reqBody)
+	})
+
+	t.Run("rejects body image model alias", func(t *testing.T) {
+		reqBody := map[string]any{"model": "grok-imagine-edit", "input": "draw"}
+
+		changed, blocked := ApplyOpenAIImageGenerationDisabledPolicy("/v1/responses", "gpt-5.4", reqBody)
+
+		require.False(t, changed)
+		require.True(t, blocked)
+		require.Equal(t, map[string]any{"model": "grok-imagine-edit", "input": "draw"}, reqBody)
+	})
+
+	t.Run("removes passive image_generation tool from text model", func(t *testing.T) {
+		reqBody := map[string]any{
+			"model": "gpt-5.4",
+			"input": "write code",
+			"tools": []any{
+				map[string]any{"type": "web_search"},
+				map[string]any{"type": "image_generation", "output_format": "png"},
+				map[string]any{"type": "function", "name": "run"},
+			},
+			"tool_choice": "auto",
+		}
+
+		changed, blocked := ApplyOpenAIImageGenerationDisabledPolicy("/v1/responses", "gpt-5.4", reqBody)
+
+		require.True(t, changed)
+		require.False(t, blocked)
+		require.Equal(t, "auto", reqBody["tool_choice"])
+		require.Equal(t, []any{
+			map[string]any{"type": "web_search"},
+			map[string]any{"type": "function", "name": "run"},
+		}, reqBody["tools"])
+	})
+
+	t.Run("softens explicit image_generation tool choice", func(t *testing.T) {
+		reqBody := map[string]any{
+			"model":       "gpt-5.4",
+			"input":       "draw a cat",
+			"tools":       []any{map[string]any{"type": "image_generation"}},
+			"tool_choice": map[string]any{"type": "image_generation"},
+		}
+
+		changed, blocked := ApplyOpenAIImageGenerationDisabledPolicy("/v1/responses", "gpt-5.4", reqBody)
+
+		require.True(t, changed)
+		require.False(t, blocked)
+		require.Equal(t, "auto", reqBody["tool_choice"])
+		require.Empty(t, reqBody["tools"])
+	})
+
+	t.Run("removes namespace and additional image tools from text model", func(t *testing.T) {
+		reqBody := map[string]any{
+			"model": "gpt-5.4",
+			"tools": []any{
+				map[string]any{"type": "namespace", "name": "image_gen"},
+				map[string]any{"type": "namespace", "name": "media_tools"},
+			},
+			"input": []any{
+				map[string]any{"type": "message", "role": "user", "content": "write code"},
+				map[string]any{
+					"type": "additional_tools",
+					"tools": []any{
+						map[string]any{"type": "namespace", "name": "image_gen"},
+						map[string]any{"type": "function", "name": "audit"},
+					},
+				},
+				map[string]any{
+					"type": "additional_tools",
+					"tools": []any{
+						map[string]any{"type": "image_generation"},
+					},
+				},
+			},
+			"tool_choice": "auto",
+		}
+
+		changed, blocked := ApplyOpenAIImageGenerationDisabledPolicy("/v1/responses", "gpt-5.4", reqBody)
+
+		require.True(t, changed)
+		require.False(t, blocked)
+		require.Equal(t, "auto", reqBody["tool_choice"])
+		require.Equal(t, []any{
+			map[string]any{"type": "namespace", "name": "media_tools"},
+		}, reqBody["tools"])
+		require.Equal(t, []any{
+			map[string]any{"type": "message", "role": "user", "content": "write code"},
+			map[string]any{
+				"type": "additional_tools",
+				"tools": []any{
+					map[string]any{"type": "function", "name": "audit"},
+				},
+			},
+		}, reqBody["input"])
+	})
+
+	t.Run("softens nested image_generation tool choice", func(t *testing.T) {
+		reqBody := map[string]any{
+			"model":       "gpt-5.4",
+			"input":       "write code",
+			"tool_choice": map[string]any{"type": "tool", "tool": map[string]any{"type": "image_generation"}},
+		}
+
+		changed, blocked := ApplyOpenAIImageGenerationDisabledPolicy("/v1/responses", "gpt-5.4", reqBody)
+
+		require.True(t, changed)
+		require.False(t, blocked)
+		require.Equal(t, "auto", reqBody["tool_choice"])
+	})
+
+	t.Run("image wording does not change structured soft fallback", func(t *testing.T) {
+		reqBody := map[string]any{
+			"model":       "gpt-5.4",
+			"input":       "draw a cat",
+			"tools":       []any{map[string]any{"type": "image_generation"}},
+			"tool_choice": "auto",
+		}
+
+		changed, blocked := ApplyOpenAIImageGenerationDisabledPolicy("/v1/responses", "gpt-5.4", reqBody)
+
+		require.True(t, changed)
+		require.False(t, blocked)
+		require.Empty(t, reqBody["tools"])
+		require.Equal(t, "auto", reqBody["tool_choice"])
+	})
+
+	t.Run("does not block function named image_generation", func(t *testing.T) {
+		reqBody := map[string]any{
+			"model": "gpt-5.4",
+			"tools": []any{
+				map[string]any{"type": "function", "function": map[string]any{"name": "image_generation"}},
+			},
+			"tool_choice": map[string]any{"type": "function", "function": map[string]any{"name": "image_generation"}},
+		}
+
+		changed, blocked := ApplyOpenAIImageGenerationDisabledPolicy("/v1/responses", "gpt-5.4", reqBody)
+
+		require.False(t, changed)
+		require.False(t, blocked)
+	})
 }
 
 func TestResolveOpenAIResponsesImageBillingConfigUsesCurrentBodyModel(t *testing.T) {
@@ -368,6 +547,30 @@ func TestOpenAIImageOutputCounterCountsImagesAPIStreamShapes(t *testing.T) {
 	dataCounter.AddSSEData([]byte(`{"data":[{"b64_json":"a"},{"b64_json":"b"}]}`))
 	dataCounter.AddSSEData([]byte(`{"data":[{"b64_json":"a"},{"b64_json":"b"},{"b64_json":"c"}]}`))
 	require.Equal(t, 3, dataCounter.Count())
+}
+
+func TestOpenAIImageOutputCounterCountsResponsesMessageOutputImages(t *testing.T) {
+	body := []byte(`{
+		"id":"resp_image",
+		"object":"response",
+		"output":[
+			{"type":"message","role":"assistant","content":[{"type":"output_image","image_url":"data:image/png;base64,Zm9v"}]}
+		],
+		"usage":{"input_tokens":0,"output_tokens":0}
+	}`)
+
+	require.Equal(t, 1, countOpenAIResponseImageOutputsFromJSONBytes(body))
+}
+
+func TestOpenAIImageOutputCounterCountsToolUsageImageGenFallback(t *testing.T) {
+	body := []byte(`{
+		"id":"resp_image",
+		"object":"response",
+		"tool_usage":{"image_gen":{"images":2}},
+		"usage":{"input_tokens":0,"output_tokens":0}
+	}`)
+
+	require.Equal(t, 2, countOpenAIResponseImageOutputsFromJSONBytes(body))
 }
 
 func TestOpenAIImageOutputCounterCountsMultilineSSEDataPayload(t *testing.T) {

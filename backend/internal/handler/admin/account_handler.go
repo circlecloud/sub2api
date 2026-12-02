@@ -1444,6 +1444,14 @@ func (h *AccountHandler) Update(c *gin.Context) {
 // 探测错误仅记录日志，不向上下文传播：探测失败时标记保持缺失，
 // 网关会按"现状即证据"默认走 Responses。
 func shouldScheduleOpenAIResponsesProbe(account *service.Account) bool {
+	if account == nil || account.Type != service.AccountTypeAPIKey {
+		return false
+	}
+	if account.RoutesProtocolByInbound() {
+		return true
+	}
+	return account.Platform == service.PlatformOpenAI &&
+		openai_compat.ShouldProbeResponsesSupport(account.Extra)
 }
 
 func (h *AccountHandler) scheduleOpenAIResponsesProbe(account *service.Account) {
@@ -1518,8 +1526,35 @@ func (h *AccountHandler) Test(c *gin.Context) {
 
 	var req TestAccountRequest
 	// Allow empty body, model_id is optional
-	_ = c.ShouldBindJSON(&req)
-
+	if err := c.ShouldBindBodyWith(&req, binding.JSON); err != nil && err != io.EOF {
+		response.BadRequest(c, "Invalid test request")
+		return
+	}
+	geminiAspectRatio, geminiImageSize, err := service.NormalizeAccountTestGeminiImageOptions(req.GeminiAspectRatio, req.GeminiImageSize)
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
+	imageSize, err := service.NormalizeAccountTestImageSize(req.ImageSize)
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
+	upscaleSize, err := service.NormalizeImageUpscaleSize(req.ImageUpscaleSize)
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
+	upscaleQuality, err := service.NormalizeImageUpscaleQuality(req.ImageUpscaleQuality)
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
+	quality, outputFormat, err := service.NormalizeAccountTestImageOutput(req.Quality, req.OutputFormat)
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
 	opts := service.AccountTestOptions{
 		ImageDataURL: req.ImageDataURL,
 		AudioDataURL: req.AudioDataURL,

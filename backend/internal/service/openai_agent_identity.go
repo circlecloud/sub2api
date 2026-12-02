@@ -313,11 +313,21 @@ func ensureAgentIdentityTaskForAccount(ctx context.Context, repo AccountReposito
 	return nil
 }
 
+func (s *OpenAIGatewayService) agentIdentityWSInvalidator() agentIdentityWSConnectionInvalidator {
+	if s == nil {
+		return nil
+	}
+	if s.agentIdentityWS != nil {
+		return s.agentIdentityWS
+	}
+	return s
+}
+
 func (s *OpenAIGatewayService) ensureAgentIdentityTask(ctx context.Context, account *Account, expectedTaskID string) error {
 	if s == nil {
 		return errors.New("openai gateway service is nil")
 	}
-	return ensureAgentIdentityTaskForAccount(ctx, s.accountRepo, s, &s.agentIdentityTaskMu, account, expectedTaskID)
+	return ensureAgentIdentityTaskForAccount(ctx, s.accountRepo, s.agentIdentityWSInvalidator(), &s.agentIdentityTaskMu, account, expectedTaskID)
 }
 
 func isAgentIdentityTaskInvalidHTTPResponse(statusCode int, body []byte) bool {
@@ -382,7 +392,7 @@ func (s *OpenAIGatewayService) buildOpenAIAuthenticationHeaders(ctx context.Cont
 	}
 	headers := make(http.Header)
 	if credAccount != nil && credAccount.IsOpenAIAgentIdentity() {
-		agentHeaders, err := buildAgentIdentityAuthenticationHeaders(ctx, s.accountRepo, s, &s.agentIdentityTaskMu, credAccount)
+		agentHeaders, err := buildAgentIdentityAuthenticationHeaders(ctx, s.accountRepo, s.agentIdentityWSInvalidator(), &s.agentIdentityTaskMu, credAccount)
 		if err != nil {
 			return nil, err
 		}
@@ -431,7 +441,7 @@ func (s *OpenAIGatewayService) refreshOpenAIAgentIdentityHeaders(ctx context.Con
 	if refreshed == nil {
 		refreshed = make(http.Header)
 	}
-	authHeaders, err := buildAgentIdentityAuthenticationHeaders(ctx, s.accountRepo, s, &s.agentIdentityTaskMu, credAccount)
+	authHeaders, err := buildAgentIdentityAuthenticationHeaders(ctx, s.accountRepo, s.agentIdentityWSInvalidator(), &s.agentIdentityTaskMu, credAccount)
 	if err != nil {
 		return nil, err
 	}

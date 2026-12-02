@@ -12,6 +12,52 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type batchImageLogSizesRepo struct {
+	*fakeBatchImageRepository
+	input, output string
+	err           error
+}
+
+func (r *batchImageLogSizesRepo) GetBatchImageLogSizes(context.Context, string) (string, string, error) {
+	return r.input, r.output, r.err
+}
+
+func TestBatchImageSettlementService_LogsDimensionsWithFixedBilling(t *testing.T) {
+	for _, tc := range []struct {
+		name, input, output string
+		err                 error
+	}{
+		{"actual", "1K", "4096x2048", nil},
+		{"omitted", "", "", nil},
+		{"read_error", "1K", "4096x2048", errors.New("unavailable")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &batchImageLogSizesRepo{newFakeBatchImageRepository(), tc.input, tc.output, tc.err}
+			job := testSettlingBatchImageJob("imgbatch_dimensions")
+			job.SuccessCount, job.FailCount, job.ItemCount = 1, 0, 1
+			repo.jobs[job.BatchID] = job
+			logs := &openAIRecordUsageLogRepoStub{}
+			billing := &fakeBatchImageBillingRepo{}
+			svc := &BatchImageSettlementService{Repo: repo, BillingRepo: billing, Pricing: &fakeBatchImagePricingResolver{unitPrice: 0.25}, UsageLogRepo: logs}
+			result, err := svc.Settle(context.Background(), job.BatchID)
+			require.NoError(t, err)
+			require.Equal(t, 0.25, result.ActualCost)
+			require.Equal(t, "1K", batchImageDerefString(logs.lastLog.ImageSize))
+			require.Equal(t, 1, logs.lastLog.ImageCount)
+			if tc.err == nil {
+				require.Equal(t, tc.input, batchImageDerefString(logs.lastLog.ImageInputSize))
+				require.Equal(t, tc.output, batchImageDerefString(logs.lastLog.ImageOutputSize))
+			} else {
+				require.Nil(t, logs.lastLog.ImageInputSize)
+				require.Nil(t, logs.lastLog.ImageOutputSize)
+			}
+			_, err = svc.Settle(context.Background(), job.BatchID)
+			require.NoError(t, err)
+			require.Len(t, billing.captures, 1)
+		})
+	}
+}
+
 func TestBatchImageSettlementService_SettlesAndChargesSuccessfulImagesOnly(t *testing.T) {
 	repo := newFakeBatchImageRepository()
 	job := testSettlingBatchImageJob("imgbatch_settle")

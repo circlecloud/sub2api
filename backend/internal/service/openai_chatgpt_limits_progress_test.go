@@ -2,10 +2,15 @@ package service
 
 import (
 	"context"
+	"errors"
+	"io"
+	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/imroc/req/v3"
 	"github.com/stretchr/testify/require"
 )
 
@@ -134,4 +139,105 @@ func (r *chatGPTStreamQuotaRepo) UpdateExtra(ctx context.Context, id int64, upda
 		mergeAccountExtra(r.account, updates)
 	}
 	return r.writeErr
+}
+
+func TestChatGPTLimitsProgressStreamDoesNotWaitForPersistence(t *testing.T) {
+	for _, failWrite := range []bool{false, true} {
+		t.Run(map[bool]string{false: "persist", true: "write_error"}[failWrite], func(t *testing.T) {
+			repo := &chatGPTStreamQuotaRepo{account: &Account{ID: 71}, writes: make(chan map[string]any, 2), gate: make(chan struct{})}
+			if failWrite {
+				repo.writeErr = errors.New("unavailable")
+			}
+			svc := &OpenAIGatewayService{accountRepo: repo}
+			reader, writer := io.Pipe()
+			defer reader.Close()
+			defer writer.Close()
+			resp := &req.Response{Response: &http.Response{Body: reader}}
+			done := make(chan error, 1)
+			go func() {
+				_, pointers, usage, _, _, err := readOpenAIImageConversationStream(resp, time.Now(), svc.newChatGPTLimitsProgressObserver(repo.account))
+				if err == nil && (usage.InputTokens != 23 || usage.OutputTokens != 7 || len(pointers) != 1) {
+					err = errors.New("image result or usage changed")
+				}
+				done <- err
+			}()
+			// Real line-oriented SSE split across arbitrary network chunks.
+			_, err := io.WriteString(writer, "data: {\"type\":\"conversation_detail_meta")
+			require.NoError(t, err)
+			_, err = io.WriteString(writer, "data\",\"limits_progress\":[{\"feature_name\":\"image_gen\",\"remaining\":0}]}\n\n")
+			require.NoError(t, err)
+			select {
+			case updates := <-repo.writes:
+				require.Equal(t, 0.0, updates["chatgpt_limits_image_gen_remaining"])
+			case <-time.After(3 * time.Second):
+				t.Fatal("metadata was not processed before image result")
+			}
+			// Database write is still blocked; the SSE reader must finish normally.
+			_, err = io.WriteString(writer, "data: {\"parts\":[{\"asset_pointer\":\"file-service://synthetic-output\"}],\"usage\":{\"input_tokens\":23,\"output_tokens\":7}}\n\ndata: [DONE]\n\n")
+			require.NoError(t, err)
+			require.NoError(t, writer.Close())
+			select {
+			case err := <-done:
+				require.NoError(t, err)
+			case <-time.After(time.Second):
+				t.Fatal("SSE waited for persistence")
+			}
+			close(repo.gate)
+			require.Eventually(t, func() bool { repo.mu.Lock(); defer repo.mu.Unlock(); return repo.calls == 1 }, time.Second, time.Millisecond)
+		})
+	}
+}
+
+func TestChatGPTLimitsProgressCoalescesAndSurvivesStreamFailure(t *testing.T) {
+	repo := &chatGPTStreamQuotaRepo{account: &Account{ID: 72}, writes: make(chan map[string]any, 4), gate: make(chan struct{})}
+	svc := &OpenAIGatewayService{accountRepo: repo}
+	observe := svc.newChatGPTLimitsProgressObserver(repo.account)
+	first := []byte(`{"type":"conversation_detail_metadata","limits_progress":[{"feature_name":"image_gen","remaining":119,"reset_after":"2026-10-16T09:36:30Z"}]}`)
+	observe(first)
+	select {
+	case <-repo.writes:
+	case <-time.After(time.Second):
+		t.Fatal("no write")
+	}
+	for i := 0; i < 1000; i++ {
+		observe(first)
+	}
+	observe([]byte(`{"type":"conversation_detail_metadata","limits_progress":[{"feature_name":"file_upload","remaining":9}]}`))
+	observe([]byte(`{"type":"conversation_detail_metadata","limits_progress":[{"feature_name":"image_gen","remaining":0,"reset_after":"2026-10-16T09:36:30Z"}]}`))
+	close(repo.gate)
+	require.Eventually(t, func() bool {
+		repo.mu.Lock()
+		defer repo.mu.Unlock()
+		return repo.account.Extra["chatgpt_limits_image_gen_remaining"] == 0.0 && repo.account.Extra["chatgpt_limits_file_upload_remaining"] == 9.0
+	}, 3*time.Second, time.Millisecond)
+	repo.mu.Lock()
+	require.Equal(t, 2, repo.calls)
+	repo.mu.Unlock()
+
+	reader, writer := io.Pipe()
+	resp := &req.Response{Response: &http.Response{Body: reader}}
+	done := make(chan error, 1)
+	go func() {
+		_, _, _, _, _, err := readOpenAIImageConversationStream(resp, time.Now(), observe)
+		done <- err
+	}()
+	_, err := io.WriteString(writer, "data: {\"type\":\"conversation_detail_metadata\",\"limits_progress\":[{\"feature_name\":\"image_gen\",\"remaining\":120,\"reset_after\":\"2026-10-17T09:36:30Z\"}]}\n\n")
+	require.NoError(t, err)
+	require.NoError(t, writer.CloseWithError(io.ErrUnexpectedEOF))
+	require.ErrorIs(t, <-done, io.ErrUnexpectedEOF)
+	require.Eventually(t, func() bool {
+		repo.mu.Lock()
+		defer repo.mu.Unlock()
+		return repo.account.Extra["chatgpt_limits_image_gen_remaining"] == 120.0
+	}, 3*time.Second, time.Millisecond)
+}
+
+func TestChatGPTLimitsProgressMissingMetadataIsPassive(t *testing.T) {
+	repo := &chatGPTStreamQuotaRepo{account: &Account{ID: 73}}
+	svc := &OpenAIGatewayService{accountRepo: repo}
+	resp := &req.Response{Response: &http.Response{Body: io.NopCloser(strings.NewReader("data: [DONE]\n\n"))}}
+	_, _, _, _, _, err := readOpenAIImageConversationStream(resp, time.Now(), svc.newChatGPTLimitsProgressObserver(repo.account))
+	require.NoError(t, err)
+	require.Zero(t, repo.calls)
+	require.Zero(t, repo.reads)
 }

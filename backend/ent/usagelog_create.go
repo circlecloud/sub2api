@@ -533,6 +533,34 @@ func (_c *UsageLogCreate) SetNillableImageCount(v *int) *UsageLogCreate {
 	return _c
 }
 
+// SetImageInputCount sets the "image_input_count" field.
+func (_c *UsageLogCreate) SetImageInputCount(v int) *UsageLogCreate {
+	_c.mutation.SetImageInputCount(v)
+	return _c
+}
+
+// SetNillableImageInputCount sets the "image_input_count" field if the given value is not nil.
+func (_c *UsageLogCreate) SetNillableImageInputCount(v *int) *UsageLogCreate {
+	if v != nil {
+		_c.SetImageInputCount(*v)
+	}
+	return _c
+}
+
+// SetFileInputCount sets the "file_input_count" field.
+func (_c *UsageLogCreate) SetFileInputCount(v int) *UsageLogCreate {
+	_c.mutation.SetFileInputCount(v)
+	return _c
+}
+
+// SetNillableFileInputCount sets the "file_input_count" field if the given value is not nil.
+func (_c *UsageLogCreate) SetNillableFileInputCount(v *int) *UsageLogCreate {
+	if v != nil {
+		_c.SetFileInputCount(*v)
+	}
+	return _c
+}
+
 // SetImageSize sets the "image_size" field.
 func (_c *UsageLogCreate) SetImageSize(v string) *UsageLogCreate {
 	_c.mutation.SetImageSize(v)
@@ -801,6 +829,14 @@ func (_c *UsageLogCreate) defaults() {
 		v := usagelog.DefaultImageCount
 		_c.mutation.SetImageCount(v)
 	}
+	if _, ok := _c.mutation.ImageInputCount(); !ok {
+		v := usagelog.DefaultImageInputCount
+		_c.mutation.SetImageInputCount(v)
+	}
+	if _, ok := _c.mutation.FileInputCount(); !ok {
+		v := usagelog.DefaultFileInputCount
+		_c.mutation.SetFileInputCount(v)
+	}
 	if _, ok := _c.mutation.VideoCount(); !ok {
 		v := usagelog.DefaultVideoCount
 		_c.mutation.SetVideoCount(v)
@@ -938,6 +974,12 @@ func (_c *UsageLogCreate) check() error {
 	}
 	if _, ok := _c.mutation.ImageCount(); !ok {
 		return &ValidationError{Name: "image_count", err: errors.New(`ent: missing required field "UsageLog.image_count"`)}
+	}
+	if _, ok := _c.mutation.ImageInputCount(); !ok {
+		return &ValidationError{Name: "image_input_count", err: errors.New(`ent: missing required field "UsageLog.image_input_count"`)}
+	}
+	if _, ok := _c.mutation.FileInputCount(); !ok {
+		return &ValidationError{Name: "file_input_count", err: errors.New(`ent: missing required field "UsageLog.file_input_count"`)}
 	}
 	if v, ok := _c.mutation.ImageSize(); ok {
 		if err := usagelog.ImageSizeValidator(v); err != nil {
@@ -1144,6 +1186,14 @@ func (_c *UsageLogCreate) createSpec() (*UsageLog, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.ImageCount(); ok {
 		_spec.SetField(usagelog.FieldImageCount, field.TypeInt, value)
 		_node.ImageCount = value
+	}
+	if value, ok := _c.mutation.ImageInputCount(); ok {
+		_spec.SetField(usagelog.FieldImageInputCount, field.TypeInt, value)
+		_node.ImageInputCount = value
+	}
+	if value, ok := _c.mutation.FileInputCount(); ok {
+		_spec.SetField(usagelog.FieldFileInputCount, field.TypeInt, value)
+		_node.FileInputCount = value
 	}
 	if value, ok := _c.mutation.ImageSize(); ok {
 		_spec.SetField(usagelog.FieldImageSize, field.TypeString, value)
@@ -2003,6 +2053,42 @@ func (u *UsageLogUpsert) UpdateImageCount() *UsageLogUpsert {
 // AddImageCount adds v to the "image_count" field.
 func (u *UsageLogUpsert) AddImageCount(v int) *UsageLogUpsert {
 	u.Add(usagelog.FieldImageCount, v)
+	return u
+}
+
+// SetImageInputCount sets the "image_input_count" field.
+func (u *UsageLogUpsert) SetImageInputCount(v int) *UsageLogUpsert {
+	u.Set(usagelog.FieldImageInputCount, v)
+	return u
+}
+
+// UpdateImageInputCount sets the "image_input_count" field to the value that was provided on create.
+func (u *UsageLogUpsert) UpdateImageInputCount() *UsageLogUpsert {
+	u.SetExcluded(usagelog.FieldImageInputCount)
+	return u
+}
+
+// AddImageInputCount adds v to the "image_input_count" field.
+func (u *UsageLogUpsert) AddImageInputCount(v int) *UsageLogUpsert {
+	u.Add(usagelog.FieldImageInputCount, v)
+	return u
+}
+
+// SetFileInputCount sets the "file_input_count" field.
+func (u *UsageLogUpsert) SetFileInputCount(v int) *UsageLogUpsert {
+	u.Set(usagelog.FieldFileInputCount, v)
+	return u
+}
+
+// UpdateFileInputCount sets the "file_input_count" field to the value that was provided on create.
+func (u *UsageLogUpsert) UpdateFileInputCount() *UsageLogUpsert {
+	u.SetExcluded(usagelog.FieldFileInputCount)
+	return u
+}
+
+// AddFileInputCount adds v to the "file_input_count" field.
+func (u *UsageLogUpsert) AddFileInputCount(v int) *UsageLogUpsert {
+	u.Add(usagelog.FieldFileInputCount, v)
 	return u
 }
 
@@ -3008,6 +3094,48 @@ func (u *UsageLogUpsertOne) AddImageCount(v int) *UsageLogUpsertOne {
 func (u *UsageLogUpsertOne) UpdateImageCount() *UsageLogUpsertOne {
 	return u.Update(func(s *UsageLogUpsert) {
 		s.UpdateImageCount()
+	})
+}
+
+// SetImageInputCount sets the "image_input_count" field.
+func (u *UsageLogUpsertOne) SetImageInputCount(v int) *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.SetImageInputCount(v)
+	})
+}
+
+// AddImageInputCount adds v to the "image_input_count" field.
+func (u *UsageLogUpsertOne) AddImageInputCount(v int) *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.AddImageInputCount(v)
+	})
+}
+
+// UpdateImageInputCount sets the "image_input_count" field to the value that was provided on create.
+func (u *UsageLogUpsertOne) UpdateImageInputCount() *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.UpdateImageInputCount()
+	})
+}
+
+// SetFileInputCount sets the "file_input_count" field.
+func (u *UsageLogUpsertOne) SetFileInputCount(v int) *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.SetFileInputCount(v)
+	})
+}
+
+// AddFileInputCount adds v to the "file_input_count" field.
+func (u *UsageLogUpsertOne) AddFileInputCount(v int) *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.AddFileInputCount(v)
+	})
+}
+
+// UpdateFileInputCount sets the "file_input_count" field to the value that was provided on create.
+func (u *UsageLogUpsertOne) UpdateFileInputCount() *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.UpdateFileInputCount()
 	})
 }
 
@@ -4206,6 +4334,48 @@ func (u *UsageLogUpsertBulk) AddImageCount(v int) *UsageLogUpsertBulk {
 func (u *UsageLogUpsertBulk) UpdateImageCount() *UsageLogUpsertBulk {
 	return u.Update(func(s *UsageLogUpsert) {
 		s.UpdateImageCount()
+	})
+}
+
+// SetImageInputCount sets the "image_input_count" field.
+func (u *UsageLogUpsertBulk) SetImageInputCount(v int) *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.SetImageInputCount(v)
+	})
+}
+
+// AddImageInputCount adds v to the "image_input_count" field.
+func (u *UsageLogUpsertBulk) AddImageInputCount(v int) *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.AddImageInputCount(v)
+	})
+}
+
+// UpdateImageInputCount sets the "image_input_count" field to the value that was provided on create.
+func (u *UsageLogUpsertBulk) UpdateImageInputCount() *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.UpdateImageInputCount()
+	})
+}
+
+// SetFileInputCount sets the "file_input_count" field.
+func (u *UsageLogUpsertBulk) SetFileInputCount(v int) *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.SetFileInputCount(v)
+	})
+}
+
+// AddFileInputCount adds v to the "file_input_count" field.
+func (u *UsageLogUpsertBulk) AddFileInputCount(v int) *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.AddFileInputCount(v)
+	})
+}
+
+// UpdateFileInputCount sets the "file_input_count" field to the value that was provided on create.
+func (u *UsageLogUpsertBulk) UpdateFileInputCount() *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.UpdateFileInputCount()
 	})
 }
 

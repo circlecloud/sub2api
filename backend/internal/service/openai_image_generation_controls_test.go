@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -16,43 +17,134 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-func TestOpenAIGatewayServiceForward_RejectsDisabledImageGenerationIntents(t *testing.T) {
+func TestOpenAIGatewayServiceForward_RejectsDisabledImageGenerationModels(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	upstream := &httpUpstreamRecorder{}
+	svc := newOpenAIImageGenerationControlTestService(upstream)
+	c, recorder := newOpenAIImageGenerationControlTestContext(false, "unit-test-agent/1.0")
+	account := newOpenAIImageGenerationControlTestAccount()
+
+	result, err := svc.Forward(context.Background(), c, account, []byte(`{"model":"gpt-image-2","input":"draw"}`))
+
+	require.Error(t, err)
+	require.Nil(t, result)
+	require.Equal(t, http.StatusForbidden, recorder.Code)
+	require.Equal(t, "permission_error", gjson.GetBytes(recorder.Body.Bytes(), "error.type").String())
+	require.Nil(t, upstream.lastReq, "disabled image model request must not reach upstream")
+}
+
+func TestOpenAIGatewayServiceForward_DisabledGroupSoftensPassiveImageGenerationTools(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	tests := []struct {
-		name string
-		body []byte
+		name        string
+		input       string
+		passthrough bool
 	}{
-		{
-			name: "image model",
-			body: []byte(`{"model":"gpt-image-2","input":"draw"}`),
-		},
-		{
-			name: "image tool",
-			body: []byte(`{"model":"gpt-5.4","input":"draw","tools":[{"type":"image_generation"}]}`),
-		},
-		{
-			name: "image tool choice",
-			body: []byte(`{"model":"gpt-5.4","input":"draw","tool_choice":{"type":"image_generation"}}`),
-		},
+		{name: "managed text", input: "write code"},
+		{name: "managed image wording", input: "draw a cat"},
+		{name: "passthrough text", input: "write code", passthrough: true},
+		{name: "passthrough image wording", input: "generate a cat image", passthrough: true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			upstream := &httpUpstreamRecorder{}
+			upstream := &httpUpstreamRecorder{
+				resp: &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"id":"resp_text","model":"gpt-5.4","usage":{"input_tokens":3,"output_tokens":2}}`)),
+				},
+			}
 			svc := newOpenAIImageGenerationControlTestService(upstream)
 			c, recorder := newOpenAIImageGenerationControlTestContext(false, "unit-test-agent/1.0")
 			account := newOpenAIImageGenerationControlTestAccount()
+			if tt.passthrough {
+				account.Extra = map[string]any{"openai_passthrough": true}
+			}
+			body := []byte(`{"model":"gpt-5.4","input":` + strconv.Quote(tt.input) + `,"tools":[{"type":"image_generation"},{"type":"function","name":"shell","parameters":{"type":"object"}}],"tool_choice":"auto"}`)
+
+			result, err := svc.Forward(context.Background(), c, account, body)
+
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.Equal(t, http.StatusOK, recorder.Code)
+			require.NotNil(t, upstream.lastReq)
+			require.False(t, gjson.GetBytes(upstream.lastBody, `tools.#(type=="image_generation")`).Exists())
+			require.True(t, gjson.GetBytes(upstream.lastBody, `tools.#(name=="shell")`).Exists())
+			require.Equal(t, "auto", gjson.GetBytes(upstream.lastBody, "tool_choice").String())
+		})
+	}
+}
+
+func TestOpenAIGatewayServiceForward_DisabledGroupSoftensImageToolChoice(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	tests := []struct {
+		name        string
+		body        []byte
+		passthrough bool
+	}{
+		{name: "managed native tool choice", body: []byte(`{"model":"gpt-5.4","input":"draw a cat","tools":[{"type":"image_generation"},{"type":"function","name":"shell"}],"tool_choice":{"type":"image_generation"}}`)},
+		{name: "managed nested tool choice", body: []byte(`{"model":"gpt-5.4","input":"write code","tools":[{"type":"image_generation"},{"type":"function","name":"shell"}],"tool_choice":{"type":"tool","tool":{"type":"image_generation"}}}`)},
+		{name: "passthrough native tool choice", body: []byte(`{"model":"gpt-5.4","input":"draw a cat","tools":[{"type":"image_generation"},{"type":"function","name":"shell"}],"tool_choice":{"type":"image_generation"}}`), passthrough: true},
+		{name: "passthrough nested tool choice", body: []byte(`{"model":"gpt-5.4","input":"write code","tools":[{"type":"image_generation"},{"type":"function","name":"shell"}],"tool_choice":{"type":"tool","tool":{"type":"image_generation"}}}`), passthrough: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			upstream := &httpUpstreamRecorder{
+				resp: &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"id":"resp_text","model":"gpt-5.4","usage":{"input_tokens":3,"output_tokens":2}}`)),
+				},
+			}
+			svc := newOpenAIImageGenerationControlTestService(upstream)
+			c, recorder := newOpenAIImageGenerationControlTestContext(false, "unit-test-agent/1.0")
+			account := newOpenAIImageGenerationControlTestAccount()
+			if tt.passthrough {
+				account.Extra = map[string]any{"openai_passthrough": true}
+			}
 
 			result, err := svc.Forward(context.Background(), c, account, tt.body)
 
-			require.Error(t, err)
-			require.Nil(t, result)
-			require.Equal(t, http.StatusForbidden, recorder.Code)
-			require.Equal(t, "permission_error", gjson.GetBytes(recorder.Body.Bytes(), "error.type").String())
-			require.Nil(t, upstream.lastReq, "disabled image request must not reach upstream")
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.Equal(t, http.StatusOK, recorder.Code)
+			require.NotNil(t, upstream.lastReq)
+			require.False(t, gjson.GetBytes(upstream.lastBody, `tools.#(type=="image_generation")`).Exists())
+			require.True(t, gjson.GetBytes(upstream.lastBody, `tools.#(name=="shell")`).Exists())
+			require.Equal(t, "auto", gjson.GetBytes(upstream.lastBody, "tool_choice").String())
 		})
 	}
+}
+
+func TestOpenAIGatewayServiceForward_DisabledGroupStripsPassiveImageNamespace(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	upstream := &httpUpstreamRecorder{
+		resp: &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"id":"resp_text","model":"gpt-5.4","usage":{"input_tokens":3,"output_tokens":2}}`)),
+		},
+	}
+	svc := newOpenAIImageGenerationControlTestService(upstream)
+	c, recorder := newOpenAIImageGenerationControlTestContext(false, "unit-test-agent/1.0")
+	account := newOpenAIImageGenerationControlTestAccount()
+	body := []byte(`{"model":"gpt-5.4","input":"write code","tools":[{"type":"namespace","name":"image_gen","tools":[{"type":"function","name":"imagegen"}]},{"type":"function","name":"shell","parameters":{"type":"object"}}],"tool_choice":"auto"}`)
+
+	result, err := svc.Forward(context.Background(), c, account, body)
+
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Equal(t, http.StatusOK, recorder.Code)
+	require.NotNil(t, upstream.lastReq)
+	require.False(t, gjson.GetBytes(upstream.lastBody, `tools.#(name=="image_gen")`).Exists())
+	require.True(t, gjson.GetBytes(upstream.lastBody, `tools.#(name=="shell")`).Exists())
+	require.Equal(t, "auto", gjson.GetBytes(upstream.lastBody, "tool_choice").String())
 }
 
 func TestOpenAIGatewayServiceForward_DisabledGroupAllowsTextOnlyResponses(t *testing.T) {
@@ -279,6 +371,84 @@ func TestOpenAIGatewayServiceForward_AccountPolicyStripsImageNamespaceTools(t *t
 			require.True(t, known)
 			require.True(t, cached)
 		})
+	}
+}
+
+func TestOpenAIGatewayServiceForward_AccountPolicyStripPreservesCanonicalImageModelGate(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	requests := []struct {
+		name        string
+		body        []byte
+		wantBlocked bool
+	}{
+		{
+			name: "text model continues after account image tool strip",
+			body: []byte(`{
+				"model":"gpt-5.5",
+				"stream":false,
+				"tools":[
+					{"type":"function","name":"shell","parameters":{"type":"object"}},
+					{"type":"image_generation"}
+				],
+				"input":"draw a cat"
+			}`),
+		},
+		{
+			name: "image model remains blocked after namespace strip",
+			body: []byte(`{
+				"model":"gpt-image-2",
+				"stream":false,
+				"tools":[{"type":"namespace","name":"image_gen","tools":[{"type":"function","name":"imagegen"}]}],
+				"input":"draw"
+			}`),
+			wantBlocked: true,
+		},
+	}
+	forwardModes := []struct {
+		name        string
+		passthrough bool
+	}{
+		{name: "managed"},
+		{name: "passthrough", passthrough: true},
+	}
+
+	for _, request := range requests {
+		for _, mode := range forwardModes {
+			t.Run(request.name+"/"+mode.name, func(t *testing.T) {
+				upstream := &httpUpstreamRecorder{resp: &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"id":"resp_text","model":"gpt-5.5","usage":{"input_tokens":1,"output_tokens":1}}`)),
+				}}
+				svc := newOpenAIImageGenerationControlTestService(upstream)
+				c, recorder := newOpenAIImageGenerationControlTestContext(false, "codex_cli_rs/0.144.1")
+				SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+				account := newOpenAIImageGenerationControlTestAccount()
+				account.Extra = map[string]any{
+					featureKeyCodexImageGenerationExplicitToolPolicy: codexImageGenerationExplicitToolPolicyStrip,
+					"openai_passthrough":                             mode.passthrough,
+				}
+
+				result, err := svc.Forward(context.Background(), c, account, request.body)
+
+				if request.wantBlocked {
+					require.Error(t, err)
+					require.Nil(t, result)
+					require.Equal(t, http.StatusForbidden, recorder.Code)
+					require.Nil(t, upstream.lastReq)
+				} else {
+					require.NoError(t, err)
+					require.NotNil(t, result)
+					require.Equal(t, http.StatusOK, recorder.Code)
+					require.NotNil(t, upstream.lastReq)
+					require.False(t, gjson.GetBytes(upstream.lastBody, `tools.#(type=="image_generation")`).Exists())
+				}
+				cached, known := getOpenAIImageIntentHint(c)
+				require.True(t, known)
+				require.True(t, cached)
+			})
+		}
 	}
 }
 
@@ -799,6 +969,57 @@ func TestHandleStreamingResponse_CyberPolicyCapturesRealUpstreamTokens(t *testin
 	require.Equal(t, "cyber_policy", mark.Code)
 	require.Equal(t, 1234, mark.UpstreamInTok, "必须捕获 response.failed 自带真实 input token，而非解析前的 0")
 	require.Equal(t, 7, mark.UpstreamOutTok)
+}
+
+func TestOpenAIGatewayServiceStreamResponsesImageCapturesZeroCostSSESnapshot(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	svc := newOpenAIImageGenerationControlTestService(&httpUpstreamRecorder{})
+	c, _ := newOpenAIImageGenerationControlTestContext(true, "unit-test-agent/1.0")
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header: http.Header{
+			"Content-Type": []string{"text/event-stream"},
+			"x-request-id": []string{"upstream-zero-sse"},
+		},
+		Body: io.NopCloser(strings.NewReader(strings.Join([]string{
+			`event: response.created`,
+			`data: {"type":"response.created","response":{"id":"resp_zero","model":"gpt-image-2","metadata":{"image_url":"https://example.test/secret.png"}}}`,
+			``,
+			`event: response.completed`,
+			`data: {"type":"response.completed","response":{"id":"resp_zero","model":"gpt-image-2","output":[],"usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}}`,
+			``,
+			`data: [DONE]`,
+			``,
+		}, "\n"))),
+	}
+	start := time.Now()
+
+	result, err := svc.streamOpenAIImageResponsesToClient(
+		c,
+		resp,
+		&OpenAIImageTask{Stream: true, Model: "gpt-image-2", SizeTier: "2K"},
+		"gpt-image-2",
+		"gpt-image-2",
+		&Account{ID: 1},
+		start,
+		NewFirstByteTracker(start),
+		"https://api.openai.com/v1/responses",
+	)
+
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Zero(t, result.ImageCount)
+	require.NotNil(t, result.ZeroCostSSESnapshot)
+	require.Contains(t, result.ZeroCostSSESnapshot.Stream, "response.completed")
+	require.Contains(t, result.ZeroCostSSESnapshot.Stream, "data: [DONE]")
+	require.NotContains(t, result.ZeroCostSSESnapshot.Stream, "secret.png")
+	require.Equal(t, "[DONE]", result.ZeroCostSSESnapshot.TerminalEvent)
+	require.True(t, result.ZeroCostSSESnapshot.SawDone)
+
+	forwardResult := openAIImageResultToForwardResult(&OpenAIImageTask{Stream: true, Model: "gpt-image-2"}, result)
+	require.NotNil(t, forwardResult)
+	require.Same(t, result.ZeroCostSSESnapshot, forwardResult.ZeroCostSSESnapshot)
 }
 
 func newOpenAIImageGenerationControlTestService(upstream *httpUpstreamRecorder) *OpenAIGatewayService {

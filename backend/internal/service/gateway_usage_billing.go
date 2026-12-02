@@ -1048,13 +1048,22 @@ func (s *GatewayService) calculateRecordUsageCost(
 	pricingAt time.Time,
 ) *CostBreakdown {
 	// 图片生成：渠道定价为 token 计费时走 token 路径，否则走图片计费。
-	// 分组按张计费开关只对专用图片端点生效，混合请求仍按 token 计费。
+	// 分组按张计费开关只对专用图片端点生效，混合请求不受该开关影响。
 	if result.ImageCount > 0 {
-		if !imageCountBillingApplies(apiKey, result.ImageEndpoint) {
-			if resolved := s.resolveChannelPricing(ctx, billingModel, apiKey); resolved != nil && resolved.Mode == BillingModeToken {
-				// resolved 来自分组价或渠道价，是管理员配置的最终价，不叠加上游端点价格倍数。
-				return s.calculateTokenCost(ctx, result, apiKey, billingModel, multiplier, pricingAt)
-			}
+		if imageCountBillingApplies(apiKey, result.ImageEndpoint) {
+			return s.calculateImageCost(ctx, result, apiKey, billingModel, imageMultiplier)
+		}
+		if apiKey != nil && apiKey.Group.IsImageTokenBillingEnabled() {
+			// This protocol has no trusted image-token snapshot: settle the whole request by image count.
+			logger.LegacyPrintf("service.gateway", "[Billing] image_token_billing_fallback reason=missing_trusted_image_tokens model=%s", billingModel)
+			cost := s.calculateImageCost(ctx, result, apiKey, billingModel, imageMultiplier)
+			cost.BillingMode = string(BillingModeImage)
+			cost.ImageOutputCost = 0
+			return cost
+		}
+		if resolved := s.resolveChannelPricing(ctx, billingModel, apiKey); resolved != nil && resolved.Mode == BillingModeToken {
+			// resolved 来自分组价或渠道价，是管理员配置的最终价，不叠加上游端点价格倍数。
+			return s.calculateTokenCost(ctx, result, apiKey, billingModel, multiplier, pricingAt)
 		}
 		return s.calculateImageCost(ctx, result, apiKey, billingModel, imageMultiplier)
 	}
@@ -1204,6 +1213,9 @@ func (s *GatewayService) calculateImageCost(
 	sizeTier := NormalizeImageBillingTierOrDefault(result.ImageSize)
 	forcePerImage := imageCountBillingApplies(apiKey, result.ImageEndpoint)
 	resolved := s.resolveChannelPricing(ctx, billingModel, apiKey)
+	if apiKey != nil && apiKey.Group.IsImageTokenBillingEnabled() && resolved != nil && resolved.Mode != BillingModeImage && resolved.Mode != BillingModePerRequest {
+		resolved = nil
+	}
 	// 分组定价只有按次/图片模式才能按张结算。token 模式缺少 token 输入时会算出
 	// $0，必须回落到分组图片价或默认图片价，避免开关开启后图片完全免费。
 	if resolved != nil && resolved.Source == PricingSourceGroup &&

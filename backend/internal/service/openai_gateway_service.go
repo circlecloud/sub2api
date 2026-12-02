@@ -236,6 +236,7 @@ type OpenAIUsage struct {
 	TextInputTokens             int `json:"text_input_tokens,omitempty"`
 	TextOutputTokens            int `json:"text_output_tokens,omitempty"`
 	ImageOutputTokens           int `json:"image_output_tokens,omitempty"`
+	ThinkingTokens              int `json:"thinking_tokens,omitempty"`
 
 	cacheCreationInputTokensPresent bool
 }
@@ -295,15 +296,20 @@ type OpenAIForwardResult struct {
 	ImageCount            int
 	// ImageEndpoint 标记请求来自专用图片端点；分组 image_count_billing 开关
 	// 只对这类请求生效，混合 Responses/Chat/WS 请求仍按 token 计费。
-	ImageEndpoint      bool
-	ImageSize          string
-	ImageInputSize     string
-	ImageOutputSize    string
-	ImageOutputSizes   []string
-	ImageSizeSource    string
-	ImageSizeBreakdown map[string]int
-	VideoCount         int
-	VideoResolution    string
+	ImageEndpoint          bool
+	ImageSize              string
+	ImageInputSize         string
+	imageInputSizeCaptured bool // Empty is an observed omitted request size, not a legacy fallback.
+	ImageOutputSize        string
+	ImageOutputSizes       []string
+	ImageSizeSource        string
+	ImageSizeBreakdown     map[string]int
+
+	ImageTokenInputSizes  []string
+	ImageTokenOutputSizes []string
+
+	VideoCount      int
+	VideoResolution string
 	// VideoDurationSeconds 是提交时请求的生成时长（xAI 按输出秒数计费），已归一化到 1-15 秒。
 	VideoDurationSeconds int
 	// WebSearchCalls 是 Codex alpha/search 网页搜索调用次数（每次成功请求为 1）。
@@ -458,15 +464,23 @@ func (t *accountWriteThrottle) AllowWithKey(id int64, now time.Time, key string)
 	defer t.mu.Unlock()
 
 	if last, ok := t.lastByID[id]; ok && now.Sub(last) < t.minInterval {
-		return false
+		if key == "" || t.lastKeyByID[id] == key {
+			return false
+		}
 	}
 	t.lastByID[id] = now
+	if key == "" {
+		delete(t.lastKeyByID, id)
+	} else {
+		t.lastKeyByID[id] = key
+	}
 
 	if len(t.lastByID) > 4096 {
 		cutoff := now.Add(-4 * t.minInterval)
 		for accountID, writtenAt := range t.lastByID {
 			if writtenAt.Before(cutoff) {
 				delete(t.lastByID, accountID)
+				delete(t.lastKeyByID, accountID)
 			}
 		}
 	}
@@ -482,34 +496,50 @@ var ErrNoAvailableCompactAccounts = errors.New("no available accounts support /r
 
 // OpenAIGatewayService handles OpenAI API gateway operations
 type OpenAIGatewayService struct {
-	accountRepo           AccountRepository
-	usageLogRepo          UsageLogRepository
-	usageBillingRepo      UsageBillingRepository
-	userRepo              UserRepository
-	userSubRepo           UserSubscriptionRepository
-	cache                 GatewayCache
-	cfg                   *config.Config
-	codexDetector         CodexClientRestrictionDetector
-	schedulerSnapshot     *SchedulerSnapshotService
-	concurrencyService    *ConcurrencyService
-	billingService        *BillingService
-	rateLimitService      *RateLimitService
-	billingCacheService   *BillingCacheService
-	userGroupRateResolver *userGroupRateResolver
-	httpUpstream          HTTPUpstream
-	pluginManager         *PluginManager
-	deferredService       *DeferredService
-	openAITokenProvider   *OpenAITokenProvider
-	grokTokenProvider     *GrokTokenProvider
-	toolCorrector         *CodexToolCorrector
-	openaiWSResolver      OpenAIWSProtocolResolver
-	resolver              *ModelPricingResolver
-	channelService        *ChannelService
-	balanceNotifyService  *BalanceNotifyService
-	settingService        *SettingService
-	userPlatformQuotaRepo UserPlatformQuotaRepository
-	liveAttestation       liveattestation.Provider
-	liveAttestationCipher SecretEncryptor
+	excelPicturesOnce sync.Once
+	excelPictures     *excelPictures
+
+	accountRepo                  AccountRepository
+	usageLogRepo                 UsageLogRepository
+	usageBillingRepo             UsageBillingRepository
+	userRepo                     UserRepository
+	userSubRepo                  UserSubscriptionRepository
+	proxyRepo                    ProxyRepository
+	proxyProber                  ProxyExitInfoProber
+	proxyResolver                *ProxyResolver
+	cache                        GatewayCache
+	cfg                          *config.Config
+	codexDetector                CodexClientRestrictionDetector
+	schedulerSnapshot            *SchedulerSnapshotService
+	concurrencyService           *ConcurrencyService
+	billingService               *BillingService
+	rateLimitService             *RateLimitService
+	billingCacheService          *BillingCacheService
+	userGroupRateResolver        *userGroupRateResolver
+	httpUpstream                 HTTPUpstream
+	pluginManager                *PluginManager
+	fireFlyAdobeAuth             *FireFlyAdobeAuthService
+	fireFlyAdobeCredits          *FireFlyAdobeCreditsService
+	fireFlyImageClient           *FireFlyImageClient
+	fireFlyAnonymousPool         *FireFlyAnonymousPool
+	fireFlyReferenceUploadWait   fireFlyReferenceUploadWaitFunc
+	deferredService              *DeferredService
+	openAITokenProvider          *OpenAITokenProvider
+	grokTokenProvider            *GrokTokenProvider
+	settingService               *SettingService
+	intelligenceStore            *IntelligenceStore
+	toolCorrector                *CodexToolCorrector
+	openaiWSResolver             OpenAIWSProtocolResolver
+	resolver                     *ModelPricingResolver
+	channelService               *ChannelService
+	balanceNotifyService         *BalanceNotifyService
+	userPlatformQuotaRepo        UserPlatformQuotaRepository
+	liveAttestation              liveattestation.Provider
+	liveAttestationCipher        SecretEncryptor
+	opsRealtimeCache             OpsRealtimeCache
+	openAIChatImageObjectStorage OpenAIChatImageMaterializer
+	imageUpscaleService          *ImageUpscaleService
+	kiroAccountFlowLimiter       *KiroAccountFlowLimiter
 
 	openaiWSPoolOnce               sync.Once
 	openaiWSStateStoreOnce         sync.Once
@@ -519,6 +549,7 @@ type OpenAIGatewayService struct {
 	openaiModelTransientOnce       sync.Once
 	openaiWarmPoolOnce             sync.Once
 	agentIdentityTaskMu            sync.Mutex
+	agentIdentityWS                agentIdentityWSConnectionInvalidator
 	openaiWSPool                   *openAIWSConnPool
 	openaiWSStateStore             OpenAIWSStateStore
 	openaiScheduler                OpenAIAccountScheduler
@@ -589,6 +620,7 @@ func NewOpenAIGatewayService(
 	var balanceNotifyService *BalanceNotifyService
 	var settingService *SettingService
 	var userPlatformQuotaRepo UserPlatformQuotaRepository
+	var openAIChatImageObjectStorage OpenAIChatImageMaterializer
 	var proxyResolver *ProxyResolver
 	for _, dep := range optionalDeps {
 		switch v := dep.(type) {
@@ -602,6 +634,8 @@ func NewOpenAIGatewayService(
 			settingService = v
 		case UserPlatformQuotaRepository:
 			userPlatformQuotaRepo = v
+		case OpenAIChatImageMaterializer:
+			openAIChatImageObjectStorage = v
 		case *ProxyResolver:
 			proxyResolver = v
 		}
@@ -701,6 +735,13 @@ func (s *OpenAIGatewayService) getChatGPTInitProbeThrottle() *accountWriteThrott
 		s.chatgptInitProbeThrottle = newAccountWriteThrottle(chatgptInitProbeMinInterval)
 	}
 	return s.chatgptInitProbeThrottle
+}
+
+func (s *OpenAIGatewayService) SetOpenAIChatImageObjectStorageService(storage OpenAIChatImageMaterializer) {
+	if s == nil {
+		return
+	}
+	s.openAIChatImageObjectStorage = storage
 }
 
 func (s *OpenAIGatewayService) SetOpenAIWarmPoolUsageReader(reader openAIWarmPoolUsageReader) {

@@ -5,13 +5,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
+	"golang.org/x/net/http/httpguts"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -320,6 +325,14 @@ func (s *SettingService) SetProxyRepository(repo ProxyRepository) {
 	s.proxyRepo = repo
 }
 
+// getStringOrDefault 获取字符串值或默认值
+func (s *SettingService) getStringOrDefault(settings map[string]string, key, defaultValue string) string {
+	if value, ok := settings[key]; ok && value != "" {
+		return value
+	}
+	return defaultValue
+}
+
 func (s *SettingService) LoadForwardedClientIPSettings(ctx context.Context) error {
 	if s == nil || s.cfg == nil || s.settingRepo == nil {
 		return nil
@@ -454,5 +467,4 @@ func (s *SettingService) getStringOrDefault(settings map[string]string, key, def
 	if value, ok := settings[key]; ok && value != "" {
 		return value
 	}
-	return defaultValue
 }

@@ -2496,6 +2496,109 @@ func TestOpenAIEnsureForwardErrorResponse_AppendsSSEErrorWhenStreamStarted(t *te
 	require.Contains(t, body, `"message":"Upstream request failed"`)
 }
 
+func TestBeginResponsesImageRouteStream_WritesKeepalivePreamble(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	tests := []struct {
+		name     string
+		upstream service.OpenAIImageProtocol
+	}{
+		{name: "backend", upstream: service.OpenAIImageProtocolBackend},
+		{name: "responses upstream passthrough", upstream: service.OpenAIImageProtocolResponses},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			streamStarted := false
+
+			err := beginResponsesImageRouteStream(c, &service.OpenAIImageTask{Stream: true}, tc.upstream, &streamStarted, true)
+
+			require.NoError(t, err)
+			require.True(t, streamStarted)
+			require.Equal(t, http.StatusOK, w.Code)
+			require.Equal(t, "text/event-stream", w.Header().Get("Content-Type"))
+			require.Equal(t, "keep-alive", w.Header().Get("Connection"))
+			require.Equal(t, "no", w.Header().Get("X-Accel-Buffering"))
+			require.Equal(t, ":\n\n", w.Body.String())
+			require.True(t, w.Flushed)
+		})
+	}
+}
+
+func TestBeginResponsesImageRouteStream_SkipsPreambleWhenKeepaliveDisabled(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	streamStarted := false
+
+	err := beginResponsesImageRouteStream(c, &service.OpenAIImageTask{Stream: true}, service.OpenAIImageProtocolResponses, &streamStarted, false)
+
+	require.NoError(t, err)
+	require.True(t, streamStarted)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Equal(t, "", w.Body.String())
+	require.True(t, w.Flushed)
+}
+
+func TestBeginResponsesImageRouteStream_IsIdempotent(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	streamStarted := false
+	task := &service.OpenAIImageTask{Stream: true}
+
+	err := beginResponsesImageRouteStream(c, task, service.OpenAIImageProtocolBackend, &streamStarted, true)
+	require.NoError(t, err)
+	err = beginResponsesImageRouteStream(c, task, service.OpenAIImageProtocolBackend, &streamStarted, true)
+
+	require.NoError(t, err)
+	require.True(t, streamStarted)
+	require.Equal(t, ":\n\n", w.Body.String())
+}
+
+func TestOpenAIResponsesImageRouteSemanticProgressFailoverUsesMappedSSEError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	streamStarted := false
+
+	err := beginResponsesImageRouteStream(c, &service.OpenAIImageTask{Stream: true}, service.OpenAIImageProtocolBackend, &streamStarted, true)
+	require.NoError(t, err)
+	require.True(t, streamStarted)
+
+	progressWriter := service.NewOpenAIResponsesImageProgressWriter(c, "gpt-image-2")
+	ctx := service.WithOpenAIResponsesImageProgressWriter(c.Request.Context(), progressWriter)
+	c.Request = c.Request.WithContext(ctx)
+	require.NoError(t, progressWriter.EmitReasoning("准备生成图片"))
+	require.True(t, openAIResponsesImageRouteHasSemanticProgress(c))
+
+	h := &OpenAIGatewayHandler{}
+	h.handleFailoverExhausted(c, &service.UpstreamFailoverError{
+		StatusCode:   http.StatusTooManyRequests,
+		ResponseBody: []byte(`{"detail":"account rate limited"}`),
+	}, true)
+
+	body := w.Body.String()
+	require.Contains(t, body, ":\n\n")
+	require.Contains(t, body, "event: response.created")
+	require.Contains(t, body, "event: response.output_item.added")
+	require.Contains(t, body, `"type":"reasoning"`)
+	require.Contains(t, body, "event: response.reasoning_summary_text.delta")
+	require.Contains(t, body, `"delta":"准备生成图片"`)
+	require.Contains(t, body, "event: response.failed")
+	require.Contains(t, body, `"type":"response.failed"`)
+	require.Contains(t, body, `"code":"rate_limit_exceeded"`)
+	require.Contains(t, body, `"message":"Upstream rate limit exceeded, please retry later"`)
+	require.NotContains(t, body, `"code":"upstream_error"`)
+	require.NotContains(t, body, `"message":"Upstream request failed"`)
+}
+
 func TestOpenAIFailoverExhaustedRateLimitClientMessage(t *testing.T) {
 	const message = "Upstream rate limit exceeded, please retry later"
 
@@ -5354,6 +5457,239 @@ func TestOpenAIResponses_ImageModelBackendOnlyGroupRoutesAsResponsesImageBeforeR
 	require.Contains(t, w.Body.String(), "prompt or input text is required")
 }
 
+func TestOpenAIResponses_ImageModelFreeOnlyGroupDowngradesSizeQualityBeforeBackend(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	backendClient, _, pngBase64 := newOpenAIImageScopedBackendSuccessClientForHandlerTest(t)
+	withOpenAIWebBackendAPIClientFactoryForHandlerTest(t, func(proxyURL string) (*req.Client, error) {
+		return backendClient, nil
+	})
+
+	groupID := int64(2)
+	upstream := &openAIHandlerHTTPUpstreamStub{
+		statusCode: http.StatusOK,
+		headers:    http.Header{"Content-Type": []string{"text/event-stream"}},
+		body:       "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_native\",\"model\":\"gpt-5.4-mini\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\ndata: [DONE]\n\n",
+	}
+	accounts := []service.Account{{
+		ID:          703,
+		Platform:    service.PlatformOpenAI,
+		Type:        service.AccountTypeOAuth,
+		Status:      service.StatusActive,
+		Schedulable: true,
+		Concurrency: 1,
+		GroupIDs:    []int64{groupID},
+		Credentials: map[string]any{"plan_type": "free", "access_token": "test-token"},
+		Extra: map[string]any{
+			"openai_device_id":                 "device-123",
+			"openai_session_id":                "session-123",
+			"openai_oauth_web_backend_enabled": true,
+		},
+	}}
+	h := newOpenAIHandlerForEndpointCapabilityTestWithUpstream(t, accounts, &config.Config{}, upstream)
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/openai/v1/responses", strings.NewReader(`{"model":"gpt-image-2","input":"draw a cat","size":"1024x1024","quality":"high"}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{
+		ID:      101,
+		GroupID: &groupID,
+		User:    &service.User{ID: 1},
+		Group:   &service.Group{ID: groupID, AllowImageGeneration: true},
+	})
+	c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 1, Concurrency: 1})
+
+	h.Responses(c)
+
+	require.Nil(t, upstream.lastReq, "backend-routed image request must not hit native Responses upstream")
+	require.Equalf(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
+	require.Equal(t, "response", gjson.GetBytes(w.Body.Bytes(), "object").String())
+	require.Equal(t, "image_generation_call", gjson.GetBytes(w.Body.Bytes(), "output.0.type").String())
+	require.Equal(t, pngBase64, gjson.GetBytes(w.Body.Bytes(), "output.0.result").String())
+}
+
+func TestOpenAIResponses_ImageModelFreeOnlyGroupRejectsUnsupportedNativeOptions(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	backendClient := newOpenAIImageTestReqClientForHandlerTest(t, func(req *http.Request) (*http.Response, error) {
+		t.Fatalf("free-only unsupported native responses image parameters must not hit backend: %s %s", req.Method, req.URL.String())
+		return nil, context.Canceled
+	})
+	withOpenAIWebBackendAPIClientFactoryForHandlerTest(t, func(proxyURL string) (*req.Client, error) {
+		return backendClient, nil
+	})
+
+	groupID := int64(2)
+	upstream := &openAIHandlerHTTPUpstreamStub{err: fmt.Errorf("free-only unsupported native responses image should stop before native upstream")}
+	accounts := []service.Account{{
+		ID:          713,
+		Platform:    service.PlatformOpenAI,
+		Type:        service.AccountTypeOAuth,
+		Status:      service.StatusActive,
+		Schedulable: true,
+		Concurrency: 1,
+		GroupIDs:    []int64{groupID},
+		Credentials: map[string]any{"access_token": "free-token", "plan_type": "free"},
+		Extra: map[string]any{
+			"openai_device_id":                 "device-123",
+			"openai_session_id":                "session-123",
+			"openai_oauth_web_backend_enabled": true,
+		},
+	}}
+	h := newOpenAIHandlerForEndpointCapabilityTestWithUpstream(t, accounts, &config.Config{}, upstream)
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/openai/v1/responses", strings.NewReader(`{"model":"gpt-image-2","input":"draw a cat","output_format":"webp"}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{
+		ID:      103,
+		GroupID: &groupID,
+		User:    &service.User{ID: 1},
+		Group:   &service.Group{ID: groupID, AllowImageGeneration: true},
+	})
+	c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 1, Concurrency: 1})
+
+	h.Responses(c)
+
+	require.Equalf(t, http.StatusServiceUnavailable, w.Code, "body=%s", w.Body.String())
+	require.Nil(t, upstream.lastReq)
+}
+
+func TestOpenAIResponses_ImageModelMixedGroupDefaultsToBackendRoute(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	backendClient, backendCalls, _ := newOpenAIImageScopedBackendSuccessClientForHandlerTest(t)
+	withOpenAIWebBackendAPIClientFactoryForHandlerTest(t, func(proxyURL string) (*req.Client, error) {
+		return backendClient, nil
+	})
+
+	groupID := int64(2)
+	upstream := &openAIHandlerHTTPUpstreamStub{err: fmt.Errorf("mixed basic responses image should use backend before native upstream")}
+	accounts := []service.Account{
+		{
+			ID:          704,
+			Platform:    service.PlatformOpenAI,
+			Type:        service.AccountTypeOAuth,
+			Status:      service.StatusActive,
+			Schedulable: true,
+			Concurrency: 1,
+			Priority:    0,
+			GroupIDs:    []int64{groupID},
+			Credentials: map[string]any{"access_token": "free-token", "plan_type": "free"},
+			Extra: map[string]any{
+				"openai_device_id":                 "device-123",
+				"openai_session_id":                "session-123",
+				"openai_oauth_web_backend_enabled": true,
+			},
+		},
+		{
+			ID:          705,
+			Platform:    service.PlatformOpenAI,
+			Type:        service.AccountTypeOAuth,
+			Status:      service.StatusActive,
+			Schedulable: true,
+			Concurrency: 1,
+			Priority:    100,
+			GroupIDs:    []int64{groupID},
+			Credentials: map[string]any{"access_token": "paid-token", "refresh_token": "paid-refresh-token", "plan_type": "plus", "chatgpt_account_id": "acct-paid"},
+		},
+	}
+	h := newOpenAIHandlerForEndpointCapabilityTestWithUpstream(t, accounts, &config.Config{}, upstream)
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/openai/v1/responses", strings.NewReader(`{"model":"gpt-image-2","input":"draw a cat","stream":false}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{
+		ID:      103,
+		GroupID: &groupID,
+		User:    &service.User{ID: 1},
+		Group:   &service.Group{ID: groupID, AllowImageGeneration: true},
+	})
+	c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 1, Concurrency: 1})
+
+	h.Responses(c)
+
+	require.Nil(t, upstream.lastReq, "mixed basic responses image request must not hit native Responses upstream")
+	require.Equalf(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
+	require.Greater(t, backendCalls.Load(), int32(0))
+	require.Equal(t, "response", gjson.GetBytes(w.Body.Bytes(), "object").String())
+	require.Equal(t, "image_generation_call", gjson.GetBytes(w.Body.Bytes(), "output.0.type").String())
+}
+
+func TestOpenAIResponses_ImageModelMixedGroupNativeParameterUsesPaidRoute(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	backendClient := newOpenAIImageTestReqClientForHandlerTest(t, func(req *http.Request) (*http.Response, error) {
+		t.Fatalf("native-only responses image request must not hit backend: %s %s", req.Method, req.URL.String())
+		return nil, context.Canceled
+	})
+	withOpenAIWebBackendAPIClientFactoryForHandlerTest(t, func(proxyURL string) (*req.Client, error) {
+		return backendClient, nil
+	})
+
+	groupID := int64(2)
+	upstream := &openAIHandlerHTTPUpstreamStub{
+		statusCode: http.StatusOK,
+		headers: http.Header{
+			"Content-Type": []string{"application/json"},
+			"X-Request-Id": []string{"req_native_image_route"},
+		},
+		body: `{"id":"resp_native_img","object":"response","model":"gpt-image-2","usage":{"input_tokens":3,"output_tokens":4,"output_tokens_details":{"image_tokens":2}},"tools":[{"type":"image_generation","output_format":"png"}],"output":[{"type":"image_generation_call","result":"aGVsbG8=","revised_prompt":"draw cats","output_format":"png"}]}`,
+	}
+	accounts := []service.Account{
+		{
+			ID:          714,
+			Platform:    service.PlatformOpenAI,
+			Type:        service.AccountTypeOAuth,
+			Status:      service.StatusActive,
+			Schedulable: true,
+			Concurrency: 1,
+			Priority:    0,
+			GroupIDs:    []int64{groupID},
+			Credentials: map[string]any{"access_token": "free-token", "plan_type": "free"},
+			Extra: map[string]any{
+				"openai_device_id":                 "device-123",
+				"openai_session_id":                "session-123",
+				"openai_oauth_web_backend_enabled": true,
+			},
+		},
+		{
+			ID:          715,
+			Platform:    service.PlatformOpenAI,
+			Type:        service.AccountTypeOAuth,
+			Status:      service.StatusActive,
+			Schedulable: true,
+			Concurrency: 1,
+			Priority:    100,
+			GroupIDs:    []int64{groupID},
+			Credentials: map[string]any{"access_token": "paid-token", "refresh_token": "paid-refresh-token", "plan_type": "plus", "chatgpt_account_id": "acct-paid"},
+		},
+	}
+	h := newOpenAIHandlerForEndpointCapabilityTestWithUpstream(t, accounts, &config.Config{}, upstream)
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/openai/v1/responses", strings.NewReader(`{"model":"gpt-image-2","input":"draw cats","stream":false,"n":2}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{
+		ID:      113,
+		GroupID: &groupID,
+		User:    &service.User{ID: 1},
+		Group:   &service.Group{ID: groupID, AllowImageGeneration: true},
+	})
+	c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 1, Concurrency: 1})
+
+	h.Responses(c)
+
+	require.Equalf(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
+	require.NotNil(t, upstream.lastReq)
+	require.Equal(t, "image_generation", gjson.GetBytes(upstream.lastBody, "tools.0.type").String())
+	require.Equal(t, "response", gjson.GetBytes(w.Body.Bytes(), "object").String())
+}
+
 func TestOpenAIResponses_ImageModelStreamingSelectionFailureKeepsHTTPError(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -5387,6 +5723,18 @@ func TestOpenAIResponses_ImageModelStreamingSelectionFailureKeepsHTTPError(t *te
 	require.True(t, ok)
 	assert.Equal(t, "api_error", errorObj["type"])
 	assert.NotEmpty(t, errorObj["message"])
+}
+
+func TestResponsesImageRouteSwitchingMessageDistinguishesProxyRetryFromAccountSwitch(t *testing.T) {
+	account := &service.Account{Name: "FireFly"}
+	failoverErr := &service.UpstreamFailoverError{StatusCode: http.StatusTooManyRequests, RetryableOnSameAccount: true}
+
+	message := responsesImageRouteSwitchingMessage(account, failoverErr, true)
+	require.Contains(t, message, "代理线路不可用 (status=429)，正在切换代理")
+	require.NotContains(t, message, "账号 FireFly 不可用")
+
+	message = responsesImageRouteSwitchingMessage(account, failoverErr, false)
+	require.Contains(t, message, "账号 FireFly 不可用 (status=429)，正在切换")
 }
 
 func TestOpenAIResponses_ImageModelPaidGroupKeepsResponsesRoute(t *testing.T) {
@@ -6184,6 +6532,164 @@ func TestOpenAIResponses_ImageStreamUpstreamIncompleteBeforeImageSkipsUsageAndLo
 	}
 }
 
+func TestOpenAIResponses_ImageCompletedBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		payload    string
+		disconnect bool
+		bill       bool
+	}{
+		{"usage_only_disconnect", `{"type":"image_generation.completed","usage":{"input_tokens":10,"output_tokens":20}}`, true, false},
+		{"image_eof", `{"type":"image_generation.completed","b64_json":"aGVsbG8=","usage":{"input_tokens":10,"output_tokens":20}}`, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gin.SetMode(gin.TestMode)
+			groupID := int64(2)
+			usage := &openAIHandlerUsageLogRepoStub{}
+			upstream := &openAIHandlerHTTPUpstreamStub{statusCode: 200, headers: http.Header{"Content-Type": {"text/event-stream"}}, body: "data: " + tc.payload + "\n\n"}
+			account := service.Account{ID: 712, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, Status: service.StatusActive, Schedulable: true, Concurrency: 1, GroupIDs: []int64{groupID}, Credentials: map[string]any{"access_token": "token", "plan_type": "plus"}}
+			second := account
+			second.ID = 713
+			h := newOpenAIHandlerForEndpointCapabilityTestWithUsageRepo(t, []service.Account{account, second}, &config.Config{}, upstream, usage)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			recorder := httptest.NewRecorder()
+			var writer http.ResponseWriter = recorder
+			if tc.disconnect {
+				writer = &openAIHandlerFailingStreamWriter{failSubstring: "image_generation.completed", onFailure: cancel}
+			}
+			c, _ := gin.CreateTestContext(writer)
+			c.Request = httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{"model":"gpt-image-2","input":"draw","stream":true,"tools":[{"type":"image_generation"}]}`)).WithContext(ctx)
+			c.Request.Header.Set("Content-Type", "application/json")
+			c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{ID: 112, GroupID: &groupID, User: &service.User{ID: 1}, Group: &service.Group{ID: groupID, Platform: service.PlatformOpenAI, AllowImageGeneration: true}})
+			c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 1, Concurrency: 1})
+			h.Responses(c)
+			require.Len(t, upstream.accountIDs, 1)
+			if tc.bill {
+				require.Eventually(t, func() bool { return usage.snapshot().calls == 1 }, time.Second, 10*time.Millisecond)
+				require.Equal(t, 1, usage.snapshot().lastLog.ImageCount)
+			} else {
+				require.Never(t, func() bool { return usage.snapshot().calls != 0 }, 100*time.Millisecond, 10*time.Millisecond)
+			}
+			if !tc.disconnect {
+				require.Equal(t, 1, strings.Count(recorder.Body.String(), "event: response.failed\n"), recorder.Body.String())
+				require.True(t, service.OpenAIImageStreamErrorCommunicated(c))
+			}
+		})
+	}
+}
+
+func TestOpenAIImagesNativeJSONErrorIdentity(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	groupID := int64(2)
+	usage := &openAIHandlerUsageLogRepoStub{}
+	upstream := &openAIHandlerHTTPUpstreamStub{statusCode: 200, headers: http.Header{"Content-Type": {"application/json"}}, body: `{"error":{"type":"invalid_request_error","code":"moderation_blocked","message":"policy rejected"}}`}
+	account := service.Account{ID: 712, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, Status: service.StatusActive, Schedulable: true, Concurrency: 1, GroupIDs: []int64{groupID}, Credentials: map[string]any{"access_token": "token", "plan_type": "plus"}}
+	h := newOpenAIHandlerForEndpointCapabilityTestWithUsageRepo(t, []service.Account{account}, &config.Config{}, upstream, usage)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("POST", "/v1/images/generations", strings.NewReader(`{"model":"gpt-image-2","prompt":"draw"}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{ID: 112, GroupID: &groupID, User: &service.User{ID: 1}, Group: &service.Group{ID: groupID, Platform: service.PlatformOpenAI, AllowImageGeneration: true}})
+	c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 1, Concurrency: 1})
+	h.Images(c)
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	require.Equal(t, "invalid_request_error", gjson.Get(w.Body.String(), "error.type").String())
+	require.Equal(t, "moderation_blocked", gjson.Get(w.Body.String(), "error.code").String())
+	require.Equal(t, "policy rejected", gjson.Get(w.Body.String(), "error.message").String())
+	require.Len(t, upstream.accountIDs, 1)
+	require.Equal(t, 0, usage.snapshot().calls)
+}
+
+func TestOpenAIImageHandlersTerminalAndBilling(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, body string
+		delay            time.Duration
+		bill             bool
+	}{
+		{"responses_empty", "/v1/responses", "", 0, false},
+		{"responses_error_event_only", "/v1/responses", "event: error\n", 0, false},
+		{"responses_heartbeat", "/v1/responses", "", 5100 * time.Millisecond, false},
+		{"responses_partial", "/v1/responses", "data: {\"type\":\"response.image_generation_call.partial_image\",\"partial_image_b64\":\"aGVsbG8=\"}\n\n", 0, false},
+		{"responses_bad_json", "/v1/responses", "data: broken\n\n", 0, false},
+		{"responses_policy", "/v1/responses", "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"type\":\"invalid_request_error\",\"code\":\"moderation_blocked\",\"message\":\"policy rejected\"}}}\n\n", 0, false},
+		{"native_unreliable_usage", "/v1/images/generations", "data: {\"type\":\"image_generation.partial_image\",\"b64_json\":\"aGVsbG8=\",\"usage\":{\"input_tokens\":10,\"output_tokens\":20}}\n\n", 0, false},
+		{"native_unreliable_usage_preview", "/v1/images/generations", "data: {\"type\":\"image_generation.partial_image\",\"b64_json\":\"aGVsbG8=\",\"usage\":{\"input_tokens\":10,\"output_tokens\":20}}\n\n", 0, false},
+		{"native_image_usage", "/v1/images/generations", "data: {\"type\":\"image_generation.completed\",\"b64_json\":\"aGVsbG8=\",\"usage\":{\"input_tokens\":10,\"output_tokens\":20}}\n\ndata: {\"type\":\"error\",\"error\":{\"type\":\"server_error\",\"message\":\"failed\"}}\n\n", 0, true},
+		{"native_usage_only", "/v1/images/generations", "data: {\"type\":\"image_generation.completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":20}}\n\ndata: {\"type\":\"error\",\"error\":{\"type\":\"server_error\",\"message\":\"failed\"}}\n\n", 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gin.SetMode(gin.TestMode)
+			groupID := int64(2)
+			usageRepo := &openAIHandlerUsageLogRepoStub{}
+			upstream := &openAIHandlerHTTPUpstreamStub{statusCode: 200, headers: http.Header{"Content-Type": {"text/event-stream"}}, body: tc.body}
+			if tc.delay > 0 {
+				upstream.responder = func(req *http.Request, _ int64) (*http.Response, error) {
+					r, w := io.Pipe()
+					go func() { defer w.Close(); <-time.After(tc.delay); _, _ = io.WriteString(w, tc.body) }()
+					return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: r, Request: req}, nil
+				}
+			}
+			account := service.Account{ID: 712, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, Status: service.StatusActive, Schedulable: true, Concurrency: 1, GroupIDs: []int64{groupID}, Credentials: map[string]any{"access_token": "token", "plan_type": "plus"}}
+			cfg := &config.Config{}
+			cfg.Gateway.ImageStreamKeepaliveInterval = 5
+			h := newOpenAIHandlerForEndpointCapabilityTestWithUsageRepo(t, []service.Account{account}, cfg, upstream, usageRepo)
+			r := gin.New()
+			var communicated bool
+			r.POST(tc.path, func(c *gin.Context) {
+				c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{ID: 112, GroupID: &groupID, User: &service.User{ID: 1}, Group: &service.Group{ID: groupID, Platform: service.PlatformOpenAI, AllowImageGeneration: true}})
+				c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 1, Concurrency: 1})
+				if strings.Contains(tc.path, "responses") {
+					h.Responses(c)
+				} else {
+					h.Images(c)
+				}
+				communicated = service.OpenAIImageStreamErrorCommunicated(c)
+			})
+			w := httptest.NewRecorder()
+			body := `{"model":"gpt-image-2","input":"draw","prompt":"draw","stream":true,"tools":[{"type":"image_generation"}]}`
+			if tc.name == "native_unreliable_usage_preview" {
+				body = `{"model":"gpt-image-2","prompt":"draw","stream":true,"partial_images":1}`
+			}
+			req := httptest.NewRequest("POST", tc.path, strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			r.ServeHTTP(w, req)
+			require.Len(t, upstream.accountIDs, 1)
+			if tc.name == "native_unreliable_usage" {
+				require.Equal(t, http.StatusBadGateway, w.Code)
+				require.Equal(t, "application/json; charset=utf-8", w.Result().Header.Get("Content-Type"))
+				require.True(t, json.Valid(w.Body.Bytes()), w.Body.String())
+				require.True(t, gjson.GetBytes(w.Body.Bytes(), "error.message").Exists(), w.Body.String())
+				require.NotContains(t, w.Body.String(), "partial_image")
+				require.False(t, communicated)
+			} else if tc.name == "native_unreliable_usage_preview" {
+				require.Equal(t, http.StatusOK, w.Code)
+				require.Contains(t, w.Result().Header.Get("Content-Type"), "text/event-stream")
+				require.Equal(t, 1, strings.Count(w.Body.String(), "event: image_generation.partial_image\n"))
+				require.True(t, strings.HasSuffix(w.Body.String(), "\n\n"))
+			}
+			if strings.Contains(w.Header().Get("Content-Type"), "text/event-stream") {
+				terminal := "event: error\n"
+				if strings.Contains(tc.path, "responses") {
+					terminal = "event: response.failed\n"
+				}
+				require.Equal(t, 1, strings.Count(w.Body.String(), terminal), w.Body.String())
+				require.True(t, communicated)
+			} else {
+				require.Contains(t, w.Body.String(), `"error"`)
+			}
+			if tc.delay > 0 {
+				require.Contains(t, w.Body.String(), ":\n\n")
+			}
+			if tc.bill {
+				require.Eventually(t, func() bool { return usageRepo.snapshot().calls == 1 }, time.Second, 10*time.Millisecond)
+			} else {
+				require.Equal(t, 0, usageRepo.snapshot().calls)
+			}
+		})
+	}
+}
+
 func TestOpenAIResponses_ImageModelRouteUsageUsesMandatoryFallbackWhenWorkerPoolDropsImageTask(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -6237,6 +6743,19 @@ func TestOpenAIResponses_ImageModelRouteUsageUsesMandatoryFallbackWhenWorkerPool
 
 	require.Equal(t, 1, usageRepo.snapshot().calls, "responses image usage must be recorded synchronously when async submission is dropped")
 	require.NotNil(t, usageRepo.snapshot().lastLog)
+}
+
+func TestOpenAIResponses_ImageModelRouteBillableFailureRemainsBillable(t *testing.T) {
+	result := &service.OpenAIForwardResult{
+		Stream:                      true,
+		StreamCompleted:             true,
+		ResponsesFinalUsageCaptured: true,
+		BillableFailure:             true,
+		Usage:                       service.OpenAIUsage{InputTokens: 3, OutputTokens: 4, TextOutputTokens: 4},
+	}
+
+	require.Empty(t, responsesImageRouteNoBillingReason(result))
+	require.False(t, result.SucceededForScheduling())
 }
 
 func TestOpenAIResponses_ImageModelRouteClientDisconnectRejectsUnreliableUsage(t *testing.T) {

@@ -380,26 +380,33 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		imageGenerationAllowed &&
 		codexImageGenerationExplicitToolPolicy != codexImageGenerationExplicitToolPolicyStrip &&
 		s.isCodexImageGenerationBridgeEnabled(ctx, account, apiKey)
-	var imageIntent bool
-	canonicalImageIntent := resolveOpenAIImageIntentHint(c, reqModel, canonicalImageIntentBody, IsImageGenerationIntent)
+	attemptImageIntentBody := body
+	attemptImageIntentInvalidated := false
 	if isCodexCLI && codexImageGenerationExplicitToolPolicy == codexImageGenerationExplicitToolPolicyStrip {
 		decoded, decodeErr := ensureReqBody()
 		if decodeErr != nil {
 			return nil, decodeErr
 		}
 		if stripOpenAIImageGenerationTools(decoded) {
+			attemptImageIntentInvalidated = true
 			markDecodedModified()
 			logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Stripped /responses image_generation tool for Codex client by account policy")
 		}
-		imageIntent = IsImageGenerationIntentMap(openAIResponsesEndpoint, reqModel, decoded)
-	} else {
-		imageIntent = canonicalImageIntent
+		strippedIntentBody, marshalErr := marshalOpenAIUpstreamJSON(decoded)
+		if marshalErr != nil {
+			return nil, fmt.Errorf("serialize stripped image intent body: %w", marshalErr)
+		}
+		attemptImageIntentBody = strippedIntentBody
 	}
-	if imageIntent && !imageGenerationAllowed {
-		MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalFeatureGate)
-		c.JSON(http.StatusForbidden, gin.H{"error": gin.H{"type": "permission_error", "message": ImageGenerationPermissionMessage()}})
-		return nil, errors.New("image generation disabled for group")
-	}
+	imageIntent, imageIntentKnown, _ := resolveOpenAIImageIntentForAttemptState(
+		c,
+		reqModel,
+		canonicalImageIntentBody,
+		reqModel,
+		attemptImageIntentBody,
+		attemptImageIntentInvalidated,
+		IsImageGenerationIntent,
+	)
 
 	isCompactRequest := compactPath
 	requestedModel := reqModel
@@ -444,11 +451,40 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		}
 	}
 
-	imageIntent = imageIntent || IsImageGenerationIntent(openAIResponsesEndpoint, reqModel, nil) || isOpenAIImageGenerationModel(upstreamModel)
+	if !imageIntentKnown {
+		mappedImageIntent := isOpenAIImageGenerationModel(reqModel) || isOpenAIImageGenerationModel(upstreamModel)
+		if mappedImageIntent {
+			imageIntent, imageIntentKnown = promoteOpenAIImageIntentHint(c, true)
+		}
+	}
 	if imageIntent && !imageGenerationAllowed {
-		MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalFeatureGate)
-		c.JSON(http.StatusForbidden, gin.H{"error": gin.H{"type": "permission_error", "message": ImageGenerationPermissionMessage()}})
-		return nil, errors.New("image generation disabled for group")
+		policyBody, decodeErr := ensureReqBody()
+		if decodeErr != nil {
+			return nil, decodeErr
+		}
+		changed, blocked := ApplyOpenAIImageGenerationDisabledPolicy(openAIResponsesEndpoint, upstreamModel, policyBody)
+		if blocked {
+			MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalFeatureGate)
+			c.JSON(http.StatusForbidden, gin.H{"error": gin.H{"type": "permission_error", "message": ImageGenerationPermissionMessage()}})
+			return nil, errors.New("image generation disabled for group")
+		}
+		if changed {
+			updated, marshalErr := marshalOpenAIUpstreamJSON(policyBody)
+			if marshalErr != nil {
+				return nil, fmt.Errorf("serialize request body: %w", marshalErr)
+			}
+			body = updated
+			requestView = newOpenAIRequestView(body)
+			reqBody = policyBody
+			bodyModified = false
+		}
+		imageIntent = IsImageGenerationIntentMap(openAIResponsesEndpoint, reqModel, policyBody)
+		imageIntentKnown = true
+		if imageIntent {
+			MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalFeatureGate)
+			c.JSON(http.StatusForbidden, gin.H{"error": gin.H{"type": "permission_error", "message": ImageGenerationPermissionMessage()}})
+			return nil, errors.New("image generation disabled for group")
+		}
 	}
 
 	// /responses/compact 是会话压缩请求：上游不接受 tool_choice（400 unknown_parameter），
@@ -470,7 +506,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			markDecodedModified()
 			logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Normalized /responses image_generation tool payload")
 		}
-		if normalizeOpenAIResponsesImageOnlyModel(decoded) {
+		if normalizeOpenAIResponsesImageOnlyModel(decoded, openAIImagesResponsesMainModelValue()) {
 			markDecodedModified()
 			if model, ok := decoded["model"].(string); ok {
 				upstreamModel = strings.TrimSpace(model)
@@ -483,7 +519,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			return nil, err
 		}
 		if hasOpenAIImageGenerationTool(decoded) {
-			imageIntent = true
+			imageIntent, imageIntentKnown = promoteOpenAIImageIntentHint(c, true)
 			logger.LegacyPrintf("service.openai_gateway", "[OpenAI] /responses image_generation request inbound_model=%s mapped_model=%s account_type=%s", requestView.Model, upstreamModel, account.Type)
 		}
 		if codexImageGenerationBridgeEnabled && applyCodexImageGenerationBridgeInstructions(decoded) {
@@ -494,6 +530,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		// 完整 image_generation tool 只做 raw 计费读取，校验/桥接/旧字段迁移命中时才展开大 input map。
 		logger.LegacyPrintf("service.openai_gateway", "[OpenAI] /responses image_generation request inbound_model=%s mapped_model=%s account_type=%s", requestView.Model, upstreamModel, account.Type)
 	}
+	imageIntentBoundary := openAIImageIntentBoundary{known: imageIntentKnown, value: imageIntent}
 
 	if isCodexSparkModel(upstreamModel) && openAIRequestBodyMayContainImageInput(body) {
 		decoded, decodeErr := ensureReqBody()
@@ -932,6 +969,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				reqStream,
 				originalModel,
 				upstreamModel,
+				imageIntent,
 				startTime,
 				attempt,
 				wsLastFailureReason,
@@ -1039,6 +1077,21 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			)
 			wsResult.UpstreamModel = upstreamModel
 			if wsResult.BillingModel == "" {
+				wsResult.BillingModel = billingModel
+			}
+			if wsResult.ImageCount > 0 {
+				imageIntentBoundary = promoteOpenAIImageIntentBoundary(c, imageIntentBoundary, true)
+				imageIntent = imageIntentBoundary.value
+				imageIntentKnown = imageIntentBoundary.known
+			}
+			if imageIntentKnown && !imageIntent {
+				wsResult.ImageCount = 0
+				wsResult.ImageSize = ""
+				wsResult.ImageInputSize = ""
+				wsResult.ImageOutputSize = ""
+				wsResult.ImageOutputSizes = nil
+				wsResult.ImageSizeSource = ""
+				wsResult.ImageSizeBreakdown = nil
 				wsResult.BillingModel = billingModel
 			}
 			if wsResult.ImageCount > 0 {
@@ -1238,6 +1291,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				continue
 			}
 			if s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMsg, respBody) {
+				imageIntentBoundary = upgradeOpenAIImageIntentBoundaryFromUpstream(c, imageIntentBoundary, resp.StatusCode, respBody)
+				imageIntent = imageIntentBoundary.value
+				imageIntentKnown = imageIntentBoundary.known
 				upstreamDetail := ""
 				if s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
 					maxBytes := s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes
@@ -1259,16 +1315,23 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 					Detail:             upstreamDetail,
 				})
 
-				shouldDisable := s.handleFailoverSideEffects(ctx, resp, account, respBody, upstreamModel)
-				return nil, s.newOpenAIAccountFailoverError(
+				outcome := s.handleOpenAIAccountUpstreamErrorOutcomeWithImageIntent(
+					ctx,
 					account,
 					resp.StatusCode,
 					resp.Header,
 					respBody,
-					upstreamMsg,
-					shouldDisable,
-					!shouldDisable && account.IsPoolMode() && (account.IsPoolModeRetryableStatus(resp.StatusCode) || isOpenAITransientProcessingError(resp.StatusCode, upstreamMsg, respBody)),
+					imageIntentBoundary,
+					imageIntent,
+					upstreamModel,
 				)
+				return nil, newOpenAIUpstreamFailoverError(
+					resp.StatusCode,
+					resp.Header,
+					respBody,
+					upstreamMsg,
+					!outcome.shouldDisable && (ShouldRetryFailoverOnSameAccount(account, resp.StatusCode) || ShouldRetryOpenAITransientProcessingOnSameAccount(account, resp.StatusCode, upstreamMsg, respBody)),
+				).withOpenAIAccountUpstreamErrorOutcome(outcome)
 			}
 			return s.handleErrorResponse(ctx, resp, c, account, body, resolveOpenAIErrorSchedulingModel(billingModel, upstreamModel))
 		}
@@ -1294,7 +1357,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		searchCount := 0
 		var imageOutputSizes []string
 		if reqStream {
-			streamResult, err := s.handleStreamingResponseWithReasoning(ctx, resp, c, account, startTime, originalModel, upstreamModel, reasoningEffortValue)
+			streamResult, err := s.handleStreamingResponseWithReasoningAndImageIntent(ctx, resp, c, account, startTime, originalModel, upstreamModel, reasoningEffortValue, imageIntentBoundary)
 			if err != nil {
 				// #8933: the upstream stream was reset after the connection was
 				// established but before any byte reached the client. Replay once on
@@ -1356,7 +1419,15 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			imageOutputSizes = streamResult.imageOutputSizes
 			searchCount = streamResult.searchCount
 		} else {
-			nonStreamResult, err := s.handleNonStreamingResponse(ctx, resp, c, account, originalModel, upstreamModel)
+			nonStreamResult, err := s.handleNonStreamingResponse(
+				ctx,
+				resp,
+				c,
+				account,
+				originalModel,
+				upstreamModel,
+				newOpenAINonStreamingResponseAttemptWithImageIntent(account, imageIntentBoundary),
+			)
 			if err != nil {
 				if signal, ok := asOpenAICompactFallbackSignal(err); ok {
 					if retryBody, fallbackModel, retry := s.prepareOpenAICompactFallbackRetry(

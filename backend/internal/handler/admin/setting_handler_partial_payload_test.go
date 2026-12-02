@@ -3,6 +3,7 @@
 package admin
 
 import (
+	"fmt"
 	"net/http"
 	"testing"
 
@@ -17,6 +18,86 @@ import (
 // getStringOrDefault rendered the empty value as the built-in default and the
 // login page silently changed name.
 
+func TestUpdateSettingsCodexUserAgentRejectsRawControlBytes(t *testing.T) {
+	const valid = "codex_cli_rs/0.140.0 (Linux) terminal"
+	for _, control := range []byte{'\r', '\n', '\v', '\f', 0, 0x7f} {
+		for _, raw := range []string{string(control) + valid, valid + string(control)} {
+			t.Run(fmt.Sprintf("%q", raw), func(t *testing.T) {
+				h, repo := newStepUpSwitchTestHandler(t, map[string]string{
+					service.SettingKeyOpenAICodexUserAgent: valid,
+				})
+				rec := doUpdateSettings(t, h, map[string]any{"openai_codex_user_agent": raw}, nil)
+				require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+				require.Contains(t, rec.Body.String(), "INVALID_CODEX_USER_AGENT")
+				require.Zero(t, repo.setMultipleCalls)
+				require.Equal(t, valid, repo.values[service.SettingKeyOpenAICodexUserAgent])
+			})
+		}
+	}
+}
+
+func TestUpdateSettingsPartialPayloadRejectsHistoricalCodexUserAgentInCache(t *testing.T) {
+	const fingerprint = "codex_cli_rs/0.140.0 (Historical OS) terminal"
+	for _, control := range []byte{'\r', '\n', '\v', '\f', 0, 0x7f} {
+		for _, raw := range []string{string(control) + fingerprint, fingerprint + string(control)} {
+			t.Run(fmt.Sprintf("%q", raw), func(t *testing.T) {
+				h, repo := newStepUpSwitchTestHandler(t, map[string]string{
+					service.SettingKeyOpenAICodexUserAgent:     raw,
+					service.SettingKeyOpenAICodexClientVersion: "0.200.1",
+					service.SettingKeySiteName:                 "Example Gateway",
+				})
+				require.Equal(t, service.DefaultOpenAICodexUserAgent, h.settingService.GetOpenAICodexUserAgent(t.Context()))
+				require.Equal(t, raw, repo.values[service.SettingKeyOpenAICodexUserAgent], "reading must not rewrite the stored fingerprint")
+				rec := doUpdateSettings(t, h, map[string]any{"risk_control_enabled": true}, nil)
+				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+				// Pointer-backed fields merge the parsed settings and are rewritten on
+				// save, including fail-closed normalization of historical fingerprints.
+				require.Equal(t, service.DefaultOpenAICodexUserAgent, repo.values[service.SettingKeyOpenAICodexUserAgent], "saving must persist the exact safe fallback")
+				require.Equal(t, "Example Gateway", repo.values[service.SettingKeySiteName])
+				require.Equal(t, "true", repo.values[service.SettingKeyRiskControlEnabled])
+				settings, err := h.settingService.GetAllSettings(t.Context())
+				require.NoError(t, err)
+				require.Equal(t, service.DefaultOpenAICodexUserAgent, settings.OpenAICodexUserAgent)
+				require.Equal(t, service.DefaultOpenAICodexUserAgent, h.settingService.GetOpenAICodexUserAgent(t.Context()), "partial update must refresh a safe UA")
+				cold := service.NewSettingService(repo, nil)
+				require.Equal(t, cold.GetOpenAICodexUserAgent(t.Context()), h.settingService.GetOpenAICodexUserAgent(t.Context()))
+				canonical := h.settingService.GetOpenAICodexCanonicalUserAgent(t.Context())
+				require.Equal(t, cold.GetOpenAICodexCanonicalUserAgent(t.Context()), canonical)
+				require.Contains(t, canonical, "/0.200.1")
+				require.NotContains(t, canonical, "Historical OS")
+			})
+		}
+	}
+}
+
+func TestUpdateSettingsCodexUserAgentValidRoundTrip(t *testing.T) {
+	for _, tt := range []struct{ name, raw, stored, runtime string }{
+		{"empty", " \t", "", service.DefaultOpenAICodexUserAgent},
+		{"valid", " \tcodex_cli_rs/0.140.0 (Linux)\tterminal \t", "codex_cli_rs/0.140.0 (Linux)\tterminal", "codex_cli_rs/0.140.0 (Linux)\tterminal"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h, repo := newStepUpSwitchTestHandler(t, map[string]string{})
+			rec := doUpdateSettings(t, h, map[string]any{
+				"openai_codex_user_agent":     tt.raw,
+				"openai_codex_client_version": "0.200.1",
+			}, nil)
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			require.Equal(t, tt.stored, repo.values[service.SettingKeyOpenAICodexUserAgent])
+			settings, err := h.settingService.GetAllSettings(t.Context())
+			require.NoError(t, err)
+			require.Equal(t, tt.stored, settings.OpenAICodexUserAgent)
+			require.Equal(t, tt.runtime, h.settingService.GetOpenAICodexUserAgent(t.Context()))
+			cold := service.NewSettingService(repo, nil)
+			require.Equal(t, tt.runtime, cold.GetOpenAICodexUserAgent(t.Context()))
+			canonical := h.settingService.GetOpenAICodexCanonicalUserAgent(t.Context())
+			require.Equal(t, cold.GetOpenAICodexCanonicalUserAgent(t.Context()), canonical)
+			require.Contains(t, canonical, "/0.200.1")
+			if tt.stored != "" {
+				require.Equal(t, "codex_cli_rs/0.200.1 (Linux)\tterminal", canonical)
+			}
+		})
+	}
+}
 
 func TestUpdateSettingsPartialPayloadKeepsUnsentKeys(t *testing.T) {
 	h, repo := newStepUpSwitchTestHandler(t, map[string]string{

@@ -535,6 +535,8 @@ func (s *GeminiMessagesCompatService) HasAntigravityAccounts(ctx context.Context
 func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte) (forwardResult *ForwardResult, forwardErr error) {
 	beginUpstreamResponseModelObservation(c)
 	beginGeminiImageOutputObservation(c)
+	clientImageSize := s.extractImageInputSize(body)
+	defer func() { applyObservedGeminiImageSizes(c, forwardResult, clientImageSize) }()
 	startTime := time.Now()
 
 	var req struct {
@@ -1045,7 +1047,9 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 		streamFinished = streamRes.finished
 	} else {
 		if useUpstreamStream {
-			collected, usageObj, err := collectGeminiSSE(s.cfg, resp.Body, true)
+			collected, usageObj, _, err := collectGeminiSSEObserved(s.cfg, resp.Body, true, func(rawBytes []byte) {
+				observeGeminiImageOutputSizes(c, rawBytes)
+			})
 			if err != nil {
 				return nil, s.writeClaudeError(c, http.StatusBadGateway, "upstream_error", "Failed to read upstream stream")
 			}
@@ -1107,6 +1111,8 @@ func isGeminiSignatureRelatedError(respBody []byte) bool {
 func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.Context, account *Account, originalModel string, action string, stream bool, body []byte) (*ForwardResult, error) {
 	beginUpstreamResponseModelObservation(c)
 	beginGeminiImageOutputObservation(c)
+	clientImageSize := s.extractImageInputSize(body)
+	defer func() { applyObservedGeminiImageSizes(c, forwardResult, clientImageSize) }()
 	startTime := time.Now()
 
 	if strings.TrimSpace(originalModel) == "" {
@@ -1590,6 +1596,7 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		if useUpstreamStream {
 			var best geminiResponseSignal
 			collected, usageObj, stats, err := collectGeminiSSEObserved(s.cfg, resp.Body, isOAuth, func(rawBytes []byte) {
+				observeGeminiImageOutputSizes(c, rawBytes)
 				if sig, ok := detectGeminiResponseSignal(rawBytes); ok && sig.Kind > best.Kind {
 					best = sig
 				}

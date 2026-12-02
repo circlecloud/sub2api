@@ -117,6 +117,7 @@ func (s *OpenAIGatewayService) failoverOpenAIUpstreamHTTPError(
 	respBody []byte,
 	upstreamMsg string,
 	upstreamModel string,
+	imageIntentOverride ...bool,
 ) *UpstreamFailoverError {
 	shouldFailover := s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMsg, respBody)
 	tempUnscheduled := false
@@ -142,8 +143,6 @@ func (s *OpenAIGatewayService) failoverOpenAIUpstreamHTTPError(
 		upstreamDetail = truncateString(string(respBody), maxBytes)
 	}
 	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
-		ProxyID:            opsUpstreamProxyID(account),
-		ProxyName:          opsUpstreamProxyName(account),
 		Platform:           account.Platform,
 		AccountID:          account.ID,
 		AccountName:        account.Name,
@@ -153,9 +152,24 @@ func (s *OpenAIGatewayService) failoverOpenAIUpstreamHTTPError(
 		Message:            upstreamMsg,
 		Detail:             upstreamDetail,
 	})
-	shouldDisable := tempUnscheduled
+	var outcome openAIAccountUpstreamErrorOutcome
 	if account.Platform != PlatformGrok && !tempUnscheduled {
-		shouldDisable = s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, upstreamModel)
+		imageIntent := openAIImageIntentBoundaryForAttempt(c, imageIntentOverride...)
+		imageIntent = upgradeOpenAIImageIntentBoundaryFromUpstream(c, imageIntent, resp.StatusCode, respBody)
+		outcome = s.handleOpenAIAccountUpstreamErrorOutcomeWithImageIntent(
+			ctx,
+			account,
+			resp.StatusCode,
+			resp.Header,
+			respBody,
+			imageIntent,
+			imageIntent.known && imageIntent.value,
+			upstreamModel,
+		)
+	}
+	baseRetry := ShouldRetryFailoverOnSameAccount(account, resp.StatusCode)
+	if !baseRetry {
+		baseRetry = ShouldRetryOpenAITransientProcessingOnSameAccount(account, resp.StatusCode, upstreamMsg, respBody)
 	}
 	return s.newOpenAIAccountFailoverError(
 		account,
@@ -163,9 +177,10 @@ func (s *OpenAIGatewayService) failoverOpenAIUpstreamHTTPError(
 		resp.Header,
 		respBody,
 		upstreamMsg,
-		shouldDisable,
-		!shouldDisable && account.IsPoolMode() && (account.IsPoolModeRetryableStatus(resp.StatusCode) || isOpenAITransientProcessingError(resp.StatusCode, upstreamMsg, respBody)),
-	)
+		outcome.shouldDisable,
+		!tempUnscheduled && baseRetry && !outcome.shouldDisable,
+		ctx,
+	).withOpenAIAccountUpstreamErrorOutcome(outcome)
 }
 
 // openAIChatCompletionsTargetURL 解析账号的（非 Grok）Chat Completions 上游端点。

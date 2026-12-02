@@ -114,6 +114,15 @@ func RegisterGatewayRoutes(
 	isOpenAIOnlyEndpointGatewayPlatform := func(c *gin.Context) bool {
 		return getGroupPlatform(c) == service.PlatformOpenAI
 	}
+	writeImagesUnsupported := func(c *gin.Context) {
+		service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalFeatureGate)
+		c.JSON(http.StatusNotFound, gin.H{
+			"error": gin.H{
+				"type":    "not_found_error",
+				"message": "Images API is not supported for this platform",
+			},
+		})
+	}
 	imagesHandler := func(c *gin.Context) {
 		switch getGroupPlatform(c) {
 		case service.PlatformOpenAI:
@@ -850,6 +859,114 @@ func preferRouteGroupForExtractedModel(
 	applyRouteGroupSelection(c, selectRouteGroupForRequestModel(c.Request.Context(), gatewayHandler, candidates, model))
 }
 
+// 显式缓存在白名单准入之前选组；资源操作必须先绑定缓存归属组。
+func geminiCachedContentsGroupMiddleware(h *handler.GatewayHandler) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		switch c.FullPath() {
+		case "/v1beta/cachedContents":
+			preferRouteGroupForPlatform(c, service.PlatformGemini)
+		case "/v1beta/cachedContents/:cacheID":
+			if !h.SelectGeminiCachedContentsGroup(c) {
+				c.Abort()
+				return
+			}
+		}
+		c.Next()
+	}
+}
+
+func preferRouteGroupForPlatform(c *gin.Context, platform string) {
+	if c == nil {
+		return
+	}
+	candidates, ok := middleware.GetBillingGroupCandidatesFromContext(c)
+	if !ok || len(candidates) == 0 {
+		return
+	}
+	applyRouteGroupSelection(c, selectRouteGroupForPlatform(candidates, platform))
+}
+
+// preferRouteGroupForGemini selects the first candidate that can serve the
+// Gemini native endpoint. A prior candidate may be an OpenAI/Anthropic group,
+// which must be skipped before the handler checks its platform. Composite
+// candidates are resolved against the request model and Gemini endpoint so a
+// stale target from a previous candidate cannot leak into the new dispatch.
+func preferRouteGroupForGemini(c *gin.Context, resolver *service.CompositeRouteResolver) {
+	if c == nil || c.Request == nil {
+		return
+	}
+	candidates, ok := middleware.GetBillingGroupCandidatesFromContext(c)
+	if !ok || len(candidates) == 0 {
+		return
+	}
+	model := compositeGeminiModelFromParams(c)
+	for _, candidate := range candidates {
+		if candidate == nil || candidate.Group == nil || !candidate.Group.IsActive() {
+			continue
+		}
+		group := candidate.Group
+		// Discovery details belong to the union catalogue, so a model denied
+		// by one group may still be served by another authorized group.
+		// Generation keeps its existing ordered billing/allowlist behavior.
+		if c.Request.Method == http.MethodGet && model != "" && group.ModelAllowlistEnabled() && !group.ModelAllowlist.Allows(model) {
+			continue
+		}
+		if group.Platform == service.PlatformGemini {
+			applyRouteGroupSelection(c, candidate)
+			return
+		}
+		if group.Platform != service.PlatformComposite {
+			continue
+		}
+		if model == "" {
+			// models 列表沿用合成 Gemini 中间件的默认目标，不需要模型解析。
+			applyRouteGroupSelection(c, candidate)
+			return
+		}
+		if resolver == nil {
+			resolver = service.NewCompositeRouteResolver(nil)
+		}
+		decisions, err := resolver.ResolveCandidates(c.Request.Context(), group.ID, model, service.CompositeRouteEndpointGemini)
+		if c.Request.Method != http.MethodGet && !compositeGenerationRequest(c) {
+			var first service.CompositeRouteDecision
+			first, err = resolver.Resolve(c.Request.Context(), group.ID, model, service.CompositeRouteEndpointGemini)
+			decisions = []service.CompositeRouteDecision{first}
+		}
+		if err != nil {
+			continue
+		}
+		var decision service.CompositeRouteDecision
+		for _, candidateDecision := range decisions {
+			compatible := handler.CompositePlatformDecisionCompatible(service.CompositeRouteEndpointGemini, candidateDecision)
+			if c.Request.Method != http.MethodGet && !compositeGenerationRequest(c) {
+				compatible = candidateDecision.Matched && (candidateDecision.TargetPlatform == service.PlatformGemini || candidateDecision.TargetPlatform == service.PlatformAntigravity)
+			}
+			if compatible {
+				decision = candidateDecision
+				break
+			}
+		}
+		if !decision.Matched {
+			continue
+		}
+		applyRouteGroupSelection(c, candidate)
+		c.Request = c.Request.WithContext(service.WithCompositeRouteDecision(
+			service.ClearCompositeRouteContext(c.Request.Context()), decision,
+		))
+		return
+	}
+}
+
+func selectRouteGroupForPlatform(candidates []*service.APIKeyGroupSelection, platform string) *service.APIKeyGroupSelection {
+	for _, candidate := range candidates {
+		if candidate != nil && candidate.Group != nil && candidate.Group.IsActive() && candidate.Group.Platform == platform {
+			return candidate
+		}
+	}
+	return nil
+}
+
+
 func selectRouteGroupForRequestModel(ctx context.Context, gatewayHandler *handler.GatewayHandler, candidates []*service.APIKeyGroupSelection, model string) *service.APIKeyGroupSelection {
 	if len(candidates) == 0 {
 		return nil
@@ -913,6 +1030,7 @@ func supportsClaudeRequestInterface(platform string) bool {
 		return false
 	}
 }
+
 // getGroupPlatform extracts the group platform from the API Key stored in context.
 func getGroupPlatform(c *gin.Context) string {
 	apiKey, ok := middleware.GetAPIKeyFromContext(c)

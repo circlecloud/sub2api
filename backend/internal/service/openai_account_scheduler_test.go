@@ -766,6 +766,220 @@ func TestOpenAIGatewayService_ListSchedulableAccountsForOpenAIInterface_UsesOpen
 			expectedCause: "request_timeout",
 		},
 	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			openAIAccount := &Account{ID: 41201, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, Concurrency: 1, Priority: 0}
+			kiroAccount := Account{ID: 41202, Platform: PlatformKiro, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, Concurrency: 1, Priority: 1}
+			accounts := []Account{*openAIAccount, kiroAccount}
+			decision := OpenAIAccountScheduleDecision{}
+			queriedPlatforms := []string{}
+			svc := &OpenAIGatewayService{
+				accountRepo: schedulerRequestAbortQueryAccountRepo{
+					schedulerTestOpenAIAccountRepo: schedulerTestOpenAIAccountRepo{accounts: accounts},
+					queryErr:                       tt.queryErr,
+					queryErrAfter:                  1,
+					platformsByPtr:                 &queriedPlatforms,
+				},
+				schedulerSnapshot: &SchedulerSnapshotService{cache: &openAISnapshotCacheStub{
+					snapshotAccounts: []*Account{openAIAccount},
+				}},
+			}
+
+			result, err := svc.listSchedulableAccountsForOpenAIInterface(tt.ctxFn(), nil, AccountInterfaceCapabilityOpenAIChat)
+			reason, _ := classifyOpenAIAccountSelectFailure(err)
+			decision.setFailure(reason, "")
+
+			require.ErrorIs(t, err, tt.expectedErr)
+			require.Empty(t, queriedPlatforms)
+			require.Nil(t, result)
+			require.Equal(t, tt.expectedCause, decision.FailureReason)
+		})
+	}
+}
+
+func TestClassifyOpenAIAccountSelectFailure_KiroQueueReasons(t *testing.T) {
+	tests := []struct {
+		err    error
+		reason string
+	}{
+		{err: ErrKiroAccountQueueTooLong, reason: "kiro_account_queue_full"},
+		{err: ErrKiroAccountQueueTimeout, reason: "kiro_account_queue_timeout"},
+	}
+	for _, tt := range tests {
+		reason, detail := classifyOpenAIAccountSelectFailure(tt.err)
+		require.Equal(t, tt.reason, reason)
+		require.Equal(t, tt.err.Error(), detail)
+	}
+}
+
+func canceledContextForSchedulerTest() context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	return ctx
+}
+
+func expiredContextForSchedulerTest() context.Context {
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	return ctx
+}
+
+func TestOpenAIGatewayService_ListSchedulableAccountsForOpenAIInterface_DoesNotMergeKiroForImageOrCompact(t *testing.T) {
+	ctx := context.Background()
+	openAIAccount := &Account{ID: 41101, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, Concurrency: 1, Priority: 0}
+	kiroAccount := Account{ID: 41102, Platform: PlatformKiro, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, Concurrency: 1, Priority: 1}
+	svc := &OpenAIGatewayService{
+		accountRepo:       schedulerTestOpenAIAccountRepo{accounts: []Account{*openAIAccount, kiroAccount}},
+		schedulerSnapshot: &SchedulerSnapshotService{cache: &openAISnapshotCacheStub{snapshotAccounts: []*Account{openAIAccount}}},
+	}
+
+	for _, capability := range []AccountInterfaceCapability{AccountInterfaceCapabilityOpenAIImages, AccountInterfaceCapabilityOpenAICompact, AccountInterfaceCapabilityOpenAIWebSocket, AccountInterfaceCapabilityOpenAIPrevious} {
+		accounts, err := svc.listSchedulableAccountsForOpenAIInterface(ctx, nil, capability)
+		require.NoError(t, err)
+		require.Len(t, accounts, 1, string(capability))
+		require.Equal(t, PlatformOpenAI, accounts[0].Platform, string(capability))
+	}
+}
+
+func TestOpenAIGatewayService_SelectAccountWithSchedulerForFireFlyPreferredImages_ImagesSnapshotMissFallsBackToFireFlyDB(t *testing.T) {
+	resetOpenAIAdvancedSchedulerSettingCacheForTest()
+
+	ctx := context.Background()
+	groupID := int64(12021)
+	login := &Account{
+		ID:          1202101,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeWeb,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 1,
+		Priority:    0,
+		GroupIDs:    []int64{groupID},
+		Extra: map[string]any{
+			openAIOAuthWebBackendEnabledExtraKey: true,
+		},
+	}
+	fireFly := Account{
+		ID:          1202102,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeFireFly,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 1,
+		Priority:    0,
+		GroupIDs:    []int64{groupID},
+	}
+	snapshotCache := &openAISnapshotCacheStub{
+		snapshotAccountsByCapability: map[AccountInterfaceCapability][]*Account{
+			AccountInterfaceCapabilityText: {login},
+		},
+	}
+	svc := &OpenAIGatewayService{
+		accountRepo:        schedulerGroupAwareOpenAIAccountRepo{schedulerTestOpenAIAccountRepo{accounts: []Account{fireFly}}},
+		cache:              &schedulerTestGatewayCache{},
+		cfg:                &config.Config{Gateway: config.GatewayConfig{Scheduling: config.GatewaySchedulingConfig{LoadBatchEnabled: false}}},
+		schedulerSnapshot:  &SchedulerSnapshotService{cache: snapshotCache, accountRepo: schedulerGroupAwareOpenAIAccountRepo{schedulerTestOpenAIAccountRepo{accounts: []Account{fireFly}}}},
+		concurrencyService: NewConcurrencyService(schedulerTestConcurrencyCache{}),
+	}
+
+	selection, decision, err := svc.SelectAccountWithSchedulerForFireFlyPreferredImages(ctx, &groupID, "", "gpt-image-2", nil, OpenAIImagesCapabilityBasic)
+
+	require.NoError(t, err)
+	require.NotNil(t, selection)
+	require.NotNil(t, selection.Account)
+	require.Equal(t, fireFly.ID, selection.Account.ID)
+	require.False(t, decision.WarmPoolTried)
+	require.NotEmpty(t, snapshotCache.seenBuckets)
+	require.Equal(t, AccountInterfaceCapabilityOpenAIImages, snapshotCache.seenBuckets[0].Capability)
+	for _, bucket := range snapshotCache.seenBuckets {
+		require.NotEqual(t, AccountInterfaceCapabilityText, bucket.Capability)
+	}
+	require.NotEmpty(t, snapshotCache.setBuckets)
+	require.Equal(t, AccountInterfaceCapabilityOpenAIImages, snapshotCache.setBuckets[0].Capability)
+}
+
+func TestOpenAIGatewayService_SelectAccountWithSchedulerForEndpoint_ResponsesDoesNotUseImagesSnapshot(t *testing.T) {
+	resetOpenAIAdvancedSchedulerSettingCacheForTest()
+
+	ctx := context.Background()
+	groupID := int64(12022)
+	fireFly := &Account{
+		ID:          1202201,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeFireFly,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 1,
+		Priority:    0,
+		GroupIDs:    []int64{groupID},
+	}
+	chat := Account{
+		ID:          1202202,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeAPIKey,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 1,
+		Priority:    0,
+		GroupIDs:    []int64{groupID},
+		Extra: map[string]any{
+			"openai_capabilities": []any{"responses"},
+		},
+	}
+	snapshotCache := &openAISnapshotCacheStub{
+		snapshotAccountsByCapability: map[AccountInterfaceCapability][]*Account{
+			AccountInterfaceCapabilityOpenAIImages: {fireFly},
+		},
+	}
+	svc := &OpenAIGatewayService{
+		accountRepo:        schedulerGroupAwareOpenAIAccountRepo{schedulerTestOpenAIAccountRepo{accounts: []Account{chat}}},
+		cache:              &schedulerTestGatewayCache{},
+		cfg:                &config.Config{Gateway: config.GatewayConfig{Scheduling: config.GatewaySchedulingConfig{LoadBatchEnabled: false}}},
+		schedulerSnapshot:  &SchedulerSnapshotService{cache: snapshotCache, accountRepo: schedulerGroupAwareOpenAIAccountRepo{schedulerTestOpenAIAccountRepo{accounts: []Account{chat}}}},
+		concurrencyService: NewConcurrencyService(schedulerTestConcurrencyCache{}),
+	}
+
+	selection, _, err := svc.SelectAccountWithSchedulerForEndpoint(ctx, &groupID, "", "", "gpt-4.1", nil, OpenAIUpstreamTransportAny, OpenAIEndpointCapabilityResponses)
+
+	require.NoError(t, err)
+	require.NotNil(t, selection)
+	require.NotNil(t, selection.Account)
+	require.Equal(t, chat.ID, selection.Account.ID)
+	require.NotEqual(t, AccountTypeFireFly, selection.Account.Type)
+	require.NotEmpty(t, snapshotCache.seenBuckets)
+	require.Equal(t, AccountInterfaceCapabilityOpenAIResponses, snapshotCache.seenBuckets[0].Capability)
+	for _, bucket := range snapshotCache.seenBuckets {
+		require.NotEqual(t, AccountInterfaceCapabilityOpenAIImages, bucket.Capability)
+	}
+	require.NotEmpty(t, snapshotCache.setBuckets)
+	require.Equal(t, AccountInterfaceCapabilityOpenAIResponses, snapshotCache.setBuckets[0].Capability)
+}
+
+func TestOpenAIGatewayService_SelectAccountWithScheduler_DefaultDisabledUsesLegacyLoadAwareness(t *testing.T) {
+	resetOpenAIAdvancedSchedulerSettingCacheForTest()
+
+	ctx := context.Background()
+	groupID := int64(10106)
+	accounts := []Account{
+		{
+			ID:          36001,
+			Platform:    PlatformOpenAI,
+			Type:        AccountTypeAPIKey,
+			Status:      StatusActive,
+			Schedulable: true,
+			Concurrency: 1,
+			Priority:    5,
+		},
+		{
+			ID:          36002,
+			Platform:    PlatformOpenAI,
+			Type:        AccountTypeAPIKey,
+			Status:      StatusActive,
+			Schedulable: true,
+			Concurrency: 1,
+			Priority:    0,
+		},
+	}
 	cfg := &config.Config{}
 	cfg.Gateway.Scheduling.LoadBatchEnabled = false
 	cache := &schedulerTestGatewayCache{}
@@ -776,9 +990,9 @@ func TestOpenAIGatewayService_ListSchedulableAccountsForOpenAIInterface_UsesOpen
 		concurrencyService: NewConcurrencyService(schedulerTestConcurrencyCache{}),
 	}
 
-			result, err := svc.listSchedulableAccountsForOpenAIInterface(tt.ctxFn(), nil, AccountInterfaceCapabilityOpenAIChat)
-			reason, _ := classifyOpenAIAccountSelectFailure(err)
-			decision.setFailure(reason, "")
+	store := svc.getOpenAIWSStateStore()
+	require.NoError(t, store.BindResponseAccount(ctx, groupID, "resp_disabled_001", 36001, time.Hour))
+	require.False(t, svc.isOpenAIAdvancedSchedulerEnabled(ctx))
 
 	selection, decision, err := svc.SelectAccountWithScheduler(
 		ctx,

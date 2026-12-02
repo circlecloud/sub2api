@@ -21,6 +21,68 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func TestOpenAIGatewayServiceForwardImages_APIKeyOutputDimensions(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, stream := range []bool{false, true} {
+		for _, remoteOnly := range []bool{false, true} {
+			for _, size := range []string{"", "auto", "1024x1024"} {
+				t.Run(fmt.Sprintf("sse=%t/remote=%t/size=%s", stream, remoteOnly, size), func(t *testing.T) {
+					body := []byte(fmt.Sprintf(`{"model":"gpt-image-2","prompt":"draw","stream":%t}`, stream))
+					if size != "" {
+						body = []byte(fmt.Sprintf(`{"model":"gpt-image-2","prompt":"draw","size":%q,"stream":%t}`, size, stream))
+					}
+					rec := httptest.NewRecorder()
+					c, _ := gin.CreateTestContext(rec)
+					c.Request = httptest.NewRequest(http.MethodPost, openAIImagesGenerationsEndpoint, bytes.NewReader(body))
+					c.Request.Header.Set("Content-Type", "application/json")
+					item := fmt.Sprintf(`{"b64_json":%q,"size":"1024x1024"}`, encodeOpenAIImageTestWebPVP8X(3072, 2048))
+					if remoteOnly {
+						item = `{"url":"https://example.invalid/image.png"}`
+					}
+					payload, contentType := `{"data":[`+item+`]}`, "application/json"
+					if stream {
+						payload = "data: {\"type\":\"image_generation.completed\",\"item\":" + item + "}\n\ndata: [DONE]\n\n"
+						contentType = "text/event-stream"
+					}
+					svc := &OpenAIGatewayService{httpUpstream: &httpUpstreamRecorder{resp: &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {contentType}}, Body: io.NopCloser(strings.NewReader(payload))}}}
+					parsed, err := svc.ParseOpenAIImagesRequest(c, body)
+					require.NoError(t, err)
+					result, err := svc.ForwardImages(context.Background(), c, testOpenAIImageImagesAPIKeyAccount(nil), body, parsed, "")
+					require.NoError(t, err)
+					ApplyOpenAIImageBillingResolution(result)
+					ApplyOpenAIImageBillingResolution(result)
+					require.Equal(t, size, result.ImageInputSize)
+					require.Equal(t, 1, result.ImageCount)
+					if remoteOnly {
+						require.Empty(t, result.ImageOutputSize)
+						require.Contains(t, rec.Body.String(), "https://example.invalid/image.png")
+					} else {
+						require.Equal(t, "3072x2048", result.ImageOutputSize)
+						require.Equal(t, "4K", result.ImageSize)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestOpenAIResponsesImageResultSizes_PreservesUnknownPositions(t *testing.T) {
+	results := []openAIResponsesImageResult{
+		{Result: "invalid"},
+		{Result: encodeOpenAIImageTestWebPVP8X(1536, 1024), Size: "1024x1024"},
+		{Result: "invalid", Size: "4096x4096"},
+		{Result: "invalid"},
+	}
+	require.Equal(t, []string{"", "1536x1024", "4096x4096", ""}, openAIResponsesImageResultSizes(results))
+	require.Nil(t, openAIResponsesImageResultSizes(nil))
+}
+
+func TestLargestDisplayImageOutputSize(t *testing.T) {
+	require.Equal(t, "1920x1080", largestDisplayImageOutputSize([]string{"1600x900", "1920x1080", "1200x1000"}))
+	require.Equal(t, "1500x1000", largestDisplayImageOutputSize([]string{"1500x1000", "1200x1250"}))
+	require.Equal(t, "auto", largestDisplayImageOutputSize([]string{"auto", ""}))
+}
+
 func TestDetectOpenAIImageResultSize(t *testing.T) {
 	pngEncoded := encodeOpenAIImageTestPNG(t, 1672, 941)
 	jpegEncoded := encodeOpenAIImageTestJPEG(t, 640, 360)
@@ -109,6 +171,7 @@ func runOpenAIOAuthImageActualSizeTest(t *testing.T, stream bool) openAIOAuthIma
 		Credentials: map[string]any{
 			"access_token":       "token-123",
 			"chatgpt_account_id": "acct-123",
+			"plan_type":          "plus",
 		},
 	}
 	result, err := svc.ForwardImages(context.Background(), c, account, body, parsed, "")

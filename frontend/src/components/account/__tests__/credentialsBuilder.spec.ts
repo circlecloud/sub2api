@@ -29,9 +29,62 @@ import {
   protocolRuleSet,
   readPlanType,
   serializeHeaderOverrideRows,
+  serializeOpenAIEndpointCapabilities,
+  resolveOpenAIEndpointCapabilities,
+  isOpenAITextAsImageEligible,
   splitHeaderOverridesObject,
   validateHeaderOverrideRows
 } from '../credentialsBuilder'
+
+describe('explicit OpenAI endpoint capability serialization', () => {
+  it.each([
+    ['images_generations'],
+    ['images_edits'],
+    ['images_generations', 'images_edits'],
+    ['chat_completions', 'embeddings'],
+    ['images_generations', 'seedance'],
+    ['embeddings', 'images_edits'],
+    ['chat_completions', 'embeddings', 'images_generations', 'images_edits', 'seedance']
+  ].map(values => ({ values })))('serializes exact explicit sets regardless of length: %j', ({ values }) => {
+    expect(serializeOpenAIEndpointCapabilities(values)).toEqual(values)
+    expect(resolveOpenAIEndpointCapabilities(serializeOpenAIEndpointCapabilities(values))).toEqual(values)
+  })
+
+  it.each([['seedance'], ['seedance', 'future_endpoint']].map(values => ({ values })))('keeps extension-only selections explicitly disabled for known endpoints: %j', ({ values }) => {
+    const original = [...values]
+    const serialized = serializeOpenAIEndpointCapabilities(values)
+    expect(serialized).toEqual({
+      ...Object.fromEntries(values.map(value => [value, true])),
+      chat_completions: false, embeddings: false, images_generations: false, images_edits: false
+    })
+    expect(resolveOpenAIEndpointCapabilities(serialized)).toEqual(['seedance'])
+    expect(isOpenAITextAsImageEligible('openai', 'apikey', serialized)).toBe(false)
+    expect(values).toEqual(original)
+  })
+
+  it.each([['chat_completions', 'seedance'], ['embeddings', 'future_endpoint'], ['seedance', ' IMAGES_EDITS ']].map(values => ({ values })))('preserves configured subsets and image permissions: %j', ({ values }) => {
+    const serialized = serializeOpenAIEndpointCapabilities(values)
+    expect(serialized).toEqual(values)
+    expect(resolveOpenAIEndpointCapabilities(serialized)).toEqual(resolveOpenAIEndpointCapabilities(values))
+    expect(serialized).not.toBe(values)
+  })
+
+  it.each([['seedance'], { seedance: true }, { seedance: true, images_edits: false }].map(raw => ({ raw })))('recognizes explicit stored Seedance without inheriting defaults: %j', ({ raw }) => {
+    expect(resolveOpenAIEndpointCapabilities(raw)).toEqual(['seedance'])
+    expect(isOpenAITextAsImageEligible('openai', 'apikey', raw)).toBe(false)
+  })
+
+  it('preserves explicit Seedance disablement', () => {
+    expect(resolveOpenAIEndpointCapabilities({ seedance: false })).toEqual([])
+  })
+
+  it('keeps the backend four-capability defaults and explicit all-false map distinct', () => {
+    const defaults = ['chat_completions', 'embeddings', 'images_generations', 'images_edits']
+    expect(resolveOpenAIEndpointCapabilities(undefined)).toEqual(defaults)
+    expect(resolveOpenAIEndpointCapabilities(['future_endpoint'])).toEqual(defaults)
+    expect(resolveOpenAIEndpointCapabilities(serializeOpenAIEndpointCapabilities([]))).toEqual([])
+  })
+})
 
 describe('applyInterceptWarmup', () => {
   it('create + enabled=true: should set intercept_warmup_requests to true', () => {

@@ -1526,10 +1526,10 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		}
 	}
 	if req.OpenAICodexUserAgent != nil {
-		normalized := strings.TrimSpace(*req.OpenAICodexUserAgent)
-		req.OpenAICodexUserAgent = &normalized
-		// 仅做长度上限保护，不限制具体格式（运维需要可自由调整 codex 版本号）
-		if len(normalized) > 512 {
+		// Preserve the original bytes for the service's HTTP-header validation.
+		// Trimming here would hide leading/trailing CR, LF, VT, or FF.
+		// Keep the existing length limit on the normalized value.
+		if len(strings.TrimSpace(*req.OpenAICodexUserAgent)) > 512 {
 			response.Error(c, http.StatusBadRequest, "openai_codex_user_agent must be at most 512 characters")
 			return
 		}

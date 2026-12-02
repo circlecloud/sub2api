@@ -326,6 +326,19 @@ func (t *FirstByteTracker) applyOpenAITiming(result *OpenAIForwardResult) {
 	result.StreamFirstEventMs = stream
 }
 
+func (t *FirstByteTracker) applyImageTiming(result *OpenAIImageResult) {
+	if t == nil || result == nil {
+		return
+	}
+	result.FirstByteMs = t.Value()
+	first, stream := t.OutputLatencies()
+	if first != nil {
+		result.FirstTokenMs = first
+	}
+	result.StreamFirstEventMs = stream
+	result.Duration = t.Duration()
+}
+
 func (t *FirstByteTracker) Duration() time.Duration {
 	if t == nil {
 		return 0

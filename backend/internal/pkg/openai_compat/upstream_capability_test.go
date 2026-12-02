@@ -64,6 +64,30 @@ func TestShouldUseResponsesAPI(t *testing.T) {
 	}
 }
 
+func TestShouldProbeResponsesSupport(t *testing.T) {
+	tests := []struct {
+		name  string
+		extra map[string]any
+		want  bool
+	}{
+		{"nil extra uses auto probing", nil, true},
+		{"missing mode uses auto probing", map[string]any{}, true},
+		{"explicit auto probes", map[string]any{ExtraKeyResponsesMode: string(ResponsesSupportModeAuto)}, true},
+		{"invalid mode probes", map[string]any{ExtraKeyResponsesMode: "invalid"}, true},
+		{"wrong type probes", map[string]any{ExtraKeyResponsesMode: true}, true},
+		{"force responses skips probe", map[string]any{ExtraKeyResponsesMode: string(ResponsesSupportModeForceResponses)}, false},
+		{"force chat completions skips probe", map[string]any{ExtraKeyResponsesMode: string(ResponsesSupportModeForceChatCompletions)}, false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ShouldProbeResponsesSupport(tc.extra); got != tc.want {
+				t.Errorf("ShouldProbeResponsesSupport(%v) = %v, want %v", tc.extra, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestNormalizeResponsesSupportMode(t *testing.T) {
 	tests := []struct {
 		name string

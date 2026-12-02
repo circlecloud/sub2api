@@ -418,12 +418,18 @@ export interface OpenAIImageBackendModelMappingSettings {
 export type OpenAIWebBackendModelMappingSettings = OpenAIImageBackendModelMappingSettings;
 
 export interface OpenAIImageBackendConfig {
+  timezone: string;
   prompt_max_length: number;
   poll_timeout_seconds: number;
   poll_min_interval_seconds: number;
 }
 
 export type OpenAIWebBackendConfig = OpenAIImageBackendConfig;
+
+export interface OpenAIImageResponsesModelMappingSettings {
+  default_model: string;
+  model_mapping: Record<string, string>;
+}
 
 export interface OpenAIStreamRectifierAdaptiveSettings {
   window_seconds: number;
@@ -804,6 +810,9 @@ export interface SystemSettings {
   openai_responses_developer_prefix_models: string[];
   openai_free_model_ids: string[];
   openai_paid_model_ids: string[];
+  openai_image_stream_keepalive_enabled: boolean;
+  openai_image_stream_keepalive_interval_seconds: number;
+  openai_login_image_request_cooldown_seconds: number;
   openai_scheduling_mode: 'default' | 'lru' | 'single_first' | 'load_balance' | 'subscription_priority';
   openai_subscription_priority_reset_enabled: boolean;
   openai_subscription_priority_expiry_enabled: boolean;
@@ -812,6 +821,9 @@ export interface SystemSettings {
   openai_sticky_session_renewal_seconds: number;
   openai_web_backend_model_mapping?: OpenAIWebBackendModelMappingSettings;
   openai_web_backend_config?: OpenAIWebBackendConfig;
+  openai_image_backend_model_mapping: OpenAIImageBackendModelMappingSettings;
+  openai_image_backend_config: OpenAIImageBackendConfig;
+  openai_image_responses_model_mapping: OpenAIImageResponsesModelMappingSettings;
   openai_warm_pool_enabled: boolean;
   openai_sticky_session_no_slot_action: "wait" | "switch_account" | "exceed_concurrency";
   openai_warm_pool_bucket_target_size: number;
@@ -953,6 +965,9 @@ export interface OpenAISettings {
   openai_responses_developer_prefix_models: string[];
   openai_free_model_ids: string[];
   openai_paid_model_ids: string[];
+  openai_image_stream_keepalive_enabled: boolean;
+  openai_image_stream_keepalive_interval_seconds: number;
+  openai_login_image_request_cooldown_seconds: number;
   openai_scheduling_mode: 'default' | 'lru' | 'single_first' | 'load_balance' | 'subscription_priority';
   openai_subscription_priority_reset_enabled: boolean;
   openai_subscription_priority_expiry_enabled: boolean;
@@ -961,6 +976,9 @@ export interface OpenAISettings {
   openai_sticky_session_renewal_seconds: number;
   openai_web_backend_model_mapping?: OpenAIWebBackendModelMappingSettings;
   openai_web_backend_config?: OpenAIWebBackendConfig;
+  openai_image_backend_model_mapping: OpenAIImageBackendModelMappingSettings;
+  openai_image_backend_config: OpenAIImageBackendConfig;
+  openai_image_responses_model_mapping: OpenAIImageResponsesModelMappingSettings;
   openai_warm_pool_enabled: boolean;
   openai_sticky_session_no_slot_action: "wait" | "switch_account" | "exceed_concurrency";
   openai_warm_pool_bucket_target_size: number;
