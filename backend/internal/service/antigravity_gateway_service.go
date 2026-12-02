@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -642,8 +643,7 @@ func prepareAntigravityGeminiTestRequest(model, prompt string, options AccountTe
 		payload["systemInstruction"] = map[string]any{
 			"parts": []map[string]any{{"text": antigravity.GetDefaultIdentityPatch()}},
 		}
-		payloadBytes, _ := json.Marshal(payload)
-		return s.wrapV1InternalRequest(projectID, model, payloadBytes)
+		return json.Marshal(payload)
 	}
 
 	payload := map[string]any{
@@ -712,7 +712,24 @@ func prepareAntigravityClaudeTestRequest(mappedModel, prompt string, options Acc
 		MaxTokens: accountTestOutputTokens(options, antigravityTestMaxOutputTokens),
 		Stream:    false,
 	}
-	return antigravity.TransformClaudeToGemini(claudeReq, projectID, mappedModel)
+	body, err := antigravity.TransformClaudeToGemini(claudeReq, "", mappedModel)
+	if err != nil {
+		return nil, err
+	}
+	var request antigravity.V1InternalRequest
+	if err := json.Unmarshal(body, &request); err != nil {
+		return nil, err
+	}
+	// The translator treats this literal as a placeholder; test messages are literal input.
+	if input.Text(antigravityTestPrompt(prompt)) == "(no content)" {
+		text := antigravity.GeminiPart{Text: input.Text(antigravityTestPrompt(prompt))}
+		if len(request.Request.Contents) == 0 {
+			request.Request.Contents = []antigravity.GeminiContent{{Role: "user", Parts: []antigravity.GeminiPart{text}}}
+		} else {
+			request.Request.Contents[0].Parts = append([]antigravity.GeminiPart{text}, request.Request.Contents[0].Parts...)
+		}
+	}
+	return json.Marshal(request.Request)
 }
 
 func (s *AntigravityGatewayService) getClaudeTransformOptions(ctx context.Context) antigravity.TransformOptions {
@@ -740,8 +757,40 @@ func antigravityTestPrompt(prompt string) string {
 	return defaultGeminiTextTestPrompt
 }
 
-// extractContentFromSSEResponse 从 SSE 流式响应中提取文本和内联图片
-func extractContentFromSSEResponse(respBody []byte) (string, []TestConnectionImage) {
+// antigravityTestResponseError preserves a bounded, content-free failure code
+// across the shared connection-test and intelligence sampling path.
+type antigravityTestResponseError struct {
+	code, message string
+}
+
+func (e *antigravityTestResponseError) Error() string { return e.message }
+
+func extractAntigravityTestResult(body []byte, model string, options AccountTestOptions) (*TestConnectionResult, error) {
+	text, images, err := extractContentFromSSEResponse(body, options)
+	imageModel := isImageGenerationModel(model)
+	if err != nil {
+		var responseErr *antigravityTestResponseError
+		if imageModel && errors.As(err, &responseErr) && responseErr.code == "missing_text" {
+			return nil, &antigravityTestResponseError{code: "missing_image", message: "No images returned from API"}
+		}
+		return nil, err
+	}
+	if imageModel && len(images) == 0 {
+		return nil, &antigravityTestResponseError{code: "missing_image", message: "No images returned from API"}
+	}
+	return &TestConnectionResult{Text: text, Images: images, MappedModel: model}, nil
+}
+
+// extractContentFromSSEResponse 从 SSE 流式响应中提取可见文本和内联图片，并检查错误及空输出。
+func extractContentFromSSEResponse(respBody []byte, opts ...AccountTestOptions) (string, []TestConnectionImage, error) {
+	if len(bytes.TrimSpace(respBody)) == 0 {
+		return "", nil, &antigravityTestResponseError{code: "missing_text", message: "上游返回空响应"}
+	}
+	if json.Valid(respBody) {
+		var compact bytes.Buffer
+		_ = json.Compact(&compact, respBody)
+		respBody = compact.Bytes()
+	}
 	var texts []string
 	var images []TestConnectionImage
 	var finishReason, blockReason string
@@ -818,7 +867,10 @@ func extractContentFromSSEResponse(respBody []byte) (string, []TestConnectionIma
 				if inlineData, ok := partMap["inlineData"].(map[string]any); ok {
 					mimeType, _ := inlineData["mimeType"].(string)
 					b64Data, _ := inlineData["data"].(string)
-					if strings.HasPrefix(strings.ToLower(mimeType), "image/") && b64Data != "" {
+					if strings.HasPrefix(strings.ToLower(strings.TrimSpace(mimeType)), "image/") {
+						if decoded, err := base64.StdEncoding.Strict().DecodeString(b64Data); err != nil || len(decoded) == 0 {
+							return "", nil, &antigravityTestResponseError{code: "invalid_response", message: "上游响应包含无效图片"}
+						}
 						images = append(images, TestConnectionImage{
 							ImageURL: fmt.Sprintf("data:%s;base64,%s", mimeType, b64Data),
 							MimeType: mimeType,

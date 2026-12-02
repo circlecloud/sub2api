@@ -437,6 +437,7 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 				result, err = h.geminiCompatService.ForwardAsChatCompletions(c.Request.Context(), c, account, forwardBody)
 			} else if shouldUseAntigravityCompat(account) {
 				setActualUpstreamEndpoint(c, EndpointAntigravityGenerateContent)
+				result, err = h.antigravityForwarder(account).ForwardAsChatCompletions(antigravityForwardContext(c.Request.Context(), account, apiKey.GroupID), c, account, forwardBody, parsedReq)
 			} else if account.Platform == service.PlatformKiro && h.kiroGatewayService != nil {
 				result, err = h.kiroGatewayService.ForwardAsChatCompletions(service.WithKiroCacheKey(c.Request.Context(), sessionHash), c, account, forwardBody, parsedReq)
 			} else {

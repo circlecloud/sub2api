@@ -458,6 +458,7 @@ const onTriggerKeyDown = () => {
 }
 
 const onDropdownKeyDown = (e: KeyboardEvent) => {
+  if (e.key === 'Escape') e.stopPropagation()
   if (e.isComposing) return
   switch (e.key) {
     case 'ArrowDown':

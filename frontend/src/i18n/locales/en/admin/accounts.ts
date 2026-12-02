@@ -361,6 +361,9 @@ export default {
         upstream: 'Upstream',
         upstreamDesc: 'Connect via Base URL + API Key'
       },
+      antigravityRequestMode: 'Request mode',
+      antigravityRequestModeDefault: 'Default',
+      antigravityRequestModeIDE: 'IDE',
       antigravityProjectIdLabel: 'GCP Project ID (optional)',
       antigravityProjectIdPlaceholder: 'your-gcp-project-id',
       antigravityProjectIdHint:

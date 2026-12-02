@@ -1,0 +1,12 @@
+{
+  "model": "gemini-3.8-flash-high",
+  "max_tokens": 32768,
+  "system": [{"type":"text","text":"caller first"},{"type":"text","text":"caller second"}],
+  "tools": [{"name":"view_file","description":"Read a file","input_schema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false,"$schema":"https://json-schema.org/draft/2020-12/schema"}}],
+  "messages": [
+    {"role":"user","content":"first question"},
+    {"role":"assistant","content":[{"type":"thinking","thinking":"internal reasoning"},{"type":"text","text":"visible answer","signature":"EsgKCsUKQUJDRA=="},{"type":"tool_use","id":"toolu_1","name":"view_file","input":{"path":"/tmp/x"}}]},
+    {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"file body"}]},
+    {"role":"user","content":"follow up"}
+  ]
+}

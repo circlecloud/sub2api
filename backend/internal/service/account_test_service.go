@@ -260,22 +260,31 @@ func normalizeGrokAccountTestMode(mode string) string {
 
 // AccountTestService handles account testing operations
 type AccountTestService struct {
-	accountRepo               AccountRepository
-	geminiTokenProvider       *GeminiTokenProvider
-	claudeTokenProvider       *ClaudeTokenProvider
-	grokTokenProvider         *GrokTokenProvider
-	antigravityGatewayService *AntigravityGatewayService
-	httpUpstream              HTTPUpstream
-	cfg                       *config.Config
-	settingService            *SettingService
-	tlsFPProfileService       *TLSFingerprintProfileService
-	modelMetadataRegistryMu   sync.Mutex
-	modelMetadataRegistry     map[string]modelsDevProvider
-	modelMetadataRegistryAt   time.Time
-	pluginManager             *PluginManager
-	openaiGatewayService      *OpenAIGatewayService
-	agentIdentityTaskMu       sync.Mutex
-	agentIdentityWS           agentIdentityWSConnectionInvalidator
+	fireFlyAdobeAuth             *FireFlyAdobeAuthService
+	fireFlyAdobeCredits          *FireFlyAdobeCreditsService
+	accountRepo                  AccountRepository
+	geminiTokenProvider          *GeminiTokenProvider
+	claudeTokenProvider          *ClaudeTokenProvider
+	grokTokenProvider            *GrokTokenProvider
+	antigravityGatewayService    *AntigravityGatewayService
+	antigravityIDEGatewayService *AntigravityIDEGatewayService
+	antigravityIDETokenProvider  *AntigravityIDETokenProvider
+	antigravityIDEManagement     *AntigravityIDEManagement
+	kiroGatewayService           *KiroGatewayService
+	rateLimitService             *RateLimitService
+	httpUpstream                 HTTPUpstream
+	openAITokenProvider          *OpenAITokenProvider
+	proxyResolver                *ProxyResolver
+	cfg                          *config.Config
+	settingService               *SettingService
+	tlsFPProfileService          *TLSFingerprintProfileService
+	modelMetadataRegistryMu      sync.Mutex
+	modelMetadataRegistry        map[string]modelsDevProvider
+	modelMetadataRegistryAt      time.Time
+	pluginManager                *PluginManager
+	openaiGatewayService         *OpenAIGatewayService
+	agentIdentityTaskMu          sync.Mutex
+	agentIdentityWS              agentIdentityWSConnectionInvalidator
 	// grokWSDialer is optional; realtime account tests use the default OpenAI-style
 	// WS dialer when nil (supports proxy + coder/websocket handshake).
 	grokWSDialer openAIWSClientDialer
@@ -3007,7 +3016,39 @@ func (s *AccountTestService) testGeminiAccountConnection(c *gin.Context, account
 
 // routeAntigravityTest 路由 Antigravity 账号的测试请求。
 // APIKey 类型走原生协议（与 gateway_handler 路由一致），OAuth/Upstream 走 CRS 中转。
-func (s *AccountTestService) routeAntigravityTest(c *gin.Context, account *Account, modelID string, prompt string) error {
+func (s *AccountTestService) routeAntigravityTest(c *gin.Context, account *Account, modelID string, prompt string, opts ...AccountTestOptions) error {
+	options := firstAccountTestOptions(opts)
+	input, err := prepareAccountTestTextInput(prompt, options)
+	if err != nil {
+		return s.sendErrorAndEnd(c, err.Error())
+	}
+	options.textInput = input
+	opts = []AccountTestOptions{options}
+	settings := s.settingService
+	if settings == nil && s.antigravityGatewayService != nil {
+		settings = s.antigravityGatewayService.settingService
+	}
+	account, err = hydrateAntigravityModelDefaults(c.Request.Context(), settings, account)
+	if err != nil {
+		return s.sendErrorAndEnd(c, err.Error())
+	}
+	if account.UsesAntigravityIDE() {
+		modelID = antigravityIDEConnectionTestModel(modelID)
+	} else {
+		modelID = antigravityConnectionTestModel(modelID)
+	}
+	mappedModel := ""
+	if account.UsesAntigravityIDE() {
+		mappedModel, err = resolveAntigravityIDECallModel(account, modelID, options.antigravityIDERoute)
+		if err != nil {
+			return s.sendErrorAndEnd(c, err.Error())
+		}
+	} else {
+		mappedModel = mapAntigravityModel(account, modelID)
+	}
+	if mappedModel == "" {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("model %s not in whitelist", modelID))
+	}
 	if account.Type == AccountTypeAPIKey {
 		if _, err := accountTestGeminiImageConfig(mappedModel, options); err != nil {
 			return s.sendErrorAndEnd(c, err.Error())
@@ -3029,8 +3070,11 @@ func (s *AccountTestService) testAntigravityAccountConnection(c *gin.Context, ac
 	ctx := c.Request.Context()
 
 	testModelID := antigravityConnectionTestModel(modelID)
+	if account.UsesAntigravityIDE() {
+		testModelID = antigravityIDEConnectionTestModel(modelID)
+	}
 
-	if s.antigravityGatewayService == nil {
+	if account.UsesAntigravityIDE() && s.antigravityIDEGatewayService == nil || !account.UsesAntigravityIDE() && s.antigravityGatewayService == nil {
 		return s.sendErrorAndEnd(c, "Antigravity gateway service not configured")
 	}
 
@@ -3045,7 +3089,13 @@ func (s *AccountTestService) testAntigravityAccountConnection(c *gin.Context, ac
 	s.sendEvent(c, TestEvent{Type: "test_start", Model: testModelID})
 
 	// 调用 AntigravityGatewayService.TestConnectionWithPrompt（复用协议转换逻辑）
-	result, err := s.antigravityGatewayService.TestConnectionWithPrompt(ctx, account, testModelID, prompt)
+	var result *TestConnectionResult
+	var err error
+	if account.UsesAntigravityIDE() {
+		result, err = s.antigravityIDEGatewayService.TestConnectionWithPrompt(ctx, account, testModelID, prompt, opts...)
+	} else {
+		result, err = s.antigravityGatewayService.TestConnectionWithPrompt(ctx, account, testModelID, prompt, opts...)
+	}
 	if err != nil {
 		var responseErr *antigravityTestResponseError
 		if errors.As(err, &responseErr) {

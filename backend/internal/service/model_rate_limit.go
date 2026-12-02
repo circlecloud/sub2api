@@ -165,6 +165,9 @@ func OpenAIImagesEndpointFromContext(ctx context.Context) bool {
 }
 
 func resolveFinalAntigravityModelKey(ctx context.Context, account *Account, requestedModel string) string {
+	if account.UsesAntigravityIDE() {
+		return resolveAntigravityIDEUpstreamModel(account, requestedModel)
+	}
 	modelKey := mapAntigravityModel(account, requestedModel)
 	if modelKey == "" {
 		return ""

@@ -848,6 +848,7 @@ func (s *AccountTestService) fetchUpstreamModelList(ctx context.Context, account
 func (s *AccountTestService) fetchUpstreamModelListWithObservation(ctx context.Context, account *Account) (*upstreamModelListFetchResult, error) {
 	started := time.Now().UTC()
 	if s != nil && account != nil && account.Platform == PlatformAntigravity && account.Type == AccountTypeOAuth {
+		baseURL := resolveAntigravityModelListBaseURL(account)
 		models, body, err := s.fetchAntigravityOAuthUpstreamModelsFromURL(ctx, account, baseURL)
 		result := &upstreamModelListFetchResult{Models: models, Body: body}
 		if err == nil {
@@ -1430,9 +1431,13 @@ func (s *AccountTestService) buildGeminiUpstreamModelsRequest(ctx context.Contex
 }
 
 func (s *AccountTestService) fetchAntigravityOAuthUpstreamModels(ctx context.Context, account *Account) ([]string, []byte, error) {
+	return s.fetchAntigravityOAuthUpstreamModelsFromURL(ctx, account, resolveAntigravityModelListBaseURL(account))
 }
 
 func (s *AccountTestService) fetchAntigravityOAuthUpstreamModelsFromURL(ctx context.Context, account *Account, baseURL string) ([]string, []byte, error) {
+	if account.UsesAntigravityIDE() {
+		return s.fetchAntigravityIDEUpstreamModels(ctx, account, baseURL)
+	}
 	if s.antigravityGatewayService == nil || s.antigravityGatewayService.GetTokenProvider() == nil {
 		return nil, nil, newUpstreamModelSyncConfigError("Antigravity token provider is not configured", nil)
 	}

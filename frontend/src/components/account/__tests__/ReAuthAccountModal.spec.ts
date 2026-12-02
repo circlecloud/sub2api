@@ -1,3 +1,5 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { adminAPI } from '@/api/admin'
 import { flushPromises, mount } from '@vue/test-utils'
 import ReAuthAccountModal from '../ReAuthAccountModal.vue'
 import type { Account } from '@/types'
@@ -11,6 +13,10 @@ const { updateAccount, clearError, showSuccess, showError } = vi.hoisted(() => (
 
 vi.mock('@/api/admin', () => ({
   adminAPI: {
+    antigravity: {
+      generateAuthUrl: vi.fn().mockResolvedValue({ auth_url: 'https://auth.example', session_id: 'ag-session', state: 'ag-state' }),
+      exchangeCode: vi.fn().mockResolvedValue({ access_token: 'ag-access' })
+    },
     accounts: {
       update: updateAccount,
       clearError
@@ -71,6 +77,45 @@ function makeAccount(overrides: Partial<Account>): Account {
 }
 
 describe('ReAuthAccountModal', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    updateAccount.mockResolvedValue({})
+    clearError.mockResolvedValue({})
+  })
+
+  it.each([undefined, 'default', 'ide'] as const)('inherits Antigravity request mode %s during reauthorization', async mode => {
+    const account = makeAccount({
+      platform: 'antigravity', proxy_id: 7,
+      extra: { keep_me: true, ...(mode ? { antigravity_request_mode: mode } : {}) }
+    })
+    const wrapper = mount(ReAuthAccountModal, {
+      props: { show: true, account },
+      global: { stubs: {
+        BaseDialog: { template: '<div><slot /><slot name="footer" /></div>' },
+        Icon: true,
+        OAuthAuthorizationFlow: {
+          template: '<div />',
+          data: () => ({ authCode: 'code', oauthState: '' }),
+          methods: { reset() { this.authCode = '' } }
+        }
+      } }
+    })
+    const setup = (wrapper.vm as any).$.setupState
+    await setup.handleGenerateUrl()
+    expect(adminAPI.antigravity.generateAuthUrl).toHaveBeenLastCalledWith({
+      proxy_id: 7, ...(mode === 'ide' ? { request_mode: 'ide' } : {})
+    })
+    await setup.handleExchangeCode()
+    expect(adminAPI.antigravity.exchangeCode).toHaveBeenLastCalledWith({
+      code: 'code', session_id: 'ag-session', state: 'ag-state', proxy_id: 7,
+      ...(mode === 'ide' ? { request_mode: 'ide' } : {})
+    })
+    expect(updateAccount).toHaveBeenCalledWith(77, expect.objectContaining({ type: 'oauth', credentials: expect.objectContaining({ access_token: 'ag-access' }) }))
+    expect(updateAccount.mock.calls.at(-1)![1]).not.toHaveProperty('extra')
+    expect(account.extra?.keep_me).toBe(true)
+    wrapper.unmount()
+  })
+
   it('Kiro 重新授权直接显示统一授权组件并保存 credentials', async () => {
     updateAccount.mockResolvedValue({})
     clearError.mockResolvedValue({})

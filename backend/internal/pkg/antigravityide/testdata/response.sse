@@ -1,0 +1,10 @@
+: upstream heartbeat
+
+data: {"response":{"responseId":"fixture-response","modelVersion":"gemini-3.8-flash-high","candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"reason"}]}}],"usageMetadata":{"promptTokenCount":100,"cachedContentTokenCount":40,"candidatesTokenCount":2,"thoughtsTokenCount":3}}}
+
+data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"answer","thoughtSignature":"EsgKCsUKQUJDRA=="},{"functionCall":{"name":"view_file","args":{"value":9007199254740993},"id":"toolu_1"},"thoughtSignature":"EsgKCsUKQUJDRA=="}]},"finishReason":"STOP"}],"usageMetadata":{"candidatesTokenCount":7,"thoughtsTokenCount":5}}}
+
+data: {"response":{"usageMetadata":{"promptTokenCount":100,"cachedContentTokenCount":0,"candidatesTokenCount":8,"thoughtsTokenCount":5,"totalTokenCount":113}}}
+
+data: [DONE]
+

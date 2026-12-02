@@ -428,7 +428,14 @@ func accountMappedModelsFrom(accounts []Account, model string) []string {
 	var seen map[string]struct{}
 	var out []string
 	for i := range accounts {
-		mapped, matched := accounts[i].ResolveMappedModel(model)
+		var mapped string
+		var matched bool
+		if accounts[i].UsesAntigravityIDE() {
+			mapped = resolveAntigravityIDEUpstreamModel(&accounts[i], model)
+			matched = mapped != ""
+		} else {
+			mapped, matched = accounts[i].ResolveMappedModel(model)
+		}
 		mapped = strings.TrimSpace(mapped)
 		if !matched || mapped == "" || mapped == model {
 			continue

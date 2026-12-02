@@ -2839,9 +2839,21 @@ func (s *GatewayService) isModelSupportedByAccountWithContext(ctx context.Contex
 		if s != nil {
 			settings = s.settingService
 		}
+		_, supported := settings.KiroResolveSupportedModel(ctx, account, requestedModel)
+		return supported
+	}
+	if account.IsOpenAIFireFly() {
+		return s.isFireFlyModelSupportedByAccount(ctx, requestedModel)
+	}
 	if IsOpenAIModelListAccount(account) {
 		return s.isOpenAIModelListModelSupportedByAccount(ctx, account, requestedModel)
 	}
+	if account.UsesAntigravityIDE() {
+		if strings.TrimSpace(requestedModel) == "" {
+			return true
+		}
+		_, err := ResolveAntigravityIDEModel(account, requestedModel)
+		return err == nil
 	}
 	if account.Platform == PlatformAntigravity {
 		if strings.TrimSpace(requestedModel) == "" {

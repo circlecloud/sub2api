@@ -1,0 +1,8 @@
+data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"hello ","futurePart":{"value":9007199254740993}}],"futureContent":"content-extension"},"futureCandidate":"first"}],"futureResponse":{"value":9007199254740993}}}
+
+data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"world"}]},"finishReason":"STOP","safetyRatings":[{"category":"HARM_CATEGORY_DANGEROUS_CONTENT","probability":"NEGLIGIBLE"}],"citationMetadata":{"citations":[{"startIndex":0,"endIndex":11,"uri":"https://example.test/reference"}]},"groundingMetadata":{"webSearchQueries":["fixture query"],"providerGrounding":{"value":9007199254740993}},"futureCandidate":"last"}],"usageMetadata":{"promptTokenCount":10,"cachedContentTokenCount":4,"candidatesTokenCount":5,"thoughtsTokenCount":3,"futureUsage":{"value":9007199254740993}},"modelVersion":"fixture-model","futureResponse":{"version":"last"}}}
+
+data: {"response":{"usageMetadata":{"cachedContentTokenCount":0,"thoughtsTokenCount":0,"totalTokenCount":15},"finalExtension":"tail"}}
+
+data: [DONE]
+

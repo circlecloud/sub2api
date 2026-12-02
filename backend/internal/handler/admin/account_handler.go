@@ -48,26 +48,39 @@ func NewOAuthHandler(oauthService *service.OAuthService) *OAuthHandler {
 
 // AccountHandler handles admin account management
 type AccountHandler struct {
-	claudeResetCredits      claudeResetReader
-	adminService            service.AdminService
-	oauthService            *service.OAuthService
-	openaiOAuthService      *service.OpenAIOAuthService
-	geminiOAuthService      *service.GeminiOAuthService
-	antigravityOAuthService *service.AntigravityOAuthService
-	grokOAuthService        service.GrokOAuthTokenService
-	rateLimitService        *service.RateLimitService
-	accountUsageService     *service.AccountUsageService
-	accountTestService      *service.AccountTestService
-	concurrencyService      *service.ConcurrencyService
-	crsSyncService          *service.CRSSyncService
-	sessionLimitCache       service.SessionLimitCache
-	rpmCache                service.RPMCache
-	tokenCacheInvalidator   service.TokenCacheInvalidator
-	grokImportProber        grokImportProber
-	upstreamBillingProbe    *service.UpstreamBillingProbeService
-	ollamaCloudUsage        *service.OllamaCloudUsageService
-	cfg                     *config.Config
-	opencodeGoUsage         *service.OpenCodeGoUsageService
+	claudeResetCredits          claudeResetReader
+	fireFlyAdobeAuth            *service.FireFlyAdobeAuthService
+	adminService                service.AdminService
+	oauthService                *service.OAuthService
+	openaiOAuthService          *service.OpenAIOAuthService
+	geminiOAuthService          *service.GeminiOAuthService
+	antigravityOAuthService     *service.AntigravityOAuthService
+	antigravityIDETokenProvider *service.AntigravityIDETokenProvider
+	grokOAuthService            service.GrokOAuthTokenService
+	rateLimitService            *service.RateLimitService
+	accountUsageService         *service.AccountUsageService
+	accountTestService          *service.AccountTestService
+	concurrencyService          *service.ConcurrencyService
+	proxyResolver               *service.ProxyResolver
+	crsSyncService              *service.CRSSyncService
+	sessionLimitCache           service.SessionLimitCache
+	rpmCache                    service.RPMCache
+	tokenCacheInvalidator       service.TokenCacheInvalidator
+	grokImportProber            grokImportProber
+	upstreamBillingProbe        *service.UpstreamBillingProbeService
+	ollamaCloudUsage            *service.OllamaCloudUsageService
+	cfg                         *config.Config
+	opencodeGoUsage             *service.OpenCodeGoUsageService
+	kiroModelService            kiroLiveModelService
+	settingService              *service.SettingService
+	intelligenceStore           *service.IntelligenceStore
+	intelligenceService         *service.OpenAIIntelligenceService
+	accountBatchDeleteSecret    []byte
+}
+
+// SetIntelligenceStore supplies the shared read-only account status projection.
+func (h *AccountHandler) SetIntelligenceStore(store *service.IntelligenceStore) {
+	h.intelligenceStore = store
 }
 
 // SetUpstreamBillingProbeService attaches the optional remote billing probe service.
@@ -1852,6 +1865,9 @@ func (h *AccountHandler) refreshSingleAccount(ctx context.Context, account *serv
 			"cannot refresh spark shadow account; its credentials are managed by the parent account")
 	}
 
+	if account.UsesAntigravityIDE() {
+		return h.refreshAntigravityIDEAccount(ctx, account)
+	}
 	var newCredentials map[string]any
 
 	if account.IsOpenAI() {

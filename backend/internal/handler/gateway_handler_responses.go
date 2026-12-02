@@ -429,6 +429,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			defer restoreWriter()
 			if shouldUseAntigravityCompat(account) {
 				setActualUpstreamEndpoint(c, EndpointAntigravityGenerateContent)
+				result, err = h.antigravityForwarder(account).ForwardAsResponses(antigravityForwardContext(requestCtx, account, apiKey.GroupID), c, account, forwardBody, parsedReq)
 			} else if account.Platform == service.PlatformKiro && h.kiroGatewayService != nil {
 				result, err = h.kiroGatewayService.ForwardAsResponses(service.WithKiroCacheKey(requestCtx, sessionHash), c, account, forwardBody, parsedReq)
 			} else {

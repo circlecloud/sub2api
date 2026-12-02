@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -21,6 +22,46 @@ func discoverySettingsForTest(t *testing.T, ids ...string) (*SettingService, *ki
 	repo := newKiroTestSettingRepo()
 	repo.data[SettingKeyAntigravityModelIDs] = string(encoded)
 	return &SettingService{settingRepo: repo}, repo
+}
+
+func TestAntigravityCatalogModesGatewayGroupAndGeminiProjection(t *testing.T) {
+	for _, mode := range []string{"default", "ide"} {
+		t.Run(mode, func(t *testing.T) {
+			groupID := int64(81)
+			want := []string{"gemini-4-hydrogen-low", "gemini-4-neon-high", "gemini-3.1-flash-image", "claude-sonnet-4-6"}
+			settings, _ := discoverySettingsForTest(t, want...)
+			account := Account{ID: 1, Platform: PlatformAntigravity, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, Extra: map[string]any{AntigravityRequestModeExtraKey: mode, "mixed_scheduling": true}}
+			svc := &GatewayService{settingService: settings, accountRepo: &modelsListAccountRepoStub{byGroup: map[int64][]Account{groupID: {account}}}, modelsListCache: gocache.New(time.Minute, time.Minute)}
+			models, err := svc.GetDiscoveryModelsWithError(t.Context(), &groupID, PlatformAntigravity)
+			require.NoError(t, err)
+			require.ElementsMatch(t, want, models)
+			require.ElementsMatch(t, want, svc.GetAvailableModels(t.Context(), &groupID, PlatformAntigravity))
+			admin := &adminServiceImpl{settingService: settings, accountRepo: &groupModelsCandidatesAccountRepoStub{accounts: []Account{account}}, groupRepo: &groupModelsCandidatesGroupRepoStub{groups: map[int64]*Group{groupID: {ID: groupID, Platform: PlatformAntigravity}}}}
+			models, err = admin.GetGroupModelsListCandidates(t.Context(), groupID, PlatformAntigravity)
+			require.NoError(t, err)
+			require.ElementsMatch(t, want, models)
+			models, err = AntigravityDiscoveryModelIDs(t.Context(), settings, &account, PlatformGemini)
+			require.NoError(t, err)
+			require.Contains(t, models, "gemini-4-hydrogen-low")
+			require.Contains(t, models, "gemini-4-neon-high")
+			require.NotContains(t, models, "claude-sonnet-4-6")
+			require.Equal(t, mode != "ide", slices.Contains(models, "gemini-3.1-flash-image"))
+			ids := []string{"gemini-4-neon-low"}
+			_, err = settings.UpdateGoogleSettings(t.Context(), &GoogleSettingsPatch{AntigravityModelIDs: &ids})
+			require.NoError(t, err)
+			require.Equal(t, ids, svc.GetAvailableModels(t.Context(), &groupID, PlatformAntigravity))
+			models, err = admin.GetGroupModelsListCandidates(t.Context(), groupID, PlatformAntigravity)
+			require.NoError(t, err)
+			require.Equal(t, ids, models)
+			claimed, dependent, err := svc.accountModelOwnershipClaims(t.Context(), &account, ids[0])
+			require.NoError(t, err)
+			require.True(t, claimed)
+			require.True(t, dependent)
+			claimed, _, err = svc.accountModelOwnershipClaims(t.Context(), &account, want[0])
+			require.NoError(t, err)
+			require.False(t, claimed)
+		})
+	}
 }
 
 func TestDiscoveryModels_AntigravityDirectoryAndRawCache(t *testing.T) {
@@ -203,6 +244,31 @@ func TestDiscoveryModels_CodexPreservesProjectedNames(t *testing.T) {
 	require.Equal(t, []string{visible}, FilterCodexDiscoveryModelIDsForGroup([]string{visible, "gpt-image-2", "routing-*", "codex-auto-fast"}, group))
 	group.ModelAllowlist.Models = append(group.ModelAllowlist.Models, "codex-auto-fast")
 	require.Equal(t, []string{visible, "codex-auto-fast"}, FilterCodexDiscoveryModelIDsForGroup([]string{visible, "codex-auto-fast", "gpt-image-2"}, group))
+}
+
+func TestAntigravityCatalogModesIDEGeminiRestrictedChannel(t *testing.T) {
+	for _, source := range []string{BillingModelSourceRequested, BillingModelSourceUpstream} {
+		t.Run(source, func(t *testing.T) {
+			groupID := int64(84)
+			allowed := []string{"gemini-4-hydrogen-low", "gemini-4-neon-low"}
+			settings, _ := discoverySettingsForTest(t, allowed[0], allowed[1], "gemini-4-hydrogen-high", "gemini-3.1-flash-image", "claude-sonnet-4-6")
+			account := Account{ID: 1, Platform: PlatformAntigravity, Type: AccountTypeOAuth, Extra: map[string]any{AntigravityRequestModeExtraKey: "ide", "mixed_scheduling": true}}
+			channel := &Channel{ID: 1, Status: StatusActive, GroupIDs: []int64{groupID}, RestrictModels: true, BillingModelSource: source, ModelPricing: []ChannelModelPricing{{Platform: PlatformGemini, Models: allowed}}}
+			cache := newEmptyChannelCache()
+			cache.loadedAt = time.Now()
+			cache.byID[channel.ID] = channel
+			cache.channelByGroupID[groupID] = channel
+			cache.groupPlatform[groupID] = PlatformGemini
+			expandPricingToCache(cache, channel, groupID, PlatformGemini)
+			channels := &ChannelService{}
+			channels.cache.Store(cache)
+			svc := &GatewayService{settingService: settings, channelService: channels, accountRepo: &modelsListAccountRepoStub{byGroup: map[int64][]Account{groupID: {account}}}}
+			require.Equal(t, allowed, svc.GetAvailableModels(t.Context(), &groupID, PlatformGemini))
+			models, err := svc.GetDiscoveryModelsWithError(t.Context(), &groupID, PlatformGemini)
+			require.NoError(t, err)
+			require.Equal(t, allowed, models)
+		})
+	}
 }
 
 func TestDiscoveryModels_ChannelRestrictions(t *testing.T) {

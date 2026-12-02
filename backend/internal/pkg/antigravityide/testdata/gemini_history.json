@@ -1,0 +1,12 @@
+{
+  "contents":[
+    {"role":"user","parts":[{"text":"first question"},{"inlineData":{"mimeType":"image/png","data":"aW1n"}}]},
+    {"role":"model","parts":[{"thought":true,"text":"internal reasoning"},{"text":"visible answer","thoughtSignature":"EsgKCsUKQUJDRA=="},{"functionCall":{"name":"view_file","args":{"path":"/tmp/x"},"id":"toolu_1"}}]},
+    {"role":"user","parts":[{"functionResponse":{"name":"view_file","id":"toolu_1","response":{"output":"file body"}}}]}
+  ],
+  "systemInstruction":{"parts":[{"text":"caller first"},{"text":"caller second"}]},
+  "generationConfig":{"maxOutputTokens":32768,"responseMimeType":"application/json","responseSchema":{"type":"object","properties":{"answer":{"type":"string"}}}},
+  "tools":[{"functionDeclarations":[{"name":"view_file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"$schema":"https://json-schema.org/draft/2020-12/schema"}}]}],
+  "safetySettings":[{"category":"HARM_CATEGORY_DANGEROUS_CONTENT","threshold":"BLOCK_NONE"}],
+  "cachedContent":"fixture-cache"
+}

@@ -83,6 +83,11 @@ vi.mock('@/stores/app', () => ({
 
 vi.mock('@/api/admin', () => ({
   adminAPI: {
+    antigravity: {
+      generateAuthUrl: vi.fn(),
+      exchangeCode: vi.fn(),
+      refreshAntigravityToken: vi.fn()
+    },
     accounts: {
       update: updateAccountMock,
       applyOAuthCredentials: applyOAuthCredentialsMock,
@@ -185,6 +190,7 @@ vi.mock('vue-i18n', async () => {
 })
 
 import ReAuthAccountModal from '../ReAuthAccountModal.vue'
+import { adminAPI } from '@/api/admin'
 
 const BaseDialogStub = defineComponent({
   name: 'BaseDialog',
@@ -427,6 +433,11 @@ function mountModal(account: any = makeOpenAILoginAccount(), props: Record<strin
 
 describe('admin/account/ReAuthAccountModal', () => {
   beforeEach(() => {
+    vi.mocked(adminAPI.antigravity.generateAuthUrl).mockReset().mockResolvedValue({
+      auth_url: 'https://auth.example', session_id: 'ag-session', state: 'ag-state'
+    })
+    vi.mocked(adminAPI.antigravity.exchangeCode).mockReset().mockResolvedValue({ access_token: 'ag-access' })
+    vi.mocked(adminAPI.antigravity.refreshAntigravityToken).mockReset().mockResolvedValue({ access_token: 'ag-access' })
     localStorage.clear()
     refreshLoginMock.mockReset()
     reauthorizeLoginMock.mockReset()
@@ -495,6 +506,47 @@ describe('admin/account/ReAuthAccountModal', () => {
     openAIBuildExtraInfoMock.mockImplementation((tokenInfo: Record<string, unknown>) => ({
       ...(tokenInfo.email ? { email: tokenInfo.email } : {})
     }))
+  })
+
+  it.each([undefined, 'default', 'ide'] as const)('inherits Antigravity request mode %s through OAuth and refresh-token reauthorization', async mode => {
+    const account = {
+      ...makeOpenAIOAuthAccount(), platform: 'antigravity', proxy_id: 7,
+      extra: { keep_me: true, ...(mode ? { antigravity_request_mode: mode } : {}) }
+    }
+    const wrapper = mountModal(account)
+    const setup = (wrapper.vm as any).$.setupState
+    const flow = wrapper.getComponent(OAuthAuthorizationFlowStub)
+    await setup.handleGenerateUrl()
+    expect(adminAPI.antigravity.generateAuthUrl).toHaveBeenLastCalledWith({
+      proxy_id: 7, ...(mode === 'ide' ? { request_mode: 'ide' } : {})
+    })
+    await flow.setData({ authCode: 'code' })
+    await setup.handleExchangeCode()
+    expect(adminAPI.antigravity.exchangeCode).toHaveBeenLastCalledWith({
+      code: 'code', session_id: 'ag-session', state: 'ag-state', proxy_id: 7,
+      ...(mode === 'ide' ? { request_mode: 'ide' } : {})
+    })
+    await setup.handleValidateRefreshToken('refresh-token')
+    expect(adminAPI.antigravity.refreshAntigravityToken).toHaveBeenLastCalledWith('refresh-token', 7, mode === 'ide' ? 'ide' : 'default')
+    expect(applyOAuthCredentialsMock).toHaveBeenLastCalledWith(account.id, expect.objectContaining({
+      credentials: expect.objectContaining({ access_token: 'ag-access', refresh_token: 'refresh-token' })
+    }))
+    expect(updateAccountMock.mock.calls.at(-1)![1]).not.toHaveProperty('extra')
+    expect(applyOAuthCredentialsMock.mock.calls.at(-1)![1]).not.toHaveProperty('extra')
+    expect(account.extra.keep_me).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('resets the Antigravity authorization session when the account mode changes', async () => {
+    const account = { ...makeOpenAIOAuthAccount(), platform: 'antigravity', extra: { antigravity_request_mode: 'ide' } }
+    const wrapper = mountModal(account)
+    const setup = (wrapper.vm as any).$.setupState
+    await setup.handleGenerateUrl()
+    expect(setup.antigravityOAuth.sessionId.value).toBe('ag-session')
+    await wrapper.setProps({ account: { ...account, extra: { antigravity_request_mode: 'default' } } })
+    expect(setup.antigravityOAuth.sessionId.value).toBe('')
+    expect(setup.antigravityOAuth.state.value).toBe('')
+    wrapper.unmount()
   })
 
   it.each([null, makeOpenAIOAuthAccount()])('mounts initially closed and resets OAuth state for account %j', async (account) => {

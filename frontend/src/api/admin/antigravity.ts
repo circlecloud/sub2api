@@ -4,6 +4,7 @@
  */
 
 import { apiClient } from '../client'
+import type { AntigravityRequestMode } from '@/types'
 
 export interface AntigravityAuthUrlResponse {
   auth_url: string
@@ -13,6 +14,7 @@ export interface AntigravityAuthUrlResponse {
 
 export interface AntigravityAuthUrlRequest {
   proxy_id?: number
+  request_mode?: AntigravityRequestMode
 }
 
 export interface AntigravityExchangeCodeRequest {
@@ -20,6 +22,7 @@ export interface AntigravityExchangeCodeRequest {
   state: string
   code: string
   proxy_id?: number
+  request_mode?: AntigravityRequestMode
 }
 
 export interface AntigravityTokenInfo {
@@ -56,11 +59,15 @@ export async function exchangeCode(
 
 export async function refreshAntigravityToken(
   refreshToken: string,
-  proxyId?: number | null
+  proxyId?: number | null,
+  requestMode: AntigravityRequestMode = 'default'
 ): Promise<AntigravityTokenInfo> {
-  const payload: Record<string, any> = { refresh_token: refreshToken }
+  const payload: { refresh_token: string; proxy_id?: number; request_mode?: AntigravityRequestMode } = {
+    refresh_token: refreshToken
+  }
   if (proxyId) payload.proxy_id = proxyId
-  
+  if (requestMode === 'ide') payload.request_mode = requestMode
+
   const { data } = await apiClient.post<AntigravityTokenInfo>(
     '/admin/antigravity/oauth/refresh-token',
     payload

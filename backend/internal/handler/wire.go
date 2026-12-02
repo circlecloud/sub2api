@@ -133,6 +133,7 @@ func ProvideGatewayHandler(
 	settingService *service.SettingService,
 	coordinator *securityaudit.Coordinator,
 	geminiCachedContentService *service.GeminiCachedContentService,
+	antigravityIDEGatewayService *service.AntigravityIDEGatewayService,
 ) *GatewayHandler {
 	h := NewGatewayHandler(gatewayService, openAIGatewayService, geminiCompatService, antigravityGatewayService,
 		kiroGatewayService, userService, concurrencyService, billingCacheService, usageService, apiKeyService,
