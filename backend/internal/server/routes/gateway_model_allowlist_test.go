@@ -145,6 +145,7 @@ func TestGatewayRoutesGroupModelAllowlistCoversRootAliasRoutes(t *testing.T) {
 		{http.MethodPost, "/images/generations", `{"model":"gpt-4.1"}`},
 		{http.MethodPost, "/images/edits", `{"model":"gpt-4.1"}`},
 		{http.MethodPost, "/videos/generations", `{"model":"gpt-4.1"}`},
+		{http.MethodPost, "/messages", `{"model":"gpt-4.1","messages":[]}`},
 		{http.MethodPost, "/messages/count_tokens", `{"model":"gpt-4.1","messages":[]}`},
 		{http.MethodPost, "/tts", `{"model":"gpt-4.1"}`},
 		{http.MethodPost, "/stt", `{"model":"gpt-4.1"}`},

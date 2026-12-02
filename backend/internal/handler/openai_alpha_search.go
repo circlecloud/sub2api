@@ -30,10 +30,6 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 		h.errorResponse(c, http.StatusUnauthorized, "authentication_error", "Invalid API key")
 		return
 	}
-	if apiKey.Group.Platform != service.PlatformOpenAI && apiKey.Group.Platform != service.PlatformComposite {
-		h.errorResponse(c, http.StatusNotFound, "not_found_error", "Codex alpha search is only available for OpenAI and Composite groups")
-		return
-	}
 	subject, ok := middleware2.GetAuthSubjectFromContext(c)
 	if !ok {
 		h.errorResponse(c, http.StatusInternalServerError, "api_error", "User context not found")
@@ -100,13 +96,31 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 		defer userRelease()
 	}
 
-	if err := h.billingCacheService.CheckBillingEligibility(c.Request.Context(), apiKey.User, apiKey, apiKey.Group, subscription, service.QuotaPlatform(c.Request.Context(), apiKey)); err != nil {
-		status, code, message, retryAfter := billingErrorDetails(err)
-		if retryAfter > 0 {
-			c.Header("Retry-After", strconv.Itoa(retryAfter))
+	validateAlphaSearchBillingGroup := func(candidateKey *service.APIKey, candidateSub *service.UserSubscription) error {
+		if candidateKey == nil || candidateKey.Group == nil ||
+			(candidateKey.Group.Platform != service.PlatformOpenAI && candidateKey.Group.Platform != service.PlatformComposite) {
+			return service.ErrGroupEndpointNotSupported
 		}
-		h.errorResponse(c, status, code, message)
-		return
+		return h.billingCacheService.CheckBillingEligibility(c.Request.Context(), candidateKey.User, candidateKey, candidateKey.Group, candidateSub, service.QuotaPlatform(c.Request.Context(), candidateKey))
+	}
+	if err := validateAlphaSearchBillingGroup(apiKey, subscription); err != nil {
+		if !tryAdvanceAPIKeyToNextBillingGroupAfterValidationFailure(c, &apiKey, &subscription, err, streamStarted, false, validateAlphaSearchBillingGroup) {
+			if h.handleOpenAIMultiGroupRouteUnavailable(c, streamStarted) {
+				return
+			}
+			if errors.Is(err, service.ErrGroupRequestNotSupported) {
+				h.errorResponse(c, http.StatusNotFound, "not_found_error", "Codex alpha search is only available for OpenAI and Composite groups")
+				return
+			}
+			status, code, message, retryAfter := billingErrorDetails(c.Request, err)
+			if retryAfter > 0 {
+				c.Header("Retry-After", strconv.Itoa(retryAfter))
+			}
+			h.errorResponse(c, status, code, message)
+			return
+		}
+		channelMapping, _ = h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, requestedModel)
+		forwardBody = openAIModelMappedBody(body, channelMapping.Mapped, channelMapping.MappedModel, h.gatewayService.ReplaceModelInBody)
 	}
 
 	// 余额模式在途预留（与计费同口径估算；计费任务扣减余额缓存后才释放）。
@@ -135,6 +149,24 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 	//（记录路径经 service.OpenAIPricingAtFromContext 从请求 ctx 回读）。
 	asPricingCtx, _ := h.gatewayService.WithOpenAIRequestPricingContext(c.Request.Context(), apiKey.GroupID)
 	c.Request = c.Request.WithContext(asPricingCtx)
+	advanceAlphaSearchBillingGroup := func(groupErr error) bool {
+		recordCurrentBillingGroupAccountFailure(c, groupErr, streamStarted, false)
+		if !tryAdvanceAPIKeyToNextBillingGroupValidated(c, &apiKey, &subscription, groupErr, streamStarted, false, validateAlphaSearchBillingGroup) {
+			return false
+		}
+		channelMapping, _ = h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, requestedModel)
+		forwardBody = openAIModelMappedBody(body, channelMapping.Mapped, channelMapping.MappedModel, h.gatewayService.ReplaceModelInBody)
+		asPricingCtx, _ = h.gatewayService.WithOpenAIRequestPricingContext(c.Request.Context(), apiKey.GroupID)
+		c.Request = c.Request.WithContext(asPricingCtx)
+		failedAccountIDs = make(map[int64]struct{})
+		sameAccountRetryCount = make(map[int64]int)
+		lastFailoverErr = nil
+		switchCount = 0
+		profitVetoCount = 0
+		oauth429FailoverState = service.OpenAIOAuth429FailoverState{}
+		routingStart = time.Now()
+		return true
+	}
 
 	for {
 		selection, _, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
@@ -156,7 +188,17 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 				reqLog.Info("openai_alpha_search.account_select_aborted_client_disconnected", zap.Error(err))
 				return
 			}
-			if len(failedAccountIDs) == 0 {
+			groupErr := err
+			if groupErr == nil {
+				groupErr = service.ErrNoAvailableAccounts
+			}
+			if advanceAlphaSearchBillingGroup(billingGroupSelectionFailoverCause(groupErr, lastFailoverErr)) {
+				continue
+			}
+			if h.handleOpenAIMultiGroupRouteUnavailable(c, streamStarted) {
+				return
+			}
+			if len(failedAccountIDs) == 0 || !isBillingGroupAccountExhaustion(err) {
 				cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, requestedModel, requestedModel, service.PlatformOpenAI)
 				if !cls.ModelNotFound {
 					markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
@@ -179,7 +221,7 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 		setOpsSelectedAccount(c, account.ID, account.Platform)
 		accountRelease, slotResult := h.acquireResponsesAccountSlot(c, apiKey.GroupID, sessionHash, selection, false, &streamStarted, reqLog)
 		if slotResult == openAISlotAcquireProfitVetoed {
-			// 利润终检否决：排除该账号重新选号；否决次数达上限则按无可用账号终止。
+			// 利润终检否决：排除该账号重新选号；否决次数达上限则尝试下一计费分组。
 			if !recordOpenAIProfitVeto(failedAccountIDs, account.ID, &profitVetoCount) {
 				if advanceAlphaSearchBillingGroup(errors.New("account profit admission rejected")) {
 					continue
@@ -208,8 +250,12 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 		service.SetOpsLatencyMs(c, service.OpsResponseLatencyMsKey, time.Since(forwardStart).Milliseconds())
 
 		if err == nil {
-			h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, requestedModel, false, result), true, nil)
-			if result != nil {
+			if result == nil {
+				h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIForwardSchedulingModel(account, requestedModel, nil), false, nil)
+				return
+			}
+			h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIForwardSchedulingModel(account, requestedModel, result), result.SucceededForScheduling(), result.FirstTokenMs)
+			if result.SucceededForScheduling() {
 				h.recordAlphaSearchUsage(c, apiKey, account, subscription, channelMapping, requestedModel, body, result, subject.UserID)
 			}
 			return
@@ -229,13 +275,6 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 			return
 		}
 
-		if failoverErr.Reason != service.OpenAIAlphaSearchRejectedReason {
-			h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, requestedModel, false, result), false, nil, err)
-		}
-		if c.Writer.Size() != writerSizeBeforeForward {
-			h.handleFailoverExhausted(c, failoverErr, true)
-			return
-		}
 		if failoverClientGone(c) {
 			reqLog.Info("openai_alpha_search.failover_aborted_client_disconnected",
 				zap.Int64("account_id", account.ID),
@@ -243,8 +282,23 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 			)
 			return
 		}
+		if c.Writer.Size() != writerSizeBeforeForward {
+			h.handleFailoverExhausted(c, failoverErr, true)
+			return
+		}
+		proxyPoolRetry := service.ShouldRetryProxyPoolSwitchFailover(account, failoverErr.StatusCode)
+		if proxyPoolRetry {
+			h.gatewayService.ReportProxyPoolUpstreamStatus(c.Request.Context(), account, failoverErr.StatusCode)
+		}
+		if failoverErr.Reason != service.OpenAIAlphaSearchRejectedReason && failoverErr.ShouldReportAccountScheduleFailure() {
+			h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIForwardSchedulingModel(account, requestedModel, result), false, nil, failoverErr)
+		}
+		if !failoverErr.ShouldRetryNextAccount() {
+			h.handleFailoverExhausted(c, failoverErr, false)
+			return
+		}
 		if failoverErr.RetryableOnSameAccount {
-			retryLimit := account.GetPoolModeRetryCount()
+			retryLimit := effectiveSameAccountRetryLimit(failoverErr, account)
 			if sameAccountRetryAllowed(failoverErr, sameAccountRetryCount[account.ID], retryLimit) {
 				sameAccountRetryCount[account.ID]++
 				retryDelay := sameAccountRetryDelayFor(failoverErr, sameAccountRetryCount[account.ID])
@@ -309,6 +363,9 @@ func (h *OpenAIGatewayHandler) recordAlphaSearchUsage(
 	result *service.OpenAIForwardResult,
 	userID int64,
 ) {
+	if failoverClientGone(c) {
+		return
+	}
 	userAgent := c.GetHeader("User-Agent")
 	clientIP := ip.GetClientIP(c)
 	sessionID := service.ExtractClientSessionID(c)

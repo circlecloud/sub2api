@@ -805,6 +805,7 @@ func TestEmbeddedFrontendBypassesBareAPIAliases(t *testing.T) {
 	for _, path := range []string{
 		"/chat/completions",
 		"/embeddings",
+		"/messages",
 		"/messages/count_tokens",
 		"/models/gpt-5.5",
 		"/videos",

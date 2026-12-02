@@ -2,6 +2,11 @@ package service
 
 import (
 	"context"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -151,6 +156,114 @@ func (r *usageBatchLogRepoStub) GetModelStatsAggregated(context.Context, string,
 }
 func (r *usageBatchLogRepoStub) GetDailyStatsAggregated(context.Context, int64, time.Time, time.Time) ([]map[string]any, error) {
 	return nil, nil
+}
+
+func TestAccountUsageService_GetUsageBatch_OpenAIWebWithoutHistoryQueriesAndPersistsUsage(t *testing.T) {
+	var requestCount atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestCount.Add(1)
+		if r.Method != http.MethodPost {
+			t.Errorf("method = %s, want POST", r.Method)
+		}
+		if got := r.Header.Get("X-Openai-Target-Path"); got != "/backend-api/conversation/init" {
+			t.Errorf("X-Openai-Target-Path = %q", got)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(chatgptInitSampleBody))
+	}))
+	defer server.Close()
+	restore := openAIChatGPTConversationInitURLForTest(server.URL + "/backend-api/conversation/init")
+	defer restore()
+
+	repo := &accountUsageCodexProbeRepo{
+		updateExtraCh: make(chan map[string]any, 1),
+		stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{{
+			ID:          7101,
+			Platform:    PlatformOpenAI,
+			Type:        AccountTypeWeb,
+			Status:      StatusActive,
+			Schedulable: false,
+			Credentials: map[string]any{
+				"access_token": "login-access-token",
+				"session": map[string]any{
+					"cookie_header": "secret=session",
+				},
+			},
+			Extra: map[string]any{
+				"openai_device_id":  "device-1",
+				"openai_session_id": "session-1",
+			},
+		}}},
+	}
+	whamCalls := mockOpenAIWebBatchWham(t, &repo.accounts[0], server.URL+"/backend-api/conversation/init")
+	svc := &AccountUsageService{accountRepo: repo, cache: NewUsageCache()}
+
+	usageByAccount, errorsByAccount, err := svc.GetUsageBatch(context.Background(), []int64{7101}, false)
+	require.EqualValues(t, 1, whamCalls.Load())
+	if err != nil {
+		t.Fatalf("GetUsageBatch() error = %v", err)
+	}
+	if got := errorsByAccount[7101]; got != "" {
+		t.Fatalf("unexpected account error %q", got)
+	}
+	usage := usageByAccount[7101]
+	if usage == nil || usage.OpenAIChatGPTInitUpdatedAt == nil || usage.OpenAIImageGen == nil || usage.OpenAIFileUpload == nil {
+		t.Fatalf("expected queried OpenAI Web usage, got %#v", usage)
+	}
+	if got := requestCount.Load(); got != 1 {
+		t.Fatalf("upstream request count = %d, want 1", got)
+	}
+	select {
+	case updates := <-repo.updateExtraCh:
+		if updates["chatgpt_init_updated_at"] == nil {
+			t.Fatalf("expected persisted chatgpt init timestamp, got %#v", updates)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected batch first query to persist usage")
+	}
+}
+
+func TestAccountUsageService_GetUsageBatch_OpenAIWebInitialFailureUsesUsageErrorContract(t *testing.T) {
+	var initCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		initCalls.Add(1)
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"detail":"rate limited"}`))
+	}))
+	defer server.Close()
+	restore := openAIChatGPTConversationInitURLForTest(server.URL + "/backend-api/conversation/init")
+	defer restore()
+
+	repo := &accountUsageCodexProbeRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{{
+		ID:          7102,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeWeb,
+		Status:      StatusActive,
+		Schedulable: true,
+		Credentials: map[string]any{
+			"access_token": "login-access-token",
+		},
+		Extra: map[string]any{
+			"openai_device_id":  "device-1",
+			"openai_session_id": "session-1",
+		},
+	}}}}
+	whamCalls := mockOpenAIWebBatchWham(t, &repo.accounts[0], server.URL+"/backend-api/conversation/init")
+	svc := &AccountUsageService{accountRepo: repo, cache: NewUsageCache()}
+
+	usageByAccount, errorsByAccount, err := svc.GetUsageBatch(context.Background(), []int64{7102}, false)
+	require.EqualValues(t, 1, whamCalls.Load())
+	require.EqualValues(t, 1, initCalls.Load())
+	if err != nil {
+		t.Fatalf("GetUsageBatch() error = %v", err)
+	}
+	if got := errorsByAccount[7102]; got != "" {
+		t.Fatalf("expected UsageInfo error contract, errors map = %q", got)
+	}
+	usage := usageByAccount[7102]
+	if usage == nil || usage.ErrorCode != "OPENAI_WEB_USAGE_REFRESH_FAILED" || usage.Error == "" {
+		t.Fatalf("expected per-usage refresh error, got %#v", usage)
+	}
 }
 
 func TestAccountUsageService_GetUsageBatch_AllStatusesReusePassiveSnapshotsWithAndWithoutForce(t *testing.T) {

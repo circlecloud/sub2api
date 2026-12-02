@@ -133,6 +133,17 @@ type antigravityUsageCache struct {
 	timestamp time.Time
 }
 
+type openAIWebInitialUsageCache struct {
+	updates   map[string]any
+	expiresAt time.Time
+}
+
+type openAIWebUsageFlight struct {
+	done    chan struct{}
+	updates map[string]any
+	err     error
+}
+
 const (
 	apiCacheTTL         = 3 * time.Minute
 	apiErrorCacheTTL    = 1 * time.Minute        // 负缓存 TTL：429 等错误缓存 1 分钟
@@ -151,13 +162,22 @@ type UsageCache struct {
 	antigravityCache  sync.Map           // accountID -> *antigravityUsageCache
 	apiFlight         singleflight.Group // 防止同一账号的并发请求击穿缓存（Anthropic）
 	antigravityFlight singleflight.Group // 防止同一 Antigravity 账号的并发请求击穿缓存
-	openAIProbeCache  sync.Map           // accountID -> time.Time
+	openAIProbeCache  sync.Map           // quota resource accountID -> last probe time
+	excelUsageFlight  singleflight.Group // Excel reads of the same parent snapshot
 	grokProbeCache    sync.Map           // accountID -> last billing probe attempt
+
+	openAIWebInitialUsageCache sync.Map // accountID -> map[string]any，供相邻首次查询复用
+	openAIWebUsageFlightMu     sync.Mutex
+	openAIWebUsageFlights      map[int64]*openAIWebUsageFlight
+	openAIWebInitialUsageTTL   time.Duration // 可注入，便于测试主动过期清理
 }
 
 // NewUsageCache 创建 UsageCache 实例
 func NewUsageCache() *UsageCache {
-	return &UsageCache{}
+	return &UsageCache{
+		openAIWebUsageFlights:    make(map[int64]*openAIWebUsageFlight),
+		openAIWebInitialUsageTTL: openAIWebInitialTTL,
+	}
 }
 
 // WindowStats 窗口期统计
@@ -488,6 +508,10 @@ func (s *AccountUsageService) getUsageForAccount(ctx context.Context, account *A
 		return s.getPassiveUsageForAccount(ctx, account)
 	}
 
+	if IsOpenAIWebAccount(account) {
+		return s.getOpenAIWebUsage(ctx, account, forceProbe), nil
+	}
+
 	if account.Platform == PlatformOpenAI && account.Type == AccountTypeOAuth {
 		usage, err := s.getOpenAIUsage(ctx, account, forceProbe)
 		if err == nil && usageAllowsRecoverableErrorClear(usage) {
@@ -741,6 +765,13 @@ func (s *AccountUsageService) GetPassiveUsage(ctx context.Context, accountID int
 	account, err := s.accountRepo.GetByID(ctx, accountID)
 	if err != nil {
 		return nil, fmt.Errorf("get account failed: %w", err)
+	}
+	if err := scopedAccountAccess(ctx, s.accountRepo, account, "accounts.usage.read", false); err != nil {
+		return nil, err
+	}
+
+	if IsOpenAIWebAccount(account) {
+		return s.buildChatGPTFreeLoginUsage(account), nil
 	}
 
 	return s.getPassiveUsageForAccount(ctx, account)
@@ -2573,6 +2604,137 @@ func (s *AccountUsageService) GetAccountWindowStats(ctx context.Context, account
 	return s.usageLogRepo.GetAccountWindowStats(ctx, accountID, startTime)
 }
 
+// buildChatGPTFreeLimitProgress 从 account.extra 构建某一 feature 的 UsageProgress，
+// 数据缺失时返回 nil。Utilization 基于 (limit-remaining)/limit 推导；blocked 且 resetAt 未到时视作 100。
+func buildChatGPTFreeLimitProgress(account *Account, feature string, now time.Time) *UsageProgress {
+	if account == nil {
+		return nil
+	}
+	remaining, limit, resetAt, blocked := account.ChatGPTFreeFeatureSnapshot(feature)
+	if remaining == nil && limit == nil && resetAt == nil && !blocked {
+		return nil
+	}
+
+	progress := &UsageProgress{ResetsAt: resetAt}
+	if remaining != nil {
+		remainingCopy := *remaining
+		if remainingCopy < 0 {
+			remainingCopy = 0
+		}
+		progress.RemainingRequests = &remainingCopy
+	} else if blocked {
+		remainingCopy := float64(0)
+		progress.RemainingRequests = &remainingCopy
+	}
+	if resetAt != nil {
+		if now.Before(*resetAt) {
+			progress.RemainingSeconds = int(resetAt.Sub(now).Seconds())
+		} else {
+			progress.RemainingSeconds = 0
+		}
+	}
+
+	switch {
+	case blocked && resetAt != nil && now.Before(*resetAt):
+		progress.Utilization = 100
+	case limit != nil && *limit > 0 && remaining != nil:
+		utilization := (*limit - *remaining) / *limit * 100
+		if utilization < 0 {
+			utilization = 0
+		}
+		if utilization > 100 {
+			utilization = 100
+		}
+		progress.Utilization = utilization
+	case blocked && remaining != nil && *remaining == 0:
+		progress.Utilization = 100
+	}
+
+	if limit != nil && remaining != nil {
+		progress.LimitRequests = int64(*limit)
+		used := *limit - *remaining
+		if used < 0 {
+			used = 0
+		}
+		progress.UsedRequests = int64(used)
+	}
+
+	return progress
+}
+
+func (s *AccountUsageService) getOpenAIWebUsage(ctx context.Context, account *Account, forceRefresh bool) *UsageInfo {
+	if account == nil {
+		return s.buildChatGPTFreeLoginUsage(account)
+	}
+
+	// Keep request-local quota updates out of shared account snapshots.
+	local := *account
+	local.Extra = cloneAnyMap(account.Extra)
+	codex, _ := s.getOpenAIUsage(ctx, &local, forceRefresh)
+	var updates map[string]any
+	var err error
+	if forceRefresh || account.ChatGPTFreeInitUpdatedAt() == nil {
+		updates, err = s.refreshCoordinatedChatGPTFreeLoginUsage(ctx, account, forceRefresh)
+	}
+	usage := s.buildChatGPTFreeLoginUsage(accountWithExtraUpdates(account, updates))
+	usage.FiveHour, usage.SevenDay = codex.FiveHour, codex.SevenDay
+	usage.UpdateMethod = codex.UpdateMethod
+	usage.OpenAICreditsSnapshot = codex.OpenAICreditsSnapshot
+	usage.Error, usage.ErrorCode = codex.Error, codex.ErrorCode
+	usage.NeedsReauth, usage.IsForbidden, usage.ForbiddenReason = codex.NeedsReauth, codex.IsForbidden, codex.ForbiddenReason
+	if err != nil {
+		usage.Error = "failed to refresh OpenAI Web usage"
+		usage.ErrorCode = "OPENAI_WEB_USAGE_REFRESH_FAILED"
+	}
+	return usage
+}
+
+func (s *AccountUsageService) refreshCoordinatedChatGPTFreeLoginUsage(ctx context.Context, account *Account, force bool) (map[string]any, error) {
+	if s == nil || account == nil || !IsOpenAIWebAccount(account) {
+		return nil, nil
+	}
+	if !force && account.ChatGPTFreeInitUpdatedAt() != nil {
+		return nil, nil
+	}
+	if s.cache == nil {
+		return s.refreshChatGPTFreeLoginUsage(ctx, account)
+	}
+
+	cache := s.cache
+	cache.openAIWebUsageFlightMu.Lock()
+	if flight := cache.openAIWebUsageFlights[account.ID]; flight != nil {
+		cache.openAIWebUsageFlightMu.Unlock()
+		select {
+		case <-flight.done:
+			return cloneAnyMap(flight.updates), flight.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if !force {
+		if updates, ok := s.loadOpenAIWebInitialUsage(account.ID); ok {
+			cache.openAIWebUsageFlightMu.Unlock()
+			return updates, nil
+		}
+	}
+	flight := &openAIWebUsageFlight{done: make(chan struct{})}
+	cache.openAIWebUsageFlights[account.ID] = flight
+	cache.openAIWebUsageFlightMu.Unlock()
+
+	updates, err := s.refreshChatGPTFreeLoginUsage(ctx, account)
+
+	cache.openAIWebUsageFlightMu.Lock()
+	if err == nil {
+		s.storeOpenAIWebInitialUsage(account.ID, updates)
+	}
+	flight.updates = cloneAnyMap(updates)
+	flight.err = err
+	delete(cache.openAIWebUsageFlights, account.ID)
+	close(flight.done)
+	cache.openAIWebUsageFlightMu.Unlock()
+	return updates, err
+}
+
 func accountWithExtraUpdates(account *Account, updates map[string]any) *Account {
 	if account == nil || len(updates) == 0 {
 		return account
@@ -2594,3 +2756,106 @@ func cloneAnyMap(input map[string]any) map[string]any {
 	return cloned
 }
 
+func (s *AccountUsageService) storeOpenAIWebInitialUsage(accountID int64, updates map[string]any) {
+	if s == nil || s.cache == nil || accountID <= 0 || len(updates) == 0 {
+		return
+	}
+	ttl := s.cache.openAIWebInitialUsageTTL
+	if ttl <= 0 {
+		ttl = openAIWebInitialTTL
+	}
+	entry := &openAIWebInitialUsageCache{
+		updates:   cloneAnyMap(updates),
+		expiresAt: time.Now().Add(ttl),
+	}
+	s.cache.openAIWebInitialUsageCache.Store(accountID, entry)
+	time.AfterFunc(ttl, func() {
+		s.cache.openAIWebInitialUsageCache.CompareAndDelete(accountID, entry)
+	})
+}
+
+func (s *AccountUsageService) loadOpenAIWebInitialUsage(accountID int64) (map[string]any, bool) {
+	if s == nil || s.cache == nil || accountID <= 0 {
+		return nil, false
+	}
+	cached, ok := s.cache.openAIWebInitialUsageCache.Load(accountID)
+	if !ok {
+		return nil, false
+	}
+	entry, ok := cached.(*openAIWebInitialUsageCache)
+	if !ok || entry == nil || !time.Now().Before(entry.expiresAt) {
+		s.cache.openAIWebInitialUsageCache.CompareAndDelete(accountID, cached)
+		return nil, false
+	}
+	return cloneAnyMap(entry.updates), true
+}
+
+// refreshChatGPTFreeLoginUsage 主动调用 ChatGPT conversation/init 刷新 Login 账号的 Free 额度快照。
+func (s *AccountUsageService) refreshChatGPTFreeLoginUsage(ctx context.Context, account *Account) (map[string]any, error) {
+	if s == nil || account == nil || !IsOpenAIWebAccount(account) {
+		return nil, nil
+	}
+	accessToken, err := OpenAIWebAccessTokenFromAccount(account)
+	if err != nil {
+		return nil, err
+	}
+	accessToken = strings.TrimSpace(accessToken)
+	if accessToken == "" {
+		return nil, fmt.Errorf("openai web access token is empty")
+	}
+	targetURL := openAIChatGPTConversationInitRequestURL()
+	resolvedProxy, err := s.resolveAccountProxy(ctx, account, targetURL)
+	if err != nil {
+		return nil, fmt.Errorf("resolve openai web usage proxy: %w", err)
+	}
+	client, err := openAIWebBackendAPIClientFactory(resolvedProxy.URL())
+	if err != nil {
+		return nil, fmt.Errorf("create openai web backend client: %w", err)
+	}
+	gateway := &OpenAIGatewayService{accountRepo: s.accountRepo, proxyResolver: s.proxyResolver}
+	headers, err := gateway.buildOpenAIBackendAPIHeaders(ctx, account, accessToken)
+	if err != nil {
+		return nil, fmt.Errorf("build openai web backend headers: %w", err)
+	}
+	observedAt := time.Now()
+	resp, err := probeOpenAIChatGPTInit(ctx, client, headers)
+	if err != nil {
+		s.reportProxyPoolUpstreamError(account, resolvedProxy, targetURL, err)
+		return nil, fmt.Errorf("probe chatgpt init: %w", err)
+	}
+	if s.proxyResolver != nil {
+		s.proxyResolver.ReportResolvedSuccess(ctx, resolvedProxy)
+	}
+	updates := preserveChatGPTLimitsProgress(account.Extra, buildOpenAIChatGPTInitExtraUpdates(resp, observedAt))
+	if s.accountRepo != nil {
+		if err := s.accountRepo.UpdateExtra(ctx, account.ID, updates); err != nil {
+			return nil, fmt.Errorf("update openai web usage extra: %w", err)
+		}
+	}
+	return updates, nil
+}
+
+// buildChatGPTFreeLoginUsage 为 OpenAI Login（Free）账号构建 UsageInfo。
+// 无 chatgpt_init_updated_at 时返回 pending；否则填入 image_gen / file_upload 的进度。
+func (s *AccountUsageService) buildChatGPTFreeLoginUsage(account *Account) *UsageInfo {
+	if account == nil {
+		return buildUnsupportedUsageInfo("OpenAI Web usage is not supported; backend images only")
+	}
+	updatedAt := account.ChatGPTFreeInitUpdatedAt()
+	if updatedAt == nil {
+		return &UsageInfo{Source: "passive"}
+	}
+	now := time.Now()
+	info := &UsageInfo{
+		Source:                     "passive",
+		UpdatedAt:                  updatedAt,
+		OpenAIChatGPTInitUpdatedAt: updatedAt,
+	}
+	if progress := buildChatGPTFreeLimitProgress(account, chatgptInitFeatureImageGen, now); progress != nil {
+		info.OpenAIImageGen = progress
+	}
+	if progress := buildChatGPTFreeLimitProgress(account, chatgptInitFeatureFileUpload, now); progress != nil {
+		info.OpenAIFileUpload = progress
+	}
+	return info
+}

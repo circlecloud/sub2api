@@ -118,6 +118,9 @@ func (r *OpenAITokenRefresher) NeedsRefresh(account *Account, refreshWindow time
 	if account == nil || account.IsOpenAIPersonalAccessToken() {
 		return false
 	}
+	if IsOpenAIWebAccount(account) {
+		return openAIAccountNeedsRefreshForProvider(account, refreshWindow)
+	}
 	if strings.TrimSpace(account.GetOpenAIRefreshToken()) == "" {
 		return false
 	}
@@ -185,6 +188,12 @@ func (r *OpenAITokenRefresher) Refresh(ctx context.Context, account *Account) (m
 			}
 		}
 		return nil, err
+	}
+	if r.proxyResolver != nil {
+		r.proxyResolver.ReportResolvedSuccess(ctx, resolvedProxy)
+	}
+	if IsOpenAIWebAccount(account) {
+		return MergeOpenAIWebOAuthTokenCredentials(account, tokenInfo), nil
 	}
 
 	// 使用服务提供的方法构建新凭证，并保留原有字段

@@ -706,6 +706,11 @@ const baseSettingsResponse = {
   openai_usage_probe_method: "wham",
   openai_free_model_ids: ["free-a"],
   openai_paid_model_ids: ["paid-a"],
+  openai_web_backend_config: {
+    prompt_max_length: 1024,
+    poll_timeout_seconds: 300,
+    poll_min_interval_seconds: 10,
+  },
   openai_warm_pool_enabled: true,
   openai_sticky_session_no_slot_action: "wait",
   openai_warm_pool_bucket_target_size: 10,
@@ -727,6 +732,10 @@ const baseSettingsResponse = {
   openai_warm_pool_probe_failure_cooldown_seconds: 120,
   openai_warm_pool_startup_group_ids: [11],
   openai_warm_pool_release_inactive_startup_groups: true,
+  openai_web_backend_model_mapping: {
+    default_model: "auto",
+    model_mapping: {},
+  },
   },
 };
 
@@ -1011,6 +1020,11 @@ describe("admin SettingsView regression guards", () => {
       openai_usage_probe_method: payload.openai_usage_probe_method ?? "wham",
       openai_free_model_ids: payload.openai_free_model_ids ?? ["free-a"],
       openai_paid_model_ids: payload.openai_paid_model_ids ?? ["paid-a"],
+      openai_web_backend_config: payload.openai_web_backend_config ?? {
+        prompt_max_length: 1024,
+        poll_timeout_seconds: 300,
+        poll_min_interval_seconds: 10,
+      },
       enable_openai_stream_rectifier:
         payload.enable_openai_stream_rectifier ?? true,
       enable_openai_stream_response_header_rectifier:
@@ -3783,11 +3797,26 @@ describe("admin SettingsView payment visible method controls", () => {
     await flushPromises();
     await openImageObjectStorageTab(wrapper);
 
-    expect(updateSettings).toHaveBeenCalledTimes(1);
-    expect(updateSettings).toHaveBeenCalledWith(
-      expect.objectContaining({
-        affiliate_admin_recharge_enabled: true,
-      }),
+    expect(
+      (wrapper.get('[data-testid="openai-chat-image-object-storage-url-strategy"]')
+        .element as HTMLSelectElement).value,
+    ).toBe("presigned_url");
+
+    const endpointInput = wrapper.get(
+      '[data-testid="openai-chat-image-object-storage-endpoint"]',
+    );
+    const publicURLRow = wrapper.get(
+      '[data-testid="openai-chat-image-object-storage-public-base-url-row"]',
+    );
+
+    expect(publicURLRow.classes()).not.toContain("md:col-span-2");
+    expect(
+      publicURLRow
+        .find('[data-testid="openai-chat-image-object-storage-public-base-url"]')
+        .exists(),
+    ).toBe(true);
+    expect(endpointInput.element.closest("div")?.nextElementSibling).toBe(
+      publicURLRow.element,
     );
   });
 
@@ -3800,31 +3829,109 @@ describe("admin SettingsView payment visible method controls", () => {
     const wrapper = mountView();
 
     await flushPromises();
-    await wrapper.find("form").trigger("submit.prevent");
+    await openOpenAITab(wrapper);
+
+    await wrapper
+      .get('[data-testid="openai-chat-image-object-storage-enabled"]')
+      .setValue(true);
+    await wrapper
+      .get('[data-testid="openai-chat-image-object-storage-endpoint"]')
+      .setValue("https://files.example.com");
+
+    await wrapper
+      .get('[data-testid="openai-chat-image-object-storage-test-connection"]')
+      .trigger("click");
     await flushPromises();
 
     expect(testOpenAIChatImageObjectStorage).toHaveBeenCalledWith(
       expect.objectContaining({
-        enable_anthropic_cache_ttl_1h_injection: true,
+        enabled: true,
+        endpoint: "https://files.example.com",
       }),
     );
+    expect(updateOpenAISettings).not.toHaveBeenCalled();
+    expect(showSuccess).toHaveBeenCalledWith("对象存储连接测试成功");
   });
 
-  it("submits message cache_control rewrite gateway setting", async () => {
-    getSettings.mockResolvedValueOnce({
-      ...baseSettingsResponse,
-      rewrite_message_cache_control: true,
-    });
+  it("renders proxy selector and sends proxy_id for chat image object storage save/test", async () => {
+    getAllWithCount.mockResolvedValueOnce([
+      {
+        id: 42,
+        name: "Storage Proxy",
+        protocol: "http",
+        host: "127.0.0.1",
+        port: 8080,
+        status: "active",
+        account_count: 0,
+      },
+    ]);
 
     const wrapper = mountView();
 
     await flushPromises();
+
+    const selector = wrapper.get(
+      '[data-testid="openai-chat-image-object-storage-proxy"]',
+    );
+    expect(selector.text()).toContain("Storage Proxy");
+    expect(selector.attributes("data-model-value")).toBe("null");
+    expect(selector.attributes("data-proxy-count")).toBe("1");
+
+    const mainGrid = wrapper.get(
+      '[data-testid="openai-chat-image-object-storage-main-grid"]',
+    );
+    const proxyRow = wrapper.get(
+      '[data-testid="openai-chat-image-object-storage-proxy-row"]',
+    );
+    const maxBytesInput = wrapper.get(
+      '[data-testid="openai-chat-image-object-storage-max-bytes"]',
+    );
+    expect(proxyRow.classes()).not.toContain("w-full");
+    expect(
+      proxyRow
+        .find('[data-testid="openai-chat-image-object-storage-proxy"]')
+        .exists(),
+    ).toBe(true);
+    expect(
+      mainGrid
+        .find('[data-testid="openai-chat-image-object-storage-proxy-row"]')
+        .exists(),
+    ).toBe(true);
+    expect(maxBytesInput.element.closest("div")?.nextElementSibling).toBe(
+      proxyRow.element,
+    );
+
+    await wrapper
+      .get('[data-testid="openai-chat-image-object-storage-test-connection"]')
+      .trigger("click");
+    await flushPromises();
+
+    expect(testOpenAIChatImageObjectStorage).toHaveBeenLastCalledWith(
+      expect.objectContaining({ proxy_id: 0 }),
+    );
+
+    await wrapper
+      .get('[data-testid="openai-chat-image-object-storage-proxy-42"]')
+      .trigger("click");
+    await flushPromises();
+
+    await wrapper
+      .get('[data-testid="openai-chat-image-object-storage-test-connection"]')
+      .trigger("click");
+    await flushPromises();
+
+    expect(testOpenAIChatImageObjectStorage).toHaveBeenLastCalledWith(
+      expect.objectContaining({ proxy_id: 42 }),
+    );
+
     await wrapper.find("form").trigger("submit.prevent");
     await flushPromises();
 
     expect(updateOpenAISettings).toHaveBeenLastCalledWith(
       expect.objectContaining({
-        rewrite_message_cache_control: true,
+        openai_chat_image_object_storage: expect.objectContaining({
+          proxy_id: 42,
+        }),
       }),
     );
   });
@@ -3839,13 +3946,19 @@ describe("admin SettingsView payment visible method controls", () => {
 
     const wrapper = mountView();
 
+    await wrapper
+      .get('[data-testid="openai-chat-image-object-storage-proxy-none"]')
+      .trigger("click");
     await flushPromises();
+
     await wrapper.find("form").trigger("submit.prevent");
     await flushPromises();
 
     expect(updateOpenAISettings).toHaveBeenLastCalledWith(
       expect.objectContaining({
-        enable_claude_oauth_system_prompt_injection: false,
+        openai_chat_image_object_storage: expect.objectContaining({
+          proxy_id: 0,
+        }),
       }),
     );
   });
@@ -3861,6 +3974,12 @@ describe("admin SettingsView payment visible method controls", () => {
     const testButton = wrapper.get(
       '[data-testid="openai-chat-image-object-storage-test-connection"]',
     );
+
+    await testButton.trigger("click");
+    await flushPromises();
+
+    expect(showError).toHaveBeenCalledWith("error");
+    expect(testButton.attributes("disabled")).toBeUndefined();
   });
 
   it("updates provider enablement immediately and reloads providers", async () => {

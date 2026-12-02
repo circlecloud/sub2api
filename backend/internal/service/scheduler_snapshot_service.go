@@ -1925,6 +1925,22 @@ func (s *SchedulerSnapshotService) fullRebuildInterval() time.Duration {
 	return time.Duration(sec) * time.Second
 }
 
+func schedulerSnapshotCapabilitiesForPlatform(platform string) []AccountInterfaceCapability {
+	if platform == PlatformOpenAI {
+		return []AccountInterfaceCapability{
+			AccountInterfaceCapabilityText,
+			AccountInterfaceCapabilityOpenAIChat,
+			AccountInterfaceCapabilityOpenAIResponses,
+			AccountInterfaceCapabilityOpenAIImages,
+			AccountInterfaceCapabilityOpenAIWebBackend,
+			AccountInterfaceCapabilityOpenAICompact,
+			AccountInterfaceCapabilityOpenAIWebSocket,
+			AccountInterfaceCapabilityOpenAIPrevious,
+		}
+	}
+	return []AccountInterfaceCapability{defaultAccountInterfaceCapability(platform)}
+}
+
 func appendSchedulerSnapshotBucketsForPlatform(buckets []SchedulerBucket, groupID int64, platform string) []SchedulerBucket {
 	for _, capability := range schedulerSnapshotCapabilitiesForPlatform(platform) {
 		buckets = append(buckets, SchedulerBucket{GroupID: groupID, Platform: platform, Mode: SchedulerModeSingle, Capability: capability})

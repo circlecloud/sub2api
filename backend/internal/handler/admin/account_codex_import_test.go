@@ -688,6 +688,113 @@ func TestImportCodexSessionsWithAccountIDUpdatesSpecifiedAccount(t *testing.T) {
 	}
 }
 
+func TestImportCodexSessionsWithAccountIDUsesTargetAccountCredentialShape(t *testing.T) {
+	accountID := int64(42)
+	svc := newStubAdminService()
+	svc.getAccountResult = &service.Account{
+		ID:          accountID,
+		Name:        "existing-oauth",
+		Platform:    service.PlatformOpenAI,
+		Type:        service.AccountTypeOAuth,
+		Credentials: map[string]any{"refresh_token": "existing-refresh"},
+	}
+	handler := NewAccountHandler(svc, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+
+	result, err := handler.importCodexSessions(context.Background(), CodexSessionImportRequest{
+		AccountID: &accountID,
+		Type:      service.AccountTypeWeb,
+	}, []codexImportEntry{{Index: 1, Value: buildCodexAccessOnlyImportValue(t, "workspace", "user")}})
+
+	if err != nil {
+		t.Fatalf("importCodexSessions error = %v", err)
+	}
+	if result.Updated != 1 || len(svc.updatedAccounts) != 1 {
+		t.Fatalf("result = %+v, updates = %d, want one update", result, len(svc.updatedAccounts))
+	}
+	if _, ok := svc.updatedAccounts[0].Credentials["login_method"]; ok {
+		t.Fatalf("directed OAuth reauthorization must not use Web credential shape: %v", svc.updatedAccounts[0].Credentials)
+	}
+}
+
+func TestIsOpenAICodexCredentialAccount(t *testing.T) {
+	tests := []struct {
+		name    string
+		account *service.Account
+		want    bool
+	}{
+		{name: "oauth", account: &service.Account{Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth}, want: true},
+		{name: "web", account: &service.Account{Platform: service.PlatformOpenAI, Type: service.AccountTypeWeb}, want: true},
+		{name: "api key", account: &service.Account{Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey}, want: false},
+		{name: "wrong platform", account: &service.Account{Platform: service.PlatformGrok, Type: service.AccountTypeOAuth}, want: false},
+		{name: "nil", account: nil, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := isOpenAICodexCredentialAccount(tt.account); got != tt.want {
+				t.Fatalf("isOpenAICodexCredentialAccount() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestImportCodexSessionsWithAccountIDRejectsOpenAIAPIKey(t *testing.T) {
+	accountID := int64(42)
+	svc := newStubAdminService()
+	svc.getAccountResult = &service.Account{ID: accountID, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey}
+	handler := NewAccountHandler(svc, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+
+	result, err := handler.importCodexSessions(context.Background(), CodexSessionImportRequest{
+		AccountID: &accountID,
+		Type:      service.AccountTypeOAuth,
+	}, []codexImportEntry{{Index: 1, Value: buildCodexAccessOnlyImportValue(t, "workspace", "user")}})
+
+	if err == nil || !strings.Contains(err.Error(), "oauth or web") {
+		t.Fatalf("error = %v, want incompatible account type error", err)
+	}
+	if result.Created != 0 || result.Updated != 0 || svc.updateAccountAndClearErrorCalls != 0 {
+		t.Fatalf("result = %+v, atomic updates = %d, want no account changes", result, svc.updateAccountAndClearErrorCalls)
+	}
+}
+
+func TestImportCodexSessionsWithAccountIDRejectsMultipleEntries(t *testing.T) {
+	accountID := int64(42)
+	handler := NewAccountHandler(newStubAdminService(), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	entries := []codexImportEntry{{Index: 1, Value: "token-1"}, {Index: 2, Value: "token-2"}}
+
+	result, err := handler.importCodexSessions(context.Background(), CodexSessionImportRequest{
+		AccountID: &accountID,
+		Type:      service.AccountTypeWeb,
+	}, entries)
+
+	if err == nil || !strings.Contains(err.Error(), "exactly one import entry") {
+		t.Fatalf("error = %v, want single-entry validation error", err)
+	}
+	if result.Total != 2 || result.Created != 0 || result.Updated != 0 {
+		t.Fatalf("result = %+v, want no account changes", result)
+	}
+}
+
+func TestBuildCodexImportCredentialsPreservesWebRefreshMetadata(t *testing.T) {
+	item := &codexImportAccount{
+		AccessToken:  "web-access-token",
+		RefreshToken: "web-refresh-token",
+		Credentials: map[string]any{
+			"client_id": "web-client-id",
+		},
+	}
+
+	credentials := buildCodexImportCredentials(item, service.AccountTypeWeb, nil)
+
+	if credentials["access_token"] != "web-access-token" {
+		t.Fatalf("access_token = %v, want web-access-token", credentials["access_token"])
+	}
+	if credentials["refresh_token"] != "web-refresh-token" {
+		t.Fatalf("refresh_token = %v, want web-refresh-token", credentials["refresh_token"])
+	}
+	if credentials["client_id"] != "web-client-id" {
+		t.Fatalf("client_id = %v, want web-client-id", credentials["client_id"])
+	}
+}
 func TestMergeCodexImportCredentialsPreservesExistingRefreshFieldsWhenIncomingHasNoRefreshToken(t *testing.T) {
 	existing := map[string]any{
 		"access_token":       "old-access-token",

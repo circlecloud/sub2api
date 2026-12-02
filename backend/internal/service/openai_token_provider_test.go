@@ -28,6 +28,7 @@ type openAITokenCacheStub struct {
 	releaseLockErr   error
 	getCalled        int32
 	setCalled        int32
+	deleteCalled     int32
 	lockCalled       int32
 	unlockCalled     int32
 	simulateLockRace bool
@@ -62,6 +63,7 @@ func (s *openAITokenCacheStub) SetAccessToken(ctx context.Context, cacheKey stri
 }
 
 func (s *openAITokenCacheStub) DeleteAccessToken(ctx context.Context, cacheKey string) error {
+	atomic.AddInt32(&s.deleteCalled, 1)
 	if s.deleteErr != nil {
 		return s.deleteErr
 	}
@@ -150,6 +152,59 @@ func (s *openAIOAuthServiceStub) BuildAccountCredentials(info *OpenAITokenInfo) 
 	}
 }
 
+func TestOpenAIGatewayService_AgentIdentityPrecedesWebTokenProvider(t *testing.T) {
+	provider := NewOpenAITokenProvider(nil, nil, nil)
+	gateway := &OpenAIGatewayService{openAITokenProvider: provider}
+
+	tests := []struct {
+		name         string
+		account      *Account
+		wantToken    string
+		wantAuthMode string
+	}{
+		{
+			name: "web agent identity",
+			account: &Account{Platform: PlatformOpenAI, Type: AccountTypeWeb, Credentials: map[string]any{
+				"auth_mode": OpenAIAuthModeAgentIdentity,
+			}},
+			wantAuthMode: OpenAIAuthModeAgentIdentity,
+		},
+		{
+			name: "oauth agent identity",
+			account: &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{
+				"auth_mode": OpenAIAuthModeAgentIdentity,
+			}},
+			wantAuthMode: OpenAIAuthModeAgentIdentity,
+		},
+		{
+			name: "ordinary web session",
+			account: &Account{Platform: PlatformOpenAI, Type: AccountTypeWeb, Credentials: map[string]any{
+				"access_token": "web-session-token",
+			}},
+			wantToken:    "web-session-token",
+			wantAuthMode: "openai-login",
+		},
+		{
+			name: "ordinary web personal access token",
+			account: &Account{Platform: PlatformOpenAI, Type: AccountTypeWeb, Credentials: map[string]any{
+				"auth_mode":    OpenAIAuthModePersonalAccessToken,
+				"access_token": "web-pat-token",
+			}},
+			wantToken:    "web-pat-token",
+			wantAuthMode: "openai-login",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			token, authMode, err := gateway.GetAccessToken(context.Background(), tt.account)
+			require.NoError(t, err)
+			require.Equal(t, tt.wantToken, token)
+			require.Equal(t, tt.wantAuthMode, authMode)
+		})
+	}
+}
+
 func TestOpenAITokenProvider_CacheHit(t *testing.T) {
 	cache := newOpenAITokenCacheStub()
 	account := &Account{
@@ -161,15 +216,157 @@ func TestOpenAITokenProvider_CacheHit(t *testing.T) {
 		},
 	}
 	cacheKey := OpenAITokenCacheKey(account)
-	cache.tokens[cacheKey] = "cached-token"
+	cache.tokens[cacheKey] = "db-token"
 
-	provider := NewOpenAITokenProvider(nil, cache, nil)
+	provider := NewOpenAITokenProvider(&openAIAccountRepoStub{account: account}, cache, nil)
 
 	token, err := provider.GetAccessToken(context.Background(), account)
 	require.NoError(t, err)
-	require.Equal(t, "cached-token", token)
+	require.Equal(t, "db-token", token)
 	require.Equal(t, int32(1), atomic.LoadInt32(&cache.getCalled))
 	require.Equal(t, int32(0), atomic.LoadInt32(&cache.setCalled))
+	require.Equal(t, int32(0), atomic.LoadInt32(&cache.deleteCalled))
+}
+
+func TestOpenAITokenProvider_CacheHitAllowsVersionedProjectionWithoutStoredToken(t *testing.T) {
+	cache := newOpenAITokenCacheStub()
+	account := &Account{
+		ID:       1000,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Credentials: map[string]any{
+			"_token_version": int64(7),
+		},
+	}
+	cache.tokens[OpenAITokenCacheKey(account)] = "cached-runtime-token"
+	provider := NewOpenAITokenProvider(&openAIAccountRepoStub{account: account}, cache, nil)
+
+	token, err := provider.GetAccessToken(context.Background(), account)
+
+	require.NoError(t, err)
+	require.Equal(t, "cached-runtime-token", token)
+	require.Equal(t, int32(0), atomic.LoadInt32(&cache.deleteCalled))
+	require.Equal(t, int32(0), atomic.LoadInt32(&cache.setCalled))
+}
+
+func TestOpenAITokenProvider_CacheCredentialMismatchDeletesAndUsesAccountToken(t *testing.T) {
+	cache := newOpenAITokenCacheStub()
+	account := &Account{
+		ID:       1001,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Credentials: map[string]any{
+			"access_token": "rotated-token",
+			"auth_mode":    OpenAIAuthModePersonalAccessToken,
+		},
+	}
+	cacheKey := OpenAITokenCacheKey(account)
+	cache.tokens[cacheKey] = "stale-token"
+	provider := NewOpenAITokenProvider(&openAIAccountRepoStub{account: account}, cache, nil)
+
+	token, err := provider.GetAccessToken(context.Background(), account)
+
+	require.NoError(t, err)
+	require.Equal(t, "rotated-token", token)
+	require.Equal(t, int32(1), atomic.LoadInt32(&cache.deleteCalled))
+	require.Equal(t, int32(1), atomic.LoadInt32(&cache.setCalled))
+	require.Equal(t, "rotated-token", cache.tokens[cacheKey])
+}
+
+func TestOpenAITokenProvider_OldSnapshotAndOldCacheNeverWinAfterPATRotationWhenDeleteFails(t *testing.T) {
+	cache := newOpenAITokenCacheStub()
+	cache.deleteErr = errors.New("redis unavailable")
+	oldSnapshot := &Account{
+		ID:       1002,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Credentials: map[string]any{
+			"access_token":   "old-token",
+			"auth_mode":      OpenAIAuthModePersonalAccessToken,
+			"_token_version": int64(10),
+		},
+	}
+	authoritative := &Account{
+		ID:       oldSnapshot.ID,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Credentials: map[string]any{
+			"access_token":   "new-token",
+			"auth_mode":      OpenAIAuthModePersonalAccessToken,
+			"_token_version": int64(11),
+		},
+	}
+	cacheKey := OpenAITokenCacheKey(oldSnapshot)
+	cache.tokens[cacheKey] = "old-token"
+	provider := NewOpenAITokenProvider(&openAIAccountRepoStub{account: authoritative}, cache, nil)
+
+	token, err := provider.GetAccessToken(context.Background(), oldSnapshot)
+
+	require.NoError(t, err)
+	require.Equal(t, "new-token", token)
+	require.NotEqual(t, "old-token", token)
+	require.Equal(t, int32(1), atomic.LoadInt32(&cache.deleteCalled))
+	require.Equal(t, "new-token", cache.tokens[cacheKey])
+}
+
+func TestOpenAIGateway_WebPATOldSnapshotAndCacheNeverWinAfterRotation(t *testing.T) {
+	cache := newOpenAITokenCacheStub()
+	cache.deleteErr = errors.New("redis unavailable")
+	oldSnapshot := &Account{
+		ID:       1004,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeWeb,
+		Credentials: map[string]any{
+			"access_token":   "old-web-token",
+			"auth_mode":      OpenAIAuthModePersonalAccessToken,
+			"_token_version": int64(20),
+		},
+	}
+	authoritative := &Account{
+		ID:       oldSnapshot.ID,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeWeb,
+		Credentials: map[string]any{
+			"access_token":   "new-web-token",
+			"auth_mode":      OpenAIAuthModePersonalAccessToken,
+			"_token_version": int64(21),
+		},
+	}
+	cacheKey := OpenAITokenCacheKey(oldSnapshot)
+	cache.tokens[cacheKey] = "old-web-token"
+	repo := &openAIAccountRepoStub{account: authoritative}
+	provider := NewOpenAITokenProvider(repo, cache, nil)
+	gateway := &OpenAIGatewayService{accountRepo: repo, openAITokenProvider: provider}
+
+	token, authMode, err := gateway.GetAccessToken(context.Background(), oldSnapshot)
+
+	require.NoError(t, err)
+	require.Equal(t, "new-web-token", token)
+	require.Equal(t, "openai-login", authMode)
+	require.NotEqual(t, "old-web-token", token)
+	require.Equal(t, int32(1), atomic.LoadInt32(&cache.deleteCalled))
+	require.Equal(t, "new-web-token", cache.tokens[cacheKey])
+}
+
+func TestOpenAITokenProvider_CacheHitFailsClosedWhenAuthoritativeReadFails(t *testing.T) {
+	cache := newOpenAITokenCacheStub()
+	account := &Account{
+		ID:       1003,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Credentials: map[string]any{
+			"access_token":   "old-token",
+			"auth_mode":      OpenAIAuthModePersonalAccessToken,
+			"_token_version": int64(10),
+		},
+	}
+	cache.tokens[OpenAITokenCacheKey(account)] = "old-token"
+	provider := NewOpenAITokenProvider(&openAIAccountRepoStub{getErr: errors.New("database unavailable")}, cache, nil)
+
+	token, err := provider.GetAccessToken(context.Background(), account)
+
+	require.ErrorContains(t, err, "verify openai token cache hit")
+	require.Empty(t, token)
 }
 
 func TestOpenAITokenProvider_CacheMiss_FromCredentials(t *testing.T) {
@@ -734,11 +931,15 @@ func TestOpenAITokenProvider_Real_LockFailedWait(t *testing.T) {
 		cache.mu.Unlock()
 	}()
 
-	provider := NewOpenAITokenProvider(nil, cache, nil)
+	authoritative := *account
+	authoritative.Credentials = shallowCopyMap(account.Credentials)
+	authoritative.Credentials["access_token"] = "refreshed-by-other"
+	authoritative.Credentials["expires_at"] = time.Now().Add(time.Hour).Format(time.RFC3339)
+	authoritative.Credentials["_token_version"] = int64(2)
+	provider := NewOpenAITokenProvider(&openAIAccountRepoStub{account: &authoritative}, cache, nil)
 	token, err := provider.GetAccessToken(context.Background(), account)
 	require.NoError(t, err)
-	// Should get either the fallback token or the refreshed one
-	require.NotEmpty(t, token)
+	require.Equal(t, "refreshed-by-other", token)
 }
 
 func TestOpenAITokenProvider_Real_CacheHitAfterWait(t *testing.T) {
@@ -903,7 +1104,12 @@ func TestOpenAITokenProvider_Real_LockRace_PollingHitsCache(t *testing.T) {
 		cache.mu.Unlock()
 	}()
 
-	provider := NewOpenAITokenProvider(nil, cache, nil)
+	authoritative := *account
+	authoritative.Credentials = shallowCopyMap(account.Credentials)
+	authoritative.Credentials["access_token"] = "winner-token"
+	authoritative.Credentials["expires_at"] = time.Now().Add(time.Hour).Format(time.RFC3339)
+	authoritative.Credentials["_token_version"] = int64(2)
+	provider := NewOpenAITokenProvider(&openAIAccountRepoStub{account: &authoritative}, cache, nil)
 	token, err := provider.GetAccessToken(context.Background(), account)
 	require.NoError(t, err)
 	require.Equal(t, "winner-token", token)
@@ -960,7 +1166,12 @@ func TestOpenAITokenProvider_RuntimeMetrics_LockWaitHitAndSnapshot(t *testing.T)
 		cache.mu.Unlock()
 	}()
 
-	provider := NewOpenAITokenProvider(nil, cache, nil)
+	authoritative := *account
+	authoritative.Credentials = shallowCopyMap(account.Credentials)
+	authoritative.Credentials["access_token"] = "winner-token"
+	authoritative.Credentials["expires_at"] = time.Now().Add(time.Hour).Format(time.RFC3339)
+	authoritative.Credentials["_token_version"] = int64(2)
+	provider := NewOpenAITokenProvider(&openAIAccountRepoStub{account: &authoritative}, cache, nil)
 	token, err := provider.GetAccessToken(context.Background(), account)
 	require.NoError(t, err)
 	require.Equal(t, "winner-token", token)

@@ -6,8 +6,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// 当数组末尾不是用户消息时（典型场景：Agent 工具循环结束于 tool/assistant），
-// 应直接跳过审计——不再回溯查找历史中的某条用户消息。
+// 当末尾有效消息不是用户消息时（典型场景：Agent 工具循环结束于 tool/assistant），
+// 应直接跳过审计——不再回溯查找历史中的某条用户消息。Anthropic 会先跳过末尾 system。
 
 func TestExtractContentModerationInput_AnthropicAgentToolLoopSkipsAudit(t *testing.T) {
 	body := []byte(`{
@@ -50,19 +50,39 @@ func TestExtractContentModerationInput_AnthropicMultiTurnExtractsLatestUser(t *t
 	require.Equal(t, "Q2", input.Text)
 }
 
-func TestExtractContentModerationInput_AnthropicTrailingSystemExtractsLatestUser(t *testing.T) {
-	body := []byte(`{
-		"messages": [
-			{"role":"user","content":"Q1"},
-			{"role":"assistant","content":"A1"},
-			{"role":"user","content":"Q2"},
-			{"role":"system","content":"request metadata"}
-		]
-	}`)
-
-	input := ExtractContentModerationInput(ContentModerationProtocolAnthropicMessages, body)
-
-	require.Equal(t, "Q2", input.Text)
+func TestExtractContentModerationInput_AnthropicLastNonSystemRoleBoundary(t *testing.T) {
+	for _, role := range []string{"user", "system", "assistant", "tool"} {
+		t.Run(role, func(t *testing.T) {
+			body := []byte(`{"messages":[
+				{"role":"user","content":"historical-keyword"},
+				{"role":"assistant","content":"A1"},
+				{"role":"user","content":"Q2"},
+				{"role":"` + role + `","content":[
+					{"type":"text","text":"latest-keyword"},
+					{"type":"image","source":{"type":"base64","media_type":"image/png","data":"aW1n"}}
+				]}
+			]}`)
+			input := ExtractContentModerationInput(ContentModerationProtocolAnthropicMessages, body)
+			keywordText := extractContentModerationKeywordText(ContentModerationProtocolAnthropicMessages, body)
+			if role == "user" {
+				require.Equal(t, "latest-keyword", input.Text)
+				require.Equal(t, []string{"data:image/png;base64,aW1n"}, input.Images)
+				require.Equal(t, "latest-keyword", keywordText)
+			} else if role == "system" {
+				require.Equal(t, "Q2", input.Text)
+				require.Empty(t, input.Images)
+				require.Equal(t, "Q2", keywordText)
+			} else {
+				require.Empty(t, input.Text)
+				require.Empty(t, input.Images)
+				require.Empty(t, keywordText)
+			}
+			_, historicalHit := matchBlockedKeyword(keywordText, []string{"historical-keyword"})
+			require.False(t, historicalHit)
+			_, latestHit := matchBlockedKeyword(keywordText, []string{"latest-keyword"})
+			require.Equal(t, role == "user", latestHit)
+		})
+	}
 }
 
 func TestExtractContentModerationInput_AnthropicStreamResendExtractsResend(t *testing.T) {

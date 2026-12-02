@@ -12,6 +12,15 @@ vi.mock('@/api/client', () => ({
   },
 }))
 
+import {
+  confirmBatchDelete,
+  exchangeOpenAIWebOAuthCode,
+  exportData,
+  getAvailableModels,
+  previewBatchDelete,
+  refreshCredentials,
+  setPrivacy,
+} from '@/api/admin/accounts'
 
 describe('admin accounts api', () => {
   beforeEach(() => {
@@ -40,6 +49,17 @@ describe('admin accounts api', () => {
         include_proxies: 'false',
       },
     })
+    expect(result).toBe(response)
+  })
+
+  it('uses canonical OpenAI Web OAuth code exchange endpoint', async () => {
+    const response = { access_token: 'web-access' }
+    post.mockResolvedValue({ data: response })
+
+    const payload = { session_id: 'session-id', code: 'code', state: 'state', proxy_id: 7 }
+    const result = await exchangeOpenAIWebOAuthCode(42, payload)
+
+    expect(post).toHaveBeenCalledWith('/admin/openai/web/accounts/42/oauth/exchange-code', payload)
     expect(result).toBe(response)
   })
 
@@ -84,6 +104,18 @@ describe('admin accounts api', () => {
 
     expect(await refreshCredentials(10)).toEqual({ account })
     expect(post).toHaveBeenCalledWith('/admin/accounts/10/refresh')
+  })
+
+  it('passes refresh flag through account available models request', async () => {
+    const models = [{ id: 'claude-sonnet-4.6', display_name: 'Claude Sonnet 4.6' }]
+    get.mockResolvedValue({ data: models })
+
+    const result = await getAvailableModels(42, { refresh: true })
+
+    expect(get).toHaveBeenCalledWith('/admin/accounts/42/models', {
+      params: { refresh: true },
+    })
+    expect(result).toBe(models)
   })
 
   it('previews filtered account deletion with the current filters', async () => {

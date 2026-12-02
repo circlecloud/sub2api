@@ -45,6 +45,8 @@ type stubAdminService struct {
 	lastBulkUpdateAccountInput          *service.BulkUpdateAccountsInput
 	getAccountResult                    *service.Account
 	updateAccountCalls                  int
+	updateAccountAndClearErrorCalls     int
+	afterUpdateCommit                   func()
 	updateAccountExtraCalls             int
 	bulkUpdateGroupsErr                 error
 	checkMixedErr                       error
@@ -563,6 +565,18 @@ func (s *stubAdminService) UpdateAccount(ctx context.Context, id int64, input *s
 	}
 	account := service.Account{ID: id, Name: input.Name, Type: input.Type, Credentials: input.Credentials, ProxyID: input.ProxyID, Status: service.StatusActive}
 	return &account, nil
+}
+
+func (s *stubAdminService) UpdateAccountAndClearError(ctx context.Context, id int64, input *service.UpdateAccountInput) (*service.Account, error) {
+	s.mu.Lock()
+	s.updateAccountAndClearErrorCalls++
+	hook := s.afterUpdateCommit
+	s.mu.Unlock()
+	account, err := s.UpdateAccount(ctx, id, input)
+	if err == nil && hook != nil {
+		hook()
+	}
+	return account, err
 }
 
 func (s *stubAdminService) UpdateAccountExtra(ctx context.Context, id int64, updates map[string]any) error {

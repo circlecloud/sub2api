@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	openaiidentity "github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -160,6 +161,97 @@ func TestOpenAIAgentIdentityPassthroughKeepsSessionAndPromptCacheHeaders(t *test
 	require.NoError(t, err)
 	require.Equal(t, oauthReq.Header.Get("session_id"), req.Header.Get("session_id"))
 	require.Equal(t, oauthReq.Header.Get("conversation_id"), req.Header.Get("conversation_id"))
+}
+
+func TestOpenAIWebAndLegacyAgentIdentityUseChatGPTCodexRequests(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for index, accountType := range []string{AccountTypeWeb} {
+		t.Run(accountType, func(t *testing.T) {
+			key, privateKey := newTestAgentIdentityKey(t)
+			account := &Account{
+				ID:       int64(240 + index),
+				Platform: PlatformOpenAI,
+				Type:     accountType,
+				Credentials: map[string]any{
+					"auth_mode":                  OpenAIAuthModeAgentIdentity,
+					"agent_runtime_id":           key.runtimeID,
+					"agent_private_key":          privateKey,
+					"task_id":                    key.taskID,
+					"chatgpt_account_id":         "account-" + accountType,
+					"chatgpt_account_is_fedramp": true,
+				},
+			}
+			require.True(t, IsOpenAIChatGPTCodexAccount(account))
+
+			body := []byte(`{"model":"gpt-5.4","instructions":"Reply OK","input":[],"stream":true,"prompt_cache_key":"cache-agent"}`)
+			newContext := func() *gin.Context {
+				recorder := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(recorder)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+				c.Request.Header.Set("User-Agent", "Mozilla/5.0")
+				return c
+			}
+			svc := &OpenAIGatewayService{}
+
+			forwardReq, err := svc.buildUpstreamRequest(context.Background(), newContext(), account, body, "", true, "cache-agent", true)
+			require.NoError(t, err)
+			assertOpenAIAgentIdentityCodexHTTPRequest(t, forwardReq, account)
+
+			passthroughReq, err := svc.buildUpstreamRequestOpenAIPassthrough(context.Background(), newContext(), account, body, "")
+			require.NoError(t, err)
+			assertOpenAIAgentIdentityCodexHTTPRequest(t, passthroughReq, account)
+
+			wsURL, err := svc.buildOpenAIResponsesWSURL(account)
+			require.NoError(t, err)
+			require.Equal(t, strings.Replace(chatgptCodexURL, "https://", "wss://", 1), wsURL)
+			require.Contains(t, wsURL, "chatgpt.com")
+
+			wsHeaders, _, err := svc.buildOpenAIWSHeaders(
+				context.Background(), newContext(), account, "",
+				OpenAIWSProtocolDecision{Transport: OpenAIUpstreamTransportResponsesWebsocketV2},
+				true, "", "", "cache-agent", "", "",
+			)
+			require.NoError(t, err)
+			require.Equal(t, account.GetChatGPTAccountID(), wsHeaders.Get("chatgpt-account-id"))
+			require.Equal(t, "true", wsHeaders.Get("x-openai-fedramp"))
+			assertOpenAICodexIdentityHeaders(t, wsHeaders)
+			require.Equal(t, openAIWSBetaV2Value, wsHeaders.Get("OpenAI-Beta"))
+			wsHeaders, err = svc.refreshOpenAIAgentIdentityHeaders(context.Background(), account, wsHeaders)
+			require.NoError(t, err)
+			require.Equal(t, "AgentAssertion", strings.SplitN(wsHeaders.Get("Authorization"), " ", 2)[0])
+			require.Equal(t, account.GetCredential("task_id"), decodeAgentAssertionTask(t, wsHeaders.Get("Authorization")))
+			require.NotContains(t, wsHeaders.Get("Authorization"), privateKey)
+
+			payload := svc.buildOpenAIWSCreatePayload(map[string]any{"model": "gpt-5.4", "input": []any{}}, account)
+			require.Equal(t, "response.create", payload["type"])
+			require.Equal(t, true, payload["stream"])
+			require.Equal(t, false, payload["store"])
+		})
+	}
+}
+
+func assertOpenAIAgentIdentityCodexHTTPRequest(t *testing.T, req *http.Request, account *Account) {
+	t.Helper()
+	require.Equal(t, chatgptCodexURL, req.URL.String())
+	require.Equal(t, "chatgpt.com", req.Host)
+	require.Equal(t, "AgentAssertion", strings.SplitN(req.Header.Get("Authorization"), " ", 2)[0])
+	require.Equal(t, account.GetCredential("task_id"), decodeAgentAssertionTask(t, req.Header.Get("Authorization")))
+	require.NotContains(t, req.Header.Get("Authorization"), account.GetCredential("agent_private_key"))
+	require.Equal(t, account.GetChatGPTAccountID(), req.Header.Get("chatgpt-account-id"))
+	require.Equal(t, "true", req.Header.Get("x-openai-fedramp"))
+	assertOpenAICodexIdentityHeaders(t, req.Header)
+	require.Empty(t, req.Header.Get("OpenAI-Beta"))
+}
+
+func assertOpenAICodexIdentityHeaders(t *testing.T, headers http.Header) {
+	t.Helper()
+	originator, pairedUserAgent, ok := openaiidentity.PairCodexClientIdentity(headers.Get("user-agent"))
+	require.True(t, ok)
+	require.Equal(t, originator, headers.Get("originator"))
+	require.Equal(t, pairedUserAgent, headers.Get("user-agent"))
+	if version := headers.Get("version"); version != "" {
+		require.GreaterOrEqual(t, CompareVersions(version, codexUpstreamMinVersion), 0)
+	}
 }
 
 func TestOpenAIAgentIdentityErrorRedactionDoesNotLeakCredentialValues(t *testing.T) {

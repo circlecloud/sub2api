@@ -29,6 +29,13 @@
         <Icon v-else name="key" size="xs" />
         <span>{{ typeLabel }}</span>
       </span>
+      <span
+        v-if="webClientBadge"
+        data-testid="web-client-badge"
+      >
+        <Icon :name="webClientBadge.icon" size="xs" aria-hidden="true" />
+        <span>{{ webClientBadge.label }}</span>
+      </span>
     </div>
     <!-- Row 2: Plan type + Privacy mode (only if either exists) -->
     <div v-if="planLabel || privacyBadge" class="inline-flex items-center overflow-hidden rounded-md">
@@ -80,6 +87,10 @@ import { useI18n } from 'vue-i18n'
 import type { AccountPlatform, AccountType } from '@/types'
 import { platformLabel as sharedPlatformLabel } from '@/utils/platformColors'
 import { normalizePlanType, openAIPlanTypeLabel } from '@/utils/planType'
+import { isOpenAIWebAccount } from '@/utils/openaiWebAccount'
+import {
+  OPENAI_WEB_PLATFORM_CLIENT_ID,
+} from '@/composables/useOpenAIOAuth'
 import { formatDateOnly, formatDateTimeToMinute } from '@/utils/format'
 import GrokFreeIcon from './GrokFreeIcon.vue'
 import PlatformIcon from './PlatformIcon.vue'
@@ -91,6 +102,7 @@ interface Props {
   platform: AccountPlatform
   type: AccountType
   authMode?: string
+  clientId?: string | null
   planType?: string
   privacyMode?: string
   subscriptionExpiresAt?: string
@@ -100,6 +112,18 @@ interface Props {
 }
 
 const props = defineProps<Props>()
+
+const webClientBadge = computed(() => {
+  const clientId = props.clientId?.trim() || OPENAI_WEB_PLATFORM_CLIENT_ID
+  switch (clientId) {
+    case OPENAI_WEB_PLATFORM_CLIENT_ID:
+      return { label: 'Platform', icon: 'terminal' as const }
+    case OPENAI_WEB_CHATGPT_CLIENT_ID:
+      return { label: 'ChatGPT', icon: 'chat' as const }
+    default:
+      return null
+  }
+})
 
 const platformLabel = computed(() => sharedPlatformLabel(props.platform))
 
@@ -377,9 +401,9 @@ const expiresLabel = computed(() => {
   return formatted ? `${t('admin.accounts.subscriptionExpires')} ${formatted}` : ''
 })
 
-// Privacy badge — shows different states for OpenAI/Antigravity OAuth privacy setting
+// Privacy badge — OpenAI OAuth/Web and Antigravity OAuth privacy settings
 const privacyBadge = computed(() => {
-  if (props.type !== 'oauth' || !props.privacyMode) return null
+  if ((props.type !== 'oauth' && !isOpenAIWebAccount(props)) || !props.privacyMode) return null
   // 支持 OpenAI 和 Antigravity 平台
   if (props.platform !== 'openai' && props.platform !== 'antigravity') return null
 

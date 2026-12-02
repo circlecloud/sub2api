@@ -1631,5 +1631,8 @@ func (s *OpenAIGatewayService) codexIdentityOverrideUA(account *Account) string 
 	if s != nil && s.cfg != nil && s.cfg.Gateway.ForceCodexCLI {
 		return ""
 	}
+	if account == nil {
+		return ""
+	}
 	return account.GetOpenAIUserAgent()
 }

@@ -48,6 +48,18 @@ func (r *tokenRefreshCandidateRepo) ListOAuthRefreshCandidatePage(_ context.Cont
 				break
 			}
 		}
+		refreshToken := account.GetCredential("refresh_token")
+		refreshableWebAccount := account.Platform == PlatformOpenAI && IsOpenAIWebAccount(&account) &&
+			openaipkg.WebOAuthClientAllowsRefresh(OpenAIWebClientIDFromAccount(&account))
+		if refreshableWebAccount {
+			refreshToken = OpenAIWebRefreshTokenFromAccount(&account)
+		}
+		refreshableType := account.Type == AccountTypeOAuth ||
+			(options.IncludeSetupToken && account.Type == AccountTypeSetupToken) ||
+			refreshableWebAccount
+		inRetryCooldown := account.TempUnschedulableUntil != nil &&
+			account.TempUnschedulableUntil.After(now) &&
+			strings.HasPrefix(account.TempUnschedulableReason, "token refresh retry exhausted:")
 		if options.ActiveOnly && account.Status != StatusActive ||
 			!refreshableType ||
 			!platformAllowed ||

@@ -1853,6 +1853,10 @@ func (h *AccountHandler) ApplyOAuthCredentials(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
+	if (isWebAccount && req.Type != service.AccountTypeWeb) || (!isWebAccount && req.Type == service.AccountTypeWeb) {
+		response.ErrorFrom(c, infraerrors.BadRequest("OAUTH_ACCOUNT_TYPE_MISMATCH", "oauth credential type does not match the existing account"))
+		return
+	}
 	if err := service.ValidateUpstreamRequestIDHeaderExtra(req.Extra); err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -1978,7 +1982,7 @@ func (h *AccountHandler) ClearError(c *gin.Context) {
 
 	// 清除错误后，同时清除 token 缓存，确保下次请求会获取最新的 token（触发刷新或从 DB 读取）
 	// 这解决了管理员重置账号状态后，旧的失效 token 仍在缓存中导致立即再次 401 的问题
-	if h.tokenCacheInvalidator != nil && account.IsOAuth() {
+	if h.tokenCacheInvalidator != nil && (account.IsOAuth() || service.IsOpenAIWebAccount(account)) {
 		if invalidateErr := h.tokenCacheInvalidator.InvalidateToken(c.Request.Context(), account); invalidateErr != nil {
 			log.Printf("[WARN] Failed to invalidate token cache for account %d: %v", accountID, invalidateErr)
 		}
@@ -2187,7 +2191,7 @@ func (h *AccountHandler) BatchClearError(c *gin.Context) {
 			}
 
 			// 清除错误后，同时清除 token 缓存
-			if h.tokenCacheInvalidator != nil && account.IsOAuth() {
+			if h.tokenCacheInvalidator != nil && (account.IsOAuth() || service.IsOpenAIWebAccount(account)) {
 				if invalidateErr := h.tokenCacheInvalidator.InvalidateToken(gctx, account); invalidateErr != nil {
 					log.Printf("[WARN] Failed to invalidate token cache for account %d: %v", accountID, invalidateErr)
 				}
@@ -3397,7 +3401,7 @@ func (h *AccountHandler) SyncUpstreamModelsPreview(c *gin.Context) {
 	response.Success(c, catalog)
 }
 
-// SetPrivacy handles setting privacy for a single OpenAI/Antigravity OAuth account
+// SetPrivacy handles setting privacy for a single OpenAI OAuth/Web or Antigravity OAuth account
 // POST /api/v1/admin/accounts/:id/set-privacy
 func (h *AccountHandler) SetPrivacy(c *gin.Context) {
 	accountID, err := strconv.ParseInt(c.Param("id"), 10, 64)
@@ -3410,8 +3414,12 @@ func (h *AccountHandler) SetPrivacy(c *gin.Context) {
 		response.NotFound(c, "Account not found")
 		return
 	}
-	if account.Type != service.AccountTypeOAuth {
-		response.BadRequest(c, "Only OAuth accounts support privacy setting")
+	if account.IsOpenAISiwc() {
+		response.ErrorFrom(c, infraerrors.BadRequest("OPENAI_SIWC_PRIVACY_UNSUPPORTED", "SIWC does not support changing ChatGPT privacy settings through this API"))
+		return
+	}
+	if account.Type != service.AccountTypeOAuth && !service.IsOpenAIWebAccount(account) {
+		response.BadRequest(c, "Only OAuth and OpenAI Web accounts support privacy setting")
 		return
 	}
 	var mode string
@@ -3421,7 +3429,7 @@ func (h *AccountHandler) SetPrivacy(c *gin.Context) {
 	case service.PlatformAntigravity:
 		mode = h.adminService.ForceAntigravityPrivacy(c.Request.Context(), account)
 	default:
-		response.BadRequest(c, "Only OpenAI and Antigravity OAuth accounts support privacy setting")
+		response.BadRequest(c, "Only OpenAI OAuth/Web and Antigravity OAuth accounts support privacy setting")
 		return
 	}
 	if mode == "" {

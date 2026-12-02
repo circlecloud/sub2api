@@ -17,6 +17,13 @@ type tokenCacheInvalidatorRecorder struct {
 	err         error
 }
 
+func (r *tokenCacheInvalidatorRecorder) InvalidateToken(ctx context.Context, account *service.Account) error {
+	r.calls++
+	r.accounts = append(r.accounts, account)
+	r.contextErrs = append(r.contextErrs, ctx.Err())
+	return r.err
+}
+
 type openaiOAuthClientHandlerStub struct {
 	refreshCalls   int
 	usedClientID   string
@@ -194,6 +201,116 @@ func TestOpenAIOAuthHandler_ExchangeCodeRejectsClientIDMismatch(t *testing.T) {
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 	require.Equal(t, "OPENAI_OAUTH_CLIENT_MISMATCH", resp.Reason)
 	require.Zero(t, client.exchangeCalls)
+}
+
+func TestOpenAIOAuthHandler_CreateAccountFromCodexPATUpdatesAccountAndInvalidatesCache(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	accountID := int64(42)
+	proxyID := int64(9)
+	adminSvc := &stubAdminService{getAccountResult: &service.Account{
+		ID:       accountID,
+		Name:     "existing-openai",
+		Platform: service.PlatformOpenAI,
+		Type:     service.AccountTypeOAuth,
+		Status:   service.StatusError,
+		Credentials: map[string]any{
+			"access_token":  "old-token",
+			"refresh_token": "old-refresh",
+			"model_mapping": map[string]any{"alias": "gpt-5"},
+		},
+		Extra: map[string]any{"operator_note": "preserve"},
+	}}
+	requestCtx, cancelRequest := context.WithCancel(context.Background())
+	adminSvc.afterUpdateCommit = cancelRequest
+	oauthSvc := service.NewOpenAIOAuthService(nil, &openaiOAuthClientHandlerStub{})
+	defer oauthSvc.Stop()
+	invalidator := &tokenCacheInvalidatorRecorder{}
+	h := NewOpenAIOAuthHandlerWithTokenCache(oauthSvc, adminSvc, nil, invalidator)
+	h.resolveProxyIDURL = func(_ context.Context, gotProxyID *int64, _ string) (string, error) {
+		require.NotNil(t, gotProxyID)
+		require.Equal(t, proxyID, *gotProxyID)
+		return "http://proxy.example", nil
+	}
+	h.validateCodexPAT = func(_ context.Context, token, proxyURL string) (*service.OpenAITokenInfo, error) {
+		require.Equal(t, "at-new-token", token)
+		require.Equal(t, "http://proxy.example", proxyURL)
+		return &service.OpenAITokenInfo{
+			AccessToken:      token,
+			AuthMode:         service.OpenAIAuthModePersonalAccessToken,
+			Email:            "pat@example.com",
+			ChatGPTUserID:    "user-1",
+			ChatGPTAccountID: "acct-1",
+			PlanType:         "plus",
+		}, nil
+	}
+
+	r := gin.New()
+	r.POST("/admin/openai/create-from-codex-pat", h.CreateAccountFromCodexPAT)
+	body := bytes.NewBufferString(`{"account_id":42,"access_token":"at-new-token","proxy_id":9}`)
+	req := httptest.NewRequest(http.MethodPost, "/admin/openai/create-from-codex-pat", body).WithContext(requestCtx)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	require.ErrorIs(t, requestCtx.Err(), context.Canceled)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Empty(t, adminSvc.createdAccounts)
+	require.Equal(t, 1, adminSvc.updateAccountAndClearErrorCalls)
+	require.Len(t, adminSvc.updatedAccounts, 1)
+	input := adminSvc.updatedAccounts[0]
+	require.Equal(t, "at-new-token", input.Credentials["access_token"])
+	require.Equal(t, service.OpenAIAuthModePersonalAccessToken, input.Credentials["auth_mode"])
+	require.NotContains(t, input.Credentials, "refresh_token", "handler must pass a credential delta for transaction-time merging")
+	require.Equal(t, service.PlatformOpenAI, input.RequiredPlatform)
+	require.NotNil(t, input.ProxyID)
+	require.Equal(t, proxyID, *input.ProxyID)
+	require.ElementsMatch(t, []string{service.AccountTypeOAuth, service.AccountTypeWeb}, input.AllowedCurrentTypes)
+	require.Equal(t, service.OpenAICredentialModePAT, input.OpenAICredentialMode)
+	require.Equal(t, 1, invalidator.calls)
+	require.Equal(t, accountID, invalidator.accounts[0].ID)
+	require.NoError(t, invalidator.contextErrs[0])
+}
+
+func TestInvalidateTokenAfterCommitIgnoresCanceledRequestContextAndLogsFailure(t *testing.T) {
+	requestCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	invalidator := &tokenCacheInvalidatorRecorder{err: errors.New("redis delete failed")}
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	defer slog.SetDefault(previous)
+
+	invalidateTokenAfterCommit(requestCtx, invalidator, &service.Account{ID: 88, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth})
+
+	require.Equal(t, 1, invalidator.calls)
+	require.NoError(t, invalidator.contextErrs[0], "cache invalidation must not inherit request cancellation")
+	require.Contains(t, logs.String(), "account_token_cache_invalidate_failed")
+	require.Contains(t, logs.String(), "redis delete failed")
+}
+
+func TestOpenAIOAuthHandler_CreateAccountFromCodexPATRejectsWrongAccountBeforeUpstreamCall(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	adminSvc := &stubAdminService{getAccountResult: &service.Account{
+		ID:       42,
+		Platform: service.PlatformAnthropic,
+		Type:     service.AccountTypeAPIKey,
+	}}
+	// A nil OAuth service is intentional: invalid directed accounts must be rejected
+	// before proxy resolution or token validation can call an upstream dependency.
+	h := NewOpenAIOAuthHandler(nil, adminSvc, nil)
+
+	r := gin.New()
+	r.POST("/admin/openai/create-from-codex-pat", h.CreateAccountFromCodexPAT)
+	body := bytes.NewBufferString(`{"account_id":42,"name":"wrong account","access_token":"pat-token"}`)
+	req := httptest.NewRequest(http.MethodPost, "/admin/openai/create-from-codex-pat", body)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	var resp response.Response
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.Contains(t, resp.Message, "account_id must reference an OpenAI")
 }
 
 func extractOpenAIOAuthHandlerState(t *testing.T, rawURL string) string {

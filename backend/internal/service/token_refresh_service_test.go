@@ -261,6 +261,7 @@ func (r *tokenRefreshAccountRepo) UpdateGrokOAuthCredentialsIfUnchanged(
 func (r *tokenRefreshAccountRepo) UpdateOpenAIOAuthCredentialsIfUnchanged(
 	ctx context.Context,
 	id int64,
+	expectedType string,
 	expectedCredentials map[string]any,
 	expectedProxyID *int64,
 	credentials map[string]any,
@@ -275,7 +276,7 @@ func (r *tokenRefreshAccountRepo) UpdateOpenAIOAuthCredentialsIfUnchanged(
 		return false, r.conditionalSuccessErr
 	}
 	account := r.accountsByID[id]
-	if account == nil || account.Platform != PlatformOpenAI || account.Type != AccountTypeOAuth ||
+	if account == nil || account.Platform != PlatformOpenAI || account.Type != expectedType ||
 		account.IsCredentialShadow() || !reflect.DeepEqual(account.Credentials, expectedCredentials) ||
 		!reflect.DeepEqual(account.ProxyID, expectedProxyID) {
 		return false, nil
@@ -508,6 +509,36 @@ func TestTokenRefreshService_RefreshWithRetry_InvalidatesCache(t *testing.T) {
 	require.Equal(t, 0, repo.fullUpdateCalls)
 	require.Equal(t, 1, invalidator.calls)
 	require.Equal(t, "new-token", account.GetCredential("access_token"))
+}
+
+func TestTokenRefreshService_RefreshWithRetry_InvalidatesOpenAIWebCache(t *testing.T) {
+	repo := &tokenRefreshAccountRepo{}
+	invalidator := &tokenCacheInvalidatorStub{}
+	cfg := &config.Config{
+		TokenRefresh: config.TokenRefreshConfig{
+			MaxRetries:          1,
+			RetryBackoffSeconds: 0,
+		},
+	}
+	service := NewTokenRefreshService(repo, nil, nil, nil, nil, nil, invalidator, nil, cfg, nil, nil, nil)
+	account := &Account{
+		ID:          51,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeWeb,
+		Status:      StatusActive,
+		Credentials: map[string]any{"access_token": "old-web-token", "refresh_token": "old-web-refresh"},
+	}
+	repo.accountsByID = map[int64]*Account{account.ID: account}
+	refresher := &tokenRefresherStub{
+		credentials: map[string]any{
+			"access_token": "new-web-token", "refresh_token": "new-web-refresh",
+		},
+	}
+
+	err := service.refreshWithRetry(context.Background(), account, refresher, refresher, time.Hour)
+	require.NoError(t, err)
+	require.Equal(t, 1, invalidator.calls)
+	require.Equal(t, "new-web-token", account.GetCredential("access_token"))
 }
 
 func TestTokenRefreshService_RefreshWithRetry_InvalidatorErrorIgnored(t *testing.T) {

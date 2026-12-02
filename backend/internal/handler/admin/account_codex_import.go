@@ -146,6 +146,7 @@ func isOpenAICodexCredentialAccount(account *service.Account) bool {
 		return false
 	}
 }
+
 func (h *AccountHandler) ImportCodexSession(c *gin.Context) {
 	var req CodexSessionImportRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -170,6 +171,10 @@ func (h *AccountHandler) ImportCodexSession(c *gin.Context) {
 	}
 	if req.LoadFactor != nil && *req.LoadFactor > 10000 {
 		response.BadRequest(c, "load_factor must be <= 10000")
+		return
+	}
+	if _, err := resolveCodexImportAccountType(req); err != nil {
+		response.BadRequest(c, err.Error())
 		return
 	}
 
@@ -209,6 +214,7 @@ func (h *AccountHandler) importCodexSessions(ctx context.Context, req CodexSessi
 			return result, err
 		}
 		if !isOpenAICodexCredentialAccount(forcedAccount) {
+			return result, infraerrors.BadRequest("OPENAI_CODEX_REAUTH_ACCOUNT_REQUIRED", "account_id must reference an OpenAI oauth or web account")
 		}
 		// Directed reauthorization preserves the target account's credential shape;
 		// callers cannot reinterpret an OAuth account as Web (or vice versa) via req.Type.

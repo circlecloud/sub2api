@@ -40,6 +40,39 @@ func (f *fakePromptEngine) Evaluate(context.Context, Request) (*PromptDecision, 
 	return f.decision, f.err
 }
 
+type capturedLegacyEngine struct {
+	request Request
+}
+
+func (e *capturedLegacyEngine) Check(_ context.Context, req Request) (*LegacyDecision, error) {
+	e.request = req.Clone()
+	return &LegacyDecision{Allowed: true, StatusCode: http.StatusOK, Action: "allow"}, nil
+}
+
+type capturedPromptEngine struct {
+	mode    Mode
+	request Request
+}
+
+func (e *capturedPromptEngine) EffectiveMode() Mode { return e.mode }
+func (e *capturedPromptEngine) Enqueue(_ context.Context, req Request) error {
+	e.request = req.Clone()
+	return nil
+}
+func (e *capturedPromptEngine) Evaluate(_ context.Context, req Request) (*PromptDecision, error) {
+	e.request = req.Clone()
+	return &PromptDecision{Kind: DecisionAllow, AllowNextStage: true}, nil
+}
+
+type fakeLegacyModerationService struct {
+	inputs []service.ContentModerationCheckInput
+}
+
+func (s *fakeLegacyModerationService) Check(_ context.Context, input service.ContentModerationCheckInput) (*service.ContentModerationDecision, error) {
+	input.Body = append([]byte(nil), input.Body...)
+	s.inputs = append(s.inputs, input)
+	return &service.ContentModerationDecision{Allowed: true, Action: service.ContentModerationActionAllow}, nil
+}
 func TestCoordinatorModesAndPriority(t *testing.T) {
 	tests := []struct {
 		name           string

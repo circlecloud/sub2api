@@ -90,6 +90,30 @@ func TestMergePreservingSensitiveCreds_NonSensitiveDeletionAllowed(t *testing.T)
 	require.NotContains(t, out, "project_id", "非敏感键 incoming 不传 = 删除")
 }
 
+func TestMergeOpenAIWebCredentialEdit_PreservesHiddenCredentials(t *testing.T) {
+	existing := map[string]any{
+		"email":            "user@example.com",
+		"mail_provider_id": int64(12),
+		"mailbox_id":       int64(34),
+		"refresh_token":    "rt-old",
+		"session_token":    "session-old",
+		"model_mapping":    map[string]any{"gpt-old": "gpt-upstream-old"},
+	}
+	incoming := map[string]any{
+		"model_mapping": map[string]any{"gpt-new": "gpt-upstream-new"},
+	}
+
+	out := MergeOpenAIWebCredentialEdit(existing, incoming)
+
+	require.Equal(t, "user@example.com", out["email"])
+	require.Equal(t, int64(12), out["mail_provider_id"])
+	require.Equal(t, int64(34), out["mailbox_id"])
+	require.Equal(t, "rt-old", out["refresh_token"])
+	require.Equal(t, "session-old", out["session_token"])
+	require.Equal(t, incoming["model_mapping"], out["model_mapping"])
+	require.Equal(t, existing["model_mapping"], map[string]any{"gpt-old": "gpt-upstream-old"}, "不得修改原 map")
+}
+
 func TestIsSensitiveCredentialKey(t *testing.T) {
 	require.True(t, IsSensitiveCredentialKey("refresh_token"))
 	require.True(t, IsSensitiveCredentialKey("password"))

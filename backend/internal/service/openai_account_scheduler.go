@@ -3960,10 +3960,55 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerExcludingFireFly(
 	return s.selectAccountWithScheduler(ctx, groupID, previousResponseID, sessionHash, requestedModel, excludedIDs, requiredTransport, "", "", requireCompact, PlatformOpenAI, false, true)
 }
 
-// SelectAccountWithSchedulerForCapability 按能力要求调度账号。
-// previousResponseCanMove 表示首包 input 可自行重建工具续链，previous_response_id 允许跨账号迁移
-// （粘性加权模式下改为加权偏好而非硬粘连）。
-func (s *OpenAIGatewayService) SelectAccountWithSchedulerForCapability(
+func (s *OpenAIGatewayService) SelectAccountWithSchedulerForWebBackend(
+	ctx context.Context,
+	groupID *int64,
+	sessionHash string,
+	requestedModel string,
+	excludedIDs map[int64]struct{},
+	requireFileUploadAvailable ...bool,
+) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
+	ctx = s.withOpenAIQuotaAutoPauseContext(ctx)
+	requireFileUpload := len(requireFileUploadAvailable) > 0 && requireFileUploadAvailable[0]
+	scheduler := s.getOpenAIAccountScheduler(ctx)
+	fallbackScheduler := scheduler == nil
+	if fallbackScheduler {
+		scheduler = newDefaultOpenAIAccountScheduler(s, s.openaiAccountStats)
+	}
+	if restrictionErr := s.channelPricingRestrictionError(ctx, groupID, requestedModel); restrictionErr != nil {
+		slog.Warn("channel pricing restriction blocked web backend request",
+			"group_id", derefGroupID(groupID),
+			"model", requestedModel)
+		decision := OpenAIAccountScheduleDecision{FailureReason: OpenAISelectionFailureReasonChannelModelRestricted, FailureDetail: restrictionErr.Error()}
+		return nil, decision, withOpenAIAccountSelectionDecision(restrictionErr, decision)
+	}
+	var stickyAccountID int64
+	if sessionHash != "" && s.cache != nil {
+		if accountID, err := s.getStickySessionAccountID(ctx, groupID, sessionHash); err == nil && accountID > 0 {
+			stickyAccountID = accountID
+		}
+	}
+	selection, decision, err := scheduler.Select(ctx, OpenAIAccountScheduleRequest{
+		GroupID:                             groupID,
+		SessionHash:                         sessionHash,
+		StickyAccountID:                     stickyAccountID,
+		RequestedModel:                      requestedModel,
+		RequiredTransport:                   OpenAIUpstreamTransportHTTPSSE,
+		RequiredCapability:                  OpenAIEndpointCapabilityAny,
+		RequireOpenAIWebBackendEnabled:      true,
+		RequireOpenAIWebFileUploadAvailable: requireFileUpload,
+		SkipGroupMembershipCheck:            s.shouldSkipOpenAIScheduleGroupMembershipCheck(),
+		ExcludedIDs:                         excludedIDs,
+	})
+	if fallbackScheduler {
+		err = normalizeOpenAIFallbackNoAvailableError(err)
+	}
+	return selection, decision, withOpenAIAccountSelectionDecision(err, decision)
+}
+
+// selectAccountWithScheduler preserves request constraints through the shared
+// image-size and proxy-quarantine selection pipeline.
+func (s *OpenAIGatewayService) selectAccountWithScheduler(
 	ctx context.Context,
 	groupID *int64,
 	previousResponseID string,

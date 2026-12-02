@@ -322,6 +322,79 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     wrapper.unmount()
   })
 
+  it.each(['oauth', 'apikey'])('matches upstream runtime field order and keeps unique controls for %s', async (type) => {
+    const wrapper = mountModal()
+    await selectButtonByText(wrapper, 'OpenAI')
+    if (type === 'apikey') await selectButtonByText(wrapper, 'API Key')
+
+    const runtime = wrapper.getComponent({ name: 'AccountRuntimeSettingsFields' })
+    const inputs = wrapper.findAll('input[type="datetime-local"]')
+    expect(inputs).toHaveLength(1)
+    const expiry = inputs[0]!.element.parentElement!
+    expect(Array.from(expiry.children).map((element) => element.tagName)).toEqual(['LABEL', 'INPUT', 'DIV', 'P'])
+    expect(Array.from(expiry.querySelectorAll('button')).map((button) => button.textContent?.trim())).toEqual(['payment.oneMonth', 'payment.oneYear'])
+    expect(expiry.querySelectorAll('.input-hint')).toHaveLength(1)
+    expect(expiry.querySelector('.input-hint')?.textContent).toContain('admin.accounts.expiresAtTimezoneHint')
+    expect(wrapper.findAll('p').filter((hint) => hint.text().includes('admin.accounts.expiresAtHint'))).toHaveLength(1)
+    expect(wrapper.findAll('p').filter((hint) => hint.text().includes('admin.accounts.expiresAtTimezoneHint'))).toHaveLength(1)
+    expect(Array.from(expiry.classList)).toEqual(expect.arrayContaining(['border-t', 'border-gray-200', 'pt-4', 'dark:border-dark-600']))
+    const runtimeLabels = ['proxy', 'upstreamRequestIdHeader', 'concurrency', 'loadFactor', 'priority', 'billingRateMultiplier', 'expiresAt'].map((key) => `admin.accounts.${key}`)
+    expect(runtime.findAll('label').map((label) => label.text())).toEqual(runtimeLabels)
+    const upstreamHeaders = wrapper.findAll('[data-testid="upstream-request-id-header"]')
+    expect(upstreamHeaders).toHaveLength(1)
+    const headerBlock = upstreamHeaders[0]!.element.parentElement!
+    expect(headerBlock.previousElementSibling).toBe(wrapper.get('[data-testid="create-proxy-selector"]').element.parentElement)
+    expect(headerBlock.nextElementSibling!.nextElementSibling).toBe(expiry)
+    const autoPauseLabels = wrapper.findAll('label').filter((label) => label.text() === 'admin.accounts.autoPauseOnExpired')
+    expect(autoPauseLabels).toHaveLength(1)
+    const autoPause = autoPauseLabels[0]!.element.parentElement!.parentElement!.parentElement!
+    expect(autoPause.querySelectorAll('button')).toHaveLength(1)
+    const platformSettings = wrapper.get('[data-testid="create-openai-ws-mode"]').element
+    expect(expiry.compareDocumentPosition(platformSettings) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(platformSettings.compareDocumentPosition(autoPause) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    if (type === 'apikey') {
+      const imageSizeTiers = wrapper.get('[data-testid="openai-image-size-tier-1K"]').element.closest('.border-t')!
+      expect(imageSizeTiers.previousElementSibling).toBe(wrapper.get('[data-testid="openai-images-url-to-b64-json-toggle"]').element.parentElement)
+      expect(autoPause.previousElementSibling).toBe(imageSizeTiers)
+    }
+    expect(autoPause.nextElementSibling).toBe(wrapper.get('[data-testid="select-pricing-groups"]').element.parentElement)
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['payment.oneMonth', '2026-02-28T12:34'],
+    ['payment.oneYear', '2027-01-31T12:34'],
+  ])('submits %s expiry with auto-pause and upstream header extra', async (label, expected) => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-01-31T12:34:00'))
+    const wrapper = mountModal()
+    await selectButtonByText(wrapper, 'OpenAI')
+    await selectButtonByText(wrapper, 'API Key')
+    await wrapper.get('form#create-account-form input[type="text"]').setValue('expiry account')
+    await wrapper.get('form#create-account-form input[type="password"]').setValue('test-api-key')
+    await wrapper.get('[data-testid="upstream-request-id-header"]').setValue(' X-Oneapi-Request-Id ')
+    await selectButtonByText(wrapper, label)
+    const input = wrapper.get<HTMLInputElement>('input[type="datetime-local"]')
+    expect(input.element.value).toBe(expected)
+    const runtime = wrapper.getComponent({ name: 'AccountRuntimeSettingsFields' })
+    const initialAutoPause = runtime.props('autoPauseOnExpired')
+    const autoPauseLabel = wrapper.findAll('label').find((label) => label.text() === 'admin.accounts.autoPauseOnExpired')!
+    const autoPause = autoPauseLabel.element.parentElement!.parentElement!.querySelector('button')!
+    autoPause.click()
+    await flushPromises()
+    expect(createAccountMock).not.toHaveBeenCalled()
+
+    await wrapper.get('form#create-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(createAccountMock).toHaveBeenCalledTimes(1)
+    expect(createAccountMock.mock.calls[0]?.[0]).toMatchObject({
+      expires_at: new Date(expected).getTime() / 1000,
+      auto_pause_on_expired: !initialAutoPause,
+      extra: { upstream_request_id_header: 'X-Oneapi-Request-Id' },
+    })
+    wrapper.unmount()
+  })
+
   it('sets month and year expiry presets without submitting the account form', async () => {
     vi.useFakeTimers({ toFake: ['Date'] })
     vi.setSystemTime(new Date('2026-01-31T12:34:00'))
@@ -618,6 +691,26 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     expect(wrapper.find('[data-testid="create-openai-flatten-namespaces-toggle"]').exists()).toBe(
       false
     )
+  })
+
+  it('keeps the Codex fingerprint default off after switching away from and back to OpenAI', async () => {
+    const wrapper = mountModal()
+
+    await selectButtonByText(wrapper, 'OpenAI')
+    expect(
+      wrapper
+        .getComponent('[data-testid="create-codex-fingerprint-mode-select"]')
+        .props('modelValue')
+    ).toBe('off')
+
+    await selectButtonByText(wrapper, 'Anthropic')
+    await selectButtonByText(wrapper, 'OpenAI')
+
+    expect(
+      wrapper
+        .getComponent('[data-testid="create-codex-fingerprint-mode-select"]')
+        .props('modelValue')
+    ).toBe('off')
   })
 
   it('accepts transport status 0 in OpenAI pool retry status codes', async () => {

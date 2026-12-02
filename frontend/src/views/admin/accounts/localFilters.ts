@@ -1,4 +1,5 @@
 import type { Account } from '@/types'
+import { isOpenAIWebAccount } from '@/utils/openaiWebAccount'
 
 export function normalizeOpenAIPlanType(value: unknown): string {
   if (typeof value !== 'string') return ''

@@ -48,36 +48,66 @@ func (h *GatewayHandler) checkSecurityAudit(c *gin.Context, reqLog *zap.Logger, 
 	if h == nil {
 		return nil
 	}
-	return runSecurityAudit(c, reqLog, h.securityAuditCoordinator, h.contentModerationService, apiKey, subject, protocol, model, body, "http")
+	return runSecurityAudit(c, reqLog, h.securityAuditCoordinator, h.contentModerationService, apiKey, subject, protocol, model, body, nil, "http")
 }
 
 func (h *OpenAIGatewayHandler) checkSecurityAudit(c *gin.Context, reqLog *zap.Logger, apiKey *service.APIKey, subject middleware2.AuthSubject, protocol, model string, body []byte) *securityaudit.Decision {
 	if h == nil {
 		return nil
 	}
-	return runSecurityAudit(c, reqLog, h.securityAuditCoordinator, h.contentModerationService, apiKey, subject, protocol, model, body, "http")
+	return runSecurityAudit(c, reqLog, h.securityAuditCoordinator, h.contentModerationService, apiKey, subject, protocol, model, body, nil, "http")
+}
+
+func (h *OpenAIGatewayHandler) checkSecurityAuditWithLegacyModerationBody(c *gin.Context, reqLog *zap.Logger, apiKey *service.APIKey, subject middleware2.AuthSubject, protocol, model string, body, legacyModerationBody []byte) *securityaudit.Decision {
+	if h == nil {
+		return nil
+	}
+	return runSecurityAudit(c, reqLog, h.securityAuditCoordinator, h.contentModerationService, apiKey, subject, protocol, model, body, legacyModerationBody, "http")
 }
 
 func (h *OpenAIGatewayHandler) checkSecurityAuditStage(c *gin.Context, reqLog *zap.Logger, apiKey *service.APIKey, subject middleware2.AuthSubject, protocol, model string, body []byte, stage string) *securityaudit.Decision {
 	if h == nil {
 		return nil
 	}
-	return runSecurityAudit(c, reqLog, h.securityAuditCoordinator, h.contentModerationService, apiKey, subject, protocol, model, body, stage)
+	return runSecurityAudit(c, reqLog, h.securityAuditCoordinator, h.contentModerationService, apiKey, subject, protocol, model, body, nil, stage)
 }
 
-func runSecurityAudit(c *gin.Context, reqLog *zap.Logger, coordinator *securityaudit.Coordinator, legacy *service.ContentModerationService, apiKey *service.APIKey, subject middleware2.AuthSubject, protocol, model string, body []byte, stage string) *securityaudit.Decision {
+func runSecurityAudit(c *gin.Context, reqLog *zap.Logger, coordinator *securityaudit.Coordinator, legacy *service.ContentModerationService, apiKey *service.APIKey, subject middleware2.AuthSubject, protocol, model string, body []byte, auditArgs ...any) *securityaudit.Decision {
+	var legacyModerationBody []byte
+	stage := "http"
+	if len(auditArgs) == 1 {
+		if value, ok := auditArgs[0].(string); ok {
+			stage = value
+		}
+	} else if len(auditArgs) >= 2 {
+		if auditArgs[0] != nil {
+			legacyModerationBody, _ = auditArgs[0].([]byte)
+		}
+		if value, ok := auditArgs[1].(string); ok {
+			stage = value
+		}
+	}
 	if c == nil || c.Request == nil {
 		return nil
 	}
+	legacyInput := buildContentModerationInput(c, apiKey, subject, protocol, model, body)
+	if len(legacyModerationBody) > 0 {
+		legacyInput.Body = legacyModerationBody
+	}
+	if strings.TrimSpace(stage) == "subsequent_turn" {
+		legacyInput.AccountID = boundAccountIDFromGinContext(c)
+	}
+	request := buildSecurityAuditRequestFromLegacy(apiKey, legacyInput, body, legacyModerationBody, stage)
 	cacheCompletion := cachesSecurityAuditCompletion(stage)
 	if cacheCompletion {
 		if completed, exists := c.Get(securityAuditCompletedContextKey); exists && completed == true {
+			decision := securityaudit.Decision{
+				Kind: securityaudit.DecisionAllow, HTTPStatus: http.StatusOK, AllowNextStage: true,
+			}
+			logSecurityAuditStart(reqLog, request, len(body), true)
+			logSecurityAuditDone(reqLog, request, decision, true)
 			return nil
 		}
-	}
-	legacyInput := buildContentModerationInput(c, apiKey, subject, protocol, model, body)
-	if strings.TrimSpace(stage) == "subsequent_turn" {
-		legacyInput.AccountID = boundAccountIDFromGinContext(c)
 	}
 	deferredLegacy := deferAccountModerationIfNeeded(c, reqLog, legacy, legacyInput)
 	if coordinator == nil {
@@ -100,21 +130,21 @@ func runSecurityAudit(c *gin.Context, reqLog *zap.Logger, coordinator *securitya
 		if legacyDecision.Blocked {
 			decision.Kind, decision.HTTPStatus, decision.ErrorCode, decision.ClientMessage, decision.AllowNextStage = securityaudit.DecisionBlock, contentModerationStatus(legacyDecision), "content_policy_violation", legacyDecision.Message, false
 		}
-		if decision.AllowNextStage && cacheCompletion {
+		if decision.Kind == securityaudit.DecisionAllow && cacheCompletion {
 			c.Set(securityAuditCompletedContextKey, true)
 		}
 		return &decision
 	}
-	request := buildSecurityAuditRequestFromLegacy(apiKey, legacyInput, body, stage)
-	request.AccountID = legacyInput.AccountID
 	request.SkipLegacy = deferredLegacy
 	if isSecurityAuditWebSocketStage(request.Stage) {
 		if turnNo, ok := securityAuditWSTurn(c); ok {
 			bodyHash := sha256.Sum256(body)
 			if cached, exists := c.Get(securityAuditWSDedupeContextKey); exists {
 				if entry, ok := cached.(securityAuditWSDedupeEntry); ok &&
-					entry.stage == request.Stage && entry.turn == turnNo && entry.bodyHash == bodyHash {
+					entry.stage == request.Stage && entry.turn == turnNo && entry.bodyHash == bodyHash &&
+					entry.decision.Kind == securityaudit.DecisionAllow {
 					decision := entry.decision
+					logSecurityAuditStart(reqLog, request, len(body), true)
 					logSecurityAuditDone(reqLog, request, decision, true)
 					return &decision
 				}
@@ -132,7 +162,7 @@ func runSecurityAudit(c *gin.Context, reqLog *zap.Logger, coordinator *securitya
 	}
 	logSecurityAuditStart(reqLog, request, len(body), false)
 	decision := coordinator.Check(c.Request.Context(), request)
-	if decision.AllowNextStage && cacheCompletion {
+	if decision.Kind == securityaudit.DecisionAllow && cacheCompletion {
 		c.Set(securityAuditCompletedContextKey, true)
 	}
 	logSecurityAuditDone(reqLog, request, decision, false)
@@ -170,12 +200,13 @@ func securityAuditWSTurn(c *gin.Context) (int, bool) {
 	return turnNo, ok
 }
 
-func buildSecurityAuditRequestFromLegacy(apiKey *service.APIKey, legacy service.ContentModerationCheckInput, body []byte, stage string) securityaudit.Request {
+func buildSecurityAuditRequestFromLegacy(apiKey *service.APIKey, legacy service.ContentModerationCheckInput, body, legacyModerationBody []byte, stage string) securityaudit.Request {
 	request := securityaudit.Request{
 		RequestID: legacy.RequestID, AccountID: legacy.AccountID, UserID: legacy.UserID, UserEmail: legacy.UserEmail,
 		APIKeyID: legacy.APIKeyID, APIKeyName: legacy.APIKeyName, GroupID: cloneSecurityAuditGroupID(legacy.GroupID),
 		GroupName: legacy.GroupName, Provider: legacy.Provider, Endpoint: legacy.Endpoint,
-		Protocol: legacy.Protocol, Model: legacy.Model, Body: body, Stage: strings.TrimSpace(stage),
+		Protocol: legacy.Protocol, Model: legacy.Model, Body: body, LegacyModerationBody: legacyModerationBody,
+		Stage: strings.TrimSpace(stage),
 	}
 	if apiKey != nil && apiKey.User != nil {
 		request.Username = apiKey.User.Username

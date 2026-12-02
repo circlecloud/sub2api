@@ -93,7 +93,6 @@ type Account struct {
 }
 
 const openAILongContextBillingEnabledKey = "openai_long_context_billing_enabled"
-
 const openAIEndpointCapabilitiesCredentialKey = "openai_capabilities"
 
 // GrokMediaEligibleExtraKey is an optional per-account override stored in
@@ -1376,6 +1375,9 @@ func (a *Account) GetPoolModeRetryStatusCodes() []int {
 // IsPoolModeRetryableStatus 在账号上下文中判断给定状态码是否应触发同账号重试。
 // 若账号未配置 pool_mode_retry_status_codes，则回退到默认列表。
 func (a *Account) IsPoolModeRetryableStatus(statusCode int) bool {
+	if a == nil {
+		return isPoolModeRetryableStatus(statusCode)
+	}
 	codes := a.GetPoolModeRetryStatusCodes()
 	if codes == nil {
 		return isPoolModeRetryableStatus(statusCode)
@@ -1484,7 +1486,7 @@ func (a *Account) IsAnthropic() bool {
 }
 
 func (a *Account) IsOpenAIOAuth() bool {
-	return a.IsOpenAI() && a.Type == AccountTypeOAuth
+	return a.IsOpenAI() && (a.Type == AccountTypeOAuth || IsOpenAIWebAccount(a))
 }
 
 // IsOpenAIOAuthLike reports OpenAI credentials that use the ChatGPT/Codex
@@ -2108,12 +2110,34 @@ func (a *Account) openAIEndpointCapabilitySet() (map[string]bool, bool) {
 	return result, true
 }
 
+const (
+	OpenAIWebBackendRoute           OpenAIImagesOAuthRoute = "backend"
+	OpenAIImagesOAuthRouteBackend   OpenAIImagesOAuthRoute = OpenAIWebBackendRoute
+	OpenAIImagesOAuthRouteResponses OpenAIImagesOAuthRoute = "responses"
+)
+
 func normalizedOpenAIPlanTypeCredential(credentials map[string]any, key string) string {
 	raw, ok := credentials[key].(string)
 	if !ok {
 		return ""
 	}
 	return normalizeOpenAIPlanType(raw)
+}
+
+func (a *Account) ResolveOpenAIWebBackendRoute() OpenAIImagesOAuthRoute {
+	if a == nil || a.IsOpenAISiwc() || (!a.IsOpenAIOAuth() && !a.IsOpenAIOAuthLike()) {
+		return ""
+	}
+	if a.Type == AccountTypeSetupToken {
+		return OpenAIImagesOAuthRouteResponses
+	}
+	if a.IsOpenAIBackendImageLogin() {
+		return OpenAIWebBackendRoute
+	}
+	if a.IsOpenAIOAuthPaidImagePlan() {
+		return OpenAIImagesOAuthRouteResponses
+	}
+	return OpenAIWebBackendRoute
 }
 
 func (a *Account) SupportsOpenAIImageCapability(capability OpenAIImagesCapability) bool {
@@ -2218,6 +2242,23 @@ func (a *Account) IsOpenAIPassthroughEnabled() bool {
 // preserve the default behavior of ignoring leftover model_mapping entries.
 func (a *Account) IsOpenAIPassthroughModelFilterEnabled() bool {
 	return a.IsOpenAIPassthroughEnabled() && a.Extra["openai_passthrough_model_filter"] == true
+}
+
+// IsOpenAIStoreEnabled 返回 OpenAI OAuth 账号是否允许上游存储响应（store=true）。
+//
+// 启用后，上游将存储每轮响应，客户端可通过 previous_response_id 在下一轮续链，
+// 避免每轮全量重发历史，大幅降低长会话 token 用量。
+//
+// 字段：accounts.extra.openai_store_enabled（bool）。
+// 默认 false 保持向后兼容（防止上游拒绝 store=true 时请求失败）。
+func (a *Account) IsOpenAIStoreEnabled() bool {
+	if a == nil || !a.IsOpenAI() || a.Extra == nil {
+		return false
+	}
+	if enabled, ok := a.Extra["openai_store_enabled"].(bool); ok {
+		return enabled
+	}
+	return false
 }
 
 // IsOpenAIResponsesWebSocketV2Enabled 返回 OpenAI 账号是否开启 Responses WebSocket v2。

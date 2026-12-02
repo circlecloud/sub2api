@@ -152,7 +152,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		}
 	}
 
-	if account != nil && account.UsesOpenAICodexProtocol() {
+	if account != nil && ((account.UsesOpenAICodexProtocol() && account.Platform != PlatformGrok) || IsOpenAIChatGPTCodexAccount(account)) {
 		if isOpenAICodexModel(reqModel) && !gjson.GetBytes(body, "instructions").Exists() {
 			nextBody, setErr := sjson.SetBytes(body, "instructions", defaultCodexSynthInstructions(reqModel))
 			if setErr != nil {
@@ -557,14 +557,13 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 	token string,
 ) (*http.Request, error) {
 	targetURL := openaiPlatformAPIURL
-	switch account.Type {
-	case AccountTypeOAuth:
+	if (account.UsesOpenAICodexProtocol() && account.Platform != PlatformGrok) || IsOpenAIChatGPTCodexAccount(account) {
 		targetURL = chatgptCodexURL
-	case AccountTypeSetupToken:
+	} else if account.Type == AccountTypeSetupToken {
 		if account.IsOpenAIOAuthLike() {
 			targetURL = chatgptCodexURL
 		}
-	case AccountTypeAPIKey:
+	} else if account.Type == AccountTypeAPIKey {
 		baseURL := account.GetOpenAIBaseURL()
 		if account.UsesNativeCNResponses() && account.IsAdaptiveAPIProtocol() {
 			baseURL = account.GetCNProtocolBaseURL(APIProtocolResponses)
@@ -628,9 +627,9 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 		}
 	}
 
-	// OAuth 透传到 ChatGPT internal API 时补齐必要头。
-	if account.UsesOpenAICodexProtocol() {
-		// Current Codex OAuth HTTP no longer negotiates the legacy Responses
+	// ChatGPT Codex 账号透传到 internal API 时补齐必要头。
+	if (account.UsesOpenAICodexProtocol() && account.Platform != PlatformGrok) || IsOpenAIChatGPTCodexAccount(account) {
+		// Current Codex HTTP no longer negotiates the legacy Responses
 		// experiment. Passthrough may receive it from an older client, so remove
 		// only that token while preserving any independent beta negotiation.
 		stripOpenAILegacyResponsesBeta(req.Header)
@@ -701,8 +700,6 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 		req.Header.Set("content-type", "application/json")
 	}
 
-	// 官方 OpenCode / Command Code 上游收敛为规范客户端 UA：客户端透传的编程库
-	// UA 会命中其前置 Cloudflare bot 拦截（CF 1010/403），并被计入账号 403 strike。
 	applyOpenCodeUpstreamUserAgent(account, targetURL, req.Header)
 
 	// 账号级请求头覆写（仅 openai api_key 账号启用时生效；OAuth 路径 no-op）

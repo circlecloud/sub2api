@@ -109,6 +109,87 @@ func TestOpenAIGatewayService_ForwardCountTokensAsAnthropic_APIKeyUsesResponsesI
 	require.False(t, gjson.GetBytes(upstream.lastBody, "messages").Exists())
 }
 
+func TestOpenAIGatewayService_ForwardCountTokensAsAnthropic_AgentIdentityUsesLocalEstimateWithoutUpstream(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	body := []byte(`{"model":"claude-opus-4-1","system":"Be concise.","messages":[{"role":"user","content":"hello agent identity"}]}`)
+	tests := []struct {
+		name        string
+		accountType string
+	}{
+		{name: "oauth agent identity", accountType: AccountTypeOAuth},
+		{name: "web agent identity", accountType: AccountTypeWeb},
+	}
+
+	for index, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			account := &Account{
+				ID:          int64(210 + index),
+				Name:        tt.name,
+				Platform:    PlatformOpenAI,
+				Type:        tt.accountType,
+				Concurrency: 1,
+				Credentials: map[string]any{"auth_mode": OpenAIAuthModeAgentIdentity},
+				Status:      StatusActive,
+				Schedulable: true,
+			}
+			prepared, err := prepareOpenAIInputTokensCountRequest(body, account, "gpt-5.4")
+			require.NoError(t, err)
+			expectedEstimate, err := estimateOpenAIInputTokens(prepared.Request)
+			require.NoError(t, err)
+			if expectedEstimate < openAIInputTokensFallbackMinimum {
+				expectedEstimate = openAIInputTokensFallbackMinimum
+			}
+
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", bytes.NewReader(body))
+			upstream := &httpUpstreamRecorder{}
+			svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+
+			err = svc.ForwardCountTokensAsAnthropic(context.Background(), c, account, body, "gpt-5.4")
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.JSONEq(t, `{"input_tokens":`+strconv.Itoa(expectedEstimate)+`}`, rec.Body.String())
+			require.Nil(t, upstream.lastReq)
+			require.Empty(t, upstream.requests, "Agent Identity count_tokens must not send AgentAssertion or any HTTP request upstream")
+		})
+	}
+}
+
+func TestOpenAIGatewayService_ForwardCountTokensAsAnthropic_OAuthUsesResponsesInputTokens(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	body := []byte(`{"model":"claude-opus-4-1","messages":[{"role":"user","content":"hello oauth"}]}`)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", bytes.NewReader(body))
+	upstream := &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(`{"input_tokens":37}`)),
+	}}
+	svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+	account := &Account{
+		ID:          220,
+		Name:        "openai-oauth",
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Concurrency: 1,
+		Credentials: map[string]any{"access_token": "oauth-token"},
+		Status:      StatusActive,
+		Schedulable: true,
+	}
+
+	err := svc.ForwardCountTokensAsAnthropic(context.Background(), c, account, body, "gpt-5.4")
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.JSONEq(t, `{"input_tokens":37}`, rec.Body.String())
+	require.Len(t, upstream.requests, 1)
+	require.Equal(t, openaiPlatformAPIInputTokensURL, upstream.lastReq.URL.String())
+	require.Equal(t, "Bearer oauth-token", upstream.lastReq.Header.Get("authorization"))
+}
+
 func TestOpenAIGatewayService_ForwardCountTokensAsAnthropic_OAuthFallsBackWhenPlatformEndpointUnsupported(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
