@@ -2,6 +2,19 @@ package usagestats
 
 import "testing"
 
+func TestGroupSource(t *testing.T) {
+	for _, source := range []string{GroupSourceRequest, GroupSourceBilling} {
+		if !IsValidGroupSource(source) || NormalizeGroupSource(source) != source {
+			t.Fatalf("group source %q must be valid and preserved", source)
+		}
+	}
+	for _, source := range []string{"", "unknown", "REQUEST"} {
+		if IsValidGroupSource(source) || NormalizeGroupSource(source) != GroupSourceRequest {
+			t.Fatalf("invalid group source %q must normalize to request", source)
+		}
+	}
+}
+
 func TestIsValidModelSource(t *testing.T) {
 	tests := []struct {
 		name   string

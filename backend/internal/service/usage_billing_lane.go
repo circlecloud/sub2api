@@ -24,8 +24,10 @@ var errUsageBillingLaneBatchOutcomeMismatch = errors.New("usage billing batch ou
 //
 // 每个用户一条通道：通道空闲时命令立即按单条 Apply 结算；结算进行中到达的命令排队，
 // 上一轮结束后整批（至多 maxBatch 条）交给 ApplyBatch 在一个事务内结算。每个调用方阻塞等待
-// 并拿到自己那条命令的结果。ApplyBatch 返回 error 时整批逐条 Apply。
-// 每次结算（单条、整批、整批回退后的逐条）的超时从开始结算时计算，排队时间不计入。
+// 并拿到自己那条命令的结果。需要动态选择付款来源的批次按原顺序逐条 Apply，
+// 每条命令从实际开始结算时独立计时，排队时间不计入。
+// 普通 ApplyBatch 返回 error 时整批逐条 Apply，共用一个回退截止时间，
+// 避免数据库不可用时将整批等待时间放大为多倍超时。
 //
 // 批量生图的冻结/结算/释放直接调用底层仓储。
 // 通道只在本进程内合并同一用户的计费；结算的原子性与幂等性由底层仓储的事务提供。
@@ -217,6 +219,17 @@ func (c *UsageBillingLaneCombiner) execute(batch []*usageBillingLaneRequest) {
 		c.singleApplies.Add(1)
 		c.applyOne(batch[0], time.Now().Add(postUsageBillingTimeout))
 		return
+	}
+
+	for _, req := range batch {
+		if req.cmd.SelectFundingSource {
+			// 动态付款来源依赖前一条的结算结果，是正常顺序路径而非异常回退。
+			for _, pending := range batch {
+				c.singleApplies.Add(1)
+				c.applyOne(pending, time.Now().Add(postUsageBillingTimeout))
+			}
+			return
+		}
 	}
 
 	c.recordBatch(len(batch))

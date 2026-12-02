@@ -77,6 +77,10 @@ vi.mock('xlsx-js-style', () => ({
 vi.mock('file-saver', () => ({ saveAs }))
 
 const messages: Record<string, string> = {
+  'usage.billingSource': 'Billing source',
+  'usage.allDeductionSources': 'All',
+  'usage.balanceSource': 'Balance',
+  'usage.subscriptionSourceOption': '{name}',
   'admin.dashboard.timeRange': 'Time range',
   'admin.dashboard.granularity': 'Granularity',
   'admin.dashboard.day': 'Day',
@@ -406,6 +410,44 @@ function mountUsageView(interactiveSelect = false, interactivePagination = false
 }
 
 describe('user UsageView', () => {
+  it('filters by historical subscription source independently of consumption and propagates it to stats and exports', async () => {
+    getMySubscriptions.mockResolvedValue([
+      { id: 5, group_id: 10, status: 'expired', group: { name: 'Source A' } },
+      { id: 6, group_id: 10, status: 'revoked', group: { name: 'Source A' } },
+    ])
+    const wrapper = mountUsageView(true)
+    await flushPromises()
+    const state = (wrapper.vm as any).$?.setupState
+    const sourceSelect = wrapper.findAllComponents(Select).find(select =>
+      select.props('options').some((option: SelectOption) => option.value === 'balance')
+    )!
+    async function chooseSource(label: string) {
+      await sourceSelect.get('button.select-trigger').trigger('click')
+      await sourceSelect.findAll('[role="option"]').find(option => option.text() === label)!.trigger('click')
+      await flushPromises()
+    }
+    expect(state.billingSourceOptions).toContainEqual({ value: 10, label: 'Source A' })
+    expect(state.billingSourceOptions.filter((option: SelectOption) => option.value === 10)).toHaveLength(1)
+    state.filters.group_id = 20
+    state.pagination.page = 3
+    await chooseSource('Source A')
+    expect(query).toHaveBeenLastCalledWith(expect.objectContaining({ page: 1, group_id: 20, billing_type: 1, subscription_group_id: 10 }), expect.anything())
+    expect(getStats).toHaveBeenLastCalledWith(expect.objectContaining({ group_id: 20, billing_type: 1, subscription_group_id: 10 }))
+    expect(getDashboardSnapshotV2).toHaveBeenLastCalledWith(expect.objectContaining({ group_id: 20, billing_type: 1, subscription_group_id: 10 }))
+    expect(state.buildUsageListParams(1, 100)).toMatchObject({ group_id: 20, billing_type: 1, subscription_group_id: 10 })
+    await state.exportSummary()
+    expect(getSummary).toHaveBeenLastCalledWith(expect.objectContaining({ group_id: 20, billing_type: 1, subscription_group_id: 10 }))
+    await chooseSource('Balance')
+    expect(query.mock.calls.at(-1)?.[0]).toMatchObject({ group_id: 20, billing_type: 0 })
+    expect(query.mock.calls.at(-1)?.[0]).not.toHaveProperty('subscription_group_id')
+    await chooseSource('All')
+    expect(query.mock.calls.at(-1)?.[0]).not.toHaveProperty('billing_type')
+    expect(query.mock.calls.at(-1)?.[0]).not.toHaveProperty('subscription_group_id')
+    const columns = wrapper.findComponent(UsageTable).props('columns').map(column => column.key)
+    expect(columns[columns.indexOf('billing_mode') + 1]).toBe('billing_source')
+    wrapper.unmount()
+  })
+
   beforeEach(() => {
     localStorage.clear()
     delete window.__APP_CONFIG__
@@ -566,6 +608,7 @@ describe('user UsageView', () => {
       include_trend: true,
       include_model_stats: false,
       include_group_stats: true,
+      group_source: 'request',
     }))
     expect(list).toHaveBeenCalledTimes(1)
     expect(list).toHaveBeenCalledWith(1, 100)
@@ -2044,7 +2087,7 @@ describe('UsageView subscription feature flag', () => {
     appStoreState.cachedPublicSettings = { allow_user_view_error_requests: true }
   })
 
-  function billingTypeSelect(wrapper: ReturnType<typeof mountUsageView>) {
+  function billingSourceSelect(wrapper: ReturnType<typeof mountUsageView>) {
     return wrapper.findAllComponents(Select).find((select) =>
       select.props('options').some((option: SelectOption) => option.value === 'balance')
     )
@@ -2054,8 +2097,17 @@ describe('UsageView subscription feature flag', () => {
     const wrapper = mountUsageView()
     await flushPromises()
 
-    expect(billingTypeSelect(wrapper)).toBeDefined()
-    expect(wrapper.text()).toContain('Billing type')
+    expect(billingSourceSelect(wrapper)).toBeDefined()
+    expect(wrapper.findAll('label').map(label => label.text())).toContain('Billing source')
+    wrapper.unmount()
+  })
+
+  it('keeps historical subscription sources selectable when the feature is disabled', async () => {
+    appStoreState.cachedPublicSettings = { subscription_enabled: false }
+    getMySubscriptions.mockResolvedValue([{ id: 4, group_id: 10, status: 'expired', group: { name: 'Expired source' } }])
+    const wrapper = mountUsageView()
+    await flushPromises()
+    expect(billingSourceSelect(wrapper)?.props('options')).toContainEqual({ value: 10, label: 'Expired source' })
     wrapper.unmount()
   })
 
@@ -2065,8 +2117,8 @@ describe('UsageView subscription feature flag', () => {
     const wrapper = mountUsageView()
     await flushPromises()
 
-    expect(billingTypeSelect(wrapper)).toBeUndefined()
-    expect(wrapper.text()).not.toContain('Billing type')
+    expect(billingSourceSelect(wrapper)).toBeUndefined()
+    expect(wrapper.findAll('label').map(label => label.text())).not.toContain('Billing source')
     wrapper.unmount()
   })
 })

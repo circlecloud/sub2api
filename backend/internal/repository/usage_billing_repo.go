@@ -3,8 +3,11 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
+	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
@@ -51,6 +54,17 @@ func (r *usageBillingRepository) Apply(ctx context.Context, cmd *service.UsageBi
 	}
 
 	result := &service.UsageBillingApplyResult{Applied: true}
+	// Keep the caller's immutable admission facts intact across retries.
+	settled := *cmd
+	if cmd.SelectFundingSource {
+		if err := selectUsageBillingFunding(ctx, tx, &settled, result); err != nil {
+			return nil, err
+		}
+	} else {
+		result.BillingType, result.SubscriptionID = cmd.BillingType, cmd.SubscriptionID
+		result.ActualCost = cmd.BalanceCost + cmd.SubscriptionCost
+	}
+	cmd = &settled
 	if err := r.applyUsageBillingEffects(ctx, tx, cmd, result); err != nil {
 		return nil, err
 	}
@@ -63,10 +77,25 @@ func (r *usageBillingRepository) Apply(ctx context.Context, cmd *service.UsageBi
 }
 
 func (r *usageBillingRepository) claimUsageBillingKey(ctx context.Context, tx *sql.Tx, cmd *service.UsageBillingCommand) (bool, error) {
-	return r.claimUsageBillingRequest(ctx, tx, cmd.RequestID, cmd.APIKeyID, cmd.RequestFingerprint)
+	return r.claimUsageBillingRequestCompatible(ctx, tx, cmd.RequestID, cmd.APIKeyID, cmd.RequestFingerprint, cmd, cmd.LegacyFingerprints...)
 }
 
 func (r *usageBillingRepository) claimUsageBillingRequest(ctx context.Context, tx *sql.Tx, requestID string, apiKeyID int64, requestFingerprint string) (bool, error) {
+	return r.claimUsageBillingRequestCompatible(ctx, tx, requestID, apiKeyID, requestFingerprint, nil)
+}
+
+func (r *usageBillingRepository) claimUsageBillingRequestCompatible(ctx context.Context, tx *sql.Tx, requestID string, apiKeyID int64, requestFingerprint string, cmd *service.UsageBillingCommand, legacyFingerprints ...string) (bool, error) {
+	matches := func(existing string) bool {
+		if strings.TrimSpace(existing) == strings.TrimSpace(requestFingerprint) {
+			return true
+		}
+		for _, legacy := range legacyFingerprints {
+			if strings.TrimSpace(existing) == legacy {
+				return true
+			}
+		}
+		return false
+	}
 	var id int64
 	err := tx.QueryRowContext(ctx, `
 		INSERT INTO usage_billing_dedup (request_id, api_key_id, request_fingerprint)
@@ -83,8 +112,14 @@ func (r *usageBillingRepository) claimUsageBillingRequest(ctx context.Context, t
 		`, requestID, apiKeyID).Scan(&existingFingerprint); err != nil {
 			return false, err
 		}
-		if strings.TrimSpace(existingFingerprint) != strings.TrimSpace(requestFingerprint) {
-			return false, service.ErrUsageBillingRequestConflict
+		if !matches(existingFingerprint) {
+			compatible, err := matchLegacyUsageBillingLog(ctx, tx, cmd, existingFingerprint)
+			if err != nil {
+				return false, err
+			}
+			if !compatible {
+				return false, service.ErrUsageBillingRequestConflict
+			}
 		}
 		return false, nil
 	}
@@ -98,8 +133,14 @@ func (r *usageBillingRepository) claimUsageBillingRequest(ctx context.Context, t
 		WHERE request_id = $1 AND api_key_id = $2
 	`, requestID, apiKeyID).Scan(&archivedFingerprint)
 	if err == nil {
-		if strings.TrimSpace(archivedFingerprint) != strings.TrimSpace(requestFingerprint) {
-			return false, service.ErrUsageBillingRequestConflict
+		if !matches(archivedFingerprint) {
+			compatible, err := matchLegacyUsageBillingLog(ctx, tx, cmd, archivedFingerprint)
+			if err != nil {
+				return false, err
+			}
+			if !compatible {
+				return false, service.ErrUsageBillingRequestConflict
+			}
 		}
 		return false, nil
 	}
@@ -107,6 +148,31 @@ func (r *usageBillingRepository) claimUsageBillingRequest(ctx context.Context, t
 		return false, err
 	}
 	return true, nil
+}
+
+func matchLegacyUsageBillingLog(ctx context.Context, tx *sql.Tx, cmd *service.UsageBillingCommand, fingerprint string) (bool, error) {
+	if cmd == nil || !cmd.SelectFundingSource {
+		return false, nil
+	}
+	var billingType int8
+	var subscriptionID sql.NullInt64
+	var actualCost float64
+	err := tx.QueryRowContext(ctx, `SELECT billing_type, subscription_id, actual_cost FROM usage_logs
+		WHERE request_id=$1 AND api_key_id=$2 AND user_id=$3 LIMIT 1`, cmd.RequestID, cmd.APIKeyID, cmd.UserID).Scan(&billingType, &subscriptionID, &actualCost)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if actualCost != cmd.ActualCost {
+		return false, nil
+	}
+	var id *int64
+	if subscriptionID.Valid {
+		id = &subscriptionID.Int64
+	}
+	return cmd.LegacyFingerprintForSource(billingType, id) == strings.TrimSpace(fingerprint), nil
 }
 
 func (r *usageBillingRepository) ReserveBatchImageBalance(ctx context.Context, cmd *service.BatchImageBalanceHoldCommand) (*service.BatchImageBalanceHoldResult, error) {
@@ -216,7 +282,102 @@ func (r *usageBillingRepository) applyUsageBillingEffects(ctx context.Context, t
 	return nil
 }
 
-func incrementUsageBillingSubscription(ctx context.Context, tx *sql.Tx, subscriptionID int64, costUSD float64) error {
+// selectUsageBillingFunding locks only admitted candidate rows, in ID order.
+// Business priority is evaluated after maintaining their original-group windows.
+func selectUsageBillingFunding(ctx context.Context, tx *sql.Tx, cmd *service.UsageBillingCommand, result *service.UsageBillingApplyResult) error {
+	cmd.SubscriptionID = nil
+	cmd.SubscriptionCost, cmd.BalanceCost = 0, cmd.ActualCost
+	cmd.BillingType = service.BillingTypeBalance
+	result.BillingType, result.ActualCost = service.BillingTypeBalance, cmd.ActualCost
+	if len(cmd.SubscriptionCandidateIDs) == 0 {
+		return nil
+	}
+	args := []any{cmd.UserID}
+	placeholders := make([]string, 0, len(cmd.SubscriptionCandidateIDs))
+	for _, id := range cmd.SubscriptionCandidateIDs {
+		if id <= 0 {
+			continue
+		}
+		args = append(args, id)
+		placeholders = append(placeholders, fmt.Sprintf("$%d", len(args)))
+	}
+	if len(placeholders) == 0 {
+		return nil
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT us.id, us.user_id, us.group_id,
+		us.starts_at, us.expires_at, us.status,
+		us.daily_window_start, us.weekly_window_start, us.monthly_window_start,
+		us.daily_usage_usd, us.weekly_usage_usd, us.monthly_usage_usd,
+		g.status, g.subscription_type, g.daily_limit_usd, g.weekly_limit_usd, g.monthly_limit_usd, COALESCE(g.extra, '{}'::jsonb)
+		FROM user_subscriptions us JOIN groups g ON g.id = us.group_id
+		WHERE us.user_id = $1 AND us.id IN (`+strings.Join(placeholders, ",")+`)
+		AND us.deleted_at IS NULL AND g.deleted_at IS NULL
+		ORDER BY us.id FOR UPDATE OF us`, args...)
+	if err != nil {
+		return err
+	}
+	var subs []*service.UserSubscription
+	for rows.Next() {
+		sub := &service.UserSubscription{Group: &service.Group{}}
+		var extra []byte
+		if err := rows.Scan(&sub.ID, &sub.UserID, &sub.GroupID, &sub.StartsAt, &sub.ExpiresAt, &sub.Status,
+			&sub.DailyWindowStart, &sub.WeeklyWindowStart, &sub.MonthlyWindowStart,
+			&sub.DailyUsageUSD, &sub.WeeklyUsageUSD, &sub.MonthlyUsageUSD,
+			&sub.Group.Status, &sub.Group.SubscriptionType, &sub.Group.DailyLimitUSD,
+			&sub.Group.WeeklyLimitUSD, &sub.Group.MonthlyLimitUSD, &extra); err != nil {
+			rows.Close()
+			return err
+		}
+		sub.Group.ID = sub.GroupID
+		if err := json.Unmarshal(extra, &sub.Group.Extra); err != nil {
+			rows.Close()
+			return err
+		}
+		subs = append(subs, sub)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	now := time.Now()
+	eligible := subs[:0]
+	for _, sub := range subs {
+		if sub.Status != service.SubscriptionStatusActive || now.Before(sub.StartsAt) || !now.Before(sub.ExpiresAt) || !sub.Group.IsActive() || !sub.Group.IsSubscriptionType() {
+			continue
+		}
+		before := *sub
+		sub.PrepareBillingWindows(now)
+		if before.DailyWindowStart != sub.DailyWindowStart || before.WeeklyWindowStart != sub.WeeklyWindowStart || before.MonthlyWindowStart != sub.MonthlyWindowStart {
+			if _, err := tx.ExecContext(ctx, `UPDATE user_subscriptions SET
+			daily_window_start=$2, weekly_window_start=$3, monthly_window_start=$4,
+			daily_usage_usd=$5, weekly_usage_usd=$6, monthly_usage_usd=$7, updated_at=NOW() WHERE id=$1`,
+				sub.ID, sub.DailyWindowStart, sub.WeeklyWindowStart, sub.MonthlyWindowStart,
+				sub.DailyUsageUSD, sub.WeeklyUsageUSD, sub.MonthlyUsageUSD); err != nil {
+				return err
+			}
+		}
+		eligible = append(eligible, sub)
+	}
+	service.SortBillingSubscriptions(eligible)
+	for _, sub := range eligible {
+		daily, weekly, monthly := sub.CheckAllLimits(sub.Group, 0)
+		if !daily || !weekly || !monthly {
+			continue
+		}
+		cmd.SubscriptionID = &sub.ID
+		cmd.SubscriptionCost, cmd.BalanceCost = cmd.ActualCost, 0
+		cmd.BillingType = service.BillingTypeSubscription
+		result.BillingType, result.SubscriptionID = service.BillingTypeSubscription, &sub.ID
+		result.SubscriptionGroupID = &sub.GroupID
+		break
+	}
+	return nil
+}
+
+func incrementUsageBillingSubscription(ctx context.Context, tx *sql.Tx, subscriptionID int64, costUSD float64) (*service.SubscriptionUsageState, error) {
 	const updateSQL = `
 		UPDATE user_subscriptions us
 		SET

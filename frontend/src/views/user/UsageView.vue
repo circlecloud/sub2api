@@ -40,6 +40,7 @@
             :end-date="endDate"
           />
           <GroupDistributionChart
+            v-model:source="groupDistributionSource"
             v-model:metric="groupDistributionMetric"
             :show-source-toggle="true"
             :group-stats="groupStats"
@@ -124,9 +125,9 @@
               <label class="input-label">{{ t('usage.compactionFilter') }}</label>
               <Select v-model="filters.native_compaction_v2" :options="compactionOptions" @change="applyFilters" />
             </div>
-            <div v-if="subscriptionFeatureEnabled" class="w-full sm:w-auto sm:min-w-[200px]">
-              <label class="input-label">{{ t('admin.usage.billingType') }}</label>
-              <Select v-model="filters.billing_type" :options="billingTypeOptions" @change="applyFilters" />
+            <div v-if="subscriptionFeatureEnabled || subscriptionGroups.length > 0" class="w-full sm:w-auto sm:min-w-[200px]">
+              <label class="input-label">{{ t('usage.billingSource') }}</label>
+              <Select v-model="billingSource" :options="billingSourceOptions" searchable @change="applyFilters" />
             </div>
             <div class="w-full sm:w-auto sm:min-w-[200px]">
               <label class="input-label">{{ t('admin.usage.billingMode') }}</label>
@@ -308,6 +309,7 @@ import type {
   UsageStatsResponse,
   UserErrorRequest,
   UsageDashboardMetric,
+  UsageGroupSource,
   UserUsageSummaryRow,
 } from '@/types'
 import type { Column } from '@/components/common/types'
@@ -330,6 +332,9 @@ const usageLogs = ref<UsageLog[]>([])
 const trendData = ref<TrendDataPoint[]>([])
 const requestedModelStats = ref<ModelStat[]>([])
 const groupStats = ref<GroupStat[]>([])
+const groupDistributionSource = ref<UsageGroupSource>('request')
+const groupStatsLoading = ref(false)
+let groupStatsReqSeq = 0
 const inboundEndpointStats = ref<EndpointStat[]>([])
 const upstreamEndpointStats = ref<EndpointStat[]>([])
 const endpointPathStats = ref<EndpointStat[]>([])
@@ -469,11 +474,27 @@ const compactionOptions = computed<SelectOption[]>(() => [
 ])
 // Keep the source selector visible when historical subscriptions are available.
 const subscriptionFeatureEnabled = computed(() => resolveFeatureFlag(appStore.cachedPublicSettings, FeatureFlags.subscription))
-const billingTypeOptions = computed<SelectOption[]>(() => [
-  { value: null, label: t('admin.usage.allBillingTypes') },
-  { value: 0, label: t('admin.usage.billingTypeBalance') },
-  { value: 1, label: t('admin.usage.billingTypeSubscription') },
+const subscriptionGroups = ref<Array<{ id: number; name: string }>>([])
+const billingSourceOptions = computed<SelectOption[]>(() => [
+  { value: null, label: t('usage.allDeductionSources') },
+  { value: 'balance', label: t('usage.balanceSource') },
+  ...subscriptionGroups.value.map(group => ({
+    value: group.id,
+    label: t('usage.subscriptionSourceOption', { name: group.name || t('payment.groupFallback', { id: group.id }) }),
+  })),
 ])
+const billingSource = computed<string | number | null>({
+  get: () => filters.value.billing_type === 0 ? 'balance' : filters.value.subscription_group_id ?? null,
+  set: (value) => {
+    delete filters.value.billing_type
+    delete filters.value.subscription_group_id
+    if (value === 'balance') filters.value.billing_type = 0
+    else if (typeof value === 'number' && value > 0) {
+      filters.value.billing_type = 1
+      filters.value.subscription_group_id = value
+    }
+  },
+})
 const billingModeOptions = computed<SelectOption[]>(() => [
   { value: null, label: t('admin.usage.allBillingModes') },
   { value: 'token', label: t('admin.usage.billingModeToken') },
@@ -595,6 +616,29 @@ const loadModelStats = async () => {
   }
 }
 
+const loadGroupStats = async () => {
+  const seq = ++groupStatsReqSeq
+  groupStatsLoading.value = true
+  try {
+    const snapshot = await usageAPI.getDashboardSnapshotV2({
+      ...chartFilters.value,
+      granularity: granularity.value,
+      group_source: groupDistributionSource.value,
+      include_trend: false,
+      include_model_stats: false,
+      include_group_stats: true,
+    })
+    if (seq !== groupStatsReqSeq) return
+    groupStats.value = snapshot.groups || []
+  } catch (error) {
+    if (seq !== groupStatsReqSeq) return
+    console.error('Failed to load group stats:', error)
+    groupStats.value = []
+  } finally {
+    if (seq === groupStatsReqSeq) groupStatsLoading.value = false
+  }
+}
+
 const loadChartData = async () => {
   const seq = ++chartReqSeq
   const groupSeq = ++groupStatsReqSeq
@@ -604,6 +648,7 @@ const loadChartData = async () => {
     const snapshot = await usageAPI.getDashboardSnapshotV2({
       ...chartFilters.value,
       granularity: granularity.value,
+      group_source: groupDistributionSource.value,
       include_trend: true,
       include_model_stats: false,
       include_group_stats: true,
@@ -1103,6 +1148,7 @@ const allColumns = computed<Column[]>(() => [
   { key: 'group', label: t('admin.usage.group'), sortable: false },
   { key: 'stream', label: t('usage.type'), sortable: false },
   { key: 'billing_mode', label: t('admin.usage.billingMode'), sortable: false },
+  { key: 'billing_source', label: t('usage.billingSource'), sortable: false },
   { key: 'tokens', label: t('usage.tokens'), sortable: false },
   { key: 'cost', label: t('usage.cost'), sortable: false },
   { key: 'latency', label: t('usage.latency'), sortable: false },
@@ -1312,6 +1358,10 @@ onUnmounted(() => {
   ++errorReqSeq
   abortController?.abort()
   document.removeEventListener('click', handleColumnClickOutside)
+})
+
+watch(groupDistributionSource, () => {
+  void loadGroupStats()
 })
 
 watch(endpointDistributionSource, () => {

@@ -19,6 +19,8 @@ const deferred = <T>() => {
 const messages: Record<string, string> = {
   'admin.dashboard.groupDistribution': 'Group Distribution',
   'admin.dashboard.group': 'Group',
+  'admin.dashboard.requestGroup': 'Request Group',
+  'admin.dashboard.billingGroup': 'Billing Group',
   'admin.dashboard.noGroup': 'No Group',
   'admin.dashboard.requests': 'Requests',
   'admin.dashboard.metricRequests': 'By Requests',
@@ -91,9 +93,131 @@ describe('GroupDistributionChart', () => {
 
   it('来源 Tag 默认请求分组，支持独立 emit 和 aria-pressed 状态', async () => {
     const wrapper = mount(GroupDistributionChart, {
+      props: { groupStats, showSourceToggle: true, showMetricToggle: true },
+    })
+    const [request, billing] = wrapper.findAll('button[aria-pressed]')
+    expect(request!.text()).toBe('Request Group')
+    expect(billing!.text()).toBe('Billing Group')
+    expect(request!.attributes('type')).toBe('button')
+    expect(request!.attributes('aria-pressed')).toBe('true')
+    expect(billing!.attributes('aria-pressed')).toBe('false')
+    const header = wrapper.get('.distribution-header')
+    expect(header.classes()).toContain('grid')
+    expect(header.get('h3').classes()).toContain('whitespace-nowrap')
+    expect(header.get('.distribution-source').classes()).toContain('distribution-toggle')
+    expect(header.get('.distribution-metric').classes()).toContain('distribution-toggle')
+    expect(header.findAll('button')).toHaveLength(5)
+    await billing!.trigger('click')
+    expect(wrapper.emitted('update:source')).toEqual([['billing']])
+    expect(wrapper.emitted('update:metric')).toBeUndefined()
+    await wrapper.setProps({ source: 'billing' })
+    expect(request!.attributes('aria-pressed')).toBe('false')
+    expect(billing!.attributes('aria-pressed')).toBe('true')
+    const requestsMetric = wrapper.findAll('button').find(button => button.text() === 'By Requests')!
+    await requestsMetric.trigger('click')
+    expect(wrapper.emitted('update:metric')).toEqual([['requests']])
+    expect(wrapper.props('source')).toBe('billing')
+    await request!.trigger('click')
+    expect(wrapper.emitted('update:source')).toEqual([['billing'], ['request']])
+  })
+
+  it.each([[true, false], [false, true], [false, false]])('头部来源和指标支持独立显示（来源：%s，指标：%s）', (showSourceToggle, showMetricToggle) => {
+    const wrapper = mount(GroupDistributionChart, {
+      props: { groupStats, showSourceToggle, showMetricToggle },
     })
     expect(wrapper.get('.distribution-header h3').text()).toBe('Group Distribution')
+    expect(wrapper.find('.distribution-source').exists()).toBe(showSourceToggle)
     expect(wrapper.find('.distribution-metric').exists()).toBe(showMetricToggle)
+  })
+
+  it.each(['users', 'api_keys'] as const)('计费分组 %s 下钻使用独立维度且保留原筛选', async (breakdownMode) => {
+    getUserBreakdown.mockResolvedValue({ users: [] })
+    getSummaryAPIKeys.mockResolvedValue({ items: [], truncated: false })
+    const filters = Object.freeze({ group_id: 7, subscription_group_id: 12, api_key_id: 3, billing_type: 1 })
+    const wrapper = mount(GroupDistributionChart, {
+      props: { groupStats, source: 'billing', showSourceToggle: true, breakdownMode, filters },
+    })
+    await wrapper.get('tbody tr').trigger('click')
+    await flushPromises()
+    const api = breakdownMode === 'users' ? getUserBreakdown : getSummaryAPIKeys
+    expect(api).toHaveBeenCalledWith(expect.objectContaining({
+      group_source: 'billing', group_dimension_id: 1,
+      group_id: 7, subscription_group_id: 12, api_key_id: 3, billing_type: 1,
+    }))
+    expect(filters).toEqual({ group_id: 7, subscription_group_id: 12, api_key_id: 3, billing_type: 1 })
+  })
+
+  it('管理员分组下钻完整透传父过滤条件并独立限定点选维度', async () => {
+    getUserBreakdown.mockResolvedValue({ users: [] })
+    const filters = Object.freeze({
+      admin_display_cost: true,
+      start_date: '2026-08-01', end_date: '2026-08-02',
+      user_id: 2, api_key_id: 3, account_id: 4, group_id: 0,
+      subscription_group_id: 12, billing_type: 1, native_compaction_v2: false,
+      model: 'gpt-5', upstream_model_mismatch: true, request_type: 'sync', stream: false,
+    })
+    const wrapper = mount(GroupDistributionChart, {
+      props: {
+        groupStats, source: 'billing', showSourceToggle: true, filters,
+        startDate: filters.start_date, endDate: filters.end_date,
+      },
+    })
+    await wrapper.get('tbody tr').trigger('click')
+    await flushPromises()
+    expect(getUserBreakdown).toHaveBeenCalledWith({ ...filters, group_source: 'billing', group_dimension_id: 1 })
+    expect(filters.group_id).toBe(0)
+    expect(filters).not.toHaveProperty('group_dimension_id')
+  })
+
+  it.each(['users', 'api_keys'] as const)('请求分组 %s 下钻默认使用请求来源和独立维度', async (breakdownMode) => {
+    getUserBreakdown.mockResolvedValue({ users: [] })
+    getSummaryAPIKeys.mockResolvedValue({ items: [], truncated: false })
+    const wrapper = mount(GroupDistributionChart, {
+      props: { groupStats, showSourceToggle: true, breakdownMode },
+    })
+    await wrapper.get('tbody tr').trigger('click')
+    await flushPromises()
+    const api = breakdownMode === 'users' ? getUserBreakdown : getSummaryAPIKeys
+    expect(api).toHaveBeenCalledWith(expect.objectContaining({ group_source: 'request', group_dimension_id: 1 }))
+    expect(api.mock.calls[0]![0]).not.toHaveProperty('group_id')
+  })
+
+  it.each(['users', 'api_keys'] as const)('来源变更关闭 %s 下钻并忽略旧响应', async (breakdownMode) => {
+    const pending = deferred<any>()
+    const api = breakdownMode === 'users' ? getUserBreakdown : getSummaryAPIKeys
+    api.mockReturnValueOnce(pending.promise)
+    const wrapper = mount(GroupDistributionChart, {
+      props: { groupStats, showSourceToggle: true, breakdownMode },
+    })
+    await wrapper.get('tbody tr').trigger('click')
+    await wrapper.setProps({ source: 'billing' })
+    pending.resolve({ users: [{ email: 'stale-user' }], items: [{ api_key_name: 'stale-key' }], truncated: false })
+    await flushPromises()
+    const state = (wrapper.vm as any).$.setupState
+    expect(state.expandedKey).toBeNull()
+    expect(state.breakdownLoading).toBe(false)
+    expect(state.breakdownItems).toEqual([])
+    expect(state.apiKeyBreakdownItems).toEqual([])
+    expect(wrapper.text()).not.toContain('stale-user')
+    expect(wrapper.text()).not.toContain('stale-key')
+  })
+
+  it.each(['users', 'api_keys'] as const)('计费分组 %s 支持 0 桶下钻并区分未命名正 ID', async (breakdownMode) => {
+    getUserBreakdown.mockResolvedValue({ users: [] })
+    getSummaryAPIKeys.mockResolvedValue({ items: [], truncated: false })
+    const wrapper = mount(GroupDistributionChart, {
+      props: {
+        groupStats: [{ ...groupStats[0]!, group_id: 0, group_name: '' }, { ...groupStats[1]!, group_name: '' }],
+        showSourceToggle: true, source: 'billing', breakdownMode,
+      },
+    })
+    expect(wrapper.get('tbody tr').text()).toContain('No Group')
+    expect(wrapper.text()).toContain('#2')
+    expect(JSON.parse(wrapper.get('.chart-data').text()).labels).toEqual(['No Group', '#2'])
+    await wrapper.get('tbody tr').trigger('click')
+    await flushPromises()
+    const api = breakdownMode === 'users' ? getUserBreakdown : getSummaryAPIKeys
+    expect(api).toHaveBeenCalledWith(expect.objectContaining({ group_source: 'billing', group_dimension_id: 0 }))
   })
 
   it('管理员分组列表将零倍率产生的零成本显示为两位小数', () => {
@@ -142,6 +266,7 @@ describe('GroupDistributionChart', () => {
     await flushPromises()
     expect(getUserBreakdown).toHaveBeenCalledWith({
       group_id: 1, account_id: 42, start_date: '2026-08-01', end_date: '2026-08-30',
+      timezone: 'America/New_York', cost_scope: 'account', group_source: 'request'
     })
     expect(getSummaryAPIKeys).not.toHaveBeenCalled()
   })

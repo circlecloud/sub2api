@@ -2673,6 +2673,7 @@ export interface GroupStat {
 }
 
 export type UsageDashboardMetric = 'tokens' | 'requests' | 'actual_cost'
+export type UsageGroupSource = 'request' | 'billing'
 
 export interface UserUsageAggregate {
   requests: number

@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/ent/schema/mixins"
+	handlerdto "github.com/Wei-Shaw/sub2api/internal/handler/dto"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -186,6 +188,138 @@ func TestAccountStatsDisplayCostSemanticsAndHistory(t *testing.T) {
 	_, err = tx.ExecContext(ctx, `UPDATE groups SET extra = $1::jsonb WHERE id = $2`, `{"subscription":{"actual_cost_multiplier":2}}`, normal.ID)
 	require.NoError(t, err)
 	assertAllEntrypoints(151, 32)
+}
+
+func TestSubscriptionPayerDisplayCostMatchesListsAndAggregates(t *testing.T) {
+	ctx := context.Background()
+	tx := testEntTx(t)
+	client := tx.Client()
+	repo := newUsageLogRepositoryWithSQL(client, tx)
+	user := mustCreateUser(t, client, &service.User{Email: "payer-display-cost@test.com"})
+	key := mustCreateApiKey(t, client, &service.APIKey{UserID: user.ID, Key: "sk-payer-display-cost", Name: "payer-display"})
+	request := mustCreateGroup(t, client, &service.Group{Name: "payer-display-request", SubscriptionType: service.SubscriptionTypeStandard, RateMultiplier: 7})
+	_, err := tx.ExecContext(ctx, `UPDATE groups SET extra = '{"subscription":{"actual_cost_multiplier":4}}'::jsonb WHERE id = $1`, request.ID)
+	require.NoError(t, err)
+	now := time.Now().UTC()
+	start, end := now.Add(-time.Hour), now.Add(time.Hour)
+	cases := []struct {
+		name                string
+		extra               string
+		billingType         int8
+		noSubscription      bool
+		missingSubscription bool
+		sameGroup           bool
+		deletedSubscription bool
+		deletedGroup        bool
+		wantDisplay         bool
+		wantCost            float64
+	}{
+		{name: "fractional payer overrides request", extra: `{"subscription":{"actual_cost_multiplier":0.25}}`, billingType: service.BillingTypeSubscription, wantDisplay: true, wantCost: 2.5},
+		{name: "zero payer overrides request", extra: `{"subscription":{"actual_cost_multiplier":0}}`, billingType: service.BillingTypeSubscription, wantDisplay: true},
+		{name: "null payer multiplier", extra: `{"subscription":{"actual_cost_multiplier":null}}`, billingType: service.BillingTypeSubscription, wantCost: 8},
+		{name: "missing payer multiplier", extra: `{}`, billingType: service.BillingTypeSubscription, wantCost: 8},
+		{name: "negative payer multiplier", extra: `{"subscription":{"actual_cost_multiplier":-1}}`, billingType: service.BillingTypeSubscription, wantCost: 8},
+		{name: "deleted subscription keeps payer", extra: `{"subscription":{"actual_cost_multiplier":0.25}}`, billingType: service.BillingTypeSubscription, deletedSubscription: true, wantDisplay: true, wantCost: 2.5},
+		{name: "deleted payer keeps identity", extra: `{"subscription":{"actual_cost_multiplier":9}}`, billingType: service.BillingTypeSubscription, deletedGroup: true, wantCost: 8},
+		{name: "same payer and request group", billingType: service.BillingTypeSubscription, sameGroup: true, wantDisplay: true, wantCost: 40},
+		{name: "legacy missing subscription", billingType: service.BillingTypeSubscription, noSubscription: true, wantDisplay: true, wantCost: 40},
+		{name: "missing subscription relationship", billingType: service.BillingTypeSubscription, noSubscription: true, missingSubscription: true, wantDisplay: true, wantCost: 40},
+		{name: "balance ignores payer", extra: `{"subscription":{"actual_cost_multiplier":0.25}}`, billingType: service.BillingTypeBalance, wantCost: 8},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			account := mustCreateAccount(t, client, &service.Account{Name: fmt.Sprintf("payer-display-account-%d", i)})
+			payer := request
+			var subscriptionID *int64
+			if !tc.noSubscription {
+				if !tc.sameGroup {
+					payer = mustCreateGroup(t, client, &service.Group{Name: fmt.Sprintf("payer-display-source-%d", i), SubscriptionType: service.SubscriptionTypeSubscription, RateMultiplier: 3})
+					_, err := tx.ExecContext(ctx, `UPDATE groups SET extra = $1::jsonb WHERE id = $2`, tc.extra, payer.ID)
+					require.NoError(t, err)
+				}
+				sub := mustCreateSubscription(t, client, &service.UserSubscription{UserID: user.ID, GroupID: payer.ID})
+				subscriptionID = &sub.ID
+				if tc.deletedSubscription {
+					_, err := client.UserSubscription.UpdateOneID(sub.ID).SetDeletedAt(now).Save(mixins.SkipSoftDelete(ctx))
+					require.NoError(t, err)
+				}
+				if tc.deletedGroup {
+					_, err := client.Group.UpdateOneID(payer.ID).SetDeletedAt(now).Save(mixins.SkipSoftDelete(ctx))
+					require.NoError(t, err)
+				}
+			}
+			accountCost, accountRate := 2.0, 2.0
+			log := &service.UsageLog{
+				UserID: user.ID, APIKeyID: key.ID, AccountID: account.ID,
+				GroupID: &request.ID, SubscriptionID: subscriptionID, BillingType: tc.billingType,
+				RequestID: fmt.Sprintf("payer-display-request-%d", i), Model: "payer-display-model",
+				TotalCost: 10, ActualCost: 8, AccountStatsCost: &accountCost, AccountRateMultiplier: &accountRate,
+				InputTokens: 5, OutputTokens: 3, CreatedAt: now,
+			}
+			created, err := repo.Create(ctx, log)
+			require.NoError(t, err)
+			require.True(t, created)
+			if tc.missingSubscription {
+				// Historical imports may retain an ID whose subscription no longer exists.
+				_, err = tx.ExecContext(ctx, `SET LOCAL session_replication_role = replica`)
+				require.NoError(t, err)
+				_, err = tx.ExecContext(ctx, `UPDATE usage_logs SET subscription_id = $1 WHERE id = $2`, int64(1_000_000_000), log.ID)
+				require.NoError(t, err)
+				_, err = tx.ExecContext(ctx, `SET LOCAL session_replication_role = origin`)
+				require.NoError(t, err)
+			}
+
+			filters := UsageLogFilters{AdminDisplayCost: true, UserID: user.ID, APIKeyID: key.ID, AccountID: account.ID, GroupID: request.ID, StartTime: &start, EndTime: &end}
+			logs, _, err := repo.ListWithFilters(ctx, pagination.PaginationParams{Page: 1, PageSize: 10}, filters)
+			require.NoError(t, err)
+			require.Len(t, logs, 1)
+			mapped := handlerdto.UsageLogFromServiceAdmin(&logs[0])
+			require.Equal(t, 8.0, mapped.ActualCost)
+			if tc.wantDisplay {
+				require.NotNil(t, mapped.DisplayActualCost)
+				require.InDelta(t, tc.wantCost, *mapped.DisplayActualCost, 1e-9)
+			} else {
+				require.Nil(t, mapped.DisplayActualCost)
+			}
+			if !tc.noSubscription && tc.billingType == service.BillingTypeSubscription {
+				require.Equal(t, payer.Name, mapped.SubscriptionGroupName)
+				filters.SubscriptionGroupID = payer.ID
+			}
+
+			cards, err := repo.GetStatsWithFilters(ctx, filters)
+			require.NoError(t, err)
+			require.Equal(t, int64(1), cards.TotalRequests)
+			require.InDelta(t, tc.wantCost, cards.TotalActualCost, 1e-9)
+			require.InDelta(t, 10, cards.TotalCost, 1e-9)
+			require.InDelta(t, 4, *cards.TotalAccountCost, 1e-9)
+			for _, source := range []string{usagestats.GroupSourceRequest, usagestats.GroupSourceBilling} {
+				filters.GroupSource = source
+				groups, err := repo.GetGroupStatsWithUsageFilters(ctx, start, end, filters)
+				require.NoError(t, err)
+				require.Len(t, groups, 1)
+				wantGroup := request.ID
+				if source == usagestats.GroupSourceBilling && !tc.noSubscription && tc.billingType == service.BillingTypeSubscription {
+					wantGroup = payer.ID
+				}
+				require.Equal(t, wantGroup, groups[0].GroupID)
+				require.Equal(t, int64(1), groups[0].Requests)
+				require.InDelta(t, tc.wantCost, groups[0].ActualCost, 1e-9)
+			}
+			usage, err := repo.GetAccountUsageStats(ctx, account.ID, start, end)
+			require.NoError(t, err)
+			require.InDelta(t, tc.wantCost, usage.Summary.TotalUserCost, 1e-9)
+			require.Len(t, usage.Groups, 1)
+			require.Equal(t, request.ID, usage.Groups[0].GroupID, "account groups remain request-group buckets")
+			require.InDelta(t, tc.wantCost, usage.Groups[0].ActualCost, 1e-9)
+			aggregate, err := repo.GetAccountStatsAggregated(ctx, account.ID, start, end)
+			require.NoError(t, err)
+			require.InDelta(t, tc.wantCost, aggregate.TotalActualCost, 1e-9)
+			filters.AdminDisplayCost = false
+			raw, err := repo.GetStatsWithFilters(ctx, filters)
+			require.NoError(t, err)
+			require.InDelta(t, 8, raw.TotalActualCost, 1e-9)
+		})
+	}
 }
 
 func TestAccountUsageStatsApplicationTimezone(t *testing.T) {

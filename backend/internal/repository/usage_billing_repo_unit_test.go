@@ -508,6 +508,81 @@ func TestApplyUsageBillingBatchSubscriptions_PropagatesErrors(t *testing.T) {
 	}
 }
 
+func TestUsageBillingApplyBatch_DynamicFundingFallsBackBeforeClaim(t *testing.T) {
+	for _, index := range []int{0, 1} {
+		t.Run(string(rune('0'+index)), func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer func() { _ = db.Close() }()
+			repo := &usageBillingRepository{db: db}
+			cmds := []*service.UsageBillingCommand{
+				{RequestID: "first", UserID: 42, APIKeyID: 7, BalanceCost: 1},
+				{RequestID: "second", UserID: 42, APIKeyID: 7, BalanceCost: 1},
+			}
+			cmd := cmds[index]
+			cmd.SelectFundingSource = true
+			cmd.ActualCost = 1
+			cmd.ActualGroupID = 10
+			cmd.SubscriptionCandidateIDs = []int64{20, 30}
+			cmd.Normalize()
+			fingerprint := cmd.RequestFingerprint
+			legacy := append([]string(nil), cmd.LegacyFingerprints...)
+
+			outcomes, err := repo.ApplyBatch(context.Background(), cmds)
+			require.ErrorIs(t, err, errUsageBillingBatchFundingSelection)
+			require.Nil(t, outcomes)
+			require.Equal(t, []int64{20, 30}, cmd.SubscriptionCandidateIDs)
+			require.Equal(t, fingerprint, cmd.RequestFingerprint)
+			require.Equal(t, legacy, cmd.LegacyFingerprints)
+			require.Nil(t, cmd.SubscriptionID)
+			require.Equal(t, float64(1), cmd.BalanceCost)
+			// 未声明任何事务/SQL 期望，确保 lane 回退前没有认领或计费。
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
+func TestUsageBillingApplyBatch_PreservesFixedFundingResults(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	repo := &usageBillingRepository{db: db}
+	subscriptionID := int64(10)
+	cmds := []*service.UsageBillingCommand{
+		{RequestID: "first", UserID: 42, APIKeyID: 7, SubscriptionID: &subscriptionID, BillingType: service.BillingTypeSubscription, SubscriptionCost: 0.1},
+		{RequestID: "second", UserID: 42, APIKeyID: 7, SubscriptionID: &subscriptionID, BillingType: service.BillingTypeSubscription, SubscriptionCost: 0.2},
+		{RequestID: "duplicate", UserID: 42, APIKeyID: 7, SubscriptionID: &subscriptionID, BillingType: service.BillingTypeSubscription, SubscriptionCost: 100},
+	}
+	for _, cmd := range cmds {
+		cmd.Normalize()
+	}
+	mock.ExpectBegin()
+	mock.ExpectQuery(`(?s)INSERT INTO usage_billing_dedup.*FROM unnest`).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "request_id", "api_key_id"}).AddRow(1, "first", 7).AddRow(2, "second", 7))
+	mock.ExpectQuery(`(?s)SELECT d.request_id, d.api_key_id, d.request_fingerprint.*FROM usage_billing_dedup d`).
+		WillReturnRows(sqlmock.NewRows([]string{"request_id", "api_key_id", "request_fingerprint"}).AddRow("duplicate", 7, cmds[2].RequestFingerprint))
+	mock.ExpectQuery(`(?s)SELECT a.request_id, a.api_key_id, a.request_fingerprint.*FROM usage_billing_dedup_archive a`).
+		WillReturnRows(sqlmock.NewRows([]string{"request_id", "api_key_id", "request_fingerprint"}))
+	mock.ExpectQuery(`UPDATE user_subscriptions`).WithArgs(0.3, subscriptionID).
+		WillReturnRows(sqlmock.NewRows([]string{"daily", "weekly", "monthly"}).AddRow(1.3, 2.3, 3.3))
+	mock.ExpectCommit()
+
+	outcomes, err := repo.ApplyBatch(context.Background(), cmds)
+	require.NoError(t, err)
+	require.Len(t, outcomes, 3)
+	for i := range 2 {
+		require.NoError(t, outcomes[i].Err)
+		require.True(t, outcomes[i].Result.Applied)
+		require.Equal(t, service.BillingTypeSubscription, outcomes[i].Result.BillingType)
+		require.Equal(t, &subscriptionID, outcomes[i].Result.SubscriptionID)
+		require.Equal(t, cmds[i].SubscriptionCost, outcomes[i].Result.ActualCost)
+	}
+	require.Equal(t, &service.SubscriptionUsageState{DailyUsage: 1.1, WeeklyUsage: 2.1, MonthlyUsage: 3.1}, outcomes[0].Result.SubscriptionUsage)
+	require.Equal(t, &service.SubscriptionUsageState{DailyUsage: 1.3, WeeklyUsage: 2.3, MonthlyUsage: 3.3}, outcomes[1].Result.SubscriptionUsage)
+	require.Equal(t, &service.UsageBillingApplyResult{Applied: false}, outcomes[2].Result)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
 func TestReleaseUsageBillingBatchImageBalance_SkipsWhenHoldNeverReserved(t *testing.T) {
 	ctx := context.Background()
 	db, mock, err := sqlmock.New()

@@ -21,6 +21,7 @@ var (
 	errUsageBillingBatchNilCommand       = errors.New("usage billing batch contains nil command")
 	errUsageBillingBatchDedupRowMissing  = errors.New("usage billing dedup row missing after claim conflict")
 	errUsageBillingBatchNonFiniteAmount  = errors.New("usage billing batch contains non-finite amount")
+	errUsageBillingBatchFundingSelection = errors.New("usage billing batch requires sequential funding selection")
 )
 
 type usageBillingRequestKey struct {
@@ -42,6 +43,8 @@ type usageBillingRequestKey struct {
 // 与 Apply 的加锁顺序一致。
 //
 // 命令校验失败（混合用户、重复请求键、缺 request_id、非有限金额）时直接返回 error。
+// 动态选择付款来源的命令在开事务前返回 error，由 lane 顺序回退到 Apply，
+// 保留共享订阅的实时额度选择与旧指纹兼容去重。
 // 返回 error 时没有任何命令生效；提交请求发出后连接中断时提交结果未知，与 Apply 相同。
 func (r *usageBillingRepository) ApplyBatch(ctx context.Context, cmds []*service.UsageBillingCommand) (_ []service.UsageBillingBatchOutcome, err error) {
 	if len(cmds) == 0 {
@@ -54,6 +57,11 @@ func (r *usageBillingRepository) ApplyBatch(ctx context.Context, cmds []*service
 	userID, err := validateUsageBillingBatch(cmds)
 	if err != nil {
 		return nil, err
+	}
+	for _, cmd := range cmds {
+		if cmd.SelectFundingSource {
+			return nil, errUsageBillingBatchFundingSelection
+		}
 	}
 
 	tx, err := r.db.BeginTx(ctx, nil)
@@ -73,7 +81,12 @@ func (r *usageBillingRepository) ApplyBatch(ctx context.Context, cmds []*service
 	}
 	for i := range cmds {
 		if applied[i] {
-			outcomes[i].Result = &service.UsageBillingApplyResult{Applied: true}
+			outcomes[i].Result = &service.UsageBillingApplyResult{
+				Applied:        true,
+				BillingType:    cmds[i].BillingType,
+				SubscriptionID: cmds[i].SubscriptionID,
+				ActualCost:     cmds[i].BalanceCost + cmds[i].SubscriptionCost,
+			}
 		}
 	}
 

@@ -6,6 +6,68 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestParseUsageBillingSource(t *testing.T) {
+	for _, tc := range []struct {
+		name, billing, group string
+		wantType             *int8
+		wantGroup            int64
+		wantError            bool
+	}{
+		{name: "all"},
+		{name: "balance", billing: "0", wantType: func() *int8 { v := int8(0); return &v }()},
+		{name: "legacy subscriptions", billing: "1", wantType: func() *int8 { v := int8(1); return &v }()},
+		{name: "implicit subscription", group: "42", wantType: func() *int8 { v := int8(1); return &v }(), wantGroup: 42},
+		{name: "subscription group", billing: "1", group: "42", wantType: func() *int8 { v := int8(1); return &v }(), wantGroup: 42},
+		{name: "conflict", billing: "0", group: "42", wantError: true},
+		{name: "zero", group: "0", wantError: true},
+		{name: "negative", group: "-1", wantError: true},
+		{name: "invalid", group: "oops", wantError: true},
+		{name: "overflow", group: "9223372036854775808", wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bt, group, err := ParseUsageBillingSource(tc.billing, tc.group)
+			if tc.wantError {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.wantType, bt)
+			require.Equal(t, tc.wantGroup, group)
+		})
+	}
+}
+
+func TestParseUsageGroupSource(t *testing.T) {
+	source, err := ParseUsageGroupSource("", false)
+	require.NoError(t, err)
+	require.Equal(t, "request", source)
+	for _, source := range []string{"request", "billing"} {
+		parsed, err := ParseUsageGroupSource(source, true)
+		require.NoError(t, err)
+		require.Equal(t, source, parsed)
+	}
+	for _, raw := range []string{"", "unknown", "REQUEST", "billing OR 1=1"} {
+		_, err := ParseUsageGroupSource(raw, true)
+		require.Error(t, err)
+	}
+}
+
+func TestParseUsageGroupDimensionID(t *testing.T) {
+	id, err := ParseUsageGroupDimensionID("", false)
+	require.NoError(t, err)
+	require.Nil(t, id)
+	for raw, expected := range map[string]int64{"0": 0, "17": 17} {
+		id, err := ParseUsageGroupDimensionID(raw, true)
+		require.NoError(t, err)
+		require.NotNil(t, id)
+		require.Equal(t, expected, *id)
+	}
+	for _, raw := range []string{"", "-1", "1.5", "abc", "9223372036854775808"} {
+		_, err := ParseUsageGroupDimensionID(raw, true)
+		require.Error(t, err)
+	}
+}
+
 func TestParseUsageRequestType(t *testing.T) {
 	t.Parallel()
 

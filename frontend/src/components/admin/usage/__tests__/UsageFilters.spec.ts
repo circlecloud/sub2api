@@ -6,6 +6,11 @@ import Select from '@/components/common/Select.vue'
 
 // --- i18n messages (only what UsageFilters needs) ---
 const messages: Record<string, string> = {
+  'usage.billingSource': 'Billing Source',
+  'usage.allDeductionSources': 'All',
+  'usage.balanceSource': 'Balance',
+  'usage.subscriptionSourceOption': '{name}',
+  'usage.sourceCleanupUnavailable': 'Bulk cleanup is not available for the selected billing source',
   'admin.usage.userDeletedBadge': 'deleted',
   'admin.usage.userFilter': 'User',
   'admin.usage.searchUserPlaceholder': 'Search user...',
@@ -50,7 +55,7 @@ vi.mock('vue-i18n', async () => {
   return {
     ...actual,
     useI18n: () => ({
-      t: (key: string) => messages[key] ?? key,
+      t: (key: string, params?: Record<string, unknown>) => Object.entries(params ?? {}).reduce((text, [name, value]) => text.replaceAll(`{${name}}`, String(value)), messages[key] ?? key),
     }),
   }
 })
@@ -90,7 +95,7 @@ const defaultFilters = () => ({
   end_date: '',
 })
 
-function mountFilters(filters = defaultFilters()) {
+function mountFilters(filters: Record<string, any> = defaultFilters(), stubSelect = true) {
   return mount(UsageFilters, {
     props: {
       modelValue: filters,
@@ -102,7 +107,7 @@ function mountFilters(filters = defaultFilters()) {
     },
     global: {
       stubs: {
-        Select: true,
+        Select: stubSelect,
         Teleport: true,
       },
     },
@@ -134,6 +139,53 @@ describe('UsageFilters exact query range', () => {
     await flushPromises()
     expect(filters.start_time).toBe('2026-09-01T00:35:00Z')
     expect(filters.end_time).toBe('2026-09-01T01:15:00Z')
+    wrapper.unmount()
+  })
+})
+
+describe('UsageFilters payment source', () => {
+  it('offers subscription groups of every status and clears source parameters independently of consumption group', async () => {
+    mockGroupsList.mockResolvedValueOnce({ items: [
+      { id: 1, name: 'Source A', subscription_type: 'subscription', status: 'inactive' },
+      { id: 2, name: 'Target B', subscription_type: 'standard', status: 'active' },
+    ] })
+    const filters = { ...defaultFilters(), group_id: 2 }
+    const wrapper = mountFilters(filters, false)
+    await flushPromises()
+    expect(wrapper.findAll('label').map(label => label.text())).toContain('Billing Source')
+    const source = wrapper.findAllComponents(Select).find(select =>
+      select.props('options').some(option => option.value === 'balance')
+    )!
+    expect(source.props('options')).toEqual([
+      { value: null, label: 'All' },
+      { value: 'balance', label: 'Balance' },
+      { value: 1, label: 'Source A' },
+    ])
+    await source.get('button.select-trigger').trigger('click')
+    await source.findAll('[role="option"]').find(option => option.text() === 'Source A')!.trigger('click')
+    expect(wrapper.props('modelValue')).toMatchObject({ billing_type: 1, subscription_group_id: 1, group_id: 2 })
+    await source.get('button.select-trigger').trigger('click')
+    await source.findAll('[role="option"]').find(option => option.text() === 'Balance')!.trigger('click')
+    expect(wrapper.props('modelValue')).toMatchObject({ billing_type: 0, group_id: 2 })
+    expect(wrapper.props('modelValue')).not.toHaveProperty('subscription_group_id')
+    await source.get('button.select-trigger').trigger('click')
+    await source.findAll('[role="option"]').find(option => option.text() === 'All')!.trigger('click')
+    expect(wrapper.props('modelValue')).not.toHaveProperty('billing_type')
+    expect(wrapper.props('modelValue')).not.toHaveProperty('subscription_group_id')
+    expect(wrapper.emitted('change')).toHaveLength(3)
+    wrapper.unmount()
+  })
+
+  it('prevents bulk cleanup when a concrete payment group is selected', async () => {
+    const wrapper = mountFilters()
+    await wrapper.setProps({ showActions: true, modelValue: { ...defaultFilters(), billing_type: 1, subscription_group_id: 1 } })
+    const cleanup = wrapper.findAll('button').find(button => button.text() === 'Cleanup')!
+    expect(cleanup.attributes('disabled')).toBeDefined()
+    expect(wrapper.text()).toContain('Bulk cleanup is not available for the selected billing source')
+    await cleanup.trigger('click')
+    expect(wrapper.emitted('cleanup')).toBeUndefined()
+    await wrapper.setProps({ modelValue: { ...defaultFilters(), billing_type: 0 } })
+    expect(cleanup.attributes('disabled')).toBeUndefined()
     wrapper.unmount()
   })
 })

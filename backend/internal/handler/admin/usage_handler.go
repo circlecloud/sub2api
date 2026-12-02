@@ -138,15 +138,10 @@ func (h *UsageHandler) List(c *gin.Context) {
 		return
 	}
 
-	var billingType *int8
-	if billingTypeStr := c.Query("billing_type"); billingTypeStr != "" {
-		val, err := strconv.ParseInt(billingTypeStr, 10, 8)
-		if err != nil {
-			response.BadRequest(c, "Invalid billing_type")
-			return
-		}
-		bt := int8(val)
-		billingType = &bt
+	billingType, subscriptionGroupID, err := service.ParseUsageBillingSource(c.Query("billing_type"), c.Query("subscription_group_id"))
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
 	}
 
 	var upstreamModelMismatch *bool
@@ -208,6 +203,7 @@ func (h *UsageHandler) List(c *gin.Context) {
 		Stream:                stream,
 		NativeCompactionV2:    nativeCompactionV2,
 		BillingType:           billingType,
+		SubscriptionGroupID:   subscriptionGroupID,
 		BillingMode:           billingMode,
 		UpstreamModelMismatch: upstreamModelMismatch,
 		StartTime:             startTime,
@@ -295,15 +291,10 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 		return
 	}
 
-	var billingType *int8
-	if billingTypeStr := c.Query("billing_type"); billingTypeStr != "" {
-		val, err := strconv.ParseInt(billingTypeStr, 10, 8)
-		if err != nil {
-			response.BadRequest(c, "Invalid billing_type")
-			return
-		}
-		bt := int8(val)
-		billingType = &bt
+	billingType, subscriptionGroupID, err := service.ParseUsageBillingSource(c.Query("billing_type"), c.Query("subscription_group_id"))
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
 	}
 
 	var upstreamModelMismatch *bool
@@ -370,6 +361,7 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 		Stream:                stream,
 		NativeCompactionV2:    nativeCompactionV2,
 		BillingType:           billingType,
+		SubscriptionGroupID:   subscriptionGroupID,
 		BillingMode:           billingMode,
 		UpstreamModelMismatch: upstreamModelMismatch,
 		StartTime:             &startTime,

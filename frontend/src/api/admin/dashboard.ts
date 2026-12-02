@@ -13,7 +13,8 @@ import type {
   UserUsageTrendPoint,
   UserSpendingRankingResponse,
   UserBreakdownItem,
-  UsageRequestType
+  UsageRequestType,
+  UsageGroupSource
 } from '@/types'
 
 /**
@@ -57,6 +58,7 @@ export interface TrendParams {
   stream?: boolean
   native_compaction_v2?: boolean | null
   billing_type?: number | null
+  subscription_group_id?: number
 	upstream_model_mismatch?: boolean
 }
 
@@ -93,6 +95,7 @@ export interface ModelStatsParams {
   stream?: boolean
   native_compaction_v2?: boolean | null
   billing_type?: number | null
+  subscription_group_id?: number
 	upstream_model_mismatch?: boolean
 }
 
@@ -125,6 +128,7 @@ export interface GroupStatsParams {
   stream?: boolean
   native_compaction_v2?: boolean | null
   billing_type?: number | null
+  subscription_group_id?: number
 	upstream_model_mismatch?: boolean
 }
 
@@ -137,6 +141,7 @@ export interface GroupStatsResponse {
 export interface DashboardSnapshotV2Params extends TrendParams {
   start_time?: string
   end_time?: string
+  group_source?: UsageGroupSource
   admin_display_cost?: boolean
   include_stats?: boolean
   include_trend?: boolean
@@ -175,6 +180,9 @@ export async function getGroupStats(params?: GroupStatsParams): Promise<GroupSta
 }
 
 export interface UserBreakdownParams {
+  group_source?: UsageGroupSource
+  group_dimension_id?: number
+  upstream_model_mismatch?: boolean
   admin_display_cost?: boolean
   cost_scope?: 'account'
   timezone?: string
@@ -198,6 +206,7 @@ export interface UserBreakdownParams {
   stream?: boolean
   native_compaction_v2?: boolean | null
   billing_type?: number | null
+  subscription_group_id?: number
 }
 
 export interface UserBreakdownResponse {
@@ -210,7 +219,7 @@ export interface UserBreakdownResponse {
 
 export async function getUserBreakdown(params: UserBreakdownParams): Promise<UserBreakdownResponse> {
   const { data } = await apiClient.get<UserBreakdownResponse>('/admin/dashboard/user-breakdown', {
-    params
+    params: { ...params, group_source: params.group_source ?? 'request' }
   })
   return data
 }
@@ -220,7 +229,7 @@ export async function getUserBreakdown(params: UserBreakdownParams): Promise<Use
  */
 export async function getSnapshotV2(params?: DashboardSnapshotV2Params): Promise<DashboardSnapshotV2Response> {
   const { data } = await apiClient.get<DashboardSnapshotV2Response>('/admin/dashboard/snapshot-v2', {
-    params
+    params: { ...params, group_source: params?.group_source ?? 'request' }
   })
   return data
 }

@@ -291,3 +291,97 @@ func TestUsageLogLoadGroupsPreservesSoftDeleteAndLegacyExtraCompatibility(t *tes
 		require.Equal(t, 2, groups[group.ID].SubscriptionConcurrencyValue())
 	})
 }
+
+func createUsageLogHydrationSubscription(t *testing.T, client *dbent.Client, group *dbent.Group, name string) *dbent.UserSubscription {
+	t.Helper()
+	ctx := context.Background()
+	user, err := client.User.Create().SetEmail(name + "@display-cost.test").SetPasswordHash("test-hash").Save(ctx)
+	require.NoError(t, err)
+	now := time.Now()
+	sub, err := client.UserSubscription.Create().SetUserID(user.ID).SetGroupID(group.ID).
+		SetStartsAt(now.Add(-time.Hour)).SetExpiresAt(now.Add(time.Hour)).Save(ctx)
+	require.NoError(t, err)
+	return sub
+}
+
+func TestUsageLogLoadSubscriptionsHydratesEveryPayerGroupOnce(t *testing.T) {
+	repo, client, executor := newUsageLogGroupHydrationSQLite(t, true)
+	ctx := context.Background()
+	payer := createUsageLogHydrationGroup(t, client, "shared-payer")
+	zeroPayer := createUsageLogHydrationGroup(t, client, "zero-payer")
+	_, err := executor.ExecContext(ctx, `UPDATE groups SET extra = $1 WHERE id = $2`, `{"subscription":{"actual_cost_multiplier":0.25}}`, payer.ID)
+	require.NoError(t, err)
+	_, err = executor.ExecContext(ctx, `UPDATE groups SET extra = $1 WHERE id = $2`, `{"subscription":{"actual_cost_multiplier":0}}`, zeroPayer.ID)
+	require.NoError(t, err)
+	first := createUsageLogHydrationSubscription(t, client, payer, "shared-payer-first")
+	second := createUsageLogHydrationSubscription(t, client, payer, "shared-payer-second")
+	zero := createUsageLogHydrationSubscription(t, client, zeroPayer, "zero-payer")
+	_, err = client.UserSubscription.UpdateOneID(second.ID).SetDeletedAt(time.Now()).Save(mixins.SkipSoftDelete(ctx))
+	require.NoError(t, err)
+
+	subs, err := repo.loadSubscriptions(ctx, []int64{first.ID, second.ID, zero.ID})
+	require.NoError(t, err)
+	require.Len(t, subs, 3)
+	require.Equal(t, 1, executor.hydrateQueries)
+	require.ElementsMatch(t, []any{payer.ID, zeroPayer.ID}, executor.hydrateArgs, "shared group IDs must be deduplicated")
+	require.NotSame(t, subs[first.ID].Group, subs[second.ID].Group)
+	require.Equal(t, service.SubscriptionStatusRevoked, subs[second.ID].Status)
+	for _, id := range []int64{first.ID, second.ID, zero.ID} {
+		require.NotNil(t, subs[id].Group.SubscriptionActualCostMultiplier())
+		mapped := handlerdto.UsageLogFromServiceAdmin(&service.UsageLog{
+			BillingType: service.BillingTypeSubscription, SubscriptionID: &id,
+			Subscription: subs[id], TotalCost: 2, ActualCost: 99,
+		})
+		require.NotNil(t, mapped.DisplayActualCost)
+		expected := 0.5
+		if id == zero.ID {
+			expected = 0
+		}
+		require.InDelta(t, expected, *mapped.DisplayActualCost, 1e-12)
+		require.Equal(t, 99.0, mapped.ActualCost)
+	}
+}
+
+func TestUsageLogLoadSubscriptionsPreservesHistoricalPayerAndExtraCompatibility(t *testing.T) {
+	t.Run("soft deleted payer keeps identity without display multiplier", func(t *testing.T) {
+		repo, client, executor := newUsageLogGroupHydrationSQLite(t, true)
+		ctx := context.Background()
+		payer := createUsageLogHydrationGroup(t, client, "deleted-payer")
+		request := createUsageLogHydrationGroup(t, client, "active-request")
+		_, err := executor.ExecContext(ctx, `UPDATE groups SET extra = $1 WHERE id IN ($2, $3)`, `{"subscription":{"actual_cost_multiplier":9}}`, payer.ID, request.ID)
+		require.NoError(t, err)
+		sub := createUsageLogHydrationSubscription(t, client, payer, "deleted-payer")
+		_, err = client.Group.UpdateOneID(payer.ID).SetDeletedAt(time.Now()).Save(mixins.SkipSoftDelete(ctx))
+		require.NoError(t, err)
+		requestGroups, err := repo.loadGroups(ctx, []int64{request.ID})
+		require.NoError(t, err)
+		executor.hydrateQueries = 0
+
+		subs, err := repo.loadSubscriptions(ctx, []int64{sub.ID})
+		require.NoError(t, err)
+		require.Equal(t, 0, executor.hydrateQueries)
+		require.Equal(t, payer.ID, subs[sub.ID].GroupID)
+		require.Equal(t, payer.Name, subs[sub.ID].Group.Name)
+		require.Nil(t, subs[sub.ID].Group.SubscriptionActualCostMultiplier())
+		mapped := handlerdto.UsageLogFromServiceAdmin(&service.UsageLog{
+			BillingType: service.BillingTypeSubscription, SubscriptionID: &sub.ID,
+			Subscription: subs[sub.ID], Group: requestGroups[request.ID], TotalCost: 2, ActualCost: 99,
+		})
+		require.Equal(t, payer.Name, mapped.SubscriptionGroupName)
+		require.Nil(t, mapped.DisplayActualCost)
+		require.Equal(t, 99.0, mapped.ActualCost)
+	})
+
+	t.Run("legacy schema without extra uses normalized defaults", func(t *testing.T) {
+		repo, client, executor := newUsageLogGroupHydrationSQLite(t, false)
+		ctx := context.Background()
+		payer := createUsageLogHydrationGroup(t, client, "legacy-payer")
+		sub := createUsageLogHydrationSubscription(t, client, payer, "legacy-payer")
+
+		subs, err := repo.loadSubscriptions(ctx, []int64{sub.ID})
+		require.NoError(t, err)
+		require.Equal(t, 1, executor.hydrateQueries)
+		require.Nil(t, subs[sub.ID].Group.SubscriptionActualCostMultiplier())
+		require.Equal(t, 2, subs[sub.ID].Group.SubscriptionConcurrencyValue())
+	})
+}

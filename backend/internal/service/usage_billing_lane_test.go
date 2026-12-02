@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -590,6 +591,147 @@ func TestUsageBillingLane_FallbackSharesOneDeadline(t *testing.T) {
 	}
 	require.Equal(t, repo.deadlines["q0"], repo.deadlines["q1"])
 	require.Equal(t, repo.deadlines["q0"], repo.deadlines["q2"])
+}
+
+type laneFundingTestRepo struct {
+	*laneTestRepo
+	apply func(context.Context, *UsageBillingCommand) (*UsageBillingApplyResult, error)
+}
+
+func (r *laneFundingTestRepo) Apply(ctx context.Context, cmd *UsageBillingCommand) (*UsageBillingApplyResult, error) {
+	return r.apply(ctx, cmd)
+}
+
+func TestUsageBillingLane_DynamicFundingGetsIndependentSettlementBudgets(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		repo := &laneFundingTestRepo{laneTestRepo: newLaneTestRepo()}
+		repo.batchErr = errors.New("dynamic funding requires sequential settlement")
+		c := newLaneTestCombiner(repo, usageBillingLaneMaxBatchSize)
+		type contextKey struct{}
+		callerCtx, cancel := context.WithCancel(context.WithValue(context.Background(), contextKey{}, "request value"))
+		cancel()
+		seen := make(map[string]bool)
+		var calls []*UsageBillingCommand
+		var budgets []time.Duration
+		var applied int
+		repo.apply = func(ctx context.Context, cmd *UsageBillingCommand) (*UsageBillingApplyResult, error) {
+			repo.enter(cmd.UserID)
+			defer repo.leave(cmd.UserID)
+			calls = append(calls, cmd)
+			deadline, ok := ctx.Deadline()
+			require.True(t, ok)
+			budgets = append(budgets, deadline.Sub(time.Now()))
+			require.Equal(t, "request value", ctx.Value(contextKey{}))
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if seen[cmd.RequestID] {
+				return &UsageBillingApplyResult{Applied: false}, nil
+			}
+			// 虚拟时钟推进：单条耗时半个预算，整批耗时远超一个预算。
+			time.Sleep(postUsageBillingTimeout / 2)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			seen[cmd.RequestID] = true
+			applied++
+			return &UsageBillingApplyResult{Applied: true}, nil
+		}
+		batch := make([]*usageBillingLaneRequest, usageBillingLaneMaxBatchSize)
+		for i := range batch {
+			cmd := laneTestCommand(7, fmt.Sprintf("dynamic-%d", i), 1)
+			cmd.SelectFundingSource = true
+			cmd.ActualCost = 1
+			cmd.SubscriptionCandidateIDs = []int64{20, 30}
+			if i == len(batch)-1 {
+				cmd.RequestID = batch[0].cmd.RequestID
+			}
+			cmd.Normalize()
+			batch[i] = &usageBillingLaneRequest{ctx: callerCtx, cmd: cmd, done: make(chan UsageBillingBatchOutcome, 1)}
+		}
+		started := time.Now()
+		c.execute(batch)
+
+		require.Greater(t, time.Since(started), postUsageBillingTimeout)
+		require.Len(t, calls, len(batch))
+		for i, req := range batch {
+			out := <-req.done
+			require.NoError(t, out.Err, "command %d", i)
+			require.Equal(t, i != len(batch)-1, out.Result.Applied, "command %d", i)
+			require.Same(t, req.cmd, calls[i], "command %d order/identity", i)
+			require.Equal(t, postUsageBillingTimeout, budgets[i], "command %d budget", i)
+			require.Equal(t, []int64{20, 30}, req.cmd.SubscriptionCandidateIDs)
+			require.Empty(t, req.done, "command %d must be delivered once", i)
+		}
+		require.Equal(t, len(batch)-1, applied, "duplicate remains repository-owned")
+		require.Equal(t, 1, repo.maxInflight)
+		require.Empty(t, repo.batchCalls)
+		require.EqualValues(t, len(batch), c.Stats().SingleApplies)
+		require.Zero(t, c.Stats().Batches)
+		require.Zero(t, c.Stats().BatchFallbacks)
+	})
+}
+
+func TestUsageBillingLane_MixedDynamicFundingStaysSequential(t *testing.T) {
+	repo := newLaneTestRepo()
+	repo.balances[7] = 10
+	c := newLaneTestCombiner(repo, 8)
+	out := make(chan laneTestResult, 4)
+	release := repo.block("first")
+	applyAsync(c, laneTestCommand(7, "first", 1), out)
+	waitStarted(t, repo, "first")
+	for i, id := range []string{"fixed-before", "dynamic", "fixed-after"} {
+		cmd := laneTestCommand(7, id, float64(i+2))
+		cmd.SelectFundingSource = id == "dynamic"
+		applyAsync(c, cmd, out)
+		waitPending(t, c, 7, i+1)
+	}
+	close(release)
+	results := collectResults(t, out, 4)
+	c.Stop()
+
+	for id, result := range results {
+		require.NoError(t, result.err, id)
+		require.True(t, result.res.Applied, id)
+	}
+	require.Equal(t, []string{"first", "fixed-before", "dynamic", "fixed-after"}, repo.applyCalls)
+	require.Equal(t, 7.0, *results["fixed-before"].res.NewBalance)
+	require.Equal(t, 4.0, *results["dynamic"].res.NewBalance)
+	require.Equal(t, 0.0, *results["fixed-after"].res.NewBalance)
+	require.Equal(t, 1, repo.maxInflight)
+	require.Empty(t, repo.batchCalls)
+	require.EqualValues(t, 4, c.Stats().SingleApplies)
+	require.Zero(t, c.Stats().BatchFallbacks)
+}
+
+func TestUsageBillingLane_DynamicFundingTimeoutOnlyFailsCurrentRequest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		repo := &laneFundingTestRepo{laneTestRepo: newLaneTestRepo()}
+		c := newLaneTestCombiner(repo, 8)
+		repo.apply = func(ctx context.Context, cmd *UsageBillingCommand) (*UsageBillingApplyResult, error) {
+			if cmd.RequestID == "slow" {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			deadline, ok := ctx.Deadline()
+			require.True(t, ok)
+			require.Equal(t, postUsageBillingTimeout, deadline.Sub(time.Now()))
+			return &UsageBillingApplyResult{Applied: true}, ctx.Err()
+		}
+		batch := make([]*usageBillingLaneRequest, 2)
+		for i, id := range []string{"slow", "next"} {
+			cmd := laneTestCommand(7, id, 1)
+			cmd.SelectFundingSource = true
+			batch[i] = &usageBillingLaneRequest{ctx: context.Background(), cmd: cmd, done: make(chan UsageBillingBatchOutcome, 1)}
+		}
+		c.execute(batch)
+		first, second := <-batch[0].done, <-batch[1].done
+		require.ErrorIs(t, first.Err, context.DeadlineExceeded)
+		require.Nil(t, first.Result)
+		require.NoError(t, second.Err)
+		require.True(t, second.Result.Applied)
+		require.Empty(t, repo.batchCalls)
+	})
 }
 
 func TestUsageBillingLane_FallbackPanicOnlyFailsThatRequest(t *testing.T) {

@@ -16,6 +16,11 @@ import (
 type dashboardUsageRepoCapture struct {
 	trendDisplayCost bool
 	modelDisplayCost bool
+	trendFilters     usagestats.UsageLogFilters
+	modelFilters     usagestats.UsageLogFilters
+	breakdownFilters usagestats.UserBreakdownDimension
+	trendCalls       int
+	modelCalls       int
 	service.UsageLogRepository
 	trendRequestType      *int16
 	trendStream           *bool
@@ -40,6 +45,8 @@ func (s *dashboardUsageRepoCapture) GetUsageTrendWithUsageFilters(
 	granularity string,
 	filters usagestats.UsageLogFilters,
 ) ([]usagestats.TrendDataPoint, error) {
+	s.trendFilters = filters
+	s.trendCalls++
 	s.trendDisplayCost = filters.AdminDisplayCost
 	s.trendRequestType = filters.RequestType
 	s.trendStream = filters.Stream
@@ -69,6 +76,8 @@ func (s *dashboardUsageRepoCapture) GetModelStatsWithUsageFiltersBySource(
 	filters usagestats.UsageLogFilters,
 	source string,
 ) ([]usagestats.ModelStat, error) {
+	s.modelFilters = filters
+	s.modelCalls++
 	s.modelDisplayCost = filters.AdminDisplayCost
 	s.modelRequestType = filters.RequestType
 	s.modelStream = filters.Stream
@@ -116,6 +125,11 @@ func (s *dashboardUsageRepoCapture) GetUserSpendingRanking(
 	}, nil
 }
 
+func (s *dashboardUsageRepoCapture) GetUserBreakdownStats(_ context.Context, _, _ time.Time, dim usagestats.UserBreakdownDimension, _ int) ([]usagestats.UserBreakdownItem, error) {
+	s.breakdownFilters = dim
+	return []usagestats.UserBreakdownItem{}, nil
+}
+
 func newDashboardRequestTypeTestRouter(repo *dashboardUsageRepoCapture) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	dashboardSvc := service.NewDashboardService(repo, nil, nil, nil)
@@ -125,8 +139,65 @@ func newDashboardRequestTypeTestRouter(repo *dashboardUsageRepoCapture) *gin.Eng
 	router.GET("/admin/dashboard/trend", handler.GetUsageTrend)
 	router.GET("/admin/dashboard/models", handler.GetModelStats)
 	router.GET("/admin/dashboard/groups", handler.GetGroupStats)
+	router.GET("/admin/dashboard/user-breakdown", handler.GetUserBreakdown)
 	router.GET("/admin/dashboard/users-ranking", handler.GetUserSpendingRanking)
 	return router
+}
+
+func TestDashboardSubscriptionGroupFilters(t *testing.T) {
+	for _, endpoint := range []string{"trend", "models", "groups", "snapshot-v2", "user-breakdown"} {
+		t.Run(endpoint, func(t *testing.T) {
+			dashboardTrendCache = newSnapshotCache(30 * time.Second)
+			dashboardModelStatsCache = newSnapshotCache(30 * time.Second)
+			dashboardGroupStatsCache = newSnapshotCache(30 * time.Second)
+			dashboardSnapshotV2Cache = newSnapshotCache(30 * time.Second)
+			repo := &dashboardUsageRepoCapture{}
+			router := newDashboardRequestTypeTestRouter(repo)
+			prefix := "/admin/dashboard/" + endpoint + "?include_stats=false&include_group_stats=true&user_id=7&group_id=8&"
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, prefix+"subscription_group_id=41", nil))
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			filters := repo.trendFilters
+			switch endpoint {
+			case "models":
+				filters = repo.modelFilters
+			case "groups":
+				filters = repo.groupFilters
+			case "user-breakdown":
+				filters = usagestats.UsageLogFilters{UserID: repo.breakdownFilters.UserID, GroupID: repo.breakdownFilters.GroupID, BillingType: repo.breakdownFilters.BillingType, SubscriptionGroupID: repo.breakdownFilters.SubscriptionGroupID}
+			case "snapshot-v2":
+				require.Equal(t, int64(41), repo.modelFilters.SubscriptionGroupID)
+				require.Equal(t, int64(41), repo.groupFilters.SubscriptionGroupID)
+			}
+			require.Equal(t, int64(7), filters.UserID)
+			require.Equal(t, int64(8), filters.GroupID)
+			require.Equal(t, int64(41), filters.SubscriptionGroupID)
+			require.NotNil(t, filters.BillingType)
+			require.Equal(t, service.BillingTypeSubscription, *filters.BillingType)
+			for _, invalid := range []string{"billing_type=0&subscription_group_id=41", "subscription_group_id=0", "subscription_group_id=bad"} {
+				rec = httptest.NewRecorder()
+				router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, prefix+invalid, nil))
+				require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+			}
+			for _, source := range []string{"42", "41"} {
+				rec = httptest.NewRecorder()
+				router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, prefix+"subscription_group_id="+source, nil))
+				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			}
+			switch endpoint {
+			case "trend":
+				require.Equal(t, 2, repo.trendCalls)
+			case "models":
+				require.Equal(t, 2, repo.modelCalls)
+			case "groups":
+				require.Equal(t, 2, repo.groupCalls)
+			case "snapshot-v2":
+				require.Equal(t, 2, repo.trendCalls)
+				require.Equal(t, 2, repo.modelCalls)
+				require.Equal(t, 2, repo.groupCalls)
+			}
+		})
+	}
 }
 
 func TestDashboardLegacyGroupStatsPreservesAdminDisplayCost(t *testing.T) {

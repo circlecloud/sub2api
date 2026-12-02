@@ -869,7 +869,11 @@ describe('admin UsageView distribution metric toggles', () => {
     expect(getSnapshotV2).toHaveBeenCalledWith(expect.objectContaining({
       start_date: formatLocalDate(yesterday),
       end_date: formatLocalDate(now),
-      granularity: 'hour'
+      granularity: 'hour',
+      admin_display_cost: true,
+      group_source: 'request',
+      include_trend: true,
+      include_group_stats: true,
     }))
     expect(getModelStats).toHaveBeenCalledWith(expect.objectContaining({ admin_display_cost: true }))
 
@@ -892,6 +896,134 @@ describe('admin UsageView distribution metric toggles', () => {
     expect(modelChart.find('.metric').text()).toBe('actual_cost')
     expect(groupChart.find('.metric').text()).toBe('actual_cost')
     expect(getSnapshotV2).toHaveBeenCalledTimes(1)
+  })
+
+  it('切换分组来源只重新加载分组并保持页面和模型来源筛选', async () => {
+    const wrapper = mountUsageView()
+    vi.advanceTimersByTime(120)
+    await flushPromises()
+    const state = (wrapper.vm as any).$.setupState
+    state.filters = { ...state.filters, user_id: 2, api_key_id: 3, account_id: 4, group_id: 7, subscription_group_id: 12, billing_type: 1, model: 'gpt-5' }
+    state.applyFilters()
+    await flushPromises()
+    expect(getSnapshotV2).toHaveBeenCalledTimes(2)
+    expect(getSnapshotV2).toHaveBeenLastCalledWith(expect.objectContaining({ group_source: 'request', include_trend: true, include_group_stats: true }))
+    const originalFilters = { ...state.filters }
+    const chart = wrapper.findComponent(GroupDistributionChartStub)
+    expect(chart.props('source')).toBe('request')
+    expect(chart.props('showSourceToggle')).toBe(true)
+    getSnapshotV2.mockClear()
+    list.mockClear()
+    getStats.mockClear()
+    getModelStats.mockClear()
+
+    chart.vm.$emit('update:source', 'billing')
+    await flushPromises()
+
+    expect(getSnapshotV2).toHaveBeenCalledTimes(1)
+    expect(getSnapshotV2).toHaveBeenLastCalledWith(expect.objectContaining({
+      user_id: 2, api_key_id: 3, account_id: 4, group_id: 7, subscription_group_id: 12, billing_type: 1, model: 'gpt-5',
+      ...state.rangeQuery, granularity: state.granularity,
+      group_source: 'billing', include_stats: false, include_trend: false,
+      include_model_stats: false, include_group_stats: true, include_users_trend: false,
+    }))
+    expect(list).not.toHaveBeenCalled()
+    expect(getStats).not.toHaveBeenCalled()
+    expect(getModelStats).not.toHaveBeenCalled()
+    expect(state.filters).toEqual(originalFilters)
+    expect(state.modelDistributionSource).toBe('requested')
+    await wrapper.get('[data-test="group-chart"] .switch-metric').trigger('click')
+    expect(chart.props('source')).toBe('billing')
+    expect(chart.props('metric')).toBe('actual_cost')
+    expect(getSnapshotV2).toHaveBeenCalledTimes(1)
+    getSnapshotV2.mockClear()
+    state.refreshData()
+    await flushPromises()
+    expect(getSnapshotV2).toHaveBeenCalledTimes(1)
+    expect(getSnapshotV2).toHaveBeenLastCalledWith(expect.objectContaining({ group_source: 'billing', include_trend: true, include_group_stats: true }))
+    wrapper.unmount()
+  })
+
+  it.each([
+    { requestType: undefined, stream: true, expectedStream: true },
+    { requestType: undefined, stream: false, expectedStream: false },
+    { requestType: 'sync', stream: true, expectedStream: false },
+    { requestType: 'stream', stream: false, expectedStream: true },
+    { requestType: 'cyber', stream: true, expectedStream: undefined },
+  ])('分组下钻与 snapshot 保持相同过滤条件，request_type=$requestType stream=$stream', async ({ requestType, stream, expectedStream }) => {
+    const wrapper = mountUsageView()
+    vi.advanceTimersByTime(120)
+    await flushPromises()
+    const state = (wrapper.vm as any).$.setupState
+    state.filters = {
+      ...state.filters,
+      user_id: 2, api_key_id: 3, account_id: 4, group_id: 0,
+      subscription_group_id: 12, billing_type: 1, native_compaction_v2: false,
+      model: 'gpt-5', upstream_model_mismatch: true, request_type: requestType, stream,
+    }
+    getSnapshotV2.mockClear()
+    state.applyFilters()
+    await flushPromises()
+
+    const expectedFilters = {
+      admin_display_cost: true,
+      ...state.rangeQuery,
+      user_id: 2, api_key_id: 3, account_id: 4, group_id: 0,
+      subscription_group_id: 12, billing_type: 1, native_compaction_v2: false,
+      model: 'gpt-5', upstream_model_mismatch: true, request_type: requestType, stream: expectedStream,
+    }
+    const chart = wrapper.findComponent(GroupDistributionChartStub)
+    expect(chart.props('filters')).toEqual(expectedFilters)
+    const groupRequest = getSnapshotV2.mock.calls.find(([params]) => params.include_group_stats)?.[0]
+    expect(groupRequest).toEqual(expect.objectContaining(expectedFilters))
+    expect(chart.props('filters')).not.toHaveProperty('group_dimension_id')
+    expect(state.breakdownFilters).not.toHaveProperty('model')
+    expect(state.breakdownFilters).not.toHaveProperty('upstream_model_mismatch')
+    expect(state.breakdownFilters).not.toHaveProperty('stream')
+    expect(state.breakdownFilters).not.toHaveProperty('admin_display_cost')
+    expect(state.breakdownFilters).not.toHaveProperty('group_id')
+
+    chart.vm.$emit('update:source', 'billing')
+    await flushPromises()
+    expect(chart.props('filters')).toEqual(expectedFilters)
+    expect(getSnapshotV2).toHaveBeenLastCalledWith(expect.objectContaining({ ...expectedFilters, group_source: 'billing' }))
+    wrapper.unmount()
+  })
+
+  it.each(['resolve', 'reject'] as const)('快切换来源时隔离全页与分组旧请求 %s 及 loading', async (outcome) => {
+    getSnapshotV2.mockResolvedValueOnce({ groups: [{ group_id: 1, group_name: 'previous' }] })
+    const wrapper = mountUsageView()
+    vi.advanceTimersByTime(120)
+    await flushPromises()
+    let resolveOld!: (value: unknown) => void
+    let rejectOld!: (reason: unknown) => void
+    let resolveGroup!: (value: unknown) => void
+    let rejectGroup!: (reason: unknown) => void
+    let resolveCurrent!: (value: unknown) => void
+    getSnapshotV2
+      .mockReturnValueOnce(new Promise((resolve, reject) => { resolveOld = resolve; rejectOld = reject }))
+      .mockReturnValueOnce(new Promise((resolve, reject) => { resolveGroup = resolve; rejectGroup = reject }))
+      .mockReturnValueOnce(new Promise((resolve) => { resolveCurrent = resolve }))
+    const chart = wrapper.findComponent(GroupDistributionChartStub)
+    ;(wrapper.vm as any).refreshData()
+    chart.vm.$emit('update:source', 'billing')
+    await flushPromises()
+    chart.vm.$emit('update:source', 'request')
+    await flushPromises()
+    if (outcome === 'resolve') resolveOld({ groups: [{ group_id: 99, group_name: 'stale' }] })
+    else rejectOld(new Error('stale snapshot'))
+    await flushPromises()
+    expect(chart.props('loading')).toBe(true)
+    expect(chart.props('groupStats')).toEqual([{ group_id: 1, group_name: 'previous' }])
+    resolveCurrent({ groups: [{ group_id: 7, group_name: 'current' }] })
+    await flushPromises()
+    if (outcome === 'resolve') resolveGroup({ groups: [{ group_id: 98, group_name: 'stale group' }] })
+    else rejectGroup(new Error('stale group'))
+    await flushPromises()
+    expect(chart.props('groupStats')).toEqual([{ group_id: 7, group_name: 'current' }])
+    expect(chart.props('loading')).toBe(false)
+    expect(getSnapshotV2.mock.calls.at(-1)?.[0].group_source).toBe('request')
+    wrapper.unmount()
   })
 
   it('keeps the token usage trend metric controlled without refetching chart data', async () => {

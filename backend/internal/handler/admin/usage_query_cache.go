@@ -25,6 +25,7 @@ type usageStatsCacheKeyData struct {
 	Stream                *bool  `json:"stream"`
 	NativeCompactionV2    *bool  `json:"native_compaction_v2"`
 	BillingType           *int8  `json:"billing_type"`
+	SubscriptionGroupID   int64  `json:"subscription_group_id"`
 	UpstreamModelMismatch *bool  `json:"upstream_model_mismatch"`
 }
 
@@ -52,6 +53,7 @@ func usageStatsCacheKey(filters usagestats.UsageLogFilters) string {
 		Stream:                filters.Stream,
 		NativeCompactionV2:    filters.NativeCompactionV2,
 		BillingType:           filters.BillingType,
+		SubscriptionGroupID:   filters.SubscriptionGroupID,
 		UpstreamModelMismatch: filters.UpstreamModelMismatch,
 	})
 }

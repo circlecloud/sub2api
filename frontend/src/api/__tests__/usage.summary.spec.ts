@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AxiosInstance } from 'axios'
+import type { UserBreakdownParams } from '@/api/admin/dashboard'
 
 vi.mock('@/i18n', () => ({
   getLocale: () => 'zh-CN',

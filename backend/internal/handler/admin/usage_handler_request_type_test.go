@@ -46,6 +46,31 @@ func newAdminUsageRequestTypeTestRouter(repo *adminUsageRepoCapture) *gin.Engine
 	return router
 }
 
+func TestAdminUsageSubscriptionGroupFilter(t *testing.T) {
+	for _, endpoint := range []string{"/admin/usage", "/admin/usage/stats"} {
+		t.Run(endpoint, func(t *testing.T) {
+			repo := &adminUsageRepoCapture{}
+			router := newAdminUsageRequestTypeTestRouter(repo)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, endpoint+"?group_id=7&subscription_group_id=901", nil))
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			filters := repo.listFilters
+			if endpoint == "/admin/usage/stats" {
+				filters = repo.statsFilters
+			}
+			require.Equal(t, int64(7), filters.GroupID)
+			require.Equal(t, int64(901), filters.SubscriptionGroupID)
+			require.NotNil(t, filters.BillingType)
+			require.Equal(t, service.BillingTypeSubscription, *filters.BillingType)
+			for _, invalid := range []string{"billing_type=0&subscription_group_id=9", "subscription_group_id=0", "subscription_group_id=-3", "subscription_group_id=bad"} {
+				rec = httptest.NewRecorder()
+				router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, endpoint+"?"+invalid, nil))
+				require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
 func TestAdminUsageListRequestTypePriority(t *testing.T) {
 	repo := &adminUsageRepoCapture{}
 	router := newAdminUsageRequestTypeTestRouter(repo)

@@ -129,6 +129,9 @@ export async function getStats(params: {
   stream?: boolean
   native_compaction_v2?: boolean | null
   upstream_model_mismatch?: boolean
+  billing_type?: number | null
+  subscription_group_id?: number
+  billing_mode?: string | null
   period?: string
   start_date?: string
   end_date?: string

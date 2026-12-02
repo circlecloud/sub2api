@@ -366,6 +366,13 @@ export default {
 
   // Usage
   usage: {
+    billingSource: 'Billing Source',
+    allDeductionSources: 'All',
+    balanceSource: 'Balance',
+    subscriptionSource: 'Subscription',
+    subscriptionSourceOption: '{name}',
+    subscriptionFallback: 'Subscription #{id}',
+    sourceCleanupUnavailable: 'Bulk cleanup is not available for the selected billing source',
     title: 'Usage Records',
     description: 'View and analyze your API usage history',
     costDetails: 'Cost Breakdown',
