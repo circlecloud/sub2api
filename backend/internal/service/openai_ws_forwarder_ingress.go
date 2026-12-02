@@ -664,6 +664,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketFromClient(
 			storeDisabled,
 		)
 		currentBridgePayload := firstPayload
+		currentBridgeClientMessage := firstClientMessage
 		// Keep the first turn as the stable conversation seed. The mapped model
 		// is resolved again for each turn below so an in-connection model switch
 		// cannot reuse another model's upstream cache identity.
@@ -822,6 +823,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketFromClient(
 				reserve:  history.reserve,
 				disabled: !cacheTurn,
 			}
+			// Register only the accepted client's original frame. The HTTP builder
+			// syncs the final wire body after replay and instructions migration.
+			rememberOpenAIResponsesClientInstructions(c, currentBridgeClientMessage)
 			result, bridgeErr := s.proxyOpenAIWSHTTPBridgeTurn(
 				ctx,
 				c,
@@ -934,6 +938,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketFromClient(
 				return parseErr
 			}
 			currentBridgePayload = nextPayload
+			currentBridgeClientMessage = nextClientMessage
 		}
 	}
 
@@ -1301,8 +1306,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketFromClient(
 				errCodeRaw, errTypeRaw, errMsgRaw := parseOpenAIWSErrorEventFields(upstreamMessage)
 				statusCode := openAIWSRejectedFieldRetryHTTPStatus(upstreamMessage)
 				if !wroteDownstream && statusCode == http.StatusBadRequest && rejectedFieldRetryState != nil {
-					retryBody, retryReason, changed, retryErr := normalizeOpenAIResponsesRejectedFieldRetryBody(
+					retryBody, retryReason, changed, retryErr := normalizeOpenAIResponsesRejectedFieldRetryBodyWithInstructions(
 						statusCode,
+						sourcePayload,
 						payload,
 						upstreamMessage,
 					)

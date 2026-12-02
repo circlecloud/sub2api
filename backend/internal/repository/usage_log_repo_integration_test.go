@@ -691,8 +691,15 @@ func (s *UsageLogRepoSuite) TestListWithFilters() {
 // --- GetDashboardStats ---
 
 func (s *UsageLogRepoSuite) TestDashboardStats_TodayTotalsAndPerformance() {
+	_, err := s.tx.ExecContext(s.ctx, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+	s.Require().NoError(err)
+
 	now := time.Now().UTC()
 	todayStart := truncateToDayUTC(now)
+	aggRepo := newDashboardAggregationRepositoryWithSQL(s.tx)
+	aggStart := todayStart.Add(-2 * time.Hour)
+	aggEnd := now.Add(2 * time.Minute)
+	s.Require().NoError(aggRepo.AggregateRange(s.ctx, aggStart, aggEnd), "AggregateRange base")
 	baseStats, err := s.repo.GetDashboardStats(s.ctx)
 	s.Require().NoError(err, "GetDashboardStats base")
 
@@ -766,9 +773,6 @@ func (s *UsageLogRepoSuite) TestDashboardStats_TodayTotalsAndPerformance() {
 	_, err = s.repo.Create(s.ctx, logPerf)
 	s.Require().NoError(err, "Create logPerf")
 
-	aggRepo := newDashboardAggregationRepositoryWithSQL(s.tx)
-	aggStart := todayStart.Add(-2 * time.Hour)
-	aggEnd := now.Add(2 * time.Minute)
 	s.Require().NoError(aggRepo.AggregateRange(s.ctx, aggStart, aggEnd), "AggregateRange")
 
 	stats, err := s.repo.GetDashboardStats(s.ctx)
@@ -805,10 +809,13 @@ func (s *UsageLogRepoSuite) TestDashboardStats_TodayTotalsAndPerformance() {
 }
 
 func (s *UsageLogRepoSuite) TestDashboardStatsWithRange_Fallback() {
-	now := time.Now().UTC()
-	todayStart := truncateToDayUTC(now)
-	rangeStart := todayStart.Add(-24 * time.Hour)
-	rangeEnd := now.Add(1 * time.Second)
+	_, err := s.tx.ExecContext(s.ctx, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+	s.Require().NoError(err)
+
+	// Use a narrow future window inside the current partition so unrelated
+	// integration fixtures cannot contribute to this global range query.
+	rangeStart := time.Now().UTC().Add(24 * time.Hour).Truncate(time.Minute)
+	rangeEnd := rangeStart.Add(time.Minute)
 
 	user1 := mustCreateUser(s.T(), s.client, &service.User{Email: "range-u1@test.com"})
 	user2 := mustCreateUser(s.T(), s.client, &service.User{Email: "range-u2@test.com"})
@@ -827,9 +834,9 @@ func (s *UsageLogRepoSuite) TestDashboardStatsWithRange_Fallback() {
 		TotalCost:    0.8,
 		ActualCost:   0.7,
 		DurationMs:   &d3,
-		CreatedAt:    rangeStart.Add(-1 * time.Hour),
+		CreatedAt:    rangeStart.Add(-time.Second),
 	}
-	_, err := s.repo.Create(s.ctx, logOutside)
+	_, err = s.repo.Create(s.ctx, logOutside)
 	s.Require().NoError(err)
 
 	logRange := &service.UsageLog{
@@ -844,7 +851,7 @@ func (s *UsageLogRepoSuite) TestDashboardStatsWithRange_Fallback() {
 		TotalCost:           1.0,
 		ActualCost:          0.9,
 		DurationMs:          &d1,
-		CreatedAt:           rangeStart.Add(2 * time.Hour),
+		CreatedAt:           rangeStart.Add(10 * time.Second),
 	}
 	_, err = s.repo.Create(s.ctx, logRange)
 	s.Require().NoError(err)
@@ -860,7 +867,7 @@ func (s *UsageLogRepoSuite) TestDashboardStatsWithRange_Fallback() {
 		TotalCost:       0.5,
 		ActualCost:      0.5,
 		DurationMs:      &d2,
-		CreatedAt:       now,
+		CreatedAt:       rangeStart.Add(20 * time.Second),
 	}
 	_, err = s.repo.Create(s.ctx, logToday)
 	s.Require().NoError(err)

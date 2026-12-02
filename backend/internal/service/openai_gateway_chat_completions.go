@@ -723,7 +723,12 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 ) (*OpenAIForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
 
-	finalResponse, usage, acc, priorModels, err := s.readOpenAICompatBufferedTerminal(resp, c, account, "openai chat_completions buffered", requestID)
+	var payload []byte
+	terminalPayload := &payload
+	if account.IsBasispointsExcelShadow() {
+		terminalPayload = nil
+	}
+	finalResponse, usage, acc, priorModels, err := s.readOpenAICompatBufferedTerminal(resp, c, account, "openai chat_completions buffered", requestID, terminalPayload)
 	if err != nil {
 		return nil, s.newOpenAICompatBufferedReadFailoverError(c, account, resp, requestID, err)
 	}
@@ -740,7 +745,14 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 	observer.Observe(finalResponse.Model, true)
 	observer.ObserveServiceTier(finalResponse.ServiceTier, true)
 	if strings.TrimSpace(finalResponse.Status) == "failed" {
-		payload, _ := json.Marshal(gin.H{"type": "response.failed", "response": finalResponse})
+		if _, explicit := openAIExplicitStreamFailureStatus(payload); !explicit {
+			payload, _ = json.Marshal(gin.H{"type": "response.failed", "response": finalResponse})
+		}
+		message := openAICompatFailedResponseMessage(finalResponse)
+		explicitHandled, failover := s.handleOpenAIExplicitStreamFailure(c, account, payload, message, resp.Header, upstreamModel, false, knownOpenAIImageIntent(canonicalImageIntent))
+		if failover != nil {
+			return nil, failover
+		}
 		// cyber_policy 致命不可重试：不 failover，以 Chat Completions 错误格式回写（F4），
 		// 标记供 handler 事后写风控/邮件/tokens=0 用量行。
 		if hit, code, msg := detectOpenAICyberPolicy(payload); hit {
@@ -763,9 +775,11 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 		if openAIStreamFailedEventShouldFailover(payload, message) {
 			return nil, s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, payload, message, upstreamModel, resp.Header)
 		}
-		message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payload, message)
-		// response.failed 到达在 HTTP 200 SSE 流上，无真实 HTTP 错误码；统一走语义
-		// 状态推断 + body 归一化（与 /v1/responses 路径一致），使按错误码配置的规则可命中。
+		if !explicitHandled {
+			message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payload, message)
+		}
+		// Explicit HTTP status takes precedence; otherwise retain semantic status
+		// inference when matching the shared error passthrough rules.
 		if status, errType, errMsg, matched := applyOpenAIStreamFailedErrorPassthroughRule(
 			c, account.Platform, payload, message,
 		); matched {
@@ -985,6 +999,15 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		if strings.TrimSpace(event.Type) == "response.failed" || strings.TrimSpace(event.Type) == "error" {
 			payloadBytes := []byte(payload)
 			message := extractOpenAISSEErrorMessage(payloadBytes)
+			if message == "" {
+				message = "OpenAI stream returned an upstream error event"
+			}
+			clientOutputAlreadyStarted := openAIStreamClientOutputStarted(c, clientOutputStarted)
+			explicitHandled, failover := s.handleOpenAIExplicitStreamFailure(c, account, payloadBytes, message, resp.Header, upstreamModel, clientOutputAlreadyStarted, knownOpenAIImageIntent(canonicalImageIntent))
+			if failover != nil {
+				streamFailoverErr = failover
+				return true
+			}
 			if hit, code, msg := detectOpenAICyberPolicy(payloadBytes); hit {
 				// cyber_policy 致命且不可重试：不 failover。下发标准 error chunk +
 				// [DONE]，让程序化客户端可感知并停止重试（F4）；标记供 handler 事后
@@ -1202,13 +1225,27 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			)
 		}
 	}
+	pendingBareError := ""
 	missingTerminalErr := func() (*OpenAIForwardResult, error) {
+		if pendingBareError != "" {
+			processDataLine(pendingBareError)
+			return finalizeStream()
+		}
 		return resultWithUsage(), fmt.Errorf("stream usage incomplete: missing terminal event")
 	}
 	processFrame := func(frame openAICompatSSEFrame) bool {
 		payload := openAICompatPayloadWithEventType(frame.Data, frame.EventType)
 		if strings.TrimSpace(payload) == "[DONE]" {
 			return false
+		}
+		if !account.IsBasispointsExcelShadow() && shouldDeferOpenAICompatBareError(payload, openAIStreamClientOutputStarted(c, clientOutputStarted)) {
+			pendingBareError = payload
+			return false
+		}
+		if pendingBareError != "" {
+			if _, explicit := openAIExplicitStreamFailureStatus([]byte(payload)); !explicit && isOpenAICompatResponsesTerminalEvent(gjson.Get(payload, "type").String()) {
+				return processDataLine(pendingBareError)
+			}
 		}
 		return processDataLine(payload)
 	}

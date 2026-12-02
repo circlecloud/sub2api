@@ -197,6 +197,49 @@
 
         <!-- Tab: Gateway -->
         <div v-show="activeTab === 'gateway'" class="space-y-6">
+          <div class="card" data-testid="gateway-request-settings">
+            <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
+              <h2 class="text-lg font-semibold text-gray-900 dark:text-white">
+                {{ t("admin.settings.requestConfig.title") }}
+              </h2>
+            </div>
+            <div class="p-6">
+              <div class="mb-2 flex items-center gap-1">
+                <label
+                  for="connection-pool-mode"
+                  class="text-sm font-medium text-gray-700 dark:text-gray-300"
+                >
+                  {{ t("admin.settings.requestConfig.connectionPool") }}
+                </label>
+                <HelpTooltip
+                  :content="t('admin.settings.requestConfig.connectionPoolHint')"
+                  trigger="both"
+                  width-class="w-80"
+                  constrain-to-viewport
+                >
+                  <template #trigger="{ expanded, tooltipId }">
+                    <button
+                      type="button"
+                      class="inline-flex text-gray-400 hover:text-primary-600 dark:hover:text-primary-400"
+                      :aria-label="t('admin.settings.requestConfig.connectionPoolHelp')"
+                      :aria-describedby="expanded ? tooltipId : undefined"
+                    >
+                      <Icon name="infoCircle" size="sm" aria-hidden="true" />
+                    </button>
+                  </template>
+                </HelpTooltip>
+              </div>
+              <Select
+                id="connection-pool-mode"
+                v-model="connectionPoolMode"
+                :options="connectionPoolModeOptions"
+                :aria-label="t('admin.settings.requestConfig.connectionPool')"
+                :disabled="loading || saving || loadFailed"
+                class="max-w-sm"
+              />
+            </div>
+          </div>
+
           <!-- Overload Cooldown (529) Settings -->
           <div class="card">
             <div
@@ -9129,6 +9172,7 @@ import AppLayout from "@/components/layout/AppLayout.vue";
 import Icon from "@/components/icons/Icon.vue";
 import PlatformIcon from "@/components/common/PlatformIcon.vue";
 import Select, { type SelectOption } from "@/components/common/Select.vue";
+import HelpTooltip from "@/components/common/HelpTooltip.vue";
 import {
   SITE_BILLING_MODES,
   SITE_BILLING_MODE_I18N_KEYS,
@@ -9888,6 +9932,7 @@ type SettingsForm = Omit<
   | "openai_oauth_scheduling_rate_multiplier"
 > & {
   /** Form always binds a concrete boolean (SystemSettings marks this optional). */
+  connection_pool_group_sharing_enabled: boolean;
   channel_monitor_hide_throughput: boolean;
   channel_monitor_show_quota: boolean;
   channel_monitor_hide_user_ranking: boolean;
@@ -9944,7 +9989,146 @@ function platformQuotaRows(map: DefaultPlatformQuotasMap | undefined): string[] 
   return listPlatformIds().filter((platform) => !!map?.[platform]);
 }
 
+function createDefaultOpenAISettings(): OpenAISettings {
+  return {
+    enable_openai_stream_rectifier: true,
+    enable_openai_stream_response_header_rectifier: true,
+    enable_openai_stream_first_token_rectifier: true,
+    openai_stream_response_header_rectifier_timeouts: [8, 10, 12],
+    openai_stream_first_token_rectifier_timeouts: [5, 8, 10],
+    enable_openai_stream_rectifier_adaptive: false,
+    openai_stream_rectifier_adaptive:
+      createDefaultOpenAIStreamRectifierAdaptiveSettings(),
+    openai_excel_protocol_repair_enabled: false,
+    openai_excel_tool_transport: { default: "raw", models: {} },
+    openai_excel_json_raw_fields: defaultExcelJSONRawFields(),
+    openai_excel_tool_filter: defaultExcelToolFilter(),
+    openai_excel_fast_billing_enabled: false,
+    openai_excel_fast_billing_models: [],
+    openai_excel_free_models: ["gpt-5.6-luna", "gpt-6-luna"],
+    openai_excel_paid_models: ["gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-6-astra", "gpt-6-luna", "gpt-6-sol", "gpt-6.1-sol"],
+    openai_excel_context_compact_threshold: 918000,
+    openai_excel_temp_unschedulable_rules: [],
+    openai_excel_retry_intervals: [],
+    openai_excel_retry_status_codes: [429],
+    openai_excel_retry_sse_error_codes: ["rate_limit_exceeded"],
+    openai_excel_blank_delta_threshold: 10,
+    openai_excel_blank_delta_action: "complete_tools",
+    openai_intelligence_detection: defaultIntelligenceDetection(),
+    openai_usage_probe_method: "wham",
+    openai_responses_developer_prefix_models: ["gpt-6.2-sol", "gpt-6.2-astra"],
+    openai_hide_group_name_in_errors: false,
+    openai_model_router_block: { enabled: false, rules: [] },
+    openai_free_model_ids: [],
+    openai_paid_model_ids: [],
+    openai_image_stream_keepalive_enabled: true,
+    openai_image_stream_keepalive_interval_seconds: 10,
+    openai_login_image_request_cooldown_seconds: 60,
+    openai_chat_image_object_storage:
+      createDefaultOpenAIChatImageObjectStorageSettings(),
+    openai_image_backend_model_mapping:
+      createDefaultOpenAIImageBackendModelMappingSettings(),
+    openai_image_backend_config: createDefaultOpenAIImageBackendConfig(),
+    openai_image_responses_model_mapping:
+      createDefaultOpenAIImageResponsesModelMappingSettings(),
+    openai_scheduling_mode: "default",
+    openai_subscription_priority_reset_enabled: true,
+    openai_subscription_priority_expiry_enabled: true,
+    openai_sticky_session_capacity_ratio: 1.5,
+    openai_sticky_session_ttl_seconds: 3600,
+    openai_sticky_session_renewal_seconds: 3600,
+    openai_sticky_session_no_slot_action: "wait",
+    openai_warm_pool_enabled: false,
+    openai_warm_pool_bucket_target_size: 10,
+    openai_warm_pool_bucket_refill_below: 3,
+    openai_warm_pool_bucket_sync_fill_min: 1,
+    openai_warm_pool_bucket_entry_ttl_seconds: 30,
+    openai_warm_pool_bucket_refill_cooldown_seconds: 15,
+    openai_warm_pool_bucket_refill_interval_seconds: 30,
+    openai_warm_pool_global_target_size: 30,
+    openai_warm_pool_global_refill_below: 10,
+    openai_warm_pool_global_entry_ttl_seconds: 300,
+    openai_warm_pool_global_refill_cooldown_seconds: 60,
+    openai_warm_pool_global_refill_interval_seconds: 300,
+    openai_warm_pool_network_error_pool_size: 3,
+    openai_warm_pool_network_error_entry_ttl_seconds: 120,
+    openai_warm_pool_probe_max_candidates: 24,
+    openai_warm_pool_probe_concurrency: 4,
+    openai_warm_pool_probe_timeout_seconds: 15,
+    openai_warm_pool_probe_failure_cooldown_seconds: 120,
+    openai_warm_pool_startup_group_ids: [],
+    openai_warm_pool_release_inactive_startup_groups: false,
+  };
+}
 
+const openAISettingsKeys: ReadonlySet<keyof OpenAISettings> = new Set([
+  "enable_openai_stream_rectifier",
+  "enable_openai_stream_response_header_rectifier",
+  "enable_openai_stream_first_token_rectifier",
+  "openai_stream_response_header_rectifier_timeouts",
+  "openai_stream_first_token_rectifier_timeouts",
+  "enable_openai_stream_rectifier_adaptive",
+  "openai_stream_rectifier_adaptive",
+  "openai_stream_rectifier_adaptive_status",
+  "openai_excel_protocol_repair_enabled",
+  "openai_excel_tool_transport",
+  "openai_excel_json_raw_fields",
+  "openai_excel_tool_filter",
+  "openai_excel_fast_billing_enabled",
+  "openai_excel_fast_billing_models",
+  "openai_excel_free_models",
+  "openai_excel_paid_models",
+  "openai_excel_context_compact_threshold",
+  "openai_excel_temp_unschedulable_rules",
+  "openai_excel_retry_intervals",
+  "openai_excel_retry_status_codes",
+  "openai_excel_retry_sse_error_codes",
+  "openai_excel_blank_delta_threshold",
+  "openai_excel_blank_delta_action",
+  "openai_intelligence_detection",
+  "openai_usage_probe_method",
+  "openai_responses_developer_prefix_models",
+  "openai_hide_group_name_in_errors",
+  "openai_model_router_block",
+  "openai_free_model_ids",
+  "openai_paid_model_ids",
+  "openai_image_stream_keepalive_enabled",
+  "openai_image_stream_keepalive_interval_seconds",
+  "openai_login_image_request_cooldown_seconds",
+  "openai_chat_image_object_storage",
+  "openai_web_backend_model_mapping",
+  "openai_web_backend_config",
+  "openai_image_backend_model_mapping",
+  "openai_image_backend_config",
+  "openai_image_responses_model_mapping",
+  "openai_scheduling_mode",
+  "openai_subscription_priority_reset_enabled",
+  "openai_subscription_priority_expiry_enabled",
+  "openai_sticky_session_capacity_ratio",
+  "openai_sticky_session_ttl_seconds",
+  "openai_sticky_session_renewal_seconds",
+  "openai_sticky_session_no_slot_action",
+  "openai_warm_pool_enabled",
+  "openai_warm_pool_bucket_target_size",
+  "openai_warm_pool_bucket_refill_below",
+  "openai_warm_pool_bucket_sync_fill_min",
+  "openai_warm_pool_bucket_entry_ttl_seconds",
+  "openai_warm_pool_bucket_refill_cooldown_seconds",
+  "openai_warm_pool_bucket_refill_interval_seconds",
+  "openai_warm_pool_global_target_size",
+  "openai_warm_pool_global_refill_below",
+  "openai_warm_pool_global_entry_ttl_seconds",
+  "openai_warm_pool_global_refill_cooldown_seconds",
+  "openai_warm_pool_global_refill_interval_seconds",
+  "openai_warm_pool_network_error_pool_size",
+  "openai_warm_pool_network_error_entry_ttl_seconds",
+  "openai_warm_pool_probe_max_candidates",
+  "openai_warm_pool_probe_concurrency",
+  "openai_warm_pool_probe_timeout_seconds",
+  "openai_warm_pool_probe_failure_cooldown_seconds",
+  "openai_warm_pool_startup_group_ids",
+  "openai_warm_pool_release_inactive_startup_groups",
+]);
 
 function isOpenAISettingsKey(key: string): key is keyof OpenAISettings {
   return openAISettingsKeys.has(key as keyof OpenAISettings);
@@ -10201,6 +10385,7 @@ const form = reactive<SettingsForm>({
   openai_advanced_scheduler_weight_upstream_cost: "",
   openai_advanced_scheduler_weight_previous_response: "",
   openai_advanced_scheduler_weight_session_sticky: "",
+  connection_pool_group_sharing_enabled: false,
   // Gateway forwarding behavior
   openai_ttft_mode: "semantic",
   enable_fingerprint_unification: true,
@@ -10264,6 +10449,18 @@ const form = reactive<SettingsForm>({
 type CaptchaProviderSelection = "turnstile" | "tencent" | "aliyun" | "geetest";
 
 const captchaProviderSelection = ref<CaptchaProviderSelection>("turnstile");
+
+const connectionPoolModeOptions = computed<SelectOption[]>(() => [
+  { value: "upstream", label: t("admin.settings.requestConfig.upstream") },
+  { value: "group", label: t("admin.settings.requestConfig.groupSharing") },
+]);
+
+const connectionPoolMode = computed({
+  get: () => form.connection_pool_group_sharing_enabled === true ? "group" : "upstream",
+  set: (mode: string | number | boolean | null) => {
+    form.connection_pool_group_sharing_enabled = mode === "group";
+  },
+});
 
 function applyCaptchaSelection(provider: CaptchaProviderSelection | null): void {
   form.turnstile_enabled = provider === "turnstile";
@@ -11268,6 +11465,8 @@ async function loadSettings() {
         (form as Record<string, unknown>)[key] = value;
       }
     }
+    form.connection_pool_group_sharing_enabled =
+      settings.connection_pool_group_sharing_enabled === true;
     // For this optional override, null explicitly selects per-account rates.
     if (settings.openai_oauth_scheduling_rate_multiplier === null) {
       form.openai_oauth_scheduling_rate_multiplier = null;
@@ -11543,6 +11742,18 @@ const siteBillingModeHint = computed(() =>
 );
 
 
+function normalizePositiveIntModelValue(rawValues: unknown): number[] {
+  if (!Array.isArray(rawValues)) {
+    return [];
+  }
+
+  return rawValues
+    .map((value) => Number(value))
+    .filter(
+      (value, index, values) =>
+        Number.isInteger(value) && value > 0 && values.indexOf(value) === index,
+    );
+}
 
 function normalizeStringList(rawValues: unknown): string[] {
   if (!Array.isArray(rawValues)) {
@@ -11583,6 +11794,144 @@ function applySettingsAutofillSuppression() {
 }
 
 
+function buildOpenAISettingsPayload(): UpdateOpenAISettingsRequest {
+  if (openaiExcelTempRulesLoaded.value && !openaiExcelTempRules.value.every(isValidTempUnschedRule)) {
+    throw new Error(t("admin.settings.openaiExcel.tempUnschedInvalid"));
+  }
+  if (!Number.isSafeInteger(form.openai_excel_context_compact_threshold) || form.openai_excel_context_compact_threshold < 1) {
+    throw new Error(t("admin.settings.openaiExcel.invalidContextCompactThreshold"));
+  }
+  let excelRetryIntervals: number[];
+  let excelRetryStatusCodes: number[];
+  let excelRetrySseErrorCodes: string[];
+  try {
+    excelRetryIntervals = normalizeExcelRetryTags(form.openai_excel_retry_intervals, "intervals");
+    excelRetryStatusCodes = normalizeExcelRetryTags(form.openai_excel_retry_status_codes, "status");
+    excelRetrySseErrorCodes = normalizeExcelRetryTags(form.openai_excel_retry_sse_error_codes, "sse");
+  } catch (error) {
+    throw new Error(t(`admin.settings.openaiExcel.${(error as Error).message}`));
+  }
+  if (!Number.isInteger(form.openai_excel_blank_delta_threshold) || form.openai_excel_blank_delta_threshold < 1 || form.openai_excel_blank_delta_threshold > 10000) {
+    throw new Error(t("admin.settings.openaiExcel.invalidBlankDeltaThreshold"));
+  }
+  if (!["error", "complete_tools"].includes(form.openai_excel_blank_delta_action)) {
+    throw new Error(t("admin.settings.openaiExcel.invalidBlankDeltaAction"));
+  }
+  const responseHeaderRectifierTimeouts = normalizeRectifierPhaseTimeouts(
+    form.openai_stream_response_header_rectifier_timeouts,
+    t("admin.settings.openaiRectifier.responseHeaderTimeouts"),
+    form.enable_openai_stream_response_header_rectifier,
+  );
+  const firstTokenRectifierTimeouts = normalizeRectifierPhaseTimeouts(
+    form.openai_stream_first_token_rectifier_timeouts,
+    t("admin.settings.openaiRectifier.firstTokenTimeouts"),
+    form.enable_openai_stream_first_token_rectifier,
+  );
+
+  return {
+    enable_openai_stream_rectifier: form.enable_openai_stream_rectifier,
+    enable_openai_stream_response_header_rectifier:
+      form.enable_openai_stream_response_header_rectifier,
+    enable_openai_stream_first_token_rectifier:
+      form.enable_openai_stream_first_token_rectifier,
+    openai_stream_response_header_rectifier_timeouts:
+      responseHeaderRectifierTimeouts,
+    openai_stream_first_token_rectifier_timeouts:
+      firstTokenRectifierTimeouts,
+    enable_openai_stream_rectifier_adaptive:
+      form.enable_openai_stream_rectifier_adaptive,
+    openai_stream_rectifier_adaptive:
+      form.openai_stream_rectifier_adaptive,
+    openai_excel_protocol_repair_enabled: form.openai_excel_protocol_repair_enabled,
+    ...(openaiExcelToolTransportLoaded.value && openaiExcelToolTransportDirty.value ? {
+      openai_excel_tool_transport: {
+        default: form.openai_excel_tool_transport.default,
+        models: excelToolTransportModelsFromRows(openaiExcelToolTransportRows.value),
+      },
+    } : {}),
+    ...(openaiExcelJSONRawFieldsLoaded.value && openaiExcelJSONRawFieldsDirty.value ? {
+      openai_excel_json_raw_fields: excelJSONRawFieldsFromDraft(form.openai_excel_json_raw_fields, openaiExcelJSONRawMethodRows.value),
+    } : {}),
+    ...(openaiExcelToolFilterLoaded.value && openaiExcelToolFilterDirty.value ? {
+      openai_excel_tool_filter: buildExcelToolFilterDraft(),
+    } : {}),
+    openai_excel_fast_billing_enabled: form.openai_excel_fast_billing_enabled,
+    openai_excel_fast_billing_models: normalizeStringList(form.openai_excel_fast_billing_models),
+    openai_excel_free_models: normalizeStringList(form.openai_excel_free_models),
+    openai_excel_paid_models: normalizeStringList(form.openai_excel_paid_models),
+    openai_excel_context_compact_threshold: form.openai_excel_context_compact_threshold,
+    ...(openaiExcelTempRulesLoaded.value ? { openai_excel_temp_unschedulable_rules: buildTempUnschedRules(openaiExcelTempRules.value) } : {}),
+    openai_excel_retry_intervals: excelRetryIntervals,
+    openai_excel_retry_status_codes: excelRetryStatusCodes,
+    openai_excel_retry_sse_error_codes: excelRetrySseErrorCodes,
+    openai_excel_blank_delta_threshold: form.openai_excel_blank_delta_threshold,
+    openai_excel_blank_delta_action: form.openai_excel_blank_delta_action,
+    openai_usage_probe_method: form.openai_usage_probe_method,
+    openai_responses_developer_prefix_models: normalizeStringList(form.openai_responses_developer_prefix_models),
+    openai_hide_group_name_in_errors: form.openai_hide_group_name_in_errors,
+    openai_model_router_block: {
+      enabled: form.openai_model_router_block.enabled,
+      rules: form.openai_model_router_block.rules.map((rule) => ({ ...rule })),
+    },
+    openai_scheduling_mode: form.openai_scheduling_mode,
+    openai_subscription_priority_reset_enabled: form.openai_subscription_priority_reset_enabled,
+    openai_subscription_priority_expiry_enabled: form.openai_subscription_priority_expiry_enabled,
+    openai_sticky_session_capacity_ratio: form.openai_sticky_session_capacity_ratio,
+    openai_sticky_session_ttl_seconds: form.openai_sticky_session_ttl_seconds,
+    openai_sticky_session_renewal_seconds: form.openai_sticky_session_renewal_seconds,
+    openai_sticky_session_no_slot_action: form.openai_sticky_session_no_slot_action,
+    openai_free_model_ids: normalizeStringList(form.openai_free_model_ids),
+    openai_paid_model_ids: normalizeStringList(form.openai_paid_model_ids),
+    openai_image_stream_keepalive_enabled: form.openai_image_stream_keepalive_enabled,
+    openai_image_stream_keepalive_interval_seconds: Number(form.openai_image_stream_keepalive_interval_seconds) || 0,
+    openai_login_image_request_cooldown_seconds: Number(form.openai_login_image_request_cooldown_seconds) || 0,
+    openai_web_backend_model_mapping:
+      buildOpenAIWebBackendModelMappingPayload(
+        form.openai_image_backend_model_mapping,
+      ),
+    openai_web_backend_config: buildOpenAIWebBackendConfigPayload(
+      form.openai_image_backend_config,
+    ),
+    openai_image_responses_model_mapping:
+      buildOpenAIImageResponsesModelMappingPayload(
+        form.openai_image_responses_model_mapping,
+      ),
+    openai_warm_pool_enabled: form.openai_warm_pool_enabled,
+    openai_warm_pool_bucket_target_size: form.openai_warm_pool_bucket_target_size,
+    openai_warm_pool_bucket_refill_below: form.openai_warm_pool_bucket_refill_below,
+    openai_warm_pool_bucket_sync_fill_min: form.openai_warm_pool_bucket_sync_fill_min,
+    openai_warm_pool_bucket_entry_ttl_seconds:
+      form.openai_warm_pool_bucket_entry_ttl_seconds,
+    openai_warm_pool_bucket_refill_cooldown_seconds:
+      form.openai_warm_pool_bucket_refill_cooldown_seconds,
+    openai_warm_pool_bucket_refill_interval_seconds:
+      form.openai_warm_pool_bucket_refill_interval_seconds,
+    openai_warm_pool_global_target_size: form.openai_warm_pool_global_target_size,
+    openai_warm_pool_global_refill_below: form.openai_warm_pool_global_refill_below,
+    openai_warm_pool_global_entry_ttl_seconds:
+      form.openai_warm_pool_global_entry_ttl_seconds,
+    openai_warm_pool_global_refill_cooldown_seconds:
+      form.openai_warm_pool_global_refill_cooldown_seconds,
+    openai_warm_pool_global_refill_interval_seconds:
+      form.openai_warm_pool_global_refill_interval_seconds,
+    openai_warm_pool_network_error_pool_size:
+      form.openai_warm_pool_network_error_pool_size,
+    openai_warm_pool_network_error_entry_ttl_seconds:
+      form.openai_warm_pool_network_error_entry_ttl_seconds,
+    openai_warm_pool_probe_max_candidates:
+      form.openai_warm_pool_probe_max_candidates,
+    openai_warm_pool_probe_concurrency: form.openai_warm_pool_probe_concurrency,
+    openai_warm_pool_probe_timeout_seconds:
+      form.openai_warm_pool_probe_timeout_seconds,
+    openai_warm_pool_probe_failure_cooldown_seconds:
+      form.openai_warm_pool_probe_failure_cooldown_seconds,
+    openai_warm_pool_startup_group_ids: normalizePositiveIntModelValue(
+      form.openai_warm_pool_startup_group_ids,
+    ),
+    openai_warm_pool_release_inactive_startup_groups:
+      form.openai_warm_pool_release_inactive_startup_groups,
+  };
+}
 
 
 async function saveSettings() {
@@ -11738,9 +12087,10 @@ async function saveSettings() {
     form.claude_oauth_system_prompt_blocks =
       claudeOAuthSystemPromptBlocksJSON;
 
-    const oauthSchedulingRate = form.openai_oauth_scheduling_rate_multiplier;
+    const oauthSchedulingRate = form.openai_oauth_scheduling_rate_multiplier === ""
+      ? null
+      : form.openai_oauth_scheduling_rate_multiplier;
     if (
-      oauthSchedulingRate !== "" &&
       oauthSchedulingRate !== null &&
       (!Number.isFinite(oauthSchedulingRate) || oauthSchedulingRate < 0)
     ) {
@@ -11940,6 +12290,8 @@ async function saveSettings() {
       min_claude_code_version: form.min_claude_code_version,
       max_claude_code_version: form.max_claude_code_version,
       allow_ungrouped_key_scheduling: form.allow_ungrouped_key_scheduling,
+      connection_pool_group_sharing_enabled:
+        form.connection_pool_group_sharing_enabled === true,
       openai_ttft_mode:
         form.openai_ttft_mode === "visible" ? "visible" : "semantic",
       enable_fingerprint_unification: form.enable_fingerprint_unification,
@@ -12023,8 +12375,7 @@ async function saveSettings() {
         form.payment_alipay_mobile_precreate_deep_link,
       openai_low_upstream_rate_priority_enabled:
         form.openai_low_upstream_rate_priority_enabled,
-      openai_oauth_scheduling_rate_multiplier:
-        oauthSchedulingRate === "" ? null : oauthSchedulingRate,
+      openai_oauth_scheduling_rate_multiplier: oauthSchedulingRate,
       openai_advanced_scheduler_enabled: form.openai_advanced_scheduler_enabled,
       openai_advanced_scheduler_sticky_weighted_enabled:
         form.openai_advanced_scheduler_sticky_weighted_enabled,

@@ -623,4 +623,9 @@ func TestOpenAIWSRateLimitFailoverError_OAuthKeepsSameAccountDeadline(t *testing
 	require.False(t, apiKeyErr.RetryableOnSameAccount)
 	require.True(t, apiKeyErr.SameAccountRetryDeadline.IsZero())
 	require.Zero(t, apiKeyErr.SameAccountRetryDelay)
+
+}
+
+func TestOpenAIWSErrorHTTPStatusFromRaw_TokenInvalidatedIs401(t *testing.T) {
+	require.Equal(t, http.StatusUnauthorized, openAIWSErrorHTTPStatusFromRaw("token_invalidated", "invalid_request_error"))
 }

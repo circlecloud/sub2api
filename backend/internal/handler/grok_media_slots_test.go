@@ -181,6 +181,34 @@ func (r grokMediaSlotRepo) GetByID(ctx context.Context, id int64) (*service.Acco
 	return r.openAIImagesFailoverAccountRepo.GetByID(ctx, id)
 }
 
+func (r grokMediaSlotRepo) ListModelAvailabilityCandidates(_ context.Context, groupID *int64, platforms []string, includeGrouped bool) ([]service.Account, error) {
+	var candidates []service.Account
+	for _, account := range r.accounts {
+		if account.Status != service.StatusActive || !account.Schedulable {
+			continue
+		}
+		platformMatches := false
+		for _, platform := range platforms {
+			platformMatches = platformMatches || account.Platform == platform
+		}
+		if !platformMatches {
+			continue
+		}
+		if groupID != nil {
+			groupMatches := false
+			for _, id := range account.GroupIDs {
+				groupMatches = groupMatches || id == *groupID
+			}
+			if !groupMatches {
+				continue
+			}
+		} else if !includeGrouped && len(account.GroupIDs) > 0 {
+			continue
+		}
+		candidates = append(candidates, account)
+	}
+	return candidates, nil
+}
 type grokMediaSlotUpstream struct {
 	service.HTTPUpstream
 	call  func(*http.Request, int64) (*http.Response, error)
@@ -217,6 +245,9 @@ func newGrokMediaSlotHandler(t *testing.T, oauth, mismatch bool, platforms ...st
 			accounts[i].Credentials["expires_at"] = time.Now().Add(7 * 24 * time.Hour).UTC().Format(time.RFC3339)
 		}
 	}
+	if configure != nil {
+		configure(accounts)
+	}
 	slots := &grokMediaSlotsCache{accounts: map[string]int64{}, users: map[string]int64{}}
 	concurrency := service.NewConcurrencyService(slots)
 	bindings := &grokMediaSlotBindings{owner: 1}
@@ -230,7 +261,7 @@ func newGrokMediaSlotHandler(t *testing.T, oauth, mismatch bool, platforms ...st
 	cfg.Gateway.OpenAIScheduler.StickyEscapeEnabled = true
 	repo := grokMediaSlotRepo{openAIImagesFailoverAccountRepo: openAIImagesFailoverAccountRepo{accounts: accounts}, mismatch: mismatch}
 	provider := service.NewGrokTokenProvider(repo, nil)
-	if oauth {
+	if oauth && accounts[1].Platform == service.PlatformGrok {
 		_, err := provider.GetAccessToken(context.Background(), &accounts[1])
 		require.NoError(t, err)
 	}

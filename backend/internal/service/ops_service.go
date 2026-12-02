@@ -656,32 +656,12 @@ func sanitizeOpsUpstreamErrors(entry *OpsInsertErrorLogInput) error {
 		sanitized = append(sanitized, &evCopy)
 	}
 
-	sanitized, _ = boundOpsUpstreamErrors(sanitized)
-	entry.UpstreamErrorsJSON = marshalOpsUpstreamErrors(sanitized)
-	entry.UpstreamErrors = nil
-	return nil
-}
-
-// boundOpsUpstreamErrors enforces the per-entry event count and serialized
-// byte budget. It walks from the newest attempt backwards so the final,
-// outcome-deciding attempts are always retained (the newest event is kept even
-// if it alone exceeds the budget), and stamps the oldest retained event with
-// the number of dropped earlier attempts. Events must already be sanitized
-// copies owned by the caller.
-func boundOpsUpstreamErrors(events []*OpsUpstreamErrorEvent) ([]*OpsUpstreamErrorEvent, int) {
-	if len(events) == 0 {
-		return events, 0
-	}
-	keepFrom := len(events)
-	budget := opsUpstreamErrorsQueueMaxBytes
-	for i := len(events) - 1; i >= 0; i-- {
-		if len(events)-i > opsUpstreamErrorsMaxEvents {
-			break
-		}
-		raw, err := json.Marshal(events[i])
-		size := 0
-		if err == nil {
-			size = len(raw) + 1 // trailing comma / bracket share
+	// Retain the newest attempts within both count and serialized byte bounds.
+	keepFrom, budget := len(sanitized), 512*1024
+	for i := len(sanitized) - 1; i >= 0 && len(sanitized)-i <= 256; i-- {
+		raw, err := json.Marshal(sanitized[i])
+		if err != nil {
+			return err
 		}
 		size := len(raw) + 1
 		if i != len(sanitized)-1 && size > budget {
@@ -690,10 +670,9 @@ func boundOpsUpstreamErrors(events []*OpsUpstreamErrorEvent) ([]*OpsUpstreamErro
 		budget -= size
 		keepFrom = i
 	}
-	kept := events[keepFrom:]
-	dropped := keepFrom
-	if dropped > 0 {
-		kept[0].DroppedEarlierAttempts = dropped
+	if keepFrom < len(sanitized) {
+		sanitized = sanitized[keepFrom:]
+		sanitized[0].DroppedEarlierAttempts = keepFrom
 	}
 	entry.UpstreamErrorsJSON = marshalOpsUpstreamErrors(sanitized)
 	entry.UpstreamErrors = nil

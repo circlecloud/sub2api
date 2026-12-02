@@ -624,11 +624,11 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				}
 				if !outputStarted {
 					shouldFailover := false
-					if !cyberHit {
-						if eventType == "error" {
-							shouldFailover = openAIStreamErrorEventShouldFailover(dataBytes, failedMessage)
+					if !cyberHit && !explicitFailureHandled {
+						if eventType == "error" || legacyAPIKeyFailure {
+							shouldFailover = openAIStreamErrorEventShouldFailover(policyPayload, policyMessage)
 						} else {
-							shouldFailover = openAIStreamFailedEventShouldFailover(dataBytes, failedMessage)
+							shouldFailover = openAIStreamFailedEventShouldFailover(policyPayload, policyMessage)
 						}
 					}
 					if shouldFailover {
@@ -636,8 +636,8 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 						streamEarlyErr = s.newOpenAIStreamFailoverErrorWithModel(c, account, false, upstreamRequestID, policyPayload, policyMessage, mappedModel, initialResponseHeaders)
 						return
 					}
-					if !cyberHit && !sawBareError {
-						if status, errType, errMsg, matched := applyOpenAIStreamFailedErrorPassthroughRule(c, account.Platform, dataBytes, failedMessage); matched {
+					if !cyberHit && (!sawBareError || explicitFailureHandled || legacyAPIKeyFailure) {
+						if status, errType, errMsg, matched := applyOpenAIStreamFailedErrorPassthroughRule(c, account.Platform, policyPayload, policyMessage); matched {
 							sawFailedEvent = true
 							// 命中透传规则也要记录 ops 上游错误事件（对齐 CC/Messages 与
 							// antigravity 先例），否则透传命中的流错误在监控中不可见。

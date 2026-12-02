@@ -3,6 +3,7 @@ package service
 import (
 	"fmt"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
 )
 
@@ -57,6 +58,16 @@ const (
 	// account rows. Scheduling-threshold evaluation never pauses kiro accounts.
 	PlatformKiro = "kiro"
 )
+
+const (
+	OpenAIStickySessionNoSlotActionWait              = config.OpenAIStickySessionNoSlotActionWait
+	OpenAIStickySessionNoSlotActionSwitchAccount     = config.OpenAIStickySessionNoSlotActionSwitchAccount
+	OpenAIStickySessionNoSlotActionExceedConcurrency = config.OpenAIStickySessionNoSlotActionExceedConcurrency
+)
+
+func NormalizeOpenAIStickySessionNoSlotAction(value string) string {
+	return config.NormalizeOpenAIStickySessionNoSlotAction(value)
+}
 
 // 账号接入模式（国产供应商）：按量付费 vs Coding Plan。
 const (
@@ -714,6 +725,8 @@ const (
 	SettingKeyBackendModeEnabled = "backend_mode_enabled"
 
 	// Gateway Forwarding Behavior
+	// SettingKeyConnectionPoolGroupSharingEnabled 启用本地连接池分组共享（默认 false）。
+	SettingKeyConnectionPoolGroupSharingEnabled = "connection_pool_group_sharing_enabled"
 	// SettingKeyOpenAITTFTMode 控制 first_token_ms 的统计口径。
 	SettingKeyOpenAITTFTMode = "openai_ttft_mode"
 	OpenAITTFTModeSemantic   = "semantic"
@@ -808,6 +821,8 @@ const (
 	SettingKeyOpenAIImageStreamKeepaliveIntervalSeconds = "openai_image_stream_keepalive_interval_seconds"
 	// SettingKeyOpenAILoginImageRequestCooldownSeconds OpenAI Login 生图账号请求后临时冷却秒数（0=关闭）
 	SettingKeyOpenAILoginImageRequestCooldownSeconds = "openai_login_image_request_cooldown_seconds"
+	// OpenAI sticky session 无槽位动作。
+	SettingKeyOpenAISubscriptionPriorityExpiryEnabled = "openai_subscription_priority_expiry_enabled"
 	// OpenAI OAuth 模型列表设置
 	SettingKeyOpenAIFreeModelIDs = "openai_free_model_ids" // OpenAI OAuth Free 账号允许使用的模型 ID 列表（JSON array）
 	SettingKeyOpenAIPaidModelIDs = "openai_paid_model_ids" // OpenAI OAuth Paid/未知账号允许使用的模型 ID 列表（JSON array）

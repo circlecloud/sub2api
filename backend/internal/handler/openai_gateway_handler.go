@@ -200,6 +200,16 @@ func openAIAccountScheduleModel(c *gin.Context, account *service.Account, forwar
 	return service.ResolveOpenAIAccountUpstreamModelForRequest(account, forwardModel, requireCompact)
 }
 
+func resolveOpenAIForwardDefaultMappedModel(apiKey *service.APIKey, fallbackModel string) string {
+	if fallbackModel = strings.TrimSpace(fallbackModel); fallbackModel != "" {
+		return fallbackModel
+	}
+	if apiKey == nil || apiKey.Group == nil {
+		return ""
+	}
+	return strings.TrimSpace(apiKey.Group.DefaultMappedModel)
+}
+
 func resolveOpenAIMessagesDispatchMappedModel(c *gin.Context, apiKey *service.APIKey, requestedModel string) string {
 	if apiKey == nil || apiKey.Group == nil {
 		return ""
@@ -703,6 +713,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		c.Request.Context(), c, sessionHashBody, reqModel,
 	))
 	requireCompact := legacyCompact
+	needsResponses := nativeV2 || legacyCompact
 
 	maxAccountSwitches := h.maxAccountSwitches
 	switchCount := 0
@@ -742,21 +753,11 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		if !openAIRequestAllowsFailoverReplay(c) {
 			return
 		}
-		// Select account supporting the requested model
-		reqLog.Debug("openai.account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
-		selection, scheduleDecision, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
-			c.Request.Context(),
-			apiKey.GroupID,
-			previousResponseID,
-			sessionHash,
-			forwardModel,
-			failedAccountIDs,
-			service.OpenAIUpstreamTransportAny,
-			requiredCapability,
-			requireCompact,
-			false,
-			!imageIntent,
-			requestPlatform,
+		var (
+			selection                *service.AccountSelectionResult
+			scheduleDecision         service.OpenAIAccountScheduleDecision
+			err                      error
+			reusedRectifierSelection bool
 		)
 		if err != nil {
 			if failoverClientGone(c) {
@@ -770,7 +771,23 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			if len(failedAccountIDs) == 0 {
 				if legacyCompact && errors.Is(err, service.ErrNoAvailableCompactAccounts) {
 					markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
-					h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "compact_not_supported", "No available accounts support /responses/compact", streamStarted)
+					clientMessage := openAIResponsesEndpointCapabilityClientMessage(err, requiredCapability)
+					if clientMessage == "" {
+						clientMessage = "No available OpenAI accounts support /responses/compact"
+					}
+					h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "compact_not_supported", clientMessage, streamStarted)
+					return
+				}
+				if message := h.openAIForcedImageToolNoAccountMessage(c, apiKey, scheduleDecision, err); message != "" {
+					markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
+					h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", message, streamStarted)
+					return
+				}
+				if nativeResponsesCompatMessage != "" && service.IsOpenAIAccountSelectionFailureReason(err, service.OpenAISelectionFailureReasonEndpointIncompatible) {
+					h.handleStreamingAwareError(c, http.StatusBadRequest, "invalid_request_error", nativeResponsesCompatMessage, streamStarted)
+					return
+				}
+				if h.handleOpenAIImageLocalError(c, err, streamStarted) {
 					return
 				}
 				if imageSizeRouted {
@@ -806,15 +823,20 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		if previousResponseID != "" && selection != nil && selection.Account != nil {
 			reqLog.Debug("openai.account_selected_with_previous_response_id", zap.Int64("account_id", selection.Account.ID))
 		}
-		reqLog.Debug("openai.account_schedule_decision",
-			zap.String("layer", scheduleDecision.Layer),
-			zap.Bool("sticky_previous_hit", scheduleDecision.StickyPreviousHit),
-			zap.Bool("sticky_session_hit", scheduleDecision.StickySessionHit),
-			zap.Int("candidate_count", scheduleDecision.CandidateCount),
-			zap.Int("top_k", scheduleDecision.TopK),
-			zap.Int64("latency_ms", scheduleDecision.LatencyMs),
-			zap.Float64("load_skew", scheduleDecision.LoadSkew),
-		)
+		if !reusedRectifierSelection {
+			reqLog.Debug("openai.account_schedule_decision",
+				zap.String("layer", scheduleDecision.Layer),
+				zap.Bool("sticky_previous_hit", scheduleDecision.StickyPreviousHit),
+				zap.Bool("sticky_session_hit", scheduleDecision.StickySessionHit),
+				zap.Int("candidate_count", scheduleDecision.CandidateCount),
+				zap.Int("top_k", scheduleDecision.TopK),
+				zap.Int64("latency_ms", scheduleDecision.LatencyMs),
+				zap.Float64("load_skew", scheduleDecision.LoadSkew),
+			)
+		}
+		if !admitOpenAISiwcCandidate(c, selection, service.OpenAISiwcResponsesRequest, siwcOriginalBody, failedAccountIDs) {
+			continue
+		}
 		account := selection.Account
 		if previousResponseID != "" && requestPlatform == service.PlatformOpenAI && !account.IsOpenAIApiKey() {
 			// The public Responses HTTP API supports previous_response_id on API-key
@@ -1369,6 +1391,10 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 
 	sessionHash := h.gatewayService.GenerateSessionHash(c, body)
 	promptCacheKey := h.gatewayService.ExtractSessionID(c, body)
+	requiredCapability := service.OpenAIEndpointCapabilityMessages
+	if requestPlatform != service.PlatformOpenAI {
+		requiredCapability = service.OpenAIEndpointCapabilityChatCompletions
+	}
 	sessionHash, promptCacheKey = resolveOpenAIMessagesMetadataSession(c, sessionHash, promptCacheKey, reqModel, body)
 	if h.rejectIfCyberSessionBlocked(c, apiKey, body, reqModel, cyberBlockFormatAnthropic) {
 		return
@@ -1391,6 +1417,13 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		if failoverClientGone(c) {
 			return
 		}
+		var (
+			selection        *service.AccountSelectionResult
+			scheduleDecision service.OpenAIAccountScheduleDecision
+			err              error
+		)
+		// 清除上一次迭代的降级模型标记，避免残留影响本次迭代
+		c.Set("openai_messages_fallback_model", "")
 		currentRoutingModel := routingModel
 		if effectiveMappedModel != "" {
 			currentRoutingModel = effectiveMappedModel
@@ -1439,6 +1472,10 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		}
 		if selection == nil || selection.Account == nil {
 			cls := classifyOpenAICompatibleNoAccountErrorFromGin(c, h.gatewayService, apiKey, currentRoutingModel, reqModel)
+			if len(failedAccountIDs) > 0 && lastFailoverErr == nil && lastAccountSlotWaitErr != nil {
+				h.handleConcurrencyError(c, lastAccountSlotWaitErr, "account", streamStarted)
+				return
+			}
 			if !cls.ModelNotFound {
 				markOpsRoutingCapacityLimited(c)
 			}
@@ -1481,7 +1518,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 					accountReleaseFunc()
 				}
 			}()
-			return h.gatewayService.ForwardAsAnthropic(c.Request.Context(), c, account, forwardBody, promptCacheKey, defaultMappedModel)
+			return h.gatewayService.ForwardAsAnthropic(forwardCtx, c, account, forwardBody, promptCacheKey, defaultMappedModel)
 		}()
 		var cyberBlockBodyMsg []byte
 		if service.GetOpsCyberPolicy(c) != nil {
@@ -1544,6 +1581,9 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 					).Error("openai_messages.record_usage_failed", zap.Error(err))
 				}
 			})
+		}
+		if result != nil && result.FirstByteMs != nil {
+			service.SetOpsLatencyMs(c, service.OpsFirstByteLatencyMsKey, int64(*result.FirstByteMs))
 		}
 		if err != nil {
 			if result != nil && result.ImageCount > 0 {
@@ -2535,12 +2575,14 @@ func (h *OpenAIGatewayHandler) acquireOpenAIAccountSlot(
 		return nil, openAISlotAcquireFailed
 	}
 
-	accountWaitCounted := waitErr == nil && canWait
-	releaseWait := func() {
-		if accountWaitCounted {
-			h.concurrencyHelper.DecrementAccountWaitCount(ctx, account.ID)
-			accountWaitCounted = false
-		}
+	waitScope := accountWaitPlanSlotType(selection.WaitPlan)
+	if selection.WaitPlan.DetachFromRequestContext {
+		originalReq := c.Request
+		ctx = context.WithoutCancel(ctx)
+		c.Request = c.Request.WithContext(ctx)
+		defer func() {
+			c.Request = originalReq
+		}()
 	}
 	defer releaseWait()
 
@@ -3102,13 +3144,6 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	)
 	ctx = service.WithOpenAIGuardianParentAffinity(ctx, c, firstMessage, reqModel)
 	maxAccountSwitches := h.maxAccountSwitches
-	switchCount := 0
-	profitVetoCount := 0
-	failedAccountIDs := make(map[int64]struct{})
-	sameAccountRetryCount := make(map[int64]int)
-	var lastFailoverErr *service.UpstreamFailoverError
-	var oauth429FailoverState service.OpenAIOAuth429FailoverState
-	wsAttemptMessage := append([]byte(nil), firstMessage...)
 	waitForWSSameAccountRetry := func(account *service.Account, failoverErr *service.UpstreamFailoverError) bool {
 		if account == nil || failoverErr == nil || failoverErr.StatusCode != http.StatusTooManyRequests || failoverErr.SameAccountRetryDeadline.IsZero() {
 			return false
@@ -3346,6 +3381,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			zap.String("account_name", account.Name),
 			zap.String("schedule_layer", scheduleDecision.Layer),
 			zap.Int("candidate_count", scheduleDecision.CandidateCount),
+			zap.Int("excluded_account_count", len(failedAccountIDs)),
 		)
 
 		maxReasoningEffort, reasoningEffortMappings, maxReasoningEffortOverLimit, _ := openAIReasoningEffortPolicyForRequest(c, apiKey)
@@ -3658,12 +3694,13 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		}
 
 		wsFirstMessage := wsAttemptMessage
+		currentWSFirstMessage = wsFirstMessage
 		// 切组/会话失配防护：previous_response_id 未在当前分组命中粘连账号（StickyPreviousHit=false），
 		// 说明该会话链不属于本次调度到的账号，原样转发会触发上游会话链鉴权失败（“鉴权失败，请检查 API Key”）。
 		// 故剥离首包里的 previous_response_id，改用首包内 input 重建上下文；带 function_call_output 的
 		// 工具续链无法重建，保持原样。仅作用于首轮首包，后续 turn 的续链由 WS 转发层既有逻辑处理。
-		if previousResponseID != "" && !scheduleDecision.StickyPreviousHit && previousResponseCanMove {
-			wsFirstMessage = service.RemovePreviousResponseIDFromBody(wsFirstMessage)
+		if !account.IsOpenAISiwc() && previousResponseID != "" && !scheduleDecision.StickyPreviousHit && previousResponseCanMove {
+			currentWSFirstMessage = service.RemovePreviousResponseIDFromBody(currentWSFirstMessage)
 			reqLog.Debug("openai.websocket_previous_response_id_stripped_cross_group",
 				zap.Int64("account_id", account.ID),
 				zap.String("schedule_layer", scheduleDecision.Layer),
@@ -3911,6 +3948,46 @@ func (h *OpenAIGatewayHandler) missingResponsesDependencies() []string {
 		missing = append(missing, "concurrencyHelper")
 	}
 	return missing
+}
+
+func attachOpenAITimingBreakdownFromContext(c *gin.Context, result *service.OpenAIForwardResult) {
+	if c == nil || result == nil {
+		return
+	}
+	if ms, ok := getContextInt64(c, service.OpsAuthLatencyMsKey); ok {
+		value := int(ms)
+		result.AuthLatencyMs = &value
+	}
+	if ms, ok := getContextInt64(c, service.OpsRoutingLatencyMsKey); ok {
+		value := int(ms)
+		result.RoutingLatencyMs = &value
+	}
+	if ms, ok := getContextInt64(c, service.OpsGatewayPrepareLatencyMsKey); ok {
+		value := int(ms)
+		result.GatewayPrepareMs = &value
+	}
+	if ms, ok := getContextInt64(c, service.OpsUpstreamLatencyMsKey); ok {
+		value := int(ms)
+		result.UpstreamLatencyMs = &value
+	}
+	if result.FirstByteMs == nil && !result.OpenAIWSMode {
+		if ms, ok := getContextInt64(c, service.OpsFirstByteLatencyMsKey); ok {
+			value := int(ms)
+			result.FirstByteMs = &value
+		}
+	}
+	if result.FirstTokenMs == nil && !result.OpenAIWSMode {
+		if ms, ok := getContextInt64(c, service.OpsTimeToFirstTokenMsKey); ok {
+			value := int(ms)
+			result.FirstTokenMs = &value
+		}
+	}
+	if result.StreamFirstEventMs == nil && !result.OpenAIWSMode {
+		if ms, ok := getContextInt64(c, service.OpsStreamFirstEventLatencyMsKey); ok {
+			value := int(ms)
+			result.StreamFirstEventMs = &value
+		}
+	}
 }
 
 func getContextInt64(c *gin.Context, key string) (int64, bool) {

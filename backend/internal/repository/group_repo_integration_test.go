@@ -41,8 +41,8 @@ func (s *forbidSQLExecutor) QueryContext(ctx context.Context, query string, args
 }
 
 func (s *GroupRepoSuite) SetupTest() {
-	s.ctx = context.Background()
 	tx := testEntTx(s.T())
+	s.ctx = dbent.NewTxContext(context.Background(), tx)
 	s.tx = tx
 	s.repo = newGroupRepositoryWithSQL(tx.Client(), tx)
 }
@@ -631,7 +631,7 @@ func (s *GroupRepoSuite) TestListWithFilters_IsExclusive() {
 func (s *GroupRepoSuite) TestListWithFilters_Search() {
 	newRepo := func() (*groupRepository, context.Context) {
 		tx := testEntTx(s.T())
-		return newGroupRepositoryWithSQL(tx.Client(), tx), context.Background()
+		return newGroupRepositoryWithSQL(tx.Client(), tx), dbent.NewTxContext(context.Background(), tx)
 	}
 
 	containsID := func(groups []service.Group, id int64) bool {

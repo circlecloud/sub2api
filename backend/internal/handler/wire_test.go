@@ -12,6 +12,7 @@ import (
 
 
 type wireOpenAIModelListAdminStub struct {
+	accounts []service.Account
 }
 
 func TestProvideAdminSettingHandlerInjectsOpenAIModelListService(t *testing.T) {

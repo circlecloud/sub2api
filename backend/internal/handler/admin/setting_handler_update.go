@@ -251,6 +251,7 @@ type UpdateSettingsRequest struct {
 	BackendModeEnabled bool `json:"backend_mode_enabled"`
 
 	// Gateway forwarding behavior
+	ConnectionPoolGroupSharingEnabled      *bool   `json:"connection_pool_group_sharing_enabled"`
 	OpenAITTFTMode                         *string `json:"openai_ttft_mode"`
 	EnableFingerprintUnification           *bool   `json:"enable_fingerprint_unification"`
 	EnableMetadataPassthrough              *bool   `json:"enable_metadata_passthrough"`
@@ -512,6 +513,9 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	}
 	auditReq := settingsAuditRequest(req)
 	omitted := omittedSettingKeys(sentFields)
+	if req.ConnectionPoolGroupSharingEnabled == nil {
+		omitted[service.SettingKeyConnectionPoolGroupSharingEnabled] = struct{}{}
+	}
 
 	previousSettings, err := h.settingService.GetAllSettings(c.Request.Context())
 	if err != nil {
@@ -1787,6 +1791,12 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 			}
 			return previousSettings.OpsMetricsIntervalSeconds
 		}(),
+		ConnectionPoolGroupSharingEnabled: func() bool {
+			if req.ConnectionPoolGroupSharingEnabled != nil {
+				return *req.ConnectionPoolGroupSharingEnabled
+			}
+			return previousSettings.ConnectionPoolGroupSharingEnabled
+		}(),
 		EnableFingerprintUnification: func() bool {
 			if req.EnableFingerprintUnification != nil {
 				return *req.EnableFingerprintUnification
@@ -2430,6 +2440,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		MaxClaudeCodeVersion:                                   updatedSettings.MaxClaudeCodeVersion,
 		AllowUngroupedKeyScheduling:                            updatedSettings.AllowUngroupedKeyScheduling,
 		BackendModeEnabled:                                     updatedSettings.BackendModeEnabled,
+		ConnectionPoolGroupSharingEnabled:                      updatedSettings.ConnectionPoolGroupSharingEnabled,
 		EnableFingerprintUnification:                           updatedSettings.EnableFingerprintUnification,
 		EnableMetadataPassthrough:                              updatedSettings.EnableMetadataPassthrough,
 		EnableCCHSigning:                                       updatedSettings.EnableCCHSigning,
@@ -2457,6 +2468,12 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		PaymentVisibleMethodWxpaySource:                        updatedSettings.PaymentVisibleMethodWxpaySource,
 		PaymentVisibleMethodAlipayEnabled:                      updatedSettings.PaymentVisibleMethodAlipayEnabled,
 		PaymentVisibleMethodWxpayEnabled:                       updatedSettings.PaymentVisibleMethodWxpayEnabled,
+		EnableOpenAIStreamRectifier:                            updatedSettings.EnableOpenAIStreamRectifier,
+		OpenAIUsageProbeMethod:                                 updatedSettings.OpenAIUsageProbeMethod,
+		OpenAIStickySessionNoSlotAction:                        service.NormalizeOpenAIStickySessionNoSlotAction(updatedSettings.OpenAIStickySessionNoSlotAction),
+		OpenAIWarmPoolEnabled:                                  updatedSettings.OpenAIWarmPoolEnabled,
+		OpenAIWarmPoolStartupGroupIDs:                          ensureInt64SliceForJSON(updatedSettings.OpenAIWarmPoolStartupGroupIDs),
+		OpenAIWarmPoolReleaseInactiveStartupGroups:             updatedSettings.OpenAIWarmPoolReleaseInactiveStartupGroups,
 		OpenAILowUpstreamRatePriorityEnabled:                   updatedSettings.OpenAILowUpstreamRatePriorityEnabled,
 		OpenAIOAuthSchedulingRateMultiplier:                    updatedSettings.OpenAIOAuthSchedulingRateMultiplier,
 		OpenAIAdvancedSchedulerEnabled:                         updatedSettings.OpenAIAdvancedSchedulerEnabled,

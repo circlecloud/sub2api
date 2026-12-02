@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -129,9 +130,19 @@ func (s *OpenAIGatewayService) getStickySessionAccountID(ctx context.Context, gr
 		return 0, nil
 	}
 
+	if s.settingService.GetOpenAISessionSchedulingSettings(ctx).Mode != OpenAISchedulingDefault {
+		cache, ok := s.cache.(OpenAISessionCache)
+		if !ok {
+			return 0, errors.New("OpenAI session capacity cache unavailable")
+		}
+		return cache.GetOpenAISession(ctx, derefGroupID(groupID), sessionHash)
+	}
 	accountID, err := s.cache.GetSessionAccountID(ctx, derefGroupID(groupID), primaryKey)
 	if err == nil && accountID > 0 {
 		return accountID, nil
+	}
+	if err != nil && !errors.Is(err, ErrStickySessionNotFound) {
+		return accountID, err
 	}
 	if !s.openAISessionHashReadOldFallbackEnabled() {
 		return accountID, err
@@ -147,6 +158,9 @@ func (s *OpenAIGatewayService) getStickySessionAccountID(ctx context.Context, gr
 	if legacyErr == nil && legacyAccountID > 0 {
 		openAIStickyLegacyReadFallbackHit.Add(1)
 		return legacyAccountID, nil
+	}
+	if legacyErr != nil && !errors.Is(legacyErr, ErrStickySessionNotFound) {
+		return 0, legacyErr
 	}
 	return accountID, err
 }
@@ -187,6 +201,14 @@ func (s *OpenAIGatewayService) refreshStickySessionTTL(ctx context.Context, grou
 		return nil
 	}
 
+	settings := s.settingService.GetOpenAISessionSchedulingSettings(ctx)
+	if settings.Mode != OpenAISchedulingDefault {
+		accountID, err := s.getStickySessionAccountID(ctx, groupID, sessionHash)
+		if err != nil || accountID <= 0 {
+			return err
+		}
+		return s.admitOpenAIStickySession(ctx, groupID, sessionHash, accountID, settings)
+	}
 	err := s.cache.RefreshSessionTTL(ctx, derefGroupID(groupID), primaryKey, ttl)
 	if !s.openAISessionHashReadOldFallbackEnabled() && !s.openAISessionHashDualWriteOldEnabled() {
 		return err
@@ -208,6 +230,18 @@ func (s *OpenAIGatewayService) deleteStickySessionAccountID(ctx context.Context,
 		return nil
 	}
 
+	if s.settingService.GetOpenAISessionSchedulingSettings(ctx).Mode != OpenAISchedulingDefault {
+		cache, ok := s.cache.(OpenAISessionCache)
+		if !ok {
+			return errors.New("OpenAI session capacity cache unavailable")
+		}
+		accountID, err := cache.GetOpenAISession(ctx, derefGroupID(groupID), sessionHash)
+		if err != nil || accountID <= 0 {
+			return err
+		}
+		_, err = cache.DeleteOpenAISession(ctx, derefGroupID(groupID), sessionHash, accountID)
+		return err
+	}
 	err := s.cache.DeleteSessionAccountID(ctx, derefGroupID(groupID), primaryKey)
 	if !s.openAISessionHashReadOldFallbackEnabled() && !s.openAISessionHashDualWriteOldEnabled() {
 		return err

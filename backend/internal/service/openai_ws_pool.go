@@ -491,6 +491,13 @@ func (c *openAIWSConn) isUnusable() bool {
 	return c != nil && c.unusable.Load()
 }
 
+func (c *openAIWSConn) matchesAcquireRequest(req openAIWSAcquireRequest) bool {
+	if c == nil || !c.matchesHandshakeCompatibility(normalizeOpenAIWSHandshakeCompatibility(req.Account, req.Headers)) {
+		return false
+	}
+	return c.wsURL == stringsTrim(req.WSURL) && c.proxyURL == stringsTrim(req.ProxyURL)
+}
+
 func (c *openAIWSConn) tryAcquire() bool {
 	if c == nil {
 		return false
@@ -976,6 +983,9 @@ func (p *openAIWSConnPool) Close() {
 			ap.mu.Unlock()
 			return true
 		})
+		if closer, ok := p.clientDialer.(openAIWSClientDialerCloser); ok {
+			closer.Close()
+		}
 	})
 }
 
@@ -1220,7 +1230,7 @@ retryAcquire:
 				return nil, errOpenAIWSPreferredConnUnavailable
 			}
 			preferredConn, ok := ap.conns[preferredConnID]
-			if !ok || !preferredConn.matchesHandshakeCompatibility(compatibility) {
+			if !ok || preferredConn == nil || !preferredConn.matchesAcquireRequest(req) {
 				p.recordConnPickDuration(time.Since(pickStartedAt))
 				ap.mu.Unlock()
 				closeOpenAIWSConns(evicted)
@@ -1312,7 +1322,7 @@ retryAcquire:
 		}
 
 		if preferredConnID != "" {
-			if conn, ok := ap.conns[preferredConnID]; ok && conn.matchesHandshakeCompatibility(compatibility) && conn.tryAcquire() {
+			if conn, ok := ap.conns[preferredConnID]; ok && conn.matchesAcquireRequest(req) && conn.tryAcquire() {
 				connPick := time.Since(pickStartedAt)
 				p.recordConnPickDuration(connPick)
 				ap.mu.Unlock()
@@ -1340,7 +1350,10 @@ retryAcquire:
 		// A routing hint is advisory at WebSocket dial time. Prefer a pooled
 		// connection whose handshake used the same hint, but do not make that
 		// preference a continuation compatibility requirement.
-		best := p.pickLeastBusyConnWithRoutingAffinityLocked(ap, compatibility, routingAffinity)
+		best := p.pickLeastBusyConnWithRoutingAffinityLocked(ap, req, routingAffinity)
+		if routingAffinity == "" && best == nil {
+			best = p.pickLeastBusyConnLocked(ap, req, "")
+		}
 		if best != nil && best.tryAcquire() {
 			connPick := time.Since(pickStartedAt)
 			p.recordConnPickDuration(connPick)
@@ -1366,7 +1379,7 @@ retryAcquire:
 		}
 		if routingAffinity == "" || len(ap.conns)+ap.creating >= effectiveMaxConns {
 			for _, conn := range ap.conns {
-				if conn == nil || conn == best || !conn.matchesHandshakeCompatibility(compatibility) {
+				if conn == nil || conn == best || !conn.matchesAcquireRequest(req) {
 					continue
 				}
 				if conn.tryAcquire() {
@@ -1396,38 +1409,40 @@ retryAcquire:
 	}
 
 	if !req.ForceNewConn && len(ap.conns)+ap.creating >= effectiveMaxConns {
-		affine := p.pickLeastBusyConnWithRoutingAffinityLocked(ap, compatibility, routingAffinity)
-		if idle := p.pickOldestIdleConnWithoutHandshakeCompatibilityLocked(ap, compatibility); idle != nil {
-			delete(ap.conns, idle.id)
-			evicted = append(evicted, idle)
-			p.metrics.scaleDownTotal.Add(1)
-		} else if affine == nil {
-			compatible := p.pickLeastBusyConnLocked(ap, "", compatibility)
-			if compatible != nil {
-				// Capacity is full and every compatible connection is busy. The
-				// hint remains soft here: queue on a compatible connection below.
-				goto acquireAtCapacity
-			}
-			hasConnection := false
-			for _, conn := range ap.conns {
-				if conn != nil {
-					hasConnection = true
-					break
+		// Prefer the current request's URL/proxy/handshake pool and evict only
+		// idle connections that cannot be reused for it.
+		evicted = append(evicted, evictMismatchedOpenAIWSIdleConnsLocked(ap, req)...)
+		if len(ap.conns)+ap.creating >= effectiveMaxConns {
+			affine := p.pickLeastBusyConnWithRoutingAffinityLocked(ap, req, routingAffinity)
+			if idle := p.pickOldestIdleConnWithoutHandshakeCompatibilityLocked(ap, compatibility); idle != nil {
+				delete(ap.conns, idle.id)
+				evicted = append(evicted, idle)
+				p.metrics.scaleDownTotal.Add(1)
+			} else if affine == nil {
+				compatible := p.pickLeastBusyConnLocked(ap, req, "")
+				if compatible == nil {
+					hasConnection := false
+					for _, conn := range ap.conns {
+						if conn != nil {
+							hasConnection = true
+							break
+						}
+					}
+					if !hasConnection && ap.creating == 0 {
+						ap.mu.Unlock()
+						closeOpenAIWSConns(evicted)
+						return nil, errOpenAIWSConnClosed
+					}
+					changedCh := ap.changeChannelLocked()
+					ap.mu.Unlock()
+					closeOpenAIWSConns(evicted)
+					select {
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					case <-changedCh:
+						goto retryAcquire
+					}
 				}
-			}
-			if !hasConnection && ap.creating == 0 {
-				ap.mu.Unlock()
-				closeOpenAIWSConns(evicted)
-				return nil, errOpenAIWSConnClosed
-			}
-			changedCh := ap.changeChannelLocked()
-			ap.mu.Unlock()
-			closeOpenAIWSConns(evicted)
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-changedCh:
-				goto retryAcquire
 			}
 		}
 	}
@@ -1501,8 +1516,7 @@ retryAcquire:
 		return nil, errOpenAIWSConnQueueFull
 	}
 
-acquireAtCapacity:
-	target := p.pickLeastBusyConnLocked(ap, req.PreferredConnID, compatibility)
+	target := p.pickLeastBusyConnLocked(ap, req, req.PreferredConnID)
 	connPick := time.Since(pickStartedAt)
 	p.recordConnPickDuration(connPick)
 	if target == nil {
@@ -1781,17 +1795,29 @@ func (p *openAIWSConnPool) cleanupAccountLocked(ap *openAIWSAccountPool, now tim
 	return evicted
 }
 
-func (p *openAIWSConnPool) pickLeastBusyConnLocked(
-	ap *openAIWSAccountPool,
-	preferredConnID string,
-	compatibility openAIWSHandshakeCompatibilityKey,
-) *openAIWSConn {
+func evictMismatchedOpenAIWSIdleConnsLocked(ap *openAIWSAccountPool, req openAIWSAcquireRequest) []*openAIWSConn {
+	if ap == nil || len(ap.conns) == 0 {
+		return nil
+	}
+	evicted := make([]*openAIWSConn, 0)
+	for id, conn := range ap.conns {
+		if conn == nil || conn.matchesAcquireRequest(req) || conn.isLeased() || conn.waiters.Load() > 0 || ap.pinnedConns[id] > 0 {
+			continue
+		}
+		delete(ap.conns, id)
+		delete(ap.pinnedConns, id)
+		evicted = append(evicted, conn)
+	}
+	return evicted
+}
+
+func (p *openAIWSConnPool) pickLeastBusyConnLocked(ap *openAIWSAccountPool, req openAIWSAcquireRequest, preferredConnID string) *openAIWSConn {
 	if ap == nil || len(ap.conns) == 0 {
 		return nil
 	}
 	preferredConnID = stringsTrim(preferredConnID)
 	if preferredConnID != "" {
-		if conn, ok := ap.conns[preferredConnID]; ok && conn.matchesHandshakeCompatibility(compatibility) {
+		if conn, ok := ap.conns[preferredConnID]; ok && conn.matchesAcquireRequest(req) {
 			return conn
 		}
 	}
@@ -1799,7 +1825,7 @@ func (p *openAIWSConnPool) pickLeastBusyConnLocked(
 	var bestWaiters int32
 	var bestLastUsed time.Time
 	for _, conn := range ap.conns {
-		if conn == nil || !conn.matchesHandshakeCompatibility(compatibility) {
+		if conn == nil || !conn.matchesAcquireRequest(req) {
 			continue
 		}
 		waiters := conn.waiters.Load()
@@ -1817,7 +1843,7 @@ func (p *openAIWSConnPool) pickLeastBusyConnLocked(
 
 func (p *openAIWSConnPool) pickLeastBusyConnWithRoutingAffinityLocked(
 	ap *openAIWSAccountPool,
-	compatibility openAIWSHandshakeCompatibilityKey,
+	req openAIWSAcquireRequest,
 	routingAffinity string,
 ) *openAIWSConn {
 	if ap == nil || len(ap.conns) == 0 {
@@ -1827,9 +1853,7 @@ func (p *openAIWSConnPool) pickLeastBusyConnWithRoutingAffinityLocked(
 	var bestWaiters int32
 	var bestLastUsed time.Time
 	for _, conn := range ap.conns {
-		if conn == nil ||
-			!conn.matchesHandshakeCompatibility(compatibility) ||
-			!conn.matchesRoutingAffinity(routingAffinity) {
+		if conn == nil || !conn.matchesAcquireRequest(req) || !conn.matchesRoutingAffinity(routingAffinity) {
 			continue
 		}
 		waiters := conn.waiters.Load()
@@ -2200,6 +2224,8 @@ func (p *openAIWSConnPool) dialConn(ctx context.Context, req openAIWSAcquireRequ
 	pooledConn.onPeerClosed.Store(&evict)
 	pooledConn.handshakeCompatibility = normalizeOpenAIWSHandshakeCompatibility(req.Account, req.Headers)
 	pooledConn.routingAffinity = normalizeOpenAIWSRoutingAffinity(req.Headers)
+	pooledConn.wsURL = stringsTrim(req.WSURL)
+	pooledConn.proxyURL = stringsTrim(req.ProxyURL)
 	return pooledConn, nil
 }
 
@@ -2249,12 +2275,11 @@ func (p *openAIWSConnPool) maxConnsFactorByAccount(account *Account) float64 {
 	if p == nil || p.cfg == nil || account == nil {
 		return 1.0
 	}
-	switch account.Type {
-	case AccountTypeOAuth:
+	if IsOpenAIChatGPTCodexAccount(account) {
 		if p.cfg.Gateway.OpenAIWS.OAuthMaxConnsFactor > 0 {
 			return p.cfg.Gateway.OpenAIWS.OAuthMaxConnsFactor
 		}
-	case AccountTypeAPIKey:
+	} else if account.Type == AccountTypeAPIKey {
 		if p.cfg.Gateway.OpenAIWS.APIKeyMaxConnsFactor > 0 {
 			return p.cfg.Gateway.OpenAIWS.APIKeyMaxConnsFactor
 		}

@@ -23,6 +23,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/cespare/xxhash/v2"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 	"go.uber.org/zap"
 )
 
@@ -289,6 +290,7 @@ type OpenAIForwardResult struct {
 	UpstreamLatencyMs     *int
 	FirstByteMs           *int
 	FirstTokenMs          *int
+	StreamFirstEventMs    *int
 	ClientDisconnect      bool
 	ImageCount            int
 	// ImageEndpoint 标记请求来自专用图片端点；分组 image_count_billing 开关
@@ -515,6 +517,7 @@ type OpenAIGatewayService struct {
 	openaiProxyStreamCircuitOnce   sync.Once
 	openaiWSPassthroughDialerOnce  sync.Once
 	openaiModelTransientOnce       sync.Once
+	openaiWarmPoolOnce             sync.Once
 	agentIdentityTaskMu            sync.Mutex
 	openaiWSPool                   *openAIWSConnPool
 	openaiWSStateStore             OpenAIWSStateStore
@@ -650,8 +653,21 @@ func NewOpenAIGatewayService(
 	if openAITokenProvider != nil {
 		openAITokenProvider.SetAccountRuntimeBlocker(svc)
 	}
+	svc.openaiWarmPool = newOpenAIAccountWarmPoolService(svc)
 	svc.logOpenAIWSModeBootstrap()
 	return svc
+}
+
+func (s *OpenAIGatewayService) getOpenAIWarmPool() *openAIAccountWarmPoolService {
+	if s == nil {
+		return nil
+	}
+	s.openaiWarmPoolOnce.Do(func() {
+		if s.openaiWarmPool == nil {
+			s.openaiWarmPool = newOpenAIAccountWarmPoolService(s)
+		}
+	})
+	return s.openaiWarmPool
 }
 
 func (s *OpenAIGatewayService) ReportProxyPoolUpstreamStatus(ctx context.Context, account *Account, statusCode int) {
@@ -680,7 +696,14 @@ func (s *OpenAIGatewayService) getChatGPTInitProbeThrottle() *accountWriteThrott
 	return s.chatgptInitProbeThrottle
 }
 
+func (s *OpenAIGatewayService) SetOpenAIWarmPoolUsageReader(reader openAIWarmPoolUsageReader) {
+	if pool := s.getOpenAIWarmPool(); pool != nil {
+		pool.SetUsageReader(reader)
+	}
+}
+
 // ResolveChannelMapping 解析渠道级模型映射（代理到 ChannelService）
+
 func (s *OpenAIGatewayService) ResolveChannelMapping(ctx context.Context, groupID int64, model string) ChannelMappingResult {
 	if s.channelService == nil {
 		return ChannelMappingResult{MappedModel: model}
@@ -807,7 +830,7 @@ func (s *OpenAIGatewayService) billingDeps() *billingDeps {
 	}
 }
 
-// CloseOpenAIWSPool 关闭 OpenAI WebSocket 连接池、后台 worker 和会话缓存清理 timer。
+// CloseOpenAIWSPool 关闭 OpenAI WebSocket 连接池、warm pool 后台 worker 和会话缓存清理 timer。
 // 应在应用优雅关闭时调用。
 func (s *OpenAIGatewayService) CloseOpenAIWSPool() {
 	if s == nil {
@@ -817,6 +840,9 @@ func (s *OpenAIGatewayService) CloseOpenAIWSPool() {
 	s.openaiCompatAnthropicDigestSessions.Close()
 	if s.openaiWSPool != nil {
 		s.openaiWSPool.Close()
+	}
+	if s.openaiWarmPool != nil {
+		s.openaiWarmPool.Stop()
 	}
 }
 
@@ -1321,6 +1347,16 @@ func hashSensitiveValueForLog(raw string) string {
 	}
 	sum := sha256.Sum256([]byte(value))
 	return hex.EncodeToString(sum[:8])
+}
+
+func (s *OpenAIGatewayService) ShouldRetryOpenAIResponseHeaderTimeoutOnSameAccount(c *gin.Context, body []byte) bool {
+	if strings.TrimSpace(s.ExtractSessionID(c, body)) != "" {
+		return true
+	}
+	if len(body) == 0 {
+		return false
+	}
+	return strings.TrimSpace(gjson.GetBytes(body, "previous_response_id").String()) != ""
 }
 
 // GetAccessToken gets the access token for an OpenAI account

@@ -4,6 +4,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -11,8 +12,9 @@ import (
 )
 
 type snapshotHydrationCache struct {
-	snapshot []*Account
-	accounts map[int64]*Account
+	snapshot      []*Account
+	accounts      map[int64]*Account
+	getAccountErr error
 }
 
 func (c *snapshotHydrationCache) GetSnapshot(ctx context.Context, bucket SchedulerBucket) ([]*Account, bool, error) {
@@ -44,6 +46,9 @@ func (c *snapshotHydrationCache) ReleaseGroupLifecycleLease(context.Context, Sch
 }
 
 func (c *snapshotHydrationCache) GetAccount(ctx context.Context, accountID int64) (*Account, error) {
+	if c.getAccountErr != nil {
+		return nil, c.getAccountErr
+	}
 	if c.accounts == nil {
 		return nil, nil
 	}
@@ -55,6 +60,10 @@ func (c *snapshotHydrationCache) SetAccount(ctx context.Context, account *Accoun
 }
 
 func (c *snapshotHydrationCache) DeleteAccount(ctx context.Context, accountID int64) error {
+	return nil
+}
+
+func (c *snapshotHydrationCache) DeleteAccounts(ctx context.Context, accountIDs []int64) error {
 	return nil
 }
 
@@ -83,6 +92,7 @@ func (c *snapshotHydrationCache) SetOutboxWatermark(ctx context.Context, id int6
 }
 
 func TestOpenAISelectAccountWithLoadAwareness_HydratesSelectedAccountFromSchedulerSnapshot(t *testing.T) {
+	groupID := int64(2)
 	cache := &snapshotHydrationCache{
 		snapshot: []*Account{
 			{
@@ -109,6 +119,7 @@ func TestOpenAISelectAccountWithLoadAwareness_HydratesSelectedAccountFromSchedul
 				Schedulable: true,
 				Concurrency: 1,
 				Priority:    1,
+				GroupIDs:    []int64{groupID},
 				Credentials: map[string]any{
 					"api_key":       "sk-live",
 					"model_mapping": map[string]any{"gpt-4": "gpt-4"},
@@ -118,7 +129,6 @@ func TestOpenAISelectAccountWithLoadAwareness_HydratesSelectedAccountFromSchedul
 	}
 
 	schedulerSnapshot := NewSchedulerSnapshotService(cache, nil, nil, nil, nil)
-	groupID := int64(2)
 	svc := &OpenAIGatewayService{
 		schedulerSnapshot: schedulerSnapshot,
 		cache:             &stubGatewayCache{},
@@ -136,28 +146,82 @@ func TestOpenAISelectAccountWithLoadAwareness_HydratesSelectedAccountFromSchedul
 	}
 }
 
-func TestOpenAINewAcquiredSelectionResult_ReleasesSlotWhenHydrationFails(t *testing.T) {
-	cache := &snapshotHydrationCache{
-		accounts: map[int64]*Account{},
+func TestResolveFreshSchedulableOpenAIAccount_FailsClosedOnAuthoritativeReadFailure(t *testing.T) {
+	account := &Account{ID: 1002, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true}
+	for _, tt := range []struct {
+		name  string
+		cache *snapshotHydrationCache
+	}{
+		{name: "read error", cache: &snapshotHydrationCache{getAccountErr: errors.New("cache unavailable")}},
+		{name: "nil account", cache: &snapshotHydrationCache{}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := &OpenAIGatewayService{schedulerSnapshot: NewSchedulerSnapshotService(tt.cache, nil, nil, nil, nil)}
+			resolved := svc.resolveFreshSchedulableOpenAIAccount(context.Background(), account, PlatformOpenAI, "gpt-5.1", false, OpenAIEndpointCapabilityResponses)
+			if resolved != nil {
+				t.Fatalf("expected fail-closed nil account, got %+v", resolved)
+			}
+		})
 	}
-	schedulerSnapshot := NewSchedulerSnapshotService(cache, nil, stubOpenAIAccountRepo{}, nil, nil)
+}
+
+func TestResolveFreshSchedulableOpenAIAccount_ChecksRequestedModelRuntimeBlock(t *testing.T) {
+	account := &Account{ID: 1003, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true}
+	cache := &snapshotHydrationCache{accounts: map[int64]*Account{account.ID: account}}
+	svc := &OpenAIGatewayService{schedulerSnapshot: NewSchedulerSnapshotService(cache, nil, nil, nil, nil)}
+	svc.recordOpenAIAccountModelTransientFailure(account, "gpt-5.1", time.Now())
+	svc.recordOpenAIAccountModelTransientFailure(account, "gpt-5.1", time.Now())
+
+	if resolved := svc.resolveFreshSchedulableOpenAIAccount(context.Background(), account, PlatformOpenAI, "gpt-5.1", false, OpenAIEndpointCapabilityResponses); resolved != nil {
+		t.Fatalf("expected requested-model runtime block to reject account")
+	}
+	if resolved := svc.resolveFreshSchedulableOpenAIAccount(context.Background(), account, PlatformOpenAI, "gpt-5.2", false, OpenAIEndpointCapabilityResponses); resolved == nil {
+		t.Fatalf("model-scoped runtime block must not reject a different requested model")
+	}
+}
+
+func TestOpenAINewAcquiredSelectionResult_KeepsFreshAccountWithoutSnapshotHydration(t *testing.T) {
+	fresh := &Account{
+		ID:          1001,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeAPIKey,
+		Concurrency: 7,
+		Credentials: map[string]any{"api_key": "db-fresh"},
+	}
+	cache := &snapshotHydrationCache{
+		accounts: map[int64]*Account{
+			fresh.ID: {
+				ID:          fresh.ID,
+				Platform:    PlatformOpenAI,
+				Type:        AccountTypeAPIKey,
+				Concurrency: 1,
+				Credentials: map[string]any{"api_key": "snapshot-stale"},
+			},
+		},
+	}
 	svc := &OpenAIGatewayService{
-		schedulerSnapshot: schedulerSnapshot,
+		schedulerSnapshot: NewSchedulerSnapshotService(cache, nil, stubOpenAIAccountRepo{}, nil, nil),
 	}
 	releaseCalls := 0
 
-	selection, err := svc.newAcquiredSelectionResult(context.Background(), &Account{ID: 1001}, func() {
+	selection, err := svc.newAcquiredSelectionResult(context.Background(), fresh, func() {
 		releaseCalls++
 	})
 
-	if err == nil {
-		t.Fatalf("expected hydration error")
+	if err != nil {
+		t.Fatalf("newAcquiredSelectionResult error: %v", err)
 	}
-	if selection != nil {
-		t.Fatalf("expected nil selection on hydration error")
+	if selection == nil || selection.Account != fresh {
+		t.Fatalf("expected fresh account pointer to be preserved")
 	}
-	if releaseCalls != 1 {
-		t.Fatalf("expected release to be called once, got %d", releaseCalls)
+	if got := selection.Account.GetOpenAIApiKey(); got != "db-fresh" {
+		t.Fatalf("expected fresh api key, got %q", got)
+	}
+	if selection.Account.Concurrency != 7 {
+		t.Fatalf("expected fresh concurrency 7, got %d", selection.Account.Concurrency)
+	}
+	if releaseCalls != 0 {
+		t.Fatalf("release must not run for a valid fresh account, got %d calls", releaseCalls)
 	}
 }
 

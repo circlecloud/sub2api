@@ -36,6 +36,8 @@ func (c *openAIWSLeaseLossAfterReadConn) ReadMessage(ctx context.Context) ([]byt
 	return message, err
 }
 
+const openAIWSCapacityShedFailedEvent = `{"type":"response.failed","response":{"id":"resp_capacity_shed","status":"failed","error":{"type":"server_error","code":"server_is_overloaded","message":"The server is overloaded. Please try again later."},"usage":null}}`
+
 type openAIWSSingleConnDialer struct {
 	conn openAIWSClientConn
 }
@@ -1009,6 +1011,152 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_DedicatedModeDoe
 	runSingleTurnSession("resp_dedicated_2")
 
 	require.Equal(t, 2, dialer.DialCount(), "dedicated 模式下跨客户端会话不应复用上游连接")
+}
+
+func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_SanitizesCapacityShedErrorAtDirectWSBoundary(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	for _, mode := range []string{OpenAIWSIngressModeCtxPool, OpenAIWSIngressModePassthrough} {
+		t.Run(mode, func(t *testing.T) {
+			cfg := &config.Config{}
+			cfg.Security.URLAllowlist.Enabled = false
+			cfg.Security.URLAllowlist.AllowInsecureHTTP = true
+			cfg.Gateway.OpenAIWS.Enabled = true
+			cfg.Gateway.OpenAIWS.OAuthEnabled = true
+			cfg.Gateway.OpenAIWS.APIKeyEnabled = true
+			cfg.Gateway.OpenAIWS.ResponsesWebsocketsV2 = true
+			cfg.Gateway.OpenAIWS.ModeRouterV2Enabled = true
+			cfg.Gateway.OpenAIWS.IngressModeDefault = OpenAIWSIngressModeCtxPool
+			cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 1
+			cfg.Gateway.OpenAIWS.MinIdlePerAccount = 0
+			cfg.Gateway.OpenAIWS.MaxIdlePerAccount = 1
+			cfg.Gateway.OpenAIWS.QueueLimitPerConn = 8
+			cfg.Gateway.OpenAIWS.DialTimeoutSeconds = 3
+			cfg.Gateway.OpenAIWS.ReadTimeoutSeconds = 3
+			cfg.Gateway.OpenAIWS.WriteTimeoutSeconds = 3
+
+			upstreamConn := &openAIWSCaptureConn{
+				events: [][]byte{[]byte(openAIWSCapacityShedFailedEvent)},
+			}
+			captureDialer := &openAIWSCaptureDialer{conn: upstreamConn}
+			svc := &OpenAIGatewayService{
+				cfg:              cfg,
+				httpUpstream:     &httpUpstreamRecorder{},
+				cache:            &stubGatewayCache{},
+				openaiWSResolver: NewOpenAIWSProtocolResolver(cfg),
+				toolCorrector:    NewCodexToolCorrector(),
+			}
+			account := &Account{
+				ID:          451,
+				Name:        "openai-ingress-capacity-shed-" + mode,
+				Platform:    PlatformOpenAI,
+				Type:        AccountTypeAPIKey,
+				Status:      StatusActive,
+				Schedulable: true,
+				Concurrency: 1,
+				Credentials: map[string]any{"api_key": "sk-test"},
+				Extra: map[string]any{
+					"openai_apikey_responses_websockets_v2_mode": mode,
+				},
+			}
+			if mode == OpenAIWSIngressModePassthrough {
+				svc.openaiWSPassthroughDialer = captureDialer
+			} else {
+				pool := newOpenAIWSConnPool(cfg)
+				pool.setClientDialerForTest(captureDialer)
+				svc.openaiWSPool = pool
+			}
+
+			serverErrCh := make(chan error, 1)
+			opsStreamErrCh := make(chan OpsStreamError, 1)
+			wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := coderws.Accept(w, r, &coderws.AcceptOptions{
+					CompressionMode: coderws.CompressionContextTakeover,
+				})
+				if err != nil {
+					serverErrCh <- err
+					return
+				}
+				defer func() { _ = conn.CloseNow() }()
+
+				rec := httptest.NewRecorder()
+				ginCtx, _ := gin.CreateTestContext(rec)
+				req := r.Clone(r.Context())
+				req.Header = req.Header.Clone()
+				req.Header.Set("User-Agent", "codex_cli_rs/0.98.0")
+				ginCtx.Request = req
+
+				readCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+				msgType, firstMessage, readErr := conn.Read(readCtx)
+				cancel()
+				if readErr != nil {
+					serverErrCh <- readErr
+					return
+				}
+				if msgType != coderws.MessageText && msgType != coderws.MessageBinary {
+					serverErrCh <- errors.New("unsupported websocket client message type")
+					return
+				}
+
+				proxyErr := svc.ProxyResponsesWebSocketFromClient(r.Context(), ginCtx, conn, account, "sk-test", firstMessage, nil)
+				if opsErr, ok := GetOpsStreamError(ginCtx); ok {
+					opsStreamErrCh <- opsErr
+				}
+				serverErrCh <- proxyErr
+			}))
+			defer wsServer.Close()
+
+			dialCtx, cancelDial := context.WithTimeout(context.Background(), 3*time.Second)
+			clientConn, _, err := coderws.Dial(dialCtx, "ws"+strings.TrimPrefix(wsServer.URL, "http"), nil)
+			cancelDial()
+			require.NoError(t, err)
+			defer func() { _ = clientConn.CloseNow() }()
+
+			writeCtx, cancelWrite := context.WithTimeout(context.Background(), 3*time.Second)
+			err = clientConn.Write(writeCtx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5.1","stream":false}`))
+			cancelWrite()
+			require.NoError(t, err)
+
+			readCtx, cancelRead := context.WithTimeout(context.Background(), 3*time.Second)
+			msgType, event, readErr := clientConn.Read(readCtx)
+			cancelRead()
+			require.NoError(t, readErr)
+			require.Equal(t, coderws.MessageText, msgType)
+			require.Equal(t, "response.failed", gjson.GetBytes(event, "type").String())
+			require.Equal(t, "failed", gjson.GetBytes(event, "response.status").String())
+			require.Equal(t, "resp_capacity_shed", gjson.GetBytes(event, "response.id").String())
+			require.Equal(t, "server_error", gjson.GetBytes(event, "response.error.code").String())
+			require.Equal(t, "The server is overloaded. Please try again later.", gjson.GetBytes(event, "response.error.message").String())
+			require.Equal(t, "null", gjson.GetBytes(event, "response.usage").Raw)
+
+			if mode == OpenAIWSIngressModePassthrough {
+				readCtx, cancelRead = context.WithTimeout(context.Background(), 3*time.Second)
+				_, _, readErr = clientConn.Read(readCtx)
+				cancelRead()
+				var closeErr coderws.CloseError
+				require.ErrorAs(t, readErr, &closeErr, "passthrough must surface upstream EOF as a graceful close after response.failed")
+				require.Equal(t, coderws.StatusNormalClosure, closeErr.Code)
+			} else {
+				// ctx_pool keeps the session open for the next response.create turn.
+				require.NoError(t, clientConn.Close(coderws.StatusNormalClosure, "done"))
+			}
+
+			select {
+			case serverErr := <-serverErrCh:
+				require.NoError(t, serverErr)
+			case <-time.After(5 * time.Second):
+				t.Fatal("等待 direct websocket 结束超时")
+			}
+
+			select {
+			case opsErr := <-opsStreamErrCh:
+				require.Equal(t, "server_is_overloaded", opsErr.Code)
+				require.Equal(t, "The server is overloaded. Please try again later.", opsErr.Message)
+			case <-time.After(2 * time.Second):
+				t.Fatal("未记录原始 upstream capacity shed Ops 错误")
+			}
+		})
+	}
 }
 
 func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_PassthroughModeRelaysByCaddyAdapter(t *testing.T) {

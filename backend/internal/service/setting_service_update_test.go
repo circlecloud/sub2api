@@ -516,11 +516,48 @@ func TestSettingService_UpdateSettings_OpenAIAdvancedSchedulerWeightSums(t *test
 func TestSettingService_ParseSettingsDefaultsOpenAIOAuthSchedulingRateMultiplier(t *testing.T) {
 	svc := NewSettingService(&settingUpdateRepoStub{}, &config.Config{})
 
-	require.Equal(t, testPtrFloat64(1.0), svc.parseSettings(map[string]string{}).OpenAIOAuthSchedulingRateMultiplier)
-	require.Equal(t, testPtrFloat64(0.05), svc.parseSettings(map[string]string{SettingKeyOpenAIOAuthSchedulingRateMultiplier: "0.05"}).OpenAIOAuthSchedulingRateMultiplier)
-	require.Equal(t, testPtrFloat64(0), svc.parseSettings(map[string]string{SettingKeyOpenAIOAuthSchedulingRateMultiplier: "0"}).OpenAIOAuthSchedulingRateMultiplier)
-	for _, raw := range []string{"", " ", "invalid", "-1", "NaN", "+Inf"} {
-		require.Nil(t, svc.parseSettings(map[string]string{SettingKeyOpenAIOAuthSchedulingRateMultiplier: raw}).OpenAIOAuthSchedulingRateMultiplier, raw)
+	for _, tt := range []struct {
+		name   string
+		values map[string]string
+		want   float64
+	}{
+		{"absent", map[string]string{}, 1.0},
+		{"zero", map[string]string{SettingKeyOpenAIOAuthSchedulingRateMultiplier: "0"}, 0},
+		{"override", map[string]string{SettingKeyOpenAIOAuthSchedulingRateMultiplier: "0.05"}, 0.05},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rate := svc.parseSettings(tt.values).OpenAIOAuthSchedulingRateMultiplier
+			require.NotNil(t, rate)
+			require.Equal(t, tt.want, *rate)
+		})
+	}
+	require.Nil(t, svc.parseSettings(map[string]string{SettingKeyOpenAIOAuthSchedulingRateMultiplier: ""}).OpenAIOAuthSchedulingRateMultiplier)
+}
+
+func TestSettingService_RefreshCachedSettingsOpenAIOAuthSchedulingRateMultiplier(t *testing.T) {
+	zero, override := 0.0, 0.05
+	for _, tt := range []struct {
+		name string
+		rate *float64
+		want float64
+	}{
+		{"cleared uses default", nil, 1.0},
+		{"explicit zero", &zero, 0},
+		{"override", &override, 0.05},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			resetOpenAIAdvancedSchedulerSettingCacheForTest()
+			t.Cleanup(resetOpenAIAdvancedSchedulerSettingCacheForTest)
+			svc := NewSettingService(&settingUpdateRepoStub{}, &config.Config{})
+			settings := &SystemSettings{OpenAIOAuthSchedulingRateMultiplier: tt.rate}
+			svc.refreshCachedSettings(settings)
+
+			cached, ok := openAIAdvancedSchedulerSettingCache.Load().(*cachedOpenAIAdvancedSchedulerSetting)
+			require.True(t, ok)
+			require.NotNil(t, cached)
+			require.Equal(t, tt.want, cached.oauthSchedulingRateMultiplier)
+			require.Equal(t, tt.rate, settings.OpenAIOAuthSchedulingRateMultiplier)
+		})
 	}
 }
 

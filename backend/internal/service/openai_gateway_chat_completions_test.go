@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/model"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
 	"github.com/gin-gonic/gin"
@@ -33,6 +34,249 @@ func (w *openAIChatFailingWriter) Write(p []byte) (int, error) {
 	}
 	w.writes++
 	return w.ResponseWriter.Write(p)
+}
+
+type compatExplicitFailureRepo struct {
+	stubOpenAIAccountRepo
+	setErrCalls         int
+	tempCalls           int
+	rateCalls           int
+	modelRateLimitCalls []string
+}
+
+func (r *compatExplicitFailureRepo) SetModelRateLimit(_ context.Context, _ int64, scope string, _ time.Time, _ ...string) error {
+	r.modelRateLimitCalls = append(r.modelRateLimitCalls, scope)
+	return nil
+}
+
+func (r *compatExplicitFailureRepo) SetRateLimited(_ context.Context, _ int64, _ time.Time) error {
+	r.rateCalls++
+	return nil
+}
+
+func (r *compatExplicitFailureRepo) UpdateExtra(_ context.Context, _ int64, _ map[string]any) error {
+	return nil
+}
+
+func (r *compatExplicitFailureRepo) SetError(_ context.Context, _ int64, _ string) error {
+	r.setErrCalls++
+	return nil
+}
+
+func (r *compatExplicitFailureRepo) SetTempUnschedulable(_ context.Context, _ int64, _ time.Time, _ string) error {
+	r.tempCalls++
+	return nil
+}
+
+func runCompatExplicitFailureTest(t *testing.T, svc *OpenAIGatewayService, c *gin.Context, account *Account, protocol, body string) error {
+	t.Helper()
+	resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}, "Retry-After": {"1"}}, Body: io.NopCloser(strings.NewReader(body))}
+	defer resp.Body.Close()
+	var err error
+	switch protocol {
+	case "chat":
+		_, err = svc.handleChatStreamingResponse(context.Background(), resp, c, account, "alias", "billing", "upstream-model", time.Now(), 1, false)
+	case "messages":
+		_, err = svc.handleAnthropicStreamingResponse(context.Background(), resp, c, account, "alias", "billing", "upstream-model", time.Now())
+	case "raw":
+		_, err = svc.streamRawChatCompletions(context.Background(), c, resp, account, "alias", "billing", "upstream-model", nil, nil, time.Now(), 1, knownOpenAIImageIntent(false))
+	case "chat-buffered":
+		_, err = svc.handleChatBufferedStreamingResponse(resp, c, account, "alias", "billing", "upstream-model", time.Now(), false)
+	case "messages-buffered":
+		_, err = svc.handleAnthropicBufferedStreamingResponse(resp, c, account, "alias", "billing", "upstream-model", time.Now())
+	}
+	return err
+}
+
+func TestCompatExplicitFailureHTTPStatus(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, protocol := range []string{"chat", "messages", "raw", "chat-buffered", "messages-buffered"} {
+		for _, status := range []int{403, 429, 503} {
+			for _, started := range []bool{false, true} {
+				if started && strings.HasSuffix(protocol, "buffered") {
+					continue
+				}
+				t.Run(fmt.Sprintf("%s/%d/started=%t", protocol, status, started), func(t *testing.T) {
+					repo := &compatExplicitFailureRepo{}
+					svc := &OpenAIGatewayService{rateLimitService: NewRateLimitService(repo, nil, &config.Config{}, nil, nil)}
+					account := &Account{ID: 9981, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
+					rec := httptest.NewRecorder()
+					c, _ := gin.CreateTestContext(rec)
+					c.Request = httptest.NewRequest(http.MethodPost, "/v1/compat", nil)
+					if started {
+						c.Writer.WriteString("partial\n")
+						c.Writer.Flush()
+					}
+					failed := fmt.Sprintf(`data: {"type":"response.failed","response":{"status":"failed","error":{"status_code":%d,"type":"invalid_prompt","code":"invalid_prompt","message":"explicit upstream failure"}}}`+"\n\n", status)
+					bare := `data: {"type":"error","code":"invalid_prompt","message":"preliminary rejection"}` + "\n\n"
+					err := runCompatExplicitFailureTest(t, svc, c, account, protocol, bare+failed+failed)
+					require.Error(t, err)
+					var failover *UpstreamFailoverError
+					if !started {
+						require.ErrorAs(t, err, &failover)
+						require.Equal(t, status, failover.StatusCode)
+						require.Empty(t, rec.Body.String())
+					} else {
+						require.False(t, errors.As(err, &failover))
+						require.Equal(t, 1, strings.Count(rec.Body.String(), "explicit upstream failure"))
+						require.NotContains(t, rec.Body.String(), "preliminary rejection")
+					}
+					if status == 403 {
+						require.Equal(t, 1, repo.setErrCalls)
+					}
+					if status == 429 {
+						require.Equal(t, 1, repo.rateCalls)
+					}
+					if status == 503 {
+						require.False(t, svc.isOpenAIAccountModelRuntimeBlocked(account, "upstream-model"), "one terminal must count as one failure")
+						svc.handleOpenAIAccountUpstreamError(context.Background(), account, status, http.Header{}, []byte(`{"error":{"message":"upstream failure"}}`), "upstream-model")
+						require.True(t, svc.isOpenAIAccountModelRuntimeBlocked(account, "upstream-model"))
+						require.False(t, svc.isOpenAIAccountModelRuntimeBlocked(account, "alias"))
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestCompatFailureWithoutExplicitStatusPreservesPolicy(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, protocol := range []string{"chat", "messages", "raw", "chat-buffered", "messages-buffered"} {
+		for _, statusField := range []string{"", `,"status_code":399`, `,"status_code":600`, `,"status_code":"403"`, `,"status_code":null`} {
+			t.Run(protocol+"/"+statusField, func(t *testing.T) {
+				repo := &compatExplicitFailureRepo{}
+				svc := &OpenAIGatewayService{rateLimitService: NewRateLimitService(repo, nil, &config.Config{}, nil, nil)}
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/compat", nil)
+				payload := `data: {"type":"response.failed","response":{"status":"failed","error":{"type":"invalid_prompt","code":"invalid_prompt","message":"request rejected by safety policy"` + statusField + `}}}` + "\n\n"
+				err := runCompatExplicitFailureTest(t, svc, c, &Account{ID: 9983, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}, protocol, payload)
+				require.Error(t, err)
+				var failover *UpstreamFailoverError
+				require.False(t, errors.As(err, &failover))
+				require.Zero(t, repo.setErrCalls)
+				require.Zero(t, repo.tempCalls)
+				require.Empty(t, repo.modelRateLimitCalls)
+				require.Contains(t, rec.Body.String(), "request rejected by safety policy")
+			})
+		}
+		t.Run(protocol+"/bare-error-eof", func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/compat", nil)
+			err := runCompatExplicitFailureTest(t, &OpenAIGatewayService{}, c, &Account{ID: 9984, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}, protocol, `data: {"type":"error","code":"invalid_prompt","message":"request rejected by safety policy"}`+"\n\n")
+			require.Error(t, err)
+			var failover *UpstreamFailoverError
+			require.False(t, errors.As(err, &failover))
+			require.Contains(t, rec.Body.String(), "request rejected by safety policy")
+		})
+	}
+}
+
+func TestCompatBareErrorFallbackWithoutExplicitStatus(t *testing.T) {
+	for _, protocol := range []string{"chat", "messages", "raw", "chat-buffered", "messages-buffered"} {
+		t.Run(protocol, func(t *testing.T) {
+			bare := `data: {"type":"error","code":"invalid_prompt","message":"original rejection"}` + "\n\n"
+			run := func(body string) (bool, int, string) {
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/compat", nil)
+				err := runCompatExplicitFailureTest(t, &OpenAIGatewayService{}, c, &Account{ID: 9986, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}, protocol, body)
+				require.Error(t, err)
+				var failover *UpstreamFailoverError
+				retry := errors.As(err, &failover)
+				status := rec.Code
+				if retry {
+					status = failover.StatusCode
+				}
+				return retry, status, rec.Body.String()
+			}
+			expectedRetry, expectedStatus, _ := run(bare)
+			for _, field := range []string{"", `,"status_code":399`, `,"status_code":null`} {
+				retry, status, body := run(bare + `data: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"later failure"` + field + `}}}` + "\n\n")
+				require.Equal(t, expectedRetry, retry)
+				require.Equal(t, expectedStatus, status)
+				if !retry {
+					require.Contains(t, body, "original rejection")
+				}
+			}
+		})
+	}
+}
+
+func TestCompatExplicitFailureConfigured503ModelScope(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, protocol := range []string{"chat", "messages", "raw", "chat-buffered", "messages-buffered"} {
+		for _, keywords := range [][]any{{}, {"explicit upstream failure"}} {
+			for _, started := range []bool{false, true} {
+				if started && strings.HasSuffix(protocol, "buffered") {
+					continue
+				}
+				t.Run(fmt.Sprintf("%s/keywords=%d/started=%t", protocol, len(keywords), started), func(t *testing.T) {
+					repo := &compatExplicitFailureRepo{}
+					svc := &OpenAIGatewayService{rateLimitService: NewRateLimitService(repo, nil, &config.Config{}, nil, nil)}
+					account := &Account{ID: 9985, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{
+						"temp_unschedulable_enabled": true,
+						"temp_unschedulable_rules":   []any{map[string]any{"error_code": float64(503), "keywords": keywords, "duration_minutes": float64(10)}},
+					}}
+					rec := httptest.NewRecorder()
+					c, _ := gin.CreateTestContext(rec)
+					c.Request = httptest.NewRequest(http.MethodPost, "/v1/compat", nil)
+					if started {
+						c.Writer.WriteString("partial\n")
+						c.Writer.Flush()
+					}
+					failed := `data: {"type":"response.failed","response":{"status":"failed","error":{"status_code":503,"type":"invalid_prompt","message":"explicit upstream failure"}}}` + "\n\n"
+					err := runCompatExplicitFailureTest(t, svc, c, account, protocol, failed+failed)
+					require.Error(t, err)
+					var failover *UpstreamFailoverError
+					if !started {
+						require.ErrorAs(t, err, &failover)
+						require.Equal(t, 503, failover.StatusCode)
+						require.Empty(t, rec.Body.String())
+					} else {
+						require.False(t, errors.As(err, &failover))
+						require.Equal(t, 1, strings.Count(rec.Body.String(), "explicit upstream failure"))
+					}
+					require.Equal(t, []string{"upstream-model"}, repo.modelRateLimitCalls)
+					require.Zero(t, repo.tempCalls)
+					require.Zero(t, repo.setErrCalls)
+				})
+			}
+		}
+	}
+}
+
+func TestCompatExplicitFailurePassthroughRule(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, protocol := range []string{"chat", "messages", "raw", "chat-buffered", "messages-buffered"} {
+		for _, started := range []bool{false, true} {
+			if started && strings.HasSuffix(protocol, "buffered") {
+				continue
+			}
+			t.Run(fmt.Sprintf("%s/started=%t", protocol, started), func(t *testing.T) {
+				svc := &OpenAIGatewayService{}
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/compat", nil)
+				rules := &ErrorPassthroughService{}
+				rules.setLocalCache([]*model.ErrorPassthroughRule{newNonFailoverPassthroughRule(400, "explicit upstream failure", 418, "mapped failure")})
+				BindErrorPassthroughService(c, rules)
+				if started {
+					c.Writer.WriteString("partial\n")
+					c.Writer.Flush()
+				}
+				err := runCompatExplicitFailureTest(t, svc, c, &Account{ID: 9982, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}, protocol, `data: {"type":"response.failed","response":{"status":"failed","error":{"status_code":400,"type":"invalid_request_error","message":"explicit upstream failure"}}}`+"\n\n")
+				require.Error(t, err)
+				var failover *UpstreamFailoverError
+				require.False(t, errors.As(err, &failover))
+				require.Contains(t, rec.Body.String(), "mapped failure")
+				if !started {
+					require.Equal(t, 418, rec.Code)
+				}
+			})
+		}
+	}
 }
 
 func TestForwardAsChatCompletions_ResponsesSupportedFallsBackWhenStructuredInputRequiresString(t *testing.T) {

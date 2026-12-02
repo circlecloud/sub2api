@@ -437,6 +437,8 @@ gateway:
     # 调度与粘连参数
     lb_top_k: 7
     sticky_session_ttl_seconds: 3600
+    # 粘性账号实时抢槽失败后的动作：wait / switch_account / exceed_concurrency
+    sticky_session_no_slot_action: wait
     # 会话哈希迁移兼容开关：新 key 未命中时回退读取旧 SHA-256 key
     session_hash_read_old_fallback: true
     # 会话哈希迁移兼容开关：写入时双写旧 SHA-256 key（短 TTL）

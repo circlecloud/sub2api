@@ -34,6 +34,38 @@ vi.mock("@/api", () => ({
 
 
 
+vi.mock("vue-i18n", async () => {
+  const actual = await vi.importActual<typeof import("vue-i18n")>("vue-i18n");
+  const { default: enLocale } = await import("@/i18n/locales/en");
+  const resolvedLocaleKeys = new Set([
+    "admin.excelDashboard.title",
+    "admin.settings.openaiRectifier.responseHeaderPhaseTitle",
+    "admin.settings.openaiRectifier.firstTokenPhaseTitle",
+    "admin.settings.openaiRectifier.phaseEnabledLabel",
+    "admin.settings.openaiStickySessionNoSlotAction.label",
+    "admin.settings.openaiStickySessionNoSlotAction.hint",
+    "admin.settings.openaiStickySessionNoSlotAction.optionWait",
+    "admin.settings.openaiStickySessionNoSlotAction.optionSwitchAccount",
+    "admin.settings.openaiStickySessionNoSlotAction.optionExceedConcurrency",
+  ]);
+  const resolveLocaleKey = (key: string): unknown =>
+    key.split(".").reduce<unknown>((value, segment) => {
+      if (!value || typeof value !== "object") return undefined;
+      return (value as Record<string, unknown>)[segment];
+    }, enLocale);
+
+  return {
+    ...actual,
+    useI18n: () => ({
+      locale: { value: 'en' },
+      t: (key: string) => {
+        if (!resolvedLocaleKeys.has(key)) return key;
+        const resolved = resolveLocaleKey(key);
+        return typeof resolved === "string" ? resolved : key;
+      },
+    }),
+  };
+});
 
 
 const ToggleStub = defineComponent({

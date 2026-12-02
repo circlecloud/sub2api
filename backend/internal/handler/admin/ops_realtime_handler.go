@@ -180,6 +180,46 @@ func isOpsRealtimeRequestCanceled(c *gin.Context, err error) bool {
 	return strings.Contains(err.Error(), "canceling statement due to user request")
 }
 
+
+
+
+func parseOpsExplicitIncludeAccount(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseOpsWarmPoolIncludeAccount(c *gin.Context, groupID *int64) bool {
+	if c != nil {
+		if _, exists := c.GetQuery("include_account"); exists {
+			return parseOpsExplicitIncludeAccount(c.Query("include_account"))
+		}
+	}
+	return groupID != nil && *groupID > 0
+}
+
+func parseOpsWarmPoolAccountState(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", "ready", "probing", "cooling", "network_error", "idle":
+		return strings.ToLower(strings.TrimSpace(v))
+	default:
+		return ""
+	}
+}
+
+func shouldPaginateOpsWarmPoolReadyList(c *gin.Context, includeAccount, accountsOnly bool, accountState string) (page, pageSize int, ok bool) {
+	if c == nil || !includeAccount || !accountsOnly || !strings.EqualFold(strings.TrimSpace(accountState), "ready") {
+		return 0, 0, false
+	}
+	if strings.TrimSpace(c.Query("page")) == "" && strings.TrimSpace(c.Query("page_size")) == "" && strings.TrimSpace(c.Query("limit")) == "" {
+		return 0, 0, false
+	}
+	page, pageSize = response.ParsePagination(c)
+	return page, pageSize, true
+}
 func parseOpsRealtimeWindow(v string) (time.Duration, string, bool) {
 	switch strings.ToLower(strings.TrimSpace(v)) {
 	case "", "1min", "1m":

@@ -21,7 +21,7 @@ func TestApplyCodexOAuthTransform_ToolContinuationPreservesInput(t *testing.T) {
 		"tool_choice": "auto",
 	}
 
-	applyCodexOAuthTransform(reqBody, false, false)
+	applyCodexOAuthTransform(reqBody, false, false, false)
 
 	// 未显式设置 store=true，默认为 false。
 	store, ok := reqBody["store"].(bool)
@@ -88,7 +88,7 @@ func TestApplyCodexOAuthTransform_ToolContinuationPreservesNativeMessageAndReaso
 		"tool_choice": "auto",
 	}
 
-	applyCodexOAuthTransform(reqBody, false, false)
+	applyCodexOAuthTransform(reqBody, false, false, false)
 
 	input, ok := reqBody["input"].([]any)
 	require.True(t, ok)
@@ -113,7 +113,7 @@ func TestApplyCodexOAuthTransform_ToolContinuationNormalizesToolReferenceIDsOnly
 		"tool_choice": "auto",
 	}
 
-	applyCodexOAuthTransform(reqBody, false, false)
+	applyCodexOAuthTransform(reqBody, false, false, false)
 
 	input, ok := reqBody["input"].([]any)
 	require.True(t, ok)
@@ -267,7 +267,7 @@ func TestApplyCodexOAuthTransform_ToolSearchOutputPreservesCallID(t *testing.T) 
 		},
 	}
 
-	applyCodexOAuthTransform(reqBody, false, false)
+	applyCodexOAuthTransform(reqBody, false, false, false)
 
 	input, ok := reqBody["input"].([]any)
 	require.True(t, ok)
@@ -288,7 +288,7 @@ func TestApplyCodexOAuthTransform_CustomAndMCPToolOutputsPreserveCallID(t *testi
 		},
 	}
 
-	applyCodexOAuthTransform(reqBody, false, false)
+	applyCodexOAuthTransform(reqBody, false, false, false)
 
 	input, ok := reqBody["input"].([]any)
 	require.True(t, ok)
@@ -436,7 +436,7 @@ func TestApplyCodexOAuthTransform_ConvertsToolRoleMessageToFunctionCallOutput(t 
 		},
 	}
 
-	applyCodexOAuthTransform(reqBody, true, false)
+	applyCodexOAuthTransform(reqBody, true, false, false)
 
 	input, ok := reqBody["input"].([]any)
 	require.True(t, ok)
@@ -465,7 +465,7 @@ func TestApplyCodexOAuthTransform_StringifiesNonStringMessageContentText(t *test
 		},
 	}
 
-	applyCodexOAuthTransform(reqBody, true, false)
+	applyCodexOAuthTransform(reqBody, true, false, false)
 
 	input, ok := reqBody["input"].([]any)
 	require.True(t, ok)
@@ -555,7 +555,7 @@ func TestApplyCodexOAuthTransform_DowngradesUnknownToolChoice(t *testing.T) {
 		"tool_choice": map[string]any{"type": "custom"},
 	}
 
-	applyCodexOAuthTransform(reqBody, true, false)
+	applyCodexOAuthTransform(reqBody, true, false, false)
 
 	require.Equal(t, "auto", reqBody["tool_choice"])
 }
@@ -569,7 +569,7 @@ func TestApplyCodexOAuthTransform_PreservesKnownToolChoice(t *testing.T) {
 		"tool_choice": map[string]any{"type": "custom"},
 	}
 
-	applyCodexOAuthTransform(reqBody, true, false)
+	applyCodexOAuthTransform(reqBody, true, false, false)
 
 	choice, ok := reqBody["tool_choice"].(map[string]any)
 	require.True(t, ok)
@@ -588,7 +588,7 @@ func TestApplyCodexOAuthTransform_NormalizesLegacyFunctionToolChoice(t *testing.
 		},
 	}
 
-	applyCodexOAuthTransform(reqBody, true, false)
+	applyCodexOAuthTransform(reqBody, true, false, false)
 
 	choice, ok := reqBody["tool_choice"].(map[string]any)
 	require.True(t, ok)
@@ -609,7 +609,7 @@ func TestApplyCodexOAuthTransform_DowngradesMissingFunctionToolChoice(t *testing
 		},
 	}
 
-	applyCodexOAuthTransform(reqBody, true, false)
+	applyCodexOAuthTransform(reqBody, true, false, false)
 
 	require.Equal(t, "auto", reqBody["tool_choice"])
 }
@@ -623,7 +623,7 @@ func TestApplyCodexOAuthTransform_AddsFallbackNameForFunctionCallInput(t *testin
 		},
 	}
 
-	applyCodexOAuthTransform(reqBody, true, false)
+	applyCodexOAuthTransform(reqBody, true, false, false)
 
 	input, ok := reqBody["input"].([]any)
 	require.True(t, ok)
@@ -643,7 +643,7 @@ func TestApplyCodexOAuthTransform_PreservesFunctionCallInputName(t *testing.T) {
 		},
 	}
 
-	applyCodexOAuthTransform(reqBody, true, false)
+	applyCodexOAuthTransform(reqBody, true, false, false)
 
 	input, ok := reqBody["input"].([]any)
 	require.True(t, ok)
@@ -667,7 +667,7 @@ func TestApplyCodexOAuthTransform_PreservesMCPToolCallIDAndName(t *testing.T) {
 		},
 	}
 
-	applyCodexOAuthTransform(reqBody, true, false)
+	applyCodexOAuthTransform(reqBody, true, false, false)
 
 	input, ok := reqBody["input"].([]any)
 	require.True(t, ok)
@@ -698,7 +698,7 @@ func TestApplyCodexOAuthTransform_ExplicitStoreFalsePreserved(t *testing.T) {
 		"tool_choice": "auto",
 	}
 
-	applyCodexOAuthTransform(reqBody, false, false)
+	applyCodexOAuthTransform(reqBody, false, false, false)
 
 	store, ok := reqBody["store"].(bool)
 	require.True(t, ok)
@@ -717,7 +717,7 @@ func TestApplyCodexOAuthTransform_ExplicitStoreTrueForcedFalse(t *testing.T) {
 		"tool_choice": "auto",
 	}
 
-	applyCodexOAuthTransform(reqBody, false, false)
+	applyCodexOAuthTransform(reqBody, false, false, false)
 
 	store, ok := reqBody["store"].(bool)
 	require.True(t, ok)
@@ -731,7 +731,7 @@ func TestApplyCodexOAuthTransform_CompactForcesNonStreaming(t *testing.T) {
 		"stream": true,
 	}
 
-	result := applyCodexOAuthTransform(reqBody, true, true)
+	result := applyCodexOAuthTransform(reqBody, true, true, false)
 
 	_, hasStore := reqBody["store"]
 	require.False(t, hasStore)
@@ -750,7 +750,7 @@ func TestApplyCodexOAuthTransform_NonContinuationDefaultsStoreFalseAndStripsIDs(
 		},
 	}
 
-	applyCodexOAuthTransform(reqBody, false, false)
+	applyCodexOAuthTransform(reqBody, false, false, false)
 
 	store, ok := reqBody["store"].(bool)
 	require.True(t, ok)
@@ -799,7 +799,7 @@ func TestApplyCodexOAuthTransform_NormalizeCodexTools_PreservesResponsesFunction
 		},
 	}
 
-	applyCodexOAuthTransform(reqBody, false, false)
+	applyCodexOAuthTransform(reqBody, false, false, false)
 
 	tools, ok := reqBody["tools"].([]any)
 	require.True(t, ok)
@@ -1421,7 +1421,7 @@ func TestApplyCodexOAuthTransform_EmptyInput(t *testing.T) {
 		"input": []any{},
 	}
 
-	applyCodexOAuthTransform(reqBody, false, false)
+	applyCodexOAuthTransform(reqBody, false, false, false)
 
 	input, ok := reqBody["input"].([]any)
 	require.True(t, ok)
@@ -1496,7 +1496,7 @@ func TestApplyCodexOAuthTransform_PreservesBareSparkModel(t *testing.T) {
 		"input": []any{},
 	}
 
-	result := applyCodexOAuthTransform(reqBody, false, false)
+	result := applyCodexOAuthTransform(reqBody, false, false, false)
 
 	require.Equal(t, "gpt-5.3-codex-spark", reqBody["model"])
 	require.Equal(t, "gpt-5.3-codex-spark", result.NormalizedModel)
@@ -1511,7 +1511,7 @@ func TestApplyCodexOAuthTransform_TrimmedModelWithoutPolicyRewrite(t *testing.T)
 		"input": []any{},
 	}
 
-	result := applyCodexOAuthTransform(reqBody, false, false)
+	result := applyCodexOAuthTransform(reqBody, false, false, false)
 
 	require.Equal(t, "gpt-5.3-codex-spark", reqBody["model"])
 	require.Equal(t, "gpt-5.3-codex-spark", result.NormalizedModel)
@@ -1526,7 +1526,7 @@ func TestApplyCodexOAuthTransform_CodexCLI_PreservesExistingInstructions(t *test
 		"instructions": "existing instructions",
 	}
 
-	result := applyCodexOAuthTransform(reqBody, true, false) // isCodexCLI=true
+	result := applyCodexOAuthTransform(reqBody, true, false, false) // isCodexCLI=true
 
 	instructions, ok := reqBody["instructions"].(string)
 	require.True(t, ok)
@@ -1543,7 +1543,7 @@ func TestApplyCodexOAuthTransform_CodexCLI_SuppliesDefaultWhenEmpty(t *testing.T
 		// 没有 instructions 字段
 	}
 
-	result := applyCodexOAuthTransform(reqBody, true, false) // isCodexCLI=true
+	result := applyCodexOAuthTransform(reqBody, true, false, false) // isCodexCLI=true
 
 	instructions, ok := reqBody["instructions"].(string)
 	require.True(t, ok)
@@ -1557,7 +1557,7 @@ func TestApplyCodexOAuthTransform_GPT55SuppliesModelSpecificInstructions(t *test
 		"instructions": "   ",
 	}
 
-	result := applyCodexOAuthTransform(reqBody, true, false)
+	result := applyCodexOAuthTransform(reqBody, true, false, false)
 
 	instructions, ok := reqBody["instructions"].(string)
 	require.True(t, ok)
@@ -1588,7 +1588,7 @@ func TestApplyCodexOAuthTransform_NonCodexCLI_PreservesExistingInstructions(t *t
 		"instructions": "old instructions",
 	}
 
-	applyCodexOAuthTransform(reqBody, false, false) // isCodexCLI=false
+	applyCodexOAuthTransform(reqBody, false, false, false) // isCodexCLI=false
 
 	instructions, ok := reqBody["instructions"].(string)
 	require.True(t, ok)
@@ -1597,7 +1597,7 @@ func TestApplyCodexOAuthTransform_NonCodexCLI_PreservesExistingInstructions(t *t
 
 func TestApplyCodexOAuthTransform_StringInputConvertedToArray(t *testing.T) {
 	reqBody := map[string]any{"model": "gpt-5.4", "input": "Hello, world!"}
-	result := applyCodexOAuthTransform(reqBody, false, false)
+	result := applyCodexOAuthTransform(reqBody, false, false, false)
 	require.True(t, result.Modified)
 	input, ok := reqBody["input"].([]any)
 	require.True(t, ok)
@@ -1611,7 +1611,7 @@ func TestApplyCodexOAuthTransform_StringInputConvertedToArray(t *testing.T) {
 
 func TestApplyCodexOAuthTransform_EmptyStringInputBecomesEmptyArray(t *testing.T) {
 	reqBody := map[string]any{"model": "gpt-5.4", "input": ""}
-	result := applyCodexOAuthTransform(reqBody, false, false)
+	result := applyCodexOAuthTransform(reqBody, false, false, false)
 	require.True(t, result.Modified)
 	input, ok := reqBody["input"].([]any)
 	require.True(t, ok)
@@ -1620,7 +1620,7 @@ func TestApplyCodexOAuthTransform_EmptyStringInputBecomesEmptyArray(t *testing.T
 
 func TestApplyCodexOAuthTransform_WhitespaceStringInputBecomesEmptyArray(t *testing.T) {
 	reqBody := map[string]any{"model": "gpt-5.4", "input": "   "}
-	result := applyCodexOAuthTransform(reqBody, false, false)
+	result := applyCodexOAuthTransform(reqBody, false, false, false)
 	require.True(t, result.Modified)
 	input, ok := reqBody["input"].([]any)
 	require.True(t, ok)
@@ -1633,7 +1633,7 @@ func TestApplyCodexOAuthTransform_StringInputWithToolsField(t *testing.T) {
 		"input": "Run the tests",
 		"tools": []any{map[string]any{"type": "function", "name": "bash"}},
 	}
-	applyCodexOAuthTransform(reqBody, false, false)
+	applyCodexOAuthTransform(reqBody, false, false, false)
 	input, ok := reqBody["input"].([]any)
 	require.True(t, ok)
 	require.Len(t, input, 1)
@@ -1842,7 +1842,7 @@ func TestApplyCodexOAuthTransform_StripsPromptCacheRetention(t *testing.T) {
 		},
 	}
 
-	applyCodexOAuthTransform(reqBody, false, false)
+	applyCodexOAuthTransform(reqBody, false, false, false)
 
 	_, stillThere := reqBody["prompt_cache_retention"]
 	require.False(t, stillThere,
@@ -1865,7 +1865,7 @@ func TestApplyCodexOAuthTransform_StripsChatGPTInternalUnsupportedFields(t *test
 		},
 	}
 
-	result := applyCodexOAuthTransform(reqBody, true, false)
+	result := applyCodexOAuthTransform(reqBody, true, false, false)
 
 	require.True(t, result.Modified)
 	for _, field := range openAIChatGPTInternalUnsupportedFields {
@@ -1922,7 +1922,7 @@ func TestApplyCodexOAuthTransform_ExtractsSystemMessages(t *testing.T) {
 		},
 	}
 
-	result := applyCodexOAuthTransform(reqBody, false, false)
+	result := applyCodexOAuthTransform(reqBody, false, false, false)
 
 	require.True(t, result.Modified)
 
@@ -1959,7 +1959,7 @@ func TestApplyCodexOAuthTransform_JsonObjectKeepsJsonInstructionInInput(t *testi
 		},
 	}
 
-	result := applyCodexOAuthTransform(reqBody, false, false)
+	result := applyCodexOAuthTransform(reqBody, false, false, false)
 
 	require.True(t, result.Modified)
 	instructions, ok := reqBody["instructions"].(string)

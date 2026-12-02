@@ -260,6 +260,36 @@ func TestProfitControlSchedulerFiltersCandidates(t *testing.T) {
 	})
 }
 
+func TestListOpenAIAccountsForSchedule_PreservesOrdinaryEagerProfitFiltering(t *testing.T) {
+	now := time.Now()
+	groupID := int64(8)
+	cheap := profitControlTestAccountWithRate(upstreamCostTestAccount(11, UpstreamBillingProbeStatusOK, 0.3, now.Add(-time.Minute), 30*time.Minute), 0.3)
+	expensive := profitControlTestAccountWithRate(upstreamCostTestAccount(12, UpstreamBillingProbeStatusOK, 0.8, now.Add(-time.Minute), 30*time.Minute), 0.8)
+	invalidRate := upstreamCostTestOAuthAccount(13)
+	for _, account := range []*Account{cheap, expensive, invalidRate} {
+		account.Status = StatusActive
+		account.Schedulable = true
+	}
+	svc := &OpenAIGatewayService{
+		accountRepo: schedulerTestOpenAIAccountRepo{accounts: []Account{*cheap, *expensive, *invalidRate}},
+		cfg:         &config.Config{},
+	}
+	ctx := profitControlTestCtx(profitControlTestGroup(groupID, 0.5, 0))
+	ctx = svc.withOpenAIProfitControlGate(ctx, &groupID)
+	req := OpenAIAccountScheduleRequest{GroupID: &groupID, Platform: PlatformOpenAI}
+
+	accounts, err := svc.listOpenAIAccountsForSchedule(ctx, req)
+	require.NoError(t, err)
+	require.Len(t, accounts, 1)
+	require.Equal(t, cheap.ID, accounts[0].ID)
+
+	accounts, err = svc.listOpenAIAccountsForScheduleWithOptions(ctx, req, openAIInterfaceAccountListOptions{
+		preserveSchedulerFilterCandidates: true,
+	})
+	require.NoError(t, err)
+	require.ElementsMatch(t, []int64{cheap.ID, expensive.ID, invalidRate.ID}, []int64{accounts[0].ID, accounts[1].ID, accounts[2].ID})
+}
+
 func TestValidateProfitControlConfig(t *testing.T) {
 	require.NoError(t, ValidateProfitControlConfig(PlatformAnthropic, false, 0, 0))
 	for _, platform := range []string{PlatformOpenAI, PlatformAnthropic, PlatformGemini, PlatformGrok, PlatformAntigravity} {

@@ -209,6 +209,7 @@ type SystemSettings struct {
 	BackendModeEnabled bool `json:"backend_mode_enabled"`
 
 	// Gateway forwarding behavior
+	ConnectionPoolGroupSharingEnabled      bool   `json:"connection_pool_group_sharing_enabled"`
 	OpenAITTFTMode                         string `json:"openai_ttft_mode"`
 	EnableFingerprintUnification           bool   `json:"enable_fingerprint_unification"`
 	EnableMetadataPassthrough              bool   `json:"enable_metadata_passthrough"`
@@ -235,6 +236,48 @@ type SystemSettings struct {
 	CodexCLIOnlyWhitelist                string `json:"codex_cli_only_whitelist"`
 	CodexCLIOnlyAllowAppServerClients    bool   `json:"codex_cli_only_allow_app_server_clients"`
 	CodexCLIOnlyEngineFingerprintSignals string `json:"codex_cli_only_engine_fingerprint_signals"`
+
+	EnableOpenAIStreamRectifier                 bool                                  `json:"enable_openai_stream_rectifier"`
+	EnableOpenAIStreamResponseHeaderRectifier   bool                                  `json:"enable_openai_stream_response_header_rectifier"`
+	EnableOpenAIStreamFirstTokenRectifier       bool                                  `json:"enable_openai_stream_first_token_rectifier"`
+	EnableOpenAIStreamRectifierAdaptive         bool                                  `json:"enable_openai_stream_rectifier_adaptive"`
+	OpenAIStreamRectifierAdaptive               OpenAIStreamRectifierAdaptiveSettings `json:"openai_stream_rectifier_adaptive"`
+	OpenAIStreamResponseHeaderRectifierTimeouts []int                                 `json:"openai_stream_response_header_rectifier_timeouts"`
+	OpenAIStreamFirstTokenRectifierTimeouts     []int                                 `json:"openai_stream_first_token_rectifier_timeouts"`
+	OpenAIUsageProbeMethod                      string                                `json:"openai_usage_probe_method"`
+	OpenAIImageStreamKeepaliveEnabled           bool                                  `json:"openai_image_stream_keepalive_enabled"`
+	OpenAIImageStreamKeepaliveIntervalSeconds   int                                   `json:"openai_image_stream_keepalive_interval_seconds"`
+	OpenAILoginImageRequestCooldownSeconds      int                                   `json:"openai_login_image_request_cooldown_seconds"`
+
+	// OpenAI sticky session and warm pool behavior
+	OpenAISchedulingMode                       string                               `json:"openai_scheduling_mode"`
+	OpenAISubscriptionPriorityResetEnabled     bool                                 `json:"openai_subscription_priority_reset_enabled"`
+	OpenAISubscriptionPriorityExpiryEnabled    bool                                 `json:"openai_subscription_priority_expiry_enabled"`
+	OpenAIStickySessionCapacityRatio           float64                              `json:"openai_sticky_session_capacity_ratio"`
+	OpenAIStickySessionTTLSeconds              int                                  `json:"openai_sticky_session_ttl_seconds"`
+	OpenAIStickySessionRenewalSeconds          int                                  `json:"openai_sticky_session_renewal_seconds"`
+	OpenAIStickySessionNoSlotAction            string                               `json:"openai_sticky_session_no_slot_action"`
+	OpenAIWarmPoolEnabled                      bool                                 `json:"openai_warm_pool_enabled"`
+	OpenAIWarmPoolBucketTargetSize             int                                  `json:"openai_warm_pool_bucket_target_size"`
+	OpenAIWarmPoolBucketRefillBelow            int                                  `json:"openai_warm_pool_bucket_refill_below"`
+	OpenAIWarmPoolBucketSyncFillMin            int                                  `json:"openai_warm_pool_bucket_sync_fill_min"`
+	OpenAIWarmPoolBucketEntryTTLSeconds        int                                  `json:"openai_warm_pool_bucket_entry_ttl_seconds"`
+	OpenAIWarmPoolBucketRefillCooldownSeconds  int                                  `json:"openai_warm_pool_bucket_refill_cooldown_seconds"`
+	OpenAIWarmPoolBucketRefillIntervalSeconds  int                                  `json:"openai_warm_pool_bucket_refill_interval_seconds"`
+	OpenAIWarmPoolGlobalTargetSize             int                                  `json:"openai_warm_pool_global_target_size"`
+	OpenAIWarmPoolGlobalRefillBelow            int                                  `json:"openai_warm_pool_global_refill_below"`
+	OpenAIWarmPoolGlobalEntryTTLSeconds        int                                  `json:"openai_warm_pool_global_entry_ttl_seconds"`
+	OpenAIWarmPoolGlobalRefillCooldownSeconds  int                                  `json:"openai_warm_pool_global_refill_cooldown_seconds"`
+	OpenAIWarmPoolGlobalRefillIntervalSeconds  int                                  `json:"openai_warm_pool_global_refill_interval_seconds"`
+	OpenAIWarmPoolNetworkErrorPoolSize         int                                  `json:"openai_warm_pool_network_error_pool_size"`
+	OpenAIWarmPoolNetworkErrorEntryTTLSeconds  int                                  `json:"openai_warm_pool_network_error_entry_ttl_seconds"`
+	OpenAIWarmPoolProbeMaxCandidates           int                                  `json:"openai_warm_pool_probe_max_candidates"`
+	OpenAIWarmPoolProbeConcurrency             int                                  `json:"openai_warm_pool_probe_concurrency"`
+	OpenAIWarmPoolProbeTimeoutSeconds          int                                  `json:"openai_warm_pool_probe_timeout_seconds"`
+	OpenAIWarmPoolProbeFailureCooldownSeconds  int                                  `json:"openai_warm_pool_probe_failure_cooldown_seconds"`
+	OpenAIWarmPoolStartupGroupIDs              []int64                              `json:"openai_warm_pool_startup_group_ids"`
+	OpenAIWarmPoolReleaseInactiveStartupGroups bool                                 `json:"openai_warm_pool_release_inactive_startup_groups"`
+	OpenAIChatImageObjectStorage               OpenAIChatImageObjectStorageSettings `json:"openai_chat_image_object_storage"`
 
 	// Web Search Emulation
 	WebSearchEmulationEnabled bool `json:"web_search_emulation_enabled"`
@@ -468,6 +511,78 @@ type LoginAgreementDocument struct {
 	ID        string `json:"id"`
 	Title     string `json:"title"`
 	ContentMD string `json:"content_md"`
+}
+
+// OpenAISettings OpenAI tab 专用设置 DTO
+// 包含 OpenAI 设置页字段及只读模型目录。
+type OpenAISettings struct {
+	OpenAIResponsesDeveloperPrefixModels []string                                  `json:"openai_responses_developer_prefix_models"`
+	OpenAIIntelligenceDetection          service.OpenAIIntelligenceDetectionConfig `json:"openai_intelligence_detection"`
+	OpenAIWebImageModelIDs               []string                                  `json:"openai_web_image_model_ids,omitempty"`
+
+	EnableOpenAIStreamRectifier                 bool                                     `json:"enable_openai_stream_rectifier"`
+	EnableOpenAIStreamResponseHeaderRectifier   bool                                     `json:"enable_openai_stream_response_header_rectifier"`
+	EnableOpenAIStreamFirstTokenRectifier       bool                                     `json:"enable_openai_stream_first_token_rectifier"`
+	EnableOpenAIStreamRectifierAdaptive         bool                                     `json:"enable_openai_stream_rectifier_adaptive"`
+	OpenAIStreamRectifierAdaptive               OpenAIStreamRectifierAdaptiveSettings    `json:"openai_stream_rectifier_adaptive"`
+	OpenAIStreamResponseHeaderRectifierTimeouts []int                                    `json:"openai_stream_response_header_rectifier_timeouts"`
+	OpenAIStreamFirstTokenRectifierTimeouts     []int                                    `json:"openai_stream_first_token_rectifier_timeouts"`
+	OpenAIUsageProbeMethod                      string                                   `json:"openai_usage_probe_method"`
+	OpenAIModelRouterBlock                      service.OpenAIModelRouterBlockConfig     `json:"openai_model_router_block"`
+	OpenAIHideGroupNameInErrors                 bool                                     `json:"openai_hide_group_name_in_errors"`
+	OpenAIExcelToolTransport                    service.OpenAIExcelToolTransportConfig   `json:"openai_excel_tool_transport"`
+	OpenAIExcelJSONRawFields                    service.OpenAIExcelJSONRawFieldsConfig   `json:"openai_excel_json_raw_fields"`
+	OpenAIExcelToolFilter                       service.OpenAIExcelToolFilterConfig      `json:"openai_excel_tool_filter"`
+	OpenAIExcelProtocolRepairEnabled            bool                                     `json:"openai_excel_protocol_repair_enabled"`
+	OpenAIExcelFastBillingEnabled               bool                                     `json:"openai_excel_fast_billing_enabled"`
+	OpenAIExcelFastBillingModels                []string                                 `json:"openai_excel_fast_billing_models"`
+	OpenAIExcelFreeModels                       []string                                 `json:"openai_excel_free_models"`
+	OpenAIExcelPaidModels                       []string                                 `json:"openai_excel_paid_models"`
+	OpenAIExcelContextCompactThreshold          int                                      `json:"openai_excel_context_compact_threshold"`
+	OpenAIExcelRetryIntervals                   []int                                    `json:"openai_excel_retry_intervals"`
+	OpenAIExcelRetryStatusCodes                 []int                                    `json:"openai_excel_retry_status_codes"`
+	OpenAIExcelRetrySSEErrorCodes               []string                                 `json:"openai_excel_retry_sse_error_codes"`
+	OpenAIExcelTempUnschedulableRules           []service.TempUnschedulableRule          `json:"openai_excel_temp_unschedulable_rules"`
+	OpenAIExcelBlankDeltaThreshold              int                                      `json:"openai_excel_blank_delta_threshold"`
+	OpenAIExcelBlankDeltaAction                 string                                   `json:"openai_excel_blank_delta_action"`
+	OpenAIImageStreamKeepaliveEnabled           bool                                     `json:"openai_image_stream_keepalive_enabled"`
+	OpenAIImageStreamKeepaliveIntervalSeconds   int                                      `json:"openai_image_stream_keepalive_interval_seconds"`
+	OpenAILoginImageRequestCooldownSeconds      int                                      `json:"openai_login_image_request_cooldown_seconds"`
+	OpenAIFreeModelIDs                          []string                                 `json:"openai_free_model_ids"`
+	OpenAIPaidModelIDs                          []string                                 `json:"openai_paid_model_ids"`
+	OpenAISchedulingMode                        string                                   `json:"openai_scheduling_mode"`
+	OpenAISubscriptionPriorityResetEnabled      bool                                     `json:"openai_subscription_priority_reset_enabled"`
+	OpenAISubscriptionPriorityExpiryEnabled     bool                                     `json:"openai_subscription_priority_expiry_enabled"`
+	OpenAIStickySessionCapacityRatio            float64                                  `json:"openai_sticky_session_capacity_ratio"`
+	OpenAIStickySessionTTLSeconds               int                                      `json:"openai_sticky_session_ttl_seconds"`
+	OpenAIStickySessionRenewalSeconds           int                                      `json:"openai_sticky_session_renewal_seconds"`
+	OpenAIStickySessionNoSlotAction             string                                   `json:"openai_sticky_session_no_slot_action"`
+	OpenAIWarmPoolEnabled                       bool                                     `json:"openai_warm_pool_enabled"`
+	OpenAIWarmPoolBucketTargetSize              int                                      `json:"openai_warm_pool_bucket_target_size"`
+	OpenAIWarmPoolBucketRefillBelow             int                                      `json:"openai_warm_pool_bucket_refill_below"`
+	OpenAIWarmPoolBucketSyncFillMin             int                                      `json:"openai_warm_pool_bucket_sync_fill_min"`
+	OpenAIWarmPoolBucketEntryTTLSeconds         int                                      `json:"openai_warm_pool_bucket_entry_ttl_seconds"`
+	OpenAIWarmPoolBucketRefillCooldownSeconds   int                                      `json:"openai_warm_pool_bucket_refill_cooldown_seconds"`
+	OpenAIWarmPoolBucketRefillIntervalSeconds   int                                      `json:"openai_warm_pool_bucket_refill_interval_seconds"`
+	OpenAIWarmPoolGlobalTargetSize              int                                      `json:"openai_warm_pool_global_target_size"`
+	OpenAIWarmPoolGlobalRefillBelow             int                                      `json:"openai_warm_pool_global_refill_below"`
+	OpenAIWarmPoolGlobalEntryTTLSeconds         int                                      `json:"openai_warm_pool_global_entry_ttl_seconds"`
+	OpenAIWarmPoolGlobalRefillCooldownSeconds   int                                      `json:"openai_warm_pool_global_refill_cooldown_seconds"`
+	OpenAIWarmPoolGlobalRefillIntervalSeconds   int                                      `json:"openai_warm_pool_global_refill_interval_seconds"`
+	OpenAIWarmPoolNetworkErrorPoolSize          int                                      `json:"openai_warm_pool_network_error_pool_size"`
+	OpenAIWarmPoolNetworkErrorEntryTTLSeconds   int                                      `json:"openai_warm_pool_network_error_entry_ttl_seconds"`
+	OpenAIWarmPoolProbeMaxCandidates            int                                      `json:"openai_warm_pool_probe_max_candidates"`
+	OpenAIWarmPoolProbeConcurrency              int                                      `json:"openai_warm_pool_probe_concurrency"`
+	OpenAIWarmPoolProbeTimeoutSeconds           int                                      `json:"openai_warm_pool_probe_timeout_seconds"`
+	OpenAIWarmPoolProbeFailureCooldownSeconds   int                                      `json:"openai_warm_pool_probe_failure_cooldown_seconds"`
+	OpenAIWarmPoolStartupGroupIDs               []int64                                  `json:"openai_warm_pool_startup_group_ids"`
+	OpenAIWarmPoolReleaseInactiveStartupGroups  bool                                     `json:"openai_warm_pool_release_inactive_startup_groups"`
+	OpenAIChatImageObjectStorage                OpenAIChatImageObjectStorageSettings     `json:"openai_chat_image_object_storage"`
+	OpenAIWebBackendModelMapping                OpenAIWebBackendModelMappingSettings     `json:"openai_web_backend_model_mapping"`
+	OpenAIWebBackendConfig                      OpenAIWebBackendConfigSettings           `json:"openai_web_backend_config"`
+	OpenAIImageBackendModelMapping              OpenAIImageBackendModelMappingSettings   `json:"openai_image_backend_model_mapping"`
+	OpenAIImageBackendConfig                    OpenAIImageBackendConfigSettings         `json:"openai_image_backend_config"`
+	OpenAIImageResponsesModelMapping            OpenAIImageResponsesModelMappingSettings `json:"openai_image_responses_model_mapping"`
 }
 
 // OverloadCooldownSettings 529过载冷却配置 DTO

@@ -582,8 +582,10 @@ func TestOpenAIImageSizeTierUnsupported(t *testing.T) {
 	chatOnly := newOpenAIImageSizeTestAccount(81094, 0)
 	chatOnly.Extra["openai_responses_supported"] = false
 	svc.accountRepo = schedulerTestOpenAIAccountRepo{accounts: []Account{chatOnly, lowOnly}}
+	_, unsupported = svc.OpenAIImageSizeTierUnsupported(context.Background(), &groupID, "gpt-5.4", "3840x2160", OpenAIEndpointCapabilityResponsesNative, "")
+	require.True(t, unsupported, "an unrestricted chat-only account cannot serve native Responses")
 	_, unsupported = svc.OpenAIImageSizeTierUnsupported(context.Background(), &groupID, "gpt-5.4", "3840x2160", OpenAIEndpointCapabilityResponses, "")
-	require.True(t, unsupported, "an unrestricted account without the Responses capability cannot serve the request")
+	require.False(t, unsupported, "ordinary Responses can use the chat compatibility bridge")
 	_, unsupported = svc.OpenAIImageSizeTierUnsupported(context.Background(), &groupID, "gpt-5.4", "3840x2160", OpenAIEndpointCapabilityChatCompletions, "")
 	require.False(t, unsupported)
 }

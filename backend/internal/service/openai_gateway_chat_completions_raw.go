@@ -316,6 +316,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		observer = beginUpstreamResponseModelObservation(c)
 	}
 	requestID := resp.Header.Get("x-request-id")
+	initialResponseHeaders := resp.Header.Clone()
 	writeStreamHeaders := s.newStreamHeaderWriter(c, resp.Header)
 	// Reuse the attempt clock installed at the actual upstream request.
 	firstByteTracker := streamResponseTiming(resp, startTime)
@@ -332,11 +333,21 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		}
 		flushPending = false
 	}
-	scanner := s.newUpstreamSSEScanner(&flushBeforeUpstreamRead{r: resp.Body, flush: flushToClient})
+	upstreamReader := &flushBeforeUpstreamRead{r: resp.Body, flush: flushToClient}
+	scanner := s.newUpstreamSSEScanner(s.filterUpstreamIDEEvents(ctx, upstreamReader, nil, false))
 	pendingLines := make([]string, 0, 8)
+	deferredErrorEventLines := make([]string, 0, 2)
+	currentSSEEventType := ""
 	refusalDetector := newOpenAIChatSilentRefusalDetector(requestBodyLen)
 	var terminal openAIRawStreamTerminalState
+	var streamFailoverErr *UpstreamFailoverError
+	var streamTerminalErr error
+	openAI429EffectHandled := false
+	grokErrorHandled := false
 
+	requestCanceled := func() bool {
+		return c != nil && c.Request != nil && c.Request.Context().Err() != nil
+	}
 	writeLine := func(line string) {
 		if clientDisconnected {
 			return
@@ -368,34 +379,171 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 			)
 		}
 	}
+	flushDeferredErrorEventLines := func() {
+		for _, deferred := range deferredErrorEventLines {
+			writeLine(deferred)
+		}
+		deferredErrorEventLines = deferredErrorEventLines[:0]
+	}
 
-	for scanner.Scan() {
-		line := scanner.Text()
+	processLineNow := func(line string) bool {
 		refusalDetector.ObserveSSELine(line)
+		if eventType, ok := extractOpenAISSEEventLine(line); ok {
+			currentSSEEventType = strings.ToLower(strings.TrimSpace(eventType))
+			if !openAIStreamClientOutputStarted(c, clientOutputStarted) && rawChatCompletionsSSETerminalErrorEventType(nil, currentSSEEventType) != "" {
+				deferredErrorEventLines = append(deferredErrorEventLines, line)
+				return false
+			}
+		}
+
 		if payload, ok := extractOpenAISSEDataLine(line); ok {
 			trimmedPayload := strings.TrimSpace(payload)
 			terminal.ObserveDataLine(trimmedPayload)
 			if trimmedPayload != "[DONE]" {
-				observer.ObserveOpenAI([]byte(payload), strings.TrimSpace(gjson.Get(payload, "type").String()))
+				payloadBytes := []byte(payload)
+				observer.ObserveOpenAI(payloadBytes, strings.TrimSpace(gjson.GetBytes(payloadBytes, "type").String()))
+				if originalModel != upstreamModel {
+					line = s.replaceModelInSSELine(line, upstreamModel, originalModel)
+				}
 				usageOnlyChunk := isOpenAIChatUsageOnlyStreamChunk(payload)
 				if u := extractCCStreamUsage(payload); u != nil {
 					usage = *u
 				}
+
+				streamErrorKind, terminalEventType := rawChatCompletionsSSEUpstreamError(payloadBytes, currentSSEEventType)
+				if streamErrorKind != "" {
+					message := extractOpenAISSEErrorMessage(payloadBytes)
+					if message == "" {
+						message = "OpenAI stream returned an upstream error event"
+					}
+					outputStarted := openAIStreamClientOutputStarted(c, clientOutputStarted)
+					if !requestCanceled() && !account.IsBasispointsExcelShadow() {
+						explicitPayload := []byte(openAICompatPayloadWithEventType(payload, terminalEventType))
+						if handled, failover := s.handleOpenAIExplicitStreamFailure(c, account, explicitPayload, message, initialResponseHeaders, upstreamModel, outputStarted, imageIntent); handled {
+							if failover != nil {
+								streamFailoverErr = failover
+								return true
+							}
+							status, errType, errMsg := http.StatusBadGateway, "upstream_error", message
+							if matchedStatus, matchedType, matchedMsg, matched := applyOpenAIStreamFailedErrorPassthroughRule(c, account.Platform, explicitPayload, message); matched {
+								status, errType = matchedStatus, matchedType
+								if matchedMsg != "" {
+									errMsg = matchedMsg
+								}
+								MarkResponseCommitted(c)
+							}
+							if !clientDisconnected {
+								if !outputStarted {
+									writeChatCompletionsError(c, status, errType, errMsg)
+								} else {
+									_, _ = fmt.Fprint(c.Writer, buildChatStreamErrorSSE(errType, errMsg))
+									c.Writer.Flush()
+								}
+							}
+							streamTerminalErr = fmt.Errorf("upstream response failed: %s", errMsg)
+							return true
+						}
+					}
+					if !outputStarted && !requestCanceled() && openAIStreamProtocolErrorEventShouldFailover(terminalEventType, payloadBytes, message) {
+						streamFailoverErr = s.newOpenAIStreamFailoverErrorWithHeadersAndImageIntent(
+							c,
+							account,
+							false,
+							initialResponseHeaders,
+							requestID,
+							payloadBytes,
+							message,
+						)
+						// Raw Chat Completions must expose the exact upstream SSE error
+						// payload to the handler's failover/passthrough state machine.
+						streamFailoverErr.ResponseBody = append([]byte(nil), payloadBytes...)
+						deferredErrorEventLines = deferredErrorEventLines[:0]
+						return true
+					}
+
+					if !requestCanceled() {
+						if account != nil && account.Platform == PlatformGrok && !grokErrorHandled {
+							statusCode := openAIStreamErrorStatusCode(payloadBytes, message)
+							if !ShouldRetryProxyPoolSwitchFailover(account, statusCode) {
+								s.handleGrokAccountUpstreamError(ctx, account, statusCode, initialResponseHeaders, payloadBytes)
+							}
+							grokErrorHandled = true
+						}
+						if account != nil && account.Platform == PlatformOpenAI && !openAI429EffectHandled {
+						}
+					}
+					s.recordOpenAIStreamUpstreamError(c, account, false, requestID, streamErrorKind, payloadBytes, message)
+					if streamTerminalErr == nil {
+						streamTerminalErr = fmt.Errorf("upstream response failed: %s", message)
+					}
+					flushDeferredErrorEventLines()
+				}
+
 				if firstTokenMs == nil && !usageOnlyChunk {
-					elapsed := int(time.Since(startTime).Milliseconds())
-					firstTokenMs = &elapsed
+					firstTokenMs, streamFirstEventMs = firstByteTracker.RecordOutputAt(time.Now())
+					SetOpsLatencyMs(c, OpsTimeToFirstTokenMsKey, int64(*firstTokenMs))
+					if streamFirstEventMs != nil {
+						SetOpsLatencyMs(c, OpsStreamFirstEventLatencyMsKey, int64(*streamFirstEventMs))
+					}
+					stopFirstEventGate()
+					// Output control interval differs from E-B; do not sample it.
 				}
 			}
 		}
 		line = applyRawChatCompletionsReasoningCompatSSELine(account, line)
 		line = stripEmptyChatToolCallIdentityFromSSELine(line)
 
-		line = s.replaceModelInSSELine(line, upstreamModel, originalModel)
+		if line == "" && len(deferredErrorEventLines) > 0 {
+			flushDeferredErrorEventLines()
+		}
 		writeLine(line)
+		if line == "" {
+			currentSSEEventType = ""
+		}
 		// 不逐行 flush：scanner 下次向上游读取前统一 flush（见 flushBeforeUpstreamRead）。
 		flushPending = true
+		return false
 	}
-	flushToClient()
+
+	pendingBareError := ""
+	flushPendingBareError := func() bool {
+		if pendingBareError == "" {
+			return false
+		}
+		line := pendingBareError
+		pendingBareError = ""
+		currentSSEEventType = "error"
+		stop := processLineNow(line)
+		if !stop {
+			processLineNow("")
+		}
+		return stop
+	}
+	processLine := func(line string) bool {
+		if payload, ok := extractOpenAISSEDataLine(line); ok && !account.IsBasispointsExcelShadow() {
+			normalized := openAICompatPayloadWithEventType(payload, currentSSEEventType)
+			if shouldDeferOpenAICompatBareError(normalized, openAIStreamClientOutputStarted(c, clientOutputStarted)) {
+				pendingBareError = line
+				return false
+			}
+			if strings.TrimSpace(payload) == "[DONE]" {
+				if flushPendingBareError() {
+					return true
+				}
+			} else if gjson.Get(normalized, "type").String() == "response.failed" {
+				if _, explicit := openAIExplicitStreamFailureStatus([]byte(normalized)); explicit {
+					pendingBareError = ""
+					deferredErrorEventLines = deferredErrorEventLines[:0]
+				} else if flushPendingBareError() {
+					return true
+				}
+			}
+		}
+		if pendingBareError != "" && line == "" {
+			return false
+		}
+		return processLineNow(line)
+	}
 
 	resultWithUsage := func() *OpenAIForwardResult {
 		return &OpenAIForwardResult{
@@ -413,6 +561,88 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 			Stream:                        true,
 			Duration:                      time.Since(startTime),
 			FirstTokenMs:                  firstTokenMs,
+			StreamFirstEventMs:            firstByteTracker.StreamEventLatency(),
+		}
+	}
+
+	var scanErr error
+	if !rectifierEnabled {
+		for scanner.Scan() {
+			if processLine(scanner.Text()) {
+				break
+			}
+		}
+		if streamFailoverErr == nil {
+			scanErr = scanner.Err()
+		}
+	} else {
+		type scanEvent struct {
+			line  string
+			err   error
+			flush chan struct{}
+		}
+		events := make(chan scanEvent, 16)
+		done := make(chan struct{})
+		sendEvent := func(ev scanEvent) bool {
+			select {
+			case events <- ev:
+				return true
+			case <-done:
+				return false
+			}
+		}
+		// 扫描协程只通知读取边界；Writer 和 flush 状态仍由当前协程独占。
+		upstreamReader.flush = func() {
+			flushed := make(chan struct{})
+			if sendEvent(scanEvent{flush: flushed}) {
+				select {
+				case <-flushed:
+				case <-done:
+				}
+			}
+		}
+		go func() {
+			defer close(events)
+			for scanner.Scan() {
+				stopFirstEventGate()
+				if !sendEvent(scanEvent{line: scanner.Text()}) {
+					return
+				}
+			}
+			if err := scanner.Err(); err != nil {
+				_ = sendEvent(scanEvent{err: err})
+			}
+		}()
+		defer close(done)
+		for scanErr == nil {
+			select {
+			case ev, ok := <-events:
+				if !ok {
+					goto scanComplete
+				}
+				if ev.flush != nil {
+					flushToClient()
+					close(ev.flush)
+					continue
+				}
+				if ev.err != nil {
+					scanErr = ev.err
+					break
+				}
+				if processLine(ev.line) {
+					goto scanComplete
+				}
+			case <-firstEventCh:
+				if firstTokenMs != nil {
+					continue
+				}
+				_ = resp.Body.Close()
+				return nil, s.newOpenAIStreamFirstTokenRectifierTimeoutError(ctx, c, account, rectifier, OpenAIStreamRectifierPhaseFirstToken)
+
+			case <-firstEventStoppedCh:
+				firstEventCh = nil
+				firstEventStoppedCh = nil
+			}
 		}
 	}
 
@@ -422,6 +652,9 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 			zap.Error(scanErr),
 			zap.String("request_id", requestID),
 		)
+	}
+	if streamTerminalErr != nil {
+		return resultWithUsage(), streamTerminalErr
 	}
 
 	// 客户端取消/断开后上游读失败与上游截断不可区分（取消会连带取消上游请求），
@@ -611,16 +844,4 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 		Stream:                        false,
 		Duration:                      time.Since(startTime),
 	}, nil
-}
-
-// buildOpenAIChatCompletionsURL 拼接上游 Chat Completions 端点 URL。
-//
-//   - base 已是 /chat/completions：原样返回
-//   - base 以 /v1 结尾：追加 /chat/completions
-//   - base 以其他版本段结尾（如 /v4）：追加 /chat/completions
-//   - 其他情况：追加 /v1/chat/completions
-//
-// 与 buildOpenAIResponsesURL 是姐妹函数。
-func buildOpenAIChatCompletionsURL(base string) string {
-	return buildOpenAIEndpointURL(base, "/v1/chat/completions")
 }

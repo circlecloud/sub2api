@@ -81,3 +81,28 @@ func performUpdateSettingsRequest(t *testing.T, router *gin.Engine, payload map[
 	require.NoError(t, json.Unmarshal(payloadBytes, &settings))
 	return settings
 }
+
+func performUpdateOpenAISettingsRequest(t *testing.T, router *gin.Engine, payload map[string]any) dto.OpenAISettings {
+	t.Helper()
+
+	body, err := json.Marshal(payload)
+	require.NoError(t, err)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/admin/settings/openai", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var resp response.Response
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, 0, resp.Code)
+
+	payloadBytes, err := json.Marshal(resp.Data)
+	require.NoError(t, err)
+
+	var settings dto.OpenAISettings
+	require.NoError(t, json.Unmarshal(payloadBytes, &settings))
+	return settings
+}

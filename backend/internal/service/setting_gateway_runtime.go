@@ -11,7 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"golang.org/x/sync/singleflight"
@@ -86,6 +86,41 @@ var accountSchedulingThresholdsSF singleflight.Group
 const accountSchedulingThresholdsCacheTTL = 60 * time.Second
 const accountSchedulingThresholdsErrorTTL = 5 * time.Second
 const accountSchedulingThresholdsDBTimeout = 5 * time.Second
+
+type OpenAIWarmPoolSettings struct {
+	Enabled                      bool
+	BucketTargetSize             int
+	BucketRefillBelow            int
+	BucketSyncFillMin            int
+	BucketEntryTTLSeconds        int
+	BucketRefillCooldownSeconds  int
+	BucketRefillIntervalSeconds  int
+	GlobalTargetSize             int
+	GlobalRefillBelow            int
+	GlobalEntryTTLSeconds        int
+	GlobalRefillCooldownSeconds  int
+	GlobalRefillIntervalSeconds  int
+	NetworkErrorPoolSize         int
+	NetworkErrorEntryTTLSeconds  int
+	ProbeMaxCandidates           int
+	ProbeConcurrency             int
+	ProbeTimeoutSeconds          int
+	ProbeFailureCooldownSeconds  int
+	StartupGroupIDs              []int64
+	ReleaseInactiveStartupGroups bool
+}
+
+type cachedOpenAIWarmPoolSettings struct {
+	settings  OpenAIWarmPoolSettings
+	expiresAt int64 // unix nano
+}
+
+var openAIWarmPoolCache atomic.Value // *cachedOpenAIWarmPoolSettings
+var openAIWarmPoolSF singleflight.Group
+
+const openAIWarmPoolCacheTTL = 60 * time.Second
+const openAIWarmPoolErrorTTL = 5 * time.Second
+const openAIWarmPoolDBTimeout = 5 * time.Second
 
 // cachedAntigravityUserAgentVersion 缓存 Antigravity UA 版本号（进程内缓存，60s TTL）
 type cachedAntigravityUserAgentVersion struct {
@@ -856,45 +891,32 @@ func (s *SettingService) IsBackendModeEnabled(ctx context.Context) bool {
 	return false
 }
 
-type gatewayForwardingSettingsResult struct {
-	openAITTFTMode                                                                        string
-	fp, mp, cch, claudeOAuthSystemPromptInjection, cacheTTL1h, rewriteMessageCacheControl bool
-	clientDatelineNormalization                                                           bool
-	claudeOAuthSystemPrompt, claudeOAuthSystemPromptBlocks                                string
+// GetGatewayForwardingSettings returns cached gateway forwarding settings.
+// Uses in-process atomic.Value cache with 60s TTL, zero-lock hot path.
+// Returns (fingerprintUnification, metadataPassthrough, cchSigning).
+func (s *SettingService) GetGatewayForwardingSettings(ctx context.Context) (fingerprintUnification, metadataPassthrough, cchSigning bool) {
+	settings := s.getGatewayForwardingSettings(ctx)
+	return settings.fingerprintUnification, settings.metadataPassthrough, settings.cchSigning
+}
+
+// IsAnthropicCacheTTL1hInjectionEnabled 检查是否对 Anthropic OAuth/SetupToken 请求体注入 1h cache_control ttl。
+func (s *SettingService) IsAnthropicCacheTTL1hInjectionEnabled(ctx context.Context) bool {
+	return s.getGatewayForwardingSettings(ctx).anthropicCacheTTL1hInjection
 }
 
 func (s *SettingService) getGatewayForwardingSettingsCached(ctx context.Context) gatewayForwardingSettingsResult {
 	if cached, ok := gatewayForwardingCache.Load().(*cachedGatewayForwardingSettings); ok && cached != nil {
 		if time.Now().UnixNano() < cached.expiresAt {
-			return gatewayForwardingSettingsResult{
-				openAITTFTMode:                   cached.openAITTFTMode,
-				fp:                               cached.fingerprintUnification,
-				mp:                               cached.metadataPassthrough,
-				cch:                              cached.cchSigning,
-				claudeOAuthSystemPromptInjection: cached.claudeOAuthSystemPromptInjection,
-				claudeOAuthSystemPrompt:          cached.claudeOAuthSystemPrompt,
-				claudeOAuthSystemPromptBlocks:    cached.claudeOAuthSystemPromptBlocks,
-				cacheTTL1h:                       cached.anthropicCacheTTL1hInjection,
-				rewriteMessageCacheControl:       cached.rewriteMessageCacheControl,
-				clientDatelineNormalization:      cached.clientDatelineNormalization,
-			}
+			return *cached
 		}
 	}
 	val, _, _ := gatewayForwardingSF.Do("gateway_forwarding", func() (any, error) {
-		if cached, ok := gatewayForwardingCache.Load().(*cachedGatewayForwardingSettings); ok && cached != nil {
-			if time.Now().UnixNano() < cached.expiresAt {
-				return gatewayForwardingSettingsResult{
-					openAITTFTMode:                   cached.openAITTFTMode,
-					fp:                               cached.fingerprintUnification,
-					mp:                               cached.metadataPassthrough,
-					cch:                              cached.cchSigning,
-					claudeOAuthSystemPromptInjection: cached.claudeOAuthSystemPromptInjection,
-					claudeOAuthSystemPrompt:          cached.claudeOAuthSystemPrompt,
-					claudeOAuthSystemPromptBlocks:    cached.claudeOAuthSystemPromptBlocks,
-					cacheTTL1h:                       cached.anthropicCacheTTL1hInjection,
-					rewriteMessageCacheControl:       cached.rewriteMessageCacheControl,
-					clientDatelineNormalization:      cached.clientDatelineNormalization,
-				}, nil
+		for {
+			loaded := gatewayForwardingCache.Load()
+			if cached, ok := loaded.(*cachedGatewayForwardingSettings); ok && cached != nil {
+				if time.Now().UnixNano() < cached.expiresAt {
+					return *cached, nil
+				}
 			}
 		}
 		dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), gatewayForwardingDBTimeout)
@@ -926,10 +948,31 @@ func (s *SettingService) getGatewayForwardingSettingsCached(ctx context.Context)
 			})
 			return gatewayForwardingSettingsResult{openAITTFTMode: OpenAITTFTModeSemantic, fp: true, claudeOAuthSystemPromptInjection: true, rewriteMessageCacheControl: s.defaultRewriteMessageCacheControl(), clientDatelineNormalization: true}, nil
 		}
-		ttftMode := normalizeOpenAITTFTMode(values[SettingKeyOpenAITTFTMode])
-		fp := true
-		if v, ok := values[SettingKeyEnableFingerprintUnification]; ok && v != "" {
-			fp = v == "true"
+	})
+	if result, ok := val.(cachedGatewayForwardingSettings); ok {
+		return result
+	}
+	return defaults
+}
+
+// GetOpenAIResponsesDeveloperPrefixModels shares the forwarding snapshot and
+// returns a copy so callers cannot change the published configuration.
+func (s *SettingService) GetOpenAIResponsesDeveloperPrefixModels(ctx context.Context) []string {
+	settings := s.getGatewayForwardingSettings(ctx)
+	for settings.openAIResponsesDeveloperPrefixModels == nil {
+		// SystemSettings-based publications do not carry this OpenAI-only field.
+		// Reload on its first use without invalidating unrelated cached getters
+		// or a complete snapshot published by another concurrent caller.
+		for {
+			cached, _ := gatewayForwardingCache.Load().(*cachedGatewayForwardingSettings)
+			if cached == nil || cached.openAIResponsesDeveloperPrefixModels != nil {
+				break
+			}
+			expired := *cached
+			expired.expiresAt = 0
+			if gatewayForwardingCache.CompareAndSwap(cached, &expired) {
+				break
+			}
 		}
 		mp := values[SettingKeyEnableMetadataPassthrough] == "true"
 		cch := values[SettingKeyEnableCCHSigning] == "true"
@@ -944,38 +987,14 @@ func (s *SettingService) getGatewayForwardingSettingsCached(ctx context.Context)
 		if v, ok := values[SettingKeyRewriteMessageCacheControl]; ok && v != "" {
 			rewriteMessageCacheControl = v == "true"
 		}
-		clientDatelineNormalization := true
-		if v, ok := values[SettingKeyEnableClientDatelineNormalization]; ok && v != "" {
-			clientDatelineNormalization = v == "true"
+		if _, ok := seen[value]; ok {
+			continue
 		}
-		gatewayForwardingCache.Store(&cachedGatewayForwardingSettings{
-			openAITTFTMode:                   ttftMode,
-			fingerprintUnification:           fp,
-			metadataPassthrough:              mp,
-			cchSigning:                       cch,
-			claudeOAuthSystemPromptInjection: systemPromptInjection,
-			claudeOAuthSystemPrompt:          systemPrompt,
-			claudeOAuthSystemPromptBlocks:    systemPromptBlocks,
-			anthropicCacheTTL1hInjection:     cacheTTL1h,
-			rewriteMessageCacheControl:       rewriteMessageCacheControl,
-			clientDatelineNormalization:      clientDatelineNormalization,
-			expiresAt:                        time.Now().Add(gatewayForwardingCacheTTL).UnixNano(),
-		})
-		return gatewayForwardingSettingsResult{
-			openAITTFTMode:                   ttftMode,
-			fp:                               fp,
-			mp:                               mp,
-			cch:                              cch,
-			claudeOAuthSystemPromptInjection: systemPromptInjection,
-			claudeOAuthSystemPrompt:          systemPrompt,
-			claudeOAuthSystemPromptBlocks:    systemPromptBlocks,
-			cacheTTL1h:                       cacheTTL1h,
-			rewriteMessageCacheControl:       rewriteMessageCacheControl,
-			clientDatelineNormalization:      clientDatelineNormalization,
-		}, nil
-	})
-	if r, ok := val.(gatewayForwardingSettingsResult); ok {
-		return r
+		seen[value] = struct{}{}
+		result = append(result, value)
+	}
+	if len(result) == 0 {
+		return nil
 	}
 	return gatewayForwardingSettingsResult{fp: true, claudeOAuthSystemPromptInjection: true, clientDatelineNormalization: true}
 }
@@ -993,27 +1012,466 @@ func (s *SettingService) GetGatewayForwardingSettings(ctx context.Context) (fing
 	return result.fp, result.mp, result.cch
 }
 
-// IsAnthropicCacheTTL1hInjectionEnabled 检查是否对 Anthropic OAuth/SetupToken 请求体注入 1h cache_control ttl。
-func (s *SettingService) IsAnthropicCacheTTL1hInjectionEnabled(ctx context.Context) bool {
-	return s.getGatewayForwardingSettingsCached(ctx).cacheTTL1h
+func defaultOpenAIStreamRectifierEnabledFromConfig(cfg *config.Config) bool {
+	if cfg == nil {
+		return true
+	}
+	return cfg.Gateway.OpenAIStreamRectifierEnabled
+}
+
+func defaultOpenAIStreamResponseHeaderRectifierEnabledFromConfig(cfg *config.Config) bool {
+	if cfg == nil {
+		return true
+	}
+	return cfg.Gateway.OpenAIStreamResponseHeaderRectifierEnabled
+}
+
+func defaultOpenAIStreamFirstTokenRectifierEnabledFromConfig(cfg *config.Config) bool {
+	if cfg == nil {
+		return true
+	}
+	return cfg.Gateway.OpenAIStreamFirstTokenRectifierEnabled
+}
+
+func defaultOpenAIStreamRectifierAdaptiveEnabledFromConfig(cfg *config.Config) bool {
+	return cfg != nil && cfg.Gateway.OpenAIStreamRectifierAdaptiveEnabled
+}
+
+func defaultOpenAIResponseHeaderRectifierTimeoutsFromConfig(cfg *config.Config) []int {
+	if cfg != nil {
+		if values := sanitizePositiveIntSlice(cfg.Gateway.OpenAIStreamResponseHeaderRectifierTimeouts); len(values) > 0 {
+			return values
+		}
+	}
+	return cloneIntSlice(defaultOpenAIResponseHeaderRectifierTimeouts)
+}
+
+func defaultOpenAIFirstTokenRectifierTimeoutsFromConfig(cfg *config.Config) []int {
+	if cfg != nil {
+		if values := sanitizePositiveIntSlice(cfg.Gateway.OpenAIStreamFirstTokenRectifierTimeouts); len(values) > 0 {
+			return values
+		}
+	}
+	return cloneIntSlice(defaultOpenAIFirstTokenRectifierTimeouts)
+}
+
+func parseOpenAIStreamRectifierTimeoutsSettingOrDefault(settings map[string]string, key string, fallback []int) []int {
+	fallback = sanitizePositiveIntSlice(fallback)
+	if settings == nil {
+		return fallback
+	}
+	raw, ok := settings[key]
+	if !ok || strings.TrimSpace(raw) == "" {
+		return fallback
+	}
+	var values []int
+	if err := json.Unmarshal([]byte(raw), &values); err != nil {
+		slog.Warn("failed to parse openai stream rectifier timeouts", "key", key, "error", err)
+		return fallback
+	}
+	if sanitized := sanitizePositiveIntSlice(values); len(sanitized) > 0 {
+		return sanitized
+	}
+	slog.Warn("invalid openai stream rectifier timeouts, using fallback", "key", key)
+	return fallback
+}
+
+func defaultOpenAIWarmPoolSettingsFromConfig(cfg *config.Config) OpenAIWarmPoolSettings {
+	defaults := OpenAIWarmPoolSettings{
+		Enabled:                     false,
+		BucketTargetSize:            10,
+		BucketRefillBelow:           3,
+		BucketSyncFillMin:           1,
+		BucketEntryTTLSeconds:       30,
+		BucketRefillCooldownSeconds: 15,
+		BucketRefillIntervalSeconds: 30,
+		GlobalTargetSize:            30,
+		GlobalRefillBelow:           10,
+		GlobalEntryTTLSeconds:       300,
+		GlobalRefillCooldownSeconds: 60,
+		GlobalRefillIntervalSeconds: 300,
+		NetworkErrorPoolSize:        3,
+		NetworkErrorEntryTTLSeconds: 120,
+		ProbeMaxCandidates:          24,
+		ProbeConcurrency:            4,
+		ProbeTimeoutSeconds:         15,
+		ProbeFailureCooldownSeconds: 120,
+	}
+	if cfg == nil {
+		return defaults
+	}
+	warmPool := cfg.Gateway.OpenAIWS.AccountWarmPool
+	if warmPool.Enabled {
+		defaults.Enabled = true
+	}
+	if warmPool.BucketTargetSize > 0 {
+		defaults.BucketTargetSize = warmPool.BucketTargetSize
+	}
+	if warmPool.BucketRefillBelow > 0 {
+		defaults.BucketRefillBelow = warmPool.BucketRefillBelow
+	}
+	if warmPool.BucketSyncFillMin > 0 {
+		defaults.BucketSyncFillMin = warmPool.BucketSyncFillMin
+	}
+	if warmPool.BucketEntryTTLSeconds > 0 {
+		defaults.BucketEntryTTLSeconds = warmPool.BucketEntryTTLSeconds
+	}
+	if warmPool.BucketRefillCooldownSeconds > 0 {
+		defaults.BucketRefillCooldownSeconds = warmPool.BucketRefillCooldownSeconds
+	}
+	if warmPool.BucketRefillIntervalSeconds > 0 {
+		defaults.BucketRefillIntervalSeconds = warmPool.BucketRefillIntervalSeconds
+	}
+	if warmPool.GlobalTargetSize > 0 {
+		defaults.GlobalTargetSize = warmPool.GlobalTargetSize
+	}
+	if warmPool.GlobalRefillBelow > 0 {
+		defaults.GlobalRefillBelow = warmPool.GlobalRefillBelow
+	}
+	if warmPool.GlobalEntryTTLSeconds > 0 {
+		defaults.GlobalEntryTTLSeconds = warmPool.GlobalEntryTTLSeconds
+	}
+	if warmPool.GlobalRefillCooldownSeconds > 0 {
+		defaults.GlobalRefillCooldownSeconds = warmPool.GlobalRefillCooldownSeconds
+	}
+	if warmPool.GlobalRefillIntervalSeconds > 0 {
+		defaults.GlobalRefillIntervalSeconds = warmPool.GlobalRefillIntervalSeconds
+	}
+	if warmPool.NetworkErrorPoolSize > 0 {
+		defaults.NetworkErrorPoolSize = warmPool.NetworkErrorPoolSize
+	}
+	if warmPool.NetworkErrorEntryTTLSeconds > 0 {
+		defaults.NetworkErrorEntryTTLSeconds = warmPool.NetworkErrorEntryTTLSeconds
+	}
+	if warmPool.ProbeMaxCandidates > 0 {
+		defaults.ProbeMaxCandidates = warmPool.ProbeMaxCandidates
+	}
+	if warmPool.ProbeConcurrency > 0 {
+		defaults.ProbeConcurrency = warmPool.ProbeConcurrency
+	}
+	if warmPool.ProbeTimeoutSeconds > 0 {
+		defaults.ProbeTimeoutSeconds = warmPool.ProbeTimeoutSeconds
+	}
+	if warmPool.ProbeFailureCooldownSeconds > 0 {
+		defaults.ProbeFailureCooldownSeconds = warmPool.ProbeFailureCooldownSeconds
+	}
+	defaults.ReleaseInactiveStartupGroups = warmPool.ReleaseInactiveStartupGroups
+	return sanitizeOpenAIWarmPoolSettings(defaults, defaults)
+}
+
+func sanitizeOpenAIWarmPoolSettings(input OpenAIWarmPoolSettings, fallback OpenAIWarmPoolSettings) OpenAIWarmPoolSettings {
+	result := input
+	if result.BucketTargetSize <= 0 {
+		result.BucketTargetSize = fallback.BucketTargetSize
+	}
+	if result.BucketTargetSize <= 0 {
+		result.BucketTargetSize = 10
+	}
+	if result.BucketRefillBelow <= 0 {
+		result.BucketRefillBelow = fallback.BucketRefillBelow
+	}
+	if result.BucketRefillBelow <= 0 {
+		result.BucketRefillBelow = 3
+	}
+	if result.BucketRefillBelow >= result.BucketTargetSize {
+		result.BucketRefillBelow = result.BucketTargetSize - 1
+	}
+	if result.BucketRefillBelow <= 0 {
+		result.BucketRefillBelow = 1
+	}
+	if result.BucketSyncFillMin < 0 {
+		result.BucketSyncFillMin = fallback.BucketSyncFillMin
+	}
+	if result.BucketSyncFillMin < 0 {
+		result.BucketSyncFillMin = 0
+	}
+	if result.BucketSyncFillMin > result.BucketTargetSize {
+		result.BucketSyncFillMin = result.BucketTargetSize
+	}
+	if result.BucketEntryTTLSeconds <= 0 {
+		result.BucketEntryTTLSeconds = fallback.BucketEntryTTLSeconds
+	}
+	if result.BucketEntryTTLSeconds <= 0 {
+		result.BucketEntryTTLSeconds = 30
+	}
+	if result.BucketRefillCooldownSeconds < 0 {
+		result.BucketRefillCooldownSeconds = fallback.BucketRefillCooldownSeconds
+	}
+	if result.BucketRefillCooldownSeconds < 0 {
+		result.BucketRefillCooldownSeconds = 15
+	}
+	if result.BucketRefillIntervalSeconds < 0 {
+		result.BucketRefillIntervalSeconds = fallback.BucketRefillIntervalSeconds
+	}
+	if result.BucketRefillIntervalSeconds < 0 {
+		result.BucketRefillIntervalSeconds = 30
+	}
+	if result.GlobalTargetSize <= 0 {
+		result.GlobalTargetSize = fallback.GlobalTargetSize
+	}
+	if result.GlobalTargetSize <= 0 {
+		result.GlobalTargetSize = 30
+	}
+	if result.GlobalRefillBelow <= 0 {
+		result.GlobalRefillBelow = fallback.GlobalRefillBelow
+	}
+	if result.GlobalRefillBelow <= 0 {
+		result.GlobalRefillBelow = 10
+	}
+	if result.GlobalRefillBelow > result.GlobalTargetSize {
+		result.GlobalRefillBelow = result.GlobalTargetSize
+	}
+	if result.GlobalEntryTTLSeconds <= 0 {
+		result.GlobalEntryTTLSeconds = fallback.GlobalEntryTTLSeconds
+	}
+	if result.GlobalEntryTTLSeconds <= 0 {
+		result.GlobalEntryTTLSeconds = 300
+	}
+	if result.GlobalRefillCooldownSeconds < 0 {
+		result.GlobalRefillCooldownSeconds = fallback.GlobalRefillCooldownSeconds
+	}
+	if result.GlobalRefillCooldownSeconds < 0 {
+		result.GlobalRefillCooldownSeconds = 60
+	}
+	if result.GlobalRefillIntervalSeconds < 0 {
+		result.GlobalRefillIntervalSeconds = fallback.GlobalRefillIntervalSeconds
+	}
+	if result.GlobalRefillIntervalSeconds < 0 {
+		result.GlobalRefillIntervalSeconds = 300
+	}
+	if result.NetworkErrorPoolSize < 0 {
+		result.NetworkErrorPoolSize = fallback.NetworkErrorPoolSize
+	}
+	if result.NetworkErrorPoolSize < 0 {
+		result.NetworkErrorPoolSize = 3
+	}
+	if result.NetworkErrorEntryTTLSeconds < 0 {
+		result.NetworkErrorEntryTTLSeconds = fallback.NetworkErrorEntryTTLSeconds
+	}
+	if result.NetworkErrorEntryTTLSeconds < 0 {
+		result.NetworkErrorEntryTTLSeconds = 120
+	}
+	if result.ProbeMaxCandidates <= 0 {
+		result.ProbeMaxCandidates = fallback.ProbeMaxCandidates
+	}
+	if result.ProbeMaxCandidates <= 0 {
+		result.ProbeMaxCandidates = 24
+	}
+	if result.ProbeConcurrency <= 0 {
+		result.ProbeConcurrency = fallback.ProbeConcurrency
+	}
+	if result.ProbeConcurrency <= 0 {
+		result.ProbeConcurrency = 4
+	}
+	if result.ProbeTimeoutSeconds <= 0 {
+		result.ProbeTimeoutSeconds = fallback.ProbeTimeoutSeconds
+	}
+	if result.ProbeTimeoutSeconds <= 0 {
+		result.ProbeTimeoutSeconds = 15
+	}
+	if result.ProbeFailureCooldownSeconds < 0 {
+		result.ProbeFailureCooldownSeconds = fallback.ProbeFailureCooldownSeconds
+	}
+	if result.ProbeFailureCooldownSeconds < 0 {
+		result.ProbeFailureCooldownSeconds = 120
+	}
+	result.StartupGroupIDs = normalizePositiveInt64Slice(result.StartupGroupIDs)
+	return result
+}
+
+func openAIWarmPoolSettingsFromSystemSettings(settings *SystemSettings, fallback OpenAIWarmPoolSettings) OpenAIWarmPoolSettings {
+	if settings == nil {
+		return cloneOpenAIWarmPoolSettings(fallback)
+	}
+	return sanitizeOpenAIWarmPoolSettings(OpenAIWarmPoolSettings{
+		Enabled:                      settings.OpenAIWarmPoolEnabled,
+		BucketTargetSize:             settings.OpenAIWarmPoolBucketTargetSize,
+		BucketRefillBelow:            settings.OpenAIWarmPoolBucketRefillBelow,
+		BucketSyncFillMin:            settings.OpenAIWarmPoolBucketSyncFillMin,
+		BucketEntryTTLSeconds:        settings.OpenAIWarmPoolBucketEntryTTLSeconds,
+		BucketRefillCooldownSeconds:  settings.OpenAIWarmPoolBucketRefillCooldownSeconds,
+		BucketRefillIntervalSeconds:  settings.OpenAIWarmPoolBucketRefillIntervalSeconds,
+		GlobalTargetSize:             settings.OpenAIWarmPoolGlobalTargetSize,
+		GlobalRefillBelow:            settings.OpenAIWarmPoolGlobalRefillBelow,
+		GlobalEntryTTLSeconds:        settings.OpenAIWarmPoolGlobalEntryTTLSeconds,
+		GlobalRefillCooldownSeconds:  settings.OpenAIWarmPoolGlobalRefillCooldownSeconds,
+		GlobalRefillIntervalSeconds:  settings.OpenAIWarmPoolGlobalRefillIntervalSeconds,
+		NetworkErrorPoolSize:         settings.OpenAIWarmPoolNetworkErrorPoolSize,
+		NetworkErrorEntryTTLSeconds:  settings.OpenAIWarmPoolNetworkErrorEntryTTLSeconds,
+		ProbeMaxCandidates:           settings.OpenAIWarmPoolProbeMaxCandidates,
+		ProbeConcurrency:             settings.OpenAIWarmPoolProbeConcurrency,
+		ProbeTimeoutSeconds:          settings.OpenAIWarmPoolProbeTimeoutSeconds,
+		ProbeFailureCooldownSeconds:  settings.OpenAIWarmPoolProbeFailureCooldownSeconds,
+		StartupGroupIDs:              cloneInt64Slice(settings.OpenAIWarmPoolStartupGroupIDs),
+		ReleaseInactiveStartupGroups: settings.OpenAIWarmPoolReleaseInactiveStartupGroups,
+	}, fallback)
+}
+
+func cloneOpenAIWarmPoolSettings(settings OpenAIWarmPoolSettings) OpenAIWarmPoolSettings {
+	settings.StartupGroupIDs = cloneInt64Slice(settings.StartupGroupIDs)
+	return settings
+}
+
+func applyOpenAIWarmPoolSanitizationToSystemSettings(settings *SystemSettings, fallback OpenAIWarmPoolSettings) {
+	if settings == nil {
+		return
+	}
+	sanitized := openAIWarmPoolSettingsFromSystemSettings(settings, fallback)
+	settings.OpenAIWarmPoolEnabled = sanitized.Enabled
+	settings.OpenAIWarmPoolBucketTargetSize = sanitized.BucketTargetSize
+	settings.OpenAIWarmPoolBucketRefillBelow = sanitized.BucketRefillBelow
+	settings.OpenAIWarmPoolBucketSyncFillMin = sanitized.BucketSyncFillMin
+	settings.OpenAIWarmPoolBucketEntryTTLSeconds = sanitized.BucketEntryTTLSeconds
+	settings.OpenAIWarmPoolBucketRefillCooldownSeconds = sanitized.BucketRefillCooldownSeconds
+	settings.OpenAIWarmPoolBucketRefillIntervalSeconds = sanitized.BucketRefillIntervalSeconds
+	settings.OpenAIWarmPoolGlobalTargetSize = sanitized.GlobalTargetSize
+	settings.OpenAIWarmPoolGlobalRefillBelow = sanitized.GlobalRefillBelow
+	settings.OpenAIWarmPoolGlobalEntryTTLSeconds = sanitized.GlobalEntryTTLSeconds
+	settings.OpenAIWarmPoolGlobalRefillCooldownSeconds = sanitized.GlobalRefillCooldownSeconds
+	settings.OpenAIWarmPoolGlobalRefillIntervalSeconds = sanitized.GlobalRefillIntervalSeconds
+	settings.OpenAIWarmPoolNetworkErrorPoolSize = sanitized.NetworkErrorPoolSize
+	settings.OpenAIWarmPoolNetworkErrorEntryTTLSeconds = sanitized.NetworkErrorEntryTTLSeconds
+	settings.OpenAIWarmPoolProbeMaxCandidates = sanitized.ProbeMaxCandidates
+	settings.OpenAIWarmPoolProbeConcurrency = sanitized.ProbeConcurrency
+	settings.OpenAIWarmPoolProbeTimeoutSeconds = sanitized.ProbeTimeoutSeconds
+	settings.OpenAIWarmPoolProbeFailureCooldownSeconds = sanitized.ProbeFailureCooldownSeconds
+	settings.OpenAIWarmPoolStartupGroupIDs = cloneInt64Slice(sanitized.StartupGroupIDs)
+	settings.OpenAIWarmPoolReleaseInactiveStartupGroups = sanitized.ReleaseInactiveStartupGroups
+}
+
+func parseBoolSettingOrDefault(settings map[string]string, key string, defaultValue bool) bool {
+	if v, ok := settings[key]; ok {
+		if normalized := strings.TrimSpace(v); normalized != "" {
+			return normalized == "true"
+		}
+	}
+	return defaultValue
+}
+
+func parseFloatSettingOrDefault(settings map[string]string, key string, defaultValue float64) float64 {
+	if v, ok := settings[key]; ok {
+		if parsed, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil {
+			return parsed
+		}
+	}
+	return defaultValue
+}
+
+func parseIntSettingOrDefault(settings map[string]string, key string, defaultValue int) int {
+	if v, ok := settings[key]; ok {
+		if parsed, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+			return parsed
+		}
+	}
+	return defaultValue
+}
+
+func (s *SettingService) GetOpenAIWarmPoolSettings(ctx context.Context) OpenAIWarmPoolSettings {
+
+	var cfg *config.Config
+	if s != nil {
+		cfg = s.cfg
+	}
+	defaults := defaultOpenAIWarmPoolSettingsFromConfig(cfg)
+	if s == nil || s.settingRepo == nil {
+		return cloneOpenAIWarmPoolSettings(defaults)
+	}
+	if cached, ok := openAIWarmPoolCache.Load().(*cachedOpenAIWarmPoolSettings); ok && cached != nil {
+		if time.Now().UnixNano() < cached.expiresAt {
+			return cloneOpenAIWarmPoolSettings(cached.settings)
+		}
+	}
+	val, _, _ := openAIWarmPoolSF.Do("openai_warm_pool", func() (any, error) {
+		if cached, ok := openAIWarmPoolCache.Load().(*cachedOpenAIWarmPoolSettings); ok && cached != nil {
+			if time.Now().UnixNano() < cached.expiresAt {
+				return cloneOpenAIWarmPoolSettings(cached.settings), nil
+			}
+		}
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), openAIWarmPoolDBTimeout)
+		defer cancel()
+		values, err := s.settingRepo.GetMultiple(dbCtx, []string{
+			SettingKeyOpenAIWarmPoolEnabled,
+			SettingKeyOpenAIWarmPoolBucketTargetSize,
+			SettingKeyOpenAIWarmPoolBucketRefillBelow,
+			SettingKeyOpenAIWarmPoolBucketSyncFillMin,
+			SettingKeyOpenAIWarmPoolBucketEntryTTLSeconds,
+			SettingKeyOpenAIWarmPoolBucketRefillCooldownSeconds,
+			SettingKeyOpenAIWarmPoolBucketRefillIntervalSeconds,
+			SettingKeyOpenAIWarmPoolGlobalTargetSize,
+			SettingKeyOpenAIWarmPoolGlobalRefillBelow,
+			SettingKeyOpenAIWarmPoolGlobalEntryTTLSeconds,
+			SettingKeyOpenAIWarmPoolGlobalRefillCooldownSeconds,
+			SettingKeyOpenAIWarmPoolGlobalRefillIntervalSeconds,
+			SettingKeyOpenAIWarmPoolNetworkErrorPoolSize,
+			SettingKeyOpenAIWarmPoolNetworkErrorEntryTTLSeconds,
+			SettingKeyOpenAIWarmPoolProbeMaxCandidates,
+			SettingKeyOpenAIWarmPoolProbeConcurrency,
+			SettingKeyOpenAIWarmPoolProbeTimeoutSeconds,
+			SettingKeyOpenAIWarmPoolProbeFailureCooldownSeconds,
+			SettingKeyOpenAIWarmPoolStartupGroupIDs,
+			SettingKeyOpenAIWarmPoolReleaseInactiveStartupGroups,
+		})
+		if err != nil {
+			slog.Warn("failed to get openai warm pool settings", "error", err)
+			openAIWarmPoolCache.Store(&cachedOpenAIWarmPoolSettings{
+				settings:  defaults,
+				expiresAt: time.Now().Add(openAIWarmPoolErrorTTL).UnixNano(),
+			})
+			return defaults, nil
+		}
+		settings := sanitizeOpenAIWarmPoolSettings(OpenAIWarmPoolSettings{
+			Enabled:                      parseBoolSettingOrDefault(values, SettingKeyOpenAIWarmPoolEnabled, defaults.Enabled),
+			BucketTargetSize:             parseIntSettingOrDefault(values, SettingKeyOpenAIWarmPoolBucketTargetSize, defaults.BucketTargetSize),
+			BucketRefillBelow:            parseIntSettingOrDefault(values, SettingKeyOpenAIWarmPoolBucketRefillBelow, defaults.BucketRefillBelow),
+			BucketSyncFillMin:            parseIntSettingOrDefault(values, SettingKeyOpenAIWarmPoolBucketSyncFillMin, defaults.BucketSyncFillMin),
+			BucketEntryTTLSeconds:        parseIntSettingOrDefault(values, SettingKeyOpenAIWarmPoolBucketEntryTTLSeconds, defaults.BucketEntryTTLSeconds),
+			BucketRefillCooldownSeconds:  parseIntSettingOrDefault(values, SettingKeyOpenAIWarmPoolBucketRefillCooldownSeconds, defaults.BucketRefillCooldownSeconds),
+			BucketRefillIntervalSeconds:  parseIntSettingOrDefault(values, SettingKeyOpenAIWarmPoolBucketRefillIntervalSeconds, defaults.BucketRefillIntervalSeconds),
+			GlobalTargetSize:             parseIntSettingOrDefault(values, SettingKeyOpenAIWarmPoolGlobalTargetSize, defaults.GlobalTargetSize),
+			GlobalRefillBelow:            parseIntSettingOrDefault(values, SettingKeyOpenAIWarmPoolGlobalRefillBelow, defaults.GlobalRefillBelow),
+			GlobalEntryTTLSeconds:        parseIntSettingOrDefault(values, SettingKeyOpenAIWarmPoolGlobalEntryTTLSeconds, defaults.GlobalEntryTTLSeconds),
+			GlobalRefillCooldownSeconds:  parseIntSettingOrDefault(values, SettingKeyOpenAIWarmPoolGlobalRefillCooldownSeconds, defaults.GlobalRefillCooldownSeconds),
+			GlobalRefillIntervalSeconds:  parseIntSettingOrDefault(values, SettingKeyOpenAIWarmPoolGlobalRefillIntervalSeconds, defaults.GlobalRefillIntervalSeconds),
+			NetworkErrorPoolSize:         parseIntSettingOrDefault(values, SettingKeyOpenAIWarmPoolNetworkErrorPoolSize, defaults.NetworkErrorPoolSize),
+			NetworkErrorEntryTTLSeconds:  parseIntSettingOrDefault(values, SettingKeyOpenAIWarmPoolNetworkErrorEntryTTLSeconds, defaults.NetworkErrorEntryTTLSeconds),
+			ProbeMaxCandidates:           parseIntSettingOrDefault(values, SettingKeyOpenAIWarmPoolProbeMaxCandidates, defaults.ProbeMaxCandidates),
+			ProbeConcurrency:             parseIntSettingOrDefault(values, SettingKeyOpenAIWarmPoolProbeConcurrency, defaults.ProbeConcurrency),
+			ProbeTimeoutSeconds:          parseIntSettingOrDefault(values, SettingKeyOpenAIWarmPoolProbeTimeoutSeconds, defaults.ProbeTimeoutSeconds),
+			ProbeFailureCooldownSeconds:  parseIntSettingOrDefault(values, SettingKeyOpenAIWarmPoolProbeFailureCooldownSeconds, defaults.ProbeFailureCooldownSeconds),
+			StartupGroupIDs:              parsePositiveInt64CSV(values[SettingKeyOpenAIWarmPoolStartupGroupIDs]),
+			ReleaseInactiveStartupGroups: parseBoolSettingOrDefault(values, SettingKeyOpenAIWarmPoolReleaseInactiveStartupGroups, defaults.ReleaseInactiveStartupGroups),
+		}, defaults)
+		openAIWarmPoolCache.Store(&cachedOpenAIWarmPoolSettings{
+			settings:  settings,
+			expiresAt: time.Now().Add(openAIWarmPoolCacheTTL).UnixNano(),
+		})
+		return settings, nil
+	})
+	if settings, ok := val.(OpenAIWarmPoolSettings); ok {
+		return cloneOpenAIWarmPoolSettings(settings)
+	}
+	return cloneOpenAIWarmPoolSettings(defaults)
 }
 
 // IsRewriteMessageCacheControlEnabled 检查是否启用 messages cache_control 改写。
 func (s *SettingService) IsRewriteMessageCacheControlEnabled(ctx context.Context) bool {
-	return s.getGatewayForwardingSettingsCached(ctx).rewriteMessageCacheControl
+	return s.getGatewayForwardingSettings(ctx).rewriteMessageCacheControl
 }
 
 // IsClientDatelineNormalizationEnabled 检查是否启用 Anthropic OAuth/SetupToken 请求体
 // 的客户端 dateline 归一化。默认开启。
 func (s *SettingService) IsClientDatelineNormalizationEnabled(ctx context.Context) bool {
-	return s.getGatewayForwardingSettingsCached(ctx).clientDatelineNormalization
+	return s.getGatewayForwardingSettings(ctx).clientDatelineNormalization
 }
 
 // GetClaudeOAuthSystemPromptInjectionSettings returns the Claude OAuth mimic
 // system block switch, legacy custom expansion prompt, and configurable blocks JSON.
 // Empty values mean use the built-in Claude Code default blocks.
 func (s *SettingService) GetClaudeOAuthSystemPromptInjectionSettings(ctx context.Context) (enabled bool, prompt string, blocks string) {
-	result := s.getGatewayForwardingSettingsCached(ctx)
+	result := s.getGatewayForwardingSettings(ctx)
 	return result.claudeOAuthSystemPromptInjection, result.claudeOAuthSystemPrompt, result.claudeOAuthSystemPromptBlocks
 }
 

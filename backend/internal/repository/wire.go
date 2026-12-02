@@ -64,6 +64,16 @@ func ProvideSchedulerCache(rdb *redis.Client, cfg *config.Config) service.Schedu
 }
 
 
+// ProvideHTTPUpstream warms the saved pool policy before serving requests.
+func ProvideHTTPUpstream(cfg *config.Config, settings *service.SettingService) service.HTTPUpstream {
+	upstream := NewHTTPUpstream(cfg).(*httpUpstreamService)
+	if settings != nil {
+		settings.WarmConnectionPoolGroupSharingEnabled(context.Background())
+		upstream.poolPolicy = settings.IsConnectionPoolGroupSharingEnabled
+	}
+	return upstream
+}
+
 // ProviderSet is the Wire provider set for all repositories
 var ProviderSet = wire.NewSet(
 	NewUserRepository,
@@ -169,7 +179,7 @@ var ProviderSet = wire.NewSet(
 	NewProxyExitInfoProber,
 	NewClaudeUsageFetcher,
 	NewClaudeOAuthClient,
-	NewHTTPUpstream,
+	ProvideHTTPUpstream,
 	NewOpenAIOAuthClient,
 	NewOpenAIReferralClient,
 	NewGrokOAuthClient,

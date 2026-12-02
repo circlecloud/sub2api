@@ -177,3 +177,46 @@ func TestEnsureGrokMediaAccountEligibility(t *testing.T) {
 		require.Equal(t, "billing_unobserved", reason)
 	})
 }
+
+type grokMediaFallbackAccountRepo struct {
+	service.AccountRepository
+	accounts []service.Account
+}
+
+func (r grokMediaFallbackAccountRepo) accountsForPlatforms(platforms []string) []service.Account {
+	allowed := make(map[string]struct{}, len(platforms))
+	for _, platform := range platforms {
+		allowed[platform] = struct{}{}
+	}
+	accounts := make([]service.Account, 0, len(r.accounts))
+	for _, account := range r.accounts {
+		if _, ok := allowed[account.Platform]; ok && account.IsSchedulable() {
+			accounts = append(accounts, account)
+		}
+	}
+	return accounts
+}
+
+func (r grokMediaFallbackAccountRepo) ListSchedulableByPlatform(_ context.Context, platform string) ([]service.Account, error) {
+	return r.accountsForPlatforms([]string{platform}), nil
+}
+
+func (r grokMediaFallbackAccountRepo) ListSchedulableByPlatforms(_ context.Context, platforms []string) ([]service.Account, error) {
+	return r.accountsForPlatforms(platforms), nil
+}
+
+func (r grokMediaFallbackAccountRepo) ListSchedulableByGroupIDAndPlatform(ctx context.Context, _ int64, platform string) ([]service.Account, error) {
+	return r.ListSchedulableByPlatform(ctx, platform)
+}
+
+func (r grokMediaFallbackAccountRepo) ListSchedulableByGroupIDAndPlatforms(ctx context.Context, _ int64, platforms []string) ([]service.Account, error) {
+	return r.ListSchedulableByPlatforms(ctx, platforms)
+}
+
+func (r grokMediaFallbackAccountRepo) ListSchedulableUngroupedByPlatform(ctx context.Context, platform string) ([]service.Account, error) {
+	return r.ListSchedulableByPlatform(ctx, platform)
+}
+
+func (r grokMediaFallbackAccountRepo) ListSchedulableUngroupedByPlatforms(ctx context.Context, platforms []string) ([]service.Account, error) {
+	return r.ListSchedulableByPlatforms(ctx, platforms)
+}

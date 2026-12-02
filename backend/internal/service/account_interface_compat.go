@@ -159,5 +159,37 @@ func filterAccountsForInterface(accounts []Account, interfacePlatform string, ca
 	return filtered
 }
 
+func accountInterfaceCapabilityFromOpenAIRequest(req OpenAIAccountScheduleRequest) AccountInterfaceCapability {
+	if strings.TrimSpace(req.PreviousResponseID) != "" {
+		return AccountInterfaceCapabilityOpenAIPrevious
+	}
+	if req.RequiredTransport == OpenAIUpstreamTransportResponsesWebsocket || req.RequiredTransport == OpenAIUpstreamTransportResponsesWebsocketV2 {
+		return AccountInterfaceCapabilityOpenAIWebSocket
+	}
+	if req.RequireOpenAIWebBackendEnabled {
+		return AccountInterfaceCapabilityOpenAIWebBackend
+	}
+	if req.RequiredImageCapability != "" || req.RequireOpenAIImagesBackendEnabled {
+		return AccountInterfaceCapabilityOpenAIImages
+	}
+	return accountInterfaceCapabilityFromOpenAIEndpoint(req.RequiredCapability, req.RequireCompact)
+}
 
+func accountInterfaceCapabilityFromOpenAIEndpoint(requiredCapability OpenAIEndpointCapability, requireCompact bool) AccountInterfaceCapability {
+	if requireCompact || normalizeOpenAIEndpointCapability(requiredCapability) == OpenAIEndpointCapabilityResponsesCompact {
+		return AccountInterfaceCapabilityOpenAICompact
+	}
+	switch normalizeOpenAIEndpointCapability(requiredCapability) {
+	case OpenAIEndpointCapabilityResponsesWebSocket:
+		return AccountInterfaceCapabilityOpenAIWebSocket
+	case OpenAIEndpointCapabilityMessages:
+		return AccountInterfaceCapabilityOpenAIResponses
+	case OpenAIEndpointCapabilityResponses, OpenAIEndpointCapabilityResponsesNative:
+		return AccountInterfaceCapabilityOpenAIResponses
+	case OpenAIEndpointCapabilityChatCompletions, OpenAIEndpointCapabilityEmbeddings, OpenAIEndpointCapabilityFiles, OpenAIEndpointCapabilityAny:
+		return AccountInterfaceCapabilityText
+	default:
+		return AccountInterfaceCapabilityText
+	}
+}
 

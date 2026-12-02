@@ -118,6 +118,43 @@ type compactOpenAIAccount struct {
 	Credentials             map[string]any              `json:"credentials,omitempty"`
 	Extra                   map[string]any              `json:"extra,omitempty"`
 }
+// Inherit only subscription metadata already available in this snapshot batch.
+// Never fetch parent credentials or substitute the shadow's token expiry.
+func inheritSchedulerSubscriptionMetadata(accounts []service.Account) []service.Account {
+	parents := make(map[int64]*service.Account)
+	for i := range accounts {
+		if accounts[i].IsOpenAIOAuth() && !accounts[i].IsShadow() {
+			parents[accounts[i].ID] = &accounts[i]
+		}
+	}
+	var projected []service.Account
+	for i := range accounts {
+		account := &accounts[i]
+		if !account.IsShadow() {
+			continue
+		}
+		parent := parents[*account.ParentAccountID]
+		if parent == nil {
+			continue
+		}
+		if projected == nil {
+			projected = append([]service.Account(nil), accounts...)
+		}
+		projected[i].Credentials = cloneCompactMap(account.Credentials)
+		if projected[i].Credentials == nil {
+			projected[i].Credentials = make(map[string]any)
+		}
+		if expiry, ok := parent.Credentials["subscription_expires_at"]; ok {
+			projected[i].Credentials["subscription_expires_at"] = expiry
+		} else {
+			delete(projected[i].Credentials, "subscription_expires_at")
+		}
+	}
+	if projected != nil {
+		return projected
+	}
+	return accounts
+}
 
 func isCompactOpenAISnapshotBucket(bucket service.SchedulerBucket) bool {
 	return bucket.Platform == service.PlatformOpenAI

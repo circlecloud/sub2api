@@ -3,6 +3,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -67,15 +68,15 @@ func TestResponsesSolToolsSwitchAccount(t *testing.T) {
 func TestResponsesSolToolsFailoverExhausted(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, tc := range []struct {
-		name           string
-		stream         bool
-		started        bool
-		maxSwitches    int
-		wantSelections int
+		name            string
+		stream          bool
+		started         bool
+		maxSwitches     int
+		wantRepoQueries int
 	}{
-		{"json", false, false, 10, 3},
-		{"stream_not_started", true, false, 10, 3},
-		{"stream_keepalive", true, true, 10, 3},
+		{"json", false, false, 10, 4},
+		{"stream_not_started", true, false, 10, 4},
+		{"stream_keepalive", true, true, 10, 4},
 		{"bounded", false, false, 0, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -107,7 +108,9 @@ func TestResponsesSolToolsFailoverExhausted(t *testing.T) {
 			require.Contains(t, rec.Body.String(), "gpt-6.1-sol")
 			_, hasUpstreamError := c.Get(service.OpsUpstreamStatusCodeKey)
 			require.False(t, hasUpstreamError, "local incompatibility must not be recorded as an upstream HTTP failure")
-			require.Equal(t, tc.wantSelections, repo.selectorCalls())
+			// Exhaustion queries twice: the normal candidate read and a fresh DB fallback.
+			// These repository reads do not represent additional account attempts.
+			require.Equal(t, tc.wantRepoQueries, repo.selectorCalls())
 			require.Empty(t, repo.errorIDs())
 			require.Empty(t, repo.rateLimitedAccountIDs())
 			after, err := json.Marshal(accounts)
@@ -115,6 +118,58 @@ func TestResponsesSolToolsFailoverExhausted(t *testing.T) {
 			require.JSONEq(t, string(before), string(after), "exhaustion must not change account state")
 		})
 	}
+}
+
+func TestResponsesSolToolsFreshDBFallbackRecovers(t *testing.T) {
+	accounts := solToolsTestAccounts(false, false, true)
+	before, err := json.Marshal(accounts)
+	require.NoError(t, err)
+	repo := &solToolsDBRefreshRepo{grokCredentialHandlerRepo: &grokCredentialHandlerRepo{accounts: accounts}}
+	upstream := newAstraProCapturedUpstream(&http.Response{
+		StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}},
+		Body: io.NopCloser(strings.NewReader(solToolsTestResponse)),
+	})
+	h := newSolToolsFailoverHandlerForRepo(t, repo, upstream)
+	c, rec := newAstraProFailoverContext(t, solToolsTestRequest(false))
+
+	h.Responses(c)
+
+	_, accountIDs, bodies := upstream.snapshot()
+	require.Equal(t, []int64{3}, accountIDs, "the fresh DB read must discover the native Responses account after both Chat-only accounts are excluded")
+	require.Len(t, bodies, 1)
+	require.Equal(t, "gpt-6.1-sol", gjson.GetBytes(bodies[0], "model").String())
+	require.JSONEq(t, gjson.Get(solToolsTestRequest(false), "tools").Raw, gjson.GetBytes(bodies[0], "tools").Raw)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Contains(t, rec.Body.String(), "function_call")
+	require.NotContains(t, rec.Body.String(), "response.failed")
+	require.Equal(t, 4, repo.selectorCalls(), "two account selections, one exhausted candidate read, and one fresh DB read")
+	require.Empty(t, repo.errorIDs())
+	require.Empty(t, repo.rateLimitedAccountIDs())
+	after, err := json.Marshal(accounts)
+	require.NoError(t, err)
+	require.JSONEq(t, string(before), string(after))
+}
+
+// The first three candidate reads expose only the two incompatible accounts;
+// the fresh DB fallback sees an account that became available in the meantime.
+type solToolsDBRefreshRepo struct {
+	*grokCredentialHandlerRepo
+}
+
+func (r *solToolsDBRefreshRepo) ListSchedulableByPlatform(ctx context.Context, platform string) ([]service.Account, error) {
+	accounts, err := r.grokCredentialHandlerRepo.ListSchedulableByPlatform(ctx, platform)
+	if err == nil && r.selectorCalls() < 4 {
+		return accounts[:2], nil
+	}
+	return accounts, err
+}
+
+func (r *solToolsDBRefreshRepo) ListSchedulableByGroupIDAndPlatform(ctx context.Context, _ int64, platform string) ([]service.Account, error) {
+	return r.ListSchedulableByPlatform(ctx, platform)
+}
+
+func (r *solToolsDBRefreshRepo) ListSchedulableUngroupedByPlatform(ctx context.Context, platform string) ([]service.Account, error) {
+	return r.ListSchedulableByPlatform(ctx, platform)
 }
 
 func TestResponsesSolPlainTextStillUsesChatAccount(t *testing.T) {
@@ -158,8 +213,13 @@ func solToolsTestAccounts(supported ...bool) []service.Account {
 
 func newSolToolsFailoverHandler(t *testing.T, accounts []service.Account, upstream service.HTTPUpstream) (*OpenAIGatewayHandler, *grokCredentialHandlerRepo) {
 	t.Helper()
-	cfg := &config.Config{RunMode: config.RunModeSimple}
 	repo := &grokCredentialHandlerRepo{accounts: accounts}
+	return newSolToolsFailoverHandlerForRepo(t, repo, upstream), repo
+}
+
+func newSolToolsFailoverHandlerForRepo(t *testing.T, repo service.AccountRepository, upstream service.HTTPUpstream) *OpenAIGatewayHandler {
+	t.Helper()
+	cfg := &config.Config{RunMode: config.RunModeSimple}
 	gateway := service.NewOpenAIGatewayService(
 		repo, nil, nil, nil, nil, nil, nil, cfg,
 		nil, nil, nil, nil, nil, upstream, nil, nil, nil, nil, nil, nil, nil, nil,
@@ -172,5 +232,5 @@ func newSolToolsFailoverHandler(t *testing.T, accounts []service.Account, upstre
 		nil, nil, nil, nil, cfg,
 	)
 	h.maxAccountSwitches = 10
-	return h, repo
+	return h
 }
