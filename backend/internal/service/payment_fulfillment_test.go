@@ -617,6 +617,23 @@ func TestValidateProviderNotificationMetadataRejectsAlipaySnapshotMismatch(t *te
 	assert.ErrorContains(t, err, "alipay app_id mismatch")
 }
 
+func TestValidateProviderNotificationMetadataRejectsMiaoPaySnapshotMismatch(t *testing.T) {
+	t.Parallel()
+
+	order := &dbent.PaymentOrder{
+		PaymentType: payment.TypeMiaoPay,
+		ProviderSnapshot: map[string]any{
+			"schema_version":  2,
+			"merchant_app_id": "miaopay-app-expected",
+		},
+	}
+
+	err := validateProviderNotificationMetadata(order, payment.TypeMiaoPay, map[string]string{
+		"appid": "miaopay-app-other",
+	})
+	assert.ErrorContains(t, err, "miaopay appid mismatch")
+}
+
 func TestValidateProviderNotificationMetadataRejectsEasyPaySnapshotMismatch(t *testing.T) {
 	t.Parallel()
 
@@ -756,7 +773,7 @@ func TestFulfillmentLeaseVersionRejectsStaleWorker(t *testing.T) {
 	require.NotNil(t, secondLease)
 	require.False(t, firstLease.version.Equal(secondLease.version))
 
-	err = svc.markCompleted(ctx, order, firstLease, "SUBSCRIPTION_SUCCESS")
+	err = svc.markCompleted(ctx, order, firstLease, "SUBSCRIPTION_SUCCESS", nil)
 	require.Error(t, err)
 	require.Equal(t, "CONFLICT", infraerrors.Reason(err))
 	svc.markFailed(ctx, order.ID, firstLease, errors.New("stale worker failure"))
@@ -764,7 +781,7 @@ func TestFulfillmentLeaseVersionRejectsStaleWorker(t *testing.T) {
 	reloaded, err := client.PaymentOrder.Get(ctx, order.ID)
 	require.NoError(t, err)
 	require.Equal(t, OrderStatusRecharging, reloaded.Status)
-	require.NoError(t, svc.markCompleted(ctx, order, secondLease, "SUBSCRIPTION_SUCCESS"))
+	require.NoError(t, svc.markCompleted(ctx, order, secondLease, "SUBSCRIPTION_SUCCESS", nil))
 }
 
 func TestPublicRedeemStillEnforcesFailureLimit(t *testing.T) {
@@ -890,6 +907,7 @@ func TestExecuteBalanceFulfillmentRecoversAfterRedeemWithoutCreditingAgain(t *te
 	svc := &PaymentService{
 		entClient:     client,
 		redeemService: &RedeemService{redeemRepo: redeemRepo},
+		userRepo:      &userRepoStub{user: &User{ID: order.UserID, Balance: order.Amount}},
 	}
 
 	require.NoError(t, svc.ExecuteBalanceFulfillment(ctx, order.ID))
@@ -1063,11 +1081,11 @@ func TestExecuteSubscriptionFulfillmentRecoversCommittedAssignmentWithoutExtendi
 	require.Equal(t, 1, assignmentAuditCount)
 }
 
-func TestHasPaymentSubscriptionOrderNoteRequiresIndependentExactLine(t *testing.T) {
+func TestSubscriptionNotesContainExactLineRequiresIndependentExactLine(t *testing.T) {
 	t.Parallel()
-	require.True(t, hasPaymentSubscriptionOrderNote("before\r\npayment order 42\r\nafter", "payment order 42"))
-	require.False(t, hasPaymentSubscriptionOrderNote("payment order 420", "payment order 42"))
-	require.False(t, hasPaymentSubscriptionOrderNote("prefix payment order 42 suffix", "payment order 42"))
+	require.True(t, subscriptionNotesContainExactLine("before\r\npayment order 42\r\nafter", "payment order 42"))
+	require.False(t, subscriptionNotesContainExactLine("payment order 420", "payment order 42"))
+	require.False(t, subscriptionNotesContainExactLine("prefix payment order 42 suffix", "payment order 42"))
 }
 
 func createPaymentFulfillmentSubscriptionOrder(
