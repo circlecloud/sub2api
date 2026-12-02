@@ -6511,6 +6511,16 @@
         </div>
         <!-- /Tab: OpenAI -->
 
+        <!-- Tab: Image generation (retains the FireFly tab key for compatibility) -->
+        <div v-show="activeTab === 'firefly'" class="space-y-6">
+          <SettingsImageGeneration
+            ref="settingsImageGenerationRef"
+            :object-storage="form.openai_chat_image_object_storage"
+            :proxies="settingsProxies"
+            :save-object-storage="saveImageObjectStorageSettings"
+          />
+        </div>
+
         <!-- Tab: Kiro -->
         <!-- /Tab: Kiro -->
         <!-- Tab: General -->
@@ -9196,6 +9206,7 @@ import Toggle from "@/components/common/Toggle.vue";
 import ProxySelector from "@/components/common/ProxySelector.vue";
 import ImageUpload from "@/components/common/ImageUpload.vue";
 import SettingsOpenAIExtension from "@/views/admin/SettingsOpenAIExtension.vue";
+import SettingsImageGeneration from "@/views/admin/SettingsImageGeneration.vue";
 import BackupSettings from "@/views/admin/BackupView.vue";
 import EmailTemplateEditor from "@/views/admin/settings/EmailTemplateEditor.vue";
 import RechargeBonusTierEditor from "@/components/admin/settings/RechargeBonusTierEditor.vue";
@@ -9288,6 +9299,10 @@ const settingsTabs = [
     key: "openai" as SettingsTab,
     icon: "sparkles" as const,
     platform: "openai" as const,
+  },
+  {
+    key: "firefly" as SettingsTab,
+    icon: "photo" as const,
   },
   { key: "payment" as SettingsTab, icon: "creditCard" as const },
   { key: "email" as SettingsTab, icon: "mail" as const },
@@ -9388,6 +9403,9 @@ const openAIResponsesDeveloperPrefixModelOptions = computed(() => normalizeStrin
   ...form.openai_excel_free_models,
   ...form.openai_excel_paid_models,
 ]));
+const settingsImageGenerationRef = ref<InstanceType<
+  typeof SettingsImageGeneration
+> | null>(null);
 const testingSmtp = ref(false);
 const sendingTestEmail = ref(false);
 const smtpPasswordManuallyEdited = ref(false);
@@ -12551,6 +12569,10 @@ async function saveSettings() {
   try {
     if (activeTab.value === "openai") {
       await saveOpenAISettings();
+      return;
+    }
+    if (activeTab.value === "firefly") {
+      await settingsImageGenerationRef.value?.saveImageSettings();
       return;
     }
     const normalizedTableDefaultPageSize = Math.floor(

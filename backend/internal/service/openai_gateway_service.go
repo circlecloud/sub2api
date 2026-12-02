@@ -622,6 +622,7 @@ func NewOpenAIGatewayService(
 	var userPlatformQuotaRepo UserPlatformQuotaRepository
 	var openAIChatImageObjectStorage OpenAIChatImageMaterializer
 	var proxyResolver *ProxyResolver
+	var fireFlyAnonymousPool *FireFlyAnonymousPool
 	for _, dep := range optionalDeps {
 		switch v := dep.(type) {
 		case ProxyRepository:
@@ -638,7 +639,12 @@ func NewOpenAIGatewayService(
 			openAIChatImageObjectStorage = v
 		case *ProxyResolver:
 			proxyResolver = v
+		case *FireFlyAnonymousPool:
+			fireFlyAnonymousPool = v
 		}
+	}
+	if fireFlyAnonymousPool == nil {
+		fireFlyAnonymousPool = NewFireFlyAnonymousPool()
 	}
 	svc := &OpenAIGatewayService{
 		accountRepo:         accountRepo,

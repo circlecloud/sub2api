@@ -3473,6 +3473,7 @@ import type {
   OpenCodeGoUsageWindow,
   TempUnschedulableScope
 } from '@/types'
+import FireFlyAuthFields from './FireFlyAuthFields.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import Select from '@/components/common/Select.vue'
@@ -4502,6 +4503,14 @@ const normalizeOpenAIResponsesMode = (mode: unknown): OpenAIResponsesMode => {
     return mode
   }
   return 'auto'
+}
+const isOpenAIFireFlyAccount = computed(() => props.account?.platform === 'openai' && props.account?.type === 'firefly')
+const normalizeFireFlyAnonymousCredentialCount = (value: unknown) => {
+  const count = typeof value === 'string' ? Number(value.trim()) : Number(value)
+  if (!Number.isFinite(count) || !Number.isInteger(count) || count < 1 || count > 128) {
+    return 8
+  }
+  return count
 }
 const isOpenAILoginAccount = computed(() => isOpenAIWebAccount(props.account))
 const usesOpenAIChatCompletionsUpstreamProtocol = computed(() => {
@@ -5875,6 +5884,8 @@ const parseDateTimeLocal = parseDateTimeLocalInput
 
 // Methods
 const handleClose = () => {
+  if (isOpenAISiwcAccount(props.account)) { siwcEditSession++; submitting.value = false }
+  fireflyCookie.value = ''
   antigravityMixedChannelConfirmed.value = false
   clearMixedChannelDialog()
   emit('close')

@@ -1645,6 +1645,9 @@ func (s *OpenAIGatewayService) writeOpenAIImagesStreamEvent(c *gin.Context, flus
 		MarkOpenAIImageStreamErrorCommunicated(c)
 	}
 	flusher.Flush()
+	if c.Request != nil {
+		markFireFlyAttemptStreamEvent(c.Request.Context(), payload)
+	}
 	return nil
 }
 

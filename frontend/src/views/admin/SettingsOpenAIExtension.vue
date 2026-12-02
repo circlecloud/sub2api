@@ -1184,6 +1184,7 @@ type OpenAISectionKey = (typeof openAISectionDefinitions)[number]['key']
 
 const activeOpenAISection = ref<OpenAISectionKey>('requestProcessing')
 
+type WebCapabilityTabKey = 'webSettings' | 'imageModelMapping'
 
 const activeWebCapabilityTab = ref<WebCapabilityTabKey>('webSettings')
 

@@ -135,6 +135,9 @@ func AccountCanServeInterface(account *Account, interfacePlatform string, capabi
 		if interfacePlatform != PlatformOpenAI {
 			return false
 		}
+		if account.IsOpenAIFireFly() {
+			return capability == AccountInterfaceCapabilityOpenAIImages
+		}
 		if isOpenAIBackendOnlyWebAccount(account) {
 			return capability == AccountInterfaceCapabilityOpenAIWebBackend || capability == AccountInterfaceCapabilityOpenAIImages
 		}

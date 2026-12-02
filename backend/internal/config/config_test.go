@@ -940,6 +940,14 @@ func TestLoadOpenAIHTTP2DisabledFromEnv(t *testing.T) {
 	require.False(t, cfg.Gateway.OpenAIHTTP2.Enabled)
 }
 
+func TestLoadIgnoresLegacyFireFlyImageBaseURLFromEnv(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	t.Setenv("GATEWAY_FIREFLY_IMAGE_BASE_URL", "https://firefly-config.test/v1")
+
+	_, err := Load()
+	require.NoError(t, err)
+}
+
 func TestLoadDefaultOpenAIResponseHeaderTimeoutUnlimited(t *testing.T) {
 	resetViperWithJWTSecret(t)
 

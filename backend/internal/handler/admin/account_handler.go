@@ -684,6 +684,44 @@ func (h *AccountHandler) listAccountSchedulerScoreFilterPool(ctx context.Context
 	return accounts
 }
 
+func validateCreateFireFlyAccountRequest(req *CreateAccountRequest) error {
+	if req == nil || req.Type != service.AccountTypeFireFly {
+		return nil
+	}
+	if req.Platform != service.PlatformOpenAI {
+		return infraerrors.BadRequest("FIREFLY_PLATFORM_UNSUPPORTED", "firefly accounts require openai platform")
+	}
+	credentials, err := service.NormalizeFireFlyAccountCredentials(req.Credentials, true)
+	if err != nil {
+		return err
+	}
+	req.Credentials = credentials
+	return nil
+}
+
+func validateUpdateFireFlyAccountRequest(req *UpdateAccountRequest, existingType string, existingAdobe ...bool) error {
+	// Adobe partial edits are validated with the authoritative credentials in the service.
+	if len(existingAdobe) > 0 && existingAdobe[0] {
+		return nil
+	}
+	if req == nil || req.Credentials == nil {
+		return nil
+	}
+	targetType := req.Type
+	if targetType == "" {
+		targetType = existingType
+	}
+	if targetType != service.AccountTypeFireFly {
+		return nil
+	}
+	credentials, err := service.NormalizeFireFlyAccountCredentials(req.Credentials, true)
+	if err != nil {
+		return err
+	}
+	req.Credentials = credentials
+	return nil
+}
+
 func parseAccountLastUsedFilter(c *gin.Context) (string, *time.Time, *time.Time, error) {
 	return parseAccountLastUsedFilterValues(
 		c.Query("last_used_filter"),
@@ -1245,6 +1283,10 @@ func (h *AccountHandler) Create(c *gin.Context) {
 		response.BadRequest(c, "rate_multiplier must be >= 0")
 		return
 	}
+	if err := validateCreateFireFlyAccountRequest(&req); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
 	// base_rpm 输入校验：负值归零，超过 10000 截断
 	sanitizeExtraBaseRPM(req.Extra)
 	if err := service.ValidateUpstreamRequestIDHeaderExtra(req.Extra); err != nil {
@@ -1384,6 +1426,21 @@ func (h *AccountHandler) Update(c *gin.Context) {
 		response.BadRequest(c, "rate_multiplier must be >= 0")
 		return
 	}
+	existingType := ""
+	existingAdobe := false
+	if req.Credentials != nil && (req.Type == "" || req.Type == service.AccountTypeFireFly) {
+		existing, err := h.adminService.GetAccount(c.Request.Context(), accountID)
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		existingType = existing.Type
+		existingAdobe = existing.IsFireFlyAdobe()
+	}
+	if err := validateUpdateFireFlyAccountRequest(&req, existingType, existingAdobe); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
 	// base_rpm 输入校验：负值归零，超过 10000 截断
 	sanitizeExtraBaseRPM(req.Extra)
 	if err := service.ValidateUpstreamRequestIDHeaderExtra(req.Extra); err != nil {
@@ -1501,8 +1558,10 @@ type TestAccountRequest struct {
 	Mode    string `json:"mode"`
 	// Optional media for Grok (and future) real generation tests.
 	// ImageDataURL / AudioDataURL are data:<mime>;base64,... payloads.
-	ImageDataURL string `json:"image_data_url"`
-	AudioDataURL string `json:"audio_data_url"`
+	ImageDataURL  string                        `json:"image_data_url"`
+	ImageDataURLs []string                      `json:"image_data_urls"`
+	TextFiles     []service.AccountTestTextFile `json:"text_files"`
+	AudioDataURL  string                        `json:"audio_data_url"`
 }
 
 type SyncFromCRSRequest struct {
@@ -2586,6 +2645,24 @@ func (h *AccountHandler) BatchUpdateCredentials(c *gin.Context) {
 	})
 }
 
+func parseBulkUpdateExpiresAt(raw json.RawMessage) (*service.NullableInt64Update, bool, error) {
+	if len(raw) == 0 {
+		return nil, false, nil
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return nil, false, nil
+	}
+	if trimmed == "null" {
+		return &service.NullableInt64Update{}, true, nil
+	}
+	var value int64
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return nil, true, err
+	}
+	return &service.NullableInt64Update{Value: &value}, true, nil
+}
+
 // BulkUpdate handles bulk updating accounts with selected fields/credentials.
 // POST /api/v1/admin/accounts/bulk-update
 func (h *AccountHandler) BulkUpdate(c *gin.Context) {
@@ -2598,8 +2675,13 @@ func (h *AccountHandler) BulkUpdate(c *gin.Context) {
 		response.BadRequest(c, "rate_multiplier must be >= 0")
 		return
 	}
-	if len(req.AccountIDs) == 0 && req.Filters == nil {
-		response.BadRequest(c, "account_ids or filters is required")
+	if (len(req.AccountIDs) > 0) == (req.Filters != nil) {
+		response.BadRequest(c, "exactly one of account_ids or filters must be provided")
+		return
+	}
+	expiresAt, expiresAtProvided, err := parseBulkUpdateExpiresAt(req.ExpiresAt)
+	if err != nil {
+		response.BadRequest(c, "expires_at must be a Unix timestamp or null")
 		return
 	}
 	// base_rpm 输入校验：负值归零，超过 10000 截断
@@ -2621,6 +2703,8 @@ func (h *AccountHandler) BulkUpdate(c *gin.Context) {
 		req.LoadFactor != nil ||
 		req.Status != "" ||
 		req.Schedulable != nil ||
+		expiresAtProvided ||
+		req.AutoPauseOnExpired != nil ||
 		req.GroupIDs != nil ||
 		len(req.Credentials) > 0 ||
 		len(req.Extra) > 0 ||
@@ -2649,6 +2733,8 @@ func (h *AccountHandler) BulkUpdate(c *gin.Context) {
 		LoadFactor:            req.LoadFactor,
 		Status:                req.Status,
 		Schedulable:           req.Schedulable,
+		ExpiresAt:             expiresAt,
+		AutoPauseOnExpired:    req.AutoPauseOnExpired,
 		GroupIDs:              req.GroupIDs,
 		Credentials:           req.Credentials,
 		Extra:                 req.Extra,

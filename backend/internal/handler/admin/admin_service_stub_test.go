@@ -24,6 +24,8 @@ type stubAdminService struct {
 	boundAuthIdentity                   *service.AdminBindAuthIdentityInput
 	boundAuthIdentityFor                int64
 	createdAccounts                     []*service.CreateAccountInput
+	updatedAccountIDs                   []int64
+	updatedAccounts                     []*service.UpdateAccountInput
 	createdGroups                       []*service.CreateGroupInput
 	deletedGroupIDs                     []int64
 	guardedDeletedGroupIDs              []int64
@@ -50,7 +52,13 @@ type stubAdminService struct {
 	updateAccountExtraCalls             int
 	bulkUpdateGroupsErr                 error
 	checkMixedErr                       error
+	lastBulkUpdateInput                 *service.BulkUpdateAccountsInput
 	lastBulkUpdateGroups                *service.BulkUpdateGroupsInput
+	lastBulkPreview                     *service.AccountBulkFilter
+	lastBulkResolve                     *service.AccountBulkFilter
+	bulkPreviewResult                   *service.BulkAccountTargetPreview
+	bulkResolveResult                   []service.BulkAccountTargetRef
+	bulkResolveTargets                  []int64
 	lastMixedCheck                      struct {
 		accountID int64
 		platform  string
@@ -560,6 +568,9 @@ func (s *stubAdminService) UpdateAccount(ctx context.Context, id int64, input *s
 	s.mu.Lock()
 	s.updateAccountCalls++
 	s.lastUpdateAccountInput = input
+	s.updatedAccountIDs = append(s.updatedAccountIDs, id)
+	s.updatedAccounts = append(s.updatedAccounts, input)
+	s.mu.Unlock()
 	if s.updateAccountErr != nil {
 		return nil, s.updateAccountErr
 	}
@@ -609,10 +620,43 @@ func (s *stubAdminService) SetAccountSchedulable(ctx context.Context, id int64, 
 
 func (s *stubAdminService) BulkUpdateAccounts(ctx context.Context, input *service.BulkUpdateAccountsInput) (*service.BulkUpdateAccountsResult, error) {
 	s.lastBulkUpdateAccountInput = input
+	s.lastBulkUpdateInput = input
+	if input != nil && input.Filters != nil {
+		s.lastBulkResolve = input.Filters
+	}
 	if s.bulkUpdateAccountErr != nil {
 		return nil, s.bulkUpdateAccountErr
 	}
-	return &service.BulkUpdateAccountsResult{Success: len(input.AccountIDs), Failed: 0, SuccessIDs: input.AccountIDs}, nil
+	if input == nil {
+		return &service.BulkUpdateAccountsResult{}, nil
+	}
+	accountIDs := input.AccountIDs
+	if len(accountIDs) == 0 && input.Filters != nil && len(s.bulkResolveTargets) > 0 {
+		accountIDs = append([]int64(nil), s.bulkResolveTargets...)
+	}
+	return &service.BulkUpdateAccountsResult{Success: len(accountIDs), Failed: 0, SuccessIDs: append([]int64(nil), accountIDs...)}, nil
+}
+
+func (s *stubAdminService) PreviewBulkUpdateTargets(ctx context.Context, filter service.AccountBulkFilter) (*service.BulkAccountTargetPreview, error) {
+	copied := filter
+	s.lastBulkPreview = &copied
+	if s.bulkPreviewResult != nil {
+		return s.bulkPreviewResult, nil
+	}
+	return &service.BulkAccountTargetPreview{Count: int64(len(s.accounts))}, nil
+}
+
+func (s *stubAdminService) ResolveBulkUpdateTargets(ctx context.Context, filter service.AccountBulkFilter) ([]service.BulkAccountTargetRef, error) {
+	copied := filter
+	s.lastBulkResolve = &copied
+	if s.bulkResolveResult != nil {
+		return append([]service.BulkAccountTargetRef(nil), s.bulkResolveResult...), nil
+	}
+	items := make([]service.BulkAccountTargetRef, 0, len(s.accounts))
+	for _, account := range s.accounts {
+		items = append(items, service.BulkAccountTargetRef{ID: account.ID, Platform: account.Platform, Type: account.Type})
+	}
+	return items, nil
 }
 
 func (s *stubAdminService) CheckMixedChannelRisk(ctx context.Context, currentAccountID int64, currentAccountPlatform string, groupIDs []int64) error {

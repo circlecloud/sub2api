@@ -76,6 +76,7 @@ vi.mock('@/api/admin', () => ({
       previewBatchDelete,
       confirmBatchDelete,
       getUsage,
+      getBatchUsage,
       getById,
       refreshCredentials,
       exportData,

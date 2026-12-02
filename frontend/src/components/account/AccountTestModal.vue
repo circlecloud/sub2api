@@ -77,6 +77,20 @@
         />
       </div>
 
+      <div v-if="supportsImageTest" class="space-y-1.5">
+        <div class="flex items-center gap-3">
+          <button type="button" class="btn btn-secondary btn-sm" :disabled="status === 'connecting' || isReadingImage" @click="imageFileInput?.click()">{{ t('admin.accounts.attachments.choose') }}</button>
+          <span v-if="isReadingImage" class="text-xs">{{ t('common.loading') }}</span>
+          <button v-if="attachments.length || isReadingImage" type="button" class="btn btn-secondary btn-sm" :disabled="status === 'connecting'" data-testid="clear-image-upload" @click="clearImageUpload">{{ t('common.clear') }}</button>
+          <input ref="imageFileInput" type="file" :accept="accountTestAttachmentAccept" multiple class="hidden" :disabled="status === 'connecting' || isReadingImage" @change="onImageFileChange" />
+        </div>
+        <div v-for="(attachment, index) in attachments" :key="index" class="flex items-center gap-3 rounded-lg border border-gray-200 p-2 dark:border-dark-500" data-testid="test-attachment">
+          <img v-if="attachment.kind === 'image'" :src="attachment.dataURL" :alt="t('admin.accounts.grok.uploadPreviewAlt')" class="h-16 w-16 object-contain" />
+          <span class="min-w-0 flex-1 truncate text-xs">{{ attachment.filename }}</span>
+          <button type="button" class="btn btn-secondary btn-sm" :disabled="status === 'connecting'" data-testid="remove-attachment" @click="removeAttachment(index)">{{ t('common.remove') }}</button>
+        </div>
+      </div>
+
       <!-- Terminal Output -->
       <div class="group relative">
         <div
@@ -205,7 +219,7 @@
         </button>
         <button
           @click="startTest"
-          :disabled="status === 'connecting' || !selectedModelId"
+          :disabled="status === 'connecting' || !selectedModelId || (supportsImageTest && (isReadingImage || !testPrompt.trim()))"
           :class="[
             'flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-medium transition-all',
             status === 'connecting' || !selectedModelId
@@ -386,6 +400,7 @@ const resetState = () => {
 }
 
 const handleClose = () => {
+  clearImageUpload()
   abortStream()
   emit('close')
 }
@@ -410,7 +425,7 @@ const scrollToBottom = async () => {
 }
 
 const startTest = async () => {
-  if (!props.account || !selectedModelId.value) return
+  if (!props.account || !canUseAccountInference(props.account) || !selectedModelId.value || status.value === 'connecting' || (supportsImageTest.value && (isReadingImage.value || !testPrompt.value.trim()))) return
 
   resetState()
   status.value = 'connecting'
@@ -436,7 +451,8 @@ const startTest = async () => {
       body: JSON.stringify({
         model_id: selectedModelId.value,
         prompt: supportsImageTest.value ? testPrompt.value.trim() : '',
-        mode: isOpenAIAccount.value ? testMode.value : 'default'
+        mode: canUseOpenAICompactTest.value ? testMode.value : 'default',
+        ...(supportsImageTest.value ? attachmentRequest.value : {})
       }),
       signal: abortController.signal
     })

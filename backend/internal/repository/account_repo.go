@@ -267,6 +267,9 @@ func (r *accountRepository) CreateWithAccountGroups(ctx context.Context, account
 		if err := tx.Commit(); err != nil {
 			return err
 		}
+		if account.IsFireFlyAdobe() {
+			r.syncSchedulerAccountSnapshotDetached(ctx, account.ID)
+		}
 	}
 	return nil
 }
@@ -3681,7 +3684,23 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 		}
 		updates.Extra[service.UpstreamBillingProbeEnabledExtraKey] = *updates.ProbeEnabled
 	}
-	// JSONB 需要合并而非覆盖，使用 raw SQL 保持旧行为。
+	if updates.ExpiresAt != nil {
+		if updates.ExpiresAt.Value == nil {
+			setClauses = append(setClauses, "expires_at = NULL")
+		} else {
+			setClauses = append(setClauses, "expires_at = $"+itoa(idx))
+			args = append(args, time.Unix(*updates.ExpiresAt.Value, 0).UTC())
+			idx++
+		}
+	}
+	if updates.AutoPauseOnExpired != nil {
+		setClauses = append(setClauses, "auto_pause_on_expired = $"+itoa(idx))
+		args = append(args, *updates.AutoPauseOnExpired)
+		idx++
+	}
+	// JSONB 默认合并；FireFly 凭据使用严格整对象契约，批量更新时必须替换，
+	// 避免遗留 API key/OAuth 字段在合并后继续留存。placeholder 同时供
+	// Ollama Cloud 身份变更检测使用。
 	credentialPlaceholder := ""
 	if len(updates.Credentials) > 0 {
 		payload, err := json.Marshal(updates.Credentials)
@@ -3689,7 +3708,12 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 			return 0, err
 		}
 		credentialPlaceholder = "$" + itoa(idx)
-		setClauses = append(setClauses, "credentials = COALESCE(credentials, '{}'::jsonb) || "+credentialPlaceholder+"::jsonb")
+		credentialsExpression := "COALESCE(credentials, '{}'::jsonb) || " + credentialPlaceholder + "::jsonb"
+		if updates.ReplaceCredentials {
+			credentialsExpression = credentialPlaceholder + "::jsonb"
+		}
+		credentialsExpression = "CASE WHEN platform = 'openai' AND " + openAISiwcFlowSQL + " THEN COALESCE(credentials, '{}'::jsonb) || " + openAISiwcConfigurationSQL(credentialPlaceholder+"::jsonb") + " ELSE " + credentialsExpression + " END"
+		setClauses = append(setClauses, "credentials = "+credentialsExpression)
 		args = append(args, payload)
 		idx++
 	}

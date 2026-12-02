@@ -1984,6 +1984,133 @@ export async function resetWebSearchUsage(payload: {
   );
 }
 
+// FireFly Settings
+export interface FireFlyModelMapping {
+  model_id: string;
+  upstream_model_id: string;
+  upstream_model_version: string;
+}
+
+export interface FireFlySettings {
+  firefly_base_url: string;
+  firefly_ims_token_url: string;
+  firefly_generate_path: string;
+  firefly_upload_image_path: string;
+  firefly_client_id: string;
+  firefly_origin: string;
+  firefly_referer: string;
+  firefly_user_agent: string;
+  firefly_token_scope: string;
+  firefly_feature_auth_profile_url: string;
+  firefly_ims_validate_token_url: string;
+  firefly_poll_attempts: number;
+  firefly_poll_interval_seconds: number;
+  firefly_device_ttl_seconds: number;
+  firefly_default_model_id: string;
+  firefly_session_pool_mode: 'account' | 'global_proxy' | string;
+  firefly_session_warm_pool_enabled: boolean;
+  firefly_session_warm_pool_target_ready: number;
+  firefly_session_warm_pool_low_watermark: number;
+  firefly_session_warm_pool_per_proxy_target: number;
+  firefly_session_warm_pool_refill_batch_size: number;
+  firefly_session_warm_pool_refill_interval_seconds: number;
+  firefly_session_warm_pool_proxy_cooldown_seconds: number;
+  firefly_429_session_switches: number;
+  firefly_reference_download_retries: number;
+  firefly_result_download_retries: number;
+  firefly_model_mappings: FireFlyModelMapping[];
+}
+
+export class InvalidFireFlySettingsResponseError extends Error {
+  constructor() {
+    super("Invalid FireFly settings response");
+    this.name = "InvalidFireFlySettingsResponseError";
+  }
+}
+
+const isString = (value: unknown): value is string => typeof value === "string";
+const isNumber = (value: unknown): value is number =>
+  typeof value === "number" && Number.isFinite(value);
+const isBoolean = (value: unknown): value is boolean => typeof value === "boolean";
+const isModelMappings = (value: unknown): value is FireFlyModelMapping[] =>
+  Array.isArray(value) &&
+  value.every(
+    (mapping) =>
+      typeof mapping === "object" &&
+      mapping !== null &&
+      isString((mapping as Record<string, unknown>).model_id) &&
+      isString((mapping as Record<string, unknown>).upstream_model_id) &&
+      isString((mapping as Record<string, unknown>).upstream_model_version),
+  );
+
+const fireFlySettingsValidators = {
+  firefly_base_url: isString,
+  firefly_ims_token_url: isString,
+  firefly_generate_path: isString,
+  firefly_upload_image_path: isString,
+  firefly_client_id: isString,
+  firefly_origin: isString,
+  firefly_referer: isString,
+  firefly_user_agent: isString,
+  firefly_token_scope: isString,
+  firefly_feature_auth_profile_url: isString,
+  firefly_ims_validate_token_url: isString,
+  firefly_poll_attempts: isNumber,
+  firefly_poll_interval_seconds: isNumber,
+  firefly_device_ttl_seconds: isNumber,
+  firefly_default_model_id: isString,
+  firefly_session_pool_mode: isString,
+  firefly_session_warm_pool_enabled: isBoolean,
+  firefly_session_warm_pool_target_ready: isNumber,
+  firefly_session_warm_pool_low_watermark: isNumber,
+  firefly_session_warm_pool_per_proxy_target: isNumber,
+  firefly_session_warm_pool_refill_batch_size: isNumber,
+  firefly_session_warm_pool_refill_interval_seconds: isNumber,
+  firefly_session_warm_pool_proxy_cooldown_seconds: isNumber,
+  firefly_429_session_switches: isNumber,
+  firefly_reference_download_retries: isNumber,
+  firefly_result_download_retries: isNumber,
+  firefly_model_mappings: isModelMappings,
+} satisfies Record<keyof FireFlySettings, (value: unknown) => boolean>;
+
+export function normalizeFireFlySettingsResponse(response: unknown): FireFlySettings {
+  if (typeof response !== "object" || response === null || Array.isArray(response)) {
+    throw new InvalidFireFlySettingsResponseError();
+  }
+
+  const values = response as Record<string, unknown>;
+  for (const [key, validate] of Object.entries(fireFlySettingsValidators)) {
+    if (!Object.prototype.hasOwnProperty.call(values, key) || !validate(values[key])) {
+      throw new InvalidFireFlySettingsResponseError();
+    }
+  }
+
+  const normalized = Object.fromEntries(
+    Object.keys(fireFlySettingsValidators).map((key) => [key, values[key]]),
+  ) as unknown as FireFlySettings;
+  normalized.firefly_model_mappings = normalized.firefly_model_mappings.map((mapping) => ({
+    model_id: mapping.model_id,
+    upstream_model_id: mapping.upstream_model_id,
+    upstream_model_version: mapping.upstream_model_version,
+  }));
+  return normalized;
+}
+
+export async function getFireFlySettings(): Promise<FireFlySettings> {
+  const { data } = await apiClient.get<unknown>("/admin/settings/firefly");
+  return normalizeFireFlySettingsResponse(data);
+}
+
+export async function updateFireFlySettings(
+  payload: Partial<FireFlySettings>,
+): Promise<FireFlySettings> {
+  const { data } = await apiClient.put<unknown>(
+    "/admin/settings/firefly",
+    payload,
+  );
+  return normalizeFireFlySettingsResponse(data);
+}
+
 export const settingsAPI = {
   getSettings,
   getOpenAISettings,
@@ -2022,6 +2149,8 @@ export const settingsAPI = {
   updateWebSearchEmulationConfig,
   testWebSearchEmulation,
   resetWebSearchUsage,
+  getFireFlySettings,
+  updateFireFlySettings,
 };
 
 export default settingsAPI;

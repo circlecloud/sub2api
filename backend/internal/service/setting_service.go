@@ -309,9 +309,11 @@ const (
 
 // NewSettingService 创建系统设置服务实例
 func NewSettingService(settingRepo SettingRepository, cfg *config.Config) *SettingService {
-	return &SettingService{
-		settingRepo: settingRepo,
-		cfg:         cfg,
+	s := &SettingService{
+		settingRepo:     settingRepo,
+		cfg:             cfg,
+		kiroSettings:    newKiroSettingsState(),
+		fireFlySettings: newFireFlySettingsState(),
 	}
 }
 

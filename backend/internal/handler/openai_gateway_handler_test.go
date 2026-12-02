@@ -2001,8 +2001,23 @@ func TestLogOpenAIAccountSelectFailure_EmitsFailureReasonFields(t *testing.T) {
 	require.Equal(t, "schedulable_accounts=0 warm_pool_candidates=0", fields["failure_detail"])
 }
 
-func (r *contentModerationHandlerTestRepo) ListLogs(ctx context.Context, filter service.ContentModerationLogFilter) ([]service.ContentModerationLog, *pagination.PaginationResult, error) {
-	return nil, nil, nil
+func TestLogOpenAIAccountSelectFailure_EmitsFireFlyFailureDetail(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	reqLog := zap.New(core)
+	decision := service.OpenAIAccountScheduleDecision{
+		Layer:         "load_balance",
+		FailureReason: "endpoint_incompatible",
+		FailureDetail: "FireFly: all_candidates_filtered total=1 required_platform=openai:firefly; Fallback: endpoint_incompatible required_capability=responses_native",
+	}
+
+	logOpenAIAccountSelectFailure(nil, reqLog, "openai.responses.image_route.account_select_failed", decision, service.ErrNoAvailableAccounts, 0)
+
+	entries := logs.All()
+	require.Len(t, entries, 1)
+	fields := entries[0].ContextMap()
+	require.Equal(t, "endpoint_incompatible", fields["failure_reason"])
+	require.Contains(t, fields["failure_detail"], "FireFly: all_candidates_filtered")
+	require.Contains(t, fields["failure_detail"], "required_platform=openai:firefly")
 }
 
 func TestLogOpenAIAccountSelectFailure_InfersReasonFromErrorWhenDecisionMissing(t *testing.T) {
@@ -5619,6 +5634,96 @@ func TestOpenAIResponses_ImageModelFreeOnlyGroupRejectsUnsupportedNativeOptions(
 	require.Nil(t, upstream.lastReq)
 }
 
+func TestOpenAIResponses_ImageModelWithoutExplicitSessionBypassesStickyWait(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	backendClient, backendCalls, _ := newOpenAIImageScopedBackendSuccessClientForHandlerTest(t)
+	withOpenAIWebBackendAPIClientFactoryForHandlerTest(t, func(proxyURL string) (*req.Client, error) {
+		return backendClient, nil
+	})
+
+	groupID := int64(7042)
+	stickyAccountID := int64(704201)
+	fallbackAccountID := int64(704202)
+	accounts := []service.Account{
+		{
+			ID:          stickyAccountID,
+			Platform:    service.PlatformOpenAI,
+			Type:        service.AccountTypeOAuth,
+			Status:      service.StatusActive,
+			Schedulable: true,
+			Concurrency: 1,
+			Priority:    0,
+			GroupIDs:    []int64{groupID},
+			Credentials: map[string]any{"access_token": "sticky-token", "plan_type": "free"},
+			Extra: map[string]any{
+				"openai_device_id":                 "device-sticky",
+				"openai_session_id":                "session-sticky",
+				"openai_oauth_web_backend_enabled": true,
+			},
+		},
+		{
+			ID:          fallbackAccountID,
+			Platform:    service.PlatformOpenAI,
+			Type:        service.AccountTypeOAuth,
+			Status:      service.StatusActive,
+			Schedulable: true,
+			Concurrency: 1,
+			Priority:    10,
+			GroupIDs:    []int64{groupID},
+			Credentials: map[string]any{"access_token": "fallback-token", "plan_type": "free"},
+			Extra: map[string]any{
+				"openai_device_id":                 "device-fallback",
+				"openai_session_id":                "session-fallback",
+				"openai_oauth_web_backend_enabled": true,
+			},
+		},
+	}
+	cfg := &config.Config{RunMode: config.RunModeSimple}
+	cfg.Gateway.Scheduling.StickySessionWaitTimeout = 5 * time.Millisecond
+	cfg.Gateway.Scheduling.StickySessionMaxWaiting = 1
+	cfg.Gateway.Scheduling.FallbackWaitTimeout = 5 * time.Millisecond
+	cfg.Gateway.Scheduling.FallbackMaxWaiting = 10
+	cfg.Gateway.OpenAIWS.LBTopK = 2
+	cfg.Gateway.OpenAIWS.SchedulerScoreWeights.Priority = 1
+	cfg.Gateway.OpenAIWS.SchedulerScoreWeights.Load = 1
+	cfg.Gateway.OpenAIWS.SchedulerScoreWeights.Queue = 1
+	cfg.Gateway.OpenAIWS.SchedulerScoreWeights.ErrorRate = 1
+	cfg.Gateway.OpenAIWS.SchedulerScoreWeights.TTFT = 1
+	stickyCache := &openAIHandlerStickyCacheStub{accountID: stickyAccountID}
+	var waitAttempts []int64
+	concurrencyCache := &concurrencyCacheMock{
+		acquireUserSlotFn: func(ctx context.Context, userID int64, maxConcurrency int, requestID string) (bool, error) {
+			return true, nil
+		},
+		acquireAccountSlotFn: func(ctx context.Context, accountID int64, maxConcurrency int, requestID string) (bool, error) {
+			return accountID == fallbackAccountID, nil
+		},
+		incrementAccountWaitCountFn: func(ctx context.Context, accountID int64, maxWait int) (bool, error) {
+			waitAttempts = append(waitAttempts, accountID)
+			return false, nil
+		},
+		getAccountsLoadBatchFn: func(ctx context.Context, accounts []service.AccountWithConcurrency) (map[int64]*service.AccountLoadInfo, error) {
+			return map[int64]*service.AccountLoadInfo{
+				stickyAccountID:   {AccountID: stickyAccountID, CurrentConcurrency: 1, WaitingCount: 1, LoadRate: 200},
+				fallbackAccountID: {AccountID: fallbackAccountID, CurrentConcurrency: 0, WaitingCount: 0, LoadRate: 0},
+			}, nil
+		},
+	}
+	upstream := &openAIHandlerHTTPUpstreamStub{err: fmt.Errorf("responses image without explicit session should use backend route")}
+	h := newOpenAIHandlerForImageSlotTestWithCache(t, accounts, cfg, upstream, stickyCache, concurrencyCache)
+	h.maxAccountSwitches = 2
+
+	w, c := newOpenAIImagesHandlerTestContext(groupID, "/openai/v1/responses", `{"model":"gpt-image-2","input":"draw a cat","stream":false}`)
+	h.Responses(c)
+
+	require.Equalf(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
+	require.Nil(t, upstream.lastReq, "backend-routed responses image request must not hit native Responses upstream")
+	require.Greater(t, backendCalls.Load(), int32(0))
+	require.Empty(t, waitAttempts, "responses image request without explicit session must not wait on a sticky account")
+	require.Zero(t, stickyCache.setAccountID, "responses image request without explicit session must not create a sticky binding")
+}
+
 func TestOpenAIResponses_ImageModelMixedGroupDefaultsToBackendRoute(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -5797,6 +5902,92 @@ func TestResponsesImageRouteSwitchingMessageDistinguishesProxyRetryFromAccountSw
 
 	message = responsesImageRouteSwitchingMessage(account, failoverErr, false)
 	require.Contains(t, message, "账号 FireFly 不可用 (status=429)，正在切换")
+}
+
+func TestOpenAIResponses_ImageModelStreamingBackendSemanticProgressStopsFailover(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	var sawFailToken bool
+	var sawSuccessToken bool
+	backendClient, _ := newOpenAIImagePreuploadBoundBackendClientForHandlerTest(t, func(req *http.Request, _ []byte) {
+		authz := strings.TrimSpace(req.Header.Get("Authorization"))
+		if strings.Contains(authz, "fail-token") {
+			sawFailToken = true
+		}
+		if strings.Contains(authz, "ok-token") {
+			sawSuccessToken = true
+		}
+	})
+	withOpenAIWebBackendAPIClientFactoryForHandlerTest(t, func(proxyURL string) (*req.Client, error) {
+		return backendClient, nil
+	})
+
+	groupID := int64(2)
+	accounts := []service.Account{
+		{
+			ID:          801,
+			Platform:    service.PlatformOpenAI,
+			Type:        service.AccountTypeOAuth,
+			Status:      service.StatusActive,
+			Schedulable: true,
+			Concurrency: 1,
+			Priority:    0,
+			GroupIDs:    []int64{groupID},
+			Credentials: map[string]any{"access_token": "fail-token", "plan_type": "free"},
+			Extra:       map[string]any{"openai_oauth_web_backend_enabled": true},
+		},
+		{
+			ID:          802,
+			Platform:    service.PlatformOpenAI,
+			Type:        service.AccountTypeOAuth,
+			Status:      service.StatusActive,
+			Schedulable: true,
+			Concurrency: 1,
+			Priority:    10,
+			GroupIDs:    []int64{groupID},
+			Credentials: map[string]any{"access_token": "ok-token", "plan_type": "free"},
+			Extra:       map[string]any{"openai_oauth_web_backend_enabled": true},
+		},
+	}
+	upstream := &openAIHandlerHTTPUpstreamStub{err: fmt.Errorf("responses upstream should not be called")}
+	cfg := &config.Config{}
+	cfg.Gateway.Scheduling.LoadBatchEnabled = false
+	cfg.Gateway.OpenAIWS.LBTopK = 1
+	stickyCache := &openAIHandlerStickyCacheStub{accountID: 801}
+	h := newOpenAIHandlerForImageSlotTestWithCache(t, accounts, cfg, upstream, stickyCache, nil)
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/openai/v1/responses", strings.NewReader(`{"model":"gpt-image-2","input":"draw a cat","stream":true}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Request.Header.Set("session_id", "responses-image-progress-switch")
+	c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{
+		ID:      105,
+		GroupID: &groupID,
+		User:    &service.User{ID: 1},
+		Group:   &service.Group{ID: groupID, AllowImageGeneration: true},
+	})
+	c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 1, Concurrency: 1})
+
+	h.Responses(c)
+
+	require.True(t, sawFailToken, "image routing should try the first eligible account")
+	require.False(t, sawSuccessToken, "semantic progress must stop failover before another backend account is attempted")
+	require.Positive(t, stickyCache.getSessionCalls)
+	require.Positive(t, stickyCache.setSessionCalls)
+	require.Zero(t, stickyCache.refreshCalls)
+	progressWriter := service.OpenAIResponsesImageProgressWriterFromContext(c.Request.Context())
+	require.NotNil(t, progressWriter)
+	require.True(t, progressWriter.HasSemanticOutput())
+	body := w.Body.String()
+	require.Contains(t, body, ":\n\n")
+	require.Contains(t, body, "event: response.created")
+	require.Contains(t, body, `"delta":"准备生成图片"`)
+	require.NotContains(t, body, "正在切换")
+	require.Contains(t, body, "event: response.failed")
+	require.NotContains(t, body, "event: response.completed")
+	require.NotContains(t, body, "event: error")
+	require.Nil(t, upstream.lastReq)
 }
 
 func TestOpenAIResponses_ImageModelPaidGroupKeepsResponsesRoute(t *testing.T) {

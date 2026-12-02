@@ -659,6 +659,9 @@ func registerSettingsRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpA
 		adminSettings.PUT("/openai", h.Admin.Setting.UpdateOpenAISettings)
 		adminSettings.GET("/openai/model-lists/accounts", h.Admin.Setting.SearchOpenAIModelListAccounts)
 		adminSettings.POST("/openai/model-lists/sync", h.Admin.Setting.SyncOpenAIModelList)
+		// FireFly 原生匿名链路设置（独立的 GET/PUT，与 OpenAI-compatible 配置解耦）
+		adminSettings.GET("/firefly", h.Admin.Setting.GetFireFlySettings)
+		adminSettings.PUT("/firefly", h.Admin.Setting.UpdateFireFlySettings)
 		adminSettings.GET("/openai/stream-rectifier/adaptive-status", h.Admin.Setting.GetOpenAIStreamRectifierAdaptiveStatus)
 		adminSettings.GET("/openai/stream-rectifier/adaptive-model-statuses", h.Admin.Setting.GetOpenAIStreamRectifierAdaptiveModelStatuses)
 		adminSettings.POST("/openai/chat-image-object-storage/test", h.Admin.Setting.TestOpenAIChatImageObjectStorage)

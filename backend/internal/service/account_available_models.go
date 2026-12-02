@@ -31,7 +31,17 @@ func AccountAvailableModelDescriptors(ctx context.Context, settingService *Setti
 	}
 
 	if account.IsOpenAI() {
+		if account.IsOpenAIFireFly() {
+			return fireFlyModelDescriptorsForModelsList(ctx, settingService)
+		}
 		mapping := account.GetModelMapping()
+		if isOpenAIBackendOnlyWebAccount(account) {
+			defaults := openAIImageBackendModelDescriptorsForModelsList(ctx, settingService)
+			if len(mapping) > 0 {
+				return availableModelDescriptorsFromMapping(mapping, defaults)
+			}
+			return defaults
+		}
 		if IsOpenAIModelListAccount(account) {
 			defaults := availableModelDescriptorsFromOpenAIModelIDs(settingService.OpenAIModelIDsForAccount(ctx, account))
 			if len(mapping) > 0 {
@@ -104,6 +114,9 @@ func AccountAvailableModelsSignature(account *Account) string {
 	}
 	if account.Platform == PlatformAntigravity {
 	}
+	if account.IsOpenAIFireFly() {
+		return PlatformOpenAI + "|firefly"
+	}
 
 	if account.IsOAuth() {
 		parts = append(parts, "oauth_family=true")
@@ -137,6 +150,34 @@ func AccountAvailableModelsSignature(account *Account) string {
 		}
 	}
 	return strings.Join(parts, "|")
+}
+
+func FireFlyModelIDsForModelsList(ctx context.Context, settingService *SettingService) []string {
+	settings := defaultFireFlySettings()
+	if settingService != nil {
+		if configured, err := settingService.GetFireFlySettings(ctx); err == nil && configured != nil {
+			settings = configured
+		}
+	}
+	ids := fireFlyModelIDsFromMappings(settings.ModelMappings)
+	if len(ids) == 0 {
+		ids = fireFlyModelIDsFromMappings(defaultFireFlyModelMappings)
+	}
+	return ids
+}
+
+func fireFlyModelDescriptorsForModelsList(ctx context.Context, settingService *SettingService) []AvailableModelDescriptor {
+	defaultsByID := openAIDefaultModelDescriptorsByID()
+	ids := FireFlyModelIDsForModelsList(ctx, settingService)
+	items := make([]AvailableModelDescriptor, 0, len(ids))
+	for _, id := range ids {
+		if item, ok := defaultsByID[id]; ok {
+			items = append(items, item)
+			continue
+		}
+		items = append(items, genericAvailableModelDescriptor(id))
+	}
+	return items
 }
 
 func OpenAIImageBackendModelIDsForModelsList(ctx context.Context, settingService *SettingService) []string {

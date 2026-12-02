@@ -33,10 +33,12 @@ type httpUpstreamRecorder struct {
 	lastProxyURL string
 	requests     []*http.Request
 	bodies       [][]byte
+	proxyURLs    []string
 
 	resp      *http.Response
 	responses []*http.Response
 	err       error
+	errors    []error
 }
 
 type passthroughErrReadCloser struct {
@@ -75,6 +77,14 @@ func (u *httpUpstreamRecorder) Do(req *http.Request, proxyURL string, accountID 
 		req.Body = io.NopCloser(bytes.NewReader(b))
 	}
 	u.requests = append(u.requests, req)
+	u.proxyURLs = append(u.proxyURLs, proxyURL)
+	if len(u.errors) > 0 {
+		err := u.errors[0]
+		u.errors = u.errors[1:]
+		if err != nil {
+			return nil, err
+		}
+	}
 	if u.err != nil {
 		return nil, u.err
 	}

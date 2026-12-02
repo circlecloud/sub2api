@@ -19,6 +19,7 @@ type accountRepoStubForBulkUpdate struct {
 	bulkUpdateIDs       []int64
 	bulkUpdateCalls     int
 	lastBulkUpdate      AccountBulkUpdate
+	bulkUpdatePayload   AccountBulkUpdate
 	bindGroupErrByID    map[int64]error
 	bindGroupsCalls     []int64
 	bindGroupsByAccount map[int64][]int64
@@ -26,6 +27,7 @@ type accountRepoStubForBulkUpdate struct {
 	createID            int64
 	createErr           error
 	updatedAccounts     []*Account
+	updatedAccount      *Account
 	updateErr           error
 	getByIDsAccounts    []*Account
 	getByIDsErr         error
@@ -56,6 +58,7 @@ func (s *accountRepoStubForBulkUpdate) BulkUpdate(_ context.Context, ids []int64
 	s.bulkUpdateCalls++
 	s.bulkUpdateIDs = append([]int64{}, ids...)
 	s.lastBulkUpdate = updates
+	s.bulkUpdatePayload = updates
 	if s.bulkUpdateErr != nil {
 		return 0, s.bulkUpdateErr
 	}
@@ -79,6 +82,7 @@ func (s *accountRepoStubForBulkUpdate) Create(_ context.Context, account *Accoun
 
 func (s *accountRepoStubForBulkUpdate) Update(_ context.Context, account *Account) error {
 	s.updatedAccounts = append(s.updatedAccounts, account)
+	s.updatedAccount = account
 	return s.updateErr
 }
 
@@ -601,3 +605,128 @@ func TestAdminServiceBulkUpdateAccounts_ValidatesFilterResolvedOpenAITargets(t *
 }
 
 
+func TestAdminServiceCreateAccountRejectsInvalidFireFlyCredentials(t *testing.T) {
+	repo := &accountRepoStubForBulkUpdate{}
+	svc := &adminServiceImpl{accountRepo: repo}
+
+	account, err := svc.CreateAccount(context.Background(), &CreateAccountInput{
+		Name:                 "FireFly",
+		Platform:             PlatformOpenAI,
+		Type:                 AccountTypeFireFly,
+		Credentials:          map[string]any{"api_key": "unsupported"},
+		SkipDefaultGroupBind: true,
+	})
+
+	require.Nil(t, account)
+	require.Equal(t, http.StatusBadRequest, infraerrors.Code(err))
+	require.Contains(t, err.Error(), "anonymous_credential_count")
+}
+
+func TestAdminServiceUpdateAccountValidatesFireFlyCredentialsWhenTypeOmitted(t *testing.T) {
+	repo := &accountRepoStubForBulkUpdate{
+		getByIDAccounts: map[int64]*Account{
+			42: {
+				ID:          42,
+				Platform:    PlatformOpenAI,
+				Type:        AccountTypeFireFly,
+				Credentials: map[string]any{"anonymous_credential_count": int64(8)},
+			},
+		},
+	}
+	svc := &adminServiceImpl{accountRepo: repo}
+
+	account, err := svc.UpdateAccount(context.Background(), 42, &UpdateAccountInput{
+		Credentials: map[string]any{"api_key": "unsupported"},
+	})
+
+	require.Nil(t, account)
+	require.Equal(t, http.StatusBadRequest, infraerrors.Code(err))
+	require.Nil(t, repo.updatedAccount)
+}
+
+func TestAdminServiceUpdateAccountReplacesLegacyFireFlyCredentials(t *testing.T) {
+	repo := &accountRepoStubForBulkUpdate{
+		getByIDAccounts: map[int64]*Account{
+			42: {
+				ID:       42,
+				Platform: PlatformOpenAI,
+				Type:     AccountTypeFireFly,
+				Credentials: map[string]any{
+					"anonymous_credential_count": int64(8),
+					"api_key":                    "legacy-secret",
+				},
+			},
+		},
+	}
+	svc := &adminServiceImpl{accountRepo: repo}
+
+	account, err := svc.UpdateAccount(context.Background(), 42, &UpdateAccountInput{
+		Credentials: map[string]any{"anonymous_credential_count": "16"},
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, account)
+	require.Equal(t, map[string]any{"anonymous_credential_count": int64(16)}, account.Credentials)
+	require.Equal(t, account, repo.updatedAccount)
+}
+
+func TestAdminServiceBulkUpdateAccountsRejectsInvalidFireFlyCredentials(t *testing.T) {
+	repo := &accountRepoStubForBulkUpdate{
+		getByIDsAccounts: []*Account{{
+			ID:       42,
+			Platform: PlatformOpenAI,
+			Type:     AccountTypeFireFly,
+		}},
+	}
+	svc := &adminServiceImpl{accountRepo: repo}
+
+	result, err := svc.BulkUpdateAccounts(context.Background(), &BulkUpdateAccountsInput{
+		AccountIDs:  []int64{42},
+		Credentials: map[string]any{"api_key": "unsupported"},
+	})
+
+	require.Nil(t, result)
+	require.Equal(t, http.StatusBadRequest, infraerrors.Code(err))
+	require.Empty(t, repo.bulkUpdateIDs)
+}
+
+func TestAdminServiceBulkUpdateAccountsNormalizesFireFlyCredentials(t *testing.T) {
+	repo := &accountRepoStubForBulkUpdate{
+		getByIDsAccounts: []*Account{{
+			ID:       42,
+			Platform: PlatformOpenAI,
+			Type:     AccountTypeFireFly,
+		}},
+	}
+	svc := &adminServiceImpl{accountRepo: repo}
+
+	result, err := svc.BulkUpdateAccounts(context.Background(), &BulkUpdateAccountsInput{
+		AccountIDs:  []int64{42},
+		Credentials: map[string]any{"anonymous_credential_count": "24"},
+	})
+
+	require.NoError(t, err)
+	require.Equal(t, 1, result.Success)
+	require.Equal(t, map[string]any{"anonymous_credential_count": int64(24)}, repo.bulkUpdatePayload.Credentials)
+	require.True(t, repo.bulkUpdatePayload.ReplaceCredentials)
+}
+
+func TestAdminServiceBulkUpdateAccountsRejectsMixedFireFlyCredentialTargets(t *testing.T) {
+	repo := &accountRepoStubForBulkUpdate{
+		getByIDsAccounts: []*Account{
+			{ID: 42, Platform: PlatformOpenAI, Type: AccountTypeFireFly},
+			{ID: 43, Platform: PlatformOpenAI, Type: AccountTypeAPIKey},
+		},
+	}
+	svc := &adminServiceImpl{accountRepo: repo}
+
+	result, err := svc.BulkUpdateAccounts(context.Background(), &BulkUpdateAccountsInput{
+		AccountIDs:  []int64{42, 43},
+		Credentials: map[string]any{"anonymous_credential_count": "24"},
+	})
+
+	require.Nil(t, result)
+	require.Equal(t, http.StatusBadRequest, infraerrors.Code(err))
+	require.Contains(t, err.Error(), "cannot include non-firefly accounts")
+	require.Empty(t, repo.bulkUpdateIDs)
+}

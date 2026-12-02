@@ -600,6 +600,16 @@ func (s *defaultOpenAIAccountScheduler) Select(
 		s.metrics.recordSelect(decision)
 	}()
 
+	// FireFly uses its own anonymous upstream-session pool. It must not inherit
+	// ordinary response/session stickiness or create sticky bindings.
+	if isOpenAIFireFlyRequiredAccountPlatform(req.RequiredAccountPlatform) {
+		req.SessionHash = ""
+		req.PreviousResponseID = ""
+		req.StickyAccountID = 0
+		req.StickyPreviousAccountID = 0
+		req.StickyWeighted = false
+		req.PreserveStickyBinding = true
+	}
 	if restrictionErr := s.service.channelPricingRestrictionError(ctx, req.GroupID, req.RequestedModel); restrictionErr != nil {
 		decision.FailureReason = OpenAISelectionFailureReasonChannelModelRestricted
 		decision.FailureDetail = strings.TrimSpace(restrictionErr.Error())
@@ -2087,7 +2097,7 @@ func (s *defaultOpenAIAccountScheduler) tryAcquireOpenAISelectionOrderWithBudget
 				continue
 			}
 		}
-		if req.SessionHash != "" && !req.PreserveStickyBinding {
+		if req.SessionHash != "" && !req.PreserveStickyBinding && !fresh.IsOpenAIFireFly() {
 			_ = s.service.bindOpenAIStickySessionDuringSelection(ctx, req.GroupID, req.SessionHash, fresh.ID)
 		}
 		return attachSelectionProfitGate(ctx, &AccountSelectionResult{
@@ -3962,12 +3972,26 @@ func (s *OpenAIGatewayService) SelectAccountWithSchedulerForFireFlyConstrainedIm
 	if responsesErr == nil && selection != nil && selection.Account != nil {
 		return selection, responsesDecision, nil
 	}
-	return keys
+	responsesDetail := strings.TrimSpace(responsesDecision.FailureDetail)
+	if responsesDetail == "" && responsesErr != nil {
+		responsesDetail = responsesErr.Error()
+	}
+	if responsesDecision.FailureReason != "" || responsesDecision.CandidateCount > 0 {
+		decision = responsesDecision
+	}
+	decision.FailureReason = "firefly_constrained_no_compatible_route"
+	decision.FailureDetail = strings.TrimSpace(fmt.Sprintf("Web Backend: %s; Responses: %s", webDetail, responsesDetail))
+	return nil, decision, withOpenAIAccountSelectionDecision(errors.Join(ErrNoAvailableAccounts, responsesErr, err), decision)
 }
 
-type openAIAdvancedSchedulerWeightOverrideSpec struct {
-	key  string
-	name string
+func (s *OpenAIGatewayService) selectAccountWithSchedulerFireFlyTypedOnly(
+	ctx context.Context,
+	groupID *int64,
+	requestedModel string,
+	excludedIDs map[int64]struct{},
+	requiredImageCapability OpenAIImagesCapability,
+) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
+	return s.selectAccountWithScheduler(ctx, groupID, "", "", requestedModel, excludedIDs, OpenAIUpstreamTransportHTTPSSE, OpenAIEndpointCapabilityAny, requiredImageCapability, PlatformOpenAI+":"+AccountTypeFireFly, false, PlatformOpenAI, false, false)
 }
 
 func (s *OpenAIGatewayService) selectAccountWithSchedulerFireFlyOnly(
@@ -4004,7 +4028,18 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerFireFlyOnly(
 		if selection.Account.IsOpenAIFireFly() {
 			return selection, decision, false, nil
 		}
-		overrides[spec.name] = value
+		if selection.Acquired && selection.ReleaseFunc != nil {
+			selection.ReleaseFunc()
+		}
+		if nextExcluded == nil {
+			nextExcluded = make(map[int64]struct{})
+		}
+		if _, exists := nextExcluded[selection.Account.ID]; exists {
+			decision.FailureReason = "all_candidates_filtered"
+			decision.FailureDetail = "firefly preferred selector could not make progress"
+			return nil, decision, true, ErrNoAvailableAccounts
+		}
+		nextExcluded[selection.Account.ID] = struct{}{}
 	}
 }
 
@@ -4028,9 +4063,13 @@ func isFireFlyPreferredFallbackFailure(decision OpenAIAccountScheduleDecision, e
 	return isFireFlyPreferredFallbackReason(decision.FailureReason)
 }
 
-func resetOpenAIAdvancedSchedulerSettingCacheForTest() {
-	openAIAdvancedSchedulerSettingCache = atomic.Value{}
-	openAIAdvancedSchedulerSettingSF = singleflight.Group{}
+func isFireFlyPreferredFallbackReason(reason string) bool {
+	switch strings.TrimSpace(reason) {
+	case "", "warm_pool_empty", "all_excluded", "all_candidates_filtered", "unschedulable", "required_account_platform_mismatch", OpenAISelectionFailureReasonModelUnsupported, "model_rate_limited", "missing_refresh_token", "transport_incompatible", OpenAISelectionFailureReasonEndpointIncompatible, "login_backend_only", "all_candidates_became_unschedulable", "all_candidates_busy", "no_available_accounts", "firefly_preferred_non_firefly_exhausted":
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *OpenAIGatewayService) selectAccountWithSchedulerExcludingFireFly(
@@ -4041,9 +4080,29 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerExcludingFireFly(
 	requestedModel string,
 	excludedIDs map[int64]struct{},
 	requiredTransport OpenAIUpstreamTransport,
-	requireCompact bool,
+	requiredCapability OpenAIEndpointCapability,
+	requiredImageCapability OpenAIImagesCapability,
 ) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
-	return s.selectAccountWithScheduler(ctx, groupID, previousResponseID, sessionHash, requestedModel, excludedIDs, requiredTransport, "", "", requireCompact, PlatformOpenAI, false, true)
+	if requiredImageCapability != "" {
+		sessionHash = ""
+	}
+	nextExcluded := cloneExcludedAccountIDs(excludedIDs)
+	for {
+		selection, decision, err := s.selectAccountWithSchedulerForImageRoute(ctx, groupID, previousResponseID, sessionHash, requestedModel, nextExcluded, requiredTransport, requiredCapability, requiredImageCapability, PlatformOpenAI, false, PlatformOpenAI, false)
+		if err != nil || selection == nil || selection.Account == nil || !selection.Account.IsOpenAIFireFly() {
+			return selection, decision, err
+		}
+
+		rejectedID := selection.Account.ID
+		releaseOpenAIAccountSelection(selection)
+		if nextExcluded == nil {
+			nextExcluded = make(map[int64]struct{})
+		}
+		if _, exists := nextExcluded[rejectedID]; exists {
+			return nil, decision, ErrNoAvailableAccounts
+		}
+		nextExcluded[rejectedID] = struct{}{}
+	}
 }
 
 func (s *OpenAIGatewayService) SelectAccountWithSchedulerForWebBackend(
