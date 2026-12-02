@@ -51,6 +51,16 @@ type OpenAIImageBackendModelMappingSettings struct {
 	ModelMapping map[string]string `json:"model_mapping"`
 }
 
+type OpenAIWebBackendModelMappingSettings = OpenAIImageBackendModelMappingSettings
+
+type OpenAIImageBackendConfigSettings struct {
+	Timezone               string `json:"timezone"`
+	PromptMaxLength        int    `json:"prompt_max_length"`
+	PollTimeoutSeconds     int    `json:"poll_timeout_seconds"`
+	PollMinIntervalSeconds int    `json:"poll_min_interval_seconds"`
+}
+
+type OpenAIWebBackendConfigSettings = OpenAIImageBackendConfigSettings
 
 type OpenAIImageResponsesModelMappingSettings struct {
 	DefaultModel string            `json:"default_model"`

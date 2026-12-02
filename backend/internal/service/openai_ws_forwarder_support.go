@@ -387,7 +387,100 @@ func (s *OpenAIGatewayService) handleOpenAIWSFailureAccountSideEffects(ctx conte
 	return true
 }
 
-func (s *OpenAIGatewayService) handleOpenAIWSDialTransientFailure(ctx context.Context, account *Account, canonicalModel string, err error) {
+type openAIWSAccountUpstreamErrorEffect struct {
+	Handled             bool
+	AccountStateChanged bool
+	outcome             openAIAccountUpstreamErrorOutcome
+}
+
+func (e openAIWSAccountUpstreamErrorEffect) attachTo(failoverErr *UpstreamFailoverError) *UpstreamFailoverError {
+	return failoverErr.withOpenAIAccountUpstreamErrorOutcome(e.outcome)
+}
+
+func openAIWSImageRateLimitIntent(account *Account, statusCode int, responseBody []byte, imageIntent bool) bool {
+	return imageIntent && account != nil && account.Platform == PlatformOpenAI && isOpenAIImageRateLimitError(statusCode, responseBody)
+}
+
+func (s *OpenAIGatewayService) handleOpenAIWSAccountUpstreamErrorOnce(effect openAIWSAccountUpstreamErrorEffect, ctx context.Context, account *Account, statusCode int, headers http.Header, responseBody []byte, canonicalModel ...string) openAIWSAccountUpstreamErrorEffect {
+	return s.handleOpenAIWSAccountUpstreamErrorOnceForImageIntent(effect, ctx, account, statusCode, headers, responseBody, false, canonicalModel...)
+}
+
+func (s *OpenAIGatewayService) handleOpenAIWSAccountUpstreamErrorOnceForImageIntent(
+	effect openAIWSAccountUpstreamErrorEffect,
+	ctx context.Context,
+	account *Account,
+	statusCode int,
+	headers http.Header,
+	responseBody []byte,
+	imageIntent bool,
+	canonicalModel ...string,
+) openAIWSAccountUpstreamErrorEffect {
+	if effect.Handled {
+		return effect
+	}
+	if account != nil && account.Platform == PlatformGrok {
+		s.handleGrokAccountUpstreamError(ctx, account, statusCode, headers, responseBody)
+		return openAIWSAccountUpstreamErrorEffect{
+			Handled:             true,
+			AccountStateChanged: s.isOpenAIAccountRuntimeBlocked(account),
+		}
+	}
+	var outcome openAIAccountUpstreamErrorOutcome
+	if openAIWSImageRateLimitIntent(account, statusCode, responseBody, imageIntent) {
+		outcome = s.handleOpenAIImageAccountUpstreamError(ctx, account, statusCode, headers, responseBody, canonicalModel...)
+	} else {
+		outcome = s.handleOpenAIAccountUpstreamErrorOutcome(ctx, account, statusCode, headers, responseBody, false, canonicalModel...)
+	}
+	return openAIWSAccountUpstreamErrorEffect{
+		Handled:             true,
+		AccountStateChanged: outcome.shouldDisable,
+		outcome:             outcome,
+	}
+}
+
+func (s *OpenAIGatewayService) handleOpenAIWSErrorEventTransientFailure(ctx context.Context, account *Account, canonicalModel string, headers http.Header, payload []byte, imageIntentOverride ...bool) openAIWSAccountUpstreamErrorEffect {
+	eventType, _, _ := parseOpenAIWSEventEnvelope(payload)
+	if eventType != "error" {
+		return openAIWSAccountUpstreamErrorEffect{}
+	}
+	// A structured 529 error can be the only failure frame, even when the
+	// existing transient classifier has no account transition to apply.
+	if failure, ok := openAIWSProtocolFailure(eventType, payload); ok && failure.IntendedStatus == 529 &&
+		s != nil && s.rateLimitService != nil && account != nil && account.Platform == PlatformOpenAI &&
+		!ShouldRetryProxyPoolSwitchFailover(account, failure.IntendedStatus) {
+		stateCtx, cancel := openAIAccountStateContext(ctx)
+		s.rateLimitService.observeIntelligenceCondition(stateCtx, account, failure.IntendedStatus, openAICapacityShedRuleBody(payload), canonicalModel)
+		cancel()
+	}
+	imageIntent := len(imageIntentOverride) > 0 && imageIntentOverride[0]
+	codeRaw, errTypeRaw, msgRaw := parseOpenAIWSErrorEventFields(payload)
+	if isOpenAIWSRateLimitError(codeRaw, errTypeRaw, msgRaw) {
+		if account != nil && account.Platform == PlatformGrok {
+			if ShouldRetryProxyPoolSwitchFailover(account, http.StatusTooManyRequests) {
+				return openAIWSAccountUpstreamErrorEffect{}
+			}
+			return s.handleOpenAIWSAccountUpstreamErrorOnce(openAIWSAccountUpstreamErrorEffect{}, ctx, account, http.StatusTooManyRequests, headers, payload, canonicalModel)
+		}
+		if isOpenAIImageRateLimitError(http.StatusTooManyRequests, payload) {
+			if !openAIWSImageRateLimitIntent(account, http.StatusTooManyRequests, payload, imageIntent) {
+				return openAIWSAccountUpstreamErrorEffect{Handled: true}
+			}
+			return s.handleOpenAIWSAccountUpstreamErrorOnceForImageIntent(openAIWSAccountUpstreamErrorEffect{}, ctx, account, http.StatusTooManyRequests, headers, payload, true, canonicalModel)
+		}
+		if ShouldRetryProxyPoolSwitchFailover(account, http.StatusTooManyRequests) {
+			return openAIWSAccountUpstreamErrorEffect{}
+		}
+		headers = openAIWSSemantic429Headers(account, canonicalModel, headers)
+		return s.handleOpenAIWSAccountUpstreamErrorOnce(openAIWSAccountUpstreamErrorEffect{}, ctx, account, http.StatusTooManyRequests, headers, payload, canonicalModel)
+	}
+	status := openAIWSPayloadTransientStatus(payload)
+	if status == 0 || ShouldRetryProxyPoolSwitchFailover(account, status) {
+		return openAIWSAccountUpstreamErrorEffect{}
+	}
+	return s.handleOpenAIWSAccountUpstreamErrorOnce(openAIWSAccountUpstreamErrorEffect{}, ctx, account, status, headers, payload, canonicalModel)
+}
+
+func (s *OpenAIGatewayService) handleOpenAIWSDialTransientFailure(ctx context.Context, account *Account, canonicalModel string, err error, imageIntentOverride ...bool) openAIWSAccountUpstreamErrorEffect {
 	var dialErr *openAIWSDialError
 	if !errors.As(err, &dialErr) || dialErr == nil {
 		return openAIWSAccountUpstreamErrorEffect{}

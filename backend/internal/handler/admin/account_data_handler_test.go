@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -74,6 +75,83 @@ func setupAccountDataRouter() (*gin.Engine, *stubAdminService) {
 	return router, adminSvc
 }
 
+
+func TestAccountTextAsImageUpdatePatchBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name, body       string
+		extraNil, reject bool
+	}{
+		{"keep extra", `{"type":"apikey","credentials":{"openai_capabilities":["images_generations"]}}`, true, false},
+		{"null extra", `{"type":"apikey","credentials":{"openai_capabilities":["images_generations"]},"extra":null}`, true, false},
+		{"replace extra", `{"type":"apikey","credentials":{"openai_capabilities":["images_generations"]},"extra":{}}`, false, false},
+		{"explicit opt in", `{"type":"apikey","credentials":{"openai_capabilities":["images_generations"]},"extra":{"openai_images_edits_text_as_image":true}}`, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gin.SetMode(gin.TestMode)
+			stub := newStubAdminService()
+			if tc.reject {
+				stub.updateAccountErr = infraerrors.BadRequest("OPENAI_IMAGES_EDITS_TEXT_AS_IMAGE_UNSUPPORTED", "openai_images_edits_text_as_image requires Images Edits or native Responses capability")
+			}
+			h := NewAccountHandler(stub, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+			router := gin.New()
+			router.PUT("/accounts/:id", h.Update)
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPut, "/accounts/1", bytes.NewBufferString(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			router.ServeHTTP(rec, req)
+			require.Equal(t, 1, stub.updateAccountCalls)
+			require.Equal(t, tc.extraNil, stub.lastUpdateAccountInput.Extra == nil)
+			require.Equal(t, []any{"images_generations"}, stub.lastUpdateAccountInput.Credentials["openai_capabilities"])
+			if tc.reject {
+				require.Equal(t, http.StatusBadRequest, rec.Code)
+				require.Contains(t, rec.Body.String(), "OPENAI_IMAGES_EDITS_TEXT_AS_IMAGE_UNSUPPORTED")
+				require.Equal(t, true, stub.lastUpdateAccountInput.Extra["openai_images_edits_text_as_image"])
+			} else {
+				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestAccountDataTextAsImageFinalCapabilities(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		capabilities any
+		mode         string
+		eligible     bool
+	}{
+		{"edits", []any{"images_edits"}, "force_chat_completions", true},
+		{"native", []any{"chat_completions"}, "auto", true},
+		{"both", []any{"chat_completions", "images_edits"}, "auto", true},
+		{"none", map[string]any{"chat_completions": false, "images_edits": false}, "auto", false},
+		{"empty defaults", []any{}, "auto", true},
+		{"chat only", []any{"chat_completions"}, "force_chat_completions", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			router, adminSvc := setupAccountDataRouter()
+			body, err := json.Marshal(map[string]any{"data": map[string]any{
+				"type": dataType, "version": dataVersion,
+				"proxies": []map[string]any{},
+				"accounts": []map[string]any{{"name": "images", "platform": service.PlatformOpenAI, "type": service.AccountTypeAPIKey,
+					"credentials": map[string]any{"api_key": "test", "openai_capabilities": tc.capabilities},
+					"extra":       map[string]any{"openai_images_edits_text_as_image": true, "openai_responses_mode": tc.mode}, "concurrency": 1, "priority": 1}},
+			}, "skip_default_group_bind": true})
+			require.NoError(t, err)
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/data", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			if tc.eligible {
+				require.Len(t, adminSvc.createdAccounts, 1)
+				require.Equal(t, tc.capabilities, adminSvc.createdAccounts[0].Credentials["openai_capabilities"])
+			} else {
+				require.Empty(t, adminSvc.createdAccounts)
+				require.Contains(t, rec.Body.String(), "openai_images_edits_text_as_image requires")
+			}
+		})
+	}
+}
 
 func TestExportDataIncludesSecrets(t *testing.T) {
 	router, adminSvc := setupAccountDataRouter()

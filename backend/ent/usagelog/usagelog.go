@@ -92,6 +92,10 @@ const (
 	FieldIPAddress = "ip_address"
 	// FieldImageCount holds the string denoting the image_count field in the database.
 	FieldImageCount = "image_count"
+	// FieldImageInputCount holds the string denoting the image_input_count field in the database.
+	FieldImageInputCount = "image_input_count"
+	// FieldFileInputCount holds the string denoting the file_input_count field in the database.
+	FieldFileInputCount = "file_input_count"
 	// FieldImageSize holds the string denoting the image_size field in the database.
 	FieldImageSize = "image_size"
 	// FieldImageInputSize holds the string denoting the image_input_size field in the database.
@@ -203,6 +207,8 @@ var Columns = []string{
 	FieldUserAgent,
 	FieldIPAddress,
 	FieldImageCount,
+	FieldImageInputCount,
+	FieldFileInputCount,
 	FieldImageSize,
 	FieldImageInputSize,
 	FieldImageOutputSize,
@@ -284,6 +290,10 @@ var (
 	IPAddressValidator func(string) error
 	// DefaultImageCount holds the default value on creation for the "image_count" field.
 	DefaultImageCount int
+	// DefaultImageInputCount holds the default value on creation for the "image_input_count" field.
+	DefaultImageInputCount int
+	// DefaultFileInputCount holds the default value on creation for the "file_input_count" field.
+	DefaultFileInputCount int
 	// ImageSizeValidator is a validator for the "image_size" field. It is called by the builders before save.
 	ImageSizeValidator func(string) error
 	// ImageInputSizeValidator is a validator for the "image_input_size" field. It is called by the builders before save.
@@ -503,6 +513,16 @@ func ByIPAddress(opts ...sql.OrderTermOption) OrderOption {
 // ByImageCount orders the results by the image_count field.
 func ByImageCount(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldImageCount, opts...).ToFunc()
+}
+
+// ByImageInputCount orders the results by the image_input_count field.
+func ByImageInputCount(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldImageInputCount, opts...).ToFunc()
+}
+
+// ByFileInputCount orders the results by the file_input_count field.
+func ByFileInputCount(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldFileInputCount, opts...).ToFunc()
 }
 
 // ByImageSize orders the results by the image_size field.

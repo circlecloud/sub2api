@@ -39,7 +39,9 @@ data: {"type":"response.completed","response":{"id":"resp_reasoning","model":"re
 			}
 			account := &Account{ID: 40, Name: "responses-api-key", Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
 			svc := &OpenAIGatewayService{}
-			handle := svc.handleChatBufferedStreamingResponse
+			handle := func(resp *http.Response, c *gin.Context, account *Account, originalModel, billingModel, upstreamModel string, startTime time.Time) (*OpenAIForwardResult, error) {
+				return svc.handleChatBufferedStreamingResponse(resp, c, account, originalModel, billingModel, upstreamModel, startTime, false)
+			}
 			if path == "/v1/messages" {
 				handle = svc.handleAnthropicBufferedStreamingResponse
 			}

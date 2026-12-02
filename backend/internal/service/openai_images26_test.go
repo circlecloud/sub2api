@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"image"
 	"image/gif"
+	"image/png"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -29,7 +30,7 @@ func TestGPTImage26ComplexityAcrossImageEndpoints(t *testing.T) {
 							body = append(body, []byte(fmt.Sprintf(`,"complexity":%q`, complexity))...)
 						}
 						if format == "json-edit" {
-							body = append(body, []byte(`,"images":[{"image_url":"data:image/png;base64,AA=="}]`)...)
+							body = append(body, []byte(`,"images":[{"image_url":"data:image/png;base64,`+openAIImagesTestPNGBase64+`"}]`)...)
 						}
 						body = append(body, '}')
 						contentType := "application/json"
@@ -44,7 +45,7 @@ func TestGPTImage26ComplexityAcrossImageEndpoints(t *testing.T) {
 							}
 							part, err := writer.CreateFormFile("image", "input.png")
 							require.NoError(t, err)
-							_, err = part.Write([]byte("image-bytes"))
+							_, err = part.Write(openAIImages26TestPNG(t))
 							require.NoError(t, err)
 							require.NoError(t, writer.Close())
 							body, contentType = buf.Bytes(), writer.FormDataContentType()
@@ -60,7 +61,7 @@ func TestGPTImage26ComplexityAcrossImageEndpoints(t *testing.T) {
 						svc := newOpenAIImagesTestService(upstream)
 						parsed, err := svc.ParseOpenAIImagesRequest(c, body)
 						require.NoError(t, err)
-						account := directImagesTestAccount()
+						account := directImagesTestAccount(t)
 						account.Type = accountType
 						result, err := svc.ForwardImages(context.Background(), c, account, body, parsed, "")
 						require.NoError(t, err)
@@ -95,7 +96,7 @@ func TestGPTImage26DoesNotFallbackToResponses(t *testing.T) {
 				svc := newOpenAIImagesTestService(upstream)
 				parsed, err := svc.ParseOpenAIImagesRequest(c, body)
 				require.NoError(t, err)
-				result, err := svc.ForwardImages(context.Background(), c, directImagesTestAccount(), body, parsed, "")
+				result, err := svc.ForwardImages(context.Background(), c, directImagesTestAccount(t), body, parsed, "")
 				require.Error(t, err)
 				require.Nil(t, result)
 				require.Equal(t, 1, calls)
@@ -145,7 +146,9 @@ func TestGPTImage26OutputFormats(t *testing.T) {
 			svc := newOpenAIImagesTestService(upstream)
 			parsed, err := svc.ParseOpenAIImagesRequest(c, body)
 			require.NoError(t, err)
-			result, err := svc.ForwardImages(context.Background(), c, directImagesTestAccount(), body, parsed, "")
+			_, err = buildOpenAIImagesResponsesRequest(parsed, parsed.Model)
+			require.ErrorContains(t, err, "native Images endpoint")
+			result, err := svc.ForwardImages(context.Background(), c, directImagesTestAccount(t), body, parsed, "")
 			require.NoError(t, err)
 			require.Equal(t, 1, result.ImageCount)
 			mime := "image/gif"
@@ -188,7 +191,7 @@ func TestGPTImage26NativeOptions(t *testing.T) {
 	}
 	for _, multipartInput := range []bool{false, true} {
 		t.Run(fmt.Sprintf("markup/multipart=%t", multipartInput), func(t *testing.T) {
-			body := []byte(`{"model":"gpt-image-2.6-flare","prompt":"edit","complexity":"low","images":[{"image_url":"data:image/png;base64,aW1hZ2U="}],"markup":{"image_url":"data:image/png;base64,bWFya3Vw"}}`)
+			body := []byte(`{"model":"gpt-image-2.6-flare","prompt":"edit","complexity":"low","images":[{"image_url":"data:image/png;base64,` + openAIImagesTestPNGBase64 + `"}],"markup":{"image_url":"data:image/png;base64,` + openAIImagesTestPNGBase64 + `"}}`)
 			contentType := "application/json"
 			if multipartInput {
 				var buf bytes.Buffer
@@ -202,7 +205,7 @@ func TestGPTImage26NativeOptions(t *testing.T) {
 					header.Set("Content-Type", "image/png")
 					part, err := writer.CreatePart(header)
 					require.NoError(t, err)
-					_, err = part.Write([]byte(name))
+					_, err = part.Write(openAIImages26TestPNG(t))
 					require.NoError(t, err)
 				}
 				require.NoError(t, writer.Close())
@@ -217,7 +220,7 @@ func TestGPTImage26NativeOptions(t *testing.T) {
 			payload, target, err := buildOpenAIImagesOAuthPayload(parsed, parsed.Model)
 			require.NoError(t, err)
 			require.Equal(t, "https://chatgpt.com/backend-api/codex/images/edits", target)
-			require.Equal(t, "data:image/png;base64,bWFya3Vw", gjson.GetBytes(payload, "markup.image_url").String())
+			require.Equal(t, "data:image/png;base64,"+openAIImagesTestPNGBase64, gjson.GetBytes(payload, "markup.image_url").String())
 			require.Equal(t, "low", gjson.GetBytes(payload, "complexity").String())
 			require.Len(t, gjson.GetBytes(parsed.ModerationBody(), "images").Array(), 2)
 			_, err = buildOpenAIImagesResponsesRequest(parsed, parsed.Model)
@@ -227,21 +230,24 @@ func TestGPTImage26NativeOptions(t *testing.T) {
 }
 
 func TestGPTImage26StreamedJSONEdits(t *testing.T) {
+	var secondPNG bytes.Buffer
+	require.NoError(t, png.Encode(&secondPNG, image.NewGray(image.Rect(0, 0, 2, 1))))
+	secondImage := base64.StdEncoding.EncodeToString(secondPNG.Bytes())
 	for _, model := range []string{"gpt-image-2.6-flare", "gpt-image-2.6-sunburst"} {
 		for _, disconnect := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/disconnect=%t", model, disconnect), func(t *testing.T) {
-				body := []byte(fmt.Sprintf(`{"model":%q,"prompt":"edit","images":[{"image_url":"data:image/png;base64,AA=="}],"n":2,"stream":true,"response_format":"url"}`, model))
+				body := []byte(fmt.Sprintf(`{"model":%q,"prompt":"edit","images":[{"image_url":%q}],"n":2,"stream":true,"response_format":"url"}`, model, "data:image/png;base64,"+openAIImagesTestPNGBase64))
 				c, rec := newOpenAIImagesTestContext(t, body)
 				c.Request.URL.Path = openAIImagesEditsEndpoint
 				if disconnect {
 					c.Writer = &failingOpenAIImageWriter{ResponseWriter: c.Writer, failAfter: 1}
 				}
-				response := `{"created":1710000000,"size":"1024x1024","output_format":"png","data":[{"b64_json":"AA=="},{"b64_json":"AQ=="}],"usage":{"input_tokens":100,"input_tokens_details":{"image_tokens":80},"output_tokens":40}}`
+				response := fmt.Sprintf(`{"created":1710000000,"size":"1024x1024","output_format":"png","data":[{"b64_json":%q},{"b64_json":%q}],"usage":{"input_tokens":100,"input_tokens_details":{"image_tokens":80},"output_tokens":40}}`, openAIImagesTestPNGBase64, secondImage)
 				upstream := &httpUpstreamRecorder{resp: &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(response))}}
 				svc := newOpenAIImagesTestService(upstream)
 				parsed, err := svc.ParseOpenAIImagesRequest(c, body)
 				require.NoError(t, err)
-				result, err := svc.ForwardImages(context.Background(), c, directImagesTestAccount(), body, parsed, "")
+				result, err := svc.ForwardImages(context.Background(), c, directImagesTestAccount(t), body, parsed, "")
 				require.NoError(t, err)
 				require.Equal(t, 2, result.ImageCount)
 				require.Equal(t, 40, result.Usage.ImageOutputTokens)
@@ -251,7 +257,7 @@ func TestGPTImage26StreamedJSONEdits(t *testing.T) {
 					require.Equal(t, "text/event-stream", rec.Header().Get("Content-Type"))
 					require.Equal(t, 2, strings.Count(rec.Body.String(), "event: image_edit.completed"))
 					require.Equal(t, 1, strings.Count(rec.Body.String(), `"usage"`))
-					require.Contains(t, rec.Body.String(), "data:image/png;base64,AQ==")
+					require.Contains(t, rec.Body.String(), "data:image/png;base64,"+secondImage)
 				}
 			})
 		}
@@ -264,7 +270,7 @@ func TestGPTImage26StreamedJSONEdits(t *testing.T) {
 			svc := newOpenAIImagesTestService(upstream)
 			parsed, err := svc.ParseOpenAIImagesRequest(c, body)
 			require.NoError(t, err)
-			result, err := svc.ForwardImages(context.Background(), c, directImagesTestAccount(), body, parsed, "")
+			result, err := svc.ForwardImages(context.Background(), c, directImagesTestAccount(t), body, parsed, "")
 			require.Error(t, err)
 			require.Nil(t, result)
 			require.NotContains(t, rec.Body.String(), "event: image_generation.completed")
@@ -279,7 +285,7 @@ func TestGPTImage26InvalidNativeOptions(t *testing.T) {
 		`"markup":[]`, `"markup":{"file_id":"file-1"}`, `"markup":{}`,
 	} {
 		t.Run(options, func(t *testing.T) {
-			body := []byte(`{"model":"gpt-image-2.6-flare","prompt":"edit","images":[{"image_url":"data:image/png;base64,AA=="}],` + options + `}`)
+			body := []byte(`{"model":"gpt-image-2.6-flare","prompt":"edit","images":[{"image_url":"data:image/png;base64,` + openAIImagesTestPNGBase64 + `"}],` + options + `}`)
 			c, _ := newOpenAIImagesTestContext(t, body)
 			c.Request.URL.Path = openAIImagesEditsEndpoint
 			_, err := newOpenAIImagesTestService(nil).ParseOpenAIImagesRequest(c, body)
@@ -300,4 +306,11 @@ func TestGPTImage26BillingWithoutDynamicPricing(t *testing.T) {
 		require.Equal(t, 30e-6, p.ImageOutputPricePerToken)
 		require.Zero(t, p.OutputPricePerToken)
 	}
+}
+
+func openAIImages26TestPNG(t *testing.T) []byte {
+	t.Helper()
+	data, err := base64.StdEncoding.DecodeString(openAIImagesTestPNGBase64)
+	require.NoError(t, err)
+	return data
 }

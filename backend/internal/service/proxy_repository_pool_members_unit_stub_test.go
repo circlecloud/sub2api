@@ -20,6 +20,14 @@ func (s *fakeProxyRepo) UpdateWithPoolMembers(ctx context.Context, proxy *Proxy,
 	return s.Update(ctx, proxy)
 }
 
+func (s *openAIChatImageProxyRepoStub) CreateWithPoolMembers(ctx context.Context, proxy *Proxy, members []ProxyPoolMember) error {
+	return s.Create(ctx, proxy)
+}
+
+func (s *openAIChatImageProxyRepoStub) UpdateWithPoolMembers(ctx context.Context, proxy *Proxy, members []ProxyPoolMember) error {
+	return s.Update(ctx, proxy)
+}
+
 func (s *mockProxyRepoForOAuth) CreateWithPoolMembers(ctx context.Context, proxy *Proxy, members []ProxyPoolMember) error {
 	return s.Create(ctx, proxy)
 }

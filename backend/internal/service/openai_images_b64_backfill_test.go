@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -250,6 +251,85 @@ func TestBackfillOpenAIImagesB64JSON_RejectsPrivateHosts(t *testing.T) {
 	got := svc.backfillOpenAIImagesB64JSON(context.Background(), account, nil, []byte(`{"created":1,"data":[{"url":"http://cdn.example.com/a.png"}]}`))
 	require.Equal(t, base64.StdEncoding.EncodeToString(b64BackfillPNGBytes), gjson.GetBytes(got, "data.0.b64_json").String())
 	require.Len(t, upstream.requests, 1)
+}
+
+func TestOpenAIValidateOutboundURL_Allowlist(t *testing.T) {
+	tests := []struct {
+		name         string
+		enabled      bool
+		hosts        []string
+		allowPrivate bool
+		allowHTTP    bool
+		url          string
+		wantErr      string
+	}{
+		{name: "enabled allowed host", enabled: true, hosts: []string{"cdn.example.com"}, url: "https://cdn.example.com/a.png"},
+		{name: "enabled denied host", enabled: true, hosts: []string{"api.example.com"}, url: "https://cdn.example.com/a.png", wantErr: "host is not allowed"},
+		{name: "enabled empty allowlist", enabled: true, url: "https://cdn.example.com/a.png", wantErr: "allowlist is not configured"},
+		{name: "enabled wildcard", enabled: true, hosts: []string{"*.example.com"}, url: "https://cdn.example.com/a.png"},
+		{name: "enabled wildcard boundary", enabled: true, hosts: []string{"*.example.com"}, url: "https://notexample.com/a.png", wantErr: "host is not allowed"},
+		{name: "disabled ignores host list", hosts: []string{"api.example.com"}, url: "https://cdn.example.com/a.png"},
+		{name: "disabled empty allowlist", url: "https://cdn.example.com/a.png"},
+		{name: "enabled rejects private", enabled: true, hosts: []string{"10.0.0.5"}, url: "https://10.0.0.5/a.png", wantErr: "host is not allowed"},
+		{name: "enabled explicitly permits private upstream", enabled: true, hosts: []string{"10.0.0.5"}, allowPrivate: true, url: "https://10.0.0.5/a.png"},
+		{name: "disabled format only", url: "https://10.0.0.5/a.png"},
+		{name: "enabled allows configured HTTP", enabled: true, hosts: []string{"cdn.example.com"}, allowHTTP: true, url: "http://cdn.example.com/a.png"},
+		{name: "enabled rejects unconfigured HTTP", enabled: true, hosts: []string{"cdn.example.com"}, url: "http://cdn.example.com/a.png", wantErr: "invalid url scheme"},
+		{name: "disabled allows configured HTTP", allowHTTP: true, url: "http://cdn.example.com/a.png"},
+		{name: "disabled rejects unconfigured HTTP", url: "http://cdn.example.com/a.png", wantErr: "invalid url scheme"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &config.Config{}
+			cfg.Security.URLAllowlist.Enabled = tt.enabled
+			cfg.Security.URLAllowlist.UpstreamHosts = tt.hosts
+			cfg.Security.URLAllowlist.AllowPrivateHosts = tt.allowPrivate
+			cfg.Security.URLAllowlist.AllowInsecureHTTP = tt.allowHTTP
+			svc := &OpenAIGatewayService{cfg: cfg}
+			got, err := svc.validateOutboundURL(tt.url)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				require.Empty(t, got)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.url, got)
+		})
+	}
+	for _, svc := range []*OpenAIGatewayService{nil, {}} {
+		got, err := svc.validateOutboundURL("https://cdn.example.com/a.png")
+		require.NoError(t, err)
+		require.Equal(t, "https://cdn.example.com/a.png", got)
+		_, err = svc.validateOutboundURL("http://cdn.example.com/a.png")
+		require.ErrorContains(t, err, "invalid url scheme")
+	}
+}
+
+func TestBackfillOpenAIImagesB64JSON_Allowlist(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		for _, host := range []string{"cdn.example.com", "other.example.com", "10.0.0.5", "localhost", "[::1]"} {
+			t.Run(fmt.Sprintf("enabled=%t/host=%s", enabled, host), func(t *testing.T) {
+				upstream := &httpUpstreamRecorder{resp: b64BackfillImageResponse(http.StatusOK, "image/png", b64BackfillPNGBytes)}
+				cfg := &config.Config{}
+				cfg.Security.URLAllowlist.Enabled = enabled
+				cfg.Security.URLAllowlist.UpstreamHosts = []string{"cdn.example.com", "10.0.0.5", "localhost", "::1"}
+				cfg.Security.URLAllowlist.AllowPrivateHosts = true
+				cfg.Security.URLAllowlist.AllowInsecureHTTP = true
+				svc := &OpenAIGatewayService{cfg: cfg, httpUpstream: upstream}
+				body := []byte(`{"data":[{"url":"http://` + host + `/a.png"}]}`)
+				got := svc.backfillOpenAIImagesB64JSON(context.Background(), b64BackfillAccount(true), nil, body)
+				if host == "cdn.example.com" || (!enabled && host == "other.example.com") {
+					require.Equal(t, base64.StdEncoding.EncodeToString(b64BackfillPNGBytes), gjson.GetBytes(got, "data.0.b64_json").String())
+					require.Len(t, upstream.requests, 1)
+					require.True(t, HTTPUpstreamPublicHostsOnly(upstream.requests[0].Context()))
+					require.False(t, HTTPUpstreamRedirectsDisabled(upstream.requests[0].Context()))
+				} else {
+					require.Equal(t, body, got)
+					require.Empty(t, upstream.requests)
+				}
+			})
+		}
+	}
 }
 
 func TestIsBackfillImageContent(t *testing.T) {

@@ -14,6 +14,9 @@ const (
 // GroupExtra contains infrequently changed group configuration. Unknown JSON
 // members are retained so older binaries do not destroy newer configuration.
 type GroupExtra struct {
+	Subscription             *GroupSubscriptionExtra `json:"subscription,omitempty"`
+	ImageTokenBillingEnabled *bool                   `json:"image_token_billing_enabled,omitempty"`
+	unknown                  map[string]json.RawMessage
 }
 
 type GroupSubscriptionExtra struct {
@@ -26,6 +29,7 @@ type GroupSubscriptionExtra struct {
 
 func (e *GroupExtra) UnmarshalJSON(data []byte) error {
 	e.Subscription = nil
+	e.ImageTokenBillingEnabled = nil
 	e.unknown = nil
 	var raw map[string]json.RawMessage
 	if len(data) == 0 || string(data) == "null" {
@@ -35,6 +39,17 @@ func (e *GroupExtra) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	e.unknown = raw
+	if value, ok := raw["image_token_billing_enabled"]; ok {
+		if string(value) == "null" {
+			return errors.New("image_token_billing_enabled must be a boolean")
+		}
+		var enabled bool
+		if err := json.Unmarshal(value, &enabled); err != nil {
+			return fmt.Errorf("decode group extra image_token_billing_enabled: %w", err)
+		}
+		e.ImageTokenBillingEnabled = &enabled
+		delete(e.unknown, "image_token_billing_enabled")
+	}
 	if value, ok := raw["subscription"]; ok {
 		var subscription GroupSubscriptionExtra
 		if err := json.Unmarshal(value, &subscription); err != nil {
@@ -48,6 +63,10 @@ func (e *GroupExtra) UnmarshalJSON(data []byte) error {
 
 func (e GroupExtra) MarshalJSON() ([]byte, error) {
 	raw := cloneRawMap(e.unknown)
+	if e.ImageTokenBillingEnabled != nil {
+		value, _ := json.Marshal(*e.ImageTokenBillingEnabled)
+		raw["image_token_billing_enabled"] = value
+	}
 	if e.Subscription != nil {
 		value, err := json.Marshal(e.Subscription)
 		if err != nil {
@@ -129,6 +148,10 @@ func cloneRawMap(src map[string]json.RawMessage) map[string]json.RawMessage {
 
 func (e GroupExtra) Clone() GroupExtra {
 	out := GroupExtra{unknown: cloneRawMap(e.unknown)}
+	if e.ImageTokenBillingEnabled != nil {
+		value := *e.ImageTokenBillingEnabled
+		out.ImageTokenBillingEnabled = &value
+	}
 	if e.Subscription != nil {
 		subscription := *e.Subscription
 		subscription.unknown = cloneRawMap(e.Subscription.unknown)
@@ -194,9 +217,14 @@ func (e GroupExtra) Validate() error {
 	return nil
 }
 
+// MergeManaged applies only the currently managed configuration keys. Unknown
 // fields already present in the receiver are retained.
 func (e GroupExtra) MergeManaged(patch GroupExtra) GroupExtra {
 	out := e.Clone()
+	if patch.ImageTokenBillingEnabled != nil {
+		value := *patch.ImageTokenBillingEnabled
+		out.ImageTokenBillingEnabled = &value
+	}
 	if patch.Subscription == nil {
 		return out
 	}

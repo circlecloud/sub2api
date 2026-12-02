@@ -372,3 +372,156 @@ func ensureInt64SliceForJSON(values []int64) []int64 {
 	}
 	return append([]int64(nil), values...)
 }
+
+func resolveBoolSetting(value *bool, fallback bool) bool {
+	if value != nil {
+		return *value
+	}
+	return fallback
+}
+
+func resolveIntSetting(value *int, fallback int) int {
+	if value != nil {
+		return *value
+	}
+	return fallback
+}
+
+func resolveInt64SliceSetting(value *[]int64, fallback []int64) []int64 {
+	if value == nil {
+		return append([]int64(nil), fallback...)
+	}
+	result := make([]int64, 0, len(*value))
+	seen := make(map[int64]struct{}, len(*value))
+	for _, item := range *value {
+		if item <= 0 {
+			continue
+		}
+		if _, ok := seen[item]; ok {
+			continue
+		}
+		seen[item] = struct{}{}
+		result = append(result, item)
+	}
+	slices.Sort(result)
+	return result
+}
+
+func sanitizeAdminOpenAIWarmPoolSettings(input service.OpenAIWarmPoolSettings, fallback service.OpenAIWarmPoolSettings) service.OpenAIWarmPoolSettings {
+	result := input
+	if result.BucketTargetSize <= 0 {
+		result.BucketTargetSize = fallback.BucketTargetSize
+	}
+	if result.BucketTargetSize <= 0 {
+		result.BucketTargetSize = 10
+	}
+	if result.BucketRefillBelow <= 0 {
+		result.BucketRefillBelow = fallback.BucketRefillBelow
+	}
+	if result.BucketRefillBelow <= 0 {
+		result.BucketRefillBelow = 3
+	}
+	if result.BucketRefillBelow >= result.BucketTargetSize {
+		result.BucketRefillBelow = result.BucketTargetSize - 1
+	}
+	if result.BucketRefillBelow <= 0 {
+		result.BucketRefillBelow = 1
+	}
+	if result.BucketSyncFillMin < 0 {
+		result.BucketSyncFillMin = fallback.BucketSyncFillMin
+	}
+	if result.BucketSyncFillMin < 0 {
+		result.BucketSyncFillMin = 0
+	}
+	if result.BucketSyncFillMin > result.BucketTargetSize {
+		result.BucketSyncFillMin = result.BucketTargetSize
+	}
+	if result.BucketEntryTTLSeconds <= 0 {
+		result.BucketEntryTTLSeconds = fallback.BucketEntryTTLSeconds
+	}
+	if result.BucketEntryTTLSeconds <= 0 {
+		result.BucketEntryTTLSeconds = 30
+	}
+	if result.BucketRefillCooldownSeconds < 0 {
+		result.BucketRefillCooldownSeconds = fallback.BucketRefillCooldownSeconds
+	}
+	if result.BucketRefillCooldownSeconds < 0 {
+		result.BucketRefillCooldownSeconds = 15
+	}
+	if result.BucketRefillIntervalSeconds < 0 {
+		result.BucketRefillIntervalSeconds = fallback.BucketRefillIntervalSeconds
+	}
+	if result.BucketRefillIntervalSeconds < 0 {
+		result.BucketRefillIntervalSeconds = 30
+	}
+	if result.GlobalTargetSize <= 0 {
+		result.GlobalTargetSize = fallback.GlobalTargetSize
+	}
+	if result.GlobalTargetSize <= 0 {
+		result.GlobalTargetSize = 30
+	}
+	if result.GlobalRefillBelow <= 0 {
+		result.GlobalRefillBelow = fallback.GlobalRefillBelow
+	}
+	if result.GlobalRefillBelow <= 0 {
+		result.GlobalRefillBelow = 10
+	}
+	if result.GlobalRefillBelow > result.GlobalTargetSize {
+		result.GlobalRefillBelow = result.GlobalTargetSize
+	}
+	if result.GlobalEntryTTLSeconds <= 0 {
+		result.GlobalEntryTTLSeconds = fallback.GlobalEntryTTLSeconds
+	}
+	if result.GlobalEntryTTLSeconds <= 0 {
+		result.GlobalEntryTTLSeconds = 300
+	}
+	if result.GlobalRefillCooldownSeconds < 0 {
+		result.GlobalRefillCooldownSeconds = fallback.GlobalRefillCooldownSeconds
+	}
+	if result.GlobalRefillCooldownSeconds < 0 {
+		result.GlobalRefillCooldownSeconds = 60
+	}
+	if result.GlobalRefillIntervalSeconds < 0 {
+		result.GlobalRefillIntervalSeconds = fallback.GlobalRefillIntervalSeconds
+	}
+	if result.GlobalRefillIntervalSeconds < 0 {
+		result.GlobalRefillIntervalSeconds = 300
+	}
+	if result.NetworkErrorPoolSize < 0 {
+		result.NetworkErrorPoolSize = fallback.NetworkErrorPoolSize
+	}
+	if result.NetworkErrorPoolSize < 0 {
+		result.NetworkErrorPoolSize = 3
+	}
+	if result.NetworkErrorEntryTTLSeconds < 0 {
+		result.NetworkErrorEntryTTLSeconds = fallback.NetworkErrorEntryTTLSeconds
+	}
+	if result.NetworkErrorEntryTTLSeconds < 0 {
+		result.NetworkErrorEntryTTLSeconds = 120
+	}
+	if result.ProbeMaxCandidates <= 0 {
+		result.ProbeMaxCandidates = fallback.ProbeMaxCandidates
+	}
+	if result.ProbeMaxCandidates <= 0 {
+		result.ProbeMaxCandidates = 24
+	}
+	if result.ProbeConcurrency <= 0 {
+		result.ProbeConcurrency = fallback.ProbeConcurrency
+	}
+	if result.ProbeConcurrency <= 0 {
+		result.ProbeConcurrency = 4
+	}
+	if result.ProbeTimeoutSeconds <= 0 {
+		result.ProbeTimeoutSeconds = fallback.ProbeTimeoutSeconds
+	}
+	if result.ProbeTimeoutSeconds <= 0 {
+		result.ProbeTimeoutSeconds = 15
+	}
+	if result.ProbeFailureCooldownSeconds < 0 {
+		result.ProbeFailureCooldownSeconds = fallback.ProbeFailureCooldownSeconds
+	}
+	if result.ProbeFailureCooldownSeconds < 0 {
+		result.ProbeFailureCooldownSeconds = 120
+	}
+	return result
+}

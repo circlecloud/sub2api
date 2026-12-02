@@ -50,6 +50,7 @@ function mountModal(extraProps: Record<string, unknown> = {}) {
     props: {
       show: true,
       accountIds: [1, 2],
+      selectedAccounts: [1, 2].map(id => ({ id, platform: 'openai', type: 'apikey', credentials: {}, extra: {} })),
       selectedPlatforms: ['antigravity'],
       selectedTypes: ['apikey'],
       proxies: [],
@@ -760,6 +761,140 @@ describe('BulkEditAccountModal', () => {
     expect(oauth.find('#bulk-edit-openai-responses-mode-enabled').exists()).toBe(false)
   })
 
+  it.each([
+    { caps: ['images_edits'], mode: 'force_chat_completions', supported: false, eligible: true },
+    { caps: ['chat_completions'], mode: 'auto', supported: undefined, eligible: true },
+    { caps: ['chat_completions', 'images_edits'], mode: 'auto', supported: false, eligible: true },
+    { caps: ['embeddings'], mode: 'auto', supported: true, eligible: false },
+    { caps: ['chat_completions'], mode: 'auto', supported: false, eligible: false },
+    { caps: ['chat_completions'], mode: 'force_responses', supported: false, eligible: true },
+    { caps: ['chat_completions'], mode: 'force_chat_completions', supported: true, eligible: false },
+    { caps: null, mode: 'force_chat_completions', supported: false, eligible: true },
+    { caps: { images_edits: false }, mode: 'auto', supported: true, eligible: false },
+  ])('批量 keep 能力使用已选账号实际配置：%j', async ({ caps, mode, supported, eligible }) => {
+    const wrapper = mountModal({
+      selectedPlatforms: ['openai'], selectedTypes: ['apikey'],
+      selectedAccounts: [1, 2].map(id => ({ id, platform: 'openai', type: 'apikey',
+        credentials: { openai_capabilities: caps },
+        extra: { openai_responses_mode: mode, openai_responses_supported: supported } }))
+    })
+    await wrapper.get('[data-testid="bulk-edit-text-as-image-apply"]').trigger('click')
+    const toggle = wrapper.get('[data-testid="bulk-edit-text-as-image"]')
+    expect(toggle.attributes('disabled') !== undefined).toBe(!eligible)
+    expect(wrapper.find('[data-testid="text-as-image-unavailable"]').exists()).toBe(!eligible)
+    await toggle.trigger('click')
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(getLastBulkUpdatePayload()).toEqual({ extra: { openai_images_edits_text_as_image: eligible } })
+    wrapper.unmount()
+  })
+
+  it('所有已选目标都必须支持最终转换配置，资格变化保留开关值', async () => {
+    const wrapper = mountModal({
+      selectedPlatforms: ['openai'], selectedTypes: ['apikey'],
+      selectedAccounts: [
+        { id: 1, platform: 'openai', type: 'apikey', credentials: { openai_capabilities: ['chat_completions', 'images_edits'] }, extra: {} },
+        { id: 2, platform: 'openai', type: 'apikey', credentials: { openai_capabilities: ['chat_completions'] }, extra: { openai_responses_supported: false } },
+      ]
+    })
+    await wrapper.get('[data-testid="bulk-edit-text-as-image-apply"]').trigger('click')
+    const toggle = wrapper.get('[data-testid="bulk-edit-text-as-image"]')
+    expect(toggle.attributes('disabled')).toBeDefined()
+    await wrapper.get('#bulk-edit-openai-responses-mode-enabled').setValue(true)
+    await wrapper.get('[data-testid="bulk-edit-openai-responses-mode-select"]').setValue('force_responses')
+    expect(toggle.attributes('disabled')).toBeUndefined()
+    await toggle.trigger('click')
+    await wrapper.get('[data-testid="bulk-edit-openai-responses-mode-select"]').setValue('force_chat_completions')
+    expect(toggle.attributes('aria-checked')).toBe('true')
+    expect(toggle.attributes('disabled')).toBeDefined()
+    await wrapper.get('[data-testid="bulk-edit-openai-responses-mode-select"]').setValue('force_responses')
+    expect(toggle.attributes('aria-checked')).toBe('true')
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(getLastBulkUpdatePayload()).toEqual({ extra: {
+      openai_responses_mode: 'force_responses', openai_images_edits_text_as_image: true
+    } })
+  })
+
+  it.each([false, true])('本次能力替换优先于现有 Edits，文本开关应用=%s', async (apply) => {
+    const wrapper = mountModal({
+      selectedPlatforms: ['openai'], selectedTypes: ['apikey'],
+      selectedAccounts: [1, 2].map(id => ({ id, platform: 'openai', type: 'apikey',
+        credentials: { openai_capabilities: ['images_edits'] }, extra: { openai_images_edits_text_as_image: true } }))
+    })
+    if (apply) {
+      await wrapper.get('[data-testid="bulk-edit-text-as-image-apply"]').trigger('click')
+      await wrapper.get('[data-testid="bulk-edit-text-as-image"]').trigger('click')
+    }
+    await wrapper.get('#bulk-edit-openai-endpoint-capabilities-enabled').setValue(true)
+    await wrapper.get('[data-testid="bulk-edit-openai-endpoint-capability-images_generations"]').setValue(false)
+    await wrapper.get('[data-testid="bulk-edit-openai-endpoint-capability-images_edits"]').setValue(false)
+    await wrapper.get('[data-testid="bulk-edit-openai-endpoint-capability-chat_completions"]').setValue(false)
+    expect(wrapper.get('[data-testid="bulk-edit-text-as-image"]').attributes('disabled')).toBeDefined()
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(getLastBulkUpdatePayload()).toEqual({
+      credentials: { openai_capabilities: ['embeddings'] },
+      extra: { openai_responses_mode: null }
+    })
+  })
+
+  it('恢复默认能力的最终 patch 可以为原本不适用的目标开启转换', async () => {
+    const wrapper = mountModal({
+      selectedPlatforms: ['openai'], selectedTypes: ['apikey'],
+      selectedAccounts: [1, 2].map(id => ({ id, platform: 'openai', type: 'apikey',
+        credentials: { openai_capabilities: ['embeddings'] }, extra: { openai_responses_supported: false } }))
+    })
+    await wrapper.get('#bulk-edit-openai-endpoint-capabilities-enabled').setValue(true)
+    await wrapper.get('[data-testid="bulk-edit-text-as-image-apply"]').trigger('click')
+    await wrapper.get('[data-testid="bulk-edit-text-as-image"]').trigger('click')
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(getLastBulkUpdatePayload()).toEqual({ credentials: { openai_capabilities: ['chat_completions', 'embeddings', 'images_generations', 'images_edits'] }, extra: { openai_images_edits_text_as_image: true } })
+  })
+
+  it('取消应用保留 keep，不把开关值写入其他修改', async () => {
+    const wrapper = mountModal({ selectedPlatforms: ['openai'], selectedTypes: ['apikey'] })
+    const apply = wrapper.get('[data-testid="bulk-edit-text-as-image-apply"]')
+    await apply.trigger('click')
+    await wrapper.get('[data-testid="bulk-edit-text-as-image"]').trigger('click')
+    await apply.trigger('click')
+    await wrapper.get('#bulk-edit-rate-multiplier-enabled').setValue(true)
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(getLastBulkUpdatePayload().extra ?? {}).not.toHaveProperty('openai_images_edits_text_as_image')
+  })
+
+  it('已选目标配置不完整时仅允许能保证资格的能力修改开启转换', async () => {
+    const wrapper = mountModal({ selectedPlatforms: ['openai'], selectedTypes: ['apikey'], selectedAccounts: [] })
+    await wrapper.get('[data-testid="bulk-edit-text-as-image-apply"]').trigger('click')
+    const toggle = wrapper.get('[data-testid="bulk-edit-text-as-image"]')
+    expect(toggle.attributes('disabled')).toBeDefined()
+    await wrapper.get('#bulk-edit-openai-endpoint-capabilities-enabled').setValue(true)
+    expect(toggle.attributes('disabled')).toBeUndefined()
+    await wrapper.get('[data-testid="bulk-edit-openai-endpoint-capability-images_generations"]').setValue(false)
+    await wrapper.get('[data-testid="bulk-edit-openai-endpoint-capability-images_edits"]').setValue(false)
+    await wrapper.get('[data-testid="bulk-edit-openai-endpoint-capability-embeddings"]').setValue(false)
+    expect(toggle.attributes('disabled')).toBeDefined()
+    await wrapper.get('#bulk-edit-openai-responses-mode-enabled').setValue(true)
+    await wrapper.get('[data-testid="bulk-edit-openai-responses-mode-select"]').setValue('force_responses')
+    expect(toggle.attributes('disabled')).toBeUndefined()
+  })
+
+  it('筛选目标未知时显示服务端校验提示并拒绝已知不适用的最终能力', async () => {
+    const wrapper = mountModal({ selectedPlatforms: ['openai'], selectedTypes: ['apikey'],
+      target: { mode: 'filtered', filters: { platform: 'openai', type: 'apikey' }, previewCount: 10 } })
+    expect(wrapper.text()).toContain('admin.accounts.openai.textAsImageServerValidation')
+    await wrapper.get('[data-testid="bulk-edit-text-as-image-apply"]').trigger('click')
+    await wrapper.get('[data-testid="bulk-edit-text-as-image"]').trigger('click')
+    await wrapper.get('#bulk-edit-openai-endpoint-capabilities-enabled').setValue(true)
+    await wrapper.get('[data-testid="bulk-edit-openai-endpoint-capability-images_generations"]').setValue(false)
+    await wrapper.get('[data-testid="bulk-edit-openai-endpoint-capability-images_edits"]').setValue(false)
+    await wrapper.get('[data-testid="bulk-edit-openai-endpoint-capability-chat_completions"]').setValue(false)
+    expect(wrapper.get('[data-testid="bulk-edit-text-as-image"]').attributes('aria-checked')).toBe('true')
+    expect(wrapper.get('[data-testid="bulk-edit-text-as-image"]').attributes('disabled')).toBeDefined()
+  })
+
   it('长上下文设置独立启用并提交布尔值', async () => {
     const enabledWrapper = mountModal({
       selectedPlatforms: ['openai'],
@@ -826,7 +961,7 @@ describe('BulkEditAccountModal', () => {
     expect(mixed.find('#bulk-edit-openai-image-size-tiers-enabled').exists()).toBe(false)
   })
 
-  it('端点能力默认值提交 null，表示恢复两个默认端点', async () => {
+  it('应用端点能力时明确提交四项默认端点', async () => {
     const wrapper = mountModal({
       selectedPlatforms: ['openai'],
       selectedTypes: ['apikey']
@@ -837,7 +972,7 @@ describe('BulkEditAccountModal', () => {
     await flushPromises()
 
     expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], {
-      credentials: { openai_capabilities: null }
+      credentials: { openai_capabilities: ['chat_completions', 'embeddings', 'images_generations', 'images_edits'] }
     })
   })
 
@@ -877,6 +1012,8 @@ describe('BulkEditAccountModal', () => {
     await wrapper.get('#bulk-edit-openai-endpoint-capabilities-enabled').setValue(true)
     await wrapper.get('#bulk-edit-openai-responses-mode-enabled').setValue(true)
     await wrapper.get('[data-testid="bulk-edit-openai-responses-mode-select"]').setValue('force_chat_completions')
+    await wrapper.get('[data-testid="bulk-edit-openai-endpoint-capability-images_generations"]').setValue(false)
+    await wrapper.get('[data-testid="bulk-edit-openai-endpoint-capability-images_edits"]').setValue(false)
     await wrapper.get('[data-testid="bulk-edit-openai-endpoint-capability-chat_completions"]').setValue(false)
 
     expect((wrapper.get('[data-testid="bulk-edit-openai-responses-mode-select"]').element as HTMLSelectElement).value)
@@ -894,6 +1031,8 @@ describe('BulkEditAccountModal', () => {
   it('persists Seedance in a two-capability bulk update', async () => {
     const wrapper = mountModal({ selectedPlatforms: ['openai'], selectedTypes: ['apikey'] })
     await wrapper.get('#bulk-edit-openai-endpoint-capabilities-enabled').setValue(true)
+    await wrapper.get('[data-testid="bulk-edit-openai-endpoint-capability-images_generations"]').setValue(false)
+    await wrapper.get('[data-testid="bulk-edit-openai-endpoint-capability-images_edits"]').setValue(false)
     await wrapper.get('[data-testid="bulk-edit-openai-endpoint-capability-embeddings"]').setValue(false)
     await wrapper.get('[data-testid="bulk-edit-openai-endpoint-capability-seedance"]').setValue(true)
     await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
@@ -910,6 +1049,8 @@ describe('BulkEditAccountModal', () => {
     })
 
     await wrapper.get('#bulk-edit-openai-endpoint-capabilities-enabled').setValue(true)
+    await wrapper.get('[data-testid="bulk-edit-openai-endpoint-capability-images_generations"]').setValue(false)
+    await wrapper.get('[data-testid="bulk-edit-openai-endpoint-capability-images_edits"]').setValue(false)
     await wrapper.get('[data-testid="bulk-edit-openai-endpoint-capability-chat_completions"]').setValue(false)
     await wrapper.get('#bulk-edit-openai-endpoint-capabilities-enabled').setValue(false)
     await wrapper.get('#bulk-edit-openai-responses-mode-enabled').setValue(true)
@@ -950,7 +1091,11 @@ describe('BulkEditAccountModal', () => {
       selectedTypes: ['apikey']
     })
     await wrapper.get('#bulk-edit-openai-endpoint-capabilities-enabled').setValue(true)
+    await wrapper.get('[data-testid="bulk-edit-openai-endpoint-capability-images_generations"]').setValue(false)
+    await wrapper.get('[data-testid="bulk-edit-openai-endpoint-capability-images_edits"]').setValue(false)
     await wrapper.get('[data-testid="bulk-edit-openai-endpoint-capability-chat_completions"]').setValue(false)
+    await wrapper.get('[data-testid="bulk-edit-openai-endpoint-capability-images_generations"]').setValue(false)
+    await wrapper.get('[data-testid="bulk-edit-openai-endpoint-capability-images_edits"]').setValue(false)
     await wrapper.get('[data-testid="bulk-edit-openai-endpoint-capability-embeddings"]').setValue(false)
 
     expect((wrapper.get('[data-testid="bulk-edit-openai-endpoint-capability-embeddings"]').element as HTMLInputElement).checked)
@@ -965,6 +1110,8 @@ describe('BulkEditAccountModal', () => {
     await wrapper.get('#bulk-edit-openai-long-context-billing-enabled').setValue(true)
     await wrapper.get('[data-testid="bulk-edit-openai-long-context-billing-toggle"]').trigger('click')
     await wrapper.get('#bulk-edit-openai-endpoint-capabilities-enabled').setValue(true)
+    await wrapper.get('[data-testid="bulk-edit-openai-endpoint-capability-images_generations"]').setValue(false)
+    await wrapper.get('[data-testid="bulk-edit-openai-endpoint-capability-images_edits"]').setValue(false)
     await wrapper.get('[data-testid="bulk-edit-openai-endpoint-capability-chat_completions"]').setValue(false)
     await wrapper.get('#bulk-edit-openai-responses-mode-enabled').setValue(true)
 

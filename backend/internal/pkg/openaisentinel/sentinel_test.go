@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestBuildHeaderWrapsRawToken(t *testing.T) {
@@ -102,6 +103,87 @@ func TestGenerateRequirementsTokenUsesImageCompatiblePrefix(t *testing.T) {
 	encoded := strings.TrimPrefix(token, "gAAAAAC")
 	if _, err := base64.StdEncoding.DecodeString(encoded); err != nil {
 		t.Fatalf("requirements token payload is not base64: %v", err)
+	}
+}
+
+func TestGenerateTokensAtUseLocationAndInstant(t *testing.T) {
+	for _, tc := range []struct {
+		name, zone, date, want string
+	}{
+		{"Shanghai", "Asia/Shanghai", "2026-01-15T20:04:05.123Z", "Fri Jan 16 2026 04:04:05 GMT+0800"},
+		{"NewYorkWinter", "America/New_York", "2026-01-15T20:04:05.123Z", "Thu Jan 15 2026 15:04:05 GMT-0500"},
+		{"NewYorkSummer", "America/New_York", "2026-07-15T20:04:05.123Z", "Wed Jul 15 2026 16:04:05 GMT-0400"},
+		{"Kathmandu", "Asia/Kathmandu", "2026-01-15T20:04:05.123Z", "Fri Jan 16 2026 01:49:05 GMT+0545"},
+		{"NilLocation", "", "2026-01-15T20:04:05.123Z", "Thu Jan 15 2026 20:04:05 GMT+0000"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now, err := time.Parse(time.RFC3339Nano, tc.date)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var location *time.Location
+			if tc.zone != "" {
+				location, err = time.LoadLocation(tc.zone)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			const userAgent = "Mozilla/5.0 TimezoneTest"
+			requirements, _ := decodeTokenPayload(t, GenerateRequirementsTokenAt(userAgent, now, location), "gAAAAAC")
+			proof, _ := decodeProofPayload(t, GenerateProofTokenAt(true, "seed", "ff", userAgent, now, location))
+			for _, payload := range [][]any{requirements, proof} {
+				assertPayloadIndex(t, payload, 1, tc.want)
+				assertPayloadIndex(t, payload, 4, userAgent)
+			}
+			assertPayloadIndex(t, requirements, 13, float64(now.UnixMilli())/1000)
+			assertPayloadIndex(t, requirements, 17, float64(now.Unix()))
+			assertPayloadIndex(t, proof, 6, chatGPTImageMarker)
+		})
+	}
+}
+
+func TestGenerateLegacyTokensUseUTCRFC1123(t *testing.T) {
+	for name, generate := range map[string]func() string{
+		"requirements": func() string { return GenerateRequirementsToken("") },
+		"imageProof":   func() string { return GenerateProofToken(true, "seed", "ff", "") },
+		"webProof":     func() string { return GenerateChatGPTWebProofToken(true, "seed", "ff", "") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			before := time.Now().UTC().Truncate(time.Second)
+			token := generate()
+			prefix := "gAAAAAB"
+			if name == "requirements" {
+				prefix = "gAAAAAC"
+			}
+			payload, _ := decodeTokenPayload(t, token, prefix)
+			date, ok := payload[1].(string)
+			if !ok || !strings.HasSuffix(date, " UTC") {
+				t.Fatalf("legacy date = %v, want UTC RFC1123", payload[1])
+			}
+			parsed, err := time.Parse(time.RFC1123, date)
+			if err != nil || parsed.Before(before) || parsed.After(time.Now().UTC()) {
+				t.Fatalf("legacy date = %q, parse error = %v", date, err)
+			}
+		})
+	}
+}
+
+func TestGenerateProofTokenAtInputHandling(t *testing.T) {
+	now := time.Date(2026, time.January, 15, 20, 4, 5, 0, time.UTC)
+	for _, tc := range []struct {
+		required         bool
+		seed, difficulty string
+	}{
+		{false, "seed", "ff"},
+		{true, " ", "ff"},
+		{true, "seed", " "},
+	} {
+		if got := GenerateProofTokenAt(tc.required, tc.seed, tc.difficulty, "", now, nil); got != "" {
+			t.Fatalf("token = %q, want empty", got)
+		}
+	}
+	if got := GenerateProofTokenAt(true, " seed ", strings.Repeat("0", 129), "", now, nil); got != proofTokenFallback("seed") {
+		t.Fatalf("fallback = %q", got)
 	}
 }
 
@@ -210,6 +292,31 @@ func TestGenerateChatGPTWebProofTokenFallsBackWhenProofCannotBeSolved(t *testing
 func decodeProofPayload(t *testing.T, token string) ([]any, []byte) {
 	t.Helper()
 	return decodeTokenPayload(t, token, "gAAAAAB")
+}
+
+func decodeTokenPayload(t *testing.T, token, prefix string) ([]any, []byte) {
+	t.Helper()
+	if !strings.HasPrefix(token, prefix) {
+		t.Fatalf("token prefix = %q, want %s", token[:min(len(token), len(prefix))], prefix)
+	}
+
+	encoded := strings.TrimPrefix(token, prefix)
+	raw, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		t.Fatalf("proof token payload is not base64: %v", err)
+	}
+	jsonPayload := raw
+	if prefix == "gAAAAAC" {
+		// Requirements retain the legacy challenge serializer's fragment boundaries.
+		// Normalize those boundaries only for inspecting the encoded fields.
+		text := strings.Replace(string(raw), ",null", ",null,", 1)
+		jsonPayload = []byte(strings.Replace(text, "],", ",", 1))
+	}
+	var payload []any
+	if err := json.Unmarshal(jsonPayload, &payload); err != nil {
+		t.Fatalf("token payload is not json array: %v; raw=%s", err, raw)
+	}
+	return payload, raw
 }
 
 func assertPayloadIndex(t *testing.T, payload []any, index int, want any) {

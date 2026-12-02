@@ -303,6 +303,7 @@ type UsageInfo struct {
 
 	// OpenAI Free（Login）账号的 ChatGPT init 额度信息。
 	// 来源：chatgpt.com/backend-api/conversation/init 的 blocked_features / limits_progress。
+	OpenAIImageGen             *UsageProgress `json:"openai_image_gen,omitempty"`
 	OpenAIFileUpload           *UsageProgress `json:"openai_file_upload,omitempty"`
 	OpenAIChatGPTInitUpdatedAt *time.Time     `json:"openai_chatgpt_init_updated_at,omitempty"`
 	PlusPriority               *UsageProgress `json:"plus_priority,omitempty"`

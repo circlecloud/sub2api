@@ -582,6 +582,9 @@ func (s *defaultOpenAIAccountScheduler) Select(
 	if _, ok := openAIForwardModelFromContext(ctx); !ok {
 		ctx = WithOpenAIForwardModel(ctx, req.RequestedModel, req.RequireCompact)
 	}
+	if !req.RequireOpenAIWebBackendEnabled && (req.RequiredImageCapability != "" || req.RequireOpenAIImagesBackendEnabled || req.ImageRequirements != nil) {
+		ctx = WithOpenAIImagesEndpoint(ctx)
+	}
 	if s != nil && s.service != nil && s.service.openAIGroupRequiresPrivacySet(ctx, req.GroupID) {
 		req.RequirePrivacySet = true
 	}
@@ -768,6 +771,12 @@ func (s *defaultOpenAIAccountScheduler) Select(
 		return nil, decision, withOpenAIAccountSelectionDecision(err, decision)
 	}
 	if selection != nil && selection.Account != nil {
+		_, imageSizeRouted := openAIImageSizeRoutingFromContext(ctx)
+		if req.PreserveStickyBinding && req.StickyAccountID > 0 && imageSizeRouted {
+			if current, lookupErr := s.service.getStickySessionAccountID(ctx, req.GroupID, req.SessionHash); lookupErr == nil && current == req.StickyAccountID {
+				selection.preserveStickyBinding = true
+			}
+		}
 		decision.SelectedAccountID = selection.Account.ID
 		decision.SelectedAccountType = selection.Account.Type
 		if req.StickyWeighted {
@@ -1768,6 +1777,27 @@ func (s *defaultOpenAIAccountScheduler) buildOpenAISelectionOrder(
 			groupTopK = len(pool)
 		}
 		ranked := selectTopKOpenAICandidates(pool, groupTopK)
+		if req.ImageRequirements != nil && req.StickyAccountID > 0 {
+			for _, candidate := range pool {
+				if candidate.account == nil || candidate.account.ID != req.StickyAccountID || candidate.account.IsOpenAIFireFly() {
+					continue
+				}
+				if reason, _, _, _ := s.shouldEscapeStickyAccount(candidate.account.ID, s.service.openAIStickyEscapeConfig()); reason != "" {
+					break
+				}
+				found := false
+				for _, selected := range ranked {
+					if selected.account.ID == candidate.account.ID {
+						found = true
+						break
+					}
+				}
+				if !found {
+					ranked = append([]openAIAccountCandidateScore{candidate}, ranked...)
+				}
+				break
+			}
+		}
 		// Session scheduler modes apply only when no ordinary sticky path is active.
 		if !req.StickyWeighted && req.StickyAccountID <= 0 && req.StickyPreviousAccountID <= 0 && strings.TrimSpace(req.PreviousResponseID) == "" {
 			if mode := strings.TrimSpace(req.SessionSchedulingMode); mode == OpenAISchedulingLRU || mode == OpenAISchedulingSingleFirst {
@@ -1942,6 +1972,18 @@ func (s *defaultOpenAIAccountScheduler) tryAcquireOpenAISelectionOrderWithBudget
 	release := func(result *AcquireResult) {
 		if result != nil && result.ReleaseFunc != nil {
 			result.ReleaseFunc()
+		}
+	}
+	if req.ImageRequirements != nil && req.StickyAccountID != 0 {
+		for i, candidate := range selectionOrder {
+			if candidate.account != nil && candidate.account.ID == req.StickyAccountID && !candidate.account.IsOpenAIFireFly() {
+				if reason, _, _, _ := s.shouldEscapeStickyAccount(candidate.account.ID, s.service.openAIStickyEscapeConfig()); reason != "" {
+					break
+				}
+				copy(selectionOrder[1:i+1], selectionOrder[:i])
+				selectionOrder[0] = candidate
+				break
+			}
 		}
 	}
 	sessionMode := req.SessionSchedulingMode
@@ -2158,6 +2200,7 @@ func (s *defaultOpenAIAccountScheduler) tryFallbackToWeightedSticky(
 // selectByLoadBalance initial filter. The reasons map is lazily allocated so
 // successful selections do not pay for diagnostics.
 func (s *openAISelectionFilterStats) exclude(reason string) {
+	s.imageDiagnostics.account(s.imageAccount, reason, OpenAIImageRoutePlan{}, s.imageTask)
 	if s.reasons == nil {
 		s.reasons = make(map[string]int, 4)
 	}
@@ -2646,11 +2689,29 @@ func (s *defaultOpenAIAccountScheduler) selectByLoadBalanceCandidates(
 			filterStats.exclude("transport_incompatible")
 			continue
 		}
+		filterStats.imageDiagnostics.account(account, "", OpenAIImageRoutePlan{}, filterStats.imageTask)
 		filtered = append(filtered, account)
 		loadReq = append(loadReq, AccountWithConcurrency{
 			ID:             account.ID,
 			MaxConcurrency: account.EffectiveLoadFactor(),
 		})
+	}
+	if len(filtered) > 0 && !req.RequireOpenAIWebBackendEnabled && req.IgnoreRateLimitForBackendImages && req.RequiredImageCapability == OpenAIImagesCapabilityBasic && !req.RequireOpenAIImagesBackendEnabled {
+		backendFiltered := make([]*Account, 0, len(filtered))
+		backendLoadReq := make([]AccountWithConcurrency, 0, len(filtered))
+		now := time.Now()
+		for _, account := range filtered {
+			if !isOpenAIBackendImageAccountEligibleForBinding(account, now) {
+				filterStats.exclude("backend_image_binding_ineligible")
+				continue
+			}
+			backendFiltered = append(backendFiltered, account)
+			backendLoadReq = append(backendLoadReq, AccountWithConcurrency{
+				MaxConcurrency: account.EffectiveLoadFactor(),
+			})
+		}
+		filtered = backendFiltered
+		loadReq = backendLoadReq
 	}
 	if len(filtered) == 0 {
 		detail := filterStats.summary("")
@@ -3221,7 +3282,12 @@ func (s *defaultOpenAIAccountScheduler) isAccountRequestCompatibleReason(ctx con
 		if paused, decision := shouldAutoPauseGrokAccountByQuota(account); paused {
 			return false, openAIQuotaAutoPauseExclusionReason(decision)
 		}
-		return false, reason
+	}
+	if !isOpenAILoginScheduleCompatible(account, req, time.Now()) {
+		return false, "login_backend_only"
+	}
+	if !isOpenAIResponsesUpstreamRefreshTokenEligible(account, req) {
+		return false, "missing_refresh_token"
 	}
 	// 母账号健康联动：影子账号的凭据来自母账号，母账号不可调度时影子也不应被选中。
 	// Parent-health gate: shadow borrows the parent's credentials; an unschedulable
@@ -3242,6 +3308,16 @@ func (s *defaultOpenAIAccountScheduler) isAccountRequestCompatibleReason(ctx con
 	if vetoed, reason := openAIImageSizeVetoReason(ctx, account); vetoed {
 		return false, reason
 	}
+	if req.ImageRequirements != nil {
+		var routes []OpenAIImageRouteDiagnostic
+		plan, reason := evaluateOpenAIImageAccount(req.ImageRequirements, account, func(route OpenAIImageRouteDiagnostic) {
+			if len(routes) < 3 {
+				routes = append(routes, route)
+			}
+		})
+		imageDiagnosticCollector(ctx).evaluated(account, plan, routes)
+		return reason == "", reason
+	}
 	if req.RequireResponsesImagesFallback && !account.SupportsOpenAIResponsesImagesFallback(req.RequiredAPIKeyImagesEndpointCapability) {
 		return false, OpenAISelectionFailureReasonEndpointIncompatible
 	}
@@ -3251,6 +3327,9 @@ func (s *defaultOpenAIAccountScheduler) isAccountRequestCompatibleReason(ctx con
 	}
 	if !accountSupportsOpenAICompatibleEndpointCapability(account, req.RequiredCapability) {
 		return false, OpenAISelectionFailureReasonEndpointIncompatible
+	}
+	if !account.SupportsOpenAIImageCapability(req.RequiredImageCapability) {
+		return false, "image_capability_mismatch"
 	}
 
 	// 分组利润控制：不合格账号在候选过滤与抢槽后终检阶段即被排除，
@@ -3287,6 +3366,13 @@ func IsKnownClaudeRequestedModel(model string) bool {
 		model = model[idx+1:]
 	}
 	return strings.HasPrefix(model, "claude-") || strings.Contains(model, ".claude-")
+}
+
+func isOpenAIResponsesUpstreamRefreshTokenEligible(account *Account, req OpenAIAccountScheduleRequest) bool {
+	if account == nil || !account.IsOpenAIBackendImageLogin() || IsOpenAIChatGPTCodexAccount(account) {
+		return true
+	}
+	return !isOpenAIResponsesUpstreamScheduleForAccount(account, req)
 }
 
 func isOpenAIResponsesUpstreamScheduleForAccount(account *Account, req OpenAIAccountScheduleRequest) bool {
@@ -4042,9 +4128,11 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerForImageRoute(
 	platform string,
 	previousResponseCanMove bool,
 ) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
-	selection, decision, err := s.selectAccountWithScheduler(ctx, groupID, "", sessionHash, requestedModel, excludedIDs, OpenAIUpstreamTransportHTTPSSE, "", requiredCapability, false, PlatformOpenAI, false, false)
-	if err == nil && selection != nil && selection.Account != nil {
-		return selection, decision, nil
+	// Ordinary image entry points do not own generic session affinity. Size
+	// routing and the canonical task scheduler opt in to their own sticky order.
+	_, sizeRouted := openAIImageSizeRoutingFromContext(ctx)
+	if !sizeRouted && (ctx == nil || imageSchedulingRequirements(ctx) == nil) {
+		sessionHash = ""
 	}
 	return s.selectAccountWithSchedulerInternal(ctx, groupID, previousResponseID, sessionHash, requestedModel, excludedIDs, requiredTransport, requiredCapability, requiredImageCapability, strings.TrimSpace(requiredAccountPlatform), requireCompact, platform, previousResponseCanMove, false, true)
 }
@@ -4119,10 +4207,20 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerBySize(
 			initialStickyAccountID = accountID
 		}
 	}
+	_, sizeRouted := openAIImageSizeRoutingFromContext(ctx)
+	legacySequential := strings.TrimSpace(sessionHash) != "" && sizeRouted && imageSchedulingRequirements(ctx) == nil &&
+		!s.isOpenAIAdvancedSchedulerEnabled(ctx) && !s.schedulingConfig().LoadBatchEnabled &&
+		s.settingService.GetOpenAISessionSchedulingSettings(ctx).Mode == OpenAISchedulingDefault
 	return selectOpenAIAccountByImageSizePasses(ctx, func(passCtx context.Context) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
-		selection, decision, err := s.selectAccountWithSchedulerOnce(passCtx, groupID, previousResponseID, sessionHash, requestedModel, excludedIDs, requiredTransport, requiredCapability, requiredImageCapability, requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost)
-		if err == nil && selection != nil && selection.Acquired && openAIImageSizeSpilloverPass(passCtx) {
-			s.bindOpenAIImageSizeSpilloverAccount(passCtx, groupID, sessionHash, initialStickyAccountID, selection)
+		selection, decision, err := s.selectAccountWithSchedulerOnce(passCtx, groupID, previousResponseID, sessionHash, requestedModel, openAIImageSizeScanExclusions(passCtx, excludedIDs), requiredTransport, requiredCapability, requiredImageCapability, requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost, requiredAccountPlatform, allowBackendImageFallback)
+		if err == nil && selection != nil {
+			spillover := openAIImageSizeSpilloverPass(passCtx)
+			// Legacy sequential selection binds its first queued account eagerly;
+			// later queued passes must keep that earliest returned binding.
+			preservingImageBinding := selection.preservesStickyBinding() && openAIImageSizeRoutingUsesPreference(passCtx)
+			if (selection.Acquired && (spillover || preservingImageBinding)) || (legacySequential && !selection.Acquired && selection.WaitPlan != nil && !spillover) {
+				s.bindOpenAIImageSizeSpilloverAccount(passCtx, groupID, sessionHash, initialStickyAccountID, selection)
+			}
 		}
 		return selection, decision, err
 	})

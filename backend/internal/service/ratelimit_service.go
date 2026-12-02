@@ -628,6 +628,8 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 			account.Type,
 			strings.TrimSpace(headers.Get("x-request-id")),
 			strings.TrimSpace(headers.Get("cf-ray")),
+			safeUpstreamURL(headers.Get(openAIImageDiagnosticUpstreamURLHeader)),
+			strings.TrimSpace(headers.Get(openAIImageDiagnosticUpstreamPhaseHeader)),
 			upstreamMsg,
 			truncateForLog(responseBody, 1024),
 		)

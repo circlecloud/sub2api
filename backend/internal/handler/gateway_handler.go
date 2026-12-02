@@ -2637,9 +2637,22 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 	defer sessionRegistrations.Release(h.gatewayService)
 
 	// 选择支持该模型的账号
-	account, err := h.gatewayService.SelectAccountForModel(c.Request.Context(), apiKey.GroupID, sessionHash, parsedReq.Model)
-	if err != nil {
+	selectCtx := service.WithAccountInterfaceCapability(c.Request.Context(), service.AccountInterfaceCapabilityAnthropicCountTokens)
+	account, err := h.gatewayService.SelectAccountForModel(selectCtx, apiKey.GroupID, sessionHash, parsedReq.Model)
+	for err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 		reqLog.Warn("gateway.count_tokens_select_account_failed", zap.Error(err))
+		recordCurrentBillingGroupAccountFailure(c, err, false, false)
+		if !tryAdvanceAPIKeyToNextBillingGroupValidated(c, &apiKey, &subscription, err, false, false, validateCountTokensBillingGroup) {
+			break
+		}
+		parsedReq.GroupID = apiKey.GroupID
+		selectCtx = service.WithAccountInterfaceCapability(c.Request.Context(), service.AccountInterfaceCapabilityAnthropicCountTokens)
+		account, err = h.gatewayService.SelectAccountForModel(selectCtx, apiKey.GroupID, sessionHash, parsedReq.Model)
+	}
+	if err != nil && h.handleMultiGroupRouteUnavailable(c, false) {
+		return
+	}
+	if err != nil {
 		cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, parsedReq.Model, parsedReq.Model, service.PlatformAnthropic)
 		if !cls.ModelNotFound {
 			markOpsRoutingCapacityLimitedIfNoAvailable(c, err)

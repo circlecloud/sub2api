@@ -290,20 +290,23 @@ func TestOpenAIGatewayService_Forward_MappedImageModelUsesImageGate(t *testing.T
 	require.Equal(t, http.StatusForbidden, rec.Code)
 	cached, known := getOpenAIImageIntentHint(c)
 	require.True(t, known)
-	require.False(t, cached)
+	require.True(t, cached)
 
-	textAccount := *account
-	textAccount.ID = 4
-	textAccount.Credentials = map[string]any{
-		"api_key":  "sk-test",
-		"base_url": "https://example.com",
-	}
-	result, err = svc.Forward(context.Background(), c, &textAccount, body)
+	knownFalseRecorder := httptest.NewRecorder()
+	knownFalseContext, _ := gin.CreateTestContext(knownFalseRecorder)
+	knownFalseContext.Request = httptest.NewRequest(http.MethodPost, "/openai/v1/responses", nil)
+	knownFalseContext.Set("api_key", &APIKey{Group: &Group{AllowImageGeneration: false}})
+	SetOpenAIClientTransport(knownFalseContext, OpenAIClientTransportHTTP)
+	SetOpenAIImageIntentHint(knownFalseContext, false)
+
+	result, err = svc.Forward(context.Background(), knownFalseContext, account, body)
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	require.NotNil(t, upstream.lastReq)
-	require.Len(t, upstream.bodies, 1)
-	cached, known = getOpenAIImageIntentHint(c)
+	require.Len(t, upstream.requests, 1)
+	require.Equal(t, http.StatusOK, knownFalseRecorder.Code)
+	require.Zero(t, result.ImageCount)
+	cached, known = getOpenAIImageIntentHint(knownFalseContext)
 	require.True(t, known)
 	require.False(t, cached)
 }
@@ -759,45 +762,69 @@ func TestOpenAIGatewayService_Forward_CodexSparkRejectsEscapedInputImage(t *test
 
 func TestOpenAIGatewayService_Forward_CodexBridgeInjectionSetsImageBilling(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	upstream := &httpUpstreamRecorder{
-		resp: &http.Response{
-			StatusCode: http.StatusOK,
-			Header:     http.Header{"Content-Type": []string{"application/json"}},
-			Body: io.NopCloser(strings.NewReader(
-				`{"output":[{"id":"ig_1","type":"image_generation_call","result":"final-image","size":"1024x1024"}],"usage":{"input_tokens":1,"output_tokens":2}}`,
-			)),
-		},
-	}
-	cfg := &config.Config{}
-	cfg.Security.URLAllowlist.Enabled = false
-	cfg.Gateway.ForceCodexCLI = true
-	cfg.Gateway.CodexImageGenerationBridgeEnabled = true
-	svc := &OpenAIGatewayService{cfg: cfg, httpUpstream: upstream}
-	account := &Account{
-		ID:          7,
-		Name:        "openai-apikey",
-		Platform:    PlatformOpenAI,
-		Type:        AccountTypeAPIKey,
-		Concurrency: 1,
-		Credentials: map[string]any{
-			"api_key":  "sk-test",
-			"base_url": "https://example.com",
-		},
-		Extra: map[string]any{"use_responses_api": true},
-	}
-	rec := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(rec)
-	c.Request = httptest.NewRequest(http.MethodPost, "/openai/v1/responses", nil)
-	c.Set("api_key", &APIKey{Group: &Group{AllowImageGeneration: true}})
-	SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+	for _, tt := range []struct {
+		name             string
+		seedKnownFalse   bool
+		wantImageCount   int
+		wantBillingModel string
+		wantHint         bool
+	}{
+		{name: "unknown upgrades to image", wantImageCount: 1, wantBillingModel: "gpt-image-2", wantHint: true},
+		{name: "known false stays text", seedKnownFalse: true, wantBillingModel: "gpt-5"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			upstream := &httpUpstreamRecorder{
+				resp: &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body: io.NopCloser(strings.NewReader(
+						`{"output":[{"id":"ig_1","type":"image_generation_call","result":"final-image","size":"1024x1024"}],"usage":{"input_tokens":1,"output_tokens":2}}`,
+					)),
+				},
+			}
+			cfg := &config.Config{}
+			cfg.Security.URLAllowlist.Enabled = false
+			cfg.Gateway.ForceCodexCLI = true
+			cfg.Gateway.CodexImageGenerationBridgeEnabled = true
+			svc := &OpenAIGatewayService{cfg: cfg, httpUpstream: upstream}
+			account := &Account{
+				ID:          7,
+				Name:        "openai-apikey",
+				Platform:    PlatformOpenAI,
+				Type:        AccountTypeAPIKey,
+				Concurrency: 1,
+				Credentials: map[string]any{
+					"api_key":  "sk-test",
+					"base_url": "https://example.com",
+				},
+				Extra: map[string]any{"use_responses_api": true},
+			}
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/openai/v1/responses", nil)
+			c.Set("api_key", &APIKey{Group: &Group{AllowImageGeneration: true}})
+			SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+			if tt.seedKnownFalse {
+				SetOpenAIImageIntentHint(c, false)
+			}
 
-	body := []byte(`{"model":"gpt-5","stream":false,"input":"draw if needed"}`)
-	result, err := svc.Forward(context.Background(), c, account, body)
-	require.NoError(t, err)
-	require.NotNil(t, result)
-	require.Equal(t, 1, result.ImageCount)
-	require.Equal(t, "2K", result.ImageSize)
-	require.Equal(t, "gpt-image-2", result.BillingModel)
+			body := []byte(`{"model":"gpt-5","stream":false,"input":"draw if needed"}`)
+			result, err := svc.Forward(context.Background(), c, account, body)
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.True(t, gjson.GetBytes(upstream.lastBody, `tools.#(type=="image_generation")`).Exists())
+			require.Equal(t, tt.wantImageCount, result.ImageCount)
+			require.Equal(t, tt.wantBillingModel, result.BillingModel)
+			if tt.wantImageCount > 0 {
+				require.Equal(t, "2K", result.ImageSize)
+			} else {
+				require.Empty(t, result.ImageSize)
+			}
+			cached, known := getOpenAIImageIntentHint(c)
+			require.True(t, known)
+			require.Equal(t, tt.wantHint, cached)
+		})
+	}
 }
 
 func TestOpenAIGatewayService_Forward_HTTPPreservesPreviousResponseIDForAPIKey(t *testing.T) {

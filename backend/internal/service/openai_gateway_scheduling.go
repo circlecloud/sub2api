@@ -2271,11 +2271,105 @@ func (s *OpenAIGatewayService) isOpenAIAccountBlockedBySchedulingThreshold(ctx c
 	return s.rateLimitService.ApplyAccountSchedulingThreshold(ctx, account)
 }
 
-func (s *OpenAIGatewayService) hydrateSelectedAccount(ctx context.Context, account *Account) (*Account, error) {
-	if account == nil || s.schedulerSnapshot == nil {
-		return account, nil
+// recheckExcelSelectionForAdmission revalidates the route separately from its
+// shared resources. Parent operational switches do not disable an Excel route,
+// but changes to the selected route or resource identity require reselection.
+func (s *OpenAIGatewayService) recheckExcelSelectionForAdmission(ctx context.Context, selected *Account, maxConcurrency int) (*Account, error) {
+	invalid := func(id int64, err error) (*Account, error) {
+		return nil, &AccountWaitPlanInvalidError{AccountID: id, Reason: AccountWaitPlanInvalidUnschedulable, Err: err}
 	}
-	hydrated, err := s.schedulerSnapshot.GetAccount(ctx, account.ID)
+	if s == nil || s.accountRepo == nil || selected == nil {
+		return invalid(0, ErrAccountNotFound)
+	}
+	current, err := s.accountRepo.GetByID(ctx, selected.ID)
+	if err := validateAccountWaitPlanSnapshot(selected.ID, current, err, isOpenAIDefaultAccountAdmissionEligible); err != nil {
+		if IsAccountWaitPlanInvalid(err) {
+			return nil, err
+		}
+		return invalid(selected.ID, err)
+	}
+	if current.ID != selected.ID || !current.IsBasispointsExcelShadow() ||
+		current.Platform != selected.Platform || current.Type != selected.Type ||
+		current.ResourceAccountID() != selected.ResourceAccountID() {
+		return invalid(selected.ID, nil)
+	}
+	// Selection does not carry a request group here. Preserve the admitted group
+	// set (all repository representations), requiring reselection if it changes.
+	groups := func(a *Account) map[int64]struct{} {
+		ids := make(map[int64]struct{}, len(a.GroupIDs))
+		for _, id := range a.GroupIDs {
+			ids[id] = struct{}{}
+		}
+		for _, group := range a.Groups {
+			if group != nil {
+				ids[group.ID] = struct{}{}
+			}
+		}
+		for _, group := range a.AccountGroups {
+			ids[group.GroupID] = struct{}{}
+		}
+		return ids
+	}
+	oldGroups, newGroups := groups(selected), groups(current)
+	if len(oldGroups) != len(newGroups) {
+		return invalid(selected.ID, nil)
+	}
+	for id := range oldGroups {
+		if !openAIStickyAccountMatchesGroup(current, &id) {
+			return invalid(selected.ID, nil)
+		}
+	}
+	latest, err := s.resolveOpenAIExcelSchedulingAccount(ctx, current)
+	if err != nil || latest == nil {
+		return invalid(selected.SchedulingAccountID(), err)
+	}
+	latest.excelSettings = selected.excelSettings
+	// Retry a changed selection because the slot acquirer captured the old pool.
+	oldCfg, oldPool := selected.EffectiveProxyPoolConfig()
+	newCfg, newPool := latest.EffectiveProxyPoolConfig()
+	if !sameFireFlyProxy(selected.ProxyID, latest.ProxyID) || oldPool != newPool || oldCfg != newCfg ||
+		!sameExcelAdmissionProxy(selected.Proxy, latest.Proxy) {
+		return invalid(selected.ID, nil)
+	}
+	// The slot acquirer has already captured this capacity. Do not mutate it.
+	if latest.Concurrency > 0 && (maxConcurrency <= 0 || maxConcurrency > latest.Concurrency) {
+		return invalid(selected.SchedulingAccountID(), nil)
+	}
+	return latest, nil
+}
+
+// Compare routing-affecting fields, not changing health telemetry or display names.
+func sameExcelAdmissionProxy(a, b *Proxy) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.ID == b.ID && a.Protocol == b.Protocol && a.Host == b.Host && a.Port == b.Port &&
+		a.Username == b.Username && a.Password == b.Password && a.Status == b.Status &&
+		!b.IsExpired(time.Now()) &&
+		a.PoolAllowsSharedAccounts() == b.PoolAllowsSharedAccounts() &&
+		a.FallbackMode == b.FallbackMode && sameFireFlyProxy(a.BackupProxyID, b.BackupProxyID)
+}
+
+func (s *OpenAIGatewayService) newSelectionResult(ctx context.Context, account *Account, acquired bool, release func(), waitPlan *AccountWaitPlan, allowWait ...bool) (*AccountSelectionResult, error) {
+	// 调用点传入的账号已经完成最终 DB recheck。候选枚举可以来自 snapshot，
+	// 但构造最终结果时不得再次水合，否则会丢弃 fresh DB account。
+	if account != nil && account.IsBasispointsExcelShadow() && account.excelSettings == nil {
+		account = freezeExcelRequestSettings(account, s.settingService.GetOpenAIExcelSettings(ctx))
+	}
+	preferredProxyURLs := s.fireFlyReadyProxyURLs(ctx, account)
+	ctx = withProxyPoolPreferredURLs(ctx, preferredProxyURLs)
+	cfg := s.schedulingConfig()
+	acquired, release, waitPlan, err := prepareAccountSelectionProxyPool(
+		ctx,
+		s.proxyResolver,
+		account,
+		acquired,
+		release,
+		waitPlan,
+		cfg.FallbackWaitTimeout,
+		cfg.FallbackMaxWaiting,
+		allowWait...,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -2342,6 +2436,36 @@ func (s *OpenAIGatewayService) schedulingConfig() config.GatewaySchedulingConfig
 	}
 }
 
+// Ordinary interface buckets intentionally omit OpenAI Login/Web accounts.
+// Restore them only on an otherwise empty scheduler pool so the unified filter
+// can report login_backend_only; request compatibility still prevents selection.
+func shouldPreserveOpenAILoginCandidatesForScheduleDiagnostics(req OpenAIAccountScheduleRequest) bool {
+	return NormalizeOpenAICompatiblePlatform(req.Platform) == PlatformOpenAI &&
+		strings.TrimSpace(req.RequiredAccountPlatform) == "" &&
+		!req.RequireCompact &&
+		!req.RequireOpenAIWebBackendEnabled &&
+		!req.RequireOpenAIImagesBackendEnabled &&
+		req.RequiredImageCapability == "" &&
+		!req.IgnoreRateLimitForBackendImages
+}
+
+func (s *OpenAIGatewayService) listOpenAILoginScheduleDiagnosticCandidatesFromDB(ctx context.Context, req OpenAIAccountScheduleRequest) ([]Account, error) {
+	if !shouldPreserveOpenAILoginCandidatesForScheduleDiagnostics(req) {
+		return nil, nil
+	}
+	accounts, err := s.listSchedulableAccountsFromDBForPlatform(ctx, req.GroupID, PlatformOpenAI)
+	if err != nil {
+		return nil, err
+	}
+	loginAccounts := make([]Account, 0, len(accounts))
+	for i := range accounts {
+		if accounts[i].IsOpenAIBackendImageLogin() {
+			loginAccounts = append(loginAccounts, accounts[i])
+		}
+	}
+	return loginAccounts, nil
+}
+
 func (s *OpenAIGatewayService) listOpenAIAccountsForSchedule(ctx context.Context, req OpenAIAccountScheduleRequest) ([]Account, error) {
 	return s.listOpenAIAccountsForScheduleWithOptions(ctx, req, openAIInterfaceAccountListOptions{})
 }
@@ -2403,6 +2527,51 @@ func filterSchedulableOpenAICompatibleAccounts(accounts []Account, now time.Time
 		filtered = append(filtered, *account)
 	}
 	return filtered
+}
+
+func (s *OpenAIGatewayService) shouldRequireOpenAIImagesBackendSelection(ctx context.Context, groupID *int64) (bool, error) {
+	if groupID == nil || s.accountRepo == nil {
+		return false, nil
+	}
+	accounts, err := s.listOpenAIImagesBackendPolicyAccounts(ctx, groupID)
+	if err != nil {
+		return false, err
+	}
+	return isOpenAIImagesFreeOnlyGroup(accounts), nil
+}
+
+func (s *OpenAIGatewayService) listOpenAIImagesBackendPolicyAccounts(ctx context.Context, groupID *int64) ([]Account, error) {
+	if groupID == nil {
+		return nil, nil
+	}
+	if s.schedulerSnapshot != nil {
+		accounts, _, err := s.schedulerSnapshot.ListSchedulableAccountsForCapability(ctx, groupID, PlatformOpenAI, false, AccountInterfaceCapabilityOpenAIImages)
+		if err != nil {
+			return nil, err
+		}
+		if len(accounts) > 0 {
+			return accounts, nil
+		}
+	}
+	return s.listOpenAIImagesBackendPolicyAccountsFromDB(ctx, groupID)
+}
+
+func (s *OpenAIGatewayService) listOpenAIImagesBackendPolicyAccountsFromDB(ctx context.Context, groupID *int64) ([]Account, error) {
+	if groupID == nil {
+		return nil, nil
+	}
+	if s.accountRepo == nil {
+		return nil, fmt.Errorf("account repository is nil")
+	}
+	accounts, listed := listOpenAIAccountsWithFilters(ctx, s.accountRepo, groupID)
+	if listed && len(accounts) > 0 {
+		return accounts, nil
+	}
+	schedulable, err := s.accountRepo.ListSchedulableByGroupIDAndPlatform(ctx, *groupID, PlatformOpenAI)
+	if (err != nil || len(schedulable) == 0) && listed {
+		return accounts, nil
+	}
+	return schedulable, err
 }
 
 func listOpenAIAccountsWithFilters(ctx context.Context, repo AccountRepository, groupID *int64) (accounts []Account, ok bool) {

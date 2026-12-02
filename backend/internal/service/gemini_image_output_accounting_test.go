@@ -4,6 +4,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -231,7 +232,7 @@ func TestHandleNativeNonStreamingResponse_FeedsImageCounter(t *testing.T) {
 	c := newGeminiImageTestContext(t)
 	beginGeminiImageOutputObservation(c)
 
-	body := geminiImageResponse(`{"inlineData":{"mimeType":"image/png","data":"` + geminiTestPNG + `"}}`)
+	body := geminiImageResponse(`{"inlineData":{"mimeType":"image/png","data":"` + encodeOpenAIImageTestPNG(t, 640, 360) + `"}}`)
 	resp := &http.Response{
 		StatusCode: http.StatusOK,
 		Header:     http.Header{"Content-Type": []string{"application/json"}},
@@ -245,6 +246,81 @@ func TestHandleNativeNonStreamingResponse_FeedsImageCounter(t *testing.T) {
 
 	require.Equal(t, 1, observedGeminiImageOutputs(c))
 	require.Equal(t, 1, resolveGeminiImageCount(c, "nana-banana-2", "nana-banana-2"))
+	require.Equal(t, []string{"640x360"}, observedGeminiImageOutputSizes(c))
+}
+
+func TestGeminiObservedImageSizes(t *testing.T) {
+	first := `{"inlineData":{"mimeType":"image/png","data":"` + encodeOpenAIImageTestPNG(t, 640, 360) + `"}}`
+	second := `{"inline_data":{"mime_type":"image/png","data":"` + encodeOpenAIImageTestPNG(t, 320, 240) + `"}}`
+	c := newGeminiImageTestContext(t)
+	beginGeminiImageOutputObservation(c)
+	gateway := &AntigravityGatewayService{}
+	gateway.observeAntigravityGeminiSSELine(c, "data: {\"response\":"+geminiImageResponse(first)+"}")
+	gateway.observeAntigravityGeminiSSELine(c, "data: "+geminiImageResponse(first+","+second))
+	gateway.observeAntigravityGeminiSSELine(c, "data: [DONE]")
+	require.Equal(t, []string{"640x360", "320x240"}, observedGeminiImageOutputSizes(c))
+	result := &ForwardResult{ImageCount: 1, ImageSize: "4K"}
+	applyObservedGeminiImageSizes(c, result, "4K")
+	require.Equal(t, "4K", result.ImageInputSize)
+	require.Equal(t, "640x360", result.ImageOutputSize)
+	require.Equal(t, "4K", result.ImageSize)
+	require.Equal(t, 1, result.ImageCount)
+	require.True(t, result.imageInputSizeCaptured)
+	beginGeminiImageOutputObservation(c)
+	require.Empty(t, observedGeminiImageOutputSizes(c))
+}
+
+func TestGeminiCollectedSSEImageSizes(t *testing.T) {
+	first := `{"inlineData":{"mimeType":"image/png","data":"` + encodeOpenAIImageTestPNG(t, 640, 360) + `"}}`
+	second := `{"inlineData":{"mimeType":"image/png","data":"` + encodeOpenAIImageTestPNG(t, 320, 240) + `"}}`
+	for _, replay := range []bool{false, true} {
+		c := newGeminiImageTestContext(t)
+		beginGeminiImageOutputObservation(c)
+		stream := "data: " + geminiImageResponse(first) + "\n\ndata: " + geminiImageResponse(second) + "\n\n"
+		if replay {
+			stream += "data: " + geminiImageResponse(first+","+second) + "\n\n"
+		}
+		stream += "data: [DONE]\n\n"
+		collected, _, _, err := collectGeminiSSEObserved(nil, strings.NewReader(stream), false, func(raw []byte) {
+			observeGeminiImageOutputSizes(c, raw)
+		})
+		require.NoError(t, err)
+		require.Zero(t, observedGeminiImageOutputs(c))
+		payload, err := json.Marshal(collected)
+		require.NoError(t, err)
+		observeGeminiImageOutputs(c, payload)
+		require.Equal(t, countGeminiImageOutputs(payload), observedGeminiImageOutputs(c))
+		require.Equal(t, []string{"640x360", "320x240"}, observedGeminiImageOutputSizes(c))
+	}
+}
+
+func TestGeminiUnknownImageSizes(t *testing.T) {
+	for _, part := range []string{
+		`{"fileData":{"mimeType":"image/png","fileUri":"https://invalid.example/image.png"}}`,
+		`{"inlineData":{"mimeType":"image/png","data":"invalid-base64"}}`,
+	} {
+		c := newGeminiImageTestContext(t)
+		beginGeminiImageOutputObservation(c)
+		observeGeminiImageOutputs(c, []byte(geminiImageResponse(part)))
+		result := &ForwardResult{ImageCount: 1, ImageSize: "2K"}
+		applyObservedGeminiImageSizes(c, result, "")
+		ApplyForwardImageBillingResolution(result)
+		require.Empty(t, result.ImageInputSize)
+		require.Empty(t, result.ImageOutputSize)
+		require.Equal(t, 1, result.ImageCount)
+	}
+}
+
+func TestGeminiImageInputSizeUsesClientConfig(t *testing.T) {
+	svc := &GeminiMessagesCompatService{}
+	gateway := &AntigravityGatewayService{}
+	for _, body := range []string{`{}`, `{"contents":[{"parts":[{"inlineData":{"mimeType":"image/png","data":"` + encodeOpenAIImageTestPNG(t, 640, 360) + `"}}]}]}`} {
+		require.Empty(t, svc.extractImageInputSize([]byte(body)))
+		require.Empty(t, gateway.extractImageInputSize([]byte(body)))
+	}
+	body := []byte(`{"generationConfig":{"imageConfig":{"imageSize":"4K"}}}`)
+	require.Equal(t, "4K", svc.extractImageInputSize(body))
+	require.Equal(t, "4K", gateway.extractImageInputSize(body))
 }
 
 // fileData from a custom native model must reach per-image billing without
@@ -286,6 +362,7 @@ func TestObserveGeminiImageOutputs_FileDataCumulativeChunks(t *testing.T) {
 		observeGeminiImageOutputs(c, payload)
 	}
 	require.Equal(t, 1, observedGeminiImageOutputs(c))
+	require.Empty(t, observedGeminiImageOutputSizes(c))
 	beginGeminiImageOutputObservation(c)
 	require.Zero(t, observedGeminiImageOutputs(c))
 }

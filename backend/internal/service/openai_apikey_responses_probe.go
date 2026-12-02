@@ -153,9 +153,9 @@ func (s *AccountTestService) ProbeOpenAIAPIKeyResponsesSupport(ctx context.Conte
 		// 仅 OpenAI APIKey 账号需要探测；其他账号类型无能力差异。
 		return
 	}
-
-	// force_responses / force_chat_completions 下 ResolveResponsesSupport 优先读 mode，探测标记不可达，探测只会白跑一次上游调用，直接跳过。
-	if mode, _ := account.Extra[openai_compat.ExtraKeyResponsesMode].(string); openai_compat.NormalizeResponsesSupportMode(mode) != openai_compat.ResponsesSupportModeAuto {
+	if !openai_compat.ShouldProbeResponsesSupport(account.Extra) {
+		// 手动 force 模式已经明确指定路由。不要请求上游，也不要改写已有的
+		// openai_responses_supported 自动探测标记。
 		return
 	}
 

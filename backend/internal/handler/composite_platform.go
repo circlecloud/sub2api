@@ -142,6 +142,76 @@ func applyOpenAIReasoningEffortPolicyForRequest(c *gin.Context, apiKey *service.
 	return service.ApplyOpenAIReasoningEffortPolicy(body, maxEffort, mappings, overLimit)
 }
 
+func (h *OpenAIGatewayHandler) resolveOpenAIImagePolicyCompositeTarget(c *gin.Context, apiKey *service.APIKey, publicModel, parsedModel, endpoint string) error {
+	if apiKey == nil || apiKey.Group == nil || apiKey.Group.Platform != service.PlatformComposite {
+		return nil
+	}
+	if _, ok := service.ResolvedTargetPlatformFromContext(c.Request.Context()); !ok {
+		if h.compositeResolver != nil {
+			decision, err := h.compositeResolver.Resolve(c.Request.Context(), apiKey.Group.ID, publicModel, endpoint)
+			if err != nil {
+				return err
+			}
+			if !decision.Matched {
+				return service.ErrGroupRequestNotSupported
+			}
+			c.Request = c.Request.WithContext(service.WithCompositeRouteDecision(c.Request.Context(), decision))
+		} else {
+			ensureCompositeTargetPlatform(c, apiKey, publicModel)
+			ensureCompositeTargetPlatform(c, apiKey, parsedModel)
+		}
+	}
+	if _, ok := service.ResolvedTargetPlatformFromContext(c.Request.Context()); !ok {
+		return service.ErrGroupRequestNotSupported
+	}
+	return nil
+}
+
+func (h *OpenAIGatewayHandler) applyOpenAIImageTaskReasoningEffortPolicyForRequest(c *gin.Context, apiKey *service.APIKey, task *service.OpenAIImageTask) error {
+	if task == nil {
+		return nil
+	}
+	if task.ReasoningEffortRequestModel == "" {
+		model := task.RequestModel
+		if model == "" {
+			model = task.Model
+		}
+		task.ReasoningEffortRequestModel = clientRequestedModel(c, model)
+	}
+	if err := h.resolveOpenAIImagePolicyCompositeTarget(c, apiKey, task.ReasoningEffortRequestModel, task.Model, string(task.Downstream)); err != nil {
+		return err
+	}
+	if apiKey != nil && apiKey.Group != nil && apiKey.Group.Platform == service.PlatformComposite && effectiveAPIKeyPlatform(c, apiKey) != service.PlatformOpenAI {
+	}
+	maxEffort, mappings, overLimit, _ := openAIReasoningEffortPolicyForRequest(c, apiKey)
+	if err := service.ApplyOpenAIImageTaskReasoningEffortPolicy(task, maxEffort, mappings, overLimit); err != nil {
+		if service.IsReasoningEffortPolicyDenied(err) && apiKey != nil && apiKey.Group != nil {
+			return &billingGroupImagePolicyError{groupID: apiKey.Group.ID, cause: err}
+		}
+		return err
+	}
+	if effectiveAPIKeyPlatform(c, apiKey) == service.PlatformOpenAI && service.IsOpenAIImageGenerationModel(task.Model) {
+		upstream, resolved := service.ResolvedUpstreamModelFromContext(c.Request.Context())
+		compositeMapped := apiKey != nil && apiKey.Group != nil && apiKey.Group.Platform == service.PlatformComposite &&
+			resolved && upstream == task.Model && task.ReasoningEffortRequestModel != task.Model
+		// Record only a proven image-model request, not a text request's
+		// auxiliary forced-tool task or an eligibility-rebuildable channel alias.
+		if task.ReasoningEffortRequestModel == task.Model || compositeMapped {
+			c.Set(billingGroupImageTaskModelKey, task.Model)
+			c.Set(billingGroupImageTaskCompositeMappingKey, compositeMapped)
+		}
+	}
+	return nil
+}
+
+func respondOpenAIImageTaskPreparationError(c *gin.Context, err error, write func(*gin.Context, int, string, string)) {
+	if service.IsReasoningEffortPolicyDenied(err) {
+		respondOpenAIReasoningEffortPolicyError(c, err, write)
+		return
+	}
+	write(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+}
+
 func respondOpenAIReasoningEffortPolicyError(c *gin.Context, err error, write func(*gin.Context, int, string, string)) {
 	if c == nil || err == nil || write == nil {
 		return

@@ -4,9 +4,13 @@ export interface UsageRequestTypeLike {
   request_type?: string | null
   stream?: boolean | null
   openai_ws_mode?: boolean | null
+  image_count?: number | null
+  upstream_endpoint?: string | null
 }
 
 const VALID_REQUEST_TYPES = new Set<UsageRequestType>(['unknown', 'sync', 'stream', 'ws_v2', 'cyber', 'live'])
+
+export type UsageImageExecutionKind = 'api' | 'paid' | 'free'
 
 export interface UsageRequestTypeBadgePart {
   label: string
@@ -30,6 +34,26 @@ export const resolveUsageRequestType = (value: UsageRequestTypeLike): UsageReque
     return 'ws_v2'
   }
   return value.stream ? 'stream' : 'sync'
+}
+
+export const resolveUsageImageExecutionKind = (value: Pick<UsageRequestTypeLike, 'image_count' | 'upstream_endpoint'>): UsageImageExecutionKind | null => {
+  if ((value.image_count ?? 0) <= 0) {
+    return null
+  }
+  const endpoint = (value.upstream_endpoint ?? '').toString().trim().toLowerCase()
+  if (!endpoint) {
+    return null
+  }
+  if (endpoint.startsWith('/v1/images/')) {
+    return 'api'
+  }
+  if (endpoint.startsWith('/v1/responses')) {
+    return 'paid'
+  }
+  if (endpoint.startsWith('/backend-api/')) {
+    return 'free'
+  }
+  return null
 }
 
 const resolveUsageRequestTypePrimaryBadge = (
@@ -65,6 +89,32 @@ const resolveUsageRequestTypePrimaryBadge = (
     label: t('usage.unknown'),
     className: 'bg-amber-100 text-amber-800 dark:bg-amber-900 dark:text-amber-200',
   }
+}
+
+const resolveUsageImageExecutionSecondaryBadge = (
+  value: UsageRequestTypeLike,
+  t: (key: string) => string,
+): UsageRequestTypeBadgePart | null => {
+  const imageExecutionKind = resolveUsageImageExecutionKind(value)
+  if (imageExecutionKind === 'paid') {
+    return {
+      label: t('usage.imageExecutionPaid'),
+      className: 'bg-cyan-100 text-cyan-800 dark:bg-cyan-900 dark:text-cyan-200',
+    }
+  }
+  if (imageExecutionKind === 'free') {
+    return {
+      label: t('usage.imageExecutionFree'),
+      className: 'bg-green-100 text-green-800 dark:bg-green-900 dark:text-green-200',
+    }
+  }
+  if (imageExecutionKind === 'api') {
+    return {
+      label: t('usage.imageExecutionApi'),
+      className: 'bg-indigo-100 text-indigo-800 dark:bg-indigo-900 dark:text-indigo-200',
+    }
+  }
+  return null
 }
 
 export const getUsageRequestTypeBadgeParts = (

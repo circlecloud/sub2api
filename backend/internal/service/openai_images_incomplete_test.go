@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -87,7 +88,7 @@ func TestSummarizeNoOutputBody_IncompleteReasonAndTruncation(t *testing.T) {
 }
 
 // 软失败（上游 completed 但无图，如偶发路由到 mini 模型）应返回可重试的
-// UpstreamFailoverError 且优先同账号重试，而非一次性失败。
+// UpstreamFailoverError，并在代理池策略允许时优先同账号重试，而非一次性失败。
 func TestImagesOAuthNonStreaming_CompletedNoImageTriggersSameAccountRetry(t *testing.T) {
 	// 上游 SSE：response.completed 但 output 为空（实测的真实失败形态）。
 	upstreamSSE := "event: response.created\n" +
@@ -101,12 +102,21 @@ func TestImagesOAuthNonStreaming_CompletedNoImageTriggersSameAccountRetry(t *tes
 
 	resp := &http.Response{
 		StatusCode: http.StatusOK,
-		Header:     http.Header{},
+		Header:     http.Header{"X-Request-Id": []string{"req-soft-no-image"}},
 		Body:       io.NopCloser(strings.NewReader(upstreamSSE)),
+	}
+	account := &Account{
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Proxy: &Proxy{
+			Protocol:              ProxyProtocolPool,
+			PoolSwitchOnStatus:    true,
+			PoolSwitchStatusCodes: []int{http.StatusBadGateway},
+		},
 	}
 
 	svc := &OpenAIGatewayService{}
-	_, _, _, err := svc.handleOpenAIImagesOAuthNonStreamingResponse(resp, c, "b64_json", "gpt-image-2")
+	_, _, _, err := svc.handleOpenAIImagesOAuthNonStreamingResponse(context.Background(), resp, c, account, "b64_json", "gpt-image-2")
 
 	if err == nil {
 		t.Fatal("completed-but-no-image should return an error")
@@ -119,7 +129,13 @@ func TestImagesOAuthNonStreaming_CompletedNoImageTriggersSameAccountRetry(t *tes
 		t.Fatalf("expected 502, got %d", failoverErr.StatusCode)
 	}
 	if !failoverErr.RetryableOnSameAccount {
-		t.Fatal("soft-failure should prefer same-account retry (probabilistic upstream failure)")
+		t.Fatal("soft-failure should retry the same account when proxy-pool policy allows it")
+	}
+	if failoverErr.ResponseHeaders.Get("x-request-id") != "req-soft-no-image" {
+		t.Fatalf("expected upstream request id in failover headers, got %q", failoverErr.ResponseHeaders.Get("x-request-id"))
+	}
+	if failoverErr.Cause == nil {
+		t.Fatal("soft-failure should preserve its upstream cause")
 	}
 }
 
@@ -140,7 +156,7 @@ func TestImagesOAuthNonStreaming_ContentRefusalReturns400NoRetry(t *testing.T) {
 	resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(upstreamSSE))}
 
 	svc := &OpenAIGatewayService{}
-	_, _, _, err := svc.handleOpenAIImagesOAuthNonStreamingResponse(resp, c, "b64_json", "gpt-image-2")
+	_, _, _, err := svc.handleOpenAIImagesOAuthNonStreamingResponse(context.Background(), resp, c, nil, "b64_json", "gpt-image-2")
 
 	if err == nil {
 		t.Fatal("content refusal should return an error")
@@ -176,7 +192,7 @@ func TestImagesOAuthNonStreaming_TextFallbackReturnsCapabilityError(t *testing.T
 	resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(upstreamSSE))}
 
 	svc := &OpenAIGatewayService{}
-	_, _, _, err := svc.handleOpenAIImagesOAuthNonStreamingResponse(resp, c, "b64_json", "gpt-image-2")
+	_, _, _, err := svc.handleOpenAIImagesOAuthNonStreamingResponse(c.Request.Context(), resp, c, nil, "b64_json", "gpt-image-2")
 
 	var imgErr *OpenAIImagesUpstreamError
 	if !errors.As(err, &imgErr) {
@@ -202,7 +218,7 @@ func TestImagesOAuthStreaming_TextFallbackReturnsCapabilityError(t *testing.T) {
 	resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(upstreamSSE))}
 
 	svc := &OpenAIGatewayService{}
-	_, _, _, _, err := svc.handleOpenAIImagesOAuthStreamingResponse(resp, c, time.Now(), "b64_json", "image_generation", "gpt-image-2")
+	_, _, _, _, err := svc.handleOpenAIImagesOAuthStreamingResponse(resp, c, nil, time.Now(), "b64_json", "image_generation", "gpt-image-2")
 
 	var imgErr *OpenAIImagesUpstreamError
 	if !errors.As(err, &imgErr) {
@@ -233,7 +249,7 @@ func TestImagesOAuthStreaming_SplitSafetyRefusalReturns400(t *testing.T) {
 	resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(upstreamSSE))}
 
 	svc := &OpenAIGatewayService{}
-	_, _, _, _, err := svc.handleOpenAIImagesOAuthStreamingResponse(resp, c, time.Now(), "b64_json", "image_generation", "gpt-image-2")
+	_, _, _, _, err := svc.handleOpenAIImagesOAuthStreamingResponse(resp, c, nil, time.Now(), "b64_json", "image_generation", "gpt-image-2")
 
 	var imgErr *OpenAIImagesUpstreamError
 	if !errors.As(err, &imgErr) {

@@ -236,6 +236,44 @@ describe('UsageTokenCell', () => {
     expect(cacheIndex === -1 || thinkingIndex < cacheIndex).toBe(true)
   })
 
+  it('renders thinking and image output tokens in the same supplement row exactly once', () => {
+    const wrapper = mount(UsageTokenCell, {
+      props: {
+        row: {
+          ...baseRow(),
+          thinking_tokens: 15,
+          cache_creation_tokens: 8,
+          image_output_tokens: 1756,
+        },
+      },
+      global: {
+        stubs: {
+          Icon: true,
+          Teleport: true,
+        },
+      },
+    })
+
+    const cacheLine = wrapper.get('[data-testid="usage-token-cache-line"]')
+    const input = wrapper.get('[data-testid="usage-input-tokens"]')
+    const output = wrapper.get('[data-testid="usage-output-tokens"]')
+    const thinking = cacheLine.get('[data-testid="usage-thinking-tokens"]')
+    const cacheRead = cacheLine.get('[data-testid="usage-cache-read-tokens"]')
+    const cacheCreation = cacheLine.get('[data-testid="usage-cache-creation-tokens"]')
+    const imageOutput = cacheLine.get('[data-testid="usage-image-output-tokens"]')
+
+    expect(thinking.text()).toContain('15')
+    expect(imageOutput.text()).toContain('1,756')
+    expect(input.element.compareDocumentPosition(output.element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(output.element.compareDocumentPosition(cacheRead.element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(cacheRead.element.compareDocumentPosition(thinking.element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(thinking.element.compareDocumentPosition(cacheCreation.element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(cacheCreation.element.compareDocumentPosition(imageOutput.element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(imageOutput.element).toBe(cacheLine.element.lastElementChild)
+    expect(wrapper.findAll('[data-testid="usage-thinking-tokens"]')).toHaveLength(1)
+    expect(wrapper.findAll('[data-testid="usage-image-output-tokens"]')).toHaveLength(1)
+  })
+
   it('subtracts thinking tokens from fallback output text token breakdown', async () => {
     const wrapper = mount(UsageTokenCell, {
       props: {

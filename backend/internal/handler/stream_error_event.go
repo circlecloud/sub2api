@@ -86,6 +86,34 @@ func writeResponsesFailedSSEWithDetails(c *gin.Context, errType, code, message, 
 
 	responseID := ""
 	var usage map[string]any
+	if c != nil && c.Request != nil {
+		if progressWriter := service.OpenAIResponsesImageProgressWriterFromContext(c.Request.Context()); progressWriter != nil {
+			// 写失败意味着下游已不可用，不再尝试追加终态。
+			if err := progressWriter.EnsureCreated(); err != nil {
+				_ = c.Error(err)
+				return true
+			}
+			if err := progressWriter.CloseReasoning(); err != nil {
+				_ = c.Error(err)
+				return true
+			}
+			reasoningTokens, err := responsesImageReasoningTokenCount(progressWriter)
+			if err != nil {
+				_ = c.Error(err)
+				reasoningTokens = 0
+			}
+			usage = map[string]any{
+				"input_tokens":  0,
+				"output_tokens": reasoningTokens,
+				"total_tokens":  reasoningTokens,
+				"output_tokens_details": map[string]any{
+					"image_tokens":     0,
+					"reasoning_tokens": reasoningTokens,
+				},
+			}
+			responseID = progressWriter.ResponseID()
+		}
+	}
 	if responseID == "" {
 		responseID = synthesizeResponseID(c)
 	}
@@ -128,6 +156,7 @@ func writeResponsesFailedSSEWithDetails(c *gin.Context, errType, code, message, 
 		_ = c.Error(err)
 		return true
 	}
+	service.MarkOpenAIImageStreamErrorCommunicated(c)
 	flusher.Flush()
 	return true
 }

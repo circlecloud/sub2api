@@ -1,6 +1,7 @@
 package service
 
 import (
+	"crypto/sha256"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -21,7 +22,9 @@ const geminiImageOutputCounterKey = "gemini_image_output_counter"
 //   - 增量式流且多图分散在不同 chunk：会低估到 1，与改动前的模型名启发式同值，
 //     不构成回退。
 type geminiImageOutputCounter struct {
-	count int
+	count       int
+	outputSizes []string
+	seenOutputs map[[32]byte]int
 }
 
 // beginGeminiImageOutputObservation 在每次 Forward 开头重置计数器。
@@ -58,6 +61,63 @@ func observeGeminiImageOutputs(c *gin.Context, payload []byte) {
 	if count := countGeminiImageOutputs(payload); count > counter.count {
 		counter.count = count
 	}
+	observeGeminiImageOutputSizes(c, payload)
+}
+
+// observeGeminiImageOutputSizes also observes raw SSE events before collection,
+// without changing the existing image-count policy of the collected response.
+func observeGeminiImageOutputSizes(c *gin.Context, payload []byte) {
+	counter := geminiImageOutputCounterFromContext(c)
+	if counter == nil {
+		return
+	}
+	root := gjson.ParseBytes(payload)
+	if response := root.Get("response"); response.IsObject() {
+		root = response
+	}
+	if counter.seenOutputs == nil {
+		counter.seenOutputs = make(map[[32]byte]int)
+	}
+	// Track occurrences within each payload so cumulative chunks do not duplicate
+	// dimensions, while separate images retain upstream order and equal sizes.
+	occurrences := make(map[[32]byte]int)
+	root.Get("candidates").ForEach(func(_, candidate gjson.Result) bool {
+		candidate.Get("content.parts").ForEach(func(_, part gjson.Result) bool {
+			if !geminiPartIsInlineImage(part) {
+				return true
+			}
+			inline := part.Get("inlineData")
+			if !inline.Exists() {
+				inline = part.Get("inline_data")
+			}
+			data := inline.Get("data").String()
+			key := sha256.Sum256([]byte(data))
+			occurrences[key]++
+			if occurrences[key] > counter.seenOutputs[key] {
+				counter.outputSizes = append(counter.outputSizes, detectOpenAIImageResultSize(data))
+				counter.seenOutputs[key] = occurrences[key]
+			}
+			return true
+		})
+		return true
+	})
+}
+
+func observedGeminiImageOutputSizes(c *gin.Context) []string {
+	if counter := geminiImageOutputCounterFromContext(c); counter != nil {
+		return append([]string(nil), counter.outputSizes...)
+	}
+	return nil
+}
+
+func applyObservedGeminiImageSizes(c *gin.Context, result *ForwardResult, inputSize string) {
+	if result == nil {
+		return
+	}
+	result.ImageInputSize = inputSize
+	result.imageInputSizeCaptured = true
+	result.ImageOutputSizes = observedGeminiImageOutputSizes(c)
+	result.ImageOutputSize = firstDisplayImageOutputSize(result.ImageOutputSizes)
 }
 
 func observedGeminiImageOutputs(c *gin.Context) int {
@@ -131,4 +191,25 @@ func geminiPartIsImage(part gjson.Result) bool {
 		}
 	}
 	return false
+}
+
+func geminiPartIsInlineImage(part gjson.Result) bool {
+	inline := part.Get("inlineData")
+	if !inline.Exists() {
+		inline = part.Get("inline_data")
+	}
+	if !inline.Exists() {
+		return false
+	}
+
+	mimeType := inline.Get("mimeType")
+	if !mimeType.Exists() {
+		mimeType = inline.Get("mime_type")
+	}
+	if !isGeminiInlineImageMIMEType(strings.ToLower(strings.TrimSpace(mimeType.String()))) {
+		return false
+	}
+
+	// 只认真的带上了 base64 数据的 part，空壳 part 不计费。
+	return strings.TrimSpace(inline.Get("data").String()) != ""
 }

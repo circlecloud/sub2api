@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -90,13 +91,177 @@ func isOpenAIAccount(account *Account) bool {
 	return account != nil && (account.Platform == PlatformOpenAI || account.Platform == PlatformGrok)
 }
 
+type openAIAccountUpstreamErrorOutcome struct {
+	shouldDisable              bool
+	pendingOpenAIImageCooldown *pendingOpenAIImageCooldownEffect
+}
+
+type openAIImageIntentBoundary struct {
+	known bool
+	value bool
+	// Only image failover constructors attach and consume the OAuth retry window.
+	deferOAuth429Cooldown bool
+}
+
+func knownOpenAIImageIntent(value bool) openAIImageIntentBoundary {
+	return openAIImageIntentBoundary{known: true, value: value}
+}
+
+func (intent openAIImageIntentBoundary) allowsImageSpecificClassification() bool {
+	// Unknown intent preserves legacy image endpoint/body/model heuristics. An
+	// authoritative false intent must suppress all image-specific side effects.
+	return !intent.known || intent.value
+}
+
+type pendingOpenAIImageCooldownEffect struct {
+	once             sync.Once
+	resolved         atomic.Bool
+	rateLimitService *RateLimitService
+	account          *Account
+	statusCode       int
+	headers          http.Header
+	responseBody     []byte
+}
+
+func newPendingOpenAIImageCooldownEffect(
+	rateLimitService *RateLimitService,
+	account *Account,
+	statusCode int,
+	headers http.Header,
+	responseBody []byte,
+) *pendingOpenAIImageCooldownEffect {
+	if rateLimitService == nil || account == nil || account.Platform != PlatformOpenAI || !account.ShouldHandleErrorCode(statusCode) || !isOpenAIImageRateLimitError(statusCode, responseBody) {
+		return nil
+	}
+	return &pendingOpenAIImageCooldownEffect{
+		rateLimitService: rateLimitService,
+		account:          account,
+		statusCode:       statusCode,
+		headers:          headers.Clone(),
+		responseBody:     append([]byte(nil), responseBody...),
+	}
+}
+
+func (p *pendingOpenAIImageCooldownEffect) finalize(ctx context.Context) {
+	if p == nil {
+		return
+	}
+	p.once.Do(func() {
+		defer p.resolved.Store(true)
+		stateCtx, cancel := openAIAccountStateContext(ctx)
+		defer cancel()
+		_ = p.rateLimitService.HandleOpenAIImageRateLimit(stateCtx, p.account, p.statusCode, p.headers, p.responseBody)
+	})
+}
+
+func (p *pendingOpenAIImageCooldownEffect) discard() {
+	if p == nil {
+		return
+	}
+	p.once.Do(func() {
+		p.resolved.Store(true)
+	})
+}
+
+func (p *pendingOpenAIImageCooldownEffect) pending() bool {
+	return p != nil && !p.resolved.Load()
+}
+
+// HasPendingOpenAIImageCooldown reports whether the handler still needs to
+// finalize or discard a proxy-member-scoped image cooldown decision.
+func (e *UpstreamFailoverError) HasPendingOpenAIImageCooldown() bool {
+	return e != nil && e.pendingOpenAIImageCooldown.pending()
+}
+
+// FinalizePendingOpenAIImageCooldown persists the delayed image capability
+// cooldown once. The update uses a detached bounded context and is best-effort.
+func (e *UpstreamFailoverError) FinalizePendingOpenAIImageCooldown(ctx context.Context) {
+	if e == nil {
+		return
+	}
+	e.pendingOpenAIImageCooldown.finalize(ctx)
+}
+
+// DiscardPendingOpenAIImageCooldown resolves the delayed image cooldown without
+// persistence. It races safely with FinalizePendingOpenAIImageCooldown.
+func (e *UpstreamFailoverError) DiscardPendingOpenAIImageCooldown() {
+	if e == nil {
+		return
+	}
+	e.pendingOpenAIImageCooldown.discard()
+}
+
+func (e *UpstreamFailoverError) withOpenAIAccountUpstreamErrorOutcome(outcome openAIAccountUpstreamErrorOutcome) *UpstreamFailoverError {
+	if e != nil && e.pendingOpenAIImageCooldown == nil {
+		e.pendingOpenAIImageCooldown = outcome.pendingOpenAIImageCooldown
+	}
+	return e
+}
+
 // handleOpenAIAccountUpstreamError expects canonicalModel to be the model used
 // for scheduling after applying account mapping exactly once.
 func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Context, account *Account, statusCode int, headers http.Header, responseBody []byte, canonicalModel ...string) bool {
 	if account != nil && account.Platform == PlatformGrok && isGrokContentPolicyRejection(statusCode, responseBody) {
 		return false
 	}
+	return s.handleOpenAIAccountUpstreamErrorOutcome(ctx, account, statusCode, headers, responseBody, false, canonicalModel...).shouldDisable
+}
+
+func (s *OpenAIGatewayService) handleOpenAIImageAccountUpstreamError(
+	ctx context.Context,
+	account *Account,
+	statusCode int,
+	headers http.Header,
+	responseBody []byte,
+	canonicalModel ...string,
+) openAIAccountUpstreamErrorOutcome {
+	return s.handleOpenAIAccountUpstreamErrorOutcomeWithImageIntent(
+		ctx,
+		account,
+		statusCode,
+		headers,
+		responseBody,
+		knownOpenAIImageIntent(true),
+		true,
+		canonicalModel...,
+	)
+}
+
+func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamErrorOutcome(
+	ctx context.Context,
+	account *Account,
+	statusCode int,
+	headers http.Header,
+	responseBody []byte,
+	deferProxyPoolImageCooldown bool,
+	canonicalModel ...string,
+) openAIAccountUpstreamErrorOutcome {
+	return s.handleOpenAIAccountUpstreamErrorOutcomeWithImageIntent(
+		ctx,
+		account,
+		statusCode,
+		headers,
+		responseBody,
+		openAIImageIntentBoundary{},
+		deferProxyPoolImageCooldown,
+		canonicalModel...,
+	)
+}
+
+func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamErrorOutcomeWithImageIntent(
+	ctx context.Context,
+	account *Account,
+	statusCode int,
+	headers http.Header,
+	responseBody []byte,
+	imageIntent openAIImageIntentBoundary,
+	deferProxyPoolImageCooldown bool,
+	canonicalModel ...string,
+) openAIAccountUpstreamErrorOutcome {
+	var outcome openAIAccountUpstreamErrorOutcome
 	// Any non-2xx upstream HTTP response means the model request was actually sent.
+	// Keep this in the shared outcome path so image and proxy-pool callers retain
+	// the same Ollama Cloud activity semantics as the legacy wrapper.
 	if s != nil {
 		scheduleOllamaCloudUsageActivity(s.deferredService, account)
 		scheduleOpenCodeGoUsageActivity(s.deferredService, account)
@@ -111,12 +276,11 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 			ruleBody := openAICapacityShedRuleBody(responseBody)
 			matches := matchTempUnschedulableRules(account, statusCode, ruleBody)
 			if len(matches) > 0 && matches[0].rule.Scope == TempUnschedScopeModel {
-				stateCtx, cancel := openAIAccountStateContext(ctx)
-				defer cancel()
-				return s.rateLimitService.HandleTempUnschedulable(stateCtx, account, statusCode, ruleBody, model)
+				outcome.shouldDisable = s.rateLimitService.HandleTempUnschedulable(stateCtx, account, statusCode, ruleBody, model)
+				return outcome
 			}
 		}
-		return false
+		return outcome
 	}
 	stateCtx, cancel := openAIAccountStateContext(ctx)
 	defer cancel()
@@ -131,18 +295,12 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 		if s != nil {
 			s.BlockAccountScheduling(account, time.Time{}, "openai_access_state")
 		}
-		return true
+		outcome.shouldDisable = true
+		return outcome
 	}
 
 	if account != nil && account.Platform == PlatformOpenAI && isOpenAIContextWindowError("", responseBody) {
-		return false
-	}
-
-	if isOpenAIImageRateLimitError(statusCode, responseBody) {
-		if s != nil && s.rateLimitService != nil {
-			_ = s.rateLimitService.HandleOpenAIImageRateLimit(stateCtx, account, statusCode, headers, responseBody)
-		}
-		return false
+		return outcome
 	}
 
 	// Self-built images requests always carry a matching image_generation tool, so a
@@ -153,39 +311,63 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 		if s != nil && s.rateLimitService != nil {
 			_ = s.rateLimitService.HandleOpenAIImageCapabilityLoss(stateCtx, account, statusCode, responseBody)
 		}
-		return false
+		return outcome
 	}
 
 	if s == nil || account == nil {
-		return false
+		return outcome
 	}
-	// Team 联动熔断必须先于 model-not-found 与账户级临时不可调度规则的早退。
+	// Team 联动熔断必须先于 model-not-found、账户级临时不可调度与代理池早退。
 	if s.rateLimitService != nil {
 		s.rateLimitService.maybeHandleOpenAITeamLinkedError(stateCtx, account, statusCode, responseBody)
 	}
-	if ShouldRetryProxyPoolSwitchFailover(account, statusCode) {
+
+	if imageIntent.allowsImageSpecificClassification() && isOpenAIImageRateLimitError(statusCode, responseBody) {
+		if account.IgnoresOpenAITransientSchedulingState() {
+			return outcome
+		}
+		if account.Platform == PlatformOpenAI {
+			if deferProxyPoolImageCooldown && (ShouldRetryProxyPoolSwitchFailover(account, statusCode) ||
+				imageIntent.deferOAuth429Cooldown && s.shouldRetryOpenAIOAuth429OnSameAccountWithResponse(account, statusCode, false, headers, responseBody)) {
+				outcome.pendingOpenAIImageCooldown = newPendingOpenAIImageCooldownEffect(s.rateLimitService, account, statusCode, headers, responseBody)
+				return outcome
+			}
+			if s.rateLimitService != nil {
+				_ = s.rateLimitService.HandleOpenAIImageRateLimit(stateCtx, account, statusCode, headers, responseBody)
+			}
+		}
+		return outcome
 	}
+
+	// Other configured proxy-pool switch statuses belong to the selected member,
+	// not to the account. Return before generic account/model rate-limit,
+	// cooldown, or disable side effects; the failover loop reports the member.
+	if ShouldRetryProxyPoolSwitchFailover(account, statusCode) {
+		return outcome
+	}
+
 	stateCtx = withTempUnschedulableModel(stateCtx, canonicalModel)
 	if s.rateLimitService != nil && len(canonicalModel) > 0 && s.rateLimitService.HandleUpstreamModelNotFound(stateCtx, account, canonicalModel[0], statusCode, responseBody) {
-		return true
+		outcome.shouldDisable = true
+		return outcome
 	}
 	// Isolate a custom temporary-unschedulable match to the known upstream
 	// model before entering the generic account error path. This keeps the
 	// account available to other models and avoids the account runtime blocker.
 	if s.rateLimitService != nil && len(canonicalModel) > 0 && strings.TrimSpace(canonicalModel[0]) != "" &&
-		tempUnschedRulesApply(account, statusCode, responseBody, canonicalModel[0]) &&
-		s.rateLimitService.HandleTempUnschedulable(stateCtx, account, statusCode, responseBody, canonicalModel[0]) {
-		return true
+		s.rateLimitService.tryTempUnschedulableWhenApplicable(stateCtx, account, statusCode, responseBody, canonicalModel[0]) {
+		outcome.shouldDisable = true
+		return outcome
 	}
 	if statusCode == http.StatusTooManyRequests && s.rateLimitService != nil && len(canonicalModel) > 0 &&
 		s.rateLimitService.HandleOpenAICodexSparkRateLimit(stateCtx, account, canonicalModel[0], statusCode, headers, responseBody) {
-		return false
+		return outcome
 	}
 	if statusCode == http.StatusTooManyRequests {
 		s.markOpenAIOAuth429RateLimited(stateCtx, account, headers, responseBody)
 	}
 	if s.rateLimitService == nil {
-		return false
+		return outcome
 	}
 	// This call-local proof cannot be supplied by another concurrent request.
 	var localRule openAILocalTempRuleNotification
@@ -204,12 +386,13 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 		}
 		s.BlockAccountScheduling(account, until, reason)
 	}
-	// Pool-mode retryable upstream errors are already bounded by the request-local
-	// same-account retry budget. Recording the generic account+model transient
-	// cooldown here would block the next approved retry before that budget is used.
+	// Default API-key pool mode delegates transient member failures to the
+	// request-local same-account retry budget. The gateway cannot identify the
+	// failing member, so generic account+model state must not escape the request.
 	poolModeRetryable := account.IsPoolMode() && account.IsPoolModeRetryableStatus(statusCode)
-	if !shouldDisable && account.Platform == PlatformOpenAI && account.Type == AccountTypeAPIKey &&
-		shouldCooldownOpenAITransientUpstreamError(statusCode, responseBody) && !poolModeRetryable {
+	if !outcome.shouldDisable && account.Platform == PlatformOpenAI && account.Type == AccountTypeAPIKey &&
+		account.ShouldHandleErrorCode(statusCode) && shouldCooldownOpenAITransientUpstreamError(statusCode, responseBody) &&
+		!account.IgnoresOpenAITransientSchedulingState() && !poolModeRetryable {
 		model := ""
 		if len(canonicalModel) > 0 {
 			model = canonicalModel[0]
@@ -225,7 +408,7 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 			)
 		}
 	}
-	return shouldDisable
+	return outcome
 }
 
 func shouldCooldownOpenAITransientUpstreamError(statusCode int, responseBody []byte) bool {

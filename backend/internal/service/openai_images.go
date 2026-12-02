@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -12,6 +13,7 @@ import (
 	"io"
 	"mime"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/textproto"
 	"os"
@@ -42,6 +44,9 @@ const (
 	openAIImageMaxUploadPartSize           = 50 << 20 // OpenAI's documented per-image limit for GPT image edits
 	openAIImagesResponsesMainModel         = "gpt-5.6-luna"
 	openAIImagesVerbatimPromptInstructions = "When invoking the image_generation tool, use the user's image prompt verbatim. Do not rewrite, expand, summarize, embellish, translate, normalize punctuation, or add or remove visual details or constraints. Preserve the original language, wording, capitalization, quotes, and punctuation exactly."
+
+	// DefaultOpenAIImageGenerationModel is applied when Images requests omit model.
+	DefaultOpenAIImageGenerationModel = "gpt-image-2"
 )
 
 // openAIImagesResponsesMainModelValue selects the Responses driver independently
@@ -59,8 +64,6 @@ type OpenAIImagesCapability string
 const (
 	OpenAIImagesCapabilityBasic  OpenAIImagesCapability = "images-basic"
 	OpenAIImagesCapabilityNative OpenAIImagesCapability = "images-native"
-	// Compatible provider models require the API-key Images passthrough path.
-	OpenAIImagesCapabilityAPIKey OpenAIImagesCapability = "images-apikey"
 )
 
 type OpenAIImagesUpload struct {
@@ -73,41 +76,164 @@ type OpenAIImagesUpload struct {
 }
 
 type OpenAIImagesRequest struct {
-	Endpoint           string
-	ContentType        string
-	Multipart          bool
-	Model              string
-	ExplicitModel      bool
-	Prompt             string
-	Stream             bool
-	N                  int
-	Size               string
-	ExplicitSize       bool
-	SizeTier           string
-	ResponseFormat     string
-	Quality            string
-	Complexity         string
-	Background         string
-	OutputFormat       string
-	Moderation         string
-	InputFidelity      string
-	Style              string
-	OutputCompression  *int
-	PartialImages      *int
-	FrameCount         *int
-	FrameDurationMS    *int
-	SVG                *OpenAIImagesSVGOptions
-	HasMask            bool
-	HasNativeOptions   bool
-	RequiredCapability OpenAIImagesCapability
-	InputImageURLs     []string
-	MaskImageURL       string
-	Uploads            []OpenAIImagesUpload
-	MaskUpload         *OpenAIImagesUpload
-	MarkupImageURL     string
-	MarkupUpload       *OpenAIImagesUpload
-	Body               []byte
-	bodyHash           string
+	Endpoint                     string
+	ContentType                  string
+	Multipart                    bool
+	Model                        string
+	RequestModel                 string
+	ExplicitModel                bool
+	Prompt                       string
+	Stream                       bool
+	N                            int
+	ExplicitN                    bool
+	Size                         string
+	originalSize                 *string // Immutable request-size snapshot before capability downgrades.
+	ExplicitSize                 bool
+	SizeTier                     string
+	ResponseFormat               string
+	Quality                      string
+	Complexity                   string
+	Background                   string
+	OutputFormat                 string
+	Moderation                   string
+	InputFidelity                string
+	Style                        string
+	OutputCompression            *int
+	PartialImages                *int
+	FrameCount                   *int
+	FrameDurationMS              *int
+	SVG                          *OpenAIImagesSVGOptions
+	svgPresent                   bool
+	HasMask                      bool
+	HasNativeOptions             bool
+	RequiredCapability           OpenAIImagesCapability
+	InputImageURLs               []string
+	MaskImageURL                 string
+	Uploads                      []OpenAIImagesUpload
+	MaskUpload                   *OpenAIImagesUpload
+	MarkupImageURL               string
+	MarkupUpload                 *OpenAIImagesUpload
+	referenceInputs              []openAIReferenceInput
+	Body                         []byte
+	bodyHash                     string
+	decodedPrompt                string
+	hasDecodedPrompt             bool
+	promptBeforeClaritySuffix    string
+	hasPromptBeforeClaritySuffix bool
+	preuploadBinding             *OpenAIImagePreuploadBinding
+	decodedReferenceUploadByKey  map[string]OpenAIImagesUpload
+	referenceValuesNormalized    bool
+	referenceNormalizationKey    string
+	referenceNormalizationError  error
+}
+
+func (r *OpenAIImagesRequest) InputMediaCounts() (int, int) {
+	if r == nil {
+		return 0, 0
+	}
+	images := make(map[string]struct{})
+	files := make(map[string]struct{})
+	add := func(seen map[string]struct{}, key string, fallback string) {
+		key = strings.TrimSpace(key)
+		if key == "" {
+			key = fallback
+		}
+		if key != "" {
+			seen[key] = struct{}{}
+		}
+	}
+	for i, imageURL := range r.InputImageURLs {
+		if strings.TrimSpace(imageURL) == "" {
+			continue
+		}
+		add(images, openAIInputMediaValueKey("image", imageURL), fmt.Sprintf("input_url:%d", i))
+	}
+	for i, upload := range r.Uploads {
+		if classifyOpenAIImagesMultipartReferenceField(upload.FieldName) != "image" {
+			continue
+		}
+		add(images, openAIInputMediaUploadKey("image", &upload), fmt.Sprintf("upload:%d", i))
+	}
+	if strings.TrimSpace(r.MaskImageURL) != "" {
+		add(images, openAIInputMediaValueKey("mask", r.MaskImageURL), "mask_url")
+	}
+	if r.MaskUpload != nil && len(r.MaskUpload.Data) > 0 {
+		add(images, openAIInputMediaUploadKey("mask", r.MaskUpload), "mask_upload")
+	}
+	if strings.TrimSpace(r.MarkupImageURL) != "" {
+		add(images, openAIInputMediaValueKey("markup", r.MarkupImageURL), "markup_url")
+	}
+	if r.MarkupUpload != nil && len(r.MarkupUpload.Data) > 0 {
+		add(images, openAIInputMediaUploadKey("markup", r.MarkupUpload), "markup_upload")
+	}
+	for i, ref := range r.referenceInputs {
+		kind := classifyOpenAIImagesMultipartReferenceField(ref.FieldName)
+		if kind != "image" && kind != "file" {
+			continue
+		}
+		key := openAIReferenceInputMediaCountKey(ref, i)
+		if kind == "image" {
+			add(images, key, fmt.Sprintf("ref_image:%d", i))
+		} else {
+			add(files, key, fmt.Sprintf("ref_file:%d", i))
+		}
+	}
+	return len(images), len(files)
+}
+
+func openAIReferenceInputMediaCountKey(ref openAIReferenceInput, index int) string {
+	field := classifyOpenAIImagesMultipartReferenceField(ref.FieldName)
+	if field == "" {
+		field = strings.TrimSpace(ref.FieldName)
+	}
+	if refID := strings.TrimSpace(ref.RefID); refID != "" {
+		return field + ":ref:" + refID
+	}
+	if value := strings.TrimSpace(ref.Value); value != "" {
+		return openAIInputMediaValueKey(field, value)
+	}
+	if ref.Upload != nil {
+		return openAIInputMediaUploadKey(field, ref.Upload)
+	}
+	return fmt.Sprintf("%s:index:%d", field, index)
+}
+
+func openAIInputMediaValueKey(field string, value string) string {
+	field = strings.TrimSpace(field)
+	value = strings.TrimSpace(value)
+	if field == "" || value == "" {
+		return ""
+	}
+	if hash := openAIInputMediaDataURLHash(value); hash != "" {
+		return field + ":data:" + hash
+	}
+	return field + ":value:" + value
+}
+
+func openAIInputMediaUploadKey(field string, upload *OpenAIImagesUpload) string {
+	field = strings.TrimSpace(field)
+	if field == "" || upload == nil {
+		return ""
+	}
+	if len(upload.Data) > 0 {
+		sum := sha256.Sum256(upload.Data)
+		return field + ":data:" + hex.EncodeToString(sum[:])
+	}
+	return fmt.Sprintf("%s:upload:%s:%s:%d", field, strings.TrimSpace(upload.FileName), strings.TrimSpace(upload.ContentType), len(upload.Data))
+}
+
+func openAIInputMediaDataURLHash(value string) string {
+	trimmed := strings.TrimSpace(value)
+	comma := strings.Index(trimmed, ",")
+	if comma < 0 || !strings.Contains(strings.ToLower(trimmed[:comma]), ";base64") {
+		return ""
+	}
+	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(trimmed[comma+1:]))
+	if err != nil || len(decoded) == 0 {
+		return ""
+	}
+	sum := sha256.Sum256(decoded)
+	return hex.EncodeToString(sum[:])
 }
 
 // Keep SVG author options separate from the image model and its complexity.
@@ -232,38 +358,62 @@ func (s *OpenAIGatewayService) ParseOpenAIImagesRequest(c *gin.Context, body []b
 		req.bodyHash = hex.EncodeToString(sum[:8])
 	}
 
-	mediaType, _, err := mime.ParseMediaType(contentType)
-	if err == nil && strings.EqualFold(mediaType, "multipart/form-data") {
-		req.Multipart = true
-		if parseErr := parseOpenAIImagesMultipartRequest(body, contentType, req); parseErr != nil {
-			return nil, parseErr
-		}
-	} else {
-		if len(body) == 0 {
-			return nil, fmt.Errorf("request body is empty")
-		}
-		if !gjson.ValidBytes(body) {
-			return nil, fmt.Errorf("failed to parse request body")
-		}
-		if parseErr := parseOpenAIImagesJSONRequest(body, req); parseErr != nil {
-			return nil, parseErr
-		}
+	if err := parseOpenAIImagesRequestBody(contentType, body, req); err != nil {
+		return nil, err
+	}
+	if err := normalizeOpenAIImagesRequestReferenceValues(req); err != nil {
+		return nil, err
+	}
+	size := strings.TrimSpace(req.Size)
+	req.originalSize = &size
+	if imageUpscaleTierEdge(size) > 0 {
+		req.Size = "auto"
 	}
 
 	applyOpenAIImagesDefaults(req)
-	// Composite middleware preserves multipart bodies, including their public
-	// alias. Validate and forward the resolved model without altering uploads.
-	if platform, _ := ResolvedTargetPlatformFromContext(c.Request.Context()); platform == PlatformOpenAI {
-		if model, ok := ResolvedUpstreamModelFromContext(c.Request.Context()); ok {
-			req.Model = model
+	if strings.TrimSpace(req.RequestModel) == "" {
+		req.RequestModel = strings.TrimSpace(req.Model)
+	}
+	// Composite multipart bodies retain the public alias; validate the resolved
+	// routing model without replacing the client model used by usage logging.
+	if model, ok := ResolvedUpstreamModelFromContext(c.Request.Context()); ok {
+		req.RequestModel = model
+	}
+	if err := validateOpenAIImagesModel(req.RequestModel); err != nil {
+		if !req.ExplicitModel || !strings.EqualFold(strings.TrimSpace(req.OutputFormat), "svg") || req.SVG != nil || IsOpenAIImageGenerationModel(req.RequestModel) {
+			return nil, err
 		}
 	}
-	if err := validateCompatibleImagesModel(req.Model); err != nil {
-		return nil, err
-	}
-	req.SizeTier = normalizeOpenAIImageSizeTier(req.Size)
-	req.RequiredCapability = classifyOpenAIImagesCapability(req)
+	req.SizeTier = normalizeOpenAIImageSizeTier(req.imageInputSize())
+	req.RequiredCapability = req.RequiredCapabilityForModel(req.RequestModel)
 	return req, nil
+}
+
+// ExtractOpenAIImagesRequestModel uses the same JSON and multipart parsing
+// rules as the downstream Images handler, including its default model.
+func ExtractOpenAIImagesRequestModel(contentType string, body []byte) (string, error) {
+	req := &OpenAIImagesRequest{N: 1}
+	if err := parseOpenAIImagesRequestBody(strings.TrimSpace(contentType), body, req); err != nil {
+		return strings.TrimSpace(req.Model), err
+	}
+	applyOpenAIImagesDefaults(req)
+	return strings.TrimSpace(req.Model), nil
+}
+
+func parseOpenAIImagesRequestBody(contentType string, body []byte, req *OpenAIImagesRequest) error {
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err == nil && strings.EqualFold(mediaType, "multipart/form-data") {
+		req.Multipart = true
+		// Provider image byte limits are checked on the selected route.
+		return parseOpenAIImagesMultipartRequestWithImagePolicy(body, contentType, req, true)
+	}
+	if len(body) == 0 {
+		return fmt.Errorf("request body is empty")
+	}
+	if !gjson.ValidBytes(body) {
+		return fmt.Errorf("failed to parse request body")
+	}
+	return parseOpenAIImagesJSONRequest(body, req)
 }
 
 func parseOpenAIImagesJSONRequest(body []byte, req *OpenAIImagesRequest) error {
@@ -271,7 +421,9 @@ func parseOpenAIImagesJSONRequest(body []byte, req *OpenAIImagesRequest) error {
 		req.Model = strings.TrimSpace(modelResult.String())
 		req.ExplicitModel = req.Model != ""
 	}
-	req.Prompt = strings.TrimSpace(gjson.GetBytes(body, "prompt").String())
+	req.decodedPrompt = gjson.GetBytes(body, "prompt").String()
+	req.hasDecodedPrompt = true
+	req.Prompt = strings.TrimSpace(req.decodedPrompt)
 
 	if streamResult := gjson.GetBytes(body, "stream"); streamResult.Exists() {
 		if streamResult.Type != gjson.True && streamResult.Type != gjson.False {
@@ -302,7 +454,6 @@ func parseOpenAIImagesJSONRequest(body []byte, req *OpenAIImagesRequest) error {
 	req.Moderation = strings.TrimSpace(gjson.GetBytes(body, "moderation").String())
 	req.InputFidelity = strings.TrimSpace(gjson.GetBytes(body, "input_fidelity").String())
 	req.Style = strings.TrimSpace(gjson.GetBytes(body, "style").String())
-	req.HasMask = gjson.GetBytes(body, "mask").Exists()
 	if outputCompression := gjson.GetBytes(body, "output_compression"); outputCompression.Exists() {
 		if outputCompression.Type != gjson.Number {
 			return fmt.Errorf("invalid output_compression field type")
@@ -331,28 +482,9 @@ func parseOpenAIImagesJSONRequest(body []byte, req *OpenAIImagesRequest) error {
 			}
 		}
 	}
-	if req.IsEdits() {
-		images := gjson.GetBytes(body, "images")
-		if images.Exists() {
-			if !images.IsArray() {
-				return fmt.Errorf("invalid images field type")
-			}
-			for _, item := range images.Array() {
-				if imageURL := strings.TrimSpace(item.Get("image_url").String()); imageURL != "" {
-					req.InputImageURLs = append(req.InputImageURLs, imageURL)
-					continue
-				}
-				if item.Get("file_id").Exists() {
-					return fmt.Errorf("images[].file_id is not supported (use images[].image_url instead)")
-				}
-			}
-		}
-		if maskImageURL := strings.TrimSpace(gjson.GetBytes(body, "mask.image_url").String()); maskImageURL != "" {
-			req.MaskImageURL = maskImageURL
-			req.HasMask = true
-		}
-		if gjson.GetBytes(body, "mask.file_id").Exists() {
-			return fmt.Errorf("mask.file_id is not supported (use mask.image_url instead)")
+	if req.IsEdits() || gjson.GetBytes(body, "image").Exists() || gjson.GetBytes(body, "images").Exists() {
+		if err := parseOpenAIImagesJSONEditReferenceInputs(body, req); err != nil {
+			return err
 		}
 		if markup := gjson.GetBytes(body, "markup"); markup.Exists() && markup.Type != gjson.Null {
 			if !markup.IsObject() {
@@ -365,9 +497,6 @@ func parseOpenAIImagesJSONRequest(body []byte, req *OpenAIImagesRequest) error {
 			if req.MarkupImageURL == "" {
 				return fmt.Errorf("markup.image_url is required")
 			}
-		}
-		if len(req.InputImageURLs) == 0 {
-			return fmt.Errorf("images[].image_url is required")
 		}
 	}
 	req.HasNativeOptions = hasOpenAINativeImageOptions(func(path string) bool {
@@ -401,23 +530,46 @@ func parseOpenAIImagesMultipartRequest(body []byte, contentType string, req *Ope
 			continue
 		}
 
-		// Read one byte past the limit so an oversized part is rejected instead of
-		// being cut short and forwarded upstream as a corrupt image.
-		data, err := io.ReadAll(io.LimitReader(part, openAIImageMaxUploadPartSize+1))
+		fileName := strings.TrimSpace(part.FileName())
+		referenceField := classifyOpenAIImagesMultipartReferenceField(name)
+		// Each typed reader reads past its limit to reject oversized parts instead
+		// of forwarding truncated images; reference text includes base64 overhead.
+		var data []byte
+		if unlimitedImages && (referenceField == "image" || referenceField == "file") {
+			data, err = io.ReadAll(part)
+			if err == nil && fileName != "" && !isOpenAIReferenceInputImage(data) {
+				err = validateOpenAIReferenceInputDataSize(data)
+			}
+		} else if fileName != "" {
+			data, err = readOpenAIImagesMultipartFilePart(name, part)
+		} else if referenceField != "" {
+			data, err = readOpenAIImagesMultipartReferenceTextPart(name, part)
+		} else {
+			data, err = readOpenAIImagesMultipartTextPart(name, part)
+		}
 		_ = part.Close()
 		if err != nil {
-			return fmt.Errorf("read multipart field %s: %w", name, err)
-		}
-		if len(data) > openAIImageMaxUploadPartSize {
-			return fmt.Errorf("multipart field %q exceeds the %d MB per-part limit", name, openAIImageMaxUploadPartSize>>20)
+			return err
 		}
 
-		fileName := strings.TrimSpace(part.FileName())
 		if fileName != "" {
 			partContentType := strings.TrimSpace(part.Header.Get("Content-Type"))
-			if (name == "mask" || name == "markup") && len(data) > 0 {
+			if referenceField != "" {
 				width, height := parseOpenAIImageDimensions(part.Header)
-				upload := OpenAIImagesUpload{
+				if err := appendOpenAIImagesReferenceUpload(req, OpenAIImagesUpload{
+					FieldName:   name,
+					FileName:    fileName,
+					ContentType: partContentType,
+					Data:        data,
+					Width:       width,
+					Height:      height,
+				}); err != nil {
+					return err
+				}
+			} else if name == "markup" && len(data) > 0 {
+				width, height := parseOpenAIImageDimensions(part.Header)
+				req.HasNativeOptions = true
+				req.MarkupUpload = &OpenAIImagesUpload{
 					FieldName:   name,
 					FileName:    fileName,
 					ContentType: partContentType,
@@ -425,34 +577,25 @@ func parseOpenAIImagesMultipartRequest(body []byte, contentType string, req *Ope
 					Width:       width,
 					Height:      height,
 				}
-				if name == "mask" {
-					req.HasMask = true
-					req.MaskUpload = &upload
-				} else {
-					req.HasNativeOptions = true
-					req.MarkupUpload = &upload
-				}
-			}
-			if name == "image" || strings.HasPrefix(name, "image[") {
-				width, height := parseOpenAIImageDimensions(part.Header)
-				req.Uploads = append(req.Uploads, OpenAIImagesUpload{
-					FieldName:   name,
-					FileName:    fileName,
-					ContentType: partContentType,
-					Data:        data,
-					Width:       width,
-					Height:      height,
-				})
 			}
 			continue
 		}
 
-		value := strings.TrimSpace(string(data))
+		rawValue := string(data)
+		value := strings.TrimSpace(rawValue)
+		if referenceField != "" {
+			if err := appendOpenAIImagesReferenceValue(req, name, value); err != nil {
+				return err
+			}
+			continue
+		}
 		switch name {
 		case "model":
 			req.Model = value
 			req.ExplicitModel = value != ""
 		case "prompt":
+			req.decodedPrompt = rawValue
+			req.hasDecodedPrompt = true
 			req.Prompt = value
 		case "size":
 			req.Size = value
@@ -550,11 +693,11 @@ func applyOpenAIImagesDefaults(req *OpenAIImagesRequest) {
 		req.Model = strings.TrimSpace(req.Model)
 		return
 	}
-	req.Model = "gpt-image-2"
+	req.Model = DefaultOpenAIImageGenerationModel
 }
 
 func isOpenAIImageGenerationModel(model string) bool {
-	return IsGPTImageGenerationModel(model) || isGrokImageGenerationModel(model)
+	return IsGPTImageGenerationModel(model) || isSeedreamImageModel(model) || isGrokImageGenerationModel(model) || isImageGenerationModel(strings.TrimSpace(model))
 }
 
 // IsGPTImageGenerationModel identifies the GPT native image-generation model family.
@@ -570,6 +713,76 @@ func isGrokImageGenerationModel(model string) bool {
 		strings.HasPrefix(model, "grok-imagine-image")
 }
 
+func IsOpenAIImageGenerationModel(model string) bool {
+	return isOpenAIImageGenerationModel(model)
+}
+
+var ErrOpenAIImagesFreeOnlyUnsupportedParameters = errors.New("当前分组不支持该图片请求参数，请移除无法降级的图片参数或切换到付费账号分组")
+
+func openAIImagesFreeOnlyUnsupportedParametersError(req *OpenAIImagesRequest) error {
+	params := collectOpenAIImagesUndowngradableParams(req)
+	if len(params) == 0 {
+		return ErrOpenAIImagesFreeOnlyUnsupportedParameters
+	}
+	return fmt.Errorf("%w: [%s]", ErrOpenAIImagesFreeOnlyUnsupportedParameters, strings.Join(params, ", "))
+}
+
+type OpenAIImagesGroupRoutingPolicy struct {
+	BackendAvailable bool
+	NativeAvailable  bool
+}
+
+func (p OpenAIImagesGroupRoutingPolicy) FreeOnly() bool {
+	return p.BackendAvailable && !p.NativeAvailable
+}
+
+func (p OpenAIImagesGroupRoutingPolicy) Mixed() bool {
+	return p.BackendAvailable && p.NativeAvailable
+}
+
+func (p OpenAIImagesGroupRoutingPolicy) PaidOnly() bool {
+	return !p.BackendAvailable && p.NativeAvailable
+}
+
+func IsOpenAIImagesFreeOnlyUnsupportedParametersError(err error) bool {
+	return errors.Is(err, ErrOpenAIImagesFreeOnlyUnsupportedParameters)
+}
+
+func (s *OpenAIGatewayService) ResolveOpenAIImagesGroupRoutingPolicy(ctx context.Context, groupID *int64) (OpenAIImagesGroupRoutingPolicy, error) {
+	if s == nil || s.accountRepo == nil || groupID == nil || *groupID <= 0 {
+		return OpenAIImagesGroupRoutingPolicy{}, nil
+	}
+	accounts, err := s.listOpenAIImagesBackendPolicyAccounts(ctx, groupID)
+	if err != nil {
+		return OpenAIImagesGroupRoutingPolicy{}, err
+	}
+	return classifyOpenAIImagesGroupRoutingPolicy(accounts), nil
+}
+
+func (s *OpenAIGatewayService) ShouldForceBackendForOpenAIResponsesImageRoute(ctx context.Context, groupID *int64, model string, req *OpenAIImagesRequest) (bool, error) {
+	webFormat := openAIImagesRequestSupportsWebFormat(req)
+	if !IsOpenAIImageGenerationModel(model) && !webFormat {
+		return false, nil
+	}
+	if webFormat && strings.EqualFold(strings.TrimSpace(req.OutputFormat), "svg") {
+		return true, nil
+	}
+	policy, err := s.ResolveOpenAIImagesGroupRoutingPolicy(ctx, groupID)
+	if err != nil {
+		return false, err
+	}
+	if policy.FreeOnly() {
+		if !webFormat && openAIImagesRequestHasUndowngradableBackendParams(req) {
+			return false, openAIImagesFreeOnlyUnsupportedParametersError(req)
+		}
+		return true, nil
+	}
+	if policy.Mixed() {
+		return !openAIImagesRequestRequiresPaidNativeRoute(req), nil
+	}
+	return false, nil
+}
+
 func validateOpenAIImagesModel(model string) error {
 	model = strings.TrimSpace(model)
 	if isOpenAIImageGenerationModel(model) {
@@ -579,30 +792,6 @@ func validateOpenAIImagesModel(model string) error {
 		return fmt.Errorf("images endpoint requires an image model")
 	}
 	return fmt.Errorf("images endpoint requires an image model, got %q", model)
-}
-
-// Keep this separate from isOpenAIImageGenerationModel: that predicate also
-// drives native Responses tool conversion, pricing and rate-limit policy.
-func isGeminiCompatibleImageModel(model string) bool {
-	model = strings.ToLower(strings.TrimSpace(model))
-	return strings.HasPrefix(model, "gemini-") &&
-		(strings.HasSuffix(model, "-image") || strings.Contains(model, "-image-"))
-}
-
-func validateCompatibleImagesModel(model string) error {
-	if isGeminiCompatibleImageModel(model) {
-		return nil
-	}
-	return validateOpenAIImagesModel(model)
-}
-
-// RequiredCapabilityForModel also applies the API-key-only fence when channel
-// mapping introduces a compatible provider model after request parsing.
-func (req *OpenAIImagesRequest) RequiredCapabilityForModel(model string) OpenAIImagesCapability {
-	if isGeminiCompatibleImageModel(model) {
-		return OpenAIImagesCapabilityAPIKey
-	}
-	return req.RequiredCapability
 }
 
 func normalizeOpenAIImagesEndpointPath(path string) string {
@@ -617,30 +806,282 @@ func normalizeOpenAIImagesEndpointPath(path string) string {
 	}
 }
 
+// RequiredCapabilityForModel classifies the resolved model without changing
+// the public request model or its captured routing state.
+func (req *OpenAIImagesRequest) RequiredCapabilityForModel(model string) OpenAIImagesCapability {
+	if req == nil {
+		return classifyOpenAIImagesCapability(nil)
+	}
+	capabilityRequest := *req
+	capabilityRequest.Model = strings.TrimSpace(model)
+	if capabilityRequest.Model == "" {
+		capabilityRequest.Model = resolveOpenAIImagesRequestModel(req)
+	}
+	return classifyOpenAIImagesCapability(&capabilityRequest)
+}
+
 func classifyOpenAIImagesCapability(req *OpenAIImagesRequest) OpenAIImagesCapability {
 	if req == nil {
-		return OpenAIImagesCapabilityNative
-	}
-	if isGeminiCompatibleImageModel(req.Model) {
-		return OpenAIImagesCapabilityAPIKey
-	}
-	if req.ExplicitModel || req.ExplicitSize {
 		return OpenAIImagesCapabilityNative
 	}
 	model := strings.ToLower(strings.TrimSpace(req.Model))
 	if !strings.HasPrefix(model, "gpt-image-") {
 		return OpenAIImagesCapabilityNative
 	}
-	if req.Stream || req.N != 1 || req.HasMask || req.HasNativeOptions {
-		return OpenAIImagesCapabilityNative
-	}
-	if req.IsEdits() && !req.Multipart {
-		return OpenAIImagesCapabilityNative
-	}
-	if req.ResponseFormat != "" && req.ResponseFormat != "b64_json" {
+	if req.Stream || req.N != 1 || req.ExplicitSize || req.HasNativeOptions {
 		return OpenAIImagesCapabilityNative
 	}
 	return OpenAIImagesCapabilityBasic
+}
+
+var openAIImageTextHintKeywords = []string{
+	"文字", "对话", "台词", "旁白", "标语", "字幕", "标题", "文案",
+	"招牌", "横幅", "海报文字", "弹幕", "气泡", "字体",
+	"text:", "caption", "subtitle", "title:", "label", "banner", "poster text",
+}
+
+const openAIImageClaritySuffix = "\n\nclean readable Chinese text, prioritize text clarity over image details"
+
+func maybeAppendOpenAIImageClaritySuffix(prompt string) string {
+	lower := strings.ToLower(prompt)
+	need := false
+	for _, kw := range openAIImageTextHintKeywords {
+		if strings.Contains(lower, strings.ToLower(kw)) {
+			need = true
+			break
+		}
+	}
+	if !need {
+		for _, pair := range [][2]string{{`"`, `"`}, {`'`, `'`}, {"“", "”"}, {"‘", "’"}, {"「", "」"}, {"『", "』"}} {
+			if idx := strings.Index(prompt, pair[0]); idx >= 0 {
+				rest := prompt[idx+len(pair[0]):]
+				if end := strings.Index(rest, pair[1]); end >= 2 {
+					need = true
+					break
+				}
+			}
+		}
+	}
+	if need && !strings.Contains(prompt, strings.TrimSpace(openAIImageClaritySuffix)) {
+		return prompt + openAIImageClaritySuffix
+	}
+	return prompt
+}
+
+// openAIImagesOAuthBackendPrompt bypasses local clarity augmentation while leaving
+// the downgraded Prompt available to non-OAuth backends that still rely on it.
+func openAIImagesOAuthBackendPrompt(req *OpenAIImagesRequest) string {
+	if req == nil {
+		return ""
+	}
+	prompt := req.Prompt
+	if req.hasDecodedPrompt {
+		prompt = req.decodedPrompt
+	} else if req.hasPromptBeforeClaritySuffix {
+		prompt = req.promptBeforeClaritySuffix
+	}
+	return openAIImageBackendFormatPrompt(req, prompt)
+}
+
+func (s *OpenAIGatewayService) ApplyOpenAIImagesGroupRoutingPolicy(ctx context.Context, groupID *int64, parsed *OpenAIImagesRequest) (*OpenAIImagesRequest, bool, error) {
+	if s == nil || parsed == nil || groupID == nil || *groupID <= 0 {
+		return parsed, false, nil
+	}
+	policy, err := s.ResolveOpenAIImagesGroupRoutingPolicy(ctx, groupID)
+	if err != nil {
+		return parsed, false, err
+	}
+	if policy.FreeOnly() {
+		if openAIImagesRequestSupportsWebFormat(parsed) {
+			parsed.RequiredCapability = OpenAIImagesCapabilityBasic
+			return parsed, true, nil
+		}
+		if openAIImagesRequestHasUndowngradableBackendParams(parsed) {
+			return parsed, false, openAIImagesFreeOnlyUnsupportedParametersError(parsed)
+		}
+		if parsed.RequiredCapability != OpenAIImagesCapabilityBasic || openAIImagesRequestHasDowngradableBackendParams(parsed) {
+			downgradeOpenAIImagesRequestForBackend(parsed)
+			return parsed, true, nil
+		}
+		return parsed, false, nil
+	}
+	if policy.Mixed() && !openAIImagesRequestRequiresPaidNativeRoute(parsed) && parsed.RequiredCapability != OpenAIImagesCapabilityBasic {
+		parsed.RequiredCapability = OpenAIImagesCapabilityBasic
+		return parsed, true, nil
+	}
+	return parsed, false, nil
+}
+
+func openAIImagesRequestRequiresPaidNativeRoute(req *OpenAIImagesRequest) bool {
+	if req == nil {
+		return false
+	}
+	if req.N != 1 {
+		return true
+	}
+	if req.ExplicitSize || strings.TrimSpace(req.Quality) != "" || strings.TrimSpace(req.Style) != "" {
+		return true
+	}
+	return openAIImagesRequestHasUndowngradableBackendParams(req)
+}
+
+func openAIImagesRequestHasDowngradableBackendParams(req *OpenAIImagesRequest) bool {
+	if req == nil {
+		return false
+	}
+	return req.ExplicitSize || strings.TrimSpace(req.Quality) != "" || strings.TrimSpace(req.Style) != "" || req.PartialImages != nil
+}
+
+// GIF/SVG and their author/frame controls currently require a native Images
+// adapter; the Responses bridge cannot preserve them.
+func openAIImagesRequestRequiresNativeEndpoint(req *OpenAIImagesRequest) bool {
+	return req != nil && (isOpenAIImageAnimatedOrVectorFormat(req.OutputFormat) || req.SVG != nil || req.FrameCount != nil || req.FrameDurationMS != nil || strings.TrimSpace(req.MarkupImageURL) != "" || req.MarkupUpload != nil)
+}
+
+func isOpenAIImageAnimatedOrVectorFormat(format string) bool {
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "gif", "svg":
+		return true
+	default:
+		return false
+	}
+}
+
+// isOpenAIImageOutputFormatUndowngradable 判断 output_format 是否属于不可降级的值。
+// png 是默认格式，backend 路径天然支持，不应阻止降级。
+func isOpenAIImageOutputFormatUndowngradable(format string) bool {
+	v := strings.TrimSpace(strings.ToLower(format))
+	return v != "" && v != "png"
+}
+
+func openAIImagesRequestHasUndowngradableBackendParams(req *OpenAIImagesRequest) bool {
+	if req == nil {
+		return false
+	}
+	if req.N != 1 {
+		return true
+	}
+	if strings.TrimSpace(req.Background) != "" || isOpenAIImageOutputFormatUndowngradable(req.OutputFormat) || strings.TrimSpace(req.Moderation) != "" || strings.TrimSpace(req.InputFidelity) != "" {
+		return true
+	}
+	return req.OutputCompression != nil || strings.TrimSpace(req.Complexity) != "" || req.FrameCount != nil || req.FrameDurationMS != nil || req.SVG != nil || strings.TrimSpace(req.MarkupImageURL) != "" || req.MarkupUpload != nil
+}
+
+func collectOpenAIImagesUndowngradableParams(req *OpenAIImagesRequest) []string {
+	if req == nil {
+		return nil
+	}
+	var params []string
+	if req.N != 1 {
+		params = append(params, fmt.Sprintf("n=%d", req.N))
+	}
+	if v := strings.TrimSpace(req.Background); v != "" {
+		params = append(params, "background="+v)
+	}
+	if v := strings.TrimSpace(req.OutputFormat); isOpenAIImageOutputFormatUndowngradable(v) {
+		params = append(params, "output_format="+v)
+	}
+	if v := strings.TrimSpace(req.Moderation); v != "" {
+		params = append(params, "moderation="+v)
+	}
+	if v := strings.TrimSpace(req.InputFidelity); v != "" {
+		params = append(params, "input_fidelity="+v)
+	}
+	if req.OutputCompression != nil {
+		params = append(params, fmt.Sprintf("output_compression=%d", *req.OutputCompression))
+	}
+	if v := strings.TrimSpace(req.Complexity); v != "" {
+		params = append(params, "complexity="+v)
+	}
+	if req.FrameCount != nil {
+		params = append(params, fmt.Sprintf("frame_count=%d", *req.FrameCount))
+	}
+	if req.FrameDurationMS != nil {
+		params = append(params, fmt.Sprintf("frame_duration_ms=%d", *req.FrameDurationMS))
+	}
+	if req.SVG != nil {
+		params = append(params, "svg")
+	}
+	if strings.TrimSpace(req.MarkupImageURL) != "" || req.MarkupUpload != nil {
+		params = append(params, "markup")
+	}
+	return params
+}
+
+func (req *OpenAIImagesRequest) imageInputSize() string {
+	if req == nil {
+		return ""
+	}
+	if req.originalSize != nil {
+		return *req.originalSize
+	}
+	return strings.TrimSpace(req.Size)
+}
+
+func downgradeOpenAIImagesRequestForBackend(req *OpenAIImagesRequest) {
+	if req == nil {
+		return
+	}
+	if req.originalSize == nil {
+		size := req.imageInputSize()
+		req.originalSize = &size
+	}
+	req.RequiredCapability = OpenAIImagesCapabilityBasic
+	req.Size = ""
+	req.SizeTier = ""
+	req.ExplicitSize = false
+	req.Quality = ""
+	req.Style = ""
+	req.PartialImages = nil
+	req.HasNativeOptions = openAIImagesRequestHasUndowngradableBackendParams(req)
+	if !req.hasPromptBeforeClaritySuffix {
+		req.promptBeforeClaritySuffix = req.Prompt
+		req.hasPromptBeforeClaritySuffix = true
+	}
+	req.Prompt = maybeAppendOpenAIImageClaritySuffix(req.Prompt)
+}
+
+func isOpenAIImagesFreeOnlyGroup(accounts []Account) bool {
+	return classifyOpenAIImagesGroupRoutingPolicy(accounts).FreeOnly()
+}
+
+func classifyOpenAIImagesGroupRoutingPolicy(accounts []Account) OpenAIImagesGroupRoutingPolicy {
+	if len(accounts) == 0 {
+		return OpenAIImagesGroupRoutingPolicy{}
+	}
+	now := time.Now()
+	policy := OpenAIImagesGroupRoutingPolicy{}
+	for i := range accounts {
+		account := &accounts[i]
+		if account == nil || !account.IsOpenAI() {
+			continue
+		}
+		if isOpenAIBackendImageAccountEligible(account, now) {
+			policy.BackendAvailable = true
+			continue
+		}
+		if account.IsSchedulable() && account.SupportsOpenAIImageCapability(OpenAIImagesCapabilityNative) {
+			policy.NativeAvailable = true
+		}
+	}
+	return policy
+}
+
+func hasOpenAIImagesBackendEligibleAccount(accounts []Account) bool {
+	if len(accounts) == 0 {
+		return false
+	}
+	now := time.Now()
+	for i := range accounts {
+		account := &accounts[i]
+		if account == nil || !account.IsOpenAI() || !isOpenAIBackendImageRouteAccount(account) {
+			continue
+		}
+		if isOpenAIBackendImageAccountEligible(account, now) {
+			return true
+		}
+	}
+	return false
 }
 
 func hasOpenAINativeImageOptions(exists func(path string) bool) bool {
@@ -694,8 +1135,29 @@ func (s *OpenAIGatewayService) ForwardImages(
 	switch account.Type {
 	case AccountTypeAPIKey:
 		return s.forwardOpenAIImagesAPIKey(ctx, c, account, body, parsed, channelMappedModel)
-	case AccountTypeOAuth, AccountTypeSetupToken:
-		return s.forwardOpenAIImagesOAuth(ctx, c, account, parsed, channelMappedModel)
+	case account.Type == AccountTypeOAuth || account.Type == AccountTypeSetupToken || IsOpenAIWebAccount(account):
+		credentialAccount, err := resolveCredentialAccount(ctx, s.accountRepo, account)
+		if err != nil {
+			return nil, err
+		}
+		route := credentialAccount.ResolveOpenAIImagesOAuthRoute()
+		logger.LegacyPrintf(
+			"service.openai_gateway",
+			"[OpenAI] Images OAuth route dispatch account_id=%d plan_type=%s route=%s endpoint=%s request_model=%s",
+			account.ID,
+			credentialAccount.GetOpenAIPlanType(),
+			route,
+			parsed.Endpoint,
+			strings.TrimSpace(parsed.Model),
+		)
+		switch route {
+		case OpenAIImagesOAuthRouteBackend:
+			return s.forwardOpenAIImagesOAuthBackend(ctx, c, account, parsed, channelMappedModel)
+		case OpenAIImagesOAuthRouteResponses:
+			return s.forwardOpenAIImagesOAuth(ctx, c, account, parsed, channelMappedModel)
+		default:
+			return nil, fmt.Errorf("unsupported openai oauth images route: %s", route)
+		}
 	default:
 		return nil, fmt.Errorf("unsupported account type: %s", account.Type)
 	}
@@ -710,15 +1172,15 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 	channelMappedModel string,
 ) (forwardResult *OpenAIForwardResult, forwardErr error) {
 	startTime := time.Now()
-	requestModel := strings.TrimSpace(parsed.Model)
+	requestModel := resolveOpenAIImagesRequestModel(parsed)
 	if mapped := strings.TrimSpace(channelMappedModel); mapped != "" {
 		requestModel = mapped
 	}
-	if err := validateCompatibleImagesModel(requestModel); err != nil {
+	if err := validateOpenAIImagesModel(requestModel); err != nil {
 		return nil, err
 	}
 	upstreamModel := account.GetMappedModel(requestModel)
-	if err := validateCompatibleImagesModel(upstreamModel); err != nil {
+	if err := validateOpenAIImagesModel(upstreamModel); err != nil {
 		return nil, err
 	}
 	SetOpsUpstreamModel(c, upstreamModel)
@@ -751,28 +1213,15 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 		return nil, err
 	}
 
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
+	proxyURL, err := s.resolveOpenAIRequestProxyURL(ctx, account, upstreamReq)
+	if err != nil {
+		return nil, fmt.Errorf("resolve proxy: %w", err)
 	}
 	upstreamStart := time.Now()
 	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
 	SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 	if err != nil {
-		safeErr := sanitizeUpstreamErrorMessage(err.Error())
-		setOpsUpstreamError(c, 0, safeErr, "")
-		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
-			ProxyID:            opsUpstreamProxyID(account),
-			ProxyName:          opsUpstreamProxyName(account),
-			Platform:           account.Platform,
-			AccountID:          account.ID,
-			AccountName:        account.Name,
-			UpstreamStatusCode: 0,
-			UpstreamURL:        safeUpstreamURL(upstreamReq.URL.String()),
-			Kind:               "request_error",
-			Message:            safeErr,
-		})
-		return nil, fmt.Errorf("upstream request failed: %s", safeErr)
+		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
 	}
 	if resp.StatusCode >= 400 {
 		respBody := s.readUpstreamErrorBody(resp)
@@ -782,6 +1231,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 		upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(respBody))
 		upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
 		if isOpenAIImagesInsufficientBalance(respBody) {
+			s.coolOpenAIImagesInsufficientBalance(upstreamCtx, account)
 			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 				ProxyID:            opsUpstreamProxyID(account),
 				ProxyName:          opsUpstreamProxyName(account),
@@ -794,7 +1244,6 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 				Kind:               "failover",
 				Message:            OpenAIImagesInsufficientBalanceMessage,
 			})
-			s.coolOpenAIImagesInsufficientBalance(upstreamCtx, account)
 			return nil, newOpenAIImagesInsufficientBalanceFailoverError(resp.StatusCode, resp.Header, respBody)
 		}
 		if s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMsg, respBody) {
@@ -810,42 +1259,50 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 				Kind:               "failover",
 				Message:            upstreamMsg,
 			})
-			shouldDisable := s.handleFailoverSideEffects(upstreamCtx, resp, account, respBody, upstreamModel)
-			retryableOnSameAccount := !shouldDisable && account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode)
-			if account.IsOpenAIOAuthLike() && resp.StatusCode == http.StatusTooManyRequests {
-				return nil, s.newOpenAIAccountFailoverError(account, resp.StatusCode, resp.Header, respBody, upstreamMsg, shouldDisable, retryableOnSameAccount)
-			}
-			if isOpenAIHTTPUpstreamAccessStateError(resp.StatusCode, upstreamMsg, respBody) {
-				return nil, newOpenAIUpstreamFailoverError(resp.StatusCode, resp.Header, respBody, upstreamMsg, retryableOnSameAccount)
-			}
-			return nil, &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: respBody, RetryableOnSameAccount: retryableOnSameAccount}
+			return nil, s.newOpenAIImagesUpstreamFailoverError(
+				upstreamCtx,
+				account,
+				resp.StatusCode,
+				resp.Header,
+				respBody,
+				upstreamModel,
+				ShouldRetryFailoverOnSameAccount(account, resp.StatusCode),
+			)
 		}
 		return s.handleOpenAIImagesErrorResponse(upstreamCtx, resp, c, account, upstreamModel)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	var usage OpenAIUsage
+	imageInputCount, fileInputCount := parsed.InputMediaCounts()
 	var imageCount int
 	var firstTokenMs *int
 	if parsed.Stream && isEventStreamResponse(resp.Header) {
-		streamUsage, streamCount, streamSizes, ttft, err := s.handleOpenAIImagesStreamingResponse(resp, c, startTime, nil)
+		streamUsage, streamCount, streamSizes, ttft, err := s.handleOpenAIImagesStreamingResponse(resp, c, startTime, nil, account)
 		if err != nil {
 			if streamCount > 0 {
 				return &OpenAIForwardResult{
-					RequestID:        resp.Header.Get("x-request-id"),
-					UpstreamHeaders:  resp.Header,
-					Usage:            streamUsage,
-					Model:            requestModel,
-					UpstreamModel:    upstreamModel,
-					Stream:           parsed.Stream,
-					ResponseHeaders:  resp.Header.Clone(),
-					Duration:         time.Since(startTime),
-					FirstTokenMs:     ttft,
-					ImageEndpoint:    true,
-					ImageCount:       streamCount,
-					ImageSize:        parsed.SizeTier,
-					ImageInputSize:   parsed.Size,
-					ImageOutputSizes: streamSizes,
+					RequestID:              resp.Header.Get("x-request-id"),
+					UpstreamHeaders:        resp.Header,
+					Usage:                  streamUsage,
+					Model:                  requestModel,
+					UpstreamModel:          upstreamModel,
+					UpstreamEndpoint:       strings.TrimSpace(parsed.Endpoint),
+					ReasoningEffort:        optionalTrimmedStringPtr(parsed.Quality),
+					Stream:                 parsed.Stream,
+					ResponseHeaders:        resp.Header.Clone(),
+					Duration:               time.Since(startTime),
+					FirstTokenMs:           ttft,
+					FirstByteMs:            firstByteTracker.Value(),
+					ImageEndpoint:          true,
+					ImageCount:             streamCount,
+					ImageInputCount:        imageInputCount,
+					FileInputCount:         fileInputCount,
+					ImageSize:              parsed.SizeTier,
+					ImageInputSize:         parsed.imageInputSize(),
+					imageInputSizeCaptured: true,
+					ImageOutputSize:        firstDisplayImageOutputSize(streamSizes),
+					ImageOutputSizes:       streamSizes,
 				}, err
 			}
 			return nil, err
@@ -855,45 +1312,58 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 		imageOutputSizes := streamSizes
 		firstTokenMs = ttft
 		return &OpenAIForwardResult{
-			RequestID:        resp.Header.Get("x-request-id"),
-			UpstreamHeaders:  resp.Header,
-			Usage:            usage,
-			Model:            requestModel,
-			UpstreamModel:    upstreamModel,
-			Stream:           parsed.Stream,
-			ResponseHeaders:  resp.Header.Clone(),
-			Duration:         time.Since(startTime),
-			FirstTokenMs:     firstTokenMs,
-			ImageEndpoint:    true,
-			ImageCount:       imageCount,
-			ImageSize:        parsed.SizeTier,
-			ImageInputSize:   parsed.Size,
-			ImageOutputSizes: imageOutputSizes,
-		}, nil
-	} else {
-		nonStreamUsage, nonStreamCount, nonStreamSizes, err := s.handleOpenAIImagesNonStreamingResponse(upstreamCtx, resp, c, account, parsed)
-		if err != nil {
-			return nil, err
-		}
-		usage = nonStreamUsage
-		imageCount = resolveBillableImageCount(nonStreamCount, parsed.N, imageCountBillingEnabled(getAPIKeyFromContext(c)))
-		return &OpenAIForwardResult{
-			RequestID:        resp.Header.Get("x-request-id"),
-			UpstreamHeaders:  resp.Header,
-			Usage:            usage,
-			Model:            requestModel,
-			UpstreamModel:    upstreamModel,
-			Stream:           parsed.Stream,
-			ResponseHeaders:  resp.Header.Clone(),
-			Duration:         time.Since(startTime),
-			FirstTokenMs:     firstTokenMs,
-			ImageEndpoint:    true,
-			ImageCount:       imageCount,
-			ImageSize:        parsed.SizeTier,
-			ImageInputSize:   parsed.Size,
-			ImageOutputSizes: nonStreamSizes,
+			RequestID:              resp.Header.Get("x-request-id"),
+			UpstreamHeaders:        resp.Header,
+			Usage:                  usage,
+			Model:                  requestModel,
+			UpstreamModel:          upstreamModel,
+			UpstreamEndpoint:       strings.TrimSpace(parsed.Endpoint),
+			ReasoningEffort:        optionalTrimmedStringPtr(parsed.Quality),
+			Stream:                 parsed.Stream,
+			ResponseHeaders:        resp.Header.Clone(),
+			Duration:               time.Since(startTime),
+			FirstTokenMs:           firstTokenMs,
+			FirstByteMs:            firstByteTracker.Value(),
+			ImageEndpoint:          true,
+			ImageCount:             imageCount,
+			ImageInputCount:        imageInputCount,
+			FileInputCount:         fileInputCount,
+			ImageSize:              parsed.SizeTier,
+			ImageInputSize:         parsed.imageInputSize(),
+			imageInputSizeCaptured: true,
+			ImageOutputSize:        firstDisplayImageOutputSize(imageOutputSizes),
+			ImageOutputSizes:       imageOutputSizes,
 		}, nil
 	}
+
+	nonStreamUsage, nonStreamCount, nonStreamSizes, err := s.handleOpenAIImagesNonStreamingResponse(upstreamCtx, resp, c, account, parsed)
+	if err != nil {
+		return nil, err
+	}
+	usage = nonStreamUsage
+	imageCount = resolveBillableImageCount(nonStreamCount, parsed.N, imageCountBillingEnabled(getAPIKeyFromContext(c)))
+	return &OpenAIForwardResult{
+		RequestID:              resp.Header.Get("x-request-id"),
+		UpstreamHeaders:        resp.Header,
+		Usage:                  usage,
+		Model:                  requestModel,
+		UpstreamModel:          upstreamModel,
+		UpstreamEndpoint:       strings.TrimSpace(parsed.Endpoint),
+		ReasoningEffort:        optionalTrimmedStringPtr(parsed.Quality),
+		Stream:                 parsed.Stream,
+		ResponseHeaders:        resp.Header.Clone(),
+		Duration:               time.Since(startTime),
+		FirstTokenMs:           firstTokenMs,
+		FirstByteMs:            firstByteTracker.Value(),
+		ImageEndpoint:          true,
+		ImageCount:             imageCount,
+		ImageInputCount:        imageInputCount,
+		FileInputCount:         fileInputCount,
+		ImageSize:              parsed.SizeTier,
+		ImageInputSize:         parsed.imageInputSize(),
+		imageInputSizeCaptured: true,
+		ImageOutputSizes:       nonStreamSizes,
+	}, nil
 }
 
 func (s *OpenAIGatewayService) buildOpenAIImagesRequest(
@@ -1072,6 +1542,8 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 	c *gin.Context,
 	startTime time.Time,
 	direct *OpenAIImagesRequest,
+	account *Account,
+	nativeAttempts ...*openAIImageNativeAttempt,
 ) (OpenAIUsage, int, []string, *int, error) {
 	responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
@@ -1090,13 +1562,34 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 	imageCounter := newOpenAIImageOutputCounter()
 	var firstTokenMs *int
 	clientDisconnected := false
+	requestDone := c.Request.Context().Done()
+	observeCancellation := func() {
+		downstreamMu.Lock()
+		previewDisconnected := previewEmitter != nil && previewEmitter.disconnected
+		downstreamMu.Unlock()
+		if c.Request.Context().Err() != nil || previewDisconnected {
+			clientDisconnected = true
+			requestDone = nil // Continue draining without spinning on a closed channel.
+		}
+	}
+	var usagePresence openAIImageUsagePresence
+	knownHeartbeatBytes := c.GetInt(openAIImageNativeHeartbeatBytesKey)
+	heartbeatBytes := 0
+	defer func() {
+		if native != nil {
+			native.result.ClientDisconnected = clientDisconnected || c.Request.Context().Err() != nil
+			native.result.usagePresence = usagePresence
+			if native.safeToFailover {
+				c.Set(openAIImageNativeHeartbeatBytesKey, knownHeartbeatBytes+heartbeatBytes)
+			}
+		}
+	}()
 	lastDownstreamWriteAt := time.Now()
 	var fallbackBody bytes.Buffer
 	fallbackBytes := int64(0)
 	fallbackLimit := resolveUpstreamResponseReadLimit(s.cfg)
 	seenSSEData := false
 	fallbackTooLarge := false
-	var sseData openAISSEDataAccumulator
 	// Keep raw passthrough frames until their delimiter so a rejected event is
 	// never completed downstream by the gateway's own error frame. These strings
 	// share storage with sseData and are bounded by the same SSE event limits.
@@ -1121,7 +1614,11 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 		lastDownstreamWriteAt = time.Now()
 	}
 	defer discardRawEvent()
+	upstreamErrorRecorded := false
+	streamImageOutputWritten := false
 	var streamErr error
+	var sseData openAISSEDataAccumulator
+	var lastReadAt int64
 	finish := func() error {
 		if direct == nil {
 			return nil
@@ -1136,7 +1633,15 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 	}
 
 	processSSEData := func(dataBytes []byte) {
+		observeCancellation()
+		if direct != nil && streamErr != nil {
+			if drainedUsage, ok := codexDirectImagesUsage(dataBytes); ok && (native == nil || strings.HasSuffix(gjson.GetBytes(dataBytes, "type").String(), ".completed")) {
+				mergeImageUsageSnapshot(&usage, &usagePresence, drainedUsage, imageUsagePresence(openAIImageUsageValue(dataBytes)))
+			}
+			return
+		}
 		if streamErr != nil {
+			discardRawEvent()
 			return
 		}
 		seenSSEData = true
@@ -1147,28 +1652,68 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 				dataBytes, _ = sjson.SetBytes(dataBytes, "size", size)
 			}
 		}
-		mergeOpenAIUsage(&usage, dataBytes)
+		if direct == nil {
+			mergeOpenAIUsage(&usage, dataBytes)
+		}
 		imageCounter.AddSSEData(dataBytes)
-		if direct == nil || string(dataBytes) == "[DONE]" {
+		if direct == nil {
+			trimmedData := strings.TrimSpace(string(dataBytes))
+			eventType := strings.TrimSpace(gjson.Get(trimmedData, "type").String())
+			if eventType != "error" && eventType != "response.failed" && (strings.Contains(eventType, "partial_image") || strings.Contains(eventType, "image_generation_call")) {
+				streamImageOutputWritten = true
+			}
+			if streamErrorKind := openAIStreamUpstreamErrorKind(trimmedData, eventType); streamErrorKind != "" {
+				discardRawEvent()
+				message := extractOpenAISSEErrorMessage(dataBytes)
+				if message == "" {
+					message = "OpenAI image stream returned an upstream error event"
+				}
+				if !upstreamErrorRecorded {
+					recordOpenAIStreamUpstreamErrorEvent(c, account, resp, false, streamErrorKind, message)
+					upstreamErrorRecorded = true
+				}
+				statusCode := openAIStreamErrorStatusCode(dataBytes, message)
+				if !clientDisconnected && (streamImageOutputWritten || imageCounter.Count() > 0) {
+					if writeEvent("error", buildOpenAIImagesStreamErrorBody(message)) != nil {
+						clientDisconnected = true
+					}
+				}
+				if account != nil && account.Platform == PlatformOpenAI && isOpenAIImageRateLimitError(statusCode, dataBytes) {
+					effectCtx := context.Background()
+					if c != nil && c.Request != nil {
+						effectCtx = c.Request.Context()
+					}
+					streamErr = s.newOpenAIImagesUpstreamFailoverError(effectCtx, account, statusCode, resp.Header, dataBytes, "", false)
+				} else {
+					streamErr = openAIImagesUpstreamFailoverErrorFromHTTP(statusCode, resp.Header, dataBytes, false)
+				}
+			}
 			return
 		}
-		if directUsage, ok := codexDirectImagesUsage(dataBytes); ok {
-			mergeOpenAIUsageNonZero(&usage, directUsage)
+		if string(dataBytes) == "[DONE]" {
+			return
+		}
+		if directUsage, ok := codexDirectImagesUsage(dataBytes); ok && (native == nil || strings.HasSuffix(gjson.GetBytes(dataBytes, "type").String(), ".completed")) {
+			mergeImageUsageSnapshot(&usage, &usagePresence, directUsage, imageUsagePresence(openAIImageUsageValue(dataBytes)))
 		}
 		if observer := upstreamResponseModelObserverFromContext(c); observer != nil {
 			observer.Observe(gjson.GetBytes(dataBytes, "model").String(), strings.HasSuffix(gjson.GetBytes(dataBytes, "type").String(), ".completed"))
 		}
+		eventType := strings.TrimSpace(gjson.GetBytes(dataBytes, "type").String())
+		var suppressUpstreamErrorOutput bool
 		if upstreamErr := openAIImagesUpstreamErrorFromSSEPayload(dataBytes); upstreamErr != nil {
 			streamErr = upstreamErr
-			if IsOpenAIImagesRetryableUpstreamError(upstreamErr) && imageCounter.Count() == 0 {
-				return
+			hasImageOutput := imageCounter.Count() > 0 || streamImageOutputWritten
+			suppressUpstreamErrorOutput = (strings.EqualFold(upstreamErr.Code, "server_error") || strings.EqualFold(upstreamErr.ErrorType, "server_error")) && !hasImageOutput
+			if native != nil {
+				suppressUpstreamErrorOutput = s.shouldFailoverOpenAIImagesSSEUpstreamError(account, upstreamErr) && !hasImageOutput && !native.businessOutput && usage.InputTokens == 0 && usage.OutputTokens == 0
 			}
 		}
 		if !gjson.ValidBytes(dataBytes) {
 			streamErr = newOpenAIUpstreamStreamReadError(fmt.Errorf("invalid image stream JSON"))
 			return
 		}
-		eventType := gjson.GetBytes(dataBytes, "type").String()
+		eventType = gjson.GetBytes(dataBytes, "type").String()
 		if direct != nil && strings.TrimSpace(direct.Model) != "" {
 			dataBytes, _ = sjson.SetBytes(dataBytes, "model", strings.TrimSpace(direct.Model))
 		}
@@ -1189,8 +1734,14 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 				dataBytes, _ = sjson.SetBytes(dataBytes, "b64_json", b64)
 			}
 		}
-		if !clientDisconnected {
-			if err := s.writeOpenAIImagesStreamEvent(c, flusher, eventType, dataBytes); err != nil {
+		if !clientDisconnected && !suppressUpstreamErrorOutput {
+			if eventType != "error" && eventType != "response.failed" && (strings.Contains(eventType, "partial_image") || strings.Contains(eventType, "image_generation_call")) {
+				streamImageOutputWritten = true
+			}
+			if native != nil {
+				native.businessOutput = true
+			}
+			if err := writeEvent(eventType, dataBytes); err != nil {
 				clientDisconnected = true
 			} else {
 				lastDownstreamWriteAt = time.Now()
@@ -1199,11 +1750,25 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 	}
 
 	flushSSEEvent := func() {
-		flushRawEvent()
 		sseData.Flush(processSSEData)
+		flushRawEvent()
+	}
+	ensureStreamErrorOutput := func() {
+		observeCancellation()
+		if streamErr == nil || !streamImageOutputWritten || OpenAIImageStreamErrorCommunicated(c) || clientDisconnected {
+			return
+		}
+		message := strings.TrimSpace(streamErr.Error())
+		if upstreamErr, ok := streamErr.(*OpenAIImagesUpstreamError); ok {
+			message = upstreamErr.clientMessage()
+		}
+		if writeEvent("error", buildOpenAIImagesStreamErrorBody(message)) != nil {
+			clientDisconnected = true
+		}
 	}
 
 	processLine := func(line []byte) {
+		observeCancellation()
 		if len(line) == 0 {
 			return
 		}
@@ -1212,14 +1777,14 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 		}
 		rawLine := string(line)
 		trimmedLine := strings.TrimRight(rawLine, "\r\n")
-		if !clientDisconnected && direct == nil {
+		if !clientDisconnected && direct == nil && streamErr == nil {
 			pendingRawLines = append(pendingRawLines, rawLine)
-			if trimmedLine == "" {
-				flushRawEvent()
-			}
 		}
 		if _, ok := extractOpenAISSEDataLine(trimmedLine); ok || strings.TrimSpace(trimmedLine) == "" {
 			sseData.AddLine(trimmedLine, processSSEData)
+			if strings.TrimSpace(trimmedLine) == "" {
+				flushRawEvent()
+			}
 			return
 		}
 		if !seenSSEData && !fallbackTooLarge {
@@ -1257,7 +1822,12 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 				if i == len(results)-1 {
 					eventUsage = usageRaw
 				}
-				processSSEData(buildOpenAIImagesStreamCompletedPayload(openAIImagesStreamPrefix(direct)+".completed", result, direct.ResponseFormat, createdAt, eventUsage))
+				payload, err := buildOpenAIImagesStreamCompletedPayload(openAIImagesStreamPrefix(direct)+".completed", result, direct.ResponseFormat, createdAt, eventUsage)
+				if err != nil {
+					streamErr = err
+					return
+				}
+				processSSEData(payload)
 			}
 			return
 		}
@@ -1266,7 +1836,7 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 	}
 
 	streamInterval := s.openAIImageStreamDataInterval()
-	keepaliveInterval := s.openAIImageStreamKeepaliveInterval()
+	keepaliveInterval := s.openAIImageStreamKeepaliveInterval(c.Request.Context())
 	if streamInterval <= 0 && keepaliveInterval <= 0 {
 		reader := newBoundedSSELineReader(resp.Body, s.cfg)
 		for {
@@ -1283,10 +1853,21 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 			}
 			if err != nil {
 				flushSSEEvent()
+				if native != nil {
+					if streamErr != nil {
+						err = streamErr
+					} else {
+						err = newOpenAIUpstreamStreamReadError(err)
+					}
+				}
 				return usage, imageCounter.Count(), imageCounter.Sizes(), firstTokenMs, err
 			}
 		}
 		flushSSEEvent()
+		if streamErr != nil {
+			ensureStreamErrorOutput()
+			return usage, imageCounter.Count(), imageCounter.Sizes(), firstTokenMs, streamErr
+		}
 		finalizeFallbackBody()
 		return usage, imageCounter.Count(), imageCounter.Sizes(), firstTokenMs, finish()
 	}
@@ -1356,12 +1937,18 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 
 	for {
 		select {
+		case <-requestDone:
+			observeCancellation()
 		case ev, ok := <-events:
 			if ok {
 				queueBudget.release(len(ev.line))
 			}
 			if !ok {
 				flushSSEEvent()
+				if streamErr != nil {
+					ensureStreamErrorOutput()
+					return usage, imageCounter.Count(), imageCounter.Sizes(), firstTokenMs, streamErr
+				}
 				finalizeFallbackBody()
 				return usage, imageCounter.Count(), imageCounter.Sizes(), firstTokenMs, finish()
 			}
@@ -1373,10 +1960,18 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 					return usage, imageCounter.Count(), imageCounter.Sizes(), firstTokenMs, ev.err
 				}
 				flushSSEEvent()
+				if native != nil {
+					if streamErr != nil {
+						ev.err = streamErr
+					} else {
+						ev.err = newOpenAIUpstreamStreamReadError(ev.err)
+					}
+				}
 				return usage, imageCounter.Count(), imageCounter.Sizes(), firstTokenMs, ev.err
 			}
 			processLine(ev.line)
 		case <-intervalCh:
+			observeCancellation()
 			lastRead := time.Unix(0, atomic.LoadInt64(&lastReadAt))
 			if time.Since(lastRead) < streamInterval {
 				continue
@@ -1385,9 +1980,12 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 				return usage, imageCounter.Count(), imageCounter.Sizes(), firstTokenMs, fmt.Errorf("image stream incomplete after timeout")
 			}
 			logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Images stream data interval timeout: interval=%s", streamInterval)
-			_ = s.writeOpenAIImagesStreamEvent(c, flusher, "error", buildOpenAIImagesStreamErrorBody(fmt.Sprintf("upstream image stream idle for %s", streamInterval)))
+			if writeErr := writeEvent("error", buildOpenAIImagesStreamErrorBody(fmt.Sprintf("upstream image stream idle for %s", streamInterval))); writeErr != nil {
+				clientDisconnected = true
+			}
 			return usage, imageCounter.Count(), imageCounter.Sizes(), firstTokenMs, fmt.Errorf("image stream data interval timeout")
 		case <-keepaliveCh:
+			observeCancellation()
 			if clientDisconnected || time.Since(lastDownstreamWriteAt) < keepaliveInterval {
 				continue
 			}
@@ -1396,7 +1994,7 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 				logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Images stream client disconnected during keepalive, continue draining upstream for billing")
 				continue
 			}
-			flusher.Flush()
+			heartbeatBytes += 3
 			lastDownstreamWriteAt = time.Now()
 		}
 	}
@@ -1409,11 +2007,32 @@ func (s *OpenAIGatewayService) openAIImageStreamDataInterval() time.Duration {
 	return time.Duration(s.cfg.Gateway.ImageStreamDataIntervalTimeout) * time.Second
 }
 
-func (s *OpenAIGatewayService) openAIImageStreamKeepaliveInterval() time.Duration {
-	if s == nil || s.cfg == nil || s.cfg.Gateway.ImageStreamKeepaliveInterval <= 0 {
+func (s *OpenAIGatewayService) OpenAIImageStreamKeepaliveEnabled(ctx context.Context) bool {
+	return s.openAIImageStreamKeepaliveInterval(ctx) > 0
+}
+
+func (s *OpenAIGatewayService) openAIImageStreamKeepaliveInterval(ctx context.Context) time.Duration {
+	if s != nil && s.settingService != nil {
+		settings := s.settingService.getGatewayForwardingSettings(ctx)
+		if !settings.openAIImageStreamKeepaliveEnabled {
+			return 0
+		}
+		if settings.openAIImageStreamKeepaliveInterval <= 0 {
+			return 0
+		}
+		return time.Duration(settings.openAIImageStreamKeepaliveInterval) * time.Second
+	}
+	if !defaultOpenAIImageStreamKeepaliveEnabledFromConfig(nil) {
 		return 0
 	}
-	return time.Duration(s.cfg.Gateway.ImageStreamKeepaliveInterval) * time.Second
+	if s == nil || s.cfg == nil {
+		return time.Duration(defaultOpenAIImageStreamKeepaliveIntervalFromConfig(nil)) * time.Second
+	}
+	interval := defaultOpenAIImageStreamKeepaliveIntervalFromConfig(s.cfg)
+	if interval <= 0 {
+		return 0
+	}
+	return time.Duration(interval) * time.Second
 }
 
 func extractOpenAIImagesBillableCountFromJSONBytes(body []byte) int {
@@ -1439,27 +2058,56 @@ func extractOpenAIImagesBillableCountFromJSONBytes(body []byte) int {
 	return 0
 }
 
+func addOpenAIImageUsage(a OpenAIUsage, b OpenAIUsage) OpenAIUsage {
+	return OpenAIUsage{
+		InputTokens:              a.InputTokens + b.InputTokens,
+		OutputTokens:             a.OutputTokens + b.OutputTokens,
+		CacheCreationInputTokens: a.CacheCreationInputTokens + b.CacheCreationInputTokens,
+		CacheReadInputTokens:     a.CacheReadInputTokens + b.CacheReadInputTokens,
+		TextInputTokens:          a.TextInputTokens + b.TextInputTokens,
+		ImageInputTokens:         a.ImageInputTokens + b.ImageInputTokens,
+		TextOutputTokens:         a.TextOutputTokens + b.TextOutputTokens,
+		ImageOutputTokens:        a.ImageOutputTokens + b.ImageOutputTokens,
+		ThinkingTokens:           a.ThinkingTokens + b.ThinkingTokens,
+	}
+}
+
 func mergeOpenAIUsage(dst *OpenAIUsage, body []byte) {
 	if dst == nil {
 		return
 	}
-	if parsed, ok := extractOpenAIUsageFromJSONBytes(body); ok {
-		if parsed.InputTokens > 0 {
-			dst.InputTokens = parsed.InputTokens
-		}
-		if parsed.OutputTokens > 0 {
-			dst.OutputTokens = parsed.OutputTokens
-		}
-		if parsed.CacheReadInputTokens > 0 {
-			dst.CacheReadInputTokens = parsed.CacheReadInputTokens
-		}
-		if parsed.ImageInputTokens > 0 {
-			dst.ImageInputTokens = parsed.ImageInputTokens
-		}
-		if parsed.ImageOutputTokens > 0 {
-			dst.ImageOutputTokens = parsed.ImageOutputTokens
-		}
+	parsed, ok := extractOpenAIUsageFromJSONBytes(body)
+	if !ok {
+		return
 	}
+	if hasOpenAIUsageInputFields(body) {
+		dst.InputTokens = parsed.InputTokens
+		dst.TextInputTokens = parsed.TextInputTokens
+		dst.ImageInputTokens = parsed.ImageInputTokens
+	}
+	if gjson.GetBytes(body, "usage.input_tokens_details.cached_tokens").Exists() {
+		dst.CacheReadInputTokens = parsed.CacheReadInputTokens
+	}
+	if hasOpenAIUsageOutputFields(body) {
+		dst.OutputTokens = parsed.OutputTokens
+		dst.TextOutputTokens = parsed.TextOutputTokens
+		dst.ImageOutputTokens = parsed.ImageOutputTokens
+		dst.ThinkingTokens = parsed.ThinkingTokens
+	}
+}
+
+func hasOpenAIUsageInputFields(body []byte) bool {
+	return gjson.GetBytes(body, "usage.input_tokens").Exists() ||
+		gjson.GetBytes(body, "usage.input_tokens_details").Exists() ||
+		gjson.GetBytes(body, "tool_usage.image_gen.input_tokens").Exists() ||
+		gjson.GetBytes(body, "tool_usage.image_gen.input_tokens_details").Exists()
+}
+
+func hasOpenAIUsageOutputFields(body []byte) bool {
+	return gjson.GetBytes(body, "usage.output_tokens").Exists() ||
+		gjson.GetBytes(body, "usage.output_tokens_details").Exists() ||
+		gjson.GetBytes(body, "tool_usage.image_gen.output_tokens").Exists() ||
+		gjson.GetBytes(body, "tool_usage.image_gen.output_tokens_details").Exists()
 }
 
 func extractOpenAIImageCountFromJSONBytes(body []byte) int {
@@ -1472,6 +2120,226 @@ type openAIImagePointerInfo struct {
 	B64JSON     string
 	MimeType    string
 	Prompt      string
+}
+
+type openAIImageToolMessage struct {
+	MessageID    string
+	CreateTime   float64
+	PointerInfos []openAIImagePointerInfo
+}
+
+type openAIImageBackendAssistantReply struct {
+	MessageID string
+	Text      string
+}
+
+// rawObserver receives data payloads, including [DONE], after supported encoding
+// negotiation is consumed. Image evidence and sandbox tracking compose here.
+func readOpenAIImageConversationStreamObserved(resp *req.Response, startTime time.Time, rawObserver func([]byte), metadataObservers ...func([]byte)) (string, []openAIImagePointerInfo, OpenAIUsage, *int, openAIImageBackendAssistantReply, error) {
+	if resp == nil || resp.Response == nil || resp.Body == nil {
+		return "", nil, OpenAIUsage{}, nil, openAIImageBackendAssistantReply{}, fmt.Errorf("empty conversation response")
+	}
+	reader := bufio.NewReader(resp.Body)
+	var (
+		conversationID  string
+		eventType       string
+		deltaEncodingV1 bool
+		deltaOperation  string
+		firstTokenMs    *int
+		usage           OpenAIUsage
+		pointers        []openAIImagePointerInfo
+		assistantReply  openAIImageBackendAssistantReply
+		lineCount       int
+	)
+
+	for {
+		line, err := reader.ReadString('\n')
+		if strings.TrimSpace(line) != "" && firstTokenMs == nil {
+			firstTokenMs, _ = responseFirstByteTracker(resp.Response, startTime).RecordOutputAt(time.Now())
+		}
+		frameLine := strings.TrimRight(line, "\r\n")
+		if frameLine == "" {
+			eventType = ""
+		} else if strings.HasPrefix(frameLine, "event:") {
+			eventType = strings.TrimSpace(strings.TrimPrefix(frameLine, "event:"))
+		}
+		data, hasData := extractOpenAISSEDataLine(frameLine)
+		encodingMetadata := false
+		if hasData && eventType == "delta_encoding" {
+			var encoding string
+			encodingMetadata = json.Unmarshal([]byte(data), &encoding) == nil && encoding == "v1"
+			deltaEncodingV1, deltaOperation = encodingMetadata, ""
+		}
+		if hasData && deltaEncodingV1 && eventType == "delta" {
+			var delta map[string]json.RawMessage
+			if json.Unmarshal([]byte(data), &delta) == nil {
+				if operation, explicit := delta["o"]; explicit {
+					deltaOperation = ""
+					_ = json.Unmarshal(operation, &deltaOperation)
+				} else if deltaOperation == "patch" && len(delta) == 1 {
+					var operations []json.RawMessage
+					if json.Unmarshal(delta["v"], &operations) == nil && operations != nil {
+						// v1 omits an unchanged outer operation on subsequent patch batches.
+						delta["o"] = json.RawMessage(`"patch"`)
+						if normalized, normalizeErr := json.Marshal(delta); normalizeErr == nil {
+							data = string(normalized)
+						}
+					}
+				}
+			}
+		}
+		if hasData && data != "" && rawObserver != nil && !encodingMetadata {
+			rawObserver([]byte(data))
+		}
+		if hasData && data == "[DONE]" {
+			break
+		}
+		if hasData && data != "" && !encodingMetadata {
+			lineCount++
+			dataBytes := []byte(data)
+			if gjson.GetBytes(dataBytes, "type").String() == "conversation_detail_metadata" {
+				for _, observe := range metadataObservers {
+					if observe != nil {
+						observe(dataBytes)
+					}
+				}
+			}
+			if conversationID == "" {
+				conversationID = strings.TrimSpace(gjson.GetBytes(dataBytes, "v.conversation_id").String())
+				if conversationID == "" {
+					conversationID = strings.TrimSpace(gjson.GetBytes(dataBytes, "conversation_id").String())
+				}
+			}
+			mergeOpenAIUsage(&usage, dataBytes)
+			pointers = mergeOpenAIImagePointerInfos(pointers, collectOpenAIImagePointers(dataBytes))
+			assistantReply = mergeOpenAIImageBackendAssistantReply(assistantReply, extractOpenAIImageBackendAssistantReply(dataBytes))
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return conversationID, pointers, usage, firstTokenMs, assistantReply, err
+		}
+	}
+	if len(pointers) == 0 {
+		logger.LegacyPrintf("service.openai_gateway",
+			"[OpenAI] Backend conversation stream returned no image pointers: data_lines=%d",
+			lineCount)
+	}
+	return conversationID, pointers, usage, firstTokenMs, assistantReply, nil
+}
+
+func mergeOpenAIImageBackendAssistantReply(current openAIImageBackendAssistantReply, next openAIImageBackendAssistantReply) openAIImageBackendAssistantReply {
+	next.Text = strings.TrimSpace(next.Text)
+	if next.Text == "" {
+		return current
+	}
+	current.Text = strings.TrimSpace(current.Text)
+	if current.Text == "" || len(next.Text) >= len(current.Text) {
+		return next
+	}
+	return current
+}
+
+func extractOpenAIImageBackendAssistantReply(data []byte) openAIImageBackendAssistantReply {
+	if len(data) == 0 || !gjson.ValidBytes(data) {
+		return openAIImageBackendAssistantReply{}
+	}
+	paths := []string{"message", "v.message", "v"}
+	for _, path := range paths {
+		candidate := gjson.GetBytes(data, path)
+		if !candidate.Exists() || !candidate.IsObject() {
+			continue
+		}
+		if reply := extractOpenAIImageBackendAssistantReplyFromMessage(candidate); strings.TrimSpace(reply.Text) != "" {
+			return reply
+		}
+	}
+	return extractOpenAIImageBackendAssistantReplyFromMessage(gjson.ParseBytes(data))
+}
+
+func extractOpenAIImageBackendAssistantReplyFromMessage(message gjson.Result) openAIImageBackendAssistantReply {
+	role := strings.TrimSpace(message.Get("author.role").String())
+	if role == "" {
+		role = strings.TrimSpace(message.Get("role").String())
+	}
+	if role != "assistant" {
+		return openAIImageBackendAssistantReply{}
+	}
+	text := extractOpenAIImageBackendTextFromContent(message.Get("content"))
+	if text == "" {
+		text = extractOpenAIImageBackendTextParts(message.Get("parts"))
+	}
+	if text == "" {
+		text = strings.TrimSpace(message.Get("text").String())
+	}
+	return openAIImageBackendAssistantReply{
+		MessageID: strings.TrimSpace(message.Get("id").String()),
+		Text:      text,
+	}
+}
+
+func extractOpenAIImageBackendTextFromContent(content gjson.Result) string {
+	if !content.Exists() {
+		return ""
+	}
+	if content.Type == gjson.String {
+		return strings.TrimSpace(content.String())
+	}
+	if text := strings.TrimSpace(content.Get("text").String()); text != "" {
+		return text
+	}
+	return extractOpenAIImageBackendTextParts(content.Get("parts"))
+}
+
+func extractOpenAIImageBackendTextParts(parts gjson.Result) string {
+	if !parts.Exists() || !parts.IsArray() {
+		return ""
+	}
+	texts := make([]string, 0, len(parts.Array()))
+	for _, part := range parts.Array() {
+		switch part.Type {
+		case gjson.String:
+			if text := strings.TrimSpace(part.String()); text != "" {
+				texts = append(texts, text)
+			}
+		case gjson.JSON:
+			if text := strings.TrimSpace(part.Get("text").String()); text != "" {
+				texts = append(texts, text)
+			}
+		}
+	}
+	return strings.TrimSpace(strings.Join(texts, "\n"))
+}
+
+// openAIImageBackendRateLimitError 表示免费账号图片生成达到限额。
+type openAIImageBackendRateLimitError struct {
+	ResetsAt time.Time
+}
+
+func (e *openAIImageBackendRateLimitError) Error() string {
+	return fmt.Sprintf("free plan image generation rate limited, resets at %s", e.ResetsAt.Format(time.RFC3339))
+}
+
+// detectOpenAIImageRateLimitResetTime 从 SSE data 中检测图片生成限流信息。
+// 检查 conversation_detail_metadata 中的 blocked_features 或 content 中的 ChatGPTAgentToolRateLimitException。
+func detectOpenAIImageRateLimitResetTime(data []byte) time.Time {
+	// 优先从 conversation_detail_metadata.blocked_features 提取精确重置时间
+	if gjson.GetBytes(data, "type").String() == "conversation_detail_metadata" {
+		for _, feature := range gjson.GetBytes(data, "blocked_features").Array() {
+			if feature.Get("name").String() == "image_gen" {
+				if resetsAfter := feature.Get("resets_after").String(); resetsAfter != "" {
+					if t, err := time.Parse(time.RFC3339Nano, resetsAfter); err == nil {
+						return t
+					}
+					if t, err := time.Parse(time.RFC3339, resetsAfter); err == nil {
+						return t
+					}
+				}
+			}
+		}
+	}
+	return time.Time{}
 }
 
 func collectOpenAIImagePointers(body []byte) []openAIImagePointerInfo {
@@ -1606,21 +2474,36 @@ func resolveOpenAIImageBytes(
 	conversationID string,
 	pointer openAIImagePointerInfo,
 	errorBodyReadLimit int64,
+	timingOptions ...openAIImageBackendTimingOptions,
 ) ([]byte, error) {
 	if normalized := normalizeOpenAIImageBase64(pointer.B64JSON); normalized != "" {
 		return base64.StdEncoding.DecodeString(normalized)
 	}
+	timing := defaultOpenAIImageBackendTimingOptions()
+	if len(timingOptions) > 0 {
+		timing = timingOptions[0].normalized()
+	}
 	if downloadURL := strings.TrimSpace(pointer.DownloadURL); downloadURL != "" {
-		return downloadOpenAIImageBytes(ctx, client, headers, downloadURL, errorBodyReadLimit)
+		return downloadOpenAIImageBytesWithRetry(ctx, client, headers, downloadURL, errorBodyReadLimit, timing, isOpenAIImageConversationDownloadURL(downloadURL))
 	}
 	if strings.TrimSpace(pointer.Pointer) == "" {
 		return nil, fmt.Errorf("image asset is missing pointer, url, and base64 data")
 	}
-	downloadURL, err := fetchOpenAIImageDownloadURL(ctx, client, headers, conversationID, pointer.Pointer, errorBodyReadLimit)
+	downloadURL, err := fetchOpenAIImageDownloadURL(ctx, client, headers, conversationID, pointer.Pointer, errorBodyReadLimit, timing)
 	if err != nil {
 		return nil, err
 	}
-	return downloadOpenAIImageBytes(ctx, client, headers, downloadURL, errorBodyReadLimit)
+	return downloadOpenAIImageBytesWithRetry(ctx, client, headers, downloadURL, errorBodyReadLimit, timing, strings.HasPrefix(strings.TrimSpace(pointer.Pointer), "sediment://"))
+}
+
+func openAIImagePointerNeedsDownload(pointer openAIImagePointerInfo) bool {
+	if normalizeOpenAIImageBase64(pointer.B64JSON) != "" {
+		return false
+	}
+	if isOpenAIImageBase64DataURL(pointer.DownloadURL) {
+		return false
+	}
+	return strings.TrimSpace(pointer.DownloadURL) != "" || strings.TrimSpace(pointer.Pointer) != ""
 }
 
 func normalizeOpenAIImageBase64(raw string) string {
@@ -1634,10 +2517,11 @@ func normalizeOpenAIImageBase64(raw string) string {
 		}
 	}
 	raw = strings.TrimSpace(raw)
-	raw = strings.TrimRight(raw, "=") + strings.Repeat("=", (4-len(raw)%4)%4)
+	raw = strings.TrimRight(raw, "=")
 	if raw == "" {
 		return ""
 	}
+	raw += strings.Repeat("=", (4-len(raw)%4)%4)
 	if _, err := base64.StdEncoding.DecodeString(raw); err != nil {
 		return ""
 	}
@@ -1726,6 +2610,7 @@ func fetchOpenAIImageDownloadURL(
 	conversationID string,
 	pointer string,
 	errorBodyReadLimit int64,
+	timingOptions ...openAIImageBackendTimingOptions,
 ) (string, error) {
 	url := ""
 	allowConversationRetry := false
@@ -1741,44 +2626,110 @@ func fetchOpenAIImageDownloadURL(
 		return "", fmt.Errorf("unsupported image pointer: %s", pointer)
 	}
 
+	timing := defaultOpenAIImageBackendTimingOptions()
+	if len(timingOptions) > 0 {
+		timing = timingOptions[0].normalized()
+	}
+	deadline := time.Now().Add(timing.PollTimeout)
 	var lastErr error
-	for attempt := 0; attempt < 8; attempt++ {
+	for attempt := 1; time.Now().Before(deadline); attempt++ {
 		var result struct {
 			DownloadURL string `json:"download_url"`
 		}
 		resp, err := client.R().
 			SetContext(ctx).
-			SetHeaders(headerToMap(headers)).
+			SetHeaders(headerToMapForOpenAIBackendTarget(headers, url)).
 			SetSuccessResult(&result).
 			Get(url)
+		var retryHeaders http.Header
 		if err != nil {
 			lastErr = err
 		} else if resp.IsSuccessState() && strings.TrimSpace(result.DownloadURL) != "" {
 			return strings.TrimSpace(result.DownloadURL), nil
 		} else {
 			statusErr := newOpenAIImageStatusError(resp, "fetch image download url failed", errorBodyReadLimit)
-			if !allowConversationRetry || !isOpenAIImageTransientConversationNotFoundError(statusErr) {
+			if !isOpenAIImageTransientDownloadURLResolveError(statusErr, allowConversationRetry) {
 				return "", statusErr
 			}
 			lastErr = statusErr
-		}
-		if attempt == 7 {
-			break
-		}
-		timer := time.NewTimer(750 * time.Millisecond)
-		select {
-		case <-ctx.Done():
-			if !timer.Stop() {
-				<-timer.C
+			var typed *openAIImageStatusError
+			if errors.As(statusErr, &typed) && typed != nil {
+				retryHeaders = typed.ResponseHeaders
 			}
-			return "", ctx.Err()
-		case <-timer.C:
+		}
+		sleepFor := openAIImageConversationRetrySleep(attempt, retryHeaders, timing)
+		if ok, sleepErr := sleepOpenAIImageConversationPoll(ctx, deadline, sleepFor); sleepErr != nil {
+			return "", sleepErr
+		} else if !ok {
+			break
 		}
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("fetch image download url failed")
 	}
 	return "", lastErr
+}
+
+func isOpenAIImageConversationDownloadURL(rawURL string) bool {
+	lower := strings.ToLower(strings.TrimSpace(rawURL))
+	return strings.Contains(lower, "/backend-api/conversation/") && strings.Contains(lower, "/download")
+}
+
+func isOpenAIImageTransientDownloadURLResolveError(err error, allowConversationRetry bool) bool {
+	if err == nil {
+		return false
+	}
+	if allowConversationRetry && isOpenAIImageTransientConversationNotFoundError(err) {
+		return true
+	}
+	var statusErr *openAIImageStatusError
+	if errors.As(err, &statusErr) && statusErr != nil {
+		return statusErr.StatusCode == http.StatusTooManyRequests || statusErr.StatusCode >= http.StatusInternalServerError
+	}
+	return isOpenAIImageTransientNetworkError(err)
+}
+
+func isOpenAIImageTransientNetworkError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	var opErr *net.OpError
+	return errors.As(err, &opErr)
+}
+
+func downloadOpenAIImageBytesWithRetry(ctx context.Context, client *req.Client, headers http.Header, downloadURL string, errorBodyReadLimit int64, timing openAIImageBackendTimingOptions, allowConversationRetry bool) ([]byte, error) {
+	timing = timing.normalized()
+	deadline := time.Now().Add(timing.PollTimeout)
+	var lastErr error
+	for attempt := 1; time.Now().Before(deadline); attempt++ {
+		data, err := downloadOpenAIImageBytes(ctx, client, headers, downloadURL, errorBodyReadLimit)
+		if err == nil {
+			return data, nil
+		}
+		if !isOpenAIImageTransientDownloadURLResolveError(err, allowConversationRetry) {
+			return nil, err
+		}
+		lastErr = err
+		var retryHeaders http.Header
+		var statusErr *openAIImageStatusError
+		if errors.As(err, &statusErr) && statusErr != nil {
+			retryHeaders = statusErr.ResponseHeaders
+		}
+		sleepFor := openAIImageConversationRetrySleep(attempt, retryHeaders, timing)
+		if ok, sleepErr := sleepOpenAIImageConversationPoll(ctx, deadline, sleepFor); sleepErr != nil {
+			return nil, sleepErr
+		} else if !ok {
+			break
+		}
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("download image bytes failed")
+	}
+	return nil, lastErr
 }
 
 func downloadOpenAIImageBytes(ctx context.Context, client *req.Client, headers http.Header, downloadURL string, errorBodyReadLimit int64) ([]byte, error) {
@@ -1790,7 +2741,7 @@ func downloadOpenAIImageBytes(ctx context.Context, client *req.Client, headers h
 		downloadHeaders := cloneHTTPHeader(headers)
 		downloadHeaders.Set("Accept", "image/*,*/*;q=0.8")
 		downloadHeaders.Del("Content-Type")
-		request.SetHeaders(headerToMap(downloadHeaders))
+		request.SetHeaders(headerToMapForOpenAIBackendTarget(downloadHeaders, downloadURL))
 	} else {
 		userAgent := strings.TrimSpace(headers.Get("User-Agent"))
 		if userAgent == "" {
@@ -1814,6 +2765,11 @@ func downloadOpenAIImageBytes(ctx context.Context, client *req.Client, headers h
 	return io.ReadAll(io.LimitReader(resp.Body, openAIImageMaxDownloadBytes))
 }
 
+const (
+	openAIImageDiagnosticUpstreamURLHeader   = "x-sub2api-upstream-url"
+	openAIImageDiagnosticUpstreamPhaseHeader = "x-sub2api-upstream-phase"
+)
+
 type openAIImageStatusError struct {
 	StatusCode      int
 	Message         string
@@ -1821,6 +2777,7 @@ type openAIImageStatusError struct {
 	ResponseHeaders http.Header
 	RequestID       string
 	URL             string
+	Phase           string
 }
 
 func (e *openAIImageStatusError) Error() string {
@@ -1834,6 +2791,120 @@ func (e *openAIImageStatusError) Error() string {
 		return fmt.Sprintf("openai image backend request failed: status %d", e.StatusCode)
 	}
 	return "openai image backend request failed"
+}
+
+// ExtractOpenAIImageUpstreamClientError extracts the upstream error message from
+// a non-failover backend/responses image error (typically HTTP 400 from upstream).
+// Returns the message and true if the error is a client-facing upstream error
+// that should be transparently forwarded to the downstream client.
+func ExtractOpenAIImageUpstreamClientError(err error) (string, bool) {
+	msg, _, ok := ExtractOpenAIImageUpstreamClientErrorDetail(err)
+	return msg, ok
+}
+
+func ExtractOpenAIImageUpstreamClientErrorDetail(err error) (string, int, bool) {
+	if err == nil {
+		return "", 0, false
+	}
+	// Try typed openAIImageStatusError first (backend path)
+	var statusErr *openAIImageStatusError
+	if errors.As(err, &statusErr) && statusErr != nil {
+		// Only forward 4xx client errors (not 5xx, not failover-eligible codes)
+		if statusErr.StatusCode < 400 || statusErr.StatusCode >= 500 {
+			return "", 0, false
+		}
+		// Skip failover-eligible codes (401/402/403/429) — those are handled elsewhere
+		switch statusErr.StatusCode {
+		case 401, 402, 403, 429:
+			return "", 0, false
+		}
+		msg := strings.TrimSpace(statusErr.Message)
+		if msg == "" {
+			return "", 0, false
+		}
+		return msg, statusErr.StatusCode, true
+	}
+	// Try "upstream returned status NNN: message" format (responses path)
+	errMsg := err.Error()
+	const prefix = "upstream returned status "
+	if strings.HasPrefix(errMsg, prefix) {
+		rest := strings.TrimSpace(strings.TrimPrefix(errMsg, prefix))
+		statusText := rest
+		if idx := strings.Index(rest, ":"); idx >= 0 {
+			statusText = strings.TrimSpace(rest[:idx])
+		}
+		statusCode, parseErr := strconv.Atoi(statusText)
+		if parseErr != nil || statusCode < 400 || statusCode >= 500 {
+			return "", 0, false
+		}
+		switch statusCode {
+		case 401, 402, 403, 429:
+			return "", 0, false
+		}
+		if idx := strings.Index(errMsg, ": "); idx > 0 {
+			msg := strings.TrimSpace(errMsg[idx+2:])
+			if msg != "" {
+				return msg, statusCode, true
+			}
+		}
+	}
+	return "", 0, false
+}
+
+func normalizeOpenAIImageStatusPhase(fallback string) string {
+	s := strings.ToLower(strings.TrimSpace(fallback))
+	if s == "" {
+		return ""
+	}
+	if strings.Contains(s, "arkose") || strings.Contains(s, "chat-requirements") || strings.Contains(s, "chat requirements") {
+		return "chat_requirements"
+	}
+	if strings.Contains(s, "bootstrap") {
+		return "bootstrap"
+	}
+	if strings.Contains(s, "conversation poll") {
+		return "conversation_poll"
+	}
+	if strings.Contains(s, "prepare conversation") || strings.Contains(s, "conversation request") {
+		return "prepare_conversation"
+	}
+	if strings.Contains(s, "upload references") {
+		return "upload_references"
+	}
+	if strings.Contains(s, "read stream") {
+		return "read_stream"
+	}
+	if strings.Contains(s, "resolve pointers") {
+		return "resolve_pointers"
+	}
+	if strings.Contains(s, "download images") {
+		return "download_images"
+	}
+	if strings.Contains(s, "fetch editable file conversation detail") {
+		return "fetch_editable_file_conversation_detail"
+	}
+	if strings.Contains(s, "fetch editable file download url") {
+		return "fetch_editable_file_download_url"
+	}
+	if strings.Contains(s, "download editable file bytes") {
+		return "download_editable_file_bytes"
+	}
+	if strings.Contains(s, "create upload slot") {
+		return "create_upload_slot"
+	}
+	if strings.Contains(s, "upload image bytes") {
+		return "upload_image_bytes"
+	}
+	if strings.Contains(s, "mark upload complete") {
+		return "mark_upload_complete"
+	}
+	if strings.Contains(s, "fetch image download url") {
+		return "fetch_image_download_url"
+	}
+	if strings.HasSuffix(s, " failed") {
+		s = strings.TrimSpace(strings.TrimSuffix(s, " failed"))
+	}
+	return strings.NewReplacer("-", "_", " ", "_").Replace(s)
 }
 
 func newOpenAIImageStatusError(resp *req.Response, fallback string, errorBodyReadLimit int64) error {
@@ -1881,6 +2952,7 @@ func newOpenAIImageStatusError(resp *req.Response, fallback string, errorBodyRea
 		ResponseHeaders: headers,
 		RequestID:       requestID,
 		URL:             requestURL,
+		Phase:           normalizeOpenAIImageStatusPhase(fallback),
 	}
 }
 

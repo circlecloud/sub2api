@@ -793,6 +793,17 @@ func (f *fakeBatchImageAuthCacheInvalidator) InvalidateAuthCacheByGroupID(_ cont
 	f.groupIDs = append(f.groupIDs, groupID)
 }
 
+func TestBatchImageSubmitRequest_PreservesRequestedSizeBeforeDefault(t *testing.T) {
+	for _, size := range []string{"", " 1k "} {
+		req := validBatchImageSubmitRequest()
+		req.ImageSize = size
+		normalized, err := (&BatchImagePublicService{}).validateSubmitRequest(req)
+		require.NoError(t, err)
+		require.Equal(t, strings.TrimSpace(size), normalized.requestedImageSize)
+		require.Equal(t, "1K", normalized.ImageSize)
+	}
+}
+
 func validBatchImageSubmitRequest() BatchImageSubmitRequest {
 	return BatchImageSubmitRequest{
 		Model:            "gemini-2.5-flash-image",

@@ -75,16 +75,25 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		return
 	}
 	reqModel := modelResult.String()
+	clientRequestModel := clientRequestedModel(c, reqModel)
 	ensureCompositeTargetPlatform(c, apiKey, reqModel)
 	if !openAICompatibleTextTargetAllowed(c, apiKey, reqModel) {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Model is not supported by this OpenAI-compatible endpoint for composite groups")
 		return
 	}
-	if cappedBody, changed, err := applyOpenAIReasoningEffortPolicyForRequest(c, apiKey, body); err != nil {
-		respondOpenAIReasoningEffortPolicyError(c, err, h.errorResponse)
+	reasoningPolicyBody := body
+	imageTask, err := h.prepareChatCompletionsImageTask(c, apiKey, reasoningPolicyBody, reqModel)
+	if err != nil {
+		respondOpenAIImageTaskPreparationError(c, err, h.errorResponse)
 		return
-	} else if changed {
-		body = cappedBody
+	}
+	if imageTask == nil {
+		if cappedBody, changed, err := applyOpenAIReasoningEffortPolicyForRequest(c, apiKey, body); err != nil {
+			respondOpenAIReasoningEffortPolicyError(c, err, h.errorResponse)
+			return
+		} else if changed {
+			body = cappedBody
+		}
 	}
 	reqStream, ok := parseOpenAICompatibleStream(body)
 	if !ok {
@@ -156,6 +165,23 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		return
 	}
 	defer inflightRelease()
+
+	if h.maybeHandleChatCompletionsImageRoute(
+		c,
+		apiKey,
+		subject,
+		subscription,
+		body,
+		reqModel,
+		reqStream,
+		channelMapping,
+		routingStart,
+		&streamStarted,
+		reqLog,
+		imageTask,
+	) {
+		return
+	}
 
 	sessionHash := h.gatewayService.GenerateSessionHash(c, body)
 	promptCacheKey := h.gatewayService.ExtractSessionID(c, body)

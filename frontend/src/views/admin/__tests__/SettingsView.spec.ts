@@ -707,6 +707,13 @@ const baseSettingsResponse = {
   openai_free_model_ids: ["free-a"],
   openai_paid_model_ids: ["paid-a"],
   openai_web_backend_config: {
+    timezone: "America/New_York",
+    prompt_max_length: 1024,
+    poll_timeout_seconds: 300,
+    poll_min_interval_seconds: 10,
+  },
+  openai_image_backend_config: {
+    timezone: "America/New_York",
     prompt_max_length: 1024,
     poll_timeout_seconds: 300,
     poll_min_interval_seconds: 10,
@@ -1020,7 +1027,14 @@ describe("admin SettingsView regression guards", () => {
       openai_usage_probe_method: payload.openai_usage_probe_method ?? "wham",
       openai_free_model_ids: payload.openai_free_model_ids ?? ["free-a"],
       openai_paid_model_ids: payload.openai_paid_model_ids ?? ["paid-a"],
+      openai_image_stream_keepalive_enabled:
+        payload.openai_image_stream_keepalive_enabled ?? true,
+      openai_image_stream_keepalive_interval_seconds:
+        payload.openai_image_stream_keepalive_interval_seconds ?? 10,
+      openai_login_image_request_cooldown_seconds:
+        payload.openai_login_image_request_cooldown_seconds ?? 60,
       openai_web_backend_config: payload.openai_web_backend_config ?? {
+        timezone: "America/New_York",
         prompt_max_length: 1024,
         poll_timeout_seconds: 300,
         poll_min_interval_seconds: 10,

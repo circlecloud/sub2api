@@ -96,7 +96,18 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 	promptCacheKey string,
 	defaultMappedModel string,
 ) (*OpenAIForwardResult, error) {
-	return s.forwardAsChatCompletions(ctx, c, account, body, promptCacheKey, defaultMappedModel, false)
+	return s.forwardAsChatCompletions(ctx, c, account, body, promptCacheKey, defaultMappedModel, false, false)
+}
+
+func (s *OpenAIGatewayService) ForwardAsChatCompletionsWithImageIntent(
+	ctx context.Context,
+	c *gin.Context,
+	account *Account,
+	body []byte,
+	promptCacheKey string,
+	defaultMappedModel string,
+) (*OpenAIForwardResult, error) {
+	return s.forwardAsChatCompletions(ctx, c, account, body, promptCacheKey, defaultMappedModel, false, true)
 }
 
 func (s *OpenAIGatewayService) forwardAsChatCompletions(
@@ -145,7 +156,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 				)
 			}
 		}
-		return s.forwardAsRawChatCompletions(ctx, c, account, body, defaultMappedModel)
+		return s.forwardAsRawChatCompletionsWithImageIntent(ctx, c, account, body, defaultMappedModel, canonicalImageIntent)
 	}
 
 	// Cursor compatibility: some clients send a Responses-shaped body to the
@@ -180,9 +191,9 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 			if err != nil {
 				return nil, err
 			}
-			return s.forwardAsRawChatCompletions(ctx, c, account, chatBody, defaultMappedModel)
+			return s.forwardAsRawChatCompletionsWithImageIntent(ctx, c, account, chatBody, defaultMappedModel, canonicalImageIntent)
 		}
-		return s.forwardAsRawChatCompletions(ctx, c, account, body, defaultMappedModel)
+		return s.forwardAsRawChatCompletionsWithImageIntent(ctx, c, account, body, defaultMappedModel, canonicalImageIntent)
 	}
 	// 上游为 Responses（含 adaptive 下 Responses 形状入站且供应商有原生
 	// Responses 端点）：走下方 Chat Completions ↔ Responses 转换链。
@@ -209,6 +220,11 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	if err := validateGPT61CompatRequest(body, upstreamModel); err != nil {
 		writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, err
+	}
+	if !GroupAllowsImageGeneration(apiKeyGroup(getAPIKeyFromContext(c))) && isOpenAIImageGenerationModel(upstreamModel) {
+		MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalFeatureGate)
+		writeChatCompletionsError(c, http.StatusForbidden, "permission_error", ImageGenerationPermissionMessage())
+		return nil, errors.New("image generation disabled for group")
 	}
 
 	promptCacheKey = strings.TrimSpace(promptCacheKey)
@@ -258,6 +274,24 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		responsesBody, normalizedServiceTier, err = normalizeResponsesBodyServiceTier(responsesBody)
 		if err != nil {
 			return nil, fmt.Errorf("normalize service_tier in responses-shape body: %w", err)
+		}
+		if !GroupAllowsImageGeneration(apiKeyGroup(getAPIKeyFromContext(c))) {
+			policyBody := cloneRequestMapForImageIntent(responsesBody)
+			if changed, blocked := ApplyOpenAIImageGenerationDisabledPolicy(openAIResponsesEndpoint, upstreamModel, policyBody); blocked {
+				MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalFeatureGate)
+				writeChatCompletionsError(c, http.StatusForbidden, "permission_error", ImageGenerationPermissionMessage())
+				return nil, errors.New("image generation disabled for group")
+			} else if changed {
+				responsesBody, err = marshalOpenAIUpstreamJSON(policyBody)
+				if err != nil {
+					return nil, fmt.Errorf("serialize responses-shape image generation policy request: %w", err)
+				}
+			}
+			if IsImageGenerationIntent(openAIResponsesEndpoint, upstreamModel, responsesBody) {
+				MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalFeatureGate)
+				writeChatCompletionsError(c, http.StatusForbidden, "permission_error", ImageGenerationPermissionMessage())
+				return nil, errors.New("image generation disabled for group")
+			}
 		}
 		// Minimal stub populated from the raw body so downstream billing
 		// propagation (ServiceTier, ReasoningEffort) keeps working.
@@ -416,6 +450,12 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	}
 	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
 	if err != nil {
+		if rectifierErr, ok := s.newOpenAIStreamResponseHeaderRectifierTimeoutErrorIfActive(ctx, c, account, err); ok {
+			return nil, rectifierErr
+		}
+		// Transport-level failure (proxy/DNS/TCP/TLS — no HTTP response). Convert to
+		// a failover so the handler switches to a healthy account, and temporarily
+		// unschedule the account on durable faults (e.g. rejected proxy credentials).
 		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
 	}
 	firstByteTracker := trackResponseFirstByte(resp, upstreamStart)
@@ -432,7 +472,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 			if err := s.recoverAgentIdentityTask(ctx, account, expectedTaskID); err != nil {
 				return nil, fmt.Errorf("agent identity task recovery failed: %w", err)
 			}
-			return s.forwardAsChatCompletions(markAgentIdentityTaskRecoveryTried(ctx), c, account, body, promptCacheKey, defaultMappedModel, compatPromptCacheTenantIsolated)
+			return s.forwardAsChatCompletions(markAgentIdentityTaskRecoveryTried(ctx), c, account, body, promptCacheKey, defaultMappedModel, compatPromptCacheTenantIsolated, canonicalImageIntent)
 		}
 		if account.Type == AccountTypeAPIKey &&
 			!account.routesByModel() &&
@@ -462,7 +502,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 			)
 			return s.forwardAsRawChatCompletionsWithImageIntent(ctx, c, account, body, defaultMappedModel, canonicalImageIntent)
 		}
-		if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel); foErr != nil {
+		if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel, canonicalImageIntent); foErr != nil {
 			return nil, foErr
 		}
 		return s.handleChatCompletionsErrorResponse(resp, c, account, billingModel)
@@ -474,7 +514,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	if clientStream {
 		result, handleErr = s.handleChatStreamingResponse(ctx, resp, c, account, originalModel, billingModel, upstreamModel, startTime, len(body), canonicalImageIntent)
 	} else {
-		result, handleErr = s.handleChatBufferedStreamingResponse(resp, c, account, originalModel, billingModel, upstreamModel, startTime)
+		result, handleErr = s.handleChatBufferedStreamingResponse(resp, c, account, originalModel, billingModel, upstreamModel, startTime, canonicalImageIntent)
 	}
 	stampOpenAIResponsesUpstreamEndpoint(c, result)
 
@@ -730,6 +770,7 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 	billingModel string,
 	upstreamModel string,
 	startTime time.Time,
+	canonicalImageIntent bool,
 ) (*OpenAIForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
 
@@ -781,9 +822,18 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 			writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", clientMsg)
 			return nil, fmt.Errorf("openai cyber_policy: %s", msg)
 		}
-		message := openAICompatFailedResponseMessage(finalResponse)
-		if openAIStreamFailedEventShouldFailover(payload, message) {
-			return nil, s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, payload, message, upstreamModel, resp.Header)
+		if !explicitHandled && openAIStreamFailedEventShouldFailover(payload, message) {
+			return nil, s.newOpenAIStreamFailoverErrorWithModelAndImageIntent(
+				c,
+				account,
+				false,
+				requestID,
+				payload,
+				message,
+				upstreamModel,
+				openAIImageIntentBoundary{known: true, value: canonicalImageIntent},
+				resp.Header,
+			)
 		}
 		if !explicitHandled {
 			message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payload, message)
@@ -904,6 +954,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 	upstreamModel string,
 	startTime time.Time,
 	requestBodyLen int,
+	canonicalImageIntent bool,
 ) (*OpenAIForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
 	writeStreamHeaders := s.newStreamHeaderWriter(c, resp.Header)
@@ -1076,12 +1127,40 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			if strings.TrimSpace(event.Type) == "error" {
 				shouldFailover = openAIStreamErrorEventShouldFailover(payloadBytes, message)
 			}
-			if !clientOutputStarted && shouldFailover {
-				streamFailoverErr = s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, payloadBytes, message, upstreamModel, resp.Header)
+			if !explicitHandled && !clientOutputAlreadyStarted && shouldFailover {
+				// 仅首个语义输出前允许切号；同时保留初始响应头和 canonical image intent，
+				// 供最终 attempt 结算 rate-limit 与图片 cooldown 副作用。
+				streamFailoverErr = s.newOpenAIStreamFailoverErrorWithModelAndImageIntent(
+					c,
+					account,
+					false,
+					requestID,
+					payloadBytes,
+					message,
+					upstreamModel,
+					openAIImageIntentBoundary{known: true, value: canonicalImageIntent},
+					resp.Header,
+				)
 				return true
 			}
-			s.handleOpenAIStreamTerminalAccountSideEffects(c, account, payloadBytes, message, resp.Header, upstreamModel)
-			message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payloadBytes, message)
+			openAI429EffectHandled := false
+			if !explicitHandled && clientOutputAlreadyStarted {
+				openAI429EffectHandled = s.finalizeOpenAIStream429AccountEffectAfterOutput(
+					c,
+					account,
+					resp.Header,
+					payloadBytes,
+					message,
+					openAIImageIntentBoundary{known: true, value: canonicalImageIntent},
+					upstreamModel,
+				)
+			}
+			if !explicitHandled {
+				if !openAI429EffectHandled {
+					s.handleOpenAIStreamTerminalAccountSideEffects(c, account, payloadBytes, message, resp.Header, upstreamModel)
+				}
+				message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, streamErrorKind, payloadBytes, message)
+			}
 			defaultStatus, defaultErrType, defaultMsg := http.StatusBadGateway, "upstream_error", message
 			// 统一走语义状态推断 + body 归一化（与 /v1/responses 路径一致），
 			// 使按错误码配置的透传规则可命中。
@@ -1289,10 +1368,11 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		keepaliveInterval = time.Duration(s.cfg.Gateway.StreamKeepaliveInterval) * time.Second
 	}
 
-	// No keepalive: fast synchronous path
-	if streamInterval <= 0 && keepaliveInterval <= 0 {
+	// No data interval / keepalive / rectifier: fast synchronous path
+	if streamInterval <= 0 && keepaliveInterval <= 0 && firstEventCh == nil {
 		var parser openAICompatSSEFrameParser
 		for scanner.Scan() {
+			stopFirstEventGate()
 			line := scanner.Text()
 			frame, ok := parser.AddLine(line)
 			if !ok {
@@ -1349,6 +1429,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		defer close(events)
 		for scanner.Scan() {
 			atomic.StoreInt64(&lastReadAt, time.Now().UnixNano())
+			stopFirstEventGate()
 			if !sendEvent(scanEvent{line: scanner.Text()}) {
 				return
 			}

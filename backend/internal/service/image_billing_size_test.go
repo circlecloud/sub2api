@@ -6,6 +6,38 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestApplyImageBillingResolution_InputCaptureAndLegacyCompatibility(t *testing.T) {
+	for _, captured := range []bool{false, true} {
+		for _, tier := range []string{"1K", "2K", "4K"} {
+			openAI := &OpenAIForwardResult{ImageCount: 1, ImageSize: tier, imageInputSizeCaptured: captured}
+			forward := &ForwardResult{ImageCount: 1, ImageSize: tier, imageInputSizeCaptured: captured}
+			for i := 0; i < 2; i++ {
+				ApplyOpenAIImageBillingResolution(openAI)
+				ApplyForwardImageBillingResolution(forward)
+				wantInput := tier
+				if captured || tier == "2K" {
+					wantInput = ""
+				}
+				require.Equal(t, wantInput, openAI.ImageInputSize)
+				require.Equal(t, wantInput, forward.ImageInputSize)
+				require.Empty(t, openAI.ImageOutputSize)
+				require.Empty(t, forward.ImageOutputSize)
+			}
+		}
+	}
+	// A legacy caller with only output metadata also stays unknown on the second pass.
+	openAI := &OpenAIForwardResult{ImageCount: 1, ImageOutputSizes: []string{"4096x4096"}}
+	forward := &ForwardResult{ImageCount: 1, ImageOutputSizes: []string{"4096x4096"}}
+	for i := 0; i < 2; i++ {
+		ApplyOpenAIImageBillingResolution(openAI)
+		ApplyForwardImageBillingResolution(forward)
+		require.Empty(t, openAI.ImageInputSize)
+		require.Empty(t, forward.ImageInputSize)
+		require.Equal(t, "4K", openAI.ImageSize)
+		require.Equal(t, "4K", forward.ImageSize)
+	}
+}
+
 func TestClassifyImageBillingTier(t *testing.T) {
 	tests := []struct {
 		name     string

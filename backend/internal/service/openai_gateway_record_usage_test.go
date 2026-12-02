@@ -1996,6 +1996,53 @@ func TestOpenAIGatewayServiceRecordUsage_FallsBackToUpstreamModelWhenRequestedMo
 	require.Equal(t, expectedCost.ActualCost, userRepo.lastAmount)
 }
 
+func TestOpenAIGatewayServiceRecordUsage_ImageOnlyResponsesWithoutImageFallsBackToUpstreamTokenBilling(t *testing.T) {
+	usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+	userRepo := &openAIRecordUsageUserRepoStub{}
+	subRepo := &openAIRecordUsageSubRepoStub{}
+	svc := newOpenAIRecordUsageServiceForTest(usageRepo, userRepo, subRepo, nil)
+	svc.billingService = NewBillingService(svc.cfg, &PricingService{pricingData: map[string]*LiteLLMModelPricing{
+		"gpt-image-2": {
+			OutputCostPerImage: 0.04,
+			Mode:               "image_generation",
+		},
+		"gpt-5.4-mini": {
+			InputCostPerToken:  1e-6,
+			OutputCostPerToken: 2e-6,
+			Mode:               "chat",
+		},
+	}})
+	usage := OpenAIUsage{InputTokens: 100, OutputTokens: 50}
+	expectedCost, err := svc.billingService.CalculateCost("gpt-5.4-mini", UsageTokens{
+		InputTokens:  100,
+		OutputTokens: 50,
+	}, 1.1)
+	require.NoError(t, err)
+	require.True(t, expectedCost.ActualCost > 0)
+
+	err = svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+		Result: &OpenAIForwardResult{
+			RequestID:     "resp_image_intent_text_only_token_billing",
+			Model:         "gpt-image-2",
+			UpstreamModel: "gpt-5.4-mini",
+			Usage:         usage,
+			Duration:      time.Second,
+		},
+		APIKey:  &APIKey{ID: 10},
+		User:    &User{ID: 20},
+		Account: &Account{ID: 30},
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, usageRepo.lastLog)
+	require.Zero(t, usageRepo.lastLog.ImageCount)
+	require.NotNil(t, usageRepo.lastLog.BillingMode)
+	require.Equal(t, string(BillingModeToken), *usageRepo.lastLog.BillingMode)
+	require.InDelta(t, expectedCost.ActualCost, usageRepo.lastLog.ActualCost, 1e-12)
+	require.InDelta(t, expectedCost.TotalCost, usageRepo.lastLog.TotalCost, 1e-12)
+	require.InDelta(t, expectedCost.ActualCost, userRepo.lastAmount, 1e-12)
+}
+
 func TestOpenAIGatewayServiceRecordUsage_ChannelMappedDoesNotOverrideBillingModelWhenUnmapped(t *testing.T) {
 	usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
 	userRepo := &openAIRecordUsageUserRepoStub{}
@@ -2385,6 +2432,43 @@ func TestOpenAIGatewayServiceRecordUsage_EmptyImageSizeDefaultsBeforeBillingAndP
 	require.InDelta(t, 0.62, usageRepo.lastLog.ActualCost, 1e-12)
 	require.NotNil(t, usageRepo.lastLog.BillingMode)
 	require.Equal(t, string(BillingModeImage), *usageRepo.lastLog.BillingMode)
+}
+
+func TestOpenAIGatewayServiceRecordUsage_CapturedImageSizeSurvivesResolution(t *testing.T) {
+	for _, size := range []string{"", "auto", "1024x1024"} {
+		t.Run(size, func(t *testing.T) {
+			usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+			svc := newOpenAIRecordUsageServiceForTest(usageRepo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
+			price := 0.44
+			groupID := int64(1202)
+			result := openAIImageResultToForwardResult(nil, &OpenAIImageResult{
+				RequestID: "captured_image_size", Model: "gpt-image-2", ImageCount: 2,
+				ImageInputSize: size, imageInputSizeCaptured: true,
+				ImageSize: "4K", ImageOutputSizes: []string{"1536x1024", "4096x4096"},
+				Usage: OpenAIUsage{InputTokens: 10, OutputTokens: 20},
+			})
+			ApplyOpenAIImageBillingResolution(result)
+			require.NoError(t, svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+				Result: result,
+				APIKey: &APIKey{ID: 11202, GroupID: &groupID, Group: &Group{ID: groupID, RateMultiplier: 1.5, ImagePrice4K: &price}},
+				User:   &User{ID: 21202}, Account: &Account{ID: 31202},
+			}))
+			log := usageRepo.lastLog
+			require.NotNil(t, log)
+			if size == "" {
+				require.Nil(t, log.ImageInputSize)
+			} else {
+				require.Equal(t, size, *log.ImageInputSize)
+			}
+			require.Equal(t, "1536x1024", *log.ImageOutputSize)
+			require.Equal(t, "4K", *log.ImageSize)
+			require.Equal(t, 2, log.ImageCount)
+			require.Equal(t, map[string]int{"2K": 1, "4K": 1}, log.ImageSizeBreakdown)
+			require.InDelta(t, 0.88, log.TotalCost, 1e-12)
+			require.InDelta(t, 1.32, log.ActualCost, 1e-12)
+			require.InDelta(t, 1.5, log.RateMultiplier, 1e-12)
+		})
+	}
 }
 
 func TestOpenAIGatewayServiceRecordUsage_OutputImageSizeWinsBeforeBillingAndPersistence(t *testing.T) {
@@ -3077,7 +3161,7 @@ func newCompositeKiroChannelPricingResolverForTest(t *testing.T, groupID int64, 
 		PerRequestPrice: &price,
 	}
 	cache.channelByGroupID[groupID] = &Channel{ID: groupID, Status: StatusActive}
-	cache.groupPlatform[groupID] = ""
+	cache.groupPlatform[groupID] = platform
 	cache.loadedAt = time.Now()
 	cs := &ChannelService{}
 	cs.cache.Store(cache)
@@ -3585,4 +3669,54 @@ func TestOpenAIGatewayServiceRecordUsage_ServiceTierNeverRaisedByUpstreamRespons
 	baseCost, calcErr := svc.billingService.CalculateCost("gpt-5.4", UsageTokens{InputTokens: 100, OutputTokens: 50}, 1.0)
 	require.NoError(t, calcErr)
 	require.InDelta(t, baseCost.TotalCost, usageRepo.lastLog.TotalCost, 1e-10)
+}
+func TestOpenAIGatewayServiceRecordUsage_ImageBillingUsesSizeParameterTier(t *testing.T) {
+	price2K := 0.15
+	price4K := 0.30
+	groupID := int64(13)
+
+	for _, tc := range []struct {
+		name      string
+		imageSize string
+		wantCost  float64
+	}{
+		{name: "maps 1792x1024 to 2K", imageSize: "1792*1024", wantCost: 0.15},
+		{name: "maps 1152x2048 to 2K", imageSize: "1152x2048", wantCost: 0.15},
+		{name: "maps 2048x2048 to 2K", imageSize: "2048x2048", wantCost: 0.15},
+		{name: "maps 4096x4096 to 4K", imageSize: "4096x4096", wantCost: 0.30},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+			userRepo := &openAIRecordUsageUserRepoStub{}
+			subRepo := &openAIRecordUsageSubRepoStub{}
+			svc := newOpenAIRecordUsageServiceForTest(usageRepo, userRepo, subRepo, nil)
+
+			err := svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+				Result: &OpenAIForwardResult{
+					RequestID:  "resp_image_size_tier_" + tc.imageSize,
+					Model:      "gpt-image-2",
+					ImageCount: 1,
+					ImageSize:  tc.imageSize,
+					Duration:   time.Second,
+				},
+				APIKey: &APIKey{
+					ID:      1009,
+					GroupID: i64p(groupID),
+					Group: &Group{
+						ID:             groupID,
+						RateMultiplier: 1.0,
+						ImagePrice2K:   &price2K,
+						ImagePrice4K:   &price4K,
+					},
+				},
+				User:    &User{ID: 2009},
+				Account: &Account{ID: 3009},
+			})
+
+			require.NoError(t, err)
+			require.NotNil(t, usageRepo.lastLog)
+			require.InDelta(t, tc.wantCost, usageRepo.lastLog.TotalCost, 1e-12)
+			require.InDelta(t, tc.wantCost, usageRepo.lastLog.ActualCost, 1e-12)
+		})
+	}
 }

@@ -2108,6 +2108,64 @@ func TestForwardGrokResponsesAgentMessage(t *testing.T) {
 	}
 }
 
+func TestForwardGrokImageInputSizeCapture(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, responses := range []bool{false, true} {
+		for _, size := range []string{"", "auto", "1024x1024"} {
+			for _, outputSize := range []string{"", "1536x1024"} {
+				t.Run(fmt.Sprintf("responses=%v/input=%s/output=%s", responses, size, outputSize), func(t *testing.T) {
+					payload := map[string]any{"model": "grok-imagine-image", "prompt": "draw a cat"}
+					if size != "" {
+						payload["size"] = size
+					}
+					output := map[string]any{"url": "https://images.test/cat.png"}
+					if outputSize != "" {
+						output["size"] = outputSize
+					}
+					response := map[string]any{"data": []any{output}}
+					path := "/v1/images/generations"
+					if responses {
+						payload["model"] = "grok"
+						payload["input"] = "draw a cat"
+						payload["tools"] = []any{map[string]any{"type": "image_generation", "size": size}}
+						if size != "" {
+							payload["size"] = "2048x2048"
+						}
+						output["type"] = "image_generation_call"
+						output["result"] = "aW1hZ2U="
+						response = map[string]any{"id": "resp_image", "output": []any{output}, "usage": map[string]any{"input_tokens": 2, "output_tokens": 1}}
+						path = "/v1/responses"
+					}
+					body, err := json.Marshal(payload)
+					require.NoError(t, err)
+					responseBody, err := json.Marshal(response)
+					require.NoError(t, err)
+					c, _ := gin.CreateTestContext(httptest.NewRecorder())
+					c.Request = httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+					account := &Account{ID: 65, Platform: PlatformGrok, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "api-key", "base_url": "https://api.x.ai/v1"}}
+					upstream := &httpUpstreamRecorder{resp: &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(bytes.NewReader(responseBody))}}
+					svc := &OpenAIGatewayService{httpUpstream: upstream}
+					var result *OpenAIForwardResult
+					if responses {
+						result, err = svc.forwardGrokResponses(context.Background(), c, account, body, "grok", false, time.Now())
+					} else {
+						result, err = svc.ForwardGrokMedia(context.Background(), c, account, GrokMediaEndpointImagesGenerations, "", body, "application/json")
+					}
+					require.NoError(t, err)
+					require.Equal(t, size, result.ImageInputSize)
+					require.True(t, result.imageInputSizeCaptured)
+					require.Equal(t, 1, result.ImageCount)
+					if outputSize == "" {
+						require.Empty(t, result.ImageOutputSizes)
+					} else {
+						require.Equal(t, []string{outputSize}, result.ImageOutputSizes)
+					}
+				})
+			}
+		}
+	}
+}
+
 func TestForwardGrokResponsesAPIKeyUsesXAIResponses(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

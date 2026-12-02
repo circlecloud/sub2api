@@ -78,6 +78,7 @@ type openAIChatGPTLimitProgress struct {
 func probeOpenAIChatGPTInit(ctx context.Context, client *req.Client, headers http.Header) (*openAIChatGPTInitResponse, error) {
 	return probeOpenAIChatGPTInitWithOffset(ctx, client, headers, -480)
 }
+
 func probeOpenAIChatGPTInitWithOffset(ctx context.Context, client *req.Client, headers http.Header, offsetMinutes int) (*openAIChatGPTInitResponse, error) {
 	if client == nil {
 		return nil, fmt.Errorf("chatgpt init probe client is required")

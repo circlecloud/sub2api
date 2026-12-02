@@ -17,6 +17,20 @@ import (
 	"github.com/tidwall/sjson"
 )
 
+// validateOutboundURL 按 security.url_allowlist 策略校验网关主动连接的出站 URL。
+// 图片下载还会独立拒绝私网目的地，不受此处 AllowPrivateHosts 配置影响。
+func (s *OpenAIGatewayService) validateOutboundURL(raw string) (string, error) {
+	allowHTTP := s != nil && s.cfg != nil && s.cfg.Security.URLAllowlist.AllowInsecureHTTP
+	if s == nil || s.cfg == nil || !s.cfg.Security.URLAllowlist.Enabled {
+		return urlvalidator.ValidateURLFormat(raw, allowHTTP)
+	}
+	return urlvalidator.ValidateHTTPURL(raw, allowHTTP, urlvalidator.ValidationOptions{
+		AllowedHosts:     s.cfg.Security.URLAllowlist.UpstreamHosts,
+		RequireAllowlist: true,
+		AllowPrivate:     s.cfg.Security.URLAllowlist.AllowPrivateHosts,
+	})
+}
+
 // AccountExtraImagesURLToB64JSON 是账户 extra 中的开关键。开启后，Images 端点的非流式响应里
 // b64_json 缺失或为空但 url 非空的图片项，由网关下载 url 内容并以 base64 回填到 b64_json。
 const AccountExtraImagesURLToB64JSON = "images_url_to_b64_json"

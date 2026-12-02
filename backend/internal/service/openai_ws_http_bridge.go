@@ -460,6 +460,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	payload []byte,
 	payloadBytes int,
 	originalModel string,
+	imageIntent bool,
 	imageBillingModel string,
 	imageSizeTier string,
 	imageInputSize string,
@@ -664,8 +665,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			if shouldFailover && (turn == 1 || resp.StatusCode == http.StatusTooManyRequests) {
 				return nil, newOpenAIUpstreamFailoverError(resp.StatusCode, resp.Header, respBody, upstreamMsg, false)
 			}
-		} else if shouldFailover && (turn == 1 || resp.StatusCode == http.StatusTooManyRequests) {
-			return nil, s.handleFailoverErrorResponsePassthrough(ctx, resp, c, account, body, respBody)
+			return nil, s.handleFailoverErrorResponsePassthrough(ctx, resp, c, account, body, respBody, imageIntent)
 		}
 		if account.Platform != PlatformGrok && (shouldFailover || shouldCooldownOpenAITransientUpstreamError(resp.StatusCode, respBody)) {
 			s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, actualModel)
@@ -922,12 +922,24 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 				if account.Platform == PlatformGrok {
 					return nil, newOpenAIUpstreamFailoverError(statusCode, resp.Header, upstreamMessage, errMessage, false)
 				}
-				return nil, s.newOpenAIStreamFailoverErrorWithModel(c, account, true, resp.Header.Get("x-request-id"), upstreamMessage, errMessage, mappedModel, resp.Header)
 			}
-			if account.Platform != PlatformGrok && !failureAccountSideEffectsApplied {
-				if eventType == "response.failed" || (!officialOpenAIResponses && shouldFailover && !requestScopedCapacity) {
-					failureAccountSideEffectsApplied = s.handleOpenAIWSFailureAccountSideEffects(ctx, account, mappedModel, resp.Header, upstreamMessage)
-				}
+			requestScopedCapacity := isOpenAIUpstreamCapacityShedEvent(upstreamMessage)
+			if !wroteDownstream && !clientDisconnected && shouldFailover && (turn == 1 || statusCode == http.StatusTooManyRequests) {
+				return resultWithUsage(), s.newOpenAIStreamFailoverErrorWithModelAndImageIntent(
+					c,
+					account,
+					true,
+					resp.Header.Get("x-request-id"),
+					upstreamMessage,
+					errMessage,
+					mappedModel,
+					openAIImageIntentBoundary{known: true, value: imageIntent},
+					resp.Header,
+				)
+			}
+			if account.Platform != PlatformGrok && !failureAccountSideEffectsApplied &&
+				!officialOpenAIResponses && shouldFailover && !requestScopedCapacity {
+				failureAccountSideEffectsApplied = s.handleOpenAIWSFailureAccountSideEffects(ctx, account, mappedModel, resp.Header, upstreamMessage)
 			}
 			if wroteDownstream && requestScopedCapacity && !capacityFailoverSuppressedLogged {
 				logOpenAICapacityFailoverSuppressed(ctx, account, "ws_http_bridge", resp.Header.Get("x-request-id"), eventType)

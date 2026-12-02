@@ -251,8 +251,29 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 			account.ProxyID != nil && account.Proxy != nil,
 		)
 		var dialErr *openAIWSDialError
-		if errors.As(err, &dialErr) && dialErr != nil && dialErr.StatusCode == http.StatusTooManyRequests {
-			s.persistOpenAIWSRateLimitSignal(ctx, account, dialErr.ResponseHeaders, nil, "rate_limit_exceeded", "rate_limit_error", strings.TrimSpace(err.Error()), mappedModel)
+		if errors.As(err, &dialErr) && dialErr != nil && dialErr.StatusCode == 0 {
+			if errors.Is(err, context.Canceled) {
+				return nil, err
+			}
+			failoverErr := s.newOpenAITransportFailoverError(ctx, account, err, wsURL)
+			failoverErr.Phase = classifyOpenAIWSAcquireError(dialErr)
+			return nil, failoverErr
+		}
+		if dialErr != nil && dialErr.StatusCode == http.StatusTooManyRequests {
+			upstreamErrorEffect = s.persistOpenAIWSRateLimitSignal(upstreamErrorEffect, ctx, account, dialErr.ResponseHeaders, dialErr.ResponseBody, "rate_limit_exceeded", "rate_limit_error", strings.TrimSpace(err.Error()), mappedModel, imageIntent)
+		}
+		if dialErr != nil && openAIWSImageRateLimitIntent(account, dialErr.StatusCode, dialErr.ResponseBody, imageIntent) && s.shouldFailoverUpstreamError(dialErr.StatusCode) {
+			retryableOnSameAccount := ShouldRetryFailoverOnSameAccount(account, dialErr.StatusCode) &&
+				!upstreamErrorEffect.AccountStateChanged && !s.isOpenAIAccountRequestRuntimeBlocked(account, mappedModel)
+			return nil, upstreamErrorEffect.attachTo(&UpstreamFailoverError{
+				Origin:                 gatewayFailureOriginFromError(err, GatewayFailureOriginUpstream),
+				StatusCode:             dialErr.StatusCode,
+				ResponseBody:           append([]byte(nil), dialErr.ResponseBody...),
+				ResponseHeaders:        cloneHeader(dialErr.ResponseHeaders),
+				Phase:                  classifyOpenAIWSAcquireError(dialErr),
+				Cause:                  err,
+				RetryableOnSameAccount: retryableOnSameAccount,
+			})
 		}
 		return nil, wrapOpenAIWSFallback(classifyOpenAIWSAcquireError(err), err)
 	}
@@ -762,6 +783,21 @@ readLoop:
 			// error 事件后连接不再可复用，避免回池后污染下一请求。
 			lease.MarkBroken()
 			if !wroteDownstream && canFallback {
+				statusCode := openAIWSErrorHTTPStatusFromRaw(errCodeRaw, errTypeRaw)
+				if fallbackReason == "upstream_rate_limited" {
+					statusCode = http.StatusTooManyRequests
+				}
+				if openAIWSImageRateLimitIntent(account, statusCode, message, imageIntent) {
+					retryableOnSameAccount := ShouldRetryFailoverOnSameAccount(account, statusCode) &&
+						!upstreamErrorEffect.AccountStateChanged && !s.isOpenAIAccountRequestRuntimeBlocked(account, mappedModel)
+					return nil, upstreamErrorEffect.attachTo(&UpstreamFailoverError{
+						StatusCode:             statusCode,
+						ResponseBody:           append([]byte(nil), message...),
+						ResponseHeaders:        cloneHeader(lease.HandshakeHeaders()),
+						Phase:                  fallbackReason,
+						RetryableOnSameAccount: retryableOnSameAccount,
+					})
+				}
 				return nil, wrapOpenAIWSFallback(fallbackReason, errors.New(errMsg))
 			}
 			statusCode := openAIWSErrorHTTPStatusFromRaw(errCodeRaw, errTypeRaw)

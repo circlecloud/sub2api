@@ -15,6 +15,30 @@ func newGroupExtraSQLMock(t *testing.T) (*sql.DB, sqlmock.Sqlmock) {
 	return db, mock
 }
 
+func TestHydrateGroupExtrasBatchNormalizesAndFallsBackToShadowColumn(t *testing.T) {
+	db, mock := newGroupExtraSQLMock(t)
+	mock.ExpectQuery(`SELECT id, extra, subscription_concurrency FROM groups WHERE id IN`).
+		WithArgs(int64(1), int64(2)).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "extra", "subscription_concurrency"}).
+			AddRow(1, []byte(`{"image_token_billing_enabled":true,"subscription":{"reset_type":"calendar","concurrency":8,"future":true,"usable_group_ids":[7,8]}}`), 3).
+			AddRow(2, []byte(`{"future_top":"keep"}`), 5))
+
+	groups := []*service.Group{{ID: 1, SubscriptionConcurrency: 3}, {ID: 2, SubscriptionConcurrency: 5}}
+	require.NoError(t, hydrateGroupExtras(context.Background(), db, groups...))
+	require.Equal(t, domain.SubscriptionResetTypeCalendar, groups[0].SubscriptionResetType())
+	require.Equal(t, 8, groups[0].SubscriptionConcurrencyValue())
+	require.True(t, groups[0].IsImageTokenBillingEnabled())
+	require.Equal(t, []int64{7, 8}, groups[0].Extra.Subscription.UsableGroupIDs)
+	require.False(t, groups[1].IsImageTokenBillingEnabled())
+	require.Equal(t, domain.SubscriptionResetTypeRequest, groups[1].SubscriptionResetType())
+	require.Equal(t, 5, groups[1].SubscriptionConcurrencyValue())
+
+	raw, err := json.Marshal(groups[1].Extra)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"future_top":"keep","subscription":{"reset_type":"request","concurrency":5}}`, string(raw))
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
 func TestHydrateGroupExtrasUpdatesEveryDuplicateGroupInstance(t *testing.T) {
 	db, mock := newGroupExtraSQLMock(t)
 	mock.ExpectQuery(`SELECT id, extra, subscription_concurrency FROM groups WHERE id IN`).
@@ -66,6 +90,18 @@ func TestGroupExtraWritesFailClearlyBeforeMigration(t *testing.T) {
 			require.ErrorContains(t, err, "apply database migrations before starting this version")
 			require.NoError(t, mock.ExpectationsWereMet())
 		})
+	}
+}
+
+func TestMergeGroupManagedExtraImageTokenBillingArguments(t *testing.T) {
+	for _, enabled := range []bool{true, false} {
+		db, mock := newGroupExtraSQLMock(t)
+		group := &service.Group{ID: 12, Extra: domain.GroupExtra{ImageTokenBillingEnabled: &enabled}}
+		mock.ExpectExec(`UPDATE groups[\s\S]*CASE WHEN \$6::boolean IS NULL[\s\S]*jsonb_build_object\('image_token_billing_enabled', \$6::boolean\)`).
+			WithArgs(int64(12), "request", 0, false, nil, enabled).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		require.NoError(t, mergeGroupManagedExtra(context.Background(), db, group))
+		require.NoError(t, mock.ExpectationsWereMet())
 	}
 }
 

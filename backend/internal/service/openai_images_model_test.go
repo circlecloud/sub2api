@@ -22,7 +22,7 @@ func TestOpenAIImagesResponsesDriverAndImageModels(t *testing.T) {
 			t.Setenv("SUB2API_IMAGES_MAIN_MODEL", override)
 			driver := strings.TrimSpace(override)
 			if driver == "" {
-				driver = "gpt-5.6-luna"
+				driver = "gpt-6-luna"
 			}
 			for _, model := range []string{"gpt-image-2", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gpt-image-2.5-flare-2026-09-08"} {
 				for _, quality := range []string{"xhigh", "max", "auto"} {
@@ -54,6 +54,48 @@ func TestOpenAIImagesResponsesDriverAndImageModels(t *testing.T) {
 			require.False(t, normalizeOpenAIResponsesImageOnlyModel(req))
 			require.Equal(t, "gpt-6-astra", req["model"])
 		})
+	}
+}
+
+func TestOpenAIImageResponsesModelMappingDefaults(t *testing.T) {
+	defaults := DefaultOpenAIImageResponsesModelMappingConfig()
+	require.Empty(t, defaults.DefaultModel)
+	require.Empty(t, defaults.ModelMapping)
+
+	cfg := NormalizeOpenAIImageResponsesModelMappingConfig(OpenAIImageResponsesModelMappingConfig{
+		DefaultModel: "  ",
+		ModelMapping: map[string]string{"gpt-image-2": "  "},
+	})
+	require.Empty(t, cfg.DefaultModel)
+	require.Empty(t, cfg.ModelMapping["gpt-image-2"])
+	require.Equal(t, openAIImagesResponsesMainModel, resolveOpenAIImageResponsesMainModelFromConfig(cfg, "gpt-image-2"))
+
+	var settings *SettingService
+	model, err := settings.ResolveOpenAIImageResponsesMainModel(context.Background(), "gpt-image-2")
+	require.NoError(t, err)
+	require.Equal(t, "gpt-6-luna", model)
+
+	for _, requested := range []string{"", "gpt-image-2"} {
+		require.Equal(t, "gpt-6-luna", resolveOpenAIImageResponsesMainModelFromConfig(OpenAIImageResponsesModelMappingConfig{}, requested))
+	}
+
+	configured := OpenAIImageResponsesModelMappingConfig{
+		DefaultModel: " gpt-5.4-mini ",
+		ModelMapping: map[string]string{
+			"gpt-image-2":  " gpt-5.5 ",
+			"gpt-image-*":  "gpt-5.6-sol",
+			"empty-target": " ",
+		},
+	}
+	for requested, want := range map[string]string{
+		"":             "gpt-5.4-mini",
+		"unmapped":     "gpt-5.4-mini",
+		"gpt-image-2":  "gpt-5.5",
+		"gpt-image-1":  "gpt-5.6-sol",
+		"empty-target": "gpt-6-luna",
+	} {
+		require.Equal(t, want, resolveOpenAIImageResponsesMainModelFromConfig(configured, requested))
+		require.Equal(t, want, resolveOpenAIImageResponsesMainModelFromConfig(NormalizeOpenAIImageResponsesModelMappingConfig(configured), requested))
 	}
 }
 

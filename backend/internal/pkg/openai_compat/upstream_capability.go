@@ -71,6 +71,19 @@ func NormalizeResponsesSupportMode(mode string) ResponsesSupportMode {
 	}
 }
 
+// ShouldProbeResponsesSupport 判断账号是否仍需自动探测 Responses 能力。
+//
+// 只有 auto（包括缺失、类型错误或非法值归一化后的 auto）需要探测。两个 force
+// 模式已经明确指定路由，探测结果不会参与有效能力判定，因此跳过探测，避免产生
+// 无意义的上游请求并覆盖已有的自动探测标记。
+func ShouldProbeResponsesSupport(extra map[string]any) bool {
+	if extra == nil {
+		return true
+	}
+	mode, _ := extra[ExtraKeyResponsesMode].(string)
+	return NormalizeResponsesSupportMode(mode) == ResponsesSupportModeAuto
+}
+
 // ResolveResponsesSupport 从账号的 extra map 中读取手动覆盖模式与探测标记。
 //
 // 标记缺失或类型不匹配时返回 ResponsesSupportUnknown——调用方应按

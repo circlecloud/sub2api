@@ -50,6 +50,46 @@ func TestBatchImageRepository_CreateJobAndDuplicates(t *testing.T) {
 	require.True(t, errors.Is(err, service.ErrBatchImageJobExists))
 }
 
+func TestBatchImageRepository_LogSizesFromLifecycleEvents(t *testing.T) {
+	ctx := context.Background()
+	repo := newBatchImageRepositoryWithSQL(testTx(t))
+	batchID := batchImageTestID(t, "log_sizes")
+	_, err := repo.CreateBatchImageJob(ctx, service.CreateBatchImageJobParams{
+		BatchID: batchID, UserID: 1001, Provider: service.BatchImageProviderGeminiAPI,
+		Model: "gemini-2.5-flash-image", ItemCount: 1,
+	})
+	require.NoError(t, err)
+	input, output, err := repo.GetBatchImageLogSizes(ctx, batchID)
+	require.NoError(t, err)
+	require.Empty(t, input)
+	require.Empty(t, output)
+	require.NoError(t, repo.AppendBatchImageEvent(ctx, batchID, "upload_started", map[string]any{"image_input_size": ""}))
+	require.NoError(t, repo.AppendBatchImageEvent(ctx, batchID, "upload_started", map[string]any{"image_input_size": "1K"}))
+	require.NoError(t, repo.AppendBatchImageEvent(ctx, batchID, "indexing_completed", map[string]any{"image_output_size": "1024x1024"}))
+	require.NoError(t, repo.AppendBatchImageEvent(ctx, batchID, "indexing_completed", map[string]any{"image_output_size": "2048x1024"}))
+	input, output, err = repo.GetBatchImageLogSizes(ctx, batchID)
+	require.NoError(t, err)
+	require.Empty(t, input)
+	require.Equal(t, "2048x1024", output)
+	otherID := batchImageTestID(t, "other_log_sizes")
+	_, err = repo.CreateBatchImageJob(ctx, service.CreateBatchImageJobParams{
+		BatchID: otherID, UserID: 1001, Provider: service.BatchImageProviderVertex,
+		Model: "gemini-2.5-flash-image", ItemCount: 1,
+	})
+	require.NoError(t, err)
+	require.NoError(t, repo.AppendBatchImageEvent(ctx, otherID, "upload_started", map[string]any{"image_input_size": "1K"}))
+	otherInput, otherOutput, err := repo.GetBatchImageLogSizes(ctx, otherID)
+	require.NoError(t, err)
+	require.Equal(t, "1K", otherInput)
+	require.Empty(t, otherOutput)
+	require.NoError(t, repo.MarkBatchImageInputDeleted(ctx, batchID, time.Now()))
+	require.NoError(t, repo.MarkBatchImageOutputDeleted(ctx, batchID, time.Now()))
+	input, output, err = repo.GetBatchImageLogSizes(ctx, batchID)
+	require.NoError(t, err)
+	require.Empty(t, input)
+	require.Equal(t, "2048x1024", output)
+}
+
 func TestBatchImageRepository_InvalidProvider(t *testing.T) {
 	tx := testTx(t)
 	repo := newBatchImageRepositoryWithSQL(tx)

@@ -336,6 +336,8 @@ func (s *deleteGroupAPIKeyRepoStub) ListKeysByGroupID(ctx context.Context, group
 }
 
 type proxyRepoStub struct {
+	proxy        *Proxy
+	getErr       error
 	deleteErr    error
 	countErr     error
 	accountCount int64
@@ -347,7 +349,13 @@ func (s *proxyRepoStub) Create(ctx context.Context, proxy *Proxy) error {
 }
 
 func (s *proxyRepoStub) GetByID(ctx context.Context, id int64) (*Proxy, error) {
-	panic("unexpected GetByID call")
+	if s.getErr != nil {
+		return nil, s.getErr
+	}
+	if s.proxy == nil || s.proxy.ID != id {
+		return nil, ErrProxyNotFound
+	}
+	return s.proxy, nil
 }
 
 func (s *proxyRepoStub) ListByIDs(ctx context.Context, ids []int64) ([]Proxy, error) {
@@ -656,6 +664,22 @@ func TestAdminService_DeleteUser_DeleteError(t *testing.T) {
 	require.Equal(t, []int64{9}, repo.deletedIDs)
 }
 
+func TestAdminService_DeleteGroup_InvalidatesAuthCacheByGroupBeforeCascade(t *testing.T) {
+	invalidator := &authCacheInvalidatorStub{}
+	repo := &groupRepoStub{}
+	svc := &adminServiceImpl{
+		groupRepo:            repo,
+		authCacheInvalidator: invalidator,
+	}
+
+	err := svc.DeleteGroup(context.Background(), 5)
+
+	require.NoError(t, err)
+	require.Equal(t, []int64{5}, repo.deleteCalls)
+	require.Equal(t, []int64{5}, invalidator.groupIDs)
+	require.Empty(t, invalidator.keys)
+}
+
 func TestAdminService_DeleteGroup_Success_WithCacheInvalidation(t *testing.T) {
 	cache := newBillingCacheStub(2)
 	repo := &groupRepoStub{affectedUserIDs: []int64{11, 12}}
@@ -724,7 +748,7 @@ func TestAdminService_DeleteGroupIfEmpty_MissingCapabilityReturnsError(t *testin
 }
 
 func TestAdminService_DeleteProxy_Success(t *testing.T) {
-	repo := &proxyRepoStub{}
+	repo := &proxyRepoStub{proxy: &Proxy{ID: 7}}
 	svc := &adminServiceImpl{proxyRepo: repo}
 
 	err := svc.DeleteProxy(context.Background(), 7)

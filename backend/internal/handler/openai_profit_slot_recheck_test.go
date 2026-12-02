@@ -10,15 +10,22 @@ package handler
 import (
 	"context"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
+	"github.com/imroc/req/v3"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 type profitCountingConcurrencyCache struct {
@@ -138,6 +145,191 @@ func TestAcquireResponsesAccountSlotProfitRecheck(t *testing.T) {
 		require.NotNil(t, release)
 		release()
 	})
+}
+
+func quotaSlotTestAccount(t *testing.T) *service.Account {
+	t.Helper()
+	return &service.Account{
+		ID: 90501, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+		Status: service.StatusActive, Schedulable: true, Concurrency: 2,
+		Credentials: map[string]any{"access_token": t.Name(), "chatgpt_account_id": t.Name()},
+		Extra:       map[string]any{service.OpenAIAllowCreditsExtraKey: false},
+	}
+}
+
+func quotaSlotTestHeaders() http.Header {
+	return http.Header{
+		"Content-Type":                          {"text/event-stream"},
+		"X-Codex-Primary-Used-Percent":          {"100"},
+		"X-Codex-Primary-Window-Minutes":        {"300"},
+		"X-Codex-Primary-Reset-After-Seconds":   {"300"},
+		"X-Codex-Secondary-Used-Percent":        {"10"},
+		"X-Codex-Secondary-Window-Minutes":      {"10080"},
+		"X-Codex-Secondary-Reset-After-Seconds": {"3600"},
+	}
+}
+
+func TestAcquireResponsesAccountSlotExplicitAdmissionCheck(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name     string
+		enabled  bool
+		explicit bool
+		paused   bool
+		blocked  bool
+	}{
+		{name: "explicit backend check", enabled: true, explicit: true},
+		{name: "explicit check rejects latest pause", enabled: true, explicit: true, paused: true, blocked: true},
+		{name: "default check rejects text cooldown", enabled: true, blocked: true},
+		{name: "legacy skips explicit check", explicit: true, paused: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gw := &service.OpenAIGatewayService{}
+			account := newOpenAIImagesPreuploadForcedAccount(29402, 29400, t.Name(), 0)
+			resetAt := time.Now().Add(time.Hour)
+			account.RateLimitResetAt = &resetAt
+			var checks, releases atomic.Int64
+			selection := &service.AccountSelectionResult{Account: &account, Acquired: true, ReleaseFunc: func() { releases.Add(1) }}
+			require.Nil(t, selection.WaitPlan, "an acquired slot must still execute its explicit terminal check")
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			c.Request = c.Request.WithContext(service.WithOpenAIImageGenerationIntent(c.Request.Context()))
+			options := openAIAccountSlotAcquireOptions{validateAccountAdmission: tc.enabled}
+			if tc.explicit {
+				check := gw.AccountSlotAdmissionCheckForModel(c.Request.Context(), &account, "gpt-image-2")
+				require.NotNil(t, check)
+				options.accountAdmissionCheck = func(latest *service.Account) error {
+					checks.Add(1)
+					require.Same(t, &account, latest)
+					return check(latest)
+				}
+			}
+			if tc.paused {
+				account.Schedulable = false
+			}
+			h := &OpenAIGatewayHandler{gatewayService: gw}
+			streamStarted := false
+			release, status, err := h.acquireResponsesAccountSlotWithDecisionOptions(c, nil, "", selection, service.OpenAIAccountScheduleDecision{}, false, &streamStarted, zap.NewNop(), options)
+			if tc.blocked {
+				require.Equal(t, openAIAccountSlotAcquireRetrySelection, status)
+				var invalid *service.AccountWaitPlanInvalidError
+				require.ErrorAs(t, err, &invalid)
+				require.Equal(t, service.AccountWaitPlanInvalidUnschedulable, invalid.Reason)
+				require.Nil(t, release)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, openAIAccountSlotAcquireSucceeded, status)
+				require.NotNil(t, release)
+				release()
+			}
+			if tc.enabled && tc.explicit {
+				require.Equal(t, int64(1), checks.Load())
+			} else {
+				require.Zero(t, checks.Load())
+			}
+			require.Equal(t, int64(1), releases.Load())
+			require.False(t, service.OpenAIImagesEndpointFromContext(c.Request.Context()))
+			require.False(t, c.Writer.Written())
+			require.Zero(t, w.Body.Len())
+		})
+	}
+}
+
+func TestOpenAIChatCompletionsConstrainedImageRetainsTextSlotAdmission(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	groupID := int64(29400)
+	account := newOpenAIImagesPreuploadForcedAccount(29403, groupID, t.Name(), 0)
+	account.Credentials["chatgpt_account_id"] = t.TempDir()
+	resetAt := time.Now().Add(-time.Hour)
+	account.RateLimitResetAt = &resetAt
+	backendClient, backendCalls := newOpenAIImageBackendSuccessClientForHandlerTest(t)
+	withOpenAIWebBackendAPIClientFactoryForHandlerTest(t, func(string) (*req.Client, error) { return backendClient, nil })
+	var acquires, injections atomic.Int64
+	cache := &concurrencyCacheMock{
+		acquireUserSlotFn: func(context.Context, int64, int, string) (bool, error) { return true, nil },
+		acquireAccountSlotFn: func(_ context.Context, accountID int64, _ int, _ string) (bool, error) {
+			require.Equal(t, account.ID, accountID)
+			acquires.Add(1)
+			return true, nil
+		},
+	}
+	upstream := &openAIHandlerHTTPUpstreamStub{}
+	h := newOpenAIImagesPreuploadHandlerWithConcurrencyForTest(t, []service.Account{account}, newOpenAIImagesPreuploadMemoryCache(), upstream, nil, cache)
+	body := `{"model":"gpt-image-2","messages":[{"role":"user","content":"` + strings.Repeat("x", 32001) + `"}],"stream":false}`
+	w, c := newOpenAIImagesPreuploadForcedContext(groupID, "/v1/chat/completions", body)
+	core, observedLogs := observer.New(zap.DebugLevel)
+	requestLog := zap.New(core, zap.Hooks(func(entry zapcore.Entry) error {
+		if entry.Message == "openai.chat_completions.image_route.account_selected" {
+			// Selection is complete; the latest quota changes before terminal HTTP admission.
+			require.Equal(t, int64(1), injections.Add(1))
+			require.Equal(t, int64(1), acquires.Load())
+			require.Zero(t, atomic.LoadInt32(&cache.releaseAccountCalled))
+			resetAt = time.Now().Add(time.Hour)
+		}
+		return nil
+	}))
+	c.Request = c.Request.WithContext(logger.IntoContext(c.Request.Context(), requestLog))
+
+	h.ChatCompletions(c)
+
+	require.GreaterOrEqual(t, w.Code, http.StatusBadRequest, w.Body.String())
+	require.Equal(t, int64(1), injections.Load())
+	require.Equal(t, int64(1), acquires.Load())
+	require.Equal(t, int32(1), atomic.LoadInt32(&cache.releaseAccountCalled))
+	terminalRejections := observedLogs.FilterMessage("openai.image_slot_admission_invalidated").All()
+	require.Len(t, terminalRejections, 1, "the selected account reaches authoritative HTTP image admission")
+	require.Equal(t, account.ID, terminalRejections[0].ContextMap()["account_id"])
+	require.Contains(t, fmt.Sprint(terminalRejections[0].ContextMap()["error"]), string(service.AccountWaitPlanInvalidUnschedulable))
+	require.Zero(t, backendCalls.Load(), "text quota arriving after selection blocks constrained Web Backend forwarding")
+	require.Empty(t, upstream.requests)
+	require.True(t, service.OpenAIImageGenerationIntentFromContext(c.Request.Context()))
+	require.False(t, service.OpenAIImagesEndpointFromContext(c.Request.Context()))
+}
+
+func TestAcquireResponsesAccountSlotLegacyRetainsAdmissionSemantics(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, acquired := range []bool{false, true} {
+		name := "waiting selection"
+		if acquired {
+			name = "acquired selection"
+		}
+		t.Run(name, func(t *testing.T) {
+			gw := &service.OpenAIGatewayService{}
+			account := quotaSlotTestAccount(t)
+			gw.ObserveCodexUsageHeaders(context.Background(), account, quotaSlotTestHeaders())
+			cache := &profitCountingConcurrencyCache{}
+			h := &OpenAIGatewayHandler{
+				gatewayService:    gw,
+				concurrencyHelper: NewConcurrencyHelper(service.NewConcurrencyService(cache), SSEPingFormatClaude, 0),
+			}
+			var validations atomic.Int64
+			selection := &service.AccountSelectionResult{Account: account, Acquired: acquired}
+			if acquired {
+				selection.ReleaseFunc = func() { cache.accountReleases.Add(1) }
+			} else {
+				selection.WaitPlan = &service.AccountWaitPlan{
+					AccountID: account.ID, MaxConcurrency: 2, Timeout: time.Second, MaxWaiting: 2,
+					ValidateAccountForWait: func(context.Context) error {
+						validations.Add(1)
+						return &service.AccountWaitPlanInvalidError{AccountID: account.ID, Reason: service.AccountWaitPlanInvalidUnschedulable}
+					},
+				}
+			}
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			streamStarted := false
+			release, result := h.acquireResponsesAccountSlot(c, nil, "", selection, true, &streamStarted, zap.NewNop())
+			require.Equal(t, openAISlotAcquireOK, result)
+			require.NotNil(t, release)
+			require.Zero(t, validations.Load(), "legacy callers retain their existing wait semantics until typed reselection is implemented")
+			release()
+			require.Equal(t, int64(1), cache.accountReleases.Load())
+			require.False(t, c.Writer.Written())
+			require.Zero(t, w.Body.Len())
+		})
+	}
 }
 
 func TestOpenAIResponsesRequiredCapabilityForRequest(t *testing.T) {

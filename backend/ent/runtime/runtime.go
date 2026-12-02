@@ -2289,6 +2289,12 @@ func init() {
 	usagelogDescImageCount := usagelogFields[38].Descriptor()
 	// usagelog.DefaultImageCount holds the default value on creation for the image_count field.
 	usagelog.DefaultImageCount = usagelogDescImageCount.Default.(int)
+	// usagelogDescImageInputCount is the schema descriptor for image_input_count field.
+	// usagelog.DefaultImageInputCount holds the default value on creation for the image_input_count field.
+	usagelog.DefaultImageInputCount = usagelogDescImageInputCount.Default.(int)
+	// usagelogDescFileInputCount is the schema descriptor for file_input_count field.
+	// usagelog.DefaultFileInputCount holds the default value on creation for the file_input_count field.
+	usagelog.DefaultFileInputCount = usagelogDescFileInputCount.Default.(int)
 	// usagelogDescImageSize is the schema descriptor for image_size field.
 	usagelogDescImageSize := usagelogFields[39].Descriptor()
 	// usagelog.ImageSizeValidator is a validator for the "image_size" field. It is called by the builders before save.

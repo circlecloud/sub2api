@@ -48,16 +48,17 @@ type BatchImageUserGroupRateRepository interface {
 }
 
 type BatchImageSubmitRequest struct {
-	Model            string                 `json:"model"`
-	TaskName         string                 `json:"task_name"`
-	ParentBatchID    string                 `json:"parent_batch_id"`
-	Provider         string                 `json:"provider"`
-	Items            []BatchImageSubmitItem `json:"items"`
-	ResponseMimeType string                 `json:"response_mime_type"`
-	AspectRatio      string                 `json:"aspect_ratio"`
-	ImageSize        string                 `json:"image_size"`
-	Metadata         map[string]string      `json:"metadata"`
-	SessionID        *string                `json:"-"`
+	Model              string                 `json:"model"`
+	TaskName           string                 `json:"task_name"`
+	ParentBatchID      string                 `json:"parent_batch_id"`
+	Provider           string                 `json:"provider"`
+	Items              []BatchImageSubmitItem `json:"items"`
+	ResponseMimeType   string                 `json:"response_mime_type"`
+	AspectRatio        string                 `json:"aspect_ratio"`
+	ImageSize          string                 `json:"image_size"`
+	Metadata           map[string]string      `json:"metadata"`
+	SessionID          *string                `json:"-"`
+	requestedImageSize string
 }
 
 type BatchImageSubmitItem struct {
@@ -336,7 +337,7 @@ func (s *BatchImagePublicService) Submit(ctx context.Context, owner BatchImageOw
 	// 提交期间用心跳持续续期。
 	if err := s.Repo.TransitionBatchImageJobStatus(ctx, job.BatchID, BatchImageJobStatusUploading, BatchImageTransitionOptions{
 		EventType:    "upload_started",
-		EventPayload: map[string]any{"batch_id": job.BatchID},
+		EventPayload: map[string]any{"batch_id": job.BatchID, "image_input_size": normalized.requestedImageSize},
 	}); err != nil {
 		if releaseErr := s.releaseFailedSubmitHold(ctx, job, requestHash); releaseErr != nil {
 			return nil, releaseErr
@@ -780,6 +781,7 @@ func (s *BatchImagePublicService) validateSubmitRequest(req BatchImageSubmitRequ
 	req.ResponseMimeType = strings.TrimSpace(req.ResponseMimeType)
 	req.AspectRatio = strings.TrimSpace(req.AspectRatio)
 	req.ImageSize = strings.TrimSpace(req.ImageSize)
+	req.requestedImageSize = req.ImageSize
 	if req.Model == "" {
 		return req, ErrBatchImageInvalidModel
 	}

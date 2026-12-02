@@ -1,6 +1,20 @@
 package admin
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
 )
 
 func TestSettingHandlerOpenAIModelListAccounts_UsesServiceAndReturnsCandidates(t *testing.T) {
@@ -101,6 +115,26 @@ type openAIModelListServiceStub struct {
 	syncCalled    bool
 	syncTier      string
 	syncAccountID int64
+}
+
+func (s *openAIModelListServiceStub) SearchCandidates(_ context.Context, tier, q string) ([]service.OpenAIModelListAccountCandidate, error) {
+	s.searchCalled = true
+	s.searchTier = tier
+	s.searchQuery = q
+	if s.searchErr != nil {
+		return nil, s.searchErr
+	}
+	return append([]service.OpenAIModelListAccountCandidate(nil), s.candidates...), nil
+}
+
+func (s *openAIModelListServiceStub) Sync(_ context.Context, tier string, accountID int64) (*service.OpenAIModelListSettings, error) {
+	s.syncCalled = true
+	s.syncTier = tier
+	s.syncAccountID = accountID
+	if s.syncErr != nil {
+		return nil, s.syncErr
+	}
+	return s.syncSettings, nil
 }
 
 func openAIModelListTestRouter(h *SettingHandler) *gin.Engine {

@@ -1023,6 +1023,64 @@ func TestGetAvailableModels_OpenAIOAuthWithWebWithoutMappingUsesCombinedDefaults
 	require.Equal(t, int64(1), repo.listByGroupCalls.Load())
 }
 
+func TestGetAvailableModels_OpenAIWebOnlyWithoutMappingUsesDefaultImageModels(t *testing.T) {
+	resetGatewayHotpathStatsForTest()
+
+	groupID := int64(18)
+	repo := &modelsListAccountRepoStub{
+		byGroup: map[int64][]Account{
+			groupID: {
+				{
+					ID:          1,
+					Platform:    PlatformOpenAI,
+					Type:        AccountTypeWeb,
+					Credentials: map[string]any{},
+				},
+			},
+		},
+	}
+	svc := &GatewayService{
+		accountRepo:        repo,
+		modelsListCache:    gocache.New(time.Minute, time.Minute),
+		modelsListCacheTTL: time.Minute,
+	}
+
+	models := svc.GetAvailableModels(context.Background(), &groupID, PlatformOpenAI)
+	require.Equal(t, []string{"gpt-image-2", "gpt-image-2.5"}, models)
+	require.Equal(t, int64(1), repo.listByGroupCalls.Load())
+}
+
+func TestGetAvailableModels_OpenAIWebOnlyUsesConfiguredImageModelMappingKeys(t *testing.T) {
+	resetGatewayHotpathStatsForTest()
+
+	groupID := int64(19)
+	repo := &modelsListAccountRepoStub{
+		byGroup: map[int64][]Account{
+			groupID: {
+				{
+					ID:          1,
+					Platform:    PlatformOpenAI,
+					Type:        AccountTypeWeb,
+					Credentials: map[string]any{},
+				},
+			},
+		},
+	}
+	settingRepo := &gatewayModelsSettingRepoStub{values: map[string]string{
+		SettingKeyOpenAIImageBackendModelMappingConfig: `{"default_model":"auto","model_mapping":{"gpt-image-zeta":"gpt-5.4","gpt-image-alpha":"auto","gpt-image-*":"auto"}}`,
+	}}
+	svc := &GatewayService{
+		accountRepo:        repo,
+		settingService:     NewSettingService(settingRepo, &config.Config{}),
+		modelsListCache:    gocache.New(time.Minute, time.Minute),
+		modelsListCacheTTL: time.Minute,
+	}
+
+	models := svc.GetAvailableModels(context.Background(), &groupID, PlatformOpenAI)
+	require.Equal(t, []string{"gpt-image-alpha", "gpt-image-zeta"}, models)
+	require.Equal(t, int64(1), repo.listByGroupCalls.Load())
+}
+
 func TestGetAvailableModels_FiltersChannelRestrictedModels(t *testing.T) {
 	resetGatewayHotpathStatsForTest()
 

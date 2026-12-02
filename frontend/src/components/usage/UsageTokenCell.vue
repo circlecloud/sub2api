@@ -146,6 +146,7 @@
           <span class="font-medium text-indigo-600 dark:text-indigo-400">{{ formatInteger(row.image_output_tokens) }}</span>
         </div>
       </div>
+
     </div>
 
     <div

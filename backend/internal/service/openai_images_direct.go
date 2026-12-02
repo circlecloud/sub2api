@@ -167,7 +167,14 @@ func parseCodexDirectImagesResponse(body []byte) ([]openAIResponsesImageResult, 
 		return nil, upstreamErr
 	}
 	root := gjson.ParseBytes(body)
-	if upstreamErr := openAIImagesUpstreamErrorFromGJSON(root.Get("error"), ""); upstreamErr != nil {
+	errorObj := root.Get("error")
+	statusCode := openAIImagesSSEStatusCode(
+		errorObj.Get("status"),
+		errorObj.Get("status_code"),
+		root.Get("status"),
+		root.Get("status_code"),
+	)
+	if upstreamErr := openAIImagesUpstreamErrorFromGJSON(errorObj, "", statusCode); upstreamErr != nil {
 		return nil, upstreamErr
 	}
 	var results []openAIResponsesImageResult
@@ -213,10 +220,155 @@ func isOpenAIImagesMainModelError(status int, body []byte) bool {
 		strings.Contains(message, `"`+model+`"`)
 }
 
+// A completed image event selects one snapshot, never both usage sources.
+func openAIImageUsageValue(body []byte) gjson.Result {
+	if gjson.GetBytes(body, "type").String() == "image_generation.completed" || gjson.GetBytes(body, "type").String() == "image_edit.completed" {
+		if value := gjson.GetBytes(body, "data.usage"); value.IsObject() {
+			return value
+		}
+		return gjson.GetBytes(body, "usage")
+	}
+	if value := gjson.GetBytes(body, "response.usage"); value.IsObject() {
+		return value
+	}
+	return gjson.GetBytes(body, "usage")
+}
+
+func imageUsagePresence(value gjson.Result) openAIImageUsagePresence {
+	valid := func(path string) bool {
+		_, ok := boundedJSONNonNegativeInt(value.Get(path))
+		return ok
+	}
+	invalid := false
+	for _, path := range []string{"input_tokens", "output_tokens", "input_tokens_details.text_tokens", "input_tokens_details.image_tokens", "input_tokens_details.cached_tokens", "input_tokens_details.cache_write_tokens", "input_tokens_details.cached_tokens_details.image_tokens", "output_tokens_details.image_tokens", "output_tokens_details.text_tokens"} {
+		if value.Get(path).Raw != "" && !valid(path) {
+			invalid = true
+		}
+	}
+	for _, pair := range [][2]string{{"input_tokens_details.image_tokens", "input_tokens"}, {"output_tokens_details.image_tokens", "output_tokens"}, {"input_tokens_details.cached_tokens", "input_tokens"}, {"input_tokens_details.cached_tokens_details.image_tokens", "input_tokens_details.image_tokens"}, {"input_tokens_details.cached_tokens_details.image_tokens", "input_tokens_details.cached_tokens"}} {
+		child, childOK := boundedJSONNonNegativeInt(value.Get(pair[0]))
+		parent, parentOK := boundedJSONNonNegativeInt(value.Get(pair[1]))
+		if childOK && parentOK && child > parent {
+			invalid = true
+		}
+	}
+	return openAIImageUsagePresence{
+		invalid: invalid,
+		input:   valid("input_tokens"), output: valid("output_tokens"),
+		textInput:      valid("input_tokens_details.text_tokens"),
+		imageInput:     valid("input_tokens_details.image_tokens"),
+		imageOutput:    valid("output_tokens_details.image_tokens"),
+		imageCacheRead: valid("input_tokens_details.cached_tokens_details.image_tokens"),
+		cacheRead:      valid("input_tokens_details.cached_tokens"),
+		cacheWrite:     valid("input_tokens_details.cache_write_tokens"),
+		textOutput:     valid("output_tokens_details.text_tokens"),
+		thinking:       valid("output_tokens_details.reasoning_tokens"),
+	}
+}
+
+func applyImageCacheUsageSnapshot(usage *OpenAIUsage, value gjson.Result) {
+	if n, ok := boundedJSONNonNegativeInt(value.Get("input_tokens_details.cached_tokens_details.image_tokens")); ok {
+		usage.ImageCacheReadTokens = n
+	}
+}
+
+// Native Images reports only generated image output; its total output is a
+// trusted image classification when no explicit breakdown was supplied.
+func nativeImageUsagePresence(value gjson.Result) openAIImageUsagePresence {
+	presence := imageUsagePresence(value)
+	if !value.Get("output_tokens_details.image_tokens").Exists() && presence.output {
+		presence.imageOutput = true
+		presence.imageOutputInferred = true
+	}
+	return presence
+}
+
+// mergeImageUsageSnapshot replaces declared counters even when zero. Missing
+// fields retain earlier observations; snapshots are never additive.
+func mergeImageUsageSnapshot(dst *OpenAIUsage, presence *openAIImageUsagePresence, src OpenAIUsage, declared openAIImageUsagePresence) {
+	old := *dst
+	// Protocol-only classification cannot replace an explicit earlier counter.
+	if declared.imageOutputInferred && presence.imageOutput && !presence.imageOutputInferred {
+		declared.imageOutput = false
+	}
+	if declared.imageOutput {
+		presence.imageOutputInferred = declared.imageOutputInferred
+	}
+	presence.invalid = presence.invalid || declared.invalid
+	mergeOpenAIUsageSnapshot(dst, &src)
+	// The shared Responses snapshot does not carry the native image cache split.
+	dst.ImageCacheReadTokens = max(dst.ImageCacheReadTokens, src.ImageCacheReadTokens)
+	fields := []struct {
+		target         *int
+		previous, next int
+		seen           *bool
+		declared       bool
+	}{
+		{&dst.InputTokens, old.InputTokens, src.InputTokens, &presence.input, declared.input},
+		{&dst.OutputTokens, old.OutputTokens, src.OutputTokens, &presence.output, declared.output},
+		{&dst.TextInputTokens, old.TextInputTokens, src.TextInputTokens, &presence.textInput, declared.textInput},
+		{&dst.ImageInputTokens, old.ImageInputTokens, src.ImageInputTokens, &presence.imageInput, declared.imageInput},
+		{&dst.ImageOutputTokens, old.ImageOutputTokens, src.ImageOutputTokens, &presence.imageOutput, declared.imageOutput},
+		{&dst.ImageCacheReadTokens, old.ImageCacheReadTokens, src.ImageCacheReadTokens, &presence.imageCacheRead, declared.imageCacheRead},
+		{&dst.CacheReadInputTokens, old.CacheReadInputTokens, src.CacheReadInputTokens, &presence.cacheRead, declared.cacheRead},
+		// Cache-write lifetime details follow the same declaration as the total.
+		{&dst.CacheCreationInputTokens, old.CacheCreationInputTokens, src.CacheCreationInputTokens, &presence.cacheWrite, declared.cacheWrite},
+		{&dst.CacheCreation30mInputTokens, old.CacheCreation30mInputTokens, src.CacheCreation30mInputTokens, &presence.cacheWrite, declared.cacheWrite},
+		{&dst.CacheCreation12hInputTokens, old.CacheCreation12hInputTokens, src.CacheCreation12hInputTokens, &presence.cacheWrite, declared.cacheWrite},
+		{&dst.TextOutputTokens, old.TextOutputTokens, src.TextOutputTokens, &presence.textOutput, declared.textOutput},
+		{&dst.ThinkingTokens, old.ThinkingTokens, src.ThinkingTokens, &presence.thinking, declared.thinking},
+	}
+	for _, field := range fields {
+		if field.declared {
+			*field.target = field.next
+			*field.seen = true
+		} else if *field.seen {
+			*field.target = field.previous
+		}
+	}
+}
+
+func (s *OpenAIGatewayService) parseImageUsageSnapshot(body []byte, usage *OpenAIUsage, presence *openAIImageUsagePresence) {
+	event := gjson.GetBytes(body, "type").String()
+	if event == "image_generation.completed" || event == "image_edit.completed" {
+		if parsed, ok := codexDirectImagesUsage(body); ok {
+			mergeImageUsageSnapshot(usage, presence, parsed, nativeImageUsagePresence(openAIImageUsageValue(body)))
+		}
+		return
+	}
+	if event == "response.completed" {
+		toolValue := gjson.GetBytes(body, "response.tool_usage.image_gen")
+		if toolUsage, ok := openAIImagesToolUsageFromGJSON(toolValue); ok {
+			// Replace the controller snapshot atomically, including declarations:
+			// explicit tool zeros and absent breakdowns must stay distinguishable.
+			*usage = toolUsage
+			*presence = imageUsagePresence(toolValue)
+			return
+		}
+		// Reject malformed tool snapshots atomically, without letting their
+		// fields enter through the shared Responses aggregation parser.
+		parsed := *usage
+		s.parseOpenAIImagesSSEUsageBytes(body, &parsed)
+		applyImageCacheUsageSnapshot(&parsed, openAIImageUsageValue(body))
+		mergeImageUsageSnapshot(usage, presence, parsed, imageUsagePresence(openAIImageUsageValue(body)))
+		return
+	}
+	// Retain ordinary Responses parsing (including cache counters), then apply
+	// declarations alongside values so a later maximum cannot revive a zero.
+	parsed := *usage
+	s.parseSSEUsageBytes(body, &parsed)
+	declared := imageUsagePresence(openAIImageUsageValue(body))
+	if raw, ok := openAIUsageFromGJSON(openAIImageUsageValue(body)); ok {
+		applyImageCacheUsageSnapshot(&raw, openAIImageUsageValue(body))
+		mergeImageUsageSnapshot(&parsed, &openAIImageUsagePresence{}, raw, declared)
+	}
+	mergeImageUsageSnapshot(usage, presence, parsed, declared)
+}
+
 // Images 端点只输出图片；未提供输出分类时，output_tokens 全部是图片 token。
 // 缓存图片数量只采信明确明细，不根据总缓存量猜测图文占比。
 func codexDirectImagesUsage(body []byte) (OpenAIUsage, bool) {
-	value := gjson.GetBytes(body, "usage")
+	value := openAIImageUsageValue(body)
 	usage, ok := openAIUsageFromGJSON(value)
 	if !ok {
 		return usage, false

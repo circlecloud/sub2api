@@ -735,6 +735,18 @@ WHERE batch_id = $1`, batchID, code, message, time.Now())
 	return appendBatchImageEventWithSQL(ctx, r.sql, batchID, "output_cleanup_failed", map[string]any{"error_code": code})
 }
 
+// GetBatchImageLogSizes reads observational metadata from existing lifecycle events.
+// Missing events (including older jobs) leave sizes unknown.
+func (r *batchImageRepository) GetBatchImageLogSizes(ctx context.Context, batchID string) (string, string, error) {
+	var inputSize, outputSize string
+	err := r.sql.QueryRowContext(ctx, `SELECT
+ COALESCE((SELECT payload->>'image_input_size' FROM batch_image_events
+ WHERE job_id = $1 AND event_type = 'upload_started' ORDER BY id ASC LIMIT 1), ''),
+ COALESCE((SELECT payload->>'image_output_size' FROM batch_image_events
+ WHERE job_id = $1 AND event_type = 'indexing_completed' ORDER BY id DESC LIMIT 1), '')`, batchID).Scan(&inputSize, &outputSize)
+	return inputSize, outputSize, err
+}
+
 func (r *batchImageRepository) AppendBatchImageEvent(ctx context.Context, batchID, eventType string, payload any) error {
 	return appendBatchImageEventWithSQL(ctx, r.sql, batchID, eventType, payload)
 }

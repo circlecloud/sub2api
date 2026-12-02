@@ -170,6 +170,28 @@ func matchGroupModelPricing(group *Group, model string) *ChannelModelPricing {
 	return wildcard
 }
 
+// ResolveImageTokens resolves a real token card independently of image/request cards.
+// A count card is never relabelled as a token card without a token price source.
+func (r *ModelPricingResolver) ResolveImageTokens(ctx context.Context, input PricingInput) *ResolvedPricing {
+	if config := matchGroupModelPricing(input.Group, input.Model); config != nil && (config.BillingMode == "" || config.BillingMode == BillingModeToken) {
+		config.Intervals = nil
+		resolved := r.resolveConfiguredPricing(config, input.Model, PricingSourceGroup)
+		resolved.longContextPricingEnabled = input.Group == nil || input.Group.LongContextPricingEnabled
+		return resolved
+	}
+	if input.GroupID != nil && r.channelService != nil {
+		if config := r.lookupChannelPricingNormalized(ctx, *input.GroupID, input.Model); config != nil && (config.BillingMode == "" || config.BillingMode == BillingModeToken) {
+			resolved := r.resolveConfiguredPricing(config, input.Model, PricingSourceChannel)
+			resolved.longContextPricingEnabled = input.Group == nil || input.Group.LongContextPricingEnabled
+			return resolved
+		}
+	}
+	base, source := r.resolveBasePricing(input.Model)
+	return &ResolvedPricing{Mode: BillingModeToken, BasePricing: base, Source: source,
+		SupportsCacheBreakdown:    base != nil && base.SupportsCacheBreakdown,
+		longContextPricingEnabled: input.Group == nil || input.Group.LongContextPricingEnabled}
+}
+
 // resolveBasePricing 从 LiteLLM 或 Fallback 获取基础定价
 func (r *ModelPricingResolver) resolveBasePricing(model string) (*ModelPricing, string) {
 	pricing, err := r.billingService.GetModelPricing(model)
@@ -278,6 +300,7 @@ func applyChannelImagePriceOverrides(chPricing *ChannelModelPricing, pricing *Mo
 	}
 	if chPricing.ImageInputPrice != nil {
 		pricing.ImageInputPricePerToken = *chPricing.ImageInputPrice
+		pricing.ImageInputPriceExplicit = true
 	}
 }
 

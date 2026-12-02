@@ -1,8 +1,61 @@
 package service
 
 import (
+	"fmt"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
+
+func TestOpenAIImageOutputCounter_ActualOutputSizes(t *testing.T) {
+	for _, tc := range []struct{ name, field, value, metadata, want string }{
+		{"png", "b64_json", encodeOpenAIImageTestPNG(t, 1536, 1024), "1024x1024", "1536x1024"},
+		{"jpeg", "b64_json", encodeOpenAIImageTestJPEG(t, 640, 360), "", "640x360"},
+		{"webp", "b64_json", encodeOpenAIImageTestWebPVP8X(1920, 1080), "", "1920x1080"},
+		{"data URL", "url", "data:image/png;base64," + encodeOpenAIImageTestPNG(t, 512, 256), "2K", "512x256"},
+		{"remote metadata", "url", "https://example.invalid/image.png", "2048x1024", "2048x1024"},
+		{"remote unknown", "url", "https://example.invalid/image.png", "", ""},
+		{"invalid metadata", "b64_json", "invalid-image", "1024x1024", "1024x1024"},
+		{"invalid unknown", "b64_json", "invalid-image", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			counter := newOpenAIImageOutputCounter()
+			counter.AddJSONResponse([]byte(fmt.Sprintf(`{"data":[{%q:%q,"size":%q}]}`, tc.field, tc.value, tc.metadata)))
+			require.Equal(t, 1, counter.Count())
+			if tc.want == "" {
+				require.Empty(t, counter.Sizes())
+			} else {
+				require.Equal(t, []string{tc.want}, counter.Sizes())
+			}
+		})
+	}
+}
+
+func TestOpenAIImageOutputCounter_FinalSizeUpgrade(t *testing.T) {
+	counter := newOpenAIImageOutputCounter()
+	counter.AddSSEData([]byte(`{"type":"response.image_generation_call.partial_image","item_id":"img","partial_image_b64":"preview","size":"4096x4096"}`))
+	require.Zero(t, counter.Count())
+	require.Empty(t, counter.Sizes())
+	counter.AddSSEData([]byte(`{"type":"response.output_item.done","item":{"type":"image_generation_call","id":"img","result":"invalid","size":"1024x1024"}}`))
+	payload := fmt.Sprintf(`{"type":"response.completed","response":{"output":[{"type":"image_generation_call","id":"img","result":%q,"size":"1024x1024"}]}}`, encodeOpenAIImageTestPNG(t, 1536, 1024))
+	counter.AddSSEData([]byte(payload))
+	counter.AddSSEData([]byte(`{"type":"response.output_item.done","item":{"type":"image_generation_call","id":"img","result":"invalid","size":"4096x4096"}}`))
+	require.Equal(t, 1, counter.Count())
+	require.Equal(t, []string{"1536x1024"}, counter.Sizes())
+
+	counter.AddSSEData([]byte(`{"type":"image_generation.partial_succeeded","url":"https://example.invalid/final.png","size":"2048x2048"}`))
+	require.Equal(t, 2, counter.Count())
+	require.Equal(t, []string{"1536x1024", "2048x2048"}, counter.Sizes())
+}
+
+func TestOpenAIImageOutputCounter_DataSizeUpgrade(t *testing.T) {
+	counter := newOpenAIImageOutputCounter()
+	counter.AddJSONResponse([]byte(`{"data":[{"url":"https://example.invalid/one"},{"url":"https://example.invalid/two","size":"4096x4096"}]}`))
+	counter.AddJSONResponse([]byte(fmt.Sprintf(`{"data":[{"b64_json":%q,"size":"1024x1024"},{"url":"https://example.invalid/two"}]}`, encodeOpenAIImageTestWebPVP8X(1536, 1024))))
+	counter.AddJSONResponse([]byte(`{"data":[{"url":"https://example.invalid/one","size":"1024x1024"}]}`))
+	require.Equal(t, 2, counter.Count())
+	require.Equal(t, []string{"1536x1024", "4096x4096"}, counter.Sizes())
+}
 
 func TestOpenAIImageOutputCounter_TextOnlyMessage(t *testing.T) {
 	// Simulate a text-only response from /v1/responses

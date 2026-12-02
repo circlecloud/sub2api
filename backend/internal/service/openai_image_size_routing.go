@@ -227,6 +227,7 @@ func (s *OpenAIGatewayService) bindOpenAIImageSizeSpilloverAccount(ctx context.C
 	}
 	if initialAccountID > 0 {
 		if current, err := s.getStickySessionAccountID(ctx, groupID, sessionHash); err == nil && current == initialAccountID {
+			selection.preserveStickyBinding = true
 			return
 		}
 	}

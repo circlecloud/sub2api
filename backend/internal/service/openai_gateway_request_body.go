@@ -189,20 +189,23 @@ func normalizeDeepSeekResponsesRequestBody(account *Account, body []byte) []byte
 		return normalized
 	}
 	changed := false
+	if deepSeek {
+		input, changed = aliasDeepSeekResponsesInputImages(input)
+	}
 	if liftedInput, lifted := apicompat.LiftResponsesToolOutputMedia(input); lifted {
-		requestBody["input"] = liftedInput
 		input = liftedInput
 		changed = true
 	}
 	if deepSeek {
 		if aliased, aliasedChanged := aliasDeepSeekResponsesInputImages(input); aliasedChanged {
-			requestBody["input"] = aliased
+			input = aliased
 			changed = true
 		}
 	}
 	if !changed {
 		return normalized
 	}
+	requestBody["input"] = input
 	rebuilt, err := marshalOpenAIUpstreamJSON(requestBody)
 	if err != nil {
 		return normalized
@@ -218,18 +221,17 @@ func shouldAliasDeepSeekResponsesInputImages(account *Account) bool {
 // type=input_image，同时只保留字符串字段 image_url。仅有 file_id、没有可用
 // URL 的 part 原样保留。
 func aliasDeepSeekResponsesInputImages(input any) (any, bool) {
+	if item, ok := input.(map[string]any); ok {
+		return input, aliasDeepSeekResponsesInputItem(item)
+	}
 	items, ok := asDeepSeekResponsesSlice(input)
 	if !ok {
 		return input, false
 	}
 	changed := false
 	for i, raw := range items {
-		item, ok := raw.(map[string]any)
-		if !ok {
-			continue
-		}
-		if aliasDeepSeekResponsesInputItem(item) {
-			items[i] = item
+		if rewritten, did := aliasDeepSeekResponsesInputImages(raw); did {
+			items[i] = rewritten
 			changed = true
 		}
 	}
@@ -239,43 +241,27 @@ func aliasDeepSeekResponsesInputImages(input any) (any, bool) {
 	return items, true
 }
 
+// Walk only protocol content and tool output, never tool arguments or schemas.
 func aliasDeepSeekResponsesInputItem(item map[string]any) bool {
-	changed := aliasDeepSeekResponsesImagePart(item)
-	if content, exists := item["content"]; exists {
-		if rewritten, did := aliasDeepSeekResponsesContent(content); did {
-			item["content"] = rewritten
-			changed = true
-		}
-	}
-	if output, exists := item["output"]; exists {
-		if rewritten, did := aliasDeepSeekResponsesContent(output); did {
+	switch strings.TrimSpace(stringValue(item["type"])) {
+	case "input_image", "image_url", "image":
+		return aliasDeepSeekResponsesImagePart(item)
+	case "function_call_output", "custom_tool_call_output":
+		if rewritten, did := aliasDeepSeekResponsesContent(item["output"]); did {
 			item["output"] = rewritten
-			changed = true
+			return true
+		}
+	case "message", "":
+		if rewritten, did := aliasDeepSeekResponsesContent(item["content"]); did {
+			item["content"] = rewritten
+			return true
 		}
 	}
-	return changed
+	return false
 }
 
 func aliasDeepSeekResponsesContent(content any) (any, bool) {
-	parts, ok := asDeepSeekResponsesSlice(content)
-	if !ok {
-		return content, false
-	}
-	changed := false
-	for i, raw := range parts {
-		part, ok := raw.(map[string]any)
-		if !ok {
-			continue
-		}
-		if aliasDeepSeekResponsesImagePart(part) {
-			parts[i] = part
-			changed = true
-		}
-	}
-	if !changed {
-		return content, false
-	}
-	return parts, true
+	return aliasDeepSeekResponsesInputImages(content)
 }
 
 func aliasDeepSeekResponsesImagePart(part map[string]any) bool {
@@ -285,11 +271,17 @@ func aliasDeepSeekResponsesImagePart(part map[string]any) bool {
 	default:
 		return false
 	}
+	changed := false
+	if image, ok := part["image_url"].(map[string]any); ok {
+		if detail, exists := image["detail"]; exists && part["detail"] == nil {
+			part["detail"] = detail
+			changed = true
+		}
+	}
 	imageURL := extractDeepSeekResponsesImageURL(part)
 	if imageURL == "" {
-		return false
+		return changed
 	}
-	changed := false
 	if partType != "input_image" {
 		part["type"] = "input_image"
 		changed = true
@@ -300,6 +292,10 @@ func aliasDeepSeekResponsesImagePart(part map[string]any) bool {
 	}
 	if _, exists := part["url"]; exists {
 		delete(part, "url")
+		changed = true
+	}
+	if _, exists := part["source"]; exists {
+		delete(part, "source")
 		changed = true
 	}
 	return changed
@@ -1828,12 +1824,14 @@ func normalizeOpenAIResponsesCompatibilityBodyWithOptions(body []byte, account *
 }
 
 // normalizeOpenAIPassthroughOAuthBody 将透传 OAuth 请求体收敛为旧链路关键行为：
-// 1) 删除 ChatGPT internal API 不支持的顶层 Responses 参数
-// 2) store=false 3) 非 compact 保持 stream=true；compact 强制 stream=false
-func normalizeOpenAIPassthroughOAuthBody(body []byte, compact bool) ([]byte, bool, error) {
+// 1) 删除 ChatGPT internal API 不支持的顶层 Responses 参数。
+// 2) 非 compact 保持 stream=true；compact 删除 store 与 stream。
+// 账号显式启用 store 时保留客户端值；省略参数时维持 store=false 的旧行为。
+func normalizeOpenAIPassthroughOAuthBody(body []byte, compact bool, storeEnabledOpt ...bool) ([]byte, bool, error) {
 	if len(body) == 0 {
 		return body, false, nil
 	}
+	storeEnabled := len(storeEnabledOpt) > 0 && storeEnabledOpt[0]
 
 	normalized, changed, err := normalizeOpenAIOAuthResponsesCompatibilityBody(body)
 	if err != nil {
@@ -1910,13 +1908,15 @@ func normalizeOpenAIPassthroughOAuthBody(body []byte, compact bool) ([]byte, boo
 			changed = true
 		}
 	} else {
-		if store := gjson.GetBytes(normalized, "store"); !store.Exists() || store.Type != gjson.False {
-			next, err := sjson.SetBytes(normalized, "store", false)
-			if err != nil {
-				return body, false, fmt.Errorf("normalize passthrough body store=false: %w", err)
+		if !storeEnabled {
+			if store := gjson.GetBytes(normalized, "store"); !store.Exists() || store.Type != gjson.False {
+				next, err := sjson.SetBytes(normalized, "store", false)
+				if err != nil {
+					return body, false, fmt.Errorf("normalize passthrough body store=false: %w", err)
+				}
+				normalized = next
+				changed = true
 			}
-			normalized = next
-			changed = true
 		}
 		if stream := gjson.GetBytes(normalized, "stream"); !stream.Exists() || stream.Type != gjson.True {
 			next, err := sjson.SetBytes(normalized, "stream", true)

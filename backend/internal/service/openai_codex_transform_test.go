@@ -405,7 +405,7 @@ func TestApplyCodexOAuthTransform_ImageAndWebSearchCallsDoNotGainCallID(t *testi
 		"tool_choice": "auto",
 	}
 
-	applyCodexOAuthTransform(reqBody, false, false)
+	applyCodexOAuthTransform(reqBody, false, false, false)
 
 	input, ok := reqBody["input"].([]any)
 	require.True(t, ok)
@@ -1157,7 +1157,7 @@ func TestApplyCodexOAuthTransform_AddsSparkImageUnsupportedInstructions(t *testi
 		"input":        "hello",
 	}
 
-	result := applyCodexOAuthTransform(reqBody, true, false)
+	result := applyCodexOAuthTransform(reqBody, true, false, false)
 	require.True(t, result.Modified)
 
 	instructions, ok := reqBody["instructions"].(string)
@@ -1176,7 +1176,7 @@ func TestApplyCodexOAuthTransform_DoesNotAddSparkImageUnsupportedForNonSpark(t *
 		"input":        "hello",
 	}
 
-	applyCodexOAuthTransform(reqBody, true, false)
+	applyCodexOAuthTransform(reqBody, true, false, false)
 	instructions, ok := reqBody["instructions"].(string)
 	require.True(t, ok)
 	require.NotContains(t, instructions, codexSparkImageUnsupportedMarker)
@@ -1195,7 +1195,7 @@ func TestApplyCodexOAuthTransform_StripsImageGenerationToolForSpark(t *testing.T
 		},
 	}
 
-	result := applyCodexOAuthTransform(reqBody, true, false)
+	result := applyCodexOAuthTransform(reqBody, true, false, false)
 	require.True(t, result.Modified)
 	require.False(t, hasOpenAIImageGenerationTool(reqBody))
 
@@ -1219,7 +1219,7 @@ func TestApplyCodexOAuthTransform_StripsImageGenerationToolForSparkAlias(t *test
 		},
 	}
 
-	result := applyCodexOAuthTransform(reqBody, true, false)
+	result := applyCodexOAuthTransform(reqBody, true, false, false)
 	require.True(t, result.Modified)
 	require.False(t, hasOpenAIImageGenerationTool(reqBody))
 	// tools became empty after stripping the only entry; the key is dropped.
@@ -1341,7 +1341,7 @@ func TestApplyCodexOAuthTransform_KeepsImageGenerationToolForNonSpark(t *testing
 		},
 	}
 
-	applyCodexOAuthTransform(reqBody, true, false)
+	applyCodexOAuthTransform(reqBody, true, false, false)
 	require.True(t, hasOpenAIImageGenerationTool(reqBody))
 }
 
@@ -1353,7 +1353,7 @@ func TestNormalizeOpenAIResponsesImageOnlyModel_BuildsImageToolRequest(t *testin
 		"output_format": "png",
 	}
 
-	modified := normalizeOpenAIResponsesImageOnlyModel(reqBody)
+	modified := normalizeOpenAIResponsesImageOnlyModel(reqBody, openAIImagesResponsesMainModel)
 	require.True(t, modified)
 	require.Equal(t, openAIImagesResponsesMainModel, reqBody["model"])
 	require.Equal(t, "draw a cat", reqBody["input"])
@@ -1390,7 +1390,7 @@ func TestNormalizeOpenAIResponsesImageOnlyModel_PreservesExistingImageTool(t *te
 		"tool_choice": "auto",
 	}
 
-	modified := normalizeOpenAIResponsesImageOnlyModel(reqBody)
+	modified := normalizeOpenAIResponsesImageOnlyModel(reqBody, openAIImagesResponsesMainModel)
 	require.True(t, modified)
 	require.Equal(t, openAIImagesResponsesMainModel, reqBody["model"])
 	require.Equal(t, "auto", reqBody["tool_choice"])

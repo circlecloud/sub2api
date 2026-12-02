@@ -23,6 +23,38 @@ type openAIWSRateLimitSignalRepo struct {
 	updateExtra    []map[string]any
 }
 
+type openAIWSImageModelRateLimitCall struct {
+	scope   string
+	resetAt time.Time
+}
+
+type openAIWSImageCooldownRepo struct {
+	stubOpenAIAccountRepo
+	modelRateLimitCalls []openAIWSImageModelRateLimitCall
+}
+
+func (r *openAIWSImageCooldownRepo) SetModelRateLimit(_ context.Context, _ int64, scope string, resetAt time.Time, _ ...string) error {
+	r.modelRateLimitCalls = append(r.modelRateLimitCalls, openAIWSImageModelRateLimitCall{scope: scope, resetAt: resetAt})
+	return nil
+}
+
+func newOpenAIWSPendingImageProxyAccount(id int64) *Account {
+	return &Account{
+		ID:       id,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Proxy: &Proxy{
+			Protocol:              ProxyProtocolPool,
+			PoolSwitchOnStatus:    true,
+			PoolSwitchStatusCodes: []int{http.StatusTooManyRequests},
+		},
+	}
+}
+
+func openAIWSPendingImage429Body() []byte {
+	return []byte(`{"error":{"type":"rate_limit_exceeded","message":"Rate limit reached for gpt-image-2-codex (for limit gpt-image) on input-images per min. Please try again in 1s."}}`)
+}
+
 type openAICodexSnapshotAsyncRepo struct {
 	stubOpenAIAccountRepo
 	updateExtraCh chan map[string]any
@@ -389,7 +421,248 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_ErrorEventUsageL
 	}
 }
 
-func TestOpenAIGatewayService_UpdateCodexUsageSnapshot_ExhaustedSnapshotDoesNotSetRateLimit(t *testing.T) {
+func openAIWSImageCooldownErrorEventPayload() []byte {
+	return []byte(`{"type":"error","error":{"code":"rate_limit_exceeded","type":"rate_limit_error","message":"Rate limit reached for gpt-image-2-codex (for limit gpt-image) on input-images per min. Please try again in 1s."}}`)
+}
+
+func TestOpenAIGatewayService_WSHandshakeImage429ProducesPendingOutcome(t *testing.T) {
+	repo := &openAIWSImageCooldownRepo{}
+	svc := &OpenAIGatewayService{rateLimitService: &RateLimitService{accountRepo: repo}}
+	account := newOpenAIWSPendingImageProxyAccount(504)
+	headers := http.Header{
+		"Retry-After":  []string{"7"},
+		"X-Request-Id": []string{"req-ws-image-handshake"},
+	}
+	body := openAIWSPendingImage429Body()
+	dialErr := &openAIWSDialError{
+		StatusCode:      http.StatusTooManyRequests,
+		ResponseHeaders: headers,
+		ResponseBody:    body,
+	}
+
+	effect := svc.handleOpenAIWSDialTransientFailure(context.Background(), account, "gpt-image-2", dialErr, true)
+	effect = svc.persistOpenAIWSRateLimitSignal(
+		effect,
+		context.Background(),
+		account,
+		headers,
+		body,
+		"rate_limit_exceeded",
+		"rate_limit_error",
+		"image quota exceeded",
+		true,
+	)
+	failoverErr := effect.attachTo(&UpstreamFailoverError{
+		StatusCode:      http.StatusTooManyRequests,
+		ResponseBody:    append([]byte(nil), body...),
+		ResponseHeaders: cloneHeader(headers),
+	})
+
+	require.True(t, effect.Handled)
+	require.True(t, failoverErr.HasPendingOpenAIImageCooldown())
+	require.Equal(t, body, failoverErr.ResponseBody)
+	require.Equal(t, "7", failoverErr.ResponseHeaders.Get("Retry-After"))
+	require.Equal(t, "req-ws-image-handshake", failoverErr.ResponseHeaders.Get("X-Request-Id"))
+	require.Empty(t, repo.modelRateLimitCalls)
+}
+
+func TestOpenAIGatewayService_WSErrorEventImage429ProducesOnePendingOutcome(t *testing.T) {
+	repo := &openAIWSImageCooldownRepo{}
+	svc := &OpenAIGatewayService{rateLimitService: &RateLimitService{accountRepo: repo}}
+	account := newOpenAIWSPendingImageProxyAccount(505)
+	headers := http.Header{
+		"Retry-After":  []string{"11"},
+		"X-Request-Id": []string{"req-ws-image-event"},
+	}
+	payload := openAIWSImageCooldownErrorEventPayload()
+
+	effect := svc.handleOpenAIWSErrorEventTransientFailure(context.Background(), account, "gpt-image-2", headers, payload, true)
+	pendingEffect := effect.outcome.pendingOpenAIImageCooldown
+	effect = svc.persistOpenAIWSRateLimitSignal(
+		effect,
+		context.Background(),
+		account,
+		headers,
+		payload,
+		"rate_limit_exceeded",
+		"rate_limit_error",
+		"image quota exceeded",
+		true,
+	)
+	failoverErr := effect.attachTo(&UpstreamFailoverError{
+		StatusCode:      http.StatusTooManyRequests,
+		ResponseBody:    append([]byte(nil), payload...),
+		ResponseHeaders: cloneHeader(headers),
+	})
+
+	require.True(t, effect.Handled)
+	require.Same(t, pendingEffect, effect.outcome.pendingOpenAIImageCooldown, "one WS error event must not create a second account effect")
+	require.True(t, failoverErr.HasPendingOpenAIImageCooldown())
+	require.Equal(t, payload, failoverErr.ResponseBody)
+	require.Equal(t, "11", failoverErr.ResponseHeaders.Get("Retry-After"))
+	require.Equal(t, "req-ws-image-event", failoverErr.ResponseHeaders.Get("X-Request-Id"))
+	require.Empty(t, repo.modelRateLimitCalls)
+
+	failoverErr.FinalizePendingOpenAIImageCooldown(context.Background())
+	failoverErr.FinalizePendingOpenAIImageCooldown(context.Background())
+
+	require.Len(t, repo.modelRateLimitCalls, 1, "one WS error event must persist the image cooldown once")
+}
+
+func TestOpenAIGatewayService_WS429WithoutImageClassificationHasNoPendingOutcome(t *testing.T) {
+	tests := []struct {
+		name        string
+		payload     []byte
+		imageIntent bool
+	}{
+		{name: "non image request", payload: openAIWSImageCooldownErrorEventPayload(), imageIntent: false},
+		{
+			name:        "generic rate limit",
+			payload:     []byte(`{"type":"error","error":{"code":"rate_limit_exceeded","type":"rate_limit_error","message":"Rate limit reached for gpt-5.4 tokens per min. Please try again in 1s."}}`),
+			imageIntent: true,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			repo := &openAIWSImageCooldownRepo{}
+			svc := &OpenAIGatewayService{rateLimitService: &RateLimitService{accountRepo: repo}}
+			account := newOpenAIWSPendingImageProxyAccount(506)
+
+			effect := svc.handleOpenAIWSErrorEventTransientFailure(context.Background(), account, "gpt-5.4", http.Header{}, test.payload, test.imageIntent)
+			effect = svc.persistOpenAIWSRateLimitSignal(
+				effect,
+				context.Background(),
+				account,
+				http.Header{},
+				test.payload,
+				"rate_limit_exceeded",
+				"rate_limit_error",
+				"rate limited",
+				test.imageIntent,
+			)
+			failoverErr := effect.attachTo(&UpstreamFailoverError{
+				StatusCode:   http.StatusTooManyRequests,
+				ResponseBody: append([]byte(nil), test.payload...),
+			})
+
+			require.False(t, failoverErr.HasPendingOpenAIImageCooldown())
+			require.Empty(t, repo.modelRateLimitCalls)
+		})
+	}
+}
+
+func TestNewOpenAIAccountFailoverErrorOAuth429CarriesDeadlineAndDelay(t *testing.T) {
+	svc := &OpenAIGatewayService{}
+	oauthAccount := &Account{ID: 5061, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+	apiKeyAccount := &Account{ID: 5062, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
+	payload := []byte(`{"type":"error","error":{"code":"rate_limit_exceeded","type":"rate_limit_error","message":"rate limited"}}`)
+
+	oauthErr := svc.newOpenAIAccountFailoverError(oauthAccount, http.StatusTooManyRequests, nil, payload, "rate limited", false, false)
+	require.True(t, oauthErr.RetryableOnSameAccount)
+	require.False(t, oauthErr.SameAccountRetryDeadline.IsZero())
+	require.Positive(t, oauthErr.SameAccountRetryDelay)
+	require.LessOrEqual(t, oauthErr.SameAccountRetryDelay, openAIOAuth429MaxRetryDelay)
+
+	apiKeyErr := svc.newOpenAIAccountFailoverError(apiKeyAccount, http.StatusTooManyRequests, nil, payload, "rate limited", false, false)
+	require.False(t, apiKeyErr.RetryableOnSameAccount)
+	require.True(t, apiKeyErr.SameAccountRetryDeadline.IsZero())
+	require.Zero(t, apiKeyErr.SameAccountRetryDelay)
+}
+
+func TestOpenAIGatewayService_WSErrorEventNonProxyImage429CoolsImmediately(t *testing.T) {
+	repo := &openAIWSImageCooldownRepo{}
+	svc := &OpenAIGatewayService{rateLimitService: &RateLimitService{accountRepo: repo}}
+	account := &Account{ID: 507, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+	payload := openAIWSImageCooldownErrorEventPayload()
+
+	effect := svc.handleOpenAIWSErrorEventTransientFailure(context.Background(), account, "gpt-image-2", http.Header{}, payload, true)
+	effect = svc.persistOpenAIWSRateLimitSignal(
+		effect,
+		context.Background(),
+		account,
+		http.Header{},
+		payload,
+		"rate_limit_exceeded",
+		"rate_limit_error",
+		"image quota exceeded",
+		true,
+	)
+	failoverErr := effect.attachTo(&UpstreamFailoverError{StatusCode: http.StatusTooManyRequests, ResponseBody: payload})
+
+	require.False(t, failoverErr.HasPendingOpenAIImageCooldown())
+	require.Len(t, repo.modelRateLimitCalls, 1)
+	require.Equal(t, openAIImageGenerationRateLimitKey, repo.modelRateLimitCalls[0].scope)
+}
+
+func TestOpenAIGatewayService_WSHTTPBridgeImage429ReturnsPendingWithoutWritingClient(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	repo := &openAIWSImageCooldownRepo{}
+	body := openAIWSPendingImage429Body()
+	headers := http.Header{
+		"Retry-After":  []string{"13"},
+		"X-Request-Id": []string{"req-ws-http-bridge-image"},
+	}
+	upstream := &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: http.StatusTooManyRequests,
+		Header:     headers,
+		Body:       io.NopCloser(strings.NewReader(string(body))),
+	}}
+	cfg := newOpenAIWSV2TestConfig()
+	proxyID := int64(7)
+	account := newOpenAIWSPendingImageProxyAccount(508)
+	account.Type = AccountTypeAPIKey
+	account.ProxyID = &proxyID
+	account.Proxy.ID = proxyID
+	account.Credentials = map[string]any{"api_key": "sk-test", "base_url": "https://api.openai.com"}
+	svc := &OpenAIGatewayService{
+		cfg:              cfg,
+		httpUpstream:     upstream,
+		rateLimitService: &RateLimitService{accountRepo: repo},
+		proxyResolver: NewProxyResolver(&proxyResolverMemberRepoStub{members: []ProxyPoolMember{
+			{ID: 1, ProxyID: proxyID, NormalizedURL: "http://pool-a.example:8080", Scheme: ProxyProtocolHTTP, Status: ProxyPoolMemberStatusActive, Enabled: true},
+		}}),
+	}
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	payload := []byte(`{"type":"response.create","model":"gpt-5.1","stream":true,"tools":[{"type":"image_generation"}],"input":"draw a cat"}`)
+	writeCalls := 0
+
+	result, err := svc.proxyOpenAIWSHTTPBridgeTurn(
+		context.Background(),
+		c,
+		account,
+		"sk-test",
+		payload,
+		len(payload),
+		"gpt-5.1",
+		true,
+		"gpt-image-2",
+		"1024x1024",
+		"1024x1024",
+		"",
+		1,
+		nil,
+		func([]byte) error {
+			writeCalls++
+			return nil
+		},
+	)
+
+	require.Nil(t, result)
+	var failoverErr *UpstreamFailoverError
+	require.ErrorAs(t, err, &failoverErr)
+	require.True(t, failoverErr.HasPendingOpenAIImageCooldown())
+	require.Equal(t, body, failoverErr.ResponseBody)
+	require.Equal(t, "13", failoverErr.ResponseHeaders.Get("Retry-After"))
+	require.Equal(t, "req-ws-http-bridge-image", failoverErr.ResponseHeaders.Get("X-Request-Id"))
+	require.Equal(t, 0, writeCalls)
+	require.Empty(t, repo.modelRateLimitCalls)
+}
+
+func TestOpenAIGatewayService_UpdateCodexUsageSnapshot_ExhaustedSnapshotBlocksAdmission(t *testing.T) {
+	account := codexAdmissionTestAccount(t, 601)
 	repo := &openAICodexSnapshotAsyncRepo{
 		updateExtraCh: make(chan map[string]any, 1),
 		rateLimitCh:   make(chan time.Time, 1),

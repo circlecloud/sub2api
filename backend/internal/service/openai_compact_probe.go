@@ -13,12 +13,20 @@ const (
 	// AccountTestModeCompact drives the remote-compaction probe test
 	// (native v2: streaming /responses with a compaction_trigger input item).
 	AccountTestModeCompact = "compact"
+	// AccountTestModeImage simulates a downstream /v1/images/generations request.
+	AccountTestModeImage = "image"
+	// AccountTestModeImageResponses simulates a downstream /v1/responses image_generation request.
+	AccountTestModeImageResponses = "image_responses"
 )
 
 func normalizeAccountTestMode(mode string) string {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case AccountTestModeCompact:
 		return AccountTestModeCompact
+	case AccountTestModeImage:
+		return AccountTestModeImage
+	case AccountTestModeImageResponses:
+		return AccountTestModeImageResponses
 	default:
 		return AccountTestModeDefault
 	}

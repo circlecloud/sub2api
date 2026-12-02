@@ -79,7 +79,16 @@ type SettingHandler struct {
 }
 
 // NewSettingHandler 创建系统设置处理器
-func NewSettingHandler(settingService *service.SettingService, emailService *service.EmailService, turnstileService *service.TurnstileService, opsService *service.OpsService, paymentConfigService *service.PaymentConfigService, paymentService *service.PaymentService, userAttributeService *service.UserAttributeService) *SettingHandler {
+func NewSettingHandler(settingService *service.SettingService, emailService *service.EmailService, turnstileService *service.TurnstileService, opsService *service.OpsService, paymentConfigService *service.PaymentConfigService, paymentService *service.PaymentService, userAttributeServices ...*service.UserAttributeService) *SettingHandler {
+	var userAttributeService *service.UserAttributeService
+	if len(userAttributeServices) > 0 {
+		userAttributeService = userAttributeServices[0]
+	}
+	return NewSettingHandlerWithOpenAIChatImageObjectStorage(settingService, emailService, turnstileService, opsService, paymentConfigService, paymentService, userAttributeService, nil)
+}
+
+// NewSettingHandlerWithOpenAIChatImageObjectStorage 创建带 OpenAI Chat 图片对象存储依赖的系统设置处理器。
+func NewSettingHandlerWithOpenAIChatImageObjectStorage(settingService *service.SettingService, emailService *service.EmailService, turnstileService *service.TurnstileService, opsService *service.OpsService, paymentConfigService *service.PaymentConfigService, paymentService *service.PaymentService, userAttributeService *service.UserAttributeService, openAIChatImageObjectStorageService *service.OpenAIChatImageObjectStorageService) *SettingHandler {
 	return &SettingHandler{
 		settingService:       settingService,
 		emailService:         emailService,

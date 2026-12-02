@@ -70,7 +70,7 @@
         />
       </div>
 
-      <div v-if="isOpenAIAccount" class="space-y-1.5">
+      <div v-if="canUseOpenAICompactTest || showWebSVGTestMode" class="space-y-1.5" data-testid="openai-test-mode">
         <label class="text-sm font-medium text-gray-700 dark:text-gray-300">
           {{ t('admin.accounts.openai.testMode') }}
         </label>
@@ -79,6 +79,20 @@
           :options="openAITestModeOptions"
           :disabled="status === 'connecting'"
         />
+      </div>
+
+      <div v-if="supportsOpenAIImageTest" class="space-y-1.5" data-testid="openai-image-api-mode">
+        <label class="text-sm font-medium text-gray-700 dark:text-gray-300">
+          {{ t('admin.accounts.openai.imageTestProtocol') }}
+        </label>
+        <Select
+          v-model="openAIImageTestMode"
+          :options="openAIImageTestModeOptions"
+          :disabled="status === 'connecting'"
+        />
+        <p class="text-xs text-gray-500 dark:text-gray-400">
+          {{ t('admin.accounts.openai.imageTestProtocolHint') }}
+        </p>
       </div>
 
       <div v-if="supportsPromptInput" class="space-y-1.5">
@@ -187,12 +201,18 @@
           </div>
 
           <!-- Output Lines -->
-          <div v-for="(line, index) in outputLines" :key="index" :class="line.class">
-            {{ line.text }}
-          </div>
+          <template v-for="(line, index) in outputLines" :key="index">
+            <div class="whitespace-pre-wrap break-words [overflow-wrap:anywhere]" :class="line.class">
+              {{ line.text }}<span v-if="interruptedContentIndex === index && status === 'connecting'" class="animate-pulse">_</span>
+            </div>
+            <!-- Protocol metadata stays together directly after the response heading. -->
+            <div v-if="line.isResponseHeader && imageProtocolLines.length" data-testid="image-test-protocols" class="text-cyan-300">
+              <div v-for="protocol in imageProtocolLines" :key="protocol" class="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{{ protocol }}</div>
+            </div>
+          </template>
 
           <!-- Streaming Content -->
-          <div v-if="streamingContent" class="text-green-400">
+          <div v-if="streamingContent" data-testid="streaming-content" class="whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-green-400">
             {{ streamingContent }}<span class="animate-pulse">_</span>
           </div>
 
@@ -383,6 +403,7 @@ const { copyToClipboard } = useClipboard()
 interface OutputLine {
   text: string
   class: string
+  isResponseHeader?: boolean
 }
 
 interface PreviewMedia {
@@ -402,7 +423,11 @@ const emit = defineEmits<{
 const terminalRef = ref<HTMLElement | null>(null)
 const status = ref<'idle' | 'connecting' | 'success' | 'error'>('idle')
 const outputLines = ref<OutputLine[]>([])
+const imageRequestProtocol = ref('')
+const imageUpstreamProtocol = ref('')
+const imageProtocolLines = computed(() => [imageRequestProtocol.value, imageUpstreamProtocol.value].filter(Boolean))
 const streamingContent = ref('')
+const interruptedContentIndex = ref<number | null>(null)
 const errorMessage = ref('')
 const availableModels = ref<ClaudeModel[]>([])
 const selectedModelId = ref('')
@@ -414,6 +439,10 @@ const generatedAudios = ref<PreviewMedia[]>([])
 const generatedVideos = ref<PreviewMedia[]>([])
 const previewImageUrl = ref('')
 const testMode = ref<'default' | 'compact'>('default')
+const openAIImageTestMode = ref<'image' | 'image_responses'>('image')
+const imageSize = ref('auto')
+const imageQuality = ref('auto')
+const imageOutputFormat = ref('png')
 const grokTestMode = ref<'text' | 'image' | 'video' | 'search' | 'tts' | 'stt' | 'realtime'>('text')
 const uploadImageDataURL = ref('')
 const uploadImagePreview = ref('')
@@ -450,6 +479,9 @@ const supportsOpenAIImageTest = computed(() => {
   if (!modelID.startsWith('gpt-image-')) return false
   return props.account?.platform === 'openai'
 })
+const canUseOpenAICompactTest = computed(
+  () => isOpenAIAccount.value && props.account?.type === 'oauth' && !isOpenAISiwcAccount(props.account) && props.account?.upstream_protocol !== 'excel' && !supportsOpenAIImageTest.value
+)
 
 const isGrokImageModel = (id: string) => {
   const modelID = id.toLowerCase()
@@ -632,6 +664,11 @@ const promptInputHint = computed(() => {
   if (grokTestMode.value === 'video') {
     return t('admin.accounts.videoTestHint')
   }
+  if (supportsOpenAIImageTest.value) {
+    return openAIImageTestMode.value === 'image_responses'
+      ? t('admin.accounts.openai.imageTestHintResponses')
+      : t('admin.accounts.openai.imageTestHintImages')
+  }
   if (grokTestMode.value === 'image' || supportsImageTest.value) {
     return t('admin.accounts.imageTestHint')
   }
@@ -651,6 +688,12 @@ const promptInputHint = computed(() => {
 })
 
 const testModeSummary = computed(() => {
+  if (isCompactTest.value) return t('admin.accounts.openai.testModeCompact')
+  if (supportsOpenAIImageTest.value) {
+    return openAIImageTestMode.value === 'image_responses'
+      ? t('admin.accounts.openai.imageTestModeResponses')
+      : t('admin.accounts.openai.imageTestModeImages')
+  }
   if (isGrokAccount.value) {
     switch (grokTestMode.value) {
       case 'video':
@@ -739,6 +782,10 @@ watch(
     if (newVal && props.account) {
       testPrompt.value = ''
       testMode.value = 'default'
+      openAIImageTestMode.value = 'image'
+      imageSize.value = 'auto'
+      imageQuality.value = 'auto'
+      imageOutputFormat.value = 'png'
       grokTestMode.value = 'text'
       resetState()
       await loadAvailableModels()
@@ -760,8 +807,27 @@ watch(grokTestMode, () => {
   applyDefaultPromptForMode()
 })
 
-const loadAvailableModels = async () => {
-  if (!props.account) return
+watch(supportsOpenAIImageTest, (supportsImage, previouslySupportedImage) => {
+  if (supportsImage) {
+    applyDefaultPromptForMode()
+    return
+  }
+  if (
+    previouslySupportedImage &&
+    !promptEdited.value &&
+    testPrompt.value === t('admin.accounts.imagePromptDefault')
+  ) {
+    testPrompt.value = ''
+  }
+})
+
+type LoadAvailableModelsOptions = {
+  refresh?: boolean
+}
+
+const loadAvailableModels = async (options: LoadAvailableModelsOptions = {}) => {
+  const account = props.account
+  if (!account || !props.show || !canUseAccountInference(account)) { loadingModels.value = false; return }
 
   loadingModels.value = true
   selectedModelId.value = '' // Reset selection before loading
@@ -793,7 +859,10 @@ const loadAvailableModels = async () => {
 const resetState = () => {
   status.value = 'idle'
   outputLines.value = []
+  imageRequestProtocol.value = ''
+  imageUpstreamProtocol.value = ''
   streamingContent.value = ''
+  interruptedContentIndex.value = null
   errorMessage.value = ''
   generatedImages.value = []
   generatedAudios.value = []
@@ -813,7 +882,33 @@ const abortStream = () => {
   }
 }
 
-const addLine = (text: string, className: string = 'text-gray-300') => {
+const flushStreamingContent = (preservePartialLine = false) => {
+  if (!preservePartialLine) interruptedContentIndex.value = null
+  if (!streamingContent.value) return
+  outputLines.value.push({ text: streamingContent.value, class: 'text-green-300' })
+  if (preservePartialLine && !streamingContent.value.endsWith('\n')) {
+    interruptedContentIndex.value = outputLines.value.length - 1
+  }
+  streamingContent.value = ''
+}
+
+const appendStreamingContent = (text: string) => {
+  // Status logs are independent of content deltas. A stage's duration (or a
+  // body's next token) still belongs to its open line, even after a log arrives.
+  if (interruptedContentIndex.value !== null) {
+    const newline = text.indexOf('\n')
+    outputLines.value[interruptedContentIndex.value].text += newline < 0 ? text : text.slice(0, newline)
+    if (newline < 0) return
+    interruptedContentIndex.value = null
+    // The output row boundary supplies this newline; subsequent paragraphs
+    // and whitespace remain untouched in the streaming block.
+    text = text.slice(newline + 1)
+  }
+  streamingContent.value += text
+}
+
+const addLine = (text: string, className: string = 'text-gray-300', preservePartialLine = false) => {
+  flushStreamingContent(preservePartialLine)
   outputLines.value.push({ text, class: className })
   scrollToBottom()
 }
@@ -850,6 +945,9 @@ const startTest = async () => {
       model_id: string
       prompt: string
       mode?: string
+      image_size?: string
+      quality?: string
+      output_format?: string
       image_data_url?: string
       audio_data_url?: string
     } = {
@@ -978,12 +1076,12 @@ const handleEvent = (event: {
         'text-gray-400'
       )
       addLine('', 'text-gray-300')
-      addLine(t('admin.accounts.response'), 'text-yellow-400')
+      outputLines.value.push({ text: t('admin.accounts.response'), class: 'text-yellow-400', isResponseHeader: true })
       break
 
     case 'content':
       if (event.text) {
-        streamingContent.value += event.text
+        appendStreamingContent(event.text)
         scrollToBottom()
       }
       break
@@ -1020,17 +1118,23 @@ const handleEvent = (event: {
 
     case 'status':
       if (event.text) {
-        addLine(event.text, 'text-cyan-300')
+        // Account image tests report the request and first actual upstream as
+        // separate status events. Keep their exact text outside content deltas.
+        if (supportsOpenAIImageTest.value && event.text.startsWith('请求协议: ')) {
+          imageRequestProtocol.value = event.text
+        } else if (supportsOpenAIImageTest.value && event.text.startsWith('上游协议: ')) {
+          imageUpstreamProtocol.value ||= event.text
+        } else {
+          addLine(event.text, 'text-cyan-300', true)
+        }
       }
       break
 
     case 'test_complete':
       // Move streaming content to output lines
-      if (streamingContent.value) {
-        addLine(streamingContent.value, 'text-green-300')
-        streamingContent.value = ''
-      }
-      if (event.success) {
+      flushStreamingContent()
+      scrollToBottom()
+      if (event.success && status.value !== 'error') {
         status.value = 'success'
       } else {
         status.value = 'error'
@@ -1045,6 +1149,10 @@ const handleEvent = (event: {
         addLine(streamingContent.value, 'text-green-300')
         streamingContent.value = ''
       }
+      status.value = 'error'
+      errorMessage.value = event.error?.trim() || errorMessage.value.trim() || t('common.unknownError')
+      flushStreamingContent()
+      scrollToBottom()
       break
   }
 }

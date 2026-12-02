@@ -3,9 +3,13 @@
 package service
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"image"
+	"image/png"
 	"io"
 	"strings"
 	"testing"
@@ -16,6 +20,24 @@ import (
 )
 
 const batchImageTestData = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ"
+
+func TestParseBatchImageResultLine_OutputDimensions(t *testing.T) {
+	var encoded bytes.Buffer
+	require.NoError(t, png.Encode(&encoded, image.NewRGBA(image.Rect(0, 0, 17, 9))))
+	imageData := base64.StdEncoding.EncodeToString(encoded.Bytes())
+	for _, tc := range []struct{ name, data, want string }{
+		{"pixels", imageData, "17x9"},
+		{"unknown", "invalid-base64", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			line := `{"key":"image","response":{"candidates":[{"content":{"parts":[{"inlineData":{"mimeType":"image/png","data":"invalid-base64"}},{"inline_data":{"mime_type":"image/png","data":"` + tc.data + `"}}]}}]}}`
+			parsed, err := ParseBatchImageResultLine([]byte(line), 1)
+			require.NoError(t, err)
+			require.Equal(t, 2, parsed.ImageCount)
+			require.Equal(t, tc.want, parsed.ImageOutputSize)
+		})
+	}
+}
 
 func TestParseBatchImageResultLine_SuccessShapes(t *testing.T) {
 	tests := []struct {

@@ -780,6 +780,7 @@ func TestHandleChatStreamingResponse_SilentRefusalReasoningSummaryExempt(t *test
 		"gpt-5.5",
 		time.Now(),
 		openAISilentRefusalMinRequestBodyBytes,
+		false,
 	)
 	require.NoError(t, err)
 	require.NotNil(t, result)
@@ -1427,13 +1428,160 @@ func TestBufferRawChatCompletions_RejectsOversizedResponse(t *testing.T) {
 	require.Equal(t, http.StatusBadGateway, rec.Code)
 }
 
-func rawChatCompletionsTestConfig() *config.Config {
-	return &config.Config{
-		Security: config.SecurityConfig{
-			URLAllowlist: config.URLAllowlistConfig{
-				Enabled:           false,
-				AllowInsecureHTTP: true,
-			},
+func TestStreamRawChatCompletions_PreOutputImageRateLimitReturnsPendingFailover(t *testing.T) {
+	repo := &modelNotFoundAccountRepoStub{}
+	svc := &OpenAIGatewayService{rateLimitService: &RateLimitService{accountRepo: repo}}
+	account := newOpenAIImageCooldownProxyAccount(781)
+
+	result, err, rec := runRawChatCompletionsSSETest(
+		t,
+		svc,
+		account,
+		openAIImageCooldownTestSSEBody(),
+		context.Background(),
+		knownOpenAIImageIntent(true),
+	)
+
+	require.Nil(t, result)
+	var failoverErr *UpstreamFailoverError
+	require.ErrorAs(t, err, &failoverErr)
+	require.True(t, failoverErr.RetryableOnSameAccount)
+	require.Equal(t, openAIImageCooldownTestSSEPayload(), failoverErr.ResponseBody)
+	require.Equal(t, "raw-sse-request", failoverErr.ResponseHeaders.Get("X-Request-Id"))
+	require.Empty(t, rec.Body.String())
+	require.Empty(t, repo.modelRateLimitCalls)
+
+	failoverErr.FinalizePendingOpenAIImageCooldown(context.Background())
+	require.Len(t, repo.modelRateLimitCalls, 1)
+	require.Equal(t, openAIImageGenerationRateLimitKey, repo.modelRateLimitCalls[0].scope)
+}
+
+func TestStreamRawChatCompletions_PostOutputImageRateLimitFinalizesExactlyOnce(t *testing.T) {
+	partial := "data: " + `{"id":"chatcmpl_partial","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"partial"}}]}` + "\n\n"
+	failed := string(openAIImageCooldownTestSSEBody())
+	upstreamBody := []byte(partial + failed + failed)
+
+	for _, test := range []struct {
+		name    string
+		account *Account
+	}{
+		{name: "direct", account: &Account{ID: 782, Platform: PlatformOpenAI, Type: AccountTypeOAuth}},
+		{name: "proxy pool", account: newOpenAIImageCooldownProxyAccount(783)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			repo := &modelNotFoundAccountRepoStub{}
+			svc := &OpenAIGatewayService{rateLimitService: &RateLimitService{accountRepo: repo}}
+
+			result, err, rec := runRawChatCompletionsSSETest(
+				t,
+				svc,
+				test.account,
+				upstreamBody,
+				context.Background(),
+				knownOpenAIImageIntent(true),
+			)
+
+			require.NotNil(t, result)
+			require.Error(t, err)
+			var failoverErr *UpstreamFailoverError
+			require.False(t, errors.As(err, &failoverErr))
+			require.Equal(t, string(upstreamBody), rec.Body.String())
+			require.Len(t, repo.modelRateLimitCalls, 1)
+			require.Equal(t, openAIImageGenerationRateLimitKey, repo.modelRateLimitCalls[0].scope)
+		})
+	}
+}
+
+func TestStreamRawChatCompletions_CanonicalFalseBlocksBodyMarkerImagePending(t *testing.T) {
+	repo := &modelNotFoundAccountRepoStub{}
+	svc := &OpenAIGatewayService{rateLimitService: &RateLimitService{accountRepo: repo}}
+	account := newOpenAIImageCooldownProxyAccount(784)
+
+	result, err, rec := runRawChatCompletionsSSETest(
+		t,
+		svc,
+		account,
+		openAIImageCooldownTestSSEBody(),
+		context.Background(),
+		knownOpenAIImageIntent(false),
+	)
+
+	require.Nil(t, result)
+	var failoverErr *UpstreamFailoverError
+	require.ErrorAs(t, err, &failoverErr)
+	require.True(t, failoverErr.RetryableOnSameAccount)
+	require.False(t, failoverErr.HasPendingOpenAIImageCooldown())
+	require.Equal(t, openAIImageCooldownTestSSEPayload(), failoverErr.ResponseBody)
+	require.Empty(t, rec.Body.String())
+	require.Empty(t, repo.modelRateLimitCalls)
+}
+
+func TestStreamRawChatCompletions_GrokUsesGrokQuotaSideEffectOnly(t *testing.T) {
+	repo := &grokQuotaAccountRepo{}
+	svc := &OpenAIGatewayService{accountRepo: repo}
+	account := &Account{ID: 785, Platform: PlatformGrok, Type: AccountTypeOAuth}
+
+	result, err, rec := runRawChatCompletionsSSETest(
+		t,
+		svc,
+		account,
+		openAIImageCooldownTestSSEBody(),
+		context.Background(),
+		knownOpenAIImageIntent(true),
+	)
+
+	require.Nil(t, result)
+	var failoverErr *UpstreamFailoverError
+	require.ErrorAs(t, err, &failoverErr)
+	require.False(t, failoverErr.HasPendingOpenAIImageCooldown())
+	require.Empty(t, rec.Body.String())
+	require.Equal(t, 1, repo.rateLimitedCalls)
+	require.Equal(t, account.ID, repo.lastRateLimitedID)
+}
+
+func TestStreamRawChatCompletions_ClientCanceledBeforeImageErrorDoesNotWriteCooldown(t *testing.T) {
+	requestCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	repo := &modelNotFoundAccountRepoStub{}
+	svc := &OpenAIGatewayService{rateLimitService: &RateLimitService{accountRepo: repo}}
+	account := &Account{ID: 786, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+
+	result, err, rec := runRawChatCompletionsSSETest(
+		t,
+		svc,
+		account,
+		openAIImageCooldownTestSSEBody(),
+		requestCtx,
+		knownOpenAIImageIntent(true),
+	)
+
+	require.NotNil(t, result)
+	require.Error(t, err)
+	var failoverErr *UpstreamFailoverError
+	require.False(t, errors.As(err, &failoverErr))
+	require.Equal(t, string(openAIImageCooldownTestSSEBody()), rec.Body.String())
+	require.Empty(t, repo.modelRateLimitCalls)
+}
+
+func runRawChatCompletionsSSETest(
+	t *testing.T,
+	svc *OpenAIGatewayService,
+	account *Account,
+	upstreamBody []byte,
+	requestCtx context.Context,
+	imageIntent openAIImageIntentBoundary,
+) (*OpenAIForwardResult, error, *httptest.ResponseRecorder) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil).WithContext(requestCtx)
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header: http.Header{
+			"Content-Type": []string{"text/event-stream"},
+			"X-Request-Id": []string{"raw-sse-request"},
+			"Retry-After":  []string{"1"},
 		},
 		Body: io.NopCloser(bytes.NewReader(upstreamBody)),
 	}
@@ -1455,18 +1603,243 @@ func rawChatCompletionsTestConfig() *config.Config {
 	return result, err, rec
 }
 
-func rawChatCompletionsTestAccount() *Account {
-	return &Account{
-		ID:          101,
-		Name:        "raw-openai-apikey",
-		Platform:    PlatformOpenAI,
-		Type:        AccountTypeAPIKey,
-		Concurrency: 1,
-		Credentials: map[string]any{
-			"api_key":  "sk-test",
-			"base_url": "http://upstream.example",
+func TestForwardAsRawChatCompletions_ImageIntentControlsPendingCooldown(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	tests := []struct {
+		name        string
+		imageIntent bool
+		response    string
+		wantPending bool
+	}{
+		{
+			name:        "image quota attaches pending",
+			imageIntent: true,
+			response:    string(openAIImageCooldownTestBody()),
+			wantPending: true,
+		},
+		{
+			name:        "generic quota does not attach pending",
+			imageIntent: true,
+			response:    `{"error":{"type":"rate_limit_exceeded","message":"Rate limit reached for gpt-5.4 tokens per min. Please try again in 1s."}}`,
+			wantPending: false,
+		},
+		{
+			name:        "text request does not attach image pending",
+			imageIntent: false,
+			response:    string(openAIImageCooldownTestBody()),
+			wantPending: false,
 		},
 	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := []byte(`{"model":"gpt-image-2","messages":[{"role":"user","content":"draw"}],"stream":false}`)
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+			upstream := &httpUpstreamRecorder{resp: &http.Response{
+				StatusCode: http.StatusTooManyRequests,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(tt.response)),
+			}}
+			repo := &modelNotFoundAccountRepoStub{}
+			svc := &OpenAIGatewayService{
+				cfg:              rawChatCompletionsTestConfig(),
+				httpUpstream:     upstream,
+				rateLimitService: &RateLimitService{accountRepo: repo},
+			}
+			poolID := int64(9520)
+			resolver := NewProxyResolver(&proxyResolverMemberRepoStub{members: []ProxyPoolMember{{
+				ID:            9521,
+				ProxyID:       poolID,
+				NormalizedURL: "http://127.0.0.1:18080",
+				Scheme:        ProxyProtocolHTTP,
+				Status:        ProxyPoolMemberStatusActive,
+				Enabled:       true,
+			}}})
+			t.Cleanup(resolver.Stop)
+			svc.proxyResolver = resolver
+			account := rawChatCompletionsTestAccount()
+			account.ProxyID = &poolID
+			account.Proxy = &Proxy{
+				ID:                    poolID,
+				Protocol:              ProxyProtocolPool,
+				PoolSwitchOnStatus:    true,
+				PoolSwitchStatusCodes: []int{http.StatusTooManyRequests},
+			}
+
+			result, err := svc.forwardAsRawChatCompletionsWithImageIntent(context.Background(), c, account, body, "", tt.imageIntent)
+
+			require.NotNil(t, upstream.lastReq)
+			require.Nil(t, result)
+			var failoverErr *UpstreamFailoverError
+			require.ErrorAs(t, err, &failoverErr)
+			require.True(t, failoverErr.RetryableOnSameAccount)
+			require.Equal(t, tt.wantPending, failoverErr.HasPendingOpenAIImageCooldown())
+			require.Empty(t, repo.modelRateLimitCalls)
+		})
+	}
+}
+
+func TestForwardAsRawChatCompletions_KnownFalseNonProxyDoesNotWriteImageCooldown(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	body := []byte(`{"model":"gpt-image-2","messages":[{"role":"user","content":"write a concise answer"}],"stream":false}`)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+	upstream := &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: http.StatusTooManyRequests,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(bytes.NewReader(openAIImageCooldownTestBody())),
+	}}
+	repo := &errorPolicyRepoStub{}
+	cfg := rawChatCompletionsTestConfig()
+	rateLimitService := NewRateLimitService(repo, nil, cfg, nil, nil)
+	svc := &OpenAIGatewayService{
+		cfg:              cfg,
+		httpUpstream:     upstream,
+		rateLimitService: rateLimitService,
+	}
+	rateLimitService.SetAccountRuntimeBlocker(svc)
+	account := rawChatCompletionsTestAccount()
+
+	result, err := svc.forwardAsRawChatCompletionsWithImageIntent(context.Background(), c, account, body, "", false)
+
+	require.Nil(t, result)
+	var failoverErr *UpstreamFailoverError
+	require.ErrorAs(t, err, &failoverErr)
+	require.False(t, failoverErr.HasPendingOpenAIImageCooldown())
+	require.Empty(t, repo.modelRateLimitCalls)
+	require.True(t, svc.isOpenAIAccountRuntimeBlocked(account))
+}
+
+func TestOpenAIGatewayService_CanonicalFalseMappedToImageModelHasNoPendingCooldown(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	body := []byte(`{"model":"text-alias","input":"write a concise answer","stream":false}`)
+	upstream := &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: http.StatusTooManyRequests,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(bytes.NewReader(openAIImageCooldownTestBody())),
+	}}
+	repo := &modelNotFoundAccountRepoStub{}
+	svc := newOpenAIImageGenerationControlTestService(upstream)
+	svc.rateLimitService = &RateLimitService{accountRepo: repo}
+	poolID := int64(9510)
+	resolver := NewProxyResolver(&proxyResolverMemberRepoStub{members: []ProxyPoolMember{{
+		ID:            9511,
+		ProxyID:       poolID,
+		NormalizedURL: "http://127.0.0.1:18080",
+		Scheme:        ProxyProtocolHTTP,
+		Status:        ProxyPoolMemberStatusActive,
+		Enabled:       true,
+	}}})
+	t.Cleanup(resolver.Stop)
+	svc.proxyResolver = resolver
+	account := newOpenAIImageGenerationControlTestAccount()
+	account.Credentials["model_mapping"] = map[string]any{"text-alias": "gpt-image-2"}
+	account.ProxyID = &poolID
+	account.Proxy = &Proxy{
+		ID:                    poolID,
+		Protocol:              ProxyProtocolPool,
+		PoolSwitchOnStatus:    true,
+		PoolSwitchStatusCodes: []int{http.StatusTooManyRequests},
+	}
+	c, _ := newOpenAIImageGenerationControlTestContext(true, "unit-test-agent/1.0")
+	SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+	SetOpenAIImageIntentHint(c, false)
+
+	result, err := svc.Forward(context.Background(), c, account, body)
+
+	require.Nil(t, result)
+	var failoverErr *UpstreamFailoverError
+	require.ErrorAs(t, err, &failoverErr)
+	require.True(t, failoverErr.RetryableOnSameAccount)
+	require.False(t, failoverErr.HasPendingOpenAIImageCooldown())
+	require.Empty(t, repo.modelRateLimitCalls)
+}
+
+func TestOpenAIGatewayService_CanonicalFalseMappedToImageModelSSEHasNoImageCooldown(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, test := range []struct {
+		name string
+		body []byte
+	}{
+		{name: "non-stream", body: []byte(`{"model":"text-alias","input":"write a concise answer","stream":false}`)},
+		{name: "stream", body: []byte(`{"model":"text-alias","input":"write a concise answer","stream":true}`)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			upstream := &httpUpstreamRecorder{resp: &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(bytes.NewReader(openAIImageCooldownTestSSEBody())),
+			}}
+			repo := &modelNotFoundAccountRepoStub{}
+			svc := newOpenAIImageGenerationControlTestService(upstream)
+			svc.rateLimitService = &RateLimitService{accountRepo: repo}
+			poolID := int64(9530)
+			resolver := NewProxyResolver(&proxyResolverMemberRepoStub{members: []ProxyPoolMember{{
+				ID:            9531,
+				ProxyID:       poolID,
+				NormalizedURL: "http://127.0.0.1:18080",
+				Scheme:        ProxyProtocolHTTP,
+				Status:        ProxyPoolMemberStatusActive,
+				Enabled:       true,
+			}}})
+			t.Cleanup(resolver.Stop)
+			svc.proxyResolver = resolver
+			account := newOpenAIImageGenerationControlTestAccount()
+			account.Credentials["model_mapping"] = map[string]any{"text-alias": "gpt-image-2"}
+			account.ProxyID = &poolID
+			account.Proxy = &Proxy{
+				ID:                    poolID,
+				Protocol:              ProxyProtocolPool,
+				PoolSwitchOnStatus:    true,
+				PoolSwitchStatusCodes: []int{http.StatusTooManyRequests},
+			}
+			c, _ := newOpenAIImageGenerationControlTestContext(true, "unit-test-agent/1.0")
+			SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+			SetOpenAIImageIntentHint(c, false)
+
+			result, err := svc.Forward(context.Background(), c, account, test.body)
+
+			require.Nil(t, result)
+			var failoverErr *UpstreamFailoverError
+			require.ErrorAs(t, err, &failoverErr)
+			require.True(t, failoverErr.RetryableOnSameAccount)
+			require.False(t, failoverErr.HasPendingOpenAIImageCooldown())
+			require.Empty(t, repo.modelRateLimitCalls)
+		})
+	}
+}
+
+func TestOpenAIGatewayService_CanonicalFalseMappedToImageModelUsesNormalNonProxy429(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	body := []byte(`{"model":"text-alias","input":"write a concise answer","stream":false}`)
+	upstream := &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: http.StatusTooManyRequests,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(bytes.NewReader(openAIImageCooldownTestBody())),
+	}}
+	repo := &errorPolicyRepoStub{}
+	svc := newOpenAIImageGenerationControlTestService(upstream)
+	rateLimitService := NewRateLimitService(repo, nil, svc.cfg, nil, nil)
+	svc.rateLimitService = rateLimitService
+	rateLimitService.SetAccountRuntimeBlocker(svc)
+	account := newOpenAIImageGenerationControlTestAccount()
+	account.Credentials["model_mapping"] = map[string]any{"text-alias": "gpt-image-2"}
+	c, _ := newOpenAIImageGenerationControlTestContext(true, "unit-test-agent/1.0")
+	SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+	SetOpenAIImageIntentHint(c, false)
+
+	result, err := svc.Forward(context.Background(), c, account, body)
+
+	require.Nil(t, result)
+	var failoverErr *UpstreamFailoverError
+	require.ErrorAs(t, err, &failoverErr)
+	require.False(t, failoverErr.RetryableOnSameAccount)
+	require.False(t, failoverErr.HasPendingOpenAIImageCooldown())
+	require.Empty(t, repo.modelRateLimitCalls)
+	require.True(t, svc.isOpenAIAccountRuntimeBlocked(account))
 }
 
 func largeRawChatCompletionsBody() []byte {

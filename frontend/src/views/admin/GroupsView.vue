@@ -1052,6 +1052,20 @@
               {{ t("admin.groups.imagePricing.perImageBilling") }}
             </label>
           </div>
+          <div class="mb-4">
+            <label class="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
+              <input
+                v-model="createForm.extra.image_token_billing_enabled"
+                data-test="create-image-token-billing"
+                type="checkbox"
+                class="rounded border-gray-300 text-blue-600 focus:ring-blue-500"
+              />
+              {{ t("admin.groups.imageTokenBillingEnabled") }}
+            </label>
+            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+              {{ t("admin.groups.imageTokenBillingHint") }}
+            </p>
+          </div>
           <div
             v-if="createForm.image_rate_independent"
             class="mb-4"
@@ -1073,6 +1087,7 @@
               <label class="input-label">1K ($)</label>
               <input
                 v-model.number="createForm.image_price_1k"
+                data-test="create-image-price-1k"
                 type="number"
                 step="0.001"
                 min="0"
@@ -2700,6 +2715,20 @@
               {{ t("admin.groups.imagePricing.perImageBilling") }}
             </label>
           </div>
+          <div class="mb-4">
+            <label class="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
+              <input
+                v-model="editForm.extra.image_token_billing_enabled"
+                data-test="edit-image-token-billing"
+                type="checkbox"
+                class="rounded border-gray-300 text-blue-600 focus:ring-blue-500"
+              />
+              {{ t("admin.groups.imageTokenBillingEnabled") }}
+            </label>
+            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+              {{ t("admin.groups.imageTokenBillingHint") }}
+            </p>
+          </div>
           <div
             v-if="editForm.image_rate_independent"
             class="mb-4"
@@ -2721,6 +2750,7 @@
               <label class="input-label">1K ($)</label>
               <input
                 v-model.number="editForm.image_price_1k"
+                data-test="edit-image-price-1k"
                 type="number"
                 step="0.001"
                 min="0"

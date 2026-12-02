@@ -117,7 +117,7 @@ func ApplyOpenAIImageBillingResolution(result *OpenAIForwardResult) {
 		return
 	}
 	inputSize := strings.TrimSpace(result.ImageInputSize)
-	if inputSize == "" && strings.TrimSpace(result.ImageSize) != ImageBillingSize2K {
+	if inputSize == "" && !result.imageInputSizeCaptured && result.ImageSizeSource == "" && strings.TrimSpace(result.ImageSize) != ImageBillingSize2K {
 		inputSize = strings.TrimSpace(result.ImageSize)
 	}
 	outputSizes := result.ImageOutputSizes
@@ -140,7 +140,7 @@ func ApplyForwardImageBillingResolution(result *ForwardResult) {
 		return
 	}
 	inputSize := strings.TrimSpace(result.ImageInputSize)
-	if inputSize == "" && strings.TrimSpace(result.ImageSize) != ImageBillingSize2K {
+	if inputSize == "" && !result.imageInputSizeCaptured && result.ImageSizeSource == "" && strings.TrimSpace(result.ImageSize) != ImageBillingSize2K {
 		inputSize = strings.TrimSpace(result.ImageSize)
 	}
 	outputSizes := result.ImageOutputSizes
@@ -213,6 +213,37 @@ func firstDisplayImageOutputSize(outputSizes []string) string {
 		}
 	}
 	return ""
+}
+
+// largestDisplayImageOutputSize selects the largest decoded pixel size for the
+// single-value usage field while preserving the original order in the slice.
+func parseImagePixelSize(value string) (int, int, bool) {
+	parts := strings.Split(strings.TrimSpace(value), "x")
+	if len(parts) != 2 {
+		return 0, 0, false
+	}
+	width, errW := strconv.Atoi(strings.TrimSpace(parts[0]))
+	height, errH := strconv.Atoi(strings.TrimSpace(parts[1]))
+	return width, height, errW == nil && errH == nil && width > 0 && height > 0
+}
+
+func largestDisplayImageOutputSize(outputSizes []string) string {
+	best := ""
+	bestWidth, bestHeight := 0, 0
+	for _, output := range outputSizes {
+		trimmed := strings.TrimSpace(output)
+		width, height, ok := parseImagePixelSize(trimmed)
+		if !ok {
+			if best == "" {
+				best = trimmed
+			}
+			continue
+		}
+		if best == "" || width*height > bestWidth*bestHeight || (width*height == bestWidth*bestHeight && (width > bestWidth || (width == bestWidth && height > bestHeight))) {
+			best, bestWidth, bestHeight = trimmed, width, height
+		}
+	}
+	return best
 }
 
 func imageTierRank(tier string) int {

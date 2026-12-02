@@ -105,7 +105,7 @@ func TestOpenAICapacityShedModelRule_HTTP(t *testing.T) {
 	body := []byte(`{"error":{"code":"server_is_overloaded","message":"overloaded"}}`)
 	err := svc.handleFailoverErrorResponsePassthrough(context.Background(),
 		&http.Response{StatusCode: http.StatusServiceUnavailable, Header: http.Header{}}, c, account,
-		[]byte(`{"model":"alias"}`), body)
+		[]byte(`{"model":"alias"}`), body, false)
 	var failover *UpstreamFailoverError
 	require.ErrorAs(t, err, &failover)
 	require.False(t, failover.RetryableOnSameAccount)

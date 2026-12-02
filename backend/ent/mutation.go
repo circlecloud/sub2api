@@ -47020,6 +47020,10 @@ type UsageLogMutation struct {
 	ip_address                   *string
 	image_count                  *int
 	addimage_count               *int
+	image_input_count            *int
+	addimage_input_count         *int
+	file_input_count             *int
+	addfile_input_count          *int
 	image_size                   *string
 	image_input_size             *string
 	image_output_size            *string
@@ -49169,6 +49173,118 @@ func (m *UsageLogMutation) ResetImageCount() {
 	m.addimage_count = nil
 }
 
+// SetImageInputCount sets the "image_input_count" field.
+func (m *UsageLogMutation) SetImageInputCount(i int) {
+	m.image_input_count = &i
+	m.addimage_input_count = nil
+}
+
+// ImageInputCount returns the value of the "image_input_count" field in the mutation.
+func (m *UsageLogMutation) ImageInputCount() (r int, exists bool) {
+	v := m.image_input_count
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldImageInputCount returns the old "image_input_count" field's value of the UsageLog entity.
+// If the UsageLog object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *UsageLogMutation) OldImageInputCount(ctx context.Context) (v int, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldImageInputCount is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldImageInputCount requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldImageInputCount: %w", err)
+	}
+	return oldValue.ImageInputCount, nil
+}
+
+// AddImageInputCount adds i to the "image_input_count" field.
+func (m *UsageLogMutation) AddImageInputCount(i int) {
+	if m.addimage_input_count != nil {
+		*m.addimage_input_count += i
+	} else {
+		m.addimage_input_count = &i
+	}
+}
+
+// AddedImageInputCount returns the value that was added to the "image_input_count" field in this mutation.
+func (m *UsageLogMutation) AddedImageInputCount() (r int, exists bool) {
+	v := m.addimage_input_count
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ResetImageInputCount resets all changes to the "image_input_count" field.
+func (m *UsageLogMutation) ResetImageInputCount() {
+	m.image_input_count = nil
+	m.addimage_input_count = nil
+}
+
+// SetFileInputCount sets the "file_input_count" field.
+func (m *UsageLogMutation) SetFileInputCount(i int) {
+	m.file_input_count = &i
+	m.addfile_input_count = nil
+}
+
+// FileInputCount returns the value of the "file_input_count" field in the mutation.
+func (m *UsageLogMutation) FileInputCount() (r int, exists bool) {
+	v := m.file_input_count
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldFileInputCount returns the old "file_input_count" field's value of the UsageLog entity.
+// If the UsageLog object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *UsageLogMutation) OldFileInputCount(ctx context.Context) (v int, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldFileInputCount is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldFileInputCount requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldFileInputCount: %w", err)
+	}
+	return oldValue.FileInputCount, nil
+}
+
+// AddFileInputCount adds i to the "file_input_count" field.
+func (m *UsageLogMutation) AddFileInputCount(i int) {
+	if m.addfile_input_count != nil {
+		*m.addfile_input_count += i
+	} else {
+		m.addfile_input_count = &i
+	}
+}
+
+// AddedFileInputCount returns the value that was added to the "file_input_count" field in this mutation.
+func (m *UsageLogMutation) AddedFileInputCount() (r int, exists bool) {
+	v := m.addfile_input_count
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ResetFileInputCount resets all changes to the "file_input_count" field.
+func (m *UsageLogMutation) ResetFileInputCount() {
+	m.file_input_count = nil
+	m.addfile_input_count = nil
+}
+
 // SetImageSize sets the "image_size" field.
 func (m *UsageLogMutation) SetImageSize(s string) {
 	m.image_size = &s
@@ -49948,6 +50064,12 @@ func (m *UsageLogMutation) Fields() []string {
 	if m.image_count != nil {
 		fields = append(fields, usagelog.FieldImageCount)
 	}
+	if m.image_input_count != nil {
+		fields = append(fields, usagelog.FieldImageInputCount)
+	}
+	if m.file_input_count != nil {
+		fields = append(fields, usagelog.FieldFileInputCount)
+	}
 	if m.image_size != nil {
 		fields = append(fields, usagelog.FieldImageSize)
 	}
@@ -50064,6 +50186,10 @@ func (m *UsageLogMutation) Field(name string) (ent.Value, bool) {
 		return m.IPAddress()
 	case usagelog.FieldImageCount:
 		return m.ImageCount()
+	case usagelog.FieldImageInputCount:
+		return m.ImageInputCount()
+	case usagelog.FieldFileInputCount:
+		return m.FileInputCount()
 	case usagelog.FieldImageSize:
 		return m.ImageSize()
 	case usagelog.FieldImageInputSize:
@@ -50171,6 +50297,10 @@ func (m *UsageLogMutation) OldField(ctx context.Context, name string) (ent.Value
 		return m.OldIPAddress(ctx)
 	case usagelog.FieldImageCount:
 		return m.OldImageCount(ctx)
+	case usagelog.FieldImageInputCount:
+		return m.OldImageInputCount(ctx)
+	case usagelog.FieldFileInputCount:
+		return m.OldFileInputCount(ctx)
 	case usagelog.FieldImageSize:
 		return m.OldImageSize(ctx)
 	case usagelog.FieldImageInputSize:
@@ -50473,6 +50603,20 @@ func (m *UsageLogMutation) SetField(name string, value ent.Value) error {
 		}
 		m.SetImageCount(v)
 		return nil
+	case usagelog.FieldImageInputCount:
+		v, ok := value.(int)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetImageInputCount(v)
+		return nil
+	case usagelog.FieldFileInputCount:
+		v, ok := value.(int)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetFileInputCount(v)
+		return nil
 	case usagelog.FieldImageSize:
 		v, ok := value.(string)
 		if !ok {
@@ -50614,6 +50758,12 @@ func (m *UsageLogMutation) AddedFields() []string {
 	if m.addimage_count != nil {
 		fields = append(fields, usagelog.FieldImageCount)
 	}
+	if m.addimage_input_count != nil {
+		fields = append(fields, usagelog.FieldImageInputCount)
+	}
+	if m.addfile_input_count != nil {
+		fields = append(fields, usagelog.FieldFileInputCount)
+	}
 	if m.addvideo_count != nil {
 		fields = append(fields, usagelog.FieldVideoCount)
 	}
@@ -50670,6 +50820,10 @@ func (m *UsageLogMutation) AddedField(name string) (ent.Value, bool) {
 		return m.AddedFirstTokenMs()
 	case usagelog.FieldImageCount:
 		return m.AddedImageCount()
+	case usagelog.FieldImageInputCount:
+		return m.AddedImageInputCount()
+	case usagelog.FieldFileInputCount:
+		return m.AddedFileInputCount()
 	case usagelog.FieldVideoCount:
 		return m.AddedVideoCount()
 	case usagelog.FieldVideoDurationSeconds:
@@ -50829,6 +50983,20 @@ func (m *UsageLogMutation) AddField(name string, value ent.Value) error {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.AddImageCount(v)
+		return nil
+	case usagelog.FieldImageInputCount:
+		v, ok := value.(int)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddImageInputCount(v)
+		return nil
+	case usagelog.FieldFileInputCount:
+		v, ok := value.(int)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddFileInputCount(v)
 		return nil
 	case usagelog.FieldVideoCount:
 		v, ok := value.(int)
@@ -51122,6 +51290,12 @@ func (m *UsageLogMutation) ResetField(name string) error {
 		return nil
 	case usagelog.FieldImageCount:
 		m.ResetImageCount()
+		return nil
+	case usagelog.FieldImageInputCount:
+		m.ResetImageInputCount()
+		return nil
+	case usagelog.FieldFileInputCount:
+		m.ResetFileInputCount()
 		return nil
 	case usagelog.FieldImageSize:
 		m.ResetImageSize()

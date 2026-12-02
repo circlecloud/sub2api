@@ -139,6 +139,54 @@ func AccountAvailableModelsSignature(account *Account) string {
 	return strings.Join(parts, "|")
 }
 
+func OpenAIImageBackendModelIDsForModelsList(ctx context.Context, settingService *SettingService) []string {
+	modelSet := make(map[string]struct{})
+	models := make([]string, 0)
+	addModel := func(model string) {
+		model = strings.TrimSpace(model)
+		if model == "" || strings.Contains(model, "*") {
+			return
+		}
+		if _, exists := modelSet[model]; exists {
+			return
+		}
+		modelSet[model] = struct{}{}
+		models = append(models, model)
+	}
+
+	if settingService != nil {
+		if cfg, err := settingService.GetOpenAIImageBackendModelMappingConfig(ctx); err == nil {
+			for model := range cfg.ModelMapping {
+				addModel(model)
+			}
+		}
+	}
+	if len(models) == 0 {
+		defaults := defaultOpenAIModelListSettings()
+		for _, model := range append(defaults.FreeModelIDs, defaults.PaidModelIDs...) {
+			if isOpenAIImageGenerationModel(model) {
+				addModel(model)
+			}
+		}
+	}
+	sort.Strings(models)
+	return models
+}
+
+func openAIImageBackendModelDescriptorsForModelsList(ctx context.Context, settingService *SettingService) []AvailableModelDescriptor {
+	defaultsByID := openAIDefaultModelDescriptorsByID()
+	ids := OpenAIImageBackendModelIDsForModelsList(ctx, settingService)
+	items := make([]AvailableModelDescriptor, 0, len(ids))
+	for _, id := range ids {
+		if item, ok := defaultsByID[id]; ok {
+			items = append(items, item)
+			continue
+		}
+		items = append(items, genericAvailableModelDescriptor(id))
+	}
+	return items
+}
+
 func availableModelDescriptorsFromOpenAIModelIDs(ids []string) []AvailableModelDescriptor {
 	defaultsByID := openAIDefaultModelDescriptorsByID()
 	items := make([]AvailableModelDescriptor, 0, len(ids))

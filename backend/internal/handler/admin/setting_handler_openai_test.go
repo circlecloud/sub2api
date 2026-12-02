@@ -263,6 +263,21 @@ func TestSettingHandler_GetOpenAISettings_ReturnsStickySessionNoSlotAction(t *te
 	require.Equal(t, service.OpenAIStickySessionNoSlotActionSwitchAccount, settings.OpenAIStickySessionNoSlotAction)
 }
 
+func TestOpenAISessionSchedulingSystemSettingsDTO(t *testing.T) {
+	settings := &service.SystemSettings{OpenAISchedulingMode: "single_first", OpenAIStickySessionCapacityRatio: 2.25, OpenAIStickySessionTTLSeconds: 42, OpenAIStickySessionRenewalSeconds: 0}
+	var target dto.SystemSettings
+	applyOpenAISettingsToSystemSettingsDTO(&target, settings)
+	require.Equal(t, "single_first", target.OpenAISchedulingMode)
+	require.Equal(t, 2.25, target.OpenAIStickySessionCapacityRatio)
+	require.Equal(t, 42, target.OpenAIStickySessionTTLSeconds)
+	require.Zero(t, target.OpenAIStickySessionRenewalSeconds)
+	defaults := buildOpenAISettingsDTO(nil)
+	require.Equal(t, "default", defaults.OpenAISchedulingMode)
+	require.Equal(t, 1.5, defaults.OpenAIStickySessionCapacityRatio)
+	require.Equal(t, 3600, defaults.OpenAIStickySessionTTLSeconds)
+	require.Equal(t, 3600, defaults.OpenAIStickySessionRenewalSeconds)
+}
+
 func TestSettingHandler_SubscriptionPriorityRoundTrip(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	repo := newSettingHandlerRepoStub(map[string]string{})

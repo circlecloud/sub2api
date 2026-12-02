@@ -250,6 +250,16 @@ func ImageCount(v int) predicate.UsageLog {
 	return predicate.UsageLog(sql.FieldEQ(FieldImageCount, v))
 }
 
+// ImageInputCount applies equality check predicate on the "image_input_count" field. It's identical to ImageInputCountEQ.
+func ImageInputCount(v int) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldEQ(FieldImageInputCount, v))
+}
+
+// FileInputCount applies equality check predicate on the "file_input_count" field. It's identical to FileInputCountEQ.
+func FileInputCount(v int) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldEQ(FieldFileInputCount, v))
+}
+
 // ImageSize applies equality check predicate on the "image_size" field. It's identical to ImageSizeEQ.
 func ImageSize(v string) predicate.UsageLog {
 	return predicate.UsageLog(sql.FieldEQ(FieldImageSize, v))
@@ -2063,6 +2073,86 @@ func ImageCountLT(v int) predicate.UsageLog {
 // ImageCountLTE applies the LTE predicate on the "image_count" field.
 func ImageCountLTE(v int) predicate.UsageLog {
 	return predicate.UsageLog(sql.FieldLTE(FieldImageCount, v))
+}
+
+// ImageInputCountEQ applies the EQ predicate on the "image_input_count" field.
+func ImageInputCountEQ(v int) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldEQ(FieldImageInputCount, v))
+}
+
+// ImageInputCountNEQ applies the NEQ predicate on the "image_input_count" field.
+func ImageInputCountNEQ(v int) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldNEQ(FieldImageInputCount, v))
+}
+
+// ImageInputCountIn applies the In predicate on the "image_input_count" field.
+func ImageInputCountIn(vs ...int) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldIn(FieldImageInputCount, vs...))
+}
+
+// ImageInputCountNotIn applies the NotIn predicate on the "image_input_count" field.
+func ImageInputCountNotIn(vs ...int) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldNotIn(FieldImageInputCount, vs...))
+}
+
+// ImageInputCountGT applies the GT predicate on the "image_input_count" field.
+func ImageInputCountGT(v int) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldGT(FieldImageInputCount, v))
+}
+
+// ImageInputCountGTE applies the GTE predicate on the "image_input_count" field.
+func ImageInputCountGTE(v int) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldGTE(FieldImageInputCount, v))
+}
+
+// ImageInputCountLT applies the LT predicate on the "image_input_count" field.
+func ImageInputCountLT(v int) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldLT(FieldImageInputCount, v))
+}
+
+// ImageInputCountLTE applies the LTE predicate on the "image_input_count" field.
+func ImageInputCountLTE(v int) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldLTE(FieldImageInputCount, v))
+}
+
+// FileInputCountEQ applies the EQ predicate on the "file_input_count" field.
+func FileInputCountEQ(v int) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldEQ(FieldFileInputCount, v))
+}
+
+// FileInputCountNEQ applies the NEQ predicate on the "file_input_count" field.
+func FileInputCountNEQ(v int) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldNEQ(FieldFileInputCount, v))
+}
+
+// FileInputCountIn applies the In predicate on the "file_input_count" field.
+func FileInputCountIn(vs ...int) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldIn(FieldFileInputCount, vs...))
+}
+
+// FileInputCountNotIn applies the NotIn predicate on the "file_input_count" field.
+func FileInputCountNotIn(vs ...int) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldNotIn(FieldFileInputCount, vs...))
+}
+
+// FileInputCountGT applies the GT predicate on the "file_input_count" field.
+func FileInputCountGT(v int) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldGT(FieldFileInputCount, v))
+}
+
+// FileInputCountGTE applies the GTE predicate on the "file_input_count" field.
+func FileInputCountGTE(v int) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldGTE(FieldFileInputCount, v))
+}
+
+// FileInputCountLT applies the LT predicate on the "file_input_count" field.
+func FileInputCountLT(v int) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldLT(FieldFileInputCount, v))
+}
+
+// FileInputCountLTE applies the LTE predicate on the "file_input_count" field.
+func FileInputCountLTE(v int) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldLTE(FieldFileInputCount, v))
 }
 
 // ImageSizeEQ applies the EQ predicate on the "image_size" field.
