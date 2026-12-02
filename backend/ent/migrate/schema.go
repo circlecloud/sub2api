@@ -1101,6 +1101,115 @@ var (
 			},
 		},
 	}
+	// MailCodeMailboxesColumns holds the columns for the "mail_code_mailboxes" table.
+	MailCodeMailboxesColumns = []*schema.Column{
+		{Name: "id", Type: field.TypeInt64, Increment: true},
+		{Name: "created_at", Type: field.TypeTime, SchemaType: map[string]string{"postgres": "timestamptz"}},
+		{Name: "updated_at", Type: field.TypeTime, SchemaType: map[string]string{"postgres": "timestamptz"}},
+		{Name: "deleted_at", Type: field.TypeTime, Nullable: true, SchemaType: map[string]string{"postgres": "timestamptz"}},
+		{Name: "email", Type: field.TypeString, Size: 255},
+		{Name: "mailbox", Type: field.TypeString, Size: 255},
+		{Name: "status", Type: field.TypeString, Size: 20, Default: "active"},
+		{Name: "notes", Type: field.TypeString, Nullable: true, SchemaType: map[string]string{"postgres": "text"}},
+		{Name: "bound_account_id", Type: field.TypeInt64, Nullable: true},
+		{Name: "last_seen_at", Type: field.TypeTime, Nullable: true, SchemaType: map[string]string{"postgres": "timestamptz"}},
+		{Name: "metadata", Type: field.TypeJSON, SchemaType: map[string]string{"postgres": "jsonb"}},
+		{Name: "provider_id", Type: field.TypeInt64},
+	}
+	// MailCodeMailboxesTable holds the schema information for the "mail_code_mailboxes" table.
+	MailCodeMailboxesTable = &schema.Table{
+		Name:       "mail_code_mailboxes",
+		Columns:    MailCodeMailboxesColumns,
+		PrimaryKey: []*schema.Column{MailCodeMailboxesColumns[0]},
+		ForeignKeys: []*schema.ForeignKey{
+			{
+				Symbol:     "mail_code_mailboxes_mail_code_providers_mailboxes",
+				RefColumns: []*schema.Column{MailCodeProvidersColumns[0]},
+				OnDelete:   schema.NoAction,
+			},
+		},
+		Indexes: []*schema.Index{
+			{
+				Name:    "mailcodemailbox_provider_id",
+				Unique:  false,
+			},
+			{
+				Name:    "mailcodemailbox_status",
+				Unique:  false,
+				Columns: []*schema.Column{MailCodeMailboxesColumns[6]},
+			},
+			{
+				Name:    "mailcodemailbox_provider_id_email",
+				Unique:  true,
+				Annotation: &entsql.IndexAnnotation{
+					Where: "deleted_at IS NULL",
+				},
+			},
+			{
+				Name:    "mailcodemailbox_provider_id_mailbox",
+				Unique:  true,
+				Annotation: &entsql.IndexAnnotation{
+					Where: "deleted_at IS NULL",
+				},
+			},
+			{
+				Name:    "mailcodemailbox_bound_account_id",
+				Unique:  true,
+				Columns: []*schema.Column{MailCodeMailboxesColumns[8]},
+				Annotation: &entsql.IndexAnnotation{
+					Where: "deleted_at IS NULL AND bound_account_id IS NOT NULL",
+				},
+			},
+			{
+				Name:    "mailcodemailbox_deleted_at",
+				Unique:  false,
+				Columns: []*schema.Column{MailCodeMailboxesColumns[3]},
+			},
+		},
+	}
+	// MailCodeProvidersColumns holds the columns for the "mail_code_providers" table.
+	MailCodeProvidersColumns = []*schema.Column{
+		{Name: "id", Type: field.TypeInt64, Increment: true},
+		{Name: "created_at", Type: field.TypeTime, SchemaType: map[string]string{"postgres": "timestamptz"}},
+		{Name: "updated_at", Type: field.TypeTime, SchemaType: map[string]string{"postgres": "timestamptz"}},
+		{Name: "deleted_at", Type: field.TypeTime, Nullable: true, SchemaType: map[string]string{"postgres": "timestamptz"}},
+		{Name: "name", Type: field.TypeString, Size: 100},
+		{Name: "type", Type: field.TypeString, Size: 50},
+		{Name: "enabled", Type: field.TypeBool, Default: true},
+		{Name: "is_default", Type: field.TypeBool, Default: false},
+		{Name: "config", Type: field.TypeJSON, SchemaType: map[string]string{"postgres": "jsonb"}},
+	}
+	// MailCodeProvidersTable holds the schema information for the "mail_code_providers" table.
+	MailCodeProvidersTable = &schema.Table{
+		Name:       "mail_code_providers",
+		Columns:    MailCodeProvidersColumns,
+		PrimaryKey: []*schema.Column{MailCodeProvidersColumns[0]},
+		Indexes: []*schema.Index{
+			{
+				Name:    "mailcodeprovider_type",
+				Unique:  false,
+				Columns: []*schema.Column{MailCodeProvidersColumns[5]},
+			},
+			{
+				Name:    "mailcodeprovider_enabled",
+				Unique:  false,
+				Columns: []*schema.Column{MailCodeProvidersColumns[6]},
+			},
+			{
+				Name:    "mailcodeprovider_is_default",
+				Unique:  true,
+				Columns: []*schema.Column{MailCodeProvidersColumns[7]},
+				Annotation: &entsql.IndexAnnotation{
+					Where: "deleted_at IS NULL AND is_default",
+				},
+			},
+			{
+				Name:    "mailcodeprovider_deleted_at",
+				Unique:  false,
+				Columns: []*schema.Column{MailCodeProvidersColumns[3]},
+			},
+		},
+	}
 	// PaymentAuditLogsColumns holds the columns for the "payment_audit_logs" table.
 	PaymentAuditLogsColumns = []*schema.Column{
 		{Name: "id", Type: field.TypeInt64, Increment: true},
@@ -2121,6 +2230,8 @@ var (
 		GroupsTable,
 		IdempotencyRecordsTable,
 		IdentityAdoptionDecisionsTable,
+		MailCodeMailboxesTable,
+		MailCodeProvidersTable,
 		PaymentAuditLogsTable,
 		PaymentOrdersTable,
 		PaymentProviderInstancesTable,
@@ -2217,6 +2328,13 @@ func init() {
 	IdentityAdoptionDecisionsTable.ForeignKeys[1].RefTable = PendingAuthSessionsTable
 	IdentityAdoptionDecisionsTable.Annotation = &entsql.Annotation{
 		Table: "identity_adoption_decisions",
+	}
+	MailCodeMailboxesTable.ForeignKeys[0].RefTable = MailCodeProvidersTable
+	MailCodeMailboxesTable.Annotation = &entsql.Annotation{
+		Table: "mail_code_mailboxes",
+	}
+	MailCodeProvidersTable.Annotation = &entsql.Annotation{
+		Table: "mail_code_providers",
 	}
 	PaymentAuditLogsTable.Annotation = &entsql.Annotation{
 		Table: "payment_audit_logs",

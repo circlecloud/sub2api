@@ -203,7 +203,14 @@ import { useOpenAIOAuth } from '@/composables/useOpenAIOAuth'
 import { useGeminiOAuth } from '@/composables/useGeminiOAuth'
 import { useAntigravityOAuth } from '@/composables/useAntigravityOAuth'
 import { useGrokOAuth } from '@/composables/useGrokOAuth'
-import type { Account } from '@/types'
+import {
+  listProviders as listMailProviders,
+  listMailboxes as listMailProviderMailboxes,
+  type MailProvider,
+  type Mailbox
+} from '@/api/admin/mailServices'
+import { isLoginMailboxEligible, matchLoginMailbox, requiresMailboxCredentials } from '@/utils/mailServices'
+import type { Account, Proxy } from '@/types'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import Icon from '@/components/icons/Icon.vue'
 import OAuthAuthorizationFlow from '@/components/account/OAuthAuthorizationFlow.vue'

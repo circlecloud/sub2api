@@ -40,6 +40,126 @@ export default {
       autoRecoverHelp: 'Automatically recover account from error/rate-limited state on successful test'
     },
 
+    mailServices: {
+      title: 'Mail Services',
+      description: 'Manage mailbox providers and mailboxes for login flows.',
+      actions: {
+        refresh: 'Refresh',
+        manageProviders: 'Mail Providers',
+        openImportMailboxes: 'Import Mailboxes',
+        reloadMailboxes: 'Reload Mailboxes',
+        reloadMessages: 'Reload Messages',
+        createProvider: 'Create Provider',
+        edit: 'Edit',
+        setDefault: 'Set Default',
+        testing: 'Testing...',
+        delete: 'Delete',
+        disable: 'Disable',
+        enable: 'Enable',
+        importMailboxes: 'Import Mailboxes',
+        importing: 'Importing...',
+        cancel: 'Cancel',
+        save: 'Save',
+        saving: 'Saving...'
+      },
+      providers: {
+        selectTitle: 'Select a mail provider',
+        selectDescription: 'Create or select a provider to manage mailboxes.',
+        heading: 'Mail Providers',
+        helper: 'Configure providers used to fetch login verification emails.',
+        current: 'Current',
+        enabled: 'Enabled',
+        disabled: 'Disabled',
+        default: 'Default',
+        emptyTitle: 'No mail providers',
+        emptyDescription: 'Create a provider before importing mailboxes.',
+        createTitle: 'Create Mail Provider',
+        editTitle: 'Edit Mail Provider',
+        columns: {
+          name: 'Name',
+          type: 'Type',
+          state: 'State',
+          baseUrl: 'Base URL',
+          actions: 'Actions'
+        }
+      },
+      mailboxes: {
+        title: 'Mailboxes · {name}',
+        description: 'Import email addresses in batches, or add a single mailbox for login flows.',
+        allTitle: 'All Mailboxes',
+        count: '{count} mailboxes',
+        searchPlaceholder: 'Search mailboxes',
+        emptyTitle: 'No mailboxes',
+        emptyDescription: 'Import mailboxes to start receiving verification emails.'
+      },
+      messages: {
+        listTitle: 'Messages',
+        detailTitle: 'Message Detail',
+        selectMailbox: 'Select a mailbox to load messages.',
+        loadingList: 'Loading messages...',
+        empty: 'No messages',
+        noSubject: '(no subject)',
+        previewDescription: 'Preview the selected email body.',
+        loadingBody: 'Loading message body...',
+        from: 'From',
+        date: 'Date',
+        text: 'Text',
+        htmlText: 'HTML',
+        selectMessage: 'Select a message to view details.'
+      },
+      form: {
+        nameLabel: 'Name',
+        typeLabel: 'Type',
+        baseUrlLabel: 'Base URL',
+        timeoutSecondsLabel: 'Timeout seconds',
+        pollIntervalSecondsLabel: 'Poll interval seconds',
+        maxWaitSecondsLabel: 'Max wait seconds',
+        enabled: 'Enabled',
+        default: 'Default provider',
+        deleteAfterFetch: 'Delete after fetch',
+        importProviderLabel: 'Import to provider',
+        importMailboxesLabel: 'Mailboxes',
+        importMailboxesHint: 'Enter one mailbox address per line.',
+        importMailboxesPlaceholderByType: {
+          default: "mailbox{'@'}example.com\nmailbox2{'@'}example.com",
+        }
+      },
+      feedback: {
+        providerCreated: 'Mail provider created',
+        providerUpdated: 'Mail provider updated',
+        providerDeleted: 'Mail provider deleted',
+        defaultProviderUpdated: 'Default provider updated',
+        providerTestPassed: 'Mail provider test passed',
+        importCreated: 'Created',
+        importSkipped: 'Skipped',
+        importUpdated: 'Updated',
+        importSuccess: 'Imported mailboxes: created {created}, skipped {skipped}',
+        unknownMailbox: 'Unknown mailbox',
+        mailboxEnabled: 'Mailbox enabled',
+        mailboxDisabled: 'Mailbox disabled',
+      },
+      errors: {
+        loadProviders: 'Failed to load mail providers',
+        providerNameRequired: 'Please enter provider name',
+        baseUrlRequired: 'Please enter service address',
+        saveProvider: 'Failed to save mail provider',
+        deleteProvider: 'Failed to delete mail provider',
+        setDefaultProvider: 'Failed to set default provider',
+        providerTestFailed: 'Mail provider test failed',
+        loadMailboxes: 'Failed to load mailboxes',
+        importMailboxesRequired: 'Please enter mailboxes to import',
+        importMailboxes: 'Failed to import mailboxes',
+        updateMailboxStatus: 'Failed to update mailbox status',
+        deleteMailbox: 'Failed to delete mailbox',
+        loadMessages: 'Failed to load messages',
+        loadMessage: 'Failed to load message'
+      },
+      confirm: {
+        deleteProvider: 'Delete mail provider {name}?',
+        deleteMailbox: 'Delete mailbox {email}?'
+      }
+    },
+
     // Proxies
     proxies: {
       title: 'Proxy Management',

@@ -63,6 +63,12 @@ type IdempotencyRecord func(*sql.Selector)
 // IdentityAdoptionDecision is the predicate function for identityadoptiondecision builders.
 type IdentityAdoptionDecision func(*sql.Selector)
 
+// MailCodeMailbox is the predicate function for mailcodemailbox builders.
+type MailCodeMailbox func(*sql.Selector)
+
+// MailCodeProvider is the predicate function for mailcodeprovider builders.
+type MailCodeProvider func(*sql.Selector)
+
 // PaymentAuditLog is the predicate function for paymentauditlog builders.
 type PaymentAuditLog func(*sql.Selector)
 

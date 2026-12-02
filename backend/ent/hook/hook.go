@@ -237,6 +237,30 @@ func (f IdentityAdoptionDecisionFunc) Mutate(ctx context.Context, m ent.Mutation
 	return nil, fmt.Errorf("unexpected mutation type %T. expect *ent.IdentityAdoptionDecisionMutation", m)
 }
 
+// The MailCodeMailboxFunc type is an adapter to allow the use of ordinary
+// function as MailCodeMailbox mutator.
+type MailCodeMailboxFunc func(context.Context, *ent.MailCodeMailboxMutation) (ent.Value, error)
+
+// Mutate calls f(ctx, m).
+func (f MailCodeMailboxFunc) Mutate(ctx context.Context, m ent.Mutation) (ent.Value, error) {
+	if mv, ok := m.(*ent.MailCodeMailboxMutation); ok {
+		return f(ctx, mv)
+	}
+	return nil, fmt.Errorf("unexpected mutation type %T. expect *ent.MailCodeMailboxMutation", m)
+}
+
+// The MailCodeProviderFunc type is an adapter to allow the use of ordinary
+// function as MailCodeProvider mutator.
+type MailCodeProviderFunc func(context.Context, *ent.MailCodeProviderMutation) (ent.Value, error)
+
+// Mutate calls f(ctx, m).
+func (f MailCodeProviderFunc) Mutate(ctx context.Context, m ent.Mutation) (ent.Value, error) {
+	if mv, ok := m.(*ent.MailCodeProviderMutation); ok {
+		return f(ctx, mv)
+	}
+	return nil, fmt.Errorf("unexpected mutation type %T. expect *ent.MailCodeProviderMutation", m)
+}
+
 // The PaymentAuditLogFunc type is an adapter to allow the use of ordinary
 // function as PaymentAuditLog mutator.
 type PaymentAuditLogFunc func(context.Context, *ent.PaymentAuditLogMutation) (ent.Value, error)

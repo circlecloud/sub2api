@@ -187,6 +187,7 @@ export default {
     proxies: 'Proxies',
     redeemCodes: 'Redeem Codes',
     ops: 'Ops',
+    mailServices: 'Mail Services',
     promoCodes: 'Promo Codes',
     settings: 'Settings',
     myAccount: 'My Account',

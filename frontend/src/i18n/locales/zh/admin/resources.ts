@@ -40,6 +40,126 @@ export default {
       autoRecoverHelp: '测试成功后自动恢复异常状态的账号'
     },
 
+    mailServices: {
+      title: '邮箱服务',
+      description: '管理登录流程使用的邮箱提供者和邮箱池。',
+      actions: {
+        refresh: '刷新',
+        manageProviders: '邮箱提供者',
+        openImportMailboxes: '导入邮箱',
+        reloadMailboxes: '刷新邮箱',
+        reloadMessages: '刷新邮件',
+        createProvider: '创建邮箱提供者',
+        edit: '编辑',
+        setDefault: '设为默认',
+        testing: '测试中...',
+        delete: '删除',
+        disable: '禁用',
+        enable: '启用',
+        importMailboxes: '导入邮箱',
+        importing: '导入中...',
+        cancel: '取消',
+        save: '保存',
+        saving: '保存中...'
+      },
+      providers: {
+        selectTitle: '选择邮箱提供者',
+        selectDescription: '创建或选择提供者后管理邮箱。',
+        heading: '邮箱提供者',
+        helper: '配置用于获取登录验证码邮件的邮箱提供者。',
+        current: '当前',
+        enabled: '启用',
+        disabled: '禁用',
+        default: '默认',
+        emptyTitle: '暂无邮箱提供者',
+        emptyDescription: '请先创建邮箱提供者再导入邮箱。',
+        createTitle: '创建邮箱提供者',
+        editTitle: '编辑邮箱提供者',
+        columns: {
+          name: '名称',
+          type: '类型',
+          state: '状态',
+          baseUrl: '服务地址',
+          actions: '操作'
+        }
+      },
+      mailboxes: {
+        title: '邮箱池 · {name}',
+        description: '批量导入邮箱地址，或为登录流程添加单个邮箱。',
+        allTitle: '所有邮箱',
+        count: '{count} 个邮箱',
+        searchPlaceholder: '搜索邮箱',
+        emptyTitle: '暂无邮箱',
+        emptyDescription: '导入邮箱后即可接收验证码邮件。'
+      },
+      messages: {
+        listTitle: '邮件列表',
+        detailTitle: '邮件详情',
+        selectMailbox: '请选择左侧邮箱以加载邮件。',
+        loadingList: '加载邮件中...',
+        empty: '暂无邮件',
+        noSubject: '（无主题）',
+        previewDescription: '预览选中邮件正文。',
+        loadingBody: '加载邮件正文中...',
+        from: '发件人',
+        date: '日期',
+        text: '文本',
+        htmlText: 'HTML',
+        selectMessage: '选择邮件查看详情。'
+      },
+      form: {
+        nameLabel: '名称',
+        typeLabel: '类型',
+        baseUrlLabel: '服务地址',
+        timeoutSecondsLabel: '超时时间（秒）',
+        pollIntervalSecondsLabel: '轮询间隔（秒）',
+        maxWaitSecondsLabel: '最大等待时间（秒）',
+        enabled: '启用',
+        default: '默认提供者',
+        deleteAfterFetch: '获取后删除',
+        importProviderLabel: '导入到邮箱提供者',
+        importMailboxesLabel: '邮箱列表',
+        importMailboxesHint: '每行输入一个邮箱地址。',
+        importMailboxesPlaceholderByType: {
+          default: "mailbox{'@'}example.com\nmailbox2{'@'}example.com",
+        }
+      },
+      feedback: {
+        providerCreated: '邮箱提供者已创建',
+        providerUpdated: '邮箱提供者已更新',
+        providerDeleted: '邮箱提供者已删除',
+        defaultProviderUpdated: '默认邮箱提供者已更新',
+        providerTestPassed: '邮箱提供者测试通过',
+        importCreated: '新增',
+        importSkipped: '跳过',
+        importUpdated: '更新',
+        importSuccess: '邮箱导入完成：新增 {created}，跳过 {skipped}',
+        unknownMailbox: '未知邮箱',
+        mailboxEnabled: '邮箱已启用',
+        mailboxDisabled: '邮箱已禁用',
+      },
+      errors: {
+        loadProviders: '加载邮箱提供者失败',
+        providerNameRequired: '请输入邮箱提供者名称',
+        baseUrlRequired: '请输入服务地址',
+        saveProvider: '保存邮箱提供者失败',
+        deleteProvider: '删除邮箱提供者失败',
+        setDefaultProvider: '设置默认邮箱提供者失败',
+        providerTestFailed: '邮箱提供者测试失败',
+        loadMailboxes: '加载邮箱失败',
+        importMailboxesRequired: '请输入要导入的邮箱',
+        importMailboxes: '导入邮箱失败',
+        updateMailboxStatus: '更新邮箱状态失败',
+        deleteMailbox: '删除邮箱失败',
+        loadMessages: '加载邮件失败',
+        loadMessage: '加载邮件详情失败'
+      },
+      confirm: {
+        deleteProvider: '确定删除邮箱提供者 {name} 吗？',
+        deleteMailbox: '确定删除邮箱 {email} 吗？'
+      }
+    },
+
     // Proxies Management
     proxies: {
       title: 'IP管理',

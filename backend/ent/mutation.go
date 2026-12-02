@@ -31,6 +31,8 @@ import (
 	"github.com/Wei-Shaw/sub2api/ent/group"
 	"github.com/Wei-Shaw/sub2api/ent/idempotencyrecord"
 	"github.com/Wei-Shaw/sub2api/ent/identityadoptiondecision"
+	"github.com/Wei-Shaw/sub2api/ent/mailcodemailbox"
+	"github.com/Wei-Shaw/sub2api/ent/mailcodeprovider"
 	"github.com/Wei-Shaw/sub2api/ent/paymentauditlog"
 	"github.com/Wei-Shaw/sub2api/ent/paymentorder"
 	"github.com/Wei-Shaw/sub2api/ent/paymentproviderinstance"
@@ -83,6 +85,8 @@ const (
 	TypeGroup                         = "Group"
 	TypeIdempotencyRecord             = "IdempotencyRecord"
 	TypeIdentityAdoptionDecision      = "IdentityAdoptionDecision"
+	TypeMailCodeMailbox               = "MailCodeMailbox"
+	TypeMailCodeProvider              = "MailCodeProvider"
 	TypePaymentAuditLog               = "PaymentAuditLog"
 	TypePaymentOrder                  = "PaymentOrder"
 	TypePaymentProviderInstance       = "PaymentProviderInstance"
@@ -29803,6 +29807,1993 @@ func (m *IdentityAdoptionDecisionMutation) ResetEdge(name string) error {
 		return nil
 	}
 	return fmt.Errorf("unknown IdentityAdoptionDecision edge %s", name)
+}
+
+// MailCodeMailboxMutation represents an operation that mutates the MailCodeMailbox nodes in the graph.
+type MailCodeMailboxMutation struct {
+	config
+	op                  Op
+	typ                 string
+	id                  *int64
+	created_at          *time.Time
+	updated_at          *time.Time
+	deleted_at          *time.Time
+	email               *string
+	mailbox             *string
+	status              *string
+	notes               *string
+	bound_account_id    *int64
+	addbound_account_id *int64
+	last_seen_at        *time.Time
+	credentials         *map[string]interface{}
+	metadata            *map[string]interface{}
+	clearedFields       map[string]struct{}
+	provider            *int64
+	clearedprovider     bool
+	done                bool
+	oldValue            func(context.Context) (*MailCodeMailbox, error)
+	predicates          []predicate.MailCodeMailbox
+}
+
+var _ ent.Mutation = (*MailCodeMailboxMutation)(nil)
+
+// mailcodemailboxOption allows management of the mutation configuration using functional options.
+type mailcodemailboxOption func(*MailCodeMailboxMutation)
+
+// newMailCodeMailboxMutation creates new mutation for the MailCodeMailbox entity.
+func newMailCodeMailboxMutation(c config, op Op, opts ...mailcodemailboxOption) *MailCodeMailboxMutation {
+	m := &MailCodeMailboxMutation{
+		config:        c,
+		op:            op,
+		typ:           TypeMailCodeMailbox,
+		clearedFields: make(map[string]struct{}),
+	}
+	for _, opt := range opts {
+		opt(m)
+	}
+	return m
+}
+
+// withMailCodeMailboxID sets the ID field of the mutation.
+func withMailCodeMailboxID(id int64) mailcodemailboxOption {
+	return func(m *MailCodeMailboxMutation) {
+		var (
+			err   error
+			once  sync.Once
+			value *MailCodeMailbox
+		)
+		m.oldValue = func(ctx context.Context) (*MailCodeMailbox, error) {
+			once.Do(func() {
+				if m.done {
+					err = errors.New("querying old values post mutation is not allowed")
+				} else {
+					value, err = m.Client().MailCodeMailbox.Get(ctx, id)
+				}
+			})
+			return value, err
+		}
+		m.id = &id
+	}
+}
+
+// withMailCodeMailbox sets the old MailCodeMailbox of the mutation.
+func withMailCodeMailbox(node *MailCodeMailbox) mailcodemailboxOption {
+	return func(m *MailCodeMailboxMutation) {
+		m.oldValue = func(context.Context) (*MailCodeMailbox, error) {
+			return node, nil
+		}
+		m.id = &node.ID
+	}
+}
+
+// Client returns a new `ent.Client` from the mutation. If the mutation was
+// executed in a transaction (ent.Tx), a transactional client is returned.
+func (m MailCodeMailboxMutation) Client() *Client {
+	client := &Client{config: m.config}
+	client.init()
+	return client
+}
+
+// Tx returns an `ent.Tx` for mutations that were executed in transactions;
+// it returns an error otherwise.
+func (m MailCodeMailboxMutation) Tx() (*Tx, error) {
+	if _, ok := m.driver.(*txDriver); !ok {
+		return nil, errors.New("ent: mutation is not running in a transaction")
+	}
+	tx := &Tx{config: m.config}
+	tx.init()
+	return tx, nil
+}
+
+// ID returns the ID value in the mutation. Note that the ID is only available
+// if it was provided to the builder or after it was returned from the database.
+func (m *MailCodeMailboxMutation) ID() (id int64, exists bool) {
+	if m.id == nil {
+		return
+	}
+	return *m.id, true
+}
+
+// IDs queries the database and returns the entity ids that match the mutation's predicate.
+// That means, if the mutation is applied within a transaction with an isolation level such
+// as sql.LevelSerializable, the returned ids match the ids of the rows that will be updated
+// or updated by the mutation.
+func (m *MailCodeMailboxMutation) IDs(ctx context.Context) ([]int64, error) {
+	switch {
+	case m.op.Is(OpUpdateOne | OpDeleteOne):
+		id, exists := m.ID()
+		if exists {
+			return []int64{id}, nil
+		}
+		fallthrough
+	case m.op.Is(OpUpdate | OpDelete):
+		return m.Client().MailCodeMailbox.Query().Where(m.predicates...).IDs(ctx)
+	default:
+		return nil, fmt.Errorf("IDs is not allowed on %s operations", m.op)
+	}
+}
+
+// SetCreatedAt sets the "created_at" field.
+func (m *MailCodeMailboxMutation) SetCreatedAt(t time.Time) {
+	m.created_at = &t
+}
+
+// CreatedAt returns the value of the "created_at" field in the mutation.
+func (m *MailCodeMailboxMutation) CreatedAt() (r time.Time, exists bool) {
+	v := m.created_at
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldCreatedAt returns the old "created_at" field's value of the MailCodeMailbox entity.
+// If the MailCodeMailbox object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *MailCodeMailboxMutation) OldCreatedAt(ctx context.Context) (v time.Time, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldCreatedAt is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldCreatedAt requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldCreatedAt: %w", err)
+	}
+	return oldValue.CreatedAt, nil
+}
+
+// ResetCreatedAt resets all changes to the "created_at" field.
+func (m *MailCodeMailboxMutation) ResetCreatedAt() {
+	m.created_at = nil
+}
+
+// SetUpdatedAt sets the "updated_at" field.
+func (m *MailCodeMailboxMutation) SetUpdatedAt(t time.Time) {
+	m.updated_at = &t
+}
+
+// UpdatedAt returns the value of the "updated_at" field in the mutation.
+func (m *MailCodeMailboxMutation) UpdatedAt() (r time.Time, exists bool) {
+	v := m.updated_at
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldUpdatedAt returns the old "updated_at" field's value of the MailCodeMailbox entity.
+// If the MailCodeMailbox object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *MailCodeMailboxMutation) OldUpdatedAt(ctx context.Context) (v time.Time, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldUpdatedAt is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldUpdatedAt requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldUpdatedAt: %w", err)
+	}
+	return oldValue.UpdatedAt, nil
+}
+
+// ResetUpdatedAt resets all changes to the "updated_at" field.
+func (m *MailCodeMailboxMutation) ResetUpdatedAt() {
+	m.updated_at = nil
+}
+
+// SetDeletedAt sets the "deleted_at" field.
+func (m *MailCodeMailboxMutation) SetDeletedAt(t time.Time) {
+	m.deleted_at = &t
+}
+
+// DeletedAt returns the value of the "deleted_at" field in the mutation.
+func (m *MailCodeMailboxMutation) DeletedAt() (r time.Time, exists bool) {
+	v := m.deleted_at
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldDeletedAt returns the old "deleted_at" field's value of the MailCodeMailbox entity.
+// If the MailCodeMailbox object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *MailCodeMailboxMutation) OldDeletedAt(ctx context.Context) (v *time.Time, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldDeletedAt is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldDeletedAt requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldDeletedAt: %w", err)
+	}
+	return oldValue.DeletedAt, nil
+}
+
+// ClearDeletedAt clears the value of the "deleted_at" field.
+func (m *MailCodeMailboxMutation) ClearDeletedAt() {
+	m.deleted_at = nil
+	m.clearedFields[mailcodemailbox.FieldDeletedAt] = struct{}{}
+}
+
+// DeletedAtCleared returns if the "deleted_at" field was cleared in this mutation.
+func (m *MailCodeMailboxMutation) DeletedAtCleared() bool {
+	_, ok := m.clearedFields[mailcodemailbox.FieldDeletedAt]
+	return ok
+}
+
+// ResetDeletedAt resets all changes to the "deleted_at" field.
+func (m *MailCodeMailboxMutation) ResetDeletedAt() {
+	m.deleted_at = nil
+	delete(m.clearedFields, mailcodemailbox.FieldDeletedAt)
+}
+
+// SetProviderID sets the "provider_id" field.
+func (m *MailCodeMailboxMutation) SetProviderID(i int64) {
+	m.provider = &i
+}
+
+// ProviderID returns the value of the "provider_id" field in the mutation.
+func (m *MailCodeMailboxMutation) ProviderID() (r int64, exists bool) {
+	v := m.provider
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldProviderID returns the old "provider_id" field's value of the MailCodeMailbox entity.
+// If the MailCodeMailbox object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *MailCodeMailboxMutation) OldProviderID(ctx context.Context) (v int64, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldProviderID is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldProviderID requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldProviderID: %w", err)
+	}
+	return oldValue.ProviderID, nil
+}
+
+// ResetProviderID resets all changes to the "provider_id" field.
+func (m *MailCodeMailboxMutation) ResetProviderID() {
+	m.provider = nil
+}
+
+// SetEmail sets the "email" field.
+func (m *MailCodeMailboxMutation) SetEmail(s string) {
+	m.email = &s
+}
+
+// Email returns the value of the "email" field in the mutation.
+func (m *MailCodeMailboxMutation) Email() (r string, exists bool) {
+	v := m.email
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldEmail returns the old "email" field's value of the MailCodeMailbox entity.
+// If the MailCodeMailbox object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *MailCodeMailboxMutation) OldEmail(ctx context.Context) (v string, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldEmail is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldEmail requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldEmail: %w", err)
+	}
+	return oldValue.Email, nil
+}
+
+// ResetEmail resets all changes to the "email" field.
+func (m *MailCodeMailboxMutation) ResetEmail() {
+	m.email = nil
+}
+
+// SetMailbox sets the "mailbox" field.
+func (m *MailCodeMailboxMutation) SetMailbox(s string) {
+	m.mailbox = &s
+}
+
+// WhereP appends storage-level predicates to the PaymentAuditLogMutation builder. Using this method,
+// users can use type-assertion to append predicates that do not depend on any generated package.
+func (m *PaymentAuditLogMutation) WhereP(ps ...func(*sql.Selector)) {
+	p := make([]predicate.PaymentAuditLog, len(ps))
+	for i := range ps {
+		p[i] = ps[i]
+	}
+	return *v, true
+}
+
+// OldMailbox returns the old "mailbox" field's value of the MailCodeMailbox entity.
+// If the MailCodeMailbox object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *MailCodeMailboxMutation) OldMailbox(ctx context.Context) (v string, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldMailbox is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldMailbox requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldMailbox: %w", err)
+	}
+	return oldValue.Mailbox, nil
+}
+
+// ResetMailbox resets all changes to the "mailbox" field.
+func (m *MailCodeMailboxMutation) ResetMailbox() {
+	m.mailbox = nil
+}
+
+// SetStatus sets the "status" field.
+func (m *MailCodeMailboxMutation) SetStatus(s string) {
+	m.status = &s
+}
+
+// Fields returns all fields that were changed during this mutation. Note that in
+// order to get all numeric fields that were incremented/decremented, call
+// AddedFields().
+func (m *PaymentAuditLogMutation) Fields() []string {
+	fields := make([]string, 0, 5)
+	if m.order_id != nil {
+		fields = append(fields, paymentauditlog.FieldOrderID)
+	}
+	if m.action != nil {
+		fields = append(fields, paymentauditlog.FieldAction)
+	}
+	return *v, true
+}
+
+// OldStatus returns the old "status" field's value of the MailCodeMailbox entity.
+// If the MailCodeMailbox object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *MailCodeMailboxMutation) OldStatus(ctx context.Context) (v string, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldStatus is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldStatus requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldStatus: %w", err)
+	}
+	return oldValue.Status, nil
+}
+
+// Field returns the value of a field with the given name. The second boolean
+// return value indicates that this field was not set, or was not defined in the
+// schema.
+func (m *PaymentAuditLogMutation) Field(name string) (ent.Value, bool) {
+	switch name {
+	case paymentauditlog.FieldOrderID:
+		return m.OrderID()
+	case paymentauditlog.FieldAction:
+		return m.Action()
+	case paymentauditlog.FieldDetail:
+		return m.Detail()
+	case paymentauditlog.FieldOperator:
+		return m.Operator()
+	case paymentauditlog.FieldCreatedAt:
+		return m.CreatedAt()
+	}
+	return nil, false
+}
+
+// OldField returns the old value of the field from the database. An error is
+// returned if the mutation operation is not UpdateOne, or the query to the
+// database failed.
+func (m *PaymentAuditLogMutation) OldField(ctx context.Context, name string) (ent.Value, error) {
+	switch name {
+	case paymentauditlog.FieldOrderID:
+		return m.OldOrderID(ctx)
+	case paymentauditlog.FieldAction:
+		return m.OldAction(ctx)
+	case paymentauditlog.FieldDetail:
+		return m.OldDetail(ctx)
+	case paymentauditlog.FieldOperator:
+		return m.OldOperator(ctx)
+	case paymentauditlog.FieldCreatedAt:
+		return m.OldCreatedAt(ctx)
+	}
+	return *v, true
+}
+
+// SetField sets the value of a field with the given name. It returns an error if
+// the field is not defined in the schema, or if the type mismatched the field
+// type.
+func (m *PaymentAuditLogMutation) SetField(name string, value ent.Value) error {
+	switch name {
+	case paymentauditlog.FieldOrderID:
+		v, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetOrderID(v)
+		return nil
+	case paymentauditlog.FieldAction:
+		v, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetAction(v)
+		return nil
+	case paymentauditlog.FieldDetail:
+		v, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetDetail(v)
+		return nil
+	case paymentauditlog.FieldOperator:
+		v, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetOperator(v)
+		return nil
+	case paymentauditlog.FieldCreatedAt:
+		v, ok := value.(time.Time)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetCreatedAt(v)
+		return nil
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldNotes requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldNotes: %w", err)
+	}
+	return oldValue.Notes, nil
+}
+
+// ClearNotes clears the value of the "notes" field.
+func (m *MailCodeMailboxMutation) ClearNotes() {
+	m.notes = nil
+	m.clearedFields[mailcodemailbox.FieldNotes] = struct{}{}
+}
+
+// AddedField returns the numeric value that was incremented/decremented on a field
+// with the given name. The second boolean return value indicates that this field
+// was not set, or was not defined in the schema.
+func (m *PaymentAuditLogMutation) AddedField(name string) (ent.Value, bool) {
+	return nil, false
+}
+
+// AddField adds the value to the field with the given name. It returns an error if
+// the field is not defined in the schema, or if the type mismatched the field
+// type.
+func (m *PaymentAuditLogMutation) AddField(name string, value ent.Value) error {
+	switch name {
+	}
+	return fmt.Errorf("unknown PaymentAuditLog numeric field %s", name)
+}
+
+// SetBoundAccountID sets the "bound_account_id" field.
+func (m *MailCodeMailboxMutation) SetBoundAccountID(i int64) {
+	m.bound_account_id = &i
+	m.addbound_account_id = nil
+}
+
+// BoundAccountID returns the value of the "bound_account_id" field in the mutation.
+func (m *MailCodeMailboxMutation) BoundAccountID() (r int64, exists bool) {
+	v := m.bound_account_id
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldBoundAccountID returns the old "bound_account_id" field's value of the MailCodeMailbox entity.
+// If the MailCodeMailbox object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *MailCodeMailboxMutation) OldBoundAccountID(ctx context.Context) (v *int64, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldBoundAccountID is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldBoundAccountID requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldBoundAccountID: %w", err)
+	}
+	return oldValue.BoundAccountID, nil
+}
+
+// ResetField resets all changes in the mutation for the field with the given name.
+// It returns an error if the field is not defined in the schema.
+func (m *PaymentAuditLogMutation) ResetField(name string) error {
+	switch name {
+	case paymentauditlog.FieldOrderID:
+		m.ResetOrderID()
+		return nil
+	case paymentauditlog.FieldAction:
+		m.ResetAction()
+		return nil
+	case paymentauditlog.FieldDetail:
+		m.ResetDetail()
+		return nil
+	case paymentauditlog.FieldOperator:
+		m.ResetOperator()
+		return nil
+	case paymentauditlog.FieldCreatedAt:
+		m.ResetCreatedAt()
+		return nil
+	}
+	return fmt.Errorf("unknown PaymentAuditLog field %s", name)
+}
+
+// AddedBoundAccountID returns the value that was added to the "bound_account_id" field in this mutation.
+func (m *MailCodeMailboxMutation) AddedBoundAccountID() (r int64, exists bool) {
+	v := m.addbound_account_id
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ClearBoundAccountID clears the value of the "bound_account_id" field.
+func (m *MailCodeMailboxMutation) ClearBoundAccountID() {
+	m.bound_account_id = nil
+	m.addbound_account_id = nil
+	m.clearedFields[mailcodemailbox.FieldBoundAccountID] = struct{}{}
+}
+
+// BoundAccountIDCleared returns if the "bound_account_id" field was cleared in this mutation.
+func (m *MailCodeMailboxMutation) BoundAccountIDCleared() bool {
+	_, ok := m.clearedFields[mailcodemailbox.FieldBoundAccountID]
+	return ok
+}
+
+// ResetBoundAccountID resets all changes to the "bound_account_id" field.
+func (m *MailCodeMailboxMutation) ResetBoundAccountID() {
+	m.bound_account_id = nil
+	m.addbound_account_id = nil
+	delete(m.clearedFields, mailcodemailbox.FieldBoundAccountID)
+}
+
+// ClearedEdges returns all edge names that were cleared in this mutation.
+func (m *PaymentAuditLogMutation) ClearedEdges() []string {
+	edges := make([]string, 0, 0)
+	return edges
+}
+
+// LastSeenAt returns the value of the "last_seen_at" field in the mutation.
+func (m *MailCodeMailboxMutation) LastSeenAt() (r time.Time, exists bool) {
+	v := m.last_seen_at
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldLastSeenAt returns the old "last_seen_at" field's value of the MailCodeMailbox entity.
+// If the MailCodeMailbox object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *MailCodeMailboxMutation) OldLastSeenAt(ctx context.Context) (v *time.Time, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldLastSeenAt is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldLastSeenAt requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldLastSeenAt: %w", err)
+	}
+	return oldValue.LastSeenAt, nil
+}
+
+// ClearLastSeenAt clears the value of the "last_seen_at" field.
+func (m *MailCodeMailboxMutation) ClearLastSeenAt() {
+	m.last_seen_at = nil
+	m.clearedFields[mailcodemailbox.FieldLastSeenAt] = struct{}{}
+}
+
+// LastSeenAtCleared returns if the "last_seen_at" field was cleared in this mutation.
+func (m *MailCodeMailboxMutation) LastSeenAtCleared() bool {
+	_, ok := m.clearedFields[mailcodemailbox.FieldLastSeenAt]
+	return ok
+}
+
+// ResetLastSeenAt resets all changes to the "last_seen_at" field.
+func (m *MailCodeMailboxMutation) ResetLastSeenAt() {
+	m.last_seen_at = nil
+	delete(m.clearedFields, mailcodemailbox.FieldLastSeenAt)
+}
+
+// SetCredentials sets the "credentials" field.
+func (m *MailCodeMailboxMutation) SetCredentials(value map[string]interface{}) {
+	m.credentials = &value
+}
+
+// Credentials returns the value of the "credentials" field in the mutation.
+func (m *MailCodeMailboxMutation) Credentials() (r map[string]interface{}, exists bool) {
+	v := m.credentials
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldCredentials returns the old "credentials" field's value of the MailCodeMailbox entity.
+// If the MailCodeMailbox object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *MailCodeMailboxMutation) OldCredentials(ctx context.Context) (v map[string]interface{}, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldCredentials is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldCredentials requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldCredentials: %w", err)
+	}
+	return oldValue.Credentials, nil
+}
+
+// ResetCredentials resets all changes to the "credentials" field.
+func (m *MailCodeMailboxMutation) ResetCredentials() {
+	m.credentials = nil
+}
+
+// SetMetadata sets the "metadata" field.
+func (m *MailCodeMailboxMutation) SetMetadata(value map[string]interface{}) {
+	m.metadata = &value
+}
+
+// Metadata returns the value of the "metadata" field in the mutation.
+func (m *MailCodeMailboxMutation) Metadata() (r map[string]interface{}, exists bool) {
+	v := m.metadata
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldMetadata returns the old "metadata" field's value of the MailCodeMailbox entity.
+// If the MailCodeMailbox object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *MailCodeMailboxMutation) OldMetadata(ctx context.Context) (v map[string]interface{}, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldMetadata is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldMetadata requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldMetadata: %w", err)
+	}
+	return oldValue.Metadata, nil
+}
+
+// ResetMetadata resets all changes to the "metadata" field.
+func (m *MailCodeMailboxMutation) ResetMetadata() {
+	m.metadata = nil
+}
+
+// ClearProvider clears the "provider" edge to the MailCodeProvider entity.
+func (m *MailCodeMailboxMutation) ClearProvider() {
+	m.clearedprovider = true
+	m.clearedFields[mailcodemailbox.FieldProviderID] = struct{}{}
+}
+
+// ProviderCleared reports if the "provider" edge to the MailCodeProvider entity was cleared.
+func (m *MailCodeMailboxMutation) ProviderCleared() bool {
+	return m.clearedprovider
+}
+
+// ProviderIDs returns the "provider" edge IDs in the mutation.
+// Note that IDs always returns len(IDs) <= 1 for unique edges, and you should use
+// ProviderID instead. It exists only for internal usage by the builders.
+func (m *MailCodeMailboxMutation) ProviderIDs() (ids []int64) {
+	if id := m.provider; id != nil {
+		ids = append(ids, *id)
+	}
+	return
+}
+
+// ResetProvider resets all changes to the "provider" edge.
+func (m *MailCodeMailboxMutation) ResetProvider() {
+	m.provider = nil
+	m.clearedprovider = false
+}
+
+// Where appends a list predicates to the MailCodeMailboxMutation builder.
+func (m *MailCodeMailboxMutation) Where(ps ...predicate.MailCodeMailbox) {
+	m.predicates = append(m.predicates, ps...)
+}
+
+// WhereP appends storage-level predicates to the MailCodeMailboxMutation builder. Using this method,
+// users can use type-assertion to append predicates that do not depend on any generated package.
+func (m *MailCodeMailboxMutation) WhereP(ps ...func(*sql.Selector)) {
+	p := make([]predicate.MailCodeMailbox, len(ps))
+	for i := range ps {
+		p[i] = ps[i]
+	}
+	m.Where(p...)
+}
+
+// Op returns the operation name.
+func (m *MailCodeMailboxMutation) Op() Op {
+	return m.op
+}
+
+// SetOp allows setting the mutation operation.
+func (m *MailCodeMailboxMutation) SetOp(op Op) {
+	m.op = op
+}
+
+// Type returns the node type of this mutation (MailCodeMailbox).
+func (m *MailCodeMailboxMutation) Type() string {
+	return m.typ
+}
+
+// Fields returns all fields that were changed during this mutation. Note that in
+// order to get all numeric fields that were incremented/decremented, call
+// AddedFields().
+func (m *MailCodeMailboxMutation) Fields() []string {
+	fields := make([]string, 0, 12)
+	if m.created_at != nil {
+		fields = append(fields, mailcodemailbox.FieldCreatedAt)
+	}
+	if m.updated_at != nil {
+		fields = append(fields, mailcodemailbox.FieldUpdatedAt)
+	}
+	if m.deleted_at != nil {
+		fields = append(fields, mailcodemailbox.FieldDeletedAt)
+	}
+	if m.provider != nil {
+		fields = append(fields, mailcodemailbox.FieldProviderID)
+	}
+	if m.email != nil {
+		fields = append(fields, mailcodemailbox.FieldEmail)
+	}
+	if m.mailbox != nil {
+		fields = append(fields, mailcodemailbox.FieldMailbox)
+	}
+	if m.status != nil {
+		fields = append(fields, mailcodemailbox.FieldStatus)
+	}
+	if m.notes != nil {
+		fields = append(fields, mailcodemailbox.FieldNotes)
+	}
+	if m.bound_account_id != nil {
+		fields = append(fields, mailcodemailbox.FieldBoundAccountID)
+	}
+	if m.last_seen_at != nil {
+		fields = append(fields, mailcodemailbox.FieldLastSeenAt)
+	}
+	if m.credentials != nil {
+		fields = append(fields, mailcodemailbox.FieldCredentials)
+	}
+	if m.metadata != nil {
+		fields = append(fields, mailcodemailbox.FieldMetadata)
+	}
+	return fields
+}
+
+// Field returns the value of a field with the given name. The second boolean
+// return value indicates that this field was not set, or was not defined in the
+// schema.
+func (m *MailCodeMailboxMutation) Field(name string) (ent.Value, bool) {
+	switch name {
+	case mailcodemailbox.FieldCreatedAt:
+		return m.CreatedAt()
+	case mailcodemailbox.FieldUpdatedAt:
+		return m.UpdatedAt()
+	case mailcodemailbox.FieldDeletedAt:
+		return m.DeletedAt()
+	case mailcodemailbox.FieldProviderID:
+		return m.ProviderID()
+	case mailcodemailbox.FieldEmail:
+		return m.Email()
+	case mailcodemailbox.FieldMailbox:
+		return m.Mailbox()
+	case mailcodemailbox.FieldStatus:
+		return m.Status()
+	case mailcodemailbox.FieldNotes:
+		return m.Notes()
+	case mailcodemailbox.FieldBoundAccountID:
+		return m.BoundAccountID()
+	case mailcodemailbox.FieldLastSeenAt:
+		return m.LastSeenAt()
+	case mailcodemailbox.FieldCredentials:
+		return m.Credentials()
+	case mailcodemailbox.FieldMetadata:
+		return m.Metadata()
+	}
+	return nil, false
+}
+
+// OldField returns the old value of the field from the database. An error is
+// returned if the mutation operation is not UpdateOne, or the query to the
+// database failed.
+func (m *MailCodeMailboxMutation) OldField(ctx context.Context, name string) (ent.Value, error) {
+	switch name {
+	case mailcodemailbox.FieldCreatedAt:
+		return m.OldCreatedAt(ctx)
+	case mailcodemailbox.FieldUpdatedAt:
+		return m.OldUpdatedAt(ctx)
+	case mailcodemailbox.FieldDeletedAt:
+		return m.OldDeletedAt(ctx)
+	case mailcodemailbox.FieldProviderID:
+		return m.OldProviderID(ctx)
+	case mailcodemailbox.FieldEmail:
+		return m.OldEmail(ctx)
+	case mailcodemailbox.FieldMailbox:
+		return m.OldMailbox(ctx)
+	case mailcodemailbox.FieldStatus:
+		return m.OldStatus(ctx)
+	case mailcodemailbox.FieldNotes:
+		return m.OldNotes(ctx)
+	case mailcodemailbox.FieldBoundAccountID:
+		return m.OldBoundAccountID(ctx)
+	case mailcodemailbox.FieldLastSeenAt:
+		return m.OldLastSeenAt(ctx)
+	case mailcodemailbox.FieldCredentials:
+		return m.OldCredentials(ctx)
+	case mailcodemailbox.FieldMetadata:
+		return m.OldMetadata(ctx)
+	}
+	return nil, fmt.Errorf("unknown MailCodeMailbox field %s", name)
+}
+
+// SetField sets the value of a field with the given name. It returns an error if
+// the field is not defined in the schema, or if the type mismatched the field
+// type.
+func (m *MailCodeMailboxMutation) SetField(name string, value ent.Value) error {
+	switch name {
+	case mailcodemailbox.FieldCreatedAt:
+		v, ok := value.(time.Time)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetCreatedAt(v)
+		return nil
+	case mailcodemailbox.FieldUpdatedAt:
+		v, ok := value.(time.Time)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetUpdatedAt(v)
+		return nil
+	case mailcodemailbox.FieldDeletedAt:
+		v, ok := value.(time.Time)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetDeletedAt(v)
+		return nil
+	case mailcodemailbox.FieldProviderID:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetProviderID(v)
+		return nil
+	case mailcodemailbox.FieldEmail:
+		v, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetEmail(v)
+		return nil
+	case mailcodemailbox.FieldMailbox:
+		v, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetMailbox(v)
+		return nil
+	case mailcodemailbox.FieldStatus:
+		v, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetStatus(v)
+		return nil
+	case mailcodemailbox.FieldNotes:
+		v, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetNotes(v)
+		return nil
+	case mailcodemailbox.FieldBoundAccountID:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetBoundAccountID(v)
+		return nil
+	case mailcodemailbox.FieldLastSeenAt:
+		v, ok := value.(time.Time)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetLastSeenAt(v)
+		return nil
+	case mailcodemailbox.FieldCredentials:
+		v, ok := value.(map[string]interface{})
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetCredentials(v)
+		return nil
+	case mailcodemailbox.FieldMetadata:
+		v, ok := value.(map[string]interface{})
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetMetadata(v)
+		return nil
+	}
+	return fmt.Errorf("unknown MailCodeMailbox field %s", name)
+}
+
+// AddedFields returns all numeric fields that were incremented/decremented during
+// this mutation.
+func (m *MailCodeMailboxMutation) AddedFields() []string {
+	var fields []string
+	if m.addbound_account_id != nil {
+		fields = append(fields, mailcodemailbox.FieldBoundAccountID)
+	}
+	return fields
+}
+
+// AddedField returns the numeric value that was incremented/decremented on a field
+// with the given name. The second boolean return value indicates that this field
+// was not set, or was not defined in the schema.
+func (m *MailCodeMailboxMutation) AddedField(name string) (ent.Value, bool) {
+	switch name {
+	case mailcodemailbox.FieldBoundAccountID:
+		return m.AddedBoundAccountID()
+	}
+	return nil, false
+}
+
+// AddField adds the value to the field with the given name. It returns an error if
+// the field is not defined in the schema, or if the type mismatched the field
+// type.
+func (m *MailCodeMailboxMutation) AddField(name string, value ent.Value) error {
+	switch name {
+	case mailcodemailbox.FieldBoundAccountID:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddBoundAccountID(v)
+		return nil
+	}
+	return fmt.Errorf("unknown MailCodeMailbox numeric field %s", name)
+}
+
+// ClearedFields returns all nullable fields that were cleared during this
+// mutation.
+func (m *MailCodeMailboxMutation) ClearedFields() []string {
+	var fields []string
+	if m.FieldCleared(mailcodemailbox.FieldDeletedAt) {
+		fields = append(fields, mailcodemailbox.FieldDeletedAt)
+	}
+	if m.FieldCleared(mailcodemailbox.FieldNotes) {
+		fields = append(fields, mailcodemailbox.FieldNotes)
+	}
+	if m.FieldCleared(mailcodemailbox.FieldBoundAccountID) {
+		fields = append(fields, mailcodemailbox.FieldBoundAccountID)
+	}
+	if m.FieldCleared(mailcodemailbox.FieldLastSeenAt) {
+		fields = append(fields, mailcodemailbox.FieldLastSeenAt)
+	}
+	return fields
+}
+
+// FieldCleared returns a boolean indicating if a field with the given name was
+// cleared in this mutation.
+func (m *MailCodeMailboxMutation) FieldCleared(name string) bool {
+	_, ok := m.clearedFields[name]
+	return ok
+}
+
+// ClearField clears the value of the field with the given name. It returns an
+// error if the field is not defined in the schema.
+func (m *MailCodeMailboxMutation) ClearField(name string) error {
+	switch name {
+	case mailcodemailbox.FieldDeletedAt:
+		m.ClearDeletedAt()
+		return nil
+	case mailcodemailbox.FieldNotes:
+		m.ClearNotes()
+		return nil
+	case mailcodemailbox.FieldBoundAccountID:
+		m.ClearBoundAccountID()
+		return nil
+	case mailcodemailbox.FieldLastSeenAt:
+		m.ClearLastSeenAt()
+		return nil
+	}
+	return fmt.Errorf("unknown MailCodeMailbox nullable field %s", name)
+}
+
+// ResetField resets all changes in the mutation for the field with the given name.
+// It returns an error if the field is not defined in the schema.
+func (m *MailCodeMailboxMutation) ResetField(name string) error {
+	switch name {
+	case mailcodemailbox.FieldCreatedAt:
+		m.ResetCreatedAt()
+		return nil
+	case mailcodemailbox.FieldUpdatedAt:
+		m.ResetUpdatedAt()
+		return nil
+	case mailcodemailbox.FieldDeletedAt:
+		m.ResetDeletedAt()
+		return nil
+	case mailcodemailbox.FieldProviderID:
+		m.ResetProviderID()
+		return nil
+	case mailcodemailbox.FieldEmail:
+		m.ResetEmail()
+		return nil
+	case mailcodemailbox.FieldMailbox:
+		m.ResetMailbox()
+		return nil
+	case mailcodemailbox.FieldStatus:
+		m.ResetStatus()
+		return nil
+	case mailcodemailbox.FieldNotes:
+		m.ResetNotes()
+		return nil
+	case mailcodemailbox.FieldBoundAccountID:
+		m.ResetBoundAccountID()
+		return nil
+	case mailcodemailbox.FieldLastSeenAt:
+		m.ResetLastSeenAt()
+		return nil
+	case mailcodemailbox.FieldCredentials:
+		m.ResetCredentials()
+		return nil
+	case mailcodemailbox.FieldMetadata:
+		m.ResetMetadata()
+		return nil
+	}
+	return fmt.Errorf("unknown MailCodeMailbox field %s", name)
+}
+
+// AddedEdges returns all edge names that were set/added in this mutation.
+func (m *MailCodeMailboxMutation) AddedEdges() []string {
+	edges := make([]string, 0, 1)
+	if m.provider != nil {
+		edges = append(edges, mailcodemailbox.EdgeProvider)
+	}
+	return edges
+}
+
+// AddedIDs returns all IDs (to other nodes) that were added for the given edge
+// name in this mutation.
+func (m *MailCodeMailboxMutation) AddedIDs(name string) []ent.Value {
+	switch name {
+	case mailcodemailbox.EdgeProvider:
+		if id := m.provider; id != nil {
+			return []ent.Value{*id}
+		}
+	}
+	return nil
+}
+
+// RemovedEdges returns all edge names that were removed in this mutation.
+func (m *MailCodeMailboxMutation) RemovedEdges() []string {
+	edges := make([]string, 0, 1)
+	return edges
+}
+
+// RemovedIDs returns all IDs (to other nodes) that were removed for the edge with
+// the given name in this mutation.
+func (m *MailCodeMailboxMutation) RemovedIDs(name string) []ent.Value {
+	return nil
+}
+
+// ClearedEdges returns all edge names that were cleared in this mutation.
+func (m *MailCodeMailboxMutation) ClearedEdges() []string {
+	edges := make([]string, 0, 1)
+	if m.clearedprovider {
+		edges = append(edges, mailcodemailbox.EdgeProvider)
+	}
+	return edges
+}
+
+// EdgeCleared returns a boolean which indicates if the edge with the given name
+// was cleared in this mutation.
+func (m *MailCodeMailboxMutation) EdgeCleared(name string) bool {
+	switch name {
+	case mailcodemailbox.EdgeProvider:
+		return m.clearedprovider
+	}
+	return false
+}
+
+// ClearEdge clears the value of the edge with the given name. It returns an error
+// if that edge is not defined in the schema.
+func (m *MailCodeMailboxMutation) ClearEdge(name string) error {
+	switch name {
+	case mailcodemailbox.EdgeProvider:
+		m.ClearProvider()
+		return nil
+	}
+	return fmt.Errorf("unknown MailCodeMailbox unique edge %s", name)
+}
+
+// ResetEdge resets all changes to the edge with the given name in this mutation.
+// It returns an error if the edge is not defined in the schema.
+func (m *MailCodeMailboxMutation) ResetEdge(name string) error {
+	switch name {
+	case mailcodemailbox.EdgeProvider:
+		m.ResetProvider()
+		return nil
+	}
+	return fmt.Errorf("unknown MailCodeMailbox edge %s", name)
+}
+
+// MailCodeProviderMutation represents an operation that mutates the MailCodeProvider nodes in the graph.
+type MailCodeProviderMutation struct {
+	config
+	op               Op
+	typ              string
+	id               *int64
+	created_at       *time.Time
+	updated_at       *time.Time
+	deleted_at       *time.Time
+	name             *string
+	_type            *string
+	enabled          *bool
+	is_default       *bool
+	_config          *map[string]interface{}
+	clearedFields    map[string]struct{}
+	mailboxes        map[int64]struct{}
+	removedmailboxes map[int64]struct{}
+	clearedmailboxes bool
+	done             bool
+	oldValue         func(context.Context) (*MailCodeProvider, error)
+	predicates       []predicate.MailCodeProvider
+}
+
+var _ ent.Mutation = (*MailCodeProviderMutation)(nil)
+
+// mailcodeproviderOption allows management of the mutation configuration using functional options.
+type mailcodeproviderOption func(*MailCodeProviderMutation)
+
+// newMailCodeProviderMutation creates new mutation for the MailCodeProvider entity.
+func newMailCodeProviderMutation(c config, op Op, opts ...mailcodeproviderOption) *MailCodeProviderMutation {
+	m := &MailCodeProviderMutation{
+		config:        c,
+		op:            op,
+		typ:           TypeMailCodeProvider,
+		clearedFields: make(map[string]struct{}),
+	}
+	for _, opt := range opts {
+		opt(m)
+	}
+	return m
+}
+
+// withMailCodeProviderID sets the ID field of the mutation.
+func withMailCodeProviderID(id int64) mailcodeproviderOption {
+	return func(m *MailCodeProviderMutation) {
+		var (
+			err   error
+			once  sync.Once
+			value *MailCodeProvider
+		)
+		m.oldValue = func(ctx context.Context) (*MailCodeProvider, error) {
+			once.Do(func() {
+				if m.done {
+					err = errors.New("querying old values post mutation is not allowed")
+				} else {
+					value, err = m.Client().MailCodeProvider.Get(ctx, id)
+				}
+			})
+			return value, err
+		}
+		m.id = &id
+	}
+}
+
+// withMailCodeProvider sets the old MailCodeProvider of the mutation.
+func withMailCodeProvider(node *MailCodeProvider) mailcodeproviderOption {
+	return func(m *MailCodeProviderMutation) {
+		m.oldValue = func(context.Context) (*MailCodeProvider, error) {
+			return node, nil
+		}
+		m.id = &node.ID
+	}
+}
+
+// Client returns a new `ent.Client` from the mutation. If the mutation was
+// executed in a transaction (ent.Tx), a transactional client is returned.
+func (m MailCodeProviderMutation) Client() *Client {
+	client := &Client{config: m.config}
+	client.init()
+	return client
+}
+
+// Tx returns an `ent.Tx` for mutations that were executed in transactions;
+// it returns an error otherwise.
+func (m MailCodeProviderMutation) Tx() (*Tx, error) {
+	if _, ok := m.driver.(*txDriver); !ok {
+		return nil, errors.New("ent: mutation is not running in a transaction")
+	}
+	tx := &Tx{config: m.config}
+	tx.init()
+	return tx, nil
+}
+
+// ID returns the ID value in the mutation. Note that the ID is only available
+// if it was provided to the builder or after it was returned from the database.
+func (m *MailCodeProviderMutation) ID() (id int64, exists bool) {
+	if m.id == nil {
+		return
+	}
+	return *m.id, true
+}
+
+// IDs queries the database and returns the entity ids that match the mutation's predicate.
+// That means, if the mutation is applied within a transaction with an isolation level such
+// as sql.LevelSerializable, the returned ids match the ids of the rows that will be updated
+// or updated by the mutation.
+func (m *MailCodeProviderMutation) IDs(ctx context.Context) ([]int64, error) {
+	switch {
+	case m.op.Is(OpUpdateOne | OpDeleteOne):
+		id, exists := m.ID()
+		if exists {
+			return []int64{id}, nil
+		}
+		fallthrough
+	case m.op.Is(OpUpdate | OpDelete):
+		return m.Client().MailCodeProvider.Query().Where(m.predicates...).IDs(ctx)
+	default:
+		return nil, fmt.Errorf("IDs is not allowed on %s operations", m.op)
+	}
+}
+
+// SetCreatedAt sets the "created_at" field.
+func (m *MailCodeProviderMutation) SetCreatedAt(t time.Time) {
+	m.created_at = &t
+}
+
+// CreatedAt returns the value of the "created_at" field in the mutation.
+func (m *MailCodeProviderMutation) CreatedAt() (r time.Time, exists bool) {
+	v := m.created_at
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldCreatedAt returns the old "created_at" field's value of the MailCodeProvider entity.
+// If the MailCodeProvider object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *MailCodeProviderMutation) OldCreatedAt(ctx context.Context) (v time.Time, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldCreatedAt is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldCreatedAt requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldCreatedAt: %w", err)
+	}
+	return oldValue.CreatedAt, nil
+}
+
+// ResetCreatedAt resets all changes to the "created_at" field.
+func (m *MailCodeProviderMutation) ResetCreatedAt() {
+	m.created_at = nil
+}
+
+// SetUpdatedAt sets the "updated_at" field.
+func (m *MailCodeProviderMutation) SetUpdatedAt(t time.Time) {
+	m.updated_at = &t
+}
+
+// UpdatedAt returns the value of the "updated_at" field in the mutation.
+func (m *MailCodeProviderMutation) UpdatedAt() (r time.Time, exists bool) {
+	v := m.updated_at
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldUpdatedAt returns the old "updated_at" field's value of the MailCodeProvider entity.
+// If the MailCodeProvider object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *MailCodeProviderMutation) OldUpdatedAt(ctx context.Context) (v time.Time, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldUpdatedAt is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldUpdatedAt requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldUpdatedAt: %w", err)
+	}
+	return oldValue.UpdatedAt, nil
+}
+
+// ResetUpdatedAt resets all changes to the "updated_at" field.
+func (m *MailCodeProviderMutation) ResetUpdatedAt() {
+	m.updated_at = nil
+}
+
+// SetDeletedAt sets the "deleted_at" field.
+func (m *MailCodeProviderMutation) SetDeletedAt(t time.Time) {
+	m.deleted_at = &t
+}
+
+// DeletedAt returns the value of the "deleted_at" field in the mutation.
+func (m *MailCodeProviderMutation) DeletedAt() (r time.Time, exists bool) {
+	v := m.deleted_at
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldDeletedAt returns the old "deleted_at" field's value of the MailCodeProvider entity.
+// If the MailCodeProvider object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *MailCodeProviderMutation) OldDeletedAt(ctx context.Context) (v *time.Time, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldDeletedAt is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldDeletedAt requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldDeletedAt: %w", err)
+	}
+	return oldValue.DeletedAt, nil
+}
+
+// ClearDeletedAt clears the value of the "deleted_at" field.
+func (m *MailCodeProviderMutation) ClearDeletedAt() {
+	m.deleted_at = nil
+	m.clearedFields[mailcodeprovider.FieldDeletedAt] = struct{}{}
+}
+
+// DeletedAtCleared returns if the "deleted_at" field was cleared in this mutation.
+func (m *MailCodeProviderMutation) DeletedAtCleared() bool {
+	_, ok := m.clearedFields[mailcodeprovider.FieldDeletedAt]
+	return ok
+}
+
+// ResetDeletedAt resets all changes to the "deleted_at" field.
+func (m *MailCodeProviderMutation) ResetDeletedAt() {
+	m.deleted_at = nil
+	delete(m.clearedFields, mailcodeprovider.FieldDeletedAt)
+}
+
+// SetName sets the "name" field.
+func (m *MailCodeProviderMutation) SetName(s string) {
+	m.name = &s
+}
+
+// Name returns the value of the "name" field in the mutation.
+func (m *MailCodeProviderMutation) Name() (r string, exists bool) {
+	v := m.name
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldName returns the old "name" field's value of the MailCodeProvider entity.
+// If the MailCodeProvider object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *MailCodeProviderMutation) OldName(ctx context.Context) (v string, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldName is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldName requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldName: %w", err)
+	}
+	return oldValue.Name, nil
+}
+
+// ResetName resets all changes to the "name" field.
+func (m *MailCodeProviderMutation) ResetName() {
+	m.name = nil
+}
+
+// SetType sets the "type" field.
+func (m *MailCodeProviderMutation) SetType(s string) {
+	m._type = &s
+}
+
+// GetType returns the value of the "type" field in the mutation.
+func (m *MailCodeProviderMutation) GetType() (r string, exists bool) {
+	v := m._type
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldType returns the old "type" field's value of the MailCodeProvider entity.
+// If the MailCodeProvider object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *MailCodeProviderMutation) OldType(ctx context.Context) (v string, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldType is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldType requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldType: %w", err)
+	}
+	return oldValue.Type, nil
+}
+
+// ResetType resets all changes to the "type" field.
+func (m *MailCodeProviderMutation) ResetType() {
+	m._type = nil
+}
+
+// SetEnabled sets the "enabled" field.
+func (m *MailCodeProviderMutation) SetEnabled(b bool) {
+	m.enabled = &b
+}
+
+// Enabled returns the value of the "enabled" field in the mutation.
+func (m *MailCodeProviderMutation) Enabled() (r bool, exists bool) {
+	v := m.enabled
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldEnabled returns the old "enabled" field's value of the MailCodeProvider entity.
+// If the MailCodeProvider object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *MailCodeProviderMutation) OldEnabled(ctx context.Context) (v bool, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldEnabled is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldEnabled requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldEnabled: %w", err)
+	}
+	return oldValue.Enabled, nil
+}
+
+// ResetEnabled resets all changes to the "enabled" field.
+func (m *MailCodeProviderMutation) ResetEnabled() {
+	m.enabled = nil
+}
+
+// SetIsDefault sets the "is_default" field.
+func (m *MailCodeProviderMutation) SetIsDefault(b bool) {
+	m.is_default = &b
+}
+
+// IsDefault returns the value of the "is_default" field in the mutation.
+func (m *MailCodeProviderMutation) IsDefault() (r bool, exists bool) {
+	v := m.is_default
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldIsDefault returns the old "is_default" field's value of the MailCodeProvider entity.
+// If the MailCodeProvider object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *MailCodeProviderMutation) OldIsDefault(ctx context.Context) (v bool, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldIsDefault is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldIsDefault requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldIsDefault: %w", err)
+	}
+	return oldValue.IsDefault, nil
+}
+
+// ResetIsDefault resets all changes to the "is_default" field.
+func (m *MailCodeProviderMutation) ResetIsDefault() {
+	m.is_default = nil
+}
+
+// SetConfig sets the "config" field.
+func (m *MailCodeProviderMutation) SetConfig(value map[string]interface{}) {
+	m._config = &value
+}
+
+// Config returns the value of the "config" field in the mutation.
+func (m *MailCodeProviderMutation) Config() (r map[string]interface{}, exists bool) {
+	v := m._config
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldConfig returns the old "config" field's value of the MailCodeProvider entity.
+// If the MailCodeProvider object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *MailCodeProviderMutation) OldConfig(ctx context.Context) (v map[string]interface{}, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldConfig is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldConfig requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldConfig: %w", err)
+	}
+	return oldValue.Config, nil
+}
+
+// ResetConfig resets all changes to the "config" field.
+func (m *MailCodeProviderMutation) ResetConfig() {
+	m._config = nil
+}
+
+// AddMailboxIDs adds the "mailboxes" edge to the MailCodeMailbox entity by ids.
+func (m *MailCodeProviderMutation) AddMailboxIDs(ids ...int64) {
+	if m.mailboxes == nil {
+		m.mailboxes = make(map[int64]struct{})
+	}
+	for i := range ids {
+		m.mailboxes[ids[i]] = struct{}{}
+	}
+}
+
+// ClearMailboxes clears the "mailboxes" edge to the MailCodeMailbox entity.
+func (m *MailCodeProviderMutation) ClearMailboxes() {
+	m.clearedmailboxes = true
+}
+
+// MailboxesCleared reports if the "mailboxes" edge to the MailCodeMailbox entity was cleared.
+func (m *MailCodeProviderMutation) MailboxesCleared() bool {
+	return m.clearedmailboxes
+}
+
+// RemoveMailboxIDs removes the "mailboxes" edge to the MailCodeMailbox entity by IDs.
+func (m *MailCodeProviderMutation) RemoveMailboxIDs(ids ...int64) {
+	if m.removedmailboxes == nil {
+		m.removedmailboxes = make(map[int64]struct{})
+	}
+	for i := range ids {
+		delete(m.mailboxes, ids[i])
+		m.removedmailboxes[ids[i]] = struct{}{}
+	}
+}
+
+// RemovedMailboxes returns the removed IDs of the "mailboxes" edge to the MailCodeMailbox entity.
+func (m *MailCodeProviderMutation) RemovedMailboxesIDs() (ids []int64) {
+	for id := range m.removedmailboxes {
+		ids = append(ids, id)
+	}
+	return
+}
+
+// MailboxesIDs returns the "mailboxes" edge IDs in the mutation.
+func (m *MailCodeProviderMutation) MailboxesIDs() (ids []int64) {
+	for id := range m.mailboxes {
+		ids = append(ids, id)
+	}
+	return
+}
+
+// ResetMailboxes resets all changes to the "mailboxes" edge.
+func (m *MailCodeProviderMutation) ResetMailboxes() {
+	m.mailboxes = nil
+	m.clearedmailboxes = false
+	m.removedmailboxes = nil
+}
+
+// Where appends a list predicates to the MailCodeProviderMutation builder.
+func (m *MailCodeProviderMutation) Where(ps ...predicate.MailCodeProvider) {
+	m.predicates = append(m.predicates, ps...)
+}
+
+// WhereP appends storage-level predicates to the MailCodeProviderMutation builder. Using this method,
+// users can use type-assertion to append predicates that do not depend on any generated package.
+func (m *MailCodeProviderMutation) WhereP(ps ...func(*sql.Selector)) {
+	p := make([]predicate.MailCodeProvider, len(ps))
+	for i := range ps {
+		p[i] = ps[i]
+	}
+	m.Where(p...)
+}
+
+// Op returns the operation name.
+func (m *MailCodeProviderMutation) Op() Op {
+	return m.op
+}
+
+// SetOp allows setting the mutation operation.
+func (m *MailCodeProviderMutation) SetOp(op Op) {
+	m.op = op
+}
+
+// Type returns the node type of this mutation (MailCodeProvider).
+func (m *MailCodeProviderMutation) Type() string {
+	return m.typ
+}
+
+// Fields returns all fields that were changed during this mutation. Note that in
+// order to get all numeric fields that were incremented/decremented, call
+// AddedFields().
+func (m *MailCodeProviderMutation) Fields() []string {
+	fields := make([]string, 0, 8)
+	if m.created_at != nil {
+		fields = append(fields, mailcodeprovider.FieldCreatedAt)
+	}
+	if m.updated_at != nil {
+		fields = append(fields, mailcodeprovider.FieldUpdatedAt)
+	}
+	if m.deleted_at != nil {
+		fields = append(fields, mailcodeprovider.FieldDeletedAt)
+	}
+	if m.name != nil {
+		fields = append(fields, mailcodeprovider.FieldName)
+	}
+	if m._type != nil {
+		fields = append(fields, mailcodeprovider.FieldType)
+	}
+	if m.enabled != nil {
+		fields = append(fields, mailcodeprovider.FieldEnabled)
+	}
+	if m.is_default != nil {
+		fields = append(fields, mailcodeprovider.FieldIsDefault)
+	}
+	if m._config != nil {
+		fields = append(fields, mailcodeprovider.FieldConfig)
+	}
+	return fields
+}
+
+// Field returns the value of a field with the given name. The second boolean
+// return value indicates that this field was not set, or was not defined in the
+// schema.
+func (m *MailCodeProviderMutation) Field(name string) (ent.Value, bool) {
+	switch name {
+	case mailcodeprovider.FieldCreatedAt:
+		return m.CreatedAt()
+	case mailcodeprovider.FieldUpdatedAt:
+		return m.UpdatedAt()
+	case mailcodeprovider.FieldDeletedAt:
+		return m.DeletedAt()
+	case mailcodeprovider.FieldName:
+		return m.Name()
+	case mailcodeprovider.FieldType:
+		return m.GetType()
+	case mailcodeprovider.FieldEnabled:
+		return m.Enabled()
+	case mailcodeprovider.FieldIsDefault:
+		return m.IsDefault()
+	case mailcodeprovider.FieldConfig:
+		return m.Config()
+	}
+	return nil, false
+}
+
+// OldField returns the old value of the field from the database. An error is
+// returned if the mutation operation is not UpdateOne, or the query to the
+// database failed.
+func (m *MailCodeProviderMutation) OldField(ctx context.Context, name string) (ent.Value, error) {
+	switch name {
+	case mailcodeprovider.FieldCreatedAt:
+		return m.OldCreatedAt(ctx)
+	case mailcodeprovider.FieldUpdatedAt:
+		return m.OldUpdatedAt(ctx)
+	case mailcodeprovider.FieldDeletedAt:
+		return m.OldDeletedAt(ctx)
+	case mailcodeprovider.FieldName:
+		return m.OldName(ctx)
+	case mailcodeprovider.FieldType:
+		return m.OldType(ctx)
+	case mailcodeprovider.FieldEnabled:
+		return m.OldEnabled(ctx)
+	case mailcodeprovider.FieldIsDefault:
+		return m.OldIsDefault(ctx)
+	case mailcodeprovider.FieldConfig:
+		return m.OldConfig(ctx)
+	}
+	return nil, fmt.Errorf("unknown MailCodeProvider field %s", name)
+}
+
+// SetField sets the value of a field with the given name. It returns an error if
+// the field is not defined in the schema, or if the type mismatched the field
+// type.
+func (m *MailCodeProviderMutation) SetField(name string, value ent.Value) error {
+	switch name {
+	case mailcodeprovider.FieldCreatedAt:
+		v, ok := value.(time.Time)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetCreatedAt(v)
+		return nil
+	case mailcodeprovider.FieldUpdatedAt:
+		v, ok := value.(time.Time)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetUpdatedAt(v)
+		return nil
+	case mailcodeprovider.FieldDeletedAt:
+		v, ok := value.(time.Time)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetDeletedAt(v)
+		return nil
+	case mailcodeprovider.FieldName:
+		v, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetName(v)
+		return nil
+	case mailcodeprovider.FieldType:
+		v, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetType(v)
+		return nil
+	case mailcodeprovider.FieldEnabled:
+		v, ok := value.(bool)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetEnabled(v)
+		return nil
+	case mailcodeprovider.FieldIsDefault:
+		v, ok := value.(bool)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetIsDefault(v)
+		return nil
+	case mailcodeprovider.FieldConfig:
+		v, ok := value.(map[string]interface{})
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetConfig(v)
+		return nil
+	}
+	return fmt.Errorf("unknown MailCodeProvider field %s", name)
+}
+
+// AddedFields returns all numeric fields that were incremented/decremented during
+// this mutation.
+func (m *MailCodeProviderMutation) AddedFields() []string {
+	return nil
+}
+
+// AddedField returns the numeric value that was incremented/decremented on a field
+// with the given name. The second boolean return value indicates that this field
+// was not set, or was not defined in the schema.
+func (m *MailCodeProviderMutation) AddedField(name string) (ent.Value, bool) {
+	return nil, false
+}
+
+// AddField adds the value to the field with the given name. It returns an error if
+// the field is not defined in the schema, or if the type mismatched the field
+// type.
+func (m *MailCodeProviderMutation) AddField(name string, value ent.Value) error {
+	switch name {
+	}
+	return fmt.Errorf("unknown MailCodeProvider numeric field %s", name)
+}
+
+// ClearedFields returns all nullable fields that were cleared during this
+// mutation.
+func (m *MailCodeProviderMutation) ClearedFields() []string {
+	var fields []string
+	if m.FieldCleared(mailcodeprovider.FieldDeletedAt) {
+		fields = append(fields, mailcodeprovider.FieldDeletedAt)
+	}
+	return fields
+}
+
+// FieldCleared returns a boolean indicating if a field with the given name was
+// cleared in this mutation.
+func (m *MailCodeProviderMutation) FieldCleared(name string) bool {
+	_, ok := m.clearedFields[name]
+	return ok
+}
+
+// ClearField clears the value of the field with the given name. It returns an
+// error if the field is not defined in the schema.
+func (m *MailCodeProviderMutation) ClearField(name string) error {
+	switch name {
+	case mailcodeprovider.FieldDeletedAt:
+		m.ClearDeletedAt()
+		return nil
+	}
+	return fmt.Errorf("unknown MailCodeProvider nullable field %s", name)
+}
+
+// ResetField resets all changes in the mutation for the field with the given name.
+// It returns an error if the field is not defined in the schema.
+func (m *MailCodeProviderMutation) ResetField(name string) error {
+	switch name {
+	case mailcodeprovider.FieldCreatedAt:
+		m.ResetCreatedAt()
+		return nil
+	case mailcodeprovider.FieldUpdatedAt:
+		m.ResetUpdatedAt()
+		return nil
+	case mailcodeprovider.FieldDeletedAt:
+		m.ResetDeletedAt()
+		return nil
+	case mailcodeprovider.FieldName:
+		m.ResetName()
+		return nil
+	case mailcodeprovider.FieldType:
+		m.ResetType()
+		return nil
+	case mailcodeprovider.FieldEnabled:
+		m.ResetEnabled()
+		return nil
+	case mailcodeprovider.FieldIsDefault:
+		m.ResetIsDefault()
+		return nil
+	case mailcodeprovider.FieldConfig:
+		m.ResetConfig()
+		return nil
+	}
+	return fmt.Errorf("unknown MailCodeProvider field %s", name)
+}
+
+// AddedEdges returns all edge names that were set/added in this mutation.
+func (m *MailCodeProviderMutation) AddedEdges() []string {
+	edges := make([]string, 0, 1)
+	if m.mailboxes != nil {
+		edges = append(edges, mailcodeprovider.EdgeMailboxes)
+	}
+	return edges
+}
+
+// AddedIDs returns all IDs (to other nodes) that were added for the given edge
+// name in this mutation.
+func (m *MailCodeProviderMutation) AddedIDs(name string) []ent.Value {
+	switch name {
+	case mailcodeprovider.EdgeMailboxes:
+		ids := make([]ent.Value, 0, len(m.mailboxes))
+		for id := range m.mailboxes {
+			ids = append(ids, id)
+		}
+		return ids
+	}
+	return nil
+}
+
+// RemovedEdges returns all edge names that were removed in this mutation.
+func (m *MailCodeProviderMutation) RemovedEdges() []string {
+	edges := make([]string, 0, 1)
+	if m.removedmailboxes != nil {
+		edges = append(edges, mailcodeprovider.EdgeMailboxes)
+	}
+	return edges
+}
+
+// RemovedIDs returns all IDs (to other nodes) that were removed for the edge with
+// the given name in this mutation.
+func (m *MailCodeProviderMutation) RemovedIDs(name string) []ent.Value {
+	switch name {
+	case mailcodeprovider.EdgeMailboxes:
+		ids := make([]ent.Value, 0, len(m.removedmailboxes))
+		for id := range m.removedmailboxes {
+			ids = append(ids, id)
+		}
+		return ids
+	}
+	return nil
+}
+
+// ClearedEdges returns all edge names that were cleared in this mutation.
+func (m *MailCodeProviderMutation) ClearedEdges() []string {
+	edges := make([]string, 0, 1)
+	if m.clearedmailboxes {
+		edges = append(edges, mailcodeprovider.EdgeMailboxes)
+	}
+	return edges
+}
+
+// EdgeCleared returns a boolean which indicates if the edge with the given name
+// was cleared in this mutation.
+func (m *MailCodeProviderMutation) EdgeCleared(name string) bool {
+	switch name {
+	case mailcodeprovider.EdgeMailboxes:
+		return m.clearedmailboxes
+	}
+	return false
+}
+
+// ClearEdge clears the value of the edge with the given name. It returns an error
+// if that edge is not defined in the schema.
+func (m *MailCodeProviderMutation) ClearEdge(name string) error {
+	switch name {
+	}
+	return fmt.Errorf("unknown MailCodeProvider unique edge %s", name)
+}
+
+// ResetEdge resets all changes to the edge with the given name in this mutation.
+// It returns an error if the edge is not defined in the schema.
+func (m *MailCodeProviderMutation) ResetEdge(name string) error {
+	switch name {
+	case mailcodeprovider.EdgeMailboxes:
+		m.ResetMailboxes()
+		return nil
+	}
+	return fmt.Errorf("unknown MailCodeProvider edge %s", name)
 }
 
 // PaymentAuditLogMutation represents an operation that mutates the PaymentAuditLog nodes in the graph.

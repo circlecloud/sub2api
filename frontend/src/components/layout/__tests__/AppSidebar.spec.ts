@@ -54,12 +54,23 @@ describe('AppSidebar collapsible groups', () => {
 describe('AppSidebar header styles', () => {
   it('does not clip the version badge dropdown', () => {
     const sidebarHeaderBlockMatch = styleSource.match(/\.sidebar-header\s*\{[\s\S]*?\n {2}\}/)
-    const sidebarBrandBlockMatch = componentSource.match(/\.sidebar-brand\s*\{[\s\S]*?\n\}/)
+    const sidebarBrandClassMatch = componentSource.match(/class="sidebar-brand"/)
 
     expect(sidebarHeaderBlockMatch).not.toBeNull()
-    expect(sidebarBrandBlockMatch).not.toBeNull()
+    expect(sidebarBrandClassMatch).not.toBeNull()
     expect(sidebarHeaderBlockMatch?.[0]).not.toContain('@apply overflow-hidden;')
-    expect(sidebarBrandBlockMatch?.[0]).not.toContain('overflow: hidden;')
+    expect(componentSource).not.toContain('sidebar-brand overflow-hidden')
+  })
+})
+
+describe('AppSidebar admin navigation', () => {
+  it('exposes Mail Services in the admin sidebar', () => {
+    expect(componentSource).toContain("path: '/admin/mail-services'")
+    expect(componentSource).toContain("label: t('nav.mailServices')")
+  })
+
+  it('keeps Excel observability in the Excel settings panel', () => {
+    expect(componentSource).not.toContain('/admin/excel-dashboard')
   })
 })
 

@@ -4441,6 +4441,12 @@ import { useOpenAIOAuth } from '@/composables/useOpenAIOAuth'
 import { useGeminiOAuth } from '@/composables/useGeminiOAuth'
 import { useAntigravityOAuth } from '@/composables/useAntigravityOAuth'
 import { useGrokOAuth } from '@/composables/useGrokOAuth'
+import {
+  listProviders as listMailProviders,
+  listMailboxes as listMailProviderMailboxes,
+  type MailProvider,
+  type Mailbox
+} from '@/api/admin/mailServices'
 import type {
   Proxy,
   AdminGroup,
