@@ -18,6 +18,7 @@ func TestCreateExcelShadowCoexistsWithIndependentStorage(t *testing.T) {
 	proxyID := int64(7)
 	rate, load := 1.5, 9
 	parent := &Account{Name: "parent", Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, Concurrency: 6, Priority: 42, RateMultiplier: &rate, LoadFactor: &load, ProxyID: &proxyID, Credentials: map[string]any{"access_token": "secret", "refresh_token": "secret", "header_override_enabled": true, "header_overrides": map[string]any{"x-parent": "private"}}, Extra: map[string]any{openAILongContextBillingEnabledKey: true, AccountProxyPoolConfigExtraKey: map[string]any{"count": 2, "concurrency": 3}}}
+	parent.Extra[AccountExtraOpenAIImageSizeTiers] = []string{ImageBillingSize1K}
 	require.NoError(t, repo.Create(ctx, parent))
 	spark, err := svc.CreateShadow(ctx, parent.ID, ShadowOptions{})
 	require.NoError(t, err)
@@ -36,6 +37,10 @@ func TestCreateExcelShadowCoexistsWithIndependentStorage(t *testing.T) {
 	require.Nil(t, stored.ProxyID)
 	require.Nil(t, stored.Proxy)
 	require.Empty(t, stored.Extra)
+	runtime, err := ComposeExcelShadowRuntimeAccount(stored, parent)
+	require.NoError(t, err)
+	require.NotContains(t, runtime.Extra, AccountExtraOpenAIImageSizeTiers)
+	require.Nil(t, runtime.OpenAIImageSizeTiers())
 	require.Equal(t, 1, spark.Concurrency)
 	require.Equal(t, 50, spark.Priority)
 	require.Equal(t, parent.ProxyID, spark.ProxyID)

@@ -3,6 +3,7 @@ import { mount } from '@vue/test-utils'
 import OpenAIImageSizeTiersField from '../OpenAIImageSizeTiersField.vue'
 import {
   applyOpenAIImageSizeTiersToExtra,
+  isOpenAIImageSizeTiersEditable,
   openAIImageSizeTiersPayload,
   readOpenAIImageSizeTiers
 } from '../openaiImageSizeTiers'
@@ -16,6 +17,19 @@ vi.mock('vue-i18n', async () => {
 })
 
 describe('openaiImageSizeTiers helpers', () => {
+  it('allows supported ordinary accounts and complete Excel identities only', () => {
+    const ordinary = { id: 1, platform: 'openai', type: 'oauth' }
+    const excel = { ...ordinary, parent_account_id: 10, upstream_protocol: 'excel', quota_dimension: 'global' }
+    for (const account of [ordinary, { ...ordinary, type: 'setup-token' }, { ...ordinary, type: 'apikey' }, excel]) {
+      expect(isOpenAIImageSizeTiersEditable(account)).toBe(true)
+    }
+    for (const account of [undefined, { ...ordinary, type: 'web' }, { ...ordinary, platform: 'anthropic' },
+      { ...ordinary, upstream_protocol: 'excel' }, { ...excel, upstream_protocol: undefined },
+      { ...excel, upstream_protocol: 'default' }, { ...excel, quota_dimension: 'spark' }]) {
+      expect(isOpenAIImageSizeTiersEditable(account)).toBe(false)
+    }
+  })
+
   it('reads unrestricted extra as all tiers', () => {
     expect(readOpenAIImageSizeTiers(undefined)).toEqual(['1K', '2K', '4K'])
     expect(readOpenAIImageSizeTiers({ openai_image_size_tiers: [] })).toEqual(['1K', '2K', '4K'])

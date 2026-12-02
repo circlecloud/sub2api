@@ -208,6 +208,15 @@ func (s *OpenAIGatewayService) ForwardOpenAIImageByRoute(
 	if task == nil {
 		return nil, fmt.Errorf("openai image task is required")
 	}
+	if _, active := openAIImageSizeRoutingFromContext(ctx); active || openAIImageHTTPSizeAdmission(ctx) || openAIImageSizePolicyProbe(ctx) {
+		local := cloneOpenAIImageTask(task)
+		if strings.TrimSpace(channelMappedModel) != "" {
+			local.RequestModel = channelMappedModel
+		}
+		if err := ValidateOpenAIImageSizeForAccount(ctx, account, local, plan); err != nil {
+			return nil, err
+		}
+	}
 	if plan.Upstream == OpenAIImageProtocolExcel {
 		excelImageProcessingStartedAt(ctx, c)
 	}

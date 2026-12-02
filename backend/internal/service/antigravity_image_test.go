@@ -3,10 +3,123 @@
 package service
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestAccountTestGeminiImageCapabilitiesResolvedModels(t *testing.T) {
+	for _, tc := range []struct {
+		name, platform, accountType, requested, mapped, variant, wantModel string
+		wantRatios, wantSizes                                              int
+	}{
+		{"gemini_api", PlatformGemini, AccountTypeAPIKey, "image-alias", "gemini-3.1-flash-image", "", "gemini-3.1-flash-image", 14, 4},
+		{"gemini_service_account", PlatformGemini, AccountTypeServiceAccount, "image-alias", "gemini-2.5-flash-image", "", "gemini-2.5-flash-image", 10, 0},
+		{"gemini_oauth", PlatformGemini, AccountTypeOAuth, "gemini-3-pro-image", "gemini-2.5-flash-image", "", "gemini-3-pro-image", 10, 3},
+		{"antigravity_inherited_api", PlatformAntigravity, AccountTypeAPIKey, "gemini-3-pro-image", "", "", "gemini-3.1-flash-image", 14, 4},
+		{"antigravity_inherited_oauth", PlatformAntigravity, AccountTypeOAuth, "gemini-3-pro-image", "", "", "gemini-3.1-flash-image", 14, 4},
+		{"antigravity_inherited_upstream", PlatformAntigravity, AccountTypeUpstream, "gemini-3-pro-image", "", "", "gemini-3.1-flash-image", 14, 4},
+		{"antigravity_api_uses_direct", PlatformAntigravity, AccountTypeAPIKey, "gemini-3-pro-image", "gemini-3-pro-image", "gemini-2.5-flash-image", "gemini-3-pro-image", 10, 3},
+		{"antigravity_oauth_uses_variant", PlatformAntigravity, AccountTypeOAuth, "gemini-3-pro-image", "gemini-3-pro-image", "gemini-2.5-flash-image", "gemini-2.5-flash-image", 10, 0},
+		{"antigravity_upstream_uses_variant", PlatformAntigravity, AccountTypeUpstream, "gemini-2.5-flash-image", "gemini-2.5-flash-image", "gemini-3-pro-image", "gemini-3-pro-image", 10, 3},
+		{"antigravity_unknown", PlatformAntigravity, AccountTypeOAuth, "image-alias", "gemini-3.1-flash-lite-image", "", "gemini-3.1-flash-lite-image", 0, 0},
+		{"antigravity_claude_route", PlatformAntigravity, AccountTypeOAuth, "image-alias", "claude-sonnet-4-6", "", "", 0, 0},
+		{"antigravity_api_prefix_route", PlatformAntigravity, AccountTypeAPIKey, "image-alias", "models/gemini-3-pro-image", "", "", 0, 0},
+		{"antigravity_oauth_prefix_route", PlatformAntigravity, AccountTypeOAuth, "image-alias", "models/gemini-3-pro-image", "", "", 0, 0},
+		{"wrong_platform", PlatformOpenAI, AccountTypeAPIKey, "image-alias", "gemini-3-pro-image", "", "", 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := &Account{ID: 1, Platform: tc.platform, Type: tc.accountType, Credentials: map[string]any{}}
+			if tc.mapped != "" {
+				mapping := map[string]any{tc.requested: tc.mapped}
+				if tc.variant != "" {
+					mapping[tc.requested+"-high"] = tc.variant
+				}
+				account.Credentials["model_mapping"] = mapping
+			}
+			settings := NewSettingService(&antigravitySettingRepoStub{values: map[string]string{SettingKeyAntigravityModelIDs: `["gemini-3-pro-image"]`}}, nil)
+			result, err := AccountTestGeminiImageCapabilities(context.Background(), settings, account, []string{tc.requested})
+			require.NoError(t, err)
+			if tc.wantModel == "" {
+				require.Empty(t, result)
+				return
+			}
+			capabilities := result[tc.requested]
+			require.NotNil(t, capabilities)
+			require.Equal(t, tc.wantModel, capabilities.ModelID)
+			require.Len(t, capabilities.AspectRatios, tc.wantRatios)
+			require.Len(t, capabilities.ImageSizes, tc.wantSizes)
+			require.NotNil(t, capabilities.AspectRatios)
+			require.NotNil(t, capabilities.ImageSizes)
+			for _, ratio := range capabilities.AspectRatios {
+				_, err := accountTestGeminiImageConfig(capabilities.ModelID, AccountTestOptions{GeminiAspectRatio: ratio})
+				require.NoError(t, err)
+			}
+			for _, size := range capabilities.ImageSizes {
+				_, err := accountTestGeminiImageConfig(capabilities.ModelID, AccountTestOptions{GeminiImageSize: size})
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestAccountTestGeminiImageConfigCapabilities(t *testing.T) {
+	families := []struct {
+		name, model                    string
+		resolution, extended, verified bool
+	}{
+		{"flash25", "gemini-2.5-flash-image-preview", false, false, true},
+		{"pro3", "MODELS/GEMINI-3-PRO-IMAGE-PREVIEW-VIP", true, false, true},
+		{"flash31", "models/gemini-3.1-flash-image-preview", true, true, true},
+		{"flashLite", "gemini-3.1-flash-lite-image-preview", false, false, false},
+	}
+	for _, family := range families {
+		t.Run(family.name, func(t *testing.T) {
+			config, err := accountTestGeminiImageConfig(family.model, AccountTestOptions{})
+			require.NoError(t, err)
+			require.Equal(t, map[string]any{"aspectRatio": "1:1"}, config)
+			for i, ratio := range []string{"1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9", "1:4", "4:1", "1:8", "8:1"} {
+				t.Run("ratio_"+ratio, func(t *testing.T) {
+					config, err := accountTestGeminiImageConfig(family.model, AccountTestOptions{GeminiAspectRatio: ratio})
+					allowed := ratio == "1:1" || family.verified && (i < 10 || family.extended)
+					if !allowed {
+						require.Error(t, err)
+						return
+					}
+					require.NoError(t, err)
+					require.Equal(t, map[string]any{"aspectRatio": ratio}, config)
+				})
+			}
+			for _, size := range []string{"", "512", "1K", "2K", "4K"} {
+				t.Run("size_"+size, func(t *testing.T) {
+					config, err := accountTestGeminiImageConfig(family.model, AccountTestOptions{GeminiImageSize: size})
+					allowed := size == "" || family.resolution && (size != "512" || family.extended)
+					if !allowed {
+						require.Error(t, err)
+						return
+					}
+					require.NoError(t, err)
+					require.Equal(t, "1:1", config["aspectRatio"])
+					if size == "" {
+						require.NotContains(t, config, "imageSize")
+					} else {
+						require.Equal(t, size, config["imageSize"])
+					}
+				})
+			}
+		})
+	}
+	for _, model := range []string{"gemini-3.1-flash", "claude-sonnet-4-6", "image-alias"} {
+		t.Run(model, func(t *testing.T) {
+			config, err := accountTestGeminiImageConfig(model, AccountTestOptions{})
+			require.NoError(t, err)
+			require.Nil(t, config)
+			_, err = accountTestGeminiImageConfig(model, AccountTestOptions{GeminiAspectRatio: "1:1"})
+			require.ErrorContains(t, err, "require a Gemini image model")
+		})
+	}
+}
 
 // TestIsImageGenerationModel_GeminiProImage 测试 gemini-3-pro-image 识别
 func TestIsImageGenerationModel_GeminiProImage(t *testing.T) {

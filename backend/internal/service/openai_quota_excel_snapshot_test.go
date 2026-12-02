@@ -80,6 +80,47 @@ func TestOpenAIQuotaSnapshotResourceOwnership(t *testing.T) {
 	}
 }
 
+func TestOpenAIQuotaExcelSnapshotRejectsInvalidParentObservation(t *testing.T) {
+	const parentID, shadowID = int64(100), int64(200)
+	now := time.Now()
+	for _, tc := range []struct {
+		name           string
+		scopeAccountID int64
+		fetchedAt      int64
+	}{
+		{"scope mismatch", shadowID, now.Unix()},
+		{"expired", parentID, now.Add(-openAIProbeCacheTTL - time.Minute).Unix()},
+	} {
+		for _, cache := range []string{"points", "post reset"} {
+			t.Run(cache+"/"+tc.name, func(t *testing.T) {
+				parent := &Account{ID: parentID, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Credentials: map[string]any{"access_token": "snapshot-access"}, Extra: map[string]any{"parent_only": true}}
+				account := &Account{ID: shadowID, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, ParentAccountID: &parent.ID, UpstreamProtocol: UpstreamProtocolExcel, QuotaDimension: QuotaDimensionGlobal, Extra: map[string]any{"route_only": true}}
+				repo := &stubQuotaAccountRepo{accounts: map[int64]*Account{parentID: parent, shadowID: account}}
+				svc := &OpenAIQuotaService{accountRepo: repo}
+				usage := &OpenAIQuotaUsage{
+					FetchedAt:             tc.fetchedAt,
+					creditsScope:          openAICodexCreditsScopeForIdentity(tc.scopeAccountID, parent.GetChatGPTAccountID(), parent.GetOpenAIAccessToken()),
+					Credits:               &OpenAICredits{HasCredits: true},
+					RateLimitResetCredits: &OpenAIRateLimitResetCredits{AvailableCount: 0},
+					RateLimit:             &OpenAIRateLimit{PrimaryWindow: &OpenAIRateLimitWindow{UsedPercent: 25, LimitWindowSeconds: 18000, ResetAfterSeconds: 9000}},
+				}
+				var err error
+				switch cache {
+				case "points":
+					err = svc.CacheCreditsSnapshot(context.Background(), account.ID, usage)
+				case "post reset":
+					err = svc.CachePostResetSnapshot(context.Background(), account.ID, usage)
+				}
+				require.NoError(t, err)
+				require.Zero(t, repo.extraUpdateCalls)
+				require.Empty(t, repo.extraUpdates)
+				require.Equal(t, map[string]any{"parent_only": true}, parent.Extra)
+				require.Equal(t, map[string]any{"route_only": true}, account.Extra)
+			})
+		}
+	}
+}
+
 func TestWebExcelOAuthSnapshotsShareCanonicalResource(t *testing.T) {
 	ctx := context.Background()
 	id := int64(100)

@@ -1529,6 +1529,100 @@ describe('EditAccountModal', () => {
     expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty('openai_image_size_tiers')
   })
 
+  it.each([
+    { draft: ['1K'] },
+    { draft: ['1K', '2K', '4K'] }
+  ])('preserves original size tiers for an incomplete Excel identity with draft $draft', async ({ draft }) => {
+    const originalTiers = [' 2k ', '8K']
+    const account = { ...buildAccount(), upstream_protocol: 'excel', extra: { openai_image_size_tiers: originalTiers } }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    await flushPromises()
+    expect(account).not.toHaveProperty('parent_account_id')
+    expect(wrapper.get('[data-testid="openai-image-size-tier-1K"]').element.matches(':disabled')).toBe(true)
+    const setup = (wrapper.vm as any).$.setupState
+    setup.openAIImageSizeTiers = draft
+    await wrapper.get('[data-tour="edit-account-form-name"]').setValue('Renamed account')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(updateAccountMock.mock.calls[0][1].name).toBe('Renamed account')
+    expect(updateAccountMock.mock.calls[0][1].extra.openai_image_size_tiers).toEqual(originalTiers)
+    expect(account.extra.openai_image_size_tiers).toEqual([' 2k ', '8K'])
+    wrapper.unmount()
+  })
+
+  describe('Excel independent image size tiers', () => {
+    const excel = () => ({ ...buildOpenAISparkShadowAccount(), upstream_protocol: 'excel', quota_dimension: 'global' })
+
+    it('reads and saves its own tiers with only writable shadow extra', async () => {
+      const account = { ...excel(), extra: { openai_image_size_tiers: ['2K'], openai_passthrough: true,
+        quota_limit: 100, intelligence_detection_lm_detector_config: { mode: 'disabled', activation_revision: 'server' } } }
+      const original = structuredClone(account)
+      updateAccountMock.mockReset().mockResolvedValue(account)
+      checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+      const wrapper = mountModal(account)
+      await flushPromises()
+      for (const tier of ['1K', '2K', '4K']) {
+        const input = wrapper.get<HTMLInputElement>(`[data-testid="openai-image-size-tier-${tier}"]`)
+        expect(input.element.matches(':disabled')).toBe(false)
+        expect(input.element.checked).toBe(tier === '2K')
+        expect(input.element.closest('[data-testid="shadow-openai-settings"]')).toBeNull()
+      }
+      expect(wrapper.find('[data-testid="shadow-openai-settings"]').exists()).toBe(false)
+      await wrapper.get('[data-testid="openai-image-size-tier-4K"]').setValue(true)
+      await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+      expect(updateAccountMock).toHaveBeenCalledTimes(1)
+      expect(updateAccountMock.mock.calls[0][0]).toBe(account.id)
+      expect(updateAccountMock.mock.calls[0][1].extra).toEqual({ openai_image_size_tiers: ['2K', '4K'],
+        intelligence_detection_lm_detector_config: { mode: 'disabled' } })
+      expect(account).toEqual(original)
+      wrapper.unmount()
+    })
+
+    it('clears its restriction explicitly and displays all tiers on reopen', async () => {
+      const account = { ...excel(), extra: { openai_image_size_tiers: ['2K'] } }
+      updateAccountMock.mockReset().mockResolvedValue(account)
+      checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+      const wrapper = mountModal(account)
+      await flushPromises()
+      await wrapper.get('[data-testid="openai-image-size-tier-1K"]').setValue(true)
+      await wrapper.get('[data-testid="openai-image-size-tier-4K"]').setValue(true)
+      await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+      const extra = updateAccountMock.mock.calls[0][1].extra
+      expect(extra).toEqual({ openai_image_size_tiers: [] })
+      expect(account.extra.openai_image_size_tiers).toEqual(['2K'])
+      await wrapper.setProps({ show: false })
+      await wrapper.setProps({ show: true, account: { ...account, extra } })
+      await flushPromises()
+      for (const tier of ['1K', '2K', '4K']) {
+        expect(wrapper.get<HTMLInputElement>(`[data-testid="openai-image-size-tier-${tier}"]`).element.checked).toBe(true)
+      }
+      wrapper.unmount()
+    })
+
+    it('keeps Spark sizes disabled and excludes a stale size draft from extra', async () => {
+      const account = { ...buildOpenAISparkShadowAccount(), upstream_protocol: 'default', quota_dimension: 'spark',
+        extra: { openai_image_size_tiers: ['4K'] } }
+      updateAccountMock.mockReset().mockResolvedValue(account)
+      checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+      const wrapper = mountModal(account)
+      await flushPromises()
+      expect(wrapper.get('[data-testid="openai-image-size-tier-1K"]').element.matches(':disabled')).toBe(true)
+      const setup = (wrapper.vm as any).$.setupState
+      setup.openAIImageSizeTiers = ['1K']
+      await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+      expect(updateAccountMock).toHaveBeenCalledTimes(1)
+      expect(updateAccountMock.mock.calls[0][1]).not.toHaveProperty('extra')
+      expect(account.extra.openai_image_size_tiers).toEqual(['4K'])
+      wrapper.unmount()
+    })
+  })
+
   it('hides the Codex namespace flatten toggle for non-OAuth OpenAI accounts', async () => {
     const account = buildAccount()
     const wrapper = mountModal(account)

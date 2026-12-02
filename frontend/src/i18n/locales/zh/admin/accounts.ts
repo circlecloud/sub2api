@@ -1325,7 +1325,9 @@ export default {
           '仅对 OpenAI API Key 的 Images 非流式响应生效。上游返回的图片缺少 b64_json 但带 url 时，网关下载该 url 并以 base64 回填 b64_json（url 保留），兼容按官方接口实现的客户端；下载失败则原样返回。',
         imageSizeTiers: '生图尺寸档位',
         imageSizeTiersDesc:
-          '限制本账号承接的生图尺寸档位，档位与计费一致：最长边 ≤1024 为 1K，≤2048 为 2K，更大为 4K（2560x1440 属于 4K）。指定了尺寸的请求只会调度到允许该档位的账号；未传尺寸或 auto 的请求优先调度到不限档位的账号，没有时依次选允许 4K、2K、1K 的账号。全选即不限，对 Images 接口与 Responses 生图工具生效。',
+          '默认全允许（1K／2K／4K），全选即不限。图片尺寸由本账号独立配置，不继承母账号，也不联动其他账号；手动选择的档位限制本账号可承接的尺寸。指定尺寸时优先匹配最高允许档位最合适的可用账号，再逐级使用更高档账号；未传尺寸或 auto 时优先不限档位，其次依次为允许 4K、2K、1K 的账号。配置允许不代表线路实际支持，生成尺寸仍受线路能力约束。',
+        imageSizeTiersBulkUnavailable:
+          '批量修改要求全部目标身份信息完整、均为支持尺寸配置的 OpenAI 账号，且影子账号仅包含 Excel；不会跳过不适用账号。',
         imageSizeTiersAtLeastOne: '至少保留一个档位',
         endpointCapabilities: '端点能力',
         endpointCapabilitiesDesc:
@@ -2475,6 +2477,10 @@ export default {
       testMessageHint: '留空使用该测试原有的默认消息。',
       textTestMode: '模式：文本测试',
       imagePromptLabel: '生图提示词',
+      geminiImageAspectRatio: '图片比例',
+      geminiImageResolution: '分辨率',
+      geminiImageResolutionDefault: '默认',
+      geminiImageParametersInvalid: '请选择当前模型支持的图片比例和分辨率。',
       imageSize: '图片尺寸',
       imageSizePreset: '比例 + 分辨率档位',
       imageSizeRatio: '比例',

@@ -806,6 +806,8 @@ watch(status, value => {
 const testMode = ref<'default' | 'compact'>('default')
 const openAIImageTestMode = ref<'image' | 'image_responses'>('image')
 const imageSize = ref('auto')
+const geminiAspectRatio = ref('1:1')
+const geminiImageSize = ref('')
 const imageUpscale = ref(false)
 const imageUpscaleSizeInput = ref('auto')
 const imageUpscaleSize = computed(() => imageUpscaleSizeInput.value.trim().replace('*', 'x'))
@@ -1229,6 +1231,8 @@ watch(
       testMode.value = 'default'
       openAIImageTestMode.value = 'image'
       imageSize.value = 'auto'
+      geminiAspectRatio.value = '1:1'
+      geminiImageSize.value = ''
       imageUpscale.value = false
       imageUpscaleOriginal.value = false
       imageUpscaleOutputFormat.value = 'webp'
@@ -1257,6 +1261,23 @@ const resetDraft = () => {
   clearMediaUploads()
 }
 
+let draftPlatform = props.account?.platform
+const updateDraftForSession = () => {
+  const platform = props.account?.platform
+  const isGeminiPlatform = (value: string | undefined) => value === 'gemini' || value === 'antigravity'
+  if (isGeminiPlatform(draftPlatform) && (!platform || isGeminiPlatform(platform))) {
+    // Keep completed files while invalidating reads started before this session boundary.
+    const retainedAttachments = attachments.value
+    clearMediaUploads()
+    attachments.value = retainedAttachments
+  } else {
+    resetDraft()
+  }
+  if (platform) draftPlatform = platform
+}
+
+// Gemini drafts also survive the parent's temporary null account while the modal is closed.
+watch([() => props.account?.id, () => props.show, () => props.account?.platform], updateDraftForSession, { flush: 'sync' })
 
 watch(grokTestMode, () => {
   if (!isGrokAccount.value) return
@@ -1455,6 +1476,8 @@ const startTest = async () => {
       model_id: string
       prompt: string
       mode?: string
+      gemini_aspect_ratio?: string
+      gemini_image_size?: string
       image_size?: string
       image_upscale?: boolean
       image_upscale_size?: string

@@ -194,7 +194,17 @@ type OpenAIImageRoutePlan struct {
 	EndpointCapability             OpenAIEndpointCapability
 	APIKeyImagesEndpointCapability OpenAIEndpointCapability
 	Transport                      OpenAIUpstreamTransport
+	// Size resolution is account-local; an account-free preplan is not resolved.
+	ImageSizeProfile        string
+	ImageGenerationSizeTier string
+	ImageSizeResolved       bool
+	ImageRequestModel       string
+	ImageMappedModel        string
+	ImageDefaultMappedModel string
 }
+
+// OpenAIImageTaskRequestSize exposes the preserved request fact for diagnostics.
+func OpenAIImageTaskRequestSize(task *OpenAIImageTask) string { return task.imageInputSize() }
 
 func (task *OpenAIImageTask) imageInputSize() string {
 	if task == nil {

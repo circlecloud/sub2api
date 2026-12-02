@@ -211,6 +211,12 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "This model is not supported on the Chat Completions endpoint for Kiro")
 		return
 	}
+	// Keep native tool admission and mapped Chat passthrough on their existing
+	// protocols; only dedicated image models carry the parsed image task.
+	chatForwardModel := openAIChannelForwardModel(channelMapping, reqModel)
+	c.Request = c.Request.WithContext(h.withOpenAIImageGenerationToolContext(c, apiKey, service.OpenAIImageProtocolChatCompletions, chatForwardModel, body, imageTask))
+	imageSizeRouted := requestPlatform == service.PlatformOpenAI && service.GroupAllowsImageGeneration(apiKey.Group) &&
+		(imageTask != nil || service.IsOpenAIImageGenerationModel(chatForwardModel) || service.ClassifyOpenAIImageGenerationTool(reqModel, body) != service.OpenAIImageGenerationToolNone)
 	// A forced image_generation tool_choice on a text model executes image
 	// generation, so it shares the image concurrency slot with Responses/Images.
 	// Image models are classified as none here and take the dedicated route.
@@ -285,6 +291,10 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		resetAccountFailoverAfterBillingGroupAdvance()
 		channelMapping, _ = h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, reqModel)
 		requestPlatform = openAICompatibleRequestPlatform(c.Request.Context(), apiKey)
+		chatForwardModel = openAIChannelForwardModel(channelMapping, reqModel)
+		c.Request = c.Request.WithContext(h.withOpenAIImageGenerationToolContext(c, apiKey, service.OpenAIImageProtocolChatCompletions, chatForwardModel, body))
+		imageSizeRouted = requestPlatform == service.PlatformOpenAI && service.GroupAllowsImageGeneration(apiKey.Group) &&
+			(service.IsOpenAIImageGenerationModel(chatForwardModel) || service.ClassifyOpenAIImageGenerationTool(reqModel, body) != service.OpenAIImageGenerationToolNone)
 		refreshChatCompletionsRectifierContext()
 		if c.Keys != nil {
 			delete(c.Keys, openAIQuotaBalanceEventWrittenKey)

@@ -1229,7 +1229,7 @@ func (s *OpenAIGatewayService) selectAccountForModelWithExclusions(ctx context.C
 	// 4. 设置粘性会话绑定（利润门下推迟到 handler 终检通过后再绑定，
 	// 终检否决的账号不得成为新的粘性目标；无门保持既有 eager 绑定与 TTL）
 	// Set sticky session binding (deferred until terminal admission under a profit gate)
-	if sessionHash != "" && !gatewayProfitControlGateActive(ctx) {
+	if sessionHash != "" && !gatewayProfitControlGateActive(ctx) && !openAIImageHTTPSizeAdmission(ctx) {
 		_ = s.setStickySessionAccountID(ctx, groupID, sessionHash, selected.ID, openaiStickySessionTTL)
 	}
 
@@ -1415,7 +1415,11 @@ func (s *OpenAIGatewayService) SelectAccountWithLoadAwareness(ctx context.Contex
 	// 分组利润控制：legacy 公共入口同样装门，保证不经
 	// selectAccountWithScheduler 的调用方也无法绕过利润准入。
 	ctx = s.withOpenAIProfitControlGate(ctx, groupID)
-	return s.selectAccountWithLoadAwareness(ctx, groupID, PlatformOpenAI, sessionHash, requestedModel, excludedIDs, false, "", true)
+	selection, _, err := selectOpenAIAccountByImageSizePasses(ctx, func(passCtx context.Context) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
+		selected, selectErr := s.selectAccountWithLoadAwareness(passCtx, groupID, PlatformOpenAI, sessionHash, requestedModel, openAIImageSizeScanExclusions(passCtx, excludedIDs), false, "", true)
+		return selected, OpenAIAccountScheduleDecision{}, selectErr
+	})
+	return selection, err
 }
 
 func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Context, groupID *int64, platform string, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, requireCompact bool, requiredCapability OpenAIEndpointCapability, useUpstreamTokenCost bool) (*AccountSelectionResult, error) {
@@ -1444,6 +1448,7 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 		}
 	}
 	ctx = withOpenAIImageSizeStickyAccount(ctx, stickyAccountID)
+	preserveExistingStickyBinding := openAIImageSizeSpilloverPass(ctx)
 	if stickyAccountID > 0 {
 		stickyScheduler := &defaultOpenAIAccountScheduler{service: s, stats: s.openaiAccountStats}
 		stickySelection, escapedStickyAccountID, _, stickyErr := stickyScheduler.selectBySessionHash(ctx, OpenAIAccountScheduleRequest{
@@ -1477,6 +1482,7 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 	selectionSessionHash := sessionHash
 	if preserveExistingStickyBinding {
 		selectionSessionHash = ""
+		ctx = context.WithValue(ctx, openAIPreserveStickyBindingCtxKey{}, true)
 	}
 	if s.concurrencyService == nil || !cfg.LoadBatchEnabled {
 		account, err := s.selectAccountForModelWithExclusions(ctx, groupID, platform, selectionSessionHash, requestedModel, excludedIDs, requireCompact, stickyAccountID, requiredCapability, preferLowUpstreamRate)
@@ -2136,6 +2142,8 @@ func (s *OpenAIGatewayService) parentAccountLookup(ctx context.Context) func(int
 		if s == nil || s.accountRepo == nil {
 			return nil
 		}
+		account, err := s.accountRepo.GetByID(ctx, id)
+		recordOpenAIImageSizeScanError(ctx, err)
 		return account
 	}
 }

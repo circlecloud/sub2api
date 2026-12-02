@@ -1108,7 +1108,28 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		c.Request = c.Request.WithContext(h.withOpenAIImageGenerationToolContext(c, apiKey, service.OpenAIImageProtocolResponses, forwardModel, body))
 		imageSizeRouted = requestPlatform == service.PlatformOpenAI && imageIntent
 		imageSize = service.OpenAIResponsesImageRequestSize(body)
-		c.Request = c.Request.WithContext(service.WithOpenAIImageSizeRouting(c.Request.Context(), imageSize))
+		schedulerBucket = h.gatewayService.ResolveOpenAISchedulerBucketString(apiKey.GroupID)
+		rectifierScope = openAIStreamRectifierScope(EndpointResponses, reqModel, channelMapping, apiKey.GroupID)
+		requestRectifierCtx = service.WithOpenAIStreamRectifierAdaptiveScope(c.Request.Context(), rectifierScope)
+		rectifierPolicy = h.gatewayService.ResolveOpenAIStreamRectifierPolicy(requestRectifierCtx)
+		requestRectifierCtx = service.WithOpenAIStreamRectifierPolicy(requestRectifierCtx, rectifierPolicy)
+		recordRectifierSamples = shouldRecordOpenAIStreamRectifierSamples(reqStream, rectifierPolicy)
+	}
+	advanceToNextEligibleResponsesBillingGroup := func(failure error) bool {
+		return tryAdvanceAPIKeyToNextBillingGroupValidated(c, &apiKey, &subscription, failure, streamStarted, false, func(nextKey *service.APIKey, nextSub *service.UserSubscription) error {
+			reqModel, body = rebindBillingGroupRequestModel(c, nextKey, clientRequestModel, body)
+			reasoningPolicyBody = service.ReplaceModelInBody(reasoningPolicyBody, reqModel)
+			bodyRef = service.NewRequestBodyRef(body)
+			parsedReq.Model = reqModel
+			parsedReq.ReplaceBody(body)
+			if nextKey.Group != nil && nextKey.Group.ClaudeCodeOnly {
+				return service.ErrGroupEndpointNotSupported
+			}
+			if imageIntent && !service.GroupAllowsImageGeneration(nextKey.Group) {
+				return service.ErrGroupImageNotSupported
+			}
+			return h.billingCacheService.CheckBillingEligibility(c.Request.Context(), nextKey.User, nextKey, nextKey.Group, nextSub, service.QuotaPlatform(c.Request.Context(), nextKey))
+		})
 	}
 
 	// 分组利润控制：请求级装配定价上下文——pricingAt 固定本请求的
@@ -4549,7 +4570,7 @@ func (h *OpenAIGatewayHandler) acquireResponsesUserSlot(
 	return wrapReleaseOnDone(ctx, userReleaseFunc), true
 }
 
-// openAISlotAcquireResult 是账号槽位获取的三态结果。
+// openAISlotAcquireResult 是旧文本/通用入口的账号槽位结果。
 type openAISlotAcquireResult int
 
 const (
@@ -4561,6 +4582,170 @@ const (
 	// 后重新选号，全池耗尽由下一轮选号返回标准 no available accounts。
 	openAISlotAcquireProfitVetoed
 )
+
+// openAIAccountSlotAcquireStatus 是媒体路由使用的详细账号槽位结果；容量不足时
+// 可以要求调用方排除当前账号并重新选号，而不立即向客户端写错误。
+type openAIAccountSlotAcquireStatus int
+
+const (
+	openAIAccountSlotAcquireFailed openAIAccountSlotAcquireStatus = iota
+	openAIAccountSlotAcquireSucceeded
+	openAIAccountSlotAcquireRetrySelection
+)
+
+var errOpenAIAccountSlotProfitVetoed = errors.New("openai account rejected by profit control after slot acquisition")
+
+type openAIWSTurnSlotReleases struct {
+	user    func()
+	account func()
+}
+
+func (r openAIWSTurnSlotReleases) release() {
+	if r.account != nil {
+		r.account()
+	}
+	if r.user != nil {
+		r.user()
+	}
+}
+
+// openAIWSTurnSlots owns only this connection's release callbacks. Admission
+// and completion use independent sequences because ingress turn numbers can
+// repeat while the preceding completion is still being delivered.
+type openAIWSTurnSlots struct {
+	mu        sync.Mutex
+	epoch     uint64
+	admitted  uint64
+	completed uint64
+	releases  openAIWSTurnSlotReleases
+}
+
+func (s *openAIWSTurnSlots) takeLocked() openAIWSTurnSlotReleases {
+	releases := s.releases
+	s.releases = openAIWSTurnSlotReleases{}
+	return releases
+}
+
+func (s *openAIWSTurnSlots) hasUser() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.releases.user != nil
+}
+
+func (s *openAIWSTurnSlots) hasAccount() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.releases.account != nil
+}
+
+func (s *openAIWSTurnSlots) setUser(release func()) {
+	s.mu.Lock()
+	previous := s.releases.user
+	s.releases.user = release
+	s.mu.Unlock()
+	if previous != nil {
+		previous()
+	}
+}
+
+func (s *openAIWSTurnSlots) setAccount(release func()) {
+	s.mu.Lock()
+	previous := s.releases.account
+	s.releases.account = release
+	s.mu.Unlock()
+	if previous != nil {
+		previous()
+	}
+}
+
+func (s *openAIWSTurnSlots) releaseAccount() {
+	s.mu.Lock()
+	release := s.releases.account
+	s.releases.account = nil
+	s.mu.Unlock()
+	if release != nil {
+		release()
+	}
+}
+
+func (s *openAIWSTurnSlots) release() {
+	s.mu.Lock()
+	s.epoch++
+	releases := s.takeLocked()
+	s.mu.Unlock()
+	releases.release()
+}
+
+func (s *openAIWSTurnSlots) beginAttempt() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.epoch++
+	s.admitted, s.completed = 1, 0
+	return s.epoch
+}
+
+// acceptClientGeneration fences logical identity publication against a reader
+// from an ended attempt without holding the slot lock during authentication I/O.
+func (s *openAIWSTurnSlots) acceptClientGeneration(epoch uint64, publish func()) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.epoch != epoch {
+		return false
+	}
+	publish()
+	return true
+}
+
+func (s *openAIWSTurnSlots) beginTurn(epoch uint64) (uint64, bool) {
+	s.mu.Lock()
+	if s.epoch != epoch {
+		s.mu.Unlock()
+		return 0, false
+	}
+	s.admitted++
+	turn := s.admitted
+	releases := s.takeLocked()
+	s.mu.Unlock()
+	releases.release()
+	return turn, true
+}
+
+func (s *openAIWSTurnSlots) publish(epoch, turn uint64, releases openAIWSTurnSlotReleases) bool {
+	s.mu.Lock()
+	accepted := s.epoch == epoch && s.admitted == turn && s.completed < turn && s.releases.user == nil && s.releases.account == nil
+	if accepted {
+		s.releases = releases
+	}
+	s.mu.Unlock()
+	if !accepted {
+		releases.release()
+	}
+	return accepted
+}
+
+func (s *openAIWSTurnSlots) completeTurn(epoch uint64) {
+	s.mu.Lock()
+	var releases openAIWSTurnSlotReleases
+	if s.epoch == epoch {
+		s.completed++
+		if s.completed == s.admitted {
+			releases = s.takeLocked()
+		}
+	}
+	s.mu.Unlock()
+	releases.release()
+}
+
+func (s *openAIWSTurnSlots) endAttempt(epoch uint64) {
+	s.mu.Lock()
+	var releases openAIWSTurnSlotReleases
+	if s.epoch == epoch {
+		s.epoch++
+		releases = s.takeLocked()
+	}
+	s.mu.Unlock()
+	releases.release()
+}
 
 // openAIWSTurnPricing 持有 WebSocket 连接内「当前 turn」的计费定价时刻。
 // 由 BeforeTurn 在每个 turn 开始时冻结，AfterTurn 的用量提交读取它；turn 在
@@ -4845,22 +5030,51 @@ func (h *OpenAIGatewayHandler) acquireResponsesAccountSlotWithDecisionOptions(
 	// 门只存在于调度栈的局部 ctx，必须经选号结果重放到本函数的 ctx 上。
 	ctx := service.ContextWithSelectionProfitGate(c.Request.Context(), selection)
 	account := selection.Account
-	if selection.Acquired {
-		latest, vetoed, reason := h.gatewayService.ProfitControlVetoLatest(ctx, account)
-		if vetoed {
-			if selection.ReleaseFunc != nil {
-				selection.ReleaseFunc()
+	admitAcquiredSlot := func(releaseFunc func()) (func(), openAIAccountSlotAcquireStatus, error) {
+		var latest *service.Account
+		var vetoed bool
+		var reason string
+		if options.imageAdmissionPlan != nil {
+			var admissionErr error
+			latest, admissionErr = h.gatewayService.RecheckOpenAIImageAdmission(ctx, account, options.imageAdmissionTask, *options.imageAdmissionPlan)
+			if admissionErr != nil {
+				if releaseFunc != nil {
+					releaseFunc()
+				}
+				reqLog.Debug("openai.image_slot_admission_invalidated", zap.Int64("account_id", account.ID), zap.Error(admissionErr))
+				if errors.Is(admissionErr, context.Canceled) {
+					return nil, openAIAccountSlotAcquireFailed, admissionErr
+				}
+				if options.imageAdmissionBound || (options.imageAdmissionTask != nil && options.imageAdmissionTask.OpenAIImagePreuploadBinding() != nil) {
+					if service.IsOpenAIImageSizePolicyRejection(admissionErr) {
+						service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
+						h.handleStreamingAwareError(c, http.StatusBadRequest, "invalid_request_error", admissionErr.Error(), *streamStarted)
+					} else {
+						h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "Bound image account admission failed, please retry later", *streamStarted)
+					}
+					return nil, openAIAccountSlotAcquireFailed, admissionErr
+				}
+				if errors.Is(admissionErr, service.ErrOpenAIImageAdmissionProfitVeto) {
+					return nil, openAIAccountSlotAcquireRetrySelection, errOpenAIAccountSlotProfitVetoed
+				}
+				return nil, openAIAccountSlotAcquireRetrySelection, admissionErr
 			}
-			reqLog.Debug("openai.account_slot_profit_vetoed", zap.Int64("account_id", account.ID), zap.String("reason", reason))
-			return nil, openAISlotAcquireProfitVetoed
-		}
-		account = latest
-		selection.Account = latest
-		// 调度器已抢槽路径无门时由选号内部完成 eager 绑定；门下选号内部
-		// 推迟绑定，这里在终检通过后补准入后绑定。
-		if selection.ProfitGateActive() {
-			if err := h.gatewayService.BindStickySessionAfterProfitAdmission(ctx, groupID, sessionHash, account.ID); err != nil {
-				reqLog.Warn("openai.bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
+		} else {
+			latest, vetoed, reason = h.gatewayService.ProfitControlVetoLatest(ctx, account)
+			if options.validateAccountAdmission {
+				var admissionErr error
+				if options.accountAdmissionCheck != nil {
+					admissionErr = options.accountAdmissionCheck(latest)
+				} else {
+					admissionErr = h.gatewayService.ValidateAccountSlotAdmission(ctx, latest)
+				}
+				if admissionErr != nil {
+					if releaseFunc != nil {
+						releaseFunc()
+					}
+					reqLog.Debug("openai.account_slot_admission_invalidated", zap.Int64("account_id", account.ID), zap.Error(admissionErr))
+					return nil, openAIAccountSlotAcquireRetrySelection, admissionErr
+				}
 			}
 		}
 		if vetoed {
@@ -5267,8 +5481,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			requiredTransport = service.OpenAIUpstreamTransportHTTPSSE
 		}
 	}
-	// 必须尽早注册，确保任何 early return 都能释放已获取的并发槽位。
-	defer releaseTurnSlots()
+	lastFullBillingEligibilityCheck := time.Now()
 
 	// 余额模式在途预留（会话级）：按首帧估算一次，会话期间续期；每轮计费任务接管引用，
 	// 会话结束且所有轮次扣减落地后释放。
@@ -6089,35 +6302,7 @@ accountSelectionLoop:
 					return service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "account is no longer eligible for this connection, please reconnect", nil)
 				}
 				turnPricing.freeze(turnAt)
-				if turn == 1 {
-					return nil
-				}
-				// 防御式清理：避免异常路径下旧槽位覆盖导致泄漏。
-				releaseTurnSlots()
-				// 非首轮 turn 需要重新抢占并发槽位，避免长连接空闲占槽。
-				userReleaseFunc, userAcquired, err := h.concurrencyHelper.TryAcquireUserSlotForAPIKey(ctx, subject.UserID, subject.Concurrency, apiKey.ID)
-				if err != nil {
-					return service.NewOpenAIWSClientCloseError(coderws.StatusInternalError, "failed to acquire user concurrency slot", err)
-				}
-				if !userAcquired {
-					return service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "too many concurrent requests, please retry later", nil)
-				}
-				accountReleaseFunc, accountAcquired, err := h.concurrencyHelper.TryAcquireAccountSlot(ctx, account.ID, accountMaxConcurrency)
-				if err != nil {
-					if userReleaseFunc != nil {
-						userReleaseFunc()
-					}
-					return service.NewOpenAIWSClientCloseError(coderws.StatusInternalError, "failed to acquire account concurrency slot", err)
-				}
-				if !accountAcquired {
-					if userReleaseFunc != nil {
-						userReleaseFunc()
-					}
-					return service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "account is busy, please retry later", nil)
-				}
-				currentUserRelease = wrapReleaseOnDone(ctx, userReleaseFunc)
-				currentAccountRelease = wrapReleaseOnDone(ctx, accountReleaseFunc)
-				return checkSimpleModeTurnBilling()
+				return nil
 			},
 			AfterTurn: func(turn int, result *service.OpenAIForwardResult, turnErr error) {
 				turnStart := getTurnStart(turn)
@@ -6302,7 +6487,98 @@ accountSelectionLoop:
 		accountAttemptMessage := currentWSFirstMessage
 	accountAttemptLoop:
 		for {
-			err := h.gatewayService.ProxyResponsesWebSocketFromClient(ctx, c, wsConn, account, token, wsFirstMessage, hooks)
+			wsPreUpstreamFailure.Store(false)
+			wsIrreversibleOutput.Store(false)
+			wsTurnRequestPayloadHashes[1] = service.HashUsageRequestPayload(accountAttemptMessage)
+			if preemptCtx, cleanupPreempt, armed := h.gatewayService.BeginOpenAIWSIngressSessionPreemptionWithClient(ctx, c, account, accountAttemptMessage, wsConn); armed {
+				ctx = preemptCtx
+				defer cleanupPreempt()
+			}
+			// Each proxy invocation owns an immutable slot epoch. A reader from an
+			// ended attempt cannot publish slots or complete the replacement turn.
+			attemptCtx := ctx
+			slotEpoch := turnSlots.beginAttempt()
+			attemptHooks := *hooks
+			attemptHooks.ClientGenerationReceived = func() error {
+				return openAIWSKeyAdmissionCloseError(generationAdmission.clientGenerationReceived(attemptCtx, generationKeyLookup, generationLookupKey, func(publish func()) bool {
+					return turnSlots.acceptClientGeneration(slotEpoch, publish)
+				}))
+			}
+			attemptHooks.BeforeTurn = func(turn int) (hookErr error) {
+				defer func() {
+					if hookErr != nil {
+						wsPreUpstreamFailure.Store(true)
+					}
+				}()
+				if err := hooks.BeforeTurn(turn); err != nil {
+					return err
+				}
+				if turn == 1 {
+					return nil
+				}
+				sequence, active := turnSlots.beginTurn(slotEpoch)
+				if !active {
+					return context.Canceled
+				}
+				// Slot acquisition and release callbacks run outside the holder lock.
+				turnUserConcurrency := subject.Concurrency
+				if account.IsOpenAISiwc() && apiKey.User != nil {
+					turnUserConcurrency = apiKey.User.Concurrency
+				}
+				turnAdmissionCtx, userRelease, err := h.acquireOpenAIWSGenerationSlot(attemptCtx, wsConn, subject.UserID, turnUserConcurrency, generationAdmission.current(), cancelGenerationExecution)
+				if err != nil {
+					return openAIWSKeyAdmissionCloseError(err)
+				}
+				accountRelease, err := h.acquireOpenAIWSAccountSlotWithQueue(turnAdmissionCtx, wsConn, turnWaitPlan)
+				if err != nil {
+					if userRelease != nil {
+						userRelease()
+					}
+					return err
+				}
+				if !turnSlots.publish(slotEpoch, sequence, openAIWSTurnSlotReleases{
+					user:    wrapReleaseOnDone(attemptCtx, userRelease),
+					account: wrapReleaseOnDone(attemptCtx, accountRelease),
+				}) {
+					return context.Canceled
+				}
+				return checkSimpleModeTurnBilling()
+			}
+			attemptHooks.AfterTurn = func(turn int, result *service.OpenAIForwardResult, turnErr error) {
+				turnSlots.completeTurn(slotEpoch)
+				hooks.AfterTurn(turn, result, turnErr)
+			}
+			// Keep the attempt error for the terminal path after breaking this loop.
+			err = h.gatewayService.ProxyResponsesWebSocketFromClient(attemptCtx, c, wsConn, account, token, accountAttemptMessage, &attemptHooks)
+			turnSlots.endAttempt(slotEpoch)
+			if account.IsOpenAISiwc() {
+				// The dedicated relay owns terminal errors and per-turn health/usage.
+				// Downstream transport errors must not replay or report a second failure.
+				if !service.OpenAIWSTerminationHandled(err) {
+					terminateOpenAISiwcWSLeaseLoss(clientLifecycleCtx, c, wsConn, context.Cause(attemptCtx))
+				}
+				if err == nil {
+					closeOpenAIClientWS(wsConn, coderws.StatusNormalClosure, "")
+				}
+				return
+			}
+			keyErr := err
+			if cause := context.Cause(attemptCtx); errors.Is(cause, service.ErrKeyAdmissionUnavailable) {
+				keyErr = cause
+			}
+			if code := keyAdmissionErrorCode(keyErr); code != "" {
+				if service.OpenAIWSTerminationHandled(err) {
+					return
+				}
+				_, _, _, message := concurrencyErrorResponse(keyErr, "key")
+				writeOpenAIWSResponsesCompletedError(clientLifecycleCtx, wsConn, c, reqModel, code, message)
+				closeOpenAIClientWSForError(wsConn, openAIWSKeyAdmissionCloseError(keyErr), coderws.StatusTryAgainLater, message)
+				return
+			}
+			if service.IsModelRouterBlocked(err) {
+				releaseTurnSlots()
+				return
+			}
 			if err == nil {
 				pendingImageCooldown.observe(ctx, account.ID, nil)
 				reqLog.Info("openai.websocket_ingress_closed", zap.Int64("account_id", account.ID))

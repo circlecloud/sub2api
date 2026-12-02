@@ -24,6 +24,63 @@ func accountAttachmentText(name, body string) AccountTestTextFile {
 	return AccountTestTextFile{Filename: name, FileData: accountAttachmentURL("text/plain", []byte(body))}
 }
 
+func TestNormalizeAccountTestGeminiImageOptions(t *testing.T) {
+	for _, tc := range []struct {
+		name, ratio, size, wantRatio, wantSize, wantError string
+	}{
+		{"default", "", "", "", "", ""},
+		{"whitespace", " \n ", "\t", "", "", ""},
+		{"lowercase", " 16:9 ", " 2k ", "16:9", "2K", ""},
+		{"smallest", "1:8", "512", "1:8", "512", ""},
+		{"largest", "8:1", "4k", "8:1", "4K", ""},
+		{"bad_ratio", "10:1", "", "", "", "invalid gemini_aspect_ratio"},
+		{"pixels", "1:1", "512px", "", "", "invalid gemini_image_size"},
+		{"openai_size", "1:1", "1024x1024", "", "", "invalid gemini_image_size"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ratio, size, err := NormalizeAccountTestGeminiImageOptions(tc.ratio, tc.size)
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.wantRatio, ratio)
+			require.Equal(t, tc.wantSize, size)
+		})
+	}
+}
+
+func TestAccountAttachmentsGeminiImageOptionsPayload(t *testing.T) {
+	for _, image := range []string{"", "data:image/png;base64,YQ=="} {
+		for _, tc := range []struct {
+			name, model, ratio, size, wantRatio, wantSize string
+		}{
+			{"default", "gemini-2.5-flash-image", "", "", "1:1", ""},
+			{"explicit", "models/GEMINI-3-PRO-IMAGE-PREVIEW-VIP", "16:9", "2k", "16:9", "2K"},
+			{"small", "gemini-3.1-flash-image", "1:8", "512", "1:8", "512"},
+			{"lite_default", "gemini-3.1-flash-lite-image", "1:1", "", "1:1", ""},
+		} {
+			t.Run(tc.name+"/"+image, func(t *testing.T) {
+				payload, err := accountTestGeminiPayload(tc.model, "draw", AccountTestOptions{
+					GeminiAspectRatio: tc.ratio, GeminiImageSize: tc.size, ImageDataURL: image,
+					ImageSize: "2048x1024", Quality: "high", OutputFormat: "webp",
+				})
+				require.NoError(t, err)
+				config := gjson.GetBytes(payload, "generationConfig.imageConfig")
+				require.Equal(t, tc.wantRatio, config.Get("aspectRatio").String())
+				require.Equal(t, tc.wantSize, config.Get("imageSize").String())
+				require.Equal(t, tc.wantSize != "", config.Get("imageSize").Exists())
+				require.JSONEq(t, `["TEXT","IMAGE"]`, gjson.GetBytes(payload, "generationConfig.responseModalities").Raw)
+				require.Equal(t, "draw", gjson.GetBytes(payload, "contents.0.parts.0.text").String())
+				require.Equal(t, image != "", gjson.GetBytes(payload, "contents.0.parts.1.inlineData").Exists())
+				for _, key := range []string{"image_size", "quality", "output_format", "gemini_aspect_ratio", "gemini_image_size"} {
+					require.False(t, gjson.GetBytes(payload, key).Exists(), key)
+				}
+			})
+		}
+	}
+}
+
 func TestAccountAttachmentsCompatibilityAndCounts(t *testing.T) {
 	image := accountAttachmentURL("image/png", []byte("image"))
 	for _, opts := range []AccountTestOptions{{ImageDataURL: image}, {ImageDataURL: "invalid", ImageDataURLs: []string{image}}, {ImageDataURL: image, ImageDataURLs: []string{}}} {

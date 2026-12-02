@@ -383,6 +383,14 @@ func normalizeSeedreamImageOptions(fields map[string]any, model string) {
 	if format, exists := fields["output_format"]; exists && format != "png" && format != "jpeg" {
 		delete(fields, "output_format")
 	}
+	normalizeSeedreamImageSizeFields(fields, model)
+}
+
+// Shared by payload construction and account-local scheduling; this is the
+// only model-specific size conversion table.
+func normalizeSeedreamImageSizeFields(fields map[string]any, model string) {
+	model = strings.ToLower(model)
+	single := strings.Contains(model, "seedream-5-0-pro") || strings.Contains(model, "seedream-5-0-flash")
 	raw, exists := fields["size"]
 	if !exists {
 		return

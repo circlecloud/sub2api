@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/tidwall/gjson"
 )
 
 func wsAllowlistGroup(enabled bool, models ...string) *service.Group {
@@ -175,7 +176,22 @@ func TestOpenAIResponsesWebSocket_SessionUpdateToAllowedModelStillWorks(t *testi
 		secondPayload: `{"type":"response.create","stream":false}`,
 		group:         wsAllowlistGroup(true, "gpt-5.4"),
 	})
-	if len(got.clientEvents) < 2 {
-		t.Fatalf("expected at least two completed events, got %d", len(got.clientEvents))
+	var completed, sessionUpdated int
+	for _, event := range got.clientEvents {
+		switch gjson.GetBytes(event, "type").String() {
+		case "response.completed":
+			completed++
+		case "session.updated":
+			sessionUpdated++
+		}
+	}
+	if completed != 2 || sessionUpdated != 1 {
+		t.Fatalf("expected two completed turns and one session acknowledgement, got completed=%d session.updated=%d", completed, sessionUpdated)
+	}
+	if len(got.logs) != 2 {
+		t.Fatalf("expected usage for two generation turns, got %d", len(got.logs))
+	}
+	if len(got.upstreamPayloads) != 3 || gjson.GetBytes(got.upstreamPayloads[1], "type").String() != "session.update" {
+		t.Fatalf("expected both generation frames and the session update upstream, got %s", openAIWSClientEventsDebug(got.upstreamPayloads))
 	}
 }

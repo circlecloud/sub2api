@@ -163,6 +163,9 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 		task.SetOpenAIImagePreuploadBinding(preuploadBinding)
 	}
 
+	imageCtx := service.PrepareOpenAIImageSizeRouting(c.Request.Context(), task)
+	imageCtx = service.WithOpenAIImageHTTPSizeAdmission(imageCtx)
+	c.Request = c.Request.WithContext(service.WithOpenAIImageSchedulingDiagnostics(service.WithExcelImageAdmissionTask(imageCtx, task), task))
 
 	channelMapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, routingModel)
 	task.ReasoningEffortRequestModel = clientRequestModel
@@ -258,6 +261,8 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 			h.errorResponse(c, http.StatusUnprocessableEntity, "invalid_request_error", err.Error())
 			return false
 		}
+		requestCtx = service.PrepareOpenAIImageSizeRouting(bindOpenAIImagesAttemptContext(c), task)
+		c.Request = c.Request.WithContext(requestCtx)
 		failedAccountIDs = make(map[int64]struct{})
 		sameAccountRetryCount = make(map[int64]int)
 		switchCount = 0
@@ -292,9 +297,9 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 				return
 			}
 			if len(failedAccountIDs) == 0 {
-				if tier, unsupported := h.gatewayService.OpenAIImageSizeTierUnsupported(c.Request.Context(), apiKey.GroupID, routingModel, parsed.Size, "", parsed.RequiredCapabilityForModel(channelMapping.MappedModel)); unsupported {
+				if tier, unsupported := h.gatewayService.OpenAIImageSizeTierUnsupported(c.Request.Context(), apiKey.GroupID, routingModel, service.OpenAIImageTaskRequestSize(task), "", parsed.RequiredCapabilityForModel(channelMapping.MappedModel)); unsupported {
 					service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
-					h.handleStreamingAwareError(c, http.StatusBadRequest, "invalid_request_error", service.OpenAIImageSizeTierUnsupportedMessage(parsed.Size, tier), streamStarted)
+					h.handleStreamingAwareError(c, http.StatusBadRequest, "invalid_request_error", service.OpenAIImageSizeTierUnsupportedMessage(service.OpenAIImageTaskRequestSize(task), tier), streamStarted)
 					return
 				}
 			}

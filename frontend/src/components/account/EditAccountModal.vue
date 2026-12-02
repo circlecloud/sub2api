@@ -2334,14 +2334,6 @@
         </button>
       </div>
 
-      <!-- OpenAI images: size tier routing -->
-      <div
-        v-if="account?.platform === 'openai'"
-        class="border-t border-gray-200 pt-4 dark:border-dark-600"
-      >
-        <OpenAIImageSizeTiersField v-model="openAIImageSizeTiers" />
-      </div>
-
       <div
         v-if="account?.type === 'apikey'"
         class="flex items-center justify-between gap-4 border-t border-gray-200 pt-4 dark:border-dark-600"
@@ -3525,7 +3517,10 @@ import UpstreamGroupSyncButton from '@/components/account/UpstreamGroupSyncButto
 import OpenAIImageSizeTiersField from '@/components/account/OpenAIImageSizeTiersField.vue'
 import {
   OPENAI_IMAGE_SIZE_TIERS,
+  OPENAI_IMAGE_SIZE_TIERS_EXTRA_KEY,
   applyOpenAIImageSizeTiersToExtra,
+  isOpenAIImageSizeTiersEditable,
+  openAIImageSizeTiersPayload,
   readOpenAIImageSizeTiers,
   type OpenAIImageSizeTier
 } from '@/components/account/openaiImageSizeTiers'
@@ -6654,7 +6649,9 @@ const handleSubmit = async () => {
           delete newExtra.openai_images_edits_text_as_image
         }
 		}
-		applyOpenAIImageSizeTiersToExtra(newExtra, openAIImageSizeTiers.value)
+		if (canEditOpenAIImageSizeTiers.value) {
+			applyOpenAIImageSizeTiersToExtra(newExtra, openAIImageSizeTiers.value)
+		}
 		if (autoPause5hThreshold.value != null && autoPause5hThreshold.value > 0) {
 			newExtra.auto_pause_5h_threshold = autoPause5hThreshold.value / 100
 		} else {
@@ -6844,6 +6841,14 @@ const handleSubmit = async () => {
       if (!canEditProxy.value) {
         delete updatePayload.proxy_id
         delete updatePayload.proxy_pool_config
+      }
+      if (isExcelShadow.value) {
+        // Excel 的 extra 按键合并，全允许时必须显式覆盖旧尺寸限制。
+        updatePayload.extra = {
+          [OPENAI_IMAGE_SIZE_TIERS_EXTRA_KEY]: openAIImageSizeTiersPayload(openAIImageSizeTiers.value) ?? []
+        }
+      } else {
+        delete updatePayload.extra
       }
     }
     const canContinue = await ensureAntigravityMixedChannelConfirmed(async () => {
