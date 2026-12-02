@@ -48,7 +48,13 @@ func MapUserErrorCategory(phase, errType string) string {
 		return "auth"
 	case "routing":
 		return "service_unavailable"
-	case "account_auth", "upstream", "network":
+	case "upstream":
+		// invalid_response 由路由阻断专用写入路径保留；普通上游错误会先归一化类型。
+		if errType == ModelRouterBlockedErrorType {
+			return "model_router"
+		}
+		return "upstream"
+	case "account_auth", "network":
 		return "upstream"
 	case "internal":
 		return "internal"
@@ -78,6 +84,8 @@ func CategoryToFilter(category string) (phases []string, errorTypes []string) {
 		return []string{"routing"}, nil
 	case "upstream":
 		return []string{"account_auth", "upstream", "network"}, nil
+	case "model_router":
+		return []string{"upstream"}, []string{ModelRouterBlockedErrorType}
 	case "internal":
 		return []string{"internal"}, nil
 	case "rate_limit":

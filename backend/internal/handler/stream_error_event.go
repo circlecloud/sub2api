@@ -118,6 +118,10 @@ func writeResponsesFailedSSEWithDetails(c *gin.Context, errType, code, message, 
 		responseID = synthesizeResponseID(c)
 	}
 
+	errorType := ""
+	if errType == service.ModelRouterBlockedErrorType && code == service.ModelRouterBlockedErrorCode {
+		errorType = errType
+	}
 	payload, err := json.Marshal(responsesFailedEvent{
 		Type:      "response.failed",
 		Retryable: retryable,

@@ -975,6 +975,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				wsLastFailureReason,
 				&agentTaskRecoveryTried,
 			)
+			if IsModelRouterBlocked(wsErr) {
+				return wsResult, wsErr
+			}
 			if wsErr == nil {
 				break
 			}

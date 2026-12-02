@@ -221,6 +221,55 @@ func TestOpenAIMessagesFailoverThenSecondAccountCredentialErrorEndsWithSSEError(
 	requireEndsWithSSEError(t, body)
 }
 
+func TestOpenAILegacySlotMissingPlanKeepsTerminalResponse(t *testing.T) {
+	for _, ping := range []bool{false, true} {
+		name := "json"
+		if ping {
+			name = "committed_sse"
+		}
+		t.Run(name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			if ping {
+				c.Header("Content-Type", "text/event-stream")
+				_, err := io.WriteString(c.Writer, "event: ping\ndata: {\"type\":\"ping\"}\n\n")
+				require.NoError(t, err)
+			}
+			streamStarted := false // An earlier writer may have committed SSE already.
+			h := &OpenAIGatewayHandler{}
+			selection := &service.AccountSelectionResult{Account: &service.Account{ID: 9201}}
+			_, result := h.acquireResponsesAccountSlot(c, nil, "", selection, true, &streamStarted, zap.NewNop())
+			require.Equal(t, openAISlotAcquireFailed, result)
+			if ping {
+				require.Equal(t, http.StatusOK, rec.Code)
+				require.Contains(t, rec.Body.String(), "event: error\ndata: {\"error\":")
+				require.Contains(t, rec.Body.String(), "No available accounts")
+				require.Equal(t, 1, strings.Count(rec.Body.String(), "event: error"))
+			} else {
+				require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+				require.Equal(t, "No available accounts", gjson.Get(rec.Body.String(), "error.message").String())
+			}
+		})
+	}
+}
+
+func TestOpenAIDetailedSlotMissingPlanRetainsReselection(t *testing.T) {
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	_, err := io.WriteString(c.Writer, "event: ping\ndata: {\"type\":\"ping\"}\n\n")
+	require.NoError(t, err)
+	before := rec.Body.String()
+	streamStarted := true
+	h := &OpenAIGatewayHandler{}
+	selection := &service.AccountSelectionResult{Account: &service.Account{ID: 9201}}
+	_, status, acquireErr := h.acquireResponsesAccountSlotWithDecision(c, nil, "", selection, service.OpenAIAccountScheduleDecision{}, true, &streamStarted, zap.NewNop())
+	require.Equal(t, openAIAccountSlotAcquireRetrySelection, status)
+	require.ErrorIs(t, acquireErr, service.ErrNoAvailableAccounts)
+	require.Equal(t, before, rec.Body.String(), "typed callers still own retry and terminal output")
+}
+
 func TestOpenAIMessagesSlotAcquireFailureAfterKeepaliveIsSSE(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	rec := httptest.NewRecorder()

@@ -63,6 +63,8 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	)
 
 	payload := s.buildOpenAIWSCreatePayload(reqBody, account)
+	routerSnapshot := s.settingService.GetOpenAIModelRouterBlockSnapshot(ctx)
+	confirmRouterBlock := s.newModelRouterBlockCooldown(withModelRouterSchedulingModel(ctx, account, originalModel), account, routerSnapshot, openAIWSPayloadString(payload, "model"))
 	payloadStrategy, removedKeys := applyOpenAIWSRetryPayloadStrategy(payload, attempt)
 	turnState := ""
 	turnMetadata := ""
@@ -664,6 +666,13 @@ readLoop:
 		}
 		if eventType == "" {
 			continue
+		}
+		if account.Platform == PlatformOpenAI {
+			routerModel, _ := payload["model"].(string)
+			if blocked := checkOpenAIModelRouterPayload(routerSnapshot, routerModel, message, true, lease.HandshakeHeader("x-request-id")); blocked != nil {
+				lease.MarkBroken()
+				return nil, blocked
+			}
 		}
 		responseModelObserver.ObserveOpenAI(message, eventType)
 		eventCount++

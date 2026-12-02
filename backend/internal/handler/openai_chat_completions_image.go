@@ -3,6 +3,9 @@ package handler
 import (
 	"context"
 	"errors"
+	"net/http"
+	"time"
+
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -10,6 +13,28 @@ import (
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
 )
+
+func (h *OpenAIGatewayHandler) prepareChatCompletionsImageTask(c *gin.Context, apiKey *service.APIKey, body []byte, reqModel string, requestedModels ...string) (*service.OpenAIImageTask, error) {
+	publicModel := clientRequestedModel(c, reqModel)
+	if len(requestedModels) > 0 {
+		publicModel = requestedModels[0]
+	}
+	if err := h.resolveOpenAIImagePolicyCompositeTarget(c, apiKey, publicModel, reqModel, service.CompositeRouteEndpointChatCompletions); err != nil {
+		return nil, err
+	}
+	if openAICompatibleRequestPlatform(c.Request.Context(), apiKey) != service.PlatformOpenAI || (!service.IsOpenAIImageGenerationModel(reqModel) && !service.IsOpenAIWebBackendSVGRequest(body)) {
+		return nil, nil
+	}
+	task, err := service.ParseOpenAIChatCompletionsImageTask(body)
+	if err != nil {
+		return nil, err
+	}
+	task.ReasoningEffortRequestModel = publicModel
+	if err := h.applyOpenAIImageTaskReasoningEffortPolicyForRequest(c, apiKey, task); err != nil {
+		return nil, err
+	}
+	return task, nil
+}
 
 func (h *OpenAIGatewayHandler) maybeHandleChatCompletionsImageRoute(
 	c *gin.Context,

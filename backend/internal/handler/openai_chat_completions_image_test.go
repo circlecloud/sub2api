@@ -1,12 +1,101 @@
 package handler
 
 import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/gin-gonic/gin"
+	"github.com/imroc/req/v3"
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 type canceledChatImageResponseWriter struct {
 	*httptest.ResponseRecorder
 	writeCalls int
+}
+
+func (w *canceledChatImageResponseWriter) Write(_ []byte) (int, error) {
+	w.writeCalls++
+	return 0, context.Canceled
+}
+
+func TestOpenAIChatCompletionsImage_ModelRouterBlockLogsAfterClientCancellation(t *testing.T) {
+	for _, chatOnly := range []bool{false, true} {
+		name := "responses"
+		if chatOnly {
+			name = "chat_completions"
+		}
+		t.Run(name, func(t *testing.T) {
+			setupOpsErrorLogTestQueue(t, 4)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			blocked := &service.ModelRouterBlockedError{
+				RequestModel: "gpt-image-2", ResponseModel: "blocked-model", RequestID: "blocked-request",
+			}
+			calls := 0
+			upstream := &openAIHandlerHTTPUpstreamStub{responder: func(_ *http.Request, _ int64) (*http.Response, error) {
+				calls++
+				cancel()
+				return nil, blocked
+			}}
+			groupID := int64(2)
+			account := service.Account{
+				ID: 901, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+				Status: service.StatusActive, Schedulable: true, Concurrency: 1,
+				GroupIDs: []int64{groupID}, Credentials: map[string]any{"api_key": "sk-test"},
+			}
+			if chatOnly {
+				account.Extra = map[string]any{
+					openai_compat.ExtraKeyResponsesMode: string(openai_compat.ResponsesSupportModeForceChatCompletions),
+				}
+			}
+			h := newOpenAIHandlerForEndpointCapabilityTestWithUsageRepo(t, []service.Account{account}, &config.Config{}, upstream, nil)
+			pool := newUsageRecordTestPool(t)
+			h.usageRecordWorkerPool = pool
+			_, auth := newOpenAIImagesHandlerTestContext(groupID, "/v1/chat/completions", "")
+			repo := &ingressRejectOpsRepo{}
+			router := gin.New()
+			router.Use(OpsErrorLoggerMiddleware(service.NewOpsService(repo, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)))
+			router.POST("/v1/chat/completions", func(c *gin.Context) {
+				c.Set(string(middleware2.ContextKeyAPIKey), auth.MustGet(string(middleware2.ContextKeyAPIKey)))
+				c.Set(string(middleware2.ContextKeyUser), auth.MustGet(string(middleware2.ContextKeyUser)))
+				h.ChatCompletions(c)
+				require.ErrorIs(t, c.Request.Context().Err(), context.Canceled)
+				require.NotNil(t, service.GetOpenAIModelRouterBlocked(c))
+			})
+			request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-image-2","messages":[{"role":"user","content":"draw a cat"}],"stream":false}`)).WithContext(ctx)
+			request.Header.Set("Content-Type", "application/json")
+			writer := &canceledChatImageResponseWriter{ResponseRecorder: httptest.NewRecorder()}
+			router.ServeHTTP(writer, request)
+
+			require.Positive(t, writer.writeCalls, "downstream writes fail after cancellation")
+			require.Empty(t, writer.Body.String())
+			require.Equal(t, 1, calls)
+			require.Zero(t, pool.Stats().SubmittedTasks, "blocked requests must never submit billing")
+			require.Equal(t, int64(1), OpsErrorLogQueueLength())
+			flushOpsErrorLogBatch([]opsErrorLogJob{<-opsErrorLogQueue})
+			require.Equal(t, 1, repo.insertCalls)
+			require.Len(t, repo.entries, 1)
+			entry := repo.entries[0]
+			require.Equal(t, "invalid_response", entry.ErrorType)
+			require.Equal(t, http.StatusBadGateway, entry.StatusCode)
+			require.Equal(t, blocked.RequestModel, entry.RequestedModel)
+			require.Equal(t, blocked.ResponseModel, entry.UpstreamModel)
+			require.Contains(t, entry.ErrorBody, `"code":"model_router"`)
+		})
+	}
 }
 
 func TestMaybeHandleChatCompletionsImageRoute_DoesNotOverrideGrok(t *testing.T) {

@@ -17,6 +17,41 @@ import (
 	"github.com/stretchr/testify/suite"
 )
 
+func TestAccountRepositoryModelRouterCooldownPreservesLongerDeadline(t *testing.T) {
+	ctx := context.Background()
+	tx := testEntTx(t)
+	repo := newAccountRepositoryWithSQL(tx.Client(), tx, nil)
+	account := mustCreateAccount(t, tx.Client(), &service.Account{
+		Name: "router-cooldown", Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+		Credentials: map[string]any{"api_key": "local-test", "pool_mode": true},
+	})
+	longer := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+	require.NoError(t, repo.SetModelRateLimit(ctx, account.ID, "requested", longer, "existing"))
+	require.NoError(t, repo.SetModelRateLimit(ctx, account.ID, "other", longer, "existing"))
+	require.NoError(t, repo.SetModelRateLimit(ctx, account.ID, "requested", time.Now().Add(10*time.Minute), service.OpenAIModelRouterBlockCooldownReason))
+	fresh, err := repo.GetByID(ctx, account.ID)
+	require.NoError(t, err)
+	limits := fresh.Extra["model_rate_limits"].(map[string]any)
+	requested := limits["requested"].(map[string]any)
+	require.Equal(t, longer.Format(time.RFC3339), requested["rate_limit_reset_at"])
+	require.Equal(t, service.OpenAIModelRouterBlockCooldownReason, requested["reason"])
+	require.Equal(t, "existing", limits["other"].(map[string]any)["reason"])
+	require.Greater(t, fresh.GetModelRateLimitRemainingTime("requested"), 59*time.Minute)
+	require.Zero(t, fresh.GetModelRateLimitRemainingTime("other"), "pool exemption for other reasons is retained")
+	extended := longer.Add(time.Hour)
+	require.NoError(t, repo.SetModelRateLimit(ctx, account.ID, "requested", extended, service.OpenAIModelRouterBlockCooldownReason))
+	fresh, err = repo.GetByID(ctx, account.ID)
+	require.NoError(t, err)
+	require.Greater(t, fresh.GetModelRateLimitRemainingTime("requested"), 119*time.Minute)
+	// A subsequent ordinary transient signal must not erase an active policy
+	// reason and re-enable the API-key pool's exemption.
+	require.NoError(t, repo.SetModelRateLimit(ctx, account.ID, "requested", time.Now().Add(time.Minute), "ordinary_transient"))
+	fresh, err = repo.GetByID(ctx, account.ID)
+	require.NoError(t, err)
+	require.Greater(t, fresh.GetModelRateLimitRemainingTime("requested"), 119*time.Minute)
+	limits = fresh.Extra["model_rate_limits"].(map[string]any)
+	require.Equal(t, service.OpenAIModelRouterBlockCooldownReason, limits["requested"].(map[string]any)["reason"])
+}
 
 type AccountRepoSuite struct {
 	suite.Suite

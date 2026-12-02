@@ -443,12 +443,22 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		upstreamReq.Header.Set("session_id", generateSessionUUID(sessionKey))
 	}
 
-	// 7. Send request
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
+	if account.IsOpenAISiwc() {
+		account = siwcDispatchAccount(c, account)
 	}
-	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+	// 7. Send request
+	prepareLatencyMs := time.Since(startTime).Milliseconds()
+	SetOpsLatencyMs(c, OpsGatewayPrepareLatencyMsKey, prepareLatencyMs)
+	proxyURL, err := s.resolveOpenAIRequestProxyURL(ctx, account, upstreamReq)
+	if err != nil {
+		writeChatCompletionsError(c, http.StatusBadGateway, "proxy_error", "Resolve proxy failed")
+		return nil, fmt.Errorf("resolve proxy: %w", err)
+	}
+	upstreamStart := time.Now()
+	resp, err := s.doOpenAIHTTPUpstream(upstreamReq, proxyURL, account)
+	responseHeaderLatencyMs := time.Since(upstreamStart).Milliseconds()
+	SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, responseHeaderLatencyMs)
+	SetOpsLatencyMs(c, OpsOpenAIResponseHeaderLatencyMsKey, responseHeaderLatencyMs)
 	if err != nil {
 		if rectifierErr, ok := s.newOpenAIStreamResponseHeaderRectifierTimeoutErrorIfActive(ctx, c, account, err); ok {
 			return nil, rectifierErr
@@ -908,6 +918,9 @@ func (s *OpenAIGatewayService) newOpenAICompatBufferedReadFailoverError(
 	requestID string,
 	err error,
 ) error {
+	if IsModelRouterBlocked(err) {
+		return err
+	}
 	var readErr *openAICompatBufferedReadError
 	if !errors.As(err, &readErr) || readErr == nil || errors.Is(readErr.cause, bufio.ErrTooLong) {
 		return err
@@ -1386,6 +1399,9 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			}
 		}
 		if err := scanner.Err(); err != nil {
+			if IsModelRouterBlocked(err) {
+				return nil, err
+			}
 			handleScanErr(err)
 			if clientDisconnected || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return resultWithUsage(), fmt.Errorf("stream usage incomplete: %w", err)
@@ -1470,6 +1486,9 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 				return missingTerminalErr()
 			}
 			if ev.err != nil {
+				if IsModelRouterBlocked(ev.err) {
+					return nil, ev.err
+				}
 				handleScanErr(ev.err)
 				if clientDisconnected || errors.Is(ev.err, context.Canceled) || errors.Is(ev.err, context.DeadlineExceeded) {
 					return resultWithUsage(), fmt.Errorf("stream usage incomplete: %w", ev.err)

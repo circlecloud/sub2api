@@ -2283,6 +2283,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	passkeyConfigured, passkeyRPID, passkeyRPOrigins := h.settingService.PasskeyConfiguration()
 
 	payload := dto.SystemSettings{
+		OpenAIModelRouterBlock:                                 updatedSettings.OpenAIModelRouterBlock.Clone(),
 		FrontendAccessVerificationEnabled:                      updatedSettings.FrontendAccessVerificationEnabled,
 		RegistrationEnabled:                                    updatedSettings.RegistrationEnabled,
 		EmailVerifyEnabled:                                     updatedSettings.EmailVerifyEnabled,

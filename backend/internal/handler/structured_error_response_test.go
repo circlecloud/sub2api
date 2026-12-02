@@ -8,6 +8,24 @@ import (
 )
 
 
+func TestStructuredNoAvailableAccountsGroupRedaction(t *testing.T) {
+	for _, reason := range []string{"no_available_accounts", "channel_model_restricted", "model_unsupported"} {
+		t.Run(reason, func(t *testing.T) {
+			group := &service.Group{ID: 123, Name: "private-group", Platform: service.PlatformOpenAI}
+			decision := service.OpenAIAccountScheduleDecision{FailureReason: reason, FailureDetail: "分组 private-group 不支持 gpt-test 模型"}
+			message, _, metadata := buildNoAvailableAccountsStructuredError(nil, group, "gpt-test", decision, service.ErrNoAvailableAccounts, 0, true)
+			want := "当前分组无可用账号"
+			if reason != "no_available_accounts" { want = "当前分组不支持 gpt-test 模型" }
+			require.Equal(t, want, message)
+			require.Empty(t, metadata)
+			require.Contains(t, decision.FailureDetail, "private-group")
+			require.Equal(t, "private-group", group.Name)
+			_, _, original := buildNoAvailableAccountsStructuredError(nil, group, "gpt-test", decision, service.ErrNoAvailableAccounts, 0, false)
+			require.Equal(t, "private-group", original["group_name"])
+		})
+	}
+}
+
 func TestStructuredNoAvailableAccountsPayload_UsesGroupMessageAndMetadata(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	w := httptest.NewRecorder()

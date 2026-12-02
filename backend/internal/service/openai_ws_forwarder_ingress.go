@@ -854,6 +854,14 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketFromClient(
 				hooks.AfterTurn(turn, result, bridgeErr)
 			}
 			if bridgeErr != nil {
+				if IsModelRouterBlocked(bridgeErr) {
+					RecordOpenAIModelRouterBlocked(c, bridgeErr, "websocket_http_bridge")
+					payload, _ := json.Marshal(map[string]any{"type": "error", "error": map[string]string{"type": ModelRouterBlockedErrorType, "code": ModelRouterBlockedErrorCode, "message": bridgeErr.Error()}})
+					_ = writeClientMessage(payload)
+					_ = clientConn.Close(coderws.StatusPolicyViolation, "model_router")
+					_ = clientConn.CloseNow()
+					return bridgeErr
+				}
 				var failoverErr *UpstreamFailoverError
 				if turn > 1 && errors.As(bridgeErr, &failoverErr) && failoverErr != nil {
 					retryPayload, retrySafe, retryPayloadErr := buildOpenAIWSCurrentTurnRetryPayload(
@@ -1168,6 +1176,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketFromClient(
 				upstreamPayload = listPayload
 			}
 		}
+		routerSnapshot := s.settingService.GetOpenAIModelRouterBlockSnapshot(ctx)
+		routerModel := gjson.GetBytes(payload, "model").String()
+		confirmRouterBlock := s.newModelRouterBlockCooldown(withModelRouterSchedulingModel(ctx, account, originalModel), account, routerSnapshot, routerModel)
 		if err := lease.WriteJSONWithContextTimeout(ctx, json.RawMessage(upstreamPayload), s.openAIWSWriteTimeout()); err != nil {
 			return nil, wrapOpenAIWSIngressTurnError(
 				"write_upstream",
@@ -1266,6 +1277,12 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketFromClient(
 			}
 			if isOpenAIWSTerminalEvent(eventType) && finishedAt.IsZero() {
 				finishedAt = time.Now()
+			}
+			if account.Platform == PlatformOpenAI {
+				if blocked := checkOpenAIModelRouterPayload(routerSnapshot, routerModel, upstreamMessage, true, lease.HandshakeHeader("x-request-id")); blocked != nil {
+					lease.MarkBroken()
+					return nil, blocked
+				}
 			}
 			responseModelObserver.ObserveOpenAI(upstreamMessage, eventType)
 			// Filter only upstream IDE extension lifecycle events. Events generated
@@ -2195,6 +2212,19 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketFromClient(
 
 		result, relayErr := sendAndRelay(turn, sessionLease, currentPayload, currentClientPayload, currentPayloadBytes, currentOriginalModel, currentImageIntent, currentImageBillingModel, currentImageSizeTier, currentImageInputSize, currentRequestedReasoningEffort)
 		if relayErr != nil {
+			if IsModelRouterBlocked(relayErr) {
+				RecordOpenAIModelRouterBlocked(c, relayErr, "websocket_pool")
+				lastTurnClean = false
+				sessionLease.MarkBroken()
+				payload, _ := json.Marshal(map[string]any{"type": "error", "error": map[string]string{"type": ModelRouterBlockedErrorType, "code": ModelRouterBlockedErrorCode, "message": relayErr.Error()}})
+				_ = writeClientMessage(payload)
+				_ = clientConn.Close(coderws.StatusPolicyViolation, "model_router")
+				_ = clientConn.CloseNow()
+				if hooks != nil && hooks.AfterTurn != nil {
+					hooks.AfterTurn(turn, result, relayErr)
+				}
+				return relayErr
+			}
 			lastTurnClean = false
 			if isOpenAIWSSessionPreempted(ctx) {
 				sessionLease.MarkBroken()

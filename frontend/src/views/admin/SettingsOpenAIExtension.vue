@@ -1122,6 +1122,33 @@ const activeGroups = toRef(props, 'activeGroups')
 const { t } = useI18n()
 const appStore = useAppStore()
 
+const modelRouterBlockError = computed(() => {
+  if (rules.length > 100) return t('admin.settings.openaiModelRouterBlock.tooManyRules')
+  const pairs = new Set<string>()
+  const encoder = new TextEncoder()
+  for (const [index, rule] of rules.entries()) {
+    for (const model of [rule.request_model, rule.response_model]) {
+      const bytes = encoder.encode(model).length
+      if (bytes < 1 || bytes > 256 || /^\p{White_Space}|\p{White_Space}$/u.test(model) || /\p{Cc}/u.test(model)) {
+        return t('admin.settings.openaiModelRouterBlock.invalidModel', { row: index + 1 })
+      }
+    }
+    const pair = JSON.stringify([rule.request_model, rule.response_model])
+    if (pairs.has(pair)) return t('admin.settings.openaiModelRouterBlock.duplicateRule', { row: index + 1 })
+    pairs.add(pair)
+  }
+  return ''
+})
+
+function addModelRouterBlockRule() {
+  if (form.value.openai_model_router_block.rules.length < 100) {
+  }
+}
+
+function validateOpenAIModelRouterBlock() {
+  if (modelRouterBlockError.value) throw new Error(modelRouterBlockError.value)
+}
+
 const openAISchedulingHint = computed(() => {
   switch (form.value.openai_scheduling_mode) {
     case 'lru':
@@ -1721,6 +1748,7 @@ function validateOpenAIImageResponsesModelMapping() {
 }
 
 defineExpose({
+  validateOpenAIModelRouterBlock,
   validateOpenAISessionScheduling,
   validateOpenAIModelLists,
   validateOpenAIImageBackendModelMapping,

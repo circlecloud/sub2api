@@ -2973,6 +2973,8 @@ func (r *accountRepository) SetModelRateLimit(ctx context.Context, id int64, sco
 		scope,
 		raw,
 		id,
+		payload["reason"] == service.OpenAIModelRouterBlockCooldownReason,
+		service.OpenAIModelRouterBlockCooldownReason,
 	)
 	if err != nil {
 		return err

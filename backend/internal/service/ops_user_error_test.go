@@ -19,6 +19,12 @@ func TestMapUserErrorCategory(t *testing.T) {
 		{"routing", "api_error", "service_unavailable"},
 		{"account_auth", "upstream_error", "upstream"},
 		{"upstream", "upstream_error", "upstream"},
+		{"upstream", ModelRouterBlockedErrorType, "model_router"},
+		{"upstream", "api_error", "upstream"},
+		{"account_auth", ModelRouterBlockedErrorType, "upstream"},
+		{"network", ModelRouterBlockedErrorType, "upstream"},
+		{"request", ModelRouterBlockedErrorType, "other"},
+		{"routing", ModelRouterBlockedErrorType, "service_unavailable"},
 		{"network", "api_error", "upstream"},
 		{"internal", "api_error", "internal"},
 		{"weird", "weird", "other"},
@@ -47,6 +53,10 @@ func TestCategoryToFilter(t *testing.T) {
 	if len(phases) != 3 || phases[0] != "account_auth" || phases[1] != "upstream" || phases[2] != "network" || len(types) != 0 {
 		t.Fatalf("upstream => phases=%v types=%v", phases, types)
 	}
+	phases, types = CategoryToFilter("model_router")
+	if len(phases) != 1 || phases[0] != "upstream" || len(types) != 1 || types[0] != ModelRouterBlockedErrorType {
+		t.Fatalf("model_router => phases=%v types=%v", phases, types)
+	}
 	phases, types = CategoryToFilter("internal")
 	if len(phases) != 1 || phases[0] != "internal" || len(types) != 0 {
 		t.Fatalf("internal => phases=%v types=%v", phases, types)
@@ -62,6 +72,18 @@ func TestCategoryToFilter(t *testing.T) {
 	phases, types = CategoryToFilter("other")
 	if len(phases) != 0 || len(types) != 0 {
 		t.Fatalf("other => phases=%v types=%v", phases, types)
+	}
+}
+
+func TestToUserErrorRequest_ModelRouter(t *testing.T) {
+	src := &OpsErrorLogDetail{
+		OpsErrorLog: OpsErrorLog{Phase: "upstream", Type: ModelRouterBlockedErrorType},
+	}
+	if got := ToUserErrorRequest(&src.OpsErrorLog).Category; got != "model_router" {
+		t.Fatalf("list category=%q", got)
+	}
+	if got := ToUserErrorRequestDetail(src).Category; got != "model_router" {
+		t.Fatalf("detail category=%q", got)
 	}
 }
 
