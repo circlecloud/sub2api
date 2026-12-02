@@ -408,8 +408,7 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 	}
 
 	platform := NormalizeGroupPlatform(input.Platform)
-	// 固定账号 manifest 配置：账号绑定发生在创建之后，创建时无法校验成员关系，
-	// 拒绝开启并在创建后的编辑里配置。
+	// 固定账号 manifest 配置只能在创建后配置，创建时拒绝启用。
 	if normalizeCodexModelsManifestConfig(platform, input.CodexModelsManifestConfig).Enabled {
 		return nil, infraerrors.New(http.StatusBadRequest, "INVALID_CODEX_MODELS_MANIFEST_CONFIG", "codex models manifest config cannot be enabled at group creation; configure it after creation in the group editor")
 	}
@@ -478,6 +477,7 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 	if batchImageHoldMultiplier < batchImageDiscountMultiplier {
 		return nil, errors.New("batch_image_hold_multiplier must be >= batch_image_discount_multiplier")
 	}
+
 	videoRateMultiplier := 1.0
 	if input.VideoRateMultiplier != nil {
 		if *input.VideoRateMultiplier < 0 {
@@ -653,24 +653,9 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 	}
 
 	// require_oauth_only: 过滤掉 apikey 类型账号
-	if group.RequireOAuthOnly && groupSupportsOAuthOnlyFilter(group.Platform) && len(accountIDsToCopy) > 0 {
-		accounts, err := s.accountRepo.GetByIDs(ctx, accountIDsToCopy)
-		if err != nil {
-			return nil, fmt.Errorf("failed to fetch accounts for oauth filter: %w", err)
-		}
-		oauthIDs := make(map[int64]struct{}, len(accounts))
-		for _, acc := range accounts {
-			if acc.Type != AccountTypeAPIKey {
-				oauthIDs[acc.ID] = struct{}{}
-			}
-		}
-		var filtered []int64
-		for _, aid := range accountIDsToCopy {
-			if _, ok := oauthIDs[aid]; ok {
-				filtered = append(filtered, aid)
-			}
-		}
-		accountIDsToCopy = filtered
+	accountIDsToCopy, err = s.filterAPIKeyAccountsForOAuthOnly(ctx, group.Platform, group.RequireOAuthOnly, accountIDsToCopy)
+	if err != nil {
+		return nil, err
 	}
 
 	// 如果有需要复制的账号，绑定到新分组
@@ -1073,6 +1058,9 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 		}
 		group.ReasoningEffortMappings = reasoningEffortMappings
 	}
+		if *input.SubscriptionConcurrency < 0 {
+			return nil, errors.New("subscription_concurrency must be >= 0")
+		}
 	sanitizeGroupMessagesDispatchFields(group)
 	sanitizeGroupOpenAIFast(group)
 	if group.Platform != PlatformOpenAI && group.Platform != PlatformComposite {
@@ -1095,6 +1083,9 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 
 	if s.authCacheInvalidator != nil {
 		s.authCacheInvalidator.InvalidateAuthCacheByGroupID(ctx, id)
+	}
+	if (input.SubscriptionConcurrency != nil || extraConcurrencyProvided) && group.SubscriptionConcurrencyValue() != oldSubscriptionConcurrency {
+		s.recalculateActiveSubscriptionUsersForGroupBestEffort(ctx, id)
 	}
 
 	// 平台变了就失效渠道缓存：该缓存持有 groupID → platform，而渠道定价 / 模型映射 /
@@ -1144,24 +1135,9 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 		}
 
 		// require_oauth_only: 过滤掉 apikey 类型账号
-		if group.RequireOAuthOnly && groupSupportsOAuthOnlyFilter(group.Platform) && len(accountIDsToCopy) > 0 {
-			accounts, err := s.accountRepo.GetByIDs(ctx, accountIDsToCopy)
-			if err != nil {
-				return nil, fmt.Errorf("failed to fetch accounts for oauth filter: %w", err)
-			}
-			oauthIDs := make(map[int64]struct{}, len(accounts))
-			for _, acc := range accounts {
-				if acc.Type != AccountTypeAPIKey {
-					oauthIDs[acc.ID] = struct{}{}
-				}
-			}
-			var filtered []int64
-			for _, aid := range accountIDsToCopy {
-				if _, ok := oauthIDs[aid]; ok {
-					filtered = append(filtered, aid)
-				}
-			}
-			accountIDsToCopy = filtered
+		accountIDsToCopy, err = s.filterAPIKeyAccountsForOAuthOnly(ctx, group.Platform, group.RequireOAuthOnly, accountIDsToCopy)
+		if err != nil {
+			return nil, err
 		}
 
 		// 再绑定源分组的账号
@@ -1225,12 +1201,9 @@ func (s *adminServiceImpl) deleteGroup(ctx context.Context, id int64, requireEmp
 		return fmt.Errorf("guarded group deletion is unavailable")
 	}
 
-	var groupKeys []string
 	if s.authCacheInvalidator != nil {
-		keys, err := s.apiKeyRepo.ListKeysByGroupID(ctx, id)
-		if err == nil {
-			groupKeys = keys
-		}
+		// 必须在级联删除前按分组失效，路由表被删除后将无法发现仅通过路由绑定的 Key。
+		s.authCacheInvalidator.InvalidateAuthCacheByGroupID(ctx, id)
 	}
 
 	var affectedUserIDs []int64
@@ -1244,24 +1217,27 @@ func (s *adminServiceImpl) deleteGroup(ctx context.Context, id int64, requireEmp
 		return err
 	}
 	// 注意：user_group_rate_multipliers 表通过外键 ON DELETE CASCADE 自动清理
+	uniqueAffectedUserIDs := dedupeInt64PreserveOrder(affectedUserIDs)
+	if s.subscriptionConcurrencyRecalculator != nil {
+		for _, userID := range uniqueAffectedUserIDs {
+			if err := s.subscriptionConcurrencyRecalculator.RecalculateUserConcurrency(ctx, userID); err != nil {
+				logger.LegacyPrintf("service.admin", "recalculate subscription concurrency after group delete failed: group_id=%d user_id=%d err=%v", id, userID, err)
+			}
+		}
+	}
 
 	// 事务成功后，异步失效受影响用户的订阅缓存
-	if len(affectedUserIDs) > 0 && s.billingCacheService != nil {
+	if len(uniqueAffectedUserIDs) > 0 && s.billingCacheService != nil {
 		groupID := id
-		go func() {
+		go func(userIDs []int64) {
 			cacheCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			for _, userID := range affectedUserIDs {
+			for _, userID := range userIDs {
 				if err := s.billingCacheService.InvalidateSubscription(cacheCtx, userID, groupID); err != nil {
 					logger.LegacyPrintf("service.admin", "invalidate subscription cache failed: user_id=%d group_id=%d err=%v", userID, groupID, err)
 				}
 			}
-		}()
-	}
-	if s.authCacheInvalidator != nil {
-		for _, key := range groupKeys {
-			s.authCacheInvalidator.InvalidateAuthCacheByKey(ctx, key)
-		}
+		}(uniqueAffectedUserIDs)
 	}
 
 	return nil
@@ -1681,6 +1657,17 @@ func (s *adminServiceImpl) ReplaceUserGroup(ctx context.Context, userID, oldGrou
 	}
 
 	return &ReplaceUserGroupResult{MigratedKeys: migrated}, nil
+}
+
+type groupSubscriptionConcurrencyRecalculator interface {
+	RecalculateUserConcurrency(ctx context.Context, userID int64, opts ...SubscriptionConcurrencyAdjustmentOption) error
+}
+
+func groupSubscriptionRecalculatorFromAssigner(assigner DefaultSubscriptionAssigner) groupSubscriptionConcurrencyRecalculator {
+	if recalculator, ok := assigner.(groupSubscriptionConcurrencyRecalculator); ok {
+		return recalculator
+	}
+	return nil
 }
 
 func groupRequireOAuthOnlyApplies(platform string) bool {

@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 	"github.com/stretchr/testify/require"
 )
 
@@ -33,6 +32,16 @@ func (r *monthlyResetUserSubRepo) ResetMonthlyUsage(_ context.Context, _ int64, 
 func (r *activateWindowUserSubRepo) ActivateWindows(_ context.Context, _ int64, dailyStart, periodicStart time.Time) error {
 	r.dailyStart = dailyStart
 	r.periodicStart = periodicStart
+	return nil
+}
+
+func (r *activateWindowUserSubRepo) ActivatePendingWindows(_ context.Context, _ int64, start time.Time, daily, weekly, monthly bool) error {
+	if daily {
+		r.dailyStart = start
+	}
+	if weekly || monthly {
+		r.periodicStart = start
+	}
 	return nil
 }
 
@@ -64,6 +73,8 @@ func TestThirtyDaySubscriptionDoesNotResetMonthlyQuotaBeforeExpiry(t *testing.T)
 	expiresAt := startsAt.Add(30 * 24 * time.Hour)
 	renewed := renewedSubscriptionTerm(&UserSubscription{}, "", startsAt, expiresAt)
 
+	require.Equal(t, startsAt, *renewed.DailyWindowStart)
+	require.Equal(t, startsAt, *renewed.WeeklyWindowStart)
 	require.Equal(t, startsAt, *renewed.MonthlyWindowStart)
 	require.False(t, renewed.NeedsMonthlyResetAt(expiresAt.Add(-time.Second)))
 	require.True(t, renewed.NeedsMonthlyResetAt(expiresAt))
@@ -156,10 +167,13 @@ func TestValidateAndCheckLimitsKeepsLegacyMonthlyUsageBeforeExpiry(t *testing.T)
 	startsAt := windowStart.Add(23*time.Hour + 30*time.Minute)
 	now := windowStart.Add(30 * 24 * time.Hour)
 	limit := 10.0
+	currentWindowStart := now
 	sub := &UserSubscription{
 		Status:             SubscriptionStatusActive,
 		StartsAt:           startsAt,
 		ExpiresAt:          startsAt.Add(30 * 24 * time.Hour),
+		DailyWindowStart:   &currentWindowStart,
+		WeeklyWindowStart:  &currentWindowStart,
 		MonthlyWindowStart: &windowStart,
 		MonthlyUsageUSD:    12,
 	}
@@ -178,10 +192,13 @@ func TestValidateAndCheckLimitsResetsMonthlyUsageWithPartialFinalPeriod(t *testi
 	windowStart := startsAt.Add(-23*time.Hour - 30*time.Minute)
 	now := startsAt.Add(30 * 24 * time.Hour)
 	limit := 10.0
+	currentWindowStart := now
 	sub := &UserSubscription{
 		Status:             SubscriptionStatusActive,
 		StartsAt:           startsAt,
 		ExpiresAt:          startsAt.Add(45 * 24 * time.Hour),
+		DailyWindowStart:   &currentWindowStart,
+		WeeklyWindowStart:  &currentWindowStart,
 		MonthlyWindowStart: &windowStart,
 		MonthlyUsageUSD:    12,
 	}

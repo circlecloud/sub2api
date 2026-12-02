@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -792,7 +793,7 @@ func (s *BillingCacheService) CheckBillingEligibility(ctx context.Context, user 
 
 // ReserveFixedCharge 为扣费前即可确定金额的费用（倍率后 USD，如显式缓存存储费）做准入并登记在途预留。
 //
-// 余额模式要求缓存余额覆盖 amount 及用户的其他在途预留；订阅模式要求日 / 周 / 月剩余额度覆盖 amount；
+// 余额模式要求缓存余额覆盖 amount 及用户的其他在途预留；订阅按原组扣前额度选择，允许本次整笔越限；
 // API Key 总额度与限速窗口同样叠加 amount。订阅与 API Key 的用量取库中权威值，并叠加同一订阅 / Key 上其他
 // 在途预留：先登记本次预留再读用量，并发的两笔费用中后读用量的一方必然看到另一方（预留或已落库的扣费）。
 // 返回的句柄可能为 nil（未登记任何预留）；调用方须在 handler 结束时调用 HandlerDone，预留在计费任务落库后释放。
@@ -838,7 +839,8 @@ func (s *BillingCacheService) ReserveFixedCharge(ctx context.Context, user *User
 	return res, nil
 }
 
-// checkFixedChargeSubscription 按库中订阅用量校验日 / 周 / 月剩余额度覆盖 pending。
+// checkFixedChargeSubscription checks precharge usage plus other reservations.
+// The current charge is excluded so one complete request can exceed a limit.
 func (s *BillingCacheService) checkFixedChargeSubscription(ctx context.Context, userID int64, group *Group, pending float64) error {
 	read := s.GetSubscriptionStatus
 	if s.subRepo != nil {
@@ -848,13 +850,19 @@ func (s *BillingCacheService) checkFixedChargeSubscription(ctx context.Context, 
 	if err != nil {
 		return ErrBillingServiceUnavailable.WithCause(err)
 	}
-	if group.HasDailyLimit() && subData.DailyUsage+pending > *group.DailyLimitUSD {
+	if subData.Status != SubscriptionStatusActive {
+		return ErrSubscriptionInvalid
+	}
+	if !time.Now().Before(subData.ExpiresAt) {
+		return ErrSubscriptionExpired
+	}
+	if group.HasDailyLimit() && subData.DailyUsage+pending >= *group.DailyLimitUSD {
 		return ErrDailyLimitExceeded
 	}
-	if group.HasWeeklyLimit() && subData.WeeklyUsage+pending > *group.WeeklyLimitUSD {
+	if group.HasWeeklyLimit() && subData.WeeklyUsage+pending >= *group.WeeklyLimitUSD {
 		return ErrWeeklyLimitExceeded
 	}
-	if group.HasMonthlyLimit() && subData.MonthlyUsage+pending > *group.MonthlyLimitUSD {
+	if group.HasMonthlyLimit() && subData.MonthlyUsage+pending >= *group.MonthlyLimitUSD {
 		return ErrMonthlyLimitExceeded
 	}
 	return nil
@@ -1064,23 +1072,36 @@ func (s *BillingCacheService) checkSubscriptionEligibility(ctx context.Context, 
 
 	// 检查是否过期
 	if time.Now().After(subData.ExpiresAt) {
-		return ErrSubscriptionInvalid
+		expired := *subscription
+		expired.ExpiresAt = subData.ExpiresAt
+		return withSubscriptionStatusMetadata(ErrSubscriptionExpired, &expired, group)
 	}
 
 	// 检查限额（使用传入的Group限额配置）
 	if group.HasDailyLimit() && subData.DailyUsage >= *group.DailyLimitUSD {
-		return ErrDailyLimitExceeded
+		return withSubscriptionNameMetadata(ErrDailyLimitExceeded, group)
 	}
 
 	if group.HasWeeklyLimit() && subData.WeeklyUsage >= *group.WeeklyLimitUSD {
-		return ErrWeeklyLimitExceeded
+		return withSubscriptionNameMetadata(ErrWeeklyLimitExceeded, group)
 	}
 
 	if group.HasMonthlyLimit() && subData.MonthlyUsage >= *group.MonthlyLimitUSD {
-		return ErrMonthlyLimitExceeded
+		return withSubscriptionNameMetadata(ErrMonthlyLimitExceeded, group)
 	}
 
 	return nil
+}
+
+func withSubscriptionNameMetadata(err *infraerrors.ApplicationError, group *Group) error {
+	if group == nil {
+		return err
+	}
+	metadata := map[string]string{"group_id": strconv.FormatInt(group.ID, 10)}
+	if name := strings.TrimSpace(group.Name); name != "" {
+		metadata["group_name"] = name
+	}
+	return err.WithMetadata(metadata)
 }
 
 type billingCircuitBreakerState int

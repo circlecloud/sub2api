@@ -1249,6 +1249,12 @@ func init() {
 	groupDescProfitSafetyBuffer := groupFields[65].Descriptor()
 	// group.DefaultProfitSafetyBuffer holds the default value on creation for the profit_safety_buffer field.
 	group.DefaultProfitSafetyBuffer = groupDescProfitSafetyBuffer.Default.(float64)
+	// groupDescSubscriptionConcurrency is the schema descriptor for subscription_concurrency field.
+	groupDescSubscriptionConcurrency := groupFields[66].Descriptor()
+	// group.DefaultSubscriptionConcurrency holds the default value on creation for the subscription_concurrency field.
+	group.DefaultSubscriptionConcurrency = groupDescSubscriptionConcurrency.Default.(int)
+	// group.SubscriptionConcurrencyValidator is a validator for the "subscription_concurrency" field. It is called by the builders before save.
+	group.SubscriptionConcurrencyValidator = groupDescSubscriptionConcurrency.Validators[0].(func(int) error)
 	idempotencyrecordMixin := schema.IdempotencyRecord{}.Mixin()
 	idempotencyrecordMixinFields0 := idempotencyrecordMixin[0].Fields()
 	_ = idempotencyrecordMixinFields0

@@ -159,6 +159,25 @@
             >
               <Icon name="questionCircle" size="md" />
             </button>
+            <div class="hidden text-xs text-gray-500 md:block">
+              {{ t('admin.subscriptions.batchTargetCount', { count: pagination.total }) }}
+            </div>
+            <button
+              @click="openBulkSetExpiryModal"
+              :disabled="!canRunBatchActions"
+              class="btn btn-secondary disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <Icon name="calendar" size="md" class="mr-2" />
+              {{ t('admin.subscriptions.bulkSetExpiry') }}
+            </button>
+            <button
+              @click="openBulkRevokeDialog"
+              :disabled="!canRunBatchActions"
+              class="btn btn-secondary text-red-600 hover:text-red-700 disabled:cursor-not-allowed disabled:opacity-50 dark:text-red-400 dark:hover:text-red-300"
+            >
+              <Icon name="trash" size="md" class="mr-2" />
+              {{ t('admin.subscriptions.bulkDeleteFiltered') }}
+            </button>
             <button @click="showAssignModal = true" class="btn btn-primary">
               <Icon name="plus" size="md" class="mr-2" />
               {{ t('admin.subscriptions.assignSubscription') }}
@@ -419,7 +438,7 @@
           <template #cell-actions="{ row }">
             <div class="flex items-center gap-1">
               <button
-                v-if="row.status === 'active' || row.status === 'expired'"
+                v-if="row.status === 'active' || row.status === 'expired' || row.status === 'suspended'"
                 @click="handleExtend(row)"
                 class="flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-blue-50 hover:text-blue-600 dark:hover:bg-blue-900/20 dark:hover:text-blue-400"
               >
@@ -427,16 +446,27 @@
                 <span class="text-xs">{{ t('admin.subscriptions.adjust') }}</span>
               </button>
               <button
-                v-if="row.status === 'active'"
+                v-if="row.status === 'active' || row.status === 'suspended'"
+                data-test="reset-quota-action"
                 @click="handleResetQuota(row)"
-                :disabled="resettingQuota && resettingSubscription?.id === row.id"
+                :disabled="!hasResettableQuota(row) || (resettingQuota && resettingSubscription?.id === row.id)"
                 class="flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-orange-50 hover:text-orange-600 dark:hover:bg-orange-900/20 dark:hover:text-orange-400 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <Icon name="refresh" size="sm" />
                 <span class="text-xs">{{ t('admin.subscriptions.resetQuota') }}</span>
               </button>
               <button
-                v-if="row.status === 'active'"
+                v-if="row.status === 'active' || row.status === 'expired' || row.status === 'suspended'"
+                data-test="set-quota-usage-action"
+                @click="handleSetQuotaUsage(row)"
+                :disabled="settingQuotaUsage && settingQuotaSubscription?.id === row.id"
+                class="flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-purple-50 hover:text-purple-600 dark:hover:bg-purple-900/20 dark:hover:text-purple-400 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <Icon name="beaker" size="sm" />
+                <span class="text-xs">{{ t('admin.subscriptions.setQuotaUsage') }}</span>
+              </button>
+              <button
+                v-if="row.status === 'active' || row.status === 'expired' || row.status === 'suspended'"
                 @click="handleRevoke(row)"
                 class="flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-900/20 dark:hover:text-red-400"
               >
@@ -486,6 +516,52 @@
       @close="bulkAction = null"
       @completed="handleBulkCompleted"
     />
+
+    <!-- Bulk Set Expiry Modal -->
+    <BaseDialog
+      :show="showBulkSetExpiryModal"
+      :title="t('admin.subscriptions.bulkSetExpiryTitle')"
+      width="normal"
+      @close="closeBulkSetExpiryModal"
+    >
+      <form
+        id="bulk-set-expiry-form"
+        @submit.prevent="handleBulkSetExpiry"
+        class="space-y-5"
+      >
+        <div class="rounded-lg bg-gray-50 p-4 text-sm text-gray-600 dark:bg-dark-700 dark:text-gray-300">
+          <p class="font-medium text-gray-900 dark:text-white">
+            {{ t('admin.subscriptions.batchTargetCount', { count: pagination.total }) }}
+          </p>
+          <p class="mt-1">{{ t('admin.subscriptions.batchTargetHint') }}</p>
+        </div>
+        <div>
+          <label class="input-label">{{ t('admin.subscriptions.form.expiresAt') }}</label>
+          <input
+            v-model="bulkSetExpiryForm.expires_at_str"
+            type="datetime-local"
+            class="input"
+            required
+          />
+          <p class="input-hint">{{ t('admin.subscriptions.bulkSetExpiryHint') }}</p>
+        </div>
+      </form>
+      <template #footer>
+        <div class="flex justify-end gap-3">
+          <button @click="closeBulkSetExpiryModal" type="button" class="btn btn-secondary">
+            {{ t('common.cancel') }}
+          </button>
+          <button
+            type="submit"
+            form="bulk-set-expiry-form"
+            :disabled="bulkSettingExpiry"
+            class="btn btn-primary"
+          >
+            {{ bulkSettingExpiry ? t('admin.subscriptions.bulkSettingExpiry') : t('admin.subscriptions.bulkSetExpiryConfirm') }}
+          </button>
+        </div>
+      </template>
+    </BaseDialog>
 
     <!-- Assign Subscription Modal -->
     <BaseDialog
@@ -660,7 +736,7 @@
     <BaseDialog
       :show="showExtendModal"
       :title="t('admin.subscriptions.adjustSubscription')"
-      width="narrow"
+      width="normal"
       @close="closeExtendModal"
     >
       <form
@@ -689,23 +765,39 @@
           <p v-if="extendingSubscription.expires_at" class="mt-1 text-sm text-gray-600 dark:text-gray-400">
             {{ t('admin.subscriptions.remainingDays') }}:
             <span class="font-medium text-gray-900 dark:text-white">
-              {{ getDaysRemaining(extendingSubscription.expires_at) ?? 0 }}
+              {{ formatRemainingDuration(extendingSubscription.expires_at) }}
             </span>
           </p>
         </div>
-        <div>
-          <label class="input-label">{{ t('admin.subscriptions.form.adjustDays') }}</label>
-          <div class="flex items-center gap-2">
+        <div class="grid gap-4 sm:grid-cols-2">
+          <div>
+            <label class="input-label">{{ t('admin.subscriptions.form.targetExpiresAt') }}</label>
+            <input
+              v-model="extendForm.expires_at_str"
+              type="datetime-local"
+              required
+              class="input"
+              @input="syncAdjustDaysFromExpiry"
+            />
+            <p class="input-hint">{{ t('admin.subscriptions.directExpiryHint') }}</p>
+          </div>
+          <div>
+            <label class="input-label">{{ t('admin.subscriptions.form.adjustDays') }}</label>
             <input
               v-model.number="extendForm.days"
               type="number"
+              step="0.01"
               required
               class="input text-center"
               :placeholder="t('admin.subscriptions.adjustDaysPlaceholder')"
+              @input="syncExpiryFromAdjustDays"
             />
+            <p class="input-hint">{{ t('admin.subscriptions.adjustHint') }}</p>
           </div>
-          <p class="input-hint">{{ t('admin.subscriptions.adjustHint') }}</p>
         </div>
+        <p class="text-xs text-gray-500 dark:text-gray-400">
+          {{ t('admin.subscriptions.adjustmentSyncHint') }}
+        </p>
       </form>
       <template #footer>
         <div v-if="extendingSubscription" class="flex justify-end gap-3">
@@ -747,16 +839,164 @@
       @cancel="showRestoreDialog = false"
     />
 
-    <!-- Reset Quota Confirmation Dialog -->
+    <!-- Bulk Revoke Confirmation Dialog -->
     <ConfirmDialog
+      :show="showBulkRevokeDialog"
+      :title="t('admin.subscriptions.bulkRevokeTitle')"
+      :message="t('admin.subscriptions.bulkRevokeConfirm', { count: pagination.total })"
+      :confirm-text="t('admin.subscriptions.bulkDeleteFiltered')"
+      :cancel-text="t('common.cancel')"
+      :danger="true"
+      @confirm="confirmBulkRevoke"
+      @cancel="showBulkRevokeDialog = false"
+    />
+
+    <!-- Reset Quota Confirmation Dialog -->
+    <BaseDialog
       :show="showResetQuotaConfirm"
       :title="t('admin.subscriptions.resetQuotaTitle')"
-      :message="t('admin.subscriptions.resetQuotaConfirm', { user: resettingSubscription?.user?.email })"
-      :confirm-text="t('admin.subscriptions.resetQuota')"
-      :cancel-text="t('common.cancel')"
-      @confirm="confirmResetQuota"
-      @cancel="showResetQuotaConfirm = false"
-    />
+      width="wide"
+      @close="closeResetQuotaDialog"
+    >
+      <div class="space-y-4">
+        <p class="text-sm text-gray-600 dark:text-gray-300">
+          {{ t('admin.subscriptions.resetQuotaConfirm', { user: resettingSubscription?.user?.email }) }}
+        </p>
+        <div class="rounded-xl border border-gray-200 bg-gray-50/70 p-3 dark:border-dark-600 dark:bg-dark-700/40">
+          <p class="mb-3 text-xs font-semibold uppercase tracking-wide text-gray-500 dark:text-dark-400">
+            {{ t('admin.subscriptions.resetQuotaSelectDimensions') }}
+          </p>
+          <div class="grid gap-2 sm:grid-cols-3">
+            <button
+              v-for="dimension in resetQuotaDimensions"
+              :key="dimension.key"
+              type="button"
+              class="group relative rounded-xl border p-3 text-left transition-all duration-150 focus:outline-none focus:ring-2 focus:ring-primary-500/60"
+              :class="dimension.selected
+                ? 'border-primary-500 bg-primary-50 shadow-sm ring-1 ring-primary-500/30 dark:border-primary-400 dark:bg-primary-900/20'
+                : 'border-gray-200 bg-white hover:border-primary-300 hover:bg-primary-50/50 dark:border-dark-600 dark:bg-dark-800 dark:hover:border-primary-500/70 dark:hover:bg-primary-900/10'
+              "
+              :aria-pressed="dimension.selected"
+              @click="toggleResetQuotaDimension(dimension.key)"
+            >
+              <div class="flex items-start justify-between gap-2">
+                <div class="flex items-center gap-2">
+                  <span
+                    class="flex h-9 w-9 items-center justify-center rounded-full text-sm font-bold"
+                    :class="dimension.selected
+                      ? dimension.activeBadgeClass
+                      : dimension.inactiveBadgeClass
+                    "
+                  >
+                    {{ dimension.shortLabel }}
+                  </span>
+                  <div>
+                    <div class="font-semibold text-gray-900 dark:text-white">{{ dimension.label }}</div>
+                    <div class="text-xs text-gray-500 dark:text-dark-400">{{ dimension.subtitle }}</div>
+                  </div>
+                </div>
+                <span
+                  class="mt-0.5 flex h-5 w-5 items-center justify-center rounded-full border text-xs transition-colors"
+                  :class="dimension.selected
+                    ? 'border-primary-500 bg-primary-500 text-white dark:border-primary-400 dark:bg-primary-400 dark:text-dark-900'
+                    : 'border-gray-300 bg-white text-transparent dark:border-dark-500 dark:bg-dark-700'
+                  "
+                >✓</span>
+              </div>
+              <div class="mt-3 rounded-lg bg-white/70 px-2 py-1.5 text-xs dark:bg-dark-900/40">
+                <div class="flex items-center justify-between text-gray-500 dark:text-dark-400">
+                  <span>{{ t('admin.subscriptions.resetQuotaCurrentUsage') }}</span>
+                  <span class="font-semibold text-gray-700 dark:text-gray-200">{{ dimension.usageText }}</span>
+                </div>
+              </div>
+            </button>
+          </div>
+        </div>
+        <p v-if="!hasResetQuotaSelection" class="text-sm text-red-600 dark:text-red-400">
+          {{ t('admin.subscriptions.resetQuotaNoSelection') }}
+        </p>
+      </div>
+      <template #footer>
+        <div class="flex justify-end gap-3">
+          <button type="button" class="btn btn-secondary" @click="closeResetQuotaDialog">
+            {{ t('common.cancel') }}
+          </button>
+          <button
+            type="button"
+            class="btn btn-primary"
+            :disabled="resettingQuota || !hasResetQuotaSelection"
+            @click="confirmResetQuota"
+          >
+            {{ resettingQuota ? t('common.loading') : t('admin.subscriptions.resetQuota') }}
+          </button>
+        </div>
+      </template>
+    </BaseDialog>
+
+    <!-- Set Quota Usage Modal -->
+    <BaseDialog
+      :show="showSetQuotaUsageModal"
+      :title="t('admin.subscriptions.setQuotaUsageTitle')"
+      width="normal"
+      @close="closeSetQuotaUsageModal"
+    >
+      <form
+        v-if="settingQuotaSubscription"
+        id="set-quota-usage-form"
+        @submit.prevent="handleSetQuotaUsageSubmit"
+        class="space-y-5"
+      >
+        <div class="rounded-lg bg-gray-50 p-4 text-sm text-gray-600 dark:bg-dark-700 dark:text-gray-300">
+          <p class="font-medium text-gray-900 dark:text-white">
+            {{ settingQuotaSubscription.user?.email || t('admin.redeem.userPrefix', { id: settingQuotaSubscription.user_id }) }}
+          </p>
+          <p class="mt-1">
+            {{ t('admin.subscriptions.form.group') }}:
+            <span class="font-medium text-gray-900 dark:text-white">
+              {{ settingQuotaSubscription.group?.name || '-' }}
+            </span>
+          </p>
+          <p class="mt-2 text-xs text-amber-600 dark:text-amber-300">
+            {{ t('admin.subscriptions.setQuotaUsageHint') }}
+          </p>
+        </div>
+        <p class="text-sm text-gray-600 dark:text-gray-300">
+          {{ t('admin.subscriptions.setQuotaUsageDesc') }}
+        </p>
+        <div class="grid gap-4 sm:grid-cols-3">
+          <div v-for="dimension in quotaUsageDimensions" :key="dimension.key">
+            <label class="input-label">{{ dimension.label }}</label>
+            <input
+              v-model.number="quotaUsageForm[dimension.field]"
+              type="number"
+              min="0"
+              :step="QUOTA_USAGE_DECIMAL_STEP"
+              inputmode="decimal"
+              required
+              class="input"
+            />
+            <p class="input-hint">
+              {{ t('admin.subscriptions.limitReference') }}: {{ dimension.limitText }}
+            </p>
+          </div>
+        </div>
+      </form>
+      <template #footer>
+        <div class="flex justify-end gap-3">
+          <button type="button" class="btn btn-secondary" @click="closeSetQuotaUsageModal">
+            {{ t('common.cancel') }}
+          </button>
+          <button
+            type="submit"
+            form="set-quota-usage-form"
+            class="btn btn-primary"
+            :disabled="settingQuotaUsage"
+          >
+            {{ settingQuotaUsage ? t('common.loading') : t('admin.subscriptions.setQuotaUsage') }}
+          </button>
+        </div>
+      </template>
+    </BaseDialog>
     <!-- Subscription Guide Modal -->
     <teleport to="body">
       <transition name="modal">
@@ -850,7 +1090,12 @@ import type { SubscriptionBulkAction, SubscriptionBulkActionResult, BulkAssignSu
 import { useTableSelection } from '@/composables/useTableSelection'
 import BulkSubscriptionActionDialog from '@/components/admin/subscription/BulkSubscriptionActionDialog.vue'
 import type { Column } from '@/components/common/types'
-import { formatDateTimeToMinute } from '@/utils/format'
+import {
+  formatDateTimeToMinute,
+  formatDateTimeLocalInput,
+  parseDateTimeLocalInput
+} from '@/utils/format'
+import { getSubscriptionRemainingParts } from '@/utils/subscriptionTime'
 import { getPersistedPageSize } from '@/composables/usePersistedPageSize'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import TablePageLayout from '@/components/layout/TablePageLayout.vue'
@@ -1004,6 +1249,7 @@ const statusOptions = computed(() => [
   { value: '', label: t('admin.subscriptions.allStatus') },
   { value: 'active', label: t('admin.subscriptions.status.active') },
   { value: 'expired', label: t('admin.subscriptions.status.expired') },
+  { value: 'suspended', label: t('admin.subscriptions.status.suspended') },
   { value: 'revoked', label: t('admin.subscriptions.status.revoked') }
 ])
 
@@ -1020,9 +1266,9 @@ const bulkSubscriptions = ref<UserSubscription[]>([])
 const bulkTargets = computed(() => {
   const selected = subscriptions.value.filter((subscription) => selectedIds.value.includes(subscription.id))
   return {
-    extend: selected.filter((subscription) => ['active', 'expired'].includes(subscription.status)),
-    reset_quota: selected.filter((subscription) => subscription.status === 'active'),
-    revoke: selected.filter((subscription) => subscription.status === 'active'),
+    extend: selected.filter((subscription) => ['active', 'expired', 'suspended'].includes(subscription.status)),
+    reset_quota: selected.filter((subscription) => ['active', 'suspended'].includes(subscription.status)),
+    revoke: selected.filter((subscription) => ['active', 'expired', 'suspended'].includes(subscription.status)),
     restore: selected.filter((subscription) => subscription.status === 'revoked')
   }
 })
@@ -1062,7 +1308,7 @@ const batchAssignResult = ref<BulkAssignSubscriptionResult | null>(null)
 let userSearchTimeout: ReturnType<typeof setTimeout> | null = null
 
 const filters = reactive({
-  status: 'active',
+  status: 'active' as '' | 'active' | 'expired' | 'suspended',
   group_id: '',
   platform: '',
   user_id: null as number | null
@@ -1082,13 +1328,108 @@ const pagination = reactive({
 })
 
 const showAssignModal = ref(false)
+const showBulkSetExpiryModal = ref(false)
+const showBulkRevokeDialog = ref(false)
 const showExtendModal = ref(false)
 const showRevokeDialog = ref(false)
 const showRestoreDialog = ref(false)
 const showResetQuotaConfirm = ref(false)
 const submitting = ref(false)
+const bulkSettingExpiry = ref(false)
+const bulkRevoking = ref(false)
 const resettingSubscription = ref<UserSubscription | null>(null)
 const resettingQuota = ref(false)
+const settingQuotaSubscription = ref<UserSubscription | null>(null)
+const showSetQuotaUsageModal = ref(false)
+const settingQuotaUsage = ref(false)
+type ResetQuotaDimensionKey = 'daily' | 'weekly' | 'monthly'
+type QuotaUsageField = 'daily_usage_usd' | 'weekly_usage_usd' | 'monthly_usage_usd'
+const QUOTA_USAGE_DECIMAL_STEP = '0.0000000001'
+
+const resetQuotaForm = reactive<Record<ResetQuotaDimensionKey, boolean>>({
+  daily: true,
+  weekly: true,
+  monthly: true
+})
+const quotaUsageForm = reactive<Record<QuotaUsageField, number>>({
+  daily_usage_usd: 0,
+  weekly_usage_usd: 0,
+  monthly_usage_usd: 0
+})
+const hasQuotaLimit = (value: number | null | undefined) => typeof value === 'number' && value > 0
+const hasResettableQuota = (subscription: UserSubscription | null | undefined) => Boolean(
+  hasQuotaLimit(subscription?.group?.daily_limit_usd) ||
+  hasQuotaLimit(subscription?.group?.weekly_limit_usd) ||
+  hasQuotaLimit(subscription?.group?.monthly_limit_usd)
+)
+const hasResetQuotaSelection = computed(() => resetQuotaDimensions.value.some((dimension) => dimension.selected))
+const formatMoney = (value: number | null | undefined) => {
+  if (typeof value !== 'number' || value <= 0) return t('admin.subscriptions.unlimited')
+  return `$${value.toFixed(2)}`
+}
+
+const resetQuotaDimensions = computed(() => {
+  const subscription = resettingSubscription.value
+  const money = (value: number | null | undefined) => `$${(value ?? 0).toFixed(2)}`
+  return [
+    {
+      key: 'daily' as const,
+      limit: subscription?.group?.daily_limit_usd,
+      label: t('admin.subscriptions.daily'),
+      shortLabel: t('admin.subscriptions.resetDailyShort'),
+      subtitle: t('admin.subscriptions.resetDailyHint'),
+      selected: resetQuotaForm.daily,
+      usageText: `${money(subscription?.daily_usage_usd)} / ${money(subscription?.group?.daily_limit_usd)}`,
+      activeBadgeClass: 'bg-sky-500 text-white shadow-sm shadow-sky-500/30',
+      inactiveBadgeClass: 'bg-sky-50 text-sky-700 dark:bg-sky-900/30 dark:text-sky-300'
+    },
+    {
+      key: 'weekly' as const,
+      limit: subscription?.group?.weekly_limit_usd,
+      label: t('admin.subscriptions.weekly'),
+      shortLabel: t('admin.subscriptions.resetWeeklyShort'),
+      subtitle: t('admin.subscriptions.resetWeeklyHint'),
+      selected: resetQuotaForm.weekly,
+      usageText: `${money(subscription?.weekly_usage_usd)} / ${money(subscription?.group?.weekly_limit_usd)}`,
+      activeBadgeClass: 'bg-violet-500 text-white shadow-sm shadow-violet-500/30',
+      inactiveBadgeClass: 'bg-violet-50 text-violet-700 dark:bg-violet-900/30 dark:text-violet-300'
+    },
+    {
+      key: 'monthly' as const,
+      limit: subscription?.group?.monthly_limit_usd,
+      label: t('admin.subscriptions.monthly'),
+      shortLabel: t('admin.subscriptions.resetMonthlyShort'),
+      subtitle: t('admin.subscriptions.resetMonthlyHint'),
+      selected: resetQuotaForm.monthly,
+      usageText: `${money(subscription?.monthly_usage_usd)} / ${money(subscription?.group?.monthly_limit_usd)}`,
+      activeBadgeClass: 'bg-amber-500 text-white shadow-sm shadow-amber-500/30',
+      inactiveBadgeClass: 'bg-amber-50 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300'
+    }
+  ].filter((dimension) => hasQuotaLimit(dimension.limit))
+})
+const quotaUsageDimensions = computed(() => {
+  const subscription = settingQuotaSubscription.value
+  return [
+    {
+      key: 'daily',
+      field: 'daily_usage_usd' as const,
+      label: t('admin.subscriptions.daily'),
+      limitText: formatMoney(subscription?.group?.daily_limit_usd)
+    },
+    {
+      key: 'weekly',
+      field: 'weekly_usage_usd' as const,
+      label: t('admin.subscriptions.weekly'),
+      limitText: formatMoney(subscription?.group?.weekly_limit_usd)
+    },
+    {
+      key: 'monthly',
+      field: 'monthly_usage_usd' as const,
+      label: t('admin.subscriptions.monthly'),
+      limitText: formatMoney(subscription?.group?.monthly_limit_usd)
+    }
+  ]
+})
 const extendingSubscription = ref<UserSubscription | null>(null)
 const revokingSubscription = ref<UserSubscription | null>(null)
 const restoringSubscription = ref<UserSubscription | null>(null)
@@ -1099,8 +1440,16 @@ const assignForm = reactive({
   validity_days: 30
 })
 
+const bulkSetExpiryForm = reactive({
+  expires_at_str: ''
+})
+
+const SECONDS_PER_DAY = 24 * 60 * 60
+
 const extendForm = reactive({
-  days: 30
+  days: 0 as number | null,
+  expires_at_str: '',
+  base_timestamp: 0
 })
 
 // Group options for filter (all groups)
@@ -1128,6 +1477,41 @@ const subscriptionGroupOptions = computed(() =>
     }))
 )
 
+const getDefaultBulkExpiryInput = () =>
+  formatDateTimeLocalInput(Math.floor(Date.now() / 1000) + 30 * 24 * 60 * 60)
+
+const resetBulkSetExpiryForm = () => {
+  bulkSetExpiryForm.expires_at_str = getDefaultBulkExpiryInput()
+}
+
+const buildBatchFilterPayload = () => ({
+  status: filters.status || undefined,
+  group_id: filters.group_id ? Number.parseInt(filters.group_id, 10) : undefined,
+  platform: filters.platform || undefined,
+  user_id: filters.user_id || undefined,
+})
+
+const hasBatchFilters = computed(() => {
+  const payload = buildBatchFilterPayload()
+  return Boolean(payload.status || payload.group_id || payload.platform || payload.user_id)
+})
+
+const canRunBatchActions = computed(() =>
+  hasBatchFilters.value && pagination.total > 0 && !loading.value
+)
+
+const ensureBatchActionAvailable = () => {
+  if (!hasBatchFilters.value) {
+    appStore.showError(t('admin.subscriptions.batchFilterRequired'))
+    return false
+  }
+  if (pagination.total === 0) {
+    appStore.showError(t('admin.subscriptions.batchNoResults'))
+    return false
+  }
+  return true
+}
+
 const applyFilters = () => {
   clearSelection()
   pagination.page = 1
@@ -1148,10 +1532,7 @@ const loadSubscriptions = async () => {
       pagination.page,
       pagination.page_size,
       {
-        status: (filters.status as any) || undefined,
-        group_id: filters.group_id ? parseInt(filters.group_id) : undefined,
-        platform: filters.platform || undefined,
-        user_id: filters.user_id || undefined,
+        ...buildBatchFilterPayload(),
         sort_by: sortState.sort_by,
         sort_order: sortState.sort_order
       },
@@ -1324,6 +1705,22 @@ const handleSort = (key: string, order: 'asc' | 'desc') => {
   loadSubscriptions()
 }
 
+const openBulkSetExpiryModal = () => {
+  if (!ensureBatchActionAvailable()) return
+  resetBulkSetExpiryForm()
+  showBulkSetExpiryModal.value = true
+}
+
+const openBulkRevokeDialog = () => {
+  if (!ensureBatchActionAvailable()) return
+  showBulkRevokeDialog.value = true
+}
+
+const closeBulkSetExpiryModal = () => {
+  showBulkSetExpiryModal.value = false
+  resetBulkSetExpiryForm()
+}
+
 const closeAssignModal = () => {
   if (submitting.value) return
   showAssignModal.value = false
@@ -1338,6 +1735,58 @@ const closeAssignModal = () => {
   userSearchKeyword.value = ''
   userSearchResults.value = []
   showUserDropdown.value = false
+}
+
+const handleBulkSetExpiry = async () => {
+  if (!ensureBatchActionAvailable()) return
+
+  const expiresAt = parseDateTimeLocalInput(bulkSetExpiryForm.expires_at_str)
+  if (!expiresAt) {
+    appStore.showError(t('admin.subscriptions.bulkSetExpiryDateRequired'))
+    return
+  }
+
+  bulkSettingExpiry.value = true
+  try {
+    const result = await adminAPI.subscriptions.bulkSetExpiry({
+      ...buildBatchFilterPayload(),
+      expires_at: expiresAt
+    })
+    appStore.showSuccess(
+      t('admin.subscriptions.bulkSetExpirySuccess', { count: result.updated_count })
+    )
+    closeBulkSetExpiryModal()
+    await loadSubscriptions()
+  } catch (error: any) {
+    appStore.showError(
+      error.response?.data?.detail || t('admin.subscriptions.failedToBulkSetExpiry')
+    )
+    console.error('Error bulk setting subscription expiry:', error)
+  } finally {
+    bulkSettingExpiry.value = false
+  }
+}
+
+const confirmBulkRevoke = async () => {
+  if (!ensureBatchActionAvailable()) return
+  if (bulkRevoking.value) return
+
+  bulkRevoking.value = true
+  try {
+    const result = await adminAPI.subscriptions.bulkRevoke(buildBatchFilterPayload())
+    appStore.showSuccess(
+      t('admin.subscriptions.bulkRevokeSuccess', { count: result.deleted_count })
+    )
+    showBulkRevokeDialog.value = false
+    await loadSubscriptions()
+  } catch (error: any) {
+    appStore.showError(
+      error.response?.data?.detail || t('admin.subscriptions.failedToBulkRevoke')
+    )
+    console.error('Error revoking filtered subscriptions:', error)
+  } finally {
+    bulkRevoking.value = false
+  }
 }
 
 const handleAssignSubscription = async () => {
@@ -1389,34 +1838,84 @@ const handleAssignSubscription = async () => {
   }
 }
 
+const parseSubscriptionExpiryTimestamp = (subscription: UserSubscription | null | undefined) => {
+  if (!subscription?.expires_at) return null
+  const timestamp = Math.floor(new Date(subscription.expires_at).getTime() / 1000)
+  return Number.isFinite(timestamp) ? timestamp : null
+}
+
+const roundAdjustmentDays = (days: number) => {
+  const rounded = Math.round(days * 100) / 100
+  return Object.is(rounded, -0) ? 0 : rounded
+}
+
+const getAdjustmentBaseTimestamp = (subscription: UserSubscription | null | undefined = extendingSubscription.value) => {
+  const now = Math.floor(Date.now() / 1000)
+  const expiresAt = parseSubscriptionExpiryTimestamp(subscription)
+  if (!expiresAt || expiresAt <= now) return now
+  return expiresAt
+}
+
+const resetExtendForm = () => {
+  extendForm.days = 0
+  extendForm.expires_at_str = ''
+  extendForm.base_timestamp = 0
+}
+
+const initializeExtendForm = (subscription: UserSubscription) => {
+  const baseTimestamp = getAdjustmentBaseTimestamp(subscription)
+  const currentExpiry = parseSubscriptionExpiryTimestamp(subscription) ?? baseTimestamp
+  extendForm.base_timestamp = baseTimestamp
+  extendForm.expires_at_str = formatDateTimeLocalInput(currentExpiry)
+  extendForm.days = roundAdjustmentDays((currentExpiry - baseTimestamp) / SECONDS_PER_DAY)
+}
+
+const syncExpiryFromAdjustDays = () => {
+  const days = typeof extendForm.days === 'number' ? extendForm.days : Number(extendForm.days)
+  if (!Number.isFinite(days)) {
+    extendForm.expires_at_str = ''
+    return
+  }
+  const baseTimestamp = extendForm.base_timestamp || getAdjustmentBaseTimestamp()
+  const targetTimestamp = baseTimestamp + Math.round(days * SECONDS_PER_DAY)
+  extendForm.expires_at_str = formatDateTimeLocalInput(targetTimestamp)
+}
+
+const syncAdjustDaysFromExpiry = () => {
+  const targetTimestamp = parseDateTimeLocalInput(extendForm.expires_at_str)
+  if (!targetTimestamp) {
+    extendForm.days = null
+    return
+  }
+  const baseTimestamp = extendForm.base_timestamp || getAdjustmentBaseTimestamp()
+  extendForm.days = roundAdjustmentDays((targetTimestamp - baseTimestamp) / SECONDS_PER_DAY)
+}
+
 const handleExtend = (subscription: UserSubscription) => {
   extendingSubscription.value = subscription
-  extendForm.days = 30
+  initializeExtendForm(subscription)
   showExtendModal.value = true
 }
 
 const closeExtendModal = () => {
   showExtendModal.value = false
   extendingSubscription.value = null
+  resetExtendForm()
 }
 
 const handleExtendSubscription = async () => {
   if (!extendingSubscription.value) return
 
-  // 前端验证：调整后的过期时间必须在未来
-  if (extendingSubscription.value.expires_at) {
-    const expiresAt = new Date(extendingSubscription.value.expires_at)
-    const newExpiresAt = new Date(expiresAt.getTime() + extendForm.days * 24 * 60 * 60 * 1000)
-    if (newExpiresAt <= new Date()) {
-      appStore.showError(t('admin.subscriptions.adjustWouldExpire'))
-      return
-    }
+  const expiresAt = parseDateTimeLocalInput(extendForm.expires_at_str)
+  if (!expiresAt) {
+    appStore.showError(t('admin.subscriptions.expiryDateRequired'))
+    return
   }
 
   submitting.value = true
   try {
-    await adminAPI.subscriptions.extend(extendingSubscription.value.id, {
-      days: extendForm.days
+    await adminAPI.subscriptions.setExpiry(extendingSubscription.value.id, {
+      expires_at: expiresAt
     })
     appStore.showSuccess(t('admin.subscriptions.subscriptionAdjusted'))
     closeExtendModal()
@@ -1469,20 +1968,45 @@ const confirmRestore = async () => {
   }
 }
 
+const resetQuotaFormToDefault = (subscription: UserSubscription | null | undefined = resettingSubscription.value) => {
+  resetQuotaForm.daily = hasQuotaLimit(subscription?.group?.daily_limit_usd)
+  resetQuotaForm.weekly = hasQuotaLimit(subscription?.group?.weekly_limit_usd)
+  resetQuotaForm.monthly = hasQuotaLimit(subscription?.group?.monthly_limit_usd)
+}
+
+const toggleResetQuotaDimension = (dimension: ResetQuotaDimensionKey) => {
+  resetQuotaForm[dimension] = !resetQuotaForm[dimension]
+}
+
+const closeResetQuotaDialog = () => {
+  showResetQuotaConfirm.value = false
+  resettingSubscription.value = null
+  resetQuotaFormToDefault()
+}
+
 const handleResetQuota = (subscription: UserSubscription) => {
+  if (!hasResettableQuota(subscription)) return
   resettingSubscription.value = subscription
+  resetQuotaFormToDefault(subscription)
   showResetQuotaConfirm.value = true
 }
 
 const confirmResetQuota = async () => {
   if (!resettingSubscription.value) return
   if (resettingQuota.value) return
+  if (!hasResetQuotaSelection.value) {
+    appStore.showError(t('admin.subscriptions.resetQuotaNoSelection'))
+    return
+  }
   resettingQuota.value = true
   try {
-    await adminAPI.subscriptions.resetQuota(resettingSubscription.value.id, { daily: true, weekly: true, monthly: true })
+    await adminAPI.subscriptions.resetQuota(resettingSubscription.value.id, {
+      daily: resetQuotaForm.daily,
+      weekly: resetQuotaForm.weekly,
+      monthly: resetQuotaForm.monthly
+    })
     appStore.showSuccess(t('admin.subscriptions.quotaResetSuccess'))
-    showResetQuotaConfirm.value = false
-    resettingSubscription.value = null
+    closeResetQuotaDialog()
     await loadSubscriptions()
   } catch (error: any) {
     appStore.showError(error.response?.data?.detail || t('admin.subscriptions.failedToResetQuota'))
@@ -1492,13 +2016,73 @@ const confirmResetQuota = async () => {
   }
 }
 
+const handleSetQuotaUsage = (subscription: UserSubscription) => {
+  settingQuotaSubscription.value = subscription
+  quotaUsageForm.daily_usage_usd = subscription.daily_usage_usd ?? 0
+  quotaUsageForm.weekly_usage_usd = subscription.weekly_usage_usd ?? 0
+  quotaUsageForm.monthly_usage_usd = subscription.monthly_usage_usd ?? 0
+  showSetQuotaUsageModal.value = true
+}
+
+const closeSetQuotaUsageModal = () => {
+  showSetQuotaUsageModal.value = false
+  settingQuotaSubscription.value = null
+  quotaUsageForm.daily_usage_usd = 0
+  quotaUsageForm.weekly_usage_usd = 0
+  quotaUsageForm.monthly_usage_usd = 0
+}
+
+const isValidQuotaUsageValue = (value: number) => Number.isFinite(value) && value >= 0
+
+const handleSetQuotaUsageSubmit = async () => {
+  if (!settingQuotaSubscription.value) return
+  if (settingQuotaUsage.value) return
+  if (
+    !isValidQuotaUsageValue(quotaUsageForm.daily_usage_usd) ||
+    !isValidQuotaUsageValue(quotaUsageForm.weekly_usage_usd) ||
+    !isValidQuotaUsageValue(quotaUsageForm.monthly_usage_usd)
+  ) {
+    appStore.showError(t('admin.subscriptions.invalidQuotaUsage'))
+    return
+  }
+
+  settingQuotaUsage.value = true
+  try {
+    await adminAPI.subscriptions.setQuotaUsage(settingQuotaSubscription.value.id, {
+      daily_usage_usd: quotaUsageForm.daily_usage_usd,
+      weekly_usage_usd: quotaUsageForm.weekly_usage_usd,
+      monthly_usage_usd: quotaUsageForm.monthly_usage_usd
+    })
+    appStore.showSuccess(t('admin.subscriptions.setQuotaUsageSuccess'))
+    closeSetQuotaUsageModal()
+    await loadSubscriptions()
+  } catch (error: any) {
+    appStore.showError(error.response?.data?.detail || t('admin.subscriptions.failedToSetQuotaUsage'))
+    console.error('Error setting quota usage:', error)
+  } finally {
+    settingQuotaUsage.value = false
+  }
+}
+
 // Helper functions
-const getDaysRemaining = (expiresAt: string): number | null => {
-  const now = new Date()
-  const expires = new Date(expiresAt)
-  const diff = expires.getTime() - now.getTime()
-  if (diff < 0) return null
-  return Math.ceil(diff / (1000 * 60 * 60 * 24))
+const formatRemainingDuration = (expiresAt: string): string => {
+  const duration = getSubscriptionRemainingParts(expiresAt)
+  if (!duration) return t('admin.subscriptions.status.expired')
+
+  if (duration.totalMinutes <= 24 * 60) {
+    if (duration.totalHours <= 0) {
+      return t('admin.subscriptions.remainingMinutes', { minutes: duration.minutes })
+    }
+    return t('admin.subscriptions.remainingHoursMinutes', {
+      hours: duration.totalHours,
+      minutes: duration.minutes,
+    })
+  }
+
+  return t('admin.subscriptions.remainingDuration', {
+    days: duration.days,
+    hours: duration.hours,
+  })
 }
 
 const formatRemainingExpiry = (expiresAt: string): string | null => {
@@ -1517,8 +2101,8 @@ const formatRemainingExpiry = (expiresAt: string): string | null => {
 }
 
 const isExpiringSoon = (expiresAt: string): boolean => {
-  const days = getDaysRemaining(expiresAt)
-  return days !== null && days <= 7
+  const duration = getSubscriptionRemainingParts(expiresAt)
+  return duration !== null && duration.days <= 7
 }
 
 const getProgressWidth = (used: number | null | undefined, limit: number | null): string => {

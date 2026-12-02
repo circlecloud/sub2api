@@ -146,9 +146,9 @@ func (h *SubscriptionHandler) GetSummary(c *gin.Context) {
 			ID:             sub.ID,
 			GroupID:        sub.GroupID,
 			Status:         sub.Status,
-			DailyUsedUSD:   sub.DailyUsageUSD,
-			WeeklyUsedUSD:  sub.WeeklyUsageUSD,
-			MonthlyUsedUSD: sub.MonthlyUsageUSD,
+			DailyUsedUSD:   sub.EffectiveDailyUsageUSD(),
+			WeeklyUsedUSD:  sub.EffectiveWeeklyUsageUSD(),
+			MonthlyUsedUSD: sub.EffectiveMonthlyUsageUSD(),
 		}
 
 		// Add group info if preloaded
@@ -172,7 +172,7 @@ func (h *SubscriptionHandler) GetSummary(c *gin.Context) {
 		}
 
 		// Track total usage (use monthly as the most comprehensive)
-		totalUsed += sub.MonthlyUsageUSD
+		totalUsed += sub.EffectiveMonthlyUsageUSD()
 
 		items = append(items, item)
 	}
@@ -189,3 +189,4 @@ func (h *SubscriptionHandler) GetSummary(c *gin.Context) {
 
 	response.Success(c, summary)
 }
+

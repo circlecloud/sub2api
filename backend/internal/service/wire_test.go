@@ -1,3 +1,5 @@
+//go:build unit
+
 package service
 
 import (
@@ -5,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/zeromicro/go-zero/core/collection"
 )
 
@@ -35,3 +38,29 @@ func TestProvideTimingWheelService_Success(t *testing.T) {
 	}
 	svc.Stop()
 }
+func TestProvideSubscriptionService_WiresConcurrencyDependencies(t *testing.T) {
+	t.Parallel()
+
+	userRepo := newSubscriptionConcurrencyUserRepoStub()
+	settingService := &SettingService{}
+	invalidator := &authCacheInvalidatorStub{}
+	redeemRepo := &subscriptionConcurrencyRedeemRepoStub{}
+
+	svc := ProvideSubscriptionService(nil, nil, nil, nil, &config.Config{}, userRepo, settingService, invalidator, redeemRepo)
+	if svc == nil {
+		t.Fatalf("期望 svc 非空，但得到 nil")
+	}
+	if svc.userRepo != userRepo {
+		t.Fatalf("期望注入 subscription user repository")
+	}
+	if svc.settingService != settingService {
+		t.Fatalf("期望注入 subscription setting service")
+	}
+	if svc.authCacheInvalidator != invalidator {
+		t.Fatalf("期望注入 subscription auth cache invalidator")
+	}
+	if svc.redeemRepo != redeemRepo {
+		t.Fatalf("期望注入 subscription redeem repository")
+	}
+}
+

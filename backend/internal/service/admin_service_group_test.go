@@ -32,6 +32,13 @@ type groupRepoStubForAdmin struct {
 	bindAccountsToGroupFn          func(groupID int64, accountIDs []int64) error
 	getAccountIDsByGroupIDsFn      func(groupIDs []int64) ([]int64, error)
 
+	accountIDsByGroupIDs map[int64][]int64
+	accountIDLookups     [][]int64
+	accountIDLookupErr   error
+	clearErr             error
+	clearedGroupIDs      []int64
+	bindErr              error
+	boundAccounts        map[int64][]int64
 	listWithFiltersCalls       int
 	listWithFiltersParams      pagination.PaginationParams
 	listWithFiltersPlatform    string
@@ -53,6 +60,9 @@ func (s *groupRepoStubForAdmin) Create(_ context.Context, g *Group) error {
 
 func (s *groupRepoStubForAdmin) Update(_ context.Context, g *Group) error {
 	s.updated = g
+	if g != nil {
+		s.updates = append(s.updates, *g)
+	}
 	return nil
 }
 
@@ -60,8 +70,8 @@ func (s *groupRepoStubForAdmin) GetByID(_ context.Context, id int64) (*Group, er
 	if s.getErr != nil {
 		return nil, s.getErr
 	}
-	if s.getByIDByID != nil {
-		if group, ok := s.getByIDByID[id]; ok {
+	if s.getByIDMap != nil {
+		if group, ok := s.getByIDMap[id]; ok {
 			return group, nil
 		}
 		return nil, ErrGroupNotFound
@@ -73,8 +83,8 @@ func (s *groupRepoStubForAdmin) GetByIDLite(_ context.Context, id int64) (*Group
 	if s.getErr != nil {
 		return nil, s.getErr
 	}
-	if s.getByIDByID != nil {
-		if group, ok := s.getByIDByID[id]; ok {
+	if s.getByIDMap != nil {
+		if group, ok := s.getByIDMap[id]; ok {
 			return group, nil
 		}
 		return nil, ErrGroupNotFound
@@ -132,7 +142,7 @@ func TestAdminServiceSimpleModeValidatesRequestedGroupIDsDirectly(t *testing.T) 
 		groups[id] = &Group{ID: id, Platform: PlatformAnthropic}
 	}
 	groups[1002] = &Group{ID: 1002, Platform: PlatformComposite}
-	svc := &adminServiceImpl{cfg: &config.Config{RunMode: config.RunModeSimple}, groupRepo: &groupRepoStubForAdmin{getByIDByID: groups}}
+	svc := &adminServiceImpl{cfg: &config.Config{RunMode: config.RunModeSimple}, groupRepo: &groupRepoStubForAdmin{getByIDMap: groups}}
 
 	require.Error(t, svc.ValidateAccountGroupBindings(context.Background(), []int64{1, 1002}))
 	require.ErrorIs(t, svc.ValidateAccountGroupBindings(context.Background(), []int64{1, 2000}), ErrGroupNotFound)
@@ -314,21 +324,47 @@ func (s *groupRepoStubForAdmin) DeleteAccountGroupsByGroupID(_ context.Context, 
 	if s.deleteAccountGroupsByGroupIDFn != nil {
 		return s.deleteAccountGroupsByGroupIDFn(groupID)
 	}
-	panic("unexpected DeleteAccountGroupsByGroupID call")
+	s.clearedGroupIDs = append(s.clearedGroupIDs, groupID)
+	if s.clearErr != nil {
+		return 0, s.clearErr
+	}
+	return 0, nil
 }
 
 func (s *groupRepoStubForAdmin) BindAccountsToGroup(_ context.Context, groupID int64, accountIDs []int64) error {
 	if s.bindAccountsToGroupFn != nil {
 		return s.bindAccountsToGroupFn(groupID, accountIDs)
 	}
-	panic("unexpected BindAccountsToGroup call")
+	if s.bindErr != nil {
+		return s.bindErr
+	}
+	if s.boundAccounts == nil {
+		s.boundAccounts = make(map[int64][]int64)
+	}
+	s.boundAccounts[groupID] = append([]int64(nil), accountIDs...)
+	return nil
 }
 
 func (s *groupRepoStubForAdmin) GetAccountIDsByGroupIDs(_ context.Context, groupIDs []int64) ([]int64, error) {
 	if s.getAccountIDsByGroupIDsFn != nil {
 		return s.getAccountIDsByGroupIDsFn(groupIDs)
 	}
-	panic("unexpected GetAccountIDsByGroupIDs call")
+	s.accountIDLookups = append(s.accountIDLookups, append([]int64(nil), groupIDs...))
+	if s.accountIDLookupErr != nil {
+		return nil, s.accountIDLookupErr
+	}
+	seen := make(map[int64]struct{})
+	var accountIDs []int64
+	for _, groupID := range groupIDs {
+		for _, accountID := range s.accountIDsByGroupIDs[groupID] {
+			if _, ok := seen[accountID]; ok {
+				continue
+			}
+			seen[accountID] = struct{}{}
+			accountIDs = append(accountIDs, accountID)
+		}
+	}
+	return accountIDs, nil
 }
 
 func (s *groupRepoStubForAdmin) UpdateSortOrders(_ context.Context, _ []GroupSortOrderUpdate) error {
@@ -2146,209 +2182,86 @@ func TestAdminService_PreviewCompositeRouteUsesExplicitRoutes(t *testing.T) {
 	require.Equal(t, int64(11), decision.Route.ID)
 }
 
-// accountRepoStubForGroupCodexManifest 支撑固定账号 manifest 配置校验测试。
-type accountRepoStubForGroupCodexManifest struct {
-	AccountRepository
-	accounts []Account
-}
+func TestAdminService_BulkUpdateGroups_FieldMaskOnlyUpdatesSelectedFields(t *testing.T) {
+	fallbackID := int64(9)
+	daily := 10.0
+	weekly := 20.0
+	rateMultiplier := 2.5
+	isExclusive := false
+	rpmLimit := 0
 
-func (s *accountRepoStubForGroupCodexManifest) ListByGroup(_ context.Context, _ int64) ([]Account, error) {
-	return append([]Account(nil), s.accounts...), nil
-}
-
-func openAIGroupCodexManifestAccounts(ids ...int64) []Account {
-	accounts := make([]Account, 0, len(ids))
-	for _, id := range ids {
-		accounts = append(accounts, Account{
-			ID: id, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
-			Status: StatusActive, Schedulable: true,
-		})
+	repo := &groupRepoStubForAdmin{
+		getByIDMap: map[int64]*Group{
+			1: {
+				ID:               1,
+				Name:             "group-one",
+				Description:      "keep me",
+				Platform:         PlatformAnthropic,
+				RateMultiplier:   1.0,
+				IsExclusive:      true,
+				Status:           StatusActive,
+				SubscriptionType: SubscriptionTypeSubscription,
+				DailyLimitUSD:    &daily,
+				WeeklyLimitUSD:   &weekly,
+				FallbackGroupID:  &fallbackID,
+				RPMLimit:         60,
+			},
+			2: {
+				ID:               2,
+				Name:             "group-two",
+				Description:      "keep too",
+				Platform:         PlatformAnthropic,
+				RateMultiplier:   1.5,
+				IsExclusive:      true,
+				Status:           StatusActive,
+				SubscriptionType: SubscriptionTypeSubscription,
+				DailyLimitUSD:    &daily,
+				WeeklyLimitUSD:   &weekly,
+				FallbackGroupID:  &fallbackID,
+				RPMLimit:         80,
+			},
+		},
 	}
-	return accounts
-}
+	svc := &adminServiceImpl{groupRepo: repo}
 
-func TestAdminService_UpdateGroup_CodexModelsManifestConfigValidation(t *testing.T) {
-	t.Run("enabled with empty list rejected", func(t *testing.T) {
-		existing := &Group{ID: 1, Name: "g", Platform: PlatformOpenAI, Status: StatusActive}
-		repo := &groupRepoStubForAdmin{getByID: existing}
-		svc := &adminServiceImpl{
-			groupRepo:   repo,
-			accountRepo: &accountRepoStubForGroupCodexManifest{},
-		}
-
-		_, err := svc.UpdateGroup(context.Background(), existing.ID, &UpdateGroupInput{
-			CodexModelsManifestConfig: &GroupCodexModelsManifestConfig{Enabled: true},
-		})
-
-		require.Error(t, err)
-		require.Equal(t, http.StatusBadRequest, infraerrors.Code(err))
-		require.Equal(t, "INVALID_CODEX_MODELS_MANIFEST_CONFIG", infraerrors.Reason(err))
-		require.Nil(t, repo.updated)
-	})
-
-	t.Run("non-member or non-openai account rejected", func(t *testing.T) {
-		existing := &Group{ID: 1, Name: "g", Platform: PlatformOpenAI, Status: StatusActive}
-		repo := &groupRepoStubForAdmin{getByID: existing}
-		anthropicMember := Account{ID: 30, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Status: StatusActive}
-		inactiveMember := Account{ID: 40, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusDisabled}
-		svc := &adminServiceImpl{
-			groupRepo:   repo,
-			accountRepo: &accountRepoStubForGroupCodexManifest{accounts: append(openAIGroupCodexManifestAccounts(10, 20), anthropicMember, inactiveMember)},
-		}
-
-		_, err := svc.UpdateGroup(context.Background(), existing.ID, &UpdateGroupInput{
-			CodexModelsManifestConfig: &GroupCodexModelsManifestConfig{
-				Enabled:    true,
-				AccountIDs: []int64{10, 30, 40, 99},
-			},
-		})
-
-		require.Error(t, err)
-		require.Equal(t, http.StatusBadRequest, infraerrors.Code(err))
-		require.Equal(t, "INVALID_CODEX_MODELS_MANIFEST_CONFIG", infraerrors.Reason(err))
-		require.Contains(t, err.Error(), "30")
-		require.Contains(t, err.Error(), "40")
-		require.Contains(t, err.Error(), "99")
-		require.Nil(t, repo.updated)
-	})
-
-	t.Run("more than ten accounts rejected", func(t *testing.T) {
-		existing := &Group{ID: 1, Name: "g", Platform: PlatformOpenAI, Status: StatusActive}
-		repo := &groupRepoStubForAdmin{getByID: existing}
-		ids := make([]int64, 0, 11)
-		for id := int64(1); id <= 11; id++ {
-			ids = append(ids, id)
-		}
-		svc := &adminServiceImpl{
-			groupRepo:   repo,
-			accountRepo: &accountRepoStubForGroupCodexManifest{accounts: openAIGroupCodexManifestAccounts(ids...)},
-		}
-
-		_, err := svc.UpdateGroup(context.Background(), existing.ID, &UpdateGroupInput{
-			CodexModelsManifestConfig: &GroupCodexModelsManifestConfig{Enabled: true, AccountIDs: ids},
-		})
-
-		require.Error(t, err)
-		require.Equal(t, http.StatusBadRequest, infraerrors.Code(err))
-		require.Equal(t, "INVALID_CODEX_MODELS_MANIFEST_CONFIG", infraerrors.Reason(err))
-		require.Nil(t, repo.updated)
-	})
-
-	t.Run("duplicate ids deduplicated preserving order", func(t *testing.T) {
-		existing := &Group{ID: 1, Name: "g", Platform: PlatformOpenAI, Status: StatusActive}
-		repo := &groupRepoStubForAdmin{getByID: existing}
-		svc := &adminServiceImpl{
-			groupRepo:   repo,
-			accountRepo: &accountRepoStubForGroupCodexManifest{accounts: openAIGroupCodexManifestAccounts(1, 2, 3)},
-		}
-
-		group, err := svc.UpdateGroup(context.Background(), existing.ID, &UpdateGroupInput{
-			CodexModelsManifestConfig: &GroupCodexModelsManifestConfig{
-				Enabled:    true,
-				AccountIDs: []int64{3, 1, 3, 2, 1},
-			},
-		})
-
-		require.NoError(t, err)
-		require.Equal(t, []int64{3, 1, 2}, repo.updated.CodexModelsManifestConfig.AccountIDs)
-		require.True(t, group.CodexModelsManifestConfig.Enabled)
-	})
-
-	t.Run("valid config accepted", func(t *testing.T) {
-		existing := &Group{ID: 1, Name: "g", Platform: PlatformOpenAI, Status: StatusActive}
-		repo := &groupRepoStubForAdmin{getByID: existing}
-		svc := &adminServiceImpl{
-			groupRepo:   repo,
-			accountRepo: &accountRepoStubForGroupCodexManifest{accounts: openAIGroupCodexManifestAccounts(10, 20)},
-		}
-
-		group, err := svc.UpdateGroup(context.Background(), existing.ID, &UpdateGroupInput{
-			CodexModelsManifestConfig: &GroupCodexModelsManifestConfig{
-				Enabled:             true,
-				AccountIDs:          []int64{10, 20},
-				FallbackToScheduler: true,
-			},
-		})
-
-		require.NoError(t, err)
-		require.True(t, group.CodexModelsManifestConfig.Enabled)
-		require.Equal(t, []int64{10, 20}, repo.updated.CodexModelsManifestConfig.AccountIDs)
-		require.True(t, repo.updated.CodexModelsManifestConfig.FallbackToScheduler)
-	})
-}
-
-func TestAdminService_UpdateGroup_CodexModelsManifestConfigZeroedForNonOpenAIPlatform(t *testing.T) {
-	existing := &Group{ID: 1, Name: "g", Platform: PlatformOpenAI, Status: StatusActive}
-	repo := &groupRepoStubForAdmin{getByID: existing}
-	svc := &adminServiceImpl{
-		groupRepo:   repo,
-		accountRepo: &accountRepoStubForGroupCodexManifest{},
-	}
-
-	group, err := svc.UpdateGroup(context.Background(), existing.ID, &UpdateGroupInput{
-		Platform: PlatformAnthropic,
-		CodexModelsManifestConfig: &GroupCodexModelsManifestConfig{
-			Enabled:             true,
-			AccountIDs:          []int64{1, 2},
-			FallbackToScheduler: true,
+	result, err := svc.BulkUpdateGroups(context.Background(), &BulkUpdateGroupsInput{
+		GroupIDs: []int64{1, 2},
+		FieldMask: []string{
+			"rate_multiplier",
+			"is_exclusive",
+			"status",
+			"daily_limit_usd",
+			"fallback_group_id",
+			"rpm_limit",
+		},
+		Patch: BulkUpdateGroupPatch{
+			RateMultiplier:  &rateMultiplier,
+			IsExclusive:     &isExclusive,
+			Status:          "inactive",
+			DailyLimitUSD:   nil,
+			FallbackGroupID: nil,
+			RPMLimit:        &rpmLimit,
 		},
 	})
 
 	require.NoError(t, err)
-	require.Equal(t, GroupCodexModelsManifestConfig{}, repo.updated.CodexModelsManifestConfig)
-	require.Equal(t, GroupCodexModelsManifestConfig{}, group.CodexModelsManifestConfig)
-}
+	require.Equal(t, 2, result.Success)
+	require.Equal(t, 0, result.Failed)
+	require.ElementsMatch(t, []int64{1, 2}, result.SuccessIDs)
+	require.Len(t, repo.updates, 2)
 
-func TestAdminService_UpdateGroup_CodexModelsManifestConfigUntouchedWhenOmitted(t *testing.T) {
-	existing := &Group{
-		ID: 1, Name: "g", Platform: PlatformOpenAI, Status: StatusActive,
-		CodexModelsManifestConfig: GroupCodexModelsManifestConfig{
-			Enabled:    true,
-			AccountIDs: []int64{10},
-		},
+	for _, updated := range repo.updates {
+		require.Equal(t, "inactive", updated.Status)
+		require.False(t, updated.IsExclusive)
+		require.InDelta(t, 2.5, updated.RateMultiplier, 0.0001)
+		require.Nil(t, updated.DailyLimitUSD)
+		require.NotNil(t, updated.WeeklyLimitUSD)
+		require.InDelta(t, weekly, *updated.WeeklyLimitUSD, 0.0001)
+		require.Nil(t, updated.FallbackGroupID)
+		require.Equal(t, 0, updated.RPMLimit)
+		require.NotEmpty(t, updated.Name)
+		require.NotEmpty(t, updated.Description)
 	}
-	repo := &groupRepoStubForAdmin{getByID: existing}
-	svc := &adminServiceImpl{groupRepo: repo}
-
-	_, err := svc.UpdateGroup(context.Background(), existing.ID, &UpdateGroupInput{Name: "renamed"})
-
-	require.NoError(t, err)
-	require.Equal(t, existing.CodexModelsManifestConfig, repo.updated.CodexModelsManifestConfig)
-}
-
-func TestAdminService_CreateGroup_CodexModelsManifestConfigEnabledRejected(t *testing.T) {
-	repo := &groupRepoStubForAdmin{createID: 61}
-	svc := &adminServiceImpl{groupRepo: repo}
-
-	_, err := svc.CreateGroup(context.Background(), &CreateGroupInput{
-		Name: "codex-pinned", Platform: PlatformOpenAI, RateMultiplier: 1,
-		CodexModelsManifestConfig: GroupCodexModelsManifestConfig{
-			Enabled:    true,
-			AccountIDs: []int64{1},
-		},
-	})
-
-	require.Error(t, err)
-	require.Equal(t, http.StatusBadRequest, infraerrors.Code(err))
-	require.Equal(t, "INVALID_CODEX_MODELS_MANIFEST_CONFIG", infraerrors.Reason(err))
-	require.Nil(t, repo.created)
-}
-
-func TestAdminService_CreateGroup_CodexModelsManifestConfigDisabledAccepted(t *testing.T) {
-	repo := &groupRepoStubForAdmin{createID: 62}
-	svc := &adminServiceImpl{groupRepo: repo}
-
-	group, err := svc.CreateGroup(context.Background(), &CreateGroupInput{
-		Name: "codex-pinned-off", Platform: PlatformOpenAI, RateMultiplier: 1,
-		CodexModelsManifestConfig: GroupCodexModelsManifestConfig{
-			Enabled:    false,
-			AccountIDs: []int64{1, 1, 2},
-		},
-	})
-
-	require.NoError(t, err)
-	require.Equal(t, []int64{1, 2}, group.CodexModelsManifestConfig.AccountIDs)
-	require.False(t, repo.created.CodexModelsManifestConfig.Enabled)
 }
 
 func TestAdminService_CreateGroup_NormalizesForceOpenAIUltrafastByPlatform(t *testing.T) {

@@ -823,6 +823,7 @@ const form = reactive({
 const selectedPlatforms = computed(() => [...new Set(props.selectedGroups.map((group) => group.platform).filter(Boolean))])
 const isMixedPlatform = computed(() => selectedPlatforms.value.length > 1)
 const singlePlatform = computed(() => selectedPlatforms.value.length === 1 ? selectedPlatforms.value[0] : '')
+const allSubscriptionGroups = computed(() => props.selectedGroups.length > 0 && props.selectedGroups.every((group) => group.subscription_type === 'subscription'))
 const allStandardGroups = computed(() => props.selectedGroups.length > 0 && props.selectedGroups.every((group) => group.subscription_type !== 'subscription'))
 const supportsInvalidRequestFallback = computed(() => ['anthropic', 'antigravity'].includes(singlePlatform.value) && allStandardGroups.value)
 
@@ -901,6 +902,12 @@ const resetForm = () => {
     supported_model_scopes: ['claude', 'gemini_text', 'gemini_image'],
   })
   resetMessagesDispatchFormState(form)
+}
+
+const normalizeOptionalNumber = (value: number | string | null | undefined) => {
+  if (value === null || value === undefined || value === '') return null
+  const parsed = Number(value)
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null
 }
 
 const removeCopyAccountsSource = (groupId: number) => {

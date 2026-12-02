@@ -9,6 +9,7 @@ messages:
   USER_RPM_EXCEEDED: Rate limit exceeded. Please retry later.
   BILLING_SERVICE_ERROR: Billing service temporarily unavailable. Please retry later.
   SUBSCRIPTION_INVALID: Subscription is invalid or expired
+  SUBSCRIPTION_EXPIRED: 'Subscription "{subscription_name}" expired at {expired_at}. Please renew or switch subscriptions.'
   SUBSCRIPTION_NOT_FOUND: Active subscription not found
   GROUP_REQUIRED: Billing group is required
   NO_AVAILABLE_BILLING_GROUP: No available billing group

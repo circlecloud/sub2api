@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"strconv"
 	"testing"
 	"time"
@@ -9,26 +11,9 @@ import (
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
-	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 	"github.com/dgraph-io/ristretto"
 	"github.com/stretchr/testify/require"
 )
-
-func TestWithSubscriptionUpdateTx_ReusesExistingTransaction(t *testing.T) {
-	existingTx := &dbent.Tx{}
-	ctx := dbent.NewTxContext(context.Background(), existingTx)
-	svc := &SubscriptionService{entClient: &dbent.Client{}}
-
-	called := false
-	err := svc.withSubscriptionUpdateTx(ctx, func(txCtx context.Context) error {
-		called = true
-		require.Same(t, existingTx, dbent.TxFromContext(txCtx))
-		return nil
-	})
-
-	require.NoError(t, err)
-	require.True(t, called)
-}
 
 func TestMaybeInvalidateAssignmentCaches_DefersForOuterTransactionOwner(t *testing.T) {
 	cache, err := ristretto.NewCache(&ristretto.Config{NumCounters: 1_000, MaxCost: 100, BufferItems: 64})
@@ -40,11 +25,11 @@ func TestMaybeInvalidateAssignmentCaches_DefersForOuterTransactionOwner(t *testi
 	require.True(t, cache.Set(key, &UserSubscription{ID: 42}, 1))
 	cache.Wait()
 
-	svc.maybeInvalidateAssignmentCaches(7, 9, true)
+	svc.maybeInvalidateAssignmentCaches(context.Background(), 7, 9, true)
 	_, cachedBeforeCommit := cache.Get(key)
 	require.True(t, cachedBeforeCommit, "outer transaction must retain caches until its owner commits")
 
-	svc.maybeInvalidateAssignmentCaches(7, 9, false)
+	svc.maybeInvalidateAssignmentCaches(context.Background(), 7, 9, false)
 	cache.Wait()
 	_, cachedAfterCommit := cache.Get(key)
 	require.False(t, cachedAfterCommit, "post-commit invalidation must remove the cached subscription")
@@ -121,6 +106,9 @@ func (userSubRepoNoop) GetByIDIncludeDeleted(context.Context, int64) (*UserSubsc
 func (userSubRepoNoop) GetByUserIDAndGroupID(context.Context, int64, int64) (*UserSubscription, error) {
 	panic("unexpected GetByUserIDAndGroupID call")
 }
+func (userSubRepoNoop) GetByUserIDAndGroupIDForUpdate(context.Context, int64, int64) (*UserSubscription, error) {
+	panic("unexpected GetByUserIDAndGroupIDForUpdate call")
+}
 func (userSubRepoNoop) GetActiveByUserIDAndGroupID(context.Context, int64, int64) (*UserSubscription, error) {
 	panic("unexpected GetActiveByUserIDAndGroupID call")
 }
@@ -161,6 +149,9 @@ func (userSubRepoNoop) UpdateNotes(context.Context, int64, string) error {
 func (userSubRepoNoop) ActivateWindows(context.Context, int64, time.Time, time.Time) error {
 	panic("unexpected ActivateWindows call")
 }
+func (userSubRepoNoop) ActivatePendingWindows(context.Context, int64, time.Time, bool, bool, bool) error {
+	return nil
+}
 func (userSubRepoNoop) ResetUsageWindows(context.Context, int64, bool, bool, bool, time.Time, time.Time) error {
 	panic("unexpected ResetUsageWindows call")
 }
@@ -173,20 +164,33 @@ func (userSubRepoNoop) ResetWeeklyUsage(context.Context, int64, *time.Time, time
 func (userSubRepoNoop) ResetMonthlyUsage(context.Context, int64, *time.Time, time.Time) error {
 	panic("unexpected ResetMonthlyUsage call")
 }
+func (userSubRepoNoop) SetUsage(context.Context, int64, float64, float64, float64) error {
+	panic("unexpected SetUsage call")
+}
 func (userSubRepoNoop) IncrementUsage(context.Context, int64, float64) error {
 	panic("unexpected IncrementUsage call")
 }
-func (userSubRepoNoop) BatchUpdateExpiredStatus(context.Context) (int64, error) {
+func (userSubRepoNoop) ListActiveUserIDsByGroupID(context.Context, int64) ([]int64, error) {
+	panic("unexpected ListActiveUserIDsByGroupID call")
+}
+func (userSubRepoNoop) BatchUpdateExpiredStatus(context.Context) ([]ExpiredSubscriptionRef, error) {
 	panic("unexpected BatchUpdateExpiredStatus call")
 }
 
 type subscriptionUserSubRepoStub struct {
 	userSubRepoNoop
 
-	nextID      int64
-	byID        map[int64]*UserSubscription
-	byUserGroup map[string]*UserSubscription
-	createCalls int
+	nextID              int64
+	byID                map[int64]*UserSubscription
+	byUserGroup         map[string]*UserSubscription
+	createCalls         int
+	resetDailyPending   int
+	resetWeeklyPending  int
+	resetMonthlyPending int
+	getByUserGroupErr   error
+	createErr           error
+	existsOverride      *bool
+	lockRequired        bool
 }
 
 func newSubscriptionUserSubRepoStub() *subscriptionUserSubRepoStub {
@@ -215,11 +219,31 @@ func (s *subscriptionUserSubRepoStub) seed(sub *UserSubscription) {
 }
 
 func (s *subscriptionUserSubRepoStub) ExistsByUserIDAndGroupID(_ context.Context, userID, groupID int64) (bool, error) {
+	if s.existsOverride != nil {
+		return *s.existsOverride, nil
+	}
 	_, ok := s.byUserGroup[s.key(userID, groupID)]
 	return ok, nil
 }
 
-func (s *subscriptionUserSubRepoStub) GetByUserIDAndGroupID(_ context.Context, userID, groupID int64) (*UserSubscription, error) {
+func (s *subscriptionUserSubRepoStub) GetByUserIDAndGroupID(ctx context.Context, userID, groupID int64) (*UserSubscription, error) {
+	return s.getByUserIDAndGroupID(ctx, userID, groupID, false)
+}
+
+func (s *subscriptionUserSubRepoStub) GetByUserIDAndGroupIDForUpdate(ctx context.Context, userID, groupID int64) (*UserSubscription, error) {
+	return s.getByUserIDAndGroupID(ctx, userID, groupID, true)
+}
+
+func (s *subscriptionUserSubRepoStub) getByUserIDAndGroupID(ctx context.Context, userID, groupID int64, locked bool) (*UserSubscription, error) {
+	if s.getByUserGroupErr != nil {
+		return nil, s.getByUserGroupErr
+	}
+	if s.lockRequired && !locked {
+		return nil, errors.New("expected row lock")
+	}
+	if s.lockRequired && locked && dbent.TxFromContext(ctx) == nil {
+		return nil, errors.New("expected transaction")
+	}
 	sub := s.byUserGroup[s.key(userID, groupID)]
 	if sub == nil {
 		return nil, ErrSubscriptionNotFound
@@ -233,6 +257,9 @@ func (s *subscriptionUserSubRepoStub) Create(_ context.Context, sub *UserSubscri
 		return nil
 	}
 	s.createCalls++
+	if s.createErr != nil {
+		return s.createErr
+	}
 	cp := *sub
 	if cp.ID == 0 {
 		cp.ID = s.nextID
@@ -273,6 +300,105 @@ func (s *subscriptionUserSubRepoStub) Update(_ context.Context, sub *UserSubscri
 	}
 	s.byUserGroup[s.key(cp.UserID, cp.GroupID)] = &cp
 	return nil
+}
+
+func (s *subscriptionUserSubRepoStub) Delete(_ context.Context, id int64) error {
+	sub := s.byID[id]
+	if sub == nil {
+		return ErrSubscriptionNotFound
+	}
+	delete(s.byID, id)
+	delete(s.byUserGroup, s.key(sub.UserID, sub.GroupID))
+	return nil
+}
+
+func (s *subscriptionUserSubRepoStub) GetActiveByUserIDAndGroupID(_ context.Context, userID, groupID int64) (*UserSubscription, error) {
+	sub := s.byUserGroup[s.key(userID, groupID)]
+	if sub == nil || sub.Status != SubscriptionStatusActive || !sub.ExpiresAt.After(time.Now()) {
+		return nil, ErrSubscriptionNotFound
+	}
+	cp := *sub
+	return &cp, nil
+}
+
+func (s *subscriptionUserSubRepoStub) ResetDailyUsagePending(_ context.Context, id int64) error {
+	sub := s.byID[id]
+	if sub == nil {
+		return ErrSubscriptionNotFound
+	}
+	s.resetDailyPending++
+	sub.DailyUsageUSD = 0
+	sub.DailyWindowStart = nil
+	return nil
+}
+
+func (s *subscriptionUserSubRepoStub) ResetWeeklyUsagePending(_ context.Context, id int64) error {
+	sub := s.byID[id]
+	if sub == nil {
+		return ErrSubscriptionNotFound
+	}
+	s.resetWeeklyPending++
+	sub.WeeklyUsageUSD = 0
+	sub.WeeklyWindowStart = nil
+	return nil
+}
+
+func (s *subscriptionUserSubRepoStub) ResetMonthlyUsagePending(_ context.Context, id int64) error {
+	sub := s.byID[id]
+	if sub == nil {
+		return ErrSubscriptionNotFound
+	}
+	s.resetMonthlyPending++
+	sub.MonthlyUsageUSD = 0
+	sub.MonthlyWindowStart = nil
+	return nil
+}
+
+type subscriptionRedeemAuditRepoStub struct {
+	created []RedeemCode
+}
+
+func (s *subscriptionRedeemAuditRepoStub) Create(_ context.Context, code *RedeemCode) error {
+	if code != nil {
+		s.created = append(s.created, *code)
+	}
+	return nil
+}
+func (s *subscriptionRedeemAuditRepoStub) CreateBatch(context.Context, []RedeemCode) error {
+	panic("unexpected CreateBatch call")
+}
+func (s *subscriptionRedeemAuditRepoStub) GetByID(context.Context, int64) (*RedeemCode, error) {
+	panic("unexpected GetByID call")
+}
+func (s *subscriptionRedeemAuditRepoStub) GetByCode(context.Context, string) (*RedeemCode, error) {
+	panic("unexpected GetByCode call")
+}
+func (s *subscriptionRedeemAuditRepoStub) Update(context.Context, *RedeemCode) error {
+	panic("unexpected Update call")
+}
+func (s *subscriptionRedeemAuditRepoStub) BatchUpdate(context.Context, []int64, RedeemCodeBatchUpdateFields) (int64, error) {
+	panic("unexpected BatchUpdate call")
+}
+func (s *subscriptionRedeemAuditRepoStub) Delete(context.Context, int64) error {
+	panic("unexpected Delete call")
+}
+func (s *subscriptionRedeemAuditRepoStub) Use(context.Context, int64, int64) error {
+	panic("unexpected Use call")
+}
+func (s *subscriptionRedeemAuditRepoStub) List(context.Context, pagination.PaginationParams) ([]RedeemCode, *pagination.PaginationResult, error) {
+	panic("unexpected List call")
+}
+func (s *subscriptionRedeemAuditRepoStub) ListWithFilters(context.Context, pagination.PaginationParams, string, string, string) ([]RedeemCode, *pagination.PaginationResult, error) {
+	panic("unexpected ListWithFilters call")
+}
+func (s *subscriptionRedeemAuditRepoStub) ListByUser(context.Context, int64, int) ([]RedeemCode, error) {
+	panic("unexpected ListByUser call")
+}
+func (s *subscriptionRedeemAuditRepoStub) ListByUserPaginated(context.Context, int64, pagination.PaginationParams, string) ([]RedeemCode, *pagination.PaginationResult, error) {
+	panic("unexpected ListByUserPaginated call")
+}
+func (s *subscriptionRedeemAuditRepoStub) SumPositiveBalanceByUser(context.Context, int64) (float64, error) {
+	panic("unexpected SumPositiveBalanceByUser call")
 }
 
 func TestAssignSubscriptionReuseWhenSemanticsMatch(t *testing.T) {
@@ -341,7 +467,7 @@ func TestAssignSubscriptionDoesNotReactivateFutureSuspendedSubscription(t *testi
 func TestAssignSubscriptionDoesNotReactivatePastExpirySuspendedSubscription(t *testing.T) {
 	start := time.Now().AddDate(0, 0, -31)
 	expiresAt := start.AddDate(0, 0, 30)
-	windowStart := startOfDay(start)
+	windowStart := start
 	groupRepo := &subscriptionGroupRepoStub{
 		group: &Group{ID: 1, SubscriptionType: SubscriptionTypeSubscription},
 	}
@@ -391,7 +517,7 @@ func TestAssignSubscriptionRenewsExpiredSemanticMatch(t *testing.T) {
 	}
 	subRepo := newSubscriptionUserSubRepoStub()
 	oldStart := time.Now().Add(-time.Hour)
-	oldWindowStart := startOfDay(oldStart)
+	oldWindowStart := oldStart
 	subRepo.seed(&UserSubscription{
 		ID:                 12,
 		UserID:             1002,
@@ -425,7 +551,10 @@ func TestAssignSubscriptionRenewsExpiredSemanticMatch(t *testing.T) {
 	require.False(t, sub.StartsAt.Before(before))
 	require.False(t, sub.StartsAt.After(after))
 	require.Equal(t, sub.StartsAt.AddDate(0, 0, 30), sub.ExpiresAt)
-	require.Equal(t, timezone.StartOfDay(sub.StartsAt), *sub.DailyWindowStart, "续期后日窗口应锚定当天 0 点")
+	require.NotNil(t, sub.DailyWindowStart)
+	require.NotNil(t, sub.WeeklyWindowStart)
+	require.NotNil(t, sub.MonthlyWindowStart)
+	require.Equal(t, sub.StartsAt, *sub.DailyWindowStart, "request 模式续期后日窗口应锚定新周期开始时刻")
 	require.Equal(t, sub.StartsAt, *sub.WeeklyWindowStart)
 	require.Equal(t, sub.StartsAt, *sub.MonthlyWindowStart)
 	require.Zero(t, sub.DailyUsageUSD)
@@ -460,6 +589,38 @@ func TestAssignSubscriptionRenewsExpiredAndAppendsDifferentNotes(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Equal(t, "old assignment\nnew assignment", sub.Notes)
+}
+
+func TestAssignSubscriptionTreatsConcurrentCreateConflictAsReuse(t *testing.T) {
+	start := time.Date(2026, 2, 20, 10, 0, 0, 0, time.UTC)
+	existsFalse := false
+	groupRepo := &subscriptionGroupRepoStub{
+		group: &Group{ID: 1, SubscriptionType: SubscriptionTypeSubscription},
+	}
+	subRepo := newSubscriptionUserSubRepoStub()
+	subRepo.existsOverride = &existsFalse
+	subRepo.createErr = ErrSubscriptionAlreadyExists
+	subRepo.seed(&UserSubscription{
+		ID:        13,
+		UserID:    1004,
+		GroupID:   1,
+		StartsAt:  start,
+		ExpiresAt: start.AddDate(0, 0, 30),
+		Status:    SubscriptionStatusActive,
+		Notes:     "same",
+	})
+	svc := NewSubscriptionService(groupRepo, subRepo, nil, nil, nil)
+
+	sub, err := svc.AssignSubscription(context.Background(), &AssignSubscriptionInput{
+		UserID:       1004,
+		GroupID:      1,
+		ValidityDays: 30,
+		Notes:        "same",
+	})
+
+	require.NoError(t, err)
+	require.Equal(t, int64(13), sub.ID)
+	require.Equal(t, 1, subRepo.createCalls)
 }
 
 func TestAssignSubscriptionConflictWhenSemanticsMismatch(t *testing.T) {
@@ -576,6 +737,12 @@ func TestBulkAssignSubscriptionRenewsExpiredSemanticMatch(t *testing.T) {
 	require.False(t, renewed.StartsAt.Before(before))
 	require.False(t, renewed.StartsAt.After(after))
 	require.Equal(t, renewed.StartsAt.AddDate(0, 0, 7), renewed.ExpiresAt)
+	require.NotNil(t, renewed.DailyWindowStart)
+	require.NotNil(t, renewed.WeeklyWindowStart)
+	require.NotNil(t, renewed.MonthlyWindowStart)
+	require.Equal(t, renewed.StartsAt, *renewed.DailyWindowStart)
+	require.Equal(t, renewed.StartsAt, *renewed.WeeklyWindowStart)
+	require.Equal(t, renewed.StartsAt, *renewed.MonthlyWindowStart)
 	require.Zero(t, renewed.DailyUsageUSD)
 	require.Zero(t, renewed.WeeklyUsageUSD)
 	require.Zero(t, renewed.MonthlyUsageUSD)
@@ -602,6 +769,278 @@ func TestAssignSubscriptionKeepsWorkingWhenIdempotencyStoreUnavailable(t *testin
 	require.NoError(t, err)
 	require.NotNil(t, sub)
 	require.Equal(t, 1, subRepo.createCalls, "semantic idempotent endpoint should not depend on idempotency store availability")
+}
+
+func TestAssignSubscriptionRecordsAdminRedeemLog(t *testing.T) {
+	groupRepo := &subscriptionGroupRepoStub{
+		group: &Group{ID: 1, SubscriptionType: SubscriptionTypeSubscription},
+	}
+	subRepo := newSubscriptionUserSubRepoStub()
+	redeemRepo := &subscriptionRedeemAuditRepoStub{}
+	svc := NewSubscriptionService(groupRepo, subRepo, nil, nil, nil,
+		WithSubscriptionConcurrencyDependencies(nil, nil, nil, redeemRepo),
+	)
+
+	sub, err := svc.AssignSubscription(context.Background(), &AssignSubscriptionInput{
+		UserID:       9001,
+		GroupID:      1,
+		ValidityDays: 14,
+		AssignedBy:   7,
+		Notes:        "manual grant",
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, sub)
+	require.Len(t, redeemRepo.created, 1)
+	assertAdminSubscriptionAuditRecord(t, redeemRepo.created[0], RedeemTypeSubscription, 14, 9001, 1)
+}
+
+func TestRevokeSubscriptionRecordsAdminRedeemLog(t *testing.T) {
+	expiresAt := time.Now().Add(10 * 24 * time.Hour).Truncate(time.Second)
+	subRepo := newSubscriptionUserSubRepoStub()
+	subRepo.seed(&UserSubscription{
+		ID:        88,
+		UserID:    9002,
+		GroupID:   2,
+		Status:    SubscriptionStatusActive,
+		ExpiresAt: expiresAt,
+	})
+	redeemRepo := &subscriptionRedeemAuditRepoStub{}
+	svc := NewSubscriptionService(nil, subRepo, nil, nil, nil,
+		WithSubscriptionConcurrencyDependencies(nil, nil, nil, redeemRepo),
+	)
+
+	err := svc.RevokeSubscription(context.Background(), 88)
+
+	require.NoError(t, err)
+	require.Len(t, redeemRepo.created, 1)
+	assertAdminSubscriptionAuditRecord(t, redeemRepo.created[0], RedeemTypeSubscriptionDeduct, -10, 9002, 2)
+}
+
+func assertAdminSubscriptionAuditRecord(t *testing.T, record RedeemCode, wantType string, wantDays float64, wantUserID int64, wantGroupID int64) {
+	t.Helper()
+
+	require.NotEmpty(t, record.Code)
+	require.Equal(t, wantType, record.Type)
+	require.InDelta(t, wantDays, record.Value, 0.01)
+	require.Equal(t, StatusUsed, record.Status)
+	require.NotNil(t, record.UsedBy)
+	require.Equal(t, wantUserID, *record.UsedBy)
+	require.NotNil(t, record.UsedAt)
+	require.NotNil(t, record.GroupID)
+	require.Equal(t, wantGroupID, *record.GroupID)
+
+	var note map[string]any
+	require.NoError(t, json.Unmarshal([]byte(record.Notes), &note))
+	require.Equal(t, subscriptionDurationAdjustmentSchema, note["schema"])
+	require.Equal(t, "admin_adjustment", note["event"])
+	require.Equal(t, "admin", note["source"])
+	require.InDelta(t, wantDays, note["adjusted_days"], 0.01)
+	require.Equal(t, float64(wantGroupID), note["group_id"])
+	require.NotEmpty(t, note["previous_expires_at"])
+	require.NotEmpty(t, note["new_expires_at"])
+	require.NotEmpty(t, note["occurred_at"])
+}
+
+func TestAssignOrExtendSubscriptionPropagatesExistingLookupError(t *testing.T) {
+	lookupErr := errors.New("lookup failed")
+	groupRepo := &subscriptionGroupRepoStub{
+		group: &Group{ID: 1, SubscriptionType: SubscriptionTypeSubscription},
+	}
+	subRepo := newSubscriptionUserSubRepoStub()
+	subRepo.getByUserGroupErr = lookupErr
+	svc := NewSubscriptionService(groupRepo, subRepo, nil, nil, nil)
+
+	_, _, err := svc.AssignOrExtendSubscription(context.Background(), &AssignSubscriptionInput{
+		UserID:       9002,
+		GroupID:      1,
+		ValidityDays: 30,
+		Notes:        "new",
+	})
+
+	require.ErrorIs(t, err, lookupErr)
+	require.Equal(t, 0, subRepo.createCalls, "lookup errors must not be treated as missing subscriptions")
+}
+
+func TestAssignOrExtendSubscriptionUsesRowLockWhenExtendingExisting(t *testing.T) {
+	expiresAt := time.Now().Add(24 * time.Hour).Truncate(time.Second)
+	groupRepo := &subscriptionGroupRepoStub{
+		group: &Group{ID: 1, SubscriptionType: SubscriptionTypeSubscription},
+	}
+	subRepo := newSubscriptionUserSubRepoStub()
+	subRepo.lockRequired = true
+	subRepo.seed(&UserSubscription{
+		ID:        30,
+		UserID:    9003,
+		GroupID:   1,
+		Status:    SubscriptionStatusActive,
+		ExpiresAt: expiresAt,
+		Notes:     "old",
+	})
+	svc := NewSubscriptionService(groupRepo, subRepo, nil, nil, nil)
+
+	_, _, err := svc.AssignOrExtendSubscription(dbent.NewTxContext(context.Background(), &dbent.Tx{}), &AssignSubscriptionInput{
+		UserID:       9003,
+		GroupID:      1,
+		ValidityDays: 5,
+		Notes:        "new",
+	})
+
+	require.NoError(t, err)
+}
+
+func TestAssignOrExtendSubscriptionExtendsExistingWithoutEntClient(t *testing.T) {
+	expiresAt := time.Now().Add(24 * time.Hour).Truncate(time.Second)
+	groupRepo := &subscriptionGroupRepoStub{
+		group: &Group{ID: 1, SubscriptionType: SubscriptionTypeSubscription},
+	}
+	subRepo := newSubscriptionUserSubRepoStub()
+	subRepo.seed(&UserSubscription{
+		ID:        30,
+		UserID:    9003,
+		GroupID:   1,
+		Status:    SubscriptionStatusActive,
+		ExpiresAt: expiresAt,
+		Notes:     "old",
+	})
+	svc := NewSubscriptionService(groupRepo, subRepo, nil, nil, nil)
+
+	sub, reused, err := svc.AssignOrExtendSubscription(context.Background(), &AssignSubscriptionInput{
+		UserID:       9003,
+		GroupID:      1,
+		ValidityDays: 5,
+		Notes:        "new",
+	})
+
+	require.NoError(t, err)
+	require.True(t, reused)
+	require.Equal(t, expiresAt.AddDate(0, 0, 5), sub.ExpiresAt)
+	require.Equal(t, "old\nnew", sub.Notes)
+	require.Equal(t, 0, subRepo.createCalls)
+}
+
+func TestAssignOrExtendSubscriptionExpiredRenewalClearsUsageAndAnchorsWindowsAtStartsAt(t *testing.T) {
+	dailyStart := time.Now().Add(-48 * time.Hour)
+	weeklyStart := time.Now().Add(-8 * 24 * time.Hour)
+	monthlyStart := time.Now().Add(-31 * 24 * time.Hour)
+	groupRepo := &subscriptionGroupRepoStub{
+		group: &Group{ID: 1, SubscriptionType: SubscriptionTypeSubscription},
+	}
+	subRepo := newSubscriptionUserSubRepoStub()
+	subRepo.seed(&UserSubscription{
+		ID:                 40,
+		UserID:             9004,
+		GroupID:            1,
+		Status:             SubscriptionStatusExpired,
+		ExpiresAt:          time.Now().Add(-24 * time.Hour),
+		DailyUsageUSD:      10,
+		WeeklyUsageUSD:     20,
+		MonthlyUsageUSD:    30,
+		DailyWindowStart:   &dailyStart,
+		WeeklyWindowStart:  &weeklyStart,
+		MonthlyWindowStart: &monthlyStart,
+	})
+	svc := NewSubscriptionService(groupRepo, subRepo, nil, nil, nil)
+
+	before := time.Now()
+	sub, reused, err := svc.AssignOrExtendSubscription(context.Background(), &AssignSubscriptionInput{
+		UserID:       9004,
+		GroupID:      1,
+		ValidityDays: 7,
+		Notes:        "renew",
+	})
+	after := time.Now()
+
+	require.NoError(t, err)
+	require.True(t, reused)
+	require.Equal(t, SubscriptionStatusActive, sub.Status)
+	require.False(t, sub.ExpiresAt.Before(before.AddDate(0, 0, 7)))
+	require.False(t, sub.ExpiresAt.After(after.AddDate(0, 0, 7)))
+	require.Equal(t, 0.0, sub.DailyUsageUSD)
+	require.Equal(t, 0.0, sub.WeeklyUsageUSD)
+	require.Equal(t, 0.0, sub.MonthlyUsageUSD)
+	require.False(t, sub.StartsAt.Before(before))
+	require.False(t, sub.StartsAt.After(after))
+	require.NotNil(t, sub.DailyWindowStart)
+	require.NotNil(t, sub.WeeklyWindowStart)
+	require.NotNil(t, sub.MonthlyWindowStart)
+	require.Equal(t, sub.StartsAt, *sub.DailyWindowStart)
+	require.Equal(t, sub.StartsAt, *sub.WeeklyWindowStart)
+	require.Equal(t, sub.StartsAt, *sub.MonthlyWindowStart)
+}
+
+func TestAssignOrExtendSubscriptionActiveRenewalKeepsUsageAndWindows(t *testing.T) {
+	dailyStart := time.Now().Add(-2 * time.Hour).Truncate(time.Second)
+	weeklyStart := time.Now().Add(-3 * time.Hour).Truncate(time.Second)
+	monthlyStart := time.Now().Add(-4 * time.Hour).Truncate(time.Second)
+	expiresAt := time.Now().Add(24 * time.Hour).Truncate(time.Second)
+	groupRepo := &subscriptionGroupRepoStub{
+		group: &Group{ID: 1, SubscriptionType: SubscriptionTypeSubscription},
+	}
+	subRepo := newSubscriptionUserSubRepoStub()
+	subRepo.seed(&UserSubscription{
+		ID:                 41,
+		UserID:             9005,
+		GroupID:            1,
+		Status:             SubscriptionStatusActive,
+		ExpiresAt:          expiresAt,
+		DailyUsageUSD:      10,
+		WeeklyUsageUSD:     20,
+		MonthlyUsageUSD:    30,
+		DailyWindowStart:   &dailyStart,
+		WeeklyWindowStart:  &weeklyStart,
+		MonthlyWindowStart: &monthlyStart,
+	})
+	svc := NewSubscriptionService(groupRepo, subRepo, nil, nil, nil)
+
+	sub, reused, err := svc.AssignOrExtendSubscription(context.Background(), &AssignSubscriptionInput{
+		UserID:       9005,
+		GroupID:      1,
+		ValidityDays: 7,
+	})
+
+	require.NoError(t, err)
+	require.True(t, reused)
+	require.Equal(t, 10.0, sub.DailyUsageUSD)
+	require.Equal(t, 20.0, sub.WeeklyUsageUSD)
+	require.Equal(t, 30.0, sub.MonthlyUsageUSD)
+	require.Equal(t, dailyStart, *sub.DailyWindowStart)
+	require.Equal(t, weeklyStart, *sub.WeeklyWindowStart)
+	require.Equal(t, monthlyStart, *sub.MonthlyWindowStart)
+	require.Equal(t, 0, subRepo.resetDailyPending)
+	require.Equal(t, 0, subRepo.resetWeeklyPending)
+	require.Equal(t, 0, subRepo.resetMonthlyPending)
+}
+
+func TestCreateSubscriptionLeavesWindowsPending(t *testing.T) {
+	groupRepo := &subscriptionGroupRepoStub{
+		group: &Group{ID: 1, SubscriptionType: SubscriptionTypeSubscription},
+	}
+	subRepo := newSubscriptionUserSubRepoStub()
+	svc := NewSubscriptionService(groupRepo, subRepo, nil, nil, nil)
+
+	sub, reused, err := svc.AssignOrExtendSubscription(context.Background(), &AssignSubscriptionInput{
+		UserID:       9006,
+		GroupID:      1,
+		ValidityDays: 7,
+	})
+
+	require.NoError(t, err)
+	require.False(t, reused)
+	require.Equal(t, 0.0, sub.DailyUsageUSD)
+	require.Equal(t, 0.0, sub.WeeklyUsageUSD)
+	require.Equal(t, 0.0, sub.MonthlyUsageUSD)
+	require.Nil(t, sub.DailyWindowStart)
+	require.Nil(t, sub.WeeklyWindowStart)
+	require.Nil(t, sub.MonthlyWindowStart)
+}
+
+func TestAssignOrExtendSubscriptionRejectsNilInput(t *testing.T) {
+	svc := NewSubscriptionService(nil, nil, nil, nil, nil)
+
+	_, _, err := svc.AssignOrExtendSubscription(context.Background(), nil)
+
+	require.ErrorIs(t, err, ErrSubscriptionNilInput)
 }
 
 func TestNormalizeAssignValidityDays(t *testing.T) {

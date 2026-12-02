@@ -2296,6 +2296,14 @@ func (r *stubUserSubscriptionRepo) ResetMonthlyUsage(ctx context.Context, id int
 	return errors.New("not implemented")
 }
 
+func (r *stubUserSubscriptionRepo) ActivatePendingWindows(ctx context.Context, id int64, start time.Time, daily, weekly, monthly bool) error {
+	return nil
+}
+
+func (r *stubUserSubscriptionRepo) SetUsage(ctx context.Context, id int64, dailyUsageUSD, weeklyUsageUSD, monthlyUsageUSD float64) error {
+	return errors.New("not implemented")
+}
+
 func (r *stubUserSubscriptionRepo) IncrementUsage(ctx context.Context, id int64, costUSD float64) error {
 	return errors.New("not implemented")
 }

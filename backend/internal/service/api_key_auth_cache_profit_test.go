@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/stretchr/testify/require"
@@ -16,6 +17,12 @@ import (
 
 func profitAuthTestAPIKey() *APIKey {
 	groupID := int64(50)
+	expiresAt := time.Date(2030, time.January, 2, 3, 4, 5, 0, time.UTC)
+	dailyLimit := 12.5
+	weeklyLimit := 50.0
+	monthlyLimit := 150.0
+	subscriptionConcurrency := 7
+	subscriptionActualCostMultiplier := 0.4
 	return &APIKey{
 		ID:      82,
 		UserID:  40,
@@ -53,19 +60,81 @@ func TestAPIKeyAuthSnapshotProfitControlRoundtrip(t *testing.T) {
 	snapshot := svc.snapshotFromAPIKey(context.Background(), apiKey)
 	require.NotNil(t, snapshot)
 	require.Equal(t, apiKeyAuthSnapshotVersion, snapshot.Version)
-	require.Equal(t, apiKeyAuthSnapshotVersion, snapshot.Version, "认证快照版本必须与当前常量一致")
+	require.GreaterOrEqual(t, snapshot.Version, 20, "v20 起认证快照携带分组长上下文、利润控制与 search/audio/video_model_prices 模型定价字段")
+	require.GreaterOrEqual(t, snapshot.Version, 21, "v21 起认证快照携带订阅重置方式")
+	require.GreaterOrEqual(t, snapshot.Version, 22, "v22 起认证快照携带分组免费 Fast 开关")
+	require.GreaterOrEqual(t, snapshot.Version, 26, "v26 起认证快照携带订阅实际成本倍率")
+	require.InDelta(t, 120, snapshot.Quota, 1e-12)
+	require.InDelta(t, 35.5, snapshot.QuotaUsed, 1e-12)
+	require.NotNil(t, snapshot.ExpiresAt)
+	require.Equal(t, apiKey.ExpiresAt.UTC(), snapshot.ExpiresAt.UTC())
+	require.InDelta(t, 8, snapshot.RateLimit5h, 1e-12)
+	require.InDelta(t, 20, snapshot.RateLimit1d, 1e-12)
+	require.InDelta(t, 80, snapshot.RateLimit7d, 1e-12)
+	require.NotNil(t, snapshot.Group)
+	require.Equal(t, SubscriptionTypeSubscription, snapshot.Group.SubscriptionType)
+	require.Equal(t, domain.SubscriptionResetTypeCalendar, snapshot.Group.SubscriptionResetType)
+	require.Equal(t, 7, snapshot.Group.SubscriptionConcurrency)
+	require.NotNil(t, snapshot.Group.DailyLimitUSD)
+	require.InDelta(t, 12.5, *snapshot.Group.DailyLimitUSD, 1e-12)
+	require.NotNil(t, snapshot.Group.WeeklyLimitUSD)
+	require.InDelta(t, 50, *snapshot.Group.WeeklyLimitUSD, 1e-12)
+	require.NotNil(t, snapshot.Group.MonthlyLimitUSD)
+	require.InDelta(t, 150, *snapshot.Group.MonthlyLimitUSD, 1e-12)
+	require.True(t, snapshot.Group.ForceOpenAIFast)
+	require.True(t, snapshot.Group.FreeOpenAIFast)
+	require.Equal(t, "high", snapshot.Group.MaxReasoningEffort)
+	require.Equal(t, "deny", snapshot.Group.MaxReasoningEffortOverLimit)
+	require.Equal(t, []ReasoningEffortMapping{{From: "xhigh", To: "high", MatchType: "prefix", Model: "gpt-5"}}, snapshot.Group.ReasoningEffortMappings)
+	require.NotNil(t, snapshot.Group.SubscriptionActualCostMultiplier)
+	require.InDelta(t, 0.4, *snapshot.Group.SubscriptionActualCostMultiplier, 1e-12)
 
 	// 模拟 L2 缓存的完整 JSON 往返（与 apiKeyCache.SetAuthCache/GetAuthCache 同构）。
 	payload, err := json.Marshal(&APIKeyAuthCacheEntry{Snapshot: snapshot})
 	require.NoError(t, err)
 	var restored APIKeyAuthCacheEntry
 	require.NoError(t, json.Unmarshal(payload, &restored))
+	require.NotNil(t, restored.Snapshot)
+	require.InDelta(t, 120, restored.Snapshot.Quota, 1e-12)
+	require.InDelta(t, 35.5, restored.Snapshot.QuotaUsed, 1e-12)
+	require.NotNil(t, restored.Snapshot.ExpiresAt)
+	require.Equal(t, apiKey.ExpiresAt.UTC(), restored.Snapshot.ExpiresAt.UTC())
+	require.InDelta(t, 8, restored.Snapshot.RateLimit5h, 1e-12)
+	require.InDelta(t, 20, restored.Snapshot.RateLimit1d, 1e-12)
+	require.InDelta(t, 80, restored.Snapshot.RateLimit7d, 1e-12)
+	require.NotNil(t, restored.Snapshot.Group)
+	require.True(t, restored.Snapshot.Group.ForceOpenAIFast)
+	require.True(t, restored.Snapshot.Group.FreeOpenAIFast)
+	require.Equal(t, "high", restored.Snapshot.Group.MaxReasoningEffort)
+	require.Equal(t, "deny", restored.Snapshot.Group.MaxReasoningEffortOverLimit)
+	require.Equal(t, []ReasoningEffortMapping{{From: "xhigh", To: "high", MatchType: "prefix", Model: "gpt-5"}}, restored.Snapshot.Group.ReasoningEffortMappings)
 
 	materialized, used, err := svc.applyAuthCacheEntry(apiKey.Key, &restored)
 	require.NoError(t, err)
 	require.True(t, used)
+	require.NotNil(t, materialized)
+	require.InDelta(t, 120, materialized.Quota, 1e-12)
+	require.InDelta(t, 35.5, materialized.QuotaUsed, 1e-12)
+	require.NotNil(t, materialized.ExpiresAt)
+	require.Equal(t, apiKey.ExpiresAt.UTC(), materialized.ExpiresAt.UTC())
+	require.InDelta(t, 8, materialized.RateLimit5h, 1e-12)
+	require.InDelta(t, 20, materialized.RateLimit1d, 1e-12)
+	require.InDelta(t, 80, materialized.RateLimit7d, 1e-12)
 	require.NotNil(t, materialized.Group)
 	require.True(t, materialized.Group.Hydrated)
+	require.Equal(t, SubscriptionTypeSubscription, materialized.Group.SubscriptionType)
+	require.Equal(t, 7, materialized.Group.SubscriptionConcurrency)
+	require.NotNil(t, materialized.Group.DailyLimitUSD)
+	require.InDelta(t, 12.5, *materialized.Group.DailyLimitUSD, 1e-12)
+	require.NotNil(t, materialized.Group.WeeklyLimitUSD)
+	require.InDelta(t, 50, *materialized.Group.WeeklyLimitUSD, 1e-12)
+	require.NotNil(t, materialized.Group.MonthlyLimitUSD)
+	require.InDelta(t, 150, *materialized.Group.MonthlyLimitUSD, 1e-12)
+	require.True(t, materialized.Group.ForceOpenAIFast)
+	require.True(t, materialized.Group.FreeOpenAIFast)
+	require.Equal(t, "high", materialized.Group.MaxReasoningEffort)
+	require.Equal(t, "deny", materialized.Group.MaxReasoningEffortOverLimit)
+	require.Equal(t, []ReasoningEffortMapping{{From: "xhigh", To: "high", MatchType: "prefix", Model: "gpt-5"}}, materialized.Group.ReasoningEffortMappings)
 	require.True(t, materialized.Group.ProfitControlEnabled)
 	require.InDelta(t, 0.2, materialized.Group.ProfitMinMargin, 1e-12)
 	require.InDelta(t, 0.05, materialized.Group.ProfitSafetyBuffer, 1e-12)

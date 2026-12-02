@@ -26,7 +26,7 @@ func TestAssignOrExtendSubscription_ExpiredDailyCardStartsNewOneTimeQuota(t *tes
 	}
 	subRepo := newSubscriptionUserSubRepoStub()
 	oldStart := time.Now().AddDate(0, 0, -3)
-	oldWindowStart := startOfDay(oldStart)
+	oldWindowStart := time.Date(oldStart.Year(), oldStart.Month(), oldStart.Day(), 0, 0, 0, 0, oldStart.Location())
 	subRepo.seed(&UserSubscription{
 		ID:                 100,
 		UserID:             200,
@@ -140,17 +140,20 @@ func TestCheckAndResetWindows_DailyCardDoesNotResetDailyUsage(t *testing.T) {
 	now := time.Date(2026, 7, 29, 12, 0, 0, 0, time.UTC)
 	startsAt := now.Add(-23 * time.Hour)
 	dailyWindowStart := now.Add(-25 * time.Hour)
+	activeParentWindowStart := now.Add(-12 * time.Hour)
 	repo := &dailyResetTrackingUserSubRepo{}
 	svc := NewSubscriptionService(groupRepoNoop{}, repo, nil, nil, nil)
 	svc.now = func() time.Time { return now }
 	sub := &UserSubscription{
-		ID:               1,
-		UserID:           10,
-		GroupID:          20,
-		StartsAt:         startsAt,
-		ExpiresAt:        startsAt.Add(24 * time.Hour),
-		DailyUsageUSD:    10,
-		DailyWindowStart: &dailyWindowStart,
+		ID:                 1,
+		UserID:             10,
+		GroupID:            20,
+		StartsAt:           startsAt,
+		ExpiresAt:          startsAt.Add(24 * time.Hour),
+		DailyUsageUSD:      10,
+		DailyWindowStart:   &dailyWindowStart,
+		WeeklyWindowStart:  &activeParentWindowStart,
+		MonthlyWindowStart: &activeParentWindowStart,
 	}
 
 	err := svc.CheckAndResetWindows(context.Background(), sub)
@@ -164,17 +167,20 @@ func TestCheckAndResetWindows_MultiDaySubscriptionStillResetsDailyUsage(t *testi
 	now := time.Date(2026, 7, 29, 12, 0, 0, 0, time.UTC)
 	startsAt := now.Add(-48 * time.Hour)
 	dailyWindowStart := now.Add(-25 * time.Hour)
+	activeParentWindowStart := now.Add(-12 * time.Hour)
 	repo := &dailyResetTrackingUserSubRepo{}
 	svc := NewSubscriptionService(groupRepoNoop{}, repo, nil, nil, nil)
 	svc.now = func() time.Time { return now }
 	sub := &UserSubscription{
-		ID:               1,
-		UserID:           10,
-		GroupID:          20,
-		StartsAt:         startsAt,
-		ExpiresAt:        startsAt.AddDate(0, 0, 4),
-		DailyUsageUSD:    10,
-		DailyWindowStart: &dailyWindowStart,
+		ID:                 1,
+		UserID:             10,
+		GroupID:            20,
+		StartsAt:           startsAt,
+		ExpiresAt:          startsAt.AddDate(0, 0, 4),
+		DailyUsageUSD:      10,
+		DailyWindowStart:   &dailyWindowStart,
+		WeeklyWindowStart:  &activeParentWindowStart,
+		MonthlyWindowStart: &activeParentWindowStart,
 	}
 
 	err := svc.CheckAndResetWindows(context.Background(), sub)
@@ -182,6 +188,8 @@ func TestCheckAndResetWindows_MultiDaySubscriptionStillResetsDailyUsage(t *testi
 	require.NoError(t, err)
 	require.True(t, repo.resetDailyCalled, "多日订阅仍应重置过期 daily window")
 	require.Equal(t, 0.0, sub.DailyUsageUSD)
+	require.NotNil(t, sub.DailyWindowStart)
+	require.Equal(t, dailyWindowStart.Add(24*time.Hour), *sub.DailyWindowStart, "request 模式应按 24 小时滚动")
 }
 
 func TestValidateAndCheckLimits_DailyCardDoesNotAllowSecondQuotaAfterMidnight(t *testing.T) {
@@ -191,11 +199,13 @@ func TestValidateAndCheckLimits_DailyCardDoesNotAllowSecondQuotaAfterMidnight(t 
 	activeParentWindowStart := now.Add(-12 * time.Hour)
 	dailyLimit := 10.0
 	sub := &UserSubscription{
-		Status:           SubscriptionStatusActive,
-		StartsAt:         start,
-		ExpiresAt:        start.Add(24 * time.Hour),
-		DailyWindowStart: &dailyWindowStart,
-		DailyUsageUSD:    dailyLimit + 0.01,
+		Status:             SubscriptionStatusActive,
+		StartsAt:           start,
+		ExpiresAt:          start.Add(24 * time.Hour),
+		DailyWindowStart:   &dailyWindowStart,
+		WeeklyWindowStart:  &activeParentWindowStart,
+		MonthlyWindowStart: &activeParentWindowStart,
+		DailyUsageUSD:      dailyLimit + 0.01,
 	}
 	group := &Group{
 		SubscriptionType: SubscriptionTypeSubscription,

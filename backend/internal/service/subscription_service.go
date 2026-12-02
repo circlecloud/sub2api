@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"math/rand/v2"
@@ -26,20 +28,22 @@ var MaxExpiresAt = time.Date(2099, 12, 31, 23, 59, 59, 0, time.UTC)
 const MaxValidityDays = 36500
 
 var (
-	ErrSubscriptionNotFound        = infraerrors.NotFound("SUBSCRIPTION_NOT_FOUND", "subscription not found")
-	ErrSubscriptionExpired         = infraerrors.Forbidden("SUBSCRIPTION_EXPIRED", "subscription has expired")
-	ErrSubscriptionSuspended       = infraerrors.Forbidden("SUBSCRIPTION_SUSPENDED", "subscription is suspended")
-	ErrSubscriptionAlreadyExists   = infraerrors.Conflict("SUBSCRIPTION_ALREADY_EXISTS", "subscription already exists for this user and group")
-	ErrSubscriptionAssignConflict  = infraerrors.Conflict("SUBSCRIPTION_ASSIGN_CONFLICT", "subscription exists but request conflicts with existing assignment semantics")
-	ErrSubscriptionNotRevoked      = infraerrors.Conflict("SUBSCRIPTION_NOT_REVOKED", "subscription is not revoked")
-	ErrSubscriptionRestoreConflict = infraerrors.Conflict("SUBSCRIPTION_RESTORE_CONFLICT", "subscription already exists for this user and group")
-	ErrGroupNotSubscriptionType    = infraerrors.BadRequest("GROUP_NOT_SUBSCRIPTION_TYPE", "group is not a subscription type")
-	ErrInvalidInput                = infraerrors.BadRequest("INVALID_INPUT", "at least one of resetDaily, resetWeekly, or resetMonthly must be true")
-	ErrDailyLimitExceeded          = infraerrors.TooManyRequests("DAILY_LIMIT_EXCEEDED", "daily usage limit exceeded")
-	ErrWeeklyLimitExceeded         = infraerrors.TooManyRequests("WEEKLY_LIMIT_EXCEEDED", "weekly usage limit exceeded")
-	ErrMonthlyLimitExceeded        = infraerrors.TooManyRequests("MONTHLY_LIMIT_EXCEEDED", "monthly usage limit exceeded")
-	ErrSubscriptionNilInput        = infraerrors.BadRequest("SUBSCRIPTION_NIL_INPUT", "subscription input cannot be nil")
-	ErrAdjustWouldExpire           = infraerrors.BadRequest("ADJUST_WOULD_EXPIRE", "adjustment would result in expired subscription (remaining days must be > 0)")
+	ErrSubscriptionNotFound          = infraerrors.NotFound("SUBSCRIPTION_NOT_FOUND", "subscription not found")
+	ErrSubscriptionExpired           = infraerrors.Forbidden("SUBSCRIPTION_EXPIRED", "subscription has expired")
+	ErrSubscriptionSuspended         = infraerrors.Forbidden("SUBSCRIPTION_SUSPENDED", "subscription is suspended")
+	ErrSubscriptionAlreadyExists     = infraerrors.Conflict("SUBSCRIPTION_ALREADY_EXISTS", "subscription already exists for this user and group")
+	ErrSubscriptionAssignConflict    = infraerrors.Conflict("SUBSCRIPTION_ASSIGN_CONFLICT", "subscription exists but request conflicts with existing assignment semantics")
+	ErrSubscriptionNotRevoked        = infraerrors.Conflict("SUBSCRIPTION_NOT_REVOKED", "subscription is not revoked")
+	ErrSubscriptionRestoreConflict   = infraerrors.Conflict("SUBSCRIPTION_RESTORE_CONFLICT", "subscription already exists for this user and group")
+	ErrGroupNotSubscriptionType      = infraerrors.BadRequest("GROUP_NOT_SUBSCRIPTION_TYPE", "group is not a subscription type")
+	ErrInvalidInput                  = infraerrors.BadRequest("INVALID_INPUT", "at least one of resetDaily, resetWeekly, or resetMonthly must be true")
+	ErrDailyLimitExceeded            = infraerrors.TooManyRequests("DAILY_LIMIT_EXCEEDED", "daily usage limit exceeded")
+	ErrWeeklyLimitExceeded           = infraerrors.TooManyRequests("WEEKLY_LIMIT_EXCEEDED", "weekly usage limit exceeded")
+	ErrMonthlyLimitExceeded          = infraerrors.TooManyRequests("MONTHLY_LIMIT_EXCEEDED", "monthly usage limit exceeded")
+	ErrSubscriptionNilInput          = infraerrors.BadRequest("SUBSCRIPTION_NIL_INPUT", "subscription input cannot be nil")
+	ErrAdjustWouldExpire             = infraerrors.BadRequest("ADJUST_WOULD_EXPIRE", "adjustment would result in expired subscription (remaining days must be > 0)")
+	ErrInvalidSubscriptionExpiry     = infraerrors.BadRequest("INVALID_SUBSCRIPTION_EXPIRES_AT", "subscription expires_at must be a valid timestamp not later than 2099-12-31T23:59:59Z")
+	ErrSubscriptionBatchFilterNeeded = infraerrors.BadRequest("SUBSCRIPTION_BATCH_FILTER_REQUIRED", "at least one batch filter must be provided")
 )
 
 // SubscriptionService 订阅服务
@@ -48,6 +52,11 @@ type SubscriptionService struct {
 	userSubRepo         UserSubscriptionRepository
 	billingCacheService *BillingCacheService
 	entClient           *dbent.Client
+
+	userRepo             UserRepository
+	settingService       *SettingService
+	authCacheInvalidator APIKeyAuthCacheInvalidator
+	redeemRepo           RedeemCodeRepository
 
 	// L1 缓存：加速中间件热路径的订阅查询
 	subCacheL1     *ristretto.Cache
@@ -59,14 +68,65 @@ type SubscriptionService struct {
 	now              func() time.Time
 }
 
+type SubscriptionServiceOption func(*SubscriptionService)
+
+func WithSubscriptionConcurrencyDependencies(userRepo UserRepository, settingService *SettingService, authInvalidator APIKeyAuthCacheInvalidator, redeemRepos ...RedeemCodeRepository) SubscriptionServiceOption {
+	return func(s *SubscriptionService) {
+		s.userRepo = userRepo
+		s.settingService = settingService
+		s.authCacheInvalidator = authInvalidator
+		if len(redeemRepos) > 0 {
+			s.redeemRepo = redeemRepos[0]
+		}
+	}
+}
+
+type SubscriptionConcurrencyAdjustmentOption func(*subscriptionConcurrencyAdjustmentConfig)
+
+type subscriptionConcurrencyAdjustmentConfig struct {
+	groupIDs []int64
+	reason   string
+}
+
+func newSubscriptionConcurrencyAdjustmentConfig(opts ...SubscriptionConcurrencyAdjustmentOption) subscriptionConcurrencyAdjustmentConfig {
+	cfg := subscriptionConcurrencyAdjustmentConfig{}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return cfg
+}
+
+func WithExpiredSubscriptionGroups(groupIDs ...int64) SubscriptionConcurrencyAdjustmentOption {
+	return func(cfg *subscriptionConcurrencyAdjustmentConfig) {
+		cfg.reason = "expired"
+		cfg.groupIDs = append(cfg.groupIDs, groupIDs...)
+	}
+}
+
+func WithSubscriptionConcurrencySource(groupID int64, reason string) SubscriptionConcurrencyAdjustmentOption {
+	return func(cfg *subscriptionConcurrencyAdjustmentConfig) {
+		cfg.reason = strings.ToLower(strings.TrimSpace(reason))
+		if groupID != 0 {
+			cfg.groupIDs = append(cfg.groupIDs, groupID)
+		}
+	}
+}
+
 // NewSubscriptionService 创建订阅服务
-func NewSubscriptionService(groupRepo GroupRepository, userSubRepo UserSubscriptionRepository, billingCacheService *BillingCacheService, entClient *dbent.Client, cfg *config.Config) *SubscriptionService {
+func NewSubscriptionService(groupRepo GroupRepository, userSubRepo UserSubscriptionRepository, billingCacheService *BillingCacheService, entClient *dbent.Client, cfg *config.Config, opts ...SubscriptionServiceOption) *SubscriptionService {
 	svc := &SubscriptionService{
 		groupRepo:           groupRepo,
 		userSubRepo:         userSubRepo,
 		billingCacheService: billingCacheService,
 		entClient:           entClient,
 		now:                 time.Now,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(svc)
+		}
 	}
 	svc.initSubCache(cfg)
 	svc.initMaintenanceQueue(cfg)
@@ -190,6 +250,248 @@ func (s *SubscriptionService) invalidateSubscriptionCaches(userID, groupID int64
 	return nil
 }
 
+func (s *SubscriptionService) invalidateSubscription(ctx context.Context, userID, groupID int64) {
+	if err := s.invalidateSubscriptionCaches(userID, groupID); err != nil {
+		log.Printf("[SubscriptionCache] Invalidate subscription caches failed: user_id=%d group_id=%d err=%v", userID, groupID, err)
+	}
+}
+
+func (s *SubscriptionService) RecalculateUserConcurrency(ctx context.Context, userID int64, opts ...SubscriptionConcurrencyAdjustmentOption) error {
+	if s == nil || s.userRepo == nil || s.userSubRepo == nil {
+		return nil
+	}
+
+	user, err := s.userRepo.GetByID(ctx, userID)
+	if err != nil {
+		return err
+	}
+
+	subs, err := s.userSubRepo.ListActiveByUserID(ctx, userID)
+	if err != nil {
+		return err
+	}
+
+	target := 0
+	targetGroupName := ""
+	for i := range subs {
+		group := subs[i].Group
+		if group == nil || group.ID != subs[i].GroupID {
+			if s.groupRepo == nil {
+				continue
+			}
+			group, err = s.groupRepo.GetByID(ctx, subs[i].GroupID)
+			if err != nil {
+				return err
+			}
+		}
+		if group != nil && group.SubscriptionConcurrencyValue() > target {
+			target = group.SubscriptionConcurrencyValue()
+			targetGroupName = strings.TrimSpace(group.Name)
+		}
+	}
+	if target <= 0 {
+		if s.settingService != nil {
+			target = s.settingService.GetDefaultConcurrency(ctx)
+		}
+	}
+
+	delta := target - user.Concurrency
+	if delta == 0 {
+		return nil
+	}
+	if err := s.userRepo.UpdateConcurrency(ctx, userID, delta); err != nil {
+		return err
+	}
+	if s.authCacheInvalidator != nil {
+		s.authCacheInvalidator.InvalidateAuthCacheByUserID(ctx, userID)
+	}
+	s.recordSystemConcurrencyAdjustment(ctx, userID, delta, s.subscriptionConcurrencyAdjustmentNote(ctx, delta, targetGroupName, opts...))
+	return nil
+}
+
+func (s *SubscriptionService) recalculateUserConcurrencyBestEffort(ctx context.Context, userID int64, opts ...SubscriptionConcurrencyAdjustmentOption) {
+	if s == nil || s.userRepo == nil {
+		return
+	}
+	if err := s.RecalculateUserConcurrency(ctx, userID, opts...); err != nil {
+		log.Printf("[SubscriptionConcurrency] Recalculate user concurrency failed: user_id=%d err=%v", userID, err)
+	}
+}
+
+func (s *SubscriptionService) subscriptionConcurrencyAdjustmentNote(ctx context.Context, delta int, targetGroupName string, opts ...SubscriptionConcurrencyAdjustmentOption) string {
+	const fallback = "订阅调整"
+	if delta > 0 {
+		if targetGroupName != "" {
+			return "订阅: " + targetGroupName
+		}
+		return fallback
+	}
+
+	cfg := newSubscriptionConcurrencyAdjustmentConfig(opts...)
+	if len(cfg.groupIDs) == 0 || cfg.reason == "" {
+		return fallback
+	}
+
+	suffix := ""
+	switch cfg.reason {
+	case "expired":
+		suffix = "订阅到期"
+	case "revoked":
+		suffix = "订阅撤销"
+	case "shortened":
+		suffix = "订阅缩短"
+	default:
+		return fallback
+	}
+
+	name := s.subscriptionConcurrencySourceGroupName(ctx, cfg.groupIDs)
+	if name == "" {
+		return fallback
+	}
+	return suffix + ": " + name
+}
+
+func (s *SubscriptionService) subscriptionConcurrencySourceGroupName(ctx context.Context, groupIDs []int64) string {
+	if s == nil || s.groupRepo == nil {
+		return ""
+	}
+	bestConcurrency := -1
+	bestName := ""
+	seen := make(map[int64]struct{}, len(groupIDs))
+	for _, groupID := range groupIDs {
+		if groupID == 0 {
+			continue
+		}
+		if _, ok := seen[groupID]; ok {
+			continue
+		}
+		seen[groupID] = struct{}{}
+		group, err := s.groupRepo.GetByID(ctx, groupID)
+		if err != nil {
+			log.Printf("[SubscriptionConcurrency] Load source group failed: group_id=%d err=%v", groupID, err)
+			continue
+		}
+		if group == nil || strings.TrimSpace(group.Name) == "" {
+			continue
+		}
+		if group.SubscriptionConcurrencyValue() > bestConcurrency {
+			bestConcurrency = group.SubscriptionConcurrencyValue()
+			bestName = strings.TrimSpace(group.Name)
+		}
+	}
+	return bestName
+}
+
+func (s *SubscriptionService) recordSystemConcurrencyAdjustment(ctx context.Context, userID int64, delta int, note string) {
+	if s == nil || s.redeemRepo == nil || delta == 0 {
+		return
+	}
+	now := time.Now()
+	usedBy := userID
+	code := "SC-" + strconv.FormatInt(userID, 36) + "-" + strconv.FormatInt(now.UnixNano(), 36)
+	if err := s.redeemRepo.Create(ctx, &RedeemCode{
+		Code:   code,
+		Type:   AdjustmentTypeSystemConcurrency,
+		Value:  float64(delta),
+		Status: StatusUsed,
+		UsedBy: &usedBy,
+		UsedAt: &now,
+		Notes:  note,
+	}); err != nil {
+		log.Printf("[SubscriptionConcurrency] Record system concurrency adjustment failed: user_id=%d delta=%d err=%v", userID, delta, err)
+	}
+}
+
+const subscriptionDurationAdjustmentSchema = "subscription_duration_adjustment/v1"
+
+// subscriptionDurationAdjustmentNote records administrator-originated subscription expiry changes.
+type subscriptionDurationAdjustmentNote struct {
+	Schema            string    `json:"schema"`
+	Event             string    `json:"event"`
+	Source            string    `json:"source"`
+	GroupID           int64     `json:"group_id"`
+	AdjustedDays      float64   `json:"adjusted_days"`
+	PreviousExpiresAt time.Time `json:"previous_expires_at"`
+	NewExpiresAt      time.Time `json:"new_expires_at"`
+	OccurredAt        time.Time `json:"occurred_at"`
+}
+
+func (s *SubscriptionService) recordAdminSubscriptionDurationAdjustment(ctx context.Context, sub *UserSubscription, adjustedDays float64, previousExpiresAt, newExpiresAt time.Time) {
+	if s == nil || s.redeemRepo == nil || sub == nil || adjustedDays == 0 {
+		return
+	}
+	now := time.Now()
+	usedBy := sub.UserID
+	groupID := sub.GroupID
+	redeemType := RedeemTypeSubscription
+	if adjustedDays < 0 {
+		redeemType = RedeemTypeSubscriptionDeduct
+	}
+	note := subscriptionDurationAdjustmentNote{
+		Schema:            subscriptionDurationAdjustmentSchema,
+		Event:             "admin_adjustment",
+		Source:            "admin",
+		GroupID:           groupID,
+		AdjustedDays:      adjustedDays,
+		PreviousExpiresAt: previousExpiresAt.UTC(),
+		NewExpiresAt:      newExpiresAt.UTC(),
+		OccurredAt:        now.UTC(),
+	}
+	payload, err := json.Marshal(note)
+	if err != nil {
+		log.Printf("[Subscription] Marshal admin subscription duration adjustment note failed: subscription_id=%d user_id=%d adjusted_days=%f err=%v", sub.ID, sub.UserID, adjustedDays, err)
+		return
+	}
+	code := "AS-" + strconv.FormatInt(sub.UserID, 36) + "-" + strconv.FormatInt(now.UnixNano(), 36)
+	if err := s.redeemRepo.Create(ctx, &RedeemCode{
+		Code:    code,
+		Type:    redeemType,
+		Value:   adjustedDays,
+		Status:  StatusUsed,
+		UsedBy:  &usedBy,
+		UsedAt:  &now,
+		Notes:   string(payload),
+		GroupID: &groupID,
+	}); err != nil {
+		log.Printf("[Subscription] Record admin subscription duration adjustment failed: subscription_id=%d user_id=%d adjusted_days=%f err=%v", sub.ID, sub.UserID, adjustedDays, err)
+	}
+}
+
+func (s *SubscriptionService) recordAdminSubscriptionAssignment(ctx context.Context, sub *UserSubscription) {
+	if sub == nil || sub.StartsAt.IsZero() || sub.ExpiresAt.IsZero() || !sub.ExpiresAt.After(sub.StartsAt) {
+		return
+	}
+	adjustedDays := sub.ExpiresAt.Sub(sub.StartsAt).Hours() / 24
+	s.recordAdminSubscriptionDurationAdjustment(ctx, sub, adjustedDays, sub.StartsAt, sub.ExpiresAt)
+}
+
+func (s *SubscriptionService) recordAdminSubscriptionRevocation(ctx context.Context, sub *UserSubscription, revokedAt time.Time) {
+	if sub == nil || sub.ExpiresAt.IsZero() || revokedAt.IsZero() || !sub.ExpiresAt.After(revokedAt) {
+		return
+	}
+	adjustedDays := revokedAt.Sub(sub.ExpiresAt).Hours() / 24
+	s.recordAdminSubscriptionDurationAdjustment(ctx, sub, adjustedDays, sub.ExpiresAt, revokedAt)
+}
+
+func (s *SubscriptionService) recalculateSubscriptionTargets(ctx context.Context, targets map[subscriptionCacheTarget]struct{}) error {
+	if len(targets) == 0 {
+		return nil
+	}
+	seen := make(map[int64]struct{}, len(targets))
+	var errs []error
+	for target := range targets {
+		if _, ok := seen[target.UserID]; ok {
+			continue
+		}
+		seen[target.UserID] = struct{}{}
+		if err := s.RecalculateUserConcurrency(ctx, target.UserID); err != nil {
+			log.Printf("[SubscriptionConcurrency] Recalculate user concurrency failed: user_id=%d err=%v", target.UserID, err)
+			errs = append(errs, fmt.Errorf("user %d: %w", target.UserID, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // AssignSubscriptionInput 分配订阅输入
 type AssignSubscriptionInput struct {
 	UserID       int64
@@ -201,10 +503,14 @@ type AssignSubscriptionInput struct {
 
 // AssignSubscription 分配订阅给用户（不允许重复分配）
 func (s *SubscriptionService) AssignSubscription(ctx context.Context, input *AssignSubscriptionInput) (*UserSubscription, error) {
+	if input == nil {
+		return nil, ErrSubscriptionNilInput
+	}
 	sub, _, err := s.assignSubscriptionWithReuse(ctx, input)
 	if err != nil {
 		return nil, err
 	}
+	s.recalculateUserConcurrencyBestEffort(ctx, input.UserID)
 	return sub, nil
 }
 
@@ -219,6 +525,10 @@ func (s *SubscriptionService) AssignOrExtendSubscription(ctx context.Context, in
 }
 
 func (s *SubscriptionService) assignOrExtendSubscription(ctx context.Context, input *AssignSubscriptionInput, deferCacheInvalidation bool) (*UserSubscription, bool, error) {
+	if input == nil {
+		return nil, false, ErrSubscriptionNilInput
+	}
+	operationAt := s.currentTime()
 	// 检查分组是否存在且为订阅类型
 	group, err := s.groupRepo.GetByID(ctx, input.GroupID)
 	if err != nil {
@@ -226,13 +536,6 @@ func (s *SubscriptionService) assignOrExtendSubscription(ctx context.Context, in
 	}
 	if !group.IsSubscriptionType() {
 		return nil, false, ErrGroupNotSubscriptionType
-	}
-
-	// 查询是否已有订阅
-	existingSub, err := s.userSubRepo.GetByUserIDAndGroupID(ctx, input.UserID, input.GroupID)
-	if err != nil {
-		// 不存在记录是正常情况，其他错误需要返回
-		existingSub = nil
 	}
 
 	validityDays := input.ValidityDays
@@ -243,48 +546,85 @@ func (s *SubscriptionService) assignOrExtendSubscription(ctx context.Context, in
 		validityDays = MaxValidityDays
 	}
 
-	// 已有订阅，执行续期（在事务中完成所有更新）
+	// 外部事务内的初始查询使用行锁；无事务时先做普通查询，
+	// 续期 helper 会在自己的事务内按 ID 重新加锁读取最新行。
+	execCtx := ctx
+	var existingSub *UserSubscription
+	if dbent.TxFromContext(execCtx) != nil {
+		existingSub, err = s.userSubRepo.GetByUserIDAndGroupIDForUpdate(execCtx, input.UserID, input.GroupID)
+	} else {
+		existingSub, err = s.userSubRepo.GetByUserIDAndGroupID(execCtx, input.UserID, input.GroupID)
+	}
+	if err != nil {
+		if !errors.Is(err, ErrSubscriptionNotFound) {
+			return nil, false, err
+		}
+		existingSub = nil
+	}
+
+	// 已有订阅，执行续期；外部事务会被复用，无外部事务时由 helper 管理事务。
 	if existingSub != nil {
-		if err := s.updateExistingSubscriptionTerm(ctx, existingSub.ID, validityDays, input.Notes, false); err != nil {
+		if err := s.updateExistingSubscriptionTerm(execCtx, existingSub.ID, group, validityDays, input.Notes, false, operationAt); err != nil {
 			return nil, false, err
 		}
 
 		// 失效订阅缓存
-		s.maybeInvalidateAssignmentCaches(input.UserID, input.GroupID, deferCacheInvalidation)
+		s.maybeInvalidateAssignmentCaches(ctx, input.UserID, input.GroupID, deferCacheInvalidation)
+		s.recalculateUserConcurrencyBestEffort(ctx, input.UserID)
 
 		// 返回更新后的订阅
-		sub, err := s.userSubRepo.GetByID(ctx, existingSub.ID)
+		sub, err := s.userSubRepo.GetByID(execCtx, existingSub.ID)
 		return sub, true, err // true 表示是续期
 	}
 
-	// 没有订阅，创建新订阅
-	sub, err := s.createSubscription(ctx, input)
+	// 没有订阅，创建新订阅；支付履约/兑换路径传入的外部事务保持原子性。
+	sub, err := s.createSubscription(execCtx, input, group, operationAt)
 	if err != nil {
 		return nil, false, err
 	}
 
 	// 失效订阅缓存
-	s.maybeInvalidateAssignmentCaches(input.UserID, input.GroupID, deferCacheInvalidation)
+	s.maybeInvalidateAssignmentCaches(ctx, input.UserID, input.GroupID, deferCacheInvalidation)
+	s.recalculateUserConcurrencyBestEffort(ctx, input.UserID)
 
 	return sub, false, nil // false 表示是新建
 }
 
-func (s *SubscriptionService) maybeInvalidateAssignmentCaches(userID, groupID int64, deferred bool) {
-	// Payment fulfillment owns an outer transaction and performs a synchronous
-	// invalidation after commit. Invalidating inside that transaction can reload
-	// the pre-commit subscription into cache.
+func (s *SubscriptionService) maybeInvalidateAssignmentCaches(ctx context.Context, userID, groupID int64, deferred bool) {
+	// Outer transaction owners (payment fulfillment and redeem) perform a
+	// synchronous invalidation after commit. Invalidating inside their
+	// transactions can reload the pre-commit subscription into cache.
 	if deferred {
 		return
 	}
+	s.invalidateSubscription(ctx, userID, groupID)
+}
 
-	s.InvalidateSubCache(userID, groupID)
-	if s.billingCacheService != nil {
-		go func() {
-			cacheCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			_ = s.billingCacheService.InvalidateSubscription(cacheCtx, userID, groupID)
-		}()
+func (s *SubscriptionService) withSubscriptionUpdateTx(ctx context.Context, update func(context.Context) error) error {
+	if dbent.TxFromContext(ctx) != nil || s.entClient == nil {
+		return update(ctx)
 	}
+
+	tx, err := s.entClient.Tx(ctx)
+	if err != nil {
+		return fmt.Errorf("begin subscription update transaction: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+
+	execCtx := dbent.NewTxContext(ctx, tx)
+	if err := update(execCtx); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit subscription update transaction: %w", err)
+	}
+	committed = true
+	return nil
 }
 
 func (s *SubscriptionService) updateExistingSubscriptionTerm(
@@ -294,8 +634,8 @@ func (s *SubscriptionService) updateExistingSubscriptionTerm(
 	notes string,
 	assignmentSemantics bool,
 ) error {
-	return s.withSubscriptionUpdateTx(ctx, func(txCtx context.Context) error {
-		existingSub, err := s.userSubRepo.GetByIDForUpdate(txCtx, subscriptionID)
+	return s.withSubscriptionUpdateTx(ctx, func(execCtx context.Context) error {
+		existingSub, err := s.userSubRepo.GetByIDForUpdate(execCtx, subscriptionID)
 		if err != nil {
 			return fmt.Errorf("lock subscription for renewal: %w", err)
 		}
@@ -325,58 +665,28 @@ func (s *SubscriptionService) updateExistingSubscriptionTerm(
 
 		if isExpired {
 			renewed := renewedSubscriptionTerm(existingSub, notes, now, newExpiresAt)
-			if err := s.userSubRepo.Update(txCtx, renewed); err != nil {
+			if err := s.userSubRepo.Update(execCtx, renewed); err != nil {
 				return fmt.Errorf("renew expired subscription: %w", err)
 			}
 			return nil
 		}
 
-		// 更新过期时间
-		if err := s.userSubRepo.ExtendExpiry(txCtx, existingSub.ID, newExpiresAt); err != nil {
+		// 未到期续费只延长到期时间/恢复状态/追加备注，不重置用量窗口。
+		if err := s.userSubRepo.ExtendExpiry(execCtx, existingSub.ID, newExpiresAt); err != nil {
 			return fmt.Errorf("extend subscription: %w", err)
 		}
-
-		// 如果订阅被暂停，恢复为 active 状态
 		if existingSub.Status != SubscriptionStatusActive {
-			if err := s.userSubRepo.UpdateStatus(txCtx, existingSub.ID, SubscriptionStatusActive); err != nil {
+			if err := s.userSubRepo.UpdateStatus(execCtx, existingSub.ID, SubscriptionStatusActive); err != nil {
 				return fmt.Errorf("update subscription status: %w", err)
 			}
 		}
-
-		// 追加备注
 		if notes != "" {
-			if err := s.userSubRepo.UpdateNotes(txCtx, existingSub.ID, appendSubscriptionNotes(existingSub.Notes, notes)); err != nil {
+			if err := s.userSubRepo.UpdateNotes(execCtx, existingSub.ID, appendSubscriptionNotes(existingSub.Notes, notes)); err != nil {
 				return fmt.Errorf("update subscription notes: %w", err)
 			}
 		}
-
 		return nil
 	})
-}
-
-func (s *SubscriptionService) withSubscriptionUpdateTx(ctx context.Context, fn func(context.Context) error) error {
-	if dbent.TxFromContext(ctx) != nil {
-		return fn(ctx)
-	}
-	if s.entClient == nil {
-		return fn(ctx)
-	}
-
-	tx, err := s.entClient.Tx(ctx)
-	if err != nil {
-		return fmt.Errorf("begin transaction: %w", err)
-	}
-	txCtx := dbent.NewTxContext(ctx, tx)
-
-	if err := fn(txCtx); err != nil {
-		_ = tx.Rollback()
-		return err
-	}
-
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit transaction: %w", err)
-	}
-	return nil
 }
 
 func renewedSubscriptionTerm(existingSub *UserSubscription, notes string, startsAt, expiresAt time.Time) *UserSubscription {
@@ -408,7 +718,10 @@ func appendSubscriptionNotes(existingNotes, newNotes string) string {
 }
 
 // createSubscription 创建新订阅（内部方法）
-func (s *SubscriptionService) createSubscription(ctx context.Context, input *AssignSubscriptionInput) (*UserSubscription, error) {
+func (s *SubscriptionService) createSubscription(ctx context.Context, input *AssignSubscriptionInput, group *Group, now time.Time) (*UserSubscription, error) {
+	if input == nil {
+		return nil, ErrSubscriptionNilInput
+	}
 	validityDays := input.ValidityDays
 	if validityDays <= 0 {
 		validityDays = 30
@@ -469,6 +782,9 @@ type BulkAssignResult struct {
 
 // BulkAssignSubscription 批量分配订阅
 func (s *SubscriptionService) BulkAssignSubscription(ctx context.Context, input *BulkAssignSubscriptionInput) (*BulkAssignResult, error) {
+	if input == nil {
+		return nil, ErrSubscriptionNilInput
+	}
 	result := &BulkAssignResult{
 		Subscriptions: make([]UserSubscription, 0),
 		Errors:        make([]string, 0),
@@ -488,6 +804,7 @@ func (s *SubscriptionService) BulkAssignSubscription(ctx context.Context, input 
 			result.Errors = append(result.Errors, fmt.Sprintf("user %d: %v", userID, err))
 			result.Statuses[userID] = "failed"
 		} else {
+			s.recalculateUserConcurrencyBestEffort(ctx, userID)
 			result.SuccessCount++
 			result.Subscriptions = append(result.Subscriptions, *sub)
 			if reused {
@@ -504,6 +821,10 @@ func (s *SubscriptionService) BulkAssignSubscription(ctx context.Context, input 
 }
 
 func (s *SubscriptionService) assignSubscriptionWithReuse(ctx context.Context, input *AssignSubscriptionInput) (*UserSubscription, bool, error) {
+	if input == nil {
+		return nil, false, ErrSubscriptionNilInput
+	}
+	operationAt := s.currentTime()
 	// 检查分组是否存在且为订阅类型
 	group, err := s.groupRepo.GetByID(ctx, input.GroupID)
 	if err != nil {
@@ -530,7 +851,7 @@ func (s *SubscriptionService) assignSubscriptionWithReuse(ctx context.Context, i
 			if err := s.updateExistingSubscriptionTerm(ctx, sub.ID, validityDays, input.Notes, true); err != nil {
 				return nil, false, err
 			}
-			s.maybeInvalidateAssignmentCaches(input.UserID, input.GroupID, false)
+			s.maybeInvalidateAssignmentCaches(ctx, input.UserID, input.GroupID, false)
 			renewed, getErr := s.userSubRepo.GetByID(ctx, sub.ID)
 			return renewed, true, getErr
 		}
@@ -544,19 +865,25 @@ func (s *SubscriptionService) assignSubscriptionWithReuse(ctx context.Context, i
 
 	sub, err := s.createSubscription(ctx, input)
 	if err != nil {
+		if errors.Is(err, ErrSubscriptionAlreadyExists) {
+			existing, getErr := s.userSubRepo.GetByUserIDAndGroupID(ctx, input.UserID, input.GroupID)
+			if getErr != nil {
+				return nil, false, err
+			}
+			if conflictReason, conflict := detectAssignSemanticConflict(existing, input); conflict {
+				return nil, false, ErrSubscriptionAssignConflict.WithMetadata(map[string]string{
+					"conflict_reason": conflictReason,
+				})
+			}
+			return existing, true, nil
+		}
 		return nil, false, err
 	}
 
+	s.recordAdminSubscriptionAssignment(ctx, sub)
+
 	// 失效订阅缓存
-	s.InvalidateSubCache(input.UserID, input.GroupID)
-	if s.billingCacheService != nil {
-		userID, groupID := input.UserID, input.GroupID
-		go func() {
-			cacheCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			_ = s.billingCacheService.InvalidateSubscription(cacheCtx, userID, groupID)
-		}()
-	}
+	s.invalidateSubscription(ctx, input.UserID, input.GroupID)
 
 	return sub, false, nil
 }
@@ -596,6 +923,30 @@ func normalizeAssignValidityDays(days int) int {
 	return days
 }
 
+// ExpireSubscriptionNow 将订阅到期时间扣减到当前时刻，并标记为 expired。
+func (s *SubscriptionService) ExpireSubscriptionNow(ctx context.Context, subscriptionID int64) (*UserSubscription, error) {
+	sub, err := s.userSubRepo.GetByID(ctx, subscriptionID)
+	if err != nil {
+		return nil, ErrSubscriptionNotFound
+	}
+
+	now := time.Now()
+	if err := s.userSubRepo.ExtendExpiry(ctx, subscriptionID, now); err != nil {
+		return nil, err
+	}
+	if sub.Status != SubscriptionStatusSuspended && sub.Status != SubscriptionStatusExpired {
+		if err := s.userSubRepo.UpdateStatus(ctx, subscriptionID, SubscriptionStatusExpired); err != nil {
+			return nil, err
+		}
+	}
+
+	// 失效订阅缓存
+	s.invalidateSubscription(ctx, sub.UserID, sub.GroupID)
+	s.recalculateUserConcurrencyBestEffort(ctx, sub.UserID, WithSubscriptionConcurrencySource(sub.GroupID, "expired"))
+
+	return s.userSubRepo.GetByID(ctx, subscriptionID)
+}
+
 // RevokeSubscription 撤销订阅
 func (s *SubscriptionService) RevokeSubscription(ctx context.Context, subscriptionID int64) error {
 	// 先获取订阅信息用于失效缓存
@@ -604,14 +955,16 @@ func (s *SubscriptionService) RevokeSubscription(ctx context.Context, subscripti
 		return err
 	}
 
+	revokedAt := time.Now()
 	if err := s.userSubRepo.Delete(ctx, subscriptionID); err != nil {
 		return err
 	}
+	s.recordAdminSubscriptionRevocation(ctx, sub, revokedAt)
 
 	if err := s.invalidateSubscriptionCaches(sub.UserID, sub.GroupID); err != nil {
 		return err
 	}
-
+	s.recalculateUserConcurrencyBestEffort(ctx, sub.UserID, WithSubscriptionConcurrencySource(sub.GroupID, "revoked"))
 	return nil
 }
 
@@ -652,6 +1005,7 @@ func (s *SubscriptionService) RestoreSubscription(ctx context.Context, subscript
 
 // ExtendSubscription 调整订阅时长（正数延长，负数缩短）
 func (s *SubscriptionService) ExtendSubscription(ctx context.Context, subscriptionID int64, days int) (*UserSubscription, error) {
+	var previousExpiresAt, newExpiresAt time.Time
 	err := s.withSubscriptionUpdateTx(ctx, func(txCtx context.Context) error {
 		// Lock the row before reading its expiry. Without this lock, concurrent
 		// adjustments can both calculate from the same stale expiry and lose one
@@ -680,8 +1034,8 @@ func (s *SubscriptionService) ExtendSubscription(ctx context.Context, subscripti
 			return infraerrors.BadRequest("CANNOT_SHORTEN_EXPIRED", "cannot shorten an expired subscription")
 		}
 
-		// 计算新的过期时间
-		var newExpiresAt time.Time
+		// 计算新的过期时间，并保留行锁内的快照用于调整记录。
+		previousExpiresAt = sub.ExpiresAt
 		if isExpired {
 			// 已过期：从当前时间开始增加天数
 			newExpiresAt = now.AddDate(0, 0, days)
@@ -719,24 +1073,267 @@ func (s *SubscriptionService) ExtendSubscription(ctx context.Context, subscripti
 	if err != nil {
 		return nil, err
 	}
+	s.recordAdminSubscriptionDurationAdjustment(ctx, sub, float64(days), previousExpiresAt, newExpiresAt)
 
 	// 失效订阅缓存
-	s.InvalidateSubCache(sub.UserID, sub.GroupID)
-	if s.billingCacheService != nil {
-		userID, groupID := sub.UserID, sub.GroupID
-		go func() {
-			cacheCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			_ = s.billingCacheService.InvalidateSubscription(cacheCtx, userID, groupID)
-		}()
-	}
+	s.invalidateSubscription(ctx, sub.UserID, sub.GroupID)
+	s.recalculateUserConcurrencyBestEffort(ctx, sub.UserID)
 
 	return sub, nil
 }
 
+// SetSubscriptionExpiry directly updates a subscription expiry timestamp.
+func (s *SubscriptionService) SetSubscriptionExpiry(ctx context.Context, subscriptionID int64, expiresAt time.Time) (*UserSubscription, error) {
+	if expiresAt.IsZero() || expiresAt.After(MaxExpiresAt) {
+		return nil, ErrInvalidSubscriptionExpiry
+	}
+
+	sub, err := s.userSubRepo.GetByID(ctx, subscriptionID)
+	if err != nil {
+		return nil, ErrSubscriptionNotFound
+	}
+
+	expiresAt = expiresAt.UTC()
+	previousExpiresAt := sub.ExpiresAt
+	if err := s.userSubRepo.ExtendExpiry(ctx, subscriptionID, expiresAt); err != nil {
+		return nil, err
+	}
+
+	targetStatus := SubscriptionStatusExpired
+	if expiresAt.After(time.Now()) {
+		targetStatus = SubscriptionStatusActive
+	}
+	desiredStatus := desiredSubscriptionStatusAfterExpiryUpdate(sub.Status, targetStatus)
+	if sub.Status != desiredStatus {
+		if err := s.userSubRepo.UpdateStatus(ctx, subscriptionID, desiredStatus); err != nil {
+			return nil, err
+		}
+	}
+
+	adjustedDays := expiresAt.Sub(previousExpiresAt).Hours() / 24
+	s.recordAdminSubscriptionDurationAdjustment(ctx, sub, adjustedDays, previousExpiresAt, expiresAt)
+
+	s.invalidateSubscription(ctx, sub.UserID, sub.GroupID)
+	s.recalculateUserConcurrencyBestEffort(ctx, sub.UserID)
+
+	return s.userSubRepo.GetByID(ctx, subscriptionID)
+}
+
+// SubscriptionBatchFilter describes the current list filter selection for batch operations.
+type SubscriptionBatchFilter struct {
+	UserID   *int64
+	GroupID  *int64
+	Status   string
+	Platform string
+}
+
+func (f SubscriptionBatchFilter) normalized() SubscriptionBatchFilter {
+	f.Status = strings.TrimSpace(strings.ToLower(f.Status))
+	f.Platform = strings.TrimSpace(strings.ToLower(f.Platform))
+	return f
+}
+
+func (f SubscriptionBatchFilter) HasCriteria() bool {
+	return f.UserID != nil || f.GroupID != nil || strings.TrimSpace(f.Status) != "" || strings.TrimSpace(f.Platform) != ""
+}
+
+// BulkSetSubscriptionExpiryResult 表示按当前筛选结果统一设置订阅到期时间的结果。
+type BulkSetSubscriptionExpiryResult struct {
+	ExpiresAt    time.Time
+	Status       string
+	UpdatedCount int
+}
+
+// BulkRevokeSubscriptionsResult 表示按当前筛选结果批量删除订阅的结果。
+type BulkRevokeSubscriptionsResult struct {
+	DeletedCount int
+}
+
+type subscriptionCacheTarget struct {
+	UserID  int64
+	GroupID int64
+}
+
+func (s *SubscriptionService) listAllFilteredSubscriptions(ctx context.Context, filter SubscriptionBatchFilter) ([]UserSubscription, error) {
+	filter = filter.normalized()
+	if !filter.HasCriteria() {
+		return nil, ErrSubscriptionBatchFilterNeeded
+	}
+
+	const pageSize = 100
+	page := 1
+	allSubs := make([]UserSubscription, 0)
+	for {
+		subs, pag, err := s.List(ctx, page, pageSize, filter.UserID, filter.GroupID, filter.Status, filter.Platform, "created_at", "desc")
+		if err != nil {
+			return nil, err
+		}
+		allSubs = append(allSubs, subs...)
+		if pag == nil || page >= pag.Pages {
+			break
+		}
+		page++
+	}
+	// Batch lifecycle updates share settlement's ascending subscription lock order.
+	sort.Slice(allSubs, func(i, j int) bool { return allSubs[i].ID < allSubs[j].ID })
+	return allSubs, nil
+}
+
+func desiredSubscriptionStatusAfterExpiryUpdate(currentStatus, targetStatus string) string {
+	if currentStatus == SubscriptionStatusSuspended {
+		return SubscriptionStatusSuspended
+	}
+	return targetStatus
+}
+
+func (s *SubscriptionService) invalidateSubscriptionTargets(targets map[subscriptionCacheTarget]struct{}) {
+	if len(targets) == 0 {
+		return
+	}
+
+	for target := range targets {
+		if err := s.invalidateSubscriptionCaches(target.UserID, target.GroupID); err != nil {
+			log.Printf("[SubscriptionCache] Invalidate subscription caches failed: user_id=%d group_id=%d err=%v", target.UserID, target.GroupID, err)
+		}
+	}
+}
+
+// SetFilteredSubscriptionsExpiry 将当前筛选结果中的所有订阅统一设置为相同到期时间。
+func (s *SubscriptionService) SetFilteredSubscriptionsExpiry(ctx context.Context, filter SubscriptionBatchFilter, expiresAt time.Time) (*BulkSetSubscriptionExpiryResult, error) {
+	if expiresAt.IsZero() || expiresAt.After(MaxExpiresAt) {
+		return nil, ErrInvalidSubscriptionExpiry
+	}
+
+	allSubs, err := s.listAllFilteredSubscriptions(ctx, filter)
+	if err != nil {
+		return nil, err
+	}
+
+	targetStatus := SubscriptionStatusExpired
+	if expiresAt.After(time.Now()) {
+		targetStatus = SubscriptionStatusActive
+	}
+	result := &BulkSetSubscriptionExpiryResult{
+		ExpiresAt:    expiresAt,
+		Status:       targetStatus,
+		UpdatedCount: 0,
+	}
+	if len(allSubs) == 0 {
+		return result, nil
+	}
+
+	execCtx := ctx
+	var tx *dbent.Tx
+	if s.entClient != nil {
+		tx, err = s.entClient.Tx(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("begin transaction: %w", err)
+		}
+		execCtx = dbent.NewTxContext(ctx, tx)
+	}
+	committed := false
+	defer func() {
+		if tx != nil && !committed {
+			_ = tx.Rollback()
+		}
+	}()
+
+	targets := make(map[subscriptionCacheTarget]struct{}, len(allSubs))
+	for i := range allSubs {
+		sub := allSubs[i]
+		if err := s.userSubRepo.ExtendExpiry(execCtx, sub.ID, expiresAt); err != nil {
+			return nil, err
+		}
+		desiredStatus := desiredSubscriptionStatusAfterExpiryUpdate(sub.Status, targetStatus)
+		if sub.Status != desiredStatus {
+			if err := s.userSubRepo.UpdateStatus(execCtx, sub.ID, desiredStatus); err != nil {
+				return nil, err
+			}
+		}
+		targets[subscriptionCacheTarget{UserID: sub.UserID, GroupID: sub.GroupID}] = struct{}{}
+		result.UpdatedCount++
+	}
+
+	if tx != nil {
+		if err := tx.Commit(); err != nil {
+			return nil, fmt.Errorf("commit transaction: %w", err)
+		}
+		committed = true
+	}
+
+	s.invalidateSubscriptionTargets(targets)
+	if err := s.recalculateSubscriptionTargets(ctx, targets); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// RevokeFilteredSubscriptions 删除当前筛选结果中的所有订阅。
+func (s *SubscriptionService) RevokeFilteredSubscriptions(ctx context.Context, filter SubscriptionBatchFilter) (*BulkRevokeSubscriptionsResult, error) {
+	allSubs, err := s.listAllFilteredSubscriptions(ctx, filter)
+	if err != nil {
+		return nil, err
+	}
+
+	result := &BulkRevokeSubscriptionsResult{DeletedCount: 0}
+	if len(allSubs) == 0 {
+		return result, nil
+	}
+
+	execCtx := ctx
+	var tx *dbent.Tx
+	if s.entClient != nil {
+		tx, err = s.entClient.Tx(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("begin transaction: %w", err)
+		}
+		execCtx = dbent.NewTxContext(ctx, tx)
+	}
+	committed := false
+	defer func() {
+		if tx != nil && !committed {
+			_ = tx.Rollback()
+		}
+	}()
+
+	targets := make(map[subscriptionCacheTarget]struct{}, len(allSubs))
+	revokedAt := time.Now()
+	for i := range allSubs {
+		sub := allSubs[i]
+		if err := s.userSubRepo.Delete(execCtx, sub.ID); err != nil {
+			return nil, err
+		}
+		s.recordAdminSubscriptionRevocation(execCtx, &sub, revokedAt)
+		targets[subscriptionCacheTarget{UserID: sub.UserID, GroupID: sub.GroupID}] = struct{}{}
+		result.DeletedCount++
+	}
+
+	if tx != nil {
+		if err := tx.Commit(); err != nil {
+			return nil, fmt.Errorf("commit transaction: %w", err)
+		}
+		committed = true
+	}
+
+	s.invalidateSubscriptionTargets(targets)
+	if err := s.recalculateSubscriptionTargets(ctx, targets); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
 // GetByID 根据ID获取订阅
 func (s *SubscriptionService) GetByID(ctx context.Context, id int64) (*UserSubscription, error) {
-	return s.userSubRepo.GetByID(ctx, id)
+	sub, err := s.userSubRepo.GetByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if sub != nil {
+		if err := HydrateSubscriptionUsableGroups(ctx, s.groupRepo, sub.Group); err != nil {
+			return nil, err
+		}
+	}
+	return sub, nil
 }
 
 // GetActiveSubscription 获取用户对特定分组的有效订阅
@@ -873,8 +1470,11 @@ func (s *SubscriptionService) CheckAndActivateWindow(ctx context.Context, sub *U
 	return s.checkAndActivateWindowAt(ctx, sub, s.now())
 }
 
-func (s *SubscriptionService) checkAndActivateWindowAt(ctx context.Context, sub *UserSubscription, now time.Time) error {
-	if sub.IsWindowActivated() {
+func (s *SubscriptionService) checkAndActivateWindowAt(ctx context.Context, sub *UserSubscription, windowStart time.Time) error {
+	daily := sub.DailyWindowStart == nil
+	weekly := sub.WeeklyWindowStart == nil
+	monthly := sub.MonthlyWindowStart == nil
+	if !daily && !weekly && !monthly {
 		return nil
 	}
 
@@ -888,7 +1488,23 @@ func (s *SubscriptionService) AdminResetQuota(ctx context.Context, subscriptionI
 	if !resetDaily && !resetWeekly && !resetMonthly {
 		return nil, ErrInvalidInput
 	}
-	sub, err := s.userSubRepo.GetByID(ctx, subscriptionID)
+	execCtx := ctx
+	var tx *dbent.Tx
+	committed := false
+	if dbent.TxFromContext(ctx) == nil && s.entClient != nil {
+		var err error
+		tx, err = s.entClient.Tx(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("begin transaction: %w", err)
+		}
+		execCtx = dbent.NewTxContext(ctx, tx)
+		defer func() {
+			if !committed {
+				_ = tx.Rollback()
+			}
+		}()
+	}
+	sub, err := s.userSubRepo.GetByID(execCtx, subscriptionID)
 	if err != nil {
 		return nil, err
 	}
@@ -898,24 +1514,73 @@ func (s *SubscriptionService) AdminResetQuota(ctx context.Context, subscriptionI
 	if err := s.userSubRepo.ResetUsageWindows(ctx, sub.ID, resetDaily, resetWeekly, resetMonthly, timezone.StartOfDay(now), now); err != nil {
 		return nil, err
 	}
-	// Invalidate L1 ristretto cache. Ristretto's Del() is asynchronous by design,
-	// so call Wait() immediately after to flush pending operations and guarantee
-	// the deleted key is not returned on the very next Get() call.
-	s.InvalidateSubCacheSync(sub.UserID, sub.GroupID)
-	if s.billingCacheService != nil {
-		_ = s.billingCacheService.InvalidateSubscription(ctx, sub.UserID, sub.GroupID)
+	if s.redeemRepo != nil {
+		resets := quotaResetDimensions(resetDaily, resetWeekly, resetMonthly)
+		resetQuotaUSD := quotaResetAmountUSD(group, resets)
+		usedAt := now
+		note, err := quotaResetAdminAuditNote(group, sub.GroupID, resetQuotaUSD, resets, usedAt)
+		if err != nil {
+			return nil, fmt.Errorf("marshal admin quota reset audit note: %w", err)
+		}
+		record := &RedeemCode{
+			Code:    fmt.Sprintf("ADMIN-RESET-%d-%d-Q", usedAt.Unix(), rand.IntN(9999)),
+			Type:    RedeemTypeQuotaReset,
+			Value:   resetQuotaUSD,
+			Status:  StatusUsed,
+			UsedBy:  &sub.UserID,
+			UsedAt:  &usedAt,
+			Notes:   note,
+			GroupID: &sub.GroupID,
+		}
+		if err := s.redeemRepo.Create(execCtx, record); err != nil {
+			return nil, err
+		}
 	}
+	if tx != nil {
+		if err := tx.Commit(); err != nil {
+			return nil, fmt.Errorf("commit transaction: %w", err)
+		}
+		committed = true
+	}
+	// 失效订阅缓存并广播跨实例 L1 失效。
+	s.invalidateSubscription(ctx, sub.UserID, sub.GroupID)
 	// Return the refreshed subscription from DB
+	return s.userSubRepo.GetByID(ctx, subscriptionID)
+}
+
+// AdminSetQuotaUsage manually sets current usage values.
+func (s *SubscriptionService) AdminSetQuotaUsage(ctx context.Context, subscriptionID int64, daily, weekly, monthly float64) (*UserSubscription, error) {
+	if daily < 0 || weekly < 0 || monthly < 0 {
+		return nil, ErrInvalidInput
+	}
+	sub, err := s.userSubRepo.GetByID(ctx, subscriptionID)
+	if err != nil {
+		return nil, err
+	}
+	// 只激活仍为空的窗口；已有日/周/月锚点保持不动。
+	if sub.DailyWindowStart == nil || sub.WeeklyWindowStart == nil || sub.MonthlyWindowStart == nil {
+		if err := s.checkAndActivateWindowAt(ctx, sub, s.currentTime()); err != nil {
+			return nil, err
+		}
+	}
+	if err := s.userSubRepo.SetUsage(ctx, sub.ID, daily, weekly, monthly); err != nil {
+		return nil, err
+	}
+	// 失效订阅缓存并广播跨实例 L1 失效。
+	s.invalidateSubscription(ctx, sub.UserID, sub.GroupID)
 	return s.userSubRepo.GetByID(ctx, subscriptionID)
 }
 
 // CheckAndResetWindows 检查并重置过期的窗口
 func (s *SubscriptionService) CheckAndResetWindows(ctx context.Context, sub *UserSubscription) error {
-	now := s.now()
+	return s.checkAndResetWindowsAt(ctx, sub, s.currentTime())
+}
+
+func (s *SubscriptionService) checkAndResetWindowsAt(ctx context.Context, sub *UserSubscription, maintenanceAt time.Time) error {
 	needsInvalidateCache := false
 
-	// 日窗口重置（每天 0 点刷新，按日历日对齐）
-	if windowStart, ok := sub.automaticDailyWindowStartAt(now); ok {
+	// 日窗口按配置时区的日历日推进到维护时刻所在日 0 点；一次性日卡不自然重置。
+	if windowStart, ok := sub.automaticDailyWindowStartAt(maintenanceAt); ok {
 		expectedWindowStart := sub.DailyWindowStart
 		if err := s.userSubRepo.ResetDailyUsage(ctx, sub.ID, expectedWindowStart, windowStart); err != nil {
 			return err
@@ -925,8 +1590,7 @@ func (s *SubscriptionService) CheckAndResetWindows(ctx context.Context, sub *Use
 		needsInvalidateCache = true
 	}
 
-	// 周窗口重置（7天）
-	if windowStart, ok := sub.automaticWindowStartAt(sub.WeeklyWindowStart, 7*24*time.Hour, now); ok {
+	if windowStart, ok := sub.automaticWeeklyWindowStartAt(maintenanceAt); ok {
 		expectedWindowStart := sub.WeeklyWindowStart
 		if err := s.userSubRepo.ResetWeeklyUsage(ctx, sub.ID, expectedWindowStart, windowStart); err != nil {
 			return err
@@ -936,8 +1600,7 @@ func (s *SubscriptionService) CheckAndResetWindows(ctx context.Context, sub *Use
 		needsInvalidateCache = true
 	}
 
-	// 月窗口重置（30天）
-	if windowStart, ok := sub.automaticWindowStartAt(sub.MonthlyWindowStart, 30*24*time.Hour, now); ok {
+	if windowStart, ok := sub.automaticMonthlyWindowStartAt(maintenanceAt); ok {
 		expectedWindowStart := sub.MonthlyWindowStart
 		if err := s.userSubRepo.ResetMonthlyUsage(ctx, sub.ID, expectedWindowStart, windowStart); err != nil {
 			return err
@@ -947,41 +1610,12 @@ func (s *SubscriptionService) CheckAndResetWindows(ctx context.Context, sub *Use
 		needsInvalidateCache = true
 	}
 
-	// 如果有窗口被重置，失效缓存以保持一致性
+	// 如果有窗口被重置，失效缓存以保持一致性。
 	if needsInvalidateCache {
-		s.InvalidateSubCache(sub.UserID, sub.GroupID)
-		if s.billingCacheService != nil {
-			_ = s.billingCacheService.InvalidateSubscription(ctx, sub.UserID, sub.GroupID)
-		}
+		s.invalidateSubscription(ctx, sub.UserID, sub.GroupID)
 	}
 
 	return nil
-}
-
-// EnsureWindowMaintenance advances expired usage windows before a request is
-// allowed to proceed. It returns a fresh database snapshot because a competing
-// request may have won one of the conditional resets.
-func (s *SubscriptionService) EnsureWindowMaintenance(ctx context.Context, sub *UserSubscription) (*UserSubscription, error) {
-	if sub == nil {
-		return nil, ErrSubscriptionNilInput
-	}
-	if !sub.IsWindowActivated() {
-		if err := s.CheckAndActivateWindow(ctx, sub); err != nil {
-			return nil, err
-		}
-	}
-	if err := s.CheckAndResetWindows(ctx, sub); err != nil {
-		return nil, err
-	}
-
-	// GetByID bypasses the service caches. This prevents a stale loser of the
-	// CAS from validating limits against zeroed in-memory usage.
-	refreshed, err := s.userSubRepo.GetByID(ctx, sub.ID)
-	if err != nil {
-		return nil, err
-	}
-	s.InvalidateSubCacheSync(sub.UserID, sub.GroupID)
-	return refreshed, nil
 }
 
 // CheckUsageLimits 检查使用限额（返回错误如果超限）
@@ -1015,21 +1649,27 @@ func (s *SubscriptionService) ValidateAndCheckLimits(sub *UserSubscription, grou
 		return false, ErrSubscriptionExpired
 	}
 
-	// 2. 内存中修正过期窗口的用量，确保预检查不会误拒绝用户。
+	// 2. 内存中修正待激活或过期窗口的用量，确保预检查不会误拒绝用户。
 	//    调用方随后同步推进 DB 窗口，并用回读快照重新校验。
-	if sub.canAutomaticallyResetDailyAt(now) {
+	if sub.DailyWindowStart == nil {
+		sub.DailyUsageUSD = 0
+		needsMaintenance = true
+	} else if sub.canAutomaticallyResetDailyAt(now) {
 		sub.DailyUsageUSD = 0
 		needsMaintenance = true
 	}
-	if sub.canAutomaticallyResetWeeklyAt(now) {
+	if sub.WeeklyWindowStart == nil {
+		sub.WeeklyUsageUSD = 0
+		needsMaintenance = true
+	} else if sub.canAutomaticallyResetWeeklyAt(now) {
 		sub.WeeklyUsageUSD = 0
 		needsMaintenance = true
 	}
-	if sub.canAutomaticallyResetMonthlyAt(now) {
+	if sub.MonthlyWindowStart == nil {
 		sub.MonthlyUsageUSD = 0
 		needsMaintenance = true
-	}
-	if !sub.IsWindowActivated() {
+	} else if sub.canAutomaticallyResetMonthlyAt(now) {
+		sub.MonthlyUsageUSD = 0
 		needsMaintenance = true
 	}
 
@@ -1058,7 +1698,7 @@ func (s *SubscriptionService) DoWindowMaintenance(sub *UserSubscription) {
 	}
 	if s.maintenanceQueue != nil {
 		err := s.maintenanceQueue.TryEnqueue(func() {
-			s.doWindowMaintenance(sub)
+			s.doWindowMaintenanceAt(sub, maintenanceAt)
 		})
 		if err != nil {
 			log.Printf("Subscription maintenance enqueue failed: %v", err)
@@ -1066,27 +1706,62 @@ func (s *SubscriptionService) DoWindowMaintenance(sub *UserSubscription) {
 		return
 	}
 
-	s.doWindowMaintenance(sub)
+	s.doWindowMaintenanceAt(sub, maintenanceAt)
+}
+
+// EnsureWindowMaintenance synchronously activates pending windows and resets expired windows.
+// It refreshes the caller's snapshot because a competing CAS may have already advanced a window.
+func (s *SubscriptionService) EnsureWindowMaintenance(ctx context.Context, sub *UserSubscription, maintenanceAt time.Time) error {
+	if s == nil {
+		return nil
+	}
+	if sub == nil {
+		return ErrSubscriptionNilInput
+	}
+	if maintenanceAt.IsZero() {
+		maintenanceAt = s.currentTime()
+	}
+	if err := s.ensureWindowMaintenanceAt(ctx, sub, maintenanceAt); err != nil {
+		return err
+	}
+	refreshed, err := s.userSubRepo.GetByID(ctx, sub.ID)
+	if err != nil {
+		return err
+	}
+	*sub = *refreshed
+	s.invalidateSubscription(ctx, sub.UserID, sub.GroupID)
+	return nil
 }
 
 func (s *SubscriptionService) doWindowMaintenance(sub *UserSubscription) {
+	s.doWindowMaintenanceAt(sub, s.currentTime())
+}
+
+func (s *SubscriptionService) doWindowMaintenanceAt(sub *UserSubscription, maintenanceAt time.Time) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	// 激活窗口（首次使用时）
-	if !sub.IsWindowActivated() {
-		if err := s.CheckAndActivateWindow(ctx, sub); err != nil {
-			log.Printf("Failed to activate subscription windows: %v", err)
+	if err := s.ensureWindowMaintenanceAt(ctx, sub, maintenanceAt); err != nil {
+		log.Printf("Failed to maintain subscription windows: %v", err)
+	}
+
+	// 失效订阅缓存，确保后续请求拿到更新后的数据
+	s.invalidateSubscription(ctx, sub.UserID, sub.GroupID)
+}
+
+func (s *SubscriptionService) ensureWindowMaintenanceAt(ctx context.Context, sub *UserSubscription, maintenanceAt time.Time) error {
+	// 激活待激活窗口（首次使用时），按维度处理，避免移动已有窗口
+	if sub.DailyWindowStart == nil || sub.WeeklyWindowStart == nil || sub.MonthlyWindowStart == nil {
+		if err := s.checkAndActivateWindowAt(ctx, sub, maintenanceAt); err != nil {
+			return fmt.Errorf("activate subscription windows: %w", err)
 		}
 	}
 
 	// 重置过期窗口
-	if err := s.CheckAndResetWindows(ctx, sub); err != nil {
-		log.Printf("Failed to reset subscription windows: %v", err)
+	if err := s.checkAndResetWindowsAt(ctx, sub, maintenanceAt); err != nil {
+		return fmt.Errorf("reset subscription windows: %w", err)
 	}
-
-	// 失效 L1 缓存，确保后续请求拿到更新后的数据
-	s.InvalidateSubCache(sub.UserID, sub.GroupID)
+	return nil
 }
 
 // RecordUsage 记录使用量到订阅
@@ -1263,3 +1938,59 @@ func (s *SubscriptionService) ValidateSubscription(ctx context.Context, sub *Use
 	}
 	return nil
 }
+
+
+
+
+
+
+
+
+
+func quotaResetCompensationNote(planName string, compensation time.Duration, previousExpiresAt, newExpiresAt time.Time) string {
+	return fmt.Sprintf(
+		"额度重置日期补偿：套餐[%s]，增加订阅时长%s，到期时间: %s -> %s",
+		planName,
+		formatQuotaResetCompensationDuration(compensation),
+		previousExpiresAt.UTC().Format(time.RFC3339),
+		newExpiresAt.UTC().Format(time.RFC3339),
+	)
+}
+
+
+func resetDimensionsForValidityDays(validityDays int) []string {
+	resets := make([]string, 0, 3)
+	if validityDays >= 1 {
+		resets = append(resets, "daily")
+	}
+	if validityDays >= 7 {
+		resets = append(resets, "weekly")
+	}
+	if validityDays >= 30 {
+		resets = append(resets, "monthly")
+	}
+	return resets
+}
+
+
+func quotaResetNote(planName string, actualConsumed int, previousExpiresAt, newExpiresAt time.Time, resets []string) string {
+	return fmt.Sprintf(
+		"通过套餐[%s]重置额度，消耗%d天时长，到期时间: %s -> %s，重置维度: %s",
+		planName,
+		actualConsumed,
+		previousExpiresAt.UTC().Format(time.RFC3339),
+		newExpiresAt.UTC().Format(time.RFC3339),
+		strings.Join(resets, "+"),
+	)
+}
+
+
+
+
+
+
+
+
+
+
+

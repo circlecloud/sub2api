@@ -9,6 +9,8 @@ import (
 	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
+	"github.com/Wei-Shaw/sub2api/ent/schema/mixins"
+	"github.com/Wei-Shaw/sub2api/ent/usersubscription"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/suite"
@@ -209,6 +211,20 @@ func (s *UserSubscriptionRepoSuite) TestGetByUserIDAndGroupID() {
 	s.Require().NotNil(got.Group, "expected Group preload")
 }
 
+func (s *UserSubscriptionRepoSuite) TestGetByUserIDAndGroupID_ExplicitlyFiltersSoftDeletedWhenInterceptorSkipped() {
+	user := s.mustCreateUser("byuser-softdeleted@test.com", service.RoleUser)
+	group := s.mustCreateGroup("g-byuser-softdeleted")
+	sub := s.mustCreateSubscription(user.ID, group.ID, nil)
+
+	_, err := s.client.UserSubscription.UpdateOneID(sub.ID).
+		SetDeletedAt(time.Now()).
+		Save(mixins.SkipSoftDelete(s.ctx))
+	s.Require().NoError(err, "soft delete subscription")
+
+	_, err = s.repo.GetByUserIDAndGroupID(mixins.SkipSoftDelete(s.ctx), user.ID, group.ID)
+	s.Require().ErrorIs(err, service.ErrSubscriptionNotFound, "soft-deleted subscription must not be returned even if interceptor is skipped")
+}
+
 func (s *UserSubscriptionRepoSuite) TestGetByUserIDAndGroupID_NotFound() {
 	_, err := s.repo.GetByUserIDAndGroupID(s.ctx, 999999, 999999)
 	s.Require().Error(err, "expected error for non-existent pair")
@@ -279,6 +295,30 @@ func (s *UserSubscriptionRepoSuite) TestListActiveByUserID() {
 	s.Require().Equal(service.SubscriptionStatusActive, subs[0].Status)
 }
 
+func (s *UserSubscriptionRepoSuite) TestListActiveByUserID_ExplicitlyFiltersSoftDeletedWhenInterceptorSkipped() {
+	user := s.mustCreateUser("listactive-softdeleted@test.com", service.RoleUser)
+	softDeletedHigh := s.mustCreateGroup("g-act-softdeleted-high")
+	normalLow := s.mustCreateGroup("g-act-normal-low")
+
+	s.mustCreateSubscription(user.ID, softDeletedHigh.ID, func(c *dbent.UserSubscriptionCreate) {
+		c.SetExpiresAt(time.Now().Add(24 * time.Hour))
+	})
+	s.mustCreateSubscription(user.ID, normalLow.ID, func(c *dbent.UserSubscriptionCreate) {
+		c.SetExpiresAt(time.Now().Add(24 * time.Hour))
+	})
+
+	_, err := s.client.UserSubscription.Update().
+		Where(usersubscription.UserIDEQ(user.ID), usersubscription.GroupIDEQ(softDeletedHigh.ID)).
+		SetDeletedAt(time.Now()).
+		Save(mixins.SkipSoftDelete(s.ctx))
+	s.Require().NoError(err, "soft delete subscription")
+
+	subs, err := s.repo.ListActiveByUserID(mixins.SkipSoftDelete(s.ctx), user.ID)
+	s.Require().NoError(err, "ListActiveByUserID")
+	s.Require().Len(subs, 1)
+	s.Require().Equal(normalLow.ID, subs[0].GroupID, "soft-deleted active subscription must not participate even if interceptor is skipped")
+}
+
 // --- ListByGroupID ---
 
 func (s *UserSubscriptionRepoSuite) TestListByGroupID() {
@@ -306,7 +346,7 @@ func (s *UserSubscriptionRepoSuite) TestList_NoFilters() {
 	group := s.mustCreateGroup("g-list")
 	s.mustCreateSubscription(user.ID, group.ID, nil)
 
-	subs, page, err := s.repo.List(s.ctx, pagination.PaginationParams{Page: 1, PageSize: 10}, nil, nil, "", "", "", "")
+	subs, page, err := s.repo.List(s.ctx, pagination.PaginationParams{Page: 1, PageSize: 10}, &user.ID, nil, "", "", "", "")
 	s.Require().NoError(err, "List")
 	s.Require().Len(subs, 1)
 	s.Require().Equal(int64(1), page.Total)
@@ -660,7 +700,7 @@ func (s *UserSubscriptionRepoSuite) TestBatchUpdateExpiredStatus() {
 
 	affected, err := s.repo.BatchUpdateExpiredStatus(s.ctx)
 	s.Require().NoError(err, "BatchUpdateExpiredStatus")
-	s.Require().Equal(int64(1), affected)
+	s.Require().Equal([]service.ExpiredSubscriptionRef{{UserID: user.ID, GroupID: groupPast.ID}}, affected)
 
 	gotActive, _ := s.repo.GetByID(s.ctx, active.ID)
 	s.Require().Equal(service.SubscriptionStatusActive, gotActive.Status)
@@ -684,6 +724,21 @@ func (s *UserSubscriptionRepoSuite) TestExistsByUserIDAndGroupID() {
 	notExists, err := s.repo.ExistsByUserIDAndGroupID(s.ctx, user.ID, 999999)
 	s.Require().NoError(err)
 	s.Require().False(notExists)
+}
+
+func (s *UserSubscriptionRepoSuite) TestExistsByUserIDAndGroupID_ExplicitlyFiltersSoftDeletedWhenInterceptorSkipped() {
+	user := s.mustCreateUser("exists-softdeleted@test.com", service.RoleUser)
+	group := s.mustCreateGroup("g-exists-softdeleted")
+	sub := s.mustCreateSubscription(user.ID, group.ID, nil)
+
+	_, err := s.client.UserSubscription.UpdateOneID(sub.ID).
+		SetDeletedAt(time.Now()).
+		Save(mixins.SkipSoftDelete(s.ctx))
+	s.Require().NoError(err, "soft delete subscription")
+
+	exists, err := s.repo.ExistsByUserIDAndGroupID(mixins.SkipSoftDelete(s.ctx), user.ID, group.ID)
+	s.Require().NoError(err)
+	s.Require().False(exists, "soft-deleted subscription must not count as existing even if interceptor is skipped")
 }
 
 func (s *UserSubscriptionRepoSuite) TestExistsActiveByUserIDAndGroupID_IgnoresSoftDeletedRows() {
@@ -796,7 +851,7 @@ func (s *UserSubscriptionRepoSuite) TestActiveExpiredBoundaries_UsageAndReset_Ba
 
 	affected, err := s.repo.BatchUpdateExpiredStatus(s.ctx)
 	s.Require().NoError(err, "BatchUpdateExpiredStatus")
-	s.Require().Equal(int64(1), affected, "expected 1 affected row")
+	s.Require().Equal([]service.ExpiredSubscriptionRef{{UserID: user.ID, GroupID: groupExpired.ID}}, affected, "expected 1 affected row")
 
 	updated, err := s.repo.GetByID(s.ctx, expiredActive.ID)
 	s.Require().NoError(err, "GetByID expired")

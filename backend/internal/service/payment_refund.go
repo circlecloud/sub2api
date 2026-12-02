@@ -333,11 +333,12 @@ func (s *PaymentService) ExecuteRefund(ctx context.Context, p *RefundPlan) (*Ref
 			_, err := s.subscriptionSvc.ExtendSubscription(ctx, p.SubscriptionID, -p.SubDaysToDeduct)
 			if err != nil {
 				if errors.Is(err, ErrAdjustWouldExpire) {
-					// Deduction would expire the subscription — revoke it entirely
-					slog.Info("subscription deduction would expire, revoking", "orderID", p.OrderID, "subID", p.SubscriptionID, "days", p.SubDaysToDeduct)
-					if revokeErr := s.subscriptionSvc.RevokeSubscription(ctx, p.SubscriptionID); revokeErr != nil {
+					// Deduction consumes the remaining time. Keep the subscription row
+					// for audit/history, but expire it immediately instead of deleting it.
+					slog.Info("subscription deduction would expire, expiring", "orderID", p.OrderID, "subID", p.SubscriptionID, "days", p.SubDaysToDeduct)
+					if _, expireErr := s.subscriptionSvc.ExpireSubscriptionNow(ctx, p.SubscriptionID); expireErr != nil {
 						s.restoreStatus(ctx, p)
-						return nil, fmt.Errorf("revoke subscription: %w", revokeErr)
+						return nil, fmt.Errorf("expire subscription: %w", expireErr)
 					}
 				} else {
 					// Other errors (DB failure, not found) — abort refund
@@ -566,8 +567,10 @@ func (s *PaymentService) applyRefundFinalDeduction(ctx context.Context, p *Refun
 	if p.DeductionType == payment.DeductionTypeSubscription && p.SubDaysToDeduct > 0 && p.SubscriptionID > 0 {
 		if _, err := s.subscriptionSvc.ExtendSubscription(ctx, p.SubscriptionID, -p.SubDaysToDeduct); err != nil {
 			if errors.Is(err, ErrAdjustWouldExpire) {
-				if revokeErr := s.subscriptionSvc.RevokeSubscription(ctx, p.SubscriptionID); revokeErr != nil {
-					return fmt.Errorf("revoke subscription: %w", revokeErr)
+				// Pending refunds finalize through this path after the initial deduction was
+				// rolled back. Match ExecuteRefund by retaining the row as expired history.
+				if _, expireErr := s.subscriptionSvc.ExpireSubscriptionNow(ctx, p.SubscriptionID); expireErr != nil {
+					return fmt.Errorf("expire subscription: %w", expireErr)
 				}
 			} else {
 				return fmt.Errorf("deduct subscription days: %w", err)

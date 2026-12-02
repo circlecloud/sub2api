@@ -314,6 +314,11 @@ func (Group) Fields() []ent.Field {
 			SchemaType(map[string]string{dialect.Postgres: "decimal(10,4)"}).
 			Default(0).
 			Comment("安全缓冲，小数；与 margin 相加后从下游倍率中扣除，默认 0"),
+		// 订阅并发额度（0 = 不提供额外订阅并发）。仅透出配置，不在此处实现重算逻辑。
+		field.Int("subscription_concurrency").
+			Default(0).
+			Min(0).
+			Comment("订阅并发额度，0 表示不提供额外订阅并发"),
 	}
 }
 

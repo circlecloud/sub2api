@@ -167,6 +167,12 @@ type AccountQuotaState struct {
 	WeeklyLimit float64
 }
 
+type SubscriptionUsageState struct {
+	DailyUsage   float64
+	WeeklyUsage  float64
+	MonthlyUsage float64
+}
+
 type UsageBillingApplyResult struct {
 	Applied              bool
 	APIKeyQuotaExhausted bool

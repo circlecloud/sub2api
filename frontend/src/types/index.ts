@@ -595,6 +595,7 @@ export interface Group {
   max_reasoning_effort?: string // Anthropic/OpenAI reasoning ceiling; empty means unlimited
   max_reasoning_effort_over_limit?: string // downgrade (default) or deny when over the ceiling
   reasoning_effort_mappings?: ReasoningEffortMapping[]
+  subscription_concurrency?: number // Subscription-mode concurrency cap (0 = unlimited)
   is_exclusive: boolean
   status: 'active' | 'inactive'
   subscription_type: SubscriptionType
@@ -910,6 +911,7 @@ export interface CreateGroupRequest {
   max_reasoning_effort?: string
   max_reasoning_effort_over_limit?: string
   reasoning_effort_mappings?: ReasoningEffortMapping[]
+  subscription_concurrency?: number
   require_oauth_only?: boolean
   require_privacy_set?: boolean
   // 从指定分组复制账号
@@ -979,6 +981,7 @@ export interface UpdateGroupRequest {
   max_reasoning_effort?: string
   max_reasoning_effort_over_limit?: string
   reasoning_effort_mappings?: ReasoningEffortMapping[]
+  subscription_concurrency?: number
   require_oauth_only?: boolean
   require_privacy_set?: boolean
   copy_accounts_from_group_ids?: number[]
@@ -2550,11 +2553,13 @@ export interface ChangePasswordRequest {
 
 // ==================== User Subscription Types ====================
 
+export type SubscriptionStatus = 'active' | 'expired' | 'suspended' | 'revoked'
+
 export interface UserSubscription {
   id: number
   user_id: number
   group_id: number
-  status: 'active' | 'expired' | 'revoked' | 'suspended'
+  status: SubscriptionStatus
   starts_at: string
   daily_usage_usd: number
   weekly_usage_usd: number
@@ -2606,8 +2611,41 @@ export interface BulkAssignSubscriptionRequest {
   validity_days?: number
 }
 
+export interface SubscriptionBatchFilterRequest {
+  user_id?: number
+  group_id?: number
+  status?: SubscriptionStatus
+  platform?: string
+}
+
+export interface BulkSetSubscriptionExpiryRequest extends SubscriptionBatchFilterRequest {
+  expires_at: number
+}
+
+export interface BulkSetSubscriptionExpiryResponse {
+  expires_at: string
+  status: 'active' | 'expired'
+  updated_count: number
+}
+
+export interface BulkRevokeSubscriptionsRequest extends SubscriptionBatchFilterRequest {}
+
+export interface BulkRevokeSubscriptionsResponse {
+  deleted_count: number
+}
+
 export interface ExtendSubscriptionRequest {
   days: number
+}
+
+export interface SetSubscriptionExpiryRequest {
+  expires_at: number
+}
+
+export interface SetSubscriptionQuotaUsageRequest {
+  daily_usage_usd: number
+  weekly_usage_usd: number
+  monthly_usage_usd: number
 }
 
 // ==================== Query Parameters ====================

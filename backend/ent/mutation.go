@@ -22180,6 +22180,8 @@ type GroupMutation struct {
 	addprofit_min_margin                    *float64
 	profit_safety_buffer                    *float64
 	addprofit_safety_buffer                 *float64
+	subscription_concurrency                *int
+	addsubscription_concurrency             *int
 	clearedFields                           map[string]struct{}
 	api_keys                                map[int64]struct{}
 	removedapi_keys                         map[int64]struct{}
@@ -25674,6 +25676,62 @@ func (m *GroupMutation) ResetProfitSafetyBuffer() {
 	m.addprofit_safety_buffer = nil
 }
 
+// SetSubscriptionConcurrency sets the "subscription_concurrency" field.
+func (m *GroupMutation) SetSubscriptionConcurrency(i int) {
+	m.subscription_concurrency = &i
+	m.addsubscription_concurrency = nil
+}
+
+// SubscriptionConcurrency returns the value of the "subscription_concurrency" field in the mutation.
+func (m *GroupMutation) SubscriptionConcurrency() (r int, exists bool) {
+	v := m.subscription_concurrency
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldSubscriptionConcurrency returns the old "subscription_concurrency" field's value of the Group entity.
+// If the Group object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *GroupMutation) OldSubscriptionConcurrency(ctx context.Context) (v int, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldSubscriptionConcurrency is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldSubscriptionConcurrency requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldSubscriptionConcurrency: %w", err)
+	}
+	return oldValue.SubscriptionConcurrency, nil
+}
+
+// AddSubscriptionConcurrency adds i to the "subscription_concurrency" field.
+func (m *GroupMutation) AddSubscriptionConcurrency(i int) {
+	if m.addsubscription_concurrency != nil {
+		*m.addsubscription_concurrency += i
+	} else {
+		m.addsubscription_concurrency = &i
+	}
+}
+
+// AddedSubscriptionConcurrency returns the value that was added to the "subscription_concurrency" field in this mutation.
+func (m *GroupMutation) AddedSubscriptionConcurrency() (r int, exists bool) {
+	v := m.addsubscription_concurrency
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ResetSubscriptionConcurrency resets all changes to the "subscription_concurrency" field.
+func (m *GroupMutation) ResetSubscriptionConcurrency() {
+	m.subscription_concurrency = nil
+	m.addsubscription_concurrency = nil
+}
+
 // AddAPIKeyIDs adds the "api_keys" edge to the APIKey entity by ids.
 func (m *GroupMutation) AddAPIKeyIDs(ids ...int64) {
 	if m.api_keys == nil {
@@ -26240,6 +26298,9 @@ func (m *GroupMutation) Fields() []string {
 	if m.profit_safety_buffer != nil {
 		fields = append(fields, group.FieldProfitSafetyBuffer)
 	}
+	if m.subscription_concurrency != nil {
+		fields = append(fields, group.FieldSubscriptionConcurrency)
+	}
 	return fields
 }
 
@@ -26386,6 +26447,8 @@ func (m *GroupMutation) Field(name string) (ent.Value, bool) {
 		return m.ProfitMinMargin()
 	case group.FieldProfitSafetyBuffer:
 		return m.ProfitSafetyBuffer()
+	case group.FieldSubscriptionConcurrency:
+		return m.SubscriptionConcurrency()
 	}
 	return nil, false
 }
@@ -26533,6 +26596,8 @@ func (m *GroupMutation) OldField(ctx context.Context, name string) (ent.Value, e
 		return m.OldProfitMinMargin(ctx)
 	case group.FieldProfitSafetyBuffer:
 		return m.OldProfitSafetyBuffer(ctx)
+	case group.FieldSubscriptionConcurrency:
+		return m.OldSubscriptionConcurrency(ctx)
 	}
 	return nil, fmt.Errorf("unknown Group field %s", name)
 }
@@ -27025,6 +27090,13 @@ func (m *GroupMutation) SetField(name string, value ent.Value) error {
 		}
 		m.SetProfitSafetyBuffer(v)
 		return nil
+	case group.FieldSubscriptionConcurrency:
+		v, ok := value.(int)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetSubscriptionConcurrency(v)
+		return nil
 	}
 	return fmt.Errorf("unknown Group field %s", name)
 }
@@ -27114,6 +27186,9 @@ func (m *GroupMutation) AddedFields() []string {
 	if m.addprofit_safety_buffer != nil {
 		fields = append(fields, group.FieldProfitSafetyBuffer)
 	}
+	if m.addsubscription_concurrency != nil {
+		fields = append(fields, group.FieldSubscriptionConcurrency)
+	}
 	return fields
 }
 
@@ -27176,6 +27251,8 @@ func (m *GroupMutation) AddedField(name string) (ent.Value, bool) {
 		return m.AddedProfitMinMargin()
 	case group.FieldProfitSafetyBuffer:
 		return m.AddedProfitSafetyBuffer()
+	case group.FieldSubscriptionConcurrency:
+		return m.AddedSubscriptionConcurrency()
 	}
 	return nil, false
 }
@@ -27373,6 +27450,13 @@ func (m *GroupMutation) AddField(name string, value ent.Value) error {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.AddProfitSafetyBuffer(v)
+		return nil
+	case group.FieldSubscriptionConcurrency:
+		v, ok := value.(int)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddSubscriptionConcurrency(v)
 		return nil
 	}
 	return fmt.Errorf("unknown Group numeric field %s", name)
@@ -27742,6 +27826,9 @@ func (m *GroupMutation) ResetField(name string) error {
 		return nil
 	case group.FieldProfitSafetyBuffer:
 		m.ResetProfitSafetyBuffer()
+		return nil
+	case group.FieldSubscriptionConcurrency:
+		m.ResetSubscriptionConcurrency()
 		return nil
 	}
 	return fmt.Errorf("unknown Group field %s", name)

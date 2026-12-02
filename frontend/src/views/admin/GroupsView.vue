@@ -797,6 +797,55 @@
           >
             <div>
               <label class="input-label">{{
+                t("admin.groups.subscription.concurrency")
+              }}</label>
+              <input
+                v-model.number="createForm.extra.subscription.concurrency"
+                type="number"
+                step="1"
+                min="0"
+                class="input"
+                data-test="create-subscription-concurrency"
+              />
+            </div>
+            <div>
+              <label class="input-label">{{
+                t("admin.groups.subscription.actualCostMultiplier")
+              }}</label>
+              <input
+                v-model.number="createForm.extra.subscription.actual_cost_multiplier"
+                type="number"
+                step="0.01"
+                min="0"
+                class="input"
+                :placeholder="t('admin.groups.subscription.actualCostMultiplierDefault')"
+                data-test="create-subscription-actual-cost-multiplier"
+              />
+              <p class="input-hint">
+                {{ t("admin.groups.subscription.actualCostMultiplierHint") }}
+              </p>
+            </div>
+            <div>
+              <label class="input-label">{{
+                t("admin.groups.subscription.resetType")
+              }}</label>
+              <Select
+                v-model="createForm.extra.subscription.reset_type"
+                :options="subscriptionResetTypeOptions"
+                data-test="create-subscription-reset-type"
+              />
+              <p class="input-hint" data-test="create-subscription-reset-hint">
+                {{
+                  t(
+                    subscriptionResetHintKey(
+                      createForm.extra.subscription.reset_type,
+                    ),
+                  )
+                }}
+              </p>
+            </div>
+            <div>
+              <label class="input-label">{{
                 t("admin.groups.subscription.dailyLimit")
               }}</label>
               <input
@@ -2394,6 +2443,55 @@
             v-if="editForm.subscription_type === 'subscription'"
             class="space-y-4 border-l-2 border-primary-200 pl-4 dark:border-primary-800"
           >
+            <div>
+              <label class="input-label">{{
+                t("admin.groups.subscription.concurrency")
+              }}</label>
+              <input
+                v-model.number="editForm.extra.subscription.concurrency"
+                type="number"
+                step="1"
+                min="0"
+                class="input"
+                data-test="edit-subscription-concurrency"
+              />
+            </div>
+            <div>
+              <label class="input-label">{{
+                t("admin.groups.subscription.actualCostMultiplier")
+              }}</label>
+              <input
+                v-model.number="editForm.extra.subscription.actual_cost_multiplier"
+                type="number"
+                step="0.01"
+                min="0"
+                class="input"
+                :placeholder="t('admin.groups.subscription.actualCostMultiplierDefault')"
+                data-test="edit-subscription-actual-cost-multiplier"
+              />
+              <p class="input-hint">
+                {{ t("admin.groups.subscription.actualCostMultiplierHint") }}
+              </p>
+            </div>
+            <div>
+              <label class="input-label">{{
+                t("admin.groups.subscription.resetType")
+              }}</label>
+              <Select
+                v-model="editForm.extra.subscription.reset_type"
+                :options="subscriptionResetTypeOptions"
+                data-test="edit-subscription-reset-type"
+              />
+              <p class="input-hint" data-test="edit-subscription-reset-hint">
+                {{
+                  t(
+                    subscriptionResetHintKey(
+                      editForm.extra.subscription.reset_type,
+                    ),
+                  )
+                }}
+              </p>
+            </div>
             <div>
               <label class="input-label">{{
                 t("admin.groups.subscription.dailyLimit")
@@ -4716,6 +4814,32 @@ const subscriptionTypeOptions = computed(() => [
   { value: "subscription", label: t("admin.groups.subscription.subscription") },
 ]);
 
+const subscriptionResetTypeOptions = computed(() => [
+  {
+    value: "request",
+    label: t("admin.groups.subscription.resetRequest"),
+  },
+  {
+    value: "calendar",
+    label: t("admin.groups.subscription.resetCalendar"),
+  },
+  {
+    value: "purchase",
+    label: t("admin.groups.subscription.resetPurchase"),
+  },
+]);
+
+const subscriptionResetHintKey = (resetType: SubscriptionResetType) => {
+  switch (resetType) {
+    case "calendar":
+      return "admin.groups.subscription.resetCalendarHint";
+    case "purchase":
+      return "admin.groups.subscription.resetPurchaseHint";
+    default:
+      return "admin.groups.subscription.resetRequestHint";
+  }
+};
+
 // 降级分组选项（创建时）- 仅包含 anthropic 平台且未启用 claude_code_only 的分组
 const fallbackGroupOptions = computed(() => {
   const options: { value: number | null; label: string }[] = [
@@ -5139,6 +5263,25 @@ const submitEditAllowlistCustomEntry = () => {
   }
 };
 
+type GroupExtraFormState = GroupExtra & {
+  image_token_billing_enabled: boolean;
+  subscription: {
+    reset_type: SubscriptionResetType;
+    concurrency: number;
+    actual_cost_multiplier: number | null;
+    [key: string]: unknown;
+  };
+};
+
+const createDefaultGroupExtra = (): GroupExtraFormState => ({
+  image_token_billing_enabled: false,
+  subscription: {
+    reset_type: "request",
+    concurrency: 0,
+    actual_cost_multiplier: null,
+  },
+});
+
 const createForm = reactive({
   name: "",
   description: "",
@@ -5215,6 +5358,8 @@ const createForm = reactive({
   max_reasoning_effort: "",
   max_reasoning_effort_over_limit: reasoningEffortOverLimitDowngrade,
   reasoning_effort_mappings: [] as ReasoningEffortMappingRow[],
+  // 订阅模式扩展配置
+  extra: createDefaultGroupExtra(),
 });
 
 // 简单账号类型（用于模型路由选择）
@@ -5584,6 +5729,28 @@ const editForm = reactive({
   max_reasoning_effort: "",
   max_reasoning_effort_over_limit: reasoningEffortOverLimitDowngrade,
   reasoning_effort_mappings: [] as ReasoningEffortMappingRow[],
+  // 订阅模式扩展配置
+  extra: createDefaultGroupExtra(),
+});
+
+const editUsableGroupIds = ref<number[]>([]);
+const loadedEditUsableGroupIds = ref<number[]>([]);
+const editUsableGroupsChanged = computed(() =>
+  editUsableGroupIds.value.length !== loadedEditUsableGroupIds.value.length ||
+  editUsableGroupIds.value.some((id) => !loadedEditUsableGroupIds.value.includes(id)),
+);
+const editUsableGroupOptions = computed(() => bulkEditAllGroups.value.filter((target) =>
+  isUsableGroupTarget({ id: editingGroup.value?.id ?? 0, platform: editForm.platform }, target),
+));
+const editUsableGroupOptionIds = computed(() => new Set(editUsableGroupOptions.value.map((group) => group.id)));
+const editUnavailableGroupIds = computed(() =>
+  editUsableGroupIds.value.filter((id) => !editUsableGroupOptionIds.value.has(id)),
+);
+const editSelectedAvailableGroupIds = computed({
+  get: () => editUsableGroupIds.value.filter((id) => editUsableGroupOptionIds.value.has(id)),
+  set: (ids: number[]) => {
+    editUsableGroupIds.value = [...new Set([...editUnavailableGroupIds.value, ...ids])];
+  },
 });
 
 type ImagePricingFormState = {
@@ -6138,6 +6305,7 @@ const closeCreateModal = () => {
   createForm.reasoning_effort_mappings = [];
   createReasoningEffortPolicyRef.value?.resetValidation();
   resetModelAllowlistState(createModelAllowlistState);
+  createForm.extra = createDefaultGroupExtra();
   createModelRoutingRules.value = [];
 };
 
@@ -6154,11 +6322,112 @@ const normalizeOptionalLimit = (
       return null;
     }
     const parsed = Number(trimmed);
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
   }
 
-  return Number.isFinite(value) && value > 0 ? value : null;
+  return Number.isFinite(value) && value >= 0 ? value : null;
 };
+
+const normalizeSubscriptionConcurrency = (
+  value: number | string | null | undefined,
+  subscriptionType: SubscriptionType,
+): number => {
+  if (subscriptionType !== "subscription") {
+    return 0;
+  }
+  if (value === null || value === undefined || value === "") {
+    return 0;
+  }
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.trunc(parsed) : 0;
+};
+
+const normalizeSubscriptionResetType = (
+  value: unknown,
+): SubscriptionResetType =>
+  value === "calendar" || value === "purchase" ? value : "request";
+
+const normalizeSubscriptionActualCostMultiplier = (
+  value: number | string | null | undefined,
+): number | null => {
+  if (value === null || value === undefined || value === "") {
+    return null;
+  }
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+};
+
+const cloneGroupExtra = (extra: GroupExtra | undefined): GroupExtra => {
+  if (!extra) return {};
+  return JSON.parse(JSON.stringify(extra)) as GroupExtra;
+};
+
+const normalizeGroupExtraForm = (
+  group: Pick<AdminGroup, "extra" | "subscription_concurrency" | "subscription_type">,
+): GroupExtraFormState => {
+  const extra = cloneGroupExtra(group.extra);
+  const subscription =
+    extra.subscription && typeof extra.subscription === "object"
+      ? extra.subscription
+      : {};
+
+  return {
+    ...extra,
+    image_token_billing_enabled: extra.image_token_billing_enabled === true,
+    subscription: {
+      ...subscription,
+      reset_type: normalizeSubscriptionResetType(subscription.reset_type),
+      concurrency: normalizeSubscriptionConcurrency(
+        typeof subscription.concurrency === "number"
+          ? subscription.concurrency
+          : group.subscription_concurrency,
+        group.subscription_type,
+      ),
+      actual_cost_multiplier: normalizeSubscriptionActualCostMultiplier(
+        subscription.actual_cost_multiplier as
+          | number
+          | string
+          | null
+          | undefined,
+      ),
+    },
+  };
+};
+
+const buildManagedGroupExtra = (
+  extra: GroupExtraFormState,
+  subscriptionType: SubscriptionType,
+  usableGroupIds?: number[],
+): GroupExtra => {
+  const preservedExtra = cloneGroupExtra(extra);
+  const preservedSubscription: NonNullable<GroupExtra["subscription"]> =
+    preservedExtra.subscription &&
+    typeof preservedExtra.subscription === "object"
+      ? preservedExtra.subscription
+      : {};
+  // 可用范围是套餐与分组共用的数据，未修改时必须省略，避免覆盖最新保存值。
+  delete preservedSubscription.usable_group_ids;
+
+  return {
+    ...preservedExtra,
+    image_token_billing_enabled: extra.image_token_billing_enabled === true,
+    subscription: {
+      ...preservedSubscription,
+      ...(subscriptionType === "subscription" && usableGroupIds !== undefined
+        ? { usable_group_ids: [...usableGroupIds] }
+        : {}),
+      reset_type: normalizeSubscriptionResetType(extra.subscription.reset_type),
+      concurrency: normalizeSubscriptionConcurrency(
+        extra.subscription.concurrency,
+        subscriptionType,
+      ),
+      actual_cost_multiplier: normalizeSubscriptionActualCostMultiplier(
+        extra.subscription.actual_cost_multiplier,
+      ),
+    },
+  };
+};
+
 
 const normalizeRateMultiplier = (
   value: number | string | null | undefined,
@@ -6222,6 +6491,7 @@ const handleCreateGroup = async () => {
   try {
     const {
       video_model_prices: _createFormVideoModelPrices,
+      extra: _createFormExtra,
       ...createGroupForm
     } = createForm;
     const videoModelPrices = serializeVideoModelPrices(
@@ -6278,8 +6548,22 @@ const handleCreateGroup = async () => {
               exact_model_mappings: createForm.exact_model_mappings,
             })
           : undefined,
-      reasoning_effort_mappings: reasoningEffortMappingsToAPI(
-        createForm.reasoning_effort_mappings,
+      max_reasoning_effort: normalizeReasoningEffortForPlatform(
+        createForm.platform,
+        createForm.max_reasoning_effort,
+      ),
+      reasoning_effort_mappings: supportsReasoningEffortPolicyPlatform(
+        createForm.platform,
+      )
+        ? reasoningEffortMappingsToAPI(createForm.reasoning_effort_mappings)
+        : [],
+      extra: buildManagedGroupExtra(
+        createForm.extra,
+        createForm.subscription_type,
+      ),
+      subscription_concurrency: normalizeSubscriptionConcurrency(
+        createForm.extra.subscription.concurrency,
+        createForm.subscription_type,
       ),
       // 利润控制：界面百分比转小数提交；仅五个 token 平台可启用
       profit_control_enabled:
@@ -6579,9 +6863,10 @@ const handleUpdateGroup = async () => {
 
   submitting.value = true;
   try {
+    const { extra: _editFormExtra, ...editGroupForm } = editForm;
     // 转换 fallback_group_id: null -> 0 (后端使用 0 表示清除)
     const payload = {
-      ...editForm,
+      ...editGroupForm,
       force_openai_fast: normalizeGroupOpenAIFast(
         editForm.platform,
         editForm.force_openai_fast,
@@ -6644,8 +6929,23 @@ const handleUpdateGroup = async () => {
               exact_model_mappings: editForm.exact_model_mappings,
             })
           : undefined,
-      reasoning_effort_mappings: reasoningEffortMappingsToAPI(
-        editForm.reasoning_effort_mappings,
+      max_reasoning_effort: normalizeReasoningEffortForPlatform(
+        editForm.platform,
+        editForm.max_reasoning_effort,
+      ),
+      reasoning_effort_mappings: supportsReasoningEffortPolicyPlatform(
+        editForm.platform,
+      )
+        ? reasoningEffortMappingsToAPI(editForm.reasoning_effort_mappings)
+        : [],
+      extra: buildManagedGroupExtra(
+        editForm.extra,
+        editForm.subscription_type,
+        editUsableGroupsChanged.value ? editUsableGroupIds.value : undefined,
+      ),
+      subscription_concurrency: normalizeSubscriptionConcurrency(
+        editForm.extra.subscription.concurrency,
+        editForm.subscription_type,
       ),
       // 利润控制：界面百分比转小数提交；仅五个 token 平台可启用
       profit_control_enabled:
@@ -7019,6 +7319,7 @@ watch(
       createForm.is_exclusive = true;
       createForm.fallback_group_id_on_invalid_request = null;
     } else {
+      createForm.extra.subscription.concurrency = 0;
       createForm.peak_rate_enabled = false;
       createForm.peak_start = "";
       createForm.peak_end = "";
@@ -7032,6 +7333,7 @@ watch(
   () => editForm.subscription_type,
   (newVal) => {
     if (newVal !== "subscription") {
+      editForm.extra.subscription.concurrency = 0;
       editForm.peak_rate_enabled = false;
       editForm.peak_start = "";
       editForm.peak_end = "";

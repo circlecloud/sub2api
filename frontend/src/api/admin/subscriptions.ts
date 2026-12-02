@@ -9,8 +9,15 @@ import type {
   SubscriptionProgress,
   AssignSubscriptionRequest,
   BulkAssignSubscriptionRequest,
+  BulkSetSubscriptionExpiryRequest,
+  BulkSetSubscriptionExpiryResponse,
+  BulkRevokeSubscriptionsRequest,
+  BulkRevokeSubscriptionsResponse,
+  SubscriptionStatus,
+  PaginatedResponse,
   ExtendSubscriptionRequest,
-  PaginatedResponse
+  SetSubscriptionExpiryRequest,
+  SetSubscriptionQuotaUsageRequest
 } from '@/types'
 
 export type SubscriptionBulkAction = 'extend' | 'reset_quota' | 'revoke' | 'restore'
@@ -63,7 +70,7 @@ export async function list(
   page: number = 1,
   pageSize: number = 20,
   filters?: {
-    status?: 'active' | 'expired' | 'revoked' | 'suspended'
+    status?: SubscriptionStatus
     user_id?: number
     group_id?: number
     platform?: string
@@ -134,6 +141,36 @@ export async function bulkAssign(
 }
 
 /**
+ * Set a unified expiry time for all subscriptions in a group
+ * @param request - Target group and new expiry timestamp
+ * @returns Updated count and target expiry metadata
+ */
+export async function bulkSetExpiry(
+  request: BulkSetSubscriptionExpiryRequest
+): Promise<BulkSetSubscriptionExpiryResponse> {
+  const { data } = await apiClient.post<BulkSetSubscriptionExpiryResponse>(
+    '/admin/subscriptions/bulk-set-expiry',
+    request
+  )
+  return data
+}
+
+/**
+ * Revoke all filtered subscriptions
+ * @param request - Current filter payload
+ * @returns Number of deleted subscriptions
+ */
+export async function bulkRevoke(
+  request: BulkRevokeSubscriptionsRequest
+): Promise<BulkRevokeSubscriptionsResponse> {
+  const { data } = await apiClient.post<BulkRevokeSubscriptionsResponse>(
+    '/admin/subscriptions/bulk-revoke',
+    request
+  )
+  return data
+}
+
+/**
  * Extend subscription validity
  * @param id - Subscription ID
  * @param request - Extension request with days
@@ -145,6 +182,23 @@ export async function extend(
 ): Promise<UserSubscription> {
   const { data } = await apiClient.post<UserSubscription>(
     `/admin/subscriptions/${id}/extend`,
+    request
+  )
+  return data
+}
+
+/**
+ * Directly set subscription expiry
+ * @param id - Subscription ID
+ * @param request - Target expiry timestamp
+ * @returns Updated subscription
+ */
+export async function setExpiry(
+  id: number,
+  request: SetSubscriptionExpiryRequest
+): Promise<UserSubscription> {
+  const { data } = await apiClient.post<UserSubscription>(
+    `/admin/subscriptions/${id}/expiry`,
     request
   )
   return data
@@ -188,6 +242,23 @@ export async function resetQuota(
 }
 
 /**
+ * Manually set daily, weekly, and monthly current usage for a subscription
+ * @param id - Subscription ID
+ * @param request - Usage values in USD
+ * @returns Updated subscription
+ */
+export async function setQuotaUsage(
+  id: number,
+  request: SetSubscriptionQuotaUsageRequest
+): Promise<UserSubscription> {
+  const { data } = await apiClient.post<UserSubscription>(
+    `/admin/subscriptions/${id}/quota-usage`,
+    request
+  )
+  return data
+}
+
+/**
  * List subscriptions by group
  * @param groupId - Group ID
  * @param page - Page number
@@ -211,21 +282,10 @@ export async function listByGroup(
 /**
  * List subscriptions by user
  * @param userId - User ID
- * @param page - Page number
- * @param pageSize - Items per page
- * @returns Paginated list of user's subscriptions
+ * @returns All subscriptions for the user
  */
-export async function listByUser(
-  userId: number,
-  page: number = 1,
-  pageSize: number = 20
-): Promise<PaginatedResponse<UserSubscription>> {
-  const { data } = await apiClient.get<PaginatedResponse<UserSubscription>>(
-    `/admin/users/${userId}/subscriptions`,
-    {
-      params: { page, page_size: pageSize }
-    }
-  )
+export async function listByUser(userId: number): Promise<UserSubscription[]> {
+  const { data } = await apiClient.get<UserSubscription[]>(`/admin/users/${userId}/subscriptions`)
   return data
 }
 
@@ -236,10 +296,14 @@ export const subscriptionsAPI = {
   assign,
   bulkAssign,
   bulkAction,
+  bulkSetExpiry,
+  bulkRevoke,
   extend,
+  setExpiry,
   revoke,
   restore,
   resetQuota,
+  setQuotaUsage,
   listByGroup,
   listByUser
 }

@@ -762,6 +762,9 @@ type adminServiceImpl struct {
 	settingService       *SettingService
 	defaultSubAssigner   DefaultSubscriptionAssigner
 	userSubRepo          UserSubscriptionRepository
+
+	subscriptionConcurrencyRecalculator groupSubscriptionConcurrencyRecalculator
+
 	privacyClientFactory PrivacyClientFactory
 	proxyResolver        *ProxyResolver
 	runtimeBlocker       AccountRuntimeBlocker
@@ -843,6 +846,9 @@ func NewAdminService(
 		settingService:       settingService,
 		defaultSubAssigner:   defaultSubAssigner,
 		userSubRepo:          userSubRepo,
+
+		subscriptionConcurrencyRecalculator: groupSubscriptionRecalculatorFromAssigner(defaultSubAssigner),
+
 		privacyClientFactory: privacyClientFactory,
 		proxyResolver:        proxyResolver,
 		runtimeBlocker:       runtimeBlocker,

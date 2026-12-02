@@ -726,7 +726,7 @@ func TestAlreadyProcessedRecoversStaleRechargingLease(t *testing.T) {
 	svc := &PaymentService{
 		entClient:       client,
 		groupRepo:       groupRepo,
-		subscriptionSvc: NewSubscriptionService(groupRepo, userSubRepoNoop{}, nil, nil, nil),
+		subscriptionSvc: NewSubscriptionService(groupRepo, &subscriptionConcurrencySubRepoStub{}, nil, nil, nil),
 	}
 
 	require.NoError(t, svc.alreadyProcessed(ctx, order))

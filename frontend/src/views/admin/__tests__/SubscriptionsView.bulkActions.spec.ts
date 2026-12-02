@@ -22,7 +22,9 @@ vi.mock('vue-i18n', async () => ({
 const rows = [
   { id: 1, user_id: 11, group_id: 1, status: 'active', user: { email: 'active@example.com' } },
   { id: 2, user_id: 22, group_id: 1, status: 'expired', user: { email: 'expired@example.com' } },
-  { id: 3, user_id: 33, group_id: 1, status: 'revoked', user: { email: 'revoked@example.com' } }
+  { id: 3, user_id: 33, group_id: 1, status: 'revoked', user: { email: 'revoked@example.com' } },
+  { id: 4, user_id: 44, group_id: 1, status: 'suspended', user: { email: 'suspended@example.com' } },
+  { id: 5, user_id: 55, group_id: 1, status: 'unknown', user: { email: 'unknown@example.com' } }
 ]
 
 function mountView() {
@@ -80,6 +82,90 @@ describe('subscription bulk operations', () => {
     expect(wrapper.getComponent({ name: 'DataTable' }).props('selectedKeys')).toEqual([2, 3])
     expect(form.text()).toContain('Cannot adjust this subscription')
     expect(list).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([
+    { action: 'extend', parameters: { days: 30 } },
+    { action: 'reset_quota', parameters: { daily: true, weekly: true, monthly: true } },
+    { action: 'revoke', parameters: {} }
+  ])('submits suspended subscriptions for $action', async ({ action, parameters }) => {
+    bulkAction.mockResolvedValue({ success_count: 1, failed_count: 0, results: [
+      { subscription_id: 4, success: true }
+    ] })
+    await select([4])
+    const button = wrapper.get(`[data-test="bulk-${action}"]`)
+    expect(button.attributes('disabled')).toBeUndefined()
+    expect(button.text()).toContain('(1)')
+    expect(wrapper.get('[data-test="bulk-restore"]').attributes('disabled')).toBeDefined()
+    await button.trigger('click')
+    const form = wrapper.get('#bulk-subscription-action-form')
+    expect(form.text()).toContain('suspended@example.com')
+    await form.trigger('submit')
+    await flushPromises()
+    expect(bulkAction).toHaveBeenCalledTimes(1)
+    expect(bulkAction).toHaveBeenCalledWith(
+      { subscription_ids: [4], action, ...parameters }, expect.any(String)
+    )
+    expect(wrapper.getComponent({ name: 'DataTable' }).props('selectedKeys')).toEqual([])
+  })
+
+  it.each([
+    { action: 'extend', ids: [1, 2, 4], parameters: { days: 30 } },
+    { action: 'reset_quota', ids: [1, 4], parameters: { daily: true, weekly: true, monthly: true } },
+    { action: 'revoke', ids: [1, 2, 4], parameters: {} },
+    { action: 'restore', ids: [3], parameters: {} }
+  ])('filters mixed statuses for $action before confirming and submitting', async ({ action, ids, parameters }) => {
+    bulkAction.mockResolvedValue({ success_count: ids.length, failed_count: 0, results:
+      ids.map(subscription_id => ({ subscription_id, success: true }))
+    })
+    await select([1, 2, 3, 4, 5])
+    const button = wrapper.get(`[data-test="bulk-${action}"]`)
+    expect(button.text()).toContain(`(${ids.length})`)
+    await button.trigger('click')
+    const form = wrapper.get('#bulk-subscription-action-form')
+    for (const row of rows) {
+      expect(form.text().includes(row.user.email)).toBe(ids.includes(row.id))
+    }
+    await form.trigger('submit')
+    await flushPromises()
+    expect(bulkAction).toHaveBeenCalledTimes(1)
+    expect(bulkAction).toHaveBeenCalledWith(
+      { subscription_ids: ids, action, ...parameters }, expect.any(String)
+    )
+    expect(wrapper.getComponent({ name: 'DataTable' }).props('selectedKeys')).toEqual(
+      [1, 2, 3, 4, 5].filter(id => !ids.includes(id))
+    )
+  })
+
+  it('keeps suspended and revoked filters available and restores a revoked filtered row', async () => {
+    const statusFilter = wrapper.findAllComponents({ name: 'Select' })[0]!
+    const options = statusFilter.props('options') as { value: string }[]
+    expect(options.map(option => option.value)).toEqual(['', 'active', 'expired', 'suspended', 'revoked'])
+    list.mockResolvedValue({ items: [rows[2]], total: 1, pages: 1 })
+    statusFilter.vm.$emit('update:modelValue', 'revoked')
+    statusFilter.vm.$emit('change')
+    await flushPromises()
+    expect(list).toHaveBeenLastCalledWith(expect.any(Number), expect.any(Number),
+      expect.objectContaining({ status: 'revoked' }), expect.anything())
+    await select([3])
+    await wrapper.get('[data-test="bulk-restore"]').trigger('click')
+    bulkAction.mockResolvedValue({ success_count: 1, failed_count: 0, results: [
+      { subscription_id: 3, success: true }
+    ] })
+    await wrapper.get('#bulk-subscription-action-form').trigger('submit')
+    await flushPromises()
+    expect(bulkAction).toHaveBeenCalledTimes(1)
+    expect(bulkAction).toHaveBeenCalledWith(
+      { subscription_ids: [3], action: 'restore' }, expect.any(String)
+    )
+  })
+
+  it.each([2, 5])('disables reset and restore for ineligible status row %s', async (id) => {
+    await select([id])
+    for (const action of id === 5 ? ['extend', 'reset_quota', 'revoke', 'restore'] : ['reset_quota', 'restore']) {
+      expect(wrapper.get(`[data-test="bulk-${action}"]`).attributes('disabled')).toBeDefined()
+    }
+    expect(bulkAction).not.toHaveBeenCalled()
   })
 
   it('disables operations that do not apply to the selected status', async () => {

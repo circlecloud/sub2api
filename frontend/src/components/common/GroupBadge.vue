@@ -32,6 +32,7 @@ import { useI18n } from 'vue-i18n'
 import type { SubscriptionType, GroupPlatform } from '@/types'
 import { useAppStore } from '@/stores/app'
 import { formatPeakRateWindow, serverTimezoneLabel } from '@/utils/peak-rate'
+import { getSubscriptionDaysRemaining, getSubscriptionRemainingParts } from '@/utils/subscriptionTime'
 import PlatformIcon from './PlatformIcon.vue'
 
 interface Props {
@@ -48,6 +49,7 @@ interface Props {
   /** Allow full group names to wrap in layouts that have room for multiple lines. */
   truncate?: boolean
   daysRemaining?: number | null // 剩余天数（订阅类型时使用）
+  expiresAt?: string | null // 订阅到期时间，用于展示小时/分钟级剩余时长
   /**
    * 订阅分组默认在右侧 label 展示"订阅"或剩余天数；
    * 开启后订阅分组也改为显示倍率（保留订阅主题色 label，配合可用渠道这类
@@ -63,6 +65,7 @@ const props = withDefaults(defineProps<Props>(), {
   showRate: true,
   truncate: true,
   daysRemaining: null,
+  expiresAt: null,
   userRateMultiplier: null,
   peakRateEnabled: false,
   alwaysShowRate: false,
@@ -114,10 +117,44 @@ const showLabel = computed(() => {
   return props.rateMultiplier !== undefined || hasCustomRate.value
 })
 
+const daysRemainingForStyle = computed(() => {
+  if (props.expiresAt) return getSubscriptionDaysRemaining(props.expiresAt)
+  return props.daysRemaining
+})
+
+function formatSubscriptionRemaining(expiresAt: string): string {
+  const duration = getSubscriptionRemainingParts(expiresAt)
+  if (!duration) return t('admin.users.expired')
+
+  if (duration.totalMinutes <= 24 * 60) {
+    if (duration.totalHours <= 0) {
+      return t('admin.users.remainingMinutes', { minutes: duration.minutes })
+    }
+    return t('admin.users.remainingHoursMinutes', {
+      hours: duration.totalHours,
+      minutes: duration.minutes,
+    })
+  }
+
+  if (duration.totalMinutes <= 7 * 24 * 60) {
+    return t('admin.users.remainingDuration', {
+      days: duration.days,
+      hours: duration.hours,
+    })
+  }
+
+  return t('admin.users.daysRemaining', {
+    days: Math.ceil(duration.totalMinutes / (24 * 60)),
+  })
+}
+
 // Label text
 const labelText = computed(() => {
   const rateLabel = props.rateMultiplier !== undefined ? `${props.rateMultiplier}x` : ''
   if (isSubscription.value && !props.alwaysShowRate) {
+    if (props.expiresAt) {
+      return formatSubscriptionRemaining(props.expiresAt)
+    }
     // 如果有剩余天数，显示天数
     if (props.daysRemaining !== null && props.daysRemaining !== undefined) {
       if (props.daysRemaining <= 0) {
@@ -144,12 +181,13 @@ const labelClass = computed(() => {
   }
 
   // 订阅类型：根据剩余天数显示不同颜色
-  if (props.daysRemaining !== null && props.daysRemaining !== undefined) {
-    if (props.daysRemaining <= 0 || props.daysRemaining <= 3) {
+  const daysRemaining = daysRemainingForStyle.value
+  if (daysRemaining !== null && daysRemaining !== undefined) {
+    if (daysRemaining <= 0 || daysRemaining <= 3) {
       // 已过期或紧急（<=3天）：红色
       return `${base} bg-red-200/80 text-red-800 dark:bg-red-800/50 dark:text-red-300`
     }
-    if (props.daysRemaining <= 7) {
+    if (daysRemaining <= 7) {
       // 警告（<=7天）：橙色
       return `${base} bg-amber-200/80 text-amber-800 dark:bg-amber-800/50 dark:text-amber-300`
     }

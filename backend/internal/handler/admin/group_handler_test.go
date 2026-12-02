@@ -18,6 +18,41 @@ func setupGroupBulkUpdateRouter(adminSvc *stubAdminService) *gin.Engine {
 	return setupGroupMutationRouter(adminSvc)
 }
 
+func TestGroupHandlerCreateGroup_PassesSubscriptionConcurrency(t *testing.T) {
+	adminSvc := newStubAdminService()
+	router := setupGroupMutationRouter(adminSvc)
+	body := []byte(`{
+		"name": "subscription-group",
+		"rate_multiplier": 1,
+		"subscription_type": "subscription",
+		"subscription_concurrency": 7
+	}`)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/groups", bytes.NewReader(body))
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Len(t, adminSvc.createdGroups, 1)
+	require.Equal(t, 7, adminSvc.createdGroups[0].SubscriptionConcurrency)
+}
+
+func TestGroupHandlerUpdateGroup_PassesSubscriptionConcurrency(t *testing.T) {
+	adminSvc := newStubAdminService()
+	router := setupGroupMutationRouter(adminSvc)
+	body := []byte(`{"subscription_concurrency": 3}`)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/admin/groups/42", bytes.NewReader(body))
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, []int64{42}, adminSvc.updatedGroupIDs)
+	require.Len(t, adminSvc.updatedGroups, 1)
+	require.NotNil(t, adminSvc.updatedGroups[0].SubscriptionConcurrency)
+	require.Equal(t, 3, *adminSvc.updatedGroups[0].SubscriptionConcurrency)
+}
+
 func TestGroupHandlerBulkUpdateGroups_PassesFieldMaskPatch(t *testing.T) {
 	adminSvc := newStubAdminService()
 	router := setupGroupBulkUpdateRouter(adminSvc)

@@ -2744,6 +2744,32 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_SessionStickyEscapeDisa
 	require.True(t, decision.StickySessionHit)
 }
 
+func TestPartitionOpenAIChatGPTSubscriptionAccountsUsesEffectivePlanType(t *testing.T) {
+	accounts := []*Account{
+		{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"chatgpt_plan_type": " Plus "}},
+		{ID: 2, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"plan_type": " ", "chatgpt_plan_type": "TEAM"}},
+		{ID: 3, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"plan_type": map[string]any{"name": "free"}, "chatgpt_plan_type": " K12 "}},
+		{ID: 4, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"plan_type": []any{"free"}, "chatgpt_plan_type": "ChatGPTPro"}},
+		{ID: 5, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"plan_type": "free", "chatgpt_plan_type": "plus"}},
+		{ID: 6, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"plan_type": "abnormal", "chatgpt_plan_type": "team"}},
+		{ID: 7, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"plan_type": 42, "chatgpt_plan_type": "free"}},
+		{ID: 8, Platform: PlatformOpenAI, Type: AccountTypeWeb, Credentials: map[string]any{"chatgpt_plan_type": "plus"}},
+		{ID: 9, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"chatgpt_plan_type": "plus"}},
+	}
+
+	subscription, regular := partitionOpenAIChatGPTSubscriptionAccounts(accounts)
+	ids := func(items []*Account) []int64 {
+		result := make([]int64, 0, len(items))
+		for _, account := range items {
+			result = append(result, account.ID)
+		}
+		return result
+	}
+
+	require.Equal(t, []int64{1, 2, 3, 4, 8}, ids(subscription))
+	require.Equal(t, []int64{5, 6, 7, 9}, ids(regular))
+}
+
 func TestOpenAIGatewayService_SelectAccountWithScheduler_SubscriptionPriorityChoosesSubscriptionPoolFirst(t *testing.T) {
 	ctx := context.Background()
 	groupID := int64(10120)

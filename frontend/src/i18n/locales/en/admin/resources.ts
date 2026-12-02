@@ -469,6 +469,9 @@ export default {
       balance: 'Balance',
       concurrency: 'Concurrency',
       subscription: 'Subscription',
+      quotaReset: 'Quota Reset',
+      subscriptionDeduct: 'Subscription Deduction',
+      quotaResetCompleted: 'Reset completed',
       invitation: 'Invitation',
       invitationHint: 'Invitation codes are used to restrict user registration. They are automatically marked as used after use.',
       unused: 'Unused',
@@ -538,7 +541,8 @@ export default {
         invitation: 'Invitation',
         // Admin adjustment types (created when admin modifies user balance/concurrency)
         admin_balance: 'Balance (Admin)',
-        admin_concurrency: 'Concurrency (Admin)'
+        admin_concurrency: 'Concurrency (Admin)',
+        system_concurrency: 'Concurrency (System)'
       },
       selectGroup: 'Select Group',
       selectGroupPlaceholder: 'Choose a subscription group',
@@ -553,6 +557,8 @@ export default {
       localTimeZoneHint: 'Custom time is interpreted in your browser time zone ({timezone}).',
       groupRequired: 'Please select a subscription group',
       days: ' days',
+      hours: ' hours',
+      minutes: ' minutes',
       status: {
         unused: 'Unused',
         used: 'Used',

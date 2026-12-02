@@ -67,6 +67,27 @@ func (s *UserSubscription) IsWindowActivated() bool {
 	return s.DailyWindowStart != nil || s.WeeklyWindowStart != nil || s.MonthlyWindowStart != nil
 }
 
+func (s *UserSubscription) EffectiveDailyUsageUSD() float64 {
+	if s == nil || s.DailyWindowStart == nil {
+		return 0
+	}
+	return s.DailyUsageUSD
+}
+
+func (s *UserSubscription) EffectiveWeeklyUsageUSD() float64 {
+	if s == nil || s.WeeklyWindowStart == nil {
+		return 0
+	}
+	return s.WeeklyUsageUSD
+}
+
+func (s *UserSubscription) EffectiveMonthlyUsageUSD() float64 {
+	if s == nil || s.MonthlyWindowStart == nil {
+		return 0
+	}
+	return s.MonthlyUsageUSD
+}
+
 func (s *UserSubscription) HasOneTimeDailyQuota() bool {
 	if s == nil || s.StartsAt.IsZero() || s.ExpiresAt.IsZero() {
 		return false
@@ -208,14 +229,14 @@ func (s *UserSubscription) CheckDailyLimit(group *Group, additionalCost float64)
 	if !group.HasDailyLimit() {
 		return true
 	}
-	return s.DailyUsageUSD+additionalCost <= *group.DailyLimitUSD
+	return s.DailyUsageUSD < *group.DailyLimitUSD
 }
 
 func (s *UserSubscription) CheckWeeklyLimit(group *Group, additionalCost float64) bool {
 	if !group.HasWeeklyLimit() {
 		return true
 	}
-	return s.WeeklyUsageUSD+additionalCost <= *group.WeeklyLimitUSD
+	return s.WeeklyUsageUSD < *group.WeeklyLimitUSD
 }
 
 func (s *UserSubscription) CheckMonthlyLimit(group *Group, additionalCost float64) bool {
