@@ -961,6 +961,20 @@ func UserSubscriptionFromService(sub *service.UserSubscription) *UserSubscriptio
 	return &out
 }
 
+func ResetQuotaResultFromService(result *service.ResetQuotaResult) *ResetQuotaResult {
+	if result == nil {
+		return nil
+	}
+	return &ResetQuotaResult{
+		Subscription:      UserSubscriptionFromService(result.Subscription),
+		DaysConsumed:      result.DaysConsumed,
+		Resets:            append([]string(nil), result.Resets...),
+		PreviousExpiresAt: result.PreviousExpiresAt,
+		NewExpiresAt:      result.NewExpiresAt,
+		Note:              result.Note,
+	}
+}
+
 // UserSubscriptionFromServiceAdmin converts a service UserSubscription to DTO for admin users.
 // It includes assignment metadata and notes.
 func UserSubscriptionFromServiceAdmin(sub *service.UserSubscription) *AdminUserSubscription {

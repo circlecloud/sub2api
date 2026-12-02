@@ -18,6 +18,7 @@ type userSubscriptionRepository struct {
 	client *dbent.Client
 }
 
+
 func NewUserSubscriptionRepository(client *dbent.Client) service.UserSubscriptionRepository {
 	return &userSubscriptionRepository{client: client}
 }
@@ -103,11 +104,22 @@ func (r *userSubscriptionRepository) GetByIDIncludeDeleted(ctx context.Context, 
 }
 
 func (r *userSubscriptionRepository) GetByUserIDAndGroupID(ctx context.Context, userID, groupID int64) (*service.UserSubscription, error) {
+	return r.getByUserIDAndGroupID(ctx, userID, groupID, false)
+}
+
+func (r *userSubscriptionRepository) GetByUserIDAndGroupIDForUpdate(ctx context.Context, userID, groupID int64) (*service.UserSubscription, error) {
+	return r.getByUserIDAndGroupID(ctx, userID, groupID, true)
+}
+
+func (r *userSubscriptionRepository) getByUserIDAndGroupID(ctx context.Context, userID, groupID int64, forUpdate bool) (*service.UserSubscription, error) {
 	client := clientFromContext(ctx, r.client)
-	m, err := client.UserSubscription.Query().
-		Where(usersubscription.UserIDEQ(userID), usersubscription.GroupIDEQ(groupID)).
-		WithGroup().
-		Only(ctx)
+	q := client.UserSubscription.Query().
+		Where(usersubscription.UserIDEQ(userID), usersubscription.GroupIDEQ(groupID), usersubscription.DeletedAtIsNil()).
+		WithGroup()
+	if forUpdate {
+		q = q.ForUpdate()
+	}
+	m, err := q.Only(ctx)
 	if err != nil {
 		return nil, translatePersistenceError(err, service.ErrSubscriptionNotFound, nil)
 	}
@@ -122,6 +134,7 @@ func (r *userSubscriptionRepository) GetActiveByUserIDAndGroupID(ctx context.Con
 			usersubscription.GroupIDEQ(groupID),
 			usersubscription.StatusEQ(service.SubscriptionStatusActive),
 			usersubscription.ExpiresAtGT(time.Now()),
+			usersubscription.DeletedAtIsNil(),
 		).
 		WithGroup().
 		Only(ctx)
@@ -143,15 +156,27 @@ func (r *userSubscriptionRepository) Update(ctx context.Context, sub *service.Us
 		SetStartsAt(sub.StartsAt).
 		SetExpiresAt(sub.ExpiresAt).
 		SetStatus(sub.Status).
-		SetNillableDailyWindowStart(sub.DailyWindowStart).
-		SetNillableWeeklyWindowStart(sub.WeeklyWindowStart).
-		SetNillableMonthlyWindowStart(sub.MonthlyWindowStart).
 		SetDailyUsageUsd(sub.DailyUsageUSD).
 		SetWeeklyUsageUsd(sub.WeeklyUsageUSD).
 		SetMonthlyUsageUsd(sub.MonthlyUsageUSD).
 		SetNillableAssignedBy(sub.AssignedBy).
 		SetAssignedAt(sub.AssignedAt).
 		SetNotes(sub.Notes)
+	if sub.DailyWindowStart != nil {
+		builder.SetDailyWindowStart(*sub.DailyWindowStart)
+	} else {
+		builder.ClearDailyWindowStart()
+	}
+	if sub.WeeklyWindowStart != nil {
+		builder.SetWeeklyWindowStart(*sub.WeeklyWindowStart)
+	} else {
+		builder.ClearWeeklyWindowStart()
+	}
+	if sub.MonthlyWindowStart != nil {
+		builder.SetMonthlyWindowStart(*sub.MonthlyWindowStart)
+	} else {
+		builder.ClearMonthlyWindowStart()
+	}
 
 	updated, err := builder.Save(ctx)
 	if err == nil {
@@ -202,6 +227,7 @@ func (r *userSubscriptionRepository) ListActiveByUserID(ctx context.Context, use
 			usersubscription.UserIDEQ(userID),
 			usersubscription.StatusEQ(service.SubscriptionStatusActive),
 			usersubscription.ExpiresAtGT(time.Now()),
+			usersubscription.DeletedAtIsNil(),
 		).
 		WithGroup().
 		Order(dbent.Desc(usersubscription.FieldCreatedAt)).
@@ -336,12 +362,21 @@ func (r *userSubscriptionRepository) List(ctx context.Context, params pagination
 func (r *userSubscriptionRepository) ExistsByUserIDAndGroupID(ctx context.Context, userID, groupID int64) (bool, error) {
 	client := clientFromContext(ctx, r.client)
 	return client.UserSubscription.Query().
-		Where(usersubscription.UserIDEQ(userID), usersubscription.GroupIDEQ(groupID)).
+		Where(usersubscription.UserIDEQ(userID), usersubscription.GroupIDEQ(groupID), usersubscription.DeletedAtIsNil()).
 		Exist(ctx)
 }
 
 func (r *userSubscriptionRepository) ExistsActiveByUserIDAndGroupID(ctx context.Context, userID, groupID int64) (bool, error) {
-	return r.ExistsByUserIDAndGroupID(ctx, userID, groupID)
+	client := clientFromContext(ctx, r.client)
+	return client.UserSubscription.Query().
+		Where(
+			usersubscription.UserIDEQ(userID),
+			usersubscription.GroupIDEQ(groupID),
+			usersubscription.StatusEQ(service.SubscriptionStatusActive),
+			usersubscription.ExpiresAtGT(time.Now()),
+			usersubscription.DeletedAtIsNil(),
+		).
+		Exist(ctx)
 }
 
 func (r *userSubscriptionRepository) ExtendExpiry(ctx context.Context, subscriptionID int64, newExpiresAt time.Time) error {
@@ -384,7 +419,45 @@ func (r *userSubscriptionRepository) ActivateWindows(ctx context.Context, id int
 	return r.translateConditionalWindowReset(ctx, client, id, n, err)
 }
 
+func (r *userSubscriptionRepository) ActivatePendingWindows(ctx context.Context, id int64, start time.Time, daily, weekly, monthly bool) error {
+	if !daily && !weekly && !monthly {
+		return nil
+	}
+	client := clientFromContext(ctx, r.client)
+	if daily {
+		n, err := client.UserSubscription.Update().
+			Where(usersubscription.ID(id), usersubscription.DailyWindowStartIsNil()).
+			SetDailyWindowStart(start).
+			Save(ctx)
+		if err := r.translateConditionalWindowReset(ctx, client, id, n, err); err != nil {
+			return err
+		}
+	}
+	if weekly {
+		n, err := client.UserSubscription.Update().
+			Where(usersubscription.ID(id), usersubscription.WeeklyWindowStartIsNil()).
+			SetWeeklyWindowStart(start).
+			Save(ctx)
+		if err := r.translateConditionalWindowReset(ctx, client, id, n, err); err != nil {
+			return err
+		}
+	}
+	if monthly {
+		n, err := client.UserSubscription.Update().
+			Where(usersubscription.ID(id), usersubscription.MonthlyWindowStartIsNil()).
+			SetMonthlyWindowStart(start).
+			Save(ctx)
+		if err := r.translateConditionalWindowReset(ctx, client, id, n, err); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (r *userSubscriptionRepository) ResetUsageWindows(ctx context.Context, id int64, resetDaily, resetWeekly, resetMonthly bool, dailyStart, periodicStart time.Time) error {
+	if !resetDaily && !resetWeekly && !resetMonthly {
+		return nil
+	}
 	client := clientFromContext(ctx, r.client)
 	update := client.UserSubscription.UpdateOneID(id)
 	if resetDaily {
@@ -408,10 +481,13 @@ func (r *userSubscriptionRepository) ResetDailyUsage(ctx context.Context, id int
 	} else {
 		query = query.Where(usersubscription.DailyWindowStartEQ(*expectedWindowStart))
 	}
-	n, err := query.
-		SetDailyUsageUsd(0).
-		SetDailyWindowStart(newWindowStart).
-		Save(ctx)
+	update := query.SetDailyUsageUsd(0)
+	if newWindowStart.IsZero() {
+		update.ClearDailyWindowStart()
+	} else {
+		update.SetDailyWindowStart(newWindowStart)
+	}
+	n, err := update.Save(ctx)
 	return r.translateConditionalWindowReset(ctx, client, id, n, err)
 }
 
@@ -423,10 +499,13 @@ func (r *userSubscriptionRepository) ResetWeeklyUsage(ctx context.Context, id in
 	} else {
 		query = query.Where(usersubscription.WeeklyWindowStartEQ(*expectedWindowStart))
 	}
-	n, err := query.
-		SetWeeklyUsageUsd(0).
-		SetWeeklyWindowStart(newWindowStart).
-		Save(ctx)
+	update := query.SetWeeklyUsageUsd(0)
+	if newWindowStart.IsZero() {
+		update.ClearWeeklyWindowStart()
+	} else {
+		update.SetWeeklyWindowStart(newWindowStart)
+	}
+	n, err := update.Save(ctx)
 	return r.translateConditionalWindowReset(ctx, client, id, n, err)
 }
 
@@ -438,11 +517,24 @@ func (r *userSubscriptionRepository) ResetMonthlyUsage(ctx context.Context, id i
 	} else {
 		query = query.Where(usersubscription.MonthlyWindowStartEQ(*expectedWindowStart))
 	}
-	n, err := query.
-		SetMonthlyUsageUsd(0).
-		SetMonthlyWindowStart(newWindowStart).
-		Save(ctx)
+	update := query.SetMonthlyUsageUsd(0)
+	if newWindowStart.IsZero() {
+		update.ClearMonthlyWindowStart()
+	} else {
+		update.SetMonthlyWindowStart(newWindowStart)
+	}
+	n, err := update.Save(ctx)
 	return r.translateConditionalWindowReset(ctx, client, id, n, err)
+}
+
+func (r *userSubscriptionRepository) SetUsage(ctx context.Context, id int64, dailyUsageUSD, weeklyUsageUSD, monthlyUsageUSD float64) error {
+	client := clientFromContext(ctx, r.client)
+	_, err := client.UserSubscription.UpdateOneID(id).
+		SetDailyUsageUsd(dailyUsageUSD).
+		SetWeeklyUsageUsd(weeklyUsageUSD).
+		SetMonthlyUsageUsd(monthlyUsageUSD).
+		Save(ctx)
+	return translatePersistenceError(err, service.ErrSubscriptionNotFound, nil)
 }
 
 func (r *userSubscriptionRepository) translateConditionalWindowReset(ctx context.Context, client *dbent.Client, id int64, affected int, err error) error {
@@ -502,16 +594,71 @@ func (r *userSubscriptionRepository) IncrementUsage(ctx context.Context, id int6
 	return service.ErrSubscriptionNotFound
 }
 
-func (r *userSubscriptionRepository) BatchUpdateExpiredStatus(ctx context.Context) (int64, error) {
+func (r *userSubscriptionRepository) ListActiveUserIDsByGroupID(ctx context.Context, groupID int64) ([]int64, error) {
 	client := clientFromContext(ctx, r.client)
+	subs, err := client.UserSubscription.Query().
+		Where(
+			usersubscription.GroupIDEQ(groupID),
+			usersubscription.StatusEQ(service.SubscriptionStatusActive),
+			usersubscription.ExpiresAtGT(time.Now()),
+			usersubscription.DeletedAtIsNil(),
+		).
+		Select(usersubscription.FieldUserID).
+		All(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	seen := make(map[int64]struct{}, len(subs))
+	userIDs := make([]int64, 0, len(subs))
+	for _, sub := range subs {
+		if _, ok := seen[sub.UserID]; ok {
+			continue
+		}
+		seen[sub.UserID] = struct{}{}
+		userIDs = append(userIDs, sub.UserID)
+	}
+	return userIDs, nil
+}
+
+func (r *userSubscriptionRepository) BatchUpdateExpiredStatus(ctx context.Context) ([]service.ExpiredSubscriptionRef, error) {
+	client := clientFromContext(ctx, r.client)
+	now := time.Now()
+	expired, err := client.UserSubscription.Query().
+		Where(
+			usersubscription.StatusEQ(service.SubscriptionStatusActive),
+			usersubscription.ExpiresAtLTE(now),
+			usersubscription.DeletedAtIsNil(),
+		).
+		Select(usersubscription.FieldUserID, usersubscription.FieldGroupID).
+		All(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(expired) == 0 {
+		return nil, nil
+	}
+
 	n, err := client.UserSubscription.Update().
 		Where(
 			usersubscription.StatusEQ(service.SubscriptionStatusActive),
-			usersubscription.ExpiresAtLTE(time.Now()),
+			usersubscription.ExpiresAtLTE(now),
+			usersubscription.DeletedAtIsNil(),
 		).
 		SetStatus(service.SubscriptionStatusExpired).
 		Save(ctx)
-	return int64(n), err
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return nil, nil
+	}
+
+	refs := make([]service.ExpiredSubscriptionRef, 0, len(expired))
+	for _, sub := range expired {
+		refs = append(refs, service.ExpiredSubscriptionRef{UserID: sub.UserID, GroupID: sub.GroupID})
+	}
+	return refs, nil
 }
 
 // Extra repository helpers (currently used only by integration tests).

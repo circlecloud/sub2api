@@ -420,6 +420,7 @@
                 :subscription-type="sub.group?.subscription_type"
                 :rate-multiplier="sub.group?.rate_multiplier"
                 :days-remaining="sub.expires_at ? getDaysRemaining(sub.expires_at) : null"
+                :expires-at="sub.expires_at"
                 :title="sub.expires_at ? formatDateTime(sub.expires_at) : ''"
               />
             </div>

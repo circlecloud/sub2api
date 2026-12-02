@@ -355,6 +355,11 @@ func ProfitSafetyBuffer(v float64) predicate.Group {
 	return predicate.Group(sql.FieldEQ(FieldProfitSafetyBuffer, v))
 }
 
+// SubscriptionConcurrency applies equality check predicate on the "subscription_concurrency" field. It's identical to SubscriptionConcurrencyEQ.
+func SubscriptionConcurrency(v int) predicate.Group {
+	return predicate.Group(sql.FieldEQ(FieldSubscriptionConcurrency, v))
+}
+
 // CreatedAtEQ applies the EQ predicate on the "created_at" field.
 func CreatedAtEQ(v time.Time) predicate.Group {
 	return predicate.Group(sql.FieldEQ(FieldCreatedAt, v))
@@ -2678,6 +2683,46 @@ func ProfitSafetyBufferLT(v float64) predicate.Group {
 // ProfitSafetyBufferLTE applies the LTE predicate on the "profit_safety_buffer" field.
 func ProfitSafetyBufferLTE(v float64) predicate.Group {
 	return predicate.Group(sql.FieldLTE(FieldProfitSafetyBuffer, v))
+}
+
+// SubscriptionConcurrencyEQ applies the EQ predicate on the "subscription_concurrency" field.
+func SubscriptionConcurrencyEQ(v int) predicate.Group {
+	return predicate.Group(sql.FieldEQ(FieldSubscriptionConcurrency, v))
+}
+
+// SubscriptionConcurrencyNEQ applies the NEQ predicate on the "subscription_concurrency" field.
+func SubscriptionConcurrencyNEQ(v int) predicate.Group {
+	return predicate.Group(sql.FieldNEQ(FieldSubscriptionConcurrency, v))
+}
+
+// SubscriptionConcurrencyIn applies the In predicate on the "subscription_concurrency" field.
+func SubscriptionConcurrencyIn(vs ...int) predicate.Group {
+	return predicate.Group(sql.FieldIn(FieldSubscriptionConcurrency, vs...))
+}
+
+// SubscriptionConcurrencyNotIn applies the NotIn predicate on the "subscription_concurrency" field.
+func SubscriptionConcurrencyNotIn(vs ...int) predicate.Group {
+	return predicate.Group(sql.FieldNotIn(FieldSubscriptionConcurrency, vs...))
+}
+
+// SubscriptionConcurrencyGT applies the GT predicate on the "subscription_concurrency" field.
+func SubscriptionConcurrencyGT(v int) predicate.Group {
+	return predicate.Group(sql.FieldGT(FieldSubscriptionConcurrency, v))
+}
+
+// SubscriptionConcurrencyGTE applies the GTE predicate on the "subscription_concurrency" field.
+func SubscriptionConcurrencyGTE(v int) predicate.Group {
+	return predicate.Group(sql.FieldGTE(FieldSubscriptionConcurrency, v))
+}
+
+// SubscriptionConcurrencyLT applies the LT predicate on the "subscription_concurrency" field.
+func SubscriptionConcurrencyLT(v int) predicate.Group {
+	return predicate.Group(sql.FieldLT(FieldSubscriptionConcurrency, v))
+}
+
+// SubscriptionConcurrencyLTE applies the LTE predicate on the "subscription_concurrency" field.
+func SubscriptionConcurrencyLTE(v int) predicate.Group {
+	return predicate.Group(sql.FieldLTE(FieldSubscriptionConcurrency, v))
 }
 
 // HasAPIKeys applies the HasEdge predicate on the "api_keys" edge.

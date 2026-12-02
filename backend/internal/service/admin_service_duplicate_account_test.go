@@ -270,7 +270,7 @@ func TestDuplicateAccountPreservesUngroupedState(t *testing.T) {
 func TestDuplicateAccountSimpleModeRejectsCompositeGroupBinding(t *testing.T) {
 	ctx := context.Background()
 	repo := newDuplicateAccountRepoStub()
-	groupRepo := &groupRepoStubForAdmin{getByIDByID: map[int64]*Group{
+	groupRepo := &groupRepoStubForAdmin{getByIDMap: map[int64]*Group{
 		9: {ID: 9, Platform: PlatformComposite},
 	}}
 	svc := &adminServiceImpl{

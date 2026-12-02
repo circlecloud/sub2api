@@ -940,6 +940,20 @@ func (_c *GroupCreate) SetNillableProfitSafetyBuffer(v *float64) *GroupCreate {
 	return _c
 }
 
+// SetSubscriptionConcurrency sets the "subscription_concurrency" field.
+func (_c *GroupCreate) SetSubscriptionConcurrency(v int) *GroupCreate {
+	_c.mutation.SetSubscriptionConcurrency(v)
+	return _c
+}
+
+// SetNillableSubscriptionConcurrency sets the "subscription_concurrency" field if the given value is not nil.
+func (_c *GroupCreate) SetNillableSubscriptionConcurrency(v *int) *GroupCreate {
+	if v != nil {
+		_c.SetSubscriptionConcurrency(*v)
+	}
+	return _c
+}
+
 // AddAPIKeyIDs adds the "api_keys" edge to the APIKey entity by IDs.
 func (_c *GroupCreate) AddAPIKeyIDs(ids ...int64) *GroupCreate {
 	_c.mutation.AddAPIKeyIDs(ids...)
@@ -1257,6 +1271,10 @@ func (_c *GroupCreate) defaults() error {
 		v := group.DefaultProfitSafetyBuffer
 		_c.mutation.SetProfitSafetyBuffer(v)
 	}
+	if _, ok := _c.mutation.SubscriptionConcurrency(); !ok {
+		v := group.DefaultSubscriptionConcurrency
+		_c.mutation.SetSubscriptionConcurrency(v)
+	}
 	return nil
 }
 
@@ -1472,6 +1490,14 @@ func (_c *GroupCreate) check() error {
 	}
 	if _, ok := _c.mutation.ProfitSafetyBuffer(); !ok {
 		return &ValidationError{Name: "profit_safety_buffer", err: errors.New(`ent: missing required field "Group.profit_safety_buffer"`)}
+	}
+	if _, ok := _c.mutation.SubscriptionConcurrency(); !ok {
+		return &ValidationError{Name: "subscription_concurrency", err: errors.New(`ent: missing required field "Group.subscription_concurrency"`)}
+	}
+	if v, ok := _c.mutation.SubscriptionConcurrency(); ok {
+		if err := group.SubscriptionConcurrencyValidator(v); err != nil {
+			return &ValidationError{Name: "subscription_concurrency", err: fmt.Errorf(`ent: validator failed for field "Group.subscription_concurrency": %w`, err)}
+		}
 	}
 	return nil
 }
@@ -1775,6 +1801,10 @@ func (_c *GroupCreate) createSpec() (*Group, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.ProfitSafetyBuffer(); ok {
 		_spec.SetField(group.FieldProfitSafetyBuffer, field.TypeFloat64, value)
 		_node.ProfitSafetyBuffer = value
+	}
+	if value, ok := _c.mutation.SubscriptionConcurrency(); ok {
+		_spec.SetField(group.FieldSubscriptionConcurrency, field.TypeInt, value)
+		_node.SubscriptionConcurrency = value
 	}
 	if nodes := _c.mutation.APIKeysIDs(); len(nodes) > 0 {
 		edge := &sqlgraph.EdgeSpec{
@@ -3021,6 +3051,24 @@ func (u *GroupUpsert) UpdateProfitSafetyBuffer() *GroupUpsert {
 // AddProfitSafetyBuffer adds v to the "profit_safety_buffer" field.
 func (u *GroupUpsert) AddProfitSafetyBuffer(v float64) *GroupUpsert {
 	u.Add(group.FieldProfitSafetyBuffer, v)
+	return u
+}
+
+// SetSubscriptionConcurrency sets the "subscription_concurrency" field.
+func (u *GroupUpsert) SetSubscriptionConcurrency(v int) *GroupUpsert {
+	u.Set(group.FieldSubscriptionConcurrency, v)
+	return u
+}
+
+// UpdateSubscriptionConcurrency sets the "subscription_concurrency" field to the value that was provided on create.
+func (u *GroupUpsert) UpdateSubscriptionConcurrency() *GroupUpsert {
+	u.SetExcluded(group.FieldSubscriptionConcurrency)
+	return u
+}
+
+// AddSubscriptionConcurrency adds v to the "subscription_concurrency" field.
+func (u *GroupUpsert) AddSubscriptionConcurrency(v int) *GroupUpsert {
+	u.Add(group.FieldSubscriptionConcurrency, v)
 	return u
 }
 
@@ -4343,6 +4391,27 @@ func (u *GroupUpsertOne) AddProfitSafetyBuffer(v float64) *GroupUpsertOne {
 func (u *GroupUpsertOne) UpdateProfitSafetyBuffer() *GroupUpsertOne {
 	return u.Update(func(s *GroupUpsert) {
 		s.UpdateProfitSafetyBuffer()
+	})
+}
+
+// SetSubscriptionConcurrency sets the "subscription_concurrency" field.
+func (u *GroupUpsertOne) SetSubscriptionConcurrency(v int) *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.SetSubscriptionConcurrency(v)
+	})
+}
+
+// AddSubscriptionConcurrency adds v to the "subscription_concurrency" field.
+func (u *GroupUpsertOne) AddSubscriptionConcurrency(v int) *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.AddSubscriptionConcurrency(v)
+	})
+}
+
+// UpdateSubscriptionConcurrency sets the "subscription_concurrency" field to the value that was provided on create.
+func (u *GroupUpsertOne) UpdateSubscriptionConcurrency() *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.UpdateSubscriptionConcurrency()
 	})
 }
 
@@ -5831,6 +5900,27 @@ func (u *GroupUpsertBulk) AddProfitSafetyBuffer(v float64) *GroupUpsertBulk {
 func (u *GroupUpsertBulk) UpdateProfitSafetyBuffer() *GroupUpsertBulk {
 	return u.Update(func(s *GroupUpsert) {
 		s.UpdateProfitSafetyBuffer()
+	})
+}
+
+// SetSubscriptionConcurrency sets the "subscription_concurrency" field.
+func (u *GroupUpsertBulk) SetSubscriptionConcurrency(v int) *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.SetSubscriptionConcurrency(v)
+	})
+}
+
+// AddSubscriptionConcurrency adds v to the "subscription_concurrency" field.
+func (u *GroupUpsertBulk) AddSubscriptionConcurrency(v int) *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.AddSubscriptionConcurrency(v)
+	})
+}
+
+// UpdateSubscriptionConcurrency sets the "subscription_concurrency" field to the value that was provided on create.
+func (u *GroupUpsertBulk) UpdateSubscriptionConcurrency() *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.UpdateSubscriptionConcurrency()
 	})
 }
 

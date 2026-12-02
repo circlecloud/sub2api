@@ -60,6 +60,39 @@ type AdjustSubscriptionRequest struct {
 	Days int `json:"days" binding:"required,min=-36500,max=36500"` // negative to shorten, positive to extend
 }
 
+// SetSubscriptionExpiryRequest represents direct subscription expiry update request.
+type SetSubscriptionExpiryRequest struct {
+	ExpiresAt int64 `json:"expires_at" binding:"required"`
+}
+
+// SubscriptionBatchFilterRequest represents the current subscription list filters for batch operations.
+type SubscriptionBatchFilterRequest struct {
+	UserID   *int64 `json:"user_id,omitempty" binding:"omitempty,gt=0"`
+	GroupID  *int64 `json:"group_id,omitempty" binding:"omitempty,gt=0"`
+	Status   string `json:"status,omitempty" binding:"omitempty,oneof=active expired suspended"`
+	Platform string `json:"platform,omitempty"`
+}
+
+func (r SubscriptionBatchFilterRequest) toServiceFilter() service.SubscriptionBatchFilter {
+	return service.SubscriptionBatchFilter{
+		UserID:   r.UserID,
+		GroupID:  r.GroupID,
+		Status:   r.Status,
+		Platform: r.Platform,
+	}
+}
+
+// BulkSetSubscriptionExpiryRequest represents bulk setting unified expiry for filtered subscriptions.
+type BulkSetSubscriptionExpiryRequest struct {
+	SubscriptionBatchFilterRequest
+	ExpiresAt int64 `json:"expires_at" binding:"required"`
+}
+
+// BulkRevokeSubscriptionsRequest represents bulk deleting filtered subscriptions.
+type BulkRevokeSubscriptionsRequest struct {
+	SubscriptionBatchFilterRequest
+}
+
 // List handles listing all subscriptions with pagination and filters
 // GET /api/v1/admin/subscriptions
 func (h *SubscriptionHandler) List(c *gin.Context) {
@@ -235,11 +268,91 @@ func (h *SubscriptionHandler) Extend(c *gin.Context) {
 	}, func(data any) any { return adminSubscriptionResponse(c, data) })
 }
 
+// SetExpiry handles directly setting a subscription expiry timestamp.
+// POST /api/v1/admin/subscriptions/:id/expiry
+func (h *SubscriptionHandler) SetExpiry(c *gin.Context) {
+	subscriptionID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		response.BadRequest(c, "Invalid subscription ID")
+		return
+	}
+
+	var req SetSubscriptionExpiryRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, "Invalid request: "+err.Error())
+		return
+	}
+
+	idempotencyPayload := struct {
+		SubscriptionID int64                        `json:"subscription_id"`
+		Body           SetSubscriptionExpiryRequest `json:"body"`
+	}{
+		SubscriptionID: subscriptionID,
+		Body:           req,
+	}
+	executeAdminIdempotentJSON(c, "admin.subscriptions.set_expiry", idempotencyPayload, service.DefaultWriteIdempotencyTTL(), func(ctx context.Context) (any, error) {
+		subscription, execErr := h.subscriptionService.SetSubscriptionExpiry(ctx, subscriptionID, time.Unix(req.ExpiresAt, 0).UTC())
+		if execErr != nil {
+			return nil, execErr
+		}
+		return dto.UserSubscriptionFromServiceAdmin(subscription), nil
+	})
+}
+
+// BulkSetExpiry handles setting a unified expiry time for all currently filtered subscriptions.
+// POST /api/v1/admin/subscriptions/bulk-set-expiry
+func (h *SubscriptionHandler) BulkSetExpiry(c *gin.Context) {
+	var req BulkSetSubscriptionExpiryRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, "Invalid request: "+err.Error())
+		return
+	}
+
+	executeAdminIdempotentJSON(c, "admin.subscriptions.bulk_set_expiry", req, service.DefaultWriteIdempotencyTTL(), func(ctx context.Context) (any, error) {
+		result, execErr := h.subscriptionService.SetFilteredSubscriptionsExpiry(ctx, req.toServiceFilter(), time.Unix(req.ExpiresAt, 0).UTC())
+		if execErr != nil {
+			return nil, execErr
+		}
+		return gin.H{
+			"expires_at":    result.ExpiresAt,
+			"status":        result.Status,
+			"updated_count": result.UpdatedCount,
+		}, nil
+	})
+}
+
+// BulkRevoke deletes all currently filtered subscriptions.
+// POST /api/v1/admin/subscriptions/bulk-revoke
+func (h *SubscriptionHandler) BulkRevoke(c *gin.Context) {
+	var req BulkRevokeSubscriptionsRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, "Invalid request: "+err.Error())
+		return
+	}
+
+	executeAdminIdempotentJSON(c, "admin.subscriptions.bulk_revoke", req, service.DefaultWriteIdempotencyTTL(), func(ctx context.Context) (any, error) {
+		result, execErr := h.subscriptionService.RevokeFilteredSubscriptions(ctx, req.toServiceFilter())
+		if execErr != nil {
+			return nil, execErr
+		}
+		return gin.H{
+			"deleted_count": result.DeletedCount,
+		}, nil
+	})
+}
+
 // ResetSubscriptionQuotaRequest represents the reset quota request
 type ResetSubscriptionQuotaRequest struct {
 	Daily   bool `json:"daily"`
 	Weekly  bool `json:"weekly"`
 	Monthly bool `json:"monthly"`
+}
+
+// SetSubscriptionQuotaUsageRequest represents the manual quota usage request.
+type SetSubscriptionQuotaUsageRequest struct {
+	DailyUsageUSD   *float64 `json:"daily_usage_usd"`
+	WeeklyUsageUSD  *float64 `json:"weekly_usage_usd"`
+	MonthlyUsageUSD *float64 `json:"monthly_usage_usd"`
 }
 
 // ResetQuota resets daily, weekly, and/or monthly usage for a subscription.
@@ -267,9 +380,39 @@ func (h *SubscriptionHandler) ResetQuota(c *gin.Context) {
 	response.Success(c, adminSubscriptionResponse(c, dto.UserSubscriptionFromServiceAdmin(sub)))
 }
 
+// SetQuotaUsage manually sets current usage values for a subscription.
+// POST /api/v1/admin/subscriptions/:id/quota-usage
+func (h *SubscriptionHandler) SetQuotaUsage(c *gin.Context) {
+	subscriptionID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		response.BadRequest(c, "Invalid subscription ID")
+		return
+	}
+	var req SetSubscriptionQuotaUsageRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, "Invalid request: "+err.Error())
+		return
+	}
+	if req.DailyUsageUSD == nil || req.WeeklyUsageUSD == nil || req.MonthlyUsageUSD == nil {
+		response.BadRequest(c, "daily_usage_usd, weekly_usage_usd, and monthly_usage_usd are required")
+		return
+	}
+	if *req.DailyUsageUSD < 0 || *req.WeeklyUsageUSD < 0 || *req.MonthlyUsageUSD < 0 {
+		response.BadRequest(c, "Usage values must be non-negative")
+		return
+	}
+
+	sub, err := h.subscriptionService.AdminSetQuotaUsage(c.Request.Context(), subscriptionID, *req.DailyUsageUSD, *req.WeeklyUsageUSD, *req.MonthlyUsageUSD)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, dto.UserSubscriptionFromServiceAdmin(sub))
+}
+
 // Revoke handles revoking a subscription.
-// POST /api/v1/admin/subscriptions/:id/revoke
-// DELETE /api/v1/admin/subscriptions/:id is kept for backward compatibility.
+// DELETE /api/v1/admin/subscriptions/:id is the canonical endpoint.
+// POST /api/v1/admin/subscriptions/:id/revoke is kept for backward compatibility.
 func (h *SubscriptionHandler) Revoke(c *gin.Context) {
 	subscriptionID, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil {

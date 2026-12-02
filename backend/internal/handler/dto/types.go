@@ -845,6 +845,16 @@ type AdminUserSubscription struct {
 	AssignedByUser *User `json:"assigned_by_user,omitempty"`
 }
 
+// ResetQuotaResult 是普通用户重置订阅额度接口的响应 DTO。
+// subscription 必须使用 UserSubscription，避免泄露 notes/assigned_by/assigned_at 等管理员字段。
+type ResetQuotaResult struct {
+	Subscription      *UserSubscription `json:"subscription"`
+	DaysConsumed      int               `json:"days_consumed"`
+	Resets            []string          `json:"resets"`
+	PreviousExpiresAt time.Time         `json:"previous_expires_at"`
+	NewExpiresAt      time.Time         `json:"new_expires_at"`
+	Note              string            `json:"note"`
+}
 type BulkAssignResult struct {
 	SuccessCount  int                     `json:"success_count"`
 	CreatedCount  int                     `json:"created_count"`

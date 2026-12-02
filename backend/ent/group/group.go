@@ -154,6 +154,8 @@ const (
 	FieldProfitMinMargin = "profit_min_margin"
 	// FieldProfitSafetyBuffer holds the string denoting the profit_safety_buffer field in the database.
 	FieldProfitSafetyBuffer = "profit_safety_buffer"
+	// FieldSubscriptionConcurrency holds the string denoting the subscription_concurrency field in the database.
+	FieldSubscriptionConcurrency = "subscription_concurrency"
 	// EdgeAPIKeys holds the string denoting the api_keys edge name in mutations.
 	EdgeAPIKeys = "api_keys"
 	// EdgeRedeemCodes holds the string denoting the redeem_codes edge name in mutations.
@@ -298,6 +300,7 @@ var Columns = []string{
 	FieldProfitControlEnabled,
 	FieldProfitMinMargin,
 	FieldProfitSafetyBuffer,
+	FieldSubscriptionConcurrency,
 }
 
 var (
@@ -449,6 +452,10 @@ var (
 	DefaultProfitMinMargin float64
 	// DefaultProfitSafetyBuffer holds the default value on creation for the "profit_safety_buffer" field.
 	DefaultProfitSafetyBuffer float64
+	// DefaultSubscriptionConcurrency holds the default value on creation for the "subscription_concurrency" field.
+	DefaultSubscriptionConcurrency int
+	// SubscriptionConcurrencyValidator is a validator for the "subscription_concurrency" field. It is called by the builders before save.
+	SubscriptionConcurrencyValidator func(int) error
 )
 
 // OrderOption defines the ordering options for the Group queries.
@@ -757,6 +764,11 @@ func ByProfitMinMargin(opts ...sql.OrderTermOption) OrderOption {
 // ByProfitSafetyBuffer orders the results by the profit_safety_buffer field.
 func ByProfitSafetyBuffer(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldProfitSafetyBuffer, opts...).ToFunc()
+}
+
+// BySubscriptionConcurrency orders the results by the subscription_concurrency field.
+func BySubscriptionConcurrency(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldSubscriptionConcurrency, opts...).ToFunc()
 }
 
 // ByAPIKeysCount orders the results by api_keys count.

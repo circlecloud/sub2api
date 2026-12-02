@@ -24,6 +24,8 @@ import {
   type BatchUpdateUserLimitsRequest,
   type BatchUpdateUserLimitsResponse,
 } from '@/api/admin/users'
+import { listByGroup, listByUser } from '@/api/admin/subscriptions'
+import type { PaginatedResponse, UserSubscription } from '@/types'
 
 type Assert<T extends true> = T
 type IsExact<T, U> = (
@@ -86,9 +88,16 @@ const batchRequestContractExact: Assert<
 const batchResponseContractExact: Assert<
   IsExact<BatchUpdateUserLimitsResponse, { affected: number }>
 > = true
+const listByGroupResponseContractExact: Assert<
+  IsExact<Awaited<ReturnType<typeof listByGroup>>, PaginatedResponse<UserSubscription>>
+> = true
+const listByUserResponseContractExact: Assert<
+  IsExact<Awaited<ReturnType<typeof listByUser>>, UserSubscription[]>
+> = true
 
 describe('admin users api auth identity binding', () => {
   beforeEach(() => {
+    get.mockReset()
     post.mockReset()
   })
 
@@ -193,3 +202,38 @@ describe('admin users API key group context', () => {
   })
 })
 
+describe('admin subscriptions api nested lists', () => {
+  beforeEach(() => {
+    get.mockReset()
+  })
+
+  it('keeps the group route paginated because the backend explicitly accepts pagination', async () => {
+    const response = {
+      items: [],
+      total: 0,
+      page: 2,
+      page_size: 50,
+      pages: 1,
+    } satisfies PaginatedResponse<UserSubscription>
+    get.mockResolvedValue({ data: response })
+
+    const result = await listByGroup(7, 2, 50)
+
+    expect(get).toHaveBeenCalledWith('/admin/groups/7/subscriptions', {
+      params: { page: 2, page_size: 50 },
+    })
+    expect(result).toBe(response)
+    expect(listByGroupResponseContractExact).toBe(true)
+  })
+
+  it('matches the user route direct-array response without pagination parameters', async () => {
+    const response: UserSubscription[] = []
+    get.mockResolvedValue({ data: response })
+
+    const result = await listByUser(9)
+
+    expect(get).toHaveBeenCalledWith('/admin/users/9/subscriptions')
+    expect(result).toBe(response)
+    expect(listByUserResponseContractExact).toBe(true)
+  })
+})

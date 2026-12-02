@@ -1252,6 +1252,27 @@ func (_u *GroupUpdate) AddProfitSafetyBuffer(v float64) *GroupUpdate {
 	return _u
 }
 
+// SetSubscriptionConcurrency sets the "subscription_concurrency" field.
+func (_u *GroupUpdate) SetSubscriptionConcurrency(v int) *GroupUpdate {
+	_u.mutation.ResetSubscriptionConcurrency()
+	_u.mutation.SetSubscriptionConcurrency(v)
+	return _u
+}
+
+// SetNillableSubscriptionConcurrency sets the "subscription_concurrency" field if the given value is not nil.
+func (_u *GroupUpdate) SetNillableSubscriptionConcurrency(v *int) *GroupUpdate {
+	if v != nil {
+		_u.SetSubscriptionConcurrency(*v)
+	}
+	return _u
+}
+
+// AddSubscriptionConcurrency adds value to the "subscription_concurrency" field.
+func (_u *GroupUpdate) AddSubscriptionConcurrency(v int) *GroupUpdate {
+	_u.mutation.AddSubscriptionConcurrency(v)
+	return _u
+}
+
 // AddAPIKeyIDs adds the "api_keys" edge to the APIKey entity by IDs.
 func (_u *GroupUpdate) AddAPIKeyIDs(ids ...int64) *GroupUpdate {
 	_u.mutation.AddAPIKeyIDs(ids...)
@@ -1580,6 +1601,11 @@ func (_u *GroupUpdate) check() error {
 	if v, ok := _u.mutation.MaxReasoningEffortOverLimit(); ok {
 		if err := group.MaxReasoningEffortOverLimitValidator(v); err != nil {
 			return &ValidationError{Name: "max_reasoning_effort_over_limit", err: fmt.Errorf(`ent: validator failed for field "Group.max_reasoning_effort_over_limit": %w`, err)}
+		}
+	}
+	if v, ok := _u.mutation.SubscriptionConcurrency(); ok {
+		if err := group.SubscriptionConcurrencyValidator(v); err != nil {
+			return &ValidationError{Name: "subscription_concurrency", err: fmt.Errorf(`ent: validator failed for field "Group.subscription_concurrency": %w`, err)}
 		}
 	}
 	return nil
@@ -1959,6 +1985,12 @@ func (_u *GroupUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if value, ok := _u.mutation.AddedProfitSafetyBuffer(); ok {
 		_spec.AddField(group.FieldProfitSafetyBuffer, field.TypeFloat64, value)
+	}
+	if value, ok := _u.mutation.SubscriptionConcurrency(); ok {
+		_spec.SetField(group.FieldSubscriptionConcurrency, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.AddedSubscriptionConcurrency(); ok {
+		_spec.AddField(group.FieldSubscriptionConcurrency, field.TypeInt, value)
 	}
 	if _u.mutation.APIKeysCleared() {
 		edge := &sqlgraph.EdgeSpec{
@@ -3489,6 +3521,27 @@ func (_u *GroupUpdateOne) AddProfitSafetyBuffer(v float64) *GroupUpdateOne {
 	return _u
 }
 
+// SetSubscriptionConcurrency sets the "subscription_concurrency" field.
+func (_u *GroupUpdateOne) SetSubscriptionConcurrency(v int) *GroupUpdateOne {
+	_u.mutation.ResetSubscriptionConcurrency()
+	_u.mutation.SetSubscriptionConcurrency(v)
+	return _u
+}
+
+// SetNillableSubscriptionConcurrency sets the "subscription_concurrency" field if the given value is not nil.
+func (_u *GroupUpdateOne) SetNillableSubscriptionConcurrency(v *int) *GroupUpdateOne {
+	if v != nil {
+		_u.SetSubscriptionConcurrency(*v)
+	}
+	return _u
+}
+
+// AddSubscriptionConcurrency adds value to the "subscription_concurrency" field.
+func (_u *GroupUpdateOne) AddSubscriptionConcurrency(v int) *GroupUpdateOne {
+	_u.mutation.AddSubscriptionConcurrency(v)
+	return _u
+}
+
 // AddAPIKeyIDs adds the "api_keys" edge to the APIKey entity by IDs.
 func (_u *GroupUpdateOne) AddAPIKeyIDs(ids ...int64) *GroupUpdateOne {
 	_u.mutation.AddAPIKeyIDs(ids...)
@@ -3830,6 +3883,11 @@ func (_u *GroupUpdateOne) check() error {
 	if v, ok := _u.mutation.MaxReasoningEffortOverLimit(); ok {
 		if err := group.MaxReasoningEffortOverLimitValidator(v); err != nil {
 			return &ValidationError{Name: "max_reasoning_effort_over_limit", err: fmt.Errorf(`ent: validator failed for field "Group.max_reasoning_effort_over_limit": %w`, err)}
+		}
+	}
+	if v, ok := _u.mutation.SubscriptionConcurrency(); ok {
+		if err := group.SubscriptionConcurrencyValidator(v); err != nil {
+			return &ValidationError{Name: "subscription_concurrency", err: fmt.Errorf(`ent: validator failed for field "Group.subscription_concurrency": %w`, err)}
 		}
 	}
 	return nil
@@ -4226,6 +4284,12 @@ func (_u *GroupUpdateOne) sqlSave(ctx context.Context) (_node *Group, err error)
 	}
 	if value, ok := _u.mutation.AddedProfitSafetyBuffer(); ok {
 		_spec.AddField(group.FieldProfitSafetyBuffer, field.TypeFloat64, value)
+	}
+	if value, ok := _u.mutation.SubscriptionConcurrency(); ok {
+		_spec.SetField(group.FieldSubscriptionConcurrency, field.TypeInt, value)
+	}
+	if value, ok := _u.mutation.AddedSubscriptionConcurrency(); ok {
+		_spec.AddField(group.FieldSubscriptionConcurrency, field.TypeInt, value)
 	}
 	if _u.mutation.APIKeysCleared() {
 		edge := &sqlgraph.EdgeSpec{

@@ -184,7 +184,7 @@ import Icon from '@/components/icons/Icon.vue'
 import { useSubscriptionStore } from '@/stores'
 import { FeatureFlags, isFeatureFlagEnabled } from '@/utils/featureFlags'
 import type { UserSubscription } from '@/types'
-import { getExpirationDateRelation } from '@/utils/subscriptionQuota'
+import { getSubscriptionRemainingParts } from '@/utils/subscriptionTime'
 
 const { t } = useI18n()
 
@@ -262,15 +262,29 @@ function formatUsage(used: number | undefined, limit: number | null | undefined)
 }
 
 function formatDaysRemaining(expiresAt: string): string {
-  const now = new Date()
-  const expires = new Date(expiresAt)
-  const diff = expires.getTime() - now.getTime()
-  const relation = getExpirationDateRelation(expires, now)
-  if (relation === 'expired') return t('subscriptionProgress.expired')
-  if (relation === 'today') return t('subscriptionProgress.expiresToday')
-  if (relation === 'tomorrow') return t('subscriptionProgress.expiresTomorrow')
-  const days = Math.ceil(diff / (1000 * 60 * 60 * 24))
-  return t('subscriptionProgress.daysRemaining', { days })
+  // Keep the lifecycle display driven by the shared expiry calculation so
+  // redeemed subscriptions and quota-reset extensions use the same clock.
+  const duration = getSubscriptionRemainingParts(expiresAt)
+  if (!duration) return t('subscriptionProgress.expired')
+
+  if (duration.totalMinutes <= 24 * 60) {
+    if (duration.totalHours <= 0) {
+      return t('subscriptionProgress.remainingMinutes', { minutes: duration.minutes })
+    }
+    return t('subscriptionProgress.remainingHoursMinutes', {
+      hours: duration.totalHours,
+      minutes: duration.minutes,
+    })
+  }
+
+  if (duration.totalMinutes <= 7 * 24 * 60) {
+    return t('subscriptionProgress.remainingDuration', {
+      days: duration.days,
+      hours: duration.hours,
+    })
+  }
+
+  return t('subscriptionProgress.daysRemaining', { days: Math.ceil(duration.totalMinutes / (24 * 60)) })
 }
 
 function getDaysRemainingClass(expiresAt: string): string {

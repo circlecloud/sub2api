@@ -456,7 +456,7 @@ func TestReserveFixedCharge(t *testing.T) {
 		require.NoError(t, reserve(svc, nil, nil, nil, 0))
 	})
 
-	t.Run("subscription windows must cover the amount", func(t *testing.T) {
+	t.Run("subscription precharge quota permits one whole charge", func(t *testing.T) {
 		daily := 5.0
 		group := &Group{ID: 2, SubscriptionType: SubscriptionTypeSubscription, DailyLimitUSD: &daily}
 		svc := newSvc(&fixedChargeCacheStub{sub: &SubscriptionCacheData{
@@ -464,7 +464,7 @@ func TestReserveFixedCharge(t *testing.T) {
 		}})
 		sub := &UserSubscription{ID: 1}
 		require.NoError(t, reserve(svc, nil, group, sub, 2))
-		require.ErrorIs(t, reserve(svc, nil, group, sub, 2.5), ErrDailyLimitExceeded)
+		require.NoError(t, reserve(svc, nil, group, sub, 2.5), "the full charge may exceed remaining subscription quota")
 	})
 
 	t.Run("api key quota and rate windows include the amount", func(t *testing.T) {
@@ -489,7 +489,7 @@ func TestReserveFixedCharge(t *testing.T) {
 
 		daily := 5.0
 		group := &Group{ID: 2, SubscriptionType: SubscriptionTypeSubscription, DailyLimitUSD: &daily}
-		subRepo := &fixedChargeSubscriptionRepoStub{sub: &UserSubscription{Status: SubscriptionStatusActive, DailyUsageUSD: 4}}
+		subRepo := &fixedChargeSubscriptionRepoStub{sub: &UserSubscription{Status: SubscriptionStatusActive, ExpiresAt: now.Add(time.Hour), DailyUsageUSD: 5}}
 		svc = reservingSvc(&fixedChargeCacheStub{sub: &SubscriptionCacheData{Status: SubscriptionStatusActive}}, subRepo, nil)
 		require.ErrorIs(t, reserve(svc, nil, group, &UserSubscription{ID: 1}, 2), ErrDailyLimitExceeded, "订阅缓存用量可能滞后")
 	})
@@ -498,16 +498,19 @@ func TestReserveFixedCharge(t *testing.T) {
 		daily := 110.0
 		group := &Group{ID: 2, SubscriptionType: SubscriptionTypeSubscription, DailyLimitUSD: &daily}
 		sub := &UserSubscription{ID: 1}
-		cache := &fixedChargeCacheStub{balance: 1000, sub: &SubscriptionCacheData{Status: SubscriptionStatusActive}}
+		cache := &fixedChargeCacheStub{balance: 0, sub: &SubscriptionCacheData{Status: SubscriptionStatusActive, ExpiresAt: time.Now().Add(time.Hour)}}
 		svc := reservingSvc(cache, nil, nil)
 		first, err := svc.ReserveFixedCharge(ctx, user, nil, group, sub, 103.5)
 		require.NoError(t, err)
+		second, err := svc.ReserveFixedCharge(ctx, user, nil, group, sub, 103.5)
+		require.NoError(t, err, "one complete charge can cross the remaining quota")
 		_, err = svc.ReserveFixedCharge(ctx, user, nil, group, sub, 103.5)
 		require.ErrorIs(t, err, ErrDailyLimitExceeded)
 		first.Release()
-		second, err := svc.ReserveFixedCharge(ctx, user, nil, group, sub, 103.5)
-		require.NoError(t, err)
 		second.Release()
+		fresh, err := svc.ReserveFixedCharge(ctx, user, nil, group, sub, 103.5)
+		require.NoError(t, err)
+		fresh.Release()
 
 		apiKey := &APIKey{ID: 5, Quota: 110}
 		first, err = svc.ReserveFixedCharge(ctx, user, apiKey, nil, nil, 103.5)

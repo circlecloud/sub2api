@@ -26,6 +26,14 @@ const (
 )
 
 // SubscriptionExpiryService periodically updates expired subscription status.
+type SubscriptionExpiryRecalculator interface {
+	RecalculateUserConcurrency(ctx context.Context, userID int64, opts ...SubscriptionConcurrencyAdjustmentOption) error
+}
+
+type SubscriptionExpiryCacheInvalidator interface {
+	InvalidateSubscription(ctx context.Context, userID, groupID int64) error
+}
+
 type SubscriptionExpiryService struct {
 	userSubRepo              UserSubscriptionRepository
 	settingRepo              SettingRepository
@@ -35,21 +43,39 @@ type SubscriptionExpiryService struct {
 	stopOnce                 sync.Once
 	wg                       sync.WaitGroup
 
-	lockCache  LeaderLockCache
-	db         *sql.DB
-	instanceID string
+	lockCache    LeaderLockCache
+	db           *sql.DB
+	instanceID   string
+	recalculator SubscriptionExpiryRecalculator
+	invalidator  SubscriptionExpiryCacheInvalidator
 
 	smtpWarningMu   sync.Mutex
 	lastSMTPWarning time.Time
 }
 
-func NewSubscriptionExpiryService(userSubRepo UserSubscriptionRepository, interval time.Duration) *SubscriptionExpiryService {
-	return &SubscriptionExpiryService{
+type SubscriptionExpiryServiceOption func(*SubscriptionExpiryService)
+
+func WithSubscriptionExpiryRecalculator(recalculator SubscriptionExpiryRecalculator) SubscriptionExpiryServiceOption {
+	return func(s *SubscriptionExpiryService) { s.recalculator = recalculator }
+}
+
+func WithSubscriptionExpiryInvalidator(invalidator SubscriptionExpiryCacheInvalidator) SubscriptionExpiryServiceOption {
+	return func(s *SubscriptionExpiryService) { s.invalidator = invalidator }
+}
+
+func NewSubscriptionExpiryService(userSubRepo UserSubscriptionRepository, interval time.Duration, opts ...SubscriptionExpiryServiceOption) *SubscriptionExpiryService {
+	svc := &SubscriptionExpiryService{
 		userSubRepo: userSubRepo,
 		interval:    interval,
 		stopCh:      make(chan struct{}),
 		instanceID:  uuid.NewString(),
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(svc)
+		}
+	}
+	return svc
 }
 
 // SetLeaderLock injects the leader-lock cache and DB used to elect a single
@@ -107,13 +133,30 @@ func (s *SubscriptionExpiryService) runOnce() {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	updated, err := s.userSubRepo.BatchUpdateExpiredStatus(ctx)
+	refs, err := s.userSubRepo.BatchUpdateExpiredStatus(ctx)
 	if err != nil {
 		log.Printf("[SubscriptionExpiry] Update expired subscriptions failed: %v", err)
 		return
 	}
-	if updated > 0 {
-		log.Printf("[SubscriptionExpiry] Updated %d expired subscriptions", updated)
+	if len(refs) > 0 {
+		log.Printf("[SubscriptionExpiry] Updated %d expired subscriptions", len(refs))
+
+		expiredGroupIDsByUser := make(map[int64][]int64, len(refs))
+		for _, ref := range refs {
+			expiredGroupIDsByUser[ref.UserID] = append(expiredGroupIDsByUser[ref.UserID], ref.GroupID)
+			if s.invalidator != nil {
+				if err := s.invalidator.InvalidateSubscription(ctx, ref.UserID, ref.GroupID); err != nil {
+					log.Printf("[SubscriptionExpiry] Invalidate subscription cache failed: user_id=%d group_id=%d err=%v", ref.UserID, ref.GroupID, err)
+				}
+			}
+		}
+		if s.recalculator != nil {
+			for userID, groupIDs := range expiredGroupIDsByUser {
+				if err := s.recalculator.RecalculateUserConcurrency(ctx, userID, WithExpiredSubscriptionGroups(groupIDs...)); err != nil {
+					log.Printf("[SubscriptionExpiry] Recalculate user concurrency failed: user_id=%d err=%v", userID, err)
+				}
+			}
+		}
 	}
 	s.sendExpiryReminders(ctx)
 }

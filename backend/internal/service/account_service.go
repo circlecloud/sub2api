@@ -284,7 +284,14 @@ type AdminAccountRepository interface {
 	AccountBillingSettingsRepository
 }
 
+// NullableInt64Update describes an explicit nullable int64 update.
+// A nil *NullableInt64Update means "do not change"; a non-nil update with nil Value means "clear".
+type NullableInt64Update struct {
+	Value *int64
+}
+
 // AccountBulkUpdate describes the fields that can be updated in a bulk operation.
+
 // Nil pointers mean "do not change".
 type AccountBulkUpdate struct {
 	Name               *string

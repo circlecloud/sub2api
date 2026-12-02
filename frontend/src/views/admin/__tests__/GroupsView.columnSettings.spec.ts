@@ -298,6 +298,7 @@ describe('admin GroupsView column settings', () => {
     const wrapper = await mountView()
 
     expect(columnKeys(wrapper)).toEqual([
+      'select',
       'name',
       'platform',
       'billing_type',
@@ -390,6 +391,7 @@ describe('admin GroupsView column settings', () => {
     const wrapper = await mountView()
 
     expect(columnKeys(wrapper)).toEqual([
+      'select',
       'name',
       'platform',
       'billing_type',
@@ -412,6 +414,7 @@ describe('admin GroupsView column settings', () => {
     await clickColumnToggle(wrapper, 'Usage')
 
     expect(columnKeys(wrapper)).toEqual([
+      'select',
       'name',
       'platform',
       'billing_type',

@@ -714,10 +714,14 @@ func registerSubscriptionRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		subscriptions.POST("/assign", h.Admin.Subscription.Assign)
 		subscriptions.POST("/bulk-assign", h.Admin.Subscription.BulkAssign)
 		subscriptions.POST("/bulk-action", h.Admin.Subscription.BulkAction)
+		subscriptions.POST("/bulk-set-expiry", h.Admin.Subscription.BulkSetExpiry)
+		subscriptions.POST("/bulk-revoke", h.Admin.Subscription.BulkRevoke)
 		subscriptions.POST("/:id/extend", h.Admin.Subscription.Extend)
+		subscriptions.POST("/:id/expiry", h.Admin.Subscription.SetExpiry)
 		subscriptions.POST("/:id/reset-quota", h.Admin.Subscription.ResetQuota)
 		subscriptions.POST("/:id/revoke", h.Admin.Subscription.Revoke)
 		subscriptions.POST("/:id/restore", h.Admin.Subscription.Restore)
+		subscriptions.POST("/:id/quota-usage", h.Admin.Subscription.SetQuotaUsage)
 		subscriptions.DELETE("/:id", h.Admin.Subscription.Revoke)
 	}
 

@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/stretchr/testify/require"
 )
 
@@ -46,6 +47,58 @@ func (f *fakeLeaderLockCache) heldBy(key string) string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.owners[key]
+}
+
+type leaderLockSubscriptionExpiryRepoStub struct {
+	userSubRepoNoop
+	listCalls int
+}
+
+func (r *leaderLockSubscriptionExpiryRepoStub) List(context.Context, pagination.PaginationParams, *int64, *int64, string, string, string, string) ([]UserSubscription, *pagination.PaginationResult, error) {
+	r.listCalls++
+	return nil, &pagination.PaginationResult{Page: 1, Pages: 1}, nil
+}
+
+type leaderLockSubscriptionExpirySettingRepoStub struct {
+	values map[string]string
+}
+
+func (r *leaderLockSubscriptionExpirySettingRepoStub) Get(context.Context, string) (*Setting, error) {
+	return nil, ErrSettingNotFound
+}
+
+func (r *leaderLockSubscriptionExpirySettingRepoStub) GetValue(_ context.Context, key string) (string, error) {
+	value, ok := r.values[key]
+	if !ok {
+		return "", ErrSettingNotFound
+	}
+	return value, nil
+}
+
+func (r *leaderLockSubscriptionExpirySettingRepoStub) Set(context.Context, string, string) error {
+	return nil
+}
+
+func (r *leaderLockSubscriptionExpirySettingRepoStub) GetMultiple(_ context.Context, keys []string) (map[string]string, error) {
+	values := make(map[string]string, len(keys))
+	for _, key := range keys {
+		if value, ok := r.values[key]; ok {
+			values[key] = value
+		}
+	}
+	return values, nil
+}
+
+func (r *leaderLockSubscriptionExpirySettingRepoStub) SetMultiple(context.Context, map[string]string) error {
+	return nil
+}
+
+func (r *leaderLockSubscriptionExpirySettingRepoStub) GetAll(context.Context) (map[string]string, error) {
+	return nil, nil
+}
+
+func (r *leaderLockSubscriptionExpirySettingRepoStub) Delete(context.Context, string) error {
+	return nil
 }
 
 func TestTryAcquireSingletonLeaderLock_NoBackendRunsUngated(t *testing.T) {
@@ -91,8 +144,8 @@ func TestSubscriptionExpiryService_ReminderSkipsScanWhenNotLeader(t *testing.T) 
 	// A peer already holds the reminder leader lock.
 	_, _ = cache.TryAcquireLeaderLock(context.Background(), subscriptionExpiryReminderLeaderLockKey, "peer", time.Minute)
 
-	repo := &subscriptionExpiryRepoStub{}
-	settingRepo := &subscriptionExpirySettingRepoStub{values: map[string]string{SettingKeySMTPHost: "smtp.example.com"}}
+	repo := &leaderLockSubscriptionExpiryRepoStub{}
+	settingRepo := &leaderLockSubscriptionExpirySettingRepoStub{values: map[string]string{SettingKeySMTPHost: "smtp.example.com"}}
 	svc := NewSubscriptionExpiryService(repo, time.Minute)
 	svc.SetSettingRepository(settingRepo)
 	svc.SetNotificationEmailService(NewNotificationEmailService(settingRepo, NewEmailService(settingRepo, nil)))
@@ -104,8 +157,8 @@ func TestSubscriptionExpiryService_ReminderSkipsScanWhenNotLeader(t *testing.T) 
 }
 
 func TestSubscriptionExpiryService_ReminderScansWhenLeader(t *testing.T) {
-	repo := &subscriptionExpiryRepoStub{}
-	settingRepo := &subscriptionExpirySettingRepoStub{values: map[string]string{SettingKeySMTPHost: "smtp.example.com"}}
+	repo := &leaderLockSubscriptionExpiryRepoStub{}
+	settingRepo := &leaderLockSubscriptionExpirySettingRepoStub{values: map[string]string{SettingKeySMTPHost: "smtp.example.com"}}
 	svc := NewSubscriptionExpiryService(repo, time.Minute)
 	svc.SetSettingRepository(settingRepo)
 	svc.SetNotificationEmailService(NewNotificationEmailService(settingRepo, NewEmailService(settingRepo, nil)))
@@ -126,8 +179,8 @@ func TestSubscriptionExpiryService_ReminderRunsEveryCycleSingleInstance(t *testi
 	}
 	for name, cache := range cases {
 		t.Run(name, func(t *testing.T) {
-			repo := &subscriptionExpiryRepoStub{}
-			settingRepo := &subscriptionExpirySettingRepoStub{values: map[string]string{SettingKeySMTPHost: "smtp.example.com"}}
+			repo := &leaderLockSubscriptionExpiryRepoStub{}
+			settingRepo := &leaderLockSubscriptionExpirySettingRepoStub{values: map[string]string{SettingKeySMTPHost: "smtp.example.com"}}
 			svc := NewSubscriptionExpiryService(repo, time.Minute)
 			svc.SetSettingRepository(settingRepo)
 			svc.SetNotificationEmailService(NewNotificationEmailService(settingRepo, NewEmailService(settingRepo, nil)))

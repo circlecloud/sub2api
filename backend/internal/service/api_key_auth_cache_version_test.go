@@ -115,3 +115,25 @@ func TestAPIKeyService_RejectsV16AuthSnapshotsMissingCombinedSchema(t *testing.T
 		})
 	}
 }
+func TestAPIKeyAuthGroupSnapshot_SubscriptionConcurrencyJSONZeroValueCompatible(t *testing.T) {
+	var legacy APIKeyAuthGroupSnapshot
+	if err := json.Unmarshal([]byte(`{"id":7,"subscription_type":"subscription"}`), &legacy); err != nil {
+		t.Fatalf("unmarshal legacy group snapshot: %v", err)
+	}
+	if legacy.SubscriptionConcurrency != 0 {
+		t.Fatalf("expected missing subscription_concurrency to default to zero, got %d", legacy.SubscriptionConcurrency)
+	}
+
+	payload, err := json.Marshal(APIKeyAuthGroupSnapshot{ID: 7})
+	if err != nil {
+		t.Fatalf("marshal zero-value group snapshot: %v", err)
+	}
+	var encoded map[string]any
+	if err := json.Unmarshal(payload, &encoded); err != nil {
+		t.Fatalf("decode zero-value group snapshot: %v", err)
+	}
+	value, ok := encoded["subscription_concurrency"]
+	if !ok || value != float64(0) {
+		t.Fatalf("expected explicit zero subscription_concurrency in JSON, got %#v", encoded["subscription_concurrency"])
+	}
+}

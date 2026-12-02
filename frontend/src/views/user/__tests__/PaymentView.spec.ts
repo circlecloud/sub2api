@@ -25,7 +25,7 @@ const showInfo = vi.hoisted(() => vi.fn())
 const showWarning = vi.hoisted(() => vi.fn())
 const getCheckoutInfo = vi.hoisted(() => vi.fn())
 const bridgeInvoke = vi.hoisted(() => vi.fn())
-const translate = vi.hoisted(() => vi.fn((key: string) => key))
+const translate = vi.hoisted(() => vi.fn((key: string, _params?: Record<string, unknown>) => key))
 // Public settings live in a reactive holder so tests can flip feature flags after mount
 // and exercise the watchers that react to them.
 const appStoreState = vi.hoisted(() => ({
@@ -45,12 +45,27 @@ vi.mock('vue-router', async () => {
   }
 })
 
+const paymentMessages = vi.hoisted<Record<string, string>>(() => ({
+  'userSubscriptions.daysRemaining': '剩余 {days} 天',
+  'userSubscriptions.remainingDuration': '剩余 {days} 天 {hours} 小时',
+  'userSubscriptions.remainingHoursMinutes': '剩余 {hours} 小时 {minutes} 分钟',
+  'userSubscriptions.remainingMinutes': '剩余 {minutes} 分钟',
+  'userSubscriptions.status.expired': '已过期',
+}))
+
 vi.mock('vue-i18n', async () => {
   const actual = await vi.importActual<typeof import('vue-i18n')>('vue-i18n')
   return {
     ...actual,
     useI18n: () => ({
-      t: translate,
+      t: (key: string, params?: Record<string, unknown>) => {
+        translate(key, params)
+        const template = paymentMessages[key] ?? key
+        return Object.entries(params ?? {}).reduce(
+          (text, [name, value]) => text.replaceAll(`{${name}}`, String(value)),
+          template,
+        )
+      },
     }),
   }
 })
@@ -582,6 +597,50 @@ describe('PaymentView payment recovery', () => {
     expect(wrapper.find('[data-test="method-selector"]').text()).toBe('ldc')
   })
 })
+
+  it('shows minutes for active subscriptions expiring within 24 hours', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-05-16T00:00:00Z'))
+
+    try {
+      routeState.query = {
+        tab: 'subscription',
+      }
+      activeSubscriptionsState.value = [
+        {
+          id: 102,
+          group_id: 3,
+          status: 'active',
+          expires_at: '2026-05-16T05:30:00.000Z',
+          group: {
+            name: 'OpenAI',
+            platform: 'openai',
+            rate_multiplier: 1,
+            daily_limit_usd: null,
+            weekly_limit_usd: null,
+            monthly_limit_usd: null,
+          },
+        },
+      ]
+
+      const wrapper = shallowMount(PaymentView, {
+        global: {
+          stubs: {
+            AppLayout: { template: '<div><slot /></div>' },
+            Teleport: true,
+            Transition: false,
+          },
+        },
+      })
+
+      await flushPromises()
+
+      expect(wrapper.text()).toContain('剩余 5 小时 30 分钟')
+      expect(wrapper.text()).not.toContain('剩余 1 天')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 
 describe('PaymentView WeChat JSAPI flow', () => {
   beforeEach(() => {

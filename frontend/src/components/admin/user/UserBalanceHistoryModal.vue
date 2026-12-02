@@ -109,12 +109,25 @@
                 <Icon :name="getIconName(item)" size="sm" :class="getIconColor(item)" />
               </div>
               <div>
-                <p class="text-sm font-medium text-gray-900 dark:text-white">
-                  {{ getItemTitle(item) }}
+                <div class="flex items-center gap-1.5">
+                  <p class="text-sm font-medium text-gray-900 dark:text-white">
+                    {{ getItemTitle(item) }}
+                  </p>
+                  <RedeemQuotaEventTooltip
+                    v-if="hasHistoryDetailsTooltip(item)"
+                    :type="getHistoryDetailsType(item)"
+                    :notes="item.notes"
+                    :value="item.value"
+                    :validity-days="item.validity_days"
+                    :group-name="getHistoryDetailsGroupName(item)"
+                  />
+                </div>
+                <p v-if="getItemSubtitle(item)" class="mt-0.5 text-xs text-gray-500 dark:text-dark-400">
+                  {{ getItemSubtitle(item) }}
                 </p>
                 <!-- Notes (admin adjustment reason) -->
                 <p
-                  v-if="item.notes"
+                  v-if="shouldShowNotes(item)"
                   class="mt-0.5 text-xs text-gray-500 dark:text-dark-400"
                   :title="item.notes"
                 >
@@ -131,10 +144,10 @@
                 {{ formatValue(item) }}
               </p>
               <p
-                v-if="isAdminType(item.type)"
+                v-if="getItemRightLabel(item)"
                 class="text-xs text-gray-400 dark:text-dark-500"
               >
-                {{ t('redeem.adminAdjustment') }}
+                {{ getItemRightLabel(item) }}
               </p>
               <p
                 v-else
@@ -180,6 +193,8 @@ import type { AdminUser } from '@/types'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import Select from '@/components/common/Select.vue'
 import Icon from '@/components/icons/Icon.vue'
+import RedeemQuotaEventTooltip from '@/components/redeem/RedeemQuotaEventTooltip.vue'
+import { getRedeemHistoryDisplay, getRedeemHistoryTypeOptions } from '@/utils/redeemHistoryDisplay'
 
 const props = defineProps<{ show: boolean; user: AdminUser | null; hideActions?: boolean }>()
 const emit = defineEmits(['close', 'deposit', 'withdraw'])
@@ -199,15 +214,13 @@ onUnmounted(() => { requestVersion++ })
 const totalPages = computed(() => Math.ceil(total.value / pageSize) || 1)
 
 // Type filter options
-const typeOptions = computed(() => [
-  { value: '', label: t('admin.users.allTypes') },
-  { value: 'balance', label: t('admin.users.typeBalance') },
-  { value: 'affiliate_balance', label: t('admin.users.typeAffiliateBalance') },
-  { value: 'admin_balance', label: t('admin.users.typeAdminBalance') },
-  { value: 'concurrency', label: t('admin.users.typeConcurrency') },
-  { value: 'admin_concurrency', label: t('admin.users.typeAdminConcurrency') },
-  { value: 'subscription', label: t('admin.users.typeSubscription') }
-])
+const typeOptions = computed(() => getRedeemHistoryTypeOptions(t, {
+  includeAll: true,
+  includeAffiliateBalance: true,
+  includeAdminAdjustments: true,
+  includeSystemConcurrency: true,
+  includeQuotaEvents: true,
+}))
 
 // Watch modal open
 watch(() => props.show, (v) => {
@@ -242,94 +255,48 @@ const loadHistory = async (page: number) => {
   }
 }
 
-// Helper: check if admin type
-const isAdminType = (type: string) => type === 'admin_balance' || type === 'admin_concurrency'
+const getItemDisplay = (item: BalanceHistoryItem) => getRedeemHistoryDisplay(item, t, { mode: 'admin-history' })
 
-// Helper: check if balance type (includes admin_balance)
-const isBalanceType = (type: string) => type === 'balance' || type === 'admin_balance' || type === 'affiliate_balance'
-
-// Helper: check if subscription type
-const isSubscriptionType = (type: string) => type === 'subscription'
-
-// Icon name based on type
-const getIconName = (item: BalanceHistoryItem) => {
-  if (isBalanceType(item.type)) return 'dollar'
-  if (isSubscriptionType(item.type)) return 'badge'
-  return 'bolt' // concurrency
-}
-
-// Icon background color
-const getIconBg = (item: BalanceHistoryItem) => {
-  if (isBalanceType(item.type)) {
-    return item.value >= 0
-      ? 'bg-emerald-100 dark:bg-emerald-900/30'
-      : 'bg-red-100 dark:bg-red-900/30'
-  }
-  if (isSubscriptionType(item.type)) return 'bg-purple-100 dark:bg-purple-900/30'
-  return item.value >= 0
-    ? 'bg-blue-100 dark:bg-blue-900/30'
-    : 'bg-orange-100 dark:bg-orange-900/30'
-}
-
-// Icon text color
-const getIconColor = (item: BalanceHistoryItem) => {
-  if (isBalanceType(item.type)) {
-    return item.value >= 0
-      ? 'text-emerald-600 dark:text-emerald-400'
-      : 'text-red-600 dark:text-red-400'
-  }
-  if (isSubscriptionType(item.type)) return 'text-purple-600 dark:text-purple-400'
-  return item.value >= 0
-    ? 'text-blue-600 dark:text-blue-400'
-    : 'text-orange-600 dark:text-orange-400'
-}
-
-// Value text color
-const getValueColor = (item: BalanceHistoryItem) => {
-  if (isBalanceType(item.type)) {
-    return item.value >= 0
-      ? 'text-emerald-600 dark:text-emerald-400'
-      : 'text-red-600 dark:text-red-400'
-  }
-  if (isSubscriptionType(item.type)) return 'text-purple-600 dark:text-purple-400'
-  return item.value >= 0
-    ? 'text-blue-600 dark:text-blue-400'
-    : 'text-orange-600 dark:text-orange-400'
-}
-
-// Item title
-const getItemTitle = (item: BalanceHistoryItem) => {
-  switch (item.type) {
-    case 'balance':
-      return t('redeem.balanceAddedRedeem')
-    case 'affiliate_balance':
-      return t('redeem.balanceAddedAffiliate')
-    case 'admin_balance':
-      return item.value >= 0 ? t('redeem.balanceAddedAdmin') : t('redeem.balanceDeductedAdmin')
-    case 'concurrency':
-      return t('redeem.concurrencyAddedRedeem')
-    case 'admin_concurrency':
-      return item.value >= 0 ? t('redeem.concurrencyAddedAdmin') : t('redeem.concurrencyReducedAdmin')
-    case 'subscription':
-      return t('redeem.subscriptionAssigned')
+const toneBgClass = (tone: string) => {
+  switch (tone) {
+    case 'success':
+      return 'bg-emerald-100 dark:bg-emerald-900/30'
+    case 'danger':
+      return 'bg-red-100 dark:bg-red-900/30'
+    case 'warning':
+      return 'bg-orange-100 dark:bg-orange-900/30'
+    case 'primary':
+      return 'bg-blue-100 dark:bg-blue-900/30'
     default:
-      return t('common.unknown')
+      return 'bg-gray-100 dark:bg-dark-700'
   }
 }
 
-// Format display value
-const formatValue = (item: BalanceHistoryItem) => {
-  if (isBalanceType(item.type)) {
-    const sign = item.value >= 0 ? '+' : ''
-    return `${sign}$${item.value.toFixed(2)}`
+const toneTextClass = (tone: string) => {
+  switch (tone) {
+    case 'success':
+      return 'text-emerald-600 dark:text-emerald-400'
+    case 'danger':
+      return 'text-red-600 dark:text-red-400'
+    case 'warning':
+      return 'text-orange-600 dark:text-orange-400'
+    case 'primary':
+      return 'text-blue-600 dark:text-blue-400'
+    default:
+      return 'text-gray-600 dark:text-gray-400'
   }
-  if (isSubscriptionType(item.type)) {
-    const days = item.validity_days || Math.round(item.value)
-    const groupName = item.group?.name || ''
-    return groupName ? `${days}d - ${groupName}` : `${days}d`
-  }
-  // concurrency types
-  const sign = item.value >= 0 ? '+' : ''
-  return `${sign}${item.value}`
 }
+
+const getIconName = (item: BalanceHistoryItem) => getItemDisplay(item).icon
+const getIconBg = (item: BalanceHistoryItem) => toneBgClass(getItemDisplay(item).tone)
+const getIconColor = (item: BalanceHistoryItem) => toneTextClass(getItemDisplay(item).tone)
+const getValueColor = (item: BalanceHistoryItem) => toneTextClass(getItemDisplay(item).tone)
+const getItemTitle = (item: BalanceHistoryItem) => getItemDisplay(item).title
+const hasHistoryDetailsTooltip = (item: BalanceHistoryItem) => Boolean(getItemDisplay(item).tooltip)
+const getHistoryDetailsType = (item: BalanceHistoryItem) => getItemDisplay(item).tooltip?.type || 'subscription'
+const getHistoryDetailsGroupName = (item: BalanceHistoryItem) => getItemDisplay(item).tooltip?.groupName || null
+const getItemSubtitle = (item: BalanceHistoryItem) => getItemDisplay(item).subtitle
+const shouldShowNotes = (item: BalanceHistoryItem) => getItemDisplay(item).showRawNotes
+const getItemRightLabel = (item: BalanceHistoryItem) => getItemDisplay(item).rightLabel
+const formatValue = (item: BalanceHistoryItem) => getItemDisplay(item).valueText
 </script>

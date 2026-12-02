@@ -512,9 +512,39 @@ func ProvideProxyExpiryService(proxyRepo ProxyRepository) *ProxyExpiryService {
 	return svc
 }
 
+// ProvideSubscriptionService wires subscription concurrency dependencies explicitly.
+func ProvideSubscriptionService(
+	groupRepo GroupRepository,
+	userSubRepo UserSubscriptionRepository,
+	billingCacheService *BillingCacheService,
+	entClient *dbent.Client,
+	cfg *config.Config,
+	userRepo UserRepository,
+	settingService *SettingService,
+	authInvalidator APIKeyAuthCacheInvalidator,
+	redeemRepo RedeemCodeRepository,
+) *SubscriptionService {
+	return NewSubscriptionService(groupRepo, userSubRepo, billingCacheService, entClient, cfg,
+		WithSubscriptionConcurrencyDependencies(userRepo, settingService, authInvalidator, redeemRepo),
+	)
+}
+
 // ProvideSubscriptionExpiryService creates and starts SubscriptionExpiryService.
-func ProvideSubscriptionExpiryService(userSubRepo UserSubscriptionRepository, settingRepo SettingRepository, notificationEmailService *NotificationEmailService, lockCache LeaderLockCache, db *sql.DB) *SubscriptionExpiryService {
-	svc := NewSubscriptionExpiryService(userSubRepo, time.Minute)
+func ProvideSubscriptionExpiryService(
+	userSubRepo UserSubscriptionRepository,
+	settingRepo SettingRepository,
+	subscriptionService *SubscriptionService,
+	billingCacheService *BillingCacheService,
+	notificationEmailService *NotificationEmailService,
+	lockCache LeaderLockCache,
+	db *sql.DB,
+) *SubscriptionExpiryService {
+	svc := NewSubscriptionExpiryService(
+		userSubRepo,
+		time.Minute,
+		WithSubscriptionExpiryRecalculator(subscriptionService),
+		WithSubscriptionExpiryInvalidator(billingCacheService),
+	)
 	svc.SetSettingRepository(settingRepo)
 	svc.SetNotificationEmailService(notificationEmailService)
 	svc.SetLeaderLock(lockCache, db)
@@ -1220,7 +1250,8 @@ var ProviderSet = wire.NewSet(
 	NewTurnstileService,
 	NewTencentCaptchaService,
 	NewAliyunCaptchaService,
-	NewSubscriptionService,
+	NewGeeTestService,
+	ProvideSubscriptionService,
 	wire.Bind(new(DefaultSubscriptionAssigner), new(*SubscriptionService)),
 	ProvideConcurrencyService,
 	ProvideUserMessageQueueService,

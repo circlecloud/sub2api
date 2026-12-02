@@ -1,3 +1,5 @@
+//go:build unit
+
 package service
 
 import (
@@ -13,55 +15,10 @@ import (
 )
 
 type subscriptionExpiryRepoStub struct {
+	userSubRepoNoop
 	listCalls int
-}
-
-func (r *subscriptionExpiryRepoStub) Create(context.Context, *UserSubscription) error {
-	return nil
-}
-
-func (r *subscriptionExpiryRepoStub) GetByID(context.Context, int64) (*UserSubscription, error) {
-	return nil, ErrSubscriptionNotFound
-}
-
-func (r *subscriptionExpiryRepoStub) GetByIDForUpdate(context.Context, int64) (*UserSubscription, error) {
-	return nil, ErrSubscriptionNotFound
-}
-
-func (r *subscriptionExpiryRepoStub) GetByIDIncludeDeleted(context.Context, int64) (*UserSubscription, error) {
-	return nil, ErrSubscriptionNotFound
-}
-
-func (r *subscriptionExpiryRepoStub) GetByUserIDAndGroupID(context.Context, int64, int64) (*UserSubscription, error) {
-	return nil, ErrSubscriptionNotFound
-}
-
-func (r *subscriptionExpiryRepoStub) GetActiveByUserIDAndGroupID(context.Context, int64, int64) (*UserSubscription, error) {
-	return nil, ErrSubscriptionNotFound
-}
-
-func (r *subscriptionExpiryRepoStub) Update(context.Context, *UserSubscription) error {
-	return nil
-}
-
-func (r *subscriptionExpiryRepoStub) Delete(context.Context, int64) error {
-	return nil
-}
-
-func (r *subscriptionExpiryRepoStub) Restore(context.Context, int64, string) (*UserSubscription, error) {
-	return nil, ErrSubscriptionNotFound
-}
-
-func (r *subscriptionExpiryRepoStub) ListByUserID(context.Context, int64) ([]UserSubscription, error) {
-	return nil, nil
-}
-
-func (r *subscriptionExpiryRepoStub) ListActiveByUserID(context.Context, int64) ([]UserSubscription, error) {
-	return nil, nil
-}
-
-func (r *subscriptionExpiryRepoStub) ListByGroupID(context.Context, int64, pagination.PaginationParams) ([]UserSubscription, *pagination.PaginationResult, error) {
-	return nil, nil, nil
+	refs      []ExpiredSubscriptionRef
+	err       error
 }
 
 func (r *subscriptionExpiryRepoStub) List(context.Context, pagination.PaginationParams, *int64, *int64, string, string, string, string) ([]UserSubscription, *pagination.PaginationResult, error) {
@@ -93,6 +50,10 @@ func (r *subscriptionExpiryRepoStub) ActivateWindows(context.Context, int64, tim
 	return nil
 }
 
+func (r *subscriptionExpiryRepoStub) ActivatePendingWindows(context.Context, int64, time.Time, bool, bool, bool) error {
+	return nil
+}
+
 func (r *subscriptionExpiryRepoStub) ResetUsageWindows(context.Context, int64, bool, bool, bool, time.Time, time.Time) error {
 	return nil
 }
@@ -113,8 +74,11 @@ func (r *subscriptionExpiryRepoStub) IncrementUsage(context.Context, int64, floa
 	return nil
 }
 
-func (r *subscriptionExpiryRepoStub) BatchUpdateExpiredStatus(context.Context) (int64, error) {
-	return 0, nil
+func (r *subscriptionExpiryRepoStub) BatchUpdateExpiredStatus(context.Context) ([]ExpiredSubscriptionRef, error) {
+	if r.err != nil {
+		return nil, r.err
+	}
+	return append([]ExpiredSubscriptionRef(nil), r.refs...), nil
 }
 
 type subscriptionExpirySettingRepoStub struct {
@@ -164,6 +128,44 @@ func (r *subscriptionExpirySettingRepoStub) GetAll(context.Context) (map[string]
 }
 
 func (r *subscriptionExpirySettingRepoStub) Delete(context.Context, string) error {
+	return nil
+}
+
+type subscriptionExpiryRecalculatorStub struct {
+	calls []subscriptionExpiryRecalculateCall
+	errs  map[int64]error
+}
+
+type subscriptionExpiryRecalculateCall struct {
+	userID   int64
+	groupIDs []int64
+}
+
+func (s *subscriptionExpiryRecalculatorStub) RecalculateUserConcurrency(_ context.Context, userID int64, opts ...SubscriptionConcurrencyAdjustmentOption) error {
+	cfg := newSubscriptionConcurrencyAdjustmentConfig(opts...)
+	s.calls = append(s.calls, subscriptionExpiryRecalculateCall{userID: userID, groupIDs: append([]int64(nil), cfg.groupIDs...)})
+	if s.errs != nil {
+		return s.errs[userID]
+	}
+	return nil
+}
+
+type subscriptionExpiryInvalidatorStub struct {
+	calls []subscriptionExpiryInvalidationCall
+	errs  map[subscriptionExpiryInvalidationCall]error
+}
+
+type subscriptionExpiryInvalidationCall struct {
+	userID  int64
+	groupID int64
+}
+
+func (s *subscriptionExpiryInvalidatorStub) InvalidateSubscription(_ context.Context, userID, groupID int64) error {
+	call := subscriptionExpiryInvalidationCall{userID: userID, groupID: groupID}
+	s.calls = append(s.calls, call)
+	if s.errs != nil {
+		return s.errs[call]
+	}
 	return nil
 }
 
@@ -234,4 +236,59 @@ func TestSubscriptionExpiryService_SMTPConfigReadErrorSkipsReminderScan(t *testi
 	svc.sendExpiryReminders(context.Background())
 
 	require.Zero(t, repo.listCalls)
+}
+
+func TestSubscriptionExpiryServiceRunOnce_InvalidatesAndRecalculatesUniqueUsers(t *testing.T) {
+	repo := &subscriptionExpiryRepoStub{refs: []ExpiredSubscriptionRef{
+		{UserID: 101, GroupID: 10},
+		{UserID: 101, GroupID: 11},
+		{UserID: 102, GroupID: 12},
+	}}
+	invalidator := &subscriptionExpiryInvalidatorStub{}
+	recalculator := &subscriptionExpiryRecalculatorStub{}
+	svc := NewSubscriptionExpiryService(repo, time.Minute,
+		WithSubscriptionExpiryInvalidator(invalidator),
+		WithSubscriptionExpiryRecalculator(recalculator),
+	)
+
+	svc.runOnce()
+
+	require.Equal(t, []subscriptionExpiryInvalidationCall{
+		{userID: 101, groupID: 10},
+		{userID: 101, groupID: 11},
+		{userID: 102, groupID: 12},
+	}, invalidator.calls)
+
+	require.ElementsMatch(t, []subscriptionExpiryRecalculateCall{
+		{userID: 101, groupIDs: []int64{10, 11}},
+		{userID: 102, groupIDs: []int64{12}},
+	}, recalculator.calls)
+}
+
+func TestSubscriptionExpiryServiceRunOnce_ContinuesAfterInvalidateAndRecalculateErrors(t *testing.T) {
+	invalidateErr := errors.New("invalidate failed")
+	recalculateErr := errors.New("recalculate failed")
+	repo := &subscriptionExpiryRepoStub{refs: []ExpiredSubscriptionRef{
+		{UserID: 101, GroupID: 10},
+		{UserID: 102, GroupID: 20},
+	}}
+	invalidator := &subscriptionExpiryInvalidatorStub{errs: map[subscriptionExpiryInvalidationCall]error{
+		{userID: 101, groupID: 10}: invalidateErr,
+	}}
+	recalculator := &subscriptionExpiryRecalculatorStub{errs: map[int64]error{101: recalculateErr}}
+	svc := NewSubscriptionExpiryService(repo, time.Minute,
+		WithSubscriptionExpiryInvalidator(invalidator),
+		WithSubscriptionExpiryRecalculator(recalculator),
+	)
+
+	svc.runOnce()
+
+	require.Equal(t, []subscriptionExpiryInvalidationCall{
+		{userID: 101, groupID: 10},
+		{userID: 102, groupID: 20},
+	}, invalidator.calls)
+	require.ElementsMatch(t, []subscriptionExpiryRecalculateCall{
+		{userID: 101, groupIDs: []int64{10}},
+		{userID: 102, groupIDs: []int64{20}},
+	}, recalculator.calls)
 }

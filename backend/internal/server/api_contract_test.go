@@ -2289,6 +2289,9 @@ func (stubUserSubscriptionRepo) GetByIDIncludeDeleted(ctx context.Context, id in
 func (stubUserSubscriptionRepo) GetByUserIDAndGroupID(ctx context.Context, userID, groupID int64) (*service.UserSubscription, error) {
 	return nil, errors.New("not implemented")
 }
+func (stubUserSubscriptionRepo) GetByUserIDAndGroupIDForUpdate(ctx context.Context, userID, groupID int64) (*service.UserSubscription, error) {
+	return nil, errors.New("not implemented")
+}
 func (stubUserSubscriptionRepo) GetActiveByUserIDAndGroupID(ctx context.Context, userID, groupID int64) (*service.UserSubscription, error) {
 	return nil, errors.New("not implemented")
 }
@@ -2349,11 +2352,20 @@ func (stubUserSubscriptionRepo) ResetWeeklyUsage(ctx context.Context, id int64, 
 func (stubUserSubscriptionRepo) ResetMonthlyUsage(ctx context.Context, id int64, expectedWindowStart *time.Time, newWindowStart time.Time) error {
 	return errors.New("not implemented")
 }
+func (stubUserSubscriptionRepo) ActivatePendingWindows(ctx context.Context, id int64, start time.Time, daily, weekly, monthly bool) error {
+	return nil
+}
+func (stubUserSubscriptionRepo) SetUsage(ctx context.Context, id int64, dailyUsageUSD, weeklyUsageUSD, monthlyUsageUSD float64) error {
+	return errors.New("not implemented")
+}
 func (stubUserSubscriptionRepo) IncrementUsage(ctx context.Context, id int64, costUSD float64) error {
 	return errors.New("not implemented")
 }
-func (stubUserSubscriptionRepo) BatchUpdateExpiredStatus(ctx context.Context) (int64, error) {
-	return 0, errors.New("not implemented")
+func (stubUserSubscriptionRepo) ListActiveUserIDsByGroupID(ctx context.Context, groupID int64) ([]int64, error) {
+	return nil, errors.New("not implemented")
+}
+func (stubUserSubscriptionRepo) BatchUpdateExpiredStatus(ctx context.Context) ([]service.ExpiredSubscriptionRef, error) {
+	return nil, errors.New("not implemented")
 }
 
 type stubApiKeyRepo struct {

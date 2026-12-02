@@ -1,7 +1,14 @@
 package i18n
 
 import (
+	"fmt"
+	"io/fs"
+	"net/http"
+	"strconv"
+	"strings"
+
 	i18nresources "github.com/Wei-Shaw/sub2api/resources/i18n"
+	"gopkg.in/yaml.v3"
 )
 
 type apiLanguage string
@@ -82,8 +89,10 @@ func localizeBillingMessage(req *http.Request, code, reason string, metadata map
 		return catalog.insufficientBalance
 	}
 	if message := catalog.messages[code]; message != "" {
+		return formatBillingMessageTemplate(message, metadata)
 	}
 	if message := catalog.messages[reason]; message != "" {
+		return formatBillingMessageTemplate(message, metadata)
 	}
 
 	limitTemplateKey := billingLimitTemplateKey(reason)
@@ -125,6 +134,24 @@ func stringMetadata(metadata map[string]string, key string) string {
 		return ""
 	}
 	return strings.TrimSpace(metadata[key])
+}
+
+func formatBillingMessageTemplate(message string, metadata map[string]string) string {
+	if message == "" || !strings.Contains(message, "{") {
+		return message
+	}
+	replacements := map[string]string{
+		"subscription_name": stringMetadata(metadata, "subscription_name"),
+		"group_name":        stringMetadata(metadata, "group_name"),
+		"expired_at":        stringMetadata(metadata, "expired_at"),
+	}
+	if replacements["subscription_name"] == "" {
+		replacements["subscription_name"] = replacements["group_name"]
+	}
+	for key, value := range replacements {
+		message = strings.ReplaceAll(message, "{"+key+"}", value)
+	}
+	return message
 }
 
 func formatBillingLimitMessage(catalog billingMessageCatalog, key, value, fallback string) string {

@@ -9,6 +9,7 @@ messages:
   USER_RPM_EXCEEDED: 请求频率已达上限，请稍后重试
   BILLING_SERVICE_ERROR: 计费服务暂时不可用，请稍后重试
   SUBSCRIPTION_INVALID: 订阅无效或已过期
+  SUBSCRIPTION_EXPIRED: 订阅「{subscription_name}」已经在 {expired_at} 到期，请续费或者切换订阅
   SUBSCRIPTION_NOT_FOUND: 未找到有效订阅
   GROUP_REQUIRED: 需要指定计费分组
   NO_AVAILABLE_BILLING_GROUP: 没有可用的计费分组

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"time"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 )
@@ -211,3 +212,36 @@ func withSubscriptionGroupMetadata(err error, group *Group) error {
 	return appErr.WithMetadata(metadata)
 }
 
+func withSubscriptionStatusMetadata(err error, sub *UserSubscription, group *Group) error {
+	var appErr *infraerrors.ApplicationError
+	if !errors.As(err, &appErr) {
+		return err
+	}
+	metadata := make(map[string]string, len(appErr.Metadata)+6)
+	for k, v := range appErr.Metadata {
+		metadata[k] = v
+	}
+	if group != nil {
+		metadata["group_id"] = strconv.FormatInt(group.ID, 10)
+		if name := strings.TrimSpace(group.Name); name != "" {
+			metadata["group_name"] = name
+			metadata["subscription_name"] = name
+		}
+	}
+	if sub != nil {
+		metadata["subscription_id"] = strconv.FormatInt(sub.ID, 10)
+		if metadata["group_id"] == "" && sub.GroupID > 0 {
+			metadata["group_id"] = strconv.FormatInt(sub.GroupID, 10)
+		}
+		if metadata["subscription_name"] == "" && sub.Group != nil {
+			if name := strings.TrimSpace(sub.Group.Name); name != "" {
+				metadata["subscription_name"] = name
+				metadata["group_name"] = name
+			}
+		}
+		if !sub.ExpiresAt.IsZero() {
+			metadata["expired_at"] = sub.ExpiresAt.UTC().Format(time.RFC3339)
+		}
+	}
+	return appErr.WithMetadata(metadata)
+}

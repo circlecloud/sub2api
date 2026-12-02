@@ -479,12 +479,16 @@ export default {
         invitation: '邀请码',
         // 管理员在用户管理页面调整余额/并发时产生的记录
         admin_balance: '余额（管理员）',
-        admin_concurrency: '并发数（管理员）'
+        admin_concurrency: '并发数（管理员）',
+        system_concurrency: '并发数（系统）'
       },
       // 用于选择器和筛选器的直接键
       balance: '余额',
       concurrency: '并发数',
       subscription: '订阅',
+      quotaReset: '额度重置',
+      subscriptionDeduct: '订阅扣减',
+      quotaResetCompleted: '已重置',
       invitation: '邀请码',
       invitationHint: '邀请码用于限制用户注册，使用后自动标记为已使用。',
       allTypes: '全部类型',
@@ -544,6 +548,8 @@ export default {
       localTimeZoneHint: '自定义时间按浏览器本地时区（{timezone}）解释。',
       groupRequired: '请选择订阅分组',
       days: '天',
+      hours: '小时',
+      minutes: '分钟',
       status: {
         unused: '未使用',
         used: '已使用',
