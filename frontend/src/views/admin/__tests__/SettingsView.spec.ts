@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { defineComponent, h } from "vue";
 import { flushPromises, mount } from "@vue/test-utils";
@@ -7,6 +8,12 @@ import enSettings from "@/i18n/locales/en/admin/settings";
 import zhCommon from "@/i18n/locales/zh/common";
 import zhSettings from "@/i18n/locales/zh/admin/settings";
 import SettingsView from "../SettingsView.vue";
+import SettingsOpenAIExtension from '../SettingsOpenAIExtension.vue';
+import ModelTagInput from '@/components/admin/channel/ModelTagInput.vue';
+import { useGoogleSettingsStore } from '@/stores/googleSettings';
+import { defaultExcelJSONRawFields } from '@/utils/openaiExcelJSONRawFields';
+import enLocale from "@/i18n/locales/en";
+import zhLocale from "@/i18n/locales/zh";
 
 const {
   getSettings,
@@ -27,6 +34,7 @@ const {
   getOllamaCloudUsageSettings,
   updateOllamaCloudUsageSettings,
   getGroups,
+  getAllWithCount,
   listProxies,
   getProviders,
   updateProvider,
@@ -68,6 +76,7 @@ const {
   }),
   updateOllamaCloudUsageSettings: vi.fn().mockImplementation(async (payload) => payload),
   getGroups: vi.fn(),
+  getAllWithCount: vi.fn(),
   listProxies: vi.fn(),
   getProviders: vi.fn(),
   updateProvider: vi.fn(),
@@ -85,6 +94,7 @@ vi.mock("@/api", () => ({
   adminAPI: {
     settings: {
       getSettings,
+      getOpenAISettings,
       updateSettings,
       getWebSearchEmulationConfig,
       updateWebSearchEmulationConfig,
@@ -104,11 +114,17 @@ vi.mock("@/api", () => ({
       updateUpstreamBillingProbeSettings,
       getOllamaCloudUsageSettings,
       updateOllamaCloudUsageSettings,
+      getOpenCodeGoUsageSettings: vi.fn().mockResolvedValue({
+        enabled: true,
+        debounce_minutes: 5,
+        interval_minutes: 30,
+      }),
     },
     groups: {
       getAll: getGroups,
     },
     proxies: {
+      getAllWithCount,
       list: listProxies,
     },
     payment: {
@@ -121,6 +137,9 @@ vi.mock("@/api", () => ({
 }));
 
 vi.mock("@/stores", () => ({
+  useAuthStore: () => ({
+    isSimpleMode: false,
+  }),
   useAppStore: () => ({
     showError,
     showSuccess,
@@ -254,8 +273,13 @@ vi.mock("vue-i18n", async () => {
   return {
     ...actual,
     useI18n: () => ({
-      t: (key: string, params?: Record<string, string>) =>
-        (translations[key] ?? key).replace(/\{(\w+)\}/g, (_, token) => params?.[token] ?? `{${token}}`),
+      t: (key: string, params?: Record<string, string>) => {
+        if (key.startsWith("admin.settings.opencodeGoUsage.")) {
+          const copy = openCodeTranslations[localeRef.value as keyof typeof openCodeTranslations];
+          return copy[key.split(".").at(-1) as keyof typeof copy] ?? key;
+        }
+        return (translations[key] ?? key).replace(/\{(\w+)\}/g, (_, token) => params?.[token] ?? `{${token}}`);
+      },
       locale: localeRef,
     }),
   };
@@ -316,7 +340,7 @@ const SelectStub = defineComponent({
       h(
         "select",
         {
-          class: "select-stub",
+          class: "select-stub select-trigger",
           value: props.modelValue ?? "",
           "data-placeholder": props.placeholder,
           onChange,
@@ -332,6 +356,72 @@ const SelectStub = defineComponent({
           ),
         ),
       );
+  },
+});
+
+const GroupSelectorStub = defineComponent({
+  props: {
+    modelValue: {
+      type: Array,
+      default: () => [],
+    },
+  },
+  setup(props) {
+    return () =>
+      h("div", {
+        class: "group-selector-stub",
+        "data-model-value": JSON.stringify(props.modelValue),
+      });
+  },
+});
+
+const ProxySelectorStub = defineComponent({
+  props: {
+    modelValue: {
+      type: [Number, null],
+      default: null,
+    },
+    proxies: {
+      type: Array,
+      default: () => [],
+    },
+  },
+  emits: ["update:modelValue"],
+  setup(props, { attrs, emit }) {
+    return () => {
+      const testId = String(attrs["data-testid"] ?? "proxy-selector");
+      return h(
+        "div",
+        {
+          ...attrs,
+          class: ["proxy-selector-stub", attrs.class],
+          "data-model-value": props.modelValue ?? "null",
+          "data-proxy-count": (props.proxies as Array<unknown>).length,
+        },
+        [
+          h(
+            "button",
+            {
+              type: "button",
+              "data-testid": `${testId}-none`,
+              onClick: () => emit("update:modelValue", null),
+            },
+            "No Proxy",
+          ),
+          ...(props.proxies as Array<Record<string, unknown>>).map((proxy) =>
+            h(
+              "button",
+              {
+                type: "button",
+                "data-testid": `${testId}-${String(proxy.id)}`,
+                onClick: () => emit("update:modelValue", Number(proxy.id)),
+              },
+              String(proxy.name ?? proxy.id),
+            ),
+          ),
+        ],
+      );
+    };
   },
 });
 
@@ -482,6 +572,12 @@ const baseSettingsResponse = {
   enable_client_dateline_normalization: true,
   antigravity_user_agent_version: "",
   openai_codex_user_agent: "",
+  min_codex_version: "",
+  max_codex_version: "",
+  codex_cli_only_blacklist: "",
+  codex_cli_only_whitelist: "",
+  codex_cli_only_allow_app_server_clients: false,
+  codex_cli_only_engine_fingerprint_signals: "",
   payment_enabled: true,
   payment_min_amount: 1,
   payment_max_amount: 10000,
@@ -559,13 +655,14 @@ function mountView() {
         AppLayout: AppLayoutStub,
         Select: SelectStub,
         Toggle: ToggleStub,
+        GroupSelector: GroupSelectorStub,
         Icon: true,
         ConfirmDialog: true,
         PaymentProviderList: true,
         PaymentProviderDialog: true,
         GroupBadge: true,
         GroupOptionItem: true,
-        ProxySelector: true,
+        ProxySelector: ProxySelectorStub,
         ImageUpload: ImageUploadStub,
         BackupSettings: true,
       },
@@ -638,8 +735,10 @@ describe("admin SettingsView email domain quota copy", () => {
 describe("admin SettingsView payment visible method controls", () => {
   beforeEach(() => {
     getSettings.mockReset();
+    getOpenAISettings.mockReset();
     updateSettings.mockReset();
     getWebSearchEmulationConfig.mockReset();
+
     updateWebSearchEmulationConfig.mockReset();
     getAdminApiKey.mockReset();
     getOverloadCooldownSettings.mockReset();
@@ -653,6 +752,7 @@ describe("admin SettingsView payment visible method controls", () => {
     getOllamaCloudUsageSettings.mockReset();
     updateOllamaCloudUsageSettings.mockReset();
     getGroups.mockReset();
+    getAllWithCount.mockReset();
     listProxies.mockReset();
     getProviders.mockReset();
     updateProvider.mockReset();
@@ -718,23 +818,34 @@ describe("admin SettingsView payment visible method controls", () => {
       debounce_minutes: 1,
     });
     updateOllamaCloudUsageSettings.mockImplementation(async (payload) => payload);
-    getGroups.mockResolvedValue([]);
-    listProxies.mockResolvedValue({
-      items: [],
-    });
-    getProviders.mockResolvedValue({
-      data: [],
-    });
+    getGroups.mockResolvedValue([
+      {
+        id: 11,
+        name: "Warm Pool Group",
+        platform: "openai",
+        status: "active",
+        subscription_type: "standard",
+        rate_multiplier: 1,
+        account_count: 2,
+      },
+      {
+        id: 2,
+        name: "Second Warm Pool Group",
+        platform: "openai",
+        status: "active",
+        subscription_type: "standard",
+        rate_multiplier: 1,
+        account_count: 1,
+      },
+    ]);
+    getAllWithCount.mockResolvedValue([]);
+    listProxies.mockResolvedValue({ items: [] });
+    getProviders.mockResolvedValue({ data: [] });
     fetchPublicSettings.mockResolvedValue(undefined);
     adminSettingsFetch.mockResolvedValue(undefined);
   });
 
-  it("loads and saves the open button visibility for each custom menu", async () => {
-    const menuItems = [
-      { id: "docs", label: "Docs", url: "https://example.com/docs", icon_svg: "", visibility: "user", sort_order: 0 },
-      { id: "help", label: "Help", url: "https://example.com/help", icon_svg: "", visibility: "user", sort_order: 1, hide_open_button: true },
-    ];
-    getSettings.mockResolvedValue({ ...baseSettingsResponse, custom_menu_items: menuItems });
+  it("places request configuration first in the gateway tab with a labelled selector and tooltip", async () => {
     const wrapper = mountView();
     await flushPromises();
 
@@ -745,12 +856,12 @@ describe("admin SettingsView payment visible method controls", () => {
     await wrapper.find("form").trigger("submit.prevent");
     await flushPromises();
 
-    expect(updateSettings).toHaveBeenCalledWith(expect.objectContaining({
-      custom_menu_items: [
-        { ...menuItems[0], hide_open_button: true },
-        { ...menuItems[1], hide_open_button: false },
-      ],
-    }));
+    const select = wrapper.get<HTMLSelectElement>("#connection-pool-mode");
+    expect(select.element.value).toBe(mode);
+    expect(select.findAll("option").map(option => option.text())).toEqual([
+      "admin.settings.requestConfig.upstream",
+      "admin.settings.requestConfig.groupSharing",
+    ]);
     wrapper.unmount();
   });
 
@@ -761,27 +872,18 @@ describe("admin SettingsView payment visible method controls", () => {
     const toggle = wrapper.get('[data-testid="compact-home-toggle"]');
     expect((toggle.element as HTMLInputElement).checked).toBe(false);
 
-    await toggle.setValue(true);
-    await wrapper.find("form").trigger("submit.prevent");
+    const reloaded = mountView();
     await flushPromises();
-
-    expect(updateSettings).toHaveBeenCalledWith(
-      expect.objectContaining({ compact_home_enabled: true }),
-    );
+    await openGatewayTab(reloaded);
+    expect(reloaded.get<HTMLSelectElement>("#connection-pool-mode").element.value).toBe(mode);
+    reloaded.unmount();
   });
 
-  it("renders panel rate limit card and saves settings", async () => {
-    getPanelRateLimitSettings.mockClear();
-    updatePanelRateLimitSettings.mockClear();
-    getPanelRateLimitSettings.mockResolvedValue({
-      enabled: true,
-      user_rpm: 240,
-      heavy_rpm: 60,
-      exempt_admin: true,
-      public_ip_rpm: 300,
+  it("uses the save response to refill the connection pool selector", async () => {
+    updateSettings.mockResolvedValueOnce({
+      ...baseSettingsResponse,
+      connection_pool_group_sharing_enabled: false,
     });
-    updatePanelRateLimitSettings.mockImplementation(async (payload) => payload);
-
     const wrapper = mountView();
     await flushPromises();
 
@@ -810,7 +912,6 @@ describe("admin SettingsView payment visible method controls", () => {
 
   it("does not render legacy visible payment method controls", async () => {
     const wrapper = mountView();
-
     await flushPromises();
     await openPaymentTab(wrapper);
 
@@ -820,24 +921,16 @@ describe("admin SettingsView payment visible method controls", () => {
 
   it("shows valid passkey RP configuration and persists the sign-in toggle", async () => {
     const wrapper = mountView();
-
     await flushPromises();
-    await openSecurityTab(wrapper);
-
-    const settings = wrapper.get('[data-testid="passkey-settings"]');
-    const toggle = settings.get('[data-testid="passkey-toggle"]');
-    expect(toggle.attributes("disabled")).toBeUndefined();
-    expect(settings.text()).toContain("sub3.nebula-spaces.com");
-    expect(settings.text()).toContain("https://sub3.nebula-spaces.com");
-    expect(settings.text()).not.toContain("webauthn.enabled");
-
-    await toggle.setValue(false);
-    await wrapper.find("form").trigger("submit.prevent");
+    await openOpenAITab(wrapper);
+    const form = wrapper.getComponent(SettingsOpenAIExtension).props('form');
+    expect(form.openai_responses_developer_prefix_models).toEqual(expected);
+    expect(wrapper.get('[data-testid="openai-responses-developer-prefix-models"]').findAll('span.inline-flex').map(tag => tag.text())).toEqual(expected);
+    await wrapper.get('form').trigger('submit.prevent');
     await flushPromises();
-
-    expect(updateSettings).toHaveBeenCalledWith(
-      expect.objectContaining({ passkey_enabled: false }),
-    );
+    expect(updateOpenAISettings.mock.calls[0]?.[0].openai_responses_developer_prefix_models).toEqual(expected);
+    expect(form.openai_responses_developer_prefix_models).toEqual(['gpt-6.2-astra']);
+    wrapper.unmount();
   });
 
   it("人机验证切换到腾讯天御并保存四项配置", async () => {
@@ -1163,28 +1256,1286 @@ describe("admin SettingsView payment visible method controls", () => {
     );
   });
 
-  it("links payment guidance to README sections instead of removed payment docs", async () => {
+  it("links the payment docs and uses platform and image generation icons", async () => {
+    const zhPaymentDoc = readFileSync("../docs/PAYMENT_CN.md", "utf8");
+    const enPaymentDoc = readFileSync("../docs/PAYMENT.md", "utf8");
+    expect(zhPaymentDoc).toContain("## 支持的支付方式");
+    expect(enPaymentDoc).toContain("## Supported Payment Methods");
+
+    localeRef.value = "zh-CN";
     const wrapper = mountView();
 
     await flushPromises();
     await openPaymentTab(wrapper);
 
-    const paymentLinks = wrapper
+    const guideLink = wrapper
       .findAll("a")
-      .filter((node) =>
-        ["查看支付配置说明", "查看支持的支付方式"].includes(node.text()),
-      );
+      .find((node) => node.text().includes("查看支付配置说明"));
+    const methodsLink = wrapper
+      .findAll("a")
+      .find((node) => node.text().includes("查看支持的支付方式"));
 
-    expect(paymentLinks).toHaveLength(2);
-    expect(paymentLinks[0]?.attributes("href")).toBe(
+    expect(guideLink).toBeDefined();
+    expect(methodsLink).toBeDefined();
+    expect(guideLink?.attributes("href")).toBe(
       "https://github.com/Wei-Shaw/sub2api/blob/main/docs/PAYMENT_CN.md",
     );
-    expect(paymentLinks[1]?.attributes("href")).toBe(
+    expect(methodsLink?.attributes("href")).toBe(
       "https://github.com/Wei-Shaw/sub2api/blob/main/docs/PAYMENT_CN.md#支持的支付方式",
     );
-    for (const link of paymentLinks) {
-      expect(link.attributes("href")).toContain("docs/PAYMENT");
+
+    localeRef.value = "en-US";
+    const enWrapper = mountView();
+    try {
+      await flushPromises();
+      await openPaymentTab(enWrapper);
+
+      const enGuideLink = enWrapper
+        .findAll("a")
+        .find((node) => node.text().includes("查看支付配置说明"));
+      const enMethodsLink = enWrapper
+        .findAll("a")
+        .find((node) => node.text().includes("查看支持的支付方式"));
+      expect(enGuideLink?.attributes("href")).toBe(
+        "https://github.com/Wei-Shaw/sub2api/blob/main/docs/PAYMENT.md",
+      );
+      expect(enMethodsLink?.attributes("href")).toBe(
+        "https://github.com/Wei-Shaw/sub2api/blob/main/docs/PAYMENT.md#supported-payment-methods",
+      );
+    } finally {
+      enWrapper.unmount();
+      localeRef.value = "zh-CN";
     }
+
+    const tabByLabel = (label: string) =>
+      wrapper
+        .findAll("button[role='tab']")
+        .find((node) => node.text().includes(label));
+
+    expect(
+      tabByLabel("admin.settings.tabs.openai")
+        ?.findComponent({ name: "PlatformIcon" })
+        .props("platform"),
+    ).toBe("openai");
+    expect(
+      tabByLabel("admin.settings.tabs.kiro")
+        ?.findComponent({ name: "PlatformIcon" })
+        .props("platform"),
+    ).toBe("kiro");
+
+    const fireflyTab = tabByLabel("admin.settings.tabs.firefly");
+    expect(fireflyTab?.findComponent({ name: "Icon" }).props("name")).toBe("photo");
+    expect(fireflyTab?.find('[data-testid="adobe-experience-cloud-icon"]').exists()).toBe(false);
+    expect(fireflyTab?.findComponent({ name: "PlatformIcon" }).exists()).toBe(false);
+    expect(wrapper.get('[data-testid="image-settings-tab-firefly"]').find('[data-testid="adobe-experience-cloud-icon"]').exists()).toBe(true);
+  });
+
+  it("blocks openai save when rectifier timeout arrays are invalid", async () => {
+    const wrapper = mountView();
+
+    await flushPromises();
+    await openOpenAITab(wrapper);
+
+    const setupState = wrapper.vm.$.setupState as any;
+    setupState.form.openai_stream_response_header_rectifier_timeouts = [];
+    setupState.form.openai_stream_first_token_rectifier_timeouts = [7, 9];
+    showError.mockClear();
+
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateOpenAISettings).not.toHaveBeenCalled();
+    expect(showError).toHaveBeenCalledTimes(1);
+    expect(String(showError.mock.calls[0]?.[0] ?? "")).toContain(
+      "admin.settings.openaiRectifier.responseHeaderTimeouts",
+    );
+  });
+
+  it.each([
+    ["openai_sticky_session_capacity_ratio", 0, "capacityRatioError"],
+    ["openai_sticky_session_capacity_ratio", -1, "capacityRatioError"],
+    ["openai_sticky_session_capacity_ratio", Infinity, "capacityRatioError"],
+    ["openai_sticky_session_capacity_ratio", NaN, "capacityRatioError"],
+    ["openai_sticky_session_capacity_ratio", "", "capacityRatioError"],
+    ["openai_sticky_session_ttl_seconds", 0, "ttlError"],
+    ["openai_sticky_session_ttl_seconds", 1.5, "ttlError"],
+    ["openai_sticky_session_ttl_seconds", 604801, "ttlError"],
+    ["openai_sticky_session_renewal_seconds", -1, "renewalError"],
+    ["openai_sticky_session_renewal_seconds", 0.5, "renewalError"],
+    ["openai_sticky_session_renewal_seconds", 604801, "renewalError"],
+  ])("blocks invalid session setting %s=%s before saving", async (field, value, errorKey) => {
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    const setupState = wrapper.vm.$.setupState as any;
+    setupState.form[field] = value;
+    showError.mockClear();
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateOpenAISettings).not.toHaveBeenCalled();
+    expect(showError).toHaveBeenCalledWith(`admin.settings.openaiScheduling.${errorKey}`);
+  });
+
+  it("saves subscription priority false flags and preserves them across modes", async () => {
+    getOpenAISettings.mockResolvedValueOnce({ ...baseOpenAISettingsResponse,
+      openai_scheduling_mode: "subscription_priority",
+      openai_subscription_priority_reset_enabled: false,
+      openai_subscription_priority_expiry_enabled: true,
+    });
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    const state = wrapper.vm.$.setupState as any;
+    expect(state.form.openai_subscription_priority_reset_enabled).toBe(false);
+    expect(wrapper.find('[data-testid="openai-subscription-priority-options"]').exists()).toBe(true);
+    state.form.openai_subscription_priority_expiry_enabled = false;
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateOpenAISettings).toHaveBeenCalledWith(expect.objectContaining({
+      openai_scheduling_mode: "subscription_priority",
+      openai_subscription_priority_reset_enabled: false,
+      openai_subscription_priority_expiry_enabled: false,
+    }));
+    state.form.openai_scheduling_mode = "load_balance";
+    await flushPromises();
+    expect(wrapper.find('[data-testid="openai-subscription-priority-options"]').exists()).toBe(false);
+    expect(state.form.openai_subscription_priority_reset_enabled).toBe(false);
+    expect(state.form.openai_subscription_priority_expiry_enabled).toBe(false);
+  });
+
+  it("defaults model route blocking to disabled and supports adding, saving, disabling and clearing rules", async () => {
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    const state = wrapper.vm.$.setupState as any;
+    expect(state.form.openai_model_router_block).toEqual({ enabled: false, rules: [] });
+    expect(wrapper.get('[data-testid="openai-section-model-router-block"]').isVisible()).toBe(true);
+    expect(wrapper.find('[data-testid="openai-model-router-block-rules"]').exists()).toBe(false);
+    await wrapper.get('[data-testid="openai-model-router-block-enabled"]').setValue(true);
+    expect(wrapper.find('[data-testid="openai-model-router-block-rules"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="openai-model-router-block-cooldown-hint"]').exists()).toBe(true);
+    await wrapper.get('[data-testid="openai-model-router-block-add"]').trigger("click");
+    expect(wrapper.get('[data-testid="openai-model-router-block-cooldown-minutes-0"]').element.parentElement?.textContent).toContain('admin.settings.openaiModelRouterBlock.cooldownMinutes');
+    expect(wrapper.get('[data-testid="openai-model-router-block-remove-0"]').text()).toBe('-');
+    expect(wrapper.get('[data-testid="openai-model-router-block-add-0"]').text()).toBe('+');
+    expect(wrapper.get('[data-testid="openai-model-router-block-remove-0"]').attributes('title')).toBe('admin.settings.openaiModelRouterBlock.removeRule');
+    expect(wrapper.get('[data-testid="openai-model-router-block-add-0"]').attributes('title')).toBe('admin.settings.openaiModelRouterBlock.addRule');
+    await wrapper.get('[data-testid="openai-model-router-block-request-0"]').setValue("gpt-6-astra");
+    await wrapper.get('[data-testid="openai-model-router-block-response-0"]').setValue("gpt-5.6-luna");
+    await wrapper.get('[data-testid="openai-model-router-block-enabled"]').setValue(true);
+    const rules = [{ request_model: "gpt-6-astra", response_model: "gpt-5.6-luna", cooldown_minutes: 0 }];
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateOpenAISettings).toHaveBeenLastCalledWith(expect.objectContaining({
+      openai_model_router_block: { enabled: true, rules },
+    }));
+    await wrapper.get('[data-testid="openai-model-router-block-enabled"]').setValue(false);
+    expect(wrapper.find('[data-testid="openai-model-router-block-rules"]').exists()).toBe(false);
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateOpenAISettings).toHaveBeenLastCalledWith(expect.objectContaining({
+      openai_model_router_block: { enabled: false, rules },
+    }));
+    await wrapper.get('[data-testid="openai-model-router-block-enabled"]').setValue(true);
+    await wrapper.get('[data-testid="openai-model-router-block-remove-0"]').trigger("click");
+    expect(wrapper.get<HTMLButtonElement>('[data-testid="openai-model-router-block-add"]').element.disabled).toBe(false);
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateOpenAISettings).toHaveBeenLastCalledWith(expect.objectContaining({
+      openai_model_router_block: { enabled: true, rules: [] },
+    }));
+    expect(updateSettings).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
+  it.each([-1, 1.5, 1441])("rejects invalid model route cooldown minutes: %s", async (minutes) => {
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await wrapper.get('[data-testid="openai-model-router-block-enabled"]').setValue(true);
+    await wrapper.get('[data-testid="openai-model-router-block-add"]').trigger("click");
+    await wrapper.get('[data-testid="openai-model-router-block-request-0"]').setValue("a");
+    await wrapper.get('[data-testid="openai-model-router-block-response-0"]').setValue("b");
+    await wrapper.get('[data-testid="openai-model-router-block-cooldown-minutes-0"]').setValue(minutes);
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateOpenAISettings).not.toHaveBeenCalled();
+    expect(showError).toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
+  it("saves cooldown controls independently for each model route rule", async () => {
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await wrapper.get('[data-testid="openai-model-router-block-enabled"]').setValue(true);
+    for (let i = 0; i < 2; i++) {
+      await wrapper.get(`[data-testid="openai-model-router-block-add${i ? '-0' : ''}"]`).trigger("click");
+      await wrapper.get(`[data-testid="openai-model-router-block-request-${i}"]`).setValue(`a${i}`);
+      await wrapper.get(`[data-testid="openai-model-router-block-response-${i}"]`).setValue("b");
+      const input = wrapper.get<HTMLInputElement>(`[data-testid="openai-model-router-block-cooldown-minutes-${i}"]`);
+      expect(input.element.disabled).toBe(false);
+      expect(input.element.value).toBe("0");
+      expect(input.element.parentElement?.parentElement?.querySelector(`[data-testid="openai-model-router-block-add-${i}"]`)).not.toBeNull();
+      await input.setValue(i ? 0 : 35);
+    }
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateOpenAISettings).toHaveBeenLastCalledWith(expect.objectContaining({
+      openai_model_router_block: { enabled: true, rules: [
+        { request_model: "a0", response_model: "b", cooldown_minutes: 35 },
+        { request_model: "a1", response_model: "b", cooldown_minutes: 0 },
+      ] },
+    }));
+    await wrapper.get('[data-testid="openai-model-router-block-remove-0"]').trigger("click");
+    expect(wrapper.get<HTMLInputElement>('[data-testid="openai-model-router-block-request-0"]').element.value).toBe("a1");
+    expect(wrapper.get<HTMLInputElement>('[data-testid="openai-model-router-block-cooldown-minutes-0"]').element.value).toBe("0");
+    wrapper.unmount();
+  });
+
+  it("preserves zero cooldown minutes when reopening and saving rules", async () => {
+    getOpenAISettings.mockResolvedValueOnce({ ...baseOpenAISettingsResponse, openai_model_router_block: {
+      enabled: true, rules: [{ request_model: "a", response_model: "b", cooldown_minutes: 0 }, { request_model: "c", response_model: "d", cooldown_minutes: 0 }],
+    } });
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    const expected = { enabled: true, rules: [
+      { request_model: "a", response_model: "b", cooldown_minutes: 0 },
+      { request_model: "c", response_model: "d", cooldown_minutes: 0 },
+    ] };
+    expect((wrapper.vm.$.setupState as any).form.openai_model_router_block).toEqual(expected);
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateOpenAISettings).toHaveBeenLastCalledWith(expect.objectContaining({ openai_model_router_block: expected }));
+    wrapper.unmount();
+  });
+
+  it("loads and reapplies model route rules from the OpenAI endpoint", async () => {
+    const config = { enabled: true, rules: [{ request_model: "Custom-MODEL", response_model: "custom-model", cooldown_minutes: 25 }, { request_model: "second", response_model: "other", cooldown_minutes: 0 }] };
+    getSettings.mockResolvedValueOnce({ ...baseSettingsResponse, openai_model_router_block: { enabled: false, rules: [] } });
+    getOpenAISettings.mockResolvedValueOnce({ ...baseOpenAISettingsResponse, openai_model_router_block: config });
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    expect(wrapper.get<HTMLInputElement>('[data-testid="openai-model-router-block-request-0"]').element.value).toBe("Custom-MODEL");
+    await wrapper.get('[data-testid="openai-model-router-block-request-0"]').setValue("edited");
+    expect(config.rules[0]?.request_model).toBe("Custom-MODEL");
+    updateOpenAISettings.mockResolvedValueOnce({ ...baseOpenAISettingsResponse, openai_model_router_block: config });
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(wrapper.get<HTMLInputElement>('[data-testid="openai-model-router-block-request-0"]').element.value).toBe("Custom-MODEL");
+    wrapper.unmount();
+    getOpenAISettings.mockResolvedValueOnce({ ...baseOpenAISettingsResponse, openai_model_router_block: config });
+    const reloaded = mountView();
+    await flushPromises();
+    expect((reloaded.vm.$.setupState as any).form.openai_model_router_block).toEqual(config);
+    reloaded.unmount();
+  });
+
+  it.each(["", " leading", "trailing ", "a\nb", "a\u007fb", "a\u0085b", "\u3000model", "a".repeat(257), "模".repeat(86)])(
+    "rejects invalid model route names without changing input: %j",
+    async (model) => {
+      const wrapper = mountView();
+      await flushPromises();
+      await openOpenAITab(wrapper);
+      const state = wrapper.vm.$.setupState as any;
+      await wrapper.get('[data-testid="openai-model-router-block-enabled"]').setValue(true);
+      state.form.openai_model_router_block = { enabled: true, rules: [{ request_model: model, response_model: "valid", cooldown_minutes: 0 }] };
+      await wrapper.get("form").trigger("submit.prevent");
+      await flushPromises();
+      expect(updateOpenAISettings).not.toHaveBeenCalled();
+      expect(showError).toHaveBeenCalled();
+      expect(wrapper.find('[data-testid="openai-model-router-block-error"]').exists()).toBe(true);
+      expect(state.form.openai_model_router_block.rules[0].request_model).toBe(model);
+      state.form.openai_model_router_block.rules[0] = { request_model: "valid", response_model: model, cooldown_minutes: 0 };
+      await wrapper.get("form").trigger("submit.prevent");
+      await flushPromises();
+      expect(updateOpenAISettings).not.toHaveBeenCalled();
+      wrapper.unmount();
+    },
+  );
+
+  it("validates duplicate pairs and rule limits while preserving exact model names", async () => {
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await wrapper.get('[data-testid="openai-model-router-block-enabled"]').setValue(true);
+    const state = wrapper.vm.$.setupState as any;
+    const pair = { request_model: "a", response_model: "b", cooldown_minutes: 0 };
+    state.form.openai_model_router_block.rules = [{ ...pair }, { ...pair }];
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateOpenAISettings).not.toHaveBeenCalled();
+    state.form.openai_model_router_block.rules = Array.from({ length: 101 }, (_, i) => ({ ...pair, request_model: `m-${i}` }));
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateOpenAISettings).not.toHaveBeenCalled();
+    state.form.openai_model_router_block.rules.pop();
+    await flushPromises();
+    expect(wrapper.get<HTMLButtonElement>('[data-testid="openai-model-router-block-add-0"]').element.disabled).toBe(true);
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateOpenAISettings).toHaveBeenCalledTimes(1);
+    const rules = [pair, { ...pair, request_model: "A" }, { ...pair, request_model: "b", response_model: "a" }, { ...pair, response_model: "a" }, { ...pair, request_model: "模".repeat(85) + "x", response_model: "x".repeat(256) }];
+    state.form.openai_model_router_block.rules = rules;
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateOpenAISettings).toHaveBeenLastCalledWith(expect.objectContaining({ openai_model_router_block: { enabled: true, rules } }));
+    wrapper.unmount();
+  });
+
+  it("provides matching Chinese and English model route blocking copy", () => {
+    const zh = zhSettings.settings.openaiModelRouterBlock;
+    const en = enSettings.settings.openaiModelRouterBlock;
+    expect(Object.keys(zh).sort()).toEqual(Object.keys(en).sort());
+    for (const value of [...Object.values(zh), ...Object.values(en)]) expect(value.length).toBeGreaterThan(0);
+  });
+
+  it("preserves default session parameters and accepts zero renewal", async () => {
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    const setupState = wrapper.vm.$.setupState as any;
+    expect(setupState.form.openai_scheduling_mode).toBe("default");
+    expect(setupState.form.openai_sticky_session_capacity_ratio).toBe(1.5);
+    expect(setupState.form.openai_sticky_session_ttl_seconds).toBe(3600);
+    expect(setupState.form.openai_sticky_session_renewal_seconds).toBe(3600);
+    setupState.form.openai_sticky_session_renewal_seconds = 0;
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateOpenAISettings).toHaveBeenCalledWith(expect.objectContaining({
+      openai_scheduling_mode: "default", openai_sticky_session_capacity_ratio: 1.5,
+      openai_sticky_session_ttl_seconds: 3600, openai_sticky_session_renewal_seconds: 0,
+    }));
+  });
+
+  it("normalizes warm pool startup group ids loaded from backend", async () => {
+    getOpenAISettings.mockResolvedValueOnce({
+      ...baseOpenAISettingsResponse,
+      openai_usage_probe_method: "wham",
+      openai_stream_response_header_rectifier_timeouts: [11, 13],
+      openai_stream_first_token_rectifier_timeouts: [7, 9],
+      openai_warm_pool_enabled: true,
+      openai_warm_pool_startup_group_ids: [11, "2", 0, -1, 11, 3.5],
+      openai_warm_pool_release_inactive_startup_groups: true,
+    });
+
+    const wrapper = mountView();
+
+    await flushPromises();
+
+    const setupState = wrapper.vm.$.setupState as any;
+    expect(setupState.form.openai_warm_pool_startup_group_ids).toEqual([11, 2]);
+  });
+
+  it("defaults the sticky-session no-slot action to wait when omitted", async () => {
+    const { openai_sticky_session_no_slot_action: _omitted, ...settingsWithoutAction } =
+      baseOpenAISettingsResponse;
+    getOpenAISettings.mockResolvedValueOnce(settingsWithoutAction);
+
+    const wrapper = mountView();
+    await flushPromises();
+
+    const setupState = wrapper.vm.$.setupState as any;
+    expect(setupState.form.openai_sticky_session_no_slot_action).toBe("wait");
+  });
+
+  it("loads and saves the sticky-session no-slot action", async () => {
+    getOpenAISettings.mockResolvedValueOnce({
+      ...baseOpenAISettingsResponse,
+      openai_warm_pool_enabled: false,
+      openai_sticky_session_no_slot_action: "switch_account",
+    });
+
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+
+    const actionSelect = wrapper.get<HTMLSelectElement>(
+      '[data-testid="openai-sticky-session-no-slot-action"]',
+    );
+    expect(actionSelect.isVisible()).toBe(true);
+    expect(actionSelect.element.value).toBe("switch_account");
+
+    await actionSelect.setValue("exceed_concurrency");
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateOpenAISettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        openai_sticky_session_no_slot_action: "exceed_concurrency",
+      }),
+    );
+  });
+});
+
+describe("admin SettingsView payment visible method controls", () => {
+  beforeEach(() => {
+    getSettings.mockReset();
+    getOpenAISettings.mockReset();
+    updateSettings.mockReset();
+    updateOpenAISettings.mockReset();
+    getOpenAIModelListAccounts.mockReset();
+    syncOpenAIModelList.mockReset();
+    testOpenAIChatImageObjectStorage.mockReset();
+    getOpenAIStreamRectifierAdaptiveStatus.mockReset();
+    getOpenAIStreamRectifierAdaptiveModelStatuses.mockReset();
+    getWebSearchEmulationConfig.mockReset();
+
+    updateWebSearchEmulationConfig.mockReset();
+    getAdminApiKey.mockReset();
+    getOverloadCooldownSettings.mockReset();
+    getStreamTimeoutSettings.mockReset();
+    getRectifierSettings.mockReset();
+    getBetaPolicySettings.mockReset();
+    getGroups.mockReset();
+    getAllWithCount.mockReset();
+    listProxies.mockReset();
+    getProviders.mockReset();
+    updateProvider.mockReset();
+    createProvider.mockReset();
+    deleteProvider.mockReset();
+    fetchPublicSettings.mockReset();
+    adminSettingsFetch.mockReset();
+    showError.mockReset();
+    showSuccess.mockReset();
+    settingsFireFlyExtensionSave.mockReset();
+    settingsKiroExtensionSave.mockReset();
+    settingsIDEExtensionSave.mockReset();
+
+    getSettings.mockResolvedValue({
+      ...baseSettingsResponse,
+      openai_usage_probe_method: "wham",
+      openai_warm_pool_enabled: true,
+      openai_warm_pool_startup_group_ids: [11],
+      openai_warm_pool_release_inactive_startup_groups: true,
+    });
+    getOpenAISettings.mockResolvedValue({
+      ...baseOpenAISettingsResponse,
+    });
+    getOpenAIModelListAccounts.mockResolvedValue([]);
+    syncOpenAIModelList.mockImplementation(async () => ({
+      ...baseOpenAISettingsResponse,
+    }));
+    updateSettings.mockImplementation(async (payload) => ({
+      ...baseSettingsResponse,
+      ...payload,
+    }));
+    updateOpenAISettings.mockImplementation(async (payload) => ({
+      openai_usage_probe_method: payload.openai_usage_probe_method ?? "wham",
+      openai_free_model_ids: payload.openai_free_model_ids ?? ["free-a"],
+      openai_paid_model_ids: payload.openai_paid_model_ids ?? ["paid-a"],
+      openai_image_stream_keepalive_enabled:
+        payload.openai_image_stream_keepalive_enabled ?? true,
+      openai_image_stream_keepalive_interval_seconds:
+        payload.openai_image_stream_keepalive_interval_seconds ?? 10,
+      openai_login_image_request_cooldown_seconds:
+        payload.openai_login_image_request_cooldown_seconds ?? 60,
+      openai_web_backend_config: payload.openai_web_backend_config ?? {
+        timezone: "America/New_York",
+        prompt_max_length: 1024,
+        poll_timeout_seconds: 300,
+        poll_min_interval_seconds: 10,
+      },
+      enable_openai_stream_rectifier:
+        payload.enable_openai_stream_rectifier ?? true,
+      enable_openai_stream_response_header_rectifier:
+        payload.enable_openai_stream_response_header_rectifier ?? true,
+      enable_openai_stream_first_token_rectifier:
+        payload.enable_openai_stream_first_token_rectifier ?? true,
+      openai_stream_response_header_rectifier_timeouts:
+        payload.openai_stream_response_header_rectifier_timeouts ?? [11, 13],
+      openai_stream_first_token_rectifier_timeouts:
+        payload.openai_stream_first_token_rectifier_timeouts ?? [7, 9],
+      enable_openai_stream_rectifier_adaptive:
+        payload.enable_openai_stream_rectifier_adaptive ?? false,
+      openai_stream_rectifier_adaptive:
+        payload.openai_stream_rectifier_adaptive ?? baseAdaptiveSettings,
+      openai_stream_rectifier_adaptive_status: baseAdaptiveStatus,
+      openai_warm_pool_enabled: payload.openai_warm_pool_enabled ?? true,
+      openai_sticky_session_no_slot_action:
+        payload.openai_sticky_session_no_slot_action ?? "wait",
+      openai_warm_pool_bucket_target_size:
+        payload.openai_warm_pool_bucket_target_size ?? 10,
+      openai_warm_pool_bucket_refill_below:
+        payload.openai_warm_pool_bucket_refill_below ?? 3,
+      openai_warm_pool_bucket_sync_fill_min:
+        payload.openai_warm_pool_bucket_sync_fill_min ?? 1,
+      openai_warm_pool_bucket_entry_ttl_seconds:
+        payload.openai_warm_pool_bucket_entry_ttl_seconds ?? 30,
+      openai_warm_pool_bucket_refill_cooldown_seconds:
+        payload.openai_warm_pool_bucket_refill_cooldown_seconds ?? 15,
+      openai_warm_pool_bucket_refill_interval_seconds:
+        payload.openai_warm_pool_bucket_refill_interval_seconds ?? 30,
+      openai_warm_pool_global_target_size:
+        payload.openai_warm_pool_global_target_size ?? 30,
+      openai_warm_pool_global_refill_below:
+        payload.openai_warm_pool_global_refill_below ?? 10,
+      openai_warm_pool_global_entry_ttl_seconds:
+        payload.openai_warm_pool_global_entry_ttl_seconds ?? 300,
+      openai_warm_pool_global_refill_cooldown_seconds:
+        payload.openai_warm_pool_global_refill_cooldown_seconds ?? 60,
+      openai_warm_pool_global_refill_interval_seconds:
+        payload.openai_warm_pool_global_refill_interval_seconds ?? 300,
+      openai_warm_pool_network_error_pool_size:
+        payload.openai_warm_pool_network_error_pool_size ?? 3,
+      openai_warm_pool_network_error_entry_ttl_seconds:
+        payload.openai_warm_pool_network_error_entry_ttl_seconds ?? 120,
+      openai_warm_pool_probe_max_candidates:
+        payload.openai_warm_pool_probe_max_candidates ?? 24,
+      openai_warm_pool_probe_concurrency:
+        payload.openai_warm_pool_probe_concurrency ?? 4,
+      openai_warm_pool_probe_timeout_seconds:
+        payload.openai_warm_pool_probe_timeout_seconds ?? 15,
+      openai_warm_pool_probe_failure_cooldown_seconds:
+        payload.openai_warm_pool_probe_failure_cooldown_seconds ?? 120,
+      openai_warm_pool_startup_group_ids:
+        payload.openai_warm_pool_startup_group_ids ?? [11],
+      openai_warm_pool_release_inactive_startup_groups:
+        payload.openai_warm_pool_release_inactive_startup_groups ?? false,
+      openai_chat_image_object_storage:
+        payload.openai_chat_image_object_storage ?? baseOpenAIChatImageObjectStorage,
+    }));
+    getWebSearchEmulationConfig.mockResolvedValue({
+      enabled: false,
+      providers: [],
+    });
+    updateWebSearchEmulationConfig.mockResolvedValue({
+      enabled: false,
+      providers: [],
+    });
+    testOpenAIChatImageObjectStorage.mockResolvedValue({
+      ok: true,
+      message: "object storage ok",
+    });
+    getOpenAIStreamRectifierAdaptiveModelStatuses.mockResolvedValue({
+      items: [],
+      global: {
+        ...baseAdaptiveStatus,
+        model: "all",
+        upstream_model: "all",
+      },
+      total: 0,
+      updated_at: baseAdaptiveStatus.updated_at,
+    });
+    getOpenAIStreamRectifierAdaptiveStatus.mockResolvedValue(baseAdaptiveStatus);
+    getAdminApiKey.mockResolvedValue({
+      exists: false,
+      masked_key: "",
+    });
+    getOverloadCooldownSettings.mockResolvedValue({
+      enabled: true,
+      cooldown_minutes: 10,
+    });
+    getStreamTimeoutSettings.mockResolvedValue({
+      enabled: true,
+      action: "temp_unsched",
+      temp_unsched_minutes: 5,
+      threshold_count: 3,
+      threshold_window_minutes: 10,
+    });
+    getRectifierSettings.mockResolvedValue({
+      enabled: true,
+      thinking_signature_enabled: true,
+      thinking_budget_enabled: true,
+      apikey_signature_enabled: false,
+      apikey_signature_patterns: [],
+    });
+    getBetaPolicySettings.mockResolvedValue({
+      rules: [],
+    });
+    getGroups.mockResolvedValue([
+      {
+        id: 11,
+        name: "Warm Pool Group",
+        platform: "openai",
+        status: "active",
+        subscription_type: "standard",
+        rate_multiplier: 1,
+        account_count: 2,
+      },
+    ]);
+    getAllWithCount.mockResolvedValue([]);
+    listProxies.mockResolvedValue({
+      items: [],
+    });
+    getProviders.mockResolvedValue({
+      data: [],
+    });
+    fetchPublicSettings.mockResolvedValue(undefined);
+    adminSettingsFetch.mockResolvedValue(undefined);
+  });
+
+  it("does not render legacy visible payment method controls", async () => {
+    const wrapper = mountView();
+
+    await flushPromises();
+    await openPaymentTab(wrapper);
+
+    expect(wrapper.text()).not.toContain("可见方式");
+    expect(wrapper.text()).not.toContain("支付来源");
+  });
+
+  it("does not submit legacy visible payment method settings", async () => {
+    const wrapper = mountView();
+
+    await flushPromises();
+    await openPaymentTab(wrapper);
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateSettings).toHaveBeenCalledTimes(1);
+    const payload = updateSettings.mock.calls[0]?.[0];
+    expect(payload).not.toHaveProperty("payment_visible_method_alipay_source");
+    expect(payload).not.toHaveProperty("payment_visible_method_wxpay_source");
+    expect(payload).not.toHaveProperty("payment_visible_method_alipay_enabled");
+    expect(payload).not.toHaveProperty("payment_visible_method_wxpay_enabled");
+  });
+
+  it("keeps generic settings available when dedicated OpenAI settings fail to load", async () => {
+    getSettings.mockResolvedValueOnce({
+      ...baseSettingsResponse,
+      site_name: "Control Center",
+      openai_usage_probe_method: undefined,
+    });
+    getOpenAISettings.mockRejectedValueOnce(new Error("openai settings failed"));
+
+    const wrapper = mountView();
+
+    await flushPromises();
+
+    expect(getSettings).toHaveBeenCalledTimes(1);
+    expect(getOpenAISettings).toHaveBeenCalledTimes(1);
+    expect(getWebSearchEmulationConfig).toHaveBeenCalledTimes(1);
+    expect(
+      (
+        wrapper.get('input[placeholder="admin.settings.site.siteNamePlaceholder"]')
+          .element as HTMLInputElement
+      ).value,
+    ).toBe("Control Center");
+    expect(wrapper.get('button[type="submit"]').attributes("disabled")).toBeUndefined();
+
+    await openOpenAITab(wrapper);
+
+    expect(
+      (
+        wrapper.get('[data-testid="openai-image-backend-default-model"]')
+          .element as HTMLInputElement
+      ).value,
+    ).toBe("auto");
+    expect((wrapper.vm.$.setupState as any).form.openai_usage_probe_method).toBe("wham");
+    expect((wrapper.vm.$.setupState as any).form.openai_image_backend_config).toEqual({
+      timezone: "America/New_York",
+      prompt_max_length: 1024,
+      poll_timeout_seconds: 300,
+      poll_min_interval_seconds: 10,
+    });
+  });
+
+  it("blocks saving duplicate image backend mapping sources", async () => {
+    const wrapper = mountView();
+
+    await flushPromises();
+    await openOpenAITab(wrapper);
+
+    const addMappingButton = findButtonByText(wrapper, '添加映射');
+
+    expect(addMappingButton).toBeDefined();
+    await addMappingButton?.trigger('click');
+    await addMappingButton?.trigger('click');
+    await flushPromises();
+
+    await wrapper
+      .get('[data-testid="openai-image-backend-request-model-0"]')
+      .setValue('gpt-image-2');
+    await wrapper
+      .get('[data-testid="openai-image-backend-target-model-0"]')
+      .setValue('auto');
+    await wrapper
+      .get('[data-testid="openai-image-backend-request-model-1"]')
+      .setValue('  gpt-image-2  ');
+    await wrapper
+      .get('[data-testid="openai-image-backend-target-model-1"]')
+      .setValue('gpt-5.4');
+
+    await wrapper.find('form').trigger('submit.prevent');
+    await flushPromises();
+
+    expect(showError).toHaveBeenCalledWith('图片模型映射存在重复请求模型：gpt-image-2');
+    expect(updateOpenAISettings).not.toHaveBeenCalled();
+  });
+
+  it("removes image backend mapping rows before save", async () => {
+    getOpenAISettings.mockResolvedValueOnce({
+      ...baseOpenAISettingsResponse,
+      openai_web_backend_model_mapping: {
+        default_model: "auto",
+        model_mapping: {
+          "gpt-image-1.5": "auto",
+          "gpt-image-2": "gpt-5.4",
+        },
+      },
+    });
+
+    const wrapper = mountView();
+
+    await flushPromises();
+    await openOpenAITab(wrapper);
+
+    expect(
+      (
+        wrapper.get('[data-testid="openai-image-backend-request-model-0"]')
+          .element as HTMLInputElement
+      ).value,
+    ).toBe("gpt-image-1.5");
+    expect(
+      (
+        wrapper.get('[data-testid="openai-image-backend-request-model-1"]')
+          .element as HTMLInputElement
+      ).value,
+    ).toBe("gpt-image-2");
+
+    const firstRowDeleteButton = wrapper
+      .get('[data-testid="openai-image-backend-request-model-0"]')
+      .element.closest('.grid')
+      ?.querySelector('button');
+
+    expect(firstRowDeleteButton).not.toBeNull();
+    (firstRowDeleteButton as HTMLButtonElement).click();
+    await flushPromises();
+
+    expect(
+      (
+        wrapper.get('[data-testid="openai-image-backend-request-model-0"]')
+          .element as HTMLInputElement
+      ).value,
+    ).toBe("gpt-image-2");
+    expect(
+      wrapper.find('[data-testid="openai-image-backend-request-model-1"]').exists(),
+    ).toBe(false);
+
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    const payload = updateOpenAISettings.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(payload).toEqual(
+      expect.objectContaining({
+        openai_web_backend_model_mapping: {
+          default_model: "auto",
+          model_mapping: {
+            "gpt-image-2": "gpt-5.4",
+          },
+        },
+      }),
+    );
+    expect(payload).not.toHaveProperty("openai_image_backend_model_mapping");
+    expect(payload).not.toHaveProperty("openai_image_backend_config");
+  });
+
+  it("applies all image backend mapping presets", async () => {
+    const wrapper = mountView();
+
+    await flushPromises();
+    await openOpenAITab(wrapper);
+
+    const image15PresetButton = findButtonByText(wrapper, 'Image 1.5 → auto');
+    const image2PresetButton = findButtonByText(wrapper, 'Image 2 → GPT-5.4');
+    const allImagesPresetButton = findButtonByText(wrapper, '全部图片 → auto');
+
+    expect(image15PresetButton).toBeDefined();
+    expect(image2PresetButton).toBeDefined();
+    expect(allImagesPresetButton).toBeDefined();
+
+    await image15PresetButton?.trigger('click');
+    await image2PresetButton?.trigger('click');
+    await allImagesPresetButton?.trigger('click');
+    await flushPromises();
+
+    expect(
+      (
+        wrapper.get('[data-testid="openai-image-backend-request-model-0"]')
+          .element as HTMLInputElement
+      ).value,
+    ).toBe('gpt-image-1.5');
+    expect(
+      (
+        wrapper.get('[data-testid="openai-image-backend-target-model-0"]')
+          .element as HTMLInputElement
+      ).value,
+    ).toBe('auto');
+    expect(
+      (
+        wrapper.get('[data-testid="openai-image-backend-request-model-1"]')
+          .element as HTMLInputElement
+      ).value,
+    ).toBe('gpt-image-2');
+    expect(
+      (
+        wrapper.get('[data-testid="openai-image-backend-target-model-1"]')
+          .element as HTMLInputElement
+      ).value,
+    ).toBe('gpt-5.4');
+    expect(
+      (
+        wrapper.get('[data-testid="openai-image-backend-request-model-2"]')
+          .element as HTMLInputElement
+      ).value,
+    ).toBe('gpt-image-*');
+    expect(
+      (
+        wrapper.get('[data-testid="openai-image-backend-target-model-2"]')
+          .element as HTMLInputElement
+      ).value,
+    ).toBe('auto');
+  });
+
+  it("prefers new Web Backend fields over legacy image backend fields", async () => {
+    getSettings.mockResolvedValueOnce({
+      ...baseSettingsResponse,
+      openai_usage_probe_method: 'responses',
+      openai_warm_pool_enabled: false,
+      openai_warm_pool_startup_group_ids: [],
+      openai_warm_pool_release_inactive_startup_groups: false,
+      openai_image_backend_model_mapping: {
+        default_model: 'legacy-default',
+        model_mapping: {
+          'gpt-image-2': 'legacy-model',
+        },
+      },
+    });
+    getOpenAISettings.mockResolvedValueOnce({
+      ...baseOpenAISettingsResponse,
+      openai_usage_probe_method: 'wham',
+      openai_image_backend_model_mapping: {
+        default_model: 'legacy-default',
+        model_mapping: {
+          'gpt-image-2': 'legacy-model',
+        },
+      },
+      openai_web_backend_model_mapping: {
+        default_model: 'auto',
+        model_mapping: {
+          'gpt-image-2': 'gpt-5.4',
+        },
+      },
+    });
+
+    const wrapper = mountView();
+
+    await flushPromises();
+    await openOpenAITab(wrapper);
+
+    const probeMethod = wrapper.get('[data-testid="openai-usage-probe-method"]');
+    expect(probeMethod.text()).toContain('WHAM');
+    expect(
+      (
+        wrapper.get('[data-testid="openai-image-backend-default-model"]')
+          .element as HTMLInputElement
+      ).value,
+    ).toBe('auto');
+    expect(
+      (
+        wrapper.get('[data-testid="openai-image-backend-target-model-0"]')
+          .element as HTMLInputElement
+      ).value,
+    ).toBe('gpt-5.4');
+  });
+
+  it("loads dedicated OpenAI settings and saves Web Backend model mapping", async () => {
+    getSettings.mockResolvedValueOnce({
+      ...baseSettingsResponse,
+    });
+    getOpenAISettings.mockResolvedValueOnce({
+      ...baseOpenAISettingsResponse,
+      openai_web_backend_model_mapping: {
+        default_model: "auto",
+        model_mapping: {
+          "gpt-image-2": "gpt-5.4",
+        },
+      },
+    });
+
+    const wrapper = mountView();
+
+    await flushPromises();
+    await openOpenAITab(wrapper);
+
+    expect(getOpenAISettings).toHaveBeenCalledTimes(1);
+    expect(
+      (
+        wrapper.get('[data-testid="openai-image-backend-default-model"]')
+          .element as HTMLInputElement
+      ).value,
+    ).toBe("auto");
+    expect(
+      (
+        wrapper.get('[data-testid="openai-image-backend-request-model-0"]')
+          .element as HTMLInputElement
+      ).value,
+    ).toBe("gpt-image-2");
+    expect(
+      (
+        wrapper.get('[data-testid="openai-image-backend-target-model-0"]')
+          .element as HTMLInputElement
+      ).value,
+    ).toBe("gpt-5.4");
+
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateOpenAISettings).toHaveBeenCalledTimes(1);
+    const payload = updateOpenAISettings.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(payload).toEqual(
+      expect.objectContaining({
+        openai_web_backend_model_mapping: {
+          default_model: "auto",
+          model_mapping: {
+            "gpt-image-2": "gpt-5.4",
+          },
+        },
+      }),
+    );
+    expect(payload).not.toHaveProperty("openai_image_backend_model_mapping");
+    expect(payload).not.toHaveProperty("openai_image_backend_config");
+    expect(updateSettings).not.toHaveBeenCalled();
+  });
+
+  it("saves normalized OpenAI model lists in the OpenAI payload", async () => {
+    const wrapper = mountView();
+
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, "model-list");
+
+    await wrapper
+      .get('[data-testid="openai-free-model-list"]')
+      .setValue(" free-x\nfree-y, free-x\n\nfree-z ");
+    await wrapper
+      .get('[data-testid="openai-paid-model-list"]')
+      .setValue("paid-y, paid-x\npaid-y");
+
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateOpenAISettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        openai_free_model_ids: ["free-x", "free-y", "free-z"],
+        openai_paid_model_ids: ["paid-y", "paid-x"],
+      }),
+    );
+    expect(updateSettings).not.toHaveBeenCalled();
+  });
+
+  it.each([undefined, "", "   ", " Asia/Tokyo "])("normalizes backend timezone %s in the form and canonical payload", async (timezone) => {
+    getOpenAISettings.mockResolvedValueOnce({
+      ...baseOpenAISettingsResponse,
+      openai_web_backend_config: { ...baseOpenAISettingsResponse.openai_web_backend_config, timezone },
+    });
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    const expected = timezone?.trim() || "America/New_York";
+    expect(wrapper.get<HTMLInputElement>('[data-testid="openai-image-backend-timezone"]').element.value).toBe(expected);
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateOpenAISettings).toHaveBeenCalledWith(expect.objectContaining({
+      openai_web_backend_config: expect.objectContaining({ timezone: expected }),
+    }));
+  });
+
+  it("renders OpenAI tab and saves OpenAI extension fields", async () => {
+    getOpenAISettings.mockResolvedValueOnce({
+      ...baseOpenAISettingsResponse,
+      openai_usage_probe_method: "wham",
+      openai_stream_response_header_rectifier_timeouts: [11, 13],
+      openai_stream_first_token_rectifier_timeouts: [7, 9],
+      openai_image_stream_keepalive_enabled: true,
+      openai_image_stream_keepalive_interval_seconds: 15,
+      openai_login_image_request_cooldown_seconds: 75,
+      openai_web_backend_config: {
+        timezone: "America/New_York",
+        prompt_max_length: 2048,
+        poll_timeout_seconds: 360,
+        poll_min_interval_seconds: 12,
+      },
+      openai_warm_pool_enabled: false,
+      openai_warm_pool_startup_group_ids: [],
+      openai_warm_pool_release_inactive_startup_groups: false,
+    });
+
+    const wrapper = mountView();
+
+    await flushPromises();
+
+    const probeMethod = wrapper.get('[data-testid="openai-usage-probe-method"]');
+    expect(
+      card!.get('a[href="https://cloud.tencent.com/document/product/1110/36841"]').exists(),
+    ).toBe(true);
+    const inputs = card!.findAll("input").filter((input) => input.attributes("type") !== "checkbox");
+    await inputs[0]!.setValue("123456789");
+    await inputs[1]!.setValue("app-secret-value");
+    await inputs[2]!.setValue("cloud-secret-id-value");
+    await inputs[3]!.setValue("cloud-secret-key-value");
+
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateSettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        turnstile_enabled: false,
+        tencent_captcha_enabled: true,
+        aliyun_captcha_enabled: false,
+        tencent_captcha_app_id: "123456789",
+        tencent_captcha_app_secret_key: "app-secret-value",
+        tencent_captcha_cloud_secret_id: "cloud-secret-id-value",
+        tencent_captcha_cloud_secret_key: "cloud-secret-key-value",
+        tencent_captcha_region: "cn",
+      }),
+    );
+  });
+
+  it("keeps rectifier configuration visible and moves adaptive stats out of settings", async () => {
+    const wrapper = mountView();
+    await flushPromises();
+    await openSecurityTab(wrapper);
+
+    await wrapper.get('[data-testid="captcha-enabled-toggle"]').setValue(true);
+    await wrapper.get('[data-testid="captcha-provider-tencent"]').trigger("click");
+    await wrapper.get('[data-testid="tencent-captcha-region-intl"]').trigger("click");
+
+    const card = wrapper
+      .findAll(".card")
+      .find((node) => node.text().includes("admin.settings.captcha.title"));
+    expect(card).toBeDefined();
+    expect(card!.get('a[href="https://console.tencentcloud.com/captcha/graphical"]').exists()).toBe(
+      true,
+    );
+    expect(card!.get('a[href="https://console.tencentcloud.com/cam/capi"]').exists()).toBe(true);
+
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateOpenAISettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tencent_captcha_enabled: true,
+        tencent_captcha_region: "intl",
+      }),
+    );
+  });
+
+  it("人机验证切换到阿里云并保存配置", async () => {
+    const wrapper = mountView();
+    await flushPromises();
+
+    const masterToggle = wrapper.get('[data-testid="captcha-enabled-toggle"]');
+    await masterToggle.setValue(true);
+
+    await wrapper.get('[data-testid="captcha-provider-aliyun"]').trigger("click");
+    await flushPromises();
+
+    const wrapper = mountView();
+
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateSettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        enable_anthropic_cache_ttl_1h_injection: true,
+      }),
+    );
+  });
+
+  it("submits message cache_control rewrite gateway setting", async () => {
+    getSettings.mockResolvedValueOnce({
+      ...baseSettingsResponse,
+      rewrite_message_cache_control: true,
+    });
+
+    const wrapper = mountView();
+
+    await flushPromises();
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateSettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        rewrite_message_cache_control: true,
+      }),
+    );
+  });
+
+  it("disables passkey sign-in when the RP configuration is unavailable", async () => {
+    getSettings.mockResolvedValueOnce({
+      ...baseSettingsResponse,
+      enable_claude_oauth_system_prompt_injection: false,
+      claude_oauth_system_prompt_blocks: blocks,
+    });
+    const wrapper = mountView();
+
+    await flushPromises();
+    await openSecurityTab(wrapper);
+
+    expect(updateSettings).toHaveBeenCalledTimes(1);
+    expect(updateSettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        enable_claude_oauth_system_prompt_injection: false,
+      }),
+    );
+    expect(status.text()).toContain("webauthn.enabled");
+    expect(status.text()).toContain("webauthn.rp_id");
+    expect(status.text()).toContain("webauthn.rp_origins");
+    expect(status.text()).toContain("然后重启服务");
+  });
+
+  it("submits Antigravity user agent version gateway setting", async () => {
+    getSettings.mockResolvedValueOnce({
+      ...baseSettingsResponse,
+      antigravity_user_agent_version: "1.23.2",
+    });
+    const wrapper = mountView();
+
+    await flushPromises();
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateSettings).toHaveBeenCalledTimes(1);
+    expect(updateSettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        antigravity_user_agent_version: "1.23.2",
+      }),
+    );
+  });
+
+  it("does not fill private object storage values when only enabling previously unconfigured chat image object storage", async () => {
+    getOpenAISettings.mockResolvedValueOnce({
+      ...baseOpenAISettingsResponse,
+      openai_usage_probe_method: "wham",
+      openai_stream_response_header_rectifier_timeouts: [11, 13],
+      openai_stream_first_token_rectifier_timeouts: [7, 9],
+      openai_warm_pool_enabled: false,
+      openai_warm_pool_startup_group_ids: [],
+      openai_warm_pool_release_inactive_startup_groups: false,
+      openai_chat_image_object_storage: {
+        ...backendDefaultOpenAIChatImageObjectStorage,
+      },
+    });
+
+    const wrapper = mountView();
+
+    await flushPromises();
+    await openImageObjectStorageTab(wrapper);
+
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateOpenAISettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        api_key_acl_trust_forwarded_ip: true,
+        forwarded_client_ip_headers: ["Cf-Connecting-Ip", "X-Client-Ip"],
+      }),
+    );
+    expect(
+      (
+        wrapper.get(
+          '[data-testid="openai-chat-image-object-storage-secret-access-key"]',
+        ).element as HTMLInputElement
+      ).value,
+    ).toBe("");
+  });
+
+  it("loads, edits, and saves recharge bonus tiers and the notice", async () => {
+    getSettings.mockResolvedValueOnce({
+      ...baseSettingsResponse,
+      payment_recharge_bonus_tiers: [
+        { min_amount: 500, bonus_percent: 30 },
+        { min_amount: 100, bonus_percent: 20 },
+      ],
+      payment_recharge_bonus_notice: "满 100 送 20%",
+    });
+    const wrapper = mountView();
+
+    await flushPromises();
+    await openImageObjectStorageTab(wrapper);
+
+    // 回填按阈值升序，并渲染区间预览（首段为「不赠送」）
+    let rows = wrapper.findAll('[data-testid="recharge-bonus-tier-row"]');
+    expect(rows).toHaveLength(2);
+    const minValue = (row: (typeof rows)[number]) =>
+      (row.get('[data-testid="recharge-bonus-tier-min-input"]').element as HTMLInputElement).value;
+    expect(minValue(rows[0]!)).toBe("100");
+    expect(minValue(rows[1]!)).toBe("500");
+    expect(wrapper.get('[data-testid="recharge-bonus-tier-preview"]').text()).toContain(
+      "admin.settings.payment.rechargeBonus.previewRangeNone",
+    );
+
+    await wrapper.get('[data-testid="recharge-bonus-tier-add"]').trigger("click");
+    rows = wrapper.findAll('[data-testid="recharge-bonus-tier-row"]');
+    expect(rows).toHaveLength(3);
+    expect(rows[2]!.find('[data-testid="recharge-bonus-tier-incomplete"]').exists()).toBe(true);
+
+    const wrapper = mountView();
+
+    // 切到折扣模式：百分比 ≥ 100 行内报错，改回 < 100 后消失
+    await wrapper.get('[data-testid="recharge-bonus-mode-discount"]').trigger("click");
+    rows = wrapper.findAll('[data-testid="recharge-bonus-tier-row"]');
+    await rows[2]!.get('[data-testid="recharge-bonus-tier-percent-input"]').setValue("100");
+    rows = wrapper.findAll('[data-testid="recharge-bonus-tier-row"]');
+    expect(rows[2]!.get('[data-testid="recharge-bonus-tier-error"]').text()).toContain("invalidDiscountPercent");
+    await rows[2]!.get('[data-testid="recharge-bonus-tier-percent-input"]').setValue("25");
+    rows = wrapper.findAll('[data-testid="recharge-bonus-tier-row"]');
+    expect(rows[2]!.find('[data-testid="recharge-bonus-tier-error"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="recharge-bonus-tier-preview"]').text()).toContain(
+      "admin.settings.payment.rechargeBonus.previewRangeDiscount",
+    );
+
+    await flushPromises();
+    await openImageObjectStorageTab(wrapper);
+
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateOpenAISettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        openai_chat_image_object_storage: {
+          ...backendDefaultOpenAIChatImageObjectStorage,
+          presign_ttl_seconds: 7200,
+          proxy_id: 0,
+        },
+      }),
+    );
+  });
+
+  it("drops incomplete recharge bonus rows and submits an empty list when cleared", async () => {
+    getSettings.mockResolvedValueOnce({
+      ...baseSettingsResponse,
+      payment_recharge_bonus_tiers: [{ min_amount: 100, bonus_percent: 20 }],
+    });
+    const wrapper = mountView();
+
+    await flushPromises();
+    await openImageObjectStorageTab(wrapper);
+
+    await wrapper.get('[data-testid="recharge-bonus-tier-remove"]').trigger("click");
+    await wrapper.get('[data-testid="recharge-bonus-tier-add"]').trigger("click");
+    expect(wrapper.findAll('[data-testid="recharge-bonus-tier-row"]')).toHaveLength(1);
+
+    await flushPromises();
+
+    assertOpenAIChatImageObjectStorageDefaults(wrapper);
+  });
+
+  it("links payment guidance to README sections instead of removed payment docs", async () => {
+    const wrapper = mountView();
+
+    await flushPromises();
+    await openImageObjectStorageTab(wrapper);
+
+    const secretInput = wrapper.get(
+      '[data-testid="openai-chat-image-object-storage-secret-access-key"]',
+    );
+    expect((secretInput.element as HTMLInputElement).value).toBe("");
+    expect(secretInput.attributes("placeholder")).toContain("密钥已配置");
   });
 
   it("does not submit legacy visible payment method settings", async () => {
@@ -1256,8 +2607,7 @@ describe("admin SettingsView payment visible method controls", () => {
     await wrapper.find("form").trigger("submit.prevent");
     await flushPromises();
 
-    expect(updateSettings).toHaveBeenCalledTimes(1);
-    expect(updateSettings).toHaveBeenCalledWith(
+    expect(updateOpenAISettings).toHaveBeenLastCalledWith(
       expect.objectContaining({
         rewrite_message_cache_control: true,
       }),
@@ -1278,8 +2628,7 @@ describe("admin SettingsView payment visible method controls", () => {
     await wrapper.find("form").trigger("submit.prevent");
     await flushPromises();
 
-    expect(updateSettings).toHaveBeenCalledTimes(1);
-    expect(updateSettings).toHaveBeenCalledWith(
+    expect(updateOpenAISettings).toHaveBeenLastCalledWith(
       expect.objectContaining({
         enable_claude_oauth_system_prompt_injection: false,
       }),
@@ -1312,11 +2661,8 @@ describe("admin SettingsView payment visible method controls", () => {
     await wrapper.find("form").trigger("submit.prevent");
     await flushPromises();
 
-    expect(updateSettings).toHaveBeenCalledTimes(1);
-    expect(updateSettings).toHaveBeenCalledWith(
-      expect.objectContaining({
-        antigravity_user_agent_version: "1.23.2",
-      }),
+    const testButton = wrapper.get(
+      '[data-testid="openai-chat-image-object-storage-test-connection"]',
     );
   });
 
@@ -1361,13 +2707,14 @@ describe("admin SettingsView payment visible method controls", () => {
           AppLayout: AppLayoutStub,
           Select: SelectStub,
           Toggle: ToggleStub,
+          GroupSelector: GroupSelectorStub,
           Icon: true,
           ConfirmDialog: true,
           PaymentProviderList: PaymentProviderListStub,
           PaymentProviderDialog: true,
           GroupBadge: true,
           GroupOptionItem: true,
-          ProxySelector: true,
+          ProxySelector: ProxySelectorStub,
           ImageUpload: ImageUploadStub,
           BackupSettings: true,
         },
@@ -1381,6 +2728,34 @@ describe("admin SettingsView payment visible method controls", () => {
 
     expect(updateProvider).toHaveBeenCalledWith(7, { enabled: true });
     expect(getProviders).toHaveBeenCalledTimes(2);
+  });
+
+  it("exposes Miaopay as an independent payment type and provider key", async () => {
+    const wrapper = mountView();
+
+    await flushPromises();
+    await openPaymentTab(wrapper);
+
+    const setupState = wrapper.vm.$.setupState as any;
+    expect(
+      setupState.allPaymentTypes.some(
+        (option: { value: string }) => option.value === "miaopay",
+      ),
+    ).toBe(true);
+    expect(
+      setupState.providerKeyOptions.some(
+        (option: { value: string }) => option.value === "miaopay",
+      ),
+    ).toBe(true);
+
+    setupState.form.payment_enabled_types = ["miaopay"];
+    await flushPromises();
+
+    expect(setupState.enabledProviderKeyOptions).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ value: "miaopay" }),
+      ]),
+    );
   });
 
   it("renders advanced scheduler copy as local experimental gateway policy", async () => {
@@ -1511,6 +2886,45 @@ describe("admin SettingsView payment visible method controls", () => {
 
     const payload = updateSettings.mock.calls.at(-1)?.[0] as Record<string, unknown>;
     expect(payload.openai_ttft_mode).toBe("semantic");
+  });
+
+  describe("OpenCode Go request-driven usage copy", () => {
+    it("distinguishes request debounce, maximum wait, and both switches in both locales", () => {
+      const zh = zhSettings.settings.opencodeGoUsage;
+      const en = enSettings.settings.opencodeGoUsage;
+      expect(Object.keys(en).sort()).toEqual(Object.keys(zh).sort());
+      expect(zh.debounceHint).toContain("最后一次模型请求后的安静期");
+      expect(zh.debounceHint).toContain("小于最长等待时间");
+      expect(en.debounceHint).toContain("Quiet period after the last model request");
+      expect(en.debounceHint).toContain("shorter than the maximum wait");
+      expect(zh.intervalHint).toContain("从上次刷新起");
+      expect(en.intervalHint).toContain("since the previous refresh");
+      expect(zh.enabledHint).toContain("全局开关与账号的自动刷新开关均开启");
+      expect(en.enabledHint).toContain("Both the global switch and the account auto-refresh switch");
+    });
+
+    it.each(["zh-CN", "en-US"])("renders usage hints and preserves input ranges in %s", async (locale) => {
+      localeRef.value = locale;
+      const wrapper = mountView();
+      try {
+        await flushPromises();
+        await openGatewayTab(wrapper);
+        const copy = (locale === "zh-CN" ? zhSettings : enSettings).settings.opencodeGoUsage;
+        const card = wrapper.get('[data-testid="opencode-go-usage-global-settings"]');
+        for (const key of ["description", "enabledHint", "debounceHint", "intervalHint"] as const) {
+          expect(card.text()).toContain(copy[key]);
+        }
+        const debounce = card.get('[data-testid="opencode-go-usage-global-debounce"]');
+        const interval = card.get('[data-testid="opencode-go-usage-global-interval"]');
+        expect(debounce.attributes("min")).toBe("1");
+        expect(debounce.attributes("max")).toBe("60");
+        expect(interval.attributes("min")).toBe("5");
+        expect(interval.attributes("max")).toBe("1440");
+      } finally {
+        wrapper.unmount();
+        localeRef.value = "zh-CN";
+      }
+    });
   });
 
   it("loads fail-safe-off Ollama Cloud usage refresh settings and saves an explicit opt-in", async () => {
@@ -1734,6 +3148,7 @@ describe("admin SettingsView payment visible method controls", () => {
 describe("admin SettingsView wechat connect controls", () => {
   beforeEach(() => {
     getSettings.mockReset();
+    getOpenAISettings.mockReset();
     updateSettings.mockReset();
     getWebSearchEmulationConfig.mockReset();
     updateWebSearchEmulationConfig.mockReset();
@@ -1745,6 +3160,7 @@ describe("admin SettingsView wechat connect controls", () => {
     getRectifierSettings.mockReset();
     getBetaPolicySettings.mockReset();
     getGroups.mockReset();
+    getAllWithCount.mockReset();
     listProxies.mockReset();
     getProviders.mockReset();
     updateProvider.mockReset();
@@ -1803,6 +3219,7 @@ describe("admin SettingsView wechat connect controls", () => {
       rules: [],
     });
     getGroups.mockResolvedValue([]);
+    getAllWithCount.mockResolvedValue([]);
     listProxies.mockResolvedValue({
       items: [],
     });

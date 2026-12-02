@@ -826,7 +826,7 @@ describe('admin UsageView Excel export', () => {
 		await (wrapper.vm as any).exportToExcel()
 		await flushPromises()
 
-		expect(exportList).toHaveBeenCalledWith(
+		expect(adminUsageList).toHaveBeenCalledWith(
 			expect.objectContaining({ native_compaction_v2: true }),
 			expect.anything()
 		)

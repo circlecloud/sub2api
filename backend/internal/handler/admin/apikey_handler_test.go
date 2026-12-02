@@ -118,6 +118,32 @@ func TestAdminAPIKeyHandler_UpdateGroup_Unbind(t *testing.T) {
 	require.Nil(t, resp.Data.APIKey.GroupID)
 }
 
+func TestAdminAPIKeyHandler_UpdateGroup_MultiGroupRouting(t *testing.T) {
+	svc := newStubAdminService()
+	router := setupAPIKeyHandler(svc)
+	body := `{"multi_group_routing_enabled":true,"billing_group_ids":[2,3]}`
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/admin/api-keys/10", bytes.NewBufferString(body))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	var resp struct {
+		Data struct {
+			APIKey struct {
+				MultiGroupRoutingEnabled bool `json:"multi_group_routing_enabled"`
+				GroupRoute               *struct {
+					GroupIDs []int64 `json:"group_ids"`
+				} `json:"group_route"`
+			} `json:"api_key"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.True(t, resp.Data.APIKey.MultiGroupRoutingEnabled)
+	require.NotNil(t, resp.Data.APIKey.GroupRoute)
+	require.Equal(t, []int64{2, 3}, resp.Data.APIKey.GroupRoute.GroupIDs)
+}
 func TestAdminAPIKeyHandler_ResetRateLimitUsage(t *testing.T) {
 	svc := newStubAdminService()
 	now := time.Now()

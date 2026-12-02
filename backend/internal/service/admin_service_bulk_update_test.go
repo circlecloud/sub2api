@@ -122,19 +122,14 @@ func (s *accountRepoStubForBulkUpdate) ListByGroup(_ context.Context, groupID in
 	return nil, nil
 }
 
-func (s *accountRepoStubForBulkUpdate) ListAllWithFilters(context.Context, string, string, string, string, int64, string) ([]Account, error) {
+func (s *accountRepoStubForBulkUpdate) ListAllWithFilters(context.Context, AccountListFilters) ([]Account, error) {
 	return nil, nil
 }
 
-func (s *accountRepoStubForBulkUpdate) ListWithFilters(_ context.Context, params pagination.PaginationParams, platform, accountType, status, search string, groupID int64, privacyMode string) ([]Account, *pagination.PaginationResult, error) {
+func (s *accountRepoStubForBulkUpdate) ListWithFilters(_ context.Context, params pagination.PaginationParams, filters AccountListFilters) ([]Account, *pagination.PaginationResult, error) {
 	s.listCalled = true
 	s.lastListParams = params
-	s.lastListFilters.platform = platform
-	s.lastListFilters.accountType = accountType
-	s.lastListFilters.status = status
-	s.lastListFilters.search = search
-	s.lastListFilters.groupID = groupID
-	s.lastListFilters.privacyMode = privacyMode
+	s.lastListFilters = filters
 	if s.listErr != nil {
 		return nil, nil, s.listErr
 	}
@@ -218,12 +213,10 @@ func TestAdminService_BulkUpdateAccounts_PartialFailureIDs(t *testing.T) {
 	}
 
 	result, err := svc.BulkUpdateAccounts(context.Background(), input)
-	require.NoError(t, err)
-	require.Equal(t, 2, result.Success)
-	require.Equal(t, 1, result.Failed)
-	require.ElementsMatch(t, []int64{1, 3}, result.SuccessIDs)
-	require.ElementsMatch(t, []int64{2}, result.FailedIDs)
-	require.Len(t, result.Results, 3)
+	require.Nil(t, result)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "bind failed")
+	require.Equal(t, []int64{1, 2}, repo.bindGroupsCalls)
 }
 
 func TestAdminService_BulkUpdateAccounts_NilGroupRepoReturnsError(t *testing.T) {
@@ -285,32 +278,32 @@ func TestAdminServiceBulkUpdateAccounts_ResolvesIDsFromFilters(t *testing.T) {
 	svc := &adminServiceImpl{accountRepo: repo}
 
 	schedulable := true
+	priority := 10
 	input := &BulkUpdateAccountsInput{
 		Schedulable: &schedulable,
+		Priority:    &priority,
+		Filters: &AccountBulkFilter{
+			Platform:    PlatformOpenAI,
+			AccountType: AccountTypeOAuth,
+			Status:      StatusActive,
+			GroupIDs:    "12",
+			PrivacyMode: PrivacyModeCFBlocked,
+			Search:      "bulk-target",
+		},
 	}
-
-	filtersField := reflect.ValueOf(input).Elem().FieldByName("Filters")
-	require.True(t, filtersField.IsValid(), "BulkUpdateAccountsInput should expose Filters for filter-target bulk update")
-	require.Equal(t, reflect.Ptr, filtersField.Kind(), "BulkUpdateAccountsInput.Filters should be a pointer field")
-
-	filtersValue := reflect.New(filtersField.Type().Elem())
-	filtersValue.Elem().FieldByName("Platform").SetString(PlatformOpenAI)
-	filtersValue.Elem().FieldByName("Type").SetString(AccountTypeOAuth)
-	filtersValue.Elem().FieldByName("Status").SetString(StatusActive)
-	filtersValue.Elem().FieldByName("Group").SetString("12")
-	filtersValue.Elem().FieldByName("PrivacyMode").SetString(PrivacyModeCFBlocked)
-	filtersValue.Elem().FieldByName("Search").SetString("bulk-target")
-	filtersField.Set(filtersValue)
 
 	result, err := svc.BulkUpdateAccounts(context.Background(), input)
 	require.NoError(t, err)
-	require.True(t, repo.listCalled, "expected filter-target bulk update to resolve matching IDs via account list filters")
-	require.Equal(t, PlatformOpenAI, repo.lastListFilters.platform)
-	require.Equal(t, AccountTypeOAuth, repo.lastListFilters.accountType)
-	require.Equal(t, StatusActive, repo.lastListFilters.status)
-	require.Equal(t, "bulk-target", repo.lastListFilters.search)
-	require.Equal(t, int64(12), repo.lastListFilters.groupID)
-	require.Equal(t, PrivacyModeCFBlocked, repo.lastListFilters.privacyMode)
+	require.True(t, repo.resolveCalled, "expected filter-target bulk update to resolve matching IDs")
+	require.Equal(t, PlatformOpenAI, repo.lastResolveFilters.Platform)
+	require.Equal(t, AccountTypeOAuth, repo.lastResolveFilters.AccountType)
+	require.Equal(t, StatusActive, repo.lastResolveFilters.Status)
+	require.Equal(t, "bulk-target", repo.lastResolveFilters.Search)
+	require.Equal(t, "12", repo.lastResolveFilters.GroupIDs)
+	require.Equal(t, PrivacyModeCFBlocked, repo.lastResolveFilters.PrivacyMode)
+	require.Equal(t, repo.lastResolveFilters, repo.resolveFilter)
+	require.Equal(t, []int64{7, 11}, repo.getByIDsIDs)
+	require.Equal(t, 1, repo.bulkUpdateCalls)
 	require.Equal(t, []int64{7, 11}, repo.bulkUpdateIDs)
 	require.Equal(t, 2, result.Success)
 	require.Equal(t, 0, result.Failed)

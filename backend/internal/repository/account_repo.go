@@ -31,6 +31,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/lib/pq"
 
+	entdialect "entgo.io/ent/dialect"
 	entsql "entgo.io/ent/dialect/sql"
 	"entgo.io/ent/dialect/sql/sqljson"
 )
@@ -73,7 +74,7 @@ var schedulerNeutralExtraKeys = map[string]struct{}{
 	"session_window_utilization": {},
 }
 
-const postgresParameterBatchSize = 50000
+const accountRepoIDBatchChunkSize = 5000
 
 const codexFingerprintSeedCanonicalPattern = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
 const codexFingerprintNilSeed = "00000000-0000-0000-0000-000000000000"
@@ -316,6 +317,7 @@ func (r *accountRepository) GetWaitPlanAccount(ctx context.Context, id int64) (*
 	}
 	return accountEntityToService(m), nil
 }
+
 func (r *accountRepository) GetByIDs(ctx context.Context, ids []int64) ([]*service.Account, error) {
 	if len(ids) == 0 {
 		return []*service.Account{}, nil
@@ -338,13 +340,17 @@ func (r *accountRepository) GetByIDs(ctx context.Context, ids []int64) ([]*servi
 		return []*service.Account{}, nil
 	}
 
-	entAccounts, err := r.client.Account.
-		Query().
-		Where(dbaccount.IDIn(uniqueIDs...)).
-		WithProxy().
-		All(ctx)
-	if err != nil {
-		return nil, err
+	entAccounts := make([]*dbent.Account, 0, len(uniqueIDs))
+	for _, chunk := range chunkPositiveInt64s(uniqueIDs, accountRepoIDBatchChunkSize) {
+		chunkAccounts, err := r.client.Account.
+			Query().
+			Where(dbaccount.IDIn(chunk...)).
+			WithProxy().
+			All(ctx)
+		if err != nil {
+			return nil, err
+		}
+		entAccounts = append(entAccounts, chunkAccounts...)
 	}
 	if len(entAccounts) == 0 {
 		return []*service.Account{}, nil
@@ -1065,107 +1071,121 @@ func (r *accountRepository) Delete(ctx context.Context, id int64) error {
 }
 
 func (r *accountRepository) List(ctx context.Context, params pagination.PaginationParams) ([]service.Account, *pagination.PaginationResult, error) {
-	return r.ListWithFilters(ctx, params, "", "", "", "", 0, "")
+	if strings.TrimSpace(params.SortBy) == "" {
+		params.SortBy = "id"
+	}
+	if strings.TrimSpace(params.SortOrder) == "" {
+		params.SortOrder = "desc"
+	}
+	return r.ListWithFilters(ctx, params, service.AccountListFilters{})
 }
 
-func (r *accountRepository) accountListFilteredQuery(platform, accountType, status, search string, groupID int64, privacyMode string) *dbent.AccountQuery {
-	q := r.client.Account.Query()
+func buildAccountOrderOptions(sortBy, sortOrder string) []dbaccount.OrderOption {
+	fieldMap := map[string]string{
+		"id":              dbaccount.FieldID,
+		"name":            dbaccount.FieldName,
+		"status":          dbaccount.FieldStatus,
+		"schedulable":     dbaccount.FieldSchedulable,
+		"priority":        dbaccount.FieldPriority,
+		"rate_multiplier": dbaccount.FieldRateMultiplier,
+		"last_used_at":    dbaccount.FieldLastUsedAt,
+		"expires_at":      dbaccount.FieldExpiresAt,
+		"created_at":      dbaccount.FieldCreatedAt,
+	}
 
-	if platform != "" {
-		q = q.Where(dbaccount.PlatformEQ(platform))
+	parseList := func(raw string) []string {
+		parts := strings.Split(raw, ",")
+		result := make([]string, 0, len(parts))
+		for _, part := range parts {
+			trimmed := strings.ToLower(strings.TrimSpace(part))
+			if trimmed != "" {
+				result = append(result, trimmed)
+			}
+		}
+		return result
 	}
-	if accountType != "" {
-		q = q.Where(dbaccount.TypeEQ(accountType))
-	}
-	if status != "" {
-		switch status {
-		case service.StatusActive:
-			q = q.Where(
-				dbaccount.StatusEQ(status),
-				dbaccount.SchedulableEQ(true),
-				dbaccount.Or(
-					dbaccount.RateLimitResetAtIsNil(),
-					dbaccount.RateLimitResetAtLTE(time.Now()),
-				),
-				dbpredicate.Account(func(s *entsql.Selector) {
-					col := s.C("temp_unschedulable_until")
-					s.Where(entsql.Or(
-						entsql.IsNull(col),
-						entsql.LTE(col, entsql.Expr("NOW()")),
-					))
-				}),
-			)
-		case "rate_limited":
-			q = q.Where(
-				dbaccount.StatusEQ(service.StatusActive),
-				dbaccount.RateLimitResetAtGT(time.Now()),
-				dbpredicate.Account(func(s *entsql.Selector) {
-					col := s.C("temp_unschedulable_until")
-					s.Where(entsql.Or(
-						entsql.IsNull(col),
-						entsql.LTE(col, entsql.Expr("NOW()")),
-					))
-				}),
-			)
-		case "temp_unschedulable":
-			q = q.Where(
-				dbaccount.StatusEQ(service.StatusActive),
-				dbpredicate.Account(func(s *entsql.Selector) {
-					col := s.C("temp_unschedulable_until")
-					s.Where(entsql.And(
-						entsql.Not(entsql.IsNull(col)),
-						entsql.GT(col, entsql.Expr("NOW()")),
-					))
-				}),
-			)
-		case "unschedulable":
-			q = q.Where(
-				dbaccount.StatusEQ(service.StatusActive),
-				dbaccount.SchedulableEQ(false),
-				dbaccount.Or(
-					dbaccount.RateLimitResetAtIsNil(),
-					dbaccount.RateLimitResetAtLTE(time.Now()),
-				),
-				dbpredicate.Account(func(s *entsql.Selector) {
-					col := s.C("temp_unschedulable_until")
-					s.Where(entsql.Or(
-						entsql.IsNull(col),
-						entsql.LTE(col, entsql.Expr("NOW()")),
-					))
-				}),
-			)
-		default:
-			q = q.Where(dbaccount.StatusEQ(status))
+
+	sortFields := parseList(sortBy)
+	sortOrders := parseList(sortOrder)
+	options := make([]dbaccount.OrderOption, 0, len(sortFields)+1)
+	seen := make(map[string]struct{}, len(sortFields))
+	idIncluded := false
+
+	for index, sortField := range sortFields {
+		if _, exists := seen[sortField]; exists {
+			continue
+		}
+
+		order := "asc"
+		if index < len(sortOrders) && sortOrders[index] == "desc" {
+			order = "desc"
+		}
+		if runtimeOrder, ok := buildAccountExcelRuntimeOrder(sortField, order); ok {
+			seen[sortField] = struct{}{}
+			options = append(options, runtimeOrder)
+			continue
+		}
+
+		field, ok := fieldMap[sortField]
+		if !ok {
+			continue
+		}
+		seen[sortField] = struct{}{}
+		if sortField == "id" {
+			idIncluded = true
+		}
+		if order == "desc" {
+			options = append(options, dbent.Desc(field))
+		} else {
+			options = append(options, dbent.Asc(field))
 		}
 	}
-	if search != "" {
-		q = q.Where(dbaccount.NameContainsFold(search))
-	}
-	if groupID == service.AccountListGroupUngrouped {
-		q = q.Where(dbaccount.Not(dbaccount.HasAccountGroups()))
-	} else if groupID > 0 {
-		q = q.Where(dbaccount.HasAccountGroupsWith(dbaccountgroup.GroupIDEQ(groupID)))
-	}
-	if privacyMode != "" {
-		q = q.Where(dbpredicate.Account(func(s *entsql.Selector) {
-			path := sqljson.Path("privacy_mode")
-			switch privacyMode {
-			case service.AccountPrivacyModeUnsetFilter:
-				s.Where(entsql.Or(
-					entsql.Not(sqljson.HasKey(dbaccount.FieldExtra, path)),
-					sqljson.ValueEQ(dbaccount.FieldExtra, "", path),
-				))
-			default:
-				s.Where(sqljson.ValueEQ(dbaccount.FieldExtra, privacyMode, path))
-			}
-		}))
-	}
 
-	return q
+	if len(options) == 0 {
+		return []dbaccount.OrderOption{dbent.Desc(dbaccount.FieldID)}
+	}
+	if !idIncluded {
+		options = append(options, dbent.Desc(dbaccount.FieldID))
+	}
+	return options
 }
 
-func (r *accountRepository) ListWithFilters(ctx context.Context, params pagination.PaginationParams, platform, accountType, status, search string, groupID int64, privacyMode string) ([]service.Account, *pagination.PaginationResult, error) {
-	q := r.accountListFilteredQuery(platform, accountType, status, search, groupID, privacyMode)
+func accountExtraNumericExpr(key string) string {
+	extraColumn := `"accounts"."extra"`
+	trimmedValue := "btrim(COALESCE(" + extraColumn + "->>'" + key + "', ''))"
+	return "CASE " +
+		"WHEN jsonb_typeof(" + extraColumn + "->'" + key + "') = 'number' THEN (" + extraColumn + "->>'" + key + "')::numeric " +
+		"WHEN " + trimmedValue + " ~ '^[+-]?[0-9]+(\\.[0-9]+)?$' THEN " + trimmedValue + "::numeric " +
+		"ELSE NULL END"
+}
+
+func accountUsage7dRemainingExpr() string {
+	openAIUsedExpr := accountExtraNumericExpr("codex_7d_used_percent")
+	anthropicUtilExpr := accountExtraNumericExpr("passive_usage_7d_utilization")
+	return "CASE " +
+		"WHEN \"accounts\".\"platform\" = 'openai' AND \"accounts\".\"type\" = 'oauth' AND " + openAIUsedExpr + " IS NOT NULL THEN 100 - (" + openAIUsedExpr + ") " +
+		"WHEN \"accounts\".\"platform\" = 'anthropic' AND (\"accounts\".\"type\" = 'oauth' OR \"accounts\".\"type\" = 'setup-token') AND " + anthropicUtilExpr + " IS NOT NULL THEN 100 - ((" + anthropicUtilExpr + ") * 100) " +
+		"ELSE NULL END"
+}
+
+func buildAccountUsage7dRemainingOrderOptions(order string) []dbaccount.OrderOption {
+	orderExpr := accountUsage7dRemainingExpr() + " NULLS LAST"
+	if order == "desc" {
+		orderExpr = accountUsage7dRemainingExpr() + " DESC NULLS LAST"
+	}
+	return []dbaccount.OrderOption{
+		func(selector *entsql.Selector) {
+			selector.OrderExpr(entsql.Raw(orderExpr))
+		},
+	}
+}
+
+func (r *accountRepository) ListWithFilters(ctx context.Context, params pagination.PaginationParams, filters service.AccountListFilters) ([]service.Account, *pagination.PaginationResult, error) {
+	q, err := r.buildAccountFilterQuery(filters)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	// Clone before Count so interceptor-appended predicates (SoftDeleteMixin's
 	// deleted_at IS NULL) don't accumulate on the shared builder and pollute the
 	// subsequent list query. Same pattern used in group_repo/promo_code_repo/user_repo
@@ -1194,8 +1214,12 @@ func (r *accountRepository) ListWithFilters(ctx context.Context, params paginati
 	return outAccounts, paginationResultFromTotal(int64(total), params), nil
 }
 
-func (r *accountRepository) ListAllWithFilters(ctx context.Context, platform, accountType, status, search string, groupID int64, privacyMode string) ([]service.Account, error) {
-	accounts, err := r.accountListFilteredQuery(platform, accountType, status, search, groupID, privacyMode).All(ctx)
+func (r *accountRepository) ListAllWithFilters(ctx context.Context, filters service.AccountListFilters) ([]service.Account, error) {
+	q, err := r.buildAccountFilterQuery(filters)
+	if err != nil {
+		return nil, err
+	}
+	accounts, err := q.All(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1925,6 +1949,19 @@ func (r *accountRepository) deleteSchedulerAccountSnapshot(ctx context.Context, 
 	}
 }
 
+func (r *accountRepository) deleteSchedulerAccountSnapshots(ctx context.Context, accountIDs []int64) {
+	if r == nil || r.schedulerCache == nil || len(accountIDs) == 0 {
+		return
+	}
+	accountIDs = normalizePositiveInt64s(accountIDs)
+	if len(accountIDs) == 0 {
+		return
+	}
+	if err := r.schedulerCache.DeleteAccounts(ctx, accountIDs); err != nil {
+		logger.LegacyPrintf("repository.account", "[Scheduler] delete account snapshots failed: count=%d err=%v", len(accountIDs), err)
+	}
+}
+
 func (r *accountRepository) syncSchedulerAccountSnapshots(ctx context.Context, accountIDs []int64) {
 	if r == nil || r.schedulerCache == nil || len(accountIDs) == 0 {
 		return
@@ -2007,6 +2044,7 @@ func (r *accountRepository) AddToGroup(ctx context.Context, accountID, groupID i
 			return err
 		}
 	}
+	r.deleteSchedulerAccountSnapshot(ctx, accountID)
 	payload := buildSchedulerGroupPayload([]int64{groupID})
 	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventAccountGroupsChanged, &accountID, nil, payload); err != nil {
 		logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue add to group failed: account=%d group=%d err=%v", accountID, groupID, err)
@@ -2024,6 +2062,7 @@ func (r *accountRepository) RemoveFromGroup(ctx context.Context, accountID, grou
 	if err != nil {
 		return err
 	}
+	r.deleteSchedulerAccountSnapshot(ctx, accountID)
 	payload := buildSchedulerGroupPayload([]int64{groupID})
 	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventAccountGroupsChanged, &accountID, nil, payload); err != nil {
 		logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue remove from group failed: account=%d group=%d err=%v", accountID, groupID, err)
@@ -3535,33 +3574,42 @@ func (r *accountRepository) queryAccountsByGroup(ctx context.Context, groupID in
 			dbaccountgroup.ByPriority(),
 			dbaccountgroup.ByAccountField(dbaccount.FieldPriority),
 		).
-		WithAccount().
 		All(ctx)
 	if err != nil {
 		return nil, err
 	}
+	if len(groups) == 0 {
+		return []service.Account{}, nil
+	}
 
 	orderedIDs := make([]int64, 0, len(groups))
-	accountMap := make(map[int64]*dbent.Account, len(groups))
+	seen := make(map[int64]struct{}, len(groups))
 	for _, ag := range groups {
-		if ag.Edges.Account == nil {
+		if ag.AccountID <= 0 {
 			continue
 		}
-		if _, exists := accountMap[ag.AccountID]; exists {
+		if _, exists := seen[ag.AccountID]; exists {
 			continue
 		}
-		accountMap[ag.AccountID] = ag.Edges.Account
+		seen[ag.AccountID] = struct{}{}
 		orderedIDs = append(orderedIDs, ag.AccountID)
 	}
-
-	accounts := make([]*dbent.Account, 0, len(orderedIDs))
-	for _, id := range orderedIDs {
-		if acc, ok := accountMap[id]; ok {
-			accounts = append(accounts, acc)
-		}
+	if len(orderedIDs) == 0 {
+		return []service.Account{}, nil
 	}
 
-	return r.accountsToService(ctx, accounts)
+	loaded, err := r.GetByIDs(ctx, orderedIDs)
+	if err != nil {
+		return nil, err
+	}
+	accounts := make([]service.Account, 0, len(loaded))
+	for _, acc := range loaded {
+		if acc == nil {
+			continue
+		}
+		accounts = append(accounts, *acc)
+	}
+	return accounts, nil
 }
 
 func (r *accountRepository) accountsToService(ctx context.Context, accounts []*dbent.Account) ([]service.Account, error) {
@@ -3641,19 +3689,49 @@ func notExpiredPredicate(now time.Time) dbpredicate.Account {
 	)
 }
 
-func (r *accountRepository) loadProxies(ctx context.Context, proxyIDs []int64) (map[int64]*service.Proxy, error) {
-	proxyMap := make(map[int64]*service.Proxy)
-	proxyIDs = uniquePositiveInt64s(proxyIDs)
-	if len(proxyIDs) == 0 {
-		return proxyMap, nil
+func exactAccountGroupSetPredicate(groupIDs []int64) dbpredicate.Account {
+	groupIDs = normalizePositiveInt64s(groupIDs)
+	if len(groupIDs) == 0 {
+		return dbaccount.Not(dbaccount.HasAccountGroups())
 	}
 
-	for start := 0; start < len(proxyIDs); start += postgresParameterBatchSize {
-		end := start + postgresParameterBatchSize
-		if end > len(proxyIDs) {
-			end = len(proxyIDs)
-		}
-		proxies, err := r.client.Proxy.Query().Where(dbproxy.IDIn(proxyIDs[start:end]...)).All(ctx)
+	return dbpredicate.Account(func(s *entsql.Selector) {
+		subquery := s.New().From(entsql.Table(dbaccountgroup.Table))
+		accountIDColumn := subquery.C(dbaccountgroup.FieldAccountID)
+		subquery.
+			Select(accountIDColumn).
+			GroupBy(accountIDColumn).
+			Having(entsql.P(func(b *entsql.Builder) {
+				b.WriteString("COUNT(*) = ")
+				b.Arg(len(groupIDs))
+				b.WriteString(" AND COUNT(CASE WHEN group_id ")
+				if s.Dialect() == entdialect.Postgres {
+					b.WriteString("= ANY(")
+					b.Arg(pq.Array(groupIDs))
+					b.WriteString(")")
+				} else {
+					b.WriteString("IN (")
+					for i, groupID := range groupIDs {
+						if i > 0 {
+							b.Comma()
+						}
+						b.Arg(groupID)
+					}
+					b.WriteString(")")
+				}
+				b.WriteString(" THEN 1 END) = ")
+				b.Arg(len(groupIDs))
+			}))
+
+		s.Where(entsql.In(s.C(dbaccount.FieldID), subquery))
+	})
+}
+
+func (r *accountRepository) loadProxies(ctx context.Context, proxyIDs []int64) (map[int64]*service.Proxy, error) {
+	client := clientFromContext(ctx, r.client)
+	proxyMap := make(map[int64]*service.Proxy)
+	for _, chunk := range chunkPositiveInt64s(proxyIDs, accountRepoIDBatchChunkSize) {
+		proxies, err := client.Proxy.Query().Where(dbproxy.IDIn(chunk...)).All(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -3678,34 +3756,18 @@ func (r *accountRepository) loadAccountGroups(ctx context.Context, accountIDs []
 	groupIDsByAccount := make(map[int64][]int64)
 	accountGroupsByAccount := make(map[int64][]service.AccountGroup)
 
-	accountIDs = uniquePositiveInt64s(accountIDs)
-	if len(accountIDs) == 0 {
-		return groupsByAccount, groupIDsByAccount, accountGroupsByAccount, nil
-	}
-
-	for start := 0; start < len(accountIDs); start += postgresParameterBatchSize {
-		end := start + postgresParameterBatchSize
-		if end > len(accountIDs) {
-			end = len(accountIDs)
-		}
-		entries, err := r.client.AccountGroup.Query().
-			Where(dbaccountgroup.AccountIDIn(accountIDs[start:end]...)).
+	for _, chunk := range chunkPositiveInt64s(accountIDs, accountRepoIDBatchChunkSize) {
+		entries, err := client.AccountGroup.Query().
+			Where(dbaccountgroup.AccountIDIn(chunk...)).
+			WithGroup().
 			Order(dbaccountgroup.ByAccountID(), dbaccountgroup.ByPriority()).
 			All(ctx)
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		groupIDs := make([]int64, 0, len(entries))
-		for _, ag := range entries {
-			groupIDs = append(groupIDs, ag.GroupID)
-		}
-		groupMap, err := r.loadGroups(ctx, groupIDs)
-		if err != nil {
-			return nil, nil, nil, err
-		}
 
 		for _, ag := range entries {
-			groupSvc := groupMap[ag.GroupID]
+			groupSvc := groupEntityToService(ag.Edges.Group)
 			agSvc := service.AccountGroup{
 				AccountID: ag.AccountID,
 				GroupID:   ag.GroupID,
@@ -3726,17 +3788,8 @@ func (r *accountRepository) loadAccountGroups(ctx context.Context, accountIDs []
 
 func (r *accountRepository) loadGroups(ctx context.Context, groupIDs []int64) (map[int64]*service.Group, error) {
 	groupMap := make(map[int64]*service.Group)
-	groupIDs = uniquePositiveInt64s(groupIDs)
-	if len(groupIDs) == 0 {
-		return groupMap, nil
-	}
-
-	for start := 0; start < len(groupIDs); start += postgresParameterBatchSize {
-		end := start + postgresParameterBatchSize
-		if end > len(groupIDs) {
-			end = len(groupIDs)
-		}
-		groups, err := r.client.Group.Query().Where(dbgroup.IDIn(groupIDs[start:end]...)).All(ctx)
+	for _, chunk := range chunkPositiveInt64s(groupIDs, accountRepoIDBatchChunkSize) {
+		groups, err := r.client.Group.Query().Where(dbgroup.IDIn(chunk...)).All(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -3747,12 +3800,28 @@ func (r *accountRepository) loadGroups(ctx context.Context, groupIDs []int64) (m
 	return groupMap, nil
 }
 
+func (r *accountRepository) loadAccountGroupIDs(ctx context.Context, accountID int64) ([]int64, error) {
+	client := clientFromContext(ctx, r.client)
+	entries, err := client.AccountGroup.
+		Query().
+		Where(dbaccountgroup.AccountIDEQ(accountID)).
+		All(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]int64, 0, len(entries))
+	for _, entry := range entries {
+		ids = append(ids, entry.GroupID)
+	}
+	return ids, nil
+}
+
 func uniquePositiveInt64s(ids []int64) []int64 {
 	if len(ids) == 0 {
 		return nil
 	}
-	out := make([]int64, 0, len(ids))
 	seen := make(map[int64]struct{}, len(ids))
+	out := make([]int64, 0, len(ids))
 	for _, id := range ids {
 		if id <= 0 {
 			continue
@@ -3766,19 +3835,27 @@ func uniquePositiveInt64s(ids []int64) []int64 {
 	return out
 }
 
-func (r *accountRepository) loadAccountGroupIDs(ctx context.Context, accountID int64) ([]int64, error) {
-	entries, err := r.client.AccountGroup.
-		Query().
-		Where(dbaccountgroup.AccountIDEQ(accountID)).
-		All(ctx)
-	if err != nil {
-		return nil, err
+func normalizePositiveInt64s(ids []int64) []int64 {
+	return uniquePositiveInt64s(ids)
+}
+
+func chunkPositiveInt64s(ids []int64, chunkSize int) [][]int64 {
+	ids = normalizePositiveInt64s(ids)
+	if len(ids) == 0 {
+		return nil
 	}
-	ids := make([]int64, 0, len(entries))
-	for _, entry := range entries {
-		ids = append(ids, entry.GroupID)
+	if chunkSize <= 0 || len(ids) <= chunkSize {
+		return [][]int64{ids}
 	}
-	return ids, nil
+	chunks := make([][]int64, 0, (len(ids)+chunkSize-1)/chunkSize)
+	for start := 0; start < len(ids); start += chunkSize {
+		end := start + chunkSize
+		if end > len(ids) {
+			end = len(ids)
+		}
+		chunks = append(chunks, ids[start:end])
+	}
+	return chunks
 }
 
 func mergeGroupIDs(a []int64, b []int64) []int64 {

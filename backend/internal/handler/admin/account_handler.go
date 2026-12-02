@@ -81,6 +81,13 @@ func (h *AccountHandler) SetOpenCodeGoUsageService(usage *service.OpenCodeGoUsag
 	h.opencodeGoUsage = usage
 }
 
+func (h *AccountHandler) SetAccountBatchDeleteSecret(secret string) {
+	if h == nil {
+		return
+	}
+	h.accountBatchDeleteSecret = []byte(strings.TrimSpace(secret))
+}
+
 // NewAccountHandler creates a new admin account handler
 func NewAccountHandler(
 	adminService service.AdminService,
@@ -202,12 +209,24 @@ func (f *accountShadowTypeFilter) UnmarshalJSON(data []byte) error {
 }
 
 type BulkUpdateAccountFilters struct {
-	Platform    string `json:"platform"`
-	Type        string `json:"type"`
-	Status      string `json:"status"`
-	Group       string `json:"group"`
-	Search      string `json:"search"`
-	PrivacyMode string `json:"privacy_mode"`
+	ShadowType accountShadowTypeFilter `json:"shadow_type"`
+
+	Platform          string `json:"platform"`
+	Type              string `json:"type"`
+	Status            string `json:"status"`
+	OpenAIPlanType    string `json:"openai_plan_type"`
+	Group             string `json:"group"`
+	GroupExclude      string `json:"group_exclude"`
+	GroupMatch        string `json:"group_match"`
+	GroupExact        bool   `json:"group_exact"`
+	Exact             bool   `json:"exact"`
+	Search            string `json:"search"`
+	PrivacyMode       string `json:"privacy_mode"`
+	HasRefreshToken   string `json:"has_refresh_token"`
+	LastUsedFilter    string `json:"last_used_filter"`
+	LastUsedStartDate string `json:"last_used_start_date"`
+	LastUsedEndDate   string `json:"last_used_end_date"`
+	Timezone          string `json:"timezone"`
 }
 
 // CheckMixedChannelRequest represents check mixed channel risk request
@@ -642,18 +661,19 @@ func (h *AccountHandler) buildOpenAIAccountSchedulerScores(
 	return baseScores, groupScoresByAccount
 }
 
-func (h *AccountHandler) listAccountSchedulerScoreFilterPool(
-	ctx context.Context,
-	platform, accountType, status, search string,
-	groupID int64,
-	privacyMode string,
-) []service.Account {
-	if h.adminService == nil || (platform != "" && platform != service.PlatformOpenAI) {
+func (h *AccountHandler) listAccountSchedulerScoreFilterPool(ctx context.Context, filters service.AccountListFilters) []service.Account {
+	if h.adminService == nil || (filters.Platform != "" && filters.Platform != service.PlatformOpenAI) {
 		return nil
 	}
 	// 池只用于 OpenAI 分数计算（非 OpenAI 账号会在打分时被丢弃），
 	// 无论列表页平台过滤为何，查询一律限定 openai，避免无过滤时全表扫描。
-	accounts, err := h.adminService.ListAccountsForSchedulerScoreFilter(ctx, service.PlatformOpenAI, accountType, status, search, groupID, privacyMode)
+	poolFilters := filters
+	poolFilters.Platform = service.PlatformOpenAI
+	poolFilters.HasRefreshToken = ""
+	poolFilters.LastUsedFilter = ""
+	poolFilters.LastUsedStart = nil
+	poolFilters.LastUsedEnd = nil
+	accounts, err := h.adminService.ListAccountsForSchedulerScoreFilter(ctx, poolFilters)
 	if err != nil {
 		slog.Warn("openai_scheduler_filter_score_pool_failed", "error", err)
 		return nil
@@ -661,45 +681,132 @@ func (h *AccountHandler) listAccountSchedulerScoreFilterPool(
 	return accounts
 }
 
+func parseAccountLastUsedFilter(c *gin.Context) (string, *time.Time, *time.Time, error) {
+	return parseAccountLastUsedFilterValues(
+		c.Query("last_used_filter"),
+		c.Query("last_used_start_date"),
+		c.Query("last_used_end_date"),
+		c.Query("timezone"),
+	)
+}
+
+func parseAccountLastUsedFilterValues(filterValue, startDateValue, endDateValue, timezoneValue string) (string, *time.Time, *time.Time, error) {
+	filter := strings.TrimSpace(filterValue)
+	if filter == "" {
+		return "", nil, nil, nil
+	}
+	if filter == "unused" {
+		return filter, nil, nil, nil
+	}
+	if filter != "range" {
+		return "", nil, nil, infraerrors.BadRequest("INVALID_LAST_USED_FILTER", "invalid last used filter")
+	}
+
+	startDate := strings.TrimSpace(startDateValue)
+	endDate := strings.TrimSpace(endDateValue)
+	if startDate == "" || endDate == "" {
+		return "", nil, nil, infraerrors.BadRequest("INVALID_LAST_USED_RANGE", "last used range requires start and end date")
+	}
+
+	startTime, err := timezone.ParseInUserLocation("2006-01-02", startDate, timezoneValue)
+	if err != nil {
+		return "", nil, nil, infraerrors.BadRequest("INVALID_LAST_USED_START_DATE", "invalid last used start date")
+	}
+	endTime, err := timezone.ParseInUserLocation("2006-01-02", endDate, timezoneValue)
+	if err != nil {
+		return "", nil, nil, infraerrors.BadRequest("INVALID_LAST_USED_END_DATE", "invalid last used end date")
+	}
+	endExclusive := endTime.Add(24 * time.Hour)
+	if !startTime.Before(endExclusive) {
+		return "", nil, nil, infraerrors.BadRequest("INVALID_LAST_USED_RANGE", "invalid last used range")
+	}
+
+	return filter, &startTime, &endExclusive, nil
+}
+
+func normalizeAccountGroupFilterFields(group, groupExclude, groupMatch string, exactAliases ...bool) (string, string, bool, error) {
+	groupFilter, err := service.NormalizeAccountGroupFilter(group)
+	if err != nil {
+		return "", "", false, err
+	}
+	groupExcludeFilter, err := service.NormalizeAccountGroupExcludeFilter(groupExclude)
+	if err != nil {
+		return "", "", false, err
+	}
+	groupExact, err := service.ParseAccountGroupMatch(groupMatch)
+	if err != nil {
+		return "", "", false, err
+	}
+	for _, exact := range exactAliases {
+		if exact {
+			groupExact = true
+			break
+		}
+	}
+	if groupFilter == "" || groupFilter == service.AccountListGroupUngroupedQueryValue {
+		groupExact = false
+	}
+	if groupFilter == service.AccountListGroupUngroupedQueryValue {
+		groupExcludeFilter = ""
+	}
+	return groupFilter, groupExcludeFilter, groupExact, nil
+}
+
+func parseAccountListFilters(c *gin.Context) (service.AccountListFilters, error) {
+	shadowType, err := service.ParseAccountShadowTypeFilter(c.Query("shadow_type"))
+	if err != nil {
+		return service.AccountListFilters{}, err
+	}
+	search := strings.TrimSpace(c.Query("search"))
+	if len(search) > 100 {
+		search = search[:100]
+	}
+	lastUsedFilter, lastUsedStart, lastUsedEnd, err := parseAccountLastUsedFilter(c)
+	if err != nil {
+		return service.AccountListFilters{}, err
+	}
+	groupFilter, groupExcludeFilter, groupExact, err := normalizeAccountGroupFilterFields(c.Query("group"), c.Query("group_exclude"), c.Query("group_match"))
+	if err != nil {
+		return service.AccountListFilters{}, err
+	}
+	openAIPlanType, err := parseOpenAIPlanTypeFilter(strings.TrimSpace(c.Query("openai_plan_type")))
+	if err != nil {
+		return service.AccountListFilters{}, err
+	}
+	return service.AccountListFilters{
+		ShadowType:      shadowType,
+		OpenAIPlanType:  openAIPlanType,
+		Platform:        strings.TrimSpace(c.Query("platform")),
+		AccountType:     strings.TrimSpace(c.Query("type")),
+		Status:          strings.TrimSpace(c.Query("status")),
+		Search:          search,
+		GroupIDs:        groupFilter,
+		GroupExcludeIDs: groupExcludeFilter,
+		GroupExact:      groupExact,
+		PrivacyMode:     strings.TrimSpace(c.Query("privacy_mode")),
+		HasRefreshToken: strings.TrimSpace(c.Query("has_refresh_token")),
+		LastUsedFilter:  lastUsedFilter,
+		LastUsedStart:   lastUsedStart,
+		LastUsedEnd:     lastUsedEnd,
+	}, nil
+}
+
 // List handles listing all accounts with pagination
 // GET /api/v1/admin/accounts
 func (h *AccountHandler) List(c *gin.Context) {
 	page, pageSize := response.ParsePagination(c)
-	platform := c.Query("platform")
-	accountType := c.Query("type")
-	status := c.Query("status")
-	search := c.Query("search")
-	privacyMode := strings.TrimSpace(c.Query("privacy_mode"))
 	sortBy := c.DefaultQuery("sort_by", "name")
 	sortOrder := c.DefaultQuery("sort_order", "asc")
-	// 标准化和验证 search 参数
-	search = strings.TrimSpace(search)
-	if len(search) > 100 {
-		search = search[:100]
+	filters, err := parseAccountListFilters(c)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
 	}
 	lite := parseBoolQueryWithDefault(c.Query("lite"), false)
 	// 调度分需要跨候选池批量打分并读取负载，默认列表不计算；只有前端列可见时才显式开启。
 	includeSchedulerScore := parseBoolQueryWithDefault(c.Query("include_scheduler_score"), false)
 
-	var groupID int64
-	if groupIDStr := c.Query("group"); groupIDStr != "" {
-		if groupIDStr == accountListGroupUngroupedQueryValue {
-			groupID = service.AccountListGroupUngrouped
-		} else {
-			parsedGroupID, parseErr := strconv.ParseInt(groupIDStr, 10, 64)
-			if parseErr != nil {
-				response.ErrorFrom(c, infraerrors.BadRequest("INVALID_GROUP_FILTER", "invalid group filter"))
-				return
-			}
-			if parsedGroupID < 0 {
-				response.ErrorFrom(c, infraerrors.BadRequest("INVALID_GROUP_FILTER", "invalid group filter"))
-				return
-			}
-			groupID = parsedGroupID
-		}
-	}
-
-	accounts, total, err := h.adminService.ListAccounts(c.Request.Context(), page, pageSize, platform, accountType, status, search, groupID, privacyMode, sortBy, sortOrder)
+	accounts, total, err := h.adminService.ListAccounts(c.Request.Context(), page, pageSize, filters, sortBy, sortOrder)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -744,7 +851,7 @@ func (h *AccountHandler) List(c *gin.Context) {
 		}
 	}
 	if includeSchedulerScore && pageHasOpenAIAccounts {
-		schedulerFilterPool := h.listAccountSchedulerScoreFilterPool(c.Request.Context(), platform, accountType, status, search, groupID, privacyMode)
+		schedulerFilterPool := h.listAccountSchedulerScoreFilterPool(c.Request.Context(), filters)
 		schedulerScores, schedulerGroupScores = h.buildOpenAIAccountSchedulerScores(c.Request.Context(), accounts, schedulerFilterPool)
 	}
 
@@ -885,7 +992,7 @@ func (h *AccountHandler) List(c *gin.Context) {
 				CurrentRPM:          item.CurrentRPM,
 			}
 		}
-		etag := buildAccountsListETag(compact, total, page, pageSize, platform, accountType, status, search, true)
+		etag := buildAccountsListETag(compact, total, page, pageSize, filters.Platform, filters.AccountType, filters.Status, filters.Search, filters.OpenAIPlanType, true)
 		if etag != "" {
 			c.Header("ETag", etag)
 			c.Header("Vary", "If-None-Match")
@@ -898,7 +1005,7 @@ func (h *AccountHandler) List(c *gin.Context) {
 		return
 	}
 
-	etag := buildAccountsListETag(result, total, page, pageSize, platform, accountType, status, search, false)
+	etag := buildAccountsListETag(result, total, page, pageSize, filters.Platform, filters.AccountType, filters.Status, filters.Search, filters.OpenAIPlanType, false)
 	if etag != "" {
 		c.Header("ETag", etag)
 		c.Header("Vary", "If-None-Match")
@@ -1821,16 +1928,24 @@ func (h *AccountHandler) RevertProxyFallback(c *gin.Context) {
 // BatchDelete handles deleting multiple accounts with bounded concurrency.
 // POST /api/v1/admin/accounts/batch-delete
 func (h *AccountHandler) BatchDelete(c *gin.Context) {
-	var req struct {
-		AccountIDs []int64 `json:"account_ids"`
-	}
+	var req accountBatchDeleteConfirmRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "Invalid request: "+err.Error())
 		return
 	}
 
 	accountIDs := normalizeInt64IDList(req.AccountIDs)
-	if len(accountIDs) == 0 {
+	filterConfirm := req.Filters != nil || strings.TrimSpace(req.FiltersHash) != "" ||
+		strings.TrimSpace(req.PreviewToken) != "" || strings.TrimSpace(req.ConfirmedHash) != "" || req.ConfirmedCount != 0
+	if len(accountIDs) > 0 {
+		if filterConfirm {
+			response.BadRequest(c, "account_ids cannot be combined with filter confirmation fields")
+			return
+		}
+	} else if filterConfirm {
+		h.confirmBatchDelete(c, req)
+		return
+	} else {
 		response.BadRequest(c, "account_ids is required")
 		return
 	}
@@ -2392,9 +2507,15 @@ func (h *AccountHandler) BulkUpdate(c *gin.Context) {
 		return
 	}
 
+	filters, err := toServiceBulkUpdateAccountFilters(req.Filters)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+
 	result, err := h.adminService.BulkUpdateAccounts(c.Request.Context(), &service.BulkUpdateAccountsInput{
 		AccountIDs:            req.AccountIDs,
-		Filters:               toServiceBulkUpdateAccountFilters(req.Filters),
+		Filters:               filters,
 		Name:                  req.Name,
 		ProxyID:               req.ProxyID,
 		ProxyPoolConfig:       req.ProxyPoolConfig,
@@ -2432,18 +2553,43 @@ func (h *AccountHandler) BulkUpdate(c *gin.Context) {
 	response.Success(c, result)
 }
 
-func toServiceBulkUpdateAccountFilters(filters *BulkUpdateAccountFilters) *service.BulkUpdateAccountFilters {
+func toServiceBulkUpdateAccountFilters(filters *BulkUpdateAccountFilters) (*service.AccountBulkFilter, error) {
 	if filters == nil {
-		return nil
+		return nil, nil
 	}
-	return &service.BulkUpdateAccountFilters{
-		Platform:    filters.Platform,
-		Type:        filters.Type,
-		Status:      filters.Status,
-		Group:       filters.Group,
-		Search:      filters.Search,
-		PrivacyMode: filters.PrivacyMode,
+	lastUsedFilter, lastUsedStart, lastUsedEnd, err := parseBulkAccountLastUsedFilter(filters)
+	if err != nil {
+		return nil, err
 	}
+	search := strings.TrimSpace(filters.Search)
+	if len(search) > 100 {
+		search = search[:100]
+	}
+	groupFilter, groupExcludeFilter, groupExact, err := normalizeAccountGroupFilterFields(filters.Group, filters.GroupExclude, filters.GroupMatch, filters.GroupExact, filters.Exact)
+	if err != nil {
+		return nil, err
+	}
+	return &service.AccountBulkFilter{
+		Platform:        strings.TrimSpace(filters.Platform),
+		AccountType:     strings.TrimSpace(filters.Type),
+		Status:          strings.TrimSpace(filters.Status),
+		GroupIDs:        groupFilter,
+		GroupExcludeIDs: groupExcludeFilter,
+		GroupExact:      groupExact,
+		Search:          search,
+		PrivacyMode:     strings.TrimSpace(filters.PrivacyMode),
+		HasRefreshToken: strings.TrimSpace(filters.HasRefreshToken),
+		LastUsedFilter:  lastUsedFilter,
+		LastUsedStart:   lastUsedStart,
+		LastUsedEnd:     lastUsedEnd,
+	}, nil
+}
+
+func parseBulkAccountLastUsedFilter(filters *BulkUpdateAccountFilters) (string, *time.Time, *time.Time, error) {
+	if filters == nil {
+		return "", nil, nil, nil
+	}
+	return parseAccountLastUsedFilterValues(filters.LastUsedFilter, filters.LastUsedStartDate, filters.LastUsedEndDate, filters.Timezone)
 }
 
 // ========== OAuth Handlers ==========
@@ -2591,7 +2737,7 @@ func (h *OAuthHandler) SetupTokenCookieAuth(c *gin.Context) {
 }
 
 // GetUsage handles getting account usage information
-// GET /api/v1/admin/accounts/:id/usage?source=passive|active&force=true
+// GET /api/v1/admin/accounts/:id/usage?source=passive|active&force=true|false
 func (h *AccountHandler) GetUsage(c *gin.Context) {
 	accountID, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil {
@@ -2600,13 +2746,13 @@ func (h *AccountHandler) GetUsage(c *gin.Context) {
 	}
 
 	source := c.DefaultQuery("source", "active")
-	force := c.Query("force") == "true"
+	forceRefresh := parseBoolQueryWithDefault(c.Query("force"), false)
 
 	var usage *service.UsageInfo
 	if source == "passive" {
 		usage, err = h.accountUsageService.GetPassiveUsage(c.Request.Context(), accountID)
 	} else {
-		usage, err = h.accountUsageService.GetUsage(c.Request.Context(), accountID, force)
+		usage, err = h.accountUsageService.GetUsage(c.Request.Context(), accountID, forceRefresh)
 	}
 	if err != nil {
 		response.ErrorFrom(c, err)
@@ -3313,7 +3459,7 @@ func (h *AccountHandler) BatchRefreshTier(c *gin.Context) {
 	accounts := make([]*service.Account, 0)
 
 	if len(req.AccountIDs) == 0 {
-		allAccounts, _, err := h.adminService.ListAccounts(ctx, 1, 10000, "gemini", "oauth", "", "", 0, "", "name", "asc")
+		allAccounts, _, err := h.adminService.ListAccounts(ctx, 1, 10000, service.AccountListFilters{Platform: "gemini", AccountType: "oauth"}, "name", "asc")
 		if err != nil {
 			response.ErrorFrom(c, err)
 			return

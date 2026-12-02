@@ -124,7 +124,12 @@ func TestUpdateUserPlatformQuotas_Success(t *testing.T) {
 	}
 	// 缓存失效：按全部允许平台统一失效（含 kimi/zhipu/deepseek）。
 	if len(cache.deleteCalls) != len(service.AllowedQuotaPlatforms) {
-		t.Errorf("expected %d cache delete calls, got %d: %+v", len(service.AllowedQuotaPlatforms), len(cache.deleteCalls), cache.deleteCalls)
+		t.Fatalf("expected %d cache delete calls, got %d: %+v", len(service.AllowedQuotaPlatforms), len(cache.deleteCalls), cache.deleteCalls)
+	}
+	for i, platform := range service.AllowedQuotaPlatforms {
+		if cache.deleteCalls[i] != (deleteCall{userID: 42, platform: platform}) {
+			t.Errorf("cache delete call %d = %+v, want userID=42 platform=%q", i, cache.deleteCalls[i], platform)
+		}
 	}
 }
 

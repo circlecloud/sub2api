@@ -1,0 +1,249 @@
+package repository
+
+import (
+	dbent "github.com/Wei-Shaw/sub2api/ent"
+	dbaccount "github.com/Wei-Shaw/sub2api/ent/account"
+	dbaccountgroup "github.com/Wei-Shaw/sub2api/ent/accountgroup"
+	dbpredicate "github.com/Wei-Shaw/sub2api/ent/predicate"
+
+	entdialect "entgo.io/ent/dialect"
+	entsql "entgo.io/ent/dialect/sql"
+	"entgo.io/ent/dialect/sql/sqljson"
+)
+
+func parseBulkAccountSearchFilter(raw string) (string, *int64) {
+	search := strings.TrimSpace(raw)
+	if search == "" {
+		return "", nil
+	}
+	if strings.HasPrefix(search, "#") {
+		idPart := strings.TrimSpace(search[1:])
+		id, err := strconv.ParseInt(idPart, 10, 64)
+		if err == nil && id > 0 {
+			return "", &id
+		}
+	}
+	return search, nil
+}
+
+func accountGroupIDInPredicate(groupIDs []int64) dbpredicate.AccountGroup {
+	return dbpredicate.AccountGroup(func(s *entsql.Selector) {
+		if s.Dialect() != entdialect.Postgres {
+			dbaccountgroup.GroupIDIn(groupIDs...)(s)
+			return
+		}
+		s.Where(entsql.P(func(b *entsql.Builder) {
+			b.Ident(s.C(dbaccountgroup.FieldGroupID)).
+				WriteString(" = ANY(").
+				Arg(pq.Array(groupIDs)).
+				WriteByte(')')
+		}))
+	})
+}
+
+func buildAccountFilterPredicates(filters service.AccountListFilters) ([]dbpredicate.Account, error) {
+	predicates := make([]dbpredicate.Account, 0, 9)
+	predicates = append(predicates, formalAccountPredicate())
+
+	shadowType, err := service.ParseAccountShadowTypeFilter(filters.ShadowType)
+	if err != nil {
+		return nil, err
+	}
+	switch shadowType {
+	case "none":
+		predicates = append(predicates, dbaccount.ParentAccountIDIsNil())
+	case "all":
+		predicates = append(predicates, dbaccount.ParentAccountIDNotNil())
+	case "spark":
+		predicates = append(predicates,
+			dbaccount.ParentAccountIDNotNil(),
+			dbaccount.QuotaDimensionEQ(dbaccount.QuotaDimensionSpark),
+			dbaccount.UpstreamProtocolEQ(dbaccount.UpstreamProtocolDefault),
+		)
+	case "excel":
+		predicates = append(predicates,
+			dbaccount.ParentAccountIDNotNil(),
+			dbaccount.UpstreamProtocolEQ(dbaccount.UpstreamProtocolExcel),
+		)
+	}
+
+	if platform := strings.TrimSpace(filters.Platform); platform != "" {
+		predicates = append(predicates, dbaccount.PlatformEQ(platform))
+	}
+	if accountType := strings.TrimSpace(filters.AccountType); accountType != "" {
+		predicates = append(predicates, dbaccount.TypeEQ(accountType))
+	}
+	if openAIPlanType := strings.TrimSpace(filters.OpenAIPlanType); openAIPlanType != "" {
+		predicates = append(predicates,
+			dbaccount.PlatformEQ(service.PlatformOpenAI),
+			dbaccount.TypeEQ(service.AccountTypeOAuth),
+			buildOpenAIPlanTypePredicate(openAIPlanType),
+		)
+	}
+	if status := strings.TrimSpace(filters.Status); status != "" {
+		predicates = append(predicates, buildBulkAccountStatusPredicates(status)...)
+	}
+	if search, id := parseBulkAccountSearchFilter(filters.Search); id != nil {
+		predicates = append(predicates, dbaccount.IDEQ(*id))
+	} else if search != "" {
+		predicates = append(predicates, dbaccount.NameContainsFold(search))
+	}
+
+	ungrouped, groupIDs, err := service.ParseAccountGroupFilter(filters.GroupIDs)
+	if err != nil {
+		return nil, err
+	}
+	if ungrouped {
+		predicates = append(predicates, dbaccount.Not(dbaccount.HasAccountGroups()))
+	} else if len(groupIDs) > 0 {
+		if filters.GroupExact {
+			predicates = append(predicates, exactAccountGroupSetPredicate(groupIDs))
+		} else {
+			predicates = append(predicates, dbaccount.HasAccountGroupsWith(accountGroupIDInPredicate(groupIDs)))
+		}
+	}
+
+	excludeUngrouped, excludeIDs, err := service.ParseAccountGroupExcludeFilter(filters.GroupExcludeIDs)
+	if err != nil {
+		return nil, err
+	}
+	if excludeUngrouped {
+		predicates = append(predicates, dbaccount.HasAccountGroups())
+	}
+	if len(excludeIDs) > 0 {
+		predicates = append(predicates, dbaccount.Not(dbaccount.HasAccountGroupsWith(accountGroupIDInPredicate(excludeIDs))))
+	}
+
+	if privacyMode := strings.TrimSpace(filters.PrivacyMode); privacyMode != "" {
+		predicates = append(predicates, dbpredicate.Account(func(s *entsql.Selector) {
+			path := sqljson.Path("privacy_mode")
+			switch privacyMode {
+			case service.AccountPrivacyModeUnsetFilter:
+				s.Where(entsql.Or(
+					entsql.Not(sqljson.HasKey(dbaccount.FieldExtra, path)),
+					sqljson.ValueEQ(dbaccount.FieldExtra, "", path),
+				))
+			default:
+				s.Where(sqljson.ValueEQ(dbaccount.FieldExtra, privacyMode, path))
+			}
+		}))
+	}
+
+	if hasRefreshToken := strings.TrimSpace(filters.HasRefreshToken); hasRefreshToken != "" {
+		switch strings.ToLower(hasRefreshToken) {
+		case "yes", "true", "1":
+			predicates = append(predicates, buildAccountRefreshTokenPredicate(true))
+		case "no", "false", "0":
+			predicates = append(predicates, buildAccountRefreshTokenPredicate(false))
+		default:
+			return nil, errors.New("invalid refresh token filter")
+		}
+	}
+
+	if lastUsedFilter := strings.TrimSpace(filters.LastUsedFilter); lastUsedFilter != "" {
+		switch lastUsedFilter {
+		case "unused":
+			predicates = append(predicates, dbaccount.LastUsedAtIsNil())
+		case "range":
+			predicates = append(predicates, dbaccount.LastUsedAtNotNil())
+			if filters.LastUsedStart != nil {
+				predicates = append(predicates, dbaccount.LastUsedAtGTE(*filters.LastUsedStart))
+			}
+			if filters.LastUsedEnd != nil {
+				predicates = append(predicates, dbaccount.LastUsedAtLT(*filters.LastUsedEnd))
+			}
+		default:
+			return nil, errors.New("invalid last used filter")
+		}
+	}
+
+	return predicates, nil
+}
+
+func (r *accountRepository) buildAccountFilterQuery(filters service.AccountListFilters) (*dbent.AccountQuery, error) {
+	predicates, err := buildAccountFilterPredicates(filters)
+	if err != nil {
+		return nil, err
+	}
+	return r.client.Account.Query().Where(predicates...), nil
+}
+
+func (r *accountRepository) buildBulkAccountTargetQuery(filters service.AccountBulkFilter) (*dbent.AccountQuery, error) {
+	return r.buildAccountFilterQuery(filters)
+}
+
+func (r *accountRepository) BulkUpdateByFilter(ctx context.Context, filter service.AccountBulkFilter, updates service.AccountBulkUpdate) (int64, error) {
+	if updates.Schedulable == nil {
+		return 0, nil
+	}
+	predicates, err := buildAccountFilterPredicates(filter)
+	if err != nil {
+		return 0, err
+	}
+	predicates = append(predicates, dbaccount.DeletedAtIsNil())
+	rows, err := r.client.Account.Update().
+		Where(predicates...).
+		SetSchedulable(*updates.Schedulable).
+		SetUpdatedAt(time.Now()).
+		Save(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if rows > 0 {
+		if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventFullRebuild, nil, nil, nil); err != nil {
+			logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue filter bulk update rebuild failed: err=%v", err)
+		}
+	}
+	return int64(rows), nil
+}
+
+func buildBulkAccountStatusPredicates(status string) []dbpredicate.Account {
+	now := time.Now()
+	switch status {
+	case service.StatusActive:
+		return []dbpredicate.Account{
+			dbaccount.StatusEQ(service.StatusActive),
+			dbaccount.SchedulableEQ(true),
+			tempUnschedulablePredicate(),
+			notExpiredPredicate(now),
+			dbaccount.Or(dbaccount.OverloadUntilIsNil(), dbaccount.OverloadUntilLTE(now)),
+			dbaccount.Or(dbaccount.RateLimitResetAtIsNil(), dbaccount.RateLimitResetAtLTE(now)),
+		}
+	case "rate_limited":
+		return []dbpredicate.Account{
+			dbaccount.StatusEQ(service.StatusActive),
+			dbaccount.RateLimitResetAtGT(now),
+			tempUnschedulablePredicate(),
+		}
+	case "temp_unschedulable":
+		return []dbpredicate.Account{
+			dbaccount.StatusEQ(service.StatusActive),
+			dbpredicate.Account(func(s *entsql.Selector) {
+				col := s.C("temp_unschedulable_until")
+				s.Where(entsql.And(
+					entsql.Not(entsql.IsNull(col)),
+					entsql.GT(col, entsql.Expr("NOW()")),
+				))
+			}),
+		}
+	case "unschedulable":
+		return []dbpredicate.Account{
+			dbaccount.StatusEQ(service.StatusActive),
+			dbaccount.SchedulableEQ(false),
+			dbaccount.Or(dbaccount.RateLimitResetAtIsNil(), dbaccount.RateLimitResetAtLTE(now)),
+			dbpredicate.Account(func(s *entsql.Selector) {
+				col := s.C("temp_unschedulable_until")
+				s.Where(entsql.Or(
+					entsql.IsNull(col),
+					entsql.LTE(col, entsql.Expr("NOW()")),
+				))
+			}),
+		}
+	default:
+		return []dbpredicate.Account{dbaccount.StatusEQ(status)}
+	}
+}
+
+func bulkExactAccountGroupSetPredicate(groupIDs []int64) dbpredicate.Account {
+	return exactAccountGroupSetPredicate(groupIDs)
+}

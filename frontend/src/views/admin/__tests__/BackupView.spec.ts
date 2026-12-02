@@ -58,6 +58,7 @@ vi.mock('@/composables/useStepUp', () => ({
 }))
 
 vi.mock('vue-i18n', () => ({
+  createI18n: vi.fn(() => ({})),
   useI18n: () => ({
     t: (key: string, params?: Record<string, unknown>) =>
       params?.index !== undefined ? `${key}:${params.index}` : params?.day !== undefined ? `${key}:${params.day}` : key,
@@ -267,6 +268,43 @@ describe('admin BackupView', () => {
     await save.trigger('click')
     await flushPromises()
     expect(updateSchedule).toHaveBeenLastCalledWith(expect.objectContaining({ monthly_archive: { enabled: true, days: [1, 15], include_month_end: false, retain_count: 1 } }))
+  })
+
+  it('保存失败保留草稿且关闭归档仅提交已保存参数', async () => {
+    const persisted = { enabled: true, days: [1, 15], include_month_end: false, retain_count: 12 }
+    getSchedule.mockResolvedValue({ enabled: true, cron_expr: '0 4 * * *', retain_days: 0, retain_count: 0, monthly_archive: persisted })
+    const wrapper = mountBackupView()
+    await flushPromises()
+    await wrapper.get('[data-testid="archive-count"]').setValue(3)
+    await wrapper.get('#backup-archive-dates').trigger('click')
+    await wrapper.get('#backup-archive-options input[value="15"]').setValue(false)
+    updateSchedule.mockRejectedValueOnce(new Error('save failed'))
+    const save = wrapper.get('[data-testid="backup-schedule"] .btn-primary')
+    await save.trigger('click')
+    await flushPromises()
+    expect((wrapper.get('[data-testid="archive-count"]').element as HTMLInputElement).value).toBe('3')
+    expect(persisted).toEqual({ enabled: true, days: [1, 15], include_month_end: false, retain_count: 12 })
+    await wrapper.get('[data-testid="archive-enabled"]').setValue(false)
+    await save.trigger('click')
+    await flushPromises()
+    expect(updateSchedule).toHaveBeenLastCalledWith({ enabled: true, cron_expr: '0 4 * * *', retain_days: 0, retain_count: 0, monthly_archive: { ...persisted, enabled: false } })
+    await wrapper.get('[data-testid="archive-enabled"]').setValue(true)
+    await save.trigger('click')
+    await flushPromises()
+    expect(updateSchedule).toHaveBeenLastCalledWith(expect.objectContaining({ monthly_archive: { enabled: true, days: [1], include_month_end: false, retain_count: 3 } }))
+  })
+
+  it.each([-1, 1.5, ''])('普通保留参数 %s 阻止保存', async value => {
+    const wrapper = mountBackupView()
+    await flushPromises()
+    const save = wrapper.get('[data-testid="backup-schedule"] .btn-primary')
+    for (const name of ['backup-retain-days', 'backup-retain-count']) {
+      await wrapper.get(`[data-testid="${name}"]`).setValue(value)
+      expect(save.attributes('disabled')).toBeDefined()
+      await save.trigger('click')
+      expect(updateSchedule).not.toHaveBeenCalled()
+      await wrapper.get(`[data-testid="${name}"]`).setValue(0)
+    }
   })
 
   it('加载归档设置并支持键盘关闭日期选择器', async () => {

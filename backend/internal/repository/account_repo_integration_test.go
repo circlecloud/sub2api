@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/suite"
 )
 
+
 type AccountRepoSuite struct {
 	suite.Suite
 	ctx    context.Context
@@ -107,6 +108,15 @@ func (s *schedulerCacheRecorder) DeleteAccount(ctx context.Context, accountID in
 	s.deleteIDs = append(s.deleteIDs, accountID)
 	if s.accounts != nil {
 		delete(s.accounts, accountID)
+	}
+	return nil
+}
+
+func (s *schedulerCacheRecorder) DeleteAccounts(ctx context.Context, accountIDs []int64) error {
+	for _, accountID := range accountIDs {
+		if err := s.DeleteAccount(ctx, accountID); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -523,6 +533,11 @@ func (s *AccountRepoSuite) TestListWithFilters() {
 					SetTempUnschedulableUntil(time.Now().Add(15 * time.Minute)).
 					Exec(context.Background())
 				s.Require().NoError(err)
+				disabled := mustCreateAccount(s.T(), client, &service.Account{Name: "disabled-rate-limited", Status: service.StatusDisabled})
+				err = client.Account.UpdateOneID(disabled.ID).
+					SetRateLimitResetAt(time.Now().Add(30 * time.Minute)).
+					Exec(context.Background())
+				s.Require().NoError(err)
 			},
 			status:    "rate_limited",
 			wantCount: 1,
@@ -560,6 +575,19 @@ func (s *AccountRepoSuite) TestListWithFilters() {
 			wantCount: 1,
 			validate: func(accounts []service.Account) {
 				s.Require().Contains(accounts[0].Name, "alpha")
+			},
+		},
+		{
+			name: "filter_by_active_excludes_rate_limited_accounts",
+			setup: func(client *dbent.Client) {
+				futureReset := time.Now().Add(30 * time.Minute)
+				mustCreateAccount(s.T(), client, &service.Account{Name: "normal-active", Status: service.StatusActive, Schedulable: true})
+				mustCreateAccount(s.T(), client, &service.Account{Name: "rate-limited-active", Status: service.StatusActive, Schedulable: true, RateLimitResetAt: &futureReset})
+			},
+			status:    service.StatusActive,
+			wantCount: 1,
+			validate: func(accounts []service.Account) {
+				s.Require().Equal("normal-active", accounts[0].Name)
 			},
 		},
 		{
@@ -615,7 +643,11 @@ func (s *AccountRepoSuite) TestListWithFilters() {
 
 			tt.setup(client)
 
-			accounts, page, err := repo.ListWithFilters(ctx, pagination.PaginationParams{Page: 1, PageSize: 10}, tt.platform, tt.accType, tt.status, tt.search, tt.groupID, tt.privacyMode)
+			groupIDs := ""
+			if tt.groupID == service.AccountListGroupUngrouped {
+				groupIDs = service.AccountListGroupUngroupedQueryValue
+			}
+			accounts, page, err := repo.ListWithFilters(ctx, pagination.PaginationParams{Page: 1, PageSize: 10, SortBy: "id", SortOrder: "desc"}, service.AccountListFilters{Platform: tt.platform, AccountType: tt.accType, Status: tt.status, Search: tt.search, GroupIDs: groupIDs, PrivacyMode: tt.privacyMode})
 			s.Require().NoError(err)
 			s.Require().Len(accounts, tt.wantCount)
 			// Regression guard for issue #3601: when the whole result set fits on a single page,
@@ -631,6 +663,23 @@ func (s *AccountRepoSuite) TestListWithFilters() {
 }
 
 // --- ListByGroup / ListActive / ListByPlatform ---
+
+func (s *AccountRepoSuite) TestListWithFilters_MultiSort() {
+	accA := mustCreateAccount(s.T(), s.client, &service.Account{Name: "sort-a", Status: service.StatusActive})
+	accB := mustCreateAccount(s.T(), s.client, &service.Account{Name: "sort-b", Status: service.StatusActive})
+	accC := mustCreateAccount(s.T(), s.client, &service.Account{Name: "sort-c", Status: service.StatusActive})
+
+	recent := time.Now().Add(-5 * time.Minute)
+	older := recent.Add(-10 * time.Minute)
+	s.Require().NoError(s.client.Account.UpdateOneID(accA.ID).SetLastUsedAt(recent).Exec(s.ctx))
+	s.Require().NoError(s.client.Account.UpdateOneID(accB.ID).SetLastUsedAt(recent).Exec(s.ctx))
+	s.Require().NoError(s.client.Account.UpdateOneID(accC.ID).SetLastUsedAt(older).Exec(s.ctx))
+
+	accounts, _, err := s.repo.ListWithFilters(s.ctx, pagination.PaginationParams{Page: 1, PageSize: 10, SortBy: "last_used_at,id", SortOrder: "desc,asc"}, service.AccountListFilters{Search: "sort-"})
+	s.Require().NoError(err)
+	s.Require().Len(accounts, 3)
+	s.Require().Equal([]int64{accA.ID, accB.ID, accC.ID}, []int64{accounts[0].ID, accounts[1].ID, accounts[2].ID})
+}
 
 func (s *AccountRepoSuite) TestListByGroup() {
 	group := mustCreateGroup(s.T(), s.client, &service.Group{Name: "g-list"})
@@ -687,7 +736,7 @@ func (s *AccountRepoSuite) TestPreload_And_VirtualFields() {
 	s.Require().Len(got.Groups, 1, "expected Groups to be populated")
 	s.Require().Equal(group.ID, got.Groups[0].ID)
 
-	accounts, page, err := s.repo.ListWithFilters(s.ctx, pagination.PaginationParams{Page: 1, PageSize: 10}, "", "", "", "acc", 0, "")
+	accounts, page, err := s.repo.ListWithFilters(s.ctx, pagination.PaginationParams{Page: 1, PageSize: 10, SortBy: "id", SortOrder: "desc"}, service.AccountListFilters{Search: "acc"})
 	s.Require().NoError(err, "ListWithFilters")
 	s.Require().Equal(int64(1), page.Total)
 	s.Require().Len(accounts, 1)
@@ -703,22 +752,27 @@ func (s *AccountRepoSuite) TestGroupBinding_And_BindGroups() {
 	g1 := mustCreateGroup(s.T(), s.client, &service.Group{Name: "g1"})
 	g2 := mustCreateGroup(s.T(), s.client, &service.Group{Name: "g2"})
 	account := mustCreateAccount(s.T(), s.client, &service.Account{Name: "acc"})
+	cacheRecorder := &schedulerCacheRecorder{}
+	s.repo.schedulerCache = cacheRecorder
 
 	s.Require().NoError(s.repo.AddToGroup(s.ctx, account.ID, g1.ID, 10), "AddToGroup")
 	groups, err := s.repo.GetGroups(s.ctx, account.ID)
 	s.Require().NoError(err, "GetGroups")
 	s.Require().Len(groups, 1, "expected 1 group")
 	s.Require().Equal(g1.ID, groups[0].ID)
+	s.Require().Equal([]int64{account.ID}, cacheRecorder.deleteIDs)
 
 	s.Require().NoError(s.repo.RemoveFromGroup(s.ctx, account.ID, g1.ID), "RemoveFromGroup")
 	groups, err = s.repo.GetGroups(s.ctx, account.ID)
 	s.Require().NoError(err, "GetGroups after remove")
 	s.Require().Empty(groups, "expected 0 groups after remove")
+	s.Require().Equal([]int64{account.ID, account.ID}, cacheRecorder.deleteIDs)
 
 	s.Require().NoError(s.repo.BindGroups(s.ctx, account.ID, []int64{g1.ID, g2.ID}), "BindGroups")
 	groups, err = s.repo.GetGroups(s.ctx, account.ID)
 	s.Require().NoError(err, "GetGroups after bind")
 	s.Require().Len(groups, 2, "expected 2 groups after bind")
+	s.Require().Equal([]int64{account.ID, account.ID, account.ID}, cacheRecorder.deleteIDs)
 }
 
 func (s *AccountRepoSuite) TestBindGroups_EmptyList() {
@@ -802,6 +856,21 @@ func (s *AccountRepoSuite) TestListSchedulableByGroupIDAndPlatform() {
 	s.Require().NoError(err)
 	s.Require().Len(accounts, 1)
 	s.Require().Equal(a1.ID, accounts[0].ID)
+}
+
+func (s *AccountRepoSuite) TestListSchedulableByGroupIDAndPlatform_PreservesOrderedIDs() {
+	group := mustCreateGroup(s.T(), s.client, &service.Group{Name: "g-sp-ordered"})
+	a1 := mustCreateAccount(s.T(), s.client, &service.Account{Name: "a1", Platform: service.PlatformAnthropic, Schedulable: true, Priority: 50})
+	a2 := mustCreateAccount(s.T(), s.client, &service.Account{Name: "a2", Platform: service.PlatformAnthropic, Schedulable: true, Priority: 10})
+	a3 := mustCreateAccount(s.T(), s.client, &service.Account{Name: "a3", Platform: service.PlatformAnthropic, Schedulable: true, Priority: 1})
+	mustBindAccountToGroup(s.T(), s.client, a1.ID, group.ID, 2)
+	mustBindAccountToGroup(s.T(), s.client, a2.ID, group.ID, 1)
+	mustBindAccountToGroup(s.T(), s.client, a3.ID, group.ID, 1)
+
+	accounts, err := s.repo.ListSchedulableByGroupIDAndPlatform(s.ctx, group.ID, service.PlatformAnthropic)
+	s.Require().NoError(err)
+	s.Require().Len(accounts, 3)
+	s.Require().Equal([]int64{a3.ID, a2.ID, a1.ID}, []int64{accounts[0].ID, accounts[1].ID, accounts[2].ID})
 }
 
 func (s *AccountRepoSuite) TestSetSchedulable() {
@@ -1436,10 +1505,18 @@ func (s *AccountRepoSuite) TestUpdateErrorStatusUnschedulesAccount() {
 
 func (s *AccountRepoSuite) TestClearError_SyncSchedulerSnapshotOnRecovery() {
 	account := mustCreateAccount(s.T(), s.client, &service.Account{
-		Name:         "acc-clear-err",
-		Status:       service.StatusError,
-		ErrorMessage: "temporary error",
+		Name:        "acc-clear-err",
+		Status:      service.StatusActive,
+		Schedulable: true,
 	})
+	s.Require().NoError(s.repo.SetError(s.ctx, account.ID, "temporary error"))
+
+	failed, err := s.repo.GetByID(s.ctx, account.ID)
+	s.Require().NoError(err)
+	s.Require().Equal(service.StatusError, failed.Status)
+	s.Require().Equal("temporary error", failed.ErrorMessage)
+	s.Require().False(failed.Schedulable)
+
 	cacheRecorder := &schedulerCacheRecorder{}
 	s.repo.schedulerCache = cacheRecorder
 
@@ -1449,9 +1526,11 @@ func (s *AccountRepoSuite) TestClearError_SyncSchedulerSnapshotOnRecovery() {
 	s.Require().NoError(err)
 	s.Require().Equal(service.StatusActive, got.Status)
 	s.Require().Empty(got.ErrorMessage)
+	s.Require().True(got.Schedulable)
 	s.Require().Len(cacheRecorder.setAccounts, 1)
 	s.Require().Equal(account.ID, cacheRecorder.setAccounts[0].ID)
 	s.Require().Equal(service.StatusActive, cacheRecorder.setAccounts[0].Status)
+	s.Require().True(cacheRecorder.setAccounts[0].Schedulable)
 }
 
 // --- UpdateSessionWindow ---

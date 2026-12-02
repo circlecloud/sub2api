@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 	"github.com/stretchr/testify/require"
 )
 
@@ -138,11 +137,12 @@ func TestUserSubscriptionDailyResetTime_DailyCardReturnsExpiry(t *testing.T) {
 }
 
 func TestCheckAndResetWindows_DailyCardDoesNotResetDailyUsage(t *testing.T) {
-	now := time.Now()
+	now := time.Date(2026, 7, 29, 12, 0, 0, 0, time.UTC)
 	startsAt := now.Add(-23 * time.Hour)
 	dailyWindowStart := now.Add(-25 * time.Hour)
 	repo := &dailyResetTrackingUserSubRepo{}
 	svc := NewSubscriptionService(groupRepoNoop{}, repo, nil, nil, nil)
+	svc.now = func() time.Time { return now }
 	sub := &UserSubscription{
 		ID:               1,
 		UserID:           10,
@@ -185,8 +185,10 @@ func TestCheckAndResetWindows_MultiDaySubscriptionStillResetsDailyUsage(t *testi
 }
 
 func TestValidateAndCheckLimits_DailyCardDoesNotAllowSecondQuotaAfterMidnight(t *testing.T) {
-	start := time.Now().Add(-23 * time.Hour)
-	dailyWindowStart := time.Now().Add(-25 * time.Hour)
+	now := time.Date(2026, 7, 29, 12, 0, 0, 0, time.UTC)
+	start := now.Add(-23 * time.Hour)
+	dailyWindowStart := now.Add(-25 * time.Hour)
+	activeParentWindowStart := now.Add(-12 * time.Hour)
 	dailyLimit := 10.0
 	sub := &UserSubscription{
 		Status:           SubscriptionStatusActive,
@@ -200,6 +202,7 @@ func TestValidateAndCheckLimits_DailyCardDoesNotAllowSecondQuotaAfterMidnight(t 
 		DailyLimitUSD:    &dailyLimit,
 	}
 	svc := NewSubscriptionService(groupRepoNoop{}, userSubRepoNoop{}, nil, nil, nil)
+	svc.now = func() time.Time { return now }
 
 	needsMaintenance, err := svc.ValidateAndCheckLimits(sub, group)
 

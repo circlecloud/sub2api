@@ -52,7 +52,7 @@ vi.mock('@/api/admin', () => ({
       previewUpstreamGroup,
       update: updateAccount
     },
-    proxies: { getAllWithCount: getAllProxies },
+    proxies: { getAll: getAllProxies, getAllWithCount: getAllProxies },
     groups: { getAll: getAllGroups }
   }
 }))
@@ -85,8 +85,15 @@ const DataTableStub = defineComponent({
 })
 
 const AccountGroupsCellStub = defineComponent({
-  props: { groups: { type: Array, default: () => [] } },
-  template: '<span data-test="account-groups">{{ groups.map(group => group.name).join(",") }}</span>'
+  props: { groups: { type: Array, default: () => [] }, editable: Boolean },
+  emits: ['edit'],
+  template: '<button data-test="account-groups" :disabled="!editable" @click="$emit(\'edit\')">{{ groups.map(group => group.name).join(",") }}</button>'
+})
+
+const AccountGroupsEditModalStub = defineComponent({
+  props: { show: Boolean, account: { type: Object, default: null } },
+  emits: ['updated', 'close', 'groups-loaded'],
+  template: '<div data-test="edit-account-groups">{{ show ? account?.name : "" }}</div>'
 })
 
 const EditAccountModalStub = defineComponent({
@@ -343,6 +350,58 @@ describe('admin AccountsView lite account list', () => {
     await flushPromises()
     expect(getBatchUsage).toHaveBeenCalledTimes(2)
     wrapper.unmount()
+  })
+
+  it.each([{ groupIDs: [7] }, { groupIDs: [] }])('opens group-only editing from the group column with assigned IDs $groupIDs', async ({ groupIDs }) => {
+    listAccounts.mockResolvedValue({ items: [{ ...listRow, group_ids: groupIDs }], total: 1, page: 1, page_size: 20, pages: 1 })
+    getById.mockResolvedValue({ ...fullAccount, group_ids: groupIDs })
+    const wrapper = mountView()
+    try {
+      await flushPromises()
+      await wrapper.get('[data-test="account-groups"]').trigger('click')
+      await flushPromises()
+      expect(getById).toHaveBeenCalledWith(42)
+      expect(wrapper.get('[data-test="edit-account-groups"]').text()).toBe('compact row')
+      expect(wrapper.get('[data-test="edit-account"]').text()).toBe('')
+      const modal = wrapper.getComponent(AccountGroupsEditModalStub)
+      expect(modal.props('account')).toMatchObject({ id: 42, group_ids: groupIDs, extra: { detail_only: true } })
+      modal.vm.$emit('updated', { ...fullAccount, group_ids: [] })
+      modal.vm.$emit('close')
+      await flushPromises()
+      expect(wrapper.get('[data-test="account-groups"]').text()).toBe('')
+      expect(wrapper.get('[data-test="edit-account-groups"]').text()).toBe('')
+    } finally { wrapper.unmount() }
+  })
+
+  it('displays a newly selected group from the refreshed editor catalog immediately', async () => {
+    const wrapper = mountView()
+    try {
+      await flushPromises()
+      expect(wrapper.get('[data-test="account-groups"]').text()).toBe('codex')
+      await wrapper.get('[data-test="account-groups"]').trigger('click')
+      await flushPromises()
+      const newGroup = { id: 8, name: 'new group', platform: 'openai' }
+      const modal = wrapper.getComponent(AccountGroupsEditModalStub)
+      modal.vm.$emit('groups-loaded', [fullAccount.groups[0], newGroup])
+      modal.vm.$emit('updated', { ...fullAccount, group_ids: [8], groups: [newGroup] })
+      modal.vm.$emit('close')
+      await flushPromises()
+      expect(wrapper.get('[data-test="account-groups"]').text()).toBe('new group')
+      expect(getAllGroups).toHaveBeenCalledTimes(1)
+    } finally { wrapper.unmount() }
+  })
+
+  it('reports detail loading failures without opening group editing', async () => {
+    getById.mockRejectedValueOnce(new Error('detail failed'))
+    const wrapper = mountView()
+    try {
+      await flushPromises()
+      await wrapper.get('[data-test="account-groups"]').trigger('click')
+      await flushPromises()
+      expect(showError).toHaveBeenCalledWith('detail failed')
+      expect(wrapper.get('[data-test="edit-account-groups"]').text()).toBe('')
+      expect(wrapper.get('[data-test="account-groups"]').text()).toBe('codex')
+    } finally { wrapper.unmount() }
   })
 
   it('keeps lite=1 on the initial list request', async () => {

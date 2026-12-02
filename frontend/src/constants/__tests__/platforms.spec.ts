@@ -35,11 +35,11 @@ describe('platform option catalogs', () => {
     expect(CONCRETE_PLATFORM_OPTIONS.map((option) => option.value)).toEqual(concretePlatforms)
   })
 
-  it('adds composite for group-backed filters', () => {
-    expect(GROUP_PLATFORM_OPTIONS.map((option) => option.value)).toEqual([
-      ...concretePlatforms,
-      'composite'
-    ])
+  it('adds composite for group-backed filters without duplicating platforms', () => {
+    const groupPlatforms = GROUP_PLATFORM_OPTIONS.map((option) => option.value)
+
+    expect(groupPlatforms).toEqual([...concretePlatforms, 'composite'])
+    expect(new Set(groupPlatforms).size).toBe(groupPlatforms.length)
   })
 })
 

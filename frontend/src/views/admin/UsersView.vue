@@ -1607,10 +1607,10 @@ const loadUsers = async () => {
         group_name: filters.group || undefined,
         api_key_group_id: filters.apiKeyGroup ?? undefined,
         attributes: Object.keys(attrFilters).length > 0 ? attrFilters : undefined,
-        // 始终请求 subscriptions：列隐藏时仍需用于 UserPlatformQuotaModal 的 active-subscription 警示 banner
-        include_subscriptions: true,
         sort_by: sortState.sort_by,
-        sort_order: sortState.sort_order
+        sort_order: sortState.sort_order,
+        // 始终请求 subscriptions：列隐藏时仍需用于 UserPlatformQuotaModal 的 active-subscription 警示 banner
+        include_subscriptions: true
       },
       { signal }
     )
@@ -1679,6 +1679,10 @@ const handleSort = (key: string, order: 'asc' | 'desc') => {
   clearUsageSort()
   sortState.sort_by = key
   sortState.sort_order = order
+  // Backend sort must override the local usage overlay, otherwise the
+  // current page can be re-sorted in the frontend after a fresh fetch.
+  usageSort.value = null
+  persistUsageSort()
   pagination.page = 1
   loadUsers()
 }

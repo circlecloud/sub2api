@@ -399,6 +399,35 @@ function mountModal(account = buildAccount(), proxies: any[] = [], renderGroupSe
   })
 }
 
+const openAIEndpointCapabilities = [
+  'chat_completions',
+  'embeddings',
+  'images_generations',
+  'images_edits',
+  'seedance',
+  'seedream'
+] as const
+
+function getOpenAICapabilityCheckbox(
+  wrapper: ReturnType<typeof mountModal>,
+  capability: (typeof openAIEndpointCapabilities)[number]
+) {
+  return wrapper.get<HTMLInputElement>(
+    `[data-testid="openai-endpoint-capability-${capability}"]`
+  )
+}
+
+function expectOpenAICapabilitySelection(
+  wrapper: ReturnType<typeof mountModal>,
+  selected: readonly (typeof openAIEndpointCapabilities)[number][]
+) {
+  for (const capability of openAIEndpointCapabilities) {
+    expect(getOpenAICapabilityCheckbox(wrapper, capability).element.checked).toBe(
+      selected.includes(capability)
+    )
+  }
+}
+
 describe('EditAccountModal', () => {
   beforeEach(() => {
     authIsSimpleMode.value = true
@@ -1446,6 +1475,16 @@ describe('EditAccountModal', () => {
     wrapper.unmount()
   })
 
+  it('renders the upstream billing rate sync control outside the four-column input grid', () => {
+    const wrapper = mountModal(buildAccount())
+    const inputGrid = wrapper.get('[data-testid="account-billing-input-grid"]')
+    const syncSection = wrapper.get('[data-testid="upstream-billing-rate-sync-section"]')
+
+    expect(inputGrid.find('[data-testid="account-rate-multiplier"]').exists()).toBe(true)
+    expect(inputGrid.find('[data-testid="upstream-billing-rate-sync-section"]').exists()).toBe(false)
+    expect(syncSection.element.parentElement).toBe(inputGrid.element.parentElement)
+  })
+
   it('enabling rate sync also enables probing and stops submitting a manual rate', async () => {
     const account = buildAccount()
     updateAccountMock.mockReset()
@@ -1552,9 +1591,19 @@ describe('EditAccountModal', () => {
     expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.openai_responses_supported).toBe(true)
   })
 
-  it('submits OpenAI APIKey endpoint capabilities from credentials', async () => {
+  it.each([
+    ['missing', undefined],
+    ['null', null],
+    ['empty array', []],
+    ['empty object', {}],
+    ['object without known keys', { responses_native: true }]
+  ])('defaults all OpenAI endpoint capabilities for %s configuration', async (_name, raw) => {
     const account = buildAccount()
-    account.credentials.openai_capabilities = ['chat_completions']
+    if (raw === undefined) {
+      delete account.credentials.openai_capabilities
+    } else {
+      account.credentials.openai_capabilities = raw
+    }
     updateAccountMock.mockReset()
     checkMixedChannelRiskMock.mockReset()
     checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
@@ -1562,15 +1611,76 @@ describe('EditAccountModal', () => {
 
     const wrapper = mountModal(account)
 
-    expect(wrapper.findAll('input[type="checkbox"]').some((input) => (input.element as HTMLInputElement).checked)).toBe(true)
+    expectOpenAICapabilitySelection(wrapper, ['chat_completions', 'embeddings', 'images_generations', 'images_edits'])
 
     await wrapper.get('form#edit-account-form').trigger('submit.prevent')
 
     expect(updateAccountMock).toHaveBeenCalledTimes(1)
+  })
+
+    const account = buildAccount()
+    account.credentials.openai_capabilities = ['embeddings', 'chat_completions']
+    updateAccountMock.mockReset()
+    checkMixedChannelRiskMock.mockReset()
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+    updateAccountMock.mockResolvedValue(account)
+
+    const wrapper = mountModal(account)
+
+    expectOpenAICapabilitySelection(wrapper, ['chat_completions', 'embeddings'])
+
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+
     expect(updateAccountMock.mock.calls[0]?.[1]?.credentials?.openai_capabilities).toEqual([
       'chat_completions'
     ])
   })
+
+  it('preserves legacy OpenAI capability map true and false values', async () => {
+    const account = buildAccount()
+    account.credentials.openai_capabilities = {
+      chat_completions: false,
+      embeddings: true,
+      images_generations: false,
+      images_edits: true
+    }
+    updateAccountMock.mockReset()
+    checkMixedChannelRiskMock.mockReset()
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+    updateAccountMock.mockResolvedValue(account)
+
+    const wrapper = mountModal(account)
+
+    expectOpenAICapabilitySelection(wrapper, ['embeddings', 'images_edits'])
+
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+
+  })
+
+  it('preserves an all-false legacy capability map until edited', async () => {
+    const raw = {
+      chat_completions: false,
+      embeddings: false,
+      images_generations: false,
+      images_edits: false
+    }
+    const account = buildAccount()
+    account.credentials.openai_capabilities = raw
+    updateAccountMock.mockReset()
+    checkMixedChannelRiskMock.mockReset()
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+    updateAccountMock.mockResolvedValue(account)
+
+    const wrapper = mountModal(account)
+
+    expectOpenAICapabilitySelection(wrapper, [])
+
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+
+    expect(updateAccountMock.mock.calls[0]?.[1]?.credentials?.openai_capabilities).toEqual(raw)
+
+    updateAccountMock.mockClear()
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
 
 	it('submits OpenAI quota auto-pause thresholds in extra', async () => {
 	  const account = buildAccount()
@@ -1615,7 +1725,7 @@ describe('EditAccountModal', () => {
 	  expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.auto_pause_7d_disabled).toBeUndefined()
 	})
 
-  it('preserves Seedance when exactly two endpoint capabilities are selected', async () => {
+  it('adds text and Seedance while retaining the selected image subset', async () => {
     const account = buildAccount()
     account.credentials.openai_capabilities = ['chat_completions', 'seedance']
     updateAccountMock.mockReset()
@@ -1630,32 +1740,18 @@ describe('EditAccountModal', () => {
 
   it('keeps at least one OpenAI APIKey endpoint capability selected', async () => {
     const account = buildAccount()
+    account.credentials.openai_capabilities = ['chat_completions']
     updateAccountMock.mockReset()
     checkMixedChannelRiskMock.mockReset()
     checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
     updateAccountMock.mockResolvedValue(account)
 
     const wrapper = mountModal(account)
+    const chatCheckbox = getOpenAICapabilityCheckbox(wrapper, 'chat_completions')
 
-    const chatCheckbox = wrapper.get<HTMLInputElement>(
-      '[data-testid="openai-endpoint-capability-chat_completions"]'
-    )
-    const embeddingsCheckbox = wrapper.get<HTMLInputElement>(
-      '[data-testid="openai-endpoint-capability-embeddings"]'
-    )
-
-    expect(chatCheckbox.element.checked).toBe(true)
-    expect(embeddingsCheckbox.element.checked).toBe(true)
-
-    await embeddingsCheckbox.setValue(false)
-
-    expect(chatCheckbox.element.checked).toBe(true)
-    expect(embeddingsCheckbox.element.checked).toBe(false)
-
+    expectOpenAICapabilitySelection(wrapper, ['chat_completions'])
     await chatCheckbox.setValue(false)
-
-    expect(chatCheckbox.element.checked).toBe(true)
-    expect(embeddingsCheckbox.element.checked).toBe(false)
+    expectOpenAICapabilitySelection(wrapper, ['chat_completions'])
 
     await wrapper.get('form#edit-account-form').trigger('submit.prevent')
 
@@ -1780,6 +1876,21 @@ describe('EditAccountModal', () => {
     expect(updateAccountMock).toHaveBeenCalledTimes(1)
     expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty('codex_image_generation_explicit_tool_policy')
     expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty('codex_image_generation_bridge')
+  })
+
+  it('stacks WS mode controls on mobile and constrains desktop widths', () => {
+    const wrapper = mountModal(buildOpenAISetupTokenAccount())
+    const selectContainer = wrapper.get('[data-testid="edit-openai-ws-mode-select"]').element.parentElement!
+    const row = selectContainer.parentElement!
+
+    expect([...row.classList]).toEqual(expect.arrayContaining([
+      'min-w-0', 'flex-col', 'gap-3', 'sm:flex-row', 'sm:items-center'
+    ]))
+    expect(row.firstElementChild!.classList.contains('min-w-0')).toBe(true)
+    expect([...selectContainer.classList]).toEqual(expect.arrayContaining([
+      'w-full', 'min-w-0', 'sm:w-52', 'sm:shrink-0'
+    ]))
+    expect(selectContainer.classList.contains('w-52')).toBe(false)
   })
 
   it('setup-token account can select and submit OAuth WS mode', async () => {

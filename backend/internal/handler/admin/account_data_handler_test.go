@@ -74,6 +74,7 @@ func setupAccountDataRouter() (*gin.Engine, *stubAdminService) {
 	return router, adminSvc
 }
 
+
 func TestExportDataIncludesSecrets(t *testing.T) {
 	router, adminSvc := setupAccountDataRouter()
 
@@ -223,19 +224,21 @@ func TestExportDataPassesAccountFiltersAndSort(t *testing.T) {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(
 		http.MethodGet,
-		"/api/v1/admin/accounts/data?platform=openai&type=oauth&status=active&group=12&privacy_mode=blocked&search=keyword&sort_by=priority&sort_order=desc",
+		"/api/v1/admin/accounts/data?platform=openai&type=oauth&status=active&group=3,1,2&group_exclude=5,4&group_match=exact&privacy_mode=blocked&search=keyword&sort_by=priority&sort_order=desc",
 		nil,
 	)
 	router.ServeHTTP(rec, req)
 	require.Equal(t, http.StatusOK, rec.Code)
 
 	require.Equal(t, 1, adminSvc.lastListAccounts.calls)
-	require.Equal(t, "openai", adminSvc.lastListAccounts.platform)
-	require.Equal(t, "oauth", adminSvc.lastListAccounts.accountType)
-	require.Equal(t, "active", adminSvc.lastListAccounts.status)
-	require.Equal(t, int64(12), adminSvc.lastListAccounts.groupID)
-	require.Equal(t, "blocked", adminSvc.lastListAccounts.privacyMode)
-	require.Equal(t, "keyword", adminSvc.lastListAccounts.search)
+	require.Equal(t, "openai", adminSvc.lastListAccounts.filters.Platform)
+	require.Equal(t, "oauth", adminSvc.lastListAccounts.filters.AccountType)
+	require.Equal(t, "active", adminSvc.lastListAccounts.filters.Status)
+	require.Equal(t, "1,2,3", adminSvc.lastListAccounts.filters.GroupIDs)
+	require.Equal(t, "4,5", adminSvc.lastListAccounts.filters.GroupExcludeIDs)
+	require.True(t, adminSvc.lastListAccounts.filters.GroupExact)
+	require.Equal(t, "blocked", adminSvc.lastListAccounts.filters.PrivacyMode)
+	require.Equal(t, "keyword", adminSvc.lastListAccounts.filters.Search)
 	require.Equal(t, "priority", adminSvc.lastListAccounts.sortBy)
 	require.Equal(t, "desc", adminSvc.lastListAccounts.sortOrder)
 }
@@ -246,7 +249,7 @@ func TestExportDataSelectedIDsOverrideFilters(t *testing.T) {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(
 		http.MethodGet,
-		"/api/v1/admin/accounts/data?ids=1,2&platform=openai&search=keyword&sort_by=priority&sort_order=desc",
+		"/api/v1/admin/accounts/data?ids=1,2&platform=openai&group=3,1,2&group_exclude=5,4&group_match=exact&search=keyword&sort_by=priority&sort_order=desc",
 		nil,
 	)
 	router.ServeHTTP(rec, req)

@@ -43,6 +43,14 @@
             <input v-model="s3Form.force_path_style" type="checkbox" />
             <span>{{ t('admin.backup.s3.forcePathStyle') }}</span>
           </label>
+          <div class="md:col-span-2">
+            <label class="mb-1 block text-xs font-medium text-gray-600 dark:text-gray-400">{{ t('admin.backup.s3.proxy') }}</label>
+            <ProxySelector
+              v-model="s3Form.proxy_id"
+              :proxies="s3Proxies"
+              data-testid="backup-s3-proxy"
+            />
+          </div>
         </div>
         <div class="mt-4 flex flex-wrap gap-2">
           <button type="button" class="btn btn-secondary btn-sm" :disabled="testingS3" @click="testS3">
@@ -418,6 +426,9 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { adminAPI } from '@/api'
 import { useAppStore } from '@/stores'
+import TotpStepUpDialog from '@/components/auth/TotpStepUpDialog.vue'
+import ProxySelector from '@/components/common/ProxySelector.vue'
+import { useStepUp, isStepUpBlocked, isStepUpCancelled, stepUpBlockReason } from '@/composables/useStepUp'
 import type {
   BackupS3Config,
   BackupScheduleConfig,
@@ -426,9 +437,8 @@ import type {
   BackupDownloadPart,
   ImageStorageConfig,
 } from '@/api/admin/backup'
-import { useStepUp, isStepUpBlocked, isStepUpCancelled, stepUpBlockReason } from '@/composables/useStepUp'
-import TotpStepUpDialog from '@/components/auth/TotpStepUpDialog.vue'
 import BackupArchiveSettings from '@/components/admin/BackupArchiveSettings.vue'
+import type { Proxy } from '@/types'
 
 const { t } = useI18n()
 const appStore = useAppStore()
@@ -445,8 +455,10 @@ function reportStepUpBlocked(error: unknown): boolean {
   return true
 }
 
+type BackupS3Form = BackupS3Config & { proxy_id: number | null }
+
 // S3 config
-const s3Form = ref<BackupS3Config>({
+const s3Form = ref<BackupS3Form>({
   endpoint: '',
   region: 'auto',
   bucket: '',
@@ -454,8 +466,10 @@ const s3Form = ref<BackupS3Config>({
   secret_access_key: '',
   prefix: 'backups/',
   force_path_style: false,
+  proxy_id: null,
 })
 const s3SecretConfigured = ref(false)
+const s3Proxies = ref<Proxy[]>([])
 const savingS3 = ref(false)
 const testingS3 = ref(false)
 
@@ -487,6 +501,7 @@ const scheduleForm = ref<BackupScheduleConfig>({
   retain_count: 10,
 })
 const savingSchedule = ref(false)
+
 const archiveForm = ref<BackupMonthlyArchiveConfig>({ enabled: false, days: [1], include_month_end: false, retain_count: 0 })
 // Disabling hides the archive parameters, so a save while disabled keeps the
 // persisted parameters and only turns the rule off.
@@ -503,7 +518,7 @@ const scheduleValidationError = computed(() => {
   if (!counts.every(value => Number.isSafeInteger(value) && value >= 0)) {
     return t('admin.backup.archive.invalidRetention')
   }
-  if (archiveForm.value.enabled && !archiveForm.value.days.length && !archiveForm.value.include_month_end) {
+  if (archiveForm.value.enabled && (!archiveForm.value.days.every(day => Number.isSafeInteger(day) && day >= 1 && day <= 31) || (!archiveForm.value.days.length && !archiveForm.value.include_month_end))) {
     return t('admin.backup.archive.selectDates')
   }
   return ''
@@ -651,7 +666,37 @@ const r2ConfigRows = computed(() => [
   { field: 'Access Key ID', value: t('admin.backup.r2Guide.step4.fromStep2') },
   { field: 'Secret Access Key', value: t('admin.backup.r2Guide.step4.fromStep2') },
   { field: t('admin.backup.s3.forcePathStyle'), value: t('admin.backup.r2Guide.step4.unchecked') },
+  { field: t('admin.backup.s3.proxy'), value: t('admin.accounts.noProxy') },
 ])
+
+function normalizeProxyID(value: unknown): number | null {
+  const normalized = Number(value)
+  return Number.isInteger(normalized) && normalized > 0 ? normalized : null
+}
+
+function normalizeProxyIDForPayload(value: unknown): number {
+  return normalizeProxyID(value) ?? 0
+}
+
+function buildS3ConfigPayload(): BackupS3Config {
+  return {
+    ...s3Form.value,
+    proxy_id: normalizeProxyIDForPayload(s3Form.value.proxy_id),
+  }
+}
+
+async function loadS3Proxies() {
+  try {
+    s3Proxies.value = await adminAPI.proxies.getAllWithCount()
+  } catch {
+    try {
+      const resp = await adminAPI.proxies.list()
+      s3Proxies.value = resp.items || []
+    } catch {
+      s3Proxies.value = []
+    }
+  }
+}
 
 async function loadS3Config() {
   try {
@@ -664,6 +709,7 @@ async function loadS3Config() {
       secret_access_key: '',
       prefix: cfg.prefix || 'backups/',
       force_path_style: cfg.force_path_style,
+      proxy_id: normalizeProxyID(cfg.proxy_id),
     }
     s3SecretConfigured.value = Boolean(cfg.access_key_id)
   } catch (error) {
@@ -674,7 +720,7 @@ async function loadS3Config() {
 async function saveS3Config() {
   savingS3.value = true
   try {
-    await backupStepUp.run(() => adminAPI.backup.updateS3Config(s3Form.value))
+    await backupStepUp.run(() => adminAPI.backup.updateS3Config(buildS3ConfigPayload()))
     appStore.showSuccess(t('admin.backup.s3.saved'))
     await loadS3Config()
   } catch (error) {
@@ -739,7 +785,7 @@ async function testImageStorage() {
 async function testS3() {
   testingS3.value = true
   try {
-    const result = await adminAPI.backup.testS3Connection(s3Form.value)
+    const result = await adminAPI.backup.testS3Connection(buildS3ConfigPayload())
     if (result.ok) {
       appStore.showSuccess(result.message || t('admin.backup.s3.testSuccess'))
     } else {
@@ -763,7 +809,7 @@ async function loadSchedule() {
     }
     archiveForm.value = {
       enabled: cfg.monthly_archive?.enabled ?? false,
-      days: cfg.monthly_archive?.days ?? [1],
+      days: [...(cfg.monthly_archive?.days ?? [1])],
       include_month_end: cfg.monthly_archive?.include_month_end ?? false,
       retain_count: cfg.monthly_archive?.retain_count ?? 0,
     }
@@ -774,10 +820,10 @@ async function loadSchedule() {
 }
 
 async function saveSchedule() {
-  if (scheduleValidationError.value) return
+  if (savingSchedule.value || scheduleValidationError.value) return
   savingSchedule.value = true
   try {
-    const archive = archivePayload.value
+    const archive = cloneArchive(archivePayload.value)
     await adminAPI.backup.updateSchedule({ ...scheduleForm.value, monthly_archive: archive })
     savedArchive.value = cloneArchive(archive)
     appStore.showSuccess(t('admin.backup.schedule.saved'))
@@ -917,7 +963,13 @@ function formatDate(value?: string): string {
 
 onMounted(async () => {
   document.addEventListener('visibilitychange', handleVisibilityChange)
-  await Promise.all([loadS3Config(), loadImageStorageConfig(), loadSchedule(), loadBackups()])
+  await Promise.all([
+    loadS3Config(),
+    loadImageStorageConfig(),
+    loadS3Proxies(),
+    loadSchedule(),
+    loadBackups(),
+  ])
 
   // 如果有正在 running 的备份，恢复轮询
   const runningBackup = backups.value.find(r => r.status === 'running')

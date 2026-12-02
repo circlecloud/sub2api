@@ -65,6 +65,25 @@ const admins: Record<string, Modules> = {
   }
 }
 
+describe.each([
+  ['zh', zhAdminAccounts],
+  ['en', enAdminAccounts]
+])('locale %s account scheduling threshold messages', (_locale, messages) => {
+  it('keeps edit-account keys at the accounts namespace level', () => {
+    const accounts = messages.accounts as Record<string, unknown>
+    const status = accounts.status as Record<string, unknown>
+
+    expect(accounts.accountSchedulingThresholdOverride).toEqual(expect.any(String))
+    expect(accounts.accountSchedulingThresholdOverrideHint).toEqual(expect.any(String))
+    expect(accounts.accountSchedulingThresholdOverrideValue).toEqual(expect.any(String))
+    expect(accounts.accountSchedulingThresholdOverrideDisabledHint).toEqual(expect.any(String))
+    expect(status).not.toHaveProperty('accountSchedulingThresholdOverride')
+    expect(status).not.toHaveProperty('accountSchedulingThresholdOverrideHint')
+    expect(status).not.toHaveProperty('accountSchedulingThresholdOverrideValue')
+    expect(status).not.toHaveProperty('accountSchedulingThresholdOverrideDisabledHint')
+  })
+})
+
 describe.each(Object.keys(roots))('locale %s spread assembly', (locale) => {
   it('root modules have no overlapping top-level keys', () => {
     expect(collisions(roots[locale])).toEqual([])

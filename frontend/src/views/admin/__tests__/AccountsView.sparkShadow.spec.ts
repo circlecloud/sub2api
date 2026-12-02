@@ -14,6 +14,7 @@ const {
   listWithEtag,
   getBatchTodayStats,
   getAllProxies,
+  getAllProxiesWithCount,
   getAllGroups,
   duplicateAccount,
   createSparkShadow,
@@ -24,6 +25,7 @@ const {
   listWithEtag: vi.fn(),
   getBatchTodayStats: vi.fn(),
   getAllProxies: vi.fn(),
+  getAllProxiesWithCount: vi.fn(),
   getAllGroups: vi.fn(),
   duplicateAccount: vi.fn(),
   createSparkShadow: vi.fn(),
@@ -45,7 +47,7 @@ vi.mock('@/api/admin', () => ({
       batchRefresh: vi.fn(),
       toggleSchedulable: vi.fn()
     },
-    proxies: { getAllWithCount: getAllProxies },
+    proxies: { getAll: getAllProxies, getAllWithCount: getAllProxiesWithCount },
     groups: { getAll: getAllGroups }
   }
 }))
@@ -66,7 +68,27 @@ vi.mock('vue-i18n', async () => {
   }
 })
 
-const mountView = () =>
+const resetAccountsViewMocks = () => {
+  getById.mockReset()
+  recoverState.mockReset().mockResolvedValue({})
+  for (const fn of [listAccounts, listWithEtag, getBatchTodayStats, getAllProxies, getAllProxiesWithCount, getAllGroups, createAccount, duplicateAccount, createSparkShadow, createExcelShadow, revertProxyFallback, bulkUpdate, batchDelete, showSuccess, showError]) {
+    fn.mockReset()
+  }
+  listAccounts.mockResolvedValue({ items: [], total: 0, page: 1, page_size: 20, pages: 0 })
+  listWithEtag.mockResolvedValue({ notModified: true, etag: null, data: null })
+  getBatchTodayStats.mockResolvedValue({ stats: {} })
+  getAllProxies.mockResolvedValue([])
+  getAllProxiesWithCount.mockResolvedValue([])
+  getAllGroups.mockResolvedValue([])
+  createAccount.mockResolvedValue({ id: 997, name: 'SIWC (Copy)' })
+  duplicateAccount.mockResolvedValue({ id: 998, name: 'parent-acc (Copy)' })
+  createSparkShadow.mockResolvedValue({ id: 999, name: 'parent-acc (Spark)' })
+  createExcelShadow.mockResolvedValue({ id: 1000, name: 'parent-acc (Excel)', parent_account_id: 42, quota_dimension: 'global', upstream_protocol: 'excel' })
+  revertProxyFallback.mockResolvedValue({ message: 'ok' })
+  bulkUpdate.mockResolvedValue({ success: 2, failed: 0, results: [] })
+}
+
+const mountView = (realConfirmDialog = false) =>
   mount(AccountsView, {
     global: {
       stubs: {
@@ -107,16 +129,7 @@ const mountView = () =>
 describe('admin AccountsView — 外审 F2:spark 影子创建接线', () => {
   beforeEach(() => {
     localStorage.clear()
-    for (const fn of [listAccounts, listWithEtag, getBatchTodayStats, getAllProxies, getAllGroups, duplicateAccount, createSparkShadow, showSuccess, showError]) {
-      fn.mockReset()
-    }
-    listAccounts.mockResolvedValue({ items: [], total: 0, page: 1, page_size: 20, pages: 0 })
-    listWithEtag.mockResolvedValue({ notModified: true, etag: null, data: null })
-    getBatchTodayStats.mockResolvedValue({ stats: {} })
-    getAllProxies.mockResolvedValue([])
-    getAllGroups.mockResolvedValue([])
-    duplicateAccount.mockResolvedValue({ id: 998, name: 'parent-acc (Copy)' })
-    createSparkShadow.mockResolvedValue({ id: 999, name: 'parent-acc (Spark)' })
+    resetAccountsViewMocks()
   })
 
   afterEach(() => {
@@ -219,11 +232,13 @@ const mountViewWithRow = () =>
         },
         // 使用能透传 row 数据的自定义 DataTable stub，以便渲染 cell 插槽
         DataTable: {
+          name: 'DataTableStub',
           props: ['data', 'columns', 'loading'],
           template: `<div>
             <div v-for="(row, idx) in (data || [])" :key="idx">
               <slot name="cell-name" :row="row" :value="row.name" />
               <slot name="cell-platform_type" :row="row" />
+              <slot name="cell-proxy" :row="row" :value="row.proxy" />
             </div>
           </div>`
         },
@@ -345,6 +360,52 @@ describe('admin AccountsView — 账号行展示', () => {
     expect(wrapper.text()).toContain('oauth-account')
     expect(wrapper.text()).toContain('invalid-url')
 
+    wrapper.unmount()
+  })
+
+  it('代理列展示当前代理与回退状态，并可恢复原代理', async () => {
+    localStorage.setItem('account-hidden-columns', '[]')
+    localStorage.setItem('account-hidden-columns-version', 'scheduler-score-hidden-by-default')
+    const accountWithFallback = {
+      id: 101,
+      name: '回退账号',
+      platform: 'openai',
+      type: 'oauth',
+      proxy: {
+        id: 9,
+        name: 'Pool Fallback',
+        protocol: 'pool',
+        country_code: 'US',
+        status: 'active'
+      },
+      proxy_fallback_origin_id: 7,
+      proxy_fallback_origin_name: 'Primary Pool'
+    }
+    listAccounts.mockResolvedValue({ items: [accountWithFallback], total: 1, page: 1, page_size: 20, pages: 1 })
+
+    const wrapper = mountViewWithRow()
+    await flushPromises()
+
+    const dataTable = wrapper.findComponent({ name: 'DataTableStub' })
+    expect(dataTable.props('columns')).toEqual(expect.arrayContaining([
+      expect.objectContaining({ key: 'proxy' })
+    ]))
+    expect(getAllProxiesWithCount).toHaveBeenCalledTimes(1)
+    expect(getAllProxies).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('Pool Fallback')
+    expect(wrapper.text()).toContain('(US)')
+    expect(wrapper.text()).toContain('admin.accounts.fallbackActive')
+
+    const revertButton = wrapper.findAll('button').find(button => button.text() === 'admin.accounts.revertProxy')
+    expect(revertButton).toBeDefined()
+    const listCallCount = listAccounts.mock.calls.length
+    await revertButton!.trigger('click')
+    await flushPromises()
+
+    expect(revertProxyFallback).toHaveBeenCalledTimes(1)
+    expect(revertProxyFallback).toHaveBeenCalledWith(101)
+    expect(showSuccess).toHaveBeenCalledWith('admin.accounts.revertProxySuccess')
+    expect(listAccounts.mock.calls.length).toBeGreaterThan(listCallCount)
     wrapper.unmount()
   })
 

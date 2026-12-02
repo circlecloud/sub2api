@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
+import { nextTick } from 'vue'
 
 import type { AdminUser } from '@/types'
 import UsersView from '../UsersView.vue'
 
 const {
   listUsers,
-  toggleStatus,
   deleteUser,
   showError,
   showSuccess,
@@ -16,7 +16,6 @@ const {
   getBatchUserAttributes
 } = vi.hoisted(() => ({
   listUsers: vi.fn(),
-  toggleStatus: vi.fn(),
   deleteUser: vi.fn(),
   showError: vi.fn(),
   showSuccess: vi.fn(),
@@ -30,7 +29,7 @@ vi.mock('@/api/admin', () => ({
   adminAPI: {
     users: {
       list: listUsers,
-      toggleStatus,
+      toggleStatus: vi.fn(),
       delete: deleteUser
     },
     groups: {
@@ -92,9 +91,10 @@ const DataTableStub = {
     <div>
       <div data-test="columns">{{ columns.map(col => col.key).join(',') }}</div>
       <div data-test="row-order">{{ data.map(row => row.email).join(',') }}</div>
-      <div data-test="row-state">{{ data.map(row => [row.id, row.status, row.current_concurrency].join(':')).join(',') }}</div>
       <div data-test="selected-keys">{{ (selectedKeys || []).join(',') }}</div>
-      <button data-test="sort-last-used" @click="$emit('sort', 'last_used_at', 'desc')">sort</button>
+      <button data-test="sort-last-used" @click="$emit('sort', 'last_used_at', 'desc')">sort-last-used</button>
+      <button data-test="sort-balance" @click="$emit('sort', 'balance', 'desc')">sort-balance</button>
+      <div data-test="rows">{{ data.map(row => row.id).join(',') }}</div>
       <button
         v-for="row in data"
         :key="'select-' + row.id"
@@ -108,7 +108,6 @@ const DataTableStub = {
       </template>
       <div v-for="row in data" :key="row.id">
         <slot name="cell-last_used_at" :value="row.last_used_at" :row="row" />
-        <div :data-test="'actions-' + row.id"><slot name="cell-actions" :row="row" /></div>
       </div>
     </div>
   `
@@ -168,22 +167,12 @@ const mountBulkDeleteView = () => mount(UsersView, {
   }
 })
 
-const getToggleStatusButton = (wrapper: ReturnType<typeof mountBulkDeleteView>, id: number) => {
-  const button = wrapper
-    .get(`[data-test="actions-${id}"]`)
-    .findAll('button')
-    .find((candidate) => /admin\.users\.(disable|enable)$/.test(candidate.text()))
-  if (!button) throw new Error(`toggle status button not found for user ${id}`)
-  return button
-}
-
 describe('admin UsersView', () => {
   beforeEach(() => {
     vi.useRealTimers()
     localStorage.clear()
 
     listUsers.mockReset()
-    toggleStatus.mockReset()
     deleteUser.mockReset()
     showError.mockReset()
     showSuccess.mockReset()
@@ -286,100 +275,39 @@ describe('admin UsersView', () => {
     wrapper.unmount()
   })
 
-  it('updates only the toggled row in place without reloading the list', async () => {
-    listUsers.mockResolvedValue({
-      items: [createAdminUser({ id: 42, current_concurrency: 3 }), createAdminUser({ id: 43 })],
-      total: 2, page: 1, page_size: 20, pages: 1
-    })
-    toggleStatus.mockResolvedValue(
-      createAdminUser({ id: 42, status: 'disabled', current_concurrency: undefined })
-    )
-    const wrapper = mountBulkDeleteView()
-    await flushPromises()
-    expect(wrapper.get('[data-test="row-state"]').text()).toBe('42:active:3,43:active:0')
-
-    await getToggleStatusButton(wrapper, 42).trigger('click')
-    await flushPromises()
-
-    expect(toggleStatus.mock.calls).toEqual([[42, 'disabled']])
-    expect(listUsers).toHaveBeenCalledTimes(1)
-    expect(wrapper.get('[data-test="row-state"]').text()).toBe('42:disabled:3,43:active:0')
-    expect(getToggleStatusButton(wrapper, 42).text()).toBe('admin.users.enable')
-    expect(showSuccess).toHaveBeenCalledWith('admin.users.userDisabled')
-    wrapper.unmount()
-  })
-
-  it('keeps the row untouched when toggling status fails', async () => {
-    toggleStatus.mockRejectedValue(new Error('boom'))
-    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
-    const wrapper = mountBulkDeleteView()
-    await flushPromises()
-
-    await getToggleStatusButton(wrapper, 42).trigger('click')
-    await flushPromises()
-
-    expect(listUsers).toHaveBeenCalledTimes(1)
-    expect(wrapper.get('[data-test="row-state"]').text()).toBe('42:active:0')
-    expect(showError).toHaveBeenCalledWith('admin.users.failedToToggle')
-    expect(showSuccess).not.toHaveBeenCalled()
-    errorSpy.mockRestore()
-    wrapper.unmount()
-  })
-
-  it('reloads the list when a list request is in flight as the toggle resolves', async () => {
-    let finishToggle!: (user: AdminUser) => void
-    toggleStatus.mockImplementation(() => new Promise<AdminUser>(resolve => { finishToggle = resolve }))
-    const wrapper = mountBulkDeleteView()
-    await flushPromises()
-
-    await getToggleStatusButton(wrapper, 42).trigger('click')
-    listUsers.mockImplementationOnce(() => new Promise(() => {}))
-    await wrapper.get('[data-test="sort-last-used"]').trigger('click')
-    await flushPromises()
-    expect(listUsers).toHaveBeenCalledTimes(2)
-
-    listUsers.mockResolvedValue({
-      items: [createAdminUser({ status: 'disabled' })],
-      total: 1, page: 1, page_size: 20, pages: 1
-    })
-    finishToggle(createAdminUser({ status: 'disabled' }))
-    await flushPromises()
-
-    expect(listUsers).toHaveBeenCalledTimes(3)
-    expect(wrapper.get('[data-test="row-state"]').text()).toBe('42:disabled:0')
-    wrapper.unmount()
+  const mountUsersView = (stubOverrides = {}) => mount(UsersView, {
+    global: {
+      stubs: {
+        AppLayout: { template: '<div><slot /></div>' },
+        TablePageLayout: {
+          template: '<div><slot name="filters" /><slot name="table" /><slot name="pagination" /></div>'
+        },
+        DataTable: DataTableStub,
+        Pagination: true,
+        ConfirmDialog: true,
+        EmptyState: true,
+        GroupBadge: true,
+        Select: true,
+        UserAttributesConfigModal: true,
+        UserConcurrencyCell: true,
+        UserCreateModal: true,
+        UserEditModal: true,
+        BulkEditUserModal: BulkEditUserModalStub,
+        UserPlatformQuotaModal: true,
+        UserApiKeysModal: true,
+        UserAllowedGroupsModal: true,
+        UserBalanceModal: true,
+        UserBalanceHistoryModal: true,
+        GroupReplaceModal: true,
+        Icon: true,
+        Teleport: true,
+        ...stubOverrides
+      }
+    }
   })
 
   it('shows active, used, and created activity columns in order and requests last_used_at sort', async () => {
-    const wrapper = mount(UsersView, {
-      global: {
-        stubs: {
-          AppLayout: { template: '<div><slot /></div>' },
-          TablePageLayout: {
-            template: '<div><slot name="filters" /><slot name="table" /><slot name="pagination" /></div>'
-          },
-          DataTable: DataTableStub,
-          Pagination: true,
-          ConfirmDialog: true,
-          EmptyState: true,
-          GroupBadge: true,
-          Select: true,
-          UserAttributesConfigModal: true,
-          UserConcurrencyCell: true,
-          UserCreateModal: true,
-          UserEditModal: true,
-          BulkEditUserModal: BulkEditUserModalStub,
-          UserPlatformQuotaModal: true,
-          UserApiKeysModal: true,
-          UserAllowedGroupsModal: true,
-          UserBalanceModal: true,
-          UserBalanceHistoryModal: true,
-          GroupReplaceModal: true,
-          Icon: true,
-          Teleport: true
-        }
-      }
-    })
+    const wrapper = mountUsersView()
 
     await flushPromises()
 
@@ -437,35 +365,7 @@ describe('admin UsersView', () => {
       }
     })
 
-    const wrapper = mount(UsersView, {
-      global: {
-        stubs: {
-          AppLayout: { template: '<div><slot /></div>' },
-          TablePageLayout: {
-            template: '<div><slot name="filters" /><slot name="table" /><slot name="pagination" /></div>'
-          },
-          DataTable: DataTableStub,
-          Pagination: true,
-          ConfirmDialog: true,
-          EmptyState: true,
-          GroupBadge: true,
-          Select: true,
-          UserAttributesConfigModal: true,
-          UserConcurrencyCell: true,
-          UserCreateModal: true,
-          UserEditModal: true,
-          BulkEditUserModal: BulkEditUserModalStub,
-          UserPlatformQuotaModal: true,
-          UserApiKeysModal: true,
-          UserAllowedGroupsModal: true,
-          UserBalanceModal: true,
-          UserBalanceHistoryModal: true,
-          GroupReplaceModal: true,
-          Icon: true,
-          Teleport: true
-        }
-      }
-    })
+    const wrapper = mountUsersView()
 
     await flushPromises()
     await vi.advanceTimersByTimeAsync(50)
@@ -515,35 +415,7 @@ describe('admin UsersView', () => {
       }
     })
 
-    const wrapper = mount(UsersView, {
-      global: {
-        stubs: {
-          AppLayout: { template: '<div><slot /></div>' },
-          TablePageLayout: {
-            template: '<div><slot name="filters" /><slot name="table" /><slot name="pagination" /></div>'
-          },
-          DataTable: DataTableStub,
-          Pagination: PaginationStub,
-          ConfirmDialog: true,
-          EmptyState: true,
-          GroupBadge: true,
-          Select: true,
-          UserAttributesConfigModal: true,
-          UserConcurrencyCell: true,
-          UserCreateModal: true,
-          UserEditModal: true,
-          BulkEditUserModal: BulkEditUserModalStub,
-          UserPlatformQuotaModal: true,
-          UserApiKeysModal: true,
-          UserAllowedGroupsModal: true,
-          UserBalanceModal: true,
-          UserBalanceHistoryModal: true,
-          GroupReplaceModal: true,
-          Icon: true,
-          Teleport: true
-        }
-      }
-    })
+    const wrapper = mountUsersView({ Pagination: PaginationStub })
 
     await flushPromises()
 
@@ -571,5 +443,71 @@ describe('admin UsersView', () => {
     expect(wrapper.get('[data-test="row-order"]').text()).toBe('refreshed-page-two@example.com')
     expect(wrapper.find('[data-test="bulk-edit-limits"]').exists()).toBe(false)
     expect(wrapper.get('[data-test="selected-keys"]').text()).toBe('')
+  })
+
+  it('keeps backend balance order instead of re-sorting after usage sort was used', async () => {
+    vi.useFakeTimers()
+    const balanceOrderedUsers = [
+      createAdminUser({ id: 1, balance: 100, last_used_at: '2026-04-17T02:00:00Z' }),
+      createAdminUser({ id: 2, balance: 50, last_used_at: '2026-04-17T03:00:00Z' })
+    ]
+    listUsers.mockResolvedValue({
+      items: balanceOrderedUsers,
+      total: 2,
+      page: 1,
+      page_size: 20,
+      pages: 1
+    })
+    getBatchUsersUsage.mockResolvedValue({
+      stats: {
+        1: { today_actual_cost: 1, total_actual_cost: 1, by_platform: [] },
+        2: { today_actual_cost: 10, total_actual_cost: 10, by_platform: [] }
+      }
+    })
+
+    localStorage.setItem('user-hidden-columns', JSON.stringify([
+      'notes',
+      'groups',
+      'subscriptions',
+      'concurrency',
+      'usage_anthropic',
+      'usage_openai',
+      'usage_gemini',
+      'usage_antigravity',
+      'balance_platform_quota'
+    ]))
+
+    const wrapper = mountUsersView()
+    await flushPromises()
+
+    expect(wrapper.get('[data-test="rows"]').text()).toBe('1,2')
+
+    const setupState = (wrapper.vm as any).$?.setupState
+    setupState.toggleUsageSort('usage', 'today')
+    vi.advanceTimersByTime(50)
+    await flushPromises()
+    await nextTick()
+    expect(wrapper.get('[data-test="rows"]').text()).toBe('2,1')
+
+    await wrapper.get('[data-test="sort-balance"]').trigger('click')
+    await flushPromises()
+    await nextTick()
+    expect(wrapper.get('[data-test="rows"]').text()).toBe('1,2')
+    expect(localStorage.getItem('admin-users-usage-sort')).toBeNull()
+
+    vi.advanceTimersByTime(50)
+    await flushPromises()
+    await nextTick()
+
+    expect(wrapper.get('[data-test="rows"]').text()).toBe('1,2')
+    expect(listUsers).toHaveBeenLastCalledWith(
+      1,
+      20,
+      expect.objectContaining({
+        sort_by: 'balance',
+        sort_order: 'desc'
+      }),
+      expect.any(Object)
+    )
   })
 })

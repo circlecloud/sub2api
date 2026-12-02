@@ -4,15 +4,16 @@
       <template #filters>
         <div class="flex flex-wrap-reverse items-start justify-between gap-3">
           <AccountTableFilters
+            ref="accountTableFiltersRef"
             v-model:searchQuery="params.search"
             :filters="params"
             :groups="groups"
             @update:filters="(newFilters) => Object.assign(params, newFilters)"
             @change="debouncedReload"
-            @update:searchQuery="debouncedReload"
           />
           <AccountTableActions
             :loading="loading"
+            :disabled="isAnyBulkOperationRunning"
             @refresh="handleManualRefresh"
             @create="showCreate = true"
           >
@@ -22,9 +23,11 @@
                 <button
                   @click="
                     showAutoRefreshDropdown = !showAutoRefreshDropdown;
-                    showAccountToolsDropdown = false
+                    showAccountToolsDropdown = false;
+                    showColumnDropdown = false
                   "
                   class="btn btn-secondary px-2 md:px-3"
+                  data-test="account-auto-refresh-toggle"
                   :title="t('admin.accounts.autoRefresh')"
                 >
                   <Icon name="refresh" size="sm" :class="[autoRefreshEnabled ? 'animate-spin' : '']" />
@@ -42,6 +45,7 @@
                 >
                   <div class="p-2">
                     <button
+                      data-test="account-auto-refresh-enable"
                       @click="setAutoRefreshEnabled(!autoRefreshEnabled)"
                       class="flex w-full items-center justify-between rounded-md px-3 py-2 text-sm text-gray-700 hover:bg-gray-100 dark:text-gray-200 dark:hover:bg-dark-700"
                     >
@@ -62,10 +66,47 @@
                 </div>
               </div>
 
+
+              <!-- Column Settings Dropdown -->
+              <div class="relative" ref="columnDropdownRef">
+                <button
+                  type="button"
+                  data-test="account-column-settings-toggle"
+                  @click="
+                    showColumnDropdown = !showColumnDropdown;
+                    showAutoRefreshDropdown = false;
+                    showAccountToolsDropdown = false
+                  "
+                  class="btn btn-secondary px-2 md:px-3"
+                  :title="t('admin.accounts.viewColumns')"
+                >
+                  <Icon name="grid" size="sm" class="md:mr-1.5" />
+                  <span class="hidden md:inline">{{ t('admin.accounts.viewColumns') }}</span>
+                </button>
+                <div
+                  v-if="showColumnDropdown"
+                  data-test="account-column-settings-menu"
+                  class="fixed z-50 overflow-y-auto rounded-lg border border-gray-200 bg-white py-1 shadow-lg dark:border-dark-600 dark:bg-dark-800"
+                  :style="columnDropdownStyle"
+                >
+                  <button
+                    v-for="col in toggleableColumns"
+                    :key="col.key"
+                    :data-test="`account-column-toggle-${col.key}`"
+                    @click="toggleColumn(col.key)"
+                    class="flex w-full items-center justify-between px-4 py-2 text-left text-sm text-gray-700 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-dark-700"
+                  >
+                    <span>{{ col.label }}</span>
+                    <Icon v-if="isColumnVisible(col.key)" name="check" size="sm" class="text-primary-500" />
+                  </button>
+                </div>
+              </div>
+
               <!-- More Tools Dropdown -->
               <div class="relative" ref="accountToolsDropdownRef">
                 <button
                   ref="accountToolsTriggerRef"
+                  data-test="account-tools-toggle"
                   @click="toggleAccountToolsDropdown"
                   class="btn btn-secondary px-2 md:px-3"
                   :title="t('admin.accounts.moreActions')"
@@ -78,86 +119,83 @@
                 <Teleport to="body">
                   <div
                     v-if="showAccountToolsDropdown"
-                    class="fixed z-[9999] origin-top-right overflow-hidden rounded-lg border border-gray-200 bg-white shadow-xl dark:border-dark-700 dark:bg-dark-800"
+                    ref="accountToolsMenuRef"
+                    data-test="account-tools-menu"
+                    class="fixed z-[9999] origin-top-right overflow-y-auto break-words rounded-xl bg-white py-1 shadow-lg ring-1 ring-black/5 dark:bg-dark-800 [&_svg]:shrink-0 [&_span]:min-w-0"
                     :style="accountToolsDropdownStyle"
                     @click.stop
                   >
-                    <div class="overflow-y-auto p-2" :style="{ maxHeight: `${accountToolsDropdownPosition.maxHeight}px` }">
-                      <div class="px-2 py-2">
-                        <div class="text-xs font-semibold uppercase tracking-wide text-gray-400 dark:text-gray-500">
-                          {{ t('admin.accounts.dataActions') }}
-                        </div>
-                      </div>
-                      <button class="account-tools-menu-item" @click="openSyncFromCrs">
-                        <span class="account-tools-menu-icon bg-blue-50 text-blue-600 dark:bg-blue-900/30 dark:text-blue-300">
-                          <Icon name="sync" size="sm" />
-                        </span>
-                        <span class="flex-1 text-left">{{ t('admin.accounts.syncFromCrs') }}</span>
-                      </button>
-                      <button class="account-tools-menu-item" @click="openImportData">
-                        <span class="account-tools-menu-icon bg-emerald-50 text-emerald-600 dark:bg-emerald-900/30 dark:text-emerald-300">
-                          <Icon name="upload" size="sm" />
-                        </span>
-                        <span class="flex-1 text-left">{{ t('admin.accounts.dataImport') }}</span>
-                      </button>
-                      <button class="account-tools-menu-item" @click="openExportDataDialogFromMenu">
-                        <span class="account-tools-menu-icon bg-violet-50 text-violet-600 dark:bg-violet-900/30 dark:text-violet-300">
-                          <Icon name="download" size="sm" />
-                        </span>
-                        <span class="flex-1 text-left">
-                          {{ selIds.length ? t('admin.accounts.dataExportSelected') : t('admin.accounts.dataExport') }}
-                        </span>
-                        <span
-                          v-if="selIds.length"
-                          class="rounded-full bg-primary-100 px-2 py-0.5 text-xs font-medium text-primary-700 dark:bg-primary-900/40 dark:text-primary-300"
-                        >
-                          {{ t('admin.accounts.selectedCount', { count: selIds.length }) }}
-                        </span>
-                      </button>
-
-                      <div class="my-2 border-t border-gray-100 dark:border-dark-700"></div>
-                      <div class="px-2 py-2">
-                        <div class="text-xs font-semibold uppercase tracking-wide text-gray-400 dark:text-gray-500">
-                          {{ t('admin.accounts.toolActions') }}
-                        </div>
-                      </div>
-                      <button class="account-tools-menu-item" @click="openErrorPassthrough">
-                        <span class="account-tools-menu-icon bg-amber-50 text-amber-600 dark:bg-amber-900/30 dark:text-amber-300">
-                          <Icon name="shield" size="sm" />
-                        </span>
-                        <span class="flex-1 text-left">{{ t('admin.errorPassthrough.title') }}</span>
-                      </button>
-                      <button class="account-tools-menu-item" @click="openTLSFingerprintProfiles">
-                        <span class="account-tools-menu-icon bg-slate-100 text-slate-600 dark:bg-slate-700 dark:text-slate-200">
-                          <Icon name="lock" size="sm" />
-                        </span>
-                        <span class="flex-1 text-left">{{ t('admin.tlsFingerprintProfiles.title') }}</span>
-                      </button>
-
-                      <div class="my-2 border-t border-gray-100 dark:border-dark-700"></div>
-                      <div class="px-2 py-2">
-                        <div class="flex items-center justify-between gap-3">
-                          <span class="text-xs font-semibold uppercase tracking-wide text-gray-400 dark:text-gray-500">
-                            {{ t('admin.accounts.viewColumns') }}
-                          </span>
-                          <Icon name="grid" size="sm" class="text-gray-400" />
-                        </div>
-                      </div>
-                      <div class="grid grid-cols-1 gap-1">
-                        <button
-                          v-for="col in toggleableColumns"
-                          :key="col.key"
-                          @click="toggleColumn(col.key)"
-                          class="flex w-full items-center justify-between rounded-md px-3 py-2 text-sm text-gray-700 transition-colors hover:bg-gray-100 dark:text-gray-200 dark:hover:bg-dark-700"
-                        >
-                          <span class="truncate">{{ col.label }}</span>
-                          <Icon v-if="isColumnVisible(col.key)" name="check" size="sm" class="text-primary-500" />
-                        </button>
-                      </div>
-                    </div>
+                    <button type="button" class="account-tools-menu-item" @click="openSyncFromCrs">
+                      <Icon name="sync" size="sm" class="text-blue-600 dark:text-blue-300" />
+                      <span>{{ t('admin.accounts.syncFromCrs') }}</span>
+                    </button>
+                    <button type="button" class="account-tools-menu-item" @click="openErrorPassthrough">
+                      <Icon name="shield" size="sm" class="text-amber-600 dark:text-amber-300" />
+                      <span>{{ t('admin.errorPassthrough.title') }}</span>
+                    </button>
+                    <button type="button" class="account-tools-menu-item" @click="openTLSFingerprintProfiles">
+                      <Icon name="lock" size="sm" class="text-slate-600 dark:text-slate-200" />
+                      <span>{{ t('admin.tlsFingerprintProfiles.title') }}</span>
+                    </button>
                   </div>
                 </Teleport>
               </div>
+          </template>
+
+          <template #beforeCreate>
+            <AccountBulkOperationsPanel
+              :filtered-count="pagination.total"
+              :disabled="isAnyBulkOperationRunning"
+              @edit-filtered="openBulkEditFiltered"
+              @delete-filtered="openBulkDeleteFiltered"
+              @test-filtered="openBatchTestFiltered"
+              @refresh-usage-filtered="refreshUsageFiltered"
+              @enable-scheduling-filtered="toggleSchedulingFiltered(true)"
+              @disable-scheduling-filtered="toggleSchedulingFiltered(false)"
+            />
+            <button
+              type="button"
+              class="btn btn-secondary px-2 md:px-3 disabled:cursor-not-allowed disabled:opacity-60"
+              data-test="account-data-import-action"
+              :disabled="isAnyBulkOperationRunning"
+              :title="t('admin.accounts.dataImport')"
+              @click="openImportData"
+            >
+              <Icon name="upload" size="sm" class="md:mr-1.5" />
+              <span class="hidden md:inline">{{ t('admin.accounts.dataImport') }}</span>
+            </button>
+            <button
+              type="button"
+              class="btn btn-secondary px-2 md:px-3 disabled:cursor-not-allowed disabled:opacity-60"
+              data-test="account-data-export-action"
+              :disabled="isAnyBulkOperationRunning"
+              :title="selIds.length ? t('admin.accounts.dataExportSelected') : t('admin.accounts.dataExport')"
+              @click="openExportDataDialog"
+            >
+              <Icon name="download" size="sm" class="md:mr-1.5" />
+              <span class="hidden md:inline">
+                {{ selIds.length ? t('admin.accounts.dataExportSelected') : t('admin.accounts.dataExport') }}
+              </span>
+              <span
+                v-if="selIds.length"
+                class="ml-1 rounded-full bg-primary-100 px-2 py-0.5 text-xs font-medium text-primary-700 dark:bg-primary-900/40 dark:text-primary-300"
+              >
+                {{ selIds.length }}
+              </span>
+            </button>
+          </template>
+            <template #afterCreate>
+              <button
+                type="button"
+                data-test="account-filter-reset"
+                class="btn btn-secondary"
+                :title="t('common.reset')"
+                @click="handleResetAccountListState"
+              >
+                <span data-test="account-filter-reset-label">
+                  {{ t('common.reset') }}
+                </span>
+              </button>
             </template>
           </AccountTableActions>
         </div>
@@ -173,22 +211,32 @@
             {{ t('admin.accounts.listPendingSyncAction') }}
           </button>
         </div>
+        <div v-if="visibleProgressItems.length > 0" data-test="account-page-top-progress" class="mt-3">
+          <AccountBulkOperationProgressList
+            :items="visibleProgressItems"
+            :cancelable-item="cancelableLoginProgressItem"
+            @view-details="openBulkOperationDetails"
+            @dismiss="handleDismissBulkOperationProgress"
+          />
+        </div>
       </template>
       <template #table>
         <AccountBulkActionsBar
           :selected-ids="selIds"
-          :total-results="pagination.total"
-          :selecting-all="selectingAllResults"
-          :all-results-selected="allResultsSelected"
+          :disabled="isAnyBulkOperationRunning"
           @delete="handleBulkDelete"
           @reset-status="handleBulkResetStatus"
-          @refresh-token="handleBulkRefreshToken"
+          @refresh-selected="handleBulkRefreshToken"
           @probe-upstream-billing="handleBulkProbeUpstreamBilling"
           @edit-selected="openBulkEditSelected"
-          @edit-filtered="openBulkEditFiltered"
-          @clear="clearSelection"
+          @test-selected="openBatchTestSelected"
+          @reauth-selected="openBulkReauthSelected"
+          @refresh-usage-selected="refreshUsageSelected"
+          @set-privacy="setPrivacySelected"
+          @create-spark-shadow="handleBulkCreateShadow('spark')"
+          @create-excel-shadow="handleBulkCreateShadow('excel')"
+          @clear-selected="clearSelection"
           @select-page="selectPage"
-          @select-all-results="handleSelectAllResults"
           @toggle-schedulable="handleBulkToggleSchedulable"
         />
         <div ref="accountTableRef" class="flex min-h-0 flex-1 flex-col overflow-hidden" :aria-busy="loading" :inert="loading && accounts.length > 0">
@@ -198,11 +246,12 @@
           :data="accounts"
           :loading="loading && accounts.length === 0"
           row-key="id"
-          :server-side-sort="true"
-          @sort="handleSort"
-          default-sort-key="name"
-          default-sort-order="asc"
+          server-side-sort
+          multi-sort
+          clearable-sort
+          :default-sorts="ACCOUNT_DEFAULT_SORTS"
           :sort-storage-key="ACCOUNT_SORT_STORAGE_KEY"
+          @sort-state-change="handleSortStateChange"
           :estimate-row-height="156"
           :overscan="5"
           :virtualize-threshold="50"
@@ -217,7 +266,7 @@
             />
           </template>
           <template #cell-select="{ row }">
-            <input type="checkbox" :checked="isSelected(row.id)" @change="toggleSel(row.id)" class="rounded border-gray-300 text-primary-600 focus:ring-primary-500" />
+            <input type="checkbox" :checked="isSelected(row.id)" @change="toggleSel(row)" class="rounded border-gray-300 text-primary-600 focus:ring-primary-500" />
           </template>
           <template #cell-id="{ value }">
             <span class="font-mono text-xs text-gray-500 dark:text-gray-400">#{{ value }}</span>
@@ -271,28 +320,27 @@
           <template #cell-platform_type="{ row }">
             <div class="flex min-w-0 flex-col gap-1">
               <div class="flex flex-wrap items-center gap-1">
-                <PlatformTypeBadge :platform="row.platform" :type="row.type"
+                <PlatformTypeBadge
+                  :platform="row.platform"
+                  :type="row.type"
                   :auth-mode="getOpenAIAuthMode(row)"
                   :plan-type="getAccountPlanType(row)"
                   :privacy-mode="row.extra?.privacy_mode || row.parent_privacy_mode"
-                  :subscription-expires-at="row.credentials?.subscription_expires_at || row.parent_subscription_expires_at" />
+                  :subscription-expires-at="row.credentials?.subscription_expires_at || row.parent_subscription_expires_at"
+                  :compact-state="getOpenAICompactState(row)"
+                  :compact-class="getOpenAICompactClass(row)"
+                  :compact-title="getOpenAICompactTitle(row)"
+                  :upstream-protocol="row.upstream_protocol"
+                />
+                <span v-if="isOpenAISiwcAccount(row)" class="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] text-amber-800 dark:bg-amber-900/30 dark:text-amber-200" :title="t(siwcInferenceHintKey(row))">
+                  {{ t(`admin.accounts.siwc.status.${siwcAuthorizationStatus(row)}`) }}
+                </span>
                 <span
                   v-if="getAntigravityTierLabel(row)"
                   :class="['inline-block rounded px-1.5 py-0.5 text-[10px] font-medium', getAntigravityTierClass(row)]"
                 >
                   {{ getAntigravityTierLabel(row) }}
                 </span>
-              </div>
-              <div
-                v-if="getOpenAICompactMeta(row)"
-                :class="[
-                  'inline-flex items-center gap-1.5 pl-0.5 text-[11px] font-medium leading-4',
-                  getOpenAICompactMeta(row)?.className
-                ]"
-                :title="getOpenAICompactTitle(row)"
-              >
-                <span :class="['h-1.5 w-1.5 rounded-full', getOpenAICompactMeta(row)?.dotClass]" />
-                <span>{{ getOpenAICompactMeta(row)?.label }}</span>
               </div>
             </div>
           </template>
@@ -317,15 +365,15 @@
             />
           </template>
           <template #cell-groups="{ row }">
-            <AccountGroupsCell :groups="accountGroupsForRow(row)" :max-display="4" />
+            <AccountGroupsCell :groups="accountGroupsForRow(row)" :max-display="4" editable @edit="handleEditGroups(row)" />
           </template>
-          <template #header-usage="{ column }">
+          <template #header-usage_7d_remaining="{ column }">
             <div class="flex items-center">
               <span>{{ column.label }}</span>
               <HelpTooltip :content="t('admin.accounts.usageWindowsHint')" width-class="w-72" />
             </div>
           </template>
-          <template #cell-usage="{ row }">
+          <template #cell-usage_7d_remaining="{ row }">
             <AccountUsageCell
               :account="row"
               :today-stats="todayStatsByAccountId[String(row.id)] ?? null"
@@ -465,15 +513,32 @@
         </DataTable>
         </div>
       </template>
-      <template #pagination><Pagination v-if="pagination.total > 0" :page="pagination.page" :total="pagination.total" :page-size="pagination.page_size" @update:page="handlePageChange" @update:pageSize="handlePageSizeChange" /></template>
+      <template #pagination>
+        <Pagination
+          v-if="pagination.total > 0"
+          :page="pagination.page"
+          :total="pagination.total"
+          :page-size="pagination.page_size"
+          @update:page="handlePageChange"
+          @update:pageSize="handlePageSizeChange"
+        />
+      </template>
     </TablePageLayout>
-    <CreateAccountModal :show="showCreate" :proxies="proxies" :groups="groups" @close="showCreate = false" @created="handleAccountsCreated" />
+    <CreateAccountModal :show="showCreate" :proxies="proxies" :groups="groups" :bulk-operation-running="isAnyBulkOperationRunning" :siwc-copy-config="siwcCopyConfig" @close="closeCreateModal" @created="handleAccountCreated" @batch-login="handleBatchCreateLogin" />
     <EditAccountModal :show="showEdit" :account="edAcc" :proxies="proxies" :groups="groups" @close="showEdit = false" @updated="handleAccountUpdated" />
     <ReAuthAccountModal :show="showReAuth" :account="reAuthAcc" @close="closeReAuthModal" @reauthorized="handleAccountUpdated" />
     <AccountTestModal :show="showTest" :account="testingAcc" @close="closeTestModal" />
+    <AccountBatchTestModal
+      :show="showBatchTest"
+      :account-ids="batchTestAccountIds"
+      :scope="batchTestScope"
+      @close="closeBatchTest"
+      @completed="handleBatchTestCompleted"
+      @running-change="handleBatchTestRunningChange"
+    />
     <AccountStatsModal :show="showStats" :account="statsAcc" @close="closeStatsModal" />
     <ScheduledTestsPanel :show="showSchedulePanel" :account-id="scheduleAcc?.id ?? null" :model-options="scheduleModelOptions" @close="closeSchedulePanel" />
-    <AccountActionMenu :show="menu.show" :account="menu.acc" :anchor-rect="menu.anchorRect" @close="menu.show = false" @test="handleTest" @stats="handleViewStats" @schedule="handleSchedule" @duplicate="handleDuplicateAccount" @reauth="handleReAuth" @refresh-token="handleRefresh" @recover-state="handleRecoverState" @reset-quota="handleResetQuota" @set-privacy="handleSetPrivacy" @create-spark-shadow="handleCreateSparkShadow" />
+    <AccountActionMenu :show="menu.show" :account="menu.acc" :anchor-rect="menu.anchorRect" :refreshing-account-id="refreshingAccountId" :refreshing-usage-window-account-id="refreshingUsageWindowAccountId" :bulk-refreshing-token="bulkRefreshingTokens" :bulk-refreshing-usage-window="bulkRefreshingUsageWindows" :bulk-operation-running="isAnyBulkOperationRunning" @close="menu.show = false" @test="handleTest" @stats="handleViewStats" @schedule="handleSchedule" @duplicate="handleDuplicateAccount" @reauth="handleReAuth" @refresh-token="handleRefresh" @revoke="handleSIWCRevoke" @refresh-usage-window="handleRefreshUsageWindow" @recover-state="handleRecoverState" @reset-quota="handleResetQuota" @set-privacy="handleSetPrivacy" @create-spark-shadow="handleCreateSparkShadow" @create-excel-shadow="handleCreateExcelShadow" />
     <SyncFromCrsModal :show="showSync" @close="showSync = false" @synced="reload" />
     <ImportDataModal :show="showImportData" @close="showImportData = false" @imported="handleDataImported" />
     <BulkEditAccountModal
@@ -486,8 +551,63 @@
       :groups="groups"
       @close="showBulkEdit = false"
       @updated="handleBulkUpdated"
+      @refresh-capabilities="refreshBulkEditCapabilities"
+    />
+    <AccountBulkOperationOptionsModal
+      v-if="operationOptionsView"
+      :key="operationOptionsTarget?.kind ?? 'bulk-operation-options'"
+      :show="showOperationOptions"
+      :title="operationOptionsView.title"
+      :scope-label="operationOptionsView.scopeLabel"
+      :action-label="operationOptionsView.actionLabel"
+      :target-count="operationOptionsView.targetCount"
+      :default-concurrency="operationOptionsView.defaultConcurrency"
+      :max-concurrency="operationOptionsView.maxConcurrency"
+      @close="closeOperationOptions"
+      @confirm="confirmOperationOptions"
+    />
+    <AccountBulkReauthOptionsModal
+      v-if="bulkReauthOptionsView"
+      :show="showBulkReauthOptions"
+      :scope-label="bulkReauthOptionsView.scopeLabel"
+      :target-count="bulkReauthOptionsView.targetCount"
+      :mode="bulkReauthOptionsView.mode"
+      :create-settings="bulkReauthOptionsView.createSettings"
+      :proxies="proxies"
+      :default-concurrency="bulkReauthOptionsView.defaultConcurrency"
+      :max-concurrency="bulkReauthOptionsView.maxConcurrency"
+      @close="closeBulkReauthOptions"
+      @confirm="handleConfirmBulkReauthOptions"
+    />
+    <AccountBulkOperationDetailsModal
+      :item="bulkOperationDetailsItem"
+      :retry-count="bulkOperationDetailsRetryState.count"
+      :retry-disabled="bulkOperationDetailsRetryState.disabled"
+      :retrying="bulkOperationDetailsRetryState.retrying"
+      :retry-needs-credentials="bulkOperationDetailsRetryState.needsCredentials"
+      @retry="handleRetryBulkOperation"
+      @close="closeBulkOperationDetails"
+      @open-auth="openBulkReauthAuthorization"
+    />
+    <AccountBulkReauthAuthorizationModal
+      :show="Boolean(bulkReauthAuthorizationState)"
+      :state="bulkReauthAuthorizationState"
+      @close="closeBulkReauthAuthorization"
+      @submit-credentials="submitBulkReauthCredentials"
+      @submit-otp="submitBulkReauthOTP"
+      @submit-workspace="submitBulkReauthWorkspace"
     />
     <TempUnschedStatusModal :show="showTempUnsched" :account="tempUnschedAcc" @close="showTempUnsched = false" @reset="handleTempUnschedReset" />
+    <AccountBulkDeletePreviewDialog
+      :show="showBulkDeleteFilteredDialog"
+      :preview="bulkDeleteFilteredPreview"
+      :previewing="bulkDeleteFilteredPreviewing"
+      :confirming="bulkDeleteFilteredConfirming"
+      :preview-error="bulkDeleteFilteredPreviewError"
+      @close="closeBulkDeleteFiltered"
+      @preview="previewBulkDeleteFiltered"
+      @confirm="confirmBulkDeleteFiltered"
+    />
     <ConfirmDialog :show="showDeleteDialog" :title="t('admin.accounts.deleteAccount')" :message="t('admin.accounts.deleteConfirm', { name: deletingAcc?.name })" :confirm-text="t('common.delete')" :cancel-text="t('common.cancel')" :danger="true" @confirm="confirmDelete" @cancel="showDeleteDialog = false" />
     <ConfirmDialog :show="showCreateShadowDialog" :title="t('admin.accounts.createSparkShadow')" :message="t('admin.accounts.createSparkShadowConfirm', { name: creatingShadowAcc?.name })" @confirm="confirmCreateSparkShadow" @cancel="showCreateShadowDialog = false" />
     <ConfirmDialog :show="showExportDataDialog" :title="t('admin.accounts.dataExport')" :message="t('admin.accounts.dataExportConfirmMessage')" :confirm-text="t('admin.accounts.dataExportConfirm')" :cancel-text="t('common.cancel')" @confirm="handleExportData" @cancel="showExportDataDialog = false">
@@ -525,17 +645,28 @@ import { CreateAccountModal, EditAccountModal, BulkEditAccountModal, SyncFromCrs
 import AccountTableActions from '@/components/admin/account/AccountTableActions.vue'
 import AccountTableFilters from '@/components/admin/account/AccountTableFilters.vue'
 import AccountBulkActionsBar from '@/components/admin/account/AccountBulkActionsBar.vue'
+import AccountBulkOperationsPanel from '@/components/admin/account/AccountBulkOperationsPanel.vue'
+import AccountBulkDeletePreviewDialog from '@/components/admin/account/AccountBulkDeletePreviewDialog.vue'
+import AccountBulkOperationProgressList from '@/components/admin/account/AccountBulkOperationProgressList.vue'
+import AccountBulkOperationOptionsModal from '@/components/admin/account/AccountBulkOperationOptionsModal.vue'
+import AccountBulkReauthOptionsModal from '@/components/admin/account/AccountBulkReauthOptionsModal.vue'
+import AccountBulkReauthAuthorizationModal from '@/components/admin/account/AccountBulkReauthAuthorizationModal.vue'
+import AccountBulkOperationDetailsModal from '@/components/admin/account/AccountBulkOperationDetailsModal.vue'
 import AccountActionMenu from '@/components/admin/account/AccountActionMenu.vue'
 import ImportDataModal from '@/components/admin/account/ImportDataModal.vue'
 import ReAuthAccountModal from '@/components/admin/account/ReAuthAccountModal.vue'
 import AccountTestModal from '@/components/admin/account/AccountTestModal.vue'
+import AccountIntelligenceTestModal from '@/components/admin/account/AccountIntelligenceTestModal.vue'
+import AccountBatchTestModal from '@/components/admin/account/AccountBatchTestModal.vue'
 import AccountStatsModal from '@/components/admin/account/AccountStatsModal.vue'
 import ScheduledTestsPanel from '@/components/admin/account/ScheduledTestsPanel.vue'
 import type { SelectOption } from '@/components/common/Select.vue'
+import type { SortDescriptor } from '@/components/common/types'
 import AccountStatusIndicator from '@/components/account/AccountStatusIndicator.vue'
 import AccountUsageCell from '@/components/account/AccountUsageCell.vue'
 import AccountTodayStatsCell from '@/components/account/AccountTodayStatsCell.vue'
 import AccountGroupsCell from '@/components/account/AccountGroupsCell.vue'
+import AccountGroupsEditModal from '@/components/account/AccountGroupsEditModal.vue'
 import AccountCapacityCell from '@/components/account/AccountCapacityCell.vue'
 import UpstreamBillingRateCell from '@/components/account/UpstreamBillingRateCell.vue'
 import AccountPriorityCell from '@/components/account/AccountPriorityCell.vue'
@@ -543,15 +674,22 @@ import PlatformTypeBadge from '@/components/common/PlatformTypeBadge.vue'
 import Icon from '@/components/icons/Icon.vue'
 import ErrorPassthroughRulesModal from '@/components/admin/ErrorPassthroughRulesModal.vue'
 import TLSFingerprintProfilesModal from '@/components/admin/TLSFingerprintProfilesModal.vue'
-import { fetchAllAccountIds } from '@/utils/accountSelection'
-import { buildGrokUsageRefreshKey, buildAccountUsageRefreshKey } from '@/utils/accountUsageRefresh'
+import { buildGrokUsageRefreshKey, buildAccountUsageRefreshKey, buildOpenAIUsageRefreshKey } from '@/utils/accountUsageRefresh'
+import { extractApiErrorMessage, extractLocalizedApiErrorMessage, extractUsageErrorMessage } from '@/utils/apiError'
+import { getOpenAIWebClientId, isOpenAIWebAccount } from '@/utils/openaiWebAccount'
 import { formatDateTime, formatRelativeTime } from '@/utils/format'
 import { proxyExpiryBadgeClass, proxyExpiryLabelKey } from '@/utils/proxyExpiry'
-import { extractApiErrorMessage } from '@/utils/apiError'
 import { sanitizeUrl } from '@/utils/url'
-import { getFloatingPanelPosition } from '@/utils/floatingPanel'
+import { useAccountDropdownPosition } from '@/composables/useAccountDropdownPosition'
 import { formatMultiplier } from '@/utils/formatters'
-import type { Account, AccountListItem, AccountPlatform, AccountSchedulerGroupScore, AccountType, AccountUsageInfo, Proxy as AccountProxy, AdminGroup, WindowStats, ClaudeModel, UpstreamBillingProbeSnapshot } from '@/types'
+import { buildAccountListFilters, buildBulkAccountFilters } from './accounts/query'
+import { getAccountOpenAIPlanType } from './accounts/localFilters'
+import { OPENAI_COMPACT_BADGE_APPEARANCE } from '@/utils/platformColors'
+import type { AccountBatchDeletePreview, BulkAccountFilters } from '@/api/admin/accounts'
+import { applyAccountUpdateToList, mergeRuntimeAccountFields } from './accounts/listState'
+import { useAccountBulkOperations, type AccountBulkOperationProgressItem, type AccountBulkReauthConfirmOptions } from './accounts/useAccountBulkOperations'
+import type { OpenAILoginBatchRow, OpenAILoginCreateSettings, OpenAILoginMethod } from '@/composables/useOpenAILogin'
+import type { IntelligenceResult, IntelligenceTaskSnapshot, Account, AccountListItem, AccountPlatform, AccountSchedulerGroupScore, AccountType, AccountUsageInfo, Proxy as AccountProxy, AdminGroup, WindowStats, ClaudeModel, CreateAccountRequest, UpstreamBillingProbeSnapshot } from '@/types'
 
 const { t } = useI18n()
 const appStore = useAppStore()
@@ -566,56 +704,24 @@ const accountGroupsForRow = (account: Pick<AccountListItem, 'group_ids'>): Admin
   return groupIDs.map(id => groupsByID.value.get(id)).filter((group): group is AdminGroup => Boolean(group))
 }
 const accountTableRef = ref<HTMLElement | null>(null)
+const accountTableFiltersRef = ref<InstanceType<typeof AccountTableFilters> | null>(null)
 const dataTableRef = ref<InstanceType<typeof DataTable> | null>(null)
-type AccountBulkEditTarget =
-  | {
-      mode: 'selected'
-      accountIds: number[]
-      selectedPlatforms: AccountPlatform[]
-      selectedTypes: AccountType[]
-    }
-  | {
-      mode: 'filtered'
-      filters: {
-        platform?: string
-        type?: string
-        status?: string
-        group?: string
-        search?: string
-        privacy_mode?: string
-        sort_by?: string
-        sort_order?: AccountSortOrder
-      }
-      previewCount: number
-      selectedPlatforms: AccountPlatform[]
-      selectedTypes: AccountType[]
-    }
-const selPlatforms = computed<AccountPlatform[]>(() => {
-  const platforms = new Set(
-    accounts.value
-      .filter(a => isSelected(a.id))
-      .map(a => a.platform)
-  )
-  return [...platforms]
-})
-const selTypes = computed<AccountType[]>(() => {
-  const types = new Set(
-    accounts.value
-      .filter(a => isSelected(a.id))
-      .map(a => a.type)
-  )
-  return [...types]
-})
+type SelectedAccountMetadata = Pick<Account, 'id' | 'platform' | 'type'> & Partial<Pick<Account, 'name' | 'credentials' | 'extra' | 'parent_account_id' | 'upstream_protocol' | 'quota_dimension'>>
+const selectedAccountMetadata = ref(new Map<number, SelectedAccountMetadata>())
 const showCreate = ref(false)
 const showEdit = ref(false)
 const showSync = ref(false)
 const showImportData = ref(false)
 const showExportDataDialog = ref(false)
 const includeProxyOnExport = ref(true)
-const showBulkEdit = ref(false)
-const bulkEditTarget = ref<AccountBulkEditTarget | null>(null)
 const showTempUnsched = ref(false)
 const showDeleteDialog = ref(false)
+const showBulkDeleteFilteredDialog = ref(false)
+const bulkDeleteFilteredPreview = ref<AccountBatchDeletePreview | null>(null)
+const bulkDeleteFilteredPreviewing = ref(false)
+const bulkDeleteFilteredConfirming = ref(false)
+const bulkDeleteFilteredPreviewError = ref('')
+const bulkDeleteFilteredFilters = ref<BulkAccountFilters | null>(null)
 const showCreateShadowDialog = ref(false)
 const showReAuth = ref(false)
 const showTest = ref(false)
@@ -642,9 +748,6 @@ const loadProxies = async (): Promise<void> => {
     console.error('Failed to load proxies:', error)
   }
 }
-watch([showCreate, showEdit, showBulkEdit], (open: boolean[], wasOpen: boolean[] | undefined) => {
-  if (open.some((isOpen: boolean, i: number) => isOpen && !wasOpen?.[i])) void loadProxies()
-})
 // Batch creation can partially succeed and keep the dialog open for the
 // remaining items, so refresh counts on every successful creation too.
 const handleAccountsCreated = (): void => {
@@ -653,6 +756,7 @@ const handleAccountsCreated = (): void => {
 }
 
 const edAcc = ref<Account | null>(null)
+const groupEditAccount = ref<Account | null>(null)
 const tempUnschedAcc = ref<Account | null>(null)
 const deletingAcc = ref<Account | null>(null)
 const creatingShadowAcc = ref<Account | null>(null)
@@ -663,6 +767,12 @@ const showSchedulePanel = ref(false)
 const scheduleAcc = ref<Account | null>(null)
 const scheduleModelOptions = ref<SelectOption[]>([])
 const togglingSchedulable = ref<number | null>(null)
+const refreshingAccountId = ref<number | null>(null)
+const refreshingUsageWindowAccountId = ref<number | null>(null)
+const bulkDeletingAccounts = ref(false)
+const bulkResettingStatus = ref(false)
+const bulkTogglingSchedulable = ref(false)
+const bulkProbingUpstreamBilling = ref(false)
 const menu = reactive<{show:boolean, acc:Account|null, anchorRect:DOMRect|null}>({ show: false, acc: null, anchorRect: null })
 const exportingData = ref(false)
 const probingUpstreamBilling = reactive(new Set<number>())
@@ -670,27 +780,29 @@ const syncingUpstreamGroup = reactive(new Set<number>())
 const upstreamBillingProbeGloballyEnabled = ref<boolean | undefined>(undefined)
 const upstreamBillingNow = ref(Date.now())
 const upstreamBillingRateETag = ref<string | null>(null)
-const upstreamBillingRateRefreshing = ref(false)
 let upstreamBillingRateAbortController: AbortController | null = null
+let upstreamBillingSnapshotVersion = 0
+type UpstreamBillingRateRefreshState = {
+  snapshotVersion: number
+  promise: Promise<void>
+}
+let upstreamBillingRateRefreshInFlight: UpstreamBillingRateRefreshState | null = null
 useIntervalFn(() => { upstreamBillingNow.value = Date.now() }, 60_000)
+const bulkOperationDetailsItem = ref<AccountBulkOperationProgressItem | null>(null)
 
 // Account tools dropdown
 const showAccountToolsDropdown = ref(false)
 const accountToolsDropdownRef = ref<HTMLElement | null>(null)
 const accountToolsTriggerRef = ref<HTMLElement | null>(null)
-const accountToolsDropdownPosition = reactive({
-  top: null as number | null,
-  bottom: null as number | null,
-  left: 16,
-  width: 320,
-  maxHeight: 0
-})
-const accountToolsDropdownStyle = computed(() => ({
-  top: accountToolsDropdownPosition.top == null ? 'auto' : `${accountToolsDropdownPosition.top}px`,
-  bottom: accountToolsDropdownPosition.bottom == null ? 'auto' : `${accountToolsDropdownPosition.bottom}px`,
-  left: `${accountToolsDropdownPosition.left}px`,
-  width: `${accountToolsDropdownPosition.width}px`
-}))
+const accountToolsMenuRef = ref<HTMLElement | null>(null)
+const accountToolsDropdownStyle = useAccountDropdownPosition(
+  showAccountToolsDropdown,
+  accountToolsTriggerRef,
+  { mode: 'content', menu: accountToolsMenuRef }
+)
+const showColumnDropdown = ref(false)
+const columnDropdownRef = ref<HTMLElement | null>(null)
+const columnDropdownStyle = useAccountDropdownPosition(showColumnDropdown, columnDropdownRef, 192, 320)
 const hiddenColumns = reactive<Set<string>>(new Set())
 const DEFAULT_HIDDEN_COLUMNS = ['today_stats', 'proxy', 'notes', 'scheduler_score', 'rate_multiplier']
 const HIDDEN_COLUMNS_KEY = 'account-hidden-columns'
@@ -724,17 +836,14 @@ const loadInitialAccountFilterValues = (): AccountFilterValues => {
 }
 
 // Sorting settings
-const ACCOUNT_SORT_STORAGE_KEY = 'account-table-sort'
-type AccountSortOrder = 'asc' | 'desc'
-type AccountSortState = {
-  sort_by: string
-  sort_order: AccountSortOrder
-}
+const ACCOUNT_SORT_STORAGE_KEY = 'account-table-sort-v4'
+const ACCOUNT_DEFAULT_SORTS: SortDescriptor[] = [{ key: 'id', order: 'desc' }]
 const ACCOUNT_SORTABLE_KEYS = new Set([
   'id',
   'name',
   'status',
   'schedulable',
+  'usage_7d_remaining',
   'priority',
   'rate_multiplier',
   'upstream_billing_rate',
@@ -742,23 +851,45 @@ const ACCOUNT_SORTABLE_KEYS = new Set([
   'created_at',
   'expires_at'
 ])
-const loadInitialAccountSortState = (): AccountSortState => {
-  const fallback: AccountSortState = { sort_by: 'name', sort_order: 'asc' }
-  try {
-    const raw = localStorage.getItem(ACCOUNT_SORT_STORAGE_KEY)
-    if (!raw) return fallback
-    const parsed = JSON.parse(raw) as { key?: string; order?: string }
-    const key = typeof parsed.key === 'string' ? parsed.key : ''
-    if (!ACCOUNT_SORTABLE_KEYS.has(key)) return fallback
-    return {
-      sort_by: key,
-      sort_order: parsed.order === 'desc' ? 'desc' : 'asc'
+
+const normalizeAccountSorts = (candidates: unknown): SortDescriptor[] => {
+  if (!Array.isArray(candidates)) return []
+  const result: SortDescriptor[] = []
+  const seen = new Set<string>()
+  for (const candidate of candidates) {
+    const item = candidate as Partial<SortDescriptor> | null | undefined
+    const key = typeof item?.key === 'string' ? item.key.trim() : ''
+    const order = item?.order
+    if (!key || !ACCOUNT_SORTABLE_KEYS.has(key) || (order !== 'asc' && order !== 'desc') || seen.has(key)) {
+      continue
     }
+    seen.add(key)
+    result.push({ key, order })
+  }
+  return result
+}
+
+const readInitialAccountSorts = (): SortDescriptor[] => {
+  try {
+    if (typeof window === 'undefined') return [...ACCOUNT_DEFAULT_SORTS]
+    const raw = localStorage.getItem(ACCOUNT_SORT_STORAGE_KEY)
+    if (!raw) return [...ACCOUNT_DEFAULT_SORTS]
+    const parsed = JSON.parse(raw) as { sorts?: unknown }
+    const sorts = normalizeAccountSorts(parsed.sorts)
+    return sorts.length > 0 ? sorts : [...ACCOUNT_DEFAULT_SORTS]
   } catch {
-    return fallback
+    return [...ACCOUNT_DEFAULT_SORTS]
   }
 }
-const sortState = reactive<AccountSortState>(loadInitialAccountSortState())
+
+const accountInitialSorts = readInitialAccountSorts()
+const accountInitialSortParams = accountInitialSorts.length > 0
+  ? {
+      sort_by: accountInitialSorts.map(item => item.key).join(','),
+      sort_order: accountInitialSorts.map(item => item.order).join(',')
+    }
+  : {}
+const accountSorts = ref<SortDescriptor[]>(accountInitialSorts)
 
 // Auto refresh settings
 const showAutoRefreshDropdown = ref(false)
@@ -805,6 +936,8 @@ const buildDefaultTodayStats = (): WindowStats => ({
   standard_cost: 0,
   user_cost: 0
 })
+
+const getRequestErrorMessage = (error: unknown, fallback: string) => extractLocalizedApiErrorMessage(error, fallback)
 
 const accountSupportsBatchUsage = (account: Account) => {
   if (account.platform === 'anthropic') {
@@ -942,9 +1075,9 @@ const queueBatchedUsage = (account: Account, options?: { force?: boolean }) => {
 const refreshTodayStatsBatch = async () => {
   // Why this checks both columns:
   // - today_stats column shows dedicated today's metrics.
-  // - usage column also embeds today's stats for Key/Bedrock rows.
+  // - usage_7d_remaining column also embeds today's stats for Key/Bedrock rows.
   // So we only skip fetching when BOTH columns are hidden.
-  if (hiddenColumns.has('today_stats') && hiddenColumns.has('usage')) {
+  if (hiddenColumns.has('today_stats') && hiddenColumns.has('usage_7d_remaining')) {
     todayStatsLoading.value = false
     todayStatsError.value = null
     return
@@ -1027,7 +1160,7 @@ const loadSavedColumns = () => {
     if (saved) {
       const parsed = JSON.parse(saved) as string[]
       parsed.forEach(key => {
-        hiddenColumns.add(key)
+        hiddenColumns.add(key === 'usage' ? 'usage_7d_remaining' : key)
       })
       // Older saved column layouts may have scheduler_score visible; migrate them to the new safe default once.
       if (localStorage.getItem(HIDDEN_COLUMNS_VERSION_KEY) !== HIDDEN_COLUMNS_CURRENT_VERSION) {
@@ -1120,7 +1253,7 @@ const toggleColumn = (key: string) => {
     hiddenColumns.add(key)
   }
   saveColumnsToStorage()
-  if ((key === 'today_stats' || key === 'usage') && wasHidden) {
+  if ((key === 'today_stats' || key === 'usage_7d_remaining') && wasHidden) {
     refreshTodayStatsBatch().catch((error) => {
       console.error('Failed to load account today stats after showing column:', error)
     })
@@ -1140,6 +1273,7 @@ const syncAccountListDerivedParams = () => {
   // Keep every load path, including auto-refresh and sorting, aligned with the current column visibility.
   const requestParams = params as any
   requestParams.include_scheduler_score = shouldIncludeSchedulerScore() ? '1' : '0'
+  requestParams.lite = '1'
 }
 
 const {
@@ -1148,63 +1282,172 @@ const {
   params,
   pagination,
   load: baseLoad,
+  loadPreservingPage: baseLoadPreservingPage,
   reload: baseReload,
   debouncedReload: baseDebouncedReload,
+  cancelDebouncedReload,
   handlePageChange: baseHandlePageChange,
   handlePageSizeChange: baseHandlePageSizeChange
 } = useTableLoader<AccountListItem, any>({
-  fetchFn: adminAPI.accounts.list,
+  fetchFn: (page, pageSize, sourceParams, options): ReturnType<typeof adminAPI.accounts.list> => adminAPI.accounts.list(
+    page,
+    pageSize,
+    buildAccountListFilters(sourceParams as Record<string, unknown>),
+    options
+  ).then(result => ({ ...result, items: result.items.map(row => ({ ...row, intelligence_status: preserveIntelligenceHistory(row.intelligence_status, accounts.value.find(current => current.id === row.id)?.intelligence_status) })) })),
   initialParams: {
     ...loadInitialAccountFilterValues(),
     type: '',
+    openai_plan_type: '',
+    shadow_type: '',
     privacy_mode: '',
+    has_refresh_token: '',
     group: '',
+    group_exclude: '',
+    group_match: '',
     search: '',
-    lite: '1',
     include_scheduler_score: shouldIncludeSchedulerScore() ? '1' : '0',
-    sort_by: sortState.sort_by,
-    sort_order: sortState.sort_order
+    last_used_filter: '',
+    last_used_start_date: '',
+    last_used_end_date: '',
+    timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+    lite: '1',
+    ...accountInitialSortParams
   }
 })
 
 const {
-  selectedSet,
   selectedIds: selIds,
   allVisibleSelected,
   isSelected,
-  setSelectedIds,
-  select,
-  deselect,
-  toggle: toggleSel,
-  clear: clearSelectedIds,
-  removeMany: removeSelectedAccounts,
-  toggleVisible,
-  selectVisible: selectCurrentPage,
-  batchUpdate
+  setSelectedIds: setSelectedIdsRaw,
+  select: selectRaw,
+  deselect: deselectRaw,
+  clear: clearSelectionRaw,
+  removeMany: removeSelectedAccountsRaw,
+  toggleVisible: toggleVisibleRaw,
+  batchUpdate: batchUpdateRaw
 } = useTableSelection<AccountListItem>({
   rows: accounts,
   getId: (account) => account.id
 })
 
-const selectingAllResults = ref(false)
-const selectedAllResultIDs = ref<Set<number> | null>(null)
-const selectionRequestVersion = ref(0)
-const allResultsSelected = computed(() => {
-  const snapshot = selectedAllResultIDs.value
-  if (!snapshot || snapshot.size === 0 || snapshot.size !== selectedSet.value.size) return false
-  return Array.from(snapshot).every(id => selectedSet.value.has(id))
+const selectedAccountMetadataValues = computed(() =>
+  selIds.value
+    .map((id) => selectedAccountMetadata.value.get(id))
+    .filter((item): item is SelectedAccountMetadata => Boolean(item))
+)
+const selPlatforms = computed<AccountPlatform[]>(() => {
+  const platforms = new Set(selectedAccountMetadataValues.value.map(item => item.platform))
+  return [...platforms]
+})
+const selTypes = computed<AccountType[]>(() => {
+  const types = new Set(selectedAccountMetadataValues.value.map(item => item.type))
+  return [...types]
 })
 
+const getVisibleAccountById = (id: number) => accounts.value.find(account => account.id === id)
+
+const rememberAccountMetadata = (account: SelectedAccountMetadata | undefined | null) => {
+  if (!account || !Number.isFinite(account.id) || account.id <= 0) return
+  const next = new Map(selectedAccountMetadata.value)
+  next.set(account.id, { id: account.id, name: account.name, platform: account.platform, type: account.type, credentials: account.credentials, extra: account.extra, parent_account_id: account.parent_account_id, upstream_protocol: account.upstream_protocol, quota_dimension: account.quota_dimension })
+  selectedAccountMetadata.value = next
+}
+
+const rememberAccountsMetadata = (rows: Array<SelectedAccountMetadata>) => {
+  if (rows.length === 0) return
+  const next = new Map(selectedAccountMetadata.value)
+  rows.forEach((account) => {
+    if (Number.isFinite(account.id) && account.id > 0) {
+      next.set(account.id, { id: account.id, name: account.name, platform: account.platform, type: account.type, credentials: account.credentials, extra: account.extra, parent_account_id: account.parent_account_id, upstream_protocol: account.upstream_protocol, quota_dimension: account.quota_dimension })
+    }
+  })
+  selectedAccountMetadata.value = next
+}
+
+const forgetAccountMetadata = (ids: number[]) => {
+  if (ids.length === 0 || selectedAccountMetadata.value.size === 0) return
+  const next = new Map(selectedAccountMetadata.value)
+  let changed = false
+  ids.forEach((id) => {
+    if (next.delete(id)) changed = true
+  })
+  if (changed) selectedAccountMetadata.value = next
+}
+
+const syncVisibleSelectedAccountMetadata = () => {
+  const selected = new Set(selIds.value)
+  rememberAccountsMetadata(accounts.value.filter(account => selected.has(account.id)))
+}
+
+const setSelectedIds = (ids: number[]) => {
+  setSelectedIdsRaw(ids)
+  const selected = new Set(ids)
+  const next = new Map<number, SelectedAccountMetadata>()
+  selectedAccountMetadata.value.forEach((metadata, id) => {
+    if (selected.has(id)) next.set(id, metadata)
+  })
+  accounts.value.forEach((account) => {
+    if (selected.has(account.id)) next.set(account.id, { id: account.id, name: account.name, platform: account.platform, type: account.type, credentials: account.credentials, extra: account.extra, parent_account_id: account.parent_account_id, upstream_protocol: account.upstream_protocol, quota_dimension: account.quota_dimension })
+  })
+  selectedAccountMetadata.value = next
+}
+
+const select = (id: number) => {
+  selectRaw(id)
+  rememberAccountMetadata(getVisibleAccountById(id))
+}
+
+const deselect = (id: number) => {
+  deselectRaw(id)
+  forgetAccountMetadata([id])
+}
+
+const toggleSel = (account: Account) => {
+  if (isSelected(account.id)) {
+    deselect(account.id)
+    return
+  }
+  selectRaw(account.id)
+  rememberAccountMetadata(account)
+}
+
 const clearSelection = () => {
-  selectionRequestVersion.value++
-  selectingAllResults.value = false
-  selectedAllResultIDs.value = null
-  clearSelectedIds()
+  clearSelectionRaw()
+  selectedAccountMetadata.value = new Map()
+}
+
+const removeSelectedAccounts = (ids: number[]) => {
+  removeSelectedAccountsRaw(ids)
+  forgetAccountMetadata(ids)
+}
+
+const toggleVisible = (checked: boolean) => {
+  const visibleIds = accounts.value.map(account => account.id)
+  toggleVisibleRaw(checked)
+  if (checked) {
+    rememberAccountsMetadata(accounts.value)
+  } else {
+    forgetAccountMetadata(visibleIds)
+  }
 }
 
 const selectPage = () => {
-  selectCurrentPage()
+  toggleVisible(true)
 }
+
+const batchUpdate = (updater: (draft: Set<number>) => void) => {
+  const before = new Set(selIds.value)
+  batchUpdateRaw(updater)
+  const after = new Set(selIds.value)
+  const addedVisibleRows = accounts.value.filter(account => !before.has(account.id) && after.has(account.id))
+  rememberAccountsMetadata(addedVisibleRows)
+  forgetAccountMetadata([...before].filter(id => !after.has(id)))
+}
+
+// Only page membership changes trigger State snapshots; runtime usage patches do not.
+watch(accounts, syncVisibleSelectedAccountMetadata)
 
 const swipeVirtualContext: SwipeSelectVirtualContext = {
   getVirtualizer: () => dataTableRef.value?.virtualizer ?? null,
@@ -1224,20 +1467,34 @@ const resetAutoRefreshCache = () => {
   upstreamBillingRateETag.value = null
 }
 
+const isFirstLoad = ref(true)
+
+const currentSortIncludesKey = (key: string) => accountSorts.value.some(item => item.key === key)
 type AccountLoadOptions = {
   refreshTodayStats?: boolean
 }
 
-const load = async (options: AccountLoadOptions = {}) => {
+const runAccountListLoad = async (loader: () => Promise<void>, options: AccountLoadOptions = {}) => {
   const requestParams = params as any
   syncAccountListDerivedParams()
   hasPendingListSync.value = false
   resetAutoRefreshCache()
   pendingTodayStatsRefresh.value = false
-  requestParams.lite = '1'
-  await baseLoad()
-  if (options.refreshTodayStats !== false) await refreshTodayStatsBatch()
+  if (isFirstLoad.value) {
+    requestParams.lite = '1'
+  }
+  await loader()
+  if (isFirstLoad.value) {
+    isFirstLoad.value = false
+    delete requestParams.lite
+  }
+  await Promise.all([
+    options.refreshTodayStats !== false ? refreshTodayStatsBatch() : Promise.resolve(),
+  ])
 }
+
+const load = (options: AccountLoadOptions = {}) => runAccountListLoad(baseLoad, options)
+const loadPreservingPage = (options: AccountLoadOptions = {}) => runAccountListLoad(baseLoadPreservingPage, options)
 
 const reload = async () => {
   syncAccountListDerivedParams()
@@ -1250,6 +1507,7 @@ const reload = async () => {
 
 const buildUpstreamBillingRateFilters = () => {
   const rawParams = toRaw(params) as Record<string, unknown>
+  const primarySort = accountSorts.value[0]
   return {
     platform: typeof rawParams.platform === 'string' ? rawParams.platform : '',
     type: typeof rawParams.type === 'string' ? rawParams.type : '',
@@ -1257,8 +1515,8 @@ const buildUpstreamBillingRateFilters = () => {
     group: typeof rawParams.group === 'string' ? rawParams.group : '',
     search: typeof rawParams.search === 'string' ? rawParams.search : '',
     privacy_mode: typeof rawParams.privacy_mode === 'string' ? rawParams.privacy_mode : '',
-    sort_by: sortState.sort_by,
-    sort_order: sortState.sort_order
+    sort_by: primarySort?.key,
+    sort_order: primarySort?.order
   }
 }
 
@@ -1281,7 +1539,7 @@ const applyUpstreamBillingRateSnapshots = async (
   // Only that case needs the expensive, full account-list request.
   if (result.total !== pagination.total || !sameAccountIDOrder(nextIDs, currentIDs)) {
     try {
-      await load({ refreshTodayStats: false })
+      await loadPreservingPage({ refreshTodayStats: false })
     } catch (error) {
       console.error('Failed to reconcile upstream billing sort:', error)
     }
@@ -1319,7 +1577,7 @@ const applyUpstreamBillingRateSnapshots = async (
 }
 
 const refreshUpstreamBillingRates = async (force = false) => {
-  if (upstreamBillingRateRefreshing.value || loading.value || accounts.value.length === 0) return
+  if (loading.value || accounts.value.length === 0) return
   if (!force && (
     probingUpstreamBilling.size > 0 ||
     isAnyModalOpen.value ||
@@ -1329,34 +1587,65 @@ const refreshUpstreamBillingRates = async (force = false) => {
     (typeof document !== 'undefined' && document.hidden)
   )) return
 
+  const requestedSnapshotVersion = upstreamBillingSnapshotVersion
+  const inFlight = upstreamBillingRateRefreshInFlight
+  if (inFlight) {
+    await inFlight.promise
+    if (force && requestedSnapshotVersion > inFlight.snapshotVersion) {
+      await refreshUpstreamBillingRates(true)
+    }
+    return
+  }
+
   const controller = new AbortController()
   upstreamBillingRateAbortController = controller
-  upstreamBillingRateRefreshing.value = true
-  try {
-    syncAccountListDerivedParams()
-    const requestContextKey = upstreamBillingRateContextKey()
-    const result = await adminAPI.accounts.getUpstreamBillingRatesWithEtag(
-      pagination.page,
-      pagination.page_size,
-      buildUpstreamBillingRateFilters(),
-      { etag: force ? null : upstreamBillingRateETag.value, signal: controller.signal }
-    )
-    if (loading.value || requestContextKey !== upstreamBillingRateContextKey()) return
-    if (result.etag) upstreamBillingRateETag.value = result.etag
-    if (!result.notModified && result.data) await applyUpstreamBillingRateSnapshots(result.data)
-  } catch (error) {
-    const refreshError = error as { name?: string; code?: string }
-    if (refreshError.name !== 'AbortError' && refreshError.name !== 'CanceledError' && refreshError.code !== 'ERR_CANCELED') {
-      console.error('Failed to refresh upstream billing rates:', error)
+  const refreshPromise = (async () => {
+    try {
+      syncAccountListDerivedParams()
+      const requestContextKey = upstreamBillingRateContextKey()
+      const result = await adminAPI.accounts.getUpstreamBillingRatesWithEtag(
+        pagination.page,
+        pagination.page_size,
+        buildUpstreamBillingRateFilters(),
+        { etag: force ? null : upstreamBillingRateETag.value, signal: controller.signal }
+      )
+      if (loading.value || requestContextKey !== upstreamBillingRateContextKey()) return
+      if (result.etag) upstreamBillingRateETag.value = result.etag
+      if (!result.notModified && result.data) await applyUpstreamBillingRateSnapshots(result.data)
+    } catch (error) {
+      const refreshError = error as { name?: string; code?: string }
+      if (refreshError.name !== 'AbortError' && refreshError.name !== 'CanceledError' && refreshError.code !== 'ERR_CANCELED') {
+        console.error('Failed to refresh upstream billing rates:', error)
+      }
+    } finally {
+      if (upstreamBillingRateAbortController === controller) upstreamBillingRateAbortController = null
     }
+  })()
+  const refreshState: UpstreamBillingRateRefreshState = {
+    snapshotVersion: requestedSnapshotVersion,
+    promise: refreshPromise
+  }
+  upstreamBillingRateRefreshInFlight = refreshState
+
+  try {
+    await refreshState.promise
   } finally {
-    if (upstreamBillingRateAbortController === controller) upstreamBillingRateAbortController = null
-    upstreamBillingRateRefreshing.value = false
+    if (upstreamBillingRateRefreshInFlight === refreshState) {
+      upstreamBillingRateRefreshInFlight = null
+    }
   }
 }
 
 const refreshUpstreamBillingSortedList = async (force = false) => {
-  if (!force && sortState.sort_by !== 'upstream_billing_rate') return
+  if (!currentSortIncludesKey('upstream_billing_rate')) return
+  if (accountSorts.value.length !== 1 || accountSorts.value[0]?.key !== 'upstream_billing_rate') {
+    try {
+      await loadPreservingPage({ refreshTodayStats: false })
+    } catch (error) {
+      console.error('Failed to refresh upstream billing sort:', error)
+    }
+    return
+  }
   await refreshUpstreamBillingRates(force)
 }
 
@@ -1399,13 +1688,221 @@ const handlePageSizeChange = (size: number) => {
   baseHandlePageSizeChange(size)
 }
 
-const handleSort = (key: string, order: AccountSortOrder) => {
-  sortState.sort_by = key
-  sortState.sort_order = order
+const buildCurrentBulkAccountFilters = () => buildBulkAccountFilters(toRaw(params) as Record<string, unknown>)
+
+const {
+  shadowCreationTarget,
+  creatingShadows,
+  openShadowCreationSelected,
+  cancelShadowCreation,
+  confirmShadowCreation,
+  showBulkEdit,
+  bulkEditTarget,
+  showBatchTest,
+  batchTestAccountIds,
+  batchTestScope,
+  showOperationOptions,
+  operationOptionsTarget,
+  operationOptionsView,
+  showBulkReauthOptions,
+  bulkReauthOptionsView,
+  bulkReauthAuthorizationState,
+  refreshingTokens: bulkRefreshingTokens,
+  refreshingUsageWindows: bulkRefreshingUsageWindows,
+  isBulkOperationRunning,
+  bulkOperationRetryState,
+  retryBulkOperation,
+  progressItems,
+  visibleProgressItems,
+  cancelableLoginProgressItem,
+  dismissProgressItem,
+  dismissAllProgressItems,
+  openBulkEditSelected,
+  openBulkEditFiltered,
+  refreshBulkEditCapabilities,
+  openBatchTestSelected,
+  openBatchTestFiltered,
+  closeBatchTest,
+  handleBatchTestRunningChange,
+  handleBatchTestCompleted,
+  closeOperationOptions,
+  confirmOperationOptions,
+  refreshTokensSelected,
+  refreshUsageSelected,
+  refreshUsageFiltered,
+  openBulkReauthSelected,
+  openBulkReauthFiltered,
+  startBulkCreate,
+  closeBulkReauthOptions,
+  confirmBulkReauthOptions,
+  openBulkReauthAuthorization,
+  closeBulkReauthAuthorization,
+  cancelBulkReauthAccount,
+  submitBulkReauthCredentials,
+  submitBulkReauthOTP,
+  submitBulkReauthWorkspace,
+  toggleSchedulingFiltered,
+  setPrivacySelected,
+  handleBulkUpdated
+} = useAccountBulkOperations({
+  selectedIds: selIds,
+  selectedPlatforms: selPlatforms,
+  selectedTypes: selTypes,
+  buildFilters: buildCurrentBulkAccountFilters,
+  clearSelection,
+  reload: () => reload(),
+  onAccountUpdated: (updatedAccount) => {
+    void applyUpdatedAccountWithSortAwareness(updatedAccount)
+      .catch((error) => {
+        console.error('Failed to apply account update:', error)
+      })
+      .finally(() => {
+        enterAutoRefreshSilentWindow()
+      })
+  },
+  onBulkAccountUpdated: (updatedAccount) => {
+    patchAccountInList(updatedAccount)
+    enterAutoRefreshSilentWindow()
+  },
+  onUsageRefreshed: () => {
+    enterAutoRefreshSilentWindow()
+    usageManualRefreshToken.value += 1
+  },
+  getLoadedAccount: (id) => accounts.value.find(account => account.id === id),
+  getSelectedAccountMetadata: (id) => selectedAccountMetadata.value.get(id),
+  onIdentityResolved: (items) => {
+    const next = new Map(selectedAccountMetadata.value)
+    for (const item of items) {
+      if (!selIds.value.includes(item.id)) continue
+      next.set(item.id, { ...next.get(item.id), id: item.id, platform: item.platform as AccountPlatform,
+        type: item.type as AccountType, parent_account_id: item.parent_account_id,
+        upstream_protocol: item.upstream_protocol as Account['upstream_protocol'], quota_dimension: item.quota_dimension })
+    }
+    selectedAccountMetadata.value = next
+  },
+  isExternalOperationRunning: () => bulkDeletingAccounts.value || bulkDeleteFilteredPreviewing.value ||
+    bulkDeleteFilteredConfirming.value || bulkResettingStatus.value || bulkTogglingSchedulable.value ||
+    bulkProbingUpstreamBilling.value || creatingSparkShadow.value || creatingExcelShadowAccountIds.size > 0
+})
+
+watch([showCreate, showEdit, showBulkEdit], (open: boolean[], wasOpen: boolean[] | undefined) => {
+  if (open.some((isOpen: boolean, i: number) => isOpen && !wasOpen?.[i])) void loadProxies()
+})
+
+const isAnyBulkOperationRunning = computed(
+  () => isBulkOperationRunning.value || bulkRefreshingTokens.value || bulkRefreshingUsageWindows.value || bulkDeletingAccounts.value || bulkDeleteFilteredPreviewing.value || bulkDeleteFilteredConfirming.value || bulkResettingStatus.value || bulkTogglingSchedulable.value || bulkProbingUpstreamBilling.value
+)
+
+const handleBatchCreateLogin = (settings: OpenAILoginCreateSettings, rows: OpenAILoginBatchRow[], concurrency: number, loginMethod: OpenAILoginMethod) => {
+  if (startBulkCreate(settings, rows, concurrency, loginMethod)) closeCreateModal()
+}
+
+const handleConfirmBulkReauthOptions = (options: AccountBulkReauthConfirmOptions) => {
+  const creating = bulkReauthOptionsView.value?.mode === 'create'
+  if (confirmBulkReauthOptions(options) && creating) closeCreateModal()
+}
+
+const bulkOperationDetailsRetryState = computed(() => {
+  const retry = bulkOperationRetryState.value
+  const matches = Boolean(bulkOperationDetailsItem.value && bulkOperationDetailsItem.value.id === retry.operationId)
+  return {
+    count: matches ? retry.count : 0,
+    disabled: !matches || !retry.canRetry || retry.count <= 0 || retry.retrying || isAnyBulkOperationRunning.value,
+    retrying: matches && retry.retrying,
+    needsCredentials: matches && retry.needsCredentials
+  }
+})
+
+const handleRetryBulkOperation = () => {
+  const item = bulkOperationDetailsItem.value
+  if (!item || bulkOperationDetailsRetryState.value.disabled) return
+  retryBulkOperation(item.id)
+}
+
+const openBulkOperationDetails = (item: AccountBulkOperationProgressItem) => {
+  bulkOperationDetailsItem.value = item
+}
+
+const closeBulkOperationDetails = () => {
+  bulkOperationDetailsItem.value = null
+}
+
+const handleDismissBulkOperationProgress = (item: AccountBulkOperationProgressItem) => {
+  if (dismissProgressItem(item) && bulkOperationDetailsItem.value?.id === item.id) {
+    bulkOperationDetailsItem.value = null
+  }
+}
+
+watch(progressItems, (items) => {
+  const current = bulkOperationDetailsItem.value
+  if (!current) return
+  const next = items.find(item => item.id === current.id)
+  if (next) {
+    bulkOperationDetailsItem.value = next
+  }
+})
+
+const handleBulkRefreshToken = async () => {
+  if (refreshingAccountId.value !== null || refreshingUsageWindowAccountId.value !== null) return
+  await refreshTokensSelected()
+}
+
+const writeAccountSortsToStorage = (sorts: SortDescriptor[]) => {
+  try {
+    if (typeof window === 'undefined') return
+    localStorage.setItem(ACCOUNT_SORT_STORAGE_KEY, JSON.stringify({ sorts }))
+  } catch (error) {
+    console.error('Failed to save account sort state:', error)
+  }
+}
+
+const applyAccountSortsToParams = (sorts: SortDescriptor[]) => {
   const requestParams = params as any
-  requestParams.sort_by = key
-  requestParams.sort_order = order
+  if (sorts.length > 0) {
+    requestParams.sort_by = sorts.map(item => item.key).join(',')
+    requestParams.sort_order = sorts.map(item => item.order).join(',')
+  } else {
+    delete requestParams.sort_by
+    delete requestParams.sort_order
+  }
   syncAccountListDerivedParams()
+}
+
+const handleSortStateChange = (sorts: SortDescriptor[]) => {
+  const nextSorts = normalizeAccountSorts(sorts)
+  accountSorts.value = nextSorts
+  applyAccountSortsToParams(nextSorts)
+  pagination.page = 1
+  hasPendingListSync.value = false
+  resetAutoRefreshCache()
+  pendingTodayStatsRefresh.value = true
+  load()
+}
+
+const handleResetAccountListState = () => {
+  cancelDebouncedReload()
+  accountTableFiltersRef.value?.resetPendingSearch?.()
+  dismissAllProgressItems()
+  bulkOperationDetailsItem.value = null
+  Object.assign(params, {
+    platform: '',
+    type: '',
+    status: '',
+    openai_plan_type: '',
+    privacy_mode: '',
+    has_refresh_token: '',
+    group: '',
+    group_exclude: '',
+    group_match: '',
+    search: '',
+    last_used_filter: '',
+    last_used_start_date: '',
+    last_used_end_date: ''
+  })
+  accountSorts.value = [...ACCOUNT_DEFAULT_SORTS]
+  applyAccountSortsToParams(accountSorts.value)
+  writeAccountSortsToStorage(accountSorts.value)
+  dataTableRef.value?.setSortState?.(accountSorts.value)
   pagination.page = 1
   hasPendingListSync.value = false
   resetAutoRefreshCache()
@@ -1449,10 +1946,15 @@ const isAnyModalOpen = computed(() => {
     showImportData.value ||
     showExportDataDialog.value ||
     showBulkEdit.value ||
+    showBulkDeleteFilteredDialog.value ||
+    showOperationOptions.value ||
+    Boolean(bulkOperationDetailsItem.value) ||
     showTempUnsched.value ||
     showDeleteDialog.value ||
     showReAuth.value ||
     showTest.value ||
+    Boolean(intelligenceAccount.value) ||
+    showBatchTest.value ||
     showStats.value ||
     showSchedulePanel.value ||
     showErrorPassthrough.value ||
@@ -1566,17 +2068,7 @@ const refreshAccountsIncrementally = async () => {
     const result = await adminAPI.accounts.listWithEtag(
       pagination.page,
       pagination.page_size,
-      toRaw(params) as {
-        platform?: string
-        type?: string
-        status?: string
-        privacy_mode?: string
-        group?: string
-        search?: string
-        sort_by?: string
-        sort_order?: AccountSortOrder
-
-      },
+      buildAccountListFilters(toRaw(params) as Record<string, unknown>),
       { etag: autoRefreshETag.value }
     )
 
@@ -1600,17 +2092,17 @@ const refreshAccountsIncrementally = async () => {
 }
 
 const handleManualRefresh = async () => {
-  await Promise.all([load(), loadUpstreamBillingProbeGlobalState()])
+  await Promise.all([load(), loadUpstreamBillingProbeEnabled()])
   // Force usage cells to refetch /usage on explicit user refresh.
   usageManualRefreshToken.value += 1
 }
 
-const loadUpstreamBillingProbeGlobalState = async () => {
+const loadUpstreamBillingProbeEnabled = async () => {
   try {
-    const settings = await adminAPI.accounts.getUpstreamBillingProbeSettings()
-    upstreamBillingProbeGloballyEnabled.value = settings.enabled
+    const { enabled } = await adminAPI.accounts.getUpstreamBillingProbeSettings()
+    upstreamBillingProbeGloballyEnabled.value = enabled
   } catch (error) {
-    console.error('Failed to load upstream billing probe settings:', error)
+    console.error('Failed to load upstream billing probe enabled state:', error)
   }
 }
 
@@ -1618,22 +2110,10 @@ const closeAccountToolsDropdown = () => {
   showAccountToolsDropdown.value = false
 }
 
-const updateAccountToolsDropdownPosition = () => {
-  const trigger = accountToolsTriggerRef.value
-  if (!trigger) return
-
-  const position = getFloatingPanelPosition(
-    trigger.getBoundingClientRect(),
-    document.documentElement.clientWidth || window.innerWidth,
-    window.innerHeight
-  )
-  Object.assign(accountToolsDropdownPosition, position)
-}
-
 const toggleAccountToolsDropdown = () => {
   const nextVisible = !showAccountToolsDropdown.value
   showAutoRefreshDropdown.value = false
-  if (nextVisible) updateAccountToolsDropdownPosition()
+  showColumnDropdown.value = false
   showAccountToolsDropdown.value = nextVisible
 }
 
@@ -1643,13 +2123,10 @@ const openSyncFromCrs = () => {
 }
 
 const openImportData = () => {
-  closeAccountToolsDropdown()
+  showAccountToolsDropdown.value = false
+  showAutoRefreshDropdown.value = false
+  showColumnDropdown.value = false
   showImportData.value = true
-}
-
-const openExportDataDialogFromMenu = () => {
-  closeAccountToolsDropdown()
-  openExportDataDialog()
 }
 
 const openErrorPassthrough = () => {
@@ -1675,7 +2152,7 @@ const { pause: pauseAutoRefresh, resume: resumeAutoRefresh } = useIntervalFn(
     if (document.hidden) return
     if (loading.value || autoRefreshFetching.value) return
     if (isAnyModalOpen.value) return
-    if (menu.show || showAccountToolsDropdown.value || showAutoRefreshDropdown.value) return
+    if (menu.show || showAccountToolsDropdown.value || showAutoRefreshDropdown.value || showColumnDropdown.value) return
     if (inAutoRefreshSilentWindow()) {
       autoRefreshCountdown.value = Math.max(
         0,
@@ -1843,49 +2320,35 @@ function accountHomepageUrl(row: Account): string {
   return baseUrl ? new URL(baseUrl).origin : ''
 }
 
-type OpenAICompactBadgeState = 'active' | 'blocked' | 'auto'
+type OpenAICompactBadgeState = 'supported' | 'unsupported' | 'unknown'
 
 function getOpenAICompactState(row: any): OpenAICompactBadgeState | null {
   if (row.platform !== 'openai' || (row.type !== 'oauth' && row.type !== 'apikey')) return null
   const extra = row.extra as Record<string, unknown> | undefined
   const mode = typeof extra?.openai_compact_mode === 'string' ? extra.openai_compact_mode : 'auto'
-  if (mode === 'force_on') return 'active'
-  if (mode === 'force_off') return 'blocked'
+  if (mode === 'force_on') return 'supported'
+  if (mode === 'force_off') return 'unsupported'
   if (typeof extra?.openai_compact_supported === 'boolean') {
-    return extra.openai_compact_supported ? 'active' : 'blocked'
+    return extra.openai_compact_supported ? 'supported' : 'unsupported'
   }
-  return 'auto'
+  return 'unknown'
 }
 
-function getOpenAICompactMeta(row: any): { label: string; className: string; dotClass: string } | null {
+function getOpenAICompactMeta(row: Account) {
   const state = getOpenAICompactState(row)
-  if (!state) return null
-  switch (state) {
-    case 'active':
-      return {
-        label: t('admin.accounts.openai.compactSupported'),
-        className: 'text-emerald-600 dark:text-emerald-300',
-        dotClass: 'bg-emerald-500 shadow-[0_0_0_2px_rgba(16,185,129,0.14)]'
-      }
-    case 'blocked':
-      return {
-        label: t('admin.accounts.openai.compactUnsupported'),
-        className: 'text-rose-600 dark:text-rose-300',
-        dotClass: 'bg-rose-500 shadow-[0_0_0_2px_rgba(244,63,94,0.14)]'
-      }
-    case 'auto':
-      return {
-        label: t('admin.accounts.openai.compactAuto'),
-        className: 'text-slate-500 dark:text-slate-400',
-        dotClass: 'bg-slate-300 dark:bg-slate-500'
-      }
-  }
+  return state ? OPENAI_COMPACT_BADGE_APPEARANCE[state] : null
+}
+
+function getOpenAICompactClass(row: Account): string {
+  return getOpenAICompactMeta(row)?.className || ''
 }
 
 function getOpenAICompactTitle(row: any): string {
   const extra = row.extra as Record<string, unknown> | undefined
   const checkedAt = typeof extra?.openai_compact_checked_at === 'string' ? extra.openai_compact_checked_at : ''
-  const label = getOpenAICompactMeta(row)?.label || ''
+  const meta = getOpenAICompactMeta(row)
+  if (!meta) return ''
+  const label = t(meta.labelKey)
   if (!checkedAt) return label
   return `${label} | ${t('admin.accounts.openai.compactLastChecked')}: ${formatDateTime(new Date(checkedAt))}`
 }
@@ -1904,8 +2367,8 @@ function getAntigravityTierClass(row: any): string {
 const allColumns = computed(() => {
   const c = [
     { key: 'select', label: '', sortable: false },
+    { key: 'id', label: t('admin.accounts.columns.id'), sortable: true, class: 'w-20 min-w-20' },
     { key: 'name', label: t('admin.accounts.columns.name'), sortable: true },
-    { key: 'id', label: t('admin.accounts.columns.id'), sortable: true },
     { key: 'platform_type', label: t('admin.accounts.columns.platformType'), sortable: false },
     { key: 'capacity', label: t('admin.accounts.columns.capacity'), sortable: false },
     { key: 'status', label: t('admin.accounts.columns.status'), sortable: true },
@@ -1915,8 +2378,8 @@ const allColumns = computed(() => {
   if (!authStore.isSimpleMode) {
     c.push({ key: 'groups', label: t('admin.accounts.columns.groups'), sortable: false })
   }
-  c.push({ key: 'usage', label: t('admin.accounts.columns.usageWindows'), sortable: false })
   c.push(
+    { key: 'usage_7d_remaining', label: t('admin.accounts.columns.usageWindows'), sortable: true },
     { key: 'proxy', label: t('admin.accounts.columns.proxy'), sortable: false },
     { key: 'priority', label: t('admin.accounts.columns.priority'), sortable: true },
     { key: 'scheduler_score', label: t('admin.accounts.columns.schedulerScore'), sortable: false },
@@ -1931,15 +2394,16 @@ const allColumns = computed(() => {
   return c
 })
 
-// Columns that can be toggled (exclude select, name, and actions)
+// Columns that can be toggled (exclude fixed/required columns)
+const REQUIRED_ACCOUNT_COLUMN_KEYS = new Set(['select', 'id', 'name', 'actions'])
 const toggleableColumns = computed(() =>
-  allColumns.value.filter(col => col.key !== 'select' && col.key !== 'name' && col.key !== 'actions')
+  allColumns.value.filter(col => !REQUIRED_ACCOUNT_COLUMN_KEYS.has(col.key))
 )
 
 // Filtered columns based on visibility
 const cols = computed(() =>
   allColumns.value.filter(col =>
-    col.key === 'select' || col.key === 'name' || col.key === 'actions' || !hiddenColumns.has(col.key)
+    REQUIRED_ACCOUNT_COLUMN_KEYS.has(col.key) || !hiddenColumns.has(col.key)
   )
 )
 
@@ -1964,6 +2428,10 @@ const handleEdit = async (a: AccountListItem) => {
   edAcc.value = account
   showEdit.value = true
 }
+const handleEditGroups = async (row: AccountListItem) => {
+  const account = await loadAccountDetails(row)
+  if (account) groupEditAccount.value = account
+}
 const openMenu = (a: Account, e: MouseEvent) => {
   menu.acc = a
   const target = e.currentTarget as HTMLElement
@@ -1974,63 +2442,159 @@ const toggleSelectAllVisible = (event: Event) => {
   const target = event.target as HTMLInputElement
   toggleVisible(target.checked)
 }
+
+const isBulkDeletePreviewConflict = (error: unknown) => {
+  if (!error || typeof error !== 'object') return false
+  const candidate = error as { status?: unknown; code?: unknown; reason?: unknown }
+  if (Number(candidate.status) === 409) return true
+  const code = String(candidate.reason ?? candidate.code ?? '').toUpperCase()
+  return code === 'ACCOUNT_BATCH_DELETE_PREVIEW_EXPIRED' || code === 'ACCOUNT_BATCH_DELETE_PREVIEW_INVALID' || code === 'ACCOUNT_BATCH_DELETE_TARGET_CHANGED'
+}
+
+const closeBulkDeleteFiltered = () => {
+  if (bulkDeleteFilteredPreviewing.value || bulkDeleteFilteredConfirming.value) return
+  showBulkDeleteFilteredDialog.value = false
+  bulkDeleteFilteredPreview.value = null
+  bulkDeleteFilteredFilters.value = null
+  bulkDeleteFilteredPreviewError.value = ''
+}
+
+const previewBulkDeleteFiltered = async () => {
+  if (bulkDeleteFilteredPreviewing.value || bulkDeleteFilteredConfirming.value) return
+  const filters = bulkDeleteFilteredFilters.value ?? buildCurrentBulkAccountFilters()
+  bulkDeleteFilteredFilters.value = { ...filters }
+  bulkDeleteFilteredPreview.value = null
+  bulkDeleteFilteredPreviewing.value = true
+  bulkDeleteFilteredPreviewError.value = ''
+  try {
+    bulkDeleteFilteredPreview.value = await adminAPI.accounts.previewBatchDelete(filters)
+  } catch (error) {
+    bulkDeleteFilteredPreviewError.value = getRequestErrorMessage(
+      error,
+      t('admin.accounts.bulkActions.deleteFilteredPreviewFailed')
+    )
+  } finally {
+    bulkDeleteFilteredPreviewing.value = false
+  }
+}
+
+const openBulkDeleteFiltered = async () => {
+  if (isAnyBulkOperationRunning.value) return
+  showBulkDeleteFilteredDialog.value = true
+  bulkDeleteFilteredPreview.value = null
+  bulkDeleteFilteredPreviewError.value = ''
+  bulkDeleteFilteredFilters.value = { ...buildCurrentBulkAccountFilters() }
+  await previewBulkDeleteFiltered()
+}
+
+const confirmBulkDeleteFiltered = async () => {
+  if (bulkDeleteFilteredConfirming.value) return
+  const preview = bulkDeleteFilteredPreview.value
+  const filters = bulkDeleteFilteredFilters.value
+  if (!preview || !filters) return
+  const matchedCount = Number(preview.matched_count ?? 0)
+  const confirmedCount = Number(preview.confirmed_count ?? 0)
+  if (matchedCount <= 0 || confirmedCount <= 0) return
+
+  bulkDeleteFilteredConfirming.value = true
+  bulkDeleteFilteredPreviewError.value = ''
+  try {
+    const result = await adminAPI.accounts.confirmBatchDelete({
+      filters,
+      filters_hash: preview.filters_hash,
+      preview_token: preview.preview_token,
+      confirmed_hash: preview.confirmed_hash,
+      confirmed_count: confirmedCount
+    })
+    const deletedCount = Number(result.deleted_count ?? confirmedCount)
+    await checkHostedAccountDeleted()
+    bulkDeleteFilteredConfirming.value = false
+    closeBulkDeleteFiltered()
+    clearSelection()
+    appStore.showSuccess(t('admin.accounts.bulkActions.deleteFilteredSuccess', { count: deletedCount }))
+    try {
+      await reload()
+    } catch (reloadError) {
+      console.error('Failed to reload accounts after filtered deletion:', reloadError)
+      appStore.showError(t('admin.accounts.bulkActions.reloadFailed'))
+    }
+  } catch (error) {
+    if (isBulkDeletePreviewConflict(error)) {
+      bulkDeleteFilteredPreviewError.value = t('admin.accounts.bulkActions.deleteFilteredPreviewConflict')
+      appStore.showError(bulkDeleteFilteredPreviewError.value)
+      bulkDeleteFilteredConfirming.value = false
+      await previewBulkDeleteFiltered()
+      return
+    }
+    bulkDeleteFilteredPreviewError.value = getRequestErrorMessage(error, t('common.error'))
+    appStore.showError(bulkDeleteFilteredPreviewError.value)
+  } finally {
+    bulkDeleteFilteredConfirming.value = false
+  }
+}
+
 const handleBulkDelete = async () => {
+  if (isAnyBulkOperationRunning.value || selIds.value.length === 0) return
   const accountIds = [...selIds.value]
   if (!confirm(t('admin.accounts.bulkActions.confirmDelete', { count: accountIds.length }))) return
+
+  bulkDeletingAccounts.value = true
   try {
     const result = await adminAPI.accounts.batchDelete(accountIds)
     if (result.failed > 0) {
+      setSelectedIds(result.failed_ids ?? [])
       appStore.showError(t('admin.accounts.bulkActions.partialSuccess', {
         success: result.success,
         failed: result.failed
       }))
-      setSelectedIds(result.failed_ids?.length ? result.failed_ids : accountIds)
     } else {
-      appStore.showSuccess(t('admin.accounts.bulkActions.deleteSuccess', { count: result.success }))
       clearSelection()
+      appStore.showSuccess(t('admin.accounts.bulkActions.deleteSuccess', { count: result.success }))
     }
     await reload()
   } catch (error) {
     console.error('Failed to bulk delete accounts:', error)
-    appStore.showError(String(error))
+    appStore.showError(getRequestErrorMessage(error, t('common.error')))
+  } finally {
+    bulkDeletingAccounts.value = false
   }
 }
 const handleBulkResetStatus = async () => {
+  if (isAnyBulkOperationRunning.value || selIds.value.length === 0) return
   if (!confirm(t('common.confirm'))) return
+  const accountIds = [...selIds.value]
+  bulkResettingStatus.value = true
   try {
-    const result = await adminAPI.accounts.batchClearError(selIds.value)
+    const result = await adminAPI.accounts.batchClearError(accountIds)
     if (result.failed > 0) {
       appStore.showError(t('admin.accounts.bulkActions.partialSuccess', { success: result.success, failed: result.failed }))
     } else {
       appStore.showSuccess(t('admin.accounts.bulkActions.resetStatusSuccess', { count: result.success }))
       clearSelection()
     }
-    reload()
+    await reload()
   } catch (error) {
     console.error('Failed to bulk reset status:', error)
-    appStore.showError(String(error))
+    appStore.showError(getRequestErrorMessage(error, t('common.error')))
+  } finally {
+    bulkResettingStatus.value = false
   }
 }
-const handleBulkRefreshToken = async () => {
-  if (!confirm(t('common.confirm'))) return
-  const accountIds = [...selIds.value]
-  try {
-    const result = await adminAPI.accounts.batchRefresh(accountIds)
-    if (result.failed > 0) {
-      appStore.showError(t('admin.accounts.bulkActions.partialSuccess', { success: result.success, failed: result.failed }))
-      const failedIds = result.errors?.map(error => error.account_id) ?? []
-      setSelectedIds(failedIds.length > 0 ? failedIds : accountIds)
-    } else {
-      appStore.showSuccess(t('admin.accounts.bulkActions.refreshTokenSuccess', { count: result.success }))
-      clearSelection()
-    }
-    reload()
-  } catch (error) {
-    console.error('Failed to bulk refresh token:', error)
-    appStore.showError(String(error))
+watch(
+  () => progressItems.value.find(item => item.id === 'refresh-token')?.status,
+  (status) => {
+    if (status !== 'error') return
+    const item = progressItems.value.find(item => item.id === 'refresh-token')
+    const failedIds = item?.logs
+      ?.filter(log => log.status === 'error')
+      .map(log => log.accountId)
+      .filter((id): id is number => typeof id === 'number' && Number.isInteger(id) && id > 0) ?? []
+    if (failedIds.length > 0) setSelectedIds(failedIds)
   }
-}
+)
 const handleBulkProbeUpstreamBilling = async () => {
+  if (isAnyBulkOperationRunning.value) return
+
   const accountIDs = [...selIds.value]
   if (accountIDs.length === 0) {
     appStore.showError(t('admin.accounts.upstreamBilling.noEligibleAccounts'))
@@ -2040,34 +2604,108 @@ const handleBulkProbeUpstreamBilling = async () => {
     appStore.showError(t('admin.accounts.upstreamBilling.batchLimit'))
     return
   }
+
+  const progressID = `probe-upstream-billing-${Date.now()}`
+  const progressLabel = t('admin.accounts.bulkActions.probeUpstreamBilling')
+  bulkProbingUpstreamBilling.value = true
   accountIDs.forEach(id => probingUpstreamBilling.add(id))
+  progressItems.value = [{
+    id: progressID,
+    label: progressLabel,
+    status: 'running',
+    processed: 0,
+    total: accountIDs.length,
+    success: 0,
+    failed: 0,
+    logs: accountIDs.map(accountID => ({
+      accountId: accountID,
+      status: 'running',
+      message: progressLabel
+    }))
+  }]
+
   try {
     const results = await adminAPI.accounts.probeUpstreamBillingBatch(accountIDs)
-    let patched = false
-    results.forEach(result => {
-      if (result.snapshot) {
-        patchUpstreamBillingSnapshot(result.account_id, result.snapshot)
-        patched = true
+    const resultsByAccountID = new Map(results.map(result => [result.account_id, result]))
+    let rateMultiplierSortAffected = false
+    accountIDs.forEach(accountID => {
+      const result = resultsByAccountID.get(accountID)
+      if (result?.snapshot && !result.error) {
+        rateMultiplierSortAffected = patchUpstreamBillingSnapshot(accountID, result.snapshot) || rateMultiplierSortAffected
       }
     })
-    if (patched) await refreshAccountsAfterUpstreamBillingProbe()
-    const failed = results.filter(result => result.error).length
+    await refreshAccountsAfterUpstreamBillingProbe(rateMultiplierSortAffected)
+
+    const failed = accountIDs.filter(accountID => {
+      const result = resultsByAccountID.get(accountID)
+      return !result || Boolean(result.error)
+    }).length
+    const success = accountIDs.length - failed
+    const message = failed > 0
+      ? t('admin.accounts.upstreamBilling.batchPartial', { success, failed })
+      : t('admin.accounts.upstreamBilling.batchCompleted', { count: success })
+
+    progressItems.value = [{
+      id: progressID,
+      label: progressLabel,
+      status: failed > 0 ? 'error' : 'success',
+      processed: accountIDs.length,
+      total: accountIDs.length,
+      success,
+      failed,
+      message,
+      logs: accountIDs.map(accountID => {
+        const result = resultsByAccountID.get(accountID)
+        const errorMessage = result?.error || (!result ? t('admin.accounts.upstreamBilling.probeFailed') : '')
+        return {
+          accountId: accountID,
+          status: errorMessage ? 'error' : 'success',
+          message: errorMessage || t('admin.accounts.upstreamBilling.batchCompleted', { count: 1 })
+        }
+      })
+    }]
+
     if (failed > 0) {
-      appStore.showError(t('admin.accounts.upstreamBilling.batchPartial', { success: results.length - failed, failed }))
+      appStore.showError(message)
     } else {
-      appStore.showSuccess(t('admin.accounts.upstreamBilling.batchCompleted', { count: results.length }))
+      appStore.showSuccess(message)
     }
   } catch (error) {
     console.error('Failed to probe upstream billing in batch:', error)
-    appStore.showError(extractApiErrorMessage(error, t('admin.accounts.upstreamBilling.probeFailed')))
+    const message = extractApiErrorMessage(error, t('admin.accounts.upstreamBilling.probeFailed'))
+    progressItems.value = [{
+      id: progressID,
+      label: progressLabel,
+      status: 'error',
+      processed: accountIDs.length,
+      total: accountIDs.length,
+      success: 0,
+      failed: accountIDs.length,
+      message,
+      logs: accountIDs.map(accountID => ({
+        accountId: accountID,
+        status: 'error',
+        message
+      }))
+    }]
+    appStore.showError(message)
   } finally {
     accountIDs.forEach(id => probingUpstreamBilling.delete(id))
+    bulkProbingUpstreamBilling.value = false
   }
 }
-const updateSchedulableInList = (accountIds: number[], schedulable: boolean) => {
+const updateSchedulableInList = async (accountIds: number[], schedulable: boolean) => {
   if (accountIds.length === 0) return
+  if (currentSortIncludesKey('schedulable')) {
+    await reload()
+    return
+  }
   const idSet = new Set(accountIds)
-  accounts.value = accounts.value.map((account) => (idSet.has(account.id) ? { ...account, schedulable } : account))
+  accounts.value
+    .filter((account) => idSet.has(account.id))
+    .forEach((account) => {
+      patchAccountInList({ ...account, schedulable })
+    })
 }
 const normalizeBulkSchedulableResult = (
   result: {
@@ -2130,7 +2768,9 @@ const normalizeBulkSchedulableResult = (
   }
 }
 const handleBulkToggleSchedulable = async (schedulable: boolean) => {
+  if (isAnyBulkOperationRunning.value || selIds.value.length === 0) return
   const accountIds = [...selIds.value]
+  bulkTogglingSchedulable.value = true
   try {
     const result = await adminAPI.accounts.bulkUpdate(accountIds, { schedulable })
     const { successIds, failedIds, successCount, failedCount, hasIds, hasCounts } = normalizeBulkSchedulableResult(result, accountIds)
@@ -2143,7 +2783,7 @@ const handleBulkToggleSchedulable = async (schedulable: boolean) => {
       return
     }
     if (successIds.length > 0) {
-      updateSchedulableInList(successIds, schedulable)
+      await updateSchedulableInList(successIds, schedulable)
     }
     if (successCount > 0 && failedCount === 0) {
       const message = schedulable
@@ -2164,146 +2804,19 @@ const handleBulkToggleSchedulable = async (schedulable: boolean) => {
   } catch (error) {
     console.error('Failed to bulk toggle schedulable:', error)
     appStore.showError(t('common.error'))
-  }
-}
-const buildBulkEditFilterSnapshot = () => {
-  const rawParams = toRaw(params) as Record<string, unknown>
-  const sortOrder: AccountSortOrder = rawParams.sort_order === 'desc' ? 'desc' : 'asc'
-  return {
-    platform: typeof rawParams.platform === 'string' ? rawParams.platform : '',
-    type: typeof rawParams.type === 'string' ? rawParams.type : '',
-    status: typeof rawParams.status === 'string' ? rawParams.status : '',
-    group: typeof rawParams.group === 'string' ? rawParams.group : '',
-    search: typeof rawParams.search === 'string' ? rawParams.search : '',
-    privacy_mode: typeof rawParams.privacy_mode === 'string' ? rawParams.privacy_mode : '',
-    sort_by: typeof rawParams.sort_by === 'string' ? rawParams.sort_by : '',
-    sort_order: sortOrder
-  }
-}
-
-const handleSelectAllResults = async () => {
-  if (selectingAllResults.value || pagination.total === 0) return
-
-  const requestVersion = ++selectionRequestVersion.value
-  const filters = buildBulkEditFilterSnapshot()
-  selectingAllResults.value = true
-  try {
-    const ids = await fetchAllAccountIds(
-      (page, pageSize, requestFilters) => adminAPI.accounts.list(page, pageSize, requestFilters),
-      filters
-    )
-    if (requestVersion !== selectionRequestVersion.value) return
-
-    setSelectedIds(ids)
-    selectedAllResultIDs.value = new Set(ids)
-  } catch (error) {
-    if (requestVersion !== selectionRequestVersion.value) return
-    console.error('Failed to select all account results:', error)
-    appStore.showError(t('admin.accounts.bulkActions.selectAllFailed'))
   } finally {
-    if (requestVersion === selectionRequestVersion.value) {
-      selectingAllResults.value = false
-    }
+    bulkTogglingSchedulable.value = false
   }
-}
-
-const collectSelectionMetadata = (rows: Account[]) => {
-  const selectedPlatforms = Array.from(new Set(rows.map(account => account.platform)))
-  const selectedTypes = Array.from(new Set(rows.map(account => account.type)))
-  return { selectedPlatforms, selectedTypes }
-}
-
-const openBulkEditSelected = () => {
-  bulkEditTarget.value = {
-    mode: 'selected',
-    accountIds: [...selIds.value],
-    selectedPlatforms: [...selPlatforms.value],
-    selectedTypes: [...selTypes.value]
-  }
-  showBulkEdit.value = true
-}
-
-const openBulkEditFiltered = async () => {
-  const filters = buildBulkEditFilterSnapshot()
-  const preview = await adminAPI.accounts.list(1, 100, filters)
-  const { selectedPlatforms, selectedTypes } = collectSelectionMetadata(preview.items)
-  bulkEditTarget.value = {
-    mode: 'filtered',
-    filters,
-    previewCount: preview.total,
-    selectedPlatforms,
-    selectedTypes
-  }
-  showBulkEdit.value = true
-}
-
-const handleBulkUpdated = () => {
-  showBulkEdit.value = false
-  bulkEditTarget.value = null
-  clearSelection()
-  reload()
 }
 const handleDataImported = () => { showImportData.value = false; reload() }
-const ACCOUNT_UNGROUPED_GROUP_QUERY_VALUE = 'ungrouped'
-const ACCOUNT_PRIVACY_MODE_UNSET_QUERY_VALUE = '__unset__'
-const buildAccountQueryFilters = () => ({
-  platform: params.platform || '',
-  type: params.type || '',
-  status: params.status || '',
-  group: params.group || '',
-  privacy_mode: params.privacy_mode || '',
-  search: params.search || '',
-  sort_by: sortState.sort_by,
-  sort_order: sortState.sort_order
-})
-const accountMatchesCurrentFilters = (account: Account) => {
-  const filters = buildAccountQueryFilters()
-  if (filters.platform && account.platform !== filters.platform) return false
-  if (filters.type && account.type !== filters.type) return false
-  if (filters.status) {
-    const now = Date.now()
-    const rateLimitResetAt = account.rate_limit_reset_at ? new Date(account.rate_limit_reset_at).getTime() : Number.NaN
-    const isRateLimited = Number.isFinite(rateLimitResetAt) && rateLimitResetAt > now
-    const tempUnschedUntil = account.temp_unschedulable_until ? new Date(account.temp_unschedulable_until).getTime() : Number.NaN
-    const isTempUnschedulable = Number.isFinite(tempUnschedUntil) && tempUnschedUntil > now
-
-    if (filters.status === 'active') {
-      if (account.status !== 'active' || isRateLimited || isTempUnschedulable || !account.schedulable) return false
-    } else if (filters.status === 'rate_limited') {
-      if (account.status !== 'active' || !isRateLimited || isTempUnschedulable) return false
-    } else if (filters.status === 'temp_unschedulable') {
-      if (account.status !== 'active' || !isTempUnschedulable) return false
-    } else if (filters.status === 'unschedulable') {
-      if (account.status !== 'active' || account.schedulable || isRateLimited || isTempUnschedulable) return false
-    } else if (account.status !== filters.status) {
-      return false
-    }
-  }
-  if (filters.group) {
-    const groupIds = account.group_ids ?? account.groups?.map((group) => group.id) ?? []
-    if (filters.group === ACCOUNT_UNGROUPED_GROUP_QUERY_VALUE) {
-      if (groupIds.length > 0) return false
-    } else if (!groupIds.includes(Number(filters.group))) {
-      return false
-    }
-  }
-  const privacyMode = typeof account.extra?.privacy_mode === 'string' ? account.extra.privacy_mode : ''
-  if (filters.privacy_mode) {
-    if (filters.privacy_mode === ACCOUNT_PRIVACY_MODE_UNSET_QUERY_VALUE) {
-      if (privacyMode.trim() !== '') return false
-    } else if (privacyMode !== filters.privacy_mode) {
-      return false
-    }
-  }
-  const search = String(filters.search || '').trim().toLowerCase()
-  if (search && !account.name.toLowerCase().includes(search)) return false
-  return true
-}
-const mergeRuntimeFields = (oldAccount: Account, updatedAccount: Account): Account => ({
-  ...updatedAccount,
-  current_concurrency: updatedAccount.current_concurrency ?? oldAccount.current_concurrency,
-  current_window_cost: updatedAccount.current_window_cost ?? oldAccount.current_window_cost,
-  active_sessions: updatedAccount.active_sessions ?? oldAccount.active_sessions
+const buildAccountQueryFilters = () => buildAccountListFilters({
+  ...(toRaw(params) as Record<string, unknown>),
+  ...(accountSorts.value.length > 0
+    ? {
+        sort_by: accountSorts.value.map(item => item.key).join(','),
+        sort_order: accountSorts.value.map(item => item.order).join(',')
+      }
+    : {})
 })
 
 const syncPaginationAfterLocalRemoval = () => {
@@ -2320,39 +2833,91 @@ const syncPaginationAfterLocalRemoval = () => {
   hasPendingListSync.value = nextTotal > 0
 }
 
+const ACCOUNT_LOCAL_PATCH_SORT_KEYS = [
+  'name',
+  'status',
+  'schedulable',
+  'usage_7d_remaining',
+  'priority',
+  'rate_multiplier',
+  'last_used_at',
+  'expires_at'
+] as const
+
+const getAccountSortValue = (account: Account, key: string) => {
+  switch (key) {
+    case 'name': return account.name
+    case 'status': return account.status
+    case 'schedulable': return account.schedulable
+    case 'usage_7d_remaining': return buildOpenAIUsageRefreshKey(account)
+    case 'priority': return account.priority
+    case 'rate_multiplier': return account.rate_multiplier
+    case 'last_used_at': return account.last_used_at
+    case 'expires_at': return account.expires_at
+    default: return undefined
+  }
+}
+
+const accountUpdateAffectsCurrentSort = (updatedAccount: Account) => {
+  const currentAccount = accounts.value.find(account => account.id === updatedAccount.id)
+  if (!currentAccount) return false
+  const mergedAccount = mergeRuntimeAccountFields(currentAccount, updatedAccount)
+  return ACCOUNT_LOCAL_PATCH_SORT_KEYS.some((key) => (
+    currentSortIncludesKey(key) && getAccountSortValue(currentAccount, key) !== getAccountSortValue(mergedAccount, key)
+  ))
+}
+
 const patchAccountInList = (updatedAccount: Account) => {
-  const index = accounts.value.findIndex(account => account.id === updatedAccount.id)
-  if (index === -1) return
-  const mergedAccount = mergeRuntimeFields(accounts.value[index], updatedAccount)
-  if (!accountMatchesCurrentFilters(mergedAccount)) {
-    accounts.value = accounts.value.filter(account => account.id !== mergedAccount.id)
+  const nextAccount = updatedAccount.intelligence_status?.history_available === false
+    ? { ...updatedAccount, intelligence_status: preserveIntelligenceHistory(updatedAccount.intelligence_status, accounts.value.find(row => row.id === updatedAccount.id)?.intelligence_status) }
+    : updatedAccount
+  const result = applyAccountUpdateToList(accounts.value, nextAccount, buildAccountQueryFilters())
+  if (!result.updated) return
+
+  accounts.value = result.accounts
+  if (result.removed) {
     syncPaginationAfterLocalRemoval()
-    removeSelectedAccounts([mergedAccount.id])
-    if (menu.acc?.id === mergedAccount.id) {
+    removeSelectedAccounts([updatedAccount.id])
+    if (menu.acc?.id === updatedAccount.id) {
       menu.show = false
       menu.acc = null
     }
     return
   }
-  const nextAccounts = [...accounts.value]
-  nextAccounts[index] = mergedAccount
-  accounts.value = nextAccounts
-  syncAccountRefs(mergedAccount)
+
+  const mergedAccount = result.accounts.find(account => account.id === updatedAccount.id)
+  if (mergedAccount) {
+    syncAccountRefs(mergedAccount)
+  }
 }
 const patchUpstreamBillingSnapshot = (accountID: number, snapshot: UpstreamBillingProbeSnapshot) => {
   const account = accounts.value.find(item => item.id === accountID)
-  if (!account) return
+  const syncedRateMultiplier = snapshot.synced_rate_multiplier
+  const rateMultiplierSortAffected = currentSortIncludesKey('rate_multiplier')
+    && syncedRateMultiplier !== undefined
+    && (!account || syncedRateMultiplier !== account.rate_multiplier)
+  upstreamBillingSnapshotVersion++
   upstreamBillingNow.value = Date.now()
+  if (!account) return rateMultiplierSortAffected
   patchAccountInList({
     ...account,
-    ...(typeof snapshot.synced_rate_multiplier === 'number'
-      ? { rate_multiplier: snapshot.synced_rate_multiplier }
-      : {}),
+    ...(typeof syncedRateMultiplier === 'number' ? { rate_multiplier: syncedRateMultiplier } : {}),
     extra: { ...account.extra, upstream_billing_probe: snapshot }
   })
+  return rateMultiplierSortAffected
 }
-const refreshAccountsAfterUpstreamBillingProbe = async () => {
-  await refreshUpstreamBillingSortedList(true)
+const refreshAccountsAfterUpstreamBillingProbe = async (rateMultiplierSortAffected: boolean) => {
+  if (currentSortIncludesKey('upstream_billing_rate')) {
+    await refreshUpstreamBillingSortedList(true)
+    return
+  }
+  if (rateMultiplierSortAffected) {
+    try {
+      await reload()
+    } catch (error) {
+      console.error('Failed to refresh accounts after upstream billing probe:', error)
+    }
+  }
 }
 const handleProbeUpstreamBilling = async (account: Account) => {
   if (probingUpstreamBilling.has(account.id)) return
@@ -2360,8 +2925,8 @@ const handleProbeUpstreamBilling = async (account: Account) => {
   try {
     const result = await adminAPI.accounts.probeUpstreamBilling(account.id)
     if (result.snapshot) {
-      patchUpstreamBillingSnapshot(account.id, result.snapshot)
-      await refreshAccountsAfterUpstreamBillingProbe()
+      const rateMultiplierSortAffected = patchUpstreamBillingSnapshot(account.id, result.snapshot)
+      await refreshAccountsAfterUpstreamBillingProbe(rateMultiplierSortAffected)
     }
   } catch (error) {
     console.error('Failed to probe upstream billing:', error)
@@ -2370,8 +2935,18 @@ const handleProbeUpstreamBilling = async (account: Account) => {
     probingUpstreamBilling.delete(account.id)
   }
 }
-const handleAccountUpdated = (updatedAccount: Account) => {
+
+const applyUpdatedAccountWithSortAwareness = async (updatedAccount: Account) => {
+  if (accountUpdateAffectsCurrentSort(updatedAccount)) {
+    await reload()
+    return true
+  }
   patchAccountInList(updatedAccount)
+  return false
+}
+
+const handleAccountUpdated = async (updatedAccount: Account) => {
+  await applyUpdatedAccountWithSortAwareness(updatedAccount)
   enterAutoRefreshSilentWindow()
 }
 const syncUpstreamGroup = async (account: AccountListItem) => {
@@ -2401,6 +2976,9 @@ const formatExportTimestamp = () => {
   return `${now.getFullYear()}${pad2(now.getMonth() + 1)}${pad2(now.getDate())}${pad2(now.getHours())}${pad2(now.getMinutes())}${pad2(now.getSeconds())}`
 }
 const openExportDataDialog = () => {
+  showAccountToolsDropdown.value = false
+  showAutoRefreshDropdown.value = false
+  showColumnDropdown.value = false
   includeProxyOnExport.value = true
   showExportDataDialog.value = true
 }
@@ -2442,7 +3020,7 @@ const handleExportData = async () => {
           : t('stepUp.notEnabled')
       )
     } else {
-      appStore.showError(error?.message || t('admin.accounts.dataExportFailed'))
+      appStore.showError(getRequestErrorMessage(error, t('admin.accounts.dataExportFailed')))
     }
   } finally {
     exportingData.value = false
@@ -2497,36 +3075,72 @@ const lastManualRefreshAt = new Map<number, number>()
 const MANUAL_REFRESH_WARN_INTERVAL_MS = 60_000
 
 const handleRefresh = async (a: Account) => {
+  if (refreshingAccountId.value !== null || refreshingUsageWindowAccountId.value !== null || isAnyBulkOperationRunning.value) return
+
   // 只提醒不阻拦：短时间内反复手动刷新可能与后台自动刷新竞争同一份轮换令牌
   const lastAt = lastManualRefreshAt.get(a.id) ?? 0
   if (Date.now() - lastAt < MANUAL_REFRESH_WARN_INTERVAL_MS) {
     appStore.showWarning(t('admin.accounts.refreshTokenFrequentWarning'))
   }
   lastManualRefreshAt.set(a.id, Date.now())
+  refreshingAccountId.value = a.id
   try {
     const result = await adminAPI.accounts.refreshCredentials(a.id)
-    patchAccountInList(result.account)
+    await applyUpdatedAccountWithSortAwareness(result.account)
     enterAutoRefreshSilentWindow()
     if (result.warning) appStore.showWarning(result.message)
-  } catch (error) {
+    else appStore.showSuccess(t('admin.accounts.tokenRefreshed'))
+  } catch (error: unknown) {
     console.error('Failed to refresh credentials:', error)
+    appStore.showError(getRequestErrorMessage(error, t('admin.accounts.failedToRefresh')))
+  } finally {
+    refreshingAccountId.value = null
+    if (menu.acc?.id === a.id) {
+      menu.show = false
+      menu.acc = null
+    }
+  }
+}
+const handleRefreshUsageWindow = async (a: Account) => {
+  if (refreshingUsageWindowAccountId.value !== null || refreshingAccountId.value !== null || isAnyBulkOperationRunning.value) return
+
+  refreshingUsageWindowAccountId.value = a.id
+  try {
+    const usage = await adminAPI.accounts.getUsage(a.id, 'active', { force: true })
+    if (usage?.error) {
+      throw new Error(usage.error)
+    }
+    const updated = await adminAPI.accounts.getById(a.id)
+    await applyUpdatedAccountWithSortAwareness(updated)
+    enterAutoRefreshSilentWindow()
+    usageManualRefreshToken.value += 1
+    appStore.showSuccess(t('admin.accounts.refreshUsageWindowSuccessSingle', { name: a.name }))
+  } catch (error: unknown) {
+    console.error('Failed to refresh usage window:', error)
+    appStore.showError(getRequestErrorMessage(error, t('admin.accounts.refreshUsageWindowFailedSingle')))
+  } finally {
+    refreshingUsageWindowAccountId.value = null
+    if (menu.acc?.id === a.id) {
+      menu.show = false
+      menu.acc = null
+    }
   }
 }
 const handleRecoverState = async (a: Account) => {
   try {
     const updated = await adminAPI.accounts.recoverState(a.id)
-    patchAccountInList(updated)
+    await applyUpdatedAccountWithSortAwareness(updated)
     enterAutoRefreshSilentWindow()
     appStore.showSuccess(t('admin.accounts.recoverStateSuccess'))
   } catch (error: any) {
     console.error('Failed to recover account state:', error)
-    appStore.showError(error?.message || t('admin.accounts.recoverStateFailed'))
+    appStore.showError(getRequestErrorMessage(error, t('admin.accounts.recoverStateFailed')))
   }
 }
 const handleResetQuota = async (a: Account) => {
   try {
     const updated = await adminAPI.accounts.resetAccountQuota(a.id)
-    patchAccountInList(updated)
+    await applyUpdatedAccountWithSortAwareness(updated)
     enterAutoRefreshSilentWindow()
     appStore.showSuccess(t('common.success'))
   } catch (error) {
@@ -2558,7 +3172,7 @@ const privacyResultMessageKey = (account: Account): { type: 'success' | 'error';
 const handleSetPrivacy = async (a: Account) => {
   try {
     const updated = await adminAPI.accounts.setPrivacy(a.id)
-    patchAccountInList(updated)
+    await applyUpdatedAccountWithSortAwareness(updated)
     enterAutoRefreshSilentWindow()
     const result = privacyResultMessageKey(updated)
     if (result.type === 'success') {
@@ -2566,9 +3180,9 @@ const handleSetPrivacy = async (a: Account) => {
     } else {
       appStore.showError(t(result.key))
     }
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error('Failed to set privacy:', error)
-    appStore.showError(error?.response?.data?.message || t('admin.accounts.privacyFailed'))
+    appStore.showError(getRequestErrorMessage(error, t('admin.accounts.privacyFailed')))
   }
 }
 const onRevertFallback = async (a: Account) => {
@@ -2606,7 +3220,7 @@ const handleToggleSchedulable = async (a: Account) => {
   togglingSchedulable.value = a.id
   try {
     const updated = await adminAPI.accounts.setSchedulable(a.id, nextSchedulable)
-    updateSchedulableInList([a.id], updated?.schedulable ?? nextSchedulable)
+    await applyUpdatedAccountWithSortAwareness(updated ?? { ...a, schedulable: nextSchedulable })
     enterAutoRefreshSilentWindow()
   } catch (error) {
     console.error('Failed to toggle schedulable:', error)
@@ -2619,7 +3233,7 @@ const handleShowTempUnsched = (a: Account) => { tempUnschedAcc.value = a; showTe
 const handleTempUnschedReset = async (updated: Account) => {
   showTempUnsched.value = false
   tempUnschedAcc.value = null
-  patchAccountInList(updated)
+  await applyUpdatedAccountWithSortAwareness(updated)
   enterAutoRefreshSilentWindow()
 }
 const formatExpiresAt = (value: number | null) => {
@@ -2648,15 +3262,10 @@ const proxyExpiryText = (p: AccountProxy): string => {
   return params ? t(key, params) : t(key)
 }
 
-// 表格滚动时关闭行操作菜单，并让顶部工具菜单继续贴紧触发按钮。
+// 表格滚动时关闭行操作菜单。
 const handleScroll = (event: Event) => {
   if (event.target instanceof Element && event.target.closest('.action-menu-content')) return
   menu.show = false
-  if (showAccountToolsDropdown.value) updateAccountToolsDropdownPosition()
-}
-
-const handleViewportResize = () => {
-  if (showAccountToolsDropdown.value) updateAccountToolsDropdownPosition()
 }
 
 // 点击外部关闭顶部下拉菜单
@@ -2667,6 +3276,9 @@ const handleClickOutside = (event: MouseEvent) => {
   }
   if (autoRefreshDropdownRef.value && !autoRefreshDropdownRef.value.contains(target)) {
     showAutoRefreshDropdown.value = false
+  }
+  if (columnDropdownRef.value && !columnDropdownRef.value.contains(target)) {
+    showColumnDropdown.value = false
   }
 }
 
@@ -2685,7 +3297,7 @@ onMounted(async () => {
   }
 
   load()
-  loadUpstreamBillingProbeGlobalState()
+  loadUpstreamBillingProbeEnabled()
   const [, groupsResult] = await Promise.allSettled([
     loadProxies(),
     adminAPI.groups.getAll()
@@ -2696,7 +3308,6 @@ onMounted(async () => {
     console.error('Failed to load groups:', groupsResult.reason)
   }
   window.addEventListener('scroll', handleScroll, true)
-  window.addEventListener('resize', handleViewportResize)
   document.addEventListener('click', handleClickOutside)
 
   if (autoRefreshEnabled.value) {
@@ -2715,7 +3326,6 @@ onUnmounted(() => {
   }
   pendingUsageBatchIds.clear()
   window.removeEventListener('scroll', handleScroll, true)
-  window.removeEventListener('resize', handleViewportResize)
   document.removeEventListener('click', handleClickOutside)
   if (desktopViewportMediaQuery && desktopViewportListener) {
     if (typeof desktopViewportMediaQuery.removeEventListener === 'function') {
@@ -2734,7 +3344,7 @@ onUnmounted(() => {
   @apply flex w-full items-center gap-3 rounded-md px-3 py-2 text-sm text-gray-700 transition-colors hover:bg-gray-100 dark:text-gray-200 dark:hover:bg-dark-700;
 }
 
-.account-tools-menu-icon {
-  @apply inline-flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-md;
+.account-tools-menu-item {
+  @apply grid w-full grid-cols-[1rem_minmax(0,1fr)] items-center gap-2 px-4 py-2 text-left text-sm hover:bg-gray-100 dark:hover:bg-dark-700;
 }
 </style>

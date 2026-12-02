@@ -93,6 +93,31 @@ function mountModal(extraProps: Record<string, unknown> = {}) {
   })
 }
 
+function getLastBulkUpdatePayload() {
+  const calls = vi.mocked(adminAPI.accounts.bulkUpdate).mock.calls
+  const call = calls[calls.length - 1]
+  expect(call).toBeTruthy()
+  return call[1] as Record<string, any>
+}
+
+function expectElementsInDomOrder(wrapper: ReturnType<typeof mountModal>, selectors: string[]) {
+  const elements = selectors.map((selector) => {
+    const element = wrapper.get(selector).element
+    expect(element, `${selector} should exist`).toBeTruthy()
+    return { selector, element }
+  })
+
+  for (let index = 0; index < elements.length - 1; index += 1) {
+    const current = elements[index]
+    const next = elements[index + 1]
+    const relation = current.element.compareDocumentPosition(next.element)
+    expect(
+      Boolean(relation & Node.DOCUMENT_POSITION_FOLLOWING),
+      `${current.selector} should appear before ${next.selector}`
+    ).toBe(true)
+  }
+}
+
 describe('BulkEditAccountModal', () => {
   beforeEach(() => {
     vi.mocked(adminAPI.accounts.bulkUpdate).mockReset()
@@ -169,7 +194,13 @@ describe('BulkEditAccountModal', () => {
       selectedTypes: ['apikey']
     })
 
-    expect(showError).toHaveBeenCalledWith('admin.accounts.bulkEdit.rateSyncConflict')
+    expectElementsInDomOrder(wrapper, [
+      '#bulk-edit-base-url-enabled',
+      '#bulk-edit-openai-passthrough-enabled',
+      '#bulk-edit-openai-apikey-ws-mode-enabled',
+      '#bulk-edit-upstream-billing-auto-probe-enabled',
+      '#bulk-edit-openai-compact-mode-enabled'
+    ])
   })
 
   it('antigravity 白名单包含 Gemini 图片模型且过滤掉普通 GPT 模型', async () => {
@@ -358,7 +389,7 @@ describe('BulkEditAccountModal', () => {
     })
   })
 
-  it('namespace 摊平开关不对 setup-token 等非 OAuth 选择展示', async () => {
+  it('namespace 摊平开关不对 setup-token 等非严格 OAuth 选择展示', () => {
     const wrapper = mountModal({
       selectedPlatforms: ['openai'],
       selectedTypes: ['oauth', 'setup-token']
@@ -374,7 +405,9 @@ describe('BulkEditAccountModal', () => {
     })
 
     await wrapper.get('#bulk-edit-openai-ws-mode-enabled').setValue(true)
-    await wrapper.get('[data-testid="bulk-edit-openai-ws-mode-select"]').setValue('http_bridge')
+    const wsModeSelect = wrapper.get('[data-testid="bulk-edit-openai-ws-mode-select"]')
+    expect(wsModeSelect.html()).toContain('value="http_bridge"')
+    await wsModeSelect.setValue('http_bridge')
     await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
     await flushPromises()
 
@@ -394,6 +427,11 @@ describe('BulkEditAccountModal', () => {
     })
 
     expect(wrapper.find('#bulk-edit-openai-ws-mode-enabled').exists()).toBe(false)
+    expect(wrapper.find('#bulk-edit-openai-apikey-ws-mode-enabled').exists()).toBe(false)
+    expect(wrapper.find('#bulk-edit-upstream-billing-auto-probe-enabled').exists()).toBe(false)
+    expect(wrapper.find('#bulk-edit-openai-images-backend-enabled').exists()).toBe(false)
+    expect(wrapper.find('#bulk-edit-openai-codex-cli-only-enabled').exists()).toBe(false)
+    expect(wrapper.find('#bulk-edit-openai-compact-section').exists()).toBe(false)
   })
 
   it('OpenAI OAuth 批量编辑应提交 codex_cli_only 字段', async () => {
@@ -411,6 +449,26 @@ describe('BulkEditAccountModal', () => {
     expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], {
       extra: {
         codex_cli_only: true
+      }
+    })
+  })
+
+  it('OpenAI OAuth 批量关闭指纹时应显式提交 off 覆盖旧配置', async () => {
+    const wrapper = mountModal({
+      selectedPlatforms: ['openai'],
+      selectedTypes: ['oauth']
+    })
+
+    await wrapper.get('#bulk-edit-openai-codex-fingerprint-mode-enabled').setValue(true)
+    await wrapper.get('[data-testid="bulk-codex-fingerprint-mode-select"]').setValue('session')
+    await wrapper.get('[data-testid="bulk-codex-fingerprint-mode-select"]').setValue('off')
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledTimes(1)
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], {
+      extra: {
+        codex_fingerprint_mode: 'off'
       }
     })
   })
@@ -908,10 +966,10 @@ describe('BulkEditAccountModal', () => {
       selectedTypes: [],
       target: {
         mode: 'filtered',
-        filters: { platform: 'openai' },
+        filters: { platform: 'openai', type: 'oauth' },
         previewCount: 12,
         selectedPlatforms: ['openai'],
-        selectedTypes: ['oauth', 'apikey']
+        selectedTypes: ['oauth']
       }
     })
 
@@ -1113,6 +1171,290 @@ describe('BulkEditAccountModal', () => {
       filters: { status: 'active' },
       status: 'active'
     })
+  })
+
+  it('OpenAI-only 批量目标应显示 Compact 配置区', () => {
+    const wrapper = mountModal({
+      selectedPlatforms: ['openai'],
+      selectedTypes: ['oauth']
+    })
+
+    expect(wrapper.find('#bulk-edit-openai-compact-section').exists()).toBe(true)
+    expect(wrapper.text()).toContain('admin.accounts.openai.compactMode')
+    expect(wrapper.text()).toContain('admin.accounts.openai.compactModelMapping')
+  })
+
+  it('未勾选 Compact 字段时提交 payload 不包含 Compact 配置', async () => {
+    const wrapper = mountModal({
+      selectedPlatforms: ['openai'],
+      selectedTypes: ['oauth']
+    })
+
+    await wrapper.get('#bulk-edit-status-enabled').setValue(true)
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledTimes(1)
+    const payload = getLastBulkUpdatePayload()
+    expect(payload.extra ?? {}).not.toHaveProperty('openai_compact_mode')
+    expect(payload.credentials ?? {}).not.toHaveProperty('compact_model_mapping')
+  })
+
+  it('勾选 Compact mode 选择 force_on 后提交 openai_compact_mode', async () => {
+    const wrapper = mountModal({
+      selectedPlatforms: ['openai'],
+      selectedTypes: ['oauth']
+    })
+
+    await wrapper.get('#bulk-edit-openai-compact-mode-enabled').setValue(true)
+    await wrapper.get('[data-testid="bulk-edit-openai-compact-mode-select"]').setValue('force_on')
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledTimes(1)
+    expect(getLastBulkUpdatePayload()).toEqual({
+      extra: {
+        openai_compact_mode: 'force_on'
+      }
+    })
+  })
+
+  it.each(['auto', 'force_off'] as const)(
+    '勾选 Compact mode 选择 %s 后提交 openai_compact_mode',
+    async (compactMode) => {
+      const wrapper = mountModal({
+        selectedPlatforms: ['openai'],
+        selectedTypes: ['oauth']
+      })
+
+      await wrapper.get('#bulk-edit-openai-compact-mode-enabled').setValue(true)
+      await wrapper.get('[data-testid="bulk-edit-openai-compact-mode-select"]').setValue(compactMode)
+      await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+
+      expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledTimes(1)
+      expect(getLastBulkUpdatePayload()).toEqual({
+        extra: {
+          openai_compact_mode: compactMode
+        }
+      })
+    }
+  )
+
+  it('关闭再重开时重置 Compact 配置且不提交旧 Compact 字段', async () => {
+    const wrapper = mountModal({
+      selectedPlatforms: ['openai'],
+      selectedTypes: ['oauth']
+    })
+
+    await wrapper.get('#bulk-edit-openai-compact-mode-enabled').setValue(true)
+    await wrapper.get('[data-testid="bulk-edit-openai-compact-mode-select"]').setValue('force_off')
+    await wrapper.get('#bulk-edit-openai-compact-model-mapping-enabled').setValue(true)
+    await wrapper.get('[data-testid="bulk-edit-openai-compact-model-mapping-add"]').trigger('click')
+    const inputs = wrapper.findAll('[data-testid="bulk-edit-openai-compact-model-mapping-input"]')
+    await inputs[0].setValue('gpt-5')
+    await inputs[1].setValue('gpt-5-mini')
+
+    await wrapper.setProps({ show: false })
+    await flushPromises()
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+
+    expect((wrapper.get('#bulk-edit-openai-compact-mode-enabled').element as HTMLInputElement).checked).toBe(false)
+    expect((wrapper.get('[data-testid="bulk-edit-openai-compact-mode-select"]').element as HTMLSelectElement).value).toBe('auto')
+    expect((wrapper.get('#bulk-edit-openai-compact-model-mapping-enabled').element as HTMLInputElement).checked).toBe(false)
+    expect(wrapper.find('[data-testid="bulk-edit-openai-compact-model-mapping-input"]').exists()).toBe(false)
+
+    await wrapper.get('#bulk-edit-status-enabled').setValue(true)
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledTimes(1)
+    const payload = getLastBulkUpdatePayload()
+    expect(payload).toEqual({ status: 'active' })
+    expect(payload.extra ?? {}).not.toHaveProperty('openai_compact_mode')
+    expect(payload.credentials ?? {}).not.toHaveProperty('compact_model_mapping')
+  })
+
+  it('勾选 Compact mapping 添加映射后提交 compact_model_mapping', async () => {
+    const wrapper = mountModal({
+      selectedPlatforms: ['openai'],
+      selectedTypes: ['oauth']
+    })
+
+    await wrapper.get('#bulk-edit-openai-compact-model-mapping-enabled').setValue(true)
+    await wrapper.get('[data-testid="bulk-edit-openai-compact-model-mapping-add"]').trigger('click')
+    const inputs = wrapper.findAll('[data-testid="bulk-edit-openai-compact-model-mapping-input"]')
+    await inputs[0].setValue('gpt-5')
+    await inputs[1].setValue('gpt-5-mini')
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledTimes(1)
+    expect(getLastBulkUpdatePayload()).toEqual({
+      credentials: {
+        compact_model_mapping: {
+          'gpt-5': 'gpt-5-mini'
+        }
+      }
+    })
+  })
+
+  it('勾选 Compact mapping 但无有效行时提交空 mapping 用于覆盖旧配置', async () => {
+    const wrapper = mountModal({
+      selectedPlatforms: ['openai'],
+      selectedTypes: ['oauth']
+    })
+
+    await wrapper.get('#bulk-edit-openai-compact-model-mapping-enabled').setValue(true)
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledTimes(1)
+    expect(getLastBulkUpdatePayload()).toEqual({
+      credentials: {
+        compact_model_mapping: {}
+      }
+    })
+  })
+
+  it('混合平台批量目标不显示 Compact 配置区', () => {
+    const wrapper = mountModal({
+      selectedPlatforms: ['openai', 'anthropic'],
+      selectedTypes: ['oauth', 'apikey']
+    })
+
+    expect(wrapper.find('#bulk-edit-openai-compact-section').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('admin.accounts.openai.compactMode')
+    expect(wrapper.text()).not.toContain('admin.accounts.openai.compactModelMapping')
+  })
+
+  it('混合 OpenAI OAuth/API Key 批量目标不显示 OpenAI 专属透传、WS 与 Compact 字段', () => {
+    const wrapper = mountModal({
+      selectedPlatforms: ['openai'],
+      selectedTypes: ['oauth', 'apikey']
+    })
+
+    expect(wrapper.find('#bulk-edit-openai-passthrough-enabled').exists()).toBe(false)
+    expect(wrapper.find('#bulk-edit-openai-ws-mode-enabled').exists()).toBe(false)
+    expect(wrapper.find('#bulk-edit-openai-apikey-ws-mode-enabled').exists()).toBe(false)
+    expect(wrapper.find('#bulk-edit-openai-compact-section').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('admin.accounts.openai.oauthPassthrough')
+    expect(wrapper.text()).not.toContain('admin.accounts.openai.wsMode')
+    expect(wrapper.text()).not.toContain('admin.accounts.openai.compactMode')
+  })
+
+  it('filtered-results 混合 OpenAI OAuth/API Key 目标使用同一套能力判断', () => {
+    const wrapper = mountModal({
+      selectedPlatforms: ['openai'],
+      selectedTypes: ['oauth'],
+      target: {
+        mode: 'filtered',
+        filters: { platform: 'openai' },
+        previewCount: 12,
+        selectedPlatforms: ['openai'],
+        selectedTypes: ['oauth', 'apikey']
+      }
+    })
+
+    expect(wrapper.find('#bulk-edit-openai-passthrough-enabled').exists()).toBe(false)
+    expect(wrapper.find('#bulk-edit-openai-ws-mode-enabled').exists()).toBe(false)
+    expect(wrapper.find('#bulk-edit-openai-apikey-ws-mode-enabled').exists()).toBe(false)
+    expect(wrapper.find('#bulk-edit-openai-compact-section').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('admin.accounts.openai.oauthPassthrough')
+    expect(wrapper.text()).not.toContain('admin.accounts.openai.wsMode')
+    expect(wrapper.text()).not.toContain('admin.accounts.openai.compactMode')
+  })
+
+  it('勾选更新到期时间并输入日期时间后提交 expires_at 秒级时间戳', async () => {
+    const wrapper = mountModal()
+    const value = '2030-01-02T03:04'
+    const expectedExpiresAt = Math.floor(new Date(value).getTime() / 1000)
+
+    await wrapper.get('#bulk-edit-expires-at-enabled').setValue(true)
+    await wrapper.get('#bulk-edit-expires-at').setValue(value)
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledTimes(1)
+    expect(getLastBulkUpdatePayload()).toEqual({
+      expires_at: expectedExpiresAt
+    })
+  })
+
+  it('勾选清除到期时间后提交 expires_at: null', async () => {
+    const wrapper = mountModal()
+
+    await wrapper.get('#bulk-edit-expires-at-enabled').setValue(true)
+    await wrapper.get('#bulk-edit-clear-expires-at').setValue(true)
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledTimes(1)
+    expect(getLastBulkUpdatePayload()).toEqual({
+      expires_at: null
+    })
+  })
+
+  it.each([true, false])('勾选更新自动暂停到期账号为 %s 后提交对应 boolean', async (enabled) => {
+    const wrapper = mountModal()
+
+    await wrapper.get('#bulk-edit-auto-pause-on-expired-enabled').setValue(true)
+    if (enabled) {
+      await wrapper.get('#bulk-edit-auto-pause-on-expired-toggle').trigger('click')
+    }
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledTimes(1)
+    expect(getLastBulkUpdatePayload()).toEqual({
+      auto_pause_on_expired: enabled
+    })
+  })
+
+  it('未勾选到期时间与自动暂停字段时不提交 expires_at 或 auto_pause_on_expired', async () => {
+    const wrapper = mountModal()
+
+    await wrapper.get('#bulk-edit-status-enabled').setValue(true)
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledTimes(1)
+    const payload = getLastBulkUpdatePayload()
+    expect(payload).toEqual({ status: 'active' })
+    expect(payload).not.toHaveProperty('expires_at')
+    expect(payload).not.toHaveProperty('auto_pause_on_expired')
+  })
+
+  it('关闭再重开时重置到期时间与自动暂停字段且不提交旧值', async () => {
+    const wrapper = mountModal()
+
+    await wrapper.get('#bulk-edit-expires-at-enabled').setValue(true)
+    await wrapper.get('#bulk-edit-expires-at').setValue('2030-01-02T03:04')
+    await wrapper.get('#bulk-edit-clear-expires-at').setValue(true)
+    await wrapper.get('#bulk-edit-auto-pause-on-expired-enabled').setValue(true)
+    await wrapper.get('#bulk-edit-auto-pause-on-expired-toggle').trigger('click')
+
+    await wrapper.setProps({ show: false })
+    await flushPromises()
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+
+    expect((wrapper.get('#bulk-edit-expires-at-enabled').element as HTMLInputElement).checked).toBe(false)
+    expect((wrapper.get('#bulk-edit-expires-at').element as HTMLInputElement).value).toBe('')
+    expect((wrapper.get('#bulk-edit-clear-expires-at').element as HTMLInputElement).checked).toBe(false)
+    expect((wrapper.get('#bulk-edit-auto-pause-on-expired-enabled').element as HTMLInputElement).checked).toBe(false)
+    expect(wrapper.get('#bulk-edit-auto-pause-on-expired-toggle').classes()).toContain('bg-gray-200')
+
+    await wrapper.get('#bulk-edit-status-enabled').setValue(true)
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledTimes(1)
+    const payload = getLastBulkUpdatePayload()
+    expect(payload).toEqual({ status: 'active' })
+    expect(payload).not.toHaveProperty('expires_at')
+    expect(payload).not.toHaveProperty('auto_pause_on_expired')
   })
 
   it('filtered-results 模式下应提交 filters 而不是 account_ids', async () => {

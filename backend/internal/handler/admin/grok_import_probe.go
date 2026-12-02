@@ -231,5 +231,10 @@ func ProvideAccountHandler(
 	)
 	handler.grokImportProber = grokQuotaService
 	handler.cfg = cfg
+	handler.proxyResolver = proxyResolver
+	handler.SetSettingService(settingService)
+	if cfg != nil {
+		handler.SetAccountBatchDeleteSecret(cfg.JWT.Secret)
+	}
 	return handler
 }
