@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -23,8 +24,9 @@ type scopedUserResponseService struct {
 }
 
 func (*scopedUserResponseService) user() *service.User {
+	windowStart := time.Now().Add(-time.Hour)
 	return &service.User{ID: 7, Email: "user@example.com", Notes: "内部备注", Balance: 123,
-		APIKeys: []service.APIKey{{Key: "内部密钥"}}, Subscriptions: []service.UserSubscription{{ID: 8, DailyUsageUSD: 10}}}
+		APIKeys: []service.APIKey{{Key: "内部密钥"}}, Subscriptions: []service.UserSubscription{{ID: 8, DailyWindowStart: &windowStart, DailyUsageUSD: 10}}}
 }
 func (s *scopedUserResponseService) ListUsers(_ context.Context, _, _ int, filters service.UserListFilters, _, _ string) ([]service.User, int64, error) {
 	s.filters = filters

@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 	"github.com/stretchr/testify/require"
 )
@@ -39,6 +40,9 @@ func newMidnightTestSub(dailyWindowStart time.Time, base time.Time) *UserSubscri
 		ExpiresAt:        base.AddDate(0, 0, 30),
 		DailyUsageUSD:    43.34,
 		DailyWindowStart: &start,
+		Group: &Group{Extra: domain.GroupExtra{Subscription: &domain.GroupSubscriptionExtra{
+			ResetType: domain.SubscriptionResetTypeCalendar,
+		}}},
 	}
 }
 

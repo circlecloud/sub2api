@@ -1,6 +1,9 @@
 package dto
 
 import (
+	"encoding/json"
+	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
@@ -26,6 +29,26 @@ func TestUserSubscriptionFromService_ZeroesUsageForInactiveWindows(t *testing.T)
 	require.Zero(t, out.DailyUsageUSD)
 	require.Equal(t, 9.5, out.WeeklyUsageUSD)
 	require.Zero(t, out.MonthlyUsageUSD)
+}
+
+func TestUserSubscriptionFromService_ExposesAuthoritativeResetTimes(t *testing.T) {
+	windowStart := time.Date(2026, time.March, 7, 15, 30, 0, 0, time.UTC)
+	out := UserSubscriptionFromService(&service.UserSubscription{
+		ID:                 1,
+		UserID:             2,
+		GroupID:            3,
+		Status:             service.SubscriptionStatusActive,
+		StartsAt:           windowStart.Add(-7 * 24 * time.Hour),
+		ExpiresAt:          windowStart.Add(60 * 24 * time.Hour),
+		DailyWindowStart:   &windowStart,
+		WeeklyWindowStart:  &windowStart,
+		MonthlyWindowStart: &windowStart,
+	})
+
+	require.NotNil(t, out)
+	require.Equal(t, windowStart.Add(24*time.Hour), *out.DailyResetTime)
+	require.Equal(t, windowStart.Add(7*24*time.Hour), *out.WeeklyResetTime)
+	require.Equal(t, windowStart.Add(30*24*time.Hour), *out.MonthlyResetTime)
 }
 
 func TestResetQuotaResultFromService_UsesUserSubscriptionDTOAndKeepsNote(t *testing.T) {

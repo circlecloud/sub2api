@@ -202,7 +202,7 @@
               >
                 {{
                   t('userSubscriptions.resetIn', {
-                    time: formatResetTime(subscription.weekly_window_start, 168)
+                    time: formatResetTime(subscription, 'weekly')
                   })
                 }}
               </p>
@@ -243,7 +243,7 @@
               >
                 {{
                   t('userSubscriptions.resetIn', {
-                    time: formatResetTime(subscription.monthly_window_start, 720)
+                    time: formatResetTime(subscription, 'monthly')
                   })
                 }}
               </p>
@@ -444,8 +444,10 @@ import { platformBorderClass, platformBadgeClass, platformButtonClass, platformL
 import {
   getExpirationDateRelation,
   getRemainingDurationParts,
+  getSubscriptionResetTime,
   isOneTimeDailyQuota,
-  type RemainingDurationParts
+  type RemainingDurationParts,
+  type SubscriptionResetPeriod
 } from '@/utils/subscriptionQuota'
 import { getSubscriptionRemainingParts } from '@/utils/subscriptionTime'
 
@@ -676,17 +678,18 @@ function formatDailyUsageWindow(subscription: UserSubscription): string {
   }
 
   return t('userSubscriptions.resetIn', {
-    time: formatResetTime(subscription.daily_window_start, 24)
+    time: formatResetTime(subscription, 'daily')
   })
 }
 
-function formatResetTime(windowStart: string | null, windowHours: number): string {
-  if (!windowStart) return t('userSubscriptions.windowNotActive')
+function formatResetTime(
+  subscription: UserSubscription,
+  period: SubscriptionResetPeriod
+): string {
+  const resetTime = getSubscriptionResetTime(subscription, period)
+  if (!resetTime) return t('userSubscriptions.windowNotActive')
 
-  const start = new Date(windowStart)
-  const end = new Date(start.getTime() + windowHours * 60 * 60 * 1000)
-  const parts = getRemainingDurationParts(end)
-
+  const parts = getRemainingDurationParts(resetTime)
   return parts ? formatDurationParts(parts) : t('userSubscriptions.windowNotActive')
 }
 

@@ -126,6 +126,10 @@ type Group struct {
 	MaxReasoningEffortOverLimit string
 	// ReasoningEffortMappings rewrites explicit request values before applying the ceiling.
 	ReasoningEffortMappings []ReasoningEffortMapping
+	// Extra stores extensible group settings. SubscriptionConcurrency remains a
+	// compatibility shadow of Extra.Subscription.Concurrency.
+	Extra                   domain.GroupExtra
+	SubscriptionConcurrency int
 
 	// 分组利润控制（五个 token 计费平台可启用）。
 	// 调度准入条件：账号倍率 U 满足 U <= D*(1-margin-buffer)，
@@ -156,6 +160,41 @@ func (g *Group) IsActive() bool {
 
 func (g *Group) IsSubscriptionType() bool {
 	return g.SubscriptionType == SubscriptionTypeSubscription
+}
+
+func (g *Group) NormalizeExtra() {
+	if g == nil {
+		return
+	}
+	g.Extra = g.Extra.Normalized(g.SubscriptionConcurrency)
+	g.SubscriptionConcurrency = g.SubscriptionConcurrencyValue()
+}
+
+func (g *Group) SubscriptionResetType() domain.SubscriptionResetType {
+	if g == nil {
+		return domain.SubscriptionResetTypeRequest
+	}
+	normalized := g.Extra.Normalized(g.SubscriptionConcurrency)
+	return normalized.Subscription.ResetType
+}
+
+func (g *Group) SubscriptionConcurrencyValue() int {
+	if g == nil {
+		return 0
+	}
+	normalized := g.Extra.Normalized(g.SubscriptionConcurrency)
+	return *normalized.Subscription.Concurrency
+}
+
+func (g *Group) SetSubscriptionConcurrency(value int) {
+	if g == nil {
+		return
+	}
+	g.SubscriptionConcurrency = value
+	if g.Extra.Subscription == nil {
+		g.Extra.Subscription = &domain.GroupSubscriptionExtra{}
+	}
+	g.Extra.Subscription.Concurrency = &value
 }
 
 func (g *Group) HasDailyLimit() bool {

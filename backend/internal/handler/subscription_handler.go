@@ -1,6 +1,8 @@
 package handler
 
 import (
+	"strconv"
+
 	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -190,3 +192,59 @@ func (h *SubscriptionHandler) GetSummary(c *gin.Context) {
 	response.Success(c, summary)
 }
 
+// ResetQuota handles user-initiated quota reset by consuming subscription days
+// POST /api/v1/subscriptions/reset-quota
+func (h *SubscriptionHandler) ResetQuota(c *gin.Context) {
+	subject, ok := middleware2.GetAuthSubjectFromContext(c)
+	if !ok {
+		response.Unauthorized(c, "User not found in context")
+		return
+	}
+
+	var req struct {
+		GroupID int64 `json:"group_id" binding:"required"`
+		PlanID  int64 `json:"plan_id" binding:"required"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, "Invalid request body")
+		return
+	}
+
+	result, err := h.subscriptionService.UserResetQuotaByPlan(c.Request.Context(), subject.UserID, req.GroupID, req.PlanID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+
+	response.Success(c, dto.ResetQuotaResultFromService(result))
+}
+
+// GetResetOptions handles querying available reset options for a subscription
+// GET /api/v1/subscriptions/reset-options?group_id=123
+func (h *SubscriptionHandler) GetResetOptions(c *gin.Context) {
+	subject, ok := middleware2.GetAuthSubjectFromContext(c)
+	if !ok {
+		response.Unauthorized(c, "User not found in context")
+		return
+	}
+
+	groupIDStr := c.Query("group_id")
+	if groupIDStr == "" {
+		response.BadRequest(c, "group_id is required")
+		return
+	}
+
+	groupID, err := strconv.ParseInt(groupIDStr, 10, 64)
+	if err != nil {
+		response.BadRequest(c, "invalid group_id")
+		return
+	}
+
+	options, err := h.subscriptionService.GetResetOptions(c.Request.Context(), subject.UserID, groupID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+
+	response.Success(c, options)
+}

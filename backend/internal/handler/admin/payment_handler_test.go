@@ -64,9 +64,16 @@ func TestAdminSubscriptionPlansForResponseIncludesCompositeGroupInfo(t *testing.
 			Features:     "OpenAI\nClaude\nGemini\nGrok",
 			ProductName:  "Sub2API",
 			ForSale:      true,
+			ResetEnabled: true,
 			SortOrder:    1,
 			CreatedAt:    now,
 			UpdatedAt:    now,
+		},
+		{
+			ID:           12,
+			GroupID:      7,
+			Name:         "All models without reset",
+			ResetEnabled: false,
 		},
 	}
 	groupInfo := map[int64]service.PlanGroupInfo{
@@ -100,6 +107,12 @@ func TestAdminSubscriptionPlansForResponseIncludesCompositeGroupInfo(t *testing.
 	// 静默清空套餐货币（PlanEditDialog 回传空串 → SetCurrency("")）。
 	if got[0].Currency != "CNY" {
 		t.Fatalf("expected currency to be preserved, got %q", got[0].Currency)
+	}
+	if !got[0].ResetEnabled {
+		t.Fatal("expected reset_enabled=true to be preserved")
+	}
+	if got[1].ResetEnabled {
+		t.Fatal("expected reset_enabled=false to be preserved")
 	}
 	if !got[0].CreatedAt.Equal(now) || !got[0].UpdatedAt.Equal(now) {
 		t.Fatalf("expected created_at/updated_at to be preserved, got %v / %v", got[0].CreatedAt, got[0].UpdatedAt)

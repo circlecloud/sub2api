@@ -3,6 +3,7 @@ package service
 import (
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 )
 
@@ -104,26 +105,22 @@ func (s *UserSubscription) NeedsDailyResetAt(now time.Time) bool {
 	return ok
 }
 
-func (s *UserSubscription) NeedsWeeklyReset() bool {
-	return s.NeedsWeeklyResetAt(time.Now())
-}
-
+func (s *UserSubscription) NeedsWeeklyReset() bool { return s.NeedsWeeklyResetAt(time.Now()) }
 func (s *UserSubscription) NeedsWeeklyResetAt(now time.Time) bool {
-	if s.WeeklyWindowStart == nil {
-		return false
-	}
-	return !now.Before(s.WeeklyWindowStart.Add(7 * 24 * time.Hour))
+	_, ok := s.automaticWeeklyWindowStartAt(now)
+	return ok
 }
-
-func (s *UserSubscription) NeedsMonthlyReset() bool {
-	return s.NeedsMonthlyResetAt(time.Now())
-}
-
+func (s *UserSubscription) NeedsMonthlyReset() bool { return s.NeedsMonthlyResetAt(time.Now()) }
 func (s *UserSubscription) NeedsMonthlyResetAt(now time.Time) bool {
-	if s.MonthlyWindowStart == nil {
-		return false
+	_, ok := s.automaticMonthlyWindowStartAt(now)
+	return ok
+}
+
+func (s *UserSubscription) resetType() domain.SubscriptionResetType {
+	if s != nil && s.Group != nil {
+		return s.Group.SubscriptionResetType()
 	}
-	return !now.Before(s.MonthlyWindowStart.Add(30 * 24 * time.Hour))
+	return domain.SubscriptionResetTypeRequest
 }
 
 func (s *UserSubscription) canAutomaticallyResetDailyAt(now time.Time) bool {
@@ -131,41 +128,93 @@ func (s *UserSubscription) canAutomaticallyResetDailyAt(now time.Time) bool {
 	return ok
 }
 
-// automaticDailyWindowStartAt 计算日窗口按“配置时区日历日”对齐后的当前窗口起点。
-// 日额度固定在每天 0 点刷新（与周/月的期限对齐滚动窗口语义不同），因此只要持久化
-// 的窗口起点落在更早的日历日，就允许推进到今天 0 点。手动重置、激活等写入的任何
-// 非 0 点锚点都会在下一个 0 点被拉回日历日边界，不会永久漂移刷新时刻。
 func (s *UserSubscription) automaticDailyWindowStartAt(now time.Time) (time.Time, bool) {
-	if s.DailyWindowStart == nil {
+	if s.DailyWindowStart == nil || s.HasOneTimeDailyQuota() {
 		return time.Time{}, false
 	}
-	if s.HasOneTimeDailyQuota() {
-		return time.Time{}, false
+	switch s.resetType() {
+	case domain.SubscriptionResetTypeCalendar:
+		return s.calendarWindowStartAt(s.DailyWindowStart, timezone.StartOfDay(now), now)
+	case domain.SubscriptionResetTypePurchase:
+		return s.purchaseWindowStartAt(s.DailyWindowStart, 1, now)
+	default:
+		return s.automaticWindowStartAt(s.DailyWindowStart, 24*time.Hour, now)
 	}
-	today := timezone.StartOfDay(now)
-	if !today.After(timezone.StartOfDay(*s.DailyWindowStart)) {
-		return time.Time{}, false
+}
+
+func (s *UserSubscription) automaticWeeklyWindowStartAt(now time.Time) (time.Time, bool) {
+	switch s.resetType() {
+	case domain.SubscriptionResetTypeCalendar:
+		return s.calendarWindowStartAt(s.WeeklyWindowStart, timezone.StartOfWeek(now), now)
+	case domain.SubscriptionResetTypePurchase:
+		return s.purchaseWindowStartAt(s.WeeklyWindowStart, 7, now)
+	default:
+		return s.automaticWindowStartAt(s.WeeklyWindowStart, 7*24*time.Hour, now)
 	}
-	return today, true
+}
+
+func (s *UserSubscription) automaticMonthlyWindowStartAt(now time.Time) (time.Time, bool) {
+	switch s.resetType() {
+	case domain.SubscriptionResetTypeCalendar:
+		return s.calendarWindowStartAt(s.MonthlyWindowStart, timezone.StartOfMonth(now), now)
+	case domain.SubscriptionResetTypePurchase:
+		return s.purchaseWindowStartAt(s.MonthlyWindowStart, 30, now)
+	default:
+		return s.automaticWindowStartAt(s.MonthlyWindowStart, 30*24*time.Hour, now)
+	}
 }
 
 func (s *UserSubscription) canAutomaticallyResetWeeklyAt(now time.Time) bool {
-	_, ok := s.automaticWindowStartAt(s.WeeklyWindowStart, 7*24*time.Hour, now)
+	_, ok := s.automaticWeeklyWindowStartAt(now)
 	return ok
 }
-
 func (s *UserSubscription) canAutomaticallyResetMonthlyAt(now time.Time) bool {
-	_, ok := s.automaticWindowStartAt(s.MonthlyWindowStart, 30*24*time.Hour, now)
+	_, ok := s.automaticMonthlyWindowStartAt(now)
 	return ok
 }
 
-// windowResetAnchor 返回周/月窗口实际推进所依据的锚点。
+func (s *UserSubscription) calendarWindowStartAt(previous *time.Time, current, now time.Time) (time.Time, bool) {
+	if previous == nil || !now.Before(s.ExpiresAt) || !current.After(*previous) || !current.Before(s.ExpiresAt) {
+		return time.Time{}, false
+	}
+	return current, true
+}
+
+// purchaseWindowStartAt advances purchase-anchored windows by local calendar
+// days so every boundary remains at 00:00 in the configured timezone, including
+// across daylight-saving transitions.
+func (s *UserSubscription) purchaseWindowStartAt(previous *time.Time, periodDays int, now time.Time) (time.Time, bool) {
+	if previous == nil || periodDays <= 0 || !now.Before(s.ExpiresAt) {
+		return time.Time{}, false
+	}
+	anchor := timezone.StartOfDay(*previous)
+	next := anchor.AddDate(0, 0, periodDays)
+	if now.Before(next) || !next.Before(s.ExpiresAt) {
+		return time.Time{}, false
+	}
+
+	loc := timezone.Location()
+	localAnchor := anchor.In(loc)
+	localNow := now.In(loc)
+	anchorDate := time.Date(localAnchor.Year(), localAnchor.Month(), localAnchor.Day(), 0, 0, 0, 0, time.UTC)
+	nowDate := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, time.UTC)
+	periods := int(nowDate.Sub(anchorDate)/(24*time.Hour)) / periodDays
+	candidate := anchor.AddDate(0, 0, periods*periodDays)
+	if candidate.After(now) {
+		candidate = anchor.AddDate(0, 0, (periods-1)*periodDays)
+	}
+	if !candidate.After(*previous) || !candidate.Before(s.ExpiresAt) {
+		return time.Time{}, false
+	}
+	return candidate, true
+}
+
+// windowResetAnchor 返回 request 模式周/月窗口实际推进所依据的锚点。
 // 早期订阅把首个窗口初始化在开通日零点；只有这个初始值是无歧义的，之后出现的
 // 零点锚点可能来自手动重置，必须保持权威。
 // 自动推进（automaticWindowStartAt）与对外展示的重置时间（WeeklyResetTime/
 // MonthlyResetTime）必须共用这一修正，否则仪表盘显示的重置时间会早于窗口实际
 // 滚动的时间。
-// 日窗口按日历日对齐（automaticDailyWindowStartAt），不走这里。
 func (s *UserSubscription) windowResetAnchor(previous time.Time) time.Time {
 	legacyAnchor := startOfDay(s.StartsAt)
 	if legacyAnchor.Before(s.StartsAt) && previous.Equal(legacyAnchor) {
@@ -174,26 +223,30 @@ func (s *UserSubscription) windowResetAnchor(previous time.Time) time.Time {
 	return previous
 }
 
-// automaticWindowStartAt 计算周/月窗口（期限对齐滚动窗口）的当前窗口起点。
-// 窗口从锚点按整数个 period 步进，且不越过订阅到期时间，避免最后一个不完整
-// 周期重复发放额度（issue #5051）。日窗口不走此函数，见 automaticDailyWindowStartAt。
+// automaticWindowStartAt advances request-anchored rolling windows without
+// crossing subscription expiry, so a final partial period cannot grant quota.
 func (s *UserSubscription) automaticWindowStartAt(previous *time.Time, period time.Duration, now time.Time) (time.Time, bool) {
-	if previous == nil {
+	if previous == nil || !now.Before(s.ExpiresAt) {
 		return time.Time{}, false
 	}
-
 	anchor := s.windowResetAnchor(*previous)
 	next := anchor.Add(period)
 	if now.Before(next) || !next.Before(s.ExpiresAt) {
 		return time.Time{}, false
 	}
-
 	periods := now.Sub(anchor) / period
 	lastPeriodBeforeExpiry := (s.ExpiresAt.Sub(anchor) - 1) / period
 	if periods > lastPeriodBeforeExpiry {
 		periods = lastPeriodBeforeExpiry
 	}
 	return anchor.Add(periods * period), true
+}
+
+func (s *UserSubscription) cappedResetTime(t time.Time) *time.Time {
+	if !s.ExpiresAt.IsZero() && s.ExpiresAt.Before(t) {
+		t = s.ExpiresAt
+	}
+	return &t
 }
 
 func (s *UserSubscription) DailyResetTime() *time.Time {
@@ -204,25 +257,46 @@ func (s *UserSubscription) DailyResetTime() *time.Time {
 		t := s.ExpiresAt
 		return &t
 	}
-	// 日窗口按日历日对齐：下次刷新固定在窗口起点所在日的次日 0 点。
-	t := timezone.StartOfDay(*s.DailyWindowStart).AddDate(0, 0, 1)
-	return &t
+	var t time.Time
+	switch s.resetType() {
+	case domain.SubscriptionResetTypeCalendar, domain.SubscriptionResetTypePurchase:
+		t = timezone.StartOfDay(*s.DailyWindowStart).AddDate(0, 0, 1)
+	default:
+		t = s.DailyWindowStart.Add(24 * time.Hour)
+	}
+	return s.cappedResetTime(t)
 }
 
 func (s *UserSubscription) WeeklyResetTime() *time.Time {
 	if s.WeeklyWindowStart == nil {
 		return nil
 	}
-	t := s.windowResetAnchor(*s.WeeklyWindowStart).Add(7 * 24 * time.Hour)
-	return &t
+	var t time.Time
+	switch s.resetType() {
+	case domain.SubscriptionResetTypeCalendar:
+		t = timezone.StartOfWeek(*s.WeeklyWindowStart).AddDate(0, 0, 7)
+	case domain.SubscriptionResetTypePurchase:
+		t = timezone.StartOfDay(*s.WeeklyWindowStart).AddDate(0, 0, 7)
+	default:
+		t = s.windowResetAnchor(*s.WeeklyWindowStart).Add(7 * 24 * time.Hour)
+	}
+	return s.cappedResetTime(t)
 }
 
 func (s *UserSubscription) MonthlyResetTime() *time.Time {
 	if s.MonthlyWindowStart == nil {
 		return nil
 	}
-	t := s.windowResetAnchor(*s.MonthlyWindowStart).Add(30 * 24 * time.Hour)
-	return &t
+	var t time.Time
+	switch s.resetType() {
+	case domain.SubscriptionResetTypeCalendar:
+		t = timezone.StartOfMonth(*s.MonthlyWindowStart).AddDate(0, 1, 0)
+	case domain.SubscriptionResetTypePurchase:
+		t = timezone.StartOfDay(*s.MonthlyWindowStart).AddDate(0, 0, 30)
+	default:
+		t = s.windowResetAnchor(*s.MonthlyWindowStart).Add(30 * 24 * time.Hour)
+	}
+	return s.cappedResetTime(t)
 }
 
 func (s *UserSubscription) CheckDailyLimit(group *Group, additionalCost float64) bool {

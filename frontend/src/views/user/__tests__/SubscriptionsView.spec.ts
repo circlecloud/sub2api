@@ -82,6 +82,8 @@ const messages: Record<string, string> = {
   'userSubscriptions.resetQuotaNoOptions': '当前没有可用的重置选项',
   'userSubscriptions.resetQuotaInsufficientDays': '剩余时长不足，至少需要剩余超过 {days} 天',
   'userSubscriptions.resetQuotaDisabledTip': '需要任意一个限额用量达到 95% 后才能重置',
+  'userSubscriptions.resetIn': '{time} 后重置',
+  'userSubscriptions.windowNotActive': '窗口未激活',
   'payment.renewNow': '立即续费',
   'common.cancel': '取消',
   'common.today': '今天',
@@ -278,6 +280,27 @@ describe('SubscriptionsView', () => {
       const setupState = (wrapper.vm as any).$?.setupState
       expect(setupState.formatRemainingDuration(expires.toISOString())).toBe('剩余 5 小时 30 分钟')
       expect(setupState.formatExpirationDate(expires.toISOString())).toBe('2026-05-12 01:30 (明天)')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('formats quota countdowns from authoritative reset times across DST boundaries', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-03-07T12:00:00Z'))
+    try {
+      getMySubscriptions.mockResolvedValue([])
+      const wrapper = mountSubscriptionsView()
+      await flushPromises()
+
+      const setupState = (wrapper.vm as any).$?.setupState
+      const subscription = {
+        ...resettableSubscriptionFixture(),
+        weekly_window_start: '2026-03-07T05:00:00Z',
+        weekly_reset_time: '2026-03-14T04:00:00Z',
+      }
+
+      expect(setupState.formatResetTime(subscription, 'weekly')).toBe('6d 16h')
     } finally {
       vi.useRealTimers()
     }

@@ -142,7 +142,16 @@ func (r *apiKeyRepository) GetByID(ctx context.Context, id int64) (*service.APIK
 		}
 		return nil, err
 	}
-	return apiKeyEntityToService(m), nil
+	out := apiKeyEntityToService(m)
+	if err := hydrateAPIKeyExtras(ctx, sqlExecutorFromContext(ctx, r.sql), out); err != nil {
+		return nil, err
+	}
+	if out.Group != nil {
+		if err := hydrateGroupExtras(ctx, sqlExecutorFromContext(ctx, r.sql), out.Group); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // GetKeyAndOwnerID 根据 API Key ID 获取其 key 与所有者（用户）ID。
@@ -180,7 +189,16 @@ func (r *apiKeyRepository) GetByKey(ctx context.Context, key string) (*service.A
 		}
 		return nil, err
 	}
-	return apiKeyEntityToService(m), nil
+	out := apiKeyEntityToService(m)
+	if err := hydrateAPIKeyExtras(ctx, sqlExecutorFromContext(ctx, r.sql), out); err != nil {
+		return nil, err
+	}
+	if out.Group != nil {
+		if err := hydrateGroupExtras(ctx, sqlExecutorFromContext(ctx, r.sql), out.Group); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 func (r *apiKeyRepository) GetByKeyForAuth(ctx context.Context, key string) (*service.APIKey, error) {
@@ -300,7 +318,16 @@ func (r *apiKeyRepository) GetByKeyForAuth(ctx context.Context, key string) (*se
 		}
 		return nil, err
 	}
-	return apiKeyEntityToService(m), nil
+	out := apiKeyEntityToService(m)
+	if err := hydrateAPIKeyExtras(ctx, sqlExecutorFromContext(ctx, r.sql), out); err != nil {
+		return nil, err
+	}
+	if out.Group != nil {
+		if err := hydrateGroupExtras(ctx, sqlExecutorFromContext(ctx, r.sql), out.Group); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 func (r *apiKeyRepository) Update(ctx context.Context, key *service.APIKey, fields service.APIKeyUpdateFields) error {
@@ -547,6 +574,9 @@ func (r *apiKeyRepository) ListByUserID(ctx context.Context, userID int64, param
 	for i := range keys {
 		outKeys = append(outKeys, *apiKeyEntityToService(keys[i]))
 	}
+	if err := hydrateAPIKeyGroupExtras(ctx, sqlExecutorFromContext(ctx, r.sql), outKeys); err != nil {
+		return nil, nil, err
+	}
 	if err := r.attachLastUsedIPs(ctx, outKeys); err != nil {
 		return nil, nil, err
 	}
@@ -567,10 +597,34 @@ func (r *apiKeyRepository) ListAllByUserID(ctx context.Context, userID int64, fi
 	for i := range keys {
 		outKeys = append(outKeys, *apiKeyEntityToService(keys[i]))
 	}
+	if err := hydrateAPIKeyGroupExtras(ctx, sqlExecutorFromContext(ctx, r.sql), outKeys); err != nil {
+		return nil, err
+	}
 	if err := r.attachLastUsedIPs(ctx, outKeys); err != nil {
 		return nil, err
 	}
 	return outKeys, nil
+}
+
+func hydrateAPIKeyGroupExtras(ctx context.Context, executor sqlExecutor, keys []service.APIKey) error {
+	keyPointers := make([]*service.APIKey, len(keys))
+	for i := range keys {
+		keyPointers[i] = &keys[i]
+	}
+	if err := hydrateAPIKeyExtras(ctx, executor, keyPointers...); err != nil {
+		return err
+	}
+	byID := make(map[int64]*service.Group)
+	for i := range keys {
+		if keys[i].Group != nil {
+			byID[keys[i].Group.ID] = keys[i].Group
+		}
+	}
+	groups := make([]*service.Group, 0, len(byID))
+	for _, item := range byID {
+		groups = append(groups, item)
+	}
+	return hydrateGroupExtras(ctx, executor, groups...)
 }
 
 func (r *apiKeyRepository) attachLastUsedIPs(ctx context.Context, keys []service.APIKey) error {
@@ -696,6 +750,7 @@ func (r *apiKeyRepository) ListByGroupID(ctx context.Context, groupID int64, par
 
 	keysQuery := q.
 		WithUser().
+		WithGroup().
 		Offset(params.Offset()).
 		Limit(params.Limit())
 	for _, order := range apiKeyListOrder(params) {
@@ -710,6 +765,9 @@ func (r *apiKeyRepository) ListByGroupID(ctx context.Context, groupID int64, par
 	outKeys := make([]service.APIKey, 0, len(keys))
 	for i := range keys {
 		outKeys = append(outKeys, *apiKeyEntityToService(keys[i]))
+	}
+	if err := hydrateAPIKeyGroupExtras(ctx, sqlExecutorFromContext(ctx, r.sql), outKeys); err != nil {
+		return nil, nil, err
 	}
 
 	return outKeys, paginationResultFromTotal(int64(total), params), nil
@@ -773,7 +831,7 @@ func (r *apiKeyRepository) SearchAPIKeys(ctx context.Context, userID int64, keyw
 		q = q.Where(apikey.NameContainsFold(keyword))
 	}
 
-	keys, err := q.Limit(limit).Order(dbent.Desc(apikey.FieldID)).All(ctx)
+	keys, err := q.WithGroup().Limit(limit).Order(dbent.Desc(apikey.FieldID)).All(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -781,6 +839,9 @@ func (r *apiKeyRepository) SearchAPIKeys(ctx context.Context, userID int64, keyw
 	outKeys := make([]service.APIKey, 0, len(keys))
 	for i := range keys {
 		outKeys = append(outKeys, *apiKeyEntityToService(keys[i]))
+	}
+	if err := hydrateAPIKeyGroupExtras(ctx, sqlExecutorFromContext(ctx, r.sql), outKeys); err != nil {
+		return nil, err
 	}
 	return outKeys, nil
 }

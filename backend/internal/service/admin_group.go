@@ -477,6 +477,30 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 	if batchImageHoldMultiplier < batchImageDiscountMultiplier {
 		return nil, errors.New("batch_image_hold_multiplier must be >= batch_image_discount_multiplier")
 	}
+	extra := domain.GroupExtra{}
+	if input.Extra != nil {
+		if err := input.Extra.ValidateManagedPatch(); err != nil {
+			return nil, err
+		}
+		// A newly created group has no concurrent database value to protect, so
+		// preserve the complete forward-compatible document supplied by clients.
+		extra = input.Extra.Clone()
+	}
+	if extra.Subscription == nil || extra.Subscription.Concurrency == nil {
+		if input.SubscriptionConcurrency < 0 {
+			return nil, errors.New("subscription_concurrency must be >= 0")
+		}
+		if extra.Subscription == nil {
+			extra.Subscription = &domain.GroupSubscriptionExtra{}
+		}
+		value := input.SubscriptionConcurrency
+		extra.Subscription.Concurrency = &value
+	}
+	extra = extra.Normalized(input.SubscriptionConcurrency)
+	if err := extra.Validate(); err != nil {
+		return nil, err
+	}
+	subscriptionConcurrency := *extra.Subscription.Concurrency
 
 	videoRateMultiplier := 1.0
 	if input.VideoRateMultiplier != nil {
@@ -641,6 +665,8 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		MaxReasoningEffort:          maxReasoningEffort,
 		MaxReasoningEffortOverLimit: maxReasoningEffortOverLimit,
 		ReasoningEffortMappings:     reasoningEffortMappings,
+		Extra:                       extra,
+		SubscriptionConcurrency:     subscriptionConcurrency,
 	}
 	sanitizeGroupMessagesDispatchFields(group)
 	sanitizeGroupOpenAIFast(group)
@@ -768,6 +794,8 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
 		normalizeUpdateGroupInputForSimpleMode(input)
 	}
+	group.NormalizeExtra()
+	oldSubscriptionConcurrency := group.SubscriptionConcurrencyValue()
 
 	// 渠道缓存里存了 groupID → platform 的映射，改了平台要让它失效（见函数末尾）
 	previousPlatform := group.Platform
@@ -1058,9 +1086,23 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 		}
 		group.ReasoningEffortMappings = reasoningEffortMappings
 	}
+	if input.Extra != nil {
+		if err := input.Extra.ValidateManagedPatch(); err != nil {
+			return nil, err
+		}
+	}
+	// The nested extra value wins when both compatibility forms are supplied.
+	extraConcurrencyProvided := input.Extra != nil && input.Extra.Subscription != nil && input.Extra.Subscription.Concurrency != nil
+	if input.SubscriptionConcurrency != nil && !extraConcurrencyProvided {
 		if *input.SubscriptionConcurrency < 0 {
 			return nil, errors.New("subscription_concurrency must be >= 0")
 		}
+		group.SetSubscriptionConcurrency(*input.SubscriptionConcurrency)
+	}
+	group.NormalizeExtra()
+	if err := group.Extra.Validate(); err != nil {
+		return nil, err
+	}
 	sanitizeGroupMessagesDispatchFields(group)
 	sanitizeGroupOpenAIFast(group)
 	if group.Platform != PlatformOpenAI && group.Platform != PlatformComposite {

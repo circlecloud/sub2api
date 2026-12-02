@@ -2468,3 +2468,57 @@ func TestAdminService_BulkUpdateGroups_UpdatesImageGenerationControls(t *testing
 		require.InDelta(t, 0.75, updated.ImageRateMultiplier, 1e-12)
 	}
 }
+
+func TestAdminServiceCreateGroupExtraWinsLegacyConcurrency(t *testing.T) {
+	repo := &groupRepoStubForAdmin{createID: 51}
+	svc := &adminServiceImpl{groupRepo: repo}
+	concurrency := 7
+
+	created, err := svc.CreateGroup(context.Background(), &CreateGroupInput{
+		Name: "calendar", Platform: PlatformAnthropic, RateMultiplier: 1,
+		SubscriptionConcurrency: 2,
+		Extra: &domain.GroupExtra{Subscription: &domain.GroupSubscriptionExtra{
+			ResetType: domain.SubscriptionResetTypeCalendar, Concurrency: &concurrency,
+		}},
+	})
+
+	require.NoError(t, err)
+	require.Equal(t, domain.SubscriptionResetTypeCalendar, created.SubscriptionResetType())
+	require.Equal(t, 7, created.SubscriptionConcurrencyValue())
+	require.Equal(t, 7, repo.created.SubscriptionConcurrency)
+}
+
+func TestAdminServiceUpdateGroupExtraMergesManagedKeysAndPreservesUnknown(t *testing.T) {
+	var existingExtra domain.GroupExtra
+	require.NoError(t, json.Unmarshal([]byte(`{"future":{"enabled":true},"subscription":{"future_key":"keep","reset_type":"request","concurrency":4}}`), &existingExtra))
+	existing := &Group{ID: 1, Name: "existing", Platform: PlatformAnthropic, RateMultiplier: 1, Status: StatusActive, Extra: existingExtra, SubscriptionConcurrency: 4}
+	repo := &groupRepoStubForAdmin{getByID: existing}
+	svc := &adminServiceImpl{groupRepo: repo}
+
+	updated, err := svc.UpdateGroup(context.Background(), 1, &UpdateGroupInput{Extra: &domain.GroupExtra{Subscription: &domain.GroupSubscriptionExtra{
+		ResetType: domain.SubscriptionResetTypeCalendar,
+	}}})
+
+	require.NoError(t, err)
+	require.Equal(t, domain.SubscriptionResetTypeCalendar, updated.SubscriptionResetType())
+	require.Equal(t, 4, updated.SubscriptionConcurrencyValue())
+	raw, err := json.Marshal(updated.Extra)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"future":{"enabled":true},"subscription":{"future_key":"keep","reset_type":"calendar","concurrency":4}}`, string(raw))
+}
+
+func TestAdminServiceUpdateGroupLegacyConcurrencyPreservesResetType(t *testing.T) {
+	concurrency := 3
+	existing := &Group{ID: 1, Name: "existing", Platform: PlatformAnthropic, RateMultiplier: 1, Status: StatusActive, Extra: domain.GroupExtra{Subscription: &domain.GroupSubscriptionExtra{
+		ResetType: domain.SubscriptionResetTypeCalendar, Concurrency: &concurrency,
+	}}, SubscriptionConcurrency: concurrency}
+	repo := &groupRepoStubForAdmin{getByID: existing}
+	svc := &adminServiceImpl{groupRepo: repo}
+	legacy := 6
+
+	updated, err := svc.UpdateGroup(context.Background(), 1, &UpdateGroupInput{SubscriptionConcurrency: &legacy})
+
+	require.NoError(t, err)
+	require.Equal(t, domain.SubscriptionResetTypeCalendar, updated.SubscriptionResetType())
+	require.Equal(t, 6, updated.SubscriptionConcurrencyValue())
+}

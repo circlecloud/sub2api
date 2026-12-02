@@ -71,6 +71,20 @@ func validatePlanPatch(req UpdatePlanRequest) error {
 	return nil
 }
 
+func normalizePlanValidityUnit(unit string) string {
+	normalized := strings.TrimSpace(strings.ToLower(unit))
+	switch normalized {
+	case "days":
+		return "day"
+	case "weeks":
+		return "week"
+	case "months":
+		return "month"
+	default:
+		return normalized
+	}
+}
+
 // --- Plan CRUD ---
 
 // PlanGroupInfo holds the group details needed for subscription plan display.
@@ -146,9 +160,12 @@ func (s *PaymentConfigService) CreatePlan(ctx context.Context, req CreatePlanReq
 	}
 	b := s.entClient.SubscriptionPlan.Create().
 		SetGroupID(req.GroupID).SetName(req.Name).SetDescription(req.Description).
-		SetPrice(req.Price).SetCurrency(currency).SetValidityDays(req.ValidityDays).SetValidityUnit(req.ValidityUnit).
+		SetPrice(req.Price).SetCurrency(currency).SetValidityDays(req.ValidityDays).SetValidityUnit(validityUnit).
 		SetFeatures(req.Features).SetProductName(req.ProductName).
 		SetForSale(req.ForSale).SetSortOrder(req.SortOrder)
+	if req.ResetEnabled != nil {
+		b.SetResetEnabled(*req.ResetEnabled)
+	}
 	if req.OriginalPrice != nil {
 		b.SetOriginalPrice(*req.OriginalPrice)
 	}
@@ -189,7 +206,7 @@ func (s *PaymentConfigService) UpdatePlan(ctx context.Context, id int64, req Upd
 		u.SetValidityDays(*req.ValidityDays)
 	}
 	if req.ValidityUnit != nil {
-		u.SetValidityUnit(*req.ValidityUnit)
+		u.SetValidityUnit(normalizePlanValidityUnit(*req.ValidityUnit))
 	}
 	if req.Features != nil {
 		u.SetFeatures(*req.Features)
@@ -199,6 +216,9 @@ func (s *PaymentConfigService) UpdatePlan(ctx context.Context, id int64, req Upd
 	}
 	if req.ForSale != nil {
 		u.SetForSale(*req.ForSale)
+	}
+	if req.ResetEnabled != nil {
+		u.SetResetEnabled(*req.ResetEnabled)
 	}
 	if req.SortOrder != nil {
 		u.SetSortOrder(*req.SortOrder)

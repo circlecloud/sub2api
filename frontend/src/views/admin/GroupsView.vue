@@ -4397,8 +4397,10 @@ import type {
   CompositeRouteDecision,
   CompositeRouteEndpoint,
   CompositeRouteMatchType,
+  GroupExtra,
   GroupI18n,
   GroupPlatform,
+  SubscriptionResetType,
   SubscriptionType,
   VirtualGroup,
 } from "@/types";
@@ -6428,6 +6430,13 @@ const buildManagedGroupExtra = (
   };
 };
 
+const getGroupSubscriptionConcurrency = (group: AdminGroup): number =>
+  normalizeSubscriptionConcurrency(
+    typeof group.extra?.subscription?.concurrency === "number"
+      ? group.extra.subscription.concurrency
+      : group.subscription_concurrency,
+    group.subscription_type,
+  );
 
 const normalizeRateMultiplier = (
   value: number | string | null | undefined,

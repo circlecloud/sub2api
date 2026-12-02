@@ -9,6 +9,7 @@ import (
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/ent/enttest"
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
@@ -31,6 +32,10 @@ func newAPIKeyRepoSQLite(t *testing.T) (*apiKeyRepository, *dbent.Client) {
 	drv := entsql.OpenDB(dialect.SQLite, db)
 	client := enttest.NewClient(t, enttest.WithOptions(dbent.Driver(drv)))
 	t.Cleanup(func() { _ = client.Close() })
+	// Ent schema intentionally does not know about groups.extra; tests that use
+	// auto-migration add the compatibility column explicitly.
+	_, err = db.Exec(`ALTER TABLE groups ADD COLUMN extra TEXT NOT NULL DEFAULT '{}'`)
+	require.NoError(t, err)
 
 	return &apiKeyRepository{client: client, sql: db}, client
 }
@@ -45,6 +50,29 @@ func mustCreateAPIKeyRepoUser(t *testing.T, ctx context.Context, client *dbent.C
 		Save(ctx)
 	require.NoError(t, err)
 	return userEntityToService(u)
+}
+
+func mustCreateAPIKeyRepoGroupWithExtra(t *testing.T, ctx context.Context, repo *apiKeyRepository, client *dbent.Client, name string) *dbent.Group {
+	t.Helper()
+	group, err := client.Group.Create().
+		SetName(name).
+		SetPlatform(service.PlatformAnthropic).
+		SetStatus(service.StatusActive).
+		SetSubscriptionType(service.SubscriptionTypeSubscription).
+		SetRateMultiplier(1).
+		SetSubscriptionConcurrency(2).
+		Save(ctx)
+	require.NoError(t, err)
+	_, err = repo.sql.ExecContext(ctx, `UPDATE groups SET extra = $1, subscription_concurrency = $2 WHERE id = $3`, `{"subscription":{"reset_type":"calendar","concurrency":6}}`, 6, group.ID)
+	require.NoError(t, err)
+	return group
+}
+
+func requireCalendarGroupExtra(t *testing.T, group *service.Group) {
+	t.Helper()
+	require.NotNil(t, group)
+	require.Equal(t, domain.SubscriptionResetTypeCalendar, group.SubscriptionResetType())
+	require.Equal(t, 6, group.SubscriptionConcurrencyValue())
 }
 
 func mustCreateAPIKeyRepoAccount(t *testing.T, ctx context.Context, client *dbent.Client, name string) int64 {
@@ -74,6 +102,50 @@ func mustCreateAPIKeyRepoUsageLog(t *testing.T, ctx context.Context, client *dbe
 	}
 	_, err := builder.Save(ctx)
 	require.NoError(t, err)
+}
+
+func TestAPIKeyRepositoryListByUserIDHydratesGroupExtra(t *testing.T) {
+	repo, client := newAPIKeyRepoSQLite(t)
+	ctx := context.Background()
+	user := mustCreateAPIKeyRepoUser(t, ctx, client, "list-group-extra@test.com")
+	group := mustCreateAPIKeyRepoGroupWithExtra(t, ctx, repo, client, "list-extra-group")
+	key := &service.APIKey{UserID: user.ID, Key: "sk-list-extra", Name: "extra", Status: service.StatusActive, GroupID: &group.ID}
+	require.NoError(t, repo.Create(ctx, key))
+
+	keys, _, err := repo.ListByUserID(ctx, user.ID, pagination.PaginationParams{Page: 1, PageSize: 10}, service.APIKeyListFilters{})
+	require.NoError(t, err)
+	require.Len(t, keys, 1)
+	require.NotNil(t, keys[0].Group)
+	require.Equal(t, domain.SubscriptionResetTypeCalendar, keys[0].Group.SubscriptionResetType())
+	require.Equal(t, 6, keys[0].Group.SubscriptionConcurrencyValue())
+}
+
+func TestAPIKeyRepositoryListByGroupIDHydratesGroupExtra(t *testing.T) {
+	repo, client := newAPIKeyRepoSQLite(t)
+	ctx := context.Background()
+	user := mustCreateAPIKeyRepoUser(t, ctx, client, "list-by-group-extra@test.com")
+	group := mustCreateAPIKeyRepoGroupWithExtra(t, ctx, repo, client, "list-by-group-extra")
+	key := &service.APIKey{UserID: user.ID, Key: "sk-list-by-group-extra", Name: "Group Extra", Status: service.StatusActive, GroupID: &group.ID}
+	require.NoError(t, repo.Create(ctx, key))
+
+	keys, _, err := repo.ListByGroupID(ctx, group.ID, pagination.PaginationParams{Page: 1, PageSize: 10})
+	require.NoError(t, err)
+	require.Len(t, keys, 1)
+	requireCalendarGroupExtra(t, keys[0].Group)
+}
+
+func TestAPIKeyRepositorySearchAPIKeysHydratesGroupExtra(t *testing.T) {
+	repo, client := newAPIKeyRepoSQLite(t)
+	ctx := context.Background()
+	user := mustCreateAPIKeyRepoUser(t, ctx, client, "search-group-extra@test.com")
+	group := mustCreateAPIKeyRepoGroupWithExtra(t, ctx, repo, client, "search-group-extra")
+	key := &service.APIKey{UserID: user.ID, Key: "sk-search-group-extra", Name: "Calendar Search", Status: service.StatusActive, GroupID: &group.ID}
+	require.NoError(t, repo.Create(ctx, key))
+
+	keys, err := repo.SearchAPIKeys(ctx, user.ID, "calendar", 10)
+	require.NoError(t, err)
+	require.Len(t, keys, 1)
+	requireCalendarGroupExtra(t, keys[0].Group)
 }
 
 func TestAPIKeyRepositoryListByUserIDAttachesLastUsedIP(t *testing.T) {

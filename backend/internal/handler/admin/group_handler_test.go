@@ -53,6 +53,39 @@ func TestGroupHandlerUpdateGroup_PassesSubscriptionConcurrency(t *testing.T) {
 	require.Equal(t, 3, *adminSvc.updatedGroups[0].SubscriptionConcurrency)
 }
 
+func TestGroupHandlerUpdateGroupPassesExtraPatch(t *testing.T) {
+	adminSvc := newStubAdminService()
+	router := setupGroupMutationRouter(adminSvc)
+	body := []byte(`{"extra":{"subscription":{"reset_type":"calendar","concurrency":5}}}`)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/admin/groups/42", bytes.NewReader(body))
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Len(t, adminSvc.updatedGroups, 1)
+	require.NotNil(t, adminSvc.updatedGroups[0].Extra)
+	require.Equal(t, domain.SubscriptionResetTypeCalendar, adminSvc.updatedGroups[0].Extra.Subscription.ResetType)
+	require.Equal(t, 5, *adminSvc.updatedGroups[0].Extra.Subscription.Concurrency)
+}
+
+func TestGroupHandlerUpdateGroupAcceptsUnknownExtraFields(t *testing.T) {
+	adminSvc := newStubAdminService()
+	router := setupGroupMutationRouter(adminSvc)
+	body := []byte(`{"extra":{"future":{"version":2},"subscription":{"future_key":"keep","reset_type":"calendar"}}}`)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/admin/groups/42", bytes.NewReader(body))
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Len(t, adminSvc.updatedGroups, 1)
+	require.NotNil(t, adminSvc.updatedGroups[0].Extra)
+	raw, err := json.Marshal(adminSvc.updatedGroups[0].Extra)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"future":{"version":2},"subscription":{"future_key":"keep","reset_type":"calendar"}}`, string(raw))
+}
+
 func TestGroupHandlerBulkUpdateGroups_PassesFieldMaskPatch(t *testing.T) {
 	adminSvc := newStubAdminService()
 	router := setupGroupBulkUpdateRouter(adminSvc)

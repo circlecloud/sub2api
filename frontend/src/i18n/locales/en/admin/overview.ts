@@ -1078,6 +1078,15 @@ export default {
         subscription: 'Subscription (Quota)',
         concurrency: 'Subscription Concurrency',
         concurrencyShort: '{count} concurrent',
+        resetType: 'Quota Reset Schedule',
+        resetRequest: 'Rolling from request time',
+        resetCalendar: 'Natural calendar period',
+        resetPurchase: 'Anchored to purchase or reset day',
+        resetRequestHint: 'Quotas reset 24 hours, 7 days, or 30 days after the first request.',
+        resetCalendarHint:
+          'Quotas reset at daily 00:00, Monday 00:00, or the first day of the month in the system timezone.',
+        resetPurchaseHint:
+          'Quotas start on the purchase or reset day and reset after 1, 7, or 30 days; early renewals keep the current window.',
         dailyLimit: 'Daily Limit (USD)',
         weeklyLimit: 'Weekly Limit (USD)',
         monthlyLimit: 'Monthly Limit (USD)',

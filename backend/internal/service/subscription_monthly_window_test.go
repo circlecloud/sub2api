@@ -60,7 +60,7 @@ func TestDelayedFirstUseAnchorsMonthlyWindowAtActivation(t *testing.T) {
 	require.NoError(t, svc.CheckAndActivateWindow(context.Background(), sub))
 
 	require.Equal(t, activatedAt, repo.periodicStart)
-	require.Equal(t, timezone.StartOfDay(activatedAt), repo.dailyStart)
+	require.Equal(t, activatedAt, repo.dailyStart)
 	monthlyWindowStart := repo.periodicStart
 	resetAt, ok := sub.automaticWindowStartAt(&monthlyWindowStart, 30*24*time.Hour, activatedAt.Add(30*24*time.Hour))
 	require.True(t, ok)
@@ -77,7 +77,7 @@ func TestThirtyDaySubscriptionDoesNotResetMonthlyQuotaBeforeExpiry(t *testing.T)
 	require.Equal(t, startsAt, *renewed.WeeklyWindowStart)
 	require.Equal(t, startsAt, *renewed.MonthlyWindowStart)
 	require.False(t, renewed.NeedsMonthlyResetAt(expiresAt.Add(-time.Second)))
-	require.True(t, renewed.NeedsMonthlyResetAt(expiresAt))
+	require.False(t, renewed.NeedsMonthlyResetAt(expiresAt))
 	require.False(t, renewed.canAutomaticallyResetMonthlyAt(expiresAt))
 	require.Equal(t, expiresAt, *renewed.MonthlyResetTime())
 }

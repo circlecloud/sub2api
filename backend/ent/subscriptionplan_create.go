@@ -152,6 +152,20 @@ func (_c *SubscriptionPlanCreate) SetNillableForSale(v *bool) *SubscriptionPlanC
 	return _c
 }
 
+// SetResetEnabled sets the "reset_enabled" field.
+func (_c *SubscriptionPlanCreate) SetResetEnabled(v bool) *SubscriptionPlanCreate {
+	_c.mutation.SetResetEnabled(v)
+	return _c
+}
+
+// SetNillableResetEnabled sets the "reset_enabled" field if the given value is not nil.
+func (_c *SubscriptionPlanCreate) SetNillableResetEnabled(v *bool) *SubscriptionPlanCreate {
+	if v != nil {
+		_c.SetResetEnabled(*v)
+	}
+	return _c
+}
+
 // SetSortOrder sets the "sort_order" field.
 func (_c *SubscriptionPlanCreate) SetSortOrder(v int) *SubscriptionPlanCreate {
 	_c.mutation.SetSortOrder(v)
@@ -257,6 +271,10 @@ func (_c *SubscriptionPlanCreate) defaults() {
 		v := subscriptionplan.DefaultForSale
 		_c.mutation.SetForSale(v)
 	}
+	if _, ok := _c.mutation.ResetEnabled(); !ok {
+		v := subscriptionplan.DefaultResetEnabled
+		_c.mutation.SetResetEnabled(v)
+	}
 	if _, ok := _c.mutation.SortOrder(); !ok {
 		v := subscriptionplan.DefaultSortOrder
 		_c.mutation.SetSortOrder(v)
@@ -322,6 +340,9 @@ func (_c *SubscriptionPlanCreate) check() error {
 	}
 	if _, ok := _c.mutation.ForSale(); !ok {
 		return &ValidationError{Name: "for_sale", err: errors.New(`ent: missing required field "SubscriptionPlan.for_sale"`)}
+	}
+	if _, ok := _c.mutation.ResetEnabled(); !ok {
+		return &ValidationError{Name: "reset_enabled", err: errors.New(`ent: missing required field "SubscriptionPlan.reset_enabled"`)}
 	}
 	if _, ok := _c.mutation.SortOrder(); !ok {
 		return &ValidationError{Name: "sort_order", err: errors.New(`ent: missing required field "SubscriptionPlan.sort_order"`)}
@@ -402,6 +423,10 @@ func (_c *SubscriptionPlanCreate) createSpec() (*SubscriptionPlan, *sqlgraph.Cre
 	if value, ok := _c.mutation.ForSale(); ok {
 		_spec.SetField(subscriptionplan.FieldForSale, field.TypeBool, value)
 		_node.ForSale = value
+	}
+	if value, ok := _c.mutation.ResetEnabled(); ok {
+		_spec.SetField(subscriptionplan.FieldResetEnabled, field.TypeBool, value)
+		_node.ResetEnabled = value
 	}
 	if value, ok := _c.mutation.SortOrder(); ok {
 		_spec.SetField(subscriptionplan.FieldSortOrder, field.TypeInt, value)
@@ -626,6 +651,18 @@ func (u *SubscriptionPlanUpsert) SetForSale(v bool) *SubscriptionPlanUpsert {
 // UpdateForSale sets the "for_sale" field to the value that was provided on create.
 func (u *SubscriptionPlanUpsert) UpdateForSale() *SubscriptionPlanUpsert {
 	u.SetExcluded(subscriptionplan.FieldForSale)
+	return u
+}
+
+// SetResetEnabled sets the "reset_enabled" field.
+func (u *SubscriptionPlanUpsert) SetResetEnabled(v bool) *SubscriptionPlanUpsert {
+	u.Set(subscriptionplan.FieldResetEnabled, v)
+	return u
+}
+
+// UpdateResetEnabled sets the "reset_enabled" field to the value that was provided on create.
+func (u *SubscriptionPlanUpsert) UpdateResetEnabled() *SubscriptionPlanUpsert {
+	u.SetExcluded(subscriptionplan.FieldResetEnabled)
 	return u
 }
 
@@ -890,6 +927,20 @@ func (u *SubscriptionPlanUpsertOne) SetForSale(v bool) *SubscriptionPlanUpsertOn
 func (u *SubscriptionPlanUpsertOne) UpdateForSale() *SubscriptionPlanUpsertOne {
 	return u.Update(func(s *SubscriptionPlanUpsert) {
 		s.UpdateForSale()
+	})
+}
+
+// SetResetEnabled sets the "reset_enabled" field.
+func (u *SubscriptionPlanUpsertOne) SetResetEnabled(v bool) *SubscriptionPlanUpsertOne {
+	return u.Update(func(s *SubscriptionPlanUpsert) {
+		s.SetResetEnabled(v)
+	})
+}
+
+// UpdateResetEnabled sets the "reset_enabled" field to the value that was provided on create.
+func (u *SubscriptionPlanUpsertOne) UpdateResetEnabled() *SubscriptionPlanUpsertOne {
+	return u.Update(func(s *SubscriptionPlanUpsert) {
+		s.UpdateResetEnabled()
 	})
 }
 
@@ -1325,6 +1376,20 @@ func (u *SubscriptionPlanUpsertBulk) SetForSale(v bool) *SubscriptionPlanUpsertB
 func (u *SubscriptionPlanUpsertBulk) UpdateForSale() *SubscriptionPlanUpsertBulk {
 	return u.Update(func(s *SubscriptionPlanUpsert) {
 		s.UpdateForSale()
+	})
+}
+
+// SetResetEnabled sets the "reset_enabled" field.
+func (u *SubscriptionPlanUpsertBulk) SetResetEnabled(v bool) *SubscriptionPlanUpsertBulk {
+	return u.Update(func(s *SubscriptionPlanUpsert) {
+		s.SetResetEnabled(v)
+	})
+}
+
+// UpdateResetEnabled sets the "reset_enabled" field to the value that was provided on create.
+func (u *SubscriptionPlanUpsertBulk) UpdateResetEnabled() *SubscriptionPlanUpsertBulk {
+	return u.Update(func(s *SubscriptionPlanUpsert) {
+		s.UpdateResetEnabled()
 	})
 }
 

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/stretchr/testify/require"
 )
@@ -103,6 +104,15 @@ func TestAPIKeyAuthSnapshotProfitControlRoundtrip(t *testing.T) {
 	require.InDelta(t, 20, restored.Snapshot.RateLimit1d, 1e-12)
 	require.InDelta(t, 80, restored.Snapshot.RateLimit7d, 1e-12)
 	require.NotNil(t, restored.Snapshot.Group)
+	require.Equal(t, SubscriptionTypeSubscription, restored.Snapshot.Group.SubscriptionType)
+	require.Equal(t, domain.SubscriptionResetTypeCalendar, restored.Snapshot.Group.SubscriptionResetType)
+	require.Equal(t, 7, restored.Snapshot.Group.SubscriptionConcurrency)
+	require.NotNil(t, restored.Snapshot.Group.DailyLimitUSD)
+	require.InDelta(t, 12.5, *restored.Snapshot.Group.DailyLimitUSD, 1e-12)
+	require.NotNil(t, restored.Snapshot.Group.WeeklyLimitUSD)
+	require.InDelta(t, 50, *restored.Snapshot.Group.WeeklyLimitUSD, 1e-12)
+	require.NotNil(t, restored.Snapshot.Group.MonthlyLimitUSD)
+	require.InDelta(t, 150, *restored.Snapshot.Group.MonthlyLimitUSD, 1e-12)
 	require.True(t, restored.Snapshot.Group.ForceOpenAIFast)
 	require.True(t, restored.Snapshot.Group.FreeOpenAIFast)
 	require.Equal(t, "high", restored.Snapshot.Group.MaxReasoningEffort)
@@ -123,7 +133,13 @@ func TestAPIKeyAuthSnapshotProfitControlRoundtrip(t *testing.T) {
 	require.NotNil(t, materialized.Group)
 	require.True(t, materialized.Group.Hydrated)
 	require.Equal(t, SubscriptionTypeSubscription, materialized.Group.SubscriptionType)
+	require.Equal(t, domain.SubscriptionResetTypeCalendar, materialized.Group.SubscriptionResetType())
+	require.NotNil(t, materialized.Group.Extra.Subscription)
+	require.Equal(t, domain.SubscriptionResetTypeCalendar, materialized.Group.Extra.Subscription.ResetType)
 	require.Equal(t, 7, materialized.Group.SubscriptionConcurrency)
+	require.Equal(t, 7, materialized.Group.SubscriptionConcurrencyValue())
+	require.NotNil(t, materialized.Group.Extra.Subscription.Concurrency)
+	require.Equal(t, 7, *materialized.Group.Extra.Subscription.Concurrency)
 	require.NotNil(t, materialized.Group.DailyLimitUSD)
 	require.InDelta(t, 12.5, *materialized.Group.DailyLimitUSD, 1e-12)
 	require.NotNil(t, materialized.Group.WeeklyLimitUSD)

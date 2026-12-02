@@ -1,0 +1,179 @@
+package domain
+
+import (
+)
+
+type SubscriptionResetType string
+
+const (
+	SubscriptionResetTypeRequest  SubscriptionResetType = "request"
+	SubscriptionResetTypeCalendar SubscriptionResetType = "calendar"
+	SubscriptionResetTypePurchase SubscriptionResetType = "purchase"
+)
+
+// GroupExtra contains infrequently changed group configuration. Unknown JSON
+// members are retained so older binaries do not destroy newer configuration.
+type GroupExtra struct {
+}
+
+type GroupSubscriptionExtra struct {
+	ResetType               SubscriptionResetType `json:"reset_type,omitempty"`
+	Concurrency             *int                  `json:"concurrency,omitempty"`
+	actualCostMultiplierSet bool
+	unknown                 map[string]json.RawMessage
+}
+
+func (e *GroupExtra) UnmarshalJSON(data []byte) error {
+	e.Subscription = nil
+	e.unknown = nil
+	var raw map[string]json.RawMessage
+	if len(data) == 0 || string(data) == "null" {
+		return nil
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	e.unknown = raw
+	if value, ok := raw["subscription"]; ok {
+		var subscription GroupSubscriptionExtra
+		if err := json.Unmarshal(value, &subscription); err != nil {
+			return fmt.Errorf("decode group extra subscription: %w", err)
+		}
+		e.Subscription = &subscription
+		delete(e.unknown, "subscription")
+	}
+	return nil
+}
+
+func (e GroupExtra) MarshalJSON() ([]byte, error) {
+	raw := cloneRawMap(e.unknown)
+	if e.Subscription != nil {
+		value, err := json.Marshal(e.Subscription)
+		if err != nil {
+			return nil, err
+		}
+		raw["subscription"] = value
+	}
+	return json.Marshal(raw)
+}
+
+func (e *GroupSubscriptionExtra) UnmarshalJSON(data []byte) error {
+	e.ResetType = ""
+	e.Concurrency = nil
+	e.unknown = nil
+	var raw map[string]json.RawMessage
+	if len(data) == 0 || string(data) == "null" {
+		return nil
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	e.unknown = raw
+	if value, ok := raw["reset_type"]; ok {
+		if err := json.Unmarshal(value, &e.ResetType); err != nil {
+			return err
+		}
+		delete(e.unknown, "reset_type")
+	}
+	if value, ok := raw["concurrency"]; ok {
+		if string(value) != "null" {
+			var concurrency int
+			if err := json.Unmarshal(value, &concurrency); err != nil {
+				return err
+			}
+			e.Concurrency = &concurrency
+		}
+		delete(e.unknown, "concurrency")
+	}
+	return nil
+}
+
+func (e GroupSubscriptionExtra) MarshalJSON() ([]byte, error) {
+	raw := cloneRawMap(e.unknown)
+	if e.ResetType != "" {
+		value, _ := json.Marshal(e.ResetType)
+		raw["reset_type"] = value
+	}
+	if e.Concurrency != nil {
+		value, _ := json.Marshal(*e.Concurrency)
+		raw["concurrency"] = value
+	}
+	return json.Marshal(raw)
+}
+
+func cloneRawMap(src map[string]json.RawMessage) map[string]json.RawMessage {
+	out := make(map[string]json.RawMessage, len(src)+2)
+	for key, value := range src {
+		out[key] = append(json.RawMessage(nil), value...)
+	}
+	return out
+}
+
+func (e GroupExtra) Clone() GroupExtra {
+	out := GroupExtra{unknown: cloneRawMap(e.unknown)}
+	if e.Subscription != nil {
+		subscription := *e.Subscription
+		subscription.unknown = cloneRawMap(e.Subscription.unknown)
+		if e.Subscription.Concurrency != nil {
+			value := *e.Subscription.Concurrency
+			subscription.Concurrency = &value
+		}
+		out.Subscription = &subscription
+	}
+	return out
+}
+func (e GroupExtra) Normalized(legacyConcurrency int) GroupExtra {
+	out := e.Clone()
+	if out.Subscription == nil {
+		out.Subscription = &GroupSubscriptionExtra{}
+	}
+	switch out.Subscription.ResetType {
+	case SubscriptionResetTypeCalendar, SubscriptionResetTypePurchase:
+	default:
+		out.Subscription.ResetType = SubscriptionResetTypeRequest
+	}
+	if out.Subscription.Concurrency == nil {
+		value := legacyConcurrency
+		out.Subscription.Concurrency = &value
+	}
+	return out
+}
+
+// ValidateManagedPatch validates only fields managed by this binary. Unknown
+// fields are intentionally accepted so read-modify-write clients can round-trip
+// configuration introduced by newer versions.
+func (e GroupExtra) ValidateManagedPatch() error {
+	return e.Validate()
+}
+
+func (e GroupExtra) Validate() error {
+	if e.Subscription == nil {
+		return nil
+	}
+	if e.Subscription.ResetType != "" && e.Subscription.ResetType != SubscriptionResetTypeRequest && e.Subscription.ResetType != SubscriptionResetTypeCalendar && e.Subscription.ResetType != SubscriptionResetTypePurchase {
+		return errors.New("subscription.reset_type must be request, calendar, or purchase")
+	}
+	if e.Subscription.Concurrency != nil && *e.Subscription.Concurrency < 0 {
+		return errors.New("subscription.concurrency must be >= 0")
+	}
+	return nil
+}
+
+// fields already present in the receiver are retained.
+func (e GroupExtra) MergeManaged(patch GroupExtra) GroupExtra {
+	out := e.Clone()
+	if patch.Subscription == nil {
+		return out
+	}
+	if out.Subscription == nil {
+		out.Subscription = &GroupSubscriptionExtra{}
+	}
+	if patch.Subscription.ResetType != "" {
+		out.Subscription.ResetType = patch.Subscription.ResetType
+	}
+	if patch.Subscription.Concurrency != nil {
+		value := *patch.Subscription.Concurrency
+		out.Subscription.Concurrency = &value
+	}
+	return out
+}

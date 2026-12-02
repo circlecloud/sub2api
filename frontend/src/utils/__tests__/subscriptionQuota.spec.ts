@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest'
 
-import { getExpirationDateRelation, getRemainingExpiryDuration } from '../subscriptionQuota'
+import {
+  getExpirationDateRelation,
+  getRemainingExpiryDuration,
+  getSubscriptionResetTime
+} from '../subscriptionQuota'
 
 describe('subscription expiry timing', () => {
   it('uses local calendar dates for today and tomorrow', () => {
@@ -60,5 +64,57 @@ describe('subscription expiry timing', () => {
       unit: 'days',
       days: 2
     })
+  })
+})
+
+describe('subscription reset timing', () => {
+  const baseTiming = {
+    daily_window_start: null,
+    weekly_window_start: null,
+    monthly_window_start: null
+  }
+
+  it.each([
+    {
+      mode: 'request',
+      period: 'daily' as const,
+      timing: {
+        ...baseTiming,
+        daily_window_start: '2026-03-07T15:30:00Z',
+        daily_reset_time: '2026-03-08T15:30:00Z'
+      },
+      expected: '2026-03-08T15:30:00.000Z'
+    },
+    {
+      mode: 'calendar',
+      period: 'monthly' as const,
+      timing: {
+        ...baseTiming,
+        monthly_window_start: '2026-02-01T05:00:00Z',
+        monthly_reset_time: '2026-03-01T05:00:00Z'
+      },
+      expected: '2026-03-01T05:00:00.000Z'
+    },
+    {
+      mode: 'purchase',
+      period: 'weekly' as const,
+      timing: {
+        ...baseTiming,
+        weekly_window_start: '2026-03-07T05:00:00Z',
+        weekly_reset_time: '2026-03-14T04:00:00Z'
+      },
+      expected: '2026-03-14T04:00:00.000Z'
+    }
+  ])('uses the authoritative $mode reset time', ({ timing, period, expected }) => {
+    expect(getSubscriptionResetTime(timing, period)?.toISOString()).toBe(expected)
+  })
+
+  it('keeps the fixed-hour fallback for older subscription responses', () => {
+    const timing = {
+      ...baseTiming,
+      monthly_window_start: '2026-02-01T05:00:00Z'
+    }
+
+    expect(getSubscriptionResetTime(timing, 'monthly')?.toISOString()).toBe('2026-03-03T05:00:00.000Z')
   })
 })

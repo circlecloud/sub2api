@@ -58,7 +58,11 @@ func (SubscriptionPlan) Fields() []ent.Field {
 			MaxLen(100).
 			Default(""),
 		field.Bool("for_sale").
-			Default(true),
+			Default(true).
+			StructTag(`json:"for_sale"`),
+		field.Bool("reset_enabled").
+			Default(true).
+			StructTag(`json:"reset_enabled"`),
 		field.Int("sort_order").
 			Default(0),
 		field.Time("created_at").
@@ -76,5 +80,6 @@ func (SubscriptionPlan) Indexes() []ent.Index {
 	return []ent.Index{
 		index.Fields("group_id"),
 		index.Fields("for_sale"),
+		index.Fields("group_id", "reset_enabled"),
 	}
 }
