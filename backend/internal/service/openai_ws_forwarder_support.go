@@ -345,19 +345,77 @@ func (s *OpenAIGatewayService) handleOpenAIWSTerminalTransientFailure(ctx contex
 		return terminalEvent
 	}
 	s.handleOpenAIWSFailureAccountSideEffects(ctx, account, canonicalModel, headers, payload)
+	status := openAIWSPayloadTransientStatus(payload)
+	if account != nil && account.Platform == PlatformGrok {
+		if status == 0 {
+			status = grokWSResponseFailedStatus(payload)
+		}
+		if status != 0 && !ShouldRetryProxyPoolSwitchFailover(account, status) {
+			_ = s.handleOpenAIWSAccountUpstreamErrorOnce(openAIWSAccountUpstreamErrorEffect{}, ctx, account, status, headers, payload, canonicalModel)
+		}
+		return terminalEvent
+	}
+	if status != 0 && !ShouldRetryProxyPoolSwitchFailover(account, status) {
+		s.handleOpenAIAccountUpstreamError(ctx, account, status, headers, payload, canonicalModel)
+	}
 	return terminalEvent
 }
 
-func (s *OpenAIGatewayService) handleOpenAIWSErrorEventTransientFailure(ctx context.Context, account *Account, canonicalModel string, headers http.Header, payload []byte) {
-	eventType, _, _ := parseOpenAIWSEventEnvelope(payload)
-	if eventType != "error" {
-		return
+func grokWSResponseFailedStatus(payload []byte) int {
+	if len(payload) == 0 {
+		return 0
+	}
+	status := int(gjson.GetBytes(payload, "response.error.status_code").Int())
+	if status == 0 {
+		status = int(gjson.GetBytes(payload, "response.error.status").Int())
+	}
+	if status == 0 {
+		status = int(gjson.GetBytes(payload, "error.status_code").Int())
+	}
+	if status == 0 {
+		status = int(gjson.GetBytes(payload, "error.status").Int())
 	}
 	if status != 0 {
-		if status == http.StatusTooManyRequests {
-			headers = openAIWSSemantic429Headers(account, canonicalModel, headers)
-		}
-		s.handleOpenAIAccountUpstreamError(ctx, account, status, headers, payload, canonicalModel)
+		return status
+	}
+	code := strings.TrimSpace(gjson.GetBytes(payload, "response.error.code").String())
+	errType := strings.TrimSpace(gjson.GetBytes(payload, "response.error.type").String())
+	message := strings.TrimSpace(gjson.GetBytes(payload, "response.error.message").String())
+	if code == "" {
+		code = strings.TrimSpace(gjson.GetBytes(payload, "error.code").String())
+	}
+	if errType == "" {
+		errType = strings.TrimSpace(gjson.GetBytes(payload, "error.type").String())
+	}
+	if message == "" {
+		message = strings.TrimSpace(gjson.GetBytes(payload, "error.message").String())
+	}
+	if isOpenAIWSRateLimitError(code, errType, message) {
+		return http.StatusTooManyRequests
+	}
+	code = strings.ToLower(code)
+	errType = strings.ToLower(errType)
+	message = strings.ToLower(message)
+	switch {
+	case code == "token_invalidated",
+		strings.Contains(code, "invalid_api_key"),
+		strings.Contains(code, "unauthorized"),
+		strings.Contains(errType, "authentication"):
+		return http.StatusUnauthorized
+	case strings.Contains(code, "forbidden"),
+		strings.Contains(errType, "permission"):
+		return http.StatusForbidden
+	case code == "server_is_overloaded", code == "slow_down", strings.Contains(message, "overloaded"):
+		return http.StatusServiceUnavailable
+	case strings.Contains(code, "server_error"),
+		strings.Contains(code, "internal_error"),
+		strings.Contains(code, "upstream_error"),
+		strings.Contains(errType, "server_error"),
+		strings.Contains(errType, "internal_error"),
+		strings.Contains(errType, "upstream_error"):
+		return http.StatusInternalServerError
+	default:
+		return 0
 	}
 }
 

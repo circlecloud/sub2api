@@ -53,11 +53,8 @@ func (e GrokMediaEndpoint) IsVideoLookupRequest() bool {
 }
 
 func (e GrokMediaEndpoint) IsGenerationRequest() bool {
-	if e == SeedanceEndpointCreate {
-		return true
-	}
 	switch e {
-	case GrokMediaEndpointImagesGenerations, GrokMediaEndpointImagesEdits, GrokMediaEndpointVideosGenerations, GrokMediaEndpointVideosEdits, GrokMediaEndpointVideosExtensions:
+	case GrokMediaEndpointImagesGenerations, GrokMediaEndpointImagesEdits, GrokMediaEndpointVideosGenerations, GrokMediaEndpointVideosEdits, GrokMediaEndpointVideosExtensions, SeedanceEndpointCreate:
 		return true
 	default:
 		return false
@@ -350,16 +347,21 @@ func (s *OpenAIGatewayService) ResolveGrokMediaVideoRequestAccount(
 // the ownership key; video lookups must neither escape nor refresh that key.
 func (s *OpenAIGatewayService) SelectGrokMediaVideoRequestAccount(
 	ctx context.Context, groupID *int64, sessionHash string, accountID int64, requestedModel string,
-) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
-	return s.SelectMediaVideoRequestAccount(ctx, groupID, sessionHash, accountID, requestedModel, PlatformGrok)
-}
-
-func (s *OpenAIGatewayService) SelectMediaVideoRequestAccount(
-	ctx context.Context, groupID *int64, sessionHash string, accountID int64, requestedModel, platform string,
+	capabilities ...OpenAIEndpointCapability,
 ) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
 	decision := OpenAIAccountScheduleDecision{Layer: openAIAccountScheduleLayerSessionSticky}
 	if accountID <= 0 || strings.TrimSpace(sessionHash) == "" {
 		return nil, decision, ErrNoAvailableAccounts
+	}
+	platform, capability := PlatformGrok, OpenAIEndpointCapabilityAny
+	if len(capabilities) > 0 {
+		switch capabilities[0] {
+		case OpenAIEndpointCapabilityAny:
+		case OpenAIEndpointCapabilitySeedance:
+			platform, capability = PlatformOpenAI, OpenAIEndpointCapabilitySeedance
+		default:
+			return nil, decision, ErrNoAvailableAccounts
+		}
 	}
 	ctx = s.withOpenAIGroupPrivacyRequirement(WithOpenAIProfitControlSuppressed(ctx), groupID)
 	scheduler := &defaultOpenAIAccountScheduler{service: s}
@@ -733,9 +735,9 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 	// 账号级请求头覆写最后应用，配置值优先于内置默认头。
 	account.ApplyHeaderOverrides(upstreamReq.Context(), upstreamReq.Header)
 
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
+	proxyURL, err := s.ResolveAccountProxyURL(ctx, account, upstreamReq.URL.String())
+	if err != nil {
+		return nil, fmt.Errorf("resolve proxy: %w", err)
 	}
 	upstreamStart := time.Now()
 	resp, err := s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
@@ -776,7 +778,7 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 	writeGrokMediaResponse(c, resp, respBody, s.responseHeaderFilter)
 	usage := grokMediaUsageFromResponse(endpoint, requestInfo, respBody)
 	resultModel := requestModel
-	resultBillingModel := requestModel
+	resultBillingModel := upstreamModel
 	if endpoint == GrokMediaEndpointVideoStatus {
 		// Status has no request body model; use upstream status fields when billable.
 		if m := strings.TrimSpace(usage.Model); m != "" {

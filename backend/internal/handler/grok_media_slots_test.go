@@ -209,6 +209,43 @@ func (r grokMediaSlotRepo) ListModelAvailabilityCandidates(_ context.Context, gr
 	}
 	return candidates, nil
 }
+
+func TestGrokMediaSlotRepoModelAvailabilityCandidates(t *testing.T) {
+	groupID := int64(24)
+	future := time.Now().Add(time.Hour)
+	repo := grokMediaSlotRepo{openAIImagesFailoverAccountRepo: openAIImagesFailoverAccountRepo{accounts: []service.Account{
+		{ID: 1, Platform: service.PlatformOpenAI, Status: service.StatusActive, Schedulable: true, GroupIDs: []int64{24}, RateLimitResetAt: &future},
+		{ID: 2, Platform: service.PlatformOpenAI, Status: service.StatusActive, Schedulable: true},
+		{ID: 3, Platform: service.PlatformGrok, Status: service.StatusActive, Schedulable: true, GroupIDs: []int64{24}},
+		{ID: 4, Platform: service.PlatformOpenAI, Status: "disabled", Schedulable: true, GroupIDs: []int64{24}},
+		{ID: 5, Platform: service.PlatformOpenAI, Status: service.StatusActive, Schedulable: false, GroupIDs: []int64{24}},
+		{ID: 6, Platform: service.PlatformOpenAI, Status: service.StatusActive, Schedulable: true, GroupIDs: []int64{25}},
+	}}}
+	for _, tc := range []struct {
+		name           string
+		group          *int64
+		platforms      []string
+		includeGrouped bool
+		want           []int64
+	}{
+		{"bound group", &groupID, []string{service.PlatformOpenAI}, false, []int64{1}},
+		{"ungrouped", nil, []string{service.PlatformOpenAI}, false, []int64{2}},
+		{"all groups", nil, []string{service.PlatformOpenAI}, true, []int64{1, 2, 6}},
+		{"multiple platforms", &groupID, []string{service.PlatformOpenAI, service.PlatformGrok}, false, []int64{1, 3}},
+		{"empty platforms", nil, nil, true, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			accounts, err := repo.ListModelAvailabilityCandidates(context.Background(), tc.group, tc.platforms, tc.includeGrouped)
+			require.NoError(t, err)
+			var ids []int64
+			for _, account := range accounts {
+				ids = append(ids, account.ID)
+			}
+			require.Equal(t, tc.want, ids)
+		})
+	}
+}
+
 type grokMediaSlotUpstream struct {
 	service.HTTPUpstream
 	call  func(*http.Request, int64) (*http.Response, error)
@@ -227,6 +264,11 @@ func (p grokMediaSlotProber) ProbeMediaEligibility(ctx context.Context, id int64
 }
 
 func newGrokMediaSlotHandler(t *testing.T, oauth, mismatch bool, platforms ...string) (*OpenAIGatewayHandler, *grokMediaSlotsCache, *grokMediaSlotBindings, *grokMediaSlotUpstream) {
+	t.Helper()
+	return newGrokMediaSlotHandlerConfigured(t, oauth, mismatch, nil, platforms...)
+}
+
+func newGrokMediaSlotHandlerConfigured(t *testing.T, oauth, mismatch bool, configure func([]service.Account), platforms ...string) (*OpenAIGatewayHandler, *grokMediaSlotsCache, *grokMediaSlotBindings, *grokMediaSlotUpstream) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	accounts := make([]service.Account, 3)

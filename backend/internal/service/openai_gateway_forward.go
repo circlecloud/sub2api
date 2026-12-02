@@ -557,7 +557,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		}
 	}
 
-	if account.UsesOpenAICodexProtocol() {
+	if (account.UsesOpenAICodexProtocol() && account.Platform != PlatformGrok) || IsOpenAIChatGPTCodexAccount(account) {
 		decoded, decodeErr := ensureReqBody()
 		if decodeErr != nil {
 			return nil, decodeErr

@@ -21,8 +21,10 @@ import (
 
 type grokImportAdminService struct {
 	*stubAdminService
-	mu     sync.Mutex
-	nextID int64
+	mu          sync.Mutex
+	nextID      int64
+	updatedID   int64
+	updateInput *service.UpdateAccountInput
 }
 
 func newGrokImportAdminService() *grokImportAdminService {
@@ -71,6 +73,7 @@ func (s *grokImportAdminService) UpdateAccountAndClearError(_ context.Context, i
 		UpdatedAt:   time.Now(),
 	}, nil
 }
+
 type grokImportOAuthClientStub struct{}
 
 func (grokImportOAuthClientStub) ExchangeCode(context.Context, string, string, string, string, string) (*xai.TokenResponse, error) {
@@ -87,6 +90,36 @@ func (grokImportOAuthClientStub) LoginWithPassword(context.Context, string, stri
 
 func (grokImportOAuthClientStub) ConvertSSOToBuild(context.Context, string, string) (*xai.TokenResponse, error) {
 	return &xai.TokenResponse{AccessToken: "access-token", RefreshToken: "refresh-token", ExpiresIn: 3600}, nil
+}
+
+func TestGrokSSOReauthUpdatesSpecifiedAccountAtomically(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	adminService := newGrokImportAdminService()
+	oauthService := service.NewGrokOAuthService(nil, grokImportOAuthClientStub{})
+	defer oauthService.Stop()
+	handler := NewGrokOAuthHandler(oauthService, adminService, nil, nil)
+
+	router := gin.New()
+	router.POST("/api/v1/admin/grok/sso-to-oauth", handler.CreateAccountsFromSSO)
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(
+		http.MethodPost,
+		"/api/v1/admin/grok/sso-to-oauth",
+		strings.NewReader(`{"account_id":42,"sso_tokens":["sso-one"]}`),
+	)
+	request.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(recorder, request)
+
+	require.Equal(t, http.StatusOK, recorder.Code)
+	require.Contains(t, recorder.Body.String(), `"updated":[`)
+	require.NotContains(t, recorder.Body.String(), `"failed":[{"`)
+	require.Equal(t, int64(42), adminService.updatedID)
+	require.NotNil(t, adminService.updateInput)
+	require.Equal(t, service.PlatformGrok, adminService.updateInput.RequiredPlatform)
+	require.Equal(t, []string{service.AccountTypeOAuth}, adminService.updateInput.AllowedCurrentTypes)
+	require.Equal(t, "access-token", adminService.updateInput.Credentials["access_token"])
+	require.Equal(t, "refresh-token", adminService.updateInput.Credentials["refresh_token"])
+	require.NotContains(t, adminService.updateInput.Credentials, "base_url")
 }
 
 func TestGrokSSOBatchImportKeepsCreatedAccountsWhenOneAutomaticProbeFails(t *testing.T) {

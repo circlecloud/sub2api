@@ -19,8 +19,14 @@ import (
 	"go.uber.org/zap"
 )
 
-func ProvideGrokOAuthService(proxyRepo ProxyRepository, oauthClient GrokOAuthClient, cfg *config.Config, redisClient *redis.Client) *GrokOAuthService {
-	svc := NewGrokOAuthService(proxyRepo, oauthClient, cfg)
+func ProvideGrokOAuthService(
+	proxyRepo ProxyRepository,
+	oauthClient GrokOAuthClient,
+	cfg *config.Config,
+	redisClient *redis.Client,
+	proxyResolver *ProxyResolver,
+) *GrokOAuthService {
+	svc := NewGrokOAuthService(proxyRepo, oauthClient, cfg, proxyResolver)
 	// wire.go is depguard-exempt for redis; construct the Redis session store here.
 	if redisClient != nil {
 		svc = svc.WithSessionStore(xai.NewRedisSessionStore(redisClient))
@@ -308,6 +314,7 @@ func ProvideGrokQuotaService(
 	cfg *config.Config,
 	usageLogRepo UsageLogRepository,
 	settingService *SettingService,
+	proxyResolver *ProxyResolver,
 ) *GrokQuotaService {
 	return NewGrokQuotaService(accountRepo, proxyRepo, tokenProvider, httpUpstream, cfg, usageLogRepo, settingService, proxyResolver)
 }

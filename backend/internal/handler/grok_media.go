@@ -240,8 +240,8 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		var selection *service.AccountSelectionResult
 		var scheduleDecision service.OpenAIAccountScheduleDecision
 		if boundLookupAccountID > 0 {
-			selection, scheduleDecision, err = h.gatewayService.SelectMediaVideoRequestAccount(
-				requestCtx, apiKey.GroupID, sessionHash, boundLookupAccountID, routingModel, platform,
+			selection, scheduleDecision, err = h.gatewayService.SelectGrokMediaVideoRequestAccount(
+				requestCtx, apiKey.GroupID, sessionHash, boundLookupAccountID, routingModel, requiredCapability,
 			)
 		} else {
 			selection, scheduleDecision, err = h.gatewayService.SelectAccountWithSchedulerForCapability(
@@ -417,6 +417,10 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 					)
 					return
 				}
+				proxyPoolRetry := service.ShouldRetryProxyPoolSwitchFailover(account, failoverErr.StatusCode)
+				if proxyPoolRetry {
+					h.gatewayService.ReportProxyPoolUpstreamStatus(requestCtx, account, failoverErr.StatusCode)
+				}
 				if failoverErr.ShouldReportAccountScheduleFailure() {
 					h.gatewayService.ReportOpenAIAccountScheduleResult(account, grokMediaScheduleModel(account, routingModel, nil), false, nil)
 				}
@@ -483,7 +487,17 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 			return
 		}
 
-		h.gatewayService.ReportOpenAIAccountScheduleResult(account, grokMediaScheduleModel(account, routingModel, result), true, nil)
+		if result == nil {
+			h.gatewayService.ReportOpenAIAccountScheduleResult(account, grokMediaScheduleModel(account, routingModel, nil), false, nil)
+			return
+		}
+		h.gatewayService.ReportOpenAIAccountScheduleResult(account, grokMediaScheduleModel(account, routingModel, result), result.SucceededForScheduling(), result.FirstTokenMs)
+		if !result.SucceededForScheduling() && result.ImageCount <= 0 {
+			return
+		}
+		if failoverClientGone(c) {
+			return
+		}
 		if isGrokVideoCreateEndpoint(endpoint) && strings.TrimSpace(result.ResponseID) != "" {
 			if err := h.gatewayService.BindGrokMediaVideoRequestAccount(
 				requestCtx, apiKey.GroupID, result.ResponseID, subject.UserID, apiKey.ID, account.ID,
@@ -746,12 +760,15 @@ func recordGrokMediaUsage(
 	inboundEndpoint := GetInboundEndpoint(c)
 	upstreamEndpoint := GetUpstreamEndpoint(c, account.Platform)
 	quotaPlatform := service.QuotaPlatform(c.Request.Context(), apiKey)
-	// OriginalModel 记录客户端请求的模型：composite 分组下 body 已被改写为具体模型，
-	// 公开别名需从 context 取回，与其他端点的用量归因口径一致（计费不受影响：
-	// BillingModelSource 为空不会触发来源覆盖）。
+	// OriginalModel 记录客户端请求的公开模型；ChannelMappedModel 优先记录
+	// 实际上游模型，缺失时回退账号映射，兼顾 composite 归因与调度/计费口径。
+	channelMappedModel := strings.TrimSpace(result.UpstreamModel)
+	if channelMappedModel == "" {
+		channelMappedModel = account.GetMappedModel(requestModel)
+	}
 	channelUsageFields := service.ChannelUsageFields{
 		OriginalModel:      clientRequestedModel(c, requestModel),
-		ChannelMappedModel: requestModel,
+		ChannelMappedModel: channelMappedModel,
 	}
 	// Async video: force durable task request id and release claim if billing fails.
 	videoTaskID := ""

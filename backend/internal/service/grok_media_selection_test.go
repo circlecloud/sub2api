@@ -97,14 +97,18 @@ func TestGrokVideoStickySelectionIgnoresHealthEscape(t *testing.T) {
 	scheduler := &defaultOpenAIAccountScheduler{service: svc, stats: stats}
 	req := OpenAIAccountScheduleRequest{GroupID: &groupID, Platform: PlatformGrok,
 		SessionHash: "task", StickyAccountID: 1, PreserveStickyBinding: true}
-	selection, escaped, err := scheduler.selectBySessionHash(context.Background(), req)
+	selection, escapedAccountID, escapedReason, err := scheduler.selectBySessionHash(context.Background(), req)
 	require.NoError(t, err)
 	require.Nil(t, selection)
-	require.True(t, escaped)
+	require.Equal(t, account.ID, escapedAccountID)
+	require.Equal(t, "error_rate", escapedReason)
 	req.DisableStickyEscape = true
-	selection, escaped, err = scheduler.selectBySessionHash(context.Background(), req)
+	selection, escapedAccountID, escapedReason, err = scheduler.selectBySessionHash(context.Background(), req)
 	require.NoError(t, err)
-	require.False(t, escaped)
+	require.Zero(t, escapedAccountID)
+	require.Empty(t, escapedReason)
+	require.NotNil(t, selection)
+	require.Equal(t, account.ID, selection.Account.ID)
 	require.True(t, selection.Acquired)
 	selection.ReleaseFunc()
 }

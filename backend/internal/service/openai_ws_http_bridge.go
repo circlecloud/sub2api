@@ -659,16 +659,36 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 			upstreamMsg = http.StatusText(resp.StatusCode)
 		}
 		shouldFailover := s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMsg, respBody)
+		grokContentPolicyRejection := false
 		if account.Platform == PlatformGrok {
-			shouldFailover = s.shouldFailoverGrokUpstreamError(resp.StatusCode, respBody)
-			s.handleGrokAccountUpstreamError(withGrokTeamRateLimitModel(ctx, resolveGrokWSUpstreamModel(account, body, originalModel)), account, resp.StatusCode, resp.Header, respBody)
-			if shouldFailover && (turn == 1 || resp.StatusCode == http.StatusTooManyRequests) {
-				return nil, newOpenAIUpstreamFailoverError(resp.StatusCode, resp.Header, respBody, upstreamMsg, false)
+			grokContentPolicyRejection = isGrokContentPolicyRejection(resp.StatusCode, respBody)
+			shouldFailover = !grokContentPolicyRejection && s.shouldFailoverGrokUpstreamError(resp.StatusCode, respBody)
+		}
+		proxyPoolRetry := ShouldRetryProxyPoolSwitchFailover(account, resp.StatusCode)
+		if shouldFailover && (turn == 1 || resp.StatusCode == http.StatusTooManyRequests) {
+			if account.Platform == PlatformGrok && proxyPoolRetry {
+				return nil, newOpenAIUpstreamFailoverError(resp.StatusCode, resp.Header, respBody, upstreamMsg, true)
 			}
 			return nil, s.handleFailoverErrorResponsePassthrough(ctx, resp, c, account, body, respBody, imageIntent)
 		}
-		if account.Platform != PlatformGrok && (shouldFailover || shouldCooldownOpenAITransientUpstreamError(resp.StatusCode, respBody)) {
-			s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, actualModel)
+		if !proxyPoolRetry {
+			canonicalModel := canonicalOpenAIAccountSchedulingModel(account, originalModel)
+			if account.Platform == PlatformGrok {
+				if !grokContentPolicyRejection {
+					s.handleGrokAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody)
+				}
+			} else if shouldFailover || shouldCooldownOpenAITransientUpstreamError(resp.StatusCode, respBody) {
+				_ = s.handleOpenAIWSAccountUpstreamErrorOnceForImageIntent(
+					openAIWSAccountUpstreamErrorEffect{},
+					ctx,
+					account,
+					resp.StatusCode,
+					resp.Header,
+					respBody,
+					imageIntent,
+					canonicalModel,
+				)
+			}
 		}
 		clientError := buildOpenAIWSHTTPBridgeErrorEvent(resp.StatusCode, upstreamMsg)
 		if writeErr := writeClientMessage(clientError); writeErr == nil {
@@ -885,6 +905,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		}
 		suppressClientMessage := officialOpenAIResponses && bareErrorPending && eventType != "response.failed"
 		if eventType == "error" || eventType == "response.failed" {
+			errCodeRaw, errTypeRaw, errMsgRaw := parseOpenAIWSErrorEventFields(upstreamMessage)
 			errMessage := extractOpenAISSEErrorMessage(upstreamMessage)
 			if errMessage == "" {
 				errMessage = "upstream error event"
@@ -903,24 +924,20 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 					)
 				}
 			}
-			requestScopedCapacity := isOpenAIUpstreamCapacityShedEvent(upstreamMessage)
-			if account.Platform == PlatformGrok && eventType == "error" {
-				// SSE error events do not carry an HTTP status. The local status
-				// mapper therefore defaults unknown xAI codes (for example
-				// new_sensitive) to 502; classify the body as a request-scoped
-				// 403 before applying status-based failover or account state.
-				if isGrokContentPolicyRejection(http.StatusForbidden, upstreamMessage) {
-					shouldFailover = false
-				} else {
-					shouldFailover = s.shouldFailoverGrokUpstreamError(statusCode, upstreamMessage)
-					s.handleGrokAccountUpstreamError(ctx, account, statusCode, resp.Header, upstreamMessage)
-				}
+			if transientStatus := openAIWSPayloadTransientStatus(upstreamMessage); transientStatus != 0 {
+				statusCode = transientStatus
 			}
-			// A disconnected client needs this attempt drained for usage, not replayed,
-			// even when only non-semantic heartbeats were delivered.
-			if !clientDisconnected && !wroteDownstream && shouldFailover && (turn == 1 || statusCode == http.StatusTooManyRequests) {
-				if account.Platform == PlatformGrok {
-					return nil, newOpenAIUpstreamFailoverError(statusCode, resp.Header, upstreamMessage, errMessage, false)
+			grokContentPolicyRejection := account.Platform == PlatformGrok && isGrokContentPolicyRejection(http.StatusForbidden, upstreamMessage)
+			if grokContentPolicyRejection {
+				shouldFailover = false
+			} else if account.Platform == PlatformGrok {
+				shouldFailover = s.shouldFailoverGrokUpstreamError(statusCode, upstreamMessage)
+			} else {
+				shouldFailover = s.shouldFailoverOpenAIUpstreamResponse(account, statusCode, errMessage, upstreamMessage)
+				// A 403 inside an HTTP 200 stream may reject only this request.
+				// Unlike an HTTP 403, it requires account or credential evidence.
+				if statusCode == http.StatusForbidden {
+					shouldFailover = shouldFailover && openAIStream403AccountFailure(upstreamMessage, errMessage)
 				}
 			}
 			requestScopedCapacity := isOpenAIUpstreamCapacityShedEvent(upstreamMessage)
@@ -946,6 +963,19 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 				capacityFailoverSuppressedLogged = true
 			}
 			if eventType == "error" && !officialOpenAIResponses {
+				proxyPoolRetry := ShouldRetryProxyPoolSwitchFailover(account, statusCode)
+				canFailover := turn == 1 && !wroteDownstream && !clientDisconnected && shouldFailover
+				accountImageIntent := imageIntent && (!proxyPoolRetry || canFailover)
+				canonicalModel := canonicalOpenAIAccountSchedulingModel(account, originalModel)
+				var upstreamErrorEffect openAIWSAccountUpstreamErrorEffect
+				if !grokContentPolicyRejection {
+					upstreamErrorEffect = s.handleOpenAIWSErrorEventTransientFailure(ctx, account, canonicalModel, resp.Header, upstreamMessage, accountImageIntent)
+					upstreamErrorEffect = s.persistOpenAIWSRateLimitSignal(upstreamErrorEffect, ctx, account, resp.Header, upstreamMessage, errCodeRaw, errTypeRaw, errMsgRaw, canonicalModel, accountImageIntent)
+				}
+				if canFailover {
+					retryableOnSameAccount := ShouldRetryFailoverOnSameAccount(account, statusCode) && !upstreamErrorEffect.AccountStateChanged && !s.isOpenAIAccountRequestRuntimeBlocked(account, canonicalModel)
+					return nil, upstreamErrorEffect.attachTo(newOpenAIUpstreamFailoverError(statusCode, resp.Header, upstreamMessage, errMessage, retryableOnSameAccount))
+				}
 				upstreamEventErr = errors.New(errMessage)
 			} else if eventType == "error" {
 				bareErrorPending = true

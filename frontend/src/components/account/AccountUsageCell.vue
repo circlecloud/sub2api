@@ -2170,24 +2170,56 @@ const attachVisibilityObserver = () => {
   observer.observe(rootRef.value)
 }
 
-const loadActiveUsage = async () => {
-  const accountID = props.account.id
-  const refreshKey = usageRefreshKey.value
-  activeQueryLoading.value = true
-  error.value = null
-  try {
-    const result = await adminAPI.accounts.getUsage(accountID, 'active', true)
-    if (!unmounted.value && props.account.id === accountID) {
-      usageInfo.value = result
-      _usageCache.set(accountID, { data: result, ts: Date.now(), refreshKey })
+// The probe persists upstream quota state. Merge the observed snapshot immediately,
+// then refresh through the same queued/batched usage path used by the rest of the cell.
+const handleGrokProbed = async (result: GrokQuotaProbeResult) => {
+  const current = usageInfo.value
+  if (current) {
+    const snapshot = result.snapshot
+    const statusCode = snapshot?.status_code ?? result.status_code
+    const hasActiveProbeSnapshot = snapshot != null && (
+      result.source === 'active_probe' ||
+      result.source === 'hybrid_probe' ||
+      snapshot.observation_source === 'active_probe'
+    )
+    const probeSucceeded = hasActiveProbeSnapshot &&
+      statusCode != null && statusCode >= 200 && statusCode < 300
+    const snapshotEntitlement = snapshot?.entitlement_status?.trim()
+    const currentEntitlement = current.grok_entitlement_status?.trim()
+    const entitlementStatus = snapshotEntitlement || (
+      probeSucceeded && currentEntitlement?.toLowerCase() === 'forbidden'
+        ? undefined
+        : current.grok_entitlement_status
+    )
+    const merged: AccountUsageInfo = {
+      ...current,
+      grok_billing: result.billing ?? current.grok_billing,
+      grok_local_usage_24h: result.local_usage_24h ?? current.grok_local_usage_24h,
+      grok_local_usage_7d: result.local_usage_7d ?? current.grok_local_usage_7d,
+      grok_local_usage_monthly: result.local_usage_monthly ?? current.grok_local_usage_monthly,
+      grok_request_quota: snapshot?.requests ?? current.grok_request_quota,
+      grok_token_quota: snapshot?.tokens ?? current.grok_token_quota,
+      grok_retry_after_seconds: snapshot?.retry_after_seconds ?? current.grok_retry_after_seconds,
+      grok_entitlement_status: entitlementStatus,
+      grok_quota_snapshot_state: result.billing
+        ? 'billing_observed'
+        : snapshot?.headers_observed
+          ? 'observed'
+          : current.grok_quota_snapshot_state,
+      grok_last_quota_probe_at: result.billing?.fetched_at ?? snapshot?.last_probe_at ?? current.grok_last_quota_probe_at,
+      grok_last_headers_seen_at: snapshot?.last_headers_seen_at ?? current.grok_last_headers_seen_at,
+      grok_last_status_code: result.status_code ?? snapshot?.status_code ?? current.grok_last_status_code,
+      is_forbidden: probeSucceeded ? false : current.is_forbidden,
+      forbidden_reason: probeSucceeded ? undefined : current.forbidden_reason,
+      forbidden_type: probeSucceeded ? undefined : current.forbidden_type,
+      validation_url: probeSucceeded ? undefined : current.validation_url,
+      needs_verify: probeSucceeded ? false : current.needs_verify,
+      is_banned: probeSucceeded ? false : current.is_banned,
+      error: result.billing || snapshot ? undefined : current.error,
+      error_code: result.billing || snapshot ? undefined : current.error_code
     }
-  } catch (e: any) {
-    if (!unmounted.value && props.account.id === accountID) {
-      error.value = t('common.error')
-      console.error('Failed to load active usage:', e)
-    }
-  } finally {
-    if (!unmounted.value) activeQueryLoading.value = false
+    usageInfo.value = merged
+    cacheSuccessfulUsage(props.account.id, merged, usageRefreshKey.value, fireflyUsageVersion.value)
   }
 
   if (isBatchManaged.value) {

@@ -101,18 +101,26 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 
 	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
 	defer releaseUpstreamCtx()
+	upstreamReq, err := buildGrokResponsesRequest(upstreamCtx, c, account, patchedBody, token, cacheIdentity, s.cfg, s.settingService)
+	if err != nil {
+		return nil, err
+	}
 
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
+	// Resolve exactly once so the invalid_encrypted_content retry keeps the same
+	// proxy-pool member and routing identity as the rejected first attempt.
+	proxyURL, err := s.ResolveAccountProxyURL(ctx, account, upstreamReq.URL.String())
+	if err != nil {
+		return nil, fmt.Errorf("resolve proxy: %w", err)
 	}
 
 	upstreamStart := time.Now()
 	var resp *http.Response
 	for attempt := 0; ; attempt++ {
-		upstreamReq, buildErr := buildGrokResponsesRequest(upstreamCtx, c, account, patchedBody, token, cacheIdentity, s.cfg, s.settingService)
-		if buildErr != nil {
-			return nil, buildErr
+		if attempt > 0 {
+			upstreamReq, err = buildGrokResponsesRequest(upstreamCtx, c, account, patchedBody, token, cacheIdentity, s.cfg, s.settingService)
+			if err != nil {
+				return nil, err
+			}
 		}
 
 		resp, err = s.doOpenAIUpstream(upstreamReq, proxyURL, account)
@@ -180,12 +188,18 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 			Kind:               kind,
 			Message:            upstreamMsg,
 		})
+		retryableOnSameAccount := ShouldRetryFailoverOnSameAccount(account, resp.StatusCode)
 		errCtx := withGrokTeamRateLimitModel(ctx, upstreamModel)
-		s.handleGrokAccountUpstreamError(errCtx, account, resp.StatusCode, resp.Header, respBody)
-		// Quota/rate-limit responses stamp the team+model overlay. Capacity is
-		// request pressure and must not hide sibling accounts.
-		if shouldMarkGrokTeamModelRateLimit(resp.StatusCode, respBody) {
-			markGrokTeamModelRateLimit(account, upstreamModel, resolveGrokTeamRateLimitUntil(time.Now().Add(grokTeamRateLimitDefaultTTL), time.Now()))
+		if !ShouldRetryProxyPoolSwitchFailover(account, resp.StatusCode) {
+			s.handleGrokAccountUpstreamError(errCtx, account, resp.StatusCode, resp.Header, respBody)
+		}
+		// Proxy-pool switch failover must not mutate account state, but team+model
+		// cooldown still applies so sibling accounts skip the exhausted model.
+		if shouldMarkGrokTeamModelRateLimit(resp.StatusCode, respBody) ||
+			resp.StatusCode == http.StatusTooManyRequests ||
+			classifyGrokUpstreamFailure(resp.StatusCode, respBody, upstreamModel).Class == GrokFailureFreeUsage {
+			now := time.Now()
+			markGrokTeamModelRateLimit(account, upstreamModel, resolveGrokTeamRateLimitUntil(now.Add(grokTeamRateLimitDefaultTTL), now))
 		}
 		if s.shouldFailoverGrokUpstreamError(resp.StatusCode, respBody) {
 			retryable, retryDelay, retryDeadline, retryMax := grokSameAccountRetryMetadata(account, resp.StatusCode, respBody)
@@ -193,7 +207,7 @@ func (s *OpenAIGatewayService) forwardGrokResponses(
 				StatusCode:               resp.StatusCode,
 				ResponseBody:             respBody,
 				ResponseHeaders:          resp.Header.Clone(),
-				RetryableOnSameAccount:   retryable,
+				RetryableOnSameAccount:   retryable && retryableOnSameAccount,
 				RequestScopedTransient:   retryable && resp.StatusCode == http.StatusTooManyRequests,
 				SameAccountRetryDelay:    retryDelay,
 				SameAccountRetryDeadline: retryDeadline,
@@ -1406,9 +1420,9 @@ func (s *OpenAIGatewayService) describeGrokComposerImage(
 		return "", OpenAIUsage{}, fmt.Errorf("build grok composer image bridge request: %w", err)
 	}
 
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
+	proxyURL, err := s.ResolveAccountProxyURL(ctx, account, upstreamReq.URL.String())
+	if err != nil {
+		return "", OpenAIUsage{}, fmt.Errorf("resolve proxy: %w", err)
 	}
 
 	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
@@ -1438,14 +1452,17 @@ func (s *OpenAIGatewayService) describeGrokComposerImage(
 			Kind:               kind,
 			Message:            upstreamMsg,
 		})
-		s.handleGrokAccountUpstreamError(withGrokTeamRateLimitModel(ctx, grokComposerImageBridgeVisionModel), account, resp.StatusCode, resp.Header, respBody)
+		retryableOnSameAccount := ShouldRetryFailoverOnSameAccount(account, resp.StatusCode)
+		if !ShouldRetryProxyPoolSwitchFailover(account, resp.StatusCode) {
+			s.handleGrokAccountUpstreamError(withGrokTeamRateLimitModel(ctx, grokComposerImageBridgeVisionModel), account, resp.StatusCode, resp.Header, respBody)
+		}
 		if s.shouldFailoverGrokUpstreamError(resp.StatusCode, respBody) {
 			retryable, retryDelay, retryDeadline, retryMax := grokSameAccountRetryMetadata(account, resp.StatusCode, respBody)
 			return "", OpenAIUsage{}, &UpstreamFailoverError{
 				StatusCode:               resp.StatusCode,
 				ResponseBody:             respBody,
 				ResponseHeaders:          resp.Header.Clone(),
-				RetryableOnSameAccount:   retryable,
+				RetryableOnSameAccount:   retryable && retryableOnSameAccount,
 				RequestScopedTransient:   retryable && resp.StatusCode == http.StatusTooManyRequests,
 				SameAccountRetryDelay:    retryDelay,
 				SameAccountRetryDeadline: retryDeadline,
@@ -2015,7 +2032,7 @@ func persistGrokTransientModelCooldown(account *Account, decision GrokUpstreamFa
 }
 
 func (s *OpenAIGatewayService) handleGrokAccountUpstreamError(ctx context.Context, account *Account, statusCode int, headers http.Header, responseBody []byte) {
-	if s == nil || account == nil {
+	if s == nil || account == nil || ShouldRetryProxyPoolSwitchFailover(account, statusCode) {
 		return
 	}
 	if isGrokContentPolicyRejection(statusCode, responseBody) {
