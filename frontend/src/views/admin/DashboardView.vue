@@ -313,7 +313,7 @@
               :end-date="endDate"
               @ranking-click="goToUserUsage"
             />
-            <TokenUsageTrend :trend-data="trendData" :loading="chartsLoading" />
+            <TokenUsageTrend v-model:metric="trendMetric" :trend-data="trendData" :loading="chartsLoading" />
           </div>
 
           <!-- User Usage Trend (Full Width) -->
@@ -360,7 +360,8 @@ import type {
   TrendDataPoint,
   ModelStat,
   UserUsageTrendPoint,
-  UserSpendingRankingItem
+  UserSpendingRankingItem,
+  UsageDashboardMetric
 } from '@/types'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import LoadingSpinner from '@/components/common/LoadingSpinner.vue'
@@ -406,6 +407,7 @@ const rankingError = ref(false)
 
 // Chart data
 const trendData = ref<TrendDataPoint[]>([])
+const trendMetric = ref<UsageDashboardMetric>('tokens')
 const modelStats = ref<ModelStat[]>([])
 const userTrend = ref<UserUsageTrendPoint[]>([])
 const userTrendMetric = ref<'tokens' | 'actual_cost'>('tokens')
@@ -516,6 +518,10 @@ const lineOptions = computed(() => ({
   }
 }))
 
+const toFiniteNumber = (value: unknown): number => {
+  return typeof value === 'number' && Number.isFinite(value) ? value : 0
+}
+
 // User trend chart data
 const userTrendChartData = computed(() => {
   if (!userTrend.value?.length) return null
@@ -544,7 +550,10 @@ const userTrendChartData = computed(() => {
     if (!userGroups.has(key)) {
       userGroups.set(key, { name: getDisplayName(point), data: new Map() })
     }
-    userGroups.get(key)!.data.set(point.date, userTrendMetric.value === 'tokens' ? point.tokens : point.actual_cost)
+    userGroups.get(key)!.data.set(
+      point.date,
+      toFiniteNumber(userTrendMetric.value === 'tokens' ? point.tokens : point.actual_cost)
+    )
   })
 
   const sortedDates = Array.from(allDates).sort()
@@ -582,44 +591,40 @@ const userTrendChartData = computed(() => {
 const formatUserTrendValue = (value: number): string =>
   userTrendMetric.value === 'tokens' ? formatTokens(value) : `$${formatCost(value)}`
 
-const formatTokens = (value: number | undefined): string => {
-  if (value === undefined || value === null) return '0'
-  if (value >= 1_000_000_000) {
-    return `${(value / 1_000_000_000).toFixed(2)}B`
-  } else if (value >= 1_000_000) {
-    return `${(value / 1_000_000).toFixed(2)}M`
-  } else if (value >= 1_000) {
-    return `${(value / 1_000).toFixed(2)}K`
+const formatTokens = (value: unknown): string => {
+  const normalized = toFiniteNumber(value)
+  if (normalized >= 1_000_000_000) {
+    return `${(normalized / 1_000_000_000).toFixed(2)}B`
+  } else if (normalized >= 1_000_000) {
+    return `${(normalized / 1_000_000).toFixed(2)}M`
+  } else if (normalized >= 1_000) {
+    return `${(normalized / 1_000).toFixed(2)}K`
   }
-  return value.toLocaleString()
+  return normalized.toLocaleString()
 }
 
-const toFiniteNumber = (value: unknown): number => {
-  const numberValue = Number(value)
-  return Number.isFinite(numberValue) ? numberValue : 0
-}
-
-const formatNumber = (value: number | null | undefined): string => {
+const formatNumber = (value: unknown): string => {
   return toFiniteNumber(value).toLocaleString()
 }
 
-const formatCost = (value: number | null | undefined): string => {
-  const safeValue = toFiniteNumber(value)
-  if (safeValue >= 1000) {
-    return (safeValue / 1000).toFixed(2) + 'K'
-  } else if (safeValue >= 1) {
-    return safeValue.toFixed(2)
-  } else if (safeValue >= 0.01) {
-    return safeValue.toFixed(3)
+const formatCost = (value: unknown): string => {
+  const normalized = toFiniteNumber(value)
+  if (normalized >= 1000) {
+    return (normalized / 1000).toFixed(2) + 'K'
+  } else if (normalized >= 1) {
+    return normalized.toFixed(2)
+  } else if (normalized >= 0.01) {
+    return normalized.toFixed(3)
   }
-  return safeValue.toFixed(4)
+  return normalized.toFixed(4)
 }
 
-const formatDuration = (ms: number): string => {
-  if (ms >= 1000) {
-    return `${(ms / 1000).toFixed(2)}s`
+const formatDuration = (ms: unknown): string => {
+  const normalized = toFiniteNumber(ms)
+  if (normalized >= 1000) {
+    return `${(normalized / 1000).toFixed(2)}s`
   }
-  return `${Math.round(ms)}ms`
+  return `${Math.round(normalized)}ms`
 }
 
 const goToUserUsage = (item: UserSpendingRankingItem) => {
@@ -733,9 +738,9 @@ const loadUserSpendingRanking = async () => {
     })
     if (currentSeq !== rankingLoadSeq) return
     rankingItems.value = response.ranking || []
-    rankingTotalActualCost.value = response.total_actual_cost || 0
-    rankingTotalRequests.value = response.total_requests || 0
-    rankingTotalTokens.value = response.total_tokens || 0
+    rankingTotalActualCost.value = toFiniteNumber(response.total_actual_cost)
+    rankingTotalRequests.value = toFiniteNumber(response.total_requests)
+    rankingTotalTokens.value = toFiniteNumber(response.total_tokens)
   } catch (error) {
     if (currentSeq !== rankingLoadSeq) return
     console.error('Error loading user spending ranking:', error)

@@ -2,31 +2,36 @@ import { getConfiguredTableDefaultPageSize, normalizeTablePageSize } from '@/uti
 
 const STORAGE_KEY = 'table-page-size'
 
-export function getPersistedPageSize(fallback = getConfiguredTableDefaultPageSize()): number {
-  if (typeof window !== 'undefined' && window.__APP_CONFIG__?.table_default_page_size !== undefined) {
-    return normalizeTablePageSize(getConfiguredTableDefaultPageSize())
-  }
+export function getPersistedPageSize(
+  fallback = getConfiguredTableDefaultPageSize(),
+  storageKey = STORAGE_KEY,
+  pageSizeOptions?: readonly number[]
+): number {
+  const normalize = (size: number) => pageSizeOptions
+    ? (pageSizeOptions.includes(size) ? size : fallback)
+    : normalizeTablePageSize(size)
 
   if (typeof window !== 'undefined') {
     try {
-      const stored = window.localStorage.getItem(STORAGE_KEY)
+      const stored = window.localStorage.getItem(storageKey)
       if (stored !== null) {
         const parsed = Number(stored)
         if (Number.isFinite(parsed)) {
-          return normalizeTablePageSize(parsed)
+          return normalize(parsed)
         }
       }
     } catch (error) {
       console.warn('Failed to read persisted page size:', error)
     }
   }
-  return normalizeTablePageSize(getConfiguredTableDefaultPageSize() || fallback)
+
+  return normalize(pageSizeOptions ? fallback : getConfiguredTableDefaultPageSize() || fallback)
 }
 
-export function setPersistedPageSize(size: number): void {
+export function setPersistedPageSize(size: number, storageKey = STORAGE_KEY): void {
   if (typeof window === 'undefined') return
   try {
-    window.localStorage.setItem(STORAGE_KEY, String(size))
+    window.localStorage.setItem(storageKey, String(size))
   } catch (error) {
     console.warn('Failed to persist page size:', error)
   }

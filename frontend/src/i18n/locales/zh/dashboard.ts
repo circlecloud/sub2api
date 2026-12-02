@@ -37,6 +37,7 @@ export default {
     group: '分组',
     noGroup: '无分组',
     requests: '请求',
+    metricRequests: '按请求',
     tokens: 'Token',
     actual: '实际',
     standard: '标准',
@@ -418,6 +419,56 @@ export default {
     timeRange: '时间范围',
     exportCsv: '导出 CSV',
     exportExcel: '导出 Excel',
+    metric: {
+      label: '维度',
+      tokens: 'Token用量',
+      requests: '调用次数',
+      actualCost: '实际消费'
+    },
+    trend: {
+      tokens: {
+        title: 'Token 用量趋势',
+        axis: 'Token 用量',
+        input: '输入',
+        output: '输出',
+        cacheCreation: '缓存创建',
+        cacheRead: '缓存读取',
+        cacheHitRate: '缓存命中率',
+        costFooter: '实际：${actual} | 标准：${standard}'
+      },
+      requests: {
+        title: '调用次数趋势',
+        axis: '调用次数',
+        series: '调用次数'
+      },
+      actual_cost: {
+        title: '实际消费趋势',
+        axis: '实际消费（USD）',
+        series: '实际消费'
+      }
+    },
+    apiKeyName: '密钥名称',
+    apiKeyBreakdownTruncated: '仅显示部分 API 密钥数据，请缩小时间范围后查看完整结果。',
+    export: {
+      menu: '导出',
+      detail: '导出明细（CSV）',
+      summary: '导出汇总',
+      summaryTitle: '导出用量汇总',
+      groupSource: '分组口径',
+      groupByApiKey: '按 API 密钥分组',
+      truncated: '汇总结果不完整，请缩小时间范围或筛选条件后再导出。',
+      total: '合计',
+      summarySheet: '用量汇总',
+      summaryColumns: {
+        bucket: '日期/时间',
+        groupName: '分组名称',
+        apiKey: 'API 密钥',
+        modelName: '模型名称',
+        requests: '调用次数',
+        tokens: 'Token用量',
+        actualCost: '消费金额(USD)'
+      }
+    },
     exportingProgress: '正在导出数据...',
     exportedCount: '已导出 {current}/{total} 条',
     estimatedTime: '预计剩余时间：{time}',
@@ -1206,8 +1257,13 @@ export default {
     custom: '自定义',
     startDate: '开始日期',
     endDate: '结束日期',
+    startDateTime: '开始日期与时间',
+    endDateTime: '结束日期与时间',
     apply: '应用',
-    selectDateRange: '选择日期范围'
+    selectDateRange: '选择日期范围',
+    selectDateTimeRange: '选择日期时间范围',
+    invalidDateRange: '请输入有效日期，开始日期不能晚于结束日期。',
+    invalidDateTimeRange: '请输入有效日期和时间，开始时间必须早于结束时间。'
   },
 
   // Admin

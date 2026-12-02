@@ -27,6 +27,8 @@ type dashboardSnapshotV2Response struct {
 
 	StartDate   string `json:"start_date"`
 	EndDate     string `json:"end_date"`
+	StartTime   string `json:"start_time,omitempty"`
+	EndTime     string `json:"end_time,omitempty"`
 	Granularity string `json:"granularity"`
 
 	Stats      *dashboardSnapshotV2Stats        `json:"stats,omitempty"`
@@ -79,7 +81,11 @@ type dashboardSnapshotV2CacheKey struct {
 }
 
 func (h *DashboardHandler) GetSnapshotV2(c *gin.Context) {
-	startTime, endTime := parseTimeRange(c)
+	startTime, endTime, precise, err := parseDashboardQueryTimeRange(c)
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
 	granularity := strings.TrimSpace(c.DefaultQuery("granularity", "day"))
 	if granularity != "hour" {
 		granularity = "day"
@@ -103,6 +109,7 @@ func (h *DashboardHandler) GetSnapshotV2(c *gin.Context) {
 		return
 	}
 
+	filters.ExactTimeRange = precise
 	keyRaw, _ := json.Marshal(dashboardSnapshotV2CacheKey{
 		GroupAdminDisplayCost: filters.GroupAdminDisplayCost,
 		AdminDisplayCost:      filters.AdminDisplayCost,
@@ -171,8 +178,13 @@ func (h *DashboardHandler) buildSnapshotV2Response(
 	resp := &dashboardSnapshotV2Response{
 		GeneratedAt: time.Now().UTC().Format(time.RFC3339),
 		StartDate:   startTime.Format("2006-01-02"),
-		EndDate:     endTime.Add(-24 * time.Hour).Format("2006-01-02"),
+		EndDate:     endTime.AddDate(0, 0, -1).Format("2006-01-02"),
 		Granularity: granularity,
+	}
+	if filters.ExactTimeRange {
+		resp.StartTime = startTime.UTC().Format(time.RFC3339)
+		resp.EndTime = endTime.UTC().Format(time.RFC3339)
+		resp.EndDate = endTime.Add(-time.Nanosecond).Format("2006-01-02")
 	}
 
 	if includeStats {
@@ -187,22 +199,14 @@ func (h *DashboardHandler) buildSnapshotV2Response(
 	}
 
 	if includeTrend {
-		trend, _, err := h.getUsageTrendCached(
-			ctx,
-			startTime,
-			endTime,
-			granularity,
-			filters.UserID,
-			filters.APIKeyID,
-			filters.AccountID,
-			filters.GroupID,
-			filters.Model,
-			filters.RequestType,
-			filters.Stream,
-			filters.NativeCompactionV2,
-			filters.BillingType,
-			filters.UpstreamModelMismatch,
-		)
+		trend, _, err := h.getUsageTrendWithFiltersCached(ctx, startTime, endTime, granularity, usagestats.UsageLogFilters{
+			AdminDisplayCost: filters.AdminDisplayCost,
+			ExactTimeRange:   filters.ExactTimeRange,
+			UserID:           filters.UserID, APIKeyID: filters.APIKeyID, AccountID: filters.AccountID, GroupID: filters.GroupID,
+			Model: filters.Model, RequestType: filters.RequestType, Stream: filters.Stream,
+			NativeCompactionV2: filters.NativeCompactionV2, BillingType: filters.BillingType,
+			SubscriptionGroupID: filters.SubscriptionGroupID, UpstreamModelMismatch: filters.UpstreamModelMismatch,
+		})
 		if err != nil {
 			return nil, errors.New("failed to get usage trend")
 		}

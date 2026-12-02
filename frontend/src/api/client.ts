@@ -57,12 +57,15 @@ apiClient.interceptors.request.use(
       config.headers['Accept-Language'] = getLocale()
     }
 
-    // Attach timezone for all GET requests (backend may use it for default date ranges)
-    if (config.method === 'get') {
+    // Attach timezone only to GET requests whose caller did not provide a non-empty value.
+    if (config.method?.toLowerCase() === 'get') {
       if (!config.params) {
         config.params = {}
       }
-      config.params.timezone = getUserTimezone()
+      const timezone = config.params.timezone
+      if (timezone === undefined || timezone === null || timezone === '') {
+        config.params.timezone = getUserTimezone()
+      }
     }
 
     if (config.headers) {

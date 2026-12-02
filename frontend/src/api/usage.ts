@@ -15,7 +15,9 @@ import type {
   UsageRequestType,
   UserErrorRequest,
   UserErrorRequestDetail,
-  UserErrorListParams
+  UserErrorListParams,
+  UserUsageSummaryResponse,
+  UserUsageAPIKeyBreakdownResponse
 } from '@/types'
 
 // ==================== Dashboard Types ====================
@@ -75,6 +77,11 @@ export interface TrendResponse {
   start_date: string
   end_date: string
   granularity: string
+}
+
+export interface UsageSummaryParams extends TrendParams {
+  group_by_api_key?: boolean
+  group_source?: UsageGroupSource
 }
 
 export interface ModelStatsResponse {
@@ -322,6 +329,12 @@ export async function getDashboardSnapshotV2(
   return data
 }
 
+export async function getSummary(params: UsageSummaryParams): Promise<UserUsageSummaryResponse> {
+  const { data } = await apiClient.get<UserUsageSummaryResponse>('/usage/summary', { params })
+  return data
+}
+
+
 export interface BatchApiKeyUsageStats {
   api_key_id: number
   today_actual_cost: number
@@ -383,6 +396,8 @@ export const usageAPI = {
   getDashboardModels,
   getMyApiKeyDailyUsage,
   getDashboardSnapshotV2,
+  getSummary,
+  getSummaryAPIKeys,
   getDashboardApiKeysUsage,
   // Error requests
   listMyErrorRequests,

@@ -68,6 +68,25 @@ describe('UserTokenRanking', () => {
     expect(wrapper.emitted('select-user')![0]).toEqual([1, 'u1@test.com'])
   })
 
+  it('keeps exact boundaries through sorting, limit changes and time-only range changes', async () => {
+    const times = { start_time: '2026-09-01T00:35:00Z', end_time: '2026-09-01T01:15:00Z', timezone: 'Asia/Shanghai' }
+    const wrapper = mountRanking({ startDate: '2026-09-01', endDate: '2026-09-01', filters: times })
+    await flushPromises()
+    expect(getUserBreakdown).toHaveBeenLastCalledWith(expect.objectContaining(times))
+    const state = (wrapper.vm as any).$.setupState
+    state.setSort('requests')
+    await flushPromises()
+    expect(getUserBreakdown).toHaveBeenLastCalledWith(expect.objectContaining({ ...times, sort_by: 'requests' }))
+    state.limit = 100
+    await state.load()
+    expect(getUserBreakdown).toHaveBeenLastCalledWith(expect.objectContaining({ ...times, limit: 100 }))
+    const next = { ...times, start_time: '2026-09-01T00:45:00Z' }
+    await wrapper.setProps({ filters: next })
+    await flushPromises()
+    expect(getUserBreakdown).toHaveBeenLastCalledWith(expect.objectContaining(next))
+    wrapper.unmount()
+  })
+
   it('reloads when shared filters change', async () => {
     const wrapper = mountRanking()
     await flushPromises()

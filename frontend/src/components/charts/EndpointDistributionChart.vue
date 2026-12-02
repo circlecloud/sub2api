@@ -1,13 +1,13 @@
 <template>
-  <div class="card p-4">
-    <div class="mb-4 flex items-center justify-between gap-3">
-      <h3 class="text-sm font-semibold text-gray-900 dark:text-white">
+  <div class="distribution-card card min-w-0 p-4">
+    <div class="distribution-header mb-4 grid items-center gap-2">
+      <h3 class="distribution-title whitespace-nowrap text-sm font-semibold text-gray-900 dark:text-white">
         {{ title || t('usage.endpointDistribution') }}
       </h3>
-      <div class="flex flex-wrap items-center justify-end gap-2">
+      <div class="contents">
         <div
           v-if="showSourceToggle"
-          class="inline-flex rounded-lg border border-gray-200 bg-gray-50 p-0.5 dark:border-dark-700 dark:bg-dark-800"
+          class="distribution-toggle distribution-source inline-flex rounded-lg border border-gray-200 bg-gray-50 p-0.5 dark:border-dark-700 dark:bg-dark-800"
         >
           <button
             type="button"
@@ -43,7 +43,7 @@
 
         <div
           v-if="showMetricToggle"
-          class="inline-flex rounded-lg border border-gray-200 bg-gray-50 p-0.5 dark:border-dark-700 dark:bg-dark-800"
+          class="distribution-toggle distribution-metric inline-flex rounded-lg border border-gray-200 bg-gray-50 p-0.5 dark:border-dark-700 dark:bg-dark-800"
         >
           <button
             type="button"
@@ -54,6 +54,16 @@
             @click="emit('update:metric', 'tokens')"
           >
             {{ t('admin.dashboard.metricTokens') }}
+          </button>
+          <button
+            type="button"
+            class="rounded-md px-2.5 py-1 text-xs font-medium transition-colors"
+            :class="metric === 'requests'
+              ? 'bg-white text-gray-900 shadow-sm dark:bg-dark-700 dark:text-white'
+              : 'text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'"
+            @click="emit('update:metric', 'requests')"
+          >
+{{ t('admin.dashboard.metricRequests') }}
           </button>
           <button
             type="button"
@@ -144,14 +154,14 @@ import { Chart as ChartJS, ArcElement, Tooltip, Legend } from 'chart.js'
 import { Doughnut } from 'vue-chartjs'
 import LoadingSpinner from '@/components/common/LoadingSpinner.vue'
 import UserBreakdownSubTable from './UserBreakdownSubTable.vue'
-import type { EndpointStat, UserBreakdownItem } from '@/types'
+import type { EndpointStat, UserBreakdownItem, UsageDashboardMetric } from '@/types'
 import { getUserBreakdown } from '@/api/admin/dashboard'
 
 ChartJS.register(ArcElement, Tooltip, Legend)
 
 const { t } = useI18n()
 
-type DistributionMetric = 'tokens' | 'actual_cost'
+type DistributionMetric = UsageDashboardMetric
 type EndpointSource = 'inbound' | 'upstream' | 'path'
 
 const props = withDefaults(
@@ -233,6 +243,17 @@ const chartColors = [
   '#a855f7'
 ]
 
+const toFiniteNumber = (value: unknown): number => {
+  const numberValue = Number(value)
+  return Number.isFinite(numberValue) ? numberValue : 0
+}
+
+const getMetricValue = (item: EndpointStat): number => {
+  if (props.metric === 'actual_cost') return toFiniteNumber(item.actual_cost)
+  if (props.metric === 'requests') return toFiniteNumber(item.requests)
+  return toFiniteNumber(item.total_tokens)
+}
+
 const displayEndpointStats = computed(() => {
   const sourceStats = props.source === 'upstream'
     ? props.upstreamEndpointStats
@@ -241,8 +262,7 @@ const displayEndpointStats = computed(() => {
       : props.endpointStats
   if (!sourceStats?.length) return []
 
-  const metricKey = props.metric === 'actual_cost' ? 'actual_cost' : 'total_tokens'
-  return [...sourceStats].sort((a, b) => b[metricKey] - a[metricKey])
+  return [...sourceStats].sort((a, b) => getMetricValue(b) - getMetricValue(a))
 })
 
 const chartData = computed(() => {
@@ -252,9 +272,7 @@ const chartData = computed(() => {
     labels: displayEndpointStats.value.map((item) => item.endpoint),
     datasets: [
       {
-        data: displayEndpointStats.value.map((item) =>
-          props.metric === 'actual_cost' ? item.actual_cost : item.total_tokens
-        ),
+        data: displayEndpointStats.value.map((item) => getMetricValue(item)),
         backgroundColor: chartColors.slice(0, displayEndpointStats.value.length),
         borderWidth: 0
       }
@@ -272,12 +290,14 @@ const doughnutOptions = computed(() => ({
     tooltip: {
       callbacks: {
         label: (context: any) => {
-          const value = context.raw as number
-          const total = context.dataset.data.reduce((a: number, b: number) => a + b, 0)
+          const value = toFiniteNumber(context.raw)
+          const total = context.dataset.data.reduce((sum: number, item: unknown) => sum + toFiniteNumber(item), 0)
           const percentage = total > 0 ? ((value / total) * 100).toFixed(1) : '0.0'
           const formattedValue = props.metric === 'actual_cost'
             ? `$${formatCost(value)}`
-            : formatTokens(value)
+            : props.metric === 'requests'
+              ? formatNumber(value)
+              : formatTokens(value)
           return `${context.label}: ${formattedValue} (${percentage}%)`
         }
       }
@@ -311,3 +331,58 @@ const formatCost = (value: number): string => {
   return value.toFixed(4)
 }
 </script>
+
+<style scoped>
+.distribution-card {
+  container-type: inline-size;
+}
+
+.distribution-header {
+  grid-template-columns: max-content minmax(0, 1fr);
+}
+
+.distribution-source {
+  grid-column: 2;
+  grid-row: 1;
+  justify-self: end;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.distribution-source > button {
+  white-space: nowrap;
+}
+
+.distribution-metric {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  justify-self: end;
+}
+
+.distribution-toggle {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.distribution-toggle > button {
+  min-width: 24px;
+  overflow-wrap: anywhere;
+}
+
+@container (max-width: 360px) {
+  .distribution-toggle > button {
+    padding-inline: 6px;
+    font-size: 11px;
+  }
+}
+
+@container (max-width: 280px) {
+  .distribution-header {
+    column-gap: 4px;
+  }
+
+  .distribution-toggle > button {
+    padding-inline: 3px;
+  }
+}
+</style>

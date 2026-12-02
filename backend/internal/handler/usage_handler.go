@@ -135,6 +135,7 @@ func (h *UsageHandler) parseUserUsageFilters(c *gin.Context, requireRange bool) 
 	}
 
 	var groupID int64
+	var groupIDSet bool
 	if groupIDStr := strings.TrimSpace(c.Query("group_id")); groupIDStr != "" {
 		id, err := strconv.ParseInt(groupIDStr, 10, 64)
 		if err != nil {
@@ -142,6 +143,7 @@ func (h *UsageHandler) parseUserUsageFilters(c *gin.Context, requireRange bool) 
 			return nil, false
 		}
 		groupID = id
+		groupIDSet = true
 	}
 
 	var requestType *int16
@@ -548,6 +550,78 @@ func (h *UsageHandler) DashboardModels(c *gin.Context) {
 		"start_date": parsed.StartTime.Format("2006-01-02"),
 		"end_date":   parsed.EndTime.Add(-24 * time.Hour).Format("2006-01-02"),
 	})
+}
+
+// Summary returns timezone-local usage buckets scoped to the authenticated user.
+// GET /api/v1/usage/summary
+func (h *UsageHandler) Summary(c *gin.Context) {
+	parsed, ok := h.parseUserUsageFilters(c, true)
+	if !ok {
+		return
+	}
+	var err error
+	parsed.Filters.GroupSource, err = service.ParseUsageGroupSource(c.Query("group_source"), c.Request.URL.Query().Has("group_source"))
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
+	granularity := strings.TrimSpace(c.DefaultQuery("granularity", "day"))
+	if granularity != "day" && granularity != "hour" {
+		response.BadRequest(c, "Invalid granularity, use day or hour")
+		return
+	}
+	groupByAPIKey, ok := parseBoolQueryWithDefault(c, "group_by_api_key", false)
+	if !ok {
+		return
+	}
+	timezoneName, ok := parseUsageSummaryTimezone(c)
+	if !ok {
+		return
+	}
+	result, err := h.usageService.GetUserUsageSummary(c.Request.Context(), parsed.Filters.UserID, timezoneName, granularity, groupByAPIKey, parsed.Filters)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, result)
+}
+
+// SummaryAPIKeys expands the selected group dimension into API-key totals.
+// GET /api/v1/usage/summary/api-keys
+func (h *UsageHandler) SummaryAPIKeys(c *gin.Context) {
+	parsed, ok := h.parseUserUsageFilters(c, true)
+	if !ok {
+		return
+	}
+	var err error
+	parsed.Filters.GroupSource, err = service.ParseUsageGroupSource(c.Query("group_source"), c.Request.URL.Query().Has("group_source"))
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
+	parsed.Filters.GroupDimensionID, err = service.ParseUsageGroupDimensionID(c.Query("group_dimension_id"), c.Request.URL.Query().Has("group_dimension_id"))
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
+	result, err := h.usageService.GetUserUsageAPIKeyBreakdown(c.Request.Context(), parsed.Filters.UserID, parsed.Filters)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, result)
+}
+
+func parseUsageSummaryTimezone(c *gin.Context) (string, bool) {
+	name := strings.TrimSpace(c.Query("timezone"))
+	if name == "" {
+		name = timezone.Location().String()
+	}
+	if _, err := time.LoadLocation(name); err != nil {
+		response.BadRequest(c, "Invalid timezone")
+		return "", false
+	}
+	return name, true
 }
 
 // DashboardSnapshotV2 returns usage-page chart data scoped to the current user.

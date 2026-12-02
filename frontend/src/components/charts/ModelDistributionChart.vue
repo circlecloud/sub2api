@@ -1,15 +1,15 @@
 <template>
-  <div class="card p-4">
-    <div class="mb-4 flex items-center justify-between gap-3">
-      <h3 class="text-sm font-semibold text-gray-900 dark:text-white">
+  <div class="distribution-card card min-w-0 p-4">
+    <div class="distribution-header mb-4 grid items-center gap-2">
+      <h3 class="distribution-title whitespace-nowrap text-sm font-semibold text-gray-900 dark:text-white">
         {{ !enableRankingView || activeView === 'model_distribution'
           ? t('admin.dashboard.modelDistribution')
           : t('admin.dashboard.spendingRankingTitle') }}
       </h3>
-      <div class="flex flex-wrap items-center justify-end gap-2">
+      <div class="contents">
         <div
           v-if="showSourceToggle"
-          class="inline-flex rounded-lg border border-gray-200 bg-gray-50 p-0.5 dark:border-dark-700 dark:bg-dark-800"
+          class="distribution-toggle distribution-source inline-flex rounded-lg border border-gray-200 bg-gray-50 p-0.5 dark:border-dark-700 dark:bg-dark-800"
         >
           <button
             type="button"
@@ -44,7 +44,7 @@
         </div>
         <div
           v-if="showMetricToggle"
-          class="inline-flex rounded-lg border border-gray-200 bg-gray-50 p-0.5 dark:border-dark-700 dark:bg-dark-800"
+          class="distribution-toggle distribution-metric inline-flex rounded-lg border border-gray-200 bg-gray-50 p-0.5 dark:border-dark-700 dark:bg-dark-800"
         >
           <button
             type="button"
@@ -59,6 +59,16 @@
           <button
             type="button"
             class="rounded-md px-2.5 py-1 text-xs font-medium transition-colors"
+            :class="metric === 'requests'
+              ? 'bg-white text-gray-900 shadow-sm dark:bg-dark-700 dark:text-white'
+              : 'text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'"
+            @click="emit('update:metric', 'requests')"
+          >
+{{ t('admin.dashboard.metricRequests') }}
+          </button>
+          <button
+            type="button"
+            class="rounded-md px-2.5 py-1 text-xs font-medium transition-colors"
             :class="metric === 'actual_cost'
               ? 'bg-white text-gray-900 shadow-sm dark:bg-dark-700 dark:text-white'
               : 'text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'"
@@ -67,7 +77,7 @@
             {{ t('admin.dashboard.metricActualCost') }}
           </button>
         </div>
-        <div v-if="enableRankingView" class="inline-flex rounded-lg bg-gray-100 p-1 dark:bg-dark-800">
+        <div v-if="enableRankingView" class="distribution-toggle distribution-ranking inline-flex rounded-lg bg-gray-100 p-1 dark:bg-dark-800">
           <button
             type="button"
             class="rounded-md px-2.5 py-1 text-xs font-medium transition-colors"
@@ -107,7 +117,7 @@
         <Doughnut :data="chartData" :options="doughnutOptions" />
       </div>
       <div class="max-h-48 w-full min-w-0 flex-1 overflow-auto">
-        <table class="w-full text-xs">
+        <table class="distribution-table w-max table-auto border-collapse whitespace-nowrap text-xs [&>thead>tr>th]:min-w-16 [&>thead>tr>th:not(:first-child)]:pl-4 [&>tbody>tr>td:not(:first-child)]:pl-4">
           <thead>
             <tr class="text-gray-500 dark:text-gray-400">
               <th class="pb-2 text-left">{{ t('admin.dashboard.model') }}</th>
@@ -126,7 +136,7 @@
                 @click="enableBreakdown && toggleBreakdown('model', model.model)"
               >
                 <td
-                  class="max-w-[100px] truncate py-1.5 font-medium"
+                  class="py-1.5 font-medium"
                   :class="enableBreakdown ? 'text-blue-600 hover:text-blue-800 dark:text-blue-400 dark:hover:text-blue-300' : 'text-gray-900 dark:text-white'"
                   :title="model.model"
                 >
@@ -249,14 +259,14 @@ import { Chart as ChartJS, ArcElement, Tooltip, Legend } from 'chart.js'
 import { Doughnut } from 'vue-chartjs'
 import LoadingSpinner from '@/components/common/LoadingSpinner.vue'
 import UserBreakdownSubTable from './UserBreakdownSubTable.vue'
-import type { ModelStat, UserSpendingRankingItem, UserBreakdownItem } from '@/types'
+import type { ModelStat, UserSpendingRankingItem, UserBreakdownItem, UsageDashboardMetric } from '@/types'
 import { getUserBreakdown } from '@/api/admin/dashboard'
 
 ChartJS.register(ArcElement, Tooltip, Legend)
 
 const { t } = useI18n()
 
-type DistributionMetric = 'tokens' | 'actual_cost'
+type DistributionMetric = UsageDashboardMetric
 type ModelSource = 'requested' | 'upstream' | 'mapping'
 type RankingDisplayItem = UserSpendingRankingItem & { isOther?: boolean }
 const props = withDefaults(defineProps<{
@@ -354,16 +364,45 @@ const chartColors = [
   '#a855f7'
 ]
 
-const displayModelStats = computed(() => {
-  const sourceStats = props.source === 'upstream'
+const toFiniteNumber = (value: unknown): number => {
+  const numberValue = Number(value)
+  return Number.isFinite(numberValue) ? numberValue : 0
+}
+
+const sourceModelStats = computed(() => {
+  return props.source === 'upstream'
     ? props.upstreamModelStats
     : props.source === 'mapping'
       ? props.mappingModelStats
       : props.modelStats
+})
+
+const getModelMetricValue = (model: ModelStat): number => {
+  if (props.metric === 'actual_cost') return toFiniteNumber(model.actual_cost)
+  if (props.metric === 'requests') return toFiniteNumber(model.requests)
+  return toFiniteNumber(model.total_tokens)
+}
+
+const shouldUseRequestDistributionFallback = computed(() => {
+  const stats = sourceModelStats.value || []
+  if (props.metric !== 'tokens' || stats.length === 0) return false
+  const hasRequests = stats.some((model) => toFiniteNumber(model.requests) > 0)
+  const hasTokenVolume = stats.some((model) => toFiniteNumber(model.total_tokens) > 0)
+  return hasRequests && !hasTokenVolume
+})
+
+const getModelDistributionValue = (model: ModelStat): number => {
+  if (shouldUseRequestDistributionFallback.value) {
+    return toFiniteNumber(model.requests)
+  }
+  return getModelMetricValue(model)
+}
+
+const displayModelStats = computed(() => {
+  const sourceStats = sourceModelStats.value
   if (!sourceStats?.length) return []
 
-  const metricKey = props.metric === 'actual_cost' ? 'actual_cost' : 'total_tokens'
-  return [...sourceStats].sort((a, b) => toFiniteNumber(b[metricKey]) - toFiniteNumber(a[metricKey]))
+  return [...sourceStats].sort((a, b) => getModelDistributionValue(b) - getModelDistributionValue(a))
 })
 
 const chartData = computed(() => {
@@ -373,7 +412,7 @@ const chartData = computed(() => {
     labels: displayModelStats.value.map((m) => m.model),
     datasets: [
       {
-        data: displayModelStats.value.map((m) => toFiniteNumber(props.metric === 'actual_cost' ? m.actual_cost : m.total_tokens)),
+        data: displayModelStats.value.map((m) => getModelDistributionValue(m)),
         backgroundColor: chartColors.slice(0, displayModelStats.value.length),
         borderWidth: 0
       }
@@ -413,9 +452,9 @@ const otherRankingItem = computed<RankingDisplayItem | null>(() => {
   const rankedRequests = props.rankingItems.reduce((sum, item) => sum + toFiniteNumber(item.requests), 0)
   const rankedTokens = props.rankingItems.reduce((sum, item) => sum + toFiniteNumber(item.tokens), 0)
 
-  const otherActualCost = Math.max((props.rankingTotalActualCost || 0) - rankedActualCost, 0)
-  const otherRequests = Math.max((props.rankingTotalRequests || 0) - rankedRequests, 0)
-  const otherTokens = Math.max((props.rankingTotalTokens || 0) - rankedTokens, 0)
+  const otherActualCost = Math.max(toFiniteNumber(props.rankingTotalActualCost) - rankedActualCost, 0)
+  const otherRequests = Math.max(toFiniteNumber(props.rankingTotalRequests) - rankedRequests, 0)
+  const otherTokens = Math.max(toFiniteNumber(props.rankingTotalTokens) - rankedTokens, 0)
 
   if (otherActualCost <= 0.000001 && otherRequests <= 0 && otherTokens <= 0) return null
 
@@ -447,12 +486,14 @@ const doughnutOptions = computed(() => ({
     tooltip: {
       callbacks: {
         label: (context: any) => {
-          const value = context.raw as number
-          const total = context.dataset.data.reduce((a: number, b: number) => a + b, 0)
+          const value = toFiniteNumber(context.raw)
+          const total = context.dataset.data.reduce((a: number, b: unknown) => a + toFiniteNumber(b), 0)
           const percentage = total > 0 ? ((value / total) * 100).toFixed(1) : '0.0'
           const formattedValue = props.metric === 'actual_cost'
             ? `$${formatCost(value)}`
-            : formatTokens(value)
+            : props.metric === 'requests' || shouldUseRequestDistributionFallback.value
+              ? formatNumber(value)
+              : formatTokens(value)
           return `${context.label}: ${formattedValue} (${percentage}%)`
         }
       }
@@ -470,8 +511,8 @@ const rankingDoughnutOptions = computed(() => ({
     tooltip: {
       callbacks: {
         label: (context: any) => {
-          const value = context.raw as number
-          const total = context.dataset.data.reduce((a: number, b: number) => a + b, 0)
+          const value = toFiniteNumber(context.raw)
+          const total = context.dataset.data.reduce((a: number, b: unknown) => a + toFiniteNumber(b), 0)
           const percentage = total > 0 ? ((value / total) * 100).toFixed(1) : '0.0'
           return `${context.label}: $${formatCost(value)} (${percentage}%)`
         }
@@ -480,18 +521,19 @@ const rankingDoughnutOptions = computed(() => ({
   }
 }))
 
-const formatTokens = (value: number): string => {
-  if (value >= 1_000_000_000) {
-    return `${(value / 1_000_000_000).toFixed(2)}B`
-  } else if (value >= 1_000_000) {
-    return `${(value / 1_000_000).toFixed(2)}M`
-  } else if (value >= 1_000) {
-    return `${(value / 1_000).toFixed(2)}K`
+const formatTokens = (value: unknown): string => {
+  const normalized = toFiniteNumber(value)
+  if (normalized >= 1_000_000_000) {
+    return `${(normalized / 1_000_000_000).toFixed(2)}B`
+  } else if (normalized >= 1_000_000) {
+    return `${(normalized / 1_000_000).toFixed(2)}M`
+  } else if (normalized >= 1_000) {
+    return `${(normalized / 1_000).toFixed(2)}K`
   }
-  return value.toLocaleString()
+  return normalized.toLocaleString()
 }
 
-const formatNumber = (value: number): string => {
+const formatNumber = (value: unknown): string => {
   return toFiniteNumber(value).toLocaleString()
 }
 
@@ -506,20 +548,75 @@ const getRankingRowLabel = (item: RankingDisplayItem): string => {
   return getRankingUserLabel(item)
 }
 
-const toFiniteNumber = (value: unknown): number => {
-  const numberValue = Number(value)
-  return Number.isFinite(numberValue) ? numberValue : 0
-}
-
-const formatCost = (value: number | null | undefined): string => {
-  const safeValue = toFiniteNumber(value)
-  if (safeValue >= 1000) {
-    return (safeValue / 1000).toFixed(2) + 'K'
-  } else if (safeValue >= 1) {
-    return safeValue.toFixed(2)
-  } else if (safeValue >= 0.01) {
-    return safeValue.toFixed(3)
+const formatCost = (value: unknown): string => {
+  const normalized = toFiniteNumber(value)
+  if (normalized >= 1000) {
+    return (normalized / 1000).toFixed(2) + 'K'
+  } else if (normalized >= 1) {
+    return normalized.toFixed(2)
+  } else if (normalized >= 0.01) {
+    return normalized.toFixed(3)
   }
-  return safeValue.toFixed(4)
+  return normalized.toFixed(4)
 }
 </script>
+
+<style scoped>
+.distribution-card {
+  container-type: inline-size;
+}
+
+.distribution-header {
+  grid-template-columns: max-content minmax(0, 1fr);
+}
+
+.distribution-source {
+  grid-column: 2;
+  grid-row: 1;
+  justify-self: end;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.distribution-source > button {
+  white-space: nowrap;
+}
+
+.distribution-metric {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  justify-self: end;
+}
+
+.distribution-ranking {
+  grid-column: 1 / -1;
+  justify-self: end;
+}
+
+.distribution-toggle {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.distribution-toggle > button {
+  min-width: 24px;
+  overflow-wrap: anywhere;
+}
+
+@container (max-width: 360px) {
+  .distribution-toggle > button {
+    padding-inline: 6px;
+    font-size: 11px;
+  }
+}
+
+@container (max-width: 280px) {
+  .distribution-header {
+    column-gap: 4px;
+  }
+
+  .distribution-toggle > button {
+    padding-inline: 3px;
+  }
+}
+</style>

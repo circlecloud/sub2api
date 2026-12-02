@@ -2,6 +2,7 @@ import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 
 import UsageFilters from '../UsageFilters.vue'
+import Select from '@/components/common/Select.vue'
 
 // --- i18n messages (only what UsageFilters needs) ---
 const messages: Record<string, string> = {
@@ -118,6 +119,24 @@ function deferred<T>() {
 
   return { promise, resolve, reject }
 }
+
+describe('UsageFilters exact query range', () => {
+  it('preserves paired times while syncing only legal date metadata and changing other filters', async () => {
+    const filters = { ...defaultFilters(), start_time: '2026-09-01T00:35:00Z', end_time: '2026-09-01T01:15:00Z' }
+    const wrapper = mountFilters(filters)
+    await flushPromises()
+    expect(filters).toMatchObject({ start_date: '2026-05-01', end_date: '2026-05-28', start_time: '2026-09-01T00:35:00Z', end_time: '2026-09-01T01:15:00Z' })
+    await wrapper.setProps({ startDate: '2026-09-01T08:35', endDate: '2026-09-01T09:15' })
+    expect(filters.start_date).toBe('2026-05-01')
+    expect(filters.end_date).toBe('2026-05-28')
+    const model = wrapper.findAllComponents(Select).find(select => select.props('options').some(option => option.label === 'All Models'))!
+    model.vm.$emit('update:modelValue', 'gpt-5')
+    await flushPromises()
+    expect(filters.start_time).toBe('2026-09-01T00:35:00Z')
+    expect(filters.end_time).toBe('2026-09-01T01:15:00Z')
+    wrapper.unmount()
+  })
+})
 
 describe('UsageFilters — user search dropdown', () => {
   beforeEach(() => {

@@ -2662,6 +2662,54 @@ export interface GroupStat {
   account_cost?: number // 账号成本（仅管理员接口返回）
 }
 
+export type UsageDashboardMetric = 'tokens' | 'requests' | 'actual_cost'
+
+export interface UserUsageAggregate {
+  requests: number
+  total_tokens: number
+  actual_cost: number
+}
+
+export interface UserUsageSummaryRow {
+  bucket: string
+  group_id: number
+  group_name: string
+  api_key_id?: number
+  api_key_name?: string
+  model: string
+  requests: number
+  total_tokens: number
+  actual_cost: number
+}
+
+export interface UserUsageSummaryResponse {
+  items: UserUsageSummaryRow[]
+  total: UserUsageAggregate
+  start_date: string
+  end_date: string
+  timezone: string
+  granularity: 'day' | 'hour'
+  group_by_api_key: boolean
+  truncated: boolean
+}
+
+export interface UserUsageAPIKeyRow {
+  group_id: number
+  group_name: string
+  api_key_id: number
+  api_key_name: string
+  requests: number
+  total_tokens: number
+  cost: number
+  actual_cost: number
+}
+
+export interface UserUsageAPIKeyBreakdownResponse {
+  items: UserUsageAPIKeyRow[]
+  total: UserUsageAggregate
+  truncated: boolean
+}
+
 export interface UserBreakdownItem {
   user_id: number
   email: string

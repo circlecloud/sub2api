@@ -47,6 +47,17 @@ vi.mock('vue-i18n', async () => {
   }
 })
 
+const TokenUsageTrendStub = {
+  props: ['metric'],
+  emits: ['update:metric'],
+  template: `
+    <div data-test="token-usage-trend">
+      <span class="metric">{{ metric }}</span>
+      <button class="switch-metric" @click="$emit('update:metric', 'requests')">switch</button>
+    </div>
+  `
+}
+
 const formatLocalDate = (date: Date): string => {
   const year = date.getFullYear()
   const month = String(date.getMonth() + 1).padStart(2, '0')
@@ -153,7 +164,7 @@ describe('admin DashboardView', () => {
           DateRangePicker: true,
           Select: true,
           ModelDistributionChart: true,
-          TokenUsageTrend: true,
+          TokenUsageTrend: TokenUsageTrendStub,
           Line: true
         }
       }
@@ -170,5 +181,31 @@ describe('admin DashboardView', () => {
       end_date: formatLocalDate(now),
       granularity: 'hour'
     }))
+  })
+
+  it('keeps the token usage trend metric controlled by the page', async () => {
+    const wrapper = mount(DashboardView, {
+      global: {
+        stubs: {
+          AppLayout: { template: '<div><slot /></div>' },
+          LoadingSpinner: true,
+          Icon: true,
+          DateRangePicker: true,
+          Select: true,
+          ModelDistributionChart: true,
+          TokenUsageTrend: TokenUsageTrendStub,
+          Line: true
+        }
+      }
+    })
+
+    await flushPromises()
+
+    const trend = wrapper.get('[data-test="token-usage-trend"]')
+    expect(trend.get('.metric').text()).toBe('tokens')
+
+    await trend.get('.switch-metric').trigger('click')
+
+    expect(trend.get('.metric').text()).toBe('requests')
   })
 })

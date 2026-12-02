@@ -159,10 +159,18 @@ func (h *UsageHandler) List(c *gin.Context) {
 		upstreamModelMismatch = &value
 	}
 
-	// Parse date range
+	// Exact timestamps override date filters; legacy dates retain independent optional bounds.
+	preciseStart, preciseEnd, precise, err := parsePreciseUsageTimeRange(c)
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
 	var startTime, endTime *time.Time
-	userTZ := c.Query("timezone") // Get user's timezone from request
-	if startDateStr := c.Query("start_date"); startDateStr != "" {
+	userTZ := c.Query("timezone")
+	if precise {
+		startTime, endTime = &preciseStart, &preciseEnd
+	}
+	if startDateStr := c.Query("start_date"); !precise && startDateStr != "" {
 		t, err := timezone.ParseInUserLocation("2006-01-02", startDateStr, userTZ)
 		if err != nil {
 			response.BadRequest(c, "Invalid start_date format, use YYYY-MM-DD")
@@ -171,7 +179,7 @@ func (h *UsageHandler) List(c *gin.Context) {
 		startTime = &t
 	}
 
-	if endDateStr := c.Query("end_date"); endDateStr != "" {
+	if endDateStr := c.Query("end_date"); !precise && endDateStr != "" {
 		t, err := timezone.ParseInUserLocation("2006-01-02", endDateStr, userTZ)
 		if err != nil {
 			response.BadRequest(c, "Invalid end_date format, use YYYY-MM-DD")
@@ -205,6 +213,7 @@ func (h *UsageHandler) List(c *gin.Context) {
 		StartTime:             startTime,
 		EndTime:               endTime,
 		ExactTotal:            exactTotal,
+		ExactTimeRange:        precise,
 	}
 
 	records, result, err := h.usageService.ListWithFilters(c.Request.Context(), params, filters)
@@ -310,12 +319,16 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 	// Parse date range
 	userTZ := c.Query("timezone")
 	now := timezone.NowInUserLocation(userTZ)
-	var startTime, endTime time.Time
+	startTime, endTime, precise, err := parsePreciseUsageTimeRange(c)
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
 
 	startDateStr := c.Query("start_date")
 	endDateStr := c.Query("end_date")
 
-	if startDateStr != "" && endDateStr != "" {
+	if !precise && startDateStr != "" && endDateStr != "" {
 		var err error
 		startTime, err = timezone.ParseInUserLocation("2006-01-02", startDateStr, userTZ)
 		if err != nil {
@@ -329,7 +342,7 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 		}
 		// 与 SQL 条件 created_at < end 对齐，使用次日 00:00 作为上边界（DST-safe）。
 		endTime = endTime.AddDate(0, 0, 1)
-	} else {
+	} else if !precise {
 		period := c.DefaultQuery("period", "today")
 		switch period {
 		case "today":
@@ -361,6 +374,7 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 		UpstreamModelMismatch: upstreamModelMismatch,
 		StartTime:             &startTime,
 		EndTime:               &endTime,
+		ExactTimeRange:        precise,
 	}
 
 	var stats *usagestats.UsageStats

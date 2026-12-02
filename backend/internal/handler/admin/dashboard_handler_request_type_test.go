@@ -14,6 +14,8 @@ import (
 )
 
 type dashboardUsageRepoCapture struct {
+	trendDisplayCost bool
+	modelDisplayCost bool
 	service.UsageLogRepository
 	trendRequestType      *int16
 	trendStream           *bool
@@ -21,6 +23,8 @@ type dashboardUsageRepoCapture struct {
 	modelRequestType      *int16
 	modelStream           *bool
 	modelNativeCompaction *bool
+	groupFilters          usagestats.UsageLogFilters
+	groupCalls            int
 	groupNativeCompaction *bool
 	trendMismatch         *bool
 	modelMismatch         *bool
@@ -36,6 +40,7 @@ func (s *dashboardUsageRepoCapture) GetUsageTrendWithUsageFilters(
 	granularity string,
 	filters usagestats.UsageLogFilters,
 ) ([]usagestats.TrendDataPoint, error) {
+	s.trendDisplayCost = filters.AdminDisplayCost
 	s.trendRequestType = filters.RequestType
 	s.trendStream = filters.Stream
 	s.trendNativeCompaction = filters.NativeCompactionV2
@@ -64,6 +69,7 @@ func (s *dashboardUsageRepoCapture) GetModelStatsWithUsageFiltersBySource(
 	filters usagestats.UsageLogFilters,
 	source string,
 ) ([]usagestats.ModelStat, error) {
+	s.modelDisplayCost = filters.AdminDisplayCost
 	s.modelRequestType = filters.RequestType
 	s.modelStream = filters.Stream
 	s.modelNativeCompaction = filters.NativeCompactionV2
@@ -76,6 +82,8 @@ func (s *dashboardUsageRepoCapture) GetGroupStatsWithUsageFilters(
 	startTime, endTime time.Time,
 	filters usagestats.UsageLogFilters,
 ) ([]usagestats.GroupStat, error) {
+	s.groupFilters = filters
+	s.groupCalls++
 	s.groupNativeCompaction = filters.NativeCompactionV2
 	s.groupMismatch = filters.UpstreamModelMismatch
 	return []usagestats.GroupStat{}, nil
@@ -113,6 +121,7 @@ func newDashboardRequestTypeTestRouter(repo *dashboardUsageRepoCapture) *gin.Eng
 	dashboardSvc := service.NewDashboardService(repo, nil, nil, nil)
 	handler := NewDashboardHandler(dashboardSvc, nil)
 	router := gin.New()
+	router.GET("/admin/dashboard/snapshot-v2", handler.GetSnapshotV2)
 	router.GET("/admin/dashboard/trend", handler.GetUsageTrend)
 	router.GET("/admin/dashboard/models", handler.GetModelStats)
 	router.GET("/admin/dashboard/groups", handler.GetGroupStats)
@@ -172,6 +181,7 @@ func TestDashboardUsagePageDisplayCostCacheIsolation(t *testing.T) {
 		require.Equal(t, flag == "true", repo.trendDisplayCost)
 	}
 }
+
 func TestDashboardTrendRequestTypePriority(t *testing.T) {
 	repo := &dashboardUsageRepoCapture{}
 	router := newDashboardRequestTypeTestRouter(repo)

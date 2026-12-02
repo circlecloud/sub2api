@@ -132,6 +132,7 @@ interface Props {
   page: number
   pageSize: number
   pageSizeOptions?: number[]
+  pageSizeStorageKey?: string
   showPageSizeSelector?: boolean
   showJump?: boolean
 }
@@ -221,7 +222,7 @@ const handlePageSizeChange = (value: string | number | boolean | null) => {
   if (value === null || typeof value === 'boolean') return
   const newPageSize = typeof value === 'string' ? Number.parseInt(value, 10) : value
   if (!Number.isInteger(newPageSize) || newPageSize <= 0) return
-  setPersistedPageSize(newPageSize)
+  setPersistedPageSize(newPageSize, props.pageSizeStorageKey)
   emit('update:pageSize', newPageSize)
 }
 

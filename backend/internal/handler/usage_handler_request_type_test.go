@@ -17,15 +17,20 @@ import (
 
 type userUsageRepoCapture struct {
 	service.UsageLogRepository
-	listParams   pagination.PaginationParams
-	listFilters  usagestats.UsageLogFilters
-	statsFilters usagestats.UsageLogFilters
-	trendFilters usagestats.UsageLogFilters
-	groupFilters usagestats.UsageLogFilters
-	listRows     []service.UsageLog
-	stats        *usagestats.UsageStats
-	modelStats   []usagestats.ModelStat
-	groupStats   []usagestats.GroupStat
+	listParams         pagination.PaginationParams
+	listFilters        usagestats.UsageLogFilters
+	statsFilters       usagestats.UsageLogFilters
+	trendFilters       usagestats.UsageLogFilters
+	modelFilters       usagestats.UsageLogFilters
+	groupFilters       usagestats.UsageLogFilters
+	listRows           []service.UsageLog
+	stats              *usagestats.UsageStats
+	modelStats         []usagestats.ModelStat
+	groupStats         []usagestats.GroupStat
+	summaryFilters     usagestats.UsageLogFilters
+	summaryTimezone    string
+	summaryGranularity string
+	summaryGroupByKey  bool
 }
 
 func (s *userUsageRepoCapture) ListWithFilters(ctx context.Context, params pagination.PaginationParams, filters usagestats.UsageLogFilters) ([]service.UsageLog, *pagination.PaginationResult, error) {
@@ -94,10 +99,24 @@ func TestUserGroupStatsCannotEnableAdminDisplayCost(t *testing.T) {
 		require.False(t, repo.groupFilters.AdminDisplayCost)
 	}
 }
+
+func (s *userUsageRepoCapture) GetUserUsageSummary(_ context.Context, timezoneName, granularity string, groupByAPIKey bool, filters usagestats.UsageLogFilters, _ int) ([]usagestats.UserUsageSummaryRow, *usagestats.UserUsageAggregate, bool, error) {
+	s.summaryFilters = filters
+	s.summaryTimezone = timezoneName
+	s.summaryGranularity = granularity
+	s.summaryGroupByKey = groupByAPIKey
+	return []usagestats.UserUsageSummaryRow{}, &usagestats.UserUsageAggregate{}, false, nil
+}
+
+func (s *userUsageRepoCapture) GetUserUsageAPIKeyBreakdown(_ context.Context, filters usagestats.UsageLogFilters, _ int) ([]usagestats.UserUsageAPIKeyRow, *usagestats.UserUsageAggregate, bool, error) {
+	s.summaryFilters = filters
+	return []usagestats.UserUsageAPIKeyRow{}, &usagestats.UserUsageAggregate{}, false, nil
+}
+
 func newUserUsageRequestTypeTestRouter(repo *userUsageRepoCapture) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	usageSvc := service.NewUsageService(repo, nil, nil, nil)
-	handler := NewUsageHandler(usageSvc, nil, nil, nil, nil)
+	handler := NewUsageHandler(usageSvc, nil, nil, nil, nil, nil, nil)
 	router := gin.New()
 	router.Use(func(c *gin.Context) {
 		c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: 42})
@@ -105,9 +124,134 @@ func newUserUsageRequestTypeTestRouter(repo *userUsageRepoCapture) *gin.Engine {
 	})
 	router.GET("/usage", handler.List)
 	router.GET("/usage/stats", handler.Stats)
+	router.GET("/usage/summary", handler.Summary)
+	router.GET("/usage/summary/api-keys", handler.SummaryAPIKeys)
 	router.GET("/usage/dashboard/models", handler.DashboardModels)
 	router.GET("/usage/dashboard/snapshot-v2", handler.DashboardSnapshotV2)
 	return router
+}
+
+func TestUserUsageSummaryRequiresAuthentication(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.GET("/usage/summary", NewUsageHandler(nil, nil, nil, nil, nil, nil, nil).Summary)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/usage/summary", nil))
+	require.Equal(t, http.StatusUnauthorized, rec.Code)
+}
+
+func TestUserUsageSummaryScopesUserAndParsesTimezoneGrouping(t *testing.T) {
+	repo := &userUsageRepoCapture{}
+	router := newUserUsageRequestTypeTestRouter(repo)
+	req := httptest.NewRequest(http.MethodGet, "/usage/summary?start_date=2026-03-08&end_date=2026-03-08&timezone=America/New_York&granularity=hour&group_by_api_key=true&group_id=9&model=gpt-5", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, int64(42), repo.summaryFilters.UserID)
+	require.Equal(t, int64(9), repo.summaryFilters.GroupID)
+	require.True(t, repo.summaryFilters.GroupIDSet)
+	require.Equal(t, "gpt-5", repo.summaryFilters.Model)
+	require.Equal(t, "America/New_York", repo.summaryTimezone)
+	require.Equal(t, "hour", repo.summaryGranularity)
+	require.True(t, repo.summaryGroupByKey)
+	require.Equal(t, 23*time.Hour, repo.summaryFilters.EndTime.Sub(*repo.summaryFilters.StartTime))
+}
+
+func TestUserUsageSummaryGroupSourcePreservesUserScopeAndFilters(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		query  string
+		source string
+	}{
+		{name: "default", source: usagestats.GroupSourceRequest},
+		{name: "request", query: "&group_source=request", source: usagestats.GroupSourceRequest},
+		{name: "billing", query: "&group_source=billing", source: usagestats.GroupSourceBilling},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := &userUsageRepoCapture{}
+			router := newUserUsageRequestTypeTestRouter(repo)
+			rec := httptest.NewRecorder()
+			query := "/usage/summary?user_id=99&start_date=2026-03-01&end_date=2026-03-02&timezone=UTC&group_id=7&subscription_group_id=9&model=gpt-5&request_type=sync&stream=bad&billing_mode=token&granularity=day&group_by_api_key=true" + tt.query
+			router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, query, nil))
+
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			require.Equal(t, tt.source, repo.summaryFilters.GroupSource)
+			require.Equal(t, int64(42), repo.summaryFilters.UserID)
+			require.Equal(t, int64(7), repo.summaryFilters.GroupID)
+			require.True(t, repo.summaryFilters.GroupIDSet)
+			require.Nil(t, repo.summaryFilters.GroupDimensionID)
+			require.Equal(t, int64(9), repo.summaryFilters.SubscriptionGroupID)
+			require.NotNil(t, repo.summaryFilters.BillingType)
+			require.Equal(t, service.BillingTypeSubscription, *repo.summaryFilters.BillingType)
+			require.Equal(t, "gpt-5", repo.summaryFilters.Model)
+			require.Equal(t, usagestats.ModelSourceRequested, repo.summaryFilters.ModelFilterSource)
+			require.NotNil(t, repo.summaryFilters.RequestType)
+			require.Equal(t, int16(service.RequestTypeSync), *repo.summaryFilters.RequestType)
+			require.Nil(t, repo.summaryFilters.Stream)
+			require.Equal(t, "token", repo.summaryFilters.BillingMode)
+			require.Equal(t, "UTC", repo.summaryTimezone)
+			require.Equal(t, "day", repo.summaryGranularity)
+			require.True(t, repo.summaryGroupByKey)
+			require.Equal(t, 48*time.Hour, repo.summaryFilters.EndTime.Sub(*repo.summaryFilters.StartTime))
+		})
+	}
+}
+
+func TestUserUsageSummaryRejectsInvalidGroupSource(t *testing.T) {
+	for _, source := range []string{"", "invalid", "REQUEST"} {
+		t.Run(source, func(t *testing.T) {
+			repo := &userUsageRepoCapture{}
+			rec := httptest.NewRecorder()
+			newUserUsageRequestTypeTestRouter(repo).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/usage/summary?group_source="+source, nil))
+			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+			require.Zero(t, repo.summaryFilters.UserID)
+		})
+	}
+}
+
+func TestUserUsageSummaryRejectsInvalidRangeAndTimezone(t *testing.T) {
+	repo := &userUsageRepoCapture{}
+	router := newUserUsageRequestTypeTestRouter(repo)
+	for _, path := range []string{
+		"/usage/summary?start_date=2026-01-01&end_date=2026-02-01&granularity=hour",
+		"/usage/summary?start_date=2026-03-01&end_date=2026-03-02&timezone=Not/AZone",
+	} {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		require.Equal(t, http.StatusBadRequest, rec.Code)
+	}
+}
+
+func TestUserUsageSummaryAPIKeysDistinguishesMissingAndExplicitGroupZero(t *testing.T) {
+	tests := []struct {
+		name       string
+		groupQuery string
+		groupID    int64
+		groupIDSet bool
+	}{
+		{name: "missing", groupQuery: "", groupID: 0, groupIDSet: false},
+		{name: "ungrouped", groupQuery: "&group_id=0", groupID: 0, groupIDSet: true},
+		{name: "group", groupQuery: "&group_id=17", groupID: 17, groupIDSet: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := &userUsageRepoCapture{}
+			router := newUserUsageRequestTypeTestRouter(repo)
+			path := "/usage/summary/api-keys?start_date=2026-03-01&end_date=2026-03-02" + tt.groupQuery
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.Equal(t, int64(42), repo.summaryFilters.UserID)
+			require.Equal(t, tt.groupID, repo.summaryFilters.GroupID)
+			require.Equal(t, tt.groupIDSet, repo.summaryFilters.GroupIDSet)
+			require.NotNil(t, repo.summaryFilters.StartTime)
+			require.NotNil(t, repo.summaryFilters.EndTime)
+			require.Equal(t, 48*time.Hour, repo.summaryFilters.EndTime.Sub(*repo.summaryFilters.StartTime))
+		})
+	}
 }
 
 func TestUserUsageListRequestTypePriority(t *testing.T) {

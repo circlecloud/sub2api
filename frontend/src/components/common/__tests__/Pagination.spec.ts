@@ -52,6 +52,7 @@ const mountPagination = (props: Partial<InstanceType<typeof Pagination>['$props'
 describe('Pagination', () => {
   afterEach(() => {
     document.body.innerHTML = ''
+    localStorage.clear()
     vi.restoreAllMocks()
   })
 
@@ -79,7 +80,31 @@ describe('Pagination', () => {
     await wrapper.get('[data-page-size="75"]').trigger('click')
 
     expect(wrapper.emitted('update:pageSize')).toEqual([[75]])
+    expect(localStorage.getItem('table-page-size')).toBe('75')
 
+    wrapper.unmount()
+  })
+
+  it('persists scoped page-size changes without writing global or other page preferences', async () => {
+    localStorage.setItem('table-page-size', '1000')
+    localStorage.setItem('admin-usage-page-size', '50')
+    const wrapper = mountPagination({
+      page: 3,
+      pageSize: 25,
+      pageSizeOptions: [25, 75],
+      pageSizeStorageKey: 'user-usage-page-size',
+    })
+    const setItem = vi.spyOn(Storage.prototype, 'setItem')
+
+    await wrapper.get('[data-page-size="75"]').trigger('click')
+
+    expect(wrapper.emitted('update:pageSize')).toEqual([[75]])
+    expect(wrapper.emitted('update:page')).toBeUndefined()
+    expect(setItem).toHaveBeenCalledOnce()
+    expect(setItem).toHaveBeenCalledWith('user-usage-page-size', '75')
+    expect(localStorage.getItem('user-usage-page-size')).toBe('75')
+    expect(localStorage.getItem('admin-usage-page-size')).toBe('50')
+    expect(localStorage.getItem('table-page-size')).toBe('1000')
     wrapper.unmount()
   })
 })

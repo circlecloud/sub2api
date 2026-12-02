@@ -4,6 +4,7 @@ import { nextTick } from 'vue'
 
 import UsageView from '../UsageView.vue'
 import Select, { type SelectOption } from '@/components/common/Select.vue'
+import Pagination from '@/components/common/Pagination.vue'
 import DateRangePicker from '@/components/common/DateRangePicker.vue'
 import UsageTable from '@/components/admin/usage/UsageTable.vue'
 import { getConfiguredTablePageSizeOptions } from '@/utils/tablePreferences'
@@ -24,6 +25,8 @@ const {
   getDashboardModels,
   getDashboardSnapshotV2,
   listMyErrorRequests,
+  getSummary,
+  getSummaryAPIKeys,
   list,
   getAvailable,
   showError,
@@ -36,6 +39,8 @@ const {
   getDashboardModels: vi.fn(),
   getDashboardSnapshotV2: vi.fn(),
   listMyErrorRequests: vi.fn(),
+  getSummary: vi.fn(),
+  getSummaryAPIKeys: vi.fn(),
   list: vi.fn(),
   getAvailable: vi.fn(),
   showError: vi.fn(),
@@ -44,11 +49,38 @@ const {
   showInfo: vi.fn(),
 }))
 
+const { aoaToSheet, bookAppendSheet, writeWorkbook, saveAs } = vi.hoisted(() => ({
+  aoaToSheet: vi.fn((rows: unknown[][]) => {
+    const sheet: Record<string, any> = { __rows: rows }
+    rows.forEach((row, rowIndex) => row.forEach((value, columnIndex) => {
+      const column = String.fromCharCode(65 + columnIndex)
+      sheet[`${column}${rowIndex + 1}`] = { v: value }
+    }))
+    return sheet
+  }),
+  bookAppendSheet: vi.fn(),
+  writeWorkbook: vi.fn(() => new Uint8Array([1, 2, 3])),
+  saveAs: vi.fn(),
+}))
+
+vi.mock('xlsx-js-style', () => ({
+  utils: {
+    aoa_to_sheet: aoaToSheet,
+    book_new: vi.fn(() => ({})),
+    book_append_sheet: bookAppendSheet,
+  },
+  write: writeWorkbook,
+}))
+
+vi.mock('file-saver', () => ({ saveAs }))
+
 const messages: Record<string, string> = {
   'admin.dashboard.timeRange': 'Time range',
   'admin.dashboard.granularity': 'Granularity',
   'admin.dashboard.day': 'Day',
   'admin.dashboard.hour': 'Hour',
+  'admin.dashboard.requestGroup': 'Request Group',
+  'admin.dashboard.billingGroup': 'Billing Group',
   'admin.users.columnSettings': 'Columns',
   'admin.usage.group': 'Group',
   'admin.usage.billingType': 'Billing type',
@@ -191,7 +223,29 @@ const messages: Record<string, string> = {
   'usage.exportSuccess': 'Export success',
   'usage.exportFailed': 'Export failed',
   'usage.exportRateLimited': 'Rate limited',
+  'usage.metric.label': 'Metric',
+  'usage.metric.tokens': 'Token Usage',
+  'usage.metric.requests': 'Requests',
+  'usage.metric.actualCost': 'Actual Spend',
+  'usage.export.menu': 'Export',
+  'usage.export.detail': 'Export Details (CSV)',
+  'usage.export.summary': 'Export Summary',
+  'usage.export.summaryTitle': 'Export Usage Summary',
+  'usage.export.groupSource': 'Group dimension',
+  'usage.export.groupByApiKey': 'Group by API key',
+  'usage.export.truncated': 'Summary truncated',
+  'usage.export.total': 'Total',
+  'usage.export.summarySheet': 'Usage Summary',
+  'usage.export.summaryColumns.bucket': 'Date/Time',
+  'usage.export.summaryColumns.groupName': 'Group Name',
+  'usage.export.summaryColumns.apiKey': 'API Key',
+  'usage.export.summaryColumns.modelName': 'Model Name',
+  'usage.export.summaryColumns.requests': 'Requests',
+  'usage.export.summaryColumns.tokens': 'Token Usage',
+  'usage.export.summaryColumns.actualCost': 'Spend Amount (USD)',
   'common.refresh': 'Refresh',
+  'common.cancel': 'Cancel',
+  'common.confirm': 'Confirm',
   'common.reset': 'Reset',
 }
 
@@ -202,6 +256,8 @@ vi.mock('@/api', () => ({
     getDashboardModels,
     getDashboardSnapshotV2,
     listMyErrorRequests,
+    getSummary,
+    getSummaryAPIKeys,
   },
   keysAPI: {
     list,
@@ -235,7 +291,26 @@ vi.mock('vue-i18n', async () => {
 })
 
 const simpleStub = { template: '<div><slot /></div>' }
-const chartStub = { template: '<div />' }
+const ModelDistributionChartStub = {
+  props: ['metric', 'showMetricToggle'],
+  emits: ['update:metric'],
+  template: '<button data-testid="model-distribution" :data-metric="metric" :data-toggle="showMetricToggle" @click="$emit(\'update:metric\', \'requests\')" />',
+}
+const GroupDistributionChartStub = {
+  props: ['metric', 'showMetricToggle', 'enableBreakdown', 'breakdownMode', 'source', 'showSourceToggle', 'loading', 'groupStats', 'filters'],
+  emits: ['update:metric', 'update:source'],
+  template: '<button data-testid="group-distribution" :data-metric="metric" :data-toggle="showMetricToggle" :data-breakdown="breakdownMode" @click="$emit(\'update:metric\', \'actual_cost\')" />',
+}
+const EndpointDistributionChartStub = {
+  props: ['metric', 'showMetricToggle'],
+  emits: ['update:metric'],
+  template: '<button data-testid="endpoint-distribution" :data-metric="metric" :data-toggle="showMetricToggle" @click="$emit(\'update:metric\', \'requests\')" />',
+}
+const TokenUsageTrendStub = {
+  props: ['metric'],
+  emits: ['update:metric'],
+  template: '<button data-testid="usage-trend" :data-metric="metric" @click="$emit(\'update:metric\', \'actual_cost\')" />',
+}
 const GroupBadgeStub = {
   props: ['name', 'platform'],
   template: '<span data-testid="group-badge" :data-platform="platform" :class="platform === \'openai\' ? \'bg-emerald-100 text-emerald-700\' : platform === \'anthropic\' ? \'bg-orange-100 text-orange-700\' : \'bg-gray-100 text-gray-700\'"><span data-testid="platform-icon">icon</span>{{ name }}</span>',
@@ -302,13 +377,13 @@ const usageLog = {
   native_compaction_v2: false,
 }
 
-function mountUsageView() {
+function mountUsageView(interactiveSelect = false, interactivePagination = false) {
   return mount(UsageView, {
     global: {
       stubs: {
         AppLayout: simpleStub,
-        Pagination: PaginationStub,
-        Select: true,
+        Pagination: interactivePagination ? false : PaginationStub,
+        Select: !interactiveSelect,
         DateRangePicker: true,
         Icon: true,
         Teleport: true,
@@ -317,10 +392,10 @@ function mountUsageView() {
         GroupBadge: GroupBadgeStub,
         UsageStatsCards: { name: 'UsageStatsCards', props: ['stats'], template: '<div />' },
         UserErrorRequestsTable: { name: 'UserErrorRequestsTable', props: ['rows', 'total', 'loading'], template: '<div />' },
-        ModelDistributionChart: chartStub,
-        GroupDistributionChart: chartStub,
-        EndpointDistributionChart: chartStub,
-        TokenUsageTrend: chartStub,
+        ModelDistributionChart: ModelDistributionChartStub,
+        GroupDistributionChart: GroupDistributionChartStub,
+        EndpointDistributionChart: EndpointDistributionChartStub,
+        TokenUsageTrend: TokenUsageTrendStub,
       },
     },
   })
@@ -335,6 +410,12 @@ describe('user UsageView', () => {
     getDashboardModels.mockReset()
     getDashboardSnapshotV2.mockReset()
     listMyErrorRequests.mockReset()
+    getSummary.mockReset()
+    getSummaryAPIKeys.mockReset()
+    aoaToSheet.mockClear()
+    bookAppendSheet.mockClear()
+    writeWorkbook.mockClear()
+    saveAs.mockClear()
     list.mockReset()
     getAvailable.mockReset()
     showError.mockReset()
@@ -370,6 +451,21 @@ describe('user UsageView', () => {
       groups: [],
     })
     listMyErrorRequests.mockResolvedValue({ items: [], total: 0, page: 1, page_size: 20, pages: 0 })
+    getSummary.mockResolvedValue({
+      items: [],
+      total: { requests: 0, total_tokens: 0, actual_cost: 0 },
+      start_date: '2026-03-08',
+      end_date: '2026-03-08',
+      timezone: 'UTC',
+      granularity: 'hour',
+      group_by_api_key: false,
+      truncated: false,
+    })
+    getSummaryAPIKeys.mockResolvedValue({
+      items: [],
+      total: { requests: 0, total_tokens: 0, actual_cost: 0 },
+      truncated: false,
+    })
     list.mockResolvedValue({ items: [{ id: 1, name: 'demo-key' }], total: 1, page: 1, page_size: 100, pages: 1 })
     getAvailable.mockResolvedValue([{ id: 1, name: 'default' }])
 
@@ -681,7 +777,235 @@ describe('user UsageView', () => {
     expect(getDashboardSnapshotV2).toHaveBeenCalledWith(expect.objectContaining({ native_compaction_v2: null }))
   })
 
-  it('exports csv with current filters and without admin-only fields', async () => {
+  it('keeps all four chart metrics independent and defaults each to tokens', async () => {
+    const wrapper = mountUsageView()
+    await flushPromises()
+
+    const modelChart = wrapper.get('[data-testid="model-distribution"]')
+    const groupChart = wrapper.get('[data-testid="group-distribution"]')
+    const endpointChart = wrapper.get('[data-testid="endpoint-distribution"]')
+    const trendChart = wrapper.get('[data-testid="usage-trend"]')
+
+    expect(wrapper.text()).not.toContain('Metric:')
+    expect(modelChart.attributes('data-metric')).toBe('tokens')
+    expect(modelChart.attributes('data-toggle')).toBe('true')
+    expect(groupChart.attributes('data-metric')).toBe('tokens')
+    expect(groupChart.attributes('data-toggle')).toBe('true')
+    expect(groupChart.attributes('data-breakdown')).toBe('api_keys')
+    expect(endpointChart.attributes('data-metric')).toBe('tokens')
+    expect(endpointChart.attributes('data-toggle')).toBe('true')
+    expect(trendChart.attributes('data-metric')).toBe('tokens')
+
+    await modelChart.trigger('click')
+    expect(modelChart.attributes('data-metric')).toBe('requests')
+    expect(groupChart.attributes('data-metric')).toBe('tokens')
+    expect(endpointChart.attributes('data-metric')).toBe('tokens')
+    expect(trendChart.attributes('data-metric')).toBe('tokens')
+
+    await groupChart.trigger('click')
+    expect(modelChart.attributes('data-metric')).toBe('requests')
+    expect(groupChart.attributes('data-metric')).toBe('actual_cost')
+    expect(endpointChart.attributes('data-metric')).toBe('tokens')
+    expect(trendChart.attributes('data-metric')).toBe('tokens')
+
+    await endpointChart.trigger('click')
+    await trendChart.trigger('click')
+    expect(modelChart.attributes('data-metric')).toBe('requests')
+    expect(groupChart.attributes('data-metric')).toBe('actual_cost')
+    expect(endpointChart.attributes('data-metric')).toBe('requests')
+    expect(trendChart.attributes('data-metric')).toBe('actual_cost')
+  })
+
+  it.each(['request', 'billing'] as const)('defaults summary export to the %s chart source and allows an independent selection', async (chartSource) => {
+    const wrapper = mountUsageView(true)
+    await flushPromises()
+    const state = (wrapper.vm as any).$.setupState
+    const chart = wrapper.findComponent(GroupDistributionChartStub)
+    chart.vm.$emit('update:source', chartSource)
+    await flushPromises()
+    state.granularity = 'hour'
+    state.filters = { ...state.filters, api_key_id: 3, group_id: 7, model: 'gpt-5', billing_type: 1, subscription_group_id: 12 }
+    state.openSummaryExport()
+    await nextTick()
+
+    const sourceSelect = wrapper.findAllComponents(Select).find(select => select.attributes('data-testid') === 'summary-export-group-source')!
+    expect(wrapper.text()).toContain('Group dimension')
+    expect(sourceSelect.props('modelValue')).toBe(chartSource)
+    expect(sourceSelect.props('options')).toEqual([
+      { value: 'request', label: 'Request Group' },
+      { value: 'billing', label: 'Billing Group' },
+    ])
+    expect(state.summaryExportGranularity).toBe('hour')
+    expect(state.summaryExportGroupByAPIKey).toBe(false)
+    getDashboardSnapshotV2.mockClear()
+    query.mockClear()
+    getStats.mockClear()
+    getDashboardModels.mockClear()
+
+    const exportSource = chartSource === 'billing' ? 'request' : 'billing'
+    await sourceSelect.get('button.select-trigger').trigger('click')
+    await sourceSelect.findAll('[role="option"]').find(option => option.text() === (exportSource === 'billing' ? 'Billing Group' : 'Request Group'))!.trigger('click')
+    expect(sourceSelect.props('modelValue')).toBe(exportSource)
+    expect(chart.props('source')).toBe(chartSource)
+    expect(getDashboardSnapshotV2).not.toHaveBeenCalled()
+    expect(query).not.toHaveBeenCalled()
+    expect(getStats).not.toHaveBeenCalled()
+    expect(getDashboardModels).not.toHaveBeenCalled()
+
+    await wrapper.get('[data-testid="summary-export-confirm"]').trigger('click')
+    await flushPromises()
+    expect(getSummary).toHaveBeenCalledWith(expect.objectContaining({
+      group_source: exportSource,
+      granularity: 'hour',
+      group_by_api_key: false,
+      api_key_id: 3,
+      group_id: 7,
+      model: 'gpt-5',
+      billing_type: 1,
+      subscription_group_id: 12,
+      start_date: state.startDate,
+      end_date: state.endDate,
+    }))
+    expect(chart.props('source')).toBe(chartSource)
+    expect(state.showSummaryExportDialog).toBe(false)
+    state.openSummaryExport()
+    await nextTick()
+    expect(state.summaryExportGroupSource).toBe(chartSource)
+    expect(wrapper.findAllComponents(Select).find(select => select.attributes('data-testid') === 'summary-export-group-source')!.props('modelValue')).toBe(chartSource)
+    wrapper.unmount()
+  })
+
+  it.each([
+    { groupSource: 'request', groupByAPIKey: false },
+    { groupSource: 'request', groupByAPIKey: true },
+    { groupSource: 'billing', groupByAPIKey: false },
+    { groupSource: 'billing', groupByAPIKey: true },
+  ] as const)('exports $groupSource summary XLSX with fixed columns, totals, and group_by_api_key=$groupByAPIKey', async ({ groupSource, groupByAPIKey }) => {
+    getSummary.mockResolvedValueOnce({
+      items: [{
+        bucket: '2026-08-01 12:00',
+        group_id: 7,
+        group_name: 'primary',
+        ...(groupByAPIKey ? { api_key_id: 3, api_key_name: 'key-a' } : {}),
+        model: 'gpt-5',
+        requests: 4,
+        total_tokens: 1234567890123.4,
+        actual_cost: 1234567890123.45,
+      }],
+      total: { requests: 9, total_tokens: 2500000000000.6, actual_cost: 2345678901234.5 },
+      start_date: '2026-08-01',
+      end_date: '2026-08-01',
+      timezone: 'UTC',
+      granularity: 'hour',
+      group_by_api_key: groupByAPIKey,
+      truncated: false,
+    })
+    const wrapper = mountUsageView()
+    await flushPromises()
+    const setupState = (wrapper.vm as any).$?.setupState
+    setupState.startDate = '2026-08-01'
+    setupState.endDate = '2026-08-01'
+    setupState.summaryExportGranularity = 'hour'
+    setupState.summaryExportGroupByAPIKey = groupByAPIKey
+    setupState.summaryExportGroupSource = groupSource
+
+    await setupState.exportSummary()
+
+    expect(getSummary).toHaveBeenCalledWith(expect.objectContaining({
+      granularity: 'hour',
+      group_by_api_key: groupByAPIKey,
+      group_source: groupSource,
+    }))
+    expect(getSummary.mock.calls.at(-1)?.[0]).not.toHaveProperty('metric')
+    const rows = aoaToSheet.mock.calls.at(-1)?.[0]
+    const sheet = aoaToSheet.mock.results.at(-1)?.value as Record<string, any>
+    const requestsColumn = groupByAPIKey ? 'E' : 'D'
+    const tokensColumn = groupByAPIKey ? 'F' : 'E'
+    const costColumn = groupByAPIKey ? 'G' : 'F'
+    expect(rows[0]).toEqual([
+      'Date/Time',
+      groupSource === 'billing' ? 'Billing Group' : 'Request Group',
+      ...(groupByAPIKey ? ['API Key'] : []),
+      'Model Name',
+      'Requests',
+      'Token Usage',
+      'Spend Amount (USD)',
+    ])
+    expect(rows[1]).toEqual([
+      '2026-08-01 12:00',
+      'primary',
+      ...(groupByAPIKey ? ['key-a'] : []),
+      'gpt-5',
+      4,
+      1234567890123,
+      1234567890123.45,
+    ])
+    expect(rows[2]).toEqual([
+      'Total',
+      '-',
+      ...(groupByAPIKey ? ['-'] : []),
+      '-',
+      9,
+      2500000000001,
+      2345678901234.5,
+    ])
+    expect(sheet[`${requestsColumn}2`]).toMatchObject({ v: 4, z: '#,##0' })
+    expect(sheet[`${tokensColumn}2`]).toMatchObject({ v: 1234567890123, z: '#,##0' })
+    expect(sheet[`${costColumn}2`]).toMatchObject({ v: 1234567890123.45, z: '#,##0.00' })
+    expect(sheet[`${requestsColumn}3`]).toMatchObject({ v: 9, z: '#,##0' })
+    expect(sheet[`${tokensColumn}3`]).toMatchObject({ v: 2500000000001, z: '#,##0' })
+    expect(sheet[`${costColumn}3`]).toMatchObject({ v: 2345678901234.5, z: '#,##0.00' })
+    expect(sheet['!cols'][tokensColumn.charCodeAt(0) - 65].wch).toBeGreaterThanOrEqual('2,500,000,000,001'.length + 2)
+    expect(sheet['!cols'][costColumn.charCodeAt(0) - 65].wch).toBeGreaterThanOrEqual('2,345,678,901,234.50'.length + 2)
+    expect(saveAs).toHaveBeenCalledOnce()
+    expect(saveAs).toHaveBeenCalledWith(
+      expect.any(Blob),
+      `usage_summary_hour_${groupSource}_${groupByAPIKey ? 'api-keys' : 'groups'}_2026-08-01_to_2026-08-01.xlsx`,
+    )
+    expect(bookAppendSheet).toHaveBeenCalledWith(expect.anything(), sheet, 'Usage Summary')
+    expect(writeWorkbook).toHaveBeenCalledWith(expect.anything(), { bookType: 'xlsx', type: 'array', cellStyles: true })
+    wrapper.unmount()
+  })
+
+  it.each(['request', 'billing'] as const)('refuses to export a truncated %s summary', async (groupSource) => {
+    getSummary.mockResolvedValueOnce({
+      items: [],
+      total: { requests: 9, total_tokens: 2500, actual_cost: 1.5 },
+      start_date: '2026-08-01',
+      end_date: '2026-08-01',
+      timezone: 'UTC',
+      granularity: 'day',
+      group_by_api_key: false,
+      truncated: true,
+    })
+    const wrapper = mountUsageView()
+    await flushPromises()
+
+    const state = (wrapper.vm as any).$?.setupState
+    state.summaryExportGroupSource = groupSource
+    await state.exportSummary()
+
+    expect(getSummary).toHaveBeenCalledWith(expect.objectContaining({ group_source: groupSource }))
+    expect(showWarning).toHaveBeenCalledWith('Summary truncated')
+    expect(aoaToSheet).not.toHaveBeenCalled()
+    expect(saveAs).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('exports csv with current filters and requested image quality only', async () => {
+    query.mockResolvedValue({
+      items: [usageLog, {
+        ...usageLog,
+        request_id: 'req-user-image-mapped',
+        model: 'gpt-image-1',
+        reasoning_effort: 'high',
+        upstream_reasoning_effort: 'medium',
+        billing_mode: 'image',
+        image_count: 1,
+      }],
+      total: 2,
+      pages: 1,
+    })
     const wrapper = mountUsageView()
     await flushPromises()
     ;(wrapper.vm as any).filters.native_compaction_v2 = true
@@ -830,6 +1154,37 @@ describe('user UsageView', () => {
     }
   })
 
+  it.each(['=1+1', '+1+1', '-1+1', '@SUM(A1)', '\tformula', '\rformula'])(
+    'escapes dangerous CSV prefix %j while preserving the missing-value placeholder', async (value) => {
+      query.mockResolvedValue({ items: [{ ...usageLog, api_key: { name: value } }], total: 1, pages: 1 })
+      const wrapper = mountUsageView()
+      await flushPromises()
+      let csvContent = ''
+      const OriginalBlob = globalThis.Blob
+      vi.stubGlobal('Blob', vi.fn((parts: BlobPart[], options?: BlobPropertyBag) => {
+        csvContent = parts.map(String).join('')
+        return new OriginalBlob(parts, options)
+      }))
+      const originalCreateObjectURL = window.URL.createObjectURL
+      const originalRevokeObjectURL = window.URL.revokeObjectURL
+      window.URL.createObjectURL = vi.fn(() => 'blob:usage-export')
+      window.URL.revokeObjectURL = vi.fn()
+      const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+      try {
+        await (wrapper.vm as any).exportToCSV()
+        const cells = csvContent.slice(1).split('\n')[1].split(',')
+        expect(cells[1]).toBe(`"'${value}"`)
+        expect(cells[3]).toBe('-')
+      } finally {
+        window.URL.createObjectURL = originalCreateObjectURL
+        window.URL.revokeObjectURL = originalRevokeObjectURL
+        vi.unstubAllGlobals()
+        clickSpy.mockRestore()
+        wrapper.unmount()
+      }
+    }
+  )
+
   it('keeps the initial filters, sort, and filename while exporting multiple pages', async () => {
     const pageResponse = { items: [usageLog], total: 1001, pages: 2 }
     query.mockResolvedValue(pageResponse)
@@ -856,7 +1211,9 @@ describe('user UsageView', () => {
     })
 
     try {
-      await wrapper.findAll('button').find((button) => button.text() === 'Export CSV')!.trigger('click')
+      await wrapper.findAll('button').find((button) => button.text() === 'Export')!.trigger('click')
+      expect(query).not.toHaveBeenCalled()
+      await wrapper.findAll('button').find((button) => button.text() === 'Export Details (CSV)')!.trigger('click')
       const initialParams = { ...query.mock.calls[0][0] }
       expect(initialParams).toMatchObject({
         page: 1, page_size: 1000, start_date: '2026-03-01', end_date: '2026-03-08',
@@ -1454,6 +1811,8 @@ describe('user UsageView', () => {
     },
   ])('uses the $name usage log page size and options', async ({ config, stored, expectedPageSize, expectedOptions }) => {
     window.__APP_CONFIG__ = config as any
+    localStorage.setItem('table-page-size', '1000')
+    if (stored !== null) localStorage.setItem('user-usage-page-size', stored)
     query.mockResolvedValue({ items: [usageLog], total: 120, pages: 6 })
 
     const wrapper = mountUsageView()
@@ -1464,6 +1823,55 @@ describe('user UsageView', () => {
       expect.any(Object)
     )
     expect(wrapper.getComponent(PaginationStub).props('pageSizeOptions')).toEqual(expectedOptions)
+    expect(wrapper.getComponent(PaginationStub).props('pageSizeStorageKey')).toBe('user-usage-page-size')
+    expect(localStorage.getItem('table-page-size')).toBe('1000')
+    wrapper.unmount()
+  })
+
+  it('persists user usage page size independently and restores it on remount', async () => {
+    window.__APP_CONFIG__ = {
+      table_default_page_size: 20,
+      table_page_size_options: [20, 50, 100, 1000],
+    } as any
+    localStorage.setItem('table-page-size', '1000')
+    localStorage.setItem('admin-usage-page-size', '100')
+    query.mockResolvedValue({ items: [usageLog], total: 500, pages: 25 })
+    const wrapper = mountUsageView(false, true)
+    await flushPromises()
+    const state = (wrapper.vm as any).$.setupState
+    const pagination = wrapper.getComponent(Pagination)
+    expect(query).toHaveBeenLastCalledWith(expect.objectContaining({ page: 1, page_size: 20 }), expect.anything())
+    expect(pagination.props('pageSizeStorageKey')).toBe('user-usage-page-size')
+    state.pagination.page = 4
+    state.filters = { ...state.filters, group_id: 7, model: 'gpt-5' }
+    query.mockClear()
+    const setItem = vi.spyOn(Storage.prototype, 'setItem')
+
+    pagination.findComponent(Select).vm.$emit('update:modelValue', 50)
+    await flushPromises()
+
+    expect(query).toHaveBeenCalledOnce()
+    expect(query).toHaveBeenLastCalledWith(expect.objectContaining({ page: 1, page_size: 50, group_id: 7, model: 'gpt-5' }), expect.anything())
+    expect(setItem).toHaveBeenCalledOnce()
+    expect(setItem).toHaveBeenCalledWith('user-usage-page-size', '50')
+    expect(localStorage.getItem('table-page-size')).toBe('1000')
+    expect(localStorage.getItem('admin-usage-page-size')).toBe('100')
+    state.pagination.page = 3
+    state.applyFilters()
+    await flushPromises()
+    expect(query).toHaveBeenLastCalledWith(expect.objectContaining({ page: 1, page_size: 50, group_id: 7 }), expect.anything())
+    wrapper.unmount()
+
+    localStorage.setItem('table-page-size', '20')
+    query.mockClear()
+    const restored = mountUsageView(false, true)
+    await flushPromises()
+    expect(query).toHaveBeenLastCalledWith(expect.objectContaining({ page: 1, page_size: 50 }), expect.anything())
+    expect(query.mock.calls.at(-1)?.[0]).not.toHaveProperty('group_id')
+    expect(restored.getComponent(Pagination).props('pageSize')).toBe(50)
+    expect(localStorage.getItem('table-page-size')).toBe('20')
+    expect(localStorage.getItem('admin-usage-page-size')).toBe('100')
+    restored.unmount()
   })
 
   it('exports historical image rows with image billing mode derived from image_count', async () => {
