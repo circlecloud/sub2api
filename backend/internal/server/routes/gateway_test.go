@@ -579,6 +579,12 @@ func TestGatewayRoutesOpenAIFilesNonOpenAIGroupReturns404(t *testing.T) {
 	require.Contains(t, w.Body.String(), "Files API is not supported for this platform")
 }
 
+func TestGatewayRoutesOpenAIFilesRequestBodyLimitIncludesMultipartOverhead(t *testing.T) {
+	// Keep this in sync with service.openAIFileUploadMaxPartSize without exporting
+	// the service const: /v1/files allows a 512MB file part plus 1MB multipart overhead.
+	require.Equal(t, int64((512<<20)+(1<<20)), openAIFilesRequestBodyLimitBytes)
+}
+
 func TestGatewayRoutesOpenAIFilesBypassesGlobalBodyLimit(t *testing.T) {
 	cfg := &config.Config{RunMode: config.RunModeSimple}
 	cfg.Gateway.MaxBodySize = 16
@@ -607,6 +613,124 @@ func TestGatewayRoutesOpenAIImagesStillUseGlobalBodyLimit(t *testing.T) {
 	router.ServeHTTP(w, req)
 	require.Equalf(t, http.StatusRequestEntityTooLarge, w.Code, "body=%s", w.Body.String())
 	require.Contains(t, w.Body.String(), "Request body too large")
+}
+
+func TestGatewayRoutesOpenAIWebTaskPathsAreRegistered(t *testing.T) {
+	dataDir := t.TempDir()
+	t.Setenv("DATA_DIR", dataDir)
+	router := newGatewayRoutesTestRouter()
+	const ownerID = "api_key:1"
+	createdTaskCount := 0
+	defer waitGatewayRoutesEditableTasksTerminal(t, dataDir, ownerID, &createdTaskCount)
+
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+		kind   service.EditableFileTaskKind
+	}{
+		{method: http.MethodPost, path: "/v1/search", body: `{"query":"latest news"}`},
+		{method: http.MethodPost, path: "/v1/ppt/generations", body: `{"prompt":"make a deck"}`, kind: service.EditableFileTaskKindPPT},
+		{method: http.MethodPost, path: "/v1/psd/generations", body: `{"prompt":"make a psd","base64_images":["iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="]}`, kind: service.EditableFileTaskKindPSD},
+		{method: http.MethodGet, path: "/v1/editable-file-tasks"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		if tc.body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		w := httptest.NewRecorder()
+
+		router.ServeHTTP(w, req)
+		require.NotEqual(t, http.StatusNotFound, w.Code, "path=%s should hit OpenAI web task handler", tc.path)
+		if tc.kind == "" {
+			continue
+		}
+		if w.Code == http.StatusOK {
+			createdTaskCount++
+		}
+		require.Equalf(t, http.StatusOK, w.Code, "path=%s body=%s", tc.path, w.Body.String())
+
+		var created service.EditableFileTaskPublicView
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &created))
+		require.NotEmpty(t, created.ID)
+		require.Equal(t, created.ID, created.TaskID)
+		require.Equal(t, "editable_file_task", created.Object)
+		require.Equal(t, tc.kind, created.Kind)
+		require.Equal(t, service.EditableFileTaskStatusQueued, created.Status)
+		require.False(t, created.CreatedAt.IsZero())
+		require.False(t, created.UpdatedAt.IsZero())
+		require.Nil(t, created.Result)
+		require.Empty(t, created.Error)
+
+		terminal := waitGatewayRoutesEditableTaskTerminal(t, dataDir, ownerID, created.ID)
+		require.Equal(t, created.ID, terminal.ID)
+		require.Equal(t, created.ID, terminal.TaskID)
+		require.Equal(t, tc.kind, terminal.Kind)
+		require.Equal(t, service.EditableFileTaskStatusError, terminal.Status)
+		require.Contains(t, terminal.Error, "no available")
+		require.Contains(t, terminal.Error, "accounts")
+		require.Nil(t, terminal.Result)
+	}
+}
+
+func waitGatewayRoutesEditableTaskTerminal(t *testing.T, dataDir, ownerID, taskID string) service.EditableFileTask {
+	t.Helper()
+	var found service.EditableFileTask
+	require.Eventually(t, func() bool {
+		tasks, missingIDs, err := service.NewEditableFileTaskStore(dataDir).ListByOwner(context.Background(), ownerID, []string{taskID})
+		if err != nil || len(missingIDs) != 0 || len(tasks) != 1 {
+			return false
+		}
+		found = tasks[0]
+		return found.Status == service.EditableFileTaskStatusSuccess || found.Status == service.EditableFileTaskStatusError
+	}, 2*time.Second, 10*time.Millisecond, "editable task %s should reach a terminal status", taskID)
+	return found
+}
+
+func waitGatewayRoutesEditableTasksTerminal(t *testing.T, dataDir, ownerID string, expectedTaskCount *int) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		tasks, _, err := service.NewEditableFileTaskStore(dataDir).ListByOwner(context.Background(), ownerID, nil)
+		if err != nil || len(tasks) != *expectedTaskCount {
+			return false
+		}
+		for _, task := range tasks {
+			if task.Status != service.EditableFileTaskStatusSuccess && task.Status != service.EditableFileTaskStatusError {
+				return false
+			}
+		}
+		return true
+	}, 2*time.Second, 10*time.Millisecond, "all editable tasks created by the route test should reach terminal statuses")
+}
+
+func TestGatewayRoutesEditableFileDownloadIsPublicButRequiresRegisteredArtifact(t *testing.T) {
+	dataDir := t.TempDir()
+	t.Setenv("DATA_DIR", dataDir)
+
+	artifactDir := filepath.Join(dataDir, "files", "ppt", "task-1")
+	require.NoError(t, os.MkdirAll(artifactDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(artifactDir, "answer.txt"), []byte("artifact"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(artifactDir, "debug.txt"), []byte("debug"), 0o644))
+	require.NoError(t, service.NewEditableFileTaskStore(dataDir).Upsert(nil, service.EditableFileTask{
+		ID:      "task-1",
+		OwnerID: "owner-a",
+		Kind:    service.EditableFileTaskKindPPT,
+		Status:  service.EditableFileTaskStatusSuccess,
+		Result:  &service.EditableFileTaskResult{PrimaryURL: "/files/ppt/task-1/answer.txt"},
+	}))
+
+	router := newGatewayRoutesTestRouter()
+
+	registered := httptest.NewRequest(http.MethodGet, "/files/ppt/task-1/answer.txt", nil)
+	registeredW := httptest.NewRecorder()
+	router.ServeHTTP(registeredW, registered)
+	require.Equal(t, http.StatusOK, registeredW.Code)
+	require.Equal(t, "artifact", strings.TrimSpace(registeredW.Body.String()))
+
+	unregistered := httptest.NewRequest(http.MethodGet, "/files/ppt/task-1/debug.txt", nil)
+	unregisteredW := httptest.NewRecorder()
+	router.ServeHTTP(unregisteredW, unregistered)
+	require.Equal(t, http.StatusNotFound, unregisteredW.Code)
 }
 
 type gatewayRoutesAccountRepoStub struct{}

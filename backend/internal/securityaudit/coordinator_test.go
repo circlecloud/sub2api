@@ -116,6 +116,63 @@ func TestCoordinatorDoesNotMutateRequestBody(t *testing.T) {
 	require.Equal(t, original, body)
 }
 
+func TestRequestCloneDeepCopiesLegacyModerationBody(t *testing.T) {
+	groupID := int64(7)
+	request := Request{
+		GroupID: &groupID,
+		Body: []byte(`{"prompt":"prompt only"}`),
+		LegacyModerationBody: []byte(`{"prompt":"prompt only","images":[{"image_url":"data:image/png;base64,IMAGE_CANARY"}]}`),
+	}
+
+	cloned := request.Clone()
+	cloned.Body[0] = '['
+	cloned.LegacyModerationBody[0] = '['
+	*cloned.GroupID = 99
+
+	require.Equal(t, byte('{'), request.Body[0])
+	require.Equal(t, byte('{'), request.LegacyModerationBody[0])
+	require.Equal(t, int64(7), *request.GroupID)
+}
+
+func TestCoordinatorSeparatesLegacyModerationBodyFromPromptEngine(t *testing.T) {
+	const imageCanary = "OPENAI_WEB_IMAGE_CANARY_BASE64"
+	for _, mode := range []Mode{ModeAsync, ModeBlocking} {
+		t.Run(string(mode), func(t *testing.T) {
+			legacy := &capturedLegacyEngine{}
+			prompt := &capturedPromptEngine{mode: mode}
+			request := Request{
+				Protocol: service.ContentModerationProtocolOpenAIWebTask,
+				Body: []byte(`{"prompt":"prompt only"}`),
+				LegacyModerationBody: []byte(`{"prompt":"prompt only","images":[{"image_url":"data:image/png;base64,` + imageCanary + `"}]}`),
+			}
+
+			decision := NewCoordinator(legacy, prompt).Check(context.Background(), request)
+
+			require.True(t, decision.AllowNextStage)
+			require.Contains(t, string(legacy.request.LegacyModerationBody), imageCanary)
+			require.JSONEq(t, `{"prompt":"prompt only"}`, string(legacy.request.Body))
+			require.Empty(t, prompt.request.LegacyModerationBody)
+			require.JSONEq(t, `{"prompt":"prompt only"}`, string(prompt.request.Body))
+			require.NotContains(t, string(prompt.request.Body), imageCanary)
+		})
+	}
+}
+
+func TestLegacyModerationAdapterPrefersDedicatedBodyAndFallsBackToPromptBody(t *testing.T) {
+	moderation := &fakeLegacyModerationService{}
+	adapter := &LegacyModerationAdapter{service: moderation}
+	promptBody := []byte(`{"prompt":"prompt only"}`)
+	legacyBody := []byte(`{"prompt":"prompt only","images":[{"image_url":"data:image/png;base64,IMAGE"}]}`)
+
+	_, err := adapter.Check(context.Background(), Request{Body: promptBody, LegacyModerationBody: legacyBody})
+	require.NoError(t, err)
+	_, err = adapter.Check(context.Background(), Request{Body: promptBody})
+	require.NoError(t, err)
+
+	require.Len(t, moderation.inputs, 2)
+	require.Equal(t, legacyBody, moderation.inputs[0].Body)
+	require.Equal(t, promptBody, moderation.inputs[1].Body)
+}
 func TestCoordinatorBlockingPriorityCoversBothEngineDecisionMatrix(t *testing.T) {
 	legacyCases := []struct {
 		name     string

@@ -23,6 +23,10 @@ import (
 	"github.com/tidwall/sjson"
 )
 
+// openAIFilesRequestBodyLimitBytes applies only to /v1/files: OpenAI's 512MB
+// single-file limit plus 1MB multipart framing/metadata overhead.
+const openAIFilesRequestBodyLimitBytes int64 = (512 << 20) + (1 << 20)
+
 // RegisterGatewayRoutes 注册 API 网关路由（Claude/OpenAI/Gemini 兼容）
 func RegisterGatewayRoutes(
 	r *gin.Engine,
@@ -257,14 +261,29 @@ func RegisterGatewayRoutes(
 	gateway.Use(compositeTarget)
 	gateway.Use(requireGroupAnthropic)
 	{
-		// /v1/messages: auto-route based on group platform
-		gateway.POST("/messages", func(c *gin.Context) {
-			if isOpenAIResponsesCompatibleGatewayPlatform(c) {
-				h.OpenAIGateway.Messages(c)
-				return
+		openAIWebBackendOnly := func(featureName string, next gin.HandlerFunc) gin.HandlerFunc {
+			return func(c *gin.Context) {
+				preferRouteGroupForPlatform(c, service.PlatformOpenAI)
+				if getGroupPlatform(c) != service.PlatformOpenAI {
+					service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalFeatureGate)
+					c.JSON(http.StatusNotFound, gin.H{
+						"error": gin.H{
+							"type":    "not_found_error",
+							"message": featureName + " is not supported for this platform",
+						},
+					})
+					return
+				}
+				next(c)
 			}
-			h.Gateway.Messages(c)
-		})
+		}
+		gateway.POST("/search", openAIWebBackendOnly("Search API", h.OpenAIGateway.Search))
+		gateway.POST("/ppt/generations", openAIWebBackendOnly("PPT generations API", h.OpenAIGateway.PPTGenerations))
+		gateway.POST("/psd/generations", openAIWebBackendOnly("PSD generations API", h.OpenAIGateway.PSDGenerations))
+		gateway.GET("/editable-file-tasks", openAIWebBackendOnly("Editable file tasks API", h.OpenAIGateway.EditableFileTasks))
+
+		// /v1/messages: auto-route based on group platform
+		gateway.POST("/messages", messagesHandler)
 		// System One carries only JSON text; groupBodyLimit applies the text body limit.
 		gateway.POST("/systemone", h.Gateway.SystemOne)
 		// /v1/messages/count_tokens: OpenAI bridges upstream, Grok estimates
@@ -436,6 +455,8 @@ func RegisterGatewayRoutes(
 			h.Gateway.XSearch(c)
 		})
 	}
+
+	r.GET("/files/*file_path", h.OpenAIGateway.EditableFileDownload)
 
 	// Gemini 原生 API 兼容层（Gemini SDK/CLI 直连）
 	gemini := r.Group("/v1beta")

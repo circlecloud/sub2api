@@ -217,6 +217,36 @@ func TestExtractContentModerationKeywordText_ResponsesInputForms(t *testing.T) {
 	}
 }
 
+func TestExtractContentModerationKeywordText_FallbackSources(t *testing.T) {
+	for _, protocol := range []string{"", "unknown"} {
+		for _, tc := range []struct {
+			name, body, want string
+		}{
+			{"gemini", `{"contents":[{"role":"user","parts":[{"text":"old"}]},{"role":"user","parts":[{"text":"今晚打老虎"}]}]}`, "今晚打老虎"},
+			{"all_sources", `{"input":"input text","messages":[{"role":"user","content":"old"},{"role":"user","content":"message text"}],"contents":[{"role":"user","parts":[{"text":"contents text"}]}]}`, "input text message text contents text"},
+		} {
+			t.Run(protocol+"/"+tc.name, func(t *testing.T) {
+				require.Equal(t, tc.want, extractContentModerationKeywordText(protocol, []byte(tc.body)))
+				require.Equal(t, tc.want, ExtractContentModerationText(protocol, []byte(tc.body)))
+			})
+		}
+	}
+}
+
+func TestExtractContentModerationKeywordText_AnthropicTrailingSystemExtractsLatestUser(t *testing.T) {
+	body := []byte(`{"messages":[{"role":"user","content":"今晚打老虎"},{"role":"system","content":"context"}]}`)
+	require.Equal(t, "今晚打老虎", extractContentModerationKeywordText(ContentModerationProtocolAnthropicMessages, body))
+	require.Equal(t, "今晚打老虎", ExtractContentModerationText(ContentModerationProtocolAnthropicMessages, body))
+}
+
+func TestExtractContentModerationKeywordText_OpenAIWebTaskProtocolContracts(t *testing.T) {
+	body := []byte(`{"prompt":"<system-reminder>今晚打老虎</system-reminder>","images":[{"type":"image_url","image_url":{"url":"https://example.com/image.png"}}]}`)
+	require.Contains(t, extractContentModerationKeywordText(ContentModerationProtocolOpenAIWebTask, body), "今晚打老虎")
+	input := ExtractContentModerationInput(ContentModerationProtocolOpenAIWebTask, body)
+	require.Empty(t, input.Text)
+	require.Equal(t, []string{"https://example.com/image.png"}, input.Images)
+}
+
 func TestExtractContentModerationKeywordText_LongReminder(t *testing.T) {
 	// Reminder context must not consume the semantic API's text limit and hide
 	// the actual user keyword from the local check.
