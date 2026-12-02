@@ -18,6 +18,7 @@ describe('usage service tier locale keys', () => {
     expect(zh.usage.cacheReadBillingMultiplier).toBe('缓存读取倍率')
     expect(zh.usage.inputBillingMultiplier).toBe('模型输入倍率')
     expect(zh.usage.outputBillingMultiplier).toBe('模型输出倍率')
+    expect(zh.usage).not.toHaveProperty('billingMultiplierEstimate')
   })
 
   it('contains en labels for service tiers', () => {
@@ -34,5 +35,6 @@ describe('usage service tier locale keys', () => {
     expect(en.usage.cacheReadBillingMultiplier).toBe('Cache read billing multiplier')
     expect(en.usage.inputBillingMultiplier).toBe('Model input multiplier')
     expect(en.usage.outputBillingMultiplier).toBe('Model output multiplier')
+    expect(en.usage).not.toHaveProperty('billingMultiplierEstimate')
   })
 })
