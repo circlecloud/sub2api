@@ -382,6 +382,25 @@
           <template #cell-actions="{ row }">
             <div class="flex items-center gap-1">
               <button
+                v-if="!authStore.isSimpleMode"
+                type="button"
+                data-testid="group-toggle-status"
+                :disabled="togglingGroupIds.has(row.id)"
+                :aria-busy="togglingGroupIds.has(row.id)"
+                @click="handleToggleStatus(row)"
+                :class="[
+                  'flex flex-col items-center gap-0.5 rounded-lg p-1.5 transition-colors disabled:cursor-not-allowed disabled:opacity-50',
+                  row.status === 'active'
+                    ? 'text-red-600 hover:bg-red-50 hover:text-red-700 dark:text-red-400 dark:hover:bg-red-900/20'
+                    : 'text-green-600 hover:bg-green-50 hover:text-green-700 dark:text-green-400 dark:hover:bg-green-900/20',
+                ]"
+              >
+                <Icon :name="row.status === 'active' ? 'ban' : 'checkCircle'" size="sm" />
+                <span class="text-xs">{{ row.status === 'active' ? t('admin.users.disable') : t('admin.users.enable') }}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="group-edit"
                 @click="handleEdit(row)"
                 class="flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-gray-100 hover:text-primary-600 dark:hover:bg-dark-700 dark:hover:text-primary-400"
               >
@@ -389,65 +408,19 @@
                 <span class="text-xs">{{ t("common.edit") }}</span>
               </button>
               <button
-                v-if="!authStore.isSimpleMode"
-                data-testid="group-duplicate"
-                :title="
-                  duplicatingGroupIds.has(row.id)
-                    ? t('admin.groups.duplicating')
-                    : t('admin.groups.duplicate')
-                "
-                :disabled="duplicatingGroupIds.has(row.id)"
-                @click="handleDuplicate(row)"
-                class="flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-gray-100 hover:text-primary-600 disabled:cursor-not-allowed disabled:opacity-50 dark:hover:bg-dark-700 dark:hover:text-primary-400"
+                :id="`group-more-${row.id}`"
+                type="button"
+                data-testid="group-more"
+                :aria-label="`${t('common.more')}: ${row.name}`"
+                aria-haspopup="menu"
+                :aria-expanded="actionMenuGroup?.id === row.id"
+                :aria-controls="actionMenuGroup?.id === row.id ? `group-action-menu-${row.id}` : undefined"
+                @click.stop="openGroupActionMenu(row, $event)"
+                @keydown.down.prevent="openGroupActionMenu(row, $event)"
+                class="flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-gray-100 hover:text-gray-900 dark:hover:bg-dark-700 dark:hover:text-white"
               >
-                <Icon name="copy" size="sm" />
-                <span class="text-xs">
-                  {{
-                    duplicatingGroupIds.has(row.id)
-                      ? t("admin.groups.duplicating")
-                      : t("admin.groups.duplicate")
-                  }}
-                </span>
-              </button>
-              <button
-                v-if="!authStore.isSimpleMode && row.platform === 'composite'"
-                data-testid="group-composite-routes"
-                @click="handleCompositeRoutes(row)"
-                class="flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-gray-100 hover:text-cyan-600 dark:hover:bg-dark-700 dark:hover:text-cyan-400"
-              >
-                <Icon name="swap" size="sm" />
-                <span class="text-xs">{{
-                  t("admin.groups.compositeRoutes.action")
-                }}</span>
-              </button>
-              <button
-                v-if="!authStore.isSimpleMode"
-                data-testid="group-rate-multipliers"
-                @click="handleRateMultipliers(row)"
-                class="flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-gray-100 hover:text-purple-600 dark:hover:bg-dark-700 dark:hover:text-purple-400"
-              >
-                <Icon name="dollar" size="sm" />
-                <span class="text-xs">{{
-                  t("admin.groups.rateMultipliers")
-                }}</span>
-              </button>
-              <button
-                v-if="!authStore.isSimpleMode"
-                data-testid="group-rpm-overrides"
-                @click="handleRPMOverrides(row)"
-                class="flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-gray-100 hover:text-orange-600 dark:hover:bg-dark-700 dark:hover:text-orange-400"
-              >
-                <Icon name="bolt" size="sm" />
-                <span class="text-xs">{{
-                  t("admin.groups.rpmOverrides")
-                }}</span>
-              </button>
-              <button
-                @click="handleDelete(row)"
-                class="flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-900/20 dark:hover:text-red-400"
-              >
-                <Icon name="trash" size="sm" />
-                <span class="text-xs">{{ t("common.delete") }}</span>
+                <Icon name="more" size="sm" />
+                <span class="text-xs">{{ t("common.more") }}</span>
               </button>
             </div>
           </template>
@@ -474,6 +447,81 @@
         />
       </template>
     </TablePageLayout>
+
+    <Teleport to="body">
+      <div
+        v-if="actionMenuGroup"
+        :id="`group-action-menu-${actionMenuGroup.id}`"
+        ref="actionMenuRef"
+        role="menu"
+        :aria-labelledby="`group-more-${actionMenuGroup.id}`"
+        data-testid="group-action-menu"
+        class="fixed z-[9999] w-52 overflow-y-auto rounded-xl bg-white py-1 shadow-lg ring-1 ring-black/5 dark:bg-dark-800 dark:ring-white/10"
+        :style="actionMenuStyle"
+      >
+        <div v-if="!authStore.isSimpleMode">
+          <button
+            type="button"
+            role="menuitem"
+            tabindex="-1"
+            data-testid="group-duplicate"
+            :title="duplicatingGroupIds.has(actionMenuGroup.id) ? t('admin.groups.duplicating') : t('admin.groups.duplicate')"
+            :disabled="duplicatingGroupIds.has(actionMenuGroup.id)"
+            @click="runGroupMenuAction(handleDuplicate)"
+            class="flex w-full items-center gap-2 px-4 py-2 text-left text-sm text-gray-700 hover:bg-gray-100 focus:bg-gray-100 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50 dark:text-gray-300 dark:hover:bg-dark-700 dark:focus:bg-dark-700"
+          >
+            <Icon name="copy" size="sm" />
+            {{ duplicatingGroupIds.has(actionMenuGroup.id) ? t('admin.groups.duplicating') : t('admin.groups.duplicate') }}
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            tabindex="-1"
+            data-testid="group-rate-multipliers"
+            @click="runGroupMenuAction(handleRateMultipliers)"
+            class="flex w-full items-center gap-2 px-4 py-2 text-left text-sm text-gray-700 hover:bg-gray-100 focus:bg-gray-100 focus:outline-none dark:text-gray-300 dark:hover:bg-dark-700 dark:focus:bg-dark-700"
+          >
+            <Icon name="dollar" size="sm" class="text-purple-500" />
+            {{ t('admin.groups.rateMultipliers') }}
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            tabindex="-1"
+            data-testid="group-rpm-overrides"
+            @click="runGroupMenuAction(handleRPMOverrides)"
+            class="flex w-full items-center gap-2 px-4 py-2 text-left text-sm text-gray-700 hover:bg-gray-100 focus:bg-gray-100 focus:outline-none dark:text-gray-300 dark:hover:bg-dark-700 dark:focus:bg-dark-700"
+          >
+            <Icon name="bolt" size="sm" class="text-orange-500" />
+            {{ t('admin.groups.rpmOverrides') }}
+          </button>
+          <button
+            v-if="actionMenuGroup.platform === 'composite'"
+            type="button"
+            role="menuitem"
+            tabindex="-1"
+            data-testid="group-composite-routes"
+            @click="runGroupMenuAction(handleCompositeRoutes)"
+            class="flex w-full items-center gap-2 px-4 py-2 text-left text-sm text-gray-700 hover:bg-gray-100 focus:bg-gray-100 focus:outline-none dark:text-gray-300 dark:hover:bg-dark-700 dark:focus:bg-dark-700"
+          >
+            <Icon name="swap" size="sm" class="text-cyan-500" />
+            {{ t('admin.groups.compositeRoutes.action') }}
+          </button>
+          <div role="separator" class="my-1 border-t border-gray-100 dark:border-dark-700"></div>
+        </div>
+        <button
+          type="button"
+          role="menuitem"
+          tabindex="-1"
+          data-testid="group-delete"
+          @click="runGroupMenuAction(handleDelete)"
+          class="flex w-full items-center gap-2 px-4 py-2 text-left text-sm text-red-600 hover:bg-red-50 focus:bg-red-50 focus:outline-none dark:text-red-400 dark:hover:bg-red-900/20 dark:focus:bg-red-900/20"
+        >
+          <Icon name="trash" size="sm" />
+          {{ t('common.delete') }}
+        </button>
+      </div>
+    </Teleport>
 
     <!-- Create Group Modal -->
     <BaseDialog
@@ -1795,7 +1843,7 @@
           </div>
         </div>
 
-        <!-- 账号过滤控制 (OpenAI/Antigravity/Anthropic/Gemini) -->
+        <!-- 账号过滤控制（OAuth 过滤支持全部账号平台；Privacy 仅支持现有四个平台） -->
         <div
           v-if="
             ['openai', 'antigravity', 'anthropic', 'gemini'].includes(
@@ -1826,7 +1874,10 @@
           </div>
 
           <!-- require_privacy_set toggle -->
-          <div class="flex items-center justify-between">
+          <div
+            v-if="['openai', 'antigravity', 'anthropic', 'gemini'].includes(createForm.platform)"
+            class="flex items-center justify-between"
+          >
             <div>
               <label class="text-sm text-gray-600 dark:text-gray-400"
                 >{{ t("admin.groups.accountFilters.privacySetOnly") }}</label
@@ -3400,7 +3451,7 @@
           </div>
         </div>
 
-        <!-- 账号过滤控制 (OpenAI/Antigravity/Anthropic/Gemini) -->
+        <!-- 账号过滤控制（OAuth 过滤支持全部账号平台；Privacy 仅支持现有四个平台） -->
         <div
           v-if="
             ['openai', 'antigravity', 'anthropic', 'gemini'].includes(
@@ -3431,7 +3482,10 @@
           </div>
 
           <!-- require_privacy_set toggle -->
-          <div class="flex items-center justify-between">
+          <div
+            v-if="['openai', 'antigravity', 'anthropic', 'gemini'].includes(editForm.platform)"
+            class="flex items-center justify-between"
+          >
             <div>
               <label class="text-sm text-gray-600 dark:text-gray-400"
                 >{{ t("admin.groups.accountFilters.privacySetOnly") }}</label
@@ -4177,7 +4231,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, onMounted, onUnmounted, watch } from "vue";
+import { ref, reactive, computed, onMounted, onUnmounted, watch, nextTick, type CSSProperties } from "vue";
 import { useI18n } from "vue-i18n";
 import { useAppStore } from "@/stores/app";
 import { useAuthStore } from "@/stores/auth";
@@ -4384,7 +4438,7 @@ const VERSION_NEW_HIDDEN_COLUMNS: Record<number, string[]> = {
   2: ["id"],
 };
 
-const allColumns = computed<Column[]>(() => {
+const columnCatalog = computed(() => {
   const basic: Column[] = [
     { key: "name", label: t("admin.groups.columns.name"), sortable: true },
     { key: "id", label: t("admin.groups.columns.id"), sortable: true },
@@ -4393,9 +4447,8 @@ const allColumns = computed<Column[]>(() => {
     { key: "status", label: t("admin.groups.columns.status"), sortable: true },
     { key: "actions", label: t("admin.groups.columns.actions"), sortable: false },
   ];
-  if (authStore.isSimpleMode) return basic;
-  return [
-    ...basic.slice(0, 3),
+  const standard: Column[] = [
+    ...basic.slice(0, 4),
     { key: "billing_type", label: t("admin.groups.columns.billingType"), sortable: true },
     { key: "rate_multiplier", label: t("admin.groups.columns.rateMultiplier"), sortable: true },
     { key: "is_exclusive", label: t("admin.groups.columns.type"), sortable: true },
@@ -4404,7 +4457,11 @@ const allColumns = computed<Column[]>(() => {
     { key: "usage", label: t("admin.groups.columns.usage"), sortable: false },
     ...basic.slice(4),
   ];
+  return { basic, standard };
 });
+const allColumns = computed<Column[]>(() =>
+  authStore.isSimpleMode ? columnCatalog.value.basic : columnCatalog.value.standard,
+);
 
 const toggleableColumns = computed(() =>
   allColumns.value.filter((col) => !ALWAYS_VISIBLE_COLUMNS.has(col.key)),
@@ -4415,12 +4472,16 @@ const columnDropdownRef = ref<HTMLElement | null>(null);
 
 const getValidHiddenColumnKeys = () =>
   new Set(toggleableColumns.value.map((col) => col.key));
+const getStoredHiddenColumnKeys = () =>
+  new Set(columnCatalog.value.standard
+    .filter((col) => !ALWAYS_VISIBLE_COLUMNS.has(col.key))
+    .map((col) => col.key));
 
 const loadSavedColumns = () => {
   hiddenColumns.clear();
   try {
     const saved = localStorage.getItem(HIDDEN_COLUMNS_KEY);
-    const validKeys = getValidHiddenColumnKeys();
+    const validKeys = getStoredHiddenColumnKeys();
 
     if (saved) {
       const parsed = JSON.parse(saved);
@@ -4470,7 +4531,7 @@ const loadSavedColumns = () => {
 
 const saveColumnsToStorage = () => {
   try {
-    const validKeys = getValidHiddenColumnKeys();
+    const validKeys = getStoredHiddenColumnKeys();
     const keys = [...hiddenColumns].filter((key) => validKeys.has(key));
     localStorage.setItem(HIDDEN_COLUMNS_KEY, JSON.stringify(keys));
     localStorage.setItem(
@@ -4699,6 +4760,37 @@ const copyAccountsGroupOptionsForEdit = computed(() => {
 });
 
 const groups = ref<AdminGroup[]>([]);
+const completeGroups = ref<AdminGroup[]>([]);
+let completeGroupsLoaded = false;
+let completeGroupsRequest: Promise<AdminGroup[]> | null = null;
+// 完整索引请求期间确认的状态，在旧响应落盘时保留。
+const pendingIndexStatusUpdates = new Map<number, AdminGroup["status"]>();
+
+// 列表、单编辑和批量编辑共用完整索引，同轮请求只加载一次。
+const loadCompleteGroups = (refresh = false): Promise<AdminGroup[]> => {
+  if (completeGroupsRequest) return completeGroupsRequest;
+  if (completeGroupsLoaded && !refresh) return Promise.resolve(completeGroups.value);
+  completeGroupsRequest = Promise.resolve()
+    .then(() => adminAPI.groups.getAll({ include_inactive: true }))
+    .then((allGroups) => {
+      completeGroups.value = (allGroups || []).map((group) => {
+        const status = pendingIndexStatusUpdates.get(group.id);
+        return status ? { ...group, status } : group;
+      });
+      completeGroupsLoaded = true;
+      return completeGroups.value;
+    })
+    .catch((error) => {
+      console.error("Error loading usable group options:", error);
+      return completeGroups.value;
+    })
+    .finally(() => {
+      completeGroupsRequest = null;
+      pendingIndexStatusUpdates.clear();
+    });
+  return completeGroupsRequest;
+};
+
 const loading = ref(false);
 type GroupUsageSummary = {
   today_cost: number;
@@ -4758,6 +4850,101 @@ const sortSubmitting = ref(false);
 const editingGroup = ref<AdminGroup | null>(null);
 const deletingGroup = ref<AdminGroup | null>(null);
 const duplicatingGroupIds = reactive(new Set<number>());
+const togglingGroupIds = reactive(new Set<number>());
+const actionMenuGroup = ref<AdminGroup | null>(null);
+const actionMenuRef = ref<HTMLElement | null>(null);
+const actionMenuStyle = ref<CSSProperties>({});
+let actionMenuTrigger: HTMLElement | null = null;
+let actionMenuSequence = 0;
+
+const closeGroupActionMenu = (restoreFocus = false) => {
+  const trigger = actionMenuTrigger;
+  actionMenuSequence++;
+  actionMenuGroup.value = null;
+  actionMenuTrigger = null;
+  if (restoreFocus && trigger?.isConnected) trigger.focus({ preventScroll: true });
+};
+
+const openGroupActionMenu = async (group: AdminGroup, event: MouseEvent | KeyboardEvent) => {
+  if (actionMenuGroup.value?.id === group.id && event.type === "click") {
+    closeGroupActionMenu(true);
+    return;
+  }
+  const trigger = event.currentTarget as HTMLElement | null;
+  if (!trigger) return;
+  const sequence = ++actionMenuSequence;
+  const padding = 8;
+  const gap = 4;
+  actionMenuTrigger = trigger;
+  actionMenuGroup.value = group;
+  actionMenuStyle.value = {
+    visibility: "hidden",
+    maxWidth: `${Math.max(0, window.innerWidth - padding * 2)}px`,
+    maxHeight: `${Math.max(0, window.innerHeight - padding * 2)}px`,
+  };
+  await nextTick();
+  const menu = actionMenuRef.value;
+  if (!menu || sequence !== actionMenuSequence) return;
+  const anchor = trigger.getBoundingClientRect();
+  const measured = menu.getBoundingClientRect();
+  const naturalHeight = menu.scrollHeight || measured.height;
+  const below = Math.max(0, window.innerHeight - padding - anchor.bottom - gap);
+  const above = Math.max(0, anchor.top - gap - padding);
+  const openAbove = naturalHeight > below && above > below;
+  const maxHeight = Math.min(window.innerHeight - padding * 2, openAbove ? above : below);
+  const height = Math.min(naturalHeight, Math.max(0, maxHeight));
+  const top = openAbove ? anchor.top - gap - height : anchor.bottom + gap;
+  actionMenuStyle.value = {
+    ...actionMenuStyle.value,
+    top: `${Math.max(padding, Math.min(top, window.innerHeight - padding - height))}px`,
+    left: `${Math.max(padding, Math.min(anchor.right - measured.width, window.innerWidth - padding - measured.width))}px`,
+    maxHeight: `${Math.max(0, maxHeight)}px`,
+    visibility: "visible",
+  };
+  await nextTick();
+  if (sequence === actionMenuSequence) {
+    menu.querySelector<HTMLElement>('button[role="menuitem"]:not(:disabled)')?.focus({ preventScroll: true });
+  }
+};
+
+const runGroupMenuAction = (action: (group: AdminGroup) => unknown) => {
+  const group = actionMenuGroup.value;
+  if (!group) return;
+  closeGroupActionMenu(true);
+  void action(group);
+};
+
+const handleGroupMenuKeydown = (event: KeyboardEvent) => {
+  if (!actionMenuGroup.value) return;
+  if (event.key === "Escape") {
+    event.preventDefault();
+    closeGroupActionMenu(true);
+    return;
+  }
+  if (event.key === "Tab") {
+    closeGroupActionMenu(true);
+    return;
+  }
+  if (!actionMenuRef.value?.contains(event.target as Node)) return;
+  const items = Array.from(actionMenuRef.value.querySelectorAll<HTMLElement>('button[role="menuitem"]:not(:disabled)'));
+  const current = items.indexOf(document.activeElement as HTMLElement);
+  let next: number;
+  if (event.key === "ArrowDown") next = (current + 1) % items.length;
+  else if (event.key === "ArrowUp") next = (current - 1 + items.length) % items.length;
+  else if (event.key === "Home") next = 0;
+  else if (event.key === "End") next = items.length - 1;
+  else return;
+  event.preventDefault();
+  items[next]?.focus({ preventScroll: true });
+};
+
+const handleGroupMenuViewportChange = (event: Event) => {
+  if (!actionMenuGroup.value) return;
+  if (event.type === "scroll" && event.target instanceof Node && actionMenuRef.value?.contains(event.target)) return;
+  closeGroupActionMenu();
+};
+
+watch(groups, () => closeGroupActionMenu());
 const showRateMultipliersModal = ref(false);
 const rateMultipliersGroup = ref<AdminGroup | null>(null);
 const showRPMOverridesModal = ref(false);
@@ -6062,6 +6249,7 @@ const handleEdit = async (group: AdminGroup) => {
     group.allow_messages_dispatch ||
     messagesDispatchFormState.allow_messages_dispatch;
   editForm.allow_live = group.allow_live ?? false;
+  editForm.default_mapped_model = group.default_mapped_model ?? "";
   editForm.opus_mapped_model = messagesDispatchFormState.opus_mapped_model;
   editForm.sonnet_mapped_model = messagesDispatchFormState.sonnet_mapped_model;
   editForm.haiku_mapped_model = messagesDispatchFormState.haiku_mapped_model;
@@ -6386,6 +6574,32 @@ const handleRPMOverrides = (group: AdminGroup) => {
   showRPMOverridesModal.value = true;
 };
 
+const handleToggleStatus = async (group: AdminGroup) => {
+  if (authStore.isSimpleMode || togglingGroupIds.has(group.id)) return;
+
+  togglingGroupIds.add(group.id);
+  const status = group.status === "active" ? "inactive" : "active";
+  try {
+    const updated = await adminAPI.groups.update(group.id, { status });
+    if (updated.status !== status) {
+      appStore.showError(t("admin.groups.failedToUpdate"));
+      return;
+    }
+    if (completeGroupsRequest) pendingIndexStatusUpdates.set(group.id, updated.status);
+    for (const list of [groups.value, completeGroups.value]) {
+      const current = list.find((item) => item.id === group.id);
+      if (current) current.status = updated.status;
+    }
+    appStore.showSuccess(t("admin.groups.groupUpdated"));
+  } catch (error: unknown) {
+    appStore.showError(
+      extractApiErrorMessage(error, t("admin.groups.failedToUpdate")),
+    );
+  } finally {
+    togglingGroupIds.delete(group.id);
+  }
+};
+
 const handleDuplicate = async (group: AdminGroup) => {
   if (duplicatingGroupIds.has(group.id)) return;
 
@@ -6673,6 +6887,8 @@ watch(
     createReasoningEffortPolicyRef.value?.resetValidation();
     if (!["openai", "antigravity", "anthropic", "gemini"].includes(newVal)) {
       createForm.require_oauth_only = false;
+    }
+    if (!["openai", "antigravity", "anthropic", "gemini"].includes(newVal)) {
       createForm.require_privacy_set = false;
     }
     createForm.allow_image_generation = defaultAllowImageGenerationForPlatform(newVal);
@@ -6731,6 +6947,8 @@ watch(
     editReasoningEffortPolicyRef.value?.resetValidation();
     if (!["openai", "antigravity", "anthropic", "gemini"].includes(newVal)) {
       editForm.require_oauth_only = false;
+    }
+    if (!["openai", "antigravity", "anthropic", "gemini"].includes(newVal)) {
       editForm.require_privacy_set = false;
     }
     resetDisabledBatchImagePricing(editForm);
@@ -6774,6 +6992,9 @@ watch(
 // 点击外部关闭账号搜索下拉框
 const handleClickOutside = (event: MouseEvent) => {
   const target = event.target as HTMLElement;
+  if (!actionMenuRef.value?.contains(target) && !actionMenuTrigger?.contains(target)) {
+    closeGroupActionMenu();
+  }
   // 检查是否点击在下拉框或输入框内
   if (!target.closest(".account-search-container")) {
     Object.keys(showAccountDropdown.value).forEach((key) => {
@@ -6836,10 +7057,17 @@ onMounted(() => {
     loadModelAllowlistCandidates("create", 0, createForm.platform);
   }
   document.addEventListener("click", handleClickOutside);
+  document.addEventListener("keydown", handleGroupMenuKeydown);
+  window.addEventListener("scroll", handleGroupMenuViewportChange, true);
+  window.addEventListener("resize", handleGroupMenuViewportChange);
 });
 
 onUnmounted(() => {
   document.removeEventListener("click", handleClickOutside);
+  document.removeEventListener("keydown", handleGroupMenuKeydown);
+  window.removeEventListener("scroll", handleGroupMenuViewportChange, true);
+  window.removeEventListener("resize", handleGroupMenuViewportChange);
+  closeGroupActionMenu();
   accountSearchRunner.clearAll();
   clearAllAccountSearchState();
 });

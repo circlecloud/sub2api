@@ -1550,3 +1550,435 @@ func (s *adminServiceImpl) ReplaceUserGroup(ctx context.Context, userID, oldGrou
 
 	return &ReplaceUserGroupResult{MigratedKeys: migrated}, nil
 }
+
+func groupRequireOAuthOnlyApplies(platform string) bool {
+	switch platform {
+	case PlatformOpenAI, PlatformAntigravity, PlatformAnthropic, PlatformGemini, PlatformGrok, PlatformKiro, PlatformComposite:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *adminServiceImpl) filterAPIKeyAccountsForOAuthOnly(ctx context.Context, platform string, requireOAuthOnly bool, accountIDs []int64) ([]int64, error) {
+	if !requireOAuthOnly || !groupRequireOAuthOnlyApplies(platform) || len(accountIDs) == 0 {
+		return accountIDs, nil
+	}
+	accounts, err := s.accountRepo.GetByIDs(ctx, accountIDs)
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch accounts for oauth filter: %w", err)
+	}
+	oauthIDs := make(map[int64]struct{}, len(accounts))
+	for _, account := range accounts {
+		if account != nil && account.Type != AccountTypeAPIKey {
+			oauthIDs[account.ID] = struct{}{}
+		}
+	}
+	filtered := make([]int64, 0, len(accountIDs))
+	for _, accountID := range accountIDs {
+		if _, ok := oauthIDs[accountID]; ok {
+			filtered = append(filtered, accountID)
+		}
+	}
+	return filtered, nil
+}
+
+var bulkUpdateGroupAllowedFields = map[string]struct{}{
+	"rate_multiplier":                      {},
+	"is_exclusive":                         {},
+	"status":                               {},
+	"daily_limit_usd":                      {},
+	"weekly_limit_usd":                     {},
+	"monthly_limit_usd":                    {},
+	"allow_image_generation":               {},
+	"image_rate_independent":               {},
+	"image_rate_multiplier":                {},
+	"image_price_1k":                       {},
+	"image_price_2k":                       {},
+	"image_price_4k":                       {},
+	"claude_code_only":                     {},
+	"fallback_group_id":                    {},
+	"fallback_group_id_on_invalid_request": {},
+	"model_routing":                        {},
+	"model_routing_enabled":                {},
+	"mcp_xml_inject":                       {},
+	"supported_model_scopes":               {},
+	"allow_messages_dispatch":              {},
+	"default_mapped_model":                 {},
+	"require_oauth_only":                   {},
+	"require_privacy_set":                  {},
+	"messages_dispatch_model_config":       {},
+	"rpm_limit":                            {},
+	"subscription_concurrency":             {},
+	"usable_group_ids":                     {},
+	"copy_accounts_from_group_ids":         {},
+}
+
+func normalizeBulkUpdateGroupFieldMask(fieldMask []string) ([]string, error) {
+	if len(fieldMask) == 0 {
+		return nil, infraerrors.BadRequest("BULK_GROUP_FIELD_MASK_REQUIRED", "field_mask is required")
+	}
+	seen := make(map[string]struct{}, len(fieldMask))
+	normalized := make([]string, 0, len(fieldMask))
+	for _, field := range fieldMask {
+		field = strings.TrimSpace(field)
+		if field == "" {
+			return nil, infraerrors.BadRequest("BULK_GROUP_FIELD_INVALID", "field_mask contains an empty field")
+		}
+		if _, ok := bulkUpdateGroupAllowedFields[field]; !ok {
+			return nil, infraerrors.BadRequest("BULK_GROUP_FIELD_UNSUPPORTED", fmt.Sprintf("unsupported group bulk update field: %s", field))
+		}
+		if _, ok := seen[field]; ok {
+			continue
+		}
+		seen[field] = struct{}{}
+		normalized = append(normalized, field)
+	}
+	return normalized, nil
+}
+
+func validateBulkUpdateGroupPatch(fieldMask []string, patch BulkUpdateGroupPatch) error {
+	for _, field := range fieldMask {
+		switch field {
+		case "rate_multiplier":
+			if patch.RateMultiplier == nil || *patch.RateMultiplier <= 0 {
+				return infraerrors.BadRequest("BULK_GROUP_FIELD_INVALID", "rate_multiplier must be > 0")
+			}
+		case "is_exclusive":
+			if patch.IsExclusive == nil {
+				return infraerrors.BadRequest("BULK_GROUP_FIELD_VALUE_REQUIRED", "is_exclusive is required")
+			}
+		case "status":
+			if patch.Status != StatusActive && patch.Status != "inactive" && patch.Status != StatusDisabled {
+				return infraerrors.BadRequest("BULK_GROUP_FIELD_INVALID", "status must be active or inactive")
+			}
+		case "allow_image_generation":
+			if patch.AllowImageGeneration == nil {
+				return infraerrors.BadRequest("BULK_GROUP_FIELD_VALUE_REQUIRED", "allow_image_generation is required")
+			}
+		case "image_rate_independent":
+			if patch.ImageRateIndependent == nil {
+				return infraerrors.BadRequest("BULK_GROUP_FIELD_VALUE_REQUIRED", "image_rate_independent is required")
+			}
+		case "image_rate_multiplier":
+			if patch.ImageRateMultiplier == nil || *patch.ImageRateMultiplier < 0 {
+				return infraerrors.BadRequest("BULK_GROUP_FIELD_INVALID", "image_rate_multiplier must be >= 0")
+			}
+		case "claude_code_only":
+			if patch.ClaudeCodeOnly == nil {
+				return infraerrors.BadRequest("BULK_GROUP_FIELD_VALUE_REQUIRED", "claude_code_only is required")
+			}
+		case "model_routing_enabled":
+			if patch.ModelRoutingEnabled == nil {
+				return infraerrors.BadRequest("BULK_GROUP_FIELD_VALUE_REQUIRED", "model_routing_enabled is required")
+			}
+		case "mcp_xml_inject":
+			if patch.MCPXMLInject == nil {
+				return infraerrors.BadRequest("BULK_GROUP_FIELD_VALUE_REQUIRED", "mcp_xml_inject is required")
+			}
+		case "allow_messages_dispatch":
+			if patch.AllowMessagesDispatch == nil {
+				return infraerrors.BadRequest("BULK_GROUP_FIELD_VALUE_REQUIRED", "allow_messages_dispatch is required")
+			}
+		case "default_mapped_model":
+			if patch.DefaultMappedModel == nil {
+				return infraerrors.BadRequest("BULK_GROUP_FIELD_VALUE_REQUIRED", "default_mapped_model is required")
+			}
+		case "require_oauth_only":
+			if patch.RequireOAuthOnly == nil {
+				return infraerrors.BadRequest("BULK_GROUP_FIELD_VALUE_REQUIRED", "require_oauth_only is required")
+			}
+		case "require_privacy_set":
+			if patch.RequirePrivacySet == nil {
+				return infraerrors.BadRequest("BULK_GROUP_FIELD_VALUE_REQUIRED", "require_privacy_set is required")
+			}
+		case "rpm_limit":
+			if patch.RPMLimit == nil || *patch.RPMLimit < 0 {
+				return infraerrors.BadRequest("BULK_GROUP_FIELD_INVALID", "rpm_limit must be >= 0")
+			}
+		case "subscription_concurrency":
+			if patch.SubscriptionConcurrency == nil || *patch.SubscriptionConcurrency < 0 {
+				return infraerrors.BadRequest("BULK_GROUP_FIELD_INVALID", "subscription_concurrency must be >= 0")
+			}
+		case "usable_group_ids":
+			if patch.UsableGroupIDs == nil {
+				return infraerrors.BadRequest("BULK_GROUP_FIELD_VALUE_REQUIRED", "usable_group_ids must be an array")
+			}
+			if _, err := domain.NormalizeUsableGroupIDs(patch.UsableGroupIDs); err != nil {
+				return infraerrors.BadRequest("INVALID_USABLE_GROUP_IDS", err.Error())
+			}
+		case "copy_accounts_from_group_ids":
+			if len(patch.CopyAccountsFromGroupIDs) == 0 {
+				return infraerrors.BadRequest("BULK_GROUP_FIELD_VALUE_REQUIRED", "copy_accounts_from_group_ids is required")
+			}
+		}
+	}
+	return nil
+}
+
+func (s *adminServiceImpl) applyBulkUpdateGroupPatch(ctx context.Context, group *Group, fieldMask []string, patch BulkUpdateGroupPatch) error {
+	for _, field := range fieldMask {
+		switch field {
+		case "rate_multiplier":
+			group.RateMultiplier = *patch.RateMultiplier
+		case "is_exclusive":
+			group.IsExclusive = *patch.IsExclusive
+		case "status":
+			group.Status = patch.Status
+		case "daily_limit_usd":
+			group.DailyLimitUSD = normalizeLimit(patch.DailyLimitUSD)
+		case "weekly_limit_usd":
+			group.WeeklyLimitUSD = normalizeLimit(patch.WeeklyLimitUSD)
+		case "monthly_limit_usd":
+			group.MonthlyLimitUSD = normalizeLimit(patch.MonthlyLimitUSD)
+		case "allow_image_generation":
+			group.AllowImageGeneration = *patch.AllowImageGeneration
+		case "image_rate_independent":
+			group.ImageRateIndependent = *patch.ImageRateIndependent
+		case "image_rate_multiplier":
+			group.ImageRateMultiplier = *patch.ImageRateMultiplier
+		case "image_price_1k":
+			group.ImagePrice1K = normalizePrice(patch.ImagePrice1K)
+		case "image_price_2k":
+			group.ImagePrice2K = normalizePrice(patch.ImagePrice2K)
+		case "image_price_4k":
+			group.ImagePrice4K = normalizePrice(patch.ImagePrice4K)
+		case "claude_code_only":
+			group.ClaudeCodeOnly = *patch.ClaudeCodeOnly
+		case "fallback_group_id":
+			if patch.FallbackGroupID != nil && *patch.FallbackGroupID > 0 {
+				if err := s.validateFallbackGroup(ctx, group.ID, *patch.FallbackGroupID); err != nil {
+					return err
+				}
+				group.FallbackGroupID = patch.FallbackGroupID
+			} else {
+				group.FallbackGroupID = nil
+			}
+		case "fallback_group_id_on_invalid_request":
+			if patch.FallbackGroupIDOnInvalidRequest != nil && *patch.FallbackGroupIDOnInvalidRequest > 0 {
+				if err := s.validateFallbackGroupOnInvalidRequest(ctx, group.ID, group.Platform, group.SubscriptionType, *patch.FallbackGroupIDOnInvalidRequest); err != nil {
+					return err
+				}
+				group.FallbackGroupIDOnInvalidRequest = patch.FallbackGroupIDOnInvalidRequest
+			} else {
+				group.FallbackGroupIDOnInvalidRequest = nil
+			}
+		case "model_routing":
+			group.ModelRouting = patch.ModelRouting
+		case "model_routing_enabled":
+			group.ModelRoutingEnabled = *patch.ModelRoutingEnabled
+		case "mcp_xml_inject":
+			group.MCPXMLInject = *patch.MCPXMLInject
+		case "supported_model_scopes":
+			if patch.SupportedModelScopes == nil {
+				group.SupportedModelScopes = nil
+			} else {
+				group.SupportedModelScopes = append([]string(nil), (*patch.SupportedModelScopes)...)
+			}
+		case "allow_messages_dispatch":
+			group.AllowMessagesDispatch = *patch.AllowMessagesDispatch
+		case "default_mapped_model":
+			group.DefaultMappedModel = *patch.DefaultMappedModel
+		case "require_oauth_only":
+			group.RequireOAuthOnly = *patch.RequireOAuthOnly
+		case "require_privacy_set":
+			group.RequirePrivacySet = *patch.RequirePrivacySet
+		case "messages_dispatch_model_config":
+			if patch.MessagesDispatchModelConfig == nil {
+				group.MessagesDispatchModelConfig = OpenAIMessagesDispatchModelConfig{}
+			} else {
+				group.MessagesDispatchModelConfig = normalizeOpenAIMessagesDispatchModelConfig(*patch.MessagesDispatchModelConfig)
+			}
+		case "rpm_limit":
+			group.RPMLimit = *patch.RPMLimit
+		case "subscription_concurrency":
+			group.SetSubscriptionConcurrency(*patch.SubscriptionConcurrency)
+		case "usable_group_ids":
+			ids, err := validateSubscriptionUsableGroups(ctx, s.groupRepo, group, patch.UsableGroupIDs)
+			if err != nil {
+				return err
+			}
+			group.Extra = group.Extra.MergeManaged(domain.GroupExtra{Subscription: &domain.GroupSubscriptionExtra{UsableGroupIDs: ids}})
+		}
+	}
+	sanitizeGroupMessagesDispatchFields(group)
+	return nil
+}
+
+func groupBulkUpdateHasPersistedFields(fieldMask []string) bool {
+	for _, field := range fieldMask {
+		if field != "copy_accounts_from_group_ids" {
+			return true
+		}
+	}
+	return false
+}
+
+func groupBulkUpdateShouldCopyAccounts(fieldMask []string) bool {
+	for _, field := range fieldMask {
+		if field == "copy_accounts_from_group_ids" {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *adminServiceImpl) copyAccountsFromSourceGroups(ctx context.Context, targetGroup *Group, sourceGroupIDs []int64) error {
+	seen := make(map[int64]struct{}, len(sourceGroupIDs))
+	uniqueSourceGroupIDs := make([]int64, 0, len(sourceGroupIDs))
+	for _, sourceGroupID := range sourceGroupIDs {
+		if sourceGroupID == targetGroup.ID {
+			return fmt.Errorf("cannot copy accounts from self")
+		}
+		if _, ok := seen[sourceGroupID]; ok {
+			continue
+		}
+		seen[sourceGroupID] = struct{}{}
+		uniqueSourceGroupIDs = append(uniqueSourceGroupIDs, sourceGroupID)
+	}
+	for _, sourceGroupID := range uniqueSourceGroupIDs {
+		sourceGroup, err := s.groupRepo.GetByIDLite(ctx, sourceGroupID)
+		if err != nil {
+			return fmt.Errorf("source group %d not found: %w", sourceGroupID, err)
+		}
+		if sourceGroup == nil {
+			return fmt.Errorf("source group %d not found", sourceGroupID)
+		}
+		if !canCopyAccountsFromGroupPlatform(targetGroup.Platform, sourceGroup.Platform) {
+			return fmt.Errorf("source group %d platform mismatch: expected %s, got %s", sourceGroupID, targetGroup.Platform, sourceGroup.Platform)
+		}
+	}
+	accountIDs, err := s.groupRepo.GetAccountIDsByGroupIDs(ctx, uniqueSourceGroupIDs)
+	if err != nil {
+		return fmt.Errorf("failed to get accounts from source groups: %w", err)
+	}
+	if _, err := s.groupRepo.DeleteAccountGroupsByGroupID(ctx, targetGroup.ID); err != nil {
+		return fmt.Errorf("failed to clear existing account bindings: %w", err)
+	}
+	accountIDs, err = s.filterAPIKeyAccountsForOAuthOnly(ctx, targetGroup.Platform, targetGroup.RequireOAuthOnly, accountIDs)
+	if err != nil {
+		return err
+	}
+	if len(accountIDs) > 0 {
+		if err := s.groupRepo.BindAccountsToGroup(ctx, targetGroup.ID, accountIDs); err != nil {
+			return fmt.Errorf("failed to bind accounts to group: %w", err)
+		}
+	}
+	return nil
+}
+
+func (s *adminServiceImpl) BulkUpdateGroups(ctx context.Context, input *BulkUpdateGroupsInput) (*BulkUpdateGroupsResult, error) {
+	if input == nil {
+		return nil, infraerrors.BadRequest("BULK_GROUP_INPUT_REQUIRED", "bulk update input is required")
+	}
+	if len(input.GroupIDs) == 0 {
+		return nil, infraerrors.BadRequest("BULK_GROUP_IDS_REQUIRED", "group_ids is required")
+	}
+	fieldMask, err := normalizeBulkUpdateGroupFieldMask(input.FieldMask)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateBulkUpdateGroupPatch(fieldMask, input.Patch); err != nil {
+		return nil, err
+	}
+	shouldUpdateGroup := groupBulkUpdateHasPersistedFields(fieldMask)
+	shouldCopyAccounts := groupBulkUpdateShouldCopyAccounts(fieldMask)
+	scopeProvided := false
+	for _, field := range fieldMask {
+		if field == "usable_group_ids" {
+			scopeProvided = true
+			break
+		}
+	}
+	result := &BulkUpdateGroupsResult{
+		SuccessIDs: make([]int64, 0, len(input.GroupIDs)),
+		FailedIDs:  make([]int64, 0, len(input.GroupIDs)),
+		Results:    make([]BulkUpdateGroupResult, 0, len(input.GroupIDs)),
+	}
+	seen := make(map[int64]struct{}, len(input.GroupIDs))
+	for _, groupID := range input.GroupIDs {
+		if _, ok := seen[groupID]; ok {
+			continue
+		}
+		seen[groupID] = struct{}{}
+		entry := BulkUpdateGroupResult{GroupID: groupID}
+		group, getErr := s.groupRepo.GetByID(ctx, groupID)
+		if groupID <= 0 || getErr != nil || group == nil {
+			if groupID <= 0 {
+				entry.Error = "invalid group ID"
+			} else if getErr != nil {
+				entry.Error = getErr.Error()
+			} else {
+				entry.Error = ErrGroupNotFound.Error()
+			}
+			result.Failed++
+			result.FailedIDs = append(result.FailedIDs, groupID)
+			result.Results = append(result.Results, entry)
+			continue
+		}
+
+		updatedGroup := *group
+		updatedGroup.Extra = group.Extra.Clone()
+		opCtx := ctx
+		var tx *dbent.Tx
+		if shouldCopyAccounts && s.entClient != nil {
+			tx, err = s.entClient.Tx(ctx)
+			if err != nil {
+				entry.Error = fmt.Errorf("begin transaction: %w", err).Error()
+				result.Failed++
+				result.FailedIDs = append(result.FailedIDs, groupID)
+				result.Results = append(result.Results, entry)
+				continue
+			}
+			opCtx = dbent.NewTxContext(ctx, tx)
+		}
+
+		var operationErr error
+		groupChanged := false
+		if shouldUpdateGroup {
+			operationErr = s.applyBulkUpdateGroupPatch(opCtx, &updatedGroup, fieldMask, input.Patch)
+			if operationErr == nil {
+				if !scopeProvided && updatedGroup.Extra.Subscription != nil {
+					// Nil is a persistence omission: an unrelated batch edit must not
+					// overwrite a scope saved concurrently through a subscription plan.
+					updatedGroup.Extra.Subscription.UsableGroupIDs = nil
+				}
+				operationErr = s.groupRepo.Update(opCtx, &updatedGroup)
+			}
+			groupChanged = operationErr == nil
+		}
+		if operationErr == nil && shouldCopyAccounts {
+			operationErr = s.copyAccountsFromSourceGroups(opCtx, &updatedGroup, input.Patch.CopyAccountsFromGroupIDs)
+			groupChanged = operationErr == nil
+		}
+		if operationErr == nil && tx != nil {
+			operationErr = tx.Commit()
+		}
+		if operationErr != nil {
+			if tx != nil {
+				_ = tx.Rollback()
+			}
+			entry.Error = operationErr.Error()
+			result.Failed++
+			result.FailedIDs = append(result.FailedIDs, groupID)
+			result.Results = append(result.Results, entry)
+			continue
+		}
+		if groupChanged {
+			if invalidator, ok := s.subscriptionConcurrencyRecalculator.(subscriptionGroupInvalidator); ok {
+				invalidator.InvalidateGroupSubscriptions(ctx, groupID)
+			}
+			if s.authCacheInvalidator != nil {
+				s.authCacheInvalidator.InvalidateAuthCacheByGroupID(ctx, groupID)
+			}
+		}
+		if groupChanged && updatedGroup.SubscriptionConcurrencyValue() != group.SubscriptionConcurrencyValue() {
+			s.recalculateActiveSubscriptionUsersForGroupBestEffort(ctx, groupID)
+		}
+		entry.Success = true
+		result.Success++
+		result.SuccessIDs = append(result.SuccessIDs, groupID)
+		result.Results = append(result.Results, entry)
+	}
+	return result, nil
+}

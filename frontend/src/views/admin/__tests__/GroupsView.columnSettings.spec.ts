@@ -154,7 +154,7 @@ const TablePageLayoutStub = {
 }
 
 const DataTableStub = {
-  props: ['columns', 'data'],
+  props: ['columns', 'data', 'stickyRightColumns'],
   emits: ['sort'],
   template: `
     <div>
@@ -304,6 +304,53 @@ describe('admin GroupsView column settings', () => {
     ])
     expect(localStorage.getItem('group-hidden-columns')).toBe(JSON.stringify(['id']))
     expect(localStorage.getItem('group-column-settings-version')).toBe('2')
+    expect(wrapper.getComponent(DataTableStub).props('stickyRightColumns')).toBeUndefined()
+    expect(wrapper.getComponent(DataTableStub).props('columns').find((column: { key: string }) => column.key === 'status').sortable).toBe(true)
+  })
+
+  it.each([false, true])('supports saved status visibility while preserving optional hidden preferences in simple mode %s', async (isSimpleMode) => {
+    authState.isSimpleMode = isSimpleMode
+    const optionalHidden = ['id', 'platform', 'usage', 'capacity']
+    localStorage.setItem('group-hidden-columns', JSON.stringify(['status', ...optionalHidden]))
+    localStorage.setItem('group-column-settings-version', '2')
+    const wrapper = await mountView()
+    const keys = columnKeys(wrapper)
+    expect(keys).not.toContain('status')
+    for (const key of optionalHidden) expect(keys).not.toContain(key)
+    expect(wrapper.getComponent(DataTableStub).props('stickyRightColumns')).toBeUndefined()
+    expect(JSON.parse(localStorage.getItem('group-hidden-columns')!)).toEqual(['status', ...optionalHidden])
+    await openColumnSettings(wrapper)
+    await clickColumnToggle(wrapper, 'Status')
+    expect(columnKeys(wrapper).slice(-2)).toEqual(['status', 'actions'])
+    expect(JSON.parse(localStorage.getItem('group-hidden-columns')!)).toEqual(optionalHidden)
+    await clickColumnToggle(wrapper, 'Status')
+    expect(columnKeys(wrapper)).not.toContain('status')
+    expect(JSON.parse(localStorage.getItem('group-hidden-columns')!)).toEqual([...optionalHidden, 'status'])
+    wrapper.unmount()
+  })
+
+  it('preserves advanced hidden preferences during legacy migration in simple mode', async () => {
+    authState.isSimpleMode = true
+    localStorage.setItem('group-hidden-columns', JSON.stringify(['status', 'usage', 'capacity']))
+    const wrapper = await mountView()
+    expect(JSON.parse(localStorage.getItem('group-hidden-columns')!)).toEqual(['status', 'usage', 'capacity', 'id'])
+    expect(localStorage.getItem('group-column-settings-version')).toBe('2')
+    expect(columnKeys(wrapper)).not.toContain('status')
+    wrapper.unmount()
+  })
+
+  it('preserves advanced hidden preferences when toggling a visible column in simple mode', async () => {
+    authState.isSimpleMode = true
+    localStorage.setItem('group-hidden-columns', JSON.stringify(['status', 'usage', 'capacity']))
+    localStorage.setItem('group-column-settings-version', '2')
+    const wrapper = await mountView()
+    await openColumnSettings(wrapper)
+    await clickColumnToggle(wrapper, 'Platform')
+    expect(JSON.parse(localStorage.getItem('group-hidden-columns')!)).toEqual(['status', 'usage', 'capacity', 'platform'])
+    expect(columnKeys(wrapper)).not.toContain('platform')
+    expect(columnKeys(wrapper)).toContain('id')
+    expect(columnKeys(wrapper)).not.toContain('status')
+    wrapper.unmount()
   })
 
   it('applies saved hidden columns on mount and ignores unknown keys', async () => {
@@ -316,6 +363,7 @@ describe('admin GroupsView column settings', () => {
     const wrapper = await mountView()
 
     expect(columnKeys(wrapper)).toEqual([
+      'select',
       'name',
       'id',
       'platform',
@@ -329,7 +377,7 @@ describe('admin GroupsView column settings', () => {
   })
 
   it('auto-hides id for existing saved column prefs after version bump', async () => {
-    localStorage.setItem('group-hidden-columns', JSON.stringify(['usage']))
+    localStorage.setItem('group-hidden-columns', JSON.stringify(['status', 'usage']))
     // No version key → treated as version 1, migrate to 2 and hide id.
 
     const wrapper = await mountView()
@@ -342,11 +390,10 @@ describe('admin GroupsView column settings', () => {
       'is_exclusive',
       'account_count',
       'capacity',
-      'status',
       'actions',
     ])
     expect(JSON.parse(localStorage.getItem('group-hidden-columns')!)).toEqual(
-      expect.arrayContaining(['usage', 'id']),
+      expect.arrayContaining(['status', 'usage', 'id']),
     )
     expect(localStorage.getItem('group-column-settings-version')).toBe('2')
   })
@@ -380,6 +427,7 @@ describe('admin GroupsView column settings', () => {
     await clickColumnToggle(wrapper, 'ID')
 
     expect(columnKeys(wrapper)).toEqual([
+      'select',
       'name',
       'id',
       'platform',
