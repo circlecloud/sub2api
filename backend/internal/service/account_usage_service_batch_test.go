@@ -131,6 +131,71 @@ func (r *usageBatchLogRepoStub) GetDailyStatsAggregated(context.Context, int64, 
 	return nil, nil
 }
 
+func TestAccountUsageService_GetUsageBatch_AllStatusesReusePassiveSnapshotsWithAndWithoutForce(t *testing.T) {
+	t.Parallel()
+
+	repo := &stubOpenAIAccountRepo{
+		accounts: []Account{
+			{
+				ID:          7201,
+				Platform:    PlatformAnthropic,
+				Type:        AccountTypeOAuth,
+				Status:      StatusActive,
+				Schedulable: true,
+				Extra:       map[string]any{"passive_usage_7d_utilization": 0.25},
+			},
+			{
+				ID:          7202,
+				Platform:    PlatformAnthropic,
+				Type:        AccountTypeOAuth,
+				Status:      StatusError,
+				Schedulable: true,
+				Extra:       map[string]any{"passive_usage_7d_utilization": 0.35},
+			},
+			{
+				ID:          7203,
+				Platform:    PlatformAnthropic,
+				Type:        AccountTypeOAuth,
+				Status:      StatusDisabled,
+				Schedulable: true,
+				Extra:       map[string]any{"passive_usage_7d_utilization": 0.45},
+			},
+			{
+				ID:          7204,
+				Platform:    PlatformAnthropic,
+				Type:        AccountTypeOAuth,
+				Status:      StatusActive,
+				Schedulable: false,
+				Extra:       map[string]any{"passive_usage_7d_utilization": 0.55},
+			},
+		},
+	}
+	svc := &AccountUsageService{
+		accountRepo:  repo,
+		usageLogRepo: &usageBatchLogRepoStub{},
+		cache:        NewUsageCache(),
+	}
+	accountIDs := []int64{7201, 7202, 7203, 7204}
+
+	for _, force := range []bool{false, true} {
+		usageByAccount, errorsByAccount, err := svc.GetUsageBatch(context.Background(), accountIDs, force)
+		if err != nil || len(errorsByAccount) != 0 {
+			t.Fatalf("GetUsageBatch(force=%v): errors=%v err=%v", force, errorsByAccount, err)
+		}
+		for accountID, utilization := range map[int64]float64{7201: 25, 7202: 35, 7203: 45, 7204: 55} {
+			usage := usageByAccount[accountID]
+			if usage == nil || usage.Source != "passive" || usage.SevenDay == nil {
+				t.Fatalf("force=%v: expected passive snapshot for account %d, got %#v", force, accountID, usage)
+			}
+			// Extra stores fractions; multiplying 0.55 by 100 can yield 55.00000000000001.
+			if got := usage.SevenDay.Utilization; math.IsNaN(got) || math.Abs(got-utilization) > 1e-9 {
+				t.Fatalf("force=%v account=%d: utilization=%.17g, want %g", force, accountID, got, utilization)
+			}
+		}
+	}
+}
+
+
 func TestAccountUsageService_GetUsageBatch_BestEffortByAccount(t *testing.T) {
 	t.Parallel()
 
@@ -139,17 +204,21 @@ func TestAccountUsageService_GetUsageBatch_BestEffortByAccount(t *testing.T) {
 	repo := &stubOpenAIAccountRepo{
 		accounts: []Account{
 			{
-				ID:       7001,
-				Platform: PlatformAnthropic,
-				Type:     AccountTypeOAuth,
+				ID:          7001,
+				Platform:    PlatformAnthropic,
+				Type:        AccountTypeOAuth,
+				Status:      StatusActive,
+				Schedulable: true,
 				Extra: map[string]any{
 					"passive_usage_7d_utilization": 0.62,
 				},
 			},
 			{
-				ID:       7002,
-				Platform: PlatformOpenAI,
-				Type:     AccountTypeOAuth,
+				ID:          7002,
+				Platform:    PlatformOpenAI,
+				Type:        AccountTypeOAuth,
+				Status:      StatusActive,
+				Schedulable: true,
 				Extra: map[string]any{
 					"codex_usage_updated_at":  time.Now().UTC().Format(time.RFC3339),
 					"codex_5h_used_percent":   18.0,
@@ -162,9 +231,11 @@ func TestAccountUsageService_GetUsageBatch_BestEffortByAccount(t *testing.T) {
 				},
 			},
 			{
-				ID:       7003,
-				Platform: PlatformOpenAI,
-				Type:     AccountTypeAPIKey,
+				ID:          7003,
+				Platform:    PlatformOpenAI,
+				Type:        AccountTypeAPIKey,
+				Status:      StatusActive,
+				Schedulable: true,
 			},
 		},
 	}

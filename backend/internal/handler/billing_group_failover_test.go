@@ -435,3 +435,34 @@ func TestCountTokensValidatedAdvanceRechecksBillingAndRecordsRejectedCandidate(t
 	require.Equal(t, second.ID, failures[1].GroupID)
 	require.Equal(t, service.GroupFailureCodeSubscriptionExpired, failures[1].Code)
 }
+
+func TestAdvanceAPIKeyToNextBillingGroupSkipsInactiveCandidates(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	first := &service.Group{ID: 1, Name: "first", Status: service.StatusActive, Hydrated: true, Platform: service.PlatformOpenAI, SubscriptionType: service.SubscriptionTypeStandard}
+	disabled := &service.Group{ID: 2, Name: "disabled", Status: service.StatusDisabled, Hydrated: true, Platform: service.PlatformOpenAI, SubscriptionType: service.SubscriptionTypeStandard}
+	third := &service.Group{ID: 3, Name: "third", Status: service.StatusActive, Hydrated: true, Platform: service.PlatformOpenAI, SubscriptionType: service.SubscriptionTypeStandard}
+	user := &service.User{ID: 10, Balance: 1}
+	apiKey := &service.APIKey{ID: 100, User: user, Group: first, GroupID: &first.ID, GroupRoute: &service.APIKeyGroupRoute{Groups: []*service.Group{first, disabled, third}}}
+	thirdSub := &service.UserSubscription{ID: 33, UserID: user.ID, GroupID: third.ID}
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("POST", "/openai/v1/responses", nil)
+	c.Set(string(middleware2.ContextKeyAPIKey), apiKey)
+	c.Set(string(middleware2.ContextKeyBillingGroupSelection), &service.APIKeyGroupSelection{Group: first, SortOrder: 0})
+	c.Set(string(middleware2.ContextKeyBillingGroupCandidates), []*service.APIKeyGroupSelection{
+		{Group: first, SortOrder: 0},
+		{Group: disabled, SortOrder: 1},
+		{Group: third, Subscription: thirdSub, SortOrder: 2},
+	})
+
+	nextKey, nextSub, switched := advanceAPIKeyToNextBillingGroup(c, apiKey)
+
+	require.True(t, switched)
+	require.Equal(t, third.ID, *nextKey.GroupID)
+	require.Equal(t, third.ID, nextKey.Group.ID)
+	require.Equal(t, thirdSub, nextSub)
+	selection, ok := middleware2.GetBillingGroupSelectionFromContext(c)
+	require.True(t, ok)
+	require.Equal(t, third.ID, selection.Group.ID)
+}

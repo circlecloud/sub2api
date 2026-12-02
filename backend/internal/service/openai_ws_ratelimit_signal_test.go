@@ -481,6 +481,56 @@ func TestOpenAIGatewayService_UpdateCodexUsageSnapshot_ThrottlesExtraWrites(t *t
 	}
 }
 
+func TestOpenAIGatewayService_UpdateCodexUsageSnapshot_AllowsChangedUsageWithinThrottleWindow(t *testing.T) {
+	repo := &openAICodexSnapshotAsyncRepo{
+		updateExtraCh: make(chan map[string]any, 2),
+	}
+	svc := &OpenAIGatewayService{
+		accountRepo:           repo,
+		codexSnapshotThrottle: newAccountWriteThrottle(time.Hour),
+	}
+	first := &OpenAICodexUsageSnapshot{
+		PrimaryUsedPercent:         ptrFloat64WS(80),
+		PrimaryResetAfterSeconds:   ptrIntWS(3600),
+		PrimaryWindowMinutes:       ptrIntWS(10080),
+		SecondaryUsedPercent:       ptrFloat64WS(20),
+		SecondaryResetAfterSeconds: ptrIntWS(1200),
+		SecondaryWindowMinutes:     ptrIntWS(300),
+	}
+	second := &OpenAICodexUsageSnapshot{
+		PrimaryUsedPercent:         ptrFloat64WS(81),
+		PrimaryResetAfterSeconds:   ptrIntWS(3600),
+		PrimaryWindowMinutes:       ptrIntWS(10080),
+		SecondaryUsedPercent:       ptrFloat64WS(21),
+		SecondaryResetAfterSeconds: ptrIntWS(1200),
+		SecondaryWindowMinutes:     ptrIntWS(300),
+	}
+
+	svc.updateCodexUsageSnapshot(context.Background(), 778, first)
+	svc.updateCodexUsageSnapshot(context.Background(), 778, second)
+
+	writes := make([]map[string]any, 0, 2)
+	for len(writes) < 2 {
+		select {
+		case updates := <-repo.updateExtraCh:
+			writes = append(writes, updates)
+		case <-time.After(2 * time.Second):
+			t.Fatal("changed codex snapshot should bypass duplicate-write throttle")
+		}
+	}
+
+	containsSnapshot := func(used5h float64, used7d float64) bool {
+		for _, updates := range writes {
+			if updates["codex_5h_used_percent"] == used5h && updates["codex_7d_used_percent"] == used7d {
+				return true
+			}
+		}
+		return false
+	}
+	require.True(t, containsSnapshot(20.0, 80.0), "writes: %v", writes)
+	require.True(t, containsSnapshot(21.0, 81.0), "writes: %v", writes)
+}
+
 func ptrFloat64WS(v float64) *float64 { return &v }
 func ptrIntWS(v int) *int             { return &v }
 

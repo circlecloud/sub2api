@@ -213,8 +213,8 @@ func (s *OpenAIGatewayService) buildOpenAIWSCreatePayload(reqBody map[string]any
 	}
 	payload["type"] = "response.create"
 
-	// OAuth 默认保持 store=false，避免误依赖服务端历史。
-	if account != nil && account.UsesOpenAICodexProtocol() && !s.isOpenAIWSStoreRecoveryAllowed(account) {
+	// OAuth 默认保持 store=false，避免误依赖服务端历史；账号显式启用 store 或恢复策略时保留客户端值。
+	if account != nil && (account.UsesOpenAICodexProtocol() || IsOpenAIChatGPTCodexAccount(account)) && !account.IsOpenAIStoreEnabled() && !s.isOpenAIWSStoreRecoveryAllowed(account) {
 		payload["store"] = false
 	}
 	return payload
@@ -258,7 +258,7 @@ func (s *OpenAIGatewayService) isOpenAIWSStoreRecoveryAllowed(account *Account) 
 }
 
 func (s *OpenAIGatewayService) isOpenAIWSStoreDisabledInRequest(reqBody map[string]any, account *Account) bool {
-	if account != nil && account.UsesOpenAICodexProtocol() && !s.isOpenAIWSStoreRecoveryAllowed(account) {
+	if account != nil && (account.UsesOpenAICodexProtocol() || IsOpenAIChatGPTCodexAccount(account)) && !account.IsOpenAIStoreEnabled() && !s.isOpenAIWSStoreRecoveryAllowed(account) {
 		return true
 	}
 	if len(reqBody) == 0 {
@@ -276,7 +276,7 @@ func (s *OpenAIGatewayService) isOpenAIWSStoreDisabledInRequest(reqBody map[stri
 }
 
 func (s *OpenAIGatewayService) isOpenAIWSStoreDisabledInRequestRaw(reqBody []byte, account *Account) bool {
-	if account != nil && account.UsesOpenAICodexProtocol() && !s.isOpenAIWSStoreRecoveryAllowed(account) {
+	if account != nil && (account.UsesOpenAICodexProtocol() || IsOpenAIChatGPTCodexAccount(account)) && !account.IsOpenAIStoreEnabled() && !s.isOpenAIWSStoreRecoveryAllowed(account) {
 		return true
 	}
 	if len(reqBody) == 0 {

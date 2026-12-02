@@ -158,7 +158,7 @@ func TestCacheWriteTTLProjectionAndPricingCoexist(t *testing.T) {
 				CacheCreation12hPricePerToken: float64Ptr(7),
 			}
 			service := &BillingService{}
-			require.Equal(t, test.cost*2, service.computeCacheCreationCost(pricing, tokens, 3, 2))
+			require.Equal(t, test.cost*2, service.computeCacheCreationCost(pricing, tokens, 3, 2, 1))
 			statsCost := calculateTokenStatsCost(&ChannelModelPricing{
 				CacheWritePrice:    float64Ptr(2),
 				CacheWrite1hPrice:  float64Ptr(4),
@@ -264,4 +264,53 @@ func TestOpenAICacheWriteTTLPrices(t *testing.T) {
 		require.NotNil(t, cost)
 		require.InDelta(t, 9e-6+2390*2e-6, *cost, 1e-12)
 	})
+}
+
+func TestOpenAICacheWriteTTLPriorityWithAnthropicPrices(t *testing.T) {
+	service := NewBillingService(nil, nil)
+	for _, tc := range []struct {
+		name      string
+		tokens    UsageTokens
+		breakdown bool
+		baseCost  float64
+	}{
+		{"TTL takes precedence", UsageTokens{CacheCreationTokens: 100, CacheCreation30mTokens: 40, CacheCreation12hTokens: 60}, true, 160},
+		{"Anthropic split", UsageTokens{CacheCreationTokens: 100, CacheCreation5mTokens: 40, CacheCreation1hTokens: 60}, true, 160},
+		{"Anthropic aggregate fallback", UsageTokens{CacheCreationTokens: 100}, true, 100},
+		{"invalid TTL keeps Anthropic split", UsageTokens{CacheCreationTokens: 100, CacheCreation30mTokens: 40, CacheCreation12hTokens: 59, CacheCreation5mTokens: 40, CacheCreation1hTokens: 60}, true, 160},
+		{"aggregate price", UsageTokens{CacheCreationTokens: 100}, false, 100},
+	} {
+		for _, tier := range []struct {
+			name       string
+			multiplier float64
+		}{{"default", 1}, {"priority", 2}, {"fast", 2}, {"flex", 0.5}} {
+			for _, window := range []struct {
+				name       string
+				long       bool
+				multiplier float64
+			}{{"ordinary context", false, 1}, {"long context", true, 2}} {
+				t.Run(tc.name+"/"+tier.name+"/"+window.name, func(t *testing.T) {
+					pricing := &ModelPricing{
+						CacheCreationPricePerToken:         1,
+						CacheCreationPricePerTokenPriority: 2,
+						CacheCreation12hPricePerToken:      float64Ptr(2),
+						CacheCreation5mPrice:               1,
+						CacheCreation1hPrice:               2,
+						SupportsCacheBreakdown:             tc.breakdown,
+						LongContextInputThreshold:          1,
+						LongContextInputMultiplier:         2,
+					}
+					cost := service.computeTokenBreakdown(pricing, tc.tokens, 0.5, tier.name, window.long)
+					want := tc.baseCost * tier.multiplier * window.multiplier
+					require.InDelta(t, want, cost.CacheCreationCost, 1e-12)
+					require.InDelta(t, want, cost.TotalCost, 1e-12)
+					require.InDelta(t, want*0.5, cost.ActualCost, 1e-12)
+					require.Equal(t, window.long, cost.LongContextBillingApplied)
+					require.Equal(t, float64(1), pricing.CacheCreation5mPrice)
+					require.Equal(t, float64(2), pricing.CacheCreation1hPrice)
+					require.Equal(t, float64(2), *pricing.CacheCreation12hPricePerToken)
+				})
+			}
+		}
+	}
 }

@@ -320,15 +320,95 @@ func newGroupLifecycleTestService(cache SchedulerCache, accounts AccountReposito
 	return NewSchedulerSnapshotService(cache, nil, accounts, groups, &config.Config{RunMode: runMode})
 }
 
+// Keep the expected interface matrix independent of the scheduler's bucket and
+// query-key builders so lifecycle tests detect missing capabilities or sharing.
+func lifecycleExpectedCapabilities() map[string][]AccountInterfaceCapability {
+	return map[string][]AccountInterfaceCapability{
+		PlatformAnthropic: {AccountInterfaceCapabilityAnthropicMessages},
+		PlatformOpenAI: {
+			AccountInterfaceCapabilityText,
+			AccountInterfaceCapabilityOpenAIChat,
+			AccountInterfaceCapabilityOpenAIResponses,
+			AccountInterfaceCapabilityOpenAIImages,
+			AccountInterfaceCapabilityOpenAIWebBackend,
+			AccountInterfaceCapabilityOpenAICompact,
+			AccountInterfaceCapabilityOpenAIWebSocket,
+			AccountInterfaceCapabilityOpenAIPrevious,
+		},
+		PlatformGemini:      {AccountInterfaceCapabilityText},
+		PlatformKiro:        {AccountInterfaceCapabilityKiroNative},
+		PlatformAntigravity: {AccountInterfaceCapabilityText},
+		PlatformGrok:        {AccountInterfaceCapabilityText},
+		PlatformKimi:        {AccountInterfaceCapabilityText},
+		PlatformZhipu:       {AccountInterfaceCapabilityText},
+		PlatformDeepseek:    {AccountInterfaceCapabilityText},
+		PlatformMiniMax:     {AccountInterfaceCapabilityText},
+		PlatformOpenCodeGo:  {AccountInterfaceCapabilityText},
+		PlatformTypeSafe:    {AccountInterfaceCapabilityText},
+		PlatformCommandCode: {AccountInterfaceCapabilityText},
+		PlatformCline:       {AccountInterfaceCapabilityText},
+	}
+}
+
 func expectedGroupLifecycleBuckets(groupID int64) []SchedulerBucket {
-	return schedulerCanonicalBuckets(groupID)
+	var buckets []SchedulerBucket
+	// Preserve the contract order for tests that interrupt preparation at an index.
+	platforms := []string{PlatformAnthropic, PlatformGemini, PlatformOpenAI, PlatformKiro, PlatformAntigravity, PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepseek, PlatformMiniMax, PlatformOpenCodeGo, PlatformTypeSafe, PlatformCommandCode, PlatformCline}
+	capabilities := lifecycleExpectedCapabilities()
+	for _, platform := range platforms {
+		modes := []string{SchedulerModeSingle, SchedulerModeForced}
+		if platform == PlatformAnthropic || platform == PlatformGemini {
+			modes = append(modes, SchedulerModeMixed)
+		}
+		for _, capability := range capabilities[platform] {
+			for _, mode := range modes {
+				buckets = append(buckets, SchedulerBucket{GroupID: groupID, Platform: platform, Mode: mode, Capability: capability})
+			}
+		}
+	}
+	return buckets
 }
 
 func schedulerCanonicalAccountQueryCount() int {
+	return lifecycleExpectedAccountQueryCount(expectedGroupLifecycleBuckets(0))
+}
+
+// Count only executable tasks. Single/forced share a query exactly when their
+// group, interface, capability and candidate upstream sets agree; mixed and
+// historical modes each perform their own query.
+func lifecycleExpectedAccountQueryCount(buckets []SchedulerBucket) int {
+	type queryIdentity struct {
+		groupID    int64
+		platform   string
+		capability AccountInterfaceCapability
+		candidates string
+	}
+	seen := make(map[queryIdentity]struct{})
 	count := 0
-	for _, platform := range schedulerSnapshotPlatforms() {
-		count++
-		if platform == PlatformAnthropic || platform == PlatformGemini {
+	for _, bucket := range buckets {
+		if bucket.Mode != SchedulerModeSingle && bucket.Mode != SchedulerModeForced {
+			count++
+			continue
+		}
+		capability := bucket.Capability
+		if capability == "" {
+			capability = AccountInterfaceCapabilityText
+			if defaults := lifecycleExpectedCapabilities()[bucket.Platform]; len(defaults) > 0 {
+				capability = defaults[0]
+			}
+		}
+		candidates := bucket.Platform
+		if bucket.Mode == SchedulerModeSingle {
+			switch bucket.Platform {
+			case PlatformAnthropic:
+				candidates += "/" + PlatformAntigravity
+			case PlatformGemini:
+				candidates += "/" + PlatformAntigravity
+			}
+		}
+		key := queryIdentity{groupID: bucket.GroupID, platform: bucket.Platform, capability: capability, candidates: candidates}
+		if _, ok := seen[key]; !ok {
+			seen[key] = struct{}{}
 			count++
 		}
 	}
@@ -347,9 +427,11 @@ func requireLifecycleSeen(t *testing.T, seen map[batchSeenKey]struct{}, groupID 
 	t.Helper()
 	_, ok := seen[batchSeenKey{groupID: groupID, lifecycle: true}]
 	require.True(t, ok)
-	for _, platform := range schedulerSnapshotPlatforms() {
-		_, ok = seen[batchSeenKey{groupID: groupID, platform: platform}]
-		require.True(t, ok)
+	for platform, capabilities := range lifecycleExpectedCapabilities() {
+		for _, capability := range capabilities {
+			_, ok = seen[batchSeenKey{groupID: groupID, platform: platform, capability: capability}]
+			require.True(t, ok, "%s/%s", platform, capability)
+		}
 	}
 }
 
@@ -357,9 +439,11 @@ func requireLifecycleNotSeen(t *testing.T, seen map[batchSeenKey]struct{}, group
 	t.Helper()
 	_, ok := seen[batchSeenKey{groupID: groupID, lifecycle: true}]
 	require.False(t, ok)
-	for _, platform := range schedulerSnapshotPlatforms() {
-		_, ok = seen[batchSeenKey{groupID: groupID, platform: platform}]
-		require.False(t, ok)
+	for platform, capabilities := range lifecycleExpectedCapabilities() {
+		for _, capability := range capabilities {
+			_, ok = seen[batchSeenKey{groupID: groupID, platform: platform, capability: capability}]
+			require.False(t, ok, "%s/%s", platform, capability)
+		}
 	}
 }
 
@@ -451,14 +535,23 @@ func TestSchedulerGroupLifecycleActiveReopensAndRebuildsAllCurrentBuckets(t *tes
 	require.Contains(t, bucketStrings(registered), historical.String())
 	require.Len(t, cache.tokens(), len(current))
 	require.Equal(t, schedulerCanonicalAccountQueryCount(), accounts.callCount())
-	require.Equal(t, 1, accounts.platformCallCount(PlatformOpenAI))
+	// OpenAI capabilities share the single/forced platform query.
+	// Anthropic/Gemini: single, forced and mixed each query independently.
+	for platform, want := range map[string]int{
+		PlatformOpenAI: 8, PlatformAnthropic: 3, PlatformGemini: 3,
+		PlatformKiro: 1, PlatformAntigravity: 1, PlatformGrok: 1,
+		PlatformKimi: 1, PlatformZhipu: 1, PlatformDeepseek: 1,
+		PlatformMiniMax: 1, PlatformOpenCodeGo: 1, PlatformTypeSafe: 1,
+	} {
+		require.Equal(t, want, accounts.platformCallCount(platform), platform)
+	}
 	for _, bucket := range current {
 		_, published := cache.counts(bucket)
 		require.Equal(t, 1, published, bucket.String())
 	}
-	require.Contains(t, bucketStrings(current), SchedulerBucket{GroupID: groupID, Platform: PlatformAntigravity, Mode: SchedulerModeForced}.String())
-	require.Contains(t, bucketStrings(current), SchedulerBucket{GroupID: groupID, Platform: PlatformAnthropic, Mode: SchedulerModeMixed}.String())
-	require.Contains(t, bucketStrings(current), SchedulerBucket{GroupID: groupID, Platform: PlatformGemini, Mode: SchedulerModeMixed}.String())
+	require.Contains(t, bucketStrings(current), SchedulerBucket{GroupID: groupID, Platform: PlatformAntigravity, Mode: SchedulerModeForced, Capability: AccountInterfaceCapabilityText}.String())
+	require.Contains(t, bucketStrings(current), SchedulerBucket{GroupID: groupID, Platform: PlatformAnthropic, Mode: SchedulerModeMixed, Capability: AccountInterfaceCapabilityAnthropicMessages}.String())
+	require.Contains(t, bucketStrings(current), SchedulerBucket{GroupID: groupID, Platform: PlatformGemini, Mode: SchedulerModeMixed, Capability: AccountInterfaceCapabilityText}.String())
 	acquires, releases, listCalls := cache.lifecycleCounts()
 	require.Equal(t, 1, acquires)
 	require.Equal(t, 1, releases)
@@ -493,7 +586,7 @@ func TestSchedulerGroupLifecycleInactiveThenActiveAuthoritativelyReopens(t *test
 	groups.set(&Group{ID: groupID, Status: StatusActive, Hydrated: true}, nil)
 	require.NoError(t, svc.handleGroupEvent(context.Background(), ptrInt64(groupID), make(map[batchSeenKey]struct{})))
 
-	require.Len(t, cache.tokens(), schedulerCanonicalBucketCount())
+	require.Len(t, cache.tokens(), len(expectedGroupLifecycleBuckets(0)))
 	require.Equal(t, schedulerCanonicalAccountQueryCount(), accounts.callCount())
 	for _, bucket := range expectedGroupLifecycleBuckets(groupID) {
 		_, published := cache.counts(bucket)
@@ -542,7 +635,7 @@ func TestSchedulerGroupLifecycleEpochPreventsABA(t *testing.T) {
 	groups.set(&Group{ID: groupID, Status: StatusActive, Hydrated: true}, nil)
 	require.NoError(t, svc.handleGroupEvent(context.Background(), ptrInt64(groupID), make(map[batchSeenKey]struct{})))
 	firstActiveTokens := cache.tokens()
-	canonicalCount := schedulerCanonicalBucketCount()
+	canonicalCount := len(expectedGroupLifecycleBuckets(0))
 	require.Len(t, firstActiveTokens, canonicalCount)
 
 	groups.set(&Group{ID: groupID, Status: StatusDisabled, Hydrated: true}, nil)
@@ -562,8 +655,10 @@ func TestSchedulerGroupLifecycleSeenIsIndependentAndDeduplicatesGroupEvents(t *t
 	accounts := &groupLifecycleTestAccountRepo{}
 	svc := newGroupLifecycleTestService(cache, accounts, groups, config.RunModeStandard)
 	seen := make(map[batchSeenKey]struct{})
-	for _, platform := range schedulerSnapshotPlatforms() {
-		seen[batchSeenKey{groupID: groupID, platform: platform}] = struct{}{}
+	for platform, capabilities := range lifecycleExpectedCapabilities() {
+		for _, capability := range capabilities {
+			seen[batchSeenKey{groupID: groupID, platform: platform, capability: capability}] = struct{}{}
+		}
 	}
 
 	require.NoError(t, svc.handleGroupEvent(context.Background(), ptrInt64(groupID), seen))

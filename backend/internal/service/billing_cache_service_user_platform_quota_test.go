@@ -27,7 +27,12 @@ type incrCall struct {
 	markDirty bool
 }
 
-func (f *fakeIncrCache) IncrUserPlatformQuotaUsageCache(ctx context.Context, userID int64, platform string, cost float64, ttl time.Duration, markDirty bool) error {
+func (f *fakeIncrCache) IncrUserPlatformQuotaUsageCache(ctx context.Context, userID int64, platform string, cost float64, ttl time.Duration) error {
+	f.calls = append(f.calls, incrCall{userID, platform, cost, ttl, false})
+	return nil
+}
+
+func (f *fakeIncrCache) IncrUserPlatformQuotaUsageCacheDirty(ctx context.Context, userID int64, platform string, cost float64, ttl time.Duration, markDirty bool) error {
 	f.calls = append(f.calls, incrCall{userID, platform, cost, ttl, markDirty})
 	return nil
 }

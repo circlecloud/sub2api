@@ -111,7 +111,7 @@ func TestHandleUpstreamError_KimiQuotaExhausted403MatchedByMessageOnly(t *testin
 }
 
 func TestHandleUpstreamError_KimiConcurrencyLimit403StillUsesConcurrencyPath(t *testing.T) {
-	repo := &rateLimitAccountRepoStub{}
+	repo := &cnQuota403AccountRepoStub{}
 	service := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
 	account := newCNQuotaExhaustedTestAccount(2 * time.Hour)
 	body := fmt.Sprintf(`{"error":{"message":%q,"type":"access_terminated_error"}}`, kimiConcurrentRequestLimitMessage)

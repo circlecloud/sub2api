@@ -1452,6 +1452,42 @@ type GatewayOpenAIWSConfig struct {
 	StickyPreviousResponseTTLSeconds int `mapstructure:"sticky_previous_response_ttl_seconds"`
 
 	SchedulerScoreWeights GatewayOpenAIWSSchedulerScoreWeights `mapstructure:"scheduler_score_weights"`
+	Enabled bool `mapstructure:"enabled"`
+	// BucketTargetSize: Bucket 目标账号数。
+	BucketTargetSize int `mapstructure:"bucket_target_size"`
+	// BucketRefillBelow: Bucket 低水位阈值。
+	BucketRefillBelow int `mapstructure:"bucket_refill_below"`
+	// BucketSyncFillMin: 请求同步兜底时，Bucket 至少尝试补到的可用账号数。
+	BucketSyncFillMin int `mapstructure:"bucket_sync_fill_min"`
+	// BucketEntryTTLSeconds: Bucket entry 的有效期。
+	BucketEntryTTLSeconds int `mapstructure:"bucket_entry_ttl_seconds"`
+	// BucketRefillCooldownSeconds: 同一 Bucket 连续补池的最小冷却窗口。
+	BucketRefillCooldownSeconds int `mapstructure:"bucket_refill_cooldown_seconds"`
+	// BucketRefillIntervalSeconds: 活跃 Bucket 的后台扫描周期。
+	BucketRefillIntervalSeconds int `mapstructure:"bucket_refill_interval_seconds"`
+	// GlobalTargetSize: Global 目标账号数。
+	GlobalTargetSize int `mapstructure:"global_target_size"`
+	// GlobalRefillBelow: Global 低水位阈值。
+	GlobalRefillBelow int `mapstructure:"global_refill_below"`
+	// GlobalEntryTTLSeconds: Global ready 的有效期。
+	GlobalEntryTTLSeconds int `mapstructure:"global_entry_ttl_seconds"`
+	// GlobalRefillCooldownSeconds: Global 连续补池的最小冷却窗口。
+	GlobalRefillCooldownSeconds int `mapstructure:"global_refill_cooldown_seconds"`
+	// GlobalRefillIntervalSeconds: Global 后台扫描周期。
+	GlobalRefillIntervalSeconds int `mapstructure:"global_refill_interval_seconds"`
+	// NetworkErrorPoolSize: NetworkError 池容量。
+	NetworkErrorPoolSize int `mapstructure:"network_error_pool_size"`
+	// NetworkErrorEntryTTLSeconds: NetworkError 账号停留时间。
+	NetworkErrorEntryTTLSeconds int `mapstructure:"network_error_entry_ttl_seconds"`
+	// ProbeMaxCandidates: 单轮最多探测的候选账号数。
+	ProbeMaxCandidates int `mapstructure:"probe_max_candidates"`
+	// ProbeConcurrency: 探测并发度。
+	ProbeConcurrency int `mapstructure:"probe_concurrency"`
+	// ProbeTimeoutSeconds: 单账号探测超时。
+	ProbeTimeoutSeconds int `mapstructure:"probe_timeout_seconds"`
+	// ProbeFailureCooldownSeconds: 非网络类失败后的冷却时间。
+	ProbeFailureCooldownSeconds int `mapstructure:"probe_failure_cooldown_seconds"`
+	// ReleaseInactiveStartupGroups: 启动预热分组在不活跃时是否释放。
 }
 
 // GatewayOpenAIWSSchedulerScoreWeights 账号调度打分权重。
@@ -2614,6 +2650,11 @@ func setDefaults() {
 	viper.SetDefault("gateway.openai_http2.fallback_error_threshold", 2)
 	viper.SetDefault("gateway.openai_http2.fallback_window_seconds", 60)
 	viper.SetDefault("gateway.openai_http2.fallback_ttl_seconds", 600)
+	viper.SetDefault("gateway.image_concurrency.enabled", false)
+	viper.SetDefault("gateway.image_concurrency.max_concurrent_requests", 0)
+	viper.SetDefault("gateway.image_concurrency.overflow_mode", ImageConcurrencyOverflowModeReject)
+	viper.SetDefault("gateway.image_concurrency.wait_timeout_seconds", 30)
+	viper.SetDefault("gateway.image_concurrency.max_waiting_requests", 100)
 	viper.SetDefault("gateway.openai_proxy_stream_circuit.disabled", false)
 	viper.SetDefault("gateway.openai_proxy_stream_circuit.failure_threshold", 2)
 	viper.SetDefault("gateway.openai_proxy_stream_circuit.window_seconds", 60)
@@ -2631,11 +2672,6 @@ func setDefaults() {
 	viper.SetDefault("gateway.cn_providers.balance_check_enabled", true)
 	viper.SetDefault("gateway.cn_providers.balance_threshold", 0.5)
 	viper.SetDefault("gateway.cn_providers.balance_check_interval_minutes", 10)
-	viper.SetDefault("gateway.image_concurrency.enabled", false)
-	viper.SetDefault("gateway.image_concurrency.max_concurrent_requests", 0)
-	viper.SetDefault("gateway.image_concurrency.overflow_mode", ImageConcurrencyOverflowModeReject)
-	viper.SetDefault("gateway.image_concurrency.wait_timeout_seconds", 30)
-	viper.SetDefault("gateway.image_concurrency.max_waiting_requests", 100)
 	viper.SetDefault("gateway.antigravity_gemini_omit_include_thoughts", false)
 	viper.SetDefault("gateway.antigravity_fallback_cooldown_minutes", 1)
 	viper.SetDefault("gateway.antigravity_extra_retries", 10)
@@ -2665,6 +2701,8 @@ func setDefaults() {
 	viper.SetDefault("gateway.image_stream_data_interval_timeout", 900)
 	viper.SetDefault("gateway.image_stream_keepalive_interval", 10)
 	viper.SetDefault("gateway.image_nonstream_keepalive_interval", 0)
+	viper.SetDefault("gateway.openai_stream_response_header_rectifier_enabled", true)
+	viper.SetDefault("gateway.openai_stream_first_token_rectifier_enabled", true)
 	viper.SetDefault("gateway.max_line_size", 500*1024*1024)
 	viper.SetDefault("gateway.sse_queue_max_bytes", int64(8*1024*1024))
 	viper.SetDefault("gateway.sse_event_max_bytes", int64(0))

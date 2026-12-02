@@ -192,10 +192,8 @@ func (r *InflightReservation) startRenewal(renewer InflightBalanceReservationRen
 type inflightReservationCtxKey struct{}
 
 // WithInflightReservation 把预留句柄挂到 context 上，供计费任务提交时交接。
+// nil 显式遮蔽旧句柄，供切换计费组时隔离各次尝试的预留。
 func WithInflightReservation(ctx context.Context, r *InflightReservation) context.Context {
-	if r == nil {
-		return ctx
-	}
 	return context.WithValue(ctx, inflightReservationCtxKey{}, r)
 }
 

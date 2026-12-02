@@ -6,12 +6,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyurl"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyutil"
 	openaiwsv2 "github.com/Wei-Shaw/sub2api/internal/service/openai_ws_v2"
 	coderws "github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
@@ -70,6 +71,10 @@ type openAIWSClientDialer interface {
 
 type openAIWSTransportMetricsDialer interface {
 	SnapshotTransportMetrics() OpenAIWSTransportMetricsSnapshot
+}
+
+type openAIWSClientDialerCloser interface {
+	Close()
 }
 
 func newDefaultOpenAIWSClientDialer() openAIWSClientDialer {
@@ -170,13 +175,12 @@ func (d *coderOpenAIWSClientDialer) proxyHTTPClient(proxy string) (*http.Client,
 	if d == nil {
 		return nil, errors.New("openai ws dialer is nil")
 	}
-	normalizedProxy := strings.TrimSpace(proxy)
-	if normalizedProxy == "" {
-		return nil, errors.New("proxy url is empty")
-	}
-	parsedProxyURL, err := url.Parse(normalizedProxy)
+	normalizedProxy, parsedProxyURL, err := proxyurl.Parse(proxy)
 	if err != nil {
 		return nil, fmt.Errorf("invalid proxy url: %w", err)
+	}
+	if normalizedProxy == "" || parsedProxyURL == nil {
+		return nil, errors.New("proxy url is empty")
 	}
 	now := time.Now().UnixNano()
 
@@ -189,12 +193,14 @@ func (d *coderOpenAIWSClientDialer) proxyHTTPClient(proxy string) (*http.Client,
 	}
 	d.cleanupProxyClientsLocked(now)
 	transport := &http.Transport{
-		Proxy:               http.ProxyURL(parsedProxyURL),
 		MaxIdleConns:        openAIWSProxyTransportMaxIdleConns,
 		MaxIdleConnsPerHost: openAIWSProxyTransportMaxIdleConnsPerHost,
 		IdleConnTimeout:     openAIWSProxyTransportIdleConnTimeout,
 		TLSHandshakeTimeout: 10 * time.Second,
 		ForceAttemptHTTP2:   true,
+	}
+	if err := proxyutil.ConfigureTransportProxy(transport, parsedProxyURL); err != nil {
+		return nil, fmt.Errorf("configure websocket proxy: %w", err)
 	}
 	client := &http.Client{Transport: transport}
 	d.proxyClients[normalizedProxy] = &openAIWSProxyClientEntry{
@@ -267,6 +273,20 @@ func closeOpenAIWSProxyClient(client *http.Client) {
 	}
 	if transport, ok := client.Transport.(*http.Transport); ok && transport != nil {
 		transport.CloseIdleConnections()
+	}
+}
+
+func (d *coderOpenAIWSClientDialer) Close() {
+	if d == nil {
+		return
+	}
+	d.proxyMu.Lock()
+	defer d.proxyMu.Unlock()
+	for key, entry := range d.proxyClients {
+		if entry != nil {
+			closeOpenAIWSProxyClient(entry.client)
+		}
+		delete(d.proxyClients, key)
 	}
 }
 

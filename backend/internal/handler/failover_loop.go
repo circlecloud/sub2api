@@ -204,6 +204,7 @@ func sameAccountRetryAllowed(failoverErr *service.UpstreamFailoverError, retryCo
 	}
 	// Error-specific caps (Grok capacity/stream-idle) remain hard limits even
 	// when the error also carries a freshly reconstructed deadline.
+
 	if failoverErr.SameAccountRetryMax > 0 {
 		if retryLimit <= 0 {
 			return false
@@ -215,6 +216,7 @@ func sameAccountRetryAllowed(failoverErr *service.UpstreamFailoverError, retryCo
 	}
 	// OAuth 429 explicitly opts into a deadline window. It is intentionally not
 	// bounded by the ordinary/default pool retry count.
+
 	if !failoverErr.SameAccountRetryDeadline.IsZero() {
 		return true
 	}
@@ -288,6 +290,7 @@ func retryAccountSelectionAfterWaitPlanInvalid(failedAccountIDs map[int64]struct
 	}
 	return true
 }
+
 // RecordProfitVeto 记录一次分组利润门终检否决：把账号加入排除列表（同时登记到
 // 利润否决集，使其不被 503 退避分支清掉）并递增否决计数。
 //
@@ -371,6 +374,7 @@ func (s *FailoverState) finalizePendingOpenAIImageCooldownBeforeUpstreamAttempt(
 func (s *FailoverState) HandleFailoverError(
 	ctx context.Context,
 	gatewayService TempUnscheduler,
+	account *service.Account,
 	accountID int64,
 	platform string,
 	retryLimit int,
@@ -428,9 +432,13 @@ func (s *FailoverState) HandleFailoverError(
 		return FailoverContinue
 	}
 
-	// 同账号重试用尽，执行临时封禁
-	if failoverErr.RetryableOnSameAccount {
-		gatewayService.TempUnscheduleRetryableError(ctx, accountID, failoverErr)
+	// 非代理池的同账号重试耗尽后保留临时封禁语义；代理池成员失败不能污染账号状态。
+	if retryOnSameAccount && !proxyPoolRetry && gatewayService != nil && (account == nil || !account.IgnoresOpenAITransientSchedulingState()) {
+		tempAccount := account
+		if tempAccount == nil {
+			tempAccount = &service.Account{ID: accountID}
+		}
+		gatewayService.TempUnscheduleRetryableError(ctx, tempAccount, failoverErr)
 	}
 
 	// 加入失败列表，使下一轮选择切换真实账号；账号池仍只记录真实账号 ID。

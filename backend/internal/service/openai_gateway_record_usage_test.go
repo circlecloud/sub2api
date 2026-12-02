@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -242,9 +243,6 @@ func newOpenAIRecordUsageServiceForTest(usageRepo UsageLogRepository, userRepo U
 		nil,
 		nil,
 		nil,
-		nil,
-		nil,
-		nil, // userPlatformQuotaRepo
 	)
 	svc.userGroupRateResolver = newUserGroupRateResolver(
 		rateRepo,
@@ -392,6 +390,43 @@ func TestOpenAIGatewayServiceRecordUsage_MissingPricingRecordsZeroCostUsageLog(t
 	require.Zero(t, billingRepo.lastCmd.APIKeyQuotaCost)
 	require.Zero(t, billingRepo.lastCmd.APIKeyRateLimitCost)
 	require.Zero(t, billingRepo.lastCmd.AccountQuotaCost)
+}
+
+func TestOpenAIGatewayServiceRecordUsage_PersistsTokenBreakdownAfterCache(t *testing.T) {
+	usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+	billingRepo := &openAIRecordUsageBillingRepoStub{result: &UsageBillingApplyResult{Applied: true}}
+	svc := newOpenAIRecordUsageServiceWithBillingRepoForTest(usageRepo, billingRepo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
+
+	err := svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+		Result: &OpenAIForwardResult{
+			RequestID: "resp_token_breakdown",
+			Model:     "gpt-5.5",
+			Usage: OpenAIUsage{
+				InputTokens:          2530,
+				CacheReadInputTokens: 2500,
+				OutputTokens:         2199,
+				ImageOutputTokens:    2058,
+				TextOutputTokens:     141,
+			},
+		},
+		APIKey:  &APIKey{ID: 7, UserID: 42, Group: &Group{ID: 1, Name: "test"}},
+		User:    &User{ID: 42},
+		Account: &Account{ID: 99, Platform: PlatformOpenAI},
+		ChannelUsageFields: ChannelUsageFields{
+			OriginalModel:      "gpt-5.5",
+			ChannelMappedModel: "gpt-5.5",
+		},
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, usageRepo.lastLog)
+	require.Equal(t, 30, usageRepo.lastLog.InputTokens)
+	require.Equal(t, 2500, usageRepo.lastLog.CacheReadTokens)
+	require.Equal(t, 30, usageRepo.lastLog.TextInputTokens)
+	require.Equal(t, 0, usageRepo.lastLog.ImageInputTokens)
+	require.Equal(t, 2199, usageRepo.lastLog.OutputTokens)
+	require.Equal(t, 141, usageRepo.lastLog.TextOutputTokens)
+	require.Equal(t, 2058, usageRepo.lastLog.ImageOutputTokens)
 }
 
 func TestOpenAIGatewayServiceRecordUsage_UsesUserSpecificGroupRate(t *testing.T) {
@@ -641,38 +676,59 @@ func TestOpenAIGatewayServiceRecordUsage_DeepSeekAccountStatsUsesRequestPricingA
 }
 
 func TestOpenAIGatewayServiceRecordUsage_IncludesEndpointMetadata(t *testing.T) {
-	usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
-	userRepo := &openAIRecordUsageUserRepoStub{}
-	subRepo := &openAIRecordUsageSubRepoStub{}
-	rateRepo := &openAIUserGroupRateRepoStub{}
-	svc := newOpenAIRecordUsageServiceForTest(usageRepo, userRepo, subRepo, rateRepo)
-
-	err := svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
-		Result: &OpenAIForwardResult{
-			RequestID: "resp_endpoint_metadata",
-			Usage: OpenAIUsage{
-				InputTokens:  8,
-				OutputTokens: 2,
-			},
-			Model:    "gpt-5.1",
-			Duration: time.Second,
+	tests := []struct {
+		name             string
+		upstreamEndpoint string
+		wantUpstream     string
+	}{
+		{
+			name:             "responses endpoint",
+			upstreamEndpoint: " /v1/responses ",
+			wantUpstream:     "/v1/responses",
 		},
-		APIKey: &APIKey{
-			ID:    1002,
-			Group: &Group{RateMultiplier: 1},
+		{
+			name:             "firefly native endpoint",
+			upstreamEndpoint: " /v2/3p-images/generate-async ",
+			wantUpstream:     "/v2/3p-images/generate-async",
 		},
-		User:             &User{ID: 2002},
-		Account:          &Account{ID: 3002},
-		InboundEndpoint:  " /v1/chat/completions ",
-		UpstreamEndpoint: " /v1/responses ",
-	})
+	}
 
-	require.NoError(t, err)
-	require.NotNil(t, usageRepo.lastLog)
-	require.NotNil(t, usageRepo.lastLog.InboundEndpoint)
-	require.Equal(t, "/v1/chat/completions", *usageRepo.lastLog.InboundEndpoint)
-	require.NotNil(t, usageRepo.lastLog.UpstreamEndpoint)
-	require.Equal(t, "/v1/responses", *usageRepo.lastLog.UpstreamEndpoint)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+			userRepo := &openAIRecordUsageUserRepoStub{}
+			subRepo := &openAIRecordUsageSubRepoStub{}
+			rateRepo := &openAIUserGroupRateRepoStub{}
+			svc := newOpenAIRecordUsageServiceForTest(usageRepo, userRepo, subRepo, rateRepo)
+
+			err := svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+				Result: &OpenAIForwardResult{
+					RequestID: "resp_endpoint_metadata",
+					Usage: OpenAIUsage{
+						InputTokens:  8,
+						OutputTokens: 2,
+					},
+					Model:    "gpt-5.1",
+					Duration: time.Second,
+				},
+				APIKey: &APIKey{
+					ID:    1002,
+					Group: &Group{RateMultiplier: 1},
+				},
+				User:             &User{ID: 2002},
+				Account:          &Account{ID: 3002},
+				InboundEndpoint:  " /v1/chat/completions ",
+				UpstreamEndpoint: tt.upstreamEndpoint,
+			})
+
+			require.NoError(t, err)
+			require.NotNil(t, usageRepo.lastLog)
+			require.NotNil(t, usageRepo.lastLog.InboundEndpoint)
+			require.Equal(t, "/v1/chat/completions", *usageRepo.lastLog.InboundEndpoint)
+			require.NotNil(t, usageRepo.lastLog.UpstreamEndpoint)
+			require.Equal(t, tt.wantUpstream, *usageRepo.lastLog.UpstreamEndpoint)
+		})
+	}
 }
 
 func TestOpenAIGatewayServiceRecordUsage_FallsBackToGroupDefaultRateOnResolverError(t *testing.T) {
@@ -811,6 +867,70 @@ func TestOpenAIGatewayServiceRecordUsage_DuplicateBillingKeySkipsBillingWithRepo
 	require.Equal(t, 0, userRepo.deductCalls)
 	require.Equal(t, 0, subRepo.incrementCalls)
 	require.Equal(t, 0, quotaSvc.quotaCalls)
+}
+
+func TestOpenAIGatewayServiceRecordUsage_OpenAIWSTurnsIgnoreConnectionClientRequestIDForBilling(t *testing.T) {
+	usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+	billingRepo := &openAIRecordUsageDedupBillingRepoStub{}
+	userRepo := &openAIRecordUsageUserRepoStub{}
+	subRepo := &openAIRecordUsageSubRepoStub{}
+	svc := newOpenAIRecordUsageServiceWithBillingRepoForTest(usageRepo, billingRepo, userRepo, subRepo, nil)
+	ctx := context.WithValue(context.Background(), ctxkey.ClientRequestID, "ws-client-connection-id")
+	inputBase := &OpenAIRecordUsageInput{
+		APIKey: &APIKey{
+			ID:    10046,
+			Quota: 100,
+			Group: &Group{RateMultiplier: 1},
+		},
+		User:    &User{ID: 20046},
+		Account: &Account{ID: 30046, Type: AccountTypeAPIKey},
+	}
+
+	first, err := svc.RecordUsageWithResult(ctx, &OpenAIRecordUsageInput{
+		Result: &OpenAIForwardResult{
+			RequestID: "resp_ws_turn_1",
+			Usage: OpenAIUsage{
+				InputTokens:  8,
+				OutputTokens: 4,
+			},
+			Model:        "gpt-5.1",
+			Duration:     time.Second,
+			Stream:       true,
+			OpenAIWSMode: true,
+		},
+		APIKey:  inputBase.APIKey,
+		User:    inputBase.User,
+		Account: inputBase.Account,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, first)
+	require.NotNil(t, first.Billing)
+	require.True(t, first.Billing.Applied)
+
+	second, err := svc.RecordUsageWithResult(ctx, &OpenAIRecordUsageInput{
+		Result: &OpenAIForwardResult{
+			RequestID: "resp_ws_turn_2",
+			Usage: OpenAIUsage{
+				InputTokens:  10,
+				OutputTokens: 6,
+			},
+			Model:        "gpt-5.1",
+			Duration:     time.Second,
+			Stream:       true,
+			OpenAIWSMode: true,
+		},
+		APIKey:  inputBase.APIKey,
+		User:    inputBase.User,
+		Account: inputBase.Account,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, second)
+	require.NotNil(t, second.Billing)
+	require.True(t, second.Billing.Applied)
+	require.Equal(t, []string{"resp_ws_turn_1", "resp_ws_turn_2"}, billingRepo.requestIDs)
+	require.Equal(t, 2, billingRepo.calls)
+	require.Equal(t, 2, usageRepo.calls)
+	require.Equal(t, "resp_ws_turn_2", usageRepo.lastLog.RequestID)
 }
 
 func TestOpenAIGatewayServiceRecordUsage_BillsWhenUsageLogCreateReturnsError(t *testing.T) {
@@ -1722,6 +1842,50 @@ func TestOpenAIGatewayServiceRecordUsage_PreservesLoopedChannelAndAccountUpstrea
 	require.Equal(t, "gpt-5.6-sol", *usageRepo.lastLog.UpstreamModel)
 }
 
+func TestOpenAIGatewayServiceRecordUsage_PersistsTimingBreakdown(t *testing.T) {
+	usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+	userRepo := &openAIRecordUsageUserRepoStub{}
+	subRepo := &openAIRecordUsageSubRepoStub{}
+	svc := newOpenAIRecordUsageServiceForTest(usageRepo, userRepo, subRepo, nil)
+	intp := func(v int) *int { return &v }
+
+	err := svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+		Result: &OpenAIForwardResult{
+			RequestID:          "resp_timing_breakdown",
+			Model:              "gpt-5.1",
+			Usage:              OpenAIUsage{InputTokens: 12, OutputTokens: 3},
+			Stream:             true,
+			OpenAIWSMode:       true,
+			Duration:           1500 * time.Millisecond,
+			FirstTokenMs:       intp(120),
+			AuthLatencyMs:      intp(11),
+			RoutingLatencyMs:   intp(22),
+			GatewayPrepareMs:   intp(33),
+			UpstreamLatencyMs:  intp(44),
+			StreamFirstEventMs: intp(55),
+		},
+		APIKey:  &APIKey{ID: 10},
+		User:    &User{ID: 20},
+		Account: &Account{ID: 30},
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, usageRepo.lastLog)
+	require.True(t, usageRepo.lastLog.OpenAIWSMode)
+	require.NotNil(t, usageRepo.lastLog.FirstTokenMs)
+	require.NotNil(t, usageRepo.lastLog.AuthLatencyMs)
+	require.NotNil(t, usageRepo.lastLog.RoutingLatencyMs)
+	require.NotNil(t, usageRepo.lastLog.GatewayPrepareLatencyMs)
+	require.NotNil(t, usageRepo.lastLog.UpstreamLatencyMs)
+	require.NotNil(t, usageRepo.lastLog.StreamFirstEventMs)
+	require.Equal(t, 120, *usageRepo.lastLog.FirstTokenMs)
+	require.Equal(t, 11, *usageRepo.lastLog.AuthLatencyMs)
+	require.Equal(t, 22, *usageRepo.lastLog.RoutingLatencyMs)
+	require.Equal(t, 33, *usageRepo.lastLog.GatewayPrepareLatencyMs)
+	require.Equal(t, 44, *usageRepo.lastLog.UpstreamLatencyMs)
+	require.Equal(t, 55, *usageRepo.lastLog.StreamFirstEventMs)
+}
+
 func TestOpenAIGatewayServiceRecordUsage_BillsMappedRequestsUsingRequestedModel(t *testing.T) {
 	usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
 	userRepo := &openAIRecordUsageUserRepoStub{}
@@ -2090,6 +2254,31 @@ func TestOpenAIGatewayServiceRecordUsage_SimpleModeSkipsBillingAfterPersist(t *t
 	require.Equal(t, 1, usageRepo.calls)
 	require.Equal(t, 0, userRepo.deductCalls)
 	require.Equal(t, 0, subRepo.incrementCalls)
+}
+
+func TestOpenAIGatewayServiceRecordUsage_RecordsInputMediaCounts(t *testing.T) {
+	usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+	svc := newOpenAIRecordUsageServiceForTest(usageRepo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
+
+	err := svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+		Result: &OpenAIForwardResult{
+			RequestID:       "resp_input_media_counts",
+			Model:           "gpt-image-2",
+			Usage:           OpenAIUsage{InputTokens: 123, OutputTokens: 456},
+			ImageCount:      2,
+			ImageInputCount: 10,
+			FileInputCount:  3,
+			Duration:        time.Second,
+		},
+		APIKey:  &APIKey{ID: 1007},
+		User:    &User{ID: 2007},
+		Account: &Account{ID: 3007},
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, usageRepo.lastLog)
+	require.Equal(t, 10, usageRepo.lastLog.ImageInputCount)
+	require.Equal(t, 3, usageRepo.lastLog.FileInputCount)
 }
 
 func TestOpenAIGatewayServiceRecordUsage_ImageOnlyUsageStillPersists(t *testing.T) {

@@ -60,6 +60,10 @@ func (c *outboxCleanupCache) DeleteAccount(ctx context.Context, accountID int64)
 	return nil
 }
 
+func (c *outboxCleanupCache) DeleteAccounts(ctx context.Context, accountIDs []int64) error {
+	return nil
+}
+
 func (c *outboxCleanupCache) UpdateLastUsed(ctx context.Context, updates map[int64]time.Time) error {
 	return c.updateErr
 }

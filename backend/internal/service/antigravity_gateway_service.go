@@ -183,7 +183,12 @@ func NewAntigravityGatewayService(
 	httpUpstream HTTPUpstream,
 	settingService *SettingService,
 	internal500Cache Internal500CounterCache,
+	proxyResolvers ...*ProxyResolver,
 ) *AntigravityGatewayService {
+	var proxyResolver *ProxyResolver
+	if len(proxyResolvers) > 0 {
+		proxyResolver = proxyResolvers[0]
+	}
 	return &AntigravityGatewayService{
 		accountRepo:       accountRepo,
 		tokenProvider:     tokenProvider,

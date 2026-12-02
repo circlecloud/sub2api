@@ -47,7 +47,10 @@ type ConcurrencyCache interface {
 	GetAccountsLoadBatch(ctx context.Context, accounts []AccountWithConcurrency) (map[int64]*AccountLoadInfo, error)
 	GetUsersLoadBatch(ctx context.Context, users []UserWithConcurrency) (map[int64]*UserLoadInfo, error)
 
-	// 清理过期槽位（后台任务）
+	// 清理当前 Redis 中活跃账号槽位里的过期成员（后台任务）
+	CleanupExpiredActiveAccountSlots(ctx context.Context) error
+
+	// 清理单个账号的过期槽位（兼容旧调用）
 	CleanupExpiredAccountSlots(ctx context.Context, accountID int64) error
 	CleanupExpiredAccountSlotKeys(ctx context.Context) error
 
@@ -229,7 +232,8 @@ const (
 
 // ConcurrencyService 管理账号和用户的并发限制。
 type ConcurrencyService struct {
-	cache ConcurrencyCache
+	cache               ConcurrencyCache
+	groupRuntimeCounter *GroupCapacityRuntimeCounter
 
 	accountLoadCacheTTL atomic.Int64
 	accountLoadCacheMu  sync.RWMutex
@@ -306,6 +310,13 @@ func (s *ConcurrencyService) SetAccountLoadBatchCacheTTL(ttl time.Duration) {
 	}
 }
 
+func (s *ConcurrencyService) SetGroupCapacityRuntimeCounter(counter *GroupCapacityRuntimeCounter) {
+	if s == nil {
+		return
+	}
+	s.groupRuntimeCounter = counter
+}
+
 // AcquireResult represents the result of acquiring a concurrency slot
 type AcquireResult struct {
 	Acquired    bool
@@ -357,9 +368,19 @@ func (s *ConcurrencyService) AcquireAccountSlot(ctx context.Context, accountID i
 	}
 
 	if acquired {
+		counterRelease := func() {}
+		if s.groupRuntimeCounter != nil {
+			release, counterErr := s.groupRuntimeCounter.TrackAcquire(ctx, accountID)
+			if counterErr != nil {
+				logger.LegacyPrintf("service.concurrency", "Warning: failed to track group runtime acquire for %d: %v", accountID, counterErr)
+			} else if release != nil {
+				counterRelease = release
+			}
+		}
 		return &AcquireResult{
 			Acquired: true,
 			ReleaseFunc: func() {
+				defer counterRelease()
 				bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
 				if err := s.cache.ReleaseAccountSlot(bgCtx, accountID, requestID); err != nil {
@@ -491,7 +512,7 @@ func zeroAPIKeyConcurrencyMap(apiKeyIDs []int64) map[int64]int {
 
 // IncrementWaitCount attempts to increment the wait queue counter for a user.
 // Returns true if successful, false if the wait queue is full.
-// maxWait should be user.Concurrency + defaultExtraWaitSlots
+// maxWait is the maximum number of queued requests allowed for the user.
 func (s *ConcurrencyService) IncrementWaitCount(ctx context.Context, userID int64, maxWait int) (bool, error) {
 	if s.cache == nil {
 		// Redis not available, allow request
@@ -582,13 +603,27 @@ func (s *ConcurrencyService) GetAccountWaitingCount(ctx context.Context, account
 	return s.cache.GetAccountWaitingCount(ctx, accountID)
 }
 
-// CalculateMaxWait calculates the maximum wait queue size for a user
-// maxWait = userConcurrency + defaultExtraWaitSlots
+// GetUserWaitingCount gets current wait queue count for a user.
+func (s *ConcurrencyService) GetUserWaitingCount(ctx context.Context, userID int64) (int, error) {
+	if s == nil || s.cache == nil {
+		return 0, nil
+	}
+	if cache, ok := s.cache.(interface {
+		GetUserWaitingCount(context.Context, int64) (int, error)
+	}); ok {
+		return cache.GetUserWaitingCount(ctx, userID)
+	}
+	return 0, nil
+}
+
+// CalculateMaxWait calculates the maximum user wait queue size.
+// The user queue length is capped at max(1, userConcurrency), matching the
+// requirement of at most N executing requests plus N queued requests.
 func CalculateMaxWait(userConcurrency int) int {
 	if userConcurrency <= 0 {
-		userConcurrency = 1
+		return 1
 	}
-	return userConcurrency + defaultExtraWaitSlots
+	return userConcurrency
 }
 
 // GetAccountsLoadBatch 批量获取账号负载信息。
@@ -735,6 +770,30 @@ func (s *ConcurrencyService) GetUsersLoadBatch(ctx context.Context, users []User
 	return s.cache.GetUsersLoadBatch(ctx, users)
 }
 
+func (s *ConcurrencyService) GetAccountsLoadBatchFast(ctx context.Context, accounts []AccountWithConcurrency) (map[int64]*AccountLoadInfo, error) {
+	if len(accounts) == 0 || s == nil || s.cache == nil {
+		return map[int64]*AccountLoadInfo{}, nil
+	}
+	if fastCache, ok := s.cache.(interface {
+		GetAccountsLoadBatchFast(context.Context, []AccountWithConcurrency) (map[int64]*AccountLoadInfo, error)
+	}); ok {
+		return fastCache.GetAccountsLoadBatchFast(ctx, accounts)
+	}
+	return s.cache.GetAccountsLoadBatch(ctx, accounts)
+}
+
+func (s *ConcurrencyService) GetUsersLoadBatchFast(ctx context.Context, users []UserWithConcurrency) (map[int64]*UserLoadInfo, error) {
+	if len(users) == 0 || s == nil || s.cache == nil {
+		return map[int64]*UserLoadInfo{}, nil
+	}
+	if fastCache, ok := s.cache.(interface {
+		GetUsersLoadBatchFast(context.Context, []UserWithConcurrency) (map[int64]*UserLoadInfo, error)
+	}); ok {
+		return fastCache.GetUsersLoadBatchFast(ctx, users)
+	}
+	return s.cache.GetUsersLoadBatch(ctx, users)
+}
+
 // CleanupExpiredAccountSlots removes expired slots for one account (background task).
 func (s *ConcurrencyService) CleanupExpiredAccountSlots(ctx context.Context, accountID int64) error {
 	if s.cache == nil {
@@ -743,7 +802,7 @@ func (s *ConcurrencyService) CleanupExpiredAccountSlots(ctx context.Context, acc
 	return s.cache.CleanupExpiredAccountSlots(ctx, accountID)
 }
 
-// StartSlotCleanupWorker starts a background cleanup worker for expired account slots.
+// StartSlotCleanupWorker starts a background cleanup worker for expired active account slots.
 func (s *ConcurrencyService) StartSlotCleanupWorker(_ AccountRepository, interval time.Duration) {
 	if s == nil || s.cache == nil || interval <= 0 {
 		return
@@ -751,11 +810,10 @@ func (s *ConcurrencyService) StartSlotCleanupWorker(_ AccountRepository, interva
 
 	runCleanup := func() {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		err := s.cache.CleanupExpiredAccountSlotKeys(cleanupCtx)
+		err := s.cache.CleanupExpiredActiveAccountSlots(cleanupCtx)
 		cancel()
 		if err != nil {
-			logger.LegacyPrintf("service.concurrency", "Warning: cleanup expired account slots failed: %v", err)
-			return
+			logger.LegacyPrintf("service.concurrency", "Warning: cleanup expired active account slots failed: %v", err)
 		}
 	}
 

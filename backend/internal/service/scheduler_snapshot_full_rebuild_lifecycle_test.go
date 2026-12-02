@@ -92,6 +92,12 @@ func (c *fullRebuildLifecycleCache) captureAttemptCount() int {
 	return len(c.captureAttempts)
 }
 
+func (c *fullRebuildLifecycleCache) attemptedCaptureBuckets() []SchedulerBucket {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]SchedulerBucket(nil), c.captureAttempts...)
+}
+
 func (c *fullRebuildLifecycleCache) currentWatermark() int64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -267,7 +273,7 @@ func newFullRebuildLifecycleService(
 
 func TestSchedulerFullRebuildActiveTombstoneDoesNotBlockFollowingGroupEvent(t *testing.T) {
 	const groupID int64 = 101
-	canonical := schedulerBucketsForGroup(groupID)
+	canonical := expectedGroupLifecycleBuckets(groupID)
 	cache := newFullRebuildLifecycleCache()
 	require.NoError(t, cache.retirementRaceCache.RetireBucket(context.Background(), canonical[0]))
 	groups := &fullRebuildLifecycleGroupRepo{
@@ -372,8 +378,9 @@ func TestSchedulerFullRebuildFreshActivePreparesEveryTokenBeforeFirstDB(t *testi
 		capturesAtFirstDB = cache.captureAttemptCount()
 		held, reopenCount := cache.leaseHeldAndTokenCount()
 		require.False(t, held)
-		require.Equal(t, schedulerCanonicalBucketCount(), reopenCount)
-		require.Equal(t, schedulerCanonicalBucketCount()+1, capturesAtFirstDB, "C(0) and the historical bucket must be captured before DB")
+		require.Equal(t, len(expectedGroupLifecycleBuckets(0)), reopenCount)
+		require.Equal(t, len(expectedGroupLifecycleBuckets(0))+1, capturesAtFirstDB, "C(0) and the historical bucket must be captured before DB")
+		requireLifecycleBucketsExactlyOnce(t, append(expectedGroupLifecycleBuckets(0), historical), cache.attemptedCaptureBuckets())
 	}
 	svc := newFullRebuildLifecycleService(cache, nil, accounts, groups, config.RunModeStandard)
 
@@ -403,7 +410,7 @@ func TestSchedulerFullRebuildOrdinaryCaptureErrorReturnsBeforeFirstDB(t *testing
 
 	err := svc.rebuildFullSnapshot(context.Background(), "test")
 	require.ErrorIs(t, err, wantErr)
-	require.Equal(t, schedulerCanonicalBucketCount()+2, cache.captureAttemptCount(), "all canonical and ordinary captures must be attempted before returning")
+	require.Equal(t, len(expectedGroupLifecycleBuckets(0))+2, cache.captureAttemptCount(), "all canonical and ordinary captures must be attempted before returning")
 	require.Zero(t, accounts.callCount())
 	require.Zero(t, cache.totalSetAttempts())
 }
@@ -412,8 +419,8 @@ func TestSchedulerFullRebuildPreservesGroupZeroActiveHistoricalAndInvalidRegistr
 	const groupID int64 = 103
 	groupZeroHistorical := SchedulerBucket{GroupID: 0, Platform: "legacy-zero", Mode: "unknown"}
 	activeHistorical := SchedulerBucket{GroupID: groupID, Platform: "legacy-active", Mode: "unknown"}
-	activeForced := SchedulerBucket{GroupID: groupID, Platform: PlatformOpenAI, Mode: SchedulerModeForced}
-	activeMixed := SchedulerBucket{GroupID: groupID, Platform: PlatformAnthropic, Mode: SchedulerModeMixed}
+	activeForced := SchedulerBucket{GroupID: groupID, Platform: PlatformOpenAI, Mode: SchedulerModeForced, Capability: AccountInterfaceCapabilityText}
+	activeMixed := SchedulerBucket{GroupID: groupID, Platform: PlatformAnthropic, Mode: SchedulerModeMixed, Capability: AccountInterfaceCapabilityAnthropicMessages}
 	invalidHistorical := SchedulerBucket{GroupID: -7, Platform: "legacy-invalid", Mode: "unknown"}
 	cache := newFullRebuildLifecycleCache(groupZeroHistorical, activeHistorical, activeForced, activeMixed, invalidHistorical)
 	groups := &fullRebuildFallbackGroupRepo{groups: []Group{{ID: groupID, Status: StatusActive}}}
@@ -421,8 +428,10 @@ func TestSchedulerFullRebuildPreservesGroupZeroActiveHistoricalAndInvalidRegistr
 	svc := newFullRebuildLifecycleService(cache, nil, accounts, groups, config.RunModeStandard)
 
 	require.NoError(t, svc.rebuildFullSnapshot(context.Background(), "test"))
-	require.Equal(t, 2*schedulerCanonicalBucketCount()+3, cache.captureAttemptCount())
-	require.Equal(t, 2*schedulerCanonicalAccountQueryCount()+3, accounts.callCount())
+	expectedCaptures := append(expectedGroupLifecycleBuckets(0), expectedGroupLifecycleBuckets(groupID)...)
+	expectedCaptures = append(expectedCaptures, groupZeroHistorical, activeHistorical, invalidHistorical)
+	requireLifecycleBucketsExactlyOnce(t, expectedCaptures, cache.attemptedCaptureBuckets())
+	require.Equal(t, lifecycleExpectedAccountQueryCount(expectedCaptures), accounts.callCount())
 	groups.mu.Lock()
 	require.Equal(t, 1, groups.listCalls)
 	groups.mu.Unlock()
@@ -444,7 +453,7 @@ func TestSchedulerFullRebuildActiveTombstoneFreshInactiveOrMissingFiltersAllGrou
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const groupID int64 = 104
-			canonical := schedulerBucketsForGroup(groupID)
+			canonical := expectedGroupLifecycleBuckets(groupID)
 			historical := SchedulerBucket{GroupID: groupID, Platform: "legacy", Mode: "unknown"}
 			cache := newFullRebuildLifecycleCache(historical)
 			require.NoError(t, cache.retirementRaceCache.RetireBucket(context.Background(), canonical[5]))
@@ -533,7 +542,7 @@ func TestSchedulerFullRebuildPartialLifecycleFailureReturnsBeforeDBAndRetries(t 
 	require.Equal(t, []int64{1, 2}, freshCalls)
 	require.Zero(t, accounts.callCount())
 	require.Zero(t, cache.totalSetAttempts())
-	require.Equal(t, schedulerCanonicalBucketCount()+1, len(cache.retiredBuckets()))
+	require.Equal(t, len(expectedGroupLifecycleBuckets(0))+1, len(cache.retiredBuckets()))
 
 	groups.mu.Lock()
 	delete(groups.freshErr, 2)
@@ -542,14 +551,14 @@ func TestSchedulerFullRebuildPartialLifecycleFailureReturnsBeforeDBAndRetries(t 
 	require.NoError(t, svc.triggerFullRebuild("retry"))
 	_, _, freshCalls = groups.stats()
 	require.Equal(t, []int64{1, 2, 2, 3}, freshCalls)
-	require.Equal(t, 3*(schedulerCanonicalBucketCount()+1), len(cache.retiredBuckets()))
+	require.Equal(t, 3*(len(expectedGroupLifecycleBuckets(0))+1), len(cache.retiredBuckets()))
 	require.Equal(t, schedulerCanonicalAccountQueryCount(), accounts.callCount())
 	require.Empty(t, cache.tokens())
 }
 
 func TestSchedulerFullRebuildActiveTombstoneLazyRecoveryDiscardsPartialCaptureTasks(t *testing.T) {
 	const groupID int64 = 105
-	canonical := schedulerBucketsForGroup(groupID)
+	canonical := expectedGroupLifecycleBuckets(groupID)
 	historical := SchedulerBucket{GroupID: groupID, Platform: "legacy", Mode: "unknown"}
 	cache := newFullRebuildLifecycleCache(canonical[0], canonical[4], historical)
 	require.NoError(t, cache.retirementRaceCache.RetireBucket(context.Background(), canonical[5]))
@@ -568,7 +577,9 @@ func TestSchedulerFullRebuildActiveTombstoneLazyRecoveryDiscardsPartialCaptureTa
 		require.False(t, held)
 		require.Equal(t, len(canonical), reopenCount)
 		// C(0) + captures through the retired canonical index (inclusive) + historical ordinary bucket.
-		require.Equal(t, schedulerCanonicalBucketCount()+6+1, capturesAtFirstDB)
+		expectedCaptures := append(expectedGroupLifecycleBuckets(0), canonical[:6]...)
+		expectedCaptures = append(expectedCaptures, historical)
+		requireLifecycleBucketsExactlyOnce(t, expectedCaptures, cache.attemptedCaptureBuckets())
 	}
 	svc := newFullRebuildLifecycleService(cache, nil, accounts, groups, config.RunModeStandard)
 
@@ -606,7 +617,7 @@ func TestSchedulerFullRebuildSimpleModePreservesRegistryWithoutLifecycleAuthorit
 	require.Zero(t, activeCalls)
 	require.Zero(t, fallbackCalls)
 	require.Empty(t, freshCalls)
-	require.Equal(t, schedulerCanonicalBucketCount()+len(registered), cache.captureAttemptCount())
+	require.Equal(t, len(expectedGroupLifecycleBuckets(0))+len(registered), cache.captureAttemptCount())
 	require.Equal(t, schedulerCanonicalAccountQueryCount()+len(registered), accounts.callCount())
 	require.Equal(t, schedulerCanonicalAccountQueryCount()+len(registered), accounts.groupCallCount(0))
 	require.Empty(t, cache.retiredBuckets())
@@ -619,7 +630,7 @@ func TestSchedulerFullRebuildSimpleModePreservesRegistryWithoutLifecycleAuthorit
 
 func TestSchedulerFullRebuildFreshReopenLockBusyRetriesWithoutBlockingOrdinaryTasks(t *testing.T) {
 	const groupID int64 = 107
-	canonical := schedulerBucketsForGroup(groupID)
+	canonical := expectedGroupLifecycleBuckets(groupID)
 	cache := newFullRebuildLifecycleCache()
 	require.NoError(t, cache.retirementRaceCache.RetireBucket(context.Background(), canonical[0]))
 	cache.lockBusyOnce[canonical[0].String()] = true
@@ -636,13 +647,22 @@ func TestSchedulerFullRebuildFreshReopenLockBusyRetriesWithoutBlockingOrdinaryTa
 
 	svc.pollOutbox()
 	require.Zero(t, cache.currentWatermark())
-	_, groupZeroPublished := cache.counts(schedulerCanonicalBuckets(0)[0])
+	groupZero := expectedGroupLifecycleBuckets(0)
+	_, groupZeroPublished := cache.counts(groupZero[0])
 	require.Equal(t, 1, groupZeroPublished, "ordinary tasks must still run when one strict Reopen task is busy")
-	require.Equal(t, 2*schedulerCanonicalAccountQueryCount(), accounts.callCount())
+	// The busy first bucket has a distinct single-mode candidate set. All
+	// remaining reopened tasks and all ordinary tasks still execute.
+	firstRoundQueries := lifecycleExpectedAccountQueryCount(append(groupZero, canonical[1:]...))
+	require.Equal(t, firstRoundQueries, accounts.callCount())
+	for _, bucket := range canonical[1:] {
+		_, published := cache.counts(bucket)
+		require.Equal(t, 1, published, bucket.String())
+	}
 
 	svc.pollOutbox()
 	require.Equal(t, int64(1), cache.currentWatermark())
-	require.Equal(t, 4*schedulerCanonicalAccountQueryCount(), accounts.callCount())
+	retryQueries := lifecycleExpectedAccountQueryCount(append(expectedGroupLifecycleBuckets(0), canonical...))
+	require.Equal(t, firstRoundQueries+retryQueries, accounts.callCount())
 	_, busyBucketPublished := cache.counts(canonical[0])
 	require.Equal(t, 1, busyBucketPublished)
 	activeCalls, fallbackCalls, freshCalls := groups.stats()
@@ -652,7 +672,8 @@ func TestSchedulerFullRebuildFreshReopenLockBusyRetriesWithoutBlockingOrdinaryTa
 }
 
 func TestSchedulerFullRebuildOrdinaryLockBusyKeepsExistingSkipSemantics(t *testing.T) {
-	busyBucket := schedulerCanonicalBuckets(0)[0]
+	canonical := expectedGroupLifecycleBuckets(0)
+	busyBucket := canonical[0]
 	cache := newFullRebuildLifecycleCache()
 	cache.lockBusyOnce[busyBucket.String()] = true
 	groups := &fullRebuildLifecycleGroupRepo{fresh: make(map[int64]*Group), freshErr: make(map[int64]error)}
@@ -660,7 +681,7 @@ func TestSchedulerFullRebuildOrdinaryLockBusyKeepsExistingSkipSemantics(t *testi
 	svc := newFullRebuildLifecycleService(cache, nil, accounts, groups, config.RunModeStandard)
 
 	require.NoError(t, svc.rebuildFullSnapshot(context.Background(), "test"))
-	require.Equal(t, schedulerCanonicalAccountQueryCount(), accounts.callCount())
+	require.Equal(t, lifecycleExpectedAccountQueryCount(canonical[1:]), accounts.callCount())
 	attempts, published := cache.counts(busyBucket)
 	require.Zero(t, attempts)
 	require.Zero(t, published)

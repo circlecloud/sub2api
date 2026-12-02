@@ -239,7 +239,7 @@ func TestOpenAIForwardDoesNotRetryConnectionResetOnTimeoutOrCancel(t *testing.T)
 	}
 }
 
-// body 不可重放（GetBody 为空）时放弃重放，返回原错误。
+// body 不可重放（GetBody 为空）时，将传输错误及客户端状态交给 handler。
 func TestOpenAIForwardDoesNotRetryConnectionResetWhenBodyIsNotReplayable(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	upstream := &openAIResetRetryUpstream{
@@ -251,13 +251,17 @@ func TestOpenAIForwardDoesNotRetryConnectionResetWhenBodyIsNotReplayable(t *test
 	}
 	c, _, body, svc := newOpenAIResetRetryForward(t, upstream, nil)
 
-	_, err := svc.Forward(c.Request.Context(), c, newOpenAIResetRetryAccount(), body)
+	result, err := svc.Forward(c.Request.Context(), c, newOpenAIResetRetryAccount(), body)
 
-	require.Error(t, err)
+	require.Len(t, upstream.requests, 1, "a body that cannot be recreated must not be replayed")
+	require.Nil(t, result)
+	require.ErrorIs(t, err, syscall.ECONNRESET)
 	var failoverErr *UpstreamFailoverError
 	require.ErrorAs(t, err, &failoverErr)
-	require.Equal(t, http.StatusBadGateway, failoverErr.StatusCode)
-	require.Len(t, upstream.requests, 1, "a body that cannot be recreated must not be replayed")
+	require.Zero(t, failoverErr.StatusCode, "the transport closed before an upstream HTTP status was received")
+	require.Equal(t, http.StatusBadGateway, failoverErr.ClientStatusCode)
+	require.Equal(t, "Upstream request failed", failoverErr.ClientMessage)
+	require.False(t, c.Writer.Written(), "the handler owns the terminal response")
 }
 
 func TestOpenAIUpstreamConnectionResetClassifier(t *testing.T) {

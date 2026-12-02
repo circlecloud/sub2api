@@ -1107,6 +1107,54 @@ func (h *AccountHandler) GetByID(c *gin.Context) {
 	response.Success(c, result)
 }
 
+// GetCapacity returns only live capacity/runtime fields for the admin capacity column.
+// GET /api/v1/admin/accounts/:id/capacity
+func (h *AccountHandler) GetCapacity(c *gin.Context) {
+	accountID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		response.BadRequest(c, "Invalid account ID")
+		return
+	}
+	account, err := h.adminService.GetAccount(c.Request.Context(), accountID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	ctx := c.Request.Context()
+	account, err = h.excelCapacityRuntimeAccount(ctx, account)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	snapshot := service.AccountCapacitySnapshot{}
+	if h.concurrencyService != nil {
+		if counts, err := h.concurrencyService.GetAccountConcurrencyBatch(ctx, []int64{account.SchedulingAccountID()}); err == nil {
+			snapshot.CurrentConcurrency = counts[account.SchedulingAccountID()]
+		}
+	}
+	if _, configured := account.EffectiveProxyPoolConfig(); configured && h.proxyResolver != nil {
+		if summary, err := h.proxyResolver.AccountProxyPoolAssignmentSnapshot(ctx, account); err == nil {
+			snapshot.ProxyPoolAssignment = &summary
+		}
+	}
+	if account.IsAnthropicOAuthOrSetupToken() {
+		if h.sessionLimitCache != nil && account.GetMaxSessions() > 0 {
+			idleTimeout := time.Duration(account.GetSessionIdleTimeoutMinutes()) * time.Minute
+			if sessions, err := h.sessionLimitCache.GetActiveSessionCountBatch(ctx, []int64{account.ID}, map[int64]time.Duration{account.ID: idleTimeout}); err == nil {
+				if count, ok := sessions[account.ID]; ok {
+					snapshot.ActiveSessions = &count
+				}
+			}
+		}
+		if h.rpmCache != nil && account.GetBaseRPM() > 0 {
+			if rpm, err := h.rpmCache.GetRPM(ctx, account.ID); err == nil {
+				snapshot.CurrentRPM = &rpm
+			}
+		}
+	}
+	response.Success(c, snapshot)
+}
+
 // CheckMixedChannel handles checking mixed channel risk for account-group binding.
 // POST /api/v1/admin/accounts/check-mixed-channel
 func (h *AccountHandler) CheckMixedChannel(c *gin.Context) {

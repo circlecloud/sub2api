@@ -430,6 +430,16 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 		}
 	}
 
+	if account.IgnoresOpenAITransientSchedulingState() {
+		switch statusCode {
+		case http.StatusBadRequest, http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden:
+			// Preserve deterministic permanent account/authentication decisions below.
+		default:
+			slog.Info("openai_pool_mode_temporary_state_skipped", "account_id", account.ID, "status_code", statusCode)
+			return false
+		}
+	}
+
 	switch statusCode {
 	case 400:
 		// "organization has been disabled" → 永久禁用
@@ -459,16 +469,28 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 		if resolved, rerr := resolveCredentialAccount(ctx, s.accountRepo, account); rerr == nil && resolved != nil {
 			authAccount = resolved
 		}
-		// OpenAI: token_invalidated / token_revoked 表示 token 被永久作废（非过期），直接标记 error
+		// OpenAI: token_invalidated / token_revoked / account_deactivated 表示账号已永久失效，直接标记 error
 		openai401Code := extractUpstreamErrorCode(responseBody)
-		if authAccount.Platform == PlatformOpenAI && (openai401Code == "token_invalidated" || openai401Code == "token_revoked") {
-			msg := "Token revoked (401): account authentication permanently revoked"
-			if upstreamMsg != "" {
-				msg = "Token revoked (401): " + upstreamMsg
+		if authAccount.Platform == PlatformOpenAI {
+			switch openai401Code {
+			case "token_invalidated", "token_revoked":
+				msg := "Token revoked (401): account authentication permanently revoked"
+				if upstreamMsg != "" {
+					msg = "Token revoked (401): " + upstreamMsg
+				}
+				s.handleAuthError(ctx, authAccount, msg)
+				shouldDisable = true
+			case "account_deactivated":
+				msg := "Account deactivated (401): account has been deactivated"
+				if upstreamMsg != "" {
+					msg = "Account deactivated (401): " + upstreamMsg
+				}
+				s.handleAuthError(ctx, authAccount, msg)
+				shouldDisable = true
 			}
-			s.handleAuthError(ctx, authAccount, msg)
-			shouldDisable = true
-			break
+			if shouldDisable {
+				break
+			}
 		}
 		// OpenAI: {"detail":"Unauthorized"} 表示 token 完全无效（非标准 OpenAI 错误格式），直接标记 error
 		if authAccount.Platform == PlatformOpenAI && gjson.GetBytes(responseBody, "detail").String() == "Unauthorized" {
@@ -555,7 +577,7 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 			break
 		}
 		// OpenAI: deactivated_workspace 表示工作区已停用，直接标记 error
-		if account.Platform == PlatformOpenAI && gjson.GetBytes(responseBody, "detail.code").String() == "deactivated_workspace" {
+		if account.Platform == PlatformOpenAI && extractUpstreamErrorCode(responseBody) == "deactivated_workspace" {
 			msg := "Workspace deactivated (402): workspace has been deactivated"
 			s.handleAuthError(ctx, account, msg)
 			shouldDisable = true
@@ -1104,6 +1126,9 @@ func (s *RateLimitService) handleOpenAI403(ctx context.Context, account *Account
 		s.handleAuthError(ctx, account, msg)
 		return true
 	}
+	if account.IgnoresOpenAITransientSchedulingState() {
+		return false
+	}
 
 	until := time.Now().Add(time.Duration(openAI403CooldownMinutesDefault) * time.Minute)
 	reason := fmt.Sprintf("OpenAI 403 temporary cooldown (%d/%d): %s", count, openAI403DisableThreshold, msg)
@@ -1245,6 +1270,12 @@ func (s *RateLimitService) handleCustomErrorCode(ctx context.Context, account *A
 // handle429 处理429限流错误
 // 解析响应头获取重置时间，标记账号为限流状态
 func (s *RateLimitService) handle429(ctx context.Context, account *Account, headers http.Header, responseBody []byte) {
+	if account == nil {
+		return
+	}
+	if account.IgnoresOpenAITransientSchedulingState() {
+		return
+	}
 	// OpenAI OAuth stays on the same account for the gateway's bounded retry
 	// window. Persisting a rate-limit reset on the first 429 would make the next
 	// retry ineligible and silently turn same-account recovery into a switch.
@@ -2062,6 +2093,9 @@ func persistOpenAI429PlanType(ctx context.Context, repo AccountRepository, accou
 // handle529 处理529过载错误
 // 根据配置决定是否暂停账号调度及冷却时长
 func (s *RateLimitService) handle529(ctx context.Context, account *Account) {
+	if account.IgnoresOpenAITransientSchedulingState() {
+		return
+	}
 	var settings *OverloadCooldownSettings
 	if s.settingService != nil {
 		var err error
@@ -2343,12 +2377,14 @@ func (s *RateLimitService) ClearTempUnschedulable(ctx context.Context, accountID
 			slog.Warn("temp_unsched_cache_delete_failed", "account_id", accountID, "error", err)
 		}
 	}
-	// 同时清除模型级别限流
-	if err := s.accountRepo.ClearModelRateLimits(ctx, accountID); err != nil {
-		slog.Warn("clear_model_rate_limits_on_temp_unsched_reset_failed", "account_id", accountID, "error", err)
+	// 同时清除模型级别限流。账号级临时状态已安全清理，因此即使模型级清理失败，
+	// 仍应释放账号 runtime block；但必须把仓储错误返回给管理接口。
+	modelClearErr := s.accountRepo.ClearModelRateLimits(ctx, accountID)
+	if modelClearErr != nil {
+		slog.Warn("clear_model_rate_limits_on_temp_unsched_reset_failed", "account_id", accountID, "error", modelClearErr)
 	}
 	s.notifyAccountSchedulingBlockCleared(accountID)
-	return nil
+	return modelClearErr
 }
 
 func hasRecoverableRuntimeState(account *Account) bool {
@@ -2431,13 +2467,7 @@ func (s *RateLimitService) GetTempUnschedStatus(ctx context.Context, accountID i
 }
 
 func (s *RateLimitService) HandleTempUnschedulable(ctx context.Context, account *Account, statusCode int, responseBody []byte, requestedModel ...string) bool {
-	if account == nil {
-		return false
-	}
-	if account.IsPoolMode() && !account.IsCustomErrorCodesEnabled() {
-		return false
-	}
-	if !account.ShouldHandleErrorCode(statusCode) {
+	if account == nil || !account.ShouldHandleErrorCode(statusCode) {
 		return false
 	}
 	ctx = withTempUnschedulableModel(ctx, requestedModel)
@@ -2445,7 +2475,7 @@ func (s *RateLimitService) HandleTempUnschedulable(ctx context.Context, account 
 }
 
 func (s *RateLimitService) HandleOpenAIImageRateLimit(ctx context.Context, account *Account, statusCode int, headers http.Header, responseBody []byte) bool {
-	if s == nil || account == nil || s.accountRepo == nil {
+	if s == nil || account == nil || s.accountRepo == nil || account.IgnoresOpenAITransientSchedulingState() {
 		return false
 	}
 	if account.Platform != PlatformOpenAI {
@@ -2639,7 +2669,7 @@ const tempUnschedMessageMaxBytes = 2048
 // cooldown expires, instead of re-selecting an account that can never serve
 // the model.
 func (s *RateLimitService) HandleUpstreamModelNotFound(ctx context.Context, account *Account, requestedModel string, statusCode int, responseBody []byte) bool {
-	if s == nil || account == nil || s.accountRepo == nil {
+	if s == nil || account == nil || s.accountRepo == nil || account.IgnoresOpenAITransientSchedulingState() {
 		return false
 	}
 	if !account.ShouldHandleErrorCode(statusCode) {
@@ -2807,7 +2837,7 @@ type tempUnschedulableRuleMatch struct {
 }
 
 func matchTempUnschedulableRules(account *Account, statusCode int, responseBody []byte) []tempUnschedulableRuleMatch {
-	if account == nil || !account.IsTempUnschedulableEnabled() || statusCode <= 0 || len(responseBody) == 0 {
+	if account == nil || !account.IsTempUnschedulableEnabled() || statusCode < 0 {
 		return nil
 	}
 	rules := account.GetTempUnschedulableRules()
@@ -2983,7 +3013,7 @@ func truncateTempUnschedMessage(body []byte, maxBytes int) string {
 // 根据系统设置决定是否标记账户为临时不可调度或错误状态
 // 返回是否应该停止该账号的调度
 func (s *RateLimitService) HandleStreamTimeout(ctx context.Context, account *Account, model string) bool {
-	if account == nil {
+	if account == nil || account.IgnoresOpenAITransientSchedulingState() {
 		return false
 	}
 

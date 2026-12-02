@@ -539,7 +539,11 @@ func userPlatformQuotaDirtyMember(userID int64, platform string) string {
 	return strconv.FormatInt(userID, 10) + ":" + platform
 }
 
-func (c *billingCache) IncrUserPlatformQuotaUsageCache(ctx context.Context, userID int64, platform string, cost float64, ttl time.Duration, markDirty bool) error {
+func (c *billingCache) IncrUserPlatformQuotaUsageCache(ctx context.Context, userID int64, platform string, cost float64, ttl time.Duration) error {
+	return c.IncrUserPlatformQuotaUsageCacheDirty(ctx, userID, platform, cost, ttl, false)
+}
+
+func (c *billingCache) IncrUserPlatformQuotaUsageCacheDirty(ctx context.Context, userID int64, platform string, cost float64, ttl time.Duration, markDirty bool) error {
 	member := ""
 	if markDirty {
 		member = userPlatformQuotaDirtyMember(userID, platform)

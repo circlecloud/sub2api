@@ -92,17 +92,17 @@ func TestSchedulerCacheSnapshotAccountIDReusePreservesPayloadAndMembers(t *testi
 	validOne := service.Account{
 		ID:          701,
 		Name:        "first",
-		Platform:    service.PlatformOpenAI,
+		Platform:    service.PlatformGrok,
 		Type:        service.AccountTypeOAuth,
 		Credentials: map[string]any{"model_mapping": map[string]any{"z": "last", "a": "first"}},
 		Extra:       map[string]any{"mixed_scheduling": true},
 		GroupIDs:    []int64{17},
 	}
-	validTwo := service.Account{ID: 702, Name: "second", Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey}
-	invalid := service.Account{ID: 799, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, ExpiresAt: &invalidTime}
+	validTwo := service.Account{ID: 702, Name: "second", Platform: service.PlatformGrok, Type: service.AccountTypeAPIKey}
+	invalid := service.Account{ID: 799, Platform: service.PlatformGrok, Type: service.AccountTypeAPIKey, ExpiresAt: &invalidTime}
 	accounts := []service.Account{validOne, invalid, validTwo, validOne}
 
-	single := service.SchedulerBucket{GroupID: 17, Platform: service.PlatformOpenAI, Mode: service.SchedulerModeSingle}
+	single := service.SchedulerBucket{GroupID: 17, Platform: service.PlatformGrok, Mode: service.SchedulerModeSingle}
 	singleToken, err := cache.CaptureBucketWriteToken(ctx, single)
 	require.NoError(t, err)
 	accountIDs, err := cache.SetSnapshotAndReturnAccountIDs(ctx, single, singleToken, accounts)
@@ -120,7 +120,7 @@ func TestSchedulerCacheSnapshotAccountIDReusePreservesPayloadAndMembers(t *testi
 	require.Equal(t, wantFull, fullBefore)
 	require.Equal(t, wantMeta, metaBefore)
 
-	forced := service.SchedulerBucket{GroupID: 17, Platform: service.PlatformOpenAI, Mode: service.SchedulerModeForced}
+	forced := service.SchedulerBucket{GroupID: 17, Platform: service.PlatformGrok, Mode: service.SchedulerModeForced}
 	forcedToken, err := cache.CaptureBucketWriteToken(ctx, forced)
 	require.NoError(t, err)
 	require.NoError(t, cache.SetSnapshotByAccountIDs(ctx, forced, forcedToken, accountIDs))
@@ -133,11 +133,14 @@ func TestSchedulerCacheSnapshotAccountIDReusePreservesPayloadAndMembers(t *testi
 	require.Equal(t, metaBefore, metaAfter, "ID-only 路径不得重写调度元数据键")
 
 	for _, bucket := range []service.SchedulerBucket{single, forced} {
-		version, err := cache.rdb.Get(ctx, schedulerBucketKey(schedulerActivePrefix, bucket)).Result()
+		snapshot, hit, err := cache.GetSnapshot(ctx, bucket)
 		require.NoError(t, err)
-		members, err := cache.rdb.ZRange(ctx, schedulerSnapshotKey(bucket, version), 0, -1).Result()
-		require.NoError(t, err)
-		require.Equal(t, []string{"702", "701"}, members, bucket.String())
+		require.True(t, hit, bucket.String())
+		members := make([]int64, 0, len(snapshot))
+		for _, account := range snapshot {
+			members = append(members, account.ID)
+		}
+		require.Equal(t, []int64{702, 701}, members, bucket.String())
 	}
 	missing, err := cache.GetAccount(ctx, invalid.ID)
 	require.NoError(t, err)
@@ -151,17 +154,17 @@ func TestSchedulerCacheSetSnapshotMatchesIDPublishing(t *testing.T) {
 	validOne := service.Account{
 		ID:          721,
 		Name:        "first",
-		Platform:    service.PlatformOpenAI,
+		Platform:    service.PlatformGrok,
 		Type:        service.AccountTypeOAuth,
 		Credentials: map[string]any{"model_mapping": map[string]any{"source": "target"}},
 		Extra:       map[string]any{"mixed_scheduling": true},
 		GroupIDs:    []int64{21},
 	}
-	validTwo := service.Account{ID: 722, Name: "second", Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey}
-	invalid := service.Account{ID: 799, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, ExpiresAt: &invalidTime}
+	validTwo := service.Account{ID: 722, Name: "second", Platform: service.PlatformGrok, Type: service.AccountTypeAPIKey}
+	invalid := service.Account{ID: 799, Platform: service.PlatformGrok, Type: service.AccountTypeAPIKey, ExpiresAt: &invalidTime}
 	accounts := []service.Account{validOne, invalid, validTwo, validOne}
 
-	normal := service.SchedulerBucket{GroupID: 21, Platform: service.PlatformOpenAI, Mode: service.SchedulerModeSingle}
+	normal := service.SchedulerBucket{GroupID: 21, Platform: service.PlatformGrok, Mode: service.SchedulerModeSingle}
 	normalToken, err := cache.CaptureBucketWriteToken(ctx, normal)
 	require.NoError(t, err)
 	require.NoError(t, cache.SetSnapshot(ctx, normal, normalToken, accounts))
@@ -171,7 +174,7 @@ func TestSchedulerCacheSetSnapshotMatchesIDPublishing(t *testing.T) {
 	metaBefore, err := cache.rdb.Get(ctx, schedulerAccountMetaKey("721")).Bytes()
 	require.NoError(t, err)
 
-	idOnly := service.SchedulerBucket{GroupID: 21, Platform: service.PlatformOpenAI, Mode: service.SchedulerModeForced}
+	idOnly := service.SchedulerBucket{GroupID: 21, Platform: service.PlatformGrok, Mode: service.SchedulerModeForced}
 	idOnlyToken, err := cache.CaptureBucketWriteToken(ctx, idOnly)
 	require.NoError(t, err)
 	accountIDs, err := cache.SetSnapshotAndReturnAccountIDs(ctx, idOnly, idOnlyToken, accounts)
@@ -194,20 +197,20 @@ func TestSchedulerCacheSetSnapshotMatchesIDPublishing(t *testing.T) {
 	}
 }
 
-func TestSchedulerCacheSnapshotAccountIDReuseKeepsEmptySnapshotSemantics(t *testing.T) {
+func TestSchedulerCacheSnapshotAccountIDReuseKeepsLegacyEmptySnapshotMissSemantics(t *testing.T) {
 	ctx := context.Background()
 	cache := newSchedulerCacheUnit(t)
 	invalidTime := time.Date(10000, time.January, 1, 0, 0, 0, 0, time.UTC)
-	accounts := []service.Account{{ID: 811, Platform: service.PlatformOpenAI, ExpiresAt: &invalidTime}}
+	accounts := []service.Account{{ID: 811, Platform: service.PlatformGrok, ExpiresAt: &invalidTime}}
 
-	single := service.SchedulerBucket{GroupID: 18, Platform: service.PlatformOpenAI, Mode: service.SchedulerModeSingle}
+	single := service.SchedulerBucket{GroupID: 18, Platform: service.PlatformGrok, Mode: service.SchedulerModeSingle}
 	singleToken, err := cache.CaptureBucketWriteToken(ctx, single)
 	require.NoError(t, err)
 	accountIDs, err := cache.SetSnapshotAndReturnAccountIDs(ctx, single, singleToken, accounts)
 	require.NoError(t, err)
 	require.Empty(t, accountIDs)
 
-	forced := service.SchedulerBucket{GroupID: 18, Platform: service.PlatformOpenAI, Mode: service.SchedulerModeForced}
+	forced := service.SchedulerBucket{GroupID: 18, Platform: service.PlatformGrok, Mode: service.SchedulerModeForced}
 	forcedToken, err := cache.CaptureBucketWriteToken(ctx, forced)
 	require.NoError(t, err)
 	require.NoError(t, cache.SetSnapshotByAccountIDs(ctx, forced, forcedToken, accountIDs))
@@ -226,7 +229,7 @@ func TestSchedulerCacheSnapshotAccountIDReuseKeepsEmptySnapshotSemantics(t *test
 func TestSchedulerCacheSetSnapshotByAccountIDsKeepsFencing(t *testing.T) {
 	ctx := context.Background()
 	cache := newSchedulerCacheUnit(t)
-	bucket := service.SchedulerBucket{GroupID: 19, Platform: service.PlatformOpenAI, Mode: service.SchedulerModeForced}
+	bucket := service.SchedulerBucket{GroupID: 19, Platform: service.PlatformAnthropic, Mode: service.SchedulerModeForced}
 
 	err := cache.SetSnapshotByAccountIDs(ctx, bucket, service.SchedulerBucketWriteToken{}, []int64{901})
 	require.ErrorIs(t, err, service.ErrSchedulerBucketWriteFenced)
@@ -243,8 +246,8 @@ func TestSchedulerCacheSetSnapshotByAccountIDsKeepsFencing(t *testing.T) {
 func TestSchedulerCacheSetSnapshotByAccountIDsDoesNotResurrectDeletedAccount(t *testing.T) {
 	ctx := context.Background()
 	cache := newSchedulerCacheUnit(t)
-	account := service.Account{ID: 902, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth}
-	single := service.SchedulerBucket{GroupID: 20, Platform: service.PlatformOpenAI, Mode: service.SchedulerModeSingle}
+	account := service.Account{ID: 902, Platform: service.PlatformGrok, Type: service.AccountTypeOAuth}
+	single := service.SchedulerBucket{GroupID: 20, Platform: service.PlatformGrok, Mode: service.SchedulerModeSingle}
 	singleToken, err := cache.CaptureBucketWriteToken(ctx, single)
 	require.NoError(t, err)
 	accountIDs, err := cache.SetSnapshotAndReturnAccountIDs(ctx, single, singleToken, []service.Account{account})
@@ -252,7 +255,7 @@ func TestSchedulerCacheSetSnapshotByAccountIDsDoesNotResurrectDeletedAccount(t *
 	require.Equal(t, []int64{account.ID}, accountIDs)
 	require.NoError(t, cache.DeleteAccount(ctx, account.ID))
 
-	forced := service.SchedulerBucket{GroupID: 20, Platform: service.PlatformOpenAI, Mode: service.SchedulerModeForced}
+	forced := service.SchedulerBucket{GroupID: 20, Platform: service.PlatformGrok, Mode: service.SchedulerModeForced}
 	forcedToken, err := cache.CaptureBucketWriteToken(ctx, forced)
 	require.NoError(t, err)
 	require.NoError(t, cache.SetSnapshotByAccountIDs(ctx, forced, forcedToken, accountIDs))
@@ -264,6 +267,155 @@ func TestSchedulerCacheSetSnapshotByAccountIDsDoesNotResurrectDeletedAccount(t *
 	require.NoError(t, err)
 	require.False(t, hit, "元数据缺失时必须安全回源，而不是返回残缺快照")
 	require.Nil(t, snapshot)
+}
+
+func TestSchedulerCacheOpenAICompactSnapshotKeepsEmbeddedLastUsedWithoutGlobalExistence(t *testing.T) {
+	ctx := context.Background()
+	cache := newSchedulerCacheUnit(t)
+	embedded := time.Now().UTC().Truncate(time.Millisecond).Add(-time.Minute)
+	newer := embedded.Add(30 * time.Second)
+	account := service.Account{
+		ID:          903,
+		Name:        "compact-only",
+		Platform:    service.PlatformOpenAI,
+		Type:        service.AccountTypeOAuth,
+		Status:      service.StatusActive,
+		Schedulable: true,
+		LastUsedAt:  &embedded,
+		Credentials: map[string]any{"plan_type": "plus"},
+	}
+	bucket := service.SchedulerBucket{
+		GroupID:    22,
+		Platform:   service.PlatformOpenAI,
+		Mode:       service.SchedulerModeSingle,
+		Capability: service.AccountInterfaceCapabilityOpenAIChat,
+	}
+	token, err := cache.CaptureBucketWriteToken(ctx, bucket)
+	require.NoError(t, err)
+	accountIDs, err := cache.SetSnapshotAndReturnAccountIDs(ctx, bucket, token, []service.Account{account})
+	require.NoError(t, err)
+	require.Equal(t, []int64{account.ID}, accountIDs)
+
+	id := strconv.FormatInt(account.ID, 10)
+	require.EqualValues(t, 0, cache.rdb.Exists(ctx, schedulerAccountKey(id), schedulerAccountMetaKey(id), schedulerLastUsedKey(id)).Val())
+	cachedAccount, err := cache.GetAccount(ctx, account.ID)
+	require.NoError(t, err)
+	require.Nil(t, cachedAccount, "compact-only accounts must not invent global account existence")
+
+	require.NoError(t, cache.UpdateLastUsed(ctx, map[int64]time.Time{account.ID: newer}))
+	_, err = cache.rdb.Get(ctx, schedulerLastUsedKey(id)).Result()
+	require.ErrorIs(t, err, redis.Nil, "LastUsed side keys require an existing global account key")
+
+	snapshot, hit, err := cache.GetSnapshot(ctx, bucket)
+	require.NoError(t, err)
+	require.True(t, hit)
+	require.Len(t, snapshot, 1)
+	require.Equal(t, account.ID, snapshot[0].ID)
+	require.Equal(t, "plus", snapshot[0].GetCredential("plan_type"))
+	require.NotNil(t, snapshot[0].LastUsedAt)
+	require.Equal(t, embedded, *snapshot[0].LastUsedAt, "compact payload keeps its embedded LastUsedAt boundary")
+
+	version, err := cache.rdb.Get(ctx, schedulerBucketKey(schedulerActivePrefix, bucket)).Result()
+	require.NoError(t, err)
+	require.EqualValues(t, 1, cache.rdb.Exists(ctx, schedulerCompactSnapshotMetaKey(bucket, version)).Val())
+	require.EqualValues(t, 0, cache.rdb.Exists(ctx, schedulerSnapshotKey(bucket, version)).Val())
+
+	reuseBucket := service.SchedulerBucket{
+		GroupID:    bucket.GroupID,
+		Platform:   bucket.Platform,
+		Mode:       service.SchedulerModeForced,
+		Capability: bucket.Capability,
+	}
+	reuseToken, err := cache.CaptureBucketWriteToken(ctx, reuseBucket)
+	require.NoError(t, err)
+	err = cache.SetSnapshotByAccountIDs(ctx, reuseBucket, reuseToken, accountIDs)
+	require.ErrorContains(t, err, "requires full accounts")
+	_, err = cache.rdb.Get(ctx, schedulerBucketKey(schedulerVersionPrefix, reuseBucket)).Result()
+	require.ErrorIs(t, err, redis.Nil, "compact ID-only rejection must happen before version allocation")
+}
+
+func TestSchedulerCacheLegacySnapshotUsesMaxLastUsedValue(t *testing.T) {
+	ctx := context.Background()
+	cache := newSchedulerCacheUnit(t)
+	embedded := time.Now().UTC().Truncate(time.Millisecond)
+	clock := &memoTestClock{now: embedded}
+	cache.now = clock.Now
+	account := service.Account{
+		ID:         904,
+		Platform:   service.PlatformGrok,
+		Type:       service.AccountTypeOAuth,
+		LastUsedAt: &embedded,
+	}
+	bucket := service.SchedulerBucket{GroupID: 23, Platform: service.PlatformGrok, Mode: service.SchedulerModeSingle}
+	token, err := cache.CaptureBucketWriteToken(ctx, bucket)
+	require.NoError(t, err)
+	require.NoError(t, cache.SetSnapshot(ctx, bucket, token, []service.Account{account}))
+
+	id := strconv.FormatInt(account.ID, 10)
+	require.NoError(t, cache.rdb.Set(ctx, schedulerLastUsedKey(id), embedded.Add(-time.Hour).UnixMilli(), schedulerAccountCacheTTL).Err())
+	snapshot, hit, err := cache.GetSnapshot(ctx, bucket)
+	require.NoError(t, err)
+	require.True(t, hit)
+	require.Len(t, snapshot, 1)
+	require.Equal(t, embedded, *snapshot[0].LastUsedAt)
+
+	newer := embedded.Add(time.Hour)
+	require.NoError(t, cache.rdb.Set(ctx, schedulerLastUsedKey(id), newer.UnixMilli(), schedulerAccountCacheTTL).Err())
+	snapshot, hit, err = cache.GetSnapshot(ctx, bucket)
+	require.NoError(t, err)
+	require.True(t, hit)
+	require.Len(t, snapshot, 1)
+	require.Equal(t, embedded, *snapshot[0].LastUsedAt, "外部写入在 last_used 短暂复用窗口内尚不可见")
+
+	clock.Advance(schedulerLastUsedCacheMaxAge)
+	snapshot, hit, err = cache.GetSnapshot(ctx, bucket)
+	require.NoError(t, err)
+	require.True(t, hit)
+	require.Len(t, snapshot, 1)
+	require.Equal(t, newer, *snapshot[0].LastUsedAt)
+
+	latest := newer.Add(time.Minute)
+	require.NoError(t, cache.UpdateLastUsed(ctx, map[int64]time.Time{account.ID: latest}))
+	snapshot, hit, err = cache.GetSnapshot(ctx, bucket)
+	require.NoError(t, err)
+	require.True(t, hit)
+	require.Len(t, snapshot, 1)
+	require.Equal(t, latest, *snapshot[0].LastUsedAt, "本进程更新立即使 last_used 复用结果失效")
+}
+
+func TestSchedulerCacheAccountAndLastUsedKeysUseCacheTTL(t *testing.T) {
+	ctx := context.Background()
+	cache, mr := newSchedulerCacheUnitWithRedis(t)
+	embedded := time.Now().UTC().Truncate(time.Millisecond).Add(-time.Minute)
+	latest := embedded.Add(30 * time.Second)
+	account := service.Account{ID: 905, Platform: service.PlatformGrok, Type: service.AccountTypeOAuth, LastUsedAt: &embedded}
+	require.NoError(t, cache.SetAccount(ctx, &account))
+
+	id := strconv.FormatInt(account.ID, 10)
+	for _, key := range []string{schedulerAccountKey(id), schedulerAccountMetaKey(id)} {
+		ttl, err := cache.rdb.TTL(ctx, key).Result()
+		require.NoError(t, err)
+		require.Equal(t, schedulerAccountCacheTTL, ttl)
+	}
+	mr.FastForward(time.Hour)
+	require.NoError(t, cache.UpdateLastUsed(ctx, map[int64]time.Time{account.ID: latest}))
+	for _, key := range []string{schedulerAccountKey(id), schedulerAccountMetaKey(id), schedulerLastUsedKey(id)} {
+		ttl, err := cache.rdb.TTL(ctx, key).Result()
+		require.NoError(t, err)
+		require.Equal(t, schedulerAccountCacheTTL, ttl)
+	}
+
+	mr.FastForward(time.Hour)
+	require.NoError(t, cache.SetAccount(ctx, &account))
+	for _, key := range []string{schedulerAccountKey(id), schedulerAccountMetaKey(id), schedulerLastUsedKey(id)} {
+		ttl, err := cache.rdb.TTL(ctx, key).Result()
+		require.NoError(t, err)
+		require.Equal(t, schedulerAccountCacheTTL, ttl)
+	}
+	cached, err := cache.GetAccount(ctx, account.ID)
+	require.NoError(t, err)
+	require.NotNil(t, cached)
+	require.Equal(t, latest, *cached.LastUsedAt)
 }
 
 func TestMarshalSchedulerCacheAccountKeepsEncodingJSONWireFormat(t *testing.T) {
@@ -298,11 +450,17 @@ func TestMarshalSchedulerCacheAccountKeepsEncodingJSONWireFormat(t *testing.T) {
 	}
 }
 
-func TestBuildSchedulerMetadataAccount_KeepsOpenAIWSFlags(t *testing.T) {
+func TestBuildSchedulerMetadataAccount_KeepsOpenAIWSFlagsAndPlanType(t *testing.T) {
+
 	account := service.Account{
 		ID:       42,
 		Platform: service.PlatformOpenAI,
 		Type:     service.AccountTypeOAuth,
+		Credentials: map[string]any{
+			"plan_type":    "plus",
+			"oauth_type":   "chatgpt",
+			"access_token": "drop-me",
+		},
 		Extra: map[string]any{
 			"openai_oauth_responses_websockets_v2_enabled": true,
 			"openai_oauth_responses_websockets_v2_mode":    service.OpenAIWSIngressModePassthrough,
@@ -318,6 +476,10 @@ func TestBuildSchedulerMetadataAccount_KeepsOpenAIWSFlags(t *testing.T) {
 
 	got := buildSchedulerMetadataAccount(account)
 
+	require.Equal(t, "plus", got.GetCredential("plan_type"))
+	require.Equal(t, "chatgpt", got.GetCredential("oauth_type"))
+	require.Empty(t, got.GetCredential("access_token"))
+	require.True(t, got.SupportsOpenAIImageCapability(service.OpenAIImagesCapabilityNative))
 	require.Equal(t, true, got.Extra["openai_oauth_responses_websockets_v2_enabled"])
 	require.Equal(t, service.OpenAIWSIngressModePassthrough, got.Extra["openai_oauth_responses_websockets_v2_mode"])
 	require.Equal(t, true, got.Extra["openai_ws_force_http"])
@@ -637,6 +799,88 @@ func TestBuildSchedulerMetadataAccount_KeepsOpenAIImageSizeTiers(t *testing.T) {
 	require.Nil(t, got.Extra["unused_large_field"])
 }
 
+func TestSchedulerCacheKeysIncludeCapability(t *testing.T) {
+	legacy := service.SchedulerBucket{GroupID: 42, Platform: service.PlatformOpenAI, Mode: service.SchedulerModeSingle}
+	chat := service.SchedulerBucket{GroupID: 42, Platform: service.PlatformOpenAI, Mode: service.SchedulerModeSingle, Capability: service.AccountInterfaceCapabilityOpenAIChat}
+	images := service.SchedulerBucket{GroupID: 42, Platform: service.PlatformOpenAI, Mode: service.SchedulerModeSingle, Capability: service.AccountInterfaceCapabilityOpenAIImages}
+
+	legacyActiveKey := schedulerBucketKey(schedulerActivePrefix, legacy)
+	chatActiveKey := schedulerBucketKey(schedulerActivePrefix, chat)
+	imagesActiveKey := schedulerBucketKey(schedulerActivePrefix, images)
+	chatReadyKey := schedulerBucketKey(schedulerReadyPrefix, chat)
+	imagesReadyKey := schedulerBucketKey(schedulerReadyPrefix, images)
+	chatVersionKey := schedulerBucketKey(schedulerVersionPrefix, chat)
+	imagesVersionKey := schedulerBucketKey(schedulerVersionPrefix, images)
+
+	require.Equal(t, schedulerActivePrefix+"42:openai:single", legacyActiveKey)
+	require.Equal(t, schedulerActivePrefix+"42:openai:single:openai_chat", chatActiveKey)
+	require.Equal(t, schedulerActivePrefix+"42:openai:single:openai_images", imagesActiveKey)
+	require.NotEqual(t, chatActiveKey, imagesActiveKey)
+	require.NotEqual(t, chatReadyKey, imagesReadyKey)
+	require.NotEqual(t, chatVersionKey, imagesVersionKey)
+	require.Contains(t, imagesReadyKey, "openai_images")
+	require.Contains(t, imagesVersionKey, "openai_images")
+
+	legacySnapshotKey := schedulerSnapshotKey(legacy, "1")
+	chatSnapshotKey := schedulerSnapshotKey(chat, "1")
+	imagesSnapshotKey := schedulerSnapshotKey(images, "1")
+
+	require.Equal(t, "sched:42:openai:single:v1", legacySnapshotKey)
+	require.Equal(t, schedulerSnapshotKeyPrefix(chat)+"1", chatSnapshotKey)
+	require.Contains(t, imagesSnapshotKey, "openai_images")
+	require.NotEqual(t, chatSnapshotKey, imagesSnapshotKey)
+
+	chatCompactKey := schedulerCompactSnapshotBaseKey(chat, "7")
+	imagesCompactKey := schedulerCompactSnapshotBaseKey(images, "7")
+
+	require.Equal(t, schedulerCompactSnapshotPrefix+"42:openai:single:openai_chat:v7", chatCompactKey)
+	require.Equal(t, schedulerCompactSnapshotPrefix+"42:openai:single:openai_images:v7", imagesCompactKey)
+	require.NotEqual(t, chatCompactKey, imagesCompactKey)
+	require.Contains(t, imagesCompactKey, "openai_images")
+	require.True(t, strings.HasSuffix(imagesCompactKey, ":openai_images:v7"))
+}
+
+func TestSchedulerCacheSetSnapshotOpenAIEmptyCompactSnapshotHits(t *testing.T) {
+	ctx := context.Background()
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	cache := NewSchedulerCache(rdb).(*schedulerCache)
+	bucket := service.SchedulerBucket{GroupID: 656, Platform: service.PlatformOpenAI, Mode: service.SchedulerModeSingle, Capability: service.AccountInterfaceCapabilityOpenAIImages}
+
+	token, err := cache.CaptureBucketWriteToken(ctx, bucket)
+	require.NoError(t, err)
+	require.NoError(t, cache.SetSnapshot(ctx, bucket, token, nil))
+
+	snapshot, hit, err := cache.GetSnapshot(ctx, bucket)
+	require.NoError(t, err)
+	require.True(t, hit)
+	require.Empty(t, snapshot)
+}
+
+func TestSchedulerCacheDeleteAccountsRemovesFullMetaAndLastUsedKeys(t *testing.T) {
+	ctx := context.Background()
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	cache := NewSchedulerCache(rdb).(*schedulerCache)
+
+	require.NoError(t, cache.SetAccount(ctx, &service.Account{ID: 101, Name: "delete-batch-1"}))
+	require.NoError(t, cache.SetAccount(ctx, &service.Account{ID: 102, Name: "delete-batch-2"}))
+	require.NoError(t, cache.SetAccount(ctx, &service.Account{ID: 103, Name: "delete-single"}))
+	usedAt := time.Now().UTC().Truncate(time.Millisecond)
+	require.NoError(t, cache.UpdateLastUsed(ctx, map[int64]time.Time{101: usedAt, 102: usedAt, 103: usedAt}))
+
+	require.NoError(t, cache.DeleteAccounts(ctx, []int64{101, 102, 101, 0, -1}))
+	for _, id := range []string{"101", "102"} {
+		require.EqualValues(t, 0, rdb.Exists(ctx, schedulerAccountKey(id), schedulerAccountMetaKey(id), schedulerLastUsedKey(id)).Val())
+	}
+	require.EqualValues(t, 3, rdb.Exists(ctx, schedulerAccountKey("103"), schedulerAccountMetaKey("103"), schedulerLastUsedKey("103")).Val())
+
+	require.NoError(t, cache.DeleteAccount(ctx, 103))
+	require.EqualValues(t, 0, rdb.Exists(ctx, schedulerAccountKey("103"), schedulerAccountMetaKey("103"), schedulerLastUsedKey("103")).Val())
+}
+
 func TestBuildSchedulerMetadataAccount_KeepsModelRateLimits(t *testing.T) {
 	account := service.Account{
 		ID:       90,
@@ -733,10 +977,13 @@ func TestSchedulerCacheBucketRetirementFencesWritersAndReopen(t *testing.T) {
 	_, hit, err := cache.GetSnapshot(ctx, bucket)
 	require.NoError(t, err)
 	require.False(t, hit)
-	ids, err := cache.rdb.ZRange(ctx, schedulerSnapshotKey(bucket, activeVersion), 0, -1).Result()
+	retiredSnapshot, handled, oldHit, err := cache.getCompactSnapshot(ctx, bucket, activeVersion)
 	require.NoError(t, err)
-	require.Equal(t, []string{"4101"}, ids)
-	ttl, err := cache.rdb.TTL(ctx, schedulerSnapshotKey(bucket, activeVersion)).Result()
+	require.True(t, handled)
+	require.True(t, oldHit)
+	require.Len(t, retiredSnapshot, 1)
+	require.Equal(t, int64(4101), retiredSnapshot[0].ID)
+	ttl, err := cache.rdb.TTL(ctx, schedulerCompactSnapshotMetaKey(bucket, activeVersion)).Result()
 	require.NoError(t, err)
 	require.Positive(t, ttl)
 	require.LessOrEqual(t, ttl, time.Duration(snapshotGraceTTLSeconds)*time.Second)
@@ -1258,6 +1505,142 @@ func TestBuildSchedulerMetadataAccount_KeepsOpenAIPassthroughModelFilter(t *test
 	require.True(t, restored.IsOpenAIPassthroughModelFilterEnabled())
 	require.False(t, restored.IsModelSupported("gpt-6.1-sol"))
 	require.True(t, restored.IsModelSupported("qwen3.8-max"))
+}
+
+func TestSchedulerCacheOpenAICompactPassthroughModelFilter(t *testing.T) {
+	for _, path := range []string{"codec-bytes", "codec-string", "redis"} {
+		for _, accountKind := range []struct {
+			name           string
+			accountType    string
+			passthroughKey string
+		}{
+			{"apikey", service.AccountTypeAPIKey, "openai_passthrough"},
+			{"oauth", service.AccountTypeOAuth, "openai_passthrough"},
+			{"legacy-oauth", service.AccountTypeOAuth, "openai_oauth_passthrough"},
+		} {
+			for _, filter := range []struct {
+				name    string
+				value   any
+				enabled bool
+			}{
+				{"default", nil, false},
+				{"disabled", false, false},
+				{"enabled", true, true},
+			} {
+				t.Run(path+"/"+accountKind.name+"/"+filter.name, func(t *testing.T) {
+					account := service.Account{
+						ID: 8748, Platform: service.PlatformOpenAI, Type: accountKind.accountType,
+						Status: service.StatusActive, Schedulable: true,
+						Credentials: map[string]any{
+							"model_mapping": map[string]any{"qwen3.8-max": "upstream-only", "qwen3.8-*": "wildcard-target"},
+							"api_key":       "synthetic-key",
+							"access_token":  "synthetic-token",
+						},
+						Extra: map[string]any{accountKind.passthroughKey: true},
+					}
+					if filter.value != nil {
+						account.Extra["openai_passthrough_model_filter"] = filter.value
+					}
+					var restored []*service.Account
+					if path == "redis" {
+						ctx := context.Background()
+						cache := newSchedulerCacheUnit(t)
+						bucket := service.SchedulerBucket{
+							GroupID: 17, Platform: service.PlatformOpenAI, Mode: service.SchedulerModeSingle,
+							Capability: service.AccountInterfaceCapabilityOpenAIChat,
+						}
+						token, err := cache.CaptureBucketWriteToken(ctx, bucket)
+						require.NoError(t, err)
+						require.NoError(t, cache.SetSnapshot(ctx, bucket, token, []service.Account{account}))
+						version, err := cache.rdb.Get(ctx, schedulerBucketKey(schedulerActivePrefix, bucket)).Result()
+						require.NoError(t, err)
+						require.EqualValues(t, 1, cache.rdb.Exists(ctx, schedulerCompactSnapshotMetaKey(bucket, version)).Val())
+						require.EqualValues(t, 0, cache.rdb.Exists(ctx, schedulerSnapshotKey(bucket, version), schedulerAccountMetaKey("8748")).Val(),
+							"本回归必须读取 compact 热快照，而非普通账号投影")
+						reader := NewSchedulerCache(cache.rdb).(*schedulerCache)
+						var hit bool
+						restored, hit, err = reader.GetSnapshot(ctx, bucket)
+						require.NoError(t, err)
+						require.True(t, hit)
+						values, hit, err := reader.GetSnapshotValues(ctx, bucket)
+						require.NoError(t, err)
+						require.True(t, hit)
+						require.Len(t, values, 1)
+						require.Equal(t, account.Extra, values[0].Extra, "进程内热快照也保留透传配置")
+						require.Equal(t, !filter.enabled, values[0].IsModelSupported("gpt-6.1-sol"))
+					} else {
+						payload, err := encodeCompactOpenAIChunk([]service.Account{account})
+						require.NoError(t, err)
+						var wire any = payload
+						if path == "codec-string" {
+							wire = string(payload)
+						}
+						restored, err = decodeCompactOpenAIChunk(wire)
+						require.NoError(t, err)
+					}
+					require.Len(t, restored, 1)
+					got := restored[0]
+					require.Equal(t, !filter.enabled, got.IsModelSupported("gpt-6.1-sol"),
+						"透传默认忽略残留 mapping，只有显式筛选才拒绝白名单外模型")
+					require.True(t, got.IsModelSupported("qwen3.8-max"))
+					require.True(t, got.IsModelSupported("qwen3.8-plus"), "筛选支持 mapping 源模型通配符")
+					require.Equal(t, !filter.enabled, got.IsModelSupported("upstream-only"), "mapping 目标模型不授予访问权限")
+					require.True(t, got.IsOpenAIPassthroughEnabled())
+					require.Equal(t, filter.enabled, got.IsOpenAIPassthroughModelFilterEnabled())
+					require.Equal(t, account.Extra, got.Extra)
+					require.Equal(t, account.Credentials["model_mapping"], got.Credentials["model_mapping"])
+					require.NotContains(t, got.Credentials, "api_key")
+					require.NotContains(t, got.Credentials, "access_token")
+				})
+			}
+		}
+	}
+}
+
+func TestSchedulerCacheOpenAICompactRejectsLegacyPassthroughProjection(t *testing.T) {
+	ctx := context.Background()
+	cache := newSchedulerCacheUnit(t)
+	bucket := service.SchedulerBucket{
+		GroupID: 17, Platform: service.PlatformOpenAI, Mode: service.SchedulerModeSingle,
+		Capability: service.AccountInterfaceCapabilityOpenAIChat,
+	}
+	// v1 保留 mapping 却丢失透传开关，不能把旧缓存误当成关闭透传的新配置。
+	account := service.Account{
+		ID: 8748, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+		Credentials: map[string]any{"model_mapping": map[string]any{"qwen3.8-max": "qwen3.8-max"}},
+	}
+	token, err := cache.CaptureBucketWriteToken(ctx, bucket)
+	require.NoError(t, err)
+	require.NoError(t, cache.SetSnapshot(ctx, bucket, token, []service.Account{account}))
+	version, err := cache.rdb.Get(ctx, schedulerBucketKey(schedulerActivePrefix, bucket)).Result()
+	require.NoError(t, err)
+	meta := compactSnapshotMeta{Encoding: "openai_compact_v1", ChunkCount: 1, Count: 1}
+	payload, err := json.Marshal(meta)
+	require.NoError(t, err)
+	require.NoError(t, cache.rdb.Set(ctx, schedulerCompactSnapshotMetaKey(bucket, version), payload, schedulerAccountCacheTTL).Err())
+
+	reader := NewSchedulerCache(cache.rdb)
+	restored, hit, err := reader.GetSnapshot(ctx, bucket)
+	require.ErrorContains(t, err, "unexpected compact snapshot encoding: openai_compact_v1")
+	require.False(t, hit)
+	require.Nil(t, restored)
+
+	account.Extra = map[string]any{"openai_passthrough": true, "openai_passthrough_model_filter": true}
+	require.NoError(t, cache.SetSnapshot(ctx, bucket, token, []service.Account{account}))
+	version, err = cache.rdb.Get(ctx, schedulerBucketKey(schedulerActivePrefix, bucket)).Result()
+	require.NoError(t, err)
+	payload, err = cache.rdb.Get(ctx, schedulerCompactSnapshotMetaKey(bucket, version)).Bytes()
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(payload, &meta))
+	require.Equal(t, schedulerCompactSnapshotEncodingOpenAI, meta.Encoding)
+	restored, hit, err = reader.GetSnapshot(ctx, bucket)
+	require.NoError(t, err)
+	require.True(t, hit)
+	require.Len(t, restored, 1)
+	require.True(t, restored[0].IsOpenAIPassthroughEnabled())
+	require.True(t, restored[0].IsOpenAIPassthroughModelFilterEnabled())
+	require.True(t, restored[0].IsModelSupported("qwen3.8-max"))
+	require.False(t, restored[0].IsModelSupported("gpt-6.1-sol"))
 }
 
 // 调度投影必须保留账号的 RPM 配置。

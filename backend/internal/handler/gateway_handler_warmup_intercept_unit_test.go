@@ -60,6 +60,7 @@ func (f *fakeSchedulerCache) GetAccount(_ context.Context, id int64) (*service.A
 }
 func (f *fakeSchedulerCache) SetAccount(_ context.Context, _ *service.Account) error { return nil }
 func (f *fakeSchedulerCache) DeleteAccount(_ context.Context, _ int64) error         { return nil }
+func (f *fakeSchedulerCache) DeleteAccounts(_ context.Context, _ []int64) error      { return nil }
 func (f *fakeSchedulerCache) UpdateLastUsed(_ context.Context, _ map[int64]time.Time) error {
 	return nil
 }
@@ -152,16 +153,26 @@ func (f *fakeConcurrencyCache) GetAccountConcurrencyBatch(_ context.Context, acc
 	}
 	return result, nil
 }
+func (f *fakeConcurrencyCache) CleanupExpiredActiveAccountSlots(context.Context) error  { return nil }
 func (f *fakeConcurrencyCache) CleanupExpiredAccountSlots(context.Context, int64) error { return nil }
 func (f *fakeConcurrencyCache) CleanupExpiredAccountSlotKeys(context.Context) error     { return nil }
 func (f *fakeConcurrencyCache) CleanupStaleProcessSlots(context.Context, string) error  { return nil }
 
 func newTestGatewayHandler(t *testing.T, group *service.Group, accounts []*service.Account) (*GatewayHandler, func()) {
+	return newTestGatewayHandlerWithSessions(t, group, accounts, nil)
+}
+
+func newTestGatewayHandlerWithSessions(t *testing.T, group *service.Group, accounts []*service.Account, sessions service.SessionLimitCache) (*GatewayHandler, func()) {
 	t.Helper()
-	return newTestGatewayHandlerWithSchedulerCache(t, group, &fakeSchedulerCache{accounts: accounts})
+	return newTestGatewayHandlerWithSchedulerCacheAndSessions(t, group, &fakeSchedulerCache{accounts: accounts}, sessions)
 }
 
 func newTestGatewayHandlerWithSchedulerCache(t *testing.T, group *service.Group, schedulerCache service.SchedulerCache) (*GatewayHandler, func()) {
+	t.Helper()
+	return newTestGatewayHandlerWithSchedulerCacheAndSessions(t, group, schedulerCache, nil)
+}
+
+func newTestGatewayHandlerWithSchedulerCacheAndSessions(t *testing.T, group *service.Group, schedulerCache service.SchedulerCache, sessions service.SessionLimitCache) (*GatewayHandler, func()) {
 	t.Helper()
 
 	schedulerSnapshot := service.NewSchedulerSnapshotService(schedulerCache, nil, nil, nil, nil)
@@ -177,24 +188,24 @@ func newTestGatewayHandlerWithSchedulerCache(t *testing.T, group *service.Group,
 		nil, // cache (disable sticky)
 		nil, // cfg
 		schedulerSnapshot,
-		nil, // concurrencyService (disable load-aware; tryAcquire always acquired)
-		nil, // billingService
-		nil, // rateLimitService
-		nil, // billingCacheService
-		nil, // identityService
-		nil, // httpUpstream
-		nil, // deferredService
-		nil, // claudeTokenProvider
-		nil, // sessionLimitCache
-		nil, // rpmCache
-		nil, // digestStore
-		nil, // settingService
-		nil, // tlsFPProfileService
-		nil, // channelService
-		nil, // resolver
-		nil, // compositeResolver
-		nil, // balanceNotifyService
-		nil, // userPlatformQuotaRepo
+		nil,      // concurrencyService (disable load-aware; tryAcquire always acquired)
+		nil,      // billingService
+		nil,      // rateLimitService
+		nil,      // billingCacheService
+		nil,      // identityService
+		nil,      // httpUpstream
+		nil,      // deferredService
+		nil,      // claudeTokenProvider
+		sessions, // sessionLimitCache
+		nil,      // rpmCache
+		nil,      // digestStore
+		nil,      // settingService
+		nil,      // tlsFPProfileService
+		nil,      // channelService
+		nil,      // resolver
+		nil,      // compositeResolver
+		nil,      // balanceNotifyService
+		nil,      // userPlatformQuotaRepo
 	)
 
 	// RunModeSimple：跳过计费检查，避免引入 repo/cache 依赖。

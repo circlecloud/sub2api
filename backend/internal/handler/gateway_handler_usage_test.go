@@ -37,6 +37,7 @@ func TestUsageUnrestrictedIncludesWeeklyWindowStart(t *testing.T) {
 		nil,
 		nil,
 		nil,
+		gin.H{"multi_group_routing_enabled": true},
 	)
 
 	require.Equal(t, http.StatusOK, recorder.Code)
@@ -44,8 +45,10 @@ func TestUsageUnrestrictedIncludesWeeklyWindowStart(t *testing.T) {
 		Subscription struct {
 			WeeklyWindowStart *time.Time `json:"weekly_window_start"`
 		} `json:"subscription"`
+		MultiGroupRoutingEnabled bool `json:"multi_group_routing_enabled"`
 	}
 	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
 	require.NotNil(t, response.Subscription.WeeklyWindowStart)
 	require.True(t, weeklyWindowStart.Equal(*response.Subscription.WeeklyWindowStart))
+	require.True(t, response.MultiGroupRoutingEnabled)
 }

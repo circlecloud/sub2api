@@ -75,6 +75,30 @@ func TestOpenAIModelTransient_SuccessClearsStreakAndBlock(t *testing.T) {
 	assert.Zero(t, decision.Cooldown)
 }
 
+func TestOpenAIModelTransient_ClearAccountRemovesAllModelsOnlyForTargetAccount(t *testing.T) {
+	state := newOpenAIAccountModelTransientState(128)
+	now := time.Date(2026, 7, 10, 10, 0, 0, 0, time.UTC)
+	for _, item := range []struct {
+		accountID int64
+		model     string
+	}{
+		{accountID: 35, model: "gpt-5.5"},
+		{accountID: 35, model: "gpt-5.6-terra"},
+		{accountID: 47, model: "gpt-5.5"},
+	} {
+		state.recordFailure(item.accountID, item.model, now)
+		state.recordFailure(item.accountID, item.model, now.Add(time.Second))
+	}
+	require.Equal(t, 3, state.size())
+
+	state.clearAccount(35)
+
+	require.False(t, state.isBlocked(35, "gpt-5.5", now.Add(2*time.Second)))
+	require.False(t, state.isBlocked(35, "gpt-5.6-terra", now.Add(2*time.Second)))
+	require.True(t, state.isBlocked(47, "gpt-5.5", now.Add(2*time.Second)))
+	require.Equal(t, 1, state.size())
+}
+
 func TestOpenAIModelTransient_StaleStreakExpires(t *testing.T) {
 	state := newOpenAIAccountModelTransientState(128)
 	now := time.Date(2026, 7, 10, 10, 0, 0, 0, time.UTC)

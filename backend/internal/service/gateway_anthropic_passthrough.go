@@ -105,6 +105,10 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 			}
 			input.Body = input.Parsed.Body.Bytes()
 		}
+		proxyURL, err = s.ResolveAccountProxyURL(ctx, account, upstreamReq.URL.String())
+		if err != nil {
+			return nil, fmt.Errorf("resolve proxy: %w", err)
+		}
 
 		resp, err = s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
 		if err != nil {
@@ -126,6 +130,10 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 					Message:            safeErr,
 				})
 				return nil, &UpstreamFailoverError{
+					StatusCode:                http.StatusBadGateway,
+					ResponseBody:              gatewayTransportFailoverBody,
+					RetryableOnSameAccount:    true,
+					ProxyPoolTransportFailure: true,
 				}
 			}
 			return nil, s.handleUpstreamTransportError(ctx, c, account, err, OpsUpstreamErrorEvent{
@@ -799,7 +807,7 @@ func invalidNonStreamingJSONFailoverError(
 	if account != nil {
 		accountID = account.ID
 		accountName = account.Name
-		retryableOnSameAccount = account.IsPoolMode() && account.IsPoolModeRetryableStatus(statusCode)
+		retryableOnSameAccount = ShouldRetryFailoverOnSameAccount(account, statusCode)
 	}
 
 	logger.LegacyPrintf(

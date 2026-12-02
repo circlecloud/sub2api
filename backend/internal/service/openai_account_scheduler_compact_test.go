@@ -25,6 +25,7 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_CompactPrefersSupported
 			Schedulable: true,
 			Concurrency: 1,
 			Priority:    0,
+			GroupIDs:    []int64{groupID},
 			Extra:       map[string]any{}, // unknown
 		},
 		{
@@ -35,6 +36,7 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_CompactPrefersSupported
 			Schedulable: true,
 			Concurrency: 1,
 			Priority:    0,
+			GroupIDs:    []int64{groupID},
 			Extra:       map[string]any{"openai_compact_supported": true}, // tier=2
 		},
 	}
@@ -79,6 +81,7 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_CompactRejectsExplicitl
 			Schedulable: true,
 			Concurrency: 1,
 			Priority:    0,
+			GroupIDs:    []int64{groupID},
 			Extra:       map[string]any{"openai_compact_mode": OpenAICompactModeForceOff},
 		},
 		{
@@ -89,6 +92,7 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_CompactRejectsExplicitl
 			Schedulable: true,
 			Concurrency: 1,
 			Priority:    0,
+			GroupIDs:    []int64{groupID},
 			Extra:       map[string]any{"openai_compact_supported": false},
 		},
 	}
@@ -133,6 +137,10 @@ func newOpenAICompactionSchedulerTestService(accounts []Account, advanced bool) 
 
 func selectOpenAICompactionSchedulerTestAccount(t *testing.T, svc *OpenAIGatewayService, groupID int64, requireCompact bool) (*AccountSelectionResult, error) {
 	t.Helper()
+	requiredCapability := OpenAIEndpointCapabilityResponsesNative
+	if requireCompact {
+		requiredCapability = OpenAIEndpointCapabilityResponsesCompact
+	}
 	selection, _, err := svc.SelectAccountWithSchedulerForCapability(
 		context.Background(),
 		&groupID,
@@ -141,7 +149,7 @@ func selectOpenAICompactionSchedulerTestAccount(t *testing.T, svc *OpenAIGateway
 		"gpt-5.6-sol",
 		nil,
 		OpenAIUpstreamTransportAny,
-		OpenAIEndpointCapabilityResponses,
+		requiredCapability,
 		requireCompact,
 		false,
 		false,
@@ -301,7 +309,7 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_CompactRequiresResponse
 		"gpt-5.4",
 		nil,
 		OpenAIUpstreamTransportAny,
-		OpenAIEndpointCapabilityResponses,
+		OpenAIEndpointCapabilityResponsesCompact,
 		true,
 		false,
 		false,
@@ -388,6 +396,7 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_CompactFallsBackToUnkno
 			Schedulable: true,
 			Concurrency: 1,
 			Priority:    0,
+			GroupIDs:    []int64{groupID},
 			Extra:       map[string]any{"openai_compact_supported": false}, // tier=0
 		},
 		{
@@ -398,6 +407,7 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_CompactFallsBackToUnkno
 			Schedulable: true,
 			Concurrency: 1,
 			Priority:    0,
+			GroupIDs:    []int64{groupID},
 			Extra:       map[string]any{}, // unknown -> tier=1
 		},
 	}

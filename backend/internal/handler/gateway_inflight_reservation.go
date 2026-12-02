@@ -35,13 +35,48 @@ func tokenInflightEstimate(model string, body []byte) service.InflightEstimateRe
 
 func inflightNoop() {}
 
+type requestInflightReservationKey struct{}
+
+// requestInflightReservation 由 handler 串行更新；worker 只持有 context 中不可变的
+// 单次预留句柄。即使初始组是订阅组，也保留估算输入供后续余额组使用。
+type requestInflightReservation struct {
+	billing   *service.BillingCacheService
+	estimator inflightReservationEstimator
+	req       service.InflightEstimateRequest
+	current   *service.InflightReservation
+}
+
+func (r *requestInflightReservation) done() {
+	r.current.HandlerDone()
+}
+
+func refreshBillingGroupInflightReservation(c *gin.Context, apiKey *service.APIKey, subscription *service.UserSubscription) error {
+	state, _ := c.Request.Context().Value(requestInflightReservationKey{}).(*requestInflightReservation)
+	if state == nil {
+		return nil
+	}
+	// 仅归还 handler 引用：已提交的计费任务仍持有自己的旧组预留。
+	state.done()
+	state.current = nil
+	ctx := service.WithInflightReservation(c.Request.Context(), nil)
+	c.Request = c.Request.WithContext(ctx)
+	ctx, _, err := reserveInflightBalanceAttempt(ctx, state.billing, state.estimator, apiKey, subscription, state.req)
+	if err != nil {
+		return err
+	}
+	state.current = service.InflightReservationFromContext(ctx)
+	c.Request = c.Request.WithContext(ctx)
+	return nil
+}
+
 // reserveInflightBalance 在 CheckBillingEligibility 之后为余额模式请求登记在途预留。
 //
 // 成功时把预留句柄挂到 c.Request 的 context 上：之后通过 submit*UsageRecordTask 提交的
 // 计费任务会接管一个引用，直到余额缓存实际扣减后才释放。返回的 done 必须 defer 调用
 // （停止续期并归还 handler 引用；没有提交计费任务时即刻释放）。
-// 开关关闭、订阅模式、Redis 故障时返回 no-op（fail-open）；无法定价时默认 fail-open，
-// 配置 fail_closed_on_unpriced=true 时返回 ErrInsufficientBalance。
+// 开关关闭、订阅模式、Redis 故障时不预留（fail-open）；启用时保留请求级状态，
+// 供后续切组重新预留。无法定价时默认 fail-open，配置 fail_closed_on_unpriced=true
+// 时返回 ErrInsufficientBalance。
 func reserveInflightBalance(
 	c *gin.Context,
 	billing *service.BillingCacheService,
@@ -64,6 +99,25 @@ func reserveInflightBalance(
 // reserveInflightBalanceCtx 同 reserveInflightBalance，但返回携带预留句柄的新 context
 // （供 WebSocket 等自管 context 的路径）。
 func reserveInflightBalanceCtx(
+	ctx context.Context,
+	billing *service.BillingCacheService,
+	estimator inflightReservationEstimator,
+	apiKey *service.APIKey,
+	subscription *service.UserSubscription,
+	req service.InflightEstimateRequest,
+) (context.Context, func(), error) {
+	ctx, done, err := reserveInflightBalanceAttempt(ctx, billing, estimator, apiKey, subscription, req)
+	if err != nil || billing == nil || estimator == nil || apiKey == nil || apiKey.User == nil || !billing.InflightReservationEnabled() {
+		return ctx, done, err
+	}
+	state := &requestInflightReservation{
+		billing: billing, estimator: estimator, req: req,
+		current: service.InflightReservationFromContext(ctx),
+	}
+	return context.WithValue(ctx, requestInflightReservationKey{}, state), state.done, nil
+}
+
+func reserveInflightBalanceAttempt(
 	ctx context.Context,
 	billing *service.BillingCacheService,
 	estimator inflightReservationEstimator,

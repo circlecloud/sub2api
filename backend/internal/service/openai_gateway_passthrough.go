@@ -347,6 +347,11 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 
 	agentTaskRecoveryTried := false
 	compactModelFallbackRetried := false
+	if c != nil {
+		if value, exists := c.Get("openai_compact_stream_fallback_retried"); exists {
+			compactModelFallbackRetried, _ = value.(bool)
+		}
+	}
 	rejectedFieldRetryState := openAIResponsesRejectedFieldRetryStateForRequest(c, body)
 	var resp *http.Response
 	var usage *OpenAIUsage
@@ -1867,7 +1872,7 @@ func openAIStreamErrorEventShouldFailover(payload []byte, message string) bool {
 	switch openAIStreamFailedEventSemanticStatus(payload, message) {
 	case http.StatusForbidden:
 		return openAIStream403AccountFailure(payload, message)
-	case http.StatusUnauthorized, http.StatusTooManyRequests, 529:
+	case http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusTooManyRequests, 529:
 		return true
 	}
 	if isOpenAITransientProcessingError(http.StatusBadRequest, message, payload) {
@@ -2040,8 +2045,16 @@ func (s *OpenAIGatewayService) newOpenAIStreamFailoverErrorWithModel(
 	if len(payload) > 0 && account != nil {
 		failoverErr.StreamFailedFrame = &OpenAIStreamFailedFrame{Platform: account.Platform, Payload: payload, Message: message}
 	}
-	if failoverErr.IsCredentialFailure() || failoverErr.RequestScopedTransient {
-		return failoverErr
+	failoverErr.RequestScopedTransient = failoverErr.RequestScopedTransient || isOpenAIUpstreamCapacityShedEvent(payload)
+	if failoverErr.RequestScopedTransient {
+		failoverErr.RetryableOnSameAccount = !shouldDisable
+		failoverErr.ClientStatusCode = http.StatusServiceUnavailable
+		failoverErr.ClientMessage = message
+	}
+	// Preserve the generic JSON envelope for unclassified stream failures;
+	// typed access/capacity failures and image-specific 429s retain the payload.
+	if !failoverErr.IsCredentialFailure() && !failoverErr.RequestScopedTransient {
+		failoverErr.ResponseBody = body
 	}
 	// Preserve the existing generic envelope for unclassified stream failures;
 	// only typed access/capacity failures need the original payload downstream.

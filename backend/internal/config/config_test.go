@@ -695,6 +695,40 @@ func TestLoadDefaultOpenAIWSConfig(t *testing.T) {
 	if cfg.Gateway.OpenAIWS.MaxIngressConnectionsPerAPIKey != 64 {
 		t.Fatalf("Gateway.OpenAIWS.MaxIngressConnectionsPerAPIKey = %d, want 64", cfg.Gateway.OpenAIWS.MaxIngressConnectionsPerAPIKey)
 	}
+	if !cfg.Gateway.OpenAIWS.AccountWarmPool.Enabled {
+		t.Fatalf("Gateway.OpenAIWS.AccountWarmPool.Enabled = false, want true")
+	}
+	if cfg.Gateway.OpenAIWS.AccountWarmPool.BucketTargetSize != 10 {
+		t.Fatalf("Gateway.OpenAIWS.AccountWarmPool.BucketTargetSize = %d, want 10", cfg.Gateway.OpenAIWS.AccountWarmPool.BucketTargetSize)
+	}
+	if cfg.Gateway.OpenAIWS.AccountWarmPool.GlobalTargetSize != 30 {
+		t.Fatalf("Gateway.OpenAIWS.AccountWarmPool.GlobalTargetSize = %d, want 30", cfg.Gateway.OpenAIWS.AccountWarmPool.GlobalTargetSize)
+	}
+	if cfg.Gateway.OpenAIWS.AccountWarmPool.ProbeMaxCandidates != 24 {
+		t.Fatalf("Gateway.OpenAIWS.AccountWarmPool.ProbeMaxCandidates = %d, want 24", cfg.Gateway.OpenAIWS.AccountWarmPool.ProbeMaxCandidates)
+	}
+	if cfg.Gateway.OpenAIWS.AccountWarmPool.ReleaseInactiveStartupGroups {
+		t.Fatalf("Gateway.OpenAIWS.AccountWarmPool.ReleaseInactiveStartupGroups = true, want false")
+	}
+}
+
+func TestLoadOpenAIWarmPoolReleaseInactiveStartupGroupsFromEnv(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	t.Setenv("GATEWAY_OPENAI_WS_ACCOUNT_WARM_POOL_RELEASE_INACTIVE_STARTUP_GROUPS", "true")
+
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.True(t, cfg.Gateway.OpenAIWS.AccountWarmPool.ReleaseInactiveStartupGroups)
+}
+
+func TestLoadInvalidOpenAIWarmPoolConfigDisablesFeature(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	t.Setenv("GATEWAY_OPENAI_WS_ACCOUNT_WARM_POOL_ENABLED", "true")
+	t.Setenv("GATEWAY_OPENAI_WS_ACCOUNT_WARM_POOL_BUCKET_TARGET_SIZE", "0")
+
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.False(t, cfg.Gateway.OpenAIWS.AccountWarmPool.Enabled)
 }
 
 func TestLoadOpenAIWSClientFirstMessageTimeoutFromEnv(t *testing.T) {
@@ -788,6 +822,26 @@ func TestLoadDefaultOpenAIResponseHeaderTimeoutUnlimited(t *testing.T) {
 	cfg, err := Load()
 	require.NoError(t, err)
 	require.Equal(t, 0, cfg.Gateway.OpenAIResponseHeaderTimeout)
+}
+
+func TestLoadDefaultGatewayMaxBodySize(t *testing.T) {
+	resetViperWithJWTSecret(t)
+
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.EqualValues(t, 256*1024*1024, cfg.Gateway.MaxBodySize)
+}
+
+func TestLoadGatewayMaxBodySizeFromEnvOverridesDefault(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	t.Setenv("GATEWAY_MAX_BODY_SIZE", "1048576")
+	// TextMaxBodySize must remain within the overridden cross-field limit.
+	t.Setenv("GATEWAY_TEXT_MAX_BODY_SIZE", "524288")
+
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.EqualValues(t, 1024*1024, cfg.Gateway.MaxBodySize)
+	require.EqualValues(t, 512*1024, cfg.Gateway.TextMaxBodySize)
 }
 
 func TestLoadOpenAIResponseHeaderTimeoutFromEnv(t *testing.T) {

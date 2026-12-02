@@ -99,9 +99,10 @@ func TestProxyOpenAIWSHTTPBridgeTurnLaterTurnDoesNotFailOverAfterDownstreamOutpu
 	require.False(t, errors.As(err, &failoverErr))
 	require.Len(t, writes, 2)
 	require.Equal(t, "response.output_text.delta", gjson.GetBytes(writes[0], "type").String())
-	// P0.1: after downstream output, retain the upstream error and synthesize
-	// the official Responses terminal so Codex clients do not see a bare error
-	// followed by a closed stream.
+	// 下游已有语义输出时不可再 failover；裸 error 必须转换为正式
+	// response.failed 终止事件，避免 Codex 收到 error 后直接断流。
+	// After downstream output, retain the upstream error and synthesize the
+	// official Responses terminal so clients do not see a bare error followed by a closed stream.
 	require.Equal(t, "response.failed", gjson.GetBytes(writes[1], "type").String())
 }
 

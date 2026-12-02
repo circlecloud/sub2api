@@ -1,6 +1,12 @@
 package routes
 
 import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"strings"
 
@@ -14,6 +20,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 // RegisterGatewayRoutes 注册 API 网关路由（Claude/OpenAI/Gemini 兼容）
@@ -70,6 +77,10 @@ func RegisterGatewayRoutes(
 		return domain.UsesOpenAIGateway(getGroupPlatform(c))
 	}
 	countTokensHandler := func(c *gin.Context) {
+		preferRouteGroupForRequestModel(c, h.Gateway)
+		if c.IsAborted() {
+			return
+		}
 		switch platform := getGroupPlatform(c); {
 		case platform == service.PlatformGrok:
 			h.OpenAIGateway.GrokCountTokens(c)
@@ -77,6 +88,13 @@ func RegisterGatewayRoutes(
 			h.OpenAIGateway.CountTokens(c)
 		default:
 			h.Gateway.CountTokens(c)
+		}
+	}
+	// /v1/messages and its bare /messages alias: auto-route based on group platform
+	messagesHandler := func(c *gin.Context) {
+		preferRouteGroupForRequestModel(c, h.Gateway)
+		if c.IsAborted() {
+			return
 		}
 	}
 	codexModelsHandler := func(c *gin.Context) {
@@ -99,6 +117,18 @@ func RegisterGatewayRoutes(
 		case service.PlatformGrok:
 			h.OpenAIGateway.GrokImages(c)
 		default:
+			writeImagesUnsupported(c)
+		}
+	}
+	asyncImagesHandler := func(c *gin.Context) {
+		preferRouteGroupForOpenAIImagesRequest(c, h.Gateway)
+		if c.IsAborted() {
+			return
+		}
+		h.AsyncImage.Submit(c)
+	}
+	imagesPreuploadsHandler := func(c *gin.Context) {
+		if getGroupPlatform(c) != service.PlatformOpenAI {
 			service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalFeatureGate)
 			c.JSON(http.StatusNotFound, gin.H{
 				"error": gin.H{
@@ -106,7 +136,9 @@ func RegisterGatewayRoutes(
 					"message": "Images API is not supported for this platform",
 				},
 			})
+			return
 		}
+		h.OpenAIGateway.ImagesPreuploads(c)
 	}
 	videoGenerationHandler := func(c *gin.Context) {
 		// Video status/content lookups below already allow Composite groups; keep
@@ -194,7 +226,23 @@ func RegisterGatewayRoutes(
 			next(c)
 		}
 	}
-
+	liveCreateHandler := func(c *gin.Context) {
+		preferRouteGroupForOpenAILiveRequest(c, h.Gateway)
+		if c.IsAborted() {
+			return
+		}
+		if !middleware.EnforceSelectedBillingGroupModelAllowlist(c) {
+			return
+		}
+		h.OpenAIGateway.Live(c)
+	}
+	liveSidebandHandler := func(c *gin.Context) {
+		preferRouteGroupForOpenAILiveSideband(c, h.OpenAIGateway)
+		if !middleware.EnforceSelectedBillingGroupModelAllowlist(c) {
+			return
+		}
+		h.OpenAIGateway.LiveSideband(c)
+	}
 	// API网关（Claude API兼容）
 	gateway := r.Group("/v1")
 	gateway.Use(groupBodyLimit)
@@ -203,6 +251,7 @@ func RegisterGatewayRoutes(
 	gateway.Use(endpointNorm)
 	gateway.Use(gin.HandlerFunc(apiKeyAuth))
 	gateway.GET("/sub2api/billing", h.Gateway.KeyBillingInfo)
+	gateway.Use(jsonBodyGuard)
 	gateway.Use(groupModelAllowlist)
 	gateway.Use(rejectConflictingFields)
 	gateway.Use(compositeTarget)
@@ -228,8 +277,8 @@ func RegisterGatewayRoutes(
 		// Single-model discovery never selects the Codex client_version manifest.
 		gateway.GET("/models/:model", h.Gateway.Models)
 		gateway.GET("/usage", h.Gateway.Usage)
-		gateway.POST("/live", h.OpenAIGateway.Live)
-		gateway.GET("/live/:call_id", h.OpenAIGateway.LiveSideband)
+		gateway.POST("/live", liveCreateHandler)
+		gateway.GET("/live/:call_id", liveSidebandHandler)
 		// OpenAI Responses API: auto-route based on group platform
 		gateway.POST("/responses", func(c *gin.Context) {
 			if isOpenAIResponsesCompatibleGatewayPlatform(c) {
@@ -258,6 +307,7 @@ func RegisterGatewayRoutes(
 			h.Gateway.ChatCompletions(c)
 		})
 		gateway.POST("/embeddings", func(c *gin.Context) {
+			preferRouteGroupForPlatform(c, service.PlatformOpenAI)
 			if !isOpenAIOnlyEndpointGatewayPlatform(c) {
 				service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalFeatureGate)
 				c.JSON(http.StatusNotFound, gin.H{
@@ -270,11 +320,44 @@ func RegisterGatewayRoutes(
 			}
 			h.OpenAIGateway.Embeddings(c)
 		})
-		gateway.POST("/images/generations", imagesHandler)
-		gateway.POST("/images/edits", imagesHandler)
-		gateway.POST("/images/generations/async", h.AsyncImage.Submit)
-		gateway.POST("/images/edits/async", h.AsyncImage.Submit)
+		gateway.POST("/files", filesBodyLimit, func(c *gin.Context) {
+			preferRouteGroupForPlatform(c, service.PlatformOpenAI)
+			if getGroupPlatform(c) != service.PlatformOpenAI {
+				service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalFeatureGate)
+				c.JSON(http.StatusNotFound, gin.H{
+					"error": gin.H{
+						"type":    "not_found_error",
+						"message": "Files API is not supported for this platform",
+					},
+				})
+				return
+			}
+			h.OpenAIGateway.Files(c)
+		})
+		gateway.POST("/images/generations", func(c *gin.Context) {
+			preferRouteGroupForOpenAIImagesRequest(c, h.Gateway)
+			if c.IsAborted() {
+				return
+			}
+			imagesHandler(c)
+		})
+		gateway.POST("/images/edits", func(c *gin.Context) {
+			preferRouteGroupForOpenAIImagesRequest(c, h.Gateway)
+			if c.IsAborted() {
+				return
+			}
+			imagesHandler(c)
+		})
+		gateway.POST("/images/generations/async", asyncImagesHandler)
+		gateway.POST("/images/edits/async", asyncImagesHandler)
 		gateway.GET("/images/tasks/:task_id", h.AsyncImage.Get)
+		gateway.POST("/images/preuploads", func(c *gin.Context) {
+			preferRouteGroupForRequestModel(c, h.Gateway)
+			if c.IsAborted() {
+				return
+			}
+			imagesPreuploadsHandler(c)
+		})
 		gateway.POST("/images/batches", h.BatchImage.Submit)
 		gateway.GET("/images/batches", h.BatchImage.List)
 		gateway.GET("/images/batches/models", h.BatchImage.Models)
@@ -372,7 +455,7 @@ func RegisterGatewayRoutes(
 		gemini.GET("/models", h.Gateway.GeminiV1BetaListModels)
 		gemini.GET("/models/:model", h.Gateway.GeminiV1BetaGetModel)
 		// Gin treats ":" as a param marker, but Gemini uses "{model}:{action}" in the same segment.
-		gemini.POST("/models/*modelAction", h.Gateway.GeminiV1BetaModels)
+		gemini.POST("/models/*modelAction", geminiGenerationHandler)
 		// 显式上下文缓存：网关自管资源 ID 与账号绑定，list/get 只读本地记录。
 		gemini.POST("/cachedContents", h.Gateway.GeminiCachedContentsCreate)
 		gemini.GET("/cachedContents", h.Gateway.GeminiCachedContentsList)
@@ -392,7 +475,7 @@ func RegisterGatewayRoutes(
 	// 根路径别名共用中间件链：白名单准入在 apiKeyAuth 之后、compositeTarget
 	// 之前，避免逐条路由手工维护链导致漏挂。
 	rootRoute := func(method, path string, limit gin.HandlerFunc, handler gin.HandlerFunc) {
-		r.Handle(method, path, limit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), groupModelAllowlist, rejectConflictingFields, compositeTarget, requireGroupAnthropic, handler)
+		r.Handle(method, path, limit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), jsonBodyGuard, groupModelAllowlist, rejectConflictingFields, compositeTarget, requireGroupAnthropic, handler)
 	}
 	for _, prefix := range []string{"/api/v3", "/v3", "/v1", ""} {
 		rootRoute(http.MethodPost, prefix+"/contents/generations/tasks", bodyLimit, h.OpenAIGateway.SeedanceTasks)
@@ -409,10 +492,10 @@ func RegisterGatewayRoutes(
 	rootRoute(http.MethodGet, "/models/:model", bodyLimit, h.Gateway.Models)
 	rootRoute(http.MethodPost, "/messages/count_tokens", bodyLimit, countTokensHandler)
 	codexDirect := r.Group("/backend-api/codex")
-	codexDirect.Use(groupBodyLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), groupModelAllowlist, rejectConflictingFields, compositeTarget, requireGroupAnthropic)
+	codexDirect.Use(groupBodyLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), jsonBodyGuard, groupModelAllowlist, rejectConflictingFields, compositeTarget, requireGroupAnthropic)
 	{
-		codexDirect.POST("/realtime/calls", h.OpenAIGateway.Live)
-		codexDirect.GET("/:call_id", h.OpenAIGateway.LiveSideband)
+		codexDirect.POST("/realtime/calls", liveCreateHandler)
+		codexDirect.GET("/:call_id", liveSidebandHandler)
 		codexDirect.POST("/responses", responsesHandler)
 		codexDirect.POST("/responses/*subpath", guardResponsesSubpath(responsesHandler))
 		codexDirect.POST("/alpha/search", h.OpenAIGateway.AlphaSearch)
@@ -442,11 +525,30 @@ func RegisterGatewayRoutes(
 		}
 		h.OpenAIGateway.Embeddings(c)
 	})
-	rootRoute(http.MethodPost, "/images/generations", bodyLimit, imagesHandler)
-	rootRoute(http.MethodPost, "/images/edits", bodyLimit, imagesHandler)
-	rootRoute(http.MethodPost, "/images/generations/async", bodyLimit, h.AsyncImage.Submit)
-	rootRoute(http.MethodPost, "/images/edits/async", bodyLimit, h.AsyncImage.Submit)
+	rootRoute(http.MethodPost, "/images/generations", bodyLimit, func(c *gin.Context) {
+		preferRouteGroupForOpenAIImagesRequest(c, h.Gateway)
+		if c.IsAborted() {
+			return
+		}
+		imagesHandler(c)
+	})
+	rootRoute(http.MethodPost, "/images/edits", bodyLimit, func(c *gin.Context) {
+		preferRouteGroupForOpenAIImagesRequest(c, h.Gateway)
+		if c.IsAborted() {
+			return
+		}
+		imagesHandler(c)
+	})
+	rootRoute(http.MethodPost, "/images/generations/async", bodyLimit, asyncImagesHandler)
+	rootRoute(http.MethodPost, "/images/edits/async", bodyLimit, asyncImagesHandler)
 	rootRoute(http.MethodGet, "/images/tasks/:task_id", bodyLimit, h.AsyncImage.Get)
+	rootRoute(http.MethodPost, "/images/preuploads", bodyLimit, func(c *gin.Context) {
+		preferRouteGroupForRequestModel(c, h.Gateway)
+		if c.IsAborted() {
+			return
+		}
+		imagesPreuploadsHandler(c)
+	})
 	rootRoute(http.MethodPost, "/videos", bodyLimit, videoGenerationHandler)
 	rootRoute(http.MethodPost, "/videos/generations", bodyLimit, videoGenerationHandler)
 	rootRoute(http.MethodPost, "/videos/edits", bodyLimit, videoEditHandler)
@@ -522,6 +624,7 @@ func RegisterGatewayRoutes(
 	antigravityV1.Use(endpointNorm)
 	antigravityV1.Use(middleware.ForcePlatform(service.PlatformAntigravity))
 	antigravityV1.Use(gin.HandlerFunc(apiKeyAuth))
+	antigravityV1.Use(jsonBodyGuard)
 	antigravityV1.Use(groupModelAllowlist)
 	antigravityV1.Use(rejectConflictingFields)
 	antigravityV1.Use(requireGroupAnthropic)
@@ -539,6 +642,7 @@ func RegisterGatewayRoutes(
 	antigravityV1Beta.Use(endpointNorm)
 	antigravityV1Beta.Use(middleware.ForcePlatform(service.PlatformAntigravity))
 	antigravityV1Beta.Use(middleware.APIKeyAuthWithSubscriptionGoogle(apiKeyService, subscriptionService, cfg))
+	antigravityV1Beta.Use(jsonBodyGuard)
 	antigravityV1Beta.Use(groupModelAllowlist)
 	antigravityV1Beta.Use(rejectConflictingFields)
 	antigravityV1Beta.Use(requireGroupGoogle)
@@ -564,6 +668,229 @@ func dispatchCodexModelsGateway(c *gin.Context, openAIHandler, generatedHandler 
 	generatedHandler(c)
 }
 
+func preferRouteGroupForRequestModel(c *gin.Context, gatewayHandler *handler.GatewayHandler) {
+	preferRouteGroupForExtractedModel(c, gatewayHandler, "", func(contentType string, body []byte) (string, error) {
+		return strings.TrimSpace(gjson.GetBytes(body, "model").String()), nil
+	})
+}
+
+func preferRouteGroupForOpenAIImagesRequest(c *gin.Context, gatewayHandler *handler.GatewayHandler) {
+	preferRouteGroupForExtractedModel(c, gatewayHandler, service.DefaultOpenAIImageGenerationModel, service.ExtractOpenAIImagesRequestModel)
+}
+
+func preferRouteGroupForOpenAILiveRequest(c *gin.Context, gatewayHandler *handler.GatewayHandler) {
+	if c == nil || c.Request == nil || c.Request.Body == nil {
+		return
+	}
+	candidates, ok := middleware.GetBillingGroupCandidatesFromContext(c)
+	if !ok {
+		return
+	}
+	candidates = openAILiveRouteGroupCandidates(candidates)
+	if len(candidates) == 0 {
+		return
+	}
+	if err := middleware.ValidateLiveRequestJSON(c); err != nil {
+		middleware.AbortWithGatewayJSONError(c, err)
+		return
+	}
+	body, readErr := pkghttputil.PeekRequestBodyWithPrealloc(c.Request)
+	if readErr != nil {
+		middleware.AbortWithGatewayJSONError(c, readErr)
+		return
+	}
+	model, extractErr := extractOpenAILiveRequestModel(c.GetHeader("Content-Type"), body, c.Request.Context())
+	if extractErr != nil {
+		middleware.AbortWithGatewayJSONError(c, extractErr)
+		return
+	}
+	selection := candidates[0]
+	if strings.TrimSpace(model) != "" {
+		selection = selectRouteGroupForRequestModel(c.Request.Context(), gatewayHandler, candidates, model)
+	}
+	applyRouteGroupSelection(c, selection)
+}
+
+func preferRouteGroupForOpenAILiveSideband(c *gin.Context, gatewayHandler *handler.OpenAIGatewayHandler) {
+	if c == nil || gatewayHandler == nil {
+		return
+	}
+	groupID, ok := gatewayHandler.ResolveLiveSidebandGroupID(c)
+	if !ok {
+		return
+	}
+	candidates, ok := middleware.GetBillingGroupCandidatesFromContext(c)
+	if !ok {
+		return
+	}
+	for _, candidate := range openAILiveRouteGroupCandidates(candidates) {
+		if candidate.Group.ID == groupID {
+			applyRouteGroupSelection(c, candidate)
+			return
+		}
+	}
+}
+
+func openAILiveRouteGroupCandidates(candidates []*service.APIKeyGroupSelection) []*service.APIKeyGroupSelection {
+	liveCandidates := make([]*service.APIKeyGroupSelection, 0, len(candidates))
+	for _, candidate := range candidates {
+		if candidate == nil || candidate.Group == nil || !candidate.Group.IsActive() {
+			continue
+		}
+		if candidate.Group.Platform != service.PlatformOpenAI || !candidate.Group.AllowLive {
+			continue
+		}
+		liveCandidates = append(liveCandidates, candidate)
+	}
+	return liveCandidates
+}
+
+func extractOpenAILiveRequestModel(contentType string, body []byte, contexts ...context.Context) (string, error) {
+	mediaType, params, err := mime.ParseMediaType(strings.TrimSpace(contentType))
+	if err != nil || !strings.EqualFold(mediaType, "multipart/form-data") {
+		return strings.TrimSpace(gjson.GetBytes(body, "session.model").String()), nil
+	}
+	boundary := strings.TrimSpace(params["boundary"])
+	if boundary == "" {
+		return "", nil
+	}
+	reader := multipart.NewReader(bytes.NewReader(body), boundary)
+	for {
+		part, err := reader.NextPart()
+		if errors.Is(err, io.EOF) {
+			return "", nil
+		}
+		if err != nil {
+			return "", err
+		}
+		if part.FormName() != "session" || part.FileName() != "" {
+			continue
+		}
+		ctx := context.Background()
+		if len(contexts) > 0 && contexts[0] != nil {
+			ctx = contexts[0]
+		}
+		ctx, release := pkghttputil.WithRequestBodyMemoryScope(ctx)
+		defer release()
+		request, err := http.NewRequestWithContext(ctx, http.MethodPost, "/", part)
+		if err != nil {
+			return "", err
+		}
+		data, err := pkghttputil.ReadRequestBodyWithPrealloc(request)
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimSpace(gjson.GetBytes(data, "model").String()), nil
+	}
+}
+
+func preferRouteGroupForExtractedModel(
+	c *gin.Context,
+	gatewayHandler *handler.GatewayHandler,
+	defaultModel string,
+	extractModel func(contentType string, body []byte) (string, error),
+) {
+	if c == nil || c.Request == nil || c.Request.Body == nil || extractModel == nil {
+		return
+	}
+	body, readErr := pkghttputil.PeekRequestBodyWithPrealloc(c.Request)
+	if readErr != nil {
+		middleware.AbortWithGatewayJSONError(c, readErr)
+		return
+	}
+	if err := middleware.ValidateGatewayJSONBody(c, body); err != nil {
+		middleware.AbortWithGatewayJSONError(c, err)
+		return
+	}
+	model := strings.TrimSpace(defaultModel)
+	extractedModel, extractErr := extractModel(c.GetHeader("Content-Type"), body)
+	if extractErr != nil {
+		middleware.AbortWithGatewayJSONError(c, extractErr)
+		return
+	}
+	if strings.TrimSpace(extractedModel) != "" {
+		model = strings.TrimSpace(extractedModel)
+	}
+	if model == "" {
+		return
+	}
+	candidates, ok := middleware.GetBillingGroupCandidatesFromContext(c)
+	if !ok || len(candidates) == 0 {
+		return
+	}
+	if original, captured := handler.CompositePlatformRequestModel(c); captured {
+		model = original
+		if selection, handled := selectCompositeGenerationGroup(c, candidates, model); handled {
+			applyRouteGroupSelection(c, selection)
+			return
+		}
+	}
+	applyRouteGroupSelection(c, selectRouteGroupForRequestModel(c.Request.Context(), gatewayHandler, candidates, model))
+}
+
+func selectRouteGroupForRequestModel(ctx context.Context, gatewayHandler *handler.GatewayHandler, candidates []*service.APIKeyGroupSelection, model string) *service.APIKeyGroupSelection {
+	if len(candidates) == 0 {
+		return nil
+	}
+	if gatewayHandler != nil {
+		groups := make([]*service.Group, 0, len(candidates))
+		for _, candidate := range candidates {
+			if candidate == nil || candidate.Group == nil || candidate.Group.ID <= 0 {
+				continue
+			}
+			groups = append(groups, candidate.Group)
+		}
+		if selectedGroup := gatewayHandler.SelectFirstRouteGroupSupportingModel(ctx, groups, model); selectedGroup != nil {
+			for _, candidate := range candidates {
+				if candidate != nil && candidate.Group == selectedGroup {
+					return candidate
+				}
+			}
+		}
+	}
+	if isOpenAIModelID(model) {
+		for _, candidate := range candidates {
+			if candidate != nil && candidate.Group != nil && candidate.Group.Platform == service.PlatformOpenAI {
+				return candidate
+			}
+		}
+	}
+	if isClaudeModelID(model) {
+		for _, candidate := range candidates {
+			if candidate != nil && candidate.Group != nil && supportsClaudeRequestInterface(candidate.Group.Platform) {
+				return candidate
+			}
+		}
+	}
+	return candidates[0]
+}
+
+func isOpenAIModelID(model string) bool {
+	model = strings.ToLower(strings.TrimSpace(model))
+	return strings.HasPrefix(model, "gpt-") ||
+		strings.HasPrefix(model, "o1") ||
+		strings.HasPrefix(model, "o3") ||
+		strings.HasPrefix(model, "o4") ||
+		strings.HasPrefix(model, "text-") ||
+		strings.HasPrefix(model, "dall-e") ||
+		strings.HasPrefix(model, "tts-") ||
+		strings.HasPrefix(model, "whisper") ||
+		strings.HasPrefix(model, "omni-")
+}
+
+func isClaudeModelID(model string) bool {
+	model = strings.ToLower(strings.TrimSpace(model))
+	return strings.HasPrefix(model, "claude-")
+}
+
+func supportsClaudeRequestInterface(platform string) bool {
+	switch platform {
+	case service.PlatformAnthropic, service.PlatformKiro, service.PlatformAntigravity:
+		return true
+	default:
+		return false
+	}
+}
 // getGroupPlatform extracts the group platform from the API Key stored in context.
 func getGroupPlatform(c *gin.Context) string {
 	apiKey, ok := middleware.GetAPIKeyFromContext(c)
@@ -602,6 +929,11 @@ func compositeTargetPlatformMiddleware(resolver *service.CompositeRouteResolver)
 			return
 		}
 
+		if err := middleware.ValidateGatewayJSONBody(c, body); err != nil {
+			middleware.AbortWithGatewayJSONError(c, err)
+			return
+		}
+
 		// Live 入口按 session.model 分发并改写（与白名单准入、Live handler 的
 		// 解析保持一致），避免顶层 model 别名与 session 模型不一致时改错对象。
 		routePath := c.FullPath()
@@ -625,10 +957,19 @@ func compositeTargetPlatformMiddleware(resolver *service.CompositeRouteResolver)
 				c.Request = c.Request.WithContext(service.WithCompositeRouteDecision(c.Request.Context(), decision))
 				if upstreamModel := strings.TrimSpace(decision.UpstreamModel); upstreamModel != "" && upstreamModel != model && gjson.ValidBytes(body) {
 					if _, modelPath := requestmodel.JSONModelPathForRoute(routePath, body); modelPath != "" {
-						body = service.RewriteCompositeRequestModel(body, modelPath, upstreamModel)
+						rewritten, rewriteErr := sjson.SetBytes(body, modelPath, upstreamModel)
+						if rewriteErr != nil {
+							c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": gin.H{"type": "server_error", "message": "Failed to apply composite model route"}})
+							return
+						}
+						body = service.RewriteCompositeRequestModel(rewritten, modelPath, upstreamModel)
 					}
 				}
 			}
+		}
+		if err := middleware.ValidateGatewayJSONBody(c, body); err != nil {
+			middleware.AbortWithGatewayJSONError(c, err)
+			return
 		}
 		requestmodel.ResetRequestBody(c.Request, body)
 		c.Next()
@@ -717,4 +1058,39 @@ func compositeRouteEndpointForPath(path string) string {
 	default:
 		return service.CompositeRouteEndpointAny
 	}
+}
+
+func compositeGenerationRequest(c *gin.Context) bool {
+	if c == nil || c.Request == nil || c.Request.Method != http.MethodPost || middleware.HasForcePlatform(c) {
+		return false
+	}
+	path := c.Request.URL.Path
+	if strings.HasSuffix(path, "/messages") || strings.HasSuffix(path, "/chat/completions") || strings.HasSuffix(path, "/responses") || strings.HasSuffix(path, "/responses/compact") {
+		return true
+	}
+	return strings.Contains(path, "/v1beta/models/") && (strings.HasSuffix(path, ":generateContent") || strings.HasSuffix(path, ":streamGenerateContent"))
+}
+
+func captureCompositeGenerationRequest(c *gin.Context, endpoint string) bool {
+	if !compositeGenerationRequest(c) {
+		return true
+	}
+	body, err := pkghttputil.PeekRequestBodyWithPrealloc(c.Request)
+	if err != nil {
+		if middleware.RejectRequestBodyReadError(c, "middleware.composite_route", err) {
+			return false
+		}
+		middleware.AbortWithRequestBodyReadFailure(c, "middleware.composite_route", err)
+		return false
+	}
+	if err := middleware.ValidateGatewayJSONBody(c, body); err != nil {
+		middleware.AbortWithGatewayJSONError(c, err)
+		return false
+	}
+	model := requestmodel.FromBodyForRoute(c.FullPath(), c.GetHeader("Content-Type"), body)
+	if endpoint == service.CompositeRouteEndpointGemini {
+		model = compositeGeminiModelFromParams(c)
+	}
+	handler.CaptureCompositePlatformRequest(c, endpoint, model, body)
+	return !c.IsAborted()
 }

@@ -229,6 +229,36 @@ func summarizeOpenAIWSErrorEventFieldsFromRaw(codeRaw, errTypeRaw, errMessageRaw
 	return code, errType, errMessage
 }
 
+func normalizeOpenAIWSResponseCompletedError(message []byte) []byte {
+	if len(message) == 0 {
+		return message
+	}
+	codeRaw, errTypeRaw, errMessageRaw := parseOpenAIWSErrorEventFields(message)
+	if strings.TrimSpace(errMessageRaw) == "" {
+		return message
+	}
+	responseID := extractOpenAIResponseIDFromJSONBytes(message)
+	if responseID == "" {
+		responseID = strings.TrimSpace(gjson.GetBytes(message, "response.id").String())
+	}
+	payload := gin.H{
+		"type": "response.completed",
+		"response": gin.H{
+			"id":     responseID,
+			"status": "failed",
+			"error": gin.H{
+				"type":    strings.TrimSpace(errTypeRaw),
+				"code":    strings.TrimSpace(codeRaw),
+				"message": strings.TrimSpace(errMessageRaw),
+			},
+		},
+	}
+	if rebuilt, err := json.Marshal(payload); err == nil {
+		return rebuilt
+	}
+	return message
+}
+
 func summarizeOpenAIWSErrorEventFields(message []byte) (code string, errType string, errMessage string) {
 	if len(message) == 0 {
 		return "-", "-", "-"
@@ -655,6 +685,55 @@ func summarizeOpenAIWSDialError(err error) (
 	dialClass = normalizeOpenAIWSLogValue(classifyOpenAIWSDialError(err))
 	closeStatus, closeReason = summarizeOpenAIWSReadCloseError(unwrapOpenAIWSDialBaseError(err))
 	return
+}
+
+// IsOpenAIWSTransportFailure reports only failures on the upstream websocket
+// network path. Client input/policy errors, local scheduling errors, client
+// disconnects, idle timeouts, lease loss, and session preemption are excluded.
+func IsOpenAIWSTransportFailure(err error) bool {
+	if err == nil || IsOpenAIWSSessionPreemptedError(err) || errors.Is(err, context.Canceled) || errors.Is(err, ErrOpenAIWSIngressLeaseLost) {
+		return false
+	}
+	var failoverErr *UpstreamFailoverError
+	if errors.As(err, &failoverErr) && failoverErr != nil {
+		return failoverErr.ProxyPoolTransportFailure
+	}
+	var turnErr *openAIWSIngressTurnError
+	if errors.As(err, &turnErr) && turnErr != nil {
+		switch turnErr.stage {
+		case "write_upstream", "read_upstream":
+			return isOpenAIWSNetworkTransportError(turnErr.cause, true)
+		default:
+			return false
+		}
+	}
+	var dialErr *openAIWSDialError
+	if errors.As(err, &dialErr) && dialErr != nil {
+		// A non-zero HTTP status means the upstream handshake completed and was
+		// rejected; it is an upstream response, not a transport failure.
+		if dialErr.StatusCode != 0 {
+			return false
+		}
+		return isOpenAIWSNetworkTransportError(dialErr.Err, true)
+	}
+	return isOpenAIWSNetworkTransportError(err, false)
+}
+
+// OpenAIWSResponseBody returns a copy of the bounded upstream handshake body
+// carried by a failover or dial error. It is intended for diagnostics only.
+func OpenAIWSResponseBody(err error) []byte {
+	if err == nil {
+		return nil
+	}
+	var failoverErr *UpstreamFailoverError
+	if errors.As(err, &failoverErr) && failoverErr != nil && len(failoverErr.ResponseBody) > 0 {
+		return append([]byte(nil), failoverErr.ResponseBody...)
+	}
+	var dialErr *openAIWSDialError
+	if errors.As(err, &dialErr) && dialErr != nil && len(dialErr.ResponseBody) > 0 {
+		return append([]byte(nil), dialErr.ResponseBody...)
+	}
+	return nil
 }
 
 func isOpenAIWSClientDisconnectError(err error) bool {

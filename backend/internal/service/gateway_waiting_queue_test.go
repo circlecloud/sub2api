@@ -105,13 +105,13 @@ func TestCalculateMaxWait_Scenarios(t *testing.T) {
 		concurrency int
 		expected    int
 	}{
-		{5, 25},    // 5 + 20
-		{10, 30},   // 10 + 20
-		{1, 21},    // 1 + 20
-		{0, 21},    // min(1) + 20
-		{-1, 21},   // min(1) + 20
-		{-10, 21},  // min(1) + 20
-		{100, 120}, // 100 + 20
+		{5, 5},
+		{10, 10},
+		{1, 1},
+		{0, 1},
+		{-1, 1},
+		{-10, 1},
+		{100, 100},
 	}
 	for _, tt := range tests {
 		result := CalculateMaxWait(tt.concurrency)

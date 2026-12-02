@@ -427,6 +427,87 @@ func TestReleaseUsageBillingBatchImageBalance_ReturnsFrozenToAvailable(t *testin
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
+func TestApplyUsageBillingBatchSubscriptions_ReturnsSequentialUsage(t *testing.T) {
+	ctx := context.Background()
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	first, second := int64(10), int64(20)
+	cmds := []*service.UsageBillingCommand{
+		{SubscriptionID: &second, SubscriptionCost: 0.00000001},
+		{SubscriptionID: &first, SubscriptionCost: 0.1},
+		{SubscriptionID: &second, SubscriptionCost: 0.00000002},
+		{SubscriptionID: &first, SubscriptionCost: 100},
+		{SubscriptionID: &first},
+		{BalanceCost: 1},
+		{SubscriptionID: &first, SubscriptionCost: 0.2},
+		{SubscriptionID: &first, SubscriptionCost: -1},
+	}
+	applied := []bool{true, true, true, false, true, true, true, true}
+	outcomes := make([]service.UsageBillingBatchOutcome, len(cmds))
+	for i := range outcomes {
+		outcomes[i].Result = &service.UsageBillingApplyResult{Applied: applied[i]}
+	}
+	mock.ExpectBegin()
+	tx, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	mock.ExpectQuery(`(?s)UPDATE user_subscriptions us.*RETURNING us.daily_usage_usd, us.weekly_usage_usd, us.monthly_usage_usd`).
+		WithArgs(0.3, first).
+		WillReturnRows(sqlmock.NewRows([]string{"daily", "weekly", "monthly"}).AddRow(1.3, 2.3, 3.3))
+	mock.ExpectQuery(`(?s)UPDATE user_subscriptions us.*RETURNING us.daily_usage_usd, us.weekly_usage_usd, us.monthly_usage_usd`).
+		WithArgs(0.00000003, second).
+		WillReturnRows(sqlmock.NewRows([]string{"daily", "weekly", "monthly"}).AddRow(1.00000003, 2.00000003, 3.00000003))
+	mock.ExpectCommit()
+
+	require.NoError(t, applyUsageBillingBatchSubscriptions(ctx, tx, cmds, applied, outcomes))
+	want := map[int]service.SubscriptionUsageState{
+		0: {DailyUsage: 1.00000001, WeeklyUsage: 2.00000001, MonthlyUsage: 3.00000001},
+		1: {DailyUsage: 1.1, WeeklyUsage: 2.1, MonthlyUsage: 3.1},
+		2: {DailyUsage: 1.00000003, WeeklyUsage: 2.00000003, MonthlyUsage: 3.00000003},
+		6: {DailyUsage: 1.3, WeeklyUsage: 2.3, MonthlyUsage: 3.3},
+	}
+	for i, state := range want {
+		require.Equal(t, &state, outcomes[i].Result.SubscriptionUsage, "command %d", i)
+	}
+	for _, i := range []int{3, 4, 5, 7} {
+		require.Nil(t, outcomes[i].Result.SubscriptionUsage, "command %d", i)
+	}
+	require.NotSame(t, outcomes[0].Result.SubscriptionUsage, outcomes[2].Result.SubscriptionUsage)
+	require.NoError(t, tx.Commit())
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestApplyUsageBillingBatchSubscriptions_PropagatesErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want error
+	}{
+		{name: "missing subscription", err: sql.ErrNoRows, want: service.ErrSubscriptionNotFound},
+		{name: "database failure", err: sql.ErrConnDone, want: sql.ErrConnDone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer func() { _ = db.Close() }()
+			mock.ExpectBegin()
+			tx, err := db.BeginTx(ctx, nil)
+			require.NoError(t, err)
+			subscriptionID := int64(10)
+			mock.ExpectQuery(`UPDATE user_subscriptions`).WithArgs(0.1, subscriptionID).WillReturnError(tc.err)
+			mock.ExpectRollback()
+			outcomes := []service.UsageBillingBatchOutcome{{Result: &service.UsageBillingApplyResult{Applied: true}}}
+			err = applyUsageBillingBatchSubscriptions(ctx, tx, []*service.UsageBillingCommand{{SubscriptionID: &subscriptionID, SubscriptionCost: 0.1}}, []bool{true}, outcomes)
+			require.ErrorIs(t, err, tc.want)
+			require.Nil(t, outcomes[0].Result.SubscriptionUsage)
+			require.NoError(t, tx.Rollback())
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
 func TestReleaseUsageBillingBatchImageBalance_SkipsWhenHoldNeverReserved(t *testing.T) {
 	ctx := context.Background()
 	db, mock, err := sqlmock.New()

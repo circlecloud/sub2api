@@ -117,11 +117,7 @@ func readGeminiCachedContentBody(c *gin.Context) ([]byte, bool) {
 func (h *GatewayHandler) checkGeminiCachedContentBilling(c *gin.Context, reqLog *zap.Logger, apiKey *service.APIKey, subscription *service.UserSubscription) bool {
 	if err := h.billingCacheService.CheckBillingEligibility(c.Request.Context(), apiKey.User, apiKey, apiKey.Group, subscription, service.QuotaPlatform(c.Request.Context(), apiKey)); err != nil {
 		reqLog.Info("gemini.cached_content.billing_eligibility_check_failed", zap.Error(err))
-		status, code, message, retryAfter := billingErrorDetails(err)
-		if retryAfter > 0 {
-			c.Header("Retry-After", strconv.Itoa(retryAfter))
-		}
-		googleErrorWithType(c, status, code, "", message)
+		writeGeminiCachedContentBillingError(c, err)
 		return false
 	}
 	return true
@@ -184,11 +180,7 @@ func (h *GatewayHandler) GeminiCachedContentsCreate(c *gin.Context) {
 	inflightRelease, err := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, tokenInflightEstimate(modelName, body))
 	if err != nil {
 		reqLog.Info("gemini.cached_content.inflight_reservation_rejected", zap.Error(err))
-		status, code, message, retryAfter := billingErrorDetails(err)
-		if retryAfter > 0 {
-			c.Header("Retry-After", strconv.Itoa(retryAfter))
-		}
-		googleErrorWithType(c, status, code, "", message)
+		writeGeminiCachedContentBillingError(c, err)
 		return
 	}
 	defer inflightRelease()
@@ -799,11 +791,12 @@ func writeGeminiCachedContentMutationConflict(c *gin.Context) {
 }
 
 func writeGeminiCachedContentBillingError(c *gin.Context, err error) {
-	status, code, message, retryAfter := billingErrorDetails(err)
+	status, code, message, reason, metadata, retryAfter := billingErrorDetailsWithMetadata(c.Request, err)
 	if retryAfter > 0 {
 		c.Header("Retry-After", strconv.Itoa(retryAfter))
 	}
-	googleErrorWithType(c, status, code, "", message)
+	service.SetOpsLocalErrorType(c, code, reason)
+	googleErrorWithMetadata(c, status, message, reason, metadata)
 }
 
 // writeGeminiCachedContentUpstreamError 回写上游错误：缓存不存在统一返回标准 403（各上游形态不同且可能含上游资源 ID）；

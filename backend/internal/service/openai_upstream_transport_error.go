@@ -126,24 +126,58 @@ func (s *OpenAIGatewayService) handleOpenAIUpstreamTransportError(ctx context.Co
 		scheduleOllamaCloudUsageActivity(s.deferredService, account)
 		scheduleOpenCodeGoUsageActivity(s.deferredService, account)
 	}
+	return s.newOpenAITransportFailoverError(ctx, account, err, "")
+}
 
+func (s *OpenAIGatewayService) newOpenAITransportFailoverError(ctx context.Context, account *Account, err error, upstreamURL string) *UpstreamFailoverError {
+	safeErr := ""
+	if err != nil {
+		safeErr = sanitizeUpstreamErrorMessage(err.Error())
+	}
+	failoverErr := &UpstreamFailoverError{
+		StatusCode:       0,
+		ClientStatusCode: http.StatusBadGateway,
+		ClientMessage:    "Upstream request failed",
+		ResponseBody:     openAITransportFailoverBody,
+		Cause:            err,
+	}
 	// 插件已把请求交给上游时，自动切换账号可能造成重复扣费或重复执行。
 	var pluginErr *PluginTransportError
 	if errors.As(err, &pluginErr) && pluginErr.RequestSent {
-		return err
+		return &UpstreamFailoverError{Origin: origin, StatusCode: http.StatusBadGateway, ResponseBody: openAITransportFailoverBody, Cause: err}
 	}
 
-	switch classifyUpstreamTransportError(err) {
-	case upstreamTransportReachability:
-		s.tempUnscheduleOpenAITransportError(ctx, account, safeErr, openAITransportReachabilityCooldown)
-	case upstreamTransportProxyAuth:
-		s.tempUnscheduleOpenAITransportError(ctx, account, safeErr, openAITransportProxyAuthCooldown)
+	proxyPoolFailure := s != nil && s.proxyResolver != nil && account != nil && account.Proxy != nil && account.Proxy.IsPool()
+	if proxyPoolFailure {
+		s.proxyResolver.ReportTransportFailureForContext(ctx, account, upstreamURL, err)
+		failoverErr.ProxyPoolTransportFailure = true
 	}
 
-	return &UpstreamFailoverError{
-		StatusCode:   http.StatusBadGateway,
-		ResponseBody: openAITransportFailoverBody,
+	// Explicit status-0 temp rules are evaluated before both account-pool and
+	// proxy-pool retry decisions. A matching rule stops same-account retry while
+	// retaining the proxy-report marker so the handler cannot report it twice.
+	if s != nil && s.rateLimitService != nil && account != nil &&
+		s.rateLimitService.HandleTempUnschedulable(ctx, account, 0, []byte(safeErr)) {
+		return failoverErr
 	}
+	if proxyPoolFailure {
+		failoverErr.RetryableOnSameAccount = true
+		return failoverErr
+	}
+
+	// Apply classified transport cooldowns only outside pool mode. Pool mode
+	// changes scheduling state through an explicit status-0 temp rule above.
+	if account != nil && !account.IsPoolMode() {
+		switch classifyUpstreamTransportError(err) {
+		case upstreamTransportReachability:
+			s.tempUnscheduleOpenAITransportError(ctx, account, safeErr, openAITransportReachabilityCooldown)
+		case upstreamTransportProxyAuth:
+			s.tempUnscheduleOpenAITransportError(ctx, account, safeErr, openAITransportProxyAuthCooldown)
+		}
+	}
+
+	failoverErr.RetryableOnSameAccount = ShouldRetryFailoverOnSameAccount(account, 0)
+	return failoverErr
 }
 
 // tempUnscheduleOpenAITransportError marks an account temporarily unschedulable
@@ -173,13 +207,9 @@ func (s *OpenAIGatewayService) tempUnscheduleOpenAITransportError(ctx context.Co
 	s.BlockAccountScheduling(account, until, "transport_error")
 
 	if s.accountRepo == nil {
-		// No DB configured — block is in-memory only; emit a distinct event so
-		// operators are not misled into thinking the block survived a restart.
 		logger.L().With(zap.String("component", "service.openai_gateway")).Warn(
 			"openai.account_temp_unscheduled_transport_memory_only",
 			zap.Int64("account_id", account.ID),
-			zap.String("account_name", account.Name),
-			zap.String("platform", account.Platform),
 			zap.Time("until", until),
 			zap.String("reason", reason),
 		)
@@ -196,13 +226,9 @@ func (s *OpenAIGatewayService) tempUnscheduleOpenAITransportError(ctx context.Co
 		)
 		return
 	}
-
-	// DB write succeeded: both in-memory and persisted.
 	logger.L().With(zap.String("component", "service.openai_gateway")).Warn(
 		"openai.account_temp_unscheduled_transport",
 		zap.Int64("account_id", account.ID),
-		zap.String("account_name", account.Name),
-		zap.String("platform", account.Platform),
 		zap.Time("until", until),
 		zap.String("reason", reason),
 	)

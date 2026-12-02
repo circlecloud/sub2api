@@ -585,6 +585,71 @@ func TestOpenAIWSPassthroughTurnLifecycle_SerializesTerminalCommitAndNextTurn(t 
 	require.False(t, <-admitted, "failed terminal write must keep the current turn in flight")
 }
 
+func TestPassthroughLifecycle_StreamFirstEventIsSegmentedPerTurn(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	controlCtx, cancelControl := context.WithCancelCause(context.Background())
+	defer cancelControl(context.Canceled)
+	upstream := newStagedPassthroughConn()
+	turnResults := make(chan *OpenAIForwardResult, 2)
+	server, serverErr := startPassthroughLifecycleServerWithHooks(
+		t,
+		controlCtx,
+		newPassthroughLifecycleService(passthroughLifecycleConfig(), upstream),
+		passthroughLifecycleAccount(),
+		func(*gin.Context) *OpenAIWSIngressHooks {
+			return &OpenAIWSIngressHooks{
+				AfterTurn: func(_ int, result *OpenAIForwardResult, turnErr error) {
+					if turnErr == nil && result != nil {
+						turnResults <- result
+					}
+				},
+			}
+		},
+	)
+	defer server.Close()
+	clientConn := dialPassthroughLifecycleClient(t, server)
+	defer func() { _ = clientConn.CloseNow() }()
+
+	require.Equal(t, "response.create", gjson.GetBytes(requirePassthroughUpstreamWrite(t, upstream, time.Second), "type").String())
+	upstream.Send(`{"type":"response.created","response":{"id":"resp_segmented_first","model":"gpt-5.1"}}`)
+	time.Sleep(25 * time.Millisecond)
+	upstream.Send(`{"type":"response.output_text.delta","response_id":"resp_segmented_first","delta":"one"}`)
+	upstream.Send(`{"type":"response.completed","response":{"id":"resp_segmented_first","model":"gpt-5.1","usage":{"input_tokens":1,"output_tokens":1}}}`)
+	for range 3 {
+		_, err := readPassthroughLifecycleFrame(t, clientConn, time.Second)
+		require.NoError(t, err)
+	}
+	first := <-turnResults
+
+	writeCtx, cancelWrite := context.WithTimeout(context.Background(), time.Second)
+	err := clientConn.Write(writeCtx, coderws.MessageBinary, []byte(`{"type":"response.create","model":"gpt-5.1","previous_response_id":"resp_segmented_first"}`))
+	cancelWrite()
+	require.NoError(t, err)
+	require.Equal(t, "response.create", gjson.GetBytes(requirePassthroughUpstreamWrite(t, upstream, time.Second), "type").String())
+	upstream.Send(`{"type":"response.created","response":{"id":"resp_segmented_second","model":"gpt-5.1"}}`)
+	time.Sleep(40 * time.Millisecond)
+	upstream.Send(`{"type":"response.output_text.delta","response_id":"resp_segmented_second","delta":"two"}`)
+	upstream.Send(`{"type":"response.completed","response":{"id":"resp_segmented_second","model":"gpt-5.1","usage":{"input_tokens":1,"output_tokens":1}}}`)
+	for range 3 {
+		_, err := readPassthroughLifecycleFrame(t, clientConn, time.Second)
+		require.NoError(t, err)
+	}
+	second := <-turnResults
+
+	for _, result := range []*OpenAIForwardResult{first, second} {
+		require.Nil(t, result.FirstByteMs) // Mock has no application-read clock.
+		require.NotNil(t, result.FirstTokenMs)
+		require.Nil(t, result.StreamFirstEventMs)
+	}
+
+	require.NoError(t, clientConn.Close(coderws.StatusNormalClosure, "done"))
+	select {
+	case <-serverErr:
+	case <-time.After(3 * time.Second):
+		t.Fatal("passthrough segmented timing test did not exit")
+	}
+}
+
 func TestPassthroughLifecycle_LeaseLossSendsRetryClose(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	controlCtx, cancelControl := context.WithCancelCause(context.Background())

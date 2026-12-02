@@ -534,15 +534,10 @@ func isOpenAIChatUsageOnlyStreamChunk(payload string) bool {
 // CC 协议中 usage 仅出现在末尾 chunk（且仅当 include_usage 生效时），
 // 但上游可能在多个 chunk 中重复——总是用最新值。
 func extractCCStreamUsage(payload string) *OpenAIUsage {
-	usageResult := gjson.Get(payload, "usage")
-	if !usageResult.Exists() || !usageResult.IsObject() {
-		return nil
+	if parsed, ok := extractOpenAIUsageFromJSONBytes([]byte(payload)); ok {
+		return &parsed
 	}
-	u, ok := openAIUsageFromGJSON(usageResult)
-	if !ok {
-		return nil
-	}
-	return &u
+	return nil
 }
 
 // bufferRawChatCompletions 透传上游 CC 非流式 JSON 响应。
@@ -576,7 +571,7 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 	if parsedUsage, ok := extractOpenAIUsageFromJSONBytes(respBody); ok {
 		usage = parsedUsage
 	}
-	responseModel := gjson.GetBytes(respBody, "model").String()
+	responseModel := strings.TrimSpace(gjson.GetBytes(respBody, "model").String())
 	if requiresBillableGrokChatUsage(account, billingModel, upstreamModel, responseModel) && !hasBillableGrokChatUsage(usage) {
 		upstreamRequestID := firstNonEmpty(requestID, resp.Header.Get("xai-request-id"))
 		return nil, newGrokMissingUsageFailoverError(c, account, upstreamRequestID)

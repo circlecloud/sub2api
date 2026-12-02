@@ -2434,3 +2434,24 @@ func (s *AccountUsageService) GetAccountWindowStats(ctx context.Context, account
 	return s.usageLogRepo.GetAccountWindowStats(ctx, accountID, startTime)
 }
 
+func accountWithExtraUpdates(account *Account, updates map[string]any) *Account {
+	if account == nil || len(updates) == 0 {
+		return account
+	}
+	cloned := *account
+	cloned.Extra = cloneAnyMap(account.Extra)
+	mergeAccountExtra(&cloned, preserveChatGPTLimitsProgress(account.Extra, updates))
+	return &cloned
+}
+
+func cloneAnyMap(input map[string]any) map[string]any {
+	if len(input) == 0 {
+		return nil
+	}
+	cloned := make(map[string]any, len(input))
+	for key, value := range input {
+		cloned[key] = value
+	}
+	return cloned
+}
+

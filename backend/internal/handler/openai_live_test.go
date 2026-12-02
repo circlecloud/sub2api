@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
+	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -36,7 +38,8 @@ func TestParseLiveCallRequestMultipartPreservesSession(t *testing.T) {
 
 func TestParseLiveCallRequestJSONPreservesSessionWithoutDelegation(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	body := `{"sdp":"v=0\\r\\n","session":{"model":"gpt-live-test","instructions":"standalone"}}`
+	session := `{"model":"gpt-live-test","instructions":"standalone","a":{"id":1},"b":{"id":2},"big":123456789012345678901234567890,"literal":"{\"x\":1,\"x\":2}"}`
+	body := `{"sdp":"v=0\\r\\n","session":` + session + `}`
 	request := httptest.NewRequest("POST", "/backend-api/codex/realtime/calls", bytes.NewBufferString(body))
 	request.Header.Set("Content-Type", "application/json")
 	context, _ := gin.CreateTestContext(httptest.NewRecorder())
@@ -45,6 +48,7 @@ func TestParseLiveCallRequestJSONPreservesSessionWithoutDelegation(t *testing.T)
 	parsed, err := parseLiveCallRequest(context)
 	require.NoError(t, err)
 	require.NotContains(t, string(parsed.Session), "delegation")
+	require.Equal(t, session, string(parsed.Session))
 	require.Equal(t, "standalone", jsonPathString(t, parsed.Session, "instructions"))
 }
 
@@ -63,6 +67,77 @@ func TestParseLiveCallRequestRejectsInvalidJSONShape(t *testing.T) {
 		context.Request = request
 		_, err := parseLiveCallRequest(context)
 		require.Error(t, err)
+	}
+}
+
+func TestParseLiveCallRequestRejectsDuplicateSessionKeys(t *testing.T) {
+	for _, tc := range []struct{ name, session, field string }{
+		{"escaped", `{"model":"gpt-live-test","m\u006fdel":"gpt-live-test"}`, "session.model"},
+		{"same", `{"model":"gpt-live-test","model":"gpt-live-test"}`, "session.model"},
+		{"case_alias", `{"model":"gpt-live-test","Model":"gpt-live-test"}`, "session.Model"},
+		{"nested", `{"model":"gpt-live-test","metadata":{"key":1,"key":2}}`, "session.metadata.key"},
+	} {
+		for _, multipartBody := range []bool{false, true} {
+			format := "json"
+			if multipartBody {
+				format = "multipart"
+			}
+			t.Run(tc.name+"/"+format, func(t *testing.T) {
+				var body bytes.Buffer
+				contentType := "application/json"
+				if multipartBody {
+					writer := multipart.NewWriter(&body)
+					require.NoError(t, writer.WriteField("sdp", "v=0\r\n"))
+					require.NoError(t, writer.WriteField("session", tc.session))
+					require.NoError(t, writer.Close())
+					contentType = writer.FormDataContentType()
+				} else {
+					body.WriteString(`{"sdp":"v=0","session":` + tc.session + `}`)
+				}
+				original := bytes.Clone(body.Bytes())
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/live", &body)
+				c.Request.Header.Set("Content-Type", contentType)
+				parsed, err := parseLiveCallRequest(c)
+				require.Nil(t, parsed)
+				var fieldErr *middleware2.GatewayRequestFieldConflictError
+				require.ErrorAs(t, err, &fieldErr)
+				require.Equal(t, tc.field, fieldErr.Field)
+				require.False(t, c.Writer.Written(), "parser leaves the only response write to its caller")
+				reason, marked := middleware2.GetIngressRejectReason(c)
+				require.True(t, marked)
+				require.Equal(t, middleware2.IngressRejectConflictingRequestFields, reason)
+				got, readErr := httputil.PeekRequestBodyWithPrealloc(c.Request)
+				require.NoError(t, readErr)
+				require.Equal(t, original, got)
+			})
+		}
+	}
+}
+
+func TestParseLiveCallRequestRejectsDuplicateSessionFields(t *testing.T) {
+	for _, multipartBody := range []bool{false, true} {
+		var body bytes.Buffer
+		contentType := "application/json"
+		session := `{"model":"gpt-live-test"}`
+		if multipartBody {
+			writer := multipart.NewWriter(&body)
+			require.NoError(t, writer.WriteField("sdp", "v=0"))
+			require.NoError(t, writer.WriteField("session", session))
+			require.NoError(t, writer.WriteField("session", session))
+			require.NoError(t, writer.Close())
+			contentType = writer.FormDataContentType()
+		} else {
+			body.WriteString(`{"sdp":"v=0","session":` + session + `,"session":` + session + `}`)
+		}
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/live", &body)
+		c.Request.Header.Set("Content-Type", contentType)
+		parsed, err := parseLiveCallRequest(c)
+		require.Nil(t, parsed)
+		var fieldErr *middleware2.GatewayRequestFieldConflictError
+		require.ErrorAs(t, err, &fieldErr)
+		require.Equal(t, "session", fieldErr.Field, "multipart=%v", multipartBody)
 	}
 }
 

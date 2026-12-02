@@ -12,7 +12,7 @@ type slotCleanupCache struct {
 	calls atomic.Int64
 }
 
-func (c *slotCleanupCache) CleanupExpiredAccountSlotKeys(context.Context) error {
+func (c *slotCleanupCache) CleanupExpiredActiveAccountSlots(context.Context) error {
 	c.calls.Add(1)
 	return nil
 }

@@ -310,7 +310,12 @@ func (s *OpenAIGatewayService) createUpstreamLiveCall(
 	upstreamReq.Header.Set(liveAttestationHeader, attestation)
 	applyLiveUpstreamIdentityHeaders(upstreamReq.Header)
 
-	resp, err := s.doOpenAIUpstream(upstreamReq, resolveAccountProxyURL(account), account)
+	proxyURL, err := s.ResolveAccountProxyURL(ctx, account, upstreamReq.URL.String())
+	if err != nil {
+		logLiveCreateStageFailure(ctx, account.ID, "proxy_resolution", err)
+		return nil, fmt.Errorf("resolve live proxy: %w", err)
+	}
+	resp, err := s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
 	if err != nil {
 		logLiveCreateStageFailure(ctx, account.ID, "upstream_transport", err)
 		return nil, err
@@ -457,7 +462,11 @@ func (s *OpenAIGatewayService) dialLiveSideband(ctx context.Context, record *Liv
 		return nil, err
 	}
 	target := strings.TrimRight(chatGPTLiveSidebandBaseURL, "/") + "/" + url.PathEscape(record.CallID)
-	conn, status, _, err := s.getOpenAIWSPassthroughDialer().Dial(ctx, target, headers, resolveAccountProxyURL(account))
+	proxyURL, err := s.ResolveAccountProxyURL(ctx, account, target)
+	if err != nil {
+		return nil, fmt.Errorf("resolve live sideband proxy: %w", err)
+	}
+	conn, status, _, err := s.getOpenAIWSPassthroughDialer().Dial(ctx, target, headers, proxyURL)
 	if err != nil {
 		return nil, fmt.Errorf("dial live sideband (status %d): %w", status, err)
 	}
@@ -469,7 +478,7 @@ func (s *OpenAIGatewayService) dialLiveSideband(ctx context.Context, record *Liv
 	return raw, nil
 }
 
-func (s *OpenAIGatewayService) GetLiveCallForIdentity(
+func (s *OpenAIGatewayService) getLiveCallForCaller(
 	ctx context.Context,
 	callID string,
 	identity LiveCallIdentity,
@@ -484,8 +493,40 @@ func (s *OpenAIGatewayService) GetLiveCallForIdentity(
 	}
 	if record.CallID != callID ||
 		record.APIKeyID != identity.APIKeyID ||
-		record.UserID != identity.UserID ||
-		record.GroupID != liveGroupID(identity.GroupID) {
+		record.UserID != identity.UserID {
+		return nil, ErrLiveIdentityMismatch
+	}
+	return record, nil
+}
+
+// GetLiveCallRouteGroupIDForIdentity returns the group captured at Live create
+// after validating the API key and user. Callers must still constrain the group
+// to the authenticated API key's current route candidates.
+func (s *OpenAIGatewayService) GetLiveCallRouteGroupIDForIdentity(
+	ctx context.Context,
+	callID string,
+	identity LiveCallIdentity,
+) (int64, error) {
+	record, err := s.getLiveCallForCaller(ctx, callID, identity)
+	if err != nil {
+		return 0, err
+	}
+	if record.Controller == LiveControllerClosed {
+		return 0, ErrLiveCallNotFound
+	}
+	return record.GroupID, nil
+}
+
+func (s *OpenAIGatewayService) GetLiveCallForIdentity(
+	ctx context.Context,
+	callID string,
+	identity LiveCallIdentity,
+) (*LiveCallRecord, error) {
+	record, err := s.getLiveCallForCaller(ctx, callID, identity)
+	if err != nil {
+		return nil, err
+	}
+	if record.GroupID != liveGroupID(identity.GroupID) {
 		return nil, ErrLiveIdentityMismatch
 	}
 	if record.Controller == LiveControllerClosed {

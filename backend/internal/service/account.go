@@ -86,9 +86,12 @@ type Account struct {
 	headerOverrideCacheRawPtr         uintptr
 	headerOverrideCacheRawLen         int
 	headerOverrideCacheRawSig         uint64
-}
 
-type OpenAIEndpointCapability string
+	// 调度器在返回每个请求独享的账号副本时记录请求开始时的运行时序列。
+	// ClearAccountSchedulingBlock 用它拒绝清理前已开始请求的迟到模型 transient 写入。
+	openAIModelTransientRequestSequence    uint64
+	openAIModelTransientRequestSequenceSet bool
+}
 
 const openAILongContextBillingEnabledKey = "openai_long_context_billing_enabled"
 
@@ -192,18 +195,26 @@ func (a *Account) EffectiveLoadFactor() int {
 }
 
 func (a *Account) IsSchedulable() bool {
-	if !a.IsActive() || !a.Schedulable {
+	return a.IsSchedulableAt(time.Now())
+}
+
+func (a *Account) IsSchedulableAt(now time.Time) bool {
+	if a == nil || !a.IsActive() || !a.Schedulable || (a.IsOpenAISiwc() && !openAISiwcSchedulingEligible(a)) {
 		return false
 	}
-	now := time.Now()
+	if now.IsZero() {
+		now = time.Now()
+	}
 	if a.AutoPauseOnExpired && a.ExpiresAt != nil && !now.Before(*a.ExpiresAt) {
 		return false
 	}
-	if a.OverloadUntil != nil && now.Before(*a.OverloadUntil) {
-		return false
-	}
-	if a.RateLimitResetAt != nil && now.Before(*a.RateLimitResetAt) {
-		return false
+	if !a.IgnoresOpenAITransientSchedulingState() {
+		if a.OverloadUntil != nil && now.Before(*a.OverloadUntil) {
+			return false
+		}
+		if a.RateLimitResetAt != nil && now.Before(*a.RateLimitResetAt) {
+			return false
+		}
 	}
 	if a.TempUnschedulableUntil != nil && now.Before(*a.TempUnschedulableUntil) {
 		return false
@@ -482,7 +493,7 @@ func (a *Account) GetTempUnschedulableRules() []TempUnschedulableRule {
 			Scope:           normalizeTempUnschedScope(entry["scope"]),
 		}
 
-		if rule.ErrorCode <= 0 || rule.DurationMinutes <= 0 || len(rule.Keywords) == 0 {
+		if rule.ErrorCode < 0 || (rule.ErrorCode > 0 && (rule.ErrorCode < 100 || rule.ErrorCode > 599)) || rule.DurationMinutes <= 0 {
 			continue
 		}
 
@@ -1256,6 +1267,15 @@ func (a *Account) IsPoolMode() bool {
 	return false
 }
 
+// IgnoresOpenAITransientSchedulingState reports whether default API-key pool
+// behavior ignores account-wide temporary scheduling state and suppresses new
+// generic account+model transient cooldowns. Existing model runtime blocks,
+// permanent status, authentication errors, manual scheduling, expiry, quota,
+// and explicitly enabled temporary-unschedulable policies remain authoritative.
+func (a *Account) IgnoresOpenAITransientSchedulingState() bool {
+	return a != nil && a.Platform == PlatformOpenAI && a.Type == AccountTypeAPIKey && a.IsPoolMode() && !a.IsTempUnschedulableEnabled()
+}
+
 const (
 	defaultPoolModeRetryCount = 3
 	maxPoolModeRetryCount     = 10
@@ -1320,7 +1340,7 @@ func isPoolModeRetryableStatus(statusCode int) bool {
 // 返回值语义：
 //   - nil：未配置 → 调用方应回退到默认值 [401, 403, 429]
 //   - 长度为 0 的切片：管理员显式置空 → 关闭按状态码触发的同账号重试
-//   - 非空切片：去重、过滤为合法 HTTP 状态码（100-599）后的覆盖列表
+//   - 非空切片：去重、过滤为伪状态码 0 或合法 HTTP 状态码（100-599）后的覆盖列表
 func (a *Account) GetPoolModeRetryStatusCodes() []int {
 	if a == nil || a.Credentials == nil {
 		return nil
@@ -1359,7 +1379,7 @@ func (a *Account) GetPoolModeRetryStatusCodes() []int {
 		default:
 			continue
 		}
-		if code < 100 || code > 599 {
+		if code != 0 && (code < 100 || code > 599) {
 			continue
 		}
 		if _, exists := seen[code]; exists {

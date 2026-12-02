@@ -81,6 +81,10 @@ func (s *GatewayService) ForwardSystemOne(ctx context.Context, c *gin.Context, a
 				Message:     safeErr,
 			})
 			return nil, &UpstreamFailoverError{
+				StatusCode:                http.StatusBadGateway,
+				ResponseBody:              gatewayTransportFailoverBody,
+				RetryableOnSameAccount:    true,
+				ProxyPoolTransportFailure: true,
 			}
 		}
 		return nil, s.handleUpstreamTransportError(ctx, c, account, err, OpsUpstreamErrorEvent{

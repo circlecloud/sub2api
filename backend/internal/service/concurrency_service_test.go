@@ -26,14 +26,23 @@ type stubConcurrencyCacheForTest struct {
 	waitCount            int
 	waitCountErr         error
 	loadBatch            map[int64]*AccountLoadInfo
+	loadMap              map[int64]*AccountLoadInfo
 	loadBatchErr         error
 	usersLoadBatch       map[int64]*UserLoadInfo
 	usersLoadErr         error
+	skipDefaultLoad      bool
 	cleanupErr           error
+	cleanupActiveErr     error
+	cleanupActiveCalls   chan struct{}
 	apiKeyTrackErr       error
 	apiKeyReleaseErr     error
 	apiKeyConcurrency    map[int64]int
 	apiKeyConcurrencyErr error
+
+	accountLoadCalls     atomic.Int32
+	accountFastLoadCalls atomic.Int32
+	userLoadCalls        atomic.Int32
+	userFastLoadCalls    atomic.Int32
 
 	// 记录调用
 	releasedAccountIDs       []int64
@@ -146,20 +155,111 @@ func (c *stubConcurrencyCacheForTest) GetAPIKeyConcurrencyBatch(_ context.Contex
 	}
 	return result, nil
 }
+func (c *stubConcurrencyCacheForTest) GetUserWaitingCount(_ context.Context, _ int64) (int, error) {
+	return c.waitCount, c.waitCountErr
+}
 func (c *stubConcurrencyCacheForTest) IncrementWaitCount(_ context.Context, _ int64, _ int) (bool, error) {
 	return c.waitAllowed, c.waitErr
 }
 func (c *stubConcurrencyCacheForTest) DecrementWaitCount(_ context.Context, _ int64) error {
 	return nil
 }
-func (c *stubConcurrencyCacheForTest) GetAccountsLoadBatch(_ context.Context, _ []AccountWithConcurrency) (map[int64]*AccountLoadInfo, error) {
-	c.loadBatchCalls.Add(1)
-	return c.loadBatch, c.loadBatchErr
+func (c *stubConcurrencyCacheForTest) buildAccountLoadBatch(accounts []AccountWithConcurrency) map[int64]*AccountLoadInfo {
+	source := c.loadBatch
+	if source == nil {
+		source = c.loadMap
+	}
+	if c.skipDefaultLoad && source != nil {
+		result := make(map[int64]*AccountLoadInfo, len(accounts))
+		for _, acc := range accounts {
+			if load, ok := source[acc.ID]; ok {
+				result[acc.ID] = load
+			}
+		}
+		return result
+	}
+	result := make(map[int64]*AccountLoadInfo, len(accounts))
+	for _, acc := range accounts {
+		if source != nil {
+			if load, ok := source[acc.ID]; ok {
+				result[acc.ID] = load
+				continue
+			}
+		}
+		result[acc.ID] = &AccountLoadInfo{AccountID: acc.ID, LoadRate: 0}
+	}
+	return result
 }
-func (c *stubConcurrencyCacheForTest) GetUsersLoadBatch(_ context.Context, _ []UserWithConcurrency) (map[int64]*UserLoadInfo, error) {
-	return c.usersLoadBatch, c.usersLoadErr
+
+func (c *stubConcurrencyCacheForTest) buildUserLoadBatch(users []UserWithConcurrency) map[int64]*UserLoadInfo {
+	if c.skipDefaultLoad && c.usersLoadBatch != nil {
+		result := make(map[int64]*UserLoadInfo, len(users))
+		for _, user := range users {
+			if load, ok := c.usersLoadBatch[user.ID]; ok {
+				result[user.ID] = load
+			}
+		}
+		return result
+	}
+	result := make(map[int64]*UserLoadInfo, len(users))
+	for _, user := range users {
+		if c.usersLoadBatch != nil {
+			if load, ok := c.usersLoadBatch[user.ID]; ok {
+				result[user.ID] = load
+				continue
+			}
+		}
+		result[user.ID] = &UserLoadInfo{UserID: user.ID, LoadRate: 0}
+	}
+	return result
 }
+
+func (c *stubConcurrencyCacheForTest) GetAccountsLoadBatch(_ context.Context, accounts []AccountWithConcurrency) (map[int64]*AccountLoadInfo, error) {
+	c.accountLoadCalls.Add(1)
+	if c.loadBatchErr != nil {
+		return nil, c.loadBatchErr
+	}
+	return c.buildAccountLoadBatch(accounts), nil
+}
+
+func (c *stubConcurrencyCacheForTest) GetAccountsLoadBatchFast(_ context.Context, accounts []AccountWithConcurrency) (map[int64]*AccountLoadInfo, error) {
+	c.accountFastLoadCalls.Add(1)
+	if c.loadBatchErr != nil {
+		return nil, c.loadBatchErr
+	}
+	return c.buildAccountLoadBatch(accounts), nil
+}
+
+func (c *stubConcurrencyCacheForTest) GetUsersLoadBatch(_ context.Context, users []UserWithConcurrency) (map[int64]*UserLoadInfo, error) {
+	c.userLoadCalls.Add(1)
+	if c.usersLoadErr != nil {
+		return nil, c.usersLoadErr
+	}
+	return c.buildUserLoadBatch(users), nil
+}
+
+func (c *stubConcurrencyCacheForTest) GetUsersLoadBatchFast(_ context.Context, users []UserWithConcurrency) (map[int64]*UserLoadInfo, error) {
+	c.userFastLoadCalls.Add(1)
+	if c.usersLoadErr != nil {
+		return nil, c.usersLoadErr
+	}
+	return c.buildUserLoadBatch(users), nil
+}
+
 func (c *stubConcurrencyCacheForTest) CleanupExpiredAccountSlots(_ context.Context, _ int64) error {
+	return c.cleanupErr
+}
+
+func (c *stubConcurrencyCacheForTest) CleanupExpiredActiveAccountSlots(_ context.Context) error {
+	if c.cleanupActiveCalls != nil {
+		select {
+		case c.cleanupActiveCalls <- struct{}{}:
+		default:
+		}
+	}
+	if c.cleanupActiveErr != nil {
+		return c.cleanupActiveErr
+	}
 	return c.cleanupErr
 }
 
@@ -181,6 +281,37 @@ func (c *trackingConcurrencyCache) CleanupStaleProcessSlots(_ context.Context, p
 	return c.cleanupErr
 }
 
+type trackingSlotCleanupAccountRepo struct {
+	stubOpenAIAccountRepo
+	listSchedulableCalls chan struct{}
+}
+
+func (r *trackingSlotCleanupAccountRepo) ListSchedulable(context.Context) ([]Account, error) {
+	if r.listSchedulableCalls != nil {
+		select {
+		case r.listSchedulableCalls <- struct{}{}:
+		default:
+		}
+	}
+	return nil, nil
+}
+
+type legacyCountingLoadCache struct {
+	stubConcurrencyCache
+	accountLoadCalls atomic.Int32
+	userLoadCalls    atomic.Int32
+}
+
+func (c *legacyCountingLoadCache) GetAccountsLoadBatch(ctx context.Context, accounts []AccountWithConcurrency) (map[int64]*AccountLoadInfo, error) {
+	c.accountLoadCalls.Add(1)
+	return c.stubConcurrencyCache.GetAccountsLoadBatch(ctx, accounts)
+}
+
+func (c *legacyCountingLoadCache) GetUsersLoadBatch(ctx context.Context, users []UserWithConcurrency) (map[int64]*UserLoadInfo, error) {
+	c.userLoadCalls.Add(1)
+	return c.stubConcurrencyCache.GetUsersLoadBatch(ctx, users)
+}
+
 func TestCleanupStaleProcessSlots_NilCache(t *testing.T) {
 	svc := &ConcurrencyService{cache: nil}
 	require.NoError(t, svc.CleanupStaleProcessSlots(context.Background()))
@@ -191,6 +322,51 @@ func TestCleanupStaleProcessSlots_DelegatesPrefix(t *testing.T) {
 	svc := NewConcurrencyService(cache)
 	require.NoError(t, svc.CleanupStaleProcessSlots(context.Background()))
 	require.Equal(t, RequestIDPrefix(), cache.cleanupPrefix)
+}
+
+func TestStartSlotCleanupWorker_UsesCacheCleanupWithoutListingAccounts(t *testing.T) {
+	cache := &stubConcurrencyCacheForTest{cleanupActiveCalls: make(chan struct{}, 1)}
+	repo := &trackingSlotCleanupAccountRepo{listSchedulableCalls: make(chan struct{}, 1)}
+	svc := NewConcurrencyService(cache)
+
+	svc.StartSlotCleanupWorker(repo, time.Hour)
+
+	select {
+	case <-cache.cleanupActiveCalls:
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("expected CleanupExpiredActiveAccountSlots to be called")
+	}
+
+	time.Sleep(20 * time.Millisecond)
+	select {
+	case <-repo.listSchedulableCalls:
+		t.Fatal("ListSchedulable should not be called by slot cleanup worker")
+	default:
+	}
+}
+
+func TestStartSlotCleanupWorker_DoesNotStartWhenIntervalNonPositive(t *testing.T) {
+	for _, interval := range []time.Duration{0, -time.Second} {
+		t.Run(interval.String(), func(t *testing.T) {
+			cache := &stubConcurrencyCacheForTest{cleanupActiveCalls: make(chan struct{}, 1)}
+			repo := &trackingSlotCleanupAccountRepo{listSchedulableCalls: make(chan struct{}, 1)}
+			svc := NewConcurrencyService(cache)
+
+			svc.StartSlotCleanupWorker(repo, interval)
+
+			select {
+			case <-cache.cleanupActiveCalls:
+				t.Fatalf("worker should not start when interval=%s", interval)
+			case <-time.After(50 * time.Millisecond):
+			}
+
+			select {
+			case <-repo.listSchedulableCalls:
+				t.Fatalf("ListSchedulable should not be called when interval=%s", interval)
+			default:
+			}
+		})
+	}
 }
 
 func TestAcquireAccountSlot_Success(t *testing.T) {
@@ -454,8 +630,8 @@ func TestGenerateRequestID_UsesStablePrefixAndMonotonicCounter(t *testing.T) {
 
 func TestGetAccountsLoadBatch_ReturnsCorrectData(t *testing.T) {
 	expected := map[int64]*AccountLoadInfo{
-		1: {AccountID: 1, CurrentConcurrency: 3, WaitingCount: 0, LoadRate: 60},
-		2: {AccountID: 2, CurrentConcurrency: 5, WaitingCount: 2, LoadRate: 100},
+		1: &AccountLoadInfo{AccountID: 1, CurrentConcurrency: 3, WaitingCount: 0, LoadRate: 60},
+		2: &AccountLoadInfo{AccountID: 2, CurrentConcurrency: 5, WaitingCount: 2, LoadRate: 100},
 	}
 	cache := &stubConcurrencyCacheForTest{loadBatch: expected}
 	svc := NewConcurrencyService(cache)
@@ -495,7 +671,7 @@ func TestGetAccountsLoadBatch_UsesShortTTLCache(t *testing.T) {
 	second, err := svc.GetAccountsLoadBatch(context.Background(), accounts)
 	require.NoError(t, err)
 	require.Equal(t, 1, second[int64(1)].CurrentConcurrency)
-	require.Equal(t, int64(1), cache.loadBatchCalls.Load())
+	require.Equal(t, int32(1), cache.accountLoadCalls.Load())
 }
 
 func TestGetAccountsLoadBatchFresh_BypassesShortTTLCache(t *testing.T) {
@@ -515,7 +691,7 @@ func TestGetAccountsLoadBatchFresh_BypassesShortTTLCache(t *testing.T) {
 	fresh, err := svc.GetAccountsLoadBatchFresh(context.Background(), accounts)
 	require.NoError(t, err)
 	require.Equal(t, 4, fresh[int64(1)].CurrentConcurrency)
-	require.Equal(t, int64(2), cache.loadBatchCalls.Load())
+	require.Equal(t, int32(2), cache.accountLoadCalls.Load())
 }
 
 func TestIncrementWaitCount_Success(t *testing.T) {
@@ -559,11 +735,11 @@ func TestCalculateMaxWait(t *testing.T) {
 		concurrency int
 		expected    int
 	}{
-		{5, 25},  // 5 + 20
-		{1, 21},  // 1 + 20
-		{0, 21},  // min(1) + 20
-		{-1, 21}, // min(1) + 20
-		{10, 30}, // 10 + 20
+		{10, 10},
+		{5, 5},
+		{1, 1},
+		{0, 1},
+		{-1, 1},
 	}
 	for _, tt := range tests {
 		result := CalculateMaxWait(tt.concurrency)
@@ -586,6 +762,73 @@ func TestGetAccountWaitingCount_NilCache(t *testing.T) {
 	count, err := svc.GetAccountWaitingCount(context.Background(), 1)
 	require.NoError(t, err)
 	require.Equal(t, 0, count)
+}
+
+func TestGetUserWaitingCount(t *testing.T) {
+	cache := &stubConcurrencyCacheForTest{waitCount: 3}
+	svc := NewConcurrencyService(cache)
+
+	count, err := svc.GetUserWaitingCount(context.Background(), 1)
+	require.NoError(t, err)
+	require.Equal(t, 3, count)
+}
+
+func TestGetUserWaitingCount_NilCache(t *testing.T) {
+	svc := &ConcurrencyService{cache: nil}
+
+	count, err := svc.GetUserWaitingCount(context.Background(), 1)
+	require.NoError(t, err)
+	require.Equal(t, 0, count)
+}
+
+func TestGetAccountsLoadBatchFast_PrefersFastPathAndFallsBack(t *testing.T) {
+	t.Run("fast path", func(t *testing.T) {
+		cache := &stubConcurrencyCacheForTest{loadMap: map[int64]*AccountLoadInfo{1: &AccountLoadInfo{AccountID: 1, CurrentConcurrency: 2, WaitingCount: 1}}, skipDefaultLoad: true}
+		svc := NewConcurrencyService(cache)
+
+		result, err := svc.GetAccountsLoadBatchFast(context.Background(), []AccountWithConcurrency{{ID: 1, MaxConcurrency: 5}})
+		require.NoError(t, err)
+		require.Equal(t, 2, result[1].CurrentConcurrency)
+		require.Equal(t, 1, result[1].WaitingCount)
+		require.EqualValues(t, 1, cache.accountFastLoadCalls.Load())
+		require.EqualValues(t, 0, cache.accountLoadCalls.Load())
+	})
+
+	t.Run("fallback", func(t *testing.T) {
+		cache := &legacyCountingLoadCache{stubConcurrencyCache: stubConcurrencyCache{loadMap: map[int64]*AccountLoadInfo{1: &AccountLoadInfo{AccountID: 1, CurrentConcurrency: 2, WaitingCount: 1}}, skipDefaultLoad: true}}
+		svc := NewConcurrencyService(cache)
+
+		result, err := svc.GetAccountsLoadBatchFast(context.Background(), []AccountWithConcurrency{{ID: 1, MaxConcurrency: 5}})
+		require.NoError(t, err)
+		require.Equal(t, 2, result[1].CurrentConcurrency)
+		require.Equal(t, 1, result[1].WaitingCount)
+		require.EqualValues(t, 1, cache.accountLoadCalls.Load())
+	})
+}
+
+func TestGetUsersLoadBatchFast_PrefersFastPathAndFallsBack(t *testing.T) {
+	t.Run("fast path", func(t *testing.T) {
+		cache := &stubConcurrencyCacheForTest{usersLoadBatch: map[int64]*UserLoadInfo{1: &UserLoadInfo{UserID: 1, CurrentConcurrency: 3, WaitingCount: 2}}, skipDefaultLoad: true}
+		svc := NewConcurrencyService(cache)
+
+		result, err := svc.GetUsersLoadBatchFast(context.Background(), []UserWithConcurrency{{ID: 1, MaxConcurrency: 5}})
+		require.NoError(t, err)
+		require.Equal(t, 3, result[1].CurrentConcurrency)
+		require.Equal(t, 2, result[1].WaitingCount)
+		require.EqualValues(t, 1, cache.userFastLoadCalls.Load())
+		require.EqualValues(t, 0, cache.userLoadCalls.Load())
+	})
+
+	t.Run("fallback", func(t *testing.T) {
+		cache := &legacyCountingLoadCache{stubConcurrencyCache: stubConcurrencyCache{usersLoadBatch: map[int64]*UserLoadInfo{1: &UserLoadInfo{UserID: 1, CurrentConcurrency: 3, WaitingCount: 2}}, skipDefaultLoad: true}}
+		svc := NewConcurrencyService(cache)
+
+		result, err := svc.GetUsersLoadBatchFast(context.Background(), []UserWithConcurrency{{ID: 1, MaxConcurrency: 5}})
+		require.NoError(t, err)
+		require.Equal(t, 3, result[1].CurrentConcurrency)
+		require.Equal(t, 2, result[1].WaitingCount)
+		require.EqualValues(t, 1, cache.userLoadCalls.Load())
+	})
 }
 
 func TestGetAccountConcurrencyBatch(t *testing.T) {

@@ -9,7 +9,9 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/jsonvalidation"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	coderws "github.com/coder/websocket"
@@ -40,6 +42,16 @@ func (h *OpenAIGatewayHandler) Live(c *gin.Context) {
 	}
 	request, err := parseLiveCallRequest(c)
 	if err != nil {
+		if middleware2.RejectRequestBodyReadError(c, "handler.openai_gateway.live", err) {
+			return
+		}
+		var maxBytesErr *http.MaxBytesError
+		var readErr *httputil.RequestBodyReadError
+		var fieldErr *middleware2.GatewayRequestFieldConflictError
+		if errors.As(err, &maxBytesErr) || errors.As(err, &readErr) || errors.As(err, &fieldErr) {
+			middleware2.AbortWithGatewayJSONError(c, err)
+			return
+		}
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
@@ -52,6 +64,10 @@ func (h *OpenAIGatewayHandler) Live(c *gin.Context) {
 		rewrittenSession, rewriteErr := sjson.SetBytes(request.Session, "model", upstreamModel)
 		if rewriteErr != nil {
 			h.errorResponse(c, http.StatusInternalServerError, "api_error", "Failed to apply Composite model route")
+			return
+		}
+		if err := jsonvalidation.Validate(c.Request.Context(), rewrittenSession); err != nil {
+			middleware2.AbortWithGatewayJSONError(c, err)
 			return
 		}
 		request.Session = rewrittenSession
@@ -89,7 +105,7 @@ func (h *OpenAIGatewayHandler) Live(c *gin.Context) {
 		subscription,
 		service.QuotaPlatform(c.Request.Context(), apiKey),
 	); err != nil {
-		status, code, message, retryAfter := billingErrorDetails(err)
+		status, code, message, retryAfter := billingErrorDetails(c.Request, err)
 		if retryAfter > 0 {
 			c.Header("Retry-After", strconv.Itoa(retryAfter))
 		}
@@ -134,6 +150,16 @@ func (h *OpenAIGatewayHandler) Live(c *gin.Context) {
 }
 
 func parseLiveCallRequest(c *gin.Context) (*service.LiveCallRequest, error) {
+	if err := middleware2.ValidateLiveRequestJSON(c); err != nil {
+		return nil, err
+	}
+	body, err := httputil.PeekRequestBodyWithPrealloc(c.Request)
+	if err != nil {
+		return nil, err
+	}
+	if err := middleware2.ValidateGatewayRequestFields(c, body); err != nil {
+		return nil, err
+	}
 	contentType := strings.ToLower(c.GetHeader("Content-Type"))
 	if strings.HasPrefix(contentType, "multipart/form-data") {
 		sdp := c.PostForm("sdp")
@@ -207,6 +233,29 @@ func (h *OpenAIGatewayHandler) writeLiveCreateError(c *gin.Context, err error) {
 		}
 		h.errorResponse(c, http.StatusBadGateway, "api_error", "Live upstream request failed")
 	}
+}
+
+// ResolveLiveSidebandGroupID recovers the create-time group after validating
+// the authenticated API key and user. Route selection must additionally require
+// that this group remains in the API key's current billing candidate set.
+func (h *OpenAIGatewayHandler) ResolveLiveSidebandGroupID(c *gin.Context) (int64, bool) {
+	if h == nil || h.gatewayService == nil || c == nil || c.Request == nil {
+		return 0, false
+	}
+	apiKey, ok := middleware2.GetAPIKeyFromContext(c)
+	if !ok || apiKey == nil {
+		return 0, false
+	}
+	subject, ok := middleware2.GetAuthSubjectFromContext(c)
+	if !ok {
+		return 0, false
+	}
+	groupID, err := h.gatewayService.GetLiveCallRouteGroupIDForIdentity(
+		c.Request.Context(),
+		c.Param("call_id"),
+		service.LiveCallIdentity{APIKeyID: apiKey.ID, UserID: subject.UserID},
+	)
+	return groupID, err == nil && groupID > 0
 }
 
 func (h *OpenAIGatewayHandler) LiveSideband(c *gin.Context) {

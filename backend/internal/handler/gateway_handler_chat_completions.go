@@ -181,7 +181,7 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 	inflightRelease, err := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, tokenInflightEstimate(reqModel, body))
 	if err != nil {
 		reqLog.Info("gateway.cc.inflight_reservation_rejected", zap.Error(err))
-		status, code, message, retryAfter := billingErrorDetails(err)
+		status, code, message, retryAfter := billingErrorDetails(c.Request, err)
 		if retryAfter > 0 {
 			c.Header("Retry-After", strconv.Itoa(retryAfter))
 		}
@@ -525,6 +525,10 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 // chatCompletionsErrorResponse writes an error in OpenAI Chat Completions format.
 func (h *GatewayHandler) chatCompletionsErrorResponse(c *gin.Context, status int, errType, message string) {
 	h.chatCompletionsErrorResponseWithReason(c, status, errType, message, "")
+}
+
+func (h *GatewayHandler) chatCompletionsErrorResponseWithReason(c *gin.Context, status int, errType, message, reason string) {
+	h.chatCompletionsErrorResponseWithMetadata(c, status, errType, message, reason, nil)
 }
 
 func (h *GatewayHandler) chatCompletionsErrorResponseWithMetadata(c *gin.Context, status int, errType, message, reason string, metadata gin.H) {

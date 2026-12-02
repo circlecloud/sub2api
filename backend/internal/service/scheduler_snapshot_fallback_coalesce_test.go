@@ -205,6 +205,27 @@ func TestSchedulerSnapshotValuesReaderFiltersTimeBlockedAccounts(t *testing.T) {
 	require.Len(t, accounts, 2)
 }
 
+func TestSchedulerSnapshotValuesReaderFiltersCapabilityInPlace(t *testing.T) {
+	future := time.Now().Add(time.Hour)
+	cache := &valuesReaderCache{values: []Account{
+		{ID: 7321, Platform: PlatformOpenAI, Type: AccountTypeFireFly, Status: StatusActive, Schedulable: true},
+		{ID: 7322, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, RateLimitResetAt: &future},
+		{ID: 7323, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true},
+	}}
+	first := &cache.values[0]
+	svc := newFallbackCoalesceService(cache, nil)
+	groupID := int64(74)
+
+	accounts, _, err := svc.ListSchedulableAccountsForCapability(context.Background(), &groupID, PlatformOpenAI, false, AccountInterfaceCapabilityOpenAIResponses)
+	require.NoError(t, err)
+	require.Len(t, accounts, 1)
+	require.Equal(t, int64(7323), accounts[0].ID, "实时封禁和接口能力都参与过滤")
+	require.Same(t, first, &accounts[0], "两层过滤继续使用调用独占的原切片")
+	require.Zero(t, cache.snapshotCalls.Load())
+	require.Equal(t, Account{}, cache.values[1])
+	require.Equal(t, Account{}, cache.values[2], "被裁掉的尾部引用应释放")
+}
+
 // 合并回源时回写快照保留完整配置池，各调用方拿到的切片只含当前可调度的账号。
 func TestSchedulerFallbackPublishesPoolAndReturnsSchedulable(t *testing.T) {
 	future := time.Now().Add(time.Hour)

@@ -11,7 +11,7 @@ import (
 )
 
 func TestBillingErrorDetails_MapsGroupRPMExceededToTooManyRequests(t *testing.T) {
-	status, code, msg, retryAfter := billingErrorDetails(service.ErrGroupRPMExceeded)
+	status, code, msg, retryAfter := billingErrorDetails(newBillingErrorDetailsRequest(""), service.ErrGroupRPMExceeded)
 	require.Equal(t, http.StatusTooManyRequests, status)
 	require.Equal(t, "rate_limit_exceeded", code)
 	require.NotEmpty(t, msg)
@@ -20,7 +20,7 @@ func TestBillingErrorDetails_MapsGroupRPMExceededToTooManyRequests(t *testing.T)
 }
 
 func TestBillingErrorDetails_MapsUserRPMExceededToTooManyRequests(t *testing.T) {
-	status, code, msg, retryAfter := billingErrorDetails(service.ErrUserRPMExceeded)
+	status, code, msg, retryAfter := billingErrorDetails(newBillingErrorDetailsRequest(""), service.ErrUserRPMExceeded)
 	require.Equal(t, http.StatusTooManyRequests, status)
 	require.Equal(t, "rate_limit_exceeded", code)
 	require.NotEmpty(t, msg)
@@ -29,27 +29,58 @@ func TestBillingErrorDetails_MapsUserRPMExceededToTooManyRequests(t *testing.T) 
 }
 
 func TestBillingErrorDetails_APIKeyRateLimitStillMaps(t *testing.T) {
-	// 回归保护：加 RPM 分支后不应影响已有 APIKey rate limit 的映射。
 	for _, err := range []error{
 		service.ErrAPIKeyRateLimit5hExceeded,
 		service.ErrAPIKeyRateLimit1dExceeded,
 		service.ErrAPIKeyRateLimit7dExceeded,
 	} {
-		status, code, _, _ := billingErrorDetails(err)
+		status, code, msg, retryAfter := billingErrorDetails(newBillingErrorDetailsRequest(""), err)
 		require.Equal(t, http.StatusTooManyRequests, status, "status for %v", err)
 		require.Equal(t, "rate_limit_exceeded", code)
+		require.NotEmpty(t, msg)
+		require.Equal(t, 0, retryAfter)
 	}
 }
 
+func TestBillingErrorDetails_LocalizesGroupLimitWithMetadata(t *testing.T) {
+	err := service.ErrDailyLimitExceeded.WithMetadata(map[string]string{"group_name": "专业版分组"})
+	status, code, msg, retryAfter := billingErrorDetails(newBillingErrorDetailsRequest(""), err)
+	require.Equal(t, http.StatusTooManyRequests, status)
+	require.Equal(t, "rate_limit_exceeded", code)
+	require.Equal(t, "分组「专业版分组」今日用量已达上限", msg)
+	require.Equal(t, 0, retryAfter)
+}
+
+func TestBillingErrorDetailsWithMetadata_ReturnsExplicitReasonAndContext(t *testing.T) {
+	err := service.ErrDailyLimitExceeded.WithMetadata(map[string]string{
+		"api_key_id": "17",
+		"user_id":    "23",
+		"group_id":   "42",
+		"group_name": "专业版分组",
+	})
+
+	status, code, msg, reason, metadata, retryAfter := billingErrorDetailsWithMetadata(newBillingErrorDetailsRequest(""), err)
+
+	require.Equal(t, http.StatusTooManyRequests, status)
+	require.Equal(t, "rate_limit_exceeded", code)
+	require.Equal(t, "分组「专业版分组」今日用量已达上限", msg)
+	require.Equal(t, "DAILY_LIMIT_EXCEEDED", reason)
+	require.Equal(t, "17", metadata["api_key_id"])
+	require.Equal(t, "23", metadata["user_id"])
+	require.Equal(t, "42", metadata["group_id"])
+	require.Equal(t, 0, retryAfter)
+}
+
 func TestBillingErrorDetails_BillingServiceUnavailableMapsTo503(t *testing.T) {
-	status, code, _, retryAfter := billingErrorDetails(service.ErrBillingServiceUnavailable)
+	status, code, msg, retryAfter := billingErrorDetails(newBillingErrorDetailsRequest(""), service.ErrBillingServiceUnavailable)
 	require.Equal(t, http.StatusServiceUnavailable, status)
 	require.Equal(t, "billing_service_error", code)
+	require.NotEmpty(t, msg)
 	require.Equal(t, 0, retryAfter, "non-RPM errors should not set Retry-After")
 }
 
 func TestBillingErrorDetails_UnknownErrorFallsBackTo403(t *testing.T) {
-	status, code, msg, _ := billingErrorDetails(service.ErrInsufficientBalance)
+	status, code, msg, _ := billingErrorDetails(newBillingErrorDetailsRequest(""), service.ErrInsufficientBalance)
 	require.Equal(t, http.StatusForbidden, status)
 	require.Equal(t, "billing_error", code)
 	require.NotEmpty(t, msg)
@@ -113,7 +144,7 @@ func TestBillingErrorDetails_T10_QuotaExhaustedReturns429WithRetryAfter(t *testi
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			status, code, _, retryAfter := billingErrorDetails(tc.err)
+			status, code, _, retryAfter := billingErrorDetails(newBillingErrorDetailsRequest(""), tc.err)
 			if status != http.StatusTooManyRequests {
 				t.Errorf("status = %d, want 429", status)
 			}
@@ -125,4 +156,15 @@ func TestBillingErrorDetails_T10_QuotaExhaustedReturns429WithRetryAfter(t *testi
 			}
 		})
 	}
+}
+
+func newBillingErrorDetailsRequest(acceptLanguage string) *http.Request {
+	req, err := http.NewRequest(http.MethodGet, "/v1/test", nil)
+	if err != nil {
+		panic(err)
+	}
+	if acceptLanguage != "" {
+		req.Header.Set("Accept-Language", acceptLanguage)
+	}
+	return req
 }

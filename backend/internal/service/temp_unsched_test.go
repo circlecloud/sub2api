@@ -185,10 +185,15 @@ func TestAccount_GetTempUnschedulableRules(t *testing.T) {
 		wantCount int
 	}{
 		{
-			name: "has_rules",
+			name: "has_rules_including_transport_zero",
 			account: &Account{
 				Credentials: map[string]any{
 					"temp_unschedulable_rules": []any{
+						map[string]any{
+							"error_code":       float64(0),
+							"keywords":         []any{"connection refused"},
+							"duration_minutes": float64(7),
+						},
 						map[string]any{
 							"error_code":       float64(503),
 							"keywords":         []any{"overloaded"},
@@ -202,7 +207,7 @@ func TestAccount_GetTempUnschedulableRules(t *testing.T) {
 					},
 				},
 			},
-			wantCount: 2,
+			wantCount: 3,
 		},
 		{
 			name: "empty_rules",

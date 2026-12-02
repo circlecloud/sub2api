@@ -1013,11 +1013,12 @@ func truncateForLog(b []byte, maxBytes int) string {
 // 在 path 后附加 beta=true 和可选的 proxy 查询参数
 func (s *GatewayService) buildCustomRelayURL(ctx context.Context, baseURL, path string, account *Account) (string, error) {
 	u := strings.TrimRight(baseURL, "/") + path + "?beta=true"
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL := account.Proxy.URL()
-		if proxyURL != "" {
-			u += "&proxy=" + url.QueryEscape(proxyURL)
-		}
+	proxyURL, err := s.ResolveAccountProxyURL(ctx, account, claudeAPIURL)
+	if err != nil {
+		return "", fmt.Errorf("resolve proxy: %w", err)
+	}
+	if proxyURL != "" {
+		u += "&proxy=" + url.QueryEscape(proxyURL)
 	}
 	return u, nil
 }

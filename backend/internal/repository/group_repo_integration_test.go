@@ -904,44 +904,56 @@ func (s *GroupRepoSuite) TestListBindableWithFiltersAppliesFilterBeforePaginatio
 }
 
 func (s *GroupRepoSuite) TestListActiveByPlatform() {
-	s.Require().NoError(s.repo.Create(s.ctx, &service.Group{
-		Name:             "g1",
+	baseGroups, err := s.repo.ListActiveByPlatform(s.ctx, service.PlatformAnthropic)
+	s.Require().NoError(err, "ListActiveByPlatform base")
+
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	activeAnthropic := &service.Group{
+		Name:             "list-active-anthropic-" + suffix,
 		Platform:         service.PlatformAnthropic,
 		RateMultiplier:   1.0,
 		IsExclusive:      false,
 		Status:           service.StatusActive,
 		SubscriptionType: service.SubscriptionTypeStandard,
-	}))
-	s.Require().NoError(s.repo.Create(s.ctx, &service.Group{
-		Name:             "g2",
+	}
+	activeOpenAI := &service.Group{
+		Name:             "list-active-openai-" + suffix,
 		Platform:         service.PlatformOpenAI,
 		RateMultiplier:   1.0,
 		IsExclusive:      false,
 		Status:           service.StatusActive,
 		SubscriptionType: service.SubscriptionTypeStandard,
-	}))
-	s.Require().NoError(s.repo.Create(s.ctx, &service.Group{
-		Name:             "g3",
+	}
+	disabledAnthropic := &service.Group{
+		Name:             "list-disabled-anthropic-" + suffix,
 		Platform:         service.PlatformAnthropic,
 		RateMultiplier:   1.0,
 		IsExclusive:      false,
 		Status:           service.StatusDisabled,
 		SubscriptionType: service.SubscriptionTypeStandard,
-	}))
+	}
+	s.Require().NoError(s.repo.Create(s.ctx, activeAnthropic))
+	s.Require().NoError(s.repo.Create(s.ctx, activeOpenAI))
+	s.Require().NoError(s.repo.Create(s.ctx, disabledAnthropic))
 
 	groups, err := s.repo.ListActiveByPlatform(s.ctx, service.PlatformAnthropic)
 	s.Require().NoError(err, "ListActiveByPlatform")
-	// 1 default anthropic group + 1 test active anthropic group = 2 total
-	s.Require().Len(groups, 2)
-	// Verify our test group is in the results
-	var found bool
-	for _, g := range groups {
-		if g.Name == "g1" {
-			found = true
-			break
-		}
+
+	expectedIDs := make([]int64, 0, len(baseGroups)+1)
+	for _, g := range baseGroups {
+		expectedIDs = append(expectedIDs, g.ID)
 	}
-	s.Require().True(found, "g1 group should be in results")
+	expectedIDs = append(expectedIDs, activeAnthropic.ID)
+
+	actualIDs := make([]int64, 0, len(groups))
+	for _, g := range groups {
+		s.Require().Equal(service.PlatformAnthropic, g.Platform, "result must match requested platform")
+		s.Require().Equal(service.StatusActive, g.Status, "result must contain only active groups")
+		actualIDs = append(actualIDs, g.ID)
+	}
+	s.Require().ElementsMatch(expectedIDs, actualIDs, "result must equal the baseline plus the active Anthropic fixture")
+	s.Require().NotContains(actualIDs, activeOpenAI.ID, "active group from another platform must be excluded")
+	s.Require().NotContains(actualIDs, disabledAnthropic.ID, "disabled group from the requested platform must be excluded")
 }
 
 // --- ExistsByName ---

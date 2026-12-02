@@ -554,8 +554,9 @@ func TestAdminService_AdminUpdateAPIKeyGroupID_ExclusiveGroup_AllowedGroupAddFai
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "add group to user allowed groups")
 	require.True(t, userRepo.addGroupCalled)
-	// apiKey 不应被更新
-	require.Nil(t, apiKeyRepo.updated)
+	// 无事务测试桩路径也必须补偿回原绑定状态。
+	require.NotNil(t, apiKeyRepo.updated)
+	require.Nil(t, apiKeyRepo.updated.GroupID)
 }
 
 func TestAdminService_AdminUpdateAPIKeyGroupID_Unbind_NoAllowedGroupUpdate(t *testing.T) {

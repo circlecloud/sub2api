@@ -11,6 +11,17 @@ import (
 
 const simpleModeDefaultGroupDescription = "Auto-created default group"
 
+func simpleModeDefaultGroupRequirements() map[string]int {
+	return map[string]int{
+		service.PlatformAnthropic:   1,
+		service.PlatformOpenAI:      1,
+		service.PlatformGemini:      1,
+		service.PlatformKiro:        1,
+		service.PlatformGrok:        1,
+		service.PlatformAntigravity: 2,
+	}
+}
+
 func ensureSimpleModeDefaultGroups(ctx context.Context, client *dbent.Client) error {
 	if client == nil {
 		return fmt.Errorf("nil ent client")
@@ -20,13 +31,7 @@ func ensureSimpleModeDefaultGroups(ctx context.Context, client *dbent.Client) er
 		return err
 	}
 
-	requiredByPlatform := map[string]int{
-		service.PlatformAnthropic:   1,
-		service.PlatformOpenAI:      1,
-		service.PlatformGemini:      1,
-		service.PlatformAntigravity: 2,
-		service.PlatformGrok:        1,
-	}
+	requiredByPlatform := simpleModeDefaultGroupRequirements()
 
 	for platform, minCount := range requiredByPlatform {
 		count, err := client.Group.Query().

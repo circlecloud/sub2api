@@ -139,10 +139,11 @@ func TestOpenAIResponsesOrphanPrecheckLargeEscapedContent(t *testing.T) {
 		defer cancel()
 		executable, err := os.Executable()
 		require.NoError(t, err)
-		cmd := exec.CommandContext(ctx, executable, "-test.run=^"+regexp.QuoteMeta(t.Name())+"$", "-test.count=1")
+		cmd := exec.CommandContext(ctx, executable, "-test.run=^"+regexp.QuoteMeta(t.Name())+"$", "-test.count=1", "-test.parallel=1", "-test.v")
 		cmd.Env = append(os.Environ(), childEnv+"=1")
 		output, err := cmd.CombinedOutput()
 		require.NoError(t, err, "isolated allocation test failed:\n%s", output)
+		t.Logf("isolated allocation check:\n%s", output)
 		return
 	}
 
@@ -153,6 +154,7 @@ func TestOpenAIResponsesOrphanPrecheckLargeEscapedContent(t *testing.T) {
 			panic("unexpected cleanup candidate")
 		}
 	})
+	t.Logf("allocations per run: %v", allocations)
 	require.Zero(t, allocations, "large borrowed strings must not be unescaped or copied")
 }
 

@@ -45,7 +45,12 @@ const (
 
 	defaultSchedulerSnapshotMGetChunkSize  = 128
 	defaultSchedulerSnapshotWriteChunkSize = 256
+	defaultSchedulerAccountDeleteChunkSize = 512
 	schedulerLastUsedUpdateChunkSize       = 256
+	schedulerBucketMetaTTL                 = 24 * time.Hour
+	schedulerAccountCacheTTL               = 24 * time.Hour
+	schedulerOutboxTTL                     = 7 * 24 * time.Hour
+	schedulerCompactSnapshotWriteChunkSize = 1000
 
 	// snapshotGraceTTLSeconds 旧快照过期的宽限期（秒）。
 	// 替代立即 DEL，让正在读取旧版本的 reader 有足够时间完成 ZRANGE。
@@ -76,18 +81,27 @@ const (
 )
 
 var updateSchedulerLastUsedScript = redis.NewScript(`
+local ttl = tonumber(ARGV[#ARGV])
+if ttl == nil or ttl <= 0 then
+    return redis.error_reply('invalid last_used ttl')
+end
+
 local updated = 0
-for index = 1, #ARGV do
-    local key_index = (index - 1) * 2 + 1
+for index = 1, #ARGV - 1 do
+    local key_index = (index - 1) * 3 + 1
     local candidate = tonumber(ARGV[index])
     if candidate == nil then
         return redis.error_reply('invalid last_used value')
     end
     if redis.call('EXISTS', KEYS[key_index]) == 1 then
-        local current = tonumber(redis.call('GET', KEYS[key_index + 1]))
+        redis.call('EXPIRE', KEYS[key_index], ttl)
+        redis.call('EXPIRE', KEYS[key_index + 1], ttl)
+        local current = tonumber(redis.call('GET', KEYS[key_index + 2]))
         if current == nil or candidate > current then
-            redis.call('SET', KEYS[key_index + 1], ARGV[index])
+            redis.call('SET', KEYS[key_index + 2], ARGV[index], 'EX', ttl)
             updated = updated + 1
+        else
+            redis.call('EXPIRE', KEYS[key_index + 2], ttl)
         end
     end
 end
@@ -275,7 +289,8 @@ type schedulerCache struct {
 // schedulerSnapshotEntry 是一个 bucket 的已解码快照。
 // revisions 依次是全局修订号与该 bucket 成员可能涉及的各平台修订号（见 schedulerSnapshotTagKeys）。
 // accounts 是按快照顺序排列的母本，发布后只读，指针不外泄；母本可以同时被多个条目引用。
-// ids、payloads、lastUsedKeys 与 accounts 一一对齐，payloads 是解码出母本的精简记录原文。
+// lastUsedKeys 与 accounts 一一对齐；传统快照另保留对齐的 ids、payloads，以复用原文未变的母本。
+// 紧凑快照直接解码版本数据，ids、payloads 留空。
 // 每次读取都按值复制出本次请求独占的副本再套用 last_used。
 type schedulerSnapshotEntry struct {
 	active       string
@@ -454,56 +469,73 @@ func (c *schedulerCache) loadSnapshotEntry(ctx context.Context, bucket service.S
 		return previous, nil
 	}
 
-	ids, err := c.rdb.ZRange(ctx, schedulerSnapshotKey(bucket, active), 0, -1).Result()
-	if err != nil {
-		return nil, err
-	}
-	if len(ids) == 0 {
-		// 空快照视为缓存未命中，触发数据库回退查询
-		// 这解决了新分组创建后立即绑定账号时的竞态条件问题
-		c.dropSnapshotEntry(bucketKey)
-		return nil, nil
-	}
-
-	keys := make([]string, 0, len(ids))
-	lastUsedKeys := make([]string, 0, len(ids))
-	for _, id := range ids {
-		keys = append(keys, schedulerAccountMetaKey(id))
-		lastUsedKeys = append(lastUsedKeys, schedulerLastUsedKey(id))
-	}
-	values, err := c.mgetChunked(ctx, keys)
-	if err != nil {
-		return nil, err
-	}
-	if len(values) != len(ids) {
-		return nil, fmt.Errorf("unexpected scheduler account metadata count: got %d, want %d", len(values), len(ids))
-	}
-
-	reusable := previous.masterIndex()
-	masters := make([]*service.Account, len(values))
-	payloads := make([]string, len(values))
-	for i, val := range values {
-		if val == nil {
+	var ids, payloads, lastUsedKeys []string
+	var masters []*service.Account
+	if accounts, handled, hit, err := c.getCompactSnapshot(ctx, bucket, active); handled {
+		if err != nil || !hit {
+			c.dropSnapshotEntry(bucketKey)
+			return nil, err
+		}
+		masters = accounts
+		lastUsedKeys = make([]string, 0, len(masters))
+		for _, master := range masters {
+			// 紧凑快照解码出独立母本，发布前完成预处理。
+			master.PrepareSharedSnapshot()
+			lastUsedKeys = append(lastUsedKeys, schedulerLastUsedKey(strconv.FormatInt(master.ID, 10)))
+		}
+	} else {
+		var err error
+		ids, err = c.rdb.ZRange(ctx, schedulerSnapshotKey(bucket, active), 0, -1).Result()
+		if err != nil {
+			return nil, err
+		}
+		if len(ids) == 0 {
+			// 空快照视为缓存未命中，触发数据库回退查询
+			// 这解决了新分组创建后立即绑定账号时的竞态条件问题
 			c.dropSnapshotEntry(bucketKey)
 			return nil, nil
 		}
-		payload, err := schedulerCachePayload(val)
+
+		keys := make([]string, 0, len(ids))
+		lastUsedKeys = make([]string, 0, len(ids))
+		for _, id := range ids {
+			keys = append(keys, schedulerAccountMetaKey(id))
+			lastUsedKeys = append(lastUsedKeys, schedulerLastUsedKey(id))
+		}
+		values, err := c.mgetChunked(ctx, keys)
 		if err != nil {
 			return nil, err
 		}
-		if j, ok := reusable[ids[i]]; ok && previous.payloads[j] == payload && previous.accounts[j].SharedSnapshotCurrent() {
-			masters[i] = previous.accounts[j]
-			payloads[i] = previous.payloads[j]
-			continue
+		if len(values) != len(ids) {
+			return nil, fmt.Errorf("unexpected scheduler account metadata count: got %d, want %d", len(values), len(ids))
 		}
-		account, err := decodeCachedAccountPayload(payload)
-		if err != nil {
-			return nil, err
+
+		reusable := previous.masterIndex()
+		masters = make([]*service.Account, len(values))
+		payloads = make([]string, len(values))
+		for i, val := range values {
+			if val == nil {
+				c.dropSnapshotEntry(bucketKey)
+				return nil, nil
+			}
+			payload, err := schedulerCachePayload(val)
+			if err != nil {
+				return nil, err
+			}
+			if j, ok := reusable[ids[i]]; ok && previous.payloads[j] == payload && previous.accounts[j].SharedSnapshotCurrent() {
+				masters[i] = previous.accounts[j]
+				payloads[i] = previous.payloads[j]
+				continue
+			}
+			account, err := decodeCachedAccountPayload(payload)
+			if err != nil {
+				return nil, err
+			}
+			// 母本发布进缓存前由本 goroutine 完成预处理，发布后只读。
+			account.PrepareSharedSnapshot()
+			masters[i] = account
+			payloads[i] = payload
 		}
-		// 母本发布进缓存前由本 goroutine 完成预处理，发布后只读。
-		account.PrepareSharedSnapshot()
-		masters[i] = account
-		payloads[i] = payload
 	}
 
 	entry := &schedulerSnapshotEntry{
@@ -656,19 +688,29 @@ func (c *schedulerCache) dropSnapshotEntry(bucketKey string) {
 	c.snapshotMu.Unlock()
 }
 
-// schedulerSnapshotTagKeys 返回 GetSnapshot 一次读取的键：ready、active、全局修订号、bucket 平台的修订号，
-// mixed 模式再加 antigravity 平台的修订号。按平台判定失效依赖 bucket 成员只取自 bucket 平台
-// （mixed 模式另含开启混合调度的 antigravity 账号）；账号平台发生变化时，写入方另行写入全局修订号。
+// schedulerSnapshotTagKeys 返回 GetSnapshot 一次读取的键：ready、active、全局修订号，
+// 以及按接口能力与调度模式实际可能进入 bucket 的各平台修订号。forced 只包含本平台；
+// Kiro 账号仅进入自身平台 bucket，跨平台 Antigravity 账号仅进入 mixed。
+// 账号平台发生变化时，写入方另行写入全局修订号。
 func schedulerSnapshotTagKeys(bucket service.SchedulerBucket) []string {
-	keys := make([]string, 0, 5)
+	platforms := []string{bucket.Platform}
+	for _, platform := range service.AccountCandidatePlatformsForInterface(bucket.Platform, bucket.Capability, bucket.Mode == service.SchedulerModeForced) {
+		if platform == service.PlatformAntigravity && platform != bucket.Platform && bucket.Mode != service.SchedulerModeMixed {
+			continue
+		}
+		if !slices.Contains(platforms, platform) {
+			platforms = append(platforms, platform)
+		}
+	}
+
+	keys := make([]string, 0, 3+len(platforms))
 	keys = append(keys,
 		schedulerBucketKey(schedulerReadyPrefix, bucket),
 		schedulerBucketKey(schedulerActivePrefix, bucket),
 		schedulerAccountMetaRevisionKey,
-		schedulerAccountMetaRevisionKeyForPlatform(bucket.Platform),
 	)
-	if bucket.Mode == service.SchedulerModeMixed && bucket.Platform != service.PlatformAntigravity {
-		keys = append(keys, schedulerAccountMetaRevisionKeyForPlatform(service.PlatformAntigravity))
+	for _, platform := range platforms {
+		keys = append(keys, schedulerAccountMetaRevisionKeyForPlatform(platform))
 	}
 	return keys
 }
@@ -709,7 +751,11 @@ func (c *schedulerCache) CaptureBucketWriteToken(ctx context.Context, bucket ser
 }
 
 func (c *schedulerCache) RetireBucket(ctx context.Context, bucket service.SchedulerBucket) error {
-	snapshotKeyPrefix := fmt.Sprintf("%s%d:%s:%s:v", schedulerSnapshotPrefix, bucket.GroupID, bucket.Platform, bucket.Mode)
+	oldCompactActive := ""
+	if isCompactOpenAISnapshotBucket(bucket) {
+		oldCompactActive, _ = c.rdb.Get(ctx, schedulerBucketKey(schedulerActivePrefix, bucket)).Result()
+	}
+	snapshotKeyPrefix := schedulerSnapshotKeyPrefix(bucket)
 	result, err := retireBucketScript.Run(ctx, c.rdb, []string{
 		schedulerBucketKey(schedulerEpochPrefix, bucket),
 		schedulerBucketKey(schedulerRetiredPrefix, bucket),
@@ -723,11 +769,18 @@ func (c *schedulerCache) RetireBucket(ctx context.Context, bucket service.Schedu
 	if result < 1 {
 		return fmt.Errorf("retire scheduler bucket %s returned invalid epoch %d", bucket.String(), result)
 	}
+	if oldCompactActive != "" {
+		_ = c.expireCompactSnapshot(ctx, bucket, oldCompactActive, snapshotGraceTTLSeconds*time.Second)
+	}
 	return nil
 }
 
 func (c *schedulerCache) ReopenBucket(ctx context.Context, bucket service.SchedulerBucket) (service.SchedulerBucketWriteToken, error) {
-	snapshotKeyPrefix := fmt.Sprintf("%s%d:%s:%s:v", schedulerSnapshotPrefix, bucket.GroupID, bucket.Platform, bucket.Mode)
+	oldCompactActive := ""
+	if isCompactOpenAISnapshotBucket(bucket) {
+		oldCompactActive, _ = c.rdb.Get(ctx, schedulerBucketKey(schedulerActivePrefix, bucket)).Result()
+	}
+	snapshotKeyPrefix := schedulerSnapshotKeyPrefix(bucket)
 	result, err := reopenBucketScript.Run(ctx, c.rdb, []string{
 		schedulerBucketKey(schedulerEpochPrefix, bucket),
 		schedulerBucketKey(schedulerRetiredPrefix, bucket),
@@ -740,6 +793,9 @@ func (c *schedulerCache) ReopenBucket(ctx context.Context, bucket service.Schedu
 	}
 	if err := schedulerBucketWriteResultError(result, bucket); err != nil {
 		return service.SchedulerBucketWriteToken{}, err
+	}
+	if oldCompactActive != "" {
+		_ = c.expireCompactSnapshot(ctx, bucket, oldCompactActive, snapshotGraceTTLSeconds*time.Second)
 	}
 	return service.SchedulerBucketWriteToken{Bucket: bucket, Epoch: result}, nil
 }
@@ -804,9 +860,7 @@ func (c *schedulerCache) SetSnapshot(ctx context.Context, bucket service.Schedul
 	if err != nil {
 		return err
 	}
-	// 快照成员最终只依赖可编码账号的有序 ID；直接复用 ID 路径，避免为
-	// 随后立即丢弃的完整 Account 再分配一份临时切片。
-	if _, err := c.writeSnapshotVersionAndReturnAccountIDs(ctx, bucket, version, accounts); err != nil {
+	if err := c.writeSnapshotVersion(ctx, bucket, version, accounts); err != nil {
 		return err
 	}
 	return c.activateSnapshotVersion(ctx, bucket, token, version)
@@ -839,6 +893,9 @@ func (c *schedulerCache) SetSnapshotByAccountIDs(ctx context.Context, bucket ser
 	if !token.ValidFor(bucket) {
 		return fmt.Errorf("%w: bucket=%s", service.ErrSchedulerBucketWriteFenced, bucket.String())
 	}
+	if isCompactOpenAISnapshotBucket(bucket) {
+		return fmt.Errorf("scheduler compact snapshot requires full accounts: bucket=%s", bucket.String())
+	}
 	version, err := c.allocateSnapshotVersion(ctx, bucket, token)
 	if err != nil {
 		return err
@@ -864,6 +921,19 @@ func (c *schedulerCache) allocateSnapshotVersion(ctx context.Context, bucket ser
 	return strconv.FormatInt(result, 10), nil
 }
 
+func (c *schedulerCache) writeSnapshotVersion(ctx context.Context, bucket service.SchedulerBucket, version string, accounts []service.Account) error {
+	accounts = inheritSchedulerSubscriptionMetadata(accounts)
+	if isCompactOpenAISnapshotBucket(bucket) {
+		// Compact snapshots own their complete scheduling payload. Do not create
+		// global account keys solely to make the legacy ID-only path reusable.
+		return c.setCompactSnapshot(ctx, bucket, version, accounts)
+	}
+	accountIDs, err := c.writeAccountIDs(ctx, accounts)
+	if err != nil {
+		return err
+	}
+	return c.writeSnapshotAccountIDs(ctx, bucket, version, accountIDs)
+}
 func (c *schedulerCache) writeSnapshotVersionAndReturnAccountIDs(ctx context.Context, bucket service.SchedulerBucket, version string, accounts []service.Account) ([]int64, error) {
 	accountIDs, err := c.writeAccountIDs(ctx, accounts)
 	if err != nil {
@@ -876,8 +946,10 @@ func (c *schedulerCache) writeSnapshotVersionAndReturnAccountIDs(ctx context.Con
 }
 
 func (c *schedulerCache) writeSnapshotAccountIDs(ctx context.Context, bucket service.SchedulerBucket, version string, accountIDs []int64) error {
-	members := schedulerSnapshotMembers(accountIDs)
-	return c.writeSnapshotMembers(ctx, bucket, version, members)
+	if isCompactOpenAISnapshotBucket(bucket) {
+		return fmt.Errorf("scheduler compact snapshot requires full accounts: bucket=%s", bucket.String())
+	}
+	return c.writeSnapshotMembers(ctx, bucket, version, schedulerSnapshotMembers(accountIDs))
 }
 
 func schedulerSnapshotMembers(accountIDs []int64) []redis.Z {
@@ -897,32 +969,38 @@ func schedulerSnapshotMembers(accountIDs []int64) []redis.Z {
 }
 
 func (c *schedulerCache) writeSnapshotMembers(ctx context.Context, bucket service.SchedulerBucket, version string, members []redis.Z) error {
-	if len(members) == 0 {
-		return nil
-	}
 	snapshotKey := schedulerSnapshotKey(bucket, version)
 	pipe := c.rdb.Pipeline()
-	for start := 0; start < len(members); start += c.writeChunkSize {
-		end := start + c.writeChunkSize
-		if end > len(members) {
-			end = len(members)
+	if len(members) == 0 {
+		pipe.Del(ctx, snapshotKey)
+	} else {
+		for start := 0; start < len(members); start += c.writeChunkSize {
+			end := start + c.writeChunkSize
+			if end > len(members) {
+				end = len(members)
+			}
+			pipe.ZAdd(ctx, snapshotKey, members[start:end]...)
 		}
-		pipe.ZAdd(ctx, snapshotKey, members[start:end]...)
 	}
+	pipe.Expire(ctx, snapshotKey, schedulerBucketMetaTTL)
 	_, err := pipe.Exec(ctx)
 	return err
 }
 
 func (c *schedulerCache) activateSnapshotVersion(ctx context.Context, bucket service.SchedulerBucket, token service.SchedulerBucketWriteToken, version string) error {
 	snapshotKey := schedulerSnapshotKey(bucket, version)
+	activeKey := schedulerBucketKey(schedulerActivePrefix, bucket)
+	readyKey := schedulerBucketKey(schedulerReadyPrefix, bucket)
+	versionKey := schedulerBucketKey(schedulerVersionPrefix, bucket)
+	oldCompactActive := ""
+	if isCompactOpenAISnapshotBucket(bucket) {
+		oldCompactActive, _ = c.rdb.Get(ctx, activeKey).Result()
+	}
+
 	// Phase 2: 原子 CAS 切换版本，同时再次校验退休状态与 writer epoch。
 	// Lua 脚本保证：仅当新版本 >= 当前激活版本时才切换 active 指针，
 	// 防止并发写入导致版本回滚。
 	// 旧快照使用 EXPIRE 宽限期而非立即 DEL，避免 reader 竞态。
-	activeKey := schedulerBucketKey(schedulerActivePrefix, bucket)
-	readyKey := schedulerBucketKey(schedulerReadyPrefix, bucket)
-	snapshotKeyPrefix := fmt.Sprintf("%s%d:%s:%s:v", schedulerSnapshotPrefix, bucket.GroupID, bucket.Platform, bucket.Mode)
-
 	keys := []string{
 		activeKey,
 		readyKey,
@@ -931,13 +1009,33 @@ func (c *schedulerCache) activateSnapshotVersion(ctx context.Context, bucket ser
 		schedulerBucketKey(schedulerEpochPrefix, bucket),
 		schedulerBucketKey(schedulerRetiredPrefix, bucket),
 	}
-	args := []any{version, bucket.String(), snapshotKeyPrefix, snapshotGraceTTLSeconds, token.Epoch}
-
+	args := []any{version, bucket.String(), schedulerSnapshotKeyPrefix(bucket), snapshotGraceTTLSeconds, token.Epoch}
 	result, err := activateSnapshotScript.Run(ctx, c.rdb, keys, args...).Int64()
 	if err != nil {
+		_ = c.deleteSnapshotVersionData(context.Background(), bucket, version)
 		return err
 	}
-	return schedulerBucketWriteResultError(result, bucket)
+	if err := schedulerBucketWriteResultError(result, bucket); err != nil {
+		_ = c.deleteSnapshotVersionData(context.Background(), bucket, version)
+		return err
+	}
+	if result == 0 {
+		_ = c.deleteSnapshotVersionData(context.Background(), bucket, version)
+		return nil
+	}
+
+	pipe := c.rdb.Pipeline()
+	pipe.Expire(ctx, activeKey, schedulerBucketMetaTTL)
+	pipe.Expire(ctx, readyKey, schedulerBucketMetaTTL)
+	pipe.Expire(ctx, versionKey, schedulerBucketMetaTTL)
+	pipe.Expire(ctx, schedulerBucketSetKey, schedulerOutboxTTL)
+	if _, err := pipe.Exec(ctx); err != nil {
+		return err
+	}
+	if oldCompactActive != "" && oldCompactActive != version {
+		_ = c.expireCompactSnapshot(ctx, bucket, oldCompactActive, snapshotGraceTTLSeconds*time.Second)
+	}
+	return c.pruneInactiveBucket(ctx, bucket)
 }
 
 func schedulerBucketWriteResultError(result int64, bucket service.SchedulerBucket) error {
@@ -985,17 +1083,43 @@ func (c *schedulerCache) SetAccount(ctx context.Context, account *service.Accoun
 }
 
 func (c *schedulerCache) DeleteAccount(ctx context.Context, accountID int64) error {
-	if accountID <= 0 {
+	return c.DeleteAccounts(ctx, []int64{accountID})
+}
+
+func (c *schedulerCache) DeleteAccounts(ctx context.Context, accountIDs []int64) error {
+	if len(accountIDs) == 0 {
 		return nil
 	}
-	id := strconv.FormatInt(accountID, 10)
-	// 删除精简记录与推进全局修订号在同一个 MULTI 中原子执行：读到删除结果的读者也读到新修订号，
+	accountIDs = normalizePositiveInt64s(accountIDs)
+	if len(accountIDs) == 0 {
+		return nil
+	}
+
+	// 每块删除与推进全局修订号在同一个 MULTI 中原子执行：读到删除结果的读者也读到新修订号，
 	// 进程内快照缓存不会给出已删除的账号。
 	pipe := c.rdb.TxPipeline()
-	pipe.Del(ctx, schedulerAccountKey(id), schedulerAccountMetaKey(id), schedulerLastUsedKey(id))
-	pipe.Set(ctx, schedulerAccountMetaRevisionKey, newSchedulerAccountMetaRevision(), 0)
-	_, err := pipe.Exec(ctx)
-	return err
+	pending := 0
+	flush := func() error {
+		if pending == 0 {
+			return nil
+		}
+		pipe.Set(ctx, schedulerAccountMetaRevisionKey, newSchedulerAccountMetaRevision(), 0)
+		_, err := pipe.Exec(ctx)
+		pipe = c.rdb.TxPipeline()
+		pending = 0
+		return err
+	}
+	for _, accountID := range accountIDs {
+		id := strconv.FormatInt(accountID, 10)
+		pipe.Del(ctx, schedulerAccountKey(id), schedulerAccountMetaKey(id), schedulerLastUsedKey(id))
+		pending++
+		if pending >= defaultSchedulerAccountDeleteChunkSize {
+			if err := flush(); err != nil {
+				return err
+			}
+		}
+	}
+	return flush()
 }
 
 func (c *schedulerCache) UpdateLastUsed(ctx context.Context, updates map[int64]time.Time) error {
@@ -1006,13 +1130,14 @@ func (c *schedulerCache) UpdateLastUsed(ctx context.Context, updates map[int64]t
 	pipe := c.rdb.Pipeline()
 	queued := 0
 	metaDeleted := false
-	keys := make([]string, 0, schedulerLastUsedUpdateChunkSize*2)
+	keys := make([]string, 0, schedulerLastUsedUpdateChunkSize*3)
 	args := make([]any, 0, schedulerLastUsedUpdateChunkSize)
 	queueBatch := func() {
 		if len(args) == 0 {
 			return
 		}
-		updateSchedulerLastUsedScript.Eval(ctx, pipe, keys, args...)
+		scriptArgs := append(args, int64(schedulerAccountCacheTTL/time.Second))
+		updateSchedulerLastUsedScript.Eval(ctx, pipe, keys, scriptArgs...)
 		queued++
 		keys = make([]string, 0, schedulerLastUsedUpdateChunkSize*2)
 		args = make([]any, 0, schedulerLastUsedUpdateChunkSize)
@@ -1034,7 +1159,7 @@ func (c *schedulerCache) UpdateLastUsed(ctx context.Context, updates map[int64]t
 			continue
 		}
 		idText := strconv.FormatInt(id, 10)
-		keys = append(keys, schedulerAccountKey(idText), schedulerLastUsedKey(idText))
+		keys = append(keys, schedulerAccountKey(idText), schedulerAccountMetaKey(idText), schedulerLastUsedKey(idText))
 		args = append(args, millis)
 		if len(args) >= schedulerLastUsedUpdateChunkSize {
 			queueBatch()
@@ -1096,11 +1221,15 @@ func (c *schedulerCache) GetOutboxWatermark(ctx context.Context) (int64, error) 
 }
 
 func (c *schedulerCache) SetOutboxWatermark(ctx context.Context, id int64) error {
-	return c.rdb.Set(ctx, schedulerOutboxWatermarkKey, strconv.FormatInt(id, 10), 0).Err()
+	return c.rdb.Set(ctx, schedulerOutboxWatermarkKey, strconv.FormatInt(id, 10), schedulerOutboxTTL).Err()
 }
 
 func schedulerBucketKey(prefix string, bucket service.SchedulerBucket) string {
-	return fmt.Sprintf("%s%d:%s:%s", prefix, bucket.GroupID, bucket.Platform, bucket.Mode)
+	return prefix + bucket.String()
+}
+
+func schedulerSnapshotKeyPrefix(bucket service.SchedulerBucket) string {
+	return fmt.Sprintf("%s%s:v", schedulerSnapshotPrefix, bucket.String())
 }
 
 func schedulerGroupLifecycleLockKey(groupID int64) string {
@@ -1108,7 +1237,7 @@ func schedulerGroupLifecycleLockKey(groupID int64) string {
 }
 
 func schedulerSnapshotKey(bucket service.SchedulerBucket, version string) string {
-	return fmt.Sprintf("%s%d:%s:%s:v%s", schedulerSnapshotPrefix, bucket.GroupID, bucket.Platform, bucket.Mode, version)
+	return schedulerSnapshotKeyPrefix(bucket) + version
 }
 
 func schedulerAccountKey(id string) string {
@@ -1121,6 +1250,84 @@ func schedulerAccountMetaKey(id string) string {
 
 func schedulerLastUsedKey(id string) string {
 	return schedulerAccountLastUsedPrefix + id
+}
+
+func (c *schedulerCache) getLegacySnapshot(ctx context.Context, bucket service.SchedulerBucket, version string) ([]*service.Account, bool, error) {
+	snapshotKey := schedulerSnapshotKey(bucket, version)
+	ids, err := c.rdb.ZRange(ctx, snapshotKey, 0, -1).Result()
+	if err != nil {
+		return nil, false, err
+	}
+	if len(ids) == 0 {
+		// 空快照视为缓存未命中，触发数据库回退查询
+		// 这解决了新分组创建后立即绑定账号时的竞态条件问题
+		return nil, false, nil
+	}
+
+	keys := make([]string, 0, len(ids))
+	lastUsedKeys := make([]string, 0, len(ids))
+	for _, id := range ids {
+		keys = append(keys, schedulerAccountMetaKey(id))
+		lastUsedKeys = append(lastUsedKeys, schedulerLastUsedKey(id))
+	}
+	values, err := c.mgetChunked(ctx, keys)
+	if err != nil {
+		return nil, false, err
+	}
+	lastUsedValues, err := c.mgetChunked(ctx, lastUsedKeys)
+	if err != nil {
+		return nil, false, err
+	}
+
+	accounts := make([]*service.Account, 0, len(values))
+	for i, val := range values {
+		if val == nil {
+			return nil, false, nil
+		}
+		account, err := decodeCachedAccount(val)
+		if err != nil {
+			return nil, false, err
+		}
+		if err := applySchedulerLastUsed(account, lastUsedValues[i]); err != nil {
+			return nil, false, err
+		}
+		accounts = append(accounts, account)
+	}
+
+	return accounts, true, nil
+}
+
+func (c *schedulerCache) deleteSnapshotVersionData(ctx context.Context, bucket service.SchedulerBucket, version string) error {
+	if version == "" {
+		return nil
+	}
+	if err := c.deleteCompactSnapshot(ctx, bucket, version); err != nil {
+		return err
+	}
+	return c.rdb.Del(ctx, schedulerSnapshotKey(bucket, version)).Err()
+}
+
+func (c *schedulerCache) pruneInactiveBucket(ctx context.Context, bucket service.SchedulerBucket) error {
+	activeKey := schedulerBucketKey(schedulerActivePrefix, bucket)
+	readyKey := schedulerBucketKey(schedulerReadyPrefix, bucket)
+	versionKey := schedulerBucketKey(schedulerVersionPrefix, bucket)
+
+	activeExists, err := c.rdb.Exists(ctx, activeKey).Result()
+	if err != nil {
+		return err
+	}
+	readyExists, err := c.rdb.Exists(ctx, readyKey).Result()
+	if err != nil {
+		return err
+	}
+	versionExists, err := c.rdb.Exists(ctx, versionKey).Result()
+	if err != nil {
+		return err
+	}
+	if activeExists > 0 || readyExists > 0 || versionExists > 0 {
+		return nil
+	}
+	return c.rdb.SRem(ctx, schedulerBucketSetKey, bucket.String()).Err()
 }
 
 func ptrTime(t time.Time) *time.Time {
@@ -1189,6 +1396,17 @@ func schedulerCachePayload(val any) (string, error) {
 	}
 }
 
+func decodeCachedPayloadBytes(val any) ([]byte, error) {
+	switch raw := val.(type) {
+	case string:
+		return []byte(raw), nil
+	case []byte:
+		return raw, nil
+	default:
+		return nil, fmt.Errorf("unexpected account cache type: %T", val)
+	}
+}
+
 func decodeCachedAccountPayload(payload string) (*service.Account, error) {
 	var account service.Account
 	if err := json.Unmarshal([]byte(payload), &account); err != nil {
@@ -1222,11 +1440,10 @@ type schedulerAccountCacheChange struct {
 }
 
 // writeAccountIDs 分块写入整账号与精简记录，返回成功编码并写入的有序账号 ID。
-// 写入前按块读回旧载荷（完整记录与精简记录同批 MGET），只写入发生变化的账号：
-// 调度刷新反复写入相同内容时不再产生整键 SET，避免 AOF/复制放大。
-// 未变化的账号仍返回其 ID，调用方需要的成员列表不因此改变。
-// 所涉平台的修订号追加在最后一个有写入的块末尾，与最后一批精简记录同一次往返发出，
-// 且排在全部精简记录写入之后；全部未变化时不写修订号，读侧进程内缓存继续复用。
+// 写入前按块读回旧载荷（完整记录与精简记录同批 MGET），只对发生变化的载荷发出 SET。
+// 未变化的载荷只刷新 TTL，账号 ID 仍纳入返回的成员列表。
+// 所涉平台的修订号追加在最后一个有载荷变化的块末尾，排在全部载荷写入之后。
+// 仅刷新 TTL 的批次不写修订号，读侧进程内缓存继续复用。
 // 读取失败时降级为原全量写（fail-open），此时用 SET ... GET 取回旧值：
 // 旧值的平台与新平台不同时，旧平台 bucket 中可能仍缓存着该账号，全部写入完成后另行写入全局修订号。
 // 该检测尽力而为（客户端在 pipeline 内部重试时取回的可能已是本次写入的值），
@@ -1259,8 +1476,6 @@ func (c *schedulerCache) writeAccountIDs(ctx context.Context, accounts []service
 			fullPayload: fullPayload,
 			metaPayload: metaPayload,
 		})
-		// Keep the hot LastUsedAt side key untouched: a lagging snapshot rebuild
-		// must not overwrite a newer scheduler update.
 		accountIDs = append(accountIDs, account.ID)
 	}
 	if len(writes) == 0 {
@@ -1268,9 +1483,6 @@ func (c *schedulerCache) writeAccountIDs(ctx context.Context, accounts []service
 	}
 
 	changes, unconditional, lastWriteChunk := c.planSchedulerAccountWrites(ctx, writes, chunkSize)
-	if lastWriteChunk < 0 {
-		return accountIDs, nil
-	}
 
 	type metaWrite struct {
 		platform string
@@ -1289,35 +1501,34 @@ func (c *schedulerCache) writeAccountIDs(ctx context.Context, accounts []service
 		chunk := writes[start:end]
 		pipe := c.rdb.Pipeline()
 		metaWrites := make([]metaWrite, 0, len(chunk))
-		queued := 0
-		for offset := range chunk {
+		var payloadExpirations []*redis.BoolCmd
+		for offset, write := range chunk {
 			change := changes[start+offset]
-			if !change.fullChanged && !change.metaChanged {
-				continue
-			}
-			write := chunk[offset]
+			fullKey := schedulerAccountKey(write.keyID)
+			metaKey := schedulerAccountMetaKey(write.keyID)
 			if change.fullChanged {
-				pipe.Set(ctx, schedulerAccountKey(write.keyID), write.fullPayload, 0)
-				queued++
+				pipe.Set(ctx, fullKey, write.fullPayload, schedulerAccountCacheTTL)
+			} else {
+				payloadExpirations = append(payloadExpirations, pipe.Expire(ctx, fullKey, schedulerAccountCacheTTL))
 			}
 			if change.metaChanged {
 				if unconditional {
 					metaWrites = append(metaWrites, metaWrite{
 						platform: write.platform,
-						previous: pipe.SetArgs(ctx, schedulerAccountMetaKey(write.keyID), write.metaPayload, redis.SetArgs{Get: true}),
+						previous: pipe.SetArgs(ctx, metaKey, write.metaPayload, redis.SetArgs{Get: true, TTL: schedulerAccountCacheTTL}),
 					})
 				} else {
-					pipe.Set(ctx, schedulerAccountMetaKey(write.keyID), write.metaPayload, 0)
+					pipe.Set(ctx, metaKey, write.metaPayload, schedulerAccountCacheTTL)
 					platformChanged = platformChanged || change.platformChanged
 				}
-				queued++
+			} else {
+				payloadExpirations = append(payloadExpirations, pipe.Expire(ctx, metaKey, schedulerAccountCacheTTL))
 			}
-			if !slices.Contains(platforms, write.platform) {
+			// Refresh the existing side key without overwriting a newer LastUsedAt.
+			pipe.Expire(ctx, schedulerLastUsedKey(write.keyID), schedulerAccountCacheTTL)
+			if (change.fullChanged || change.metaChanged) && !slices.Contains(platforms, write.platform) {
 				platforms = append(platforms, write.platform)
 			}
-		}
-		if queued == 0 {
-			continue
 		}
 		if chunkIndex == lastWriteChunk {
 			for _, platform := range platforms {
@@ -1334,6 +1545,14 @@ func (c *schedulerCache) writeAccountIDs(ctx context.Context, accounts []service
 			if cmdErr := cmd.Err(); cmdErr != nil && !errors.Is(cmdErr, redis.Nil) {
 				execFailed = true
 				return nil, cmdErr
+			}
+		}
+		// A payload can expire or be deleted after MGET. Fail this write without
+		// restoring the old payload, so callers can retry from a fresh account read.
+		for _, expiration := range payloadExpirations {
+			if !expiration.Val() {
+				execFailed = true
+				return nil, fmt.Errorf("scheduler account cache key disappeared before TTL refresh: %s", expiration.Args()[1])
 			}
 		}
 		for _, write := range metaWrites {
@@ -1659,6 +1878,17 @@ func filterSchedulerCredentials(credentials map[string]any) map[string]any {
 		return nil
 	}
 	return filtered
+}
+
+func schedulerCredentialHasRefreshToken(credentials map[string]any) bool {
+	value, ok := credentials["refresh_token"]
+	if !ok || value == nil {
+		return false
+	}
+	if text, ok := value.(string); ok {
+		return strings.TrimSpace(text) != ""
+	}
+	return true
 }
 
 func filterSchedulerExtra(extra map[string]any) map[string]any {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -14,8 +15,147 @@ import (
 	"github.com/lib/pq"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
+
+func TestUsageBillingRepositoryApply_SimpleModeWindowsConcurrentAndRetry(t *testing.T) {
+	for _, expired := range []bool{false, true} {
+		t.Run(fmt.Sprintf("expired=%v", expired), func(t *testing.T) {
+			ctx := context.Background()
+			client := testEntClient(t)
+			repo := NewUsageBillingRepository(client, integrationDB)
+			user := mustCreateUser(t, client, &service.User{Email: uuid.NewString() + "@example.com", PasswordHash: "hash", Balance: 100})
+			key := mustCreateApiKey(t, client, &service.APIKey{UserID: user.ID, Key: "sk-simple-" + uuid.NewString(), Name: "simple-windows", Quota: 100})
+			account := mustCreateAccount(t, client, &service.Account{Name: "simple-" + uuid.NewString(), Type: service.AccountTypeAPIKey, Extra: map[string]any{"quota_limit": 100.0}})
+			group := mustCreateGroup(t, client, &service.Group{Name: "simple-" + uuid.NewString(), Platform: service.PlatformAnthropic, SubscriptionType: service.SubscriptionTypeSubscription})
+			subscription := mustCreateSubscription(t, client, &service.UserSubscription{UserID: user.ID, GroupID: group.ID})
+			if expired {
+				_, err := integrationDB.ExecContext(ctx, `UPDATE api_keys SET usage_5h=99, usage_1d=99, usage_7d=99, window_5h_start=NOW()-INTERVAL '8 days', window_1d_start=NOW()-INTERVAL '8 days', window_7d_start=NOW()-INTERVAL '8 days' WHERE id=$1`, key.ID)
+				require.NoError(t, err)
+			}
+			const unique = 8
+			ids := make([]string, unique)
+			for i := range ids {
+				ids[i] = uuid.NewString()
+			}
+			command := func(id string) *service.UsageBillingCommand {
+				return &service.UsageBillingCommand{RequestID: id, APIKeyID: key.ID, UserID: user.ID, AccountID: account.ID, AccountType: account.Type, SubscriptionID: &subscription.ID, APIKeyRateLimitCost: 0.25}
+			}
+			type outcome struct {
+				result *service.UsageBillingApplyResult
+				err    error
+			}
+			results := make(chan outcome, unique*2)
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			for i := 0; i < unique*2; i++ {
+				wg.Add(1)
+				go func(i int) {
+					defer wg.Done()
+					<-start
+					result, err := repo.Apply(ctx, command(ids[i%unique]))
+					results <- outcome{result, err}
+				}(i)
+			}
+			close(start)
+			wg.Wait()
+			close(results)
+			applied := 0
+			for outcome := range results {
+				require.NoError(t, outcome.err)
+				require.NotNil(t, outcome.result)
+				if outcome.result.Applied {
+					applied++
+				}
+			}
+			require.Equal(t, unique, applied)
+			var usage5h, usage1d, usage7d, quota, balance, subUsage, accountQuota float64
+			require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT usage_5h, usage_1d, usage_7d, quota_used FROM api_keys WHERE id=$1`, key.ID).Scan(&usage5h, &usage1d, &usage7d, &quota))
+			require.Equal(t, 2.0, usage5h)
+			require.Equal(t, 2.0, usage1d)
+			require.Equal(t, 2.0, usage7d)
+			require.Zero(t, quota)
+			require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT balance FROM users WHERE id=$1`, user.ID).Scan(&balance))
+			require.Equal(t, 100.0, balance)
+			require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT daily_usage_usd FROM user_subscriptions WHERE id=$1`, subscription.ID).Scan(&subUsage))
+			require.Zero(t, subUsage)
+			require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT COALESCE((extra->>'quota_used')::numeric, 0) FROM accounts WHERE id=$1`, account.ID).Scan(&accountQuota))
+			require.Zero(t, accountQuota)
+			cfg := &config.Config{RunMode: config.RunModeSimple, SimpleModeKeyRateLimitEnabled: true}
+			eligibility := service.NewBillingCacheService(nil, nil, nil, NewAPIKeyRepository(client, integrationDB), nil, nil, cfg)
+			t.Cleanup(eligibility.Stop)
+			for _, window := range []struct {
+				key  service.APIKey
+				want error
+			}{
+				{service.APIKey{ID: key.ID, RateLimit5h: 2}, service.ErrAPIKeyRateLimit5hExceeded},
+				{service.APIKey{ID: key.ID, RateLimit1d: 2}, service.ErrAPIKeyRateLimit1dExceeded},
+				{service.APIKey{ID: key.ID, RateLimit7d: 2}, service.ErrAPIKeyRateLimit7dExceeded},
+			} {
+				require.ErrorIs(t, eligibility.CheckBillingEligibility(ctx, user, &window.key, nil, nil), window.want)
+			}
+			// Settlement remains idempotent when a key is deleted after admission;
+			// its own windows are skipped without releasing the completed claim.
+			deletedKeyRequest := command(uuid.NewString())
+			_, err := integrationDB.ExecContext(ctx, `UPDATE api_keys SET deleted_at=NOW() WHERE id=$1`, key.ID)
+			require.NoError(t, err)
+			result, err := repo.Apply(ctx, deletedKeyRequest)
+			require.NoError(t, err)
+			require.True(t, result.Applied)
+			result, err = repo.Apply(ctx, deletedKeyRequest)
+			require.NoError(t, err)
+			require.False(t, result.Applied)
+			var claims int
+			require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM usage_billing_dedup WHERE request_id=$1 AND api_key_id=$2`, deletedKeyRequest.RequestID, key.ID).Scan(&claims))
+			require.Equal(t, 1, claims)
+			require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT usage_5h, usage_1d, usage_7d FROM api_keys WHERE id=$1`, key.ID).Scan(&usage5h, &usage1d, &usage7d))
+			require.Equal(t, 2.0, usage5h)
+			require.Equal(t, 2.0, usage1d)
+			require.Equal(t, 2.0, usage7d)
+			_, err = integrationDB.ExecContext(ctx, `UPDATE api_keys SET deleted_at=NULL WHERE id=$1`, key.ID)
+			require.NoError(t, err)
+			result, err = repo.Apply(ctx, deletedKeyRequest)
+			require.NoError(t, err)
+			require.False(t, result.Applied, "restoring a key must not replay a completed settlement")
+
+			// A real window update failure must roll back both its counters and
+			// dedup claim, allowing the identical command to succeed on retry.
+			constraintName := fmt.Sprintf("simple_mode_window_retry_%d", key.ID)
+			_, err = integrationDB.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE api_keys ADD CONSTRAINT %s CHECK (id <> %d OR usage_5h <= 2)`, pq.QuoteIdentifier(constraintName), key.ID))
+			require.NoError(t, err)
+			dropConstraintSQL := fmt.Sprintf(`ALTER TABLE api_keys DROP CONSTRAINT IF EXISTS %s`, pq.QuoteIdentifier(constraintName))
+			t.Cleanup(func() {
+				_, err := integrationDB.ExecContext(context.Background(), dropConstraintSQL)
+				require.NoError(t, err)
+			})
+			retry := command(uuid.NewString())
+			_, err = repo.Apply(ctx, retry)
+			var constraintErr *pq.Error
+			require.ErrorAs(t, err, &constraintErr)
+			require.Equal(t, pq.ErrorCode("23514"), constraintErr.Code)
+			require.Equal(t, constraintName, constraintErr.Constraint)
+			require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM usage_billing_dedup WHERE request_id=$1 AND api_key_id=$2`, retry.RequestID, key.ID).Scan(&claims))
+			require.Zero(t, claims)
+			require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT usage_5h, usage_1d, usage_7d FROM api_keys WHERE id=$1`, key.ID).Scan(&usage5h, &usage1d, &usage7d))
+			require.Equal(t, 2.0, usage5h)
+			require.Equal(t, 2.0, usage1d)
+			require.Equal(t, 2.0, usage7d)
+			_, err = integrationDB.ExecContext(ctx, dropConstraintSQL)
+			require.NoError(t, err)
+			result, err = repo.Apply(ctx, retry)
+			require.NoError(t, err)
+			require.True(t, result.Applied)
+			result, err = repo.Apply(ctx, retry)
+			require.NoError(t, err)
+			require.False(t, result.Applied)
+			require.NoError(t, integrationDB.QueryRowContext(ctx, `SELECT usage_5h, usage_1d, usage_7d FROM api_keys WHERE id=$1`, key.ID).Scan(&usage5h, &usage1d, &usage7d))
+			require.Equal(t, 2.25, usage5h)
+			require.Equal(t, 2.25, usage1d)
+			require.Equal(t, 2.25, usage7d)
+		})
+	}
+}
 
 func TestUsageBillingRepositoryApply_DeduplicatesBalanceBilling(t *testing.T) {
 	ctx := context.Background()

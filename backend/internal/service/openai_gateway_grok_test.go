@@ -3657,10 +3657,14 @@ func TestOpenAIWSHTTPBridgeSSEErrorSideEffectsRunOncePerPlatform(t *testing.T) {
 				},
 			)
 
-			require.Nil(t, result)
+			require.NotNil(t, result, "SSE failover retains the attempt's usage and timing metadata")
+			require.Equal(t, OpenAIUsage{}, result.Usage)
+			require.True(t, result.Stream)
+			require.True(t, result.OpenAIWSMode)
 			var failoverErr *UpstreamFailoverError
 			require.ErrorAs(t, err, &failoverErr)
 			require.Equal(t, http.StatusTooManyRequests, failoverErr.StatusCode)
+			require.JSONEq(t, `{"error":{"type":"rate_limit_error","message":"limited"}}`, string(failoverErr.ResponseBody))
 			require.Zero(t, writes)
 			require.Equal(t, 1, repo.rateLimitedCalls)
 		})

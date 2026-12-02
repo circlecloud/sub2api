@@ -18,12 +18,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func profitControlWSAccount(id int64, rate float64, now time.Time) Account {
+func profitControlWSAccount(id, groupID int64, rate float64, now time.Time) Account {
 	account := upstreamCostTestAccount(id, UpstreamBillingProbeStatusOK, rate, now.Add(-time.Minute), 30*time.Minute)
 	profitControlTestAccountWithRate(account, rate)
 	account.Status = StatusActive
 	account.Schedulable = true
 	account.Concurrency = 2
+	account.GroupIDs = []int64{groupID}
 	account.Extra["openai_apikey_responses_websockets_v2_enabled"] = true
 	return *account
 }
@@ -33,7 +34,7 @@ func TestProfitControl_PreviousResponseStickyVetoKeepsBinding(t *testing.T) {
 	ctx := profitControlTestCtx(profitControlTestGroup(23, 0.5, 0))
 	groupID := int64(23)
 	now := time.Now()
-	expensive := profitControlWSAccount(31, 0.8, now)
+	expensive := profitControlWSAccount(31, groupID, 0.8, now)
 
 	cache := &stubGatewayCache{}
 	store := NewOpenAIWSStateStore(cache)
@@ -56,12 +57,47 @@ func TestProfitControl_PreviousResponseStickyVetoKeepsBinding(t *testing.T) {
 	require.Equal(t, expensive.ID, boundAccountID)
 
 	// 上游倍率回落（探测刷新）后同一绑定重新可用。
-	recovered := profitControlWSAccount(31, 0.3, time.Now())
+	recovered := profitControlWSAccount(31, groupID, 0.3, time.Now())
 	svc.accountRepo = stubOpenAIAccountRepo{accounts: []Account{recovered}}
 	selection, err = svc.SelectAccountByPreviousResponseID(ctx, &groupID, "resp_profit", "gpt-5.1", nil, false)
 	require.NoError(t, err)
 	require.NotNil(t, selection)
 	require.Equal(t, recovered.ID, selection.Account.ID)
+	if selection.ReleaseFunc != nil {
+		selection.ReleaseFunc()
+	}
+}
+
+// snapshot 中的暂时利润否决不能阻断 repository latest 刷新；最新倍率已恢复时应直接复用。
+func TestProfitControl_PreviousResponseStickyRefreshesLatestBeforeVeto(t *testing.T) {
+	groupID := int64(24)
+	ctx := profitControlTestCtx(profitControlTestGroup(groupID, 0.5, 0))
+	staleExpensive := profitControlWSAccount(32, groupID, 0.8, time.Now())
+	latestRecovered := profitControlWSAccount(32, groupID, 0.3, time.Now())
+
+	cache := &stubGatewayCache{}
+	store := NewOpenAIWSStateStore(cache)
+	snapshotCache := &openAISnapshotCacheStub{
+		accountsByID: map[int64]*Account{staleExpensive.ID: &staleExpensive},
+	}
+	svc := &OpenAIGatewayService{
+		accountRepo:        stubOpenAIAccountRepo{accounts: []Account{latestRecovered}},
+		cache:              cache,
+		cfg:                newOpenAIWSV2TestConfig(),
+		concurrencyService: NewConcurrencyService(stubConcurrencyCache{}),
+		openaiWSStateStore: store,
+		schedulerSnapshot:  &SchedulerSnapshotService{cache: snapshotCache},
+	}
+	require.NoError(t, store.BindResponseAccount(ctx, groupID, "resp_profit_latest", staleExpensive.ID, time.Hour))
+
+	selection, err := svc.SelectAccountByPreviousResponseID(ctx, &groupID, "resp_profit_latest", "gpt-5.1", nil, false)
+	require.NoError(t, err)
+	require.NotNil(t, selection)
+	require.Equal(t, latestRecovered.ID, selection.Account.ID)
+	require.InDelta(t, 0.3, selection.Account.BillingRateMultiplier(), 1e-12)
+	boundAccountID, getErr := store.GetResponseAccount(ctx, groupID, "resp_profit_latest")
+	require.NoError(t, getErr)
+	require.Equal(t, latestRecovered.ID, boundAccountID)
 	if selection.ReleaseFunc != nil {
 		selection.ReleaseFunc()
 	}

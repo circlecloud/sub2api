@@ -14,7 +14,6 @@ import (
 type quotaDirtyCache interface {
 	PopDirtyUserPlatformQuotaKeys(ctx context.Context, n int) ([]UserPlatformQuotaKey, error)
 	ReaddDirtyUserPlatformQuotaKeys(ctx context.Context, keys []UserPlatformQuotaKey) error
-	BatchGetUserPlatformQuotaCache(ctx context.Context, keys []UserPlatformQuotaKey) ([]*UserPlatformQuotaCacheEntry, error)
 }
 
 // quotaSnapshotWriter 是 flusher 依赖的 DB 写入窄接口。
@@ -135,7 +134,14 @@ func (s *UserPlatformQuotaUsageFlusher) flushOneBatch(parentCtx context.Context)
 	}
 
 	// 2. 批量读 Redis 快照
-	entries, err := s.cache.BatchGetUserPlatformQuotaCache(ctx, keys)
+	reader, ok := s.cache.(BillingCacheBatchUserPlatformQuotaReader)
+	if !ok {
+		s.metrics.FlushErrorTotal.Add(1)
+		s.readdOrCountLost(ctx, keys, "BatchGetUnavailable")
+		logger.LegacyPrintf("quota_flusher", "[QuotaFlusher] BatchGet unavailable: cache does not implement batch quota reader")
+		return true
+	}
+	entries, err := reader.BatchGetUserPlatformQuotaCache(ctx, keys)
 	if err != nil {
 		s.metrics.FlushErrorTotal.Add(1)
 		s.readdOrCountLost(ctx, keys, "BatchGet")

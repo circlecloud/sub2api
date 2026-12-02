@@ -66,6 +66,28 @@ func TestGeminiCachedContentsRouteSelectionBeforeAllowlist(t *testing.T) {
 	require.Contains(t, string(source), "gemini.Use(middleware.APIKeyAuthWithSubscriptionGoogle(apiKeyService, subscriptionService, cfg))\n\tgemini.Use(jsonBodyGuard)\n\tgemini.Use(geminiModelsGroupMiddleware(compositeResolver))\n\tgemini.Use(geminiCachedContentsGroupMiddleware(h.Gateway))\n\tgemini.Use(groupModelAllowlist)\n\tgemini.Use(rejectConflictingFields)\n\tgemini.Use(compositeGeminiTarget)")
 }
 
+func TestGeminiJSONRejectsBeforeNativeGroupSelection(t *testing.T) {
+	for _, tc := range []struct{ method, path, url string }{
+		{http.MethodPost, "/models/*modelAction", "/v1beta/models/gemini-test:generateContent"},
+		{http.MethodPost, "/cachedContents", "/v1beta/cachedContents"},
+		{http.MethodPatch, "/cachedContents/:cacheID", "/v1beta/cachedContents/cache-one"},
+	} {
+		t.Run(tc.method+tc.path, func(t *testing.T) {
+			first := &service.Group{ID: 1, Platform: service.PlatformOpenAI, Status: service.StatusActive}
+			native := &service.Group{ID: 2, Platform: service.PlatformGemini, Status: service.StatusActive}
+			called := false
+			router := newCachedContentsMiddlewareRouter(t, nil, []*service.APIKeyGroupSelection{{Group: first}, {Group: native}}, tc.method, tc.path, first, func(c *gin.Context) { called = true; c.Status(204) })
+			req := httptest.NewRequest(tc.method, tc.url, strings.NewReader(`{"metadata":{"key":1,"key":2},`))
+			req.Header.Set("Content-Type", "text/plain")
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			require.Equal(t, 400, rec.Code, rec.Body.String())
+			require.Contains(t, rec.Body.String(), "INVALID_ARGUMENT")
+			require.False(t, called)
+		})
+	}
+}
+
 func TestGeminiCachedContentsRouteSelectedGroupAllowlist(t *testing.T) {
 	for _, allowed := range []bool{true, false} {
 		for _, method := range []string{http.MethodPost, http.MethodGet} {

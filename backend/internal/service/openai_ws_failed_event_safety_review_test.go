@@ -27,7 +27,8 @@ func requireSafetyReviewStripped(t *testing.T, frame []byte) {
 	require.NotContains(t, string(frame), "misalignment\"", string(frame))
 	require.NotContains(t, string(frame), "private project summary")
 	errPath := "error"
-	if gjson.GetBytes(frame, "type").String() == "response.failed" {
+	switch gjson.GetBytes(frame, "type").String() {
+	case "response.failed", "response.completed":
 		errPath = "response.error"
 	}
 	require.Equal(t, "workspace_suspended", gjson.GetBytes(frame, errPath+".code").String())
@@ -46,10 +47,33 @@ func TestProxyResponsesWebSocketFromClient_StripsSafetyReviewDetailsForClient(t 
 			name:     "misalignment_stripped",
 			upstream: []string{safetyReviewErrorFrame, safetyReviewFailedFrame},
 			check: func(t *testing.T, frames []string) {
+				require.Len(t, frames, 1)
+				require.Equal(t, "error", gjson.Get(frames[0], "type").String())
+				requireSafetyReviewStripped(t, []byte(frames[0]))
+			},
+		},
+		{
+			name:     "response_failed_stripped",
+			upstream: []string{safetyReviewFailedFrame},
+			check: func(t *testing.T, frames []string) {
+				require.Len(t, frames, 1)
+				require.Equal(t, "response.failed", gjson.Get(frames[0], "type").String())
+				requireSafetyReviewStripped(t, []byte(frames[0]))
+			},
+		},
+		{
+			name: "error_after_output_stripped",
+			upstream: []string{
+				`{"type":"response.output_text.delta","response_id":"resp_sr","delta":"partial"}`,
+				safetyReviewErrorFrame,
+				safetyReviewFailedFrame,
+			},
+			check: func(t *testing.T, frames []string) {
 				require.Len(t, frames, 2)
-				for _, f := range frames {
-					requireSafetyReviewStripped(t, []byte(f))
-				}
+				require.Equal(t, "response.output_text.delta", gjson.Get(frames[0], "type").String())
+				require.Equal(t, "response.completed", gjson.Get(frames[1], "type").String())
+				require.Equal(t, "failed", gjson.Get(frames[1], "response.status").String())
+				requireSafetyReviewStripped(t, []byte(frames[1]))
 			},
 		},
 		{
@@ -113,7 +137,15 @@ func TestProxyResponsesWebSocketFromClient_StripsSafetyReviewDetailsForClient(t 
 				if readErr != nil {
 					return
 				}
-				_ = svc.ProxyResponsesWebSocketFromClient(r.Context(), ginCtx, conn, &account, "sk-test", firstMessage, nil)
+				hooks := &OpenAIWSIngressHooks{
+					AfterTurn: func(_ int, result *OpenAIForwardResult, err error) {
+						if err == nil && result != nil && result.UpstreamTerminalEvent != "" {
+							// 回合结束后正常关闭，让客户端读完所有下发帧。
+							_ = conn.Close(coderws.StatusNormalClosure, "")
+						}
+					},
+				}
+				_ = svc.ProxyResponsesWebSocketFromClient(r.Context(), ginCtx, conn, &account, "sk-test", firstMessage, hooks)
 			}))
 			defer wsServer.Close()
 
@@ -127,17 +159,17 @@ func TestProxyResponsesWebSocketFromClient_StripsSafetyReviewDetailsForClient(t 
 			require.NoError(t, clientConn.Write(writeCtx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5.1","stream":false}`)))
 			cancelWrite()
 
+			readCtx, cancelRead := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancelRead()
 			var frames []string
-			for len(frames) < len(tt.upstream) {
-				readCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			for {
 				_, message, readErr := clientConn.Read(readCtx)
-				cancel()
 				if readErr != nil {
+					require.Equal(t, coderws.StatusNormalClosure, coderws.CloseStatus(readErr), "%v", readErr)
 					break
 				}
 				frames = append(frames, string(message))
 			}
-			_ = clientConn.CloseNow()
 			tt.check(t, frames)
 			select {
 			case <-serverDone:

@@ -209,6 +209,27 @@ func TestGatewaySelectAccountWithLoadAwareness_HydratesSelectedAccountFromSchedu
 	}
 }
 
+func TestGatewayNewSelectionResult_ReleasesAcquiredSlotWhenHydrationAccountMissing(t *testing.T) {
+	svc := &GatewayService{
+		schedulerSnapshot: NewSchedulerSnapshotService(&snapshotHydrationCache{}, nil, nil, nil, nil),
+	}
+	releaseCalls := 0
+
+	selection, err := svc.newSelectionResult(context.Background(), &Account{ID: 99}, true, func() {
+		releaseCalls++
+	}, nil)
+
+	if err == nil {
+		t.Fatalf("expected hydration error for missing account")
+	}
+	if selection != nil {
+		t.Fatalf("expected nil selection on hydration failure, got %+v", selection)
+	}
+	if releaseCalls != 1 {
+		t.Fatalf("expected acquired slot to be released exactly once, got %d calls", releaseCalls)
+	}
+}
+
 func TestGatewaySelectAccountWithLoadAwareness_SkipsAntigravityGeminiFamilyRateLimitedSnapshot(t *testing.T) {
 	resetAt := time.Now().Add(10 * time.Minute).Format(time.RFC3339)
 	cache := &snapshotHydrationCache{

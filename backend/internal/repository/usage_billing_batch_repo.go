@@ -77,7 +77,7 @@ func (r *usageBillingRepository) ApplyBatch(ctx context.Context, cmds []*service
 		}
 	}
 
-	if err := applyUsageBillingBatchSubscriptions(ctx, tx, cmds, applied); err != nil {
+	if err := applyUsageBillingBatchSubscriptions(ctx, tx, cmds, applied, outcomes); err != nil {
 		return nil, err
 	}
 	if err := applyUsageBillingBatchBalance(ctx, tx, userID, cmds, applied, outcomes); err != nil {
@@ -324,7 +324,7 @@ func groupUsageBillingAmounts(cmds []*service.UsageBillingCommand, applied []boo
 	return groups, ids
 }
 
-func applyUsageBillingBatchSubscriptions(ctx context.Context, tx *sql.Tx, cmds []*service.UsageBillingCommand, applied []bool) error {
+func applyUsageBillingBatchSubscriptions(ctx context.Context, tx *sql.Tx, cmds []*service.UsageBillingCommand, applied []bool, outcomes []service.UsageBillingBatchOutcome) error {
 	groups, ids := groupUsageBillingAmounts(cmds, applied, func(cmd *service.UsageBillingCommand) (int64, float64, bool) {
 		if cmd.SubscriptionID == nil {
 			return 0, 0, false
@@ -332,8 +332,26 @@ func applyUsageBillingBatchSubscriptions(ctx context.Context, tx *sql.Tx, cmds [
 		return *cmd.SubscriptionID, cmd.SubscriptionCost, true
 	})
 	for _, id := range ids {
-		if err := incrementUsageBillingSubscription(ctx, tx, id, groups[id].sum.InexactFloat64()); err != nil {
+		group := groups[id]
+		state, err := incrementUsageBillingSubscription(ctx, tx, id, group.sum.InexactFloat64())
+		if err != nil {
 			return err
+		}
+		// 从最终累计值倒推，保持每条结果与顺序执行 Apply 的订阅用量一致。
+		daily := usageBillingAmount(state.DailyUsage)
+		weekly := usageBillingAmount(state.WeeklyUsage)
+		monthly := usageBillingAmount(state.MonthlyUsage)
+		for j := len(group.indexes) - 1; j >= 0; j-- {
+			i := group.indexes[j]
+			outcomes[i].Result.SubscriptionUsage = &service.SubscriptionUsageState{
+				DailyUsage:   daily.InexactFloat64(),
+				WeeklyUsage:  weekly.InexactFloat64(),
+				MonthlyUsage: monthly.InexactFloat64(),
+			}
+			cost := usageBillingAmount(cmds[i].SubscriptionCost)
+			daily = daily.Sub(cost)
+			weekly = weekly.Sub(cost)
+			monthly = monthly.Sub(cost)
 		}
 	}
 	return nil

@@ -16,6 +16,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/model"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/cespare/xxhash/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -91,11 +92,89 @@ func (r stubOpenAIAccountRepo) GetByIDs(ctx context.Context, ids []int64) ([]*Ac
 	return out, nil
 }
 
-func (r stubOpenAIAccountRepo) ListSchedulableByGroupIDAndPlatform(ctx context.Context, groupID int64, platform string) ([]Account, error) {
+func (r stubOpenAIAccountRepo) ListSchedulable(ctx context.Context) ([]Account, error) {
 	var result []Account
 	for _, acc := range r.accounts {
-		if acc.Platform == platform {
+		if acc.IsSchedulable() {
 			result = append(result, acc)
+		}
+	}
+	return result, nil
+}
+
+func (r stubOpenAIAccountRepo) hasAnyGroupMetadata() bool {
+	for _, acc := range r.accounts {
+		if len(acc.Groups) > 0 || len(acc.GroupIDs) > 0 || len(acc.AccountGroups) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (r stubOpenAIAccountRepo) accountForGroupQuery(acc Account, groupID int64) (Account, bool) {
+	if !r.matchesGroup(groupID, acc) {
+		return Account{}, false
+	}
+	if groupID > 0 && !r.hasAnyGroupMetadata() {
+		return accountWithQueriedGroupForTest(acc, groupID), true
+	}
+	return acc, true
+}
+
+func accountWithQueriedGroupForTest(acc Account, groupID int64) Account {
+	if groupID <= 0 {
+		return acc
+	}
+	for _, existing := range acc.GroupIDs {
+		if existing == groupID {
+			return acc
+		}
+	}
+	acc.GroupIDs = append(append([]int64{}, acc.GroupIDs...), groupID)
+	return acc
+}
+
+func (r stubOpenAIAccountRepo) hydrateQueriedGroupWhenUnspecified(groupID int64) bool {
+	if groupID <= 0 || r.hasAnyGroupMetadata() {
+		return false
+	}
+	for index := range r.accounts {
+		r.accounts[index] = accountWithQueriedGroupForTest(r.accounts[index], groupID)
+	}
+	return true
+}
+
+func (r stubOpenAIAccountRepo) ListSchedulableByGroupID(ctx context.Context, groupID int64) ([]Account, error) {
+	var result []Account
+	synthesized := r.hydrateQueriedGroupWhenUnspecified(groupID)
+	for _, acc := range r.accounts {
+		if !acc.IsSchedulable() {
+			continue
+		}
+		if synthesized {
+			result = append(result, acc)
+			continue
+		}
+		if hydrated, ok := r.accountForGroupQuery(acc, groupID); ok {
+			result = append(result, hydrated)
+		}
+	}
+	return result, nil
+}
+
+func (r stubOpenAIAccountRepo) ListSchedulableByGroupIDAndPlatform(ctx context.Context, groupID int64, platform string) ([]Account, error) {
+	var result []Account
+	synthesized := r.hydrateQueriedGroupWhenUnspecified(groupID)
+	for _, acc := range r.accounts {
+		if !acc.IsSchedulable() || acc.Platform != platform {
+			continue
+		}
+		if synthesized {
+			result = append(result, acc)
+			continue
+		}
+		if hydrated, ok := r.accountForGroupQuery(acc, groupID); ok {
+			result = append(result, hydrated)
 		}
 	}
 	return result, nil
@@ -104,7 +183,7 @@ func (r stubOpenAIAccountRepo) ListSchedulableByGroupIDAndPlatform(ctx context.C
 func (r stubOpenAIAccountRepo) ListSchedulableByPlatform(ctx context.Context, platform string) ([]Account, error) {
 	var result []Account
 	for _, acc := range r.accounts {
-		if acc.Platform == platform {
+		if acc.IsSchedulable() && acc.Platform == platform {
 			result = append(result, acc)
 		}
 	}
@@ -248,13 +327,138 @@ func (r groupAwareStubOpenAIAccountRepo) ListSchedulableUngroupedByPlatform(ctx 
 	return result, nil
 }
 
+func (r stubOpenAIAccountRepo) ListWithFilters(ctx context.Context, params pagination.PaginationParams, filters AccountListFilters) ([]Account, *pagination.PaginationResult, error) {
+	result := make([]Account, 0, len(r.accounts))
+	search := strings.ToLower(strings.TrimSpace(filters.Search))
+	ungrouped, groupIDs, _ := ParseAccountGroupFilter(filters.GroupIDs)
+	if len(groupIDs) == 1 {
+		r.hydrateQueriedGroupWhenUnspecified(groupIDs[0])
+	}
+	for _, acc := range r.accounts {
+		if filters.Platform != "" && acc.Platform != filters.Platform {
+			continue
+		}
+		if filters.AccountType != "" && acc.Type != filters.AccountType {
+			continue
+		}
+		if filters.Status != "" {
+			switch filters.Status {
+			case StatusActive:
+				if !acc.IsSchedulable() {
+					continue
+				}
+			default:
+				if acc.Status != filters.Status {
+					continue
+				}
+
+			}
+		}
+		if search != "" && !strings.Contains(strings.ToLower(acc.Name), search) {
+			continue
+		}
+		if ungrouped && r.hasAnyGroupMetadata() && (len(acc.Groups) > 0 || len(acc.GroupIDs) > 0 || len(acc.AccountGroups) > 0) {
+			continue
+		}
+		if len(groupIDs) > 0 {
+			matched := false
+			for _, groupID := range groupIDs {
+				if r.matchesGroup(groupID, acc) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+		}
+		result = append(result, acc)
+	}
+	total := len(result)
+	offset := params.Offset()
+	if offset > total {
+		offset = total
+	}
+	limit := params.Limit()
+	end := offset + limit
+	if end > total {
+		end = total
+	}
+	return result[offset:end], &pagination.PaginationResult{Total: int64(total), Page: params.Page, PageSize: limit}, nil
+}
+
 type stubConcurrencyCache struct {
 	ConcurrencyCache
-	loadBatchErr    error
-	loadMap         map[int64]*AccountLoadInfo
-	acquireResults  map[int64]bool
-	waitCounts      map[int64]int
-	skipDefaultLoad bool
+	loadBatchErr         error
+	loadMap              map[int64]*AccountLoadInfo
+	usersLoadErr         error                   //nolint:unused // 预留给后续用户侧负载断言
+	usersLoadBatch       map[int64]*UserLoadInfo //nolint:unused // 预留给后续用户侧负载断言
+	acquireResults       map[int64]bool
+	waitCounts           map[int64]int
+	skipDefaultLoad      bool
+	acquireAccountSlotFn func(ctx context.Context, accountID int64, maxConcurrency int, requestID string) (bool, error)
+	releaseAccountSlotFn func(ctx context.Context, accountID int64, requestID string) error
+}
+
+type authCandidateAccountRepo struct {
+	AccountRepository
+	accounts []Account
+}
+
+func (r authCandidateAccountRepo) ListByPlatform(ctx context.Context, platform string) ([]Account, error) {
+	var result []Account
+	for _, acc := range r.accounts {
+		if acc.Platform == platform && acc.Status == StatusActive {
+			result = append(result, acc)
+		}
+	}
+	return result, nil
+}
+
+func (r authCandidateAccountRepo) ListByGroup(ctx context.Context, groupID int64) ([]Account, error) {
+	var result []Account
+	for _, acc := range r.accounts {
+		if acc.Status == StatusActive && opsRealtimeAccountMatchesGroup(acc, groupID) {
+			result = append(result, acc)
+		}
+	}
+	return result, nil
+}
+
+func (r authCandidateAccountRepo) ListWithFilters(ctx context.Context, params pagination.PaginationParams, filters AccountListFilters) ([]Account, *pagination.PaginationResult, error) {
+	result := make([]Account, 0, len(r.accounts))
+	ungrouped, groupIDs, _ := ParseAccountGroupFilter(filters.GroupIDs)
+	for _, acc := range r.accounts {
+		if filters.Platform != "" && acc.Platform != filters.Platform {
+			continue
+		}
+		if filters.AccountType != "" && acc.Type != filters.AccountType {
+			continue
+		}
+		if filters.Status != "" && acc.Status != filters.Status {
+			continue
+		}
+		if filters.Search != "" && !strings.Contains(acc.Name, filters.Search) {
+			continue
+		}
+		if ungrouped && len(acc.GroupIDs) > 0 {
+			continue
+		}
+		if len(groupIDs) > 0 {
+			matched := false
+			for _, groupID := range groupIDs {
+				if opsRealtimeAccountMatchesGroup(acc, groupID) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+		}
+		result = append(result, acc)
+	}
+	return result, &pagination.PaginationResult{Total: int64(len(result)), Page: params.Page, PageSize: params.PageSize, Pages: 1}, nil
 }
 
 type cancelReadCloser struct{}
@@ -298,6 +502,9 @@ func (w *failingGinWriter) Write(p []byte) (int, error) {
 }
 
 func (c stubConcurrencyCache) AcquireAccountSlot(ctx context.Context, accountID int64, maxConcurrency int, requestID string) (bool, error) {
+	if c.acquireAccountSlotFn != nil {
+		return c.acquireAccountSlotFn(ctx, accountID, maxConcurrency, requestID)
+	}
 	if c.acquireResults != nil {
 		if result, ok := c.acquireResults[accountID]; ok {
 			return result, nil
@@ -307,6 +514,9 @@ func (c stubConcurrencyCache) AcquireAccountSlot(ctx context.Context, accountID 
 }
 
 func (c stubConcurrencyCache) ReleaseAccountSlot(ctx context.Context, accountID int64, requestID string) error {
+	if c.releaseAccountSlotFn != nil {
+		return c.releaseAccountSlotFn(ctx, accountID, requestID)
+	}
 	return nil
 }
 
@@ -331,6 +541,31 @@ func (c stubConcurrencyCache) GetAccountsLoadBatch(ctx context.Context, accounts
 			}
 		}
 		out[acc.ID] = &AccountLoadInfo{AccountID: acc.ID, LoadRate: 0}
+	}
+	return out, nil
+}
+
+func (c stubConcurrencyCache) GetUsersLoadBatch(ctx context.Context, users []UserWithConcurrency) (map[int64]*UserLoadInfo, error) {
+	if c.usersLoadErr != nil {
+		return nil, c.usersLoadErr
+	}
+	out := make(map[int64]*UserLoadInfo, len(users))
+	if c.skipDefaultLoad && c.usersLoadBatch != nil {
+		for _, u := range users {
+			if load, ok := c.usersLoadBatch[u.ID]; ok {
+				out[u.ID] = load
+			}
+		}
+		return out, nil
+	}
+	for _, u := range users {
+		if c.usersLoadBatch != nil {
+			if load, ok := c.usersLoadBatch[u.ID]; ok {
+				out[u.ID] = load
+				continue
+			}
+		}
+		out[u.ID] = &UserLoadInfo{UserID: u.ID, LoadRate: 0}
 	}
 	return out, nil
 }
@@ -1516,12 +1751,24 @@ func TestOpenAISelectAccountForModelWithExclusions_NoAccounts(t *testing.T) {
 	}
 }
 
+func TestOpenAISelectAccountWithLoadAwareness_NoAccountsIncludesDetail(t *testing.T) {
+	svc := &OpenAIGatewayService{
+		accountRepo:        stubOpenAIAccountRepo{},
+		concurrencyService: NewConcurrencyService(stubConcurrencyCache{}),
+	}
+
+	selection, err := svc.SelectAccountWithLoadAwareness(context.Background(), nil, "", "gpt-4", nil)
+	require.Error(t, err)
+	require.Nil(t, selection)
+	require.ErrorIs(t, err, ErrNoAvailableAccounts)
+	require.Contains(t, err.Error(), "pool=0")
+}
+
 func TestOpenAISelectAccountWithLoadAwareness_NoCandidates(t *testing.T) {
 	groupID := int64(1)
-	resetAt := time.Now().Add(1 * time.Hour)
 	repo := stubOpenAIAccountRepo{
 		accounts: []Account{
-			{ID: 1, Platform: PlatformOpenAI, Status: StatusActive, Schedulable: true, Concurrency: 1, Priority: 1, RateLimitResetAt: &resetAt},
+			{ID: 1, Platform: PlatformOpenAI, Status: StatusActive, Schedulable: true, Concurrency: 1, Priority: 1, Credentials: map[string]any{"model_mapping": map[string]any{"gpt-5.1": "gpt-5.1"}}},
 		},
 	}
 	cache := &stubGatewayCache{}
@@ -1534,12 +1781,10 @@ func TestOpenAISelectAccountWithLoadAwareness_NoCandidates(t *testing.T) {
 	}
 
 	selection, err := svc.SelectAccountWithLoadAwareness(context.Background(), &groupID, "", "gpt-4", nil)
-	if err == nil {
-		t.Fatalf("expected error for no candidates")
-	}
-	if selection != nil {
-		t.Fatalf("expected nil selection")
-	}
+	require.Error(t, err)
+	require.Nil(t, selection)
+	require.ErrorIs(t, err, ErrNoAvailableAccounts)
+	require.Contains(t, err.Error(), "filtered: model_not_supported=1")
 }
 
 func TestOpenAISelectAccountWithLoadAwareness_AllFullWaitPlan(t *testing.T) {
@@ -2063,7 +2308,8 @@ func TestOpenAIStreamingResponseFailedBeforeOutputServerOverloadedCodeReturnsFai
 	require.Error(t, err)
 	var failoverErr *UpstreamFailoverError
 	require.ErrorAs(t, err, &failoverErr)
-	require.Equal(t, http.StatusServiceUnavailable, failoverErr.StatusCode)
+	require.Equal(t, 529, failoverErr.StatusCode)
+	require.Equal(t, http.StatusServiceUnavailable, failoverErr.ClientStatusCode)
 	require.Contains(t, string(failoverErr.ResponseBody), "Please retry later")
 	// 容量降载是请求级信号：非池模式账号也要先在同账号重试，且不得据此临时封禁账号。
 	// 否则单个被降载的请求会把整池账号逐个消耗掉，而降载因素在每个账号上都相同。
@@ -3859,12 +4105,14 @@ func TestExtractOpenAIUsageFromJSONBytes_AcceptsResponseAndChatUsageShapes(t *te
 	require.Equal(t, 2, usage.CacheReadInputTokens)
 	require.Equal(t, 4, usage.CacheCreationInputTokens)
 
-	usage, ok = extractOpenAIUsageFromJSONBytes([]byte(`{"type":"response.completed","response":{"usage":{"prompt_tokens":13,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":4,"cache_creation_tokens":3}}}}`))
+	usage, ok = extractOpenAIUsageFromJSONBytes([]byte(`{"type":"response.completed","response":{"usage":{"prompt_tokens":13,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":4,"cache_creation_tokens":3},"completion_tokens_details":{"reasoning_tokens":2}}}}`))
 	require.True(t, ok)
 	require.Equal(t, 13, usage.InputTokens)
 	require.Equal(t, 7, usage.OutputTokens)
 	require.Equal(t, 4, usage.CacheReadInputTokens)
 	require.Equal(t, 3, usage.CacheCreationInputTokens)
+	require.Equal(t, 2, usage.ThinkingTokens)
+	require.Equal(t, 5, usage.TextOutputTokens)
 
 	usage, ok = extractOpenAIUsageFromJSONBytes([]byte(`{"usage":{"input_tokens":11,"output_tokens":2,"cache_write_input_tokens":6}}`))
 	require.True(t, ok)
@@ -3907,6 +4155,48 @@ func TestExtractOpenAIUsageFromJSONBytes_IncludesGrokReasoningTokens(t *testing.
 	require.Equal(t, 103, usage.OutputTokens, "Responses detail-only shape is normalized when total exposes the full output")
 }
 
+func TestExtractOpenAIUsageFromJSONBytes_ThinkingTokensAliasesAndInvalidValues(t *testing.T) {
+	usage, ok := extractOpenAIUsageFromJSONBytes([]byte(`{"usage":{"input_tokens":3,"output_tokens":10,"output_tokens_details":{"thinking_tokens":4}}}`))
+	require.True(t, ok)
+	require.Equal(t, 10, usage.OutputTokens)
+	require.Equal(t, 4, usage.ThinkingTokens)
+	require.Equal(t, 6, usage.TextOutputTokens)
+
+	usage, ok = extractOpenAIUsageFromJSONBytes([]byte(`{"usage":{"prompt_tokens":3,"completion_tokens":11,"completion_tokens_details":{"thinking_tokens":5}}}`))
+	require.True(t, ok)
+	require.Equal(t, 11, usage.OutputTokens)
+	require.Equal(t, 5, usage.ThinkingTokens)
+	require.Equal(t, 6, usage.TextOutputTokens)
+
+	usage, ok = extractOpenAIUsageFromJSONBytes([]byte(`{"thinking_tokens":6,"usage":{"input_tokens":3,"output_tokens":12}}`))
+	require.True(t, ok)
+	require.Equal(t, 12, usage.OutputTokens)
+	require.Equal(t, 6, usage.ThinkingTokens)
+	require.Equal(t, 6, usage.TextOutputTokens)
+
+	usage, ok = extractOpenAIUsageFromJSONBytes([]byte(`{"thinking_tokens":6,"usage":{"input_tokens":3,"output_tokens":12,"output_tokens_details":{"reasoning_tokens":0}}}`))
+	require.True(t, ok)
+	require.Equal(t, 12, usage.OutputTokens)
+	require.Zero(t, usage.ThinkingTokens, "嵌套官方字段显式为零时不应由外层兼容别名回填")
+	require.Equal(t, 12, usage.TextOutputTokens)
+
+	usage, ok = extractOpenAIUsageFromJSONBytes([]byte(`{"usage":{"input_tokens":3,"output_tokens":9,"thinking_tokens":7}}`))
+	require.True(t, ok)
+	require.Equal(t, 9, usage.OutputTokens)
+	require.Equal(t, 7, usage.ThinkingTokens)
+	require.Equal(t, 2, usage.TextOutputTokens)
+
+	usage, ok = extractOpenAIUsageFromJSONBytes([]byte(`{"usage":{"input_tokens":3,"output_tokens":-2,"output_tokens_details":{"reasoning_tokens":-4}}}`))
+	require.True(t, ok)
+	require.Equal(t, 0, usage.OutputTokens)
+	require.Equal(t, 0, usage.ThinkingTokens)
+	require.Equal(t, 0, usage.TextOutputTokens)
+}
+
+func TestNormalizeOpenAITextOutputBreakdown_ExcludesThinkingTokens(t *testing.T) {
+	require.Equal(t, 70, normalizeOpenAITextOutputBreakdown(120, 0, 20, 30))
+}
+
 func TestExtractCodexFinalResponse_SampleReplay(t *testing.T) {
 	body := strings.Join([]string{
 		`event: message`,
@@ -3919,6 +4209,40 @@ func TestExtractCodexFinalResponse_SampleReplay(t *testing.T) {
 	require.True(t, ok)
 	require.Contains(t, string(finalResp), `"id":"resp_1"`)
 	require.Contains(t, string(finalResp), `"input_tokens":11`)
+}
+
+func TestHandleStreamingResponsePassthrough_StreamErrorReturnsErrorAndRecordsOps(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/openai/v1/responses", nil)
+
+	svc := &OpenAIGatewayService{cfg: &config.Config{}}
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header: http.Header{
+			"Content-Type": []string{"text/event-stream"},
+			"X-Request-Id": []string{"req_passthrough_stream_error"},
+		},
+		Body: io.NopCloser(strings.NewReader("data: {\"kind\":\"stream_error\",\"message\":\"passthrough stream failed\"}\n\ndata: [DONE]\n\n")),
+	}
+	account := &Account{ID: 42, Platform: PlatformOpenAI, Name: "openai-test"}
+
+	result, err := svc.handleStreamingResponsePassthrough(context.Background(), resp, c, account, time.Now(), "gpt-5.4", "gpt-5.4")
+
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "passthrough stream failed")
+	require.NotNil(t, result)
+	require.Zero(t, result.imageCount)
+	rawEvents, ok := c.Get(OpsUpstreamErrorsKey)
+	require.True(t, ok)
+	events, ok := rawEvents.([]*OpsUpstreamErrorEvent)
+	require.True(t, ok)
+	require.Len(t, events, 1)
+	require.Equal(t, "failover", events[0].Kind)
+	require.Equal(t, http.StatusBadGateway, events[0].UpstreamStatusCode)
+	require.Equal(t, "req_passthrough_stream_error", events[0].UpstreamRequestID)
+	require.Contains(t, events[0].Message, "passthrough stream failed")
 }
 
 func TestHandleSSEToJSON_CompletedEventReturnsJSON(t *testing.T) {

@@ -367,6 +367,113 @@ func TestSimpleModeBypassesQuotaCheck(t *testing.T) {
 	})
 }
 
+func TestAPIKeyAuthSelectionErrorIncludesIdentityMetadata(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	group := &service.Group{
+		ID:               64,
+		Name:             "missing-sub-group",
+		Status:           service.StatusActive,
+		Hydrated:         true,
+		SubscriptionType: service.SubscriptionTypeSubscription,
+	}
+	user := &service.User{ID: 8, Role: service.RoleUser, Status: service.StatusActive, Balance: 10, Concurrency: 3}
+	apiKey := &service.APIKey{ID: 101, UserID: user.ID, Key: "missing-sub-key", Name: "cli-key", Status: service.StatusActive, User: user, Group: group}
+	apiKey.GroupID = &group.ID
+	apiKeyRepo := &stubApiKeyRepo{getByKey: func(ctx context.Context, key string) (*service.APIKey, error) {
+		if key != apiKey.Key {
+			return nil, service.ErrAPIKeyNotFound
+		}
+		clone := *apiKey
+		return &clone, nil
+	}}
+	cfg := &config.Config{RunMode: config.RunModeStandard}
+	apiKeyService := service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg)
+	subscriptionService := service.NewSubscriptionService(nil, &stubUserSubscriptionRepo{
+		getActive: func(ctx context.Context, userID, groupID int64) (*service.UserSubscription, error) {
+			return nil, service.ErrSubscriptionNotFound
+		},
+		getByUserGroup: func(ctx context.Context, userID, groupID int64) (*service.UserSubscription, error) {
+			return nil, service.ErrSubscriptionNotFound
+		},
+	}, nil, nil, cfg)
+	router := newAuthTestRouter(apiKeyService, subscriptionService, cfg)
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/t", nil)
+	req.Header.Set("x-api-key", apiKey.Key)
+	router.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusForbidden, w.Code)
+	require.Contains(t, w.Body.String(), "SUBSCRIPTION_NOT_FOUND")
+	require.Contains(t, w.Body.String(), `"api_key_id":"101"`)
+	require.Contains(t, w.Body.String(), `"api_key_name":"cli-key"`)
+	require.Contains(t, w.Body.String(), `"user_id":"8"`)
+	require.Contains(t, w.Body.String(), `"group_id":"64"`)
+	require.Contains(t, w.Body.String(), `"group_name":"missing-sub-group"`)
+}
+
+func TestAPIKeyAuthExpiredHistoricalSubscriptionReturnsRenewalMessage(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	expiredAt := time.Date(2026, 5, 15, 8, 30, 0, 0, time.UTC)
+	group := &service.Group{
+		ID:               65,
+		Name:             "天才程序员套餐 2x",
+		Status:           service.StatusActive,
+		Hydrated:         true,
+		SubscriptionType: service.SubscriptionTypeSubscription,
+	}
+	user := &service.User{ID: 389, Role: service.RoleUser, Status: service.StatusActive, Balance: 10, Concurrency: 3}
+	apiKey := &service.APIKey{ID: 102, UserID: user.ID, Key: "expired-sub-key", Name: "expired-cli-key", Status: service.StatusActive, User: user, Group: group}
+	apiKey.GroupID = &group.ID
+	apiKeyRepo := &stubApiKeyRepo{getByKey: func(ctx context.Context, key string) (*service.APIKey, error) {
+		if key != apiKey.Key {
+			return nil, service.ErrAPIKeyNotFound
+		}
+		clone := *apiKey
+		return &clone, nil
+	}}
+	cfg := &config.Config{RunMode: config.RunModeStandard}
+	apiKeyService := service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg)
+	subscriptionService := service.NewSubscriptionService(nil, &stubUserSubscriptionRepo{
+		getActive: func(ctx context.Context, userID, groupID int64) (*service.UserSubscription, error) {
+			return nil, service.ErrSubscriptionNotFound
+		},
+		getByUserGroup: func(ctx context.Context, userID, groupID int64) (*service.UserSubscription, error) {
+			require.Equal(t, user.ID, userID)
+			require.Equal(t, group.ID, groupID)
+			return &service.UserSubscription{
+				ID:        66,
+				UserID:    user.ID,
+				GroupID:   group.ID,
+				Status:    service.SubscriptionStatusActive,
+				ExpiresAt: expiredAt,
+			}, nil
+		},
+	}, nil, nil, cfg)
+	router := newAuthTestRouter(apiKeyService, subscriptionService, cfg)
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/t", nil)
+	req.Header.Set("x-api-key", apiKey.Key)
+	router.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusForbidden, w.Code)
+	body := w.Body.String()
+	require.Contains(t, body, "SUBSCRIPTION_EXPIRED")
+	require.NotContains(t, body, "SUBSCRIPTION_NOT_FOUND")
+	require.Contains(t, body, "订阅「天才程序员套餐 2x」已经在")
+	require.Contains(t, body, "到期")
+	require.Contains(t, body, "请续费或者切换订阅")
+	require.Contains(t, body, `"subscription_id":"66"`)
+	require.Contains(t, body, `"subscription_name":"天才程序员套餐 2x"`)
+	require.Contains(t, body, `"expired_at":"2026-05-15T08:30:00Z"`)
+	// 仍保留 API key 和当前分组元数据，便于排查用户报错。
+	require.Contains(t, body, `"api_key_id":"102"`)
+	require.Contains(t, body, `"user_id":"389"`)
+	require.Contains(t, body, `"group_id":"65"`)
+}
 
 func TestAPIKeyAuthLocalizesBillingStatusErrors(t *testing.T) {
 	gin.SetMode(gin.TestMode)
@@ -894,6 +1001,64 @@ func TestAPIKeyAuthMultiGroupRouteSkipsDisabledPrimary(t *testing.T) {
 		require.True(t, ok)
 		require.Equal(t, backup.ID, ctxGroup.ID)
 		c.JSON(http.StatusOK, gin.H{"ok": true})
+	})
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/t", nil)
+	req.Header.Set("x-api-key", apiKey.Key)
+	router.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code)
+}
+
+func TestAPIKeyAuthSimpleModePublishesAllRouteCandidates(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	kiroGroup := &service.Group{ID: 11, Name: "kiro-first", Status: service.StatusActive, Hydrated: true, Platform: service.PlatformKiro, SubscriptionType: service.SubscriptionTypeStandard}
+	openAIGroup := &service.Group{ID: 12, Name: "openai-second", Status: service.StatusActive, Hydrated: true, Platform: service.PlatformOpenAI, SubscriptionType: service.SubscriptionTypeStandard}
+	user := &service.User{ID: 17, Role: service.RoleUser, Status: service.StatusActive, Balance: 10, Concurrency: 3}
+	apiKey := &service.APIKey{
+		ID:      1100,
+		UserID:  user.ID,
+		Key:     "simple-route-candidates-key",
+		Status:  service.StatusActive,
+		User:    user,
+		Group:   kiroGroup,
+		GroupID: &kiroGroup.ID,
+		GroupRoute: &service.APIKeyGroupRoute{
+			Groups: []*service.Group{kiroGroup, openAIGroup},
+		},
+	}
+	apiKeyRepo := &stubApiKeyRepo{getByKey: func(ctx context.Context, key string) (*service.APIKey, error) {
+		if key != apiKey.Key {
+			return nil, service.ErrAPIKeyNotFound
+		}
+		return apiKey, nil
+	}}
+
+	cfg := &config.Config{RunMode: config.RunModeSimple}
+	apiKeyService := service.NewAPIKeyService(apiKeyRepo, nil, nil, nil, nil, nil, cfg)
+	router := gin.New()
+	router.Use(gin.HandlerFunc(NewAPIKeyAuthMiddleware(apiKeyService, nil, cfg)))
+	router.GET("/t", func(c *gin.Context) {
+		candidates, ok := GetBillingGroupCandidatesFromContext(c)
+		require.True(t, ok)
+		require.Len(t, candidates, 2)
+		require.Equal(t, kiroGroup.ID, candidates[0].Group.ID)
+		require.Equal(t, openAIGroup.ID, candidates[1].Group.ID)
+
+		selection, ok := GetBillingGroupSelectionFromContext(c)
+		require.True(t, ok)
+		require.Same(t, candidates[0], selection)
+		selected, ok := GetAPIKeyFromContext(c)
+		require.True(t, ok)
+		require.Equal(t, kiroGroup.ID, *selected.GroupID)
+		ctxGroup, ok := c.Request.Context().Value(ctxkey.Group).(*service.Group)
+		require.True(t, ok)
+		require.Equal(t, kiroGroup.ID, ctxGroup.ID)
+		_, hasSubscription := GetSubscriptionFromContext(c)
+		require.False(t, hasSubscription)
+		c.Status(http.StatusOK)
 	})
 
 	w := httptest.NewRecorder()
@@ -1599,6 +1764,7 @@ func TestAPIKeyAuthRouteSelectionRebindsRPMOverride(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, w.Code)
 }
+
 func TestAPIKeyAuthTouchesLastUsedInStandardMode(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -1609,13 +1775,16 @@ func TestAPIKeyAuthTouchesLastUsedInStandardMode(t *testing.T) {
 		Balance:     10,
 		Concurrency: 3,
 	}
+	group := &service.Group{ID: 1, Name: "standard", Status: service.StatusActive, Hydrated: true, SubscriptionType: service.SubscriptionTypeStandard}
 	apiKey := &service.APIKey{
 		ID:     102,
 		UserID: user.ID,
 		Key:    "touch-standard",
 		Status: service.StatusActive,
 		User:   user,
+		Group:  group,
 	}
+	apiKey.GroupID = &group.ID
 
 	touchCalls := 0
 	apiKeyRepo := &stubApiKeyRepo{
@@ -2016,6 +2185,9 @@ func (r *stubGroupRouteRepo) EnableByAPIKeyID(context.Context, int64, []int64) e
 func (r *stubGroupRouteRepo) DisableByAPIKeyID(context.Context, int64, int64) error {
 	return errors.New("not implemented")
 }
+func (r *stubGroupRouteRepo) UnbindByAPIKeyID(context.Context, int64) error {
+	return errors.New("not implemented")
+}
 func (r *stubGroupRouteRepo) GetByAPIKeyID(context.Context, int64) (*service.APIKeyGroupRoute, error) {
 	if r.route == nil {
 		return nil, service.ErrAPIKeyGroupRouteNotFound
@@ -2141,6 +2313,7 @@ func (r *stubApiKeyRepo) GetRateLimitData(ctx context.Context, id int64) (*servi
 type stubUserSubscriptionRepo struct {
 	getByID        func(ctx context.Context, id int64) (*service.UserSubscription, error)
 	getActive      func(ctx context.Context, userID, groupID int64) (*service.UserSubscription, error)
+	getByUserGroup func(ctx context.Context, userID, groupID int64) (*service.UserSubscription, error)
 	updateStatus   func(ctx context.Context, subscriptionID int64, status string) error
 	activateWindow func(ctx context.Context, id int64, dailyStart, periodicStart time.Time) error
 	resetDaily     func(ctx context.Context, id int64, start time.Time) error
@@ -2203,6 +2376,13 @@ func (r *stubUserSubscriptionRepo) GetByIDIncludeDeleted(ctx context.Context, id
 }
 
 func (r *stubUserSubscriptionRepo) GetByUserIDAndGroupID(ctx context.Context, userID, groupID int64) (*service.UserSubscription, error) {
+	if r.getByUserGroup != nil {
+		return r.getByUserGroup(ctx, userID, groupID)
+	}
+	return nil, errors.New("not implemented")
+}
+
+func (r *stubUserSubscriptionRepo) GetByUserIDAndGroupIDForUpdate(ctx context.Context, userID, groupID int64) (*service.UserSubscription, error) {
 	return nil, errors.New("not implemented")
 }
 
@@ -2297,6 +2477,18 @@ func (r *stubUserSubscriptionRepo) ResetMonthlyUsage(ctx context.Context, id int
 }
 
 func (r *stubUserSubscriptionRepo) ActivatePendingWindows(ctx context.Context, id int64, start time.Time, daily, weekly, monthly bool) error {
+	return nil
+}
+
+func (r *stubUserSubscriptionRepo) ResetDailyUsagePending(ctx context.Context, id int64) error {
+	return nil
+}
+
+func (r *stubUserSubscriptionRepo) ResetWeeklyUsagePending(ctx context.Context, id int64) error {
+	return nil
+}
+
+func (r *stubUserSubscriptionRepo) ResetMonthlyUsagePending(ctx context.Context, id int64) error {
 	return nil
 }
 

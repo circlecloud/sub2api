@@ -567,6 +567,7 @@ func TestSchedulerCacheSnapshotMemoWriteAccountIDsAdvancesRevision(t *testing.T)
 		require.Equal(t, []string{
 			"set " + schedulerAccountKey("133"),
 			"set " + schedulerAccountMetaKey("133"),
+			"expire " + schedulerLastUsedKey("133"),
 			"set " + memoAnthropicRevisionKey,
 			"set " + geminiRevisionKey,
 		}, batches[1])
@@ -580,10 +581,14 @@ func TestSchedulerCacheSnapshotMemoWriteAccountIDsAdvancesRevision(t *testing.T)
 		recorder.reset()
 		_, err = cache.writeAccountIDs(ctx, accounts[:1])
 		require.NoError(t, err)
-		require.Equal(t, []string{"mget " + schedulerAccountKey("131")}, recorder.recorded(),
-			"an unchanged payload is only read back")
+		require.Equal(t, []string{
+			"mget " + schedulerAccountKey("131"),
+			"expire " + schedulerAccountKey("131"),
+			"expire " + schedulerAccountMetaKey("131"),
+			"expire " + schedulerLastUsedKey("131"),
+		}, recorder.recorded(), "unchanged payloads only refresh TTLs")
 		require.Equal(t, first, memoRevision(t, cache, memoAnthropicRevisionKey),
-			"an unchanged payload must not rewrite the account or advance its revision")
+			"an unchanged payload keeps its revision")
 	})
 
 	t.Run("account count is a multiple of the chunk size", func(t *testing.T) {
@@ -601,11 +606,13 @@ func TestSchedulerCacheSnapshotMemoWriteAccountIDsAdvancesRevision(t *testing.T)
 		require.Equal(t, []string{
 			"set " + schedulerAccountKey("143"),
 			"set " + schedulerAccountMetaKey("143"),
+			"expire " + schedulerLastUsedKey("143"),
 			"set " + schedulerAccountKey("144"),
 			"set " + schedulerAccountMetaKey("144"),
+			"expire " + schedulerLastUsedKey("144"),
 			"set " + memoAnthropicRevisionKey,
 		}, batches[1])
-		require.Len(t, recorder.recorded(), 11, "one payload read per chunk plus every write inside the two pipelines")
+		require.Len(t, recorder.recorded(), 15, "two payload reads, eight payload writes, four TTL refreshes, and one revision write")
 		require.Equal(t, 2, recorder.countPrefix("mget "), "each chunk reads its old payloads once")
 	})
 
@@ -668,12 +675,145 @@ func TestSchedulerCacheSnapshotMemoWriteAccountIDsAdvancesRevision(t *testing.T)
 	})
 }
 
-// memoReadExpectHit 读取一次并报告是否重新加载（发出过 ZRANGE）。
+// memoReadExpectHit 读取一次并按已解码 memo 条目是否替换报告重新加载，兼容 legacy 与 compact。
 func memoReadExpectHit(t *testing.T, cache *schedulerCache, recorder *schedulerCacheCommandRecorder, bucket service.SchedulerBucket) ([]*service.Account, bool) {
 	t.Helper()
+	before := cache.lookupSnapshotEntry(bucket.String())
 	recorder.reset()
 	accounts := memoRead(t, cache, bucket)
-	return accounts, recorder.countPrefix("zrange ") > 0
+	after := cache.lookupSnapshotEntry(bucket.String())
+	require.NotNil(t, after)
+	return accounts, before != after
+}
+
+func TestSchedulerCacheSnapshotMemoRevisionDependenciesFollowCandidates(t *testing.T) {
+	tests := []struct {
+		name       string
+		platform   string
+		mode       string
+		capability service.AccountInterfaceCapability
+		platforms  []string
+	}{
+		{"anthropic_default_single", service.PlatformAnthropic, service.SchedulerModeSingle, "", []string{service.PlatformAnthropic}},
+		{"anthropic_messages_mixed", service.PlatformAnthropic, service.SchedulerModeMixed, service.AccountInterfaceCapabilityAnthropicMessages, []string{service.PlatformAnthropic, service.PlatformAntigravity}},
+		{"anthropic_count_tokens_single", service.PlatformAnthropic, service.SchedulerModeSingle, service.AccountInterfaceCapabilityAnthropicCountTokens, []string{service.PlatformAnthropic}},
+		{"anthropic_count_tokens_mixed", service.PlatformAnthropic, service.SchedulerModeMixed, service.AccountInterfaceCapabilityAnthropicCountTokens, []string{service.PlatformAnthropic, service.PlatformAntigravity}},
+		{"anthropic_messages_forced", service.PlatformAnthropic, service.SchedulerModeForced, service.AccountInterfaceCapabilityAnthropicMessages, []string{service.PlatformAnthropic}},
+		{"openai_default_single", service.PlatformOpenAI, service.SchedulerModeSingle, "", []string{service.PlatformOpenAI}},
+		{"openai_chat_single", service.PlatformOpenAI, service.SchedulerModeSingle, service.AccountInterfaceCapabilityOpenAIChat, []string{service.PlatformOpenAI}},
+		{"openai_responses_mixed", service.PlatformOpenAI, service.SchedulerModeMixed, service.AccountInterfaceCapabilityOpenAIResponses, []string{service.PlatformOpenAI}},
+		{"openai_images_mixed", service.PlatformOpenAI, service.SchedulerModeMixed, service.AccountInterfaceCapabilityOpenAIImages, []string{service.PlatformOpenAI}},
+		{"openai_web_backend_single", service.PlatformOpenAI, service.SchedulerModeSingle, service.AccountInterfaceCapabilityOpenAIWebBackend, []string{service.PlatformOpenAI}},
+		{"openai_text_forced", service.PlatformOpenAI, service.SchedulerModeForced, service.AccountInterfaceCapabilityText, []string{service.PlatformOpenAI}},
+		{"gemini_single", service.PlatformGemini, service.SchedulerModeSingle, service.AccountInterfaceCapabilityText, []string{service.PlatformGemini}},
+		{"gemini_mixed", service.PlatformGemini, service.SchedulerModeMixed, service.AccountInterfaceCapabilityText, []string{service.PlatformGemini, service.PlatformAntigravity}},
+		{"gemini_forced", service.PlatformGemini, service.SchedulerModeForced, service.AccountInterfaceCapabilityText, []string{service.PlatformGemini}},
+		{"antigravity_single", service.PlatformAntigravity, service.SchedulerModeSingle, service.AccountInterfaceCapabilityText, []string{service.PlatformAntigravity}},
+		{"kiro_single", service.PlatformKiro, service.SchedulerModeSingle, "", []string{service.PlatformKiro}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			bucket := service.SchedulerBucket{GroupID: 204, Platform: tt.platform, Mode: tt.mode, Capability: tt.capability}
+			want := []string{
+				schedulerBucketKey(schedulerReadyPrefix, bucket),
+				schedulerBucketKey(schedulerActivePrefix, bucket),
+				schedulerAccountMetaRevisionKey,
+			}
+			for _, platform := range tt.platforms {
+				want = append(want, schedulerAccountMetaRevisionKeyForPlatform(platform))
+			}
+			require.Equal(t, want, schedulerSnapshotTagKeys(bucket))
+		})
+	}
+}
+
+func TestSchedulerCacheSnapshotMemoKiroMetadataRewriteIsPlatformIsolated(t *testing.T) {
+	for _, mode := range []string{service.SchedulerModeSingle, service.SchedulerModeMixed} {
+		for _, capability := range []service.AccountInterfaceCapability{"", service.AccountInterfaceCapabilityAnthropicMessages, service.AccountInterfaceCapabilityText} {
+			name := string(capability)
+			if name == "" {
+				name = "default"
+			}
+			t.Run(mode+"/"+name, func(t *testing.T) {
+				ctx := context.Background()
+				cache, _, recorder := newSchedulerCacheMemoUnit(t, defaultSchedulerSnapshotWriteChunkSize)
+				// 固定 memo 时间，让重载只取决于平台修订号。
+				clock := &memoTestClock{now: time.Now()}
+				cache.now = clock.Now
+				bucket := service.SchedulerBucket{GroupID: 205, Platform: service.PlatformAnthropic, Mode: mode, Capability: capability}
+				kiroBucket := service.SchedulerBucket{GroupID: 205, Platform: service.PlatformKiro, Mode: mode, Capability: capability}
+				anthropic := memoTestAccount(252, "anthropic")
+				kiro := memoTestAccountOn(service.PlatformKiro, 251, "kiro")
+				require.False(t, service.AccountCanServeInterface(&kiro, bucket.Platform, bucket.Capability, mode == service.SchedulerModeMixed))
+				require.True(t, service.AccountCanServeInterface(&kiro, kiroBucket.Platform, kiroBucket.Capability, mode == service.SchedulerModeMixed))
+				memoPublish(t, cache, bucket, anthropic)
+				memoPublish(t, cache, kiroBucket, kiro)
+				first, reloaded := memoReadExpectHit(t, cache, recorder, bucket)
+				require.True(t, reloaded)
+				require.Equal(t, []int64{252}, memoIDs(first))
+				firstKiro, reloaded := memoReadExpectHit(t, cache, recorder, kiroBucket)
+				require.True(t, reloaded)
+				require.Equal(t, []int64{251}, memoIDs(firstKiro))
+				for _, warmBucket := range []service.SchedulerBucket{bucket, kiroBucket} {
+					_, reloaded = memoReadExpectHit(t, cache, recorder, warmBucket)
+					require.False(t, reloaded, "both snapshots must be warm before the Kiro rewrite")
+				}
+
+				globalBefore := memoRevision(t, cache, schedulerAccountMetaRevisionKey)
+				anthropicBefore := memoRevision(t, cache, memoAnthropicRevisionKey)
+				kiroRevisionKey := schedulerAccountMetaRevisionKeyForPlatform(service.PlatformKiro)
+				kiroBefore := memoRevision(t, cache, kiroRevisionKey)
+				kiro.Name = "kiro-renamed"
+				kiro.Concurrency = 7
+				kiro.Schedulable = false
+				kiro.Credentials = map[string]any{"model_mapping": map[string]any{"claude-sonnet": "sonnet-updated"}}
+				kiro.Extra = map[string]any{"session_window_utilization": 0.9}
+				require.NoError(t, cache.SetAccount(ctx, &kiro))
+				require.Equal(t, globalBefore, memoRevision(t, cache, schedulerAccountMetaRevisionKey))
+				require.Equal(t, anthropicBefore, memoRevision(t, cache, memoAnthropicRevisionKey))
+				require.NotEqual(t, kiroBefore, memoRevision(t, cache, kiroRevisionKey))
+
+				got, reloaded := memoReadExpectHit(t, cache, recorder, bucket)
+				require.False(t, reloaded, "a Kiro rewrite must reuse the Anthropic snapshot")
+				require.Equal(t, []int64{252}, memoIDs(got))
+				require.Equal(t, "anthropic", got[0].Name)
+				gotKiro, reloaded := memoReadExpectHit(t, cache, recorder, kiroBucket)
+				require.True(t, reloaded, "a Kiro rewrite must invalidate its own snapshot")
+				require.Equal(t, []int64{251}, memoIDs(gotKiro))
+				require.Equal(t, "kiro-renamed", gotKiro[0].Name)
+				require.Equal(t, 7, gotKiro[0].Concurrency)
+				require.False(t, gotKiro[0].Schedulable)
+				require.Equal(t, "sonnet-updated", gotKiro[0].GetMappedModel("claude-sonnet"))
+				require.Equal(t, 0.9, gotKiro[0].Extra["session_window_utilization"])
+				require.Equal(t, "kiro", firstKiro[0].Name)
+				require.Equal(t, 2, firstKiro[0].Concurrency)
+				require.True(t, firstKiro[0].Schedulable)
+				require.Equal(t, "sonnet-kiro", firstKiro[0].GetMappedModel("claude-sonnet"))
+				require.Equal(t, 0.25, firstKiro[0].Extra["session_window_utilization"])
+				gotKiro[0].Name = "reader-only"
+				gotKiro[0].Credentials = map[string]any{"model_mapping": map[string]any{"claude-sonnet": "reader-only"}}
+				gotKiro[0].Extra = map[string]any{"session_window_utilization": 0.1}
+				againKiro, reloaded := memoReadExpectHit(t, cache, recorder, kiroBucket)
+				require.False(t, reloaded, "the refreshed Kiro entry must be reused")
+				require.Equal(t, "kiro-renamed", againKiro[0].Name)
+				require.Equal(t, "sonnet-updated", againKiro[0].GetMappedModel("claude-sonnet"))
+				require.Equal(t, 0.9, againKiro[0].Extra["session_window_utilization"])
+
+				kiroBefore = memoRevision(t, cache, kiroRevisionKey)
+				anthropic.Name = "anthropic-renamed"
+				require.NoError(t, cache.SetAccount(ctx, &anthropic))
+				require.NotEqual(t, anthropicBefore, memoRevision(t, cache, memoAnthropicRevisionKey))
+				require.Equal(t, kiroBefore, memoRevision(t, cache, kiroRevisionKey))
+				refreshed, reloaded := memoReadExpectHit(t, cache, recorder, bucket)
+				require.True(t, reloaded, "an Anthropic rewrite must invalidate its own snapshot")
+				require.Equal(t, "anthropic-renamed", refreshed[0].Name)
+				require.Equal(t, "anthropic", first[0].Name)
+				require.Equal(t, "anthropic", got[0].Name)
+				_, reloaded = memoReadExpectHit(t, cache, recorder, kiroBucket)
+				require.False(t, reloaded, "an Anthropic rewrite must reuse the Kiro snapshot")
+			})
+		}
+	}
 }
 
 func TestSchedulerCacheSnapshotMemoPlatformRevisionScopesInvalidation(t *testing.T) {
@@ -1208,11 +1348,15 @@ func TestSchedulerCacheSnapshotMemoNilBeforeRealPipelineError(t *testing.T) {
 	// 让写前读取失败，覆盖降级后的 SET ... GET 错误处理路径。
 	cache.rdb.AddHook(&schedulerCacheMGetFailHook{})
 
-	_, err := cache.writeAccountIDs(ctx, []service.Account{
+	ids, err := cache.writeAccountIDs(ctx, []service.Account{
 		memoTestAccount(261, "fresh"),
 		memoTestAccount(262, "wrong-type"),
 	})
-	require.Error(t, err, "a WRONGTYPE reply on the fallback SET ... GET path must fail the write")
+	require.ErrorContains(t, err, "WRONGTYPE")
+	require.Nil(t, ids)
+	written, err := cache.rdb.Exists(ctx, schedulerAccountKey("261"), schedulerAccountMetaKey("261"), schedulerAccountKey("262")).Result()
+	require.NoError(t, err)
+	require.EqualValues(t, 3, written, "successful commands in the same pipeline are already applied")
 	require.Eventually(t, func() bool {
 		return memoRevisionValue(cache, schedulerAccountMetaRevisionKey) != ""
 	}, 2*time.Second, 5*time.Millisecond, "the global revision is advanced in the background")

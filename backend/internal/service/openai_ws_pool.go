@@ -41,6 +41,7 @@ var (
 	errOpenAIWSConnQueueFull            = errors.New("openai ws connection queue full")
 	errOpenAIWSPreferredConnUnavailable = errors.New("openai ws preferred connection unavailable")
 	errOpenAIWSPoolChanged              = errors.New("openai ws account pool changed")
+	errOpenAIWSPreflightPingTimeout     = errors.New("openai websocket preflight ping timeout")
 )
 
 type openAIWSDialError struct {
@@ -694,6 +695,9 @@ func (c *openAIWSConn) pingWithTimeout(timeout time.Duration) error {
 	pingCtx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	if err := c.ws.Ping(pingCtx); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(pingCtx.Err(), context.DeadlineExceeded) {
+			return errors.Join(err, errOpenAIWSPreflightPingTimeout)
+		}
 		return err
 	}
 	return nil

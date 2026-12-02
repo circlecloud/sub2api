@@ -275,7 +275,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	inflightRelease, err := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, tokenInflightEstimate(reqModel, body))
 	if err != nil {
 		reqLog.Info("gateway.inflight_reservation_rejected", zap.Error(err))
-		status, code, message, retryAfter := billingErrorDetails(err)
+		status, code, message, retryAfter := billingErrorDetails(c.Request, err)
 		if retryAfter > 0 {
 			c.Header("Retry-After", strconv.Itoa(retryAfter))
 		}
@@ -702,25 +702,15 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	// 是否单账号分组在 antigravity 账号遇到 503 或模型限流预检查时才判定。
 	c.Request = c.Request.WithContext(h.gatewayService.WithSingleAntigravityAccountGroupProbe(c.Request.Context(), currentAPIKey.GroupID))
 
-	// 会话槽失败释放：failover 链上每个选中的 Anthropic OAuth 账号都注册过同一会话
-	// （checkAndRegisterSession）。若请求最终失败（转发失败/客户端中断/换号耗尽），
-	// 须立即释放本次会话注册——上游从未真正服务该会话，继续占槽会让 max_sessions
-	// 受限的账号被失败请求的 session hash 卡满整个空闲窗口，后续新会话全部被拒。
-	// 成功请求保持既有空闲超时语义（会话按最后活动时间过期）。
-	sessionSlotAccounts := make(map[int64]*service.Account)
-	// 本请求在利润门下实际尝试转发的账号。终值写回只覆盖其中除最终服务账号以外的 ID；
-	// fs.FailedAccountIDs 会被退避重试重置，不能用作这个集合。
-	var attemptedAccountIDs []int64
-	upstreamServedSession := false
-	defer func() {
-		if upstreamServedSession {
-			return
-		}
-		// 客户端可能已断开、请求 ctx 已取消，用独立 ctx 执行释放
-		for _, acc := range sessionSlotAccounts {
-			h.gatewayService.ReleaseAccountSession(context.Background(), acc, sessionKey)
-		}
-	}()
+	// Session registrations are independent of concurrency slots. Retain only the
+	// account that actually served the request; failed attempts must not consume
+	// max_sessions until their idle timeout, including after client cancellation.
+	sessionCtx, sessionRegistrations := service.WithSessionRegistrations(c.Request.Context())
+	c.Request = c.Request.WithContext(sessionCtx)
+	releaseSessionSlots := func() {
+		sessionRegistrations.Release(h.gatewayService)
+	}
+	defer releaseSessionSlots()
 
 billingGroupLoop:
 	for {
@@ -732,6 +722,7 @@ billingGroupLoop:
 		retryWithFallback := false
 
 		for {
+			releaseSessionSlots()
 			attemptParsedReq, err := parsedReq.CloneForBody(body)
 			if err != nil {
 				h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
@@ -970,15 +961,10 @@ billingGroupLoop:
 					h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", profitVetoExhaustedMessage, streamStarted)
 					return
 				}
-				// 尝试被否决（从未转发），立即释放该账号的会话注册
-				h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionKey)
-				delete(sessionSlotAccounts, account.ID)
 				continue
 			}
 			account = latest
 			selection.Account = latest
-			// 记录本请求注册过会话槽的账号（profit 准入后账号已定）
-			sessionSlotAccounts[account.ID] = account
 			// 等待路径保持既有 eager 绑定（无门时 helper 直接绑定）；调度器已
 			// 抢槽的直达路径无门时由选号内部绑定，这里只在门下补准入后绑定。
 			if selection.ProfitGateActive() || !selection.Acquired {
@@ -1224,9 +1210,6 @@ billingGroupLoop:
 					action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account, account.ID, account.Platform, service.SameAccountFailoverRetryLimit(account), failoverErr)
 					switch action {
 					case FailoverContinue:
-						// 本次尝试已确定性失败，立即释放该账号的会话注册
-						h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionKey)
-						delete(sessionSlotAccounts, account.ID)
 						continue
 					case FailoverExhausted:
 						h.handleFailoverExhausted(c, fs.LastFailoverErr, account.Platform, streamStarted)
@@ -1264,9 +1247,8 @@ billingGroupLoop:
 				// 避免上游已产生消耗的请求完全漏记（#5148）。failover 错误恒定 result=nil，
 				// 不会走到这里重复计费。
 				if result != nil {
+					sessionRegistrations.Keep(account.ID, sessionKey)
 					submitForwardUsage(result)
-					// 上游已接受并计量本次会话（流中断），会话槽保持既有语义
-					upstreamServedSession = true
 				}
 				return
 			}
@@ -1303,9 +1285,8 @@ billingGroupLoop:
 				}
 			}
 
+			sessionRegistrations.Keep(account.ID, sessionKey)
 			submitForwardUsage(result)
-			// 转发成功，会话槽保持既有空闲超时语义
-			upstreamServedSession = true
 			return
 		}
 		if !retryWithFallback {
@@ -1784,14 +1765,20 @@ func (h *GatewayHandler) AntigravityModels(c *gin.Context) {
 }
 
 func cloneAPIKeyWithGroup(apiKey *service.APIKey, group *service.Group) *service.APIKey {
-	if apiKey == nil || group == nil {
-		return apiKey
+	return cloneAPIKeyForBillingGroup(apiKey, group)
+}
+
+func applyFallbackGroupContext(c *gin.Context, apiKey *service.APIKey) {
+	if c == nil || apiKey == nil || apiKey.Group == nil {
+		return
 	}
-	cloned := *apiKey
-	groupID := group.ID
-	cloned.GroupID = &groupID
-	cloned.Group = group
-	return &cloned
+	c.Set(string(middleware2.ContextKeyAPIKey), apiKey)
+	if c.Keys != nil {
+		delete(c.Keys, string(middleware2.ContextKeyBillingGroupSelection))
+		delete(c.Keys, string(middleware2.ContextKeySubscription))
+	}
+	ctx := context.WithValue(c.Request.Context(), ctxkey.Group, apiKey.Group)
+	c.Request = c.Request.WithContext(ctx)
 }
 
 // Usage handles getting account balance and usage statistics for CC Switch integration
@@ -1838,12 +1825,13 @@ func (h *GatewayHandler) Usage(c *gin.Context) {
 	// 判断模式: key 有总额度或速率限制 → quota_limited，否则 → unrestricted
 	isQuotaLimited := apiKey.Quota > 0 || apiKey.HasRateLimits()
 
+	routingInfo := buildUsageRoutingInfo(c, apiKey)
 	if isQuotaLimited {
-		h.usageQuotaLimited(c, ctx, apiKey, usageData, dailyUsage, modelStats)
+		h.usageQuotaLimited(c, ctx, apiKey, usageData, dailyUsage, modelStats, routingInfo)
 		return
 	}
 
-	h.usageUnrestricted(c, ctx, apiKey, subject, usageData, dailyUsage, modelStats)
+	h.usageUnrestricted(c, ctx, apiKey, subject, usageData, dailyUsage, modelStats, routingInfo)
 }
 
 // parseUsageDateRange 解析 start_date / end_date query params，默认返回近 30 天范围
@@ -1914,7 +1902,7 @@ func (h *GatewayHandler) buildAPIKeyDailyUsage(c *gin.Context, userID, apiKeyID 
 }
 
 // usageQuotaLimited 处理 quota_limited 模式的响应
-func (h *GatewayHandler) usageQuotaLimited(c *gin.Context, ctx context.Context, apiKey *service.APIKey, usageData gin.H, dailyUsage any, modelStats any) {
+func (h *GatewayHandler) usageQuotaLimited(c *gin.Context, ctx context.Context, apiKey *service.APIKey, usageData gin.H, dailyUsage any, modelStats any, routingInfo gin.H) {
 	resp := gin.H{
 		"mode":    "quota_limited",
 		"isValid": apiKey.Status == service.StatusAPIKeyActive || apiKey.Status == service.StatusAPIKeyQuotaExhausted || apiKey.Status == service.StatusAPIKeyExpired,
@@ -2002,12 +1990,13 @@ func (h *GatewayHandler) usageQuotaLimited(c *gin.Context, ctx context.Context, 
 	if modelStats != nil {
 		resp["model_stats"] = modelStats
 	}
+	mergeUsageRoutingInfo(resp, routingInfo)
 
 	c.JSON(http.StatusOK, resp)
 }
 
 // usageUnrestricted 处理 unrestricted 模式的响应（向后兼容）
-func (h *GatewayHandler) usageUnrestricted(c *gin.Context, ctx context.Context, apiKey *service.APIKey, subject middleware2.AuthSubject, usageData gin.H, dailyUsage any, modelStats any) {
+func (h *GatewayHandler) usageUnrestricted(c *gin.Context, ctx context.Context, apiKey *service.APIKey, subject middleware2.AuthSubject, usageData gin.H, dailyUsage any, modelStats any, routingInfo gin.H) {
 	// 订阅模式
 	if apiKey.Group != nil && apiKey.Group.IsSubscriptionType() {
 		resp := gin.H{
@@ -2043,6 +2032,7 @@ func (h *GatewayHandler) usageUnrestricted(c *gin.Context, ctx context.Context, 
 		if modelStats != nil {
 			resp["model_stats"] = modelStats
 		}
+		mergeUsageRoutingInfo(resp, routingInfo)
 		c.JSON(http.StatusOK, resp)
 		return
 	}
@@ -2071,7 +2061,67 @@ func (h *GatewayHandler) usageUnrestricted(c *gin.Context, ctx context.Context, 
 	if modelStats != nil {
 		resp["model_stats"] = modelStats
 	}
+	mergeUsageRoutingInfo(resp, routingInfo)
 	c.JSON(http.StatusOK, resp)
+}
+
+func buildUsageRoutingInfo(c *gin.Context, apiKey *service.APIKey) gin.H {
+	resp := gin.H{
+		"multi_group_routing_enabled": false,
+	}
+	if apiKey == nil || apiKey.GroupRoute == nil || len(apiKey.GroupRoute.Groups) == 0 {
+		return resp
+	}
+
+	resp["multi_group_routing_enabled"] = true
+	groupIDs := append([]int64(nil), apiKey.GroupRoute.GroupIDs...)
+	if len(groupIDs) == 0 {
+		groupIDs = make([]int64, 0, len(apiKey.GroupRoute.Groups))
+		for _, group := range apiKey.GroupRoute.Groups {
+			if group != nil {
+				groupIDs = append(groupIDs, group.ID)
+			}
+		}
+	}
+	if len(groupIDs) > 0 {
+		resp["group_ids"] = groupIDs
+	}
+
+	if selection, ok := middleware2.GetBillingGroupSelectionFromContext(c); ok && selection != nil && selection.Group != nil {
+		resp["current_group"] = currentBillingGroupFromSelection(selection)
+	} else if reason, ok := middleware2.GetCurrentGroupUnavailableReasonFromContext(c); ok && reason != "" {
+		resp["current_group_unavailable_reason"] = reason
+	}
+	return resp
+}
+
+func currentBillingGroupFromSelection(selection *service.APIKeyGroupSelection) *dto.CurrentBillingGroup {
+	if selection == nil || selection.Group == nil {
+		return nil
+	}
+	billingMode := "balance"
+	var subscriptionID *int64
+	if selection.Subscription != nil {
+		billingMode = "subscription"
+	}
+	if selection.Subscription != nil {
+		subID := selection.Subscription.ID
+		subscriptionID = &subID
+	}
+	return &dto.CurrentBillingGroup{
+		GroupID:          selection.Group.ID,
+		GroupName:        selection.Group.Name,
+		SubscriptionType: selection.Group.SubscriptionType,
+		BillingMode:      billingMode,
+		SortOrder:        selection.SortOrder,
+		SubscriptionID:   subscriptionID,
+	}
+}
+
+func mergeUsageRoutingInfo(resp gin.H, routingInfo gin.H) {
+	for k, v := range routingInfo {
+		resp[k] = v
+	}
 }
 
 // calculateSubscriptionRemaining 计算订阅剩余可用额度
@@ -2125,12 +2175,30 @@ func (h *GatewayHandler) calculateSubscriptionRemaining(group *service.Group, su
 
 // handleConcurrencyError handles concurrency-related acquire errors.
 func (h *GatewayHandler) handleConcurrencyError(c *gin.Context, err error, slotType string, streamStarted bool) {
+	var queueErr *WaitQueueFullError
+	if errors.As(err, &queueErr) {
+		h.handleStreamingAwareErrorDetails(c, http.StatusTooManyRequests, "rate_limit_error", gatewayQueueFullCode,
+			"Too many pending requests, please retry later", waitQueueFullReason(queueErr.Scope), nil, streamStarted)
+		return
+	}
 	status, errType, code, message := concurrencyErrorResponse(err, slotType)
-	h.handleStreamingAwareErrorWithCode(c, status, errType, code, message, streamStarted)
+	reason := concurrencyFailureReason(err, slotType)
+	h.handleStreamingAwareErrorDetails(c, status, errType, code, message, reason, nil, streamStarted)
+}
+
+func failoverClientStatusCode(failoverErr *service.UpstreamFailoverError) int {
+	if failoverErr != nil && failoverErr.ClientStatusCode >= http.StatusBadRequest && failoverErr.ClientStatusCode <= 599 {
+		return failoverErr.ClientStatusCode
+	}
+	if failoverErr != nil && failoverErr.StatusCode >= http.StatusBadRequest && failoverErr.StatusCode <= 599 {
+		return failoverErr.StatusCode
+	}
+	return http.StatusBadGateway
 }
 
 func (h *GatewayHandler) handleFailoverExhausted(c *gin.Context, failoverErr *service.UpstreamFailoverError, platform string, streamStarted bool) {
 	statusCode := failoverErr.StatusCode
+	clientStatusCode := failoverClientStatusCode(failoverErr)
 	responseBody := failoverErr.ResponseBody
 	if service.IsOpenAISilentRefusalErrorBody(responseBody) {
 		service.SetOpsUpstreamError(c, statusCode, service.OpenAISilentRefusalClientMessage(), "")
@@ -2141,8 +2209,8 @@ func (h *GatewayHandler) handleFailoverExhausted(c *gin.Context, failoverErr *se
 	// 先检查透传规则
 	if h.errorPassthroughService != nil && len(responseBody) > 0 {
 		if rule := h.errorPassthroughService.MatchRule(platform, statusCode, responseBody); rule != nil {
-			// 确定响应状态码
-			respCode := statusCode
+			// 内部状态 0 仍可参与规则匹配，但不能作为客户端 HTTP 状态。
+			respCode := clientStatusCode
 			if !rule.PassthroughCode && rule.ResponseCode != nil {
 				respCode = *rule.ResponseCode
 			}
@@ -2195,9 +2263,24 @@ func (h *GatewayHandler) mapUpstreamError(statusCode int) (int, string, string) 
 	}
 }
 
+func accountSelectionClientMessage(err error) string {
+	if msg := service.ChannelModelRestrictionClientMessage(err); strings.TrimSpace(msg) != "" {
+		return msg
+	}
+	return "No available accounts"
+}
+
 // handleStreamingAwareError handles errors that may occur after streaming has started
 func (h *GatewayHandler) handleStreamingAwareError(c *gin.Context, status int, errType, message string, streamStarted bool) {
-	h.handleStreamingAwareErrorWithCode(c, status, errType, "", message, streamStarted)
+	h.handleStreamingAwareErrorWithReason(c, status, errType, message, "", streamStarted)
+}
+
+func (h *GatewayHandler) handleStreamingAwareErrorWithReason(c *gin.Context, status int, errType, message, reason string, streamStarted bool) {
+	h.handleStreamingAwareErrorWithMetadata(c, status, errType, message, reason, nil, streamStarted)
+}
+
+func (h *GatewayHandler) handleStreamingAwareErrorWithMetadata(c *gin.Context, status int, errType, message, reason string, metadata gin.H, streamStarted bool) {
+	h.handleStreamingAwareErrorDetails(c, status, errType, "", message, reason, metadata, streamStarted)
 }
 
 func (h *GatewayHandler) handleStreamingAwareErrorWithCode(c *gin.Context, status int, errType, code, message string, streamStarted bool) {
@@ -2211,19 +2294,17 @@ func (h *GatewayHandler) handleStreamingAwareErrorWithCode(c *gin.Context, statu
 		// response.completed/failed/incomplete/cancelled 集合。
 		// Anthropic-backed Responses 路径同样会因为通用 error 帧被拒。
 		if inboundIsResponses(c) {
-			if writeResponsesFailedSSE(c, errType, code, message) {
+			if writeResponsesFailedSSEWithDetails(c, errType, code, message, reason, metadata) {
 				return
 			}
 		}
 		// Stream already started, send error as SSE event then close
 		flusher, ok := c.Writer.(http.Flusher)
 		if ok {
-			// SSE 错误事件固定 schema，使用 Quote 直拼可避免额外 Marshal 分配。
-			errorCode := ""
-			if code != "" {
-				errorCode = `,"code":` + strconv.Quote(code)
-			}
-			errorEvent := `data: {"type":"error","error":{"type":` + strconv.Quote(errType) + errorCode + `,"message":` + strconv.Quote(message) + `}}` + "\n\n"
+			errorEvent := `data: ` + marshalStructuredSSEPayload(gin.H{
+				"type":  "error",
+				"error": errorObject,
+			}) + "\n\n"
 			if _, err := fmt.Fprint(c.Writer, errorEvent); err != nil {
 				_ = c.Error(err)
 			}
@@ -2233,7 +2314,7 @@ func (h *GatewayHandler) handleStreamingAwareErrorWithCode(c *gin.Context, statu
 	}
 
 	// Normal case: return JSON response with proper status code
-	h.errorResponseWithCode(c, status, errType, code, message)
+	c.JSON(status, gin.H{"type": "error", "error": errorObject})
 }
 
 // ensureForwardErrorResponse 在 Forward 返回错误但尚未写响应时补写统一错误响应。
@@ -2330,17 +2411,17 @@ func (h *GatewayHandler) checkClaudeCodeVersion(c *gin.Context) bool {
 
 // errorResponse 返回Claude API格式的错误响应
 func (h *GatewayHandler) errorResponse(c *gin.Context, status int, errType, message string) {
-	h.errorResponseWithCode(c, status, errType, "", message)
+	h.errorResponseWithReason(c, status, errType, message, "")
 }
 
-func (h *GatewayHandler) errorResponseWithCode(c *gin.Context, status int, errType, code, message string) {
-	errorObject := gin.H{"type": errType, "message": message}
-	if code != "" {
-		errorObject["code"] = code
-	}
+func (h *GatewayHandler) errorResponseWithReason(c *gin.Context, status int, errType, message, reason string) {
+	h.errorResponseWithMetadata(c, status, errType, message, reason, nil)
+}
+
+func (h *GatewayHandler) errorResponseWithMetadata(c *gin.Context, status int, errType, message, reason string, metadata gin.H) {
 	c.JSON(status, gin.H{
 		"type":  "error",
-		"error": errorObject,
+		"error": structuredErrorPayload(errType, message, reason, metadata),
 	})
 }
 
@@ -2448,6 +2529,10 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 	}
 	sessionHash := h.gatewayService.GenerateSessionHash(parsedReq)
 
+	sessionCtx, sessionRegistrations := service.WithSessionRegistrations(c.Request.Context())
+	c.Request = c.Request.WithContext(sessionCtx)
+	defer sessionRegistrations.Release(h.gatewayService)
+
 	// 选择支持该模型的账号
 	account, err := h.gatewayService.SelectAccountForModel(c.Request.Context(), apiKey.GroupID, sessionHash, parsedReq.Model)
 	if err != nil {
@@ -2465,10 +2550,9 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 	if err := h.gatewayService.ForwardCountTokens(c.Request.Context(), c, account, parsedReq); err != nil {
 		reqLog.Error("gateway.count_tokens_forward_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 		// 错误响应已在 ForwardCountTokens 中处理
-		// 上游未服务该会话，立即释放选号时注册的会话槽（客户端可能已断开，用独立 ctx）
-		h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionHash)
 		return
 	}
+	sessionRegistrations.Keep(account.ID, sessionHash)
 }
 
 // InterceptType 表示请求拦截类型
@@ -2573,7 +2657,7 @@ func sendMockInterceptStream(c *gin.Context, model string, interceptType Interce
 	c.Header("X-Accel-Buffering", "no")
 
 	// 根据拦截类型决定响应内容
-	var msgID string
+	var msgID, stopReason string
 	var outputTokens int
 	var textDeltas []string
 
@@ -2582,10 +2666,17 @@ func sendMockInterceptStream(c *gin.Context, model string, interceptType Interce
 		msgID = generateRealisticMsgID()
 		outputTokens = 1
 		textDeltas = []string{""} // 空内容
+		stopReason = "end_turn"
+	case InterceptTypeMaxTokensOneHaiku:
+		msgID = generateRealisticMsgID()
+		outputTokens = 1
+		textDeltas = []string{"#"}
+		stopReason = "max_tokens"
 	default: // InterceptTypeWarmup
 		msgID = generateRealisticMsgID()
 		outputTokens = 2
 		textDeltas = []string{"New", " Conversation"}
+		stopReason = "end_turn"
 	}
 
 	// Build message_start event — field order matches real Anthropic API response.
@@ -2604,7 +2695,7 @@ func sendMockInterceptStream(c *gin.Context, model string, interceptType Interce
 	}
 
 	// Add final events
-	messageDeltaJSON := `{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null,"stop_details":null},"usage":{"output_tokens":` + strconv.Itoa(outputTokens) + `}}`
+	messageDeltaJSON := `{"type":"message_delta","delta":{"stop_reason":` + strconv.Quote(stopReason) + `,"stop_sequence":null,"stop_details":null},"usage":{"output_tokens":` + strconv.Itoa(outputTokens) + `}}`
 
 	events = append(events,
 		`event: content_block_stop`+"\n"+`data: {"index":0,"type":"content_block_stop"}`,
