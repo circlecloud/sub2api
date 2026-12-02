@@ -82,7 +82,9 @@
           </button>
         </div>
         <Select
+          id="account-test-model"
           v-model="selectedModelId"
+          :aria-label="t(isWebSVGOutput ? 'admin.accounts.imageSVGTextModel' : 'admin.accounts.selectTestModel')"
           :options="modelOptionsForMode"
           :disabled="loadingModels || status === 'connecting'"
           value-key="id"
@@ -115,7 +117,7 @@
           {{ t('admin.accounts.openai.testMode') }}
         </label>
         <Select
-          v-model="testMode"
+          v-model="openAITestModeSelection"
           :options="openAITestModeOptions"
           :disabled="status === 'connecting'"
         />
@@ -162,9 +164,12 @@
 
       <!-- Shared image and text attachments for text and media tests -->
       <div v-if="supportsImageUpload" class="space-y-1.5">
-        <label class="text-sm font-medium text-gray-700 dark:text-gray-300">
-          {{ imageUploadLabel }}
-        </label>
+        <div class="flex items-center gap-1">
+          <label class="text-sm font-medium text-gray-700 dark:text-gray-300">
+            {{ imageUploadLabel }}
+          </label>
+          <HelpTooltip v-if="isNativeSVGOutput" :content="t('admin.accounts.imageSVGNoReference')" trigger="both" />
+        </div>
         <div class="flex items-center gap-3">
           <button
             type="button"
@@ -193,8 +198,8 @@
             :accept="imageUploadAccept"
             multiple
             class="hidden"
-            :disabled="status === 'connecting'"
-            @change="onImageFileChange"
+            :disabled="status === 'connecting' || isNativeSVGOutput"
+            @change="onTestAttachmentChange"
           />
         </div>
         <p v-if="!isOAuthNativeImageFormat" class="text-xs text-gray-500 dark:text-gray-400">{{ imageUploadHint }}</p>
@@ -527,11 +532,13 @@
               @open="selectedPreviewImage = image" @load="onGeneratedImageLoad(image, $event)"
               @error="image.dimensions = undefined"
             />
-            <div class="absolute inset-0 flex items-center justify-center bg-black/0 transition-colors group-hover/img:bg-black/20">
-              <Icon name="eye" size="lg" class="text-white opacity-0 drop-shadow-lg transition-opacity group-hover/img:opacity-100" :stroke-width="2" />
-            </div>
-            <div class="border-t border-gray-100 px-3 py-1.5 text-xs text-gray-500 dark:border-dark-500 dark:text-gray-300">
-              {{ image.mimeType || 'image/*' }}
+            <div class="flex items-center justify-between gap-3 border-t border-gray-100 px-3 py-1.5 text-xs text-gray-500 dark:border-dark-500 dark:text-gray-300">
+              <div>
+                <span v-if="image.imageRole">{{ t(image.imageRole === 'original' ? 'admin.accounts.imageOriginalLabel' : 'admin.accounts.imageUpscaledLabel') }} · </span>
+                {{ image.mimeType || 'image/*' }}<span v-if="image.dimensions" data-testid="image-natural-size"> · {{ image.dimensions }}</span>
+                · {{ image.byteSize === undefined ? t('admin.accounts.imageSizeUnknown') : formatBytes(image.byteSize) }}
+              </div>
+              <a v-if="imagePreviewDownload(image, index)" v-bind="imagePreviewDownload(image, index)" class="shrink-0 text-primary-600 hover:underline dark:text-primary-400" data-testid="image-download">{{ t('admin.accounts.imageDownload') }}</a>
             </div>
           </div>
         </div>
@@ -672,10 +679,14 @@ import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import Select from '@/components/common/Select.vue'
 import Toggle from '@/components/common/Toggle.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
+import { resolveOpenAIImageAccountRoute, resolveOpenAIEndpointCapabilities } from '@/components/account/credentialsBuilder'
+import { getModelsByPlatform } from '@/composables/useModelWhitelist'
 import ImageSizeSelector from './ImageSizeSelector.vue'
 import AccountImageViewer from './AccountImageViewer.vue'
 import AccountImageStage from './AccountImageStage.vue'
 import { createImageViewport, type ImageViewport } from '@/composables/useImageViewport'
+import { imagePreviewDownload, imagePreviewMetadata, pairedPreviewImages, type PreviewMedia } from '@/utils/imagePreview'
 import { formatBytes } from '@/utils/format'
 import TextArea from '@/components/common/TextArea.vue'
 import { Icon } from '@/components/icons'
@@ -841,6 +852,37 @@ const isImageUpscaleSizeValid = computed(() => {
 })
 const imageQuality = ref('auto')
 const imageOutputFormat = ref('png')
+const imageUpscaleOutputFormatOptions = ['png', 'jpeg', 'webp'].map(value => ({ value, label: value }))
+const imageAccountRoute = computed(() => resolveOpenAIImageAccountRoute(props.account))
+const isWebBackendImageAccount = computed(() => imageAccountRoute.value === 'backend')
+// Separate drafts keep native defaults out of optional WebBackend fields.
+const nativeImageFrameCount = ref<number | string>(9)
+const nativeImageFrameDuration = ref<number | string>(200)
+const webImageFrameCount = ref<number | string>('')
+const webImageFrameDuration = ref<number | string>('')
+const imageFrameCount = computed({
+  get: () => isWebBackendImageAccount.value ? webImageFrameCount.value : nativeImageFrameCount.value,
+  set: (value: number | string) => { if (isWebBackendImageAccount.value) webImageFrameCount.value = value; else nativeImageFrameCount.value = value }
+})
+const imageFrameDuration = computed({
+  get: () => isWebBackendImageAccount.value ? webImageFrameDuration.value : nativeImageFrameDuration.value,
+  set: (value: number | string) => { if (isWebBackendImageAccount.value) webImageFrameDuration.value = value; else nativeImageFrameDuration.value = value }
+})
+const imageFormatNotice = ref('')
+const imageSVGModel = ref('')
+const imageSVGReasoningEffort = ref('')
+const imageSVGReasoningEfforts = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+const imageSVGReasoningOptions = computed(() => [
+  { value: '', label: t('admin.accounts.imageSVGReasoningDefault') },
+  ...imageSVGReasoningEfforts.map(value => ({ value, label: value }))
+])
+const isImageFrameCountValid = computed(() => (isWebBackendImageAccount.value && imageFrameCount.value === '') ||
+  (typeof imageFrameCount.value === 'number' && Number.isInteger(imageFrameCount.value) &&
+    imageFrameCount.value >= 2 && imageFrameCount.value <= (isWebBackendImageAccount.value ? 120 : 16)))
+const isImageFrameDurationValid = computed(() => (isWebBackendImageAccount.value && imageFrameDuration.value === '') ||
+  (typeof imageFrameDuration.value === 'number' && Number.isInteger(imageFrameDuration.value) &&
+    imageFrameDuration.value >= 20 && imageFrameDuration.value <= (isWebBackendImageAccount.value ? 10000 : 2000) &&
+    (isWebBackendImageAccount.value || imageFrameDuration.value % 10 === 0)))
 const isImageSizeValid = computed(() => /^(?:auto|[124]k|[1-9][0-9]*x[1-9][0-9]*)$/.test(imageSize.value.trim()))
 const grokTestMode = ref<'text' | 'image' | 'video' | 'search' | 'tts' | 'stt' | 'realtime'>('text')
 const { attachments, isReadingImage, imageFileInput, clearImageUpload, removeAttachment, onImageFileChange, attachmentRequest } = useAccountTestAttachments({
@@ -888,7 +930,12 @@ const isGrokAccount = computed(() => props.account?.platform === 'grok')
 const canRefreshKiroUpstreamModels = computed(() => props.account?.platform === 'kiro')
 const openAITestModeOptions = computed(() => [
   { value: 'default', label: t('admin.accounts.openai.testModeDefault') },
-  { value: 'compact', label: t('admin.accounts.openai.testModeCompact') }
+  ...(props.account?.type === 'oauth' ? [{ value: 'compact', label: t('admin.accounts.openai.testModeCompact') }] : []),
+  ...(showWebSVGTestMode.value ? [{ value: 'svg', label: t('admin.accounts.openai.testModeSVG') }] : [])
+])
+const openAIImageTestModeOptions = computed(() => [
+  { value: 'image', label: t('admin.accounts.openai.imageTestProtocolImages') },
+  { value: 'image_responses', label: t('admin.accounts.openai.imageTestProtocolResponses') }
 ])
 const grokTestModeOptions = computed(() => [
   { value: 'text', label: t('admin.accounts.grok.testModeText') },
@@ -900,18 +947,252 @@ const grokTestModeOptions = computed(() => [
   { value: 'realtime', label: t('admin.accounts.grok.testModeRealtime') }
 ])
 const prioritizedGeminiModels = ['gemini-3.1-flash-image', 'gemini-2.5-flash-image', 'gemini-3.5-flash', 'gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-3-flash-preview', 'gemini-3-pro-preview', 'gemini-2.0-flash']
-const supportsGeminiImageTest = computed(() => {
-  const modelID = selectedModelId.value.toLowerCase()
-  if (!modelID.startsWith('gemini-') || !modelID.includes('-image')) return false
+const geminiImageCapabilities = computed(() => {
+  if (props.account?.platform !== 'gemini' && props.account?.platform !== 'antigravity') return undefined
+  return availableModels.value.find(model => model.id === selectedModelId.value)?.gemini_image_capabilities
+})
+const effectiveGeminiTestModel = computed(() => {
+  const account = props.account
+  if (!account || (account.platform !== 'gemini' && account.platform !== 'antigravity')) return ''
+  if (geminiImageCapabilities.value) return geminiImageCapabilities.value.model_id.trim().toLowerCase().replace(/^models\//, '')
+  let modelID = selectedModelId.value
+  if (account.platform === 'antigravity') {
+    modelID = resolveAccountMappedModel(modelID).trim()
+    // Native API keys use a case-sensitive prefix; OAuth/Upstream use a case-insensitive one.
+    const routeModel = account.type === 'apikey' ? modelID : modelID.toLowerCase()
+    if (!routeModel.startsWith('gemini-')) return ''
+  } else if (account.type === 'apikey' || account.type === 'service_account') {
+    const mapping = account.credentials?.model_mapping
+    if (mapping && typeof mapping === 'object' && !Array.isArray(mapping)) {
+      const mapped = (mapping as Record<string, unknown>)[modelID]
+      if (typeof mapped === 'string') modelID = mapped
+    }
+  }
+  return modelID.trim().toLowerCase().replace(/^models\//, '')
+})
+const supportsGeminiImageTest = computed(() => !!geminiImageCapabilities.value ||
+  /^gemini-(?:2\.5-flash|3-pro|3\.1-flash|3\.1-flash-lite)-image(?:$|-)/.test(effectiveGeminiTestModel.value))
+// Only the server's final-model metadata grants explicit parameter capabilities.
+const supportsGeminiImageParameters = computed(() => !!geminiImageCapabilities.value?.aspect_ratios.length)
+const geminiAspectRatioOptions = computed(() =>
+  (geminiImageCapabilities.value?.aspect_ratios || []).map(value => ({ value, label: value })))
+const geminiImageSizeOptions = computed(() => [
+  { value: '', label: t('admin.accounts.geminiImageResolutionDefault') },
+  ...(geminiImageCapabilities.value?.image_sizes || []).map(value => ({ value, label: value === '512' ? '512px' : value }))
+])
+const geminiImageParametersError = computed(() => supportsGeminiImageParameters.value && (
+  !geminiAspectRatioOptions.value.some(option => option.value === geminiAspectRatio.value) ||
+  !geminiImageSizeOptions.value.some(option => option.value === geminiImageSize.value))
+  ? t('admin.accounts.geminiImageParametersInvalid') : '')
 
-  return props.account?.platform === 'gemini' || props.account?.platform === 'antigravity'
+const isGPTImageModelID = (id: string) => /^gpt-image-/.test(id.trim().toLowerCase())
+const isOpenAIImageModelID = (id: string) => isGPTImageModelID(id) || /^(?:doubao-seedream-|seedream-)/.test(id.trim().toLowerCase())
+const isGeminiCompatibleImageModelID = (id: string) =>
+  /^(?:gemini-2\.5-flash-image(?:-preview)?|gemini-3-pro-image(?:-preview)?|gemini-3\.1-flash-image(?:-preview|-vip)?)$/.test(id.trim().toLowerCase())
+
+const resolveAccountMappedModel = (requestedModel: string) => {
+  const rawMapping = props.account?.credentials?.model_mapping
+  if (!rawMapping || typeof rawMapping !== 'object' || Array.isArray(rawMapping)) {
+    return requestedModel
+  }
+
+  const mapping = rawMapping as Record<string, unknown>
+  const candidates = props.account?.platform === 'antigravity'
+    ? [requestedModel.trim(), requestedModel.trim().replace(/^models\//, '')]
+    : [requestedModel]
+  for (const candidate of candidates) {
+    const exact = mapping[candidate]
+    if (typeof exact === 'string') return exact
+
+    const wildcard = Object.entries(mapping)
+      .filter(([pattern, target]) => pattern.endsWith('*') && typeof target === 'string' && candidate.startsWith(pattern.slice(0, -1)))
+      .sort(([left], [right]) => right.length - left.length || left.localeCompare(right))[0]
+    if (typeof wildcard?.[1] === 'string') return wildcard[1]
+  }
+  return requestedModel
+}
+
+watch(geminiImageCapabilities, () => {
+  if (!geminiAspectRatioOptions.value.some(option => option.value === geminiAspectRatio.value)) geminiAspectRatio.value = '1:1'
+  if (!geminiImageSizeOptions.value.some(option => option.value === geminiImageSize.value)) geminiImageSize.value = ''
+}, { deep: true, flush: 'sync' })
+
+const supportsExtendedImageQuality = computed(() => props.account?.upstream_protocol !== 'excel' &&
+  /^gpt-image-2\.5-(?:flare|sunburst)(?:-2026-09-08)?$/.test(resolveAccountMappedModel(selectedModelId.value).trim().toLowerCase()))
+const imageQualityOptions = computed(() => ['auto', 'low', 'medium', 'high', ...(supportsExtendedImageQuality.value ? ['xhigh', 'max'] : [])]
+  .map(value => ({ value, label: value })))
+watch(supportsExtendedImageQuality, () => {
+  if (!imageQualityOptions.value.some(option => option.value === imageQuality.value)) imageQuality.value = 'auto'
+}, { flush: 'sync' })
+
+const modelDeclaresImageCapability = (model: ClaudeModel | undefined) => {
+  if (!model) return false
+
+  const descriptor = model as ClaudeModel & Record<string, unknown>
+  const type = String(descriptor.type || '').trim().toLowerCase()
+  if (type === 'image' || type === 'image_generation' || type === 'images') return true
+
+  for (const key of ['capabilities', 'output_modalities', 'modalities']) {
+    const value = descriptor[key]
+    if (Array.isArray(value) && value.some((item) => String(item).toLowerCase().includes('image'))) {
+      return true
+    }
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      const capabilities = value as Record<string, unknown>
+      if (
+        capabilities.image === true || capabilities.images === true || capabilities.image_generation === true ||
+        capabilities.images_generations === true || capabilities.images_edits === true
+      ) {
+        return true
+      }
+    }
+  }
+  return false
+}
+const selectedModelDeclaresImageCapability = computed(() => modelDeclaresImageCapability(
+  availableModels.value.find(model => model.id === selectedModelId.value)))
+const modelIsImageOnly = (model: ClaudeModel | undefined) => {
+  if (!model) return false
+  const descriptor = model as ClaudeModel & Record<string, unknown>
+  if (['text', 'text_generation'].includes(String(descriptor.type || '').trim().toLowerCase())) return false
+  for (const key of ['capabilities', 'output_modalities', 'modalities']) {
+    const value = descriptor[key]
+    if (Array.isArray(value) && value.some(item => ['text', 'text_generation', 'chat_completions'].includes(String(item).toLowerCase()))) return false
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      const capabilities = value as Record<string, unknown>
+      if (capabilities.text === true || capabilities.text_generation === true || capabilities.chat_completions === true) return false
+    }
+  }
+  return modelDeclaresImageCapability(model)
+}
+const isWebSVGTextModel = (id: string) => {
+  const model = availableModels.value.find(model => model.id === id)
+  const mapped = resolveAccountMappedModel(id)
+  return (id === 'auto' || !!model) && !modelIsImageOnly(model) &&
+    !modelIsImageOnly(availableModels.value.find(model => model.id === mapped)) &&
+    !isOpenAIImageModelID(id) && !isOpenAIImageModelID(mapped) &&
+    !isGeminiCompatibleImageModelID(id) && !isGeminiCompatibleImageModelID(mapped)
+}
+const isWebSVGOutput = computed(() => isWebBackendImageAccount.value && imageOutputFormat.value === 'svg')
+const showWebSVGTestMode = computed(() => isWebBackendImageAccount.value &&
+  (isWebSVGOutput.value || isWebSVGTextModel(selectedModelId.value)))
+// SVG is an explicit image intent even when the catalog contains only text models.
+const openAITestModeSelection = computed({
+  get: () => isWebSVGOutput.value ? 'svg' : testMode.value,
+  set: (value: string) => {
+    if (value === 'svg') {
+      if (!showWebSVGTestMode.value) return
+      testMode.value = 'default'
+      imageOutputFormat.value = 'svg'
+    } else if (value === 'default' || (value === 'compact' && props.account?.type === 'oauth')) {
+      if (isWebSVGOutput.value) imageOutputFormat.value = 'png'
+      testMode.value = value
+    }
+  }
 })
 
 const supportsOpenAIImageTest = computed(() => {
-  const modelID = selectedModelId.value.toLowerCase()
-  if (!modelID.startsWith('gpt-image-')) return false
-  return props.account?.platform === 'openai'
+  if (props.account?.platform !== 'openai' || isOpenAISiwcAccount(props.account)) return false
+  if (props.account?.type === 'firefly' || isWebSVGOutput.value) return true
+
+  const modelID = selectedModelId.value
+  return (
+    isOpenAIImageModelID(modelID) ||
+    isOpenAIImageModelID(resolveAccountMappedModel(modelID)) ||
+    (props.account?.type === 'apikey' && (
+      isGeminiCompatibleImageModelID(modelID) ||
+      isGeminiCompatibleImageModelID(resolveAccountMappedModel(modelID))
+    )) ||
+    selectedModelDeclaresImageCapability.value
+  )
 })
+
+const hasReferenceImages = computed(() => attachments.value.some(attachment => attachment.kind === 'image'))
+const hasTextAttachments = computed(() => attachments.value.some(attachment => attachment.kind === 'text'))
+const supportsNativeImageFormats = computed(() => {
+  const account = props.account
+  if (!supportsOpenAIImageTest.value || !account) return false
+  const model = resolveAccountMappedModel(selectedModelId.value).trim()
+  if (imageAccountRoute.value === 'codex') {
+    if (hasTextAttachments.value) return false
+    // Text attachments become upstream file references; image data URLs stay native.
+    // Match canUseOpenAICodexImages and reuse the existing catalog for direct models.
+    const directModel = model.replace(/^(gpt-image-2\.5-(?:flare|sunburst))-2026-09-08$/, '$1')
+    return isGPTImageModelID(directModel) && directModel !== 'gpt-image-1' && getModelsByPlatform('openai').includes(directModel)
+  }
+  if (imageAccountRoute.value !== 'images') return false
+  const nativeModel = isGPTImageModelID(model) || (isGPTImageModelID(selectedModelId.value) &&
+    !isOpenAIImageModelID(model) && !isGeminiCompatibleImageModelID(model))
+  const capabilities = resolveOpenAIEndpointCapabilities(account.credentials?.openai_capabilities)
+  return nativeModel && !capabilities.includes('seedream') && capabilities.includes(hasReferenceImages.value ? 'images_edits' : 'images_generations')
+})
+const supportsWebBackendImageFormats = computed(() => isWebBackendImageAccount.value && supportsOpenAIImageTest.value &&
+  !/^(?:doubao-seedream-|seedream-)/i.test(resolveAccountMappedModel(selectedModelId.value).trim()))
+const supportsAdvancedImageFormats = computed(() => supportsNativeImageFormats.value || supportsWebBackendImageFormats.value)
+const isGIFOutput = computed(() => supportsOpenAIImageTest.value && imageOutputFormat.value === 'gif')
+const isSVGOutput = computed(() => supportsOpenAIImageTest.value && imageOutputFormat.value === 'svg')
+const isNativeSVGOutput = computed(() => isSVGOutput.value && !isWebBackendImageAccount.value)
+const isOAuthNativeImageFormat = computed(() => imageAccountRoute.value === 'codex' && (isGIFOutput.value || isSVGOutput.value))
+const imageUploadAccept = computed(() => isOAuthNativeImageFormat.value
+  ? accountTestAttachmentAccept.split(',').filter(type => type.startsWith('image/')).join(',')
+  : accountTestAttachmentAccept)
+const onTestAttachmentChange = (event: Event) => {
+  const input = event.target as HTMLInputElement
+  if (isOAuthNativeImageFormat.value && status.value !== 'connecting' && !isReadingImage.value &&
+    Array.from(input.files || []).some(file => !file.type.startsWith('image/'))) {
+    input.value = ''
+    errorMessage.value = t('admin.accounts.imageOAuthNativeNoText')
+    status.value = 'error'
+    return
+  }
+  return onImageFileChange(event)
+}
+const supportsImageUpscale = computed(() => !isGIFOutput.value && !isSVGOutput.value)
+const imageOutputFormatOptions = computed(() => [
+  ...imageUpscaleOutputFormatOptions,
+  ...(supportsAdvancedImageFormats.value ? [
+    { value: 'gif', label: 'gif', disabled: imageAccountRoute.value === 'codex' && isReadingImage.value },
+    { value: 'svg', label: 'svg', disabled: !isWebBackendImageAccount.value && (hasReferenceImages.value || isReadingImage.value) }
+  ] : [])
+])
+const imageFormatError = computed(() => {
+  if (!supportsOpenAIImageTest.value) return ''
+  if (isOAuthNativeImageFormat.value && hasTextAttachments.value) return t('admin.accounts.imageOAuthNativeNoText')
+  if (isNativeSVGOutput.value && (hasReferenceImages.value || isReadingImage.value)) return t('admin.accounts.imageSVGNoReference')
+  if ((isGIFOutput.value || isSVGOutput.value) && !supportsAdvancedImageFormats.value) return t('admin.accounts.imageFormatRouteUnavailable')
+  if (isWebSVGOutput.value && !isWebSVGTextModel(selectedModelId.value)) return t('admin.accounts.imageSVGTextModelRequired')
+  if (isGIFOutput.value && !isImageFrameCountValid.value) return t(isWebBackendImageAccount.value ? 'admin.accounts.imageWebFrameCountInvalid' : 'admin.accounts.imageFrameCountInvalid')
+  if (isGIFOutput.value && !isImageFrameDurationValid.value) return t(isWebBackendImageAccount.value ? 'admin.accounts.imageWebFrameDurationInvalid' : 'admin.accounts.imageFrameDurationInvalid')
+  if (isNativeSVGOutput.value && imageSVGModel.value.trim() && imageSVGReasoningEffort.value &&
+    !imageSVGReasoningEfforts.includes(imageSVGReasoningEffort.value)) return t('admin.accounts.imageSVGReasoningInvalid')
+  return ''
+})
+watch(imageOutputFormat, () => { imageFormatNotice.value = '' }, { flush: 'sync' })
+watch(supportsAdvancedImageFormats, enabled => {
+  if (isOAuthNativeImageFormat.value && hasTextAttachments.value) return
+  if (!enabled && (imageOutputFormat.value === 'gif' || imageOutputFormat.value === 'svg')) {
+    imageOutputFormat.value = 'png'
+    nativeImageFrameCount.value = 9
+    nativeImageFrameDuration.value = 200
+    webImageFrameCount.value = ''
+    webImageFrameDuration.value = ''
+    imageSVGModel.value = ''
+    imageSVGReasoningEffort.value = ''
+    imageFormatNotice.value = t('admin.accounts.imageFormatRouteChanged')
+  }
+}, { flush: 'sync' })
+watch(imageAccountRoute, (route, previous) => {
+  if (route === previous || !previous) return
+  if (route === 'backend') {
+    imageSVGModel.value = ''
+    imageSVGReasoningEffort.value = ''
+  }
+  if (isGIFOutput.value || isSVGOutput.value) imageFormatNotice.value = t('admin.accounts.imageFormatParametersChanged')
+}, { flush: 'sync' })
+watch(supportsImageUpscale, enabled => {
+  if (!enabled) imageUpscale.value = false
+}, { flush: 'sync' })
+const showImageComparison = computed(() => supportsOpenAIImageTest.value && supportsImageUpscale.value && imageUpscale.value)
 
 const canUseOpenAICompactTest = computed(
   () => isOpenAIAccount.value && props.account?.type === 'oauth' && !isOpenAISiwcAccount(props.account) && props.account?.upstream_protocol !== 'excel' && !supportsOpenAIImageTest.value
@@ -949,6 +1230,12 @@ const showModelSelect = computed(() => {
 })
 
 const modelOptionsForMode = computed(() => {
+  if (isWebSVGOutput.value) {
+    const models = availableModels.value.some(model => model.id === 'auto')
+      ? availableModels.value
+      : [{ id: 'auto', display_name: 'auto' }, ...availableModels.value]
+    return models.map(model => ({ ...model, disabled: !isWebSVGTextModel(model.id) }))
+  }
   if (!isGrokAccount.value) return availableModels.value
   if (grokTestMode.value === 'image') {
     return availableModels.value.filter((m) => isGrokImageModel(m.id))
@@ -1244,6 +1531,13 @@ watch(
       imageUpscaleTextRestore.value = 'off'
       imageQuality.value = 'auto'
       imageOutputFormat.value = 'png'
+      nativeImageFrameCount.value = 9
+      nativeImageFrameDuration.value = 200
+      webImageFrameCount.value = ''
+      webImageFrameDuration.value = ''
+      imageFormatNotice.value = ''
+      imageSVGModel.value = ''
+      imageSVGReasoningEffort.value = ''
       grokTestMode.value = 'text'
       resetState()
       await loadAvailableModels()
@@ -1490,6 +1784,9 @@ const startTest = async () => {
       image_upscale_background?: string
       quality?: string
       output_format?: string
+      frame_count?: number
+      frame_duration_ms?: number
+      svg?: { model: string; reasoning?: { effort: string } }
       image_data_url?: string
       image_data_urls?: string[]
       text_files?: { filename: string; file_data: string }[]

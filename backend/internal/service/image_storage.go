@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -31,6 +32,14 @@ type ImageStorage interface {
 	// Save 把 data 以 key 存入对象存储，返回可下载的 URL（公开直链或 presigned 临时链接）。
 	// contentType 为图片 MIME 类型，如 "image/png"。
 	Save(ctx context.Context, key, contentType string, data []byte) (url string, err error)
+}
+
+// SafeSVGImageStorage 是 SVG 的可选交付能力；普通图片仍只需要 ImageStorage。
+// 返回 true 的实现必须以正确 MIME 和附件方式保存、交付 SVG，并避免未经审查的 CDN 直链。
+// 此能力不代替上传前的严格 SVG 校验，也不承诺对象存储能设置应用级 CSP/nosniff 响应头。
+type SafeSVGImageStorage interface {
+	ImageStorage
+	SupportsSafeSVGDelivery() bool
 }
 
 // ImageResultUploader 是 ImageStorage 的上层编排器（与具体厂商无关）：
@@ -206,6 +215,12 @@ func (u *ImageResultUploader) Rewrite(ctx context.Context, taskID string, result
 		if err != nil {
 			return nil, fmt.Errorf("image %d: %w", i, err)
 		}
+		if contentType == "image/svg+xml" {
+			safeStorage, ok := u.storage.(SafeSVGImageStorage)
+			if !ok || !safeStorage.SupportsSafeSVGDelivery() {
+				return nil, fmt.Errorf("image %d: object storage does not support safe SVG delivery", i)
+			}
+		}
 		key := u.buildKey(taskID, i, contentType)
 		url, err := u.storage.Save(ctx, key, contentType, data)
 		if err != nil {
@@ -232,6 +247,15 @@ func (u *ImageResultUploader) Rewrite(ctx context.Context, taskID string, result
 }
 
 func (u *ImageResultUploader) fetchImageBytes(ctx context.Context, item map[string]json.RawMessage) ([]byte, string, error) {
+	data, declaredType, err := u.readImageBytes(ctx, item)
+	if err != nil {
+		return nil, "", err
+	}
+	return normalizeImageStorageBytes(data, declaredType)
+}
+
+// readImageBytes 仅处理来源、下载限制和 data URL 头；真实格式在三路汇合后统一验证。
+func (u *ImageResultUploader) readImageBytes(ctx context.Context, item map[string]json.RawMessage) ([]byte, string, error) {
 	if raw, ok := item["b64_json"]; ok {
 		var b64 string
 		if err := json.Unmarshal(raw, &b64); err == nil {
@@ -240,7 +264,8 @@ func (u *ImageResultUploader) fetchImageBytes(ctx context.Context, item map[stri
 				if err != nil {
 					return nil, "", fmt.Errorf("decode b64_json: %w", err)
 				}
-				return data, detectImageContentType(data), nil
+				// 保留未声明格式的旧 PNG 默认值；XML/HTML 仍须通过统一 SVG 校验。
+				return data, "image/png", nil
 			}
 		}
 	}
@@ -305,11 +330,7 @@ func (u *ImageResultUploader) decodeImageDataURL(rawURL string) ([]byte, string,
 		return nil, "", fmt.Errorf("decoded image data URL exceeds %d bytes", limit)
 	}
 
-	contentType := detectedImageContentType(data)
-	if contentType == "" {
-		contentType = declaredType
-	}
-	return data, contentType, nil
+	return data, declaredType, nil
 }
 
 func (u *ImageResultUploader) download(ctx context.Context, rawURL string) ([]byte, string, error) {
@@ -337,12 +358,6 @@ func (u *ImageResultUploader) download(ctx context.Context, rawURL string) ([]by
 		return nil, "", fmt.Errorf("downloaded image exceeds %d bytes", limit)
 	}
 	contentType := strings.ToLower(strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0]))
-	if !strings.HasPrefix(contentType, "image/") {
-		// 声明与嗅探都不是图片时拒绝，避免把任意响应体（内部接口的 JSON/HTML 等）转存给租户。
-		if contentType = detectedImageContentType(data); contentType == "" {
-			return nil, "", errors.New("download image: content is not an image")
-		}
-	}
 	return data, contentType, nil
 }
 
@@ -350,11 +365,27 @@ func (u *ImageResultUploader) buildKey(taskID string, index int, contentType str
 	return u.prefix + taskID + "-" + strconv.Itoa(index) + extensionForContentType(contentType)
 }
 
-func detectImageContentType(data []byte) string {
+// normalizeImageStorageBytes 以实际字节优先识别位图；只有共享验证器认可的完整文档才是 SVG。
+func normalizeImageStorageBytes(data []byte, declaredType string) ([]byte, string, error) {
 	if ct := detectedImageContentType(data); ct != "" {
-		return ct
+		return data, ct, nil
 	}
-	return "image/png"
+	svg, svgErr := validateOpenAIImageSVG(data, "")
+	if svgErr == nil {
+		return svg.Bytes, "image/svg+xml", nil
+	}
+	sniffedType := strings.Split(http.DetectContentType(data), ";")[0]
+	// 文本和带 BOM/空字节的 XML/HTML 都不能借 image/* 声明或 PNG 默认值通过。
+	// 这里仅作拒绝判定，绝不代替上面的严格 SVG 验证。
+	markupPrefix := bytes.TrimLeft(data, "\x00\t\n\f\r \ufeff\ufffd")
+	if declaredType == "image/svg+xml" || strings.HasPrefix(sniffedType, "text/") || bytes.HasPrefix(markupPrefix, []byte("<")) {
+		return nil, "", fmt.Errorf("image content is not an image: invalid SVG document: %w", svgErr)
+	}
+	// 保留现有不支持嗅探的二进制图片类型（如 AVIF）及 b64_json 的 PNG 默认值。
+	if strings.HasPrefix(declaredType, "image/") {
+		return data, declaredType, nil
+	}
+	return nil, "", errors.New("image content is not an image")
 }
 
 func detectedImageContentType(data []byte) string {
@@ -367,6 +398,8 @@ func detectedImageContentType(data []byte) string {
 
 func extensionForContentType(ct string) string {
 	switch {
+	case ct == "image/svg+xml":
+		return ".svg"
 	case strings.Contains(ct, "png"):
 		return ".png"
 	case strings.Contains(ct, "jpeg"), strings.Contains(ct, "jpg"):

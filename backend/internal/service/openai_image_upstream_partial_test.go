@@ -18,6 +18,49 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func TestOpenAIImageNativeStreamingWireContract(t *testing.T) {
+	for _, input := range []struct{ name, format string }{{"GIF JSON", "gif"}, {"GIF multipart", "gif"}, {"SVG JSON", "svg"}} {
+		for _, downstream := range []OpenAIImageProtocol{OpenAIImageProtocolImages, OpenAIImageProtocolResponses} {
+			t.Run(input.name+"/"+string(downstream), func(t *testing.T) {
+				body := []byte(fmt.Sprintf(`{"model":"gpt-image-2","prompt":"draw","stream":true,"partial_images":3,"output_format":%q,"keep":"value"}`, input.format))
+				contentType := "application/json"
+				if input.name == "GIF multipart" {
+					body, contentType = buildOpenAIImagesMultipartTestBody(t, map[string]string{
+						"model": "gpt-image-2", "prompt": "draw", "stream": "true", "partial_images": "3", "output_format": "gif", "keep": "value",
+					}, []openAIImagesMultipartTestFile{{fieldName: "image", fileName: "reference.png", contentType: "image/png", data: []byte("fixture bytes")}})
+				}
+				original := append([]byte(nil), body...)
+				task := &OpenAIImageTask{Downstream: downstream, OutputFormat: input.format}
+				got, gotType, err := rewriteOpenAIImageUpstreamPartialBudget(task, body, contentType, false)
+				require.NoError(t, err)
+				require.Equal(t, original, body)
+				if downstream == OpenAIImageProtocolImages {
+					require.Equal(t, original, got)
+					require.Equal(t, contentType, gotType)
+					return
+				}
+				if input.name == "GIF multipart" {
+					request := httptest.NewRequest("POST", "/", bytes.NewReader(got))
+					request.Header.Set("Content-Type", gotType)
+					require.NoError(t, request.ParseMultipartForm(1<<20))
+					defer request.MultipartForm.RemoveAll()
+					require.NotContains(t, request.MultipartForm.Value, "stream")
+					require.NotContains(t, request.MultipartForm.Value, "partial_images")
+					require.Equal(t, "gif", request.FormValue("output_format"))
+					require.Equal(t, "value", request.FormValue("keep"))
+					require.Equal(t, "reference.png", request.MultipartForm.File["image"][0].Filename)
+					require.Contains(t, string(got), "fixture bytes")
+				} else {
+					require.False(t, gjson.GetBytes(got, "stream").Exists())
+					require.False(t, gjson.GetBytes(got, "partial_images").Exists())
+					require.Equal(t, input.format, gjson.GetBytes(got, "output_format").String())
+					require.Equal(t, "value", gjson.GetBytes(got, "keep").String())
+				}
+			})
+		}
+	}
+}
+
 func TestOpenAIImagesParsedArtifactIdentity(t *testing.T) {
 	body := []byte(`{"data":[{"item_id":"second","id":"other","output_index":1,"b64_json":"YQ=="},{"id":"first","output_index":0,"url":"https://storage.test/original.png"},{"b64_json":"Yg==","output_index":-1},{},{"b64_json":"Yw==","output_index":1.5}]}`)
 	images, _, _, err := parseOpenAIImageImagesJSONBody(body, &OpenAIImageTask{Model: "gpt-image-2"})

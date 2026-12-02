@@ -8,6 +8,39 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+var imageGenerationSpecialFormatCases = []struct {
+	name                  string
+	body                  string
+	specialFormat, intent bool
+}{
+	{"svg text model", `{"model":"gpt-5.5","output_format":"svg"}`, true, true},
+	{"gif text model", `{"model":"gpt-5.5","output_format":"gif"}`, true, true},
+	{"uppercase svg", `{"model":"gpt-5.5","output_format":"SVG"}`, true, true},
+	{"mixed case gif with whitespace", `{"model":"gpt-5.5","output_format":" GiF "}`, true, true},
+	{"unicode escaped format key and value", `{"model":"gpt-5.5","output\u005fformat":"s\u0076g"}`, true, true},
+	{"missing model", `{"output_format":"svg"}`, false, false},
+	{"blank model", `{"model":" ","output_format":"gif"}`, false, false},
+	{"non-string model", `{"model":42,"output_format":"svg"}`, false, false},
+	{"invalid json", `{"model":"gpt-5.5","output_format":"svg"`, false, false},
+	{"ordinary raster format", `{"model":"gpt-5.5","output_format":"png"}`, false, false},
+	{"tool model supplies special format", `{"model":"","tools":[{"type":"image_generation","model":"gpt-5.5","output_format":"svg"}]}`, true, true},
+	{"empty tool model overrides top model", `{"model":"gpt-5.5","output_format":"svg","tools":[{"type":"image_generation","model":""}]}`, false, true},
+	{"top format overrides tool format", `{"model":"gpt-5.5","output_format":"png","tools":[{"type":"image_generation","output_format":"svg"}]}`, false, true},
+	{"first duplicate format wins", `{"model":"gpt-5.5","output_format":"png","output_format":"svg"}`, false, false},
+	{"first duplicate model wins", `{"model":"","model":"gpt-5.5","output_format":"svg"}`, false, false},
+}
+
+func TestImageGenerationIntentSpecialFormatReferences(t *testing.T) {
+	for _, tc := range imageGenerationSpecialFormatCases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(tc.body)
+			require.Equal(t, tc.specialFormat, IsOpenAIImageSpecialFormatRequest(body))
+			require.Equal(t, tc.intent, referenceImageGenerationIntent(body))
+			require.Equal(t, tc.intent, referenceExplicitImageGenerationIntent(body))
+		})
+	}
+}
+
 // 生图意图的字节级预检查只能少算、不能漏判：任何能让扫描成立的 body，
 // openAIBodyMayDeclareImageGeneration 都必须放行。下面用扫描函数本身作为基准，
 // 逐个语料核对「带预检查」与「不带预检查」的结果完全一致。
@@ -34,6 +67,9 @@ func TestImageGenerationIntentPrefilterPreservesScanOutcomes(t *testing.T) {
 		"prose mentions image":  `{"model":"gpt-5.5","input":"please imagine a cat"}`,
 		"namespace value":       `{"tools":[{"type":"namespace","name":"image_gen","tools":[]}]}`,
 	}
+	for _, tc := range imageGenerationSpecialFormatCases {
+		bodies["special format/"+tc.name] = tc.body
+	}
 	for name, raw := range bodies {
 		body := []byte(raw)
 		t.Run(name, func(t *testing.T) {
@@ -58,10 +94,13 @@ func TestImageGenerationIntentPrefilterPreservesScanOutcomes(t *testing.T) {
 	}
 }
 
-// 下面两个参考实现就是修复前的完整扫描：校验 + 根对象遍历，不带字节级预检查。
+// 下面两个参考实现走完整语义：校验 + GIF/SVG 判断 + 根对象遍历，不带字节级预检查。
 func referenceImageGenerationIntent(body []byte) bool {
 	if len(body) == 0 || !gjson.ValidBytes(body) {
 		return false
+	}
+	if IsOpenAIImageSpecialFormatRequest(body) {
+		return true
 	}
 	return imageGenerationDeclarationsFromRoot(parseRawJSONView(body))
 }
@@ -69,6 +108,9 @@ func referenceImageGenerationIntent(body []byte) bool {
 func referenceExplicitImageGenerationIntent(body []byte) bool {
 	if len(body) == 0 || !gjson.ValidBytes(body) {
 		return false
+	}
+	if IsOpenAIImageSpecialFormatRequest(body) {
+		return true
 	}
 	return explicitImageGenerationDeclarationsFromRoot(parseRawJSONView(body))
 }
@@ -84,6 +126,9 @@ func TestImageGenerationIntentPrefilterIsNecessary(t *testing.T) {
 		`{"model":"grok-imagine"}`,
 		`{"model":"gpt-5.5","input":"nothing here"}`,
 	}
+	for _, tc := range imageGenerationSpecialFormatCases {
+		seeds = append(seeds, tc.body)
+	}
 	for _, seed := range seeds {
 		body := []byte(seed)
 		if referenceImageGenerationIntent(body) {
@@ -97,6 +142,9 @@ func FuzzImageGenerationIntentPrefilter(f *testing.F) {
 	f.Add([]byte(`{"tools":[{"type":"namespace","name":"image_gen"}]}`))
 	f.Add([]byte(`{"model":"gpt-5.5"}`))
 	f.Add([]byte(`{"tools":[{"type":"image` + string(rune(92)) + `u005fgeneration"}]}`))
+	for _, tc := range imageGenerationSpecialFormatCases {
+		f.Add([]byte(tc.body))
+	}
 	f.Fuzz(func(t *testing.T, body []byte) {
 		if referenceImageGenerationIntent(body) && !openAIBodyMayDeclareImageGeneration(body) {
 			t.Fatalf("prefilter hid a detected body: %q", body)

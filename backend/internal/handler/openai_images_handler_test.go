@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -39,6 +40,12 @@ var openAIImagesBackendAPIClientFactoryForHandlerTest func(proxyURL string) (*re
 
 //go:linkname newOpenAIBackendAPIClientForHandlerTest github.com/Wei-Shaw/sub2api/internal/service.newOpenAIBackendAPIClient
 func newOpenAIBackendAPIClientForHandlerTest(proxyURL string) (*req.Client, error)
+
+//go:linkname openAIWebSandboxPublicHTTPClientFactoryForHandlerTest github.com/Wei-Shaw/sub2api/internal/service.openAIWebSandboxPublicHTTPClientFactory
+var openAIWebSandboxPublicHTTPClientFactoryForHandlerTest func(context.Context) *http.Client
+
+//go:linkname openAIWebSandboxTargetValidatorForHandlerTest github.com/Wei-Shaw/sub2api/internal/service.openAIWebSandboxTargetValidator
+var openAIWebSandboxTargetValidatorForHandlerTest func(context.Context, *url.URL) error
 
 type openAIHandlerFireFlyBFPDeviceMinter func(context.Context, int, string, *service.FireFlySettings) (*service.FireFlyAnonymousDevice, error)
 
@@ -2062,6 +2069,119 @@ func withOpenAIImagesBackendAPIClientFactoryForHandlerTest(t *testing.T, factory
 	withOpenAIWebBackendAPIClientFactoryForHandlerTest(t, factory)
 }
 
+func newOpenAIImageBackendSuccessClientForHandlerTest(t *testing.T) (*req.Client, *atomic.Int32) {
+	t.Helper()
+	client, calls, _ := newOpenAIImageScopedBackendSuccessClientForHandlerTest(t)
+	return client, calls
+}
+
+func withOpenAIWebSandboxPublicClientForHandlerTest(t *testing.T, client *http.Client) {
+	t.Helper()
+	previousFactory := openAIWebSandboxPublicHTTPClientFactoryForHandlerTest
+	previousValidator := openAIWebSandboxTargetValidatorForHandlerTest
+	openAIWebSandboxPublicHTTPClientFactoryForHandlerTest = func(context.Context) *http.Client { return client }
+	openAIWebSandboxTargetValidatorForHandlerTest = func(ctx context.Context, target *url.URL) error {
+		// The production origin/host allowlist still runs; the offline fixture
+		// replaces only DNS resolution for its two fixed destinations.
+		switch target.Hostname() {
+		case "chatgpt.com", "files.oaiusercontent.com":
+			return ctx.Err()
+		default:
+			return errors.New("unexpected target in offline backend fixture")
+		}
+	}
+	t.Cleanup(func() {
+		openAIWebSandboxPublicHTTPClientFactoryForHandlerTest = previousFactory
+		openAIWebSandboxTargetValidatorForHandlerTest = previousValidator
+	})
+}
+
+func newOpenAIImageScopedBackendSuccessClientForHandlerTest(t *testing.T) (*req.Client, *atomic.Int32, string) {
+	t.Helper()
+	imageBytes := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	imageBytes.Set(0, 0, color.RGBA{R: 255, A: 255})
+	var encoded bytes.Buffer
+	require.NoError(t, png.Encode(&encoded, imageBytes))
+	pngBytes := encoded.Bytes()
+	pngBase64 := base64.StdEncoding.EncodeToString(pngBytes)
+
+	var calls atomic.Int32
+	var userMessageID, parentMessageID string
+	assistant := map[string]any{
+		"id": "assistant_backend", "author": map[string]any{"role": "assistant"},
+		"recipient": "image_gen.text2im", "status": "finished_successfully",
+		"content": map[string]any{"content_type": "text", "parts": []any{"draw a cat"}},
+	}
+	tool := map[string]any{
+		"id": "tool_backend", "author": map[string]any{"role": "tool", "name": "image_gen"},
+		"status": "finished_successfully", "end_turn": true,
+		"metadata": map[string]any{"async_task_type": "image_gen", "image_gen_title": "draw a cat"},
+		"content":  map[string]any{"content_type": "multimodal_text", "parts": []any{map[string]any{"asset_pointer": "file-service://output-image"}}},
+	}
+	marshal := func(value any) []byte {
+		result, err := json.Marshal(value)
+		require.NoError(t, err)
+		return result
+	}
+	client := newOpenAIImageTestReqClientForHandlerTest(t, func(request *http.Request) (*http.Response, error) {
+		calls.Add(1)
+		switch request.URL.String() {
+		case "https://chatgpt.com/":
+			return newOpenAIImageTestHTTPResponseForHandlerTest(request, http.StatusOK, http.Header{"Content-Type": {"text/html"}}, nil), nil
+		case "https://chatgpt.com/backend-api/sentinel/chat-requirements":
+			return newOpenAIImageTestHTTPResponseForHandlerTest(request, http.StatusOK, nil, []byte(`{"token":"chat-token","arkose":{"required":false},"proofofwork":{"required":false}}`)), nil
+		case "https://chatgpt.com/backend-api/conversation/init":
+			return newOpenAIImageTestHTTPResponseForHandlerTest(request, http.StatusOK, nil, []byte(`{"type":"conversation_detail_metadata","blocked_features":[],"limits_progress":[{"feature_name":"image_gen","remaining":12},{"feature_name":"file_upload","remaining":12}]}`)), nil
+		case "https://chatgpt.com/backend-api/f/conversation/prepare":
+			return newOpenAIImageTestHTTPResponseForHandlerTest(request, http.StatusOK, nil, []byte(`{"conduit_token":"conduit-token"}`)), nil
+		case "https://chatgpt.com/backend-api/f/conversation":
+			body, err := io.ReadAll(request.Body)
+			require.NoError(t, err)
+			userMessageID = gjson.GetBytes(body, "messages.0.id").String()
+			parentMessageID = gjson.GetBytes(body, "parent_message_id").String()
+			require.NotEmpty(t, userMessageID)
+			require.NotEmpty(t, parentMessageID)
+			var stream bytes.Buffer
+			for _, event := range []map[string]any{
+				{"conversation_id": "conv_backend", "parent_id": userMessageID, "current_node": "assistant_backend", "message": assistant},
+				{"conversation_id": "conv_backend", "parent_id": "assistant_backend", "current_node": "tool_backend", "message": tool},
+			} {
+				stream.WriteString("data: ")
+				stream.Write(marshal(event))
+				stream.WriteString("\n\n")
+			}
+			stream.WriteString("data: [DONE]\n\n")
+			return newOpenAIImageTestHTTPResponseForHandlerTest(request, http.StatusOK, http.Header{"Content-Type": {"text/event-stream"}}, stream.Bytes()), nil
+		case "https://chatgpt.com/backend-api/conversation/conv_backend":
+			require.NotEmpty(t, userMessageID)
+			detail := map[string]any{
+				"conversation_id": "conv_backend", "current_node": "tool_backend",
+				"mapping": map[string]any{
+					parentMessageID: map[string]any{"id": parentMessageID, "children": []string{userMessageID}},
+					userMessageID: map[string]any{"id": userMessageID, "parent": parentMessageID, "children": []string{"assistant_backend"}, "message": map[string]any{
+						"id": userMessageID, "author": map[string]any{"role": "user"}, "content": map[string]any{"content_type": "text", "parts": []string{"draw a cat"}},
+					}},
+					"assistant_backend": map[string]any{"id": "assistant_backend", "parent": userMessageID, "children": []string{"tool_backend"}, "message": assistant},
+					"tool_backend":      map[string]any{"id": "tool_backend", "parent": "assistant_backend", "children": []string{}, "message": tool},
+				},
+			}
+			return newOpenAIImageTestHTTPResponseForHandlerTest(request, http.StatusOK, nil, marshal(detail)), nil
+		case "https://chatgpt.com/backend-api/files/output-image/download":
+			return newOpenAIImageTestHTTPResponseForHandlerTest(request, http.StatusOK, nil, []byte(`{"download_url":"https://files.oaiusercontent.com/generated.png"}`)), nil
+		default:
+			t.Fatalf("unexpected authenticated backend request: %s %s", request.Method, request.URL.String())
+			return nil, context.Canceled
+		}
+	})
+	publicClient := newOpenAIImageTestReqClientForHandlerTest(t, func(request *http.Request) (*http.Response, error) {
+		require.Equal(t, "https://files.oaiusercontent.com/generated.png", request.URL.String())
+		require.Empty(t, request.Header.Get("Authorization"))
+		require.Empty(t, request.Header.Get("Cookie"))
+		return newOpenAIImageTestHTTPResponseForHandlerTest(request, http.StatusOK, http.Header{"Content-Type": {"image/png"}}, pngBytes), nil
+	})
+	withOpenAIWebSandboxPublicClientForHandlerTest(t, publicClient.GetClient())
+	return client, &calls, pngBase64
+}
 
 func newOpenAIImageTestReqClientForHandlerTest(t *testing.T, handler func(req *http.Request) (*http.Response, error)) *req.Client {
 	t.Helper()

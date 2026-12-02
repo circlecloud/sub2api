@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/sjson"
 )
 
 func BuildOpenAIImageResponsesEgressBody(result *OpenAIImageResult, taskOpt ...*OpenAIImageTask) ([]byte, error) {

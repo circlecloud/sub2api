@@ -100,6 +100,17 @@ func ApplyOpenAIImageTaskReasoningEffortPolicy(task *OpenAIImageTask, maxEffort 
 	if task == nil {
 		return fmt.Errorf("openai image task is required")
 	}
+	if IsOpenAIWebBackendSVGTask(task) && !task.Multipart {
+		body, changed, err := ApplyOpenAIReasoningEffortPolicy(task.Body, maxEffort, mappings, overLimit)
+		if err != nil {
+			return err
+		}
+		if changed {
+			task.Body = body
+			task.bodyHash = hashOpenAIImageBody(body)
+		}
+		return nil
+	}
 	if !isGPTImageQualityPolicyTask(task) {
 		return nil
 	}

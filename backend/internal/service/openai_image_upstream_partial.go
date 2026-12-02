@@ -22,9 +22,62 @@ func buildOpenAIImageCodexUpstreamPayload(task *OpenAIImageTask, parsed *OpenAII
 	return body, target, err
 }
 
+// Responses GIF/SVG bridges buffer one native result while downstream SSE
+// remains available. Public Images requests retain their existing wire contract.
+func stripOpenAIImageNativeStreamingOptions(body []byte, contentType string) ([]byte, string, error) {
+	if !isOpenAITextMultipart(contentType) {
+		var err error
+		for _, field := range []string{"stream", "partial_images"} {
+			body, err = sjson.DeleteBytes(body, field)
+			if err != nil {
+				return nil, "", err
+			}
+		}
+		return body, contentType, nil
+	}
+	_, params, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return nil, "", err
+	}
+	reader := multipart.NewReader(bytes.NewReader(body), params["boundary"])
+	var output bytes.Buffer
+	writer := multipart.NewWriter(&output)
+	for {
+		part, err := reader.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, "", err
+		}
+		if part.FileName() == "" && (part.FormName() == "stream" || part.FormName() == "partial_images") {
+			_ = part.Close()
+			continue
+		}
+		dest, err := writer.CreatePart(part.Header)
+		if err == nil {
+			_, err = io.Copy(dest, part)
+		}
+		_ = part.Close()
+		if err != nil {
+			return nil, "", err
+		}
+	}
+	if err := writer.Close(); err != nil {
+		return nil, "", err
+	}
+	return output.Bytes(), writer.FormDataContentType(), nil
+}
+
 // Derive the upstream allowance from the immutable downstream budget on every
 // attempt. The remaining slot carries the original image before postprocessing.
 func rewriteOpenAIImageUpstreamPartialBudget(task *OpenAIImageTask, body []byte, contentType string, responses bool) ([]byte, string, error) {
+	if task != nil && isOpenAIImageAnimatedOrVectorFormat(task.OutputFormat) {
+		if task.Downstream == OpenAIImageProtocolResponses {
+			return stripOpenAIImageNativeStreamingOptions(body, contentType)
+		}
+		return body, contentType, nil
+	}
 	if task == nil || (task.imagePostProcessor == nil && task.imageUpstreamPartialImages == nil) || task.partialImageLimit() < 0 {
 		return body, contentType, nil
 	}

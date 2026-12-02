@@ -479,8 +479,8 @@ func buildOpenAIImagesResponsesRequest(parsed *OpenAIImagesRequest, toolModel st
 	if parsed == nil {
 		return nil, fmt.Errorf("parsed images request is required")
 	}
-	if parsed.MarkupImageURL != "" || parsed.MarkupUpload != nil || parsed.SVG != nil || parsed.FrameCount != nil || parsed.FrameDurationMS != nil {
-		return nil, fmt.Errorf("markup, SVG author options and GIF frame controls require the native Images endpoint")
+	if openAIImagesRequestRequiresNativeEndpoint(parsed) {
+		return nil, fmt.Errorf("GIF/SVG output, markup, SVG author options and GIF frame controls require the native Images endpoint")
 	}
 	prompt := strings.TrimSpace(parsed.Prompt)
 	if prompt == "" {

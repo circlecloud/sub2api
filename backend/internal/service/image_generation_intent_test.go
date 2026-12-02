@@ -427,6 +427,53 @@ func TestOpenAIImageGenerationDisabledPolicy(t *testing.T) {
 		require.Equal(t, "auto", reqBody["tool_choice"])
 	})
 
+	t.Run("filters allowed tool references", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, choice, want string
+		}{
+			{"mixed", `{"type":"allowed_tools","mode":"auto","tools":[{"type":"image_generation"},{"type":"function","name":"shell"}]}`, `{"type":"allowed_tools","mode":"auto","tools":[{"type":"function","name":"shell"}]}`},
+			{"image only", `{"type":"allowed_tools","mode":"required","tools":[{"type":"image_generation"}]}`, `"auto"`},
+			{"text only", `{"type":"allowed_tools","mode":"required","tools":[{"type":"function","name":"image_generation"},{"type":"function","name":"image_search"}]}`, `{"type":"allowed_tools","mode":"required","tools":[{"type":"function","name":"image_generation"},{"type":"function","name":"image_search"}]}`},
+			{"namespace references", `{"type":"allowed_tools","mode":"required","tools":[{"type":"namespace","name":"image_gen"},{"type":"function","name":"image_gen__imagegen"},{"type":"function","namespace":"image_gen","name":"imagegen"},{"type":"function","name":"shell"}]}`, `{"type":"allowed_tools","mode":"required","tools":[{"type":"function","name":"shell"}]}`},
+			{"direct namespace function", `{"type":"function","function":{"name":"image_gen.imagegen"}}`, `"auto"`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				body := []byte(`{"model":"gpt-5.4","input":"write code","tool_choice":` + tc.choice + `}`)
+				updated, blocked, err := ApplyOpenAIImageGenerationPolicyToBody("/v1/responses", "gpt-5.4", body, &Group{})
+				require.NoError(t, err)
+				require.False(t, blocked)
+				require.JSONEq(t, `{"model":"gpt-5.4","input":"write code","tool_choice":`+tc.want+`}`, string(updated))
+				if tc.name == "text only" {
+					require.Equal(t, body, updated)
+				}
+			})
+		}
+	})
+
+	for _, format := range []string{"gif", "svg"} {
+		t.Run("optional "+format+" tool", func(t *testing.T) {
+			body := []byte(`{"model":"gpt-5.4","input":"write code","metadata":{"number":9007199254740993},"tools":[{"type":"image_generation","output_format":"` + format + `"},{"type":"function","name":"shell"}],"tool_choice":"auto"}`)
+			updated, blocked, err := ApplyOpenAIImageGenerationPolicyToBody("/v1/responses", "gpt-5.4", body, &Group{})
+			require.NoError(t, err)
+			require.False(t, blocked)
+			require.JSONEq(t, `{"model":"gpt-5.4","input":"write code","metadata":{"number":9007199254740993},"tools":[{"type":"function","name":"shell"}],"tool_choice":"auto"}`, string(updated))
+			require.False(t, IsExplicitImageGenerationIntent("/v1/responses", "gpt-5.4", updated))
+			for _, group := range []*Group{nil, {AllowImageGeneration: true}} {
+				allowedBody, allowedBlocked, err := ApplyOpenAIImageGenerationPolicyToBody("/v1/responses", "gpt-5.4", body, group)
+				require.NoError(t, err)
+				require.False(t, allowedBlocked)
+				require.Equal(t, body, allowedBody)
+			}
+		})
+		t.Run("explicit "+format+" output", func(t *testing.T) {
+			body := []byte(`{"model":"auto","input":"draw","output_format":"` + format + `"}`)
+			updated, blocked, err := ApplyOpenAIImageGenerationPolicyToBody("/v1/responses", "auto", body, &Group{})
+			require.NoError(t, err)
+			require.True(t, blocked)
+			require.Equal(t, body, updated)
+		})
+	}
+
 	t.Run("does not block function named image_generation", func(t *testing.T) {
 		reqBody := map[string]any{
 			"model": "gpt-5.4",

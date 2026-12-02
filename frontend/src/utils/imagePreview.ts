@@ -46,6 +46,15 @@ export function imagePreviewMetadata(url: string, event: ImagePreviewEvent = {})
   }
 }
 
+export function imagePreviewDownload(image: PreviewMedia, index: number) {
+  const mimeType = (image.url.startsWith('data:')
+    ? image.url.slice(5, image.url.indexOf(',')).split(';')[0]
+    : image.mimeType)?.toLowerCase()
+  const extension = ({ 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif', 'image/svg+xml': 'svg' } as Record<string, string>)[mimeType || '']
+  if (!extension || !/^(?:data:image\/(?:png|jpeg|webp|gif|svg\+xml)[;,]|blob:)/i.test(image.url)) return undefined
+  return { href: image.url, download: `account-test-image-${index + 1}.${extension}`, type: mimeType }
+}
+
 export function pairedPreviewImages(selected: PreviewMedia, images: PreviewMedia[]): PreviewMedia[] {
   if (!selected.imagePairId || !selected.imageRole) return [selected]
   const counterpart = images.find(image => image.imagePairId === selected.imagePairId &&

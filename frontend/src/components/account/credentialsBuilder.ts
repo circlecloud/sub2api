@@ -5,6 +5,7 @@ import {
   getProviderProfile,
   type ProviderProtocolRule
 } from '@/constants/platformCatalog'
+import type { Account, OpenAIEndpointCapability } from '@/types'
 
 export const defaultOpenAIEndpointCapabilities: OpenAIEndpointCapability[] = [
   'chat_completions', 'embeddings', 'images_generations', 'images_edits'
@@ -823,6 +824,22 @@ export function planTypeDisplayLabel(value: string): string {
 export function readPlanType(credentials: Record<string, unknown> | undefined | null): string {
   const v = credentials?.plan_type
   return typeof v === 'string' ? v : ''
+}
+
+/** Mirrors the account's actual image route, not the downstream request protocol. */
+export function resolveOpenAIImageAccountRoute(account: Pick<Account, 'platform' | 'type' | 'upstream_protocol' | 'credentials' | 'extra'> | null | undefined): 'images' | 'codex' | 'backend' | undefined {
+  if (!account || account.platform !== 'openai' || account.upstream_protocol === 'excel') return undefined
+  if (account.type === 'apikey') return 'images'
+  if (account.type === 'web') return 'backend'
+  if (account.type !== 'oauth') return undefined
+  const plan = readPlanType(account.credentials).trim().toLowerCase() ||
+    (typeof account.credentials?.chatgpt_plan_type === 'string' ? account.credentials.chatgpt_plan_type.trim().toLowerCase() : '')
+  if (['plus', 'team', 'self_serve_business_prolite', 'self_serve_business_pro', 'pro', 'chatgptpro', 'prolite', 'chatgptprolite', 'k12'].includes(plan)) return 'codex'
+  const extra = account.extra
+  const enabled = extra && Object.prototype.hasOwnProperty.call(extra, 'openai_oauth_web_backend_enabled')
+    ? extra.openai_oauth_web_backend_enabled === true
+    : extra?.openai_oauth_images_backend_enabled === true
+  return enabled ? 'backend' : undefined
 }
 
 /** Build SKU-preserving choices; aliases replace only the same canonical SKU. */

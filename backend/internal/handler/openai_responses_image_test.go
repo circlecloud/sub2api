@@ -1,11 +1,15 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/gif"
 	"io"
 	"net"
 	"net/http"
@@ -82,6 +86,61 @@ func TestOpenAIResponses_TextImageToolRetainsTextReasoningPolicy(t *testing.T) {
 	require.Equal(t, "high", valueOfOpenAIImagePolicyTestString(usage.lastLog.RequestedReasoningEffort))
 	require.Equal(t, "medium", valueOfOpenAIImagePolicyTestString(usage.lastLog.ReasoningEffort))
 	require.False(t, service.OpenAIImagesEndpointFromContext(c.Request.Context()), "a text model with an image tool retains text admission")
+}
+
+func TestOpenAIResponsesImage_GIFToolModelChannelMappingUsesImagesUpstream(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	palette := color.Palette{color.Black, color.White}
+	first := image.NewPaletted(image.Rect(0, 0, 1, 1), palette)
+	second := image.NewPaletted(image.Rect(0, 0, 1, 1), palette)
+	second.SetColorIndex(0, 0, 1)
+	var animation bytes.Buffer
+	require.NoError(t, gif.EncodeAll(&animation, &gif.GIF{
+		Image: []*image.Paletted{first, second}, Delay: []int{20, 20}, LoopCount: 0,
+	}))
+	gifBase64 := base64.StdEncoding.EncodeToString(animation.Bytes())
+
+	for _, tc := range []struct{ name, toolModel, upstreamModel string }{
+		{name: "image model mapped to custom model", toolModel: "gpt-image-2", upstreamModel: "custom-drawing"},
+		{name: "alias mapped to image model", toolModel: "paint", upstreamModel: "gpt-image-2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const groupID = int64(29402)
+			channelService := service.NewChannelService(openAIHandlerChannelRepoStub{
+				channels: []service.Channel{{
+					ID: 1, Name: "image channel", Status: service.StatusActive, GroupIDs: []int64{groupID},
+					ModelMapping: map[string]map[string]string{service.PlatformOpenAI: {tc.toolModel: tc.upstreamModel}},
+				}},
+				groupPlatforms: map[int64]string{groupID: service.PlatformOpenAI},
+			}, nil, nil, nil, nil)
+			account := newOpenAIResponsesNativeAndImagesAPIKeyAccount(294021, groupID, []any{"responses_native", "images_generations"})
+			account.Extra = map[string]any{openai_compat.ExtraKeyResponsesMode: string(openai_compat.ResponsesSupportModeForceResponses)}
+			delete(account.Credentials, "model_mapping")
+			upstream := &openAIHandlerHTTPUpstreamStub{
+				statusCode: http.StatusOK, headers: http.Header{"Content-Type": {"application/json"}},
+				body: `{"created":1710000000,"data":[{"b64_json":"` + gifBase64 + `","output_format":"gif"}]}`,
+			}
+			h := newOpenAIHandlerForEndpointCapabilityTestWithOptionalDeps(t, []service.Account{account}, &config.Config{}, upstream, nil, channelService)
+			body := `{"model":"gpt-5.4","input":"draw an animated cat","stream":false,"tools":[{"type":"image_generation","model":"` + tc.toolModel + `","output_format":"gif","frame_count":9,"frame_duration_ms":200}]}`
+			w, c := newOpenAIImagesHandlerTestContext(groupID, "/v1/responses", body)
+			key, _ := middleware2.GetAPIKeyFromContext(c)
+			key.Group.Platform = service.PlatformOpenAI
+
+			h.Responses(c)
+
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			require.Len(t, upstream.requests, 1)
+			require.Equal(t, http.MethodPost, upstream.lastReq.Method)
+			require.Equal(t, "/v1/images/generations", upstream.lastReq.URL.Path)
+			require.Equal(t, tc.upstreamModel, gjson.GetBytes(upstream.lastBody, "model").String(), string(upstream.lastBody))
+			require.Equal(t, "gif", gjson.GetBytes(upstream.lastBody, "output_format").String())
+			require.Equal(t, int64(9), gjson.GetBytes(upstream.lastBody, "frame_count").Int())
+			require.Equal(t, int64(200), gjson.GetBytes(upstream.lastBody, "frame_duration_ms").Int())
+			require.Equal(t, "response", gjson.GetBytes(w.Body.Bytes(), "object").String())
+			require.Equal(t, "image_generation_call", gjson.GetBytes(w.Body.Bytes(), "output.0.type").String())
+			require.Equal(t, gifBase64, gjson.GetBytes(w.Body.Bytes(), "output.0.result").String())
+		})
+	}
 }
 
 func TestOpenAIImageModel_BackendIgnoresCodexCooldownAfterSlotWait(t *testing.T) {

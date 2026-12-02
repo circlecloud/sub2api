@@ -301,10 +301,12 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketFromClient(
 		if policyModel == "" {
 			policyModel = ingressSessionOriginalModel
 		}
-		// 帧内重复字段会让这里 gjson 读到的首个值与后续重编码/上游读到的值分叉
-		// （GHSA-p3r4-jcm3-2hph），在读取任何字段之前拒绝。
-		if field, conflict := requestmodel.ConflictingField("application/json", trimmed); conflict {
-			return openAIWSClientPayload{}, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, fmt.Sprintf("websocket request payload declares field %.64q more than once", field), nil)
+		trimmed, imageBlocked, policyErr := ApplyOpenAIImageGenerationPolicyToBody(openAIResponsesEndpoint, policyModel, trimmed, apiKeyGroup(getAPIKeyFromContext(c)))
+		if policyErr != nil {
+			return openAIWSClientPayload{}, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", policyErr)
+		}
+		if imageBlocked {
+			return openAIWSClientPayload{}, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, ImageGenerationPermissionMessage(), nil)
 		}
 		values := gjson.GetManyBytes(trimmed, "type", "model", "prompt_cache_key", "previous_response_id")
 		eventType := strings.TrimSpace(values[0].String())

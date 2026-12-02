@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"context"
 	"encoding/json"
 	"net/http/httptest"
 	"strings"
@@ -113,6 +114,102 @@ func TestAccountRequestImageOutput(t *testing.T) {
 		c.Params = gin.Params{{Key: "id", Value: "1"}}
 		(&AccountHandler{}).Test(c)
 		require.Equal(t, 400, recorder.Code)
+	}
+}
+
+func TestAccountRequestNativeImageOptions(t *testing.T) {
+	var gif TestAccountRequest
+	require.NoError(t, json.Unmarshal([]byte(`{"output_format":"gif","frame_count":9,"frame_duration_ms":200}`), &gif))
+	require.Equal(t, new(9), gif.FrameCount)
+	require.Equal(t, new(200), gif.FrameDurationMS)
+	var svg TestAccountRequest
+	require.NoError(t, json.Unmarshal([]byte(`{"output_format":"svg","svg":{"model":"author","reasoning":{"effort":"high"}}}`), &svg))
+	require.Equal(t, "author", svg.SVG.Model)
+	require.Equal(t, "high", svg.SVG.Reasoning.Effort)
+	var legacy TestAccountRequest
+	require.NoError(t, json.Unmarshal([]byte(`{}`), &legacy))
+	require.Nil(t, legacy.FrameCount)
+	require.Nil(t, legacy.FrameDurationMS)
+	require.Nil(t, legacy.SVG)
+	for _, body := range []string{
+		`{"output_format":"gif","frame_count":2.5}`,
+		`{"output_format":"gif","frame_count":"9"}`,
+		`{"output_format":"gif","frame_duration_ms":true}`,
+		`{"output_format":"svg","svg":{"model":42}}`,
+	} {
+		t.Run(body, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest("POST", "/1/test", strings.NewReader(body))
+			c.Params = gin.Params{{Key: "id", Value: "1"}}
+			(&AccountHandler{}).Test(c)
+			require.Equal(t, 400, recorder.Code)
+		})
+	}
+}
+
+type accountImageOptionsTestRepo struct {
+	service.AccountRepository
+	account *service.Account
+	calls   int
+}
+
+func (r *accountImageOptionsTestRepo) GetByID(context.Context, int64) (*service.Account, error) {
+	r.calls++
+	return r.account, nil
+}
+
+func TestAccountImageOptionsUseSelectedAccount(t *testing.T) {
+	const reference = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+iA0QAAAAASUVORK5CYII="
+	for _, mode := range []string{service.AccountTestModeImage, service.AccountTestModeImageResponses} {
+		for _, tc := range []struct {
+			name, body, want string
+			web              bool
+		}{
+			{"web_gif_extended", `{"output_format":"gif","frame_count":17,"frame_duration_ms":2001}`, "", true},
+			{"web_gif_maximum", `{"output_format":"gif","frame_count":120,"frame_duration_ms":10000}`, "", true},
+			{"web_svg_reference", `{"output_format":"svg","image_data_url":"` + reference + `"}`, "", true},
+			{"native_many_frames", `{"output_format":"gif","frame_count":17}`, "frame_count must be between 2 and 16", false},
+		} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				account := &service.Account{ID: 1, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true}
+				if tc.web {
+					account.Type = service.AccountTypeOAuth
+					account.Credentials = map[string]any{"plan_type": "free"}
+					account.Extra = map[string]any{"openai_oauth_web_backend_enabled": true}
+				}
+				repo := &accountImageOptionsTestRepo{account: account}
+				testService := service.NewAccountTestService(repo, nil, nil, nil, nil)
+				handler := &AccountHandler{accountTestService: testService}
+				var body map[string]any
+				require.NoError(t, json.Unmarshal([]byte(tc.body), &body))
+				body["mode"] = mode
+				body["model_id"] = "gpt-image-2"
+				if tc.web && body["output_format"] == "svg" {
+					body["model_id"] = "auto"
+				}
+				encoded, err := json.Marshal(body)
+				require.NoError(t, err)
+				recorder := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(recorder)
+				c.Request = httptest.NewRequest("POST", "/1/test", strings.NewReader(string(encoded)))
+				c.Request.Header.Set("Content-Type", "application/json")
+				c.Params = gin.Params{{Key: "id", Value: "1"}}
+				handler.Test(c)
+				require.Equal(t, 1, repo.calls)
+				require.Contains(t, recorder.Body.String(), "data: ")
+				if tc.want != "" {
+					require.Contains(t, recorder.Body.String(), tc.want)
+					require.NotContains(t, recorder.Body.String(), "请求协议:")
+				} else {
+					// Empty credentials stop before upstream I/O, after account-aware
+					// option validation and the real image route have both completed.
+					require.Contains(t, recorder.Header().Get("Content-Type"), "text/event-stream")
+					require.Contains(t, recorder.Body.String(), "请求协议:")
+					require.Contains(t, recorder.Body.String(), "上游协议: /backend-api/f/conversation")
+				}
+			})
+		}
 	}
 }
 

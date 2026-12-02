@@ -101,6 +101,16 @@ type openAIUploadedImage struct {
 	Height    int
 }
 
+type openAIImageOutputItem struct {
+	Size             string
+	B64JSON          string
+	URL              string
+	RevisedPrompt    string
+	OutputFormat     string
+	ResponseFormat   string
+	FrameCount       int
+	FrameDurationsMS []int
+}
 
 // openAIImageBackendTimezone captures one instant and offset for the entire image
 // request, including account retries and a possible DST transition while polling.
@@ -247,7 +257,71 @@ func openAIImageBackendResolveTimingOptionsAndErrorLimit(values ...any) (openAII
 	return timing.normalized(), limit
 }
 
+type openAIImageBackendExecutionResult struct {
+	Items                         []openAIImageOutputItem
+	TextImage                     bool
+	BillingModel                  string
+	AssistantText                 string
+	AssistantMessageID            string
+	RequestID                     string
+	Usage                         OpenAIUsage
+	Model                         string
+	UpstreamModel                 string
+	UpstreamResponseModel         string
+	UpstreamResponseModelConflict bool
+	ResponseHeaders               http.Header
+	Duration                      time.Duration
+	FirstTokenMs                  *int
+	FirstByteMs                   *int
+	StreamFirstEventMs            *int
+	ImageCount                    int
+	ImageInputCount               int
+	FileInputCount                int
+	ImageSize                     string
+	ImageInputSize                string
+	ImageOutputSizes              []string
+	ReasoningEffort               *string
+	Evidence                      *openAIImageBackendEvidence
+	Incomplete                    bool
+}
 
+func (r *openAIImageBackendExecutionResult) toForwardResult(stream bool) *OpenAIForwardResult {
+	if r == nil {
+		return nil
+	}
+	result := &OpenAIForwardResult{
+		RequestID:                     r.RequestID,
+		Usage:                         r.Usage,
+		Model:                         r.Model,
+		BillingModel:                  r.BillingModel,
+		webBackendTextImage:           r.TextImage,
+		UpstreamModel:                 r.UpstreamModel,
+		UpstreamResponseModel:         r.UpstreamResponseModel,
+		UpstreamResponseModelConflict: r.UpstreamResponseModelConflict,
+		UpstreamEndpoint:              "/backend-api/f/conversation",
+		ReasoningEffort:               r.ReasoningEffort,
+		Stream:                        stream,
+		StreamIncomplete:              stream && r.Incomplete,
+		ResponseHeaders:               r.ResponseHeaders,
+		Duration:                      r.Duration,
+		FirstTokenMs:                  r.FirstTokenMs,
+		FirstByteMs:                   r.FirstByteMs,
+		StreamFirstEventMs:            r.StreamFirstEventMs,
+		ImageCount:                    r.ImageCount,
+		ImageInputCount:               r.ImageInputCount,
+		FileInputCount:                r.FileInputCount,
+		ImageSize:                     r.ImageSize,
+		ImageInputSize:                r.ImageInputSize,
+		imageInputSizeCaptured:        true,
+		ImageOutputSizes:              append([]string(nil), r.ImageOutputSizes...),
+	}
+	if r.Evidence != nil {
+		usage := r.Usage
+		result.measuredImageUsage = &usage
+		result.imageUsagePresence = r.Evidence.UsagePresence
+	}
+	return result
+}
 
 func (s *OpenAIGatewayService) resolveOpenAIImageBackendPayloadModel(ctx context.Context, requestedModel string) string {
 	backendModel := "auto"

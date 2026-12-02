@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -100,6 +101,127 @@ func TestOpenAIImageTextRestoreStreamFallbackKeepsUsage(t *testing.T) {
 			require.NotContains(t, output, "event: "+errorEvent+"\n")
 			require.Contains(t, output, successEvent)
 			require.Contains(t, output, original.B64JSON)
+		})
+	}
+}
+
+func TestOpenAIImageUpscaleProbeStreamFallbackKeepsUsage(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	original := postprocessFixture(t, 16, 16)
+	for _, protocol := range []OpenAIImageProtocol{OpenAIImageProtocolImages, OpenAIImageProtocolResponses} {
+		for _, ready := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/ready_%t", protocol, ready), func(t *testing.T) {
+				var probes, posts atomic.Int32
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method == http.MethodGet {
+						probes.Add(1)
+						_, _ = fmt.Fprintf(w, `{"ready":%t,"text_restore":{"protocol":"flat-text-restore-v1","available":true,"ready":true}}`, ready)
+						return
+					}
+					posts.Add(1)
+					w.WriteHeader(http.StatusServiceUnavailable)
+				}))
+				defer server.Close()
+				service, _ := newUpscaleFixture(t, server.URL)
+				recorder := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(recorder)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/"+string(protocol), nil)
+				task := prepareImageUpscaleProbeTask(t, c.Request.Context(), service, protocol == OpenAIImageProtocolResponses, true)
+				task.Stream, task.Downstream, task.Model, task.PartialImages = true, protocol, "gpt-image-2", postprocessPartialImages(0)
+				// The upstream declaration is wrong; fallback delivery follows verified PNG bytes.
+				item := map[string]any{"type": "image_generation_call", "id": "ig_probe", "result": original.B64JSON, "output_format": "webp", "status": "completed"}
+				var events []string
+				if protocol == OpenAIImageProtocolResponses {
+					done := postprocessStreamEvent(t, map[string]any{"type": "response.output_item.done", "output_index": 0, "item": item})
+					events = []string{done, done, postprocessStreamEvent(t, map[string]any{"type": "response.completed", "response": map[string]any{"output": []any{item}, "usage": map[string]int{"input_tokens": 9, "output_tokens": 11}}})}
+				} else {
+					done := postprocessStreamEvent(t, map[string]any{"type": "image_generation.completed", "b64_json": original.B64JSON, "output_format": "webp"})
+					events = []string{done, done, postprocessStreamEvent(t, map[string]any{"type": "image_generation.completed", "usage": map[string]int{"input_tokens": 9, "output_tokens": 11}})}
+				}
+				resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("data: " + strings.Join(events, "\n\ndata: ") + "\n\ndata: [DONE]\n\n"))}
+				gateway := &OpenAIGatewayService{}
+				var usage OpenAIUsage
+				var err error
+				if protocol == OpenAIImageProtocolResponses {
+					var result *OpenAIImageResult
+					result, err = gateway.streamOpenAIImageResponsesToClient(c, resp, task, "gpt-image-2", "gpt-image-2", &Account{ID: 1}, time.Now(), NewFirstByteTracker(time.Now()), "https://upstream.test/responses")
+					require.NotNil(t, result)
+					require.True(t, result.ResponsesFinalUsageCaptured)
+					usage = result.Usage
+				} else {
+					native := &openAIImageNativeAttempt{task: task, result: &OpenAIImageResult{}}
+					usage, _, _, _, err = gateway.handleOpenAIImagesStreamingResponse(resp, c, time.Now(), task.ToImagesRequest(), &Account{ID: 1}, native)
+					require.False(t, native.safeToFailover)
+				}
+				require.NoError(t, err)
+				require.Equal(t, 9, usage.InputTokens)
+				require.Equal(t, 11, usage.OutputTokens)
+				require.EqualValues(t, 1, probes.Load())
+				if ready {
+					require.EqualValues(t, 1, posts.Load())
+				} else {
+					require.Zero(t, posts.Load())
+				}
+				require.Contains(t, recorder.Body.String(), original.B64JSON)
+				require.Contains(t, recorder.Body.String(), `"output_format":"png"`)
+				require.NotContains(t, recorder.Body.String(), `"output_format":"webp"`)
+				require.NotContains(t, recorder.Body.String(), "response.failed")
+				require.False(t, OpenAIImageStreamErrorCommunicated(c))
+			})
+		}
+	}
+}
+
+func TestOpenAIImagePostprocessStreamInvalidOriginalFails(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	valid := postprocessFixture(t, 16, 16)
+	data, err := base64.StdEncoding.DecodeString(valid.B64JSON)
+	require.NoError(t, err)
+	invalid := base64.StdEncoding.EncodeToString(data[:33])
+	for _, protocol := range []OpenAIImageProtocol{OpenAIImageProtocolImages, OpenAIImageProtocolResponses} {
+		t.Run(string(protocol), func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); w.WriteHeader(503) }))
+			defer server.Close()
+			service, _ := newUpscaleFixture(t, server.URL)
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/"+string(protocol), nil)
+			task := prepareImageUpscaleProbeTask(t, c.Request.Context(), service, protocol == OpenAIImageProtocolResponses, false)
+			task.Stream, task.Downstream, task.Model, task.PartialImages = true, protocol, "gpt-image-2", postprocessPartialImages(0)
+			item := map[string]any{"type": "image_generation_call", "id": "ig_invalid", "result": invalid, "output_format": "png", "status": "completed"}
+			var events []string
+			terminalType := "image_generation.completed"
+			if protocol == OpenAIImageProtocolResponses {
+				// Even an early added frame may carry a completed-looking, invalid source.
+				// Its payload must not escape before the later done frame rejects it.
+				added := postprocessStreamEvent(t, map[string]any{"type": "response.output_item.added", "output_index": 0, "item": item})
+				events = []string{added, postprocessStreamEvent(t, map[string]any{"type": "response.output_item.done", "output_index": 0, "item": item}), postprocessStreamEvent(t, map[string]any{"type": "response.completed", "response": map[string]any{"output": []any{item}, "usage": map[string]int{"input_tokens": 9, "output_tokens": 11}}})}
+				terminalType = "response.completed"
+			} else {
+				events = []string{postprocessStreamEvent(t, map[string]any{"type": "image_generation.completed", "b64_json": invalid, "output_format": "png"}), postprocessStreamEvent(t, map[string]any{"type": "image_generation.completed", "usage": map[string]int{"input_tokens": 9, "output_tokens": 11}})}
+			}
+			resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("data: " + strings.Join(events, "\n\ndata: ") + "\n\ndata: [DONE]\n\n"))}
+			gateway := &OpenAIGatewayService{}
+			var usage OpenAIUsage
+			var streamErr error
+			if protocol == OpenAIImageProtocolResponses {
+				var result *OpenAIImageResult
+				result, streamErr = gateway.streamOpenAIImageResponsesToClient(c, resp, task, "gpt-image-2", "gpt-image-2", &Account{ID: 1}, time.Now(), NewFirstByteTracker(time.Now()), "https://upstream.test/responses")
+				require.NotNil(t, result)
+				usage = result.Usage
+			} else {
+				native := &openAIImageNativeAttempt{task: task, result: &OpenAIImageResult{}}
+				usage, _, _, _, streamErr = gateway.handleOpenAIImagesStreamingResponse(resp, c, time.Now(), task.ToImagesRequest(), &Account{ID: 1}, native)
+				require.False(t, native.safeToFailover)
+			}
+			require.Error(t, task.imagePostProcessor.Err())
+			require.True(t, streamErr != nil || OpenAIImageStreamErrorCommunicated(c), "an invalid source must produce an error, not a successful fallback")
+			require.Equal(t, 9, usage.InputTokens)
+			require.Equal(t, 11, usage.OutputTokens)
+			require.Zero(t, calls.Load())
+			require.NotContains(t, recorder.Body.String(), invalid)
+			require.NotContains(t, recorder.Body.String(), "event: "+terminalType+"\n")
 		})
 	}
 }

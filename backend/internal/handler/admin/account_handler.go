@@ -1604,9 +1604,26 @@ func (h *AccountHandler) Delete(c *gin.Context) {
 
 // TestAccountRequest represents the request body for testing an account
 type TestAccountRequest struct {
-	ModelID string `json:"model_id"`
-	Prompt  string `json:"prompt"`
-	Mode    string `json:"mode"`
+	ModelID                       string                          `json:"model_id"`
+	Prompt                        string                          `json:"prompt"`
+	Mode                          string                          `json:"mode"`
+	ImageSize                     string                          `json:"image_size"`
+	GeminiAspectRatio             string                          `json:"gemini_aspect_ratio"`
+	GeminiImageSize               string                          `json:"gemini_image_size"`
+	ImageUpscale                  *bool                           `json:"image_upscale"`
+	ImageUpscaleSize              string                          `json:"image_upscale_size"`
+	ImageUpscaleQuality           string                          `json:"image_upscale_quality"`
+	ImageUpscaleModel             string                          `json:"image_upscale_model"`
+	ImageUpscaleTextRestore       *string                         `json:"image_upscale_text_restore"`
+	ImageUpscaleOriginal          *bool                           `json:"image_upscale_original"`
+	ImageUpscaleOutputFormat      *string                         `json:"image_upscale_output_format"`
+	ImageUpscaleOutputCompression *int                            `json:"image_upscale_output_compression"`
+	ImageUpscaleBackground        *string                         `json:"image_upscale_background"`
+	Quality                       string                          `json:"quality"`
+	OutputFormat                  string                          `json:"output_format"`
+	FrameCount                    *int                            `json:"frame_count"`
+	FrameDurationMS               *int                            `json:"frame_duration_ms"`
+	SVG                           *service.OpenAIImagesSVGOptions `json:"svg"`
 	// Optional media for Grok (and future) real generation tests.
 	// ImageDataURL / AudioDataURL are data:<mime>;base64,... payloads.
 	ImageDataURL  string                        `json:"image_data_url"`

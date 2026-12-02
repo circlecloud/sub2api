@@ -60,6 +60,7 @@ type OpenAIImageTask struct {
 	FrameCount                   *int
 	FrameDurationMS              *int
 	SVG                          *OpenAIImagesSVGOptions
+	svgPresent                   bool
 	MarkupImageURL               string
 	MarkupUpload                 *OpenAIImagesUpload
 	// ReasoningEffortRequestModel is the inbound model used only for group policy matching.
@@ -122,6 +123,8 @@ type OpenAIImageArtifact struct {
 	MIMEType          string
 	OutputFormat      string
 	RevisedPrompt     string
+	FrameCount        int   `json:"frame_count,omitempty"`
+	FrameDurationsMS  []int `json:"frame_durations_ms,omitempty"`
 	// Width and Height are decoded from downloaded artifact bytes for usage accounting.
 	Width  int `json:"-"`
 	Height int `json:"-"`
@@ -137,6 +140,7 @@ type openAIImageUsagePresence struct {
 
 type OpenAIImageResult struct {
 	measuredImageUsage            *OpenAIUsage
+	webBackendTextImage           bool
 	usagePresence                 openAIImageUsagePresence
 	Images                        []OpenAIImageArtifact
 	AssistantText                 string
@@ -327,6 +331,7 @@ func cloneOpenAIImageTask(task *OpenAIImageTask) *OpenAIImageTask {
 		FrameCount:                   cloneOpenAIImageIntPtr(task.FrameCount),
 		FrameDurationMS:              cloneOpenAIImageIntPtr(task.FrameDurationMS),
 		SVG:                          cloneOpenAIImagesSVGOptions(task.SVG),
+		svgPresent:                   task.svgPresent,
 		MarkupImageURL:               task.MarkupImageURL,
 		MarkupUpload:                 cloneOpenAIImagesUploadPtr(task.MarkupUpload),
 		ReasoningEffortRequestModel:  task.ReasoningEffortRequestModel,
@@ -426,6 +431,7 @@ func (task *OpenAIImageTask) ToImagesRequest() *OpenAIImagesRequest {
 		FrameCount:                   cloneOpenAIImageIntPtr(task.FrameCount),
 		FrameDurationMS:              cloneOpenAIImageIntPtr(task.FrameDurationMS),
 		SVG:                          cloneOpenAIImagesSVGOptions(task.SVG),
+		svgPresent:                   task.svgPresent,
 		MarkupImageURL:               strings.TrimSpace(task.MarkupImageURL),
 		MarkupUpload:                 cloneOpenAIImagesUploadPtr(task.MarkupUpload),
 		Background:                   strings.TrimSpace(task.Background),

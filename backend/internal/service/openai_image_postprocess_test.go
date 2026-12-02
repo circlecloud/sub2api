@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/png"
@@ -14,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -22,6 +25,615 @@ import (
 
 	"github.com/stretchr/testify/require"
 )
+
+// Existing dispatcher fixtures model a server without optional capability APIs.
+func postprocessLegacyProbe(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method == http.MethodGet && (r.URL.Path == "/readyz" || r.URL.Path == "/api/dashboard/config") {
+		w.WriteHeader(http.StatusNotFound)
+		return true
+	}
+	return false
+}
+
+func prepareImageUpscaleProbeTask(t *testing.T, ctx context.Context, service *ImageUpscaleService, original, textRestore bool) *OpenAIImageTask {
+	t.Helper()
+	task := &OpenAIImageTask{Size: "32x32", OutputFormat: "png"}
+	headers := http.Header{"X-Image-Upscale": {"true"}, "X-Image-Upscale-Original": {strconv.FormatBool(original)}}
+	if textRestore {
+		headers.Set("X-Image-Upscale-Text-Restore", "auto")
+	}
+	require.NoError(t, task.SetOpenAIImageUpscalePolicyHeaders(nil, headers))
+	require.NoError(t, (&OpenAIGatewayService{imageUpscaleService: service}).prepareOpenAIImagePostProcessor(ctx, nil, task))
+	require.NotNil(t, task.imagePostProcessor)
+	t.Cleanup(task.imagePostProcessor.Cancel)
+	return task
+}
+
+func TestOpenAIImageUpscaleProbeDecisions(t *testing.T) {
+	const capability = `{"protocol":"flat-text-restore-v1","available":true,"ready":true}`
+	for _, originalBytes := range []bool{false, true} {
+		for _, tc := range []struct {
+			name, ready, config                   string
+			readyStatus, configStatus, postStatus int
+			textRestore, fallback                 bool
+			configs                               int32
+		}{
+			{name: "ready", ready: `{"ready":true}`},
+			{name: "optional fields unknown", ready: `{}`},
+			{name: "legacy ready 404", readyStatus: 404},
+			{name: "legacy ready 404 text", readyStatus: 404, configStatus: 404, textRestore: true, configs: 1},
+			{name: "ready 404 dashboard text capability", readyStatus: 404, config: `{"text_restore":` + capability + `}`, textRestore: true, configs: 1},
+			{name: "ready 404 dashboard missing fields", readyStatus: 404, config: `{}`, textRestore: true, configs: 1},
+			{name: "ready 404 dashboard unavailable", readyStatus: 404, config: `{"text_restore":{"available":false}}`, textRestore: true, configs: 1, fallback: true},
+			{name: "ready 404 dashboard not ready", readyStatus: 404, config: `{"text_restore":{"ready":false}}`, textRestore: true, configs: 1, fallback: true},
+			{name: "inline text capability", ready: `{"ready":true,"text_restore":` + capability + `}`, textRestore: true},
+			{name: "dashboard text capability", ready: `{"ready":true}`, config: `{"text_restore":` + capability + `,"text_restore_recommended_client_seconds":1200}`, textRestore: true, configs: 1},
+			{name: "dashboard legacy", ready: `{"ready":true}`, configStatus: 404, textRestore: true, configs: 1},
+			{name: "dashboard missing fields", ready: `{}`, config: `{}`, textRestore: true, configs: 1},
+			{name: "not ready", ready: `{"ready":false}`, fallback: true},
+			{name: "ready unavailable", readyStatus: 503, fallback: true},
+			{name: "auth unauthorized", readyStatus: 401, fallback: true},
+			{name: "auth forbidden", readyStatus: 403, fallback: true},
+			{name: "redirect rejected", readyStatus: 302, fallback: true},
+			{name: "bad JSON", ready: `{`, fallback: true},
+			{name: "null document", ready: `null`, fallback: true},
+			{name: "array document", ready: `[]`, fallback: true},
+			{name: "bad ready type", ready: `{"ready":"true"}`, fallback: true},
+			{name: "null ready", ready: `{"ready":null}`, fallback: true},
+			{name: "response too large", ready: `{"padding":"` + strings.Repeat("x", 64<<10) + `"}`, fallback: true},
+			{name: "text not ready", ready: `{"ready":true,"text_restore":{"ready":false}}`, textRestore: true, fallback: true},
+			{name: "text unavailable", ready: `{"ready":true,"text_restore":{"available":false}}`, textRestore: true, fallback: true},
+			{name: "text protocol mismatch", ready: `{"text_restore":{"protocol":"other"}}`, textRestore: true, fallback: true},
+			{name: "bad text field", ready: `{"text_restore":{"ready":"yes"}}`, textRestore: true, fallback: true},
+			{name: "bad recommendation", ready: `{"text_restore_recommended_client_seconds":"1200"}`, textRestore: true, fallback: true},
+			{name: "dashboard bad JSON", ready: `{}`, config: `{`, textRestore: true, configs: 1, fallback: true},
+			{name: "dashboard auth", ready: `{}`, configStatus: 401, textRestore: true, configs: 1, fallback: true},
+			{name: "post failed", ready: `{"ready":true}`, postStatus: 503},
+			{name: "text post failed", ready: `{"text_restore":` + capability + `}`, textRestore: true, postStatus: 503},
+		} {
+			t.Run(fmt.Sprintf("bytes_%t/%s", originalBytes, tc.name), func(t *testing.T) {
+				input := postprocessFixture(t, 16, 16)
+				output := upscaleWebP(t, 32, 32)
+				var ready, configs, posts atomic.Int32
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					require.Equal(t, "Bearer test-only-key", r.Header.Get("Authorization"))
+					if r.Method == http.MethodGet {
+						require.Equal(t, "application/json", r.Header.Get("Accept"))
+						require.Equal(t, "no-cache, no-store", r.Header.Get("Cache-Control"))
+						status, body := tc.readyStatus, tc.ready
+						switch r.URL.Path {
+						case "/readyz":
+							ready.Add(1)
+						case "/api/dashboard/config":
+							configs.Add(1)
+							status, body = tc.configStatus, tc.config
+						default:
+							t.Errorf("unexpected probe path %s", r.URL.Path)
+						}
+						if status == http.StatusFound {
+							w.Header().Set("Location", "http://"+r.Host+"/redirect-target")
+						}
+						if status != 0 {
+							w.WriteHeader(status)
+						}
+						_, _ = io.WriteString(w, body)
+						return
+					}
+					posts.Add(1)
+					require.Equal(t, "/v1/upscale", r.URL.Path)
+					if tc.postStatus != 0 {
+						w.WriteHeader(tc.postStatus)
+						return
+					}
+					w.Header().Set("Content-Type", "image/webp")
+					if tc.textRestore {
+						w.Header().Set("X-Text-Restore-Status", "completed")
+					}
+					_, _ = w.Write(output)
+				}))
+				defer server.Close()
+				service, _ := newUpscaleFixture(t, server.URL)
+				task := prepareImageUpscaleProbeTask(t, context.Background(), service, originalBytes, tc.textRestore)
+				require.Zero(t, ready.Load(), "preparation is local only")
+				result := task.imagePostProcessor.Process(input)
+				if tc.fallback || tc.postStatus != 0 {
+					require.Equal(t, input, result, "fallback retains exact bytes, MIME and accounting dimensions")
+				} else {
+					require.NotEqual(t, input.B64JSON, result.B64JSON)
+					require.Equal(t, "32x32", result.outputSize)
+				}
+				require.EqualValues(t, 1, ready.Load())
+				require.Equal(t, tc.configs, configs.Load())
+				wantPosts := int32(1)
+				if tc.fallback {
+					wantPosts = 0
+				}
+				require.Equal(t, wantPosts, posts.Load())
+				require.Equal(t, result, task.imagePostProcessor.Process(input))
+				require.Equal(t, wantPosts, posts.Load(), "terminal aliases never regenerate or repeat POST")
+				require.NoError(t, task.imagePostProcessor.ctx.Err())
+				require.NoError(t, task.imagePostProcessor.Err(), "optional processing failures permit the verified original")
+			})
+		}
+	}
+}
+
+func TestOpenAIImageUpscaleProbeConcurrentRequestScope(t *testing.T) {
+	input := postprocessFixture(t, 16, 16)
+	inputData, err := base64.StdEncoding.DecodeString(input.B64JSON)
+	require.NoError(t, err)
+	output := upscaleWebP(t, 32, 32)
+	var ready, posts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			ready.Add(1)
+			_, _ = io.WriteString(w, `{"ready":true}`)
+			return
+		}
+		posts.Add(1)
+		w.Header().Set("Content-Type", "image/webp")
+		_, _ = w.Write(output)
+	}))
+	defer server.Close()
+	service, _ := newUpscaleFixture(t, server.URL)
+	for request := 0; request < 2; request++ {
+		task := prepareImageUpscaleProbeTask(t, context.Background(), service, false, false)
+		var workers sync.WaitGroup
+		errors := make(chan error, 8)
+		for i := 0; i < 8; i++ {
+			workers.Add(1)
+			go func(i int) {
+				defer workers.Done()
+				var err error
+				if i%2 == 0 {
+					_, err = task.imagePostProcessor.upscaleBytes(task.imagePostProcessor.ctx, inputData)
+				} else {
+					_, err = task.imagePostProcessor.upscale(task.imagePostProcessor.ctx, image.NewNRGBA(image.Rect(0, 0, 16, 16)), 32, 32)
+				}
+				errors <- err
+			}(i)
+		}
+		workers.Wait()
+		close(errors)
+		for err := range errors {
+			require.NoError(t, err)
+		}
+		require.EqualValues(t, request+1, ready.Load(), "one lazy probe shared by every image and transfer mode")
+		require.EqualValues(t, (request+1)*8, posts.Load())
+	}
+}
+
+func TestOpenAIImageUpscaleProbeMultiImage(t *testing.T) {
+	for _, originalBytes := range []bool{false, true} {
+		t.Run(fmt.Sprintf("bytes_%t", originalBytes), func(t *testing.T) {
+			output := upscaleWebP(t, 32, 32)
+			var probes, posts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					probes.Add(1)
+					_, _ = io.WriteString(w, `{"ready":true}`)
+					return
+				}
+				posts.Add(1)
+				w.Header().Set("Content-Type", "image/webp")
+				_, _ = w.Write(output)
+			}))
+			defer server.Close()
+			service, _ := newUpscaleFixture(t, server.URL)
+			task := prepareImageUpscaleProbeTask(t, context.Background(), service, originalBytes, false)
+			for edge := 13; edge <= 16; edge++ {
+				input := postprocessFixture(t, edge, edge)
+				result := task.imagePostProcessor.Process(input)
+				require.Equal(t, "32x32", result.outputSize)
+				require.Equal(t, edge, result.Width)
+				require.Equal(t, result, task.imagePostProcessor.Process(input))
+			}
+			require.EqualValues(t, 1, probes.Load())
+			require.EqualValues(t, 4, posts.Load())
+		})
+	}
+}
+
+func TestOpenAIImageUpscaleProbeSettingsSnapshot(t *testing.T) {
+	input := postprocessFixture(t, 16, 16)
+	var ready, posts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			ready.Add(1)
+			if r.Header.Get("Authorization") == "Bearer changed-key" {
+				w.WriteHeader(401)
+				return
+			}
+			_, _ = io.WriteString(w, `{"ready":true}`)
+			return
+		}
+		posts.Add(1)
+		w.WriteHeader(503)
+	}))
+	defer server.Close()
+	service, repo := newUpscaleFixture(t, server.URL)
+	first := prepareImageUpscaleProbeTask(t, context.Background(), service, true, false)
+	raw, err := repo.GetValue(context.Background(), settingKeyImageUpscale)
+	require.NoError(t, err)
+	require.NoError(t, repo.Set(context.Background(), settingKeyImageUpscale, strings.Replace(raw, "enc:test-only-key", "enc:changed-key", 1)))
+	second := prepareImageUpscaleProbeTask(t, context.Background(), service, true, false)
+	require.Equal(t, input, first.imagePostProcessor.Process(input))
+	require.Equal(t, input, second.imagePostProcessor.Process(input))
+	require.EqualValues(t, 2, ready.Load())
+	require.EqualValues(t, 1, posts.Load(), "each request uses its own configuration and readiness decision")
+}
+
+func TestOpenAIImageUpscaleProbeNetworkAndTimeoutFallback(t *testing.T) {
+	input := postprocessFixture(t, 16, 16)
+	for _, networkFailure := range []bool{false, true} {
+		t.Run(fmt.Sprintf("network_%t", networkFailure), func(t *testing.T) {
+			var posts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					posts.Add(1)
+					return
+				}
+				<-r.Context().Done()
+			}))
+			defer server.Close()
+			service, _ := newUpscaleFixture(t, server.URL)
+			task := prepareImageUpscaleProbeTask(t, context.Background(), service, true, false)
+			if networkFailure {
+				server.Close()
+			}
+			started := time.Now()
+			require.Equal(t, input, task.imagePostProcessor.Process(input))
+			require.Less(t, time.Since(started), 4*time.Second)
+			require.Zero(t, posts.Load())
+			require.NoError(t, task.imagePostProcessor.ctx.Err(), "probe child budget must not cancel generation")
+			require.NoError(t, task.imagePostProcessor.Err())
+		})
+	}
+}
+
+func TestOpenAIImageUpscaleProbeSharedByteBudget(t *testing.T) {
+	for _, legacyReady := range []bool{false, true} {
+		for _, total := range []int{64 << 10, (64 << 10) + 1} {
+			t.Run(fmt.Sprintf("legacy_%t/bytes_%d", legacyReady, total), func(t *testing.T) {
+				readyBody := `{"ready":true,"padding":"` + strings.Repeat("r", (32<<10)-len(`{"ready":true,"padding":""}`)) + `"}`
+				configPrefix := `{"text_restore":{"protocol":"flat-text-restore-v1","available":true,"ready":true},"padding":"`
+				configBody := configPrefix + strings.Repeat("c", total-len(readyBody)-len(configPrefix)-2) + `"}`
+				require.Equal(t, total, len(readyBody)+len(configBody))
+				require.Less(t, len(readyBody), 64<<10)
+				require.Less(t, len(configBody), 64<<10)
+				var probes, posts atomic.Int32
+				output := upscaleWebP(t, 32, 32)
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method == http.MethodGet {
+						probes.Add(1)
+						if r.URL.Path == "/readyz" {
+							if legacyReady {
+								w.WriteHeader(http.StatusNotFound)
+							}
+							_, _ = io.WriteString(w, readyBody)
+						} else {
+							require.Equal(t, "/api/dashboard/config", r.URL.Path)
+							_, _ = io.WriteString(w, configBody)
+						}
+						return
+					}
+					posts.Add(1)
+					w.Header().Set("Content-Type", "image/webp")
+					w.Header().Set("X-Text-Restore-Status", "completed")
+					_, _ = w.Write(output)
+				}))
+				defer server.Close()
+				service, _ := newUpscaleFixture(t, server.URL)
+				task := prepareImageUpscaleProbeTask(t, context.Background(), service, true, true)
+				input := postprocessFixture(t, 16, 16)
+				result := task.imagePostProcessor.Process(input)
+				require.EqualValues(t, 2, probes.Load())
+				if total == 64<<10 {
+					require.EqualValues(t, 1, posts.Load())
+					require.Equal(t, "32x32", result.outputSize)
+				} else {
+					require.Zero(t, posts.Load())
+					require.Equal(t, input, result)
+				}
+				require.NoError(t, task.imagePostProcessor.Err())
+			})
+		}
+	}
+}
+
+func TestOpenAIImageUpscaleProbeSharedBudget(t *testing.T) {
+	var probes, posts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			posts.Add(1)
+			return
+		}
+		probes.Add(1)
+		if r.URL.Path == "/readyz" {
+			timer := time.NewTimer(2 * time.Second)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case <-r.Context().Done():
+				return
+			}
+			_, _ = io.WriteString(w, `{"ready":true}`)
+			return
+		}
+		require.Equal(t, "/api/dashboard/config", r.URL.Path)
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	service, _ := newUpscaleFixture(t, server.URL)
+	task := prepareImageUpscaleProbeTask(t, context.Background(), service, true, true)
+	input := postprocessFixture(t, 16, 16)
+	started := time.Now()
+	require.Equal(t, input, task.imagePostProcessor.Process(input))
+	require.Less(t, time.Since(started), 4*time.Second, "the second optional GET does not renew the three-second probe clock")
+	require.EqualValues(t, 2, probes.Load())
+	require.Zero(t, posts.Load())
+	require.NoError(t, task.imagePostProcessor.ctx.Err())
+	require.NoError(t, task.imagePostProcessor.Err(), "optional processing failures permit the verified original")
+}
+
+func TestOpenAIImageUpscaleProbeParentCancellation(t *testing.T) {
+	for _, deadline := range []bool{false, true} {
+		t.Run(fmt.Sprintf("deadline_%t", deadline), func(t *testing.T) {
+			started := make(chan struct{})
+			var posts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					posts.Add(1)
+					return
+				}
+				close(started)
+				<-r.Context().Done()
+			}))
+			defer server.Close()
+			service, _ := newUpscaleFixture(t, server.URL)
+			ctx, cancel := context.WithCancel(context.Background())
+			if deadline {
+				cancel()
+				ctx, cancel = context.WithTimeout(context.Background(), 150*time.Millisecond)
+			}
+			defer cancel()
+			task := prepareImageUpscaleProbeTask(t, ctx, service, false, false)
+			done := make(chan struct{})
+			go func() { task.imagePostProcessor.Process(postprocessFixture(t, 16, 16)); close(done) }()
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				t.Fatal("probe did not begin")
+			}
+			if !deadline {
+				cancel()
+			}
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("probe ignored cancellation")
+			}
+			if deadline {
+				require.ErrorIs(t, task.imagePostProcessor.ctx.Err(), context.DeadlineExceeded)
+				require.ErrorIs(t, task.imagePostProcessor.Err(), context.DeadlineExceeded)
+			} else {
+				require.ErrorIs(t, task.imagePostProcessor.ctx.Err(), context.Canceled)
+				require.ErrorIs(t, task.imagePostProcessor.Err(), context.Canceled)
+			}
+			require.Zero(t, posts.Load())
+		})
+	}
+}
+
+func TestOpenAIImageUpscaleProbeCancellationDoesNotDeliverSuccess(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var posts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			posts.Add(1)
+			return
+		}
+		cancel()
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	service, _ := newUpscaleFixture(t, server.URL)
+	original := postprocessFixture(t, 16, 16)
+	response := `{"data":[{"b64_json":"` + original.B64JSON + `","output_format":"png"}],"usage":{"input_tokens":11,"output_tokens":22}}`
+	upstream := &httpUpstreamRecorder{resp: &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(response))}}
+	gateway := &OpenAIGatewayService{httpUpstream: upstream, imageUpscaleService: service}
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil).WithContext(ctx)
+	task := &OpenAIImageTask{Downstream: OpenAIImageProtocolImages, Model: "gpt-image-2", Prompt: "cat", Endpoint: openAIImagesGenerationsEndpoint, N: 1, Size: "32x32"}
+	require.NoError(t, task.SetOpenAIImageUpscalePolicy(nil, "true"))
+	result, err := gateway.ForwardOpenAIImageByRoute(ctx, c, testOpenAIImageImagesAPIKeyAccount(nil), task, OpenAIImageRoutePlan{Upstream: OpenAIImageProtocolImages, Downstream: OpenAIImageProtocolImages}, "")
+	require.ErrorIs(t, err, context.Canceled)
+	require.NotNil(t, result)
+	require.Equal(t, 22, result.Usage.OutputTokens)
+	require.True(t, result.ClientDisconnected)
+	require.Len(t, upstream.requests, 1)
+	require.Zero(t, posts.Load())
+	require.NotContains(t, recorder.Body.String(), original.B64JSON)
+}
+
+func TestOpenAIImagePostprocessFallbackVerifiedMIME(t *testing.T) {
+	for _, originalBytes := range []bool{false, true} {
+		t.Run(fmt.Sprintf("bytes_%t", originalBytes), func(t *testing.T) {
+			var probes, posts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					probes.Add(1)
+					_, _ = io.WriteString(w, `{"ready":false}`)
+					return
+				}
+				posts.Add(1)
+				w.WriteHeader(503)
+			}))
+			defer server.Close()
+			service, _ := newUpscaleFixture(t, server.URL)
+			task := prepareImageUpscaleProbeTask(t, context.Background(), service, originalBytes, false)
+			input := postprocessFixture(t, 16, 16)
+			input.OutputFormat, input.MIMEType = "webp", "image/webp"
+			input.Width, input.Height = 11, 22
+			previewed := false
+			result := task.imagePostProcessor.ProcessWithPreview(input, func(preview OpenAIImageArtifact) {
+				previewed = true
+				require.Equal(t, "png", preview.OutputFormat)
+				require.Equal(t, "image/png", preview.MIMEType)
+			})
+			require.True(t, previewed)
+			require.Equal(t, input.B64JSON, result.B64JSON)
+			require.Equal(t, "png", result.OutputFormat)
+			require.Equal(t, "image/png", result.MIMEType)
+			require.Equal(t, 11, result.Width)
+			require.Equal(t, 22, result.Height)
+			require.EqualValues(t, 1, probes.Load())
+			require.Zero(t, posts.Load())
+			require.NoError(t, task.imagePostProcessor.Err())
+		})
+	}
+}
+
+func TestOpenAIImagePostprocessTerminalOriginalValidation(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); w.WriteHeader(503) }))
+	defer server.Close()
+	service, _ := newUpscaleFixture(t, server.URL)
+	valid := postprocessFixture(t, 16, 16)
+	data, err := base64.StdEncoding.DecodeString(valid.B64JSON)
+	require.NoError(t, err)
+	header := func(width, height uint32) OpenAIImageArtifact {
+		payload := append([]byte(nil), data...)
+		binary.BigEndian.PutUint32(payload[16:20], width)
+		binary.BigEndian.PutUint32(payload[20:24], height)
+		binary.BigEndian.PutUint32(payload[29:33], crc32.ChecksumIEEE(payload[12:29]))
+		return OpenAIImageArtifact{B64JSON: base64.StdEncoding.EncodeToString(payload)}
+	}
+	for _, originalBytes := range []bool{false, true} {
+		for _, tc := range []struct {
+			name, code string
+			artifact   OpenAIImageArtifact
+		}{
+			{"missing", "original_missing", OpenAIImageArtifact{}},
+			{"invalid base64", "original_base64", OpenAIImageArtifact{B64JSON: "%%%"}},
+			{"invalid encoded file", "original_decode", OpenAIImageArtifact{B64JSON: base64.StdEncoding.EncodeToString([]byte("not an image"))}},
+			{"header only", "original_decode", OpenAIImageArtifact{B64JSON: base64.StdEncoding.EncodeToString(data[:33])}},
+			{"pixel cap before decode", "original_pixels", header(4097, 4097)},
+			{"edge cap before decode", "original_pixels", header(16385, 1)},
+			{"unsafe document", "original_decode", OpenAIImageArtifact{B64JSON: base64.StdEncoding.EncodeToString([]byte(`<svg><script>alert(1)</script></svg>`))}},
+		} {
+			t.Run(fmt.Sprintf("bytes_%t/%s", originalBytes, tc.name), func(t *testing.T) {
+				task := prepareImageUpscaleProbeTask(t, context.Background(), service, originalBytes, false)
+				var nilProcessor *openAIImagePostProcessor
+				require.NoError(t, nilProcessor.Err())
+				require.NoError(t, task.imagePostProcessor.Err())
+				previewed := false
+				task.imagePostProcessor.ProcessWithPreview(tc.artifact, func(OpenAIImageArtifact) { previewed = true })
+				var terminal *ImageUpscaleError
+				require.ErrorAs(t, task.imagePostProcessor.Err(), &terminal)
+				require.Equal(t, tc.code, terminal.Code)
+				require.False(t, previewed)
+				require.Zero(t, calls.Load())
+				// A terminal alias and later valid image cannot clear a failed source.
+				task.imagePostProcessor.Process(tc.artifact)
+				task.imagePostProcessor.Process(valid)
+				require.Same(t, terminal, task.imagePostProcessor.Err())
+				require.Zero(t, calls.Load())
+			})
+		}
+	}
+	t.Run("bounded original bytes", func(t *testing.T) {
+		task := prepareImageUpscaleProbeTask(t, context.Background(), service, true, false)
+		task.imagePostProcessor.Process(OpenAIImageArtifact{B64JSON: strings.Repeat("A", imageUpscaleMaxRequest*4/3+8)})
+		var terminal *ImageUpscaleError
+		require.ErrorAs(t, task.imagePostProcessor.Err(), &terminal)
+		require.Equal(t, "original_limit", terminal.Code)
+		require.Zero(t, calls.Load())
+	})
+	t.Run("source fetch failure is safe", func(t *testing.T) {
+		task := prepareImageUpscaleProbeTask(t, context.Background(), service, false, false)
+		task.imagePostProcessor.fetch = func(context.Context, string) (string, error) { return "", errors.New("credential-and-private-url") }
+		task.imagePostProcessor.Process(OpenAIImageArtifact{URL: "https://private.invalid/image"})
+		var terminal *ImageUpscaleError
+		require.ErrorAs(t, task.imagePostProcessor.Err(), &terminal)
+		require.Equal(t, "original_fetch", terminal.Code)
+		require.NotContains(t, terminal.Error(), "credential-and-private-url")
+		require.NotContains(t, terminal.Error(), "private.invalid")
+		require.Zero(t, calls.Load())
+	})
+}
+
+func TestOpenAIImagePostprocessInvalidOriginalOrchestrator(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	valid := postprocessFixture(t, 16, 16)
+	data, err := base64.StdEncoding.DecodeString(valid.B64JSON)
+	require.NoError(t, err)
+	invalid := base64.StdEncoding.EncodeToString(data[:33])
+	for _, protocol := range []OpenAIImageProtocol{OpenAIImageProtocolImages, OpenAIImageProtocolResponses} {
+		t.Run(string(protocol), func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); w.WriteHeader(503) }))
+			defer server.Close()
+			service, _ := newUpscaleFixture(t, server.URL)
+			response := `{"data":[{"b64_json":"` + invalid + `","output_format":"png"}],"usage":{"input_tokens":11,"output_tokens":22}}`
+			upstream := &httpUpstreamRecorder{resp: &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(response))}}
+			gateway := &OpenAIGatewayService{httpUpstream: upstream, imageUpscaleService: service}
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
+			task := &OpenAIImageTask{Downstream: protocol, Model: "gpt-image-2", Prompt: "cat", Endpoint: openAIImagesGenerationsEndpoint, N: 1, Size: "32x32"}
+			require.NoError(t, task.SetOpenAIImageUpscalePolicyHeaders(nil, http.Header{"X-Image-Upscale": {"true"}, "X-Image-Upscale-Original": {strconv.FormatBool(protocol == OpenAIImageProtocolResponses)}}))
+			result, err := gateway.ForwardOpenAIImageByRoute(context.Background(), c, testOpenAIImageImagesAPIKeyAccount(nil), task, OpenAIImageRoutePlan{Upstream: OpenAIImageProtocolImages, Downstream: protocol}, "")
+			var terminal *ImageUpscaleError
+			require.ErrorAs(t, err, &terminal)
+			require.Equal(t, "original_decode", terminal.Code)
+			require.NotNil(t, result)
+			require.Equal(t, 22, result.Usage.OutputTokens)
+			require.Len(t, upstream.requests, 1)
+			require.Zero(t, calls.Load())
+			require.NotContains(t, recorder.Body.String(), invalid)
+		})
+	}
+}
+
+func TestOpenAIImageUpscaleProbeSkippedInputs(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); w.WriteHeader(503) }))
+	defer server.Close()
+	service, _ := newUpscaleFixture(t, server.URL)
+	for _, tc := range []struct{ name, format, toggle, target string }{
+		{"disabled", "png", "false", "32x32"},
+		{"already satisfied", "png", "true", "16x16"},
+		{"local resize", "png", "true", "8x8"},
+		{"GIF", "gif", "true", "32x32"},
+		{"SVG", "svg", "true", "32x32"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := &OpenAIImageTask{Size: tc.target, OutputFormat: tc.format}
+			require.NoError(t, task.SetOpenAIImageUpscalePolicy(nil, tc.toggle))
+			require.NoError(t, (&OpenAIGatewayService{imageUpscaleService: service}).prepareOpenAIImagePostProcessor(context.Background(), nil, task))
+			defer task.imagePostProcessor.Cancel()
+			if task.imagePostProcessor != nil {
+				task.imagePostProcessor.Process(postprocessFixture(t, 16, 16))
+			}
+			require.Zero(t, calls.Load())
+		})
+	}
+	// Header-only PNG is not a valid source and must not reach a probe or preview.
+	input := postprocessFixture(t, 16, 16)
+	data, err := base64.StdEncoding.DecodeString(input.B64JSON)
+	require.NoError(t, err)
+	input.B64JSON = base64.StdEncoding.EncodeToString(data[:33])
+	task := prepareImageUpscaleProbeTask(t, context.Background(), service, true, false)
+	previewed := false
+	_, err = task.imagePostProcessor.process(input, func(OpenAIImageArtifact) { previewed = true })
+	require.Error(t, err)
+	require.False(t, previewed)
+	require.Zero(t, calls.Load())
+}
 
 func TestOpenAIImageTextRestoreDispatch(t *testing.T) {
 	for _, tc := range []struct {

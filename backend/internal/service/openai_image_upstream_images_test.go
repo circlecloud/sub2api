@@ -869,6 +869,81 @@ func TestForwardOpenAIImageToImages(t *testing.T) {
 	})
 }
 
+func TestForwardOpenAIImageToImagesResponsesFormats(t *testing.T) {
+	for _, test := range []struct {
+		name, format string
+		edit         bool
+	}{
+		{name: "GIF generation", format: "gif"},
+		{name: "GIF edit", format: "gif", edit: true},
+		{name: "SVG generation", format: "svg"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			options := `"output_format":"svg","svg":{"model":"author","reasoning":{"effort":"high"}}`
+			data := []byte(openAIImageSpecialFormatsSVGFixture)
+			if test.format == "gif" {
+				options = `"output_format":"gif","frame_count":9,"frame_duration_ms":200`
+				data = openAIImageSpecialFormatsGIF(t, 2)
+			}
+			input := `"draw"`
+			if test.edit {
+				input = `[{"role":"user","content":[{"type":"input_text","text":"animate"},{"type":"input_image","image_url":"data:image/png;base64,` + openAIImagesTestPNGBase64 + `"}]}]`
+			}
+			body := []byte(`{"model":"gpt-image-2","stream":true,"input":` + input + `,"tools":[{"type":"image_generation","partial_images":2,` + options + `}]}`)
+			task, err := ParseOpenAIResponsesImageTask(body)
+			require.NoError(t, err)
+			encoded := base64.StdEncoding.EncodeToString(data)
+			upstream := &httpUpstreamRecorder{resp: codexImageTestResponse(http.StatusOK, `{"output_format":"`+test.format+`","data":[{"b64_json":"`+encoded+`"}],"usage":{"input_tokens":3,"output_tokens":5}}`, "application/json")}
+			svc := &OpenAIGatewayService{httpUpstream: upstream}
+			account := testOpenAIImageImagesAPIKeyAccount(nil)
+			plan, err := PlanOpenAIImageRoute(OpenAIImageRoutePlanInput{Task: task, Account: account})
+			require.NoError(t, err)
+			require.Equal(t, OpenAIImageProtocolImages, plan.Upstream)
+			c, rec := newOpenAIImagesTestContext(t, body)
+			c.Request.URL.Path = openAIImageResponsesUpstreamEndpoint
+			result, err := svc.ForwardOpenAIImageByRoute(context.Background(), c, account, task, plan, "")
+			require.NoError(t, err)
+			require.Len(t, upstream.requests, 1)
+			if test.edit {
+				require.Equal(t, openAIImagesEditsEndpoint, upstream.lastReq.URL.Path)
+				request := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(upstream.lastBody))
+				request.Header.Set("Content-Type", upstream.lastReq.Header.Get("Content-Type"))
+				require.NoError(t, request.ParseMultipartForm(1<<20))
+				defer request.MultipartForm.RemoveAll()
+				require.Equal(t, "gif", request.FormValue("output_format"))
+				require.Equal(t, "9", request.FormValue("frame_count"))
+				require.Equal(t, "200", request.FormValue("frame_duration_ms"))
+				for _, field := range []string{"stream", "partial_images", "output_compression"} {
+					require.NotContains(t, request.MultipartForm.Value, field)
+				}
+			} else {
+				require.Equal(t, openAIImagesGenerationsEndpoint, upstream.lastReq.URL.Path)
+				require.Equal(t, test.format, gjson.GetBytes(upstream.lastBody, "output_format").String())
+				for _, field := range []string{"stream", "partial_images", "output_compression"} {
+					require.False(t, gjson.GetBytes(upstream.lastBody, field).Exists(), field)
+				}
+				if test.format == "svg" {
+					require.Equal(t, "author", gjson.GetBytes(upstream.lastBody, "svg.model").String())
+				}
+			}
+			require.Equal(t, 1, result.ImageCount)
+			var output string
+			for _, event := range parseOpenAIImageTestSSEEvents(rec.Body.String()) {
+				if event.Name == "response.output_item.done" {
+					output = gjson.Get(event.Data, "item.result").String()
+					require.Equal(t, test.format, gjson.Get(event.Data, "item.output_format").String())
+				}
+			}
+			require.Equal(t, encoded, output)
+			require.Equal(t, 3, result.Usage.InputTokens)
+			require.Equal(t, 5, result.Usage.OutputTokens)
+			require.Contains(t, rec.Body.String(), encoded)
+			require.Equal(t, 1, strings.Count(rec.Body.String(), "event: response.completed"))
+			require.NotContains(t, rec.Body.String(), "event: response.failed")
+		})
+	}
+}
+
 func TestForwardOpenAIImageToImages_ResponseFormat(t *testing.T) {
 	for _, tc := range []struct {
 		name           string

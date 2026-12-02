@@ -1,16 +1,31 @@
 package service
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"image"
+	"image/color"
+	"image/gif"
+	"image/png"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
+	"github.com/gin-gonic/gin"
+	"github.com/imroc/req/v3"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 type openAIRecordUsageLogRepoStub struct {
@@ -4223,6 +4238,412 @@ func TestOpenAIGatewayServiceRecordUsage_ImageBillingUsesSizeParameterTier(t *te
 			require.NotNil(t, usageRepo.lastLog)
 			require.InDelta(t, tc.wantCost, usageRepo.lastLog.TotalCost, 1e-12)
 			require.InDelta(t, tc.wantCost, usageRepo.lastLog.ActualCost, 1e-12)
+		})
+	}
+}
+
+const openAIRecordUsageSVG = `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="black"/></svg>`
+
+func openAIWebSVGRecordUsageTaskForTest(t *testing.T, svc *OpenAIGatewayService, protocol OpenAIImageProtocol, model, toolModel string, stream bool) (*OpenAIImageTask, *gin.Context, *httptest.ResponseRecorder) {
+	t.Helper()
+	body := map[string]any{"model": model, "output_format": "svg", "stream": stream}
+	endpoint := openAIImagesGenerationsEndpoint
+	switch protocol {
+	case OpenAIImageProtocolImages:
+		body["prompt"] = "draw a vector square"
+	case OpenAIImageProtocolResponses:
+		endpoint = "/v1/responses"
+		body["input"] = "draw a vector square"
+		tool := map[string]any{"type": "image_generation", "output_format": "svg"}
+		if toolModel != "" {
+			tool["model"] = toolModel
+		}
+		body["tools"] = []any{tool}
+		delete(body, "output_format")
+	case OpenAIImageProtocolChatCompletions:
+		endpoint = "/v1/chat/completions"
+		body["messages"] = []any{map[string]any{"role": "user", "content": "draw a vector square"}}
+		body["stream_options"] = map[string]any{"include_usage": true}
+	default:
+		t.Fatalf("unexpected image billing protocol %q", protocol)
+	}
+	encoded, err := json.Marshal(body)
+	require.NoError(t, err)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, endpoint, bytes.NewReader(encoded))
+	c.Request.Header.Set("Content-Type", "application/json")
+	var task *OpenAIImageTask
+	switch protocol {
+	case OpenAIImageProtocolImages:
+		var parsed *OpenAIImagesRequest
+		parsed, err = svc.ParseOpenAIImagesRequest(c, encoded)
+		require.NoError(t, err)
+		task, err = OpenAIImagesRequestToTask(parsed, encoded)
+	case OpenAIImageProtocolResponses:
+		task, err = ParseOpenAIResponsesImageTask(encoded)
+	case OpenAIImageProtocolChatCompletions:
+		task, err = ParseOpenAIChatCompletionsImageTask(encoded)
+	}
+	require.NoError(t, err)
+	return task, c, recorder
+}
+
+func mockOpenAIWebSVGRecordUsageForTest(t *testing.T, svc *OpenAIGatewayService, text string, usage map[string]any, artifacts ...OpenAIImageArtifact) *int {
+	t.Helper()
+	repo := newOpenAIImageBackendModelMappingRepoStub()
+	repo.values[SettingKeyOpenAIWebBackendModelMapping] = `{"default_model":"gpt-5.5","model_mapping":{"gpt-5.4":"gpt-5.5"}}`
+	svc.settingService = NewSettingService(repo, &config.Config{})
+	posts := new(int)
+	client := newOpenAIImageTestReqClient(t, func(r *http.Request) (*http.Response, error) {
+		switch r.URL.String() {
+		case openAIChatGPTStartURL:
+			return newOpenAIImageTestHTTPResponse(r, http.StatusOK, nil, nil), nil
+		case openAIChatGPTChatRequirementsURL:
+			return newOpenAIImageTestHTTPResponse(r, http.StatusOK, nil, []byte(`{"token":"chat-token","arkose":{"required":false},"proofofwork":{"required":false}}`)), nil
+		case openAIChatGPTConversationInitURL:
+			return newOpenAIImageTestHTTPResponse(r, http.StatusOK, nil, []byte(`{}`)), nil
+		case openAIChatGPTConversationPrepareURL, openAIChatGPTConversationURL:
+			payload, err := io.ReadAll(r.Body)
+			require.NoError(t, err)
+			require.Equal(t, "gpt-5.5", gjson.GetBytes(payload, "model").String())
+			if len(artifacts) == 0 {
+				require.False(t, gjson.GetBytes(payload, "system_hints").Exists())
+			}
+			if r.URL.String() == openAIChatGPTConversationPrepareURL {
+				return newOpenAIImageTestHTTPResponse(r, http.StatusOK, nil, []byte(`{"conduit_token":"conduit"}`)), nil
+			}
+			(*posts)++
+			userID := gjson.GetBytes(payload, "messages.0.id").String()
+			event := map[string]any{
+				"conversation_id": "conv_svg_usage", "parent_id": userID,
+				"message": map[string]any{
+					"id": "assistant_svg_usage", "author": map[string]any{"role": "assistant"}, "channel": "final", "end_turn": true,
+					"metadata": map[string]any{"model_slug": "gpt-5.6"},
+					"content":  map[string]any{"content_type": "text", "parts": []string{text}},
+				},
+			}
+			if len(artifacts) > 0 {
+				artifact := artifacts[0]
+				event["message"].(map[string]any)["content"] = map[string]any{
+					"content_type": "multimodal_text", "parts": []any{map[string]any{"b64_json": artifact.B64JSON, "mime_type": artifact.MIMEType}},
+				}
+			}
+			if usage != nil {
+				event["usage"] = usage
+			}
+			encoded, err := json.Marshal(event)
+			require.NoError(t, err)
+			// A repeated terminal snapshot must not add a second generation or usage charge.
+			sse := fmt.Sprintf("data: %s\n\ndata: %s\n\ndata: [DONE]\n\n", encoded, encoded)
+			return newOpenAIImageTestHTTPResponse(r, http.StatusOK, http.Header{"Content-Type": {"text/event-stream"}, "X-Request-Id": {"req_svg_usage"}}, []byte(sse)), nil
+		default:
+			t.Fatalf("unexpected SVG billing request %s %s", r.Method, r.URL.String())
+			return nil, fmt.Errorf("unexpected SVG billing request")
+		}
+	})
+	withOpenAIWebBackendAPIClientFactory(t, func(string) (*req.Client, error) { return client, nil })
+	return posts
+}
+
+func openAIWebSVGRecordUsageForTest() map[string]any {
+	return map[string]any{
+		"input_tokens": 100, "output_tokens": 8,
+		"input_tokens_details":  map[string]any{"text_tokens": 100, "cached_tokens": 13, "cache_write_tokens": 7},
+		"output_tokens_details": map[string]any{"text_tokens": 8},
+	}
+}
+
+func openAIWebSVGRecordUsageGroupForTest(mode BillingMode, model string) *Group {
+	enabled := true
+	return &Group{
+		ID: 195, RateMultiplier: 1.5, ImageCountBilling: true,
+		ImageRateIndependent: true, ImageRateMultiplier: 7, ImagePrice1K: floatPtr(9),
+		Extra: domain.GroupExtra{ImageTokenBillingEnabled: &enabled},
+		ModelPricing: []ChannelModelPricing{
+			{Models: []string{model}, BillingMode: mode,
+				InputPrice: floatPtr(2e-6), OutputPrice: floatPtr(5e-6), CacheReadPrice: floatPtr(0.25e-6), CacheWritePrice: floatPtr(3e-6),
+				ImageInputPrice: floatPtr(0.02), ImageOutputPrice: floatPtr(0.05), PerRequestPrice: floatPtr(0.03)},
+			{Models: []string{"*"}, BillingMode: BillingModeToken, InputPrice: floatPtr(0.5), OutputPrice: floatPtr(0.5)},
+		},
+	}
+}
+
+func TestOpenAIGatewayServiceRecordUsage_WebBackendSVGTextPricing(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		protocol                 OpenAIImageProtocol
+		model, toolModel, billed string
+	}{
+		{"images", OpenAIImageProtocolImages, "gpt-5.4", "", "gpt-5.4"},
+		{"responses_tool_model", OpenAIImageProtocolResponses, "gpt-5.6", "gpt-5.4", "gpt-5.4"},
+		{"responses_top_model", OpenAIImageProtocolResponses, "gpt-5.4", "", "gpt-5.4"},
+		{"chat", OpenAIImageProtocolChatCompletions, "gpt-5.4", "", "gpt-5.4"},
+		{"auto_uses_mapped_text_model", OpenAIImageProtocolImages, "auto", "", "gpt-5.5"},
+	} {
+		for _, stream := range []bool{false, true} {
+			for _, mode := range []BillingMode{BillingModeToken, BillingModePerRequest} {
+				t.Run(fmt.Sprintf("%s/stream_%t/%s", tc.name, stream, mode), func(t *testing.T) {
+					logs := &openAIRecordUsageLogRepoStub{inserted: true}
+					users := &openAIRecordUsageUserRepoStub{}
+					svc := newOpenAIRecordUsageServiceForTest(logs, users, &openAIRecordUsageSubRepoStub{}, nil)
+					svc.resolver = NewModelPricingResolver(nil, svc.billingService)
+					posts := mockOpenAIWebSVGRecordUsageForTest(t, svc, openAIRecordUsageSVG, openAIWebSVGRecordUsageForTest())
+					task, c, recorder := openAIWebSVGRecordUsageTaskForTest(t, svc, tc.protocol, tc.model, tc.toolModel, stream)
+					account := testOpenAIImageBackendAccount()
+					result, err := svc.ForwardOpenAIImageByRoute(c.Request.Context(), c, account, task, OpenAIImageRoutePlan{Upstream: OpenAIImageProtocolBackend, Downstream: tc.protocol}, "")
+					require.NoError(t, err)
+					require.NotNil(t, result)
+					require.Equal(t, 1, *posts)
+					require.Equal(t, 1, result.ImageCount)
+					require.Equal(t, tc.model, result.Model)
+					require.Equal(t, tc.billed, result.BillingModel)
+					require.Equal(t, "gpt-5.5", result.UpstreamModel)
+					require.Equal(t, "gpt-5.6", result.UpstreamResponseModel)
+					require.Equal(t, OpenAIUsage{InputTokens: 100, OutputTokens: 8, TextInputTokens: 100, TextOutputTokens: 8, CacheReadInputTokens: 13, CacheCreationInputTokens: 7}, result.Usage)
+					require.True(t, HasOpenAIWebBackendMeasuredUsage(result))
+					require.Contains(t, recorder.Body.String(), base64.StdEncoding.EncodeToString([]byte(openAIRecordUsageSVG)))
+					if stream {
+						require.Equal(t, 1, strings.Count(recorder.Body.String(), "data: [DONE]"))
+					}
+					group := openAIWebSVGRecordUsageGroupForTest(mode, tc.billed)
+					err = svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+						Result: result, APIKey: &APIKey{ID: 1950, GroupID: &group.ID, Group: group}, User: &User{ID: 1951}, Account: account,
+						ChannelUsageFields: ChannelUsageFields{OriginalModel: tc.model}, InboundEndpoint: c.Request.URL.Path, UpstreamEndpoint: result.UpstreamEndpoint,
+					})
+					require.NoError(t, err)
+					billing := svc.usageBillingRepo.(*openAIRecordUsageBillingRepoStub)
+					require.Equal(t, 1, billing.calls)
+					require.Equal(t, 1, logs.calls)
+					require.Equal(t, 1, users.deductCalls)
+					log := logs.lastLog
+					require.NotNil(t, log)
+					require.Equal(t, string(mode), *log.BillingMode)
+					require.Equal(t, 1, log.ImageCount)
+					require.Equal(t, 80, log.InputTokens)
+					require.Equal(t, 8, log.OutputTokens)
+					require.Equal(t, 13, log.CacheReadTokens)
+					require.Equal(t, 7, log.CacheCreationTokens)
+					require.Zero(t, log.ImageInputTokens)
+					require.Zero(t, log.ImageOutputTokens)
+					require.Zero(t, log.ImageInputCost)
+					require.Zero(t, log.ImageOutputCost)
+					require.Equal(t, tc.model, log.RequestedModel)
+					require.Equal(t, "gpt-5.5", *log.UpstreamModel)
+					require.Equal(t, "gpt-5.6", *log.UpstreamResponseModel)
+					require.InDelta(t, 1.5, log.RateMultiplier, 1e-12)
+					want := 80*2e-6 + 8*5e-6 + 13*0.25e-6 + 7*3e-6
+					if mode == BillingModePerRequest {
+						want = 0.03
+					} else {
+						require.InDelta(t, 80*2e-6, log.InputCost, 1e-12)
+						require.InDelta(t, 8*5e-6, log.OutputCost, 1e-12)
+						require.InDelta(t, 13*0.25e-6, log.CacheReadCost, 1e-12)
+						require.InDelta(t, 7*3e-6, log.CacheCreationCost, 1e-12)
+					}
+					require.InDelta(t, want, log.TotalCost, 1e-12)
+					settled := QuantizeUsageBillingAmount(want * 1.5)
+					require.Equal(t, settled, log.ActualCost)
+					require.Equal(t, settled, users.lastAmount)
+					require.Equal(t, settled, billing.lastCmd.ActualCost)
+				})
+			}
+		}
+	}
+}
+
+func TestOpenAIGatewayServiceRecordUsage_WebBackendSVGFailureUsage(t *testing.T) {
+	for _, protocol := range []OpenAIImageProtocol{OpenAIImageProtocolImages, OpenAIImageProtocolResponses, OpenAIImageProtocolChatCompletions} {
+		for _, measured := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/measured_%t", protocol, measured), func(t *testing.T) {
+				logs := &openAIRecordUsageLogRepoStub{inserted: true}
+				users := &openAIRecordUsageUserRepoStub{}
+				svc := newOpenAIRecordUsageServiceForTest(logs, users, &openAIRecordUsageSubRepoStub{}, nil)
+				svc.resolver = NewModelPricingResolver(nil, svc.billingService)
+				var usage map[string]any
+				if measured {
+					usage = openAIWebSVGRecordUsageForTest()
+				}
+				posts := mockOpenAIWebSVGRecordUsageForTest(t, svc, `<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`, usage)
+				task, c, _ := openAIWebSVGRecordUsageTaskForTest(t, svc, protocol, "gpt-5.4", "", false)
+				account := testOpenAIImageBackendAccount()
+				result, err := svc.ForwardOpenAIImageByRoute(c.Request.Context(), c, account, task, OpenAIImageRoutePlan{Upstream: OpenAIImageProtocolBackend, Downstream: protocol}, "")
+				require.Error(t, err)
+				require.NotNil(t, result, "the irreversible result prevents a new generation even without usage")
+				require.Equal(t, 1, *posts)
+				require.Zero(t, result.ImageCount)
+				require.False(t, result.BillableFailure)
+				require.Equal(t, "gpt-5.4", result.BillingModel)
+				require.Equal(t, measured, HasOpenAIWebBackendMeasuredUsage(result))
+				if !measured {
+					require.Equal(t, OpenAIUsage{}, result.Usage)
+					require.Zero(t, logs.calls)
+					require.Zero(t, svc.usageBillingRepo.(*openAIRecordUsageBillingRepoStub).calls)
+					require.Zero(t, users.deductCalls)
+					// Handlers must not submit this failure for per-request billing.
+					// A direct token-mode record below also remains a zero-cost fact.
+				}
+				group := openAIWebSVGRecordUsageGroupForTest(BillingModeToken, "gpt-5.4")
+				err = svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+					Result: result, APIKey: &APIKey{ID: 1960, GroupID: &group.ID, Group: group}, User: &User{ID: 1961}, Account: account,
+				})
+				require.NoError(t, err)
+				require.Equal(t, 1, svc.usageBillingRepo.(*openAIRecordUsageBillingRepoStub).calls)
+				require.Equal(t, 1, logs.calls)
+				require.Equal(t, string(BillingModeToken), *logs.lastLog.BillingMode)
+				require.Zero(t, logs.lastLog.ImageCount)
+				require.Zero(t, logs.lastLog.ImageInputTokens)
+				require.Zero(t, logs.lastLog.ImageOutputTokens)
+				require.Zero(t, logs.lastLog.ImageOutputCost)
+				if measured {
+					want := 80*2e-6 + 8*5e-6 + 13*0.25e-6 + 7*3e-6
+					require.Equal(t, 80, logs.lastLog.InputTokens)
+					require.Equal(t, 8, logs.lastLog.OutputTokens)
+					require.Equal(t, 13, logs.lastLog.CacheReadTokens)
+					require.Equal(t, 7, logs.lastLog.CacheCreationTokens)
+					require.InDelta(t, want, logs.lastLog.TotalCost, 1e-12)
+					require.Equal(t, QuantizeUsageBillingAmount(want*1.5), users.lastAmount)
+					require.Equal(t, 1, users.deductCalls)
+				} else {
+					require.Zero(t, logs.lastLog.TotalTokens())
+					require.Zero(t, logs.lastLog.TotalCost)
+					require.Zero(t, logs.lastLog.ActualCost)
+					require.Zero(t, users.deductCalls)
+				}
+			})
+		}
+	}
+}
+
+func openAIRecordUsagePNGForTest(t *testing.T) []byte {
+	t.Helper()
+	var encoded bytes.Buffer
+	require.NoError(t, png.Encode(&encoded, image.NewRGBA(image.Rect(0, 0, 2, 2))))
+	return encoded.Bytes()
+}
+
+func openAIRecordUsageAnimatedGIFForTest(t *testing.T) []byte {
+	t.Helper()
+	palette := color.Palette{color.Black, color.White}
+	first := image.NewPaletted(image.Rect(0, 0, 2, 2), palette)
+	second := image.NewPaletted(image.Rect(0, 0, 2, 2), palette)
+	second.SetColorIndex(1, 1, 1)
+	var animation bytes.Buffer
+	require.NoError(t, gif.EncodeAll(&animation, &gif.GIF{Image: []*image.Paletted{first, second}, Delay: []int{8, 12}}))
+	return animation.Bytes()
+}
+
+func TestOpenAIGatewayServiceRecordUsage_NativeImageFormatsKeepImagePricing(t *testing.T) {
+	animation := openAIRecordUsageAnimatedGIFForTest(t)
+	for _, format := range []string{"svg", "gif", "png"} {
+		for _, countBilling := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/count_%t", format, countBilling), func(t *testing.T) {
+				encoded := base64.StdEncoding.EncodeToString(openAIRecordUsagePNGForTest(t))
+				if format == "svg" {
+					encoded = base64.StdEncoding.EncodeToString([]byte(openAIRecordUsageSVG))
+				} else if format == "gif" {
+					encoded = base64.StdEncoding.EncodeToString(animation)
+				}
+				usage := openAIWebSVGRecordUsageForTest()
+				usage["input_tokens_details"].(map[string]any)["text_tokens"] = 80
+				usage["input_tokens_details"].(map[string]any)["image_tokens"] = 20
+				usage["output_tokens_details"] = map[string]any{"text_tokens": 0, "image_tokens": 8}
+				artifact := map[string]any{"b64_json": encoded}
+				if format == "svg" {
+					artifact["size"] = "16x16"
+				}
+				body, err := json.Marshal(map[string]any{"data": []any{artifact}, "usage": usage})
+				require.NoError(t, err)
+				upstream := &httpUpstreamRecorder{resp: &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}, "X-Request-Id": {"req_native_image_usage"}}, Body: io.NopCloser(bytes.NewReader(body))}}
+				logs := &openAIRecordUsageLogRepoStub{inserted: true}
+				users := &openAIRecordUsageUserRepoStub{}
+				svc := newOpenAIRecordUsageServiceForTest(logs, users, &openAIRecordUsageSubRepoStub{}, nil)
+				svc.httpUpstream = upstream
+				svc.resolver = NewModelPricingResolver(nil, svc.billingService)
+				recorder := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(recorder)
+				c.Request = httptest.NewRequest(http.MethodPost, openAIImagesGenerationsEndpoint, nil)
+				task := &OpenAIImageTask{Downstream: OpenAIImageProtocolImages, Model: "gpt-image-2", Prompt: "draw", N: 1, Size: "1024x1024", ExplicitSize: true, OutputFormat: format, ResponseFormat: "b64_json"}
+				account := testOpenAIImageImagesAPIKeyAccount(nil)
+				result, err := svc.ForwardOpenAIImageByRoute(c.Request.Context(), c, account, task, OpenAIImageRoutePlan{Upstream: OpenAIImageProtocolImages, Downstream: OpenAIImageProtocolImages}, "")
+				require.NoError(t, err)
+				require.NotNil(t, result)
+				require.Len(t, upstream.requests, 1)
+				require.Equal(t, 1, result.ImageCount)
+				require.True(t, hasTrustedImageTokenUsage(result))
+				require.False(t, HasOpenAIWebBackendMeasuredUsage(result))
+				require.Contains(t, recorder.Body.String(), encoded)
+				if format == "svg" {
+					require.Equal(t, []string{"16x16"}, result.ImageOutputSizes)
+				}
+				group := openAIWebSVGRecordUsageGroupForTest(BillingModeToken, "gpt-image-2")
+				group.ImageCountBilling = countBilling
+				err = svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+					Result: result, APIKey: &APIKey{ID: 1970, GroupID: &group.ID, Group: group}, User: &User{ID: 1971}, Account: account,
+				})
+				require.NoError(t, err)
+				require.Equal(t, 1, logs.calls)
+				require.Equal(t, 1, svc.usageBillingRepo.(*openAIRecordUsageBillingRepoStub).calls)
+				require.Equal(t, 1, users.deductCalls)
+				require.Equal(t, 1, logs.lastLog.ImageCount)
+				if countBilling {
+					require.Equal(t, ImageBillingSize1K, *logs.lastLog.ImageSize)
+					require.Equal(t, string(BillingModeImage), *logs.lastLog.BillingMode)
+					require.InDelta(t, 9, logs.lastLog.TotalCost, 1e-12)
+					require.InDelta(t, 9*7, users.lastAmount, 1e-12)
+				} else {
+					// The existing cache allocator removes reads from text first,
+					// then reconciles cache writes against the image input bucket.
+					require.Equal(t, 67, logs.lastLog.TextInputTokens)
+					require.Equal(t, 13, logs.lastLog.ImageInputTokens)
+					want := 67*2e-6 + 13*0.02 + 8*0.05 + 13*0.25e-6 + 7*3e-6
+					require.Equal(t, string(BillingModeToken), *logs.lastLog.BillingMode)
+					require.InDelta(t, want, logs.lastLog.TotalCost, 1e-12)
+					require.Greater(t, logs.lastLog.ImageInputCost, float64(0))
+					require.Greater(t, logs.lastLog.ImageOutputCost, float64(0))
+					require.Equal(t, QuantizeUsageBillingAmount(want*1.5), users.lastAmount)
+				}
+			})
+		}
+	}
+}
+
+func TestOpenAIGatewayServiceRecordUsage_WebBackendRasterFormatsKeepImagePricing(t *testing.T) {
+	for _, format := range []string{"gif", "png"} {
+		t.Run(format, func(t *testing.T) {
+			encoded := base64.StdEncoding.EncodeToString(openAIRecordUsagePNGForTest(t))
+			if format == "gif" {
+				encoded = base64.StdEncoding.EncodeToString(openAIRecordUsageAnimatedGIFForTest(t))
+			}
+			logs := &openAIRecordUsageLogRepoStub{inserted: true}
+			users := &openAIRecordUsageUserRepoStub{}
+			svc := newOpenAIRecordUsageServiceForTest(logs, users, &openAIRecordUsageSubRepoStub{}, nil)
+			svc.resolver = NewModelPricingResolver(nil, svc.billingService)
+			posts := mockOpenAIWebSVGRecordUsageForTest(t, svc, "", openAIWebSVGRecordUsageForTest(), OpenAIImageArtifact{B64JSON: encoded, MIMEType: "image/" + format})
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, openAIImagesGenerationsEndpoint, nil)
+			task := &OpenAIImageTask{Downstream: OpenAIImageProtocolImages, Model: "gpt-image-2", Prompt: "draw", N: 1, OutputFormat: format, ResponseFormat: "b64_json"}
+			account := testOpenAIImageBackendAccount()
+			result, err := svc.ForwardOpenAIImageByRoute(c.Request.Context(), c, account, task, OpenAIImageRoutePlan{Upstream: OpenAIImageProtocolBackend, Downstream: OpenAIImageProtocolImages}, "")
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.Equal(t, 1, *posts)
+			require.Equal(t, 1, result.ImageCount)
+			require.Contains(t, recorder.Body.String(), encoded)
+			group := openAIWebSVGRecordUsageGroupForTest(BillingModeToken, "gpt-image-2")
+			group.ImageCountBilling = false
+			err = svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+				Result: result, APIKey: &APIKey{ID: 1980, GroupID: &group.ID, Group: group}, User: &User{ID: 1981}, Account: account,
+			})
+			require.NoError(t, err)
+			require.Equal(t, 1, logs.calls)
+			require.Equal(t, 1, svc.usageBillingRepo.(*openAIRecordUsageBillingRepoStub).calls)
+			require.Equal(t, 1, users.deductCalls)
+			require.Equal(t, 1, logs.lastLog.ImageCount)
+			require.Equal(t, string(BillingModeImage), *logs.lastLog.BillingMode)
+			require.InDelta(t, 9, logs.lastLog.TotalCost, 1e-12)
+			require.InDelta(t, 9*7, users.lastAmount, 1e-12)
 		})
 	}
 }

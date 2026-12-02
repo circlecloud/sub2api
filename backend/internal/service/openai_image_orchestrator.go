@@ -208,6 +208,9 @@ func (s *OpenAIGatewayService) ForwardOpenAIImageByRoute(
 	if task == nil {
 		return nil, fmt.Errorf("openai image task is required")
 	}
+	if openAIImageTaskUsesSeparateToolModel(task) {
+		channelMappedModel = ""
+	}
 	if _, active := openAIImageSizeRoutingFromContext(ctx); active || openAIImageHTTPSizeAdmission(ctx) || openAIImageSizePolicyProbe(ctx) {
 		local := cloneOpenAIImageTask(task)
 		if strings.TrimSpace(channelMappedModel) != "" {
@@ -311,6 +314,9 @@ func (s *OpenAIGatewayService) ForwardOpenAIImageByRoute(
 		return nil, fmt.Errorf("openai image upstream returned no result")
 	}
 	applyFireFlyAttemptTimingToImageResult(result, fireFlyTiming)
+	if result.UpstreamProtocol != OpenAIImageProtocolBackend {
+		applyOpenAIImageTokenUsageFallback(&effectiveTask, result)
+	}
 	// 流式透传已完成，跳过 egress 和 object storage
 	if result.StreamedDirect {
 		return openAIImageResultToForwardResult(&effectiveTask, result), nil
@@ -335,6 +341,9 @@ func (s *OpenAIGatewayService) ForwardOpenAIImageByRoute(
 			result.StreamIncomplete = effectiveTask.Stream
 			result.StreamEndReason = OpenAIImageStreamEndReasonClientDisconnected
 			return openAIImageResultToForwardResult(&effectiveTask, result), cancelErr
+		}
+		if postErr := effectiveTask.imagePostProcessor.Err(); postErr != nil {
+			return openAIImageResultToForwardResult(&effectiveTask, result), postErr
 		}
 	}
 	if shouldMaterializeOpenAIImageForObjectStorage(finalDownstream, &effectiveTask) && s.openAIChatImageObjectStorage != nil {
@@ -882,6 +891,7 @@ func openAIImageResultToForwardResult(task *OpenAIImageTask, result *OpenAIImage
 		ResponseID:                    strings.TrimSpace(result.ResponseID),
 		Usage:                         result.Usage,
 		measuredImageUsage:            result.measuredImageUsage,
+		webBackendTextImage:           result.webBackendTextImage,
 		imageUsagePresence:            result.usagePresence,
 		Model:                         model,
 		UpstreamModel:                 strings.TrimSpace(result.UpstreamModel),

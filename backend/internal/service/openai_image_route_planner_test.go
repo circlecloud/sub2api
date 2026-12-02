@@ -723,6 +723,105 @@ func TestPlanOpenAIImagesRouteAPIKeyEndpointCapability(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestPlanOpenAIImageRouteNativeFormats(t *testing.T) {
+	for _, format := range []string{"gif", "svg"} {
+		for _, test := range []struct {
+			name    string
+			account *Account
+			wantErr bool
+		}{
+			{name: "api native", account: testAccountImageModeAPIKey([]any{"images_generations"})},
+			{name: "api responses", account: testAccountImageModeAPIKey([]any{"chat_completions"}), wantErr: true},
+			{name: "seedream", account: testAccountImageModeAPIKey([]any{"seedream"}), wantErr: true},
+			{name: "oauth native", account: testAccountImageModeOAuth("plus")},
+			{name: "oauth backend", account: testAccountImageModeOAuth("free"), wantErr: format == "svg"},
+			{name: "firefly", account: testOpenAIImageRoutePlannerFireFlyAccount(7), wantErr: true},
+			{name: "excel", account: excelImageAccountFixture(), wantErr: true},
+		} {
+			t.Run(format+"/"+test.name, func(t *testing.T) {
+				task := &OpenAIImageTask{Downstream: OpenAIImageProtocolImages, Endpoint: openAIImagesGenerationsEndpoint, Model: "gpt-image-2", Prompt: "draw", N: 1, OutputFormat: format}
+				plan, err := PlanOpenAIImageRoute(OpenAIImageRoutePlanInput{Task: task, Account: test.account})
+				if test.wantErr {
+					require.Error(t, err)
+				} else {
+					require.NoError(t, err)
+					if test.name == "oauth backend" {
+						require.Equal(t, OpenAIImageProtocolBackend, plan.Upstream)
+					} else {
+						require.Equal(t, OpenAIImageProtocolImages, plan.Upstream)
+					}
+				}
+				require.Equal(t, format, task.OutputFormat)
+			})
+		}
+		account := testAccountImageModeAPIKey([]any{"images_generations"})
+		account.Credentials["model_mapping"] = map[string]any{"paint": "gpt-image-2.6-flare"}
+		task := &OpenAIImageTask{Downstream: OpenAIImageProtocolImages, Endpoint: openAIImagesGenerationsEndpoint, Model: "paint", Prompt: "draw", N: 1, OutputFormat: format}
+		_, err := PlanOpenAIImageRoute(OpenAIImageRoutePlanInput{Task: task, Account: account})
+		require.NoError(t, err)
+		task.Model = "gemini-3-pro-image"
+		_, err = PlanOpenAIImageRoute(OpenAIImageRoutePlanInput{Task: task, Account: account})
+		require.NoError(t, err)
+	}
+}
+
+func TestPlanOpenAIImageRouteResponsesWebFormats(t *testing.T) {
+	for _, test := range []struct {
+		name, model, format string
+		account             *Account
+		frames, duration    *int
+		author              *OpenAIImagesSVGOptions
+		want                OpenAIImageProtocol
+	}{
+		{name: "API GIF", model: "gpt-image-2", format: "gif", account: testAccountImageModeAPIKey([]any{"images_generations"}), want: OpenAIImageProtocolImages},
+		{name: "API native SVG", model: "gpt-image-2", format: "svg", author: &OpenAIImagesSVGOptions{Model: "author"}, account: testAccountImageModeAPIKey([]any{"images_generations"}), want: OpenAIImageProtocolImages},
+		{name: "paid OAuth GIF", model: "gpt-image-2", format: "gif", account: testAccountImageModeOAuth("plus"), want: OpenAIImageProtocolImages},
+		{name: "paid OAuth SVG", model: "gpt-image-2", format: "svg", account: testAccountImageModeOAuth("plus"), want: OpenAIImageProtocolImages},
+		{name: "Web GIF maximum", model: "gpt-image-2", format: "gif", account: testAccountImageModeOAuth("free"), frames: new(120), duration: new(10000), want: OpenAIImageProtocolBackend},
+		{name: "Web SVG auto", model: "auto", format: "svg", account: testAccountImageModeOAuth("free"), want: OpenAIImageProtocolBackend},
+		{name: "Web SVG text", model: "gpt-5", format: "svg", account: testAccountImageModeOAuth("free"), want: OpenAIImageProtocolBackend},
+		{name: "Responses only", model: "gpt-image-2", format: "gif", account: testAccountImageModeAPIKey([]any{"chat_completions"})},
+		{name: "OAuth incompatible native model", model: "gpt-image-1", format: "gif", account: testAccountImageModeOAuth("plus")},
+		{name: "Web SVG image model", model: "gpt-image-2", format: "svg", account: testAccountImageModeOAuth("free")},
+		{name: "Web SVG native author", model: "gpt-image-2", format: "svg", account: testAccountImageModeOAuth("free"), author: &OpenAIImagesSVGOptions{Model: "author"}},
+		{name: "API text SVG", model: "gpt-5", format: "svg", account: testAccountImageModeAPIKey([]any{"images_generations"})},
+		{name: "Seedream", model: "gpt-image-2", format: "gif", account: testAccountImageModeAPIKey([]any{"seedream"})},
+		{name: "Excel", model: "gpt-image-2", format: "gif", account: excelImageAccountFixture()},
+		{name: "Firefly", model: "gpt-image-2", format: "svg", account: testOpenAIImageRoutePlannerFireFlyAccount(7)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			task := &OpenAIImageTask{Downstream: OpenAIImageProtocolResponses, Model: test.model, RequestModel: test.model, ExplicitModel: true, Prompt: "draw", N: 1, OutputFormat: test.format, FrameCount: test.frames, FrameDurationMS: test.duration, SVG: test.author, Endpoint: openAIImagesGenerationsEndpoint}
+			require.NoError(t, normalizeOpenAIImageTaskReferenceValues(task))
+			before := *task
+			plan, err := PlanOpenAIImageRoute(OpenAIImageRoutePlanInput{Task: task, Account: test.account})
+			if test.want == "" {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, OpenAIImageProtocolResponses, plan.Downstream)
+				require.Equal(t, test.want, plan.Upstream)
+			}
+			require.Equal(t, &before, task)
+		})
+	}
+	t.Run("disabled WebBackend", func(t *testing.T) {
+		account := testAccountImageModeOAuth("free")
+		account.Extra[openAIOAuthWebBackendEnabledExtraKey] = false
+		task := &OpenAIImageTask{Downstream: OpenAIImageProtocolResponses, Model: "auto", ExplicitModel: true, OutputFormat: "svg", Prompt: "draw", N: 1}
+		_, err := PlanOpenAIImageRoute(OpenAIImageRoutePlanInput{Task: task, Account: account})
+		require.ErrorContains(t, err, "disabled")
+	})
+	t.Run("mapped native SVG author remains native", func(t *testing.T) {
+		account := testAccountImageModeAPIKey([]any{"images_generations"})
+		account.Credentials["model_mapping"] = map[string]any{"paint": "gpt-image-2.6-flare"}
+		task := &OpenAIImageTask{Downstream: OpenAIImageProtocolResponses, Model: "paint", RequestModel: "paint", ExplicitModel: true, OutputFormat: "svg", Prompt: "draw", N: 1, Endpoint: openAIImagesGenerationsEndpoint}
+		plan, err := PlanOpenAIImageRoute(OpenAIImageRoutePlanInput{Task: task, Account: account})
+		require.NoError(t, err)
+		require.Equal(t, OpenAIImageProtocolImages, plan.Upstream)
+		require.Equal(t, "paint", task.RequestModel)
+	})
+}
+
 func TestAccountInterfaceCompat_FireFlyImageCapability(t *testing.T) {
 	account := testOpenAIImageRoutePlannerFireFlyAccount(7)
 

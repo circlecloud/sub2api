@@ -7,6 +7,48 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestParseOpenAIChatCompletionsWebFormats(t *testing.T) {
+	gifTask, err := ParseOpenAIChatCompletionsImageTask([]byte(`{"model":"gpt-image-2","messages":[{"role":"user","content":"animate"}],"output_format":"gif","frame_count":120,"frame_duration_ms":10000,"stream":true}`))
+	require.NoError(t, err)
+	require.Equal(t, new(120), gifTask.FrameCount)
+	require.Equal(t, new(10000), gifTask.FrameDurationMS)
+	require.True(t, gifTask.Stream)
+	for _, model := range []string{"auto", "gpt-5"} {
+		body := []byte(`{"model":"` + model + `","messages":[{"role":"user","content":[{"type":"text","text":"draw a vector icon"},{"type":"image_url","image_url":"data:image/png;base64,` + openAIImagesTestPNGBase64 + `"}]}],"output_format":"svg"}`)
+		require.True(t, IsOpenAIWebBackendSVGRequest(body))
+		task, err := ParseOpenAIChatCompletionsImageTask(body)
+		require.NoError(t, err)
+		require.True(t, IsOpenAIWebBackendSVGTask(task))
+		require.Equal(t, model, task.Model)
+		require.Equal(t, openAIImagesEditsEndpoint, task.Endpoint)
+		require.Len(t, task.InputImageURLs, 1)
+		plan, err := PlanOpenAIImageRoute(OpenAIImageRoutePlanInput{Task: task, Account: testAccountImageModeOAuth("free")})
+		require.NoError(t, err)
+		require.Equal(t, OpenAIImageProtocolBackend, plan.Upstream)
+	}
+	body := []byte(`{"model":"gpt-5","messages":[{"role":"user","content":"draw"}],"output_format":"svg","svg":{"model":"author"}}`)
+	require.True(t, IsOpenAIWebBackendSVGRequest(body))
+	task, err := ParseOpenAIChatCompletionsImageTask(body)
+	require.NoError(t, err)
+	require.True(t, IsOpenAIWebBackendSVGTask(task))
+	require.Equal(t, &OpenAIImagesSVGOptions{Model: "author"}, task.SVG)
+	prepared, err := PrepareOpenAIImageBackendRouteTask(task)
+	require.ErrorContains(t, err, "native Images")
+	require.Nil(t, prepared)
+	require.Equal(t, &OpenAIImagesSVGOptions{Model: "author"}, task.SVG)
+
+	for _, extension := range []string{"", `,"output_format":"png"`, `,"output_format":"gif"`} {
+		body := []byte(`{"model":"gpt-5","messages":[{"role":"user","content":"draw"}]` + extension + `}`)
+		require.False(t, IsOpenAIWebBackendSVGRequest(body))
+		_, err := ParseOpenAIChatCompletionsImageTask(body)
+		require.Error(t, err)
+	}
+	for _, field := range []string{`"frame_count":true`, `"frame_count":2.5`, `"frame_duration_ms":"200"`} {
+		_, err := ParseOpenAIChatCompletionsImageTask([]byte(`{"model":"gpt-image-2","messages":[{"role":"user","content":"animate"}],"output_format":"gif",` + field + `}`))
+		require.Error(t, err)
+	}
+}
+
 func TestParseOpenAIChatCompletionsImageTask(t *testing.T) {
 	t.Run("parses API易 text prompt", func(t *testing.T) {
 		body := []byte(`{"model":"gpt-image-2-all","messages":[{"role":"user","content":"画一只橘猫"}],"stream":false,"n":2,"size":"1024x1024","response_format":"url"}`)

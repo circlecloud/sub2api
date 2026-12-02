@@ -13,6 +13,7 @@ import (
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 	"go.uber.org/zap"
 )
 
@@ -107,6 +108,36 @@ func (h *OpenAIGatewayHandler) prepareResponsesImageTask(c *gin.Context, apiKey 
 		return nil, err
 	}
 	return task, nil
+}
+
+func responsesImageToolModel(task *service.OpenAIImageTask) string {
+	if task != nil {
+		for _, tool := range gjson.GetBytes(task.Body, "tools").Array() {
+			if tool.Get("type").String() == "image_generation" {
+				return strings.TrimSpace(tool.Get("model").String())
+			}
+		}
+	}
+	return ""
+}
+
+func (h *OpenAIGatewayHandler) prepareResponsesImageToolModel(c *gin.Context, apiKey *service.APIKey, task *service.OpenAIImageTask) error {
+	model := responsesImageToolModel(task)
+	if apiKey == nil || task == nil || model == "" || model == task.Model || !service.IsOpenAIImageSpecialFormatRequest(task.Body) {
+		return nil
+	}
+	if apiKey.ModelAllowlist != nil && apiKey.ModelAllowlist.Enabled && !apiKey.ModelAllowlist.Allows(model) {
+		return fmt.Errorf("model %q is not available for this API key", model)
+	}
+	if apiKey.Group != nil && apiKey.Group.ModelAllowlistEnabled() && !apiKey.Group.ModelAllowlist.Allows(model) {
+		return service.ErrGroupModelNotSupported
+	}
+	task.RequestModel = model
+	mapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, model)
+	if mapped := strings.TrimSpace(mapping.MappedModel); mapping.Mapped && mapped != "" {
+		task.RequestModel = mapped
+	}
+	return nil
 }
 
 // withOpenAIImageGenerationToolContext records the request's image tool mode.
