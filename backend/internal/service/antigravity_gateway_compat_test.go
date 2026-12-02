@@ -1263,6 +1263,10 @@ func TestAntigravityCompatChatStreamMapsToolCallAndUsage(t *testing.T) {
 }
 
 func TestAntigravityCompatFirstEventTimeoutTriggersFailover(t *testing.T) {
+	synctest.Test(t, runAntigravityCompatFirstEventTimeoutTriggersFailover)
+}
+
+func runAntigravityCompatFirstEventTimeoutTriggersFailover(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	svc := newAntigravityCompatService(
 		config.GatewayConfig{MaxLineSize: defaultMaxLineSize, StreamDataIntervalTimeout: 1},
@@ -1270,6 +1274,7 @@ func TestAntigravityCompatFirstEventTimeoutTriggersFailover(t *testing.T) {
 	)
 	c, recorder := newAntigravityCompatContext(http.MethodPost, "/v1/chat/completions", nil)
 	reader, writer := io.Pipe()
+	defer func() { _ = writer.Close(); _ = reader.Close() }()
 	resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: reader}
 	type outcome struct {
 		result *antigravityStreamResult
@@ -1346,6 +1351,10 @@ func TestAntigravityCompatStreamErrorCommitsSingleTerminalFrame(t *testing.T) {
 }
 
 func TestAntigravityCompatKeepaliveAfterFirstEvent(t *testing.T) {
+	synctest.Test(t, runAntigravityCompatKeepaliveAfterFirstEvent)
+}
+
+func runAntigravityCompatKeepaliveAfterFirstEvent(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	svc := newAntigravityCompatService(
 		config.GatewayConfig{MaxLineSize: defaultMaxLineSize, StreamKeepaliveInterval: 1},
@@ -1353,6 +1362,7 @@ func TestAntigravityCompatKeepaliveAfterFirstEvent(t *testing.T) {
 	)
 	c, recorder := newAntigravityCompatContext(http.MethodPost, "/v1/responses", nil)
 	reader, writer := io.Pipe()
+	defer func() { _ = writer.Close(); _ = reader.Close() }()
 	resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: reader}
 	done := make(chan error, 1)
 

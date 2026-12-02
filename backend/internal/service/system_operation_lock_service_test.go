@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -38,31 +39,33 @@ func TestSystemOperationLockService_AcquireBusyAndRelease(t *testing.T) {
 }
 
 func TestSystemOperationLockService_RenewLease(t *testing.T) {
-	repo := newInMemoryIdempotencyRepo()
-	svc := NewSystemOperationLockService(repo, IdempotencyConfig{
-		SystemOperationTTL: 5 * time.Second,
-		ProcessingTimeout:  1200 * time.Millisecond,
+	synctest.Test(t, func(t *testing.T) {
+		repo := newInMemoryIdempotencyRepo()
+		svc := NewSystemOperationLockService(repo, IdempotencyConfig{
+			SystemOperationTTL: 5 * time.Second,
+			ProcessingTimeout:  1200 * time.Millisecond,
+		})
+
+		lock, err := svc.Acquire(context.Background(), "op-renew")
+		require.NoError(t, err)
+		require.NotNil(t, lock)
+		defer func() {
+			_ = svc.Release(context.Background(), lock, true, "")
+		}()
+
+		keyHash := HashIdempotencyKey(systemOperationLockKey)
+		initial, _ := repo.GetByScopeAndKeyHash(context.Background(), systemOperationLockScope, keyHash)
+		require.NotNil(t, initial)
+		require.NotNil(t, initial.LockedUntil)
+		initialLockedUntil := *initial.LockedUntil
+
+		time.Sleep(1500 * time.Millisecond)
+
+		updated, _ := repo.GetByScopeAndKeyHash(context.Background(), systemOperationLockScope, keyHash)
+		require.NotNil(t, updated)
+		require.NotNil(t, updated.LockedUntil)
+		require.True(t, updated.LockedUntil.After(initialLockedUntil), "locked_until should be renewed while lock is held")
 	})
-
-	lock, err := svc.Acquire(context.Background(), "op-renew")
-	require.NoError(t, err)
-	require.NotNil(t, lock)
-	defer func() {
-		_ = svc.Release(context.Background(), lock, true, "")
-	}()
-
-	keyHash := HashIdempotencyKey(systemOperationLockKey)
-	initial, _ := repo.GetByScopeAndKeyHash(context.Background(), systemOperationLockScope, keyHash)
-	require.NotNil(t, initial)
-	require.NotNil(t, initial.LockedUntil)
-	initialLockedUntil := *initial.LockedUntil
-
-	time.Sleep(1500 * time.Millisecond)
-
-	updated, _ := repo.GetByScopeAndKeyHash(context.Background(), systemOperationLockScope, keyHash)
-	require.NotNil(t, updated)
-	require.NotNil(t, updated.LockedUntil)
-	require.True(t, updated.LockedUntil.After(initialLockedUntil), "locked_until should be renewed while lock is held")
 }
 
 type flakySystemLockRenewRepo struct {
@@ -79,33 +82,35 @@ func (r *flakySystemLockRenewRepo) ExtendProcessingLock(ctx context.Context, id 
 }
 
 func TestSystemOperationLockService_RenewLeaseContinuesAfterTransientFailure(t *testing.T) {
-	repo := &flakySystemLockRenewRepo{inMemoryIdempotencyRepo: newInMemoryIdempotencyRepo()}
-	svc := NewSystemOperationLockService(repo, IdempotencyConfig{
-		SystemOperationTTL: 5 * time.Second,
-		ProcessingTimeout:  2400 * time.Millisecond,
+	synctest.Test(t, func(t *testing.T) {
+		repo := &flakySystemLockRenewRepo{inMemoryIdempotencyRepo: newInMemoryIdempotencyRepo()}
+		svc := NewSystemOperationLockService(repo, IdempotencyConfig{
+			SystemOperationTTL: 5 * time.Second,
+			ProcessingTimeout:  2400 * time.Millisecond,
+		})
+
+		lock, err := svc.Acquire(context.Background(), "op-renew-transient")
+		require.NoError(t, err)
+		require.NotNil(t, lock)
+		defer func() {
+			_ = svc.Release(context.Background(), lock, true, "")
+		}()
+
+		keyHash := HashIdempotencyKey(systemOperationLockKey)
+		initial, _ := repo.GetByScopeAndKeyHash(context.Background(), systemOperationLockScope, keyHash)
+		require.NotNil(t, initial)
+		require.NotNil(t, initial.LockedUntil)
+		initialLockedUntil := *initial.LockedUntil
+
+		// 首次续租失败后，下一轮应继续尝试并成功更新锁过期时间。
+		require.Eventually(t, func() bool {
+			updated, _ := repo.GetByScopeAndKeyHash(context.Background(), systemOperationLockScope, keyHash)
+			if updated == nil || updated.LockedUntil == nil {
+				return false
+			}
+			return atomic.LoadInt32(&repo.extendCalls) >= 2 && updated.LockedUntil.After(initialLockedUntil)
+		}, 4*time.Second, 100*time.Millisecond, "renew loop should continue after transient error")
 	})
-
-	lock, err := svc.Acquire(context.Background(), "op-renew-transient")
-	require.NoError(t, err)
-	require.NotNil(t, lock)
-	defer func() {
-		_ = svc.Release(context.Background(), lock, true, "")
-	}()
-
-	keyHash := HashIdempotencyKey(systemOperationLockKey)
-	initial, _ := repo.GetByScopeAndKeyHash(context.Background(), systemOperationLockScope, keyHash)
-	require.NotNil(t, initial)
-	require.NotNil(t, initial.LockedUntil)
-	initialLockedUntil := *initial.LockedUntil
-
-	// 首次续租失败后，下一轮应继续尝试并成功更新锁过期时间。
-	require.Eventually(t, func() bool {
-		updated, _ := repo.GetByScopeAndKeyHash(context.Background(), systemOperationLockScope, keyHash)
-		if updated == nil || updated.LockedUntil == nil {
-			return false
-		}
-		return atomic.LoadInt32(&repo.extendCalls) >= 2 && updated.LockedUntil.After(initialLockedUntil)
-	}, 4*time.Second, 100*time.Millisecond, "renew loop should continue after transient error")
 }
 
 func TestSystemOperationLockService_SameOperationIDRetryWhileRunning(t *testing.T) {

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -458,48 +459,52 @@ func TestLiveSessionEndedTreatsLeaseLossAsTerminal(t *testing.T) {
 // observer 手上时返回 true，让调用方回到 observeLiveCall 循环顶部的过期分支去
 // finalize（写 usage log + 释放租约）。在此处直接返回 false 会让会话静默结束、不留记录。
 func TestWaitForLiveObserverRetryLeavesExpiryToLoopFinalize(t *testing.T) {
-	record := &LiveCallRecord{
-		CallID:     "call_expired",
-		CallHash:   hashLiveCallID("call_expired"),
-		Controller: LiveControllerObserver,
-		ExpiresAt:  time.Now().Add(-time.Minute),
-	}
-	store := &liveTestStore{}
-	require.NoError(t, store.SaveLiveCall(context.Background(), record, time.Hour))
-	svc := &OpenAIGatewayService{cache: store}
+	synctest.Test(t, func(t *testing.T) {
+		record := &LiveCallRecord{
+			CallID:     "call_expired",
+			CallHash:   hashLiveCallID("call_expired"),
+			Controller: LiveControllerObserver,
+			ExpiresAt:  time.Now().Add(-time.Minute),
+		}
+		store := &liveTestStore{}
+		require.NoError(t, store.SaveLiveCall(context.Background(), record, time.Hour))
+		svc := &OpenAIGatewayService{cache: store}
 
-	require.True(t, svc.waitForLiveObserverRetry(record),
-		"过期判定必须留给循环顶部，否则不会写 usage log")
+		require.True(t, svc.waitForLiveObserverRetry(record),
+			"过期判定必须留给循环顶部，否则不会写 usage log")
 
-	// 控制权已被他人接管时仍必须停止重试，避免与新控制者抢同一个 call。
-	require.NoError(t, store.SaveLiveCall(context.Background(), &LiveCallRecord{
-		CallID:     record.CallID,
-		CallHash:   record.CallHash,
-		Controller: LiveControllerProxy,
-		ExpiresAt:  time.Now().Add(time.Hour),
-	}, time.Hour))
-	require.False(t, svc.waitForLiveObserverRetry(record))
+		// 控制权已被他人接管时仍必须停止重试，避免与新控制者抢同一个 call。
+		require.NoError(t, store.SaveLiveCall(context.Background(), &LiveCallRecord{
+			CallID:     record.CallID,
+			CallHash:   record.CallHash,
+			Controller: LiveControllerProxy,
+			ExpiresAt:  time.Now().Add(time.Hour),
+		}, time.Hour))
+		require.False(t, svc.waitForLiveObserverRetry(record))
+	})
 }
 
 // TestWaitForLiveObserverRetryTreatsStoreErrorAsRetryable 锁定：store 报错（Redis
 // 抖动）不等于控制权被接管，必须返回 true 交回 observeLiveCall 循环顶部，由它做
 // 有限次重试与 ExpiresAt 兜底 finalize；记录确实不存在时才停止重试。
 func TestWaitForLiveObserverRetryTreatsStoreErrorAsRetryable(t *testing.T) {
-	record := &LiveCallRecord{
-		CallID:     "call_flaky_store",
-		CallHash:   hashLiveCallID("call_flaky_store"),
-		Controller: LiveControllerObserver,
-		ExpiresAt:  time.Now().Add(time.Hour),
-	}
-	store := &liveTestStore{getControllerErr: errors.New("redis: connection refused")}
-	require.NoError(t, store.SaveLiveCall(context.Background(), record, time.Hour))
-	svc := &OpenAIGatewayService{cache: store}
+	synctest.Test(t, func(t *testing.T) {
+		record := &LiveCallRecord{
+			CallID:     "call_flaky_store",
+			CallHash:   hashLiveCallID("call_flaky_store"),
+			Controller: LiveControllerObserver,
+			ExpiresAt:  time.Now().Add(time.Hour),
+		}
+		store := &liveTestStore{getControllerErr: errors.New("redis: connection refused")}
+		require.NoError(t, store.SaveLiveCall(context.Background(), record, time.Hour))
+		svc := &OpenAIGatewayService{cache: store}
 
-	require.True(t, svc.waitForLiveObserverRetry(record),
-		"store 报错必须继续重试，否则 Redis 抖动会让会话静默结束、不留记录")
+		require.True(t, svc.waitForLiveObserverRetry(record),
+			"store 报错必须继续重试，否则 Redis 抖动会让会话静默结束、不留记录")
 
-	// 记录已被清理（ErrLiveCallNotFound）不是故障，应停止重试。
-	require.False(t, (&OpenAIGatewayService{cache: &liveTestStore{}}).waitForLiveObserverRetry(record))
+		// 记录已被清理（ErrLiveCallNotFound）不是故障，应停止重试。
+		require.False(t, (&OpenAIGatewayService{cache: &liveTestStore{}}).waitForLiveObserverRetry(record))
+	})
 }
 
 // TestObserveLiveCallStoreOutageFallsBackToExpiryFinalize 锁定：observer 遇到持续

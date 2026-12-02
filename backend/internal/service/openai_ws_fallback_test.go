@@ -404,8 +404,11 @@ func TestOpenAIWSFallbackCooling(t *testing.T) {
 	require.False(t, svc.isOpenAIWSFallbackCooling(1))
 
 	svc.markOpenAIWSFallbackCooling(2, "x")
-	time.Sleep(1200 * time.Millisecond)
+	require.True(t, svc.isOpenAIWSFallbackCooling(2))
+	svc.openaiWSFallbackUntil.Store(int64(2), time.Now().Add(-time.Millisecond))
 	require.False(t, svc.isOpenAIWSFallbackCooling(2))
+	_, exists := svc.openaiWSFallbackUntil.Load(int64(2))
+	require.False(t, exists, "expired fallback marker must be removed")
 }
 
 func TestOpenAIWSRetryBackoff(t *testing.T) {

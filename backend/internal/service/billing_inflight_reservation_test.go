@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -307,25 +308,27 @@ func TestInflightReservation_HeldUntilBillingTaskDone(t *testing.T) {
 }
 
 func TestInflightReservation_RenewedWhileHandlerActive(t *testing.T) {
-	cache := newMemInflightCache(1)
-	svc := newInflightSvc(t, cache, 1)
-	user := &User{ID: 2}
+	synctest.Test(t, func(t *testing.T) {
+		cache := newMemInflightCache(1)
+		svc := newInflightSvc(t, cache, 1)
+		user := &User{ID: 2}
 
-	res, err := svc.ReserveInflight(context.Background(), user, nil, nil, 0.9)
-	require.NoError(t, err)
-	time.Sleep(2500 * time.Millisecond) // > 2 × TTL
-	require.Equal(t, 1, cache.count(), "renewal keeps the reservation alive past its TTL")
-	require.Greater(t, cache.renews.Load(), int32(3))
-	_, err = svc.ReserveInflight(context.Background(), user, nil, nil, 0.9)
-	require.ErrorIs(t, err, ErrInsufficientBalance)
+		res, err := svc.ReserveInflight(context.Background(), user, nil, nil, 0.9)
+		require.NoError(t, err)
+		time.Sleep(2500 * time.Millisecond) // > 2 × TTL
+		require.Equal(t, 1, cache.count(), "renewal keeps the reservation alive past its TTL")
+		require.Greater(t, cache.renews.Load(), int32(3))
+		_, err = svc.ReserveInflight(context.Background(), user, nil, nil, 0.9)
+		require.ErrorIs(t, err, ErrInsufficientBalance)
 
-	done := res.Acquire()
-	res.HandlerDone()
-	renewsAtStop := cache.renews.Load()
-	time.Sleep(1200 * time.Millisecond)
-	require.Equal(t, renewsAtStop, cache.renews.Load(), "no renewal after handler end")
-	require.Equal(t, 0, cache.count(), "post-handler hold is bounded by TTL")
-	done()
+		done := res.Acquire()
+		res.HandlerDone()
+		renewsAtStop := cache.renews.Load()
+		time.Sleep(1200 * time.Millisecond)
+		require.Equal(t, renewsAtStop, cache.renews.Load(), "no renewal after handler end")
+		require.Equal(t, 0, cache.count(), "post-handler hold is bounded by TTL")
+		done()
+	})
 }
 
 func TestSyncBalanceCacheAfterDeduction_SynchronousWhenInflightEnabled(t *testing.T) {

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -82,6 +83,118 @@ func excelRepairMixedOutput(t *testing.T) []any {
 	}
 }
 
+func TestExcelProtocolRepairSixIngressModesWaitForTerminal(t *testing.T) {
+	for _, ingress := range []string{"responses", "chat", "messages"} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%t", ingress, stream), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					output := excelRepairMixedOutput(t)
+					prefix := excelFrame(t, map[string]any{"type": "response.created", "response": map[string]any{"id": "resp_excel", "model": "gpt-5.6-sol", "status": "in_progress", "output": []any{}}})
+					message := output[0].(map[string]any)
+					prefix += excelFrame(t, map[string]any{"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "item_id": message["id"], "delta": "ACCEPTED_TEXT"})
+					prefix += excelFrame(t, map[string]any{"type": "response.output_item.done", "output_index": 0, "item": message})
+					consumed, release := make(chan struct{}), make(chan struct{})
+					var releaseOnce sync.Once
+					releaseTerminal := func() { releaseOnce.Do(func() { close(release) }) }
+					defer releaseTerminal()
+					transport := &excelTestHTTP{do: func(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+						response := excelCompletedResponse(excelFixtureProtocolOutput(t, req, output))
+						r, w := io.Pipe()
+						go func() {
+							defer w.Close()
+							if _, err := io.WriteString(w, prefix); err != nil {
+								return
+							}
+							close(consumed)
+							select {
+							case <-release:
+							case <-req.Context().Done():
+								return
+							}
+							_, _ = io.WriteString(w, excelFrame(t, map[string]any{"type": "response.completed", "response": response}))
+						}()
+						return &http.Response{StatusCode: 200, Header: http.Header{}, Body: r}, nil
+					}}
+					s := excelPublicTestService(t, transport)
+					excelEnableProtocolRepair(t, s)
+					s.cfg.Gateway.StreamDataIntervalTimeout = 1
+					payload := excelRepairIngressRequest(ingress, stream)
+					raw := excelJSON(t, payload)
+					c, w := excelTestContext(string(raw))
+					ctx, cancel := context.WithCancel(c.Request.Context())
+					defer cancel()
+					c.Request = c.Request.WithContext(WithOpenAIStreamFirstTokenRectifier(ctx, 1, 1, 2*time.Second, time.Millisecond))
+					observed := &excelRepairObservedWriter{ResponseWriter: c.Writer, writes: make(chan string, 1024)}
+					c.Writer = observed
+					type outcome struct {
+						result *OpenAIForwardResult
+						err    error
+					}
+					done := make(chan outcome, 1)
+					finished := make(chan struct{})
+					go func() {
+						defer close(finished)
+						result, err := excelPublicForward(s, c, excelTestAccount(), raw, ingress)
+						done <- outcome{result, err}
+					}()
+					defer func() {
+						cancel()
+						releaseTerminal()
+						<-finished
+					}()
+					select {
+					case <-consumed:
+					case <-time.After(2 * time.Second):
+						t.Fatal("upstream draft was not read")
+					}
+					if stream {
+						select {
+						case chunk := <-observed.writes:
+							require.NotContains(t, chunk, "ACCEPTED_")
+							require.NotContains(t, chunk, "response.created")
+							require.NotContains(t, chunk, "message_start")
+							if ingress == "messages" {
+								require.Contains(t, chunk, "ping")
+							} else {
+								require.Contains(t, chunk, ":")
+							}
+						case result := <-done:
+							t.Fatalf("buffered stream ended before terminal: %v", result.err)
+						case <-time.After(2 * time.Second):
+							t.Fatal("missing hidden-read heartbeat")
+						}
+					} else {
+						select {
+						case chunk := <-observed.writes:
+							t.Fatalf("non-streaming body was written before terminal: %s", chunk)
+						case result := <-done:
+							t.Fatalf("request ended before terminal: %v", result.err)
+						case <-time.After(20 * time.Millisecond):
+						}
+					}
+					releaseTerminal()
+					var result outcome
+					select {
+					case result = <-done:
+					case <-time.After(3 * time.Second):
+						t.Fatal("buffered request did not finish")
+					}
+					require.NoError(t, result.err, w.Body.String())
+					require.True(t, result.result.StreamCompleted)
+					require.Equal(t, 1, transport.calls)
+					require.Contains(t, w.Body.String(), "ACCEPTED_TEXT")
+					if ingress == "messages" {
+						require.Equal(t, 1, strings.Count(w.Body.String(), "ACCEPTED_REFUSAL"))
+					}
+					if stream {
+						require.NotNil(t, result.result.FirstTokenMs)
+						require.GreaterOrEqual(t, *result.result.FirstTokenMs, 400)
+					}
+				})
+			})
+		}
+	}
+}
 
 func TestExcelProtocolRepairUnknownSixIngressModes(t *testing.T) {
 	for _, ingress := range []string{"responses", "chat", "messages"} {
@@ -249,6 +362,91 @@ func TestExcelProtocolRepairCorrectionHTTPQuotaPolicyOnce(t *testing.T) {
 	require.Nil(t, repo.parent.RateLimitResetAt)
 }
 
+func TestExcelProtocolRepairCorrectionHTTPWaitKeepsAlive(t *testing.T) {
+	for _, ingress := range []string{"responses", "chat", "messages"} {
+		t.Run(ingress, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				unknown := excelNativeCall(t, map[string]any{"name": "unknown", "arguments": map[string]any{}})
+				release, entered := make(chan struct{}), make(chan struct{})
+				var releaseOnce sync.Once
+				releaseCorrection := func() { releaseOnce.Do(func() { close(release) }) }
+				defer releaseCorrection()
+				attempts := 0
+				transport := &excelTestHTTP{do: func(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+					attempts++
+					output := []any{unknown}
+					if attempts == 2 {
+						close(entered)
+						select {
+						case <-release:
+						case <-req.Context().Done():
+							return nil, req.Context().Err()
+						}
+						output = []any{}
+					}
+					wire := excelFrame(t, map[string]any{"type": "response.completed", "response": excelCompletedResponse(excelFixtureProtocolOutput(t, req, output))})
+					return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(wire))}, nil
+				}}
+				s := excelPublicTestService(t, transport)
+				excelEnableProtocolRepair(t, s)
+				s.cfg.Gateway.StreamDataIntervalTimeout = 1
+				payload := excelRepairIngressRequest(ingress, true)
+				raw := excelJSON(t, payload)
+				c, w := excelTestContext(string(raw))
+				ctx, cancel := context.WithCancel(c.Request.Context())
+				defer cancel()
+				c.Request = c.Request.WithContext(ctx)
+				observed := &excelRepairObservedWriter{ResponseWriter: c.Writer, writes: make(chan string, 1024)}
+				c.Writer = observed
+				type outcome struct {
+					result *OpenAIForwardResult
+					err    error
+				}
+				done := make(chan outcome, 1)
+				finished := make(chan struct{})
+				go func() {
+					defer close(finished)
+					result, err := excelPublicForward(s, c, excelTestAccount(), raw, ingress)
+					done <- outcome{result, err}
+				}()
+				defer func() {
+					cancel()
+					releaseCorrection()
+					<-finished
+				}()
+				select {
+				case <-entered:
+				case <-time.After(2 * time.Second):
+					t.Fatal("correction HTTP callback was not reached")
+				}
+				select {
+				case chunk := <-observed.writes:
+					require.NotContains(t, chunk, "response.created")
+					require.NotContains(t, chunk, "message_start")
+					require.NotContains(t, chunk, "unknown")
+					if ingress == "messages" {
+						require.Contains(t, chunk, "ping")
+					} else {
+						require.Contains(t, chunk, ":")
+					}
+				case result := <-done:
+					t.Fatalf("request ended while correction HTTP was waiting: %v", result.err)
+				case <-time.After(2 * time.Second):
+					t.Fatal("correction HTTP wait suppressed heartbeat")
+				}
+				releaseCorrection()
+				select {
+				case result := <-done:
+					require.NoError(t, result.err, w.Body.String())
+					require.True(t, result.result.StreamCompleted)
+					require.Equal(t, 200, result.result.Usage.InputTokens)
+				case <-time.After(2 * time.Second):
+					t.Fatal("correction HTTP did not complete")
+				}
+			})
+		})
+	}
+}
 
 func TestExcelProtocolRepairCorrectionGuardFailureKeepsOriginalUsage(t *testing.T) {
 	for _, ingress := range []string{"responses", "chat", "messages"} {

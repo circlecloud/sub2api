@@ -19,6 +19,10 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func TestForwardOpenAIImageToBackend(t *testing.T) {
+	testForwardOpenAIImageToBackend(t, false)
+}
+
 func testForwardOpenAIImageToBackend(t *testing.T, pollConversation bool) {
 	t.Helper()
 
@@ -753,6 +757,54 @@ func TestOpenAIImageBackendPayloadModel_FallsBackWhenCanonicalInvalid(t *testing
 			require.Equal(t, tc.want, resolved)
 		})
 	}
+}
+
+func openAIImageBackendTestRequestUserID(t *testing.T, request *http.Request) string {
+	t.Helper()
+	body, err := io.ReadAll(request.Body)
+	require.NoError(t, err)
+	_ = request.Body.Close()
+	request.Body = io.NopCloser(strings.NewReader(string(body)))
+	var payload map[string]any
+	require.NoError(t, json.Unmarshal(body, &payload))
+	seed := openAIImageBackendUserMessageID(payload)
+	require.NotEmpty(t, seed, "fixture must use the submitted user message ID")
+	return seed
+}
+
+const openAIImageBackendTestPNGBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
+
+func openAIImageBackendTestPNG(t *testing.T) []byte {
+	t.Helper()
+	data, err := base64.StdEncoding.DecodeString(openAIImageBackendTestPNGBase64)
+	require.NoError(t, err)
+	return data
+}
+
+const openAIImageBackendTestUserPlaceholder = "backend-fixture-user-placeholder"
+
+func openAIImageBackendTestConversationSSE(pollConversation bool, conversationID string, userMessageIDs ...string) []byte {
+	if pollConversation {
+		return []byte(fmt.Sprintf("data: {\"conversation_id\":%q}\n\ndata: [DONE]\n\n", conversationID))
+	}
+	userID := openAIImageBackendTestUserPlaceholder
+	if len(userMessageIDs) > 0 {
+		userID = userMessageIDs[0]
+	}
+	return []byte(fmt.Sprintf(`data: {"conversation_id":%q,"message":{"id":"tool_1","parent_id":%q,"author":{"role":"tool"},"status":"finished_successfully","metadata":{"async_task_type":"image_gen","image_gen_title":"draw a cat"},"content":{"content_type":"multimodal_text","parts":[{"asset_pointer":"file-service://output-image"}]}}}`+"\n\ndata: [DONE]\n\n", conversationID, userID))
+}
+
+func openAIImageBackendTestConversationDetail(conversationID, userID string) []byte {
+	return []byte(fmt.Sprintf(`{
+		"id":%q,"current_node":"tool_1","mapping":{
+			%q:{"id":%q,"message":{"id":%q,"author":{"role":"user"},"content":{"content_type":"text","parts":["draw"]}}},
+			"tool_1":{"id":"tool_1","parent":%q,"message":{"id":"tool_1","parent_id":%q,"author":{"role":"tool"},"metadata":{"async_task_type":"image_gen","image_gen_title":"draw a cat"},"content":{"content_type":"multimodal_text","parts":[{"asset_pointer":"file-service://output-image"}]},"create_time":1}}
+		}
+	}`, conversationID, userID, userID, userID, userID, userID))
+}
+
+func TestOpenAIImageBackendModelMapping(t *testing.T) {
+	testOpenAIImageBackendModelMapping(t, false)
 }
 
 func testOpenAIImageBackendModelMapping(t *testing.T, pollConversation bool) {

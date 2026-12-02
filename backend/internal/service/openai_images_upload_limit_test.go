@@ -43,9 +43,13 @@ func parseImagesEditMultipart(t *testing.T, body []byte, contentType string) (*O
 	return svc.ParseOpenAIImagesRequest(c, body)
 }
 
-func TestParseOpenAIImagesRequest_MultipartKeepsUploadAbove20MB(t *testing.T) {
-	body, contentType, image := buildImagesEditMultipartBody(t, 21<<20)
+func TestParseOpenAIImagesRequest_MultipartKeepsUpload(t *testing.T) {
+	runParseOpenAIImagesMultipartKeepsUpload(t, 1024)
+}
 
+func runParseOpenAIImagesMultipartKeepsUpload(t *testing.T, size int) {
+	t.Helper()
+	body, contentType, image := buildImagesEditMultipartBody(t, size)
 	parsed, err := parseImagesEditMultipart(t, body, contentType)
 	require.NoError(t, err)
 	require.Len(t, parsed.Uploads, 1)
@@ -59,8 +63,9 @@ func TestParseOpenAIImagesRequest_MultipartPreservesImageForRouteSelection(t *te
 	runParseOpenAIImagesMultipartRouteSelection(t, 1024)
 }
 
-func TestParseOpenAIImagesRequest_MultipartRejectsUploadAbovePartLimit(t *testing.T) {
-	body, contentType, _ := buildImagesEditMultipartBody(t, openAIImageMaxUploadPartSize+1)
+func runParseOpenAIImagesMultipartRouteSelection(t *testing.T, size int) {
+	t.Helper()
+	body, contentType, image := buildImagesEditMultipartBody(t, size)
 
 	parsed, err := parseImagesEditMultipart(t, body, contentType)
 	require.NoError(t, err)
@@ -95,8 +100,9 @@ func TestParseGrokMediaRequest_MultipartKeepsUpload(t *testing.T) {
 	runParseGrokMediaMultipartKeepsUpload(t, 1024)
 }
 
-func TestParseGrokMediaRequest_MultipartKeepsUploadAbove20MB(t *testing.T) {
-	body, contentType, image := buildImagesEditMultipartBody(t, 21<<20)
+func runParseGrokMediaMultipartKeepsUpload(t *testing.T, size int) {
+	t.Helper()
+	body, contentType, image := buildImagesEditMultipartBody(t, size)
 
 	info := ParseGrokMediaRequest(contentType, body)
 	require.Len(t, info.Uploads, 1)
@@ -118,6 +124,10 @@ func TestOpenAIReferenceInputSizeBoundaries(t *testing.T) {
 			require.ErrorContains(t, tc.validate(tc.limit+1), tc.label)
 		})
 	}
+}
+
+func TestOpenAIReferenceInputTextLimitsUseContent(t *testing.T) {
+	runOpenAIReferenceInputTextLimitsUseContent(t, 32)
 }
 
 func runOpenAIReferenceInputTextLimitsUseContent(t *testing.T, size int) {
@@ -174,6 +184,10 @@ func runOpenAIReferenceInputTextLimitsUseContent(t *testing.T, size int) {
 	body := []byte(fmt.Sprintf(`{"files":[{"content":%q}]}`, encoded))
 	_, err = (&OpenAIGatewayService{}).ParseOpenAIImagePreuploadRequest(context.Background(), body, "application/json")
 	require.ErrorContains(t, err, "20MB")
+}
+
+func TestOpenAIReferenceInputGIFSignatureTextLimits(t *testing.T) {
+	runOpenAIReferenceInputGIFSignatureTextLimits(t, 1024)
 }
 
 func runOpenAIReferenceInputGIFSignatureTextLimits(t *testing.T, size int) {

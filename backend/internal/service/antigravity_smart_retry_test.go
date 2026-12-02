@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
 )
 
 // stubSmartRetryCache 用于 handleSmartRetry 测试的 GatewayCache mock
@@ -194,25 +195,26 @@ func TestHandleSmartRetry_LongDelay_ReturnsSwitchError(t *testing.T) {
 
 // TestHandleSmartRetry_ShortDelay_SmartRetrySuccess 测试智能重试成功
 func TestHandleSmartRetry_ShortDelay_SmartRetrySuccess(t *testing.T) {
-	successResp := &http.Response{
-		StatusCode: http.StatusOK,
-		Header:     http.Header{},
-		Body:       io.NopCloser(strings.NewReader(`{"result":"ok"}`)),
-	}
-	upstream := &mockSmartRetryUpstream{
-		responses: []*http.Response{successResp},
-		errors:    []error{nil},
-	}
+	synctest.Test(t, func(t *testing.T) {
+		successResp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{},
+			Body:       io.NopCloser(strings.NewReader(`{"result":"ok"}`)),
+		}
+		upstream := &mockSmartRetryUpstream{
+			responses: []*http.Response{successResp},
+			errors:    []error{nil},
+		}
 
-	account := &Account{
-		ID:       1,
-		Name:     "acc-1",
-		Type:     AccountTypeOAuth,
-		Platform: PlatformAntigravity,
-	}
+		account := &Account{
+			ID:       1,
+			Name:     "acc-1",
+			Type:     AccountTypeOAuth,
+			Platform: PlatformAntigravity,
+		}
 
-	// 0.5s < 7s 阈值，应该触发智能重试
-	respBody := []byte(`{
+		// 0.5s < 7s 阈值，应该触发智能重试
+		respBody := []byte(`{
 		"error": {
 			"status": "RESOURCE_EXHAUSTED",
 			"details": [
@@ -221,43 +223,45 @@ func TestHandleSmartRetry_ShortDelay_SmartRetrySuccess(t *testing.T) {
 			]
 		}
 	}`)
-	resp := &http.Response{
-		StatusCode: http.StatusTooManyRequests,
-		Header:     http.Header{},
-		Body:       io.NopCloser(bytes.NewReader(respBody)),
-	}
+		resp := &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     http.Header{},
+			Body:       io.NopCloser(bytes.NewReader(respBody)),
+		}
 
-	params := antigravityRetryLoopParams{
-		ctx:          context.Background(),
-		prefix:       "[test]",
-		account:      account,
-		accessToken:  "token",
-		action:       "generateContent",
-		body:         []byte(`{"input":"test"}`),
-		httpUpstream: upstream,
-		handleError: func(ctx context.Context, prefix string, account *Account, statusCode int, headers http.Header, body []byte, requestedModel string, groupID int64, sessionHash string, isStickySession bool) *handleModelRateLimitResult {
-			return nil
-		},
-	}
+		params := antigravityRetryLoopParams{
+			ctx:          context.Background(),
+			prefix:       "[test]",
+			account:      account,
+			accessToken:  "token",
+			action:       "generateContent",
+			body:         []byte(`{"input":"test"}`),
+			httpUpstream: upstream,
+			handleError: func(ctx context.Context, prefix string, account *Account, statusCode int, headers http.Header, body []byte, requestedModel string, groupID int64, sessionHash string, isStickySession bool) *handleModelRateLimitResult {
+				return nil
+			},
+		}
 
-	availableURLs := []string{"https://ag-1.test"}
+		availableURLs := []string{"https://ag-1.test"}
 
-	svc := &AntigravityGatewayService{}
-	result := svc.handleSmartRetry(params, resp, respBody, "https://ag-1.test", 0, availableURLs)
+		svc := &AntigravityGatewayService{}
+		result := svc.handleSmartRetry(params, resp, respBody, "https://ag-1.test", 0, availableURLs)
 
-	require.NotNil(t, result)
-	require.Equal(t, smartRetryActionBreakWithResp, result.action)
-	require.NotNil(t, result.resp, "should return successful response")
-	require.Equal(t, http.StatusOK, result.resp.StatusCode)
-	require.Nil(t, result.err)
-	require.Nil(t, result.switchError, "should not return switchError on success")
-	require.Len(t, upstream.calls, 1, "should have made one retry call")
+		require.NotNil(t, result)
+		require.Equal(t, smartRetryActionBreakWithResp, result.action)
+		require.NotNil(t, result.resp, "should return successful response")
+		require.Equal(t, http.StatusOK, result.resp.StatusCode)
+		require.Nil(t, result.err)
+		require.Nil(t, result.switchError, "should not return switchError on success")
+		require.Len(t, upstream.calls, 1, "should have made one retry call")
+	})
 }
 
 // TestHandleSmartRetry_ShortDelay_SmartRetryFailed_ReturnsSwitchError 测试智能重试失败后返回 switchError
 func TestHandleSmartRetry_ShortDelay_SmartRetryFailed_ReturnsSwitchError(t *testing.T) {
-	// 智能重试后仍然返回 429（需要提供 1 个响应，因为智能重试最多 1 次）
-	failRespBody := `{
+	synctest.Test(t, func(t *testing.T) {
+		// 智能重试后仍然返回 429（需要提供 1 个响应，因为智能重试最多 1 次）
+		failRespBody := `{
 		"error": {
 			"status": "RESOURCE_EXHAUSTED",
 			"details": [
@@ -266,26 +270,26 @@ func TestHandleSmartRetry_ShortDelay_SmartRetryFailed_ReturnsSwitchError(t *test
 			]
 		}
 	}`
-	failResp1 := &http.Response{
-		StatusCode: http.StatusTooManyRequests,
-		Header:     http.Header{},
-		Body:       io.NopCloser(strings.NewReader(failRespBody)),
-	}
-	upstream := &mockSmartRetryUpstream{
-		responses: []*http.Response{failResp1},
-		errors:    []error{nil},
-	}
+		failResp1 := &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     http.Header{},
+			Body:       io.NopCloser(strings.NewReader(failRespBody)),
+		}
+		upstream := &mockSmartRetryUpstream{
+			responses: []*http.Response{failResp1},
+			errors:    []error{nil},
+		}
 
-	repo := &stubAntigravityAccountRepo{}
-	account := &Account{
-		ID:       2,
-		Name:     "acc-2",
-		Type:     AccountTypeOAuth,
-		Platform: PlatformAntigravity,
-	}
+		repo := &stubAntigravityAccountRepo{}
+		account := &Account{
+			ID:       2,
+			Name:     "acc-2",
+			Type:     AccountTypeOAuth,
+			Platform: PlatformAntigravity,
+		}
 
-	// 3s < 7s 阈值，应该触发智能重试（最多 1 次）
-	respBody := []byte(`{
+		// 3s < 7s 阈值，应该触发智能重试（最多 1 次）
+		respBody := []byte(`{
 		"error": {
 			"status": "RESOURCE_EXHAUSTED",
 			"details": [
@@ -294,61 +298,76 @@ func TestHandleSmartRetry_ShortDelay_SmartRetryFailed_ReturnsSwitchError(t *test
 			]
 		}
 	}`)
-	resp := &http.Response{
-		StatusCode: http.StatusTooManyRequests,
-		Header:     http.Header{},
-		Body:       io.NopCloser(bytes.NewReader(respBody)),
-	}
+		resp := &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     http.Header{},
+			Body:       io.NopCloser(bytes.NewReader(respBody)),
+		}
 
-	params := antigravityRetryLoopParams{
-		ctx:             context.Background(),
-		prefix:          "[test]",
-		account:         account,
-		accessToken:     "token",
-		action:          "generateContent",
-		body:            []byte(`{"input":"test"}`),
-		httpUpstream:    upstream,
-		accountRepo:     repo,
-		isStickySession: false,
-		handleError: func(ctx context.Context, prefix string, account *Account, statusCode int, headers http.Header, body []byte, requestedModel string, groupID int64, sessionHash string, isStickySession bool) *handleModelRateLimitResult {
-			return nil
-		},
-	}
+		params := antigravityRetryLoopParams{
+			ctx:             context.Background(),
+			prefix:          "[test]",
+			account:         account,
+			accessToken:     "token",
+			action:          "generateContent",
+			body:            []byte(`{"input":"test"}`),
+			httpUpstream:    upstream,
+			accountRepo:     repo,
+			isStickySession: false,
+			handleError: func(ctx context.Context, prefix string, account *Account, statusCode int, headers http.Header, body []byte, requestedModel string, groupID int64, sessionHash string, isStickySession bool) *handleModelRateLimitResult {
+				return nil
+			},
+		}
 
-	availableURLs := []string{"https://ag-1.test"}
+		availableURLs := []string{"https://ag-1.test"}
 
-	svc := &AntigravityGatewayService{}
-	result := svc.handleSmartRetry(params, resp, respBody, "https://ag-1.test", 0, availableURLs)
+		svc := &AntigravityGatewayService{}
+		result := svc.handleSmartRetry(params, resp, respBody, "https://ag-1.test", 0, availableURLs)
 
-	require.NotNil(t, result)
-	require.Equal(t, smartRetryActionBreakWithResp, result.action)
-	require.Nil(t, result.resp, "should not return resp when switchError is set")
-	require.Nil(t, result.err)
-	require.NotNil(t, result.switchError, "should return switchError after smart retry failed")
-	require.Equal(t, account.ID, result.switchError.OriginalAccountID)
-	require.Equal(t, "gemini-3-flash", result.switchError.RateLimitedModel)
-	require.False(t, result.switchError.IsStickySession)
+		require.NotNil(t, result)
+		require.Equal(t, smartRetryActionBreakWithResp, result.action)
+		require.Nil(t, result.resp, "should not return resp when switchError is set")
+		require.Nil(t, result.err)
+		require.NotNil(t, result.switchError, "should return switchError after smart retry failed")
+		require.Equal(t, account.ID, result.switchError.OriginalAccountID)
+		require.Equal(t, "gemini-3-flash", result.switchError.RateLimitedModel)
+		require.False(t, result.switchError.IsStickySession)
 
-	// 验证模型限流已设置：Gemini 同时写入精确模型和家族级 scope
-	require.Len(t, repo.modelRateLimitCalls, 2)
-	require.Equal(t, "gemini-3-flash", repo.modelRateLimitCalls[0].modelKey)
-	require.Equal(t, antigravityGeminiModelRateLimitKey, repo.modelRateLimitCalls[1].modelKey)
-	require.Len(t, upstream.calls, 1, "should have made one retry call (max attempts)")
+		// 验证模型限流已设置：Gemini 同时写入精确模型和家族级 scope
+		require.Len(t, repo.modelRateLimitCalls, 2)
+		require.Equal(t, "gemini-3-flash", repo.modelRateLimitCalls[0].modelKey)
+		require.Equal(t, antigravityGeminiModelRateLimitKey, repo.modelRateLimitCalls[1].modelKey)
+		require.Len(t, upstream.calls, 1, "should have made one retry call (max attempts)")
+	})
 }
 
 // TestHandleSmartRetry_503_ModelCapacityExhausted_RetrySuccess 测试 503 MODEL_CAPACITY_EXHAUSTED 重试成功
 // MODEL_CAPACITY_EXHAUSTED 使用固定 1s 间隔重试，不切换账号
 func TestHandleSmartRetry_503_ModelCapacityExhausted_RetrySuccess(t *testing.T) {
-	repo := &stubAntigravityAccountRepo{}
-	account := &Account{
-		ID:       3,
-		Name:     "acc-3",
-		Type:     AccountTypeOAuth,
-		Platform: PlatformAntigravity,
-	}
+	synctest.Test(t, func(t *testing.T) {
+		modelCapacityExhaustedMu.Lock()
+		previousCooldown, hadCooldown := modelCapacityExhaustedUntil["gemini-3-pro-high"]
+		delete(modelCapacityExhaustedUntil, "gemini-3-pro-high")
+		modelCapacityExhaustedMu.Unlock()
+		t.Cleanup(func() {
+			modelCapacityExhaustedMu.Lock()
+			defer modelCapacityExhaustedMu.Unlock()
+			if hadCooldown {
+				modelCapacityExhaustedUntil["gemini-3-pro-high"] = previousCooldown
+			} else {
+				delete(modelCapacityExhaustedUntil, "gemini-3-pro-high")
+			}
+		})
+		repo := &stubAntigravityAccountRepo{}
+		account := &Account{
+			ID:       3,
+			Name:     "acc-3",
+			Type:     AccountTypeOAuth,
+			Platform: PlatformAntigravity,
+		}
 
-	// 503 + MODEL_CAPACITY_EXHAUSTED + 39s（上游 retryDelay 应被忽略，使用固定 1s）
-	respBody := []byte(`{
+		// 503 + MODEL_CAPACITY_EXHAUSTED + 39s（上游 retryDelay 应被忽略，使用固定 1s）
+		respBody := []byte(`{
 		"error": {
 			"code": 503,
 			"status": "UNAVAILABLE",
@@ -359,50 +378,51 @@ func TestHandleSmartRetry_503_ModelCapacityExhausted_RetrySuccess(t *testing.T) 
 			"message": "No capacity available for model gemini-3-pro-high on the server"
 		}
 	}`)
-	resp := &http.Response{
-		StatusCode: http.StatusServiceUnavailable,
-		Header:     http.Header{},
-		Body:       io.NopCloser(bytes.NewReader(respBody)),
-	}
+		resp := &http.Response{
+			StatusCode: http.StatusServiceUnavailable,
+			Header:     http.Header{},
+			Body:       io.NopCloser(bytes.NewReader(respBody)),
+		}
 
-	// mock: 第 1 次重试返回 200 成功
-	upstream := &mockSmartRetryUpstream{
-		responses: []*http.Response{
-			{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"ok":true}`))},
-		},
-		errors: []error{nil},
-	}
+		// mock: 第 1 次重试返回 200 成功
+		upstream := &mockSmartRetryUpstream{
+			responses: []*http.Response{
+				{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"ok":true}`))},
+			},
+			errors: []error{nil},
+		}
 
-	params := antigravityRetryLoopParams{
-		ctx:             context.Background(),
-		prefix:          "[test]",
-		account:         account,
-		accessToken:     "token",
-		action:          "generateContent",
-		body:            []byte(`{"input":"test"}`),
-		accountRepo:     repo,
-		httpUpstream:    upstream,
-		isStickySession: true,
-		handleError: func(ctx context.Context, prefix string, account *Account, statusCode int, headers http.Header, body []byte, requestedModel string, groupID int64, sessionHash string, isStickySession bool) *handleModelRateLimitResult {
-			return nil
-		},
-	}
+		params := antigravityRetryLoopParams{
+			ctx:             context.Background(),
+			prefix:          "[test]",
+			account:         account,
+			accessToken:     "token",
+			action:          "generateContent",
+			body:            []byte(`{"input":"test"}`),
+			accountRepo:     repo,
+			httpUpstream:    upstream,
+			isStickySession: true,
+			handleError: func(ctx context.Context, prefix string, account *Account, statusCode int, headers http.Header, body []byte, requestedModel string, groupID int64, sessionHash string, isStickySession bool) *handleModelRateLimitResult {
+				return nil
+			},
+		}
 
-	availableURLs := []string{"https://ag-1.test"}
+		availableURLs := []string{"https://ag-1.test"}
 
-	svc := &AntigravityGatewayService{}
-	result := svc.handleSmartRetry(params, resp, respBody, "https://ag-1.test", 0, availableURLs)
+		svc := &AntigravityGatewayService{}
+		result := svc.handleSmartRetry(params, resp, respBody, "https://ag-1.test", 0, availableURLs)
 
-	require.NotNil(t, result)
-	require.Equal(t, smartRetryActionBreakWithResp, result.action)
-	require.NotNil(t, result.resp, "should return successful response")
-	require.Equal(t, http.StatusOK, result.resp.StatusCode)
-	require.Nil(t, result.err)
-	require.Nil(t, result.switchError, "MODEL_CAPACITY_EXHAUSTED should not return switchError")
+		require.NotNil(t, result)
+		require.Equal(t, smartRetryActionBreakWithResp, result.action)
+		require.NotNil(t, result.resp, "should return successful response")
+		require.Equal(t, http.StatusOK, result.resp.StatusCode)
+		require.Nil(t, result.err)
+		require.Nil(t, result.switchError, "MODEL_CAPACITY_EXHAUSTED should not return switchError")
 
-	// 不应设置模型限流
-	require.Empty(t, repo.modelRateLimitCalls, "MODEL_CAPACITY_EXHAUSTED should not set model rate limit")
-	require.Len(t, upstream.calls, 1, "should have made one retry call before success")
+		// 不应设置模型限流
+		require.Empty(t, repo.modelRateLimitCalls, "MODEL_CAPACITY_EXHAUSTED should not set model rate limit")
+		require.Len(t, upstream.calls, 1, "should have made one retry call before success")
+	})
 }
 
 // TestHandleSmartRetry_503_ModelCapacityExhausted_ContextCancel 测试 MODEL_CAPACITY_EXHAUSTED 上下文取消
@@ -668,22 +688,23 @@ func TestAntigravityRetryLoop_HandleSmartRetry_SwitchError_Propagates(t *testing
 
 // TestHandleSmartRetry_NetworkError_ExhaustsRetry 测试网络错误时（maxAttempts=1）直接耗尽重试并切换账号
 func TestHandleSmartRetry_NetworkError_ExhaustsRetry(t *testing.T) {
-	// 唯一一次重试遇到网络错误（nil response）
-	upstream := &mockSmartRetryUpstream{
-		responses: []*http.Response{nil}, // 返回 nil（模拟网络错误）
-		errors:    []error{nil},          // mock 不返回 error，靠 nil response 触发
-	}
+	synctest.Test(t, func(t *testing.T) {
+		// 唯一一次重试遇到网络错误（nil response）
+		upstream := &mockSmartRetryUpstream{
+			responses: []*http.Response{nil}, // 返回 nil（模拟网络错误）
+			errors:    []error{nil},          // mock 不返回 error，靠 nil response 触发
+		}
 
-	repo := &stubAntigravityAccountRepo{}
-	account := &Account{
-		ID:       8,
-		Name:     "acc-8",
-		Type:     AccountTypeOAuth,
-		Platform: PlatformAntigravity,
-	}
+		repo := &stubAntigravityAccountRepo{}
+		account := &Account{
+			ID:       8,
+			Name:     "acc-8",
+			Type:     AccountTypeOAuth,
+			Platform: PlatformAntigravity,
+		}
 
-	// 0.1s < 7s 阈值，应该触发智能重试
-	respBody := []byte(`{
+		// 0.1s < 7s 阈值，应该触发智能重试
+		respBody := []byte(`{
 		"error": {
 			"status": "RESOURCE_EXHAUSTED",
 			"details": [
@@ -692,42 +713,43 @@ func TestHandleSmartRetry_NetworkError_ExhaustsRetry(t *testing.T) {
 			]
 		}
 	}`)
-	resp := &http.Response{
-		StatusCode: http.StatusTooManyRequests,
-		Header:     http.Header{},
-		Body:       io.NopCloser(bytes.NewReader(respBody)),
-	}
+		resp := &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     http.Header{},
+			Body:       io.NopCloser(bytes.NewReader(respBody)),
+		}
 
-	params := antigravityRetryLoopParams{
-		ctx:          context.Background(),
-		prefix:       "[test]",
-		account:      account,
-		accessToken:  "token",
-		action:       "generateContent",
-		body:         []byte(`{"input":"test"}`),
-		httpUpstream: upstream,
-		accountRepo:  repo,
-		handleError: func(ctx context.Context, prefix string, account *Account, statusCode int, headers http.Header, body []byte, requestedModel string, groupID int64, sessionHash string, isStickySession bool) *handleModelRateLimitResult {
-			return nil
-		},
-	}
+		params := antigravityRetryLoopParams{
+			ctx:          context.Background(),
+			prefix:       "[test]",
+			account:      account,
+			accessToken:  "token",
+			action:       "generateContent",
+			body:         []byte(`{"input":"test"}`),
+			httpUpstream: upstream,
+			accountRepo:  repo,
+			handleError: func(ctx context.Context, prefix string, account *Account, statusCode int, headers http.Header, body []byte, requestedModel string, groupID int64, sessionHash string, isStickySession bool) *handleModelRateLimitResult {
+				return nil
+			},
+		}
 
-	availableURLs := []string{"https://ag-1.test"}
+		availableURLs := []string{"https://ag-1.test"}
 
-	svc := &AntigravityGatewayService{}
-	result := svc.handleSmartRetry(params, resp, respBody, "https://ag-1.test", 0, availableURLs)
+		svc := &AntigravityGatewayService{}
+		result := svc.handleSmartRetry(params, resp, respBody, "https://ag-1.test", 0, availableURLs)
 
-	require.NotNil(t, result)
-	require.Equal(t, smartRetryActionBreakWithResp, result.action)
-	require.Nil(t, result.resp, "should not return resp when switchError is set")
-	require.NotNil(t, result.switchError, "should return switchError after network error exhausted retry")
-	require.Equal(t, account.ID, result.switchError.OriginalAccountID)
-	require.Equal(t, "claude-sonnet-4-5", result.switchError.RateLimitedModel)
-	require.Len(t, upstream.calls, 1, "should have made one retry call")
+		require.NotNil(t, result)
+		require.Equal(t, smartRetryActionBreakWithResp, result.action)
+		require.Nil(t, result.resp, "should not return resp when switchError is set")
+		require.NotNil(t, result.switchError, "should return switchError after network error exhausted retry")
+		require.Equal(t, account.ID, result.switchError.OriginalAccountID)
+		require.Equal(t, "claude-sonnet-4-5", result.switchError.RateLimitedModel)
+		require.Len(t, upstream.calls, 1, "should have made one retry call")
 
-	// 验证模型限流已设置
-	require.Len(t, repo.modelRateLimitCalls, 1)
-	require.Equal(t, "claude-sonnet-4-5", repo.modelRateLimitCalls[0].modelKey)
+		// 验证模型限流已设置
+		require.Len(t, repo.modelRateLimitCalls, 1)
+		require.Equal(t, "claude-sonnet-4-5", repo.modelRateLimitCalls[0].modelKey)
+	})
 }
 
 // TestHandleSmartRetry_NoRetryDelay_UsesDefaultRateLimit 测试无 retryDelay 时使用默认 1 分钟限流
@@ -802,7 +824,8 @@ func TestSmartRetryMaxAttempts_VerifyConstant(t *testing.T) {
 // TestHandleSmartRetry_ShortDelay_StickySession_FailedRetry_ClearsSession
 // 核心场景：粘性会话 + 短延迟重试失败 → 必须清除粘性绑定
 func TestHandleSmartRetry_ShortDelay_StickySession_FailedRetry_ClearsSession(t *testing.T) {
-	failRespBody := `{
+	synctest.Test(t, func(t *testing.T) {
+		failRespBody := `{
 		"error": {
 			"status": "RESOURCE_EXHAUSTED",
 			"details": [
@@ -811,26 +834,26 @@ func TestHandleSmartRetry_ShortDelay_StickySession_FailedRetry_ClearsSession(t *
 			]
 		}
 	}`
-	failResp := &http.Response{
-		StatusCode: http.StatusTooManyRequests,
-		Header:     http.Header{},
-		Body:       io.NopCloser(strings.NewReader(failRespBody)),
-	}
-	upstream := &mockSmartRetryUpstream{
-		responses: []*http.Response{failResp},
-		errors:    []error{nil},
-	}
+		failResp := &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     http.Header{},
+			Body:       io.NopCloser(strings.NewReader(failRespBody)),
+		}
+		upstream := &mockSmartRetryUpstream{
+			responses: []*http.Response{failResp},
+			errors:    []error{nil},
+		}
 
-	repo := &stubAntigravityAccountRepo{}
-	cache := &stubSmartRetryCache{}
-	account := &Account{
-		ID:       10,
-		Name:     "acc-10",
-		Type:     AccountTypeOAuth,
-		Platform: PlatformAntigravity,
-	}
+		repo := &stubAntigravityAccountRepo{}
+		cache := &stubSmartRetryCache{}
+		account := &Account{
+			ID:       10,
+			Name:     "acc-10",
+			Type:     AccountTypeOAuth,
+			Platform: PlatformAntigravity,
+		}
 
-	respBody := []byte(`{
+		respBody := []byte(`{
 		"error": {
 			"status": "RESOURCE_EXHAUSTED",
 			"details": [
@@ -839,58 +862,60 @@ func TestHandleSmartRetry_ShortDelay_StickySession_FailedRetry_ClearsSession(t *
 			]
 		}
 	}`)
-	resp := &http.Response{
-		StatusCode: http.StatusTooManyRequests,
-		Header:     http.Header{},
-		Body:       io.NopCloser(bytes.NewReader(respBody)),
-	}
+		resp := &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     http.Header{},
+			Body:       io.NopCloser(bytes.NewReader(respBody)),
+		}
 
-	params := antigravityRetryLoopParams{
-		ctx:             context.Background(),
-		prefix:          "[test]",
-		account:         account,
-		accessToken:     "token",
-		action:          "generateContent",
-		body:            []byte(`{"input":"test"}`),
-		httpUpstream:    upstream,
-		accountRepo:     repo,
-		isStickySession: true,
-		groupID:         42,
-		sessionHash:     "sticky-hash-abc",
-		handleError: func(ctx context.Context, prefix string, account *Account, statusCode int, headers http.Header, body []byte, requestedModel string, groupID int64, sessionHash string, isStickySession bool) *handleModelRateLimitResult {
-			return nil
-		},
-	}
+		params := antigravityRetryLoopParams{
+			ctx:             context.Background(),
+			prefix:          "[test]",
+			account:         account,
+			accessToken:     "token",
+			action:          "generateContent",
+			body:            []byte(`{"input":"test"}`),
+			httpUpstream:    upstream,
+			accountRepo:     repo,
+			isStickySession: true,
+			groupID:         42,
+			sessionHash:     "sticky-hash-abc",
+			handleError: func(ctx context.Context, prefix string, account *Account, statusCode int, headers http.Header, body []byte, requestedModel string, groupID int64, sessionHash string, isStickySession bool) *handleModelRateLimitResult {
+				return nil
+			},
+		}
 
-	availableURLs := []string{"https://ag-1.test"}
+		availableURLs := []string{"https://ag-1.test"}
 
-	svc := &AntigravityGatewayService{cache: cache}
-	result := svc.handleSmartRetry(params, resp, respBody, "https://ag-1.test", 0, availableURLs)
+		svc := &AntigravityGatewayService{cache: cache}
+		result := svc.handleSmartRetry(params, resp, respBody, "https://ag-1.test", 0, availableURLs)
 
-	// 验证返回 switchError
-	require.NotNil(t, result)
-	require.Equal(t, smartRetryActionBreakWithResp, result.action)
-	require.NotNil(t, result.switchError)
-	require.True(t, result.switchError.IsStickySession, "switchError should carry IsStickySession=true")
-	require.Equal(t, account.ID, result.switchError.OriginalAccountID)
+		// 验证返回 switchError
+		require.NotNil(t, result)
+		require.Equal(t, smartRetryActionBreakWithResp, result.action)
+		require.NotNil(t, result.switchError)
+		require.True(t, result.switchError.IsStickySession, "switchError should carry IsStickySession=true")
+		require.Equal(t, account.ID, result.switchError.OriginalAccountID)
 
-	// 核心断言：DeleteSessionAccountID 被调用，且参数正确
-	require.Len(t, cache.deleteCalls, 1, "should call DeleteSessionAccountID exactly once")
-	require.Equal(t, int64(42), cache.deleteCalls[0].groupID)
-	require.Equal(t, "sticky-hash-abc", cache.deleteCalls[0].sessionHash)
+		// 核心断言：DeleteSessionAccountID 被调用，且参数正确
+		require.Len(t, cache.deleteCalls, 1, "should call DeleteSessionAccountID exactly once")
+		require.Equal(t, int64(42), cache.deleteCalls[0].groupID)
+		require.Equal(t, "sticky-hash-abc", cache.deleteCalls[0].sessionHash)
 
-	// 验证仅重试 1 次
-	require.Len(t, upstream.calls, 1, "should make exactly 1 retry call (maxAttempts=1)")
+		// 验证仅重试 1 次
+		require.Len(t, upstream.calls, 1, "should make exactly 1 retry call (maxAttempts=1)")
 
-	// 验证模型限流已设置
-	require.Len(t, repo.modelRateLimitCalls, 1)
-	require.Equal(t, "claude-sonnet-4-5", repo.modelRateLimitCalls[0].modelKey)
+		// 验证模型限流已设置
+		require.Len(t, repo.modelRateLimitCalls, 1)
+		require.Equal(t, "claude-sonnet-4-5", repo.modelRateLimitCalls[0].modelKey)
+	})
 }
 
 // TestHandleSmartRetry_ShortDelay_NonStickySession_FailedRetry_NoDeleteSession
 // 非粘性会话 + 短延迟重试失败 → 不应调用 DeleteSessionAccountID（sessionHash 为空）
 func TestHandleSmartRetry_ShortDelay_NonStickySession_FailedRetry_NoDeleteSession(t *testing.T) {
-	failRespBody := `{
+	synctest.Test(t, func(t *testing.T) {
+		failRespBody := `{
 		"error": {
 			"status": "RESOURCE_EXHAUSTED",
 			"details": [
@@ -899,26 +924,26 @@ func TestHandleSmartRetry_ShortDelay_NonStickySession_FailedRetry_NoDeleteSessio
 			]
 		}
 	}`
-	failResp := &http.Response{
-		StatusCode: http.StatusTooManyRequests,
-		Header:     http.Header{},
-		Body:       io.NopCloser(strings.NewReader(failRespBody)),
-	}
-	upstream := &mockSmartRetryUpstream{
-		responses: []*http.Response{failResp},
-		errors:    []error{nil},
-	}
+		failResp := &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     http.Header{},
+			Body:       io.NopCloser(strings.NewReader(failRespBody)),
+		}
+		upstream := &mockSmartRetryUpstream{
+			responses: []*http.Response{failResp},
+			errors:    []error{nil},
+		}
 
-	repo := &stubAntigravityAccountRepo{}
-	cache := &stubSmartRetryCache{}
-	account := &Account{
-		ID:       11,
-		Name:     "acc-11",
-		Type:     AccountTypeOAuth,
-		Platform: PlatformAntigravity,
-	}
+		repo := &stubAntigravityAccountRepo{}
+		cache := &stubSmartRetryCache{}
+		account := &Account{
+			ID:       11,
+			Name:     "acc-11",
+			Type:     AccountTypeOAuth,
+			Platform: PlatformAntigravity,
+		}
 
-	respBody := []byte(`{
+		respBody := []byte(`{
 		"error": {
 			"status": "RESOURCE_EXHAUSTED",
 			"details": [
@@ -927,47 +952,49 @@ func TestHandleSmartRetry_ShortDelay_NonStickySession_FailedRetry_NoDeleteSessio
 			]
 		}
 	}`)
-	resp := &http.Response{
-		StatusCode: http.StatusTooManyRequests,
-		Header:     http.Header{},
-		Body:       io.NopCloser(bytes.NewReader(respBody)),
-	}
+		resp := &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     http.Header{},
+			Body:       io.NopCloser(bytes.NewReader(respBody)),
+		}
 
-	params := antigravityRetryLoopParams{
-		ctx:             context.Background(),
-		prefix:          "[test]",
-		account:         account,
-		accessToken:     "token",
-		action:          "generateContent",
-		body:            []byte(`{"input":"test"}`),
-		httpUpstream:    upstream,
-		accountRepo:     repo,
-		isStickySession: false,
-		groupID:         42,
-		sessionHash:     "", // 非粘性会话，sessionHash 为空
-		handleError: func(ctx context.Context, prefix string, account *Account, statusCode int, headers http.Header, body []byte, requestedModel string, groupID int64, sessionHash string, isStickySession bool) *handleModelRateLimitResult {
-			return nil
-		},
-	}
+		params := antigravityRetryLoopParams{
+			ctx:             context.Background(),
+			prefix:          "[test]",
+			account:         account,
+			accessToken:     "token",
+			action:          "generateContent",
+			body:            []byte(`{"input":"test"}`),
+			httpUpstream:    upstream,
+			accountRepo:     repo,
+			isStickySession: false,
+			groupID:         42,
+			sessionHash:     "", // 非粘性会话，sessionHash 为空
+			handleError: func(ctx context.Context, prefix string, account *Account, statusCode int, headers http.Header, body []byte, requestedModel string, groupID int64, sessionHash string, isStickySession bool) *handleModelRateLimitResult {
+				return nil
+			},
+		}
 
-	availableURLs := []string{"https://ag-1.test"}
+		availableURLs := []string{"https://ag-1.test"}
 
-	svc := &AntigravityGatewayService{cache: cache}
-	result := svc.handleSmartRetry(params, resp, respBody, "https://ag-1.test", 0, availableURLs)
+		svc := &AntigravityGatewayService{cache: cache}
+		result := svc.handleSmartRetry(params, resp, respBody, "https://ag-1.test", 0, availableURLs)
 
-	require.NotNil(t, result)
-	require.Equal(t, smartRetryActionBreakWithResp, result.action)
-	require.NotNil(t, result.switchError)
-	require.False(t, result.switchError.IsStickySession)
+		require.NotNil(t, result)
+		require.Equal(t, smartRetryActionBreakWithResp, result.action)
+		require.NotNil(t, result.switchError)
+		require.False(t, result.switchError.IsStickySession)
 
-	// 核心断言：sessionHash 为空时不应调用 DeleteSessionAccountID
-	require.Len(t, cache.deleteCalls, 0, "should NOT call DeleteSessionAccountID when sessionHash is empty")
+		// 核心断言：sessionHash 为空时不应调用 DeleteSessionAccountID
+		require.Len(t, cache.deleteCalls, 0, "should NOT call DeleteSessionAccountID when sessionHash is empty")
+	})
 }
 
 // TestHandleSmartRetry_ShortDelay_StickySession_FailedRetry_NilCache_NoPanic
 // 边界：cache 为 nil 时不应 panic
 func TestHandleSmartRetry_ShortDelay_StickySession_FailedRetry_NilCache_NoPanic(t *testing.T) {
-	failRespBody := `{
+	synctest.Test(t, func(t *testing.T) {
+		failRespBody := `{
 		"error": {
 			"status": "RESOURCE_EXHAUSTED",
 			"details": [
@@ -976,25 +1003,25 @@ func TestHandleSmartRetry_ShortDelay_StickySession_FailedRetry_NilCache_NoPanic(
 			]
 		}
 	}`
-	failResp := &http.Response{
-		StatusCode: http.StatusTooManyRequests,
-		Header:     http.Header{},
-		Body:       io.NopCloser(strings.NewReader(failRespBody)),
-	}
-	upstream := &mockSmartRetryUpstream{
-		responses: []*http.Response{failResp},
-		errors:    []error{nil},
-	}
+		failResp := &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     http.Header{},
+			Body:       io.NopCloser(strings.NewReader(failRespBody)),
+		}
+		upstream := &mockSmartRetryUpstream{
+			responses: []*http.Response{failResp},
+			errors:    []error{nil},
+		}
 
-	repo := &stubAntigravityAccountRepo{}
-	account := &Account{
-		ID:       12,
-		Name:     "acc-12",
-		Type:     AccountTypeOAuth,
-		Platform: PlatformAntigravity,
-	}
+		repo := &stubAntigravityAccountRepo{}
+		account := &Account{
+			ID:       12,
+			Name:     "acc-12",
+			Type:     AccountTypeOAuth,
+			Platform: PlatformAntigravity,
+		}
 
-	respBody := []byte(`{
+		respBody := []byte(`{
 		"error": {
 			"status": "RESOURCE_EXHAUSTED",
 			"details": [
@@ -1003,64 +1030,66 @@ func TestHandleSmartRetry_ShortDelay_StickySession_FailedRetry_NilCache_NoPanic(
 			]
 		}
 	}`)
-	resp := &http.Response{
-		StatusCode: http.StatusTooManyRequests,
-		Header:     http.Header{},
-		Body:       io.NopCloser(bytes.NewReader(respBody)),
-	}
+		resp := &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     http.Header{},
+			Body:       io.NopCloser(bytes.NewReader(respBody)),
+		}
 
-	params := antigravityRetryLoopParams{
-		ctx:             context.Background(),
-		prefix:          "[test]",
-		account:         account,
-		accessToken:     "token",
-		action:          "generateContent",
-		body:            []byte(`{"input":"test"}`),
-		httpUpstream:    upstream,
-		accountRepo:     repo,
-		isStickySession: true,
-		groupID:         42,
-		sessionHash:     "sticky-hash-nil-cache",
-		handleError: func(ctx context.Context, prefix string, account *Account, statusCode int, headers http.Header, body []byte, requestedModel string, groupID int64, sessionHash string, isStickySession bool) *handleModelRateLimitResult {
-			return nil
-		},
-	}
+		params := antigravityRetryLoopParams{
+			ctx:             context.Background(),
+			prefix:          "[test]",
+			account:         account,
+			accessToken:     "token",
+			action:          "generateContent",
+			body:            []byte(`{"input":"test"}`),
+			httpUpstream:    upstream,
+			accountRepo:     repo,
+			isStickySession: true,
+			groupID:         42,
+			sessionHash:     "sticky-hash-nil-cache",
+			handleError: func(ctx context.Context, prefix string, account *Account, statusCode int, headers http.Header, body []byte, requestedModel string, groupID int64, sessionHash string, isStickySession bool) *handleModelRateLimitResult {
+				return nil
+			},
+		}
 
-	availableURLs := []string{"https://ag-1.test"}
+		availableURLs := []string{"https://ag-1.test"}
 
-	// cache 为 nil，不应 panic
-	svc := &AntigravityGatewayService{cache: nil}
-	require.NotPanics(t, func() {
-		result := svc.handleSmartRetry(params, resp, respBody, "https://ag-1.test", 0, availableURLs)
-		require.NotNil(t, result)
-		require.Equal(t, smartRetryActionBreakWithResp, result.action)
-		require.NotNil(t, result.switchError)
-		require.True(t, result.switchError.IsStickySession)
+		// cache 为 nil，不应 panic
+		svc := &AntigravityGatewayService{cache: nil}
+		require.NotPanics(t, func() {
+			result := svc.handleSmartRetry(params, resp, respBody, "https://ag-1.test", 0, availableURLs)
+			require.NotNil(t, result)
+			require.Equal(t, smartRetryActionBreakWithResp, result.action)
+			require.NotNil(t, result.switchError)
+			require.True(t, result.switchError.IsStickySession)
+		})
 	})
 }
 
 // TestHandleSmartRetry_ShortDelay_StickySession_SuccessRetry_NoDeleteSession
 // 重试成功时不应清除粘性会话（只有失败才清除）
 func TestHandleSmartRetry_ShortDelay_StickySession_SuccessRetry_NoDeleteSession(t *testing.T) {
-	successResp := &http.Response{
-		StatusCode: http.StatusOK,
-		Header:     http.Header{},
-		Body:       io.NopCloser(strings.NewReader(`{"result":"ok"}`)),
-	}
-	upstream := &mockSmartRetryUpstream{
-		responses: []*http.Response{successResp},
-		errors:    []error{nil},
-	}
+	synctest.Test(t, func(t *testing.T) {
+		successResp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{},
+			Body:       io.NopCloser(strings.NewReader(`{"result":"ok"}`)),
+		}
+		upstream := &mockSmartRetryUpstream{
+			responses: []*http.Response{successResp},
+			errors:    []error{nil},
+		}
 
-	cache := &stubSmartRetryCache{}
-	account := &Account{
-		ID:       13,
-		Name:     "acc-13",
-		Type:     AccountTypeOAuth,
-		Platform: PlatformAntigravity,
-	}
+		cache := &stubSmartRetryCache{}
+		account := &Account{
+			ID:       13,
+			Name:     "acc-13",
+			Type:     AccountTypeOAuth,
+			Platform: PlatformAntigravity,
+		}
 
-	respBody := []byte(`{
+		respBody := []byte(`{
 		"error": {
 			"status": "RESOURCE_EXHAUSTED",
 			"details": [
@@ -1069,41 +1098,42 @@ func TestHandleSmartRetry_ShortDelay_StickySession_SuccessRetry_NoDeleteSession(
 			]
 		}
 	}`)
-	resp := &http.Response{
-		StatusCode: http.StatusTooManyRequests,
-		Header:     http.Header{},
-		Body:       io.NopCloser(bytes.NewReader(respBody)),
-	}
+		resp := &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     http.Header{},
+			Body:       io.NopCloser(bytes.NewReader(respBody)),
+		}
 
-	params := antigravityRetryLoopParams{
-		ctx:             context.Background(),
-		prefix:          "[test]",
-		account:         account,
-		accessToken:     "token",
-		action:          "generateContent",
-		body:            []byte(`{"input":"test"}`),
-		httpUpstream:    upstream,
-		isStickySession: true,
-		groupID:         42,
-		sessionHash:     "sticky-hash-success",
-		handleError: func(ctx context.Context, prefix string, account *Account, statusCode int, headers http.Header, body []byte, requestedModel string, groupID int64, sessionHash string, isStickySession bool) *handleModelRateLimitResult {
-			return nil
-		},
-	}
+		params := antigravityRetryLoopParams{
+			ctx:             context.Background(),
+			prefix:          "[test]",
+			account:         account,
+			accessToken:     "token",
+			action:          "generateContent",
+			body:            []byte(`{"input":"test"}`),
+			httpUpstream:    upstream,
+			isStickySession: true,
+			groupID:         42,
+			sessionHash:     "sticky-hash-success",
+			handleError: func(ctx context.Context, prefix string, account *Account, statusCode int, headers http.Header, body []byte, requestedModel string, groupID int64, sessionHash string, isStickySession bool) *handleModelRateLimitResult {
+				return nil
+			},
+		}
 
-	availableURLs := []string{"https://ag-1.test"}
+		availableURLs := []string{"https://ag-1.test"}
 
-	svc := &AntigravityGatewayService{cache: cache}
-	result := svc.handleSmartRetry(params, resp, respBody, "https://ag-1.test", 0, availableURLs)
+		svc := &AntigravityGatewayService{cache: cache}
+		result := svc.handleSmartRetry(params, resp, respBody, "https://ag-1.test", 0, availableURLs)
 
-	require.NotNil(t, result)
-	require.Equal(t, smartRetryActionBreakWithResp, result.action)
-	require.NotNil(t, result.resp, "should return successful response")
-	require.Equal(t, http.StatusOK, result.resp.StatusCode)
-	require.Nil(t, result.switchError, "should not return switchError on success")
+		require.NotNil(t, result)
+		require.Equal(t, smartRetryActionBreakWithResp, result.action)
+		require.NotNil(t, result.resp, "should return successful response")
+		require.Equal(t, http.StatusOK, result.resp.StatusCode)
+		require.Nil(t, result.switchError, "should not return switchError on success")
 
-	// 核心断言：重试成功时不应清除粘性会话
-	require.Len(t, cache.deleteCalls, 0, "should NOT call DeleteSessionAccountID on successful retry")
+		// 核心断言：重试成功时不应清除粘性会话
+		require.Len(t, cache.deleteCalls, 0, "should NOT call DeleteSessionAccountID on successful retry")
+	})
 }
 
 // TestHandleSmartRetry_LongDelay_StickySession_ClearsSession
@@ -1168,21 +1198,22 @@ func TestHandleSmartRetry_LongDelay_StickySession_ClearsSession(t *testing.T) {
 // TestHandleSmartRetry_ShortDelay_NetworkError_StickySession_ClearsSession
 // 网络错误耗尽重试 + 粘性会话 → 也应清除粘性绑定
 func TestHandleSmartRetry_ShortDelay_NetworkError_StickySession_ClearsSession(t *testing.T) {
-	upstream := &mockSmartRetryUpstream{
-		responses: []*http.Response{nil}, // 网络错误
-		errors:    []error{nil},
-	}
+	synctest.Test(t, func(t *testing.T) {
+		upstream := &mockSmartRetryUpstream{
+			responses: []*http.Response{nil}, // 网络错误
+			errors:    []error{nil},
+		}
 
-	repo := &stubAntigravityAccountRepo{}
-	cache := &stubSmartRetryCache{}
-	account := &Account{
-		ID:       15,
-		Name:     "acc-15",
-		Type:     AccountTypeOAuth,
-		Platform: PlatformAntigravity,
-	}
+		repo := &stubAntigravityAccountRepo{}
+		cache := &stubSmartRetryCache{}
+		account := &Account{
+			ID:       15,
+			Name:     "acc-15",
+			Type:     AccountTypeOAuth,
+			Platform: PlatformAntigravity,
+		}
 
-	respBody := []byte(`{
+		respBody := []byte(`{
 		"error": {
 			"status": "RESOURCE_EXHAUSTED",
 			"details": [
@@ -1191,52 +1222,54 @@ func TestHandleSmartRetry_ShortDelay_NetworkError_StickySession_ClearsSession(t 
 			]
 		}
 	}`)
-	resp := &http.Response{
-		StatusCode: http.StatusTooManyRequests,
-		Header:     http.Header{},
-		Body:       io.NopCloser(bytes.NewReader(respBody)),
-	}
+		resp := &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     http.Header{},
+			Body:       io.NopCloser(bytes.NewReader(respBody)),
+		}
 
-	params := antigravityRetryLoopParams{
-		ctx:             context.Background(),
-		prefix:          "[test]",
-		account:         account,
-		accessToken:     "token",
-		action:          "generateContent",
-		body:            []byte(`{"input":"test"}`),
-		httpUpstream:    upstream,
-		accountRepo:     repo,
-		isStickySession: true,
-		groupID:         99,
-		sessionHash:     "sticky-net-error",
-		handleError: func(ctx context.Context, prefix string, account *Account, statusCode int, headers http.Header, body []byte, requestedModel string, groupID int64, sessionHash string, isStickySession bool) *handleModelRateLimitResult {
-			return nil
-		},
-	}
+		params := antigravityRetryLoopParams{
+			ctx:             context.Background(),
+			prefix:          "[test]",
+			account:         account,
+			accessToken:     "token",
+			action:          "generateContent",
+			body:            []byte(`{"input":"test"}`),
+			httpUpstream:    upstream,
+			accountRepo:     repo,
+			isStickySession: true,
+			groupID:         99,
+			sessionHash:     "sticky-net-error",
+			handleError: func(ctx context.Context, prefix string, account *Account, statusCode int, headers http.Header, body []byte, requestedModel string, groupID int64, sessionHash string, isStickySession bool) *handleModelRateLimitResult {
+				return nil
+			},
+		}
 
-	availableURLs := []string{"https://ag-1.test"}
+		availableURLs := []string{"https://ag-1.test"}
 
-	svc := &AntigravityGatewayService{cache: cache}
-	result := svc.handleSmartRetry(params, resp, respBody, "https://ag-1.test", 0, availableURLs)
+		svc := &AntigravityGatewayService{cache: cache}
+		result := svc.handleSmartRetry(params, resp, respBody, "https://ag-1.test", 0, availableURLs)
 
-	require.NotNil(t, result)
-	require.NotNil(t, result.switchError)
-	require.True(t, result.switchError.IsStickySession)
+		require.NotNil(t, result)
+		require.NotNil(t, result.switchError)
+		require.True(t, result.switchError.IsStickySession)
 
-	// 核心断言：网络错误耗尽重试后也应清除粘性绑定
-	require.Len(t, cache.deleteCalls, 1, "should call DeleteSessionAccountID after network error exhausts retry")
-	require.Equal(t, int64(99), cache.deleteCalls[0].groupID)
-	require.Equal(t, "sticky-net-error", cache.deleteCalls[0].sessionHash)
+		// 核心断言：网络错误耗尽重试后也应清除粘性绑定
+		require.Len(t, cache.deleteCalls, 1, "should call DeleteSessionAccountID after network error exhausts retry")
+		require.Equal(t, int64(99), cache.deleteCalls[0].groupID)
+		require.Equal(t, "sticky-net-error", cache.deleteCalls[0].sessionHash)
 
-	require.Len(t, repo.modelRateLimitCalls, 2)
-	require.Equal(t, "gemini-3-flash", repo.modelRateLimitCalls[0].modelKey)
-	require.Equal(t, antigravityGeminiModelRateLimitKey, repo.modelRateLimitCalls[1].modelKey)
+		require.Len(t, repo.modelRateLimitCalls, 2)
+		require.Equal(t, "gemini-3-flash", repo.modelRateLimitCalls[0].modelKey)
+		require.Equal(t, antigravityGeminiModelRateLimitKey, repo.modelRateLimitCalls[1].modelKey)
+	})
 }
 
 // TestHandleSmartRetry_ShortDelay_503_StickySession_FailedRetry_ClearsSession
 // 429 + 短延迟 + 粘性会话 + 重试失败 → 清除粘性绑定
 func TestHandleSmartRetry_ShortDelay_503_StickySession_FailedRetry_ClearsSession(t *testing.T) {
-	failRespBody := `{
+	synctest.Test(t, func(t *testing.T) {
+		failRespBody := `{
 		"error": {
 			"code": 429,
 			"status": "RESOURCE_EXHAUSTED",
@@ -1246,26 +1279,26 @@ func TestHandleSmartRetry_ShortDelay_503_StickySession_FailedRetry_ClearsSession
 			]
 		}
 	}`
-	failResp := &http.Response{
-		StatusCode: http.StatusTooManyRequests,
-		Header:     http.Header{},
-		Body:       io.NopCloser(strings.NewReader(failRespBody)),
-	}
-	upstream := &mockSmartRetryUpstream{
-		responses: []*http.Response{failResp},
-		errors:    []error{nil},
-	}
+		failResp := &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     http.Header{},
+			Body:       io.NopCloser(strings.NewReader(failRespBody)),
+		}
+		upstream := &mockSmartRetryUpstream{
+			responses: []*http.Response{failResp},
+			errors:    []error{nil},
+		}
 
-	repo := &stubAntigravityAccountRepo{}
-	cache := &stubSmartRetryCache{}
-	account := &Account{
-		ID:       16,
-		Name:     "acc-16",
-		Type:     AccountTypeOAuth,
-		Platform: PlatformAntigravity,
-	}
+		repo := &stubAntigravityAccountRepo{}
+		cache := &stubSmartRetryCache{}
+		account := &Account{
+			ID:       16,
+			Name:     "acc-16",
+			Type:     AccountTypeOAuth,
+			Platform: PlatformAntigravity,
+		}
 
-	respBody := []byte(`{
+		respBody := []byte(`{
 		"error": {
 			"code": 429,
 			"status": "RESOURCE_EXHAUSTED",
@@ -1275,55 +1308,58 @@ func TestHandleSmartRetry_ShortDelay_503_StickySession_FailedRetry_ClearsSession
 			]
 		}
 	}`)
-	resp := &http.Response{
-		StatusCode: http.StatusTooManyRequests,
-		Header:     http.Header{},
-		Body:       io.NopCloser(bytes.NewReader(respBody)),
-	}
+		resp := &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     http.Header{},
+			Body:       io.NopCloser(bytes.NewReader(respBody)),
+		}
 
-	params := antigravityRetryLoopParams{
-		ctx:             context.Background(),
-		prefix:          "[test]",
-		account:         account,
-		accessToken:     "token",
-		action:          "generateContent",
-		body:            []byte(`{"input":"test"}`),
-		httpUpstream:    upstream,
-		accountRepo:     repo,
-		isStickySession: true,
-		groupID:         77,
-		sessionHash:     "sticky-503-short",
-		handleError: func(ctx context.Context, prefix string, account *Account, statusCode int, headers http.Header, body []byte, requestedModel string, groupID int64, sessionHash string, isStickySession bool) *handleModelRateLimitResult {
-			return nil
-		},
-	}
+		params := antigravityRetryLoopParams{
+			ctx:             context.Background(),
+			prefix:          "[test]",
+			account:         account,
+			accessToken:     "token",
+			action:          "generateContent",
+			body:            []byte(`{"input":"test"}`),
+			httpUpstream:    upstream,
+			accountRepo:     repo,
+			isStickySession: true,
+			groupID:         77,
+			sessionHash:     "sticky-503-short",
+			handleError: func(ctx context.Context, prefix string, account *Account, statusCode int, headers http.Header, body []byte, requestedModel string, groupID int64, sessionHash string, isStickySession bool) *handleModelRateLimitResult {
+				return nil
+			},
+		}
 
-	availableURLs := []string{"https://ag-1.test"}
+		availableURLs := []string{"https://ag-1.test"}
 
-	svc := &AntigravityGatewayService{cache: cache}
-	result := svc.handleSmartRetry(params, resp, respBody, "https://ag-1.test", 0, availableURLs)
+		svc := &AntigravityGatewayService{cache: cache}
+		result := svc.handleSmartRetry(params, resp, respBody, "https://ag-1.test", 0, availableURLs)
 
-	require.NotNil(t, result)
-	require.NotNil(t, result.switchError)
-	require.True(t, result.switchError.IsStickySession)
+		require.NotNil(t, result)
+		require.NotNil(t, result.switchError)
+		require.True(t, result.switchError.IsStickySession)
 
-	// 验证粘性绑定被清除
-	require.Len(t, cache.deleteCalls, 1)
-	require.Equal(t, int64(77), cache.deleteCalls[0].groupID)
-	require.Equal(t, "sticky-503-short", cache.deleteCalls[0].sessionHash)
+		// 验证粘性绑定被清除
+		require.Len(t, cache.deleteCalls, 1)
+		require.Equal(t, int64(77), cache.deleteCalls[0].groupID)
+		require.Equal(t, "sticky-503-short", cache.deleteCalls[0].sessionHash)
 
-	// 验证模型限流已设置：Gemini 同时写入精确模型和家族级 scope
-	require.Len(t, repo.modelRateLimitCalls, 2)
-	require.Equal(t, "gemini-3-pro", repo.modelRateLimitCalls[0].modelKey)
-	require.Equal(t, antigravityGeminiModelRateLimitKey, repo.modelRateLimitCalls[1].modelKey)
+		// 验证模型限流已设置：Gemini 同时写入精确模型和家族级 scope
+		require.Len(t, repo.modelRateLimitCalls, 2)
+		require.Equal(t, "gemini-3-pro", repo.modelRateLimitCalls[0].modelKey)
+		require.Equal(t, antigravityGeminiModelRateLimitKey, repo.modelRateLimitCalls[1].modelKey)
+	})
 }
 
 // TestAntigravityRetryLoop_SmartRetryFailed_StickySession_SwitchErrorPropagates
 // 集成测试：antigravityRetryLoop → handleSmartRetry → switchError 传播
 // 验证 IsStickySession 正确传递到上层，且粘性绑定被清除
 func TestAntigravityRetryLoop_SmartRetryFailed_StickySession_SwitchErrorPropagates(t *testing.T) {
-	// 初始 429 响应
-	initialRespBody := []byte(`{
+	synctest.Test(t, func(t *testing.T) {
+		isolateAntigravityRetryAvailability(t)
+		// 初始 429 响应
+		initialRespBody := []byte(`{
 		"error": {
 			"status": "RESOURCE_EXHAUSTED",
 			"details": [
@@ -1332,14 +1368,14 @@ func TestAntigravityRetryLoop_SmartRetryFailed_StickySession_SwitchErrorPropagat
 			]
 		}
 	}`)
-	initialResp := &http.Response{
-		StatusCode: http.StatusTooManyRequests,
-		Header:     http.Header{},
-		Body:       io.NopCloser(bytes.NewReader(initialRespBody)),
-	}
+		initialResp := &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     http.Header{},
+			Body:       io.NopCloser(bytes.NewReader(initialRespBody)),
+		}
 
-	// 智能重试也返回 429
-	retryRespBody := `{
+		// 智能重试也返回 429
+		retryRespBody := `{
 		"error": {
 			"status": "RESOURCE_EXHAUSTED",
 			"details": [
@@ -1348,58 +1384,59 @@ func TestAntigravityRetryLoop_SmartRetryFailed_StickySession_SwitchErrorPropagat
 			]
 		}
 	}`
-	retryResp := &http.Response{
-		StatusCode: http.StatusTooManyRequests,
-		Header:     http.Header{},
-		Body:       io.NopCloser(strings.NewReader(retryRespBody)),
-	}
+		retryResp := &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     http.Header{},
+			Body:       io.NopCloser(strings.NewReader(retryRespBody)),
+		}
 
-	upstream := &mockSmartRetryUpstream{
-		responses: []*http.Response{initialResp, retryResp},
-		errors:    []error{nil, nil},
-	}
+		upstream := &mockSmartRetryUpstream{
+			responses: []*http.Response{initialResp, retryResp},
+			errors:    []error{nil, nil},
+		}
 
-	repo := &stubAntigravityAccountRepo{}
-	cache := &stubSmartRetryCache{}
-	account := &Account{
-		ID:          17,
-		Name:        "acc-17",
-		Type:        AccountTypeOAuth,
-		Platform:    PlatformAntigravity,
-		Schedulable: true,
-		Status:      StatusActive,
-		Concurrency: 1,
-	}
+		repo := &stubAntigravityAccountRepo{}
+		cache := &stubSmartRetryCache{}
+		account := &Account{
+			ID:          17,
+			Name:        "acc-17",
+			Type:        AccountTypeOAuth,
+			Platform:    PlatformAntigravity,
+			Schedulable: true,
+			Status:      StatusActive,
+			Concurrency: 1,
+		}
 
-	svc := &AntigravityGatewayService{cache: cache}
-	result, err := svc.antigravityRetryLoop(antigravityRetryLoopParams{
-		ctx:             context.Background(),
-		prefix:          "[test]",
-		account:         account,
-		accessToken:     "token",
-		action:          "generateContent",
-		body:            []byte(`{"input":"test"}`),
-		httpUpstream:    upstream,
-		accountRepo:     repo,
-		isStickySession: true,
-		groupID:         55,
-		sessionHash:     "sticky-loop-test",
-		handleError: func(ctx context.Context, prefix string, account *Account, statusCode int, headers http.Header, body []byte, requestedModel string, groupID int64, sessionHash string, isStickySession bool) *handleModelRateLimitResult {
-			return nil
-		},
+		svc := &AntigravityGatewayService{cache: cache}
+		result, err := svc.antigravityRetryLoop(antigravityRetryLoopParams{
+			ctx:             context.Background(),
+			prefix:          "[test]",
+			account:         account,
+			accessToken:     "token",
+			action:          "generateContent",
+			body:            []byte(`{"input":"test"}`),
+			httpUpstream:    upstream,
+			accountRepo:     repo,
+			isStickySession: true,
+			groupID:         55,
+			sessionHash:     "sticky-loop-test",
+			handleError: func(ctx context.Context, prefix string, account *Account, statusCode int, headers http.Header, body []byte, requestedModel string, groupID int64, sessionHash string, isStickySession bool) *handleModelRateLimitResult {
+				return nil
+			},
+		})
+
+		require.Nil(t, result, "should not return result when switchError")
+		require.NotNil(t, err, "should return error")
+
+		var switchErr *AntigravityAccountSwitchError
+		require.ErrorAs(t, err, &switchErr, "error should be AntigravityAccountSwitchError")
+		require.Equal(t, account.ID, switchErr.OriginalAccountID)
+		require.Equal(t, "claude-opus-4-6", switchErr.RateLimitedModel)
+		require.True(t, switchErr.IsStickySession, "IsStickySession must propagate through retryLoop")
+
+		// 验证粘性绑定被清除
+		require.Len(t, cache.deleteCalls, 1, "should clear sticky session in handleSmartRetry")
+		require.Equal(t, int64(55), cache.deleteCalls[0].groupID)
+		require.Equal(t, "sticky-loop-test", cache.deleteCalls[0].sessionHash)
 	})
-
-	require.Nil(t, result, "should not return result when switchError")
-	require.NotNil(t, err, "should return error")
-
-	var switchErr *AntigravityAccountSwitchError
-	require.ErrorAs(t, err, &switchErr, "error should be AntigravityAccountSwitchError")
-	require.Equal(t, account.ID, switchErr.OriginalAccountID)
-	require.Equal(t, "claude-opus-4-6", switchErr.RateLimitedModel)
-	require.True(t, switchErr.IsStickySession, "IsStickySession must propagate through retryLoop")
-
-	// 验证粘性绑定被清除
-	require.Len(t, cache.deleteCalls, 1, "should clear sticky session in handleSmartRetry")
-	require.Equal(t, int64(55), cache.deleteCalls[0].groupID)
-	require.Equal(t, "sticky-loop-test", cache.deleteCalls[0].sessionHash)
 }

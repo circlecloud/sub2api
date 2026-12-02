@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -173,30 +174,29 @@ func TestGeminiForward_Repeated401RuleHitEscalatesToError(t *testing.T) {
 }
 
 func TestGeminiForward_UncheckedFinalResponseIsCheckedAfterLoop(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	if testing.Short() {
-		t.Skip("包含一次 1s 的重试退避")
-	}
-	// 第一次 503 在循环内检查后重试；第二次非签名 400 走 Claude 兼容层的签名分支，循环内不检查。
-	svc, upstream, repo := newGeminiSingleCheckService(
-		geminiSequenceUpstreamResponse{status: http.StatusServiceUnavailable, body: `{"error":{"code":503,"message":"backend busy","status":"UNAVAILABLE"}}`},
-		geminiSequenceUpstreamResponse{status: http.StatusBadRequest, body: `{"error":{"code":400,"message":"quota project misconfigured","status":"FAILED_PRECONDITION"}}`},
-	)
-	svc.cfg.Gateway.MaxSameAccountRetriesGemini = 1
-	account := geminiAPIKeyAccountWithTempRule(map[string]any{
-		"error_code":       float64(400),
-		"keywords":         []any{"misconfigured"},
-		"duration_minutes": float64(30),
-		"scope":            TempUnschedScopeAccount,
+	synctest.Test(t, func(t *testing.T) {
+		gin.SetMode(gin.TestMode)
+		// 第一次 503 在循环内检查后重试；第二次非签名 400 走 Claude 兼容层的签名分支，循环内不检查。
+		svc, upstream, repo := newGeminiSingleCheckService(
+			geminiSequenceUpstreamResponse{status: http.StatusServiceUnavailable, body: `{"error":{"code":503,"message":"backend busy","status":"UNAVAILABLE"}}`},
+			geminiSequenceUpstreamResponse{status: http.StatusBadRequest, body: `{"error":{"code":400,"message":"quota project misconfigured","status":"FAILED_PRECONDITION"}}`},
+		)
+		svc.cfg.Gateway.MaxSameAccountRetriesGemini = 1
+		account := geminiAPIKeyAccountWithTempRule(map[string]any{
+			"error_code":       float64(400),
+			"keywords":         []any{"misconfigured"},
+			"duration_minutes": float64(30),
+			"scope":            TempUnschedScopeAccount,
+		})
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		body := []byte(`{"model":"gemini-2.5-flash","max_tokens":16,"messages":[{"role":"user","content":"hello"}]}`)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(body))
+
+		_, err := svc.Forward(context.Background(), c, account, body)
+
+		var failoverErr *UpstreamFailoverError
+		require.True(t, errors.As(err, &failoverErr), "400 规则命中应换号，got %T: %v", err, err)
+		require.Equal(t, 2, upstream.calls)
+		require.Equal(t, 1, repo.tempCalls, "循环内未检查的最终响应应在循环外检查")
 	})
-	c, _ := gin.CreateTestContext(httptest.NewRecorder())
-	body := []byte(`{"model":"gemini-2.5-flash","max_tokens":16,"messages":[{"role":"user","content":"hello"}]}`)
-	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(body))
-
-	_, err := svc.Forward(context.Background(), c, account, body)
-
-	var failoverErr *UpstreamFailoverError
-	require.True(t, errors.As(err, &failoverErr), "400 规则命中应换号，got %T: %v", err, err)
-	require.Equal(t, 2, upstream.calls)
-	require.Equal(t, 1, repo.tempCalls, "循环内未检查的最终响应应在循环外检查")
 }

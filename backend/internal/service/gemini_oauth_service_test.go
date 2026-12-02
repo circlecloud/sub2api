@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -891,33 +892,35 @@ func TestGeminiOAuthService_RefreshToken_NonRetryableError(t *testing.T) {
 func TestGeminiOAuthService_RefreshToken_RetryableError(t *testing.T) {
 	t.Parallel()
 
-	callCount := 0
-	client := &mockGeminiOAuthClient{
-		refreshTokenFunc: func(ctx context.Context, oauthType, refreshToken, proxyURL string) (*geminicli.TokenResponse, error) {
-			callCount++
-			if callCount <= 2 {
-				return nil, fmt.Errorf("temporary network error")
-			}
-			return &geminicli.TokenResponse{
-				AccessToken: "recovered",
-				ExpiresIn:   3600,
-			}, nil
-		},
-	}
+	synctest.Test(t, func(t *testing.T) {
+		callCount := 0
+		client := &mockGeminiOAuthClient{
+			refreshTokenFunc: func(ctx context.Context, oauthType, refreshToken, proxyURL string) (*geminicli.TokenResponse, error) {
+				callCount++
+				if callCount <= 2 {
+					return nil, fmt.Errorf("temporary network error")
+				}
+				return &geminicli.TokenResponse{
+					AccessToken: "recovered",
+					ExpiresIn:   3600,
+				}, nil
+			},
+		}
 
-	svc := NewGeminiOAuthService(nil, client, nil, nil, &config.Config{})
-	defer svc.Stop()
+		svc := NewGeminiOAuthService(nil, client, nil, nil, &config.Config{})
+		defer svc.Stop()
 
-	info, err := svc.RefreshToken(context.Background(), "code_assist", "rt", "")
-	if err != nil {
-		t.Fatalf("RefreshToken 应在重试后成功: %v", err)
-	}
-	if info.AccessToken != "recovered" {
-		t.Fatalf("AccessToken 不匹配: got=%q", info.AccessToken)
-	}
-	if callCount < 3 {
-		t.Fatalf("应至少调用 3 次（2 次失败 + 1 次成功）: got=%d", callCount)
-	}
+		info, err := svc.RefreshToken(context.Background(), "code_assist", "rt", "")
+		if err != nil {
+			t.Fatalf("RefreshToken 应在重试后成功: %v", err)
+		}
+		if info.AccessToken != "recovered" {
+			t.Fatalf("AccessToken 不匹配: got=%q", info.AccessToken)
+		}
+		if callCount < 3 {
+			t.Fatalf("应至少调用 3 次（2 次失败 + 1 次成功）: got=%d", callCount)
+		}
+	})
 }
 
 // =====================

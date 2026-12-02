@@ -35,8 +35,12 @@ func (c *openAIWSSlowPongCaptureConn) Ping(ctx context.Context) error {
 	}
 }
 
-// 轮次间隔后的预检 ping 经代理可能 2 秒多才回 pong：慢 pong 不应被判为连接失效而换连。
-func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_PreflightPingToleratesSlowPong(t *testing.T) {
+func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_PreflightPingReusesHealthyConnection(t *testing.T) {
+	runOpenAIGatewayServiceProxyResponsesWebSocketFromClientPreflightPingKeepsHealthyConnection(t, 0)
+}
+
+func runOpenAIGatewayServiceProxyResponsesWebSocketFromClientPreflightPingKeepsHealthyConnection(t *testing.T, pongDelay time.Duration) {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 	prevPreflightPingIdle := openAIWSIngressPreflightPingIdle
 	openAIWSIngressPreflightPingIdle = 0
@@ -66,7 +70,7 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_PreflightPingTol
 				[]byte(`{"type":"response.completed","response":{"id":"resp_slow_pong_2","model":"gpt-5.1","usage":{"input_tokens":1,"output_tokens":1}}}`),
 			},
 		},
-		delay: 2500 * time.Millisecond,
+		delay: pongDelay,
 	}
 	fallback := &openAIWSCaptureConn{
 		events: [][]byte{
@@ -75,6 +79,7 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_PreflightPingTol
 	}
 	dialer := &openAIWSQueueDialer{conns: []openAIWSClientConn{slowConn, fallback}}
 	pool := newOpenAIWSConnPool(cfg)
+	defer pool.Close()
 	pool.setClientDialerForTest(dialer)
 
 	svc := &OpenAIGatewayService{
@@ -149,7 +154,7 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_PreflightPingTol
 	writeMessage(`{"type":"response.create","model":"gpt-5.1","stream":false,"input":[{"type":"input_text","text":"hello"}]}`)
 	require.Equal(t, "resp_slow_pong_1", gjson.GetBytes(readMessage(), "response.id").String())
 	writeMessage(`{"type":"response.create","model":"gpt-5.1","stream":false,"input":[{"type":"input_text","text":"world"}]}`)
-	require.Equal(t, "resp_slow_pong_2", gjson.GetBytes(readMessage(), "response.id").String(), "慢 pong 的健康会话连接应继续使用")
+	require.Equal(t, "resp_slow_pong_2", gjson.GetBytes(readMessage(), "response.id").String(), "健康会话连接应继续使用")
 
 	require.NoError(t, clientConn.Close(coderws.StatusNormalClosure, "done"))
 	select {
@@ -159,7 +164,7 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_PreflightPingTol
 		t.Fatal("等待 ingress websocket 结束超时")
 	}
 	require.GreaterOrEqual(t, slowConn.pings.Load(), int32(1), "第二轮前应执行预检 ping")
-	require.Equal(t, 1, dialer.DialCount(), "预检 ping 慢于 2 秒不应换连")
+	require.Equal(t, 1, dialer.DialCount(), "预检 ping 成功后应复用同一连接")
 }
 
 // 场景：池内两条空闲连接同批陈旧（首读即失败）。首轮拿到其一失败后重试，

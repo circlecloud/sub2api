@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -569,6 +570,94 @@ func TestExcelTempUnschedulableForwardCancellation(t *testing.T) {
 	}
 }
 
+func TestExcelTempUnschedulableSSEReconnectTransportFailure(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		for _, scope := range []string{TempUnschedScopeAccount, TempUnschedScopeModel} {
+			for _, outcome := range []string{"rules", "empty", "canceled"} {
+				name := map[bool]string{false: "buffered", true: "stream"}[stream] + "/" + scope + "/" + outcome
+				t.Run(name, func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						rule := TempUnschedulableRule{ErrorCode: 0, Keywords: []string{"unavailable"}, DurationMinutes: 7, Scope: scope}
+						settings := excelRuntimeSettings(t, "[1]", "50", "error")
+						rules := []TempUnschedulableRule{rule}
+						if outcome == "empty" {
+							rules = nil
+						}
+						setExcelTempRuleSettings(t, settings, rules)
+						parent := excelTestParent()
+						parent.Credentials["temp_unschedulable_enabled"] = true
+						parent.Credentials["temp_unschedulable_rules"] = []any{excelTempLocalRule(0, "unavailable", TempUnschedScopeAccount, 1)}
+						repo := &excelTempRuleRepo{parent: parent}
+						ctx, cancel := context.WithCancel(context.Background())
+						defer cancel()
+						attempts := 0
+						transport := &excelTestHTTP{do: func(*http.Request, string, int64, int) (*http.Response, error) {
+							attempts++
+							if attempts == 1 {
+								wire := excelFrame(t, map[string]any{"type": "response.failed", "response": map[string]any{"status": "failed", "error": map[string]any{"code": "rate_limit_exceeded", "message": "retry this accepted SSE request"}}})
+								return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}, "Retry-After-Ms": []string{"1"}}, Body: io.NopCloser(strings.NewReader(wire))}, nil
+							}
+							require.Equal(t, 2, attempts, "a reconnect transport failure must not schedule another replay")
+							updated := rule
+							updated.DurationMinutes = 3
+							if outcome != "empty" {
+								updated.Keywords = []string{"different"}
+							}
+							setExcelTempRuleSettings(t, settings, []TempUnschedulableRule{updated})
+							if outcome == "canceled" {
+								cancel()
+								return nil, context.Canceled
+							}
+							return nil, errors.New("reconnect upstream unavailable")
+						}}
+						svc := excelPublicTestService(t, transport)
+						svc.accountRepo = repo
+						svc.settingService = settings
+						svc.rateLimitService = newExcelTestRateLimiter(t, repo)
+						svc.rateLimitService.SetSettingService(settings)
+						route := excelTestAccount()
+						repo.route = route
+						raw := excelJSON(t, excelPublicRequest("responses", stream))
+						c, _ := excelTestContext(string(raw))
+						c.Request = c.Request.WithContext(ctx)
+						result, err := excelPublicForward(svc, c, route, raw, "responses")
+						require.Error(t, err)
+						require.Equal(t, 2, transport.calls, "the first HTTP 200 must reopen exactly once before the transport failure")
+						var failover *UpstreamFailoverError
+						require.False(t, errors.As(err, &failover), "accepted SSE failures remain stream errors")
+						require.NotNil(t, result)
+						require.False(t, result.StreamCompleted)
+						require.False(t, result.HasExcelBillableUsage())
+						if outcome != "rules" {
+							require.Empty(t, repo.tempHits, "cancellation and empty snapshots must not cool down any account")
+							require.Empty(t, repo.modelHits)
+							if outcome == "canceled" {
+								require.ErrorIs(t, ctx.Err(), context.Canceled)
+							}
+							return
+						}
+						hits := repo.tempHits
+						if scope == TempUnschedScopeModel {
+							hits = repo.modelHits
+							require.Empty(t, repo.tempHits)
+						} else {
+							require.Empty(t, repo.modelHits)
+						}
+						require.Len(t, hits, 1)
+						if scope == TempUnschedScopeModel {
+							require.Equal(t, "gpt-5.6-sol", hits[0].model)
+						}
+						require.Equal(t, route.ID, hits[0].id)
+						var state TempUnschedState
+						require.NoError(t, json.Unmarshal([]byte(hits[0].reason), &state))
+						require.Zero(t, state.StatusCode)
+						require.Equal(t, int64(7*60), state.UntilUnix-state.TriggeredAtUnix, "reconnect uses the original settings snapshot")
+					})
+				})
+			}
+		}
+	}
+}
 
 func TestExcelTempUnschedulableUnmatchedSharedErrors(t *testing.T) {
 	for _, tc := range []struct {

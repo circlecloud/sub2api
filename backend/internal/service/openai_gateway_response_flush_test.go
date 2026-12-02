@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -303,8 +304,14 @@ func TestOpenAIResponseFlush_CanceledAfterOutputFlushesResidualWithoutErrorEvent
 }
 
 func TestOpenAIResponseFlush_KeepaliveFlushesImmediately(t *testing.T) {
+	synctest.Test(t, runOpenAIResponseFlushKeepaliveFlushesImmediately)
+}
+
+func runOpenAIResponseFlushKeepaliveFlushesImmediately(t *testing.T) {
+	setOpenAITTFTModeForStreamTest(t, OpenAITTFTModeSemantic)
 	recorder := newOpenAIResponseFlushRecorder()
 	reader, writer := io.Pipe()
+	defer func() { _ = writer.Close(); _ = reader.Close() }()
 	resultCh, errCh := runOpenAIResponseFlushTestAsync(recorder, reader, config.GatewayConfig{StreamKeepaliveInterval: 1})
 
 	waitOpenAIResponseFlushCount(t, recorder, 1)
@@ -322,6 +329,11 @@ func TestOpenAIResponseFlush_KeepaliveFlushesImmediately(t *testing.T) {
 }
 
 func TestOpenAIResponseFlush_KeepaliveDoesNotSplitOpenEvent(t *testing.T) {
+	synctest.Test(t, runOpenAIResponseFlushKeepaliveDoesNotSplitOpenEvent)
+}
+
+func runOpenAIResponseFlushKeepaliveDoesNotSplitOpenEvent(t *testing.T) {
+	setOpenAITTFTModeForStreamTest(t, OpenAITTFTModeSemantic)
 	const dataLine = `data: {"type":"response.output_text.delta","delta":"a"}`
 	// Filling the 16-slot scan queue proves the main loop processed data before the reader reaches the gated blank.
 	dataLines := make([]string, 17)
@@ -333,6 +345,10 @@ func TestOpenAIResponseFlush_KeepaliveDoesNotSplitOpenEvent(t *testing.T) {
 	terminal := "data: [DONE]\n\n"
 	allowBlank := make(chan struct{})
 	allowTerminal := make(chan struct{})
+	releaseBlank := sync.OnceFunc(func() { close(allowBlank) })
+	releaseTerminal := sync.OnceFunc(func() { close(allowTerminal) })
+	defer releaseBlank()
+	defer releaseTerminal()
 	blankWaiting := make(chan struct{})
 	terminalWaiting := make(chan struct{})
 	reader := &stagedOpenAISSEReadCloser{
@@ -345,21 +361,21 @@ func TestOpenAIResponseFlush_KeepaliveDoesNotSplitOpenEvent(t *testing.T) {
 
 	waitOpenAIResponseFlushSignal(t, blankWaiting)
 	timer := time.NewTimer(1250 * time.Millisecond)
+	defer timer.Stop()
 	select {
 	case count := <-recorder.flushEvents:
-		timer.Stop()
 		t.Fatalf("keepalive flushed open event before its blank boundary: flush %d", count)
 	case <-timer.C:
 	}
 
-	close(allowBlank)
+	releaseBlank()
 	waitOpenAIResponseFlushSignal(t, terminalWaiting)
 	waitOpenAIResponseFlushCount(t, recorder, 1)
 	gotBody, flushes := recorder.snapshot()
 	require.Equal(t, completeEvent, gotBody)
 	require.Equal(t, []string{completeEvent}, flushes)
 
-	close(allowTerminal)
+	releaseTerminal()
 	require.NoError(t, <-errCh)
 	require.NotNil(t, <-resultCh)
 	gotBody, flushes = recorder.snapshot()
@@ -473,6 +489,11 @@ func TestOpenAIResponseFlush_CompatibleAPIKeyDoesNotUseCodexBareErrorSynthesis(t
 }
 
 func TestOpenAIResponseFlush_RecentBareErrorAllowsCompletedBeforeIdleTimeout(t *testing.T) {
+	synctest.Test(t, runOpenAIResponseFlushRecentBareErrorAllowsCompletedBeforeIdleTimeout)
+}
+
+func runOpenAIResponseFlushRecentBareErrorAllowsCompletedBeforeIdleTimeout(t *testing.T) {
+	setOpenAITTFTModeForStreamTest(t, OpenAITTFTModeSemantic)
 	reader, writer := io.Pipe()
 	defer func() { _ = writer.Close() }()
 	recorder := newOpenAIResponseFlushRecorder()
@@ -514,26 +535,29 @@ func TestOpenAIResponseFlush_BareErrorTimeoutSynthesizesFailed(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			reader, writer := io.Pipe()
-			defer func() { _ = writer.Close() }()
-			recorder := newOpenAIResponseFlushRecorder()
-			resultCh, errCh := runOpenAIResponseFlushTestAsync(recorder, reader, tt.cfg)
+			synctest.Test(t, func(t *testing.T) {
+				setOpenAITTFTModeForStreamTest(t, OpenAITTFTModeSemantic)
+				reader, writer := io.Pipe()
+				defer func() { _ = writer.Close() }()
+				recorder := newOpenAIResponseFlushRecorder()
+				resultCh, errCh := runOpenAIResponseFlushTestAsync(recorder, reader, tt.cfg)
 
-			_, writeErr := io.WriteString(writer, "data: {\"type\":\"error\",\"error\":{\"code\":\"invalid_request\",\"message\":\"bad request\"}}\n\n")
-			require.NoError(t, writeErr)
+				_, writeErr := io.WriteString(writer, "data: {\"type\":\"error\",\"error\":{\"code\":\"invalid_request\",\"message\":\"bad request\"}}\n\n")
+				require.NoError(t, writeErr)
 
-			select {
-			case err := <-errCh:
-				require.Error(t, err)
-				require.Contains(t, err.Error(), "upstream response failed")
-			case <-time.After(3 * time.Second):
-				t.Fatal("timed out waiting for bare error terminal synthesis")
-			}
-			require.NotNil(t, <-resultCh)
-			body, flushes := recorder.snapshot()
-			require.NotContains(t, body, `"type":"error"`)
-			require.Equal(t, 1, strings.Count(body, `"type":"response.failed"`))
-			require.Len(t, flushes, 1)
+				select {
+				case err := <-errCh:
+					require.Error(t, err)
+					require.Contains(t, err.Error(), "upstream response failed")
+				case <-time.After(3 * time.Second):
+					t.Fatal("timed out waiting for bare error terminal synthesis")
+				}
+				require.NotNil(t, <-resultCh)
+				body, flushes := recorder.snapshot()
+				require.NotContains(t, body, `"type":"error"`)
+				require.Equal(t, 1, strings.Count(body, `"type":"response.failed"`))
+				require.Len(t, flushes, 1)
+			})
 		})
 	}
 }

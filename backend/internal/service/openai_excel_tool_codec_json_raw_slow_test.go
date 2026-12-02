@@ -37,3 +37,39 @@ func TestSlowExcelJSONRawReferencesByteChunks(t *testing.T) {
 		t.Fatalf("references re-scanned input: wire=%d scanned=%d fragment=%d", len(wire), parser.outer.scanned, parser.outer.fragmentScanned)
 	}
 }
+
+func TestSlowExcelToolCodecReconstructedBudgets(t *testing.T) {
+	for _, protocol := range []ExcelToolProtocol{ExcelToolProtocolRAW, ExcelToolProtocolJSON, ExcelToolProtocolJSONRaw} {
+		for _, kind := range []string{"function", "custom"} {
+			for _, name := range []string{"exact_ascii", "over_ascii", "exact_html", "over_line_separator"} {
+				t.Run(string(protocol)+"/"+kind+"/"+name, func(t *testing.T) {
+					overhead := len(`{"code":""}`)
+					if kind == "custom" {
+						overhead = len(`{"input":""}`)
+					}
+					room := excelToolClientMaxBytes - overhead
+					var text string
+					valid := true
+					switch name {
+					case "exact_ascii":
+						text = strings.Repeat("x", room)
+					case "over_ascii":
+						text, valid = strings.Repeat("x", room+1), false
+					case "exact_html":
+						text = strings.Repeat("<", room/6) + strings.Repeat("x", room%6)
+					case "over_line_separator":
+						text, valid = strings.Repeat("\u2028", room/6)+strings.Repeat("x", room%6+1), false
+					}
+					runExcelToolCodecReconstructedBudget(t, protocol, kind, text, valid)
+				})
+			}
+		}
+	}
+	t.Run("oversized_outer_parser", func(t *testing.T) {
+		parser := newExcelTransportParserWithOptions(excelToolOptions{Protocol: ExcelToolProtocolJSONRaw})
+		parser.feed(strings.Repeat(" ", excelToolOuterMaxBytes+1))
+		if !parser.failed {
+			t.Fatal("oversized outer wire accepted")
+		}
+	})
+}

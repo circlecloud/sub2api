@@ -84,6 +84,74 @@ func TestImageUpscaleTierIngress(t *testing.T) {
 	}
 }
 
+func TestImageUpscaleTierPolicyAndGeometry(t *testing.T) {
+	for _, size := range []string{"1k", "2k", "4k"} {
+		edge := imageUpscaleTierEdge(size)
+		for _, delta := range []int{-1, 0, 1} {
+			want := "auto"
+			if delta < 0 {
+				want = size
+			}
+			require.Equal(t, want, resolveOpenAIImageAutoUpscaleSize("auto", size, edge+delta, (edge+delta)/2))
+		}
+	}
+	runImageUpscalePolicyAndGeometry(t, "64x32", 64)
+}
+
+func runImageUpscalePolicyAndGeometry(t *testing.T, size string, edge int) {
+	t.Helper()
+	for _, delta := range []int{-1, 0, 1} {
+		t.Run(fmt.Sprintf("%s/%d", size, delta), func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if postprocessLegacyProbe(w, r) {
+					return
+				}
+				calls.Add(1)
+				require.NoError(t, r.ParseMultipartForm(12<<20))
+				require.Equal(t, size, r.FormValue("size"))
+				require.Equal(t, "high", r.FormValue("quality"))
+				w.Header().Set("Content-Type", "image/webp")
+				_, _ = w.Write(upscaleWebP(t, edge, edge/2))
+			}))
+			defer server.Close()
+			upscale, _ := newUpscaleFixture(t, server.URL)
+			gateway := &OpenAIGatewayService{imageUpscaleService: upscale}
+			task := &OpenAIImageTask{Size: size, OutputFormat: "png"}
+			task.normalize()
+			if imageUpscaleTierEdge(size) > 0 {
+				require.Equal(t, "auto", task.Size)
+			} else {
+				require.Equal(t, size, task.Size)
+			}
+			require.Equal(t, size, task.imageInputSize())
+			toggle := ""
+			if imageUpscaleTierEdge(size) == 0 {
+				toggle = "true"
+			}
+			require.NoError(t, task.SetOpenAIImageUpscalePolicy(nil, toggle, "high"))
+			gateway.prepareOpenAIImagePostProcessor(context.Background(), nil, task)
+			require.NotNil(t, task.imagePostProcessor)
+			defer task.imagePostProcessor.Cancel()
+			original := postprocessFixture(t, edge+delta, (edge+delta)/2)
+			result := task.imagePostProcessor.Process(original)
+			img, _ := postprocessDecode(t, result)
+			if delta < 0 {
+				require.Equal(t, int32(1), calls.Load())
+				require.Equal(t, image.Pt(edge, edge/2), img.Bounds().Size())
+				require.Equal(t, fmt.Sprintf("%dx%d", edge, edge/2), result.outputSize)
+			} else {
+				require.Zero(t, calls.Load())
+				if imageUpscaleTierEdge(size) == 0 && delta > 0 {
+					require.Equal(t, image.Pt(edge, edge/2), img.Bounds().Size())
+					require.Equal(t, fmt.Sprintf("%dx%d", edge, edge/2), result.outputSize)
+				} else {
+					require.Equal(t, original.B64JSON, result.B64JSON)
+				}
+			}
+		})
+	}
+}
 
 func TestImageUpscaleStringTargetPolicy(t *testing.T) {
 	for _, tc := range []struct {
@@ -113,6 +181,12 @@ func TestImageUpscaleStringTargetPolicy(t *testing.T) {
 	}
 }
 
+type imageUpscaleResponseBoundsCase struct {
+	size          string
+	width, height int
+	valid         bool
+}
+
 func TestImageUpscaleTierResponseBounds(t *testing.T) {
 	for _, tc := range []imageUpscaleResponseBoundsCase{
 		{"auto", 64, 32, true}, {"1k", 64, 32, false},
@@ -120,6 +194,30 @@ func TestImageUpscaleTierResponseBounds(t *testing.T) {
 	} {
 		runImageUpscaleResponseBounds(t, tc)
 	}
+}
+
+func runImageUpscaleResponseBounds(t *testing.T, tc imageUpscaleResponseBoundsCase) {
+	t.Helper()
+	t.Run(fmt.Sprintf("%s/%dx%d", tc.size, tc.width, tc.height), func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if postprocessLegacyProbe(w, r) {
+				return
+			}
+			require.NoError(t, r.ParseMultipartForm(12<<20))
+			defer r.MultipartForm.RemoveAll()
+			w.Header().Set("Content-Type", "image/webp")
+			_, _ = w.Write(upscaleWebP(t, tc.width, tc.height))
+		}))
+		defer server.Close()
+		upscale, _ := newUpscaleFixture(t, server.URL)
+		result, err := upscale.UpscaleSize(context.Background(), image.NewNRGBA(image.Rect(0, 0, 512, 256)), tc.size)
+		if tc.valid {
+			require.NoError(t, err)
+			require.Equal(t, image.Pt(tc.width, tc.height), result.Bounds().Size())
+		} else {
+			require.Error(t, err)
+		}
+	})
 }
 
 func TestImageUpscaleAutomaticTargetDispatch(t *testing.T) {

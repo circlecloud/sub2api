@@ -167,6 +167,10 @@ test: test-backend test-frontend
 test-backend:
 	@$(MAKE) -C backend test
 
+# 手动运行大输入边界、完整矩阵与真实轮询测试
+test-slow:
+	@$(MAKE) -C backend test-slow
+
 test-frontend:
 	@$(PNPM) --dir frontend run lint:check
 	@$(PNPM) --dir frontend run typecheck

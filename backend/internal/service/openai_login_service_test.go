@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -2399,8 +2400,55 @@ func TestOpenAILoginService_CompleteIgnoresMailboxBindFailuresBecauseMailboxesAr
 	require.Zero(t, accountRepo.store.deletedID)
 }
 
+func TestOpenAILoginService_CompleteResendsOTPWhenFirstWaitFindsNoCode(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		svc, client, fetcher, _, _ := newOpenAILoginServiceForTest()
+		client.submitCredential = &OpenAILoginSessionCredential{AccessToken: "access-created", CookieHeader: "session=created", SavedAt: "2026-05-02T12:00:00Z"}
+		fetcher.otps = []*MailCodeOTPResult{{Code: ""}, {Code: "778899", MessageID: "msg-retry"}}
+		start, err := svc.Start(context.Background(), OpenAILoginStartInput{ClientID: openai.ChatGPTWebOAuthClientID, Email: "user@example.com", MailProviderID: 1, MailboxID: 10})
+		require.NoError(t, err)
 
+		account, err := svc.Complete(context.Background(), OpenAILoginCompleteInput{ClientID: openai.ChatGPTWebOAuthClientID, LoginSessionID: start.LoginSessionID})
+		require.NoError(t, err)
+		require.NotNil(t, account)
+		require.Equal(t, 2, fetcher.calls)
+		require.Equal(t, 1, client.resendCalls)
+		require.Equal(t, 1, client.submitCalls)
+		require.Equal(t, "778899", client.lastCode)
+	})
+}
 
+func TestOpenAILoginService_CreateWithEmailOTPEmitsSingleErrorLogWhenOTPStillMissing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		svc, _, fetcher, _, _ := newOpenAILoginServiceForTest()
+		fetcher.otps = []*MailCodeOTPResult{{Code: ""}, {Code: ""}}
+		var events []OpenAILoginFlowLogEvent
+		ctx := WithOpenAILoginFlowLogger(context.Background(), OpenAILoginFlowLoggerFunc(func(_ context.Context, event OpenAILoginFlowLogEvent) {
+			if event.Type == "error" {
+				events = append(events, event)
+			}
+		}))
+
+		account, err := svc.CreateWithEmailOTP(ctx, OpenAILoginCreateInput{ClientID: openai.ChatGPTWebOAuthClientID, Email: "user@example.com", MailProviderID: 1, MailboxID: 10})
+		require.Nil(t, account)
+		require.Error(t, err)
+		require.Len(t, events, 1)
+	})
+}
+
+func TestOpenAILoginService_CompleteOTPErrorDoesNotSubmit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		svc, client, fetcher, _, _ := newOpenAILoginServiceForTest()
+		fetcher.err = context.DeadlineExceeded
+		start, err := svc.Start(context.Background(), OpenAILoginStartInput{ClientID: openai.ChatGPTWebOAuthClientID, Email: "user@example.com", MailProviderID: 1, MailboxID: 10})
+		require.NoError(t, err)
+
+		account, err := svc.Complete(context.Background(), OpenAILoginCompleteInput{ClientID: openai.ChatGPTWebOAuthClientID, LoginSessionID: start.LoginSessionID})
+		require.Nil(t, account)
+		require.ErrorContains(t, err, "OPENAI_LOGIN_OTP_WAIT_FAILED")
+		require.Equal(t, 0, client.submitCalls)
+	})
+}
 
 func TestOpenAILoginService_ReauthorizeWebRejectsInvalidTargetsBeforeLogin(t *testing.T) {
 	parentID := int64(1)

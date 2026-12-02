@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"image"
 	"image/color"
@@ -696,6 +697,10 @@ func TestOpenAIImageTextRestoreDispatch(t *testing.T) {
 	}
 }
 
+func TestOpenAIImageTextRestoreSatisfiedTargetPreservesDimensions(t *testing.T) {
+	runOpenAIImageTextRestoreSatisfiedTarget(t, 64, 32, "64x32", "64x32")
+}
+
 func runOpenAIImageTextRestoreSatisfiedTarget(t *testing.T, width, height int, target, generation string) {
 	t.Helper()
 	original := postprocessFixture(t, width, height)
@@ -1364,6 +1369,10 @@ func TestOpenAIImageUpscaleHeadersActualDimensions(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestOpenAIImageUpscaleIndependentTargetOrchestrator(t *testing.T) {
+	runOpenAIImageUpscaleIndependentTargetOrchestrator(t, 16, 64)
 }
 
 func runOpenAIImageUpscaleIndependentTargetOrchestrator(t *testing.T, sourceEdge, targetEdge int) {

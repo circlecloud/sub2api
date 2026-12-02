@@ -210,6 +210,34 @@ func TestAccountTestCompleteHTTPErrorBodies(t *testing.T) {
 	}
 }
 
+func runAccountTestCompleteHTTPErrorBody(t *testing.T, body string, excel bool) {
+	t.Helper()
+	transport := &excelTestHTTP{do: func(*http.Request, string, int64, int) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusForbidden, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+	}}
+	svc := &AccountTestService{httpUpstream: transport}
+	account, prefix := excelTestParent(), "API returned 403: "
+	if excel {
+		svc.accountRepo = &excelTestRepo{parent: excelTestParent()}
+		svc.rateLimitService = newExcelTestRateLimiter(t, svc.accountRepo)
+		account, prefix = excelTestAccount(), "Excel upstream HTTP 403: "
+	}
+	c, w := excelTestContext("{}")
+	svc.initAccountTestDiagnostics(c)
+	err := svc.testOpenAIAccountConnection(c, account, "gpt-5.6-sol", "hello", "default")
+	secrets := []string{"parent-token"}
+	want := redactAccountTestDiagnostic(prefix+body, secrets)
+	require.EqualError(t, err, want)
+	events := accountTestErrorEvents(t, w.Body.String())
+	failure := events[len(events)-1]
+	require.Equal(t, "error", failure.Type)
+	require.Equal(t, "upstream_http_error", failure.Code)
+	require.Equal(t, want, failure.Error)
+	require.Equal(t, http.StatusForbidden, failure.UpstreamStatusCode)
+	require.Equal(t, strings.TrimPrefix(want, prefix), *failure.ErrorResponseBody)
+	require.NotContains(t, w.Body.String(), "parent-token")
+}
+
 func TestAccountTestCompleteStreamErrorBodies(t *testing.T) {
 	const payload = "  {\n\t\"response\": {\"error\": {\"message\": \"denied parent-token\\nnext line\", \"details\": [{\"values\": [null, 42]}]}},\n  \"custom\": {\"html\": \"<details>\", \"state\": \"known-state-ticket\"}\n}  "
 	for _, tc := range []struct{ name, payload, event string }{
@@ -222,6 +250,42 @@ func TestAccountTestCompleteStreamErrorBodies(t *testing.T) {
 			})
 		}
 	}
+}
+
+func runAccountTestCompleteStreamErrorBody(t *testing.T, payload, event string, excel bool) {
+	t.Helper()
+	stream := "data: " + strings.ReplaceAll(payload, "\n", "\r\ndata: ") + "\r\n\r\n"
+	if event != "" {
+		stream = "event: " + event + "\r\n" + stream
+	}
+	c, w := excelTestContext("{}")
+	var err error
+	if excel {
+		transport := &excelTestHTTP{do: func(*http.Request, string, int64, int) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(stream))}, nil
+		}}
+		repo := &excelTestRepo{parent: excelTestParent()}
+		svc := &AccountTestService{accountRepo: repo, httpUpstream: transport, rateLimitService: newExcelTestRateLimiter(t, repo)}
+		err = svc.testOpenAIAccountConnection(c, excelTestAccount(), "gpt-5.6-sol", "hello", "default")
+	} else {
+		err = (&AccountTestService{}).processOpenAIStream(c, strings.NewReader(stream))
+	}
+	want := "Upstream response failed: " + payload
+	var secrets []string
+	if excel {
+		secrets = append(secrets, "parent-token")
+	}
+	want = redactAccountTestDiagnostic(want, secrets)
+	require.EqualError(t, err, want)
+	events := accountTestErrorEvents(t, w.Body.String())
+	if !excel {
+		require.Len(t, events, 1)
+	}
+	failure := events[len(events)-1]
+	require.Equal(t, "response_error", failure.Code)
+	require.Equal(t, want, failure.Error)
+	require.NotContains(t, w.Body.String(), "stream-secret")
+	require.NotContains(t, w.Body.String(), `"success":true`)
 }
 
 func TestAccountTestSendEventPreservesErrorDetails(t *testing.T) {

@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -1158,33 +1159,35 @@ func TestGetRequestCredentialLockHeldTimeoutDoesNotQuarantineAccount(t *testing.
 
 	for index, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			account := expiredGrokOAuthAccountForCredentialTest(int64(7400 + index))
-			repo := tt.buildRepo(account)
-			cache := &grokTokenCacheForProviderTest{lockResult: false}
-			provider := NewGrokTokenProvider(repo, cache)
-			provider.SetRefreshAPI(NewOAuthRefreshAPI(repo, cache), &tokenRefresherStub{})
-			svc := &OpenAIGatewayService{accountRepo: repo, grokTokenProvider: provider}
-			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			synctest.Test(t, func(t *testing.T) {
+				account := expiredGrokOAuthAccountForCredentialTest(int64(7400 + index))
+				repo := tt.buildRepo(account)
+				cache := &grokTokenCacheForProviderTest{lockResult: false}
+				provider := NewGrokTokenProvider(repo, cache)
+				provider.SetRefreshAPI(NewOAuthRefreshAPI(repo, cache), &tokenRefresherStub{})
+				svc := &OpenAIGatewayService{accountRepo: repo, grokTokenProvider: provider}
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
 
-			startedAt := time.Now()
-			_, _, err := svc.getRequestCredential(context.Background(), c, account)
+				startedAt := time.Now()
+				_, _, err := svc.getRequestCredential(context.Background(), c, account)
 
-			var failoverErr *UpstreamFailoverError
-			require.ErrorAs(t, err, &failoverErr)
-			require.Equal(t, tt.wantScope, failoverErr.Scope)
-			require.Equal(t, tt.wantReason, failoverErr.Reason)
-			require.Equal(t, tt.wantAction, failoverErr.NextAccountAction)
-			require.Less(t, time.Since(startedAt), 3*time.Second)
-			switch countingRepo := repo.(type) {
-			case *tokenRefreshAccountRepo:
-				require.Zero(t, countingRepo.setErrorCalls)
-				require.Zero(t, countingRepo.setTempUnschedCalls)
-			case *grokCredentialRereadFailureRepo:
-				require.Zero(t, countingRepo.tokenRefreshAccountRepo.setErrorCalls)
-				require.Zero(t, countingRepo.tokenRefreshAccountRepo.setTempUnschedCalls)
-			}
-			require.Empty(t, cache.deletedKeys)
-			require.False(t, svc.isOpenAIAccountRuntimeBlocked(account))
+				var failoverErr *UpstreamFailoverError
+				require.ErrorAs(t, err, &failoverErr)
+				require.Equal(t, tt.wantScope, failoverErr.Scope)
+				require.Equal(t, tt.wantReason, failoverErr.Reason)
+				require.Equal(t, tt.wantAction, failoverErr.NextAccountAction)
+				require.Less(t, time.Since(startedAt), 3*time.Second)
+				switch countingRepo := repo.(type) {
+				case *tokenRefreshAccountRepo:
+					require.Zero(t, countingRepo.setErrorCalls)
+					require.Zero(t, countingRepo.setTempUnschedCalls)
+				case *grokCredentialRereadFailureRepo:
+					require.Zero(t, countingRepo.tokenRefreshAccountRepo.setErrorCalls)
+					require.Zero(t, countingRepo.tokenRefreshAccountRepo.setTempUnschedCalls)
+				}
+				require.Empty(t, cache.deletedKeys)
+				require.False(t, svc.isOpenAIAccountRuntimeBlocked(account))
+			})
 		})
 	}
 }

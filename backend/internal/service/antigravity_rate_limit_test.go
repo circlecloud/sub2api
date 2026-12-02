@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
@@ -104,63 +105,72 @@ func (s *stubAntigravityAccountRepo) UpdateExtra(ctx context.Context, id int64, 
 	return nil
 }
 
-func TestAntigravityRetryLoop_NoURLFallback_UsesConfiguredBaseURL(t *testing.T) {
-	t.Setenv(antigravityForwardBaseURLEnv, "")
-
-	oldBaseURLs := append([]string(nil), antigravity.BaseURLs...)
-	oldAvailability := antigravity.DefaultURLAvailability
-	defer func() {
-		antigravity.BaseURLs = oldBaseURLs
-		antigravity.DefaultURLAvailability = oldAvailability
-	}()
-
-	base1 := "https://ag-1.test"
-	base2 := "https://ag-2.test"
-	antigravity.BaseURLs = []string{base1, base2}
+func isolateAntigravityRetryAvailability(t *testing.T) {
+	t.Helper()
+	previous := antigravity.DefaultURLAvailability
 	antigravity.DefaultURLAvailability = antigravity.NewURLAvailability(time.Minute)
+	t.Cleanup(func() { antigravity.DefaultURLAvailability = previous })
+}
 
-	upstream := &stubAntigravityUpstream{firstBase: base1, secondBase: base2}
-	account := &Account{
-		ID:          1,
-		Name:        "acc-1",
-		Platform:    PlatformAntigravity,
-		Schedulable: true,
-		Status:      StatusActive,
-		Concurrency: 1,
-	}
+func TestAntigravityRetryLoop_NoURLFallback_UsesConfiguredBaseURL(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		t.Setenv(antigravityForwardBaseURLEnv, "")
 
-	var handleErrorCalled bool
-	svc := &AntigravityGatewayService{}
-	result, err := svc.antigravityRetryLoop(antigravityRetryLoopParams{
-		prefix:         "[test]",
-		ctx:            context.Background(),
-		account:        account,
-		proxyURL:       "",
-		accessToken:    "token",
-		action:         "generateContent",
-		body:           []byte(`{"input":"test"}`),
-		httpUpstream:   upstream,
-		requestedModel: "claude-sonnet-4-5",
-		handleError: func(ctx context.Context, prefix string, account *Account, statusCode int, headers http.Header, body []byte, requestedModel string, groupID int64, sessionHash string, isStickySession bool) *handleModelRateLimitResult {
-			handleErrorCalled = true
-			return nil
-		},
+		oldBaseURLs := append([]string(nil), antigravity.BaseURLs...)
+		oldAvailability := antigravity.DefaultURLAvailability
+		defer func() {
+			antigravity.BaseURLs = oldBaseURLs
+			antigravity.DefaultURLAvailability = oldAvailability
+		}()
+
+		base1 := "https://ag-1.test"
+		base2 := "https://ag-2.test"
+		antigravity.BaseURLs = []string{base1, base2}
+		antigravity.DefaultURLAvailability = antigravity.NewURLAvailability(time.Minute)
+
+		upstream := &stubAntigravityUpstream{firstBase: base1, secondBase: base2}
+		account := &Account{
+			ID:          1,
+			Name:        "acc-1",
+			Platform:    PlatformAntigravity,
+			Schedulable: true,
+			Status:      StatusActive,
+			Concurrency: 1,
+		}
+
+		var handleErrorCalled bool
+		svc := &AntigravityGatewayService{}
+		result, err := svc.antigravityRetryLoop(antigravityRetryLoopParams{
+			prefix:         "[test]",
+			ctx:            context.Background(),
+			account:        account,
+			proxyURL:       "",
+			accessToken:    "token",
+			action:         "generateContent",
+			body:           []byte(`{"input":"test"}`),
+			httpUpstream:   upstream,
+			requestedModel: "claude-sonnet-4-5",
+			handleError: func(ctx context.Context, prefix string, account *Account, statusCode int, headers http.Header, body []byte, requestedModel string, groupID int64, sessionHash string, isStickySession bool) *handleModelRateLimitResult {
+				handleErrorCalled = true
+				return nil
+			},
+		})
+
+		require.NoError(t, err)
+		require.NotNil(t, result)
+		require.NotNil(t, result.resp)
+		defer func() { _ = result.resp.Body.Close() }()
+		require.Equal(t, http.StatusTooManyRequests, result.resp.StatusCode)
+		require.True(t, handleErrorCalled)
+		require.Len(t, upstream.calls, antigravityMaxRetries)
+		for _, callURL := range upstream.calls {
+			require.True(t, strings.HasPrefix(callURL, base1))
+		}
+
+		available := antigravity.DefaultURLAvailability.GetAvailableURLs()
+		require.NotEmpty(t, available)
+		require.Equal(t, base1, available[0])
 	})
-
-	require.NoError(t, err)
-	require.NotNil(t, result)
-	require.NotNil(t, result.resp)
-	defer func() { _ = result.resp.Body.Close() }()
-	require.Equal(t, http.StatusTooManyRequests, result.resp.StatusCode)
-	require.True(t, handleErrorCalled)
-	require.Len(t, upstream.calls, antigravityMaxRetries)
-	for _, callURL := range upstream.calls {
-		require.True(t, strings.HasPrefix(callURL, base1))
-	}
-
-	available := antigravity.DefaultURLAvailability.GetAvailableURLs()
-	require.NotEmpty(t, available)
-	require.Equal(t, base1, available[0])
 }
 
 // TestHandleUpstreamError_429_ModelRateLimit 测试 429 模型限流场景

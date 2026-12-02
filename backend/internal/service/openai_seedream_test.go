@@ -93,6 +93,10 @@ func (w *seedreamHeartbeatWriter) Write(data []byte) (int, error) {
 	return n, err
 }
 
+func TestSeedreamResultDownloadEventOrder(t *testing.T) {
+	testSeedreamResultDownload(t, false)
+}
+
 func testSeedreamResultDownload(t *testing.T, waitForHeartbeat bool) {
 	t.Helper()
 	for _, tc := range []struct {

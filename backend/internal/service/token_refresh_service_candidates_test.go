@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -166,90 +167,146 @@ func (r *tokenRefreshTestRefresher) Refresh(context.Context, *Account) (map[stri
 }
 
 func TestTokenRefreshService_ProcessRefreshUsesOAuthRefreshCandidates(t *testing.T) {
-	future := time.Now().Add(10 * time.Minute)
-	repo := &tokenRefreshCandidateRepo{
-		accounts: []Account{
-			{
-				ID:          1,
-				Platform:    PlatformOpenAI,
-				Type:        AccountTypeOAuth,
-				Status:      StatusActive,
-				Schedulable: true,
-				Credentials: map[string]any{"refresh_token": "refresh-token"},
+	synctest.Test(t, func(t *testing.T) {
+		future := time.Now().Add(10 * time.Minute)
+		repo := &tokenRefreshCandidateRepo{
+			accounts: []Account{
+				{
+					ID:          1,
+					Platform:    PlatformOpenAI,
+					Type:        AccountTypeOAuth,
+					Status:      StatusActive,
+					Schedulable: true,
+					Credentials: map[string]any{"refresh_token": "refresh-token"},
+				},
+				{
+					ID:          2,
+					Platform:    PlatformOpenAI,
+					Type:        AccountTypeOAuth,
+					Status:      StatusActive,
+					Schedulable: true,
+					Credentials: map[string]any{},
+				},
+				{
+					ID:          3,
+					Platform:    PlatformGemini,
+					Type:        AccountTypeAPIKey,
+					Status:      StatusActive,
+					Credentials: map[string]any{"refresh_token": "refresh-token"},
+				},
+				{
+					ID:                      4,
+					Platform:                PlatformAntigravity,
+					Type:                    AccountTypeOAuth,
+					Status:                  StatusActive,
+					Schedulable:             true,
+					Credentials:             map[string]any{"refresh_token": "refresh-token"},
+					TempUnschedulableUntil:  &future,
+					TempUnschedulableReason: "token refresh retry exhausted: network timeout",
+				},
+				{
+					ID:          5,
+					Platform:    "other",
+					Type:        AccountTypeOAuth,
+					Status:      StatusActive,
+					Schedulable: true,
+					Credentials: map[string]any{"refresh_token": "refresh-token"},
+				},
+				{
+					ID:                      6,
+					Platform:                PlatformAntigravity,
+					Type:                    AccountTypeOAuth,
+					Status:                  StatusActive,
+					Schedulable:             true,
+					Credentials:             map[string]any{"refresh_token": "refresh-token"},
+					Extra:                   map[string]any{"privacy_mode": AntigravityPrivacySet},
+					TempUnschedulableUntil:  &future,
+					TempUnschedulableReason: "OAuth 401: unauthorized",
+				},
+				{
+					ID:          7,
+					Platform:    PlatformOpenAI,
+					Type:        AccountTypeWeb,
+					Status:      StatusActive,
+					Schedulable: true,
+					Credentials: map[string]any{"refresh_token": "web-refresh-token"},
+				},
+				{
+					ID:          9,
+					Platform:    PlatformOpenAI,
+					Type:        AccountTypeWeb,
+					Status:      StatusActive,
+					Schedulable: true,
+					Credentials: map[string]any{
+						"refresh_token": "chatgpt-web-refresh-token",
+						"client_id":     openaipkg.ChatGPTWebOAuthClientID,
+					},
+				},
+				{
+					ID:          10,
+					Platform:    PlatformOpenAI,
+					Type:        AccountTypeWeb,
+					Status:      StatusActive,
+					Schedulable: true,
+					Credentials: map[string]any{
+						"session": map[string]any{
+							"refresh_token": "legacy-session-refresh-token",
+							"client_id":     openaipkg.WebOAuthClientID,
+						},
+					},
+				},
+				{
+					ID:          11,
+					Platform:    PlatformOpenAI,
+					Type:        AccountTypeWeb,
+					Status:      StatusActive,
+					Schedulable: true,
+					Credentials: map[string]any{
+						"session": map[string]any{
+							"refresh_token": "legacy-chatgpt-session-refresh-token",
+							"client_id":     openaipkg.ChatGPTWebOAuthClientID,
+						},
+					},
+				},
+				{
+					ID:          12,
+					Platform:    PlatformOpenAI,
+					Type:        AccountTypeOAuth,
+					Status:      StatusActive,
+					Schedulable: false,
+					Credentials: map[string]any{"refresh_token": "paused-account-token"},
+				},
+				{
+					ID:          13,
+					Platform:    PlatformKiro,
+					Type:        AccountTypeOAuth,
+					Status:      StatusActive,
+					Schedulable: true,
+					Credentials: map[string]any{"refresh_token": "kiro-refresh-token"},
+				},
 			},
-			{
-				ID:          2,
-				Platform:    PlatformOpenAI,
-				Type:        AccountTypeOAuth,
-				Status:      StatusActive,
-				Schedulable: true,
-				Credentials: map[string]any{},
+		}
+		svc := &TokenRefreshService{
+			accountRepo:    repo,
+			candidatePager: repo,
+			registrations: []tokenRefreshRegistration{
+				{platform: PlatformOpenAI, refresher: &tokenRefreshTestRefresher{}},
+				{platform: PlatformGemini, refresher: &tokenRefreshTestRefresher{}},
+				{platform: PlatformAntigravity, refresher: &tokenRefreshTestRefresher{}},
 			},
-			{
-				ID:          3,
-				Platform:    PlatformGemini,
-				Type:        AccountTypeAPIKey,
-				Status:      StatusActive,
-				Credentials: map[string]any{"refresh_token": "refresh-token"},
-			},
-			{
-				ID:                      4,
-				Platform:                PlatformAntigravity,
-				Type:                    AccountTypeOAuth,
-				Status:                  StatusActive,
-				Schedulable:             true,
-				Credentials:             map[string]any{"refresh_token": "refresh-token"},
-				TempUnschedulableUntil:  &future,
-				TempUnschedulableReason: "token refresh retry exhausted: network timeout",
-			},
-			{
-				ID:          5,
-				Platform:    "other",
-				Type:        AccountTypeOAuth,
-				Status:      StatusActive,
-				Schedulable: true,
-				Credentials: map[string]any{"refresh_token": "refresh-token"},
-			},
-			{
-				ID:                      6,
-				Platform:                PlatformAntigravity,
-				Type:                    AccountTypeOAuth,
-				Status:                  StatusActive,
-				Schedulable:             true,
-				Credentials:             map[string]any{"refresh_token": "refresh-token"},
-				Extra:                   map[string]any{"privacy_mode": AntigravityPrivacySet},
-				TempUnschedulableUntil:  &future,
-				TempUnschedulableReason: "OAuth 401: unauthorized",
-			},
-			{
-				ID:          7,
-				Platform:    PlatformOpenAI,
-				Type:        AccountTypeOAuth,
-				Status:      StatusActive,
-				Schedulable: false,
-				Credentials: map[string]any{"refresh_token": "paused-account-token"},
-			},
-		},
-	}
-	svc := &TokenRefreshService{
-		accountRepo:    repo,
-		candidatePager: repo,
-		registrations: []tokenRefreshRegistration{
-			{platform: PlatformOpenAI, refresher: &tokenRefreshTestRefresher{}},
-			{platform: PlatformGemini, refresher: &tokenRefreshTestRefresher{}},
-			{platform: PlatformAntigravity, refresher: &tokenRefreshTestRefresher{}},
-		},
-		refreshPolicy: DefaultBackgroundRefreshPolicy(),
-		cfg:           &config.TokenRefreshConfig{RefreshBeforeExpiryHours: 1, MaxRetries: 1},
-	}
+			refreshPolicy: DefaultBackgroundRefreshPolicy(),
+			cfg:           &config.TokenRefreshConfig{RefreshBeforeExpiryHours: 1, MaxRetries: 1},
+		}
 
-	svc.processRefresh()
+		svc.processRefresh()
 
-	require.Zero(t, repo.listActiveCalls, "TokenRefreshService should not use the broad active-account query")
-	// Account 7 is paused (schedulable=false) but active: it must still be
-	// refreshed so its stored access_token does not silently expire.
-	require.ElementsMatch(t, []int64{1, 6, 7}, repo.updatedCredentialIDs)
-	require.Equal(t, 1, repo.clearTempCalls, "successful refresh should clear the OAuth 401 temp-unschedulable state")
+		require.Zero(t, repo.listActiveCalls, "TokenRefreshService should not use the broad active-account query")
+		// Account 12 is paused (schedulable=false) but active: it must still be
+		// refreshed so its stored access_token does not silently expire.
+		require.ElementsMatch(t, []int64{1, 6, 7, 10, 12}, repo.updatedCredentialIDs,
+			"registry-backed OAuth candidates should include paused active accounts and refreshable web clients and exclude ChatGPT Web sessions")
+		require.Equal(t, 1, repo.clearTempCalls, "successful refresh should clear the OAuth 401 temp-unschedulable state")
+	})
 }
 
 func TestTokenRefreshService_RefreshFailureDoesNotCallPrivacy(t *testing.T) {

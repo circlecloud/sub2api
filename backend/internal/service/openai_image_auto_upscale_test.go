@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"image"
 	"net/http"
 	"net/http/httptest"
@@ -40,6 +41,10 @@ func TestResolveOpenAIImageAutoUpscaleSize(t *testing.T) {
 			require.Equal(t, tc.want, resolveOpenAIImageAutoUpscaleSize(tc.size, tc.requested, tc.width, tc.height))
 		})
 	}
+}
+
+func TestOpenAIImageAutoUpscaleDispatchTarget(t *testing.T) {
+	runOpenAIImageAutoUpscaleDispatchTarget(t, 32, 48, 64, 96)
 }
 
 func runOpenAIImageAutoUpscaleDispatchTarget(t *testing.T, sourceWidth, sourceHeight, targetWidth, targetHeight int) {
@@ -81,6 +86,10 @@ func runOpenAIImageAutoUpscaleDispatchTarget(t *testing.T, sourceWidth, sourceHe
 			require.Equal(t, targetHeight, decoded.Bounds().Dy())
 		})
 	}
+}
+
+func TestOpenAIImageAutoUpscaleSatisfiedTargetFallback(t *testing.T) {
+	runOpenAIImageAutoUpscaleSatisfiedTargetFallback(t, 64)
 }
 
 func runOpenAIImageAutoUpscaleSatisfiedTargetFallback(t *testing.T, edge int) {

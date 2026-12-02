@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -1801,6 +1802,30 @@ func TestOpenAIWarmPoolListGlobalRefillAccountsUsesOpenAIChatInterfaceAndFilters
 	require.Equal(t, []int64{9364101}, listedIDs)
 }
 
+func TestOpenAIWarmPoolRefillWorkerAlsoMaintainsGlobalPool(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := newOpenAIWarmPoolTestConfig()
+		cfg.Gateway.OpenAIWS.AccountWarmPool.BucketRefillIntervalSeconds = 0
+		cfg.Gateway.OpenAIWS.AccountWarmPool.GlobalTargetSize = 1
+		cfg.Gateway.OpenAIWS.AccountWarmPool.GlobalRefillBelow = 1
+		cfg.Gateway.OpenAIWS.AccountWarmPool.GlobalRefillCooldownSeconds = 0
+		cfg.Gateway.OpenAIWS.AccountWarmPool.GlobalRefillIntervalSeconds = 1
+		groupID := int64(9365)
+		group := &Group{ID: groupID, Name: "G9365", Platform: PlatformOpenAI}
+		accounts := []Account{{ID: 93651, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, Concurrency: 1, Priority: 0, Groups: []*Group{group}}}
+		svc := newOpenAIWarmPoolTestService(cfg, accounts, stubConcurrencyCache{})
+		reader := &openAIWarmPoolUsageReaderStub{}
+		svc.SetOpenAIWarmPoolUsageReader(reader)
+		pool := svc.getOpenAIWarmPool()
+		defer pool.Stop()
+		pool.bucketState(groupID).lastAccess.Store(time.Now().UnixNano())
+
+		require.Eventually(t, func() bool {
+			return pool.countWarmReady(cloneAccounts(accounts)) == 1
+		}, 8*time.Second, 100*time.Millisecond, "refill worker 应周期性触发全局池维护，而不只是分组池维护")
+		require.NotZero(t, pool.lastGlobalMaintenance.Load(), "worker 触发的全局维护应更新最近全局维护时间")
+	})
+}
 
 func TestOpenAIWarmPoolCapabilityFallbackExcludesNonEligibleOpenAIAccounts(t *testing.T) {
 	resetOpenAIWarmPoolSettingsCacheForTest(t)
@@ -1967,6 +1992,49 @@ func TestOpenAIWarmPoolStartupBootstrapKeepsGlobalReadyDuringNoAccessMaintenance
 	require.Zero(t, reader.CallCount(), "已 ready 的 startup 账号在无人访问维护周期中不应被重复探测")
 }
 
+func TestOpenAIWarmPoolStartupBootstrapRetriesUntilStartupGatePasses(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := newOpenAIWarmPoolTestConfig()
+		cfg.Gateway.OpenAIWS.AccountWarmPool.BucketRefillIntervalSeconds = 0
+		cfg.Gateway.OpenAIWS.AccountWarmPool.GlobalTargetSize = 1
+		cfg.Gateway.OpenAIWS.AccountWarmPool.GlobalRefillBelow = 1
+		cfg.Gateway.OpenAIWS.AccountWarmPool.GlobalRefillCooldownSeconds = 0
+		cfg.Gateway.OpenAIWS.AccountWarmPool.GlobalRefillIntervalSeconds = 3600
+		groupID := int64(9367)
+		group := &Group{ID: groupID, Name: "G9367", Platform: PlatformOpenAI}
+		accounts := []Account{{ID: 93671, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, Concurrency: 1, Priority: 0, Groups: []*Group{group}}}
+		svc := newOpenAIWarmPoolTestService(cfg, accounts, stubConcurrencyCache{})
+		svc.settingService = NewSettingService(&warmPoolSettingRepoStub{values: map[string]string{
+			SettingKeyOpenAIWarmPoolStartupGroupIDs: "9367",
+		}}, cfg)
+		openAIWarmPoolSF.Forget("openai_warm_pool")
+		openAIWarmPoolCache.Store((*cachedOpenAIWarmPoolSettings)(nil))
+		defer func() {
+			openAIWarmPoolSF.Forget("openai_warm_pool")
+			openAIWarmPoolCache.Store((*cachedOpenAIWarmPoolSettings)(nil))
+		}()
+		svc.proxyRepo = &warmPoolProxyRepoStub{proxy: &Proxy{ID: defaultOpenAIWarmPoolStartupProxyID, Name: "default", Protocol: "http", Host: "127.0.0.1", Port: 7890, Status: StatusActive}}
+		proxyProber := &warmPoolProxyProberStub{err: errors.New("dial tcp timeout")}
+		svc.proxyProber = proxyProber
+		pool := svc.getOpenAIWarmPool()
+		defer pool.Stop()
+
+		svc.SetOpenAIWarmPoolUsageReader(&openAIWarmPoolUsageReaderStub{})
+		require.Eventually(t, func() bool {
+			return proxyProber.CallCount() == 1
+		}, time.Second, 10*time.Millisecond, "startup bootstrap 应先尝试启动门禁探测")
+		require.True(t, pool.isStartupBootstrapping(), "启动门禁未通过时应继续保留 bootstrapping 状态")
+		require.Zero(t, pool.countWarmReady(cloneAccounts(accounts)))
+
+		proxyProber.mu.Lock()
+		proxyProber.err = nil
+		proxyProber.mu.Unlock()
+		pool.startupGateLastCheck.Store(0)
+		require.Eventually(t, func() bool {
+			return pool.countWarmReady(cloneAccounts(accounts)) == 1 && !pool.isStartupBootstrapping() && pool.startupBootstrapDone.Load()
+		}, 2*time.Second, 10*time.Millisecond, "startup bootstrap 应在门禁恢复后自动重试并完成状态收尾，而不需要再次设置 usage reader")
+	})
+}
 
 func TestOpenAIWarmPoolBootstrapGlobalRunsAgainAfterBucketDropsAndRefills(t *testing.T) {
 	cfg := newOpenAIWarmPoolTestConfig()

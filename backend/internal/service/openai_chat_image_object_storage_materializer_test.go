@@ -459,6 +459,67 @@ func TestOpenAIChatImageObjectStorageService_MaterializeChatImages(t *testing.T)
 	})
 }
 
+func testOpenAIChatImageObjectStorageUploadTermination(t *testing.T, timeout bool) {
+	t.Helper()
+	for _, fallback := range []bool{false, true} {
+		name := "fallback false returns cancellation error"
+		if timeout {
+			name = "fallback false returns timeout error"
+		}
+		if fallback {
+			name = "fallback true keeps original data url behavior"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var uploadContext context.Context
+			store := &openAIChatImageObjectStoreSpy{uploadFn: func(uploadCtx context.Context, _ string, _ io.Reader, _ string) (int64, error) {
+				uploadContext = uploadCtx
+				if !timeout {
+					cancel()
+				}
+				<-uploadCtx.Done()
+				return 0, uploadCtx.Err()
+			}}
+			repo := newMockSettingRepo()
+			factory := &openAIChatImageObjectStoreFactorySpy{store: store}
+			svc := newTestOpenAIChatImageObjectStorageService(repo, factory)
+			saveTestOpenAIChatImageObjectStorageConfig(t, svc, OpenAIChatImageObjectStorageConfig{
+				Enabled:              true,
+				Bucket:               "chat-images",
+				AccessKeyID:          "AKID",
+				SecretAccessKey:      "SECRET",
+				URLStrategy:          "public_url",
+				PublicBaseURL:        "https://cdn.example.com",
+				UploadTimeoutSeconds: 1,
+				FallbackToDataURL:    fallback,
+			})
+			result := &OpenAIImageResult{Images: []OpenAIImageArtifact{{B64JSON: "aGVsbG8=", OutputFormat: "png"}}}
+			err := svc.MaterializeChatImages(ctx, &OpenAIImageTask{OutputFormat: "png"}, result)
+			wantErr := context.Canceled
+			if timeout {
+				wantErr = context.DeadlineExceeded
+				require.NoError(t, ctx.Err())
+			} else {
+				require.ErrorIs(t, ctx.Err(), context.Canceled)
+			}
+			require.NotNil(t, uploadContext)
+			require.ErrorIs(t, uploadContext.Err(), wantErr)
+			if fallback {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, wantErr)
+				if timeout {
+					require.ErrorContains(t, err, "context deadline exceeded")
+				}
+			}
+			require.Equal(t, 1, store.uploadCalls)
+			require.Empty(t, result.Images[0].PublicURL)
+			require.Equal(t, "aGVsbG8=", result.Images[0].B64JSON)
+		})
+	}
+}
+
 func TestOpenAIChatImageObjectStorageMaterializeRejectsUnsafeRemoteHosts(t *testing.T) {
 	for _, rawURL := range []string{
 		"http://127.0.0.1/image.png",

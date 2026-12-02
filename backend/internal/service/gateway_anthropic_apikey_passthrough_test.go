@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -1608,6 +1609,10 @@ func TestGatewayService_AnthropicAPIKeyPassthrough_StreamingErrTooLong(t *testin
 }
 
 func TestGatewayService_AnthropicAPIKeyPassthrough_StreamingDataIntervalTimeout(t *testing.T) {
+	synctest.Test(t, runGatewayServiceAnthropicAPIKeyPassthroughStreamingDataIntervalTimeout)
+}
+
+func runGatewayServiceAnthropicAPIKeyPassthroughStreamingDataIntervalTimeout(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -1641,6 +1646,10 @@ func TestGatewayService_AnthropicAPIKeyPassthrough_StreamingDataIntervalTimeout(
 }
 
 func TestGatewayService_AnthropicAPIKeyPassthrough_StreamingSendsKeepaliveDuringIdle(t *testing.T) {
+	synctest.Test(t, runGatewayServiceAnthropicAPIKeyPassthroughStreamingSendsKeepaliveDuringIdle)
+}
+
+func runGatewayServiceAnthropicAPIKeyPassthroughStreamingSendsKeepaliveDuringIdle(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -1689,6 +1698,10 @@ func TestGatewayService_AnthropicAPIKeyPassthrough_StreamingSendsKeepaliveDuring
 }
 
 func TestGatewayService_AnthropicAPIKeyPassthrough_StreamingKeepaliveDoesNotInterleavePartialEvent(t *testing.T) {
+	synctest.Test(t, runGatewayServiceAnthropicAPIKeyPassthroughStreamingKeepaliveDoesNotInterleavePartialEvent)
+}
+
+func runGatewayServiceAnthropicAPIKeyPassthroughStreamingKeepaliveDoesNotInterleavePartialEvent(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -1763,6 +1776,10 @@ func TestGatewayService_AnthropicAPIKeyPassthrough_StreamingReadError(t *testing
 }
 
 func TestGatewayService_AnthropicAPIKeyPassthrough_StreamingTimeoutAfterClientDisconnect(t *testing.T) {
+	synctest.Test(t, runGatewayServiceAnthropicAPIKeyPassthroughStreamingTimeoutAfterClientDisconnect)
+}
+
+func runGatewayServiceAnthropicAPIKeyPassthroughStreamingTimeoutAfterClientDisconnect(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
