@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	middleware "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	coderws "github.com/coder/websocket"
@@ -20,6 +21,44 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
+
+type quotaFlushResultWriter struct {
+	*httptest.ResponseRecorder
+	err     error
+	flushes int
+}
+
+func (w *quotaFlushResultWriter) FlushError() error { w.flushes++; return w.err }
+func (w *quotaFlushResultWriter) Flush()            { _ = w.FlushError() }
+
+func TestGatewayInitialQuotaFlushObservation(t *testing.T) {
+	for _, flushErr := range []error{nil, httputil.ErrFlushUnobserved, io.ErrClosedPipe, errors.Join(httputil.ErrFlushUnobserved, io.ErrClosedPipe)} {
+		for _, mode := range []string{"observed", "standard", "void"} {
+			t.Run(fmt.Sprintf("%s/%v", mode, flushErr), func(t *testing.T) {
+				base := &quotaFlushResultWriter{ResponseRecorder: httptest.NewRecorder(), err: flushErr}
+				c, _ := gin.CreateTestContext(base)
+				writer := &gatewayInitialQuotaWriter{ResponseWriter: c.Writer}
+				var err error
+				switch mode {
+				case "observed":
+					err = httputil.FlushResponseWriter(writer)
+				case "standard":
+					err = http.NewResponseController(writer).Flush()
+				default:
+					writer.Flush()
+				}
+				want := flushErr
+				if mode == "void" || mode == "standard" && flushErr == httputil.ErrFlushUnobserved {
+					want = nil
+				}
+				require.Equal(t, want, err)
+				require.Equal(t, 1, base.flushes)
+				require.True(t, c.Writer.Written())
+				require.Empty(t, base.Body.String(), "flush does not inject quota ahead of the first write")
+			})
+		}
+	}
+}
 
 func TestOpenAIIDEExtensionEvents_SkipWhenNotAllowed(t *testing.T) {
 	gin.SetMode(gin.TestMode)

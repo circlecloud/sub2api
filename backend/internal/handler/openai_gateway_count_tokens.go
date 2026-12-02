@@ -50,11 +50,13 @@ func (h *OpenAIGatewayHandler) ResponsesInputTokens(c *gin.Context) {
 		return
 	}
 	if len(body) == 0 || !gjson.ValidBytes(body) {
+		middleware2.RecordExcelDashboardIngressMessage(c, "Failed to parse request body")
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
 		return
 	}
 	modelResult := gjson.GetBytes(body, "model")
 	if !modelResult.Exists() || modelResult.Type != gjson.String || strings.TrimSpace(modelResult.String()) == "" {
+		middleware2.RecordExcelDashboardIngressMessage(c, "model is required")
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "model is required")
 		return
 	}
@@ -147,6 +149,7 @@ func (h *OpenAIGatewayHandler) GrokCountTokens(c *gin.Context) {
 		return
 	}
 	if len(body) == 0 {
+		middleware2.RecordExcelDashboardIngressMessage(c, "Request body is empty")
 		h.anthropicErrorResponse(c, http.StatusBadRequest, "invalid_request_error", "Request body is empty")
 		return
 	}
@@ -159,6 +162,7 @@ func (h *OpenAIGatewayHandler) GrokCountTokens(c *gin.Context) {
 		return
 	}
 	if parsedReq.Model == "" {
+		middleware2.RecordExcelDashboardIngressMessage(c, "model is required")
 		h.anthropicErrorResponse(c, http.StatusBadRequest, "invalid_request_error", "model is required")
 		return
 	}
@@ -217,6 +221,7 @@ func (h *OpenAIGatewayHandler) CountTokens(c *gin.Context) {
 		return
 	}
 	if len(body) == 0 {
+		middleware2.RecordExcelDashboardIngressMessage(c, "Request body is empty")
 		h.anthropicErrorResponse(c, http.StatusBadRequest, "invalid_request_error", "Request body is empty")
 		return
 	}
@@ -225,11 +230,13 @@ func (h *OpenAIGatewayHandler) CountTokens(c *gin.Context) {
 	parsedReq, err := service.ParseGatewayRequest(bodyRef, domain.PlatformAnthropic)
 	if err != nil {
 		logRequestBodyParseFailure(reqLog, body, err)
+		middleware2.RecordExcelDashboardIngressError(c, err)
 		h.anthropicErrorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
 		return
 	}
 	body = parsedReq.Body.Bytes()
 	if parsedReq.Model == "" {
+		middleware2.RecordExcelDashboardIngressMessage(c, "model is required")
 		h.anthropicErrorResponse(c, http.StatusBadRequest, "invalid_request_error", "model is required")
 		return
 	}

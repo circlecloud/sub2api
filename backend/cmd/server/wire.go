@@ -13,6 +13,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/exceldashboard"
 	"github.com/Wei-Shaw/sub2api/internal/handler"
 	"github.com/Wei-Shaw/sub2api/internal/payment"
 	"github.com/Wei-Shaw/sub2api/internal/repository"
@@ -47,6 +48,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 
 		// Server layer ProviderSet
 		server.ProviderSet,
+		provideExcelDashboard,
 
 		// Privacy client factory for OpenAI training opt-out
 		providePrivacyClientFactory,
@@ -138,6 +140,7 @@ func provideCleanup(
 	pluginManager *service.PluginManager,
 	proxyResolver *service.ProxyResolver,
 	intelligence *service.OpenAIIntelligenceService,
+	excelDashboard *exceldashboard.Store,
 ) func() {
 	return func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -150,6 +153,12 @@ func provideCleanup(
 
 		// 应用层清理步骤可并行执行，基础设施资源（Redis/Ent）最后按顺序关闭。
 		parallelSteps := []cleanupStep{
+			{"ExcelDashboard", func() error {
+				if excelDashboard != nil {
+					return excelDashboard.CloseContext(ctx)
+				}
+				return nil
+			}},
 			{"OpenAIIntelligenceService", func() error {
 				if intelligence != nil {
 					intelligence.Stop()

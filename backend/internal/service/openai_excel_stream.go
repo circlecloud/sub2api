@@ -115,6 +115,12 @@ func (b *excelStreamBody) Close() error {
 	return b.PipeReader.Close()
 }
 
+type excelSSEFrame struct {
+	data     string
+	event    string
+	err      error
+	activity bool
+}
 
 type excelStreamExtension struct {
 	event     map[string]any

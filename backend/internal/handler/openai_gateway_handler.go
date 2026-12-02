@@ -670,6 +670,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	}
 
 	if len(body) == 0 {
+		middleware2.RecordExcelDashboardIngressMessage(c, "Request body is empty")
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Request body is empty")
 		return
 	}
@@ -677,7 +678,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	// Reject invalid UTF-8 before JSON transformation so malformed bytes do not
 	// become retryable upstream errors.
 	if !utf8.Valid(body) {
-		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Request body must be valid UTF-8 JSON. Send UTF-8 encoded bytes.")
+		const message = "Request body must be valid UTF-8 JSON. Send UTF-8 encoded bytes."
+		middleware2.RecordExcelDashboardIngressMessage(c, message)
+		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", message)
 		return
 	}
 
@@ -703,6 +706,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	// 校验请求体 JSON 合法性
 	if !gjson.ValidBytes(body) {
 		logRequestBodyParseFailure(reqLog, body, nil)
+		middleware2.RecordExcelDashboardIngressMessage(c, "Failed to parse request body")
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
 		return
 	}
@@ -710,6 +714,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	// 使用 gjson 只读提取字段做校验，避免完整 Unmarshal
 	modelResult := gjson.GetBytes(body, "model")
 	if !modelResult.Exists() || modelResult.Type != gjson.String || modelResult.String() == "" {
+		middleware2.RecordExcelDashboardIngressMessage(c, "model is required")
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "model is required")
 		return
 	}
@@ -742,10 +747,12 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 
 	reqStream, ok := parseOpenAICompatibleStream(body)
 	if !ok {
+		middleware2.RecordExcelDashboardIngressMessage(c, invalidStreamFieldTypeMessage)
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", invalidStreamFieldTypeMessage)
 		return
 	}
 	if _, err := service.ValidateOpenAIServiceTierField(body); err != nil {
+		middleware2.RecordExcelDashboardIngressError(c, err)
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
@@ -1343,6 +1350,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		if rejectSelectedAccountIfModerated(c, account.ID, selectionReleaseFunc(selection), h.openAISecurityAuditError) {
 			return
 		}
+		service.StartExcelDashboardAccount(c.Request.Context(), account)
 		// 选号后再按目标校验，让安全切组仍可进入明确的 Kiro 兼容路径。
 		if account.Platform != service.PlatformKiro && !account.IsOpenAISiwc() {
 			if !h.validateFunctionCallOutputRequest(c, body, reqLog) {
@@ -1841,6 +1849,7 @@ func (h *OpenAIGatewayHandler) normalizeOpenAIResponsesCompactRequest(c *gin.Con
 	}
 	normalizedCompactBody, normalizedCompact, compactErr := service.NormalizeOpenAICompactRequestBodyForTest(body)
 	if compactErr != nil {
+		middleware2.RecordExcelDashboardIngressError(c, compactErr)
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to normalize compact request body")
 		return nil, false
 	}
@@ -1998,18 +2007,21 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		return
 	}
 	if len(body) == 0 {
+		middleware2.RecordExcelDashboardIngressMessage(c, "Request body is empty")
 		h.anthropicErrorResponse(c, http.StatusBadRequest, "invalid_request_error", "Request body is empty")
 		return
 	}
 
 	if !gjson.ValidBytes(body) {
 		logRequestBodyParseFailure(reqLog, body, nil)
+		middleware2.RecordExcelDashboardIngressMessage(c, "Failed to parse request body")
 		h.anthropicErrorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
 		return
 	}
 
 	modelResult := gjson.GetBytes(body, "model")
 	if !modelResult.Exists() || modelResult.Type != gjson.String || modelResult.String() == "" {
+		middleware2.RecordExcelDashboardIngressMessage(c, "model is required")
 		h.anthropicErrorResponse(c, http.StatusBadRequest, "invalid_request_error", "model is required")
 		return
 	}
@@ -2803,22 +2815,13 @@ func writeOpenAIStreamInitialEventsWithUsageStatsProvider(c *gin.Context, stream
 	if writeOpenAIQuotaBalanceEvent(c, streamStarted, apiKey, subscription, usageStatsProvider) {
 		c.Set(openAIQuotaBalanceEventWrittenKey, true)
 	}
-
-	reqLog.Warn("openai.request_validation_failed",
-		zap.String("reason", "function_call_output_missing_item_reference"),
-	)
-	h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "function_call_output requires item_reference ids matching each call_id on HTTP requests; continuation via previous_response_id is only supported on Responses WebSocket v2")
-	return false
 }
 
 func writeOpenAIStreamCompletionEvents(c *gin.Context, streamStarted *bool, reqStream bool, apiKey *service.APIKey, subscription *service.UserSubscription) {
 	if !reqStream && (streamStarted == nil || !*streamStarted) {
 		return
 	}
-	// 已有任务通过 send_message_to_thread 唤醒时会携带 previous_response_id；
-	// 完整历史回放还会带有已配对的调用项。delegation 仍是客户端注入的用户输入，
-	// 不属于这些历史调用的结果，因此允许它与可明确配对的历史上下文共存。
-	return normalizeCodexCallOutputBootstrap(body, isCodexDelegationCandidate, true)
+	writeOpenAIStreamRectifierRetrySucceededEvent(c, streamStarted)
 }
 
 func writeOpenAIStreamRectifierRetrySucceededEvent(c *gin.Context, streamStarted *bool) bool {

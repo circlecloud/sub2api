@@ -1,7 +1,6 @@
 package middleware
 
 import (
-	"fmt"
 	"net/http"
 	"strings"
 
@@ -64,7 +63,9 @@ func RejectConflictingRequestFields() gin.HandlerFunc {
 		}
 		MarkIngressRejected(c, IngressRejectConflictingRequestFields)
 		// 字段名来自客户端请求体，回显时加引号并限制在 64 个字符以内。
-		writeGatewayInvalidRequest(c, http.StatusBadRequest, fmt.Sprintf("Request body declares field %.64q more than once", field))
+		err = &GatewayRequestFieldConflictError{Field: field}
+		RecordExcelDashboardIngressError(c, err)
+		writeGatewayInvalidRequest(c, http.StatusBadRequest, err.Error())
 		c.Abort()
 	}
 }

@@ -94,37 +94,42 @@ func (b *requestBodyBuffer) release(ctx context.Context) {
 	releaseRequestBodyMemory(ctx, charged)
 }
 
+type requestWireBodyObserverKey struct{}
+
+// WithRequestWireBodyObserver observes the existing read buffer before content
+// decoding and normalization. Observers retaining it must account for that
+// storage independently; the reader releases its temporary business reservation.
+func WithRequestWireBodyObserver(ctx context.Context, observe func([]byte)) context.Context {
+	return context.WithValue(ctx, requestWireBodyObserverKey{}, observe)
+}
+
 func readRequestBodyWithBudget(req *http.Request) (requestBodyBuffer, error) {
-	if req == nil || req.Body == nil {
+	if req == nil {
+		return requestBodyBuffer{}, nil
+	}
+	observe, _ := req.Context().Value(requestWireBodyObserverKey{}).(func([]byte))
+	if req.Body == nil {
+		if observe != nil {
+			observe(nil)
+		}
 		return requestBodyBuffer{}, nil
 	}
 	if err := req.Context().Err(); err != nil {
 		return requestBodyBuffer{}, err
 	}
 	if preread, ok := req.Body.(*PrereadBody); ok {
+		if observe != nil {
+			observe(preread.Bytes())
+		}
 		return requestBodyBuffer{data: preread.Bytes()}, nil
 	}
 
-	capHint := requestBodyReadInitCap
-	if req.ContentLength > 0 {
-		switch {
-		case req.ContentLength < int64(requestBodyReadInitCap):
-			capHint = requestBodyReadInitCap
-		case req.ContentLength > int64(requestBodyReadMaxInitCap):
-			capHint = requestBodyReadMaxInitCap
-		default:
-			capHint = int(req.ContentLength)
-		}
-	}
-
-	startedAt := time.Now()
-	raw, err := readRequestBodyChunksWithBudget(req.Context(), req.Body, capHint, req.ContentLength)
+	raw, err := readRequestWireBodyWithPrealloc(req, nil)
 	if err != nil {
-		var readErr *RequestBodyReadError
-		if errors.As(err, &readErr) {
-			readErr.Elapsed = time.Since(startedAt)
-		}
 		return requestBodyBuffer{}, err
+	}
+	if observe != nil {
+		observe(raw.data)
 	}
 
 	enc := strings.ToLower(strings.TrimSpace(req.Header.Get("Content-Encoding")))

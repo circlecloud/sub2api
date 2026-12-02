@@ -1,12 +1,15 @@
 package middleware
 
 import (
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/servertiming"
 	"github.com/gin-gonic/gin"
 )
@@ -235,6 +238,81 @@ func TestServerTimingCacheOutcome(t *testing.T) {
 				t.Fatalf("timing header %q does not contain %q", got, want)
 			}
 		})
+	}
+}
+
+type timingFlushResultWriter struct {
+	*httptest.ResponseRecorder
+	err   error
+	calls int
+}
+
+func (w *timingFlushResultWriter) FlushError() error {
+	w.calls++
+	w.ResponseRecorder.Flush()
+	return w.err
+}
+
+func TestServerTimingObservedFlushPreservesHeaders(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, result := range []struct {
+		name string
+		err  error
+	}{
+		{name: "success"},
+		{name: "failure", err: io.ErrClosedPipe},
+		{name: "unobserved", err: httputil.ErrFlushUnobserved},
+		{name: "mixed failure", err: errors.Join(httputil.ErrFlushUnobserved, io.ErrClosedPipe)},
+	} {
+		for _, call := range []string{"observed", "controller", "void"} {
+			t.Run(result.name+"/"+call, func(t *testing.T) {
+				bottom := &timingFlushResultWriter{ResponseRecorder: httptest.NewRecorder(), err: result.err}
+				engine := gin.New()
+				engine.Use(ServerTiming(true))
+				var committedHeader string
+				engine.GET("/api/v1/admin/stream", func(c *gin.Context) {
+					c.Set(string(ContextKeyUserRole), "admin")
+					c.Header(usageCacheHeader, "miss")
+					c.Status(http.StatusAccepted)
+					var err error
+					switch call {
+					case "observed":
+						err = httputil.FlushResponseWriter(c.Writer)
+					case "controller":
+						err = http.NewResponseController(c.Writer).Flush()
+					default:
+						c.Writer.Flush()
+					}
+					if call != "void" {
+						wantErr := result.err
+						if call == "controller" && wantErr == httputil.ErrFlushUnobserved {
+							wantErr = nil
+						}
+						if err != wantErr {
+							t.Fatalf("flush error = %v, want original %v", err, wantErr)
+						}
+					}
+					if !c.Writer.Written() {
+						t.Fatal("flush did not commit Gin headers")
+					}
+					committedHeader = bottom.Result().Header.Get(servertiming.HeaderName)
+					if !strings.Contains(committedHeader, `cache;desc="miss"`) {
+						t.Fatalf("timing header was not finalized before flush: %q", committedHeader)
+					}
+					c.Header(usageCacheHeader, "hit")
+				})
+				engine.ServeHTTP(bottom, httptest.NewRequest(http.MethodGet, "/api/v1/admin/stream", nil))
+				if bottom.calls != 1 {
+					t.Fatalf("underlying flush called %d times, want 1", bottom.calls)
+				}
+				if bottom.Code != http.StatusAccepted {
+					t.Fatalf("committed status = %d, want %d", bottom.Code, http.StatusAccepted)
+				}
+				if got := bottom.Header().Get(servertiming.HeaderName); got != committedHeader {
+					t.Fatalf("timing header finalized twice: %q, initially %q", got, committedHeader)
+				}
+			})
+		}
 	}
 }
 

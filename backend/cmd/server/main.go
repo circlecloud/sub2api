@@ -17,6 +17,7 @@ import (
 
 	_ "github.com/Wei-Shaw/sub2api/ent/runtime"
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/exceldashboard"
 	"github.com/Wei-Shaw/sub2api/internal/handler"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -129,6 +130,15 @@ func runSetupServer() {
 	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("Failed to start setup server: %v", err)
 	}
+}
+
+func provideExcelDashboard() *exceldashboard.Store {
+	store, err := exceldashboard.Open(setup.GetDataDir())
+	if err != nil {
+		log.Printf("Excel dashboard unavailable: %v", err)
+		return nil
+	}
+	return store
 }
 
 func runMainServer() {

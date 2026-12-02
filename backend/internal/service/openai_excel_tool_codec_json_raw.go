@@ -285,6 +285,16 @@ func excelJSONRawCloneBindings(bindings map[string]excelJSONRawFieldBinding) map
 	return cloned
 }
 
+func (binding excelJSONRawFieldBinding) clone() excelJSONRawFieldBinding {
+	if binding.CodeField != nil {
+		field := *binding.CodeField
+		binding.CodeField = &field
+	}
+	binding.ReferenceFields = append([]string{}, binding.ReferenceFields...)
+	binding.MetadataFields = append([]string{}, binding.MetadataFields...)
+	return binding
+}
+
 func excelPreparedJSONRawBinding(prepared *excelPreparedTools, name, kind string) excelJSONRawFieldBinding {
 	bindings := prepared.jsonRawBindings
 	if bindings == nil {

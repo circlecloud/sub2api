@@ -14,7 +14,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/exceldashboard"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
@@ -154,6 +156,43 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningAndImageInten
 	ttftMode := s.openAITTFTMode(ctx)
 	firstOutputProgressObserved := false
 	bufferedWriter := bufio.NewWriterSize(w, 4*1024)
+	var finishClientCompletion func(bool)
+	clientCompletionActive := exceldashboard.Active(ctx)
+	var clientCompletionParser openAICompatSSEFrameParser
+	clientCompletionLimits := newSSEEventLimits(s.cfg, maxLineSize)
+	clientCompletionFrameAllowed := true
+	clientCompletionFrameEligible := false
+	clientCompletionFrameEnded := false
+	observeClientCompletionLine := func(line string) {
+		if !clientCompletionActive {
+			return
+		}
+		clientCompletionFrameEligible = false
+		if err := clientCompletionLimits.observe([]byte(line), len(line)+1); err != nil {
+			clientCompletionFrameAllowed = false
+			clientCompletionParser = openAICompatSSEFrameParser{}
+		}
+		if clientCompletionFrameAllowed {
+			frame, _ := clientCompletionParser.AddLine(line)
+			if line == "" {
+				clientCompletionFrameEligible = excelDashboardCompletedClientEvent(frame.Data, frame.EventType)
+			}
+		}
+		if !clientCompletionFrameAllowed || line == "" && !clientCompletionFrameEligible {
+			if finishClientCompletion != nil {
+				finishClientCompletion(false)
+				finishClientCompletion = nil
+			}
+		}
+		if line == "" {
+			clientCompletionFrameAllowed = true
+		}
+	}
+	defer func() {
+		if finishClientCompletion != nil {
+			finishClientCompletion(false)
+		}
+	}()
 	var firstOutputStage *openAIFirstOutputStage
 	if stageFirstOutput {
 		firstOutputStage = newDefaultOpenAIFirstOutputStage()
@@ -185,7 +224,16 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningAndImageInten
 				return err
 			}
 		}
-		flusher.Flush()
+		var flushErr error
+		if clientCompletionActive {
+			flushErr = httputil.FlushResponseWriter(w)
+		} else {
+			flusher.Flush()
+		}
+		if clientCompletionFrameEnded && finishClientCompletion != nil {
+			finishClientCompletion(flushErr == nil)
+			finishClientCompletion = nil
+		}
 		return nil
 	}
 
@@ -654,6 +702,10 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningAndImageInten
 		if streamEarlyErr != nil {
 			return
 		}
+		if _, dataLine := extractOpenAISSEDataLine(line); !dataLine {
+			observeClientCompletionLine(line)
+		}
+		zeroCostSSECapture.AddLine(line)
 		if eventType, ok := extractOpenAISSEEventLine(line); ok {
 			pendingSSEEventType = eventType
 			eventType = strings.TrimSpace(eventType)
@@ -693,6 +745,14 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningAndImageInten
 			observer.ObserveOpenAI(dataBytes, eventType)
 			// 初始上游 data 的 type 只解析一次：原始值保持终止事件的精确匹配，规范化值供后续分支复用。
 			if openAIStreamEventIsTerminalWithType(data, eventType) {
+				// Excel's converted stream owns its source diagnostics; its public
+				// failure can also represent a local downstream failure.
+				if account == nil || !account.IsBasispointsExcelShadow() {
+					switch eventType {
+					case "response.failed", "response.incomplete", "response.cancelled", "response.canceled":
+						excelDashboardObserve(ctx).upstream().report("stream_upstream_terminal", "", data, fmt.Errorf("upstream returned %s", eventType))
+					}
+				}
 				sawTerminalEvent = true
 				terminalEventType = eventType
 				if strings.TrimSpace(data) == "[DONE]" {
@@ -949,6 +1009,19 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningAndImageInten
 				return
 			}
 
+			if !clientDisconnected && !failureDelivered && !suppressCurrentEvent {
+				// Validate the bytes that enter the output buffer after compatibility
+				// rewriting, using references to the existing line strings.
+				observeClientCompletionLine(line)
+			}
+			// Start once at the first data line, before a large line can flush.
+			// Only a validated complete frame may commit the candidate later.
+			if clientCompletionActive && clientCompletionFrameAllowed && !clientDisconnected &&
+				!failureDelivered && !suppressCurrentEvent && finishClientCompletion == nil &&
+				len(clientCompletionParser.dataLines) == 1 {
+				finishClientCompletion = exceldashboard.BeginClientResponseCompletion(ctx)
+				clientCompletionFrameEnded = false
+			}
 			// 写入客户端（客户端断开后继续 drain 上游）
 			if !clientDisconnected && !failureDelivered && !suppressCurrentEvent {
 				shouldFlush := queueDrained && (clientOutputStarted || startsClientOutput)
@@ -1018,6 +1091,8 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningAndImageInten
 			if !clientDisconnected {
 				if _, err := writePendingString("\n"); err != nil {
 					handlePendingWriteError(err)
+				} else if finishClientCompletion != nil && clientCompletionFrameEligible && !sawFailedEvent {
+					clientCompletionFrameEnded = true
 				}
 			}
 			if streamEarlyErr == nil {
@@ -1054,6 +1129,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoningAndImageInten
 				handlePendingWriteError(err)
 			} else {
 				eventInProgress = line != ""
+				if line == "" && finishClientCompletion != nil && clientCompletionFrameEligible && !sawFailedEvent {
+					clientCompletionFrameEnded = true
+				}
 				if shouldFlush {
 					if err := flushBuffered(); err != nil {
 						clientDisconnected = true

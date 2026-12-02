@@ -86,12 +86,22 @@ func (w *writeTimeoutWriter) WriteHeader(status int) {
 }
 
 func (w *writeTimeoutWriter) FlushError() error {
+	err := w.FlushObserved()
+	if err == ErrFlushUnobserved {
+		return nil
+	}
+	return err
+}
+
+func (w *writeTimeoutWriter) FlushObserved() error {
 	if err := w.start(); err != nil {
 		return err
 	}
 	defer w.finish()
-	err := http.NewResponseController(w.ResponseWriter).Flush()
-	w.fail(err)
+	err := FlushResponseWriter(w.ResponseWriter)
+	if err != ErrFlushUnobserved {
+		w.fail(err)
+	}
 	return err
 }
 

@@ -5,12 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/exceldashboard"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
@@ -81,16 +83,22 @@ func (h *AsyncImageHandler) Submit(c *gin.Context) {
 		if handleRequestBodyReadError(c, bodyLog, err) {
 			return
 		}
+		middleware2.RecordExcelDashboardIngressError(c, err)
 		status, message := requestBodyReadFailure(bodyLog, c.Request, err)
 		imageTaskJSONError(c, status, "invalid_request_error", message)
 		return
 	}
+	exceldashboard.SetClientRequestWire(c.Request.Context(), body, c.GetHeader("Content-Type"), c.GetHeader("Content-Encoding"))
 	if len(body) == 0 {
-		imageTaskJSONError(c, http.StatusBadRequest, "invalid_request_error", "Request body is empty")
+		const message = "Request body is empty"
+		middleware2.RecordExcelDashboardIngressMessage(c, message)
+		imageTaskJSONError(c, http.StatusBadRequest, "invalid_request_error", message)
 		return
 	}
 	if asyncImageRequestStreams(c.GetHeader("Content-Type"), body) {
-		imageTaskJSONError(c, http.StatusBadRequest, "invalid_request_error", "streaming image requests cannot be submitted as asynchronous tasks")
+		const message = "streaming image requests cannot be submitted as asynchronous tasks"
+		middleware2.RecordExcelDashboardIngressMessage(c, message)
+		imageTaskJSONError(c, http.StatusBadRequest, "invalid_request_error", message)
 		return
 	}
 	if apiKey.ModelAllowlist != nil && apiKey.ModelAllowlist.Enabled {
@@ -100,6 +108,7 @@ func (h *AsyncImageHandler) Submit(c *gin.Context) {
 		} else {
 			model, err = service.ExtractOpenAIImagesRequestModel(c.GetHeader("Content-Type"), body)
 			if err != nil {
+				middleware2.RecordExcelDashboardIngressError(c, err)
 				imageTaskJSONError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 				return
 			}
@@ -109,6 +118,7 @@ func (h *AsyncImageHandler) Submit(c *gin.Context) {
 		}
 	}
 	if err := h.validateRequest(c, platform, body); err != nil {
+		middleware2.RecordExcelDashboardIngressError(c, err)
 		imageTaskJSONError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
@@ -123,9 +133,14 @@ func (h *AsyncImageHandler) Submit(c *gin.Context) {
 		}
 		return
 	}
+	launched := false
+	defer func() {
+		if !launched {
+			cancel()
+		}
+	}()
 	task, err := h.tasks.Create(c.Request.Context(), service.ImageTaskOwner{UserID: apiKey.UserID, APIKeyID: apiKey.ID})
 	if err != nil {
-		cancel()
 		imageTaskError(c, err)
 		return
 	}
@@ -145,6 +160,7 @@ func (h *AsyncImageHandler) Submit(c *gin.Context) {
 	})
 
 	go h.run(task.ID, platform, taskCtx, recorder, cancel)
+	launched = true
 }
 
 func (h *AsyncImageHandler) checkSecurityAuditBeforeSubmit(c *gin.Context, apiKey *service.APIKey, platform string, body []byte) bool {
@@ -246,15 +262,19 @@ func (h *AsyncImageHandler) run(taskID, platform string, taskCtx *gin.Context, r
 	defer cancel()
 	defer func() {
 		if recovered := recover(); recovered != nil {
+			ctx := taskCtx.Request.Context()
+			exceldashboard.RecordError(ctx, exceldashboard.Error{Stage: "image_task.panic", Err: fmt.Errorf("image generation task panicked: %v", recovered)})
 			logger.L().Error("image_task.execution_panicked", zap.String("task_id", taskID), zap.Any("panic", recovered))
-			h.failTask(taskID, http.StatusInternalServerError, imageTaskErrorPayload("api_error", "image generation task panicked"))
+			h.failTask(ctx, taskID, http.StatusInternalServerError, imageTaskErrorPayload("api_error", "image generation task panicked"))
 		}
 	}()
 
 	h.execute(platform, taskCtx)
+	ctx := taskCtx.Request.Context()
 	body := bytes.TrimSpace(recorder.Body.Bytes())
-	if err := taskCtx.Request.Context().Err(); err != nil && len(body) == 0 {
-		h.failTask(taskID, http.StatusGatewayTimeout, imageTaskErrorPayload("timeout_error", "image generation task timed out"))
+	if err := ctx.Err(); err != nil && len(body) == 0 {
+		exceldashboard.RecordError(ctx, exceldashboard.Error{Stage: "image_task.timeout", Err: err})
+		h.failTask(ctx, taskID, http.StatusGatewayTimeout, imageTaskErrorPayload("timeout_error", "image generation task timed out"))
 		return
 	}
 	statusCode := recorder.Code
@@ -263,19 +283,32 @@ func (h *AsyncImageHandler) run(taskID, platform string, taskCtx *gin.Context, r
 	}
 	if statusCode >= http.StatusOK && statusCode < http.StatusMultipleChoices {
 		if len(body) == 0 || !json.Valid(body) {
-			h.failTask(taskID, http.StatusBadGateway, imageTaskErrorPayload("api_error", "upstream returned an invalid image response"))
+			if exceldashboard.Active(ctx) {
+				var resultErr error
+				if len(body) == 0 {
+					resultErr = errors.New("image task gateway returned an empty image result")
+				} else {
+					resultErr = service.DescribeInvalidJSON(recorder.Body.Bytes())
+				}
+				exceldashboard.RecordError(ctx, exceldashboard.Error{Stage: "image_task.invalid_result", Err: resultErr})
+			}
+			h.failTask(ctx, taskID, http.StatusBadGateway, imageTaskErrorPayload("api_error", "upstream returned an invalid image response"))
 			return
 		}
-		if err := h.tasks.Complete(context.Background(), taskID, statusCode, json.RawMessage(body)); err != nil {
+		if err := h.tasks.Complete(context.WithoutCancel(ctx), taskID, statusCode, json.RawMessage(body)); err != nil {
+			exceldashboard.RecordError(ctx, exceldashboard.Error{Stage: "image_task.complete_store_failed", Err: err})
 			logger.L().Error("image_task.complete_store_failed", zap.String("task_id", taskID), zap.Error(err))
 		}
 		return
 	}
-	h.failTask(taskID, statusCode, extractImageTaskError(body))
+	taskErr := extractImageTaskError(body)
+	exceldashboard.RecordError(ctx, exceldashboard.Error{Stage: "image_task.gateway_error", Err: fmt.Errorf("image task gateway returned HTTP %d", statusCode), Input: taskErr})
+	h.failTask(ctx, taskID, statusCode, taskErr)
 }
 
-func (h *AsyncImageHandler) failTask(taskID string, statusCode int, taskErr json.RawMessage) {
+func (h *AsyncImageHandler) failTask(ctx context.Context, taskID string, statusCode int, taskErr json.RawMessage) {
 	if err := h.tasks.Fail(context.Background(), taskID, statusCode, taskErr); err != nil {
+		exceldashboard.RecordError(ctx, exceldashboard.Error{Stage: "image_task.failure_store_failed", Err: err})
 		logger.L().Error("image_task.failure_store_failed", zap.String("task_id", taskID), zap.Error(err))
 	}
 }
@@ -283,16 +316,12 @@ func (h *AsyncImageHandler) failTask(taskID string, statusCode int, taskErr json
 func newAsyncImageContext(c *gin.Context, body []byte, timeoutDuration time.Duration) (*gin.Context, *httptest.ResponseRecorder, context.CancelFunc, error) {
 	// The task keeps body after Submit returns and the ingress reservation is
 	// released, so it holds the body, and whatever it buffers, on its own one.
-	retained, releaseBody, err := pkghttputil.DetachRequestBodyMemory(c.Request.Context(), int64(len(body)))
+	retained, releaseBody, err := exceldashboard.DetachAsyncBodyMemory(c.Request.Context(), body)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	base := context.WithoutCancel(retained)
 	executionCtx, cancelExecution := context.WithTimeout(base, timeoutDuration)
-	cancel := func() {
-		cancelExecution()
-		releaseBody()
-	}
 	request := c.Request.Clone(executionCtx)
 	request.Body = pkghttputil.NewPrereadBody(body)
 	request.GetBody = func() (io.ReadCloser, error) {
@@ -309,6 +338,13 @@ func newAsyncImageContext(c *gin.Context, body []byte, timeoutDuration time.Dura
 	recorderCtx, _ := gin.CreateTestContext(recorder)
 	taskCtx.Writer = recorderCtx.Writer
 	taskCtx.Request = request
+
+	releaseCapture := exceldashboard.RetainAsync(executionCtx)
+	cancel := func() {
+		cancelExecution()
+		releaseCapture()
+		releaseBody()
+	}
 	return taskCtx, recorder, cancel, nil
 }
 

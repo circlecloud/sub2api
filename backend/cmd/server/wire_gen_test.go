@@ -50,6 +50,13 @@ func TestProvideServiceBuildInfo(t *testing.T) {
 	require.Equal(t, in.BuildType, out.BuildType)
 }
 
+func TestExcelDashboardUnavailableDataDirectoryKeepsStartupOptional(t *testing.T) {
+	invalidDataDir := filepath.Join(t.TempDir(), "not-a-directory")
+	require.NoError(t, os.WriteFile(invalidDataDir, nil, 0o600))
+	t.Setenv("DATA_DIR", invalidDataDir)
+	require.Nil(t, provideExcelDashboard())
+}
+
 func TestProvideCleanup_WithMinimalDependencies_NoPanic(t *testing.T) {
 	dataDir := t.TempDir()
 	t.Setenv("DATA_DIR", dataDir)

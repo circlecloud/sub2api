@@ -8,11 +8,14 @@ import (
 	"io"
 	"math"
 	"math/big"
+	"net/http"
 	"reflect"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/exceldashboard"
 )
 
 const (
@@ -38,6 +41,22 @@ type excelHiddenRound struct {
 	dashboard       excelDashboardEvidence
 }
 
+type excelHiddenReadOptions struct {
+	Protocol         ExcelToolProtocol
+	BlockUpstreamIDE bool
+	HardDeadline     time.Time
+	HardTimeout      time.Duration
+	ActivityTimeout  time.Duration
+	BlankLimit       int
+	Keepalive        time.Duration
+	OnActivity       func()
+	OnKeepalive      func()
+	AllowTruncated   bool
+	OnStart          func(excelDashboardEvidence)
+	OnEvent          func(context.Context, map[string]any) error
+	ValidationError  func() error
+	RetryBareError   func(map[string]any) bool
+}
 
 type excelProtocolRepairConfig struct {
 	PreparedBody []byte
@@ -1529,6 +1548,14 @@ type excelRepairResponseBody struct {
 	cancel context.CancelFunc
 }
 
+func (b *excelRepairResponseBody) Close() error {
+	if attempt, ok := b.ReadCloser.(*excelDashboardAttemptBody); ok {
+		finish := exceldashboard.BeginResponseClose(attempt.ctx, attempt.number)
+		defer finish()
+	}
+	b.cancel()
+	return b.ReadCloser.Close()
+}
 
 func excelRepairProtocol(ctx context.Context, original *excelHiddenRound, validationErr error, cfg excelProtocolRepairConfig) (_ *excelHiddenRound, resultErr error) {
 	evidence := cfg.Options.dashboard

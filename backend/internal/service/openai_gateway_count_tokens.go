@@ -56,12 +56,16 @@ func (s *OpenAIGatewayService) ForwardResponsesInputTokens(
 		writeOpenAIResponsesInputTokensError(c, http.StatusServiceUnavailable, "api_error", "No available OpenAI accounts")
 		return fmt.Errorf("responses input_tokens: missing account")
 	}
+	StartExcelDashboardAccount(ctx, account)
 	if account.IsOpenAISiwc() {
 		return s.forwardOpenAISiwcCountTokens(ctx, c, account, body, false)
 	}
 
 	prepared, err := prepareNativeOpenAIInputTokensCountRequest(body, account)
 	if err != nil {
+		if account.IsBasispointsExcelShadow() {
+			recordExcelDashboardError(ctx, "count_tokens.parse", err)
+		}
 		writeOpenAIResponsesInputTokensError(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
 		return err
 	}
@@ -88,7 +92,7 @@ func (s *OpenAIGatewayService) ForwardResponsesInputTokens(
 	if account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
 	}
-	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+	resp, err := s.doDashboardCountTokensUpstream(upstreamReq, proxyURL, account)
 	if err != nil {
 		safeErr := sanitizeUpstreamErrorMessage(err.Error())
 		setOpsUpstreamError(c, 0, safeErr, "")
@@ -356,6 +360,7 @@ func (s *OpenAIGatewayService) ForwardCountTokensAsAnthropic(
 		writeAnthropicCountTokensError(c, http.StatusServiceUnavailable, "api_error", "No available OpenAI accounts")
 		return fmt.Errorf("count_tokens: missing account")
 	}
+	StartExcelDashboardAccount(ctx, account)
 	if account.IsOpenAISiwc() {
 		return s.forwardOpenAISiwcCountTokens(ctx, c, account, body, true)
 	}
@@ -385,6 +390,9 @@ func (s *OpenAIGatewayService) ForwardCountTokensAsAnthropic(
 
 	prepared, err := prepareOpenAIInputTokensCountRequest(body, account, defaultMappedModel)
 	if err != nil {
+		if account.IsBasispointsExcelShadow() {
+			recordExcelDashboardError(ctx, "count_tokens.parse", err)
+		}
 		writeAnthropicCountTokensError(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
 		return err
 	}
@@ -429,7 +437,7 @@ func (s *OpenAIGatewayService) ForwardCountTokensAsAnthropic(
 		writeAnthropicCountTokensError(c, http.StatusBadGateway, "upstream_error", "Failed to resolve proxy")
 		return fmt.Errorf("resolve proxy: %w", err)
 	}
-	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+	resp, err := s.doDashboardCountTokensUpstream(upstreamReq, proxyURL, account)
 	if err != nil {
 		safeErr := sanitizeUpstreamErrorMessage(err.Error())
 		setOpsUpstreamError(c, 0, safeErr, "")

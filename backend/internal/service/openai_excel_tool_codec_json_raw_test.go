@@ -7,11 +7,16 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/exceldashboard"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
 )
 
 func excelJSONRawTestOuter(summary, code, metadata string, references []any) map[string]any {
@@ -112,6 +117,185 @@ func TestExcelJSONRawCustomUniqueLeafAuthorization(t *testing.T) {
 	jsonNative := excelNativeCall(t, map[string]any{"name": "exec", "input": "opaque"})
 	if _, _, err := decodeExcelToolBatch(jsonNative, catalog, excelToolOptions{Protocol: ExcelToolProtocolJSON}); err == nil {
 		t.Fatal("JSON envelope custom leaf was relaxed")
+	}
+}
+
+func TestExcelJSONRawCustomMetadata(t *testing.T) {
+	const input = "  {\"title\":\"原始输入\"}\r\n"
+	opts := excelCodecDeclaredTestOptions(excelToolOptions{Protocol: ExcelToolProtocolJSONRaw}, "exec", "custom")
+	catalog := excelTestCatalog(map[string]string{"exec": "custom"})
+	for _, test := range []struct {
+		name   string
+		value  any
+		reason string
+	}{
+		{"empty_object", `{}`, ""},
+		{"title", ` {"title":"检查标题：雪\ud83d\ude00"} `, ""},
+		{"empty_title", `{"title":""}`, ""},
+		{"array", `[]`, "json_raw_metadata_invalid"},
+		{"null_object", `null`, "json_raw_metadata_invalid"},
+		{"string_object", `"title"`, "json_raw_metadata_invalid"},
+		{"bad_json", `{"title":"missing brace"`, "json_raw_metadata_invalid"},
+		{"trailing_json", `{"title":"label"}{}`, "json_raw_metadata_invalid"},
+		{"numeric_title", `{"title":1}`, "json_raw_metadata_invalid"},
+		{"null_title", `{"title":null}`, "json_raw_metadata_invalid"},
+		{"object_title", `{"title":{"input":"alternate"}}`, "json_raw_metadata_invalid"},
+		{"duplicate_title", `{"title":"a","\u0074itle":"b"}`, "json_raw_metadata_invalid"},
+		{"invalid_unicode", `{"title":"\ud800"}`, "json_raw_metadata_invalid"},
+		{"bom", "\ufeff{}", "json_raw_metadata_invalid"},
+		{"input", `{"title":"label","input":"alternate"}`, "json_raw_metadata_invalid"},
+		{"code", `{"code":"alternate"}`, "json_raw_metadata_invalid"},
+		{"name", `{"name":"alternate"}`, "json_raw_metadata_invalid"},
+		{"outer_object", map[string]any{}, "outer_types_invalid"},
+	} {
+		metadata, err := json.Marshal(test.value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		code, _ := json.Marshal(input)
+		marker := `"summary":"excel2api.probe.json/custom/exec"`
+		payload := `"code":` + string(code)
+		meta := `"extended_summary":` + string(metadata)
+		outerTail := `,"references":[],"destructive":false}`
+		for _, order := range []struct {
+			name string
+			wire string
+		}{
+			{"summary_first", "{" + marker + "," + payload + "," + meta + outerTail},
+			{"metadata_first", "{" + meta + "," + payload + "," + marker + outerTail},
+		} {
+			t.Run(test.name+"/"+order.name, func(t *testing.T) {
+				var wantErr error
+				if test.reason != "" {
+					wantErr = excelToolError(test.reason)
+				}
+				native := map[string]any{"type": "function_call", "name": "run_officejs", "id": "fc_metadata", "call_id": "call_metadata", "status": "completed", "arguments": order.wire}
+				calls, _, err := decodeExcelToolBatch(native, catalog, opts)
+				if !errors.Is(err, wantErr) {
+					t.Fatalf("complete tool error = %v, want %v", err, wantErr)
+				}
+				parser := newExcelTransportParserWithOptions(opts)
+				var gotErr error
+				var final *excelRawToolEnvelope
+				var deltas strings.Builder
+				for i := 0; i < len(order.wire); i++ {
+					parser.feed(order.wire[i : i+1])
+					for _, event := range parser.drainEvents() {
+						switch event.kind {
+						case "error":
+							gotErr = event.err
+						case "delta":
+							if event.field != "input" {
+								t.Fatalf("unexpected custom delta field %q", event.field)
+							}
+							deltas.WriteString(event.text)
+						case "member_done":
+							final = event.rawEnvelope
+						}
+					}
+				}
+				parser.finish()
+				if !errors.Is(gotErr, wantErr) || parser.failed != (wantErr != nil) {
+					t.Fatalf("stream tool error = %v, want %v", gotErr, wantErr)
+				}
+				if wantErr != nil {
+					if len(calls) != 0 || final != nil {
+						t.Fatal("invalid custom metadata completed a tool call")
+					}
+					return
+				}
+				if len(calls) != 1 || calls[0]["type"] != "custom_tool_call" || calls[0]["input"] != input {
+					t.Fatalf("unexpected complete calls: %v", calls)
+				}
+				if final == nil || !reflect.DeepEqual(final.envelope, map[string]any{"name": "exec", "input": input}) || deltas.String() != input {
+					t.Fatalf("streamed custom payload changed: final=%+v deltas=%q", final, deltas.String())
+				}
+			})
+		}
+	}
+}
+
+func TestExcelDashboardCustomJSONRawMetadata(t *testing.T) {
+	const input = "opaque payload\r\n雪"
+	for _, metadataFirst := range []bool{false, true} {
+		for _, test := range []struct {
+			name, metadata string
+			valid          bool
+		}{
+			{"title", `{"title":"private_title"}`, true},
+			{"extra_field", `{"title":"private_title","input":"alternate"}`, false},
+		} {
+			order := "summary_first"
+			if metadataFirst {
+				order = "metadata_first"
+			}
+			t.Run(test.name+"/"+order, func(t *testing.T) {
+				marker := `"summary":"excel2api.probe.json/custom/exec"`
+				metadata := `"extended_summary":` + string(excelJSON(t, test.metadata))
+				if metadataFirst {
+					marker, metadata = metadata, marker
+				}
+				first := "{" + marker + `,"code":` + string(excelJSON(t, input))
+				rest := "," + metadata + `,"destructive":false,"references":[]}`
+				native := earlyParityNative(first + rest)
+				wire := excelFrame(t, earlyParityStart(native, 0)) + excelFrame(t, earlyParityDelta(native, 0, first)) + excelFrame(t, earlyParityDelta(native, 0, rest)) +
+					excelFixtureProtocolDoneFrames(t, native, 0) + excelFrame(t, earlyParityCompleted(native))
+				detail, public := excelDashboardTestDetail(t, func(c *gin.Context) {
+					ctx := c.Request.Context()
+					opts := excelCodecDeclaredTestOptions(excelToolOptions{Protocol: ExcelToolProtocolJSONRaw}, "exec", "custom")
+					body := newExcelStreamBodyWithOptions(ctx, io.NopCloser(strings.NewReader(wire)), excelTestCatalog(map[string]string{"exec": "custom"}), t.Name(), time.Minute, false, opts)
+					defer body.Close()
+					data, readErr := io.ReadAll(body)
+					<-body.done
+					terminal, result, _, stateErr := body.state.snapshot()
+					body.confirmDelivery(readErr == nil && stateErr == nil)
+					if test.valid {
+						require.NoError(t, readErr)
+						require.NoError(t, stateErr)
+						require.Equal(t, "response.completed", terminal)
+						output := result["output"].([]any)
+						require.Len(t, output, 1)
+						require.Equal(t, input, output[0].(map[string]any)["input"])
+					} else {
+						require.Error(t, stateErr)
+						require.NotEqual(t, "response.completed", terminal)
+					}
+					_, _ = c.Writer.Write(data)
+				})
+				require.NotContains(t, public.Body.String(), "private_title")
+				var metadataIssue *exceldashboard.Diagnostic
+				for i := range detail.Errors {
+					if detail.Errors[i].Stage == "json_raw_metadata" {
+						metadataIssue = &detail.Errors[i]
+						break
+					}
+				}
+				if test.valid {
+					require.Nil(t, metadataIssue)
+				} else {
+					require.NotContains(t, public.Body.String(), "response.custom_tool_call_input.done")
+					require.True(t, detail.HasError)
+					require.NotNil(t, metadataIssue)
+					require.Equal(t, "/extended_summary", metadataIssue.Path)
+					require.Equal(t, "exec", metadataIssue.ToolName)
+					require.Equal(t, native["call_id"], metadataIssue.CallID)
+				}
+				require.Condition(t, func() bool {
+					for _, raw := range detail.Tools {
+						var tool exceldashboard.Tool
+						require.NoError(t, json.Unmarshal(raw, &tool))
+						if tool.CallID != native["call_id"] || tool.Protocol != string(ExcelToolProtocolJSONRaw) || tool.Raw != native["arguments"] {
+							continue
+						}
+						if test.valid {
+							return tool.Name == "exec" && tool.Arguments == input
+						}
+						return tool.Arguments == nil
+					}
+					return false
+				}, "raw metadata may be recorded in the private snapshot while only code supplies the reconstructed input")
+			})
+		}
 	}
 }
 

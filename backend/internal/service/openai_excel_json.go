@@ -16,6 +16,30 @@ func decodeExcelToolJSON(data []byte, target any) error {
 	return decodeExcelToolJSONObserved(data, target, excelDashboardEvidence{}, "", "")
 }
 
+func decodeExcelToolJSONObserved(data []byte, target any, evidence excelDashboardEvidence, stage, path string) error {
+	if !utf8.Valid(data) {
+		err := fmt.Errorf("invalid Excel tool JSON UTF-8")
+		evidence.report(stage, path, data, err)
+		return err
+	}
+	p := &excelJSONTokens{observe: evidence.ctx != nil}
+	p.feed(string(data))
+	p.feed(" ") // Delimit a root scalar without accepting a second value.
+	if p.invalid || !p.complete {
+		err := fmt.Errorf("invalid Excel tool JSON")
+		if evidence.ctx != nil {
+			// The incremental parser additionally rejects duplicates and malformed
+			// surrogates. For ordinary syntax, keep the standard decoder's error.
+			cause := decodeExcelRequestJSON(data, new(any))
+			evidence.parserFailure(stage, path, data, p, cause)
+		}
+		return err
+	}
+	err := decodeExcelRequestJSON(data, target)
+	evidence.report(stage, path, data, err)
+	return err
+}
+
 var excelTransportAssignment = regexp.MustCompile(`(?s)^(?:(?:const|let|var)[ \t]+)?[A-Za-z_$][A-Za-z0-9_$]*[ \t]*=[ \t]*(.+)$`)
 
 func excelUnwrapTransportJSON(text string) string {

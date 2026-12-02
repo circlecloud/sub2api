@@ -205,6 +205,7 @@ func (s *OpenAIGatewayService) ForwardOpenAIImageByRoute(
 	if account == nil {
 		return nil, fmt.Errorf("openai image account is required")
 	}
+	StartExcelDashboardAccount(ctx, account)
 	if task == nil {
 		return nil, fmt.Errorf("openai image task is required")
 	}

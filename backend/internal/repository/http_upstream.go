@@ -28,6 +28,7 @@ import (
 	"golang.org/x/net/http2"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/exceldashboard"
 	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/proberequest"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyurl"
@@ -256,6 +257,19 @@ func doWithReconnectRetry(
 	closeIdle func(),
 	drainTimeouts ...time.Duration,
 ) (*http.Response, error, context.CancelFunc) {
+	var kind string
+	if req != nil {
+		kind = service.ExcelDashboardHTTPKind(req.Context())
+	}
+	if kind != "" && do != nil {
+		send := do
+		do = func(request *http.Request) (*http.Response, error) {
+			ctx := request.Context()
+			return exceldashboard.CaptureHTTP(ctx, service.ExcelDashboardHTTPKind(ctx), request, func() (*http.Response, error) {
+				return send(request)
+			})
+		}
+	}
 	resp, err, cancelReq := doWithHardResponseHeaderTimeout(req, timeout, do, drainTimeouts...)
 	if err == nil || proberequest.Enabled(req.Context()) || !shouldRetryReconnect(err) {
 		return resp, err, cancelReq
@@ -275,6 +289,9 @@ func doWithReconnectRetry(
 	}
 
 	slog.Warn("reconnect retrying upstream request", "error", err)
+	if kind != "" {
+		retryReq = service.WithExcelDashboardHTTPKind(retryReq, "retry")
+	}
 	return doWithHardResponseHeaderTimeout(retryReq, timeout, do, drainTimeouts...)
 }
 
@@ -366,6 +383,10 @@ func NewHTTPUpstream(cfg *config.Config) service.HTTPUpstream {
 		clients: make(map[string]*upstreamClientEntry),
 	}
 }
+
+// ExcelDashboardCaptureAtTransport reports that this transport captures each
+// marked send before business-level response decoding, including reconnects.
+func (*httpUpstreamService) ExcelDashboardCaptureAtTransport() {}
 
 // Do 执行 HTTP 请求
 // 根据隔离策略获取或创建客户端，并跟踪请求生命周期

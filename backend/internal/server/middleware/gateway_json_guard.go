@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/exceldashboard"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/jsonvalidation"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/requestmodel"
@@ -112,12 +113,28 @@ func GatewayJSONBodyGuard(maxBodyBytes, textBodyBytes int64, excelCandidate ...f
 			limit = textBodyBytes
 			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
 		}
+		ctx := c.Request.Context()
+		observeExcel := len(excelCandidate) > 0 && excelCandidate[0] != nil && exceldashboard.Enabled(ctx)
+		if observeExcel {
+			c.Set(excelDashboardCandidateCheckKey, excelCandidate[0])
+			contentType := c.GetHeader("Content-Type")
+			encoding := c.GetHeader("Content-Encoding")
+			c.Request = c.Request.WithContext(httputil.WithRequestWireBodyObserver(ctx, func(body []byte) {
+				exceldashboard.SetClientRequestWire(ctx, body, contentType, encoding)
+			}))
+		}
 		var body []byte
 		var err error
 		if policy.Kind == "lenient" {
 			body, err = readGatewayLenientJSONBody(c.Request, maxBodyBytes)
 		} else {
 			body, err = httputil.ReadRequestBodyWithPrealloc(c.Request)
+		}
+		if observeExcel {
+			c.Request = c.Request.WithContext(ctx)
+			if err != nil {
+				recordExcelDashboardBodyReadError(c, err)
+			}
 		}
 		if err == nil {
 			err = validateGatewayJSONBytes(c, body, policy.Kind)
@@ -126,9 +143,35 @@ func GatewayJSONBodyGuard(maxBodyBytes, textBodyBytes int64, excelCandidate ...f
 			AbortWithGatewayJSONError(c, err)
 			return
 		}
+		recordExcelDashboardRequestMetadata(c, body)
 		c.Request.Body = httputil.NewPrereadBody(body)
 		c.Next()
 	}
+}
+
+func recordExcelDashboardRequestMetadata(c *gin.Context, body []byte) {
+	ctx := c.Request.Context()
+	if !exceldashboard.Enabled(ctx) {
+		return
+	}
+	route := c.FullPath()
+	model := requestmodel.FromBodyForRoute(route, c.GetHeader("Content-Type"), body)
+	var stream *bool
+	if !isGatewayMultipart(c.GetHeader("Content-Type"), body) && requestmodel.LooksLikeJSON(body) {
+		openAIRoute := strings.TrimPrefix(strings.TrimPrefix(route, "/backend-api/codex"), "/v1")
+		switch openAIRoute {
+		case "/responses", "/responses/*subpath", "/chat/completions", "/embeddings", "/images/generations", "/images/edits":
+			value := gjson.GetBytes(body, "stream")
+			if !value.Exists() {
+				defaultStream := false
+				stream = &defaultStream
+			} else if value.Type == gjson.True || value.Type == gjson.False {
+				known := value.Bool()
+				stream = &known
+			}
+		}
+	}
+	exceldashboard.SetRequestMetadata(ctx, model, stream)
 }
 
 type gatewayJSONReadCounter struct {
@@ -350,6 +393,7 @@ func ValidateLiveRequestJSON(c *gin.Context) error {
 // AbortWithGatewayJSONError preserves existing resource/read classifications;
 // JSON errors use the ingress protocol and never expose request contents.
 func AbortWithGatewayJSONError(c *gin.Context, err error) {
+	RecordExcelDashboardIngressError(c, err)
 	if RejectRequestBodyReadError(c, "middleware.gateway_json", err) {
 		return
 	}

@@ -124,9 +124,17 @@ func (w *bodyDrainTimeoutWriter) WriteHeader(status int) {
 }
 
 func (w *bodyDrainTimeoutWriter) FlushError() error {
+	err := w.FlushObserved()
+	if err == ErrFlushUnobserved {
+		return nil
+	}
+	return err
+}
+
+func (w *bodyDrainTimeoutWriter) FlushObserved() error {
 	armed := w.startDrain()
 	defer w.body.finishDrain(armed)
-	return http.NewResponseController(w.ResponseWriter).Flush()
+	return FlushResponseWriter(w.ResponseWriter)
 }
 
 func (w *bodyDrainTimeoutWriter) Flush() { _ = w.FlushError() }

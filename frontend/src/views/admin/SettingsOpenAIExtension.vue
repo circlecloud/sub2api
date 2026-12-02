@@ -357,6 +357,9 @@
       aria-labelledby="openai-section-tab-excel"
       class="space-y-6"
     >
+      <router-link to="/admin/excel-dashboard" class="btn btn-secondary">
+        {{ t('admin.excelDashboard.title') }}
+      </router-link>
 
       <div class="card" data-testid="openai-excel-models-card">
         <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">

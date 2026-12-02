@@ -16,6 +16,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/tidwall/gjson"
 	"strconv"
 	"strings"
@@ -481,6 +482,18 @@ func normalizeExcelOutputFormats(ctx context.Context, account *Account, raw map[
 type excelDeliveryWriter struct {
 	gin.ResponseWriter
 	err error
+}
+
+func (w *excelDeliveryWriter) FlushObserved() error {
+	return httputil.FlushResponseWriter(w.ResponseWriter)
+}
+
+func (w *excelDeliveryWriter) FlushError() error {
+	err := w.FlushObserved()
+	if err == httputil.ErrFlushUnobserved {
+		return nil
+	}
+	return err
 }
 
 func (w *excelDeliveryWriter) Write(p []byte) (int, error) {

@@ -16,6 +16,55 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
+func TestWireBodyObserverUsesIndependentBudgetAfterDecoding(t *testing.T) {
+	payload := []byte(`{"model":"excel","tools":[{"type":"function","name":"lookup"}]}`)
+	var wire bytes.Buffer
+	zip := gzip.NewWriter(&wire)
+	if _, err := zip.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := zip.Close(); err != nil {
+		t.Fatal(err)
+	}
+	business := NewBodyMemoryBudget(1 << 20)
+	ctx, releaseBusiness := WithRequestBodyMemoryBudget(context.Background(), business)
+	defer releaseBusiness()
+	observation := NewBodyMemoryBudget(1 << 20)
+	observeCtx, releaseObservation := WithRequestBodyMemoryBudget(context.Background(), observation)
+	defer releaseObservation()
+	var retained []byte
+	ctx = WithRequestWireBodyObserver(ctx, func(body []byte) {
+		if err := ReserveRequestBodyMemory(observeCtx, int64(cap(body))); err != nil {
+			t.Fatal(err)
+		}
+		retained = body
+	})
+	req := httptest.NewRequest(http.MethodPost, "/responses", bytes.NewReader(wire.Bytes())).WithContext(ctx)
+	req.Header.Set("Content-Encoding", "gzip")
+	decoded, err := ReadRequestBodyWithPrealloc(req)
+	if err != nil || !bytes.Equal(payload, decoded) {
+		t.Fatalf("decode: %q %v", decoded, err)
+	}
+	if !bytes.Equal(wire.Bytes(), retained) {
+		t.Fatal("observer lost the immutable original wire slice")
+	}
+	if business.used != int64(cap(decoded)) {
+		t.Fatalf("business retained %d bytes; only the %d decoded capacity is live in its reservation", business.used, cap(decoded))
+	}
+	if observation.used != int64(cap(retained)) {
+		t.Fatalf("observation retained %d bytes, want %d", observation.used, cap(retained))
+	}
+	releaseBusiness()
+	if business.used != 0 || observation.used != int64(cap(retained)) {
+		t.Fatal("business cleanup changed the independent observation reservation")
+	}
+	releaseObservation()
+	releaseObservation()
+	if observation.used != 0 {
+		t.Fatal("observation cleanup leaked its original wire reservation")
+	}
+}
+
 func TestRequestBodyMemoryBudgetSharedUntilRelease(t *testing.T) {
 	budget := NewBodyMemoryBudget(1024)
 	ctx, release := WithRequestBodyMemoryBudget(context.Background(), budget)

@@ -65,6 +65,7 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 		return
 	}
 	if len(body) == 0 {
+		middleware2.RecordExcelDashboardIngressMessage(c, "Request body is empty")
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Request body is empty")
 		return
 	}
@@ -77,6 +78,7 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 
 	parsed, err := h.gatewayService.ParseOpenAIImagesRequest(c, body)
 	if err != nil {
+		middleware2.RecordExcelDashboardIngressError(c, err)
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
@@ -146,6 +148,7 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 
 	task, err := service.OpenAIImagesRequestToTask(parsed, body)
 	if err != nil {
+		middleware2.RecordExcelDashboardIngressError(c, err)
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
@@ -367,6 +370,7 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 		sessionHash = ensureOpenAIPoolModeSessionHash(sessionHash, account)
 		reqLog.Debug("openai.images.account_selected", zap.Int64("account_id", account.ID), zap.String("account_name", account.Name))
 		setOpsSelectedAccount(c, account.ID, account.Platform)
+		service.StartExcelDashboardAccount(c.Request.Context(), account)
 
 		lastRoutePlanErr = nil
 		reqLog.Debug("openai.images.route_planned",
