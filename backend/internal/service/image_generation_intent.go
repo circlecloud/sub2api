@@ -50,8 +50,8 @@ var (
 
 // openAIBodyMayDeclareImageGeneration 是生图意图扫描的字节级必要条件。
 //
-// 扫描侧每个能让意图成立的取值都要求 body 里出现 image_gen 字面量，或 model 值本身
-// 是图片模型；因此不满足本判定的 body 一定不会命中扫描，可以整段跳过
+// 扫描侧每个能让意图成立的取值都要求 body 里出现 image_gen 字面量、图片模型，
+// 或显式特殊格式的 output_format 字段；不满足本判定时可以整段跳过
 // gjson.ValidBytes 全量校验与根对象遍历（大 body 上这两步各占数百微秒）。
 // 只做字节级预检查，宁多算不漏判：含 \u 转义时交给完整扫描兜底，因为 JSON 字符串
 // 允许把 image_gen 的任意字节写成 unicode 转义。
@@ -69,6 +69,9 @@ func openAIBodyMayDeclareImageGeneration(body []byte) bool {
 	if containsASCIIFold(body, imageModelFoldBytes) {
 		return true
 	}
+	if bytes.Contains(body, []byte("output_format")) {
+		return true
+	}
 	return bytes.Contains(body, jsonUnicodeEscapeBytes)
 }
 
@@ -77,7 +80,7 @@ func IsImageGenerationIntent(endpoint string, requestedModel string, body []byte
 	return openAIImageGenerationIntent(endpoint, requestedModel, body, false, true)
 }
 
-// IsExplicitImageGenerationIntent 仅检测原生 image_generation 工具、图片模型和显式 tool_choice，
+// IsExplicitImageGenerationIntent 仅检测原生 image_generation 工具、图片模型、显式 GIF/SVG 和 tool_choice，
 // 不检测被动的 image_gen namespace 声明。用于 capability 路由决策——被动 namespace 不应
 // 强制要求原生 Responses 能力，否则 Chat Completions-only 账号会被误过滤（#4476）。
 func IsExplicitImageGenerationIntent(endpoint string, requestedModel string, body []byte) bool {
@@ -124,6 +127,10 @@ func openAIImageGenerationIntent(endpoint string, requestedModel string, body []
 	}
 	if validate && !gjson.ValidBytes(body) {
 		return false
+	}
+	if (bytes.Contains(body, []byte("output_format")) || bytes.Contains(body, jsonUnicodeEscapeBytes)) &&
+		IsOpenAIImageSpecialFormatRequest(body) {
+		return true
 	}
 	root := parseRawJSONView(body)
 	if explicit {
@@ -314,6 +321,24 @@ func ApplyOpenAIImageGenerationDisabledPolicy(endpoint string, requestedModel st
 	return changed, false
 }
 
+// ApplyOpenAIImageGenerationPolicyToBody keeps allowed groups and unchanged
+// text requests byte-identical while sharing the HTTP policy with WS frames.
+func ApplyOpenAIImageGenerationPolicyToBody(endpoint, requestedModel string, body []byte, group *Group) ([]byte, bool, error) {
+	if GroupAllowsImageGeneration(group) {
+		return body, false, nil
+	}
+	var reqBody map[string]any
+	if err := decodeOpenAIJSONUseNumber(body, &reqBody); err != nil {
+		return body, false, err
+	}
+	changed, blocked := ApplyOpenAIImageGenerationDisabledPolicy(endpoint, requestedModel, reqBody)
+	if blocked || !changed {
+		return body, blocked, nil
+	}
+	updated, err := json.Marshal(reqBody)
+	return updated, false, err
+}
+
 func removeOpenAIImageGenerationTools(reqBody map[string]any) bool {
 	if reqBody == nil {
 		return false
@@ -325,6 +350,38 @@ func removeOpenAIImageGenerationTools(reqBody map[string]any) bool {
 	return changed
 }
 
+func removeOpenAIImageGenerationToolChoice(reqBody map[string]any) bool {
+	if reqBody == nil {
+		return false
+	}
+	choice := reqBody["tool_choice"]
+	if allowed, ok := choice.(map[string]any); ok && strings.TrimSpace(firstNonEmptyString(allowed["type"])) == "allowed_tools" {
+		tools, ok := allowed["tools"].([]any)
+		if !ok {
+			return false
+		}
+		filtered := make([]any, 0, len(tools))
+		for _, tool := range tools {
+			if !openAIAnyToolChoiceSelectsExplicitImageGeneration(tool) {
+				filtered = append(filtered, tool)
+			}
+		}
+		if len(filtered) == len(tools) {
+			return false
+		}
+		if len(filtered) == 0 {
+			reqBody["tool_choice"] = "auto"
+		} else {
+			allowed["tools"] = filtered
+		}
+		return true
+	}
+	if !openAIAnyToolChoiceSelectsExplicitImageGeneration(choice) {
+		return false
+	}
+	reqBody["tool_choice"] = "auto"
+	return true
+}
 
 // IsImageGenerationEndpoint identifies dedicated generated-image endpoints.
 func IsImageGenerationEndpoint(endpoint string) bool {
@@ -533,6 +590,23 @@ func openAIAnyToolChoiceSelectsImageGeneration(choice any) bool {
 		}
 	}
 	return false
+}
+
+func openAIAnyToolChoiceSelectsExplicitImageGeneration(choice any) bool {
+	if openAIAnyToolChoiceSelectsImageGeneration(choice) {
+		return true
+	}
+	v, ok := choice.(map[string]any)
+	if !ok {
+		return false
+	}
+	if isOpenAIImageGenFunctionReference(firstNonEmptyString(v["namespace"]), firstNonEmptyString(v["name"])) {
+		return true
+	}
+	if fn, ok := v["function"].(map[string]any); ok && isOpenAIImageGenFunctionReference(firstNonEmptyString(fn["namespace"]), firstNonEmptyString(fn["name"])) {
+		return true
+	}
+	return openAIAnyToolChoiceSelectsExplicitImageGeneration(v["tool"])
 }
 
 func getAPIKeyFromContext(c interface{ Get(string) (any, bool) }) *APIKey {

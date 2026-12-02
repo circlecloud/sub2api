@@ -158,6 +158,9 @@ func TestGPTImage26OutputFormats(t *testing.T) {
 			require.Equal(t, "data:"+mime+";base64,AA==", gjson.GetBytes(rec.Body.Bytes(), "data.0.url").String())
 		})
 	}
+	for mime, format := range map[string]string{"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif", "image/svg+xml; charset=utf-8": "svg"} {
+		require.Equal(t, format, openAIImageOutputFormatFromMimeType(mime))
+	}
 	var buf bytes.Buffer
 	require.NoError(t, gif.Encode(&buf, image.NewGray(image.Rect(0, 0, 64, 32)), nil))
 	require.Equal(t, "64x32", detectOpenAIImageResultSize("data:image/gif;base64,"+base64.StdEncoding.EncodeToString(buf.Bytes())))

@@ -184,6 +184,7 @@ func parseCodexDirectImagesResponse(body []byte) ([]openAIResponsesImageResult, 
 		if result == "" {
 			continue
 		}
+		artifact, _ := openAIImageArtifactFromResult(formatFallback, item)
 		meta := func(key string) string {
 			if value := item.Get(key).String(); value != "" {
 				return value
@@ -197,7 +198,7 @@ func parseCodexDirectImagesResponse(body []byte) ([]openAIResponsesImageResult, 
 			sourceItemID: strings.TrimSpace(item.Get("id").String()), sourceOutputIndex: &outputIndex,
 			URL:    strings.TrimSpace(item.Get("url").String()),
 			Result: result, RevisedPrompt: item.Get("revised_prompt").String(),
-			OutputFormat: meta("output_format"), Size: meta("size"),
+			OutputFormat: artifact.OutputFormat, Size: meta("size"),
 			Quality: meta("quality"), Background: meta("background"), Model: meta("model"),
 		})
 	}

@@ -37,6 +37,7 @@ func OpenAIImagesRequestToTask(parsed *OpenAIImagesRequest, body []byte) (*OpenA
 		FrameCount:                   cloneOpenAIImageIntPtr(parsed.FrameCount),
 		FrameDurationMS:              cloneOpenAIImageIntPtr(parsed.FrameDurationMS),
 		SVG:                          cloneOpenAIImagesSVGOptions(parsed.SVG),
+		svgPresent:                   parsed.svgPresent,
 		MarkupImageURL:               parsed.MarkupImageURL,
 		MarkupUpload:                 cloneOpenAIImagesUploadPtr(parsed.MarkupUpload),
 		Background:                   parsed.Background,

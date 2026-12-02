@@ -32,12 +32,40 @@ import {
   serializeHeaderOverrideRows,
   serializeOpenAIEndpointCapabilities,
   resolveOpenAIEndpointCapabilities,
+  resolveOpenAIImageAccountRoute,
   normalizeOpenAIEndpointCapabilities,
   enableOpenAIEndpointCapability,
   isOpenAITextAsImageEligible,
   splitHeaderOverridesObject,
   validateHeaderOverrideRows
 } from '../credentialsBuilder'
+
+describe('OpenAI image account route', () => {
+  it.each([
+    { type: 'apikey', expected: 'images' },
+    { type: 'web', expected: 'backend' },
+    { type: 'web', plan: 'plus', expected: 'backend' },
+    { type: 'oauth', plan: ' Plus ', expected: 'codex' },
+    { type: 'oauth', plan: 'team', expected: 'codex' },
+    { type: 'oauth', plan: 'SELF_SERVE_BUSINESS_PROLITE', expected: 'codex' },
+    { type: 'oauth', legacyPlan: 'chatgptprolite', expected: 'codex' },
+    { type: 'oauth', plan: 'plus', extra: { openai_oauth_web_backend_enabled: true }, expected: 'codex' },
+    { type: 'oauth', plan: 'free', extra: { openai_oauth_web_backend_enabled: true }, expected: 'backend' },
+    { type: 'oauth', extra: { openai_oauth_images_backend_enabled: true }, expected: 'backend' },
+    { type: 'oauth', extra: { openai_oauth_web_backend_enabled: false, openai_oauth_images_backend_enabled: true }, expected: undefined },
+    { type: 'oauth', extra: { openai_oauth_web_backend_enabled: 'true', openai_oauth_images_backend_enabled: true }, expected: undefined },
+    { type: 'oauth', plan: 'free', legacyPlan: 'pro', expected: undefined },
+    { type: 'oauth', plan: 'business', expected: undefined },
+    { type: 'setup-token', plan: 'plus', expected: undefined },
+    { type: 'firefly', expected: undefined },
+    { type: 'web', upstream_protocol: 'excel', expected: undefined },
+    { type: 'oauth', plan: 'plus', upstream_protocol: 'excel', expected: undefined }
+  ])('resolves the actual route without assuming all OAuth accounts use WebBackend: %j', ({ type, plan, legacyPlan, extra, upstream_protocol, expected }) => {
+    expect(resolveOpenAIImageAccountRoute({
+      platform: 'openai', type, upstream_protocol, credentials: { plan_type: plan, chatgpt_plan_type: legacyPlan }, extra
+    } as any)).toBe(expected)
+  })
+})
 
 describe('explicit OpenAI endpoint capability serialization', () => {
   it.each([

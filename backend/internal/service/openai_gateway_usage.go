@@ -523,7 +523,7 @@ func (s *OpenAIGatewayService) RecordUsageWithResult(ctx context.Context, input 
 	}
 	if isVideoUsage && (cost == nil || cost.BillingMode != string(BillingModeToken)) {
 		usageLog.RateMultiplier = videoMultiplier
-	} else if result.ImageCount > 0 && (cost == nil || cost.BillingMode != string(BillingModeToken)) {
+	} else if !result.webBackendTextImage && result.ImageCount > 0 && (cost == nil || cost.BillingMode != string(BillingModeToken)) {
 		usageLog.RateMultiplier = imageMultiplier
 	} else {
 		usageLog.RateMultiplier = multiplier
@@ -554,7 +554,7 @@ func (s *OpenAIGatewayService) RecordUsageWithResult(ctx context.Context, input 
 	} else if isVideoUsage {
 		billingMode := string(BillingModeVideo)
 		usageLog.BillingMode = &billingMode
-	} else if result.ImageCount > 0 {
+	} else if !result.webBackendTextImage && result.ImageCount > 0 {
 		billingMode := string(BillingModeImage)
 		usageLog.BillingMode = &billingMode
 	} else {

@@ -7,11 +7,203 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestParseOpenAIResponsesImageTaskFormatOptions(t *testing.T) {
+	for _, test := range []struct {
+		name, body, format, model, author string
+		frames, duration                  *int
+		n                                 int
+	}{
+		{name: "top frame options", body: `{"model":"gpt-image-2","input":"animate","frame_count":16,"frame_duration_ms":2000,"tools":[{"type":"image_generation","output_format":"gif","frame_count":2,"frame_duration_ms":20}]}`, format: "gif", model: "gpt-image-2", frames: new(16), duration: new(2000)},
+		{name: "tool frame options", body: `{"model":"gpt-image-2","input":"animate","tools":[{"type":"image_generation","output_format":"gif","frame_count":120,"frame_duration_ms":10000}]}`, format: "gif", model: "gpt-image-2", frames: new(120), duration: new(10000)},
+		{name: "text top with native image tool", body: `{"model":"gpt-5","input":"animate","tools":[{"type":"image_generation","model":"gpt-image-2.6-flare","output_format":"gif","frame_count":9,"frame_duration_ms":200}]}`, format: "gif", model: "gpt-image-2.6-flare", frames: new(9), duration: new(200)},
+		{name: "omitted frames", body: `{"model":"gpt-image-2","input":"animate","tools":[{"type":"image_generation","output_format":"gif"}]}`, format: "gif", model: "gpt-image-2"},
+		{name: "tool image count", body: `{"model":"gpt-image-2","input":"animate","tools":[{"type":"image_generation","output_format":"gif","n":2}]}`, format: "gif", model: "gpt-image-2", n: 2},
+		{name: "tool image count overrides top", body: `{"model":"gpt-image-2","input":"animate","n":2,"tools":[{"type":"image_generation","output_format":"gif","n":1}]}`, format: "gif", model: "gpt-image-2", n: 1},
+		{name: "native author", body: `{"model":"gpt-image-2","input":"icon","tools":[{"type":"image_generation","output_format":"svg","svg":{"model":"author","reasoning":{"effort":"high"}}}]}`, format: "svg", model: "gpt-image-2", author: "author"},
+		{name: "top text model", body: `{"model":"gpt-5","input":"icon","tools":[{"type":"image_generation","output_format":"svg"}]}`, format: "svg", model: "gpt-5"},
+		{name: "tool text model priority", body: `{"model":"gpt-image-2","input":"icon","tools":[{"type":"image_generation","model":"auto","output_format":"svg"}]}`, format: "svg", model: "auto"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			task, err := ParseOpenAIResponsesImageTask([]byte(test.body))
+			require.NoError(t, err)
+			require.Equal(t, OpenAIImageProtocolResponses, task.Downstream)
+			require.Equal(t, test.model, task.RequestModel)
+			if test.name == "text top with native image tool" {
+				require.Equal(t, "gpt-5", task.Model)
+				plan, err := PlanOpenAIImageRoute(OpenAIImageRoutePlanInput{Task: task, Account: testAccountImageModeAPIKey([]any{"images_generations"})})
+				require.NoError(t, err)
+				require.Equal(t, OpenAIImageProtocolImages, plan.Upstream)
+			}
+			require.Equal(t, test.format, task.OutputFormat)
+			require.Equal(t, test.frames, task.FrameCount)
+			require.Equal(t, test.duration, task.FrameDurationMS)
+			if test.n > 0 {
+				require.Equal(t, test.n, task.N)
+				_, err := PrepareOpenAIImageBackendRouteTask(task)
+				if test.n > 1 {
+					require.ErrorContains(t, err, "only one image")
+				} else {
+					require.NoError(t, err)
+				}
+			}
+			wire := task.ToImagesRequest()
+			require.Equal(t, task.FrameCount, wire.FrameCount)
+			require.Equal(t, task.FrameDurationMS, wire.FrameDurationMS)
+			if test.author != "" {
+				require.Equal(t, test.author, wire.SVG.Model)
+				require.Equal(t, "high", wire.SVG.Reasoning.Effort)
+			} else {
+				require.Nil(t, wire.SVG)
+			}
+		})
+	}
+	for _, field := range []string{`"frame_count":2.5`, `"frame_count":true`, `"frame_duration_ms":"200"`, `"svg":[]`} {
+		_, err := ParseOpenAIResponsesImageTask([]byte(`{"model":"gpt-image-2","input":"draw","tools":[{"type":"image_generation","output_format":"gif",` + field + `}]}`))
+		require.Error(t, err)
+	}
+}
+
+func TestOpenAIWebBackendExplicitNullSVGOption(t *testing.T) {
+	for _, model := range []string{"gpt-image-2", "auto"} {
+		for _, multipartBody := range []bool{false, true} {
+			name := model + "/json"
+			if multipartBody {
+				name = model + "/multipart"
+			}
+			t.Run(name, func(t *testing.T) {
+				body := []byte(`{"model":"` + model + `","prompt":"draw","output_format":"svg","svg":null}`)
+				contentType := "application/json"
+				if multipartBody {
+					body, contentType = buildOpenAIImagesMultipartTestBody(t, map[string]string{
+						"model": model, "prompt": "draw", "output_format": "svg", "svg": "null",
+					}, nil)
+				}
+				parsed := &OpenAIImagesRequest{Endpoint: openAIImagesGenerationsEndpoint, N: 1, Body: body, ContentType: contentType}
+				require.NoError(t, parseOpenAIImagesRequestBody(contentType, body, parsed))
+				require.True(t, parsed.svgPresent)
+				require.Nil(t, parsed.SVG)
+				task, err := OpenAIImagesRequestToTask(parsed, body)
+				require.NoError(t, err)
+				task = cloneOpenAIImageTask(task)
+				require.True(t, task.svgPresent)
+				require.True(t, task.ToImagesRequest().svgPresent)
+				_, err = PrepareOpenAIImageBackendRouteTask(task)
+				require.ErrorContains(t, err, "native Images")
+			})
+		}
+	}
+	task, err := ParseOpenAIResponsesImageTask([]byte(`{"model":"auto","input":"draw","tools":[{"type":"image_generation","output_format":"svg","svg":null}]}`))
+	require.NoError(t, err)
+	require.True(t, task.svgPresent)
+	_, err = PrepareOpenAIImageBackendRouteTask(task)
+	require.ErrorContains(t, err, "native Images")
+}
+
+func TestOpenAIWebBackendMultipartGIFFrameOptions(t *testing.T) {
+	for _, frames := range []string{"120", "2.5"} {
+		t.Run(frames, func(t *testing.T) {
+			var buffer bytes.Buffer
+			writer := multipart.NewWriter(&buffer)
+			for field, value := range map[string]string{"model": "gpt-image-2", "prompt": "animate", "output_format": "gif", "frame_count": frames, "frame_duration_ms": "10000", "output_compression": "100"} {
+				require.NoError(t, writer.WriteField(field, value))
+			}
+			part, err := writer.CreateFormFile("image", "reference.png")
+			require.NoError(t, err)
+			image, err := base64.StdEncoding.DecodeString(openAIImagesTestPNGBase64)
+			require.NoError(t, err)
+			_, err = part.Write(image)
+			require.NoError(t, err)
+			require.NoError(t, writer.Close())
+			parsed := &OpenAIImagesRequest{Endpoint: openAIImagesEditsEndpoint, N: 1, Body: buffer.Bytes(), ContentType: writer.FormDataContentType()}
+			err = parseOpenAIImagesRequestBody(parsed.ContentType, parsed.Body, parsed)
+			if frames == "2.5" {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			task, err := OpenAIImagesRequestToTask(parsed, parsed.Body)
+			require.NoError(t, err)
+			plan, err := planAccountTestOpenAIImageRoute(testAccountImageModeOAuth("free"), task)
+			require.NoError(t, err)
+			require.Equal(t, OpenAIImageProtocolBackend, plan.Upstream)
+			require.Equal(t, new(120), task.FrameCount)
+			require.Equal(t, new(10000), task.FrameDurationMS)
+			require.Len(t, task.Uploads, 1)
+			require.Equal(t, "gif", task.OutputFormat)
+		})
+	}
+}
+
+func TestPrepareOpenAIImageBackendWebFormatContract(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		mutate func(*OpenAIImageTask)
+		want   string
+	}{
+		{name: "omitted frames"},
+		{name: "minimum frames", mutate: func(task *OpenAIImageTask) { task.FrameCount, task.FrameDurationMS = new(2), new(20) }},
+		{name: "maximum frames", mutate: func(task *OpenAIImageTask) { task.FrameCount, task.FrameDurationMS = new(120), new(10000) }},
+		{name: "few frames", mutate: func(task *OpenAIImageTask) { task.FrameCount = new(1) }, want: "2 and 120"},
+		{name: "many frames", mutate: func(task *OpenAIImageTask) { task.FrameCount = new(121) }, want: "2 and 120"},
+		{name: "short duration", mutate: func(task *OpenAIImageTask) { task.FrameDurationMS = new(19) }, want: "20 and 10000"},
+		{name: "long duration", mutate: func(task *OpenAIImageTask) { task.FrameDurationMS = new(10001) }, want: "20 and 10000"},
+		{name: "compatible compression", mutate: func(task *OpenAIImageTask) { task.OutputCompression = new(100) }},
+		{name: "compression", mutate: func(task *OpenAIImageTask) { task.OutputCompression = new(99) }, want: "output_compression=100"},
+		{name: "mask", mutate: func(task *OpenAIImageTask) { task.HasMask = true }, want: "mask editing"},
+		{name: "upscale", mutate: func(task *OpenAIImageTask) { task.imageUpscaleOverride = new(true) }, want: "upscaling"},
+		{name: "native author", mutate: func(task *OpenAIImageTask) { task.SVG = &OpenAIImagesSVGOptions{Model: "author"} }, want: "native Images"},
+		{name: "explicit null author", mutate: func(task *OpenAIImageTask) {
+			task.Body = []byte(`{"model":"gpt-image-2","output_format":"gif","svg":null}`)
+		}, want: "native Images"},
+		{name: "non GIF frames", mutate: func(task *OpenAIImageTask) { task.OutputFormat, task.FrameCount = "png", new(2) }, want: "output_format=gif"},
+		{name: "text SVG", mutate: func(task *OpenAIImageTask) { task.OutputFormat, task.Model, task.RequestModel = "svg", "auto", "auto" }},
+		{name: "image SVG", mutate: func(task *OpenAIImageTask) { task.OutputFormat = "svg" }, want: "explicit text model"},
+		{name: "multiple SVG", mutate: func(task *OpenAIImageTask) {
+			task.OutputFormat, task.Model, task.RequestModel, task.N = "svg", "auto", "auto", 2
+		}, want: "only one image"},
+		{name: "SVG references", mutate: func(task *OpenAIImageTask) {
+			task.OutputFormat, task.Model, task.RequestModel = "svg", "gpt-5", "gpt-5"
+			task.InputImageURLs = []string{"data:image/png;base64," + openAIImagesTestPNGBase64}
+			task.Endpoint = openAIImagesEditsEndpoint
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			task := &OpenAIImageTask{Downstream: OpenAIImageProtocolResponses, Model: "gpt-image-2", RequestModel: "gpt-image-2", ExplicitModel: true, OutputFormat: "gif", Prompt: "draw", N: 1, Endpoint: openAIImagesGenerationsEndpoint}
+			if test.mutate != nil {
+				test.mutate(task)
+			}
+			before := *task
+			prepared, err := PrepareOpenAIImageBackendRouteTask(task)
+			if test.want != "" {
+				require.ErrorContains(t, err, test.want)
+				require.Nil(t, prepared)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, task.OutputFormat, prepared.OutputFormat)
+				require.Equal(t, task.FrameCount, prepared.FrameCount)
+				require.Equal(t, task.FrameDurationMS, prepared.FrameDurationMS)
+				require.Nil(t, prepared.SVG)
+			}
+			require.Equal(t, &before, task)
+		})
+	}
+	for _, field := range []string{`"frame_count":null`, `"frame_count":true`, `"frame_count":2.5`, `"frame_duration_ms":"200"`, `"output_compression":null`} {
+		task := &OpenAIImageTask{Model: "gpt-image-2", Prompt: "animate", N: 1, OutputFormat: "gif", Body: []byte(`{"model":"gpt-image-2","tools":[{"type":"image_generation","output_format":"gif",` + field + `}]}`)}
+		_, err := PrepareOpenAIImageBackendRouteTask(task)
+		require.ErrorContains(t, err, "must be an integer")
+	}
+	native := &OpenAIImagesRequest{Endpoint: openAIImagesGenerationsEndpoint, N: 1}
+	require.NoError(t, parseOpenAIImagesRequestBody("application/json", []byte(`{"model":"gpt-image-2","prompt":"draw","output_format":"gif","frame_count":null,"frame_duration_ms":null}`), native))
+	require.Nil(t, native.FrameCount)
+	require.Nil(t, native.FrameDurationMS)
+}
 
 func TestParseOpenAIResponsesImageTask_MixedFileAndRemoteImagesPreservesBackendReferences(t *testing.T) {
 	fileData := base64.StdEncoding.EncodeToString([]byte("商品信息"))

@@ -99,6 +99,45 @@ func resolveOpenAIImageChatCompletionsModel(task *OpenAIImageTask, result *OpenA
 	return ""
 }
 
+func buildOpenAIImageChatCompletionsUsage(result *OpenAIImageResult) map[string]any {
+	usage := OpenAIUsage{}
+	if result != nil {
+		usage = result.Usage
+	}
+	completionTokens := usage.OutputTokens
+	if completionTokens == 0 && usage.ImageOutputTokens > 0 {
+		completionTokens = usage.ImageOutputTokens
+	}
+	payload := map[string]any{
+		"prompt_tokens":     usage.InputTokens,
+		"completion_tokens": completionTokens,
+		"total_tokens":      usage.InputTokens + completionTokens,
+	}
+	if details := buildOpenAIImageInputTokenDetails(usage); len(details) > 0 {
+		payload["prompt_tokens_details"] = details
+	}
+	completionDetails := make(map[string]any)
+	for name, value := range map[string]int{"image_tokens": usage.ImageOutputTokens, "text_tokens": usage.TextOutputTokens, "reasoning_tokens": usage.ThinkingTokens} {
+		if value > 0 {
+			completionDetails[name] = value
+		}
+	}
+	if len(completionDetails) > 0 {
+		payload["completion_tokens_details"] = completionDetails
+	}
+	for name, value := range map[string]int{
+		"cache_read_input_tokens":         usage.CacheReadInputTokens,
+		"image_cache_read_tokens":         usage.ImageCacheReadTokens,
+		"cache_creation_input_tokens":     usage.CacheCreationInputTokens,
+		"cache_creation_30m_input_tokens": usage.CacheCreation30mInputTokens,
+		"cache_creation_12h_input_tokens": usage.CacheCreation12hInputTokens,
+	} {
+		if value > 0 {
+			payload[name] = value
+		}
+	}
+	return payload
+}
 
 func writeOpenAIImageChatCompletionsSSE(c *gin.Context, task *OpenAIImageTask, result *OpenAIImageResult) error {
 	content, err := buildOpenAIImageChatCompletionsMarkdown(task, result)

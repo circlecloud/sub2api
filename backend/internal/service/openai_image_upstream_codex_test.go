@@ -510,6 +510,63 @@ func TestCodexImageShadowCredentials(t *testing.T) {
 	require.Equal(t, "gpt-image-2", result.UpstreamModel)
 }
 
+func TestCodexResponsesNativeFormats(t *testing.T) {
+	for _, format := range []string{"gif", "svg"} {
+		for _, status := range []int{http.StatusOK, http.StatusNotFound, http.StatusMethodNotAllowed} {
+			t.Run(fmt.Sprintf("%s/%d", format, status), func(t *testing.T) {
+				data := []byte(openAIImageSpecialFormatsSVGFixture)
+				if format == "gif" {
+					data = openAIImageSpecialFormatsGIF(t, 2)
+				}
+				encoded := base64.StdEncoding.EncodeToString(data)
+				response := `{"output_format":"` + format + `","data":[{"b64_json":"` + encoded + `"}],"usage":{"input_tokens":3,"output_tokens":5}}`
+				if status != http.StatusOK {
+					response = `{"error":{"message":"native Images unavailable"}}`
+				}
+				upstream := &httpUpstreamRecorder{responses: []*http.Response{
+					codexImageTestResponse(status, response, "application/json"),
+					codexImageTestResponse(http.StatusOK, `{"output":[{"type":"image_generation_call","result":"unexpected-fallback"}]}`, "application/json"),
+				}}
+				body := []byte(`{"model":"gpt-image-2","stream":true,"input":"draw","tools":[{"type":"image_generation","output_format":"` + format + `","partial_images":2}]}`)
+				task, err := ParseOpenAIResponsesImageTask(body)
+				require.NoError(t, err)
+				account := testOpenAIImageResponsesOAuthAccount()
+				plan, err := PlanOpenAIImageRoute(OpenAIImageRoutePlanInput{Task: task, Account: account})
+				require.NoError(t, err)
+				require.Equal(t, OpenAIImageProtocolImages, plan.Upstream)
+				c, rec := newOpenAIImagesTestContext(t, body)
+				c.Request.URL.Path = openAIImageResponsesUpstreamEndpoint
+				svc := &OpenAIGatewayService{httpUpstream: upstream}
+				result, err := svc.ForwardOpenAIImageByRoute(context.Background(), c, account, task, plan, "")
+				if status == http.StatusOK {
+					require.NoError(t, err)
+					require.Equal(t, 1, result.ImageCount)
+					var output string
+					for _, event := range parseOpenAIImageTestSSEEvents(rec.Body.String()) {
+						if event.Name == "response.output_item.done" {
+							output = gjson.Get(event.Data, "item.result").String()
+							require.Equal(t, format, gjson.Get(event.Data, "item.output_format").String())
+						}
+					}
+					require.Equal(t, encoded, output)
+					require.Equal(t, 3, result.Usage.InputTokens)
+					require.Equal(t, 5, result.Usage.OutputTokens)
+					require.Equal(t, 1, strings.Count(rec.Body.String(), "event: response.completed"))
+				} else {
+					require.Error(t, err)
+					require.NotContains(t, rec.Body.String(), "event: response.completed")
+				}
+				require.Len(t, upstream.requests, 1)
+				require.Equal(t, "/backend-api/codex/images/generations", upstream.lastReq.URL.Path)
+				require.Equal(t, format, gjson.GetBytes(upstream.lastBody, "output_format").String())
+				for _, field := range []string{"stream", "partial_images", "output_compression"} {
+					require.False(t, gjson.GetBytes(upstream.lastBody, field).Exists(), field)
+				}
+			})
+		}
+	}
+}
+
 func TestCodexImageEligibility(t *testing.T) {
 	task := &OpenAIImageTask{Downstream: OpenAIImageProtocolImages, Model: "gpt-image-2", Prompt: "draw", Endpoint: openAIImagesGenerationsEndpoint}
 	account := testOpenAIImageResponsesOAuthAccount()

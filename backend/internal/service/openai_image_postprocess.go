@@ -316,6 +316,34 @@ func (p *openAIImagePostProcessor) Cancel() {
 	}
 }
 
+// Err reports failures that cannot be satisfied by retaining the source image.
+// Optional probe, dispatcher and output-processing failures are not terminal.
+func (p *openAIImagePostProcessor) Err() error {
+	if p == nil {
+		return nil
+	}
+	if p.ctx != nil {
+		if err := p.ctx.Err(); err != nil {
+			return err
+		}
+	}
+	p.terminalMu.Lock()
+	defer p.terminalMu.Unlock()
+	return p.terminalErr
+}
+
+func (p *openAIImagePostProcessor) rejectOriginal(code string) error {
+	if err := p.ctx.Err(); err != nil {
+		return err
+	}
+	p.terminalMu.Lock()
+	defer p.terminalMu.Unlock()
+	if p.terminalErr == nil {
+		p.terminalErr = &ImageUpscaleError{Code: "original_" + code}
+	}
+	return p.terminalErr
+}
+
 func (p *openAIImagePostProcessor) Process(original OpenAIImageArtifact) OpenAIImageArtifact {
 	return p.ProcessWithPreview(original, nil)
 }

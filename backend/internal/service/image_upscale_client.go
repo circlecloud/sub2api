@@ -15,6 +15,7 @@ import (
 	"net/textproto"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -51,6 +52,181 @@ func imageUpscaleHTTPClient() *http.Client {
 		TLSHandshakeTimeout: 5 * time.Second, DisableKeepAlives: true, DisableCompression: true,
 		MaxResponseHeaderBytes: 64 << 10,
 	}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}
+
+// imageUpscaleRequestProbe belongs to one generation request, not to a service
+// or URL. Settings are captured locally before generation; network I/O is lazy.
+type imageUpscaleRequestProbe struct {
+	settings    *ImageUpscaleSettings
+	localErr    error
+	textRestore bool
+	once        sync.Once
+	err         error
+}
+
+type imageUpscaleRequestProbeContextKey struct{}
+
+func imageUpscaleRuntimeCredentials(ctx context.Context, service *ImageUpscaleService) (*ImageUpscaleSettings, error) {
+	if probe, ok := ctx.Value(imageUpscaleRequestProbeContextKey{}).(*imageUpscaleRequestProbe); ok {
+		return probe.settings, probe.localErr
+	}
+	return service.credentials(ctx)
+}
+
+func probeImageUpscaleBeforePost(ctx context.Context) error {
+	probe, ok := ctx.Value(imageUpscaleRequestProbeContextKey{}).(*imageUpscaleRequestProbe)
+	if !ok {
+		// Direct service callers keep their existing authenticated POST contract.
+		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	probe.once.Do(func() {
+		if probe.localErr != nil {
+			probe.err = probe.localErr
+			return
+		}
+		// One clock covers both optional GETs and is never renewed before POST.
+		probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		client := imageUpscaleHTTPClient()
+		defer client.CloseIdleConnections()
+		remaining := 64 << 10
+		document, err := readImageUpscaleProbe(probeCtx, client, probe.settings, "/readyz", &remaining)
+		if err != nil {
+			probe.err = err
+			return
+		}
+		// A legacy readiness 404 is unknown. Text restoration may still have an
+		// explicit capability in the optional dashboard endpoint.
+		complete, err := inspectImageUpscaleProbe(document, probe.textRestore)
+		if err != nil || !probe.textRestore || complete {
+			probe.err = err
+			return
+		}
+		document, err = readImageUpscaleProbe(probeCtx, client, probe.settings, "/api/dashboard/config", &remaining)
+		if err == nil && document != nil {
+			_, err = inspectImageUpscaleProbe(document, true)
+		}
+		probe.err = err
+	})
+	// A short probe timeout permits fallback; cancellation of the execution does not.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return probe.err
+}
+
+func readImageUpscaleProbe(ctx context.Context, client *http.Client, cfg *ImageUpscaleSettings, path string, remaining *int) (map[string]json.RawMessage, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cfg.ServiceURL+path, nil)
+	if err != nil {
+		return nil, &ImageUpscaleError{Code: "probe_request"}
+	}
+	req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Cache-Control", "no-cache, no-store")
+	req.Header.Set("Pragma", "no-cache")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, imageUpscaleProbeTransportError(ctx, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNotFound {
+		return nil, &ImageUpscaleError{Code: "probe_http_" + strconv.Itoa(resp.StatusCode), StatusCode: resp.StatusCode}
+	}
+	// Both GETs, including legacy 404 bodies, consume one request-local budget.
+	data, err := io.ReadAll(io.LimitReader(resp.Body, int64(*remaining)+1))
+	if err != nil {
+		return nil, imageUpscaleProbeTransportError(ctx, err)
+	}
+	if len(data) > *remaining {
+		return nil, &ImageUpscaleError{Code: "probe_response_limit"}
+	}
+	*remaining -= len(data)
+	if err := ctx.Err(); err != nil {
+		return nil, imageUpscaleProbeTransportError(ctx, err)
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, nil
+	}
+	var document map[string]json.RawMessage
+	if json.Unmarshal(data, &document) != nil || document == nil {
+		return nil, &ImageUpscaleError{Code: "probe_response"}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, imageUpscaleProbeTransportError(ctx, err)
+	}
+	return document, nil
+}
+
+func imageUpscaleProbeTransportError(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return &ImageUpscaleError{Code: "probe_timeout"}
+	}
+	if networkErr, ok := err.(net.Error); ok && networkErr.Timeout() {
+		return &ImageUpscaleError{Code: "probe_timeout"}
+	}
+	return &ImageUpscaleError{Code: "probe_network"}
+}
+
+// Missing optional fields remain unknown for old services. Present fields must
+// have their advertised types, and an explicit negative must never dispatch.
+func inspectImageUpscaleProbe(document map[string]json.RawMessage, textRestore bool) (bool, error) {
+	for _, field := range []string{"ready", "ok", "healthy"} {
+		if value, exists := document[field]; exists {
+			var ready bool
+			if bytes.Equal(bytes.TrimSpace(value), []byte("null")) || json.Unmarshal(value, &ready) != nil {
+				return false, &ImageUpscaleError{Code: "probe_response"}
+			}
+			if !ready {
+				return false, &ImageUpscaleError{Code: "probe_not_ready"}
+			}
+		}
+	}
+	if !textRestore {
+		return true, nil
+	}
+	for _, field := range []string{"recommended_client_seconds", "text_restore_recommended_client_seconds"} {
+		if value, exists := document[field]; exists {
+			var seconds float64
+			if json.Unmarshal(value, &seconds) != nil || seconds <= 0 || math.IsInf(seconds, 0) || math.IsNaN(seconds) {
+				return false, &ImageUpscaleError{Code: "probe_response"}
+			}
+			// Advice is diagnostic only: it does not extend the execution deadline.
+		}
+	}
+	value, exists := document["text_restore"]
+	if !exists {
+		return false, nil
+	}
+	var capability map[string]json.RawMessage
+	if json.Unmarshal(value, &capability) != nil || capability == nil {
+		return false, &ImageUpscaleError{Code: "probe_response"}
+	}
+	complete := true
+	if value, exists := capability["protocol"]; exists {
+		var protocol string
+		if json.Unmarshal(value, &protocol) != nil || protocol != "flat-text-restore-v1" {
+			return false, &ImageUpscaleError{Code: "probe_text_restore_protocol"}
+		}
+	} else {
+		complete = false
+	}
+	for _, field := range []string{"available", "ready"} {
+		if value, exists := capability[field]; exists {
+			var ready bool
+			if bytes.Equal(bytes.TrimSpace(value), []byte("null")) || json.Unmarshal(value, &ready) != nil {
+				return false, &ImageUpscaleError{Code: "probe_response"}
+			}
+			if !ready {
+				return false, &ImageUpscaleError{Code: "probe_text_restore_not_ready"}
+			}
+		} else {
+			complete = false
+		}
+	}
+	return complete, nil
 }
 
 // verifyImageUpscaleAuthentication never falls back to health checks, retries,

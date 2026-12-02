@@ -82,8 +82,116 @@ type TestEvent struct {
 // AccountTestOptions carries optional media for admin connectivity tests.
 // ImageDataURL / AudioDataURL are full data URLs (data:<mime>;base64,...).
 type AccountTestOptions struct {
-	ImageDataURL string
-	AudioDataURL string
+	ImageSize                     string
+	GeminiAspectRatio             string `json:"gemini_aspect_ratio"`
+	GeminiImageSize               string `json:"gemini_image_size"`
+	ImageUpscale                  *bool
+	ImageUpscaleSize              string
+	ImageUpscaleQuality           string
+	ImageUpscaleModel             string  `json:"image_upscale_model"`
+	ImageUpscaleTextRestore       *string `json:"image_upscale_text_restore"`
+	ImageUpscaleOriginal          *bool
+	ImageUpscaleOutputFormat      *string
+	ImageUpscaleOutputCompression *int
+	ImageUpscaleBackground        *string
+	Quality                       string
+	OutputFormat                  string
+	FrameCount                    *int
+	FrameDurationMS               *int
+	SVG                           *OpenAIImagesSVGOptions
+	ImageDataURL                  string
+	ImageDataURLs                 []string
+	TextFiles                     []AccountTestTextFile
+	AudioDataURL                  string
+	textInput                     *accountTestTextInput
+	accountSnapshot               *Account
+	antigravityIDERoute           *antigravityIDEResolvedRoute
+	maxOutputTokens               int
+	requireCompleteResponse       bool
+}
+
+// ValidateImageOutputOptions limits admin probes without narrowing the public
+// Images API's provider-specific frame duration range or author model access.
+func (opts AccountTestOptions) ValidateImageOutputOptions() error {
+	return opts.validateImageOutputOptions(false)
+}
+
+func (opts AccountTestOptions) validateImageOutputOptionsForAccount(account *Account) error {
+	return opts.validateImageOutputOptions(account != nil && isOpenAIBackendImageRouteAccount(account))
+}
+
+func (opts AccountTestOptions) validateImageOutputOptions(webBackend bool) error {
+	_, format, err := NormalizeAccountTestImageOutput(opts.Quality, opts.OutputFormat)
+	if err != nil {
+		return err
+	}
+	if opts.FrameCount != nil || opts.FrameDurationMS != nil {
+		if format != "gif" {
+			return fmt.Errorf("frame_count and frame_duration_ms require output_format=gif")
+		}
+		maxFrames, maxDuration := 16, 2000
+		if webBackend {
+			maxFrames, maxDuration = 120, 10000
+		}
+		if opts.FrameCount != nil && (*opts.FrameCount < 2 || *opts.FrameCount > maxFrames) {
+			return fmt.Errorf("frame_count must be between 2 and %d", maxFrames)
+		}
+		if opts.FrameDurationMS != nil && (*opts.FrameDurationMS < 20 || *opts.FrameDurationMS > maxDuration) {
+			return fmt.Errorf("frame_duration_ms must be between 20 and %d", maxDuration)
+		}
+	}
+	if opts.SVG != nil {
+		if webBackend {
+			return fmt.Errorf("svg author options require the native Images endpoint")
+		}
+		if format != "svg" {
+			return fmt.Errorf("svg author options require output_format=svg")
+		}
+		if strings.TrimSpace(opts.SVG.Model) == "" {
+			return fmt.Errorf("svg.model must not be empty")
+		}
+		if opts.SVG.Reasoning != nil {
+			switch strings.TrimSpace(opts.SVG.Reasoning.Effort) {
+			case "none", "minimal", "low", "medium", "high", "xhigh", "max":
+			default:
+				return fmt.Errorf("invalid svg.reasoning.effort: expected none, minimal, low, medium, high, xhigh or max")
+			}
+		}
+	}
+	if isOpenAIImageAnimatedOrVectorFormat(format) && ((opts.ImageUpscale != nil && *opts.ImageUpscale) || (opts.ImageUpscaleOriginal != nil && *opts.ImageUpscaleOriginal)) {
+		return fmt.Errorf("GIF/SVG output does not support image upscaling")
+	}
+	if !webBackend && format == "svg" && (strings.TrimSpace(opts.ImageDataURL) != "" || len(opts.ImageDataURLs) > 0) {
+		return fmt.Errorf("SVG output supports single-image generation only, without reference images")
+	}
+	return nil
+}
+
+// ApplyImageUpscaleEncoding validates presence-sensitive admin controls using the
+// same trusted policy as public requests, without changing enablement or size.
+func (opts AccountTestOptions) ApplyImageUpscaleEncoding(task *OpenAIImageTask) error {
+	options := ImageUpscaleOptions{Model: opts.ImageUpscaleModel, OutputCompression: opts.ImageUpscaleOutputCompression}
+	if opts.ImageUpscaleTextRestore != nil {
+		if *opts.ImageUpscaleTextRestore == "" {
+			return fmt.Errorf("image_upscale_text_restore must not be empty")
+		}
+		options.TextRestore = *opts.ImageUpscaleTextRestore
+	}
+	if opts.ImageUpscaleOutputFormat != nil {
+		if *opts.ImageUpscaleOutputFormat == "" {
+			return fmt.Errorf("image_upscale_output_format must not be empty")
+		}
+		options.OutputFormat = *opts.ImageUpscaleOutputFormat
+	}
+	if opts.ImageUpscaleBackground != nil {
+		if *opts.ImageUpscaleBackground == "" {
+			return fmt.Errorf("image_upscale_background must not be empty")
+		}
+		options.Background = *opts.ImageUpscaleBackground
+	}
+	original := opts.ImageUpscaleOriginal != nil && *opts.ImageUpscaleOriginal
+	explicitEncoding := opts.ImageUpscaleOutputFormat != nil || opts.ImageUpscaleOutputCompression != nil || opts.ImageUpscaleBackground != nil
+	return task.SetOpenAIImageUpscaleOptions(original, options, explicitEncoding)
 }
 
 func firstAccountTestOptions(opts []AccountTestOptions) AccountTestOptions {
@@ -464,6 +572,13 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
 	if testOpts.hasGeminiImageOptions() && ((!account.IsGemini() && account.Platform != PlatformAntigravity) || account.IsBasispointsExcelShadow()) {
 		return s.sendErrorAndEnd(c, "Gemini image options require a Gemini or Antigravity account")
 	}
+	if err := testOpts.validateImageOutputOptionsForAccount(account); err != nil {
+		return s.sendErrorAndEnd(c, err.Error())
+	}
+	if isOpenAIImageAnimatedOrVectorFormat(testOpts.OutputFormat) && (!account.IsOpenAI() || account.IsBasispointsExcelShadow()) {
+		return s.sendErrorAndEnd(c, "GIF/SVG output requires the native Images endpoint on an OpenAI account")
+	}
+
 	// Validate attachment budgets and content before any provider can send a request.
 	input, err := prepareAccountTestTextInput(prompt, testOpts)
 	if err != nil {

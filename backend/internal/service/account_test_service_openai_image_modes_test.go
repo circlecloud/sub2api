@@ -293,6 +293,197 @@ func TestAccountTestImageOutputUpstreamJSON(t *testing.T) {
 	}
 }
 
+func TestAccountTestNativeImageFormats(t *testing.T) {
+	var author OpenAIImagesSVGOptions
+	require.NoError(t, json.Unmarshal([]byte(`{"model":"gpt-6-astra","reasoning":{"effort":"max"}}`), &author))
+	for _, mode := range []string{AccountTestModeImage, AccountTestModeImageResponses} {
+		for _, account := range []*Account{testAccountImageModeAPIKey([]any{"images_generations"}), testAccountImageModeOAuth("plus")} {
+			for _, test := range []struct {
+				name    string
+				options AccountTestOptions
+				mime    string
+			}{
+				{name: "gif defaults", options: AccountTestOptions{OutputFormat: "gif"}, mime: "image/gif"},
+				{name: "gif frames", options: AccountTestOptions{OutputFormat: "gif", FrameCount: new(9), FrameDurationMS: new(200)}, mime: "image/gif"},
+				{name: "svg defaults", options: AccountTestOptions{OutputFormat: "svg"}, mime: "image/svg+xml"},
+				{name: "svg author", options: AccountTestOptions{OutputFormat: "svg", SVG: &author}, mime: "image/svg+xml"},
+			} {
+				t.Run(mode+"/"+account.Type+"/"+test.name, func(t *testing.T) {
+					upstream := &accountTestImageModeUpstream{responses: []*http.Response{
+						accountTestImageModeResponse("application/json", `{"data":[{"b64_json":"aGVsbG8="}]}`),
+					}}
+					svc := &AccountTestService{httpUpstream: upstream}
+					recorder := httptest.NewRecorder()
+					c, _ := gin.CreateTestContext(recorder)
+					c.Request = httptest.NewRequest(http.MethodPost, "/test", nil)
+					test.options.Quality = "high"
+					test.options.ImageSize = "1024x1024"
+					require.NoError(t, svc.testOpenAIAccountConnection(c, account, "gpt-image-2.6-flare", "draw", mode, test.options), recorder.Body.String())
+					require.Len(t, upstream.bodies, 1)
+					body := upstream.bodies[0]
+					require.Equal(t, test.options.OutputFormat, gjson.GetBytes(body, "output_format").String())
+					require.Equal(t, "high", gjson.GetBytes(body, "quality").String())
+					require.Equal(t, "1024x1024", gjson.GetBytes(body, "size").String())
+					for _, field := range []string{"stream", "partial_images", "output_compression"} {
+						require.False(t, gjson.GetBytes(body, field).Exists(), field)
+					}
+					require.Equal(t, test.options.FrameCount != nil, gjson.GetBytes(body, "frame_count").Exists())
+					require.Equal(t, test.options.FrameDurationMS != nil, gjson.GetBytes(body, "frame_duration_ms").Exists())
+					if test.options.FrameCount != nil {
+						require.EqualValues(t, 9, gjson.GetBytes(body, "frame_count").Int())
+						require.EqualValues(t, 200, gjson.GetBytes(body, "frame_duration_ms").Int())
+					}
+					require.Equal(t, test.options.SVG != nil, gjson.GetBytes(body, "svg").Exists())
+					if test.options.SVG != nil {
+						require.Equal(t, author.Model, gjson.GetBytes(body, "svg.model").String())
+						require.Equal(t, "max", gjson.GetBytes(body, "svg.reasoning.effort").String())
+					}
+					events := parseAccountTestImageModeEvents(t, recorder.Body.String())
+					image := firstAccountTestImageModeEvent(events, "image")
+					require.Equal(t, test.mime, image.MimeType)
+					require.Equal(t, "data:"+test.mime+";base64,aGVsbG8=", image.ImageURL)
+					require.Equal(t, 1, countAccountTestImageModeEvents(events, "test_complete"))
+					require.Equal(t, 1, countAccountTestImageModeEvents(events, "image"))
+					require.Zero(t, countAccountTestImageModeEvents(events, "error"))
+					require.Len(t, upstream.requests, 1)
+					statuses := collectAccountTestImageModeStatusText(events)
+					require.Contains(t, statuses, "上游协议: "+upstream.requests[0].URL.Path)
+					if mode == AccountTestModeImageResponses {
+						require.Contains(t, statuses, "请求协议: /v1/responses")
+						require.NotContains(t, collectAccountTestImageModeText(events), "Calling Codex /responses")
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestAccountTestGIFEditsMultipart(t *testing.T) {
+	for _, mode := range []string{AccountTestModeImage, AccountTestModeImageResponses} {
+		t.Run(mode, func(t *testing.T) {
+			upstream := &accountTestImageModeUpstream{responses: []*http.Response{
+				accountTestImageModeResponse("application/json", `{"data":[{"b64_json":"aGVsbG8="}]}`),
+			}}
+			svc := &AccountTestService{httpUpstream: upstream}
+			reference := testFireFlyPNGBytes(t)
+			options := AccountTestOptions{OutputFormat: "gif", FrameCount: new(16), FrameDurationMS: new(2000), ImageDataURL: "data:image/png;base64," + base64.StdEncoding.EncodeToString(reference)}
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/test", nil)
+			require.NoError(t, svc.testOpenAIAccountConnection(c, testAccountImageModeAPIKey([]any{"images_edits"}), "gpt-image-2.6-flare", "animate", mode, options), recorder.Body.String())
+			require.Len(t, upstream.requests, 1)
+			require.Equal(t, openAIImagesEditsEndpoint, upstream.requests[0].URL.Path)
+			request := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(upstream.bodies[0]))
+			request.Header.Set("Content-Type", upstream.requests[0].Header.Get("Content-Type"))
+			require.NoError(t, request.ParseMultipartForm(1<<20))
+			defer request.MultipartForm.RemoveAll()
+			require.Equal(t, "gif", request.FormValue("output_format"))
+			require.Equal(t, "16", request.FormValue("frame_count"))
+			require.Equal(t, "2000", request.FormValue("frame_duration_ms"))
+			for _, field := range []string{"stream", "partial_images", "output_compression", "svg"} {
+				require.NotContains(t, request.MultipartForm.Value, field)
+			}
+			file, _, err := request.FormFile("image")
+			require.NoError(t, err)
+			data, err := io.ReadAll(file)
+			require.NoError(t, err)
+			require.NoError(t, file.Close())
+			require.Equal(t, reference, data)
+			events := parseAccountTestImageModeEvents(t, recorder.Body.String())
+			require.Equal(t, "image/gif", firstAccountTestImageModeEvent(events, "image").MimeType)
+			require.Equal(t, 1, countAccountTestImageModeEvents(events, "test_complete"))
+			require.Zero(t, countAccountTestImageModeEvents(events, "error"))
+		})
+	}
+}
+
+func TestAccountTestNativeImageMappedCustomModel(t *testing.T) {
+	for format, mime := range map[string]string{"gif": "image/gif", "svg": "image/svg+xml"} {
+		t.Run(format, func(t *testing.T) {
+			account := testAccountImageModeAPIKey([]any{"images_generations"})
+			account.Credentials["model_mapping"] = map[string]any{"gpt-image-2": "custom-drawing"}
+			upstream := &accountTestImageModeUpstream{responses: []*http.Response{accountTestImageModeResponse("application/json", `{"data":[{"b64_json":"aGVsbG8="}]}`)}}
+			svc := &AccountTestService{httpUpstream: upstream}
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/test", nil)
+			require.NoError(t, svc.testOpenAIAccountConnection(c, account, "gpt-image-2", "draw", AccountTestModeImage, AccountTestOptions{OutputFormat: format}), recorder.Body.String())
+			require.Len(t, upstream.requests, 1)
+			require.Equal(t, openAIImagesGenerationsEndpoint, upstream.requests[0].URL.Path)
+			require.Equal(t, "custom-drawing", gjson.GetBytes(upstream.bodies[0], "model").String())
+			require.Equal(t, format, gjson.GetBytes(upstream.bodies[0], "output_format").String())
+			event := firstAccountTestImageModeEvent(parseAccountTestImageModeEvents(t, recorder.Body.String()), "image")
+			require.Equal(t, mime, event.MimeType)
+		})
+	}
+}
+
+func TestAccountTestCompactRejectsNativeImageOptions(t *testing.T) {
+	for _, options := range []AccountTestOptions{
+		{OutputFormat: "gif"},
+		{OutputFormat: "svg"},
+		{FrameCount: new(9)},
+		{FrameDurationMS: new(200)},
+		{SVG: &OpenAIImagesSVGOptions{Model: "author"}},
+	} {
+		upstream := &accountTestImageModeUpstream{}
+		svc := &AccountTestService{httpUpstream: upstream}
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/test", nil)
+		err := svc.testOpenAIAccountConnection(c, testAccountImageModeAPIKey(nil), "gpt-5", "hi", AccountTestModeCompact, options)
+		require.ErrorContains(t, err, "GIF/SVG options require an image test")
+		require.Empty(t, upstream.requests)
+		require.Equal(t, 1, countAccountTestImageModeEvents(parseAccountTestImageModeEvents(t, recorder.Body.String()), "error"))
+	}
+}
+
+func TestAccountTestImageFormatPrecedence(t *testing.T) {
+	tests := []struct {
+		name, requestFormat, response, mime string
+	}{
+		{name: "item", requestFormat: "gif", response: `{"output_format":"svg","data":[{"b64_json":"aGVsbG8=","output_format":"webp"}]}`, mime: "image/webp"},
+		{name: "top", requestFormat: "gif", response: `{"output_format":"svg","data":[{"b64_json":"aGVsbG8="}]}`, mime: "image/svg+xml"},
+		{name: "mime", requestFormat: "gif", response: `{"output_format":"jpeg","data":[{"b64_json":"aGVsbG8=","mime_type":"image/svg+xml"}]}`, mime: "image/svg+xml"},
+		{name: "item beats mime", requestFormat: "gif", response: `{"output_format":"jpeg","data":[{"b64_json":"aGVsbG8=","output_format":"webp","mime_type":"image/svg+xml"}]}`, mime: "image/webp"},
+		{name: "request gif", requestFormat: "gif", response: `{"data":[{"b64_json":"aGVsbG8="}]}`, mime: "image/gif"},
+		{name: "request png", requestFormat: "png", response: `{"data":[{"b64_json":"aGVsbG8="}]}`, mime: "image/png"},
+		{name: "request jpeg", requestFormat: "jpeg", response: `{"data":[{"b64_json":"aGVsbG8="}]}`, mime: "image/jpeg"},
+		{name: "request webp", requestFormat: "webp", response: `{"data":[{"b64_json":"aGVsbG8="}]}`, mime: "image/webp"},
+	}
+	for _, account := range []*Account{testAccountImageModeAPIKey([]any{"images_generations"}), testAccountImageModeOAuth("plus")} {
+		for _, test := range tests {
+			t.Run(account.Type+"/"+test.name, func(t *testing.T) {
+				upstream := &accountTestImageModeUpstream{responses: []*http.Response{accountTestImageModeResponse("application/json", test.response)}}
+				svc := &AccountTestService{httpUpstream: upstream}
+				recorder := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(recorder)
+				c.Request = httptest.NewRequest(http.MethodPost, "/test", nil)
+				require.NoError(t, svc.testOpenAIAccountConnection(c, account, "gpt-image-2.6-flare", "draw", AccountTestModeImage, AccountTestOptions{OutputFormat: test.requestFormat}), recorder.Body.String())
+				event := firstAccountTestImageModeEvent(parseAccountTestImageModeEvents(t, recorder.Body.String()), "image")
+				require.Equal(t, test.mime, event.MimeType)
+				require.Equal(t, "data:"+test.mime+";base64,aGVsbG8=", event.ImageURL)
+			})
+		}
+	}
+	for _, test := range tests {
+		t.Run("adapter/"+test.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			target, _ := gin.CreateTestContext(recorder)
+			target.Request = httptest.NewRequest(http.MethodPost, "/test", nil)
+			base, _ := gin.CreateTestContext(httptest.NewRecorder())
+			writer := newAccountTestOpenAIImageResponseWriter(base.Writer, target, OpenAIImageProtocolImages)
+			writer.requestOutputFormat = test.requestFormat
+			_, err := writer.Write([]byte(test.response))
+			require.NoError(t, err)
+			require.NoError(t, writer.finalize())
+			event := firstAccountTestImageModeEvent(parseAccountTestImageModeEvents(t, recorder.Body.String()), "image")
+			require.Equal(t, test.mime, event.MimeType)
+			require.Equal(t, "data:"+test.mime+";base64,aGVsbG8=", event.ImageURL)
+		})
+	}
+}
+
 func TestAccountTestAPIKeyImageEditsMultipart(t *testing.T) {
 	reference := testFireFlyPNGBytes(t)
 	imageURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(reference)
@@ -2028,6 +2219,102 @@ type accountTestBackendImageRepo struct {
 
 func (r *accountTestBackendImageRepo) GetByID(_ context.Context, _ int64) (*Account, error) {
 	return r.account, nil
+}
+
+func TestAccountTestConnectionWebBackendFormats(t *testing.T) {
+	// The shared factory is restored by each serial subtest; unmatched URLs are
+	// rejected by the existing mock client instead of reaching the network.
+	for _, mode := range []string{AccountTestModeImage, AccountTestModeImageResponses} {
+		for format, expectedMIME := range map[string]string{"gif": "image/gif", "svg": "image/svg+xml"} {
+			t.Run(mode+"/"+format, func(t *testing.T) {
+				account := testAccountImageModeOAuth("free")
+				account.Type, account.Status, account.Schedulable = AccountTypeWeb, StatusActive, true
+				account.Credentials["access_token"] = "web-format-test-token"
+				account.Credentials["session"] = map[string]any{"cookie_header": "session=web-format-test"}
+				account.Extra["openai_device_id"] = "web-format-device"
+				repo := &accountTestBackendImageRepo{account: account}
+				model := "gpt-image-2"
+				options := AccountTestOptions{OutputFormat: format}
+				data := []byte(openAIImageSpecialFormatsSVGFixture)
+				stream := openAIImageBackendTestConversationSSE(false, "conv_backend")
+				if format == "svg" {
+					model = "auto"
+					event := marshalOpenAIImagesTestJSON(t, map[string]any{
+						"conversation_id": "conv_backend", "usage": map[string]any{"input_tokens": 3, "output_tokens": 5},
+						"message": map[string]any{"id": "svg-format-reply", "parent_id": openAIImageBackendTestUserPlaceholder, "author": map[string]any{"role": "assistant"},
+							"channel": "final", "recipient": "all", "status": "finished_successfully", "end_turn": true,
+							"content": map[string]any{"content_type": "text", "parts": []string{openAIImageSpecialFormatsSVGFixture}}},
+					})
+					stream = []byte("data: " + string(event) + "\n\ndata: [DONE]\n\n")
+				} else {
+					data = openAIImageSpecialFormatsGIF(t, 2)
+					if mode == AccountTestModeImageResponses {
+						options.FrameCount, options.FrameDurationMS = new(120), new(10000)
+					}
+				}
+				client, _ := newOpenAIImageBackendSuccessClient(t, stream)
+				var generationCalls, downloads atomic.Int32
+				var conversationBody []byte
+				client.GetTransport().WrapRoundTripFunc(func(base http.RoundTripper) req.HttpRoundTripFunc {
+					return func(request *http.Request) (*http.Response, error) {
+						if request.URL.String() == openAIChatGPTConversationURL {
+							generationCalls.Add(1)
+							var err error
+							conversationBody, err = io.ReadAll(request.Body)
+							if err != nil {
+								return nil, err
+							}
+							_ = request.Body.Close()
+							request.Body = io.NopCloser(bytes.NewReader(conversationBody))
+						}
+						if request.URL.String() == "https://files.oaiusercontent.com/generated.png" {
+							downloads.Add(1)
+							return newOpenAIImageTestHTTPResponse(request, http.StatusOK, http.Header{"Content-Type": {"image/gif"}}, data), nil
+						}
+						return base.RoundTrip(request)
+					}
+				})
+				withOpenAIWebBackendAPIClientFactory(t, func(string) (*req.Client, error) { return client, nil })
+				native := &accountTestImageModeUpstream{responses: []*http.Response{{StatusCode: http.StatusBadGateway, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("unexpected native format route"))}}}
+				svc := &AccountTestService{accountRepo: repo, httpUpstream: native}
+				recorder := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(recorder)
+				c.Request = httptest.NewRequest(http.MethodPost, "/test", nil)
+				require.NoError(t, svc.TestAccountConnection(c, account.ID, model, "draw", mode, options), recorder.Body.String())
+				require.Empty(t, native.requests)
+				require.EqualValues(t, 1, generationCalls.Load(), "one generation POST per account test")
+				events := parseAccountTestImageModeEvents(t, recorder.Body.String())
+				require.Equal(t, 1, countAccountTestImageModeEvents(events, "test_start"))
+				require.Equal(t, 1, countAccountTestImageModeEvents(events, "image"))
+				require.Equal(t, 1, countAccountTestImageModeEvents(events, "test_complete"))
+				require.Zero(t, countAccountTestImageModeEvents(events, "error"))
+				event := firstAccountTestImageModeEvent(events, "image")
+				decoded, mime, err := decodeAccountTestDataURL(event.ImageURL)
+				require.NoError(t, err)
+				require.Equal(t, data, decoded)
+				require.Equal(t, expectedMIME, mime)
+				require.Equal(t, mime, event.MimeType)
+				require.Contains(t, collectAccountTestImageModeStatusText(events), "上游协议: "+openAIImageBackendUpstreamEndpoint)
+				prompt := gjson.GetBytes(conversationBody, "messages.0.content.parts.0").String()
+				if format == "svg" {
+					require.Zero(t, downloads.Load())
+					require.Equal(t, "auto", gjson.GetBytes(conversationBody, "model").String())
+					require.NotContains(t, string(conversationBody), "picture_v2")
+					require.NotContains(t, collectAccountTestImageModeText(events), "<svg", "SVG stays buffered until its validated image artifact")
+				} else {
+					require.EqualValues(t, 1, downloads.Load())
+					require.Contains(t, prompt, "real animated GIF")
+					if options.FrameCount == nil {
+						require.NotContains(t, prompt, "frame_count=")
+						require.NotContains(t, prompt, "frame_duration_ms=")
+					} else {
+						require.Contains(t, prompt, "frame_count=120")
+						require.Contains(t, prompt, "frame_duration_ms=10000")
+					}
+				}
+			})
+		}
+	}
 }
 
 func TestAccountTestConnectionOpenAIImageBackend(t *testing.T) {

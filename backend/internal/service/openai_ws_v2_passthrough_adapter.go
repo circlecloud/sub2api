@@ -1433,6 +1433,20 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					}
 				}()
 			}
+			if isResponseCreate {
+				policyModel := usageMeta.requestModelForFrame(payload)
+				if policyModel == "" {
+					policyModel = capturedSessionModel
+				}
+				cleaned, imageBlocked, policyErr := ApplyOpenAIImageGenerationPolicyToBody(openAIResponsesEndpoint, policyModel, payload, apiKeyGroup(getAPIKeyFromContext(c)))
+				if policyErr != nil {
+					return payload, nil, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", policyErr)
+				}
+				if imageBlocked {
+					return payload, nil, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, ImageGenerationPermissionMessage(), nil)
+				}
+				payload = cleaned
+			}
 			responsesLite := isResponseCreate && isOpenAIResponsesLiteWebSocketPayload(payload)
 			if isResponseCreate {
 				if normalized, compatibilityChanged, normalizeErr := normalizeOpenAIResponsesWebSocketCompatibilityBodyWithConfig(s.cfg, payload, account, responsesLite); normalizeErr != nil {

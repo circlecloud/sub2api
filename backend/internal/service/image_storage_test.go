@@ -6,6 +6,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"image"
+	"image/color"
+	"image/gif"
 	"io"
 	"net"
 	"net/http"
@@ -50,6 +53,13 @@ func (f *fakeImageStorage) Save(_ context.Context, key, contentType string, data
 	}
 	return "https://cdn.test/" + key, nil
 }
+
+type fakeSafeSVGImageStorage struct {
+	fakeImageStorage
+	supported bool
+}
+
+func (f *fakeSafeSVGImageStorage) SupportsSafeSVGDelivery() bool { return f.supported }
 
 func TestImageResultUploaderRewritesB64JSON(t *testing.T) {
 	storage := &fakeImageStorage{}
@@ -471,6 +481,199 @@ func TestImageResultUploaderDownloadContentTypes(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, storage.saved, 1)
 			require.Equal(t, tt.wantType, storage.saved[0].contentType)
+		})
+	}
+}
+
+var imageStorageSVGBytes = []byte(`<svg xmlns="http://www.w3.org/2000/svg" width="16" height="12" viewBox="0 0 16 12"><rect width="16" height="12" fill="#123456"/></svg>`)
+
+func imageStorageResponseForSource(t *testing.T, source, contentType string, data []byte) json.RawMessage {
+	t.Helper()
+	item := map[string]string{"revised_prompt": "kept"}
+	b64 := base64.StdEncoding.EncodeToString(data)
+	switch source {
+	case "base64":
+		item["b64_json"] = b64
+	case "dataURL":
+		item["url"] = "data:" + contentType + ";base64," + b64
+	case "httpURL":
+		item["url"] = "https://images.example.test/result.png"
+	default:
+		t.Fatalf("unknown source %s", source)
+	}
+	result, err := json.Marshal(map[string]any{
+		"created": 42,
+		"data":    []map[string]string{item},
+		"usage":   map[string]int{"total_tokens": 123},
+	})
+	require.NoError(t, err)
+	return result
+}
+
+func TestImageResultUploaderSVGInputs(t *testing.T) {
+	for _, source := range []string{"base64", "dataURL", "httpURL"} {
+		for _, declaredType := range []string{"image/svg+xml", "image/png"} {
+			t.Run(source+"/"+declaredType, func(t *testing.T) {
+				storage := &fakeSafeSVGImageStorage{supported: true}
+				uploader := NewImageResultUploader(storage, "images/", 0, newStaticImageDownloadClient(declaredType, imageStorageSVGBytes))
+				result := imageStorageResponseForSource(t, source, declaredType, imageStorageSVGBytes)
+
+				out, err := uploader.Rewrite(context.Background(), "imgtask_svg", result)
+				require.NoError(t, err)
+				require.Len(t, storage.saved, 1)
+				require.Equal(t, "images/imgtask_svg-0.svg", storage.saved[0].key)
+				require.Equal(t, "image/svg+xml", storage.saved[0].contentType)
+				require.Equal(t, imageStorageSVGBytes, storage.saved[0].data)
+				var got struct {
+					Created int                 `json:"created"`
+					Data    []map[string]string `json:"data"`
+					Usage   map[string]int      `json:"usage"`
+				}
+				require.NoError(t, json.Unmarshal(out, &got))
+				require.Equal(t, 42, got.Created)
+				require.Equal(t, 123, got.Usage["total_tokens"])
+				require.Equal(t, "https://cdn.test/images/imgtask_svg-0.svg", got.Data[0]["url"])
+				require.Equal(t, "kept", got.Data[0]["revised_prompt"])
+				require.NotContains(t, got.Data[0], "b64_json")
+			})
+		}
+	}
+	for _, declaredType := range []string{"", "text/plain", "application/xml"} {
+		t.Run("httpURL/nonimage/"+declaredType, func(t *testing.T) {
+			storage := &fakeSafeSVGImageStorage{supported: true}
+			uploader := NewImageResultUploader(storage, "images/", 0, newStaticImageDownloadClient(declaredType, imageStorageSVGBytes))
+			_, err := uploader.Rewrite(context.Background(), "imgtask_svg", imageStorageResponseForSource(t, "httpURL", declaredType, imageStorageSVGBytes))
+			require.NoError(t, err)
+			require.Len(t, storage.saved, 1)
+			require.Equal(t, "image/svg+xml", storage.saved[0].contentType)
+		})
+	}
+}
+
+func TestImageResultUploaderRejectsUnsafeSVGAndMarkupBeforeSave(t *testing.T) {
+	payloads := map[string][]byte{
+		"script":        []byte(`<svg xmlns="http://www.w3.org/2000/svg" width="16" height="12"><script>alert(1)</script><rect width="16" height="12"/></svg>`),
+		"event":         []byte(`<svg xmlns="http://www.w3.org/2000/svg" width="16" height="12" onload="alert(1)"><rect width="16" height="12"/></svg>`),
+		"external href": []byte(`<svg xmlns="http://www.w3.org/2000/svg" width="16" height="12"><image href="https://evil.test/a.png" width="16" height="12"/></svg>`),
+		"foreignObject": []byte(`<svg xmlns="http://www.w3.org/2000/svg" width="16" height="12"><foreignObject width="16" height="12"><div>hello</div></foreignObject></svg>`),
+		"DTD":           []byte(`<!DOCTYPE svg [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><svg xmlns="http://www.w3.org/2000/svg" width="16" height="12"><text>&xxe;</text></svg>`),
+		"broken SVG":    []byte(`<svg xmlns="http://www.w3.org/2000/svg" width="16" height="12"><rect></svg>`),
+		"other XML":     []byte(`<?xml version="1.0"?><document><script/></document>`),
+		"HTML":          []byte(`<html><body><script>alert(1)</script></body></html>`),
+		"UTF16 HTML":    []byte{0xff, 0xfe, '<', 0, 'h', 0, 't', 0, 'm', 0, 'l', 0, '>', 0},
+		"explanation":   append([]byte("Here is the drawing: "), imageStorageSVGBytes...),
+		"Markdown":      append(append([]byte("```svg\n"), imageStorageSVGBytes...), []byte("\n```")...),
+		"two documents": append(append([]byte(nil), imageStorageSVGBytes...), imageStorageSVGBytes...),
+	}
+	for _, source := range []string{"base64", "dataURL", "httpURL"} {
+		for name, data := range payloads {
+			t.Run(source+"/"+name, func(t *testing.T) {
+				storage := &fakeSafeSVGImageStorage{supported: true}
+				// 故意声明 PNG，验证恶意文档不能借声明或默认格式进入存储。
+				uploader := NewImageResultUploader(storage, "images/", 0, newStaticImageDownloadClient("image/png", data))
+				out, err := uploader.Rewrite(context.Background(), "imgtask_unsafe", imageStorageResponseForSource(t, source, "image/png", data))
+				require.ErrorContains(t, err, "content is not an image")
+				require.Nil(t, out)
+				require.Empty(t, storage.saved)
+			})
+		}
+	}
+}
+
+func TestImageResultUploaderSVGDownloadLimits(t *testing.T) {
+	for _, source := range []string{"dataURL", "httpURL"} {
+		t.Run(source, func(t *testing.T) {
+			storage := &fakeSafeSVGImageStorage{supported: true}
+			uploader := NewImageResultUploader(storage, "images/", 8, newStaticImageDownloadClient("image/svg+xml", imageStorageSVGBytes))
+			out, err := uploader.Rewrite(context.Background(), "imgtask_limit", imageStorageResponseForSource(t, source, "image/svg+xml", imageStorageSVGBytes))
+			require.ErrorContains(t, err, "exceeds 8 bytes")
+			require.Nil(t, out)
+			require.Empty(t, storage.saved)
+		})
+	}
+}
+
+func TestImageResultUploaderSVGRequiresSafeStorage(t *testing.T) {
+	for _, source := range []string{"base64", "dataURL", "httpURL"} {
+		t.Run(source, func(t *testing.T) {
+			plain := &fakeImageStorage{}
+			disabled := &fakeSafeSVGImageStorage{supported: false}
+			for _, storage := range []ImageStorage{plain, disabled} {
+				uploader := NewImageResultUploader(storage, "images/", 0, newStaticImageDownloadClient("image/svg+xml", imageStorageSVGBytes))
+				out, err := uploader.Rewrite(context.Background(), "imgtask_svg", imageStorageResponseForSource(t, source, "image/svg+xml", imageStorageSVGBytes))
+				require.ErrorContains(t, err, "does not support safe SVG delivery")
+				require.Nil(t, out)
+			}
+			require.Empty(t, plain.saved)
+			require.Empty(t, disabled.saved)
+		})
+	}
+}
+
+func TestImageResultUploaderRasterBytesOverrideSVGDeclaration(t *testing.T) {
+	palette := color.Palette{color.Black, color.White}
+	first := image.NewPaletted(image.Rect(0, 0, 2, 2), palette)
+	second := image.NewPaletted(image.Rect(0, 0, 2, 2), palette)
+	second.SetColorIndex(0, 0, 1)
+	var animation bytes.Buffer
+	require.NoError(t, gif.EncodeAll(&animation, &gif.GIF{
+		Image: []*image.Paletted{first, second}, Delay: []int{10, 20}, LoopCount: 0,
+	}))
+	for _, tt := range []struct {
+		name, contentType, extension string
+		data                         []byte
+	}{
+		{name: "PNG", contentType: "image/png", extension: ".png", data: pngBytes},
+		{name: "JPEG", contentType: "image/jpeg", extension: ".jpg", data: []byte("\xff\xd8\xfffake-jpeg")},
+		{name: "WebP", contentType: "image/webp", extension: ".webp", data: []byte("RIFF\x16\x00\x00\x00WEBPVP8 fake-webp")},
+		{name: "animated GIF", contentType: "image/gif", extension: ".gif", data: animation.Bytes()},
+	} {
+		for _, source := range []string{"base64", "dataURL", "httpURL"} {
+			t.Run(tt.name+"/"+source, func(t *testing.T) {
+				storage := &fakeImageStorage{}
+				uploader := NewImageResultUploader(storage, "images/", 0, newStaticImageDownloadClient("image/svg+xml", tt.data))
+				_, err := uploader.Rewrite(context.Background(), "imgtask_raster", imageStorageResponseForSource(t, source, "image/svg+xml", tt.data))
+				require.NoError(t, err)
+				require.Len(t, storage.saved, 1)
+				require.Equal(t, "images/imgtask_raster-0"+tt.extension, storage.saved[0].key)
+				require.Equal(t, tt.contentType, storage.saved[0].contentType)
+				require.Equal(t, tt.data, storage.saved[0].data)
+			})
+		}
+	}
+}
+
+func TestImageTaskServiceCompleteSVGOffload(t *testing.T) {
+	for _, failStorage := range []bool{false, true} {
+		name := "success"
+		storage := &fakeSafeSVGImageStorage{supported: true}
+		if failStorage {
+			name = "storage failure"
+			storage.err = errors.New("bucket unreachable")
+		}
+		t.Run(name, func(t *testing.T) {
+			store := &imageTaskMemoryStore{}
+			uploader := NewImageResultUploader(storage, "images/", 0, nil)
+			svc := NewImageTaskServiceWithUploader(store, uploader, time.Hour, time.Minute)
+			owner := ImageTaskOwner{UserID: 1, APIKeyID: 2}
+			created, err := svc.Create(context.Background(), owner)
+			require.NoError(t, err)
+			result := imageStorageResponseForSource(t, "base64", "", imageStorageSVGBytes)
+			require.NoError(t, svc.Complete(context.Background(), created.ID, http.StatusOK, result))
+			got, err := svc.Get(context.Background(), owner, created.ID)
+			require.NoError(t, err)
+			require.NotContains(t, string(got.Result), "b64_json")
+			if failStorage {
+				require.Equal(t, ImageTaskStatusFailed, got.Status)
+				require.Equal(t, http.StatusBadGateway, got.HTTPStatus)
+				require.Empty(t, got.ImageURL)
+				require.Contains(t, string(got.Error), "object storage")
+				return
+			}
+			require.Equal(t, ImageTaskStatusCompleted, got.Status)
+			require.Equal(t, http.StatusOK, got.HTTPStatus)
+			require.Equal(t, "https://cdn.test/images/"+created.ID+"-0.svg", got.ImageURL)
+			require.Contains(t, string(got.Result), `"total_tokens":123`)
 		})
 	}
 }

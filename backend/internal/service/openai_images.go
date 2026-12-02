@@ -480,6 +480,9 @@ func parseOpenAIImagesJSONRequest(body []byte, req *OpenAIImagesRequest) error {
 		{"svg", &req.SVG},
 	} {
 		if value := gjson.GetBytes(body, field.name); value.Exists() {
+			if field.name == "svg" {
+				req.svgPresent = true
+			}
 			if err := json.Unmarshal([]byte(value.Raw), field.dest); err != nil {
 				return fmt.Errorf("invalid %s field: %w", field.name, err)
 			}
@@ -669,6 +672,7 @@ func parseOpenAIImagesMultipartRequestWithImagePolicy(body []byte, contentType s
 			}
 			req.HasNativeOptions = true
 		case "svg":
+			req.svgPresent = true
 			if err := json.Unmarshal(data, &req.SVG); err != nil {
 				return fmt.Errorf("invalid svg field: %w", err)
 			}
@@ -1712,6 +1716,7 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 		if native != nil {
 			native.result.ClientDisconnected = clientDisconnected || c.Request.Context().Err() != nil
 			native.result.usagePresence = usagePresence
+			native.safeToFailover = imageCounter.Count() == 0 && !native.businessOutput && !native.result.ClientDisconnected && !OpenAIImageStreamHasSemanticOutput(c) && !OpenAIImageStreamErrorCommunicated(c) && startSize == knownHeartbeatBytes && writerSize() == startSize+heartbeatBytes
 			if native.safeToFailover {
 				c.Set(openAIImageNativeHeartbeatBytesKey, knownHeartbeatBytes+heartbeatBytes)
 			}
@@ -1874,6 +1879,10 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 			})
 			atomic.StoreInt64(&lastReadAt, time.Now().UnixNano())
 			observeCancellation()
+			if postErr := imagePostProcessor.task.imagePostProcessor.Err(); postErr != nil && !clientDisconnected {
+				streamErr = postErr
+				return
+			}
 			if rewritten == "" {
 				return
 			}
@@ -2303,6 +2312,10 @@ type openAIImageToolMessage struct {
 type openAIImageBackendAssistantReply struct {
 	MessageID string
 	Text      string
+}
+
+func readOpenAIImageConversationStream(resp *req.Response, startTime time.Time, metadataObservers ...func([]byte)) (string, []openAIImagePointerInfo, OpenAIUsage, *int, openAIImageBackendAssistantReply, error) {
+	return readOpenAIImageConversationStreamObserved(resp, startTime, nil, metadataObservers...)
 }
 
 // rawObserver receives data payloads, including [DONE], after supported encoding
@@ -2784,6 +2797,9 @@ func fetchOpenAIImageDownloadURL(
 	errorBodyReadLimit int64,
 	timingOptions ...openAIImageBackendTimingOptions,
 ) (string, error) {
+	if downloader := openAIImageBackendDownloader(ctx); downloader != nil {
+		return downloader.resolveLegacy(conversationID, pointer)
+	}
 	url := ""
 	allowConversationRetry := false
 	switch {
@@ -2905,6 +2921,9 @@ func downloadOpenAIImageBytesWithRetry(ctx context.Context, client *req.Client, 
 }
 
 func downloadOpenAIImageBytes(ctx context.Context, client *req.Client, headers http.Header, downloadURL string, errorBodyReadLimit int64) ([]byte, error) {
+	if downloader := openAIImageBackendDownloader(ctx); downloader != nil {
+		return downloader.get(downloadURL, openAIImageMaxDownloadBytes, true, true)
+	}
 	request := client.R().
 		SetContext(ctx).
 		DisableAutoReadResponse()
@@ -2933,6 +2952,9 @@ func downloadOpenAIImageBytes(ctx context.Context, client *req.Client, headers h
 	}()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, newOpenAIImageStatusError(resp, "download image bytes failed", errorBodyReadLimit)
+	}
+	if budget := openAIImageBackendDownloadBudget(ctx); budget != nil {
+		return readOpenAIWebSandboxBounded(budget, resp.Body, openAIImageMaxDownloadBytes, true)
 	}
 	return io.ReadAll(io.LimitReader(resp.Body, openAIImageMaxDownloadBytes))
 }

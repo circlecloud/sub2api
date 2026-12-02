@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { imagePreviewDownload, imagePreviewMetadata, pairedPreviewImages } from '../imagePreview'
 
 describe('image preview metadata', () => {
   it.each([

@@ -3670,7 +3670,21 @@ func (s *defaultOpenAIAccountScheduler) isAccountRequestCompatibleReason(ctx con
 	}) {
 		return false, "shadow_parent_unhealthy"
 	}
-	if req.RequestedModel != "" && !supportsOpenAIRequestModel(account, req.RequestedModel, req.RequireCompact) {
+	if reason := openAIAccountMediaRouteCompatibilityReason(account, req, time.Now()); reason != "" {
+		return false, reason
+	}
+	var settingService *SettingService
+	if s != nil && s.service != nil {
+		settingService = s.service.settingService
+	}
+	backendSVGText := req.ImageRequirements != nil && IsOpenAIWebBackendSVGTask(req.ImageRequirements.Task) &&
+		isOpenAIBackendImageRouteAccount(account) && !req.RequireCompact
+	if backendSVGText {
+		mapping := account.GetModelMapping()
+		backendSVGText = len(mapping) == 0 || mappingSupportsRequestedModel(mapping, req.RequestedModel)
+	}
+	if !backendSVGText && ((account.Platform != PlatformKiro && req.RequestedModel != "" && !supportsOpenAIRequestModel(account, openAIForcedImageToolSchedulingModel(ctx, account, req.RequestedModel), req.RequireCompact)) ||
+		!isOpenAIAccountPersistentModelCompatible(ctx, account, req.RequestedModel, req.RequireCompact, settingService)) {
 		return false, "model_not_supported"
 	}
 	if req.GroupID != nil && s != nil && s.service != nil &&

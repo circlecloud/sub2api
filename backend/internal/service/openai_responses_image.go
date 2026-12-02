@@ -238,6 +238,52 @@ func buildOpenAIResponsesImageLifecycleEnvelope(responseID string, createdAt int
 	return response
 }
 
+func buildOpenAIResponsesImageUsagePayload(usage OpenAIUsage, fallbackImageTokens int) map[string]any {
+	imageTokens := usage.ImageOutputTokens
+	if imageTokens == 0 {
+		imageTokens = fallbackImageTokens
+	}
+	payload := map[string]any{
+		"input_tokens":  usage.InputTokens,
+		"output_tokens": usage.OutputTokens,
+		"total_tokens":  usage.InputTokens + usage.OutputTokens,
+		"output_tokens_details": map[string]any{
+			"image_tokens":     imageTokens,
+			"reasoning_tokens": usage.ThinkingTokens,
+		},
+	}
+	if details := buildOpenAIImageInputTokenDetails(usage); len(details) > 0 {
+		payload["input_tokens_details"] = details
+	}
+	if usage.TextOutputTokens > 0 {
+		payload["output_tokens_details"].(map[string]any)["text_tokens"] = usage.TextOutputTokens
+	}
+	for name, value := range map[string]int{
+		"cache_read_input_tokens":         usage.CacheReadInputTokens,
+		"image_cache_read_tokens":         usage.ImageCacheReadTokens,
+		"cache_creation_input_tokens":     usage.CacheCreationInputTokens,
+		"cache_creation_30m_input_tokens": usage.CacheCreation30mInputTokens,
+		"cache_creation_12h_input_tokens": usage.CacheCreation12hInputTokens,
+	} {
+		if value > 0 {
+			payload[name] = value
+		}
+	}
+	return payload
+}
+
+func buildOpenAIImageInputTokenDetails(usage OpenAIUsage) map[string]any {
+	details := make(map[string]any)
+	for name, value := range map[string]int{"text_tokens": usage.TextInputTokens, "image_tokens": usage.ImageInputTokens, "cached_tokens": usage.CacheReadInputTokens} {
+		if value > 0 {
+			details[name] = value
+		}
+	}
+	if usage.ImageCacheReadTokens > 0 {
+		details["cached_tokens_details"] = map[string]any{"image_tokens": usage.ImageCacheReadTokens}
+	}
+	return details
+}
 
 func buildOpenAIResponsesImageStreamItem(itemID string, item openAIImageOutputItem, status string, includeResult bool) map[string]any {
 	output := map[string]any{
