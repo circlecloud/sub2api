@@ -1079,7 +1079,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	connectionResetRetryUsed := false
 	rejectedFieldRetryState := openAIResponsesRejectedFieldRetryStateForRequest(c, body)
 	for {
-		// Build upstream request
+		// Build upstream request. The rectifier timeout remains attempt-scoped and is
+		// applied before the broader first-output guard so a typed response-header
+		// timeout can re-enter the rectifier retry budget instead of generic failover.
 		upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
 		var headerGuard *openAIFirstOutputHeaderGuard
 		if firstOutputTimeout > 0 {

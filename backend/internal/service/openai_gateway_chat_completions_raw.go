@@ -81,6 +81,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithImageIntent(
 		return nil, fmt.Errorf("missing model in request")
 	}
 	clientStream := gjson.GetBytes(body, "stream").Bool()
+	ctx = s.EnsureOpenAIStreamFirstTokenRectifierContext(ctx, clientStream, 1, 1)
 
 	// 2. Resolve model mapping (same as ForwardAsChatCompletions)
 	billingModel := resolveOpenAIForwardModel(account, originalModel, defaultMappedModel)
@@ -318,9 +319,27 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	requestID := resp.Header.Get("x-request-id")
 	initialResponseHeaders := resp.Header.Clone()
 	writeStreamHeaders := s.newStreamHeaderWriter(c, resp.Header)
+	rectifier, rectifierEnabled := getOpenAIStreamFirstTokenRectifier(ctx)
 	// Reuse the attempt clock installed at the actual upstream request.
 	firstByteTracker := streamResponseTiming(resp, startTime)
 	startTime = firstByteTracker.start
+	var streamFirstEventMs *int
+	var firstEventGate *firstEventGate
+	var firstEventCh <-chan time.Time
+	var firstEventStoppedCh <-chan struct{}
+	stopFirstEventGate := func() {
+		if firstEventGate != nil {
+			firstEventGate.Stop()
+		}
+	}
+	if rectifierEnabled && rectifier.FirstTokenTimeout > 0 {
+		firstEventGate = newFirstEventGate(rectifier.FirstTokenTimeout)
+		firstEventCh = firstEventGate.C()
+		firstEventStoppedCh = firstEventGate.Stopped()
+		s.logOpenAIStreamFirstTokenRectifierEnabled(ctx, account, rectifier)
+		defer stopFirstEventGate()
+		resp.Body = wrapReadCloserOnFirstByte(resp.Body, stopFirstEventGate)
+	}
 
 	var usage OpenAIUsage
 	var firstTokenMs *int
@@ -646,7 +665,20 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		}
 	}
 
-	scanErr := scanner.Err()
+scanComplete:
+	if streamFailoverErr == nil && streamTerminalErr == nil && !requestCanceled() {
+		flushPendingBareError()
+	}
+	if IsModelRouterBlocked(scanErr) {
+		return nil, scanErr
+	}
+	if streamFailoverErr != nil {
+		return nil, streamFailoverErr
+	}
+	if len(deferredErrorEventLines) > 0 {
+		flushDeferredErrorEventLines()
+	}
+	flushToClient()
 	if scanErr != nil && !errors.Is(scanErr, context.Canceled) && !errors.Is(scanErr, context.DeadlineExceeded) {
 		logger.L().Warn("openai chat_completions raw: stream read error",
 			zap.Error(scanErr),

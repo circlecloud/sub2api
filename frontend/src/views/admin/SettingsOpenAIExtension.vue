@@ -204,7 +204,256 @@
         </div>
       </div>
 
+      <div class="card" data-testid="openai-section-scheduling">
+        <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
+          <h2 class="text-lg font-semibold text-gray-900 dark:text-white">
+            {{ t('admin.settings.openaiScheduling.title') }}
+          </h2>
+        </div>
+        <div class="space-y-6 p-6">
+          <div>
+            <label class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('admin.settings.openaiScheduling.mode') }}</label>
+            <Select v-model="form.openai_scheduling_mode" :options="[{ value: 'default', label: t('admin.settings.openaiScheduling.default') }, { value: 'lru', label: t('admin.settings.openaiScheduling.lru') }, { value: 'single_first', label: t('admin.settings.openaiScheduling.singleFirst') }, { value: 'load_balance', label: t('admin.settings.openaiScheduling.loadBalance') }, { value: 'subscription_priority', label: t('admin.settings.openaiScheduling.subscriptionPriority') }]" data-testid="openai-scheduling-mode" class="w-full" />
+            <p class="mt-2 text-xs text-gray-500 dark:text-gray-400" data-testid="openai-scheduling-hint">{{ openAISchedulingHint }}</p>
+          </div>
+          <div v-if="form.openai_scheduling_mode === 'subscription_priority'" class="space-y-4" data-testid="openai-subscription-priority-options">
+            <label class="flex items-center justify-between text-sm text-gray-700 dark:text-gray-300">
+              {{ t('admin.settings.openaiScheduling.resetPriority') }}
+              <Toggle v-model="form.openai_subscription_priority_reset_enabled" data-testid="openai-subscription-priority-reset" />
+            </label>
+            <label class="flex items-center justify-between text-sm text-gray-700 dark:text-gray-300">
+              {{ t('admin.settings.openaiScheduling.expiryPriority') }}
+              <Toggle v-model="form.openai_subscription_priority_expiry_enabled" data-testid="openai-subscription-priority-expiry" />
+            </label>
+            <p class="text-xs text-gray-500 dark:text-gray-400">{{ t('admin.settings.openaiScheduling.subscriptionHint') }}</p>
+          </div>
+          <div class="space-y-6 border-t border-gray-100 pt-6 dark:border-dark-700" data-testid="openai-sticky-session-config">
+            <h3 class="text-sm font-semibold text-gray-900 dark:text-white">
+              {{ t('admin.settings.openaiScheduling.stickySessionTitle') }}
+            </h3>
+            <p class="text-xs text-gray-500 dark:text-gray-400" data-testid="openai-sticky-session-hint">{{ t('admin.settings.openaiScheduling.stickySessionHint') }}</p>
+            <fieldset :disabled="form.openai_scheduling_mode === 'default'" class="grid grid-cols-1 gap-4 md:grid-cols-3 disabled:opacity-50">
+              <label class="text-sm text-gray-700 dark:text-gray-300">{{ t('admin.settings.openaiScheduling.capacityRatio') }}
+                <input v-model.number="form.openai_sticky_session_capacity_ratio" data-testid="openai-sticky-session-capacity-ratio" type="number" min="0.1" step="0.1" class="input" />
+              </label>
+              <label class="text-sm text-gray-700 dark:text-gray-300">{{ t('admin.settings.openaiScheduling.ttlSeconds') }}
+                <input v-model.number="form.openai_sticky_session_ttl_seconds" data-testid="openai-sticky-session-ttl-seconds" type="number" min="1" max="604800" class="input" />
+              </label>
+              <label class="text-sm text-gray-700 dark:text-gray-300">{{ t('admin.settings.openaiScheduling.renewalSeconds') }}
+                <input v-model.number="form.openai_sticky_session_renewal_seconds" data-testid="openai-sticky-session-renewal-seconds" type="number" min="0" max="604800" class="input" />
+              </label>
+            </fieldset>
+            <div>
+              <label class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">
+                {{ t('admin.settings.openaiStickySessionNoSlotAction.label') }}
+              </label>
+              <Select
+                v-model="form.openai_sticky_session_no_slot_action"
+                :options="openAIStickySessionNoSlotActionOptions"
+                data-testid="openai-sticky-session-no-slot-action"
+                class="w-full"
+              />
+              <p class="mt-2 text-xs leading-5 text-gray-500 dark:text-gray-400">
+                {{ t('admin.settings.openaiStickySessionNoSlotAction.hint') }}
+              </p>
+            </div>
+          </div>
+        </div>
+      </div>
 
+      <div class="card" data-testid="openai-section-responses-developer-prefix">
+        <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
+          <h2 class="text-lg font-semibold text-gray-900 dark:text-white">
+            {{ t('admin.settings.openaiResponsesDeveloperPrefix.title') }}
+          </h2>
+        </div>
+        <div class="p-6">
+          <div class="mb-2 flex items-center gap-1">
+            <label for="openai-responses-developer-prefix-models" class="text-sm font-medium text-gray-700 dark:text-gray-300">
+              {{ t('admin.settings.openaiResponsesDeveloperPrefix.models') }}
+            </label>
+            <HelpTooltip :content="t('admin.settings.openaiResponsesDeveloperPrefix.hint')" trigger="both" :constrain-to-viewport="true" />
+          </div>
+          <ModelTagInput
+            v-model:models="form.openai_responses_developer_prefix_models"
+            input-id="openai-responses-developer-prefix-models"
+            :suggested-models="responsesDeveloperPrefixModelOptions"
+            :placeholder="t('admin.settings.openaiResponsesDeveloperPrefix.placeholder')"
+            restrict-to-suggestions
+            platform="openai"
+            data-testid="openai-responses-developer-prefix-models"
+          />
+        </div>
+      </div>
+
+    </section>
+
+    <section
+      v-show="activeOpenAISection === 'rectifier'"
+      id="openai-section-panel-rectifier"
+      data-testid="openai-section-rectifier-panel"
+      role="tabpanel"
+      aria-labelledby="openai-section-tab-rectifier"
+      class="space-y-6"
+    >
+      <div class="card" data-testid="openai-section-rectifier">
+        <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
+          <h2 class="text-lg font-semibold text-gray-900 dark:text-white">
+            {{ t('admin.settings.openaiRectifier.title') }}
+          </h2>
+          <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
+            {{ t('admin.settings.openaiRectifier.description') }}
+          </p>
+        </div>
+        <div class="space-y-5 p-6">
+          <div class="flex items-center justify-between">
+            <div>
+              <label class="text-sm font-medium text-gray-700 dark:text-gray-300">
+                {{ t('admin.settings.openaiRectifier.enabled') }}
+              </label>
+              <p class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+                {{ t('admin.settings.openaiRectifier.enabledHint') }}
+              </p>
+            </div>
+            <Toggle v-model="form.enable_openai_stream_rectifier" />
+          </div>
+
+          <div class="rounded-lg border border-sky-200 bg-sky-50 p-4 text-sm text-sky-800 dark:border-sky-800 dark:bg-sky-900/20 dark:text-sky-200">
+            {{ form.enable_openai_stream_rectifier
+              ? t('admin.settings.openaiRectifier.staticActiveHint')
+              : t('admin.settings.openaiRectifier.staticInactiveHint') }}
+          </div>
+
+          <div class="border-t border-gray-100 pt-4 dark:border-dark-700">
+            <p class="mb-4 text-xs leading-5 text-gray-500 dark:text-gray-400">
+              {{ t('admin.settings.openaiRectifier.phaseSummary') }}
+            </p>
+            <div class="grid grid-cols-1 gap-4 lg:grid-cols-2">
+              <div
+                class="rounded-xl border border-gray-200 p-4 dark:border-dark-700"
+                data-testid="openai-stream-response-header-rectifier-phase-card"
+              >
+                <div class="mb-4 flex items-start justify-between gap-3">
+                  <div>
+                    <h3
+                      id="openai-stream-response-header-rectifier-phase-title"
+                      class="text-sm font-semibold text-gray-900 dark:text-white"
+                    >
+                      {{ t('admin.settings.openaiRectifier.responseHeaderPhaseTitle') }}
+                    </h3>
+                  </div>
+                  <Toggle
+                    v-model="form.enable_openai_stream_response_header_rectifier"
+                    aria-labelledby="openai-stream-response-header-rectifier-phase-title"
+                    data-testid="openai-stream-response-header-rectifier-enabled"
+                  />
+                </div>
+                <label class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">
+                  {{ t('admin.settings.openaiRectifier.responseHeaderTimeouts') }}
+                </label>
+                <PositiveIntegerTagsInput
+                  v-model="form.openai_stream_response_header_rectifier_timeouts"
+                  :placeholder="t('admin.settings.openaiRectifier.responseHeaderPlaceholder')"
+                  :input-aria-label="t('admin.settings.openaiRectifier.responseHeaderTimeouts')"
+                  :remove-aria-label="t('common.delete')"
+                />
+              </div>
+
+              <div
+                class="rounded-xl border border-gray-200 p-4 dark:border-dark-700"
+                data-testid="openai-stream-first-token-rectifier-phase-card"
+              >
+                <div class="mb-4 flex items-start justify-between gap-3">
+                  <div>
+                    <h3
+                      id="openai-stream-first-token-rectifier-phase-title"
+                      class="text-sm font-semibold text-gray-900 dark:text-white"
+                    >
+                      {{ t('admin.settings.openaiRectifier.firstTokenPhaseTitle') }}
+                    </h3>
+                  </div>
+                  <Toggle
+                    v-model="form.enable_openai_stream_first_token_rectifier"
+                    aria-labelledby="openai-stream-first-token-rectifier-phase-title"
+                    data-testid="openai-stream-first-token-rectifier-enabled"
+                  />
+                </div>
+                <label class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">
+                  {{ t('admin.settings.openaiRectifier.firstTokenTimeouts') }}
+                </label>
+                <PositiveIntegerTagsInput
+                  v-model="form.openai_stream_first_token_rectifier_timeouts"
+                  :placeholder="t('admin.settings.openaiRectifier.firstTokenPlaceholder')"
+                  :input-aria-label="t('admin.settings.openaiRectifier.firstTokenTimeouts')"
+                  :remove-aria-label="t('common.delete')"
+                />
+              </div>
+            </div>
+          </div>
+
+          <div class="flex items-center justify-between border-t border-gray-100 pt-4 dark:border-dark-700">
+            <div>
+              <label class="text-sm font-medium text-gray-700 dark:text-gray-300">
+                {{ t('admin.settings.openaiRectifier.adaptiveEnabled') }}
+              </label>
+              <p class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+                {{ t('admin.settings.openaiRectifier.adaptiveEnabledHint') }}
+              </p>
+            </div>
+            <Toggle
+              v-model="form.enable_openai_stream_rectifier_adaptive"
+              data-testid="openai-stream-rectifier-adaptive-enabled"
+            />
+          </div>
+
+          <div
+            data-testid="openai-stream-rectifier-adaptive-config"
+            class="rounded-xl border border-gray-200 p-4 dark:border-dark-700"
+          >
+            <h3 class="text-sm font-semibold text-gray-900 dark:text-white">
+              {{ t('admin.settings.openaiRectifier.adaptiveConfigTitle') }}
+            </h3>
+            <div class="mt-4 space-y-4">
+              <div
+                v-for="group in adaptiveConfigGroups"
+                :key="group.key"
+                :data-testid="`openai-stream-rectifier-adaptive-group-${group.key}`"
+                class="rounded-lg border border-gray-100 bg-gray-50/70 p-4 dark:border-dark-700 dark:bg-dark-900/40"
+              >
+                <h4 class="text-sm font-semibold text-gray-900 dark:text-white">{{ group.title }}</h4>
+                <p class="mt-1 text-xs leading-5 text-gray-500 dark:text-gray-400">{{ group.description }}</p>
+                <div
+                  :class="[
+                    'mt-4 grid grid-cols-1 gap-4 md:grid-cols-2',
+                    group.key === 'sampling' ? 'xl:grid-cols-4' : 'xl:grid-cols-3',
+                  ]"
+                >
+                  <div v-for="field in group.fields" :key="field.key">
+                    <label class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">{{ field.label }}</label>
+                    <div class="relative">
+                      <input
+                        :value="adaptiveConfigInputValue(field)"
+                        :data-testid="`openai-stream-rectifier-adaptive-${field.key}`"
+                        type="number"
+                        :min="field.inputMin"
+                        :max="field.inputMax"
+                        :step="field.inputStep"
+                        :class="['input', field.percent ? 'pr-8' : '']"
+                        @input="onAdaptiveConfigInput(field, $event)"
+                      />
+                      <span
+                        v-if="field.percent"
+                        class="pointer-events-none absolute inset-y-0 right-0 flex items-center pr-3 text-sm text-gray-400"
+                      >%</span>
+                    </div>
+                    <p class="mt-1.5 text-xs leading-5 text-gray-500 dark:text-gray-400">{{ field.description }}</p>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
     </section>
 
     <section
@@ -756,6 +1005,128 @@ onMounted(() => {
 
 
 
+type AdaptiveConfigKey = keyof SystemSettings['openai_stream_rectifier_adaptive']
+
+type AdaptiveConfigGroupKey = 'sampling' | 'latency' | 'smoothing' | 'circuitBreaker'
+
+interface AdaptiveConfigField {
+  key: AdaptiveConfigKey
+  label: string
+  description: string
+  min: number
+  max?: number
+  step: number
+  percent?: boolean
+  inputMin: number
+  inputMax?: number
+  inputStep: number
+}
+
+interface AdaptiveConfigGroup {
+  key: AdaptiveConfigGroupKey
+  title: string
+  description: string
+  fields: AdaptiveConfigField[]
+}
+
+function buildAdaptiveConfigField(
+  key: AdaptiveConfigKey,
+  options: { min: number; max?: number; step: number; percent?: boolean },
+): AdaptiveConfigField {
+  const percentMultiplier = options.percent ? 100 : 1
+  return {
+    key,
+    label: t(`admin.settings.openaiRectifier.adaptiveConfig.${snakeToCamel(key)}`),
+    description: t(`admin.settings.openaiRectifier.adaptiveConfigDescriptions.${snakeToCamel(key)}`),
+    min: options.min,
+    max: options.max,
+    step: options.step,
+    percent: options.percent,
+    inputMin: options.min * percentMultiplier,
+    inputMax: options.max == null ? undefined : options.max * percentMultiplier,
+    inputStep: options.step * percentMultiplier,
+  }
+}
+
+function snakeToCamel(value: string): string {
+  return value.replace(/_([a-z])/g, (_, letter: string) => letter.toUpperCase())
+}
+
+const adaptiveConfigGroups = computed<AdaptiveConfigGroup[]>(() => [
+  {
+    key: 'sampling',
+    title: t('admin.settings.openaiRectifier.adaptiveConfigGroups.sampling'),
+    description: t('admin.settings.openaiRectifier.adaptiveConfigGroupDescriptions.sampling'),
+    fields: [
+      buildAdaptiveConfigField('window_seconds', { min: 1, step: 1 }),
+      buildAdaptiveConfigField('window_max_samples', { min: 1, step: 1 }),
+      buildAdaptiveConfigField('min_samples', { min: 1, step: 1 }),
+      buildAdaptiveConfigField('min_success_samples', { min: 1, step: 1 }),
+    ],
+  },
+  {
+    key: 'latency',
+    title: t('admin.settings.openaiRectifier.adaptiveConfigGroups.latency'),
+    description: t('admin.settings.openaiRectifier.adaptiveConfigGroupDescriptions.latency'),
+    fields: [
+      buildAdaptiveConfigField('response_header_quantile', { min: 0, max: 1, step: 0.01, percent: true }),
+      buildAdaptiveConfigField('first_token_quantile', { min: 0, max: 1, step: 0.01, percent: true }),
+      buildAdaptiveConfigField('response_header_min_seconds', { min: 1, step: 1 }),
+      buildAdaptiveConfigField('response_header_max_seconds', { min: 1, step: 1 }),
+      buildAdaptiveConfigField('response_header_hard_max_seconds', { min: 1, step: 1 }),
+      buildAdaptiveConfigField('first_token_min_seconds', { min: 1, step: 1 }),
+      buildAdaptiveConfigField('first_token_max_seconds', { min: 1, step: 1 }),
+      buildAdaptiveConfigField('first_token_hard_max_seconds', { min: 1, step: 1 }),
+    ],
+  },
+  {
+    key: 'smoothing',
+    title: t('admin.settings.openaiRectifier.adaptiveConfigGroups.smoothing'),
+    description: t('admin.settings.openaiRectifier.adaptiveConfigGroupDescriptions.smoothing'),
+    fields: [
+      buildAdaptiveConfigField('ewma_alpha', { min: 0, max: 1, step: 0.01, percent: true }),
+      buildAdaptiveConfigField('max_increase_ratio', { min: 0, max: 1, step: 0.01, percent: true }),
+      buildAdaptiveConfigField('max_decrease_ratio', { min: 0, max: 1, step: 0.01, percent: true }),
+    ],
+  },
+  {
+    key: 'circuitBreaker',
+    title: t('admin.settings.openaiRectifier.adaptiveConfigGroups.circuitBreaker'),
+    description: t('admin.settings.openaiRectifier.adaptiveConfigGroupDescriptions.circuitBreaker'),
+    fields: [
+      buildAdaptiveConfigField('retry_rate_high_watermark', { min: 0, max: 1, step: 0.01, percent: true }),
+      buildAdaptiveConfigField('retry_success_increase_threshold', { min: 0, max: 1, step: 0.01, percent: true }),
+      buildAdaptiveConfigField('retry_success_freeze_threshold', { min: 0, max: 1, step: 0.01, percent: true }),
+      buildAdaptiveConfigField('upstream_error_rate_gate', { min: 0, max: 1, step: 0.01, percent: true }),
+      buildAdaptiveConfigField('exhausted_rate_gate', { min: 0, max: 1, step: 0.01, percent: true }),
+      buildAdaptiveConfigField('decision_ttl_seconds', { min: 1, step: 1 }),
+      buildAdaptiveConfigField('freeze_min_seconds', { min: 1, step: 1 }),
+      buildAdaptiveConfigField('freeze_bad_windows', { min: 1, step: 1 }),
+      buildAdaptiveConfigField('recovery_good_windows', { min: 1, step: 1 }),
+      buildAdaptiveConfigField('probation_seconds', { min: 1, step: 1 }),
+      buildAdaptiveConfigField('min_retry_samples_for_gate', { min: 1, step: 1 }),
+    ],
+  },
+])
+
+function formatAdaptivePercentInput(value: number): string {
+  const rounded = Math.round(value * 1000000) / 1000000
+  return Number.isInteger(rounded) ? String(rounded) : String(rounded)
+}
+
+function adaptiveConfigInputValue(field: AdaptiveConfigField): string {
+  const raw = Number(form.value.openai_stream_rectifier_adaptive[field.key])
+  if (!Number.isFinite(raw)) return ''
+  return formatAdaptivePercentInput(field.percent ? raw * 100 : raw)
+}
+
+function onAdaptiveConfigInput(field: AdaptiveConfigField, event: Event) {
+  const input = event.target as HTMLInputElement | null
+  const numericValue = Number(input?.value)
+  if (!Number.isFinite(numericValue)) return
+  const storedValue = field.percent ? numericValue / 100 : numericValue
+  ;(form.value.openai_stream_rectifier_adaptive as Record<AdaptiveConfigKey, number>)[field.key] = storedValue
+}
 
 const openAIUsageProbeMethodOptions = computed(() => [
   { value: 'responses', label: t('admin.settings.openaiUsageProbe.optionResponses') },

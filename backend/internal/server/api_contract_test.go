@@ -1714,6 +1714,9 @@ func newContractDeps(t *testing.T) *contractDeps {
 		},
 		RunMode: config.RunModeStandard,
 	}
+	// newContractDeps bypasses config.Load, so mirror the production defaults.
+	cfg.Gateway.OpenAIStreamRectifierEnabled = true
+	cfg.Gateway.OpenAIWS.AccountWarmPool.Enabled = true
 
 	userService := service.NewUserService(userRepo, nil, nil, nil)
 	apiKeyService := service.NewAPIKeyService(

@@ -84,3 +84,291 @@ func applyOpenAIModelListSettingsToDTO(target *dto.OpenAISettings, settings *ser
 	target.OpenAIFreeModelIDs = append([]string(nil), settings.FreeModelIDs...)
 	target.OpenAIPaidModelIDs = append([]string(nil), settings.PaidModelIDs...)
 }
+
+func (h *SettingHandler) GetOpenAIStreamRectifierAdaptiveStatus(c *gin.Context) {
+	scope := service.OpenAIStreamRectifierStatsScope{
+		Platform: service.PlatformOpenAI,
+		Endpoint: strings.TrimSpace(c.Query("endpoint")),
+		Model:    strings.TrimSpace(c.Query("model")),
+	}
+	if scope.Endpoint == "" && scope.Model == "" {
+		scope = service.OpenAIStreamRectifierGlobalStatsScope()
+	}
+	if groupID := strings.TrimSpace(c.Query("group_id")); groupID != "" {
+		scope.GroupID = groupID
+	}
+	if accountID := strings.TrimSpace(c.Query("account_id")); accountID != "" {
+		scope.AccountID = accountID
+	}
+
+	if scope.Endpoint == "" {
+		scope.Endpoint = "unknown"
+	}
+	if scope.Model == "" {
+		scope.Model = "unknown"
+	}
+	if h == nil || h.openAIGatewayService == nil {
+		response.Success(c, openAIStreamRectifierUnavailableStatus())
+		return
+	}
+	decision := h.openAIGatewayService.GetOpenAIStreamRectifierAdaptiveStatus(c.Request.Context(), scope)
+	response.Success(c, openAIStreamRectifierAdaptiveStatusFromService(decision))
+}
+
+func (h *SettingHandler) GetOpenAIStreamRectifierAdaptiveModelStatuses(c *gin.Context) {
+	if h == nil || h.openAIGatewayService == nil {
+		unavailable := openAIStreamRectifierModelStatusFromAdaptiveStatus(openAIStreamRectifierUnavailableStatus())
+		response.Success(c, dto.OpenAIStreamRectifierModelAdaptiveStatusListResponse{Items: []dto.OpenAIStreamRectifierModelAdaptiveStatus{}, Global: unavailable, Total: 0, UpdatedAt: time.Now()})
+		return
+	}
+	list, err := h.openAIGatewayService.ListOpenAIStreamRectifierAdaptiveModelStatuses(c.Request.Context(), service.OpenAIStreamRectifierModelStatsFilter{Models: parseOpenAIStreamRectifierModelQuery(c), Limit: parseOpenAIStreamRectifierLimitQuery(c)})
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	items := make([]dto.OpenAIStreamRectifierModelAdaptiveStatus, 0, len(list.Items))
+	for _, decision := range list.Items {
+		items = append(items, openAIStreamRectifierModelStatusFromService(decision))
+	}
+	response.Success(c, dto.OpenAIStreamRectifierModelAdaptiveStatusListResponse{
+		Items:     items,
+		Global:    openAIStreamRectifierModelStatusFromService(list.Global),
+		Total:     list.Total,
+		UpdatedAt: list.UpdatedAt,
+	})
+}
+
+func parseOpenAIStreamRectifierModelQuery(c *gin.Context) []string {
+	values := c.QueryArray("model")
+	if len(values) == 0 {
+		values = []string{c.Query("model")}
+	}
+	models := make([]string, 0, len(values))
+	for _, value := range values {
+		for _, part := range strings.Split(value, ",") {
+			if model := strings.TrimSpace(part); model != "" {
+				models = append(models, model)
+			}
+		}
+	}
+	return models
+}
+
+func parseOpenAIStreamRectifierLimitQuery(c *gin.Context) int {
+	limit := 50
+	if raw := strings.TrimSpace(c.Query("limit")); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+			limit = parsed
+		}
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	return limit
+}
+
+func openAIStreamRectifierUnavailableStatus() dto.OpenAIStreamRectifierAdaptiveStatus {
+	return dto.OpenAIStreamRectifierAdaptiveStatus{
+		Source:                          "fallback",
+		Reason:                          "unavailable",
+		UpdatedAt:                       time.Now(),
+		StaticResponseHeaderTimeouts:    []int64{},
+		StaticFirstTokenTimeouts:        []int64{},
+		SuggestedResponseHeaderTimeouts: []int64{},
+		SuggestedFirstTokenTimeouts:     []int64{},
+		EffectiveResponseHeaderTimeouts: []int64{},
+		EffectiveFirstTokenTimeouts:     []int64{},
+		ResponseHeader:                  &dto.OpenAIStreamRectifierPhaseMetrics{},
+		FirstToken:                      &dto.OpenAIStreamRectifierPhaseMetrics{},
+	}
+}
+
+func openAIStreamRectifierAdaptiveStatusFromService(decision service.OpenAIStreamRectifierAdaptiveDecision) dto.OpenAIStreamRectifierAdaptiveStatus {
+	model := service.NormalizeOpenAIStreamRectifierModel(decision.Snapshot.Scope.Model)
+	return dto.OpenAIStreamRectifierAdaptiveStatus{
+		Model:                           model,
+		UpstreamModel:                   model,
+		Enabled:                         decision.Enabled,
+		ResponseHeaderEnabled:           decision.ResponseHeaderEnabled,
+		FirstTokenEnabled:               decision.FirstTokenEnabled,
+		Applied:                         decision.Applied,
+		Source:                          decision.Source,
+		Reason:                          decision.Reason,
+		UpdatedAt:                       decision.UpdatedAt,
+		StaticResponseHeaderTimeouts:    durationsToMilliseconds(decision.StaticResponseHeaderTimeouts),
+		StaticFirstTokenTimeouts:        durationsToMilliseconds(decision.StaticFirstTokenTimeouts),
+		SuggestedResponseHeaderTimeouts: durationsToMilliseconds(decision.SuggestedResponseHeaderTimeouts),
+		SuggestedFirstTokenTimeouts:     durationsToMilliseconds(decision.SuggestedFirstTokenTimeouts),
+		EffectiveResponseHeaderTimeouts: durationsToMilliseconds(decision.EffectiveResponseHeaderTimeouts),
+		EffectiveFirstTokenTimeouts:     durationsToMilliseconds(decision.EffectiveFirstTokenTimeouts),
+		ResponseHeader:                  openAIStreamRectifierPhaseMetricsFromService(decision.Snapshot.ResponseHeader),
+		FirstToken:                      openAIStreamRectifierPhaseMetricsFromService(decision.Snapshot.FirstToken),
+		Request: dto.OpenAIStreamRectifierRequestMetrics{
+			RequestCount:      decision.Snapshot.Request.RequestCount,
+			RetryCount:        decision.Snapshot.Request.RetryCount,
+			RetryRate:         decision.Snapshot.Request.RetryRate,
+			RetrySuccessRate:  decision.Snapshot.Request.RetrySuccessRate,
+			ExhaustedRate:     decision.Snapshot.Request.ExhaustedRate,
+			UpstreamErrorRate: decision.Snapshot.Request.UpstreamErrorRate,
+		},
+	}
+}
+
+func openAIStreamRectifierModelStatusFromService(decision service.OpenAIStreamRectifierAdaptiveDecision) dto.OpenAIStreamRectifierModelAdaptiveStatus {
+	status := openAIStreamRectifierAdaptiveStatusFromService(decision)
+	return openAIStreamRectifierModelStatusFromAdaptiveStatus(status)
+}
+
+func openAIStreamRectifierModelStatusFromAdaptiveStatus(status dto.OpenAIStreamRectifierAdaptiveStatus) dto.OpenAIStreamRectifierModelAdaptiveStatus {
+	model := service.NormalizeOpenAIStreamRectifierModel(status.UpstreamModel)
+	if model == "unknown" && strings.TrimSpace(status.Model) != "" {
+		model = service.NormalizeOpenAIStreamRectifierModel(status.Model)
+	}
+	return dto.OpenAIStreamRectifierModelAdaptiveStatus{
+		Model:                           model,
+		UpstreamModel:                   model,
+		Enabled:                         status.Enabled,
+		ResponseHeaderEnabled:           status.ResponseHeaderEnabled,
+		FirstTokenEnabled:               status.FirstTokenEnabled,
+		Applied:                         status.Applied,
+		Source:                          status.Source,
+		Reason:                          status.Reason,
+		UpdatedAt:                       status.UpdatedAt,
+		StaticResponseHeaderTimeouts:    append([]int64(nil), status.StaticResponseHeaderTimeouts...),
+		StaticFirstTokenTimeouts:        append([]int64(nil), status.StaticFirstTokenTimeouts...),
+		SuggestedResponseHeaderTimeouts: append([]int64(nil), status.SuggestedResponseHeaderTimeouts...),
+		SuggestedFirstTokenTimeouts:     append([]int64(nil), status.SuggestedFirstTokenTimeouts...),
+		EffectiveResponseHeaderTimeouts: append([]int64(nil), status.EffectiveResponseHeaderTimeouts...),
+		EffectiveFirstTokenTimeouts:     append([]int64(nil), status.EffectiveFirstTokenTimeouts...),
+		ResponseHeader:                  status.ResponseHeader,
+		FirstToken:                      status.FirstToken,
+		Request:                         status.Request,
+	}
+}
+
+func durationsToMilliseconds(values []time.Duration) []int64 {
+	if len(values) == 0 {
+		return []int64{}
+	}
+	result := make([]int64, len(values))
+	for i, value := range values {
+		result[i] = value.Milliseconds()
+	}
+	return result
+}
+
+func openAIStreamRectifierPhaseMetricsFromService(metrics service.OpenAIStreamRectifierPhaseMetrics) *dto.OpenAIStreamRectifierPhaseMetrics {
+	return &dto.OpenAIStreamRectifierPhaseMetrics{
+		SampleCount:         metrics.SampleCount,
+		SuccessCount:        metrics.SuccessCount,
+		TimeoutCount:        metrics.TimeoutCount,
+		FailureCount:        metrics.FailureCount,
+		RetrySucceededCount: metrics.RetrySucceededCount,
+		ExhaustedCount:      metrics.ExhaustedCount,
+		P50Ms:               metrics.P50.Milliseconds(),
+		P90Ms:               metrics.P90.Milliseconds(),
+		P95Ms:               metrics.P95.Milliseconds(),
+		AvgMs:               metrics.Avg.Milliseconds(),
+		TimeoutRate:         metrics.TimeoutRate,
+		RetryRate:           metrics.RetryRate,
+		RetrySuccessRate:    metrics.RetrySuccessRate,
+	}
+}
+
+func openAIStreamRectifierAdaptiveSettingsFromService(settings service.OpenAIStreamRectifierAdaptiveSettings) dto.OpenAIStreamRectifierAdaptiveSettings {
+	settings = service.NormalizeOpenAIStreamRectifierAdaptiveSettings(settings)
+	return dto.OpenAIStreamRectifierAdaptiveSettings{
+		WindowSeconds:                 settings.WindowSeconds,
+		WindowMaxSamples:              settings.WindowMaxSamples,
+		MinSamples:                    settings.MinSamples,
+		MinSuccessSamples:             settings.MinSuccessSamples,
+		ResponseHeaderQuantile:        settings.ResponseHeaderQuantile,
+		FirstTokenQuantile:            settings.FirstTokenQuantile,
+		EWMAAlpha:                     settings.EWMAAlpha,
+		ResponseHeaderMinSeconds:      settings.ResponseHeaderMinSeconds,
+		ResponseHeaderMaxSeconds:      settings.ResponseHeaderMaxSeconds,
+		ResponseHeaderHardMaxSeconds:  settings.ResponseHeaderHardMaxSeconds,
+		FirstTokenMinSeconds:          settings.FirstTokenMinSeconds,
+		FirstTokenMaxSeconds:          settings.FirstTokenMaxSeconds,
+		FirstTokenHardMaxSeconds:      settings.FirstTokenHardMaxSeconds,
+		MaxIncreaseRatio:              settings.MaxIncreaseRatio,
+		MaxDecreaseRatio:              settings.MaxDecreaseRatio,
+		RetryRateHighWatermark:        settings.RetryRateHighWatermark,
+		RetrySuccessIncreaseThreshold: settings.RetrySuccessIncreaseThreshold,
+		RetrySuccessFreezeThreshold:   settings.RetrySuccessFreezeThreshold,
+		UpstreamErrorRateGate:         settings.UpstreamErrorRateGate,
+		ExhaustedRateGate:             settings.ExhaustedRateGate,
+		DecisionTTLSeconds:            settings.DecisionTTLSeconds,
+		FreezeMinSeconds:              settings.FreezeMinSeconds,
+		FreezeBadWindows:              settings.FreezeBadWindows,
+		RecoveryGoodWindows:           settings.RecoveryGoodWindows,
+		ProbationSeconds:              settings.ProbationSeconds,
+		MinRetrySamplesForGate:        settings.MinRetrySamplesForGate,
+	}
+}
+
+func openAIStreamRectifierAdaptiveSettingsToService(settings dto.OpenAIStreamRectifierAdaptiveSettings) service.OpenAIStreamRectifierAdaptiveSettings {
+	return service.OpenAIStreamRectifierAdaptiveSettings{
+		WindowSeconds:                 settings.WindowSeconds,
+		WindowMaxSamples:              settings.WindowMaxSamples,
+		MinSamples:                    settings.MinSamples,
+		MinSuccessSamples:             settings.MinSuccessSamples,
+		ResponseHeaderQuantile:        settings.ResponseHeaderQuantile,
+		FirstTokenQuantile:            settings.FirstTokenQuantile,
+		EWMAAlpha:                     settings.EWMAAlpha,
+		ResponseHeaderMinSeconds:      settings.ResponseHeaderMinSeconds,
+		ResponseHeaderMaxSeconds:      settings.ResponseHeaderMaxSeconds,
+		ResponseHeaderHardMaxSeconds:  settings.ResponseHeaderHardMaxSeconds,
+		FirstTokenMinSeconds:          settings.FirstTokenMinSeconds,
+		FirstTokenMaxSeconds:          settings.FirstTokenMaxSeconds,
+		FirstTokenHardMaxSeconds:      settings.FirstTokenHardMaxSeconds,
+		MaxIncreaseRatio:              settings.MaxIncreaseRatio,
+		MaxDecreaseRatio:              settings.MaxDecreaseRatio,
+		RetryRateHighWatermark:        settings.RetryRateHighWatermark,
+		RetrySuccessIncreaseThreshold: settings.RetrySuccessIncreaseThreshold,
+		RetrySuccessFreezeThreshold:   settings.RetrySuccessFreezeThreshold,
+		UpstreamErrorRateGate:         settings.UpstreamErrorRateGate,
+		ExhaustedRateGate:             settings.ExhaustedRateGate,
+		DecisionTTLSeconds:            settings.DecisionTTLSeconds,
+		FreezeMinSeconds:              settings.FreezeMinSeconds,
+		FreezeBadWindows:              settings.FreezeBadWindows,
+		RecoveryGoodWindows:           settings.RecoveryGoodWindows,
+		ProbationSeconds:              settings.ProbationSeconds,
+		MinRetrySamplesForGate:        settings.MinRetrySamplesForGate,
+	}
+}
+
+func adminOpenAIWarmPoolSettingsFromSystemSettings(settings *service.SystemSettings) service.OpenAIWarmPoolSettings {
+	if settings == nil {
+		return service.OpenAIWarmPoolSettings{}
+	}
+	return service.OpenAIWarmPoolSettings{
+		Enabled:                      settings.OpenAIWarmPoolEnabled,
+		BucketTargetSize:             settings.OpenAIWarmPoolBucketTargetSize,
+		BucketRefillBelow:            settings.OpenAIWarmPoolBucketRefillBelow,
+		BucketSyncFillMin:            settings.OpenAIWarmPoolBucketSyncFillMin,
+		BucketEntryTTLSeconds:        settings.OpenAIWarmPoolBucketEntryTTLSeconds,
+		BucketRefillCooldownSeconds:  settings.OpenAIWarmPoolBucketRefillCooldownSeconds,
+		BucketRefillIntervalSeconds:  settings.OpenAIWarmPoolBucketRefillIntervalSeconds,
+		GlobalTargetSize:             settings.OpenAIWarmPoolGlobalTargetSize,
+		GlobalRefillBelow:            settings.OpenAIWarmPoolGlobalRefillBelow,
+		GlobalEntryTTLSeconds:        settings.OpenAIWarmPoolGlobalEntryTTLSeconds,
+		GlobalRefillCooldownSeconds:  settings.OpenAIWarmPoolGlobalRefillCooldownSeconds,
+		GlobalRefillIntervalSeconds:  settings.OpenAIWarmPoolGlobalRefillIntervalSeconds,
+		NetworkErrorPoolSize:         settings.OpenAIWarmPoolNetworkErrorPoolSize,
+		NetworkErrorEntryTTLSeconds:  settings.OpenAIWarmPoolNetworkErrorEntryTTLSeconds,
+		ProbeMaxCandidates:           settings.OpenAIWarmPoolProbeMaxCandidates,
+		ProbeConcurrency:             settings.OpenAIWarmPoolProbeConcurrency,
+		ProbeTimeoutSeconds:          settings.OpenAIWarmPoolProbeTimeoutSeconds,
+		ProbeFailureCooldownSeconds:  settings.OpenAIWarmPoolProbeFailureCooldownSeconds,
+		StartupGroupIDs:              ensureInt64SliceForJSON(settings.OpenAIWarmPoolStartupGroupIDs),
+		ReleaseInactiveStartupGroups: settings.OpenAIWarmPoolReleaseInactiveStartupGroups,
+	}
+}
+
+func ensureInt64SliceForJSON(values []int64) []int64 {
+	if len(values) == 0 {
+		return make([]int64, 0)
+	}
+	return append([]int64(nil), values...)
+}

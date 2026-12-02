@@ -1894,9 +1894,19 @@ func (r *contentModerationHandlerSettingRepo) Delete(ctx context.Context, key st
 	return nil
 }
 
-type contentModerationHandlerTestRepo struct {
-	mu   sync.Mutex
-	logs []service.ContentModerationLog
+func TestWriteOpenAIStreamCompletionEvents_DoesNotEmitQuotaAfterDone(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	streamStarted := true
+	_, _ = fmt.Fprint(c.Writer, "data: [DONE]\n\n")
+
+	writeOpenAIStreamCompletionEvents(c, &streamStarted, true, &service.APIKey{User: &service.User{Balance: 50}}, nil)
+
+	body := w.Body.String()
+	require.Contains(t, body, "data: [DONE]")
+	require.NotContains(t, body, "quotaBalanceEvent")
 }
 
 func TestLogOpenAIRectifierTimeoutRetry_EmitsMergedLogWithTimeoutAndRetryAttempt(t *testing.T) {
@@ -1909,13 +1919,58 @@ func TestLogOpenAIRectifierTimeoutRetry_EmitsMergedLogWithTimeoutAndRetryAttempt
 		FirstTokenAttempt: 1,
 		Timeout:           8 * time.Second,
 	}
-	return nil
+	retryState := newOpenAIRectifierAttemptState()
+	retryState.advance(timeoutErr.Phase)
+
+	logOpenAIRectifierTimeoutRetry(reqLog, "openai.rectifier_timeout_retry", 42, "7:openai:single", timeoutErr, retryState, 1, 2)
+
+	entries := logs.All()
+	require.Len(t, entries, 1)
+	require.Equal(t, "openai.rectifier_timeout_retry", entries[0].Message)
+	fields := entries[0].ContextMap()
+	require.EqualValues(t, 42, fields["account_id"])
+	require.Equal(t, "7:openai:single", fields["scheduler_bucket"])
+	require.Equal(t, "response_header", fields["phase"])
+	require.EqualValues(t, 2, fields["attempt"])
+	require.EqualValues(t, 2, fields["retry_attempt"])
+	require.EqualValues(t, 1, fields["timed_out_attempt"])
+	require.EqualValues(t, 3, fields["max_attempts"])
+	require.EqualValues(t, 1, fields["retry_count"])
+	require.EqualValues(t, 2, fields["retry_limit"])
+	require.EqualValues(t, 2, fields["header_attempt"])
+	require.EqualValues(t, 1, fields["first_token_attempt"])
+	require.EqualValues(t, 8000, fields["timeout_ms"])
+	require.EqualValues(t, 8, fields["timeout_seconds"])
 }
 
-func (r *contentModerationHandlerTestRepo) resetLogs() {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.logs = nil
+func TestLogOpenAIRectifierTimeoutExhausted_EmitsSchedulerBucketAndRetryFields(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	reqLog := zap.New(core)
+	timeoutErr := &service.OpenAIRectifierTimeoutError{
+		Phase:             "first_token",
+		Attempt:           3,
+		HeaderAttempt:     2,
+		FirstTokenAttempt: 3,
+		Timeout:           10 * time.Second,
+	}
+
+	logOpenAIRectifierTimeoutExhausted(reqLog, "openai.rectifier_timeout_exhausted", 42, "0:openai:single", timeoutErr, 2, 2)
+
+	entries := logs.All()
+	require.Len(t, entries, 1)
+	require.Equal(t, "openai.rectifier_timeout_exhausted", entries[0].Message)
+	fields := entries[0].ContextMap()
+	require.EqualValues(t, 42, fields["account_id"])
+	require.Equal(t, "0:openai:single", fields["scheduler_bucket"])
+	require.Equal(t, "first_token", fields["phase"])
+	require.EqualValues(t, 3, fields["attempt"])
+	require.EqualValues(t, 2, fields["retry_count"])
+	require.EqualValues(t, 2, fields["retry_limit"])
+	require.EqualValues(t, 3, fields["max_attempts"])
+	require.EqualValues(t, 2, fields["header_attempt"])
+	require.EqualValues(t, 3, fields["first_token_attempt"])
+	require.EqualValues(t, 10000, fields["timeout_ms"])
+	require.EqualValues(t, 10, fields["timeout_seconds"])
 }
 
 func TestLogOpenAIAccountSelectFailure_EmitsFailureReasonFields(t *testing.T) {
@@ -2675,6 +2730,182 @@ func TestOpenAIEnsureResponsesDependencies(t *testing.T) {
 		require.True(t, ok)
 		require.False(t, c.Writer.Written())
 		assert.Equal(t, "", w.Body.String())
+	})
+}
+
+func TestOpenAIStreamRectifierScope_UsesMappedModelAndGroup(t *testing.T) {
+	groupID := int64(42)
+	scope := openAIStreamRectifierScope(EndpointChatCompletions, "gpt-request", service.ChannelMappingResult{
+		Mapped:      true,
+		MappedModel: "gpt-mapped",
+	}, &groupID)
+
+	require.Equal(t, service.PlatformOpenAI, scope.Platform)
+	require.Equal(t, EndpointChatCompletions, scope.Endpoint)
+	require.Equal(t, "gpt-mapped", scope.Model)
+	require.Equal(t, "42", scope.GroupID)
+}
+
+func TestShouldRecordOpenAIStreamRectifierSamples_RequiresStreamAndEnabledPolicy(t *testing.T) {
+	policy := service.OpenAIStreamRectifierPolicy{Enabled: true}
+
+	require.True(t, shouldRecordOpenAIStreamRectifierSamples(true, policy))
+	require.False(t, shouldRecordOpenAIStreamRectifierSamples(false, policy))
+	require.False(t, shouldRecordOpenAIStreamRectifierSamples(true, service.OpenAIStreamRectifierPolicy{}))
+}
+
+func TestBuildOpenAIStreamRectifierTimeoutSample_RecordsExhaustedMetadata(t *testing.T) {
+	baseScope := service.OpenAIStreamRectifierStatsScope{Platform: service.PlatformOpenAI, Endpoint: EndpointResponses, Model: "gpt-4.1", GroupID: "7"}
+	timeoutErr := &service.OpenAIRectifierTimeoutError{
+		StatusCode:        http.StatusGatewayTimeout,
+		Phase:             service.OpenAIStreamRectifierPhaseResponseHeader,
+		Attempt:           2,
+		HeaderAttempt:     2,
+		FirstTokenAttempt: 1,
+		Timeout:           8 * time.Second,
+	}
+
+	sample := buildOpenAIStreamRectifierTimeoutSample(baseScope, timeoutErr, 99, "req-timeout", 1, true)
+
+	require.Equal(t, service.OpenAIStreamRectifierPhaseResponseHeader, sample.Phase)
+	require.Equal(t, service.OpenAIStreamRectifierOutcomeExhausted, sample.Outcome)
+	require.Equal(t, 2, sample.Attempt)
+	require.Equal(t, 2, sample.HeaderAttempt)
+	require.Equal(t, 1, sample.FirstTokenAttempt)
+	require.Equal(t, 8*time.Second, sample.Timeout)
+	require.Equal(t, 1, sample.RetryCount)
+	require.True(t, sample.Exhausted)
+	require.Equal(t, http.StatusGatewayTimeout, sample.UpstreamStatusCode)
+	require.Equal(t, "req-timeout", sample.RequestID)
+	require.Equal(t, "99", sample.Scope.AccountID)
+}
+
+func TestBuildOpenAIStreamRectifierFirstTokenSuccessSample_UsesFirstByteStageLatency(t *testing.T) {
+	baseScope := service.OpenAIStreamRectifierStatsScope{Platform: service.PlatformOpenAI, Endpoint: EndpointChatCompletions, Model: "gpt-4.1"}
+	firstByteMs := 234
+	result := &service.OpenAIForwardResult{RequestID: "req-first-byte", FirstByteMs: &firstByteMs}
+
+	sample, ok := buildOpenAIStreamRectifierFirstTokenSuccessSample(baseScope, result, 55, 1, openAIRectifierAttemptState{header: 1, firstToken: 2}, 100)
+
+	require.False(t, ok, "rounded R-B minus headers is not the timer interval")
+	require.Empty(t, sample)
+}
+
+func TestBuildOpenAIStreamRectifierFirstTokenSuccessSample_RetrySucceededPrefersStreamFirstEvent(t *testing.T) {
+	baseScope := service.OpenAIStreamRectifierStatsScope{Platform: service.PlatformOpenAI, Endpoint: EndpointChatCompletions, Model: "gpt-4.1"}
+	firstTokenMs := 456
+	streamFirstEventMs := 123
+	result := &service.OpenAIForwardResult{RequestID: "req-success", FirstTokenMs: &firstTokenMs, StreamFirstEventMs: &streamFirstEventMs}
+
+	sample, ok := buildOpenAIStreamRectifierFirstTokenSuccessSample(baseScope, result, 55, 2, openAIRectifierAttemptState{header: 1, firstToken: 3}, 0)
+
+	require.False(t, ok, "E-B and E-R cannot replace the header-to-body timer interval")
+	require.Empty(t, sample)
+}
+
+func TestBuildOpenAIStreamRectifierResponseHeaderSuccessSample_RetrySucceededUsesHeaderLatency(t *testing.T) {
+	baseScope := service.OpenAIStreamRectifierStatsScope{Platform: service.PlatformOpenAI, Endpoint: EndpointResponses, Model: "gpt-4.1"}
+	result := &service.OpenAIForwardResult{RequestID: "req-header-success"}
+
+	sample, ok := buildOpenAIStreamRectifierResponseHeaderSuccessSample(baseScope, result, 66, 1, openAIRectifierAttemptState{header: 2, firstToken: 1}, 789)
+
+	require.True(t, ok)
+	require.Equal(t, service.OpenAIStreamRectifierPhaseResponseHeader, sample.Phase)
+	require.Equal(t, service.OpenAIStreamRectifierOutcomeRetrySucceeded, sample.Outcome)
+	require.Equal(t, 789*time.Millisecond, sample.ObservedLatency)
+	require.Equal(t, 1, sample.RetryCount)
+	require.Equal(t, 2, sample.HeaderAttempt)
+	require.Equal(t, 1, sample.FirstTokenAttempt)
+	require.Equal(t, 2, sample.Attempt)
+	require.Equal(t, "66", sample.Scope.AccountID)
+	require.Equal(t, "req-header-success", sample.RequestID)
+}
+
+func TestOpenAIStreamRectifierScopeWithResultModelUsesUpstreamModel(t *testing.T) {
+	baseScope := service.OpenAIStreamRectifierStatsScope{Platform: service.PlatformOpenAI, Endpoint: EndpointResponses, Model: "gpt-5"}
+	result := &service.OpenAIForwardResult{UpstreamModel: " gpt-5.4-mini "}
+
+	got := openAIStreamRectifierScopeWithResultModel(baseScope, result)
+
+	require.Equal(t, "gpt-5.4-mini", got.Model)
+	require.Equal(t, EndpointResponses, got.Endpoint)
+}
+
+func TestResolveOpenAIForwardDefaultMappedModel(t *testing.T) {
+	t.Run("prefers_explicit_fallback_model", func(t *testing.T) {
+		apiKey := &service.APIKey{
+			Group: &service.Group{DefaultMappedModel: "gpt-5.4"},
+		}
+		require.Equal(t, "gpt-5.2", resolveOpenAIForwardDefaultMappedModel(apiKey, " gpt-5.2 "))
+	})
+
+	t.Run("uses_group_default_when_explicit_fallback_absent", func(t *testing.T) {
+		apiKey := &service.APIKey{
+			Group: &service.Group{DefaultMappedModel: "gpt-5.4"},
+		}
+		require.Equal(t, "gpt-5.4", resolveOpenAIForwardDefaultMappedModel(apiKey, ""))
+	})
+
+	t.Run("returns_empty_without_group_default", func(t *testing.T) {
+		require.Empty(t, resolveOpenAIForwardDefaultMappedModel(nil, ""))
+		require.Empty(t, resolveOpenAIForwardDefaultMappedModel(&service.APIKey{}, ""))
+		require.Empty(t, resolveOpenAIForwardDefaultMappedModel(&service.APIKey{
+			Group: &service.Group{},
+		}, ""))
+	})
+}
+
+func TestResolveOpenAIMessagesDispatchMappedModel(t *testing.T) {
+	t.Run("exact_claude_model_override_wins", func(t *testing.T) {
+		apiKey := &service.APIKey{
+			Group: &service.Group{
+				MessagesDispatchModelConfig: service.OpenAIMessagesDispatchModelConfig{
+					SonnetMappedModel: "gpt-5.2",
+					ExactModelMappings: map[string]string{
+						"claude-sonnet-4-5-20250929": "gpt-5.4-mini-high",
+						"claude-fable-5":             "gpt-5.6-sol",
+					},
+				},
+			},
+		}
+		require.Equal(t, "gpt-5.4-mini", resolveOpenAIMessagesDispatchMappedModel(nil, apiKey, "claude-sonnet-4-5-20250929"))
+		require.Equal(t, "gpt-5.6-sol", resolveOpenAIMessagesDispatchMappedModel(nil, apiKey, "claude-fable-5"))
+	})
+
+	t.Run("uses_family_default_when_no_override", func(t *testing.T) {
+		apiKey := &service.APIKey{Group: &service.Group{}}
+		require.Equal(t, "gpt-5.4", resolveOpenAIMessagesDispatchMappedModel(nil, apiKey, "claude-opus-4-6"))
+		require.Equal(t, "gpt-5.3-codex", resolveOpenAIMessagesDispatchMappedModel(nil, apiKey, "claude-sonnet-4-5-20250929"))
+		require.Equal(t, "gpt-5.4-mini", resolveOpenAIMessagesDispatchMappedModel(nil, apiKey, "claude-haiku-4-5-20251001"))
+	})
+
+	t.Run("returns_empty_for_non_claude_or_missing_group", func(t *testing.T) {
+		require.Empty(t, resolveOpenAIMessagesDispatchMappedModel(nil, nil, "claude-sonnet-4-5-20250929"))
+		require.Empty(t, resolveOpenAIMessagesDispatchMappedModel(nil, &service.APIKey{}, "claude-sonnet-4-5-20250929"))
+		require.Empty(t, resolveOpenAIMessagesDispatchMappedModel(nil, &service.APIKey{Group: &service.Group{}}, "gpt-5.4"))
+	})
+
+	t.Run("grok_group_maps_claude_cli_model_to_grok_default", func(t *testing.T) {
+		original := xai.RuntimeModelMappingOptions()
+		t.Cleanup(func() { xai.SetRuntimeModelMappingOptions(original) })
+		xai.SetRuntimeModelMappingOptions(xai.ModelMappingOptions{EnableCrossClientMap: true})
+		apiKey := &service.APIKey{
+			Group: &service.Group{
+				Platform: service.PlatformGrok,
+			},
+		}
+		require.Equal(t, "grok-4.6", resolveOpenAIMessagesDispatchMappedModel(nil, apiKey, "claude-sonnet-4-5"))
+		require.Empty(t, resolveOpenAIMessagesDispatchMappedModel(nil, apiKey, "grok"))
+	})
+
+	t.Run("does_not_fall_back_to_group_default_mapped_model", func(t *testing.T) {
+		apiKey := &service.APIKey{
+			Group: &service.Group{
+				DefaultMappedModel: "gpt-5.4",
+			},
+		}
+		require.Empty(t, resolveOpenAIMessagesDispatchMappedModel(nil, apiKey, "gpt-5.4"))
+		require.Equal(t, "gpt-5.3-codex", resolveOpenAIMessagesDispatchMappedModel(nil, apiKey, "claude-sonnet-4-5-20250929"))
 	})
 }
 

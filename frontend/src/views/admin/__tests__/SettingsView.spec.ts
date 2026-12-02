@@ -18,6 +18,12 @@ import zhLocale from "@/i18n/locales/zh";
 const {
   getSettings,
   updateSettings,
+  updateOpenAISettings,
+  getOpenAIModelListAccounts,
+  syncOpenAIModelList,
+  testOpenAIChatImageObjectStorage,
+  getOpenAIStreamRectifierAdaptiveStatus,
+  getOpenAIStreamRectifierAdaptiveModelStatuses,
   getWebSearchEmulationConfig,
   updateWebSearchEmulationConfig,
   getAdminApiKey,
@@ -102,6 +108,12 @@ vi.mock("@/api", () => ({
       getSettings,
       getOpenAISettings,
       updateSettings,
+      updateOpenAISettings,
+      getOpenAIModelListAccounts,
+      syncOpenAIModelList,
+      testOpenAIChatImageObjectStorage,
+      getOpenAIStreamRectifierAdaptiveStatus,
+      getOpenAIStreamRectifierAdaptiveModelStatuses,
       getWebSearchEmulationConfig,
       updateWebSearchEmulationConfig,
       getAdminApiKey,
@@ -208,6 +220,27 @@ vi.mock("vue-i18n", async () => {
     "admin.settings.wechatConnect.frontendRedirectUrlLabel": "前端回调地址",
     "admin.settings.wechatConnect.frontendRedirectUrlPlaceholder": "/auth/wechat/callback",
     "admin.settings.wechatConnect.frontendRedirectUrlHint": "通常用于前端路由回调地址，需与后端配置保持一致。",
+    "admin.settings.openaiUsageProbe.optionResponses": "responses（兼容旧行为）",
+    "admin.settings.openaiUsageProbe.optionWham": "WHAM（推荐）",
+    "admin.settings.openaiImageBackendModelMapping.addMapping": "添加映射",
+    "admin.settings.openaiImageBackendModelMapping.duplicateSource": "图片模型映射存在重复请求模型：{model}",
+    "admin.settings.openaiImageBackendModelMapping.presetImage15": "Image 1.5 → auto",
+    "admin.settings.openaiImageBackendModelMapping.presetImage2": "Image 2 → GPT-5.4",
+    "admin.settings.openaiImageBackendModelMapping.presetAllImages": "全部图片 → auto",
+    "admin.settings.openaiSectionTabs.tabListLabel": "OpenAI 配置分区",
+    "admin.settings.openaiSectionTabs.rectifier": "整流器",
+    "admin.settings.openaiSectionTabs.webCapability": "生图能力配置",
+    "admin.settings.openaiRectifier.statusSources.static": "静态配置",
+    "admin.settings.openaiRectifier.statusReasons.adaptiveDisabled": "动态整流未启用",
+    "common.delete": "删除",
+    "admin.settings.openaiChatImageObjectStorage.secretConfiguredPlaceholder": "密钥已配置，留空以保留当前值。",
+    "admin.settings.openaiChatImageObjectStorage.secretAccessKeyPlaceholder": "对象存储 Secret Access Key",
+    "admin.settings.openaiChatImageObjectStorage.urlStrategyPublic": "公开 URL",
+    "admin.settings.openaiChatImageObjectStorage.urlStrategyPresigned": "预签名 URL",
+    "admin.settings.openaiChatImageObjectStorage.testConnection": "测试连接",
+    "admin.settings.openaiChatImageObjectStorage.testing": "测试中...",
+    "admin.settings.openaiChatImageObjectStorage.testSucceeded": "对象存储连接测试成功",
+    "admin.settings.openaiChatImageObjectStorage.proxy": "代理",
     "admin.settings.authSourceDefaults.title": "认证来源默认值",
     "admin.settings.authSourceDefaults.description": "按注册来源配置新用户默认余额、并发、订阅与授权策略。",
     "admin.settings.authSourceDefaults.requireEmailLabel": "第三方注册强制补充邮箱",
@@ -1041,6 +1074,17 @@ describe("admin SettingsView regression guards", () => {
       enabled: false,
       providers: [],
     });
+    getOpenAIStreamRectifierAdaptiveModelStatuses.mockResolvedValue({
+      items: [],
+      global: {
+        ...baseAdaptiveStatus,
+        model: "all",
+        upstream_model: "all",
+      },
+      total: 0,
+      updated_at: baseAdaptiveStatus.updated_at,
+    });
+    getOpenAIStreamRectifierAdaptiveStatus.mockResolvedValue(baseAdaptiveStatus);
     getAdminApiKey.mockResolvedValue({
       exists: false,
       masked_key: "",
@@ -3737,8 +3781,7 @@ describe("admin SettingsView payment visible method controls", () => {
     const wrapper = mountView();
 
     await flushPromises();
-    await wrapper.find("form").trigger("submit.prevent");
-    await flushPromises();
+    await openImageObjectStorageTab(wrapper);
 
     expect(updateSettings).toHaveBeenCalledTimes(1);
     expect(updateSettings).toHaveBeenCalledWith(
@@ -4396,6 +4439,17 @@ describe("admin SettingsView wechat connect controls", () => {
       enabled: false,
       providers: [],
     });
+    getOpenAIStreamRectifierAdaptiveModelStatuses.mockResolvedValue({
+      items: [],
+      global: {
+        ...baseAdaptiveStatus,
+        model: "all",
+        upstream_model: "all",
+      },
+      total: 0,
+      updated_at: baseAdaptiveStatus.updated_at,
+    });
+    getOpenAIStreamRectifierAdaptiveStatus.mockResolvedValue(baseAdaptiveStatus);
     getAdminApiKey.mockResolvedValue({
       exists: false,
       masked_key: "",

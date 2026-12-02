@@ -567,6 +567,10 @@ gateway:
     # Max image requests waiting in this process when overflow_mode=wait, 0=unlimited
     # wait 模式当前进程允许排队等待的图片请求数，0=不限制
     max_waiting_requests: 100
+  # Enable OpenAI streaming first-token rectifier (streaming only)
+  # 启用 OpenAI 流式首 token 整流器（仅影响流式请求）
+  openai_stream_first_token_rectifier_enabled: true
+
   # SSE max line size in bytes (default: 500 MiB, including large inline 4K images)
   # SSE 单行最大字节数（默认 500 MiB，兼容含大尺寸 4K 图片的响应）
   max_line_size: 524288000

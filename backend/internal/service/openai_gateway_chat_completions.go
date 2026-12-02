@@ -200,6 +200,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	}
 	originalModel := chatReq.Model
 	clientStream := chatReq.Stream
+	ctx = s.EnsureOpenAIStreamFirstTokenRectifierContext(ctx, clientStream, 1, 1)
 
 	// 2. Resolve model mapping early so compat prompt_cache_key injection can
 	// derive a stable seed from the final upstream model family.
@@ -384,6 +385,10 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		upstreamCtx, cancelUpstream = context.WithCancel(upstreamCtx)
 	}
 	defer cancelUpstream()
+	upstreamCtx = s.ApplyOpenAIStreamResponseHeaderRectifierContext(upstreamCtx, clientStream)
+	if rectifier, ok := getOpenAIStreamFirstTokenRectifier(ctx); ok && clientStream {
+		s.logOpenAIStreamResponseHeaderRectifierEnabled(ctx, account, rectifier)
+	}
 	upstreamReq, err := s.buildUpstreamRequest(upstreamCtx, c, account, responsesBody, token, true, promptCacheKey, false)
 	releaseUpstreamCtx()
 	if err != nil {
@@ -923,6 +928,25 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 	if observer == nil {
 		observer = beginUpstreamResponseModelObservation(c)
 	}
+	rectifier, rectifierEnabled := getOpenAIStreamFirstTokenRectifier(ctx)
+	firstByteTracker := streamResponseTiming(resp, startTime)
+	startTime = firstByteTracker.start
+	var firstEventGate *firstEventGate
+	var firstEventCh <-chan time.Time
+	var firstEventStoppedCh <-chan struct{}
+	stopFirstEventGate := func() {
+		if firstEventGate != nil {
+			firstEventGate.Stop()
+		}
+	}
+	if rectifierEnabled && rectifier.FirstTokenTimeout > 0 {
+		firstEventGate = newFirstEventGate(rectifier.FirstTokenTimeout)
+		firstEventCh = firstEventGate.C()
+		firstEventStoppedCh = firstEventGate.Stopped()
+		s.logOpenAIStreamFirstTokenRectifierEnabled(ctx, account, rectifier)
+		defer stopFirstEventGate()
+		resp.Body = wrapReadCloserOnFirstByte(resp.Body, stopFirstEventGate)
+	}
 
 	scanner := s.newUpstreamSSEScanner(resp.Body)
 
@@ -1290,7 +1314,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		return missingTerminalErr()
 	}
 
-	// With keepalive: goroutine + channel + select
+	// With keepalive or first-token rectifier: goroutine + channel + select
 	type scanEvent struct {
 		line string
 		err  error
@@ -1389,6 +1413,17 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 				zap.Duration("interval", streamInterval),
 			)
 			return resultWithUsage(), fmt.Errorf("stream data interval timeout")
+
+		case <-firstEventCh:
+			if firstTokenMs != nil {
+				continue
+			}
+			_ = resp.Body.Close()
+			return nil, s.newOpenAIStreamFirstTokenRectifierTimeoutError(ctx, c, account, rectifier, "first_token")
+
+		case <-firstEventStoppedCh:
+			firstEventCh = nil
+			firstEventStoppedCh = nil
 
 		case <-keepaliveCh:
 			if clientDisconnected {

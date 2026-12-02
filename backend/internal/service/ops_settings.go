@@ -373,16 +373,17 @@ func defaultOpsAdvancedSettings() *OpsAdvancedSettings {
 		Aggregation: OpsAggregationSettings{
 			AggregationEnabled: false,
 		},
-		OpenAIAccountQuotaAutoPause:     OpsOpenAIAccountQuotaAutoPauseSettings{},
-		IgnoreCountTokensErrors:         true,  // count_tokens 404 是预期行为，默认忽略
-		IgnoreContextCanceled:           true,  // Default to true - client disconnects are not errors
-		IgnoreNoAvailableAccounts:       false, // Default to false - this is a real routing issue
-		IgnoreInvalidApiKeyErrors:       true,  // Legacy compatibility field; admission rejects are always excluded.
-		IgnoreInsufficientBalanceErrors: false, // 默认不忽略，余额不足可能需要关注
-		DisplayOpenAITokenStats:         false,
-		DisplayAlertEvents:              true,
-		AutoRefreshEnabled:              false,
-		AutoRefreshIntervalSec:          30,
+		OpenAIAccountQuotaAutoPause:         OpsOpenAIAccountQuotaAutoPauseSettings{},
+		IgnoreCountTokensErrors:             true,  // count_tokens 404 是预期行为，默认忽略
+		IgnoreContextCanceled:               true,  // Default to true - client disconnects are not errors
+		IgnoreNoAvailableAccounts:           false, // Default to false - this is a real routing issue
+		IgnoreInvalidApiKeyErrors:           true,  // Legacy compatibility field; admission rejects are always excluded.
+		IgnoreInsufficientBalanceErrors:     false, // 默认不忽略，余额不足可能需要关注
+		IgnoreOpenAIStreamRectifierTimeouts: true,  // 默认忽略整流器 exhausted 502，避免污染 SLA
+		DisplayOpenAITokenStats:             false,
+		DisplayAlertEvents:                  true,
+		AutoRefreshEnabled:                  false,
+		AutoRefreshIntervalSec:              30,
 	}
 }
 

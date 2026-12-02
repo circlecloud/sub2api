@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -54,17 +55,31 @@ const backendModeDBTimeout = 5 * time.Second
 
 // cachedGatewayForwardingSettings 缓存网关转发行为设置（进程内缓存，60s TTL）
 type cachedGatewayForwardingSettings struct {
-	openAITTFTMode                   string
-	fingerprintUnification           bool
-	metadataPassthrough              bool
-	cchSigning                       bool
-	claudeOAuthSystemPromptInjection bool
-	claudeOAuthSystemPrompt          string
-	claudeOAuthSystemPromptBlocks    string
-	anthropicCacheTTL1hInjection     bool
-	rewriteMessageCacheControl       bool
-	clientDatelineNormalization      bool
-	expiresAt                        int64 // unix nano
+	openAIResponsesDeveloperPrefixModels    []string
+	openAIExcel                             OpenAIExcelSettings
+	openAITTFTMode                          string
+	fingerprintUnification                  bool
+	metadataPassthrough                     bool
+	cchSigning                              bool
+	claudeOAuthSystemPromptInjection        bool
+	claudeOAuthSystemPrompt                 string
+	claudeOAuthSystemPromptBlocks           string
+	anthropicCacheTTL1hInjection            bool
+	rewriteMessageCacheControl              bool
+	clientDatelineNormalization             bool
+	openAIStreamRectifier                   bool
+	openAIStreamResponseHeaderRectifier     bool
+	openAIStreamFirstTokenRectifier         bool
+	openAIStreamRectifierAdaptive           bool
+	openAIStreamRectifierAdaptiveSettings   OpenAIStreamRectifierAdaptiveSettings
+	openAIStreamResponseHeaderTimeouts      []int
+	openAIStreamFirstTokenRectifierTimeouts []int
+	openAIImageStreamKeepaliveEnabled       bool
+	openAIImageStreamKeepaliveInterval      int
+	openAILoginImageRequestCooldownSeconds  int
+	openAIStickySessionNoSlotAction         string
+	openAISessionScheduling                 OpenAISessionSchedulingSettings
+	expiresAt                               int64 // unix nano
 }
 
 var gatewayForwardingCache atomic.Value // *cachedGatewayForwardingSettings
@@ -121,6 +136,11 @@ var openAIWarmPoolSF singleflight.Group
 const openAIWarmPoolCacheTTL = 60 * time.Second
 const openAIWarmPoolErrorTTL = 5 * time.Second
 const openAIWarmPoolDBTimeout = 5 * time.Second
+
+var (
+	defaultOpenAIResponseHeaderRectifierTimeouts = []int{8, 10, 12}
+	defaultOpenAIFirstTokenRectifierTimeouts     = []int{5, 8, 10}
+)
 
 // cachedAntigravityUserAgentVersion 缓存 Antigravity UA 版本号（进程内缓存，60s TTL）
 type cachedAntigravityUserAgentVersion struct {
@@ -904,7 +924,75 @@ func (s *SettingService) IsAnthropicCacheTTL1hInjectionEnabled(ctx context.Conte
 	return s.getGatewayForwardingSettings(ctx).anthropicCacheTTL1hInjection
 }
 
-func (s *SettingService) getGatewayForwardingSettingsCached(ctx context.Context) gatewayForwardingSettingsResult {
+func (s *SettingService) IsOpenAIStreamRectifierEnabled(ctx context.Context) bool {
+	return s.getGatewayForwardingSettings(ctx).openAIStreamRectifier
+}
+
+func (s *SettingService) IsOpenAIStreamRectifierAdaptiveEnabled(ctx context.Context) bool {
+	return s.getGatewayForwardingSettings(ctx).openAIStreamRectifierAdaptive
+}
+
+func (s *SettingService) GetOpenAIStreamRectifierAdaptiveSettings(ctx context.Context) OpenAIStreamRectifierAdaptiveSettings {
+	return NormalizeOpenAIStreamRectifierAdaptiveSettings(s.getGatewayForwardingSettings(ctx).openAIStreamRectifierAdaptiveSettings)
+}
+
+func (s *SettingService) GetOpenAIStreamRectifierPhaseEnabled(ctx context.Context) (responseHeaderEnabled, firstTokenEnabled bool) {
+	settings := s.getGatewayForwardingSettings(ctx)
+	return settings.openAIStreamResponseHeaderRectifier, settings.openAIStreamFirstTokenRectifier
+}
+
+func (s *SettingService) GetOpenAIStreamRectifierTimeouts(ctx context.Context) (responseHeaderTimeouts, firstTokenTimeouts []int) {
+	settings := s.getGatewayForwardingSettings(ctx)
+	return cloneIntSlice(settings.openAIStreamResponseHeaderTimeouts), cloneIntSlice(settings.openAIStreamFirstTokenRectifierTimeouts)
+}
+
+func (s *SettingService) GetOpenAISessionSchedulingSettings(ctx context.Context) OpenAISessionSchedulingSettings {
+	if s == nil {
+		return DefaultOpenAISessionSchedulingSettings()
+	}
+	settings := s.getGatewayForwardingSettings(ctx)
+	if settings.openAISessionScheduling.Validate() != nil {
+		return DefaultOpenAISessionSchedulingSettings()
+	}
+	return settings.openAISessionScheduling
+}
+
+func (s *SettingService) GetOpenAIStickySessionNoSlotAction(ctx context.Context) string {
+	return NormalizeOpenAIStickySessionNoSlotAction(s.getGatewayForwardingSettings(ctx).openAIStickySessionNoSlotAction)
+}
+
+func (s *SettingService) getGatewayForwardingSettings(ctx context.Context) cachedGatewayForwardingSettings {
+	var cfg *config.Config
+	if s != nil {
+		cfg = s.cfg
+	}
+	adaptiveDefaults := defaultOpenAIStreamRectifierAdaptiveSettingsFromConfig(cfg)
+	defaults := cachedGatewayForwardingSettings{
+		openAIResponsesDeveloperPrefixModels:    DefaultOpenAIResponsesDeveloperPrefixModels(),
+		openAIExcel:                             defaultOpenAIExcelSettings(),
+		openAITTFTMode:                          OpenAITTFTModeSemantic,
+		fingerprintUnification:                  true,
+		metadataPassthrough:                     false,
+		cchSigning:                              false,
+		claudeOAuthSystemPromptInjection:        true,
+		anthropicCacheTTL1hInjection:            false,
+		rewriteMessageCacheControl:              s.defaultRewriteMessageCacheControl(),
+		clientDatelineNormalization:             true,
+		openAIStreamRectifier:                   defaultOpenAIStreamRectifierEnabledFromConfig(cfg),
+		openAIStreamResponseHeaderRectifier:     defaultOpenAIStreamResponseHeaderRectifierEnabledFromConfig(cfg),
+		openAIStreamFirstTokenRectifier:         defaultOpenAIStreamFirstTokenRectifierEnabledFromConfig(cfg),
+		openAIStreamRectifierAdaptive:           defaultOpenAIStreamRectifierAdaptiveEnabledFromConfig(cfg),
+		openAIStreamRectifierAdaptiveSettings:   adaptiveDefaults,
+		openAIStreamResponseHeaderTimeouts:      defaultOpenAIResponseHeaderRectifierTimeoutsFromConfig(cfg),
+		openAIStreamFirstTokenRectifierTimeouts: defaultOpenAIFirstTokenRectifierTimeoutsFromConfig(cfg),
+		openAIImageStreamKeepaliveEnabled:       defaultOpenAIImageStreamKeepaliveEnabledFromConfig(cfg),
+		openAIImageStreamKeepaliveInterval:      defaultOpenAIImageStreamKeepaliveIntervalFromConfig(cfg),
+		openAILoginImageRequestCooldownSeconds:  defaultOpenAILoginImageRequestCooldownSeconds(),
+		openAIStickySessionNoSlotAction:         defaultOpenAIStickySessionNoSlotActionFromConfig(cfg),
+	}
+	if s == nil || s.settingRepo == nil {
+		return defaults
+	}
 	if cached, ok := gatewayForwardingCache.Load().(*cachedGatewayForwardingSettings); ok && cached != nil {
 		if time.Now().UnixNano() < cached.expiresAt {
 			return *cached
@@ -974,18 +1062,68 @@ func (s *SettingService) GetOpenAIResponsesDeveloperPrefixModels(ctx context.Con
 				break
 			}
 		}
-		mp := values[SettingKeyEnableMetadataPassthrough] == "true"
-		cch := values[SettingKeyEnableCCHSigning] == "true"
-		systemPromptInjection := true
-		if v, ok := values[SettingKeyEnableClaudeOAuthSystemPromptInjection]; ok && v != "" {
-			systemPromptInjection = v == "true"
+		settings = s.getGatewayForwardingSettings(ctx)
+	}
+	return append([]string{}, settings.openAIResponsesDeveloperPrefixModels...)
+}
+
+// GetOpenAITTFTMode 返回 Responses first_token_ms 的统计口径。
+func (s *SettingService) GetOpenAITTFTMode(ctx context.Context) string {
+	return s.getGatewayForwardingSettings(ctx).openAITTFTMode
+}
+
+func cloneIntSlice(values []int) []int {
+	if len(values) == 0 {
+		return nil
+	}
+	cloned := make([]int, len(values))
+	copy(cloned, values)
+	return cloned
+}
+
+func cloneInt64Slice(values []int64) []int64 {
+	if len(values) == 0 {
+		return nil
+	}
+	cloned := make([]int64, len(values))
+	copy(cloned, values)
+	return cloned
+}
+
+func sanitizePositiveIntSlice(values []int) []int {
+	if len(values) == 0 {
+		return nil
+	}
+	result := make([]int, 0, len(values))
+	for _, value := range values {
+		if value <= 0 {
+			continue
 		}
-		systemPrompt := values[SettingKeyClaudeOAuthSystemPrompt]
-		systemPromptBlocks := values[SettingKeyClaudeOAuthSystemPromptBlocks]
-		cacheTTL1h := values[SettingKeyEnableAnthropicCacheTTL1hInjection] == "true"
-		rewriteMessageCacheControl := s.defaultRewriteMessageCacheControl()
-		if v, ok := values[SettingKeyRewriteMessageCacheControl]; ok && v != "" {
-			rewriteMessageCacheControl = v == "true"
+		result = append(result, value)
+	}
+	if len(result) == 0 {
+		return nil
+	}
+	sort.Ints(result)
+	return result
+}
+
+func normalizeOpenAIStreamRectifierTimeouts(values, fallback []int) []int {
+	if sanitized := sanitizePositiveIntSlice(values); len(sanitized) > 0 {
+		return sanitized
+	}
+	return sanitizePositiveIntSlice(fallback)
+}
+
+func normalizePositiveInt64Slice(values []int64) []int64 {
+	if len(values) == 0 {
+		return nil
+	}
+	seen := make(map[int64]struct{}, len(values))
+	result := make([]int64, 0, len(values))
+	for _, value := range values {
+		if value <= 0 {
+			continue
 		}
 		if _, ok := seen[value]; ok {
 			continue
@@ -996,20 +1134,40 @@ func (s *SettingService) GetOpenAIResponsesDeveloperPrefixModels(ctx context.Con
 	if len(result) == 0 {
 		return nil
 	}
-	return gatewayForwardingSettingsResult{fp: true, claudeOAuthSystemPromptInjection: true, clientDatelineNormalization: true}
+	sort.Slice(result, func(i, j int) bool { return result[i] < result[j] })
+	return result
 }
 
-// GetOpenAITTFTMode 返回 Responses first_token_ms 的统计口径。
-func (s *SettingService) GetOpenAITTFTMode(ctx context.Context) string {
-	return s.getGatewayForwardingSettingsCached(ctx).openAITTFTMode
+func encodePositiveInt64CSV(values []int64) string {
+	normalized := normalizePositiveInt64Slice(values)
+	if len(normalized) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(normalized))
+	for _, value := range normalized {
+		parts = append(parts, strconv.FormatInt(value, 10))
+	}
+	return strings.Join(parts, ",")
 }
 
-// GetGatewayForwardingSettings returns cached gateway forwarding settings.
-// Uses in-process atomic.Value cache with 60s TTL, zero-lock hot path.
-// Returns (fingerprintUnification, metadataPassthrough, cchSigning).
-func (s *SettingService) GetGatewayForwardingSettings(ctx context.Context) (fingerprintUnification, metadataPassthrough, cchSigning bool) {
-	result := s.getGatewayForwardingSettingsCached(ctx)
-	return result.fp, result.mp, result.cch
+func parsePositiveInt64CSV(raw string) []int64 {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	values := make([]int64, 0, len(parts))
+	for _, part := range parts {
+		value := strings.TrimSpace(part)
+		if value == "" {
+			continue
+		}
+		parsed, err := strconv.ParseInt(value, 10, 64)
+		if err != nil || parsed <= 0 {
+			continue
+		}
+		values = append(values, parsed)
+	}
+	return normalizePositiveInt64Slice(values)
 }
 
 func defaultOpenAIStreamRectifierEnabledFromConfig(cfg *config.Config) bool {
