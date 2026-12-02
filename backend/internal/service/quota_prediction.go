@@ -385,6 +385,16 @@ func quotaCycleStart(c *QuotaPredictionCycle) time.Time {
 	return time.Time{}
 }
 
+func (s *QuotaPredictionService) readInterval(ctx context.Context, target QuotaPredictionTarget, start, end time.Time) (*usagestats.AccountStats, error) {
+	if target.IntervalReader != nil {
+		return target.IntervalReader(ctx, target.LedgerAccountID, start, end)
+	}
+	if s.reader == nil {
+		return nil, nil
+	}
+	return s.reader.GetAccountUsagePredictionInterval(ctx, target.LedgerAccountID, start, end)
+}
+
 func (s *QuotaPredictionService) actual(ctx context.Context, target QuotaPredictionTarget, start, end time.Time, minutes int, used float64) *QuotaPredictionSnapshot {
 	_, valid := quotaWindowDuration(minutes)
 	if !valid || start.IsZero() || !start.Before(end) {

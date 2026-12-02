@@ -1867,15 +1867,20 @@ export interface UsageProgress {
   remaining_requests?: number | null
 }
 
-// Antigravity 单个模型的配额信息
+// Antigravity 上游真实周期额度桶
 export interface AntigravityQuotaWindow {
-  window: string // '5h' or 'weekly'
+  window: string // '5h', 'weekly', or an upstream window name
   utilization: number // 0-100
   resets_at: string | null
+  bucket_id?: string // 完整上游桶身份，用于隔离预测和历史
+  window_minutes?: number
+  utilization_sampled_at?: string
+  window_stats?: WindowStats | null
+  prediction?: UsageProgress['prediction']
 }
 
 export interface AntigravityQuotaGroup {
-  key: string // bucket prefix: 'gemini' or '3p' (Claude and GPT)
+  key: string // bucket prefix: 'gemini', 'gemini-argon*', 'gemini-4-argon*', or '3p' (Claude and GPT)
   name: string
   description?: string
   windows: AntigravityQuotaWindow[]

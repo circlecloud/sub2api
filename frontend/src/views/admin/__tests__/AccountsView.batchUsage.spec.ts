@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
+import { KeepAlive, defineComponent, h, ref, type Component } from 'vue'
 import { useGoogleSettingsStore } from '@/stores/googleSettings'
 
 import AccountsView from '../AccountsView.vue'
@@ -11,6 +12,7 @@ import EditAccountModal from '@/components/account/EditAccountModal.vue'
 import AccountCapacityCell from '@/components/account/AccountCapacityCell.vue'
 import AccountIntelligenceTestModal from '@/components/admin/account/AccountIntelligenceTestModal.vue'
 import { observeIntelligence, testIntelligence, cancelIntelligence } from '@/api/admin/accounts'
+import { getGoogleSettings, getOpenAISettings, updateGoogleSettings, type GoogleSettings } from '@/api/admin/settings'
 
 vi.mock('@/api/admin/accounts', async () => ({ ...await vi.importActual('@/api/admin/accounts'), getById, observeIntelligence: vi.fn(), testIntelligence: vi.fn(), cancelIntelligence: vi.fn() }))
 vi.mock('@/api/admin/settings', async () => ({ ...await vi.importActual('@/api/admin/settings'), getOpenAISettings: vi.fn(), getGoogleSettings: vi.fn(), updateGoogleSettings: vi.fn() }))

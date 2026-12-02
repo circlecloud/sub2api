@@ -382,6 +382,7 @@
           </template>
           <template #cell-usage_7d_remaining="{ row }">
             <AccountUsageCell
+              :class="{ 'antigravity-usage-cell': row.platform === 'antigravity' && row.type === 'oauth' }"
               :account="row"
               :today-stats="todayStatsByAccountId[String(row.id)] ?? null"
               :today-stats-loading="todayStatsLoading"
@@ -765,6 +766,8 @@ const { t } = useI18n()
 const appStore = useAppStore()
 const authStore = useAuthStore()
 const googleSettingsStore = useGoogleSettingsStore()
+const antigravityHiddenQuotaWindows = computed(() => googleSettingsStore.loadState === 'error'
+  ? [] : googleSettingsStore.settings?.antigravity_hidden_quota_windows ?? [])
 const antigravityQuotaTagPrefixes = computed(() => googleSettingsStore.loadState === 'error'
   ? [] : googleSettingsStore.settings?.antigravity_quota_tag_prefixes ?? [])
 const loadGoogleUsageDisplaySettings = () => {

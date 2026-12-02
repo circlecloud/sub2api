@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
+import { reactive } from 'vue'
 import AccountUsageCell from '../AccountUsageCell.vue'
 import zhLocale from '@/i18n/locales/zh'
 import enLocale from '@/i18n/locales/en'
@@ -432,10 +433,29 @@ describe('AccountUsageCell', () => {
       expect(tracks).toHaveLength(rows)
       for (const track of tracks) {
         expect(track.classes()).toEqual(['h-1.5', 'w-16', 'animate-pulse', 'rounded-full', 'bg-gray-200', 'dark:bg-gray-700'])
+        expect(track.element.parentElement?.className).toBe(platform === 'antigravity' ? 'flex h-5 items-center gap-1' : 'flex items-center gap-1')
+        expect(track.element.previousElementSibling?.className).toBe(`${platform === 'antigravity' ? 'h-5' : 'h-3'} w-[44px] animate-pulse rounded bg-gray-200 dark:bg-gray-700`)
         expect(track.element.nextElementSibling?.className).toBe('h-3 w-[32px] animate-pulse rounded bg-gray-200 dark:bg-gray-700')
       }
       if (platform === 'openai' && type === 'web') {
         expect(wrapper.find('[class~="h-3"][class~="w-8"]').exists()).toBe(true)
+      }
+      if (platform === 'antigravity') {
+        const skeleton = wrapper.get('[data-testid="antigravity-usage-skeleton"]')
+        expect(skeleton.classes()).toEqual(['space-y-1'])
+        expect([...skeleton.element.children].map(row => row.getAttribute('data-testid'))).toEqual([
+          'antigravity-model-skeleton', 'antigravity-model-skeleton', 'antigravity-stats-skeleton',
+          'antigravity-model-skeleton', 'antigravity-model-skeleton', 'antigravity-model-skeleton', 'antigravity-stats-skeleton'
+        ])
+        const stats = skeleton.findAll('[data-testid="antigravity-stats-skeleton"]')
+        expect(stats).toHaveLength(2)
+        for (const row of stats) {
+          expect(row.get(':scope > div').classes()).toEqual(expect.arrayContaining(['w-[44px]', 'h-[calc(1lh+0.25rem)]', 'animate-pulse']))
+          const metrics = row.findAll('[class~="gap-1.5"] > div')
+          expect(metrics).toHaveLength(4)
+          expect(metrics.every(metric => metric.classes().includes('h-[calc(1lh+0.25rem)]'))).toBe(true)
+        }
+        expect(skeleton.text()).toBe('')
       }
       expect(getUsage).not.toHaveBeenCalled()
       expect(refreshOpenAIQuota).not.toHaveBeenCalled()

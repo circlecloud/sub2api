@@ -100,7 +100,20 @@ func (f *AntigravityQuotaFetcher) FetchQuota(ctx context.Context, account *Accou
 	if summary, err := client.RetrieveUserQuotaSummaryFromURL(ctx, baseURL, accessToken, projectID); err != nil {
 		slog.Warn("failed to fetch antigravity quota summary", "account_id", account.ID, "error", err)
 	} else {
+		// Preserve every weekly identity, including non-displayable ratios: these
+		// buckets may still share quota with a displayed family.
+		attribution := antigravityAttributionConfigurationFromSummary(summary)
+		usageInfo.antigravityAttributionConfig = &attribution
 		usageInfo.AntigravityQuotaGroups = buildAntigravityQuotaGroups(summary)
+		// Record the actual summary observation, never the lifetime of a cache entry.
+		sampledAt := time.Now().UTC()
+		for _, group := range usageInfo.AntigravityQuotaGroups {
+			for _, window := range group.Windows {
+				if !window.sampleInvalid && validQuotaPercent(window.Utilization) {
+					window.UtilizationSampledAt = &sampledAt
+				}
+			}
+		}
 	}
 
 	return &QuotaResult{
@@ -272,7 +285,17 @@ func buildAntigravityQuotaGroups(summary *antigravity.QuotaSummaryResponse) []*A
 			if used < 0 {
 				used = 0
 			}
-			window := &AntigravityQuotaWindow{Window: bucket.Window, Utilization: used}
+			window := &AntigravityQuotaWindow{Window: bucket.Window, Utilization: used, BucketID: bucket.BucketID, sampleInvalid: *bucket.RemainingFraction < 0 || *bucket.RemainingFraction > 1}
+			minutes := 0
+			switch bucket.Window {
+			case "5h":
+				minutes = 300
+			case "weekly":
+				minutes = 10080
+			}
+			if minutes > 0 {
+				window.WindowMinutes = &minutes
+			}
 			if bucket.ResetTime != "" {
 				if resetAt, err := time.Parse(time.RFC3339, bucket.ResetTime); err == nil {
 					window.ResetsAt = &resetAt
@@ -291,7 +314,9 @@ func buildAntigravityQuotaGroups(summary *antigravity.QuotaSummaryResponse) []*A
 			}
 			return oi < oj
 		})
-		groups = append(groups, out)
+		if len(out.Windows) > 0 {
+			groups = append(groups, out)
+		}
 	}
 	return groups
 }

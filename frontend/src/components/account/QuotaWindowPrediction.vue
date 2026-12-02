@@ -57,6 +57,7 @@
       >{{ resetTime(entry.ended_at) }}</time>
     </div>
   </div>
+  <slot v-if="!currentEstimate && !latestHistory" name="empty" />
 </template>
 
 <script setup lang="ts">
@@ -178,6 +179,10 @@ const history = computed(() => {
   }).sort((a, b) => Date.parse(b.ended_at) - Date.parse(a.ended_at)).slice(0, 10)
     .map(entry => ({ ...entry, snapshot: validHistorySnapshot(entry) ? entry.snapshot : null }))
 })
+const historyStatsLabel = (entry: QuotaPredictionReset) => t(
+  props.respectHistoryStatsStale && entry.stats_stale && !entry.stats_unavailable
+    ? 'admin.accounts.usageWindow.predictionStatsStale' : 'admin.accounts.usageWindow.predictionStatsUnavailable'
+)
 const latestHistory = computed(() => history.value[0])
 const expandableHistory = computed(() => currentEstimate.value ? history.value : history.value.slice(1))
 const historyTitle = (entry: QuotaPredictionReset) => {
