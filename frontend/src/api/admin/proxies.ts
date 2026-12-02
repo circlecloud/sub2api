@@ -12,7 +12,15 @@ import type {
   UpdateProxyRequest,
   PaginatedResponse,
   AdminDataPayload,
-  AdminDataImportResult
+  AdminDataImportResult,
+  ProxyPoolObservabilitySnapshot,
+  ProxyPoolObservabilityMemberPage,
+  ProxyPoolObservabilityMemberQuery,
+  ProxyPoolObservabilityLogPage,
+  ProxyPoolObservabilityMemberDetail,
+  ProxyPoolMemberGeo,
+  ProxyTestResult,
+  FetchOptions
 } from '@/types'
 
 function assertProxyArray(value: unknown): asserts value is Proxy[] {
@@ -197,6 +205,63 @@ export async function getProxyAccounts(id: number): Promise<ProxyAccountSummary[
   return data
 }
 
+export async function getPoolObservability(
+  proxyId: number,
+  options?: FetchOptions
+): Promise<ProxyPoolObservabilitySnapshot> {
+  const { data } = await apiClient.get<ProxyPoolObservabilitySnapshot>(
+    `/admin/proxies/${proxyId}/pool-observability`,
+    { signal: options?.signal }
+  )
+  return data
+}
+
+export async function listPoolObservabilityMembers(
+  proxyId: number,
+  params: ProxyPoolObservabilityMemberQuery = {},
+  options?: FetchOptions
+): Promise<ProxyPoolObservabilityMemberPage> {
+  const { data } = await apiClient.get<ProxyPoolObservabilityMemberPage>(
+    `/admin/proxies/${proxyId}/pool-observability/members`,
+    {
+      params,
+      signal: options?.signal
+    }
+  )
+  return data
+}
+
+export async function getPoolObservabilityLogs(
+  proxyId: number,
+  limit?: number,
+  options?: FetchOptions
+): Promise<ProxyPoolObservabilityLogPage> {
+  const { data } = await apiClient.get<ProxyPoolObservabilityLogPage>(
+    `/admin/proxies/${proxyId}/pool-observability/logs`,
+    {
+      params: typeof limit === 'number' ? { limit } : undefined,
+      signal: options?.signal
+    }
+  )
+  return data
+}
+
+export async function getPoolObservabilityMemberDetail(
+  proxyId: number,
+  memberId: number,
+  limit?: number,
+  options?: FetchOptions
+): Promise<ProxyPoolObservabilityMemberDetail> {
+  const { data } = await apiClient.get<ProxyPoolObservabilityMemberDetail>(
+    `/admin/proxies/${proxyId}/pool-observability/members/${memberId}`,
+    {
+      params: typeof limit === 'number' ? { limit } : undefined,
+      signal: options?.signal
+    }
+  )
+  return data
+}
+
 /**
  * Batch create proxies
  * @param proxies - Array of proxy data to create
@@ -278,6 +343,10 @@ export const proxiesAPI = {
   checkProxyQuality,
   getStats,
   getProxyAccounts,
+  getPoolObservability,
+  listPoolObservabilityMembers,
+  getPoolObservabilityLogs,
+  getPoolObservabilityMemberDetail,
   batchCreate,
   batchDelete,
   exportData,

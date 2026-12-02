@@ -116,3 +116,238 @@ func TestReplaceProxyPoolMembersOnlySoftDeletesMissingMembers(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
+
+func TestProxyPoolMemberRepositoryCountMembersByProxyID(t *testing.T) {
+	t.Parallel()
+
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	now := time.Date(2026, 6, 29, 12, 0, 0, 0, time.UTC)
+	repo := &proxyPoolMemberRepository{db: db}
+	mock.ExpectQuery("SELECT\\s+COUNT\\(\\*\\).+last_error IS NULL.+enabled_count.+status != \\$3 OR enabled = false.+disabled_count.+FROM proxy_pool_members").
+		WithArgs(int64(9), now, service.ProxyPoolMemberStatusActive).
+		WillReturnRows(sqlmock.NewRows([]string{"total", "enabled_count", "disabled_count"}).AddRow(int64(10), int64(7), int64(3)))
+
+	counts, err := repo.CountMembersByProxyID(context.Background(), 9, now)
+	require.NoError(t, err)
+	require.Equal(t, service.ProxyPoolMemberCounts{Total: 10, Enabled: 7, Available: 7, Disabled: 3, Inactive: 3}, counts)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestProxyPoolMemberRepositoryListMembersByProxyIDPageUsesLimitOffset(t *testing.T) {
+	t.Parallel()
+
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	now := time.Date(2026, 6, 29, 12, 0, 0, 0, time.UTC)
+	repo := &proxyPoolMemberRepository{db: db}
+	mock.ExpectQuery("SELECT COUNT\\(\\*\\).+FROM proxy_pool_members.+normalized_url ILIKE").
+		WithArgs(int64(9), service.ProxyPoolMemberStatusActive, now, "%jp%").
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(int64(1)))
+	mock.ExpectQuery("SELECT id, proxy_id, raw_url.+FROM proxy_pool_members.+ORDER BY disabled_until DESC NULLS LAST, id DESC.+LIMIT \\$5 OFFSET \\$6").
+		WithArgs(int64(9), service.ProxyPoolMemberStatusActive, now, "%jp%", 50, 50).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "proxy_id", "raw_url", "normalized_url", "scheme", "name", "status", "enabled", "weight", "priority", "sort_order", "latency_ms", "last_error", "last_checked_at", "disabled_until", "success_count", "failure_count", "consecutive_failures", "created_at", "updated_at", "deleted_at"}).
+			AddRow(int64(11), int64(9), "socks5h://jp.example:1080", "socks5h://jp.example:1080", "socks5h", "jp", service.ProxyPoolMemberStatusActive, true, 1, 0, 0, nil, nil, nil, nil, int64(0), int64(0), 0, now, now, nil))
+
+	members, total, err := repo.ListMembersByProxyIDPage(context.Background(), service.ProxyPoolMemberPageQuery{PoolID: 9, Now: now, Page: 2, PageSize: 50, Status: "available", Search: "jp", SortBy: "disabled_until", SortOrder: "desc"})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), total)
+	require.Len(t, members, 1)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestProxyPoolMemberRepositoryListMembersByProxyIDPageAllUsesOnlyReferencedArgs(t *testing.T) {
+	t.Parallel()
+
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	now := time.Date(2026, 6, 29, 12, 0, 0, 0, time.UTC)
+	repo := &proxyPoolMemberRepository{db: db}
+	mock.ExpectQuery("SELECT COUNT\\(\\*\\).+FROM proxy_pool_members WHERE proxy_id = \\$1 AND deleted_at IS NULL").
+		WithArgs(int64(9)).
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(int64(0)))
+	mock.ExpectQuery("FROM proxy_pool_members WHERE proxy_id = \\$1 AND deleted_at IS NULL.+ORDER BY id ASC.+LIMIT \\$2 OFFSET \\$3").
+		WithArgs(int64(9), 20, 0).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "proxy_id", "raw_url", "normalized_url", "scheme", "name", "status", "enabled", "weight", "priority", "sort_order", "latency_ms", "last_error", "last_checked_at", "disabled_until", "success_count", "failure_count", "consecutive_failures", "created_at", "updated_at", "deleted_at"}))
+
+	_, _, err = repo.ListMembersByProxyIDPage(context.Background(), service.ProxyPoolMemberPageQuery{PoolID: 9, Now: now, Page: 1, PageSize: 20, Status: "all"})
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestProxyPoolMemberRepositoryListMembersByProxyIDPageRuntimeIDsUseContiguousArgs(t *testing.T) {
+	t.Parallel()
+
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	now := time.Date(2026, 6, 29, 12, 0, 0, 0, time.UTC)
+	repo := &proxyPoolMemberRepository{db: db}
+	mock.ExpectQuery("SELECT COUNT\\(\\*\\).+FROM proxy_pool_members.+id = ANY\\(\\$2::bigint\\[\\]\\)").
+		WithArgs(int64(9), sqlmock.AnyArg()).
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(int64(1)))
+	mock.ExpectQuery("SELECT id, proxy_id, raw_url.+FROM proxy_pool_members.+id = ANY\\(\\$2::bigint\\[\\]\\).+ORDER BY id ASC.+LIMIT \\$3 OFFSET \\$4").
+		WithArgs(int64(9), sqlmock.AnyArg(), 20, 0).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "proxy_id", "raw_url", "normalized_url", "scheme", "name", "status", "enabled", "weight", "priority", "sort_order", "latency_ms", "last_error", "last_checked_at", "disabled_until", "success_count", "failure_count", "consecutive_failures", "created_at", "updated_at", "deleted_at"}))
+
+	_, _, err = repo.ListMembersByProxyIDPage(context.Background(), service.ProxyPoolMemberPageQuery{PoolID: 9, Now: now, Page: 1, PageSize: 20, Status: "limited", MemberIDs: []int64{101}})
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestProxyPoolMemberRepositoryListMembersByProxyIDPageFiltersIncludeAndExcludeMemberIDs(t *testing.T) {
+	t.Parallel()
+
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	now := time.Date(2026, 6, 29, 12, 0, 0, 0, time.UTC)
+	repo := &proxyPoolMemberRepository{db: db}
+	mock.ExpectQuery("SELECT COUNT\\(\\*\\).+FROM proxy_pool_members.+status = \\$2.+enabled = true.+id = ANY\\(\\$4::bigint\\[\\]\\).+NOT \\(id = ANY\\(\\$5::bigint\\[\\]\\)\\)").
+		WithArgs(int64(9), service.ProxyPoolMemberStatusActive, now, sqlmock.AnyArg(), sqlmock.AnyArg()).
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(int64(2)))
+	mock.ExpectQuery("SELECT id, proxy_id, raw_url.+FROM proxy_pool_members.+status = \\$2.+enabled = true.+id = ANY\\(\\$4::bigint\\[\\]\\).+NOT \\(id = ANY\\(\\$5::bigint\\[\\]\\)\\).+ORDER BY id ASC.+LIMIT \\$6 OFFSET \\$7").
+		WithArgs(int64(9), service.ProxyPoolMemberStatusActive, now, sqlmock.AnyArg(), sqlmock.AnyArg(), 1, 1).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "proxy_id", "raw_url", "normalized_url", "scheme", "name", "status", "enabled", "weight", "priority", "sort_order", "latency_ms", "last_error", "last_checked_at", "disabled_until", "success_count", "failure_count", "consecutive_failures", "created_at", "updated_at", "deleted_at"}).
+			AddRow(int64(103), int64(9), "socks5h://b.example:1080", "socks5h://b.example:1080", "socks5h", "b", service.ProxyPoolMemberStatusActive, true, 1, 0, 0, nil, nil, nil, nil, int64(0), int64(0), 0, now, now, nil))
+
+	members, total, err := repo.ListMembersByProxyIDPage(context.Background(), service.ProxyPoolMemberPageQuery{PoolID: 9, Now: now, Page: 2, PageSize: 1, Status: "in_use", MemberIDs: []int64{101, 103, 104}, ExcludeMemberIDs: []int64{104}})
+	require.NoError(t, err)
+	require.Equal(t, int64(2), total)
+	require.Len(t, members, 1)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestProxyPoolMemberRepositoryListMembersByProxyIDPageSupportsLastCheckedAtSort(t *testing.T) {
+	t.Parallel()
+
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	now := time.Date(2026, 6, 29, 12, 0, 0, 0, time.UTC)
+	repo := &proxyPoolMemberRepository{db: db}
+	mock.ExpectQuery("SELECT COUNT\\(\\*\\).+FROM proxy_pool_members").
+		WithArgs(int64(9)).
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(int64(0)))
+	mock.ExpectQuery("ORDER BY last_checked_at DESC NULLS LAST, id DESC.+LIMIT \\$2 OFFSET \\$3").
+		WithArgs(int64(9), 20, 0).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "proxy_id", "raw_url", "normalized_url", "scheme", "name", "status", "enabled", "weight", "priority", "sort_order", "latency_ms", "last_error", "last_checked_at", "disabled_until", "success_count", "failure_count", "consecutive_failures", "created_at", "updated_at", "deleted_at"}))
+
+	_, _, err = repo.ListMembersByProxyIDPage(context.Background(), service.ProxyPoolMemberPageQuery{PoolID: 9, Now: now, Page: 1, PageSize: 20, Status: "all", SortBy: "last_checked_at", SortOrder: "desc"})
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestProxyPoolMemberRepositoryListMembersByProxyIDPageSupportsLatencyMSSort(t *testing.T) {
+	t.Parallel()
+
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	now := time.Date(2026, 6, 29, 12, 0, 0, 0, time.UTC)
+	repo := &proxyPoolMemberRepository{db: db}
+	mock.ExpectQuery("SELECT COUNT\\(\\*\\).+FROM proxy_pool_members").
+		WithArgs(int64(9)).
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(int64(0)))
+	mock.ExpectQuery("ORDER BY latency_ms ASC NULLS LAST, id ASC.+LIMIT \\$2 OFFSET \\$3").
+		WithArgs(int64(9), 20, 0).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "proxy_id", "raw_url", "normalized_url", "scheme", "name", "status", "enabled", "weight", "priority", "sort_order", "latency_ms", "last_error", "last_checked_at", "disabled_until", "success_count", "failure_count", "consecutive_failures", "created_at", "updated_at", "deleted_at"}))
+
+	_, _, err = repo.ListMembersByProxyIDPage(context.Background(), service.ProxyPoolMemberPageQuery{PoolID: 9, Now: now, Page: 1, PageSize: 20, Status: "all", SortBy: "latency_ms", SortOrder: "asc"})
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestProxyPoolMemberRepositoryListMembersByProxyIDPageSupportsRuntimeSorts(t *testing.T) {
+	t.Parallel()
+
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	now := time.Date(2026, 6, 29, 12, 0, 0, 0, time.UTC)
+	repo := &proxyPoolMemberRepository{db: db}
+	mock.ExpectQuery("SELECT COUNT\\(\\*\\).+FROM proxy_pool_members").
+		WithArgs(int64(9), service.ProxyPoolMemberStatusActive, now).
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(int64(0)))
+	mock.ExpectQuery("FROM proxy_pool_members LEFT JOIN unnest\\(\\$4::bigint\\[\\], \\$5::bigint\\[\\]\\) AS runtime_sort\\(member_id, sort_value\\) ON runtime_sort.member_id = id .+ORDER BY runtime_sort.sort_value DESC NULLS LAST, id DESC\\s+LIMIT \\$6 OFFSET \\$7").
+		WithArgs(int64(9), service.ProxyPoolMemberStatusActive, now, sqlmock.AnyArg(), sqlmock.AnyArg(), 20, 0).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "proxy_id", "raw_url", "normalized_url", "scheme", "name", "status", "enabled", "weight", "priority", "sort_order", "latency_ms", "last_error", "last_checked_at", "disabled_until", "success_count", "failure_count", "consecutive_failures", "created_at", "updated_at", "deleted_at"}))
+
+	_, _, err = repo.ListMembersByProxyIDPage(context.Background(), service.ProxyPoolMemberPageQuery{PoolID: 9, Now: now, Page: 1, PageSize: 20, Status: "available", SortBy: "total_selections", SortOrder: "desc", RuntimeSortMemberIDs: []int64{101, 102}, RuntimeSortValues: []int64{1, 2}})
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestProxyPoolMemberRepositoryListMembersByProxyIDPageRuntimeSortsNullsLast(t *testing.T) {
+	t.Parallel()
+
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	now := time.Date(2026, 6, 29, 12, 0, 0, 0, time.UTC)
+	repo := &proxyPoolMemberRepository{db: db}
+	mock.ExpectQuery("SELECT COUNT\\(\\*\\).+FROM proxy_pool_members").
+		WithArgs(int64(9), service.ProxyPoolMemberStatusActive, now).
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(int64(0)))
+	mock.ExpectQuery("FROM proxy_pool_members LEFT JOIN unnest\\(\\$4::bigint\\[\\], \\$5::bigint\\[\\]\\) AS runtime_sort\\(member_id, sort_value\\) ON runtime_sort.member_id = id .+ORDER BY runtime_sort.sort_value ASC NULLS LAST, id ASC\\s+LIMIT \\$6 OFFSET \\$7").
+		WithArgs(int64(9), service.ProxyPoolMemberStatusActive, now, sqlmock.AnyArg(), sqlmock.AnyArg(), 20, 0).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "proxy_id", "raw_url", "normalized_url", "scheme", "name", "status", "enabled", "weight", "priority", "sort_order", "latency_ms", "last_error", "last_checked_at", "disabled_until", "success_count", "failure_count", "consecutive_failures", "created_at", "updated_at", "deleted_at"}))
+
+	_, _, err = repo.ListMembersByProxyIDPage(context.Background(), service.ProxyPoolMemberPageQuery{PoolID: 9, Now: now, Page: 1, PageSize: 20, Status: "available", SortBy: "last_selected_at", SortOrder: "asc", RuntimeSortMemberIDs: []int64{101, 102}, RuntimeSortValues: []int64{1, 2}})
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestProxyPoolMemberRepositoryListMembersByProxyIDPageDisabledIncludesExplicitDisabledOnly(t *testing.T) {
+	t.Parallel()
+
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	now := time.Date(2026, 6, 29, 12, 0, 0, 0, time.UTC)
+	repo := &proxyPoolMemberRepository{db: db}
+	mock.ExpectQuery("SELECT COUNT\\(\\*\\).+FROM proxy_pool_members.+status != \\$2 OR enabled = false").
+		WithArgs(int64(9), service.ProxyPoolMemberStatusActive).
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(int64(0)))
+	mock.ExpectQuery("FROM proxy_pool_members WHERE proxy_id = \\$1 AND deleted_at IS NULL AND \\(status != \\$2 OR enabled = false\\).+ORDER BY id ASC.+LIMIT \\$3 OFFSET \\$4").
+		WithArgs(int64(9), service.ProxyPoolMemberStatusActive, 20, 0).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "proxy_id", "raw_url", "normalized_url", "scheme", "name", "status", "enabled", "weight", "priority", "sort_order", "latency_ms", "last_error", "last_checked_at", "disabled_until", "success_count", "failure_count", "consecutive_failures", "created_at", "updated_at", "deleted_at"}))
+
+	_, _, err = repo.ListMembersByProxyIDPage(context.Background(), service.ProxyPoolMemberPageQuery{PoolID: 9, Now: now, Page: 1, PageSize: 20, Status: "disabled"})
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestProxyPoolMemberRepositoryListMembersByProxyIDPageFallsBackInvalidSort(t *testing.T) {
+	t.Parallel()
+
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	now := time.Date(2026, 6, 29, 12, 0, 0, 0, time.UTC)
+	repo := &proxyPoolMemberRepository{db: db}
+	mock.ExpectQuery("SELECT COUNT\\(\\*\\).+FROM proxy_pool_members").
+		WithArgs(int64(9), service.ProxyPoolMemberStatusActive, now).
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(int64(0)))
+	mock.ExpectQuery("ORDER BY id ASC.+LIMIT \\$4 OFFSET \\$5").
+		WithArgs(int64(9), service.ProxyPoolMemberStatusActive, now, 20, 0).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "proxy_id", "raw_url", "normalized_url", "scheme", "name", "status", "enabled", "weight", "priority", "sort_order", "latency_ms", "last_error", "last_checked_at", "disabled_until", "success_count", "failure_count", "consecutive_failures", "created_at", "updated_at", "deleted_at"}))
+
+	_, _, err = repo.ListMembersByProxyIDPage(context.Background(), service.ProxyPoolMemberPageQuery{PoolID: 9, Now: now, Page: 1, PageSize: 20, Status: "available", SortBy: "evil;drop", SortOrder: "asc"})
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+}

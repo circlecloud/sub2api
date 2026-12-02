@@ -134,8 +134,18 @@
 
           <template #cell-address="{ row }">
             <div class="flex items-center gap-1.5">
-              <code class="code text-xs">{{ row.host }}:{{ row.port }}</code>
-              <div class="relative">
+              <button
+                v-if="isPoolProxy(row)"
+                type="button"
+                :data-testid="`proxy-pool-observability-link-${row.id}`"
+                class="code text-xs text-primary-700 underline decoration-dotted underline-offset-2 hover:text-primary-800 dark:text-primary-300 dark:hover:text-primary-200"
+                :title="t('admin.proxies.poolObservability.open')"
+                @click.stop="openPoolObservability(row)"
+              >
+                {{ proxyAddressLabel(row) }}
+              </button>
+              <code v-else class="code text-xs">{{ proxyAddressLabel(row) }}</code>
+              <div v-if="!isDirectProxy(row) && !isPoolProxy(row)" class="relative">
                 <button
                   type="button"
                   class="rounded p-0.5 text-gray-400 hover:text-primary-600 dark:hover:text-primary-400"
@@ -1139,6 +1149,7 @@
 <script setup lang="ts">
 import { ref, reactive, computed, onMounted, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { useRouter } from 'vue-router'
 import { useAppStore } from '@/stores/app'
 import { adminAPI } from '@/api/admin'
 import type { Proxy, ProxyAccountSummary, ProxyProtocol, ProxyQualityCheckResult } from '@/types'
@@ -1163,6 +1174,7 @@ import { formatDateTime } from '@/utils/format'
 import { proxyExpiryBadgeClass, proxyExpiryLabelKey } from '@/utils/proxyExpiry'
 
 const { t } = useI18n()
+const router = useRouter()
 const appStore = useAppStore()
 const { copyToClipboard } = useClipboard()
 
@@ -2169,6 +2181,8 @@ const qualityTargetLabel = (target: string) => {
   switch (target) {
     case 'base_connectivity':
       return t('admin.proxies.qualityTargetBase')
+    case 'chatgpt_login':
+      return t('admin.proxies.qualityTargetChatGPTLogin')
     case 'openai':
       return 'OpenAI'
     case 'anthropic':
@@ -2391,6 +2405,11 @@ const confirmBatchDelete = async () => {
     appStore.showError(error.response?.data?.detail || t('admin.proxies.batchDeleteFailed'))
     console.error('Error batch deleting proxies:', error)
   }
+}
+
+const openPoolObservability = (proxy: Proxy) => {
+  if (!isPoolProxy(proxy)) return
+  router.push({ name: 'AdminProxyPoolObservability', params: { id: proxy.id } })
 }
 
 const openAccountsModal = async (proxy: Proxy) => {
