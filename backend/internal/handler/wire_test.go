@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -64,6 +65,12 @@ func (s *wireOpenAIModelListAdminStub) GetAccount(ctx context.Context, id int64)
 	return nil, nil
 }
 
+type wireGoogleTokenProviderStub struct{}
+
+func (wireGoogleTokenProviderStub) GetAccessToken(context.Context, *service.Account) (string, error) {
+	return "token", nil
+}
+
 func TestProvideAdminSettingHandlerInjectsOpenAIModelListService(t *testing.T) {
 	adminSvc := &wireOpenAIModelListAdminStub{accounts: []service.Account{{
 		ID:       11,
@@ -97,12 +104,25 @@ func TestProvideAdminSettingHandlerInjectsOpenAIModelListService(t *testing.T) {
 		nil,
 		service.NewOpenAIExcelModelListService(adminSvc, service.NewSettingService(nil, &config.Config{}), nil),
 		nil,
+		service.NewGoogleModelListService(adminSvc, nil, nil, nil, nil),
+		service.NewGoogleQuotaBucketService(adminSvc, wireGoogleTokenProviderStub{}, nil),
 	)
 
 	require.NotNil(t, settingHandler)
 	router := gin.New()
 	router.GET("/model-list-accounts", settingHandler.SearchOpenAIModelListAccounts)
 	router.GET("/excel-model-list-accounts", settingHandler.SearchOpenAIExcelModelListAccounts)
+	router.GET("/google-model-list-accounts", settingHandler.SearchGoogleModelListAccounts)
+	router.POST("/google-quota-buckets", settingHandler.FetchGoogleQuotaBuckets)
+	googleRec := httptest.NewRecorder()
+	router.ServeHTTP(googleRec, httptest.NewRequest(http.MethodGet, "/google-model-list-accounts", nil))
+	require.Equal(t, http.StatusOK, googleRec.Code, googleRec.Body.String())
+	quotaRec := httptest.NewRecorder()
+	quotaRequest := httptest.NewRequest(http.MethodPost, "/google-quota-buckets", strings.NewReader(`{"account_id":11}`))
+	quotaRequest.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(quotaRec, quotaRequest)
+	require.Equal(t, http.StatusBadRequest, quotaRec.Code)
+	require.Contains(t, quotaRec.Body.String(), "INVALID_GOOGLE_QUOTA_BUCKET_ACCOUNT")
 	excelRec := httptest.NewRecorder()
 	router.ServeHTTP(excelRec, httptest.NewRequest(http.MethodGet, "/excel-model-list-accounts?tier=free", nil))
 	require.Equal(t, http.StatusOK, excelRec.Code)

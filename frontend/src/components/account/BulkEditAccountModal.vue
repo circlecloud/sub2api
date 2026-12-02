@@ -1868,6 +1868,7 @@
 import { ref, watch, computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
+import { useGoogleSettingsStore } from '@/stores/googleSettings'
 import { adminAPI } from '@/api/admin'
 import type { BulkAccountFilters } from '@/api/admin/accounts'
 import type {
@@ -1966,6 +1967,7 @@ const emit = defineEmits<{
 
 const { t } = useI18n()
 const appStore = useAppStore()
+const googleSettingsStore = useGoogleSettingsStore()
 
 // Platform awareness
 const targetMode = computed(() => props.target?.mode ?? 'selected')
@@ -1981,6 +1983,15 @@ const targetSignature = computed(() => JSON.stringify([targetMode.value, props.a
   props.target?.previewCount, targetSelectedPlatforms.value, targetSelectedTypes.value, capabilities.value,
   props.selectedAccounts?.map(a => [a.id, a.platform, a.type, a.parent_account_id, a.upstream_protocol, a.quota_dimension,
     a.credentials?.auth_mode, a.credentials?.model_mapping])]))
+watch(
+  [() => props.show, targetSignature],
+  ([show]) => {
+    if (show && targetSelectedPlatforms.value.includes('antigravity')) {
+      void googleSettingsStore.load({ force: true }).catch(() => {})
+    }
+  },
+  { immediate: true }
+)
 const allExcelTargets = computed(() => capabilities.value.all_excel)
 const canEditProxy = computed(() => capabilities.value.can_edit_proxy)
 const canEditInheritedSettings = computed(() => capabilities.value.identity_complete &&
@@ -2079,7 +2090,10 @@ const filteredPresets = computed(() => {
 
   const dedupedPresets = new Map<string, ReturnType<typeof getPresetMappingsByPlatform>[number]>()
   for (const platform of targetSelectedPlatforms.value) {
-    for (const preset of getPresetMappingsByPlatform(platform)) {
+    const sourcePresets = platform === 'openai' && usesOpenAIBackendCatalog.value && !allExcelTargets.value
+      ? getModelCatalogPresets(openAIOAuthAvailableModels.value)
+      : getPresetMappingsByPlatform(platform, googleSettingsStore.settings?.antigravity_model_ids)
+    for (const preset of sourcePresets) {
       const key = `${preset.from}=>${preset.to}`
       if (!dedupedPresets.has(key)) {
         dedupedPresets.set(key, preset)
@@ -2259,6 +2273,13 @@ const usesOpenAIBackendCatalog = computed(() =>
 )
 const openAIOAuthAvailableModels = ref<string[]>([])
 let openAIOAuthInventoryRequest = 0
+const bulkAvailableModels = computed(() => {
+  if (allExcelTargets.value) return []
+  if (!usesOpenAIBackendCatalog.value) return undefined
+  return Array.from(new Set(targetSelectedPlatforms.value.flatMap(platform => platform === 'openai'
+    ? openAIOAuthAvailableModels.value
+    : getDefaultModelSelection(platform, { antigravityModelIDs: googleSettingsStore.settings?.antigravity_model_ids }))))
+})
 watch(
   [() => props.show, usesOpenAIBackendCatalog, allExcelTargets, targetSignature],
   async ([show, usesCatalog, excel]) => {

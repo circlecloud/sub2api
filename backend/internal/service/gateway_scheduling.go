@@ -33,7 +33,9 @@ func (s *GatewayService) SelectAccountForModel(ctx context.Context, groupID *int
 }
 
 // SelectAccountForModelWithExclusions selects an account supporting the requested model while excluding specified accounts.
-func (s *GatewayService) SelectAccountForModelWithExclusions(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}) (*Account, error) {
+func (s *GatewayService) SelectAccountForModelWithExclusions(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}) (selectedAccount *Account, selectionErr error) {
+	ctx = WithAntigravityModelRequestSnapshot(withOpenAIModelListRequestSnapshot(ctx))
+	defer func() { selectionErr = antigravitySelectionError(ctx, selectionErr) }()
 	// 优先检查 context 中的强制平台（/antigravity 路由）
 	var platform string
 	forcePlatform, hasForcePlatform := ctx.Value(ctxkey.ForcePlatform).(string)
@@ -104,7 +106,12 @@ func (s *GatewayService) SelectAccountForModelWithExclusions(ctx context.Context
 // SelectAccountWithLoadAwareness selects account with load-awareness and wait plan.
 // metadataUserID: 用于客户端亲和调度，从中提取客户端 ID
 // sub2apiUserID: 系统用户 ID，用于二维亲和调度
-func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, metadataUserID string, sub2apiUserID int64) (*AccountSelectionResult, error) {
+func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, metadataUserID string, sub2apiUserID int64) (selection *AccountSelectionResult, selectionErr error) {
+	ctx = WithAntigravityModelRequestSnapshot(withOpenAIModelListRequestSnapshot(ctx))
+	defer func() { selectionErr = antigravitySelectionError(ctx, selectionErr) }()
+	if s != nil && s.proxyResolver != nil {
+		s.proxyResolver.RegisterAccountProxyPoolSession(ctx, sessionHash)
+	}
 	// 调试日志：记录调度入口参数
 	excludedIDsList := make([]int64, 0, len(excludedIDs))
 	for id := range excludedIDs {
@@ -1158,6 +1165,9 @@ func (s *GatewayService) listSchedulableAccounts(ctx context.Context, groupID *i
 				}
 			}
 		}
+		if err == nil {
+			accounts, err = hydrateAntigravitySchedulingAccounts(ctx, s.settingService, accounts)
+		}
 		return accounts, useMixed, err
 	}
 	platforms := AccountCandidatePlatformsForInterface(platform, capability, hasForcePlatform)
@@ -1219,7 +1229,8 @@ func (s *GatewayService) listSchedulableAccounts(ctx context.Context, groupID *i
 	if strings.EqualFold(platform, PlatformGrok) {
 		filtered = s.filterGrokFreeQuotaAccountsForGateway(ctx, filtered)
 	}
-	return accounts, useMixed, nil
+	filtered, err = hydrateAntigravitySchedulingAccounts(ctx, s.settingService, filtered)
+	return filtered, useMixed, err
 }
 
 // WithSingleAntigravityAccountGroupProbe 为请求挂载「分组是否只有一个 antigravity 可调度账号」的延迟判定。
@@ -1666,7 +1677,7 @@ func (s *GatewayService) getSchedulableAccount(ctx context.Context, accountID in
 			return nil, nil
 		}
 	}
-	return account, nil
+	return hydrateAntigravityModelDefaults(ctx, s.settingService, account)
 }
 
 // filterAccountsBySchedulingThreshold 在 accounts 上原地剔除被调度阈值暂停的账号并返回剔除后的切片；
@@ -1713,7 +1724,7 @@ func (s *GatewayService) hydrateSelectedAccount(ctx context.Context, account *Ac
 			return nil, ErrNoAvailableAccounts
 		}
 	}
-	return hydrated, nil
+	return hydrateAntigravityModelDefaults(ctx, s.settingService, hydrated)
 }
 
 func (s *GatewayService) newSelectionResult(ctx context.Context, account *Account, acquired bool, release func(), waitPlan *AccountWaitPlan, allowWait ...bool) (*AccountSelectionResult, error) {
@@ -2815,8 +2826,17 @@ func (s *GatewayService) isModelSupportedByAccountWithContext(ctx context.Contex
 		return false
 	}
 	if source, ok := CompositeRouteSourceFromContext(ctx); ok && source == CompositeRouteSourceAccount {
-		if publicModel, modelOK := RequestedPublicModelFromContext(ctx); modelOK && !explicitModelMappingClaims(*account, publicModel) {
-			return false
+		if publicModel, modelOK := RequestedPublicModelFromContext(ctx); modelOK {
+			claimed, _, err := s.accountModelOwnershipClaims(ctx, account, publicModel)
+			if err != nil || !claimed {
+				return false
+			}
+		}
+	}
+	if account.Platform == PlatformKiro {
+		var settings *SettingService
+		if s != nil {
+			settings = s.settingService
 		}
 	if IsOpenAIModelListAccount(account) {
 		return s.isOpenAIModelListModelSupportedByAccount(ctx, account, requestedModel)
@@ -2826,7 +2846,15 @@ func (s *GatewayService) isModelSupportedByAccountWithContext(ctx context.Contex
 		if strings.TrimSpace(requestedModel) == "" {
 			return true
 		}
-		// 使用与转发阶段一致的映射逻辑：自定义映射优先 → 默认映射兜底
+		var settings *SettingService
+		if s != nil {
+			settings = s.settingService
+		}
+		var err error
+		account, err = hydrateAntigravityModelDefaults(ctx, settings, account)
+		if err != nil {
+			return false
+		}
 		mapped := mapAntigravityModel(account, requestedModel)
 		if mapped == "" {
 			return false
@@ -2896,10 +2924,7 @@ func (s *GatewayService) isModelSupportedByAccount(account *Account, requestedMo
 		return s.isOpenAIModelListModelSupportedByAccount(context.Background(), account, requestedModel)
 	}
 	if account.Platform == PlatformAntigravity {
-		if strings.TrimSpace(requestedModel) == "" {
-			return true
-		}
-		return mapAntigravityModel(account, requestedModel) != ""
+		return s.isModelSupportedByAccountWithContext(context.Background(), account, requestedModel)
 	}
 	if account.IsBedrock() {
 		_, ok := ResolveBedrockModelID(account, requestedModel)

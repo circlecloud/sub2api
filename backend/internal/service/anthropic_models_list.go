@@ -43,5 +43,17 @@ func (s *GatewayService) ExpandAnthropicLongContextModels(ctx context.Context, g
 			}
 		}
 	}
+	if group != nil && len(result) > len(models) {
+		inventoryAccounts := make([]Account, 0, len(accounts))
+		for i := range accounts {
+			if accountCanContributeModelInventory(&accounts[i], PlatformAnthropic, AccountInterfaceCapabilityText, true) {
+				inventoryAccounts = append(inventoryAccounts, accounts[i])
+			}
+		}
+		// Preserve the source prefix: callers slice it off to track only derived
+		// variants. Those variants must pass the same channel checks as inventory.
+		variants := s.filterAvailableModelsByChannelRestriction(ctx, &group.ID, PlatformAnthropic, result[len(models):], inventoryAccounts)
+		return append(result[:len(models)], variants...)
+	}
 	return result
 }

@@ -6533,6 +6533,17 @@
         </div>
         <!-- /Tab: OpenAI -->
 
+        <div
+          v-show="activeTab === 'google'"
+          id="settings-panel-google"
+          role="tabpanel"
+          aria-labelledby="settings-tab-google"
+          class="space-y-6"
+          data-testid="settings-panel-google"
+        >
+          <SettingsGoogleExtension v-if="googleSettingsOpened" ref="settingsGoogleExtensionRef" />
+        </div>
+
         <!-- Tab: Image generation (retains the FireFly tab key for compatibility) -->
         <div v-show="activeTab === 'firefly'" class="space-y-6">
           <SettingsImageGeneration
@@ -9101,7 +9112,8 @@
         <div v-show="activeTab !== 'backup'" class="settings-save-dock">
           <button
             type="submit"
-            :disabled="saving || loadFailed"
+            :disabled="saving || loadFailed || (activeTab === 'google' && !settingsGoogleExtensionRef?.canSave)"
+            data-testid="settings-save-button"
             class="btn btn-primary"
           >
             <svg
@@ -9253,6 +9265,7 @@ import Toggle from "@/components/common/Toggle.vue";
 import ProxySelector from "@/components/common/ProxySelector.vue";
 import ImageUpload from "@/components/common/ImageUpload.vue";
 import SettingsOpenAIExtension from "@/views/admin/SettingsOpenAIExtension.vue";
+import SettingsGoogleExtension from "@/views/admin/SettingsGoogleExtension.vue";
 import { normalizeExcelRetryTags } from "@/components/common/ExcelRetryTagsInput.vue";
 import {
   excelToolTransportModelEntries,
@@ -9375,6 +9388,11 @@ const settingsTabs = [
     platform: "openai" as const,
   },
   {
+    key: "google" as SettingsTab,
+    icon: "sparkles" as const,
+    platform: "gemini" as const,
+  },
+  {
     key: "firefly" as SettingsTab,
     icon: "photo" as const,
   },
@@ -9473,6 +9491,11 @@ const loading = ref(true);
 const loadFailed = ref(false);
 const saving = ref(false);
 const settingsFormRef = ref<HTMLFormElement | null>(null);
+const settingsGoogleExtensionRef = ref<InstanceType<typeof SettingsGoogleExtension> | null>(null);
+const googleSettingsOpened = ref(false);
+watch(activeTab, (tab) => {
+  if (tab === "google") googleSettingsOpened.value = true;
+});
 const settingsOpenAIExtensionRef = ref<InstanceType<
   typeof SettingsOpenAIExtension
 > | null>(null);
@@ -12909,8 +12932,15 @@ async function saveImageObjectStorageSettings() {
 }
 
 async function saveSettings() {
+  if (saving.value) return;
   saving.value = true;
   try {
+    if (activeTab.value === "google") {
+      if (await settingsGoogleExtensionRef.value?.saveGoogleSettings()) {
+        appStore.showSuccess(t("admin.settings.settingsSaved"));
+      }
+      return;
+    }
     if (activeTab.value === "openai") {
       await saveOpenAISettings();
       return;

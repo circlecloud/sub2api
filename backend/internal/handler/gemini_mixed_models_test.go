@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,106 @@ import (
 	"strings"
 	"testing"
 )
+
+func TestGeminiNativeModelsDiscoveryPreservesExplicitModelsAndNativeSource(t *testing.T) {
+	account := service.Account{ID: 1, Platform: service.PlatformAntigravity, Extra: map[string]any{"mixed_scheduling": true}, Credentials: map[string]any{"model_mapping": map[string]any{"company-*": "gemini-3-flash", "hidden": "gemini-3-flash"}}}
+	settings := googleDiscoverySettingsForTest(t, "company-visible", "unsupported")
+	f := newGeminiDeclaredModelsFixture(t, []service.Account{account})
+	f.handler.settingService = settings
+	require.Equal(t, []string{"models/company-visible", "models/hidden"}, f.list(service.GroupModelAllowlist{}))
+	require.Equal(t, http.StatusOK, f.get("hidden").Code)
+	ids := []string{"unsupported"}
+	_, err := settings.UpdateGoogleSettings(context.Background(), &service.GoogleSettingsPatch{AntigravityModelIDs: &ids})
+	require.NoError(t, err)
+	require.Equal(t, []string{"models/hidden"}, f.list(service.GroupModelAllowlist{}))
+	require.Equal(t, http.StatusOK, f.get("hidden").Code)
+	native := service.Account{ID: 2, Platform: service.PlatformGemini, Type: service.AccountTypeAPIKey, Credentials: map[string]any{"model_mapping": map[string]any{"hidden": "gemini-3-flash"}}}
+	mixed := newGeminiDeclaredModelsFixture(t, []service.Account{account, native})
+	mixed.handler.settingService = settings
+	require.Equal(t, []string{"models/hidden"}, mixed.list(service.GroupModelAllowlist{}))
+}
+
+func TestGeminiNativeModelsDiscoveryEmptyPreservesExplicitCompositeAlias(t *testing.T) {
+	group := &service.Group{ID: 47, Platform: service.PlatformComposite, Status: service.StatusActive}
+	repo := &geminiAllowlistAccountRepoStub{gatewayModelsAccountRepoStub: gatewayModelsAccountRepoStub{byGroup: map[int64][]service.Account{group.ID: {{ID: 1, Platform: service.PlatformAntigravity, Extra: map[string]any{"mixed_scheduling": true}, Credentials: map[string]any{"model_mapping": map[string]any{"hidden": "gemini-3-flash"}}}}}}}
+	h := &GatewayHandler{settingService: googleDiscoverySettingsForTest(t, "unsupported"), geminiCompatService: service.NewGeminiMessagesCompatService(repo, nil, nil, nil, nil, nil, nil, nil, nil, nil)}
+	routes := &gatewayModelsRouteRepoStub{routes: []service.CompositeModelRoute{{PublicModel: "public-route", MatchType: service.CompositeRouteMatchExact, TargetPlatform: service.PlatformAntigravity, UpstreamModel: "gemini-3-flash", Endpoint: service.CompositeRouteEndpointGemini, Enabled: true}}}
+	c, rec := geminiCandidateModelsContext(&service.APIKey{GroupID: &group.ID, Group: group}, []*service.APIKeyGroupSelection{{Group: group}}, "")
+	c.Request = c.Request.WithContext(service.WithResolvedTargetPlatform(c.Request.Context(), service.PlatformAntigravity))
+	c.Set(middleware.BillingGroupCompositeResolverKey, service.NewCompositeRouteResolver(routes))
+	h.GeminiV1BetaListModels(c)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var got gemini.ModelsListResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+	require.Len(t, got.Models, 1)
+	require.Equal(t, "models/public-route", got.Models[0].Name)
+}
+
+func TestGeminiNativeModelsDiscoveryPathIDsAreProtocolSpecific(t *testing.T) {
+	ids := []string{"gemini-ok_1.0", "custom/model:preview", "models/gemini-3-flash", "custom:preview", "自定义", strings.Repeat("a", 129)}
+	mapping := make(map[string]any, len(ids))
+	for _, id := range ids {
+		mapping[id] = "gemini-3-flash"
+	}
+	f := newGeminiDeclaredModelsFixture(t, []service.Account{{ID: 1, Platform: service.PlatformAntigravity, Extra: map[string]any{"mixed_scheduling": true}, Credentials: map[string]any{"model_mapping": mapping}}})
+	f.handler.settingService = googleDiscoverySettingsForTest(t, ids...)
+	require.Equal(t, []string{"models/gemini-ok_1.0"}, f.list(service.GroupModelAllowlist{}))
+}
+
+func TestGeminiNativeModelsDiscoveryPermissionsKeepSourceOwnership(t *testing.T) {
+	const visible = "claude-opus-4-6"
+	for _, allowed := range []string{visible + "-thinking", strings.ToUpper(visible)} {
+		for _, nativeContribution := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/native=%t", allowed, nativeContribution), func(t *testing.T) {
+				nativeID := "native-only"
+				if nativeContribution {
+					nativeID = visible
+				}
+				f := newGeminiDeclaredModelsFixture(t, []service.Account{
+					{ID: 1, Platform: service.PlatformAntigravity, Extra: map[string]any{"mixed_scheduling": true}, Credentials: map[string]any{"model_mapping": map[string]any{visible: "gemini-3-flash"}}},
+					{ID: 2, Platform: service.PlatformGemini, Type: service.AccountTypeAPIKey, Credentials: map[string]any{"model_mapping": map[string]any{nativeID: "gemini-3-flash"}}},
+				})
+				f.handler.settingService = googleDiscoverySettingsForTest(t, visible)
+				models := f.list(service.GroupModelAllowlist{Enabled: true, Models: []string{allowed}})
+				if nativeContribution {
+					require.Equal(t, []string{"models/" + allowed}, models)
+				} else if allowed == strings.ToUpper(visible) {
+					require.Equal(t, []string{"models/" + visible}, models)
+				} else {
+					require.Empty(t, models)
+				}
+			})
+		}
+	}
+}
+
+func TestGeminiNativeModelsDiscoveryKeepsAllowedThinkingSourceName(t *testing.T) {
+	const visible = "claude-opus-4-6-thinking"
+	for _, mode := range []string{"AG-only", "declared", "native-upstream", "scope-fallback"} {
+		t.Run(mode, func(t *testing.T) {
+			accounts := []service.Account{{ID: 1, Platform: service.PlatformAntigravity, Extra: map[string]any{"mixed_scheduling": true}, Credentials: map[string]any{"model_mapping": map[string]any{visible: "gemini-3-flash"}}}}
+			if mode != "AG-only" {
+				native := service.Account{ID: 2, Platform: service.PlatformGemini, Type: service.AccountTypeAPIKey, Credentials: map[string]any{"api_key": "test"}}
+				if mode == "declared" {
+					native.Credentials["model_mapping"] = map[string]any{"native-only": "gemini-3-flash"}
+				}
+				accounts = append(accounts, native)
+			}
+			f := newGeminiDeclaredModelsFixture(t, accounts)
+			f.handler.settingService = googleDiscoverySettingsForTest(t, visible)
+			if mode == "native-upstream" || mode == "scope-fallback" {
+				upstream := &geminiMixedModelsUpstream{status: http.StatusOK, body: `{"models":[{"name":"models/native-only"}]}`}
+				if mode == "scope-fallback" {
+					upstream.status = http.StatusForbidden
+					upstream.body = `{"error":"insufficient authentication scopes"}`
+				}
+				repo := &geminiAllowlistAccountRepoStub{gatewayModelsAccountRepoStub: gatewayModelsAccountRepoStub{byGroup: map[int64][]service.Account{f.groupID: accounts}}}
+				f.handler.geminiCompatService = service.NewGeminiMessagesCompatService(repo, nil, nil, nil, nil, nil, upstream, nil, &config.Config{}, nil)
+			}
+			require.Equal(t, []string{"models/" + visible}, f.list(service.GroupModelAllowlist{Enabled: true, Models: []string{"claude-opus-4-6"}}))
+		})
+	}
+}
 
 func TestGeminiNativeModelsUsesAccountMappings(t *testing.T) {
 	for _, tt := range []struct {

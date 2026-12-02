@@ -3,6 +3,10 @@ import { DOMWrapper, flushPromises, mount } from '@vue/test-utils'
 import { defineComponent } from 'vue'
 
 import AccountsView from '../AccountsView.vue'
+
+vi.mock('@/stores/googleSettings', () => ({
+  useGoogleSettingsStore: () => ({ settings: null, loadState: 'idle', catalogRevision: 0, load: vi.fn().mockResolvedValue(null) })
+}))
 import { getCapacity, refreshOpenAIQuota, resetOpenAIQuota } from '@/api/admin/accounts'
 import OpenAIQuotaResetCell from '@/components/account/OpenAIQuotaResetCell.vue'
 import OpenAIReferralCell from '@/components/account/OpenAIReferralCell.vue'

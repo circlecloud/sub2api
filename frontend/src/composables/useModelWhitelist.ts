@@ -315,30 +315,38 @@ const perplexityModels = [
 ]
 
 // 所有模型（去重）
-const allModelsList: string[] = Array.from(new Set([
-  ...openaiModels,
-  ...claudeModels,
-  ...geminiModels,
-  ...antigravityModels,
-  ...zhipuModels,
-  ...qwenModels,
-  ...deepseekModels,
-  ...mistralModels,
-  ...metaModels,
-  ...xaiModels,
-  ...cohereModels,
-  ...yiModels,
-  ...moonshotModels,
-  ...doubaoModels,
-  ...minimaxModels,
-  ...baiduModels,
-  ...sparkModels,
-  ...hunyuanModels,
-  ...perplexityModels
-]))
+const modelSources: readonly string[][] = [
+  openaiModels,
+  claudeModels,
+  geminiModels,
+  antigravityModels,
+  kiroModels,
+  zhipuModels,
+  qwenModels,
+  deepseekModels,
+  mistralModels,
+  metaModels,
+  xaiModels,
+  cohereModels,
+  yiModels,
+  moonshotModels,
+  doubaoModels,
+  minimaxModels,
+  baiduModels,
+  sparkModels,
+  hunyuanModels,
+  perplexityModels
+]
 
-// 转换为下拉选项格式
-export const allModels = allModelsList.map(m => ({ value: m, label: m }))
+// Replace only the Antigravity source before merging shared model IDs.
+export function getAllModelOptions(antigravityModelIDs?: readonly string[] | null) {
+  const models = modelSources.flatMap(source => source === antigravityModels
+    ? antigravityModelIDs ?? source
+    : source)
+  return Array.from(new Set(models)).map(value => ({ value, label: value }))
+}
+
+export const allModels = getAllModelOptions()
 
 // =====================
 // 预设映射
@@ -565,14 +573,15 @@ export const commonErrorCodes = [
 // =====================
 
 // 按平台获取模型
-export function getModelsByPlatform(platform: string): string[] {
+export function getModelsByPlatform(platform: string, antigravityModelIDs?: readonly string[] | null): string[] {
   switch (platform) {
     case 'openai': return openaiModels
     case 'anthropic':
     case 'bedrock':
     case 'claude': return claudeModels
     case 'gemini': return geminiModels
-    case 'antigravity': return antigravityModels
+    case 'kiro': return kiroModels
+    case 'antigravity': return [...(antigravityModelIDs ?? antigravityModels)]
     case 'zhipu': return zhipuModels
     case 'qwen': return qwenModels
     case 'deepseek': return deepseekModels
@@ -617,6 +626,7 @@ export function getDefaultModelSelection(platform: string, options?: {
     // OAuth/Web candidates are supplied by the backend settings or account catalog.
     return []
   }
+  return getModelsByPlatform(platform, options?.antigravityModelIDs)
 }
 
 // Catalog IDs are external request names, so presets always map them to themselves.
@@ -626,11 +636,14 @@ export function getModelCatalogPresets(models: string[]) {
 }
 
 // 按平台获取预设映射
-export function getPresetMappingsByPlatform(platform: string) {
+export function getPresetMappingsByPlatform(platform: string, antigravityModelIDs?: readonly string[] | null) {
   if (platform === 'openai') return openaiPresetMappings
   if (platform === 'gemini') return geminiPresetMappings
   if (platform === 'grok' || platform === 'xai') return grokPresetMappings
-  if (platform === 'antigravity') return antigravityPresetMappings
+  if (platform === 'kiro') return kiroPresetMappings
+  if (platform === 'antigravity') {
+    return antigravityModelIDs == null ? antigravityPresetMappings : getModelCatalogPresets([...antigravityModelIDs])
+  }
   if (platform === 'bedrock') return bedrockPresetMappings
   if (platform === 'anthropic' || platform === 'claude') return anthropicPresetMappings
   return []
@@ -680,6 +693,75 @@ export function splitModelMappingObject(
   }
 
   return { allowedModels, modelMappings }
+}
+
+// AG shares the existing split/combined format; only selected inherited aliases are materialized.
+export function useAntigravityModelDraft(context: () => string) {
+  const mode = ref<'whitelist' | 'mapping'>('whitelist')
+  const identityModels = ref<string[]>([])
+  const mappings = ref<ModelMappingEntry[]>([])
+  const pending = ref(false)
+  const exactSource = (mapping: ModelMappingEntry) => {
+    const from = mapping.from.trim()
+    return from && !from.includes('*') ? from : ''
+  }
+  // Exact aliases are selected models too. Derive their IDs from the same editable mapping rows
+  // so reopening, renaming or deleting a row cannot leave a hidden identity mapping behind.
+  const allowedModels = computed(() => [...new Set([
+    ...identityModels.value,
+    ...mappings.value.map(exactSource).filter(Boolean)
+  ])])
+  watch(mappings, () => {
+    const sources = new Set(mappings.value.map(exactSource))
+    identityModels.value = identityModels.value.filter(model => !sources.has(model))
+  }, { deep: true, flush: 'sync' })
+  let revision = 0
+  const invalidate = () => { revision += 1; pending.value = false }
+  watch([context, identityModels, mappings], invalidate, { deep: true, flush: 'sync' })
+  onScopeDispose(invalidate)
+
+  const clear = () => {
+    invalidate()
+    identityModels.value = []
+    mappings.value = []
+  }
+  const reset = (mapping?: Record<string, unknown> | null, legacyWhitelist?: unknown) => {
+    clear()
+    const parsed = splitModelMappingObject(mapping)
+    identityModels.value = parsed.allowedModels
+    mappings.value = parsed.modelMappings
+    if (!mapping && Array.isArray(legacyWhitelist)) {
+      identityModels.value = [...new Set(legacyWhitelist.map(String).map(model => model.trim()).filter(Boolean))]
+    }
+    mode.value = mappings.value.length ? 'mapping' : 'whitelist'
+  }
+  const updateModels = async (models: string[], source: 'selection' | 'related' | 'upstream' = 'selection') => {
+    const next = [...new Set(models.map(model => model.trim()).filter(Boolean))]
+    const added = next.filter(model => !allowedModels.value.includes(model) &&
+      !mappings.value.some(mapping => mapping.from.trim() === model && mapping.to.trim()))
+    const request = ++revision
+    pending.value = source !== 'upstream' && added.length > 0
+    try {
+      // Use the strict API: a failed alias read must leave the complete draft unchanged.
+      const defaults: Record<string, string> = pending.value ? await getAntigravityDefaultModelMapping() : {}
+      if (request !== revision) return false
+      mappings.value = mappings.value.filter(mapping => !exactSource(mapping) || next.includes(exactSource(mapping)))
+      for (const model of added) {
+        const target = defaults[model]
+        if (target && target !== model) mappings.value.push({ from: model, to: target })
+      }
+      const aliases = new Set(mappings.value.map(exactSource))
+      identityModels.value = next.filter(model => !aliases.has(model))
+      return true
+    } finally {
+      if (request === revision) pending.value = false
+    }
+  }
+  const removeMapping = (index: number) => {
+    mappings.value.splice(index, 1)
+  }
+  const serialize = () => buildModelMappingObject('combined', identityModels.value, mappings.value)
+  return { mode, allowedModels, mappings, pending, clear, reset, updateModels, removeMapping, serialize }
 }
 
 export function buildModelMappingObject(

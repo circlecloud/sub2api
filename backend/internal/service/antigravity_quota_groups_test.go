@@ -11,17 +11,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func quotaSummaryFraction(value float64) *float64 { return &value }
+
 func quotaSummaryFixture() *antigravity.QuotaSummaryResponse {
 	return &antigravity.QuotaSummaryResponse{Groups: []antigravity.QuotaSummaryGroup{
 		{DisplayName: "Gemini Models", Description: "Models within this group: Gemini Flash, Gemini Pro",
 			Buckets: []antigravity.QuotaSummaryBucket{
-				{BucketID: "gemini-weekly", Window: "weekly", ResetTime: "2026-11-11T15:52:48Z", RemainingFraction: 0.75},
-				{BucketID: "gemini-5h", Window: "5h", ResetTime: "2026-11-04T20:52:48Z", RemainingFraction: 0.4},
+				{BucketID: "gemini-weekly", Window: "weekly", ResetTime: "2026-11-11T15:52:48Z", RemainingFraction: quotaSummaryFraction(0.75)},
+				{BucketID: "gemini-5h", Window: "5h", ResetTime: "2026-11-04T20:52:48Z", RemainingFraction: quotaSummaryFraction(0.4)},
 			}},
 		{DisplayName: "Claude and GPT models",
 			Buckets: []antigravity.QuotaSummaryBucket{
-				{BucketID: "3p-5h", Window: "5h", RemainingFraction: 1},
-				{BucketID: "3p-weekly", Window: "weekly", ResetTime: "bad-time", RemainingFraction: 1.2},
+				{BucketID: "3p-5h", Window: "5h", RemainingFraction: quotaSummaryFraction(1)},
+				{BucketID: "3p-weekly", Window: "weekly", ResetTime: "bad-time", RemainingFraction: quotaSummaryFraction(1.2)},
 			}},
 	}}
 }

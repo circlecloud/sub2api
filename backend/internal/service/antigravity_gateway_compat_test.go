@@ -1434,6 +1434,7 @@ func TestAntigravityCompatGeminiThinkingConfig(t *testing.T) {
 		account := newAntigravityCompatAccount(AccountTypeOAuth)
 		mapping, ok := account.Credentials["model_mapping"].(map[string]any)
 		require.True(t, ok)
+		mapping["gemini-4-argon"] = "gemini-4-argon"
 		mapping["gemini-4-argon-low"] = "gemini-4-argon-low"
 		mapping["gemini-4-argon-high"] = "gemini-4-argon-high"
 

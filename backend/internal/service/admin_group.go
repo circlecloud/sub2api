@@ -83,6 +83,7 @@ func (s *adminServiceImpl) validateSimpleModeGroupAccess(group *Group) error {
 }
 
 func (s *adminServiceImpl) GetGroupModelsListCandidates(ctx context.Context, id int64, platform string) ([]string, error) {
+	ctx = WithAntigravityModelRequestSnapshot(ctx)
 	platform = strings.TrimSpace(platform)
 	if id > 0 {
 		group, err := s.groupRepo.GetByIDLite(ctx, id)
@@ -98,6 +99,13 @@ func (s *adminServiceImpl) GetGroupModelsListCandidates(ctx context.Context, id 
 	}
 
 	candidates := defaultModelsListCandidateIDs(platform)
+	var err error
+	if id <= 0 || s.accountRepo == nil || (platform != PlatformAntigravity && platform != PlatformComposite) {
+		candidates, err = discoveryModelsListCandidateIDs(ctx, s.settingService, platform)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if platform == PlatformKiro {
 		candidates = s.settingService.KiroModelIDsForAccount(ctx, nil)
 	}
@@ -124,10 +132,51 @@ func (s *adminServiceImpl) GetGroupModelsListCandidates(ctx context.Context, id 
 		accounts[i] = *projected[i]
 	}
 
+	if platform == PlatformAntigravity || platform == PlatformComposite {
+		hasAntigravity := false
+		for i := range accounts {
+			hasAntigravity = hasAntigravity || accounts[i].Platform == PlatformAntigravity
+		}
+		if !hasAntigravity {
+			candidates, err = discoveryModelsListCandidateIDs(ctx, s.settingService, platform)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	// An existing Antigravity source replaces its static contribution, including
+	// authoritative empty projections. Other provider defaults remain independent.
+	if platform == PlatformAntigravity || platform == PlatformComposite {
+		for i := range accounts {
+			if accounts[i].Platform != PlatformAntigravity {
+				continue
+			}
+			candidates = make([]string, 0)
+			if platform == PlatformComposite {
+				seenDefaults := make(map[string]bool)
+				for _, provider := range domain.CompositePrecedencePlatformIDs() {
+					if provider == PlatformAntigravity || provider == PlatformTypeSafe {
+						continue
+					}
+					for _, model := range defaultModelsListCandidateIDs(provider) {
+						if !seenDefaults[model] {
+							seenDefaults[model] = true
+							candidates = append(candidates, model)
+						}
+					}
+				}
+			}
+			break
+		}
+	}
+
 	seen := make(map[string]struct{}, len(candidates))
 	for _, model := range candidates {
 		seen[model] = struct{}{}
 	}
+	independentSources := 0
+	var directoryErr error
 	for _, acc := range accounts {
 		if platform == PlatformComposite {
 			if !isConcreteRequestPlatform(acc.Platform) {
@@ -137,10 +186,43 @@ func (s *adminServiceImpl) GetGroupModelsListCandidates(ctx context.Context, id 
 			if !AccountCanServeInterface(&acc, PlatformOpenAI, AccountInterfaceCapabilityText, false) {
 				continue
 			}
+		} else if platform == PlatformAnthropic || platform == PlatformGemini {
+			if !accountCanContributeModelInventory(&acc, platform, AccountInterfaceCapabilityText, true) {
+				continue
+			}
 		} else if acc.Platform != platform {
 			continue
 		}
 
+		if acc.Platform == PlatformAntigravity || acc.IsBasispointsExcelShadow() || acc.Platform == PlatformKiro {
+			var ids []string
+			if acc.Platform == PlatformAntigravity {
+				ids, err = AntigravityDiscoveryModelIDs(ctx, s.settingService, &acc, platform)
+				if err != nil {
+					if directoryErr == nil {
+						directoryErr = err
+					}
+					continue
+				}
+			} else {
+				ids = AccountAvailableModelIDs(ctx, s.settingService, &acc)
+			}
+			independentSources++
+			for _, model := range ids {
+				model = strings.TrimSpace(model)
+				if model == "" {
+					continue
+				}
+				if _, ok := seen[model]; ok {
+					continue
+				}
+				seen[model] = struct{}{}
+				candidates = append(candidates, model)
+			}
+			continue
+		}
+
+		independentSources++
 		for model := range acc.GetModelMapping() {
 			model = strings.TrimSpace(model)
 			if model == "" {
@@ -152,6 +234,9 @@ func (s *adminServiceImpl) GetGroupModelsListCandidates(ctx context.Context, id 
 			seen[model] = struct{}{}
 			candidates = append(candidates, model)
 		}
+	}
+	if independentSources == 0 && directoryErr != nil {
+		return nil, directoryErr
 	}
 	return candidates, nil
 }
@@ -297,6 +382,33 @@ func compositeRouteFromInput(groupID int64, input CompositeRouteInput) (*Composi
 		Enabled:        input.Enabled,
 		Notes:          input.Notes,
 	}, nil
+}
+
+func discoveryModelsListCandidateIDs(ctx context.Context, settings *SettingService, platform string) ([]string, error) {
+	if platform == PlatformAntigravity {
+		return AntigravityDiscoveryModelIDs(ctx, settings, &Account{Platform: PlatformAntigravity}, platform)
+	}
+	if platform != PlatformComposite {
+		return defaultModelsListCandidateIDs(platform), nil
+	}
+	ids := make([]string, 0)
+	seen := make(map[string]bool)
+	for _, provider := range domain.CompositePrecedencePlatformIDs() {
+		if provider == PlatformTypeSafe {
+			continue
+		}
+		models, err := discoveryModelsListCandidateIDs(ctx, settings, provider)
+		if err != nil {
+			return nil, err
+		}
+		for _, id := range models {
+			if !seen[id] {
+				seen[id] = true
+				ids = append(ids, id)
+			}
+		}
+	}
+	return ids, nil
 }
 
 func defaultModelsListCandidateIDs(platform string) []string {

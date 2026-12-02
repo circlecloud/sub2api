@@ -17,11 +17,11 @@ const quotaSummaryBodyLimit = 1 << 20
 
 // QuotaSummaryBucket is one quota window of a group, e.g. "gemini-5h" or "gemini-weekly".
 type QuotaSummaryBucket struct {
-	BucketID          string  `json:"bucketId"`
-	DisplayName       string  `json:"displayName,omitempty"`
-	Window            string  `json:"window"` // "5h" or "weekly"
-	ResetTime         string  `json:"resetTime,omitempty"`
-	RemainingFraction float64 `json:"remainingFraction"`
+	BucketID          string   `json:"bucketId"`
+	DisplayName       string   `json:"displayName,omitempty"`
+	Window            string   `json:"window"` // "5h" or "weekly"
+	ResetTime         string   `json:"resetTime,omitempty"`
+	RemainingFraction *float64 `json:"remainingFraction"`
 }
 
 // QuotaSummaryGroup is a set of models that share their quota windows.

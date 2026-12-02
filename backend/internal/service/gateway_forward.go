@@ -124,6 +124,18 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	if parsed == nil {
 		return nil, fmt.Errorf("parse request: empty request")
 	}
+	if account != nil && account.Platform == PlatformAntigravity {
+		account, err = hydrateAntigravityModelDefaults(ctx, s.settingService, account)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"type": "api_error", "message": "Failed to load model configuration"}})
+			return nil, err
+		}
+		if mapAntigravityModel(account, parsed.Model) == "" {
+			err = fmt.Errorf("model %s not in whitelist", parsed.Model)
+			c.JSON(http.StatusForbidden, gin.H{"error": gin.H{"type": "permission_error", "message": err.Error()}})
+			return nil, err
+		}
+	}
 	// API-key mappings and OAuth native IDs are resolved before mimicry.
 	validationModel := parsed.Model
 	if account != nil {

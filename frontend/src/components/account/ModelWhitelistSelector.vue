@@ -1,7 +1,7 @@
 <template>
   <div>
     <!-- Multi-select Dropdown -->
-    <div class="relative mb-3">
+    <div v-if="showSelection" class="relative mb-3">
       <div
         @click="toggleDropdown"
         class="cursor-pointer rounded-lg border border-gray-300 bg-white px-3 py-2 dark:border-dark-500 dark:bg-dark-700"
@@ -19,6 +19,8 @@
             <button
               type="button"
               @click.stop="removeModel(model)"
+              :aria-label="`${t('common.delete')} ${model}`"
+              :disabled="isUpdatingSelection"
               class="shrink-0 rounded-full hover:bg-gray-200 dark:hover:bg-dark-500"
             >
               <Icon name="x" size="xs" class="h-3.5 w-3.5" :stroke-width="2" />
@@ -57,6 +59,7 @@
             <button
               type="button"
               data-testid="select-model"
+              :disabled="isUpdatingSelection"
               class="flex min-w-0 flex-1 items-center gap-2 px-3 py-2 text-left text-sm"
               @click="toggleModel(model.value)"
             >
@@ -97,6 +100,8 @@
     <div class="mb-4 flex flex-wrap gap-2">
       <button
         type="button"
+        data-testid="fill-related-models"
+        :disabled="isLoadingRelatedModels || isUpdatingSelection"
         @click="fillRelated"
         class="rounded-lg border border-blue-200 px-3 py-1.5 text-sm text-blue-600 hover:bg-blue-50 dark:border-blue-800 dark:text-blue-400 dark:hover:bg-blue-900/30"
       >
@@ -116,6 +121,8 @@
       </button>
       <button
         type="button"
+        data-testid="clear-all-models"
+        :title="clearAllTooltip"
         @click="clearAll"
         class="rounded-lg border border-red-200 px-3 py-1.5 text-sm text-red-600 hover:bg-red-50 dark:border-red-800 dark:text-red-400 dark:hover:bg-red-900/30"
       >
@@ -124,11 +131,12 @@
     </div>
 
     <!-- Custom Model Input -->
-    <div class="mb-3">
+    <div v-if="showSelection && allowCustomModels" class="mb-3">
       <label class="mb-1.5 block text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('admin.accounts.customModelName') }}</label>
       <div class="flex gap-2">
         <input
           v-model="customModel"
+          :disabled="isUpdatingSelection"
           type="text"
           class="input flex-1"
           :placeholder="t('admin.accounts.enterCustomModelName')"
@@ -139,6 +147,7 @@
         <button
           type="button"
           @click="addCustom"
+          :disabled="isUpdatingSelection"
           class="rounded-lg bg-primary-50 px-4 py-2 text-sm font-medium text-primary-600 hover:bg-primary-100 dark:bg-primary-900/30 dark:text-primary-400 dark:hover:bg-primary-900/50"
         >
           {{ t('admin.accounts.addModel') }}
@@ -157,7 +166,8 @@ import type { SyncUpstreamPreviewParams, SyncUpstreamModelsResult } from '@/api/
 import { useClipboard } from '@/composables/useClipboard'
 import ModelIcon from '@/components/common/ModelIcon.vue'
 import Icon from '@/components/icons/Icon.vue'
-import { allModels, getModelsByPlatform } from '@/composables/useModelWhitelist'
+import { allModels, getAllModelOptions, getDefaultModelSelection } from '@/composables/useModelWhitelist'
+import { useGoogleSettingsStore } from '@/stores/googleSettings'
 import { supportsUpstreamModelSync } from '@/constants/platformCatalog'
 import { extractApiErrorMessage } from '@/utils/apiError'
 
@@ -180,7 +190,15 @@ const props = withDefaults(defineProps<{
   availableModels?: AvailableModel[]
   syncCredentials?: SyncUpstreamPreviewParams
   showSyncButton?: boolean
-}>(), { showSyncButton: true })
+  showUpstreamModelsButton?: boolean
+  upstreamModelsLoading?: boolean
+  showSelection?: boolean
+  allowCustomModels?: boolean
+  clearAllTooltip?: string
+  modelDraftKey?: string
+  loadRelatedModels?: () => Promise<string[]>
+  updateModels?: (models: string[], source: 'selection' | 'related' | 'upstream') => Promise<boolean>
+}>(), { showSyncButton: true, showSelection: true, allowCustomModels: true })
 
 const emit = defineEmits<{
   'update:modelValue': [value: string[]]
@@ -192,6 +210,9 @@ const emit = defineEmits<{
 }>()
 
 const appStore = useAppStore()
+// Shared candidates are read-only here; only administrator entry points load settings.
+const googleSettingsStore = useGoogleSettingsStore()
+const catalogOptions = computed(() => getAllModelOptions(googleSettingsStore.settings?.antigravity_model_ids))
 const { copyToClipboard } = useClipboard()
 
 const showDropdown = ref(false)
@@ -200,18 +221,27 @@ const customModel = ref('')
 const isComposing = ref(false)
 const isSyncingUpstream = ref(false)
 let upstreamSyncVersion = 0
+let relatedModelsVersion = 0
+const isLoadingRelatedModels = ref(false)
+const isUpdatingSelection = ref(false)
+let selectionVersion = 0
+const draftSnapshot = () => JSON.stringify([props.modelValue, props.modelMappings])
+const invalidatePendingModels = () => {
+  upstreamSyncVersion += 1
+  relatedModelsVersion += 1
+  selectionVersion += 1
+  isSyncingUpstream.value = false
+  isLoadingRelatedModels.value = false
+  isUpdatingSelection.value = false
+}
 
 watch(
-  () => props.accountId,
-  () => {
-    upstreamSyncVersion += 1
-    isSyncingUpstream.value = false
-  }
+  [() => props.accountId, () => props.modelDraftKey],
+  invalidatePendingModels,
+  { flush: 'sync' }
 )
 
-onUnmounted(() => {
-  upstreamSyncVersion += 1
-})
+onBeforeUnmount(invalidatePendingModels)
 
 const normalizedPlatforms = computed(() => {
   const rawPlatforms =
@@ -276,7 +306,10 @@ const resolveAvailableModelIDs = () => {
 
   const allowedModels = new Set<string>()
   for (const platform of normalizedPlatforms.value) {
-    for (const model of getModelsByPlatform(platform)) {
+    for (const model of getDefaultModelSelection(platform.toLowerCase(), {
+      accountType: props.accountType,
+      antigravityModelIDs: googleSettingsStore.settings?.antigravity_model_ids
+    })) {
       allowedModels.add(model)
     }
   }
@@ -334,15 +367,41 @@ const toggleDropdown = () => {
   if (!showDropdown.value) searchQuery.value = ''
 }
 
+const applyModels = async (models: string[], source: 'selection' | 'related' | 'upstream') => {
+  if (props.updateModels) return props.updateModels(models, source)
+  emit('update:modelValue', models)
+  return true
+}
+const updateSelection = async (models: string[]) => {
+  if (!props.updateModels) {
+    emit('update:modelValue', models)
+    return true
+  }
+  if (isUpdatingSelection.value) return false
+  // A manual choice supersedes pending discovery, and waits for its alias before accepting another choice.
+  invalidatePendingModels()
+  const version = selectionVersion
+  isUpdatingSelection.value = true
+  try {
+    return await applyModels(models, 'selection')
+  } catch (error) {
+    if (version === selectionVersion) {
+      appStore.showError(extractApiErrorMessage(error, t('admin.accounts.modelConfigurationFailed')))
+    }
+    return false
+  } finally {
+    if (version === selectionVersion) isUpdatingSelection.value = false
+  }
+}
 const removeModel = (model: string) => {
-  emit('update:modelValue', props.modelValue.filter(m => m !== model))
+  updateSelection(props.modelValue.filter(m => m !== model))
 }
 
 const toggleModel = (model: string) => {
   if (props.modelValue.includes(model)) {
     removeModel(model)
   } else {
-    emit('update:modelValue', [...props.modelValue, model])
+    updateSelection([...props.modelValue, model])
   }
 }
 
@@ -350,7 +409,7 @@ const copyModelId = async (model: string) => {
   await copyToClipboard(model)
 }
 
-const addCustom = () => {
+const addCustom = async () => {
   const model = customModel.value.trim()
   if (!model) return
   if (model.includes('*')) {
@@ -366,24 +425,28 @@ const addCustom = () => {
     appStore.showInfo(t('admin.accounts.modelMappingConflict', { from: model, to: conflict.to.trim() }))
     return
   }
-  emit('update:modelValue', [...props.modelValue, model])
-  customModel.value = ''
+  if (await updateSelection([...props.modelValue, model])) customModel.value = ''
 }
 
 const handleEnter = () => {
   if (!isComposing.value) addCustom()
 }
 
-const fillRelated = () => {
-  const newModels = [...props.modelValue]
-  for (const platform of normalizedPlatforms.value) {
-    for (const model of getModelsByPlatform(platform)) {
-      if (!newModels.includes(model)) {
-        newModels.push(model)
-      }
+const fillRelated = async () => {
+  const version = ++relatedModelsVersion
+  const snapshot = draftSnapshot()
+  isLoadingRelatedModels.value = true
+  try {
+    const sourceModels = props.loadRelatedModels ? await props.loadRelatedModels() : resolveFillRelatedModelIDs()
+    if (version !== relatedModelsVersion || (props.updateModels && snapshot !== draftSnapshot())) return
+    await applyModels([...new Set([...props.modelValue, ...sourceModels])], 'related')
+  } catch (error) {
+    if (version === relatedModelsVersion) {
+      appStore.showError(extractApiErrorMessage(error, t('admin.accounts.modelConfigurationFailed')))
     }
+  } finally {
+    if (version === relatedModelsVersion) isLoadingRelatedModels.value = false
   }
-  emit('update:modelValue', newModels)
 }
 
 const syncUpstreamModels = async () => {
@@ -392,6 +455,7 @@ const syncUpstreamModels = async () => {
   const syncVersion = ++upstreamSyncVersion
   const accountId = props.accountId
   const previewCredentials = props.syncCredentials
+  const snapshot = draftSnapshot()
   const isCurrentSync = () => syncVersion === upstreamSyncVersion
   isSyncingUpstream.value = true
   try {
@@ -403,7 +467,7 @@ const syncUpstreamModels = async () => {
     } else {
       return
     }
-    if (!isCurrentSync()) return
+    if (!isCurrentSync() || (props.updateModels && snapshot !== draftSnapshot())) return
 
     if (result.discovery_source === 'configured_fallback') {
       appStore.showWarning(t('admin.accounts.grokModelDiagnostics.configuredFallback'))
@@ -430,7 +494,7 @@ const syncUpstreamModels = async () => {
       }
     }
 
-    emit('update:modelValue', newModels)
+    if (!await applyModels(newModels, 'upstream')) return
     const warnings = result.warnings ?? []
     const hasPartialMetadata = warnings.some(
       warning => warning.code === 'upstream_model_metadata_partial'
@@ -478,6 +542,11 @@ const handleFetchUpstreamModels = () => {
 }
 
 const clearAll = () => {
+  if (props.updateModels) {
+    invalidatePendingModels()
+    customModel.value = ''
+  }
+  emit('clear-all')
   emit('update:modelValue', [])
 }
 

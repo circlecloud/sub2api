@@ -1,11 +1,17 @@
 package handler
 
 import (
+	"bytes"
+	"encoding/json"
+	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 )
 
@@ -118,4 +124,32 @@ func (h *GatewayHandler) respondAvailableGroupModels(c *gin.Context, userID, gro
 	}
 
 	response.NotFound(c, "Group not found")
+}
+
+func modelIDsFromGroupCatalog(catalog *service.OpenAIModelsResponse) ([]string, error) {
+	invalidCatalog := infraerrors.New(http.StatusBadGateway, "", "Invalid model catalogue")
+	if catalog == nil {
+		return nil, invalidCatalog
+	}
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(catalog.Body, &envelope); err != nil {
+		return nil, invalidCatalog.WithCause(err)
+	}
+	data := bytes.TrimSpace(envelope["data"])
+	if len(data) == 0 || data[0] != '[' {
+		return nil, invalidCatalog
+	}
+	var entries []map[string]json.RawMessage
+	if err := json.Unmarshal(data, &entries); err != nil {
+		return nil, invalidCatalog.WithCause(err)
+	}
+	models := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		var id string
+		if err := json.Unmarshal(entry["id"], &id); err != nil || strings.TrimSpace(id) == "" {
+			return nil, invalidCatalog
+		}
+		models = append(models, id)
+	}
+	return models, nil
 }

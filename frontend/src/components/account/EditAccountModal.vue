@@ -1636,27 +1636,35 @@
       </div>
 
       <!-- Antigravity model restriction (applies to all antigravity types) -->
-      <!-- Antigravity 只支持模型映射模式，不支持白名单模式 -->
-      <div v-if="account.platform === 'antigravity'" class="border-t border-gray-200 pt-4 dark:border-dark-600">
+      <div v-if="account.platform === 'antigravity'" data-testid="antigravity-model-config" class="border-t border-gray-200 pt-4 dark:border-dark-600">
         <label class="input-label">{{ t('admin.accounts.modelRestriction') }}</label>
 
-        <!-- Mapping Mode Only (no toggle for Antigravity) -->
-        <div>
-          <div class="mb-3 rounded-lg bg-purple-50 p-3 dark:bg-purple-900/20">
-            <p class="text-xs text-purple-700 dark:text-purple-400">{{ t('admin.accounts.mapRequestModels') }}</p>
-          </div>
-
-          <div class="mb-3 flex flex-wrap gap-2">
-            <button
-              type="button"
-              @click="syncAntigravityUpstreamModels"
-              :disabled="isSyncingAntigravityUpstream || !account?.id"
-              class="rounded-lg border border-emerald-200 px-3 py-1.5 text-sm text-emerald-600 hover:bg-emerald-50 disabled:cursor-not-allowed disabled:opacity-60 dark:border-emerald-800 dark:text-emerald-400 dark:hover:bg-emerald-900/30"
-            >
-              {{ isSyncingAntigravityUpstream ? t('admin.accounts.syncUpstreamModelsLoading') : t('admin.accounts.syncUpstreamModels') }}
-            </button>
-          </div>
-
+        <div class="mb-4 flex gap-2">
+          <button
+            v-for="mode in (['whitelist', 'mapping'] as const)" :key="mode"
+            type="button" :data-testid="`antigravity-mode-${mode}`"
+            :aria-pressed="antigravityModelRestrictionMode === mode"
+            @click="antigravityModelRestrictionMode = mode"
+            :class="['flex-1 rounded-lg px-4 py-2 text-sm font-medium transition-all', antigravityModelRestrictionMode === mode
+              ? 'bg-primary-100 text-primary-700 dark:bg-primary-900/30 dark:text-primary-400'
+              : 'bg-gray-100 text-gray-600 hover:bg-gray-200 dark:bg-dark-600 dark:text-gray-400 dark:hover:bg-dark-500']"
+          >{{ t(mode === 'whitelist' ? 'admin.accounts.modelWhitelist' : 'admin.accounts.modelMapping') }}</button>
+        </div>
+        <ModelWhitelistSelector
+          ref="antigravityWhitelistRef"
+          :model-value="antigravityWhitelistModels"
+          :model-mappings="antigravityModelMappings"
+          platform="antigravity"
+          :account-id="account.id"
+          :available-models="antigravityAvailableModels"
+          :show-selection="antigravityModelRestrictionMode === 'whitelist'"
+          :model-draft-key="antigravityModelDraftKey"
+          :load-related-models="loadAntigravitySupportedModels"
+          :update-models="antigravityModelDraft.updateModels"
+          :clear-all-tooltip="t('admin.accounts.antigravityEmptyModelsHint')"
+          @clear-all="antigravityModelDraft.clear"
+        />
+        <div v-if="antigravityModelRestrictionMode === 'mapping'">
           <div v-if="antigravityModelMappings.length > 0" class="mb-3 space-y-2">
             <div
               v-for="(mapping, index) in antigravityModelMappings"
@@ -1728,6 +1736,7 @@
               :key="preset.label"
               type="button"
               @click="addAntigravityPresetMapping(preset.from, preset.to)"
+              :disabled="antigravityWhitelistRef?.isUpdatingSelection"
               :class="['rounded-lg px-3 py-1 text-xs transition-colors', preset.color]"
             >
               + {{ preset.label }}
@@ -3433,7 +3442,7 @@
         <button
           type="submit"
           form="edit-account-form"
-          :disabled="submitting"
+          :disabled="submitting || antigravityModelsPending"
           class="btn btn-primary"
           data-tour="account-form-submit"
         >
@@ -3480,6 +3489,7 @@
 import { ref, reactive, computed, watch, nextTick, onBeforeUnmount, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
+import { useGoogleSettingsStore } from '@/stores/googleSettings'
 
 import { adminAPI } from '@/api/admin'
 import type { SyncUpstreamModelsResult } from '@/api/admin/accounts'
@@ -3638,6 +3648,7 @@ const emit = defineEmits<{
 
 const { t } = useI18n()
 const appStore = useAppStore()
+const googleSettingsStore = useGoogleSettingsStore()
 const browserTimeZone = getBrowserTimeZone()
 
 const selectableGroups = computed(() => {
@@ -4253,10 +4264,40 @@ const readUpstreamRequestIdHeader = (extra: unknown): string => {
 }
 const allowOverages = ref(false) // For antigravity accounts: enable AI Credits overages
 const antigravityProjectId = ref('')
-const antigravityModelRestrictionMode = ref<'whitelist' | 'mapping'>('whitelist')
-const antigravityWhitelistModels = ref<string[]>([])
-const antigravityModelMappings = ref<ModelMapping[]>([])
-const isSyncingAntigravityUpstream = ref(false)
+const antigravityRequestMode = ref<AntigravityRequestMode>('default')
+const antigravityRequestModeOptions = computed(() => [
+  { value: 'default', label: t('admin.accounts.antigravityRequestModeDefault') },
+  { value: 'ide', label: t('admin.accounts.antigravityRequestModeIDE') }
+])
+const setAntigravityRequestMode = (value: string | number | boolean | null) => {
+  if (value === 'default' || value === 'ide') antigravityRequestMode.value = value
+}
+const antigravityModelDraftKey = computed(() => JSON.stringify([props.show, props.account?.id, props.account?.platform, props.account?.type]))
+const antigravityModelDraft = useAntigravityModelDraft(() => antigravityModelDraftKey.value)
+const antigravityWhitelistRef = ref<InstanceType<typeof ModelWhitelistSelector> | null>(null)
+const antigravityModelsPending = computed(() => props.account?.platform === 'antigravity' &&
+  (antigravityModelDraft.pending.value || Boolean(antigravityWhitelistRef.value?.isPending)))
+const { mode: antigravityModelRestrictionMode, allowedModels: antigravityWhitelistModels, mappings: antigravityModelMappings } = antigravityModelDraft
+const antigravityAvailableModels = ref<string[]>()
+let antigravityCatalogRequest = 0
+const loadAntigravitySupportedModels = async () => {
+  const id = props.account?.id
+  if (!id) return []
+  const request = ++antigravityCatalogRequest
+  const context = antigravityModelDraftKey.value
+  const models = await adminAPI.accounts.getAvailableModels(id, { refresh: true })
+  const ids = [...new Set(models.map(model => model.id.trim()).filter(Boolean))]
+  if (request === antigravityCatalogRequest && context === antigravityModelDraftKey.value) {
+    antigravityAvailableModels.value = ids
+  }
+  return ids
+}
+const kiroCredentials = ref<Record<string, unknown>>({})
+const kiroExtra = ref<Record<string, unknown>>({})
+const fireflyAnonymousCredentialCount = ref(8)
+const fireflyCookie = ref('')
+const fireflyAuthMode = computed(() => props.account?.credentials?.auth_mode === 'adobe' ? 'adobe' : 'anonymous')
+watch([() => props.show, () => props.account], () => { fireflyCookie.value = '' })
 const tempUnschedEnabled = ref(false)
 const accountSchedulingThresholdOverrideEnabled = ref(false)
 const accountSchedulingThresholdOverrideValue = ref(100)
@@ -5139,36 +5180,14 @@ const syncFormFromAccount = (newAccount: Account | null) => {
     resetQuotaNotify()
   }
 
-  // Load antigravity model mapping (Antigravity 只支持映射模式)
+  antigravityAvailableModels.value = undefined
+  antigravityCatalogRequest += 1
   if (newAccount.platform === 'antigravity') {
+    antigravityAvailableModels.value = []
     const credentials = newAccount.credentials as Record<string, unknown> | undefined
-
-    // Antigravity 始终使用映射模式
-    antigravityModelRestrictionMode.value = 'mapping'
-    antigravityWhitelistModels.value = []
-
-    // 从 model_mapping 读取映射配置
-    const rawAgMapping = credentials?.model_mapping as Record<string, string> | undefined
-    if (rawAgMapping && typeof rawAgMapping === 'object') {
-      const entries = Object.entries(rawAgMapping)
-      // 无论是白名单样式(key===value)还是真正的映射，都统一转换为映射列表
-      antigravityModelMappings.value = entries.map(([from, to]) => ({ from, to }))
-    } else {
-      // 兼容旧数据：从 model_whitelist 读取，转换为映射格式
-      const rawWhitelist = credentials?.model_whitelist
-      if (Array.isArray(rawWhitelist) && rawWhitelist.length > 0) {
-        antigravityModelMappings.value = rawWhitelist
-          .map((v) => String(v).trim())
-          .filter((v) => v.length > 0)
-          .map((m) => ({ from: m, to: m }))
-      } else {
-        antigravityModelMappings.value = []
-      }
-    }
+    antigravityModelDraft.reset(credentials?.model_mapping as Record<string, unknown> | undefined, credentials?.model_whitelist)
   } else {
-    antigravityModelRestrictionMode.value = 'mapping'
-    antigravityWhitelistModels.value = []
-    antigravityModelMappings.value = []
+    antigravityModelDraft.reset()
   }
 
   // Load quota control settings (Anthropic OAuth/SetupToken only)
@@ -5416,6 +5435,14 @@ watch(
     if (!wasShow || newAccount !== previousAccount) {
       syncFormFromAccount(newAccount)
       loadTLSProfiles()
+      if (newAccount.platform === 'antigravity') {
+        void googleSettingsStore.load({ force: true }).catch(() => {})
+        void loadAntigravitySupportedModels().catch(error => {
+          if (props.show && props.account?.id === newAccount.id) {
+            appStore.showError(extractApiErrorMessage(error, t('admin.accounts.modelConfigurationFailed')))
+          }
+        })
+      }
     }
   },
   { immediate: true }
@@ -5452,7 +5479,7 @@ const removeOpenAICompactModelMapping = (index: number) => {
 }
 
 const removeAntigravityModelMapping = (index: number) => {
-  antigravityModelMappings.value.splice(index, 1)
+  antigravityModelDraft.removeMapping(index)
 }
 
 const addAntigravityPresetMapping = (from: string, to: string) => {
@@ -5461,54 +5488,10 @@ const addAntigravityPresetMapping = (from: string, to: string) => {
     appStore.showInfo(t('admin.accounts.mappingExists', { model: from }))
     return
   }
-  antigravityModelMappings.value.push({ from, to })
-}
-
-const syncAntigravityUpstreamModels = async () => {
-  if (!props.account?.id || isSyncingAntigravityUpstream.value) return
-
-  isSyncingAntigravityUpstream.value = true
-  try {
-    const result = await adminAPI.accounts.syncUpstreamModels(props.account.id)
-    const upstreamModels = result.models.map((model) => model.trim()).filter(Boolean)
-    if (upstreamModels.length === 0) {
-      appStore.showInfo(t('admin.accounts.syncUpstreamModelsEmpty'))
-      return
-    }
-
-    let addedCount = 0
-    for (const model of upstreamModels) {
-      const exists = antigravityModelMappings.value.some((mapping) => mapping.from === model)
-      if (!exists) {
-        antigravityModelMappings.value.push({ from: model, to: model })
-        addedCount += 1
-      }
-    }
-
-    const warnings = result.warnings ?? []
-    const hasPartialMetadata = warnings.some(
-      (warning) => warning.code === 'upstream_model_metadata_partial'
-    )
-    const hasIncompleteMetadata = warnings.some(
-      (warning) => warning.code === 'upstream_model_metadata_incomplete'
-    )
-    if (hasIncompleteMetadata) {
-      appStore.showWarning(t('admin.accounts.syncUpstreamModelsMetadataIncomplete'))
-      return
-    }
-    if (addedCount > 0) {
-      appStore.showSuccess(t('admin.accounts.syncUpstreamModelsSuccess', { count: addedCount, total: upstreamModels.length }))
-    } else {
-      appStore.showInfo(t('admin.accounts.syncUpstreamModelsNoChanges', { count: upstreamModels.length }))
-    }
-    if (hasPartialMetadata) {
-      appStore.showWarning(t('admin.accounts.syncUpstreamModelsMetadataPartial'))
-    }
-  } catch (error) {
-    const message = extractApiErrorMessage(error, t('admin.accounts.syncUpstreamModelsFailed'))
-    appStore.showError(t('admin.accounts.syncUpstreamModelsError', { message }))
-  } finally {
-    isSyncingAntigravityUpstream.value = false
+  if (from === to) {
+    void antigravityWhitelistRef.value?.selectModel(from)
+  } else {
+    antigravityModelMappings.value.push({ from, to })
   }
 }
 
@@ -5950,6 +5933,7 @@ const persistGrokMediaEligibility = async (accountID: number, updatedAccount: Ac
 }
 
 const submitUpdateAccount = async (accountID: number, updatePayload: Record<string, unknown>) => {
+  if (antigravityModelsPending.value) return
   submitting.value = true
   try {
     let updatedAccount = await adminAPI.accounts.update(accountID, withAntigravityConfirmFlag(updatePayload))
@@ -5985,6 +5969,7 @@ const normalizeConcurrency = () => {
 }
 
 const handleSubmit = async () => {
+  if (antigravityModelsPending.value) return
 
   if (!props.account) return
   const accountID = props.account.id
@@ -6450,7 +6435,6 @@ const handleSubmit = async () => {
     }
 
     // Antigravity: persist model mapping to credentials (applies to all antigravity types)
-    // Antigravity 只支持映射模式
     if (props.account.platform === 'antigravity') {
       const currentCredentials = (updatePayload.credentials as Record<string, unknown>) ||
         ((props.account.credentials as Record<string, unknown>) || {})
@@ -6463,12 +6447,7 @@ const handleSubmit = async () => {
       delete newCredentials.model_whitelist
       delete newCredentials.model_mapping
 
-      // 只使用映射模式
-      const antigravityModelMapping = buildModelMappingObject(
-        'mapping',
-        [],
-        antigravityModelMappings.value
-      )
+      const antigravityModelMapping = antigravityModelDraft.serialize()
       if (antigravityModelMapping) {
         newCredentials.model_mapping = antigravityModelMapping
       }

@@ -5,8 +5,18 @@ import {
   resetPlatformCatalog,
   setPlatformCatalog
 } from '@/constants/platformCatalog'
+import { createPinia, setActivePinia } from 'pinia'
 import { defineComponent } from 'vue'
+
+beforeEach(() => setActivePinia(createPinia()))
 import ModelWhitelistSelector from '../ModelWhitelistSelector.vue'
+import { useGoogleSettingsStore } from '@/stores/googleSettings'
+import { getGoogleSettings, updateGoogleSettings } from '@/api/admin/settings'
+
+vi.mock('@/api/admin/settings', () => ({
+  getGoogleSettings: vi.fn(),
+  updateGoogleSettings: vi.fn()
+}))
 
 const {
   copyToClipboard,
@@ -123,6 +133,131 @@ function findModelRow(wrapper: ReturnType<typeof mountSelector>, modelId: string
 }
 
 describe('ModelWhitelistSelector', () => {
+  it('loads related candidates on click and routes AG selection through optional callbacks in both modes', async () => {
+    const updateModels = vi.fn().mockResolvedValue(true)
+    const loadRelatedModels = vi.fn().mockResolvedValue(['fresh-model', 'saved'])
+    const wrapper = mountSelector({ platform: 'antigravity', modelValue: ['saved'], showSelection: false,
+      loadRelatedModels, updateModels, clearAllTooltip: 'inherit site catalog' })
+    expect(loadRelatedModels).not.toHaveBeenCalled()
+    expect(wrapper.find('div.cursor-pointer').exists()).toBe(false)
+    await wrapper.get('[data-testid="fill-related-models"]').trigger('click')
+    await flushPromises()
+    expect(updateModels).toHaveBeenCalledWith(['saved', 'fresh-model'], 'related')
+    const pending = deferred<string[]>()
+    loadRelatedModels.mockReturnValueOnce(pending.promise)
+    await wrapper.get('[data-testid="fill-related-models"]').trigger('click')
+    expect(wrapper.vm.isPending).toBe(true)
+    await wrapper.get('[data-testid="clear-all-models"]').trigger('click')
+    expect(wrapper.vm.isPending).toBe(false)
+    pending.resolve(['late-model'])
+    await flushPromises()
+    expect(updateModels).toHaveBeenCalledTimes(1)
+    expect(wrapper.emitted('clear-all')).toEqual([[]])
+    expect(wrapper.get('[data-testid="clear-all-models"]').attributes('title')).toBe('inherit site catalog')
+    wrapper.unmount()
+  })
+
+  it('offers configured custom IDs and retained selections without loading administrator settings', async () => {
+    useGoogleSettingsStore().settings = {
+      antigravity_model_ids: ['custom-ag-model'], antigravity_hidden_quota_windows: []
+    }
+    const wrapper = mountSelector({ platform: 'antigravity', modelValue: ['saved-hidden-model'] })
+    await wrapper.get('div.cursor-pointer').trigger('click')
+    expect(wrapper.findAll('[data-testid="model-option"]').map(row => row.text())).toEqual([
+      'custom-ag-model', 'saved-hidden-model'
+    ])
+    await findModelRow(wrapper, 'custom-ag-model').get('[data-testid="select-model"]').trigger('click')
+    expect(wrapper.emitted('update:modelValue')).toEqual([[['saved-hidden-model', 'custom-ag-model']]])
+    expect(getGoogleSettings).not.toHaveBeenCalled()
+    expect(updateGoogleSettings).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it.each([{ platforms: ['antigravity', 'gemini'] }, { platforms: [] }])('merges candidate sources before deduplicating shared IDs for $platforms', async ({ platforms }) => {
+    useGoogleSettingsStore().settings = {
+      antigravity_model_ids: ['custom-ag-model'], antigravity_hidden_quota_windows: []
+    }
+    const wrapper = mountSelector({ platform: undefined, platforms })
+    await wrapper.get('div.cursor-pointer').trigger('click')
+    const ids = wrapper.findAll('[data-testid="model-option"]').map(row => row.text())
+    expect(ids).toContain('custom-ag-model')
+    expect(ids).toContain('gemini-3-flash')
+    expect(ids.filter(id => id === 'gemini-3-flash')).toHaveLength(1)
+    expect(ids).not.toContain('gemini-4-argon-high')
+    expect(getGoogleSettings).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('refreshes candidates after a successful save without rewriting selection or wildcard mappings', async () => {
+    const settings = useGoogleSettingsStore()
+    settings.settings = { antigravity_model_ids: ['old-ag'], antigravity_hidden_quota_windows: [] }
+    const mappings = [{ from: 'custom-*', to: 'upstream-model' }, { from: 'hidden', to: 'hidden-target' }]
+    const wrapper = mountSelector({ platform: 'antigravity', modelValue: ['old-ag', 'saved-hidden'], modelMappings: mappings })
+    await wrapper.get('div.cursor-pointer').trigger('click')
+    vi.mocked(updateGoogleSettings).mockResolvedValueOnce({
+      antigravity_model_ids: ['custom-new'], antigravity_hidden_quota_windows: []
+    })
+    await settings.save({ antigravity_model_ids: ['custom-new'] })
+    await flushPromises()
+    expect(wrapper.findAll('[data-testid="model-option"]').map(row => row.text())).toEqual([
+      'custom-new', 'old-ag', 'saved-hidden'
+    ])
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+    expect(wrapper.props('modelMappings')).toEqual(mappings)
+    wrapper.unmount()
+  })
+
+  it('retains the last catalog and selected options when a refresh fails', async () => {
+    const settings = useGoogleSettingsStore()
+    settings.settings = { antigravity_model_ids: ['last-known'], antigravity_hidden_quota_windows: [] }
+    vi.mocked(getGoogleSettings).mockRejectedValueOnce(new Error('unavailable'))
+    const wrapper = mountSelector({ platform: 'antigravity', modelValue: ['saved-hidden'] })
+    await expect(settings.load({ force: true })).rejects.toThrow('unavailable')
+    await wrapper.get('div.cursor-pointer').trigger('click')
+    expect(wrapper.findAll('[data-testid="model-option"]').map(row => row.text())).toEqual(['last-known', 'saved-hidden'])
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('uses an explicit user-visible group catalog without exposing administrator-only candidates or requesting settings', async () => {
+    useGoogleSettingsStore().settings = { antigravity_model_ids: ['admin-directory-model'], antigravity_hidden_quota_windows: [] }
+    const wrapper = mountSelector({ platform: undefined, availableModels: ['visible-group-model'], modelValue: ['saved-custom'] })
+    await wrapper.get('div.cursor-pointer').trigger('click')
+    expect(wrapper.findAll('[data-testid="model-option"]').map(row => row.text())).toEqual(['visible-group-model', 'saved-custom'])
+    expect(getGoogleSettings).not.toHaveBeenCalled()
+    expect(updateGoogleSettings).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('retains the current directory and selected options when a settings save fails', async () => {
+    const settings = useGoogleSettingsStore()
+    settings.settings = { antigravity_model_ids: ['last-known'], antigravity_hidden_quota_windows: [] }
+    vi.mocked(updateGoogleSettings).mockRejectedValueOnce(new Error('save failed'))
+    const wrapper = mountSelector({ platform: 'antigravity', modelValue: ['saved-custom'] })
+    await expect(settings.save({ antigravity_model_ids: ['draft-model'] })).rejects.toThrow('save failed')
+    await wrapper.get('div.cursor-pointer').trigger('click')
+    expect(wrapper.findAll('[data-testid="model-option"]').map(row => row.text())).toEqual(['last-known', 'saved-custom'])
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('retains selections as options even when an explicit candidate catalog is empty', async () => {
+    const wrapper = mountSelector({ modelValue: ['saved-custom'], availableModels: [] })
+    await wrapper.get('div.cursor-pointer').trigger('click')
+    expect(findModelRow(wrapper, 'saved-custom').exists()).toBe(true)
+    expect(getGoogleSettings).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('keeps Antigravity upstream synchronization independent of the display directory', async () => {
+    useGoogleSettingsStore().settings = { antigravity_model_ids: ['visible'], antigravity_hidden_quota_windows: [] }
+    syncUpstreamModels.mockResolvedValueOnce({ models: ['upstream-hidden'] })
+    const wrapper = mountSelector({ platform: 'antigravity', accountId: 42, modelValue: ['saved-hidden'] })
+    await wrapper.vm.syncUpstreamModels()
+    expect(wrapper.emitted('update:modelValue')).toEqual([[['saved-hidden', 'upstream-hidden']]])
+    wrapper.unmount()
+  })
+
   it('syncs an explicit account catalog with metadata while retaining selected models', async () => {
     const catalog = { models: ['future-model'], metadata: { 'future-model': { id: 'future-model', display_name: 'Future', supported_reasoning_levels: ['high'] } } }
     syncUpstreamModels.mockResolvedValue(catalog)
@@ -153,6 +288,8 @@ describe('ModelWhitelistSelector', () => {
     if (mode !== 'unmount') wrapper.unmount()
   })
   beforeEach(() => {
+    vi.mocked(getGoogleSettings).mockReset()
+    vi.mocked(updateGoogleSettings).mockReset()
     copyToClipboard.mockClear()
     showError.mockReset()
     showSuccess.mockReset()

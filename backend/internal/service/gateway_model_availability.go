@@ -127,6 +127,10 @@ func (s *GatewayService) DiagnoseModelAvailabilityForPlatform(
 	for i := range projected {
 		accounts[i] = *projected[i]
 	}
+	accounts, err = hydrateAntigravityModelAccounts(WithAntigravityModelRequestSnapshot(ctx), s.settingService, accounts)
+	if err != nil {
+		return ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}
+	}
 	diag := ModelAvailabilityDiagnosis{}
 	var earliestRecovery time.Duration
 	// A supporting account with no persisted cooldown is waiting on a runtime
@@ -424,6 +428,124 @@ func (s *GatewayService) GetAvailableModelsWithError(ctx context.Context, groupI
 	var loadErr error
 	models := s.getAvailableModels(ctx, groupID, platform, &loadErr)
 	return models, loadErr
+}
+
+// GetDiscoveryModelsWithError reads an uncached listing projection. Routing callers
+// continue using GetAvailableModels and its independent raw inventory cache.
+// A non-nil empty result is authoritative and must not trigger static defaults.
+func (s *GatewayService) GetDiscoveryModelsWithError(ctx context.Context, groupID *int64, platform string) ([]string, error) {
+	if s != nil && s.channelService != nil && groupID != nil {
+		if _, err := s.channelService.GetChannelForGroup(ctx, *groupID); err != nil {
+			return nil, err
+		}
+	}
+	var loadErr error
+	models := s.getModelsInventory(ctx, groupID, platform, &loadErr, true, nil)
+	return models, loadErr
+}
+
+// GetNonAntigravityDiscoveryModelsWithError identifies the independent sources
+// that retain legacy allowlist expansion. It never reads the raw inventory cache.
+func (s *GatewayService) GetNonAntigravityDiscoveryModelsWithError(ctx context.Context, groupID *int64, platform string) ([]string, bool, error) {
+	if s != nil && s.channelService != nil && groupID != nil {
+		if _, err := s.channelService.GetChannelForGroup(ctx, *groupID); err != nil {
+			return nil, false, err
+		}
+	}
+	var loadErr error
+	projection := &discoveryAccountProjection{nativeOnly: true}
+	models := s.getModelsInventory(ctx, groupID, platform, &loadErr, true, projection)
+	return models, projection.hasSources, loadErr
+}
+
+// GetAntigravityDiscoveryModelsWithError retains the exact AG contribution for
+// permission projection without changing native sources or runtime inventories.
+func (s *GatewayService) GetAntigravityDiscoveryModelsWithError(ctx context.Context, groupID *int64, platform string) ([]string, bool, error) {
+	if s != nil && s.channelService != nil && groupID != nil {
+		if _, err := s.channelService.GetChannelForGroup(ctx, *groupID); err != nil {
+			return nil, false, err
+		}
+	}
+	var loadErr error
+	projection := &discoveryAccountProjection{antigravityOnly: true}
+	models := s.getModelsInventory(ctx, groupID, platform, &loadErr, true, projection)
+	return models, projection.hasSources, loadErr
+}
+
+type discoveryAccountProjection struct {
+	nativeOnly      bool
+	antigravityOnly bool
+	hasSources      bool
+}
+
+// FilterDiscoveryGroupModelIDs permits legacy alias materialization only from
+// independent native/fixed-route sources. Antigravity contributions remain exact
+// concrete directory IDs even when group permissions normalize case or thinking.
+func FilterDiscoveryGroupModelIDs(allowlist GroupModelAllowlist, source, legacySources, antigravitySources []string) []string {
+	if !allowlist.Enabled {
+		return source
+	}
+	available := make(map[string]bool, len(source))
+	for _, id := range source {
+		available[id] = true
+	}
+	seen := make(map[string]bool)
+	out := make([]string, 0, len(source))
+	add := func(id string) {
+		key := strings.ToLower(id)
+		if !seen[key] {
+			seen[key] = true
+			out = append(out, id)
+		}
+	}
+	for _, entry := range allowlist.Models {
+		permission := GroupModelAllowlist{Enabled: true, Models: []string{entry}}
+		legacyAllowed := make(map[string]bool)
+		for _, id := range permission.FilterForListing(legacySources) {
+			legacyAllowed[id] = true
+		}
+		for _, id := range permission.FilterForListing(source) {
+			if legacyAllowed[id] {
+				add(id)
+			}
+		}
+		for _, id := range antigravitySources {
+			if available[id] && permission.Allows(id) {
+				add(id)
+			}
+		}
+	}
+	return out
+}
+
+// DiscoveryFallbackModels preserves native fallback contracts without adding a
+// native static catalogue on behalf of an Antigravity-only mixed source.
+func (s *GatewayService) DiscoveryFallbackModels(ctx context.Context, groupID *int64, platform string, fallback []string) ([]string, error) {
+	if platform != PlatformAnthropic {
+		return fallback, nil
+	}
+	accounts, err := s.listAccountsForAvailableModels(ctx, groupID, platform)
+	if err != nil {
+		return nil, err
+	}
+	hasAntigravity := false
+	for i := range accounts {
+		if !accountCanContributeModelInventory(&accounts[i], platform, AccountInterfaceCapabilityText, true) {
+			continue
+		}
+		if accounts[i].Platform != PlatformAntigravity {
+			return fallback, nil
+		}
+		hasAntigravity = true
+	}
+	if hasAntigravity {
+		return nil, nil
+	}
+	return fallback, nil
+}
+
+func (s *GatewayService) getAvailableModels(ctx context.Context, groupID *int64, platform string, loadErr *error) []string {
+	return s.getModelsInventory(ctx, groupID, platform, loadErr, false, nil)
 }
 
 func (s *GatewayService) getModelsInventory(ctx context.Context, groupID *int64, platform string, loadErr *error, discovery bool, projection *discoveryAccountProjection) []string {

@@ -117,7 +117,9 @@ func (s *GeminiMessagesCompatService) SelectAccountForModel(ctx context.Context,
 	return s.SelectAccountForModelWithExclusions(ctx, groupID, sessionHash, requestedModel, nil)
 }
 
-func (s *GeminiMessagesCompatService) SelectAccountForModelWithExclusions(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}) (*Account, error) {
+func (s *GeminiMessagesCompatService) SelectAccountForModelWithExclusions(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}) (selectedAccount *Account, selectionErr error) {
+	ctx = WithAntigravityModelRequestSnapshot(ctx)
+	defer func() { selectionErr = antigravitySelectionError(ctx, selectionErr) }()
 	// 1. 确定目标平台和调度模式
 	// Determine target platform and scheduling mode
 	platform, useMixedScheduling, hasForcePlatform, err := s.resolvePlatformAndSchedulingMode(ctx, groupID)
@@ -145,6 +147,11 @@ func (s *GeminiMessagesCompatService) SelectAccountForModelWithExclusions(ctx co
 		if err != nil {
 			return nil, fmt.Errorf("query accounts failed: %w", err)
 		}
+	}
+
+	accounts, err = hydrateAntigravitySchedulingAccounts(ctx, s.antigravityModelSettings(), accounts)
+	if err != nil {
+		return nil, err
 	}
 
 	// 4. 按优先级 + LRU 选择最佳账号
@@ -436,16 +443,30 @@ func (s *GeminiMessagesCompatService) GetAntigravityGatewayService() *Antigravit
 	return s.antigravityGatewayService
 }
 
-func (s *GeminiMessagesCompatService) getSchedulableAccount(ctx context.Context, accountID int64) (*Account, error) {
-	if s.schedulerSnapshot != nil {
-		return s.schedulerSnapshot.GetAccount(ctx, accountID)
+func (s *GeminiMessagesCompatService) antigravityModelSettings() *SettingService {
+	if s.antigravityGatewayService != nil {
+		return s.antigravityGatewayService.settingService
 	}
-	return s.accountRepo.GetByID(ctx, accountID)
+	return nil
+}
+
+func (s *GeminiMessagesCompatService) getSchedulableAccount(ctx context.Context, accountID int64) (*Account, error) {
+	var account *Account
+	var err error
+	if s.schedulerSnapshot != nil {
+		account, err = s.schedulerSnapshot.GetAccount(ctx, accountID)
+	} else {
+		account, err = s.accountRepo.GetByID(ctx, accountID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return hydrateAntigravityModelDefaults(ctx, s.antigravityModelSettings(), account)
 }
 
 func (s *GeminiMessagesCompatService) hydrateSelectedAccount(ctx context.Context, account *Account) (*Account, error) {
 	if account == nil || s.schedulerSnapshot == nil {
-		return account, nil
+		return hydrateAntigravityModelDefaults(ctx, s.antigravityModelSettings(), account)
 	}
 	hydrated, err := s.schedulerSnapshot.GetAccount(ctx, account.ID)
 	if err != nil {
@@ -454,7 +475,7 @@ func (s *GeminiMessagesCompatService) hydrateSelectedAccount(ctx context.Context
 	if hydrated == nil {
 		return nil, fmt.Errorf("selected gemini account %d not found during hydration", account.ID)
 	}
-	return hydrated, nil
+	return hydrateAntigravityModelDefaults(ctx, s.antigravityModelSettings(), hydrated)
 }
 
 func (s *GeminiMessagesCompatService) listSchedulableAccountsOnce(ctx context.Context, groupID *int64, platform string, hasForcePlatform bool) ([]Account, error) {
@@ -500,24 +521,45 @@ func (s *GeminiMessagesCompatService) validateUpstreamBaseURL(raw string) (strin
 // AntigravityGeminiModelIDs returns the effective Gemini mappings of schedulable
 // Antigravity accounts. Mixed routes must additionally respect the account opt-in.
 func (s *GeminiMessagesCompatService) AntigravityGeminiModelIDs(ctx context.Context, groupID *int64, requireMixed bool) ([]string, error) {
+	return s.AntigravityGeminiDiscoveryModelIDs(ctx, groupID, requireMixed, s.antigravityModelSettings())
+}
+
+// AntigravityGeminiDiscoveryModelIDs is the directory projection for list
+// endpoints. A nil slice means no eligible source; an empty slice means a valid
+// source whose effective directory is empty.
+func (s *GeminiMessagesCompatService) AntigravityGeminiDiscoveryModelIDs(ctx context.Context, groupID *int64, requireMixed bool, settings *SettingService) ([]string, error) {
+	ctx = WithAntigravityModelRequestSnapshot(ctx)
 	accounts, err := s.listSchedulableAccountsOnce(ctx, groupID, PlatformAntigravity, false)
 	if err != nil {
 		return nil, err
 	}
-	seen := make(map[string]struct{})
-	for _, account := range accounts {
+	var models []string
+	var directoryErr error
+	seen := make(map[string]bool)
+	for i := range accounts {
+		account := &accounts[i]
 		if account.Platform != PlatformAntigravity || (requireMixed && !account.IsMixedSchedulingEnabled()) {
 			continue
 		}
-		for model := range account.GetModelMapping() {
-			if isAntigravityGeminiModel(model) {
-				seen[model] = struct{}{}
+		ids, err := AntigravityDiscoveryModelIDs(ctx, settings, account, PlatformGemini)
+		if err != nil {
+			if directoryErr == nil {
+				directoryErr = err
+			}
+			continue
+		}
+		if models == nil {
+			models = make([]string, 0)
+		}
+		for _, id := range ids {
+			if !seen[id] {
+				seen[id] = true
+				models = append(models, id)
 			}
 		}
 	}
-	models := make([]string, 0, len(seen))
-	for model := range seen {
-		models = append(models, model)
+	if models == nil && directoryErr != nil {
+		return nil, directoryErr
 	}
 	sort.Strings(models)
 	return models, nil
@@ -550,6 +592,17 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 		return nil, fmt.Errorf("missing model")
 	}
 
+	if account.Platform == PlatformAntigravity {
+		var err error
+		account, err = hydrateAntigravityModelDefaults(ctx, s.antigravityModelSettings(), account)
+		if err != nil {
+			_ = s.writeClaudeError(c, http.StatusInternalServerError, "api_error", "Failed to load model configuration")
+			return nil, err
+		}
+		if mapAntigravityModel(account, req.Model) == "" {
+			return nil, s.writeClaudeError(c, http.StatusForbidden, "permission_error", fmt.Sprintf("model %s not in whitelist", req.Model))
+		}
+	}
 	originalModel := req.Model
 	mappedModel := req.Model
 	if account.Type == AccountTypeAPIKey || account.Type == AccountTypeServiceAccount {
@@ -1108,7 +1161,18 @@ func isGeminiSignatureRelatedError(respBody []byte) bool {
 	return strings.Contains(msg, "thought_signature") || strings.Contains(msg, "signature")
 }
 
-func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.Context, account *Account, originalModel string, action string, stream bool, body []byte) (*ForwardResult, error) {
+func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.Context, account *Account, originalModel string, action string, stream bool, body []byte) (forwardResult *ForwardResult, forwardErr error) {
+	if account != nil && account.Platform == PlatformAntigravity {
+		var err error
+		account, err = hydrateAntigravityModelDefaults(ctx, s.antigravityModelSettings(), account)
+		if err != nil {
+			_ = s.writeGoogleError(c, http.StatusInternalServerError, "Failed to load model configuration")
+			return nil, err
+		}
+		if mapAntigravityModel(account, originalModel) == "" {
+			return nil, s.writeGoogleError(c, http.StatusForbidden, fmt.Sprintf("model %s not in whitelist", originalModel))
+		}
+	}
 	beginUpstreamResponseModelObservation(c)
 	beginGeminiImageOutputObservation(c)
 	clientImageSize := s.extractImageInputSize(body)

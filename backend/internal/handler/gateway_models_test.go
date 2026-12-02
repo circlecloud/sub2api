@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -78,11 +80,12 @@ func TestGatewayModelsAnthropicLongContextVariants(t *testing.T) {
 			rec := httptest.NewRecorder()
 			ctx, _ := gin.CreateTestContext(rec)
 			ctx.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
-			ctx.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{Group: &service.Group{
+			group := &service.Group{
 				ID: groupID, Platform: platform,
 				ModelAllowlist:      service.GroupModelAllowlist{Enabled: test.allowlist != nil, Models: test.allowlist},
 				ModelRoutingEnabled: test.routing != nil, ModelRouting: test.routing,
-			}})
+			}
+			ctx.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{Group: group})
 			h.Models(ctx)
 			require.Equal(t, http.StatusOK, rec.Code)
 			var response gatewayModelsResponseForTest
@@ -95,6 +98,300 @@ func TestGatewayModelsAnthropicLongContextVariants(t *testing.T) {
 				require.NotContains(t, ids, absent)
 			}
 			require.Len(t, mergeModelIDs(ids, nil), len(ids))
+			raw, err := h.localModelIDsForGroup(context.Background(), group, platform, groupModelsRaw)
+			require.NoError(t, err)
+			for _, variant := range test.wantVariants {
+				require.Contains(t, raw, variant)
+				detail := requestModelForTest(h, group, variant, "")
+				require.Equal(t, http.StatusOK, detail.Code, detail.Body.String())
+				var model gatewayModelItemForTest
+				require.NoError(t, json.Unmarshal(detail.Body.Bytes(), &model))
+				require.Equal(t, variant, model.ID)
+			}
+			for _, absent := range test.absent {
+				require.NotContains(t, raw, absent)
+			}
+		})
+	}
+}
+
+func TestGatewayModels_AnthropicLongContextGroupCatalog(t *testing.T) {
+	for _, mixed := range []bool{false, true} {
+		t.Run("mixed="+fmt.Sprint(mixed), func(t *testing.T) {
+			f := newGroupModelsFixtureForTest()
+			group := &f.groups.groups[0]
+			group.Platform = service.PlatformAnthropic
+			group.ModelAllowlist = service.GroupModelAllowlist{Enabled: true, Models: []string{"public-a[1m]", "claude-group-catalog-test-thinking"}}
+			account := &f.inventory.byGroup[group.ID][0]
+			account.Platform = service.PlatformAnthropic
+			account.SetUpstreamModelMetadataSnapshot(service.UpstreamModelMetadataSnapshot{Models: map[string]service.UpstreamModelMetadata{
+				"private-upstream-a": {ContextWindow: 1_000_000},
+			}})
+			if mixed {
+				f.inventory.byGroup[group.ID] = append(f.inventory.byGroup[group.ID], service.Account{
+					ID: 2, Platform: service.PlatformAntigravity, Extra: map[string]any{"mixed_scheduling": true},
+					Credentials: map[string]any{"model_mapping": map[string]any{"claude-group-catalog-test": "claude-opus-4-6"}},
+				})
+				settings := googleDiscoverySettingsForTest(t, "claude-group-catalog-test")
+				f.handler.settingService = settings
+				f.handler.gatewayService = newGatewayModelsHandlerForTest(f.inventory, settings).gatewayService
+			}
+			assertGroupModelsCatalogForTest(t, f, []string{"public-a[1m]"})
+		})
+	}
+}
+
+func TestGatewayModels_AnthropicLongContextChannelRestrictions(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const base, variant, upstream = "public-a", "public-a[1m]", "private-upstream-a"
+	for _, test := range []struct {
+		name            string
+		billingSource   string
+		priced          []string
+		channelTarget   string
+		variantUpstream string
+		unmapped        bool
+		mixedAllowlist  bool
+		unrestricted    bool
+		wantVariant     bool
+	}{
+		{name: "unrestricted channel", billingSource: service.BillingModelSourceRequested, priced: []string{base}, unrestricted: true, wantVariant: true},
+		{name: "requested base only", billingSource: service.BillingModelSourceRequested, priced: []string{base}},
+		{name: "requested exact variant", billingSource: service.BillingModelSourceRequested, priced: []string{base, variant}, wantVariant: true},
+		{name: "requested wildcard", billingSource: service.BillingModelSourceRequested, priced: []string{"public-*"}, wantVariant: true},
+		{name: "upstream base only", billingSource: service.BillingModelSourceUpstream, priced: []string{upstream}},
+		{name: "upstream native variant", billingSource: service.BillingModelSourceUpstream, priced: []string{claude.DefaultModels[0].ID, claude.DefaultModels[0].ID + "[1m]"}, unmapped: true, wantVariant: true},
+		{name: "upstream explicit variant", billingSource: service.BillingModelSourceUpstream, priced: []string{upstream, "long-upstream"}, variantUpstream: "long-upstream", wantVariant: true},
+		{name: "upstream rejects explicit variant target", billingSource: service.BillingModelSourceUpstream, priced: []string{upstream}, variantUpstream: "long-upstream"},
+		{name: "channel mapped variant", billingSource: service.BillingModelSourceChannelMapped, priced: []string{base}, channelTarget: base, wantVariant: true},
+		{name: "channel mapped rejects variant target", billingSource: service.BillingModelSourceChannelMapped, priced: []string{base}, channelTarget: "unpriced-model"},
+		{name: "mixed allowlist cannot restore rejected variant", billingSource: service.BillingModelSourceRequested, priced: []string{base}, mixedAllowlist: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newGroupModelsFixtureForTest()
+			group := &f.groups.groups[0]
+			group.Platform = service.PlatformAnthropic
+			group.Hydrated = true
+			base, variant, upstream := base, variant, upstream
+			if test.unmapped {
+				base = claude.DefaultModels[0].ID
+				variant, upstream = base+"[1m]", base
+			}
+			account := &f.inventory.byGroup[group.ID][0]
+			account.Platform = group.Platform
+			account.Credentials["model_mapping"] = map[string]any{base: upstream}
+			if test.unmapped {
+				account.Credentials["model_mapping"] = nil
+			}
+			if test.variantUpstream != "" {
+				account.Credentials["model_mapping"].(map[string]any)[variant] = test.variantUpstream
+			}
+			account.SetUpstreamModelMetadataSnapshot(service.UpstreamModelMetadataSnapshot{Models: map[string]service.UpstreamModelMetadata{
+				upstream: {ContextWindow: 1_000_000},
+			}})
+			channel := service.Channel{
+				ID: 1, Status: service.StatusActive, RestrictModels: !test.unrestricted,
+				BillingModelSource: test.billingSource, GroupIDs: []int64{group.ID},
+				ModelPricing: []service.ChannelModelPricing{{Platform: group.Platform, Models: test.priced}},
+			}
+			if test.channelTarget != "" {
+				channel.ModelMapping = map[string]map[string]string{group.Platform: {variant: test.channelTarget}}
+			}
+			channels := service.NewChannelService(&gatewayModelsChannelRepoStub{
+				channels: []service.Channel{channel}, groupPlatforms: map[int64]string{group.ID: group.Platform},
+			}, nil, nil, nil, nil)
+			if test.variantUpstream != "" && !test.wantVariant {
+				// A different platform cannot authorize an Anthropic variant through
+				// its own upstream mapping.
+				f.inventory.byGroup[group.ID] = append(f.inventory.byGroup[group.ID], service.Account{
+					ID: 3, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+					Credentials: map[string]any{"model_mapping": map[string]any{variant: upstream}},
+				})
+			}
+			var settings *service.SettingService
+			if test.mixedAllowlist {
+				group.ModelAllowlist = service.GroupModelAllowlist{Enabled: true, Models: []string{variant}}
+				f.inventory.byGroup[group.ID] = append(f.inventory.byGroup[group.ID], service.Account{
+					ID: 2, Platform: service.PlatformAntigravity, Extra: map[string]any{"mixed_scheduling": true},
+					Credentials: map[string]any{"model_mapping": map[string]any{"claude-channel-test": "claude-opus-4-6"}},
+				})
+				settings = googleDiscoverySettingsForTest(t, "claude-channel-test")
+				f.handler.settingService = settings
+			}
+			f.handler.gatewayService = newGatewayHandlerModelsTestServiceWithDeps(f.inventory, settings, channels)
+			ctx := context.WithValue(context.Background(), ctxkey.Group, group)
+			if test.name == "requested base only" {
+				require.False(t, channels.IsModelRestricted(ctx, group.ID, base))
+				require.True(t, channels.IsModelRestricted(ctx, group.ID, variant))
+				selected, err := f.handler.gatewayService.SelectAccountForModel(ctx, &group.ID, "", variant)
+				var restriction *service.ChannelModelRestrictionError
+				require.ErrorAs(t, err, &restriction)
+				require.Nil(t, selected)
+				require.Equal(t, variant, restriction.RequestedModel)
+				require.Equal(t, variant, restriction.BillingModel)
+			}
+			wantInventory := []string{base}
+			if test.variantUpstream != "" && test.wantVariant {
+				wantInventory = append(wantInventory, variant)
+			}
+			inventory, err := f.handler.gatewayService.GetAvailableModelsWithError(ctx, &group.ID, group.Platform)
+			require.NoError(t, err)
+			require.ElementsMatch(t, wantInventory, inventory, "raw scheduling inventory")
+			discoveryInventory, err := f.handler.gatewayService.GetDiscoveryModelsWithError(ctx, &group.ID, group.Platform)
+			require.NoError(t, err)
+			require.ElementsMatch(t, wantInventory, discoveryInventory, "discovery account inventory")
+			want := []string{base}
+			if test.wantVariant {
+				want = append(want, variant)
+			}
+			if test.mixedAllowlist {
+				want = []string{}
+			}
+			for _, mode := range []groupModelsCatalogMode{groupModelsRaw, groupModelsDiscovery} {
+				models, err := f.handler.localModelIDsForGroup(ctx, group, group.Platform, mode)
+				require.NoError(t, err)
+				require.Equal(t, want, models, "catalogue discovery=%v", mode)
+			}
+			assertGroupModelsCatalogForTest(t, f, want)
+			wantStatus := http.StatusNotFound
+			if test.wantVariant {
+				wantStatus = http.StatusOK
+			}
+			detail := requestModelForTest(f.handler, group, variant, "")
+			require.Equal(t, wantStatus, detail.Code, detail.Body.String())
+		})
+	}
+}
+
+func TestGatewayModels_AnthropicLongContextRestrictedEmptyCatalog(t *testing.T) {
+	for _, allowlist := range []bool{false, true} {
+		t.Run("allowlist="+fmt.Sprint(allowlist), func(t *testing.T) {
+			f := newGroupModelsFixtureForTest()
+			group := &f.groups.groups[0]
+			group.Platform = service.PlatformAnthropic
+			group.ModelAllowlist = service.GroupModelAllowlist{Enabled: allowlist, Models: []string{"public-a[1m]", claude.DefaultModels[0].ID + "[1m]"}}
+			account := &f.inventory.byGroup[group.ID][0]
+			account.Platform = service.PlatformAnthropic
+			account.SetUpstreamModelMetadataSnapshot(service.UpstreamModelMetadataSnapshot{Models: map[string]service.UpstreamModelMetadata{
+				"private-upstream-a": {ContextWindow: 1_000_000}, claude.DefaultModels[0].ID: {ContextWindow: 1_000_000},
+			}})
+			channels := service.NewChannelService(&gatewayModelsChannelRepoStub{
+				channels: []service.Channel{{
+					ID: 1, Status: service.StatusActive, RestrictModels: true,
+					BillingModelSource: service.BillingModelSourceRequested, GroupIDs: []int64{group.ID},
+					ModelPricing: []service.ChannelModelPricing{{Platform: group.Platform, Models: []string{"not-in-inventory"}}},
+				}},
+				groupPlatforms: map[int64]string{group.ID: group.Platform},
+			}, nil, nil, nil, nil)
+			f.handler.gatewayService = newGatewayHandlerModelsTestServiceWithDeps(f.inventory, nil, channels)
+			assertGroupModelsCatalogForTest(t, f, []string{})
+			raw, err := f.handler.localModelIDsForGroup(context.Background(), group, group.Platform, groupModelsRaw)
+			require.NoError(t, err)
+			require.Empty(t, raw)
+			for _, model := range group.ModelAllowlist.Models {
+				detail := requestModelForTest(f.handler, group, model, "")
+				require.Equal(t, http.StatusNotFound, detail.Code, detail.Body.String())
+			}
+		})
+	}
+}
+
+func TestGatewayModels_AnthropicLongContextRouteGroupsAndKeyAllowlist(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const firstID, secondID, outsideID int64 = 8881, 8882, 8883
+	first := &service.Group{ID: firstID, Platform: service.PlatformAnthropic,
+		ModelAllowlist:      service.GroupModelAllowlist{Enabled: true, Models: []string{"public[1m]"}},
+		ModelRoutingEnabled: true, ModelRouting: map[string][]int64{"pub*": {1}},
+	}
+	second := &service.Group{ID: secondID, Platform: service.PlatformAnthropic,
+		ModelAllowlist: service.GroupModelAllowlist{Enabled: true, Models: []string{"public[1m]", "other"}},
+	}
+	outside := &service.Group{ID: outsideID, Platform: service.PlatformAnthropic}
+	accounts := map[int64][]service.Account{
+		firstID:   {{ID: 1, Platform: service.PlatformAnthropic, Credentials: map[string]any{"model_mapping": map[string]any{"public": "upstream"}}}},
+		secondID:  {{ID: 2, Platform: service.PlatformAnthropic, Credentials: map[string]any{"model_mapping": map[string]any{"public": "upstream", "other": "upstream"}}}},
+		outsideID: {{ID: 3, Platform: service.PlatformAnthropic, Credentials: map[string]any{"model_mapping": map[string]any{"outside": "upstream"}}}},
+	}
+	for id, groupAccounts := range accounts {
+		window := int64(1_000_000)
+		if id == secondID {
+			window = 200_000
+		}
+		groupAccounts[0].SetUpstreamModelMetadataSnapshot(service.UpstreamModelMetadataSnapshot{Models: map[string]service.UpstreamModelMetadata{
+			"upstream": {ContextWindow: window},
+		}})
+	}
+	repo := &gatewayModelsAccountRepoStub{byGroup: accounts}
+	for _, tc := range []struct {
+		name          string
+		allowed       []string
+		restrictFirst bool
+		longSecond    bool
+		want          []string
+	}{
+		{name: "authorized groups", want: []string{"public[1m]", "other"}},
+		{name: "key selects variant", allowed: []string{"public[1m]"}, want: []string{"public[1m]"}},
+		{name: "base-only key", allowed: []string{"public"}, want: []string{}},
+		{name: "channel restricts first group", restrictFirst: true, want: []string{"other"}},
+		{name: "another authorized group allows variant", restrictFirst: true, longSecond: true, want: []string{"public[1m]", "other"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testRepo := repo
+			if tc.longSecond {
+				account := accounts[secondID][0]
+				account.Extra = nil
+				account.SetUpstreamModelMetadataSnapshot(service.UpstreamModelMetadataSnapshot{Models: map[string]service.UpstreamModelMetadata{
+					"upstream": {ContextWindow: 1_000_000},
+				}})
+				testRepo = &gatewayModelsAccountRepoStub{byGroup: map[int64][]service.Account{
+					firstID: accounts[firstID], secondID: {account}, outsideID: accounts[outsideID],
+				}}
+			}
+			h := newGatewayModelsHandlerForTest(testRepo)
+			if tc.restrictFirst {
+				channels := service.NewChannelService(&gatewayModelsChannelRepoStub{
+					channels: []service.Channel{{
+						ID: 1, Status: service.StatusActive, RestrictModels: true,
+						BillingModelSource: service.BillingModelSourceRequested, GroupIDs: []int64{firstID},
+						ModelPricing: []service.ChannelModelPricing{{Platform: first.Platform, Models: []string{"public"}}},
+					}},
+					groupPlatforms: map[int64]string{firstID: first.Platform},
+				}, nil, nil, nil, nil)
+				h.gatewayService = newGatewayHandlerModelsTestServiceWithDeps(testRepo, nil, channels)
+			}
+			key := &service.APIKey{GroupID: &first.ID, Group: first, GroupRoute: &service.APIKeyGroupRoute{
+				GroupIDs: []int64{firstID, secondID, outsideID}, Groups: []*service.Group{first, second, outside},
+			}}
+			if tc.allowed != nil {
+				key.ModelAllowlist = &service.APIKeyModelAllowlist{Enabled: true, Models: tc.allowed}
+			}
+			request := func(model, etag string) *httptest.ResponseRecorder {
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+				c.Request.Header.Set("If-None-Match", etag)
+				if model != "" {
+					c.Params = gin.Params{{Key: "model", Value: model}}
+				}
+				c.Set(string(middleware2.ContextKeyAPIKey), key)
+				c.Set(string(middleware2.ContextKeyBillingGroupCandidates), []*service.APIKeyGroupSelection{{Group: first}, {Group: second}})
+				h.Models(c)
+				return rec
+			}
+			rec := request("", "")
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			require.Equal(t, tc.want, ordinaryPinnedModelIDs(t, rec))
+			require.Equal(t, service.CodexModelsManifestETag(rec.Body.Bytes()), rec.Header().Get("ETag"))
+			require.Equal(t, http.StatusNotModified, request("", rec.Header().Get("ETag")).Code)
+			for _, model := range tc.want {
+				require.Equal(t, http.StatusOK, request(model, rec.Header().Get("ETag")).Code)
+			}
+			for _, model := range []string{"public", "other[1m]", "outside[1m]"} {
+				require.Equal(t, http.StatusNotFound, request(model, "").Code, model)
+			}
+			if len(tc.want) == 0 || (tc.restrictFirst && !tc.longSecond) {
+				require.Equal(t, http.StatusNotFound, request("public[1m]", "").Code)
+			}
 		})
 	}
 }
@@ -168,18 +465,324 @@ func (s *gatewayModelsAccountRepoStub) ListModelAvailabilityCandidates(ctx conte
 	return s.ListSchedulableByGroupID(ctx, *groupID)
 }
 
-func newGatewayModelsHandlerForTest(repo service.AccountRepository, routeRepo ...service.CompositeModelRouteRepository) *GatewayHandler {
+func newGatewayModelsHandlerForTest(repo service.AccountRepository, dependencies ...any) *GatewayHandler {
 	var resolver *service.CompositeRouteResolver
-	if len(routeRepo) > 0 {
-		resolver = service.NewCompositeRouteResolver(routeRepo[0])
+	var settings *service.SettingService
+	for _, dependency := range dependencies {
+		switch value := dependency.(type) {
+		case service.CompositeModelRouteRepository:
+			resolver = service.NewCompositeRouteResolver(value)
+		case *service.SettingService:
+			settings = value
+		}
 	}
 	return &GatewayHandler{
+		settingService: settings,
 		gatewayService: service.NewGatewayService(
 			repo,
 			nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
-			nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, resolver, nil, nil,
+			nil, nil, nil, nil, nil, nil, nil, settings, nil, nil, nil, resolver, nil, nil,
 		),
 	}
+}
+
+func newGatewayModelsHandlerWithDirectoryForTest(t *testing.T, aliases []string, repo service.AccountRepository) *GatewayHandler {
+	ids := mergeModelIDs(defaultModelIDsForPlatform(service.PlatformAntigravity), aliases)
+	return newGatewayModelsHandlerForTest(repo, googleDiscoverySettingsForTest(t, ids...))
+}
+
+func googleDiscoverySettingsForTest(t *testing.T, ids ...string) *service.SettingService {
+	t.Helper()
+	encoded, err := json.Marshal(ids)
+	require.NoError(t, err)
+	repo := newGatewayModelsSettingRepoStub()
+	repo.values[service.SettingKeyAntigravityModelIDs] = string(encoded)
+	return service.NewSettingService(repo, nil)
+}
+
+type failingDiscoverySettingsRepo struct{ service.SettingRepository }
+
+func (failingDiscoverySettingsRepo) GetMultiple(context.Context, []string) (map[string]string, error) {
+	return nil, errors.New("directory unavailable")
+}
+
+func TestGatewayModels_DiscoverySettingsErrorsAreSourceScoped(t *testing.T) {
+	const groupID int64 = 7813
+	settings := service.NewSettingService(failingDiscoverySettingsRepo{}, nil)
+	for _, source := range []struct {
+		platform  string
+		inherited bool
+	}{{service.PlatformOpenAI, false}, {service.PlatformAntigravity, false}, {service.PlatformAntigravity, true}} {
+		for _, entry := range []string{"models", "codex"} {
+			name := source.platform + "/" + entry
+			if source.inherited {
+				name += "/inherit"
+			}
+			t.Run(name, func(t *testing.T) {
+				var credentials map[string]any
+				if !source.inherited {
+					credentials = map[string]any{"model_mapping": map[string]any{"native-model": "gemini-3-flash"}}
+				}
+				h := newGatewayModelsHandlerForTest(&gatewayModelsAccountRepoStub{byGroup: map[int64][]service.Account{groupID: {{ID: 1, Platform: source.platform, Credentials: credentials}}}}, settings)
+				c, rec := gatewayModelsContextForDiscoveryTest(&service.Group{ID: groupID, Platform: service.PlatformComposite})
+				if entry == "codex" {
+					h.CodexModels(c)
+				} else {
+					h.Models(c)
+				}
+				if source.inherited {
+					require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+				} else {
+					require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+					require.Contains(t, rec.Body.String(), "native-model")
+				}
+			})
+		}
+	}
+}
+
+func TestGatewayModels_DiscoveryPermissionsKeepAntigravityIDsExact(t *testing.T) {
+	const groupID int64 = 7814
+	const base = "claude-opus-4-6"
+	for _, platform := range []string{service.PlatformAntigravity, service.PlatformAnthropic, service.PlatformComposite} {
+		for _, tc := range []struct {
+			visible, allowed string
+			want             []string
+		}{
+			{base, base + "-thinking", []string{}},
+			{base, strings.ToUpper(base), []string{base}},
+			{base + "-thinking", base, []string{base + "-thinking"}},
+		} {
+			t.Run(platform+"/"+tc.visible+"/"+tc.allowed, func(t *testing.T) {
+				h := newGatewayModelsHandlerForTest(&gatewayModelsAccountRepoStub{byGroup: map[int64][]service.Account{groupID: {{ID: 1, Platform: service.PlatformAntigravity, Extra: map[string]any{"mixed_scheduling": true}}}}}, googleDiscoverySettingsForTest(t, tc.visible))
+				group := &service.Group{ID: groupID, Platform: platform, ModelAllowlist: service.GroupModelAllowlist{Enabled: true, Models: []string{tc.allowed}}}
+				for _, entry := range []string{"models", "codex", "direct"} {
+					c, rec := gatewayModelsContextForDiscoveryTest(group)
+					if entry == "codex" {
+						h.CodexModels(c)
+						var got codexModelsResponseForTest
+						require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+						require.Equal(t, tc.want, codexModelSlugsForTest(got.Models), entry)
+					} else {
+						if entry == "direct" {
+							h.AntigravityModels(c)
+						} else {
+							h.Models(c)
+						}
+						var got gatewayModelsResponseForTest
+						require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+						require.Equal(t, tc.want, modelIDsForTest(got.Data), entry)
+					}
+					require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+				}
+				rec := requestModelForTest(h, group, tc.allowed, "")
+				wantDetailStatus := http.StatusOK
+				if platform != service.PlatformAnthropic && tc.visible == base+"-thinking" && tc.allowed == base {
+					wantDetailStatus = http.StatusNotFound
+				}
+				require.Equal(t, wantDetailStatus, rec.Code, "effective detail: "+rec.Body.String())
+			})
+		}
+	}
+}
+
+func TestGatewayModels_DiscoveryPermissionsPreserveNativeAndExplicitRoutes(t *testing.T) {
+	const groupID int64 = 7815
+	const visible = "claude-opus-4-6"
+	for _, allowed := range []string{visible + "-thinking", strings.ToUpper(visible)} {
+		for _, source := range []string{"native", "route"} {
+			t.Run(source+"/"+allowed, func(t *testing.T) {
+				accounts := []service.Account{{ID: 1, Platform: service.PlatformAntigravity}}
+				routes := &gatewayModelsRouteRepoStub{}
+				if source == "native" {
+					accounts = append(accounts, service.Account{ID: 2, Platform: service.PlatformOpenAI, Credentials: map[string]any{"model_mapping": map[string]any{visible: "upstream-native"}}})
+				} else {
+					routes.routes = []service.CompositeModelRoute{{PublicModel: allowed, MatchType: service.CompositeRouteMatchExact, TargetPlatform: service.PlatformAntigravity, UpstreamModel: visible, Enabled: true}}
+				}
+				h := newGatewayModelsHandlerForTest(&gatewayModelsAccountRepoStub{byGroup: map[int64][]service.Account{groupID: accounts}}, googleDiscoverySettingsForTest(t, visible), routes)
+				group := &service.Group{ID: groupID, Platform: service.PlatformComposite, ModelAllowlist: service.GroupModelAllowlist{Enabled: true, Models: []string{allowed}}}
+				c, rec := gatewayModelsContextForDiscoveryTest(group)
+				h.Models(c)
+				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+				var got gatewayModelsResponseForTest
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+				require.Equal(t, []string{allowed}, modelIDsForTest(got.Data))
+				c, rec = gatewayModelsContextForDiscoveryTest(group)
+				h.CodexModels(c)
+				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+				var codex codexModelsResponseForTest
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &codex))
+				require.Equal(t, []string{allowed}, codexModelSlugsForTest(codex.Models))
+			})
+		}
+	}
+}
+
+func TestGatewayModels_DirectAntigravityMergesAuthorizedGroupsAndFinalETag(t *testing.T) {
+	first := &service.Group{ID: 7816, Platform: service.PlatformAntigravity, ModelAllowlist: service.GroupModelAllowlist{Enabled: true, Models: []string{"model-a"}}}
+	second := &service.Group{ID: 7817, Platform: service.PlatformAntigravity, ModelAllowlist: service.GroupModelAllowlist{Enabled: true, Models: []string{"model-b"}}}
+	foreign := &service.Group{ID: 7818, Platform: service.PlatformAntigravity}
+	repo := &gatewayModelsAccountRepoStub{byGroup: map[int64][]service.Account{
+		first.ID:   {{ID: 1, Platform: service.PlatformAntigravity, Credentials: map[string]any{"model_mapping": map[string]any{"model-a": "gemini-3-flash", "hidden": "gemini-3-flash"}}}},
+		second.ID:  {{ID: 2, Platform: service.PlatformAntigravity, Credentials: map[string]any{"model_mapping": map[string]any{"model-b": "gemini-3-flash", "hidden": "gemini-3-flash"}}}},
+		foreign.ID: {{ID: 3, Platform: service.PlatformAntigravity, Credentials: map[string]any{"model_mapping": map[string]any{"foreign": "gemini-3-flash"}}}},
+	}}
+	h := newGatewayModelsHandlerForTest(repo, googleDiscoverySettingsForTest(t, "model-a", "model-b", "hidden", "foreign"))
+	key := &service.APIKey{Group: first, GroupID: &first.ID, GroupRoute: &service.APIKeyGroupRoute{Groups: []*service.Group{first, second, foreign}}}
+	list := func(preview bool, etag string) *httptest.ResponseRecorder {
+		c, rec := gatewayModelsContextForDiscoveryTest(first)
+		c.Set(string(middleware2.ContextKeyAPIKey), key)
+		if preview {
+			c.Set(string(middleware2.ContextKeyBillingGroupCandidates), []*service.APIKeyGroupSelection{{Group: first}, {Group: second}})
+		}
+		c.Request.Header.Set("If-None-Match", etag)
+		h.AntigravityModels(c)
+		return rec
+	}
+	all := list(true, "")
+	require.Equal(t, http.StatusOK, all.Code)
+	var got gatewayModelsResponseForTest
+	require.NoError(t, json.Unmarshal(all.Body.Bytes(), &got))
+	require.Equal(t, []string{"model-a", "model-b"}, modelIDsForTest(got.Data))
+	require.Equal(t, service.CodexModelsManifestETag(all.Body.Bytes()), all.Header().Get("ETag"))
+	require.Equal(t, http.StatusNotModified, list(true, all.Header().Get("ETag")).Code)
+	key.ModelAllowlist = &service.APIKeyModelAllowlist{Enabled: true, Models: []string{"model-b"}}
+	restricted := list(true, all.Header().Get("ETag"))
+	require.Equal(t, http.StatusOK, restricted.Code)
+	require.NoError(t, json.Unmarshal(restricted.Body.Bytes(), &got))
+	require.Equal(t, []string{"model-b"}, modelIDsForTest(got.Data))
+	require.Equal(t, service.CodexModelsManifestETag(restricted.Body.Bytes()), restricted.Header().Get("ETag"))
+	require.NotEqual(t, all.Header().Get("ETag"), restricted.Header().Get("ETag"))
+	require.JSONEq(t, `{"object":"list","data":[]}`, list(false, "").Body.String())
+	require.Same(t, first, key.Group)
+	require.Equal(t, first.ID, *key.GroupID)
+}
+
+func TestGatewayModels_DiscoveryDirectoryPreservesExplicitModelsAndDetails(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const groupID int64 = 7810
+	settings := googleDiscoverySettingsForTest(t, "public-visible", "unsupported")
+	accounts := &gatewayModelsAccountRepoStub{byGroup: map[int64][]service.Account{groupID: {{ID: 1, Platform: service.PlatformAntigravity, Extra: map[string]any{"mixed_scheduling": true}, Credentials: map[string]any{"model_mapping": map[string]any{"public-*": "gemini-3-flash", "hidden": "gemini-3-flash"}}}}}}
+	for _, platform := range []string{service.PlatformAntigravity, service.PlatformGemini, service.PlatformAnthropic, service.PlatformComposite} {
+		t.Run(platform, func(t *testing.T) {
+			h := newGatewayModelsHandlerForTest(accounts, settings)
+			group := &service.Group{ID: groupID, Platform: platform, ModelAllowlist: service.GroupModelAllowlist{Enabled: true, Models: []string{"public-visible", "hidden", "claude-sonnet-4-6"}}}
+			for _, entry := range []string{"models", "codex", "direct"} {
+				t.Run(entry, func(t *testing.T) {
+					rec := httptest.NewRecorder()
+					c, _ := gin.CreateTestContext(rec)
+					c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+					c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{Group: group, GroupID: &group.ID})
+					if entry == "codex" {
+						h.CodexModels(c)
+						var got codexModelsResponseForTest
+						require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+						require.Equal(t, []string{"public-visible", "hidden"}, codexModelSlugsForTest(got.Models))
+					} else {
+						if entry == "direct" {
+							h.AntigravityModels(c)
+						} else {
+							h.Models(c)
+						}
+						var got gatewayModelsResponseForTest
+						require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+						require.Equal(t, []string{"public-visible", "hidden"}, modelIDsForTest(got.Data))
+					}
+					require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+					require.Equal(t, service.CodexModelsManifestETag(rec.Body.Bytes()), rec.Header().Get("ETag"))
+				})
+			}
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodGet, "/v1/models/hidden", nil)
+			c.Params = gin.Params{{Key: "model", Value: "hidden"}}
+			c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{Group: group, GroupID: &group.ID})
+			h.Models(c)
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			var detail gatewayModelItemForTest
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &detail))
+			require.Equal(t, "hidden", detail.ID)
+		})
+	}
+}
+
+func TestGatewayModels_DiscoveryEmptyAndFinalETag(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const groupID int64 = 7811
+	settings := googleDiscoverySettingsForTest(t, "public-a", "public-b")
+	h := newGatewayModelsHandlerForTest(&gatewayModelsAccountRepoStub{byGroup: map[int64][]service.Account{groupID: {{ID: 1, Platform: service.PlatformAntigravity, Credentials: map[string]any{"model_mapping": map[string]any{"public-*": "gemini-3-flash"}}}}}}, settings)
+	key := &service.APIKey{Group: &service.Group{ID: groupID, Platform: service.PlatformAntigravity}, ModelAllowlist: &service.APIKeyModelAllowlist{Enabled: true, Models: []string{"public-b"}}}
+	list := func(etag string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+		c.Request.Header.Set("If-None-Match", etag)
+		c.Set(string(middleware2.ContextKeyAPIKey), key)
+		h.Models(c)
+		return rec
+	}
+	first := list("")
+	require.Equal(t, http.StatusOK, first.Code)
+	require.NotContains(t, first.Body.String(), "public-a")
+	require.Equal(t, service.CodexModelsManifestETag(first.Body.Bytes()), first.Header().Get("ETag"))
+	require.Equal(t, http.StatusNotModified, list(first.Header().Get("ETag")).Code)
+	ids := []string{"unsupported"}
+	_, err := settings.UpdateGoogleSettings(context.Background(), &service.GoogleSettingsPatch{AntigravityModelIDs: &ids})
+	require.NoError(t, err)
+	second := list(first.Header().Get("ETag"))
+	require.Equal(t, http.StatusOK, second.Code)
+	require.NotEqual(t, first.Header().Get("ETag"), second.Header().Get("ETag"))
+	require.JSONEq(t, `{"object":"list","data":[]}`, second.Body.String())
+	key.ModelAllowlist = nil
+	for _, entry := range []string{"models", "codex", "direct"} {
+		t.Run(entry, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+			c.Set(string(middleware2.ContextKeyAPIKey), key)
+			if entry == "codex" {
+				h.CodexModels(c)
+				var got codexModelsResponseForTest
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+				require.NotNil(t, got.Models)
+				require.Empty(t, got.Models)
+			} else {
+				if entry == "direct" {
+					h.AntigravityModels(c)
+				} else {
+					h.Models(c)
+				}
+				require.JSONEq(t, `{"object":"list","data":[]}`, rec.Body.String())
+			}
+			require.Equal(t, http.StatusOK, rec.Code)
+		})
+	}
+}
+
+func TestGatewayModels_DiscoveryMergesIndependentSourcesAndCompositeAliases(t *testing.T) {
+	const groupID int64 = 7812
+	settings := googleDiscoverySettingsForTest(t, "public-visible", "unsupported")
+	repo := &gatewayModelsAccountRepoStub{byGroup: map[int64][]service.Account{groupID: {
+		{ID: 1, Platform: service.PlatformAntigravity, Credentials: map[string]any{"model_mapping": map[string]any{"public-*": "gemini-3-flash", "same": "gemini-3-flash", "same-openai": "gemini-3-flash", "hidden": "gemini-3-flash"}}},
+		{ID: 2, Platform: service.PlatformGemini, Credentials: map[string]any{"model_mapping": map[string]any{"same": "gemini-3-flash"}}},
+		{ID: 3, Platform: service.PlatformOpenAI, Credentials: map[string]any{"model_mapping": map[string]any{"same-openai": "upstream"}}},
+	}}}
+	routes := &gatewayModelsRouteRepoStub{routes: []service.CompositeModelRoute{{PublicModel: "route-visible", MatchType: service.CompositeRouteMatchExact, TargetPlatform: service.PlatformAntigravity, UpstreamModel: "hidden", Enabled: true}}}
+	h := newGatewayModelsHandlerForTest(repo, routes, settings)
+	c, rec := gatewayModelsContextForDiscoveryTest(&service.Group{ID: groupID, Platform: service.PlatformComposite})
+	h.Models(c)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var got gatewayModelsResponseForTest
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+	require.ElementsMatch(t, []string{"public-visible", "hidden", "same", "same-openai", "route-visible"}, modelIDsForTest(got.Data))
+}
+
+func gatewayModelsContextForDiscoveryTest(group *service.Group) (*gin.Context, *httptest.ResponseRecorder) {
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{Group: group, GroupID: &group.ID})
+	return c, rec
 }
 
 func TestGatewayCompositeRouteModelsAppearInBothCatalogs(t *testing.T) {
@@ -199,16 +802,17 @@ func TestGatewayCompositeRouteModelsAppearInBothCatalogs(t *testing.T) {
 		{PublicModel: "disabled", MatchType: service.CompositeRouteMatchExact, Enabled: false},
 	}}
 	for _, tc := range []struct {
-		name      string
-		repo      service.CompositeModelRouteRepository
-		allowlist []string
-		want      []string
+		name             string
+		repo             service.CompositeModelRouteRepository
+		allowlist        []string
+		want             []string
+		wantModelsStatus int
 	}{
-		{"routes", routes, nil, []string{"mapped-model", "route-only", "image-only"}},
-		{"allowlist", routes, []string{"route-only", "disabled", "unknown"}, []string{"route-only"}},
-		{"lookup failure", &gatewayModelsRouteRepoStub{err: errors.New("unavailable")}, nil, []string{"mapped-model"}},
-		{"allowlisted lookup failure", &gatewayModelsRouteRepoStub{err: errors.New("unavailable")}, []string{"mapped-model", "unknown"}, []string{"mapped-model"}},
-		{"no route repo", nil, nil, []string{"mapped-model"}},
+		{"routes", routes, nil, []string{"mapped-model", "route-only", "image-only"}, http.StatusOK},
+		{"allowlist", routes, []string{"route-only", "disabled", "unknown"}, []string{"route-only"}, http.StatusOK},
+		{"lookup failure", &gatewayModelsRouteRepoStub{err: errors.New("unavailable")}, nil, []string{"mapped-model"}, http.StatusInternalServerError},
+		{"allowlisted lookup failure", &gatewayModelsRouteRepoStub{err: errors.New("unavailable")}, []string{"mapped-model", "unknown"}, []string{"mapped-model"}, http.StatusInternalServerError},
+		{"no route repo", nil, nil, []string{"mapped-model"}, http.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newGatewayModelsHandlerForTest(accounts, tc.repo)
@@ -223,6 +827,11 @@ func TestGatewayCompositeRouteModelsAppearInBothCatalogs(t *testing.T) {
 				c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{Group: group})
 				if endpoint == "models" {
 					h.Models(c)
+					require.Equal(t, tc.wantModelsStatus, rec.Code, rec.Body.String())
+					if tc.wantModelsStatus != http.StatusOK {
+						require.Contains(t, rec.Body.String(), `"type":"api_error"`)
+						continue
+					}
 					var got gatewayModelsResponseForTest
 					require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
 					require.Equal(t, tc.want, modelIDsForTest(got.Data))
@@ -1105,7 +1714,7 @@ func TestGatewayModels_CompositeCustomModelsListFiltersAcrossConcretePlatforms(t
 	gin.SetMode(gin.TestMode)
 
 	groupID := int64(33)
-	h := newGatewayModelsHandlerForTest(
+	h := newGatewayModelsHandlerWithDirectoryForTest(t, []string{"ag-custom-model"},
 		&gatewayModelsAccountRepoStub{
 			byGroup: map[int64][]service.Account{
 				groupID: {
@@ -1698,7 +2307,7 @@ func TestGatewayModels_AntigravityExplicitMappingAppearsInBothCatalogs(t *testin
 	}
 	for _, platform := range []string{service.PlatformAntigravity, service.PlatformComposite, service.PlatformGemini} {
 		t.Run(platform, func(t *testing.T) {
-			h := newGatewayModelsHandlerForTest(&gatewayModelsAccountRepoStub{
+			h := newGatewayModelsHandlerWithDirectoryForTest(t, []string{"gemini-pro-agent"}, &gatewayModelsAccountRepoStub{
 				byGroup: map[int64][]service.Account{groupID: {{
 					ID: 25, Platform: service.PlatformAntigravity,
 					Extra:       map[string]any{"mixed_scheduling": true},
@@ -1748,7 +2357,7 @@ func TestGatewayModels_GeminiGroupIncludesAntigravityGeminiMappings(t *testing.T
 	gin.SetMode(gin.TestMode)
 
 	groupID := int64(22)
-	h := newGatewayModelsHandlerForTest(
+	h := newGatewayModelsHandlerWithDirectoryForTest(t, []string{"gemini-synced-custom", "gemini-disabled-only", "gemini-unset-only"},
 		&gatewayModelsAccountRepoStub{
 			byGroup: map[int64][]service.Account{
 				groupID: {
@@ -1861,7 +2470,7 @@ func TestGatewayModels_CodexGeminiGroupListsAntigravityGeminiMappings(t *testing
 	gin.SetMode(gin.TestMode)
 
 	groupID := int64(24)
-	h := newGatewayModelsHandlerForTest(
+	h := newGatewayModelsHandlerWithDirectoryForTest(t, []string{"gemini-synced-custom"},
 		&gatewayModelsAccountRepoStub{
 			byGroup: map[int64][]service.Account{
 				groupID: {

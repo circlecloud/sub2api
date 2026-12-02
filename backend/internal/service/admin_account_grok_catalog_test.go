@@ -174,3 +174,52 @@ func TestUpdateAccountKeepsGrokCatalogManagedByDatabase(t *testing.T) {
 		})
 	}
 }
+
+func TestUpdateAccountKeepsAntigravityCatalogManagedByDatabase(t *testing.T) {
+	fresh := map[string]any{
+		AntigravityModelCapabilitiesExtraKey: map[string]any{"models": map[string]any{"fresh-model": map[string]any{"supportsThinking": true}}},
+		UpstreamModelMetadataExtraKey:        map[string]any{"models": map[string]any{"fresh-model": map[string]any{"id": "fresh-model"}}},
+	}
+	stale := map[string]any{
+		AntigravityModelCapabilitiesExtraKey: map[string]any{"models": map[string]any{"old-model": map[string]any{"supportsThinking": false}}},
+		UpstreamModelMetadataExtraKey:        map[string]any{"models": map[string]any{"old-model": map[string]any{"id": "old-model"}}},
+		"custom":                             "from-form",
+	}
+	for _, tc := range []struct {
+		name, accountType, credentialKey string
+		hasSnapshot                      bool
+		inputExtra                       map[string]any
+	}{
+		{"oauth stale form preserves the synced catalog", AccountTypeOAuth, "access_token", true, stale},
+		{"apikey empty form preserves the synced catalog", AccountTypeAPIKey, "api_key", true, map[string]any{}},
+		{"form cannot inject a catalog", AccountTypeAPIKey, "api_key", false, stale},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const accountID = int64(26)
+			account := &Account{
+				ID: accountID, Platform: PlatformAntigravity, Type: tc.accountType, Status: StatusActive,
+				Credentials: map[string]any{tc.credentialKey: "latest-credential"},
+			}
+			if tc.hasSnapshot {
+				account.Extra = fresh
+			}
+			repo := &upstreamBillingProbeAccountRepo{accounts: map[int64]*Account{accountID: account}}
+			got, err := (&adminServiceImpl{accountRepo: repo}).UpdateAccount(context.Background(), accountID, &UpdateAccountInput{Extra: tc.inputExtra})
+			require.NoError(t, err)
+			stored, err := repo.GetByID(context.Background(), accountID)
+			require.NoError(t, err)
+			require.Equal(t, got.Extra, stored.Extra)
+			for _, key := range []string{AntigravityModelCapabilitiesExtraKey, UpstreamModelMetadataExtraKey} {
+				if tc.hasSnapshot {
+					require.Equal(t, fresh[key], stored.Extra[key])
+				} else {
+					require.NotContains(t, stored.Extra, key)
+				}
+			}
+			require.Equal(t, map[string]any{tc.credentialKey: "latest-credential"}, stored.Credentials)
+			if tc.inputExtra["custom"] != nil {
+				require.Equal(t, "from-form", stored.Extra["custom"])
+			}
+		})
+	}
+}

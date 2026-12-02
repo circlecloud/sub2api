@@ -3,8 +3,18 @@
 package service
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
 
@@ -45,10 +55,10 @@ func TestAntigravityGatewayService_GetMappedModel(t *testing.T) {
 			expected:       "claude-opus-4-6-thinking",
 		},
 		{
-			name:           "默认映射 - claude-opus-4-5-20251101 → claude-opus-4-6-thinking",
+			name:           "公共目录按具体ID限制历史别名",
 			requestedModel: "claude-opus-4-5-20251101",
 			accountMapping: nil,
-			expected:       "claude-opus-4-6-thinking",
+			expected:       "",
 		},
 		{
 			name:           "默认映射 - claude-opus-4-5-thinking → claude-opus-4-6-thinking",
@@ -57,22 +67,22 @@ func TestAntigravityGatewayService_GetMappedModel(t *testing.T) {
 			expected:       "claude-opus-4-6-thinking",
 		},
 		{
-			name:           "默认映射 - claude-haiku-4-5 → claude-sonnet-4-6",
+			name:           "公共目录限制Haiku别名",
 			requestedModel: "claude-haiku-4-5",
 			accountMapping: nil,
-			expected:       "claude-sonnet-4-6",
+			expected:       "",
 		},
 		{
-			name:           "默认映射 - claude-haiku-4-5-20251001 → claude-sonnet-4-6",
+			name:           "公共目录限制带日期的Haiku别名",
 			requestedModel: "claude-haiku-4-5-20251001",
 			accountMapping: nil,
-			expected:       "claude-sonnet-4-6",
+			expected:       "",
 		},
 		{
-			name:           "默认映射 - claude-sonnet-4-5-20250929 → claude-sonnet-4-6",
+			name:           "公共目录限制带日期的Sonnet别名",
 			requestedModel: "claude-sonnet-4-5-20250929",
 			accountMapping: nil,
-			expected:       "claude-sonnet-4-6",
+			expected:       "",
 		},
 
 		// 3. 默认映射中的透传（映射到自己）
@@ -140,10 +150,10 @@ func TestAntigravityGatewayService_GetMappedModel(t *testing.T) {
 			expected:       "gemini-2.5-flash",
 		},
 		{
-			name:           "默认映射透传 - gemini-2.5-pro",
+			name:           "公共目录限制未声明的Gemini模型",
 			requestedModel: "gemini-2.5-pro",
 			accountMapping: nil,
-			expected:       "gemini-2.5-pro",
+			expected:       "",
 		},
 		{
 			name:           "默认映射透传 - gemini-3-flash",
@@ -322,6 +332,90 @@ func TestMapAntigravityModel_WildcardTargetEqualsRequest(t *testing.T) {
 			}
 			got := mapAntigravityModel(account, tt.requestedModel)
 			require.Equal(t, tt.expected, got, "mapAntigravityModel(%q) = %q, want %q", tt.requestedModel, got, tt.expected)
+		})
+	}
+}
+
+func TestAntigravityScheduling_SettingsFailureIsolated(t *testing.T) {
+	settings, repo := discoverySettingsForTest(t, "public-model")
+	repo.getMultipleErr = errors.New("settings unavailable")
+	accounts := []Account{
+		{ID: 1, Platform: PlatformAntigravity, Status: StatusActive, Schedulable: true, Extra: map[string]any{"mixed_scheduling": true}, Credentials: map[string]any{"model_mapping": map[string]any{"hydrogen-override": "hydrogen-override"}}},
+		{ID: 2, Platform: PlatformAntigravity, Status: StatusActive, Schedulable: true, Extra: map[string]any{"mixed_scheduling": true}},
+		{ID: 3, Platform: PlatformGemini, Status: StatusActive, Schedulable: true, Credentials: map[string]any{"model_mapping": map[string]any{"native-model": "native-model"}}},
+	}
+	accountRepo := &mockAccountRepoForGemini{accounts: accounts}
+	gateway := &GatewayService{settingService: settings, accountRepo: accountRepo}
+	ctx := context.WithValue(context.Background(), ctxkey.ForcePlatform, PlatformAntigravity)
+	selected, err := gateway.SelectAccountForModelWithExclusions(ctx, nil, "", "hydrogen-override", nil)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), selected.ID)
+	_, err = gateway.SelectAccountForModelWithExclusions(ctx, nil, "", "missing-model", nil)
+	require.ErrorContains(t, err, "settings unavailable")
+	compat := &GeminiMessagesCompatService{accountRepo: accountRepo, antigravityGatewayService: &AntigravityGatewayService{settingService: settings}}
+	selected, err = compat.SelectAccountForModelWithExclusions(context.Background(), nil, "", "native-model", nil)
+	require.NoError(t, err)
+	require.Equal(t, int64(3), selected.ID)
+	_, err = compat.SelectAccountForModelWithExclusions(context.Background(), nil, "", "missing-model", nil)
+	require.ErrorContains(t, err, "settings unavailable")
+}
+
+func TestAntigravityEffectiveModels_TestAndForward(t *testing.T) {
+	for _, tc := range []struct {
+		name, plan, model string
+		override          bool
+	}{
+		{"Override", "Free", "hydrogen-override", true},
+		{"Free", "Free", "hydrogen-free", false},
+		{"Paid", "Pro", "hydrogen-paid", false},
+		{"Unknown", "unknown", "hydrogen-public", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			settings, repo := discoverySettingsForTest(t, "hydrogen-public")
+			repo.data[SettingKeyAntigravityFreeModelIDs] = `["hydrogen-free"]`
+			repo.data[SettingKeyAntigravityPaidModelIDs] = `["hydrogen-paid"]`
+			credentials := map[string]any{"access_token": "test-token", "project_id": "test-project", "plan_type": tc.plan}
+			if tc.override {
+				credentials["model_mapping"] = map[string]any{tc.model: tc.model}
+				repo.getMultipleErr = errors.New("settings unavailable")
+			}
+			account := &Account{ID: 101, Platform: PlatformAntigravity, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, Concurrency: 1, Credentials: credentials}
+			account.PrepareSharedSnapshot()
+			response := func() *http.Response {
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}}\n\n"))}
+			}
+			upstream := &queuedHTTPUpstreamStub{responses: []*http.Response{response(), response()}}
+			svc := &AntigravityGatewayService{settingService: settings, tokenProvider: &AntigravityTokenProvider{}, httpUpstream: upstream}
+			ids, err := AntigravityDiscoveryModelIDs(context.Background(), settings, account, PlatformAntigravity)
+			require.NoError(t, err)
+			require.Equal(t, []string{tc.model}, ids)
+			gateway := &GatewayService{settingService: settings, accountRepo: &mockAccountRepoForGemini{accounts: []Account{*account}}}
+			require.True(t, gateway.isModelSupportedByAccountWithContext(context.Background(), account, tc.model))
+			selected, err := gateway.selectAccountForModelWithPlatform(WithAntigravityModelRequestSnapshot(context.Background()), nil, "", tc.model, nil, PlatformAntigravity)
+			require.NoError(t, err)
+			require.Equal(t, account.ID, selected.ID)
+			require.Equal(t, tc.model, mapAntigravityModel(selected, tc.model))
+			result, err := svc.TestConnectionWithPrompt(context.Background(), account, tc.model, "hi")
+			require.NoError(t, err)
+			require.Equal(t, tc.model, result.MappedModel)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			body := []byte(`{"model":"` + tc.model + `","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`)
+			forwarded, err := svc.Forward(context.Background(), c, account, body, false)
+			require.NoError(t, err)
+			require.NotNil(t, forwarded)
+			require.Len(t, upstream.requestBodies, 2)
+			for _, sent := range upstream.requestBodies {
+				var request antigravity.V1InternalRequest
+				require.NoError(t, json.Unmarshal(sent, &request))
+				require.Equal(t, tc.model, request.Model)
+			}
+			require.Nil(t, account.antigravityResolvedModelMapping)
+			if tc.override {
+				require.Zero(t, repo.getMultipleCalls.Load())
+			} else {
+				require.NotContains(t, account.Credentials, "model_mapping")
+			}
 		})
 	}
 }

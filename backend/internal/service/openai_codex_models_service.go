@@ -57,6 +57,16 @@ const (
 // catalog is additionally restricted by FilterForListing (wildcard entries
 // expand against the catalog).
 func FilterCodexModelIDsForGroup(modelIDs []string, group *Group) []string {
+	return filterCodexModelIDsForGroup(modelIDs, group, true)
+}
+
+// FilterCodexDiscoveryModelIDsForGroup preserves an already source-projected
+// catalogue while retaining media, wildcard and explicit automatic-mode rules.
+func FilterCodexDiscoveryModelIDsForGroup(modelIDs []string, group *Group) []string {
+	return filterCodexModelIDsForGroup(modelIDs, group, false)
+}
+
+func filterCodexModelIDsForGroup(modelIDs []string, group *Group, projectPermissions bool) []string {
 	explicitlyEnabled := make(map[string]struct{})
 	if group != nil && group.ModelAllowlistEnabled() {
 		for _, modelID := range group.ModelAllowlist.Models {
@@ -86,7 +96,7 @@ func FilterCodexModelIDsForGroup(modelIDs []string, group *Group) []string {
 		}
 		filtered = append(filtered, modelID)
 	}
-	if group != nil && group.ModelAllowlistEnabled() {
+	if projectPermissions && group != nil && group.ModelAllowlistEnabled() {
 		filtered = group.ModelAllowlist.FilterForListing(filtered)
 	}
 	return filtered

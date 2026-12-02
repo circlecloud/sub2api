@@ -793,24 +793,26 @@ func TestAccountHandlerGetAvailableModels_GeminiGoogleOneUsesConservativeCatalog
 func TestAccountHandlerGetAvailableModels_Antigravity(t *testing.T) {
 	defaults := antigravity.DefaultModels()
 	known := defaults[0]
-	custom := antigravity.ClaudeModel{ID: "claude-custom-alias", Type: "model", DisplayName: "claude-custom-alias"}
+	custom := antigravity.ClaudeModel{ID: "hydrogen-override", Type: "model", DisplayName: "hydrogen-override"}
 	cases := []struct {
 		name        string
 		credentials map[string]any
+		directory   []string
 		want        []antigravity.ClaudeModel
+		wantStatus  int
 	}{
 		{name: "nil credentials", want: defaults},
 		{name: "missing mapping", credentials: map[string]any{}, want: defaults},
 		{name: "empty JSON mapping", credentials: map[string]any{"model_mapping": map[string]any{}}, want: defaults},
 		{name: "empty string mapping", credentials: map[string]any{"model_mapping": map[string]string{}}, want: defaults},
-		{name: "blank key", credentials: map[string]any{"model_mapping": map[string]any{" ": "upstream-model"}}, want: defaults},
-		{name: "wildcard only falls back to defaults", credentials: map[string]any{"model_mapping": map[string]any{"claude-*": "claude-sonnet-4-6", "gemini-3*": "gemini-3-flash"}}, want: defaults},
+		{name: "invalid nonempty mapping fails closed", credentials: map[string]any{"model_mapping": map[string]any{" ": "upstream-model"}}, directory: []string{known.ID}, wantStatus: http.StatusInternalServerError},
+		{name: "wildcard supports concrete directory entries", credentials: map[string]any{"model_mapping": map[string]any{"claude-*": "claude-sonnet-4-6", "gemini-3*": "gemini-3-flash"}}, directory: []string{known.ID}, want: []antigravity.ClaudeModel{known}},
 		{name: "JSON mapping keys and metadata skips wildcards", credentials: map[string]any{"model_mapping": map[string]any{
 			known.ID: known.ID, custom.ID: "upstream-model", "claude-*": "claude-sonnet-4-6",
-		}}, want: []antigravity.ClaudeModel{custom, known}},
-		{name: "string mapping keys and metadata skips wildcards", credentials: map[string]any{"model_mapping": map[string]string{
+		}}, directory: []string{known.ID}, want: []antigravity.ClaudeModel{custom, known}},
+		{name: "string mapping follows effective account capability", credentials: map[string]any{"model_mapping": map[string]string{
 			known.ID: known.ID, custom.ID: "upstream-model", "gemini-*": "gemini-3-flash",
-		}}, want: []antigravity.ClaudeModel{custom, known}},
+		}}, directory: []string{known.ID}, want: []antigravity.ClaudeModel{custom, known}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -820,16 +822,87 @@ func TestAccountHandlerGetAvailableModels_Antigravity(t *testing.T) {
 						stubAdminService: newStubAdminService(),
 						account:          service.Account{ID: 51, Platform: service.PlatformAntigravity, Type: accountType, Credentials: tc.credentials},
 					}
+					handler := NewAccountHandler(svc, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+					if tc.directory != nil {
+						encoded, err := json.Marshal(tc.directory)
+						require.NoError(t, err)
+						handler.SetSettingService(service.NewSettingService(newSettingHandlerRepoStub(map[string]string{service.SettingKeyAntigravityModelIDs: string(encoded)}), nil))
+					}
+					router := gin.New()
+					router.GET("/api/v1/admin/accounts/:id/models", handler.GetAvailableModels)
 					rec := httptest.NewRecorder()
-					setupAvailableModelsRouter(svc).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/admin/accounts/51/models", nil))
+					router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/admin/accounts/51/models", nil))
+					if tc.wantStatus != 0 {
+						require.Equal(t, tc.wantStatus, rec.Code)
+						return
+					}
 					require.Equal(t, http.StatusOK, rec.Code)
 					var resp struct {
 						Data []antigravity.ClaudeModel `json:"data"`
 					}
 					require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
-					require.Equal(t, tc.want, resp.Data)
+					require.ElementsMatch(t, tc.want, resp.Data)
 				})
 			}
+		})
+	}
+}
+
+func TestAccountHandlerGetAvailableModels_AntigravityRefreshReturnsCandidates(t *testing.T) {
+	for _, tc := range []struct{ accountType, plan, model string }{
+		{service.AccountTypeOAuth, "Free", "free-model"},
+		{service.AccountTypeAPIKey, "Pro", "paid-model"},
+	} {
+		t.Run(tc.accountType, func(t *testing.T) {
+			mapping := map[string]any{"saved-alias": "upstream-model"}
+			svc := &availableModelsAdminService{account: service.Account{
+				ID: 51, Platform: service.PlatformAntigravity, Type: tc.accountType,
+				Credentials: map[string]any{"plan_type": tc.plan, "model_mapping": mapping},
+			}}
+			repo := newSettingHandlerRepoStub(map[string]string{
+				service.SettingKeyAntigravityModelIDs:     `["shared-model"]`,
+				service.SettingKeyAntigravityFreeModelIDs: `["free-model"]`,
+				service.SettingKeyAntigravityPaidModelIDs: `["paid-model"]`,
+			})
+			upstream := &syncUpstreamHTTPUpstream{err: errors.New("unexpected upstream request")}
+			testSvc := service.NewAccountTestService(nil, nil, nil, nil, nil, upstream, &config.Config{}, nil, nil)
+			handler := &AccountHandler{adminService: svc, settingService: service.NewSettingService(repo, nil), accountTestService: testSvc}
+			router := gin.New()
+			router.GET("/accounts/:id/models", handler.GetAvailableModels)
+			for _, query := range []string{"", "?refresh=true", ""} {
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/accounts/51/models"+query, nil))
+				require.Equal(t, http.StatusOK, rec.Code)
+				var body struct {
+					Data []availableModelItem `json:"data"`
+				}
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+				model := "saved-alias"
+				if query != "" {
+					model = tc.model
+				}
+				require.Equal(t, []availableModelItem{{ID: model, Type: "model", DisplayName: model}}, body.Data)
+			}
+			require.Equal(t, map[string]any{"saved-alias": "upstream-model"}, svc.account.Credentials["model_mapping"])
+			require.Zero(t, upstream.calls)
+			require.Zero(t, repo.setMultipleCalls)
+
+			repo.values[service.SettingKeyAntigravityFreeModelIDs] = `[]`
+			repo.values[service.SettingKeyAntigravityPaidModelIDs] = `[]`
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/accounts/51/models?refresh=true", nil))
+			require.Equal(t, http.StatusOK, rec.Code)
+			var emptyBody struct {
+				Data json.RawMessage `json:"data"`
+			}
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &emptyBody))
+			require.JSONEq(t, `[]`, string(emptyBody.Data))
+
+			repo.getMultipleErr = errors.New("settings unavailable")
+			rec = httptest.NewRecorder()
+			router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/accounts/51/models?refresh=true", nil))
+			require.Equal(t, http.StatusInternalServerError, rec.Code)
+			require.Contains(t, rec.Body.String(), "settings unavailable")
 		})
 	}
 }

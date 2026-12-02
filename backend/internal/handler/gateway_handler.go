@@ -1436,27 +1436,29 @@ func (h *GatewayHandler) Models(c *gin.Context) {
 		platform = forcedPlatform
 	}
 
-	if platform == service.PlatformOpenAI && apiKey != nil && apiKey.Group != nil &&
-		apiKey.Group.Platform == service.PlatformOpenAI && apiKey.Group.CodexModelsManifestConfig.Enabled {
-		h.pinnedOpenAIModels(c, apiKey.Group)
+	if groups := modelRouteGroupsFromContext(c, apiKey); groups != nil {
+		h.routeGroupModels(c, groups)
 		return
 	}
 
-	if platform == service.PlatformComposite {
-		availableModels := h.compositeAvailableModels(c.Request.Context(), groupID, "", true)
-		if apiKey != nil && apiKey.Group != nil && apiKey.Group.ModelAllowlistEnabled() {
-			source := availableModels
-			if len(source) == 0 {
-				source = defaultModelIDsForPlatform(service.PlatformComposite)
-			}
-			writeAllowlistedModelsList(c, service.PlatformComposite, apiKey.Group.ModelAllowlist.FilterForListing(source))
+	if apiKey != nil && apiKey.Group != nil {
+		if platform == service.PlatformOpenAI && apiKey.Group.Platform == service.PlatformOpenAI && apiKey.Group.CodexModelsManifestConfig.Enabled {
+			h.pinnedOpenAIModels(c, apiKey.Group)
+			return
+		}
+		catalog, account, err := h.groupModelsCatalog(c.Request.Context(), apiKey.Group, platform, modelCatalogMode(c))
+		if c.Request.Context().Err() != nil {
 			return
 		}
 		if err != nil {
 			writeOpenAIModelsError(c, pkgerrors.Code(err), groupModelsCatalogErrorType(err), pkgerrors.Message(err))
 			return
 		}
-		writeModelsList(c, service.PlatformComposite, defaultModelIDsForPlatform(service.PlatformComposite))
+		if account != nil {
+			setOpsSelectedAccount(c, account.ID, account.Platform)
+		}
+		catalog.NotModified = service.CodexModelsManifestETagMatches(c.GetHeader("If-None-Match"), catalog.ETag)
+		writeOpenAIModelsResponse(c, catalog)
 		return
 	}
 
@@ -1489,20 +1491,13 @@ func (h *GatewayHandler) Models(c *gin.Context) {
 			group = apiKey.Group
 		}
 		source := availableModels
-		if group != nil && group.ModelAllowlistEnabled() {
-			source = modelListingSource(platform, availableModels, defaultModelIDsForPlatform(platform))
-		} else if len(source) == 0 {
+		if len(source) == 0 && !restrictedInventory {
 			source = defaultModelIDsForPlatform(platform)
 		}
 		expanded := h.gatewayService.ExpandAnthropicLongContextModels(c.Request.Context(), group, source)
-		if len(availableModels) > 0 || len(expanded) > len(source) || (group != nil && group.ModelAllowlistEnabled()) {
+		if len(availableModels) > 0 || len(expanded) > len(source) {
 			availableModels = expanded
 		}
-	}
-	if apiKey != nil && apiKey.Group != nil && apiKey.Group.ModelAllowlistEnabled() {
-		source := modelListingSource(platform, availableModels, defaultModelIDsForPlatform(platform))
-		writeAllowlistedModelsList(c, platform, apiKey.Group.ModelAllowlist.FilterForListing(source))
-		return
 	}
 
 	if len(availableModels) > 0 || (platform == service.PlatformOpenAI && availableModels != nil) {
@@ -1523,9 +1518,16 @@ func (h *GatewayHandler) Models(c *gin.Context) {
 		return
 	}
 
-	if platform == service.PlatformGemini {
-		writeModelsListResponse(c, geminicli.DefaultModels)
-		return
+	// Fall back through the shared per-platform catalog so Grok, Antigravity,
+	// Kiro and OpenAI all stay synchronized with their current defaults.
+	fallbackModels := defaultModelIDsForPlatform(platform)
+	if modelCatalogMode(c) == groupModelsDiscovery {
+		var err error
+		fallbackModels, err = h.discoveryFallbackModelIDs(c.Request.Context(), platform)
+		if err != nil {
+			writeOpenAIModelsError(c, pkgerrors.Code(err), "api_error", pkgerrors.Message(err))
+			return
+		}
 	}
 	if platform == service.PlatformGrok {
 		writeGrokModelsList(c, fallbackModels)
@@ -1599,14 +1601,24 @@ func (h *GatewayHandler) codexModelIDsForGroup(ctx context.Context, group *servi
 		platform = group.Platform
 	}
 	if platform == service.PlatformComposite {
-		availableModels := h.compositeAvailableModels(ctx, groupID, service.CompositeRouteEndpointResponses, false)
-		fallbackModels := defaultCodexModelIDsForPlatform(service.PlatformComposite)
+		availableModels, restrictedInventory, err := h.compositeModelsCatalog(ctx, groupID, service.CompositeRouteEndpointResponses, false, false, groupModelsDiscovery)
+		if err != nil {
+			return nil, err
+		}
 		models := availableModels
-		if len(models) == 0 {
-			models = fallbackModels
+		var fallback []string
+		if len(models) == 0 && !restrictedInventory {
+			fallback, err = h.discoveryFallbackModelIDs(ctx, service.PlatformComposite)
+			if err != nil {
+				return nil, err
+			}
+			models = fallback
 		}
 		if group.ModelAllowlistEnabled() {
-			models = group.ModelAllowlist.FilterForListing(models)
+			models, err = h.filterDiscoveryGroupModels(ctx, group, platform, models, fallback, service.CompositeRouteEndpointResponses, false)
+			if err != nil {
+				return nil, err
+			}
 		}
 		if filtered, err := h.gatewayService.FilterCompositeCodexModels(ctx, group.ID, models); err == nil {
 			return filtered, nil
@@ -1619,11 +1631,21 @@ func (h *GatewayHandler) codexModelIDsForGroup(ctx context.Context, group *servi
 		return nil, err
 	}
 	fallbackModels := defaultCodexModelIDsForPlatform(platform)
+	if platform == service.PlatformAntigravity && availableModels == nil {
+		fallbackModels, err = h.discoveryFallbackModelIDs(ctx, platform)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if (availableModels != nil && len(availableModels) == 0) || h.gatewayService.HasRestrictedChannelModelInventory(ctx, groupID, platform) {
 		fallbackModels = nil
 	}
 	if group.ModelAllowlistEnabled() {
-		return group.ModelAllowlist.FilterForListing(modelListingSource(platform, availableModels, fallbackModels))
+		fallbackModels, err = h.gatewayService.DiscoveryFallbackModels(ctx, groupID, platform, fallbackModels)
+		if err != nil {
+			return nil, err
+		}
+		return h.filterDiscoveryGroupModels(ctx, group, platform, modelListingSource(platform, availableModels, fallbackModels), fallbackModels, "", false)
 	}
 	if len(availableModels) > 0 {
 		return availableModels, nil
@@ -1719,7 +1741,18 @@ func modelOwnerForPlatform(platform string) string {
 // compositeAvailableModels lists the models the composite group can serve.
 // includeSystemOne adds TypeSafe models, which only work through /v1/systemone;
 // LLM client catalogs (Codex) must exclude them.
-func (h *GatewayHandler) compositeAvailableModels(ctx context.Context, groupID *int64, endpoint string, includeSystemOne bool) []string {
+func (h *GatewayHandler) compositeAvailableModels(ctx context.Context, groupID *int64, endpoint string, includeSystemOne bool) ([]string, bool) {
+	models, restricted, _ := h.compositeAvailableModelsCatalog(ctx, groupID, endpoint, includeSystemOne, false)
+	return models, restricted
+}
+
+// Keep the legacy inventory reader and partial results for existing callers;
+// shared group catalogues use strict inventory reads and propagate read errors.
+func (h *GatewayHandler) compositeAvailableModelsCatalog(ctx context.Context, groupID *int64, endpoint string, includeSystemOne, strictInventory bool) ([]string, bool, error) {
+	return h.compositeModelsCatalog(ctx, groupID, endpoint, includeSystemOne, strictInventory, groupModelsRaw)
+}
+
+func (h *GatewayHandler) compositeModelsCatalog(ctx context.Context, groupID *int64, endpoint string, includeSystemOne, strictInventory bool, mode groupModelsCatalogMode) ([]string, bool, error) {
 	if h == nil || h.gatewayService == nil {
 		return nil, false, nil
 	}
@@ -1732,12 +1765,36 @@ func (h *GatewayHandler) compositeAvailableModels(ctx context.Context, groupID *
 		if platform == service.PlatformTypeSafe && !includeSystemOne {
 			continue
 		}
-		platformModels := h.gatewayService.GetAvailableModels(ctx, groupID, platform)
-		if len(platformModels) == 0 && (platform != service.PlatformOpenAI || platformModels == nil) {
+		var platformModels []string
+		if strictInventory || mode == groupModelsDiscovery {
+			var err error
+			if mode == groupModelsDiscovery {
+				platformModels, err = h.gatewayService.GetDiscoveryModelsWithError(ctx, groupID, platform)
+			} else {
+				platformModels, err = h.gatewayService.GetAvailableModelsWithError(ctx, groupID, platform)
+			}
+			if err != nil && loadErr == nil {
+				loadErr = err
+			}
+		} else {
+			platformModels = h.gatewayService.GetAvailableModels(ctx, groupID, platform)
+		}
+		platformRestricted := (platformModels != nil && len(platformModels) == 0) || h.gatewayService.HasRestrictedChannelModelInventory(ctx, groupID, platform)
+		if platformRestricted {
+			restrictedInventory = true
+		}
+		if len(platformModels) == 0 && !platformRestricted {
 			// CN 供应商没有静态默认模型列表（defaultModelIDsForPlatform 的
 			// default 分支是 Claude 列表），composite 下只暴露账号映射键。
 			if _, ok := schedulablePlatforms[platform]; ok && !service.IsMultiProtocolAPIKeyProvider(platform) {
 				platformModels = defaultModelIDsForPlatform(platform)
+				if mode == groupModelsDiscovery {
+					var err error
+					platformModels, err = h.discoveryFallbackModelIDs(ctx, platform)
+					if err != nil && loadErr == nil {
+						loadErr = err
+					}
+				}
 			}
 		}
 		for _, model := range platformModels {
@@ -1761,6 +1818,8 @@ func (h *GatewayHandler) compositeAvailableModels(ctx context.Context, groupID *
 				models = append(models, model)
 			}
 		}
+	} else if loadErr == nil && strictInventory {
+		loadErr = err
 	}
 	return models, restrictedInventory, loadErr
 }
@@ -1909,6 +1968,29 @@ func defaultCodexModelIDsForPlatform(platform string) []string {
 	}
 }
 
+// discoveryFallbackModelIDs projects only the Antigravity source before unioning
+// static fallbacks. Same-named models from native providers remain visible.
+func (h *GatewayHandler) discoveryFallbackModelIDs(ctx context.Context, platform string) ([]string, error) {
+	if platform == service.PlatformAntigravity {
+		return service.AntigravityDiscoveryModelIDs(ctx, h.settingService, &service.Account{Platform: platform}, platform)
+	}
+	if platform != service.PlatformComposite {
+		return defaultModelIDsForPlatform(platform), nil
+	}
+	ids := make([]string, 0)
+	for _, provider := range domain.CompositePrecedencePlatformIDs() {
+		if provider == service.PlatformTypeSafe {
+			continue
+		}
+		models, err := h.discoveryFallbackModelIDs(ctx, provider)
+		if err != nil {
+			return nil, err
+		}
+		ids = mergeModelIDs(ids, models)
+	}
+	return ids, nil
+}
+
 func defaultModelIDsForPlatform(platform string) []string {
 	switch platform {
 	case service.PlatformOpenAI:
@@ -1987,20 +2069,37 @@ func mergeModelIDs(primary, secondary []string) []string {
 // GET /antigravity/models
 // 分组级模型白名单开启时按白名单过滤。
 func (h *GatewayHandler) AntigravityModels(c *gin.Context) {
-	models := antigravity.DefaultModels()
-	if apiKey, ok := middleware2.GetAPIKeyFromContext(c); ok && apiKey != nil && apiKey.Group != nil && apiKey.Group.ModelAllowlistEnabled() {
-		filtered := make([]antigravity.ClaudeModel, 0, len(models))
-		for _, model := range models {
-			if apiKey.Group.ModelAllowlist.Allows(model.ID) {
-				filtered = append(filtered, model)
-			}
+	apiKey, _ := middleware2.GetAPIKeyFromContext(c)
+	groups := modelRouteGroupsFromContext(c, apiKey)
+	if groups == nil {
+		group := &service.Group{Platform: service.PlatformAntigravity}
+		if apiKey != nil && apiKey.Group != nil {
+			group = apiKey.Group
 		}
-		models = filtered
+		groups = []*service.Group{group}
 	}
-	c.JSON(http.StatusOK, gin.H{
-		"object": "list",
-		"data":   models,
-	})
+	ids := make([]string, 0)
+	for _, group := range groups {
+		groupIDs, err := h.localModelIDsForGroup(c.Request.Context(), group, service.PlatformAntigravity, groupModelsDiscovery)
+		if err != nil {
+			writeOpenAIModelsError(c, pkgerrors.Code(err), "api_error", pkgerrors.Message(err))
+			return
+		}
+		ids = mergeModelIDs(ids, groupIDs)
+	}
+	defaults := make(map[string]antigravity.ClaudeModel)
+	for _, model := range antigravity.DefaultModels() {
+		defaults[model.ID] = model
+	}
+	models := make([]antigravity.ClaudeModel, 0, len(ids))
+	for _, id := range ids {
+		model, ok := defaults[id]
+		if !ok {
+			model = antigravity.ClaudeModel{ID: id, Type: "model", DisplayName: id}
+		}
+		models = append(models, model)
+	}
+	writeModelsListResponse(c, models)
 }
 
 func cloneAPIKeyWithGroup(apiKey *service.APIKey, group *service.Group) *service.APIKey {

@@ -74,11 +74,14 @@ func TestResolveGeminiThinkingVariant(t *testing.T) {
 		{"agy low (1000) -> -low", catalog, "gemini-3.8-flash", budget("1000"), "gemini-3.8-flash-low", true},
 		{"models/ prefix stripped", catalog, "models/gemini-3.8-flash", budget("1000"), "gemini-3.8-flash-low", true},
 		{"no thinkingConfig -> -high", catalog, "gemini-3.8-flash", []byte(`{"contents":[]}`), "gemini-3.8-flash-high", true},
-		{"only -high exists: low request degrades to high", map[string]string{
-			"gemini-3.5-flash-high": "gemini-3.5-flash-high",
-		}, "gemini-3.5-flash", budget("1000"), "gemini-3.5-flash-high", true},
-		// gemini-3.6/3.7/3.8-flash 的四个变体会被 resolveModelMapping 自动补齐（存量显式映射账号的兼容透传）。
-		{"injected default variants are usable", catalog, "gemini-3.6-flash", budget("1000"), "gemini-3.6-flash-low", true},
+		{"only explicitly configured high variant is selected", map[string]string{
+			"gemini-3.6-flash-high": "gemini-3.6-flash-high",
+		}, "gemini-3.6-flash", budget("1000"), "gemini-3.6-flash-high", true},
+		// 显式映射按声明的思考档位解析。
+		{"explicitly configured low variant is usable", map[string]string{
+			"gemini-3.6-flash-low":  "gemini-3.6-flash-low",
+			"gemini-3.6-flash-high": "gemini-3.6-flash-high",
+		}, "gemini-3.6-flash", budget("1000"), "gemini-3.6-flash-low", true},
 		{"already suffixed: untouched", catalog, "gemini-3.8-flash-low", budget("-1"), "", false},
 		{"bare name explicitly mapped: untouched", catalog, "gemini-2.5-flash", budget("-1"), "", false},
 		{"no variants in mapping: untouched", catalog, "gemini-9.9-flash", budget("-1"), "", false},
@@ -90,9 +93,10 @@ func TestResolveGeminiThinkingVariant(t *testing.T) {
 		{"variant value is itself a mapping target", map[string]string{
 			"gemini-3.8-flash-high": "gemini-3.8-flash-tiered",
 		}, "gemini-3.8-flash", budget("-1"), "gemini-3.8-flash-tiered", true},
-		// 前端持久化的默认目录含裸名自映射；-low 由默认透传补齐，按预算命中。
-		{"persisted default bare identity passthrough still resolves when variants exist", map[string]string{
+		// 裸名自映射与可选思考档位一并显式声明。
+		{"bare identity passthrough resolves an explicitly configured low variant", map[string]string{
 			"gemini-3.8-flash":      "gemini-3.8-flash",
+			"gemini-3.8-flash-low":  "gemini-3.8-flash-low",
 			"gemini-3.8-flash-high": "gemini-3.8-flash-high",
 		}, "gemini-3.8-flash", budget("1000"), "gemini-3.8-flash-low", true},
 		{"bare identity passthrough resolves a configured variant outside the default passthroughs", map[string]string{
@@ -181,13 +185,13 @@ func TestGeminiThinkingLevel_NativeAndCompatAgree(t *testing.T) {
 	require.Equal(t, native, compat)
 }
 
-// 回归锁：裸名解析必须发生在 getMappedModel 这一层，从而覆盖全部 Antigravity
+// 回归锁：白名单允许的裸名在 getMappedModel 这一层解析，从而覆盖全部 Antigravity
 // 转发入口（/v1beta 原生、/v1/chat/completions、/v1/messages）以及账号测试。
-// 早前只在单个入口打补丁，导致 /v1/messages 仍把裸名透传给上游并触发
-// 404 "Requested entity was not found."
+// 带后缀的变体仅供已允许的请求名选择，裸名与物理档位都由显式映射声明。
 func TestGetMappedModelResolvesBareGeminiModelForAllEntrypoints(t *testing.T) {
 	svc := &AntigravityGatewayService{}
 	account := newAntigravityAccountWithMapping(map[string]string{
+		"gemini-3.8-flash":        "gemini-3.8-flash",
 		"gemini-3.8-flash-low":    "gemini-3.8-flash-low",
 		"gemini-3.8-flash-medium": "gemini-3.8-flash-medium",
 		"gemini-3.8-flash-high":   "gemini-3.8-flash-high",
@@ -214,5 +218,20 @@ func TestGetMappedModelResolvesBareGeminiModelForAllEntrypoints(t *testing.T) {
 
 	t.Run("unsupported model still reports unsupported", func(t *testing.T) {
 		require.Empty(t, svc.getMappedModel(account, "gemini-9.9-flash"))
+	})
+
+	t.Run("unlisted bare model is rejected despite configured variants", func(t *testing.T) {
+		restrictedAccount := newAntigravityAccountWithMapping(map[string]string{
+			"gemini-3.8-flash-low":    "gemini-3.8-flash-low",
+			"gemini-3.8-flash-medium": "gemini-3.8-flash-medium",
+			"gemini-3.8-flash-high":   "gemini-3.8-flash-high",
+		})
+		for _, model := range []string{"gemini-3.8-flash", "models/gemini-3.8-flash"} {
+			require.Empty(t, svc.getMappedModel(restrictedAccount, model))
+			for _, level := range []string{"low", "medium", "high"} {
+				require.Empty(t, svc.getMappedModelForThinkingLevel(restrictedAccount, model, level),
+					"unlisted model %q must remain rejected for %s", model, level)
+			}
+		}
 	})
 }

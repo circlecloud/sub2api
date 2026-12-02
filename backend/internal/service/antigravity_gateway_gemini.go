@@ -43,6 +43,12 @@ func WithForwardGeminiSession(groupID int64, sessionHash string) ForwardGeminiOp
 
 func (s *AntigravityGatewayService) ForwardGemini(ctx context.Context, c *gin.Context, account *Account, originalModel string, action string, stream bool, body []byte, isStickySession bool, options ...ForwardGeminiOption) (forwardResult *ForwardResult, forwardErr error) {
 	beginUpstreamResponseModelObservation(c)
+	var modelErr error
+	account, modelErr = hydrateAntigravityModelDefaults(ctx, s.settingService, account)
+	if modelErr != nil {
+		_ = s.writeGoogleError(c, http.StatusInternalServerError, "Failed to load model configuration")
+		return nil, modelErr
+	}
 	beginGeminiImageOutputObservation(c)
 	clientImageSize := s.extractImageInputSize(body)
 	defer func() { applyObservedGeminiImageSizes(c, forwardResult, clientImageSize) }()

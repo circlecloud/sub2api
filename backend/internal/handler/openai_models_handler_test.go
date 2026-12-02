@@ -80,6 +80,9 @@ func TestModelsDiscoveryPreservesSchedulerStorageErrors(t *testing.T) {
 		}
 		require.Equal(t, http.StatusInternalServerError, rec.Code)
 		require.Contains(t, rec.Body.String(), `"error"`)
+		if !codex {
+			require.Contains(t, rec.Body.String(), `"type":"upstream_error"`)
+		}
 	}
 }
 
@@ -436,6 +439,82 @@ func TestPinnedModelsAllowlistExpandsWildcardsForBothRepresentations(t *testing.
 				require.Contains(t, recorder.Body.String(), `"owned_by":"provider"`)
 			}
 		})
+	}
+}
+
+func TestOrdinaryGroupModels_FinalKeyETagAndRetrieve(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		for _, grouped := range []bool{false, true} {
+			t.Run(map[bool]string{false: "local", true: "discovery"}[enabled]+map[bool]string{false: "/single", true: "/multi"}[grouped], func(t *testing.T) {
+				f := newGroupModelsFixtureForTest()
+				group := &f.groups.groups[0]
+				group.CodexModelsManifestConfig = service.GroupCodexModelsManifestConfig{Enabled: enabled, AccountIDs: []int64{1}}
+				f.upstream.bodies[1] = `{"data":[{"id":"private-upstream-a","custom":"first-a"},{"id":"private-upstream-b","owned_by":"provider","created":321,"capabilities":{"vision":true},"custom":"first-b"}]}`
+				second := &service.Group{ID: 72, Platform: service.PlatformOpenAI}
+				f.inventory.byGroup[second.ID] = []service.Account{{
+					ID: 2, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+					Status: service.StatusActive, Schedulable: true, GroupIDs: []int64{second.ID},
+					Credentials: map[string]any{"model_mapping": map[string]any{"public-b": "second-b", "public-c": "second-c"}},
+				}}
+				request := func(allowlist *service.APIKeyModelAllowlist, etag, modelID string) *httptest.ResponseRecorder {
+					recorder := httptest.NewRecorder()
+					c, _ := gin.CreateTestContext(recorder)
+					c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+					c.Request.Header.Set("If-None-Match", etag)
+					if modelID != "" {
+						c.Params = gin.Params{{Key: "model", Value: modelID}}
+					}
+					c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{Group: group, GroupID: &group.ID, ModelAllowlist: allowlist})
+					if grouped {
+						c.Set(string(middleware2.ContextKeyBillingGroupCandidates), []*service.APIKeyGroupSelection{{Group: group}, {Group: second}, {Group: group}})
+					}
+					f.handler.Models(c)
+					if enabled {
+						selected, ok := c.Get(opsAccountIDKey)
+						require.True(t, ok)
+						require.Equal(t, int64(1), selected)
+					}
+					return recorder
+				}
+				unrestricted := request(nil, "", "")
+				require.Equal(t, http.StatusOK, unrestricted.Code, unrestricted.Body.String())
+				wantFull, wantFiltered := []string{"public-a", "public-b"}, []string{"public-b"}
+				if grouped {
+					wantFull, wantFiltered = append(wantFull, "public-c"), append(wantFiltered, "public-c")
+				}
+				require.Equal(t, wantFull, ordinaryPinnedModelIDs(t, unrestricted))
+				allowlist := &service.APIKeyModelAllowlist{Enabled: true, Models: []string{"public-c", "public-b"}}
+				filtered := request(allowlist, unrestricted.Header().Get("ETag"), "")
+				require.Equal(t, http.StatusOK, filtered.Code, filtered.Body.String())
+				require.Equal(t, wantFiltered, ordinaryPinnedModelIDs(t, filtered))
+				etag := filtered.Header().Get("ETag")
+				require.Equal(t, service.CodexModelsManifestETag(filtered.Body.Bytes()), etag)
+				require.NotEqual(t, unrestricted.Header().Get("ETag"), etag)
+				again := request(allowlist, "W/"+etag, "")
+				require.Equal(t, http.StatusNotModified, again.Code)
+				require.Empty(t, again.Body.String())
+				require.Equal(t, etag, again.Header().Get("ETag"))
+
+				var catalog struct {
+					Data []json.RawMessage `json:"data"`
+				}
+				require.NoError(t, json.Unmarshal(filtered.Body.Bytes(), &catalog))
+				retrieved := request(allowlist, etag, "public-b")
+				require.Equal(t, http.StatusOK, retrieved.Code, retrieved.Body.String())
+				require.JSONEq(t, string(catalog.Data[0]), retrieved.Body.String())
+				require.Empty(t, retrieved.Header().Get("ETag"))
+				require.Equal(t, http.StatusNotFound, request(allowlist, etag, "public-a").Code)
+				if enabled {
+					require.Contains(t, filtered.Body.String(), `"custom":"first-b"`)
+					require.Contains(t, filtered.Body.String(), `"owned_by":"provider"`)
+					require.Contains(t, filtered.Body.String(), `"created":321`)
+					require.Contains(t, filtered.Body.String(), `"capabilities":{"vision":true}`)
+					require.Equal(t, []int64{1}, f.upstream.accountIDs())
+				} else {
+					require.Empty(t, f.upstream.accountIDs())
+				}
+			})
+		}
 	}
 }
 

@@ -13,6 +13,8 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
+	"golang.org/x/text/cases"
+	"golang.org/x/text/language"
 )
 
 const (
@@ -221,6 +223,34 @@ func (f *AntigravityQuotaFetcher) buildUsageInfo(modelsResp *antigravity.FetchAv
 	return info
 }
 
+func normalizeAntigravityQuotaIdentifier(value string) string {
+	return cases.Lower(language.Und).String(strings.TrimSpace(value))
+}
+
+// antigravityQuotaGroupKey is shared by usage and settings discovery. Every bucket,
+// including those without a ratio, must identify the same group using its complete window suffix.
+// An empty key preserves the group's usage while preventing ambiguous settings matches.
+func antigravityQuotaGroupKey(group antigravity.QuotaSummaryGroup) string {
+	key := ""
+	for _, bucket := range group.Buckets {
+		if containsInvalidGoogleIdentifierCharacters(bucket.BucketID) || containsInvalidGoogleIdentifierCharacters(bucket.Window) {
+			return ""
+		}
+		id := normalizeAntigravityQuotaIdentifier(bucket.BucketID)
+		window := normalizeAntigravityQuotaIdentifier(bucket.Window)
+		if id == "" || window == "" {
+			return ""
+		}
+		prefix, ok := strings.CutSuffix(id, "-"+window)
+		prefix = normalizeAntigravityQuotaIdentifier(prefix)
+		if !ok || prefix == "" || (key != "" && key != prefix) {
+			return ""
+		}
+		key = prefix
+	}
+	return key
+}
+
 // buildAntigravityQuotaGroups turns a quota summary into display groups, each with its
 // windows ordered 5h then weekly. Returns nil when there is nothing to show.
 func buildAntigravityQuotaGroups(summary *antigravity.QuotaSummaryResponse) []*AntigravityQuotaGroup {
@@ -233,14 +263,12 @@ func buildAntigravityQuotaGroups(summary *antigravity.QuotaSummaryResponse) []*A
 		if len(group.Buckets) == 0 {
 			continue
 		}
-		out := &AntigravityQuotaGroup{Name: group.DisplayName, Description: group.Description}
+		out := &AntigravityQuotaGroup{Key: antigravityQuotaGroupKey(group), Name: group.DisplayName, Description: group.Description}
 		for _, bucket := range group.Buckets {
-			if out.Key == "" {
-				if i := strings.LastIndex(bucket.BucketID, "-"); i > 0 {
-					out.Key = bucket.BucketID[:i]
-				}
+			if bucket.RemainingFraction == nil {
+				continue
 			}
-			used := (1.0 - bucket.RemainingFraction) * 100
+			used := (1.0 - *bucket.RemainingFraction) * 100
 			if used < 0 {
 				used = 0
 			}

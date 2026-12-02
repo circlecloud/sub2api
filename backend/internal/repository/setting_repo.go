@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/ent"
@@ -128,6 +129,55 @@ func (r *settingRepository) SetMultiple(ctx context.Context, settings map[string
 		OnConflictColumns(setting.FieldKey).
 		UpdateNewValues().
 		Exec(ctx)
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+// UpdateGoogleModelSettings locks only the requested Google tiers. Advisory
+// transaction locks also serialize first writes, before a settings row exists.
+func (r *settingRepository) UpdateGoogleModelSettings(ctx context.Context, tiers []string, mutate func(map[string]string) (map[string]string, error)) error {
+	tx, err := r.client.Tx(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	client := tx.Client()
+	keys := make([]string, 0, 4)
+	for _, tier := range []string{"free", "paid"} {
+		if !slices.Contains(tiers, tier) {
+			continue
+		}
+		lockID := int64(742319830131)
+		if tier == "paid" {
+			lockID++
+		}
+		if _, err := client.ExecContext(ctx, "SELECT pg_advisory_xact_lock($1)", lockID); err != nil {
+			return err
+		}
+		if tier == "free" {
+			keys = append(keys, service.SettingKeyAntigravityFreeModelIDs, service.SettingKeyAntigravityFreeModelCatalog)
+		} else {
+			keys = append(keys, service.SettingKeyAntigravityPaidModelIDs, service.SettingKeyAntigravityPaidModelCatalog)
+		}
+	}
+	if len(keys) == 0 {
+		return errors.New("a valid Google model tier is required")
+	}
+	transactionRepo := &settingRepository{client: client}
+	current, err := transactionRepo.GetMultiple(ctx, keys)
+	if err != nil {
+		return err
+	}
+	updates, err := mutate(current)
+	if err != nil {
+		return err
+	}
+	if err := transactionRepo.SetMultiple(ctx, updates); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (r *settingRepository) GetAll(ctx context.Context) (map[string]string, error) {

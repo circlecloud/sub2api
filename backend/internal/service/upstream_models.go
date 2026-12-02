@@ -54,19 +54,21 @@ type UpstreamModelMetadataSnapshot struct {
 }
 
 type UpstreamModelCatalog struct {
-	Models               []string                         `json:"models"`
-	Metadata             map[string]UpstreamModelMetadata `json:"metadata,omitempty"`
-	Warnings             []UpstreamModelSyncWarning       `json:"warnings,omitempty"`
-	DiscoverySource      string                           `json:"discovery_source,omitempty"`
-	GrokModelDiagnostics *GrokModelDiagnostics            `json:"grok_model_diagnostics,omitempty"`
+	Models                  []string                              `json:"models"`
+	Metadata                map[string]UpstreamModelMetadata      `json:"metadata,omitempty"`
+	Warnings                []UpstreamModelSyncWarning            `json:"warnings,omitempty"`
+	DiscoverySource         string                                `json:"discovery_source,omitempty"`
+	GrokModelDiagnostics    *GrokModelDiagnostics                 `json:"grok_model_diagnostics,omitempty"`
+	AntigravityCapabilities *AntigravityModelCapabilitiesSnapshot `json:"antigravity_capabilities,omitempty"`
 }
 
-// upstreamModelListFetchResult is the live model list plus an optional Grok
-// observation. Non-Grok fetches leave the observation nil.
+// upstreamModelListFetchResult carries the live list plus optional provider
+// observations and original Antigravity capability facts.
 type upstreamModelListFetchResult struct {
-	Models          []string
-	Body            []byte
-	GrokObservation *GrokCatalogObservation
+	Models                  []string
+	Body                    []byte
+	GrokObservation         *GrokCatalogObservation
+	AntigravityCapabilities *AntigravityModelCapabilitiesSnapshot
 }
 
 type UpstreamModelSyncWarning struct {
@@ -221,8 +223,9 @@ func (s *AccountTestService) FetchUpstreamSupportedModels(ctx context.Context, a
 // Persistence is per-model: models with complete capability fields are saved even
 // when other IDs in the same sync remain incomplete. An incomplete warning is
 // still returned so admins can tell ID sync succeeded without a full capability
-// snapshot. When no model is complete, the existing account snapshot is left
-// untouched.
+// snapshot. When no model is complete, the existing metadata snapshot is left
+// untouched. Original AG thinking capabilities are saved independently, without
+// weakening this complete metadata contract.
 func (s *AccountTestService) SyncUpstreamModelCatalog(ctx context.Context, account *Account) (*UpstreamModelCatalog, error) {
 	if isExcelModelDiscoveryAccount(account) {
 		return s.FetchExcelModelCatalog(ctx, account)
@@ -239,6 +242,10 @@ func (s *AccountTestService) SyncUpstreamModelCatalog(ctx context.Context, accou
 		grokObservation = fetched.GrokObservation
 	}
 	liveListAvailable := err == nil
+	configuredModels, configuredErr := configuredUpstreamModelsForCapabilitySync(ctx, s.settingService, account)
+	if configuredErr != nil {
+		return nil, configuredErr
+	}
 	if err != nil {
 		if !upstreamModelListEndpointUnsupported(err) || len(configuredModels) == 0 {
 			s.keepGrokCatalogFailure(ctx, account, grokObservation)
@@ -264,6 +271,9 @@ func (s *AccountTestService) SyncUpstreamModelCatalog(ctx context.Context, accou
 		return nil, newUpstreamModelSyncInternalError("Failed to save upstream model catalog", saveErr)
 	}
 	catalog := &UpstreamModelCatalog{Models: models, Metadata: make(map[string]UpstreamModelMetadata)}
+	if liveListAvailable && fetched != nil {
+		catalog.AntigravityCapabilities = fetched.AntigravityCapabilities
+	}
 	if account != nil && account.IsGrok() {
 		if grokObservation != nil && grokObservation.Attempt.Status == grokCatalogStatusConfiguredFallback {
 			catalog.DiscoverySource = "configured_fallback"
@@ -313,6 +323,10 @@ func (s *AccountTestService) SyncUpstreamModelCatalog(ctx context.Context, accou
 
 	completeMetadata := completeUpstreamModelMetadataSubset(capabilityIDs, catalog.Metadata)
 	persistedCapabilities := false
+	extraUpdates := make(map[string]any)
+	if catalog.AntigravityCapabilities != nil {
+		extraUpdates[AntigravityModelCapabilitiesExtraKey] = *catalog.AntigravityCapabilities
+	}
 	if len(completeMetadata) > 0 && account != nil && account.ID > 0 && s.accountRepo != nil {
 		// Retain known metadata only for models still listed or explicitly mapped.
 		if previous := account.GetUpstreamModelMetadataSnapshot(); previous != nil {
@@ -344,11 +358,19 @@ func (s *AccountTestService) SyncUpstreamModelCatalog(ctx context.Context, accou
 			SyncedAt: time.Now().UTC().Format(time.RFC3339),
 			Models:   completeMetadata,
 		}
-		if err := s.accountRepo.UpdateExtra(ctx, account.ID, map[string]any{UpstreamModelMetadataExtraKey: snapshot}); err != nil {
+		extraUpdates[UpstreamModelMetadataExtraKey] = snapshot
+		persistedCapabilities = true
+	}
+	if len(extraUpdates) > 0 && account != nil && account.ID > 0 && s.accountRepo != nil {
+		if err := s.accountRepo.UpdateExtra(ctx, account.ID, extraUpdates); err != nil {
 			return nil, newUpstreamModelSyncInternalError("Failed to save upstream model metadata", err)
 		}
-		account.SetUpstreamModelMetadataSnapshot(snapshot)
-		persistedCapabilities = true
+		if snapshot, ok := extraUpdates[UpstreamModelMetadataExtraKey].(UpstreamModelMetadataSnapshot); ok {
+			account.SetUpstreamModelMetadataSnapshot(snapshot)
+		}
+		if catalog.AntigravityCapabilities != nil {
+			account.SetAntigravityModelCapabilitiesSnapshot(*catalog.AntigravityCapabilities)
+		}
 	}
 
 	if upstreamCatalogNeedsRegistry(capabilityIDs, catalog.Metadata) {
@@ -395,9 +417,14 @@ func upstreamModelListEndpointUnsupported(err error) bool {
 	return statusCode == http.StatusNotFound || statusCode == http.StatusMethodNotAllowed
 }
 
-func configuredUpstreamModelsForCapabilitySync(account *Account) []string {
+func configuredUpstreamModelsForCapabilitySync(ctx context.Context, settings *SettingService, account *Account) ([]string, error) {
+	var err error
+	account, err = hydrateAntigravityCatalogDefaults(ctx, settings, account)
+	if err != nil {
+		return nil, err
+	}
 	if account == nil {
-		return nil
+		return nil, nil
 	}
 	if account.Platform == PlatformKiro {
 		models := make([]string, 0)
@@ -419,7 +446,7 @@ func configuredUpstreamModelsForCapabilitySync(account *Account) []string {
 		}
 		models = append(models, mappedModel)
 	}
-	return dedupeAndSortModelIDs(models)
+	return dedupeAndSortModelIDs(models), nil
 }
 
 func capabilitySyncModelIDs(modelIDs []string) []string {
@@ -820,6 +847,14 @@ func (s *AccountTestService) fetchUpstreamModelList(ctx context.Context, account
 
 func (s *AccountTestService) fetchUpstreamModelListWithObservation(ctx context.Context, account *Account) (*upstreamModelListFetchResult, error) {
 	started := time.Now().UTC()
+	if s != nil && account != nil && account.Platform == PlatformAntigravity && account.Type == AccountTypeOAuth {
+		models, body, err := s.fetchAntigravityOAuthUpstreamModelsFromURL(ctx, account, baseURL)
+		result := &upstreamModelListFetchResult{Models: models, Body: body}
+		if err == nil {
+			result.AntigravityCapabilities = extractAntigravityModelCapabilities(body, baseURL, started.Format(time.RFC3339))
+		}
+		return result, err
+	}
 	models, body, req, err := s.fetchUpstreamModelListRequest(ctx, account)
 	result := &upstreamModelListFetchResult{Models: models, Body: body}
 	if account != nil && account.IsGrok() {
@@ -1395,6 +1430,9 @@ func (s *AccountTestService) buildGeminiUpstreamModelsRequest(ctx context.Contex
 }
 
 func (s *AccountTestService) fetchAntigravityOAuthUpstreamModels(ctx context.Context, account *Account) ([]string, []byte, error) {
+}
+
+func (s *AccountTestService) fetchAntigravityOAuthUpstreamModelsFromURL(ctx context.Context, account *Account, baseURL string) ([]string, []byte, error) {
 	if s.antigravityGatewayService == nil || s.antigravityGatewayService.GetTokenProvider() == nil {
 		return nil, nil, newUpstreamModelSyncConfigError("Antigravity token provider is not configured", nil)
 	}
@@ -1420,11 +1458,14 @@ func (s *AccountTestService) fetchAntigravityOAuthUpstreamModels(ctx context.Con
 	if err != nil {
 		return nil, nil, newUpstreamModelSyncConfigError("Failed to configure Antigravity client", err)
 	}
+	// Keep catalog discovery available without a project while sharing the
+	// configured project fallback precedence used by generation requests.
+	projectID, _ := resolveAntigravityProjectID(account)
 	modelsResp, raw, err := client.FetchAvailableModelsFromURL(
 		ctx,
-		resolveAntigravityForwardBaseURL(account),
+		baseURL,
 		accessToken,
-		strings.TrimSpace(account.GetCredential("project_id")),
+		projectID,
 		resolveModelsListReadLimit(s.cfg),
 	)
 	if err != nil {

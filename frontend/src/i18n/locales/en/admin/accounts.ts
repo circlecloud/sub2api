@@ -1377,6 +1377,8 @@ export default {
       fetchUpstreamModelsSuccess: 'Fetched and filled {count} upstream models',
       fetchUpstreamModelsFailed: 'Failed to fetch upstream model list',
       clearAllModels: 'Clear all models',
+      antigravityEmptyModelsHint: 'Saving an empty configuration restores the inherited site model catalog.',
+      modelConfigurationFailed: 'Failed to load model configuration',
       customModelName: 'Custom model name',
       enterCustomModelName: 'Enter custom model name',
       addModel: 'Add',

@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createPinia, setActivePinia } from 'pinia'
 import { defineComponent } from 'vue'
+
+beforeEach(() => setActivePinia(createPinia()))
 import { flushPromises, mount } from '@vue/test-utils'
 import { i18n } from '@/i18n'
 import zhCommon from '@/i18n/locales/zh/common'

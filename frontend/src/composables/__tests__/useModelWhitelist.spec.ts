@@ -40,6 +40,89 @@ describe('useModelWhitelist', () => {
     }
   })
 
+  it('uses concrete configured Antigravity IDs without changing other providers or requesting mappings', () => {
+    const directory = ['custom-ag-model', 'gemini-3-flash']
+    expect(getModelsByPlatform('antigravity', directory)).toEqual(directory)
+    expect(getDefaultModelSelection('antigravity', { antigravityModelIDs: directory })).toEqual(directory)
+    expect(getPresetMappingsByPlatform('antigravity', directory)).toEqual([
+      expect.objectContaining({ from: 'custom-ag-model', to: 'custom-ag-model' }),
+      expect.objectContaining({ from: 'gemini-3-flash', to: 'gemini-3-flash' })
+    ])
+    expect(getModelsByPlatform('gemini', directory)).toEqual(getModelsByPlatform('gemini'))
+    expect(getAllModelOptions(directory).map(option => option.value)).toContain('custom-ag-model')
+    expect(getAllModelOptions([]).map(option => option.value)).toContain('gemini-3-flash')
+    expect(getAllModelOptions([]).map(option => option.value)).not.toContain('gemini-4-argon-high')
+    expect(getModelsByPlatform('antigravity', [])).toEqual([])
+    expect(getAntigravityDefaultModelMapping).not.toHaveBeenCalled()
+    expect(getKiroDefaultModelMapping).not.toHaveBeenCalled()
+  })
+
+  it('resolves only selected Antigravity aliases and keeps explicit targets through both modes', async () => {
+    vi.mocked(getAntigravityDefaultModelMapping).mockResolvedValue({ alias: 'default-target', hidden: 'hidden-target' })
+    const scope = effectScope()
+    const draft = scope.run(() => useAntigravityModelDraft(() => 'account:1'))!
+    draft.reset({ custom: 'custom', explicit: 'user-target' })
+    await draft.updateModels(['custom', 'alias', 'explicit'], 'selection')
+    expect(draft.serialize()).toEqual({ custom: 'custom', alias: 'default-target', explicit: 'user-target' })
+    draft.mode.value = 'mapping'
+    draft.mode.value = 'whitelist'
+    expect(draft.serialize()).not.toHaveProperty('hidden')
+    const saved = draft.serialize()!
+    draft.reset(saved)
+    expect(draft.allowedModels.value).toEqual(expect.arrayContaining(['custom', 'alias', 'explicit']))
+    const alias = draft.mappings.value.find(mapping => mapping.from === 'alias')!
+    alias.from = 'renamed-alias'
+    expect(draft.allowedModels.value).toContain('renamed-alias')
+    expect(draft.allowedModels.value).not.toContain('alias')
+    expect(draft.serialize()).toEqual({ custom: 'custom', 'renamed-alias': 'default-target', explicit: 'user-target' })
+    draft.removeMapping(draft.mappings.value.indexOf(alias))
+    expect(draft.serialize()).toEqual({ custom: 'custom', explicit: 'user-target' })
+    await draft.updateModels(['custom', 'alias', 'explicit'], 'selection')
+    await draft.updateModels(['custom', 'explicit'], 'selection')
+    expect(draft.serialize()).toEqual({ custom: 'custom', explicit: 'user-target' })
+    await draft.updateModels(['custom', 'explicit', 'upstream-new'], 'upstream')
+    expect(draft.serialize()).toEqual({ custom: 'custom', explicit: 'user-target', 'upstream-new': 'upstream-new' })
+    draft.clear()
+    expect(draft.serialize()).toBeNull()
+    scope.stop()
+  })
+
+  it('preserves the Antigravity draft on alias failures and ignores delayed results after clear, edits or source changes', async () => {
+    const context = ref('account:1')
+    const scope = effectScope()
+    const draft = scope.run(() => useAntigravityModelDraft(() => context.value))!
+    draft.reset(undefined, ['legacy'])
+    expect(draft.serialize()).toEqual({ legacy: 'legacy' })
+    vi.mocked(getAntigravityDefaultModelMapping).mockRejectedValueOnce(new Error('mapping unavailable'))
+    await expect(draft.updateModels(['legacy', 'alias'], 'selection')).rejects.toThrow('mapping unavailable')
+    expect(draft.serialize()).toEqual({ legacy: 'legacy' })
+    for (const action of ['clear', 'edit', 'source'] as const) {
+      let resolve!: (mapping: Record<string, string>) => void
+      vi.mocked(getAntigravityDefaultModelMapping).mockReturnValueOnce(new Promise(done => { resolve = done }))
+      const pending = draft.updateModels(['alias'], 'selection')
+      if (action === 'clear') draft.clear()
+      if (action === 'edit') draft.mappings.value.push({ from: 'manual', to: 'manual-target' })
+      if (action === 'source') context.value = 'account:2'
+      resolve({ alias: 'default-target' })
+      await pending
+      expect(draft.serialize() ?? {}).not.toHaveProperty('alias')
+    }
+    expect(draft.serialize()).toEqual({ manual: 'manual-target' })
+    scope.stop()
+  })
+
+  it('model discovery candidates leave wildcard and hidden stored mapping entries intact', () => {
+    const mappings = [
+      { from: 'custom-*', to: 'upstream-model' },
+      { from: 'hidden-model', to: 'hidden-target' }
+    ]
+    expect(getPresetMappingsByPlatform('antigravity', ['custom-new-model'])).toHaveLength(1)
+    expect(buildModelMappingObject('mapping', [], mappings)).toEqual({
+      'custom-*': 'upstream-model',
+      'hidden-model': 'hidden-target'
+    })
+  })
+
   it('平台清单中没有内置模型列表的多协议供应商不预填白名单', () => {
     setPlatformCatalog({
       ...BUILTIN_PLATFORM_CATALOG,

@@ -11,6 +11,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
+	gocache "github.com/patrickmn/go-cache"
 	"github.com/stretchr/testify/require"
 )
 
@@ -455,6 +456,82 @@ func TestGatewayService_SelectAccountForModelWithExclusions_CompositeAliasRequir
 	require.NoError(t, err)
 	require.NotNil(t, account)
 	require.Equal(t, int64(2), account.ID)
+}
+
+func TestGatewayService_CompositeResponsesSelectsInheritedAntigravityModel(t *testing.T) {
+	const model = "gemini-4-hydrogen-xhigh"
+	groupID := int64(26)
+	settingsRepo := newKiroTestSettingRepo()
+	settingsRepo.data[SettingKeyAntigravityModelIDs] = `["public-model"]`
+	settingsRepo.data[SettingKeyAntigravityPaidModelIDs] = `["gemini-4-hydrogen-xhigh"]`
+	settings := newKiroTestSettingService(settingsRepo)
+	repo := &mockAccountRepoForPlatform{accounts: []Account{
+		{ID: 15972, Platform: PlatformAntigravity, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true,
+			Credentials: map[string]any{"plan_type": "Pro"}, Extra: map[string]any{"mixed_scheduling": false}, AccountGroups: []AccountGroup{{GroupID: groupID}}},
+		{ID: 15970, Platform: PlatformKiro, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, AccountGroups: []AccountGroup{{GroupID: groupID}}},
+	}}
+	group := &Group{ID: groupID, Platform: PlatformComposite, Status: StatusActive, Hydrated: true}
+	resolver := NewCompositeRouteResolver(nil)
+	svc := &GatewayService{accountRepo: repo, settingService: settings, compositeResolver: resolver,
+		groupRepo: &mockGroupRepoForGateway{groups: map[int64]*Group{groupID: group}}, cfg: testConfig(),
+		modelsListCache: gocache.New(time.Minute, time.Minute), modelsListCacheTTL: time.Minute}
+	resolver.SetModelOwnershipResolver(svc.resolveCompositeModelOwnership)
+
+	// Switching an existing override to inheritance must not reuse its cached miss.
+	repo.accounts[0].Credentials["model_mapping"] = map[string]any{"declared-only": "gemini-upstream"}
+	initial, err := svc.resolveCompositeModelOwnership(context.Background(), groupID, model)
+	require.NoError(t, err)
+	require.False(t, initial.Matched)
+	_, cachedOverride := svc.modelsListCache.Get(compositeModelOwnershipCacheKey(groupID, model))
+	require.False(t, cachedOverride)
+	delete(repo.accounts[0].Credentials, "model_mapping")
+
+	decision, err := resolver.Resolve(context.Background(), groupID, model, CompositeRouteEndpointResponses)
+	require.NoError(t, err)
+	require.True(t, decision.Matched)
+	require.Equal(t, CompositeRouteSourceAccount, decision.Source)
+	require.Equal(t, PlatformAntigravity, decision.TargetPlatform)
+	ctx := WithCompositeRouteDecision(context.Background(), decision)
+	selected, err := svc.SelectAccountForModelWithExclusions(ctx, &groupID, "", model, nil)
+	require.NoError(t, err)
+	require.Equal(t, int64(15972), selected.ID)
+	require.False(t, selected.IsMixedSchedulingEnabled())
+	require.Equal(t, model, mapAntigravityModel(selected, model))
+	require.NotContains(t, repo.accounts[0].Credentials, "model_mapping")
+	_, cached := svc.modelsListCache.Get(compositeModelOwnershipCacheKey(groupID, model))
+	require.False(t, cached)
+
+	// Directory edits update both positive and negative ownership without a shared cache entry.
+	settingsRepo.data[SettingKeyAntigravityPaidModelIDs] = `["paid-next"]`
+	ownership, err := svc.resolveCompositeModelOwnership(context.Background(), groupID, model)
+	require.NoError(t, err)
+	require.False(t, ownership.Matched)
+	ownership, err = svc.resolveCompositeModelOwnership(context.Background(), groupID, "paid-next")
+	require.NoError(t, err)
+	require.Equal(t, CompositeModelOwnership{TargetPlatform: PlatformAntigravity, Matched: true}, ownership)
+	settingsRepo.data[SettingKeyAntigravityPaidModelIDs] = `[]`
+	ownership, err = svc.resolveCompositeModelOwnership(context.Background(), groupID, "paid-next")
+	require.NoError(t, err)
+	require.False(t, ownership.Matched)
+
+	settingsRepo.data[SettingKeyAntigravityPaidModelIDs] = `["gemini-4-hydrogen-xhigh"]`
+	repo.accounts[0].Credentials["model_mapping"] = map[string]any{"declared-only": "gemini-upstream", "gemini-*": "gemini-upstream"}
+	ownership, err = svc.resolveCompositeModelOwnership(context.Background(), groupID, model)
+	require.NoError(t, err)
+	require.False(t, ownership.Matched, "an override only owns its concrete declared keys")
+	settingsRepo.getMultipleErr = errors.New("settings unavailable")
+	ownership, err = svc.resolveCompositeModelOwnership(context.Background(), groupID, "declared-only")
+	require.NoError(t, err)
+	require.Equal(t, PlatformAntigravity, ownership.TargetPlatform)
+
+	delete(repo.accounts[0].Credentials, "model_mapping")
+	svc.InvalidateAvailableModelsCache(&groupID, PlatformAntigravity)
+	_, err = svc.resolveCompositeModelOwnership(context.Background(), groupID, model)
+	require.ErrorContains(t, err, "settings unavailable")
+	repo.accounts[0].Credentials["model_mapping"] = map[string]any{model: 42}
+	ownership, err = svc.resolveCompositeModelOwnership(context.Background(), groupID, model)
+	require.Error(t, err)
+	require.False(t, ownership.Matched)
 }
 
 // TestGatewayService_SelectAccountForModelWithPlatform_Antigravity 测试 antigravity 单平台选择

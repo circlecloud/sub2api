@@ -3437,7 +3437,6 @@ func (h *AccountHandler) respondAvailableModels(c *gin.Context, account *service
 		return
 	}
 
-	// Explicit account mappings expose their request-side names to connectivity tests.
 	if account.Platform == service.PlatformAntigravity {
 		c.Request = c.Request.WithContext(service.WithAntigravityModelRequestSnapshot(c.Request.Context()))
 		var items []service.AvailableModelDescriptor
@@ -3484,73 +3483,7 @@ func (h *AccountHandler) respondAvailableModels(c *gin.Context, account *service
 		h.respondAccountTestAvailableModels(c, account, h.buildAvailableModelsForAccount(account))
 		return
 	}
-
-	// Return mapped models (keys of the mapping are the available model IDs)
-	var models []claude.Model
-	for requestedModel := range mapping {
-		// Try to find display info from default models
-		var found bool
-		for _, dm := range claude.DefaultModels {
-			if dm.ID == requestedModel {
-				models = append(models, dm)
-				found = true
-				break
-			}
-		}
-		// If not found in defaults, create a basic entry
-		if !found {
-			models = append(models, claude.Model{
-				ID:          requestedModel,
-				Type:        "model",
-				DisplayName: requestedModel,
-				CreatedAt:   "",
-			})
-		}
-	}
-
-	response.Success(c, models)
-}
-
-// antigravityAccountTestModels uses the stored mapping rather than GetModelMapping,
-// which supplies defaults and compatibility aliases that the administrator did not configure.
-func antigravityAccountTestModels(rawMapping any) []antigravity.ClaudeModel {
-	var mappedIDs []string
-	switch mapping := rawMapping.(type) {
-	case map[string]any:
-		for id := range mapping {
-			if strings.TrimSpace(id) != "" && !strings.Contains(id, "*") {
-				mappedIDs = append(mappedIDs, id)
-			}
-		}
-	case map[string]string:
-		for id := range mapping {
-			if strings.TrimSpace(id) != "" && !strings.Contains(id, "*") {
-				mappedIDs = append(mappedIDs, id)
-			}
-		}
-	}
-	if len(mappedIDs) == 0 {
-		return antigravity.DefaultModels()
-	}
-
-	sort.Strings(mappedIDs)
-	defaultByID := make(map[string]antigravity.ClaudeModel)
-	for _, model := range antigravity.DefaultModels() {
-		defaultByID[model.ID] = model
-	}
-	models := make([]antigravity.ClaudeModel, 0, len(mappedIDs))
-	for _, id := range mappedIDs {
-		if model, ok := defaultByID[id]; ok {
-			models = append(models, model)
-			continue
-		}
-		models = append(models, antigravity.ClaudeModel{
-			ID:          id,
-			Type:        "model",
-			DisplayName: id,
-		})
-	}
-	return models
+	response.Success(c, h.buildAvailableModelsForAccount(account))
 }
 
 // SyncUpstreamModels handles syncing live supported models from an account's upstream.
