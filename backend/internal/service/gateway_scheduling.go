@@ -1597,11 +1597,26 @@ func (s *GatewayService) newSelectionResult(ctx context.Context, account *Accoun
 		}
 		return nil, err
 	}
+	cfg := s.schedulingConfig()
+	acquired, release, waitPlan, err = prepareAccountSelectionProxyPool(
+		ctx,
+		s.proxyResolver,
+		hydrated,
+		acquired,
+		release,
+		waitPlan,
+		cfg.FallbackWaitTimeout,
+		cfg.FallbackMaxWaiting,
+	)
+	if err != nil {
+		return nil, err
+	}
 	return attachSelectionProfitGate(ctx, &AccountSelectionResult{
-		Account:     hydrated,
-		Acquired:    acquired,
-		ReleaseFunc: release,
-		WaitPlan:    waitPlan,
+		Account:          hydrated,
+		Acquired:         acquired,
+		ReleaseFunc:      release,
+		WaitPlan:         waitPlan,
+		AcquireProxySlot: accountProxyPoolAcquireFunc(s.proxyResolver, hydrated),
 	}), nil
 }
 

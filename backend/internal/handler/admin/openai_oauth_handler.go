@@ -175,21 +175,23 @@ type OpenAIRefreshTokenRequest struct {
 }
 
 type OpenAICodexPATCreateRequest struct {
-	AccessToken             string         `json:"access_token" binding:"required"`
-	Name                    string         `json:"name"`
-	Notes                   *string        `json:"notes"`
-	GroupIDs                []int64        `json:"group_ids"`
-	ProxyID                 *int64         `json:"proxy_id"`
-	Concurrency             *int           `json:"concurrency"`
-	Priority                *int           `json:"priority"`
-	RateMultiplier          *float64       `json:"rate_multiplier"`
-	LoadFactor              *int           `json:"load_factor"`
-	ExpiresAt               *int64         `json:"expires_at"`
-	AutoPauseOnExpired      *bool          `json:"auto_pause_on_expired"`
-	CredentialExtras        map[string]any `json:"credential_extras"`
-	Extra                   map[string]any `json:"extra"`
-	SkipDefaultGroupBind    *bool          `json:"skip_default_group_bind"`
-	ConfirmMixedChannelRisk *bool          `json:"confirm_mixed_channel_risk"`
+	AccountID               *int64                          `json:"account_id"`
+	AccessToken             string                          `json:"access_token" binding:"required"`
+	Name                    string                          `json:"name"`
+	Notes                   *string                         `json:"notes"`
+	GroupIDs                []int64                         `json:"group_ids"`
+	ProxyID                 *int64                          `json:"proxy_id"`
+	ProxyPoolConfig         *service.AccountProxyPoolConfig `json:"proxy_pool_config"`
+	Concurrency             *int                            `json:"concurrency"`
+	Priority                *int                            `json:"priority"`
+	RateMultiplier          *float64                        `json:"rate_multiplier"`
+	LoadFactor              *int                            `json:"load_factor"`
+	ExpiresAt               *int64                          `json:"expires_at"`
+	AutoPauseOnExpired      *bool                           `json:"auto_pause_on_expired"`
+	CredentialExtras        map[string]any                  `json:"credential_extras"`
+	Extra                   map[string]any                  `json:"extra"`
+	SkipDefaultGroupBind    *bool                           `json:"skip_default_group_bind"`
+	ConfirmMixedChannelRisk *bool                           `json:"confirm_mixed_channel_risk"`
 }
 
 // RefreshToken refreshes an OpenAI OAuth token
@@ -314,15 +316,16 @@ func (h *OpenAIOAuthHandler) RefreshAccountToken(c *gin.Context) {
 // POST /api/v1/admin/openai/create-from-oauth
 func (h *OpenAIOAuthHandler) CreateAccountFromOAuth(c *gin.Context) {
 	var req struct {
-		SessionID   string  `json:"session_id" binding:"required"`
-		Code        string  `json:"code" binding:"required"`
-		State       string  `json:"state" binding:"required"`
-		RedirectURI string  `json:"redirect_uri"`
-		ProxyID     *int64  `json:"proxy_id"`
-		Name        string  `json:"name"`
-		Concurrency int     `json:"concurrency"`
-		Priority    int     `json:"priority"`
-		GroupIDs    []int64 `json:"group_ids"`
+		SessionID       string                          `json:"session_id" binding:"required"`
+		Code            string                          `json:"code" binding:"required"`
+		State           string                          `json:"state" binding:"required"`
+		RedirectURI     string                          `json:"redirect_uri"`
+		ProxyID         *int64                          `json:"proxy_id"`
+		ProxyPoolConfig *service.AccountProxyPoolConfig `json:"proxy_pool_config"`
+		Name            string                          `json:"name"`
+		Concurrency     int                             `json:"concurrency"`
+		Priority        int                             `json:"priority"`
+		GroupIDs        []int64                         `json:"group_ids"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "Invalid request: "+err.Error())
@@ -358,15 +361,16 @@ func (h *OpenAIOAuthHandler) CreateAccountFromOAuth(c *gin.Context) {
 
 	// Create account
 	account, err := h.adminService.CreateAccount(c.Request.Context(), &service.CreateAccountInput{
-		Name:        name,
-		Platform:    platform,
-		Type:        "oauth",
-		Credentials: credentials,
-		Extra:       nil,
-		ProxyID:     req.ProxyID,
-		Concurrency: req.Concurrency,
-		Priority:    req.Priority,
-		GroupIDs:    req.GroupIDs,
+		Name:            name,
+		Platform:        platform,
+		Type:            "oauth",
+		Credentials:     credentials,
+		Extra:           nil,
+		ProxyID:         req.ProxyID,
+		ProxyPoolConfig: req.ProxyPoolConfig,
+		Concurrency:     req.Concurrency,
+		Priority:        req.Priority,
+		GroupIDs:        req.GroupIDs,
 	})
 	if err != nil {
 		response.ErrorFrom(c, err)
@@ -455,6 +459,7 @@ func (h *OpenAIOAuthHandler) CreateAccountFromCodexPAT(c *gin.Context) {
 		Credentials:           credentials,
 		Extra:                 extra,
 		ProxyID:               req.ProxyID,
+		ProxyPoolConfig:       req.ProxyPoolConfig,
 		Concurrency:           concurrency,
 		Priority:              priority,
 		RateMultiplier:        req.RateMultiplier,
@@ -548,10 +553,16 @@ func (h *OpenAIOAuthHandler) RefreshQuota(c *gin.Context) {
 	service.NotifyOpenAIAutoResetCredit(accountID)
 
 	refreshResponse := openAIQuotaRefreshResponse{OpenAIQuotaUsage: *usage}
-	if err := h.quotaService.CacheCreditsSnapshot(c.Request.Context(), accountID, usage); err != nil {
-		slog.Warn("openai_quota_credits_cache_persist_failed", "account_id", accountID, "error", err)
-	} else {
-		refreshResponse.CreditsCachePersisted = true
+	// Keep points independent of reset-credit expiration detail availability.
+	// The service resolves Excel's shared owner; the HTTP route retains its ID.
+	if cache, ok := h.quotaService.(interface {
+		CacheCreditsSnapshot(context.Context, int64, *service.OpenAIQuotaUsage) error
+	}); ok {
+		if err := cache.CacheCreditsSnapshot(c.Request.Context(), accountID, usage); err != nil {
+			slog.Warn("openai_quota_credits_cache_persist_failed", "account_id", accountID, "error", err)
+		} else {
+			refreshResponse.CreditsCachePersisted = true
+		}
 	}
 	// A failed snapshot write leaves the previous cache intact — report it as a
 	// partial success instead of discarding the usage payload we just fetched,

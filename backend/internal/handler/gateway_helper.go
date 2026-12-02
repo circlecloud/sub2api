@@ -221,6 +221,13 @@ func (h *ConcurrencyHelper) DecrementAccountWaitCount(ctx context.Context, accou
 	h.concurrencyService.DecrementAccountWaitCount(ctx, accountID)
 }
 
+func (h *ConcurrencyHelper) acquireAccountWaitQueueSlot(ctx context.Context, accountID int64, maxWait int) (bool, func()) {
+	if h == nil || h.concurrencyService == nil {
+		return true, func() {}
+	}
+	return h.concurrencyService.AcquireAccountWaitQueueSlot(ctx, accountID, maxWait)
+}
+
 // TryAcquireUserSlot 尝试立即获取用户并发槽位。
 // 返回值: (releaseFunc, acquired, error)
 func (h *ConcurrencyHelper) TryAcquireUserSlot(ctx context.Context, userID int64, maxConcurrency int) (func(), bool, error) {
@@ -264,6 +271,53 @@ func (h *ConcurrencyHelper) TryAcquireAccountSlot(ctx context.Context, accountID
 	return result.ReleaseFunc, true, nil
 }
 
+func (h *ConcurrencyHelper) TryAcquireAccountSelectionPlan(ctx context.Context, plan *service.AccountWaitPlan) (func(), bool, error) {
+	if plan == nil {
+		return nil, false, fmt.Errorf("account wait plan is required")
+	}
+	if err := plan.Validate(ctx); err != nil {
+		return nil, false, err
+	}
+	accountRelease, acquired, err := h.TryAcquireAccountSlot(ctx, plan.AccountID, plan.MaxConcurrency)
+	if err != nil || !acquired {
+		return nil, acquired, err
+	}
+	return plan.CompleteAcquire(ctx, accountRelease)
+}
+
+// AcquireAccountSelectionPlanWithQueue acquires all resources described by an account wait plan
+// while enforcing its bounded wait queue. The wait counter is released exactly once on every
+// queued success, failure, cancellation, or invalidation path.
+func (h *ConcurrencyHelper) AcquireAccountSelectionPlanWithQueue(c *gin.Context, plan *service.AccountWaitPlan, isStream bool, streamStarted *bool, tryImmediate bool) (func(), error) {
+	if plan == nil {
+		return nil, fmt.Errorf("account wait plan is required")
+	}
+	ctx := c.Request.Context()
+	if tryImmediate {
+		releaseFunc, acquired, err := h.TryAcquireAccountSelectionPlan(ctx, plan)
+		if err != nil {
+			return nil, err
+		}
+		if acquired {
+			return releaseFunc, nil
+		}
+	} else if err := plan.Validate(ctx); err != nil {
+		return nil, err
+	}
+
+	canWait, releaseWait := h.acquireAccountWaitQueueSlot(ctx, plan.AccountID, plan.EffectiveMaxWaiting())
+	if !canWait {
+		return nil, &WaitQueueFullError{Scope: accountWaitPlanSlotType(plan)}
+	}
+	defer releaseWait()
+
+	releaseFunc, err := h.waitForAccountSelectionPlan(c, plan, isStream, streamStarted, false)
+	if err != nil {
+		return nil, err
+	}
+	releaseWait()
+	return releaseFunc, nil
+}
 // AcquireUserSlotWithWait acquires a user concurrency slot, waiting if necessary.
 // For streaming requests, sends ping events during the wait.
 // streamStarted is updated if streaming response has begun.
@@ -351,6 +405,13 @@ func (h *ConcurrencyHelper) AcquireAccountSlotWithWait(c *gin.Context, accountID
 	return h.waitForSlotWithPing(c, "account", accountID, maxConcurrency, isStream, streamStarted)
 }
 
+func accountWaitPlanSlotType(plan *service.AccountWaitPlan) string {
+	if plan != nil && plan.Scope == "proxy_ip" {
+		return "proxy_ip"
+	}
+	return "account"
+}
+
 // waitForSlotWithPing waits for a concurrency slot, sending ping events for streaming requests.
 // streamStarted pointer is updated when streaming begins (for proper error handling by caller).
 func (h *ConcurrencyHelper) waitForSlotWithPing(c *gin.Context, slotType string, id int64, maxConcurrency int, isStream bool, streamStarted *bool) (func(), error) {
@@ -359,14 +420,62 @@ func (h *ConcurrencyHelper) waitForSlotWithPing(c *gin.Context, slotType string,
 
 // waitForSlotWithPingTimeout waits for a concurrency slot with a custom timeout.
 func (h *ConcurrencyHelper) waitForSlotWithPingTimeout(c *gin.Context, slotType string, id int64, maxConcurrency int, timeout time.Duration, isStream bool, streamStarted *bool, tryImmediate bool) (func(), error) {
+	return h.waitForSlotWithPingTimeoutAfterAcquire(c, slotType, id, maxConcurrency, timeout, isStream, streamStarted, tryImmediate, nil, nil)
+}
+
+func (h *ConcurrencyHelper) waitForAccountSelectionPlan(c *gin.Context, plan *service.AccountWaitPlan, isStream bool, streamStarted *bool, tryImmediate bool) (func(), error) {
+	if plan == nil {
+		return nil, fmt.Errorf("account wait plan is required")
+	}
+	return h.waitForSlotWithPingTimeoutAfterAcquire(
+		c,
+		accountWaitPlanSlotType(plan),
+		plan.AccountID,
+		plan.MaxConcurrency,
+		plan.EffectiveTimeout(maxConcurrencyWait),
+		isStream,
+		streamStarted,
+		tryImmediate,
+		plan.ValidateAccountForWait,
+		plan.AcquireProxySlot,
+	)
+}
+
+func (h *ConcurrencyHelper) waitForSlotWithPingTimeoutAfterAcquire(
+	c *gin.Context,
+	slotType string,
+	id int64,
+	maxConcurrency int,
+	timeout time.Duration,
+	isStream bool,
+	streamStarted *bool,
+	tryImmediate bool,
+	validateAccountForWait func(context.Context) error,
+	afterAcquire func(context.Context) (bool, func(), error),
+) (func(), error) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), timeout)
 	defer cancel()
 
 	acquireSlot := func() (*service.AcquireResult, error) {
+		if validateAccountForWait != nil {
+			if err := validateAccountForWait(ctx); err != nil {
+				return nil, err
+			}
+		}
 		if slotType == "user" {
 			return h.concurrencyService.AcquireUserSlot(ctx, id, maxConcurrency)
 		}
 		return h.concurrencyService.AcquireAccountSlot(ctx, id, maxConcurrency)
+	}
+	completeAcquire := func(result *service.AcquireResult) (func(), bool, error) {
+		if result == nil || !result.Acquired {
+			return nil, false, nil
+		}
+		if afterAcquire == nil {
+			return result.ReleaseFunc, true, nil
+		}
+		plan := &service.AccountWaitPlan{AcquireProxySlot: afterAcquire}
+		return plan.CompleteAcquire(ctx, result.ReleaseFunc)
 	}
 
 	if tryImmediate {
@@ -374,8 +483,12 @@ func (h *ConcurrencyHelper) waitForSlotWithPingTimeout(c *gin.Context, slotType 
 		if err != nil {
 			return nil, err
 		}
-		if result.Acquired {
-			return result.ReleaseFunc, nil
+		release, acquired, completeErr := completeAcquire(result)
+		if completeErr != nil {
+			return nil, completeErr
+		}
+		if acquired {
+			return release, nil
 		}
 	}
 
@@ -437,8 +550,18 @@ func (h *ConcurrencyHelper) waitForSlotWithPingTimeout(c *gin.Context, slotType 
 				return nil, err
 			}
 
-			if result.Acquired {
-				return result.ReleaseFunc, nil
+			release, acquired, completeErr := completeAcquire(result)
+			if completeErr != nil {
+				if accountQueueEventWritten && service.IsAccountWaitPlanInvalid(completeErr) {
+					h.writeQueueClearEvent(c, isStream, streamStarted)
+				}
+				return nil, completeErr
+			}
+			if acquired {
+				if accountQueueEventWritten {
+					h.writeQueueClearEvent(c, isStream, streamStarted)
+				}
+				return release, nil
 			}
 			backoff = nextBackoff(backoff)
 			timer.Reset(backoff)

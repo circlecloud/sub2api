@@ -162,21 +162,43 @@ type UpdateAccountRequest struct {
 
 // BulkUpdateAccountsRequest represents the payload for bulk editing accounts
 type BulkUpdateAccountsRequest struct {
-	AccountIDs              []int64                   `json:"account_ids"`
-	Filters                 *BulkUpdateAccountFilters `json:"filters"`
-	Name                    string                    `json:"name"`
-	ProxyID                 *int64                    `json:"proxy_id"`
-	Concurrency             *int                      `json:"concurrency"`
-	Priority                *int                      `json:"priority"`
-	RateMultiplier          *float64                  `json:"rate_multiplier"`
-	LoadFactor              *int                      `json:"load_factor"`
-	Status                  string                    `json:"status" binding:"omitempty,oneof=active inactive error"`
-	Schedulable             *bool                     `json:"schedulable"`
-	GroupIDs                *[]int64                  `json:"group_ids"`
-	Credentials             map[string]any            `json:"credentials"`
-	Extra                   map[string]any            `json:"extra"`
-	ProbeEnabled            *bool                     `json:"upstream_billing_probe_enabled"`
-	ConfirmMixedChannelRisk *bool                     `json:"confirm_mixed_channel_risk"` // 用户确认混合渠道风险
+	AccountIDs              []int64                         `json:"account_ids"`
+	Filters                 *BulkUpdateAccountFilters       `json:"filters"`
+	Name                    string                          `json:"name"`
+	ProxyID                 *int64                          `json:"proxy_id"`
+	ProxyPoolConfig         *service.AccountProxyPoolConfig `json:"proxy_pool_config"`
+	Concurrency             *int                            `json:"concurrency"`
+	Priority                *int                            `json:"priority"`
+	RateMultiplier          *float64                        `json:"rate_multiplier"`
+	LoadFactor              *int                            `json:"load_factor"`
+	Status                  string                          `json:"status" binding:"omitempty,oneof=active inactive error"`
+	Schedulable             *bool                           `json:"schedulable"`
+	ExpiresAt               json.RawMessage                 `json:"expires_at"`
+	AutoPauseOnExpired      *bool                           `json:"auto_pause_on_expired"`
+	GroupIDs                *[]int64                        `json:"group_ids"`
+	Credentials             map[string]any                  `json:"credentials"`
+	Extra                   map[string]any                  `json:"extra"`
+	ProbeEnabled            *bool                           `json:"upstream_billing_probe_enabled"`
+	ConfirmMixedChannelRisk *bool                           `json:"confirm_mixed_channel_risk"` // 用户确认混合渠道风险
+}
+
+// accountShadowTypeFilter rejects JSON null rather than treating it as all accounts.
+type accountShadowTypeFilter string
+
+func (f *accountShadowTypeFilter) UnmarshalJSON(data []byte) error {
+	var value *string
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	if value == nil {
+		return infraerrors.BadRequest("INVALID_SHADOW_TYPE", "shadow type must be a string")
+	}
+	parsed, err := service.ParseAccountShadowTypeFilter(*value)
+	if err != nil {
+		return err
+	}
+	*f = accountShadowTypeFilter(parsed)
+	return nil
 }
 
 type BulkUpdateAccountFilters struct {
@@ -198,10 +220,11 @@ type CheckMixedChannelRequest struct {
 // AccountWithConcurrency extends Account with real-time concurrency info
 type AccountWithConcurrency struct {
 	*dto.Account
-	simpleMode         bool                         `json:"-"`
-	CurrentConcurrency int                          `json:"current_concurrency"`
-	SchedulerScore     *AccountSchedulerScore       `json:"scheduler_score,omitempty"`
-	SchedulerScores    []AccountSchedulerGroupScore `json:"scheduler_scores,omitempty"`
+	simpleMode          bool                                `json:"-"`
+	CurrentConcurrency  int                                 `json:"current_concurrency"`
+	ProxyPoolAssignment *service.ProxyPoolAssignmentSummary `json:"proxy_pool_assignment,omitempty"`
+	SchedulerScore      *AccountSchedulerScore              `json:"scheduler_score,omitempty"`
+	SchedulerScores     []AccountSchedulerGroupScore        `json:"scheduler_scores,omitempty"`
 	// 以下字段仅对 Anthropic OAuth/SetupToken 账号有效，且仅在启用相应功能时返回
 	CurrentWindowCost *float64 `json:"current_window_cost,omitempty"` // 当前窗口费用
 	ActiveSessions    *int     `json:"active_sessions,omitempty"`     // 当前活跃会话数
@@ -213,12 +236,13 @@ type AccountWithConcurrency struct {
 // so groups/account_groups never appear in the list payload.
 type AccountListItemWithConcurrency struct {
 	*dto.AccountListItem
-	CurrentConcurrency int                          `json:"current_concurrency"`
-	SchedulerScore     *AccountSchedulerScore       `json:"scheduler_score,omitempty"`
-	SchedulerScores    []AccountSchedulerGroupScore `json:"scheduler_scores,omitempty"`
-	CurrentWindowCost  *float64                     `json:"current_window_cost,omitempty"`
-	ActiveSessions     *int                         `json:"active_sessions,omitempty"`
-	CurrentRPM         *int                         `json:"current_rpm,omitempty"`
+	CurrentConcurrency  int                                 `json:"current_concurrency"`
+	ProxyPoolAssignment *service.ProxyPoolAssignmentSummary `json:"proxy_pool_assignment,omitempty"`
+	SchedulerScore      *AccountSchedulerScore              `json:"scheduler_score,omitempty"`
+	SchedulerScores     []AccountSchedulerGroupScore        `json:"scheduler_scores,omitempty"`
+	CurrentWindowCost   *float64                            `json:"current_window_cost,omitempty"`
+	ActiveSessions      *int                                `json:"active_sessions,omitempty"`
+	CurrentRPM          *int                                `json:"current_rpm,omitempty"`
 }
 
 type simpleModeGroupReference struct {
@@ -814,6 +838,11 @@ func (h *AccountHandler) List(c *gin.Context) {
 			SchedulerScore:     schedulerScores[acc.ID],
 			SchedulerScores:    schedulerGroupScores[acc.ID],
 		}
+		if _, configured := acc.EffectiveProxyPoolConfig(); configured && h.proxyResolver != nil {
+			if summary, err := h.proxyResolver.AccountProxyPoolAssignmentSnapshot(c.Request.Context(), acc); err == nil {
+				item.ProxyPoolAssignment = &summary
+			}
+		}
 
 		// 添加窗口费用（仅当启用时）
 		if windowCosts != nil {
@@ -846,13 +875,14 @@ func (h *AccountHandler) List(c *gin.Context) {
 		for i := range result {
 			item := result[i]
 			compact[i] = AccountListItemWithConcurrency{
-				AccountListItem:    dto.AccountListItemFromAccount(item.Account),
-				CurrentConcurrency: item.CurrentConcurrency,
-				SchedulerScore:     item.SchedulerScore,
-				SchedulerScores:    item.SchedulerScores,
-				CurrentWindowCost:  item.CurrentWindowCost,
-				ActiveSessions:     item.ActiveSessions,
-				CurrentRPM:         item.CurrentRPM,
+				AccountListItem:     dto.AccountListItemFromAccount(item.Account),
+				CurrentConcurrency:  item.CurrentConcurrency,
+				ProxyPoolAssignment: item.ProxyPoolAssignment,
+				SchedulerScore:      item.SchedulerScore,
+				SchedulerScores:     item.SchedulerScores,
+				CurrentWindowCost:   item.CurrentWindowCost,
+				ActiveSessions:      item.ActiveSessions,
+				CurrentRPM:          item.CurrentRPM,
 			}
 		}
 		etag := buildAccountsListETag(compact, total, page, pageSize, platform, accountType, status, search, true)
@@ -1053,6 +1083,7 @@ func (h *AccountHandler) Create(c *gin.Context) {
 			Credentials:           req.Credentials,
 			Extra:                 req.Extra,
 			ProxyID:               req.ProxyID,
+			ProxyPoolConfig:       req.ProxyPoolConfig,
 			Concurrency:           req.Concurrency,
 			Priority:              req.Priority,
 			RateMultiplier:        req.RateMultiplier,
@@ -1185,6 +1216,7 @@ func (h *AccountHandler) Update(c *gin.Context) {
 		Credentials:           req.Credentials,
 		Extra:                 req.Extra,
 		ProxyID:               req.ProxyID,
+		ProxyPoolConfig:       req.ProxyPoolConfig,
 		Concurrency:           req.Concurrency, // 指针类型，nil 表示未提供
 		Priority:              req.Priority,    // 指针类型，nil 表示未提供
 		RateMultiplier:        req.RateMultiplier,
@@ -2149,6 +2181,7 @@ func (h *AccountHandler) BatchCreate(c *gin.Context) {
 				Credentials:           item.Credentials,
 				Extra:                 item.Extra,
 				ProxyID:               item.ProxyID,
+				ProxyPoolConfig:       item.ProxyPoolConfig,
 				Concurrency:           item.Concurrency,
 				Priority:              item.Priority,
 				RateMultiplier:        item.RateMultiplier,
@@ -2342,6 +2375,7 @@ func (h *AccountHandler) BulkUpdate(c *gin.Context) {
 
 	hasUpdates := req.Name != "" ||
 		req.ProxyID != nil ||
+		req.ProxyPoolConfig != nil ||
 		req.Concurrency != nil ||
 		req.Priority != nil ||
 		req.RateMultiplier != nil ||
@@ -2363,6 +2397,7 @@ func (h *AccountHandler) BulkUpdate(c *gin.Context) {
 		Filters:               toServiceBulkUpdateAccountFilters(req.Filters),
 		Name:                  req.Name,
 		ProxyID:               req.ProxyID,
+		ProxyPoolConfig:       req.ProxyPoolConfig,
 		Concurrency:           req.Concurrency,
 		Priority:              req.Priority,
 		RateMultiplier:        req.RateMultiplier,

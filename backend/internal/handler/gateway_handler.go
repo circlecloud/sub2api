@@ -426,6 +426,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "No available accounts", streamStarted)
 					return
 				}
+				waitScope := accountWaitPlanSlotType(selection.WaitPlan)
 				accountWaitCounted := false
 				canWait, err := h.concurrencyHelper.IncrementAccountWaitCount(c.Request.Context(), account.ID, selection.WaitPlan.MaxWaiting)
 				if err != nil {
@@ -448,18 +449,17 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					}
 				}
 
-				accountReleaseFunc, err = h.concurrencyHelper.AcquireAccountSlotWithWaitTimeout(
+				accountReleaseFunc, err = h.concurrencyHelper.waitForAccountSelectionPlan(
 					c,
-					account.ID,
-					selection.WaitPlan.MaxConcurrency,
-					selection.WaitPlan.Timeout,
+					selection.WaitPlan,
 					reqStream,
 					&streamStarted,
+					true,
 				)
 				if err != nil {
 					reqLog.Warn("gateway.account_slot_acquire_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 					releaseWait()
-					h.handleConcurrencyError(c, err, "account", streamStarted)
+					h.handleConcurrencyError(c, err, waitScope, streamStarted)
 					return
 				}
 				// Slot acquired: no longer waiting in queue.
@@ -775,6 +775,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "No available accounts", streamStarted)
 					return
 				}
+				waitScope := accountWaitPlanSlotType(selection.WaitPlan)
 				accountWaitCounted := false
 				canWait, err := h.concurrencyHelper.IncrementAccountWaitCount(c.Request.Context(), account.ID, selection.WaitPlan.MaxWaiting)
 				if err != nil {
@@ -797,18 +798,17 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					}
 				}
 
-				accountReleaseFunc, err = h.concurrencyHelper.AcquireAccountSlotWithWaitTimeout(
+				accountReleaseFunc, err = h.concurrencyHelper.waitForAccountSelectionPlan(
 					c,
-					account.ID,
-					selection.WaitPlan.MaxConcurrency,
-					selection.WaitPlan.Timeout,
+					selection.WaitPlan,
 					reqStream,
 					&streamStarted,
+					true,
 				)
 				if err != nil {
 					reqLog.Warn("gateway.account_slot_acquire_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 					releaseWait()
-					h.handleConcurrencyError(c, err, "account", streamStarted)
+					h.handleConcurrencyError(c, err, waitScope, streamStarted)
 					return
 				}
 				// Slot acquired: no longer waiting in queue.

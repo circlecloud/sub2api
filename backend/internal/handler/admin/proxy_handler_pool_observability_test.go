@@ -1,6 +1,19 @@
 package admin
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
 )
 
 func setupProxyPoolObservabilityRouter(adminSvc service.AdminService, obs *service.ProxyPoolObservabilityService) *gin.Engine {
@@ -54,6 +67,90 @@ func TestProxyHandlerListPoolObservabilityMembersClampsPageSize(t *testing.T) {
 	require.Equal(t, float64(200), data["page_size"])
 }
 
+func TestProxyHandlerGetPoolObservabilityMemberGeosNormalizesIDsAndReturnsVerifiedHits(t *testing.T) {
+	t.Parallel()
+
+	memberRepo := &handlerProxyPoolMemberRepo{members: []service.ProxyPoolMember{{ID: 102, ProxyID: 7}}}
+	obs, _ := newProxyPoolObservabilityHandlerService(t, memberRepo, &service.Proxy{ID: 7, Protocol: service.ProxyProtocolPool})
+	geoCache := &handlerProxyPoolGeoCache{geos: map[int64]service.ProxyPoolMemberGeo{
+		101: {MemberID: 101, ExitIP: "203.0.113.9", CountryCode: "JP"},
+		102: {MemberID: 102, ExitIP: "198.51.100.2", CountryCode: "US"},
+	}}
+	obs.WithMemberGeoCache(geoCache)
+	router := setupProxyPoolObservabilityRouter(&stubAdminService{}, obs)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/admin/proxies/7/pool-observability/member-geos", strings.NewReader(`{"member_ids":[102,999,102]}`))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	var body map[string]any
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	data := body["data"].([]any)
+	require.Len(t, data, 1)
+	require.Equal(t, float64(102), data[0].(map[string]any)["member_id"])
+	require.Equal(t, []int64{102}, geoCache.requestedMemberIDs)
+	require.Equal(t, []int64{102, 999}, memberRepo.lastQuery.MemberIDs)
+}
+
+func TestProxyHandlerGetPoolObservabilityMemberGeosEmptyIDsReturnsEmpty(t *testing.T) {
+	t.Parallel()
+
+	obs, _ := newProxyPoolObservabilityHandlerService(t, &handlerProxyPoolMemberRepo{}, &service.Proxy{ID: 7, Protocol: service.ProxyProtocolPool})
+	router := setupProxyPoolObservabilityRouter(&stubAdminService{}, obs)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/admin/proxies/7/pool-observability/member-geos", strings.NewReader(`{"member_ids":[]}`))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	var body map[string]any
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	require.Empty(t, body["data"].([]any))
+}
+
+func TestProxyHandlerGetPoolObservabilityMemberGeosRejectsNonPositiveID(t *testing.T) {
+	t.Parallel()
+
+	obs, _ := newProxyPoolObservabilityHandlerService(t, &handlerProxyPoolMemberRepo{}, &service.Proxy{ID: 7, Protocol: service.ProxyProtocolPool})
+	router := setupProxyPoolObservabilityRouter(&stubAdminService{}, obs)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/admin/proxies/7/pool-observability/member-geos", strings.NewReader(`{"member_ids":[101,0]}`))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	var body map[string]any
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	require.Equal(t, "INVALID_PROXY_POOL_MEMBER_IDS", body["reason"])
+}
+
+func TestProxyHandlerGetPoolObservabilityMemberGeosRejectsMoreThanMaxUniqueIDs(t *testing.T) {
+	t.Parallel()
+
+	obs, _ := newProxyPoolObservabilityHandlerService(t, &handlerProxyPoolMemberRepo{}, &service.Proxy{ID: 7, Protocol: service.ProxyProtocolPool})
+	router := setupProxyPoolObservabilityRouter(&stubAdminService{}, obs)
+	memberIDs := make([]int64, service.MaxProxyPoolObservabilityPageSize+1)
+	for i := range memberIDs {
+		memberIDs[i] = int64(i + 1)
+	}
+	payload, err := json.Marshal(proxyPoolMemberGeoRequest{MemberIDs: memberIDs})
+	require.NoError(t, err)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/admin/proxies/7/pool-observability/member-geos", strings.NewReader(string(payload)))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	var body map[string]any
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	require.Equal(t, "TOO_MANY_PROXY_POOL_MEMBER_IDS", body["reason"])
+}
+
 func TestProxyHandlerGetPoolObservabilityMemberDetail(t *testing.T) {
 	t.Parallel()
 
@@ -90,6 +187,75 @@ func TestProxyHandlerGetPoolObservabilityMemberDetailInvalidMemberIDReturns400(t
 	router.ServeHTTP(rec, req)
 
 	require.Equal(t, http.StatusBadRequest, rec.Code)
+}
+
+func TestProxyHandlerTestPoolObservabilityMember(t *testing.T) {
+	t.Parallel()
+
+	baseRepo := &handlerProxyPoolMemberRepo{members: []service.ProxyPoolMember{{ID: 101, ProxyID: 7, NormalizedURL: "socks5h://proxy.example:1080", Status: service.ProxyPoolMemberStatusActive, Enabled: true}}}
+	memberRepo := &handlerProxyPoolAdminMemberRepo{handlerProxyPoolMemberRepo: baseRepo}
+	prober := &handlerProxyPoolProber{exitInfo: &service.ProxyExitInfo{IP: "203.0.113.8", CountryCode: "US"}, latency: 23}
+	obs := newProxyPoolObservabilityHandlerOperationService(memberRepo, baseRepo, prober)
+	router := setupProxyPoolObservabilityRouter(&stubAdminService{}, obs)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/admin/proxies/7/pool-observability/members/101/test", nil)
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	var body map[string]any
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	data := body["data"].(map[string]any)
+	require.Equal(t, true, data["success"])
+	require.Equal(t, float64(23), data["latency_ms"])
+	require.Equal(t, "203.0.113.8", data["ip_address"])
+	require.Equal(t, []string{"socks5h://proxy.example:1080"}, prober.urls)
+	require.Empty(t, memberRepo.probeSuccesses)
+	require.Empty(t, memberRepo.probeFailures)
+}
+
+func TestProxyHandlerCheckPoolObservabilityMemberQualityReturnsFailureReport(t *testing.T) {
+	t.Parallel()
+
+	baseRepo := &handlerProxyPoolMemberRepo{members: []service.ProxyPoolMember{{ID: 101, ProxyID: 7, NormalizedURL: "http://proxy.example:8080", Status: service.ProxyPoolMemberStatusActive, Enabled: true}}}
+	prober := &handlerProxyPoolProber{latency: 17, err: errors.New("dial timeout: http://probe-user:probe-secret@proxy.example:8080")}
+	obs := newProxyPoolObservabilityHandlerOperationService(baseRepo, baseRepo, prober)
+	router := setupProxyPoolObservabilityRouter(&stubAdminService{}, obs)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/admin/proxies/7/pool-observability/members/101/quality-check", nil)
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	var body map[string]any
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	data := body["data"].(map[string]any)
+	require.Equal(t, float64(1), data["failed_count"])
+	items := data["items"].([]any)
+	require.Len(t, items, 1)
+	require.Equal(t, "代理出口连通检测失败", items[0].(map[string]any)["message"])
+	require.NotContains(t, rec.Body.String(), "probe-user")
+	require.NotContains(t, rec.Body.String(), "probe-secret")
+}
+
+func TestProxyHandlerDeletePoolObservabilityMember(t *testing.T) {
+	t.Parallel()
+
+	baseRepo := &handlerProxyPoolMemberRepo{members: []service.ProxyPoolMember{{ID: 101, ProxyID: 7, Status: service.ProxyPoolMemberStatusActive, Enabled: true}}}
+	memberRepo := &handlerProxyPoolAdminMemberRepo{handlerProxyPoolMemberRepo: baseRepo}
+	obs := newProxyPoolObservabilityHandlerOperationService(memberRepo, baseRepo, nil)
+	router := setupProxyPoolObservabilityRouter(&stubAdminService{}, obs)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodDelete, "/admin/proxies/7/pool-observability/members/101", nil)
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, int64(7), memberRepo.deletedPoolID)
+	require.Equal(t, int64(101), memberRepo.deletedMemberID)
+	var body map[string]any
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	require.Equal(t, "Proxy pool member deleted successfully", body["data"].(map[string]any)["message"])
 }
 
 func TestProxyHandlerGetPoolObservabilityLogsClampsLimit(t *testing.T) {
@@ -204,6 +370,14 @@ type handlerProxyPoolGeoCache struct {
 	requestedMemberIDs []int64
 }
 
+func (c *handlerProxyPoolGeoCache) SetMemberGeo(ctx context.Context, poolID, memberID int64, geo service.ProxyPoolMemberGeo, ttl time.Duration) error {
+	return c.err
+}
+func (c *handlerProxyPoolGeoCache) GetMemberGeos(ctx context.Context, poolID int64, memberIDs []int64) (map[int64]service.ProxyPoolMemberGeo, error) {
+	c.requestedMemberIDs = append([]int64(nil), memberIDs...)
+	return c.geos, c.err
+}
+
 type handlerProxyPoolMemberRepo struct {
 	counts    service.ProxyPoolMemberCounts
 	members   []service.ProxyPoolMember
@@ -253,11 +427,36 @@ type handlerProxyPoolAdminMemberRepo struct {
 	probeFailures   []service.ProxyPoolMemberProbeFailureInput
 }
 
+func (r *handlerProxyPoolAdminMemberRepo) SoftDeleteProxyPoolMember(ctx context.Context, poolID, memberID int64) error {
+	r.deletedPoolID = poolID
+	r.deletedMemberID = memberID
+	return nil
+}
+func (r *handlerProxyPoolAdminMemberRepo) ListPersistedReadyMembers(ctx context.Context, input service.ProxyPoolPersistedReadyQuery) ([]service.ProxyPoolMember, error) {
+	return nil, nil
+}
+func (r *handlerProxyPoolAdminMemberRepo) ListCandidateProbeMembers(ctx context.Context, input service.ProxyPoolCandidateProbeQuery) ([]service.ProxyPoolMember, error) {
+	return nil, nil
+}
+func (r *handlerProxyPoolAdminMemberRepo) RecordProxyPoolMemberProbeSuccess(ctx context.Context, input service.ProxyPoolMemberProbeSuccessInput) error {
+	r.probeSuccesses = append(r.probeSuccesses, input)
+	return nil
+}
+func (r *handlerProxyPoolAdminMemberRepo) RecordProxyPoolMemberProbeFailure(ctx context.Context, input service.ProxyPoolMemberProbeFailureInput) error {
+	r.probeFailures = append(r.probeFailures, input)
+	return nil
+}
+
 type handlerProxyPoolProber struct {
 	exitInfo *service.ProxyExitInfo
 	latency  int64
 	err      error
 	urls     []string
+}
+
+func (p *handlerProxyPoolProber) ProbeProxy(ctx context.Context, proxyURL string) (*service.ProxyExitInfo, int64, error) {
+	p.urls = append(p.urls, proxyURL)
+	return p.exitInfo, p.latency, p.err
 }
 
 func newProxyPoolObservabilityHandlerOperationService(memberRepo service.ProxyPoolMemberRepository, resolverRepo *handlerProxyPoolMemberRepo, prober service.ProxyExitInfoProber) *service.ProxyPoolObservabilityService {

@@ -641,11 +641,181 @@ func shouldClearStickySession(account *Account, requestedModel string) bool {
 	return false
 }
 
+type AccountWaitPlanInvalidReason string
+
+const (
+	AccountWaitPlanInvalidNotFound      AccountWaitPlanInvalidReason = "not_found"
+	AccountWaitPlanInvalidInactive      AccountWaitPlanInvalidReason = "inactive"
+	AccountWaitPlanInvalidUnschedulable AccountWaitPlanInvalidReason = "unschedulable"
+)
+
+// AccountWaitPlanInvalidError 表示等待计划绑定的账号已不能继续参与本次调度。
+// handler 应排除该账号并重新选号，而不是把它当作普通并发等待失败返回给客户端。
+type AccountWaitPlanInvalidError struct {
+	AccountID int64
+	Reason    AccountWaitPlanInvalidReason
+	Err       error
+}
+
+func (e *AccountWaitPlanInvalidError) Error() string {
+	if e == nil {
+		return "account wait plan invalidated"
+	}
+	if e.Err != nil {
+		return fmt.Sprintf("account %d wait plan invalidated (%s): %v", e.AccountID, e.Reason, e.Err)
+	}
+	return fmt.Sprintf("account %d wait plan invalidated (%s)", e.AccountID, e.Reason)
+}
+
+func (e *AccountWaitPlanInvalidError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+func IsAccountWaitPlanInvalid(err error) bool {
+	var invalidErr *AccountWaitPlanInvalidError
+	return errors.As(err, &invalidErr)
+}
+
 type AccountWaitPlan struct {
 	AccountID      int64
 	MaxConcurrency int
 	Timeout        time.Duration
 	MaxWaiting     int
+	Scope          string
+	// ValidateAccountForWait 在每次抢槽前做轻量、权威的状态检查，避免等待轮询
+	// 反复加载账号关联数据。返回 AccountWaitPlanInvalidError 时调用方应重新选号。
+	ValidateAccountForWait func(context.Context) error
+	// AcquireProxySlot 在账号槽位获取后尝试获取同一请求的代理 IP 槽位。
+	// 返回 false 时调用方必须释放账号槽位并继续等待。
+	AcquireProxySlot func(context.Context) (bool, func(), error)
+}
+
+func (p *AccountWaitPlan) EffectiveMaxWaiting() int {
+	if p == nil {
+		return 1
+	}
+	if p.MaxWaiting <= 0 {
+		return CalculateMaxWait(p.MaxConcurrency)
+	}
+	return p.MaxWaiting
+}
+
+func (p *AccountWaitPlan) EffectiveTimeout(fallback time.Duration) time.Duration {
+	if p != nil && p.Timeout > 0 {
+		return p.Timeout
+	}
+	return fallback
+}
+
+func (p *AccountWaitPlan) Validate(ctx context.Context) error {
+	if p == nil {
+		return fmt.Errorf("account wait plan is required")
+	}
+	if p.ValidateAccountForWait != nil {
+		return p.ValidateAccountForWait(ctx)
+	}
+	return nil
+}
+
+// CompleteAcquire 在账号槽位已获取后完成代理槽位准入。
+// 代理槽位获取失败时会幂等释放本次已获取的全部资源。
+func (p *AccountWaitPlan) CompleteAcquire(ctx context.Context, accountRelease func()) (func(), bool, error) {
+	if p == nil {
+		releaseAccountWaitPlanResources(accountRelease, nil)()
+		return nil, false, fmt.Errorf("account wait plan is required")
+	}
+
+	var proxyRelease func()
+	if p.AcquireProxySlot != nil {
+		proxyAcquired, release, err := p.AcquireProxySlot(ctx)
+		proxyRelease = release
+		if err != nil {
+			releaseAccountWaitPlanResources(accountRelease, proxyRelease)()
+			return nil, false, err
+		}
+		if !proxyAcquired {
+			releaseAccountWaitPlanResources(accountRelease, proxyRelease)()
+			return nil, false, nil
+		}
+	}
+
+	return releaseAccountWaitPlanResources(accountRelease, proxyRelease), true, nil
+}
+
+func releaseAccountWaitPlanResources(accountRelease, proxyRelease func()) func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			if proxyRelease != nil {
+				proxyRelease()
+			}
+			if accountRelease != nil {
+				accountRelease()
+			}
+		})
+	}
+}
+
+type accountWaitPlanStateReader interface {
+	GetWaitPlanAccount(ctx context.Context, id int64) (*Account, error)
+}
+
+func validateAccountWaitPlanSnapshot(accountID int64, account *Account, err error, check accountAdmissionCheck) error {
+	if err != nil {
+		if errors.Is(err, ErrAccountNotFound) {
+			return &AccountWaitPlanInvalidError{AccountID: accountID, Reason: AccountWaitPlanInvalidNotFound, Err: err}
+		}
+		return err
+	}
+	if account == nil {
+		return &AccountWaitPlanInvalidError{AccountID: accountID, Reason: AccountWaitPlanInvalidNotFound, Err: ErrAccountNotFound}
+	}
+	if !account.IsActive() {
+		return &AccountWaitPlanInvalidError{AccountID: accountID, Reason: AccountWaitPlanInvalidInactive}
+	}
+	if check == nil {
+		return fmt.Errorf("account admission check is required")
+	}
+	if !check(account, time.Now()) {
+		return &AccountWaitPlanInvalidError{AccountID: accountID, Reason: AccountWaitPlanInvalidUnschedulable}
+	}
+	return nil
+}
+
+func attachAccountWaitPlanValidator(repo AccountRepository, plan *AccountWaitPlan, check accountAdmissionCheck) *AccountWaitPlan {
+	if plan == nil || repo == nil || plan.AccountID <= 0 {
+		return plan
+	}
+	accountID := plan.AccountID
+	readState := func(ctx context.Context) (*Account, error) {
+		if reader, ok := repo.(accountWaitPlanStateReader); ok {
+			return reader.GetWaitPlanAccount(ctx, accountID)
+		}
+		return repo.GetByID(ctx, accountID)
+	}
+	previousValidator := plan.ValidateAccountForWait
+	plan.ValidateAccountForWait = func(ctx context.Context) error {
+		account, err := readState(ctx)
+		if err := validateAccountWaitPlanSnapshot(accountID, account, err, check); err != nil {
+			return err
+		}
+		if previousValidator != nil {
+			return previousValidator(ctx)
+		}
+		return nil
+	}
+	return plan
+}
+
+type accountSelectionStickyNoSlotSwitchMetadata struct {
+	candidateCount     int
+	warmCandidateCount int
+	topK               int
+	loadSkew           float64
+	warmPoolTried      bool
 }
 
 type AccountSelectionResult struct {
@@ -655,15 +825,38 @@ type AccountSelectionResult struct {
 	WaitPlan    *AccountWaitPlan // nil means no wait allowed
 	// stickySessionHit 标记账号来自会话粘性绑定命中，供非高级调度路径回填决策标签。
 	stickySessionHit bool
+	// AcquireProxySlot 为 WebSocket 等按 turn 释放/重抢槽位的路径提供代理 IP 准入。
+	AcquireProxySlot func(context.Context) (bool, func(), error)
 	// profitGate 携带本次选号真实生效的利润门（无门为 nil）。门安装在调度栈的
 	// 局部 ctx 上，handler 必须经 ContextWithSelectionProfitGate 重放后才能在
 	// 调度栈之外做抢槽后终检与准入后粘性绑定。
 	profitGate *openAIProfitControlGate
+	// preserveStickyBinding 标记本次选择只是临时无槽位切号，不能迁移或刷新
+	// 已有的持久 sticky binding。
+	preserveStickyBinding bool
+	stickyNoSlotSwitch    *accountSelectionStickyNoSlotSwitchMetadata
 }
 
 // ProfitGateActive 报告本次选号是否处于利润门之下。
 func (r *AccountSelectionResult) ProfitGateActive() bool {
 	return r != nil && r.profitGate != nil
+}
+
+func (r *AccountSelectionResult) markStickyNoSlotSwitch(candidateCount int, warmCandidateCount int, topK int, loadSkew float64, warmPoolTried bool) {
+	if r != nil {
+		r.preserveStickyBinding = true
+		r.stickyNoSlotSwitch = &accountSelectionStickyNoSlotSwitchMetadata{
+			candidateCount:     candidateCount,
+			warmCandidateCount: warmCandidateCount,
+			topK:               topK,
+			loadSkew:           loadSkew,
+			warmPoolTried:      warmPoolTried,
+		}
+	}
+}
+
+func (r *AccountSelectionResult) preservesStickyBinding() bool {
+	return r != nil && r.preserveStickyBinding
 }
 
 // ClaudeUsage 表示Claude API返回的usage信息
@@ -1153,7 +1346,7 @@ func (s *GatewayService) BindStickySessionUnlessRebound(ctx context.Context, gro
 // only after the terminal post-slot check, otherwise a rejected candidate could
 // overwrite a healthy pre-existing sticky binding.
 func (s *GatewayService) bindGatewayStickySessionDuringSelection(ctx context.Context, groupID *int64, sessionHash string, accountID int64) error {
-	if gatewayProfitControlGateActive(ctx) {
+	if gatewayProfitControlGateActive(ctx) || preserveOpenAIStickyBindingFromContext(ctx) {
 		return nil
 	}
 	return s.BindStickySession(ctx, groupID, sessionHash, accountID)
@@ -1167,6 +1360,9 @@ func (s *GatewayService) bindGatewayStickySessionDuringSelection(ctx context.Con
 // account rate recovers.
 func (s *GatewayService) BindStickySessionAfterProfitAdmission(ctx context.Context, groupID *int64, sessionHash string, accountID int64) error {
 	if sessionHash == "" || accountID <= 0 || s.cache == nil {
+		return nil
+	}
+	if preserveOpenAIStickyBindingFromContext(ctx) {
 		return nil
 	}
 	if !gatewayProfitControlGateActive(ctx) {

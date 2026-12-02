@@ -60,6 +60,7 @@ export interface GrokSSOToOAuthRequest {
   name?: string
   notes?: string | null
   proxy_id?: number | null
+  proxy_pool_config?: import('@/types').AccountProxyPoolConfig | null
   group_ids?: number[]
   credentials?: Record<string, unknown>
   extra?: Record<string, unknown>

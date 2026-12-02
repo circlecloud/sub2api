@@ -994,6 +994,7 @@ export interface Proxy {
   pool_switch_on_status?: boolean | null
   pool_auto_disable_on_failure?: boolean | null
   pool_switch_status_codes?: number[] | null
+  pool_config?: ProxyPoolJSONConfig | null
   account_count?: number // Number of accounts using this proxy
   latency_ms?: number
   latency_status?: 'success' | 'failed'
@@ -1123,6 +1124,16 @@ export interface ProxyPoolObservabilityMember {
   city?: string | null
   geo_checked_at?: string | null
   latency_ms?: number | null
+  latency_status?: 'success' | 'failed'
+  latency_message?: string | null
+  connectivity_status?: 'reachable' | 'unreachable'
+  upstream_status?: 'ok' | 'rate_limited' | 'error'
+  upstream_status_code?: number
+  quality_status?: 'healthy' | 'warn' | 'challenge' | 'failed'
+  quality_score?: number
+  quality_grade?: string
+  quality_summary?: string
+  quality_checked?: number
   last_error?: string | null
   last_checked_at?: string | null
   disabled_until?: string | null
@@ -1145,6 +1156,16 @@ export interface ProxyPoolObservabilityMember {
   last_retry_after_seconds?: number
   recent_switch_count?: number
   last_disabled_until?: string | null
+}
+
+export interface ProxyPoolMemberGeo {
+  member_id: number
+  exit_ip?: string | null
+  country?: string | null
+  country_code?: string | null
+  region?: string | null
+  city?: string | null
+  geo_checked_at?: string | null
 }
 
 export interface ProxyPoolObservabilityMemberDetail {
@@ -1172,6 +1193,17 @@ export interface ProxyPoolObservabilityMemberQuery {
   sort_order?: 'asc' | 'desc'
   page?: number
   page_size?: number
+}
+
+export interface ProxyTestResult {
+  success: boolean
+  message: string
+  latency_ms?: number
+  ip_address?: string
+  city?: string
+  region?: string
+  country?: string
+  country_code?: string
 }
 
 export interface ProxyQualityCheckItem {
@@ -1439,6 +1471,32 @@ export interface GrokModelDiagnostics {
   mappings: GrokModelDiagnosticItem[]
 }
 
+export interface AccountProxyPoolConfig {
+  count: number
+  concurrency: number
+}
+
+export interface ProxyPoolConcurrencySlot {
+  member_id: number
+  current_concurrency: number
+  max_concurrency: number
+  address?: string
+  protocol?: string
+  country?: string
+  region?: string
+  latency_ms?: number | null
+  health_status?: string
+}
+
+export interface AccountProxyPoolAssignment {
+  desired_count: number
+  assigned_count: number
+  available_count: number
+  effective_concurrency: number
+  status: 'compatibility' | 'ready' | 'degraded' | 'exhausted'
+  proxy_concurrency_slots?: ProxyPoolConcurrencySlot[]
+}
+
 export interface Account {
   id: number
   name: string
@@ -1483,6 +1541,8 @@ export interface Account {
     }
   } & Record<string, unknown>)
   proxy_id: number | null
+  proxy_pool_config?: AccountProxyPoolConfig | null
+  proxy_pool_assignment?: AccountProxyPoolAssignment | null
   proxy_fallback_origin_id?: number | null
   proxy_fallback_origin_name?: string | null
   concurrency: number
@@ -1792,6 +1852,7 @@ export interface CreateAccountRequest {
   credentials: Record<string, unknown>
   extra?: Record<string, unknown>
   proxy_id?: number | null
+  proxy_pool_config?: AccountProxyPoolConfig | null
   concurrency?: number
   load_factor?: number | null
   priority?: number
@@ -1811,6 +1872,7 @@ export interface UpdateAccountRequest {
   credentials?: Record<string, unknown>
   extra?: Record<string, unknown>
   proxy_id?: number | null
+  proxy_pool_config?: AccountProxyPoolConfig | null
   concurrency?: number
   load_factor?: number | null
   priority?: number
@@ -1955,6 +2017,7 @@ export interface CodexSessionImportRequest {
   notes?: string | null
   group_ids?: number[]
   proxy_id?: number | null
+  proxy_pool_config?: AccountProxyPoolConfig | null
   concurrency?: number
   priority?: number
   rate_multiplier?: number
@@ -1974,6 +2037,7 @@ export interface OpenAICodexPATCreateRequest {
   notes?: string | null
   group_ids?: number[]
   proxy_id?: number | null
+  proxy_pool_config?: AccountProxyPoolConfig | null
   concurrency?: number
   priority?: number
   rate_multiplier?: number

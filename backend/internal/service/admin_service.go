@@ -445,6 +445,7 @@ type UpdateAccountInput struct {
 	Credentials           map[string]any
 	Extra                 map[string]any
 	ProxyID               *int64
+	ProxyPoolConfig       *AccountProxyPoolConfig
 	Concurrency           *int     // 使用指针区分"未提供"和"设置为0"
 	Priority              *int     // 使用指针区分"未提供"和"设置为0"
 	RateMultiplier        *float64 // 账号计费倍率（>=0，允许 0）
@@ -565,6 +566,7 @@ type CreateProxyInput struct {
 	PoolCandidateProbeConcurrency       int
 	PoolCandidateFailureCooldownSeconds int
 	PoolCandidateScanBatchSize          int
+	PoolConfig                          *ProxyPoolJSONConfig
 }
 
 // UpdateProxyInput preserves omitted expiry/backup values; Clear flags explicitly
@@ -602,6 +604,7 @@ type UpdateProxyInput struct {
 	PoolCandidateProbeConcurrency       int
 	PoolCandidateFailureCooldownSeconds int
 	PoolCandidateScanBatchSize          int
+	PoolConfig                          *ProxyPoolJSONConfig
 }
 
 type GenerateRedeemCodesInput struct {

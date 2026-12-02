@@ -286,6 +286,10 @@ func AccountFromServiceShallow(a *service.Account) *Account {
 		ParentAccountID:         a.ParentAccountID,
 		QuotaDimension:          a.QuotaDimension,
 	}
+	if cfg, ok := a.EffectiveProxyPoolConfig(); ok {
+		copied := cfg
+		out.ProxyPoolConfig = &copied
+	}
 
 	// 提取 5h 窗口费用控制和会话数量控制配置（仅 Anthropic OAuth/SetupToken 账号有效）
 	if a.IsAnthropicOAuthOrSetupToken() {
@@ -526,19 +530,42 @@ func ProxyFromService(p *service.Proxy) *Proxy {
 		return nil
 	}
 	return &Proxy{
-		ID:             p.ID,
-		Name:           p.Name,
-		Protocol:       p.Protocol,
-		Host:           p.Host,
-		Port:           p.Port,
-		Username:       p.Username,
-		Status:         p.Status,
-		CreatedAt:      p.CreatedAt,
-		UpdatedAt:      p.UpdatedAt,
-		ExpiresAt:      p.ExpiresAt,
-		FallbackMode:   p.FallbackMode,
-		BackupProxyID:  p.BackupProxyID,
-		ExpiryWarnDays: p.ExpiryWarnDays,
+		ID:                                  p.ID,
+		Name:                                p.Name,
+		Protocol:                            p.Protocol,
+		Host:                                p.Host,
+		Port:                                p.Port,
+		Username:                            p.Username,
+		Status:                              p.Status,
+		CreatedAt:                           p.CreatedAt,
+		UpdatedAt:                           p.UpdatedAt,
+		ExpiresAt:                           p.ExpiresAt,
+		FallbackMode:                        p.FallbackMode,
+		BackupProxyID:                       p.BackupProxyID,
+		ExpiryWarnDays:                      p.ExpiryWarnDays,
+		PoolStrategy:                        p.PoolStrategy,
+		PoolEngine:                          p.PoolEngine,
+		PoolHealthCheckURL:                  p.PoolHealthCheckURL,
+		PoolCheckIntervalSeconds:            p.PoolCheckIntervalSeconds,
+		PoolFailThreshold:                   p.PoolFailThreshold,
+		PoolRecoverySeconds:                 p.PoolRecoverySeconds,
+		PoolSwitchOnStatus:                  p.PoolSwitchOnStatus,
+		PoolSwitchOn429Legacy:               p.PoolSwitchOnStatus,
+		PoolAutoDisableOnFailure:            p.PoolAutoDisableOnFailure,
+		PoolSwitchStatusCodes:               append([]int(nil), p.PoolSwitchStatusCodes...),
+		PoolCandidateEnabled:                p.PoolCandidateEnabled,
+		PoolCandidateSize:                   p.PoolCandidateSize,
+		PoolCandidateRefillBelow:            p.PoolCandidateRefillBelow,
+		PoolCandidateEntryTTLSeconds:        p.PoolCandidateEntryTTLSeconds,
+		PoolCandidateProbeIntervalSeconds:   p.PoolCandidateProbeIntervalSeconds,
+		PoolCandidateProbeTimeoutSeconds:    p.PoolCandidateProbeTimeoutSeconds,
+		PoolCandidateProbeConcurrency:       p.PoolCandidateProbeConcurrency,
+		PoolCandidateFailureCooldownSeconds: p.PoolCandidateFailureCooldownSeconds,
+		PoolCandidateScanBatchSize:          p.PoolCandidateScanBatchSize,
+		PoolLinks:                           p.PoolLinks,
+		PoolConfig: &service.ProxyPoolJSONConfig{AccountIPBinding: &service.ProxyPoolAccountIPBindingConfig{
+			AllowSharedAccounts: p.PoolAllowsSharedAccounts(),
+		}},
 	}
 }
 

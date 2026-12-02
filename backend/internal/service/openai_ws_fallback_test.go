@@ -14,6 +14,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestOpenAIWSConnectionLimitIsRetryableFailover(t *testing.T) {
+	reason, ok := classifyOpenAIWSErrorEventFromRaw("websocket_connection_limit_reached", "", "")
+	require.True(t, ok)
+	require.Equal(t, "ws_connection_limit_reached", reason)
+	require.Equal(t, http.StatusTooManyRequests, openAIWSErrorHTTPStatusFromRaw("websocket_connection_limit_reached", ""))
+}
+
 func TestClassifyOpenAIWSAcquireError(t *testing.T) {
 	t.Run("dial_426_upgrade_required", func(t *testing.T) {
 		err := &openAIWSDialError{StatusCode: 426, Err: errors.New("upgrade required")}

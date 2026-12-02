@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	_ "github.com/Wei-Shaw/sub2api/ent/runtime"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 
 	"entgo.io/ent/dialect"
@@ -79,4 +81,89 @@ func TestListSchedulableAccountLoadsUsesSingleProjectionQuery(t *testing.T) {
 	_, orderClause, hasOrder := strings.Cut(normalized, " ORDER BY ")
 	require.True(t, hasOrder, "projection query must preserve schedulable account order: %s", normalized)
 	require.Contains(t, orderClause, `"priority" ASC`)
+}
+
+func TestGetWaitPlanAccountUsesAuthoritativeLightweightProjection(t *testing.T) {
+	var capturedSQL string
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(captureEntQueryMatcher{actual: &capturedSQL}))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	driver := entsql.OpenDB(dialect.Postgres, db)
+	client := dbent.NewClient(dbent.Driver(driver))
+	t.Cleanup(func() { _ = client.Close() })
+	repo := newAccountRepositoryWithSQL(client, db, nil)
+
+	expiresAt := time.Now().Add(time.Hour)
+	rateLimitResetAt := time.Now().Add(2 * time.Hour)
+	tempUnschedulableUntil := time.Now().Add(3 * time.Hour)
+	mock.ExpectQuery("wait plan account projection").
+		WithArgs(int64(91)).
+		WillReturnRows(sqlmock.NewRows([]string{
+			"id",
+			"platform",
+			"type",
+			"credentials",
+			"extra",
+			"status",
+			"expires_at",
+			"auto_pause_on_expired",
+			"schedulable",
+			"rate_limit_reset_at",
+			"overload_until",
+			"temp_unschedulable_until",
+		}).AddRow(
+			int64(91),
+			service.PlatformOpenAI,
+			service.AccountTypeAPIKey,
+			[]byte(`{"api_key":"secret"}`),
+			[]byte(`{"quota_limit":12,"quota_used":12}`),
+			service.StatusActive,
+			expiresAt,
+			true,
+			true,
+			rateLimitResetAt,
+			nil,
+			tempUnschedulableUntil,
+		))
+
+	account, err := repo.GetWaitPlanAccount(context.Background(), 91)
+	require.NoError(t, err)
+	require.Equal(t, int64(91), account.ID)
+	require.Equal(t, service.PlatformOpenAI, account.Platform)
+	require.Equal(t, service.AccountTypeAPIKey, account.Type)
+	require.Equal(t, service.StatusActive, account.Status)
+	require.True(t, account.Schedulable)
+	require.Equal(t, expiresAt, *account.ExpiresAt)
+	require.Equal(t, rateLimitResetAt, *account.RateLimitResetAt)
+	require.Equal(t, tempUnschedulableUntil, *account.TempUnschedulableUntil)
+	require.Equal(t, "secret", account.Credentials["api_key"])
+	require.True(t, account.IsQuotaExceeded(), "selected extra fields must preserve quota-based invalidation")
+	require.NoError(t, mock.ExpectationsWereMet())
+
+	normalized := normalizeSQLWhitespace(capturedSQL)
+	selectClause, _, found := strings.Cut(normalized, " FROM ")
+	require.True(t, found, "unexpected wait-plan SQL: %s", normalized)
+	for _, selectedColumn := range []string{
+		"id",
+		"platform",
+		"type",
+		"credentials",
+		"extra",
+		"status",
+		"expires_at",
+		"auto_pause_on_expired",
+		"schedulable",
+		"rate_limit_reset_at",
+		"overload_until",
+		"temp_unschedulable_until",
+	} {
+		require.Contains(t, selectClause, `"`+selectedColumn+`"`)
+	}
+	for _, omittedColumn := range []string{"name", "notes", "proxy_id", "concurrency", "priority", "load_factor"} {
+		require.NotContains(t, selectClause, `"`+omittedColumn+`"`)
+	}
+	require.Contains(t, normalized, "deleted_at")
+	require.NotContains(t, normalized, "account_groups")
+	require.NotContains(t, normalized, "proxies")
 }

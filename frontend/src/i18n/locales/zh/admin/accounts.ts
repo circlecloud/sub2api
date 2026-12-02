@@ -1303,6 +1303,17 @@ export default {
       expired: '已过期',
       proxy: '代理',
       noProxy: '无代理',
+      proxyPool: {
+        count: '关联 IP 数量',
+        concurrency: '每 IP 并发',
+        concurrencyHint: '0 = 不限制',
+        effectiveConcurrency: '有效并发：{value}',
+        assigned: '已分配 {assigned}/{desired}',
+        degraded: '代理池容量不足，后续请求会自动补位',
+        balanceHint: '会话仅在原 IP 同为最空闲时保持粘性；原 IP 已满或更忙时自动切换，全部 IP 满时才等待。',
+        inherited: '继承母账号代理 IP 配置',
+        memberTooltip: '成员 #{id}\n地址：{address}\n协议：{protocol}\n国家/地区：{country}\n延迟：{latency}\n健康状态：{health}'
+      },
       concurrency: '并发数',
       loadFactor: '负载因子',
       loadFactorHint: '提高负载因子可以提高对账号的调度频率',

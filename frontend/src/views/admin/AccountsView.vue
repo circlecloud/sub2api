@@ -1469,8 +1469,36 @@ const inAutoRefreshSilentWindow = () => {
   return Date.now() < autoRefreshSilentUntil.value
 }
 
+const buildProxyPoolAssignmentRefreshKey = (account: Account) => {
+  const assignment = account.proxy_pool_assignment
+  if (!assignment) return ''
+  const slots = (assignment.proxy_concurrency_slots ?? [])
+    .map(slot => ({
+      member_id: slot.member_id,
+      current_concurrency: slot.current_concurrency,
+      max_concurrency: slot.max_concurrency,
+      address: slot.address ?? null,
+      protocol: slot.protocol ?? null,
+      country: slot.country ?? null,
+      region: slot.region ?? null,
+      latency_ms: slot.latency_ms ?? null,
+      health_status: slot.health_status ?? null,
+    }))
+    .sort((left, right) => left.member_id - right.member_id)
+  return JSON.stringify({
+    desired_count: assignment.desired_count,
+    assigned_count: assignment.assigned_count,
+    available_count: assignment.available_count,
+    effective_concurrency: assignment.effective_concurrency,
+    status: assignment.status,
+    slots,
+  })
+}
+
 const shouldReplaceAutoRefreshRow = (current: Account, next: Account) => {
   return (
+    buildProxyPoolAssignmentRefreshKey(current) !== buildProxyPoolAssignmentRefreshKey(next) ||
+    buildIntelligenceCooldownRefreshKey(current) !== buildIntelligenceCooldownRefreshKey(next) ||
     current.updated_at !== next.updated_at ||
     current.current_concurrency !== next.current_concurrency ||
     current.current_window_cost !== next.current_window_cost ||
@@ -1493,11 +1521,18 @@ const syncAccountRefs = (nextAccount: Account) => {
   if (menu.acc?.id === nextAccount.id) menu.acc = nextAccount
 }
 
-const mergeAccountsIncrementally = (nextRows: Account[]) => {
+const normalizeAutoRefreshRuntimeSnapshot = (account: Account): Account => ({
+  ...account,
+  proxy_pool_assignment: account.proxy_pool_assignment ?? null,
+  current_concurrency: account.current_concurrency ?? 0,
+})
+
+const mergeAccountsIncrementally = (nextRows: Account[], capacityPatches: Map<number, Partial<Account>>) => {
   const currentRows = accounts.value
   const currentByID = new Map(currentRows.map(row => [row.id, row]))
   let changed = nextRows.length !== currentRows.length
-  const mergedRows = nextRows.map((nextRow) => {
+  const mergedRows = nextRows.map((rawNextRow) => {
+    const nextRow = normalizeAutoRefreshRuntimeSnapshot({ ...rawNextRow, ...capacityPatches.get(rawNextRow.id) })
     const currentRow = currentByID.get(nextRow.id)
     if (!currentRow) {
       changed = true

@@ -1,11 +1,43 @@
 <template>
-  <div class="flex flex-col gap-0.5">
-    <!-- 并发槽位 -->
-    <CapacityBadge :color-class="concurrencyClass" :current="currentConcurrency" :max="account.concurrency">
-      <svg class="h-2.5 w-2.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
-        <path stroke-linecap="round" stroke-linejoin="round" d="M3.75 6A2.25 2.25 0 016 3.75h2.25A2.25 2.25 0 0110.5 6v2.25a2.25 2.25 0 01-2.25 2.25H6a2.25 2.25 0 01-2.25-2.25V6zM3.75 15.75A2.25 2.25 0 016 13.5h2.25a2.25 2.25 0 012.25 2.25V18a2.25 2.25 0 01-2.25 2.25H6A2.25 2.25 0 013.75 18v-2.25zM13.5 6a2.25 2.25 0 012.25-2.25H18A2.25 2.25 0 0120.25 6v2.25A2.25 2.25 0 0118 10.5h-2.25a2.25 2.25 0 01-2.25-2.25V6zM13.5 15.75a2.25 2.25 0 012.25-2.25H18a2.25 2.25 0 012.25 2.25V18A2.25 2.25 0 0118 20.25h-2.25A2.25 2.25 0 0113.5 18v-2.25z" />
-      </svg>
-    </CapacityBadge>
+  <div>
+    <div class="flex flex-col gap-0.5">
+    <!-- 账号总并发独立首行 -->
+    <div data-testid="account-concurrency-row" class="flex items-center justify-center gap-0.5">
+      <CapacityBadge :color-class="concurrencyClass" :current="currentConcurrency" :max="account.concurrency">
+        <svg class="h-2.5 w-2.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M3.75 6A2.25 2.25 0 016 3.75h2.25A2.25 2.25 0 0110.5 6v2.25a2.25 2.25 0 01-2.25 2.25H6a2.25 2.25 0 01-2.25-2.25V6zM3.75 15.75A2.25 2.25 0 016 13.5h2.25a2.25 2.25 0 012.25 2.25V18a2.25 2.25 0 01-2.25 2.25H6A2.25 2.25 0 013.75 18v-2.25zM13.5 6a2.25 2.25 0 012.25-2.25H18A2.25 2.25 0 0120.25 6v2.25A2.25 2.25 0 0118 10.5h-2.25a2.25 2.25 0 01-2.25-2.25V6zM13.5 15.75a2.25 2.25 0 012.25-2.25H18a2.25 2.25 0 012.25 2.25V18A2.25 2.25 0 0118 20.25h-2.25A2.25 2.25 0 0113.5 18v-2.25z" />
+        </svg>
+      </CapacityBadge>
+      <button type="button" data-testid="capacity-refresh" class="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded p-0 text-gray-500 hover:text-primary-600 disabled:opacity-50" :title="t('admin.accounts.refreshCapacity')" :aria-label="t('admin.accounts.refreshCapacity')" :disabled="capacityRefreshing" :aria-busy="capacityRefreshing" @click.stop="refreshCapacity">
+        <Icon name="refresh" size="xs" :class="{ 'animate-spin': capacityRefreshing }" />
+      </button>
+    </div>
+
+    <div
+      v-if="proxyConcurrencySlots.length > 0"
+      data-testid="proxy-concurrency-slots"
+      :class="proxySlotContainerClass"
+      :style="proxySlotContainerStyle"
+    >
+      <HelpTooltip
+        v-for="slot in proxyConcurrencySlots"
+        :key="slot.member_id"
+        :content="memberTooltip(slot)"
+        trigger-class="inline-flex items-center align-middle"
+      >
+        <template #trigger>
+          <CapacityBadge
+            :color-class="slotConcurrencyClass(slot)"
+            :current="slot.current_concurrency"
+            :max="slot.max_concurrency === 0 ? '∞' : slot.max_concurrency"
+          >
+            <Icon name="mapPin" size="xs" />
+          </CapacityBadge>
+        </template>
+      </HelpTooltip>
+    </div>
+
+    <AccountIntelligenceStatus v-if="showIntelligence" :account-id="account.id" :status="account.intelligence_status" :snapshot-scope="snapshotScope" @terminal="(id, updated, scope, previous) => emit('intelligence-terminal', id, updated, scope, previous)" @terminal-pending="(id, scope, previous) => emit('intelligence-terminal-pending', id, scope, previous)" @open-test="(requestModel, round, upstream, initialSnapshot) => initialSnapshot ? emit('test-intelligence', account, requestModel, round, upstream, initialSnapshot) : emit('test-intelligence', account, requestModel, round, upstream)" @refresh="emit('refresh-intelligence', $event)" />
 
     <!-- 5h窗口费用限制 -->
     <CapacityBadge v-if="showWindowCost" :color-class="windowCostClass" :tooltip="windowCostTooltip" :current="'$' + formatCost(currentWindowCost)" :max="'$' + formatCost(account.window_cost_limit)">
@@ -28,18 +60,14 @@
       </svg>
     </CapacityBadge>
 
-    <!-- API Key 账号配额限制 -->
-    <QuotaBadge v-if="showDailyQuota" :used="account.quota_daily_used ?? 0" :limit="account.quota_daily_limit!" label="D" />
-    <QuotaBadge v-if="showWeeklyQuota" :used="account.quota_weekly_used ?? 0" :limit="account.quota_weekly_limit!" label="W" />
-    <QuotaBadge v-if="showTotalQuota" :used="account.quota_used ?? 0" :limit="account.quota_limit!" />
+    </div>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
-import type { Account } from '@/types'
-import { supportsAccountQuota } from '@/utils/accountQuota'
+import type { Account, IntelligenceResult, IntelligenceTaskSnapshot, ProxyPoolConcurrencySlot } from '@/types'
 import CapacityBadge from '@/components/account/CapacityBadge.vue'
 import QuotaBadge from '@/components/account/QuotaBadge.vue'
 
@@ -51,11 +79,51 @@ const { t } = useI18n()
 
 // ====== 并发 ======
 const currentConcurrency = computed(() => props.account.current_concurrency || 0)
+const proxyConcurrencySlots = computed(() => props.account.proxy_pool_assignment?.proxy_concurrency_slots ?? [])
+const proxySlotGridColumns = computed(() => {
+  const count = proxyConcurrencySlots.value.length
+  if (count <= 5) return 1
+  if (count <= 10) return 2
+  return 5
+})
+
+const proxySlotGridRows = computed(() => Math.ceil(proxyConcurrencySlots.value.length / proxySlotGridColumns.value))
+const proxySlotContainerClass = computed(() => [
+  'mt-0.5 grid gap-0.5',
+  proxySlotGridRows.value > 5 ? 'max-h-40 overflow-y-auto pr-1' : ''
+])
+const proxySlotContainerStyle = computed(() => ({
+  // Keep each badge's intrinsic width when the table sizes this column.
+  gridTemplateColumns: `repeat(${proxySlotGridColumns.value}, max-content)`,
+  // Small pools fill down each column; larger pools retain their five-column row flow.
+  gridTemplateRows: proxyConcurrencySlots.value.length <= 10 ? `repeat(${proxySlotGridRows.value}, max-content)` : undefined,
+  gridAutoFlow: proxyConcurrencySlots.value.length <= 10 ? 'column' as const : 'row' as const,
+  justifyContent: 'center'
+}))
+
+const memberTooltip = (slot: ProxyPoolConcurrencySlot) => t('admin.accounts.proxyPool.memberTooltip', {
+  id: slot.member_id,
+  address: slot.address || '—',
+  protocol: slot.protocol || '—',
+  country: [slot.country, slot.region].filter(Boolean).join(' / ') || '—',
+  latency: typeof slot.latency_ms === 'number' && Number.isFinite(slot.latency_ms) ? `${slot.latency_ms} ms` : '—',
+  health: slot.health_status || 'unknown'
+})
+
+const slotConcurrencyClass = (slot: ProxyPoolConcurrencySlot) => {
+  const current = slot.current_concurrency
+  const max = slot.max_concurrency
+  if (!Number.isFinite(current) || !Number.isFinite(max) || current <= 0 || max < 0) {
+    return 'bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-400'
+  }
+  if (max > 0 && current >= max) return 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400'
+  return 'bg-yellow-100 text-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-400'
+}
 
 const concurrencyClass = computed(() => {
   const current = currentConcurrency.value
   const max = props.account.concurrency
-  if (current >= max) return 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400'
+  if (max > 0 && current >= max) return 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400'
   if (current > 0) return 'bg-yellow-100 text-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-400'
   return 'bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-400'
 })

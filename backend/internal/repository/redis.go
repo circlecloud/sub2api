@@ -1,7 +1,9 @@
 package repository
 
 import (
+	"context"
 	"crypto/tls"
+	"fmt"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -20,12 +22,22 @@ import (
 // 1. PoolSize: 控制最大并发连接数（默认 128）
 // 2. MinIdleConns: 保持最小空闲连接，减少冷启动延迟（默认 10）
 // 3. DialTimeout/ReadTimeout/WriteTimeout: 精确控制各阶段超时
-func InitRedis(cfg *config.Config) *redis.Client {
+func InitRedis(cfg *config.Config) (*redis.Client, error) {
 	client := redis.NewClient(buildRedisOptions(cfg))
 	if cfg.Server.EnableServerTiming {
 		client.AddHook(serverTimingRedisHook{})
 	}
-	return client
+	pingTimeout := time.Duration(cfg.Redis.DialTimeoutSeconds) * time.Second
+	if pingTimeout <= 0 {
+		pingTimeout = 5 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), pingTimeout)
+	defer cancel()
+	if err := client.Ping(ctx).Err(); err != nil {
+		_ = client.Close()
+		return nil, fmt.Errorf("connect Redis: %w", err)
+	}
+	return client, nil
 }
 
 // buildRedisOptions 构建 Redis 连接选项

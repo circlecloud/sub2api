@@ -457,6 +457,28 @@ type Proxy struct {
 	FallbackMode   string     `json:"fallback_mode"`
 	BackupProxyID  *int64     `json:"backup_proxy_id"`
 	ExpiryWarnDays int        `json:"expiry_warn_days"`
+
+	PoolStrategy                        string                       `json:"pool_strategy,omitempty"`
+	PoolEngine                          string                       `json:"pool_engine,omitempty"`
+	PoolHealthCheckURL                  string                       `json:"pool_health_check_url,omitempty"`
+	PoolCheckIntervalSeconds            int                          `json:"pool_check_interval_seconds,omitempty"`
+	PoolFailThreshold                   int                          `json:"pool_fail_threshold,omitempty"`
+	PoolRecoverySeconds                 int                          `json:"pool_recovery_seconds,omitempty"`
+	PoolSwitchOnStatus                  bool                         `json:"pool_switch_on_status,omitempty"`
+	PoolSwitchOn429Legacy               bool                         `json:"pool_switch_on_429,omitempty"`
+	PoolAutoDisableOnFailure            bool                         `json:"pool_auto_disable_on_failure,omitempty"`
+	PoolSwitchStatusCodes               []int                        `json:"pool_switch_status_codes,omitempty"`
+	PoolCandidateEnabled                bool                         `json:"pool_candidate_enabled"`
+	PoolCandidateSize                   int                          `json:"pool_candidate_size,omitempty"`
+	PoolCandidateRefillBelow            int                          `json:"pool_candidate_refill_below,omitempty"`
+	PoolCandidateEntryTTLSeconds        int                          `json:"pool_candidate_entry_ttl_seconds,omitempty"`
+	PoolCandidateProbeIntervalSeconds   int                          `json:"pool_candidate_probe_interval_seconds,omitempty"`
+	PoolCandidateProbeTimeoutSeconds    int                          `json:"pool_candidate_probe_timeout_seconds,omitempty"`
+	PoolCandidateProbeConcurrency       int                          `json:"pool_candidate_probe_concurrency,omitempty"`
+	PoolCandidateFailureCooldownSeconds int                          `json:"pool_candidate_failure_cooldown_seconds,omitempty"`
+	PoolCandidateScanBatchSize          int                          `json:"pool_candidate_scan_batch_size,omitempty"`
+	PoolLinks                           string                       `json:"pool_links,omitempty"`
+	PoolConfig                          *service.ProxyPoolJSONConfig `json:"pool_config,omitempty"`
 }
 
 type ProxyWithAccountCount struct {

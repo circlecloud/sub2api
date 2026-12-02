@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,8 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -446,35 +449,63 @@ func TestOpenAIEnsureForwardErrorResponse_ImageJSONKeepaliveWritesSingleJSONFall
 	require.Equal(t, "Upstream request failed", gjson.Get(w.Body.String(), "error.message").String())
 }
 
-func TestOpenAIEnsureForwardErrorResponse_ImageJSONKeepalivePreservesCompletedJSON(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
+func (u *openAIHandlerHTTPUpstreamStub) Do(req *http.Request, proxyURL string, accountID int64, accountConcurrency int) (*http.Response, error) {
+	u.lastReq = req
+	u.lastAccountID = accountID
+	if req != nil && req.Body != nil {
+		body, _ := io.ReadAll(req.Body)
+		u.lastBody = body
+		u.bodies = append(u.bodies, append([]byte(nil), body...))
+		_ = req.Body.Close()
+		req.Body = io.NopCloser(bytes.NewReader(body))
+	} else {
+		u.bodies = append(u.bodies, nil)
+	}
+	u.requests = append(u.requests, req)
+	u.accountIDs = append(u.accountIDs, accountID)
+	if u.err != nil {
+		return nil, u.err
+	}
+	if u.responder != nil {
+		return u.responder(req, accountID)
+	}
+	if len(u.responses) > 0 {
+		resp := u.responses[0]
+		u.responses = u.responses[1:]
+		return resp.Do(req, proxyURL, accountID, accountConcurrency)
+	}
+	header := http.Header{}
+	for k, values := range u.headers {
+		header[k] = append([]string(nil), values...)
+	}
+	return &http.Response{
+		StatusCode: u.statusCode,
+		Header:     header,
+		Body:       io.NopCloser(strings.NewReader(u.body)),
+		Request:    req,
+	}, nil
+}
 
-	stop := service.StartOpenAIImagesJSONKeepalive(c, 5*time.Millisecond)
-	defer stop()
-	before := service.OpenAIImagesJSONKeepaliveAdjustedWrittenSize(c)
-	require.Eventually(t, c.Writer.Written, time.Second, time.Millisecond)
-	c.JSON(http.StatusOK, gin.H{"data": []gin.H{{"b64_json": "aW1hZ2U="}}})
-	completedBody := w.Body.String()
-	require.True(t, json.Valid([]byte(completedBody)), completedBody)
-	require.Greater(t, service.OpenAIImagesJSONKeepaliveAdjustedWrittenSize(c), before)
-	require.False(t, openAIForwardErrorAlreadyCommunicated(c, before, errors.New("read upstream trailer: unexpected EOF")))
+func (u *openAIHandlerHTTPUpstreamStub) DoWithTLS(req *http.Request, proxyURL string, accountID int64, accountConcurrency int, profile *tlsfingerprint.Profile) (*http.Response, error) {
+	return u.Do(req, proxyURL, accountID, accountConcurrency)
+}
 
-	h := &OpenAIGatewayHandler{}
-	wrote := h.ensureForwardErrorResponse(c, false)
+type openAIHandlerHTTPUpstreamByAccountStub struct {
+	responses map[int64]openAIHandlerHTTPUpstreamStub
+	calls     []int64
+}
 
-	require.False(t, wrote, "the completed Images JSON already communicated the response")
-	require.Equal(t, completedBody, w.Body.String())
-	require.NotContains(t, w.Body.String(), "event:")
-	require.NotContains(t, w.Body.String(), "data:")
+func (u *openAIHandlerHTTPUpstreamByAccountStub) Do(req *http.Request, proxyURL string, accountID int64, accountConcurrency int) (*http.Response, error) {
+	u.calls = append(u.calls, accountID)
+	resp, ok := u.responses[accountID]
+	if !ok {
+		return nil, fmt.Errorf("unexpected account id %d", accountID)
+	}
+	return resp.Do(req, proxyURL, accountID, accountConcurrency)
+}
 
-	decoder := json.NewDecoder(strings.NewReader(w.Body.String()))
-	var payload map[string]any
-	require.NoError(t, decoder.Decode(&payload))
-	require.ErrorIs(t, decoder.Decode(&payload), io.EOF)
-	require.Equal(t, "aW1hZ2U=", gjson.Get(w.Body.String(), "data.0.b64_json").String())
+func (u *openAIHandlerHTTPUpstreamByAccountStub) DoWithTLS(req *http.Request, proxyURL string, accountID int64, accountConcurrency int, profile *tlsfingerprint.Profile) (*http.Response, error) {
+	return u.Do(req, proxyURL, accountID, accountConcurrency)
 }
 
 func TestOpenAIEnsureForwardErrorResponse_FastImageJSONKeepalivePreservesCompletedJSON(t *testing.T) {
@@ -1430,6 +1461,7 @@ func TestOpenAIResponsesWebSocket_ContentModerationBlocksFirstFrame(t *testing.T
 		contentModerationService: moderationSvc,
 		concurrencyHelper:        NewConcurrencyHelper(service.NewConcurrencyService(&concurrencyCacheMock{}), SSEPingFormatNone, time.Second),
 	}
+
 	wsServer := newOpenAIWSHandlerTestServer(t, h, middleware.AuthSubject{UserID: 1, Concurrency: 1})
 	defer wsServer.Close()
 

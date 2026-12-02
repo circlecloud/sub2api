@@ -5,15 +5,77 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
 	"time"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/httpclient"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyuri"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyutil"
 	"github.com/Wei-Shaw/sub2api/internal/util/httputil"
 )
 
+func (s *adminServiceImpl) proxyPoolMemberIDsForObservabilityCleanup(ctx context.Context, proxy *Proxy) []int64 {
+	if proxy == nil || !proxy.IsPool() {
+		return nil
+	}
+	return s.proxyPoolMemberIDsByPoolIDForObservabilityCleanup(ctx, proxy.ID)
+}
+
+func (s *adminServiceImpl) proxyPoolMemberIDsByPoolIDForObservabilityCleanup(ctx context.Context, poolID int64) []int64 {
+	if s == nil || poolID <= 0 || s.proxyPoolMemberRepo == nil || s.proxyResolver == nil || s.proxyResolver.observabilityCache == nil {
+		return nil
+	}
+	members, err := s.proxyPoolMemberRepo.ListMembersByProxyID(ctx, poolID)
+	if err != nil {
+		logger.LegacyPrintf("service.admin", "Warning: load proxy pool members for observability cleanup failed: pool_id=%d err=%v", poolID, err)
+		return nil
+	}
+	memberIDs := make([]int64, 0, len(members))
+	for _, member := range members {
+		if member.ID > 0 {
+			memberIDs = append(memberIDs, member.ID)
+		}
+	}
+	return memberIDs
+}
+
+func buildProxyPoolMembersForInput(proxy *Proxy, links string) ([]ProxyPoolMember, error) {
+	if proxy == nil || !proxy.IsPool() {
+		return nil, nil
+	}
+	if strings.TrimSpace(links) == "" {
+		return nil, infraerrors.BadRequest("PROXY_POOL_LINKS_REQUIRED", "pool_links is required when protocol=pool")
+	}
+	proxy.NormalizePool()
+	parsed, result := proxyuri.ParsePoolLinks(links, proxyuri.ParseOptions{})
+	if len(result.Errors) > 0 {
+		first := result.Errors[0]
+		return nil, infraerrors.BadRequest("PROXY_POOL_LINKS_INVALID", fmt.Sprintf("pool_links line %d: %s", first.Line, first.Message))
+	}
+	if len(parsed) == 0 {
+		return nil, infraerrors.BadRequest("PROXY_POOL_LINKS_REQUIRED", "pool_links must contain at least one member")
+	}
+	members := make([]ProxyPoolMember, 0, len(parsed))
+	for _, item := range parsed {
+		members = append(members, ProxyPoolMember{
+			RawURL:        item.RawURL,
+			NormalizedURL: item.NormalizedURL,
+			Scheme:        item.Scheme,
+			Name:          item.Name,
+			Status:        ProxyPoolMemberStatusActive,
+			Enabled:       true,
+			Weight:        item.Weight,
+			Priority:      item.Priority,
+			SortOrder:     item.SortOrder,
+		})
+	}
+	return members, nil
+}
 
 // Proxy management implementations
 func (s *adminServiceImpl) ListProxies(ctx context.Context, page, pageSize int, protocol, status, search string, sortBy, sortOrder string) ([]Proxy, int64, error) {
@@ -162,6 +224,8 @@ func (s *adminServiceImpl) UpdateProxy(ctx context.Context, id int64, input *Upd
 	if err != nil {
 		return nil, err
 	}
+	previousMemberIDs := s.proxyPoolMemberIDsForObservabilityCleanup(ctx, proxy)
+	previousAllowShared := proxy.PoolAllowsSharedAccounts()
 
 	// Merge only supplied fields, then validate the resulting fallback configuration.
 	mode := proxy.FallbackMode
@@ -253,6 +317,17 @@ func (s *adminServiceImpl) UpdateProxy(ctx context.Context, id int64, input *Upd
 	} else if err := s.proxyRepo.Update(ctx, proxy); err != nil {
 		return nil, err
 	}
+	if s.proxyResolver != nil && proxy.IsPool() {
+		// Pool replacement is the explicit rebuild path: invalidate old probe
+		// generations and allow any normally recreated member IDs again.
+		s.proxyResolver.RefreshProxyPoolMembers(proxy.ID)
+	}
+	if s.proxyResolver != nil && len(previousMemberIDs) > 0 {
+		s.proxyResolver.DeleteProxyPoolMemberObservabilityStates(ctx, proxy.ID, previousMemberIDs)
+	}
+	if previousAllowShared != proxy.PoolAllowsSharedAccounts() && s.proxyResolver != nil {
+		s.proxyResolver.ClearProxyPoolAssignments(ctx, proxy.ID)
+	}
 	return proxy, nil
 }
 
@@ -264,7 +339,17 @@ func (s *adminServiceImpl) DeleteProxy(ctx context.Context, id int64) error {
 	if count > 0 {
 		return ErrProxyInUse
 	}
-	return s.proxyRepo.Delete(ctx, id)
+	var memberIDs []int64
+	if proxy, getErr := s.proxyRepo.GetByID(ctx, id); getErr == nil {
+		memberIDs = s.proxyPoolMemberIDsForObservabilityCleanup(ctx, proxy)
+	}
+	if err := s.proxyRepo.Delete(ctx, id); err != nil {
+		return err
+	}
+	if s.proxyResolver != nil && len(memberIDs) > 0 {
+		s.proxyResolver.DeleteProxyPoolMemberObservabilityStates(ctx, id, memberIDs)
+	}
+	return nil
 }
 
 func (s *adminServiceImpl) BatchDeleteProxies(ctx context.Context, ids []int64) (*ProxyBatchDeleteResult, error) {
@@ -289,12 +374,19 @@ func (s *adminServiceImpl) BatchDeleteProxies(ctx context.Context, ids []int64) 
 			})
 			continue
 		}
+		var memberIDs []int64
+		if proxy, getErr := s.proxyRepo.GetByID(ctx, id); getErr == nil {
+			memberIDs = s.proxyPoolMemberIDsForObservabilityCleanup(ctx, proxy)
+		}
 		if err := s.proxyRepo.Delete(ctx, id); err != nil {
 			result.Skipped = append(result.Skipped, ProxyBatchDeleteSkipped{
 				ID:     id,
 				Reason: err.Error(),
 			})
 			continue
+		}
+		if s.proxyResolver != nil && len(memberIDs) > 0 {
+			s.proxyResolver.DeleteProxyPoolMemberObservabilityStates(ctx, id, memberIDs)
 		}
 		result.DeletedIDs = append(result.DeletedIDs, id)
 	}
@@ -308,6 +400,57 @@ func (s *adminServiceImpl) GetProxyAccounts(ctx context.Context, proxyID int64) 
 
 func (s *adminServiceImpl) CheckProxyExists(ctx context.Context, host string, port int, username, password string) (bool, error) {
 	return s.proxyRepo.ExistsByHostPortAuth(ctx, host, port, username, password)
+}
+
+// validateShadowsocksProxy constructs a dialer only; configuration validation never dials.
+func validateShadowsocksProxy(proxy *Proxy) error {
+	if !strings.EqualFold(strings.TrimSpace(proxy.Protocol), ProxyProtocolSS) {
+		return nil
+	}
+	if _, err := validateProbeProxyURL(proxy.URL()); err != nil {
+		// Transport errors may contain credentials or user-controlled method names.
+		return infraerrors.BadRequest("PROXY_SS_CONFIG_INVALID", "invalid Shadowsocks server, port, method or password")
+	}
+	return nil
+}
+
+func validateProbeProxyURL(raw string) (*url.URL, error) {
+	invalid := fmt.Errorf("invalid proxy configuration")
+	u, err := url.Parse(raw)
+	if err != nil || u == nil || u.Hostname() == "" || u.Opaque != "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return nil, invalid
+	}
+	port, err := strconv.Atoi(u.Port())
+	if err != nil || port < 1 || port > 65535 {
+		return nil, invalid
+	}
+	transport := &http.Transport{}
+	defer transport.CloseIdleConnections()
+	if err := proxyutil.ConfigureTransportProxy(transport, u); err != nil {
+		return nil, invalid
+	}
+	return u, nil
+}
+
+// resolveProxyProbeURL must fail closed for pools; an empty URL means direct to clients.
+func (s *adminServiceImpl) resolveProxyProbeURL(ctx context.Context, proxy *Proxy) (string, error) {
+	if !proxy.IsPool() {
+		return proxy.URL(), nil
+	}
+	if s.proxyResolver == nil {
+		return "", fmt.Errorf("proxy pool resolver is not configured")
+	}
+	resolved, err := s.proxyResolver.Resolve(ctx, ResolveProxyInput{Proxy: proxy})
+	if err != nil {
+		return "", fmt.Errorf("proxy pool has no available member")
+	}
+	if resolved == nil || !resolved.IsPool || resolved.ProxyID != proxy.ID || resolved.MemberID == nil || *resolved.MemberID <= 0 || resolved.IsDirect || strings.EqualFold(strings.TrimSpace(resolved.Scheme), ProxyProtocolDirect) {
+		return "", fmt.Errorf("selected pool member cannot be used for proxy probing")
+	}
+	if _, err := validateProbeProxyURL(resolved.ProxyURL); err != nil {
+		return "", fmt.Errorf("selected pool member has invalid proxy configuration")
+	}
+	return resolved.ProxyURL, nil
 }
 
 func (s *adminServiceImpl) TestProxy(ctx context.Context, id int64) (*ProxyTestResult, error) {
@@ -390,6 +533,9 @@ func (s *adminServiceImpl) CheckProxyQuality(ctx context.Context, id int64) (*Pr
 	return result, nil
 }
 
+func runProxyQualityCheck(ctx context.Context, proxyID int64, proxyURL string, prober ProxyExitInfoProber) (*ProxyQualityCheckResult, *ProxyExitInfo) {
+	return runProxyQualityCheckWithTargets(ctx, proxyID, proxyURL, prober, proxyQualityTargets)
+}
 
 func runProxyQualityCheckWithTargets(ctx context.Context, proxyID int64, proxyURL string, prober ProxyExitInfoProber, targets []proxyQualityTarget) (*ProxyQualityCheckResult, *ProxyExitInfo) {
 	result := &ProxyQualityCheckResult{
@@ -413,12 +559,13 @@ func runProxyQualityCheckWithTargets(ctx context.Context, proxyID int64, proxyUR
 		finalizeProxyQualityResult(result)
 		return result, nil
 	}
-
-	result.ExitIP = exitInfo.IP
-	result.Country = exitInfo.Country
-	result.CountryCode = exitInfo.CountryCode
-	result.Region = exitInfo.Region
-	result.City = exitInfo.City
+	if exitInfo != nil {
+		result.ExitIP = exitInfo.IP
+		result.Country = exitInfo.Country
+		result.CountryCode = exitInfo.CountryCode
+		result.Region = exitInfo.Region
+		result.City = exitInfo.City
+	}
 	result.BaseLatencyMs = latencyMs
 	result.Items = append(result.Items, ProxyQualityCheckItem{Target: "base_connectivity", Status: "pass", LatencyMs: latencyMs, Message: "代理出口连通正常"})
 	result.PassedCount++

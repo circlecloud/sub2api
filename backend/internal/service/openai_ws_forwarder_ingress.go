@@ -606,19 +606,6 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		var bridgeAccountFailoverInput []json.RawMessage
 		bridgeAccountFailoverInputExists := false
 		for turn := 1; ; turn++ {
-			if turn > 1 && hooks != nil && hooks.BeforeRequest != nil {
-				if err := hooks.BeforeRequest(turn, currentBridgePayload.rawForHash, currentBridgePayload.originalModel); err != nil {
-					return err
-				}
-			}
-			if hooks != nil && hooks.BeforeTurn != nil {
-				if err := hooks.BeforeTurn(turn); err != nil {
-					return err
-				}
-			}
-			if turnState != "" && c != nil && c.Request != nil {
-				c.Request.Header.Set(openAIWSTurnStateHeader, turnState)
-			}
 			if c != nil && sessionHash != "" {
 				c.Set(openAIWSIngressSessionHashContextKey, sessionHash)
 			}
@@ -695,6 +682,34 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					turnItems, turnItemsExists = items, exists
 				}
 				turnAccountFailoverInput, turnAccountFailoverInputExists = turnItems, turnItemsExists
+			}
+			currentBridgeTurnRetryError := func(cause error) error {
+				if cause == nil || turn <= 1 || !IsAccountWaitPlanInvalid(cause) {
+					return cause
+				}
+				retryPayload, retrySafe, retryPayloadErr := buildOpenAIWSCurrentTurnRetryPayload(
+					currentBridgePayload.accountIdentitySourceRaw,
+					turnAccountFailoverInput,
+					turnAccountFailoverInputExists,
+					currentBridgePayload.originalModel,
+				)
+				if retryPayloadErr != nil || !retrySafe {
+					retryPayload = nil
+				}
+				return newOpenAIWSCurrentTurnFailoverError(cause, retryPayload)
+			}
+			if turn > 1 && hooks != nil && hooks.BeforeRequest != nil {
+				if err := hooks.BeforeRequest(turn, currentBridgePayload.rawForHash, currentBridgePayload.originalModel); err != nil {
+					return currentBridgeTurnRetryError(err)
+				}
+			}
+			if hooks != nil && hooks.BeforeTurn != nil {
+				if err := hooks.BeforeTurn(turn); err != nil {
+					return currentBridgeTurnRetryError(err)
+				}
+			}
+			if turnState != "" && c != nil && c.Request != nil {
+				c.Request.Header.Set(openAIWSTurnStateHeader, turnState)
 			}
 			if needsBridgeReplay && turnReplayInputExists {
 				updatedPayload, setInputErr := setOpenAIWSPayloadInputSequence(

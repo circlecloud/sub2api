@@ -1140,6 +1140,9 @@ func (s *OpenAIGatewayService) SelectAccountWithLoadAwareness(ctx context.Contex
 }
 
 func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Context, groupID *int64, platform string, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, requireCompact bool, requiredCapability OpenAIEndpointCapability, useUpstreamTokenCost bool) (*AccountSelectionResult, error) {
+	if s != nil && s.proxyResolver != nil {
+		s.proxyResolver.RegisterAccountProxyPoolSession(ctx, sessionHash)
+	}
 	platform = NormalizeOpenAICompatiblePlatform(platform)
 	if s.checkChannelPricingRestriction(ctx, groupID, requestedModel) {
 		slog.Warn("channel pricing restriction blocked request",
@@ -1744,18 +1747,12 @@ func (s *OpenAIGatewayService) newSelectionResult(ctx context.Context, account *
 	if err != nil {
 		return nil, err
 	}
-	return attachSelectionProfitGate(ctx, &AccountSelectionResult{
-		Account:     hydrated,
-		Acquired:    acquired,
-		ReleaseFunc: release,
-		WaitPlan:    waitPlan,
-	}), nil
+	return selection, nil
 }
 
-func (s *OpenAIGatewayService) newAcquiredSelectionResult(ctx context.Context, account *Account, release func()) (*AccountSelectionResult, error) {
-	selection, err := s.newSelectionResult(ctx, account, true, release, nil)
-	if err != nil && release != nil {
-		release()
+func (s *OpenAIGatewayService) newAcquiredSelectionResultForRequest(ctx context.Context, account *Account, release func(), platform string, requestedModel string, requireCompact bool, requiredCapability OpenAIEndpointCapability, allowWait ...bool) (*AccountSelectionResult, error) {
+	if account == nil || s == nil {
+		return &AccountSelectionResult{Account: account, Acquired: true, ReleaseFunc: release}, nil
 	}
 	return selection, err
 }

@@ -762,7 +762,7 @@ func (c *stubGatewayCache) GetSessionAccountID(ctx context.Context, groupID int6
 	if id, ok := c.sessionBindings[sessionHash]; ok {
 		return id, nil
 	}
-	return 0, errors.New("not found")
+	return 0, ErrStickySessionNotFound
 }
 
 func (c *stubGatewayCache) SetSessionAccountID(ctx context.Context, groupID int64, sessionHash string, accountID int64, ttl time.Duration) error {
@@ -808,6 +808,115 @@ func (c *stubGatewayCache) SetReasoningContent(_ context.Context, _ string, _ st
 }
 func (c *stubGatewayCache) GetReasoningContent(_ context.Context, _ string) (string, error) {
 	return "", ErrReasoningContentNotFound
+}
+
+func TestAttachAccountWaitPlanValidatorInvalidationReasons(t *testing.T) {
+	accountID := int64(8801)
+	expiredAt := time.Now().Add(-time.Minute)
+	readErr := errors.New("wait plan repository unavailable")
+	tests := []struct {
+		name       string
+		result     sequentialOpenAIAccountRepoGetByIDResult
+		wantReason AccountWaitPlanInvalidReason
+		wantErr    error
+	}{
+		{
+			name:    "repository read error",
+			result:  sequentialOpenAIAccountRepoGetByIDResult{err: readErr},
+			wantErr: readErr,
+		},
+		{
+			name:       "account not found",
+			result:     sequentialOpenAIAccountRepoGetByIDResult{err: ErrAccountNotFound},
+			wantReason: AccountWaitPlanInvalidNotFound,
+		},
+		{
+			name:       "account deleted between selection and wait",
+			result:     sequentialOpenAIAccountRepoGetByIDResult{},
+			wantReason: AccountWaitPlanInvalidNotFound,
+		},
+		{
+			name: "account inactive",
+			result: sequentialOpenAIAccountRepoGetByIDResult{account: &Account{
+				ID:          accountID,
+				Status:      StatusDisabled,
+				Schedulable: true,
+			}},
+			wantReason: AccountWaitPlanInvalidInactive,
+		},
+		{
+			name: "account manually unschedulable",
+			result: sequentialOpenAIAccountRepoGetByIDResult{account: &Account{
+				ID:          accountID,
+				Status:      StatusActive,
+				Schedulable: false,
+			}},
+			wantReason: AccountWaitPlanInvalidUnschedulable,
+		},
+		{
+			name: "account expired",
+			result: sequentialOpenAIAccountRepoGetByIDResult{account: &Account{
+				ID:                 accountID,
+				Status:             StatusActive,
+				Schedulable:        true,
+				AutoPauseOnExpired: true,
+				ExpiresAt:          &expiredAt,
+			}},
+			wantReason: AccountWaitPlanInvalidUnschedulable,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := &sequentialOpenAIAccountRepo{
+				getByIDResults: []sequentialOpenAIAccountRepoGetByIDResult{tt.result},
+			}
+			previousCalls := 0
+			plan := attachAccountWaitPlanValidator(repo, &AccountWaitPlan{
+				AccountID: accountID,
+				ValidateAccountForWait: func(context.Context) error {
+					previousCalls++
+					return nil
+				},
+			}, isOpenAIDefaultAccountAdmissionEligible)
+
+			err := plan.Validate(context.Background())
+
+			require.Error(t, err)
+			require.Equal(t, 1, repo.getByIDCalls)
+			require.Zero(t, previousCalls)
+			if tt.wantErr != nil {
+				require.Same(t, tt.wantErr, err)
+				require.False(t, IsAccountWaitPlanInvalid(err))
+				return
+			}
+			require.True(t, IsAccountWaitPlanInvalid(err))
+			var invalidErr *AccountWaitPlanInvalidError
+			require.ErrorAs(t, err, &invalidErr)
+			require.Equal(t, accountID, invalidErr.AccountID)
+			require.Equal(t, tt.wantReason, invalidErr.Reason)
+		})
+	}
+}
+
+func TestAccountWaitPlanCompleteAcquireReleaseIsIdempotent(t *testing.T) {
+	accountReleases := 0
+	proxyReleases := 0
+	plan := &AccountWaitPlan{
+		AcquireProxySlot: func(context.Context) (bool, func(), error) {
+			return true, func() { proxyReleases++ }, nil
+		},
+	}
+
+	release, acquired, err := plan.CompleteAcquire(context.Background(), func() { accountReleases++ })
+	require.NoError(t, err)
+	require.True(t, acquired)
+	require.NotNil(t, release)
+
+	release()
+	release()
+	require.Equal(t, 1, accountReleases)
+	require.Equal(t, 1, proxyReleases)
 }
 
 func TestOpenAISelectAccountWithLoadAwareness_FiltersUnschedulable(t *testing.T) {
@@ -1255,8 +1364,8 @@ func TestOpenAISelectAccountWithLoadAwareness_StickyWaitPlan(t *testing.T) {
 	}
 }
 
-func TestOpenAISelectAccountWithLoadAwareness_StickyCapacitySpilloverKeepsBinding(t *testing.T) {
-	sessionHash := "sticky-spillover"
+func TestOpenAISelectAccountWithLoadAwareness_StickyTemporaryFallbackKeepsBinding(t *testing.T) {
+	sessionHash := "sticky-temporary-fallback"
 	groupID := int64(1)
 	repo := stubOpenAIAccountRepo{
 		accounts: []Account{
@@ -1276,6 +1385,7 @@ func TestOpenAISelectAccountWithLoadAwareness_StickyCapacitySpilloverKeepsBindin
 		},
 	}
 	cfg := &config.Config{RunMode: config.RunModeStandard}
+	cfg.Gateway.OpenAIWS.StickySessionNoSlotAction = OpenAIStickySessionNoSlotActionSwitchAccount
 	cfg.Gateway.Scheduling.LoadBatchEnabled = true
 	cfg.Gateway.Scheduling.StickySessionMaxWaiting = 1
 
@@ -1290,9 +1400,9 @@ func TestOpenAISelectAccountWithLoadAwareness_StickyCapacitySpilloverKeepsBindin
 	require.NoError(t, err)
 	require.NotNil(t, selection)
 	require.NotNil(t, selection.Account)
-	require.Equal(t, int64(2), selection.Account.ID, "capacity spillover should use the other account for this request")
+	require.Equal(t, int64(2), selection.Account.ID, "temporary fallback should use the other account for this request")
 	require.True(t, selection.Acquired)
-	require.Equal(t, int64(1), cache.sessionBindings["openai:"+sessionHash], "capacity spillover must not migrate the durable sticky binding")
+	require.Equal(t, int64(1), cache.sessionBindings["openai:"+sessionHash], "temporary fallback must not migrate the durable sticky binding")
 	if selection.ReleaseFunc != nil {
 		selection.ReleaseFunc()
 	}

@@ -3,14 +3,30 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/stretchr/testify/require"
 )
+
+func resolveProxyResolverURL(resolver *ProxyResolver, ctx context.Context, account *Account, targetURL string) (string, error) {
+	resolved, err := resolver.Resolve(ctx, ResolveProxyInput{
+		Proxy:      account.Proxy,
+		Account:    account,
+		AccountID:  account.ID,
+		TargetURL:  targetURL,
+		TargetHost: targetHostFromURL(targetURL),
+	})
+	if err != nil || resolved == nil || resolved.IsDirect {
+		return "", err
+	}
+	return resolved.ProxyURL, nil
+}
 
 type proxyResolverMemberRepoStub struct {
 	members      []ProxyPoolMember
@@ -51,6 +67,41 @@ func (r *proxyResolverMemberRepoStub) ListAvailableMembers(ctx context.Context, 
 }
 
 
+func (r *proxyResolverMemberRepoStub) RecordProxyPoolMemberFailure(ctx context.Context, input ProxyPoolMemberFailureInput) (ProxyPoolMemberFailureResult, error) {
+	if r.failureError != nil {
+		return ProxyPoolMemberFailureResult{}, r.failureError
+	}
+	r.failures = append(r.failures, input)
+	recoverySeconds := input.RecoverySeconds
+	if recoverySeconds <= 0 {
+		recoverySeconds = DefaultProxyPoolRecoverySeconds
+	}
+	now := input.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	disabledUntil := now.Add(time.Duration(recoverySeconds) * time.Second)
+	consecutiveFailures := 1
+	for i := range r.members {
+		if r.members[i].ProxyID == input.PoolID && r.members[i].ID == input.MemberID {
+			if input.StatusCode == http.StatusTooManyRequests {
+				r.members[i].ConsecutiveFailures++
+			} else {
+				r.members[i].ConsecutiveFailures = 0
+			}
+			consecutiveFailures = r.members[i].ConsecutiveFailures
+			if input.StatusCode == http.StatusTooManyRequests && consecutiveFailures >= input.Threshold {
+				minimumDisabledUntil := now.Add(24 * time.Hour)
+				if minimumDisabledUntil.After(disabledUntil) {
+					disabledUntil = minimumDisabledUntil
+				}
+			}
+			r.members[i].DisabledUntil = &disabledUntil
+			break
+		}
+	}
+	return ProxyPoolMemberFailureResult{ConsecutiveFailures: consecutiveFailures, DisabledUntil: disabledUntil}, nil
+}
 
 func (r *proxyResolverMemberRepoStub) RecordProxyPoolMemberSuccess(ctx context.Context, input ProxyPoolMemberSuccessInput) error {
 	if r.successError != nil {
@@ -60,6 +111,13 @@ func (r *proxyResolverMemberRepoStub) RecordProxyPoolMemberSuccess(ctx context.C
 	return nil
 }
 
+type proxyResolverCandidateSource struct {
+	members   []ProxyPoolMember
+	err       error
+	failures  []ProxyPoolMemberFailureInput
+	successes []ProxyPoolMemberSuccessInput
+	queries   []ProxyPoolAssignmentCandidateQuery
+}
 
 type proxyResolverLogSink struct {
 	events []*logger.LogEvent
@@ -72,11 +130,157 @@ func (s *proxyResolverLogSink) WriteLogEvent(event *logger.LogEvent) {
 	s.events = append(s.events, event)
 }
 
+func (s *proxyResolverCandidateSource) ReadyMembers(ctx context.Context, proxy *Proxy, now time.Time) ([]ProxyPoolMember, error) {
+	return s.AssignmentReadyMembers(ctx, proxy, now, ProxyPoolAssignmentCandidateQuery{})
+}
+
+func (s *proxyResolverCandidateSource) AssignmentReadyMembers(_ context.Context, proxy *Proxy, _ time.Time, query ProxyPoolAssignmentCandidateQuery) ([]ProxyPoolMember, error) {
+	query.ExistingMemberIDs = append([]int64(nil), query.ExistingMemberIDs...)
+	query.ExcludeMemberIDs = append([]int64(nil), query.ExcludeMemberIDs...)
+	s.queries = append(s.queries, query)
+	if s.err != nil {
+		return nil, s.err
+	}
+	included := make(map[int64]struct{}, len(query.ExistingMemberIDs))
+	for _, memberID := range query.ExistingMemberIDs {
+		included[memberID] = struct{}{}
+	}
+	excluded := make(map[int64]struct{}, len(query.ExcludeMemberIDs))
+	for _, memberID := range query.ExcludeMemberIDs {
+		excluded[memberID] = struct{}{}
+	}
+	out := make([]ProxyPoolMember, 0, len(s.members))
+	for _, member := range s.members {
+		if member.ProxyID != proxy.ID {
+			continue
+		}
+		if query.ExistingOnly {
+			if _, ok := included[member.ID]; !ok {
+				continue
+			}
+		}
+		if _, skip := excluded[member.ID]; skip {
+			continue
+		}
+		out = append(out, member)
+		if query.Limit > 0 && len(out) >= query.Limit {
+			break
+		}
+	}
+	return out, nil
+}
 
 func (s *proxyResolverCandidateSource) ReportMemberFailure(poolID, memberID int64, disabledUntil time.Time) {
 	s.failures = append(s.failures, ProxyPoolMemberFailureInput{PoolID: poolID, MemberID: memberID, Now: disabledUntil})
 }
 
+func (s *proxyResolverCandidateSource) ReportMemberSuccess(poolID, memberID int64) {
+	s.successes = append(s.successes, ProxyPoolMemberSuccessInput{PoolID: poolID, MemberID: memberID})
+}
+
+func TestProxyResolverAccountAssignedProxyURLsFiltersUnavailableAndUnassignedMembers(t *testing.T) {
+	now := time.Now()
+	future := now.Add(time.Minute)
+	members := []ProxyPoolMember{
+		{ID: 1, ProxyID: 9, NormalizedURL: "http://assigned-ready.example:8080", Scheme: ProxyProtocolHTTP, Status: ProxyPoolMemberStatusActive, Enabled: true},
+		{ID: 2, ProxyID: 9, NormalizedURL: "http://assigned-disabled.example:8080", Scheme: ProxyProtocolHTTP, Status: ProxyPoolMemberStatusActive, Enabled: false},
+		{ID: 3, ProxyID: 9, NormalizedURL: "http://assigned-cooldown.example:8080", Scheme: ProxyProtocolHTTP, Status: ProxyPoolMemberStatusActive, Enabled: true, DisabledUntil: &future},
+		{ID: 4, ProxyID: 9, NormalizedURL: "http://unassigned-ready.example:8080", Scheme: ProxyProtocolHTTP, Status: ProxyPoolMemberStatusActive, Enabled: true},
+	}
+	cache := newAdminAccountProxyPoolCache()
+	cache.members[[2]int64{9, 42}] = []int64{1, 2, 3}
+	resolver := NewProxyResolverWithAssignmentCache(&adminAccountProxyPoolMemberRepo{members: members}, nil, cache)
+	account := adminAccountProxyPoolAccount(42, 9, 3)
+
+	proxyURLs, err := resolver.AccountAssignedProxyURLs(context.Background(), account)
+
+	require.NoError(t, err)
+	require.Equal(t, []string{"http://assigned-ready.example:8080"}, proxyURLs)
+}
+
+func TestProxyResolverAccountAssignedProxyURLsCandidateModeUsesReadyIntersection(t *testing.T) {
+	members := []ProxyPoolMember{
+		{ID: 1, ProxyID: 9, NormalizedURL: "http://candidate-not-ready.example:8080", Scheme: ProxyProtocolHTTP, Status: ProxyPoolMemberStatusActive, Enabled: true},
+		{ID: 2, ProxyID: 9, NormalizedURL: "http://candidate-ready.example:8080", Scheme: ProxyProtocolHTTP, Status: ProxyPoolMemberStatusActive, Enabled: true},
+	}
+	cache := newAdminAccountProxyPoolCache()
+	cache.members[[2]int64{9, 42}] = []int64{1, 2}
+	candidates := &proxyResolverCandidateSource{members: []ProxyPoolMember{members[1]}}
+	resolver := NewProxyResolverWithAssignmentCache(&adminAccountProxyPoolMemberRepo{members: members}, nil, cache).
+		WithCandidateSource(candidates)
+	account := adminAccountProxyPoolAccount(42, 9, 2)
+	account.Proxy.PoolCandidateEnabled = true
+	account.Proxy.PoolCandidateEnabledSet = true
+
+	proxyURLs, err := resolver.AccountAssignedProxyURLs(context.Background(), account)
+
+	require.NoError(t, err)
+	require.Equal(t, []string{"http://candidate-ready.example:8080"}, proxyURLs)
+	require.Len(t, candidates.queries, 1)
+	require.Equal(t, []int64{1, 2}, candidates.queries[0].ExistingMemberIDs)
+	require.Equal(t, 2, candidates.queries[0].Limit)
+	require.Equal(t, 2, candidates.queries[0].Minimum)
+	require.False(t, candidates.queries[0].AllowOnDemandProbe)
+	require.True(t, candidates.queries[0].ExistingOnly)
+}
+
+func TestProxyResolverAccountAssignedProxyURLsCandidateModeReadsAssignedMemberPastOrdinaryWindow(t *testing.T) {
+	const poolID int64 = 9
+	const accountID int64 = 42
+	members := make([]ProxyPoolMember, 0, proxyPoolAssignmentMaxScanBatchSize+1)
+	for i := 0; i <= proxyPoolAssignmentMaxScanBatchSize; i++ {
+		members = append(members, ProxyPoolMember{
+			ID:            int64(i + 1),
+			ProxyID:       poolID,
+			NormalizedURL: fmt.Sprintf("http://candidate-%04d.example:8080", i+1),
+			Scheme:        ProxyProtocolHTTP,
+			Status:        ProxyPoolMemberStatusActive,
+			Enabled:       true,
+		})
+	}
+	assigned := members[len(members)-1]
+	cache := newAdminAccountProxyPoolCache()
+	cache.members[[2]int64{poolID, accountID}] = []int64{assigned.ID}
+	candidates := &proxyResolverCandidateSource{members: members}
+	resolver := NewProxyResolverWithAssignmentCache(&adminAccountProxyPoolMemberRepo{members: members}, nil, cache).
+		WithCandidateSource(candidates)
+	account := adminAccountProxyPoolAccount(accountID, poolID, 1)
+	account.Proxy.PoolCandidateEnabled = true
+	account.Proxy.PoolCandidateEnabledSet = true
+
+	proxyURLs, err := resolver.AccountAssignedProxyURLs(context.Background(), account)
+
+	require.NoError(t, err)
+	require.Equal(t, []string{assigned.NormalizedURL}, proxyURLs)
+	require.Len(t, candidates.queries, 1)
+	require.Equal(t, []int64{assigned.ID}, candidates.queries[0].ExistingMemberIDs)
+	require.Equal(t, 1, candidates.queries[0].Limit)
+	require.True(t, candidates.queries[0].ExistingOnly)
+}
+
+func TestProxyResolverAccountAssignedProxyURLsCandidateModeReturnsOnlyAssignedHealthyMembers(t *testing.T) {
+	now := time.Now()
+	future := now.Add(time.Minute)
+	members := []ProxyPoolMember{
+		{ID: 1, ProxyID: 9, NormalizedURL: "http://assigned-ready.example:8080", Scheme: ProxyProtocolHTTP, Status: ProxyPoolMemberStatusActive, Enabled: true},
+		{ID: 2, ProxyID: 9, NormalizedURL: "http://assigned-disabled.example:8080", Scheme: ProxyProtocolHTTP, Status: ProxyPoolMemberStatusActive, Enabled: false},
+		{ID: 3, ProxyID: 9, NormalizedURL: "http://assigned-cooldown.example:8080", Scheme: ProxyProtocolHTTP, Status: ProxyPoolMemberStatusActive, Enabled: true, DisabledUntil: &future},
+		{ID: 4, ProxyID: 9, NormalizedURL: "http://unassigned-ready.example:8080", Scheme: ProxyProtocolHTTP, Status: ProxyPoolMemberStatusActive, Enabled: true},
+	}
+	cache := newAdminAccountProxyPoolCache()
+	cache.members[[2]int64{9, 42}] = []int64{1, 2, 3}
+	candidates := &proxyResolverCandidateSource{members: members}
+	resolver := NewProxyResolverWithAssignmentCache(&adminAccountProxyPoolMemberRepo{members: members}, nil, cache).
+		WithCandidateSource(candidates)
+	account := adminAccountProxyPoolAccount(42, 9, 3)
+	account.Proxy.PoolCandidateEnabled = true
+	account.Proxy.PoolCandidateEnabledSet = true
+
+	proxyURLs, err := resolver.AccountAssignedProxyURLs(context.Background(), account)
+
+	require.NoError(t, err)
+	require.Equal(t, []string{"http://assigned-ready.example:8080"}, proxyURLs)
+}
 
 func TestProxyResolverPlainProxyReturnsURL(t *testing.T) {
 	t.Parallel()
@@ -131,6 +335,22 @@ func TestProxyResolverCandidateExplicitlyDisabledFallsBackToAvailableMembers(t *
 	require.Empty(t, candidates.queries)
 }
 
+func TestProxyResolverCandidateEnabledNoReadyDoesNotUseLegacyMembers(t *testing.T) {
+	t.Parallel()
+
+	repo := &proxyResolverMemberRepoStub{members: []ProxyPoolMember{{ID: 1, ProxyID: 9, NormalizedURL: "socks5://available.example:1080", Scheme: ProxyProtocolSOCKS5, Status: ProxyPoolMemberStatusActive, Enabled: true}}}
+	candidates := &proxyResolverCandidateSource{}
+	resolver := NewProxyResolver(repo).WithCandidateSource(candidates)
+	account := &Account{ID: 123, Proxy: &Proxy{ID: 9, Protocol: ProxyProtocolPool, PoolStrategy: PoolStrategyStickyAccount, PoolCandidateEnabled: true, PoolCandidateEnabledSet: true}}
+
+	proxyURL, err := resolveProxyResolverURL(resolver, context.Background(), account, "https://api.openai.com/v1/responses")
+
+	require.ErrorIs(t, err, ErrNoProxyPoolMembersAvailable)
+	require.Empty(t, proxyURL)
+	require.Zero(t, repo.listCalls)
+	require.Len(t, candidates.queries, 1)
+}
+
 func TestProxyResolverReportsFailureToCandidateSource(t *testing.T) {
 	t.Parallel()
 
@@ -145,6 +365,67 @@ func TestProxyResolverReportsFailureToCandidateSource(t *testing.T) {
 
 	require.Len(t, candidates.failures, 1)
 	require.Equal(t, int64(2), candidates.failures[0].MemberID)
+}
+
+func TestProxyResolverCacheOnly429KeepsUpstreamObservationWithoutSyntheticCooldown(t *testing.T) {
+	t.Parallel()
+
+	cache := &proxyPoolMemberObservabilityCacheStub{}
+	repo := &proxyResolverMemberRepoStub{members: []ProxyPoolMember{{ID: 1, ProxyID: 9, NormalizedURL: "socks5://ready.example:1080", Scheme: ProxyProtocolSOCKS5, Status: ProxyPoolMemberStatusActive, Enabled: true}}}
+	resolver := NewProxyResolverWithObservabilityCache(repo, nil, nil, cache)
+	t.Cleanup(resolver.Stop)
+	account := &Account{ID: 123, Proxy: &Proxy{ID: 9, Protocol: ProxyProtocolPool, PoolStrategy: PoolStrategyStickyAccount, PoolSwitchOnStatus: true, PoolAutoDisableOnFailure: false}}
+
+	_, err := resolveProxyResolverURL(resolver, context.Background(), account, "https://api.openai.com/v1/responses")
+	require.NoError(t, err)
+	resolver.ReportUpstreamStatusForTarget(account, "https://api.openai.com/v1/responses", http.StatusTooManyRequests)
+
+	require.Eventually(t, func() bool { return len(cache.UpstreamWrites()) == 1 }, time.Second, time.Millisecond)
+	write := cache.UpstreamWrites()[0]
+	require.Equal(t, ProxyPoolMemberUpstreamRateLimited, write.state.Status)
+	require.Equal(t, http.StatusTooManyRequests, write.state.StatusCode)
+	require.Nil(t, write.state.DisabledUntil)
+	require.Zero(t, write.state.RetryAfterSeconds)
+	require.Equal(t, DefaultProxyPoolMemberUpstreamTTL, write.ttl)
+	require.Empty(t, repo.failures)
+}
+
+func TestProxyResolverObservabilityWriteDoesNotBlockStatusReporting(t *testing.T) {
+	t.Parallel()
+
+	block := make(chan struct{})
+	started := make(chan struct{}, 1)
+	cache := &proxyPoolMemberObservabilityCacheStub{setStarted: started, setBlock: block}
+	repo := &proxyResolverMemberRepoStub{members: []ProxyPoolMember{{ID: 1, ProxyID: 9, NormalizedURL: "socks5://ready.example:1080", Scheme: ProxyProtocolSOCKS5, Status: ProxyPoolMemberStatusActive, Enabled: true}}}
+	resolver := NewProxyResolverWithObservabilityCache(repo, nil, nil, cache)
+	t.Cleanup(resolver.Stop)
+	account := &Account{ID: 123, Proxy: &Proxy{ID: 9, Protocol: ProxyProtocolPool, PoolStrategy: PoolStrategyStickyAccount, PoolSwitchOnStatus: true}}
+
+	_, err := resolveProxyResolverURL(resolver, context.Background(), account, "https://api.openai.com/v1/responses")
+	require.NoError(t, err)
+	began := time.Now()
+	resolver.ReportUpstreamStatusForTarget(account, "https://api.openai.com/v1/responses", http.StatusTooManyRequests)
+	require.Less(t, time.Since(began), ProxyPoolMemberObservabilityOperationTimeout/2)
+	require.Eventually(t, func() bool { return len(started) == 1 }, time.Second, time.Millisecond)
+	close(block)
+}
+
+func TestProxyResolverObservabilityWriteDoesNotBlockSuccessRecording(t *testing.T) {
+	t.Parallel()
+
+	block := make(chan struct{})
+	started := make(chan struct{}, 1)
+	cache := &proxyPoolMemberObservabilityCacheStub{setStarted: started, setBlock: block}
+	repo := &proxyResolverMemberRepoStub{members: []ProxyPoolMember{{ID: 1, ProxyID: 9, Status: ProxyPoolMemberStatusActive, Enabled: true}}}
+	resolver := NewProxyResolverWithObservabilityCache(repo, nil, nil, cache)
+	t.Cleanup(resolver.Stop)
+
+	began := time.Now()
+	resolver.recordProxyPoolMemberSuccess(context.Background(), 9, 1)
+	require.Less(t, time.Since(began), ProxyPoolMemberObservabilityOperationTimeout/2)
+	require.Len(t, repo.successes, 1)
+	require.Eventually(t, func() bool { return len(started) == 1 }, time.Second, time.Millisecond)
+	close(block)
 }
 
 func TestProxyResolverPoolStickyAccountSelectsStableMember(t *testing.T) {
@@ -314,6 +595,27 @@ func TestProxyResolverAutoDisableOnFailureDefaultDoesNotRecord(t *testing.T) {
 	resolver.ReportUpstreamStatusForTarget(account, "https://api.openai.com/v1/responses", http.StatusTooManyRequests)
 
 	require.Empty(t, repo.failures)
+}
+
+func TestProxyResolverAssignmentCacheWithoutRequestLifecycleFallsBackToSelector(t *testing.T) {
+	repo := &proxyResolverMemberRepoStub{members: []ProxyPoolMember{
+		{ID: 7, ProxyID: 9, NormalizedURL: "http://pool-a.example:8080", Scheme: ProxyProtocolHTTP, Status: ProxyPoolMemberStatusActive, Enabled: true},
+		{ID: 8, ProxyID: 9, NormalizedURL: "http://pool-b.example:8080", Scheme: ProxyProtocolHTTP, Status: ProxyPoolMemberStatusActive, Enabled: true},
+	}}
+	resolver := NewProxyResolverWithAssignmentCache(repo, nil, newAdminAccountProxyPoolCache())
+	account := adminAccountProxyPoolAccount(123, 9, 1)
+
+	resolved, err := resolver.Resolve(context.Background(), ResolveProxyInput{
+		Proxy:      account.Proxy,
+		Account:    account,
+		AccountID:  account.ID,
+		TargetHost: "api.openai.com",
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, resolved)
+	require.False(t, resolved.assignment)
+	require.NotNil(t, resolved.MemberID)
 }
 
 func TestProxyResolverPoolSwitchConsumesFailedSelectionWhenAutoDisableOff(t *testing.T) {
@@ -704,7 +1006,58 @@ func TestProxyResolverResolveURLDoesNotHoldExplicitLease(t *testing.T) {
 	require.Equal(t, 0, resolver.Telemetry().MemberRuntime(9, 7).InUse)
 }
 
+func TestProxyPoolErrorOnlyAssignedMembersExhausted(t *testing.T) {
+	t.Parallel()
 
+	infrastructureErr := errors.New("redis lock release failed")
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "direct", err: ErrProxyPoolAssignedMembersExhausted, want: true},
+		{name: "ordinary wrapping", err: fmt.Errorf("resolve proxy: %w", ErrProxyPoolAssignedMembersExhausted), want: true},
+		{name: "single element join", err: errors.Join(ErrProxyPoolAssignedMembersExhausted), want: true},
+		{name: "wrapped single element join", err: fmt.Errorf("resolve proxy: %w", errors.Join(ErrProxyPoolAssignedMembersExhausted)), want: true},
+		{name: "joined infrastructure error", err: errors.Join(ErrProxyPoolAssignedMembersExhausted, infrastructureErr), want: false},
+		{name: "wrapped joined infrastructure error", err: fmt.Errorf("resolve proxy: %w", errors.Join(ErrProxyPoolAssignedMembersExhausted, infrastructureErr)), want: false},
+		{name: "unrelated", err: infrastructureErr, want: false},
+		{name: "nil", err: nil, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, proxyPoolErrorOnlyAssignedMembersExhausted(tt.err))
+		})
+	}
+}
+
+func TestProxyResolverRunWithProxyPoolFailoverReturnsInitialAssignmentExhaustion(t *testing.T) {
+	t.Parallel()
+
+	repo := &proxyResolverMemberRepoStub{}
+	resolver := NewProxyResolverWithAssignmentCache(repo, nil, newAdminAccountProxyPoolCache())
+	account := adminAccountProxyPoolAccount(123, 9, 1)
+	account.Proxy.PoolSwitchOnStatus = true
+	account.Proxy.PoolFailThreshold = 2
+	ctx := context.WithValue(context.Background(), ctxkey.RequestID, "initial-assignment-exhaustion")
+	attempts := 0
+
+	err := resolver.RunWithProxyPoolFailover(ctx, ProxyPoolFailoverInput{
+		Account:   account,
+		TargetURL: "https://firefly.test/v2/storage/image",
+		MaxTries:  2,
+		Do: func(attemptCtx context.Context) error {
+			attempts++
+			_, resolveErr := resolveProxyResolverURL(resolver, attemptCtx, account, "https://firefly.test/v2/storage/image")
+			return resolveErr
+		},
+	})
+
+	require.Equal(t, ErrProxyPoolAssignedMembersExhausted, err)
+	require.Equal(t, 1, attempts)
+	require.Empty(t, repo.failures)
+	require.Empty(t, resolver.Telemetry().Logs(account.Proxy.ID, 10))
+}
 
 func TestProxyResolverRunWithProxyPoolFailoverUsesRetryAfterFromFailoverHeaders(t *testing.T) {
 	t.Parallel()
@@ -928,4 +1281,90 @@ func TestProxyResolverCachesAvailableMembersAndSkipsLocallyCooledMember(t *testi
 	third, err := resolveProxyResolverURL(resolver, context.Background(), account, "https://api.openai.com/v1/responses")
 	require.NoError(t, err)
 	require.NotEqual(t, first, third)
+}
+
+func TestProxyResolverUsesAuthoritativeLongCooldownFromFailureRecorder(t *testing.T) {
+	t.Parallel()
+
+	repo := &proxyResolverMemberRepoStub{members: []ProxyPoolMember{{
+		ID: 7, ProxyID: 9, NormalizedURL: "socks5://a.example:1080", Scheme: ProxyProtocolSOCKS5,
+		Status: ProxyPoolMemberStatusActive, Enabled: true, ConsecutiveFailures: 2,
+	}}}
+	candidates := &proxyResolverCandidateSource{}
+	resolver := NewProxyResolver(repo).WithCandidateSource(candidates)
+	resolver.cache[9] = proxyPoolAvailableCacheEntry{members: append([]ProxyPoolMember(nil), repo.members...), loadedAt: time.Now()}
+	proxy := &Proxy{ID: 9, Protocol: ProxyProtocolPool, PoolFailThreshold: 3, PoolRecoverySeconds: 60}
+	started := time.Now()
+
+	disabledUntil, retryAfterSeconds := resolver.recordPoolMemberFailure(context.Background(), proxy, 7, http.StatusTooManyRequests, 0)
+
+	require.True(t, disabledUntil.After(started.Add(23*time.Hour+59*time.Minute)))
+	require.Equal(t, 60, retryAfterSeconds, "local 24h isolation must retain only the base retry-after")
+	require.Len(t, candidates.failures, 1)
+	require.Equal(t, disabledUntil, candidates.failures[0].Now)
+	require.Equal(t, disabledUntil, *resolver.cache[9].members[0].DisabledUntil)
+}
+
+func TestProxyResolverThresholdIsolationKeepsRetryAfterBeyond24Hours(t *testing.T) {
+	t.Parallel()
+
+	repo := &proxyResolverMemberRepoStub{members: []ProxyPoolMember{{
+		ID: 7, ProxyID: 9, Status: ProxyPoolMemberStatusActive, Enabled: true, ConsecutiveFailures: 2,
+	}}}
+	resolver := NewProxyResolver(repo)
+	proxy := &Proxy{ID: 9, Protocol: ProxyProtocolPool, PoolFailThreshold: 3, PoolRecoverySeconds: 60}
+	started := time.Now()
+
+	disabledUntil, cooldownSeconds := resolver.recordPoolMemberFailure(context.Background(), proxy, 7, http.StatusTooManyRequests, 48*time.Hour)
+
+	require.True(t, disabledUntil.After(started.Add(48*time.Hour-time.Second)))
+	require.Equal(t, int((48*time.Hour)/time.Second), cooldownSeconds)
+	require.Len(t, repo.failures, 1)
+	require.Equal(t, int((48*time.Hour)/time.Second), repo.failures[0].RecoverySeconds)
+}
+
+func TestProxyResolverFailureRecorderErrorKeepsLongRetryAfterFallback(t *testing.T) {
+	t.Parallel()
+
+	repo := &proxyResolverMemberRepoStub{
+		members:      []ProxyPoolMember{{ID: 7, ProxyID: 9, Status: ProxyPoolMemberStatusActive, Enabled: true}},
+		failureError: errors.New("database unavailable"),
+	}
+	candidates := &proxyResolverCandidateSource{}
+	resolver := NewProxyResolver(repo).WithCandidateSource(candidates)
+	resolver.cache[9] = proxyPoolAvailableCacheEntry{members: append([]ProxyPoolMember(nil), repo.members...), loadedAt: time.Now()}
+	proxy := &Proxy{ID: 9, Protocol: ProxyProtocolPool, PoolRecoverySeconds: 60}
+	started := time.Now()
+
+	disabledUntil, retryAfterSeconds := resolver.recordPoolMemberFailure(context.Background(), proxy, 7, http.StatusTooManyRequests, 2*time.Hour)
+
+	require.True(t, disabledUntil.After(started.Add(2*time.Hour-time.Second)))
+	require.Equal(t, 7200, retryAfterSeconds)
+	require.Equal(t, disabledUntil, *resolver.cache[9].members[0].DisabledUntil)
+	require.Len(t, candidates.failures, 1)
+	require.Equal(t, disabledUntil, candidates.failures[0].Now)
+}
+
+func TestProxyResolverSuccessClearsFailureRuntimeStateAndLocalCooldown(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 8, 29, 12, 0, 0, 0, time.UTC)
+	disabledUntil := now.Add(time.Hour)
+	repo := &proxyResolverMemberRepoStub{members: []ProxyPoolMember{{ID: 7, ProxyID: 9, Status: ProxyPoolMemberStatusActive, Enabled: true}}}
+	candidates := &proxyResolverCandidateSource{}
+	resolver := NewProxyResolver(repo).WithCandidateSource(candidates)
+	resolver.cache[9] = proxyPoolAvailableCacheEntry{members: []ProxyPoolMember{{ID: 7, ProxyID: 9, Status: ProxyPoolMemberStatusActive, Enabled: true, DisabledUntil: &disabledUntil}}, loadedAt: now}
+	resolver.telemetry.RecordEvent(ProxyPoolSwitchLogEntry{CreatedAt: now, PoolID: 9, MemberID: 7, EventType: ProxyPoolEventRateLimitSwitch, StatusCode: http.StatusTooManyRequests, DisabledUntil: disabledUntil})
+
+	resolver.recordProxyPoolMemberSuccess(context.Background(), 9, 7)
+
+	require.Len(t, repo.successes, 1)
+	require.Len(t, candidates.successes, 1)
+	require.Nil(t, resolver.cache[9].members[0].DisabledUntil)
+	state := resolver.telemetry.MemberRuntime(9, 7)
+	require.Zero(t, state.LastFailureAt)
+	require.Zero(t, state.LastStatusCode)
+	require.Empty(t, state.LastEventType)
+	require.Zero(t, state.LastDisabledUntil)
+	require.Len(t, resolver.telemetry.Logs(9, 10), 1, "success must not delete historical telemetry logs")
 }

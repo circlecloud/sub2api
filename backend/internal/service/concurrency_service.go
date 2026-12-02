@@ -525,7 +525,7 @@ func (s *ConcurrencyService) DecrementWaitCount(ctx context.Context, userID int6
 
 // IncrementAccountWaitCount increments the wait queue counter for an account.
 func (s *ConcurrencyService) IncrementAccountWaitCount(ctx context.Context, accountID int64, maxWait int) (bool, error) {
-	if s.cache == nil {
+	if s == nil || s.cache == nil {
 		return true, nil
 	}
 
@@ -537,9 +537,32 @@ func (s *ConcurrencyService) IncrementAccountWaitCount(ctx context.Context, acco
 	return result, nil
 }
 
+// AcquireAccountWaitQueueSlot enters the bounded account wait queue and returns
+// an idempotent release function only when the distributed counter was actually
+// incremented. Cache failures remain fail-open without a compensating decrement.
+func (s *ConcurrencyService) AcquireAccountWaitQueueSlot(ctx context.Context, accountID int64, maxWait int) (bool, func()) {
+	if s == nil || s.cache == nil {
+		return true, func() {}
+	}
+	allowed, err := s.cache.IncrementAccountWaitCount(ctx, accountID, maxWait)
+	if err != nil {
+		logger.LegacyPrintf("service.concurrency", "Warning: increment wait count failed for account %d: %v", accountID, err)
+		return true, func() {}
+	}
+	if !allowed {
+		return false, nil
+	}
+	var once sync.Once
+	return true, func() {
+		once.Do(func() {
+			s.DecrementAccountWaitCount(ctx, accountID)
+		})
+	}
+}
+
 // DecrementAccountWaitCount decrements the wait queue counter for an account.
 func (s *ConcurrencyService) DecrementAccountWaitCount(ctx context.Context, accountID int64) {
-	if s.cache == nil {
+	if s == nil || s.cache == nil {
 		return
 	}
 

@@ -3,6 +3,63 @@ package repository
 import (
 )
 
+func TestProxyPoolMemberRepositoryRecordProbeFailurePreservesConcurrentActive429Isolation(t *testing.T) {
+	t.Parallel()
+
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	now := time.Date(2026, 6, 29, 12, 0, 0, 0, time.UTC)
+	repo := &proxyPoolMemberRepository{db: db}
+	mock.ExpectExec(regexp.QuoteMeta(`
+		UPDATE proxy_pool_members
+		SET latency_ms = NULL,
+		    last_error = CASE
+		        WHEN last_error = 'upstream status 429' AND disabled_until > $4 THEN last_error
+		        ELSE $3
+		    END,
+		    last_checked_at = $4,
+		    disabled_until = CASE
+		        WHEN last_error = 'upstream status 429' AND disabled_until > $4 THEN disabled_until
+		        ELSE $4::timestamptz + ($5::text || ' seconds')::interval
+		    END
+		WHERE id = $1 AND proxy_id = $2 AND deleted_at IS NULL
+	`)).WithArgs(int64(101), int64(9), "probe timeout", now, 30).WillReturnResult(sqlmock.NewResult(0, 1))
+
+	err = repo.RecordProxyPoolMemberProbeFailure(context.Background(), service.ProxyPoolMemberProbeFailureInput{PoolID: 9, MemberID: 101, Error: "probe timeout", CooldownSeconds: 30, Now: now})
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestProxyPoolMemberRepositoryRecordProbeSuccessClearsExpired429WithoutResettingConsecutiveFailures(t *testing.T) {
+	t.Parallel()
+
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	now := time.Date(2026, 8, 29, 12, 0, 0, 0, time.UTC)
+	repo := &proxyPoolMemberRepository{db: db}
+	mock.ExpectExec(regexp.QuoteMeta(`
+		UPDATE proxy_pool_members
+		SET latency_ms = $3,
+		    last_error = CASE
+		        WHEN last_error = 'upstream status 429' AND disabled_until > $4 THEN last_error
+		        ELSE NULL
+		    END,
+		    last_checked_at = $4,
+		    disabled_until = CASE
+		        WHEN last_error = 'upstream status 429' AND disabled_until > $4 THEN disabled_until
+		        ELSE NULL
+		    END
+		WHERE id = $1 AND proxy_id = $2 AND deleted_at IS NULL
+	`)).WithArgs(int64(101), int64(9), 23, now).WillReturnResult(sqlmock.NewResult(0, 1))
+
+	err = repo.RecordProxyPoolMemberProbeSuccess(context.Background(), service.ProxyPoolMemberProbeSuccessInput{PoolID: 9, MemberID: 101, LatencyMs: 23, Now: now})
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
 
 func TestProxyPoolMemberRepositoryListPersistedReadyMembersFiltersAndSorts(t *testing.T) {
 	t.Parallel()
@@ -28,6 +85,105 @@ func TestProxyPoolMemberRepositoryListPersistedReadyMembersFiltersAndSorts(t *te
 	require.Equal(t, int64(102), members[1].ID)
 	require.NotNil(t, members[0].LatencyMs)
 	require.NotNil(t, members[0].LastCheckedAt)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestProxyPoolMemberRepositoryListCandidateProbeMembersSupportsExactAndExcludeIDs(t *testing.T) {
+	t.Parallel()
+
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	now := time.Date(2026, 9, 3, 12, 0, 0, 0, time.UTC)
+	repo := &proxyPoolMemberRepository{db: db}
+	mock.ExpectQuery(`SELECT id, proxy_id, raw_url.+FROM proxy_pool_members.+status = \$2.+enabled = true.+disabled_until IS NULL OR disabled_until <= \$3.+id = ANY\(\$4::bigint\[\]\).+NOT \(id = ANY\(\$5::bigint\[\]\)\).+ORDER BY last_checked_at ASC NULLS FIRST, sort_order ASC, id ASC.+LIMIT \$6`).
+		WithArgs(int64(9), service.ProxyPoolMemberStatusActive, now, sqlmock.AnyArg(), sqlmock.AnyArg(), 1).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "proxy_id", "raw_url", "normalized_url", "scheme", "name", "status", "enabled", "weight", "priority", "sort_order", "latency_ms", "last_error", "last_checked_at", "disabled_until", "success_count", "failure_count", "consecutive_failures", "created_at", "updated_at", "deleted_at"}).
+			AddRow(int64(101), int64(9), "socks5h://probe.example:1080", "socks5h://probe.example:1080", "socks5h", "probe", service.ProxyPoolMemberStatusActive, true, 1, 0, 1, nil, nil, nil, nil, int64(0), int64(0), 0, now, now, nil))
+
+	members, err := repo.ListCandidateProbeMembers(context.Background(), service.ProxyPoolCandidateProbeQuery{
+		PoolID: 9, Now: now, Limit: 1, MemberIDs: []int64{101, 102}, ExcludeMemberIDs: []int64{102},
+	})
+
+	require.NoError(t, err)
+	require.Len(t, members, 1)
+	require.Equal(t, int64(101), members[0].ID)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestProxyPoolMemberRepositoryRecordMemberFailureReturnsAuthoritativeCooldown(t *testing.T) {
+	t.Parallel()
+
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	now := time.Date(2026, 8, 29, 12, 0, 0, 0, time.UTC)
+	disabledUntil := now.Add(120 * time.Second)
+	repo := &proxyPoolMemberRepository{db: db}
+	mock.ExpectQuery(regexp.QuoteMeta(`
+		UPDATE proxy_pool_members
+		SET failure_count = failure_count + 1,
+		    consecutive_failures = CASE WHEN $7 = 429 THEN consecutive_failures + 1 ELSE 0 END,
+		    last_error = $3,
+		    last_checked_at = $4,
+		    disabled_until = CASE
+		        WHEN $7 = 429 AND consecutive_failures + 1 >= $5 THEN GREATEST(
+		            $4::timestamptz + INTERVAL '24 hours',
+		            $4::timestamptz + ($6::text || ' seconds')::interval
+		        )
+		        ELSE $4::timestamptz + ($6::text || ' seconds')::interval
+		    END
+		WHERE id = $1 AND proxy_id = $2 AND deleted_at IS NULL
+		RETURNING consecutive_failures, disabled_until
+	`)).
+		WithArgs(int64(11), int64(9), "upstream status 429", now, 3, 120, 429).
+		WillReturnRows(sqlmock.NewRows([]string{"consecutive_failures", "disabled_until"}).AddRow(2, disabledUntil))
+
+	result, err := repo.RecordProxyPoolMemberFailure(context.Background(), service.ProxyPoolMemberFailureInput{PoolID: 9, MemberID: 11, StatusCode: 429, Threshold: 3, RecoverySeconds: 120, Now: now})
+	require.NoError(t, err)
+	require.Equal(t, 2, result.ConsecutiveFailures)
+	require.Equal(t, disabledUntil, result.DisabledUntil)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestProxyPoolMemberRepositoryRecordMemberFailureKeepsRetryAfterBeyond24HoursAtThreshold(t *testing.T) {
+	t.Parallel()
+
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	now := time.Date(2026, 8, 29, 12, 0, 0, 0, time.UTC)
+	recoverySeconds := int((48 * time.Hour) / time.Second)
+	disabledUntil := now.Add(48 * time.Hour)
+	repo := &proxyPoolMemberRepository{db: db}
+	mock.ExpectQuery(regexp.QuoteMeta(`
+		UPDATE proxy_pool_members
+		SET failure_count = failure_count + 1,
+		    consecutive_failures = CASE WHEN $7 = 429 THEN consecutive_failures + 1 ELSE 0 END,
+		    last_error = $3,
+		    last_checked_at = $4,
+		    disabled_until = CASE
+		        WHEN $7 = 429 AND consecutive_failures + 1 >= $5 THEN GREATEST(
+		            $4::timestamptz + INTERVAL '24 hours',
+		            $4::timestamptz + ($6::text || ' seconds')::interval
+		        )
+		        ELSE $4::timestamptz + ($6::text || ' seconds')::interval
+		    END
+		WHERE id = $1 AND proxy_id = $2 AND deleted_at IS NULL
+		RETURNING consecutive_failures, disabled_until
+	`)).
+		WithArgs(int64(11), int64(9), "upstream status 429", now, 3, recoverySeconds, 429).
+		WillReturnRows(sqlmock.NewRows([]string{"consecutive_failures", "disabled_until"}).AddRow(3, disabledUntil))
+
+	result, err := repo.RecordProxyPoolMemberFailure(context.Background(), service.ProxyPoolMemberFailureInput{
+		PoolID: 9, MemberID: 11, StatusCode: 429, Threshold: 3, RecoverySeconds: recoverySeconds, Now: now,
+	})
+	require.NoError(t, err)
+	require.Equal(t, 3, result.ConsecutiveFailures)
+	require.Equal(t, disabledUntil, result.DisabledUntil)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
@@ -157,6 +313,29 @@ func TestProxyPoolMemberRepositoryListMembersByProxyIDPageUsesLimitOffset(t *tes
 	require.NoError(t, err)
 	require.Equal(t, int64(1), total)
 	require.Len(t, members, 1)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestProxyPoolMemberRepositoryEnabledFilterExcludesAwaitingProbe429(t *testing.T) {
+	t.Parallel()
+
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	now := time.Date(2026, 8, 29, 12, 0, 0, 0, time.UTC)
+	repo := &proxyPoolMemberRepository{db: db}
+	mock.ExpectQuery("SELECT COUNT\\(\\*\\).+status = \\$2.+enabled = true.+disabled_until IS NULL OR disabled_until <= \\$3.+last_error IS NULL").
+		WithArgs(int64(9), service.ProxyPoolMemberStatusActive, now).
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(int64(0)))
+	mock.ExpectQuery("FROM proxy_pool_members.+status = \\$2.+enabled = true.+disabled_until IS NULL OR disabled_until <= \\$3.+last_error IS NULL.+ORDER BY id ASC.+LIMIT \\$4 OFFSET \\$5").
+		WithArgs(int64(9), service.ProxyPoolMemberStatusActive, now, 20, int64(0)).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "proxy_id", "raw_url", "normalized_url", "scheme", "name", "status", "enabled", "weight", "priority", "sort_order", "latency_ms", "last_error", "last_checked_at", "disabled_until", "success_count", "failure_count", "consecutive_failures", "created_at", "updated_at", "deleted_at"}))
+
+	members, total, err := repo.ListMembersByProxyIDPage(context.Background(), service.ProxyPoolMemberPageQuery{PoolID: 9, Now: now, Page: 1, PageSize: 20, Status: service.ProxyPoolObservabilityStatusEnabled})
+	require.NoError(t, err)
+	require.Zero(t, total)
+	require.Empty(t, members)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
@@ -329,6 +508,39 @@ func TestProxyPoolMemberRepositoryListMembersByProxyIDPageDisabledIncludesExplic
 	_, _, err = repo.ListMembersByProxyIDPage(context.Background(), service.ProxyPoolMemberPageQuery{PoolID: 9, Now: now, Page: 1, PageSize: 20, Status: "disabled"})
 	require.NoError(t, err)
 	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestProxyPoolMemberRepositoryListMembersByProxyIDPageUnreachableIncludesProbeFailuresAndNonRateLimitCooldown(t *testing.T) {
+	t.Parallel()
+
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	now := time.Date(2026, 6, 29, 12, 0, 0, 0, time.UTC)
+	repo := &proxyPoolMemberRepository{db: db}
+	mock.ExpectQuery("SELECT COUNT\\(\\*\\).+FROM proxy_pool_members.+status = \\$2.+enabled = true.+last_error IS NOT NULL.+last_error != 'upstream status 429'.+disabled_until <= \\$3.+disabled_until > \\$3").
+		WithArgs(int64(9), service.ProxyPoolMemberStatusActive, now).
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(int64(0)))
+	mock.ExpectQuery("FROM proxy_pool_members WHERE proxy_id = \\$1 AND deleted_at IS NULL AND status = \\$2 AND enabled = true AND \\(\\(last_error IS NOT NULL AND \\(last_error != 'upstream status 429' OR disabled_until IS NULL OR disabled_until <= \\$3\\)\\) OR \\(disabled_until > \\$3 AND \\(last_error IS NULL OR last_error != 'upstream status 429'\\)\\)\\).+ORDER BY id ASC.+LIMIT \\$4 OFFSET \\$5").
+		WithArgs(int64(9), service.ProxyPoolMemberStatusActive, now, 20, 0).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "proxy_id", "raw_url", "normalized_url", "scheme", "name", "status", "enabled", "weight", "priority", "sort_order", "latency_ms", "last_error", "last_checked_at", "disabled_until", "success_count", "failure_count", "consecutive_failures", "created_at", "updated_at", "deleted_at"}))
+
+	_, _, err = repo.ListMembersByProxyIDPage(context.Background(), service.ProxyPoolMemberPageQuery{PoolID: 9, Now: now, Page: 1, PageSize: 20, Status: "unreachable"})
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestProxyPoolMemberPageOffsetClampsOverflow(t *testing.T) {
+	t.Parallel()
+
+	const maxInt64 = int64(^uint64(0) >> 1)
+	maxInt := int(^uint(0) >> 1)
+	offset := proxyPoolMemberPageOffset(maxInt, service.MaxProxyPoolObservabilityPageSize)
+	require.GreaterOrEqual(t, offset, int64(0))
+	if ^uint(0)>>63 == 1 {
+		require.Equal(t, maxInt64, offset)
+	}
 }
 
 func TestProxyPoolMemberRepositoryListMembersByProxyIDPageFallsBackInvalidSort(t *testing.T) {

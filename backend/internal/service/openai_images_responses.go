@@ -903,7 +903,11 @@ func openAIImagesUpstreamErrorFromHTTP(statusCode int, header http.Header, body 
 	param := strings.TrimSpace(gjson.GetBytes(body, "error.param").String())
 	message := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(body)))
 	if message == "" {
-		message = fmt.Sprintf("Upstream request failed (status %d)", statusCode)
+		if statusCode == http.StatusTooManyRequests {
+			message = "Upstream rate limit exceeded, please retry later"
+		} else {
+			message = fmt.Sprintf("Upstream request failed (status %d)", statusCode)
+		}
 	}
 	if errType == "" {
 		errType = openAIImagesErrorTypeForStatus(statusCode)

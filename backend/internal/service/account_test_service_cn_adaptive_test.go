@@ -288,5 +288,5 @@ func TestAccountTestService_AnthropicProtocol401MarksAccountError(t *testing.T) 
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "Anthropic endpoint returned 401")
 	repo := svc.accountRepo.(*openAIAccountTestRepo)
-	require.Equal(t, account.ID, repo.setErrorID)
+	require.Equal(t, account.ID, repo.errorID)
 }

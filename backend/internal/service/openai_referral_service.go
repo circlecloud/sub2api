@@ -106,19 +106,20 @@ func referralProgram(a *Account) string {
 	}
 }
 
-func (s *OpenAIQuotaService) referralCall(ctx context.Context, id int64, program string) (OpenAIReferralCall, error) {
+func (s *OpenAIQuotaService) referralCall(ctx context.Context, id int64, program string) (OpenAIReferralCall, func(), error) {
 	if s.referralClient == nil {
-		return OpenAIReferralCall{}, infraerrors.New(http.StatusServiceUnavailable, "OPENAI_REFERRAL_NOT_CONFIGURED", "referral service is unavailable")
+		return OpenAIReferralCall{}, func() {}, infraerrors.New(http.StatusServiceUnavailable, "OPENAI_REFERRAL_NOT_CONFIGURED", "referral service is unavailable")
 	}
-	token, accountID, proxy, fedRAMP, err := s.prepareUpstreamCall(ctx, id)
+	token, accountID, proxy, fedRAMP, release, err := s.prepareUpstreamCallWithLease(ctx, id)
 	if err != nil {
-		return OpenAIReferralCall{}, err
+		return OpenAIReferralCall{}, func() {}, err
 	}
 	headers, _, err := s.buildCodexQuotaHeaders(ctx, id, token, accountID, fedRAMP)
 	if err != nil {
-		return OpenAIReferralCall{}, infraerrors.New(http.StatusBadGateway, "OPENAI_REFERRAL_AUTH_ERROR", "failed to authenticate referral request")
+		release()
+		return OpenAIReferralCall{}, func() {}, infraerrors.New(http.StatusBadGateway, "OPENAI_REFERRAL_AUTH_ERROR", "failed to authenticate referral request")
 	}
-	return OpenAIReferralCall{ProxyURL: proxy, Headers: headers, ProgramID: program}, nil
+	return OpenAIReferralCall{ProxyURL: proxy, Headers: headers, ProgramID: program}, release, nil
 }
 
 func (s *OpenAIQuotaService) QueryReferralEligibility(ctx context.Context, id int64) (*OpenAIReferralEligibility, error) {
@@ -130,10 +131,11 @@ func (s *OpenAIQuotaService) QueryReferralEligibility(ctx context.Context, id in
 	callCtx, cancel := context.WithTimeout(ctx, openaiQuotaUpstreamTimeout)
 	defer cancel()
 	program := referralProgram(account)
-	call, err := s.referralCall(callCtx, id, program)
+	call, releaseProxy, err := s.referralCall(callCtx, id, program)
 	if err != nil {
 		return nil, err
 	}
+	defer releaseProxy()
 	result, err := s.referralClient.QueryEligibility(callCtx, call)
 	if err != nil {
 		return nil, err
@@ -189,10 +191,11 @@ func (s *OpenAIQuotaService) SendReferralInvite(ctx context.Context, id int64, i
 	}
 	callCtx, cancel := context.WithTimeout(ctx, openaiQuotaUpstreamTimeout)
 	defer cancel()
-	call, err := s.referralCall(callCtx, id, eligibility.ProgramID)
+	call, releaseProxy, err := s.referralCall(callCtx, id, eligibility.ProgramID)
 	if err != nil {
 		return nil, err
 	}
+	defer releaseProxy()
 	if err := s.referralClient.SendInvite(callCtx, call, email); err != nil {
 		return nil, err
 	}
