@@ -1328,9 +1328,106 @@ func codexUsagePercentExhausted(value *float64) bool {
 	return value != nil && !math.IsNaN(*value) && !math.IsInf(*value, 0) && *value >= 100
 }
 
+func codexRateLimitResetAtFromSnapshot(snapshot *OpenAICodexUsageSnapshot, fallbackNow time.Time) *time.Time {
+	if snapshot == nil {
+		return nil
+	}
+	normalized := snapshot.Normalize()
+	if normalized == nil {
+		return nil
+	}
+	baseTime := codexSnapshotBaseTime(snapshot, fallbackNow)
+	var latest *time.Time
+	consider := func(used *float64, absolute *time.Time, seconds *int) {
+		if !codexUsagePercentExhausted(used) {
+			return
+		}
+		var reset time.Time
+		if absolute != nil {
+			reset = *absolute
+		} else if seconds != nil {
+			reset = baseTime.Add(time.Duration(*seconds) * time.Second)
+		}
+		if reset.After(fallbackNow) && (latest == nil || reset.After(*latest)) {
+			latest = &reset
+		}
+	}
+	consider(normalized.Used7dPercent, normalized.Reset7dAt, normalized.Reset7dSeconds)
+	consider(normalized.Used5hPercent, normalized.Reset5hAt, normalized.Reset5hSeconds)
+	return latest
+}
+
+func codexRateLimitResetAtFromExtra(extra map[string]any, now time.Time) *time.Time {
+	if len(extra) == 0 {
+		return nil
+	}
+	var latest *time.Time
+	for _, window := range []string{"7d", "5h"} {
+		if progress := buildCodexUsageProgressFromExtra(extra, window, now); progress != nil && codexUsagePercentExhausted(&progress.Utilization) && progress.ResetsAt != nil && now.Before(*progress.ResetsAt) {
+			reset := progress.ResetsAt.UTC()
+			if latest == nil || reset.After(*latest) {
+				latest = &reset
+			}
+		}
+	}
+	return latest
+}
+
+// Apply only this observation's windows through ordinary account state. The
+// caller's account may be shared by WS turns, so repository writes do not mutate it.
+func projectOpenAICodexRateLimit(ctx context.Context, repo AccountRepository, account *Account, resetAt *time.Time, healthy bool) error {
+	if repo == nil || account == nil || account.ID <= 0 || !account.IsOpenAIOAuth() || isOpenAIBackendOnlyWebAccount(account) || account.IsShadow() || account.UpstreamProtocolOrDefault() == UpstreamProtocolExcel || account.QuotaDimensionOrDefault() == QuotaDimensionSpark {
+		return nil
+	}
+	// Credit-enabled Codex observations never create or clear account cooldowns.
+	if allowsOpenAICodexCredits(account) {
+		return nil
+	}
+	if resetAt != nil && resetAt.After(time.Now()) {
+		if account.RateLimitResetAt != nil && !resetAt.After(*account.RateLimitResetAt) {
+			return nil
+		}
+		return repo.SetRateLimited(ctx, account.ID, *resetAt)
+	}
+	if healthy && (account.RateLimitedAt != nil || account.RateLimitResetAt != nil) {
+		return repo.ClearRateLimit(ctx, account.ID)
+	}
+	return nil
+}
+
+func codexObservationRateLimitResetAt(account *Account, resetAt *time.Time) *time.Time {
+	if allowsOpenAICodexCredits(account) {
+		return nil
+	}
+	return resetAt
+}
 
 
-
+func projectOpenAIWhamUsage(ctx context.Context, repo AccountRepository, account *Account, usage *OpenAIQuotaUsage, updates map[string]any) (bool, error) {
+	if usage == nil || account == nil {
+		return false, nil
+	}
+	now := time.Now()
+	observed := openAIWhamUsageObservedAt(usage)
+	if scope := openAICodexCreditsScope(account); scope != "" {
+		if usage.creditsScope != scope || observed.IsZero() || observed.After(now) || now.Sub(observed) > openAIProbeCacheTTL {
+			return false, nil
+		}
+		var previous openAICreditsSnapshot
+		if raw, err := json.Marshal(account.Extra[openaiQuotaCreditsKey]); err == nil && json.Unmarshal(raw, &previous) == nil {
+			previousAt := time.Unix(previous.FetchedAt, 0)
+			if nano, err := strconv.ParseInt(previous.ObservedAtUnixNano, 10, 64); err == nil && nano > 0 {
+				previousAt = time.Unix(0, nano)
+			}
+			if previous.FetchedAt > 0 && observed.Before(previousAt) {
+				return false, nil
+			}
+		}
+	}
+	resetAt := codexObservationRateLimitResetAt(account, codexRateLimitResetAtFromExtra(updates, now))
+	err := projectOpenAICodexRateLimit(ctx, repo, account, resetAt, codexSnapshotProvesAvailable(updates))
+	return err == nil, err
+}
 
 func codexSnapshotUsageThrottleKey(snapshot *OpenAICodexUsageSnapshot) string {
 	if snapshot == nil {
@@ -1448,7 +1545,27 @@ func (s *OpenAIGatewayService) updateCodexUsageSnapshot(ctx context.Context, acc
 	if len(updates) == 0 {
 		return
 	}
-	if !s.getCodexSnapshotThrottle().Allow(accountID, now) {
+	account, err := s.accountRepo.GetByID(ctx, accountID)
+	if err != nil || account == nil || account.ID != accountID || (account.IsShadow() && !account.IsBasispointsExcelShadow()) {
+		return
+	}
+	owner, err := resolveExcelQuotaSnapshotAccount(ctx, s.accountRepo, account)
+	if err != nil || owner == nil {
+		return
+	}
+	if len(observed) > 0 {
+		actual := observed[0]
+		if actual == nil || actual.ID != owner.ID || openAICodexCreditsScopeForIdentity(actual.ID, actual.GetChatGPTAccountID(), actual.GetOpenAIAccessToken()) != openAICodexCreditsScopeForIdentity(owner.ID, owner.GetChatGPTAccountID(), owner.GetOpenAIAccessToken()) {
+			return // The response belongs to a previous owner or request identity.
+		}
+	}
+	accountID = owner.ID
+	resetAt := codexObservationRateLimitResetAt(owner, codexRateLimitResetAtFromSnapshot(snapshot, now))
+	if err := projectOpenAICodexRateLimit(ctx, s.accountRepo, owner, resetAt, false); err != nil {
+		logger.LegacyPrintf("service.openai", "codex quota rate limit persist failed: account=%d err=%v", accountID, err)
+		return
+	}
+	if !s.getCodexSnapshotThrottle().AllowWithKey(accountID, now, openAICodexCreditsScope(owner)+":"+codexSnapshotUsageThrottleKey(snapshot)) {
 		return
 	}
 
@@ -1466,7 +1583,74 @@ func (s *OpenAIGatewayService) UpdateCodexUsageSnapshotFromHeaders(ctx context.C
 		return
 	}
 	if snapshot := ParseCodexRateLimitHeaders(headers); snapshot != nil {
-		s.updateCodexUsageSnapshot(ctx, accountID, snapshot)
+		s.updateCodexUsageSnapshot(ctx, accountID, snapshot, observed...)
+	}
+}
+
+// ObserveCodexUsageHeaders observes the actual request identity before reading
+// its body. It affects subsequent admission, never the current response.
+func (s *OpenAIGatewayService) ObserveCodexUsageHeaders(ctx context.Context, account *Account, headers http.Header) {
+	if account == nil || !SupportsOpenAICodexCredits(account) {
+		return
+	}
+	if snapshot := ParseCodexRateLimitHeaders(headers); snapshot != nil {
+		s.updateCodexUsageSnapshot(ctx, account.ID, snapshot, account)
+	}
+}
+
+// Global Codex buckets govern the account; named model buckets do not.
+func (s *OpenAIGatewayService) observeCodexQuotaEvent(ctx context.Context, account *Account, payload []byte) {
+	if !SupportsOpenAICodexCredits(account) || !bytes.Contains(payload, []byte("codex.rate_limits")) {
+		return
+	}
+	type window struct {
+		UsedPercent   *float64 `json:"used_percent"`
+		WindowMinutes *int     `json:"window_minutes"`
+		ResetAt       *int64   `json:"reset_at"`
+	}
+	var event struct {
+		Type             string `json:"type"`
+		LimitID          string `json:"limit_id"`
+		MeteredLimitName string `json:"metered_limit_name"`
+		LimitName        string `json:"limit_name"`
+		RateLimits       struct {
+			LimitID   string  `json:"limit_id"`
+			Primary   *window `json:"primary"`
+			Secondary *window `json:"secondary"`
+		} `json:"rate_limits"`
+	}
+	if json.Unmarshal(payload, &event) != nil || event.Type != "codex.rate_limits" {
+		return
+	}
+	for _, id := range []string{event.MeteredLimitName, event.LimitName, event.LimitID, event.RateLimits.LimitID} {
+		id = strings.ToLower(strings.TrimSpace(id))
+		if id == "" {
+			continue
+		}
+		if id != "codex" {
+			return
+		}
+		break
+	}
+	if event.RateLimits.Primary == nil && event.RateLimits.Secondary == nil {
+		return
+	}
+	snapshot := &OpenAICodexUsageSnapshot{UpdatedAt: time.Now().Format(time.RFC3339Nano)}
+	if w := event.RateLimits.Primary; w != nil {
+		snapshot.PrimaryUsedPercent = validOpenAIWhamUsedPercent(w.UsedPercent)
+		snapshot.PrimaryWindowMinutes = w.WindowMinutes
+		if w.ResetAt != nil {
+			reset := time.Unix(*w.ResetAt, 0)
+			snapshot.PrimaryResetAt = &reset
+		}
+	}
+	if w := event.RateLimits.Secondary; w != nil {
+		snapshot.SecondaryUsedPercent = validOpenAIWhamUsedPercent(w.UsedPercent)
+		snapshot.SecondaryWindowMinutes = w.WindowMinutes
+		if w.ResetAt != nil {
+			reset := time.Unix(*w.ResetAt, 0)
+			snapshot.SecondaryResetAt = &reset
+		}
 	}
 }
 

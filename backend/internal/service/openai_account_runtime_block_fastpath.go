@@ -433,6 +433,15 @@ func (s *OpenAIGatewayService) markOpenAIOAuth429RateLimited(ctx context.Context
 	}
 	s.recordOpenAIOAuth429()
 	disposition, resetAt := classifyOpenAIOAuth429(headers, responseBody)
+	if allowsOpenAICodexCredits(account) {
+		balance := s.rateLimitService.refreshOpenAICodex429Balance(ctx, account)
+		if !balance.exhausted() {
+			// Plan reset headers do not describe credit exhaustion.
+			disposition, resetAt = openAIOAuth429Transient, nil
+		} else if disposition == openAIOAuth429Transient {
+			disposition = openAIOAuth429QuotaReset
+		}
+	}
 	if disposition == openAIOAuth429Transient && s.openAIOAuth429RetryWindowActive(account) {
 		return
 	}
@@ -462,6 +471,14 @@ func (s *OpenAIGatewayService) shouldRetryOpenAIOAuth429OnSameAccountWithRespons
 		return false
 	}
 	disposition, _ := classifyOpenAIOAuth429(headers, responseBody)
+	if allowsOpenAICodexCredits(account) {
+		if balance := openAICodex429BalanceForRequest(account, requestCtx); balance != nil {
+			if balance.exhausted() {
+				return false
+			}
+			disposition = openAIOAuth429Transient
+		}
+	}
 	if disposition != openAIOAuth429Transient {
 		return false
 	}

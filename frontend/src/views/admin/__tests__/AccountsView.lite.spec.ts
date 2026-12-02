@@ -808,6 +808,157 @@ describe('admin AccountsView lite account list', () => {
       expect(listWithEtag).not.toHaveBeenCalled()
     } finally { wrapper.unmount() }
   })
+  it('clears the Excel local assignment when a capacity snapshot explicitly returns null', async () => {
+    listAccounts.mockResolvedValue({ items: [{ ...listRow, parent_account_id: 7, upstream_protocol: 'excel', proxy_id: 9,
+      proxy_pool_assignment: { desired_count: 1, assigned_count: 1, available_count: 1, effective_concurrency: 3, status: 'ready',
+        proxy_concurrency_slots: [{ member_id: 9, current_concurrency: 2, max_concurrency: 3 }] } }], total: 1 })
+    const wrapper = mountView()
+    try {
+      await flushPromises()
+      const cell = wrapper.getComponent(AccountCapacityCell)
+      expect(cell.props('account').proxy_pool_assignment?.assigned_count).toBe(1)
+      cell.vm.$emit('merge-capacity', 42, { proxy_pool_assignment: null }, cell.props('snapshotScope'))
+      await flushPromises()
+      expect(cell.props('account').proxy_pool_assignment).toBeNull()
+      cell.vm.$emit('merge-capacity', 42, { current_concurrency: 2 }, cell.props('snapshotScope'))
+      await flushPromises()
+      expect(cell.props('account').proxy_pool_assignment).toBeNull()
+      expect(cell.props('account').proxy_id).toBe(9)
+    } finally { wrapper.unmount() }
+  })
+
+  it('rejects stale capacity scope and ignores account metadata in a runtime snapshot', async () => {
+    const wrapper = mountView()
+    try {
+      await flushPromises()
+      const cell = wrapper.getComponent(AccountCapacityCell)
+      const scope = cell.props('snapshotScope')
+      cell.vm.$emit('merge-capacity', 42, { current_concurrency: 1, name: 'wrong', extra: { injected: true } }, scope)
+      await flushPromises()
+      expect(cell.props('account').name).toBe(listRow.name)
+      expect(cell.props('account').extra).toEqual({})
+      expect(cell.props('account').current_concurrency).toBe(1)
+      listAccounts.mockImplementation(() => new Promise(() => {}))
+      wrapper.getComponent(Pagination).vm.$emit('update:page', 2)
+      await flushPromises()
+      cell.vm.$emit('merge-capacity', 42, { current_concurrency: 9 }, scope)
+      await flushPromises()
+      expect(cell.props('account').current_concurrency).toBe(1)
+    } finally { wrapper.unmount() }
+  })
+
+  const creditSnapshot = (count: number) => ({ available_count: count, credits: Array.from({ length: count }, () => ({ expires_at: '2099-01-01T00:00:00Z' })) })
+  const quotaFamily = () => {
+    const extra = { codex_reset_credit_snapshot: creditSnapshot(2), codex_credits_snapshot: { credits: { has_credits: true, unlimited: false, balance: '100' }, fetched_at: 1 } }
+    return [
+      { ...listRow, extra },
+      { ...listRow, id: 43, name: 'excel-a', parent_account_id: 42, upstream_protocol: 'excel', credentials: { model_mapping: { own: 'excel' } }, extra: { ...extra, routing: 'child-only' } },
+      { ...listRow, id: 44, name: 'excel-b', parent_account_id: 42, upstream_protocol: 'excel', extra },
+      { ...listRow, id: 45, name: 'spark', parent_account_id: 42, quota_dimension: 'spark', upstream_protocol: 'default', extra },
+      { ...listRow, id: 46, name: 'unrelated', extra }
+    ]
+  }
+
+  it.each([true, false])('mother reset updates its own row, account DTO=%s', async withAccount => {
+    const family = quotaFamily()
+    listAccounts.mockResolvedValue({ items: family, total: family.length, page: 1, page_size: 20, pages: 1 })
+    const wrapper = mountView(true, true, false)
+    try {
+      await flushPromises()
+      const cells = () => wrapper.findAllComponents(OpenAIQuotaResetCell)
+      expect(cells()).toHaveLength(family.length)
+      const beforeList = listAccounts.mock.calls.length
+      vi.mocked(refreshOpenAIQuota).mockResolvedValue({ fetched_at: 1, cache_persisted: true, credits_cache_persisted: true, rate_limit_reset_credits: creditSnapshot(2), credits: { has_credits: true, unlimited: false, balance: '100' } })
+      await cells()[1]!.get('[data-testid="quota-query"]').trigger('click')
+      await flushPromises()
+      const referral = cells()[1]!.getComponent(OpenAIReferralCell)
+      await referral.get('[data-testid="referral-open"]').trigger('click')
+      await referral.get('[data-testid="codex-credits"]').trigger('click')
+      await flushPromises()
+      getById.mockClear()
+      const projected = family.map(row => row.id === 42 ? { ...row, extra: { ...row.extra, codex_reset_credit_snapshot: creditSnapshot(0), codex_credits_snapshot: { credits: { has_credits: true, unlimited: false, balance: '90' }, fetched_at: 2 } } } : row)
+      vi.mocked(resetOpenAIQuota).mockResolvedValue({ code: 'success', windows_reset: 1, cache_refreshed: true, account_state_recovered: withAccount, quota: { fetched_at: 2, rate_limit_reset_credits: creditSnapshot(0) }, ...(withAccount ? { account: projected[0] } : { warning_code: 'account_state_refresh_failed' }) } as Awaited<ReturnType<typeof resetOpenAIQuota>>)
+      await cells()[0]!.get('[data-testid="quota-reset"]').trigger('click')
+      cells()[0]!.getComponent(ConfirmDialog).vm.$emit('confirm')
+      await flushPromises()
+      expect(resetOpenAIQuota).toHaveBeenCalledWith(42)
+      expect(cells()[0]!.get('[data-testid="quota-query"]').text()).toContain('count0')
+      for (const index of [1, 2, 3, 4]) expect(cells()[index]!.get('[data-testid="quota-query"]').text()).toContain('count2')
+      const excel = wrapper.findAllComponents(AccountUsageCell)[1]!.props('account')
+      expect(excel.name).toBe('excel-a')
+      expect(excel.upstream_protocol).toBe('excel')
+      expect(excel.credentials).toEqual(family[1]!.credentials)
+      expect(excel.extra?.routing).toBe('child-only')
+      expect(excel.extra?.codex_credits_snapshot?.credits?.balance).toBe('100')
+      expect(referral.get('[data-testid="codex-credits-value"]').text()).toContain('100')
+      expect(listAccounts).toHaveBeenCalledTimes(beforeList)
+      expect(getById).not.toHaveBeenCalled()
+      expect(cells()[0]!.emitted('account-updated')?.length ?? 0).toBe(withAccount ? 1 : 0)
+    } finally { wrapper.unmount() }
+  })
+
+  it('queries and updates only the current Excel card', async () => {
+    const family = quotaFamily()
+    listAccounts.mockResolvedValue({ items: family, total: family.length, page: 1, page_size: 20, pages: 1 })
+    const wrapper = mountView(true, true, false)
+    try {
+      await flushPromises()
+      const cells = wrapper.findAllComponents(OpenAIQuotaResetCell)
+      const calls = { list: listAccounts.mock.calls.length }
+      vi.mocked(refreshOpenAIQuota).mockResolvedValue({ fetched_at: 2, cache_persisted: true, credits_cache_persisted: true, rate_limit_reset_credits: creditSnapshot(1), credits: { has_credits: true, unlimited: false, balance: '80' } })
+      await cells[1]!.get('[data-testid="quota-query"]').trigger('click')
+      await flushPromises()
+      expect(refreshOpenAIQuota).toHaveBeenCalledTimes(1)
+      expect(refreshOpenAIQuota).toHaveBeenCalledWith(43)
+      expect(cells[1]!.get('[data-testid="quota-query"]').text()).toContain('count1')
+      for (const index of [0, 2, 3, 4]) expect(cells[index]!.get('[data-testid="quota-query"]').text()).toContain('count2')
+      expect(listAccounts).toHaveBeenCalledTimes(calls.list)
+      expect(resetOpenAIQuota).not.toHaveBeenCalled()
+      expect(getById).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
+  })
+
+  it('keeps a live Excel query and warning when reset-credit persistence fails', async () => {
+    const family = quotaFamily()
+    listAccounts.mockResolvedValue({ items: family, total: family.length, page: 1, page_size: 20, pages: 1 })
+    const wrapper = mountView(true, true, false)
+    try {
+      await flushPromises()
+      const cells = wrapper.findAllComponents(OpenAIQuotaResetCell)
+      vi.mocked(refreshOpenAIQuota).mockResolvedValue({ fetched_at: 2, cache_persisted: false, credits_cache_persisted: true, rate_limit_reset_credits: { available_count: 7 }, credits: { has_credits: true, unlimited: false, balance: '70' } })
+      await cells[1]!.get('[data-testid="quota-query"]').trigger('click')
+      await flushPromises()
+      expect(cells[1]!.get('[data-testid="quota-query"]').text()).toContain('count7')
+      expect(cells[0]!.get('[data-testid="quota-query"]').text()).toContain('count2')
+      expect(cells[1]!.props('account').extra?.codex_reset_credit_snapshot?.available_count).toBe(2)
+      expect(cells[0]!.props('account').extra?.codex_credits_snapshot?.credits?.balance).toBe('100')
+      expect(cells[1]!.text()).toContain('admin.accounts.openaiQuotaReset.refreshCachePersistFailed')
+      const usage = wrapper.findAllComponents(AccountUsageCell)[0]!
+      usage.vm.$emit('account-updated', { ...usage.props('account'), extra: { ...usage.props('account').extra, codex_reset_credit_snapshot: creditSnapshot(1) } })
+      await flushPromises()
+      expect(cells[1]!.get('[data-testid="quota-query"]').text()).toContain('count7')
+    } finally { wrapper.unmount() }
+  })
+
+  it('keeps an Excel live result when mother reset cache refresh fails', async () => {
+    const family = quotaFamily()
+    listAccounts.mockResolvedValue({ items: family, total: family.length, page: 1, page_size: 20, pages: 1 })
+    const wrapper = mountView(true, true, false)
+    try {
+      await flushPromises()
+      const cells = wrapper.findAllComponents(OpenAIQuotaResetCell)
+      vi.mocked(refreshOpenAIQuota).mockResolvedValue({ fetched_at: 2, cache_persisted: false, rate_limit_reset_credits: { available_count: 7 } })
+      await cells[1]!.get('[data-testid="quota-query"]').trigger('click')
+      await flushPromises()
+      vi.mocked(resetOpenAIQuota).mockResolvedValue({ code: 'success', windows_reset: 1, cache_refreshed: false, account_state_recovered: true, warning_code: 'reset_credit_cache_refresh_failed', account: { ...family[0], extra: { codex_reset_credit_snapshot: creditSnapshot(1) } } } as Awaited<ReturnType<typeof resetOpenAIQuota>>)
+      await cells[0]!.get('[data-testid="quota-reset"]').trigger('click')
+      cells[0]!.getComponent(ConfirmDialog).vm.$emit('confirm')
+      await flushPromises()
+      expect(cells[1]!.get('[data-testid="quota-query"]').text()).toContain('count7')
+      expect(cells[0]!.get('[data-testid="quota-query"]').text()).not.toMatch(/count\d/)
+    } finally { wrapper.unmount() }
+  })
+
   it('keeps lite=1 on the initial list request', async () => {
     const wrapper = mountView()
     await flushPromises()

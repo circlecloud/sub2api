@@ -109,10 +109,7 @@ type OpenAIRateLimitResetCredits struct {
 	Credits        []OpenAIRateLimitResetCreditDetail `json:"credits,omitempty"`
 }
 
-// OpenAICredits is the spendable Codex credit balance from /wham/usage.
-// It is separate from reset credits. Upstream represents the balance as a
-// nullable decimal string; keep that representation to preserve precision.
-// Source: Codex 41ece455b7fa, codex-backend-openapi-models/src/models/credit_status_details.rs.
+// OpenAICredits preserves the upstream decimal balance as a string.
 type OpenAICredits struct {
 	HasCredits bool    `json:"has_credits"`
 	Unlimited  bool    `json:"unlimited"`
@@ -122,6 +119,9 @@ type OpenAICredits struct {
 type openAICreditsSnapshot struct {
 	Credits   *OpenAICredits `json:"credits"`
 	FetchedAt int64          `json:"fetched_at"`
+	// Request-start ordering survives same-second observations and delayed responses.
+	// Encode nanoseconds as a string to preserve precision in JavaScript clients.
+	ObservedAtUnixNano string `json:"observed_at_unix_nano,omitempty"`
 }
 
 // OpenAIQuotaUsage is the typed projection of /wham/usage we expose to the UI.
@@ -221,6 +221,7 @@ func (s *OpenAIQuotaService) QueryUsage(ctx context.Context, accountID int64) (*
 	agentIdentity := s.isAgentIdentityAccount(ctx, accountID)
 
 	var payload OpenAIQuotaUsage
+	payload.creditsScope = openAICodexCreditsScopeForIdentity(ownerID, chatGPTAccountID, accessToken)
 	for recovered := false; ; {
 		quotaHeaders, expectedTaskID, headerErr := s.buildCodexQuotaHeaders(callCtx, accountID, accessToken, chatGPTAccountID, fedRAMP)
 		if headerErr != nil {
@@ -296,12 +297,34 @@ func (s *OpenAIQuotaService) CacheCreditsSnapshot(ctx context.Context, accountID
 		return err
 	}
 	if usage == nil {
-		return infraerrors.New(http.StatusBadGateway, "OPENAI_QUOTA_EMPTY_USAGE", "openai quota query returned an empty result")
+		return infraerrors.New(http.StatusBadGateway, "OPENAI_QUOTA_CREDITS_REFRESH_FAILED", "quota usage is missing")
 	}
-	if err := s.accountRepo.UpdateExtra(ctx, accountID, map[string]any{
-		openaiQuotaCreditsKey: openAICreditsSnapshot{Credits: usage.Credits, FetchedAt: usage.FetchedAt},
-	}); err != nil {
-		return infraerrors.New(http.StatusInternalServerError, "OPENAI_QUOTA_CACHE_WRITE_FAILED", "failed to cache Codex credits").WithCause(err)
+	ownerID, err := s.quotaSnapshotAccountID(ctx, accountID)
+	if err != nil {
+		return err
+	}
+	updates := make(map[string]any)
+	account, err := s.accountRepo.GetByID(ctx, ownerID)
+	if err != nil {
+		return err
+	}
+	if account != nil && (!account.IsShadow() || account.IsBasispointsExcelShadow()) {
+		if windows := buildOpenAIAutoResetUsageUpdates(usage, time.Now()); windows != nil {
+			updates = windows
+		}
+	}
+	updates[openaiQuotaCreditsKey] = openAICreditsSnapshot{Credits: usage.Credits, FetchedAt: usage.FetchedAt, ObservedAtUnixNano: usage.ObservedAtUnixNano}
+	updates[openAICodexCreditsScopeKey] = usage.creditsScope
+	projectionRepo := s.accountRepo
+	if adminaccess.RestrictedFromContext(ctx) != nil {
+		// Keep identity/order validation without allowing quota reads to write scheduler state.
+		projectionRepo = nil
+	}
+	if accepted, err := projectOpenAIWhamUsage(ctx, projectionRepo, account, usage, updates); err != nil || !accepted {
+		return err
+	}
+	if err := s.accountRepo.UpdateExtra(ctx, ownerID, updates); err != nil {
+		return infraerrors.New(http.StatusInternalServerError, "OPENAI_QUOTA_CACHE_WRITE_FAILED", "failed to cache credits").WithCause(err)
 	}
 	return nil
 }
@@ -314,17 +337,43 @@ func (s *OpenAIQuotaService) CachePostResetSnapshot(ctx context.Context, account
 	if usage == nil {
 		return s.cacheResetCreditsSnapshot(ctx, accountID, nil, nil)
 	}
-	updates := buildOpenAIAutoResetUsageUpdates(usage, time.Now())
-	if updates == nil {
-		updates = make(map[string]any)
+	ownerID, err := s.quotaSnapshotAccountID(ctx, accountID)
+	if err != nil {
+		return err
 	}
-	updates[openaiQuotaCreditsKey] = openAICreditsSnapshot{Credits: usage.Credits, FetchedAt: usage.FetchedAt}
-	return s.cacheResetCreditsSnapshot(
-		ctx,
-		accountID,
-		usage.RateLimitResetCredits,
-		updates,
-	)
+	account, err := s.accountRepo.GetByID(ctx, ownerID)
+	if err != nil {
+		return err
+	}
+	var updates map[string]any
+	if account != nil && (!account.IsShadow() || account.IsBasispointsExcelShadow()) {
+		updates = buildOpenAIAutoResetUsageUpdates(usage, time.Now())
+	}
+	if updates == nil {
+		updates = make(map[string]any, 1)
+	}
+	updates[openaiQuotaCreditsKey] = openAICreditsSnapshot{Credits: usage.Credits, FetchedAt: usage.FetchedAt, ObservedAtUnixNano: usage.ObservedAtUnixNano}
+	updates[openAICodexCreditsScopeKey] = usage.creditsScope
+	if accepted, err := projectOpenAIWhamUsage(ctx, s.accountRepo, account, usage, updates); err != nil || !accepted {
+		return err
+	}
+	// Persist the accepted usage even when reset-card details are unavailable.
+	credits := usage.RateLimitResetCredits
+	if credits == nil || credits.AvailableCount > 0 && len(credits.Credits) == 0 {
+		if err := s.accountRepo.UpdateExtra(ctx, ownerID, updates); err != nil {
+			return err
+		}
+		return s.cacheResetCreditsSnapshot(ctx, ownerID, credits, nil)
+	}
+	updates[openaiQuotaResetCreditsKey] = credits
+	if err := s.accountRepo.UpdateExtra(ctx, ownerID, updates); err != nil {
+		return infraerrors.New(
+			http.StatusInternalServerError,
+			"OPENAI_QUOTA_CACHE_WRITE_FAILED",
+			"failed to cache reset-credit details",
+		).WithCause(err)
+	}
+	return nil
 }
 
 func (s *OpenAIQuotaService) cacheResetCreditsSnapshot(ctx context.Context, accountID int64, credits *OpenAIRateLimitResetCredits, updates map[string]any) error {

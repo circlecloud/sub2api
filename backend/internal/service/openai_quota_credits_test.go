@@ -23,6 +23,7 @@ func TestQueryUsageCodexCredits(t *testing.T) {
 		{"hidden balance", `{"credits":{"has_credits":true,"unlimited":false}}`, `{"has_credits":true,"unlimited":false,"balance":null}`},
 		{"absent", `{}`, `null`},
 		{"null", `{"credits":null}`, `null`},
+		{"local observation metadata", `{"credits":null,"observed_at_unix_nano":"9999999999999999999"}`, `null`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			account := &Account{ID: 100, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive,
@@ -30,6 +31,7 @@ func TestQueryUsageCodexCredits(t *testing.T) {
 			repo := &stubQuotaAccountRepo{accounts: map[int64]*Account{100: account}}
 			tokens := &stubQuotaTokenCache{tokens: map[string]string{OpenAITokenCacheKey(account): "test-token"}}
 			var paths []string
+			receivedAt := make(chan time.Time, 1)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				paths = append(paths, r.URL.Path)
 				require.Equal(t, http.MethodGet, r.Method)
@@ -37,6 +39,7 @@ func TestQueryUsageCodexCredits(t *testing.T) {
 				require.Equal(t, "test-workspace", r.Header.Get("ChatGPT-Account-ID"))
 				w.Header().Set("Content-Type", "application/json")
 				if r.URL.Path == "/backend-api/wham/usage" {
+					receivedAt <- time.Now()
 					_, _ = w.Write([]byte(tc.body))
 					return
 				}
@@ -45,9 +48,14 @@ func TestQueryUsageCodexCredits(t *testing.T) {
 			}))
 			defer srv.Close()
 			svc := NewOpenAIQuotaService(repo, nil, NewOpenAITokenProvider(repo, tokens, nil), newQuotaRedirectingFactory(srv), nil)
+			beforeQuery := time.Now()
 			usage, err := svc.QueryUsage(context.Background(), 100)
 			require.NoError(t, err)
 			require.Positive(t, usage.FetchedAt)
+			observed, err := strconv.ParseInt(usage.ObservedAtUnixNano, 10, 64)
+			require.NoError(t, err)
+			require.GreaterOrEqual(t, observed, beforeQuery.UnixNano())
+			require.LessOrEqual(t, observed, (<-receivedAt).UnixNano(), "order by request start, not response arrival")
 			encoded, err := json.Marshal(usage.Credits)
 			require.NoError(t, err)
 			require.JSONEq(t, tc.want, string(encoded))
@@ -59,16 +67,19 @@ func TestQueryUsageCodexCredits(t *testing.T) {
 
 func TestCacheCodexCreditsSnapshot(t *testing.T) {
 	ctx := context.Background()
-	repo := &stubQuotaAccountRepo{}
+	parentID := int64(100)
+	repo := &stubQuotaAccountRepo{accounts: map[int64]*Account{
+		200: {ID: 200, Platform: PlatformOpenAI, Type: AccountTypeOAuth, ParentAccountID: &parentID, QuotaDimension: QuotaDimensionSpark},
+	}}
 	svc := &OpenAIQuotaService{accountRepo: repo}
 	balance := "1200.50"
-	usage := &OpenAIQuotaUsage{FetchedAt: 123, Credits: &OpenAICredits{HasCredits: true, Balance: &balance}}
+	usage := &OpenAIQuotaUsage{FetchedAt: 123, ObservedAtUnixNano: "123000000001", Credits: &OpenAICredits{HasCredits: true, Balance: &balance}}
 
 	// No reset-card details are required to persist the balance on the queried row.
 	require.NoError(t, svc.CacheCreditsSnapshot(ctx, 200, usage))
 	encoded, err := json.Marshal(repo.extraUpdates[200][openaiQuotaCreditsKey])
 	require.NoError(t, err)
-	require.JSONEq(t, `{"credits":{"has_credits":true,"unlimited":false,"balance":"1200.50"},"fetched_at":123}`, string(encoded))
+	require.JSONEq(t, `{"credits":{"has_credits":true,"unlimited":false,"balance":"1200.50"},"fetched_at":123,"observed_at_unix_nano":"123000000001"}`, string(encoded))
 	require.NotContains(t, repo.extraUpdates, int64(100), "a shadow row must not overwrite its parent")
 	require.NotContains(t, repo.extraUpdates[200], openaiQuotaResetCreditsKey)
 

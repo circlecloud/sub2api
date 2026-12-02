@@ -10003,6 +10003,284 @@ func TestExcelSchedulerParentAndChildIndependentConcurrency(t *testing.T) {
 	}
 }
 
+func newOpenAIQuotaSchedulerTestAccount(id int64, exhausted bool) Account {
+	account := codexCreditsTestAccount(time.Now())
+	account.ID = id
+	account.Concurrency = 1
+	account.Credentials["refresh_token"] = "quota-scheduler-refresh"
+	account.Extra["codex_7d_used_percent"] = 20.0
+	if !exhausted {
+		account.Extra["codex_5h_used_percent"] = 20.0
+	}
+	account.Extra["auto_pause_5h_disabled"] = true
+	account.Extra["auto_pause_7d_disabled"] = true
+	account.Extra["openai_oauth_responses_websockets_v2_enabled"] = true
+	bindOpenAICodexCreditsSnapshot(account, account.Extra)
+	return *account
+}
+
+func newOpenAIQuotaSchedulerTestService(accounts []Account, concurrencyCache ConcurrencyCache) *OpenAIGatewayService {
+	return &OpenAIGatewayService{
+		accountRepo: schedulerTestOpenAIAccountRepo{accounts: accounts},
+		cache:       &schedulerTestGatewayCache{}, cfg: newSchedulerTestOpenAIWSV2Config(),
+		rateLimitService:   newOpenAIAdvancedSchedulerRateLimitService("true"),
+		concurrencyService: NewConcurrencyService(concurrencyCache),
+	}
+}
+
+func TestOpenAIAccountScheduler_QuotaBeforeCredits(t *testing.T) {
+	for _, tc := range []struct {
+		name                                                    string
+		advancedOff, warm, ordinaryIneligible, ordinaryExcluded bool
+	}{
+		{name: "ordinary quota beats priority"},
+		{name: "advanced scheduler disabled", advancedOff: true},
+		{name: "credits ready in warm bucket", warm: true},
+		{name: "unhealthy ordinary permits credits", ordinaryIneligible: true},
+		{name: "request exclusion permits credits", ordinaryExcluded: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetOpenAIAdvancedSchedulerSettingCacheForTest()
+			ordinary, credits := newOpenAIQuotaSchedulerTestAccount(71001, false), newOpenAIQuotaSchedulerTestAccount(71002, true)
+			ordinary.Priority, credits.Priority = 100, 0
+			if tc.ordinaryIneligible {
+				until := time.Now().Add(time.Hour)
+				ordinary.TempUnschedulableUntil = &until
+			}
+			var excluded map[int64]struct{}
+			if tc.ordinaryExcluded {
+				excluded = map[int64]struct{}{ordinary.ID: {}}
+			}
+			accounts := []Account{ordinary, credits}
+			cache := schedulerTestConcurrencyCache{}
+			svc := newOpenAIQuotaSchedulerTestService(accounts, cache)
+			if tc.advancedOff {
+				svc.rateLimitService = newOpenAIAdvancedSchedulerRateLimitService("false")
+			}
+			if tc.warm {
+				svc.cfg = newOpenAIWarmPoolTestConfig()
+				svc.cfg.Gateway.OpenAIWS.AccountWarmPool.BucketTargetSize = 1
+				svc.openaiWarmPool = newOpenAIAccountWarmPoolService(svc)
+				pool := svc.getOpenAIWarmPool()
+				t.Cleanup(pool.Stop)
+				now := time.Now()
+				pool.accountState(ordinary.ID).finishSuccess(now, pool.config().GlobalEntryTTL)
+				pool.accountState(credits.ID).finishSuccess(now, pool.config().GlobalEntryTTL)
+				require.True(t, pool.bucketState(0).promote(credits.ID, now, pool.config().BucketEntryTTL))
+			}
+			selection, decision, err := svc.SelectAccountWithScheduler(context.Background(), nil, "", "", "gpt-5.1", excluded, OpenAIUpstreamTransportAny, false)
+			require.NoError(t, err)
+			require.NotNil(t, selection)
+			want := ordinary.ID
+			if tc.ordinaryIneligible || tc.ordinaryExcluded {
+				want = credits.ID
+			}
+			require.Equal(t, want, selection.Account.ID)
+			if tc.warm {
+				require.True(t, decision.WarmPoolTried)
+			}
+			releaseOpenAIAccountSelection(selection)
+		})
+	}
+}
+
+func TestOpenAIAccountScheduler_QuotaBusyKeepsCreditsFallbackClosed(t *testing.T) {
+	for _, mode := range []string{"free selection", "sticky switch", "sticky queue escape"} {
+		t.Run(mode, func(t *testing.T) {
+			resetOpenAIAdvancedSchedulerSettingCacheForTest()
+			ordinary, credits := newOpenAIQuotaSchedulerTestAccount(71101, false), newOpenAIQuotaSchedulerTestAccount(71102, true)
+			acquired := []int64{}
+			svc := newOpenAIQuotaSchedulerTestService([]Account{ordinary, credits}, schedulerTestConcurrencyCache{
+				acquireResults: map[int64]bool{ordinary.ID: false, credits.ID: true},
+				acquiredIDs:    &acquired, waitCounts: map[int64]int{ordinary.ID: 999},
+				loadMap: map[int64]*AccountLoadInfo{ordinary.ID: {AccountID: ordinary.ID, LoadRate: 100, CurrentConcurrency: 1}},
+			})
+			session := ""
+			if mode != "free selection" {
+				session = "quota-busy-sticky"
+				svc.cache = &schedulerTestGatewayCache{sessionBindings: map[string]int64{"openai:" + session: ordinary.ID}}
+				svc.cfg.Gateway.OpenAIWS.StickySessionNoSlotAction = OpenAIStickySessionNoSlotActionSwitchAccount
+			}
+			if mode == "sticky queue escape" {
+				svc.cfg.Gateway.OpenAIWS.StickySessionNoSlotAction = OpenAIStickySessionNoSlotActionWait
+				svc.cfg.Gateway.OpenAIScheduler.StickyEscapeEnabled = true
+				svc.cfg.Gateway.Scheduling.StickySessionMaxWaiting = 1
+			}
+			selection, _, err := svc.SelectAccountWithScheduler(context.Background(), nil, "", session, "gpt-5.1", nil, OpenAIUpstreamTransportAny, false)
+			if mode == "sticky queue escape" {
+				require.ErrorIs(t, err, ErrNoAvailableAccounts)
+				require.Nil(t, selection)
+			} else {
+				require.NoError(t, err)
+				require.NotNil(t, selection)
+				require.Equal(t, ordinary.ID, selection.Account.ID)
+				require.False(t, selection.Acquired)
+				require.NotNil(t, selection.WaitPlan)
+			}
+			require.NotContains(t, acquired, credits.ID)
+		})
+	}
+}
+
+func TestOpenAIAccountScheduler_QuotaContinuationCredits(t *testing.T) {
+	for _, tc := range []struct {
+		name                                            string
+		exhausted, allowed, previous, movable, weighted bool
+		wantOriginal, wantFailure, repeatPrevious       bool
+	}{
+		{name: "ordinary session ignores disabled credits", wantOriginal: true},
+		{name: "exhausted session uses valid credits", exhausted: true, allowed: true, wantOriginal: true},
+		{name: "disabled credits switches session", exhausted: true},
+		{name: "previous uses valid credits", exhausted: true, allowed: true, previous: true, wantOriginal: true},
+		{name: "unmovable previous fails safely", exhausted: true, previous: true, wantFailure: true},
+		{name: "unmovable previous retains exhausted binding across requests", exhausted: true, previous: true, wantFailure: true, repeatPrevious: true},
+		{name: "movable previous selects ordinary", exhausted: true, previous: true, movable: true},
+		{name: "weighted existing binding uses credits", exhausted: true, allowed: true, weighted: true, wantOriginal: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetOpenAIAdvancedSchedulerSettingCacheForTest()
+			bound, ordinary := newOpenAIQuotaSchedulerTestAccount(71201, tc.exhausted), newOpenAIQuotaSchedulerTestAccount(71202, false)
+			bound.Extra[OpenAIAllowCreditsExtraKey] = tc.allowed
+			if tc.repeatPrevious {
+				until := time.Now().Add(time.Hour)
+				bound.RateLimitResetAt = &until
+			}
+			cache := schedulerTestConcurrencyCache{}
+			if tc.weighted {
+				cache.acquireResults = map[int64]bool{ordinary.ID: false}
+			}
+			svc := newOpenAIQuotaSchedulerTestService([]Account{bound, ordinary}, cache)
+			if tc.weighted {
+				svc.rateLimitService = newOpenAIAdvancedSchedulerRateLimitService("true", "true")
+			}
+			ctx := context.Background()
+			previous, session := "", "quota-continuation"
+			if tc.previous {
+				previous, session = "resp_quota_continuation", ""
+				require.NoError(t, svc.getOpenAIWSStateStore().BindResponseAccount(ctx, 0, previous, bound.ID, time.Hour))
+			} else {
+				svc.cache = &schedulerTestGatewayCache{sessionBindings: map[string]int64{"openai:" + session: bound.ID}}
+			}
+			selectAccount := func() (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
+				return svc.SelectAccountWithSchedulerForCapability(ctx, nil, previous, session, "gpt-5.1", nil,
+					OpenAIUpstreamTransportAny, OpenAIEndpointCapabilityResponses, false, tc.movable, true, PlatformOpenAI)
+			}
+			selection, _, err := selectAccount()
+			if tc.wantFailure {
+				require.ErrorIs(t, err, ErrNoAvailableAccounts)
+				require.Nil(t, selection)
+				if tc.repeatPrevious {
+					boundID, lookupErr := svc.getOpenAIWSStateStore().GetResponseAccount(ctx, 0, previous)
+					require.NoError(t, lookupErr)
+					require.Equal(t, bound.ID, boundID)
+					selection, decision, repeatErr := selectAccount()
+					require.ErrorIs(t, repeatErr, ErrNoAvailableAccounts)
+					require.Nil(t, selection)
+					require.Equal(t, openAIAccountScheduleLayerPreviousResponse, decision.Layer)
+					boundID, lookupErr = svc.getOpenAIWSStateStore().GetResponseAccount(ctx, 0, previous)
+					require.NoError(t, lookupErr)
+					require.Equal(t, bound.ID, boundID)
+				}
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, selection)
+			want := ordinary.ID
+			if tc.wantOriginal {
+				want = bound.ID
+			}
+			require.Equal(t, want, selection.Account.ID)
+			releaseOpenAIAccountSelection(selection)
+		})
+	}
+}
+
+func TestOpenAIAccountScheduler_QuotaCreditsFinalAdmission(t *testing.T) {
+	for _, observation := range []string{"positive balance", "zero", "unknown"} {
+		t.Run(observation, func(t *testing.T) {
+			resetOpenAIAdvancedSchedulerSettingCacheForTest()
+			credits := newOpenAIQuotaSchedulerTestAccount(71301, true)
+			switch observation {
+			case "positive balance":
+				credits.Extra[openaiQuotaCreditsKey] = openAICreditsSnapshot{Credits: codexCreditsTestBalance("2.5"), FetchedAt: time.Now().Add(-24 * time.Hour).Unix()}
+				credits.Extra[openAICodexCreditsScopeKey] = "other-account"
+			case "zero":
+				credits.Extra[openaiQuotaCreditsKey] = openAICreditsSnapshot{Credits: codexCreditsTestBalance("0")}
+			case "unknown":
+				credits.Extra[openaiQuotaCreditsKey] = openAICreditsSnapshot{Credits: &OpenAICredits{HasCredits: true}}
+			}
+			acquired, released := []int64{}, []int64{}
+			svc := newOpenAIQuotaSchedulerTestService([]Account{credits}, schedulerTestConcurrencyCache{acquiredIDs: &acquired, releasedIDs: &released})
+			selection, _, err := svc.SelectAccountWithScheduler(context.Background(), nil, "", "", "gpt-5.1", nil, OpenAIUpstreamTransportAny, false)
+			if observation == "zero" || observation == "unknown" {
+				require.ErrorIs(t, err, ErrNoAvailableAccounts)
+				require.Nil(t, selection)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, credits.ID, selection.Account.ID)
+				releaseOpenAIAccountSelection(selection)
+			}
+			require.NotEmpty(t, acquired)
+			require.Equal(t, acquired, released)
+		})
+	}
+
+	t.Run("final DB change preserves quota tier and releases slot", func(t *testing.T) {
+		resetOpenAIAdvancedSchedulerSettingCacheForTest()
+		stale, latest := newOpenAIQuotaSchedulerTestAccount(71311, false), newOpenAIQuotaSchedulerTestAccount(71311, true)
+		acquired, released := []int64{}, []int64{}
+		loadBatchCalls := 0
+		svc := newOpenAIQuotaSchedulerTestService([]Account{latest}, schedulerTestConcurrencyCache{
+			acquiredIDs: &acquired, releasedIDs: &released, loadBatchCalls: &loadBatchCalls,
+		})
+		svc.schedulerSnapshot = &SchedulerSnapshotService{cache: &openAISnapshotCacheStub{
+			snapshotHit: true, snapshotAccounts: []*Account{&stale}, accountsByID: map[int64]*Account{stale.ID: &stale},
+		}}
+		selection, decision, err := svc.SelectAccountWithScheduler(context.Background(), nil, "", "", "gpt-5.1", nil, OpenAIUpstreamTransportAny, false)
+		require.ErrorIs(t, err, ErrNoAvailableAccounts)
+		require.Nil(t, selection)
+		// The existing fresh-load retry probes the same snapshot candidate twice;
+		// both final checks reject it, then DB fallback filters its credits tier.
+		require.Equal(t, 2, loadBatchCalls)
+		require.Equal(t, []int64{stale.ID, stale.ID}, acquired)
+		require.Equal(t, acquired, released)
+		require.Contains(t, decision.FailureDetail, "codex_credits_fallback=1")
+		require.Contains(t, decision.FailureDetail, "db_fallback_attempted=true")
+	})
+
+	t.Run("wait validator retains free selection tier after session bind", func(t *testing.T) {
+		resetOpenAIAdvancedSchedulerSettingCacheForTest()
+		ordinary := newOpenAIQuotaSchedulerTestAccount(71321, false)
+		accounts := []Account{ordinary}
+		svc := newOpenAIQuotaSchedulerTestService(accounts, schedulerTestConcurrencyCache{acquireResults: map[int64]bool{ordinary.ID: false}})
+		ctx := context.Background()
+		selection, _, err := svc.SelectAccountWithScheduler(ctx, nil, "", "new-quota-session", "gpt-5.1", nil, OpenAIUpstreamTransportAny, false)
+		require.NoError(t, err)
+		require.NotNil(t, selection.WaitPlan)
+		require.NoError(t, selection.WaitPlan.ValidateAccountForWait(ctx))
+		require.NoError(t, svc.BindStickySession(ctx, nil, "new-quota-session", ordinary.ID))
+		accounts[0].Extra["codex_5h_used_percent"] = 100.0
+		require.Error(t, selection.WaitPlan.ValidateAccountForWait(ctx))
+	})
+
+	t.Run("continuation wait validates current credits", func(t *testing.T) {
+		resetOpenAIAdvancedSchedulerSettingCacheForTest()
+		credits := newOpenAIQuotaSchedulerTestAccount(71331, true)
+		accounts := []Account{credits}
+		svc := newOpenAIQuotaSchedulerTestService(accounts, schedulerTestConcurrencyCache{acquireResults: map[int64]bool{credits.ID: false}})
+		svc.cache = &schedulerTestGatewayCache{sessionBindings: map[string]int64{"openai:credit-wait": credits.ID}}
+		svc.cfg.Gateway.OpenAIWS.StickySessionNoSlotAction = OpenAIStickySessionNoSlotActionWait
+		svc.cfg.Gateway.Scheduling.StickySessionMaxWaiting = 1
+		ctx := context.Background()
+		selection, _, err := svc.SelectAccountWithScheduler(ctx, nil, "", "credit-wait", "gpt-5.1", nil, OpenAIUpstreamTransportAny, false)
+		require.NoError(t, err)
+		require.NotNil(t, selection.WaitPlan)
+		require.NoError(t, selection.WaitPlan.ValidateAccountForWait(ctx))
+		accounts[0].Extra[openaiQuotaCreditsKey] = openAICreditsSnapshot{Credits: codexCreditsTestBalance("0")}
+		require.Error(t, selection.WaitPlan.ValidateAccountForWait(ctx))
+	})
+}
+
 func TestOpenAIGatewayService_SelectAccountWithScheduler_LegacyAccountModelRouteDBRecheckFailsOverToOwner(t *testing.T) {
 	resetOpenAIAdvancedSchedulerSettingCacheForTest()
 

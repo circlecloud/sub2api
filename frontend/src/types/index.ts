@@ -1656,6 +1656,7 @@ export interface Account {
       observed_at_unix_nano?: string
     } | null
     codex_referral_snapshot?: import('./openaiReferrals').OpenAIReferralEligibility | null
+    openai_allow_credits?: boolean
     auto_reset_credit_enabled?: boolean
     auto_reset_credit_5h_threshold?: number
     auto_reset_credit_7d_threshold?: number
@@ -1886,7 +1887,14 @@ export interface KiroCreditUsage {
   overage_status?: string
 }
 
+export interface OpenAICreditsSnapshot {
+  credits?: { has_credits: boolean; unlimited: boolean; balance: string | null } | null
+  fetched_at: number
+  observed_at_unix_nano?: string
+}
+
 export interface AccountUsageInfo {
+  openai_credits_snapshot?: OpenAICreditsSnapshot | null
   firefly_adobe?: FireFlyAdobeUsage | null
   source?: 'passive' | 'active'
   update_method?: 'usage' | 'response'

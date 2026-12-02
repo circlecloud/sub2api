@@ -125,6 +125,80 @@ func TestScopedAdminBatchRejectsWholeRequestBeforeData(t *testing.T) {
 	}
 }
 
+func TestScopedAdminQuotaReadCachesWithoutSchedulingProjection(t *testing.T) {
+	for _, restricted := range []bool{false, true} {
+		for _, used := range []float64{25, 100} {
+			t.Run(fmt.Sprintf("restricted=%t/used=%.0f", restricted, used), func(t *testing.T) {
+				now := time.Now().UTC()
+				reset := now.Add(time.Hour)
+				account := codexAdmissionTestAccount(t, 1)
+				account.GroupIDs = []int64{1}
+				if used < 100 {
+					account.RateLimitedAt, account.RateLimitResetAt = &now, &reset
+				}
+				repo := newCodexQuotaStateRepo(account)
+				svc := &OpenAIQuotaService{accountRepo: repo}
+				balance := "12.50"
+				usage := &OpenAIQuotaUsage{
+					FetchedAt: now.Unix(), ObservedAtUnixNano: fmt.Sprint(now.UnixNano()),
+					creditsScope: openAICodexCreditsScope(account),
+					Credits:      &OpenAICredits{HasCredits: true, Balance: &balance},
+					RateLimit: &OpenAIRateLimit{PrimaryWindow: &OpenAIRateLimitWindow{
+						UsedPercent: used, LimitWindowSeconds: 18000, ResetAt: reset.Unix(),
+					}},
+				}
+				ctx := context.Background()
+				if restricted {
+					ctx = scopedStatisticsServiceContext("openai.quota.read")
+				}
+				require.NoError(t, svc.CacheCreditsSnapshot(ctx, account.ID, usage))
+				current, err := repo.GetByID(ctx, account.ID)
+				require.NoError(t, err)
+				require.Equal(t, 1, repo.extraWrites)
+				require.Equal(t, used, current.Extra["codex_5h_used_percent"])
+				require.Equal(t, openAICreditsSnapshot{Credits: usage.Credits, FetchedAt: usage.FetchedAt, ObservedAtUnixNano: usage.ObservedAtUnixNano}, current.Extra[openaiQuotaCreditsKey])
+				if restricted {
+					require.Zero(t, repo.sets)
+					require.Zero(t, repo.clears)
+					require.Equal(t, account.RateLimitedAt, current.RateLimitedAt)
+					require.Equal(t, account.RateLimitResetAt, current.RateLimitResetAt)
+				} else if used < 100 {
+					require.Equal(t, 1, repo.clears)
+					require.Zero(t, repo.sets)
+				} else {
+					require.Equal(t, 1, repo.sets)
+					require.Zero(t, repo.clears)
+				}
+			})
+		}
+	}
+}
+
+func TestScopedAdminQuotaReadPreservesObservationValidation(t *testing.T) {
+	for _, rejection := range []string{"identity", "older observation"} {
+		t.Run(rejection, func(t *testing.T) {
+			account := codexAdmissionTestAccount(t, 1)
+			account.GroupIDs = []int64{1}
+			observed := time.Now().Add(-2 * time.Second).Truncate(time.Second).Add(2 * time.Millisecond)
+			account.Extra[openaiQuotaCreditsKey] = openAICreditsSnapshot{FetchedAt: observed.Unix(), ObservedAtUnixNano: fmt.Sprint(observed.UnixNano())}
+			usage := &OpenAIQuotaUsage{
+				FetchedAt: observed.Unix(), ObservedAtUnixNano: fmt.Sprint(observed.Add(-time.Millisecond).UnixNano()),
+				creditsScope: openAICodexCreditsScope(account),
+			}
+			if rejection == "identity" {
+				usage.creditsScope = "different-identity"
+				usage.ObservedAtUnixNano = fmt.Sprint(observed.Add(time.Millisecond).UnixNano())
+			}
+			repo := newCodexQuotaStateRepo(account)
+			svc := &OpenAIQuotaService{accountRepo: repo}
+			require.NoError(t, svc.CacheCreditsSnapshot(scopedStatisticsServiceContext("openai.quota.read"), account.ID, usage))
+			require.Zero(t, repo.extraWrites)
+			require.Zero(t, repo.sets)
+			require.Zero(t, repo.clears)
+		})
+	}
+}
+
 func TestScopedAdminDisabledUsageChecksScopeBeforeCachedReads(t *testing.T) {
 	for _, method := range []string{"GetUsage", "GetPassiveUsage"} {
 		for _, tc := range []struct {

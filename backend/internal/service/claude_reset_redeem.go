@@ -142,7 +142,7 @@ func (s *ClaudeResetCreditService) redeemOnce(ctx context.Context, id int64, ope
 		return nil, err
 	}
 	defer release()
-	_, token, proxy, err := s.account(ctx, id)
+	account, token, proxy, err := s.account(ctx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -198,6 +198,7 @@ func (s *ClaudeResetCreditService) redeemOnce(ctx context.Context, id int64, ope
 		return nil, infraerrors.Conflict("CLAUDE_RESET_NOT_AVAILABLE", "no reset is redeemable right now")
 	}
 
+	prepared := s.prepareQuotaPredictionReset(ctx, account)
 	// Persist the unknown marker before sending: a crash after this point blocks
 	// both a resend and another credit until the fence settles.
 	marker := claudeResetFence{Operation: operation, Outcome: ClaudeResetOutcomeUnknown, Reason: "claim_unconfirmed", At: s.now().UTC()}
@@ -208,6 +209,9 @@ func (s *ClaudeResetCreditService) redeemOnce(ctx context.Context, id int64, ope
 	marker.Outcome, marker.Reason = outcome.Outcome, outcome.Reason
 	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	persistErr := s.persistFence(persistCtx, fence.ID, marker)
+	if persistErr == nil {
+		s.completeQuotaPredictionReset(persistCtx, account, prepared, outcome, s.now().UTC())
+	}
 	cancel()
 	if persistErr != nil {
 		return &ClaudeResetOutcome{Outcome: ClaudeResetOutcomeUnknown, Reason: "result_persistence_failed"}, nil

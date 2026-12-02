@@ -36,6 +36,8 @@ func (s *AccountUsageService) probeOpenAICodexSnapshotViaWham(ctx context.Contex
 		return nil, nil, err
 	}
 
+	creditsScope := openAICodexCreditsScope(account)
+	observedAt := time.Now().UTC()
 	resp, err := s.doOpenAIUsageProbe(reqCtx, account, req)
 	if err != nil {
 		return nil, nil, fmt.Errorf("openai wham usage request failed: %w", err)
@@ -64,6 +66,30 @@ func (s *AccountUsageService) probeOpenAICodexSnapshotViaWham(ctx context.Contex
 	if err != nil {
 		return nil, nil, err
 	}
+	if credits, ok := updates[openaiQuotaCreditsKey].(openAICreditsSnapshot); ok {
+		credits.ObservedAtUnixNano = fmt.Sprint(observedAt.UnixNano())
+		updates[openaiQuotaCreditsKey] = credits
+	}
+	updates[openAICodexCreditsScopeKey] = creditsScope
+	resetAt = codexObservationRateLimitResetAt(account, codexRateLimitResetAtFromExtra(updates, time.Now()))
+	if s.accountRepo != nil && !isOpenAIBackendOnlyWebAccount(account) && !account.IsShadow() && account.UpstreamProtocolOrDefault() != UpstreamProtocolExcel && account.QuotaDimensionOrDefault() != QuotaDimensionSpark {
+		current, loadErr := s.accountRepo.GetByID(reqCtx, account.ID)
+		if loadErr != nil {
+			return nil, nil, loadErr
+		}
+		usage := &OpenAIQuotaUsage{FetchedAt: time.Now().Unix(), ObservedAtUnixNano: fmt.Sprint(observedAt.UnixNano()), creditsScope: creditsScope}
+		if accepted, err := projectOpenAIWhamUsage(reqCtx, s.accountRepo, current, usage, updates); err != nil || !accepted {
+			if err == nil && current != nil && len(onRejected) > 0 && onRejected[0] != nil {
+				onRejected[0](current)
+			}
+			return nil, nil, err
+		}
+		if resetAt != nil && resetAt.After(time.Now()) {
+			if err := s.accountRepo.UpdateSessionWindowEnd(reqCtx, account.ID, *resetAt); err != nil {
+				slog.Warn("openai_codex_probe_session_window_end_persist_failed", "account_id", account.ID, "error", err)
+			}
+		}
+	}
 	persistOpenAIUsageProbePlanType(reqCtx, s.accountRepo, account, planType)
 	if len(updates) > 0 || resetAt != nil {
 		return updates, resetAt, nil
@@ -71,9 +97,22 @@ func (s *AccountUsageService) probeOpenAICodexSnapshotViaWham(ctx context.Contex
 	return nil, nil, nil
 }
 
+// Refresh the balance for an actual 429, bypassing the display probe cache.
+func (s *AccountUsageService) refreshOpenAICodexCreditsBalance(ctx context.Context, account *Account) (int, bool) {
+	updates, _, err := s.probeOpenAICodexSnapshotViaWham(ctx, account)
+	if err != nil || len(updates) == 0 {
+		return 0, false
+	}
+	if err := s.applyOpenAICodexProbeSnapshot(ctx, account.ID, updates); err != nil {
+		return 0, false
+	}
+	return openAICodexCreditsBalanceFromExtra(updates)
+}
+
 type openAIWhamUsageResponse struct {
 	PlanType  string               `json:"plan_type"`
 	RateLimit *openAIWhamRateLimit `json:"rate_limit"`
+	Credits   *OpenAICredits       `json:"credits"`
 }
 
 type openAIWhamRateLimit struct {
@@ -118,6 +157,11 @@ func extractOpenAIWhamUsageSnapshot(resp *http.Response) (map[string]any, *time.
 	now := time.Now().UTC()
 	snapshot := buildOpenAICodexSnapshotFromWhamUsage(payload.RateLimit, now)
 	updates := buildCompleteOpenAIWhamUsageUpdates(payload.RateLimit, snapshot, now)
+	if updates == nil {
+		updates = make(map[string]any)
+	}
+	// A full response replaces the credit observation even when credits is absent.
+	updates[openaiQuotaCreditsKey] = openAICreditsSnapshot{Credits: payload.Credits, FetchedAt: now.Unix()}
 	resetAt := codexRateLimitResetAtFromSnapshot(snapshot, now)
 	return updates, resetAt, planType, nil
 }

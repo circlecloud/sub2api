@@ -630,6 +630,16 @@ func (s *defaultOpenAIAccountScheduler) Select(
 					decision.setFailure(OpenAISelectionFailureReasonModelUnsupported, "previous_response_model_not_supported")
 					return nil, decision, withOpenAIAccountSelectionDecision(ErrNoAvailableAccounts, decision)
 				}
+				// Reject before the resolver can delete the binding for an active
+				// quota limit; repeated unrebuildable requests must stay on this chain.
+				if lookupErr != nil || (openAIAccountNeedsCodexCredits(ctx, previous, now) &&
+					(!openAICodexCreditsAdmissionAllowed(ctx, previous, false, now) || !isOpenAIAccountSchedulableForScheduleRequest(previous, req, now))) {
+					decision.Layer = openAIAccountScheduleLayerPreviousResponse
+					selectErr := noAvailableOpenAISelectionError(req.RequestedModel, false, "previous_response_account_unavailable")
+					reason, detail := classifyOpenAIAccountSelectFailure(selectErr)
+					decision.setFailure(reason, detail)
+					return nil, decision, withOpenAIAccountSelectionDecision(selectErr, decision)
+				}
 			}
 		}
 		selection, err := s.service.selectAccountByPreviousResponseIDForCapability(
@@ -2837,10 +2847,28 @@ func (s *defaultOpenAIAccountScheduler) preferOpenAIQuotaCandidates(ctx context.
 			if openAIAccountNeedsCodexCredits(ctx, account, time.Now()) {
 				continue
 			}
+			if account.IsBasispointsExcelShadow() {
+				var err error
+				account, err = s.service.resolveOpenAIExcelSchedulingAccount(ctx, account)
+				if err != nil || account == nil {
+					continue
+				}
+			}
+			if s.openAIAccountScheduleCandidateExclusionReason(ctx, account, *req) == "" &&
+				(!req.RequireCompact || openAICompactSupportTier(account) > 0) &&
+				(!req.IgnoreRateLimitForBackendImages || req.RequireOpenAIWebBackendEnabled || req.RequiredImageCapability != OpenAIImagesCapabilityBasic || req.RequireOpenAIImagesBackendEnabled || isOpenAIBackendImageAccountEligibleForBinding(account, time.Now())) {
+				req.quotaOnly = true
+				break
+			}
 		}
-		if !account.IsSchedulable() {
-			filterStats.exclude("not_schedulable")
-			continue
+	}
+	if !req.quotaOnly {
+		return accounts
+	}
+	filtered := make([]Account, 0, len(accounts))
+	for i := range accounts {
+		if !openAIAccountNeedsCodexCredits(ctx, &accounts[i], time.Now()) {
+			filtered = append(filtered, accounts[i])
 		}
 	}
 	return filtered
@@ -2964,6 +2992,28 @@ func (s *defaultOpenAIAccountScheduler) selectByLoadBalanceCandidates(
 		filtered = backendFiltered
 		loadReq = backendLoadReq
 	}
+	if NormalizeOpenAICompatiblePlatform(req.Platform) == PlatformOpenAI {
+		if !req.quotaOnly {
+			for _, account := range filtered {
+				if !openAIAccountNeedsCodexCredits(ctx, account, time.Now()) && (!req.RequireCompact || openAICompactSupportTier(account) > 0) {
+					req.quotaOnly = true
+					break
+				}
+			}
+		}
+		if req.quotaOnly {
+			quotaCandidates := make([]*Account, 0, len(filtered))
+			for _, account := range filtered {
+				if openAIAccountNeedsCodexCredits(ctx, account, time.Now()) {
+					filterStats.exclude("codex_credits_fallback")
+					continue
+				}
+				quotaCandidates = append(quotaCandidates, account)
+			}
+			filtered = quotaCandidates
+		}
+	}
+	ctx = withOpenAIQuotaOnly(ctx, req.quotaOnly)
 	if len(filtered) == 0 {
 		detail := filterStats.summary("")
 		failureReason := filterStats.failureReason()

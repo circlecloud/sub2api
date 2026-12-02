@@ -264,6 +264,30 @@ const isCompactAccountRateLimited = computed(() =>
   getOpenAIWebClientId(props.account.credentials) === OPENAI_WEB_EXCEL_CLIENT_ID
 )
 
+const codexCreditsRateLimitResetAt = computed(() => {
+  if (!supportsOpenAICredits(props.account) || props.account.extra?.openai_allow_credits !== true) return null
+  const credits = readOpenAIOAuthResourceSnapshot(props.account, 'codex_credits_snapshot')?.credits
+  if (!credits?.has_credits && !credits?.unlimited) return null
+
+  const extra = props.account.extra
+  const windows = [
+    { usedPercent: extra.codex_5h_used_percent, resetAt: extra.codex_5h_reset_at },
+    { usedPercent: extra.codex_7d_used_percent, resetAt: extra.codex_7d_reset_at }
+  ]
+  let resetAt: string | null = null
+  let latestReset = Date.now()
+  for (const window of windows) {
+    if (typeof window.usedPercent === 'number' && window.usedPercent >= 100 && window.resetAt) {
+      const resetTime = new Date(window.resetAt).getTime()
+      if (resetTime > latestReset) {
+        resetAt = window.resetAt
+        latestReset = resetTime
+      }
+    }
+  }
+  return resetAt
+})
+
 type MainRateLimit = { source: 'account' | 'credits_billing'; resetAt: string }
 
 // Only a normal base status can be replaced by a resource's free-quota limit.

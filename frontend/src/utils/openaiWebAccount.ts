@@ -27,3 +27,28 @@ export function isOpenAIWebAccount(account: Pick<Account, 'platform' | 'type'> |
   return account?.platform === 'openai' && account.type === 'web'
 }
 
+export function isOpenAIWebAccountType(type: string | null | undefined) {
+  return type === 'web'
+}
+
+export function isOpenAIBackendOnlyWebAccount(
+  account: (Pick<Account, 'platform' | 'type'> & { credentials?: Record<string, unknown> | null }) | null | undefined
+): boolean {
+  const authMode = account?.credentials?.auth_mode
+  return isOpenAIWebAccount(account) &&
+    !(typeof authMode === 'string' && authMode.trim().toLowerCase() === 'agentidentity')
+}
+
+export function supportsOpenAICredits(account: Account | null | undefined): boolean {
+  return account?.platform === 'openai' && account.type === 'oauth' &&
+    account.parent_account_id == null && account.upstream_protocol !== 'excel' &&
+    account.quota_dimension !== 'spark'
+}
+
+type OAuthResourceSnapshotKey = 'codex_reset_credit_snapshot' | 'codex_credits_snapshot' | 'codex_referral_snapshot'
+
+// All resource accounts and Excel projections expose canonical Codex snapshots.
+// Historical namespaces never participate in resource reads.
+export function readOpenAIOAuthResourceSnapshot<K extends OAuthResourceSnapshotKey>(account: Account, key: K): NonNullable<Account['extra']>[K] {
+  return account.extra?.[key]
+}

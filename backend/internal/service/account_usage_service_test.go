@@ -213,6 +213,71 @@ func TestAccountUsageService_GetUsage_KiroAPIKeyReturnsCreditUsage(t *testing.T)
 	require.Nil(t, usage.SevenDay)
 }
 
+func TestAccountUsageService_CreditsObservationRefresh(t *testing.T) {
+	for _, batch := range []bool{false, true} {
+		t.Run(fmt.Sprintf("batch=%v", batch), func(t *testing.T) {
+			client, err := httppool.GetClient(httppool.Options{Timeout: 15 * time.Second, ResponseHeaderTimeout: 10 * time.Second})
+			require.NoError(t, err)
+			transport := client.Transport
+			t.Cleanup(func() { client.Transport = transport })
+			calls := 0
+			var receivedAt time.Time
+			body := `{"credits":{"has_credits":true,"unlimited":false,"balance":"80"}}`
+			client.Transport = usagePredictionRoundTripper(func(req *http.Request) (*http.Response, error) {
+				calls++
+				receivedAt = time.Now()
+				require.Equal(t, chatgptWhamUsageURL, req.URL.String())
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+			})
+			repo := &accountUsageCodexProbeRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{{
+				ID: 998, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive,
+				Credentials: map[string]any{"access_token": "token"},
+				Extra:       map[string]any{openaiQuotaCreditsKey: map[string]any{"fetched_at": 1, "credits": map[string]any{"balance": "100"}}},
+			}}}}
+			svc := &AccountUsageService{accountRepo: repo, cache: NewUsageCache()}
+			for _, payload := range []string{body, `{"credits":{"balance":"0"}}`, `{"credits":null}`, `{}`} {
+				body = payload
+				before := calls
+				beforeQuery := time.Now()
+				var usage *UsageInfo
+				if batch {
+					results, failures, err := svc.GetUsageBatch(context.Background(), []int64{998}, true)
+					require.NoError(t, err)
+					require.Empty(t, failures)
+					usage = results[998]
+				} else {
+					usage, err = svc.GetUsage(context.Background(), 998, true)
+					require.NoError(t, err)
+				}
+				require.Equal(t, before+1, calls)
+				require.NotNil(t, usage)
+				require.Empty(t, usage.Error)
+				require.NotNil(t, usage.OpenAICreditsSnapshot)
+				require.Greater(t, usage.OpenAICreditsSnapshot.FetchedAt, int64(1))
+				observed, err := strconv.ParseInt(usage.OpenAICreditsSnapshot.ObservedAtUnixNano, 10, 64)
+				require.NoError(t, err)
+				require.GreaterOrEqual(t, observed, beforeQuery.UnixNano())
+				require.LessOrEqual(t, observed, receivedAt.UnixNano())
+				var expected struct {
+					Credits *OpenAICredits `json:"credits"`
+				}
+				require.NoError(t, json.Unmarshal([]byte(payload), &expected))
+				require.Equal(t, expected.Credits, usage.OpenAICreditsSnapshot.Credits)
+			}
+		})
+	}
+}
+
+func TestApplyExtraToUsagePreservesCreditsObservation(t *testing.T) {
+	usage := &UsageInfo{}
+	extra := map[string]any{openaiQuotaCreditsKey: map[string]any{"fetched_at": 123, "credits": nil}}
+	applyExtraToUsage(usage, extra, time.Now())
+	require.Equal(t, int64(123), usage.OpenAICreditsSnapshot.FetchedAt)
+	require.Nil(t, usage.OpenAICreditsSnapshot.Credits)
+	applyExtraToUsage(usage, map[string]any{}, time.Now())
+	require.Nil(t, usage.OpenAICreditsSnapshot)
+}
+
 // Web product tests keep WHAM offline; shared quota windows have separate coverage.
 func stubWebCodexProbe(t *testing.T) {
 	t.Helper()
@@ -918,6 +983,111 @@ func TestAccountUsageService_GetUsage_OpenAIPaymentRequiredStatusReturnsSnapshot
 	require.Zero(t, repo.errorID)
 	require.Equal(t, StatusError, repo.accounts[0].Status)
 	require.Equal(t, "Workspace deactivated (402): workspace has been deactivated", repo.accounts[0].ErrorMessage)
+}
+
+// 后台已加载账号入口保留探测及错误恢复行为，账号列表入口则只读异常账号缓存。
+func TestAccountUsageService_GetUsageForAccount_OpenAIErrorRecovery(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name          string
+		message       string
+		snapshot      bool
+		wantCode      string
+		wantClear     bool
+		wantForbidden bool
+	}{
+		{name: "degraded usage preserves recoverable error", message: "unauthenticated", wantCode: errorCodeQuotaRefreshFailed},
+		{name: "healthy usage clears recoverable error", message: "unauthenticated", snapshot: true, wantClear: true},
+		{name: "forbidden status remains visible", message: "Access forbidden (403): workspace forbidden", snapshot: true, wantCode: errorCodeForbidden, wantForbidden: true},
+		{name: "payment required remains permanent", message: "Workspace deactivated (402): workspace has been deactivated", snapshot: true, wantCode: errorCodeForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now().UTC()
+			account := Account{ID: 910, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusError, ErrorMessage: tc.message}
+			if tc.snapshot {
+				account.Extra = map[string]any{
+					"openai_oauth_responses_websockets_v2_enabled": true,
+					"codex_usage_updated_at":                       now.Format(time.RFC3339),
+					"codex_5h_used_percent":                        12.0,
+					"codex_5h_reset_at":                            now.Add(2 * time.Hour).Format(time.RFC3339),
+					"codex_7d_used_percent":                        34.0,
+					"codex_7d_reset_at":                            now.Add(24 * time.Hour).Format(time.RFC3339),
+				}
+			}
+			repo := &accountUsageCodexProbeRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{account}}}
+			svc := &AccountUsageService{accountRepo: repo}
+			usage, err := svc.GetUsageForAccount(context.Background(), &account, !tc.snapshot)
+			require.NoError(t, err)
+			require.NotNil(t, usage)
+			require.Equal(t, tc.wantCode, usage.ErrorCode)
+			require.Equal(t, tc.wantForbidden, usage.IsForbidden)
+			require.False(t, usage.NeedsReauth)
+			if tc.wantForbidden {
+				require.Contains(t, usage.ForbiddenReason, "workspace forbidden")
+			}
+			if tc.wantClear {
+				require.Empty(t, usage.Error)
+				require.Equal(t, 1, repo.clearErrorCalls)
+				require.Equal(t, account.ID, repo.clearErrorID)
+				require.Equal(t, StatusActive, account.Status)
+				require.Empty(t, account.ErrorMessage)
+			} else {
+				require.Zero(t, repo.clearErrorCalls)
+				require.Equal(t, StatusError, account.Status)
+				require.Equal(t, tc.message, account.ErrorMessage)
+			}
+		})
+	}
+}
+
+func TestAccountUsageService_GetUsage_ActiveOpenAIAccountStillReportsDegradedProbe(t *testing.T) {
+	t.Parallel()
+
+	repo := &accountUsageCodexProbeRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{{
+		ID: 912, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive,
+	}}}}
+	svc := &AccountUsageService{accountRepo: repo}
+	usage, err := svc.GetUsage(context.Background(), 912, true)
+	require.NoError(t, err)
+	require.NotNil(t, usage)
+	require.Equal(t, errorCodeQuotaRefreshFailed, usage.ErrorCode)
+	require.NotEmpty(t, usage.Error)
+	require.Equal(t, "passive", usage.Source)
+	require.Nil(t, usage.UpdatedAt)
+	require.Zero(t, repo.clearErrorCalls)
+}
+
+// Web refresh records independent product-limit and WHAM observations. Check
+// their contents without coupling the fixture to their persistence order.
+func requireWebUsageSnapshots(t *testing.T, repo *accountUsageCodexProbeRepo) map[string]any {
+	t.Helper()
+	var productUpdates map[string]any
+	creditObservations := 0
+	for i := 0; i < 2; i++ {
+		select {
+		case updates := <-repo.updateExtraCh:
+			if _, exists := updates[openaiQuotaCreditsKey]; exists {
+				credits, ok := updates[openaiQuotaCreditsKey].(openAICreditsSnapshot)
+				require.True(t, ok, "full WHAM responses persist the canonical credit observation")
+				require.Nil(t, credits.Credits, "an absent balance invalidates the previous observation")
+				require.Positive(t, credits.FetchedAt)
+				require.NotContains(t, updates, "chatgpt_init_updated_at", "product limits and WHAM credits remain separate")
+				creditObservations++
+			} else {
+				require.Nil(t, productUpdates, "product limits are persisted once")
+				require.NotEmpty(t, updates["chatgpt_init_updated_at"])
+				productUpdates = updates
+			}
+		case <-time.After(time.Second):
+			t.Fatal("expected both product-limit and WHAM observations to be persisted")
+		}
+	}
+	require.Equal(t, 1, creditObservations)
+	require.NotNil(t, productUpdates)
+	require.Equal(t, 2, repo.updateExtraCalls, "one product-limit write and one WHAM write")
+	require.Empty(t, repo.updateExtraCh)
+	return productUpdates
 }
 
 func TestAccountUsageService_GetUsage_OpenAILoginWithoutInitQueriesAndPersistsUsage(t *testing.T) {

@@ -70,20 +70,24 @@ type claudeResetTokens interface {
 }
 
 type ClaudeResetCreditService struct {
-	accounts claudeResetAccounts
-	tokens   claudeResetTokens
-	proxies  ProxyRepository
-	settings *SettingService
-	do       func(*http.Request, string) (*http.Response, error)
-	now      func() time.Time
+	accounts               claudeResetAccounts
+	tokens                 claudeResetTokens
+	proxies                ProxyRepository
+	settings               *SettingService
+	do                     func(*http.Request, string) (*http.Response, error)
+	now                    func() time.Time
+	quotaPredictionService *QuotaPredictionService
 
 	// Redemption only; both are mandatory and never fail open.
 	idempotency *IdempotencyCoordinator
 	locks       LeaderLockCache
 }
 
-func NewClaudeResetCreditService(accounts AccountRepository, tokens *ClaudeTokenProvider, proxies ProxyRepository, settings *SettingService) *ClaudeResetCreditService {
+func NewClaudeResetCreditService(accounts AccountRepository, tokens *ClaudeTokenProvider, proxies ProxyRepository, settings *SettingService, predictions ...*QuotaPredictionService) *ClaudeResetCreditService {
 	s := &ClaudeResetCreditService{accounts: accounts, tokens: tokens, proxies: proxies, settings: settings, now: time.Now}
+	if len(predictions) > 0 {
+		s.quotaPredictionService = predictions[0]
+	}
 	s.do = func(req *http.Request, proxy string) (*http.Response, error) {
 		client, err := httpclient.GetClient(httpclient.Options{ProxyURL: proxy, Timeout: 25 * time.Second, ValidateResolvedIP: true})
 		if err != nil {
