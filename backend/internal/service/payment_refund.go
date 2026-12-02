@@ -26,6 +26,10 @@ import (
 
 var createPaymentProviderFromInstance = provider.CreateProvider
 
+type refundCodeGenerator interface {
+	GenerateRefundCode(ctx context.Context, tradeNo string) (string, error)
+}
+
 // getOrderProviderInstance looks up the provider instance that processed this order.
 // For legacy orders without provider_instance_id, it resolves only when the
 // historical instance is uniquely identifiable from the stored order fields.
@@ -199,13 +203,16 @@ func (s *PaymentService) validateRefundRequest(ctx context.Context, oid, uid int
 	if err != nil || inst == nil {
 		return nil, infraerrors.Forbidden("USER_REFUND_DISABLED", "refund is not available for this order")
 	}
+	if !providerSupportsUserRefunds(inst.ProviderKey) {
+		return nil, infraerrors.Forbidden("USER_REFUND_DISABLED", "refund is not available for this provider")
+	}
 	if !inst.AllowUserRefund {
 		return nil, infraerrors.Forbidden("USER_REFUND_DISABLED", "user refund is not enabled for this provider")
 	}
 	return o, nil
 }
 
-func (s *PaymentService) PrepareRefund(ctx context.Context, oid int64, amt float64, reason string, force, deduct bool) (*RefundPlan, *RefundResult, error) {
+func (s *PaymentService) PrepareRefund(ctx context.Context, oid int64, amt float64, reason string, force, deduct bool, code string) (*RefundPlan, *RefundResult, error) {
 	o, err := s.entClient.PaymentOrder.Get(ctx, oid)
 	if err != nil {
 		return nil, nil, infraerrors.NotFound("NOT_FOUND", "order not found")
@@ -225,13 +232,16 @@ func (s *PaymentService) PrepareRefund(ctx context.Context, oid int64, amt float
 		// Legacy order without provider_instance_id — block refund
 		return nil, nil, infraerrors.Forbidden("REFUND_DISABLED", "refund is not available for this order")
 	}
+	if !providerSupportsRefunds(inst.ProviderKey) {
+		return nil, nil, infraerrors.Forbidden("REFUND_DISABLED", "refund is not available for this provider")
+	}
 	if !inst.RefundEnabled {
 		return nil, nil, infraerrors.Forbidden("REFUND_DISABLED", "refund is not enabled for this provider")
 	}
-	if math.IsNaN(amt) || math.IsInf(amt, 0) {
+	if math.IsNaN(amt) || math.IsInf(amt, 0) || amt < 0 {
 		return nil, nil, infraerrors.BadRequest("INVALID_AMOUNT", "invalid refund amount")
 	}
-	if amt <= 0 {
+	if amt == 0 {
 		amt = o.Amount
 	}
 	orderCurrency := PaymentOrderCurrency(o)
@@ -246,7 +256,11 @@ func (s *PaymentService) PrepareRefund(ctx context.Context, oid int64, amt float
 	if rr == "" {
 		rr = fmt.Sprintf("refund order:%d", o.ID)
 	}
-	p := &RefundPlan{OrderID: oid, Order: o, RefundAmount: amt, GatewayAmount: ga, Reason: rr, Force: force, DeductBalance: deduct, DeductionType: payment.DeductionTypeNone}
+	refundCode := strings.TrimSpace(code)
+	if strings.TrimSpace(inst.ProviderKey) == payment.TypeMiaoPay && refundCode == "" {
+		return nil, nil, infraerrors.BadRequest("REFUND_CODE_REQUIRED", "miaopay refund code is required")
+	}
+	p := &RefundPlan{OrderID: oid, Order: o, RefundAmount: amt, GatewayAmount: ga, Reason: rr, Code: refundCode, Force: force, DeductBalance: deduct, DeductionType: payment.DeductionTypeNone}
 	if deduct {
 		if er := s.prepDeduct(ctx, o, p, force); er != nil {
 			return nil, er, nil
@@ -382,6 +396,7 @@ func (s *PaymentService) gwRefund(ctx context.Context, p *RefundPlan) (*payment.
 		OrderID: p.Order.OutTradeNo,
 		Amount:  formatGatewayRefundAmount(p.GatewayAmount, p.Order),
 		Reason:  p.Reason,
+		Code:    p.Code,
 	})
 	finishProviderCall()
 	if err != nil {
@@ -751,6 +766,55 @@ func (s *PaymentService) getRefundProvider(ctx context.Context, o *dbent.Payment
 		return nil, fmt.Errorf("refund provider instance is unavailable for order %d", o.ID)
 	}
 	return s.createProviderFromInstance(ctx, inst)
+}
+
+func (s *PaymentService) SendRefundCode(ctx context.Context, oid int64) (string, error) {
+	o, err := s.entClient.PaymentOrder.Get(ctx, oid)
+	if err != nil {
+		return "", infraerrors.NotFound("NOT_FOUND", "order not found")
+	}
+	allowedStatuses := []string{OrderStatusCompleted, OrderStatusRefundRequested, OrderStatusRefundFailed}
+	if !psSliceContains(allowedStatuses, o.Status) {
+		return "", infraerrors.BadRequest("INVALID_STATUS", "order status does not allow refund")
+	}
+	inst, instErr := s.getRefundOrderProviderInstance(ctx, o)
+	if instErr != nil {
+		slog.Warn("refund code: provider instance lookup failed", "orderID", oid, "error", instErr)
+		return "", infraerrors.InternalServer("PROVIDER_LOOKUP_FAILED", "failed to look up payment provider for this order")
+	}
+	if inst == nil {
+		return "", infraerrors.Forbidden("REFUND_CODE_UNSUPPORTED", "refund code is not available for this order")
+	}
+	if strings.TrimSpace(inst.ProviderKey) != payment.TypeMiaoPay {
+		return "", infraerrors.BadRequest("REFUND_CODE_UNSUPPORTED", "refund code is only available for miaopay orders")
+	}
+	if !inst.RefundEnabled {
+		return "", infraerrors.Forbidden("REFUND_DISABLED", "refund is not enabled for this provider")
+	}
+	refundID := firstNonEmpty(o.PaymentTradeNo, o.OutTradeNo)
+	if refundID == "" {
+		return "", infraerrors.BadRequest("REFUND_CODE_UNSUPPORTED", "refund code is unavailable because trade number is missing")
+	}
+	prov, err := s.getRefundProvider(ctx, o)
+	if err != nil {
+		return "", fmt.Errorf("get refund provider: %w", err)
+	}
+	if err := validateProviderSnapshotMetadata(o, prov.ProviderKey(), providerMerchantIdentityMetadata(prov)); err != nil {
+		s.writeAuditLog(ctx, o.ID, "REFUND_CODE_PROVIDER_METADATA_MISMATCH", "admin", map[string]any{
+			"detail": err.Error(),
+		})
+		return "", err
+	}
+	generator, supported := prov.(refundCodeGenerator)
+	if !supported {
+		return "", infraerrors.BadRequest("REFUND_CODE_UNSUPPORTED", "refund code is unsupported for this provider")
+	}
+	message, err := generator.GenerateRefundCode(ctx, refundID)
+	if err != nil {
+		return "", err
+	}
+	s.writeAuditLog(ctx, o.ID, "REFUND_CODE_SENT", "admin", map[string]any{"tradeNo": refundID})
+	return message, nil
 }
 
 func (s *PaymentService) handleGwFail(ctx context.Context, p *RefundPlan, gErr error) (*RefundResult, error) {

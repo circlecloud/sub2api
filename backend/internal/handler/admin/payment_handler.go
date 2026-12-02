@@ -223,6 +223,8 @@ func sanitizeAdminPaymentOrderForResponse(order *dbent.PaymentOrder) *AdminPayme
 type AdminProcessRefundRequest struct {
 	Amount        float64 `json:"amount"`
 	Reason        string  `json:"reason"`
+	Code          string  `json:"code"`
+	SendCodeOnly  bool    `json:"send_code_only"`
 	Force         bool    `json:"force"`
 	DeductBalance bool    `json:"deduct_balance"`
 }
@@ -241,7 +243,17 @@ func (h *PaymentHandler) ProcessRefund(c *gin.Context) {
 		return
 	}
 
-	plan, earlyResult, err := h.paymentService.PrepareRefund(c.Request.Context(), orderID, req.Amount, req.Reason, req.Force, req.DeductBalance)
+	if req.SendCodeOnly {
+		msg, err := h.paymentService.SendRefundCode(c.Request.Context(), orderID)
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		response.Success(c, gin.H{"message": msg})
+		return
+	}
+
+	plan, earlyResult, err := h.paymentService.PrepareRefund(c.Request.Context(), orderID, req.Amount, req.Reason, req.Force, req.DeductBalance, req.Code)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return

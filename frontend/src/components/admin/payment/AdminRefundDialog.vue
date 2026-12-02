@@ -123,6 +123,45 @@
         ></textarea>
       </div>
 
+      <div v-if="requiresVerificationCode">
+        <label for="refund-code" class="input-label">{{ t('payment.admin.refundCode') }}</label>
+        <div class="flex items-center gap-2">
+          <input
+            id="refund-code"
+            v-model="form.code"
+            type="text"
+            class="input flex-1"
+            :placeholder="t('payment.admin.refundCodePlaceholder')"
+            autocomplete="one-time-code"
+            required
+          />
+          <button
+            type="button"
+            data-testid="send-refund-code"
+            class="btn btn-secondary shrink-0"
+            :disabled="sendingCode || sendCooldownRemaining > 0 || reachedSendLimit || !order"
+            @click="handleSendRefundCode"
+          >
+            {{ sendRefundCodeButtonLabel }}
+          </button>
+        </div>
+        <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+          {{ t('payment.admin.refundCodeHint') }}
+        </p>
+        <div
+          v-if="refundCodeStatusMessage"
+          class="mt-2 rounded-lg bg-green-50 p-3 text-sm text-green-700 dark:bg-green-900/20 dark:text-green-300"
+        >
+          {{ refundCodeStatusMessage }}
+        </div>
+        <div
+          v-if="reachedSendLimit"
+          class="mt-2 rounded-lg bg-amber-50 p-3 text-sm text-amber-700 dark:bg-amber-900/20 dark:text-amber-300"
+        >
+          {{ t('payment.admin.refundCodeSendLimitReached') }}
+        </div>
+      </div>
+
       <!-- Warning -->
       <div
         v-if="warning"
@@ -153,7 +192,7 @@
         <button
           type="submit"
           form="refund-form"
-          :disabled="submitting || form.amount <= 0 || (requireForce && !form.force)"
+          :disabled="submitting || form.amount <= 0 || (requireForce && !form.force) || (requiresVerificationCode && !form.code.trim())"
           class="rounded-md bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-700 focus:outline-none focus:ring-2 focus:ring-red-500 focus:ring-offset-2 disabled:opacity-50 dark:focus:ring-offset-dark-800"
         >
           {{ submitting ? t('common.processing') : t('payment.admin.confirmRefund') }}
@@ -164,14 +203,18 @@
 </template>
 
 <script setup lang="ts">
-import { reactive, computed, watch } from 'vue'
+import { onUnmounted, ref, reactive, computed, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import { adminPaymentAPI } from '@/api/admin/payment'
+import { useAppStore } from '@/stores/app'
 import type { PaymentOrder } from '@/types/payment'
+import { extractI18nErrorMessage } from '@/utils/apiError'
 import { formatOrderDateTime } from '@/components/payment/orderUtils'
 import { currencySymbol } from '@/components/payment/currency'
 
 const { t } = useI18n()
+const appStore = useAppStore()
 
 const props = defineProps<{
   show: boolean
@@ -183,7 +226,7 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
-  (e: 'confirm', data: { amount: number; reason: string; deduct_balance: boolean; force: boolean }): void
+  (e: 'confirm', data: { amount: number; reason: string; code?: string; deduct_balance: boolean; force: boolean }): void
   (e: 'cancel'): void
 }>()
 
@@ -191,12 +234,21 @@ const creditedAmountSymbol = currencySymbol('USD')
 
 const paymentAmountSymbol = computed(() => currencySymbol(props.order?.currency))
 
+const refundCodeCooldownSeconds = 60
+const refundCodeMaxSends = 3
+
 const form = reactive({
   amount: 0,
   reason: '',
+  code: '',
   deduct_balance: true,
   force: false,
 })
+const sendingCode = ref(false)
+const sendCooldownRemaining = ref(0)
+const refundCodeSendCount = ref(0)
+const refundCodeStatusMessage = ref('')
+let sendCooldownTimer: ReturnType<typeof setInterval> | null = null
 
 // In REFUND_REQUESTED / REFUND_PENDING status, refund_amount is requested/pending, not actually refunded.
 // Only PARTIALLY_REFUNDED / REFUNDED have real refund amounts.
@@ -217,6 +269,42 @@ const balanceInsufficient = computed(() => {
   return props.userBalance < form.amount
 })
 
+const requiresVerificationCode = computed(() => props.order?.payment_type === 'miaopay')
+const reachedSendLimit = computed(() => refundCodeSendCount.value >= refundCodeMaxSends)
+const sendRefundCodeButtonLabel = computed(() => {
+  if (sendingCode.value) return t('common.processing')
+  if (reachedSendLimit.value) return t('payment.admin.refundCodeSendLimitReached')
+  if (sendCooldownRemaining.value > 0) return t('payment.admin.sendRefundCodeCooldown', { seconds: sendCooldownRemaining.value })
+  return t('payment.admin.sendRefundCode')
+})
+
+function stopSendCooldown() {
+  if (sendCooldownTimer) {
+    clearInterval(sendCooldownTimer)
+    sendCooldownTimer = null
+  }
+}
+
+function startSendCooldown() {
+  stopSendCooldown()
+  sendCooldownRemaining.value = refundCodeCooldownSeconds
+  sendCooldownTimer = setInterval(() => {
+    if (sendCooldownRemaining.value <= 1) {
+      sendCooldownRemaining.value = 0
+      stopSendCooldown()
+      return
+    }
+    sendCooldownRemaining.value -= 1
+  }, 1000)
+}
+
+watch(() => props.order?.id, (_next, _prev) => {
+  stopSendCooldown()
+  sendCooldownRemaining.value = 0
+  refundCodeSendCount.value = 0
+  refundCodeStatusMessage.value = ''
+})
+
 watch(() => props.show, (val) => {
   if (val && props.order) {
     // For REFUND_REQUESTED, pre-fill with the requested amount
@@ -226,6 +314,7 @@ watch(() => props.show, (val) => {
       form.amount = maxRefundable.value
     }
     form.reason = props.order.refund_request_reason || ''
+    form.code = ''
     form.deduct_balance = true
     form.force = false
   }
@@ -235,9 +324,38 @@ function formatDateTime(dateStr: string): string {
   return formatOrderDateTime(dateStr)
 }
 
+async function handleSendRefundCode() {
+  if (!props.order || !requiresVerificationCode.value || sendingCode.value || sendCooldownRemaining.value > 0 || reachedSendLimit.value) return
+  sendingCode.value = true
+  try {
+    const resp = await adminPaymentAPI.refundOrder(props.order.id, { send_code_only: true })
+    const responsePayload = ((resp as { data?: { message?: string } }).data ?? (resp as { message?: string }))
+    const message = responsePayload.message || t('payment.admin.refundCodeSent')
+    refundCodeSendCount.value += 1
+    refundCodeStatusMessage.value = message
+    startSendCooldown()
+    appStore.showSuccess(message)
+  } catch (err: unknown) {
+    appStore.showError(extractI18nErrorMessage(err, t, 'payment.errors', t('common.error')))
+  } finally {
+    sendingCode.value = false
+  }
+}
+
+onUnmounted(() => {
+  stopSendCooldown()
+})
+
 function handleSubmit() {
   if (form.amount <= 0 || form.amount > maxRefundable.value) return
   if (props.requireForce && !form.force) return
-  emit('confirm', { ...form })
+  if (requiresVerificationCode.value && !form.code.trim()) return
+  emit('confirm', {
+    amount: form.amount,
+    reason: form.reason,
+    code: form.code.trim() || undefined,
+    deduct_balance: form.deduct_balance,
+    force: form.force,
+  })
 }
 </script>
