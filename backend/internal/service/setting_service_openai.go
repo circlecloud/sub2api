@@ -59,6 +59,9 @@ func appendOpenAISettingsUpdates(updates map[string]string, settings *SystemSett
 		return nil
 	}
 
+	if err := appendOpenAIExcelSettingsUpdates(updates, settings); err != nil {
+		return err
+	}
 	if err := settings.OpenAIModelRouterBlock.Validate(); err != nil {
 		return err
 	}
@@ -148,6 +151,18 @@ func applyOpenAISettingsFromMap(result *SystemSettings, settings map[string]stri
 		return
 	}
 
+	excel := parseOpenAIExcelSettings(settings)
+	result.OpenAIExcelFastBillingEnabled = excel.FastBillingEnabled
+	result.OpenAIExcelFastBillingModels = excel.FastBillingModels
+	result.OpenAIExcelFreeModels = excel.FreeModels
+	result.OpenAIExcelPaidModels = excel.PaidModels
+	result.OpenAIExcelContextCompactThreshold = excel.ContextCompactThreshold
+	result.OpenAIExcelRetryIntervals = excel.RetryIntervals
+	result.OpenAIExcelRetryStatusCodes = excel.RetryStatusCodes
+	result.OpenAIExcelRetrySSEErrorCodes = excel.RetrySSEErrorCodes
+	result.OpenAIExcelTempUnschedulableRules = cloneOpenAIExcelTempUnschedulableRules(excel.TempUnschedulableRules)
+	result.OpenAIExcelBlankDeltaThreshold = excel.BlankDeltaThreshold
+	result.OpenAIExcelBlankDeltaAction = excel.BlankDeltaAction
 	result.OpenAIModelRouterBlock = OpenAIModelRouterBlockConfig{}.Clone()
 	if raw, exists := settings[SettingKeyOpenAIModelRouterBlock]; exists {
 		if err := json.Unmarshal([]byte(raw), &result.OpenAIModelRouterBlock); err != nil {
@@ -228,6 +243,39 @@ func copyOpenAISettings(target *SystemSettings, source *SystemSettings) {
 	target.OpenAIStreamFirstTokenRectifierTimeouts = cloneIntSlice(source.OpenAIStreamFirstTokenRectifierTimeouts)
 	target.OpenAIUsageProbeMethod = normalizeOpenAIUsageProbeMethod(source.OpenAIUsageProbeMethod)
 	target.OpenAIHideGroupNameInErrors = source.OpenAIHideGroupNameInErrors
+	if source.OpenAIExcelFastBillingEnabled || source.OpenAIExcelFastBillingModels != nil {
+		target.OpenAIExcelFastBillingEnabled = source.OpenAIExcelFastBillingEnabled
+	}
+	if source.OpenAIExcelFastBillingModels != nil {
+		target.OpenAIExcelFastBillingModels = append([]string{}, source.OpenAIExcelFastBillingModels...)
+	}
+	if source.OpenAIExcelFreeModels != nil {
+		target.OpenAIExcelFreeModels = append([]string{}, source.OpenAIExcelFreeModels...)
+	}
+	if source.OpenAIExcelPaidModels != nil {
+		target.OpenAIExcelPaidModels = append([]string{}, source.OpenAIExcelPaidModels...)
+	}
+	if source.OpenAIExcelContextCompactThreshold != 0 {
+		target.OpenAIExcelContextCompactThreshold = source.OpenAIExcelContextCompactThreshold
+	}
+	if source.OpenAIExcelRetryIntervals != nil {
+		target.OpenAIExcelRetryIntervals = append([]int{}, source.OpenAIExcelRetryIntervals...)
+	}
+	if source.OpenAIExcelRetryStatusCodes != nil {
+		target.OpenAIExcelRetryStatusCodes = append([]int{}, source.OpenAIExcelRetryStatusCodes...)
+	}
+	if source.OpenAIExcelRetrySSEErrorCodes != nil {
+		target.OpenAIExcelRetrySSEErrorCodes = append([]string{}, source.OpenAIExcelRetrySSEErrorCodes...)
+	}
+	if source.OpenAIExcelTempUnschedulableRules != nil {
+		target.OpenAIExcelTempUnschedulableRules = cloneOpenAIExcelTempUnschedulableRules(source.OpenAIExcelTempUnschedulableRules)
+	}
+	if source.OpenAIExcelBlankDeltaThreshold != 0 {
+		target.OpenAIExcelBlankDeltaThreshold = source.OpenAIExcelBlankDeltaThreshold
+	}
+	if source.OpenAIExcelBlankDeltaAction != "" {
+		target.OpenAIExcelBlankDeltaAction = source.OpenAIExcelBlankDeltaAction
+	}
 	target.OpenAIImageStreamKeepaliveEnabled = source.OpenAIImageStreamKeepaliveEnabled
 	target.OpenAIImageStreamKeepaliveIntervalSeconds = NormalizeOpenAIImageStreamKeepaliveIntervalSeconds(source.OpenAIImageStreamKeepaliveIntervalSeconds)
 	target.OpenAILoginImageRequestCooldownSeconds = NormalizeOpenAILoginImageRequestCooldownSeconds(source.OpenAILoginImageRequestCooldownSeconds)

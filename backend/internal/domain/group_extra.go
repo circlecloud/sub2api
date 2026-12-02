@@ -1,6 +1,10 @@
 package domain
 
 import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
 )
 
 type SubscriptionResetType string
@@ -167,6 +171,9 @@ func (e GroupExtra) Clone() GroupExtra {
 	}
 	return out
 }
+
+// Normalized returns an API/runtime-safe value and falls back to the legacy
+// shadow column when concurrency is absent.
 func (e GroupExtra) Normalized(legacyConcurrency int) GroupExtra {
 	out := e.Clone()
 	if out.Subscription == nil {

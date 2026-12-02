@@ -82,6 +82,18 @@ describe('AccountBulkActionsBar', () => {
     }
   })
 
+  it.each(['spark', 'excel'])('emits selected shadow creation and blocks disabled actions: %s', async kind => {
+    const wrapper = mountBar()
+    await wrapper.get('[data-test="selected-bulk-operations-menu"]').trigger('click')
+    await wrapper.get(`[data-test="bulk-create-${kind}-shadow"]`).trigger('click')
+    expect(wrapper.emitted(`create-${kind}-shadow`)).toHaveLength(1)
+    await wrapper.setProps({ disabled: true })
+    await wrapper.get('[data-test="selected-bulk-operations-menu"]').trigger('click')
+    expect(wrapper.find('[data-test="selected-bulk-operations-dropdown"]').exists()).toBe(false)
+    expect(wrapper.emitted(`create-${kind}-shadow`)).toHaveLength(1)
+    wrapper.unmount()
+  })
+
   it('stays hidden without a row selection and appears after selection without a select-all-results entry', async () => {
     const wrapper = mountBar({ selectedIds: [] })
 

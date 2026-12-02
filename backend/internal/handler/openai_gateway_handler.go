@@ -1474,7 +1474,10 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		// #5148 对齐：错误返回携带的部分 result（流中断前上游已计量的 usage）照常
 		// 入账；failover 错误恒定 result=nil，不会重复计费。
 		submitResponsesUsage := func(res *service.OpenAIForwardResult) {
-			if res == nil {
+			if res == nil || (account.IsBasispointsExcelShadow() && !res.HasExcelBillableUsage()) {
+				return
+			}
+			if account.IsOpenAISiwc() && service.IsOpenAISiwcEligibilityError(res.UpstreamErrorCause) && !res.BillableFailure {
 				return
 			}
 			stampOpenAIRequestedReasoningEffort(res, c)
@@ -2369,9 +2372,13 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		// usage 照常入账，避免上游已产生消耗的请求完全漏记（#5148，对齐 anthropic
 		// 网关同名修复）。failover 错误恒定 result=nil，不会重复计费。
 		submitMessagesUsage := func(res *service.OpenAIForwardResult) {
-			if res == nil {
+			if res == nil || (account.IsBasispointsExcelShadow() && !res.HasExcelBillableUsage()) {
 				return
 			}
+			if account.IsOpenAISiwc() && service.IsOpenAISiwcEligibilityError(res.UpstreamErrorCause) && !res.BillableFailure {
+				return
+			}
+			attachOpenAITimingBreakdownFromContext(c, res)
 			stampOpenAIRequestedReasoningEffort(res, c)
 			channelUsageFields := clientRequestedUsageFields(c, channelMappingMsg, reqModel, res.UpstreamModel)
 			userAgent := c.GetHeader("User-Agent")
@@ -2417,6 +2424,13 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		}
 		if err != nil && ((result != nil && (result.ClientDisconnect || result.ClientDisconnected)) || failoverClientGone(c)) {
 			pendingImageCooldown.discardAttempt(err)
+			// Preserve observed usage without charging an empty partial result by request.
+			// Excel keeps its measured/estimated usage policy in submitMessagesUsage.
+			if result != nil && (account.IsBasispointsExcelShadow() ||
+				result.Usage != (service.OpenAIUsage{}) || result.ImageCount > 0 || result.SearchCount > 0 ||
+				(result.CreditCost != nil && *result.CreditCost > 0)) {
+				submitMessagesUsage(result)
+			}
 			return
 		}
 		var failoverErr *service.UpstreamFailoverError

@@ -42,6 +42,17 @@ type Endpoint struct {
 	AmzTarget string
 }
 
+// ExchangeObserver optionally observes an exchange before status handling consumes its body.
+type ExchangeObserver func(*http.Request, func() (*http.Response, error)) (*http.Response, error)
+
+type ClientOptions struct {
+	ExchangeObserver ExchangeObserver
+	HTTPClient       *http.Client
+	Endpoints        []Endpoint
+	UserAgent        string
+	AmzUserAgent     string
+	AgentMode        string
+}
 
 // Client uses Kiro-compatible application headers and account-provided client
 // fingerprint fields. TLS-level impersonation is intentionally left to the
@@ -288,6 +299,14 @@ func endpointAttemptSummary(err error) string {
 		return fmt.Sprintf("%s HTTP %d", statusErr.Endpoint, statusErr.StatusCode)
 	}
 	return err.Error()
+}
+
+func (c *Client) doExchange(req *http.Request) (*http.Response, error) {
+	client := proberequest.Client(c.httpClient, req.Context())
+	if c.exchangeObserver != nil {
+		return c.exchangeObserver(req, func() (*http.Response, error) { return client.Do(req) })
+	}
+	return client.Do(req)
 }
 
 func (c *Client) setHeaders(req *http.Request, endpoint Endpoint, accessToken string) {

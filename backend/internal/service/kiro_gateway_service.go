@@ -86,6 +86,7 @@ func (s *KiroGatewayService) upstreamClientForAccount(ctx context.Context, accou
 	}
 	return kiro.NewClient(kiro.ClientOptions{HTTPClient: httpClient, ExchangeObserver: kiroAccountTestExchangeObserver(proxyURL)}), nil
 }
+
 // kiroResponseHeaderTimeout bounds only the wait for Kiro response headers,
 // matching the other upstreams. The streamed body is not bounded by it.
 const kiroResponseHeaderTimeout = 300 * time.Second

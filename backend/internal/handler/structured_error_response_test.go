@@ -1,12 +1,59 @@
 package handler
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
 
+func TestExcelRetryExhaustionFailoverPublicOutputs(t *testing.T) {
+	for _, path := range []string{"/v1/responses", "/v1/chat/completions", "/v1/messages"} {
+		for _, streaming := range []bool{false, true} {
+			for _, exhausted := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/stream=%t/exhausted=%t", path, streaming, exhausted), func(t *testing.T) {
+					w := httptest.NewRecorder()
+					c, _ := gin.CreateTestContext(w)
+					c.Request = httptest.NewRequest(http.MethodPost, path, nil)
+					err := &service.UpstreamFailoverError{StatusCode: http.StatusServiceUnavailable, ExcelRetryExhausted: exhausted}
+					h := &OpenAIGatewayHandler{}
+					if path == "/v1/messages" {
+						h.handleAnthropicFailoverExhausted(c, err, streaming)
+					} else {
+						h.handleFailoverExhausted(c, err, streaming)
+					}
+					body := w.Body.String()
+					if streaming {
+						for _, line := range strings.Split(body, "\n") {
+							if strings.HasPrefix(line, "data: ") {
+								body = strings.TrimPrefix(line, "data: ")
+								break
+							}
+						}
+					} else {
+						require.Equal(t, http.StatusBadGateway, w.Code)
+					}
+					var payload map[string]any
+					require.NoError(t, json.Unmarshal([]byte(body), &payload))
+					if exhausted {
+						require.Equal(t, true, payload["retryable"])
+					} else {
+						require.NotContains(t, payload, "retryable")
+					}
+					require.False(t, err.RetryableOnSameAccount)
+				})
+			}
+		}
+	}
+}
 
 func TestStructuredNoAvailableAccountsGroupRedaction(t *testing.T) {
 	for _, reason := range []string{"no_available_accounts", "channel_model_restricted", "model_unsupported"} {

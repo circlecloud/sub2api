@@ -1,11 +1,33 @@
 package service
 
 import (
+	"context"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestPreviewExcelProfitAdmissionMatchesRuntimeLedgerRate(t *testing.T) {
+	for _, rate := range []*float64{nil, floatPtr(0), floatPtr(0.25), floatPtr(1), floatPtr(2)} {
+		parent, excel, spark := excelResourceAccounts()
+		parent.RateMultiplier = rate
+		excel.RateMultiplier, spark.RateMultiplier = floatPtr(0.1), floatPtr(0.1)
+		runtime, err := ComposeExcelShadowRuntimeAccount(excel, parent)
+		require.NoError(t, err)
+		ctx := context.WithValue(context.Background(), openAIProfitControlGateCtxKey{}, &openAIProfitControlGate{threshold: 0.5})
+		for _, account := range []*Account{runtime, spark} {
+			preview := previewAccountProfitAdmission(account, true, 0.5, 0.25, time.Now())
+			veto, _ := openAIProfitControlVetoReason(ctx, account)
+			require.Equal(t, veto, preview.Class != ProfitPreviewClassAdmitted)
+			require.Equal(t, account.effectiveLedgerRateMultiplier(), preview.AccountRate)
+			require.Equal(t, 0.1, *account.RateMultiplier)
+			if account == runtime && rate != nil && *rate == 1 {
+				require.Contains(t, preview.Warnings, ProfitPreviewWarningManualRateOne)
+			}
+		}
+	}
+}
 
 func TestPreviewProfitAdmissionUsesAccountRatesAndPreinitializesModels(t *testing.T) {
 	now := time.Now()

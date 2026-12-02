@@ -244,9 +244,38 @@
 
 
       <!-- Terminal Output -->
-      <div class="group relative">
+      <div
+        data-testid="test-terminal"
+        class="relative min-w-0"
+      >
+        <div
+          v-if="outputLines.length > 0 || imageProtocolLines.length > 0 || status === 'error'"
+          data-testid="test-terminal-actions"
+          class="absolute right-2 top-2 z-10 flex max-w-[calc(100%-1rem)] items-center justify-end gap-2"
+        >
+          <button
+            v-if="hasRawResponse"
+            type="button"
+            data-testid="test-raw-response"
+            :aria-label="t('admin.accounts.rawResponse')"
+            @click="showRawResponse = true"
+            class="rounded-lg bg-gray-800/80 px-2 py-1.5 text-xs font-medium text-gray-300 transition-colors hover:bg-gray-700 hover:text-white focus-visible:ring-2 focus-visible:ring-primary-500"
+          >
+            {{ t('admin.accounts.rawResponse') }}
+          </button>
+          <button
+            type="button"
+            @click="copyOutput"
+            class="rounded-lg bg-gray-800/80 p-1.5 text-gray-300 transition-colors hover:bg-gray-700 hover:text-white focus-visible:ring-2 focus-visible:ring-primary-500"
+            :title="t('admin.accounts.copyOutput')"
+            :aria-label="t('admin.accounts.copyOutput')"
+          >
+            <Icon name="link" size="sm" :stroke-width="2" />
+          </button>
+        </div>
         <div
           ref="terminalRef"
+          data-testid="test-terminal-output"
           class="max-h-[240px] min-h-[120px] overflow-y-auto rounded-xl border border-gray-700 bg-gray-900 p-4 font-mono text-sm dark:border-gray-800 dark:bg-black"
         >
           <!-- Status Line -->
@@ -288,7 +317,7 @@
             class="mt-3 flex items-center gap-2 border-t border-gray-700 pt-3 text-red-400"
           >
             <Icon name="x" size="sm" :stroke-width="2" />
-            <span>{{ errorMessage }}</span>
+            <span data-testid="test-error" class="min-w-0 whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{{ errorMessage }}</span>
           </div>
         </div>
 
@@ -397,6 +426,35 @@
       </div>
     </div>
 
+    <BaseDialog
+      :show="show && showRawResponse"
+      :title="t('admin.accounts.rawResponse')"
+      width="wide"
+      :z-index="60"
+      @close="showRawResponse = false"
+    >
+      <div v-if="show && showRawResponse" data-testid="test-raw-response-dialog" class="min-w-0 space-y-3 text-sm text-gray-700 dark:text-gray-200">
+        <div v-if="upstreamStatusText" data-testid="test-upstream-status">{{ upstreamStatusText }}</div>
+        <div v-if="upstreamError.error_response_body !== undefined" data-testid="test-error-body-section" class="min-w-0 space-y-2">
+          <div class="font-medium">{{ errorBodyLabel }}</div>
+          <pre
+            v-if="upstreamError.error_response_body !== ''"
+            data-testid="test-error-body"
+            tabindex="0"
+            :aria-label="errorBodyLabel"
+            class="max-h-[60vh] overflow-auto whitespace-pre rounded-lg border border-gray-200 bg-gray-50 p-3 font-mono text-xs dark:border-dark-600 dark:bg-dark-900"
+          >{{ upstreamError.error_response_body }}</pre>
+          <div v-else data-testid="test-error-body-empty">{{ t('admin.accounts.testErrorBodyEmpty') }}</div>
+        </div>
+        <div v-if="upstreamTruncationText" data-testid="test-error-body-limit" class="text-amber-700 dark:text-amber-400">{{ upstreamTruncationText }}</div>
+      </div>
+      <template #footer>
+        <button type="button" class="btn btn-secondary" @click="showRawResponse = false">
+          {{ t('common.close') }}
+        </button>
+      </template>
+    </BaseDialog>
+
     <template #footer>
       <div class="flex justify-end gap-3">
         <button
@@ -491,7 +549,40 @@ const imageProtocolLines = computed(() => [imageRequestProtocol.value, imageUpst
 const streamingContent = ref('')
 const interruptedContentIndex = ref<number | null>(null)
 const errorMessage = ref('')
-const availableModels = ref<ClaudeModel[]>([])
+interface UpstreamErrorDetails {
+  upstream_status_code?: number
+  upstream_response_received?: boolean
+  error_response_body?: string
+  error_response_body_truncated?: boolean
+  error_response_body_limit?: number
+}
+const upstreamError = ref<UpstreamErrorDetails>({})
+const showRawResponse = ref(false)
+const adminHttpStatus = ref<number>()
+const errorBodyLabel = computed(() => t(adminHttpStatus.value !== undefined ? 'admin.accounts.testAdminErrorBody' : 'admin.accounts.testErrorBody'))
+const upstreamStatusText = computed(() => {
+  if (adminHttpStatus.value !== undefined) return t('admin.accounts.testAdminStatus', { status: adminHttpStatus.value })
+  if (upstreamError.value.upstream_response_received === false) return t('admin.accounts.testNoUpstreamResponse')
+  if (upstreamError.value.upstream_status_code !== undefined) return t('admin.accounts.testUpstreamStatus', { status: upstreamError.value.upstream_status_code })
+  return ''
+})
+const upstreamTruncationText = computed(() => {
+  if (!upstreamError.value.error_response_body_truncated) return ''
+  return upstreamError.value.error_response_body_limit !== undefined && upstreamError.value.error_response_body_limit > 0
+    ? t('admin.accounts.testErrorBodyLimit', { limit: upstreamError.value.error_response_body_limit })
+    : t('admin.accounts.testErrorBodyTruncated')
+})
+const hasRawResponse = computed(() => status.value === 'error' && (
+  upstreamError.value.error_response_body !== undefined || !!upstreamStatusText.value || !!upstreamTruncationText.value
+))
+interface AccountTestModel extends ClaudeModel {
+  gemini_image_capabilities?: {
+    model_id: string
+    aspect_ratios: string[]
+    image_sizes: string[]
+  }
+}
+const availableModels = ref<AccountTestModel[]>([])
 const selectedModelId = ref('')
 const testPrompt = ref('')
 const promptEdited = ref(false)
@@ -977,6 +1068,10 @@ const resetState = () => {
   streamingContent.value = ''
   interruptedContentIndex.value = null
   errorMessage.value = ''
+  showRawResponse.value = false
+  upstreamError.value = {}
+  adminHttpStatus.value = undefined
+  clearReferenceCollage()
   generatedImages.value = []
   generatedAudios.value = []
   generatedVideos.value = []
@@ -1349,8 +1444,19 @@ const handleEvent = (event: ModelAudit & UpstreamErrorDetails & {
 }
 
 const copyOutput = () => {
-  const text = outputLines.value.map((l) => l.text).join('\n')
-  copyToClipboard(text, t('admin.accounts.outputCopied'))
+  const lines = outputLines.value.flatMap(line => line.isResponseHeader
+    ? [line.text, ...imageProtocolLines.value]
+    : [line.text])
+  if (status.value === 'error') {
+    lines.push(errorMessage.value)
+    if (upstreamStatusText.value) lines.push(upstreamStatusText.value)
+    if (upstreamError.value.error_response_body !== undefined) {
+      lines.push(errorBodyLabel.value, upstreamError.value.error_response_body === ''
+        ? t('admin.accounts.testErrorBodyEmpty') : upstreamError.value.error_response_body)
+    }
+    if (upstreamTruncationText.value) lines.push(upstreamTruncationText.value)
+  }
+  copyToClipboard(lines.join('\n'), t('admin.accounts.outputCopied'))
 }
 </script>
 

@@ -86,7 +86,21 @@ func (s *OpenAIGatewayService) ParseOpenAIImagePreuploadRequest(ctx context.Cont
 	}
 	req.Uploads = normalizeOpenAIImagePreuploadUploads(req.Uploads)
 	req.Files = normalizeOpenAIFilePreuploadUploads(req.Files)
+	if err := validateOpenAIImagePreuploadByteLimits(req); err != nil {
+		return nil, err
+	}
 	return req, nil
+}
+
+func validateOpenAIImagePreuploadByteLimits(req *OpenAIImagePreuploadRequest) error {
+	for _, uploads := range [][]OpenAIImagesUpload{req.Uploads, req.Files} {
+		for _, upload := range uploads {
+			if err := validateOpenAIReferenceInputDataSize(upload.Data); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func parseOpenAIImagePreuploadMultipartRequest(body []byte, contentType string) (*OpenAIImagePreuploadRequest, error) {
@@ -209,6 +223,9 @@ func (s *OpenAIGatewayService) parseOpenAIImagePreuploadJSONRequest(ctx context.
 			data, err := base64.StdEncoding.DecodeString(content)
 			if err != nil {
 				return nil, fmt.Errorf("files[%d].content: decode base64: %w", i, err)
+			}
+			if err := validateOpenAIReferenceTextInputSize(len(data)); err != nil {
+				return nil, fmt.Errorf("files[%d].content: %w", i, err)
 			}
 			upload = OpenAIImagesUpload{
 				FieldName:   "file",
@@ -382,6 +399,9 @@ func (s *OpenAIGatewayService) CreateOpenAIImagePreupload(ctx context.Context, a
 	}
 	if len(req.Uploads) == 0 && len(req.Files) == 0 {
 		return nil, fmt.Errorf("images or files are required")
+	}
+	if err := validateOpenAIImagePreuploadByteLimits(req); err != nil {
+		return nil, err
 	}
 	if !isOpenAIBackendImageRouteAccount(account) {
 		return nil, fmt.Errorf("openai image preupload requires a backend-routed openai oauth account")

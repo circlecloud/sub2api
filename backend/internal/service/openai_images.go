@@ -434,6 +434,7 @@ func parseOpenAIImagesJSONRequest(body []byte, req *OpenAIImagesRequest) error {
 	}
 
 	if nResult := gjson.GetBytes(body, "n"); nResult.Exists() {
+		req.ExplicitN = true
 		if nResult.Type != gjson.Number {
 			return fmt.Errorf("invalid n field type")
 		}
@@ -507,6 +508,10 @@ func parseOpenAIImagesJSONRequest(body []byte, req *OpenAIImagesRequest) error {
 }
 
 func parseOpenAIImagesMultipartRequest(body []byte, contentType string, req *OpenAIImagesRequest) error {
+	return parseOpenAIImagesMultipartRequestWithImagePolicy(body, contentType, req, false)
+}
+
+func parseOpenAIImagesMultipartRequestWithImagePolicy(body []byte, contentType string, req *OpenAIImagesRequest, unlimitedImages bool) error {
 	_, params, err := mime.ParseMediaType(contentType)
 	if err != nil {
 		return fmt.Errorf("invalid multipart content-type: %w", err)
@@ -610,6 +615,7 @@ func parseOpenAIImagesMultipartRequest(body []byte, contentType string, req *Ope
 			}
 			req.Stream = parsed
 		case "n":
+			req.ExplicitN = true
 			n, err := strconv.Atoi(value)
 			if err != nil || n <= 0 {
 				return fmt.Errorf("n must be a positive integer")

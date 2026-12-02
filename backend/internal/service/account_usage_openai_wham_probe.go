@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -116,8 +117,57 @@ func extractOpenAIWhamUsageSnapshot(resp *http.Response) (map[string]any, *time.
 	planType := normalizeOpenAIPlanType(payload.PlanType)
 	now := time.Now().UTC()
 	snapshot := buildOpenAICodexSnapshotFromWhamUsage(payload.RateLimit, now)
+	updates := buildCompleteOpenAIWhamUsageUpdates(payload.RateLimit, snapshot, now)
 	resetAt := codexRateLimitResetAtFromSnapshot(snapshot, now)
 	return updates, resetAt, planType, nil
+}
+
+// Full WHAM responses share the same patch contract across all write sources.
+// Response headers deliberately use buildCodexUsageExtraUpdates instead.
+func buildCompleteOpenAIWhamUsageUpdates(rateLimit *openAIWhamRateLimit, snapshot *OpenAICodexUsageSnapshot, now time.Time) map[string]any {
+	updates := buildCodexUsageExtraUpdates(snapshot, now)
+	if updates == nil {
+		return nil
+	}
+	if completeOpenAIWhamWindows(rateLimit) {
+		// A successful full body, unlike response headers, confirms absent windows.
+		// Keep its own timestamp: partial header samples must not renew this proof.
+		updates["codex_usage_complete_at"] = now.UTC().Format(time.RFC3339)
+		// UpdateExtra merges JSONB. Explicit nulls replace old quota/reset fields
+		// when a window disappears or its primary/secondary mapping changes.
+		for _, window := range []string{"primary", "secondary", "5h", "7d"} {
+			for _, field := range []string{"used_percent", "reset_after_seconds", "window_minutes"} {
+				key := "codex_" + window + "_" + field
+				if _, exists := updates[key]; !exists {
+					updates[key] = nil
+				}
+			}
+		}
+		for _, window := range []string{"5h", "7d"} {
+			for _, field := range []string{"reset_at", "reset_at_relative"} {
+				key := "codex_" + window + "_" + field
+				if _, exists := updates[key]; !exists {
+					updates[key] = nil
+				}
+			}
+		}
+		updates["codex_primary_over_secondary_percent"] = nil
+	}
+	return updates
+}
+
+// completeOpenAIWhamWindows requires usable data for every declared window.
+// Empty or partially decoded bodies do not establish window absence.
+func completeOpenAIWhamWindows(rateLimit *openAIWhamRateLimit) bool {
+	if rateLimit == nil || (rateLimit.PrimaryWindow == nil && rateLimit.SecondaryWindow == nil) {
+		return false
+	}
+	for _, window := range []*openAIWhamUsageWindow{rateLimit.PrimaryWindow, rateLimit.SecondaryWindow} {
+		if window != nil && (validOpenAIWhamUsedPercent(window.UsedPercent) == nil || whamWindowMinutes(window.LimitWindowSeconds) == nil) {
+			return false
+		}
+	}
+	return true
 }
 
 func persistOpenAIUsageProbePlanType(ctx context.Context, repo AccountRepository, account *Account, rawPlanType string) {
@@ -154,11 +204,13 @@ func buildOpenAICodexSnapshotFromWhamUsage(rateLimit *openAIWhamRateLimit, now t
 	}
 	hasData := false
 	if rateLimit.PrimaryWindow != nil {
+		snapshot.PrimaryUsedPercent = validOpenAIWhamUsedPercent(rateLimit.PrimaryWindow.UsedPercent)
 		snapshot.PrimaryResetAfterSeconds = whamResetAfterSeconds(rateLimit.PrimaryWindow.ResetAfterSeconds, rateLimit.PrimaryWindow.ResetAt, now)
 		snapshot.PrimaryWindowMinutes = whamWindowMinutes(rateLimit.PrimaryWindow.LimitWindowSeconds)
 		hasData = hasData || snapshot.PrimaryUsedPercent != nil || snapshot.PrimaryResetAfterSeconds != nil || snapshot.PrimaryWindowMinutes != nil
 	}
 	if rateLimit.SecondaryWindow != nil {
+		snapshot.SecondaryUsedPercent = validOpenAIWhamUsedPercent(rateLimit.SecondaryWindow.UsedPercent)
 		snapshot.SecondaryResetAfterSeconds = whamResetAfterSeconds(rateLimit.SecondaryWindow.ResetAfterSeconds, rateLimit.SecondaryWindow.ResetAt, now)
 		snapshot.SecondaryWindowMinutes = whamWindowMinutes(rateLimit.SecondaryWindow.LimitWindowSeconds)
 		hasData = hasData || snapshot.SecondaryUsedPercent != nil || snapshot.SecondaryResetAfterSeconds != nil || snapshot.SecondaryWindowMinutes != nil
@@ -167,6 +219,13 @@ func buildOpenAICodexSnapshotFromWhamUsage(rateLimit *openAIWhamRateLimit, now t
 		return nil
 	}
 	return snapshot
+}
+
+func validOpenAIWhamUsedPercent(value *float64) *float64 {
+	if value == nil || *value < 0 || math.IsNaN(*value) || math.IsInf(*value, 0) {
+		return nil
+	}
+	return cloneOptionalFloat64(value)
 }
 
 func cloneOptionalFloat64(value *float64) *float64 {

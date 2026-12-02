@@ -1913,6 +1913,54 @@ func (s *AccountRepoSuite) TestBulkUpdate_MergeExtra() {
 	s.Require().Equal("new_val", got.Extra["new_key"])
 }
 
+func (s *AccountRepoSuite) TestBulkUpdate_SkipExtraForShadows() {
+	parent := mustCreateAccount(s.T(), s.client, &service.Account{
+		Name: "bulk-extra-parent", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+		Extra: map[string]any{"openai_long_context_billing_enabled": false},
+	})
+	shadow := mustCreateAccount(s.T(), s.client, &service.Account{
+		Name: "bulk-extra-shadow", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+		ParentAccountID: &parent.ID,
+		QuotaDimension:  service.QuotaDimensionSpark,
+		Extra:           map[string]any{"openai_long_context_billing_enabled": false},
+	})
+	status := service.StatusDisabled
+	var storedParentID *int64
+	var storedBeforeLongContext bool
+	s.Require().NoError(scanSingleRow(
+		s.ctx,
+		s.repo.sql,
+		"SELECT parent_account_id, COALESCE((extra->>'openai_long_context_billing_enabled')::boolean, false) FROM accounts WHERE id = $1",
+		[]any{shadow.ID},
+		&storedParentID,
+		&storedBeforeLongContext,
+	))
+	s.Require().NotNil(storedParentID)
+	s.Require().Equal(parent.ID, *storedParentID)
+	s.Require().False(storedBeforeLongContext)
+
+	affected, err := s.repo.BulkUpdate(s.ctx, []int64{parent.ID, shadow.ID}, service.AccountBulkUpdate{
+		Status:              &status,
+		Extra:               map[string]any{"openai_long_context_billing_enabled": true},
+		SkipExtraForShadows: true,
+	})
+	s.Require().NoError(err)
+	s.Require().Equal(int64(2), affected)
+
+	gotParent, err := s.repo.GetByID(s.ctx, parent.ID)
+	s.Require().NoError(err)
+	gotShadow, err := s.repo.GetByID(s.ctx, shadow.ID)
+	s.Require().NoError(err)
+	s.Require().NotNil(gotShadow.ParentAccountID)
+	s.Require().Equal(parent.ID, *gotShadow.ParentAccountID)
+	s.Require().Equal(true, gotParent.Extra["openai_long_context_billing_enabled"])
+	// The parent update is authoritative; the database inheritance trigger mirrors
+	// the effective value to shadows even though the bulk UPDATE skips their extra.
+	s.Require().Equal(true, gotShadow.Extra["openai_long_context_billing_enabled"])
+	s.Require().Equal(status, gotParent.Status)
+	s.Require().Equal(status, gotShadow.Status)
+}
+
 func (s *AccountRepoSuite) TestBulkUpdate_EmptyIDs() {
 	affected, err := s.repo.BulkUpdate(s.ctx, []int64{}, service.AccountBulkUpdate{})
 	s.Require().NoError(err)

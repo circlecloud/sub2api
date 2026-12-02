@@ -79,10 +79,15 @@ func (s *OpenAIQuotaService) referralAccount(ctx context.Context, id int64, send
 		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_REFERRAL_INVALID_ACCOUNT", "referrals require an OpenAI OAuth account")
 	}
 	if a.IsShadow() {
-		if sending {
+		if sending && !a.IsBasispointsExcelShadow() {
 			return nil, infraerrors.New(http.StatusConflict, "OPENAI_REFERRAL_SHADOW_ACCOUNT", "send invitations from the parent account")
 		}
-		resolved, err := resolveCredentialAccount(ctx, s.accountRepo, a)
+		var resolved *Account
+		if a.IsBasispointsExcelShadow() {
+			resolved, err = resolveExcelQuotaSnapshotAccount(ctx, s.accountRepo, a)
+		} else {
+			resolved, err = resolveCredentialAccount(ctx, s.accountRepo, a)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -98,7 +103,13 @@ func referralProgram(a *Account) string {
 	if strings.EqualFold(a.GetCredential("account_type"), "workspace") {
 		return openAIReferralWorkspace
 	}
-	switch strings.ToLower(strings.TrimSpace(a.GetCredential("plan_type"))) {
+	planType := a.GetCredential("plan_type")
+	if IsOpenAIWebAccount(a) {
+		if credential, err := OpenAIWebSessionCredentialFromAccount(a); err == nil && credential.PlanType != "" {
+			planType = credential.PlanType
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(planType)) {
 	case "team", "business", "self_serve_business_prolite", "self_serve_business_usage_based", "free_workspace", "enterprise", "enterprise_cbp_usage_based", "enterprise_cbp_automation", "edu", "education":
 		return openAIReferralWorkspace
 	default:
@@ -150,7 +161,7 @@ func (s *OpenAIQuotaService) CacheReferralSnapshot(ctx context.Context, id int64
 	if err := scopedAccountIDAccess(ctx, s.accountRepo, id, scopedAccountOperation(ctx, "openai.referrals.read"), true); err != nil {
 		return err
 	}
-	return s.accountRepo.UpdateExtra(ctx, id, map[string]any{openAIReferralSnapshotKey: eligibility})
+	return s.updateOAuthSnapshot(ctx, id, map[string]any{openAIReferralSnapshotKey: eligibility})
 }
 
 type OpenAIReferralSendRequest struct {

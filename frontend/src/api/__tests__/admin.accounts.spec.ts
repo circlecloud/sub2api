@@ -15,6 +15,11 @@ vi.mock('@/api/client', () => ({
 }))
 
 import {
+  list,
+  listWithEtag,
+  previewBulkUpdateTargets,
+  resolveBulkUpdateTargets,
+  createExcelShadow,
   update,
   getById,
   bulkUpdate,
@@ -30,6 +35,39 @@ import {
 } from '@/api/admin/accounts'
 
 describe('admin accounts api', () => {
+  it('resolves selected account identity by IDs without requesting credentials', async () => {
+    const result = { total: 1, items: [{ id: 42, platform: 'openai', type: 'oauth', parent_account_id: 1, upstream_protocol: 'excel', quota_dimension: 'global' }] }
+    post.mockResolvedValueOnce({ data: result })
+    expect(await resolveBulkUpdateTargets({ account_ids: [42] })).toEqual(result)
+    expect(post).toHaveBeenCalledWith('/admin/accounts/bulk-update/resolve', { account_ids: [42] })
+    expect(get).not.toHaveBeenCalled()
+  })
+
+  it('preserves the preview capability summary', async () => {
+    const response = { count: 100, platforms: ['openai'], types: ['oauth'], capabilities: { identity_complete: true, all_excel: true, has_excel: true, has_other_shadow: false, can_edit_proxy: true, can_edit_excel_fast_billing: true, can_edit_temp_unschedulable: true, can_edit_compact: false, can_edit_long_context: false, min_concurrency: 0 } }
+    post.mockResolvedValueOnce({ data: response })
+    expect(await previewBulkUpdateTargets({ shadow_type: 'excel' })).toEqual(response)
+    expect(post).toHaveBeenCalledWith('/admin/accounts/bulk-update/preview', { filters: { shadow_type: 'excel' } })
+  })
+
+  it.each(['none', 'all', 'spark', 'excel'])('forwards shadow_type=%s across all filtered requests', async shadow_type => {
+    const filters = { shadow_type }
+    get.mockResolvedValue({ data: {}, headers: {}, status: 200 })
+    post.mockResolvedValue({ data: {} })
+    await list(2, 20, filters)
+    await listWithEtag(2, 20, filters)
+    await previewBulkUpdateTargets(filters)
+    await resolveBulkUpdateTargets(filters)
+    await bulkUpdate({ filters, updates: { schedulable: true } })
+    await previewBatchDelete(filters)
+    await confirmBatchDelete({ filters, filters_hash: 'hash', preview_token: 'token', confirmed_hash: 'hash', confirmed_count: 1 })
+    await exportData({ filters })
+    expect(get.mock.calls.slice(0, 2).every(call => call[1].params.shadow_type === shadow_type)).toBe(true)
+    expect(get).toHaveBeenLastCalledWith('/admin/accounts/data', { params: { shadow_type } })
+    expect(post.mock.calls).toHaveLength(5)
+    for (const call of post.mock.calls) expect(call[1].filters).toEqual(filters)
+  })
+
   beforeEach(() => {
     get.mockReset()
     post.mockReset()
@@ -73,6 +111,74 @@ describe('admin accounts api', () => {
     expect(await refreshOpenAIReferrals(42)).toBe(response)
     expect(post).toHaveBeenCalledOnce()
     expect(post.mock.calls[0]).toStrictEqual(['/admin/openai/accounts/42/referrals/refresh'])
+  })
+
+  it('creates an Excel shadow without sending resource fields', async () => {
+    const response = { id: 43, name: 'Excel shadow' }
+    const payload = { name: 'Excel shadow', group_ids: [7], priority: 10, concurrency: 20 }
+    post.mockResolvedValueOnce({ data: response })
+
+    expect(await createExcelShadow(42, payload)).toBe(response)
+    expect(post).toHaveBeenCalledOnce()
+    expect(post.mock.calls[0]).toStrictEqual(['/admin/accounts/42/shadow', {
+      name: 'Excel shadow',
+      group_ids: [7],
+      proxy_id: undefined,
+      proxy_pool_config: undefined,
+      shadow_type: 'excel',
+    }])
+  })
+
+  it.each([
+    { proxy_id: undefined, proxy_pool_config: undefined },
+    { proxy_id: 0, proxy_pool_config: undefined },
+    { proxy_id: 8, proxy_pool_config: undefined },
+    { proxy_id: 9, proxy_pool_config: { count: 1, concurrency: 0 } },
+    { proxy_id: 9, proxy_pool_config: { count: 0, concurrency: 256 } }
+  ])('serializes Excel independent proxy fields in one create request: %j', async (proxy) => {
+    post.mockResolvedValueOnce({ data: { id: 43 } })
+    const payload = { name: 'Excel', ...proxy, shadow_type: 'spark', concurrency: 99,
+      credentials: { access_token: 'parent-token' }, extra: { proxy_pool_config: { count: 99, concurrency: 99 } } }
+    await createExcelShadow(42, payload)
+    expect(post).toHaveBeenCalledTimes(1)
+    expect(post).toHaveBeenCalledWith('/admin/accounts/42/shadow', {
+      name: 'Excel', group_ids: undefined, ...proxy, shadow_type: 'excel'
+    })
+    expect(put).not.toHaveBeenCalled()
+  })
+
+  it('round-trips local Excel proxy settings and explicit cleared assignments', async () => {
+    const response = { id: 43, parent_account_id: 42, upstream_protocol: 'excel', proxy_id: 9,
+      proxy_pool_config: { count: 2, concurrency: 4 }, proxy_pool_assignment: null }
+    get.mockResolvedValueOnce({ data: response })
+    expect(await getById(43)).toEqual(response)
+    const proxy = { proxy_id: 9, proxy_pool_config: { count: 0, concurrency: 0 } }
+    put.mockResolvedValueOnce({ data: { ...response, proxy_pool_config: null } })
+    const updated = await update(43, proxy)
+    expect(put).toHaveBeenCalledWith('/admin/accounts/43', proxy)
+    expect(updated.proxy_pool_config).toBeNull()
+    expect(updated.proxy_pool_assignment).toBeNull()
+    post.mockResolvedValueOnce({ data: { success: 2, failed: 0 } })
+    await bulkUpdate([42, 43], proxy)
+    expect(post).toHaveBeenCalledTimes(1)
+    expect(post.mock.calls[0][1]).toEqual({ account_ids: [42, 43], ...proxy })
+  })
+
+  it('forces the Excel shadow type when the payload supplies another type', async () => {
+    const payload = { name: 'Excel shadow', group_ids: [], shadow_type: 'spark' }
+    post.mockResolvedValueOnce({ data: { id: 43 } })
+
+    await createExcelShadow(42, payload)
+
+    expect(post).toHaveBeenCalledOnce()
+    expect(post.mock.calls[0]).toStrictEqual(['/admin/accounts/42/shadow', {
+      name: 'Excel shadow',
+      group_ids: [],
+      proxy_id: undefined,
+      proxy_pool_config: undefined,
+      shadow_type: 'excel',
+    }])
+    expect(payload.shadow_type).toBe('spark')
   })
 
   it('passes refresh-token filters through account data export', async () => {

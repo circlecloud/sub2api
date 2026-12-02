@@ -157,6 +157,11 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 
 
 	channelMapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, routingModel)
+	task.ReasoningEffortRequestModel = clientRequestModel
+	if err := h.applyOpenAIImageTaskReasoningEffortPolicyForRequest(c, apiKey, task); err != nil {
+		respondOpenAIImageTaskPreparationError(c, err, h.errorResponse)
+		return
+	}
 
 	if h.errorPassthroughService != nil {
 		service.BindErrorPassthroughService(c, h.errorPassthroughService)
@@ -590,6 +595,9 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 				var imageUpstreamErr *service.OpenAIImagesUpstreamError
 				if errors.As(err, &imageUpstreamErr) {
 					retryableServerError := service.IsOpenAIImagesRetryableUpstreamError(imageUpstreamErr)
+					if !service.IsExcelReferenceImageDownloadError(err) {
+						h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, requestModel, false, result), !retryableServerError, nil, err)
+					}
 					upstreamErrorAlreadyCommunicated := openAIForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err)
 					wroteErrorResponse := false
 					if !upstreamErrorAlreadyCommunicated {

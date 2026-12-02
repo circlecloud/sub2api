@@ -345,11 +345,21 @@ type OpenAIForwardResult struct {
 	wsAccountFailoverReplayInput []json.RawMessage
 }
 
+
 // SucceededForScheduling reports whether this result is an upstream success
 // that may clear model-scoped transient state. The zero value remains a success
 // for existing non-WS callers.
 func (r *OpenAIForwardResult) SucceededForScheduling() bool {
-	if r == nil || !r.OpenAIWSMode || r.UpstreamTerminalEvent == "" {
+	if r == nil {
+		return false
+	}
+	if r.BillableFailure || IsOpenAISiwcEligibilityError(r.UpstreamErrorCause) {
+		return false
+	}
+	if r.isExcelTextResult() {
+		return !r.UpstreamError && r.HasExcelBillableUsage() && r.UpstreamTerminalEvent == "response.completed"
+	}
+	if !r.OpenAIWSMode || r.UpstreamTerminalEvent == "" {
 		return true
 	}
 	switch r.UpstreamTerminalEvent {

@@ -63,6 +63,11 @@ func buildImagePromptWithTextFiles(prompt string, files []fireFlyTextFileReferen
 // policy; the remaining routes receive only validated image references.
 func prepareOpenAIImageRouteTextTask(task *OpenAIImageTask, upstream OpenAIImageProtocol) (*OpenAIImageTask, error) {
 	local := *task
+	if upstream == OpenAIImageProtocolExcel {
+		// Excel owns attachment classification and prompt construction, while
+		// retaining the original downstream stream for the progress reporter.
+		return &local, nil
+	}
 	if upstream == OpenAIImageProtocolResponses || upstream == OpenAIImageProtocolFireFly || upstream == OpenAIImageProtocolImages || !openAIImageTaskHasFileReference(task) {
 		return &local, nil
 	}

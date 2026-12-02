@@ -125,6 +125,57 @@ func TestScopedAdminBatchRejectsWholeRequestBeforeData(t *testing.T) {
 	}
 }
 
+func TestScopedAdminDisabledUsageChecksScopeBeforeCachedReads(t *testing.T) {
+	for _, method := range []string{"GetUsage", "GetPassiveUsage"} {
+		for _, tc := range []struct {
+			name                  string
+			excel, allowed        bool
+			rowGroup, parentGroup int64
+		}{
+			{name: "row outside scope", rowGroup: 2, parentGroup: 1},
+			{name: "parent outside scope", excel: true, rowGroup: 1, parentGroup: 2},
+			{name: "row in scope", allowed: true, rowGroup: 1, parentGroup: 1},
+			{name: "parent in scope", excel: true, allowed: true, rowGroup: 1, parentGroup: 1},
+		} {
+			t.Run(method+"/"+tc.name, func(t *testing.T) {
+				parentID := int64(2)
+				account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusError, GroupIDs: []int64{tc.rowGroup}, Extra: map[string]any{"codex_5h_used_percent": 25.0}}
+				parent := &Account{ID: parentID, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, GroupIDs: []int64{tc.parentGroup}, Extra: map[string]any{"codex_5h_used_percent": 37.0}}
+				if tc.excel {
+					account.ParentAccountID, account.UpstreamProtocol = &parentID, UpstreamProtocolExcel
+				}
+				repo := &stubQuotaAccountRepo{accounts: map[int64]*Account{account.ID: account, parentID: parent}}
+				logs := &scopedStatisticsLogRepo{}
+				svc := &AccountUsageService{accountRepo: repo, usageLogRepo: logs, cache: NewUsageCache()}
+				ctx := scopedStatisticsServiceContext("accounts.usage.read")
+				var usage *UsageInfo
+				var err error
+				if method == "GetUsage" {
+					usage, err = svc.GetUsage(ctx, account.ID, true)
+				} else {
+					usage, err = svc.GetPassiveUsage(ctx, account.ID)
+				}
+				if tc.allowed {
+					require.NoError(t, err)
+					require.NotNil(t, usage.FiveHour)
+					expected := 25.0
+					if tc.excel {
+						expected = 37.0
+					}
+					require.Equal(t, expected, usage.FiveHour.Utilization)
+					require.Equal(t, 1, logs.reads)
+				} else {
+					require.Nil(t, usage)
+					require.Equal(t, 404, infraerrors.Code(err))
+					require.Zero(t, logs.reads)
+				}
+				require.Zero(t, repo.extraUpdateCalls)
+				require.Equal(t, StatusError, account.Status)
+			})
+		}
+	}
+}
+
 func TestScopedAdminWebPassiveUsageChecksScope(t *testing.T) {
 	for _, allowed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("allowed=%t", allowed), func(t *testing.T) {
@@ -145,6 +196,56 @@ func TestScopedAdminWebPassiveUsageChecksScope(t *testing.T) {
 				require.Equal(t, 404, infraerrors.Code(err))
 			}
 		})
+	}
+}
+
+func TestScopedAdminExcelTodayStatsBatchChecksParentScope(t *testing.T) {
+	for _, batchSQL := range []bool{false, true} {
+		for _, parentScope := range []string{"allowed", "outside scope", "missing"} {
+			t.Run(fmt.Sprintf("batch=%t/parent=%s", batchSQL, parentScope), func(t *testing.T) {
+				parentID := int64(2)
+				parent := &Account{ID: parentID, Platform: PlatformOpenAI, Type: AccountTypeOAuth, GroupIDs: []int64{1}}
+				accounts := map[int64]*Account{
+					1: {ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth, GroupIDs: []int64{1}, ParentAccountID: &parentID, UpstreamProtocol: UpstreamProtocolExcel},
+					2: parent,
+					3: {ID: 3, Platform: PlatformOpenAI, Type: AccountTypeOAuth, GroupIDs: []int64{1}},
+				}
+				if parentScope == "outside scope" {
+					parent.GroupIDs = []int64{2}
+				} else if parentScope == "missing" {
+					delete(accounts, parentID)
+				}
+				logs := &excelTodayLogRepo{stats: map[int64]*usagestats.AccountStats{parentID: {Cost: 23}, 3: {Cost: 11}}}
+				batchLogs := &excelTodayBatchLogRepo{excelTodayLogRepo: logs}
+				svc := &AccountUsageService{accountRepo: &excelTodayAccountRepo{accounts: accounts}, usageLogRepo: logs}
+				if batchSQL {
+					svc.usageLogRepo = batchLogs
+				}
+				ctx := scopedStatisticsServiceContext("accounts.stats.read")
+				single, singleErr := svc.GetTodayStats(ctx, 1)
+				batch, batchErr := svc.GetTodayStatsBatch(ctx, []int64{3, 1})
+				if parentScope == "allowed" {
+					require.NoError(t, singleErr)
+					require.NoError(t, batchErr)
+					require.Len(t, batch, 2)
+					require.Equal(t, 23.0, single.Cost)
+					require.Equal(t, single, batch[1])
+					require.Equal(t, 11.0, batch[3].Cost)
+					if batchSQL {
+						require.ElementsMatch(t, []int64{3, parentID}, batchLogs.batchIDs)
+					} else {
+						require.ElementsMatch(t, []int64{parentID, 3, parentID}, logs.singleIDs)
+					}
+				} else {
+					require.Nil(t, single)
+					require.Nil(t, batch)
+					require.Equal(t, 404, infraerrors.Code(singleErr))
+					require.Equal(t, 404, infraerrors.Code(batchErr))
+					require.Empty(t, logs.singleIDs)
+					require.Empty(t, batchLogs.batchIDs)
+				}
+			})
+		}
 	}
 }
 
@@ -243,7 +344,7 @@ func TestScopedAdminOpenAIUsageRefreshNeverGeneratesModelRequests(t *testing.T) 
 	for _, tc := range []struct {
 		name                     string
 		restricted, shadow, full bool
-		wantModel                int
+		wantProbe                int
 		wantUsage                float64
 	}{
 		{"受限普通账户", true, false, false, 0, 37}, {"受限影子账户", true, true, false, 0, 67},
@@ -257,8 +358,8 @@ func TestScopedAdminOpenAIUsageRefreshNeverGeneratesModelRequests(t *testing.T) 
 				a.ParentAccountID = &parentID
 				a.QuotaDimension = QuotaDimensionSpark
 			}
-			updates := make(chan map[string]any, 1)
-			repo := &sparkShadowUsageTestRepo{accounts: map[int64]*Account{1: a, 2: parent}, updateExtraCh: updates}
+			repo := newSparkShadowUsageTestRepo(a, parent)
+			updates := repo.updateExtraCh
 			var quotaCalls, nonReadCalls int
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != "GET" {
@@ -280,14 +381,13 @@ func TestScopedAdminOpenAIUsageRefreshNeverGeneratesModelRequests(t *testing.T) 
 			require.NoError(t, err)
 			previous := client.Transport
 			defer func() { client.Transport = previous }()
-			modelCalls := 0
+			probeCalls := 0
 			client.Transport = scopedUsageRoundTripper(func(r *http.Request) (*http.Response, error) {
-				modelCalls++
-				headers := make(http.Header)
-				headers.Set("x-codex-primary-used-percent", "98")
-				headers.Set("x-codex-primary-window-minutes", "300")
-				headers.Set("x-codex-primary-reset-after-seconds", "3600")
-				return &http.Response{StatusCode: 200, Header: headers, Body: io.NopCloser(strings.NewReader(""))}, nil
+				probeCalls++
+				require.Equal(t, http.MethodGet, r.Method)
+				require.True(t, strings.HasSuffix(r.URL.Path, "/usage"))
+				body := `{"rate_limit":{"primary_window":{"used_percent":98,"limit_window_seconds":18000,"reset_after_seconds":3600}}}`
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 			})
 			svc := &AccountUsageService{accountRepo: repo, openAIQuotaService: quota, cache: NewUsageCache()}
 			ctx := context.Background()
@@ -299,7 +399,7 @@ func TestScopedAdminOpenAIUsageRefreshNeverGeneratesModelRequests(t *testing.T) 
 			}
 			usage, err := svc.GetUsageForAccount(ctx, a, true)
 			require.NoError(t, err)
-			require.Equal(t, tc.wantModel, modelCalls, "读取额度不能合成模型消费请求")
+			require.Equal(t, tc.wantProbe, probeCalls, "额度探测应使用预期传输")
 			if tc.restricted {
 				require.Equal(t, 1, quotaCalls)
 				require.Zero(t, nonReadCalls)

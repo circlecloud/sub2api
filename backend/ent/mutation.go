@@ -2323,6 +2323,7 @@ type AccountMutation struct {
 	session_window_end          *time.Time
 	session_window_status       *string
 	quota_dimension             *account.QuotaDimension
+	upstream_protocol           *account.UpstreamProtocol
 	clearedFields               map[string]struct{}
 	groups                      map[int64]struct{}
 	removedgroups               map[int64]struct{}
@@ -3879,6 +3880,42 @@ func (m *AccountMutation) ResetQuotaDimension() {
 	m.quota_dimension = nil
 }
 
+// SetUpstreamProtocol sets the "upstream_protocol" field.
+func (m *AccountMutation) SetUpstreamProtocol(ap account.UpstreamProtocol) {
+	m.upstream_protocol = &ap
+}
+
+// UpstreamProtocol returns the value of the "upstream_protocol" field in the mutation.
+func (m *AccountMutation) UpstreamProtocol() (r account.UpstreamProtocol, exists bool) {
+	v := m.upstream_protocol
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldUpstreamProtocol returns the old "upstream_protocol" field's value of the Account entity.
+// If the Account object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AccountMutation) OldUpstreamProtocol(ctx context.Context) (v account.UpstreamProtocol, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldUpstreamProtocol is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldUpstreamProtocol requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldUpstreamProtocol: %w", err)
+	}
+	return oldValue.UpstreamProtocol, nil
+}
+
+// ResetUpstreamProtocol resets all changes to the "upstream_protocol" field.
+func (m *AccountMutation) ResetUpstreamProtocol() {
+	m.upstream_protocol = nil
+}
+
 // AddGroupIDs adds the "groups" edge to the Group entity by ids.
 func (m *AccountMutation) AddGroupIDs(ids ...int64) {
 	if m.groups == nil {
@@ -4142,7 +4179,7 @@ func (m *AccountMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *AccountMutation) Fields() []string {
-	fields := make([]string, 0, 31)
+	fields := make([]string, 0, 32)
 	if m.created_at != nil {
 		fields = append(fields, account.FieldCreatedAt)
 	}
@@ -4236,6 +4273,9 @@ func (m *AccountMutation) Fields() []string {
 	if m.quota_dimension != nil {
 		fields = append(fields, account.FieldQuotaDimension)
 	}
+	if m.upstream_protocol != nil {
+		fields = append(fields, account.FieldUpstreamProtocol)
+	}
 	return fields
 }
 
@@ -4306,6 +4346,8 @@ func (m *AccountMutation) Field(name string) (ent.Value, bool) {
 		return m.ParentAccountID()
 	case account.FieldQuotaDimension:
 		return m.QuotaDimension()
+	case account.FieldUpstreamProtocol:
+		return m.UpstreamProtocol()
 	}
 	return nil, false
 }
@@ -4377,6 +4419,8 @@ func (m *AccountMutation) OldField(ctx context.Context, name string) (ent.Value,
 		return m.OldParentAccountID(ctx)
 	case account.FieldQuotaDimension:
 		return m.OldQuotaDimension(ctx)
+	case account.FieldUpstreamProtocol:
+		return m.OldUpstreamProtocol(ctx)
 	}
 	return nil, fmt.Errorf("unknown Account field %s", name)
 }
@@ -4602,6 +4646,13 @@ func (m *AccountMutation) SetField(name string, value ent.Value) error {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.SetQuotaDimension(v)
+		return nil
+	case account.FieldUpstreamProtocol:
+		v, ok := value.(account.UpstreamProtocol)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetUpstreamProtocol(v)
 		return nil
 	}
 	return fmt.Errorf("unknown Account field %s", name)
@@ -4912,6 +4963,9 @@ func (m *AccountMutation) ResetField(name string) error {
 		return nil
 	case account.FieldQuotaDimension:
 		m.ResetQuotaDimension()
+		return nil
+	case account.FieldUpstreamProtocol:
+		m.ResetUpstreamProtocol()
 		return nil
 	}
 	return fmt.Errorf("unknown Account field %s", name)
@@ -30131,12 +30185,11 @@ func (m *MailCodeMailboxMutation) SetMailbox(s string) {
 	m.mailbox = &s
 }
 
-// WhereP appends storage-level predicates to the PaymentAuditLogMutation builder. Using this method,
-// users can use type-assertion to append predicates that do not depend on any generated package.
-func (m *PaymentAuditLogMutation) WhereP(ps ...func(*sql.Selector)) {
-	p := make([]predicate.PaymentAuditLog, len(ps))
-	for i := range ps {
-		p[i] = ps[i]
+// Mailbox returns the value of the "mailbox" field in the mutation.
+func (m *MailCodeMailboxMutation) Mailbox() (r string, exists bool) {
+	v := m.mailbox
+	if v == nil {
+		return
 	}
 	return *v, true
 }
@@ -30168,16 +30221,11 @@ func (m *MailCodeMailboxMutation) SetStatus(s string) {
 	m.status = &s
 }
 
-// Fields returns all fields that were changed during this mutation. Note that in
-// order to get all numeric fields that were incremented/decremented, call
-// AddedFields().
-func (m *PaymentAuditLogMutation) Fields() []string {
-	fields := make([]string, 0, 5)
-	if m.order_id != nil {
-		fields = append(fields, paymentauditlog.FieldOrderID)
-	}
-	if m.action != nil {
-		fields = append(fields, paymentauditlog.FieldAction)
+// Status returns the value of the "status" field in the mutation.
+func (m *MailCodeMailboxMutation) Status() (r string, exists bool) {
+	v := m.status
+	if v == nil {
+		return
 	}
 	return *v, true
 }
@@ -30199,84 +30247,31 @@ func (m *MailCodeMailboxMutation) OldStatus(ctx context.Context) (v string, err 
 	return oldValue.Status, nil
 }
 
-// Field returns the value of a field with the given name. The second boolean
-// return value indicates that this field was not set, or was not defined in the
-// schema.
-func (m *PaymentAuditLogMutation) Field(name string) (ent.Value, bool) {
-	switch name {
-	case paymentauditlog.FieldOrderID:
-		return m.OrderID()
-	case paymentauditlog.FieldAction:
-		return m.Action()
-	case paymentauditlog.FieldDetail:
-		return m.Detail()
-	case paymentauditlog.FieldOperator:
-		return m.Operator()
-	case paymentauditlog.FieldCreatedAt:
-		return m.CreatedAt()
-	}
-	return nil, false
+// ResetStatus resets all changes to the "status" field.
+func (m *MailCodeMailboxMutation) ResetStatus() {
+	m.status = nil
 }
 
-// OldField returns the old value of the field from the database. An error is
-// returned if the mutation operation is not UpdateOne, or the query to the
-// database failed.
-func (m *PaymentAuditLogMutation) OldField(ctx context.Context, name string) (ent.Value, error) {
-	switch name {
-	case paymentauditlog.FieldOrderID:
-		return m.OldOrderID(ctx)
-	case paymentauditlog.FieldAction:
-		return m.OldAction(ctx)
-	case paymentauditlog.FieldDetail:
-		return m.OldDetail(ctx)
-	case paymentauditlog.FieldOperator:
-		return m.OldOperator(ctx)
-	case paymentauditlog.FieldCreatedAt:
-		return m.OldCreatedAt(ctx)
+// SetNotes sets the "notes" field.
+func (m *MailCodeMailboxMutation) SetNotes(s string) {
+	m.notes = &s
+}
+
+// Notes returns the value of the "notes" field in the mutation.
+func (m *MailCodeMailboxMutation) Notes() (r string, exists bool) {
+	v := m.notes
+	if v == nil {
+		return
 	}
 	return *v, true
 }
 
-// SetField sets the value of a field with the given name. It returns an error if
-// the field is not defined in the schema, or if the type mismatched the field
-// type.
-func (m *PaymentAuditLogMutation) SetField(name string, value ent.Value) error {
-	switch name {
-	case paymentauditlog.FieldOrderID:
-		v, ok := value.(string)
-		if !ok {
-			return fmt.Errorf("unexpected type %T for field %s", value, name)
-		}
-		m.SetOrderID(v)
-		return nil
-	case paymentauditlog.FieldAction:
-		v, ok := value.(string)
-		if !ok {
-			return fmt.Errorf("unexpected type %T for field %s", value, name)
-		}
-		m.SetAction(v)
-		return nil
-	case paymentauditlog.FieldDetail:
-		v, ok := value.(string)
-		if !ok {
-			return fmt.Errorf("unexpected type %T for field %s", value, name)
-		}
-		m.SetDetail(v)
-		return nil
-	case paymentauditlog.FieldOperator:
-		v, ok := value.(string)
-		if !ok {
-			return fmt.Errorf("unexpected type %T for field %s", value, name)
-		}
-		m.SetOperator(v)
-		return nil
-	case paymentauditlog.FieldCreatedAt:
-		v, ok := value.(time.Time)
-		if !ok {
-			return fmt.Errorf("unexpected type %T for field %s", value, name)
-		}
-		m.SetCreatedAt(v)
-		return nil
+// OldNotes returns the old "notes" field's value of the MailCodeMailbox entity.
+// If the MailCodeMailbox object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *MailCodeMailboxMutation) OldNotes(ctx context.Context) (v *string, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldNotes is only allowed on UpdateOne operations")
 	}
 	if m.id == nil || m.oldValue == nil {
 		return v, errors.New("OldNotes requires an ID field in the mutation")
@@ -30294,20 +30289,16 @@ func (m *MailCodeMailboxMutation) ClearNotes() {
 	m.clearedFields[mailcodemailbox.FieldNotes] = struct{}{}
 }
 
-// AddedField returns the numeric value that was incremented/decremented on a field
-// with the given name. The second boolean return value indicates that this field
-// was not set, or was not defined in the schema.
-func (m *PaymentAuditLogMutation) AddedField(name string) (ent.Value, bool) {
-	return nil, false
+// NotesCleared returns if the "notes" field was cleared in this mutation.
+func (m *MailCodeMailboxMutation) NotesCleared() bool {
+	_, ok := m.clearedFields[mailcodemailbox.FieldNotes]
+	return ok
 }
 
-// AddField adds the value to the field with the given name. It returns an error if
-// the field is not defined in the schema, or if the type mismatched the field
-// type.
-func (m *PaymentAuditLogMutation) AddField(name string, value ent.Value) error {
-	switch name {
-	}
-	return fmt.Errorf("unknown PaymentAuditLog numeric field %s", name)
+// ResetNotes resets all changes to the "notes" field.
+func (m *MailCodeMailboxMutation) ResetNotes() {
+	m.notes = nil
+	delete(m.clearedFields, mailcodemailbox.FieldNotes)
 }
 
 // SetBoundAccountID sets the "bound_account_id" field.
@@ -30342,27 +30333,13 @@ func (m *MailCodeMailboxMutation) OldBoundAccountID(ctx context.Context) (v *int
 	return oldValue.BoundAccountID, nil
 }
 
-// ResetField resets all changes in the mutation for the field with the given name.
-// It returns an error if the field is not defined in the schema.
-func (m *PaymentAuditLogMutation) ResetField(name string) error {
-	switch name {
-	case paymentauditlog.FieldOrderID:
-		m.ResetOrderID()
-		return nil
-	case paymentauditlog.FieldAction:
-		m.ResetAction()
-		return nil
-	case paymentauditlog.FieldDetail:
-		m.ResetDetail()
-		return nil
-	case paymentauditlog.FieldOperator:
-		m.ResetOperator()
-		return nil
-	case paymentauditlog.FieldCreatedAt:
-		m.ResetCreatedAt()
-		return nil
+// AddBoundAccountID adds i to the "bound_account_id" field.
+func (m *MailCodeMailboxMutation) AddBoundAccountID(i int64) {
+	if m.addbound_account_id != nil {
+		*m.addbound_account_id += i
+	} else {
+		m.addbound_account_id = &i
 	}
-	return fmt.Errorf("unknown PaymentAuditLog field %s", name)
 }
 
 // AddedBoundAccountID returns the value that was added to the "bound_account_id" field in this mutation.
@@ -30394,10 +30371,9 @@ func (m *MailCodeMailboxMutation) ResetBoundAccountID() {
 	delete(m.clearedFields, mailcodemailbox.FieldBoundAccountID)
 }
 
-// ClearedEdges returns all edge names that were cleared in this mutation.
-func (m *PaymentAuditLogMutation) ClearedEdges() []string {
-	edges := make([]string, 0, 0)
-	return edges
+// SetLastSeenAt sets the "last_seen_at" field.
+func (m *MailCodeMailboxMutation) SetLastSeenAt(t time.Time) {
+	m.last_seen_at = &t
 }
 
 // LastSeenAt returns the value of the "last_seen_at" field in the mutation.

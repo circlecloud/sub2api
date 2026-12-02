@@ -110,6 +110,7 @@ type Config struct {
 	Idempotency             IdempotencyConfig             `mapstructure:"idempotency"`
 	BatchImage              BatchImageConfig              `mapstructure:"batch_image"`
 	ImageStorage            ImageStorageConfig            `mapstructure:"image_storage"`
+	Excel                   ExcelConfig                   `mapstructure:"excel"`
 	Plugins                 PluginConfig                  `mapstructure:"plugins"`
 
 	// Enforce only API-key spending windows in simple mode.
@@ -353,6 +354,52 @@ func (c *ImageStorageConfig) MissingCredentialKeys() []string {
 	return missing
 }
 
+// ExcelConfig controls in-memory uploads to the Excel upstream attachment endpoint.
+// The defaults and validation ceilings below are local safety limits, not upstream quotas.
+type ExcelConfig struct {
+	AttachmentUploadEnabled       bool  `mapstructure:"attachment_upload_enabled"`
+	MaxImageBytes                 int64 `mapstructure:"max_image_bytes"`
+	MaxImagesPerRequest           int   `mapstructure:"max_images_per_request"`
+	UploadTimeoutSeconds          int   `mapstructure:"upload_timeout_seconds"`
+	UploadCacheSize               int   `mapstructure:"upload_cache_size"`
+	PictureRetryLimit             int   `mapstructure:"picture_retry_limit"`
+	ImageGenerationTimeoutSeconds int   `mapstructure:"image_generation_timeout_seconds"`
+}
+
+// DefaultExcelConfig returns local resource budgets for Excel pictures.
+func DefaultExcelConfig() ExcelConfig {
+	return ExcelConfig{
+		AttachmentUploadEnabled:       true,
+		MaxImageBytes:                 10 * 1024 * 1024,
+		MaxImagesPerRequest:           8,
+		UploadTimeoutSeconds:          120,
+		UploadCacheSize:               256,
+		PictureRetryLimit:             3,
+		ImageGenerationTimeoutSeconds: 600,
+	}
+}
+
+func (c ExcelConfig) Validate() error {
+	if c.ImageGenerationTimeoutSeconds < 0 || c.ImageGenerationTimeoutSeconds > 1800 {
+		return fmt.Errorf("excel.image_generation_timeout_seconds must be between 0 and 1800")
+	}
+	if c.MaxImageBytes < 1 || c.MaxImageBytes > 32*1024*1024 {
+		return fmt.Errorf("excel.max_image_bytes must be between 1 and 33554432 (local safety limit)")
+	}
+	if c.MaxImagesPerRequest < 1 || c.MaxImagesPerRequest > 32 {
+		return fmt.Errorf("excel.max_images_per_request must be between 1 and 32 (local safety limit)")
+	}
+	if c.UploadTimeoutSeconds < 1 || c.UploadTimeoutSeconds > 600 {
+		return fmt.Errorf("excel.upload_timeout_seconds must be between 1 and 600")
+	}
+	if c.UploadCacheSize < 0 || c.UploadCacheSize > 65536 {
+		return fmt.Errorf("excel.upload_cache_size must be between 0 and 65536")
+	}
+	if c.PictureRetryLimit < 0 || c.PictureRetryLimit > 8 {
+		return fmt.Errorf("excel.picture_retry_limit must be between 0 and 8")
+	}
+	return nil
+}
 
 type LinuxDoConnectConfig struct {
 	Enabled             bool   `mapstructure:"enabled"`
@@ -2499,6 +2546,15 @@ func setDefaults() {
 	viper.SetDefault("batch_image.vertex_batch_prediction_base_url", "")
 	viper.SetDefault("batch_image.vertex_gcs_base_url", "")
 
+	// Excel attachments: local in-memory upload budgets, not upstream quotas.
+	excelDefaults := DefaultExcelConfig()
+	viper.SetDefault("excel.attachment_upload_enabled", excelDefaults.AttachmentUploadEnabled)
+	viper.SetDefault("excel.max_image_bytes", excelDefaults.MaxImageBytes)
+	viper.SetDefault("excel.max_images_per_request", excelDefaults.MaxImagesPerRequest)
+	viper.SetDefault("excel.upload_timeout_seconds", excelDefaults.UploadTimeoutSeconds)
+	viper.SetDefault("excel.image_generation_timeout_seconds", excelDefaults.ImageGenerationTimeoutSeconds)
+	viper.SetDefault("excel.upload_cache_size", excelDefaults.UploadCacheSize)
+	viper.SetDefault("excel.picture_retry_limit", excelDefaults.PictureRetryLimit)
 	// Image storage (async image task result offload to S3-compatible object storage)
 	viper.SetDefault("image_storage.enabled", false)
 	viper.SetDefault("image_storage.region", "auto")
@@ -3050,9 +3106,13 @@ func normalizeOpenAIWarmPoolConfig(cfg *GatewayOpenAIAccountWarmPoolConfig) {
 		"reasons", reasons)
 	cfg.Enabled = false
 }
+
 func (c *Config) Validate() error {
 	if c.Gateway.MinOutputTokens < 16 {
 		return fmt.Errorf("gateway.min_output_tokens must be at least 16")
+	}
+	if err := c.Excel.Validate(); err != nil {
+		return err
 	}
 	forwardedClientIPHeaders, err := NormalizeForwardedClientIPHeaders(c.Security.ForwardedClientIPHeaders)
 	if err != nil {

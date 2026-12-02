@@ -11,6 +11,8 @@ import {
 import { useI18n } from 'vue-i18n'
 import { adminAPI } from '@/api/admin'
 import { apiClient } from '@/api/client'
+import type { BulkAccountFilters, BulkAccountTargetRef } from '@/api/admin/accounts'
+import { isAccountIdentityReliable, type AccountEditCapabilities } from '@/utils/accountEditCapabilities'
 import {
   runOpenAILoginFlowStream,
   type OpenAILoginFlowLogEvent,
@@ -195,6 +197,10 @@ interface BatchTestSummary {
 }
 
 type MaybeReadonlyRef<T> = Ref<T> | ComputedRef<T>
+
+export type AccountShadowKind = 'spark' | 'excel'
+export type AccountShadowMetadata = Pick<Account, 'id' | 'platform' | 'type'> &
+  Partial<Pick<Account, 'name' | 'credentials' | 'parent_account_id' | 'upstream_protocol' | 'quota_dimension'>>
 
 export interface UseAccountBulkOperationsOptions {
   selectedIds: MaybeReadonlyRef<number[]>

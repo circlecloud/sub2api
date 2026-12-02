@@ -311,6 +311,7 @@ func AccountFromServiceShallow(a *service.Account) *Account {
 		SessionWindowStatus:     a.SessionWindowStatus,
 		GroupIDs:                a.GroupIDs,
 		ParentAccountID:         a.ParentAccountID,
+		UpstreamProtocol:        a.UpstreamProtocolOrDefault(),
 		QuotaDimension:          a.QuotaDimension,
 	}
 	if cfg, ok := a.EffectiveProxyPoolConfig(); ok {
@@ -480,6 +481,19 @@ func redactAccountManagedExtra(extra map[string]any) map[string]any {
 			service.OpenCodeGoUsageAutoRefreshExtraKey,
 			service.OpenCodeGoUsageSnapshotExtraKey:
 			continue
+		case "model_rate_limits":
+			limits, ok := value.(map[string]any)
+			if !ok {
+				redacted[key] = value
+				continue
+			}
+			visible := make(map[string]any, len(limits))
+			for scope, limit := range limits {
+				if scope != "openai:excel_text" && !service.IsIntelligenceCooldownScope(scope) {
+					visible[scope] = limit
+				}
+			}
+			redacted[key] = visible
 		default:
 			redacted[key] = value
 		}
@@ -529,7 +543,7 @@ func AccountListItemFromAccount(a *Account) *AccountListItem {
 		OllamaCloudUsage: a.OllamaCloudUsage, OpenCodeGoUsage: a.OpenCodeGoUsage,
 		ProxyID: a.ProxyID, ProxyFallbackOriginID: a.ProxyFallbackOriginID, ProxyFallbackOriginName: a.ProxyFallbackOriginName,
 		Concurrency: a.Concurrency, LoadFactor: a.LoadFactor, Priority: a.Priority, RateMultiplier: a.RateMultiplier,
-		Status: a.Status, ErrorMessage: a.ErrorMessage, LastUsedAt: a.LastUsedAt, ExpiresAt: a.ExpiresAt,
+		Status: a.Status, ErrorMessage: a.ErrorMessage, ErrorFromParent: a.ErrorFromParent, LastUsedAt: a.LastUsedAt, ExpiresAt: a.ExpiresAt,
 		AutoPauseOnExpired: a.AutoPauseOnExpired, CreatedAt: a.CreatedAt, UpdatedAt: a.UpdatedAt,
 		Schedulable: a.Schedulable, RateLimitedAt: a.RateLimitedAt, RateLimitResetAt: a.RateLimitResetAt,
 		OverloadUntil: a.OverloadUntil, TempUnschedulableUntil: a.TempUnschedulableUntil,
@@ -551,7 +565,7 @@ func AccountListItemFromAccount(a *Account) *AccountListItem {
 		QuotaNotifyDailyThreshold: a.QuotaNotifyDailyThreshold, QuotaNotifyWeeklyEnabled: a.QuotaNotifyWeeklyEnabled,
 		QuotaNotifyWeeklyThreshold: a.QuotaNotifyWeeklyThreshold, QuotaNotifyTotalEnabled: a.QuotaNotifyTotalEnabled,
 		QuotaNotifyTotalThreshold: a.QuotaNotifyTotalThreshold, ParentAccountID: a.ParentAccountID,
-		QuotaDimension: a.QuotaDimension, ParentEmail: a.ParentEmail, ParentPlanType: a.ParentPlanType,
+		QuotaDimension: a.QuotaDimension, UpstreamProtocol: a.UpstreamProtocol, ParentEmail: a.ParentEmail, ParentPlanType: a.ParentPlanType,
 		ParentPrivacyMode: a.ParentPrivacyMode, ParentSubscriptionExpiresAt: a.ParentSubscriptionExpiresAt,
 		ParentChatGPTAccountID: a.ParentChatGPTAccountID, Proxy: a.Proxy, GroupIDs: a.GroupIDs,
 	}

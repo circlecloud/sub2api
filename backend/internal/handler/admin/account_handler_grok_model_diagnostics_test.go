@@ -52,7 +52,9 @@ func TestAccountHandlerGrokModelDiagnosticsGetByID(t *testing.T) {
 	require.NotContains(t, body, `"models":null`)
 	require.NotContains(t, body, `"mappings":null`)
 
-	raw, err := json.Marshal(handler.buildAccountResponseWithRuntime(context.Background(), &account))
+	accountResponse, err := handler.buildAccountResponseWithRuntime(context.Background(), &account)
+	require.NoError(t, err)
+	raw, err := json.Marshal(accountResponse)
 	require.NoError(t, err)
 	require.NotContains(t, string(raw), "grok_model_diagnostics")
 }

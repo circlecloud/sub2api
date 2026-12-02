@@ -6,6 +6,8 @@ import AccountBulkActionsBar from '@/components/admin/account/AccountBulkActions
 import AccountBulkOperationsPanel from '@/components/admin/account/AccountBulkOperationsPanel.vue'
 import AccountsView from '../AccountsView.vue'
 
+import { getAccountEditCapabilities } from '@/utils/accountEditCapabilities'
+
 enableAutoUnmount(afterEach)
 
 const {

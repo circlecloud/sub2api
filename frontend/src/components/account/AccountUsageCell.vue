@@ -282,44 +282,26 @@
           :show-now-when-idle="true"
           color="emerald"
         />
-        <div v-if="hasOpenAIQuotaObservation" class="text-[10px] text-gray-500 dark:text-gray-400">
-          {{ t('admin.accounts.usageWindow.quotaObservedAt') }}
-          <time v-if="usageInfo?.updated_at" :datetime="usageInfo.updated_at">
-            {{ formatDateTime(usageInfo.updated_at) }}
-          </time>
-          <span v-else>{{ t('admin.accounts.usageWindow.quotaObservationUnknown') }}</span>
-        </div>
-        <!--
-          Upstream codex /wham/usage quota query + reset. The local active-sampling
-          refresh button is rendered via the pre-actions slot so the user sees a
-          single row of related buttons instead of two stacked rows.
-        -->
-        <OpenAIQuotaResetCell :account="account" @account-updated="handleQuotaResetAccountUpdated">
-          <template #pre-actions>
-            <button
-              type="button"
-              class="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium text-blue-600 hover:bg-blue-50 dark:text-blue-400 dark:hover:bg-blue-900/30 transition-colors disabled:cursor-not-allowed disabled:opacity-50"
-              :disabled="activeQueryLoading || loading"
-              @click="loadActiveUsage"
-            >
-              <svg
-                class="h-2.5 w-2.5"
-                :class="{ 'animate-spin': activeQueryLoading || loading }"
-                fill="none"
-                stroke="currentColor"
-                viewBox="0 0 24 24"
-              >
-                <path
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  stroke-width="2"
-                  d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"
-                />
-              </svg>
-              {{ t('admin.accounts.usageWindow.activeQuery') }}
-            </button>
-          </template>
-        </OpenAIQuotaResetCell>
+        <QuotaWindowPrediction
+          :progress="usageInfo?.seven_day"
+          :fallback-window-minutes="10080"
+          :usage-updated-at="usageInfo?.updated_at"
+          :enabled="hasOpenAIUsageFallback && predictionUsageRefreshKey === openAIUsageRefreshKey"
+          :estimate-enabled="!usageInfo?.seven_day?.utilization_unknown"
+          :reset-key="account.id"
+          :history-id="`quota-prediction-history-${account.id}`"
+        />
+        <UsageProgressBar
+          v-if="usageInfo?.plus_priority"
+          :label="t('admin.accounts.usageWindow.chatgptPlusPriority')"
+          :utilization="usageInfo.plus_priority.utilization"
+          :resets-at="usageInfo.plus_priority.resets_at"
+          :window-stats="usageInfo.plus_priority.window_stats"
+          color="purple"
+        />
+      </div>
+      <div v-else-if="usageInfo?.error" class="text-xs text-amber-600 dark:text-amber-400 truncate max-w-[200px]" :title="usageInfo.error">
+        {{ usageInfo.error }}
       </div>
       <div v-else-if="loading" class="space-y-1.5">
         <div class="flex items-center gap-1">
@@ -333,15 +315,44 @@
           <div class="h-3 w-[32px] animate-pulse rounded bg-gray-200 dark:bg-gray-700"></div>
         </div>
       </div>
-      <div v-else>
-        <div class="text-xs text-gray-400">-</div>
-        <!-- Always allow on-demand upstream quota query, even before local data exists. -->
-        <OpenAIQuotaResetCell
-          :account="account"
-          class="mt-1"
-          @account-updated="handleQuotaResetAccountUpdated"
-        />
-      </div>
+      <div v-else :data-testid="showDefaultCachedUsage ? 'usage-cache-empty' : undefined" class="text-xs text-gray-400">-</div>
+      <!-- Keep the resource controls mounted across usage loading and snapshot changes. -->
+      <OpenAIQuotaResetCell
+        v-if="hasOpenAIOAuthUsageQuery"
+        :account="account"
+        :usage-credits-snapshot="usageInfo?.openai_credits_snapshot"
+        class="mt-1"
+        @account-updated="handleQuotaResetAccountUpdated"
+      >
+        <template #pre-actions>
+          <button
+            type="button"
+            data-testid="openai-usage-active-query-button"
+            class="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium text-blue-600 transition-colors hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-50 dark:text-blue-400 dark:hover:bg-blue-900/30"
+            :disabled="activeQueryLoading || loading"
+            :title="hasOpenAIQuotaObservation
+              ? `${t('admin.accounts.usageWindow.activeQuery')}\n${t('admin.accounts.usageWindow.quotaObservedAt')} ${usageInfo?.updated_at ? formatDateTime(usageInfo.updated_at) : t('admin.accounts.usageWindow.quotaObservationUnknown')}`
+              : t('admin.accounts.usageWindow.activeQuery')"
+            @click="loadActiveUsage"
+          >
+            <svg
+              class="h-2.5 w-2.5"
+              :class="{ 'animate-spin': activeQueryLoading || loading }"
+              fill="none"
+              stroke="currentColor"
+              viewBox="0 0 24 24"
+            >
+              <path
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                stroke-width="2"
+                d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"
+              />
+            </svg>
+            {{ t('admin.accounts.usageWindow.activeQuery') }}
+          </button>
+        </template>
+      </OpenAIQuotaResetCell>
     </template>
 
     <!-- Antigravity OAuth accounts: fetch usage from API -->

@@ -1,8 +1,12 @@
 package repository
 
 import (
+	"testing"
+
 	entsql "entgo.io/ent/dialect/sql"
 	dbaccount "github.com/Wei-Shaw/sub2api/ent/account"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
+	"github.com/stretchr/testify/require"
 )
 
 func TestAccountListOrder_Usage7dRemainingAscUsesSnapshotOrder(t *testing.T) {

@@ -28,6 +28,8 @@ const {
   openAIOAuthState,
   claudeOAuthState,
   OPENAI_WEB_PLATFORM_CLIENT_ID,
+  OPENAI_WEB_CHATGPT_CLIENT_ID,
+  OPENAI_WEB_EXCEL_CLIENT_ID
 } = vi.hoisted(() => ({
   refreshLoginMock: vi.fn(),
   reauthorizeLoginMock: vi.fn(),
@@ -68,6 +70,8 @@ const {
     error: { value: '' }
   },
   OPENAI_WEB_PLATFORM_CLIENT_ID: 'app_2SKx67EdpoN0G6j64rFvigXD',
+  OPENAI_WEB_CHATGPT_CLIENT_ID: 'app_X8zY6vW2pQ9tR3dE7nK1jL5gH',
+  OPENAI_WEB_EXCEL_CLIENT_ID: 'app_fnr0pYvVwwFDocDumLG3H2Bp'
 }))
 
 vi.mock('@/stores/app', () => ({
@@ -125,6 +129,7 @@ vi.mock('@/composables/useAccountOAuth', () => ({
 vi.mock('@/composables/useOpenAIOAuth', () => ({
   OPENAI_WEB_PLATFORM_CLIENT_ID,
   OPENAI_WEB_CHATGPT_CLIENT_ID,
+  OPENAI_WEB_EXCEL_CLIENT_ID,
   useOpenAIOAuth: () => createOAuthMock({
     ...openAIOAuthState,
     resetState: openAIResetStateMock,
@@ -975,6 +980,9 @@ describe('admin/account/ReAuthAccountModal', () => {
 
     it.each([
       ['Platform→ChatGPT', OPENAI_WEB_PLATFORM_CLIENT_ID, OPENAI_WEB_CHATGPT_CLIENT_ID],
+      ['ChatGPT→Platform', OPENAI_WEB_CHATGPT_CLIENT_ID, OPENAI_WEB_PLATFORM_CLIENT_ID],
+      ['Platform→Excel', OPENAI_WEB_PLATFORM_CLIENT_ID, OPENAI_WEB_EXCEL_CLIENT_ID],
+      ['Excel→Platform', OPENAI_WEB_EXCEL_CLIENT_ID, OPENAI_WEB_PLATFORM_CLIENT_ID]
     ])('keeps manual authorization selected when switching OAuth client %s', async (_direction, fromClientId, toClientId) => {
       const wrapper = mountModal(makeOpenAIWebAccount({ client_id: fromClientId }))
       await flushPromises()
@@ -1013,10 +1021,14 @@ describe('admin/account/ReAuthAccountModal', () => {
 
     it.each([
       ['Platform→ChatGPT', OPENAI_WEB_PLATFORM_CLIENT_ID, OPENAI_WEB_CHATGPT_CLIENT_ID],
+      ['ChatGPT→Platform', OPENAI_WEB_CHATGPT_CLIENT_ID, OPENAI_WEB_PLATFORM_CLIENT_ID],
+      ['Platform→Excel', OPENAI_WEB_PLATFORM_CLIENT_ID, OPENAI_WEB_EXCEL_CLIENT_ID],
+      ['Excel→Platform', OPENAI_WEB_EXCEL_CLIENT_ID, OPENAI_WEB_PLATFORM_CLIENT_ID]
     ])('clears stale OpenAI OAuth URL, session and state before rebuilding for client switch %s', async (_direction, fromClientId, toClientId) => {
       const wrapper = mountModal(makeOpenAIWebAccount({ client_id: fromClientId }))
       await flushPromises()
 
+      await wrapper.get('[data-testid="emit-manual-method"]').trigger('click')
       openAIResetStateMock.mockClear()
       openAIOAuthState.authUrl.value = `https://openai.example/oauth?client_id=${fromClientId}&state=old-state`
       openAIOAuthState.sessionId.value = 'old-session-id'
@@ -1301,6 +1313,8 @@ describe('admin/account/ReAuthAccountModal', () => {
       const wrapper = mountModal(makeOpenAIWebAccount())
       await flushPromises()
 
+      await wrapper.get('[data-testid="emit-manual-method"]').trigger('click')
+      await wrapper.get('[data-testid="reauth-openai-web-oauth-client-select"]').setValue(clientId)
       await wrapper.get('[data-testid="emit-generate-url"]').trigger('click')
       await flushPromises()
       ;(wrapper.getComponent(OAuthAuthorizationFlowStub).vm as any).setManualCallback('web-code', 'callback-state')
@@ -1309,6 +1323,7 @@ describe('admin/account/ReAuthAccountModal', () => {
 
       expect(openAIGenerateWebAuthUrlMock).toHaveBeenCalledWith({
         proxyId: 7,
+        clientId
       })
       expect(openAIExchangeWebAuthCodeMock).toHaveBeenCalledWith(
         42,
@@ -1316,6 +1331,7 @@ describe('admin/account/ReAuthAccountModal', () => {
         'chatgpt-session-id',
         'callback-state',
         7,
+        clientId
       )
     })
 

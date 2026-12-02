@@ -4,7 +4,10 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"maps"
 	"net/http"
 	"testing"
 
@@ -145,6 +148,37 @@ func (s *accountRepoStubForBulkUpdate) ListWithFilters(_ context.Context, params
 	return s.listData, &pagination.PaginationResult{Total: int64(len(s.listData))}, nil
 }
 
+func (s *accountRepoStubForBulkUpdate) PreviewBulkUpdateTargets(_ context.Context, filter AccountBulkFilter) (*BulkAccountTargetPreview, error) {
+	s.previewFilter = filter
+	if s.previewErr != nil {
+		return nil, s.previewErr
+	}
+	if s.previewResult != nil {
+		return s.previewResult, nil
+	}
+	return &BulkAccountTargetPreview{Count: int64(len(s.listData))}, nil
+}
+
+func (s *accountRepoStubForBulkUpdate) ResolveBulkUpdateTargets(_ context.Context, filter AccountBulkFilter) ([]BulkAccountTargetRef, error) {
+	s.resolveCalled = true
+	s.lastResolveFilters = filter
+	s.resolveFilter = filter
+	if s.resolveErr != nil {
+		return nil, s.resolveErr
+	}
+	if s.listErr != nil {
+		return nil, s.listErr
+	}
+	if s.resolveTargets != nil {
+		return append([]BulkAccountTargetRef(nil), s.resolveTargets...), nil
+	}
+	items := make([]BulkAccountTargetRef, 0, len(s.listData))
+	for _, account := range s.listData {
+		items = append(items, BulkAccountTargetRef{ID: account.ID, Platform: account.Platform, Type: account.Type})
+	}
+	return items, nil
+}
+
 // TestAdminService_BulkUpdateAccounts_AllSuccessIDs 验证批量更新成功时返回 success_ids/failed_ids。
 func TestAdminService_BulkUpdateAccounts_AllSuccessIDs(t *testing.T) {
 	repo := &accountRepoStubForBulkUpdate{}
@@ -273,6 +307,79 @@ func TestAdminService_BulkUpdateAccounts_MixedChannelPreCheckBlocksOnExistingCon
 	require.Empty(t, repo.bindGroupsCalls)
 }
 
+func TestAdminService_BulkUpdateAccounts_SendsExpiresAtToRepo(t *testing.T) {
+	repo := &accountRepoStubForBulkUpdate{}
+	svc := &adminServiceImpl{accountRepo: repo}
+
+	expiresAt := int64(1893456240)
+	input := &BulkUpdateAccountsInput{
+		AccountIDs: []int64{1, 2},
+		ExpiresAt:  &NullableInt64Update{Value: &expiresAt},
+	}
+
+	result, err := svc.BulkUpdateAccounts(context.Background(), input)
+	require.NoError(t, err)
+	require.Equal(t, 2, result.Success)
+	require.Equal(t, []int64{1, 2}, repo.bulkUpdateIDs)
+	require.NotNil(t, repo.bulkUpdatePayload.ExpiresAt)
+	require.NotNil(t, repo.bulkUpdatePayload.ExpiresAt.Value)
+	require.Equal(t, expiresAt, *repo.bulkUpdatePayload.ExpiresAt.Value)
+}
+
+func TestAdminService_BulkUpdateAccounts_SendsClearExpiresAtToRepo(t *testing.T) {
+	repo := &accountRepoStubForBulkUpdate{}
+	svc := &adminServiceImpl{accountRepo: repo}
+
+	input := &BulkUpdateAccountsInput{
+		AccountIDs: []int64{1},
+		ExpiresAt:  &NullableInt64Update{},
+	}
+
+	result, err := svc.BulkUpdateAccounts(context.Background(), input)
+	require.NoError(t, err)
+	require.Equal(t, 1, result.Success)
+	require.NotNil(t, repo.bulkUpdatePayload.ExpiresAt)
+	require.Nil(t, repo.bulkUpdatePayload.ExpiresAt.Value)
+}
+
+func TestAdminService_BulkUpdateAccounts_SendsAutoPauseOnExpiredToRepo(t *testing.T) {
+	repo := &accountRepoStubForBulkUpdate{}
+	svc := &adminServiceImpl{accountRepo: repo}
+
+	autoPause := false
+	input := &BulkUpdateAccountsInput{
+		AccountIDs:         []int64{1},
+		AutoPauseOnExpired: &autoPause,
+	}
+
+	result, err := svc.BulkUpdateAccounts(context.Background(), input)
+	require.NoError(t, err)
+	require.Equal(t, 1, result.Success)
+	require.NotNil(t, repo.bulkUpdatePayload.AutoPauseOnExpired)
+	require.False(t, *repo.bulkUpdatePayload.AutoPauseOnExpired)
+}
+
+func TestAdminService_BulkUpdateAccounts_LeavesExpiryAndAutoPauseUnsetWhenAbsent(t *testing.T) {
+	repo := &accountRepoStubForBulkUpdate{getByIDsAccounts: []*Account{
+		{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive},
+	}}
+	svc := &adminServiceImpl{accountRepo: repo}
+
+	schedulable := true
+	input := &BulkUpdateAccountsInput{
+		AccountIDs:  []int64{1},
+		Schedulable: &schedulable,
+	}
+
+	result, err := svc.BulkUpdateAccounts(context.Background(), input)
+	require.NoError(t, err)
+	require.Equal(t, 1, result.Success)
+	require.Equal(t, []int64{1}, repo.getByIDsIDs)
+	require.Equal(t, 1, repo.bulkUpdateCalls)
+	require.Nil(t, repo.bulkUpdatePayload.ExpiresAt)
+	require.Nil(t, repo.bulkUpdatePayload.AutoPauseOnExpired)
+}
+
 func TestAdminServiceBulkUpdateAccounts_ResolvesIDsFromFilters(t *testing.T) {
 	repo := &accountRepoStubForBulkUpdate{
 		listData: []Account{
@@ -343,6 +450,104 @@ func TestAdminServiceBulkUpdateAccounts_NormalizesOpenAISettings(t *testing.T) {
 	require.Equal(t, true, repo.lastBulkUpdate.Extra[openAILongContextBillingEnabledKey])
 	require.Contains(t, repo.lastBulkUpdate.Extra, "openai_responses_mode")
 	require.Nil(t, repo.lastBulkUpdate.Extra["openai_responses_mode"])
+}
+
+func TestAdminServiceBulkUpdateAccounts_EndpointCapabilitySelections(t *testing.T) {
+	capabilities := []string{"chat_completions", "embeddings", "images_generations", "images_edits", "seedance"}
+	type testCase struct {
+		name    string
+		raw     any
+		want    any
+		enabled map[string]bool
+	}
+	tests := []testCase{
+		{name: "null restores four defaults", enabled: map[string]bool{"chat_completions": true, "embeddings": true, "images_generations": true, "images_edits": true}},
+		{name: "duplicate images", raw: []any{"images_edits", "images_edits"}, want: []string{"images_edits"}, enabled: map[string]bool{"images_edits": true}},
+	}
+	// Exercise every non-empty selection, including every two-item combination.
+	// JSON maps match the frontend serializer's four false keys for Seedance-only.
+	for mask := 0; mask < 1<<len(capabilities); mask++ {
+		selected := make([]string, 0, len(capabilities))
+		enabled := make(map[string]bool, len(capabilities))
+		for i, capability := range capabilities {
+			enabled[capability] = mask&(1<<i) != 0
+			if enabled[capability] {
+				selected = append(selected, capability)
+			}
+		}
+		forms := map[string]any{"boolean map": enabled}
+		if mask != 0 {
+			forms["array"] = selected
+		}
+		for form, raw := range forms {
+			for _, jsonPayload := range []bool{false, true} {
+				value := raw
+				if jsonPayload {
+					encoded, err := json.Marshal(raw)
+					require.NoError(t, err)
+					require.NoError(t, json.Unmarshal(encoded, &value))
+				}
+				tests = append(tests, testCase{fmt.Sprintf("%s/%v/json=%t", form, selected, jsonPayload), value, raw, enabled})
+			}
+		}
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			accounts := []*Account{
+				{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "first", "base_url": "https://example.com", "openai_capabilities": map[string]any{"images_edits": true, "future_endpoint": true}}},
+				{ID: 2, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "second", "base_url": "https://example.com", "openai_capabilities": map[string]any{"chat_completions": false, "other_extension": true}}},
+			}
+			repo := &accountRepoStubForBulkUpdate{getByIDsAccounts: accounts}
+			svc := &adminServiceImpl{accountRepo: repo}
+			result, err := svc.BulkUpdateAccounts(context.Background(), &BulkUpdateAccountsInput{
+				AccountIDs:  []int64{1, 2},
+				Credentials: map[string]any{openAIEndpointCapabilitiesCredentialKey: tt.raw},
+			})
+			require.NoError(t, err)
+			require.Equal(t, 2, result.Success)
+			require.Equal(t, 1, repo.bulkUpdateCalls)
+			require.Equal(t, []int64{1, 2}, repo.bulkUpdateIDs)
+			require.Equal(t, map[string]any{openAIEndpointCapabilitiesCredentialKey: tt.want}, repo.lastBulkUpdate.Credentials)
+			if tt.enabled["chat_completions"] {
+				require.NotContains(t, repo.lastBulkUpdate.Extra, "openai_responses_mode")
+			} else {
+				require.Contains(t, repo.lastBulkUpdate.Extra, "openai_responses_mode")
+				require.Nil(t, repo.lastBulkUpdate.Extra["openai_responses_mode"])
+			}
+			// Apply the repository's top-level JSON merge contract, then check routing.
+			for _, account := range accounts {
+				final := *account
+				final.Credentials = maps.Clone(account.Credentials)
+				maps.Copy(final.Credentials, repo.lastBulkUpdate.Credentials)
+				require.Equal(t, account.Credentials["api_key"], final.Credentials["api_key"])
+				for _, capability := range capabilities {
+					require.Equal(t, tt.enabled[capability], final.SupportsOpenAIEndpointCapability(OpenAIEndpointCapability(capability)), capability)
+				}
+			}
+			require.Equal(t, map[string]any{"images_edits": true, "future_endpoint": true}, accounts[0].Credentials["openai_capabilities"])
+			require.Equal(t, map[string]any{"chat_completions": false, "other_extension": true}, accounts[1].Credentials["openai_capabilities"])
+		})
+	}
+}
+
+func TestAdminServiceBulkUpdateAccounts_EndpointCapabilitiesNotApplied(t *testing.T) {
+	for _, raw := range []any{nil, []any{"images_edits", "seedance"}, map[string]any{"chat_completions": false, "images_edits": false, "future_endpoint": true}} {
+		t.Run(fmt.Sprint(raw), func(t *testing.T) {
+			account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
+				Credentials: map[string]any{"api_key": "old", "openai_capabilities": raw}}
+			repo := &accountRepoStubForBulkUpdate{getByIDsAccounts: []*Account{account}}
+			svc := &adminServiceImpl{accountRepo: repo}
+			result, err := svc.BulkUpdateAccounts(context.Background(), &BulkUpdateAccountsInput{
+				AccountIDs: []int64{1}, Name: "renamed", Credentials: map[string]any{"api_key": "new"},
+			})
+			require.NoError(t, err)
+			require.Equal(t, 1, result.Success)
+			require.Equal(t, 1, repo.bulkUpdateCalls)
+			require.Equal(t, map[string]any{"api_key": "new"}, repo.lastBulkUpdate.Credentials)
+			require.NotContains(t, repo.lastBulkUpdate.Extra, "openai_responses_mode")
+			require.Equal(t, raw, account.Credentials["openai_capabilities"])
+		})
+	}
 }
 
 func TestAdminServiceBulkUpdateAccounts_AcceptsLongContextAccountTypes(t *testing.T) {
@@ -483,25 +688,104 @@ func TestAdminServiceBulkUpdateAccounts_RejectsInvalidOpenAITargetsBeforeWrite(t
 	}
 }
 
+func TestAdminServiceBulkUpdateAccounts_EndpointCapabilitiesForcedResponses(t *testing.T) {
+	for _, mode := range []string{"force_responses", "force_chat_completions"} {
+		for _, tc := range []struct {
+			name        string
+			raw         any
+			includeChat bool
+		}{
+			{"images only", []any{"images_generations", "images_edits"}, false},
+			{"seedance only", map[string]any{"chat_completions": false, "embeddings": false, "images_generations": false, "images_edits": false, "seedance": true}, false},
+			{"chat explicitly disabled", map[string]any{"chat_completions": false, "images_edits": true}, false},
+			{"all disabled", map[string]bool{"chat_completions": false, "embeddings": false, "images_generations": false, "images_edits": false, "seedance": false}, false},
+			{"chat and images", []string{"chat_completions", "images_edits"}, true},
+			{"chat and seedance map", map[string]any{"chat_completions": true, "images_edits": false, "seedance": true}, true},
+			{"restore defaults", nil, true},
+		} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				repo := &accountRepoStubForBulkUpdate{getByIDsAccounts: []*Account{{
+					ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
+					Credentials: map[string]any{"openai_capabilities": []any{"images_generations"}},
+				}}}
+				svc := &adminServiceImpl{accountRepo: repo}
+				result, err := svc.BulkUpdateAccounts(context.Background(), &BulkUpdateAccountsInput{
+					AccountIDs: []int64{1}, Credentials: map[string]any{"openai_capabilities": tc.raw},
+					Extra: map[string]any{"openai_responses_mode": mode},
+				})
+				if !tc.includeChat {
+					require.Nil(t, result)
+					requireApplicationErrorReason(t, err, "OPENAI_RESPONSES_MODE_INVALID")
+					require.Zero(t, repo.bulkUpdateCalls)
+					return
+				}
+				require.NoError(t, err)
+				require.Equal(t, 1, result.Success)
+				require.Equal(t, 1, repo.bulkUpdateCalls)
+				require.Equal(t, mode, repo.lastBulkUpdate.Extra["openai_responses_mode"])
+			})
+		}
+	}
+}
+
+func TestAdminServiceBulkUpdateAccounts_EndpointCapabilitiesRejectInvalidTargets(t *testing.T) {
+	for _, useFilters := range []bool{false, true} {
+		for _, target := range []*Account{
+			nil,
+			{ID: 2, Platform: PlatformOpenAI, Type: AccountTypeOAuth},
+			{ID: 2, Platform: PlatformAnthropic, Type: AccountTypeAPIKey},
+		} {
+			for _, raw := range []any{[]any{"images_edits"}, map[string]any{"chat_completions": false, "embeddings": false, "images_generations": false, "images_edits": false, "seedance": true}} {
+				t.Run(fmt.Sprintf("filters=%t/target=%v/capabilities=%v", useFilters, target, raw), func(t *testing.T) {
+					accounts := []*Account{{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}}
+					if target != nil {
+						accounts = append(accounts, target)
+					}
+					repo := &accountRepoStubForBulkUpdate{getByIDsAccounts: accounts, resolveTargets: []BulkAccountTargetRef{
+						{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey},
+						{ID: 2, Platform: PlatformOpenAI, Type: AccountTypeAPIKey},
+					}}
+					svc := &adminServiceImpl{accountRepo: repo}
+					input := &BulkUpdateAccountsInput{AccountIDs: []int64{1, 2}, Credentials: map[string]any{"openai_capabilities": raw}}
+					if useFilters {
+						input.AccountIDs = nil
+						input.Filters = &AccountBulkFilter{Platform: PlatformOpenAI}
+					}
+					result, err := svc.BulkUpdateAccounts(context.Background(), input)
+					require.Nil(t, result)
+					requireApplicationErrorReason(t, err, "OPENAI_BULK_TARGET_INVALID")
+					require.Equal(t, []int64{1, 2}, repo.getByIDsIDs)
+					require.Zero(t, repo.bulkUpdateCalls)
+					require.Empty(t, repo.updatedAccounts)
+					require.Empty(t, repo.bindGroupsCalls)
+				})
+			}
+		}
+	}
+}
+
 func TestAdminServiceBulkUpdateAccounts_ForcedResponsesRequiresChatCapability(t *testing.T) {
-	repo := &accountRepoStubForBulkUpdate{getByIDsAccounts: []*Account{{
-		ID:       1,
-		Platform: PlatformOpenAI,
-		Type:     AccountTypeAPIKey,
-		Credentials: map[string]any{
-			openAIEndpointCapabilitiesCredentialKey: []any{"embeddings"},
-		},
-	}}}
-	svc := &adminServiceImpl{accountRepo: repo}
-
-	result, err := svc.BulkUpdateAccounts(context.Background(), &BulkUpdateAccountsInput{
-		AccountIDs: []int64{1},
-		Extra:      map[string]any{"openai_responses_mode": "force_chat_completions"},
-	})
-
-	require.Nil(t, result)
-	requireApplicationErrorReason(t, err, "OPENAI_BULK_TARGET_INVALID")
-	require.Zero(t, repo.bulkUpdateCalls)
+	for _, raw := range []any{
+		[]any{"embeddings"},
+		[]any{"images_edits"},
+		map[string]any{"chat_completions": false, "embeddings": false, "images_generations": false, "images_edits": false, "seedance": false},
+	} {
+		for _, mode := range []string{"force_responses", "force_chat_completions"} {
+			t.Run(fmt.Sprintf("%v/%s", raw, mode), func(t *testing.T) {
+				repo := &accountRepoStubForBulkUpdate{getByIDsAccounts: []*Account{{
+					ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
+					Credentials: map[string]any{openAIEndpointCapabilitiesCredentialKey: raw},
+				}}}
+				svc := &adminServiceImpl{accountRepo: repo}
+				result, err := svc.BulkUpdateAccounts(context.Background(), &BulkUpdateAccountsInput{
+					AccountIDs: []int64{1}, Extra: map[string]any{"openai_responses_mode": mode},
+				})
+				require.Nil(t, result)
+				requireApplicationErrorReason(t, err, "OPENAI_BULK_TARGET_INVALID")
+				require.Zero(t, repo.bulkUpdateCalls)
+			})
+		}
+	}
 }
 
 func TestAdminServiceBulkUpdateAccounts_ForcedResponsesAcceptsChatCapabilityUpdate(t *testing.T) {
@@ -528,21 +812,32 @@ func TestAdminServiceBulkUpdateAccounts_ForcedResponsesAcceptsChatCapabilityUpda
 }
 
 func TestAdminServiceBulkUpdateAccounts_ReportsLongContextShadowInheritance(t *testing.T) {
-	parentID := int64(1)
-	repo := &accountRepoStubForBulkUpdate{getByIDsAccounts: []*Account{
-		{ID: parentID, Platform: PlatformOpenAI, Type: AccountTypeOAuth},
-		{ID: 2, Platform: PlatformOpenAI, Type: AccountTypeOAuth, ParentAccountID: &parentID},
-	}}
-	svc := &adminServiceImpl{accountRepo: repo}
-
-	result, err := svc.BulkUpdateAccounts(context.Background(), &BulkUpdateAccountsInput{
-		AccountIDs: []int64{parentID, 2},
-		Extra:      map[string]any{openAILongContextBillingEnabledKey: true},
-	})
-
-	require.NoError(t, err)
-	require.Equal(t, 1, result.LongContextInheritedCount)
-	require.Equal(t, 1, repo.bulkUpdateCalls)
+	for _, quota := range []string{"", QuotaDimensionGlobal, QuotaDimensionSpark} {
+		for _, filtered := range []bool{false, true} {
+			t.Run(fmt.Sprintf("quota=%s/filters=%t", quota, filtered), func(t *testing.T) {
+				parentID := int64(1)
+				repo := &accountRepoStubForBulkUpdate{getByIDsAccounts: []*Account{
+					{ID: parentID, Platform: PlatformOpenAI, Type: AccountTypeOAuth},
+					{ID: 2, Platform: PlatformOpenAI, Type: AccountTypeOAuth, ParentAccountID: &parentID, QuotaDimension: quota, UpstreamProtocol: UpstreamProtocolDefault},
+				}, resolveTargets: []BulkAccountTargetRef{{ID: parentID, Platform: PlatformOpenAI, Type: AccountTypeOAuth}, {ID: 2, Platform: PlatformOpenAI, Type: AccountTypeOAuth}}}
+				require.True(t, SummarizeBulkAccountCapabilities(repo.getByIDsAccounts).CanEditLongContext)
+				svc := &adminServiceImpl{accountRepo: repo}
+				input := &BulkUpdateAccountsInput{AccountIDs: []int64{parentID, 2}, Extra: map[string]any{openAILongContextBillingEnabledKey: true}}
+				if filtered {
+					input.AccountIDs = nil
+					input.Filters = &AccountBulkFilter{Platform: PlatformOpenAI}
+				}
+				result, err := svc.BulkUpdateAccounts(context.Background(), input)
+				require.NoError(t, err)
+				require.True(t, repo.getByIDsCalled)
+				require.ElementsMatch(t, []int64{parentID, 2}, repo.bulkUpdateIDs)
+				require.Equal(t, 1, result.LongContextInheritedCount)
+				require.Equal(t, 1, repo.bulkUpdateCalls)
+				require.True(t, repo.lastBulkUpdate.SkipExtraForShadows)
+				require.Equal(t, true, repo.lastBulkUpdate.Extra[openAILongContextBillingEnabledKey])
+			})
+		}
+	}
 }
 
 func TestAdminServiceBulkUpdateAccounts_RequiresParentForShadowOnlyLongContextUpdate(t *testing.T) {
@@ -585,6 +880,59 @@ func TestAdminServiceBulkUpdateAccounts_ShadowLongContextAllowsOtherUpdates(t *t
 	require.Equal(t, status, *repo.lastBulkUpdate.Status)
 }
 
+func TestAdminServiceBulkUpdateAccounts_ShadowLongContextRejectsOtherInheritedFields(t *testing.T) {
+	parentID := int64(10)
+	probeEnabled := true
+	for _, tt := range []struct {
+		name  string
+		input *BulkUpdateAccountsInput
+	}{
+		{
+			name: "extra",
+			input: &BulkUpdateAccountsInput{
+				AccountIDs: []int64{1},
+				Extra: map[string]any{
+					openAILongContextBillingEnabledKey: true,
+					"codex_usage_updated_at":           "2026-09-05T00:00:00Z",
+				},
+			},
+		},
+		{
+			name: "probe",
+			input: &BulkUpdateAccountsInput{
+				AccountIDs:   []int64{1},
+				Extra:        map[string]any{openAILongContextBillingEnabledKey: true},
+				ProbeEnabled: &probeEnabled,
+			},
+		},
+		{
+			name: "proxy_pool",
+			input: &BulkUpdateAccountsInput{
+				AccountIDs:      []int64{1},
+				Extra:           map[string]any{openAILongContextBillingEnabledKey: true},
+				ProxyPoolConfig: &AccountProxyPoolConfig{Count: 1},
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			accountType := AccountTypeOAuth
+			if tt.name == "probe" {
+				accountType = AccountTypeAPIKey
+			}
+			repo := &accountRepoStubForBulkUpdate{getByIDsAccounts: []*Account{{
+				ID: 1, Platform: PlatformOpenAI, Type: accountType, ParentAccountID: &parentID,
+			}}}
+			svc := &adminServiceImpl{accountRepo: repo}
+
+			result, err := svc.BulkUpdateAccounts(context.Background(), tt.input)
+
+			require.Nil(t, result)
+			requireApplicationErrorReason(t, err, "SPARK_SHADOW_EXTRA_INHERITED")
+			require.Zero(t, repo.bulkUpdateCalls)
+		})
+	}
+}
+
 func TestAdminServiceBulkUpdateAccounts_ValidatesFilterResolvedOpenAITargets(t *testing.T) {
 	repo := &accountRepoStubForBulkUpdate{
 		listData:         []Account{{ID: 7}},
@@ -604,6 +952,31 @@ func TestAdminServiceBulkUpdateAccounts_ValidatesFilterResolvedOpenAITargets(t *
 	require.Zero(t, repo.bulkUpdateCalls)
 }
 
+func TestAdminServiceBulkUpdateAccountsFilterCredentialsLoadFullTargetsForSparkShadow(t *testing.T) {
+	parentID := int64(7)
+	repo := &accountRepoStubForBulkUpdate{
+		resolveTargets: []BulkAccountTargetRef{{ID: 42, Platform: PlatformOpenAI, Type: AccountTypeOAuth}},
+		getByIDsAccounts: []*Account{{
+			ID:              42,
+			Platform:        PlatformOpenAI,
+			Type:            AccountTypeOAuth,
+			ParentAccountID: &parentID,
+			QuotaDimension:  QuotaDimensionSpark,
+		}},
+	}
+	svc := &adminServiceImpl{accountRepo: repo}
+
+	result, err := svc.BulkUpdateAccounts(context.Background(), &BulkUpdateAccountsInput{
+		Filters:     &AccountBulkFilter{Platform: PlatformOpenAI},
+		Credentials: map[string]any{"api_key": "must-not-reach-shadow"},
+	})
+
+	require.Nil(t, result)
+	require.Equal(t, http.StatusBadRequest, infraerrors.Code(err))
+	require.True(t, repo.getByIDsCalled)
+	require.Equal(t, []int64{42}, repo.getByIDsIDs)
+	require.Empty(t, repo.bulkUpdateIDs)
+}
 
 func TestAdminServiceCreateAccountRejectsInvalidFireFlyCredentials(t *testing.T) {
 	repo := &accountRepoStubForBulkUpdate{}

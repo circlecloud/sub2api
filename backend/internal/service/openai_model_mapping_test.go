@@ -1,6 +1,10 @@
 package service
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
+)
 
 func TestResolveOpenAIForwardModel(t *testing.T) {
 	tests := []struct {
@@ -296,11 +300,16 @@ func TestResolveOpenAIForwardMappedModels_CompactMappingPrecedence(t *testing.T)
 }
 
 func TestCanonicalOpenAIAccountSchedulingModelMatchesForwardSemantics(t *testing.T) {
+	// Settings can enable Grok's own cross-client aliases process-wide. Exercise
+	// both configurations explicitly instead of depending on earlier tests.
+	previous := xai.RuntimeModelMappingOptions()
+	t.Cleanup(func() { xai.SetRuntimeModelMappingOptions(previous) })
 	tests := []struct {
-		name    string
-		account *Account
-		model   string
-		want    string
+		name               string
+		account            *Account
+		model              string
+		want               string
+		grokCrossClientMap bool
 	}{
 		{
 			name:    "OpenAI OAuth applies Codex alias normalization",
@@ -322,10 +331,18 @@ func TestCanonicalOpenAIAccountSchedulingModelMatchesForwardSemantics(t *testing
 			model:   "gpt-5.6",
 			want:    "gpt-5.6",
 		},
+		{
+			name:               "Grok OAuth applies configured cross-client aliases",
+			account:            &Account{Platform: PlatformGrok, Type: AccountTypeOAuth},
+			model:              "gpt-5.6",
+			want:               xai.DefaultTextModel,
+			grokCrossClientMap: true,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			xai.SetRuntimeModelMappingOptions(xai.ModelMappingOptions{EnableCrossClientMap: tt.grokCrossClientMap})
 			if got := canonicalOpenAIAccountSchedulingModel(tt.account, tt.model); got != tt.want {
 				t.Fatalf("canonical scheduling model = %q, want %q", got, tt.want)
 			}

@@ -224,6 +224,9 @@ func (s *AccountTestService) FetchUpstreamSupportedModels(ctx context.Context, a
 // snapshot. When no model is complete, the existing account snapshot is left
 // untouched.
 func (s *AccountTestService) SyncUpstreamModelCatalog(ctx context.Context, account *Account) (*UpstreamModelCatalog, error) {
+	if isExcelModelDiscoveryAccount(account) {
+		return s.FetchExcelModelCatalog(ctx, account)
+	}
 	fetched, err := s.fetchUpstreamModelListWithObservation(ctx, account)
 	var (
 		models          []string
@@ -362,6 +365,21 @@ func (s *AccountTestService) SyncUpstreamModelCatalog(ctx context.Context, accou
 		}
 	}
 	return catalog, nil
+}
+
+// excelLocalModelInventory reads only persisted configuration and backend settings.
+// It never discovers upstream models or persists runtime inherited defaults.
+func (s *AccountTestService) excelLocalModelInventory(ctx context.Context, account *Account) []string {
+	var settings *SettingService
+	var loadParent func(context.Context, int64) (*Account, error)
+	if s != nil {
+		settings = s.settingService
+		if s.accountRepo != nil {
+			loadParent = s.accountRepo.GetByID
+		}
+	}
+	projected := ProjectAccountsForModelInventory(ctx, settings, []*Account{account}, loadParent)
+	return AccountAvailableModelIDs(ctx, settings, projected[0])
 }
 
 func upstreamModelSyncStatusCode(err error) int {

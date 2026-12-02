@@ -163,6 +163,12 @@ const (
 	openAICodexProbeVersion = codexCLIVersion // 与网关出站身份同源，避免两处硬编码版本各自漂移
 )
 
+// openAIProbeFailure distinguishes a failed discovery from a refresh timestamp.
+// It shares the resource probe cache; only real failures delay initialization.
+type openAIProbeFailure struct {
+	at time.Time
+}
+
 // UsageCache 封装账户使用量相关的缓存
 type UsageCache struct {
 	apiCache          sync.Map           // accountID -> *apiUsageCache
@@ -524,6 +530,9 @@ func (s *AccountUsageService) getUsageForAccount(ctx context.Context, account *A
 	if account == nil {
 		return nil, fmt.Errorf("account is required")
 	}
+	if account.IsBasispointsExcelShadow() {
+		return s.getExcelUsage(ctx, account, forceProbe)
+	}
 	if account.IsFireFlyAdobe() {
 		return s.fireFlyAdobeCredits.Get(ctx, account, account.Status == "" || account.Status == StatusActive, forceProbe), nil
 	}
@@ -696,6 +705,98 @@ func (s *AccountUsageService) GetUsage(ctx context.Context, accountID int64, for
 	return s.getUsageForAccount(ctx, account, forceProbe)
 }
 
+// getExcelUsage reads canonical parent windows, never the parent's ChatGPT view.
+func (s *AccountUsageService) getExcelUsage(ctx context.Context, account *Account, force bool) (*UsageInfo, error) {
+	read := func() (any, error) {
+		parent, err := resolveCredentialAccount(ctx, s.accountRepo, account)
+		if err != nil {
+			return nil, err
+		}
+		now := time.Now()
+		snapshot := &UsageInfo{}
+		applyExtraToUsage(snapshot, parent.Extra, now)
+		if account.Status != StatusActive || (parent.Status != "" && parent.Status != StatusActive) || excelQuotaSnapshotParentBlockReason(parent) != "" {
+			return s.buildOpenAIResourceUsage(ctx, parent), nil
+		}
+		if !force {
+			missing := snapshot.FiveHour == nil && snapshot.SevenDay == nil
+			if !shouldRefreshOpenAICodexSnapshot(parent, snapshot, now) ||
+				(missing && !s.shouldInitializeOpenAICodexSnapshot(parent.ID, now)) ||
+				(!missing && !s.shouldProbeOpenAICodexSnapshot(parent.ID, now)) {
+				return s.buildOpenAIResourceUsage(ctx, parent), nil
+			}
+		}
+		// Inference cooldowns do not prevent WHAM observation. Complete healthy
+		// OAuth windows use the same ordinary recovery policy as other WHAM reads.
+		if parent.IsRateLimited() {
+			updates, _, err := s.probeOpenAICodexSnapshot(ctx, parent, func(current *Account) { parent = current })
+			if err == nil && len(updates) > 0 {
+				err = s.accountRepo.UpdateExtra(ctx, parent.ID, updates)
+				if err == nil {
+					mergeAccountExtra(parent, updates)
+					if current, loadErr := s.accountRepo.GetByID(ctx, parent.ID); loadErr == nil && current != nil {
+						parent = current
+					}
+				}
+			}
+			usage := s.buildOpenAIResourceUsage(ctx, parent)
+			if s.cache != nil {
+				if err != nil || (usage.FiveHour == nil && usage.SevenDay == nil) {
+					s.cache.openAIProbeCache.Store(parent.ID, openAIProbeFailure{at: time.Now()})
+				} else {
+					s.cache.openAIProbeCache.Store(parent.ID, time.Now())
+				}
+			}
+			if err != nil {
+				return nil, err
+			}
+			return usage, nil
+		}
+		// Both OAuth and Web parents use the same WHAM refresh and ledger.
+		// Persist before releasing the existing Excel flight.
+		usage, err := s.getOpenAIUsage(ctx, parent, true)
+		if usage != nil {
+			// Local-statistics placeholders are not parent resource quota windows.
+			if usage.FiveHour != nil && usage.FiveHour.UtilizationUnknown {
+				usage.FiveHour = nil
+			}
+			if usage.SevenDay != nil && usage.SevenDay.UtilizationUnknown {
+				usage.SevenDay = nil
+			}
+		}
+		return usage, err
+	}
+	if s.cache == nil {
+		result, err := read()
+		if err != nil {
+			return nil, err
+		}
+		return result.(*UsageInfo), nil
+	}
+	// A force request cannot join a normal cache hit.
+	key := fmt.Sprintf("%d:%t", *account.ParentAccountID, force)
+	result, err, _ := s.cache.excelUsageFlight.Do(key, read)
+	if err != nil {
+		return nil, err
+	}
+	return result.(*UsageInfo), nil
+}
+
+func (s *AccountUsageService) buildOpenAIResourceUsage(ctx context.Context, account *Account) *UsageInfo {
+	now := time.Now()
+	usage := &UsageInfo{Source: "passive", UpdateMethod: "usage"}
+	applyExtraToUsage(usage, account.Extra, now)
+	s.addOpenAIWindowStats(ctx, account, usage, now)
+	if usage.FiveHour == nil && usage.SevenDay == nil {
+		usage.ErrorCode, usage.Error = "snapshot_unavailable", "OAuth quota snapshot is unavailable; refresh quota"
+	}
+	if s.quotaPredictionService != nil {
+		attachOpenAIQuotaPrediction(usage, s.quotaPredictionService.Read(ctx, account, now, false))
+	}
+	enrichUsageWithAccountError(usage, account)
+	return usage
+}
+
 // GetUsageForAccount 已加载账号的使用量直通入口（配额监控 fetcher 复用，
 // 避免缓存未命中时账号被加载两次——每次 GetByID 含 proxies/groups 联查）。
 func (s *AccountUsageService) GetUsageForAccount(ctx context.Context, account *Account, force ...bool) (*UsageInfo, error) {
@@ -717,6 +818,8 @@ func (s *AccountUsageService) GetUsageBatch(ctx context.Context, accountIDs []in
 			}
 		}
 	}
+	ctx, cancel := context.WithTimeout(ctx, fireFlyAdobeUsageBatchTimeout)
+	defer cancel()
 	uniqueIDs := make([]int64, 0, len(accountIDs))
 	seen := make(map[int64]struct{}, len(accountIDs))
 	for _, accountID := range accountIDs {
@@ -764,7 +867,9 @@ func (s *AccountUsageService) GetUsageBatch(ctx context.Context, accountIDs []in
 		id := accountID
 		account := accountsByID[id]
 		if account == nil {
+			mu.Lock()
 			errorsByAccount[id] = ErrAccountNotFound.Error()
+			mu.Unlock()
 			continue
 		}
 
@@ -776,7 +881,6 @@ func (s *AccountUsageService) GetUsageBatch(ctx context.Context, accountIDs []in
 			} else {
 				usage, usageErr = s.getUsageForAccount(gctx, account, force)
 			}
-
 			mu.Lock()
 			defer mu.Unlock()
 			if usageErr != nil {
@@ -806,6 +910,9 @@ func (s *AccountUsageService) GetPassiveUsage(ctx context.Context, accountID int
 		return nil, err
 	}
 
+	if account.Status != "" && account.Status != StatusActive {
+		return s.getCachedUsageForAccount(ctx, account)
+	}
 	if IsOpenAIWebAccount(account) {
 		return s.buildChatGPTFreeLoginUsage(account), nil
 	}
@@ -954,8 +1061,29 @@ func (s *AccountUsageService) getOpenAIUsage(ctx context.Context, account *Accou
 		return usage, nil
 	}
 	restricted := adminaccess.RestrictedFromContext(ctx) != nil
+	defer func() {
+		enrichUsageWithAccountError(usage, account)
+	}()
 
 	applyExtraToUsage(usage, account.Extra, now)
+	missingSnapshot := usage.FiveHour == nil && usage.SevenDay == nil
+	probeAttempted, probeFailed := false, false
+	defer func() {
+		if !probeAttempted || s.cache == nil {
+			return
+		}
+		if probeFailed || usage.ErrorCode != "" || (usage.FiveHour == nil && usage.SevenDay == nil) {
+			s.cache.openAIProbeCache.Store(account.ID, openAIProbeFailure{at: time.Now()})
+		} else {
+			s.cache.openAIProbeCache.Store(account.ID, time.Now())
+		}
+	}()
+
+		localUpdates := make(map[string]any, len(updates)+1)
+		for key, value := range updates {
+			localUpdates[key] = value
+		}
+		mergeAccountExtra(account, localUpdates)
 	refreshShadowSnapshot := func() bool {
 		if !account.IsSparkShadow() || s.openAIQuotaService == nil {
 			return false
@@ -984,9 +1112,10 @@ func (s *AccountUsageService) getOpenAIUsage(ctx context.Context, account *Accou
 				(!missingSnapshot && s.shouldProbeOpenAICodexSnapshot(account.ID, now))) {
 			attemptedRefresh = true
 			if s.openAIQuotaService != nil {
+				probeAttempted = true
 				if quotaUsage, err := s.openAIQuotaService.QueryUsage(WithScopedAdminAccountOperation(ctx, "accounts.usage.read"), account.ID); err == nil {
 					updates := buildOpenAIAutoResetUsageUpdates(quotaUsage, now)
-					if account.IsShadow() {
+					if account.IsSparkShadow() {
 						updates = buildCodexSparkWindowExtraUpdates(quotaUsage, now)
 					}
 					if hasOpenAIQuotaObservation(updates) {
@@ -995,6 +1124,8 @@ func (s *AccountUsageService) getOpenAIUsage(ctx context.Context, account *Accou
 						applyExtraToUsage(usage, account.Extra, now)
 						usage.Source = "active"
 					}
+				} else {
+					probeFailed = true
 				}
 			}
 		}
@@ -1023,11 +1154,28 @@ func (s *AccountUsageService) getOpenAIUsage(ctx context.Context, account *Accou
 				}
 			}
 		}
-		if usage.Source != "active" {
-			// Keep the last observation available, but never turn a failed probe
-			// (or a response without quota data) into a fresh successful read.
-			usage.ErrorCode = errorCodeQuotaRefreshFailed
-			usage.Error = "Unable to refresh OpenAI quota; displayed values may be from an earlier observation"
+	} else if shouldRefreshOpenAICodexSnapshot(account, usage, now) &&
+		((missingSnapshot && s.shouldInitializeOpenAICodexSnapshot(account.ID, now)) ||
+			(!missingSnapshot && s.shouldProbeOpenAICodexSnapshot(account.ID, now))) {
+		attemptedRefresh = true
+		probeAttempted = true
+		if !refreshShadowSnapshot() {
+			updates, resetAt, err := s.probeOpenAICodexSnapshot(ctx, account, useCurrentSnapshot)
+			if err != nil {
+				probeFailed = true
+			} else if len(updates) > 0 || resetAt != nil {
+				if missingSnapshot {
+					// Discovery succeeds only once the next read can reuse it.
+					if err := s.applyOpenAICodexProbeSnapshot(ctx, account.ID, updates); err != nil {
+						probeFailed = true
+						usage.ErrorCode, usage.Error = errorCodeNetworkError, err.Error()
+						return usage, nil
+					}
+				} else {
+					s.persistOpenAICodexProbeSnapshotContext(ctx, account.ID, updates)
+				}
+				applySnapshot(updates)
+			}
 		}
 	}
 	if attemptedRefresh && !usedCurrentSnapshot && usage.Source != "active" && usage.ErrorCode == "" {
@@ -1075,13 +1223,7 @@ func isOpenAICodexSnapshotStale(account *Account, now time.Time) bool {
 	if account == nil || !account.IsOpenAIOAuth() {
 		return false
 	}
-	// 普通账号的 codex 刷新走 probe(/responses 头),要求 WSv2;但 spark 影子走 QueryUsage
-	// (/wham/usage body 的 codex_bengalfox),与 WSv2 无关——不能用 WSv2 门控其 staleness,否则首刷后
-	// codex_5h/7d 已存在→staleness 恒 false→spark 窗口永久冻结(外审第9轮 P1)。影子改按
-	// codex_usage_updated_at TTL 判定;实际查询频率仍由 shouldProbeOpenAICodexSnapshot 的缓存 TTL 节流。
-	if !account.IsShadow() && !account.IsOpenAIResponsesWebSocketV2Enabled() {
-		return false
-	}
+	// Snapshot freshness is independent of the transport's WSv2 switch.
 	if account.Extra == nil {
 		return true
 	}
@@ -1093,7 +1235,20 @@ func isOpenAICodexSnapshotStale(account *Account, now time.Time) bool {
 	if err != nil {
 		return true
 	}
-	return now.Sub(ts) >= openAIProbeCacheTTL
+	return ts.IsZero() || ts.After(now) || now.Sub(ts) >= openAIProbeCacheTTL
+}
+
+func (s *AccountUsageService) shouldInitializeOpenAICodexSnapshot(accountID int64, now time.Time) bool {
+	if s == nil || s.cache == nil || accountID <= 0 {
+		return true
+	}
+	if cached, ok := s.cache.openAIProbeCache.Load(accountID); ok {
+		if failure, ok := cached.(openAIProbeFailure); ok {
+			age := now.Sub(failure.at)
+			return age < 0 || age >= apiErrorCacheTTL
+		}
+	}
+	return true
 }
 
 func (s *AccountUsageService) shouldProbeOpenAICodexSnapshot(accountID int64, now time.Time, force ...bool) bool {
@@ -1103,8 +1258,15 @@ func (s *AccountUsageService) shouldProbeOpenAICodexSnapshot(accountID int64, no
 	forceProbe := len(force) > 0 && force[0]
 	if !forceProbe {
 		if cached, ok := s.cache.openAIProbeCache.Load(accountID); ok {
-			if ts, ok := cached.(time.Time); ok && now.Sub(ts) < openAIProbeCacheTTL {
-				return false
+			switch entry := cached.(type) {
+			case time.Time:
+				if age := now.Sub(entry); age >= 0 && age < openAIProbeCacheTTL {
+					return false
+				}
+			case openAIProbeFailure:
+				if age := now.Sub(entry.at); age >= 0 && age < apiErrorCacheTTL {
+					return false
+				}
 			}
 		}
 	}
@@ -2188,18 +2350,25 @@ func (s *AccountUsageService) GetTodayStats(ctx context.Context, accountID int64
 	if err := scopedAccountIDAccess(ctx, s.accountRepo, accountID, "accounts.stats.read", false); err != nil {
 		return nil, err
 	}
-	stats, err := s.usageLogRepo.GetAccountTodayStats(ctx, accountID)
+	ledgerID := accountID
+	if s.accountRepo != nil {
+		account, err := s.accountRepo.GetByID(ctx, accountID)
+		if err != nil && !errors.Is(err, ErrAccountNotFound) {
+			return nil, fmt.Errorf("get account for today stats failed: %w", err)
+		}
+		if err == nil && account != nil && account.IsBasispointsExcelShadow() && account.ResourceAccountID() > 0 {
+			if err := scopedAccountIDAccess(ctx, s.accountRepo, account.ResourceAccountID(), "accounts.stats.read", false); err != nil {
+				return nil, err
+			}
+			ledgerID = account.ResourceAccountID()
+		}
+	}
+	stats, err := s.usageLogRepo.GetAccountTodayStats(ctx, ledgerID)
 	if err != nil {
 		return nil, fmt.Errorf("get today stats failed: %w", err)
 	}
 
-	result := &WindowStats{
-		Requests:     stats.Requests,
-		Tokens:       stats.Tokens,
-		Cost:         stats.Cost,
-		StandardCost: stats.StandardCost,
-		UserCost:     stats.UserCost,
-	}
+	result := windowStatsFromAccountStats(stats)
 	s.attachTodayUpstreamErrors(ctx, map[int64]*WindowStats{accountID: result}, []int64{accountID})
 	return result, nil
 }
@@ -2217,7 +2386,7 @@ func (s *AccountUsageService) upstreamErrorStatsReader(ctx context.Context) acco
 	return reader
 }
 
-// attachTodayUpstreamErrors 为今日统计补充上游错误次数；查询失败仅记录日志，不影响主统计。
+// attachTodayUpstreamErrors 按实际执行账号补充今日上游错误次数；查询失败不影响用量统计。
 func (s *AccountUsageService) attachTodayUpstreamErrors(ctx context.Context, result map[int64]*WindowStats, accountIDs []int64) {
 	reader := s.upstreamErrorStatsReader(ctx)
 	if reader == nil || len(accountIDs) == 0 {
@@ -2228,12 +2397,11 @@ func (s *AccountUsageService) attachTodayUpstreamErrors(ctx context.Context, res
 		slog.Warn("account_today_upstream_errors_query_failed", "accounts", len(accountIDs), "error", err)
 		return
 	}
-	for _, accountID := range accountIDs {
-		stats := result[accountID]
+	for rowID, stats := range result {
 		if stats == nil {
 			continue
 		}
-		count := counts[accountID]
+		count := counts[rowID]
 		stats.UpstreamErrors = &count
 	}
 }
@@ -2268,23 +2436,57 @@ func (s *AccountUsageService) GetTodayStatsBatch(ctx context.Context, accountIDs
 		return result, nil
 	}
 
+	// Missing rows retain their historical ledger lookup; only resolved Excel
+	// shadows share their parent's ledger. A nil repository supports stats-only callers.
+	ledgerByRow := make(map[int64]int64, len(uniqueIDs))
+	for _, id := range uniqueIDs {
+		ledgerByRow[id] = id
+	}
+	if s.accountRepo != nil {
+		accounts, err := s.accountRepo.GetByIDs(ctx, uniqueIDs)
+		if err != nil {
+			return nil, fmt.Errorf("get accounts for today stats failed: %w", err)
+		}
+		for _, account := range accounts {
+			if account == nil {
+				continue
+			}
+			if _, requested := ledgerByRow[account.ID]; requested && account.IsBasispointsExcelShadow() && account.ResourceAccountID() > 0 {
+				if err := scopedAccountIDAccess(ctx, s.accountRepo, account.ResourceAccountID(), "accounts.stats.read", false); err != nil {
+					return nil, err
+				}
+				ledgerByRow[account.ID] = account.ResourceAccountID()
+			}
+		}
+	}
+	ledgerIDs := make([]int64, 0, len(uniqueIDs))
+	seenLedgers := make(map[int64]struct{}, len(uniqueIDs))
+	for _, id := range uniqueIDs {
+		ledgerID := ledgerByRow[id]
+		if _, exists := seenLedgers[ledgerID]; !exists {
+			seenLedgers[ledgerID] = struct{}{}
+			ledgerIDs = append(ledgerIDs, ledgerID)
+		}
+	}
+
 	startTime := timezone.Today()
 	if batchReader, ok := s.usageLogRepo.(accountWindowStatsBatchReader); ok {
-		statsByAccount, err := batchReader.GetAccountWindowStatsBatch(ctx, uniqueIDs, startTime)
+		statsByAccount, err := batchReader.GetAccountWindowStatsBatch(ctx, ledgerIDs, startTime)
 		if err == nil {
 			for _, accountID := range uniqueIDs {
-				result[accountID] = windowStatsFromAccountStats(statsByAccount[accountID])
+				result[accountID] = windowStatsFromAccountStats(statsByAccount[ledgerByRow[accountID]])
 			}
 			s.attachTodayUpstreamErrors(ctx, result, uniqueIDs)
 			return result, nil
 		}
 	}
 
+	statsByLedger := make(map[int64]*usagestats.AccountStats, len(ledgerIDs))
 	var mu sync.Mutex
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(8)
 
-	for _, accountID := range uniqueIDs {
+	for _, accountID := range ledgerIDs {
 		id := accountID
 		g.Go(func() error {
 			stats, err := s.usageLogRepo.GetAccountWindowStats(gctx, id, startTime)
@@ -2292,7 +2494,7 @@ func (s *AccountUsageService) GetTodayStatsBatch(ctx context.Context, accountIDs
 				return nil
 			}
 			mu.Lock()
-			result[id] = windowStatsFromAccountStats(stats)
+			statsByLedger[id] = stats
 			mu.Unlock()
 			return nil
 		})
@@ -2301,9 +2503,7 @@ func (s *AccountUsageService) GetTodayStatsBatch(ctx context.Context, accountIDs
 	_ = g.Wait()
 
 	for _, accountID := range uniqueIDs {
-		if _, ok := result[accountID]; !ok {
-			result[accountID] = &WindowStats{}
-		}
+		result[accountID] = windowStatsFromAccountStats(statsByLedger[ledgerByRow[accountID]])
 	}
 	s.attachTodayUpstreamErrors(ctx, result, uniqueIDs)
 	return result, nil

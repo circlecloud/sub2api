@@ -129,6 +129,31 @@ func TestBuildAuthorizationURLForCodexIgnoresWebClientSelection(t *testing.T) {
 	require.Equal(t, "true", q.Get("codex_cli_simplified_flow"))
 }
 
+func TestBuildAuthorizationURLForExcelWebOAuth(t *testing.T) {
+	for _, accountType := range []string{"web"} {
+		t.Run(accountType, func(t *testing.T) {
+			authURL, err := BuildAuthorizationURLForContext(AuthorizationURLContext{
+				Platform: OAuthPlatformOpenAI, AccountType: accountType, Mode: "oauth",
+				ClientID: ExcelWebOAuthClientID, State: "bps.state.PC", CodeChallenge: "challenge",
+			})
+			require.NoError(t, err)
+			parsed, err := url.Parse(authURL)
+			require.NoError(t, err)
+			require.Equal(t, ExcelWebOAuthAuthorizeURL, parsed.Scheme+"://"+parsed.Host+parsed.Path)
+			require.Equal(t, url.Values{
+				"response_type": {"code"}, "client_id": {ExcelWebOAuthClientID},
+				"redirect_uri": {ExcelWebOAuthRedirectURI}, "scope": {ExcelWebOAuthScopes},
+				"state": {"bps.state.PC"}, "code_challenge": {"challenge"},
+				"code_challenge_method": {"S256"}, "audience": {"https://api.openai.com/v1"}, "platform": {"PC"},
+			}, parsed.Query())
+		})
+	}
+	require.Equal(t, ExcelWebOAuthClientID, NormalizeWebOAuthClientID(" "+ExcelWebOAuthClientID+" "))
+	clientID, codexFlow := OAuthClientConfigByContextAndClientID(OAuthPlatformOpenAI, "oauth", "oauth", ExcelWebOAuthClientID)
+	require.Equal(t, ClientID, clientID)
+	require.True(t, codexFlow)
+}
+
 func TestWebOAuthClientAllowsRefresh(t *testing.T) {
 	require.True(t, WebOAuthClientAllowsRefresh(ExcelWebOAuthClientID))
 	require.True(t, WebOAuthClientAllowsRefresh(WebOAuthClientID))

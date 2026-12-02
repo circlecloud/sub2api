@@ -791,6 +791,12 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 	}
 	finalResponse, usage, acc, priorModels, err := s.readOpenAICompatBufferedTerminal(resp, c, account, "openai chat_completions buffered", requestID, terminalPayload)
 	if err != nil {
+		if IsModelRouterBlocked(err) {
+			return nil, err
+		}
+		if account.IsBasispointsExcelShadow() {
+			return nil, writeExcelCompatTerminalError(c, "chat", "invalid upstream stream", excelBlankErrorCode(err))
+		}
 		return nil, s.newOpenAICompatBufferedReadFailoverError(c, account, resp, requestID, err)
 	}
 
@@ -805,6 +811,9 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 	priorModels.apply(observer)
 	observer.Observe(finalResponse.Model, true)
 	observer.ObserveServiceTier(finalResponse.ServiceTier, true)
+	if account.IsBasispointsExcelShadow() && !excelCompatTerminalAccepted(finalResponse) {
+		return nil, writeExcelCompatTerminalError(c, "chat", "response."+strings.TrimSpace(finalResponse.Status), excelResponseErrorCode(finalResponse))
+	}
 	if strings.TrimSpace(finalResponse.Status) == "failed" {
 		if _, explicit := openAIExplicitStreamFailureStatus(payload); !explicit {
 			payload, _ = json.Marshal(gin.H{"type": "response.failed", "response": finalResponse})
@@ -1093,7 +1102,13 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 				usage = copyOpenAIUsageFromResponsesUsage(event.Response.Usage)
 			}
 		}
-		if strings.TrimSpace(event.Type) == "response.failed" || strings.TrimSpace(event.Type) == "error" {
+		if account.IsBasispointsExcelShadow() && excelCompatEventFailed(&event) {
+			streamNonFailoverErr = writeExcelCompatTerminalError(c, "chat", event.Type, firstNonEmpty(event.Code, excelResponseErrorCode(event.Response)))
+			clientDisconnected = true // Error terminal already emitted; never finalize as stop.
+			return true
+		}
+		streamErrorKind := openAIStreamUpstreamErrorKind(payload, event.Type)
+		if streamErrorKind != "" || strings.TrimSpace(event.Type) == "response.failed" || strings.TrimSpace(event.Type) == "error" {
 			payloadBytes := []byte(payload)
 			message := extractOpenAISSEErrorMessage(payloadBytes)
 			if message == "" {
@@ -1358,6 +1373,20 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		}
 		return resultWithUsage(), fmt.Errorf("stream usage incomplete: missing terminal event")
 	}
+	excelComment := func(line string) bool {
+		if account == nil || !account.IsBasispointsExcelShadow() || !strings.HasPrefix(line, ":") {
+			return false
+		}
+		if !clientDisconnected {
+			writeStreamHeaders()
+			if _, err := fmt.Fprint(c.Writer, line+"\n\n"); err != nil {
+				clientDisconnected = true
+			} else {
+				c.Writer.Flush()
+			}
+		}
+		return true
+	}
 	processFrame := func(frame openAICompatSSEFrame) bool {
 		payload := openAICompatPayloadWithEventType(frame.Data, frame.EventType)
 		if strings.TrimSpace(payload) == "[DONE]" {
@@ -1387,6 +1416,9 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		for scanner.Scan() {
 			stopFirstEventGate()
 			line := scanner.Text()
+			if excelComment(line) {
+				continue
+			}
 			frame, ok := parser.AddLine(line)
 			if !ok {
 				continue
@@ -1497,6 +1529,9 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			}
 			lastDataAt = time.Now()
 			line := ev.line
+			if excelComment(line) {
+				continue
+			}
 			frame, ok := parser.AddLine(line)
 			if !ok {
 				continue

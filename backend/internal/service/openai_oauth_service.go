@@ -430,6 +430,10 @@ func (s *OpenAIOAuthService) enrichTokenInfo(ctx context.Context, tokenInfo *Ope
 	if claims, err := openai.DecodeIDToken(tokenInfo.AccessToken); err == nil && claims != nil {
 		fillOpenAITokenMetadata(tokenInfo, claims.GetUserInfo())
 	}
+	if tokenInfo.ClientID == openai.ExcelWebOAuthClientID {
+		// Excel tokens authorize BPS, not ChatGPT backend-api.
+		return
+	}
 	if tokenInfo.AccessToken == "" || s.privacyClientFactory == nil {
 		return
 	}
@@ -444,8 +448,18 @@ func (s *OpenAIOAuthService) enrichTokenInfo(ctx context.Context, tokenInfo *Ope
 	// accounts/check 命中的记录不属于个人账号时，必须改用个人订阅端点拿到期时间，
 	// 否则会把 workspace 权益的 expires_at 当成个人订阅到期日展示。
 	forcePersonalSubscriptionLookup := false
-	if info := fetchChatGPTAccountInfo(ctx, s.privacyClientFactory, tokenInfo.AccessToken, proxyURL, orgID); info != nil {
-		// chatgpt_plan_type from the ID token is the canonical personal-plan value.
+	fillPlatformAccountID := tokenInfo.ClientID == openai.WebOAuthClientID && strings.TrimSpace(tokenInfo.ChatGPTAccountID) == ""
+	var accountInfo *ChatGPTAccountInfo
+	if fillPlatformAccountID {
+		accountInfo = fetchChatGPTDefaultAccountInfo(ctx, s.privacyClientFactory, tokenInfo.AccessToken, proxyURL)
+	} else {
+		accountInfo = fetchChatGPTAccountInfo(ctx, s.privacyClientFactory, tokenInfo.AccessToken, proxyURL, orgID)
+	}
+	if info := accountInfo; info != nil {
+		if fillPlatformAccountID {
+			tokenInfo.ChatGPTAccountID = info.AccountID
+		}
+		// chatgpt_plan_type from the grant is the canonical personal-plan value.
 		// accounts/check is a multi-account/workspace endpoint; inactive team or
 		// business workspaces can otherwise overwrite Pro/Free with internal
 		// workspace billing plan names such as self_serve_business_usage_based.
@@ -470,7 +484,13 @@ func (s *OpenAIOAuthService) enrichTokenInfo(ctx context.Context, tokenInfo *Ope
 		}
 	}
 	if forcePersonalSubscriptionLookup || strings.TrimSpace(tokenInfo.SubscriptionExpiresAt) == "" {
-		if expiresAt := fetchChatGPTSubscriptionExpiresAt(ctx, s.privacyClientFactory, tokenInfo.AccessToken, proxyURL, resolveChatGPTSubscriptionAccountID(tokenInfo, orgID)); expiresAt != "" {
+		accountID := resolveChatGPTSubscriptionAccountID(tokenInfo, orgID)
+		if fillPlatformAccountID {
+			// Missing Platform identity must not fall back to an organization or
+			// an unrelated account when default-account selection was inconclusive.
+			accountID = tokenInfo.ChatGPTAccountID
+		}
+		if expiresAt := fetchChatGPTSubscriptionExpiresAt(ctx, s.privacyClientFactory, tokenInfo.AccessToken, proxyURL, accountID); expiresAt != "" {
 			tokenInfo.SubscriptionExpiresAt = expiresAt
 		}
 	}
@@ -553,7 +573,7 @@ func (s *OpenAIOAuthService) RefreshAccountToken(ctx context.Context, account *A
 	if account.Platform != PlatformOpenAI {
 		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_INVALID_ACCOUNT", "account is not an OpenAI account")
 	}
-	if account.Type != AccountTypeOAuth {
+	if !account.IsOpenAIOAuth() {
 		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_INVALID_ACCOUNT_TYPE", "account is not an OAuth account")
 	}
 
@@ -583,28 +603,11 @@ func (s *OpenAIOAuthService) RefreshAccountToken(ctx context.Context, account *A
 	}
 
 	refreshToken := account.GetCredential("refresh_token")
+	if IsOpenAIWebAccount(account) {
+		refreshToken = OpenAIWebRefreshTokenFromAccount(account)
+	}
 	if refreshToken == "" {
-		if accessToken != "" {
-			tokenInfo := &OpenAITokenInfo{
-				AccessToken:           accessToken,
-				RefreshToken:          "",
-				IDToken:               account.GetCredential("id_token"),
-				ClientID:              account.GetCredential("client_id"),
-				Email:                 account.GetCredential("email"),
-				ChatGPTAccountID:      account.GetCredential("chatgpt_account_id"),
-				ChatGPTUserID:         account.GetCredential("chatgpt_user_id"),
-				OrganizationID:        account.GetCredential("organization_id"),
-				PlanType:              account.GetCredential("plan_type"),
-				SubscriptionExpiresAt: account.GetCredential("subscription_expires_at"),
-			}
-			if expiresAt := account.GetCredentialAsTime("expires_at"); expiresAt != nil {
-				tokenInfo.ExpiresAt = expiresAt.Unix()
-				tokenInfo.ExpiresIn = int64(time.Until(*expiresAt).Seconds())
-			}
-			s.enrichTokenInfo(ctx, tokenInfo, proxyURL)
-			return tokenInfo, nil
-		}
-		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_NO_REFRESH_TOKEN", "no refresh token available")
+		return nil, OpenAIChatGPTWebOAuthReauthRequiredError()
 	}
 
 	clientID := account.GetCredential("client_id")

@@ -46,7 +46,7 @@ func NewCRSSyncService(
 	}
 }
 
-// guardCRSShadowParentInvariant 守住「有 spark 影子的母账号」不变量(与 AdminService.UpdateAccount 一致):
+// guardCRSShadowParentInvariant 守住「有 影子的母账号」不变量(与 AdminService.UpdateAccount 一致):
 // 影子读透母账号凭据,母账号必须**始终是 OpenAI OAuth**。CRS 同步按全局 crs_account_id 匹配既有账号
 // (GetByCRSAccountID 已排除影子、但能命中母账号),各平台分支会重写 Platform/Type;若 CRS ID 跨 kind/平台
 // 碰撞,非 OpenAI 分支会把母账号改成 Anthropic/Gemini 或 api_key→影子 resolveCredentialAccount 必崩(外审第9轮,
@@ -63,10 +63,20 @@ func guardCRSShadowParentInvariant(ctx context.Context, repo AccountRepository, 
 	}
 	shadows, err := repo.ListShadowsByParent(ctx, existing.ID)
 	if err != nil {
-		return fmt.Errorf("check spark shadows for crs update: %w", err)
+		return fmt.Errorf("check shadows for crs update: %w", err)
 	}
 	if len(shadows) > 0 {
-		return fmt.Errorf("cannot change a spark-shadow parent account to %s/%s; it must stay OpenAI OAuth (delete the shadow first)", newPlatform, newType)
+		kind := "shadow"
+		for _, shadow := range shadows {
+			if shadow.IsSparkShadow() {
+				kind = "spark-shadow"
+				break
+			}
+			if shadow.IsBasispointsExcelShadow() {
+				kind = "excel-shadow"
+			}
+		}
+		return fmt.Errorf("cannot change a %s parent account to %s/%s; it must stay OpenAI OAuth (delete the shadow first)", kind, newPlatform, newType)
 	}
 	return nil
 }
@@ -409,7 +419,7 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 			continue
 		}
 
-		// 母账号守卫(外审第9轮):CRS ID 跨平台碰撞时,本(Anthropic OAuth)分支不得改坏有 spark 影子的 OpenAI 母账号。
+		// 母账号守卫(外审第9轮):CRS ID 跨平台碰撞时,本(Anthropic OAuth)分支不得改坏有 影子的 OpenAI 母账号。
 		if gerr := guardCRSShadowParentInvariant(ctx, s.accountRepo, existing, PlatformAnthropic, targetType); gerr != nil {
 			item.Action = "failed"
 			item.Error = gerr.Error()
@@ -539,7 +549,7 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 			continue
 		}
 
-		// 母账号守卫(外审第9轮):CRS ID 跨平台碰撞时,本(Anthropic APIKey)分支不得改坏有 spark 影子的 OpenAI 母账号。
+		// 母账号守卫(外审第9轮):CRS ID 跨平台碰撞时,本(Anthropic APIKey)分支不得改坏有 影子的 OpenAI 母账号。
 		if gerr := guardCRSShadowParentInvariant(ctx, s.accountRepo, existing, PlatformAnthropic, AccountTypeAPIKey); gerr != nil {
 			item.Action = "failed"
 			item.Error = gerr.Error()
@@ -724,9 +734,8 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 			_ = persistAccountCredentials(ctx, s.accountRepo, existing, refreshedCreds)
 		}
 
-		// 母账号 proxy 经 CRS 改动后同步到其 spark 影子,避免影子保留旧 proxy 出现出站漂移(外审第8轮)。
-		// 影子 proxy 恒继承母账号(创建即继承、AdminService 编辑也传播)。best-effort:母账号本身已成功
-		// 更新,影子传播失败仅记录告警,不回退该条目状态。
+		// Spark proxy remains synchronized after CRS updates. Excel reads its
+		// parent's proxy at runtime. Propagation is best-effort after parent update.
 		if perr := propagateAccountProxyToShadows(ctx, s.accountRepo, existing.ID, existing.ProxyID); perr != nil {
 			slog.Warn("crs_sync_propagate_proxy_to_shadows_failed", "account_id", existing.ID, "error", perr)
 		}
@@ -845,7 +854,7 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 			continue
 		}
 
-		// 母账号守卫(外审第8/9轮):CRS 不得把有 spark 影子的母账号改离 OpenAI OAuth(此处会翻成 api_key),
+		// 母账号守卫(外审第8/9轮):CRS 不得把有 影子的母账号改离 OpenAI OAuth(此处会翻成 api_key),
 		// 否则影子读透母凭据失败、resolveCredentialAccount 必报错、spark 调度与用量刷新全崩。须先删影子再改。
 		if gerr := guardCRSShadowParentInvariant(ctx, s.accountRepo, existing, PlatformOpenAI, AccountTypeAPIKey); gerr != nil {
 			item.Action = "failed"
@@ -978,7 +987,7 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 			continue
 		}
 
-		// 母账号守卫(外审第9轮):CRS ID 跨平台碰撞时,本(Gemini OAuth)分支不得改坏有 spark 影子的 OpenAI 母账号。
+		// 母账号守卫(外审第9轮):CRS ID 跨平台碰撞时,本(Gemini OAuth)分支不得改坏有 影子的 OpenAI 母账号。
 		if gerr := guardCRSShadowParentInvariant(ctx, s.accountRepo, existing, PlatformGemini, AccountTypeOAuth); gerr != nil {
 			item.Action = "failed"
 			item.Error = gerr.Error()
@@ -1105,7 +1114,7 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 			continue
 		}
 
-		// 母账号守卫(外审第9轮):CRS ID 跨平台碰撞时,本(Gemini APIKey)分支不得改坏有 spark 影子的 OpenAI 母账号。
+		// 母账号守卫(外审第9轮):CRS ID 跨平台碰撞时,本(Gemini APIKey)分支不得改坏有 影子的 OpenAI 母账号。
 		if gerr := guardCRSShadowParentInvariant(ctx, s.accountRepo, existing, PlatformGemini, AccountTypeAPIKey); gerr != nil {
 			item.Action = "failed"
 			item.Error = gerr.Error()

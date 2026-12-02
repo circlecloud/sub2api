@@ -848,6 +848,7 @@ const baseSettingsResponse = {
     openai:      { daily: null, weekly: 12.5, monthly: null },
     gemini:      { daily: null, weekly: null, monthly: 200 },
     antigravity: { daily: null, weekly: null, monthly: null },
+  openai_excel_temp_unschedulable_rules: [],
   enable_openai_stream_rectifier: true,
   enable_openai_stream_response_header_rectifier: true,
   enable_openai_stream_first_token_rectifier: true,

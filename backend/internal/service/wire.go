@@ -452,6 +452,10 @@ func ProvideOpenAIModelListService(adminService AdminService, settingService *Se
 	return NewOpenAIModelListService(adminService, settingService, accountTestService)
 }
 
+func ProvideOpenAIExcelModelListService(adminService AdminService, settingService *SettingService, accountTestService *AccountTestService) *OpenAIExcelModelListService {
+	return NewOpenAIExcelModelListService(adminService, settingService, accountTestService)
+}
+
 // ProvideAccountUsageService wires account usage without depending on the
 // OpenAI gateway. The gateway injects the gateway-dependent agent identity
 // invalidator after both services have been constructed.

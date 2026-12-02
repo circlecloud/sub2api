@@ -335,14 +335,15 @@ func openAIProfitControlVetoReason(ctx context.Context, account *Account) (bool,
 	if gate == nil || account == nil {
 		return false, ""
 	}
-	if account.RateMultiplier == nil ||
-		math.IsNaN(*account.RateMultiplier) ||
-		math.IsInf(*account.RateMultiplier, 0) ||
-		*account.RateMultiplier < 0 {
+	rate := account.effectiveLedgerRateMultiplier()
+	if rate == nil ||
+		math.IsNaN(*rate) ||
+		math.IsInf(*rate, 0) ||
+		*rate < 0 {
 		openAIProfitControlObserverInstance.recordVeto(gate.groupID, gate.platform, gate.threshold, openAIProfitFilterReasonInvalidAccountRate)
 		return true, openAIProfitFilterReasonInvalidAccountRate
 	}
-	upstream := *account.RateMultiplier
+	upstream := *rate
 	if profitControlOverThreshold(upstream, gate.threshold) {
 		openAIProfitControlObserverInstance.recordVeto(gate.groupID, gate.platform, gate.threshold, openAIProfitFilterReasonThreshold)
 		return true, openAIProfitFilterReasonThreshold
@@ -364,6 +365,16 @@ func OpenAIProfitControlVeto(ctx context.Context, account *Account) (bool, strin
 func (s *OpenAIGatewayService) ProfitControlVetoLatest(ctx context.Context, selected *Account) (*Account, bool, string) {
 	if s == nil {
 		return selected, false, ""
+	}
+	if selected != nil && selected.IsBasispointsExcelShadow() {
+		// Re-read both route and parent after slot acquisition: either can change
+		// during the wait, independently of the cached route's UpdatedAt.
+		latest, err := s.recheckExcelSelectionForAdmission(ctx, selected, selected.Concurrency)
+		if err != nil || latest == nil {
+			return selected, true, openAIProfitFilterReasonInvalidAccountRate
+		}
+		vetoed, reason := openAIProfitControlVetoReason(ctx, latest)
+		return latest, vetoed, reason
 	}
 	return profitControlVetoLatest(ctx, selected, s.schedulerSnapshot)
 }

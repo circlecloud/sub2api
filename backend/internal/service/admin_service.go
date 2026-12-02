@@ -441,6 +441,8 @@ type ShadowOptions struct {
 	Priority    int
 	Concurrency int
 	GroupIDs    []int64
+	ProxyID         *int64
+	ProxyPoolConfig *AccountProxyPoolConfig
 }
 
 type UpdateAccountInput struct {

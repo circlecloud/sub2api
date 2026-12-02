@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/imroc/req/v3"
 
@@ -56,6 +57,8 @@ func TestOpenAIReferralSend(t *testing.T) {
 				Rules:  []string{"Offer rule"},
 			}}
 			svc, repo := referralTestService(t, tc.plan, client)
+			resetAt := time.Now().Add(time.Hour)
+			repo.accounts[100].RateLimitResetAt = &resetAt
 			eligibility, err := svc.QueryReferralEligibility(context.Background(), 100)
 			require.NoError(t, err)
 			require.Equal(t, 3, *eligibility.AvailableInvites)
@@ -71,6 +74,7 @@ func TestOpenAIReferralSend(t *testing.T) {
 			require.Equal(t, "friend@example.com", result.Email)
 			require.Equal(t, []string{"friend@example.com"}, client.emails)
 			require.Len(t, client.calls, 3, "send must recheck eligibility")
+			require.Equal(t, &resetAt, repo.accounts[100].RateLimitResetAt)
 			for _, call := range client.calls {
 				require.Equal(t, tc.program, call.ProgramID)
 				headers := make(http.Header)
@@ -82,6 +86,50 @@ func TestOpenAIReferralSend(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWebExcelReferralRateLimitedParentUsesConsent(t *testing.T) {
+	count := 2
+	client := &referralClientStub{eligibility: &OpenAIReferralEligibility{ShouldShow: true, RemainingSendCapacity: &count}}
+	svc, repo := referralTestService(t, "plus", client)
+	parentID := int64(100)
+	repo.accounts[parentID].Type = AccountTypeWeb
+	repo.accounts[parentID].Credentials["access_token"] = "test-token"
+	repo.accounts[parentID].Credentials["refresh_token"] = "test-refresh-token"
+	resetAt := time.Now().Add(time.Hour)
+	repo.accounts[parentID].RateLimitResetAt = &resetAt
+	repo.accounts[200] = &Account{ID: 200, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, ParentAccountID: &parentID, UpstreamProtocol: UpstreamProtocolExcel}
+	eligibility, err := svc.QueryReferralEligibility(context.Background(), 200)
+	require.NoError(t, err)
+	require.Equal(t, count, *eligibility.AvailableInvites)
+	require.NoError(t, svc.CacheReferralSnapshot(context.Background(), 200, eligibility))
+	require.Equal(t, eligibility, repo.extraUpdates[parentID][openAIReferralSnapshotKey])
+	require.NotContains(t, repo.extraUpdates, int64(200))
+	input := OpenAIReferralSendRequest{Email: "friend@example.com", ProgramID: openAIReferralConsumer}
+	_, err = svc.SendReferralInvite(context.Background(), 200, input)
+	require.Equal(t, "OPENAI_REFERRAL_CONFIRMATION_REQUIRED", infraerrors.Reason(err))
+	require.Empty(t, client.emails)
+	input.Confirmed = true
+	result, err := svc.SendReferralInvite(context.Background(), 200, input)
+	require.NoError(t, err)
+	require.True(t, result.Sent)
+	require.Len(t, client.emails, 1)
+	require.Equal(t, "Bearer test-token", client.calls[0].Headers["authorization"])
+	require.Equal(t, &resetAt, repo.accounts[parentID].RateLimitResetAt)
+	gateway := &OpenAIGatewayService{accountRepo: repo, rateLimitService: newExcelTestRateLimiter(t, repo)}
+	selected, reason, err := gateway.resolveOpenAIExcelSchedulingAccountWithReason(context.Background(), repo.accounts[200])
+	require.NoError(t, err)
+	require.NotNil(t, selected)
+	require.Nil(t, selected.RateLimitResetAt)
+	require.Empty(t, reason)
+	repo.accounts[200].RateLimitResetAt = &resetAt
+	selected, reason, err = gateway.resolveOpenAIExcelSchedulingAccountWithReason(context.Background(), repo.accounts[200])
+	require.NoError(t, err)
+	require.NotNil(t, selected)
+	require.Equal(t, &resetAt, selected.RateLimitResetAt)
+	require.False(t, selected.IsSchedulable())
+	require.Empty(t, reason)
+	require.Equal(t, &resetAt, repo.accounts[parentID].RateLimitResetAt)
 }
 
 func TestOpenAIReferralSendGuards(t *testing.T) {

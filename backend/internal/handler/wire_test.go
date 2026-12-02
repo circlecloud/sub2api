@@ -63,11 +63,16 @@ func TestProvideAdminSettingHandlerInjectsOpenAIModelListService(t *testing.T) {
 		modelListSvc,
 		nil,
 		nil,
+		service.NewOpenAIExcelModelListService(adminSvc, service.NewSettingService(nil, &config.Config{}), nil),
 	)
 
 	require.NotNil(t, settingHandler)
 	router := gin.New()
 	router.GET("/model-list-accounts", settingHandler.SearchOpenAIModelListAccounts)
+	router.GET("/excel-model-list-accounts", settingHandler.SearchOpenAIExcelModelListAccounts)
+	excelRec := httptest.NewRecorder()
+	router.ServeHTTP(excelRec, httptest.NewRequest(http.MethodGet, "/excel-model-list-accounts?tier=free", nil))
+	require.Equal(t, http.StatusOK, excelRec.Code)
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/model-list-accounts?tier=free", nil)

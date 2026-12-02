@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -220,22 +221,28 @@ func (s *OpenAIGatewayService) RecordUsageWithResult(ctx context.Context, input 
 			result.UpstreamModel = resolvedModel
 		}
 	}
-	if s.rateLimitService != nil && input.Account != nil && input.Account.Platform == PlatformOpenAI {
-		s.rateLimitService.ResetOpenAI403Counter(ctx, input.Account.ID)
+	if !eligibilityRejected && s.rateLimitService != nil && input.Account.Platform == PlatformOpenAI {
+		s.rateLimitService.ResetOpenAI403Counter(ctx, openAIAccountResourceID(input.Account))
 	}
 
 	apiKey := input.APIKey
 	user := input.User
 	account := input.Account
 	subscription := input.Subscription
-	billingAccount, err := resolveCredentialAccount(ctx, s.accountRepo, account)
+	credentialAccount, err := resolveCredentialAccount(ctx, s.accountRepo, account)
 	if err != nil {
-		return err
+		logger.L().Error("openai_usage.resolve_parent_failed", zap.Int64("account_id", account.ID), zap.Error(err))
+		return nil, err
+	}
+	// Excel shares its parent's billing resources; Spark retains its own ledger.
+	billingAccount := account
+	if account.IsBasispointsExcelShadow() {
+		billingAccount = credentialAccount
 	}
 	if !isGrokVideoUsageResult(result, nil) {
 		ApplyOpenAIImageBillingResolution(result)
 	}
-	logServiceTierBillingDowngrade("service.openai_gateway", account, result.RequestID, ApplyOpenAIServiceTierBillingResolution(billingAccount, result))
+	logServiceTierBillingDowngrade("service.openai_gateway", account, result.RequestID, ApplyOpenAIServiceTierBillingResolution(credentialAccount, result))
 
 	if !result.webBackendTextImage && apiKey.Group.IsImageTokenBillingEnabled() && (result.ImageCount > 0 || result.BillableFailure) && hasTrustedImageTokenUsage(result) {
 		// Keep estimates for display elsewhere; the ledger uses the immutable upstream snapshot.
@@ -276,6 +283,19 @@ func (s *OpenAIGatewayService) RecordUsageWithResult(ctx context.Context, input 
 		result.UpstreamModel,
 		result.Model,
 	)
+	if account.IsBasispointsExcelShadow() {
+		excelModel, modelErr := resolveExcelBillingModel(result.UpstreamModel)
+		if modelErr != nil {
+			return nil, modelErr
+		}
+		// Match forwarding admission: explicit channel pricing is sufficient even
+		// when this exact mapped model has no global price card. Neither path
+		// accepts the billing service's fuzzy model-family fallback.
+		if identified, _ := s.hasIdentifiedOpenAIResponsePricing(ctx, excelModel, apiKey); s.billingService == nil || (!identified && !(IsExcelImagesEndpoint(result.UpstreamEndpoint) && s.excelImagesHaveCountPricing(ctx, excelModel, apiKey, forceImageCount))) {
+			return nil, fmt.Errorf("Excel billing model %q has no configured pricing", excelModel)
+		}
+		billingModels = []string{excelModel}
+	}
 	billingModels = s.filterCNProviderBillingModelCandidates(ctx, account, apiKey, billingModels)
 	if result.ImageCount == 0 && isOpenAIImageGenerationModel(result.Model) && !(apiKey.Group.IsImageTokenBillingEnabled() && result.BillableFailure && hasTrustedImageTokenUsage(result)) {
 		billingModels = preferTextBillingModelCandidates(billingModels)
@@ -338,12 +358,12 @@ func (s *OpenAIGatewayService) RecordUsageWithResult(ctx context.Context, input 
 		result.UpstreamResponseModelConflict,
 		result.ImageCount > 0 || result.VideoCount > 0 || result.WebSearchCalls > 0 ||
 			result.AudioUsage != nil || result.SearchCount > 0,
-	); responseModel != "" && !strings.EqualFold(responseModel, baselineBillingModel) {
+	); responseModel != "" && !account.IsBasispointsExcelShadow() && !strings.EqualFold(responseModel, baselineBillingModel) {
 		if identified, responseChannelPriced := s.hasIdentifiedOpenAIResponsePricing(ctx, responseModel, apiKey); identified {
 			responseModels := s.filterCNProviderBillingModelCandidates(ctx, account, apiKey, usageBillingModelCandidates(responseModel))
 			responseCost, responseErr := s.calculateOpenAIRecordUsageCost(
 				ctx, result, apiKey, responseModels, multiplier, imageMultiplier,
-				videoMultiplier, baseMultiplier, tokens, serviceTier, longContextBillingGate, modelLongContextExempt, pricingAt,
+				videoMultiplier, baseMultiplier, tokens, serviceTier, longContextBillingGate, pricingAt, modelLongContextExempt,
 			)
 			// 基线定价源以 baselineBillingModel 为准：它正是 calculateOpenAIRecordUsageCost
 			// 内部做渠道定价判断时使用的模型，且"首候选有渠道价"必然意味着首候选就是实际
@@ -361,7 +381,7 @@ func (s *OpenAIGatewayService) RecordUsageWithResult(ctx context.Context, input 
 	// Free Fast changes only the customer charge. Keep priority TotalCost and
 	// service_tier for upstream accounting, but evaluate ActualCost once more at
 	// the Standard tier using the same channel, peak, and long-context policy.
-	if groupBillsOpenAIFastAtStandard(apiKey, billingAccount, serviceTier) {
+	if groupBillsOpenAIFastAtStandard(apiKey, credentialAccount, serviceTier) {
 		standardCost, standardErr := s.calculateOpenAIRecordUsageCost(
 			ctx,
 			result,
@@ -374,8 +394,8 @@ func (s *OpenAIGatewayService) RecordUsageWithResult(ctx context.Context, input 
 			tokens,
 			"",
 			longContextBillingGate,
-			modelLongContextExempt,
 			pricingAt,
+			modelLongContextExempt,
 		)
 		if standardErr != nil && !isUsagePricingUnavailableError(standardErr) {
 			return nil, standardErr
@@ -438,9 +458,9 @@ func (s *OpenAIGatewayService) RecordUsageWithResult(ctx context.Context, input 
 	usageLog := &UsageLog{
 		UserID:                   user.ID,
 		APIKeyID:                 apiKey.ID,
-		AccountID:                account.ID,
+		AccountID:                billingAccount.ID,
 		RequestID:                requestID,
-		UpstreamRequestID:        usageUpstreamRequestIDPtr(account, result.UpstreamHeaders, result.OpenAIWSMode),
+		UpstreamRequestID:        usageUpstreamRequestIDPtr(billingAccount, result.UpstreamHeaders, result.OpenAIWSMode),
 		Model:                    result.Model,
 		RequestedModel:           requestedModel,
 		UpstreamModel:            optionalTrimmedStringPtr(result.UpstreamModel),
@@ -708,7 +728,7 @@ func openAILongContextBillingGate(account *Account) *bool {
 }
 
 // openAISubscriptionLongContextExempt 按实际凭据和最终发送模型判断订阅豁免。
-// GPT-6.1 Sol / Terra 的订阅请求不再收取模型长上下文附加费；API Key 仍使用 API 价卡。
+// GPT-6.2 与 GPT-6.1 Terra 的订阅请求不收取模型长上下文附加费；API Key 仍使用 API 价卡。
 // 使用发送模型，避免客户别名、渠道计费模型或响应模型计费切换改变上游订阅规则。
 func openAISubscriptionLongContextExempt(account *Account, result *OpenAIForwardResult) bool {
 	if !account.IsOpenAIOAuthLike() || result == nil {
@@ -718,7 +738,7 @@ func openAISubscriptionLongContextExempt(account *Account, result *OpenAIForward
 	if model == "" {
 		model = result.Model
 	}
-	return openai.GPT62ModelID(model) != "" || openai.IsGPT61SolModelSpelling(model) || openai.IsGPT61TerraModelSpelling(model)
+	return openai.GPT62ModelID(model) != "" || openai.IsGPT61TerraModelSpelling(model)
 }
 
 func (s *OpenAIGatewayService) calculateOpenAIRecordUsageCost(
@@ -733,8 +753,8 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageCost(
 	tokens UsageTokens,
 	serviceTier string,
 	longContextBillingGate *bool,
-	modelLongContextExempt bool,
 	pricingAt time.Time,
+	modelLongContextExempt ...bool,
 ) (*CostBreakdown, error) {
 	billingModel := firstUsageBillingModel(billingModels)
 	if result != nil && result.WebSearchCalls > 0 {
@@ -787,6 +807,22 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageCost(
 			return s.calculateOpenAIImageCostBySizes(ctx, billingModel, apiKey, result, imageMultiplier), nil
 		}
 	}
+	if result != nil && result.ImageCount > 0 && IsExcelImagesEndpoint(result.UpstreamEndpoint) && (forceImageCount || s.excelImagesHaveCountPricing(ctx, billingModel, apiKey)) {
+		if len(result.ImageOutputSizes) == result.ImageCount {
+			total := &CostBreakdown{}
+			for _, size := range result.ImageOutputSizes {
+				part, err := s.calculateExcelImageCountCost(ctx, billingModel, apiKey, 1, size, imageMultiplier, forceImageCount)
+				if err != nil {
+					return nil, err
+				}
+				total.TotalCost += part.TotalCost
+				total.ActualCost += part.ActualCost
+				total.BillingMode = part.BillingMode
+			}
+			return total, nil
+		}
+		return s.calculateExcelImageCountCost(ctx, billingModel, apiKey, result.ImageCount, result.ImageSize, imageMultiplier, forceImageCount)
+	}
 	if forceImageCount {
 		if apiKey.Group.IsImageTokenBillingEnabled() && len(result.ImageOutputSizes) == result.ImageCount {
 			total := &CostBreakdown{BillingMode: string(BillingModeImage)}
@@ -803,6 +839,8 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageCost(
 		return s.calculateOpenAIImageCost(ctx, billingModel, apiKey, result, imageMultiplier), nil
 	}
 	if result != nil && !result.webBackendTextImage && result.ImageCount > 0 && (!IsExcelImagesEndpoint(result.UpstreamEndpoint) || s.excelImagesHaveCountPricing(ctx, billingModel, apiKey)) {
+		// Excel requires explicit count pricing; otherwise measured usage takes the token path.
+		// 渠道定价为 token 计费时走 token 路径，否则走图片计费
 		if resolved := s.resolveOpenAIChannelPricing(ctx, billingModel, apiKey); resolved == nil || resolved.Mode != BillingModeToken {
 			return s.calculateOpenAIImageCost(ctx, billingModel, apiKey, result, imageMultiplier), nil
 		}
@@ -827,7 +865,7 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageCost(
 				serviceTier,
 				optionalStringValue(result.ReasoningEffort),
 				longContextBillingGate,
-				modelLongContextExempt,
+				modelLongContextExempt...,
 			)
 			if err == nil {
 				tokenCost = cost
@@ -953,12 +991,13 @@ func (s *OpenAIGatewayService) calculateOpenAIRecordUsageTokenCost(
 	serviceTier string,
 	reasoningEffort string,
 	longContextBillingGate *bool,
-	modelLongContextExempt bool,
+	modelLongContextExempt ...bool,
 ) (*CostBreakdown, error) {
+	disableModelLongContextPricing := len(modelLongContextExempt) > 0 && modelLongContextExempt[0]
 	input := CostInput{
 		Ctx: ctx, Model: billingModel, Tokens: tokens, RequestCount: 1, RateMultiplier: multiplier,
 		PricingAt: pricingAt, ServiceTier: serviceTier, LongContextBillingEnabled: longContextBillingGate,
-		DisableModelLongContextPricing: modelLongContextExempt,
+		DisableModelLongContextPricing: disableModelLongContextPricing,
 	}
 	if s.resolver != nil && apiKey.Group != nil {
 		input.GroupID = &apiKey.Group.ID
@@ -1200,7 +1239,7 @@ func ParseCodexRateLimitHeaders(headers http.Header) *OpenAICodexUsageSnapshot {
 	// Helper to parse float64 from header
 	parseFloat := func(key string) *float64 {
 		if v := headers.Get(key); v != "" {
-			if f, err := strconv.ParseFloat(v, 64); err == nil {
+			if f, err := strconv.ParseFloat(v, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f >= 0 {
 				return &f
 			}
 		}
@@ -1210,7 +1249,7 @@ func ParseCodexRateLimitHeaders(headers http.Header) *OpenAICodexUsageSnapshot {
 	// Helper to parse int from header
 	parseInt := func(key string) *int {
 		if v := headers.Get(key); v != "" {
-			if i, err := strconv.Atoi(v); err == nil {
+			if i, err := strconv.Atoi(v); err == nil && i >= 0 {
 				return &i
 			}
 		}
@@ -1395,10 +1434,8 @@ func buildCodexUsageExtraUpdates(snapshot *OpenAICodexUsageSnapshot, fallbackNow
 
 // updateCodexUsageSnapshot saves the Codex usage snapshot to account's Extra field
 // updateCodexUsageSnapshot 把 /responses 的 x-codex-* 全局头快照写入账号 codex_* Extra。
-// ⚠️ 调用方必须排除 spark 影子账号(account.IsShadow()):影子的 codex_* 仅由 QueryUsage
-// (/wham/usage bengalfox 道)更新,不能被全局头口径污染(外审第7轮 P1)。本函数仅持 accountID,
-// 无法在此自检影子,故守卫前置到各调用点。
-func (s *OpenAIGatewayService) updateCodexUsageSnapshot(ctx context.Context, accountID int64, snapshot *OpenAICodexUsageSnapshot) {
+// Excel 写入经过校验的母账号；Spark 不接收全局窗口。按资源 ID 节流。
+func (s *OpenAIGatewayService) updateCodexUsageSnapshot(ctx context.Context, accountID int64, snapshot *OpenAICodexUsageSnapshot, observed ...*Account) {
 	if snapshot == nil {
 		return
 	}

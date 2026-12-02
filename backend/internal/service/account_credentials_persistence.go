@@ -14,11 +14,11 @@ func persistAccountCredentials(ctx context.Context, repo AccountRepository, acco
 		return nil
 	}
 
-	// 安全不变量:spark 影子账号恒不持凭据(凭据透传母账号)。这是凭据写入的唯一汇聚点
+	// 安全不变量:影子账号恒不持认证凭据(认证透传母账号)。这是运行时凭据写入的汇聚点
 	// (token 刷新 / 订阅补全 / CRS 创建后刷新等全部经此),在此对影子早返 no-op 是
 	// defense-in-depth——即便某条上游路径漏判,也不会把凭据落到影子行(外审第6轮 P1)。
 	if account.IsCredentialShadow() {
-		slog.Warn("skip persisting credentials to spark shadow account",
+		slog.Warn("skip persisting credentials to shadow account",
 			"account_id", account.ID, "parent_id", *account.ParentAccountID)
 		return nil
 	}
@@ -30,7 +30,8 @@ func persistAccountCredentials(ctx context.Context, repo AccountRepository, acco
 	return repo.Update(ctx, account)
 }
 
-// sparkShadowAllowedCredentialKeys 是 spark 影子账号唯一可写的凭据键集合(仅模型映射)。
+// sparkShadowAllowedCredentialKeys 是 Spark/Excel 影子账号唯一可写的本地配置键集合。
+// 模型映射与请求头覆写独立配置，认证凭据仍只保存在母账号。
 // 校验(isAllowed)与 sanitize 共用此单一来源,避免两处独立硬编码列表漂移。
 var sparkShadowAllowedCredentialKeys = map[string]struct{}{
 	"model_mapping":              {},

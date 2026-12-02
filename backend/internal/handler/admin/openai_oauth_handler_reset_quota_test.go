@@ -171,6 +171,81 @@ func recoveredAccountStub() *openAIResetAdminServiceStub {
 	}}
 }
 
+func TestOpenAIResetQuota_ExcelProjectionPreservesPartialSuccess(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		parentType  string
+		parentErr   error
+		missing     bool
+		invalid     bool
+		cacheErr    error
+		recoveryErr error
+		warning     string
+	}{
+		{name: "OAuth parent", parentType: service.AccountTypeOAuth},
+		{name: "Web parent", parentType: service.AccountTypeWeb},
+		{name: "parent read fails", parentErr: errors.New("parent unavailable"), warning: service.OpenAIQuotaResetWarningAccountRefreshFailed},
+		{name: "parent is missing", missing: true, warning: service.OpenAIQuotaResetWarningAccountRefreshFailed},
+		{name: "parent identity is invalid", invalid: true, warning: service.OpenAIQuotaResetWarningAccountRefreshFailed},
+		{name: "cache warning wins", parentErr: errors.New("parent unavailable"), cacheErr: errors.New("cache failed"), warning: service.OpenAIQuotaResetWarningCacheRefreshFailed},
+		{name: "recovery warning wins", parentErr: errors.New("parent unavailable"), recoveryErr: errors.New("recovery failed"), warning: service.OpenAIQuotaResetWarningAccountRecoveryFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parentID := int64(41)
+			child := &service.Account{
+				ID: 42, ParentAccountID: &parentID, UpstreamProtocol: service.UpstreamProtocolExcel,
+				Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, Status: service.StatusActive,
+				Extra: map[string]any{"codex_7d_used_percent": 91.0},
+			}
+			parent := &service.Account{
+				ID: parentID, Platform: service.PlatformOpenAI, Type: tc.parentType, Status: service.StatusActive,
+				Extra: map[string]any{"codex_7d_used_percent": 12.0, "codex_reset_credit_snapshot": map[string]any{"available_count": 0}},
+			}
+			if parent.Type == "" {
+				parent.Type = service.AccountTypeOAuth
+			}
+			if tc.invalid {
+				parent.ID++
+			}
+			if tc.missing {
+				parent = nil
+			}
+			adminSvc := &openAIResetAdminServiceStub{
+				accounts: map[int64]*service.Account{42: child, parentID: parent},
+				errors:   map[int64]error{parentID: tc.parentErr},
+			}
+			quota := successfulOpenAIQuotaWorkflowStub()
+			quota.cacheErr = tc.cacheErr
+			recoverer := &openAIAccountStateRecovererStub{err: tc.recoveryErr}
+			status, envelope := performOpenAIQuotaResetRequest(t, &OpenAIOAuthHandler{
+				adminService: adminSvc, quotaService: quota, rateLimitService: recoverer,
+			})
+			require.Equal(t, http.StatusOK, status, "a consumed credit must not become a retryable reset failure")
+			require.Equal(t, "success", envelope.Data.Code)
+			require.Equal(t, 1, envelope.Data.WindowsReset)
+			require.Equal(t, tc.warning, envelope.Data.WarningCode)
+			require.Equal(t, tc.cacheErr == nil, envelope.Data.CacheRefreshed)
+			require.Equal(t, tc.recoveryErr == nil, envelope.Data.AccountStateRecovered)
+			if tc.cacheErr == nil {
+				require.NotNil(t, envelope.Data.Quota)
+			}
+			if tc.warning != "" {
+				require.Nil(t, envelope.Data.Account, "do not return stale child resource Extra")
+			} else {
+				require.NotNil(t, envelope.Data.Account)
+				require.Equal(t, child.ID, envelope.Data.Account.ID)
+				require.Equal(t, 12.0, envelope.Data.Account.Extra["codex_7d_used_percent"])
+				require.Equal(t, map[string]any{"available_count": float64(0)}, envelope.Data.Account.Extra["codex_reset_credit_snapshot"])
+			}
+			require.Equal(t, 91.0, child.Extra["codex_7d_used_percent"], "projection must not mutate stored child data")
+			require.Equal(t, 1, quota.resetCalls)
+			require.Equal(t, 1, quota.queryCalls)
+			require.Equal(t, 1, quota.cacheCalls)
+			require.Equal(t, 1, recoverer.calls)
+			require.Equal(t, 2, adminSvc.calls)
+		})
+	}
+}
 
 func TestOpenAIResetQuota_ResetFailureStopsWorkflow(t *testing.T) {
 	quota := &openAIQuotaWorkflowStub{resetErr: errors.New("upstream reset failed")}

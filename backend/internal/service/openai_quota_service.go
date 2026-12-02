@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -43,10 +44,41 @@ const (
 // /wham/usage. The upstream returns an explicit `null` window when the slot
 // is unused, so consumers should treat a nil pointer as "no data".
 type OpenAIRateLimitWindow struct {
+	usedPercentMissing bool
+	resetAfterMissing  bool
+	resetAtMissing     bool
 	UsedPercent        float64 `json:"used_percent"`
 	LimitWindowSeconds int64   `json:"limit_window_seconds"`
 	ResetAfterSeconds  int64   `json:"reset_after_seconds"`
 	ResetAt            int64   `json:"reset_at"`
+}
+
+func (w *OpenAIRateLimitWindow) UnmarshalJSON(data []byte) error {
+	type window OpenAIRateLimitWindow
+	var decoded struct {
+		*window
+		UsedPercent       *float64 `json:"used_percent"`
+		ResetAfterSeconds *int64   `json:"reset_after_seconds"`
+		ResetAt           *int64   `json:"reset_at"`
+	}
+	*w = OpenAIRateLimitWindow{}
+	decoded.window = (*window)(w)
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	w.usedPercentMissing = decoded.UsedPercent == nil
+	w.resetAfterMissing = decoded.ResetAfterSeconds == nil
+	w.resetAtMissing = decoded.ResetAt == nil
+	if decoded.ResetAfterSeconds != nil {
+		w.ResetAfterSeconds = *decoded.ResetAfterSeconds
+	}
+	if decoded.ResetAt != nil {
+		w.ResetAt = *decoded.ResetAt
+	}
+	if decoded.UsedPercent != nil {
+		w.UsedPercent = *decoded.UsedPercent
+	}
+	return nil
 }
 
 // OpenAIRateLimit is a rate-limit envelope (primary + optional secondary window).
@@ -244,10 +276,9 @@ func (s *OpenAIQuotaService) QueryUsage(ctx context.Context, accountID int64) (*
 }
 
 // CacheResetCreditsSnapshot persists a complete reset-credit snapshot after an
-// explicit UI refresh. The snapshot is written to the account that was queried
-// (for a spark shadow that is the shadow row, even though the credits belong to
-// its parent) because it is a per-row display cache: each row caches exactly
-// what its own card renders, and shadows cannot consume credits anyway.
+// explicit UI refresh. Excel shadows share their parent's snapshot; Spark
+// shadows retain their own per-row display cache. Excel operations resolve the
+// shared parent resource; Spark reset restrictions remain unchanged.
 //
 // Missing expiration details leave the old cache intact:
 // a snapshot claiming N>0 available credits without their expiration timestamps
@@ -258,9 +289,8 @@ func (s *OpenAIQuotaService) CacheResetCreditsSnapshot(ctx context.Context, acco
 	return s.cacheResetCreditsSnapshot(ctx, accountID, credits, nil)
 }
 
-// CacheCreditsSnapshot stores the queried row's display snapshot independently
-// of reset-credit expiration details. A successful read with absent credits
-// replaces the previous balance with unknown, never with a fabricated zero.
+// CacheCreditsSnapshot persists points independently of reset-credit details.
+// A successful query with no credits invalidates the previous points snapshot.
 func (s *OpenAIQuotaService) CacheCreditsSnapshot(ctx context.Context, accountID int64, usage *OpenAIQuotaUsage) error {
 	if err := scopedAccountIDAccess(ctx, s.accountRepo, accountID, scopedAccountOperation(ctx, "openai.quota.read"), true); err != nil {
 		return err
@@ -308,11 +338,14 @@ func (s *OpenAIQuotaService) cacheResetCreditsSnapshot(ctx context.Context, acco
 			"failed to refresh reset-credit expiration details; cached data was preserved",
 		)
 	}
+	if _, err := s.quotaSnapshotAccountID(ctx, accountID); err != nil {
+		return err
+	}
 	if updates == nil {
 		updates = make(map[string]any, 1)
 	}
 	updates[openaiQuotaResetCreditsKey] = credits
-	if err := s.accountRepo.UpdateExtra(ctx, accountID, updates); err != nil {
+	if err := s.updateOAuthSnapshot(ctx, accountID, updates); err != nil {
 		return infraerrors.New(
 			http.StatusInternalServerError,
 			"OPENAI_QUOTA_CACHE_WRITE_FAILED",
@@ -320,6 +353,33 @@ func (s *OpenAIQuotaService) cacheResetCreditsSnapshot(ctx context.Context, acco
 		).WithCause(err)
 	}
 	return nil
+}
+
+// quotaSnapshotAccountID resolves only Excel's shared quota resource. Spark's
+// display cache remains on its own row. Resolution errors must never fall back
+// to writing a shadow row or bypass the credential parent's safety checks.
+func (s *OpenAIQuotaService) quotaSnapshotAccountID(ctx context.Context, accountID int64) (int64, error) {
+	if s == nil || s.accountRepo == nil {
+		return 0, infraerrors.New(http.StatusInternalServerError, "OPENAI_QUOTA_NOT_CONFIGURED", "openai quota service is not configured")
+	}
+	account, err := s.accountRepo.GetByID(ctx, accountID)
+	if err != nil {
+		return 0, infraerrors.Newf(http.StatusNotFound, "OPENAI_QUOTA_ACCOUNT_NOT_FOUND", "account not found: %v", err)
+	}
+	if account == nil {
+		return 0, infraerrors.New(http.StatusNotFound, "OPENAI_QUOTA_ACCOUNT_NOT_FOUND", "account not found")
+	}
+	if !account.IsBasispointsExcelShadow() {
+		return accountID, nil
+	}
+	if !account.IsOpenAIOAuth() {
+		return 0, infraerrors.New(http.StatusBadRequest, "OPENAI_QUOTA_INVALID_TYPE", "Excel shadow is not an OpenAI OAuth account")
+	}
+	parent, err := resolveExcelQuotaSnapshotAccount(ctx, s.accountRepo, account)
+	if err != nil {
+		return 0, infraerrors.Newf(http.StatusBadGateway, "OPENAI_QUOTA_SHADOW_RESOLVE_FAILED", "failed to resolve shadow account: %v", err)
+	}
+	return parent.ID, nil
 }
 
 func (s *OpenAIQuotaService) queryResetCreditDetails(ctx context.Context, client *req.Client, accessToken, chatGPTAccountID string, fedRAMP bool, accountID int64) *openAIRateLimitResetCreditDetails {
@@ -383,21 +443,29 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
 	if err := scopedAccountIDAccess(ctx, s.accountRepo, accountID, "openai.quota.reset", false); err != nil {
 		return nil, err
 	}
-	// Shadow guard: resetting credits via a shadow account would silently
-	// operate on the parent's quota; that is surprising and unwanted. Callers
-	// must reset the parent account directly.
-	//
-	// Fail-closed: if the account cannot be loaded (transient DB error), we
-	// must NOT fall through to prepareUpstreamCall. That function resolves a
-	// shadow to its parent and would perform a parent-level reset — exactly
-	// what this guard must prevent. Return the load error instead.
+	predictionEligible := false
+	// Excel acts on its validated shared parent resource. Other shadows cannot
+	// reset quota. Load and relationship failures stop before any upstream call.
 	if s.accountRepo != nil {
 		acc, loadErr := s.accountRepo.GetByID(ctx, accountID)
 		if loadErr != nil {
 			return nil, infraerrors.Newf(http.StatusNotFound, "OPENAI_QUOTA_ACCOUNT_NOT_FOUND", "account not found: %v", loadErr)
 		}
+		if acc == nil {
+			return nil, ErrAccountNotFound
+		}
 		if acc.IsShadow() {
-			return nil, ErrSparkShadowResetNotSupported
+			if !acc.IsBasispointsExcelShadow() {
+				return nil, ErrSparkShadowResetNotSupported
+			}
+			if acc.Platform != PlatformOpenAI || acc.Type != AccountTypeOAuth || acc.QuotaDimensionOrDefault() != QuotaDimensionGlobal {
+				return nil, infraerrors.BadRequest("OPENAI_QUOTA_INVALID_TYPE", "invalid Excel shadow identity")
+			}
+			parent, err := resolveCredentialAccount(ctx, s.accountRepo, acc)
+			if err != nil {
+				return nil, err
+			}
+			accountID, acc = parent.ID, parent
 		}
 	}
 
@@ -500,7 +568,11 @@ func (s *OpenAIQuotaService) prepareUpstreamCallWithLease(ctx context.Context, a
 	// parent account so that chatgpt_account_id / access_token / proxy all come
 	// from the parent. This must happen BEFORE the chatgpt_account_id check.
 	if account.IsShadow() {
-		resolved, rerr := resolveCredentialAccount(ctx, s.accountRepo, account)
+		resolve := resolveCredentialAccount
+		if account.IsBasispointsExcelShadow() {
+			resolve = resolveExcelQuotaSnapshotAccount
+		}
+		resolved, rerr := resolve(ctx, s.accountRepo, account)
 		if rerr != nil {
 			return "", "", "", false, func() {}, infraerrors.Newf(http.StatusBadGateway, "OPENAI_QUOTA_SHADOW_RESOLVE_FAILED", "failed to resolve shadow account: %v", rerr)
 		}
@@ -511,6 +583,14 @@ func (s *OpenAIQuotaService) prepareUpstreamCallWithLease(ctx context.Context, a
 	}
 
 	chatGPTAccountID = strings.TrimSpace(account.GetCredential("chatgpt_account_id"))
+	if chatGPTAccountID == "" && IsOpenAIWebAccount(account) {
+		if credential, err := OpenAIWebSessionCredentialFromAccount(account); err == nil {
+			chatGPTAccountID = strings.TrimSpace(credential.ChatGPTAccountID)
+			if chatGPTAccountID == "" {
+				chatGPTAccountID = strings.TrimSpace(credential.OrganizationID)
+			}
+		}
+	}
 	if chatGPTAccountID == "" {
 		// Fall back to organization_id — some legacy accounts only persisted poid.
 		chatGPTAccountID = strings.TrimSpace(account.GetCredential("organization_id"))

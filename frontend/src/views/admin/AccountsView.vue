@@ -274,7 +274,7 @@
                   v-if="accountHomepageUrl(row)"
                   :content="accountHomepageUrl(row)"
                   width-class="w-max max-w-sm break-all"
-                  class="-ml-1"
+                  class="-ml-1 self-start"
                 >
                   <template #trigger>
                     <a
@@ -306,6 +306,9 @@
                 :title="accountDisplayEmail(row) + (row.parent_chatgpt_account_id ? ' · ' + row.parent_chatgpt_account_id : '')"
               >
                 {{ accountDisplayEmail(row) }}
+              </span>
+              <span v-if="row.parent_account_id != null" class="text-xs text-gray-500 dark:text-gray-400">
+                {{ t('admin.accounts.parentAccount') }}: #{{ row.parent_account_id }}
               </span>
             </div>
           </template>
@@ -611,7 +614,23 @@
       @confirm="confirmBulkDeleteFiltered"
     />
     <ConfirmDialog :show="showDeleteDialog" :title="t('admin.accounts.deleteAccount')" :message="t('admin.accounts.deleteConfirm', { name: deletingAcc?.name })" :confirm-text="t('common.delete')" :cancel-text="t('common.cancel')" :danger="true" @confirm="confirmDelete" @cancel="showDeleteDialog = false" />
-    <ConfirmDialog :show="showCreateShadowDialog" :title="t('admin.accounts.createSparkShadow')" :message="t('admin.accounts.createSparkShadowConfirm', { name: creatingShadowAcc?.name })" @confirm="confirmCreateSparkShadow" @cancel="showCreateShadowDialog = false" />
+    <ConfirmDialog :show="showCreateShadowDialog" :title="t('admin.accounts.createSparkShadow')" :message="shadowCreationTarget?.kind === 'spark' ? t('admin.accounts.bulkShadow.confirm', { count: shadowCreationTarget.accounts.length, kind: 'Spark' }) : t('admin.accounts.createSparkShadowConfirm', { name: creatingShadowAcc?.name })" :loading="creatingSparkShadow || creatingShadows" :disabled="creatingSparkShadow || creatingShadows" @confirm="confirmCreateSparkShadow" @cancel="cancelCreateSparkShadow" />
+    <ConfirmDialog :show="showCreateExcelShadowDialog" :title="t('admin.accounts.createExcelShadow')" :message="shadowCreationTarget?.kind === 'excel' ? t('admin.accounts.bulkShadow.confirm', { count: shadowCreationTarget.accounts.length, kind: 'Excel' }) : t('admin.accounts.createExcelShadowConfirm', { name: creatingExcelShadowAcc?.name })" :loading="creatingExcelShadow" :disabled="creatingExcelShadow" @confirm="confirmCreateExcelShadow" @cancel="cancelCreateExcelShadow">
+      <fieldset :disabled="creatingExcelShadow" class="space-y-3" data-testid="excel-create-proxy-settings">
+        <label class="input-label">{{ t('admin.accounts.proxy') }}</label>
+        <ProxySelector v-model="excelShadowProxyId" :proxies="proxies" :disabled="creatingExcelShadow" />
+        <div v-if="excelShadowSelectedProxy?.protocol === 'pool'" class="grid grid-cols-2 gap-3">
+          <div>
+            <label class="input-label">{{ t('admin.accounts.proxyPool.count') }}</label>
+            <input v-model.number="excelShadowProxyPoolCount" data-testid="excel-create-pool-count" type="number" min="0" max="256" class="input" @input="excelShadowProxyPoolCount = normalizeProxyPoolConfigValue(excelShadowProxyPoolCount)" />
+          </div>
+          <div>
+            <label class="input-label">{{ t('admin.accounts.proxyPool.concurrency') }}</label>
+            <input v-model.number="excelShadowProxyPoolConcurrency" data-testid="excel-create-pool-concurrency" type="number" min="0" max="256" class="input" @input="excelShadowProxyPoolConcurrency = normalizeProxyPoolConfigValue(excelShadowProxyPoolConcurrency)" />
+          </div>
+        </div>
+      </fieldset>
+    </ConfirmDialog>
     <ConfirmDialog :show="showExportDataDialog" :title="t('admin.accounts.dataExport')" :message="t('admin.accounts.dataExportConfirmMessage')" :confirm-text="t('admin.accounts.dataExportConfirm')" :cancel-text="t('common.cancel')" @confirm="handleExportData" @cancel="showExportDataDialog = false">
       <label class="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
         <input type="checkbox" class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500" v-model="includeProxyOnExport" />
@@ -643,6 +662,9 @@ import DataTable from '@/components/common/DataTable.vue'
 import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import Pagination from '@/components/common/Pagination.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
+import ProxySelector from '@/components/common/ProxySelector.vue'
+import { normalizeProxyPoolConfigValue } from '@/components/account/proxyPoolConcurrency'
+import { isExcelAccount } from '@/utils/accountEditCapabilities'
 import { CreateAccountModal, EditAccountModal, BulkEditAccountModal, SyncFromCrsModal, TempUnschedStatusModal } from '@/components/account'
 import AccountTableActions from '@/components/admin/account/AccountTableActions.vue'
 import AccountTableFilters from '@/components/admin/account/AccountTableFilters.vue'
@@ -762,6 +784,7 @@ const bulkDeleteFilteredConfirming = ref(false)
 const bulkDeleteFilteredPreviewError = ref('')
 const bulkDeleteFilteredFilters = ref<BulkAccountFilters | null>(null)
 const showCreateShadowDialog = ref(false)
+const showCreateExcelShadowDialog = ref(false)
 const showReAuth = ref(false)
 const showTest = ref(false)
 const showStats = ref(false)
@@ -798,8 +821,21 @@ const edAcc = ref<Account | null>(null)
 const groupEditAccount = ref<Account | null>(null)
 const tempUnschedAcc = ref<Account | null>(null)
 const deletingAcc = ref<Account | null>(null)
+const creatingSparkShadow = ref(false)
 const creatingShadowAcc = ref<Account | null>(null)
+const creatingExcelShadowAcc = ref<Account | null>(null)
+const creatingExcelShadowAccountIds = reactive(new Set<number>())
+const creatingExcelShadow = computed(() =>
+  (creatingShadows.value && shadowCreationTarget.value?.kind === 'excel') ||
+  (creatingExcelShadowAcc.value !== null && creatingExcelShadowAccountIds.has(creatingExcelShadowAcc.value.id))
+)
+let createExcelShadowDialogVersion = 0
+const excelShadowProxyId = ref<number | null>(null)
+const excelShadowProxyPoolCount = ref(1)
+const excelShadowProxyPoolConcurrency = ref(0)
+const excelShadowSelectedProxy = computed(() => proxies.value.find(proxy => proxy.id === excelShadowProxyId.value))
 const reAuthAcc = ref<Account | null>(null)
+let reAuthFromExcel = false
 let reAuthRequestVersion = 0
 const testingAcc = ref<Account | null>(null)
 const statsAcc = ref<Account | null>(null)
@@ -1937,6 +1973,7 @@ const handleResetAccountListState = () => {
     type: '',
     status: '',
     openai_plan_type: '',
+    shadow_type: '',
     privacy_mode: '',
     has_refresh_token: '',
     group: '',
@@ -2059,6 +2096,11 @@ const shouldReplaceAutoRefreshRow = (current: Account, next: Account) => {
     current.rate_limit_reset_at !== next.rate_limit_reset_at ||
     current.overload_until !== next.overload_until ||
     current.temp_unschedulable_until !== next.temp_unschedulable_until ||
+    current.parent_credential_status?.source_account_id !== next.parent_credential_status?.source_account_id ||
+    current.parent_credential_status?.resolved !== next.parent_credential_status?.resolved ||
+    current.parent_credential_status?.usable !== next.parent_credential_status?.usable ||
+    current.parent_credential_status?.needs_reauth !== next.parent_credential_status?.needs_reauth ||
+    current.parent_credential_status?.expires_at !== next.parent_credential_status?.expires_at ||
     buildAccountUsageRefreshKey(current) !== buildAccountUsageRefreshKey(next) ||
     buildGrokUsageRefreshKey(current) !== buildGrokUsageRefreshKey(next)
   )
@@ -3057,6 +3099,29 @@ const syncUpstreamGroup = async (account: AccountListItem) => {
     syncingUpstreamGroup.delete(account.id)
   }
 }
+const handleAccountReauthorized = async (updatedAccount: Account) => {
+  if (!isOpenAIWebAccount(updatedAccount) && !isExcelAccount(updatedAccount) && !reAuthFromExcel) {
+    await handleAccountUpdated(updatedAccount)
+    return
+  }
+  const originalAccount = reAuthAcc.value ?? accounts.value.find(account => account.id === updatedAccount.id)
+  if (!['disabled', 'inactive'].includes(updatedAccount.status) &&
+      !['disabled', 'inactive'].includes(originalAccount?.status ?? '')) {
+    try {
+      await adminAPI.accounts.recoverState(updatedAccount.id)
+    } catch (error) {
+      appStore.showError(getRequestErrorMessage(error, t('admin.accounts.recoverStateFailed')))
+    }
+  }
+  // Read authoritative parent/shadow states and filter membership after recovery.
+  try {
+    await loadPreservingPage()
+    enterAutoRefreshSilentWindow()
+  } catch (error) {
+    console.error('Failed to reload accounts after reauthorization:', error)
+    appStore.showError(t('admin.accounts.bulkActions.reloadFailed'))
+  }
+}
 const formatExportTimestamp = () => {
   const now = new Date()
   const pad2 = (value: number) => String(value).padStart(2, '0')
@@ -3316,13 +3381,37 @@ const onRevertFallback = async (a: Account) => {
     appStore.showError(error?.response?.data?.message || t('admin.accounts.revertProxyFailed'))
   }
 }
+const handleBulkCreateShadow = (kind: 'spark' | 'excel') => {
+  if (isAnyBulkOperationRunning.value || showCreateShadowDialog.value || showCreateExcelShadowDialog.value || !openShadowCreationSelected(kind)) return
+  if (kind === 'spark') showCreateShadowDialog.value = true
+  else {
+    excelShadowProxyId.value = null
+    excelShadowProxyPoolCount.value = 1
+    excelShadowProxyPoolConcurrency.value = 0
+    showCreateExcelShadowDialog.value = true
+  }
+}
+const cancelCreateSparkShadow = () => {
+  if (creatingSparkShadow.value || creatingShadows.value) return
+  cancelShadowCreation()
+  showCreateShadowDialog.value = false
+  creatingShadowAcc.value = null
+}
 const handleCreateSparkShadow = (a: Account) => {
+  if (isAnyBulkOperationRunning.value || creatingSparkShadow.value) return
   creatingShadowAcc.value = a
   showCreateShadowDialog.value = true
 }
 const confirmCreateSparkShadow = async () => {
+  if (shadowCreationTarget.value?.kind === 'spark') {
+    if (creatingShadows.value) return
+    await confirmShadowCreation()
+    if (!shadowCreationTarget.value) showCreateShadowDialog.value = false
+    return
+  }
   const a = creatingShadowAcc.value
-  if (!a) return
+  if (!a || !showCreateShadowDialog.value || creatingSparkShadow.value || isAnyBulkOperationRunning.value) return
+  creatingSparkShadow.value = true
   try {
     await adminAPI.accounts.createSparkShadow(a.id, { name: `${a.name} (Spark)` })
     showCreateShadowDialog.value = false
@@ -3332,6 +3421,64 @@ const confirmCreateSparkShadow = async () => {
   } catch (error: any) {
     console.error('Failed to create spark shadow:', error)
     appStore.showError(error?.response?.data?.message || t('admin.accounts.createSparkShadowFailed'))
+  } finally {
+    creatingSparkShadow.value = false
+  }
+}
+const handleCreateExcelShadow = (a: Account) => {
+  if (isAnyBulkOperationRunning.value) return
+  createExcelShadowDialogVersion += 1
+  creatingExcelShadowAcc.value = a
+  excelShadowProxyId.value = null
+  excelShadowProxyPoolCount.value = 1
+  excelShadowProxyPoolConcurrency.value = 0
+  showCreateExcelShadowDialog.value = true
+}
+const cancelCreateExcelShadow = () => {
+  if (creatingExcelShadow.value) return
+  cancelShadowCreation()
+  createExcelShadowDialogVersion += 1
+  showCreateExcelShadowDialog.value = false
+  creatingExcelShadowAcc.value = null
+}
+const buildExcelShadowProxyPayload = () => ({
+  proxy_id: excelShadowProxyId.value ?? 0,
+  ...(excelShadowSelectedProxy.value?.protocol === 'pool' ? {
+    proxy_pool_config: {
+      count: normalizeProxyPoolConfigValue(excelShadowProxyPoolCount.value),
+      concurrency: normalizeProxyPoolConfigValue(excelShadowProxyPoolConcurrency.value)
+    }
+  } : {})
+})
+const confirmCreateExcelShadow = async () => {
+  if (shadowCreationTarget.value?.kind === 'excel') {
+    if (creatingShadows.value) return
+    await confirmShadowCreation(buildExcelShadowProxyPayload())
+    if (!shadowCreationTarget.value) showCreateExcelShadowDialog.value = false
+    return
+  }
+  if (isAnyBulkOperationRunning.value) return
+  const a = creatingExcelShadowAcc.value
+  if (!a || !showCreateExcelShadowDialog.value || creatingExcelShadowAccountIds.has(a.id)) return
+  const dialogVersion = createExcelShadowDialogVersion
+  // Lock synchronously: ConfirmDialog receives loading on the next render.
+  creatingExcelShadowAccountIds.add(a.id)
+  try {
+    await adminAPI.accounts.createExcelShadow(a.id, {
+      name: `${a.name} (Excel)`,
+      ...buildExcelShadowProxyPayload()
+    })
+    if (dialogVersion === createExcelShadowDialogVersion && creatingExcelShadowAcc.value?.id === a.id) {
+      showCreateExcelShadowDialog.value = false
+      creatingExcelShadowAcc.value = null
+    }
+    appStore.showSuccess(t('admin.accounts.createExcelShadowSuccess'))
+    reload()
+  } catch (error: any) {
+    console.error('Failed to create excel shadow:', error)
+    appStore.showError(error?.message || error?.reason || t('admin.accounts.createExcelShadowFailed'))
+  } finally {
+    creatingExcelShadowAccountIds.delete(a.id)
   }
 }
 const handleDelete = (a: Account) => { deletingAcc.value = a; showDeleteDialog.value = true }

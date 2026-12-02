@@ -201,6 +201,8 @@ func (Account) Fields() []ent.Field {
 			Comment("Parent account id for a linked spark shadow (NULL = normal)."),
 		field.Enum("quota_dimension").Values("global", "spark").Default("global").
 			Comment("'global' (default) or 'spark' (shadow reads codex_bengalfox)."),
+		field.Enum("upstream_protocol").Values("default", "excel").Default("default").
+			Comment("Upstream protocol adapter: 'default' (Codex/Platform) or 'excel'."),
 	}
 }
 

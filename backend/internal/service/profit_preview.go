@@ -163,19 +163,20 @@ func previewAccountProfitAdmission(
 		Platform:   account.Platform,
 		RateSource: ProfitPreviewRateSourceManual,
 	}
+	ledgerRate := account.effectiveLedgerRateMultiplier()
 	if enabled, _ := account.Extra[UpstreamBillingRateSyncEnabledExtraKey].(bool); enabled {
 		verdict.RateSource = ProfitPreviewRateSourceUpstreamProbe
 		verdict.Warnings = append(verdict.Warnings, profitPreviewProbeWarnings(account, evalAt)...)
-	} else if account.RateMultiplier != nil && *account.RateMultiplier == 1 {
+	} else if ledgerRate != nil && *ledgerRate == 1 {
 		verdict.Warnings = append(verdict.Warnings, ProfitPreviewWarningManualRateOne)
 	}
 
-	validRate := account.RateMultiplier != nil &&
-		!math.IsNaN(*account.RateMultiplier) &&
-		!math.IsInf(*account.RateMultiplier, 0) &&
-		*account.RateMultiplier >= 0
+	validRate := ledgerRate != nil &&
+		!math.IsNaN(*ledgerRate) &&
+		!math.IsInf(*ledgerRate, 0) &&
+		*ledgerRate >= 0
 	if validRate {
-		rate := *account.RateMultiplier
+		rate := *ledgerRate
 		verdict.AccountRate = &rate
 	}
 	switch {
@@ -183,11 +184,11 @@ func previewAccountProfitAdmission(
 		verdict.Class = ProfitPreviewClassAdmitted
 	case !validRate:
 		verdict.Class = ProfitPreviewClassRejectedInvalidRate
-	case profitControlOverThreshold(*account.RateMultiplier, thresholdDefault):
+	case profitControlOverThreshold(*ledgerRate, thresholdDefault):
 		verdict.Class = ProfitPreviewClassRejectedThreshold
 	default:
 		verdict.Class = ProfitPreviewClassAdmitted
-		verdict.RejectedUnderMinD = profitControlOverThreshold(*account.RateMultiplier, thresholdMinD)
+		verdict.RejectedUnderMinD = profitControlOverThreshold(*ledgerRate, thresholdMinD)
 	}
 	return verdict
 }

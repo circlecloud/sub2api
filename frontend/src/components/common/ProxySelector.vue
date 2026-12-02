@@ -266,7 +266,9 @@ const nullLabel = computed(() => props.nullLabel || t('admin.accounts.noProxy'))
 
 const selectedLabel = computed(() => {
   if (!selectedProxy.value) {
-    return t('admin.accounts.noProxy')
+    return props.modelValue == null || props.modelValue === 0
+      ? nullLabel.value
+      : t('admin.accounts.unresolvedProxy', { id: props.modelValue })
   }
   const proxy = selectedProxy.value
   return `${proxy.name} (${proxyAddressLabel(proxy)})`

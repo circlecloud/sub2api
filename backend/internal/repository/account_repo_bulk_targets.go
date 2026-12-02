@@ -1,8 +1,12 @@
 package repository
 
 import (
+	"context"
+	"sort"
+
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	dbaccount "github.com/Wei-Shaw/sub2api/ent/account"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
 func (r *accountRepository) PreviewBulkUpdateTargets(ctx context.Context, filter service.AccountBulkFilter) (*service.BulkAccountTargetPreview, error) {

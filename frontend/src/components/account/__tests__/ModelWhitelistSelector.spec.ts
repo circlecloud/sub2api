@@ -123,6 +123,35 @@ function findModelRow(wrapper: ReturnType<typeof mountSelector>, modelId: string
 }
 
 describe('ModelWhitelistSelector', () => {
+  it('syncs an explicit account catalog with metadata while retaining selected models', async () => {
+    const catalog = { models: ['future-model'], metadata: { 'future-model': { id: 'future-model', display_name: 'Future', supported_reasoning_levels: ['high'] } } }
+    syncUpstreamModels.mockResolvedValue(catalog)
+    const wrapper = mountSelector({ accountId: 42, accountType: 'oauth', modelValue: ['manual'], availableModels: [] })
+    await wrapper.findAll('button').find(button => button.text() === 'admin.accounts.syncUpstreamModels')!.trigger('click')
+    await flushPromises()
+    expect(syncUpstreamModels).toHaveBeenCalledWith(42)
+    expect(wrapper.emitted('upstream-catalog')).toEqual([[catalog]])
+    expect(wrapper.emitted('update:modelValue')).toEqual([[['manual', 'future-model']]])
+    wrapper.unmount()
+  })
+
+  it.each(['empty', 'failure', 'switch', 'unmount'])('preserves selection on %s during explicit sync', async mode => {
+    let resolve!: (value: unknown) => void
+    let reject!: (reason: Error) => void
+    syncUpstreamModels.mockReturnValue(new Promise((done, fail) => { resolve = done; reject = fail }))
+    const wrapper = mountSelector({ accountId: 42, accountType: 'oauth', modelValue: ['manual'], availableModels: [] })
+    await wrapper.findAll('button').find(button => button.text() === 'admin.accounts.syncUpstreamModels')!.trigger('click')
+    if (mode === 'switch') await wrapper.setProps({ accountId: 43 })
+    if (mode === 'unmount') wrapper.unmount()
+    if (mode === 'failure') reject(new Error('denied'))
+    else resolve({ models: mode === 'empty' ? [] : ['late'] })
+    await flushPromises()
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+    if (mode === 'empty') expect(showInfo).toHaveBeenCalledWith('admin.accounts.syncUpstreamModelsEmpty')
+    if (mode === 'failure') expect(showError).toHaveBeenCalled()
+    if (mode === 'switch' || mode === 'unmount') expect(wrapper.emitted('upstream-catalog')).toBeUndefined()
+    if (mode !== 'unmount') wrapper.unmount()
+  })
   beforeEach(() => {
     copyToClipboard.mockClear()
     showError.mockReset()

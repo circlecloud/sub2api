@@ -1,10 +1,20 @@
 package repository
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	dbaccount "github.com/Wei-Shaw/sub2api/ent/account"
 	dbaccountgroup "github.com/Wei-Shaw/sub2api/ent/accountgroup"
 	dbpredicate "github.com/Wei-Shaw/sub2api/ent/predicate"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/lib/pq"
 
 	entdialect "entgo.io/ent/dialect"
 	entsql "entgo.io/ent/dialect/sql"
@@ -80,6 +90,61 @@ func buildOpenAIPlanTypePredicate(planType string) dbpredicate.Account {
 			b.WriteString(" IN (").Args(plans...).WriteByte(')')
 		}))
 	})
+}
+
+// buildAccountRefreshTokenPredicate checks the credential owner in the same SQL
+// query. Shadows never fall back to residual credentials on their own row.
+func buildAccountRefreshTokenPredicate(hasToken bool) dbpredicate.Account {
+	return func(s *entsql.Selector) {
+		tokenPresent := func(column string) *entsql.Predicate {
+			path := sqljson.Path("refresh_token")
+			return entsql.And(sqljson.HasKey(column, path), entsql.Not(sqljson.ValueEQ(column, "", path)))
+		}
+		parent := entsql.Table(dbaccount.Table).As("credential_parent")
+		parentQuery := entsql.Dialect(s.Dialect()).Select(parent.C(dbaccount.FieldID)).From(parent).
+			Where(entsql.And(
+				entsql.ColumnsEQ(parent.C(dbaccount.FieldID), s.C(dbaccount.FieldParentAccountID)),
+				entsql.IsNull(parent.C(dbaccount.FieldDeletedAt)),
+				entsql.IsNull(parent.C(dbaccount.FieldParentAccountID)),
+				entsql.EQ(parent.C(dbaccount.FieldPlatform), service.PlatformOpenAI),
+				entsql.Or(
+					entsql.EQ(parent.C(dbaccount.FieldType), service.AccountTypeOAuth),
+					entsql.And(
+						entsql.EQ(s.C(dbaccount.FieldUpstreamProtocol), dbaccount.UpstreamProtocolExcel),
+						entsql.EQ(parent.C(dbaccount.FieldType), service.AccountTypeWeb),
+					),
+				),
+				tokenPresent(parent.C(dbaccount.FieldCredentials)),
+			))
+		sharedToken := entsql.And(
+			entsql.EQ(s.C(dbaccount.FieldPlatform), service.PlatformOpenAI),
+			entsql.EQ(s.C(dbaccount.FieldType), service.AccountTypeOAuth),
+			entsql.Or(
+				entsql.And(
+					entsql.EQ(s.C(dbaccount.FieldUpstreamProtocol), dbaccount.UpstreamProtocolExcel),
+					entsql.EQ(s.C(dbaccount.FieldQuotaDimension), dbaccount.QuotaDimensionGlobal),
+				),
+				entsql.And(
+					entsql.EQ(s.C(dbaccount.FieldUpstreamProtocol), dbaccount.UpstreamProtocolDefault),
+					entsql.EQ(s.C(dbaccount.FieldQuotaDimension), dbaccount.QuotaDimensionSpark),
+				),
+			),
+			entsql.Exists(parentQuery),
+		)
+		localToken := tokenPresent(s.C(dbaccount.FieldCredentials))
+		if !hasToken {
+			sharedToken = entsql.Not(sharedToken)
+			path := sqljson.Path("refresh_token")
+			localToken = entsql.Or(
+				entsql.Not(sqljson.HasKey(s.C(dbaccount.FieldCredentials), path)),
+				sqljson.ValueEQ(s.C(dbaccount.FieldCredentials), "", path),
+			)
+		}
+		s.Where(entsql.Or(
+			entsql.And(entsql.IsNull(s.C(dbaccount.FieldParentAccountID)), localToken),
+			entsql.And(entsql.NotNull(s.C(dbaccount.FieldParentAccountID)), sharedToken),
+		))
+	}
 }
 
 func accountGroupIDInPredicate(groupIDs []int64) dbpredicate.AccountGroup {

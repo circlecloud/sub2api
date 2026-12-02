@@ -31,6 +31,9 @@ func AccountAvailableModelDescriptors(ctx context.Context, settingService *Setti
 		return []AvailableModelDescriptor{}
 	}
 
+	if account.IsBasispointsExcelShadow() {
+		return excelShadowAvailableModelDescriptors(hydrateExcelModelDefaults(ctx, settingService, account))
+	}
 	if account.IsOpenAI() {
 		if account.IsOpenAIFireFly() {
 			return fireFlyModelDescriptorsForModelsList(ctx, settingService)
@@ -101,6 +104,35 @@ func AccountAvailableModelDescriptors(ctx context.Context, settingService *Setti
 
 // AccountModelCandidateDescriptors returns the configured OAuth/Web catalog for model
 // selection without applying an existing account whitelist. Other account kinds
+// retain their available-model behavior.
+func AccountModelCandidateDescriptors(ctx context.Context, settingService *SettingService, account *Account) []AvailableModelDescriptor {
+	if account != nil && account.IsBasispointsExcelShadow() {
+		return excelShadowAvailableModelDescriptors(hydrateExcelModelDefaults(ctx, settingService, account))
+	}
+	if isOpenAIBackendOnlyWebAccount(account) {
+		return openAIImageBackendModelDescriptorsForModelsList(ctx, settingService)
+	}
+	if IsOpenAIModelListAccount(account) && !account.IsOpenAIFireFly() {
+		return availableModelDescriptorsFromOpenAIModelIDs(settingService.OpenAIModelIDsForAccount(ctx, account))
+	}
+	return AccountAvailableModelDescriptors(ctx, settingService, account)
+}
+
+// excelShadowAvailableModelDescriptors presents exactly the request-side IDs
+// admitted by the account override or its inherited settings snapshot.
+func excelShadowAvailableModelDescriptors(account *Account) []AvailableModelDescriptor {
+	mapping := make(map[string]string)
+	for requested := range excelEffectiveModelMapping(account) {
+		if model, err := resolveExcelUpstreamModel(account, requested); err == nil {
+			mapping[requested] = model
+		}
+	}
+	if len(mapping) == 0 {
+		return []AvailableModelDescriptor{}
+	}
+	return availableModelDescriptorsFromMapping(mapping, availableModelDescriptorsFromOpenAIModelIDs(excelShadowModelIDs()))
+}
+
 // AccountAvailableModelIDs returns only model IDs from AccountAvailableModelDescriptors.
 func AccountAvailableModelIDs(ctx context.Context, settingService *SettingService, account *Account) []string {
 	items := AccountAvailableModelDescriptors(ctx, settingService, account)
@@ -121,6 +153,9 @@ func AccountAvailableModelsSignature(account *Account) string {
 	if account == nil {
 		return ""
 	}
+	if account.IsBasispointsExcelShadow() {
+		return "excel|plan=" + account.excelParentPlanType + "|mapping=" + stableAccountModelMappingSignature(excelEffectiveModelMapping(account))
+	}
 	if account.Platform == PlatformAntigravity {
 	}
 	if account.Platform == PlatformKiro {
@@ -130,6 +165,7 @@ func AccountAvailableModelsSignature(account *Account) string {
 		return PlatformOpenAI + "|firefly"
 	}
 
+	parts := []string{"platform=" + account.Platform, "upstream_protocol=" + account.UpstreamProtocolOrDefault()}
 	if account.IsOAuth() {
 		parts = append(parts, "oauth_family=true")
 	} else {

@@ -16,7 +16,14 @@
         <PlatformIcon :platform="platform" size="xs" />
         <span>{{ platformLabel }}</span>
       </span>
-      <span :class="['inline-flex items-center gap-1 px-1.5 py-1', typeClass]">
+      <span
+        data-testid="type-badge"
+        :class="[
+          'inline-flex items-center gap-1 px-1.5 py-1',
+          typeClass,
+          primaryBadgeRoundClass('type')
+        ]"
+      >
         <!-- OAuth icon -->
         <svg
           v-if="type === 'oauth'"
@@ -46,9 +53,25 @@
       <span
         v-if="webClientBadge"
         data-testid="web-client-badge"
+        :class="[
+          'inline-flex items-center gap-1 px-1.5 py-1',
+          typeClass,
+          primaryBadgeRoundClass('client')
+        ]"
       >
         <Icon :name="webClientBadge.icon" size="xs" aria-hidden="true" />
         <span>{{ webClientBadge.label }}</span>
+      </span>
+      <span
+        v-if="isExcelProtocol"
+        data-testid="excel-protocol-badge"
+        :class="[
+          'inline-flex items-center gap-1 px-1.5 py-1 bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-400',
+          primaryBadgeRoundClass('excel')
+        ]"
+      >
+        <Icon name="excel" size="xs" aria-hidden="true" />
+        <span>{{ t('admin.accounts.excelShadow') }}</span>
       </span>
     </div>
     <!-- Row 2: Plan type + Account attributes -->
@@ -144,6 +167,8 @@ import { normalizePlanType, openAIPlanTypeLabel } from '@/utils/planType'
 import { isOpenAIWebAccount } from '@/utils/openaiWebAccount'
 import {
   OPENAI_WEB_PLATFORM_CLIENT_ID,
+  OPENAI_WEB_CHATGPT_CLIENT_ID,
+  OPENAI_WEB_EXCEL_CLIENT_ID
 } from '@/composables/useOpenAIOAuth'
 import { formatDateOnly, formatDateTimeToMinute } from '@/utils/format'
 import GrokFreeIcon from './GrokFreeIcon.vue'
@@ -165,21 +190,46 @@ interface Props {
   compactState?: 'supported' | 'unsupported' | 'unknown' | null
   compactClass?: string
   compactTitle?: string
+  upstreamProtocol?: string | null
 }
 
 const props = defineProps<Props>()
 
+const isExcelProtocol = computed(
+  () => (props.upstreamProtocol || '').trim().toLowerCase() === 'excel'
+)
+
 const webClientBadge = computed(() => {
+  if (!isOpenAIWebAccount(props) || isExcelProtocol.value) return null
   const clientId = props.clientId?.trim() || OPENAI_WEB_PLATFORM_CLIENT_ID
   switch (clientId) {
     case OPENAI_WEB_PLATFORM_CLIENT_ID:
       return { label: 'Platform', icon: 'terminal' as const }
     case OPENAI_WEB_CHATGPT_CLIENT_ID:
       return { label: 'ChatGPT', icon: 'chat' as const }
+    case OPENAI_WEB_EXCEL_CLIENT_ID:
+      return { label: 'Excel', icon: 'excel' as const }
     default:
       return null
   }
 })
+
+type PrimaryBadgeKey = 'platform' | 'type' | 'client' | 'excel'
+
+const primaryBadgeKeys = computed<PrimaryBadgeKey[]>(() => {
+  const keys: PrimaryBadgeKey[] = ['platform', 'type']
+  if (webClientBadge.value) keys.push('client')
+  if (isExcelProtocol.value) keys.push('excel')
+  return keys
+})
+
+const primaryBadgeRoundClass = (key: PrimaryBadgeKey) => {
+  const keys = primaryBadgeKeys.value
+  if (keys.length === 1) return 'rounded-md'
+  if (keys[0] === key) return 'rounded-l-md'
+  if (keys[keys.length - 1] === key) return 'rounded-r-md'
+  return ''
+}
 
 const platformLabel = computed(() => sharedPlatformLabel(props.platform))
 

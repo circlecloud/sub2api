@@ -42,11 +42,20 @@ func RunOpenAIQuotaResetPostProcess(
 	loadAccount func(context.Context, int64) (*Account, error),
 ) OpenAIQuotaResetPostProcessResult {
 	result := OpenAIQuotaResetPostProcessResult{}
+	recoveryID := accountID
+	if resolver, ok := quota.(interface {
+		quotaSnapshotAccountID(context.Context, int64) (int64, error)
+	}); ok {
+		id, err := resolver.quotaSnapshotAccountID(ctx, accountID)
+		if err != nil {
+			result.WarningCode = OpenAIQuotaResetWarningAccountRecoveryFailed
+			return result
+		}
+		recoveryID = id
+	}
 	if recoverer == nil {
 		result.WarningCode = OpenAIQuotaResetWarningAccountRecoveryFailed
-		return result
-	}
-	if _, err := recoverer.RecoverAccountState(ctx, accountID, AccountRecoveryOptions{InvalidateToken: true}); err != nil {
+	} else if _, err := recoverer.RecoverAccountState(ctx, recoveryID, AccountRecoveryOptions{InvalidateToken: true, PreserveIntelligenceCooldown: true}); err != nil {
 		slog.Warn("openai_quota_reset_account_recovery_failed", "account_id", accountID, "error_code", infraerrors.Reason(err))
 		result.WarningCode = OpenAIQuotaResetWarningAccountRecoveryFailed
 		return result

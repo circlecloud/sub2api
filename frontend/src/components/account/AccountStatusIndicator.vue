@@ -1,7 +1,7 @@
 <template>
   <div class="flex items-center gap-2">
-    <!-- Rate Limit Display (429) - Two-line layout -->
-    <div v-if="isRateLimited" class="flex flex-col items-center gap-1">
+    <!-- Main Rate Limit Display - Two-line layout -->
+    <div v-if="mainRateLimit" class="flex flex-col items-center gap-1">
       <span class="badge text-xs badge-warning">{{ t('admin.accounts.status.rateLimited') }}</span>
       <span class="text-[11px] text-gray-400 dark:text-gray-500">{{ rateLimitResumeText }}</span>
     </div>
@@ -212,6 +212,8 @@ import { useI18n } from 'vue-i18n'
 import Icon from '@/components/icons/Icon.vue'
 import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import type { Account } from '@/types'
+import { OPENAI_WEB_EXCEL_CLIENT_ID } from '@/composables/useOpenAIOAuth'
+import { getOpenAIWebClientId, isOpenAIWebAccount, readOpenAIOAuthResourceSnapshot, supportsOpenAICredits } from '@/utils/openaiWebAccount'
 import { formatCountdown, formatDateTime, formatDateTimeToMinute, formatCountdownWithSuffix, formatTime } from '@/utils/format'
 
 const { t } = useI18n()
@@ -224,11 +226,75 @@ const emit = defineEmits<{
   (e: 'show-temp-unsched', account: Account): void
 }>()
 
+// Credential ownership is independent of this row's routing status.
+const parentCredentialWarning = computed(() => {
+  if (props.account.parent_account_id == null) return ''
+  const state = props.account.parent_credential_status
+  if (!state?.resolved) return t('admin.accounts.status.parentCredentialUnavailable')
+  if (state.needs_reauth) return t('admin.accounts.status.parentCredentialNeedsReauth')
+  if (state.usable === false) return t('admin.accounts.status.parentCredentialUnavailable')
+  if (state.expires_at && new Date(state.expires_at).getTime() <= Date.now()) {
+    return t('admin.accounts.status.parentCredentialExpired')
+  }
+  return ''
+})
+
+const errorIndicators = computed(() => {
+  const indicators: { source: 'parent' | 'account'; message: string }[] = []
+  const showsParentError = props.account.error_from_parent && hasError.value && props.account.error_message
+  if (parentCredentialWarning.value && !showsParentError) {
+    indicators.push({ source: 'parent', message: parentCredentialWarning.value })
+  }
+  if (hasError.value && props.account.error_message) {
+    indicators.push({ source: 'account', message: props.account.error_message })
+  }
+  return indicators
+})
+
 // Computed: is rate limited (429)
 const isRateLimited = computed(() => {
   if (!props.account.rate_limit_reset_at) return false
   return new Date(props.account.rate_limit_reset_at) > new Date()
 })
+
+const isCompactAccountRateLimited = computed(() =>
+  isRateLimited.value &&
+  props.account.parent_account_id == null &&
+  isOpenAIWebAccount(props.account) &&
+  getOpenAIWebClientId(props.account.credentials) === OPENAI_WEB_EXCEL_CLIENT_ID
+)
+
+type MainRateLimit = { source: 'account' | 'credits_billing'; resetAt: string }
+
+// Only a normal base status can be replaced by a resource's free-quota limit.
+const mainRateLimit = computed<MainRateLimit | null>(() => {
+  if (isRateLimited.value && !isCompactAccountRateLimited.value) {
+    return { source: 'account', resetAt: props.account.rate_limit_reset_at! }
+  }
+  const resourceResetAt = codexCreditsRateLimitResetAt.value
+  if (
+    resourceResetAt &&
+    !isRateLimited.value &&
+    !isOverloaded.value &&
+    !isTempUnschedulable.value &&
+    props.account.status === 'active' &&
+    props.account.schedulable &&
+    !isQuotaExceeded.value
+  ) {
+    return { source: 'credits_billing', resetAt: resourceResetAt }
+  }
+  return null
+})
+
+const rateLimitTooltip = computed(() => mainRateLimit.value?.source === 'credits_billing'
+  ? t('admin.accounts.status.creditsBillingHint')
+  : isCompactAccountRateLimited.value
+    ? t('admin.accounts.status.modelRateLimitedUntil', {
+      model: t('admin.accounts.status.textModels'),
+      time: formatDateTime(props.account.rate_limit_reset_at)
+    })
+    : t('admin.accounts.status.rateLimitedUntil', { time: formatDateTime(mainRateLimit.value?.resetAt ?? props.account.rate_limit_reset_at) })
+)
 
 type AccountModelStatusItem = {
   kind: 'rate_limit' | 'credits_exhausted' | 'credits_active'
@@ -239,10 +305,8 @@ type AccountModelStatusItem = {
 // Computed: active model statuses (普通模型限流 + 积分耗尽 + 走积分中)
 const activeModelStatuses = computed<AccountModelStatusItem[]>(() => {
   const extra = props.account.extra as Record<string, unknown> | undefined
-  const modelLimits = extra?.model_rate_limits as
-    | Record<string, { rate_limited_at: string; rate_limit_reset_at: string }>
-    | undefined
-  const now = new Date()
+  const modelLimits = props.account.extra?.model_rate_limits ?? {}
+  const currentTime = now.value.getTime()
   const items: AccountModelStatusItem[] = []
 
   if (!modelLimits) return items
@@ -347,7 +411,7 @@ const isQuotaExceeded = computed(() => {
 
 // Computed: countdown text for rate limit (429)
 const rateLimitCountdown = computed(() => {
-  return formatCountdown(props.account.rate_limit_reset_at)
+  return formatCountdown(mainRateLimit.value?.resetAt)
 })
 
 const rateLimitResumeText = computed(() => {

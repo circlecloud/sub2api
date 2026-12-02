@@ -16,6 +16,64 @@ import (
 	"github.com/stretchr/testify/suite"
 )
 
+func TestOpenAIOAuthTokenURLForClientID(t *testing.T) {
+	for _, endpoint := range []string{"", openai.TokenURL} {
+		svc := &openaiOAuthService{tokenURL: endpoint}
+		require.Equal(t, openai.ExcelWebOAuthTokenURL, svc.tokenURLForClientID(openai.ExcelWebOAuthClientID))
+		for _, clientID := range []string{openai.ClientID, openai.WebOAuthClientID, openai.ChatGPTWebOAuthClientID} {
+			require.Equal(t, openai.TokenURL, svc.tokenURLForClientID(clientID))
+		}
+	}
+	svc := &openaiOAuthService{tokenURL: "http://localhost/token?existing=value&unified=false"}
+	require.Equal(t, "http://localhost/token?existing=value&unified=true", svc.tokenURLForClientID(openai.ExcelWebOAuthClientID))
+	require.Equal(t, svc.tokenURL, svc.tokenURLForClientID(openai.WebOAuthClientID))
+}
+
+func TestOpenAIOAuthExcelExchangeAndRefresh(t *testing.T) {
+	for _, refresh := range []bool{false, true} {
+		name := "exchange"
+		if refresh {
+			name = "refresh"
+		}
+		t.Run(name, func(t *testing.T) {
+			type capturedRequest struct {
+				method, contentType string
+				query, form         url.Values
+			}
+			requests := make(chan capturedRequest, 1)
+			srv := newLocalTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if err := r.ParseForm(); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				requests <- capturedRequest{r.Method, r.Header.Get("Content-Type"), r.URL.Query(), r.PostForm}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"access_token":"excel-at","refresh_token":"excel-rt","expires_in":3600}`)
+			}))
+			defer srv.Close()
+			svc := &openaiOAuthService{tokenURL: srv.URL + "/token?existing=value"}
+			var response *openai.TokenResponse
+			var err error
+			if refresh {
+				response, err = svc.RefreshTokenWithClientID(context.Background(), "rt", "", openai.ExcelWebOAuthClientID)
+			} else {
+				response, err = svc.ExchangeCode(context.Background(), "code", "verifier", openai.ExcelWebOAuthRedirectURI, "", openai.ExcelWebOAuthClientID)
+			}
+			require.NoError(t, err)
+			require.Equal(t, "excel-at", response.AccessToken)
+			request := <-requests
+			require.Equal(t, http.MethodPost, request.method)
+			require.Contains(t, request.contentType, "application/x-www-form-urlencoded")
+			require.Equal(t, url.Values{"unified": {"true"}, "existing": {"value"}}, request.query)
+			if refresh {
+				require.Equal(t, url.Values{"grant_type": {"refresh_token"}, "client_id": {openai.ExcelWebOAuthClientID}, "refresh_token": {"rt"}, "scope": {openai.RefreshScopes}}, request.form)
+			} else {
+				require.Equal(t, url.Values{"grant_type": {"authorization_code"}, "client_id": {openai.ExcelWebOAuthClientID}, "code": {"code"}, "code_verifier": {"verifier"}, "redirect_uri": {openai.ExcelWebOAuthRedirectURI}}, request.form)
+			}
+		})
+	}
+}
+
 type OpenAIOAuthServiceSuite struct {
 	suite.Suite
 	ctx      context.Context

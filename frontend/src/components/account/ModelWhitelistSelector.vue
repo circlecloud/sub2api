@@ -149,11 +149,11 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch, onUnmounted } from 'vue'
+import { ref, computed, watch, onBeforeUnmount } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { accountsAPI } from '@/api/admin/accounts'
-import type { SyncUpstreamPreviewParams } from '@/api/admin/accounts'
+import type { SyncUpstreamPreviewParams, SyncUpstreamModelsResult } from '@/api/admin/accounts'
 import { useClipboard } from '@/composables/useClipboard'
 import ModelIcon from '@/components/common/ModelIcon.vue'
 import Icon from '@/components/icons/Icon.vue'
@@ -389,7 +389,7 @@ const fillRelated = () => {
 const syncUpstreamModels = async () => {
   if (isSyncingUpstream.value || !canSyncUpstream.value) return
 
-  const syncVersion = upstreamSyncVersion
+  const syncVersion = ++upstreamSyncVersion
   const accountId = props.accountId
   const previewCredentials = props.syncCredentials
   const isCurrentSync = () => syncVersion === upstreamSyncVersion
@@ -410,6 +410,7 @@ const syncUpstreamModels = async () => {
       return
     }
 
+    emit('upstream-catalog', result)
     const upstreamModels = result.models.map(model => model.trim()).filter(Boolean)
     if (upstreamModels.length === 0) {
       appStore.showInfo(t('admin.accounts.syncUpstreamModelsEmpty'))

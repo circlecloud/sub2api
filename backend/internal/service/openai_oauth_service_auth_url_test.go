@@ -77,6 +77,52 @@ func TestOpenAIOAuthService_ExchangeCodeBindsRedirectURI(t *testing.T) {
 	}
 }
 
+func TestGenerateAuthURLForContextExcelWebOAuthStoresStateAndPKCE(t *testing.T) {
+	client := &openaiOAuthClientStateStub{}
+	svc := NewOpenAIOAuthService(nil, client)
+	defer svc.Stop()
+
+	result, err := svc.GenerateAuthURLForContext(context.Background(), OpenAIAuthURLInput{
+		Platform: PlatformOpenAI, AccountType: AccountTypeWeb, Mode: "oauth", ClientID: openai.ExcelWebOAuthClientID,
+	})
+	require.NoError(t, err)
+	require.Equal(t, openai.ExcelWebOAuthClientID, result.ClientID)
+	require.Equal(t, openai.ExcelWebOAuthRedirectURI, result.RedirectURI)
+	parsed, err := url.Parse(result.AuthURL)
+	require.NoError(t, err)
+	session, ok := svc.sessionStore.Get(result.SessionID)
+	require.True(t, ok)
+	require.Regexp(t, `^bps\.[0-9a-f]{64}\.PC$`, session.State)
+	require.Equal(t, session.State, parsed.Query().Get("state"))
+	require.Equal(t, openai.GenerateCodeChallenge(session.CodeVerifier), parsed.Query().Get("code_challenge"))
+	require.Equal(t, result.ClientID, session.ClientID)
+	require.Equal(t, result.RedirectURI, session.RedirectURI)
+
+	_, err = svc.ExchangeCode(context.Background(), &OpenAIExchangeCodeInput{
+		SessionID: result.SessionID, Code: "code", State: "wrong-state", ClientID: result.ClientID,
+	})
+	require.ErrorContains(t, err, "invalid oauth state")
+	_, err = svc.ExchangeCode(context.Background(), &OpenAIExchangeCodeInput{
+		SessionID: result.SessionID, Code: "code", State: session.State, ClientID: openai.WebOAuthClientID,
+	})
+	require.ErrorContains(t, err, "client_id does not match")
+	require.Zero(t, client.exchangeCalled)
+
+	info, err := svc.ExchangeCode(context.Background(), &OpenAIExchangeCodeInput{
+		SessionID: result.SessionID, Code: "code", State: session.State, ClientID: result.ClientID,
+	})
+	require.NoError(t, err)
+	require.Equal(t, openai.ExcelWebOAuthClientID, client.lastClientID)
+	require.Equal(t, session.RedirectURI, client.lastRedirectURI)
+	require.Equal(t, openai.ExcelWebOAuthClientID, svc.BuildAccountCredentials(info)["client_id"])
+	account := &Account{Platform: PlatformOpenAI, Type: AccountTypeWeb}
+	account.Credentials = MergeOpenAIWebOAuthTokenCredentials(account, info)
+	require.Equal(t, openai.ExcelWebOAuthClientID, OpenAIWebClientIDFromAccount(account))
+	require.Equal(t, "rt", OpenAIWebRefreshTokenFromAccount(account))
+	_, ok = svc.sessionStore.Get(result.SessionID)
+	require.False(t, ok)
+}
+
 func TestGenerateAuthURLForContextOpenAIWebHonorsChatGPTClientIDAndStoresSession(t *testing.T) {
 	svc := NewOpenAIOAuthService(nil, &openaiOAuthClientAuthURLStub{})
 	defer svc.Stop()

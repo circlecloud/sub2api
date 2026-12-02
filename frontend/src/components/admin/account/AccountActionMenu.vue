@@ -57,6 +57,10 @@
               <Icon name="sparkles" size="sm" />
               {{ t('admin.accounts.createSparkShadow') }}
             </button>
+            <button v-if="canCreateExcelShadow" @click="$emit('create-excel-shadow', account); $emit('close')" class="flex w-full items-center gap-2 px-4 py-2 text-sm text-emerald-600 hover:bg-gray-100 dark:hover:bg-dark-700">
+              <Icon name="sparkles" size="sm" />
+              {{ t('admin.accounts.createExcelShadow') }}
+            </button>
             <button v-if="supportsPrivacy" @click="$emit('set-privacy', account); $emit('close')" class="flex w-full items-center gap-2 px-4 py-2 text-sm text-emerald-600 hover:bg-gray-100 dark:hover:bg-dark-700">
               <Icon name="shield" size="sm" />
               {{ t('admin.accounts.setPrivacy') }}
@@ -84,6 +88,9 @@ import { useI18n } from 'vue-i18n'
 import { Icon } from '@/components/icons'
 import type { Account } from '@/types'
 import { supportsAccountQuota } from '@/utils/accountQuota'
+import { isOpenAIWebAccount, isWebOAuthClientRefreshSupported } from '@/utils/openaiWebAccount'
+import { intelligenceModelCooldowns } from '@/utils/intelligencePresentation'
+import { isOpenAISiwcAccount, canUseAccountInference, siwcInferenceHintKey } from '@/utils/openaiSiwc'
 
 const props = defineProps<{
   show: boolean
@@ -138,14 +145,11 @@ const isRateLimited = computed(() => {
   if (props.account?.rate_limit_reset_at && new Date(props.account.rate_limit_reset_at) > new Date()) {
     return true
   }
-  const modelLimits = (props.account?.extra as Record<string, unknown> | undefined)?.model_rate_limits as
-    | Record<string, { rate_limit_reset_at: string }>
-    | undefined
-  if (modelLimits) {
-    const now = new Date()
-    return Object.values(modelLimits).some(info => new Date(info.rate_limit_reset_at) > now)
-  }
-  return false
+  return intelligenceModelCooldowns(props.account?.intelligence_status, currentTime).length > 0 ||
+    Object.entries(props.account?.extra?.model_rate_limits ?? {}).some(([model, info]) =>
+      !model.startsWith('openai:intelligence:') && info.reason !== 'intelligence_degraded' &&
+      !info.reason?.startsWith('openai:intelligence:') && Date.parse(info.rate_limit_reset_at) > currentTime
+    )
 })
 const isOverloaded = computed(() => props.account?.overload_until && new Date(props.account.overload_until) > new Date())
 const isTempUnschedulable = computed(() => props.account?.temp_unschedulable_until && new Date(props.account.temp_unschedulable_until) > new Date())
@@ -158,6 +162,8 @@ const isAntigravityOAuth = computed(() => props.account?.platform === 'antigravi
 const isOpenAIOAuth = computed(() => props.account?.platform === 'openai' && props.account?.type === 'oauth')
 // 影子账号(链接型,持 parent_account_id)不持凭据、type 不可变,凭据/隐私类操作对其无效。
 const isShadow = computed(() => props.account?.parent_account_id != null)
+const isExcelShadow = computed(() => isShadow.value && isOpenAIOAuth.value && props.account?.upstream_protocol === 'excel')
+const canCreateExcelShadow = computed(() => !isShadow.value && (isOpenAIOAuth.value || isOpenAIWebAccount(props.account)))
 // A "parent" OpenAI OAuth account is one that is NOT itself a shadow (parent_account_id == null)
 const isOpenAIOAuthParent = computed(() => isOpenAIOAuth.value && !isShadow.value)
 const supportsPrivacy = computed(() => (isAntigravityOAuth.value || isOpenAIOAuth.value || isOpenAIWebAccount(props.account)) && !isShadow.value)

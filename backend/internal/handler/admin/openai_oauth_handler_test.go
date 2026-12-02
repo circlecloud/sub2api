@@ -1,6 +1,15 @@
 package admin
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
@@ -49,6 +58,40 @@ func (s *openaiOAuthClientHandlerStub) RefreshTokenWithClientID(ctx context.Cont
 	s.refreshCalls++
 	s.usedClientID = clientID
 	return &openai.TokenResponse{AccessToken: "new-access", ExpiresIn: 3600}, nil
+}
+
+func TestOpenAIOAuthHandlerRefreshExcelReturnsShadow(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	parentID := int64(1)
+	admin := &excelOAuthAdminStub{stubAdminService: newStubAdminService(), accounts: map[int64]*service.Account{
+		1: {ID: 1, Platform: service.PlatformOpenAI, Type: service.AccountTypeWeb, Credentials: map[string]any{"refresh_token": "parent-refresh", "client_id": "supported-client", "model_mapping": map[string]any{"parent": "target"}}},
+		2: {ID: 2, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, ParentAccountID: &parentID, UpstreamProtocol: service.UpstreamProtocolExcel, Credentials: map[string]any{"model_mapping": map[string]any{"shadow": "route"}}},
+	}}
+	client := &openaiOAuthClientHandlerStub{}
+	svc := service.NewOpenAIOAuthService(nil, client)
+	defer svc.Stop()
+	svc.SetPrivacyClientFactory(func(string) (*req.Client, error) { return nil, errors.New("enrichment unavailable in test") })
+	handler := NewOpenAIOAuthHandler(svc, admin, nil)
+	router := gin.New()
+	router.POST("/admin/openai/accounts/:id/refresh", handler.RefreshAccountToken)
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/admin/openai/accounts/2/refresh", nil))
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	require.Equal(t, 1, client.refreshCalls)
+	require.Equal(t, int64(1), admin.writtenID)
+	require.Equal(t, "new-access", admin.updatedAccounts[0].Credentials["access_token"])
+	require.Equal(t, admin.accounts[1].Credentials["model_mapping"], admin.updatedAccounts[0].Credentials["model_mapping"])
+	require.Equal(t, service.AccountTypeWeb, admin.accounts[1].Type)
+	var body struct {
+		Data struct {
+			ID   int64  `json:"id"`
+			Type string `json:"type"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &body))
+	require.Equal(t, int64(2), body.Data.ID)
+	require.Equal(t, service.AccountTypeOAuth, body.Data.Type)
+	require.NotContains(t, admin.accounts[2].Credentials, "access_token")
 }
 
 func TestOpenAIOAuthHandler_RefreshTokenRejectsChatGPTWebOAuthClient(t *testing.T) {

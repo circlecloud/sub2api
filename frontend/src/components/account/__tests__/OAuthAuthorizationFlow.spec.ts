@@ -21,6 +21,26 @@ vi.mock('@/composables/useClipboard', () => ({
 }))
 
 describe('OAuthAuthorizationFlow', () => {
+  it.each(['?', '#'])('extracts Excel callback code and state from %s parameters', async (separator) => {
+    const wrapper = mount(OAuthAuthorizationFlow, {
+      props: {
+        addMethod: 'oauth',
+        platform: 'openai',
+        showManualOption: true,
+        showCookieOption: false,
+        initialInputMethod: 'manual',
+        authUrl: 'https://auth.openai.com/api/accounts/authorize?state=bps.test.PC',
+        sessionId: 'excel-session'
+      },
+      global: { stubs: { Icon: true } }
+    })
+    await wrapper.get('textarea').setValue(
+      `https://bps.openai.com/basispoints/extension/360590d7-f8f9-4d88-bf75-0edfe0a4b9f3/auth/callback${separator}code=excel%2Bcode&state=bps.test.PC`
+    )
+    expect((wrapper.vm as unknown as { authCode: string }).authCode).toBe('excel+code')
+    expect((wrapper.vm as unknown as { oauthState: string }).oauthState).toBe('bps.test.PC')
+  })
+
   it('offers a distinct OpenAI password method through the shared login slot', async () => {
     const wrapper = mount(OAuthAuthorizationFlow, {
       props: { addMethod: 'oauth', platform: 'openai', showEmailOtpOauthOption: true },

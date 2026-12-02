@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { buildAccountUsageRefreshKey, buildGrokUsageRefreshKey, buildOpenAIUsageRefreshKey } from '../accountUsageRefresh'
+import { isOpenAIBackendOnlyWebAccount, isOpenAIWebAccount, isOpenAIWebAccountType, readOpenAIOAuthResourceSnapshot } from '../openaiWebAccount'
+import type { Account } from '@/types'
+import { OPENAI_WEB_EXCEL_CLIENT_ID, OPENAI_WEB_PLATFORM_CLIENT_ID } from '@/composables/useOpenAIOAuth'
 
 describe('buildAccountUsageRefreshKey', () => {
   it.each(['oauth', 'setup-token'])('tracks every Claude %s passive snapshot input', (type) => {

@@ -11,6 +11,7 @@ import type {
   CustomMenuItem,
   LoginAgreementDocument,
   NotifyEmailEntry,
+  TempUnschedulableRule,
 } from "@/types";
 import type { RechargeBonusTier } from "@/utils/rechargeBonus";
 
@@ -829,6 +830,17 @@ export interface SystemSettings {
   enable_openai_stream_rectifier_adaptive: boolean;
   openai_stream_rectifier_adaptive: OpenAIStreamRectifierAdaptiveSettings;
   openai_stream_rectifier_adaptive_status?: OpenAIStreamRectifierAdaptiveStatus;
+  openai_excel_fast_billing_enabled: boolean;
+  openai_excel_fast_billing_models: string[];
+  openai_excel_free_models: string[];
+  openai_excel_paid_models: string[];
+  openai_excel_context_compact_threshold: number;
+  openai_excel_temp_unschedulable_rules: TempUnschedulableRule[];
+  openai_excel_retry_intervals: number[];
+  openai_excel_retry_status_codes: number[];
+  openai_excel_retry_sse_error_codes: string[];
+  openai_excel_blank_delta_threshold: number;
+  openai_excel_blank_delta_action: "error" | "complete_tools";
   openai_usage_probe_method: "responses" | "wham" | string;
   openai_responses_developer_prefix_models: string[];
   openai_hide_group_name_in_errors: boolean;
@@ -993,6 +1005,17 @@ export interface OpenAISettings {
   enable_openai_stream_rectifier_adaptive: boolean;
   openai_stream_rectifier_adaptive: OpenAIStreamRectifierAdaptiveSettings;
   openai_stream_rectifier_adaptive_status?: OpenAIStreamRectifierAdaptiveStatus;
+  openai_excel_fast_billing_enabled: boolean;
+  openai_excel_fast_billing_models: string[];
+  openai_excel_free_models: string[];
+  openai_excel_paid_models: string[];
+  openai_excel_context_compact_threshold: number;
+  openai_excel_temp_unschedulable_rules: TempUnschedulableRule[];
+  openai_excel_retry_intervals: number[];
+  openai_excel_retry_status_codes: number[];
+  openai_excel_retry_sse_error_codes: string[];
+  openai_excel_blank_delta_threshold: number;
+  openai_excel_blank_delta_action: "error" | "complete_tools";
   openai_usage_probe_method: "responses" | "wham" | string;
   openai_responses_developer_prefix_models: string[];
   openai_hide_group_name_in_errors: boolean;
@@ -1060,6 +1083,7 @@ export interface SyncOpenAIModelListRequest {
 }
 
 export interface UpdateSettingsRequest {
+  openai_excel_temp_unschedulable_rules?: TempUnschedulableRule[];
   frontend_access_verification_enabled?: boolean;
   registration_enabled?: boolean;
   email_verify_enabled?: boolean;
@@ -1450,6 +1474,31 @@ export async function getOpenAIModelListAccounts(
   const { data } = await apiClient.get<OpenAIModelListAccountCandidate[]>(
     "/admin/settings/openai/model-lists/accounts",
     { params: { tier: params.tier, q: params.q ?? "" } },
+  );
+  return data;
+}
+
+export interface ExcelModelListSyncResult {
+  tier: OpenAIModelListTier;
+  models: string[];
+}
+
+export async function getOpenAIExcelModelListAccounts(
+  params: OpenAIModelListAccountsParams,
+): Promise<OpenAIModelListAccountCandidate[]> {
+  const { data } = await apiClient.get<OpenAIModelListAccountCandidate[]>(
+    "/admin/settings/openai/excel/model-lists/accounts",
+    { params: { tier: params.tier, q: params.q ?? "" } },
+  );
+  return data;
+}
+
+export async function syncOpenAIExcelModelList(
+  payload: SyncOpenAIModelListRequest,
+): Promise<ExcelModelListSyncResult> {
+  const { data } = await apiClient.post<ExcelModelListSyncResult>(
+    "/admin/settings/openai/excel/model-lists/sync",
+    payload,
   );
   return data;
 }
@@ -2194,6 +2243,8 @@ export const settingsAPI = {
   updateOpenAISettings,
   getOpenAIModelListAccounts,
   syncOpenAIModelList,
+  getOpenAIExcelModelListAccounts,
+  syncOpenAIExcelModelList,
   testOpenAIChatImageObjectStorage,
   testSmtpConnection,
   sendTestEmail,

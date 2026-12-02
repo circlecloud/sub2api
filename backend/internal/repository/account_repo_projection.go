@@ -1,10 +1,15 @@
 package repository
 
 import (
+	"context"
+	"strings"
+	"time"
+
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	dbaccount "github.com/Wei-Shaw/sub2api/ent/account"
 	dbaccountgroup "github.com/Wei-Shaw/sub2api/ent/accountgroup"
 	dbpredicate "github.com/Wei-Shaw/sub2api/ent/predicate"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
 // ListOpsRealtimeAccounts returns a lightweight account projection for ops realtime dashboards.
@@ -155,6 +160,17 @@ func schedulableModelProjectionAccountPredicates(now time.Time, platforms []stri
 		dbaccount.DeletedAtIsNil(),
 		dbaccount.StatusEQ(service.StatusActive),
 		dbaccount.SchedulableEQ(true),
+		// Excel catalogs reflect configuration even while upstream health is transient.
+		// Ordinary accounts retain their historical scheduler-health predicates.
+		dbaccount.Or(
+			dbaccount.And(dbaccount.ParentAccountIDNotNil(), dbaccount.UpstreamProtocolEQ(service.UpstreamProtocolExcel)),
+			dbaccount.And(
+				tempUnschedulablePredicate(),
+				notExpiredPredicate(now),
+				dbaccount.Or(dbaccount.OverloadUntilIsNil(), dbaccount.OverloadUntilLTE(now)),
+				dbaccount.Or(dbaccount.RateLimitResetAtIsNil(), dbaccount.RateLimitResetAtLTE(now)),
+			),
+		),
 	}
 	platforms = normalizeModelProjectionPlatforms(platforms)
 	if len(platforms) > 0 {
@@ -190,6 +206,9 @@ func accountModelProjectionFields() []string {
 		dbaccount.FieldPlatform,
 		dbaccount.FieldType,
 		dbaccount.FieldCredentials,
+		dbaccount.FieldParentAccountID,
+		dbaccount.FieldQuotaDimension,
+		dbaccount.FieldUpstreamProtocol,
 		dbaccount.FieldExtra,
 		dbaccount.FieldPriority,
 		dbaccount.FieldStatus,

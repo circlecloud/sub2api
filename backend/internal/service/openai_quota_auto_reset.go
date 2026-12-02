@@ -574,28 +574,34 @@ func buildOpenAIAutoResetUsageUpdates(usage *OpenAIQuotaUsage, now time.Time) ma
 	if usage == nil || usage.RateLimit == nil {
 		return nil
 	}
-	rateLimit := usage.RateLimit
-	snapshot := &OpenAICodexUsageSnapshot{UpdatedAt: now.UTC().Format(time.RFC3339)}
-	applyWindow := func(window *OpenAIRateLimitWindow, primary bool) {
-		if window == nil {
-			return
-		}
-		used := window.UsedPercent
-		resetAfter := int(window.ResetAfterSeconds)
-		windowMinutes := int(window.LimitWindowSeconds / 60)
-		if primary {
-			snapshot.PrimaryUsedPercent = &used
-			snapshot.PrimaryResetAfterSeconds = &resetAfter
-			snapshot.PrimaryWindowMinutes = &windowMinutes
-		} else {
-			snapshot.SecondaryUsedPercent = &used
-			snapshot.SecondaryResetAfterSeconds = &resetAfter
-			snapshot.SecondaryWindowMinutes = &windowMinutes
-		}
+	if usage.FetchedAt > 0 {
+		// Relative reset countdowns belong to the response sample, not cache time.
+		now = time.Unix(usage.FetchedAt, 0).UTC()
 	}
-	applyWindow(rateLimit.PrimaryWindow, true)
-	applyWindow(rateLimit.SecondaryWindow, false)
-	return buildCodexUsageExtraUpdates(snapshot, now)
+	convert := func(window *OpenAIRateLimitWindow) *openAIWhamUsageWindow {
+		if window == nil {
+			return nil
+		}
+		seconds := int(window.LimitWindowSeconds)
+		out := &openAIWhamUsageWindow{LimitWindowSeconds: &seconds}
+		if !window.usedPercentMissing {
+			out.UsedPercent = &window.UsedPercent
+		}
+		if !window.resetAfterMissing {
+			resetAfter := int(window.ResetAfterSeconds)
+			out.ResetAfterSeconds = &resetAfter
+		}
+		if !window.resetAtMissing && window.ResetAt > 0 {
+			out.ResetAt = &window.ResetAt
+		}
+		return out
+	}
+	rateLimit := &openAIWhamRateLimit{
+		PrimaryWindow:   convert(usage.RateLimit.PrimaryWindow),
+		SecondaryWindow: convert(usage.RateLimit.SecondaryWindow),
+	}
+	snapshot := buildOpenAICodexSnapshotFromWhamUsage(rateLimit, now)
+	return buildCompleteOpenAIWhamUsageUpdates(rateLimit, snapshot, now)
 }
 
 func (s *OpenAIQuotaAutoResetService) persistFreshUsage(ctx context.Context, accountID int64, usage *OpenAIQuotaUsage, now time.Time) error {

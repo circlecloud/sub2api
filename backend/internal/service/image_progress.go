@@ -255,6 +255,70 @@ func (p *imageProgressReporter) traceGeneration(req *http.Request, excelTiming .
 	return req.WithContext(httptrace.WithClientTrace(req.Context(), trace)), finish, nil
 }
 
+// traceExcelGeneration measures connection setup and sending as one request
+// stage, even without downstream progress output. WroteHeaders is deliberately
+// not a boundary: only a successful WroteRequest ends this stage.
+func (p *imageProgressReporter) traceExcelGeneration(req *http.Request, timing *excelImageAttemptTiming) (*http.Request, func() error, error) {
+	at := time.Now()
+	timing.requestStartedAt, timing.requestSentAt = at, time.Time{}
+	if p.Enabled() {
+		delete(p.emittedStages, "正在请求上游…")
+		delete(p.emittedStages, "正在等待响应…")
+		delete(p.emittedStages, "正在读取响应…")
+	}
+	if err := p.startStageAt("正在请求上游…", at); err != nil {
+		return req, nil, err
+	}
+	if p.Enabled() && !p.progressOnly {
+		if err := p.writer.EnsureImageGenerationStarted(); err != nil {
+			return req, nil, err
+		}
+	}
+	var mu sync.Mutex
+	var finished, observedWrite bool
+	var progressErr error
+	trace := &httptrace.ClientTrace{
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			at := time.Now()
+			mu.Lock()
+			defer mu.Unlock()
+			if finished || observedWrite {
+				return
+			}
+			observedWrite = true
+			if info.Err != nil {
+				progressErr = p.stageRetryFailedAt(false, info.Err, at)
+				return
+			}
+			// Keep the observed send boundary even if a downstream write fails.
+			timing.requestSentAt = at
+			progressErr = p.completeCurrentStageAt(at)
+			if progressErr == nil && p.Enabled() {
+				delete(p.emittedStages, "正在等待响应…")
+				progressErr = p.startStageAt("正在等待响应…", at)
+			}
+		},
+	}
+	finish := func() error {
+		at := time.Now()
+		mu.Lock()
+		defer mu.Unlock()
+		finished = true
+		if progressErr != nil {
+			return progressErr
+		}
+		if !observedWrite {
+			if p.Enabled() {
+				p.currentStageText = ""
+				p.currentStageStartedAt = time.Time{}
+			}
+			return p.emitDelta("（传输计时不可用）", true)
+		}
+		return p.completeCurrentStageAt(at)
+	}
+	return req.WithContext(httptrace.WithClientTrace(req.Context(), trace)), finish, nil
+}
+
 // imageProgressBody counts only time spent inside the underlying Read calls,
 // excluding JSON parsing, image decoding, previews, and other local CPU work.
 type imageProgressBody struct {

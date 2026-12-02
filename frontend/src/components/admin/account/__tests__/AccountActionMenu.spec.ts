@@ -40,6 +40,34 @@ const mountMenu = (account: Record<string, unknown>) => mount(AccountActionMenu,
 })
 
 describe('admin/account/AccountActionMenu', () => {
+  const modelLimit = { rate_limited_at: '2026-01-01T00:00:00Z', rate_limit_reset_at: '2099-01-01T00:00:00Z' }
+
+  it.each([null, '2000-01-01T00:00:00Z'])('Excel 自身冷却为空或到期时不提供恢复项：%s', (rate_limit_reset_at) => {
+    const wrapper = mountMenu({ type: 'oauth', parent_account_id: 1, upstream_protocol: 'excel', quota_dimension: 'global', rate_limit_reset_at })
+    expect(wrapper.text()).not.toContain('admin.accounts.recoverState')
+    wrapper.unmount()
+  })
+
+  it.each([
+    { type: 'web', extra: { model_rate_limits: { 'web-model': modelLimit } } },
+    { type: 'web', rate_limit_reset_at: modelLimit.rate_limit_reset_at },
+    { type: 'web', status: 'error' },
+    { type: 'oauth', parent_account_id: 1, upstream_protocol: 'excel', quota_dimension: 'global',
+      rate_limit_reset_at: modelLimit.rate_limit_reset_at },
+    { type: 'oauth', parent_account_id: 1, upstream_protocol: 'excel', quota_dimension: 'global',
+      temp_unschedulable_until: modelLimit.rate_limit_reset_at },
+    { type: 'oauth', parent_account_id: 1, upstream_protocol: 'excel', quota_dimension: 'global',
+      overload_until: modelLimit.rate_limit_reset_at },
+  ])('自身限流、错误及 Excel 影子保留有效恢复操作：%j', async (account) => {
+    const wrapper = mountMenu(account)
+    const button = wrapper.findAll('button').find(button => button.text().includes('admin.accounts.recoverState'))
+    expect(button).toBeTruthy()
+    await button!.trigger('click')
+    expect(wrapper.emitted('recover-state')?.[0]?.[0]).toMatchObject(account)
+    expect(wrapper.emitted('close')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
   it('emits privacy setting for OpenAI Web accounts', async () => {
     const type = 'web'
     const wrapper = mountMenu({ platform: 'openai', type })

@@ -391,6 +391,17 @@ type SystemSettings struct {
 	OpenAIUsageProbeMethod                      string                                `json:"openai_usage_probe_method"`
 	OpenAIModelRouterBlock                      service.OpenAIModelRouterBlockConfig  `json:"openai_model_router_block"`
 	OpenAIHideGroupNameInErrors                 bool                                  `json:"openai_hide_group_name_in_errors"`
+	OpenAIExcelFastBillingEnabled               bool                                  `json:"openai_excel_fast_billing_enabled"`
+	OpenAIExcelFastBillingModels                []string                              `json:"openai_excel_fast_billing_models"`
+	OpenAIExcelFreeModels                       []string                              `json:"openai_excel_free_models"`
+	OpenAIExcelPaidModels                       []string                              `json:"openai_excel_paid_models"`
+	OpenAIExcelContextCompactThreshold          int                                   `json:"openai_excel_context_compact_threshold"`
+	OpenAIExcelRetryIntervals                   []int                                 `json:"openai_excel_retry_intervals"`
+	OpenAIExcelRetryStatusCodes                 []int                                 `json:"openai_excel_retry_status_codes"`
+	OpenAIExcelRetrySSEErrorCodes               []string                              `json:"openai_excel_retry_sse_error_codes"`
+	OpenAIExcelTempUnschedulableRules           []service.TempUnschedulableRule       `json:"openai_excel_temp_unschedulable_rules"`
+	OpenAIExcelBlankDeltaThreshold              int                                   `json:"openai_excel_blank_delta_threshold"`
+	OpenAIExcelBlankDeltaAction                 string                                `json:"openai_excel_blank_delta_action"`
 	OpenAIImageStreamKeepaliveEnabled           bool                                  `json:"openai_image_stream_keepalive_enabled"`
 	OpenAIImageStreamKeepaliveIntervalSeconds   int                                   `json:"openai_image_stream_keepalive_interval_seconds"`
 	OpenAILoginImageRequestCooldownSeconds      int                                   `json:"openai_login_image_request_cooldown_seconds"`

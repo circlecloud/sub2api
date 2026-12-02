@@ -9646,6 +9646,363 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_LegacyAccountModelRoute
 	}
 }
 
+func TestExcelSchedulerOwnSlotsAndPreservesStickyRoute(t *testing.T) {
+	for _, advanced := range []bool{false, true} {
+		for _, sticky := range []bool{false, true} {
+			for _, busy := range []bool{false, true} {
+				t.Run(fmt.Sprintf("advanced=%t/sticky=%t/busy=%t", advanced, sticky, busy), func(t *testing.T) {
+					parent, excel, _ := excelResourceAccounts()
+					groupID := int64(91900)
+					excel.GroupIDs = []int64{groupID}
+					cache := &schedulerTestGatewayCache{sessionBindings: map[string]int64{}}
+					if sticky {
+						cache.sessionBindings["openai:excel-session"] = excel.ID
+					}
+					acquired, released := []int64{}, []int64{}
+					concurrencyCache := schedulerTestConcurrencyCache{acquiredIDs: &acquired, releasedIDs: &released, acquireResults: map[int64]bool{excel.ID: !busy}, waitCounts: map[int64]int{excel.ID: 1}, loadMap: map[int64]*AccountLoadInfo{excel.ID: {AccountID: excel.ID}}}
+					cfg := &config.Config{}
+					cfg.Gateway.Scheduling.StickySessionMaxWaiting = 3
+					cfg.Gateway.Scheduling.StickySessionWaitTimeout = time.Second
+					cfg.Gateway.Scheduling.FallbackWaitTimeout = time.Second
+					cfg.Gateway.Scheduling.FallbackMaxWaiting = 3
+					svc := &OpenAIGatewayService{accountRepo: schedulerTestOpenAIAccountRepo{accounts: []Account{*parent, *excel}}, cache: cache, cfg: cfg, concurrencyService: NewConcurrencyService(concurrencyCache)}
+					svc.rateLimitService = newExcelTestRateLimiter(t, svc.accountRepo)
+					if advanced {
+						settingsLimiter := newOpenAIAdvancedSchedulerRateLimitService("true")
+						svc.rateLimitService.settingService = settingsLimiter.settingService
+					}
+					selected, _, err := svc.SelectAccountWithScheduler(context.Background(), &groupID, "", "excel-session", "gpt-5.6-sol", nil, OpenAIUpstreamTransportAny, false)
+					require.NoError(t, err)
+					require.NotNil(t, selected)
+					require.Equal(t, excel.ID, selected.Account.ID)
+					if busy {
+						require.False(t, selected.Acquired)
+						require.NotNil(t, selected.WaitPlan)
+						require.Equal(t, excel.ID, selected.WaitPlan.AccountID)
+						require.Equal(t, excel.Concurrency, selected.WaitPlan.MaxConcurrency)
+					} else {
+						require.True(t, selected.Acquired)
+						require.NotNil(t, selected.ReleaseFunc)
+						selected.ReleaseFunc()
+						require.Equal(t, []int64{excel.ID}, released)
+					}
+					require.NotEmpty(t, acquired)
+					for _, id := range acquired {
+						require.Equal(t, excel.ID, id)
+					}
+					if sticky || !busy {
+						require.Equal(t, excel.ID, cache.sessionBindings["openai:excel-session"], "sticky binding must retain the Excel route")
+					} else {
+						require.Zero(t, cache.sessionBindings["openai:excel-session"], "new wait plans bind only after acquisition")
+					}
+				})
+			}
+		}
+	}
+}
+
+// 用户的核心运营场景端到端:母账号被运维关闭(手动停调度 + status 非 active),
+// Excel 影子仍被调度器选中并使用自身并发槽;母账号共用额度被 429 时影子随之退出。
+func TestExcelSchedulerServesWhileParentOperationallyClosed(t *testing.T) {
+	newService := func(parent, excel *Account, acquired *[]int64) *OpenAIGatewayService {
+		concurrencyCache := schedulerTestConcurrencyCache{
+			acquiredIDs:    acquired,
+			releasedIDs:    &[]int64{},
+			acquireResults: map[int64]bool{excel.ID: true},
+			loadMap:        map[int64]*AccountLoadInfo{excel.ID: {AccountID: excel.ID}},
+		}
+		return &OpenAIGatewayService{
+			rateLimitService:   newExcelTestRateLimiter(t, nil),
+			accountRepo:        schedulerTestOpenAIAccountRepo{accounts: []Account{*parent, *excel}},
+			cache:              &schedulerTestGatewayCache{sessionBindings: map[string]int64{}},
+			cfg:                &config.Config{},
+			concurrencyService: NewConcurrencyService(concurrencyCache),
+		}
+	}
+	groupID := int64(91901)
+
+	for _, tt := range []struct {
+		name        string
+		status      string
+		schedulable bool
+	}{
+		{"manual pause", StatusActive, false},
+		{"disabled", StatusDisabled, true},
+		{"inactive", "inactive", true},
+		{"disabled and manual pause", StatusDisabled, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			parent, excel, _ := excelResourceAccounts()
+			excel.GroupIDs = []int64{groupID}
+			parent.Schedulable, parent.Status = tt.schedulable, tt.status
+			acquired := []int64{}
+			svc := newService(parent, excel, &acquired)
+			selected, _, err := svc.SelectAccountWithScheduler(context.Background(), &groupID, "", "excel-closed-parent", "gpt-5.6-sol", nil, OpenAIUpstreamTransportAny, false)
+			require.NoError(t, err)
+			require.NotNil(t, selected)
+			require.Equal(t, excel.ID, selected.Account.ID)
+			require.True(t, selected.Acquired)
+			require.Equal(t, []int64{excel.ID}, acquired, "slots belong to the selected route")
+			require.NotNil(t, selected.ReleaseFunc)
+			selected.ReleaseFunc()
+		})
+	}
+
+	// A shadow's ordinary cooldown is independent of its disabled credential owner.
+	limited, limitedExcel, _ := excelResourceAccounts()
+	limitedExcel.GroupIDs = []int64{groupID}
+	limited.Schedulable = false
+	limited.Status = StatusDisabled
+	future := time.Now().Add(time.Hour)
+	limitedExcel.RateLimitResetAt = &future
+	blockedAcquired := []int64{}
+	limitedService := newService(limited, limitedExcel, &blockedAcquired)
+	limitedService.rateLimitService = newExcelTestRateLimiter(t, limitedService.accountRepo)
+	_, _, err := limitedService.SelectAccountWithScheduler(context.Background(), &groupID, "", "excel-closed-parent", "gpt-5.6-sol", nil, OpenAIUpstreamTransportAny, false)
+	require.Error(t, err)
+	require.Empty(t, blockedAcquired)
+
+	// error 是共享上游故障,即使运维也关闭了母号,仍须以独立原因拒绝。
+	delete(limited.Extra, modelRateLimitsKey)
+	limitedExcel.RateLimitResetAt = nil
+	limited.RateLimitResetAt = nil
+	limited.Status = StatusError
+	selected, _, err := newService(limited, limitedExcel, &blockedAcquired).
+		SelectAccountWithScheduler(context.Background(), &groupID, "", "excel-error-parent", "gpt-5.6-sol", nil, OpenAIUpstreamTransportAny, false)
+	require.Error(t, err)
+	require.Nil(t, selected)
+	require.Contains(t, err.Error(), openAIExcelParentStatusErrorReason)
+	require.Empty(t, blockedAcquired)
+}
+
+func TestExcelSchedulerResourceLoadAndProbeBudgetDeduplicate(t *testing.T) {
+	parent, excel, spark := excelResourceAccounts()
+	loads := buildOpenAIAccountLoadRequest([]*Account{nil, parent, excel, spark})
+	require.Equal(t, []AccountWithConcurrency{{ID: parent.ID, MaxConcurrency: parent.EffectiveLoadFactor()}, {ID: excel.ID, MaxConcurrency: excel.EffectiveLoadFactor()}, {ID: spark.ID, MaxConcurrency: spark.EffectiveLoadFactor()}}, loads)
+	require.Zero(t, openAIAccountSchedulingID(nil))
+	require.Equal(t, excel.ID, openAIAccountSchedulingID(excel))
+	require.Zero(t, openAIAccountResourceID(nil))
+	require.Equal(t, excel.ID, openAIAccountResourceID(excel))
+	require.Equal(t, spark.ID, openAIAccountResourceID(spark))
+}
+
+func TestExcelSchedulerModelAndProtocolCapabilities(t *testing.T) {
+	_, excel, spark := excelResourceAccounts()
+	svc := &OpenAIGatewayService{cfg: &config.Config{}}
+	excel.Extra = map[string]any{"openai_responses_websockets_v2": true, "openai_compact_support": true}
+	require.True(t, svc.isOpenAIAccountTransportCompatible(excel, OpenAIUpstreamTransportHTTPSSE))
+	require.False(t, svc.isOpenAIAccountTransportCompatible(excel, OpenAIUpstreamTransportResponsesWebsocketV2))
+	require.False(t, svc.isOpenAIAccountTransportCompatible(excel, OpenAIUpstreamTransportResponsesWebsocketV2Ingress))
+	require.Zero(t, openAICompactSupportTier(excel))
+	require.NotZero(t, openAICompactSupportTier(spark))
+	require.False(t, accountSupportsOpenAICompatibleEndpointCapability(excel, OpenAIEndpointCapabilityResponsesCompact))
+	require.False(t, accountSupportsOpenAICompatibleEndpointCapability(excel, OpenAIEndpointCapabilityResponsesWebSocket))
+	require.True(t, accountSupportsOpenAICompatibleEndpointCapability(excel, OpenAIEndpointCapabilityResponses))
+	require.True(t, accountSupportsOpenAICompatibleEndpointCapability(excel, OpenAIEndpointCapabilityChatCompletions))
+	require.True(t, accountSupportsOpenAICompatibleEndpointCapability(excel, OpenAIEndpointCapabilityMessages))
+	// 原生 Responses 语义请求降级进入 Excel，不再被判 endpoint_incompatible。
+	require.True(t, accountSupportsOpenAICompatibleEndpointCapability(excel, OpenAIEndpointCapabilityResponsesNative))
+	require.Equal(t, "gpt-5.6-sol", resolveOpenAIAccountUpstreamModelForRequest(excel, "gpt-5.6-sol", false))
+	require.Empty(t, resolveOpenAIAccountUpstreamModelForRequest(excel, "gpt-5.6-sol", true))
+	require.Empty(t, resolveOpenAIAccountUpstreamModelForRequest(excel, "gpt-5.6-sol-unlisted", false))
+	require.True(t, isOpenAIAccountRequestedModelCompatible(context.Background(), excel, "gpt-5.6-sol", nil))
+	require.False(t, isOpenAIAccountRequestedModelCompatible(context.Background(), excel, "gpt-5.6", nil))
+	billing, upstream := resolveOpenAIForwardMappedModels(excel, "gpt-5.6-sol", false)
+	require.Equal(t, "gpt-5.6-sol", billing)
+	require.Equal(t, billing, upstream)
+}
+
+// 模型兼容性只看影子自己的 model_mapping：配了某个 key 就兼容，没配就不兼容，
+// 与任何内建模型 ID 清单无关。
+// ResponsesNative 的放行只属于 Excel 影子：普通 OpenAI OAuth/API-key 账号与 Kiro
+// 账号各自沿用原有判定，不因 Excel 降级而被放宽。
+func TestExcelResponsesNativeRelaxationIsScopedToExcelShadow(t *testing.T) {
+	_, excel, spark := excelResourceAccounts()
+	require.True(t, accountSupportsOpenAICompatibleEndpointCapability(excel, OpenAIEndpointCapabilityResponsesNative))
+
+	// spark 影子走 OAuth，不是 Excel 协议。
+	require.Equal(t,
+		spark.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityResponsesNative),
+		accountSupportsOpenAICompatibleEndpointCapability(spark, OpenAIEndpointCapabilityResponsesNative))
+
+	oauth := &Account{ID: 92001, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true}
+	require.Equal(t,
+		oauth.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityResponsesNative),
+		accountSupportsOpenAICompatibleEndpointCapability(oauth, OpenAIEndpointCapabilityResponsesNative))
+
+	// chat_completions-only API key 仍然不兼容原生 Responses。
+	apiKey := &Account{ID: 92002, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true}
+	require.Equal(t,
+		apiKey.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityResponsesNative),
+		accountSupportsOpenAICompatibleEndpointCapability(apiKey, OpenAIEndpointCapabilityResponsesNative))
+
+	// Kiro 的白名单一字不变：ResponsesNative 不在其中。
+	kiro := &Account{ID: 92003, Platform: PlatformKiro, Status: StatusActive, Schedulable: true}
+	require.False(t, accountSupportsOpenAICompatibleEndpointCapability(kiro, OpenAIEndpointCapabilityResponsesNative))
+	require.True(t, accountSupportsOpenAICompatibleEndpointCapability(kiro, OpenAIEndpointCapabilityResponses))
+	require.True(t, accountSupportsOpenAICompatibleEndpointCapability(kiro, OpenAIEndpointCapabilityChatCompletions))
+	require.False(t, accountSupportsOpenAICompatibleEndpointCapability(kiro, OpenAIEndpointCapabilityResponsesCompact))
+	require.False(t, accountSupportsOpenAICompatibleEndpointCapability(kiro, OpenAIEndpointCapabilityResponsesWebSocket))
+}
+
+func TestExcelSchedulerModelCompatibilityFollowsOperatorMapping(t *testing.T) {
+	_, excel, _ := excelResourceAccounts()
+	excel.Credentials = map[string]any{"model_mapping": map[string]any{"my-alias": "gpt-7-nova"}}
+	ctx := context.Background()
+
+	require.True(t, isOpenAIAccountRequestedModelCompatible(ctx, excel, "my-alias", nil))
+	require.Equal(t, "gpt-7-nova", resolveOpenAIAccountUpstreamModelForRequest(excel, "my-alias", false))
+	require.Empty(t, openAICompatibleAccountEligibilityFailureReasonBeforeProfit(ctx, excel, PlatformOpenAI, "my-alias", false, OpenAIEndpointCapabilityResponses))
+
+	// 未配置的 key 不兼容，即使它是产品侧常见模型 ID。
+	require.False(t, isOpenAIAccountRequestedModelCompatible(ctx, excel, "gpt-5.6-sol", nil))
+	require.Empty(t, resolveOpenAIAccountUpstreamModelForRequest(excel, "gpt-5.6-sol", false))
+	require.Equal(t, "model_not_supported",
+		openAICompatibleAccountEligibilityFailureReasonBeforeProfit(ctx, excel, PlatformOpenAI, "gpt-5.6-sol", false, OpenAIEndpointCapabilityResponses))
+
+	// 上游模型 ID 本身不是请求 key。
+	require.False(t, isOpenAIAccountRequestedModelCompatible(ctx, excel, "gpt-7-nova", nil))
+}
+
+func TestExcelSchedulingSnapshotUsesLiveParentResources(t *testing.T) {
+	parent, excel, spark := excelResourceAccounts()
+	now := time.Now()
+	parent.LastUsedAt = &now
+	shadowLastUsed := now.Add(-time.Hour)
+	excel.LastUsedAt = &shadowLastUsed
+	parent.Concurrency = 1
+	parent.Priority = 17
+	parent.LoadFactor = intPtr(3)
+	parent.RateMultiplier = floatPtr(0.3)
+	parent.Extra = map[string]any{"codex_5h_used_percent": 40.0}
+	excel.Concurrency = 99
+	excel.Priority = 5
+	excel.Extra = map[string]any{"codex_5h_used_percent": 5.0, "route_setting": "preserved"}
+	svc := &OpenAIGatewayService{accountRepo: &excelResourceAccountRepo{parent: parent}, cfg: &config.Config{}, rateLimitService: newExcelTestRateLimiter(t, nil)}
+	snapshot, err := svc.resolveOpenAIExcelSchedulingAccount(context.Background(), excel)
+	require.NoError(t, err)
+	require.NotSame(t, excel, snapshot)
+	require.Equal(t, excel.ID, snapshot.ID)
+	require.Equal(t, excel.UpstreamProtocol, snapshot.UpstreamProtocol)
+	require.Equal(t, excel.GetModelMapping(), snapshot.GetModelMapping())
+	require.Equal(t, excel.Concurrency, snapshot.Concurrency)
+	require.Equal(t, excel.Priority, snapshot.Priority)
+	require.Equal(t, excel.LoadFactor, snapshot.LoadFactor)
+	require.Equal(t, excel.RateMultiplier, snapshot.RateMultiplier)
+	require.Equal(t, parent.RateMultiplier, snapshot.effectiveLedgerRateMultiplier())
+	require.Equal(t, excel.LastUsedAt, snapshot.LastUsedAt)
+	require.Equal(t, 40.0, snapshot.Extra["codex_5h_used_percent"])
+	require.NotContains(t, snapshot.Extra, "route_setting", "shared Extra comes only from the live parent")
+	require.Equal(t, 99, excel.Concurrency, "shared route snapshots must remain immutable")
+	require.Equal(t, &shadowLastUsed, excel.LastUsedAt)
+	require.Equal(t, 5.0, excel.Extra["codex_5h_used_percent"])
+	untouched, err := svc.resolveOpenAIExcelSchedulingAccount(context.Background(), spark)
+	require.NoError(t, err)
+	require.Same(t, spark, untouched)
+}
+
+type excelSharedSlotCache struct {
+	schedulerTestConcurrencyCache
+	mu     sync.Mutex
+	active map[int64]int
+	limits []int
+}
+
+func (c *excelSharedSlotCache) AcquireAccountSlot(_ context.Context, id int64, maxConcurrency int, _ string) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.limits = append(c.limits, maxConcurrency)
+	if c.active[id] >= maxConcurrency {
+		return false, nil
+	}
+	c.active[id]++
+	return true, nil
+}
+func (c *excelSharedSlotCache) ReleaseAccountSlot(_ context.Context, id int64, _ string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.active[id]--
+	return nil
+}
+
+func TestExcelSchedulerFamilyIndependentSlotLifecycle(t *testing.T) {
+	parent, excel, spark := excelResourceAccounts()
+	sibling := *excel
+	sibling.ID = spark.ID + 1
+	accounts := []*Account{parent, excel, &sibling, spark}
+	slots := &excelSharedSlotCache{active: map[int64]int{}}
+	svc := &OpenAIGatewayService{concurrencyService: NewConcurrencyService(slots)}
+	ctx := context.Background()
+	releases := make(map[int64]func())
+	for _, account := range accounts {
+		account.Concurrency = 1
+		result, err := svc.tryAcquireAccountSlot(ctx, openAIAccountSchedulingID(account), account.Concurrency)
+		require.NoError(t, err)
+		require.True(t, result.Acquired)
+		releases[account.ID] = result.ReleaseFunc
+	}
+	for _, account := range accounts {
+		result, err := svc.tryAcquireAccountSlot(ctx, openAIAccountSchedulingID(account), account.Concurrency)
+		require.NoError(t, err)
+		require.False(t, result.Acquired)
+		require.Equal(t, 1, slots.active[account.ID])
+	}
+	releases[excel.ID]()
+	require.Zero(t, slots.active[excel.ID])
+	for _, account := range []*Account{parent, &sibling, spark} {
+		require.Equal(t, 1, slots.active[account.ID], "releasing Excel must not release sibling or parent capacity")
+		releases[account.ID]()
+	}
+	for _, count := range slots.active {
+		require.Zero(t, count)
+	}
+	require.Len(t, buildOpenAIAccountLoadRequest(accounts), 4)
+	require.Len(t, deduplicateOpenAIExcelResourceCandidates(accounts, OpenAIAccountScheduleRequest{StickyAccountID: excel.ID}), 4)
+}
+
+func TestExcelSchedulerParentAndChildIndependentConcurrency(t *testing.T) {
+	for _, advanced := range []bool{false, true} {
+		t.Run(strconv.FormatBool(advanced), func(t *testing.T) {
+			parent, excel, _ := excelResourceAccounts()
+			groupID := int64(91900)
+			parent.GroupIDs, excel.GroupIDs = []int64{groupID}, []int64{groupID}
+			parent.Concurrency = 1
+			excel.Concurrency = 1
+			parent.Credentials["model_mapping"] = map[string]any{"gpt-5.4": "gpt-5.4"}
+			cfg := &config.Config{}
+			cfg.Gateway.Scheduling.FallbackMaxWaiting = 3
+			cfg.Gateway.Scheduling.FallbackWaitTimeout = time.Second
+			slots := &excelSharedSlotCache{active: map[int64]int{}}
+			svc := &OpenAIGatewayService{accountRepo: schedulerTestOpenAIAccountRepo{accounts: []Account{*parent, *excel}}, cfg: cfg, cache: &schedulerTestGatewayCache{sessionBindings: map[string]int64{}}, concurrencyService: NewConcurrencyService(slots), rateLimitService: newExcelTestRateLimiter(t, nil)}
+			if advanced {
+				svc.rateLimitService.settingService = newOpenAIAdvancedSchedulerRateLimitService("true").settingService
+			}
+			first, _, err := svc.SelectAccountWithScheduler(context.Background(), &groupID, "", "parent-route", "gpt-5.4", nil, OpenAIUpstreamTransportAny, false)
+			require.NoError(t, err)
+			require.True(t, first.Acquired)
+			require.Equal(t, parent.ID, first.Account.ID)
+			second, _, err := svc.SelectAccountWithScheduler(context.Background(), &groupID, "", "excel-route", "gpt-5.6-sol", nil, OpenAIUpstreamTransportAny, false)
+			require.NoError(t, err)
+			require.Equal(t, excel.ID, second.Account.ID)
+			require.True(t, second.Acquired)
+			require.Equal(t, map[int64]int{parent.ID: 1, excel.ID: 1}, slots.active)
+			first.ReleaseFunc()
+			third, _, err := svc.SelectAccountWithScheduler(context.Background(), &groupID, "", "excel-wait-route", "gpt-5.6-sol", nil, OpenAIUpstreamTransportAny, false)
+			require.NoError(t, err)
+			require.False(t, third.Acquired)
+			require.Equal(t, excel.ID, third.Account.ID)
+			require.Equal(t, excel.ID, third.WaitPlan.AccountID)
+			require.Equal(t, 1, third.WaitPlan.MaxConcurrency)
+			require.Equal(t, map[int64]int{parent.ID: 0, excel.ID: 1}, slots.active)
+			second.ReleaseFunc()
+			require.Equal(t, map[int64]int{parent.ID: 0, excel.ID: 0}, slots.active)
+			for _, limit := range slots.limits {
+				require.Equal(t, 1, limit)
+			}
+		})
+	}
+}
+
 func TestOpenAIGatewayService_SelectAccountWithScheduler_LegacyAccountModelRouteDBRecheckFailsOverToOwner(t *testing.T) {
 	resetOpenAIAdvancedSchedulerSettingCacheForTest()
 

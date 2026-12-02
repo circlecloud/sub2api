@@ -1,14 +1,19 @@
 package routes
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/handler"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	servermiddleware "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -911,6 +916,9 @@ func (gatewayRoutesAccountRepoStub) ResetQuotaUsedAndClearRateLimitCooldown(cont
 	return nil
 }
 func (gatewayRoutesAccountRepoStub) RevertProxyFallback(context.Context, int64) error { return nil }
+func (gatewayRoutesAccountRepoStub) ListShadowsByParent(context.Context, int64) ([]*service.Account, error) {
+	return nil, nil
+}
 
 type gatewayRoutesConcurrencyCacheStub struct{}
 

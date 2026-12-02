@@ -8,6 +8,32 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestAccountModelCandidateDescriptors_OpenAIOAuthIgnoresWhitelist(t *testing.T) {
+	ctx := context.Background()
+	svc := newKiroTestSettingService(newKiroTestSettingRepo())
+	require.NoError(t, svc.UpdateOpenAIModelListSettings(ctx, &OpenAIModelListSettings{
+		FreeModelIDs: []string{"free-model"},
+		PaidModelIDs: []string{"gpt-6-astra", "paid-model"},
+	}))
+	for _, plan := range []string{"free", "team", "self_serve_business_prolite", "self_serve_business_pro", "prolite", "unknown"} {
+		t.Run(plan, func(t *testing.T) {
+			account := &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{
+				"plan_type":     plan,
+				"model_mapping": map[string]any{"old-model": "old-model"},
+			}}
+			// Warm the mapping cache and verify that fetching candidates does not alter it.
+			require.Equal(t, []string{"old-model"}, AccountAvailableModelIDs(ctx, svc, account))
+			want := []string{"gpt-6-astra", "paid-model"}
+			if plan == "free" {
+				want = []string{"free-model"}
+			}
+			require.Equal(t, want, accountAvailableModelDescriptorIDs(AccountModelCandidateDescriptors(ctx, svc, account)))
+			require.Equal(t, []string{"old-model"}, AccountAvailableModelIDs(ctx, svc, account))
+			require.Equal(t, map[string]any{"old-model": "old-model"}, account.Credentials["model_mapping"])
+		})
+	}
+}
+
 func TestAccountAvailableModels_OpenAIWebConfiguredCatalog(t *testing.T) {
 	ctx := context.Background()
 	svc := newKiroTestSettingService(newKiroTestSettingRepo())
@@ -39,6 +65,36 @@ func TestAccountAvailableModels_OpenAIWebConfiguredCatalog(t *testing.T) {
 	require.Equal(t, []string{"gpt-image-2", "gpt-image-2.5"}, AccountAvailableModelIDs(ctx, nil, &Account{Platform: PlatformOpenAI, Type: AccountTypeWeb}))
 }
 
+func TestAccountAvailableModels_OpenAIWebImageAliasesAndAgentIdentityCatalog(t *testing.T) {
+	ctx := context.Background()
+	repo := newKiroTestSettingRepo()
+	repo.data[SettingKeyOpenAIWebBackendModelMapping] = `{"default_model":"internal-default","model_mapping":{" portrait ":"internal-driver","portrait":"internal-driver","landscape":"think","ignored-*":"auto"," ":"hidden"}}`
+	svc := newKiroTestSettingService(repo)
+	require.NoError(t, svc.UpdateOpenAIModelListSettings(ctx, &OpenAIModelListSettings{
+		FreeModelIDs: []string{"free-text"}, PaidModelIDs: []string{"paid-text"},
+	}))
+	web := &Account{ID: 15750, Platform: PlatformOpenAI, Type: AccountTypeWeb, Credentials: map[string]any{"client_id": openaipkg.ExcelWebOAuthClientID}}
+	want := []string{"landscape", "portrait"}
+	require.Equal(t, want, OpenAIImageBackendModelIDsForModelsList(ctx, svc))
+	require.Equal(t, want, svc.OpenAIModelIDsForAccount(ctx, web))
+	require.Equal(t, want, AccountAvailableModelIDs(ctx, svc, web))
+	require.Equal(t, want, accountAvailableModelDescriptorIDs(AccountModelCandidateDescriptors(ctx, svc, web)))
+
+	web.Extra = map[string]any{"openai_passthrough": true}
+	web.Credentials["model_mapping"] = map[string]any{"explicit-image": "internal-upstream"}
+	require.Equal(t, []string{"explicit-image"}, AccountAvailableModelIDs(ctx, svc, web))
+	require.Equal(t, want, accountAvailableModelDescriptorIDs(AccountModelCandidateDescriptors(ctx, svc, web)))
+	require.Equal(t, map[string]any{"explicit-image": "internal-upstream"}, web.Credentials["model_mapping"])
+
+	agent := &Account{Platform: PlatformOpenAI, Type: AccountTypeWeb, Credentials: map[string]any{"auth_mode": " AGENTIDENTITY "}}
+	require.Equal(t, []string{"paid-text"}, AccountAvailableModelIDs(ctx, svc, agent))
+	require.Equal(t, []string{"paid-text"}, accountAvailableModelDescriptorIDs(AccountModelCandidateDescriptors(ctx, svc, agent)))
+	agent.Credentials["plan_type"] = "free"
+	require.Equal(t, []string{"free-text"}, svc.OpenAIModelIDsForAccount(ctx, agent))
+	require.NotEqual(t, AccountAvailableModelsSignature(web), AccountAvailableModelsSignature(agent))
+	require.Contains(t, AccountAvailableModelsSignature(web), "openai_backend_only_web=true")
+	require.Contains(t, AccountAvailableModelsSignature(agent), "openai_backend_only_web=false")
+}
 
 func TestAccountModelCandidateDescriptors_OtherAccountKindsKeepRestrictions(t *testing.T) {
 	for _, account := range []*Account{

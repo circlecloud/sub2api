@@ -218,6 +218,7 @@ describe('useOpenAIOAuth.exchangeOpenAIWebAuthCode', () => {
       'session-id',
       ' state ',
       7,
+      clientId
     )
 
     expect(tokenInfo).toEqual({ access_token: 'web-access' })
@@ -228,6 +229,7 @@ describe('useOpenAIOAuth.exchangeOpenAIWebAuthCode', () => {
         code: 'code',
         state: 'state',
         proxy_id: 7,
+        client_id: clientId
       })
     )
   })

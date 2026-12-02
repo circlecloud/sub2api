@@ -47,6 +47,7 @@ export interface BulkAccountFilters {
   type?: string
   status?: string
   openai_plan_type?: string
+  shadow_type?: string
   group?: string
   group_exclude?: string
   group_match?: string
@@ -68,12 +69,16 @@ export interface BulkAccountTargetPreview {
   count: number
   platforms: string[]
   types: string[]
+  capabilities?: import('@/utils/accountEditCapabilities').AccountEditCapabilities
 }
 
 export interface BulkAccountTargetRef {
   id: number
   platform: string
   type: string
+  parent_account_id?: number | null
+  upstream_protocol?: string
+  quota_dimension?: string
 }
 
 export interface BulkAccountTargetResolution {
@@ -87,6 +92,7 @@ export interface AccountBatchDeletePreviewAccount {
   platform: string
   type: string
   parent_account_id?: number | null
+  upstream_protocol?: 'default' | 'excel'
   is_shadow: boolean
 }
 
@@ -193,6 +199,7 @@ export async function getUpstreamBillingRatesWithEtag(
     group?: string
     search?: string
     privacy_mode?: string
+    shadow_type?: string
     sort_by?: string
     sort_order?: 'asc' | 'desc'
   },
@@ -687,7 +694,10 @@ export async function previewBulkUpdateTargets(
 }
 
 export async function resolveBulkUpdateTargets(
+  target: BulkAccountFilters | { account_ids: number[] }
 ): Promise<BulkAccountTargetResolution> {
+  const body = Array.isArray(target.account_ids) ? target : { filters: target }
+  const { data } = await apiClient.post<BulkAccountTargetResolution>('/admin/accounts/bulk-update/resolve', body)
   return data
 }
 
@@ -912,6 +922,7 @@ export async function exportData(options?: {
     if (type) params.type = type
     if (status) params.status = status
     if (openai_plan_type) params.openai_plan_type = openai_plan_type
+    if (shadow_type) params.shadow_type = shadow_type
     if (group) params.group = group
     if (group_exclude) params.group_exclude = group_exclude
     if (group_match) params.group_match = group_match
@@ -1210,6 +1221,27 @@ export async function createSparkShadow(parentId: number, payload: SparkShadowCr
   return data
 }
 
+export interface ExcelShadowCreatePayload {
+  name?: string
+  group_ids?: number[]
+  proxy_id?: number
+  proxy_pool_config?: { count: number; concurrency: number }
+}
+
+export async function createExcelShadow(parentId: number, payload: ExcelShadowCreatePayload): Promise<Account> {
+  const { data } = await apiClient.post<Account>(`/admin/accounts/${parentId}/shadow`, {
+    name: payload.name,
+    group_ids: payload.group_ids,
+    proxy_id: payload.proxy_id,
+    proxy_pool_config: payload.proxy_pool_config === undefined ? undefined : {
+      count: payload.proxy_pool_config.count,
+      concurrency: payload.proxy_pool_config.concurrency
+    },
+    shadow_type: 'excel'
+  })
+  return data
+}
+
 export async function getUpstreamBillingProbeSettings(): Promise<UpstreamBillingProbeSettings> {
   const { data } = await apiClient.get<UpstreamBillingProbeSettings>('/admin/accounts/upstream-billing-probe/settings')
   return data
@@ -1410,6 +1442,7 @@ export const accountsAPI = {
   refreshOpenAIQuota,
   resetOpenAIQuota,
   createSparkShadow,
+  createExcelShadow,
   getUpstreamBillingProbeSettings,
   updateUpstreamBillingProbeSettings,
   setUpstreamBillingProbeEnabled,
@@ -1418,6 +1451,10 @@ export const accountsAPI = {
   probeUpstreamBillingBatch,
   getOllamaCloudUsageSettings,
   updateOllamaCloudUsageSettings,
+  getOpenCodeGoUsageSettings,
+  updateOpenCodeGoUsageSettings,
+  getOpenCodeGoUsage,
+  setOpenCodeGoUsageAutoRefresh,
   refreshOpenCodeGoUsage,
   getOllamaCloudUsage,
   saveOllamaCloudUsageSession,

@@ -145,6 +145,21 @@ func (d *coderOpenAIWSClientDialer) Dial(
 		opts.HTTPClient = proxyClient
 	}
 
+	if diagnostic, _ := ctx.Value(accountTestDiagnosticsKey{}).(*accountTestDiagnostics); diagnostic != nil {
+		// Clone the client, not its transport: retain proxy/TLS/redirect policy
+		// without changing the shared client's behavior for ordinary requests.
+		client := opts.HTTPClient
+		if client == nil {
+			client = http.DefaultClient
+		}
+		clone := *client
+		transport := clone.Transport
+		if transport == nil {
+			transport = http.DefaultTransport
+		}
+		clone.Transport = accountTestWSHandshakeTransport{base: transport, proxyURL: proxyURL}
+		opts.HTTPClient = &clone
+	}
 	conn, resp, err := coderws.Dial(ctx, targetURL, opts)
 	if err != nil {
 		status := 0
@@ -169,6 +184,31 @@ func (d *coderOpenAIWSClientDialer) Dial(
 	}
 	wrapped.conn = conn
 	return wrapped, 0, respHeaders, nil
+}
+
+// Capture failed handshakes before coder/websocket limits their bodies to 1 KiB.
+// A successful upgrade body is a live bidirectional connection, never diagnostic input.
+type accountTestWSHandshakeTransport struct {
+	base     http.RoundTripper
+	proxyURL string
+}
+
+func (t accountTestWSHandshakeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	if diagnostic, _ := req.Context().Value(accountTestDiagnosticsKey{}).(*accountTestDiagnostics); diagnostic == nil {
+		return resp, err
+	}
+	if resp != nil && resp.Body != nil && resp.StatusCode != http.StatusSwitchingProtocols {
+		// Match coder/websocket's failed-handshake body budget before its own
+		// timer can start. Closing an HTTP response body interrupts a blocked read.
+		body := resp.Body
+		timer := time.AfterFunc(3*time.Second, func() { _ = body.Close() })
+		stopCancellation := context.AfterFunc(req.Context(), func() { _ = body.Close() })
+		defer timer.Stop()
+		defer stopCancellation()
+	}
+	rememberAccountTestDiagnosticProxy(req, t.proxyURL)
+	return observeAccountTestDiagnostics(req, func() (*http.Response, error) { return resp, err })
 }
 
 func (d *coderOpenAIWSClientDialer) proxyHTTPClient(proxy string) (*http.Client, error) {

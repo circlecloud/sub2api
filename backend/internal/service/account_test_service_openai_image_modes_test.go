@@ -409,6 +409,41 @@ func TestAccountTestOpenAIImageEndpoint(t *testing.T) {
 	}
 }
 
+func TestAccountTestExcelImageEndpointStatus(t *testing.T) {
+	for _, downstream := range []OpenAIImageProtocol{OpenAIImageProtocolImages, OpenAIImageProtocolResponses} {
+		for _, editing := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/edit=%t", downstream, editing), func(t *testing.T) {
+				want := excelImagesEndpointPrefix + "generations"
+				requestEndpoint := openAIImagesGenerationsEndpoint
+				opts := AccountTestOptions{}
+				if editing {
+					want = excelImagesEndpointPrefix + "edits"
+					requestEndpoint = openAIImagesEditsEndpoint
+					opts.ImageDataURL = "data:image/png;base64," + excelImageTestPNGBase64
+				}
+				if downstream == OpenAIImageProtocolResponses {
+					requestEndpoint = openAIImageResponsesUpstreamEndpoint
+				}
+				transport := &excelTestHTTP{do: func(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+					require.Equal(t, want, req.URL.Path)
+					return accountTestImageModeResponse("application/json", excelImageResponseFixture(`{"input_tokens":1,"output_tokens":2}`)), nil
+				}}
+				svc := &AccountTestService{openaiGatewayService: excelImageServiceFixture(transport)}
+				recorder := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(recorder)
+				c.Request = httptest.NewRequest(http.MethodPost, "/test", nil)
+				require.NoError(t, svc.testOpenAIImageByDownstream(c, c.Request.Context(), excelImageAccountFixture(), "gpt-image-2", "draw a cat", downstream, opts))
+				require.Equal(t, 1, transport.calls)
+				events := parseAccountTestImageModeEvents(t, recorder.Body.String())
+				status := collectAccountTestImageModeStatusText(events)
+				require.Contains(t, status, "请求协议: "+requestEndpoint)
+				require.Contains(t, status, "上游协议: "+want)
+				require.NotContains(t, status, "excel_images")
+			})
+		}
+	}
+}
+
 func TestAccountTestReferenceImageMatrix(t *testing.T) {
 	reference := testFireFlyPNGBytes(t)
 	imageURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(reference)

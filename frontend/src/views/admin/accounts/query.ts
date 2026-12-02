@@ -7,6 +7,7 @@ export interface AccountTableParams {
   type?: string
   status?: string
   openai_plan_type?: string
+  shadow_type?: string
   privacy_mode?: string
   has_refresh_token?: string
   group?: string
@@ -102,6 +103,16 @@ export function buildActiveAccountFilters(
   options: BuildBulkAccountFiltersOptions = {}
 ): BulkAccountFilters {
   const filters: BulkAccountFilters = {}
+
+  // Only an omitted value or the exact empty string means all accounts.
+  // Preserve invalid strings for server validation rather than broadening the scope.
+  const shadowType: unknown = source.shadow_type
+  if (shadowType !== undefined && shadowType !== '') {
+    if (typeof shadowType !== 'string') {
+      throw new TypeError('shadow_type must be a string')
+    }
+    filters.shadow_type = shadowType
+  }
 
   for (const key of ACTIVE_ACCOUNT_FILTER_KEYS) {
     const value = normalizeFilterValue(source[key])

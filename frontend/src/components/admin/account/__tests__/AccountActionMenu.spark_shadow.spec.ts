@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from 'vitest'
-import { mount } from '@vue/test-utils'
+import { DOMWrapper, mount } from '@vue/test-utils'
 import AccountActionMenu from '../AccountActionMenu.vue'
+import AccountBulkActionsBar from '../AccountBulkActionsBar.vue'
+import Icon from '@/components/icons/Icon.vue'
 import type { Account } from '@/types'
+import { OPENAI_WEB_PLATFORM_CLIENT_ID, OPENAI_WEB_EXCEL_CLIENT_ID, OPENAI_WEB_CHATGPT_CLIENT_ID } from '@/composables/useOpenAIOAuth'
 
 vi.mock('vue-i18n', async () => {
   const actual = await vi.importActual<typeof import('vue-i18n')>('vue-i18n')
@@ -49,6 +52,115 @@ const getBodyText = () => document.body.textContent ?? ''
 const getBodyButtons = () => Array.from(document.body.querySelectorAll('button'))
 
 describe('AccountActionMenu — spark shadow 按钮可见性', () => {
+  it.each([
+    ['web', { client_id: OPENAI_WEB_PLATFORM_CLIENT_ID, refresh_token: 'rt' }, true],
+    ['web', { client_id: OPENAI_WEB_EXCEL_CLIENT_ID, refresh_token: 'rt' }, true],
+    ['web', { session: { client_id: OPENAI_WEB_EXCEL_CLIENT_ID, refresh_token: 'rt' } }, true],
+    ['web', { client_id: OPENAI_WEB_CHATGPT_CLIENT_ID, refresh_token: 'rt' }, false],
+    ['web', { client_id: OPENAI_WEB_PLATFORM_CLIENT_ID }, false],
+    ['web', { client_id: OPENAI_WEB_EXCEL_CLIENT_ID, refresh_token: ' ' }, false],
+    ['web', { client_id: 'unknown', refresh_token: 'rt' }, false],
+    ['web', { refresh_token: 'rt' }, true],
+    ['web', { client_id: 123, session: { client_id: OPENAI_WEB_EXCEL_CLIENT_ID, refresh_token: 'rt' } }, true],
+    ['web', { client_id: OPENAI_WEB_CHATGPT_CLIENT_ID, session: { client_id: OPENAI_WEB_EXCEL_CLIENT_ID, refresh_token: 'rt' } }, false],
+    ['oauth', {}, true],
+    ['setup-token', {}, true]
+  ] as const)('token refresh eligibility: %s %j => %s', (type, credentials, expected) => {
+    const wrapper = mount(AccountActionMenu, {
+      props: { show: true, account: makeAccount({ type, credentials, parent_account_id: null }), anchorRect },
+      attachTo: document.body
+    })
+    expect(getBodyText().includes('admin.accounts.refreshToken')).toBe(expected)
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['spark', 'createSparkShadow', 'text-amber-600'],
+    ['excel', 'createExcelShadow', 'text-emerald-600'],
+  ])('单个与批量 %s 创建入口使用一致的图标和颜色', async (kind, label, color) => {
+    const menu = mount(AccountActionMenu, {
+      props: { show: true, account: makeAccount({ parent_account_id: null }), anchorRect },
+      attachTo: document.body,
+    })
+    const bar = mount(AccountBulkActionsBar, { props: { selectedIds: [1] } })
+    try {
+      await bar.get('[data-test="selected-bulk-operations-menu"]').trigger('click')
+      const singleButton = new DOMWrapper(getBodyButtons().find(button => button.textContent?.includes(`admin.accounts.${label}`))!)
+      const bulkButton = bar.get(`[data-test="bulk-create-${kind}-shadow"]`)
+      for (const button of [singleButton, bulkButton]) {
+        expect(button.classes()).toContain(color)
+        expect(button.find('svg path').exists()).toBe(true)
+      }
+      expect(bulkButton.findComponent(Icon).props()).toMatchObject({ name: 'sparkles', size: 'sm' })
+      expect(singleButton.get('svg').html()).toBe(bulkButton.get('svg').html())
+    } finally {
+      menu.unmount()
+      bar.unmount()
+    }
+  })
+
+  it('OpenAI OAuth 母账号显示Excel创建入口并发出事件和关闭菜单', async () => {
+    const account = makeAccount({ parent_account_id: null })
+    const wrapper = mount(AccountActionMenu, {
+      props: { show: true, account, anchorRect },
+      attachTo: document.body,
+    })
+    const button = getBodyButtons().find(b => b.textContent?.includes('admin.accounts.createExcelShadow'))
+    expect(button).toBeDefined()
+    button!.click()
+    await wrapper.vm.$nextTick()
+    expect(wrapper.emitted('create-excel-shadow')).toEqual([[account]])
+    expect(wrapper.emitted('close')).toHaveLength(1)
+    expect(wrapper.emitted('create-spark-shadow')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it.each([
+    { parent_account_id: 42, quota_dimension: 'spark', upstream_protocol: 'default' },
+    { parent_account_id: 42, quota_dimension: 'global', upstream_protocol: 'excel' },
+    { platform: 'antigravity', type: 'oauth' },
+    { platform: 'openai', type: 'apikey' },
+    { platform: 'openai', type: 'setup-token' },
+  ] satisfies Partial<Account>[])('影子与非OpenAI OAuth母账号隐藏Excel创建入口：%j', (overrides) => {
+    const wrapper = mount(AccountActionMenu, {
+      props: { show: true, account: makeAccount(overrides), anchorRect },
+      attachTo: document.body,
+    })
+    expect(getBodyText()).not.toContain('admin.accounts.createExcelShadow')
+    expect(getBodyText()).not.toContain('admin.accounts.createSparkShadow')
+    wrapper.unmount()
+  })
+
+  it('Web父账号支持Excel创建，保留Spark限制', () => {
+    const type = 'web'
+    const account = makeAccount({ type, parent_account_id: null })
+    const wrapper = mount(AccountActionMenu, { props: { show: true, account, anchorRect }, attachTo: document.body })
+    expect(getBodyText()).toContain('admin.accounts.createExcelShadow')
+    expect(getBodyText()).not.toContain('admin.accounts.createSparkShadow')
+    wrapper.unmount()
+  })
+
+  it('Excel影子以自身身份开放凭据操作', async () => {
+    const account = makeAccount({ parent_account_id: 42, quota_dimension: 'global', upstream_protocol: 'excel' })
+    const wrapper = mount(AccountActionMenu, {
+      props: { show: true, account, anchorRect },
+      attachTo: document.body,
+    })
+    expect(getBodyText()).not.toContain('admin.accounts.excelSharedResourceHint')
+    for (const action of ['reAuthorize', 'refreshToken']) {
+      const button = getBodyButtons().find(b => b.textContent?.includes(`admin.accounts.${action}`))!
+      expect(button).toBeDefined()
+      button.click()
+    }
+    await wrapper.vm.$nextTick()
+    expect(wrapper.emitted('reauth')).toEqual([[account]])
+    expect(wrapper.emitted('refresh-token')).toEqual([[account]])
+    for (const action of ['duplicateAccount', 'setPrivacy']) {
+      expect(getBodyText()).not.toContain(`admin.accounts.${action}`)
+    }
+    wrapper.unmount()
+  })
+
   it('普通账号显示「复制账号」按钮', () => {
     const account = makeAccount({ platform: 'anthropic', type: 'apikey', parent_account_id: null })
     const wrapper = mount(AccountActionMenu, {

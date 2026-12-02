@@ -232,6 +232,17 @@ type CurrentBillingGroup struct {
 	SortOrder        int    `json:"sort_order"`
 	SubscriptionID   *int64 `json:"subscription_id,omitempty"`
 }
+
+// ParentCredentialStatus is a read-only projection of the resolved credential owner.
+// It contains no credential values or upstream error text.
+type ParentCredentialStatus struct {
+	SourceAccountID int64      `json:"source_account_id"`
+	Resolved        bool       `json:"resolved"`
+	Usable          *bool      `json:"usable,omitempty"`
+	ExpiresAt       *time.Time `json:"expires_at,omitempty"`
+	NeedsReauth     bool       `json:"needs_reauth"`
+}
+
 type Account struct {
 	ID       int64   `json:"id"`
 	Name     string  `json:"name"`
@@ -335,9 +346,10 @@ type Account struct {
 	QuotaNotifyTotalEnabled    *bool    `json:"quota_notify_total_enabled,omitempty"`
 	QuotaNotifyTotalThreshold  *float64 `json:"quota_notify_total_threshold,omitempty"`
 
-	// 影子账号关系（spark 维度影子）
-	ParentAccountID *int64 `json:"parent_account_id,omitempty"`
-	QuotaDimension  string `json:"quota_dimension,omitempty"`
+	// 影子账号关系与独立的上游协议
+	ParentAccountID  *int64 `json:"parent_account_id,omitempty"`
+	QuotaDimension   string `json:"quota_dimension,omitempty"`
+	UpstreamProtocol string `json:"upstream_protocol,omitempty"`
 
 	// 影子账号回填的母账号信息（仅影子非空，源自母账号 Credentials/Extra）
 	ParentEmail                 string `json:"parent_email,omitempty"`
@@ -443,6 +455,7 @@ type AccountListItem struct {
 
 	ParentAccountID             *int64 `json:"parent_account_id,omitempty"`
 	QuotaDimension              string `json:"quota_dimension,omitempty"`
+	UpstreamProtocol            string `json:"upstream_protocol,omitempty"`
 	ParentEmail                 string `json:"parent_email,omitempty"`
 	ParentPlanType              string `json:"parent_plan_type,omitempty"`
 	ParentPrivacyMode           string `json:"parent_privacy_mode,omitempty"`

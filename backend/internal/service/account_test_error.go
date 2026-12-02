@@ -1,11 +1,88 @@
 package service
 
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"unicode"
+
+	"github.com/Wei-Shaw/sub2api/internal/util/logredact"
+	"github.com/gin-gonic/gin"
+)
+
+const accountTestLogLimit = 2048
+const accountTestLastErrorKey = "account_test_last_error"
+const accountTestSecretsKey = "account_test_error_secrets"
+
+var accountTestSafeErrors = map[string]string{
+	"missing_terminal":        "Stream ended before response.completed",
+	"response_error":          "Upstream response failed",
+	"response_incomplete":     "Upstream response incomplete",
+	"cancelled":               "Account test cancelled",
+	"invalid_response":        "Invalid upstream response frame",
+	"stream_read_error":       "Unable to read upstream response stream",
+	"downstream_write_failed": "Unable to deliver account test stream",
+	"model_blocked":           "Upstream response blocked by model policy",
+	"request_failed":          "Account test request failed",
+	"upstream_http_error":     "Upstream returned an unsuccessful HTTP status",
+	"configuration_error":     "Account test configuration unavailable",
+	"test_failed":             "Account test failed",
+}
+
+func safeAccountTestError(message string) (string, string) {
+	message = strings.TrimPrefix(message, "Failed to prepare account test: ")
+	for code, safe := range accountTestSafeErrors {
+		if message == code || message == safe {
+			return code, safe
+		}
+	}
+	code := "test_failed"
+	switch {
+	case strings.HasPrefix(message, "Stream read error:"):
+		code = "stream_read_error"
+	case strings.HasPrefix(message, "Request failed:"):
+		code = "request_failed"
+	case strings.HasPrefix(message, "API returned "), strings.HasPrefix(message, "Excel upstream HTTP "):
+		code = "upstream_http_error"
+	case strings.HasPrefix(message, "No access token"), strings.HasPrefix(message, "No API key"), strings.HasPrefix(message, "Invalid base URL"), strings.HasPrefix(message, "Failed to prepare account test"), strings.HasPrefix(message, "Failed to resolve proxy"):
+		code = "configuration_error"
+	}
+	return code, accountTestSafeErrors[code]
+}
+
+var (
+	accountTestProxyUserinfo = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)[^\s/"<>]*@`)
+	accountTestSecretHeader  = regexp.MustCompile(`(?im)\b((?:authorization|proxy-authorization|cookie|set-cookie)\s*[:=]\s*)[^\r\n]+`)
+	accountTestQuotedSecret  = regexp.MustCompile(`(?i)\b((?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|state|ticket)["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*')`)
+	accountTestOpaqueSecret  = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]+|gAAAAA[A-Za-z0-9_=-]{20,})`)
+)
 
 // Admin account tests display the complete upstream body, including custom
 // fields and whitespace. Credential redaction is applied at event serialization;
 // persistent logs are sanitized separately.
 func accountTestUpstreamDetail(body []byte) string {
 	return string(body)
+}
+
+// Preserve SSE data whitespace after the protocol's optional single space.
+// Keep this local to account tests; public gateway parsing is unchanged.
+type accountTestSSEFrameParser struct {
+	openAICompatSSEFrameParser
+}
+
+func (p *accountTestSSEFrameParser) AddLine(line string) (openAICompatSSEFrame, bool) {
+	if data, ok := strings.CutPrefix(line, "data:"); ok {
+		p.dataLines = append(p.dataLines, strings.TrimPrefix(data, " "))
+		return openAICompatSSEFrame{}, false
+	}
+	return p.openAICompatSSEFrameParser.AddLine(line)
 }
 
 func accountTestHTTPError(prefix string, status int, body []byte) string {

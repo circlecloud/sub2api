@@ -988,6 +988,44 @@ func TestOpenAIImageResultFromBackendExecution(t *testing.T) {
 	})
 }
 
+func TestBackendImageOutputDimensions(t *testing.T) {
+	for _, format := range []string{"b64_json", "url"} {
+		t.Run(format, func(t *testing.T) {
+			downloads := 0
+			client := newOpenAIImageTestReqClient(t, func(req *http.Request) (*http.Response, error) {
+				require.Equal(t, "https://files.oaiusercontent.com/result.png", req.URL.String())
+				downloads++
+				data, err := base64.StdEncoding.DecodeString(excelImageTestPNGBase64)
+				require.NoError(t, err)
+				return newOpenAIImageTestHTTPResponse(req, http.StatusOK, http.Header{"Content-Type": []string{"image/png"}}, data), nil
+			})
+			items, err := resolveOpenAIImageBackendOutputItems(context.Background(), client, nil, "", []openAIImagePointerInfo{
+				{DownloadURL: "https://files.oaiusercontent.com/result.png", MimeType: "image/png"},
+				{B64JSON: base64.StdEncoding.EncodeToString([]byte("unknown")), MimeType: "image/png"},
+			}, format, 1024)
+			require.NoError(t, err)
+			require.Len(t, items, 2)
+			require.Equal(t, 1, downloads)
+			require.Equal(t, "1x1", items[0].Size)
+			require.Empty(t, items[1].Size)
+			backend := &openAIImageBackendExecutionResult{Items: items, ImageCount: 2, ImageSize: "2K", ImageInputSize: "1024x1024", ImageOutputSizes: []string{items[0].Size, items[1].Size}}
+			result, err := openAIImageResultFromBackendExecution(backend)
+			require.NoError(t, err)
+			require.Equal(t, "1024x1024", result.ImageInputSize)
+			require.Equal(t, []string{"1x1", ""}, result.ImageOutputSizes)
+			require.Equal(t, 1, result.Images[0].Width)
+			require.Equal(t, 1, result.Images[0].Height)
+			forward := backend.toForwardResult(false)
+			require.Equal(t, result.ImageOutputSizes, forward.ImageOutputSizes)
+			require.Equal(t, "1024x1024", forward.ImageInputSize)
+			backend.ImageInputSize = ""
+			forward = backend.toForwardResult(false)
+			require.Empty(t, forward.ImageInputSize)
+			require.True(t, forward.imageInputSizeCaptured)
+		})
+	}
+}
+
 func testOpenAIImageBackendAccount() *Account {
 	return &Account{
 		ID:          120,

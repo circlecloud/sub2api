@@ -1257,7 +1257,14 @@ func normalizeOpenAIResponsesImageOnlyModel(reqBody map[string]any, mainModel st
 }
 
 func normalizeOpenAIModelForUpstream(account *Account, model string) string {
-	if account == nil || account.UsesOpenAICodexProtocol() {
+	if account != nil && account.IsBasispointsExcelShadow() {
+		upstream, err := resolveExcelUpstreamModel(account, model)
+		if err != nil {
+			return ""
+		}
+		return upstream
+	}
+	if account == nil || (account.UsesOpenAICodexProtocol() && account.Platform != PlatformGrok) || IsOpenAIChatGPTCodexAccount(account) {
 		return normalizeCodexModel(model)
 	}
 	model = strings.TrimSpace(model)

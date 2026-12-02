@@ -181,7 +181,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, onBeforeUnmount } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { Account } from '@/types'
 import {
@@ -201,10 +201,14 @@ const emit = defineEmits<{
   'account-updated': [account: Account]
 }>()
 
+let generation = 0
+let hasLiveResult = false
+onBeforeUnmount(() => { ++generation })
+
 const { t } = useI18n()
 
-// Visible only for OpenAI OAuth accounts.
-const visible = computed(() => props.account.platform === 'openai' && props.account.type === 'oauth')
+// Match the quota/referral service's OAuth and Web credential support.
+const visible = computed(() => props.account.platform === 'openai' && (props.account.type === 'oauth' || isOpenAIWebAccount(props.account)))
 
 const loading = ref(false)
 const resetting = ref(false)
@@ -290,7 +294,7 @@ const autoResetStateClass = computed(() => {
 // longer exist. A snapshot claiming credits with no usable expiration left is
 // treated as absent, which keeps the reset button gated on a live query.
 const readCachedResetCredits = (account: Account): OpenAIQuotaUsage | null => {
-  const cached = account.extra?.codex_reset_credit_snapshot
+  const cached = readOpenAIOAuthResourceSnapshot(account, 'codex_reset_credit_snapshot')
   if (!cached || typeof cached !== 'object' || Array.isArray(cached)) return null
 
   const { available_count: count, credits: rawCredits } = cached as {
@@ -332,6 +336,8 @@ data.value = cachedData.value
 // 影子账号的额度查询会 resolve 到母账号,但影子本身不支持重置(后端返回 409);
 // 重置必须在母账号上进行。前端据此禁用影子的重置入口(外审 F6)。
 const isShadow = computed(() => props.account.parent_account_id != null)
+const isExcelShadow = computed(() => isShadow.value && props.account.upstream_protocol === 'excel')
+const isRestrictedShadow = computed(() => isShadow.value && !isExcelShadow.value)
 
 const availableResetCount = computed(() => data.value?.rate_limit_reset_credits?.available_count ?? 0)
 // Prefer the live payload and fall back to the persisted snapshot only when the
@@ -345,7 +351,7 @@ const resetCreditExpirations = computed(() =>
 )
 const primaryResetCreditExpiry = computed(() => resetCreditExpirations.value[0] ?? '')
 const hiddenResetCreditCount = computed(() => Math.max(resetCreditExpirations.value.length - 1, 0))
-const canReset = computed(() => availableResetCount.value > 0 && !isShadow.value)
+const canReset = computed(() => availableResetCount.value > 0 && !isRestrictedShadow.value)
 
 const resetCreditDetailsTitle = computed(() =>
   resetCreditExpirations.value
@@ -361,7 +367,7 @@ const resetCreditDetailsToggleLabel = computed(() => {
 })
 
 const resetButtonTitle = computed(() => {
-  if (isShadow.value) return t('admin.accounts.openaiQuotaReset.resetTooltipShadow')
+  if (isRestrictedShadow.value) return t('admin.accounts.openaiQuotaReset.resetTooltipShadow')
   if (!data.value) return t('admin.accounts.openaiQuotaReset.resetTooltipNeedQuery')
   if (!canReset.value) return t('admin.accounts.openaiQuotaReset.resetTooltipNoCredits')
   return t('admin.accounts.openaiQuotaReset.resetTooltipReady')
@@ -435,6 +441,8 @@ const toggleResetCreditDetails = () => {
 const handleQuery = async () => {
   if (loading.value || resetting.value) return
   const accountID = props.account.id
+  const request = ++generation
+  const current = () => request === generation && props.account.id === accountID
   loading.value = true
   creditsCacheWarning.value = false
   error.value = null
@@ -443,9 +451,8 @@ const handleQuery = async () => {
   showResetCreditDetails.value = false
   try {
     const result = await refreshOpenAIQuota(accountID)
-    if (props.account.id !== accountID) return
-    updateCredits(result)
-    creditsCacheWarning.value = result.credits_cache_persisted === false
+    if (!current()) return
+    hasLiveResult = true
     // The upstream read succeeded even when the snapshot write was rejected, so
     // the live count is always adopted. Only the persisted view is left alone,
     // which keeps the displayed expirations consistent with what is stored.
@@ -456,10 +463,10 @@ const handleQuery = async () => {
       resetWarning.value = t('admin.accounts.openaiQuotaReset.refreshCachePersistFailed')
     }
   } catch (e) {
-    if (props.account.id !== accountID) return
+    if (!current()) return
     error.value = extractErrorMessage(e)
   } finally {
-    if (props.account.id === accountID) loading.value = false
+    if (current()) loading.value = false
   }
 }
 
@@ -474,21 +481,22 @@ const openResetConfirm = () => {
 
 const confirmReset = async () => {
   showResetConfirm.value = false
-  if (resetting.value) return
+  if (resetting.value || loading.value || savingCredits.value) return
   if (!canReset.value) {
     error.value = t('admin.accounts.openaiQuotaReset.noCreditsAvailable')
     return
   }
   resetting.value = true
   const accountID = props.account.id
-  creditsCacheWarning.value = false
+  const request = ++generation
+  const current = () => request === generation && props.account.id === accountID
   error.value = null
   resetMessage.value = null
   resetWarning.value = null
   try {
     const result: OpenAIQuotaResetResult = await resetOpenAIQuota(accountID)
-    if (props.account.id !== accountID) return
-    updateCredits(result.quota ?? null)
+    if (!current()) return
+    hasLiveResult = true
     showResetCreditDetails.value = false
     if (result.cache_refreshed && result.quota) {
       data.value = result.quota
@@ -513,10 +521,10 @@ const confirmReset = async () => {
       })
     }
   } catch (e) {
-    if (props.account.id !== accountID) return
+    if (!current()) return
     error.value = extractErrorMessage(e)
   } finally {
-    if (props.account.id === accountID) resetting.value = false
+    if (current()) resetting.value = false
   }
 }
 
@@ -535,8 +543,15 @@ watch(
     resetting.value = false
     showResetConfirm.value = false
     showResetCreditDetails.value = false
-  }
+  },
+  { flush: 'sync' }
 )
+
+watch(() => readOpenAIOAuthResourceSnapshot(props.account, 'codex_reset_credit_snapshot'), () => {
+  if (hasLiveResult || loading.value || resetting.value) return
+  cachedData.value = readCachedResetCredits(props.account)
+  data.value = cachedData.value
+})
 
 watch(
   resetCreditExpirations,

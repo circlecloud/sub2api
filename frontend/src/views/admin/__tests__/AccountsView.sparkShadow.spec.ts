@@ -7,6 +7,12 @@ import ReAuthAccountModal from '@/components/admin/account/ReAuthAccountModal.vu
 import PlatformTypeBadge from '@/components/common/PlatformTypeBadge.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import HelpTooltip from '@/components/common/HelpTooltip.vue'
+import accountAPI from '@/api/admin/accounts'
+import { apiClient } from '@/api/client'
+import BulkEditAccountModal from '@/components/account/BulkEditAccountModal.vue'
+import AccountBulkActionsBar from '@/components/admin/account/AccountBulkActionsBar.vue'
+import AccountTableFilters from '@/components/admin/account/AccountTableFilters.vue'
+import Pagination from '@/components/common/Pagination.vue'
 
 // 外审 F2:AccountActionMenu emit 'create-spark-shadow',但 AccountsView 此前未监听,
 // 导致按钮点击无效。本测试通过真实组件引用 emit 该事件,断言父页面接线调用 API。
@@ -20,6 +26,11 @@ const {
   getAllGroups,
   duplicateAccount,
   createSparkShadow,
+  createExcelShadow,
+  revertProxyFallback,
+  recoverState,
+  bulkUpdate,
+  batchDelete,
   showSuccess,
   showError
 } = vi.hoisted(() => ({
@@ -32,6 +43,11 @@ const {
   getAllGroups: vi.fn(),
   duplicateAccount: vi.fn(),
   createSparkShadow: vi.fn(),
+  createExcelShadow: vi.fn(),
+  revertProxyFallback: vi.fn(),
+  recoverState: vi.fn(),
+  bulkUpdate: vi.fn(),
+  batchDelete: vi.fn(),
   showSuccess: vi.fn(),
   showError: vi.fn()
 }))
@@ -44,8 +60,14 @@ vi.mock('@/api/admin', () => ({
       listWithEtag,
       getBatchTodayStats,
       duplicate: duplicateAccount,
-      getUpstreamBillingProbeSettings: vi.fn().mockResolvedValue({ enabled: true, interval_minutes: 30 }),
+      getUpstreamBillingProbeSettings: async () => ({ enabled: true, interval_minutes: 30 }),
       createSparkShadow,
+      createExcelShadow,
+      revertProxyFallback,
+      recoverState,
+      bulkUpdate,
+      batchDelete,
+      checkMixedChannelRisk: async () => ({ has_risk: false }),
       delete: vi.fn(),
       batchClearError: vi.fn(),
       batchRefresh: vi.fn(),
@@ -106,9 +128,10 @@ const mountView = (realConfirmDialog = false) =>
         },
         DataTable: true,
         Pagination: true,
-        ConfirmDialog: true,
-        AccountTableActions: { template: '<div><slot name="beforeCreate" /><slot name="after" /></div>' },
-        AccountTableFilters: { template: '<div></div>' },
+        ConfirmDialog: !realConfirmDialog,
+        Teleport: true,
+        AccountTableActions: { template: '<div><slot name="beforeCreate" /><slot name="after" /><slot name="afterCreate" /></div>' },
+        AccountTableFilters: true,
         AccountBulkActionsBar: true,
         AccountActionMenu: true,
         ImportDataModal: true,
@@ -134,6 +157,30 @@ const mountView = (realConfirmDialog = false) =>
     }
   })
 
+const excelWrappers: ReturnType<typeof mountView>[] = []
+afterEach(() => {
+  for (const wrapper of excelWrappers.splice(0)) wrapper.unmount()
+})
+
+const openExcelDialog = async (realConfirmDialog = false, name = 'parent-acc') => {
+  const wrapper = mountView(realConfirmDialog)
+  excelWrappers.push(wrapper)
+  await flushPromises()
+  const callsBeforeCreate = listAccounts.mock.calls.length
+  const menu = wrapper.getComponent(AccountActionMenu)
+  menu.vm.$emit('create-excel-shadow', { id: 42, name })
+  await flushPromises()
+  const dialog = wrapper.findAllComponents(ConfirmDialog)
+    .find(candidate => candidate.props('title') === 'admin.accounts.createExcelShadow')!
+  expect(dialog.props('show')).toBe(true)
+  const submit = async () => {
+    if (realConfirmDialog) await dialog.get('button[aria-busy]').trigger('click')
+    else dialog.vm.$emit('confirm')
+    await flushPromises()
+  }
+  return { menu, dialog, callsBeforeCreate, submit }
+}
+
 describe('admin AccountsView — 外审 F2:spark 影子创建接线', () => {
   beforeEach(() => {
     localStorage.clear()
@@ -144,8 +191,15 @@ describe('admin AccountsView — 外审 F2:spark 影子创建接线', () => {
     vi.unstubAllGlobals()
   })
 
-  it('AccountActionMenu 的 duplicate 事件一键复制账号并刷新列表', async () => {
+  it('updates one Excel shadow after ordinary recovery and preserves its sibling', async () => {
+    const shadow = { id: 99, name: 'excel', platform: 'openai', type: 'oauth', status: 'active',
+      parent_account_id: 42, upstream_protocol: 'excel', quota_dimension: 'global',
+      rate_limit_reset_at: '2099-01-01T00:00:00Z' }
+    const sibling = { ...shadow, id: 100, name: 'excel sibling' }
+    const result = (items: unknown[]) => ({ items, total: 2, page: 1, page_size: 20, pages: 1 })
+    listAccounts.mockResolvedValue(result([shadow, sibling]))
     const wrapper = mountView()
+    excelWrappers.push(wrapper)
     await flushPromises()
 
     wrapper.findComponent(AccountActionMenu).vm.$emit('duplicate', { id: 42, name: 'parent-acc' })
@@ -211,6 +265,54 @@ describe('admin AccountsView — 外审 F2:spark 影子创建接线', () => {
     wrapper.unmount()
   })
 
+  it('Excel创建先确认再调用API，成功提示并刷新列表', async () => {
+    const { dialog, callsBeforeCreate, submit } = await openExcelDialog()
+    expect(dialog.props('message')).toContain('admin.accounts.createExcelShadowConfirm')
+    expect(dialog.text()).not.toContain('admin.accounts.excelIndependentProxyHint')
+    expect(dialog.text()).not.toContain('admin.accounts.openai.testMode')
+    expect(createExcelShadow).not.toHaveBeenCalled()
+    await submit()
+
+    expect(createExcelShadow).toHaveBeenCalledTimes(1)
+    expect(createExcelShadow).toHaveBeenCalledWith(42, { name: 'parent-acc (Excel)', proxy_id: 0 })
+    expect(createSparkShadow).not.toHaveBeenCalled()
+    expect(showSuccess).toHaveBeenCalledWith('admin.accounts.createExcelShadowSuccess')
+    expect(dialog.props('show')).toBe(false)
+    expect(listAccounts.mock.calls.length).toBeGreaterThan(callsBeforeCreate)
+  })
+
+  it('取消Excel创建后不调用API或刷新列表', async () => {
+    const { dialog, callsBeforeCreate } = await openExcelDialog()
+    dialog.vm.$emit('cancel')
+    await flushPromises()
+    expect(dialog.props('show')).toBe(false)
+    expect(createExcelShadow).not.toHaveBeenCalled()
+    expect(createSparkShadow).not.toHaveBeenCalled()
+    expect(listAccounts).toHaveBeenCalledTimes(callsBeforeCreate)
+  })
+
+  it.each([
+    ...[
+      { status: 400, reason: 'EXCEL_SHADOW_INVALID_PARENT', message: 'shadow requires an OpenAI OAuth parent account' },
+      { status: 400, reason: 'EXCEL_SHADOW_PARENT_IS_SHADOW', message: 'shadow parent must be a real account, not another shadow' },
+      { status: 409, reason: 'EXCEL_SHADOW_ALREADY_EXISTS', message: 'parent account already has a shadow account' },
+    ].map(error => ({ error: { ...error, code: error.status, metadata: undefined }, expected: error.message })),
+    { error: { status: 409, code: 409, reason: 'EXCEL_SHADOW_ALREADY_EXISTS', message: '' }, expected: 'EXCEL_SHADOW_ALREADY_EXISTS' },
+    { error: { status: 0, code: 'ERR_NETWORK', message: 'Network error. Please check your connection.' }, expected: 'Network error. Please check your connection.' },
+    { error: {}, expected: 'admin.accounts.createExcelShadowFailed' },
+    { error: null, expected: 'admin.accounts.createExcelShadowFailed' },
+  ])('Excel创建失败展示规范化或回退错误且保留确认框：$expected', async ({ error, expected }) => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    createExcelShadow.mockRejectedValueOnce(error)
+    const { dialog, callsBeforeCreate, submit } = await openExcelDialog()
+    await submit()
+    expect(showError).toHaveBeenCalledWith(expected)
+    expect(showSuccess).not.toHaveBeenCalled()
+    expect(dialog.props('show')).toBe(true)
+    expect(listAccounts).toHaveBeenCalledTimes(callsBeforeCreate)
+    consoleError.mockRestore()
+  })
+
   it('用户取消确认时不调用 API', async () => {
     const wrapper = mountView()
     await flushPromises()
@@ -229,8 +331,273 @@ describe('admin AccountsView — 外审 F2:spark 影子创建接线', () => {
   })
 })
 
+describe('admin AccountsView — Excel独立代理创建', () => {
+  beforeEach(() => { localStorage.clear(); resetAccountsViewMocks() })
+  const proxyList = [{ id: 9, name: 'pool', protocol: 'pool' }, { id: 11, name: 'fixed', protocol: 'http' }]
+  const selector = (dialog: Awaited<ReturnType<typeof openExcelDialog>>['dialog']) => dialog.getComponent({ name: 'ProxySelector' })
+
+  it.each([null, 11, 9])('creates once using the local proxy selection %s', async proxyId => {
+    getAllProxiesWithCount.mockResolvedValue(proxyList)
+    getAllProxies.mockResolvedValue(proxyList)
+    const { menu, dialog, submit } = await openExcelDialog(true)
+    menu.vm.$emit('create-excel-shadow', { id: 42, name: 'parent-acc', proxy_id: 11, proxy_pool_config: { count: 8, concurrency: 8 } })
+    await flushPromises()
+    expect(selector(dialog).props('modelValue')).toBeNull()
+    selector(dialog).vm.$emit('update:modelValue', proxyId)
+    await flushPromises()
+    if (proxyId === 9) {
+      expect((dialog.get('[data-testid="excel-create-pool-count"]').element as HTMLInputElement).value).toBe('1')
+      expect((dialog.get('[data-testid="excel-create-pool-concurrency"]').element as HTMLInputElement).value).toBe('0')
+    }
+    await submit()
+    expect(createExcelShadow).toHaveBeenCalledTimes(1)
+    expect(createExcelShadow).toHaveBeenCalledWith(42, { name: 'parent-acc (Excel)', proxy_id: proxyId ?? 0,
+      ...(proxyId === 9 ? { proxy_pool_config: { count: 1, concurrency: 0 } } : {}) })
+  })
+
+  it('preserves failed pool drafts, clamps values, and resets drafts when reopened', async () => {
+    getAllProxiesWithCount.mockResolvedValue(proxyList)
+    getAllProxies.mockResolvedValue(proxyList)
+    createExcelShadow.mockRejectedValueOnce(new Error('retry'))
+    const { menu, dialog, submit } = await openExcelDialog(true)
+    selector(dialog).vm.$emit('update:modelValue', 9)
+    await flushPromises()
+    await dialog.get('[data-testid="excel-create-pool-count"]').setValue(0)
+    await dialog.get('[data-testid="excel-create-pool-concurrency"]').setValue(999)
+    await submit()
+    expect(dialog.props('show')).toBe(true)
+    expect(selector(dialog).props('modelValue')).toBe(9)
+    expect((dialog.get('[data-testid="excel-create-pool-count"]').element as HTMLInputElement).value).toBe('0')
+    expect((dialog.get('[data-testid="excel-create-pool-concurrency"]').element as HTMLInputElement).value).toBe('256')
+    await submit()
+    expect(createExcelShadow).toHaveBeenNthCalledWith(2, 42, { name: 'parent-acc (Excel)', proxy_id: 9, proxy_pool_config: { count: 0, concurrency: 256 } })
+    menu.vm.$emit('create-excel-shadow', { id: 42, name: 'parent-acc', proxy_id: 11 })
+    await flushPromises()
+    expect(selector(dialog).props('modelValue')).toBeNull()
+    selector(dialog).vm.$emit('update:modelValue', 9)
+    await flushPromises()
+    expect((dialog.get('[data-testid="excel-create-pool-count"]').element as HTMLInputElement).value).toBe('1')
+    selector(dialog).vm.$emit('update:modelValue', 11)
+    await flushPromises()
+    await submit()
+    expect(createExcelShadow).toHaveBeenLastCalledWith(42, { name: 'parent-acc (Excel)', proxy_id: 11 })
+  })
+})
+
+describe('admin AccountsView — Excel创建并发与真实确认框', () => {
+  const deferred = () => {
+    let resolve!: () => void
+    let reject!: (error: unknown) => void
+    const promise = new Promise<void>((resolvePromise, rejectPromise) => {
+      resolve = resolvePromise
+      reject = rejectPromise
+    })
+    return { promise, resolve, reject }
+  }
+
+  beforeEach(() => {
+    localStorage.clear()
+    resetAccountsViewMocks()
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  })
+
+  it('同一渲染周期双击确认只发一次请求，pending持续禁用且不接受重复事件', async () => {
+    const request = deferred()
+    createExcelShadow.mockReturnValueOnce(request.promise)
+    const { dialog } = await openExcelDialog(true, 'parent-a')
+    const confirm = dialog.get<HTMLButtonElement>('button[aria-busy]')
+
+    // 两次真实点击之间不让 Vue 刷新 loading，验证父组件同步防重入。
+    confirm.element.click()
+    confirm.element.click()
+    expect(createExcelShadow).toHaveBeenCalledTimes(1)
+    await flushPromises()
+
+    expect(dialog.props('loading')).toBe(true)
+    expect(dialog.props('disabled')).toBe(true)
+    // 查询本次渲染的按钮，避免持有弹窗更新前的 DOM 引用。
+    const pendingConfirm = dialog.get<HTMLButtonElement>('button[aria-busy]')
+    expect(pendingConfirm.element.disabled).toBe(true)
+    expect(pendingConfirm.attributes('aria-busy')).toBe('true')
+    pendingConfirm.element.click()
+    dialog.vm.$emit('confirm')
+    await flushPromises()
+    expect(createExcelShadow).toHaveBeenCalledTimes(1)
+
+    request.resolve()
+    await flushPromises()
+    expect(dialog.props('show')).toBe(false)
+    expect(dialog.props('loading')).toBe(false)
+    expect(showSuccess).toHaveBeenCalledTimes(1)
+    expect(showError).not.toHaveBeenCalled()
+  })
+
+  it('失败后释放loading并保留目标，允许重试且重试期间仍防重复', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const first = deferred()
+    const retry = deferred()
+    createExcelShadow.mockReturnValueOnce(first.promise).mockReturnValueOnce(retry.promise)
+    const { dialog, submit } = await openExcelDialog(true, 'parent-a')
+    await submit()
+    expect(dialog.props('loading')).toBe(true)
+
+    first.reject({ status: 409, message: 'parent already has a shadow' })
+    await flushPromises()
+    expect(showError).toHaveBeenCalledWith('parent already has a shadow')
+    expect(dialog.props('show')).toBe(true)
+    expect(dialog.props('loading')).toBe(false)
+    expect(dialog.props('disabled')).toBe(false)
+    expect(dialog.find('button[aria-label="Close modal"]').exists()).toBe(true)
+    const retryConfirm = dialog.get<HTMLButtonElement>('button[aria-busy]')
+    expect(retryConfirm.element.disabled).toBe(false)
+    expect(retryConfirm.attributes('aria-busy')).toBe('false')
+    expect(dialog.get<HTMLButtonElement>('.modal-footer button').element.disabled).toBe(false)
+
+    retryConfirm.element.click()
+    retryConfirm.element.click()
+    await flushPromises()
+    expect(createExcelShadow).toHaveBeenCalledTimes(2)
+    expect(createExcelShadow).toHaveBeenNthCalledWith(2, 42, { name: 'parent-a (Excel)', proxy_id: 0 })
+    expect(dialog.props('loading')).toBe(true)
+    retry.resolve()
+    await flushPromises()
+    expect(dialog.props('show')).toBe(false)
+    expect(dialog.props('loading')).toBe(false)
+    expect(showSuccess).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['cancel', 'escape', 'overlay', 'cancel-event'])(
+    'pending沿用ConfirmDialog关闭锁定约定：%s', async (action) => {
+      const request = deferred()
+      createExcelShadow.mockReturnValueOnce(request.promise)
+      const { dialog, submit } = await openExcelDialog(true, 'parent-a')
+      await submit()
+      expect(dialog.get<HTMLButtonElement>('.modal-footer button').element.disabled).toBe(true)
+      expect(dialog.find('button[aria-label="Close modal"]').exists()).toBe(false)
+
+      if (action === 'cancel') {
+        dialog.get<HTMLButtonElement>('.modal-footer button').element.click()
+      } else if (action === 'escape') {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+      } else if (action === 'overlay') {
+        await dialog.get('.modal-overlay').trigger('click')
+      } else {
+        // 即使绕过子组件直接发事件，父级也保持同一关闭约定。
+        dialog.vm.$emit('cancel')
+      }
+      await flushPromises()
+      expect(dialog.props('show')).toBe(true)
+      expect(dialog.props('loading')).toBe(true)
+      expect(createExcelShadow).toHaveBeenCalledTimes(1)
+      request.resolve()
+      await flushPromises()
+      expect(dialog.props('show')).toBe(false)
+    },
+  )
+
+  it('A请求未完成时切换、取消再打开B，A成功不清理B的目标或弹窗', async () => {
+    const requestA = deferred()
+    createExcelShadow.mockReturnValueOnce(requestA.promise)
+    const { menu, dialog, submit } = await openExcelDialog(true, 'parent-a')
+    await submit()
+
+    menu.vm.$emit('create-excel-shadow', { id: 43, name: 'parent-b' })
+    await flushPromises()
+    expect(dialog.props('loading')).toBe(false)
+    await dialog.get('.modal-footer button').trigger('click')
+    expect(dialog.props('show')).toBe(false)
+    menu.vm.$emit('create-excel-shadow', { id: 43, name: 'parent-b' })
+    await flushPromises()
+
+    requestA.resolve()
+    await flushPromises()
+    expect(dialog.props('show')).toBe(true)
+    expect(dialog.props('loading')).toBe(false)
+    await submit()
+    expect(createExcelShadow).toHaveBeenNthCalledWith(2, 43, { name: 'parent-b (Excel)', proxy_id: 0 })
+    expect(dialog.props('show')).toBe(false)
+  })
+
+  it.each(['success', 'failure'])('A异步%s不释放B的pending或关闭B弹窗', async (outcome) => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const requestA = deferred()
+    const requestB = deferred()
+    createExcelShadow.mockReturnValueOnce(requestA.promise).mockReturnValueOnce(requestB.promise)
+    const { menu, dialog, submit } = await openExcelDialog(true, 'parent-a')
+    await submit()
+    menu.vm.$emit('create-excel-shadow', { id: 43, name: 'parent-b' })
+    await flushPromises()
+    await submit()
+    expect(createExcelShadow).toHaveBeenCalledTimes(2)
+
+    if (outcome === 'success') requestA.resolve()
+    else requestA.reject(new Error('A failed'))
+    await flushPromises()
+    expect(dialog.props('show')).toBe(true)
+    expect(dialog.props('loading')).toBe(true)
+    expect(dialog.get<HTMLButtonElement>('button[aria-busy]').element.disabled).toBe(true)
+    dialog.vm.$emit('confirm')
+    await flushPromises()
+    expect(createExcelShadow).toHaveBeenCalledTimes(2)
+
+    requestB.resolve()
+    await flushPromises()
+    expect(dialog.props('show')).toBe(false)
+    expect(dialog.props('loading')).toBe(false)
+  })
+
+  it('同账号的新弹窗会话复用pending锁，旧请求完成不关闭新会话', async () => {
+    const request = deferred()
+    createExcelShadow.mockReturnValueOnce(request.promise)
+    const { menu, dialog, submit } = await openExcelDialog(true, 'parent-a')
+    await submit()
+    menu.vm.$emit('create-excel-shadow', { id: 43, name: 'parent-b' })
+    await flushPromises()
+    await dialog.get('.modal-footer button').trigger('click')
+    menu.vm.$emit('create-excel-shadow', { id: 42, name: 'parent-a' })
+    await flushPromises()
+    expect(dialog.props('loading')).toBe(true)
+    dialog.vm.$emit('confirm')
+    expect(createExcelShadow).toHaveBeenCalledTimes(1)
+
+    request.resolve()
+    await flushPromises()
+    expect(dialog.props('show')).toBe(true)
+    expect(dialog.props('loading')).toBe(false)
+    await dialog.get('.modal-footer button').trigger('click')
+    expect(dialog.props('show')).toBe(false)
+  })
+})
+
+describe('admin accounts API — 影子协议契约', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('createExcelShadow通过默认导出复用shadow端点并固定Excel类型', async () => {
+    const shadow = { id: 1000, parent_account_id: 42, quota_dimension: 'global', upstream_protocol: 'excel' }
+    const post = vi.spyOn(apiClient, 'post').mockResolvedValueOnce({ data: shadow })
+    const result = await accountAPI.createExcelShadow(42, { name: 'parent (Excel)', group_ids: [3], shadow_type: 'spark' })
+    expect(post).toHaveBeenCalledTimes(1)
+    expect(post).toHaveBeenCalledWith('/admin/accounts/42/shadow', { name: 'parent (Excel)', group_ids: [3], shadow_type: 'excel' })
+    expect(result).toBe(shadow)
+  })
+
+  it('createSparkShadow保留省略shadow_type的原有载荷', async () => {
+    const shadow = { id: 999, parent_account_id: 42, quota_dimension: 'spark', upstream_protocol: 'default' }
+    const post = vi.spyOn(apiClient, 'post').mockResolvedValueOnce({ data: shadow })
+    const result = await accountAPI.createSparkShadow(42, { name: 'parent (Spark)' })
+    expect(post).toHaveBeenCalledWith('/admin/accounts/42/shadow', { name: 'parent (Spark)' })
+    expect(result).toBe(shadow)
+  })
+})
+
 // 账号行展示
-const mountViewWithRow = () =>
+const mountViewWithRow = (realBulkEdit = false) =>
   mount(AccountsView, {
     global: {
       stubs: {
@@ -243,7 +610,9 @@ const mountViewWithRow = () =>
           name: 'DataTableStub',
           props: ['data', 'columns', 'loading'],
           template: `<div>
-            <div v-for="(row, idx) in (data || [])" :key="idx">
+            <div data-testid="select-page"><slot name="header-select" /></div>
+            <div v-for="(row, idx) in (data || [])" :key="idx" :data-account-id="row.id">
+              <slot name="cell-select" :row="row" />
               <slot name="cell-name" :row="row" :value="row.name" />
               <slot name="cell-platform_type" :row="row" />
               <slot name="cell-proxy" :row="row" :value="row.proxy" />
@@ -252,8 +621,8 @@ const mountViewWithRow = () =>
         },
         Pagination: true,
         ConfirmDialog: true,
-        AccountTableActions: { template: '<div><slot name="beforeCreate" /><slot name="after" /></div>' },
-        AccountTableFilters: { template: '<div></div>' },
+        AccountTableActions: { template: '<div><slot name="beforeCreate" /><slot name="after" /><slot name="afterCreate" /></div>' },
+        AccountTableFilters: true,
         AccountBulkActionsBar: true,
         AccountActionMenu: true,
         ImportDataModal: true,
@@ -267,7 +636,11 @@ const mountViewWithRow = () =>
         TLSFingerprintProfilesModal: true,
         CreateAccountModal: true,
         EditAccountModal: true,
-        BulkEditAccountModal: true,
+        BulkEditAccountModal: !realBulkEdit,
+        BaseDialog: { template: '<div><slot /><slot name="footer" /></div>' },
+        ProxySelector: true,
+        GroupSelector: true,
+        Select: true,
         PlatformTypeBadge: true,
         AccountCapacityCell: true,
         AccountStatusIndicator: true,
@@ -279,17 +652,218 @@ const mountViewWithRow = () =>
     }
   })
 
+describe('admin AccountsView — shadow filters and selected creation', () => {
+  beforeEach(() => { localStorage.clear(); resetAccountsViewMocks() })
+
+  it('resets pagination when switching Excel to Spark and omits the category after reset', async () => {
+    vi.useFakeTimers()
+    listAccounts.mockResolvedValue({ items: [], total: 60, page: 1, page_size: 20, pages: 3 })
+    const wrapper = mountViewWithRow()
+    try {
+      await flushPromises()
+      const filters = wrapper.getComponent(AccountTableFilters)
+      filters.vm.$emit('update:filters', { shadow_type: 'excel' })
+      filters.vm.$emit('change')
+      await vi.advanceTimersByTimeAsync(500)
+      await flushPromises()
+      expect(listAccounts).toHaveBeenLastCalledWith(1, expect.any(Number), expect.objectContaining({ shadow_type: 'excel' }), expect.anything())
+      wrapper.getComponent(Pagination).vm.$emit('update:page', 3)
+      await flushPromises()
+      expect(listAccounts).toHaveBeenLastCalledWith(3, expect.any(Number), expect.objectContaining({ shadow_type: 'excel' }), expect.anything())
+      filters.vm.$emit('update:filters', { shadow_type: 'spark' })
+      filters.vm.$emit('change')
+      await vi.advanceTimersByTimeAsync(500)
+      await flushPromises()
+      expect(listAccounts).toHaveBeenLastCalledWith(1, expect.any(Number), expect.objectContaining({ shadow_type: 'spark' }), expect.anything())
+      await wrapper.get('[data-test="account-filter-reset"]').trigger('click')
+      await flushPromises()
+      expect(listAccounts.mock.calls.at(-1)?.[0]).toBe(1)
+      expect(listAccounts.mock.calls.at(-1)?.[2]).not.toHaveProperty('shadow_type')
+    } finally { wrapper.unmount(); vi.useRealTimers() }
+  })
+
+  it.each([null, 11, 9])('uses the shared Excel proxy confirmation for selected accounts: %s', async proxyId => {
+    const proxies = [{ id: 9, name: 'pool', protocol: 'pool' }, { id: 11, name: 'fixed', protocol: 'http' }]
+    getAllProxies.mockResolvedValue(proxies)
+    getAllProxiesWithCount.mockResolvedValue(proxies)
+    listAccounts.mockResolvedValue({ items: [{ id: 42, name: 'parent', platform: 'openai', type: 'oauth', parent_account_id: null, credentials: {} }], total: 1, page: 1, page_size: 20, pages: 1 })
+    const wrapper = mountView(true)
+    try {
+      await flushPromises()
+      const bar = wrapper.getComponent(AccountBulkActionsBar)
+      bar.vm.$emit('select-page')
+      bar.vm.$emit('create-excel-shadow')
+      await flushPromises()
+      const dialog = wrapper.findAllComponents(ConfirmDialog).find(component => component.props('title') === 'admin.accounts.createExcelShadow')!
+      dialog.getComponent({ name: 'ProxySelector' }).vm.$emit('update:modelValue', proxyId)
+      await flushPromises()
+      if (proxyId === 9) {
+        await dialog.get('[data-testid="excel-create-pool-count"]').setValue(0)
+        await dialog.get('[data-testid="excel-create-pool-concurrency"]').setValue(999)
+      }
+      const before = listAccounts.mock.calls.length
+      dialog.vm.$emit('confirm')
+      dialog.vm.$emit('confirm')
+      bar.vm.$emit('create-spark-shadow')
+      await flushPromises()
+      expect(createExcelShadow).toHaveBeenCalledTimes(1)
+      expect(createExcelShadow).toHaveBeenCalledWith(42, { name: 'parent (Excel)', proxy_id: proxyId ?? 0, ...(proxyId === 9 ? { proxy_pool_config: { count: 0, concurrency: 256 } } : {}) })
+      expect(createSparkShadow).not.toHaveBeenCalled()
+      expect(listAccounts.mock.calls.length).toBe(before + 1)
+    } finally { wrapper.unmount() }
+  })
+
+  it.each(['spark', 'excel'] as const)('freezes cross-page selection and refreshes once after selected %s creation', async kind => {
+    const parent = { id: 1, name: 'parent', platform: 'openai', type: 'oauth', parent_account_id: null, credentials: {} }
+    const web = { ...parent, id: 2, name: 'web', type: 'web' }
+    listAccounts.mockResolvedValue({ items: [parent], total: 2, page: 1, page_size: 1, pages: 2 })
+    const wrapper = mountViewWithRow()
+    try {
+      await flushPromises()
+      const bar = wrapper.getComponent(AccountBulkActionsBar)
+      bar.vm.$emit('select-page')
+      listAccounts.mockResolvedValue({ items: [web], total: 2, page: 2, page_size: 1, pages: 2 })
+      wrapper.getComponent(Pagination).vm.$emit('update:page', 2)
+      await flushPromises()
+      bar.vm.$emit('select-page')
+      bar.vm.$emit('select-page')
+      bar.vm.$emit(`create-${kind}-shadow`)
+      await flushPromises()
+      expect(bar.props('disabled')).toBe(true)
+      const dialog = wrapper.findAllComponents(ConfirmDialog).find(component => component.props('title') === `admin.accounts.create${kind === 'spark' ? 'Spark' : 'Excel'}Shadow`)!
+      expect(dialog.props('show')).toBe(true)
+      expect(dialog.props('message')).toBe('admin.accounts.bulkShadow.confirm')
+      expect(createSparkShadow).not.toHaveBeenCalled()
+      expect(createExcelShadow).not.toHaveBeenCalled()
+      bar.vm.$emit('clear-selected')
+      const before = listAccounts.mock.calls.length
+      dialog.vm.$emit('confirm')
+      dialog.vm.$emit('confirm')
+      await flushPromises()
+      if (kind === 'spark') {
+        expect(createSparkShadow).toHaveBeenCalledTimes(1)
+        expect(createSparkShadow).toHaveBeenCalledWith(1, { name: 'parent (Spark)' })
+      } else {
+        expect(createExcelShadow).toHaveBeenCalledTimes(2)
+        expect(createExcelShadow).toHaveBeenCalledWith(1, { name: 'parent (Excel)', proxy_id: 0 })
+        expect(createExcelShadow).toHaveBeenCalledWith(2, { name: 'web (Excel)', proxy_id: 0 })
+      }
+      expect(listAccounts.mock.calls.length).toBe(before + 1)
+      expect(dialog.props('show')).toBe(false)
+    } finally { wrapper.unmount() }
+  })
+})
+
+describe('admin AccountsView — 选择元数据与真实批量编辑集成', () => {
+  beforeEach(() => {
+    localStorage.clear()
+    resetAccountsViewMocks()
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  })
+
+  const parent = { id: 1, name: 'parent', platform: 'openai', type: 'oauth', parent_account_id: null } satisfies Partial<AccountListItem>
+  const excel = { id: 2, name: 'parent (Excel)', platform: 'openai', type: 'oauth', parent_account_id: 1, upstream_protocol: 'excel', quota_dimension: 'global' } satisfies Partial<AccountListItem>
+
+  it.each(['row', 'page', 'failed-current-page', 'failed-cross-page'])(
+    '真实选择Excel混选保留身份并限制批量提交：%s', async (selection) => {
+      const crossPage = selection === 'failed-cross-page'
+      listAccounts.mockResolvedValue({ items: crossPage ? [excel] : [parent, excel], total: 2, page: 1, page_size: crossPage ? 1 : 20, pages: crossPage ? 2 : 1 })
+      const wrapper = mountViewWithRow(true)
+      await flushPromises()
+
+      if (selection === 'page') {
+        await wrapper.get('[data-testid="select-page"] input').setValue(true)
+      } else {
+        await wrapper.get('[data-account-id="2"] input[type="checkbox"]').setValue(true)
+        if (crossPage) {
+          listAccounts.mockResolvedValue({ items: [parent], total: 2, page: 2, page_size: 1, pages: 2 })
+          wrapper.getComponent(Pagination).vm.$emit('update:page', 2)
+          await flushPromises()
+        }
+        await wrapper.get('[data-account-id="1"] input[type="checkbox"]').setValue(true)
+      }
+
+      const actions = wrapper.getComponent(AccountBulkActionsBar)
+      if (selection.startsWith('failed-')) {
+        vi.stubGlobal('confirm', vi.fn(() => true))
+        const reloadResult = { items: crossPage ? [parent] : [parent, excel], total: 2, page: crossPage ? 2 : 1, page_size: crossPage ? 1 : 20, pages: crossPage ? 2 : 1 }
+        let finishReload!: (value: typeof reloadResult) => void
+        listAccounts.mockImplementationOnce(() => new Promise<typeof reloadResult>(resolve => { finishReload = resolve }))
+        batchDelete.mockResolvedValueOnce({ success: 0, failed: 2, failed_ids: [1, 2] })
+        actions.vm.$emit('delete')
+        await flushPromises()
+        expect(batchDelete).toHaveBeenCalledWith(expect.arrayContaining([1, 2]))
+        expect(wrapper.getComponent(BulkEditAccountModal).props('selectedAccounts')).toEqual(expect.arrayContaining([
+          expect.objectContaining({ id: 2, parent_account_id: 1, upstream_protocol: 'excel' }),
+        ]))
+        finishReload(reloadResult)
+        await flushPromises()
+      }
+
+      actions.vm.$emit('edit-selected')
+      await flushPromises()
+      const modal = wrapper.getComponent(BulkEditAccountModal)
+      expect(modal.props('show')).toBe(true)
+      expect(modal.props('selectedAccounts')).toEqual(expect.arrayContaining([
+        expect.objectContaining({ id: 2, parent_account_id: 1, upstream_protocol: 'excel' }),
+        expect.objectContaining({ id: 1, parent_account_id: null }),
+      ]))
+      expect(modal.get('#bulk-edit-proxy-enabled').element.matches(':disabled')).toBe(false)
+      for (const [field, value] of [['concurrency', 5], ['load-factor', 3], ['rate-multiplier', 0]] as const) {
+        expect(modal.get(`#bulk-edit-${field}-enabled`).element.matches(':disabled')).toBe(false)
+        await modal.get(`#bulk-edit-${field}-enabled`).setValue(true)
+        await modal.get(`#bulk-edit-${field}`).setValue(value)
+      }
+      expect(modal.get('[data-testid="bulk-shadow-extra-settings"]').element.matches(':disabled')).toBe(true)
+      expect(modal.get('[data-testid="bulk-shadow-credential-settings"]').element.matches(':disabled')).toBe(true)
+      expect(modal.get('#bulk-edit-groups-enabled').element.matches(':disabled')).toBe(false)
+      expect(modal.get('#bulk-edit-status-enabled').element.matches(':disabled')).toBe(false)
+      expect(modal.get('#bulk-edit-priority-enabled').element.matches(':disabled')).toBe(false)
+      await modal.get('#bulk-edit-priority-enabled').setValue(true)
+      await modal.get('#bulk-edit-priority').setValue(7)
+      await modal.get('#bulk-edit-groups-enabled').setValue(true)
+      await modal.get('#bulk-edit-status-enabled').setValue(true)
+      await modal.get('form').trigger('submit')
+      await flushPromises()
+      expect(bulkUpdate).toHaveBeenCalledTimes(1)
+      expect(bulkUpdate).toHaveBeenCalledWith(expect.arrayContaining([1, 2]), { group_ids: [], status: 'active', priority: 7, concurrency: 5, load_factor: 3, rate_multiplier: 0 })
+      wrapper.unmount()
+    },
+  )
+
+  it('真实页面选择Spark缺省协议保留四项资源编辑但禁用凭据代理继承项', async () => {
+    listAccounts.mockResolvedValue({ items: [parent, { ...excel, name: 'parent (Spark)', quota_dimension: 'spark', upstream_protocol: undefined }], total: 2, page: 1, page_size: 20, pages: 1 })
+    const wrapper = mountViewWithRow(true)
+    await flushPromises()
+    wrapper.getComponent(AccountBulkActionsBar).vm.$emit('select-page')
+    await flushPromises()
+    wrapper.getComponent(AccountBulkActionsBar).vm.$emit('edit-selected')
+    await flushPromises()
+    const modal = wrapper.getComponent(BulkEditAccountModal)
+    expect(modal.props('selectedAccounts')).toEqual(expect.arrayContaining([expect.objectContaining({ id: 2, parent_account_id: 1, upstream_protocol: undefined })]))
+    expect(modal.get('#bulk-edit-proxy-enabled').element.matches(':disabled')).toBe(true)
+    expect(modal.get('[data-testid="bulk-shadow-extra-settings"]').element.matches(':disabled')).toBe(true)
+    expect(modal.get('[data-testid="bulk-shadow-credential-settings"]').element.matches(':disabled')).toBe(true)
+    for (const field of ['concurrency', 'load-factor', 'priority', 'rate-multiplier']) {
+      expect(modal.get(`#bulk-edit-${field}-enabled`).element.matches(':disabled')).toBe(false)
+    }
+    await modal.get('#bulk-edit-concurrency-enabled').setValue(true)
+    await modal.get('#bulk-edit-concurrency').setValue(5)
+    await modal.get('form').trigger('submit')
+    await flushPromises()
+    expect(bulkUpdate).toHaveBeenCalledWith([1, 2], { concurrency: 5 })
+    wrapper.unmount()
+  })
+})
+
 describe('admin AccountsView — 账号行展示', () => {
   beforeEach(() => {
     localStorage.clear()
-    for (const fn of [listAccounts, listWithEtag, getBatchTodayStats, getAllProxies, getAllGroups, duplicateAccount, createSparkShadow, showSuccess, showError]) {
-      fn.mockReset()
-    }
-    listWithEtag.mockResolvedValue({ notModified: true, etag: null, data: null })
-    getBatchTodayStats.mockResolvedValue({ stats: {} })
-    getAllProxies.mockResolvedValue([])
-    getAllGroups.mockResolvedValue([])
-    vi.stubGlobal('confirm', vi.fn(() => true))
+    resetAccountsViewMocks()
   })
 
   afterEach(() => {
@@ -354,6 +928,49 @@ describe('admin AccountsView — 账号行展示', () => {
     expect(badge.props('privacyMode')).toBe('false')
     expect(badge.props('subscriptionExpiresAt')).toBe('2027-01-01T00:00:00Z')
 
+    wrapper.unmount()
+  })
+
+  it('Excel影子展示协议徽标与母账号信息并保留父账号信息回退', async () => {
+    listAccounts.mockResolvedValue({
+      items: [{
+        id: 1000, name: 'parent (Excel)', platform: 'openai', type: 'oauth',
+        parent_account_id: 42, quota_dimension: 'global', upstream_protocol: 'excel',
+        parent_email: 'parent@example.com', parent_plan_type: 'plus', parent_privacy_mode: 'false',
+        parent_subscription_expires_at: '2027-01-01T00:00:00Z',
+      }],
+      total: 1, page: 1, page_size: 20, pages: 1,
+    })
+    const wrapper = mountViewWithRow()
+    await flushPromises()
+    expect(wrapper.text()).toContain('admin.accounts.parentAccount: #42')
+    expect(wrapper.text()).not.toContain('admin.accounts.shadowInheritedSettings')
+    expect(wrapper.text()).toContain('parent@example.com')
+    const badge = wrapper.findComponent(PlatformTypeBadge)
+    expect(badge.props('upstreamProtocol')).toBe('excel')
+    expect(badge.props('planType')).toBe('plus')
+    expect(badge.props('privacyMode')).toBe('false')
+    expect(badge.props('subscriptionExpiresAt')).toBe('2027-01-01T00:00:00Z')
+    expect(badge.attributes('upstream_protocol')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it.each([undefined, 'default'] as const)('Spark和普通账号在协议为%s时不传递Excel协议也不展示资源继承说明', async (upstream_protocol) => {
+    listAccounts.mockResolvedValue({
+      items: [
+        { id: 1, name: 'parent', platform: 'openai', type: 'oauth', quota_dimension: 'global', upstream_protocol },
+        { id: 2, name: 'parent (Spark)', platform: 'openai', type: 'oauth', parent_account_id: 1, quota_dimension: 'spark', upstream_protocol },
+      ],
+      total: 2, page: 1, page_size: 20, pages: 1,
+    })
+    const wrapper = mountViewWithRow()
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('admin.accounts.excelShadow')
+    expect(wrapper.text()).not.toContain('admin.accounts.shadowInheritedSettings')
+    expect(
+      wrapper.findAllComponents(PlatformTypeBadge).map((badge) => badge.props('upstreamProtocol'))
+    ).not.toContain('excel')
+    expect(wrapper.text()).toContain('admin.accounts.parentAccount: #1')
     wrapper.unmount()
   })
 
@@ -639,6 +1256,41 @@ describe('admin AccountsView — 账号行展示', () => {
       undefined,
     ])
     wrapper.unmount()
+  })
+
+  it('周期刷新同步父凭据异常与恢复，并保留影子自身状态', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    localStorage.setItem('account-auto-refresh', JSON.stringify({ enabled: true, interval_seconds: 5 }))
+    const credentialStatus = { source_account_id: 42, resolved: true, needs_reauth: false, usable: true, expires_at: '2027-01-01T00:00:00Z' }
+    const shadow = {
+      id: 214, name: 'excel', platform: 'openai', type: 'oauth',
+      parent_account_id: 42, upstream_protocol: 'excel', status: 'active', schedulable: true,
+      updated_at: '2026-11-07T00:00:00Z', parent_credential_status: credentialStatus,
+    }
+    const page = (account: typeof shadow) => ({ items: [account], total: 1, page: 1, page_size: 20, pages: 1 })
+    listAccounts.mockResolvedValue(page(shadow))
+    listWithEtag
+      .mockResolvedValueOnce({ notModified: false, etag: 'parent-unavailable', data: page({ ...shadow, parent_credential_status: { ...credentialStatus, usable: false } }) })
+      .mockResolvedValueOnce({ notModified: false, etag: 'parent-recovered', data: page(shadow) })
+    const wrapper = mountViewWithRow()
+    try {
+      await flushPromises()
+      const currentRow = () => wrapper.getComponent({ name: 'DataTableStub' }).props('data')[0]
+      expect(currentRow().parent_credential_status).toEqual(credentialStatus)
+      await vi.advanceTimersByTimeAsync(6000)
+      await flushPromises()
+      expect(currentRow().parent_credential_status.usable).toBe(false)
+      expect(currentRow().parent_credential_status.needs_reauth).toBe(false)
+      expect(currentRow()).toMatchObject({ status: 'active', schedulable: true, updated_at: shadow.updated_at })
+      await vi.advanceTimersByTimeAsync(6000)
+      await flushPromises()
+      expect(listWithEtag).toHaveBeenCalledTimes(2)
+      expect(currentRow().parent_credential_status).toEqual(credentialStatus)
+      expect(currentRow()).toMatchObject({ status: 'active', schedulable: true, updated_at: shadow.updated_at })
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('replaces a Grok row when auto refresh returns a changed canonical usage snapshot', async () => {

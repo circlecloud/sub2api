@@ -81,6 +81,21 @@ describe('ProxySelector', () => {
     vi.unstubAllGlobals()
   })
 
+  it('preserves an unresolved proxy ID until the proxy list becomes available', async () => {
+    const wrapper = mount(ProxySelector, { props: { modelValue: 91, proxies: [] }, global: { stubs: { Icon: true } } })
+    expect(wrapper.text()).toContain('admin.accounts.unresolvedProxy')
+    expect(wrapper.text()).not.toContain('admin.accounts.noProxy')
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+    await wrapper.setProps({ proxies: [{ id: 91, name: 'Recovered pool', protocol: 'pool', host: '', port: 0 } as any] })
+    expect(wrapper.text()).toContain('Recovered pool')
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+    await wrapper.setProps({ proxies: [] })
+    expect(wrapper.text()).toContain('admin.accounts.unresolvedProxy')
+    await wrapper.setProps({ modelValue: null })
+    expect(wrapper.text()).toContain('admin.accounts.noProxy')
+    wrapper.unmount()
+  })
+
   it('uses pool member count for pool proxy labels', async () => {
     const PoolHost = defineComponent({
       components: { ProxySelector },

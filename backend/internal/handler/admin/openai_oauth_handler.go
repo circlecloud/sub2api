@@ -336,8 +336,17 @@ func (h *OpenAIOAuthHandler) RefreshAccountToken(c *gin.Context) {
 		return
 	}
 
+	responseAccount := account
+	if account.IsBasispointsExcelShadow() {
+		account, err = excelCredentialOwner(c.Request.Context(), h.adminService, account)
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		accountID = account.ID
+	}
 	// Only refresh OAuth-based accounts
-	if !account.IsOAuth() {
+	if !account.IsOAuth() && !service.IsOpenAIWebAccount(account) {
 		response.BadRequest(c, "Cannot refresh non-OAuth account credentials")
 		return
 	}
@@ -375,6 +384,9 @@ func (h *OpenAIOAuthHandler) RefreshAccountToken(c *gin.Context) {
 		return
 	}
 
+	if responseAccount.IsBasispointsExcelShadow() {
+		updatedAccount = responseAccount
+	}
 	response.Success(c, dto.AccountFromService(updatedAccount))
 }
 
@@ -666,27 +678,28 @@ func (h *OpenAIOAuthHandler) RefreshQuota(c *gin.Context) {
 			refreshResponse.CreditsCachePersisted = true
 		}
 	}
-	// A failed snapshot write leaves the previous cache intact — report it as a
-	// partial success instead of discarding the usage payload we just fetched,
-	// which would leave the card without a credit count at all.
-	if err := h.quotaService.CacheResetCreditsSnapshot(c.Request.Context(), accountID, usage.RateLimitResetCredits); err != nil {
-		slog.Warn("openai_quota_reset_credit_cache_persist_failed", "account_id", accountID, "error", err)
-		response.Success(c, refreshResponse)
-		return
+	cacheErr := h.quotaService.CacheResetCreditsSnapshot(c.Request.Context(), accountID, usage.RateLimitResetCredits)
+	// Snapshot failures are partial success: never discard a valid upstream read.
+	if cacheErr != nil {
+		slog.Warn("openai_quota_reset_credit_cache_persist_failed", "account_id", accountID, "error", cacheErr)
+	} else {
+		refreshResponse.CachePersisted = true
 	}
-	refreshResponse.CachePersisted = true
 	response.Success(c, refreshResponse)
 }
 
 // CreateShadowRequest is the request body for CreateShadow.
 type CreateShadowRequest struct {
-	Name        string  `json:"name"`
-	Priority    int     `json:"priority"`
-	Concurrency int     `json:"concurrency"`
-	GroupIDs    []int64 `json:"group_ids"`
+	ShadowType      string                          `json:"shadow_type"`
+	Name            string                          `json:"name"`
+	Priority        int                             `json:"priority"`
+	Concurrency     int                             `json:"concurrency"`
+	GroupIDs        []int64                         `json:"group_ids"`
+	ProxyID         *int64                          `json:"proxy_id"`
+	ProxyPoolConfig *service.AccountProxyPoolConfig `json:"proxy_pool_config"`
 }
 
-// CreateShadow creates a spark-dimension shadow account for a parent OpenAI OAuth account.
+// CreateShadow creates a Spark or Excel shadow for an OpenAI OAuth parent account.
 // POST /api/v1/admin/accounts/:id/shadow
 func (h *OpenAIOAuthHandler) CreateShadow(c *gin.Context) {
 	parentID, err := strconv.ParseInt(c.Param("id"), 10, 64)
@@ -702,10 +715,13 @@ func (h *OpenAIOAuthHandler) CreateShadow(c *gin.Context) {
 	}
 
 	shadow, err := h.adminService.CreateShadow(c.Request.Context(), parentID, service.ShadowOptions{
-		Name:        req.Name,
-		Priority:    req.Priority,
-		Concurrency: req.Concurrency,
-		GroupIDs:    req.GroupIDs,
+		ShadowType:      req.ShadowType,
+		Name:            req.Name,
+		Priority:        req.Priority,
+		Concurrency:     req.Concurrency,
+		GroupIDs:        req.GroupIDs,
+		ProxyID:         req.ProxyID,
+		ProxyPoolConfig: req.ProxyPoolConfig,
 	})
 	if err != nil {
 		response.ErrorFrom(c, err)
@@ -759,7 +775,24 @@ func (h *OpenAIOAuthHandler) ResetQuota(c *gin.Context) {
 	resetResponse.AccountStateRecovered = postResult.AccountStateRecovered
 	resetResponse.WarningCode = postResult.WarningCode
 	if postResult.Account != nil {
-		resetResponse.Account = dto.AccountFromService(postResult.Account)
+		account := postResult.Account
+		if account.IsBasispointsExcelShadow() {
+			parent, projectionErr := excelCredentialOwner(postCtx, h.adminService, account)
+			if projectionErr == nil {
+				account, projectionErr = service.ComposeExcelShadowRuntimeAccount(account, parent)
+			}
+			if projectionErr != nil {
+				// The credit is already spent. Keep the successful reset response,
+				// but never present the shadow's stored Extra as refreshed resources.
+				account = nil
+				if resetResponse.WarningCode == "" {
+					resetResponse.WarningCode = service.OpenAIQuotaResetWarningAccountRefreshFailed
+				}
+			}
+		}
+		if account != nil {
+			resetResponse.Account = dto.AccountFromService(account)
+		}
 	}
 	if adminaccess.RestrictedFromContext(c.Request.Context()) != nil {
 		if h.scopedOpenAIHasPermission(c, accountID, "openai.quota.read", true) {
