@@ -3,6 +3,18 @@ import { enableAutoUnmount, mount } from '@vue/test-utils'
 import type { PaymentOrder } from '@/types/payment'
 import AdminRefundDialog from '../AdminRefundDialog.vue'
 
+const { refundOrder, showSuccess, showError } = vi.hoisted(() => ({
+  refundOrder: vi.fn(),
+  showSuccess: vi.fn(),
+  showError: vi.fn(),
+}))
+
+vi.mock('@/api/admin/payment', () => ({
+  adminPaymentAPI: { refundOrder },
+}))
+vi.mock('@/stores/app', () => ({
+  useAppStore: () => ({ showSuccess, showError }),
+}))
 vi.mock('vue-i18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }))
 enableAutoUnmount(afterEach)
 

@@ -180,12 +180,48 @@ func (s *PaymentConfigService) countPendingOrdersByPlan(ctx context.Context, pla
 }
 
 var validProviderKeys = map[string]bool{
-	payment.TypeEasyPay: true, payment.TypeAlipay: true, payment.TypeWxpay: true, payment.TypeStripe: true, payment.TypeAirwallex: true,
+	payment.TypeEasyPay:   true,
+	payment.TypeAlipay:    true,
+	payment.TypeWxpay:     true,
+	payment.TypeStripe:    true,
+	payment.TypeAirwallex: true,
+	payment.TypeMiaoPay:   true,
+}
+
+func providerSupportsRefunds(providerKey string) bool {
+	switch strings.TrimSpace(providerKey) {
+	case "":
+		return false
+	default:
+		return true
+	}
+}
+
+func providerSupportsUserRefunds(providerKey string) bool {
+	switch strings.TrimSpace(providerKey) {
+	case payment.TypeMiaoPay:
+		return false
+	default:
+		return true
+	}
+}
+
+func validateProviderRefundSettings(providerKey string, refundEnabled, allowUserRefund bool) error {
+	if strings.TrimSpace(providerKey) == payment.TypeMiaoPay && allowUserRefund {
+		return infraerrors.BadRequest("REFUND_UNSUPPORTED", fmt.Sprintf("provider %s does not support user refunds", providerKey))
+	}
+	if !providerSupportsRefunds(providerKey) && (refundEnabled || allowUserRefund) {
+		return infraerrors.BadRequest("REFUND_UNSUPPORTED", fmt.Sprintf("provider %s does not support refunds", providerKey))
+	}
+	return nil
 }
 
 func (s *PaymentConfigService) CreateProviderInstance(ctx context.Context, req CreateProviderInstanceRequest) (*dbent.PaymentProviderInstance, error) {
 	typesStr := joinTypes(req.SupportedTypes)
 	if err := validateProviderRequest(req.ProviderKey, req.Name, typesStr); err != nil {
+		return nil, err
+	}
+	if err := validateProviderRefundSettings(req.ProviderKey, req.RefundEnabled, req.AllowUserRefund); err != nil {
 		return nil, err
 	}
 	if req.ProviderKey == payment.TypeEasyPay {
@@ -314,6 +350,20 @@ func (s *PaymentConfigService) UpdateProviderInstance(ctx context.Context, id in
 	nextSupportedTypes := current.SupportedTypes
 	if req.SupportedTypes != nil {
 		nextSupportedTypes = joinTypes(req.SupportedTypes)
+	}
+	nextRefundEnabled := current.RefundEnabled
+	if req.RefundEnabled != nil {
+		nextRefundEnabled = *req.RefundEnabled
+	}
+	nextAllowUserRefund := current.AllowUserRefund
+	if req.AllowUserRefund != nil {
+		nextAllowUserRefund = *req.AllowUserRefund
+	}
+	if !nextRefundEnabled {
+		nextAllowUserRefund = false
+	}
+	if err := validateProviderRefundSettings(current.ProviderKey, nextRefundEnabled, nextAllowUserRefund); err != nil {
+		return nil, err
 	}
 	if err := s.validateVisibleMethodEnablementConflicts(ctx, id, current.ProviderKey, nextSupportedTypes, nextEnabled); err != nil {
 		return nil, err
@@ -458,12 +508,15 @@ func (s *PaymentConfigService) GetUserRefundEligibleInstanceIDs(ctx context.Cont
 		Where(
 			paymentproviderinstance.RefundEnabledEQ(true),
 			paymentproviderinstance.AllowUserRefundEQ(true),
-		).Select(paymentproviderinstance.FieldID).All(ctx)
+		).Select(paymentproviderinstance.FieldID, paymentproviderinstance.FieldProviderKey).All(ctx)
 	if err != nil {
 		return nil, err
 	}
 	ids := make([]string, 0, len(instances))
 	for _, inst := range instances {
+		if !providerSupportsUserRefunds(inst.ProviderKey) {
+			continue
+		}
 		ids = append(ids, strconv.FormatInt(int64(inst.ID), 10))
 	}
 	return ids, nil

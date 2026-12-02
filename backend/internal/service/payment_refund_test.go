@@ -117,7 +117,7 @@ func TestPrepareRefundRejectsLegacyGuessedProviderInstance(t *testing.T) {
 		entClient: client,
 	}
 
-	plan, result, err := svc.PrepareRefund(ctx, order.ID, 0, "", false, false)
+	plan, result, err := svc.PrepareRefund(ctx, order.ID, 0, "", false, false, "")
 	require.Nil(t, plan)
 	require.Nil(t, result)
 	require.Error(t, err)
@@ -169,6 +169,7 @@ func TestExecuteRefundUsesActualAvailableBalanceDeduction(t *testing.T) {
 		SetUsername("refund-execute-clamp").
 		Save(ctx)
 	require.NoError(t, err)
+
 	order, err := client.PaymentOrder.Create().
 		SetUserID(user.ID).
 		SetUserEmail(user.Email).
@@ -276,7 +277,7 @@ func TestExecuteEasyPayRefundSuccessCode(t *testing.T) {
 					"refundSuccessCode": tc.configuredCode,
 				},
 			}}
-			plan, early, err := svc.PrepareRefund(ctx, order.ID, tc.amount, "protocol regression", false, true)
+			plan, early, err := svc.PrepareRefund(ctx, order.ID, tc.amount, "protocol regression", false, true, "")
 			require.NoError(t, err)
 			require.Nil(t, early)
 			result, err := svc.ExecuteRefund(ctx, plan)
@@ -318,6 +319,418 @@ type easyPayRefundLoadBalancer struct {
 
 func (lb *easyPayRefundLoadBalancer) GetInstanceConfig(context.Context, int64) (map[string]string, error) {
 	return lb.config, nil
+}
+
+func TestValidateRefundRequestRejectsMiaoPayProvider(t *testing.T) {
+	ctx := context.Background()
+	client := newPaymentConfigServiceTestClient(t)
+
+	user, err := client.User.Create().
+		SetEmail("refund-miaopay@example.com").
+		SetPasswordHash("hash").
+		SetUsername("refund-miaopay-user").
+		Save(ctx)
+	require.NoError(t, err)
+
+	inst, err := client.PaymentProviderInstance.Create().
+		SetProviderKey(payment.TypeMiaoPay).
+		SetName("miaopay-refund-instance").
+		SetConfig("{}").
+		SetSupportedTypes(payment.TypeMiaoPay).
+		SetEnabled(true).
+		SetAllowUserRefund(true).
+		SetRefundEnabled(true).
+		Save(ctx)
+	require.NoError(t, err)
+
+	instID := strconv.FormatInt(inst.ID, 10)
+	order, err := client.PaymentOrder.Create().
+		SetUserID(user.ID).
+		SetUserEmail(user.Email).
+		SetUserName(user.Username).
+		SetAmount(88).
+		SetPayAmount(88).
+		SetFeeRate(0).
+		SetRechargeCode("REFUND-MIAOPAY-ORDER").
+		SetOutTradeNo("sub2_refund_miaopay_order").
+		SetPaymentType(payment.TypeMiaoPay).
+		SetPaymentTradeNo("trade-miaopay-refund").
+		SetOrderType(payment.OrderTypeBalance).
+		SetStatus(OrderStatusCompleted).
+		SetExpiresAt(time.Now().Add(time.Hour)).
+		SetPaidAt(time.Now()).
+		SetClientIP("127.0.0.1").
+		SetSrcHost("api.example.com").
+		SetProviderInstanceID(instID).
+		SetProviderKey(payment.TypeMiaoPay).
+		Save(ctx)
+	require.NoError(t, err)
+
+	svc := &PaymentService{entClient: client}
+
+	_, err = svc.validateRefundRequest(ctx, order.ID, user.ID)
+	require.Error(t, err)
+	require.Equal(t, "USER_REFUND_DISABLED", infraerrors.Reason(err))
+}
+
+func TestPrepareRefundRequiresCodeForHistoricalMiaoPayProviderRecord(t *testing.T) {
+	ctx := context.Background()
+	client := newPaymentConfigServiceTestClient(t)
+
+	user, err := client.User.Create().
+		SetEmail("refund-miaopay-admin@example.com").
+		SetPasswordHash("hash").
+		SetUsername("refund-miaopay-admin-user").
+		Save(ctx)
+	require.NoError(t, err)
+
+	inst, err := client.PaymentProviderInstance.Create().
+		SetProviderKey(payment.TypeMiaoPay).
+		SetName("miaopay-refund-admin-instance").
+		SetConfig("{}").
+		SetSupportedTypes(payment.TypeMiaoPay).
+		SetEnabled(true).
+		SetAllowUserRefund(true).
+		SetRefundEnabled(true).
+		Save(ctx)
+	require.NoError(t, err)
+
+	instID := strconv.FormatInt(inst.ID, 10)
+	order, err := client.PaymentOrder.Create().
+		SetUserID(user.ID).
+		SetUserEmail(user.Email).
+		SetUserName(user.Username).
+		SetAmount(188).
+		SetPayAmount(188).
+		SetFeeRate(0).
+		SetRechargeCode("REFUND-MIAOPAY-ADMIN-ORDER").
+		SetOutTradeNo("sub2_refund_miaopay_admin_order").
+		SetPaymentType(payment.TypeMiaoPay).
+		SetPaymentTradeNo("trade-miaopay-admin-refund").
+		SetOrderType(payment.OrderTypeBalance).
+		SetStatus(OrderStatusCompleted).
+		SetExpiresAt(time.Now().Add(time.Hour)).
+		SetPaidAt(time.Now()).
+		SetClientIP("127.0.0.1").
+		SetSrcHost("api.example.com").
+		SetProviderInstanceID(instID).
+		SetProviderKey(payment.TypeMiaoPay).
+		Save(ctx)
+	require.NoError(t, err)
+
+	svc := &PaymentService{entClient: client}
+
+	plan, result, err := svc.PrepareRefund(ctx, order.ID, 0, "", false, false, "")
+	require.Nil(t, plan)
+	require.Nil(t, result)
+	require.Error(t, err)
+	require.Equal(t, "REFUND_CODE_REQUIRED", infraerrors.Reason(err))
+}
+
+func TestPrepareRefundRejectsNegativeAmount(t *testing.T) {
+	ctx := context.Background()
+	client := newPaymentConfigServiceTestClient(t)
+
+	user, err := client.User.Create().
+		SetEmail("refund-negative@example.com").
+		SetPasswordHash("hash").
+		SetUsername("refund-negative-user").
+		Save(ctx)
+	require.NoError(t, err)
+
+	inst, err := client.PaymentProviderInstance.Create().
+		SetProviderKey(payment.TypeAlipay).
+		SetName("alipay-negative-refund-instance").
+		SetConfig("{}").
+		SetSupportedTypes(payment.TypeAlipay).
+		SetEnabled(true).
+		SetRefundEnabled(true).
+		Save(ctx)
+	require.NoError(t, err)
+
+	instID := strconv.FormatInt(inst.ID, 10)
+	order, err := client.PaymentOrder.Create().
+		SetUserID(user.ID).
+		SetUserEmail(user.Email).
+		SetUserName(user.Username).
+		SetAmount(88).
+		SetPayAmount(88).
+		SetFeeRate(0).
+		SetRechargeCode("REFUND-NEGATIVE-ORDER").
+		SetOutTradeNo("sub2_refund_negative_order").
+		SetPaymentType(payment.TypeAlipay).
+		SetPaymentTradeNo("trade-negative-refund").
+		SetOrderType(payment.OrderTypeBalance).
+		SetStatus(OrderStatusCompleted).
+		SetExpiresAt(time.Now().Add(time.Hour)).
+		SetPaidAt(time.Now()).
+		SetClientIP("127.0.0.1").
+		SetSrcHost("api.example.com").
+		SetProviderInstanceID(instID).
+		SetProviderKey(payment.TypeAlipay).
+		Save(ctx)
+	require.NoError(t, err)
+
+	svc := &PaymentService{entClient: client}
+	plan, result, err := svc.PrepareRefund(ctx, order.ID, -1, "", false, false, "")
+	require.Nil(t, plan)
+	require.Nil(t, result)
+	require.Error(t, err)
+	require.Equal(t, "INVALID_AMOUNT", infraerrors.Reason(err))
+}
+
+func TestPrepareRefundRequiresCodeForMiaoPay(t *testing.T) {
+	ctx := context.Background()
+	client := newPaymentConfigServiceTestClient(t)
+	svc := &PaymentConfigService{
+		entClient:     client,
+		encryptionKey: []byte("0123456789abcdef0123456789abcdef"),
+	}
+
+	user, err := client.User.Create().
+		SetEmail("refund-miaopay-code@example.com").
+		SetPasswordHash("hash").
+		SetUsername("refund-miaopay-code-user").
+		Save(ctx)
+	require.NoError(t, err)
+
+	inst, err := svc.CreateProviderInstance(ctx, CreateProviderInstanceRequest{
+		ProviderKey:    payment.TypeMiaoPay,
+		Name:           "miaopay-admin-refund",
+		Config:         validMiaoPayProviderConfig(t),
+		SupportedTypes: []string{payment.TypeMiaoPay},
+		Enabled:        true,
+		RefundEnabled:  true,
+	})
+	require.NoError(t, err)
+
+	instID := strconv.FormatInt(inst.ID, 10)
+	order, err := client.PaymentOrder.Create().
+		SetUserID(user.ID).
+		SetUserEmail(user.Email).
+		SetUserName(user.Username).
+		SetAmount(88).
+		SetPayAmount(88).
+		SetFeeRate(0).
+		SetRechargeCode("REFUND-MIAOPAY-CODE-ORDER").
+		SetOutTradeNo("sub2_refund_miaopay_code_order").
+		SetPaymentType(payment.TypeMiaoPay).
+		SetPaymentTradeNo("miao-upstream-refund-code-order").
+		SetOrderType(payment.OrderTypeBalance).
+		SetStatus(OrderStatusCompleted).
+		SetExpiresAt(time.Now().Add(time.Hour)).
+		SetPaidAt(time.Now()).
+		SetClientIP("127.0.0.1").
+		SetSrcHost("api.example.com").
+		SetProviderInstanceID(instID).
+		SetProviderKey(payment.TypeMiaoPay).
+		SetProviderSnapshot(map[string]any{
+			"schema_version":       2,
+			"provider_instance_id": instID,
+			"provider_key":         payment.TypeMiaoPay,
+			"merchant_app_id":      "miaopay-app-test",
+		}).
+		Save(ctx)
+	require.NoError(t, err)
+
+	plan, result, err := (&PaymentService{entClient: client}).PrepareRefund(ctx, order.ID, 0, "", false, false, "")
+	require.Nil(t, plan)
+	require.Nil(t, result)
+	require.Error(t, err)
+	require.Equal(t, "REFUND_CODE_REQUIRED", infraerrors.Reason(err))
+}
+
+func TestSendRefundCodeForMiaoPay(t *testing.T) {
+	ctx := context.Background()
+	client := newPaymentConfigServiceTestClient(t)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, http.MethodPost, r.Method)
+		require.Equal(t, "/generateCode", r.URL.Path)
+		_, _ = w.Write([]byte(`{"code":200,"msg":"verification code sent"}`))
+	}))
+	defer server.Close()
+
+	configSvc := &PaymentConfigService{
+		entClient:     client,
+		encryptionKey: []byte("0123456789abcdef0123456789abcdef"),
+	}
+	cfg := validMiaoPayProviderConfig(t)
+	cfg["apiBase"] = server.URL
+
+	user, err := client.User.Create().
+		SetEmail("send-code@example.com").
+		SetPasswordHash("hash").
+		SetUsername("send-code-user").
+		Save(ctx)
+	require.NoError(t, err)
+
+	inst, err := configSvc.CreateProviderInstance(ctx, CreateProviderInstanceRequest{
+		ProviderKey:    payment.TypeMiaoPay,
+		Name:           "miaopay-send-code",
+		Config:         cfg,
+		SupportedTypes: []string{payment.TypeMiaoPay},
+		Enabled:        true,
+		RefundEnabled:  true,
+	})
+	require.NoError(t, err)
+
+	instID := strconv.FormatInt(inst.ID, 10)
+	order, err := client.PaymentOrder.Create().
+		SetUserID(user.ID).
+		SetUserEmail(user.Email).
+		SetUserName(user.Username).
+		SetAmount(88).
+		SetPayAmount(88).
+		SetFeeRate(0).
+		SetRechargeCode("SEND-CODE-ORDER").
+		SetOutTradeNo("sub2_send_code_order").
+		SetPaymentType(payment.TypeMiaoPay).
+		SetPaymentTradeNo("miao-upstream-send-code-order").
+		SetOrderType(payment.OrderTypeBalance).
+		SetStatus(OrderStatusCompleted).
+		SetExpiresAt(time.Now().Add(time.Hour)).
+		SetPaidAt(time.Now()).
+		SetClientIP("127.0.0.1").
+		SetSrcHost("api.example.com").
+		SetProviderInstanceID(instID).
+		SetProviderKey(payment.TypeMiaoPay).
+		SetProviderSnapshot(map[string]any{
+			"schema_version":       2,
+			"provider_instance_id": instID,
+			"provider_key":         payment.TypeMiaoPay,
+			"merchant_app_id":      "miaopay-app-test",
+		}).
+		Save(ctx)
+	require.NoError(t, err)
+
+	svc := &PaymentService{entClient: client, loadBalancer: newWebhookProviderTestLoadBalancer(client)}
+	msg, err := svc.SendRefundCode(ctx, order.ID)
+	require.NoError(t, err)
+	require.Equal(t, "verification code sent", msg)
+}
+
+func TestExecuteRefundSubscriptionDeductsDaysWithoutDeletingWhenDeductionConsumesRemainingTime(t *testing.T) {
+	ctx := context.Background()
+	client := newPaymentConfigServiceTestClient(t)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, http.MethodPost, r.Method)
+		require.Equal(t, "/refund", r.URL.Path)
+		_, _ = w.Write([]byte(`{"code":200,"msg":"ok","data":{"refund_id":"refund-123"}}`))
+	}))
+	defer server.Close()
+
+	user, err := client.User.Create().
+		SetEmail("refund-subscription@example.com").
+		SetPasswordHash("hash").
+		SetUsername("refund-subscription-user").
+		Save(ctx)
+	require.NoError(t, err)
+
+	group, err := client.Group.Create().
+		SetName("refund-subscription-group").
+		SetSubscriptionType(SubscriptionTypeSubscription).
+		SetStatus(StatusActive).
+		Save(ctx)
+	require.NoError(t, err)
+
+	config := validMiaoPayProviderConfig(t)
+	config["apiBase"] = server.URL
+	configSvc := &PaymentConfigService{
+		entClient:     client,
+		encryptionKey: []byte("0123456789abcdef0123456789abcdef"),
+	}
+	inst, err := configSvc.CreateProviderInstance(ctx, CreateProviderInstanceRequest{
+		ProviderKey:    payment.TypeMiaoPay,
+		Name:           "miaopay-subscription-refund",
+		Config:         config,
+		SupportedTypes: []string{payment.TypeMiaoPay},
+		Enabled:        true,
+		RefundEnabled:  true,
+	})
+	require.NoError(t, err)
+
+	instID := strconv.FormatInt(inst.ID, 10)
+	now := time.Now()
+	sub, err := client.UserSubscription.Create().
+		SetUserID(user.ID).
+		SetGroupID(group.ID).
+		SetStartsAt(now.Add(-48 * time.Hour)).
+		SetExpiresAt(now.Add(12 * time.Hour)).
+		SetStatus(SubscriptionStatusActive).
+		SetAssignedAt(now.Add(-48 * time.Hour)).
+		SetNotes("payment order 1").
+		Save(ctx)
+	require.NoError(t, err)
+
+	order, err := client.PaymentOrder.Create().
+		SetUserID(user.ID).
+		SetUserEmail(user.Email).
+		SetUserName(user.Username).
+		SetAmount(30).
+		SetPayAmount(30).
+		SetFeeRate(0).
+		SetRechargeCode("REFUND-SUBSCRIPTION-ORDER").
+		SetOutTradeNo("sub2_refund_subscription_order").
+		SetPaymentType(payment.TypeMiaoPay).
+		SetPaymentTradeNo("miao-upstream-subscription-refund-order").
+		SetOrderType(payment.OrderTypeSubscription).
+		SetPlanID(123).
+		SetSubscriptionGroupID(group.ID).
+		SetSubscriptionDays(30).
+		SetStatus(OrderStatusCompleted).
+		SetExpiresAt(now.Add(time.Hour)).
+		SetPaidAt(now.Add(-time.Hour)).
+		SetCompletedAt(now.Add(-time.Hour)).
+		SetClientIP("127.0.0.1").
+		SetSrcHost("api.example.com").
+		SetProviderInstanceID(instID).
+		SetProviderKey(payment.TypeMiaoPay).
+		SetProviderSnapshot(map[string]any{
+			"schema_version":       2,
+			"provider_instance_id": instID,
+			"provider_key":         payment.TypeMiaoPay,
+			"merchant_app_id":      "miaopay-app-test",
+		}).
+		Save(ctx)
+	require.NoError(t, err)
+
+	subRepo := newSubscriptionUserSubRepoStub()
+	subNotes := ""
+	if sub.Notes != nil {
+		subNotes = *sub.Notes
+	}
+	subRepo.seed(&UserSubscription{
+		ID:         sub.ID,
+		UserID:     user.ID,
+		GroupID:    group.ID,
+		StartsAt:   sub.StartsAt,
+		ExpiresAt:  sub.ExpiresAt,
+		Status:     sub.Status,
+		AssignedAt: sub.AssignedAt,
+		Notes:      subNotes,
+	})
+	subscriptionSvc := NewSubscriptionService(groupRepoNoop{}, subRepo, nil, nil, nil)
+	svc := &PaymentService{
+		entClient:       client,
+		loadBalancer:    newWebhookProviderTestLoadBalancer(client),
+		subscriptionSvc: subscriptionSvc,
+	}
+
+	plan, earlyResult, err := svc.PrepareRefund(ctx, order.ID, 0, "subscription refund", false, true, "654321")
+	require.NoError(t, err)
+	require.Nil(t, earlyResult)
+	require.NotNil(t, plan)
+
+	result, err := svc.ExecuteRefund(ctx, plan)
+	require.NoError(t, err)
+	require.True(t, result.Success)
+	require.Equal(t, 30, result.SubDaysDeducted)
+
+	stored, err := subRepo.GetByID(ctx, sub.ID)
+	require.NoError(t, err)
+	require.True(t, stored.ExpiresAt.Before(time.Now()) || stored.ExpiresAt.Equal(time.Now()))
 }
 
 func TestGwRefundRejectsAlipayMerchantIdentitySnapshotMismatch(t *testing.T) {

@@ -78,7 +78,7 @@ func TestRefundPendingKeepsBalanceDeductedUntilGatewaySettles(t *testing.T) {
 			defer restore()
 			svc := &PaymentService{entClient: client, loadBalancer: &captureLoadBalancer{}, userRepo: wallet.repo(order.UserID)}
 
-			plan, early, err := svc.PrepareRefund(ctx, order.ID, 0, "user asked", false, true)
+			plan, early, err := svc.PrepareRefund(ctx, order.ID, 0, "user asked", false, true, "")
 			require.NoError(t, err)
 			require.Nil(t, early)
 			result, err := svc.ExecuteRefund(ctx, plan)
@@ -94,7 +94,7 @@ func TestRefundPendingKeepsBalanceDeductedUntilGatewaySettles(t *testing.T) {
 			require.Equal(t, OrderStatusRefundPending, reloaded.Status)
 
 			// pending 订单不能再次发起退款（会重复扣减并重复调用网关）。
-			_, _, err = svc.PrepareRefund(ctx, order.ID, 0, "again", true, true)
+			_, _, err = svc.PrepareRefund(ctx, order.ID, 0, "again", true, true, "")
 			require.Equal(t, "INVALID_STATUS", infraerrors.Reason(err))
 
 			result, err = svc.QueryAndFinalizeRefund(ctx, order.ID)
@@ -214,7 +214,7 @@ func TestFinalizeRefundFailedRecordsRollbackFailureWhenHeldDeductionCannotBeRetu
 	retryProvider := &successRefundProviderTestDouble{}
 	restoreRetry := replacePaymentProviderFactoryForTest(t, retryProvider)
 	defer restoreRetry()
-	plan, early, err := svc.PrepareRefund(ctx, order.ID, 0, "retry", true, true)
+	plan, early, err := svc.PrepareRefund(ctx, order.ID, 0, "retry", true, true, "")
 	require.NoError(t, err)
 	require.Nil(t, early)
 	retried, err := svc.ExecuteRefund(ctx, plan)

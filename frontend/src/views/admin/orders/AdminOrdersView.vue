@@ -103,7 +103,7 @@
                 <span class="text-xs font-medium text-gray-700 dark:text-gray-300">{{ log.action }}</span>
                 <span class="text-xs text-gray-400">{{ formatDateTime(log.created_at) }}</span>
               </div>
-              <div v-if="log.detail" class="mt-1 break-all text-xs text-gray-500 dark:text-gray-400">{{ log.detail }}</div>
+              <div v-if="log.detail" class="mt-1 break-all text-xs text-gray-500 dark:text-gray-400">{{ formatAuditDetail(log.detail) }}</div>
               <div v-if="log.operator" class="mt-1 text-xs text-gray-400">{{ t('payment.admin.operator') }}: {{ log.operator }}</div>
             </div>
           </div>
@@ -111,7 +111,7 @@
       </div>
     </BaseDialog>
 
-    <AdminRefundDialog :show="showRefundDialog" :order="selectedOrder" :submitting="refundSubmitting" :require-force="refundRequireForce" :warning="refundWarning" @confirm="handleRefund" @cancel="closeRefundDialog" />
+    <AdminRefundDialog :show="showRefundDialog" :order="selectedOrder" :submitting="refundSubmitting" :warning="refundWarning" :require-force="refundRequireForce" @confirm="handleRefund" @cancel="closeRefundDialog" />
   </AppLayout>
 </template>
 
@@ -153,8 +153,8 @@ const selectedOrder = ref<PaymentOrder | null>(null)
 const showDetailDialog = ref(false)
 const showRefundDialog = ref(false)
 const refundSubmitting = ref(false)
-const refundRequireForce = ref(false)
 const refundWarning = ref('')
+const refundRequireForce = ref(false)
 const refundQueryingIds = ref(new Set<number>())
 const orderAuditLogs = ref<AuditLog[]>([])
 const creditedAmountSymbol = currencySymbol('USD')
@@ -192,9 +192,12 @@ const statusFilterOptions = computed(() => [
   { value: 'PENDING', label: t('payment.status.pending') },
   { value: 'PAID', label: t('payment.status.paid') },
   { value: 'COMPLETED', label: t('payment.status.completed') },
+  { value: 'RECHARGING', label: t('payment.status.recharging') },
   { value: 'EXPIRED', label: t('payment.status.expired') },
   { value: 'CANCELLED', label: t('payment.status.cancelled') },
   { value: 'FAILED', label: t('payment.status.failed') },
+  { value: 'REFUNDING', label: t('payment.status.refunding') },
+  { value: 'PARTIALLY_REFUNDED', label: t('payment.status.partially_refunded') },
   { value: 'REFUNDED', label: t('payment.status.refunded') },
   { value: 'REFUND_REQUESTED', label: t('payment.status.refund_requested') },
   { value: 'REFUND_PENDING', label: t('payment.status.refund_pending') },
@@ -205,6 +208,7 @@ const paymentTypeFilterOptions = computed(() => [
   { value: '', label: t('payment.admin.allPaymentTypes') },
   { value: 'alipay', label: t('payment.methods.alipay') },
   { value: 'wxpay', label: t('payment.methods.wxpay') },
+  { value: 'miaopay', label: t('payment.methods.miaopay') },
   { value: 'stripe', label: t('payment.methods.stripe') },
   { value: 'airwallex', label: t('payment.methods.airwallex') },
 ])
@@ -239,49 +243,53 @@ async function handleRetryOrder(order: PaymentOrder) {
 
 function openRefundDialog(order: PaymentOrder) {
   selectedOrder.value = order
-  refundRequireForce.value = false
   refundWarning.value = ''
+  refundRequireForce.value = false
   showRefundDialog.value = true
 }
 
 function closeRefundDialog() {
   showRefundDialog.value = false
-  refundRequireForce.value = false
   refundWarning.value = ''
+  refundRequireForce.value = false
 }
 
 function isRefundPendingWarning(warning: string | undefined): boolean {
   return /pending|处理中|待/.test(String(warning || '').toLowerCase())
 }
 
-async function handleRefund(data: { amount: number; reason: string; deduct_balance: boolean; force: boolean }) {
+async function handleRefund(data: { amount: number; reason: string; code?: string; deduct_balance: boolean; force: boolean }) {
   if (!selectedOrder.value) return
   refundSubmitting.value = true
+  refundWarning.value = ''
+  refundRequireForce.value = false
   try {
-    const res = await adminPaymentAPI.refundOrder(selectedOrder.value.id, { amount: data.amount, reason: data.reason, deduct_balance: data.deduct_balance, force: data.force })
-    if (res.data.success) {
+    const resp = await adminPaymentAPI.refundOrder(selectedOrder.value.id, { amount: data.amount, reason: data.reason, code: data.code, deduct_balance: data.deduct_balance, force: data.force })
+    const result = ((resp as { data?: { success?: boolean; warning?: string; require_force?: boolean } }).data ?? (resp as { success?: boolean; warning?: string; require_force?: boolean }))
+    if (result.require_force) {
+      refundWarning.value = result.warning || ''
+      refundRequireForce.value = true
+      if (refundWarning.value) appStore.showWarning(refundWarning.value)
+      return
+    }
+    if (result.success) {
       appStore.showSuccess(t('payment.admin.refundSuccess'))
       closeRefundDialog()
       loadOrders()
       return
     }
-    if (isRefundPendingWarning(res.data.warning)) {
+    if (isRefundPendingWarning(result.warning)) {
       appStore.showSuccess(t('payment.admin.refundPending'))
       closeRefundDialog()
       loadOrders()
       return
     }
-    if (res.data.require_force) {
-      // Backend needs an explicit force confirmation (e.g. the user spent their
-      // balance after requesting the refund). Keep the dialog open and surface
-      // the force checkbox instead of dropping the admin back to the list.
-      refundRequireForce.value = true
-      refundWarning.value = res.data.warning || ''
-      return
-    }
-    appStore.showError(res.data.warning || t('common.error'))
-  } catch (err: unknown) { appStore.showError(extractI18nErrorMessage(err, t, 'payment.errors', t('common.error'))) }
-  finally { refundSubmitting.value = false }
+    refundWarning.value = result.warning || ''
+    if (refundWarning.value) appStore.showWarning(refundWarning.value)
+    else appStore.showError(t('common.error'))
+  } catch (err: unknown) {
+    appStore.showError(extractI18nErrorMessage(err, t, 'payment.errors', t('common.error')))
+  } finally { refundSubmitting.value = false }
 }
 
 async function handleQueryRefund(order: PaymentOrder) {
@@ -306,6 +314,33 @@ async function handleQueryRefund(order: PaymentOrder) {
 }
 
 function formatDateTime(dateStr: string): string { return formatOrderDateTime(dateStr) }
+
+function isSubscriptionExpiryDetailKey(key: string): boolean {
+  return key === 'subscription_expires_at_before' || key === 'subscription_expires_at_after'
+}
+
+function formatAuditDetailValue(value: unknown, key = ''): unknown {
+  if (typeof value === 'string' && isSubscriptionExpiryDetailKey(key)) {
+    const formatted = formatDateTime(value)
+    return formatted === '-' ? value : formatted
+  }
+  if (Array.isArray(value)) {
+    return value.map(item => formatAuditDetailValue(item))
+  }
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([entryKey, entryValue]) => [entryKey, formatAuditDetailValue(entryValue, entryKey)]))
+  }
+  return value
+}
+
+function formatAuditDetail(detail: string | null): string {
+  if (!detail) return ''
+  try {
+    return JSON.stringify(formatAuditDetailValue(JSON.parse(detail)))
+  } catch (_err: unknown) {
+    return detail
+  }
+}
 
 onMounted(() => loadOrders())
 </script>

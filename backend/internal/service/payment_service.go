@@ -129,6 +129,7 @@ type RefundPlan struct {
 	RefundAmount    float64
 	GatewayAmount   float64
 	Reason          string
+	Code            string
 	Force           bool
 	DeductBalance   bool
 	DeductionType   string
