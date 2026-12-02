@@ -47,6 +47,20 @@ func TestNormalizeCodexImportEntryAcceptsAgentIdentityAuthJSON(t *testing.T) {
 	require.NotEmpty(t, item.WarningTexts)
 }
 
+func TestBuildCodexImportCredentialsKeepsAgentIdentityShapeForWebTarget(t *testing.T) {
+	item, err := normalizeCodexImportEntry(codexImportEntry{
+		Index: 1,
+		Value: buildAgentIdentityImportValue(t, "runtime-web", "team-web", "user-web", "task-web"),
+	})
+	require.NoError(t, err)
+
+	credentials := buildCodexImportCredentials(item, service.AccountTypeWeb, nil)
+
+	require.Equal(t, service.OpenAIAuthModeAgentIdentity, credentials["auth_mode"])
+	require.Equal(t, "runtime-web", credentials["agent_runtime_id"])
+	require.NotContains(t, credentials, "session")
+	require.NotContains(t, credentials, "login_method")
+}
 func TestBuildCodexAgentIdentityKeysUseChatGPTAccountOnly(t *testing.T) {
 	keys := buildCodexAgentIdentityKeys("team-a")
 	require.Equal(t, []string{"account:team-a"}, keys)

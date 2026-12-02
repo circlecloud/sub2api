@@ -40,7 +40,9 @@ func (c *Coordinator) Check(ctx context.Context, req Request) Decision {
 	case ModeAsync:
 		// Enqueue is deliberately best-effort. The implementation owns a bounded
 		// context and copies request memory before it can outlive the Handler.
-		_ = c.prompt.Enqueue(ctx, req)
+		promptReq := req
+		promptReq.LegacyModerationBody = nil
+		_ = c.prompt.Enqueue(ctx, promptReq)
 		legacy, _ := c.checkLegacy(ctx, req)
 		return prioritize(legacy, nil)
 	case ModeBlocking:
@@ -66,7 +68,7 @@ func (c *Coordinator) checkBlocking(ctx context.Context, req Request) Decision {
 			prompt = unavailablePromptDecision(ErrorCodeUnavailable)
 			return
 		}
-		result, err := c.prompt.Evaluate(ctx, req.Clone())
+		result, err := c.prompt.Evaluate(ctx, promptAuditRequest(req))
 		if err != nil {
 			var guardErr *GuardError
 			if errors.As(err, &guardErr) && guardErr.Code == ErrorCodeInvalidResponse {
@@ -90,7 +92,12 @@ func (c *Coordinator) checkLegacy(ctx context.Context, req Request) (*LegacyDeci
 	if c.legacy == nil || req.SkipLegacy {
 		return nil, nil
 	}
-	return c.legacy.Check(ctx, req)
+	return c.legacy.Check(ctx, req.Clone())
+}
+
+func promptAuditRequest(req Request) Request {
+	req.LegacyModerationBody = nil
+	return req.Clone()
 }
 
 func prioritize(legacy *LegacyDecision, prompt *PromptDecision) Decision {

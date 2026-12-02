@@ -36,6 +36,7 @@ import type {
   AccountPlatform,
   AccountType
 } from '@/types'
+
 export interface BulkAccountFilters {
   platform?: string
   type?: string
@@ -727,10 +728,16 @@ export async function setSchedulable(id: number, schedulable: boolean): Promise<
 /**
  * Get available models for an account
  * @param id - Account ID
+ * @param options.refresh - When true, asks the backend to refresh from the upstream provider first
  * @returns List of available models for this account
  */
-export async function getAvailableModels(id: number): Promise<ClaudeModel[]> {
-  const { data } = await apiClient.get<ClaudeModel[]>(`/admin/accounts/${id}/models`)
+export interface GetAvailableModelsOptions {
+  refresh?: boolean
+}
+
+export async function getAvailableModels(id: number, options: GetAvailableModelsOptions = {}): Promise<ClaudeModel[]> {
+  const config = options.refresh ? { params: { refresh: true } } : undefined
+  const { data } = await apiClient.get<ClaudeModel[]>(`/admin/accounts/${id}/models`, config)
   return data
 }
 
@@ -1357,8 +1364,10 @@ export const accountsAPI = {
   resetTempUnschedulable,
   setSchedulable,
   getAvailableModels,
+
   syncUpstreamModels,
   syncUpstreamModelsPreview,
+  getBatchAvailableModels,
   generateAuthUrl,
   exchangeCode,
   exchangeOpenAIWebOAuthCode,

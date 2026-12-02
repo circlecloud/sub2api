@@ -32,6 +32,7 @@ vi.mock('@/api/admin', () => ({
   adminAPI: {
     accounts: {
       update: updateAccountMock,
+      applyOAuthCredentials: applyOAuthCredentialsMock,
       clearError: clearErrorMock,
     }
   }
@@ -52,17 +53,33 @@ function createOAuthMock(overrides: Record<string, unknown> = {}) {
     error: { value: '' },
     resetState: vi.fn(),
     generateAuthUrl: vi.fn(),
+    generateOpenAIWebAuthUrl: vi.fn(),
     exchangeAuthCode: vi.fn(),
+    exchangeOpenAIWebAuthCode: vi.fn(),
+    validateRefreshToken: vi.fn(),
     buildCredentials: vi.fn(() => ({})),
+    buildExtraInfo: vi.fn(() => ({})),
+    ...overrides
   }
 }
 
 vi.mock('@/composables/useAccountOAuth', () => ({
+  useAccountOAuth: () => createOAuthMock(claudeOAuthState)
 }))
 
 vi.mock('@/composables/useOpenAIOAuth', () => ({
+  OPENAI_WEB_PLATFORM_CLIENT_ID,
+  OPENAI_WEB_CHATGPT_CLIENT_ID,
   useOpenAIOAuth: () => createOAuthMock({
     ...openAIOAuthState,
+    resetState: openAIResetStateMock,
+    generateAuthUrl: openAIGenerateAuthUrlMock,
+    generateOpenAIWebAuthUrl: openAIGenerateWebAuthUrlMock,
+    validateRefreshToken: openAIValidateRefreshTokenMock,
+    exchangeAuthCode: openAIExchangeAuthCodeMock,
+    exchangeOpenAIWebAuthCode: openAIExchangeWebAuthCodeMock,
+    buildCredentials: openAIBuildCredentialsMock,
+    buildExtraInfo: openAIBuildExtraInfoMock
   })
 }))
 
@@ -284,6 +301,7 @@ function makeOpenAILoginAccount() {
   } as any
 }
 
+function makeOpenAIWebAccount(credentials: Record<string, unknown> = {}) {
   return {
     ...makeOpenAILoginAccount(),
     name: 'OpenAI Web',
@@ -293,6 +311,7 @@ function makeOpenAILoginAccount() {
       ...credentials
     }
   } as any
+}
 
 function makeOpenAIOAuthAccount() {
   return {
@@ -329,6 +348,7 @@ function mountModal(account: any = makeOpenAILoginAccount(), props: Record<strin
 
 describe('admin/account/ReAuthAccountModal', () => {
   beforeEach(() => {
+    localStorage.clear()
     refreshLoginMock.mockReset()
     reauthorizeLoginMock.mockReset()
     convertToOAuthMock.mockReset()
@@ -405,7 +425,15 @@ describe('admin/account/ReAuthAccountModal', () => {
     const wrapper = mountModal()
     await flushPromises()
 
+    await wrapper.get('[data-testid="reauth-openai-login-provider-select"]').setValue('1')
+    await flushPromises()
+    await wrapper.get('[data-testid="reauth-openai-login-email-input"]').setValue('same')
+    await flushPromises()
     expect(wrapper.text()).toContain('same@example.com')
+    expect(wrapper.text()).not.toContain('other@example.com')
+
+    await wrapper.get('[data-testid="reauth-openai-login-email-input"]').setValue('free')
+    await flushPromises()
     expect(wrapper.text()).toContain('free@example.com')
     expect(wrapper.text()).not.toContain('other@example.com')
   })
@@ -1278,13 +1306,17 @@ describe('admin/account/ReAuthAccountModal', () => {
     await wrapper.get('[data-testid="reauth-openai-submit"]').trigger('click')
     await flushPromises()
 
+    const payload = JSON.parse(wrapper.get('[data-testid="openai-login-flow-payload"]').text())
     expect(wrapper.get('[data-testid="openai-login-flow-log-modal"]').exists()).toBe(true)
     expect(wrapper.get('[data-testid="openai-login-flow-mode"]').text()).toBe('reauthorize')
     expect(payload).toEqual({
       email: 'login@example.com',
       mail_provider_id: 1,
       mailbox_id: 10,
+      client_id: OPENAI_WEB_PLATFORM_CLIENT_ID
     })
+    expect(payload).not.toHaveProperty('proxy_id')
+    expect(payload).not.toHaveProperty('oauth_proxy_id')
     expect(reauthorizeLoginMock).not.toHaveBeenCalled()
     expect(refreshLoginMock).not.toHaveBeenCalled()
     expect(updateAccountMock).not.toHaveBeenCalled()
@@ -1463,6 +1495,7 @@ describe('admin/account/ReAuthAccountModal', () => {
     const emailInput = wrapper.get('[data-testid="reauth-openai-login-email-input"]')
     await emailInput.setValue('custom@example.com')
 
+    await wrapper.get('[data-testid="reauth-openai-submit"]').trigger('click')
     await flushPromises()
 
     expect(wrapper.get('[data-testid="openai-login-flow-log-modal"]').exists()).toBe(true)
@@ -1471,7 +1504,10 @@ describe('admin/account/ReAuthAccountModal', () => {
     expect(payload).toEqual({
       email: 'custom@example.com',
       mail_provider_id: 1,
+      client_id: OPENAI_WEB_PLATFORM_CLIENT_ID
     })
+    expect(payload).not.toHaveProperty('proxy_id')
+    expect(payload).not.toHaveProperty('oauth_proxy_id')
     expect(reauthorizeLoginMock).not.toHaveBeenCalled()
     expect(refreshLoginMock).not.toHaveBeenCalled()
   })
@@ -1485,11 +1521,17 @@ describe('admin/account/ReAuthAccountModal', () => {
     const wrapper = mountModal()
     await flushPromises()
 
+    await wrapper.get('[data-testid="reauth-openai-login-provider-select"]').setValue('1')
+    await flushPromises()
+    await wrapper.get('[data-testid="reauth-openai-login-email-input"]').setValue('selected')
+    await flushPromises()
+    await wrapper.get('[data-testid="reauth-openai-login-mailbox-option-11"]').trigger('click')
     await flushPromises()
 
     const emailInput = wrapper.get('[data-testid="reauth-openai-login-email-input"]')
     expect((emailInput.element as HTMLInputElement).value).toBe('selected@example.com')
 
+    await wrapper.get('[data-testid="reauth-openai-submit"]').trigger('click')
     await flushPromises()
 
     expect(wrapper.get('[data-testid="openai-login-flow-log-modal"]').exists()).toBe(true)
@@ -1499,7 +1541,10 @@ describe('admin/account/ReAuthAccountModal', () => {
       email: 'selected@example.com',
       mail_provider_id: 1,
       mailbox_id: 11,
+      client_id: OPENAI_WEB_PLATFORM_CLIENT_ID
     })
+    expect(payload).not.toHaveProperty('proxy_id')
+    expect(payload).not.toHaveProperty('oauth_proxy_id')
     expect(reauthorizeLoginMock).not.toHaveBeenCalled()
     expect(refreshLoginMock).not.toHaveBeenCalled()
   })
@@ -1707,14 +1752,23 @@ describe('admin/account/ReAuthAccountModal', () => {
     await flushPromises()
 
     expect(wrapper.get('[data-testid="base-dialog"]').attributes('data-width')).toBe('wide')
+    expect(wrapper.get('[data-testid="oauth-flow"]').attributes('data-show-email-otp-oauth-option')).toBe('true')
 
+    await wrapper.get('[data-testid="emit-email-otp-method"]').trigger('click')
     await flushPromises()
 
+    expect(wrapper.findComponent({ name: 'OAuthAuthorizationFlow' }).exists()).toBe(true)
     expect(wrapper.get('[data-testid="reauth-openai-login-provider-select"]').exists()).toBe(true)
     expect(wrapper.get('[data-testid="reauth-openai-login-email-input"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="reauth-openai-web-oauth-client-select"]').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('other-bound@example.com')
     expect((wrapper.get('[data-testid="reauth-openai-login-email-input"]').element as HTMLInputElement).value).toBe('oauth@example.com')
 
+    await wrapper.get('[data-testid="reauth-openai-login-provider-select"]').setValue('1')
+    await flushPromises()
+    await wrapper.get('[data-testid="reauth-openai-login-email-input"]').setValue('oauth-mailbox')
+    await flushPromises()
+    await wrapper.get('[data-testid="reauth-openai-login-mailbox-option-20"]').trigger('click')
     await flushPromises()
     await wrapper.get('[data-testid="reauth-openai-submit"]').trigger('click')
     await flushPromises()
@@ -1725,6 +1779,7 @@ describe('admin/account/ReAuthAccountModal', () => {
     expect(JSON.parse(wrapper.get('[data-testid="openai-login-flow-payload"]').text())).toEqual({
       email: 'oauth-mailbox@example.com',
       mail_provider_id: 1,
+      mailbox_id: 20
     })
     expect(updateAccountMock).not.toHaveBeenCalled()
     expect(clearErrorMock).not.toHaveBeenCalled()

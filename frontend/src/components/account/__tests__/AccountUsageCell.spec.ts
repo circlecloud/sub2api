@@ -890,6 +890,7 @@ describe('AccountUsageCell', () => {
       expect(wrapper.text()).not.toContain('usage.resetNow')
       wrapper.unmount()
     })
+
   })
 
   it('OpenAI OAuth 快照已过期时首屏会重新请求 usage', async () => {

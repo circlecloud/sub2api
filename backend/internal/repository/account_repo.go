@@ -322,6 +322,27 @@ func (r *accountRepository) GetWaitPlanAccount(ctx context.Context, id int64) (*
 	return accountEntityToService(m), nil
 }
 
+// GetTokenCredentialState returns only the authoritative fields needed to
+// validate a token-cache hit. Avoiding proxy/group hydration keeps the required
+// database confirmation on the request hot path to a single lightweight row
+// read.
+func (r *accountRepository) GetTokenCredentialState(ctx context.Context, id int64) (*service.Account, error) {
+	client := clientFromContext(ctx, r.client)
+	m, err := client.Account.Query().
+		Where(dbaccount.IDEQ(id)).
+		Select(dbaccount.FieldID, dbaccount.FieldPlatform, dbaccount.FieldType, dbaccount.FieldCredentials).
+		Only(ctx)
+	if err != nil {
+		return nil, translatePersistenceError(err, service.ErrAccountNotFound, nil)
+	}
+	return &service.Account{
+		ID:          m.ID,
+		Platform:    m.Platform,
+		Type:        m.Type,
+		Credentials: m.Credentials,
+	}, nil
+}
+
 // WithLockedAccount runs fn in a transaction after reading and locking the
 // latest account row. The lock remains held until fn completes and the
 // transaction commits, so validation and incremental credential updates cannot

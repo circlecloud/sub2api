@@ -135,6 +135,12 @@ func AccountCanServeInterface(account *Account, interfacePlatform string, capabi
 		if interfacePlatform != PlatformOpenAI {
 			return false
 		}
+		if isOpenAIBackendOnlyWebAccount(account) {
+			return capability == AccountInterfaceCapabilityOpenAIWebBackend || capability == AccountInterfaceCapabilityOpenAIImages
+		}
+		if capability == AccountInterfaceCapabilityOpenAIWebBackend {
+			return account.IsOpenAIWebBackendEnabled()
+		}
 		return true
 	case PlatformAnthropic:
 		return interfacePlatform == PlatformAnthropic

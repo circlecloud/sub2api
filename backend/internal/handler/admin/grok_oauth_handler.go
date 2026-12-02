@@ -409,6 +409,47 @@ func (h *GrokOAuthHandler) CreateAccountsFromSSO(c *gin.Context) {
 	response.Success(c, result)
 }
 
+func (h *GrokOAuthHandler) updateAccountFromSSOToken(ctx context.Context, req GrokSSOToOAuthRequest, token string) (GrokSSOToOAuthItemResult, bool) {
+	item := GrokSSOToOAuthItemResult{Index: 1}
+	if req.AccountID == nil {
+		item.Error = "account_id is required"
+		return item, false
+	}
+	tokenInfo, err := h.grokOAuthService.ConvertFromSSO(ctx, token, req.ProxyID)
+	if err != nil {
+		item.Error = grokSSOImportErrorMessage(err)
+		return item, false
+	}
+
+	credentials := h.grokOAuthService.BuildAccountCredentials(tokenInfo)
+	// BuildAccountCredentials defaults base_url to the official endpoint. During re-auth,
+	// omission means preserving the account's existing routing and model configuration.
+	delete(credentials, "base_url")
+	credentials = grokSSOImportCredentials(credentials, req.Credentials)
+	if _, explicitlyConfigured := req.Credentials["base_url"]; !explicitlyConfigured {
+		delete(credentials, "base_url")
+	}
+	expiresAt, autoPauseOnExpired := grokSSOImportExpiry(nil, nil, tokenInfo)
+	account, err := h.adminService.UpdateAccountAndClearError(ctx, *req.AccountID, &service.UpdateAccountInput{
+		Credentials:         credentials,
+		Extra:               cloneGrokSSOMap(req.Extra),
+		ProxyPoolConfig:     req.ProxyPoolConfig,
+		ExpiresAt:           expiresAt,
+		AutoPauseOnExpired:  autoPauseOnExpired,
+		RequiredPlatform:    service.PlatformGrok,
+		AllowedCurrentTypes: []string{service.AccountTypeOAuth},
+	})
+	if err != nil {
+		item.Email = tokenInfo.Email
+		item.Error = grokSSOImportErrorMessage(err)
+		return item, false
+	}
+	h.scheduleGrokImportProbe(account)
+	item.Name = account.Name
+	item.Email = tokenInfo.Email
+	item.Account = dto.AccountFromService(account)
+	return item, true
+}
 func (h *GrokOAuthHandler) safeCreateAccountFromSSOToken(ctx context.Context, req GrokSSOToOAuthRequest, token string, index, total int) (result grokSSOImportWorkerResult) {
 	defer func() {
 		if recovered := recover(); recovered != nil {

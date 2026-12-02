@@ -5,6 +5,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -77,6 +78,69 @@ func TestForwardAsAnthropic_CodexOAuthUsesNativeToolSearch(t *testing.T) {
 	require.Contains(t, out, `"name":"ToolSearch"`)
 	require.Contains(t, out, `"id":"call_search_2"`)
 	require.Contains(t, out, `"stop_reason":"tool_use"`)
+}
+
+func TestForwardAsAnthropic_WebAgentIdentityToolSearchFollowsModelCapability(t *testing.T) {
+	for _, searchSupport := range []string{"true", "false"} {
+		t.Run(searchSupport, func(t *testing.T) {
+			key, privateKey := newTestAgentIdentityKey(t)
+			account := &Account{
+				ID: 2, Name: "openai-web-agent", Platform: PlatformOpenAI, Type: AccountTypeWeb, Concurrency: 1,
+				Credentials: map[string]any{
+					"auth_mode":          OpenAIAuthModeAgentIdentity,
+					"agent_runtime_id":   key.runtimeID,
+					"agent_private_key":  privateKey,
+					"task_id":            key.taskID,
+					"chatgpt_account_id": "chatgpt-web-agent",
+				},
+			}
+			account.SetUpstreamModelMetadataSnapshot(UpstreamModelMetadataSnapshot{Models: map[string]UpstreamModelMetadata{
+				"gpt-6-astra": {CodexToolCapabilities: map[string]json.RawMessage{
+					"supports_search_tool": json.RawMessage(searchSupport),
+				}},
+			}})
+			require.False(t, account.UsesOpenAICodexProtocol())
+			require.True(t, IsOpenAIChatGPTCodexAccount(account))
+			require.Equal(t, searchSupport, string(accountCodexToolCapabilities(account, "gpt-6-astra")["supports_search_tool"]))
+
+			sse := toolSearchNoopSSE
+			if searchSupport == "true" {
+				sse = toolSearchCallSSE
+			}
+			upstream, rec := forwardMessagesToolSearch(t, account, messagesToolSearchBody, sse, "gpt-6-astra")
+			require.Equal(t, chatgptCodexURL, upstream.lastReq.URL.String())
+			require.True(t, strings.HasPrefix(upstream.lastReq.Header.Get("Authorization"), "AgentAssertion "))
+			require.False(t, gjson.GetBytes(upstream.lastBody, "store").Bool())
+			require.False(t, gjson.GetBytes(upstream.lastBody, "max_output_tokens").Exists())
+
+			tools := gjson.GetBytes(upstream.lastBody, "tools").Array()
+			if searchSupport == "false" {
+				var names []string
+				for _, tool := range tools {
+					require.Equal(t, "function", tool.Get("type").String())
+					names = append(names, tool.Get("name").String())
+				}
+				require.Equal(t, []string{"Bash", "ToolSearch", "WebFetch"}, names)
+				require.NotContains(t, string(upstream.lastBody), "tool_search_call")
+				require.NotContains(t, string(upstream.lastBody), "tool_search_output")
+				return
+			}
+			require.Len(t, tools, 2, "deferred WebFetch stays out of the top-level tools")
+			require.Equal(t, "Bash", tools[0].Get("name").String())
+			require.Equal(t, "tool_search", tools[1].Get("type").String())
+			require.Equal(t, "client", tools[1].Get("execution").String())
+			var types []string
+			for _, item := range gjson.GetBytes(upstream.lastBody, "input").Array() {
+				types = append(types, item.Get("type").String())
+			}
+			require.Contains(t, types, "tool_search_call")
+			require.Contains(t, types, "tool_search_output")
+			require.NotContains(t, types, "function_call")
+			require.Contains(t, rec.Body.String(), `"name":"ToolSearch"`)
+			require.Contains(t, rec.Body.String(), `"id":"call_search_2"`)
+			require.Contains(t, rec.Body.String(), `"stop_reason":"tool_use"`)
+		})
+	}
 }
 
 func TestForwardAsAnthropic_NonCodexAccountKeepsFunctionToolSearch(t *testing.T) {

@@ -77,6 +77,34 @@ func TestOpenAIOAuthService_ExchangeCodeBindsRedirectURI(t *testing.T) {
 	}
 }
 
+func TestGenerateAuthURLForContextOpenAIWebHonorsChatGPTClientIDAndStoresSession(t *testing.T) {
+	svc := NewOpenAIOAuthService(nil, &openaiOAuthClientAuthURLStub{})
+	defer svc.Stop()
+
+	result, err := svc.GenerateAuthURLForContext(context.Background(), OpenAIAuthURLInput{
+		Platform:    PlatformOpenAI,
+		AccountType: AccountTypeWeb,
+		Mode:        "oauth",
+		ClientID:    openai.ChatGPTWebOAuthClientID,
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, result.AuthURL)
+	require.NotEmpty(t, result.SessionID)
+	require.Equal(t, openai.ChatGPTWebOAuthClientID, result.ClientID)
+	require.Equal(t, openai.ChatGPTWebOAuthRedirectURI, result.RedirectURI)
+
+	parsed, err := url.Parse(result.AuthURL)
+	require.NoError(t, err)
+	q := parsed.Query()
+	require.Equal(t, openai.ChatGPTWebOAuthClientID, q.Get("client_id"))
+	require.Equal(t, openai.ChatGPTWebOAuthRedirectURI, q.Get("redirect_uri"))
+
+	session, ok := svc.sessionStore.Get(result.SessionID)
+	require.True(t, ok)
+	require.Equal(t, openai.ChatGPTWebOAuthClientID, session.ClientID)
+	require.Equal(t, openai.ChatGPTWebOAuthRedirectURI, session.RedirectURI)
+}
+
 func TestOpenAIOAuthService_GenerateAuthURL_WebOAuthStoresPlatformOAuthContextAndSkipsCodexFlow(t *testing.T) {
 	for _, tc := range []struct {
 		name        string

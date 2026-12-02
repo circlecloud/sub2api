@@ -410,6 +410,21 @@ export function deriveWeChatConnectStoredMode(
 /**
  * System settings interface
  */
+export interface OpenAIImageBackendModelMappingSettings {
+  default_model: string;
+  model_mapping: Record<string, string>;
+}
+
+export type OpenAIWebBackendModelMappingSettings = OpenAIImageBackendModelMappingSettings;
+
+export interface OpenAIImageBackendConfig {
+  prompt_max_length: number;
+  poll_timeout_seconds: number;
+  poll_min_interval_seconds: number;
+}
+
+export type OpenAIWebBackendConfig = OpenAIImageBackendConfig;
+
 export interface OpenAIStreamRectifierAdaptiveSettings {
   window_seconds: number;
   window_max_samples: number;
@@ -795,6 +810,8 @@ export interface SystemSettings {
   openai_sticky_session_capacity_ratio: number;
   openai_sticky_session_ttl_seconds: number;
   openai_sticky_session_renewal_seconds: number;
+  openai_web_backend_model_mapping?: OpenAIWebBackendModelMappingSettings;
+  openai_web_backend_config?: OpenAIWebBackendConfig;
   openai_warm_pool_enabled: boolean;
   openai_sticky_session_no_slot_action: "wait" | "switch_account" | "exceed_concurrency";
   openai_warm_pool_bucket_target_size: number;
@@ -942,6 +959,8 @@ export interface OpenAISettings {
   openai_sticky_session_capacity_ratio: number;
   openai_sticky_session_ttl_seconds: number;
   openai_sticky_session_renewal_seconds: number;
+  openai_web_backend_model_mapping?: OpenAIWebBackendModelMappingSettings;
+  openai_web_backend_config?: OpenAIWebBackendConfig;
   openai_warm_pool_enabled: boolean;
   openai_sticky_session_no_slot_action: "wait" | "switch_account" | "exceed_concurrency";
   openai_warm_pool_bucket_target_size: number;

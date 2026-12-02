@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
+import { createPinia } from 'pinia'
 
 import type { AdminGroup, VirtualGroup } from '@/types'
 import GroupsView from '../GroupsView.vue'

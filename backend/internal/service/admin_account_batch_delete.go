@@ -72,6 +72,53 @@ func (s *adminServiceImpl) PreviewAccountBatchDelete(ctx context.Context, target
 	return repo.PreviewBatchDeleteTargets(ctx, normalizeAccountBatchDeleteTarget(target))
 }
 
+func (s *adminServiceImpl) ConfirmAccountBatchDelete(ctx context.Context, target AccountBatchDeleteTarget, expectedTargetHash string) (*AccountBatchDeleteResult, error) {
+	repo, ok := s.accountRepo.(accountBatchDeleteRepository)
+	if !ok {
+		return nil, errors.New("account batch delete is not supported")
+	}
+	expectedTargetHash = strings.ToLower(strings.TrimSpace(expectedTargetHash))
+	if len(expectedTargetHash) != sha256.Size*2 {
+		return nil, ErrAccountBatchDeleteTargetChanged
+	}
+	result, err := repo.DeleteBatchAccounts(ctx, normalizeAccountBatchDeleteTarget(target), expectedTargetHash)
+	if err != nil {
+		return nil, err
+	}
+	if result == nil {
+		return nil, nil
+	}
+	for _, accountID := range result.DeletedIDs {
+		s.fireFlyAdobeAuth.InvalidateAccount(accountID)
+	}
+	if s.runtimeBlocker != nil {
+		for _, accountID := range result.DeletedIDs {
+			s.runtimeBlocker.ClearAccountSchedulingBlock(accountID)
+		}
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), adminTokenCacheInvalidateTimeout)
+	defer cancel()
+	if s.tokenCacheInvalidator != nil {
+		for _, account := range result.DeletedAccounts {
+			if account == nil || (!account.IsOAuth() && !IsOpenAIWebAccount(account)) {
+				continue
+			}
+			if err := s.tokenCacheInvalidator.InvalidateToken(cleanupCtx, account); err != nil {
+				slog.Warn("account_batch_delete_token_cache_invalidation_failed", "account_id", account.ID, "error", err)
+			}
+		}
+	}
+	if s.authCacheInvalidator != nil {
+		for _, groupID := range result.AffectedGroupIDs {
+			s.authCacheInvalidator.InvalidateAuthCacheByGroupID(cleanupCtx, groupID)
+		}
+	}
+	if result.ChannelPricingChanged && s.channelCacheInvalidator != nil {
+		s.channelCacheInvalidator.InvalidateCache()
+	}
+	return result, nil
+}
+
 func normalizeAccountBatchDeleteTarget(target AccountBatchDeleteTarget) AccountBatchDeleteTarget {
 	target.AccountIDs = NormalizePositiveInt64IDs(target.AccountIDs)
 	if target.Filters != nil {

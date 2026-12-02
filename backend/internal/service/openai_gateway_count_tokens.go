@@ -293,6 +293,15 @@ func (s *OpenAIGatewayService) ForwardCountTokensAsAnthropic(
 		return err
 	}
 
+	// Agent Assertion is valid only for the ChatGPT Codex backend and must never
+	// be sent to the public Platform API input_tokens endpoint. Agent Identity
+	// accounts therefore always use the local estimate, regardless of whether
+	// they were imported as OAuth, Web, or legacy OpenAI Login accounts.
+	if account.IsOpenAIAgentIdentity() {
+		writeOpenAIInputTokensLocalEstimate(c, account, prepared, "agent_identity", 0)
+		return nil
+	}
+
 	upstreamBody, err := marshalOpenAIUpstreamJSON(prepared.Request)
 	if err != nil {
 		writeAnthropicCountTokensError(c, http.StatusInternalServerError, "api_error", "Failed to build request")
@@ -341,7 +350,7 @@ func (s *OpenAIGatewayService) ForwardCountTokensAsAnthropic(
 
 	if resp.StatusCode >= 400 {
 		upstreamMsg := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(respBody)))
-		if account.Type == AccountTypeOAuth && isOpenAIOAuthInputTokensUnsupported(resp.StatusCode, respBody) {
+		if IsOpenAIChatGPTCodexAccount(account) && isOpenAIOAuthInputTokensUnsupported(resp.StatusCode, respBody) {
 			writeOpenAIOAuthInputTokensFallback(c, account, prepared, resp.StatusCode)
 			return nil
 		}
@@ -501,21 +510,33 @@ func isOpenAIInputTokensUnsupported(statusCode int, body []byte) bool {
 }
 
 func writeOpenAIOAuthInputTokensFallback(c *gin.Context, account *Account, prepared *openAIInputTokensCountPrepared, statusCode int) {
+	writeOpenAIInputTokensLocalEstimate(c, account, prepared, "oauth_upstream_unsupported", statusCode)
+}
+
+func writeOpenAIInputTokensLocalEstimate(
+	c *gin.Context,
+	account *Account,
+	prepared *openAIInputTokensCountPrepared,
+	reason string,
+	upstreamStatus int,
+) {
 	estimated := openAIInputTokensFallbackMinimum
 	if got, err := estimateOpenAIInputTokens(prepared.Request); err == nil {
 		if got > 0 {
 			estimated = got
 		}
-		logger.L().Info("openai count_tokens: oauth fallback to local tiktoken estimate",
+		logger.L().Info("openai count_tokens: using local tiktoken estimate",
 			zap.Int64("account_id", account.ID),
-			zap.Int("upstream_status", statusCode),
+			zap.String("reason", reason),
+			zap.Int("upstream_status", upstreamStatus),
 			zap.Int("estimated_input_tokens", estimated),
 			zap.String("upstream_model", prepared.UpstreamModel),
 		)
 	} else {
-		logger.L().Warn("openai count_tokens: oauth local tiktoken fallback failed, using minimum estimate",
+		logger.L().Warn("openai count_tokens: local tiktoken estimate failed, using minimum estimate",
 			zap.Int64("account_id", account.ID),
-			zap.Int("upstream_status", statusCode),
+			zap.String("reason", reason),
+			zap.Int("upstream_status", upstreamStatus),
 			zap.Int("estimated_input_tokens", estimated),
 			zap.String("upstream_model", prepared.UpstreamModel),
 			zap.Error(err),

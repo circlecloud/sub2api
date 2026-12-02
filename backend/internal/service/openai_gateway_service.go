@@ -1375,8 +1375,23 @@ func (s *OpenAIGatewayService) GetAccessToken(ctx context.Context, account *Acco
 		}
 		account = credAccount
 	}
-	switch account.Type {
-	case AccountTypeOAuth:
+	switch {
+	case IsOpenAIChatGPTCodexAccount(account) && account.IsOpenAIAgentIdentity():
+		return "", OpenAIAuthModeAgentIdentity, nil
+	case IsOpenAIWebAccount(account):
+		if s.openAITokenProvider != nil {
+			accessToken, err := s.openAITokenProvider.GetAccessToken(ctx, account)
+			if err != nil {
+				return "", "", err
+			}
+			return accessToken, "openai-login", nil
+		}
+		accessToken, err := OpenAIWebAccessTokenFromAccount(account)
+		if err != nil {
+			return "", "", err
+		}
+		return accessToken, "openai-login", nil
+	case account.Type == AccountTypeOAuth:
 		if account.IsOpenAIAgentIdentity() {
 			return "", OpenAIAuthModeAgentIdentity, nil
 		}
@@ -1408,7 +1423,7 @@ func (s *OpenAIGatewayService) GetAccessToken(ctx context.Context, account *Acco
 			return "", "", errors.New("access_token not found in credentials")
 		}
 		return accessToken, "oauth", nil
-	case AccountTypeSetupToken:
+	case account.Type == AccountTypeSetupToken:
 		if !account.IsOpenAIOAuthLike() {
 			return "", "", fmt.Errorf("unsupported account type: %s", account.Type)
 		}
@@ -1417,7 +1432,7 @@ func (s *OpenAIGatewayService) GetAccessToken(ctx context.Context, account *Acco
 			return "", "", errors.New("access_token not found in credentials")
 		}
 		return accessToken, "oauth", nil
-	case AccountTypeAPIKey:
+	case account.Type == AccountTypeAPIKey:
 		if account.Platform == PlatformGrok {
 			apiKey := strings.TrimSpace(account.GetCredential("api_key"))
 			if apiKey == "" {

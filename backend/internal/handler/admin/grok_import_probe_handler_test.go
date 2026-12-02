@@ -53,6 +53,24 @@ func (s *grokImportAdminService) CreateAccount(_ context.Context, input *service
 	}, nil
 }
 
+func (s *grokImportAdminService) UpdateAccountAndClearError(_ context.Context, id int64, input *service.UpdateAccountInput) (*service.Account, error) {
+	s.mu.Lock()
+	s.updatedID = id
+	s.updateInput = input
+	s.mu.Unlock()
+	return &service.Account{
+		ID:          id,
+		Name:        "existing-grok",
+		Platform:    service.PlatformGrok,
+		Type:        service.AccountTypeOAuth,
+		Credentials: input.Credentials,
+		Extra:       input.Extra,
+		Status:      service.StatusActive,
+		Schedulable: true,
+		CreatedAt:   time.Now(),
+		UpdatedAt:   time.Now(),
+	}, nil
+}
 type grokImportOAuthClientStub struct{}
 
 func (grokImportOAuthClientStub) ExchangeCode(context.Context, string, string, string, string, string) (*xai.TokenResponse, error) {

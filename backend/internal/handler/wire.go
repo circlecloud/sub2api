@@ -276,6 +276,7 @@ func ProvideAdminOpenAIOAuthHandler(
 		rateLimitService,
 	)
 }
+
 // ProviderSet is the Wire provider set for all handlers
 var ProviderSet = wire.NewSet(
 	// Top-level handlers

@@ -1591,6 +1591,7 @@ export interface Account {
       last_result_at?: string
       error_code?: string
     }
+    openai_oauth_web_backend_enabled?: boolean
     openai_oauth_images_backend_enabled?: boolean
   } & Record<string, unknown>)
   proxy_id: number | null
@@ -1853,7 +1854,7 @@ export interface AccountUsageInfo {
   is_banned?: boolean       // 账号被封（forbidden_type=violation）
   needs_reauth?: boolean    // token 失效需重新授权（401）
 
-  // 机器可读错误码：forbidden / unauthenticated / rate_limited / network_error
+  // 机器可读错误码：unsupported / forbidden / unauthenticated / rate_limited / network_error
   error_code?: string
 
   error?: string            // usage 获取失败时的错误信息

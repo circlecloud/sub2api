@@ -218,6 +218,148 @@ func createErroredUpdateAndClearAccount(t *testing.T, client *dbent.Client) int6
 	return entity.ID
 }
 
+func TestUpdateAccountAndClearErrorCommitsAllStateTogether(t *testing.T) {
+	client := newUpdateAndClearTestClient(t)
+	accountID := createErroredUpdateAndClearAccount(t, client)
+	repo := &updateAndClearAccountRepo{client: client}
+	blocker := &updateAndClearRuntimeBlocker{}
+	svc := &adminServiceImpl{accountRepo: repo, entClient: client, runtimeBlocker: blocker}
+
+	updated, err := svc.UpdateAccountAndClearError(context.Background(), accountID, &UpdateAccountInput{
+		Credentials:         map[string]any{"access_token": "new-access", "refresh_token": "new-refresh"},
+		Extra:               map[string]any{"reauthorized": true},
+		RequiredPlatform:    PlatformOpenAI,
+		AllowedCurrentTypes: []string{AccountTypeOAuth},
+	})
+
+	require.NoError(t, err)
+	require.Equal(t, StatusActive, updated.Status)
+	require.Empty(t, updated.ErrorMessage)
+	require.True(t, updated.Schedulable)
+	require.Equal(t, "new-access", updated.Credentials["access_token"])
+	require.Equal(t, "new-refresh", updated.Credentials["refresh_token"])
+	require.Equal(t, map[string]any{"alias": "gpt-existing"}, updated.Credentials["model_mapping"])
+	require.Greater(t, updated.GetCredentialAsInt64("_token_version"), int64(7))
+	require.Equal(t, "keep", updated.Extra["operator_note"])
+	require.Equal(t, true, updated.Extra["reauthorized"])
+	require.NotContains(t, updated.Extra, modelRateLimitsKey)
+	require.NotContains(t, updated.Extra, "antigravity_quota_scopes")
+	require.Nil(t, updated.RateLimitedAt)
+	require.Nil(t, updated.RateLimitResetAt)
+	require.Nil(t, updated.OverloadUntil)
+	require.Nil(t, updated.TempUnschedulableUntil)
+	require.Empty(t, updated.TempUnschedulableReason)
+	require.Equal(t, []int64{accountID}, blocker.cleared)
+}
+
+func TestUpdateAccountAndClearErrorReturnsCommittedSnapshotWhenRequestContextCancelsAfterCommit(t *testing.T) {
+	client := newUpdateAndClearTestClient(t)
+	accountID := createErroredUpdateAndClearAccount(t, client)
+	ctx, cancel := context.WithCancel(context.Background())
+	repo := &updateAndClearAccountRepo{client: client, afterCommit: cancel}
+	blocker := &updateAndClearRuntimeBlocker{}
+	invalidator := &updateAndClearTokenInvalidator{}
+	svc := &adminServiceImpl{
+		accountRepo:           repo,
+		entClient:             client,
+		runtimeBlocker:        blocker,
+		tokenCacheInvalidator: invalidator,
+	}
+
+	updated, err := svc.UpdateAccountAndClearError(ctx, accountID, &UpdateAccountInput{
+		Credentials:         map[string]any{"access_token": "new-after-commit"},
+		RequiredPlatform:    PlatformOpenAI,
+		AllowedCurrentTypes: []string{AccountTypeOAuth},
+	})
+
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
+	require.NoError(t, err, "a committed credential update must not be reported as failed")
+	require.NotNil(t, updated)
+	require.Equal(t, "new-after-commit", updated.Credentials["access_token"])
+	require.Greater(t, updated.GetCredentialAsInt64("_token_version"), int64(7))
+	require.Equal(t, StatusActive, updated.Status)
+	require.True(t, updated.Schedulable)
+	require.Equal(t, []int64{accountID}, blocker.cleared)
+	require.Equal(t, 1, invalidator.calls)
+	require.NoError(t, invalidator.ctxErr)
+	require.Equal(t, accountID, invalidator.account.ID)
+}
+
+func TestUpdateAccountAndClearErrorRevalidatesLockedAccountAfterConcurrentTypeChange(t *testing.T) {
+	client := newUpdateAndClearTestClient(t)
+	accountID := createErroredUpdateAndClearAccount(t, client)
+	repo := &updateAndClearAccountRepo{
+		client: client,
+		lockedAccountOverride: &Account{
+			ID:          accountID,
+			Platform:    PlatformOpenAI,
+			Type:        AccountTypeAPIKey,
+			Credentials: map[string]any{"api_key": "concurrent-key"},
+			Extra:       map[string]any{"operator_note": "concurrent"},
+		},
+	}
+	svc := &adminServiceImpl{accountRepo: repo, entClient: client}
+
+	updated, err := svc.UpdateAccountAndClearError(context.Background(), accountID, &UpdateAccountInput{
+		Credentials:         map[string]any{"access_token": "must-not-write"},
+		RequiredPlatform:    PlatformOpenAI,
+		AllowedCurrentTypes: []string{AccountTypeOAuth, AccountTypeWeb},
+	})
+
+	require.Nil(t, updated)
+	require.ErrorContains(t, err, "account type changed")
+	require.Equal(t, 1, repo.lockedReadCalls)
+	stored, getErr := repo.GetByID(context.Background(), accountID)
+	require.NoError(t, getErr)
+	require.Equal(t, "old-access", stored.Credentials["access_token"])
+	require.Equal(t, StatusError, stored.Status)
+}
+
+func TestUpdateAccountAndClearErrorMergesAgainstLatestLockedCredentialsAndExtra(t *testing.T) {
+	client := newUpdateAndClearTestClient(t)
+	accountID := createErroredUpdateAndClearAccount(t, client)
+	repo := &updateAndClearAccountRepo{
+		client: client,
+		lockedAccountOverride: &Account{
+			ID:       accountID,
+			Name:     "reauth-target",
+			Platform: PlatformOpenAI,
+			Type:     AccountTypeOAuth,
+			Credentials: map[string]any{
+				"access_token":  "concurrent-access",
+				"refresh_token": "concurrent-refresh",
+				"model_mapping": map[string]any{"alias": "gpt-latest"},
+			},
+			Extra: map[string]any{
+				"operator_note":     "concurrent-note",
+				"concurrent_marker": true,
+				modelRateLimitsKey:  map[string]any{"gpt-5": map[string]any{"reason": "limited"}},
+			},
+			Status:      StatusError,
+			Schedulable: false,
+			Concurrency: 1,
+			Priority:    1,
+		},
+	}
+	svc := &adminServiceImpl{accountRepo: repo, entClient: client}
+
+	updated, err := svc.UpdateAccountAndClearError(context.Background(), accountID, &UpdateAccountInput{
+		Credentials:         map[string]any{"access_token": "reauthorized-access"},
+		Extra:               map[string]any{"reauthorized": true},
+		RequiredPlatform:    PlatformOpenAI,
+		AllowedCurrentTypes: []string{AccountTypeOAuth},
+	})
+
+	require.NoError(t, err)
+	require.Equal(t, "reauthorized-access", updated.Credentials["access_token"])
+	require.Equal(t, "concurrent-refresh", updated.Credentials["refresh_token"])
+	require.Equal(t, map[string]any{"alias": "gpt-latest"}, updated.Credentials["model_mapping"])
+	require.Equal(t, "concurrent-note", updated.Extra["operator_note"])
+	require.Equal(t, true, updated.Extra["concurrent_marker"])
+	require.Equal(t, true, updated.Extra["reauthorized"])
+	require.NotContains(t, updated.Extra, modelRateLimitsKey)
+}
+
 func TestUpdateAccountAndClearErrorImportedWebClientRefreshPairing(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -278,3 +420,158 @@ func TestUpdateAccountAndClearErrorImportedWebClientRefreshPairing(t *testing.T)
 	}
 }
 
+func TestUpdateAccountAndClearErrorReplacesMutuallyExclusiveOpenAIAuthenticationModes(t *testing.T) {
+	tests := []struct {
+		name       string
+		current    map[string]any
+		incoming   map[string]any
+		mode       OpenAICredentialMode
+		want       map[string]any
+		absentKeys []string
+	}{
+		{
+			name: "pat to session",
+			current: map[string]any{
+				"access_token": "old-pat", "auth_mode": OpenAIAuthModePersonalAccessToken,
+				"openai_auth_mode": "personal_access_token", "token_type": "Bearer",
+			},
+			incoming:   map[string]any{"access_token": "session-access", "refresh_token": "session-refresh", "client_id": "session-client"},
+			mode:       OpenAICredentialModeSession,
+			want:       map[string]any{"access_token": "session-access", "refresh_token": "session-refresh", "client_id": "session-client"},
+			absentKeys: []string{"auth_mode", "openai_auth_mode", "agent_runtime_id", "agent_private_key", "task_id"},
+		},
+		{
+			name: "agent to session",
+			current: map[string]any{
+				"auth_mode": OpenAIAuthModeAgentIdentity, "agent_runtime_id": "runtime-old",
+				"agent_private_key": "private-old", "task_id": "task-old",
+			},
+			incoming:   map[string]any{"access_token": "session-access", "refresh_token": "session-refresh", "id_token": "session-id"},
+			mode:       OpenAICredentialModeSession,
+			want:       map[string]any{"access_token": "session-access", "refresh_token": "session-refresh", "id_token": "session-id"},
+			absentKeys: []string{"auth_mode", "openai_auth_mode", "agent_runtime_id", "agent_private_key", "task_id"},
+		},
+		{
+			name: "pat to agent",
+			current: map[string]any{
+				"access_token": "old-pat", "auth_mode": OpenAIAuthModePersonalAccessToken,
+				"openai_auth_mode": "personal_access_token", "refresh_token": "stale-refresh",
+			},
+			incoming: map[string]any{
+				"auth_mode": OpenAIAuthModeAgentIdentity, "agent_runtime_id": "runtime-new",
+				"agent_private_key": "private-new", "task_id": "task-new",
+			},
+			mode: OpenAICredentialModeAgentIdentity,
+			want: map[string]any{
+				"auth_mode": OpenAIAuthModeAgentIdentity, "agent_runtime_id": "runtime-new",
+				"agent_private_key": "private-new", "task_id": "task-new",
+			},
+			absentKeys: []string{"access_token", "refresh_token", "id_token", "client_id", "openai_auth_mode", "login_method", "session"},
+		},
+		{
+			name: "session to agent",
+			current: map[string]any{
+				"access_token": "session-access", "refresh_token": "session-refresh", "id_token": "session-id",
+				"client_id": "session-client", "login_method": OpenAILoginMethodCodexImport,
+				"session": map[string]any{"refresh_token": "nested-refresh"},
+			},
+			incoming: map[string]any{
+				"auth_mode": OpenAIAuthModeAgentIdentity, "agent_runtime_id": "runtime-new",
+				"agent_private_key": "private-new", "task_id": "task-new",
+			},
+			mode: OpenAICredentialModeAgentIdentity,
+			want: map[string]any{
+				"auth_mode": OpenAIAuthModeAgentIdentity, "agent_runtime_id": "runtime-new",
+				"agent_private_key": "private-new", "task_id": "task-new",
+			},
+			absentKeys: []string{"access_token", "refresh_token", "id_token", "client_id", "openai_auth_mode", "login_method", "session"},
+		},
+		{
+			name: "session to pat",
+			current: map[string]any{
+				"access_token": "session-access", "refresh_token": "session-refresh", "id_token": "session-id",
+				"client_id": "session-client", "login_method": OpenAILoginMethodCodexImport,
+				"session": map[string]any{"refresh_token": "nested-refresh"},
+			},
+			incoming: map[string]any{"access_token": "new-pat", "auth_mode": OpenAIAuthModePersonalAccessToken},
+			mode:     OpenAICredentialModePAT,
+			want: map[string]any{
+				"access_token": "new-pat", "auth_mode": OpenAIAuthModePersonalAccessToken,
+				"openai_auth_mode": "personal_access_token", "token_type": "Bearer",
+			},
+			absentKeys: []string{"refresh_token", "id_token", "expires_at", "client_id", "login_method", "session", "agent_runtime_id", "agent_private_key", "task_id"},
+		},
+		{
+			name: "agent to pat",
+			current: map[string]any{
+				"auth_mode": OpenAIAuthModeAgentIdentity, "agent_runtime_id": "runtime-old",
+				"agent_private_key": "private-old", "task_id": "task-old",
+			},
+			incoming: map[string]any{"access_token": "new-pat", "auth_mode": OpenAIAuthModePersonalAccessToken},
+			mode:     OpenAICredentialModePAT,
+			want: map[string]any{
+				"access_token": "new-pat", "auth_mode": OpenAIAuthModePersonalAccessToken,
+				"openai_auth_mode": "personal_access_token", "token_type": "Bearer",
+			},
+			absentKeys: []string{"refresh_token", "session", "agent_runtime_id", "agent_private_key", "task_id"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := newUpdateAndClearTestClient(t)
+			accountID := createErroredUpdateAndClearAccount(t, client)
+			current := maps.Clone(tt.current)
+			current["model_mapping"] = map[string]any{"alias": "gpt-preserved"}
+			_, err := client.Account.UpdateOneID(accountID).SetCredentials(current).Save(context.Background())
+			require.NoError(t, err)
+
+			repo := &updateAndClearAccountRepo{client: client}
+			svc := &adminServiceImpl{accountRepo: repo, entClient: client}
+			updated, err := svc.UpdateAccountAndClearError(context.Background(), accountID, &UpdateAccountInput{
+				Credentials:          tt.incoming,
+				RequiredPlatform:     PlatformOpenAI,
+				AllowedCurrentTypes:  []string{AccountTypeOAuth},
+				OpenAICredentialMode: tt.mode,
+			})
+
+			require.NoError(t, err)
+			for key, want := range tt.want {
+				require.Equal(t, want, updated.Credentials[key], key)
+			}
+			for _, key := range tt.absentKeys {
+				require.NotContains(t, updated.Credentials, key)
+			}
+			require.Equal(t, map[string]any{"alias": "gpt-preserved"}, updated.Credentials["model_mapping"])
+		})
+	}
+}
+
+func TestUpdateAccountAndClearErrorRollsBackCredentialAndErrorChanges(t *testing.T) {
+	client := newUpdateAndClearTestClient(t)
+	accountID := createErroredUpdateAndClearAccount(t, client)
+	repo := &updateAndClearAccountRepo{client: client, failClearTemp: true}
+	blocker := &updateAndClearRuntimeBlocker{}
+	svc := &adminServiceImpl{accountRepo: repo, entClient: client, runtimeBlocker: blocker}
+
+	updated, err := svc.UpdateAccountAndClearError(context.Background(), accountID, &UpdateAccountInput{
+		Credentials:         map[string]any{"access_token": "new-access", "refresh_token": "new-refresh"},
+		RequiredPlatform:    PlatformOpenAI,
+		AllowedCurrentTypes: []string{AccountTypeOAuth},
+	})
+
+	require.Nil(t, updated)
+	require.ErrorContains(t, err, "clear temp state failed")
+	stored, getErr := repo.GetByID(context.Background(), accountID)
+	require.NoError(t, getErr)
+	require.Equal(t, StatusError, stored.Status)
+	require.Equal(t, "expired credential", stored.ErrorMessage)
+	require.False(t, stored.Schedulable)
+	require.Equal(t, "old-access", stored.Credentials["access_token"])
+	require.NotContains(t, stored.Credentials, "refresh_token")
+	require.Contains(t, stored.Extra, modelRateLimitsKey)
+	require.Contains(t, stored.Extra, "antigravity_quota_scopes")
+	require.NotNil(t, stored.RateLimitResetAt)
+	require.NotNil(t, stored.TempUnschedulableUntil)
+	require.Empty(t, blocker.cleared)
+}

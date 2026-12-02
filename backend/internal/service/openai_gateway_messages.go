@@ -176,7 +176,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	// 3c. ChatGPT/Codex accounts whose model supports tool_search get Claude
 	// Code's ToolSearch as the native protocol, keeping deferred tools out of
 	// the top-level tools.
-	if account.UsesOpenAICodexProtocol() && account.Platform != PlatformGrok &&
+	if (account.UsesOpenAICodexProtocol() || IsOpenAIChatGPTCodexAccount(account)) && account.Platform != PlatformGrok &&
 		string(accountCodexToolCapabilities(account, upstreamModel)["supports_search_tool"]) == "true" {
 		if err := apicompat.ApplyNativeToolSearch(&anthropicReq, responsesReq); err != nil {
 			return nil, fmt.Errorf("apply native tool_search: %w", err)

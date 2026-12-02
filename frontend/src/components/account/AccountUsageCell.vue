@@ -1045,6 +1045,13 @@ const isGeminiVertex = computed(() => {
 
 // Show usage windows for OAuth and Setup Token accounts
 const isOpenAILoginAccount = computed(() => isOpenAIWebAccount(props.account))
+
+const openAILoginMediaImageCount = computed(() => {
+  if (!isOpenAILoginAccount.value) return null
+  const count = usageInfo.value?.media_usage?.image_gen
+  return typeof count === 'number' && Number.isFinite(count) ? Math.max(0, count) : null
+})
+
 const showUsageWindows = computed(() => {
   // Gemini: we can always compute local usage windows from DB logs (simulated quotas).
   // 第三方上游 API Key 没有模拟配额，按普通 Key 账号展示今日统计与额度进度条。
@@ -1071,7 +1078,12 @@ const shouldFetchUsage = computed(() => {
     return props.account.type === 'oauth'
   }
   if (props.account.platform === 'openai') {
-    return props.account.type === 'oauth'
+    // OpenAI OAuth: 非 login 走 /usage API 获取 5h / 7d
+    // OpenAI Login（免费账号）：/usage API 返回 image_gen / file_upload 额度
+    return props.account.type === 'oauth' || isOpenAILoginAccount.value || isFireFlyAdobeAccount.value
+  }
+  if (props.account.platform === 'kiro') {
+    return props.account.type === 'oauth' || props.account.type === 'apikey'
   }
   return false
 })
@@ -1112,8 +1124,8 @@ const geminiUsageAvailable = computed(() => {
 })
 
 const hasOpenAIUsageFallback = computed(() => {
-  if (props.account.platform !== 'openai' || props.account.type !== 'oauth') return false
-  return !!usageInfo.value?.five_hour || !!usageInfo.value?.seven_day
+  if (props.account.platform !== 'openai' || props.account.type !== 'oauth' || isOpenAILoginAccount.value) return false
+  return !!usageInfo.value?.five_hour || !!usageInfo.value?.seven_day || !!usageInfo.value?.plus_priority
 })
 
 const hasOpenAIQuotaObservation = computed(() => {
@@ -1145,6 +1157,92 @@ const openAISevenDayEstimatedTotalCost = computed(() =>
 )
 
 const usageRefreshKey = computed(() => buildAccountUsageRefreshKey(props.account))
+
+interface OpenAILoginFreeQuotaRow {
+  key: 'image_gen' | 'file_upload'
+  label: string
+  value: string
+  testId: string
+  labelClass: string
+  valueClass: string
+}
+
+const hasOpenAIChatGPTInitSnapshot = computed(() => {
+  if (!isOpenAILoginAccount.value) return false
+  return !!usageInfo.value?.openai_chatgpt_init_updated_at
+})
+
+const formatOpenAILoginQuotaCount = (value: number): string => {
+  if (!Number.isFinite(value)) return '0'
+  const normalized = Math.max(0, value)
+  return Number.isInteger(normalized) ? normalized.toFixed(0) : normalized.toFixed(2)
+}
+
+const buildOpenAILoginFreeQuotaRow = (
+  key: 'image_gen' | 'file_upload',
+  label: string,
+  progress: UsageProgress | null | undefined,
+  showUnlimitedWhenMissing: boolean,
+): OpenAILoginFreeQuotaRow | null => {
+  if (!progress && !showUnlimitedWhenMissing) return null
+
+  const remaining = progress?.remaining_requests
+  const limit = progress?.limit_requests
+  const used = progress?.used_requests
+  const hasFiniteRemaining = typeof remaining === 'number' && Number.isFinite(remaining)
+  const hasFiniteLimit = typeof limit === 'number' && Number.isFinite(limit) && limit > 0
+  const hasFiniteUsed = typeof used === 'number' && Number.isFinite(used)
+  const remainingCount = hasFiniteRemaining
+    ? remaining
+    : hasFiniteLimit && hasFiniteUsed
+      ? limit - used
+      : null
+  const hasRemainingCount = typeof remainingCount === 'number' && Number.isFinite(remainingCount)
+  const value = hasRemainingCount
+    ? t('admin.accounts.usageWindow.chatgptRemaining', {
+      count: formatOpenAILoginQuotaCount(remainingCount),
+    })
+    : progress
+      ? t('admin.accounts.usageWindow.chatgptLimitUnknown')
+      : t('admin.accounts.usageWindow.chatgptUnlimited')
+
+  return {
+    key,
+    label,
+    value,
+    testId: `openai-login-${key.replace('_', '-')}-quota-value`,
+    labelClass: key === 'image_gen'
+      ? 'text-indigo-700 dark:text-indigo-300'
+      : 'text-emerald-700 dark:text-emerald-300',
+    valueClass: hasRemainingCount && remainingCount <= 0
+      ? 'text-red-600 dark:text-red-400'
+      : 'text-gray-700 dark:text-gray-300',
+  }
+}
+
+const openAILoginFreeQuotaRows = computed<OpenAILoginFreeQuotaRow[]>(() => {
+  if (!isOpenAILoginAccount.value || !usageInfo.value) return []
+  const rows: OpenAILoginFreeQuotaRow[] = []
+  const imageGenRow = buildOpenAILoginFreeQuotaRow(
+    'image_gen',
+    t('admin.accounts.usageWindow.chatgptImageGen'),
+    usageInfo.value.openai_image_gen,
+    hasOpenAIChatGPTInitSnapshot.value,
+  )
+  if (imageGenRow) rows.push(imageGenRow)
+
+  const fileUploadRow = buildOpenAILoginFreeQuotaRow(
+    'file_upload',
+    t('admin.accounts.usageWindow.chatgptFileUpload'),
+    usageInfo.value.openai_file_upload,
+    hasOpenAIChatGPTInitSnapshot.value,
+  )
+  if (fileUploadRow) rows.push(fileUploadRow)
+  return rows
+})
+
+// ChatGPT Login（免费账号）：有额度数据或 init 已确认没有 image_gen 限制时展示
+const hasOpenAILoginFreeQuota = computed(() => openAILoginFreeQuotaRows.value.length > 0)
 
 const shouldAutoLoadUsageOnMount = computed(() => {
   return shouldAutoFetchUsage.value

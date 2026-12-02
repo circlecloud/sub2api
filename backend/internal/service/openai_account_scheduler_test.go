@@ -1476,18 +1476,28 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_AlphaSearchAllowsAPIKey
 func TestOpenAIGatewayService_SelectAccountWithScheduler_AlphaSearchAgentIdentityMatrix(t *testing.T) {
 	resetOpenAIAdvancedSchedulerSettingCacheForTest()
 
-	ctx := context.Background()
-	groupID := int64(101202)
-	// OAuth account with empty model_mapping: foreign-family models (grok-*)
-	// are not servable by Codex upstream (#3662) and are dropped by the filter.
-	accounts := []Account{
+	tests := []struct {
+		name        string
+		accountType string
+		credentials map[string]any
+		wantSelect  bool
+	}{
 		{
-			ID:          38111,
-			Platform:    PlatformOpenAI,
-			Type:        AccountTypeOAuth,
-			Status:      StatusActive,
-			Schedulable: true,
-			Concurrency: 1,
+			name:        "web agent identity",
+			accountType: AccountTypeWeb,
+			credentials: map[string]any{"auth_mode": OpenAIAuthModeAgentIdentity},
+			wantSelect:  true,
+		},
+		{
+			name:        "plain web",
+			accountType: AccountTypeWeb,
+			wantSelect:  false,
+		},
+		{
+			name:        "web personal access token",
+			accountType: AccountTypeWeb,
+			credentials: map[string]any{"auth_mode": OpenAIAuthModePersonalAccessToken},
+			wantSelect:  false,
 		},
 	}
 

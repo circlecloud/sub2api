@@ -1,3 +1,5 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { defineComponent, h, reactive } from "vue";
 
 import { adminAPI } from "@/api";
 import SettingsOpenAIExtension from "../SettingsOpenAIExtension.vue";
@@ -32,7 +34,13 @@ vi.mock("@/api", () => ({
   },
 }));
 
+vi.mock("@/stores", () => ({
+  useAppStore: () => ({ showSuccess, showError }),
+}));
 
+vi.mock("@/utils/apiError", () => ({
+  extractApiErrorMessage: (_error: unknown, fallback: string) => fallback,
+}));
 
 vi.mock("vue-i18n", async () => {
   const actual = await vi.importActual<typeof import("vue-i18n")>("vue-i18n");
@@ -67,6 +75,52 @@ vi.mock("vue-i18n", async () => {
   };
 });
 
+const SelectStub = defineComponent({
+  props: {
+    modelValue: {
+      type: [String, Number, Boolean],
+      default: "",
+    },
+    options: {
+      type: Array,
+      default: () => [],
+    },
+    searchable: {
+      type: [Boolean, String],
+      default: "auto",
+    },
+    valueKey: {
+      type: String,
+      default: "value",
+    },
+    labelKey: {
+      type: String,
+      default: "label",
+    },
+  },
+  emits: ["update:modelValue", "search"],
+  setup(props, { attrs, emit }) {
+    return () =>
+      h(
+        "select",
+        {
+          ...attrs,
+          value: props.modelValue,
+          "data-searchable": String(props.searchable),
+          onChange: (event: Event) => {
+            const raw = (event.target as HTMLSelectElement).value;
+            const selected = (props.options as Array<Record<string, unknown>>).find(
+              (option) => String(option[props.valueKey]) === raw,
+            );
+            emit("update:modelValue", selected?.[props.valueKey] ?? raw);
+          },
+        },
+        (props.options as Array<Record<string, unknown>>).map((option) =>
+          h("option", { value: option[props.valueKey] as string | number }, String(option[props.labelKey] ?? "")),
+        ),
+      );
+  },
+});
 
 const ToggleStub = defineComponent({
   props: { modelValue: { type: Boolean, default: false } },
@@ -219,6 +273,19 @@ async function openOpenAISection(
   section: "request-processing" | "rectifier" | "model-list" | "warm-pool" | "web-capability",
 ) {
   await wrapper.get(`[data-testid="openai-section-tab-${section}"]`).trigger("click");
+  await flushPromises();
+}
+
+async function openWebCapabilitySection(wrapper: ReturnType<typeof mountExtension>) {
+  await openOpenAISection(wrapper, "web-capability");
+}
+
+async function openWebCapabilityTab(
+  wrapper: ReturnType<typeof mountExtension>,
+  tab: "web-settings" | "image-model-mapping",
+) {
+  await openWebCapabilitySection(wrapper);
+  await wrapper.get(`[data-testid="openai-web-capability-tab-${tab}"]`).trigger("click");
   await flushPromises();
 }
 

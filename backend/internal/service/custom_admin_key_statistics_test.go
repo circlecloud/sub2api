@@ -125,6 +125,29 @@ func TestScopedAdminBatchRejectsWholeRequestBeforeData(t *testing.T) {
 	}
 }
 
+func TestScopedAdminWebPassiveUsageChecksScope(t *testing.T) {
+	for _, allowed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("allowed=%t", allowed), func(t *testing.T) {
+			groupID := int64(2)
+			if allowed {
+				groupID = 1
+			}
+			account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeWeb, Status: StatusActive, GroupIDs: []int64{groupID}}
+			svc := &AccountUsageService{accountRepo: &stubQuotaAccountRepo{accounts: map[int64]*Account{1: account}}}
+			ctx := scopedStatisticsServiceContext("accounts.usage.read")
+			adminaccess.FromContext(ctx).Policy.Rules[0].AccountTypes = []string{AccountTypeWeb}
+			usage, err := svc.GetPassiveUsage(ctx, account.ID)
+			if allowed {
+				require.NoError(t, err)
+				require.Equal(t, "passive", usage.Source)
+			} else {
+				require.Nil(t, usage)
+				require.Equal(t, 404, infraerrors.Code(err))
+			}
+		})
+	}
+}
+
 func TestScopedAdminSnapshotWriteDoesNotNotifyAutomaticReset(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		a := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth, GroupIDs: []int64{1}}

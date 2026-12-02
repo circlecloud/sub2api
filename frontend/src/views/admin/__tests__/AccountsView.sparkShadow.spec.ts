@@ -294,6 +294,33 @@ describe('admin AccountsView — 账号行展示', () => {
     vi.unstubAllGlobals()
   })
 
+  it.each(['web', 'oauth'] as const)('%s 列表行传递真实套餐、隐私及父账号回退值', async (type) => {
+    const items = [
+      { id: 201, name: 'direct', platform: 'openai', type, credentials: { plan_type: 'free', chatgpt_plan_type: 'team' }, extra: { privacy_mode: 'training_off' }, parent_plan_type: 'plus', parent_privacy_mode: 'training_set_failed' },
+      { id: 202, name: 'legacy', platform: 'openai', type, credentials: { chatgpt_plan_type: 'free' }, extra: { privacy_mode: 'training_off' } },
+      { id: 203, name: 'inherited', platform: 'openai', type, parent_plan_type: 'free', parent_privacy_mode: 'training_off' },
+      { id: 204, name: 'missing', platform: 'openai', type },
+      { id: 205, name: 'unknown', platform: 'openai', type, extra: { privacy_mode: 'unknown' } }
+    ]
+    listAccounts.mockResolvedValue({ items, total: items.length, page: 1, page_size: 20, pages: 1 })
+    const wrapper = mountViewWithRow()
+    try {
+      await flushPromises()
+      for (const id of [201, 202, 203]) {
+        const badge = wrapper.get(`[data-account-id="${id}"]`).getComponent(PlatformTypeBadge)
+        expect(badge.props()).toMatchObject({ type, planType: 'free', privacyMode: 'training_off' })
+      }
+      const missing = wrapper.get('[data-account-id="204"]').getComponent(PlatformTypeBadge)
+      expect(missing.props('planType')).toBeUndefined()
+      expect(missing.props('privacyMode')).toBeUndefined()
+      const unknown = wrapper.get('[data-account-id="205"]').getComponent(PlatformTypeBadge)
+      expect(unknown.props('planType')).toBeUndefined()
+      expect(unknown.props('privacyMode')).toBe('unknown')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('影子行 email 单元格显示 parent_email，PlatformTypeBadge 接收 parent_plan_type/parent_privacy_mode', async () => {
     const shadowAccount = {
       id: 100,

@@ -320,6 +320,8 @@
                   :platform="row.platform"
                   :type="row.type"
                   :auth-mode="getOpenAIAuthMode(row)"
+                  :oauth-flow="row.credentials?.oauth_flow"
+                  :client-id="getOpenAIWebClientId(row.credentials)"
                   :plan-type="getAccountPlanType(row)"
                   :privacy-mode="row.extra?.privacy_mode || row.parent_privacy_mode"
                   :subscription-expires-at="row.credentials?.subscription_expires_at || row.parent_subscription_expires_at"
@@ -943,7 +945,8 @@ const accountSupportsBatchUsage = (account: Account) => {
   }
   if (account.platform === 'gemini') return true
   if (account.platform === 'antigravity') return account.type === 'oauth'
-  if (account.platform === 'openai') return account.type === 'oauth'
+  if (account.platform === 'kiro') return account.type === 'oauth' || account.type === 'apikey'
+  if (account.platform === 'openai') return account.type === 'oauth' || isOpenAIWebAccount(account) || (account.type === 'firefly' && account.credentials?.auth_mode === 'adobe')
   if (account.platform === 'grok') return account.type === 'oauth'
   return false
 }

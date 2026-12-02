@@ -56,9 +56,17 @@ func (s *OpenAIGatewayService) ForwardAlphaSearch(ctx context.Context, c *gin.Co
 		return nil, err
 	}
 
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
+	req, err := s.buildOpenAIAlphaSearchRequest(ctx, c, account, body, token)
+	if err != nil {
+		return nil, err
+	}
+
+	proxyURL, err := ResolveAccountProxyURL(ctx, s.proxyResolver, account, req.URL.String())
+	if err != nil {
+		if account.Proxy != nil && account.Proxy.IsPool() {
+			return nil, &UpstreamFailoverError{Origin: GatewayFailureOriginLocal, StatusCode: http.StatusBadGateway, Cause: fmt.Errorf("resolve alpha search proxy: %w", err)}
+		}
+		return nil, fmt.Errorf("resolve alpha search proxy: %w", err)
 	}
 	if err := s.ensureOpenAIAlphaSearchAuthMetadata(ctx, account, token, proxyURL); err != nil {
 		return nil, err
@@ -71,11 +79,6 @@ func (s *OpenAIGatewayService) ForwardAlphaSearch(ctx context.Context, c *gin.Co
 	// Responses 路径兜底，避免把可用账号误判为搜索不可用。
 	if account.IsOpenAIPersonalAccessToken() {
 		return s.forwardAlphaSearchViaResponsesWebSearch(ctx, c, account, body, token, proxyURL, requestedModel, upstreamModel)
-	}
-
-	req, err := s.buildOpenAIAlphaSearchRequest(ctx, c, account, body, token)
-	if err != nil {
-		return nil, err
 	}
 
 	upstreamStart := time.Now()
@@ -105,7 +108,7 @@ func (s *OpenAIGatewayService) ForwardAlphaSearch(ctx context.Context, c *gin.Co
 			if shouldApplyOpenAIAlphaSearchAccountErrorSideEffects(resp.StatusCode, upstreamMessage, respBody) {
 				shouldDisable = s.handleFailoverSideEffects(ctx, resp, account, respBody, openAIAlphaSearchSchedulingModel(account, requestedModel))
 			}
-			retryableOnSameAccount := !shouldDisable && account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode)
+			retryableOnSameAccount := !shouldDisable && (ShouldRetryFailoverOnSameAccount(account, resp.StatusCode) || (account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode)))
 			if account.IsOpenAIOAuthLike() && resp.StatusCode == http.StatusTooManyRequests {
 				return nil, s.newOpenAIAccountFailoverError(account, resp.StatusCode, resp.Header, respBody, upstreamMessage, shouldDisable, retryableOnSameAccount)
 			}
@@ -203,7 +206,7 @@ func (s *OpenAIGatewayService) forwardAlphaSearchViaResponsesWebSearch(
 			if shouldApplyOpenAIAlphaSearchAccountErrorSideEffects(resp.StatusCode, upstreamMessage, respBody) {
 				shouldDisable = s.handleFailoverSideEffects(ctx, resp, account, respBody, openAIAlphaSearchSchedulingModel(account, requestedModel))
 			}
-			retryableOnSameAccount := !shouldDisable && account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode)
+			retryableOnSameAccount := !shouldDisable && ShouldRetryFailoverOnSameAccount(account, resp.StatusCode)
 			if account.IsOpenAIOAuthLike() && resp.StatusCode == http.StatusTooManyRequests {
 				return nil, s.newOpenAIAccountFailoverError(account, resp.StatusCode, resp.Header, respBody, upstreamMessage, shouldDisable, retryableOnSameAccount)
 			}
@@ -411,7 +414,7 @@ func (s *OpenAIGatewayService) buildOpenAIAlphaSearchRequest(ctx context.Context
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 
-	if account.Type == AccountTypeOAuth {
+	if IsOpenAIChatGPTCodexAccount(account) {
 		req.Host = "chatgpt.com"
 		if err := resolveAndSetOpenAIChatGPTAccountHeaders(ctx, s.accountRepo, req.Header, account); err != nil {
 			return nil, fmt.Errorf("resolve chatgpt account headers: %w", err)
@@ -725,10 +728,10 @@ func (s *OpenAIGatewayService) openAIAlphaSearchURL(account *Account) (string, e
 	if account == nil {
 		return "", fmt.Errorf("account is required")
 	}
-	switch account.Type {
-	case AccountTypeOAuth, AccountTypeSetupToken:
+	if account.Type == AccountTypeOAuth || account.Type == AccountTypeSetupToken || IsOpenAIChatGPTCodexAccount(account) {
 		return chatgptCodexAlphaSearchURL, nil
-	case AccountTypeAPIKey:
+	}
+	if account.Type == AccountTypeAPIKey {
 		baseURL := account.GetOpenAIBaseURL()
 		if baseURL == "" {
 			return openAIPlatformAlphaSearchURL, nil
@@ -738,7 +741,6 @@ func (s *OpenAIGatewayService) openAIAlphaSearchURL(account *Account) (string, e
 			return "", err
 		}
 		return buildOpenAIEndpointURL(validatedURL, "/v1/alpha/search"), nil
-	default:
-		return "", fmt.Errorf("unsupported OpenAI account type: %s", account.Type)
 	}
+	return "", fmt.Errorf("unsupported OpenAI account type: %s", account.Type)
 }

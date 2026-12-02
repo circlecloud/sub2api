@@ -52,3 +52,10 @@ func MergePreservingSensitiveCreds(existing, incoming map[string]any) map[string
 	}
 	return out
 }
+
+// MergeOpenAIWebCredentialEdit applies the small editable credential delta from the
+// OpenAI Web edit page without deleting hidden login/session metadata. The page only
+// owns model_mapping; all omitted credential keys remain backend-managed.
+func MergeOpenAIWebCredentialEdit(existing, incoming map[string]any) map[string]any {
+	return MergeCredentials(existing, incoming)
+}

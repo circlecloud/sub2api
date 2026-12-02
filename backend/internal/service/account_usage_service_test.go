@@ -8,6 +8,11 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -145,6 +150,87 @@ func (r *accountUsageCodexProbeRepo) ClearError(_ context.Context, id int64) err
 		}
 	}
 	return nil
+}
+
+func TestOpenAIWebUsageForceRefreshProbeErrorReturnsUsageError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"detail":"rate limited"}`))
+	}))
+	defer server.Close()
+	restoreURL := openAIChatGPTConversationInitURLForTest(server.URL + "/backend-api/conversation/init")
+	defer restoreURL()
+	withOpenAIWebBackendAPIClientFactory(t, func(string) (*req.Client, error) { return req.C(), nil })
+
+	account := Account{
+		ID:       601,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeWeb,
+		Credentials: map[string]any{
+			"access_token": "test-token",
+			openAILoginCredentialSessionKey: map[string]any{
+				"access_token":  "test-token",
+				"cookie_header": "__Secure-next-auth.session-token=test-session",
+			},
+		},
+		Extra: map[string]any{
+			"openai_device_id":  "test-device",
+			"openai_session_id": "test-session-id",
+		},
+	}
+	repo := &accountUsageCodexProbeRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{account}}}
+	stubWebCodexProbe(t)
+	svc := &AccountUsageService{accountRepo: repo, cache: NewUsageCache()}
+
+	usage, err := svc.GetUsage(context.Background(), account.ID, true)
+	require.NoError(t, err)
+	require.NotNil(t, usage)
+	require.Equal(t, "OPENAI_WEB_USAGE_REFRESH_FAILED", usage.ErrorCode)
+	require.Equal(t, "failed to refresh OpenAI Web usage", usage.Error)
+}
+
+func TestOpenAIWebUsageInitialRefreshUpdateExtraErrorReturnsUsageError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(chatgptInitSampleBody))
+	}))
+	defer server.Close()
+	restoreURL := openAIChatGPTConversationInitURLForTest(server.URL + "/backend-api/conversation/init")
+	defer restoreURL()
+	withOpenAIWebBackendAPIClientFactory(t, func(string) (*req.Client, error) { return req.C(), nil })
+
+	account := Account{
+		ID:       602,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeWeb,
+		Credentials: map[string]any{
+			"access_token": "test-token",
+			openAILoginCredentialSessionKey: map[string]any{
+				"access_token":  "test-token",
+				"cookie_header": "__Secure-next-auth.session-token=test-session",
+			},
+		},
+		Extra: map[string]any{
+			"openai_device_id":  "test-device",
+			"openai_session_id": "test-session-id",
+		},
+	}
+	repo := &accountUsageCodexProbeRepo{
+		stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{account}},
+		updateExtraErr:        errors.New("persist extra failed"),
+	}
+	stubWebCodexProbe(t)
+	svc := &AccountUsageService{accountRepo: repo, cache: NewUsageCache()}
+
+	usage, err := svc.GetUsage(context.Background(), account.ID, false)
+	require.NoError(t, err)
+	require.NotNil(t, usage)
+	require.Equal(t, "OPENAI_WEB_USAGE_REFRESH_FAILED", usage.ErrorCode)
+	require.Equal(t, "failed to refresh OpenAI Web usage", usage.Error)
+	require.Nil(t, usage.OpenAIChatGPTInitUpdatedAt)
+	require.Nil(t, usage.OpenAIImageGen)
+	require.GreaterOrEqual(t, repo.updateExtraCalls, 1)
 }
 
 func TestShouldRefreshOpenAICodexSnapshot(t *testing.T) {
@@ -815,6 +901,272 @@ func TestAccountUsageService_GetUsage_OpenAILoginWithoutInitQueriesAndPersistsUs
 	require.NoError(t, err)
 	require.NotNil(t, persisted.ChatGPTFreeInitUpdatedAt())
 	require.Equal(t, 5.0, persisted.Extra["chatgpt_limits_image_gen_remaining"])
+}
+
+func TestAccountUsageService_OpenAIWebConcurrentInitialSingleAndBatchQueriesShareProbe(t *testing.T) {
+	var requestCount atomic.Int32
+	probeStarted := make(chan struct{})
+	releaseProbe := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if requestCount.Add(1) == 1 {
+			close(probeStarted)
+		}
+		<-releaseProbe
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(chatgptInitSampleBody))
+	}))
+	defer server.Close()
+	restore := openAIChatGPTConversationInitURLForTest(server.URL + "/backend-api/conversation/init")
+	defer restore()
+
+	repo := &snapshotUpdateAccountRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{{
+		ID:          911,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeWeb,
+		Status:      StatusActive,
+		Schedulable: true,
+		Credentials: map[string]any{
+			"access_token": "login-access-token",
+			"session": map[string]any{
+				"cookie_header": "secret=session",
+			},
+		},
+		Extra: map[string]any{
+			"openai_device_id":  "device-1",
+			"openai_session_id": "session-1",
+		},
+	}}}}
+	stubWebCodexProbe(t)
+	svc := &AccountUsageService{accountRepo: repo, cache: NewUsageCache()}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	var singleUsage *UsageInfo
+	var singleErr error
+	var batchUsage map[int64]*UsageInfo
+	var batchErrors map[int64]string
+	var batchErr error
+	go func() {
+		defer wg.Done()
+		singleUsage, singleErr = svc.GetUsage(context.Background(), 911, false)
+	}()
+	<-probeStarted
+	go func() {
+		defer wg.Done()
+		batchUsage, batchErrors, batchErr = svc.GetUsageBatch(context.Background(), []int64{911}, false)
+	}()
+	close(releaseProbe)
+	wg.Wait()
+
+	require.NoError(t, singleErr)
+	require.NoError(t, batchErr)
+	require.Equal(t, int32(1), requestCount.Load())
+	require.NotNil(t, singleUsage)
+	require.NotNil(t, singleUsage.OpenAIImageGen)
+	require.Empty(t, batchErrors[911])
+	require.NotNil(t, batchUsage[911])
+	require.NotNil(t, batchUsage[911].OpenAIImageGen)
+}
+
+func TestAccountUsageService_OpenAIWebConcurrentForceAndNonForceShareInFlightProbe(t *testing.T) {
+	t.Run("non-force starts first", func(t *testing.T) {
+		testOpenAIWebConcurrentRefreshesShareProbe(t, false, true)
+	})
+	t.Run("force starts first", func(t *testing.T) {
+		testOpenAIWebConcurrentRefreshesShareProbe(t, true, false)
+	})
+}
+
+func TestAccountUsageService_OpenAIWebConcurrentForceRefreshesShareInFlightProbe(t *testing.T) {
+	testOpenAIWebConcurrentRefreshesShareProbe(t, true, true)
+}
+
+func testOpenAIWebConcurrentRefreshesShareProbe(t *testing.T, firstForce, secondForce bool) {
+	t.Helper()
+	var requestCount atomic.Int32
+	probeStarted := make(chan struct{})
+	releaseProbe := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if requestCount.Add(1) == 1 {
+			close(probeStarted)
+		}
+		<-releaseProbe
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(chatgptInitSampleBody))
+	}))
+	defer server.Close()
+	restore := openAIChatGPTConversationInitURLForTest(server.URL + "/backend-api/conversation/init")
+	defer restore()
+
+	repo := &snapshotUpdateAccountRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{{
+		ID:          914,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeWeb,
+		Credentials: map[string]any{"access_token": "login-access-token"},
+		Extra: map[string]any{
+			"openai_device_id":  "device-1",
+			"openai_session_id": "session-1",
+		},
+	}}}}
+	stubWebCodexProbe(t)
+	svc := &AccountUsageService{accountRepo: repo, cache: NewUsageCache()}
+
+	account, err := repo.GetByID(context.Background(), 914)
+	require.NoError(t, err)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	results := make([]map[string]any, 2)
+	errs := make([]error, 2)
+	go func() {
+		defer wg.Done()
+		results[0], errs[0] = svc.refreshCoordinatedChatGPTFreeLoginUsage(context.Background(), account, firstForce)
+	}()
+	<-probeStarted
+	waiter := &webUsageFlightWaitContext{Context: context.Background(), entered: make(chan struct{})}
+	go func() {
+		defer wg.Done()
+		results[1], errs[1] = svc.refreshCoordinatedChatGPTFreeLoginUsage(waiter, account, secondForce)
+	}()
+	select {
+	case <-waiter.entered:
+	case <-time.After(time.Second):
+		close(releaseProbe)
+		t.Fatal("second product request did not join the existing flight")
+	}
+	close(releaseProbe)
+	wg.Wait()
+
+	require.NoError(t, errs[0])
+	require.NoError(t, errs[1])
+	require.Equal(t, int32(1), requestCount.Load())
+	require.Equal(t, results[0], results[1])
+	require.Equal(t, 5.0, results[0]["chatgpt_limits_image_gen_remaining"])
+}
+
+func TestAccountUsageService_OpenAIWebForceRefreshBypassesInitialReuse(t *testing.T) {
+	var requestCount atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requestCount.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(chatgptInitSampleBody))
+	}))
+	defer server.Close()
+	restore := openAIChatGPTConversationInitURLForTest(server.URL + "/backend-api/conversation/init")
+	defer restore()
+
+	repo := &accountUsageCodexProbeRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{{
+		ID:          912,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeWeb,
+		Credentials: map[string]any{"access_token": "login-access-token"},
+		Extra: map[string]any{
+			"openai_device_id":  "device-1",
+			"openai_session_id": "session-1",
+		},
+	}}}}
+	stubWebCodexProbe(t)
+	svc := &AccountUsageService{accountRepo: repo, cache: NewUsageCache()}
+
+	_, err := svc.GetUsage(context.Background(), 912, false)
+	require.NoError(t, err)
+	_, err = svc.GetUsage(context.Background(), 912, true)
+	require.NoError(t, err)
+	require.Equal(t, int32(2), requestCount.Load())
+}
+
+func TestAccountUsageService_OpenAIWebInitialUsageCacheExpiresActivelyWithoutDeletingReplacement(t *testing.T) {
+	cache := NewUsageCache()
+	cache.openAIWebInitialUsageTTL = 20 * time.Millisecond
+	svc := &AccountUsageService{cache: cache}
+
+	svc.storeOpenAIWebInitialUsage(915, map[string]any{"generation": "old"})
+	oldRaw, ok := cache.openAIWebInitialUsageCache.Load(int64(915))
+	require.True(t, ok)
+	oldEntry := oldRaw.(*openAIWebInitialUsageCache)
+
+	cache.openAIWebInitialUsageTTL = 100 * time.Millisecond
+	svc.storeOpenAIWebInitialUsage(915, map[string]any{"generation": "new"})
+	time.Sleep(40 * time.Millisecond)
+
+	currentRaw, ok := cache.openAIWebInitialUsageCache.Load(int64(915))
+	require.True(t, ok, "old entry cleanup must not delete a replacement")
+	require.NotSame(t, oldEntry, currentRaw)
+	updates, ok := svc.loadOpenAIWebInitialUsage(915)
+	require.True(t, ok)
+	require.Equal(t, "new", updates["generation"])
+
+	require.Eventually(t, func() bool {
+		_, exists := cache.openAIWebInitialUsageCache.Load(int64(915))
+		return !exists
+	}, time.Second, 10*time.Millisecond, "replacement entry should be actively removed at expiry")
+}
+
+func TestAccountUsageService_OpenAIWebInitialFailureImmediatelyRetriesProbe(t *testing.T) {
+	var requestCount atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if requestCount.Add(1) == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"detail":"rate limited"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(chatgptInitSampleBody))
+	}))
+	defer server.Close()
+	restore := openAIChatGPTConversationInitURLForTest(server.URL + "/backend-api/conversation/init")
+	defer restore()
+
+	repo := &accountUsageCodexProbeRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{{
+		ID:          916,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeWeb,
+		Credentials: map[string]any{"access_token": "login-access-token"},
+		Extra: map[string]any{
+			"openai_device_id":  "device-1",
+			"openai_session_id": "session-1",
+		},
+	}}}}
+	stubWebCodexProbe(t)
+	svc := &AccountUsageService{accountRepo: repo, cache: NewUsageCache()}
+
+	first, err := svc.GetUsage(context.Background(), 916, false)
+	require.NoError(t, err)
+	require.Equal(t, "OPENAI_WEB_USAGE_REFRESH_FAILED", first.ErrorCode)
+	second, err := svc.GetUsage(context.Background(), 916, false)
+	require.NoError(t, err)
+	require.Empty(t, second.ErrorCode)
+	require.NotNil(t, second.OpenAIImageGen)
+	require.Equal(t, int32(2), requestCount.Load())
+}
+
+func TestAccountUsageService_GetUsage_OpenAIWebExistingSnapshotDoesNotProbeWithoutForce(t *testing.T) {
+	var requestCount atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requestCount.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	restore := openAIChatGPTConversationInitURLForTest(server.URL + "/backend-api/conversation/init")
+	defer restore()
+
+	repo := &accountUsageCodexProbeRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{{
+		ID:          913,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeWeb,
+		Credentials: map[string]any{"access_token": "login-access-token"},
+		Extra: map[string]any{
+			"chatgpt_init_updated_at":            time.Now().UTC().Format(time.RFC3339),
+			"chatgpt_limits_image_gen_remaining": 4.0,
+		},
+	}}}}
+	stubWebCodexProbe(t)
+	svc := &AccountUsageService{accountRepo: repo, cache: NewUsageCache()}
+
+	usage, err := svc.GetUsage(context.Background(), 913, false)
+	require.NoError(t, err)
+	require.NotNil(t, usage)
+	require.Equal(t, int32(0), requestCount.Load())
+	require.NotNil(t, usage.OpenAIImageGen)
 }
 
 func TestAccountUsageService_GetUsage_OpenAILoginForceRefreshProbesChatGPTInit(t *testing.T) {

@@ -34,7 +34,6 @@ type OpenAIOAuthHandler struct {
 type openAIQuotaService interface {
 	QueryUsage(ctx context.Context, accountID int64) (*service.OpenAIQuotaUsage, error)
 	CacheResetCreditsSnapshot(ctx context.Context, accountID int64, credits *service.OpenAIRateLimitResetCredits) error
-	CacheCreditsSnapshot(ctx context.Context, accountID int64, usage *service.OpenAIQuotaUsage) error
 	CachePostResetSnapshot(ctx context.Context, accountID int64, usage *service.OpenAIQuotaUsage) error
 	ResetCredit(ctx context.Context, accountID int64) (*service.OpenAIQuotaResetResult, error)
 }
@@ -102,7 +101,23 @@ func NewOpenAIOAuthHandler(
 	openaiOAuthService *service.OpenAIOAuthService,
 	adminService service.AdminService,
 	quotaService *service.OpenAIQuotaService,
-	rateLimitService *service.RateLimitService,
+	rateLimitServices ...*service.RateLimitService,
+) *OpenAIOAuthHandler {
+	return NewOpenAIOAuthHandlerWithTokenCache(
+		openaiOAuthService,
+		adminService,
+		quotaService,
+		nil,
+		rateLimitServices...,
+	)
+}
+
+func NewOpenAIOAuthHandlerWithTokenCache(
+	openaiOAuthService *service.OpenAIOAuthService,
+	adminService service.AdminService,
+	quotaService *service.OpenAIQuotaService,
+	tokenCacheInvalidator service.TokenCacheInvalidator,
+	rateLimitServices ...*service.RateLimitService,
 ) *OpenAIOAuthHandler {
 	h := &OpenAIOAuthHandler{
 		openaiOAuthService:    openaiOAuthService,
@@ -258,16 +273,21 @@ func (h *OpenAIOAuthHandler) RefreshToken(c *gin.Context) {
 		return
 	}
 
-	var proxyURL string
-	if req.ProxyID != nil {
+	if scoped && req.ProxyID != nil {
 		proxy, err := h.adminService.GetProxy(c.Request.Context(), *req.ProxyID)
-		if scoped && (err != nil || proxy == nil || !proxy.IsActive() || proxy.IsExpired(time.Now())) {
+		if err != nil || proxy == nil || !proxy.IsActive() || proxy.IsExpired(time.Now()) {
 			response.BadRequest(c, "代理不可用")
 			return
 		}
-		if err == nil && proxy != nil {
-			proxyURL = proxy.URL()
+	}
+	proxyURL, err := h.openaiOAuthService.ResolveProxyIDURL(c.Request.Context(), req.ProxyID, "https://auth.openai.com/oauth/token")
+	if err != nil {
+		if scoped {
+			response.BadRequest(c, "代理不可用")
+			return
 		}
+		response.ErrorFrom(c, err)
+		return
 	}
 
 	// 未指定 client_id 时，根据请求路径平台自动设置默认值，避免 repository 层盲猜

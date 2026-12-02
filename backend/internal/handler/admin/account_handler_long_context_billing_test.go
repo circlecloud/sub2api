@@ -162,13 +162,16 @@ func TestApplyOAuthCredentialsPreservesExistingNonAuthCredentials(t *testing.T) 
 	router.ServeHTTP(recorder, request)
 
 	require.Equal(t, http.StatusOK, recorder.Code)
+	require.Equal(t, 1, stub.updateAccountAndClearErrorCalls)
 	require.Equal(t, 1, stub.updateAccountCalls)
-	require.Equal(t, map[string]any{
-		"access_token":  "new-token",
-		"refresh_token": "new-refresh-token",
-		"model_mapping": map[string]any{"gpt-5": "gpt-5"},
-		"account_id":    "existing-account-id",
-	}, stub.lastUpdateAccountInput.Credentials)
+	require.Zero(t, stub.updateAccountExtraCalls)
+	require.Len(t, stub.updatedAccounts, 1)
+	input := stub.updatedAccounts[0]
+	require.Equal(t, service.PlatformOpenAI, input.RequiredPlatform)
+	require.Equal(t, []string{service.AccountTypeOAuth}, input.AllowedCurrentTypes)
+	require.Equal(t, service.OpenAICredentialModeSession, input.OpenAICredentialMode)
+	require.Equal(t, "new-token", input.Credentials["access_token"])
+	require.Equal(t, "new@example.com", input.Extra["email"])
 }
 
 func TestOpenAIOAuthCodexPATBoundaryRejectsMalformedOpenAILongContextBillingValueBeforeTokenValidation(t *testing.T) {

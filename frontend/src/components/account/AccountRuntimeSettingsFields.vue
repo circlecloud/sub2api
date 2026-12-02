@@ -154,6 +154,13 @@ interface Props {
   showAutoPauseOnExpired?: boolean
 }
 
+const props = withDefaults(defineProps<Props>(), {
+  showProxy: true,
+  separateExpiry: false,
+  showAutoPauseOnExpired: true,
+  proxyPoolAssignment: null,
+  proxyPoolInherited: false
+})
 const emit = defineEmits<{
   'update:proxyId': [value: number | null]
   'update:proxyPoolConfig': [value: AccountProxyPoolConfig | null]

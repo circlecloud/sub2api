@@ -54,6 +54,8 @@ func TestEveryGatewayPOSTRouteIsClassifiedForPromptAuditCoverage(t *testing.T) {
 	}
 	excluded := map[string]string{
 		"/messages/count_tokens":     "tokenization only; it does not execute a model request",
+		"/files":                     "multipart asset upload accepts only opaque file bytes plus purpose metadata; this request does not execute those bytes as a model prompt",
+		"/images/preuploads":         "asset preupload accepts model routing plus opaque image/file bytes or URLs; it has no prompt field and does not execute uploaded content",
 		"/images/batches/:id/cancel": "control-plane cancellation with no user prompt",
 		"/stt":                       "speech transcription is not a text-generation prompt",
 		"/custom-voices":             "voice profile management has no model prompt",
@@ -95,17 +97,61 @@ func TestResponsesWebSocketHasFirstAndSubsequentTurnPromptGates(t *testing.T) {
 	require.GreaterOrEqual(t, strings.Count(string(routeSource), `.GET("/responses"`), 2)
 	handlerSource, err := os.ReadFile(filepath.Join("..", "..", "handler", "openai_gateway_handler.go"))
 	require.NoError(t, err)
-	require.Contains(t, string(handlerSource), `checkSecurityAuditStage`)
-	require.Contains(t, string(handlerSource), `"first_turn"`)
-	require.Contains(t, string(handlerSource), `"subsequent_turn"`)
 	wsStart := strings.Index(string(handlerSource), `func (h *OpenAIGatewayHandler) ResponsesWebSocket`)
 	require.NotEqual(t, -1, wsStart)
 	wsSource := string(handlerSource)[wsStart:]
-	require.Less(t,
-		strings.Index(wsSource, `"first_turn"`),
-		strings.Index(wsSource, `TryAcquireUserSlotForAPIKey`),
-		"the first response.create gate must precede per-request user/account slots",
+	requireSourceAnchorsInOrder(t, wsSource,
+		"the first response.create prompt gate must run before turn slots and any upstream proxy",
+		`h.checkSecurityAuditStage(c, reqLog, apiKey, subject, service.ContentModerationProtocolOpenAIResponses, reqModel, firstMessage, "first_turn")`,
+		`h.acquireOpenAIWSGenerationSlot(`,
+		`if !ensureUserSlotHeld()`,
+		`BeforeRequest: func(turn int, payload []byte, originalModel string) (hookErr error)`,
+		`h.checkSecurityAuditStage(c, reqLog, apiKey, subject, service.ContentModerationProtocolOpenAIResponses, model, payload, "subsequent_turn")`,
+		`BeforeTurn: func(turn int) (hookErr error)`,
+		`attemptHooks.BeforeTurn = func(turn int) (hookErr error)`,
+		`if err := hooks.BeforeTurn(turn); err != nil`,
+		`h.acquireOpenAIWSGenerationSlot(`,
+		`h.acquireOpenAIWSAccountSlotWithQueue(`,
+		`ProxyResponsesWebSocketFromClient(`,
 	)
+
+	ingressSource, err := os.ReadFile(filepath.Join("..", "..", "service", "openai_ws_forwarder_ingress.go"))
+	require.NoError(t, err)
+	requireSourceAnchorsInOrder(t, string(ingressSource),
+		"HTTP-bridge subsequent turns must pass the prompt gate before dispatch",
+		`if turn > 1 && hooks != nil && hooks.BeforeRequest != nil`,
+		`hooks.BeforeRequest(turn, currentBridgePayload.rawForHash, currentBridgePayload.originalModel)`,
+		`hooks.BeforeTurn(turn)`,
+		`result, bridgeErr := s.proxyOpenAIWSHTTPBridgeTurn(`,
+	)
+	requireSourceAnchorsInOrder(t, string(ingressSource),
+		"pooled WebSocket subsequent turns must pass the prompt gate before send-and-relay",
+		`if turn > 1 && !skipBeforeTurn && hooks != nil && hooks.BeforeRequest != nil`,
+		`hooks.BeforeRequest(turn, currentClientPayload, currentOriginalModel)`,
+		`hooks.BeforeTurn(turn)`,
+		`result, relayErr := sendAndRelay(`,
+	)
+
+	passthroughSource, err := os.ReadFile(filepath.Join("..", "..", "service", "openai_ws_v2_passthrough_adapter.go"))
+	require.NoError(t, err)
+	requireSourceAnchorsInOrder(t, string(passthroughSource),
+		"passthrough subsequent response.create frames must be filtered by the prompt gate before relay",
+		`policyClientConn := &openAIWSPolicyEnforcingFrameConn{`,
+		`hooks.BeforeRequest(turnNo, payload, requestModelForThisFrame)`,
+		`hooks.BeforeTurn(turnNo)`,
+		`relayResult, relayExit := openaiwsv2.RunEntry(`,
+		`policyClientConn,`,
+	)
+}
+
+func requireSourceAnchorsInOrder(t *testing.T, source, message string, anchors ...string) {
+	t.Helper()
+	cursor := 0
+	for _, anchor := range anchors {
+		relative := strings.Index(source[cursor:], anchor)
+		require.NotEqualf(t, -1, relative, "%s: missing semantic anchor %q", message, anchor)
+		cursor += relative + len(anchor)
+	}
 }
 
 func TestPromptAuditAdminRoutesRejectUnauthenticatedAndNonAdminRequests(t *testing.T) {

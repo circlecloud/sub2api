@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math/rand/v2"
 	"strconv"
@@ -83,6 +84,10 @@ func (m *openAITokenRuntimeMetricsStore) touchNow() {
 // OpenAITokenCache token cache interface.
 type OpenAITokenCache = GeminiTokenCache
 
+type openAITokenCredentialStateReader interface {
+	GetTokenCredentialState(context.Context, int64) (*Account, error)
+}
+
 // OpenAITokenProvider manages access_token for OpenAI OAuth accounts.
 type OpenAITokenProvider struct {
 	accountRepo        AccountRepository
@@ -147,16 +152,33 @@ func (p *OpenAITokenProvider) GetAccessToken(ctx context.Context, account *Accou
 	if account.Platform != PlatformOpenAI || account.Type != AccountTypeOAuth {
 		return "", errors.New("not an openai oauth account")
 	}
-
 	cacheKey := OpenAITokenCacheKey(account)
 
-	// 1) Try cache first.
+	// 1) Try cache first. Every hit is confirmed against the authoritative
+	// credential row before it can be returned. This is intentionally fail-closed:
+	// a stale scheduler/account snapshot plus a failed Redis invalidation must not
+	// resurrect a rotated PAT/OAuth token.
 	if p.tokenCache != nil {
-		if token, err := p.tokenCache.GetAccessToken(ctx, cacheKey); err == nil && strings.TrimSpace(token) != "" {
-			slog.Debug("openai_token_cache_hit", "account_id", account.ID)
-			return token, nil
-		} else if err != nil {
-			slog.Warn("openai_token_cache_get_failed", "account_id", account.ID, "error", err)
+		token, err := p.tokenCache.GetAccessToken(ctx, cacheKey)
+		cachedToken := strings.TrimSpace(token)
+		switch {
+		case err == nil && cachedToken != "":
+			latestAccount, valid, verifyErr := p.validateCachedToken(ctx, account, cacheKey, cachedToken)
+			if verifyErr != nil {
+				return "", verifyErr
+			}
+			account = latestAccount
+			if valid {
+				slog.Debug("openai_token_cache_hit", "account_id", account.ID)
+				return cachedToken, nil
+			}
+		case err != nil:
+			if !isRedisNilCacheMiss(err) {
+				slog.Warn("openai_token_cache_get_failed", "account_id", account.ID, "error", err)
+			}
+
+		case err == nil:
+			slog.Debug("openai_token_cache_miss", "account_id", account.ID)
 		}
 	}
 
@@ -196,8 +218,16 @@ func (p *OpenAITokenProvider) GetAccessToken(ctx context.Context, account *Accou
 					return "", waitErr
 				}
 				if strings.TrimSpace(token) != "" {
-					slog.Debug("openai_token_cache_hit_after_wait", "account_id", account.ID)
-					return token, nil
+					latestAccount, valid, verifyErr := p.validateCachedToken(ctx, account, cacheKey, token)
+					if verifyErr != nil {
+						return "", verifyErr
+					}
+					account = latestAccount
+					expiresAt = openAIExpiresAtForProvider(account)
+					if valid {
+						slog.Debug("openai_token_cache_hit_after_wait", "account_id", account.ID)
+						return strings.TrimSpace(token), nil
+					}
 				}
 			}
 		} else if result.Refreshed {
@@ -227,8 +257,16 @@ func (p *OpenAITokenProvider) GetAccessToken(ctx context.Context, account *Accou
 				return "", waitErr
 			}
 			if strings.TrimSpace(token) != "" {
-				slog.Debug("openai_token_cache_hit_after_wait", "account_id", account.ID)
-				return token, nil
+				latestAccount, valid, verifyErr := p.validateCachedToken(ctx, account, cacheKey, token)
+				if verifyErr != nil {
+					return "", verifyErr
+				}
+				account = latestAccount
+				expiresAt = openAIExpiresAtForProvider(account)
+				if valid {
+					slog.Debug("openai_token_cache_hit_after_wait", "account_id", account.ID)
+					return strings.TrimSpace(token), nil
+				}
 			}
 		}
 	}
@@ -238,38 +276,47 @@ func (p *OpenAITokenProvider) GetAccessToken(ctx context.Context, account *Accou
 		return "", errors.New("access_token not found in credentials")
 	}
 
-	// 3) Populate cache with TTL.
+	// 3) Confirm the snapshot once more before populating the cache. Cache misses
+	// already paid this read in the previous implementation; the lightweight
+	// credential-state query avoids loading groups/proxies on the hot path.
 	if p.tokenCache != nil {
-		latestAccount, isStale := CheckTokenVersion(ctx, account, p.accountRepo)
-		if isStale && latestAccount != nil {
-			slog.Debug("openai_token_version_stale_use_latest", "account_id", account.ID)
-			accessToken = latestAccount.GetOpenAIAccessToken()
-			if strings.TrimSpace(accessToken) == "" {
-				return "", errors.New("access_token not found after version check")
+		if p.accountRepo != nil {
+			latestAccount, err := p.loadAuthoritativeTokenAccount(ctx, account.ID)
+			if err != nil {
+				return "", fmt.Errorf("verify openai token version before cache write: %w", err)
 			}
-		} else {
-			ttl := 30 * time.Minute
-			if refreshFailed {
-				if p.refreshPolicy.FailureTTL > 0 {
-					ttl = p.refreshPolicy.FailureTTL
-				} else {
-					ttl = time.Minute
-				}
-				slog.Debug("openai_token_cache_short_ttl", "account_id", account.ID, "reason", "refresh_failed")
-			} else if expiresAt != nil {
-				until := time.Until(*expiresAt)
-				switch {
-				case until > openAITokenCacheSkew:
-					ttl = until - openAITokenCacheSkew
-				case until > 0:
-					ttl = until
-				default:
-					ttl = time.Minute
+			if openAITokenCredentialSnapshotStale(account, latestAccount) {
+				slog.Debug("openai_token_version_stale_use_latest", "account_id", account.ID)
+				account = latestAccount
+				accessToken = openAIAccessTokenForProvider(account)
+				expiresAt = openAIExpiresAtForProvider(account)
+				if strings.TrimSpace(accessToken) == "" {
+					return "", errors.New("access_token not found after version check")
 				}
 			}
-			if err := p.tokenCache.SetAccessToken(ctx, cacheKey, accessToken, ttl); err != nil {
-				slog.Warn("openai_token_cache_set_failed", "account_id", account.ID, "error", err)
+		}
+
+		ttl := 30 * time.Minute
+		if refreshFailed {
+			if p.refreshPolicy.FailureTTL > 0 {
+				ttl = p.refreshPolicy.FailureTTL
+			} else {
+				ttl = time.Minute
 			}
+			slog.Debug("openai_token_cache_short_ttl", "account_id", account.ID, "reason", "refresh_failed")
+		} else if expiresAt != nil {
+			until := time.Until(*expiresAt)
+			switch {
+			case until > openAITokenCacheSkew:
+				ttl = until - openAITokenCacheSkew
+			case until > 0:
+				ttl = until
+			default:
+				ttl = time.Minute
+			}
+		}
+		if err := p.tokenCache.SetAccessToken(ctx, cacheKey, accessToken, ttl); err != nil {
+			slog.Warn("openai_token_cache_set_failed", "account_id", account.ID, "error", err)
 		}
 	}
 
@@ -310,6 +357,135 @@ func (p *OpenAITokenProvider) disableAccountMissingRefreshToken(account *Account
 		"account_id", account.ID,
 		"reason", reason,
 	)
+}
+
+func openAIRefreshTokenForProvider(account *Account) string {
+	if IsOpenAIWebAccount(account) {
+		return OpenAIWebRefreshTokenFromAccount(account)
+	}
+	if account == nil {
+		return ""
+	}
+	return account.GetOpenAIRefreshToken()
+}
+
+func openAIAccountNeedsRefreshForProvider(account *Account, refreshWindow time.Duration) bool {
+	if account == nil {
+		return false
+	}
+	if IsOpenAIWebAccount(account) {
+		if strings.TrimSpace(OpenAIWebRefreshTokenFromAccount(account)) == "" {
+			return false
+		}
+		expiresAt := openAIExpiresAtForProvider(account)
+		return expiresAt == nil || time.Until(*expiresAt) <= refreshWindow
+	}
+	expiresAt := account.GetCredentialAsTime("expires_at")
+	return expiresAt == nil || time.Until(*expiresAt) <= refreshWindow
+}
+
+func openAIExpiresAtForProvider(account *Account) *time.Time {
+	if IsOpenAIWebAccount(account) {
+		raw := strings.TrimSpace(OpenAIWebExpiresAtFromAccount(account))
+		if raw == "" {
+			return nil
+		}
+		if t, err := time.Parse(time.RFC3339, raw); err == nil {
+			return &t
+		}
+		if ts, err := strconv.ParseInt(raw, 10, 64); err == nil {
+			t := time.Unix(ts, 0)
+			return &t
+		}
+		return nil
+	}
+	if account == nil {
+		return nil
+	}
+	return account.GetCredentialAsTime("expires_at")
+}
+
+func openAIAccessTokenForProvider(account *Account) string {
+	if IsOpenAIWebAccount(account) {
+		token, err := OpenAIWebAccessTokenFromAccount(account)
+		if err == nil {
+			return token
+		}
+		return ""
+	}
+	if account == nil {
+		return ""
+	}
+	return account.GetCredential("access_token")
+}
+
+func (p *OpenAITokenProvider) loadAuthoritativeTokenAccount(ctx context.Context, accountID int64) (*Account, error) {
+	if p == nil || p.accountRepo == nil {
+		return nil, errors.New("account repository is not configured")
+	}
+	var (
+		account *Account
+		err     error
+	)
+	if reader, ok := p.accountRepo.(openAITokenCredentialStateReader); ok {
+		account, err = reader.GetTokenCredentialState(ctx, accountID)
+	} else {
+		account, err = p.accountRepo.GetByID(ctx, accountID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if account == nil {
+		return nil, ErrAccountNotFound
+	}
+	if _, err := NormalizeOpenAIOAuthFlow(account.GetCredential("oauth_flow")); err != nil {
+		return nil, err
+	}
+	if account.IsOpenAISiwc() {
+		return nil, ErrOpenAISiwcInferenceUnavailable
+	}
+	if account.Platform != PlatformOpenAI || (account.Type != AccountTypeOAuth && !IsOpenAIWebAccount(account)) {
+		return nil, errors.New("authoritative account is no longer an openai oauth account")
+	}
+	return account, nil
+}
+
+func openAITokenCredentialSnapshotStale(snapshot, authoritative *Account) bool {
+	if snapshot == nil || authoritative == nil {
+		return true
+	}
+	if snapshot.GetCredentialAsInt64("_token_version") != authoritative.GetCredentialAsInt64("_token_version") {
+		return true
+	}
+	return strings.TrimSpace(openAIAccessTokenForProvider(snapshot)) != strings.TrimSpace(openAIAccessTokenForProvider(authoritative))
+}
+
+func (p *OpenAITokenProvider) validateCachedToken(ctx context.Context, snapshot *Account, cacheKey, cachedToken string) (*Account, bool, error) {
+	authoritative, err := p.loadAuthoritativeTokenAccount(ctx, snapshot.ID)
+	if err != nil {
+		return nil, false, fmt.Errorf("verify openai token cache hit: %w", err)
+	}
+	authoritativeToken := strings.TrimSpace(openAIAccessTokenForProvider(authoritative))
+	if authoritativeToken == "" {
+		// Some runtime projections intentionally omit the bearer token and rely on
+		// Redis as the token store. Only accept that shape when both snapshots omit
+		// the token and their version matches; an account edit that removes or
+		// rotates credentials advances _token_version and still invalidates the hit.
+		if strings.TrimSpace(openAIAccessTokenForProvider(snapshot)) == "" &&
+			snapshot.GetCredentialAsInt64("_token_version") == authoritative.GetCredentialAsInt64("_token_version") {
+			return authoritative, true, nil
+		}
+		return nil, false, errors.New("authoritative openai access_token is missing")
+	}
+	if !openAITokenCredentialSnapshotStale(snapshot, authoritative) && strings.TrimSpace(cachedToken) == authoritativeToken {
+		return authoritative, true, nil
+	}
+
+	slog.Warn("openai_token_cache_credential_mismatch", "account_id", snapshot.ID)
+	if deleteErr := p.tokenCache.DeleteAccessToken(ctx, cacheKey); deleteErr != nil {
+		slog.Warn("openai_token_cache_delete_mismatch_failed", "account_id", snapshot.ID, "error", deleteErr)
+	}
+	return authoritative, false, nil
 }
 
 func (p *OpenAITokenProvider) waitForTokenAfterLockRace(ctx context.Context, cacheKey string) (string, error) {
