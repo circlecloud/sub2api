@@ -748,6 +748,92 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     wrapper.unmount()
   })
 
+  it.each([
+    { path: 'form', enabled: false },
+    { path: 'form', enabled: true },
+    { path: 'shared', enabled: false },
+    { path: 'shared', enabled: true }
+  ])('saves Seedream-only with explicit opt-in: %j', async ({ path, enabled }) => {
+    const wrapper = mountModal()
+    await selectButtonByText(wrapper, 'OpenAI')
+    await selectButtonByText(wrapper, 'API Key')
+    const checkbox = (value: string) => wrapper.get<HTMLInputElement>(`[data-testid="openai-endpoint-capability-${value}"]`)
+    expect(checkbox('seedream').element.checked).toBe(false)
+    await checkbox('seedream').setValue(true)
+    expect(checkbox('images_generations').element.checked).toBe(false)
+    expect(checkbox('images_edits').element.checked).toBe(false)
+    for (const image of ['images_generations', 'images_edits']) {
+      await checkbox(image).setValue(true)
+      expect(checkbox('seedream').element.checked).toBe(false)
+      await checkbox('seedream').setValue(true)
+      expect(checkbox(image).element.checked).toBe(false)
+    }
+    await checkbox('chat_completions').setValue(false)
+    await checkbox('embeddings').setValue(false)
+    await checkbox('seedream').setValue(false)
+    expect(checkbox('seedream').element.checked).toBe(true)
+    const toggle = wrapper.get('[data-testid="openai-images-edits-text-as-image"]')
+    expect(toggle.attributes('disabled')).toBeUndefined()
+    expect(toggle.attributes('aria-checked')).toBe('false')
+    expect(wrapper.find('[data-testid="text-as-image-unavailable"]').exists()).toBe(false)
+    if (enabled) await toggle.trigger('click')
+    await wrapper.get('form#create-account-form input[type="text"]').setValue('Seedream only')
+    await wrapper.get('form#create-account-form input[type="password"]').setValue('test-key')
+    if (path === 'form') {
+      await wrapper.get('form#create-account-form').trigger('submit.prevent')
+    } else {
+      const setup = (wrapper.vm as unknown as { $: { setupState: {
+        buildOpenAIExtra: () => Record<string, unknown> | undefined
+        createAccountAndFinish: (platform: string, type: string, credentials: Record<string, unknown>, extra?: Record<string, unknown>) => Promise<void>
+      } } }).$.setupState
+      await setup.createAccountAndFinish('openai', 'apikey', { api_key: 'test-key', base_url: 'https://custom.example/ark/v3' }, setup.buildOpenAIExtra())
+    }
+    await flushPromises()
+    expect(createAccountMock).toHaveBeenCalledOnce()
+    const payload = createAccountMock.mock.calls[0][0]
+    expect(payload.credentials.openai_capabilities).toEqual({
+      seedream: true, chat_completions: false, embeddings: false, images_generations: false, images_edits: false
+    })
+    if (path === 'shared') expect(payload.credentials.base_url).toBe('https://custom.example/ark/v3')
+    expect(payload.extra.openai_images_edits_text_as_image).toBe(enabled)
+    expect(resolveOpenAIEndpointCapabilities(payload.credentials.openai_capabilities)).toEqual(['seedream'])
+    await wrapper.setProps({ show: false })
+    await wrapper.setProps({ show: true })
+    await selectButtonByText(wrapper, 'OpenAI')
+    await selectButtonByText(wrapper, 'API Key')
+    await wrapper.get('[data-testid="openai-endpoint-capability-seedream"]').setValue(true)
+    expect(wrapper.get('[data-testid="openai-images-edits-text-as-image"]').attributes('aria-checked')).toBe('false')
+    wrapper.unmount()
+  })
+
+  it.each(['seedream', 'images_edits', 'images_generations'] as const)('saves text conversion using the final route %s', async finalRoute => {
+    const wrapper = mountModal()
+    await selectButtonByText(wrapper, 'OpenAI')
+    await selectButtonByText(wrapper, 'API Key')
+    const checkbox = (value: string) => wrapper.get(`[data-testid="openai-endpoint-capability-${value}"]`)
+    await checkbox('seedream').setValue(true)
+    await checkbox('chat_completions').setValue(false)
+    await checkbox('embeddings').setValue(false)
+    const toggle = wrapper.get('[data-testid="openai-images-edits-text-as-image"]')
+    await toggle.trigger('click')
+    await checkbox('images_generations').setValue(true)
+    expect(toggle.attributes('disabled')).toBeDefined()
+    expect(toggle.attributes('aria-checked')).toBe('true')
+    if (finalRoute !== 'images_generations') await checkbox(finalRoute).setValue(true)
+    if (finalRoute === 'images_edits') await checkbox('images_generations').setValue(false)
+    const eligible = finalRoute !== 'images_generations'
+    expect(toggle.attributes('disabled') !== undefined).toBe(!eligible)
+    await wrapper.get('form#create-account-form input[type="text"]').setValue('Final image route')
+    await wrapper.get('form#create-account-form input[type="password"]').setValue('test-key')
+    await wrapper.get('form#create-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(createAccountMock).toHaveBeenCalledOnce()
+    const payload = createAccountMock.mock.calls[0][0]
+    expect(resolveOpenAIEndpointCapabilities(payload.credentials.openai_capabilities)).toEqual([finalRoute])
+    expect(payload.extra.openai_images_edits_text_as_image).toBe(eligible ? true : undefined)
+    wrapper.unmount()
+  })
+
   it('submits a non-empty OpenAI endpoint subset in fixed order', async () => {
     const wrapper = mountModal()
     await selectButtonByText(wrapper, 'OpenAI')

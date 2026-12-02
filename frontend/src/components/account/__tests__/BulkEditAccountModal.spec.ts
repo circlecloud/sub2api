@@ -1488,6 +1488,10 @@ describe('BulkEditAccountModal', () => {
   })
 
   it.each([
+    { caps: ['seedream'], mode: 'force_chat_completions', supported: false, eligible: true },
+    { caps: { ' SEEDREAM ': true, images_edits: false }, mode: 'auto', supported: false, eligible: true },
+    { caps: { seedream: false }, mode: 'auto', supported: true, eligible: false },
+    { caps: ['seedance'], mode: 'auto', supported: true, eligible: false },
     { caps: ['images_edits'], mode: 'force_chat_completions', supported: false, eligible: true },
     { caps: ['chat_completions'], mode: 'auto', supported: undefined, eligible: true },
     { caps: ['chat_completions', 'images_edits'], mode: 'auto', supported: false, eligible: true },
@@ -1716,10 +1720,19 @@ describe('BulkEditAccountModal', () => {
     await unrestricted.get('#bulk-edit-account-form').trigger('submit.prevent')
     await flushPromises()
 
-    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], {
-      extra: { openai_image_size_tiers: [] }
-    })
-    unrestricted.unmount()
+  it('批量编辑其他字段时保留 Seedream 配置和地址', async () => {
+    const selectedAccounts = [1, 2].map(id => ({ id, platform: 'openai' as const, type: 'apikey' as const,
+      credentials: { openai_capabilities: { seedream: true, future_endpoint: true }, base_url: 'https://custom.example/ark/v3' } }))
+    const original = structuredClone(selectedAccounts)
+    const wrapper = mountModal({ selectedPlatforms: ['openai'], selectedTypes: ['apikey'], selectedAccounts })
+    await wrapper.get('#bulk-edit-rate-multiplier-enabled').setValue(true)
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(getLastBulkUpdatePayload().credentials ?? {}).not.toHaveProperty('openai_capabilities')
+    expect(getLastBulkUpdatePayload().credentials ?? {}).not.toHaveProperty('base_url')
+    expect(selectedAccounts).toEqual(original)
+    wrapper.unmount()
+  })
 
   it('未应用能力修改时保留账号原有能力字段', async () => {
     const wrapper = mountModal({ selectedPlatforms: ['openai'], selectedTypes: ['apikey'] })

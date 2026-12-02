@@ -1147,8 +1147,32 @@ func (s *OpenAIGatewayService) ForwardImages(
 	if parsed == nil {
 		return nil, fmt.Errorf("parsed images request is required")
 	}
-	switch account.Type {
-	case AccountTypeAPIKey:
+	if err := validateOpenAIImageTaskReferenceByteLimits(&OpenAIImageTask{
+		referenceInputs: parsed.referenceInputs, Uploads: parsed.Uploads,
+		InputImageURLs: parsed.InputImageURLs, MaskUpload: parsed.MaskUpload, MaskImageURL: parsed.MaskImageURL,
+	}); err != nil {
+		return nil, err
+	}
+	schedulingModel := resolveOpenAIImagesRequestModel(parsed)
+	if mapped := strings.TrimSpace(channelMappedModel); mapped != "" {
+		schedulingModel = mapped
+	}
+	ctx = withModelRouterSchedulingModel(ctx, account, schedulingModel)
+	switch {
+	case account.Type == AccountTypeAPIKey:
+		if account.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilitySeedream) {
+			task, err := OpenAIImagesRequestToTask(parsed, body)
+			if err != nil {
+				return nil, err
+			}
+			plan, err := planOpenAIImagesRoute(task, account, false)
+			if err != nil {
+				return nil, err
+			}
+			upstreamCtx, release := detachUpstreamContext(ctx)
+			defer release()
+			return s.ForwardOpenAIImageByRoute(upstreamCtx, c, account, task, plan, channelMappedModel)
+		}
 		return s.forwardOpenAIImagesAPIKey(ctx, c, account, body, parsed, channelMappedModel)
 	case account.Type == AccountTypeOAuth || account.Type == AccountTypeSetupToken || IsOpenAIWebAccount(account):
 		credentialAccount, err := resolveCredentialAccount(ctx, s.accountRepo, account)
@@ -1233,11 +1257,17 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 		return nil, fmt.Errorf("resolve proxy: %w", err)
 	}
 	upstreamStart := time.Now()
+	upstreamReq, seedreamTiming := traceSeedreamAttempt(upstreamReq, account, upstreamStart)
 	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
 	SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 	if err != nil {
 		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
 	}
+	firstByteTracker := trackResponseFirstByte(resp, upstreamStart)
+	defer func() {
+		firstByteTracker.applyOpenAITiming(forwardResult)
+		seedreamTiming.applyOpenAITiming(forwardResult)
+	}()
 	if resp.StatusCode >= 400 {
 		respBody := s.readUpstreamErrorBody(resp)
 		_ = resp.Body.Close()
@@ -1395,12 +1425,23 @@ func (s *OpenAIGatewayService) buildOpenAIImagesRequest(
 		targetURL = openAIImagesEditsURL
 	}
 	baseURL := account.GetOpenAIBaseURL()
+	seedream := account.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilitySeedream)
+	if seedream {
+		baseURL = strings.TrimSpace(account.GetCredential("base_url"))
+		if baseURL == "" {
+			baseURL = "https://ark.cn-beijing.volces.com/api/v3"
+		}
+	}
 	if baseURL != "" {
 		validatedURL, err := s.validateUpstreamBaseURL(baseURL)
 		if err != nil {
 			return nil, err
 		}
-		targetURL = buildOpenAIImagesURL(validatedURL, endpoint)
+		if seedream {
+			targetURL = buildSeedreamImagesURL(validatedURL)
+		} else {
+			targetURL = buildOpenAIImagesURL(validatedURL, endpoint)
+		}
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))

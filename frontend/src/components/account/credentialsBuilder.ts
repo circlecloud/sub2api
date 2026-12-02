@@ -13,6 +13,32 @@ export const visibleOpenAIEndpointCapabilities: OpenAIEndpointCapability[] = [
   ...defaultOpenAIEndpointCapabilities, 'seedance', 'seedream'
 ]
 
+const isStandardImageCapability = (value: unknown) =>
+  typeof value === 'string' && ['images_generations', 'images_edits'].includes(value.trim().toLowerCase())
+
+// Stored conflicting selections prefer the explicitly enabled Ark image route.
+// Preserve unknown extension values and never mutate the stored credentials.
+const excludeSeedreamConflicts = <T>(values: readonly T[]): T[] =>
+  values.some(value => typeof value === 'string' && value.trim().toLowerCase() === 'seedream')
+    ? values.filter(value => !isStandardImageCapability(value))
+    : [...values]
+
+export const normalizeOpenAIEndpointCapabilities = (values: readonly unknown[]) => {
+  const selected = excludeSeedreamConflicts(values)
+  return visibleOpenAIEndpointCapabilities.filter(value => selected.includes(value))
+}
+
+// The newly selected route wins; deselection and last-item guards stay in the form.
+export function enableOpenAIEndpointCapability(
+  values: readonly OpenAIEndpointCapability[],
+  capability: OpenAIEndpointCapability
+): OpenAIEndpointCapability[] {
+  const retained = isStandardImageCapability(capability)
+    ? values.filter(value => value !== 'seedream')
+    : values
+  return normalizeOpenAIEndpointCapabilities([...retained, capability])
+}
+
 // Match Account.openAIEndpointCapabilitySet: ineffective values use defaults,
 // while a recognized boolean map can explicitly disable every capability.
 export function resolveOpenAIEndpointCapabilities(raw: unknown): string[] {

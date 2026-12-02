@@ -118,12 +118,29 @@ describe('AccountTestModal', () => {
     localStorage.clear()
   })
 
+  it.each(['doubao-seedream-4-0-250828', 'seedream-4.0'])('shows image prompt for %s and submits automatic image test', async (model) => {
+    getAvailableModelsMock.mockResolvedValue([{ id: model, display_name: model }])
+    const wrapper = mount(AccountTestModal, {
+      props: { show: true, account: { ...buildAccount(), type: 'apikey' } },
+      global: { stubs: { BaseDialog: BaseDialogStub, Select: SelectStub, TextArea: TextAreaStub, Icon: true } }
+    })
+    await flushPromises()
+    ;(wrapper.vm as any).selectedModelId = model
+    await flushPromises()
+    expect(wrapper.find('textarea').exists()).toBe(true)
+    ;(wrapper.vm as any).testPrompt = 'draw a cat'
+    await (wrapper.vm as any).startTest()
+    expect(JSON.parse((global.fetch as any).mock.calls[0][1].body)).toMatchObject({ model_id: model, prompt: 'draw a cat', mode: 'default' })
+    wrapper.unmount()
+  })
+
   it('appends mixed attachments, removes items, and submits compatible payloads', async () => {
     const wrapper = mount(AccountTestModal, {
       props: { show: true, account: { ...buildAccount(), type: 'apikey' } },
       global: { stubs: { BaseDialog: BaseDialogStub, Select: SelectStub, TextArea: TextAreaStub, Icon: true } }
     })
     const vm = wrapper.vm as any
+    vm.selectedModelId = 'seedream-4.0'
     await flushPromises()
     vm.testPrompt = 'draw a cat'
     const upload = async (files: File[]) => {

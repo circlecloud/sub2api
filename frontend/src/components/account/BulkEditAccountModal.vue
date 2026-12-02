@@ -1332,6 +1332,9 @@
             <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
               {{ t('admin.accounts.openai.endpointCapabilitiesDesc') }}
             </p>
+            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+              {{ t('admin.accounts.openai.seedreamHint') }}
+            </p>
           </div>
           <input
             v-model="enableOpenAIEndpointCapabilities"
@@ -2380,10 +2383,9 @@ const toggleOpenAIEndpointCapability = (
     }
     return
   }
-  openAIEndpointCapabilities.value = normalizeOpenAIEndpointCapabilities([
-    ...openAIEndpointCapabilities.value,
-    capability
-  ])
+  openAIEndpointCapabilities.value = enableOpenAIEndpointCapability(
+    openAIEndpointCapabilities.value, capability
+  )
 }
 const openAIWSModeHintKey = computed(() =>
   resolveOpenAIWSModeHintKey(openaiOAuthResponsesWebSocketV2Mode.value)

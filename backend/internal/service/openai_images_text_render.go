@@ -151,6 +151,10 @@ func (w *openAITextPNGWriter) Write(p []byte) (int, error) {
 	return w.Buffer.Write(p)
 }
 
+func renderOpenAITextReferences(ctx context.Context, files []fireFlyTextFileReference, originalImages int) ([]OpenAIImagesUpload, error) {
+	return renderOpenAITextReferencePages(ctx, files, originalImages, true)
+}
+
 // Seedream can use rendered text as its only reference; native edits still
 // require an original image. All rendering and resource limits remain shared.
 func renderOpenAITextReferencePages(ctx context.Context, files []fireFlyTextFileReference, originalImages int, requireOriginal bool) ([]OpenAIImagesUpload, error) {

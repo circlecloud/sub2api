@@ -438,6 +438,9 @@ func buildAccountForCreate(input *CreateAccountInput, accountExtra map[string]an
 	if input.Platform == PlatformTypeSafe && input.Type != AccountTypeAPIKey {
 		return nil, errors.New("typesafe accounts only support apikey credentials")
 	}
+	if err := validateSeedreamAccountCredentials(&Account{Platform: input.Platform, Type: input.Type, Credentials: input.Credentials}, input.Credentials); err != nil {
+		return nil, err
+	}
 	if err := ValidateOpenAIImagesEditsTextAsImageAccount(&Account{Platform: input.Platform, Type: input.Type, Credentials: input.Credentials, Extra: accountExtra}); err != nil {
 		return nil, err
 	}

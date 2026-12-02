@@ -3854,6 +3854,7 @@
             </label>
           </div>
           <p class="input-hint">{{ t('admin.accounts.openai.endpointCapabilitiesDesc') }}</p>
+          <p class="input-hint">{{ t('admin.accounts.openai.seedreamHint') }}</p>
           <div class="mt-3 flex items-center justify-between gap-4 text-sm">
             <div class="min-w-0 flex-1">
               <p>{{ t('admin.accounts.openai.imagesEditsTextAsImage') }}</p>
@@ -5466,10 +5467,9 @@ const toggleOpenAIEndpointCapability = (capability: OpenAIEndpointCapability, ev
     }
     return
   }
-  openAIEndpointCapabilities.value = normalizeOpenAIEndpointCapabilities([
-    ...openAIEndpointCapabilities.value,
-    capability
-  ])
+  openAIEndpointCapabilities.value = enableOpenAIEndpointCapability(
+    openAIEndpointCapabilities.value, capability
+  )
 }
 
 const applyOpenAIEndpointCapabilities = (credentials: Record<string, unknown>) => {

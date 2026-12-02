@@ -316,9 +316,9 @@ const supportsGeminiImageTest = computed(() => {
 })
 
 const supportsOpenAIImageTest = computed(() => {
-  const modelID = selectedModelId.value.toLowerCase()
-  if (!modelID.startsWith('gpt-image-')) return false
-  return props.account?.platform === 'openai'
+  const modelID = selectedModelId.value.trim().toLowerCase()
+  if (!/^(?:gpt-image-|doubao-seedream-|seedream-)/.test(modelID)) return false
+  return props.account?.platform === 'openai' && !isOpenAISiwcAccount(props.account)
 })
 
 const supportsImageTest = computed(() => supportsGeminiImageTest.value || supportsOpenAIImageTest.value)

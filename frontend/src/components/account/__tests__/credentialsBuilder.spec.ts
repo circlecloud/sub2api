@@ -32,6 +32,8 @@ import {
   serializeHeaderOverrideRows,
   serializeOpenAIEndpointCapabilities,
   resolveOpenAIEndpointCapabilities,
+  normalizeOpenAIEndpointCapabilities,
+  enableOpenAIEndpointCapability,
   isOpenAITextAsImageEligible,
   splitHeaderOverridesObject,
   validateHeaderOverrideRows
@@ -84,6 +86,77 @@ describe('explicit OpenAI endpoint capability serialization', () => {
     expect(resolveOpenAIEndpointCapabilities(undefined)).toEqual(defaults)
     expect(resolveOpenAIEndpointCapabilities(['future_endpoint'])).toEqual(defaults)
     expect(resolveOpenAIEndpointCapabilities(serializeOpenAIEndpointCapabilities([]))).toEqual([])
+  })
+})
+
+describe('Seedream endpoint capabilities', () => {
+  it.each([['seedream'], { seedream: true }, { ' SEEDREAM ': true, images_edits: false }].map(raw => ({ raw })))('loads explicit Seedream without defaults: %j', ({ raw }) => {
+    expect(resolveOpenAIEndpointCapabilities(raw)).toEqual(['seedream'])
+    expect(isOpenAITextAsImageEligible('openai', 'apikey', raw)).toBe(true)
+  })
+
+  it('preserves explicit disablement and extension-only selections', () => {
+    expect(resolveOpenAIEndpointCapabilities({ seedream: false })).toEqual([])
+    const serialized = serializeOpenAIEndpointCapabilities(['seedance', 'seedream', 'future_endpoint'])
+    expect(serialized).toEqual({ seedance: true, seedream: true, future_endpoint: true, chat_completions: false, embeddings: false, images_generations: false, images_edits: false })
+    expect(resolveOpenAIEndpointCapabilities(serialized)).toEqual(['seedance', 'seedream'])
+  })
+
+  it.each(['images_generations', 'images_edits'] as const)('lets the newly enabled %s replace Seedream', capability => {
+    const original = ['chat_completions', 'seedance', 'seedream'] as const
+    expect(enableOpenAIEndpointCapability(original, capability)).toEqual(['chat_completions', capability, 'seedance'])
+    expect(original).toEqual(['chat_completions', 'seedance', 'seedream'])
+  })
+
+  it('replaces both standard image routes while retaining other capabilities', () => {
+    expect(enableOpenAIEndpointCapability(['chat_completions', 'embeddings', 'images_generations', 'images_edits', 'seedance'], 'seedream')).toEqual(['chat_completions', 'embeddings', 'seedance', 'seedream'])
+    expect(normalizeOpenAIEndpointCapabilities(['images_edits', 'seedream', 'images_generations'])).toEqual(['seedream'])
+  })
+
+  it.each([
+    ['images_generations', 'seedream', 'images_edits'],
+    { images_generations: true, seedream: true, images_edits: true },
+    { ' SEEDREAM ': true, ' IMAGES_EDITS ': true }
+  ].map(raw => ({ raw })))('resolves stored conflicts without treating Seedream as mask edits: %j', ({ raw }) => {
+    const original = structuredClone(raw)
+    expect(resolveOpenAIEndpointCapabilities(raw)).toEqual(['seedream'])
+    expect(isOpenAITextAsImageEligible('openai', 'apikey', raw)).toBe(true)
+    expect(raw).toEqual(original)
+  })
+
+  it('removes image conflicts on serialization without dropping extensions', () => {
+    const raw = ['chat_completions', 'seedream', ' IMAGES_EDITS ', 'images_generations', 'future_endpoint']
+    expect(serializeOpenAIEndpointCapabilities(raw)).toEqual(['chat_completions', 'seedream', 'future_endpoint'])
+    expect(raw).toHaveLength(5)
+    expect(resolveOpenAIEndpointCapabilities(serializeOpenAIEndpointCapabilities(['seedream', 'images_edits']))).toEqual(['seedream'])
+  })
+
+  it.each(['auto', 'force_responses', 'force_chat_completions'])('allows Seedream independently of Responses mode %s', mode => {
+    const extra = { openai_responses_mode: mode, openai_responses_supported: false }
+    for (const raw of [['seedream'], ['chat_completions', 'seedream'], serializeOpenAIEndpointCapabilities(['seedream'])]) {
+      expect(isOpenAITextAsImageEligible('openai', 'apikey', raw, extra)).toBe(true)
+      expect(isOpenAITextAsImageEligible('openai', 'oauth', raw, extra)).toBe(false)
+      expect(isOpenAITextAsImageEligible('anthropic', 'apikey', raw, extra)).toBe(false)
+    }
+    expect(extra).not.toHaveProperty('openai_images_edits_text_as_image')
+  })
+
+  it.each([
+    { seedream: false },
+    { seedream: 'true', images_edits: false },
+    { seedream: false, seedance: true },
+    ['images_generations'],
+    ['embeddings'],
+    ['seedance']
+  ].map(raw => ({ raw })))('rejects capabilities without an eligible route: %j', ({ raw }) => {
+    expect(isOpenAITextAsImageEligible('openai', 'apikey', raw)).toBe(false)
+  })
+
+  it('retains the native Responses qualification rules without Seedream', () => {
+    const raw = ['chat_completions']
+    expect(isOpenAITextAsImageEligible('openai', 'apikey', raw, { openai_responses_mode: 'force_responses', openai_responses_supported: false })).toBe(true)
+    expect(isOpenAITextAsImageEligible('openai', 'apikey', raw, { openai_responses_mode: 'force_chat_completions' })).toBe(false)
+    expect(isOpenAITextAsImageEligible('openai', 'apikey', raw, { openai_responses_supported: false })).toBe(false)
   })
 })
 
