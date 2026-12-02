@@ -456,6 +456,18 @@ func (r *apiKeyRepository) Update(ctx context.Context, key *service.APIKey, fiel
 		if err := r.patchModelAllowlist(ctx, key); err != nil {
 			return err
 		}
+	}
+	if fields.ConcurrencyLimit {
+		if err := r.patchRequestLimit(ctx, key.ID, "concurrency_limit", key.ConcurrencyLimit); err != nil {
+			return err
+		}
+	}
+	if fields.RPMLimit {
+		if err := r.patchRequestLimit(ctx, key.ID, "rpm_limit", key.RPMLimit); err != nil {
+			return err
+		}
+	}
+	if fields.ModelAllowlist || fields.ConcurrencyLimit || fields.RPMLimit {
 		if err := hydrateAPIKeyExtras(ctx, sqlExecutorFromContext(ctx, r.sql), key); err != nil {
 			return err
 		}

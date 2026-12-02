@@ -110,6 +110,12 @@ export async function create(
   if (modelAllowlist !== undefined) {
     payload.model_allowlist = modelAllowlist
   }
+  if (requestLimits?.concurrency_limit !== undefined) {
+    payload.concurrency_limit = requestLimits.concurrency_limit
+  }
+  if (requestLimits?.rpm_limit !== undefined) {
+    payload.rpm_limit = requestLimits.rpm_limit
+  }
 
   const { data } = await apiClient.post<ApiKey>('/keys', payload)
   return data

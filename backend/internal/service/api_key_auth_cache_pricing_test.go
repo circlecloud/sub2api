@@ -16,7 +16,8 @@ func TestAPIKeyAuthSnapshotGroupPricingRoundtrip(t *testing.T) {
 	actualCostMultiplier := 0.4
 	apiKey := &APIKey{
 		ID: 82, UserID: 40, GroupID: &groupID, Key: "sk-pricing-roundtrip", Status: StatusActive,
-		User: &User{ID: 40, Status: StatusActive},
+		User:                &User{ID: 40, Status: StatusActive},
+		RequestLimitsLoaded: true,
 		Group: &Group{
 			ID: groupID, Name: "pricing-roundtrip", Platform: PlatformAnthropic, Status: StatusActive,
 			Extra:                     domain.GroupExtra{Subscription: &domain.GroupSubscriptionExtra{ActualCostMultiplier: &actualCostMultiplier}},

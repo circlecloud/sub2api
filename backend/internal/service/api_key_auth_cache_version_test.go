@@ -117,6 +117,22 @@ func TestAPIKeyService_RejectsV16AuthSnapshotsMissingCombinedSchema(t *testing.T
 	}
 }
 
+func TestAPIKeyService_AuthSnapshotSchemaVersionIncludesUsableGroups(t *testing.T) {
+	if apiKeyAuthSnapshotVersion != 36 {
+		t.Fatalf("expected auth snapshot schema v36 with Ultra Fast, API key request limits, model allowlist and shared group snapshots, got v%d", apiKeyAuthSnapshotVersion)
+	}
+
+	limit := 0
+	apiKey, used, err := (&APIKeyService{}).applyAuthCacheEntry("k-v35", &APIKeyAuthCacheEntry{
+		Snapshot: &APIKeyAuthSnapshot{
+			Version: 35, ModelAllowlist: &APIKeyModelAllowlist{Models: []string{}},
+			ConcurrencyLimit: &limit, RPMLimit: &limit,
+		},
+	})
+	if err != nil || used || apiKey != nil {
+		t.Fatalf("expected pre-merge v35 snapshot to be rejected, got key=%#v used=%v err=%v", apiKey, used, err)
+	}
+}
 
 func TestAPIKeyService_RejectsV27AuthSnapshotWithoutSubscriptionActualCostMultiplier(t *testing.T) {
 	svc := &APIKeyService{}

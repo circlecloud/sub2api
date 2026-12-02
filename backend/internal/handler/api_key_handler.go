@@ -2,7 +2,9 @@
 package handler
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"math"
 	"strconv"
@@ -74,9 +76,63 @@ type UpdateAPIKeyRequest struct {
 	ResetRateLimitUsage *bool    `json:"reset_rate_limit_usage"` // 重置限速用量
 }
 
+// Reject explicit null while pointer fields continue to distinguish omission from zero.
+func validateAPIKeyRequestLimitJSON(raw []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return err
+	}
+	for field, value := range fields {
+		if (strings.EqualFold(field, "concurrency_limit") || strings.EqualFold(field, "rpm_limit")) && bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+			return errors.New(field + " must not be null")
+		}
+	}
+	return nil
+}
+
+func (r *CreateAPIKeyRequest) UnmarshalJSON(raw []byte) error {
+	if err := validateAPIKeyRequestLimitJSON(raw); err != nil {
+		return err
+	}
+	type request CreateAPIKeyRequest
+	var decoded request
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return err
+	}
+	*r = CreateAPIKeyRequest(decoded)
+	return nil
+}
+
+func (r *UpdateAPIKeyRequest) UnmarshalJSON(raw []byte) error {
+	if err := validateAPIKeyRequestLimitJSON(raw); err != nil {
+		return err
+	}
+	type request UpdateAPIKeyRequest
+	var decoded request
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return err
+	}
+	*r = UpdateAPIKeyRequest(decoded)
+	return nil
+}
+
+func validateAPIKeyRequestLimits(concurrencyLimit, rpmLimit *int) error {
+	for _, value := range []*int{concurrencyLimit, rpmLimit} {
+		if value != nil {
+			if err := service.ValidateAPIKeyRequestLimit(*value); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func validAPIKeyLimit(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 }
 
 func validateAPIKeyCreateRequest(req CreateAPIKeyRequest) error {
+	if err := validateAPIKeyRequestLimits(req.ConcurrencyLimit, req.RPMLimit); err != nil {
+		return err
+	}
 	if req.Quota != nil && !validAPIKeyLimit(*req.Quota) {
 		return errors.New("invalid quota")
 	}
@@ -96,6 +152,9 @@ func validateAPIKeyCreateRequest(req CreateAPIKeyRequest) error {
 }
 
 func validateAPIKeyUpdateRequest(req UpdateAPIKeyRequest) error {
+	if err := validateAPIKeyRequestLimits(req.ConcurrencyLimit, req.RPMLimit); err != nil {
+		return err
+	}
 	if req.Quota != nil && !validAPIKeyLimit(*req.Quota) {
 		return errors.New("invalid quota")
 	}
@@ -202,7 +261,7 @@ func (h *APIKeyHandler) Create(c *gin.Context) {
 		return
 	}
 	if err := validateAPIKeyCreateRequest(req); err != nil {
-		response.BadRequest(c, "Invalid request: numeric limits must be finite and non-negative, and expires_in_days must be greater than zero")
+		response.BadRequest(c, "Invalid request: "+err.Error())
 		return
 	}
 
@@ -262,7 +321,7 @@ func (h *APIKeyHandler) Update(c *gin.Context) {
 		return
 	}
 	if err := validateAPIKeyUpdateRequest(req); err != nil {
-		response.BadRequest(c, "Invalid request: numeric limits must be finite and non-negative")
+		response.BadRequest(c, "Invalid request: "+err.Error())
 		return
 	}
 

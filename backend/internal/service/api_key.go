@@ -42,6 +42,11 @@ type APIKey struct {
 	IPBlacklist []string
 	// Nil means this optional configuration has not been loaded (for example in usage logs).
 	ModelAllowlist *APIKeyModelAllowlist
+	// Request limits are per Key; zero means no additional limit.
+	ConcurrencyLimit int
+	RPMLimit         int
+	// False on shallow projections whose extra configuration has not been loaded.
+	RequestLimitsLoaded bool `json:"-"`
 	// 预编译的 IP 规则，用于认证热路径避免重复 ParseIP/ParseCIDR。
 	CompiledIPWhitelist *ip.CompiledIPRules `json:"-"`
 	CompiledIPBlacklist *ip.CompiledIPRules `json:"-"`
@@ -72,6 +77,16 @@ type APIKey struct {
 	Window5hStart *time.Time // Start of current 5h window
 	Window1dStart *time.Time // Start of current 1d window
 	Window7dStart *time.Time // Start of current 7d window
+}
+
+// MaxAPIKeyRequestLimit is shared by API validation, storage and auth snapshots.
+const MaxAPIKeyRequestLimit = 2147483647
+
+func ValidateAPIKeyRequestLimit(value int) error {
+	if value < 0 || value > MaxAPIKeyRequestLimit {
+		return infraerrors.BadRequest("API_KEY_REQUEST_LIMIT_INVALID", "API key request limits must be integers between 0 and 2147483647")
+	}
+	return nil
 }
 
 // APIKeyModelAllowlist restricts client-visible model IDs independently of groups.

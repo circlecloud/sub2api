@@ -3882,7 +3882,14 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_WriteFailBeforeD
 	var hooksMu sync.Mutex
 	beforeTurnCalls := make(map[int]int)
 	afterTurnCalls := make(map[int]int)
+	clientGenerationCalls := 0
 	hooks := &OpenAIWSIngressHooks{
+		ClientGenerationReceived: func() error {
+			hooksMu.Lock()
+			clientGenerationCalls++
+			hooksMu.Unlock()
+			return nil
+		},
 		BeforeTurn: func(turn int) error {
 			hooksMu.Lock()
 			beforeTurnCalls[turn]++
@@ -3975,7 +3982,9 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_WriteFailBeforeD
 	beforeTurn2 := beforeTurnCalls[2]
 	afterTurn1 := afterTurnCalls[1]
 	afterTurn2 := afterTurnCalls[2]
+	generations := clientGenerationCalls
 	hooksMu.Unlock()
+	require.Equal(t, 1, generations, "new client follow-up is one generation, including its internal replay")
 	require.Equal(t, 1, beforeTurn1, "首轮 turn BeforeTurn 应执行一次")
 	require.Equal(t, 1, beforeTurn2, "同一 turn 重试不应重复触发 BeforeTurn")
 	require.Equal(t, 1, afterTurn1, "首轮 turn AfterTurn 应执行一次")

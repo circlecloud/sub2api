@@ -302,6 +302,9 @@ func newAsyncImageContext(c *gin.Context, body []byte, timeoutDuration time.Dura
 	request.URL.Path = strings.TrimSuffix(request.URL.Path, "/async")
 
 	taskCtx := c.Copy()
+	// The background execution, not the short 202 submission, owns the logical
+	// generation and its Key lease/RPM state.
+	delete(taskCtx.Keys, gatewayGenerationAdmissionKey)
 	recorder := httptest.NewRecorder()
 	recorderCtx, _ := gin.CreateTestContext(recorder)
 	taskCtx.Writer = recorderCtx.Writer

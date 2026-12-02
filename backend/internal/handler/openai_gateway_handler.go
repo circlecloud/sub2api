@@ -899,7 +899,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
 	routingStart := time.Now()
 
-	userReleaseFunc, acquired := h.acquireResponsesUserSlot(c, subject.UserID, subject.Concurrency, reqStream, &streamStarted, reqLog)
+	userReleaseFunc, acquired := h.acquireGenerationUserSlot(c, subject.UserID, subject.Concurrency, reqStream, &streamStarted, reqLog)
 	if !acquired {
 		return
 	}
@@ -2033,7 +2033,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 	service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
 	routingStart := time.Now()
 
-	userReleaseFunc, acquired := h.acquireResponsesUserSlot(c, subject.UserID, subject.Concurrency, reqStream, &streamStarted, reqLog)
+	userReleaseFunc, acquired := h.acquireGenerationUserSlot(c, subject.UserID, subject.Concurrency, reqStream, &streamStarted, reqLog)
 	if !acquired {
 		return
 	}
@@ -4510,6 +4510,27 @@ func validCodexDelegationEnvelope(value string) bool {
 	}
 }
 
+func (h *OpenAIGatewayHandler) acquireGenerationUserSlot(
+	c *gin.Context,
+	userID int64,
+	userConcurrency int,
+	reqStream bool,
+	streamStarted *bool,
+	reqLog *zap.Logger,
+) (func(), bool) {
+	release, err := h.concurrencyHelper.AcquireGenerationUserSlotWithQueue(c, userID, userConcurrency, reqStream, streamStarted)
+	if err != nil {
+		reqLog.Warn("openai.generation_slot_acquire_failed", zap.Error(err))
+		if strings.HasSuffix(strings.TrimRight(c.Request.URL.Path, "/"), "/messages") {
+			(&GatewayHandler{}).handleConcurrencyError(c, err, "user", *streamStarted)
+		} else {
+			h.handleConcurrencyError(c, err, "user", *streamStarted)
+		}
+		return nil, false
+	}
+	return release, true
+}
+
 func (h *OpenAIGatewayHandler) acquireResponsesUserSlot(
 	c *gin.Context,
 	userID int64,
@@ -5141,12 +5162,48 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	channelMappingWS, _ := h.gatewayService.ResolveChannelMappingAndRestrict(ctx, apiKey.GroupID, wsRouteModel)
 	wsForwardModel := openAIChannelForwardModel(channelMappingWS, wsRouteModel)
 
-	var currentUserRelease func()
-	var currentAccountRelease func()
-	releaseAccountSlot := func() {
-		if currentAccountRelease != nil {
-			currentAccountRelease()
-			currentAccountRelease = nil
+	var pendingImageCooldown pendingOpenAIImageCooldownState
+	defer pendingImageCooldown.discard()
+	resolvePendingBeforeUpstreamAttempt := func(err error) {
+		if openAIWSClientCanceledRequest(ctx, err) {
+			pendingImageCooldown.discardAttempt(err)
+			return
+		}
+		pendingImageCooldown.finalizeBeforeUpstreamAttempt(ctx)
+	}
+	// One stable execution parent spans replay attempts; individual Key leases
+	// cancel it only on loss, never when a completed turn releases normally.
+	generationExecutionCtx, cancelGenerationExecution := context.WithCancelCause(ctx)
+	defer cancelGenerationExecution(nil)
+	ctx = generationExecutionCtx
+	ctx, releaseSIWCProxyLifecycle := service.WithSIWCWebSocketProxyLifecycle(ctx)
+	defer releaseSIWCProxyLifecycle()
+	c.Request = c.Request.WithContext(ctx)
+	generationAdmission := newOpenAIWSGenerationAdmission(apiKey)
+	generationLookupKey := &service.APIKey{ID: apiKey.ID, Key: apiKey.Key}
+	var generationKeyLookup openAIWSTurnAPIKeyLookup
+	if h.apiKeyService != nil {
+		generationKeyLookup = h.apiKeyService
+	}
+	var turnSlots openAIWSTurnSlots
+	releaseAccountSlot := turnSlots.releaseAccount
+	releaseTurnSlots := turnSlots.release
+	// 必须尽早注册，确保任何 early return 都能释放已获取的并发槽位。
+	defer releaseTurnSlots()
+	ensureUserSlotHeld := func() bool {
+		if turnSlots.hasUser() {
+			return true
+		}
+		_, userReleaseFunc, err := h.acquireOpenAIWSGenerationSlot(ctx, wsConn, subject.UserID, subject.Concurrency, generationAdmission.current(), cancelGenerationExecution)
+		if err != nil {
+			resolvePendingBeforeUpstreamAttempt(err)
+			reqLog.Warn("openai.websocket_user_slot_acquire_failed", zap.Error(err))
+			if code := keyAdmissionErrorCode(err); code != "" {
+				_, _, _, message := concurrencyErrorResponse(err, "key")
+				writeOpenAIWSResponsesCompletedError(ctx, wsConn, c, reqModel, code, message)
+			}
+			closeOpenAIClientWSForError(wsConn, openAIWSKeyAdmissionCloseError(err), coderws.StatusInternalError, "failed to acquire user concurrency slot")
+			return false
 		}
 		turnSlots.setUser(wrapReleaseOnDone(ctx, userReleaseFunc))
 		return true
@@ -6779,6 +6836,9 @@ func (h *OpenAIGatewayHandler) acquireImageGenerationSlot(c *gin.Context, stream
 
 // handleConcurrencyError handles concurrency-related acquire errors.
 func (h *OpenAIGatewayHandler) handleConcurrencyError(c *gin.Context, err error, slotType string, streamStarted bool) {
+	err = keyAdmissionContextError(c, err)
+	setKeyAdmissionRetryAfter(c, err)
+	streamStarted = streamStarted || c.Writer.Written()
 	var queueErr *WaitQueueFullError
 	if errors.As(err, &queueErr) {
 		h.handleStreamingAwareErrorDetails(c, http.StatusTooManyRequests, "rate_limit_error", gatewayQueueFullCode,
@@ -7174,6 +7234,10 @@ func (h *OpenAIGatewayHandler) ensureForwardErrorResponse(c *gin.Context, stream
 	}
 	if c.Writer.Written() && !imageKeepalivePaddingOnly {
 		streamStarted = true
+	}
+	if cause := keyAdmissionContextError(c, nil); keyAdmissionErrorCode(cause) != "" {
+		h.handleConcurrencyError(c, cause, "key", streamStarted)
+		return true
 	}
 	h.handleStreamingAwareError(c, http.StatusBadGateway, "upstream_error", "Upstream request failed", streamStarted)
 	return true

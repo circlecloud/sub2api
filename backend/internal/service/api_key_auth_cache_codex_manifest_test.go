@@ -14,7 +14,8 @@ func TestAPIKeyAuthSnapshotGroupCodexModelsManifestRoundtrip(t *testing.T) {
 	groupID := int64(60)
 	apiKey := &APIKey{
 		ID: 92, UserID: 46, GroupID: &groupID, Key: "sk-codex-manifest-roundtrip", Status: StatusActive,
-		User: &User{ID: 46, Status: StatusActive},
+		User:                &User{ID: 46, Status: StatusActive},
+		RequestLimitsLoaded: true,
 		Group: &Group{
 			ID: groupID, Name: "codex-manifest-roundtrip", Platform: PlatformOpenAI, Status: StatusActive,
 			Hydrated: true,

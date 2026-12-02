@@ -16,6 +16,7 @@ import {
 const {
   listKeys,
   updateKey,
+  getKeyById,
   getPublicSettings,
   getDashboardApiKeysUsage,
   getAvailableGroups,
@@ -29,6 +30,7 @@ const {
 } = vi.hoisted(() => ({
   listKeys: vi.fn(),
   updateKey: vi.fn(),
+  getKeyById: vi.fn(),
   getPublicSettings: vi.fn(),
   getDashboardApiKeysUsage: vi.fn(),
   getAvailableGroups: vi.fn(),
@@ -59,6 +61,8 @@ const messages: Record<string, string> = {
   'keys.groupRouteQueueHint': 'Group Route Queue Hint',
   'keys.id': 'ID',
   'keys.currentConcurrency': 'Current Concurrency',
+  'keys.concurrencyLimitBadge': 'Concurrency limit {count}',
+  'keys.rpmLimitBadge': 'RPM limit {count}',
   'keys.lastUsedAt': 'Last Used',
   'keys.lastUsedIP': 'Last Used IP',
   'keys.rateLimitColumn': 'Rate Limit',
@@ -75,6 +79,7 @@ vi.mock('@/api', () => ({
     list: listKeys,
     create: vi.fn(),
     update: updateKey,
+    getById: getKeyById,
     delete: vi.fn(),
     toggleStatus: vi.fn(),
   },
@@ -116,7 +121,7 @@ vi.mock('vue-i18n', async () => {
   return {
     ...actual,
     useI18n: () => ({
-      t: (key: string) => messages[key] ?? key,
+      t: (key: string, params?: Record<string, unknown>) => (messages[key] ?? key).replace(/\{(\w+)\}/g, (match, name: string) => String(params?.[name] ?? match)),
     }),
   }
 })
@@ -138,6 +143,8 @@ const createApiKey = (): ApiKey => ({
   created_at: '2026-06-27T00:00:00Z',
   updated_at: '2026-06-27T00:00:00Z',
   current_concurrency: 3,
+  concurrency_limit: 0,
+  rpm_limit: 0,
   rate_limit_5h: 0,
   rate_limit_1d: 0,
   rate_limit_7d: 0,
@@ -342,6 +349,8 @@ describe('user KeysView column settings', () => {
 
     listKeys.mockReset()
     updateKey.mockReset()
+    getKeyById.mockReset()
+    vi.mocked(keysAPI.delete).mockReset()
     vi.mocked(keysAPI.create).mockReset()
     getPublicSettings.mockReset()
     getDashboardApiKeysUsage.mockReset()
@@ -1048,11 +1057,606 @@ describe('user KeysView column settings', () => {
       expect(picker(wrapper).props('modelValue')).toEqual([2])
       expect(candidateIds(wrapper)).toEqual(availableGroups.filter((group) => group.id !== 2).map((group) => group.id))
       await chooseProvider(wrapper, 'domestic')
-      await groupSelect(wrapper).vm.$emit('update:modelValue', 5)
+      expect(candidateIds(wrapper)).toEqual([3, 4, 5, 6])
+      expect(picker(wrapper).props('modelValue')).toEqual([2])
+      expect(wrapper.get('[data-testid="key-group-selected"]').text()).toContain('Shared group 2')
       await wrapper.get('[data-test="close-dialog"]').trigger('click')
+      expect(updateKey).not.toHaveBeenCalled()
+      expect(key.multi_group_routing_enabled).toBe(false)
+      wrapper.unmount()
+    })
+
+    it('saves a historical single key as a one-group ordered route only after explicit submission', async () => {
+      const key = baseKey({ group_id: 2, multi_group_routing_enabled: false })
+      listKeys.mockResolvedValue({ items: [key], total: 1, pages: 1 })
+      updateKey.mockResolvedValue({ ...key, multi_group_routing_enabled: true, group_route: { group_ids: [2] } })
+      const wrapper = await mountView()
+      await getButtonByText(wrapper, 'common.edit').trigger('click')
+      expect(picker(wrapper).props('modelValue')).toEqual([2])
+      expect(updateKey).not.toHaveBeenCalled()
+      await wrapper.get('#key-form').trigger('submit')
+      await flushPromises()
+      expect(updateKey).toHaveBeenCalledWith(key.id, expect.objectContaining({ group_id: 2, multi_group_routing_enabled: true, billing_group_ids: [2] }))
+      wrapper.unmount()
+    })
+
+    it('uses isolated edit queues, retains unknown ids, and submits reordered routes', async () => {
+      const key = baseKey({ group_id: 1, multi_group_routing_enabled: true, group_route: { group_ids: [1, 2, 99] } })
+      listKeys.mockResolvedValue({ items: [key], total: 1, pages: 1 })
+      const wrapper = await mountView()
+      await getButtonByText(wrapper, 'common.edit').trigger('click')
+      await wrapper.findAll('[data-testid="key-group-move-down"]')[0].trigger('click')
+      await wrapper.findAll('[data-testid="key-group-remove"]')[1].trigger('click')
+      expect(key.group_route?.group_ids).toEqual([1, 2, 99])
+      await wrapper.get('[data-test="close-dialog"]').trigger('click')
+      await getButtonByText(wrapper, 'common.edit').trigger('click')
+      expect(wrapper.findComponent({ name: 'OrderedKeyGroupPicker' }).props('modelValue')).toEqual([1, 2, 99])
+      await wrapper.findAll('[data-testid="key-group-move-up"]')[1].trigger('click')
+      updateKey.mockResolvedValue(key)
+      await wrapper.get('#key-form').trigger('submit')
+      await flushPromises()
+      expect(updateKey).toHaveBeenCalledWith(key.id, expect.objectContaining({ group_id: 2, multi_group_routing_enabled: true, billing_group_ids: [2, 1, 99] }))
+      expect(key.group_route?.group_ids).toEqual([1, 2, 99])
+      wrapper.unmount()
+    })
+
+    it('filters source-only subscriptions from candidates and counts while retaining historical selections', async () => {
+      const source = baseGroup({ id: 20, platform: 'anthropic', subscription_type: 'subscription', extra: { subscription: { usable_group_ids: [21] } } })
+      const target = baseGroup({ id: 21, platform: 'openai' })
+      getAvailableGroups.mockResolvedValue([source, target])
+      const key = baseKey({ group_id: 20, group: source })
+      listKeys.mockResolvedValue({ items: [key], total: 1, pages: 1 })
+      const wrapper = await openCreate()
+      expectUnfilteredProviders(wrapper)
+      expect(wrapper.get<HTMLButtonElement>('button[value="anthropic"]').element.disabled).toBe(true)
+      expect(candidateIds(wrapper)).toEqual([21])
+      await wrapper.get('[data-test="close-dialog"]').trigger('click')
+      await getButtonByText(wrapper, 'common.edit').trigger('click')
+      expectUnfilteredProviders(wrapper)
+      expect(picker(wrapper).props('modelValue')).toEqual([20])
+      expect(wrapper.get('[data-testid="key-group-selected"]').text()).toContain(source.name)
+      expect(wrapper.get('[data-testid="key-group-model-preview"]').text()).toContain('keys.groupModelsUnavailable')
+      expect(getGroupModels).not.toHaveBeenCalled()
+      expect(candidateIds(wrapper)).toEqual([21])
+      const selectedRow = wrapper.get('[data-testid="key-group-selected"] [data-group-id="20"]')
+      expect(selectedRow.getComponent({ name: 'GroupBadge' }).props('unavailable')).toBe(true)
+      expect(selectedRow.get('[title="keys.unavailableGroup"]').exists()).toBe(true)
+      expect(selectedRow.get('.sr-only').text()).toBe('keys.unavailableGroup')
+      expect(selectedRow.find('p.text-amber-600').exists()).toBe(false)
+      await chooseProvider(wrapper, 'openai')
+      expect(candidateIds(wrapper)).toEqual([21])
+      expect(picker(wrapper).props('modelValue')).toEqual([20])
+      wrapper.unmount()
+    })
+  })
+  it('locks the full form while saving and keeps duplicate submissions on the same key', async () => {
+    const first = baseKey({ id: 1, name: 'First' })
+    const second = baseKey({ id: 2, name: 'Second', group_id: 2 })
+    listKeys.mockResolvedValue({ items: [first, second], total: 2, pages: 1 })
+    getAvailableGroups.mockResolvedValue([baseGroup({ id: 1 }), baseGroup({ id: 2, platform: 'openai' })])
+    let finish!: (key: ApiKey) => void
+    updateKey.mockReturnValue(new Promise((resolve) => { finish = resolve }))
+    const wrapper = await mountView()
+    await getButtonByText(wrapper, 'common.edit').trigger('click')
+    await wrapper.get('#key-form').trigger('submit')
+    await wrapper.get('#key-form').trigger('submit')
+    const dialog = wrapper.findAllComponents(BaseDialogStub).find((item) => item.props('show'))!
+    dialog.vm.$emit('close')
+    await wrapper.findAll('button').filter((button) => button.text().includes('common.edit'))[1].trigger('click')
+    await nextTick()
+    expect(updateKey).toHaveBeenCalledOnce()
+    expect(updateKey.mock.calls[0][0]).toBe(1)
+    expect(dialog.props('closeOnEscape')).toBe(false)
+    expect(dialog.props('showCloseButton')).toBe(false)
+    expect(wrapper.get('#key-form > fieldset').attributes('disabled')).toBeDefined()
+    expect(wrapper.findComponent({ name: 'OrderedKeyGroupPicker' }).props('disabled')).toBe(true)
+    for (const section of ['request', 'quota']) {
+      const toggle = wrapper.get<HTMLButtonElement>(`[data-testid="key-${section}-limits-toggle"]`)
+      expect(toggle.element.disabled).toBe(true)
+      toggle.element.dispatchEvent(new MouseEvent('click'))
+      expect(toggle.attributes('aria-checked')).toBe('false')
+    }
+    expect(wrapper.get<HTMLInputElement>('[data-tour="key-form-name"]').element.value).toBe('First')
+    finish(first)
+    await flushPromises()
+    expect(wrapper.find('#key-form').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  describe('independent request and quota limit sections', () => {
+    const fields = {
+      concurrency_limit: 'key-concurrency-limit',
+      rpm_limit: 'key-rpm-limit',
+      quota: 'key-total-quota',
+      rate_limit_5h: 'key-quota-limit-5h',
+      rate_limit_1d: 'key-quota-limit-1d',
+      rate_limit_7d: 'key-quota-limit-7d',
+    } as const
+    type LimitField = keyof typeof fields
+    const input = (wrapper: VueWrapper, field: LimitField) => wrapper.get<HTMLInputElement>(`[data-testid="${fields[field]}"]`)
+    const toggle = (wrapper: VueWrapper, section: 'request' | 'quota') => wrapper.get<HTMLButtonElement>(`[data-testid="key-${section}-limits-toggle"]`)
+    const defaults = () => baseKey({
+      concurrency_limit: 4, rpm_limit: 120, quota: 100.5, quota_used: 42,
+      rate_limit_5h: 10, rate_limit_1d: 30, rate_limit_7d: 60,
+      usage_5h: 1.5, usage_1d: 3.5, usage_7d: 7.5,
+    })
+    const openEdit = async (overrides: Partial<ApiKey> = {}) => {
+      const key = { ...defaults(), ...overrides }
+      listKeys.mockResolvedValue({ items: [key], total: 1, pages: 1 })
+      updateKey.mockResolvedValue(key)
+      const wrapper = await mountView()
+      await getButtonByText(wrapper, 'common.edit').trigger('click')
+      return { wrapper, key }
+    }
+    const assertUsageNotSubmitted = (payload: Record<string, unknown>) => {
+      for (const field of ['quota_used', 'usage_5h', 'usage_1d', 'usage_7d', 'reset_quota', 'reset_rate_limit_usage']) {
+        expect(payload).not.toHaveProperty(field)
+      }
+    }
+
+    beforeEach(() => {
+      getAvailableGroups.mockResolvedValue([baseGroup({ id: 1 })])
+    })
+
+    it('creates both sections collapsed in request-then-quota order and expands them independently', async () => {
+      const wrapper = await mountView()
       await wrapper.get('[data-tour="keys-create-btn"]').trigger('click')
-      expect(optionIds(wrapper)).toEqual([1])
-      expect(groupSelect(wrapper).props('modelValue')).toBeNull()
+      const sections = wrapper.findAll('#key-form > fieldset > section')
+      expect(sections.map((section) => section.attributes('data-testid'))).toEqual(['key-request-limits', 'key-quota-limits'])
+      expect(sections.map((section) => section.get('h4').text())).toEqual(['keys.requestLimits', 'keys.quotaLimit'])
+      expect(toggle(wrapper, 'request').attributes()).toMatchObject({ role: 'switch', 'aria-checked': 'false', 'aria-controls': 'key-request-limits-content' })
+      expect(toggle(wrapper, 'quota').attributes()).toMatchObject({ role: 'switch', 'aria-checked': 'false', 'aria-controls': 'key-quota-limits-content' })
+      expect(wrapper.find('[data-testid="key-request-limits-content"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="key-quota-limits-content"]').exists()).toBe(false)
+      expect(wrapper.findAll('#key-form input[type="number"]')).toHaveLength(0)
+      await toggle(wrapper, 'request').trigger('click')
+      const requests = wrapper.get('[data-testid="key-request-limits-content"]')
+      expect(requests.findAll('input').map((item) => item.attributes('data-testid'))).toEqual(['key-concurrency-limit', 'key-rpm-limit'])
+      expect(requests.findAll('input').every((item) => item.attributes('required') !== undefined)).toBe(true)
+      expect(wrapper.find('[data-testid="key-quota-limits-content"]').exists()).toBe(false)
+      await toggle(wrapper, 'quota').trigger('click')
+      const quota = wrapper.get('[data-testid="key-quota-limits-content"]')
+      expect(quota.findAll('input').map((item) => item.attributes('data-testid'))).toEqual(['key-total-quota', 'key-quota-limit-5h', 'key-quota-limit-1d', 'key-quota-limit-7d'])
+      expect(quota.findAll('input').every((item) => item.attributes('required') === undefined)).toBe(true)
+      await toggle(wrapper, 'request').trigger('click')
+      expect(wrapper.find('[data-testid="key-request-limits-content"]').exists()).toBe(false)
+      expect(wrapper.findAll('#key-form input[type="number"][required]')).toHaveLength(0)
+      expect(wrapper.find('[data-testid="key-quota-limits-content"]').exists()).toBe(true)
+      expect(keysAPI.create).not.toHaveBeenCalled()
+      expect(updateKey).not.toHaveBeenCalled()
+      wrapper.unmount()
+    })
+
+    it.each([
+      { values: {}, requests: false, quota: false },
+      { values: { concurrency_limit: 3 }, requests: true, quota: false },
+      { values: { rpm_limit: 60 }, requests: true, quota: false },
+      { values: { quota: 20 }, requests: false, quota: true },
+      { values: { rate_limit_5h: 2.5 }, requests: false, quota: true },
+      { values: { rate_limit_1d: 5 }, requests: false, quota: true },
+      { values: { rate_limit_7d: 10 }, requests: false, quota: true },
+      { values: { quota: 20, rpm_limit: 60 }, requests: true, quota: true },
+    ])('derives section switches from loaded positive configuration: $values', async ({ values, requests, quota }) => {
+      const { wrapper } = await openEdit({ concurrency_limit: 0, rpm_limit: 0, quota: 0, rate_limit_5h: 0, rate_limit_1d: 0, rate_limit_7d: 0, ...values })
+      expect(toggle(wrapper, 'request').attributes('aria-checked')).toBe(String(requests))
+      expect(toggle(wrapper, 'quota').attributes('aria-checked')).toBe(String(quota))
+      expect(wrapper.find('[data-testid="key-request-limits-content"]').exists()).toBe(requests)
+      expect(wrapper.find('[data-testid="key-quota-limits-content"]').exists()).toBe(quota)
+      expect(getKeyById).not.toHaveBeenCalled()
+      wrapper.unmount()
+    })
+
+    it('keeps every draft value when each section is collapsed and expanded again', async () => {
+      const { wrapper, key } = await openEdit()
+      const edited = { concurrency_limit: 7, rpm_limit: 90, quota: 110.75, rate_limit_5h: 15.25, rate_limit_1d: 31, rate_limit_7d: 99.5 }
+      for (const field of Object.keys(edited) as LimitField[]) await input(wrapper, field).setValue(String(edited[field]))
+      await toggle(wrapper, 'request').trigger('click')
+      expect(input(wrapper, 'quota').element.value).toBe('110.75')
+      await toggle(wrapper, 'quota').trigger('click')
+      expect(wrapper.findAll('#key-form input[type="number"]')).toHaveLength(0)
+      await toggle(wrapper, 'request').trigger('click')
+      expect(toggle(wrapper, 'quota').attributes('aria-checked')).toBe('false')
+      await toggle(wrapper, 'quota').trigger('click')
+      for (const field of Object.keys(edited) as LimitField[]) expect(input(wrapper, field).element.value).toBe(String(edited[field]))
+      expect(updateKey).not.toHaveBeenCalled()
+      await wrapper.get('#key-form').trigger('submit')
+      await flushPromises()
+      expect(updateKey).toHaveBeenCalledWith(key.id, expect.objectContaining(edited))
+      assertUsageNotSubmitted(updateKey.mock.calls[0][1])
+      expect(key.quota_used).toBe(42)
+      expect(key.usage_5h).toBe(1.5)
+      wrapper.unmount()
+    })
+
+    it.each(['request', 'quota'] as const)('clears only %s configuration on save while preserving the other class and all usage', async (section) => {
+      const { wrapper, key } = await openEdit()
+      const original = { ...key }
+      const quotaArea = wrapper.get('[data-testid="key-quota-limits"]')
+      expect(quotaArea.find('button[title="keys.resetQuotaUsed"]').exists()).toBe(true)
+      expect(quotaArea.text()).toContain('keys.resetRateLimitUsage')
+      expect(wrapper.get('[data-testid="key-request-limits"]').text()).not.toContain('keys.resetRateLimitUsage')
+      await toggle(wrapper, section).trigger('click')
+      const other = section === 'request' ? 'quota' : 'request'
+      expect(toggle(wrapper, other).attributes('aria-checked')).toBe('true')
+      expect(wrapper.find(`[data-testid="key-${other}-limits-content"]`).exists()).toBe(true)
+      await wrapper.get('#key-form').trigger('submit')
+      await flushPromises()
+      const expected = section === 'request'
+        ? { concurrency_limit: 0, rpm_limit: 0, quota: 100.5, rate_limit_5h: 10, rate_limit_1d: 30, rate_limit_7d: 60 }
+        : { concurrency_limit: 4, rpm_limit: 120, quota: 0, rate_limit_5h: 0, rate_limit_1d: 0, rate_limit_7d: 0 }
+      expect(updateKey).toHaveBeenCalledOnce()
+      expect(updateKey).toHaveBeenCalledWith(key.id, expect.objectContaining(expected))
+      assertUsageNotSubmitted(updateKey.mock.calls[0][1])
+      expect(key).toEqual(original)
+      wrapper.unmount()
+    })
+
+    it.each([
+      { section: 'request' as const, field: 'concurrency_limit' as const, value: '-1' },
+      { section: 'request' as const, field: 'rpm_limit' as const, value: '1.5' },
+      { section: 'quota' as const, field: 'quota' as const, value: '-1' },
+      { section: 'quota' as const, field: 'rate_limit_5h' as const, value: '-0.01' },
+      { section: 'quota' as const, field: 'rate_limit_1d' as const, value: '-1' },
+      { section: 'quota' as const, field: 'rate_limit_7d' as const, value: '-1' },
+    ])('validates $field only while $section is enabled and retains its invalid draft', async ({ section, field, value }) => {
+      const { wrapper, key } = await openEdit()
+      await input(wrapper, field).setValue(value)
+      expect(wrapper.get('[data-tour="key-form-submit"]').attributes('disabled')).toBeDefined()
+      await wrapper.get('#key-form').trigger('submit')
+      expect(updateKey).not.toHaveBeenCalled()
+      expect(showError).toHaveBeenLastCalledWith(section === 'request' ? 'keys.requestLimitsInvalid' : 'keys.quotaLimitsInvalid')
+      await toggle(wrapper, section).trigger('click')
+      expect(wrapper.get('[data-tour="key-form-submit"]').attributes('disabled')).toBeUndefined()
+      expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+      await toggle(wrapper, section).trigger('click')
+      expect(input(wrapper, field).element.value).toBe(value)
+      expect(wrapper.get('[data-tour="key-form-submit"]').attributes('disabled')).toBeDefined()
+      await toggle(wrapper, section).trigger('click')
+      await wrapper.get('#key-form').trigger('submit')
+      await flushPromises()
+      expect(updateKey).toHaveBeenCalledOnce()
+      const expected = section === 'request'
+        ? { concurrency_limit: 0, rpm_limit: 0, quota: 100.5, rate_limit_5h: 10, rate_limit_1d: 30, rate_limit_7d: 60 }
+        : { concurrency_limit: 4, rpm_limit: 120, quota: 0, rate_limit_5h: 0, rate_limit_1d: 0, rate_limit_7d: 0 }
+      expect(updateKey).toHaveBeenCalledWith(key.id, expect.objectContaining(expected))
+      assertUsageNotSubmitted(updateKey.mock.calls[0][1])
+      wrapper.unmount()
+    })
+
+    it.each(['quota', 'rate_limit_5h', 'rate_limit_1d', 'rate_limit_7d'] as const)('rejects nonfinite and nonnumeric $field drafts while its section is enabled', async (field) => {
+      const { wrapper } = await openEdit()
+      const draft = (wrapper.vm as unknown as { formData: Record<string, unknown> }).formData
+      for (const invalid of [Number.POSITIVE_INFINITY, Number.NaN, 'invalid']) {
+        draft[field] = invalid
+        await nextTick()
+        expect(wrapper.get('[data-tour="key-form-submit"]').attributes('disabled')).toBeDefined()
+        await wrapper.get('#key-form').trigger('submit')
+        expect(showError).toHaveBeenLastCalledWith('keys.quotaLimitsInvalid')
+        expect(updateKey).not.toHaveBeenCalled()
+      }
+      await toggle(wrapper, 'quota').trigger('click')
+      expect(wrapper.get('[data-tour="key-form-submit"]').attributes('disabled')).toBeUndefined()
+      wrapper.unmount()
+    })
+
+    it('accepts decimal monetary amounts and treats zero or empty amounts as unlimited independently', async () => {
+      const { wrapper, key } = await openEdit()
+      await input(wrapper, 'concurrency_limit').setValue('0')
+      await input(wrapper, 'quota').setValue('')
+      await input(wrapper, 'rate_limit_5h').setValue('0')
+      await input(wrapper, 'rate_limit_1d').setValue('0.01')
+      await input(wrapper, 'rate_limit_7d').setValue('12.34')
+      expect(toggle(wrapper, 'request').attributes('aria-checked')).toBe('true')
+      expect(toggle(wrapper, 'quota').attributes('aria-checked')).toBe('true')
+      expect(wrapper.get('[data-tour="key-form-submit"]').attributes('disabled')).toBeUndefined()
+      await wrapper.get('#key-form').trigger('submit')
+      await flushPromises()
+      expect(updateKey).toHaveBeenCalledWith(key.id, expect.objectContaining({
+        concurrency_limit: 0, rpm_limit: 120, quota: 0, rate_limit_5h: 0, rate_limit_1d: 0.01, rate_limit_7d: 12.34
+      }))
+      assertUsageNotSubmitted(updateKey.mock.calls[0][1])
+      wrapper.unmount()
+    })
+
+    it('accepts fine-grained positive amounts in native browser validation and the saved payload', async () => {
+      const { wrapper, key } = await openEdit()
+      const amounts = { quota: 0.001, rate_limit_5h: 0.0001, rate_limit_1d: 0.00001, rate_limit_7d: 0.000001 }
+      for (const field of Object.keys(amounts) as (keyof typeof amounts)[]) {
+        const amount = input(wrapper, field)
+        await amount.setValue(String(amounts[field]))
+        expect(amount.attributes('step')).toBe('any')
+        expect(amount.element.validity.stepMismatch).toBe(false)
+        expect(amount.element.checkValidity()).toBe(true)
+      }
+      expect(wrapper.get<HTMLFormElement>('#key-form').element.checkValidity()).toBe(true)
+      expect(wrapper.get('[data-tour="key-form-submit"]').attributes('disabled')).toBeUndefined()
+      await wrapper.get('#key-form').trigger('submit')
+      await flushPromises()
+      expect(updateKey).toHaveBeenCalledWith(key.id, expect.objectContaining({ ...amounts, concurrency_limit: 4, rpm_limit: 120 }))
+      assertUsageNotSubmitted(updateKey.mock.calls[0][1])
+      wrapper.unmount()
+    })
+
+    it('creates zero configuration for disabled sections and restores closed defaults on the next draft', async () => {
+      const wrapper = await mountView()
+      await wrapper.get('[data-tour="keys-create-btn"]').trigger('click')
+      await wrapper.get('[data-tour="key-form-name"]').setValue('Unrestricted key')
+      await wrapper.get('[data-testid="key-group-add"][data-group-id="1"]').trigger('click')
+      await toggle(wrapper, 'request').trigger('click')
+      await input(wrapper, 'concurrency_limit').setValue('5')
+      await input(wrapper, 'rpm_limit').setValue('90')
+      await toggle(wrapper, 'request').trigger('click')
+      await toggle(wrapper, 'quota').trigger('click')
+      await input(wrapper, 'quota').setValue('25')
+      await input(wrapper, 'rate_limit_5h').setValue('10')
+      await toggle(wrapper, 'quota').trigger('click')
+      vi.mocked(keysAPI.create).mockResolvedValue(createApiKey())
+      await wrapper.get('#key-form').trigger('submit')
+      await flushPromises()
+      const args = vi.mocked(keysAPI.create).mock.calls[0]
+      expect(args[5]).toBe(0)
+      expect(args[7]).toEqual({ rate_limit_5h: 0, rate_limit_1d: 0, rate_limit_7d: 0 })
+      expect(args[10]).toEqual({ concurrency_limit: 0, rpm_limit: 0 })
+      await wrapper.get('[data-tour="keys-create-btn"]').trigger('click')
+      expect(toggle(wrapper, 'request').attributes('aria-checked')).toBe('false')
+      expect(toggle(wrapper, 'quota').attributes('aria-checked')).toBe('false')
+      await toggle(wrapper, 'request').trigger('click')
+      await toggle(wrapper, 'quota').trigger('click')
+      expect(input(wrapper, 'concurrency_limit').element.value).toBe('0')
+      expect(input(wrapper, 'rpm_limit').element.value).toBe('0')
+      expect(input(wrapper, 'quota').element.value).toBe('')
+      expect(input(wrapper, 'rate_limit_5h').element.value).toBe('')
+      wrapper.unmount()
+    })
+
+    it('retains independent switch states and draft amounts after a failed save', async () => {
+      const { wrapper } = await openEdit()
+      updateKey.mockRejectedValueOnce({ response: { data: { detail: 'Limits rejected' } } })
+      await input(wrapper, 'quota').setValue('56.78')
+      await toggle(wrapper, 'request').trigger('click')
+      await wrapper.get('#key-form').trigger('submit')
+      await flushPromises()
+      expect(toggle(wrapper, 'request').attributes('aria-checked')).toBe('false')
+      expect(toggle(wrapper, 'quota').attributes('aria-checked')).toBe('true')
+      expect(input(wrapper, 'quota').element.value).toBe('56.78')
+      await toggle(wrapper, 'request').trigger('click')
+      expect(input(wrapper, 'concurrency_limit').element.value).toBe('4')
+      expect(input(wrapper, 'rpm_limit').element.value).toBe('120')
+      expect(showError).toHaveBeenCalledWith('Limits rejected')
+      wrapper.unmount()
+    })
+  })
+
+  describe('Key request limits', () => {
+    const group = baseGroup({ id: 1, name: 'Available group' })
+    const input = (wrapper: VueWrapper, field: 'concurrency_limit' | 'rpm_limit') =>
+      wrapper.get<HTMLInputElement>(`[data-testid="key-${field.replace('_', '-')}"]`)
+    const openCreate = async () => {
+      const wrapper = await mountView()
+      await wrapper.get('[data-tour="keys-create-btn"]').trigger('click')
+      await wrapper.get('[data-tour="key-form-name"]').setValue('Limited key')
+      await wrapper.get('[data-testid="key-group-add"][data-group-id="1"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('[data-testid="key-request-limits-toggle"]').trigger('click')
+      return wrapper
+    }
+
+    beforeEach(() => {
+      getAvailableGroups.mockResolvedValue([group])
+    })
+
+    it.each([0, 3, 2147483647])('creates a Key with explicit concurrency and RPM limits of %s', async (limit) => {
+      const wrapper = await openCreate()
+      expect(input(wrapper, 'concurrency_limit').element.value).toBe('0')
+      expect(input(wrapper, 'rpm_limit').element.value).toBe('0')
+      expect(input(wrapper, 'concurrency_limit').attributes()).toMatchObject({ min: '0', max: '2147483647', step: '1', required: '' })
+      await input(wrapper, 'concurrency_limit').setValue(String(limit))
+      await input(wrapper, 'rpm_limit').setValue(String(limit))
+      expect(wrapper.get('[data-tour="key-form-submit"]').attributes('disabled')).toBeUndefined()
+      vi.mocked(keysAPI.create).mockResolvedValue(createApiKey())
+      await wrapper.get('#key-form').trigger('submit')
+      await flushPromises()
+      expect(vi.mocked(keysAPI.create).mock.calls[0][10]).toEqual({ concurrency_limit: limit, rpm_limit: limit })
+      expect(getKeyById).not.toHaveBeenCalled()
+      await wrapper.get('[data-tour="keys-create-btn"]').trigger('click')
+      expect(wrapper.get('[data-testid="key-request-limits-toggle"]').attributes('aria-checked')).toBe('false')
+      expect(wrapper.find('[data-testid="key-concurrency-limit"]').exists()).toBe(false)
+      await wrapper.get('[data-testid="key-request-limits-toggle"]').trigger('click')
+      expect(input(wrapper, 'concurrency_limit').element.value).toBe('0')
+      expect(input(wrapper, 'rpm_limit').element.value).toBe('0')
+      wrapper.unmount()
+    })
+
+    it.each(['concurrency_limit', 'rpm_limit'] as const)('rejects invalid %s input before creating or updating', async (field) => {
+      const wrapper = await openCreate()
+      for (const invalid of ['-1', '0.5', '2147483648', '9007199254740993', '1e309', 'not-a-number', '']) {
+        await input(wrapper, field).setValue(invalid)
+        expect(input(wrapper, field).attributes('aria-invalid')).toBe('true')
+        expect(wrapper.get('[data-tour="key-form-submit"]').attributes('disabled')).toBeDefined()
+        await wrapper.get('#key-form').trigger('submit')
+        expect(showError).toHaveBeenLastCalledWith('keys.requestLimitsInvalid')
+        expect(keysAPI.create).not.toHaveBeenCalled()
+        expect(updateKey).not.toHaveBeenCalled()
+      }
+      await input(wrapper, field).setValue('0')
+      expect(input(wrapper, field).attributes('aria-invalid')).toBe('false')
+      await wrapper.get('[data-test="close-dialog"]').trigger('click')
+      const key = baseKey({ concurrency_limit: 4, rpm_limit: 80 })
+      listKeys.mockResolvedValue({ items: [key], total: 1, pages: 1 })
+      await wrapper.get('button[title="Refresh"]').trigger('click')
+      await flushPromises()
+      await getButtonByText(wrapper, 'common.edit').trigger('click')
+      await input(wrapper, field).setValue('1.25')
+      await wrapper.get('#key-form').trigger('submit')
+      expect(updateKey).not.toHaveBeenCalled()
+      wrapper.unmount()
+    })
+
+    it('loads configured limits into the complete edit form and submits explicit zeroes to clear them', async () => {
+      const key = baseKey({ concurrency_limit: 4, rpm_limit: 90 })
+      listKeys.mockResolvedValue({ items: [key], total: 1, pages: 1 })
+      updateKey.mockResolvedValue({ ...key, concurrency_limit: 0, rpm_limit: 0 })
+      const wrapper = await mountView()
+      expect(wrapper.get('[data-testid="key-concurrency-limit-badge"]').text()).toBe('Concurrency limit 4')
+      expect(wrapper.get('[data-testid="key-rpm-limit-badge"]').text()).toBe('RPM limit 90')
+      expect(wrapper.get('[data-test="current-concurrency"]').text()).toBe('3')
+      await getButtonByText(wrapper, 'common.edit').trigger('click')
+      expect(input(wrapper, 'concurrency_limit').element.value).toBe('4')
+      expect(input(wrapper, 'rpm_limit').element.value).toBe('90')
+      expect(getKeyById).not.toHaveBeenCalled()
+      await input(wrapper, 'concurrency_limit').setValue('0')
+      await input(wrapper, 'rpm_limit').setValue('0')
+      await wrapper.get('#key-form').trigger('submit')
+      await flushPromises()
+      expect(updateKey).toHaveBeenCalledWith(key.id, expect.objectContaining({ concurrency_limit: 0, rpm_limit: 0 }))
+      expect(key.concurrency_limit).toBe(4)
+      expect(key.rpm_limit).toBe(90)
+      wrapper.unmount()
+    })
+
+    it.each(['concurrency_limit', 'rpm_limit'] as const)('fetches complete details before editing when %s was omitted', async (field) => {
+      const complete = baseKey({ concurrency_limit: 8, rpm_limit: 120 })
+      const shallow = { ...complete, [field]: undefined }
+      listKeys.mockResolvedValue({ items: [shallow], total: 1, pages: 1 })
+      let finish!: (value: ApiKey) => void
+      getKeyById.mockReturnValue(new Promise<ApiKey>((resolve) => { finish = resolve }))
+      const wrapper = await mountView()
+      await getButtonByText(wrapper, 'common.edit').trigger('click')
+      expect(getKeyById).toHaveBeenCalledWith(complete.id)
+      expect(wrapper.find('#key-form').exists()).toBe(false)
+      await wrapper.get('[data-tour="keys-create-btn"]').trigger('click')
+      await wrapper.get('[data-testid="key-group-trigger-1"]').trigger('click')
+      expect(wrapper.find('#key-form').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="key-quick-group-dialog"]').exists()).toBe(false)
+      finish(complete)
+      await flushPromises()
+      expect(input(wrapper, 'concurrency_limit').element.value).toBe('8')
+      expect(input(wrapper, 'rpm_limit').element.value).toBe('120')
+      updateKey.mockResolvedValue(complete)
+      await wrapper.get('#key-form').trigger('submit')
+      await flushPromises()
+      expect(updateKey).toHaveBeenCalledWith(complete.id, expect.objectContaining({ concurrency_limit: 8, rpm_limit: 120 }))
+      wrapper.unmount()
+    })
+
+    it.each(['failure', 'missing', 'null', 'invalid', 'wrong-key'])('keeps editing closed when full-detail loading returns %s', async (result) => {
+      const key = baseKey({ concurrency_limit: undefined, rpm_limit: undefined })
+      listKeys.mockResolvedValue({ items: [key], total: 1, pages: 1 })
+      if (result === 'failure') getKeyById.mockRejectedValue(new Error('offline'))
+      else getKeyById.mockResolvedValue({ ...key,
+        concurrency_limit: result === 'missing' ? undefined : result === 'null' ? null : result === 'invalid' ? -1 : 1,
+        rpm_limit: 15, id: result === 'wrong-key' ? 999 : key.id
+      })
+      const wrapper = await mountView()
+      await getButtonByText(wrapper, 'common.edit').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('#key-form').exists()).toBe(false)
+      expect(showError).toHaveBeenCalledWith('keys.failedToLoad')
+      expect(updateKey).not.toHaveBeenCalled()
+      expect(keysAPI.create).not.toHaveBeenCalled()
+      wrapper.unmount()
+    })
+
+    it.each(['delete', 'use'])('keeps another Key as the %s target when an earlier detail request completes', async (action) => {
+      const first = baseKey({ id: 1, name: 'First', concurrency_limit: undefined, rpm_limit: undefined })
+      const second = baseKey({ id: 2, name: 'Second', key: 'sk-second', concurrency_limit: 2, rpm_limit: 30 })
+      listKeys.mockResolvedValue({ items: [first, second], total: 2, pages: 1 })
+      let finish!: (value: ApiKey) => void
+      getKeyById.mockReturnValue(new Promise<ApiKey>((resolve) => { finish = resolve }))
+      vi.mocked(keysAPI.delete).mockResolvedValue({ message: 'ok' })
+      const wrapper = await mountView()
+      await getButtonByText(wrapper, 'common.edit').trigger('click')
+      expect(getKeyById).toHaveBeenCalledWith(first.id)
+      const actionText = action === 'delete' ? 'common.delete' : 'keys.useKey'
+      await wrapper.findAll('button').filter((button) => button.text().includes(actionText))[1].trigger('click')
+      finish({ ...first, concurrency_limit: 8, rpm_limit: 120 })
+      await flushPromises()
+      expect(wrapper.find('#key-form').exists()).toBe(false)
+      if (action === 'delete') {
+        const confirmation = wrapper.findAllComponents({ name: 'ConfirmDialog' }).find((dialog) => dialog.props('title') === 'keys.deleteKey')!
+        expect(confirmation.props('show')).toBe(true)
+        confirmation.vm.$emit('confirm')
+        await flushPromises()
+        expect(keysAPI.delete).toHaveBeenCalledOnce()
+        expect(keysAPI.delete).toHaveBeenCalledWith(second.id)
+      } else {
+        const useModal = wrapper.findComponent({ name: 'UseKeyModal' })
+        expect(useModal.props('show')).toBe(true)
+        expect(useModal.props('apiKey')).toBe(second.key)
+        expect(keysAPI.delete).not.toHaveBeenCalled()
+      }
+      expect(updateKey).not.toHaveBeenCalled()
+      wrapper.unmount()
+    })
+
+    it('discards pending details even after the newer Key dialog has been closed', async () => {
+      const first = baseKey({ id: 1, concurrency_limit: undefined, rpm_limit: undefined })
+      const second = baseKey({ id: 2, key: 'sk-second' })
+      listKeys.mockResolvedValue({ items: [first, second], total: 2, pages: 1 })
+      let finish!: (value: ApiKey) => void
+      getKeyById.mockReturnValue(new Promise<ApiKey>((resolve) => { finish = resolve }))
+      const wrapper = await mountView()
+      await getButtonByText(wrapper, 'common.edit').trigger('click')
+      await wrapper.findAll('button').filter((button) => button.text().includes('keys.useKey'))[1].trigger('click')
+      const useModal = wrapper.findComponent({ name: 'UseKeyModal' })
+      useModal.vm.$emit('close')
+      await nextTick()
+      expect(useModal.props('show')).toBe(false)
+      finish({ ...first, concurrency_limit: 8, rpm_limit: 120 })
+      await flushPromises()
+      expect(wrapper.find('#key-form').exists()).toBe(false)
+      expect(updateKey).not.toHaveBeenCalled()
+      await getButtonByText(wrapper, 'common.edit').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('#key-form').exists()).toBe(true)
+      wrapper.unmount()
+    })
+
+    it('ignores a detail failure after another Key becomes the delete target', async () => {
+      const first = baseKey({ id: 1, concurrency_limit: undefined, rpm_limit: undefined })
+      const second = baseKey({ id: 2 })
+      listKeys.mockResolvedValue({ items: [first, second], total: 2, pages: 1 })
+      let fail!: (reason: Error) => void
+      getKeyById.mockReturnValue(new Promise<ApiKey>((_resolve, reject) => { fail = reject }))
+      const wrapper = await mountView()
+      await getButtonByText(wrapper, 'common.edit').trigger('click')
+      await wrapper.findAll('button').filter((button) => button.text().includes('common.delete'))[1].trigger('click')
+      fail(new Error('late failure'))
+      await flushPromises()
+      expect(wrapper.find('#key-form').exists()).toBe(false)
+      expect(showError).not.toHaveBeenCalled()
+      const confirmation = wrapper.findAllComponents({ name: 'ConfirmDialog' }).find((dialog) => dialog.props('title') === 'keys.deleteKey')!
+      expect(confirmation.props('show')).toBe(true)
+      wrapper.unmount()
+    })
+
+    it('ignores a detail-load failure after the view unmounts', async () => {
+      const key = baseKey({ concurrency_limit: undefined, rpm_limit: undefined })
+      listKeys.mockResolvedValue({ items: [key], total: 1, pages: 1 })
+      let fail!: (reason: Error) => void
+      getKeyById.mockReturnValue(new Promise<ApiKey>((_resolve, reject) => { fail = reject }))
+      const wrapper = await mountView()
+      await getButtonByText(wrapper, 'common.edit').trigger('click')
+      wrapper.unmount()
+      fail(new Error('late failure'))
+      await flushPromises()
+      expect(showError).not.toHaveBeenCalled()
+      expect(updateKey).not.toHaveBeenCalled()
+    })
+
+    it('keeps configured limits and edits intact after a save error or cancellation', async () => {
+      const key = baseKey({ concurrency_limit: 6, rpm_limit: 40 })
+      listKeys.mockResolvedValue({ items: [key], total: 1, pages: 1 })
+      updateKey.mockRejectedValueOnce({ response: { data: { detail: 'Save rejected' } } }).mockResolvedValue(key)
+      const wrapper = await mountView()
+      await getButtonByText(wrapper, 'common.edit').trigger('click')
+      await input(wrapper, 'concurrency_limit').setValue('2')
+      await input(wrapper, 'rpm_limit').setValue('0')
+      await wrapper.get('#key-form').trigger('submit')
+      await flushPromises()
+      expect(input(wrapper, 'concurrency_limit').element.value).toBe('2')
+      expect(input(wrapper, 'rpm_limit').element.value).toBe('0')
+      expect(showError).toHaveBeenCalledWith('Save rejected')
       await wrapper.get('[data-test="close-dialog"]').trigger('click')
       await getButtonByText(wrapper, 'common.edit').trigger('click')
       expect(input(wrapper, 'concurrency_limit').element.value).toBe('6')

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -858,4 +859,436 @@ func TestIncrementAccountWaitCount_NilCache(t *testing.T) {
 	allowed, err := svc.IncrementAccountWaitCount(context.Background(), 1, 10)
 	require.NoError(t, err)
 	require.True(t, allowed)
+}
+
+type keyGenerationCacheForTest struct {
+	stubConcurrencyCacheForTest
+	mu           sync.Mutex
+	slots        map[int64]map[string]bool
+	rpm          map[int64]int
+	acquireCalls atomic.Int64
+	releaseCalls atomic.Int64
+	refreshCalls atomic.Int64
+	rpmCalls     atomic.Int64
+	acquireFn    func(context.Context, int64, int, string) (bool, error)
+	releaseFn    func(context.Context, int64, string) error
+	refreshFn    func(context.Context, int64, string) (bool, error)
+	rpmFn        func(context.Context, int64, int) (KeyRPMResult, error)
+}
+
+func (c *keyGenerationCacheForTest) AcquireKeyGenerationSlot(ctx context.Context, id int64, limit int, slotID string) (bool, error) {
+	c.acquireCalls.Add(1)
+	if c.acquireFn != nil {
+		return c.acquireFn(ctx, id, limit, slotID)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.slots == nil {
+		c.slots = make(map[int64]map[string]bool)
+	}
+	if c.slots[id] == nil {
+		c.slots[id] = make(map[string]bool)
+	}
+	if limit > 0 && len(c.slots[id]) >= limit && !c.slots[id][slotID] {
+		return false, nil
+	}
+	c.slots[id][slotID] = true
+	return true, nil
+}
+
+func (c *keyGenerationCacheForTest) RefreshKeyGenerationSlot(ctx context.Context, id int64, slotID string) (bool, error) {
+	c.refreshCalls.Add(1)
+	if c.refreshFn != nil {
+		return c.refreshFn(ctx, id, slotID)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.slots[id][slotID], nil
+}
+
+func (c *keyGenerationCacheForTest) ReleaseKeyGenerationSlot(ctx context.Context, id int64, slotID string) error {
+	c.releaseCalls.Add(1)
+	if c.releaseFn != nil {
+		return c.releaseFn(ctx, id, slotID)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.slots[id], slotID)
+	return nil
+}
+
+func (c *keyGenerationCacheForTest) AdmitKeyGenerationRPM(ctx context.Context, id int64, limit int) (KeyRPMResult, error) {
+	c.rpmCalls.Add(1)
+	if c.rpmFn != nil {
+		return c.rpmFn(ctx, id, limit)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.rpm == nil {
+		c.rpm = make(map[int64]int)
+	}
+	if limit > 0 && c.rpm[id] >= limit {
+		return KeyRPMResult{Remaining: 0, RetryAfter: 17 * time.Second}, nil
+	}
+	c.rpm[id]++
+	remaining := -1
+	if limit > 0 {
+		remaining = limit - c.rpm[id]
+	}
+	return KeyRPMResult{Allowed: true, Remaining: remaining}, nil
+}
+
+func (c *keyGenerationCacheForTest) slotCount(id int64) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.slots[id])
+}
+
+func TestKeyGenerationAdmission_MissingDependencyAndZeroCompatibility(t *testing.T) {
+	for _, svc := range []*ConcurrencyService{nil, NewConcurrencyService(nil), NewConcurrencyService(&stubConcurrencyCacheForTest{})} {
+		lease, err := svc.AcquireKeyGeneration(context.Background(), 1, 0, 0, NewKeyGenerationRPMState())
+		require.NoError(t, err)
+		require.NotNil(t, lease)
+		lease.Release()
+		require.ErrorIs(t, lease.Context().Err(), context.Canceled)
+		for _, limits := range [][2]int{{1, 0}, {0, 1}, {1, 1}} {
+			lease, err = svc.AcquireKeyGeneration(context.Background(), 1, limits[0], limits[1], NewKeyGenerationRPMState())
+			require.Nil(t, lease)
+			require.ErrorIs(t, err, ErrKeyAdmissionUnavailable)
+		}
+	}
+	svc := NewConcurrencyService(&keyGenerationCacheForTest{})
+	_, err := svc.AcquireKeyGeneration(context.Background(), 1, 1, 1, nil)
+	require.ErrorIs(t, err, ErrKeyAdmissionUnavailable)
+	for _, limits := range [][2]int{{-1, 0}, {0, -1}, {2147483648, 0}, {0, 2147483648}} {
+		_, err = svc.AcquireKeyGeneration(context.Background(), 1, limits[0], limits[1], NewKeyGenerationRPMState())
+		require.ErrorIs(t, err, ErrKeyAdmissionUnavailable)
+	}
+}
+
+func TestKeyGenerationAdmission_SharedInstancesSlotBeforeRPM(t *testing.T) {
+	cache := &keyGenerationCacheForTest{}
+	instances := []*ConcurrencyService{NewConcurrencyService(cache), NewConcurrencyService(cache)}
+	type outcome struct {
+		lease *KeyGenerationLease
+		err   error
+	}
+	results := make(chan outcome, 32)
+	start := make(chan struct{})
+	for i := 0; i < cap(results); i++ {
+		go func(svc *ConcurrencyService) {
+			<-start
+			lease, err := svc.AcquireKeyGeneration(context.Background(), 11, 3, 100, NewKeyGenerationRPMState())
+			results <- outcome{lease, err}
+		}(instances[i%len(instances)])
+	}
+	close(start)
+	var leases []*KeyGenerationLease
+	for i := 0; i < cap(results); i++ {
+		result := <-results
+		if result.err != nil {
+			require.ErrorIs(t, result.err, ErrKeyConcurrencyLimit)
+		} else {
+			leases = append(leases, result.lease)
+		}
+	}
+	require.Len(t, leases, 3)
+	require.EqualValues(t, 3, cache.rpmCalls.Load(), "concurrency rejections must not consume RPM")
+	other, err := instances[1].AcquireKeyGeneration(context.Background(), 12, 1, 1, NewKeyGenerationRPMState())
+	require.NoError(t, err)
+	other.Release()
+	for _, lease := range leases {
+		lease.Release()
+	}
+	require.Zero(t, cache.slotCount(11))
+	require.Zero(t, cache.slotCount(12))
+}
+
+func TestKeyGenerationAdmission_RPMStateSurvivesAttemptRelease(t *testing.T) {
+	cache := &keyGenerationCacheForTest{}
+	svc := NewConcurrencyService(cache)
+	state := NewKeyGenerationRPMState()
+	seen := make(map[string]bool)
+	for i := 0; i < 3; i++ {
+		lease, err := svc.AcquireKeyGeneration(context.Background(), 21, 1, 1, state)
+		require.NoError(t, err)
+		require.False(t, seen[lease.slotID], "each attempt owns a distinct slot")
+		seen[lease.slotID] = true
+		lease.Release()
+	}
+	require.EqualValues(t, 1, cache.rpmCalls.Load())
+	_, err := svc.AcquireKeyGeneration(context.Background(), 21, 1, 1, NewKeyGenerationRPMState())
+	require.ErrorIs(t, err, ErrKeyRPMLimit)
+	var admissionErr *KeyAdmissionError
+	require.ErrorAs(t, err, &admissionErr)
+	require.Zero(t, admissionErr.Remaining)
+	require.Equal(t, 17*time.Second, admissionErr.RetryAfter)
+	require.Zero(t, cache.slotCount(21), "RPM rejection rolls back its new attempt slot")
+	_, err = svc.AcquireKeyGeneration(context.Background(), 22, 1, 1, state)
+	require.ErrorIs(t, err, ErrKeyAdmissionUnavailable, "logical state cannot be shared by keys")
+	require.Zero(t, cache.slotCount(22))
+}
+
+func TestKeyGenerationAdmission_RPMUnknownOutcomeIsTerminalForState(t *testing.T) {
+	cache := &keyGenerationCacheForTest{rpmFn: func(context.Context, int64, int) (KeyRPMResult, error) {
+		return KeyRPMResult{}, context.DeadlineExceeded
+	}}
+	svc := NewConcurrencyService(cache)
+	state := NewKeyGenerationRPMState()
+	for i := 0; i < 2; i++ {
+		lease, err := svc.AcquireKeyGeneration(context.Background(), 31, 2, 2, state)
+		require.Nil(t, lease)
+		require.ErrorIs(t, err, ErrKeyAdmissionUnavailable)
+		require.Zero(t, cache.slotCount(31))
+	}
+	require.EqualValues(t, 1, cache.rpmCalls.Load(), "unknown outcome must not trigger another increment")
+	require.EqualValues(t, 2, cache.releaseCalls.Load())
+
+	// Fail-open at zero must not turn an unknown result into a successful RPM
+	// state if a subsequent attempt receives a constrained configuration.
+	zeroState := NewKeyGenerationRPMState()
+	lease, err := svc.AcquireKeyGeneration(context.Background(), 32, 0, 0, zeroState)
+	require.NoError(t, err)
+	lease.Release()
+	_, err = svc.AcquireKeyGeneration(context.Background(), 32, 1, 1, zeroState)
+	require.ErrorIs(t, err, ErrKeyAdmissionUnavailable)
+	require.EqualValues(t, 2, cache.rpmCalls.Load())
+}
+
+func TestKeyGenerationAdmission_UnknownSlotOutcomeUsesIndependentCleanup(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	var acquiredID, releasedID string
+	cache := &keyGenerationCacheForTest{
+		acquireFn: func(_ context.Context, _ int64, _ int, slotID string) (bool, error) {
+			acquiredID = slotID
+			cancel()
+			return false, context.DeadlineExceeded
+		},
+		releaseFn: func(cleanupCtx context.Context, _ int64, slotID string) error {
+			require.NoError(t, cleanupCtx.Err())
+			_, hasDeadline := cleanupCtx.Deadline()
+			require.True(t, hasDeadline)
+			releasedID = slotID
+			return nil
+		},
+	}
+	lease, err := NewConcurrencyService(cache).AcquireKeyGeneration(ctx, 41, 1, 0, NewKeyGenerationRPMState())
+	require.Nil(t, lease)
+	require.ErrorIs(t, err, context.Canceled)
+	require.NotEmpty(t, acquiredID)
+	require.Equal(t, acquiredID, releasedID)
+	require.EqualValues(t, 1, cache.releaseCalls.Load())
+	require.Zero(t, cache.rpmCalls.Load())
+}
+
+func TestKeyGenerationAdmission_ParentCancellationKeepsCancellationClassification(t *testing.T) {
+	for _, stage := range []string{"after-slot", "during-rpm", "rpm-success"} {
+		for _, strict := range []bool{true, false} {
+			t.Run(stage+"/strict="+strconv.FormatBool(strict), func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				entered, unblock := make(chan struct{}), make(chan struct{})
+				cache := &keyGenerationCacheForTest{}
+				var acquiredID, releasedID string
+				if stage == "after-slot" {
+					cache.acquireFn = func(commandCtx context.Context, _ int64, _ int, slotID string) (bool, error) {
+						acquiredID = slotID
+						close(entered)
+						<-commandCtx.Done()
+						return true, nil
+					}
+					cache.releaseFn = func(_ context.Context, _ int64, slotID string) error {
+						releasedID = slotID
+						return nil
+					}
+				} else {
+					cache.rpmFn = func(commandCtx context.Context, _ int64, _ int) (KeyRPMResult, error) {
+						close(entered)
+						if stage == "during-rpm" {
+							<-commandCtx.Done()
+							return KeyRPMResult{}, commandCtx.Err()
+						}
+						<-unblock
+						return KeyRPMResult{Allowed: true}, nil
+					}
+				}
+				type outcome struct {
+					lease *KeyGenerationLease
+					err   error
+				}
+				done := make(chan outcome, 1)
+				limit := 0
+				if strict {
+					limit = 1
+				}
+				go func() {
+					lease, err := NewConcurrencyService(cache).AcquireKeyGeneration(ctx, 42, limit, limit, NewKeyGenerationRPMState())
+					done <- outcome{lease, err}
+				}()
+				<-entered
+				cancel()
+				close(unblock)
+				select {
+				case result := <-done:
+					require.Nil(t, result.lease)
+					require.ErrorIs(t, result.err, context.Canceled)
+					require.NotErrorIs(t, result.err, ErrKeyAdmissionUnavailable)
+				case <-time.After(time.Second):
+					t.Fatal("parent cancellation did not stop generation admission")
+				}
+				require.EqualValues(t, 1, cache.releaseCalls.Load())
+				require.Zero(t, cache.slotCount(42))
+				if stage == "after-slot" {
+					require.NotEmpty(t, acquiredID)
+					require.Equal(t, acquiredID, releasedID)
+					require.Zero(t, cache.rpmCalls.Load())
+				} else {
+					require.EqualValues(t, 1, cache.rpmCalls.Load())
+				}
+			})
+		}
+	}
+}
+
+func TestKeyGenerationRPMState_ConcurrentWaitRespectsCancellation(t *testing.T) {
+	entered, unblock := make(chan struct{}), make(chan struct{})
+	cache := &keyGenerationCacheForTest{rpmFn: func(context.Context, int64, int) (KeyRPMResult, error) {
+		close(entered)
+		<-unblock
+		return KeyRPMResult{Allowed: true}, nil
+	}}
+	state := NewKeyGenerationRPMState()
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := state.admit(context.Background(), cache, 51, 2)
+		firstDone <- err
+	}()
+	<-entered
+	ctx, cancel := context.WithCancel(context.Background())
+	secondDone := make(chan error, 1)
+	go func() {
+		_, err := state.admit(ctx, cache, 51, 2)
+		secondDone <- err
+	}()
+	cancel()
+	select {
+	case err := <-secondDone:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("RPM state waiter ignored cancellation")
+	}
+	close(unblock)
+	require.NoError(t, <-firstDone)
+	require.EqualValues(t, 1, cache.rpmCalls.Load())
+}
+
+func TestKeyGenerationAdmission_ConcurrentStateChargesOnce(t *testing.T) {
+	cache := &keyGenerationCacheForTest{}
+	svc := NewConcurrencyService(cache)
+	state := NewKeyGenerationRPMState()
+	type outcome struct {
+		lease *KeyGenerationLease
+		err   error
+	}
+	results := make(chan outcome, 16)
+	for i := 0; i < cap(results); i++ {
+		go func() {
+			lease, err := svc.AcquireKeyGeneration(context.Background(), 52, 0, 1, state)
+			results <- outcome{lease, err}
+		}()
+	}
+	var leases []*KeyGenerationLease
+	for i := 0; i < cap(results); i++ {
+		result := <-results
+		require.NoError(t, result.err)
+		leases = append(leases, result.lease)
+	}
+	require.EqualValues(t, 1, cache.rpmCalls.Load())
+	require.Equal(t, cap(results), cache.slotCount(52), "each live attempt owns an independent slot at unlimited concurrency")
+	for _, lease := range leases {
+		lease.Release()
+	}
+	require.Zero(t, cache.slotCount(52))
+}
+
+func testKeyGenerationLease(parent context.Context, cache KeyGenerationAdmissionCache, strict bool, confirmedAt time.Time, ticks <-chan time.Time) *KeyGenerationLease {
+	ctx, cancel := context.WithCancelCause(parent)
+	lease := &KeyGenerationLease{ctx: ctx, cancel: cancel, cache: cache, apiKeyID: 61, slotID: "controlled-slot", strict: strict, confirmedAt: confirmedAt, refreshDone: make(chan struct{})}
+	go lease.maintain(ticks)
+	context.AfterFunc(ctx, lease.Release)
+	return lease
+}
+
+func TestKeyGenerationLease_OwnershipLossCancelsRealContext(t *testing.T) {
+	for _, strict := range []bool{true, false} {
+		t.Run(strconv.FormatBool(strict), func(t *testing.T) {
+			refreshed := make(chan struct{})
+			cache := &keyGenerationCacheForTest{refreshFn: func(context.Context, int64, string) (bool, error) {
+				close(refreshed)
+				return false, nil
+			}}
+			ticks := make(chan time.Time, 1)
+			lease := testKeyGenerationLease(context.Background(), cache, strict, time.Now(), ticks)
+			ticks <- time.Now()
+			<-refreshed
+			if strict {
+				select {
+				case <-lease.Context().Done():
+					require.ErrorIs(t, context.Cause(lease.Context()), ErrKeyAdmissionUnavailable)
+				case <-time.After(time.Second):
+					t.Fatal("lost generation slot did not cancel execution context")
+				}
+			} else {
+				require.NoError(t, lease.Context().Err())
+			}
+			lease.Release()
+			require.EqualValues(t, 1, cache.refreshCalls.Load())
+			require.EqualValues(t, 1, cache.releaseCalls.Load())
+		})
+	}
+}
+
+func TestKeyGenerationLease_RenewalDeadlineCancelsBeforeExpiry(t *testing.T) {
+	cache := &keyGenerationCacheForTest{}
+	lease := testKeyGenerationLease(context.Background(), cache, true, time.Now().Add(-KeyGenerationLeaseTTL), nil)
+	select {
+	case <-lease.Context().Done():
+		require.ErrorIs(t, context.Cause(lease.Context()), ErrKeyAdmissionUnavailable)
+	case <-time.After(time.Second):
+		t.Fatal("unconfirmed lease outlived its renewal deadline")
+	}
+	lease.Release()
+	require.EqualValues(t, 1, cache.releaseCalls.Load())
+}
+
+func TestKeyGenerationLease_CancelReleaseAndRefreshRace(t *testing.T) {
+	entered, unblock := make(chan struct{}), make(chan struct{})
+	cache := &keyGenerationCacheForTest{refreshFn: func(context.Context, int64, string) (bool, error) {
+		close(entered)
+		<-unblock
+		return true, nil
+	}}
+	parent, cancel := context.WithCancel(context.Background())
+	ticks := make(chan time.Time, 2)
+	lease := testKeyGenerationLease(parent, cache, true, time.Now(), ticks)
+	ticks <- time.Now()
+	<-entered
+	var wait sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wait.Add(1)
+		go func() { defer wait.Done(); lease.Release() }()
+	}
+	cancel()
+	<-lease.Context().Done()
+	require.Zero(t, cache.releaseCalls.Load(), "cleanup must join an in-flight refresh")
+	close(unblock)
+	wait.Wait()
+	require.EqualValues(t, 1, cache.releaseCalls.Load())
+	select {
+	case <-lease.refreshDone:
+	default:
+		t.Fatal("heartbeat remained alive after release")
+	}
+	ticks <- time.Now()
+	require.EqualValues(t, 1, cache.refreshCalls.Load())
 }

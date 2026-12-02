@@ -2513,6 +2513,9 @@ func (h *GatewayHandler) calculateSubscriptionRemaining(group *service.Group, su
 
 // handleConcurrencyError handles concurrency-related acquire errors.
 func (h *GatewayHandler) handleConcurrencyError(c *gin.Context, err error, slotType string, streamStarted bool) {
+	err = keyAdmissionContextError(c, err)
+	setKeyAdmissionRetryAfter(c, err)
+	streamStarted = streamStarted || c.Writer.Written()
 	var queueErr *WaitQueueFullError
 	if errors.As(err, &queueErr) {
 		h.handleStreamingAwareErrorDetails(c, http.StatusTooManyRequests, "rate_limit_error", gatewayQueueFullCode,
@@ -2686,7 +2689,7 @@ func (h *GatewayHandler) ensureForwardErrorResponse(c *gin.Context, streamStarte
 	if c == nil || c.Writer == nil {
 		return false
 	}
-	if c.Request != nil && errors.Is(c.Request.Context().Err(), context.Canceled) {
+	if c.Request != nil && errors.Is(c.Request.Context().Err(), context.Canceled) && generationClientCanceled(c) {
 		failoverClientGone(c)
 		return false
 	}
@@ -2695,6 +2698,10 @@ func (h *GatewayHandler) ensureForwardErrorResponse(c *gin.Context, streamStarte
 	}
 	if c.Writer.Written() {
 		streamStarted = true
+	}
+	if cause := keyAdmissionContextError(c, nil); keyAdmissionErrorCode(cause) != "" {
+		h.handleConcurrencyError(c, cause, "key", streamStarted)
+		return true
 	}
 	h.handleStreamingAwareError(c, http.StatusBadGateway, "upstream_error", "Upstream request failed", streamStarted)
 	return true

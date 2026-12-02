@@ -25,11 +25,19 @@ func profitAuthTestAPIKey() *APIKey {
 	subscriptionConcurrency := 7
 	subscriptionActualCostMultiplier := 0.4
 	return &APIKey{
-		ID:      82,
-		UserID:  40,
-		GroupID: &groupID,
-		Name:    "profit-auth-roundtrip",
-		Status:  StatusActive,
+		ID:                  82,
+		RequestLimitsLoaded: true,
+		UserID:              40,
+		Key:                 "sk-profit-auth-roundtrip",
+		GroupID:             &groupID,
+		Name:                "profit-auth-roundtrip",
+		Status:              StatusActive,
+		Quota:               120,
+		QuotaUsed:           35.5,
+		ExpiresAt:           &expiresAt,
+		RateLimit5h:         8,
+		RateLimit1d:         20,
+		RateLimit7d:         80,
 		User: &User{
 			ID:          40,
 			Email:       "profit@test.local",

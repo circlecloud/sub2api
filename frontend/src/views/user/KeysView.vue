@@ -142,7 +142,7 @@
           </template>
 
           <template #cell-name="{ value, row }">
-            <div class="flex items-center gap-1.5">
+            <div class="flex flex-wrap items-center gap-1.5">
               <span class="font-medium text-gray-900 dark:text-white">{{ value }}</span>
               <span
                 v-if="row.model_allowlist?.enabled"
@@ -150,6 +150,8 @@
                 :title="t('keys.modelAllowlistEnabled', { count: row.model_allowlist.models.length })"
                 data-testid="key-model-allowlist-badge"
               >{{ t('keys.modelAllowlistEnabled', { count: row.model_allowlist.models.length }) }}</span>
+              <span v-if="row.concurrency_limit > 0" class="text-xs text-gray-500 dark:text-gray-400" data-testid="key-concurrency-limit-badge">{{ t('keys.concurrencyLimitBadge', { count: row.concurrency_limit }) }}</span>
+              <span v-if="row.rpm_limit > 0" class="text-xs text-gray-500 dark:text-gray-400" data-testid="key-rpm-limit-badge">{{ t('keys.rpmLimitBadge', { count: row.rpm_limit }) }}</span>
               <Icon
                 v-if="row.ip_whitelist?.length > 0 || row.ip_blacklist?.length > 0"
                 name="shield"
@@ -444,6 +446,7 @@
               <!-- Edit Button -->
               <button
                 @click="editKey(row)"
+                :disabled="submitting || editKeyLoading || groupRoutingPending"
                 class="flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-gray-100 hover:text-primary-600 dark:hover:bg-dark-700 dark:hover:text-primary-400"
               >
                 <Icon name="edit" size="sm" />
@@ -615,38 +618,100 @@
           </div>
         </div>
 
-        <!-- Quota Limit Section -->
-        <div class="space-y-3">
-          <label class="input-label">{{ t('keys.quotaLimit') }}</label>
-          <!-- Switch commented out - always show input, 0 = unlimited
-          <div class="flex items-center justify-between">
-            <label class="input-label mb-0">{{ t('keys.quotaLimit') }}</label>
+        <section class="space-y-3" data-testid="key-request-limits">
+          <div class="flex items-center justify-between gap-3">
+            <h4 class="input-label mb-0">{{ t('keys.requestLimits') }}</h4>
             <button
               type="button"
-              @click="formData.enable_quota = !formData.enable_quota"
+              role="switch"
+              :aria-label="t('keys.requestLimits')"
+              :aria-checked="formData.enable_request_limits"
+              aria-controls="key-request-limits-content"
+              :disabled="submitting || editKeyLoading"
               :class="[
-                'relative inline-flex h-5 w-9 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none',
-                formData.enable_quota ? 'bg-primary-600' : 'bg-gray-200 dark:bg-dark-600'
+                'relative inline-flex h-5 w-9 shrink-0 rounded-full border-2 border-transparent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-500 disabled:opacity-40',
+                formData.enable_request_limits ? 'bg-primary-600' : 'bg-gray-200 dark:bg-dark-600'
               ]"
+              data-testid="key-request-limits-toggle"
+              @click="toggleLimitSection('enable_request_limits')"
             >
-              <span
-                :class="[
-                  'pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out',
-                  formData.enable_quota ? 'translate-x-4' : 'translate-x-0'
-                ]"
-              />
+              <span :class="['pointer-events-none inline-block h-4 w-4 rounded-full bg-white shadow transition-transform', formData.enable_request_limits ? 'translate-x-4' : 'translate-x-0']" />
             </button>
           </div>
-          -->
+          <div v-if="formData.enable_request_limits" id="key-request-limits-content" class="space-y-3" data-testid="key-request-limits-content">
+            <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label for="key-concurrency-limit" class="input-label">{{ t('keys.concurrencyLimit') }}</label>
+                <input
+                  id="key-concurrency-limit"
+                  v-model.number="formData.concurrency_limit"
+                  type="number"
+                  min="0"
+                  :max="MAX_REQUEST_LIMIT"
+                  step="1"
+                  required
+                  class="input"
+                  :aria-invalid="!isValidRequestLimit(formData.concurrency_limit)"
+                  aria-describedby="key-request-limits-hint key-request-limits-error"
+                  data-testid="key-concurrency-limit"
+                />
+              </div>
+              <div>
+                <label for="key-rpm-limit" class="input-label">{{ t('keys.rpmLimit') }}</label>
+                <input
+                  id="key-rpm-limit"
+                  v-model.number="formData.rpm_limit"
+                  type="number"
+                  min="0"
+                  :max="MAX_REQUEST_LIMIT"
+                  step="1"
+                  required
+                  class="input"
+                  :aria-invalid="!isValidRequestLimit(formData.rpm_limit)"
+                  aria-describedby="key-request-limits-hint key-request-limits-error"
+                  data-testid="key-rpm-limit"
+                />
+              </div>
+            </div>
+            <p id="key-request-limits-hint" class="input-hint">{{ t('keys.requestLimitsHint') }}</p>
+            <p v-if="requestLimitsInvalid" id="key-request-limits-error" class="text-xs text-red-600 dark:text-red-400" role="alert">{{ t('keys.requestLimitsInvalid') }}</p>
+          </div>
+        </section>
 
-          <div class="space-y-4">
+        <section class="space-y-3" data-testid="key-quota-limits">
+          <div class="flex items-center justify-between gap-3">
+            <h4 class="input-label mb-0">{{ t('keys.quotaLimit') }}</h4>
+            <button
+              type="button"
+              role="switch"
+              :aria-label="t('keys.quotaLimit')"
+              :aria-checked="formData.enable_quota_limits"
+              aria-controls="key-quota-limits-content"
+              :disabled="submitting || editKeyLoading"
+              :class="[
+                'relative inline-flex h-5 w-9 shrink-0 rounded-full border-2 border-transparent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-500 disabled:opacity-40',
+                formData.enable_quota_limits ? 'bg-primary-600' : 'bg-gray-200 dark:bg-dark-600'
+              ]"
+              data-testid="key-quota-limits-toggle"
+              @click="toggleLimitSection('enable_quota_limits')"
+            >
+              <span :class="['pointer-events-none inline-block h-4 w-4 rounded-full bg-white shadow transition-transform', formData.enable_quota_limits ? 'translate-x-4' : 'translate-x-0']" />
+            </button>
+          </div>
+
+          <div v-if="formData.enable_quota_limits" id="key-quota-limits-content" class="space-y-4 pt-2" data-testid="key-quota-limits-content">
             <div>
+              <label for="key-total-quota" class="input-label">{{ t('keys.totalQuota') }}</label>
               <div class="relative">
                 <span class="absolute left-3 top-1/2 -translate-y-1/2 text-gray-500">$</span>
                 <input
+                  id="key-total-quota"
                   v-model.number="formData.quota"
+                  :aria-invalid="!isValidQuotaAmount(formData.quota)"
+                  aria-describedby="key-quota-limits-error"
+                  data-testid="key-total-quota"
                   type="number"
-                  step="0.01"
+                  step="any"
                   min="0"
                   class="input pl-7"
                   :placeholder="t('keys.quotaAmountPlaceholder')"
@@ -678,41 +743,20 @@
                 </button>
               </div>
             </div>
-          </div>
-        </div>
-
-        <!-- Rate Limit Section -->
-        <div class="space-y-3">
-          <div class="flex items-center justify-between">
-            <label class="input-label mb-0">{{ t('keys.rateLimitSection') }}</label>
-            <button
-              type="button"
-              @click="formData.enable_rate_limit = !formData.enable_rate_limit"
-              :class="[
-                'relative inline-flex h-5 w-9 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none',
-                formData.enable_rate_limit ? 'bg-primary-600' : 'bg-gray-200 dark:bg-dark-600'
-              ]"
-            >
-              <span
-                :class="[
-                  'pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out',
-                  formData.enable_rate_limit ? 'translate-x-4' : 'translate-x-0'
-                ]"
-              />
-            </button>
-          </div>
-
-          <div v-if="formData.enable_rate_limit" class="space-y-4 pt-2">
-            <p class="input-hint -mt-2">{{ t('keys.rateLimitHint') }}</p>
+            <p class="input-hint">{{ t('keys.rateLimitHint') }}</p>
             <!-- 5-Hour Limit -->
             <div>
-              <label class="input-label">{{ t('keys.rateLimit5h') }}</label>
+              <label for="key-quota-limit-5h" class="input-label">{{ t('keys.rateLimit5h') }}</label>
               <div class="relative">
                 <span class="absolute left-3 top-1/2 -translate-y-1/2 text-gray-500">$</span>
                 <input
+                  id="key-quota-limit-5h"
                   v-model.number="formData.rate_limit_5h"
+                  :aria-invalid="!isValidQuotaAmount(formData.rate_limit_5h)"
+                  aria-describedby="key-quota-limits-error"
+                  data-testid="key-quota-limit-5h"
                   type="number"
-                  step="0.01"
+                  step="any"
                   min="0"
                   class="input pl-7"
                   :placeholder="'0'"
@@ -752,13 +796,17 @@
 
             <!-- Daily Limit -->
             <div>
-              <label class="input-label">{{ t('keys.rateLimit1d') }}</label>
+              <label for="key-quota-limit-1d" class="input-label">{{ t('keys.rateLimit1d') }}</label>
               <div class="relative">
                 <span class="absolute left-3 top-1/2 -translate-y-1/2 text-gray-500">$</span>
                 <input
+                  id="key-quota-limit-1d"
                   v-model.number="formData.rate_limit_1d"
+                  :aria-invalid="!isValidQuotaAmount(formData.rate_limit_1d)"
+                  aria-describedby="key-quota-limits-error"
+                  data-testid="key-quota-limit-1d"
                   type="number"
-                  step="0.01"
+                  step="any"
                   min="0"
                   class="input pl-7"
                   :placeholder="'0'"
@@ -798,13 +846,17 @@
 
             <!-- 7-Day Limit -->
             <div>
-              <label class="input-label">{{ t('keys.rateLimit7d') }}</label>
+              <label for="key-quota-limit-7d" class="input-label">{{ t('keys.rateLimit7d') }}</label>
               <div class="relative">
                 <span class="absolute left-3 top-1/2 -translate-y-1/2 text-gray-500">$</span>
                 <input
+                  id="key-quota-limit-7d"
                   v-model.number="formData.rate_limit_7d"
+                  :aria-invalid="!isValidQuotaAmount(formData.rate_limit_7d)"
+                  aria-describedby="key-quota-limits-error"
+                  data-testid="key-quota-limit-7d"
                   type="number"
-                  step="0.01"
+                  step="any"
                   min="0"
                   class="input pl-7"
                   :placeholder="'0'"
@@ -852,8 +904,9 @@
                 {{ t('keys.resetRateLimitUsage') }}
               </button>
             </div>
+            <p v-if="quotaLimitsInvalid" id="key-quota-limits-error" class="text-xs text-red-600 dark:text-red-400" role="alert">{{ t('keys.quotaLimitsInvalid') }}</p>
           </div>
-        </div>
+        </section>
 
         <!-- Expiration Section -->
         <div class="space-y-3">
@@ -1332,21 +1385,23 @@ let abortController: AbortController | null = null
 
 const formData = ref({
   name: '',
-  group_id: null as number | null,
+  billing_group_ids: [] as number[],
+  model_allowlist: { enabled: false, models: [] } as ModelAllowlist,
+  enable_request_limits: false,
+  concurrency_limit: 0 as number | string,
+  rpm_limit: 0 as number | string,
   status: 'active' as 'active' | 'inactive',
   use_custom_key: false,
   custom_key: '',
   enable_ip_restriction: false,
   ip_whitelist: '',
   ip_blacklist: '',
-  // Quota settings (empty = unlimited)
-  enable_quota: false,
-  quota: null as number | null,
-  // Rate limit settings
-  enable_rate_limit: false,
-  rate_limit_5h: null as number | null,
-  rate_limit_1d: null as number | null,
-  rate_limit_7d: null as number | null,
+  // Monetary limits share one toggle; empty amounts mean unlimited.
+  enable_quota_limits: false,
+  quota: null as number | string | null,
+  rate_limit_5h: null as number | string | null,
+  rate_limit_1d: null as number | string | null,
+  rate_limit_7d: null as number | string | null,
   enable_expiration: false,
   expiration_preset: '30' as '7' | '30' | '90' | 'custom',
   expiration_date: ''
@@ -1430,11 +1485,12 @@ const requestLimitsInvalid = computed(() => formData.value.enable_request_limits
 const isValidQuotaAmount = (value: unknown) => value === null || value === '' || (
   typeof value === 'number' && Number.isFinite(value) && value >= 0
 )
-
-const selectCreateProvider = (provider: KeyGroupProvider) => {
-  if (createProvider.value === provider) return
-  createProvider.value = provider
-  formData.value.group_id = null
+const quotaAmountOrZero = (value: number | string | null) => typeof value === 'number' ? value : 0
+const quotaLimitsInvalid = computed(() => formData.value.enable_quota_limits && [
+  formData.value.quota, formData.value.rate_limit_5h, formData.value.rate_limit_1d, formData.value.rate_limit_7d
+].some((amount) => !isValidQuotaAmount(amount)))
+const toggleLimitSection = (field: 'enable_request_limits' | 'enable_quota_limits') => {
+  if (!submitting.value && !editKeyLoading.value) formData.value[field] = !formData.value[field]
 }
 
 const formRouteSelection = computed({
@@ -1552,6 +1608,7 @@ const loadPublicSettings = async () => {
 }
 
 const openUseKeyModal = (key: ApiKey) => {
+  editKeyLoadVersion += 1
   selectedKey.value = key
   showUseKeyModal.value = true
 }
@@ -1582,7 +1639,39 @@ const handleSort = (key: string, order: 'asc' | 'desc') => {
   loadApiKeys()
 }
 
-const editKey = (key: ApiKey) => {
+const openCreateKey = () => {
+  if (submitting.value || editKeyLoading.value || groupRoutingPending.value || showEditModal.value || groupRoutingKey.value) return
+  formProvider.value = null
+  groupPickerSession.value += 1
+  showCreateModal.value = true
+}
+
+const editKey = async (source: ApiKey) => {
+  if (submitting.value || editKeyLoading.value || groupRoutingPending.value || groupRoutingKey.value || showCreateModal.value || showEditModal.value) return
+  let key = source
+  if (key.concurrency_limit === undefined || key.rpm_limit === undefined) {
+    if (showDeleteDialog.value || showUseKeyModal.value || showResetQuotaDialog.value || showResetRateLimitDialog.value) return
+    const requestVersion = editKeyLoadVersion
+    const previousSelection = selectedKey.value
+    const isCurrent = () => editKeyLoadActive && requestVersion === editKeyLoadVersion && selectedKey.value === previousSelection
+    editKeyLoading.value = true
+    try {
+      key = await keysAPI.getById(source.id)
+      if (!isCurrent()) return
+      if (!key || key.id !== source.id || !isValidRequestLimit(key.concurrency_limit) || !isValidRequestLimit(key.rpm_limit)) {
+        throw new Error(t('keys.failedToLoad'))
+      }
+    } catch {
+      if (isCurrent()) appStore.showError(t('keys.failedToLoad'))
+      return
+    } finally {
+      editKeyLoading.value = false
+    }
+  }
+  if (!isValidRequestLimit(key.concurrency_limit) || !isValidRequestLimit(key.rpm_limit)) {
+    appStore.showError(t('keys.failedToLoad'))
+    return
+  }
   selectedKey.value = key
   const hasIPRestriction = (key.ip_whitelist?.length > 0) || (key.ip_blacklist?.length > 0)
   const hasExpiration = !!key.expires_at
@@ -1605,9 +1694,8 @@ const editKey = (key: ApiKey) => {
     enable_ip_restriction: hasIPRestriction,
     ip_whitelist: (key.ip_whitelist || []).join('\n'),
     ip_blacklist: (key.ip_blacklist || []).join('\n'),
-    enable_quota: key.quota > 0,
+    enable_quota_limits: key.quota > 0 || key.rate_limit_5h > 0 || key.rate_limit_1d > 0 || key.rate_limit_7d > 0,
     quota: key.quota > 0 ? key.quota : null,
-    enable_rate_limit: (key.rate_limit_5h > 0) || (key.rate_limit_1d > 0) || (key.rate_limit_7d > 0),
     rate_limit_5h: key.rate_limit_5h || null,
     rate_limit_1d: key.rate_limit_1d || null,
     rate_limit_7d: key.rate_limit_7d || null,
@@ -1689,6 +1777,7 @@ const closeColumnDropdown = (event: MouseEvent) => {
 }
 
 const confirmDelete = (key: ApiKey) => {
+  editKeyLoadVersion += 1
   selectedKey.value = key
   showDeleteDialog.value = true
 }
@@ -1705,6 +1794,18 @@ const handleSubmit = async () => {
     appStore.showError(t('keys.modelAllowlistRequired'))
     return
   }
+
+  const concurrencyLimit = formData.value.enable_request_limits ? formData.value.concurrency_limit : 0
+  const rpmLimit = formData.value.enable_request_limits ? formData.value.rpm_limit : 0
+  if (!isValidRequestLimit(concurrencyLimit) || !isValidRequestLimit(rpmLimit)) {
+    appStore.showError(t('keys.requestLimitsInvalid'))
+    return
+  }
+  if (quotaLimitsInvalid.value) {
+    appStore.showError(t('keys.quotaLimitsInvalid'))
+    return
+  }
+  const requestLimits = { concurrency_limit: concurrencyLimit, rpm_limit: rpmLimit }
 
   // Validate custom key if enabled
   if (!showEditModal.value && formData.value.use_custom_key) {
@@ -1724,8 +1825,8 @@ const handleSubmit = async () => {
   const ipWhitelist = formData.value.enable_ip_restriction ? parseIPList(formData.value.ip_whitelist) : []
   const ipBlacklist = formData.value.enable_ip_restriction ? parseIPList(formData.value.ip_blacklist) : []
 
-  // Calculate quota value (null/empty/0 = unlimited, stored as 0)
-  const quota = formData.value.quota && formData.value.quota > 0 ? formData.value.quota : 0
+  // Disabling monetary limits clears configuration only, never recorded usage.
+  const quota = formData.value.enable_quota_limits ? quotaAmountOrZero(formData.value.quota) : 0
 
   // Calculate expiration
   let expiresInDays: number | undefined
@@ -1746,11 +1847,10 @@ const handleSubmit = async () => {
     expiresAt = ''
   }
 
-  // Calculate rate limit values (send 0 when toggle is off)
-  const rateLimitData = formData.value.enable_rate_limit ? {
-    rate_limit_5h: formData.value.rate_limit_5h && formData.value.rate_limit_5h > 0 ? formData.value.rate_limit_5h : 0,
-    rate_limit_1d: formData.value.rate_limit_1d && formData.value.rate_limit_1d > 0 ? formData.value.rate_limit_1d : 0,
-    rate_limit_7d: formData.value.rate_limit_7d && formData.value.rate_limit_7d > 0 ? formData.value.rate_limit_7d : 0,
+  const rateLimitData = formData.value.enable_quota_limits ? {
+    rate_limit_5h: quotaAmountOrZero(formData.value.rate_limit_5h),
+    rate_limit_1d: quotaAmountOrZero(formData.value.rate_limit_1d),
+    rate_limit_7d: quotaAmountOrZero(formData.value.rate_limit_7d),
   } : { rate_limit_5h: 0, rate_limit_1d: 0, rate_limit_7d: 0 }
 
   submitting.value = true
@@ -1839,16 +1939,19 @@ const closeModals = () => {
   selectedKey.value = null
   formData.value = {
     name: '',
-    group_id: null,
+    billing_group_ids: [],
+    model_allowlist: { enabled: false, models: [] },
+    enable_request_limits: false,
+    concurrency_limit: 0,
+    rpm_limit: 0,
     status: 'active',
     use_custom_key: false,
     custom_key: '',
     enable_ip_restriction: false,
     ip_whitelist: '',
     ip_blacklist: '',
-    enable_quota: false,
+    enable_quota_limits: false,
     quota: null,
-    enable_rate_limit: false,
     rate_limit_5h: null,
     rate_limit_1d: null,
     rate_limit_7d: null,
@@ -1899,6 +2002,7 @@ const confirmResetRateLimit = () => {
 
 // Show reset rate limit confirmation dialog (from table row)
 const confirmResetRateLimitFromTable = (row: ApiKey) => {
+  editKeyLoadVersion += 1
   selectedKey.value = row
   showResetRateLimitDialog.value = true
 }

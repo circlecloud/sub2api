@@ -159,6 +159,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		defer userReleaseFunc()
 	}
 
+	requestCtx = c.Request.Context()
 	// 2. Re-check billing
 	if err := h.billingCacheService.CheckBillingEligibility(requestCtx, apiKey.User, apiKey, apiKey.Group, subscription, service.QuotaPlatform(requestCtx, apiKey)); err != nil {
 		reqLog.Info("gateway.responses.billing_check_failed", zap.Error(err))

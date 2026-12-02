@@ -111,6 +111,11 @@ func APIKeyFromService(k *service.APIKey) *APIKey {
 		User:               UserFromServiceShallow(k.User),
 		Group:              GroupFromServiceShallow(k.Group),
 	}
+	if k.RequestLimitsLoaded {
+		concurrencyLimit, rpmLimit := k.ConcurrencyLimit, k.RPMLimit
+		out.ConcurrencyLimit = &concurrencyLimit
+		out.RPMLimit = &rpmLimit
+	}
 	if k.GroupRoute != nil {
 		route := &APIKeyGroupRoute{
 			APIKeyID:              k.GroupRoute.APIKeyID,

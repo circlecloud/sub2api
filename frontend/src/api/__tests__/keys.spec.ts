@@ -1,4 +1,6 @@
+import { beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
 import type { AxiosInstance } from 'axios'
+import type { ApiKey, CreateApiKeyRequest, UpdateApiKeyRequest } from '@/types'
 
 vi.mock('@/i18n', () => ({
   getLocale: () => 'zh-CN'

@@ -121,6 +121,59 @@ func decodeAPIKeyModelAllowlist(raw []byte) (*service.APIKeyModelAllowlist, erro
 	return config.Normalize(), nil
 }
 
+func decodeAPIKeyRequestLimits(raw []byte) (int, int, error) {
+	var extra map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &extra); err != nil {
+		return 0, 0, err
+	}
+	if extra == nil {
+		return 0, 0, fmt.Errorf("api key extra must be an object")
+	}
+	var concurrencyLimit, rpmLimit int
+	for field, target := range map[string]*int{"concurrency_limit": &concurrencyLimit, "rpm_limit": &rpmLimit} {
+		value, exists := extra[field]
+		if !exists {
+			continue // Existing records without the optional setting are unlimited.
+		}
+		if bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+			return 0, 0, fmt.Errorf("%s must not be null", field)
+		}
+		if err := json.Unmarshal(value, target); err != nil {
+			return 0, 0, fmt.Errorf("%s must be an integer: %w", field, err)
+		}
+		if err := service.ValidateAPIKeyRequestLimit(*target); err != nil {
+			return 0, 0, fmt.Errorf("invalid %s: %w", field, err)
+		}
+	}
+	return concurrencyLimit, rpmLimit, nil
+}
+
+// Each patch reads the current JSON document in SQL, never another limit's stale snapshot.
+func (r *apiKeyRepository) patchRequestLimit(ctx context.Context, keyID int64, field string, value int) error {
+	if field != "concurrency_limit" && field != "rpm_limit" {
+		return fmt.Errorf("unsupported api key request limit: %s", field)
+	}
+	if err := service.ValidateAPIKeyRequestLimit(value); err != nil {
+		return err
+	}
+	query := `UPDATE api_keys SET extra = jsonb_set(extra, '{` + field + `}', $1::jsonb, true) WHERE id = $2 AND deleted_at IS NULL`
+	if r.client.Driver().Dialect() == dialect.SQLite {
+		query = `UPDATE api_keys SET extra = json_set(extra, '$.` + field + `', json($1)) WHERE id = $2 AND deleted_at IS NULL`
+	}
+	result, err := sqlExecutorFromContext(ctx, r.sql).ExecContext(ctx, query, fmt.Sprint(value), keyID)
+	if err != nil {
+		return fmt.Errorf("write api key %s: %w", field, err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return service.ErrAPIKeyNotFound
+	}
+	return nil
+}
+
 func (r *apiKeyRepository) patchModelAllowlist(ctx context.Context, key *service.APIKey) error {
 	if key.ModelAllowlist == nil {
 		return fmt.Errorf("write api key extra: model allowlist was not loaded")

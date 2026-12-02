@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -29,10 +30,14 @@ const (
 	// 格式: concurrency:user:{userID}
 	userSlotKeyPrefix = "concurrency:user:"
 	// 格式: concurrency:api_key:{apiKeyID}
-	apiKeySlotKeyPrefix      = "concurrency:api_key:"
-	liveAccountSlotKeyPrefix = "concurrency:live:account:"
-	liveUserSlotKeyPrefix    = "concurrency:live:user:"
-	liveAPIKeySlotKeyPrefix  = "concurrency:live:api_key:"
+	apiKeySlotKeyPrefix = "concurrency:api_key:"
+	// Generation admission is intentionally excluded from legacy/live stats.
+	keyGenerationSlotKeyPrefix = "concurrency:generation:api_key:"
+	keyGenerationRPMKeyPrefix  = "rpm:generation:api_key:"
+	keyGenerationRedisTimeout  = 2 * time.Second
+	liveAccountSlotKeyPrefix   = "concurrency:live:account:"
+	liveUserSlotKeyPrefix      = "concurrency:live:user:"
+	liveAPIKeySlotKeyPrefix    = "concurrency:live:api_key:"
 	// API-key-scoped client WebSocket ingress leases use a shorter TTL than
 	// ordinary request slots, because idle ingress sessions do not hold a turn slot.
 	openAIWSIngressLeaseKeyPrefix  = "concurrency:openai_ws_ingress:api_key:"
@@ -375,6 +380,92 @@ func NewConcurrencyCache(rdb *redis.Client, slotTTLMinutes int, waitQueueTTLSeco
 		slotTTLSeconds:      slotTTLMinutes * 60,
 		waitQueueTTLSeconds: waitQueueTTLSeconds,
 	}
+}
+
+// Each generation operation is single-key and uses Redis TIME. Keeping the
+// sources here also permits a single EVAL with retries explicitly disabled.
+const acquireKeyGenerationSlotLua = `
+	redis.replicate_commands()
+	local key = KEYS[1]
+	local limit = tonumber(ARGV[1])
+	local ttl = tonumber(ARGV[2])
+	local slotID = ARGV[3]
+	local now = tonumber(redis.call('TIME')[1])
+	redis.call('ZREMRANGEBYSCORE', key, '-inf', now - ttl)
+	if redis.call('ZSCORE', key, slotID) ~= false then
+		redis.call('ZADD', key, now, slotID)
+		redis.call('EXPIRE', key, ttl)
+		return 1
+	end
+	if limit > 0 and redis.call('ZCARD', key) >= limit then return 0 end
+	redis.call('ZADD', key, now, slotID)
+	redis.call('EXPIRE', key, ttl)
+	return 1
+`
+
+const refreshKeyGenerationSlotLua = `
+	redis.replicate_commands()
+	local key = KEYS[1]
+	local ttl = tonumber(ARGV[1])
+	local slotID = ARGV[2]
+	local now = tonumber(redis.call('TIME')[1])
+	redis.call('ZREMRANGEBYSCORE', key, '-inf', now - ttl)
+	if redis.call('ZSCORE', key, slotID) == false then return 0 end
+	redis.call('ZADD', key, now, slotID)
+	redis.call('EXPIRE', key, ttl)
+	return 1
+`
+
+const releaseKeyGenerationSlotLua = `
+	return redis.call('ZREM', KEYS[1], ARGV[1])
+`
+
+const admitKeyGenerationRPMLua = `
+	redis.replicate_commands()
+	local key = KEYS[1]
+	local limit = tonumber(ARGV[1])
+	local now = tonumber(redis.call('TIME')[1])
+	local minute = math.floor(now / 60)
+	local retryAfter = 60 - now % 60
+	local previousMinute = tonumber(redis.call('HGET', key, 'minute'))
+	local count = 0
+	if previousMinute == minute then
+		count = tonumber(redis.call('HGET', key, 'count') or '0')
+	end
+	if limit > 0 and count >= limit then return {0, 0, retryAfter} end
+	count = count + 1
+	redis.call('HSET', key, 'minute', minute, 'count', count)
+	redis.call('EXPIRE', key, 120)
+	local remaining = -1
+	if limit > 0 then remaining = limit - count end
+	return {1, remaining, retryAfter}
+`
+
+// noRetryKeyGenerationCmd prevents a lost reply from silently executing the
+// non-idempotent RPM increment twice inside go-redis's network retry loop.
+type noRetryKeyGenerationCmd struct{ *redis.Cmd }
+
+func (*noRetryKeyGenerationCmd) NoRetry() bool { return true }
+
+func runKeyGenerationScript(ctx context.Context, rdb *redis.Client, source, key string, args ...any) (any, error) {
+	command := make([]any, 0, 4+len(args))
+	command = append(command, "eval", source, 1, key)
+	command = append(command, args...)
+	cmd := &noRetryKeyGenerationCmd{Cmd: redis.NewCmd(ctx, command...)}
+	// The clone shares the existing pool and bounds socket I/O even when the
+	// main client's ContextTimeoutEnabled option is disabled.
+	if err := rdb.WithTimeout(keyGenerationRedisTimeout).Process(ctx, cmd); err != nil {
+		return nil, err
+	}
+	return cmd.Result()
+}
+
+func keyGenerationSlotKey(apiKeyID int64) string {
+	return keyGenerationSlotKeyPrefix + strconv.FormatInt(apiKeyID, 10)
+}
+
+func keyGenerationRPMKey(apiKeyID int64) string {
+	return keyGenerationRPMKeyPrefix + strconv.FormatInt(apiKeyID, 10)
 }
 
 // Helper functions for key generation
@@ -748,6 +839,69 @@ func (c *concurrencyCache) TrackAPIKeySlot(ctx context.Context, apiKeyID int64, 
 func (c *concurrencyCache) ReleaseAPIKeySlot(ctx context.Context, apiKeyID int64, requestID string) error {
 	key := apiKeySlotKey(apiKeyID)
 	return c.rdb.ZRem(ctx, key, requestID).Err()
+}
+
+var _ service.KeyGenerationAdmissionCache = (*concurrencyCache)(nil)
+
+func (c *concurrencyCache) AcquireKeyGenerationSlot(ctx context.Context, apiKeyID int64, maxConcurrency int, slotID string) (bool, error) {
+	if c == nil || c.rdb == nil || apiKeyID <= 0 || maxConcurrency < 0 || slotID == "" {
+		return false, errors.New("invalid key generation slot dependency or arguments")
+	}
+	raw, err := runKeyGenerationScript(ctx, c.rdb, acquireKeyGenerationSlotLua, keyGenerationSlotKey(apiKeyID), maxConcurrency, int(service.KeyGenerationLeaseTTL/time.Second), slotID)
+	if err != nil {
+		return false, err
+	}
+	result, ok := raw.(int64)
+	if !ok {
+		return false, fmt.Errorf("invalid key generation acquire result: %T", raw)
+	}
+	return result == 1, nil
+}
+
+func (c *concurrencyCache) RefreshKeyGenerationSlot(ctx context.Context, apiKeyID int64, slotID string) (bool, error) {
+	if c == nil || c.rdb == nil || apiKeyID <= 0 || slotID == "" {
+		return false, errors.New("invalid key generation refresh dependency or arguments")
+	}
+	raw, err := runKeyGenerationScript(ctx, c.rdb, refreshKeyGenerationSlotLua, keyGenerationSlotKey(apiKeyID), int(service.KeyGenerationLeaseTTL/time.Second), slotID)
+	if err != nil {
+		return false, err
+	}
+	result, ok := raw.(int64)
+	if !ok {
+		return false, fmt.Errorf("invalid key generation refresh result: %T", raw)
+	}
+	return result == 1, nil
+}
+
+func (c *concurrencyCache) ReleaseKeyGenerationSlot(ctx context.Context, apiKeyID int64, slotID string) error {
+	if c == nil || c.rdb == nil || apiKeyID <= 0 || slotID == "" {
+		return errors.New("invalid key generation release dependency or arguments")
+	}
+	_, err := runKeyGenerationScript(ctx, c.rdb, releaseKeyGenerationSlotLua, keyGenerationSlotKey(apiKeyID), slotID)
+	return err
+}
+
+func (c *concurrencyCache) AdmitKeyGenerationRPM(ctx context.Context, apiKeyID int64, maxRPM int) (service.KeyRPMResult, error) {
+	if c == nil || c.rdb == nil || apiKeyID <= 0 || maxRPM < 0 {
+		return service.KeyRPMResult{}, errors.New("invalid key rpm dependency or arguments")
+	}
+	raw, err := runKeyGenerationScript(ctx, c.rdb, admitKeyGenerationRPMLua, keyGenerationRPMKey(apiKeyID), maxRPM)
+	if err != nil {
+		return service.KeyRPMResult{}, err
+	}
+	allowed, err := redisScriptInt64At(raw, 0)
+	if err != nil {
+		return service.KeyRPMResult{}, fmt.Errorf("parse key rpm allowed: %w", err)
+	}
+	remaining, err := redisScriptInt64At(raw, 1)
+	if err != nil {
+		return service.KeyRPMResult{}, fmt.Errorf("parse key rpm remaining: %w", err)
+	}
+	retryAfter, err := redisScriptInt64At(raw, 2)
+	if err != nil {
+		return service.KeyRPMResult{}, fmt.Errorf("parse key rpm retry-after: %w", err)
+	}
+	return service.KeyRPMResult{Allowed: allowed == 1, Remaining: int(remaining), RetryAfter: time.Duration(retryAfter) * time.Second}, nil
 }
 
 func (c *concurrencyCache) AcquireOpenAIWSIngressLease(ctx context.Context, apiKeyID int64, maxConnections int, leaseID string) (bool, error) {
