@@ -1,7 +1,7 @@
-import { computed, ref, type Ref } from 'vue'
+import { computed, ref, type ComputedRef, type Ref } from 'vue'
 
 interface UseTableSelectionOptions<T> {
-  rows: Ref<T[]>
+  rows: Ref<T[]> | ComputedRef<T[]>
   getId: (row: T) => number
 }
 

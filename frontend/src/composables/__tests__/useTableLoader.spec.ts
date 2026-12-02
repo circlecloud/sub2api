@@ -1,18 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { useTableLoader } from '@/composables/useTableLoader'
 
-// Mock @vueuse/core 的 useDebounceFn
-vi.mock('@vueuse/core', () => ({
-  useDebounceFn: (fn: Function, ms: number) => {
-    let timer: ReturnType<typeof setTimeout> | null = null
-    const debounced = (...args: any[]) => {
-      if (timer) clearTimeout(timer)
-      timer = setTimeout(() => fn(...args), ms)
-    }
-    debounced.cancel = () => { if (timer) clearTimeout(timer) }
-    return debounced
-  },
-}))
 
 // Mock Vue 的 onUnmounted（composable 外使用时会报错）
 vi.mock('vue', async () => {
@@ -174,6 +162,19 @@ describe('useTableLoader', () => {
       await vi.runAllTimersAsync()
 
       expect(fetchFn).toHaveBeenCalledTimes(1)
+    })
+
+    it('cancelDebouncedReload 取消已排队的防抖加载', async () => {
+      const fetchFn = createMockFetchFn()
+      const { cancelDebouncedReload, debouncedReload } = useTableLoader({ fetchFn })
+
+      debouncedReload()
+      cancelDebouncedReload()
+
+      vi.advanceTimersByTime(300)
+      await vi.runAllTimersAsync()
+
+      expect(fetchFn).not.toHaveBeenCalled()
     })
 
     it('reload 重置到第 1 页', async () => {

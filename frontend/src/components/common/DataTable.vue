@@ -121,6 +121,8 @@
             v-for="(column, index) in columns"
             :key="column.key"
             scope="col"
+            :data-column-key="column.key"
+            :style="getStickyColumnStyle(column)"
             :aria-sort="column.sortable ? getColumnAriaSort(column.key) : undefined"
             :class="[
               'sticky-header-cell py-3 text-left text-xs font-medium uppercase tracking-wider text-gray-500 dark:text-dark-400',
@@ -137,9 +139,17 @@
                 :column="column"
                 :sort-key="sortKey"
                 :sort-order="sortOrder"
+                :sort-state="sortDescriptors"
+                :sort-priority="getSortPriority(column.key)"
               >
                 <span>{{ column.label }}</span>
               </slot>
+              <span
+                v-if="column.sortable && props.multiSort && getSortPriority(column.key) > 0"
+                class="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-primary-100 px-1 text-[10px] font-semibold text-primary-700 dark:bg-primary-900/40 dark:text-primary-200"
+              >
+                {{ getSortPriority(column.key) }}
+              </span>
               <span
                 v-if="column.sortable"
                 class="inline-flex h-5 w-4 flex-col items-center justify-center"
@@ -172,7 +182,12 @@
           <td v-if="selectable" class="w-11 min-w-11 px-3 py-4">
             <div class="mx-auto h-4 w-4 animate-pulse rounded bg-gray-200 dark:bg-dark-700"></div>
           </td>
-          <td v-for="column in columns" :key="column.key" :class="['whitespace-nowrap py-4', getAdaptivePaddingClass()]">
+          <td
+            v-for="(column, index) in columns"
+            :key="column.key"
+            :style="getStickyColumnStyle(column)"
+            :class="['whitespace-nowrap py-4', getAdaptivePaddingClass(), stickyRightColumns.length ? getStickyColumnClass(column, index) : undefined]"
+          >
             <div class="animate-pulse">
               <div class="h-4 w-3/4 rounded bg-gray-200 dark:bg-dark-700"></div>
             </div>
@@ -234,6 +249,7 @@
             <td
               v-for="(column, colIndex) in columns"
               :key="column.key"
+              :style="getStickyColumnStyle(column)"
               :class="[
                 'whitespace-nowrap py-4 text-sm text-gray-900 dark:text-gray-100',
                 getAdaptivePaddingClass(),
@@ -266,7 +282,7 @@
 import { computed, ref, onMounted, onUnmounted, watch, nextTick } from 'vue'
 import { useVirtualizer, observeElementRect as observeElementRectDefault } from '@tanstack/vue-virtual'
 import { useI18n } from 'vue-i18n'
-import type { Column } from './types'
+import type { Column, SortDescriptor } from './types'
 import Icon from '@/components/icons/Icon.vue'
 
 const { t } = useI18n()
@@ -281,6 +297,7 @@ const emit = defineEmits<{
   rowClick: [row: any]
   'update:selectedKeys': [keys: Array<string | number>]
   selectionChange: [keys: Array<string | number>]
+  'sort-state-change': [sorts: SortDescriptor[]]
 }>()
 
 // 表格容器引用
@@ -382,20 +399,34 @@ const detachDesktopTableTracking = () => {
   }
 }
 
+const refreshDesktopResizeTargets = () => {
+  if (!resizeObserver || !tableWrapperRef.value) return
+  resizeObserver.disconnect()
+  resizeObserver.observe(tableWrapperRef.value)
+  if (props.stickyRightColumns.length > 0) {
+    tableWrapperRef.value.querySelectorAll<HTMLElement>('thead th[data-column-key]').forEach(header => {
+      if (stickyRightColumnKeys.value.has(header.dataset.columnKey ?? '')) resizeObserver?.observe(header)
+    })
+  }
+}
+
 const attachDesktopTableTracking = () => {
   checkScrollable()
   checkActionsColumnWidth()
+  measureStickyRightColumns()
   if (tableWrapperRef.value && typeof ResizeObserver !== 'undefined') {
-    resizeObserver = new ResizeObserver(() => {
+    resizeObserver = new ResizeObserver((entries) => {
       checkScrollable()
-      checkActionsColumnWidth()
+      if (entries.some(entry => entry.target === tableWrapperRef.value)) checkActionsColumnWidth()
+      measureStickyRightColumns()
     })
-    resizeObserver.observe(tableWrapperRef.value)
+    refreshDesktopResizeTargets()
   } else {
     // 降级方案：不支持 ResizeObserver 时使用 window resize
     resizeHandler = () => {
       checkScrollable()
       checkActionsColumnWidth()
+      measureStickyRightColumns()
     }
     window.addEventListener('resize', resizeHandler)
   }
@@ -435,6 +466,8 @@ interface Props {
   loading?: boolean
   stickyFirstColumn?: boolean
   stickyActionsColumn?: boolean
+  /** Additional columns pinned on the right, in their existing table order. */
+  stickyRightColumns?: string[]
   expandableActions?: boolean
   actionsCount?: number // 操作按钮总数，用于判断是否需要展开功能
   rowKey?: string | ((row: any) => string | number)
@@ -448,6 +481,18 @@ interface Props {
    * If provided, DataTable will load the stored sort state on mount.
    */
   sortStorageKey?: string
+  /**
+   * Enable multi-column sorting. Header clicks append or toggle fields.
+   */
+  multiSort?: boolean
+  /**
+   * Enable clearing sort fields after cycling asc -> desc -> none.
+   */
+  clearableSort?: boolean
+  /**
+   * Default multi-sort configuration. Applied only when there is no persisted sort state.
+   */
+  defaultSorts?: SortDescriptor[]
   /**
    * Enable server-side sorting mode. When true, clicking sort headers
    * will emit 'sort' events instead of performing client-side sorting.
@@ -477,20 +522,61 @@ const props = withDefaults(defineProps<Props>(), {
   loading: false,
   stickyFirstColumn: true,
   stickyActionsColumn: true,
+  stickyRightColumns: () => [],
   expandableActions: true,
   defaultSortOrder: 'asc',
+  multiSort: false,
+  clearableSort: false,
   serverSideSort: false,
   selectable: false,
   selectedKeys: () => []
 })
 
-const sortKey = ref<string>('')
-const sortOrder = ref<'asc' | 'desc'>('asc')
+const stickyRightColumnKeys = computed(() => new Set([
+  ...props.stickyRightColumns,
+  ...(props.stickyActionsColumn ? ['actions'] : [])
+]))
+const visibleStickyRightColumns = computed(() => props.columns.filter(column => stickyRightColumnKeys.value.has(column.key)))
+const stickyRightOffsets = ref<Record<string, number>>({})
+
+const measureStickyRightColumns = () => {
+  if (!tableWrapperRef.value || props.stickyRightColumns.length === 0) {
+    if (Object.keys(stickyRightOffsets.value).length) stickyRightOffsets.value = {}
+    return
+  }
+  const headers = new Map(Array.from(tableWrapperRef.value.querySelectorAll<HTMLElement>('thead th[data-column-key]'))
+    .map(header => [header.dataset.columnKey, header]))
+  const offsets: Record<string, number> = {}
+  let right = 0
+  for (const column of [...visibleStickyRightColumns.value].reverse()) {
+    offsets[column.key] = right
+    right += headers.get(column.key)?.getBoundingClientRect().width ?? 0
+  }
+  if (Object.keys(offsets).length !== Object.keys(stickyRightOffsets.value).length ||
+      Object.entries(offsets).some(([key, value]) => stickyRightOffsets.value[key] !== value)) {
+    stickyRightOffsets.value = offsets
+  }
+}
+
+const getStickyColumnStyle = (column: Column) => (
+  props.stickyRightColumns.length > 0 && stickyRightColumnKeys.value.has(column.key)
+    ? { right: `${stickyRightOffsets.value[column.key] ?? 0}px` }
+    : undefined
+)
+
+const sortDescriptors = ref<SortDescriptor[]>([])
+const sortKey = computed(() => sortDescriptors.value[0]?.key || '')
+const sortOrder = computed<'asc' | 'desc'>(() => sortDescriptors.value[0]?.order || 'asc')
+const interactedSortKeys = ref(new Set<string>())
 const actionsExpanded = ref(false)
 
 type PersistedSortState = {
   key: string
   order: 'asc' | 'desc'
+}
+
+type PersistedMultiSortState = {
+  sorts: SortDescriptor[]
 }
 
 const collator = new Intl.Collator(undefined, {
@@ -516,47 +602,103 @@ const normalizeSortOrder = (candidate: any): 'asc' | 'desc' => {
   return candidate === 'desc' ? 'desc' : 'asc'
 }
 
-const readPersistedSortState = (): PersistedSortState | null => {
+const normalizeSortDescriptor = (candidate: Partial<SortDescriptor> | null | undefined): SortDescriptor | null => {
+  if (!candidate) return null
+  const key = normalizeSortKey(typeof candidate.key === 'string' ? candidate.key : '')
+  if (!key) return null
+  return { key, order: normalizeSortOrder(candidate.order) }
+}
+
+const normalizeSortDescriptors = (candidates: Array<Partial<SortDescriptor> | null | undefined>): SortDescriptor[] => {
+  const result: SortDescriptor[] = []
+  const seen = new Set<string>()
+  for (const candidate of candidates) {
+    const normalized = normalizeSortDescriptor(candidate)
+    if (!normalized || seen.has(normalized.key)) continue
+    seen.add(normalized.key)
+    result.push(normalized)
+  }
+  return result
+}
+
+const resolvePersistedSortDescriptors = (candidates: Array<Partial<SortDescriptor> | null | undefined>): SortDescriptor[] | null => {
+  const normalized = normalizeSortDescriptors(candidates)
+  if (normalized.length > 0) return normalized
+  return props.clearableSort && candidates.length === 0 ? [] : null
+}
+
+const readPersistedSortState = (): SortDescriptor[] | null => {
   if (!props.sortStorageKey) return null
   try {
     const raw = localStorage.getItem(props.sortStorageKey)
     if (!raw) return null
-    const parsed = JSON.parse(raw) as Partial<PersistedSortState>
-    const key = normalizeSortKey(typeof parsed.key === 'string' ? parsed.key : '')
-    if (!key) return null
-    return { key, order: normalizeSortOrder(parsed.order) }
+    const parsed = JSON.parse(raw) as Partial<PersistedSortState & PersistedMultiSortState> | Array<Partial<SortDescriptor>>
+    if (Array.isArray(parsed)) {
+      return resolvePersistedSortDescriptors(parsed)
+    }
+    if (Array.isArray(parsed.sorts)) {
+      return resolvePersistedSortDescriptors(parsed.sorts)
+    }
+    const single = normalizeSortDescriptor(parsed)
+    return single ? [single] : null
   } catch (e) {
     console.error('[DataTable] Failed to read persisted sort state:', e)
     return null
   }
 }
 
-const writePersistedSortState = (state: PersistedSortState) => {
+const writePersistedSortState = (state: SortDescriptor[]) => {
   if (!props.sortStorageKey) return
   try {
-    localStorage.setItem(props.sortStorageKey, JSON.stringify(state))
+    if (props.multiSort) {
+      localStorage.setItem(props.sortStorageKey, JSON.stringify({ sorts: state }))
+      return
+    }
+    const primary = state[0]
+    if (!primary) {
+      if (props.clearableSort) {
+        localStorage.setItem(props.sortStorageKey, JSON.stringify({ sorts: [] }))
+      }
+      return
+    }
+    localStorage.setItem(props.sortStorageKey, JSON.stringify(primary))
   } catch (e) {
     console.error('[DataTable] Failed to persist sort state:', e)
   }
 }
 
-const resolveInitialSortState = (): PersistedSortState | null => {
-  const persisted = readPersistedSortState()
-  if (persisted) return persisted
+const getDefaultSortState = (): SortDescriptor[] => {
+  if (props.multiSort && Array.isArray(props.defaultSorts) && props.defaultSorts.length > 0) {
+    return normalizeSortDescriptors(props.defaultSorts)
+  }
 
-  const key = normalizeSortKey(props.defaultSortKey || '')
-  if (!key) return null
-  return { key, order: normalizeSortOrder(props.defaultSortOrder) }
+  const single = normalizeSortDescriptor({
+    key: props.defaultSortKey || '',
+    order: props.defaultSortOrder
+  })
+  return single ? [single] : []
 }
 
-const applySortState = (state: PersistedSortState | null) => {
-  if (!state) return
-  sortKey.value = state.key
-  sortOrder.value = state.order
+const areSortStatesEqual = (a: SortDescriptor[], b: SortDescriptor[]) => (
+  a.length === b.length && a.every((item, index) => (
+    item.key === b[index]?.key && item.order === b[index]?.order
+  ))
+)
+
+const resolveInitialSortState = (): SortDescriptor[] => {
+  const persisted = readPersistedSortState()
+  if (persisted !== null) return persisted
+
+  return getDefaultSortState()
+}
+
+const applySortState = (state: SortDescriptor[]) => {
+  sortDescriptors.value = [...state]
 }
 
 const getSortIndicatorClass = (key: string, order: 'asc' | 'desc') => {
-  return sortKey.value === key && sortOrder.value === order
+  const descriptor = getSortDescriptor(key)
+  return descriptor?.order === order
     ? 'text-primary-600 dark:text-primary-400'
     : 'text-gray-300 transition-colors dark:text-dark-500'
 }
@@ -571,6 +713,15 @@ const getHeaderContentAlignmentClass = (column: Column) => {
   if (className.includes('text-center')) return 'justify-center'
   if (className.includes('text-right')) return 'justify-end'
   return 'justify-start'
+}
+
+const setSortState = (sorts: SortDescriptor[]) => {
+  const nextState = normalizeSortDescriptors(sorts)
+  interactedSortKeys.value = new Set()
+  applySortState(nextState)
+  if (props.sortStorageKey) {
+    writePersistedSortState(nextState)
+  }
 }
 
 const isNullishOrEmpty = (value: any) => value === null || value === undefined || value === ''
@@ -653,52 +804,118 @@ watch(
 // 数据/列变化时重新检查滚动状态
 // 注意：不能监听 actionsExpanded，因为 checkActionsColumnWidth 会临时修改它，会导致无限循环
 watch(
-  [() => props.data.length, columnsSignature],
+  [() => props.data, () => props.data.length, columnsSignature],
   async () => {
     await nextTick()
     checkScrollable()
     checkActionsColumnWidth()
+    measureStickyRightColumns()
   },
   { flush: 'post' }
 )
 
-// 单独监听展开状态变化，只更新滚动状态
+watch(
+  [columnsSignature, () => props.stickyRightColumns.join('|'), () => props.stickyActionsColumn],
+  async (_, previous) => {
+    if (props.stickyRightColumns.length === 0 && !previous[1]) return
+    await nextTick()
+    if (!isDesktopViewport.value) return
+    refreshDesktopResizeTargets()
+    measureStickyRightColumns()
+  },
+  { flush: 'post' }
+)
+
+// 单独监听展开状态变化，只更新布局测量，避免重复触发展开检查
 watch(actionsExpanded, async () => {
   await nextTick()
   checkScrollable()
+  measureStickyRightColumns()
 })
 
+const getSortDescriptor = (key: string) => sortDescriptors.value.find((item) => item.key === key)
+const getSortPriority = (key: string) => {
+  const index = sortDescriptors.value.findIndex((item) => item.key === key)
+  return index >= 0 ? index + 1 : 0
+}
+
+const hasUninteractedDefaultDescSort = (key: string) => {
+  if (interactedSortKeys.value.has(key)) return false
+  const defaultSortState = getDefaultSortState()
+  return defaultSortState.length > 0
+    && areSortStatesEqual(sortDescriptors.value, defaultSortState)
+    && defaultSortState.some((item) => item.key === key && item.order === 'desc')
+}
+
+const markSortInteracted = (key: string) => {
+  interactedSortKeys.value = new Set([...interactedSortKeys.value, key])
+}
+
 const handleSort = (key: string) => {
-  let newOrder: 'asc' | 'desc' = 'asc'
-  if (sortKey.value === key) {
-    newOrder = sortOrder.value === 'asc' ? 'desc' : 'asc'
+  const current = getSortDescriptor(key)
+  const currentOrder = current?.order
+  const shouldClearCurrent = Boolean(
+    props.clearableSort
+      && current
+      && currentOrder === 'desc'
+      && !hasUninteractedDefaultDescSort(key)
+  )
+  const nextOrder: 'asc' | 'desc' = currentOrder === 'asc' ? 'desc' : 'asc'
+
+  let nextState: SortDescriptor[]
+  if (props.multiSort) {
+    const defaultSortState = getDefaultSortState()
+    const shouldReplaceDefaultSort = !current
+      && defaultSortState.length > 0
+      && areSortStatesEqual(sortDescriptors.value, defaultSortState)
+      && !defaultSortState.some((item) => item.key === key)
+
+    if (shouldReplaceDefaultSort) {
+      nextState = [{ key, order: 'asc' }]
+    } else if (current && shouldClearCurrent) {
+      nextState = sortDescriptors.value.filter((item) => item.key !== key)
+    } else if (current) {
+      nextState = sortDescriptors.value.map((item) =>
+        item.key === key ? { ...item, order: nextOrder } : item
+      )
+    } else {
+      nextState = [...sortDescriptors.value, { key, order: 'asc' }]
+    }
+  } else if (current && shouldClearCurrent) {
+    nextState = []
+  } else {
+    nextState = [{ key, order: nextOrder }]
   }
 
+  markSortInteracted(key)
+  applySortState(nextState)
+
   if (props.serverSideSort) {
-    // Server-side sort mode: emit event and update internal state for UI feedback
-    sortKey.value = key
-    sortOrder.value = newOrder
-    emit('sort', key, newOrder)
-  } else {
-    // Client-side sort mode: just update internal state
-    sortKey.value = key
-    sortOrder.value = newOrder
+    if (props.multiSort) {
+      emit('sort-state-change', [...sortDescriptors.value])
+    } else {
+      const primary = sortDescriptors.value[0]
+      if (primary) {
+        emit('sort', primary.key, primary.order)
+      } else if (props.clearableSort) {
+        emit('sort-state-change', [])
+      }
+    }
   }
 }
 
 const sortedData = computed(() => {
   // Server-side sort mode: return data as-is (server handles sorting)
-  if (props.serverSideSort || !sortKey.value || !props.data) return props.data
-
-  const key = sortKey.value
-  const order = sortOrder.value
+  if (props.serverSideSort || sortDescriptors.value.length === 0 || !props.data) return props.data
 
   // Stable sort (tie-break with original index) to avoid jitter when values are equal.
   return props.data
     .map((row, index) => ({ row, index }))
     .sort((a, b) => {
-      const cmp = compareSortValues(a.row?.[key], b.row?.[key])
-      if (cmp !== 0) return order === 'asc' ? cmp : -cmp
+      for (const descriptor of sortDescriptors.value) {
+        const cmp = compareSortValues(a.row?.[descriptor.key], b.row?.[descriptor.key])
+        if (cmp !== 0) return descriptor.order === 'asc' ? cmp : -cmp
+      }
       return a.index - b.index
     })
     .map(item => item.row)
@@ -872,9 +1089,11 @@ const getStickyColumnClass = (column: Column, index: number) => {
     }
   }
 
-  // 操作列固定（最后一列）
-  if (props.stickyActionsColumn && column.key === 'actions') {
+  if (stickyRightColumnKeys.value.has(column.key)) {
     classes.push('sticky-col sticky-col-right')
+    if (visibleStickyRightColumns.value[0]?.key === column.key) {
+      classes.push('sticky-col-right-edge')
+    }
   }
 
   return classes.join(' ')
@@ -908,37 +1127,30 @@ onMounted(() => {
 watch(
   columnsSignature,
   () => {
-    // If current sort key is no longer sortable/visible, fall back to default/persisted.
-    const normalized = normalizeSortKey(sortKey.value)
-    if (!sortKey.value) {
-      const initial = resolveInitialSortState()
-      applySortState(initial)
+    const normalized = normalizeSortDescriptors(sortDescriptors.value)
+    if (normalized.length === 0) {
+      if (!props.clearableSort) {
+        applySortState(resolveInitialSortState())
+      }
       return
     }
 
-    if (!normalized) {
-      const fallback = resolveInitialSortState()
-      if (fallback) {
-        applySortState(fallback)
-      } else {
-        sortKey.value = ''
-        sortOrder.value = 'asc'
-      }
+    if (normalized.length !== sortDescriptors.value.length) {
+      applySortState(normalized)
     }
   },
   { flush: 'post' }
 )
 
 watch(
-  [sortKey, sortOrder],
-  ([nextKey, nextOrder]) => {
+  sortDescriptors,
+  (nextState) => {
     if (!didInitSort.value) return
     if (!props.sortStorageKey) return
-    const key = normalizeSortKey(nextKey)
-    if (!key) return
-    writePersistedSortState({ key, order: normalizeSortOrder(nextOrder) })
+    if (nextState.length === 0 && !props.clearableSort) return
+    writePersistedSortState(nextState)
   },
-  { flush: 'post' }
+  { flush: 'post', deep: true }
 )
 
 defineExpose({
@@ -946,6 +1158,7 @@ defineExpose({
   shouldVirtualize,
   sortedData,
   resolveRowKey,
+  setSortState,
   tableWrapperEl: tableWrapperRef,
 })
 </script>
@@ -1013,7 +1226,7 @@ defineExpose({
   left: var(--select-col-width);
 }
 
-/* 操作列固定 */
+/* 右侧固定列，多个列的偏移由实际列宽补充 */
 .sticky-col-right {
   right: 0;
 }
@@ -1068,8 +1281,8 @@ tbody tr:hover .sticky-col {
   pointer-events: none;
 }
 
-/* 操作列左侧阴影 */
-.is-scrollable .sticky-col-right::before {
+/* 右侧固定区域的左侧阴影 */
+.is-scrollable .sticky-col-right-edge::before {
   content: '';
   position: absolute;
   top: 0;
@@ -1087,7 +1300,7 @@ tbody tr:hover .sticky-col {
   background: linear-gradient(to right, rgba(0, 0, 0, 0.2), transparent);
 }
 
-.dark .is-scrollable .sticky-col-right::before {
+.dark .is-scrollable .sticky-col-right-edge::before {
   background: linear-gradient(to left, rgba(0, 0, 0, 0.2), transparent);
 }
 </style>

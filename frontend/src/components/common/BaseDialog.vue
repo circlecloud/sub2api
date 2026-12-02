@@ -2,7 +2,10 @@
   <Teleport to="body">
     <Transition name="modal">
       <div
-        v-if="show"
+        v-if="show || keepMounted"
+        v-show="show"
+        :aria-hidden="show ? undefined : true"
+        :inert="show ? undefined : true"
         class="modal-overlay"
         :style="zIndexStyle"
         :aria-labelledby="dialogId"
@@ -11,7 +14,12 @@
         @click.self="handleClose"
       >
         <!-- Modal panel -->
-        <div ref="dialogRef" :class="['modal-content', widthClasses]" @click.stop>
+        <div
+          ref="dialogRef"
+          :class="['modal-content', widthClasses]"
+          :style="maxWidth ? { maxWidth: `${maxWidth}px` } : undefined"
+          @click.stop
+        >
           <!-- Header -->
           <div class="modal-header">
             <h3 :id="dialogId" class="modal-title">
@@ -65,10 +73,12 @@ interface Props {
   show: boolean
   title: string
   width?: DialogWidth
+  maxWidth?: number
   closeOnEscape?: boolean
   closeOnClickOutside?: boolean
   showCloseButton?: boolean
   zIndex?: number
+  keepMounted?: boolean
 }
 
 interface Emits {
@@ -80,7 +90,8 @@ const props = withDefaults(defineProps<Props>(), {
   closeOnEscape: true,
   closeOnClickOutside: false,
   showCloseButton: true,
-  zIndex: 50
+  zIndex: 50,
+  keepMounted: false
 })
 
 const emit = defineEmits<Emits>()
@@ -134,6 +145,7 @@ watch(
 
       // 等待DOM更新后设置焦点到对话框
       await nextTick()
+      if (!props.show || !openDialogs.has(dialogId)) return
       if (modalBodyRef.value) {
         modalBodyRef.value.scrollTop = 0
       }

@@ -108,4 +108,5 @@ const sizeClass = computed(() => {
   }
   return sizes[props.size] + ' flex-shrink-0'
 })
+
 </script>

@@ -1,5 +1,4 @@
 import { ref, reactive, onUnmounted, toRaw } from 'vue'
-import { useDebounceFn } from '@vueuse/core'
 import type { BasePaginationResponse, FetchOptions } from '@/types'
 import { getPersistedPageSize, setPersistedPageSize } from './usePersistedPageSize'
 
@@ -35,6 +34,8 @@ export function useTableLoader<T, P extends Record<string, any>>(options: TableL
   })
 
   let abortController: AbortController | null = null
+  let loadVersion = 0
+  let lastAppliedLoadVersion = 0
 
   const isAbortError = (error: any) => {
     return error?.name === 'AbortError' || error?.code === 'ERR_CANCELED' || error?.name === 'CanceledError'
@@ -45,6 +46,7 @@ export function useTableLoader<T, P extends Record<string, any>>(options: TableL
       abortController.abort()
     }
     const currentController = new AbortController()
+    const currentLoadVersion = ++loadVersion
     abortController = currentController
     loading.value = true
 
@@ -56,9 +58,12 @@ export function useTableLoader<T, P extends Record<string, any>>(options: TableL
         { signal: currentController.signal }
       )
 
+      if (currentController.signal.aborted || currentLoadVersion !== loadVersion) return
+
       items.value = response.items || []
       pagination.total = response.total || 0
       pagination.pages = response.pages || 0
+      lastAppliedLoadVersion = currentLoadVersion
     } catch (error) {
       if (!isAbortError(error)) {
         console.error('Table load error:', error)
@@ -71,12 +76,38 @@ export function useTableLoader<T, P extends Record<string, any>>(options: TableL
     }
   }
 
+  const loadPreservingPage = async () => {
+    const requestedLoadVersion = loadVersion + 1
+    await load()
+    if (loadVersion !== requestedLoadVersion || lastAppliedLoadVersion !== requestedLoadVersion) return
+
+    const maxPage = Math.max(1, pagination.pages || 1)
+    if (pagination.page <= maxPage) return
+
+    pagination.page = maxPage
+    await load()
+  }
+
   const reload = () => {
     pagination.page = 1
     return load()
   }
 
-  const debouncedReload = useDebounceFn(reload, debounceMs)
+  let debounceTimer: ReturnType<typeof setTimeout> | null = null
+
+  const cancelDebouncedReload = () => {
+    if (!debounceTimer) return
+    clearTimeout(debounceTimer)
+    debounceTimer = null
+  }
+
+  const debouncedReload = () => {
+    cancelDebouncedReload()
+    debounceTimer = setTimeout(() => {
+      debounceTimer = null
+      reload()
+    }, debounceMs)
+  }
 
   const handlePageChange = (page: number) => {
     // 确保页码在有效范围内
@@ -93,6 +124,7 @@ export function useTableLoader<T, P extends Record<string, any>>(options: TableL
   }
 
   onUnmounted(() => {
+    cancelDebouncedReload()
     abortController?.abort()
   })
 
@@ -102,8 +134,10 @@ export function useTableLoader<T, P extends Record<string, any>>(options: TableL
     params,
     pagination,
     load,
+    loadPreservingPage,
     reload,
     debouncedReload,
+    cancelDebouncedReload,
     handlePageChange,
     handlePageSizeChange
   }

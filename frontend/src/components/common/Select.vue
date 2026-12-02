@@ -52,7 +52,7 @@
           v-if="isOpen"
           ref="dropdownRef"
           class="select-dropdown-portal"
-          :class="[instanceId]"
+          :class="[instanceId, wrapOptionLabels && 'select-wrap-option-labels']"
           :style="dropdownStyle"
           role="listbox"
           tabindex="-1"
@@ -62,7 +62,7 @@
         >
           <!-- Search input -->
           <div v-if="isSearchable" class="select-search">
-            <Icon name="search" size="sm" class="text-gray-400" />
+            <Icon name="search" size="sm" class="flex-shrink-0 text-gray-400" />
             <input
               ref="searchInputRef"
               v-model="searchQuery"
@@ -75,7 +75,7 @@
           </div>
 
           <!-- Options list -->
-          <div class="select-options" ref="optionsListRef">
+          <div class="select-options scrollbar-hide" ref="optionsListRef">
             <div
               v-for="(option, index) in filteredOptions"
               :key="`${typeof getOptionValue(option)}:${String(getOptionValue(option) ?? '')}`"
@@ -104,7 +104,7 @@
                   v-if="isSelected(option)"
                   name="check"
                   size="sm"
-                  class="text-primary-500"
+                  class="flex-shrink-0 text-primary-500"
                   :stroke-width="2"
                 />
               </slot>
@@ -159,6 +159,8 @@ interface Props {
   remote?: boolean
   /** 远程搜索模式下的加载态：options 为空时下拉显示 loading 文案 */
   loading?: boolean
+  dropdownMatchTrigger?: boolean
+  wrapOptionLabels?: boolean
 }
 
 interface Emits {
@@ -174,6 +176,8 @@ const props = withDefaults(defineProps<Props>(), {
   creatable: false,
   creatablePrefix: '',
   clearable: false,
+  dropdownMatchTrigger: false,
+  wrapOptionLabels: false,
   valueKey: 'value',
   labelKey: 'label',
   remote: false,
@@ -207,7 +211,7 @@ let remoteSearchTimer: ReturnType<typeof setTimeout> | null = null
 const isSearchable = computed(() => {
   // 远程搜索模式始终显示搜索框（选项只是服务端结果的一页）。
   if (props.remote) return true
-  if (props.searchable === 'auto') return props.options.length > 5
+  if (props.searchable === 'auto') return props.options.length > 10
   return props.searchable
 })
 
@@ -230,6 +234,13 @@ const dropdownStyle = computed(() => {
     minWidth: `${minWidth}px`,
     maxWidth: `${availableWidth}px`,
     zIndex: '100000020'
+  }
+
+  if (props.dropdownMatchTrigger) {
+    const matchedWidth = Math.min(rect.width, availableWidth)
+    style.width = `${matchedWidth}px`
+    style.minWidth = `${matchedWidth}px`
+    style.maxWidth = `${matchedWidth}px`
   }
 
   if (dropdownPosition.value === 'top') {
@@ -347,13 +358,14 @@ const handleOptionMouseEnter = (option: any, index: number) => {
 
 // Update trigger rect periodically while open to follow scroll/resize
 const updateTriggerRect = () => {
-  if (containerRef.value) {
-    triggerRect.value = containerRef.value.getBoundingClientRect()
+  const anchor = triggerRef.value ?? containerRef.value
+  if (anchor) {
+    triggerRect.value = anchor.getBoundingClientRect()
   }
 }
 
 const calculateDropdownPosition = () => {
-  if (!containerRef.value) return
+  if (!triggerRef.value && !containerRef.value) return
   updateTriggerRect()
 
   nextTick(() => {
@@ -503,11 +515,13 @@ const handleClickOutside = (event: MouseEvent) => {
 }
 
 onMounted(() => {
-  document.addEventListener('click', handleClickOutside)
+  // Use capture so click-stopping containers (for example BaseDialog panels)
+  // cannot prevent select instances from closing when focus moves elsewhere.
+  document.addEventListener('click', handleClickOutside, true)
 })
 
 onUnmounted(() => {
-  document.removeEventListener('click', handleClickOutside)
+  document.removeEventListener('click', handleClickOutside, true)
   window.removeEventListener('scroll', updateTriggerRect, { capture: true })
   window.removeEventListener('resize', calculateDropdownPosition)
   if (remoteSearchTimer) {
@@ -519,7 +533,7 @@ onUnmounted(() => {
 
 <style scoped>
 .select-trigger {
-  @apply flex w-full items-center justify-between gap-2;
+  @apply flex w-full min-w-0 items-center justify-between gap-2;
   @apply rounded-xl px-4 py-2.5 text-sm;
   @apply bg-white dark:bg-dark-800;
   @apply border border-gray-200 dark:border-dark-600;
@@ -559,7 +573,7 @@ onUnmounted(() => {
 
 <style>
 .select-dropdown-portal {
-  @apply w-max min-w-[200px];
+  @apply box-border w-max min-w-[200px] max-w-[calc(100vw-1rem)];
   @apply bg-white dark:bg-dark-800;
   @apply rounded-xl;
   @apply border border-gray-200 dark:border-dark-700;
@@ -569,23 +583,24 @@ onUnmounted(() => {
 }
 
 .select-dropdown-portal .select-search {
-  @apply flex items-center gap-2 px-3 py-2;
+  @apply box-border flex w-full min-w-0 items-center gap-2 px-4 py-2;
   @apply border-b border-gray-100 dark:border-dark-700;
 }
 
 .select-dropdown-portal .select-search-input {
-  @apply flex-1 bg-transparent text-sm;
+  @apply box-border w-full min-w-0 flex-1 bg-transparent p-0 text-sm;
   @apply text-gray-900 dark:text-gray-100;
   @apply placeholder:text-gray-400 dark:placeholder:text-dark-400;
   @apply focus:outline-none;
 }
 
 .select-dropdown-portal .select-options {
-  @apply max-h-80 overflow-y-auto py-1 outline-none;
+  /* Keep option offsets relative to the scrolling list, including below search. */
+  @apply relative box-border w-full min-w-0 max-h-80 overflow-y-auto py-1 outline-none;
 }
 
 .select-dropdown-portal .select-option {
-  @apply flex items-center justify-between gap-2;
+  @apply box-border flex w-full min-w-0 items-center justify-between gap-2;
   @apply px-4 py-2.5 text-sm;
   @apply text-gray-700 dark:text-gray-300;
   @apply cursor-pointer transition-colors duration-150;
@@ -619,6 +634,10 @@ onUnmounted(() => {
 
 .select-dropdown-portal .select-option-label {
   @apply flex-1 min-w-0 truncate text-left;
+}
+
+.select-dropdown-portal.select-wrap-option-labels .select-option-label {
+  @apply whitespace-normal break-words overflow-visible;
 }
 
 .select-dropdown-portal .select-empty {
