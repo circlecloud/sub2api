@@ -113,32 +113,67 @@
             </div>
           </template>
 
-          <template #cell-type="{ value }">
+          <template #cell-type="{ value, row }">
             <span
               :class="[
-                'badge',
-                value === 'balance'
-                  ? 'badge-success'
-                  : value === 'subscription'
-                    ? 'badge-warning'
-                    : 'badge-primary'
+                'badge inline-flex items-center gap-1',
+                getRedeemTypeBadgeClass(row || { type: value, value: 0 })
               ]"
             >
-              {{ t('admin.redeem.types.' + value) }}
+              <Icon :name="redeemTypeIcon(value)" size="xs" :data-test="`redeem-type-icon-${value}`" />
+              {{ getRedeemTypeLabel(row || { type: value, value: 0 }) }}
             </span>
           </template>
 
           <template #cell-value="{ value, row }">
-            <span class="text-sm font-medium text-gray-900 dark:text-white">
-              <template v-if="row.type === 'balance'">${{ value.toFixed(2) }}</template>
-              <template v-else-if="row.type === 'subscription'">
-                {{ row.validity_days || 30 }} {{ t('admin.redeem.days') }}
-                <span v-if="row.group" class="ml-1 text-xs text-gray-500 dark:text-gray-400"
-                  >({{ row.group.name }})</span
-                >
-              </template>
-              <template v-else>{{ value }}</template>
-            </span>
+            <div class="inline-flex items-center gap-1.5">
+              <span class="text-sm font-medium text-gray-900 dark:text-white">
+                <template v-if="isBalanceRedeemType(row.type)">{{ formatRedeemBalanceValue(row) }}</template>
+                <template v-else-if="row.type === 'subscription'">
+                  {{ formatSubscriptionRedeemValue(row) }}
+                  <span v-if="getRedeemGroupName(row)" class="ml-1 text-xs text-gray-500 dark:text-gray-400"
+                    >({{ getRedeemGroupName(row) }})</span
+                  >
+                </template>
+                <template v-else-if="row.type === 'quota_reset'">
+                  {{ formatQuotaResetValue(row) }}
+                </template>
+                <template v-else-if="row.type === 'subscription_deduct'">
+                  {{ formatSignedRedeemDuration(value, row) }}
+                </template>
+                <template v-else-if="isConcurrencyRedeemType(row.type)">{{ formatRedeemConcurrencyValue(row) }}</template>
+                <template v-else>{{ value }}</template>
+              </span>
+              <RedeemQuotaEventTooltip
+                v-if="hasQuotaEventDetails(row)"
+                :type="row.type"
+                :notes="row.notes"
+                :value="value"
+                :validity-days="row.validity_days"
+                :group-name="getRedeemGroupName(row)"
+              />
+            </div>
+            <p
+              v-if="getCodeRightLabel(row)"
+              class="mt-1 max-w-[220px] truncate text-xs text-gray-500 dark:text-gray-400"
+              :title="getCodeRightLabel(row)"
+            >
+              {{ getCodeRightLabel(row) }}
+            </p>
+            <p
+              v-if="getCodeSubtitle(row)"
+              class="mt-1 max-w-[220px] truncate text-xs text-gray-500 dark:text-gray-400"
+              :title="getCodeSubtitle(row)"
+            >
+              {{ getCodeSubtitle(row) }}
+            </p>
+            <p
+              v-if="shouldShowCodeNotes(row)"
+              class="mt-1 max-w-[220px] truncate text-xs text-gray-500 dark:text-gray-400"
+              :title="row.notes"
+            >
+              {{ row.notes }}
+            </p>
           </template>
 
           <template #cell-status="{ value }">
@@ -641,6 +676,8 @@ import Select from '@/components/common/Select.vue'
 import GroupBadge from '@/components/common/GroupBadge.vue'
 import GroupOptionItem from '@/components/common/GroupOptionItem.vue'
 import Icon from '@/components/icons/Icon.vue'
+import RedeemQuotaEventTooltip from '@/components/redeem/RedeemQuotaEventTooltip.vue'
+import { getRedeemHistoryDisplay, getRedeemHistoryTypeOptions, redeemTypeIcon } from '@/utils/redeemHistoryDisplay'
 
 const { t } = useI18n()
 const appStore = useAppStore()
@@ -746,13 +783,31 @@ const typeOptions = computed(() => [
   { value: 'invitation', label: t('admin.redeem.invitation') }
 ])
 
-const filterTypeOptions = computed(() => [
-  { value: '', label: t('admin.redeem.allTypes') },
-  { value: 'balance', label: t('admin.redeem.balance') },
-  { value: 'concurrency', label: t('admin.redeem.concurrency') },
-  { value: 'subscription', label: t('admin.redeem.subscription') },
-  { value: 'invitation', label: t('admin.redeem.invitation') }
-])
+const filterTypeOptions = computed(() => getRedeemHistoryTypeOptions(t, {
+  includeAll: true,
+  includeAdminAdjustments: true,
+  includeSystemConcurrency: true,
+  includeQuotaEvents: true,
+  includeInvitation: true,
+  labelScope: 'admin-redeem',
+}))
+
+const getCodeDisplay = (row: RedeemCode) => getRedeemHistoryDisplay(row, t, { mode: 'admin-redeem-list' })
+
+const getRedeemTypeBadgeClass = (row: RedeemCode) => getCodeDisplay(row).badgeClass
+const getRedeemTypeLabel = (row: RedeemCode) => getCodeDisplay(row).typeLabel
+const isBalanceRedeemType = (type: string) => type === 'balance' || type === 'admin_balance' || type === 'affiliate_balance'
+const isConcurrencyRedeemType = (type: string) => type === 'concurrency' || type === 'admin_concurrency' || type === 'system_concurrency'
+const formatRedeemBalanceValue = (row: RedeemCode) => getCodeDisplay(row).valueText
+const formatSubscriptionRedeemValue = (row: RedeemCode) => getCodeDisplay(row).valueText
+const formatQuotaResetValue = (row: RedeemCode) => getCodeDisplay(row).valueText
+const formatSignedRedeemDuration = (_days: number, row?: RedeemCode) => row ? getCodeDisplay(row).valueText : ''
+const formatRedeemConcurrencyValue = (row: RedeemCode) => getCodeDisplay(row).valueText
+const hasQuotaEventDetails = (row: RedeemCode) => Boolean(getCodeDisplay(row).tooltip)
+const getRedeemGroupName = (row: RedeemCode) => getCodeDisplay(row).groupName
+const getCodeRightLabel = (row: RedeemCode) => getCodeDisplay(row).rightLabel
+const getCodeSubtitle = (row: RedeemCode) => getCodeDisplay(row).subtitle
+const shouldShowCodeNotes = (row: RedeemCode) => getCodeDisplay(row).showRawNotes
 
 const filterStatusOptions = computed(() => [
   { value: '', label: t('admin.redeem.allStatus') },

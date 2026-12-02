@@ -725,9 +725,9 @@ func redeemCodeFromServiceBase(rc *service.RedeemCode) RedeemCode {
 		out.Status = service.StatusExpired
 	}
 
-	// For admin_balance/admin_concurrency types, include notes so users can see
-	// why they were charged or credited by admin
-	if (rc.Type == "admin_balance" || rc.Type == "admin_concurrency") && rc.Notes != "" {
+	// For admin/system adjustment and subscription-related types,
+	// include notes so users can see why balance/concurrency changed or how subscription days were adjusted.
+	if (rc.Type == service.AdjustmentTypeAdminBalance || rc.Type == service.AdjustmentTypeAdminConcurrency || rc.Type == service.AdjustmentTypeSystemConcurrency || rc.Type == service.RedeemTypeSubscription || rc.Type == service.RedeemTypeQuotaReset || rc.Type == service.RedeemTypeSubscriptionDeduct) && rc.Notes != "" {
 		out.Notes = &rc.Notes
 	}
 

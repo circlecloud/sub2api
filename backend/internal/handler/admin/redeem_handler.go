@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -102,6 +103,14 @@ func (h *RedeemHandler) List(c *gin.Context) {
 		return
 	}
 
+	if adminaccess.FromContext(c.Request.Context()) != nil {
+		out := make([]gin.H, 0, len(codes))
+		for i := range codes {
+			out = append(out, scopedAdminRedeemCode(dto.RedeemCodeFromServiceAdmin(&codes[i])))
+		}
+		response.Paginated(c, out, total, page, pageSize)
+		return
+	}
 	out := make([]dto.AdminRedeemCode, 0, len(codes))
 	for i := range codes {
 		out = append(out, *dto.RedeemCodeFromServiceAdmin(&codes[i]))
@@ -124,6 +133,10 @@ func (h *RedeemHandler) GetByID(c *gin.Context) {
 		return
 	}
 
+	if adminaccess.FromContext(c.Request.Context()) != nil {
+		response.Success(c, scopedAdminRedeemCode(dto.RedeemCodeFromServiceAdmin(code)))
+		return
+	}
 	response.Success(c, dto.RedeemCodeFromServiceAdmin(code))
 }
 
@@ -183,6 +196,11 @@ func (h *RedeemHandler) CreateAndRedeem(c *gin.Context) {
 		req.Type = "balance"
 	}
 
+	scoped := adminaccess.FromContext(c.Request.Context()) != nil
+	if scoped && !h.validateScopedCreateAndRedeem(c, &req) {
+		return
+	}
+
 	if req.Type == "subscription" {
 		if req.GroupID == nil {
 			response.BadRequest(c, "group_id is required for subscription type")
@@ -200,7 +218,7 @@ func (h *RedeemHandler) CreateAndRedeem(c *gin.Context) {
 		return
 	}
 
-	executeAdminIdempotentJSON(c, "admin.redeem_codes.create_and_redeem", req, service.DefaultWriteIdempotencyTTL(), func(ctx context.Context) (any, error) {
+	executeAdminIdempotentJSONWithResponse(c, "admin.redeem_codes.create_and_redeem", req, service.DefaultWriteIdempotencyTTL(), func(ctx context.Context) (any, error) {
 		existing, err := h.redeemService.GetByCode(ctx, req.Code)
 		if err == nil {
 			return h.resolveCreateAndRedeemExisting(ctx, existing, req.UserID)
@@ -233,7 +251,35 @@ func (h *RedeemHandler) CreateAndRedeem(c *gin.Context) {
 			return nil, redeemErr
 		}
 		return gin.H{"redeem_code": dto.RedeemCodeFromServiceAdmin(redeemed)}, nil
+	}, func(data any) any {
+		return adminRedeemResultResponse(c, data, req.Code)
 	})
+}
+
+// validateScopedCreateAndRedeem 限制分权限 key 只能给普通用户做正额余额充值。
+func (h *RedeemHandler) validateScopedCreateAndRedeem(c *gin.Context, req *CreateAndRedeemCodeRequest) bool {
+	if req.Type != service.RedeemTypeBalance {
+		response.BadRequest(c, "管理密钥只能创建余额兑换码")
+		return false
+	}
+	if req.Value <= 0 {
+		response.BadRequest(c, "value 必须大于 0")
+		return false
+	}
+	if req.GroupID != nil || req.ValidityDays != 0 {
+		response.BadRequest(c, "余额兑换码不支持 group_id 与 validity_days")
+		return false
+	}
+	target, err := h.adminService.GetUser(c.Request.Context(), req.UserID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return false
+	}
+	if target.Role != service.RoleUser {
+		response.Forbidden(c, "只能为普通用户充值")
+		return false
+	}
+	return true
 }
 
 func (h *RedeemHandler) resolveCreateAndRedeemExisting(ctx context.Context, existing *service.RedeemCode, userID int64) (any, error) {
@@ -347,7 +393,7 @@ func redeemBatchUpdateFieldsFromDTO(in dto.BatchUpdateRedeemCodeFields) service.
 		out.ExpiresAt = service.NullableTimeUpdate{Set: true, Value: in.ExpiresAt.Value}
 	}
 	if in.GroupID.Set {
-		out.GroupID = service.NullableInt64Update{Set: true, Value: in.GroupID.Value}
+		out.GroupID = service.RedeemNullableInt64Update{Set: true, Value: in.GroupID.Value}
 	}
 	return out
 }

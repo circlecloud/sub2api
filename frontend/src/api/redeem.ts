@@ -4,17 +4,17 @@
  */
 
 import { apiClient } from './client'
-import type { PaginatedResponse, RedeemCodeRequest } from '@/types'
+import type { PaginatedResponse, RedeemCodeRequest, RedeemCodeType } from '@/types'
 
 export interface RedeemHistoryItem {
   id: number
   code: string
-  type: string
+  type: RedeemCodeType | string
   value: number
   status: string
   used_at: string
   created_at: string
-  // Notes from admin for admin_balance/admin_concurrency types
+  // Notes from admin/system adjustments and quota_reset records
   notes?: string
   // Subscription-specific fields
   group_id?: number
@@ -22,6 +22,9 @@ export interface RedeemHistoryItem {
   group?: {
     id: number
     name: string
+    daily_limit_usd?: number | null
+    weekly_limit_usd?: number | null
+    monthly_limit_usd?: number | null
   }
 }
 
@@ -32,7 +35,7 @@ export interface RedeemHistoryItem {
  */
 export async function redeem(code: string): Promise<{
   message: string
-  type: string
+  type: RedeemCodeType | string
   value: number
   new_balance?: number
   new_concurrency?: number
@@ -41,7 +44,7 @@ export async function redeem(code: string): Promise<{
 
   const { data } = await apiClient.post<{
     message: string
-    type: string
+    type: RedeemCodeType | string
     value: number
     new_balance?: number
     new_concurrency?: number
