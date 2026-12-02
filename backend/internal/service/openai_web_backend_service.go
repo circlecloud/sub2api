@@ -634,6 +634,11 @@ func postOpenAIWebBackendConversation(ctx context.Context, client *req.Client, h
 	return strings.TrimSpace(conversationID), strings.TrimSpace(reply.Text), nil
 }
 
+func fetchOpenAIWebEditableFileConversationDetail(ctx context.Context, client *req.Client, headers http.Header, conversationID string, errorBodyReadLimit int64) ([]byte, error) {
+	downloader := openAIWebSandboxDownloaderFactory(client, headers, newOpenAIWebSandboxBudget(ctx))
+	defer downloader.close()
+	return downloader.ConversationDetail(conversationID)
+}
 
 func prefixOpenAIWebBackendBootstrapStatusError(err error) error {
 	var statusErr *openAIImageStatusError

@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sync"
@@ -955,6 +957,36 @@ func withOpenAIWebBackendTestURLs(t *testing.T, server *httptest.Server) {
 	t.Cleanup(restoreFiles)
 }
 
+func withOpenAIWebBackendAPIClientFactory(t *testing.T, factory func(proxyURL string) (*req.Client, error)) {
+	t.Helper()
+	oldFactory := openAIWebBackendAPIClientFactory
+	oldDownloaderFactory := openAIWebSandboxDownloaderFactory
+	openAIWebBackendAPIClientFactory = factory
+	openAIWebSandboxDownloaderFactory = func(client *req.Client, headers http.Header, budget *openAIWebSandboxBudget) *openAIWebSandboxDownloader {
+		downloader := newOpenAIWebSandboxDownloader(client, headers, budget)
+		if client != nil {
+			// Full mock round-trippers intercept before dialing. Real transports
+			// in these fixtures may reach only an explicitly local test server.
+			client.GetTransport().DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+				host, _, err := net.SplitHostPort(address)
+				if err != nil || net.ParseIP(host) == nil || !net.ParseIP(host).IsLoopback() {
+					return nil, errors.New("external network disabled in backend fixture")
+				}
+				return (&net.Dialer{}).DialContext(ctx, network, address)
+			}
+			downloader.accountHTTP.Transport = client.GetTransport()
+			downloader.publicHTTP.Transport = client.GetTransport()
+		}
+		// Tests keep the production URL allowlist and redirect/credential rules;
+		// only DNS and transport are supplied by the local mock fixture.
+		downloader.validateTarget = func(context.Context, *url.URL) error { return nil }
+		return downloader
+	}
+	t.Cleanup(func() {
+		openAIWebBackendAPIClientFactory = oldFactory
+		openAIWebSandboxDownloaderFactory = oldDownloaderFactory
+	})
+}
 
 func overrideOpenAIWebBackendURLForTest(target *string, value string) func() {
 	old := *target
