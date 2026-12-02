@@ -119,6 +119,10 @@ func (r *opsRepository) getDashboardOverviewRaw(ctx context.Context, filter *ser
 	if err != nil {
 		return nil, err
 	}
+	rectifierRetryCount, err := r.queryRectifierRetryCount(ctx, filter, start, end)
+	if err != nil {
+		return nil, err
+	}
 
 	windowSeconds := end.Sub(start).Seconds()
 	if windowSeconds <= 0 {

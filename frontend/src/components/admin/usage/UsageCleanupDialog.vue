@@ -1,10 +1,18 @@
 <template>
   <BaseDialog :show="show" :title="t('admin.usage.cleanup.title')" width="wide" @close="handleClose">
     <div class="space-y-4">
+      <div @input.capture="invalidateCleanupRange" @change.capture="invalidateCleanupRange" @click.capture="invalidateCleanupRange">
+        <DateRangePicker
+          v-model:start-date="localStartDate"
+          v-model:end-date="localEndDate"
+          inline
+          @change="cleanupRangeApplied = true"
+        />
+      </div>
       <UsageFilters
         v-model="localFilters"
-        v-model:startDate="localStartDate"
-        v-model:endDate="localEndDate"
+        :start-date="localStartDate"
+        :end-date="localEndDate"
         :exporting="false"
         :show-actions="false"
         @change="noop"
@@ -87,7 +95,7 @@
         <button type="button" class="btn btn-secondary" @click="handleClose">
           {{ t('common.cancel') }}
         </button>
-        <button type="button" class="btn btn-danger" :disabled="submitting" @click="openConfirm">
+        <button type="button" class="btn btn-danger" :disabled="submitting || !validCleanupRange" @click="openConfirm">
           {{ submitting ? t('admin.usage.cleanup.submitting') : t('admin.usage.cleanup.submit') }}
         </button>
       </div>
@@ -97,7 +105,7 @@
   <ConfirmDialog
     :show="confirmVisible"
     :title="t('admin.usage.cleanup.confirmTitle')"
-    :message="t('admin.usage.cleanup.confirmMessage')"
+    :message="t('admin.usage.cleanup.confirmMessage', { start: confirmedPayload?.start_date || '', end: confirmedPayload?.end_date || '' })"
     :confirm-text="t('admin.usage.cleanup.confirmSubmit')"
     danger
     @confirm="submitCleanup"
@@ -116,12 +124,15 @@
 </template>
 
 <script setup lang="ts">
-import { ref, watch, onUnmounted } from 'vue'
+import { computed, ref, watch, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import Pagination from '@/components/common/Pagination.vue'
+import DateRangePicker from '@/components/common/DateRangePicker.vue'
+import { getBrowserTimeZone } from '@/utils/format'
+import { isValidUsageDate } from '@/utils/adminUsageRange'
 import UsageFilters from '@/components/admin/usage/UsageFilters.vue'
 import { adminUsageAPI } from '@/api/admin/usage'
 import type { AdminUsageQueryParams, UsageCleanupTask, CreateUsageCleanupTaskRequest } from '@/api/admin/usage'
@@ -132,6 +143,8 @@ interface Props {
   filters: AdminUsageQueryParams
   startDate: string
   endDate: string
+  /** Legacy date links may explicitly retain their whole-day range. */
+  allowDatePrefill?: boolean
 }
 
 const props = defineProps<Props>()
@@ -143,6 +156,14 @@ const appStore = useAppStore()
 const localFilters = ref<AdminUsageQueryParams>({})
 const localStartDate = ref('')
 const localEndDate = ref('')
+const cleanupRangeApplied = ref(false)
+const validCleanupRange = computed(() => cleanupRangeApplied.value && isValidUsageDate(localStartDate.value) && isValidUsageDate(localEndDate.value) && localStartDate.value <= localEndDate.value)
+const confirmedPayload = ref<CreateUsageCleanupTaskRequest | null>(null)
+const invalidateCleanupRange = () => {
+  cleanupRangeApplied.value = false
+  confirmedPayload.value = null
+  confirmVisible.value = false
+}
 
 const tasks = ref<UsageCleanupTask[]>([])
 const tasksLoading = ref(false)
@@ -160,11 +181,18 @@ let taskRequestId = 0
 const noop = () => {}
 
 const resetFilters = () => {
+  const preciseQuery = Boolean(props.filters.start_time || props.filters.end_time)
+  const prefill = props.allowDatePrefill ?? !preciseQuery
   localFilters.value = { ...props.filters }
-  localStartDate.value = props.startDate
-  localEndDate.value = props.endDate
+  delete localFilters.value.start_time
+  delete localFilters.value.end_time
+  localStartDate.value = prefill && isValidUsageDate(props.startDate) ? props.startDate : ''
+  localEndDate.value = prefill && isValidUsageDate(props.endDate) ? props.endDate : ''
   localFilters.value.start_date = localStartDate.value
   localFilters.value.end_date = localEndDate.value
+  cleanupRangeApplied.value = prefill && isValidUsageDate(localStartDate.value) && isValidUsageDate(localEndDate.value) && localStartDate.value <= localEndDate.value
+  confirmedPayload.value = null
+  confirmVisible.value = false
   tasksPage.value = 1
   tasksTotal.value = 0
 }
@@ -229,14 +257,6 @@ const formatRange = (task: UsageCleanupTask) => {
   return `${start} ~ ${end}`
 }
 
-const getUserTimezone = () => {
-  try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone
-  } catch {
-    return 'UTC'
-  }
-}
-
 const loadTasks = async () => {
   if (!props.show) return
   const requestId = ++taskRequestId
@@ -277,6 +297,9 @@ const handleTaskPageSizeChange = (size: number) => {
 }
 
 const openConfirm = () => {
+  const payload = buildPayload()
+  if (!payload) return
+  confirmedPayload.value = payload
   confirmVisible.value = true
 }
 
@@ -290,7 +313,7 @@ const openCancelConfirm = (task: UsageCleanupTask) => {
 }
 
 const buildPayload = (): CreateUsageCleanupTaskRequest | null => {
-  if (!localStartDate.value || !localEndDate.value) {
+  if (!validCleanupRange.value) {
     appStore.showError(t('admin.usage.cleanup.missingRange'))
     return null
   }
@@ -298,7 +321,7 @@ const buildPayload = (): CreateUsageCleanupTaskRequest | null => {
   const payload: CreateUsageCleanupTaskRequest = {
     start_date: localStartDate.value,
     end_date: localEndDate.value,
-    timezone: getUserTimezone()
+    timezone: getBrowserTimeZone()
   }
 
   if (localFilters.value.user_id && localFilters.value.user_id > 0) {
@@ -333,8 +356,8 @@ const buildPayload = (): CreateUsageCleanupTaskRequest | null => {
 }
 
 const submitCleanup = async () => {
-  const payload = buildPayload()
-  if (!payload) {
+  const payload = confirmedPayload.value
+  if (submitting.value || !confirmVisible.value || !payload) {
     confirmVisible.value = false
     return
   }
@@ -384,7 +407,8 @@ watch(
       taskRequestId++
       stopPolling()
     }
-  }
+  },
+  { immediate: true }
 )
 
 onUnmounted(() => {

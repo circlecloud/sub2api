@@ -44,10 +44,13 @@
             :group-stats="groupStats"
             :loading="chartsLoading"
             :show-metric-toggle="true"
-            :enable-breakdown="false"
+            :enable-breakdown="true"
+            breakdown-mode="api_keys"
             :show-account-cost="false"
             :start-date="startDate"
             :end-date="endDate"
+            :granularity="granularity"
+            :filters="chartFilters"
           />
         </div>
 
@@ -67,7 +70,7 @@
             :start-date="startDate"
             :end-date="endDate"
           />
-          <TokenUsageTrend :trend-data="trendData" :loading="chartsLoading" />
+          <TokenUsageTrend v-model:metric="trendMetric" :trend-data="trendData" :loading="chartsLoading" />
         </div>
       </div>
 
@@ -165,9 +168,28 @@
                 </button>
               </div>
             </div>
-            <button v-if="activeTab !== 'errors'" type="button" @click="exportToCSV" :disabled="exporting" class="btn btn-primary">
-              {{ exporting ? t('usage.exporting') : t('usage.exportCsv') }}
-            </button>
+            <div v-if="activeTab !== 'errors'" class="relative" ref="exportDropdownRef">
+              <button
+                type="button"
+                @click="showExportDropdown = !showExportDropdown"
+                :disabled="exporting"
+                class="btn btn-primary"
+                data-testid="usage-export-menu-button"
+              >
+                {{ exporting ? t('usage.exporting') : t('usage.export.menu') }}
+              </button>
+              <div
+                v-if="showExportDropdown"
+                class="absolute right-0 top-full z-50 mt-1 w-48 rounded-lg border border-gray-200 bg-white py-1 shadow-lg dark:border-dark-600 dark:bg-dark-800"
+              >
+                <button type="button" class="w-full px-4 py-2 text-left text-sm hover:bg-gray-100 dark:hover:bg-dark-700" @click="startDetailExport">
+                  {{ t('usage.export.detail') }}
+                </button>
+                <button type="button" class="w-full px-4 py-2 text-left text-sm hover:bg-gray-100 dark:hover:bg-dark-700" @click="openSummaryExport">
+                  {{ t('usage.export.summary') }}
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -200,6 +222,7 @@
           :page="pagination.page"
           :total="pagination.total"
           :page-size="pagination.page_size"
+          :page-size-storage-key="USAGE_LOG_PAGE_SIZE_STORAGE_KEY"
           @update:page="handlePageChange"
           @update:pageSize="handlePageSizeChange"
         />
@@ -219,13 +242,36 @@
         @ipGeoBatchFailed="handleIpGeoBatchFailed"
       />
     </div>
-  </AppLayout>
 
+    <BaseDialog :show="showSummaryExportDialog" :title="t('usage.export.summaryTitle')" @close="showSummaryExportDialog = false">
+      <div class="space-y-5">
+        <div>
+          <label class="input-label">{{ t('admin.dashboard.granularity') }}</label>
+          <Select v-model="summaryExportGranularity" :options="granularityOptions" />
+        </div>
+        <div>
+          <label class="input-label">{{ t('usage.export.groupSource') }}</label>
+          <Select v-model="summaryExportGroupSource" :options="summaryExportGroupSourceOptions" data-testid="summary-export-group-source" />
+        </div>
+        <label class="flex items-center gap-3 text-sm text-gray-700 dark:text-gray-300">
+          <input v-model="summaryExportGroupByAPIKey" type="checkbox" class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500" />
+          {{ t('usage.export.groupByApiKey') }}
+        </label>
+      </div>
+      <template #footer>
+        <button type="button" class="btn btn-secondary" :disabled="exporting" @click="showSummaryExportDialog = false">{{ t('common.cancel') }}</button>
+        <button type="button" class="btn btn-primary" :disabled="exporting" data-testid="summary-export-confirm" @click="exportSummary">
+          {{ exporting ? t('usage.exporting') : t('common.confirm') }}
+        </button>
+      </template>
+    </BaseDialog>
+  </AppLayout>
 </template>
 
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { saveAs } from 'file-saver'
 import { useAppStore } from '@/stores/app'
 import { FeatureFlags, resolveFeatureFlag } from '@/utils/featureFlags'
 import { keysAPI, usageAPI, userGroupsAPI } from '@/api'
@@ -233,6 +279,7 @@ import AppLayout from '@/components/layout/AppLayout.vue'
 import Pagination from '@/components/common/Pagination.vue'
 import Select, { type SelectOption } from '@/components/common/Select.vue'
 import DateRangePicker from '@/components/common/DateRangePicker.vue'
+import BaseDialog from '@/components/common/BaseDialog.vue'
 import UsageStatsCards from '@/components/admin/usage/UsageStatsCards.vue'
 import UsageTable from '@/components/admin/usage/UsageTable.vue'
 import ModelDistributionChart from '@/components/charts/ModelDistributionChart.vue'
@@ -258,14 +305,16 @@ import type {
   UsageQueryParams,
   UsageStatsResponse,
   UserErrorRequest,
+  UsageDashboardMetric,
+  UserUsageSummaryRow,
 } from '@/types'
 import type { Column } from '@/components/common/types'
 import { COMMON_ERROR_STATUS_CODES } from '@/utils/errorBadges'
 
 const { t } = useI18n()
 const appStore = useAppStore()
+const USAGE_LOG_PAGE_SIZE_STORAGE_KEY = 'user-usage-page-size'
 
-type DistributionMetric = 'tokens' | 'actual_cost'
 type EndpointSource = 'inbound' | 'upstream' | 'path'
 type UsageRouteLog = UsageLog & {
   current_group?: Group | null
@@ -288,6 +337,16 @@ const chartsLoading = ref(false)
 const modelStatsLoading = ref(false)
 const endpointStatsLoading = ref(false)
 const exporting = ref(false)
+const showExportDropdown = ref(false)
+const showSummaryExportDialog = ref(false)
+const summaryExportGranularity = ref<'day' | 'hour'>('day')
+const summaryExportGroupByAPIKey = ref(false)
+const summaryExportGroupSource = ref<UsageGroupSource>('request')
+const summaryExportGroupSourceOptions = computed<SelectOption[]>(() => [
+  { value: 'request', label: t('admin.dashboard.requestGroup') },
+  { value: 'billing', label: t('admin.dashboard.billingGroup') },
+])
+const exportDropdownRef = ref<HTMLElement | null>(null)
 const errorRows = ref<UserErrorRequest[]>([])
 const errorLoading = ref(false)
 const errorPage = ref(1)
@@ -365,9 +424,10 @@ const startDate = ref(defaultRange.start)
 const endDate = ref(defaultRange.end)
 const granularity = ref<'day' | 'hour'>(getGranularityForRange(startDate.value, endDate.value))
 
-const modelDistributionMetric = ref<DistributionMetric>('tokens')
-const groupDistributionMetric = ref<DistributionMetric>('tokens')
-const endpointDistributionMetric = ref<DistributionMetric>('tokens')
+const modelDistributionMetric = ref<UsageDashboardMetric>('tokens')
+const groupDistributionMetric = ref<UsageDashboardMetric>('tokens')
+const endpointDistributionMetric = ref<UsageDashboardMetric>('tokens')
+const trendMetric = ref<UsageDashboardMetric>('tokens')
 const endpointDistributionSource = ref<EndpointSource>('inbound')
 const activeTab = ref<'usage' | 'errors'>('usage')
 const errorViewEnabled = computed(() => appStore.cachedPublicSettings?.allow_user_view_error_requests ?? false)
@@ -383,7 +443,7 @@ const filters = ref<UsageQueryParams>({
 
 const pagination = reactive({
   page: 1,
-  page_size: getPersistedPageSize(),
+  page_size: getPersistedPageSize(undefined, USAGE_LOG_PAGE_SIZE_STORAGE_KEY),
   total: 0,
 })
 const sortState = reactive({
@@ -438,6 +498,14 @@ const modelOptions = computed<SelectOption[]>(() => [
   ...modelOptionValues.value.map((model) => ({ value: model, label: model })),
 ])
 
+const userTimezone = (): string => {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
+  } catch {
+    return 'UTC'
+  }
+}
+
 const normalizedFilters = computed<UsageQueryParams>(() => {
   const requestType = filters.value.request_type
   const legacyStream = requestType ? requestTypeToLegacyStream(requestType) : filters.value.stream
@@ -448,6 +516,11 @@ const normalizedFilters = computed<UsageQueryParams>(() => {
     stream: legacyStream === null ? undefined : legacyStream,
   }
 })
+
+const chartFilters = computed(() => ({
+  ...normalizedFilters.value,
+  timezone: userTimezone(),
+}))
 
 const buildUsageListParams = (page: number, pageSize: number): UsageQueryParams => ({
   page,
@@ -731,6 +804,190 @@ const queryExportPage = async (params: UsageQueryParams) => {
   }
 }
 
+const startDetailExport = () => {
+  showExportDropdown.value = false
+  void exportToCSV()
+}
+
+const openSummaryExport = () => {
+  showExportDropdown.value = false
+  summaryExportGranularity.value = granularity.value
+  summaryExportGroupByAPIKey.value = false
+  summaryExportGroupSource.value = groupDistributionSource.value
+  showSummaryExportDialog.value = true
+}
+
+const summaryIntegerFormat = '#,##0'
+const summaryAmountFormat = '#,##0.00'
+
+const getSummaryExportRows = (items: UserUsageSummaryRow[], groupByAPIKey: boolean) => items.map((item) => [
+  item.bucket,
+  item.group_name || '-',
+  ...(groupByAPIKey ? [item.api_key_name || '-'] : []),
+  item.model || '-',
+  item.requests,
+  Math.round(item.total_tokens),
+  item.actual_cost,
+])
+
+const getSummaryColumnWidths = (
+  headers: string[],
+  rows: Array<Array<string | number>>,
+  groupByAPIKey: boolean,
+  requestsColumnIndex: number,
+  tokensColumnIndex: number,
+  costColumnIndex: number,
+) => {
+  const minimumWidths = [
+    summaryExportGranularity.value === 'hour' ? 20 : 12,
+    24,
+    ...(groupByAPIKey ? [24] : []),
+    30,
+    14,
+    16,
+    20,
+  ]
+  const numericColumnIndexes = new Set([requestsColumnIndex, tokensColumnIndex, costColumnIndex])
+  const formatValue = (value: string | number, columnIndex: number): string => {
+    if (typeof value !== 'number') return value
+    if (columnIndex === costColumnIndex) {
+      return value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+    }
+    if (numericColumnIndexes.has(columnIndex)) {
+      return Math.round(value).toLocaleString('en-US', { maximumFractionDigits: 0 })
+    }
+    return String(value)
+  }
+
+  return headers.map((header, columnIndex) => {
+    const contentWidth = Math.max(
+      header.length,
+      ...rows.map((row) => formatValue(row[columnIndex], columnIndex).length),
+    ) + 2
+    return { wch: Math.min(255, Math.max(minimumWidths[columnIndex], contentWidth)) }
+  })
+}
+
+const exportSummary = async () => {
+  if (exporting.value) return
+  exporting.value = true
+  try {
+    const groupSource = summaryExportGroupSource.value
+    const response = await usageAPI.getSummary({
+      ...chartFilters.value,
+      granularity: summaryExportGranularity.value,
+      group_by_api_key: summaryExportGroupByAPIKey.value,
+      group_source: groupSource,
+    })
+    if (response.truncated) {
+      appStore.showWarning(t('usage.export.truncated'))
+      return
+    }
+
+    const XLSX = await import('xlsx-js-style')
+    const groupByAPIKey = summaryExportGroupByAPIKey.value
+    const headers = [
+      t('usage.export.summaryColumns.bucket'),
+      t(groupSource === 'billing' ? 'admin.dashboard.billingGroup' : 'admin.dashboard.requestGroup'),
+      ...(groupByAPIKey ? [t('usage.export.summaryColumns.apiKey')] : []),
+      t('usage.export.summaryColumns.modelName'),
+      t('usage.export.summaryColumns.requests'),
+      t('usage.export.summaryColumns.tokens'),
+      t('usage.export.summaryColumns.actualCost'),
+    ]
+    const rows = getSummaryExportRows(response.items || [], groupByAPIKey)
+    rows.push([
+      t('usage.export.total'),
+      '-',
+      ...(groupByAPIKey ? ['-'] : []),
+      '-',
+      response.total.requests,
+      Math.round(response.total.total_tokens),
+      response.total.actual_cost,
+    ])
+    const ws = XLSX.utils.aoa_to_sheet([headers, ...rows])
+    const lastRow = rows.length + 1
+    const headerStyle = {
+      font: { bold: true, color: { rgb: 'FFFFFFFF' } },
+      fill: { patternType: 'solid', fgColor: { rgb: 'FF4472C4' } },
+      alignment: { horizontal: 'center', vertical: 'center' },
+      border: {
+        top: { style: 'thin', color: { rgb: 'FF000000' } },
+        bottom: { style: 'thin', color: { rgb: 'FF000000' } },
+        left: { style: 'thin', color: { rgb: 'FF000000' } },
+        right: { style: 'thin', color: { rgb: 'FF000000' } },
+      },
+    }
+    const bodyStyle = {
+      alignment: { horizontal: 'center', vertical: 'center' },
+      border: {
+        top: { style: 'thin', color: { rgb: 'FF000000' } },
+        bottom: { style: 'thin', color: { rgb: 'FF000000' } },
+        left: { style: 'thin', color: { rgb: 'FF000000' } },
+        right: { style: 'thin', color: { rgb: 'FF000000' } },
+      },
+    }
+    const totalStyle = {
+      font: { bold: true },
+      fill: { patternType: 'solid', fgColor: { rgb: 'FFE2EFDA' } },
+      alignment: { horizontal: 'center', vertical: 'center' },
+      border: {
+        top: { style: 'thin', color: { rgb: 'FF000000' } },
+        bottom: { style: 'thin', color: { rgb: 'FF000000' } },
+        left: { style: 'thin', color: { rgb: 'FF000000' } },
+        right: { style: 'thin', color: { rgb: 'FF000000' } },
+      },
+    }
+    const cellAddress = (rowIndex: number, columnIndex: number) => `${String.fromCharCode(65 + columnIndex)}${rowIndex + 1}`
+    for (let columnIndex = 0; columnIndex < headers.length; columnIndex++) {
+      const cell = ws[cellAddress(0, columnIndex)]
+      if (cell) cell.s = headerStyle
+    }
+    for (let rowIndex = 1; rowIndex < lastRow; rowIndex++) {
+      for (let columnIndex = 0; columnIndex < headers.length; columnIndex++) {
+        const cell = ws[cellAddress(rowIndex, columnIndex)]
+        if (cell) cell.s = bodyStyle
+      }
+    }
+    for (let columnIndex = 0; columnIndex < headers.length; columnIndex++) {
+      const cell = ws[cellAddress(lastRow - 1, columnIndex)]
+      if (cell) cell.s = totalStyle
+    }
+    const columnCount = headers.length
+    const lastColumn = String.fromCharCode(64 + columnCount)
+    const columnName = (columnIndex: number) => String.fromCharCode(65 + columnIndex)
+    const requestsColumnIndex = groupByAPIKey ? 4 : 3
+    const tokensColumnIndex = requestsColumnIndex + 1
+    const costColumnIndex = tokensColumnIndex + 1
+    ws['!cols'] = getSummaryColumnWidths(headers, rows, groupByAPIKey, requestsColumnIndex, tokensColumnIndex, costColumnIndex)
+    ws['!autofilter'] = { ref: `A1:${lastColumn}${lastRow}` }
+    ws['!freeze'] = { xSplit: 0, ySplit: 1 }
+    for (let rowIndex = 2; rowIndex <= lastRow; rowIndex++) {
+      const requestsCell = ws[`${columnName(requestsColumnIndex)}${rowIndex}`]
+      const tokensCell = ws[`${columnName(tokensColumnIndex)}${rowIndex}`]
+      const costCell = ws[`${columnName(costColumnIndex)}${rowIndex}`]
+      if (requestsCell) requestsCell.z = summaryIntegerFormat
+      if (tokensCell) tokensCell.z = summaryIntegerFormat
+      if (costCell) costCell.z = summaryAmountFormat
+    }
+    const wb = XLSX.utils.book_new()
+    XLSX.utils.book_append_sheet(wb, ws, t('usage.export.summarySheet'))
+    const buffer = XLSX.write(wb, { bookType: 'xlsx', type: 'array', cellStyles: true })
+    const grouping = summaryExportGroupByAPIKey.value ? 'api-keys' : 'groups'
+    saveAs(
+      new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }),
+      `usage_summary_${summaryExportGranularity.value}_${groupSource}_${grouping}_${startDate.value}_to_${endDate.value}.xlsx`,
+    )
+    showSummaryExportDialog.value = false
+    appStore.showSuccess(t('usage.exportSuccess'))
+  } catch (error) {
+    console.error('Summary export failed:', error)
+    appStore.showError(t('usage.exportFailed'))
+  } finally {
+    exporting.value = false
+  }
+}
+
 const exportToCSV = async () => {
   if (pagination.total === 0) {
     appStore.showWarning(t('usage.noDataToExport'))
@@ -931,8 +1188,12 @@ const toggleCurrentColumn = (key: string) => {
 const showColumnDropdown = ref(false)
 const columnDropdownRef = ref<HTMLElement | null>(null)
 const handleColumnClickOutside = (event: MouseEvent) => {
-  if (columnDropdownRef.value && !columnDropdownRef.value.contains(event.target as HTMLElement)) {
+  const target = event.target as HTMLElement
+  if (columnDropdownRef.value && !columnDropdownRef.value.contains(target)) {
     showColumnDropdown.value = false
+  }
+  if (exportDropdownRef.value && !exportDropdownRef.value.contains(target)) {
+    showExportDropdown.value = false
   }
 }
 

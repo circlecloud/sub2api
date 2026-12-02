@@ -81,6 +81,8 @@ export interface ModelStatsParams {
   admin_display_cost?: boolean
   start_date?: string
   end_date?: string
+  start_time?: string
+  end_time?: string
   user_id?: number
   api_key_id?: number
   model?: string
@@ -96,6 +98,8 @@ export interface ModelStatsParams {
 
 export interface ModelStatsResponse {
   models: ModelStat[]
+  start_time?: string
+  end_time?: string
   start_date: string
   end_date: string
 }
@@ -131,6 +135,8 @@ export interface GroupStatsResponse {
 }
 
 export interface DashboardSnapshotV2Params extends TrendParams {
+  start_time?: string
+  end_time?: string
   admin_display_cost?: boolean
   include_stats?: boolean
   include_trend?: boolean
@@ -146,6 +152,8 @@ export interface DashboardSnapshotV2Stats extends DashboardStats {
 
 export interface DashboardSnapshotV2Response {
   generated_at: string
+  start_time?: string
+  end_time?: string
   start_date: string
   end_date: string
   granularity: string
@@ -172,6 +180,8 @@ export interface UserBreakdownParams {
   timezone?: string
   start_date?: string
   end_date?: string
+  start_time?: string
+  end_time?: string
   group_id?: number
   model?: string
   model_source?: 'requested' | 'upstream' | 'mapping'
@@ -192,6 +202,8 @@ export interface UserBreakdownParams {
 
 export interface UserBreakdownResponse {
   users: UserBreakdownItem[]
+  start_time?: string
+  end_time?: string
   start_date: string
   end_date: string
 }

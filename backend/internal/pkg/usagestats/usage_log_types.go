@@ -142,6 +142,38 @@ type GroupStat struct {
 	AccountCost float64 `json:"account_cost"` // 账号成本
 }
 
+// UserUsageSummaryRow is one timezone-local bucket/group/model aggregation row.
+type UserUsageSummaryRow struct {
+	Bucket      string  `json:"bucket"`
+	GroupID     int64   `json:"group_id"`
+	GroupName   string  `json:"group_name"`
+	APIKeyID    *int64  `json:"api_key_id,omitempty"`
+	APIKeyName  *string `json:"api_key_name,omitempty"`
+	Model       string  `json:"model"`
+	Requests    int64   `json:"requests"`
+	TotalTokens int64   `json:"total_tokens"`
+	ActualCost  float64 `json:"actual_cost"`
+}
+
+// UserUsageAPIKeyRow is one actual usage-log group/API-key aggregation row.
+type UserUsageAPIKeyRow struct {
+	GroupID     int64   `json:"group_id"`
+	GroupName   string  `json:"group_name"`
+	APIKeyID    int64   `json:"api_key_id"`
+	APIKeyName  string  `json:"api_key_name"`
+	Requests    int64   `json:"requests"`
+	TotalTokens int64   `json:"total_tokens"`
+	Cost        float64 `json:"cost"`
+	ActualCost  float64 `json:"actual_cost"`
+}
+
+// UserUsageAggregate is invariant across summary grouping modes.
+type UserUsageAggregate struct {
+	Requests    int64   `json:"requests"`
+	TotalTokens int64   `json:"total_tokens"`
+	ActualCost  float64 `json:"actual_cost"`
+}
+
 // UserUsageTrendPoint represents user usage trend data point
 type UserUsageTrendPoint struct {
 	Date       string  `json:"date"`
@@ -307,6 +339,8 @@ type UsageLogFilters struct {
 	UpstreamModelMismatch *bool
 	StartTime             *time.Time
 	EndTime               *time.Time
+	// ExactTimeRange bypasses bucket preaggregation to preserve explicit timestamp boundaries.
+	ExactTimeRange bool
 	// ExactTotal requests exact COUNT(*) for pagination. Default false for fast large-table paging.
 	ExactTotal bool
 }

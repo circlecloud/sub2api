@@ -1,8 +1,42 @@
 <template>
   <div class="card p-4">
-    <h3 class="mb-4 text-sm font-semibold text-gray-900 dark:text-white">
-      {{ t('admin.dashboard.tokenUsageTrend') }}
-    </h3>
+    <div class="mb-4 flex items-center justify-between gap-3">
+      <h3 class="text-sm font-semibold text-gray-900 dark:text-white">
+        {{ chartTitle }}
+      </h3>
+      <div class="inline-flex rounded-lg border border-gray-200 bg-gray-50 p-0.5 dark:border-dark-700 dark:bg-dark-800">
+        <button
+          type="button"
+          class="rounded-md px-2.5 py-1 text-xs font-medium transition-colors"
+          :class="metric === 'tokens'
+            ? 'bg-white text-gray-900 shadow-sm dark:bg-dark-700 dark:text-white'
+            : 'text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'"
+          @click="emit('update:metric', 'tokens')"
+        >
+          {{ t('admin.dashboard.metricTokens') }}
+        </button>
+        <button
+          type="button"
+          class="rounded-md px-2.5 py-1 text-xs font-medium transition-colors"
+          :class="metric === 'requests'
+            ? 'bg-white text-gray-900 shadow-sm dark:bg-dark-700 dark:text-white'
+            : 'text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'"
+          @click="emit('update:metric', 'requests')"
+        >
+          {{ t('admin.dashboard.metricRequests') }}
+        </button>
+        <button
+          type="button"
+          class="rounded-md px-2.5 py-1 text-xs font-medium transition-colors"
+          :class="metric === 'actual_cost'
+            ? 'bg-white text-gray-900 shadow-sm dark:bg-dark-700 dark:text-white'
+            : 'text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'"
+          @click="emit('update:metric', 'actual_cost')"
+        >
+          {{ t('admin.dashboard.metricActualCost') }}
+        </button>
+      </div>
+    </div>
     <div v-if="loading" class="flex h-48 items-center justify-center">
       <LoadingSpinner />
     </div>
@@ -34,7 +68,7 @@ import {
 } from 'chart.js'
 import { Line } from 'vue-chartjs'
 import LoadingSpinner from '@/components/common/LoadingSpinner.vue'
-import type { TrendDataPoint } from '@/types'
+import type { TrendDataPoint, UsageDashboardMetric } from '@/types'
 
 ChartJS.register(
   CategoryScale,
@@ -49,10 +83,20 @@ ChartJS.register(
 
 const { t } = useI18n()
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   trendData: TrendDataPoint[]
   loading?: boolean
+  metric?: UsageDashboardMetric
+}>(), {
+  loading: false,
+  metric: 'tokens',
+})
+
+const emit = defineEmits<{
+  'update:metric': [value: UsageDashboardMetric]
 }>()
+
+const chartTitle = computed(() => t(`usage.trend.${props.metric}.title`))
 
 const isDarkMode = computed(() => {
   return document.documentElement.classList.contains('dark')
@@ -71,43 +115,71 @@ const chartColors = computed(() => ({
 const chartData = computed(() => {
   if (!props.trendData?.length) return null
 
+  const labels = props.trendData.map((d) => d.date)
+  if (props.metric === 'requests') {
+    return {
+      labels,
+      datasets: [{
+        label: t('usage.trend.requests.series'),
+        data: props.trendData.map((d) => d.requests),
+        borderColor: chartColors.value.input,
+        backgroundColor: `${chartColors.value.input}20`,
+        fill: true,
+        tension: 0.3,
+      }],
+    }
+  }
+  if (props.metric === 'actual_cost') {
+    return {
+      labels,
+      datasets: [{
+        label: t('usage.trend.actual_cost.series'),
+        data: props.trendData.map((d) => d.actual_cost),
+        borderColor: chartColors.value.output,
+        backgroundColor: `${chartColors.value.output}20`,
+        fill: true,
+        tension: 0.3,
+      }],
+    }
+  }
+
   return {
-    labels: props.trendData.map((d) => d.date),
+    labels,
     datasets: [
       {
-        label: 'Input',
+        label: t('usage.trend.tokens.input'),
         data: props.trendData.map((d) => d.input_tokens),
         borderColor: chartColors.value.input,
         backgroundColor: `${chartColors.value.input}20`,
         fill: true,
-        tension: 0.3
+        tension: 0.3,
       },
       {
-        label: 'Output',
+        label: t('usage.trend.tokens.output'),
         data: props.trendData.map((d) => d.output_tokens),
         borderColor: chartColors.value.output,
         backgroundColor: `${chartColors.value.output}20`,
         fill: true,
-        tension: 0.3
+        tension: 0.3,
       },
       {
-        label: 'Cache Creation',
+        label: t('usage.trend.tokens.cacheCreation'),
         data: props.trendData.map((d) => d.cache_creation_tokens),
         borderColor: chartColors.value.cacheCreation,
         backgroundColor: `${chartColors.value.cacheCreation}20`,
         fill: true,
-        tension: 0.3
+        tension: 0.3,
       },
       {
-        label: 'Cache Read',
+        label: t('usage.trend.tokens.cacheRead'),
         data: props.trendData.map((d) => d.cache_read_tokens),
         borderColor: chartColors.value.cacheRead,
         backgroundColor: `${chartColors.value.cacheRead}20`,
         fill: true,
-        tension: 0.3
+        tension: 0.3,
       },
       {
-        label: 'Cache Hit Rate',
+        label: t('usage.trend.tokens.cacheHitRate'),
         data: props.trendData.map((d) => {
           const totalPromptTokens = d.input_tokens + d.cache_read_tokens + d.cache_creation_tokens
           return totalPromptTokens > 0 ? (d.cache_read_tokens / totalPromptTokens) * 100 : 0
@@ -117,9 +189,9 @@ const chartData = computed(() => {
         borderDash: [5, 5],
         fill: false,
         tension: 0.3,
-        yAxisID: 'yPercent'
-      }
-    ]
+        yAxisID: 'yPercent',
+      },
+    ],
   }
 })
 
@@ -149,13 +221,17 @@ const lineOptions = computed(() => ({
           if (context.dataset.yAxisID === 'yPercent') {
             return `${context.dataset.label}: ${context.raw.toFixed(1)}%`
           }
-          return `${context.dataset.label}: ${formatTokens(context.raw)}`
+          return `${context.dataset.label}: ${formatMetricValue(context.raw)}`
         },
         footer: (tooltipItems: any) => {
+          if (props.metric !== 'tokens') return ''
           const dataIndex = tooltipItems[0]?.dataIndex
           if (dataIndex !== undefined && props.trendData[dataIndex]) {
             const data = props.trendData[dataIndex]
-            return `Actual: $${formatCost(data.actual_cost)} | Standard: $${formatCost(data.cost)}`
+            return t('usage.trend.tokens.costFooter', {
+              actual: formatCost(data.actual_cost),
+              standard: formatCost(data.cost),
+            })
           }
           return ''
         }
@@ -183,10 +259,16 @@ const lineOptions = computed(() => ({
         font: {
           size: 10
         },
-        callback: (value: string | number) => formatTokens(Number(value))
-      }
+        callback: (value: string | number) => formatMetricValue(Number(value))
+      },
+      title: {
+        display: true,
+        text: t(`usage.trend.${props.metric}.axis`),
+        color: chartColors.value.text,
+      },
     },
     yPercent: {
+      display: props.metric === 'tokens',
       position: 'right' as const,
       min: 0,
       max: 100,
@@ -203,6 +285,12 @@ const lineOptions = computed(() => ({
     }
   }
 }))
+
+const formatMetricValue = (value: number): string => {
+  if (props.metric === 'actual_cost') return `$${formatCost(value)}`
+  if (props.metric === 'requests') return value.toLocaleString()
+  return formatTokens(value)
+}
 
 const formatTokens = (value: number): string => {
   if (value >= 1_000_000_000) {

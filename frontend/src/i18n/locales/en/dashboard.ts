@@ -37,6 +37,7 @@ export default {
     group: 'Group',
     noGroup: 'No Group',
     requests: 'Requests',
+    metricRequests: 'By Requests',
     tokens: 'Tokens',
     actual: 'Actual',
     standard: 'Standard',
@@ -413,6 +414,56 @@ export default {
     timeRange: 'Time Range',
     exportCsv: 'Export CSV',
     exportExcel: 'Export Excel',
+    metric: {
+      label: 'Metric',
+      tokens: 'Token Usage',
+      requests: 'Requests',
+      actualCost: 'Actual Spend'
+    },
+    trend: {
+      tokens: {
+        title: 'Token Usage Trend',
+        axis: 'Tokens',
+        input: 'Input',
+        output: 'Output',
+        cacheCreation: 'Cache Creation',
+        cacheRead: 'Cache Read',
+        cacheHitRate: 'Cache Hit Rate',
+        costFooter: 'Actual: ${actual} | Standard: ${standard}'
+      },
+      requests: {
+        title: 'Request Trend',
+        axis: 'Requests',
+        series: 'Requests'
+      },
+      actual_cost: {
+        title: 'Actual Spend Trend',
+        axis: 'Actual Spend (USD)',
+        series: 'Actual Spend'
+      }
+    },
+    apiKeyName: 'API Key Name',
+    apiKeyBreakdownTruncated: 'Only part of the API key breakdown is shown. Narrow the time range to see all rows.',
+    export: {
+      menu: 'Export',
+      detail: 'Export Details (CSV)',
+      summary: 'Export Summary',
+      summaryTitle: 'Export Usage Summary',
+      groupSource: 'Group dimension',
+      groupByApiKey: 'Group by API key',
+      truncated: 'The summary is incomplete. Narrow the time range or filters before exporting.',
+      total: 'Total',
+      summarySheet: 'Usage Summary',
+      summaryColumns: {
+        bucket: 'Date/Time',
+        groupName: 'Group Name',
+        apiKey: 'API Key',
+        modelName: 'Model Name',
+        requests: 'Requests',
+        tokens: 'Token Usage',
+        actualCost: 'Spend Amount (USD)'
+      }
+    },
     exportingProgress: 'Exporting data...',
     exportedCount: 'Exported {current}/{total} records',
     estimatedTime: 'Estimated time remaining: {time}',
@@ -1202,8 +1253,13 @@ export default {
     custom: 'Custom',
     startDate: 'Start Date',
     endDate: 'End Date',
+    startDateTime: 'Start Date and Time',
+    endDateTime: 'End Date and Time',
     apply: 'Apply',
-    selectDateRange: 'Select date range'
+    selectDateRange: 'Select date range',
+    selectDateTimeRange: 'Select date and time range',
+    invalidDateRange: 'Enter valid dates with the start on or before the end.',
+    invalidDateTimeRange: 'Enter valid dates and times with the start before the end.'
   },
 
   // Admin

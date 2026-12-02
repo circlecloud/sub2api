@@ -17,7 +17,7 @@
             {{ user.email || `User #${user.user_id}` }}
           </td>
           <td class="py-1 text-right text-gray-500 dark:text-gray-400">
-            {{ user.requests.toLocaleString() }}
+            {{ formatNumber(user.requests) }}
           </td>
           <td class="py-1 text-right text-gray-500 dark:text-gray-400">
             {{ formatTokens(user.total_tokens) }}
@@ -56,18 +56,27 @@ const props = withDefaults(defineProps<{
 
 const showAccountCost = computed(() => props.showAccountCost)
 
-const formatTokens = (value: number): string => {
-  if (value >= 1_000_000_000) return `${(value / 1_000_000_000).toFixed(2)}B`
-  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(2)}M`
-  if (value >= 1_000) return `${(value / 1_000).toFixed(2)}K`
-  return value.toLocaleString()
+const toFiniteNumber = (value: unknown): number => {
+  return typeof value === 'number' && Number.isFinite(value) ? value : 0
 }
 
-const formatCost = (value: number | undefined | null): string => {
-  if (value == null) return '0.0000'
-  if (value >= 1000) return (value / 1000).toFixed(2) + 'K'
-  if (value >= 1) return value.toFixed(2)
-  if (value >= 0.01) return value.toFixed(3)
-  return value.toFixed(4)
+const formatTokens = (value: unknown): string => {
+  const normalized = toFiniteNumber(value)
+  if (normalized >= 1_000_000_000) return `${(normalized / 1_000_000_000).toFixed(2)}B`
+  if (normalized >= 1_000_000) return `${(normalized / 1_000_000).toFixed(2)}M`
+  if (normalized >= 1_000) return `${(normalized / 1_000).toFixed(2)}K`
+  return normalized.toLocaleString()
+}
+
+const formatNumber = (value: unknown): string => {
+  return toFiniteNumber(value).toLocaleString()
+}
+
+const formatCost = (value: unknown): string => {
+  const normalized = toFiniteNumber(value)
+  if (normalized >= 1000) return (normalized / 1000).toFixed(2) + 'K'
+  if (normalized >= 1) return normalized.toFixed(2)
+  if (normalized >= 0.01) return normalized.toFixed(3)
+  return normalized.toFixed(4)
 }
 </script>

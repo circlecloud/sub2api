@@ -96,27 +96,34 @@ func (h *DashboardHandler) getUsageTrendCached(
 	upstreamModelMismatch *bool,
 	adminDisplayCost ...bool,
 ) ([]usagestats.TrendDataPoint, bool, error) {
+	return h.getUsageTrendWithFiltersCached(ctx, startTime, endTime, granularity, usagestats.UsageLogFilters{
+		AdminDisplayCost: len(adminDisplayCost) > 0 && adminDisplayCost[0],
+		UserID:           userID, APIKeyID: apiKeyID, AccountID: accountID, GroupID: groupID,
+		Model: model, RequestType: requestType, Stream: stream, NativeCompactionV2: nativeCompactionV2,
+	})
+}
+
+func (h *DashboardHandler) getUsageTrendWithFiltersCached(ctx context.Context, startTime, endTime time.Time, granularity string, filters usagestats.UsageLogFilters) ([]usagestats.TrendDataPoint, bool, error) {
 	key := mustMarshalDashboardCacheKey(dashboardTrendCacheKey{
+		AdminDisplayCost:      filters.AdminDisplayCost,
+		ExactTimeRange:        filters.ExactTimeRange,
 		StartTime:             startTime.UTC().Format(time.RFC3339),
 		EndTime:               endTime.UTC().Format(time.RFC3339),
 		Granularity:           granularity,
-		UserID:                userID,
-		APIKeyID:              apiKeyID,
-		AccountID:             accountID,
-		GroupID:               groupID,
-		Model:                 model,
-		RequestType:           requestType,
-		Stream:                stream,
-		NativeCompactionV2:    nativeCompactionV2,
-		BillingType:           billingType,
-		UpstreamModelMismatch: upstreamModelMismatch,
+		UserID:                filters.UserID,
+		APIKeyID:              filters.APIKeyID,
+		AccountID:             filters.AccountID,
+		GroupID:               filters.GroupID,
+		Model:                 filters.Model,
+		RequestType:           filters.RequestType,
+		Stream:                filters.Stream,
+		NativeCompactionV2:    filters.NativeCompactionV2,
+		BillingType:           filters.BillingType,
+		SubscriptionGroupID:   filters.SubscriptionGroupID,
+		UpstreamModelMismatch: filters.UpstreamModelMismatch,
 	})
 	entry, hit, err := dashboardTrendCache.GetOrLoad(key, func() (any, error) {
-		return h.dashboardService.GetUsageTrendWithUsageFilters(ctx, startTime, endTime, granularity, usagestats.UsageLogFilters{
-			UserID: userID, APIKeyID: apiKeyID, AccountID: accountID, GroupID: groupID,
-			Model: model, RequestType: requestType, Stream: stream, NativeCompactionV2: nativeCompactionV2, BillingType: billingType,
-			UpstreamModelMismatch: upstreamModelMismatch,
-		})
+		return h.dashboardService.GetUsageTrendWithUsageFilters(ctx, startTime, endTime, granularity, filters)
 	})
 	if err != nil {
 		return nil, hit, err

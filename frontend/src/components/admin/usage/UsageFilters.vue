@@ -478,7 +478,8 @@ const onDocumentClick = (e: MouseEvent) => {
 watch(
   () => props.startDate,
   (value) => {
-    filters.value.start_date = value
+    // Exact query boundaries belong to the parent; only synchronize valid legacy dates.
+    if (/^\d{4}-\d{2}-\d{2}$/.test(value)) filters.value.start_date = value
   },
   { immediate: true }
 )
@@ -486,7 +487,7 @@ watch(
 watch(
   () => props.endDate,
   (value) => {
-    filters.value.end_date = value
+    if (/^\d{4}-\d{2}-\d{2}$/.test(value)) filters.value.end_date = value
   },
   { immediate: true }
 )

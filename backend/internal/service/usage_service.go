@@ -13,8 +13,38 @@ import (
 )
 
 var (
-	ErrUsageLogNotFound = infraerrors.NotFound("USAGE_LOG_NOT_FOUND", "usage log not found")
+	ErrUsageLogNotFound          = infraerrors.NotFound("USAGE_LOG_NOT_FOUND", "usage log not found")
+	ErrUsageSummaryRangeInvalid  = infraerrors.BadRequest("USAGE_SUMMARY_RANGE_INVALID", "start_date must be before end_date")
+	ErrUsageSummaryRangeTooLarge = infraerrors.BadRequest("USAGE_SUMMARY_RANGE_TOO_LARGE", "usage summary date range is too large")
 )
+
+const (
+	userUsageSummaryRowLimit = 10000
+	userUsageAPIKeyRowLimit  = 2000
+)
+
+type UserUsageSummaryResponse struct {
+	Items         []usagestats.UserUsageSummaryRow `json:"items"`
+	Total         usagestats.UserUsageAggregate    `json:"total"`
+	StartDate     string                           `json:"start_date"`
+	EndDate       string                           `json:"end_date"`
+	Timezone      string                           `json:"timezone"`
+	Granularity   string                           `json:"granularity"`
+	GroupByAPIKey bool                             `json:"group_by_api_key"`
+	Truncated     bool                             `json:"truncated"`
+}
+
+type UserUsageAPIKeyBreakdownResponse struct {
+	Items     []usagestats.UserUsageAPIKeyRow `json:"items"`
+	Total     usagestats.UserUsageAggregate   `json:"total"`
+	Truncated bool                            `json:"truncated"`
+}
+
+// UserUsageSummaryRepository is the repository capability required by usage-page aggregations.
+type UserUsageSummaryRepository interface {
+	GetUserUsageSummary(ctx context.Context, timezoneName, granularity string, groupByAPIKey bool, filters usagestats.UsageLogFilters, limit int) ([]usagestats.UserUsageSummaryRow, *usagestats.UserUsageAggregate, bool, error)
+	GetUserUsageAPIKeyBreakdown(ctx context.Context, filters usagestats.UsageLogFilters, limit int) ([]usagestats.UserUsageAPIKeyRow, *usagestats.UserUsageAggregate, bool, error)
+}
 
 // CreateUsageLogRequest 创建使用日志请求
 type CreateUsageLogRequest struct {
@@ -300,6 +330,90 @@ func (s *UsageService) GetDailyStats(ctx context.Context, userID int64, days int
 	}
 
 	return stats, nil
+}
+
+// GetUserUsageSummary returns timezone-local chart rows and an invariant full-range total.
+func (s *UsageService) GetUserUsageSummary(ctx context.Context, userID int64, timezoneName, granularity string, groupByAPIKey bool, filters usagestats.UsageLogFilters) (*UserUsageSummaryResponse, error) {
+	filters.UserID = userID
+	if filters.StartTime == nil || filters.EndTime == nil || !filters.StartTime.Before(*filters.EndTime) {
+		return nil, ErrUsageSummaryRangeInvalid
+	}
+	maxDays := 366
+	if granularity == "hour" {
+		maxDays = 31
+	} else if granularity != "day" {
+		return nil, infraerrors.BadRequest("USAGE_SUMMARY_GRANULARITY_INVALID", "granularity must be day or hour")
+	}
+	if filters.EndTime.After(filters.StartTime.AddDate(0, 0, maxDays)) {
+		return nil, ErrUsageSummaryRangeTooLarge
+	}
+
+	repo, ok := s.usageRepo.(UserUsageSummaryRepository)
+	if !ok {
+		return nil, fmt.Errorf("usage summary repository is not configured")
+	}
+	items, total, truncated, err := repo.GetUserUsageSummary(ctx, timezoneName, granularity, groupByAPIKey, filters, userUsageSummaryRowLimit)
+	if err != nil {
+		return nil, fmt.Errorf("get user usage summary: %w", err)
+	}
+	applyUsageSummaryFallbacks(items)
+	return &UserUsageSummaryResponse{
+		Items:         items,
+		Total:         *total,
+		StartDate:     filters.StartTime.In(filters.StartTime.Location()).Format("2006-01-02"),
+		EndDate:       filters.EndTime.AddDate(0, 0, -1).In(filters.EndTime.Location()).Format("2006-01-02"),
+		Timezone:      timezoneName,
+		Granularity:   granularity,
+		GroupByAPIKey: groupByAPIKey,
+		Truncated:     truncated,
+	}, nil
+}
+
+// GetUserUsageAPIKeyBreakdown expands actual usage-log groups into API-key totals.
+func (s *UsageService) GetUserUsageAPIKeyBreakdown(ctx context.Context, userID int64, filters usagestats.UsageLogFilters) (*UserUsageAPIKeyBreakdownResponse, error) {
+	filters.UserID = userID
+	if filters.StartTime == nil || filters.EndTime == nil || !filters.StartTime.Before(*filters.EndTime) {
+		return nil, ErrUsageSummaryRangeInvalid
+	}
+	if filters.EndTime.After(filters.StartTime.AddDate(0, 0, 366)) {
+		return nil, ErrUsageSummaryRangeTooLarge
+	}
+	repo, ok := s.usageRepo.(UserUsageSummaryRepository)
+	if !ok {
+		return nil, fmt.Errorf("usage summary repository is not configured")
+	}
+	items, total, truncated, err := repo.GetUserUsageAPIKeyBreakdown(ctx, filters, userUsageAPIKeyRowLimit)
+	if err != nil {
+		return nil, fmt.Errorf("get user usage api key breakdown: %w", err)
+	}
+	for i := range items {
+		if items[i].GroupName == "" {
+			items[i].GroupName = usageGroupFallback(items[i].GroupID)
+		}
+		if items[i].APIKeyName == "" {
+			items[i].APIKeyName = fmt.Sprintf("API Key #%d", items[i].APIKeyID)
+		}
+	}
+	return &UserUsageAPIKeyBreakdownResponse{Items: items, Total: *total, Truncated: truncated}, nil
+}
+
+func applyUsageSummaryFallbacks(items []usagestats.UserUsageSummaryRow) {
+	for i := range items {
+		if items[i].GroupName == "" {
+			items[i].GroupName = usageGroupFallback(items[i].GroupID)
+		}
+		if items[i].APIKeyID != nil && items[i].APIKeyName != nil && *items[i].APIKeyName == "" {
+			name := fmt.Sprintf("API Key #%d", *items[i].APIKeyID)
+			items[i].APIKeyName = &name
+		}
+	}
+}
+
+func usageGroupFallback(groupID int64) string {
+	if groupID == 0 {
+		return "Ungrouped"
+	}
+	return fmt.Sprintf("Group #%d", groupID)
 }
 
 // Delete 删除使用日志（管理员功能，谨慎使用）

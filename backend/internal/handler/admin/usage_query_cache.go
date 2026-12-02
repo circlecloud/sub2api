@@ -12,6 +12,7 @@ var usageStatsCache = newSnapshotCache(30 * time.Second)
 
 type usageStatsCacheKeyData struct {
 	AdminDisplayCost      bool   `json:"admin_display_cost"`
+	ExactTimeRange        bool   `json:"exact_time_range"`
 	StartTime             string `json:"start_time"`
 	EndTime               string `json:"end_time"`
 	UserID                int64  `json:"user_id"`
@@ -38,6 +39,7 @@ func usageStatsCacheKey(filters usagestats.UsageLogFilters) string {
 	}
 	return mustMarshalDashboardCacheKey(usageStatsCacheKeyData{
 		AdminDisplayCost:      filters.AdminDisplayCost,
+		ExactTimeRange:        filters.ExactTimeRange,
 		StartTime:             start,
 		EndTime:               end,
 		UserID:                filters.UserID,

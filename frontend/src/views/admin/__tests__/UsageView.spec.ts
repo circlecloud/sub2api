@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
-import { flushPromises, mount } from '@vue/test-utils'
+import { DOMWrapper, flushPromises, mount } from '@vue/test-utils'
 import { defineComponent, ref } from 'vue'
 
 import UsageView from '../UsageView.vue'
@@ -42,6 +42,8 @@ const {
     getSnapshotV2: vi.fn(),
     getById: vi.fn(),
     getModelStats: vi.fn(),
+    getUserBreakdown: vi.fn(),
+    showError: vi.fn(),
     listErrorLogs: vi.fn(),
     routeQuery: {} as Record<string, string>,
     adminUsageList: vi.fn(),
@@ -128,14 +130,15 @@ vi.mock('file-saver', () => ({
 
 vi.mock('@/stores/app', () => ({
   useAppStore: () => ({
-    showError: vi.fn(),
+    showError,
     showWarning: vi.fn(),
     showSuccess: vi.fn(),
     showInfo: vi.fn(),
   }),
 }))
 
-vi.mock('@/utils/format', () => ({
+vi.mock('@/utils/format', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/utils/format')>(),
   formatReasoningEffort: (value: string | null | undefined) => value ?? '-',
 }))
 
@@ -202,6 +205,16 @@ const GroupDistributionChartStub = {
     </div>
   `,
 }
+const TokenUsageTrendStub = {
+  props: ['metric'],
+  emits: ['update:metric'],
+  template: `
+    <div data-test="trend-chart">
+      <span class="metric">{{ metric }}</span>
+      <button class="switch-metric" @click="$emit('update:metric', 'requests')">switch</button>
+    </div>
+  `,
+}
 const PaginationStub = {
   props: ['page', 'total', 'pageSize', 'pageSizeOptions', 'pageSizeStorageKey'],
   template: '<div data-test="usage-pagination" :data-options="(pageSizeOptions || []).join(\',\')"></div>',
@@ -224,15 +237,335 @@ const usageViewStubs = {
   GroupDistributionChart: GroupDistributionChartStub,
 }
 
-const mountRouteFilteredUsageView = () => mount(UsageView, {
+const mountUsageView = (interactivePagination = false) => mount(UsageView, {
+  global: {
+    stubs: { ...usageViewStubs, Pagination: interactivePagination ? false : PaginationStub },
+  },
+})
+
+const mountRouteFilteredUsageView = (realPicker = false) => mount(UsageView, {
+  attachTo: realPicker ? document.body : undefined,
   global: { stubs: {
+    Teleport: realPicker,
     AppLayout: AppLayoutStub, UsageStatsCards: true, UsageFilters: UsageFiltersStub,
     UsageTable: true, UsageExportProgress: true, UsageCleanupDialog: true,
     UserBalanceHistoryModal: true, Pagination: true, Select: true,
-    DateRangePicker: true, Icon: true, TokenUsageTrend: true,
+    DateRangePicker: !realPicker, Icon: true, TokenUsageTrend: true,
     ModelDistributionChart: true, GroupDistributionChart: true,
     EndpointDistributionChart: true, UserTokenRanking: true,
   } },
+})
+
+describe('admin UsageView exact time range', () => {
+  let wrapper: ReturnType<typeof mountUsageView> | undefined
+  const start = '2026-09-01T08:35'
+  const end = '2026-09-01T09:15'
+  const expectedRange = {
+    start_time: new Date(start).toISOString(),
+    end_time: new Date(end).toISOString(),
+    start_date: '2026-09-01',
+    end_date: '2026-09-01',
+  }
+  const state = () => (wrapper!.vm as any).$.setupState
+  const selectRange = async (startDate = start, endDate = end, preset: string | null = null) => {
+    wrapper!.findComponent(DateRangePicker).vm.$emit('change', { startDate, endDate, preset })
+    await flushPromises()
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-09-03T13:27:59.999Z'))
+    Object.keys(routeQuery).forEach(key => delete routeQuery[key])
+    list.mockReset().mockResolvedValue({ items: [], total: 250 })
+    getStats.mockReset().mockResolvedValue({ total_requests: 0 })
+    getModelStats.mockReset().mockResolvedValue({ models: [] })
+    getSnapshotV2.mockReset().mockResolvedValue({ trend: [], groups: [] })
+    getUserBreakdown.mockReset().mockResolvedValue({ users: [] })
+    listErrorLogs.mockReset().mockResolvedValue({ items: [], total: 0 })
+    adminUsageList.mockReset()
+    showError.mockReset()
+    saveAsMock.mockClear()
+  })
+  afterEach(() => {
+    wrapper?.unmount()
+    wrapper = undefined
+    Object.keys(routeQuery).forEach(key => delete routeQuery[key])
+    vi.useRealTimers()
+  })
+
+  it('uses minute-aligned rolling 24 hours by default and restores it on reset', async () => {
+    wrapper = mountRouteFilteredUsageView()
+    vi.advanceTimersByTime(120)
+    await flushPromises()
+    const defaults = { start_time: '2026-09-02T13:27:00.000Z', end_time: '2026-09-03T13:27:00.000Z' }
+    expect(wrapper.findComponent(DateRangePicker).props('showTime')).toBe(true)
+    expect(list.mock.calls[0]![0]).toMatchObject(defaults)
+    expect(getStats).toHaveBeenCalledWith(expect.objectContaining(defaults))
+    expect(getModelStats).toHaveBeenCalledWith(expect.objectContaining(defaults))
+    expect(getSnapshotV2).toHaveBeenCalledWith(expect.objectContaining({ ...defaults, granularity: 'hour' }))
+    await selectRange()
+    state().filters.user_id = 12
+    vi.setSystemTime(new Date('2026-09-03T13:40:45Z'))
+    state().resetFilters()
+    await flushPromises()
+    expect(list.mock.calls.at(-1)![0]).toMatchObject({ start_time: '2026-09-02T13:40:00.000Z', end_time: '2026-09-03T13:40:00.000Z' })
+    expect(list.mock.calls.at(-1)![0].user_id).toBeUndefined()
+    expect(state().granularity).toBe('hour')
+  })
+
+  it('keeps one range through filters, pagination, ordering, statistics, source switches and granularity changes', async () => {
+    wrapper = mountRouteFilteredUsageView()
+    vi.advanceTimersByTime(120)
+    await flushPromises()
+    await selectRange()
+    state().filters.model = 'gpt-5'
+    state().filters.account_id = 7
+    state().applyFilters()
+    state().handlePageChange(3)
+    state().handlePageSizeChange(50)
+    state().handleSort('model', 'asc')
+    state().granularity = 'day'
+    await state().loadChartData()
+    state().modelDistributionSource = 'mapping'
+    state().groupDistributionSource = 'billing'
+    await flushPromises()
+    for (const request of [list.mock.calls.at(-1)![0], getStats.mock.calls.at(-1)![0], getModelStats.mock.calls.at(-1)![0], getSnapshotV2.mock.calls.at(-1)![0]]) {
+      expect(request).toMatchObject({ ...expectedRange, model: 'gpt-5', account_id: 7 })
+      expect(request.start_date).not.toContain('T')
+      expect(request.end_date).not.toContain('T')
+    }
+    expect(state().buildUsageListParams(4, 100, true)).toMatchObject({ ...expectedRange, page: 4, exact_total: true })
+    expect(getSnapshotV2.mock.calls.at(-1)![0].granularity).toBe('day')
+    expect(getModelStats.mock.calls.at(-1)![0].model_source).toBe('mapping')
+  })
+
+  it('uses calendar preset boundaries unchanged and derives the range granularity', async () => {
+    wrapper = mountRouteFilteredUsageView()
+    await selectRange('2026-09-01T00:00', '2026-09-08T00:00', 'last7days')
+    expect(list.mock.calls.at(-1)![0]).toMatchObject({ start_time: new Date('2026-09-01T00:00').toISOString(), end_time: new Date('2026-09-08T00:00').toISOString(), end_date: '2026-09-07' })
+    expect(state().granularity).toBe('day')
+    expect(wrapper.findComponent(UsageCleanupDialog).props('allowDatePrefill')).toBe(false)
+  })
+
+  it('restores legacy inclusive date links as an equivalent half-open local range', async () => {
+    Object.assign(routeQuery, { start_date: '2026-09-01', end_date: '2026-09-02', user_id: '12' })
+    wrapper = mountRouteFilteredUsageView()
+    await flushPromises()
+    expect(list.mock.calls[0]![0]).toMatchObject({ start_time: new Date('2026-09-01T00:00').toISOString(), end_time: new Date('2026-09-03T00:00').toISOString(), start_date: '2026-09-01', end_date: '2026-09-02', user_id: 12 })
+    expect(wrapper.findComponent(DateRangePicker).props()).toMatchObject({ startDate: '2026-09-01T00:00', endDate: '2026-09-03T00:00' })
+    expect(wrapper.findComponent(UsageCleanupDialog).props('allowDatePrefill')).toBe(true)
+  })
+
+  it('restores minute-aligned RFC3339 URL times ahead of legacy dates', async () => {
+    Object.assign(routeQuery, { start_time: '2026-09-01T08:35:00+08:00', end_time: '2026-09-01T09:15:00.000+08:00', start_date: '2020-01-01', end_date: '2020-01-02' })
+    wrapper = mountRouteFilteredUsageView()
+    await flushPromises()
+    expect(list.mock.calls[0]![0]).toMatchObject({ start_time: '2026-09-01T00:35:00.000Z', end_time: '2026-09-01T01:15:00.000Z' })
+    expect(wrapper.findComponent(UsageCleanupDialog).props('allowDatePrefill')).toBe(false)
+  })
+
+  it.each(['start_time', 'end_time'])('rejects non-minute URL boundary %s explicitly without falling back', async (boundary) => {
+    Object.assign(routeQuery, { start_time: '2026-09-01T08:35:00Z', end_time: '2026-09-01T09:15:00Z', start_date: '2026-09-01', end_date: '2026-09-02', [boundary]: boundary === 'start_time' ? '2026-09-01T08:35:12Z' : '2026-09-01T09:15:14Z' })
+    wrapper = mountRouteFilteredUsageView()
+    vi.advanceTimersByTime(120)
+    await flushPromises()
+    expect(list).not.toHaveBeenCalled()
+    expect(getStats).not.toHaveBeenCalled()
+    expect(getSnapshotV2).not.toHaveBeenCalled()
+    expect(showError).toHaveBeenCalledWith('admin.usage.minutePrecisionRequired')
+  })
+
+  it.runIf(Intl.DateTimeFormat().resolvedOptions().timeZone === 'America/New_York').each([
+    { startTime: '2026-11-01T01:30:00-05:00', endTime: '2026-11-01T02:30:00-05:00', index: 1, edited: '2026-11-01T02:45', expectedStart: '2026-11-01T06:30:00.000Z', expectedEnd: '2026-11-01T07:45:00.000Z' },
+    { startTime: '2026-11-01T00:30:00-04:00', endTime: '2026-11-01T01:30:00-05:00', index: 0, edited: '2026-11-01T00:45', expectedStart: '2026-11-01T04:45:00.000Z', expectedEnd: '2026-11-01T06:30:00.000Z' },
+  ])('preserves the unchanged DST instant through real-picker v-model emissions when editing endpoint $index', async ({ startTime, endTime, index, edited, expectedStart, expectedEnd }) => {
+    vi.setSystemTime(new Date('2026-11-02T12:00:00Z'))
+    Object.assign(routeQuery, { start_time: startTime, end_time: endTime })
+    wrapper = mountRouteFilteredUsageView(true)
+    await flushPromises()
+    expect(state().exactRangeDescription).toBe('admin.usage.exactTimeRange')
+    await wrapper.get('.date-picker-trigger').trigger('click')
+    const inputs = document.querySelectorAll<HTMLInputElement>('input[type="datetime-local"]')
+    expect(inputs).toHaveLength(2)
+    await new DOMWrapper(inputs[index]!).setValue(edited)
+    const pickerState = (wrapper.findComponent(DateRangePicker).vm as any).$.setupState
+    expect(index === 0 ? pickerState.localStartDate : pickerState.localEndDate).toBe(edited)
+    const apply = new DOMWrapper(document.querySelector<HTMLButtonElement>('.date-picker-apply')!)
+    expect(apply.attributes('disabled')).toBeUndefined()
+    await apply.trigger('click')
+    await flushPromises()
+    expect(list.mock.calls.at(-1)![0]).toMatchObject({ start_time: expectedStart, end_time: expectedEnd })
+  })
+
+  it.runIf(Intl.DateTimeFormat().resolvedOptions().timeZone === 'America/New_York')('rejects a one-end edit that would reverse known DST instants and restores the applied controls', async () => {
+    Object.assign(routeQuery, { start_time: '2026-11-01T01:30:00-05:00', end_time: '2026-11-01T02:30:00-05:00' })
+    wrapper = mountRouteFilteredUsageView(true)
+    await flushPromises()
+    const calls = list.mock.calls.length
+    await wrapper.get('.date-picker-trigger').trigger('click')
+    await wrapper.findAll('input[type="datetime-local"]')[1]!.setValue('2026-11-01T01:45')
+    await wrapper.get('.date-picker-apply').trigger('click')
+    await flushPromises()
+    expect(list).toHaveBeenCalledTimes(calls)
+    expect(showError).toHaveBeenCalledWith('admin.usage.invalidTimeRange')
+    expect(wrapper.findComponent(DateRangePicker).props()).toMatchObject({ startDate: '2026-11-01T01:30', endDate: '2026-11-01T02:30' })
+  })
+
+  it.runIf(Intl.DateTimeFormat().resolvedOptions().timeZone === 'America/New_York')('keeps real 24 hours when applying defaults and the rolling preset during the repeated DST hour', async () => {
+    vi.setSystemTime(new Date('2026-11-01T01:30:45-05:00'))
+    wrapper = mountRouteFilteredUsageView(true)
+    await flushPromises()
+    const expected = { start_time: '2026-10-31T06:30:00.000Z', end_time: '2026-11-01T06:30:00.000Z' }
+    expect(list.mock.calls[0]![0]).toMatchObject(expected)
+    await wrapper.get('.date-picker-trigger').trigger('click')
+    await new DOMWrapper(document.querySelector<HTMLButtonElement>('.date-picker-apply')!).trigger('click')
+    await flushPromises()
+    expect(list.mock.calls.at(-1)![0]).toMatchObject(expected)
+    await wrapper.get('.date-picker-trigger').trigger('click')
+    const preset = Array.from(document.querySelectorAll<HTMLButtonElement>('.date-picker-preset')).find(button => button.textContent?.trim() === 'dates.last24Hours')!
+    await new DOMWrapper(preset).trigger('click')
+    await new DOMWrapper(document.querySelector<HTMLButtonElement>('.date-picker-apply')!).trigger('click')
+    await flushPromises()
+    expect(list.mock.calls.at(-1)![0]).toMatchObject(expected)
+  })
+
+  it.runIf(Intl.DateTimeFormat().resolvedOptions().timeZone === 'America/New_York')('preserves a known 25-hour URL on unchanged Apply but uses 24 hours after explicitly selecting the preset', async () => {
+    vi.setSystemTime(new Date('2026-11-02T01:30:45-05:00'))
+    Object.assign(routeQuery, { start_time: '2026-11-01T01:30:00-04:00', end_time: '2026-11-02T01:30:00-05:00' })
+    wrapper = mountRouteFilteredUsageView(true)
+    await flushPromises()
+    const original = { start_time: '2026-11-01T05:30:00.000Z', end_time: '2026-11-02T06:30:00.000Z' }
+    expect(list.mock.calls[0]![0]).toMatchObject(original)
+    await wrapper.get('.date-picker-trigger').trigger('click')
+    await wrapper.get('.date-picker-apply').trigger('click')
+    await flushPromises()
+    expect(list.mock.calls.at(-1)![0]).toMatchObject(original)
+    await wrapper.get('.date-picker-trigger').trigger('click')
+    const preset = wrapper.findAll('.date-picker-preset').find(button => button.text() === 'dates.last24Hours')!
+    await preset.trigger('click')
+    await wrapper.get('.date-picker-apply').trigger('click')
+    await flushPromises()
+    expect(list.mock.calls.at(-1)![0]).toMatchObject({ start_time: '2026-11-01T06:30:00.000Z', end_time: '2026-11-02T06:30:00.000Z' })
+  })
+
+  it.runIf(Intl.DateTimeFormat().resolvedOptions().timeZone === 'America/New_York').each([
+    ['2026-11-01T01:50:00-04:00', '2026-11-01T01:10:00-05:00'],
+    ['2026-11-01T01:30:00-04:00', '2026-11-01T01:30:00-05:00'],
+  ])('rejects DST URL ranges that cannot be represented in the minute controls: %s / %s', async (start_time, end_time) => {
+    Object.assign(routeQuery, { start_time, end_time })
+    wrapper = mountRouteFilteredUsageView()
+    await flushPromises()
+    expect(list).not.toHaveBeenCalled()
+    expect(showError).toHaveBeenCalledWith('admin.usage.unrepresentableTimeRange')
+  })
+
+  it('reports incomplete exact URL ranges without falling back to a different query', async () => {
+    Object.assign(routeQuery, { start_time: '2026-09-01T08:35:00Z', start_date: '2026-09-01', end_date: '2026-09-02' })
+    wrapper = mountRouteFilteredUsageView()
+    vi.advanceTimersByTime(120)
+    await flushPromises()
+    expect(list).not.toHaveBeenCalled()
+    expect(getStats).not.toHaveBeenCalled()
+    expect(getSnapshotV2).not.toHaveBeenCalled()
+    expect(showError).toHaveBeenCalledWith('admin.usage.invalidTimeRange')
+    state().resetFilters()
+    await flushPromises()
+    expect(list).toHaveBeenCalledOnce()
+  })
+
+  it('passes exact ranges to real model/group/endpoint drill-down and ranking, including all source modes', async () => {
+    wrapper = mount(UsageView, { global: { stubs: { ...usageViewStubs, ModelDistributionChart: false, GroupDistributionChart: false, EndpointDistributionChart: false, UserTokenRanking: false, Doughnut: true } } })
+    await selectRange()
+    let model = wrapper.findComponent(ModelDistributionChart)
+    const group = wrapper.findComponent(GroupDistributionChart)
+    let endpoint = wrapper.findComponent(EndpointDistributionChart)
+    for (const source of ['requested', 'upstream', 'mapping']) {
+      model.vm.$emit('update:source', source)
+      await flushPromises()
+      model = wrapper.findComponent(ModelDistributionChart)
+      await (model.vm as any).$.setupState.toggleBreakdown('model', `gpt-${source}`)
+      expect(getUserBreakdown).toHaveBeenLastCalledWith(expect.objectContaining({ ...expectedRange, model_source: source }))
+    }
+    for (const source of ['request', 'billing']) {
+      group.vm.$emit('update:source', source)
+      await flushPromises()
+      await (group.vm as any).$.setupState.toggleBreakdown('group', source === 'request' ? 1 : 2)
+      expect(getUserBreakdown).toHaveBeenLastCalledWith(expect.objectContaining({ ...expectedRange, group_source: source }))
+    }
+    for (const source of ['inbound', 'upstream', 'path']) {
+      endpoint.vm.$emit('update:source', source)
+      await flushPromises()
+      endpoint = wrapper.findComponent(EndpointDistributionChart)
+      await (endpoint.vm as any).$.setupState.toggleBreakdown(`/v1/${source}`)
+      expect(getUserBreakdown).toHaveBeenLastCalledWith(expect.objectContaining({ ...expectedRange, endpoint_type: source }))
+    }
+    state().switchTab('ranking')
+    await flushPromises()
+    expect(wrapper.findComponent(UserTokenRanking).exists()).toBe(true)
+    expect(getUserBreakdown).toHaveBeenLastCalledWith(expect.objectContaining({ ...expectedRange, sort_by: 'total_tokens' }))
+    state().switchTab('errors')
+    await flushPromises()
+    expect(listErrorLogs).toHaveBeenLastCalledWith(expect.objectContaining({ start_time: expectedRange.start_time, end_time: expectedRange.end_time }))
+    state().onErrPage(2)
+    state().onErrSort('status_code', 'asc')
+    await flushPromises()
+    expect(listErrorLogs).toHaveBeenLastCalledWith(expect.objectContaining({ start_time: expectedRange.start_time, end_time: expectedRange.end_time, sort_by: 'status_code' }))
+    await selectRange('2026-09-02T08:35', '2026-09-02T09:15')
+    for (const chart of [ModelDistributionChart, GroupDistributionChart, EndpointDistributionChart]) {
+      expect((wrapper.findComponent(chart).vm as any).$.setupState.expandedKey).toBeNull()
+    }
+  })
+
+  it('ignores an old errors response after switching tabs and changing the range', async () => {
+    wrapper = mountRouteFilteredUsageView()
+    await selectRange()
+    let resolveOld!: (value: object) => void
+    listErrorLogs.mockImplementationOnce(() => new Promise(resolve => { resolveOld = resolve }))
+    state().switchTab('errors')
+    await flushPromises()
+    state().switchTab('usage')
+    await selectRange('2026-09-02T08:35', '2026-09-02T09:15')
+    resolveOld({ items: [{ id: 999 }], total: 1 })
+    await flushPromises()
+    expect(state().errRows).toEqual([])
+    expect(state().errTotal).toBe(0)
+    state().switchTab('errors')
+    await flushPromises()
+    expect(listErrorLogs).toHaveBeenLastCalledWith(expect.objectContaining({ start_time: new Date('2026-09-02T08:35').toISOString(), end_time: new Date('2026-09-02T09:15').toISOString() }))
+  })
+
+  it('reports the errors tab 30-day limit without clipping the selected range', async () => {
+    wrapper = mountRouteFilteredUsageView()
+    await selectRange('2026-08-01T08:00', '2026-09-01T08:01')
+    state().switchTab('errors')
+    await flushPromises()
+    expect(listErrorLogs).not.toHaveBeenCalled()
+    expect(showError).toHaveBeenLastCalledWith('admin.usage.errorRangeLimit')
+    expect(state().rangeQuery.end_time).toBe(new Date('2026-09-01T08:01').toISOString())
+  })
+
+  it('freezes the full filter, range and ordering snapshot for all export pages', async () => {
+    wrapper = mountRouteFilteredUsageView()
+    await selectRange()
+    state().filters.model = 'gpt-original'
+    state().filters.account_id = 4
+    let resolveFirst!: (value: object) => void
+    adminUsageList.mockImplementationOnce(() => new Promise(resolve => { resolveFirst = resolve }))
+    adminUsageList.mockResolvedValueOnce({ items: [], total: 101 })
+    const pending = state().exportToExcel()
+    await flushPromises()
+    expect(adminUsageList).toHaveBeenCalledOnce()
+    await selectRange('2026-09-02T10:00', '2026-09-02T11:00')
+    state().filters.model = 'gpt-changed'
+    state().filters.account_id = 5
+    state().sortState.sort_by = 'model'
+    resolveFirst({ items: Array.from({ length: 100 }, () => ({ created_at: '', model: '', total_cost: 0, actual_cost: 0 })), total: 101 })
+    await pending
+    expect(adminUsageList).toHaveBeenCalledTimes(2)
+    for (const [query] of adminUsageList.mock.calls) expect(query).toMatchObject({ ...expectedRange, model: 'gpt-original', account_id: 4, sort_by: 'created_at', sort_order: 'desc', exact_total: true })
+    expect(adminUsageList.mock.calls[1]![0].page).toBe(2)
+    expect(saveAsMock.mock.calls.at(-1)![1]).toContain(expectedRange.start_time.replace(/:/g, '-'))
+  })
 })
 
 describe('admin UsageView route filters', () => {
@@ -459,6 +792,7 @@ describe('admin UsageView distribution metric toggles', () => {
 
   afterEach(() => {
     vi.useRealTimers()
+    delete window.__APP_CONFIG__
   })
 
   it('keeps previous model stats visible during refresh until new data arrives', async () => {
@@ -530,6 +864,23 @@ describe('admin UsageView distribution metric toggles', () => {
     expect(getSnapshotV2).toHaveBeenCalledTimes(1)
   })
 
+  it('keeps the token usage trend metric controlled without refetching chart data', async () => {
+    const wrapper = mountUsageView()
+
+    vi.advanceTimersByTime(120)
+    await flushPromises()
+
+    const trendChart = wrapper.get('[data-test="trend-chart"]')
+    expect(trendChart.get('.metric').text()).toBe('tokens')
+    expect(getSnapshotV2).toHaveBeenCalledTimes(1)
+
+    await trendChart.get('.switch-metric').trigger('click')
+    await flushPromises()
+
+    expect(trendChart.get('.metric').text()).toBe('requests')
+    expect(getSnapshotV2).toHaveBeenCalledTimes(1)
+  })
+
   it('uses safe usage log page size defaults and options', async () => {
     vi.mocked(localStorage.getItem).mockImplementation((key: string) => (
       key === 'table-page-size' ? '1000' : null
@@ -548,6 +899,74 @@ describe('admin UsageView distribution metric toggles', () => {
       expect.any(Object)
     )
     expect(wrapper.getComponent(PaginationStub).props('pageSizeOptions')).toEqual([10, 20, 50, 100])
+  })
+
+  it.each([null, 'invalid', '1000'])('keeps admin usage defaults and legal options for scoped value %s', async (stored) => {
+    window.__APP_CONFIG__ = {
+      table_default_page_size: 1000,
+      table_page_size_options: [1000],
+    } as any
+    vi.mocked(localStorage.getItem).mockImplementation((key: string) => {
+      if (key === 'table-page-size') return '1000'
+      if (key === 'admin-usage-page-size') return stored
+      return null
+    })
+    list.mockResolvedValue({ items: [], total: 120, pages: 6 })
+    const wrapper = mountUsageView()
+    await flushPromises()
+
+    expect(list).toHaveBeenLastCalledWith(expect.objectContaining({ page: 1, page_size: 20 }), expect.anything())
+    expect(wrapper.getComponent(PaginationStub).props('pageSizeOptions')).toEqual([10, 20, 50, 100])
+    expect(wrapper.getComponent(PaginationStub).props('pageSizeStorageKey')).toBe('admin-usage-page-size')
+    expect(localStorage.setItem).not.toHaveBeenCalledWith('table-page-size', expect.anything())
+    wrapper.unmount()
+  })
+
+  it('persists admin usage page size independently and restores it on remount', async () => {
+    window.__APP_CONFIG__ = {
+      table_default_page_size: 1000,
+      table_page_size_options: [1000],
+    } as any
+    const storage = new Map([['table-page-size', '1000'], ['user-usage-page-size', '100']])
+    vi.mocked(localStorage.getItem).mockImplementation((key: string) => storage.get(key) ?? null)
+    vi.mocked(localStorage.setItem).mockImplementation((key: string, value: string) => { storage.set(key, value) })
+    list.mockResolvedValue({ items: [], total: 500, pages: 25 })
+    const wrapper = mountUsageView(true)
+    await flushPromises()
+    const state = (wrapper.vm as any).$.setupState
+    const pagination = wrapper.getComponent(Pagination)
+    expect(list).toHaveBeenLastCalledWith(expect.objectContaining({ page: 1, page_size: 20 }), expect.anything())
+    expect(pagination.props('pageSizeStorageKey')).toBe('admin-usage-page-size')
+    state.pagination.page = 4
+    state.filters = { ...state.filters, group_id: 7, model: 'gpt-5' }
+    list.mockClear()
+    vi.mocked(localStorage.setItem).mockClear()
+
+    pagination.findComponent(Select).vm.$emit('update:modelValue', 50)
+    await flushPromises()
+
+    expect(list).toHaveBeenCalledOnce()
+    expect(list).toHaveBeenLastCalledWith(expect.objectContaining({ page: 1, page_size: 50, group_id: 7, model: 'gpt-5' }), expect.anything())
+    expect(localStorage.setItem).toHaveBeenCalledOnce()
+    expect(localStorage.setItem).toHaveBeenCalledWith('admin-usage-page-size', '50')
+    expect(storage.get('table-page-size')).toBe('1000')
+    expect(storage.get('user-usage-page-size')).toBe('100')
+    state.pagination.page = 3
+    state.applyFilters()
+    await flushPromises()
+    expect(list).toHaveBeenLastCalledWith(expect.objectContaining({ page: 1, page_size: 50, group_id: 7 }), expect.anything())
+    wrapper.unmount()
+
+    storage.set('table-page-size', '20')
+    list.mockClear()
+    const restored = mountUsageView(true)
+    await flushPromises()
+    expect(list).toHaveBeenLastCalledWith(expect.objectContaining({ page: 1, page_size: 50 }), expect.anything())
+    expect(list.mock.calls.at(-1)?.[0].group_id).toBeUndefined()
+    expect(restored.getComponent(Pagination).props('pageSize')).toBe(50)
+    expect(storage.get('table-page-size')).toBe('20')
+    expect(storage.get('user-usage-page-size')).toBe('100')
+    restored.unmount()
   })
 
   it('exports requested and forwarded image quality with usage and account multipliers', async () => {

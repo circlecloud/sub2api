@@ -3,6 +3,8 @@ package admin
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -29,6 +31,64 @@ func NewDashboardHandler(dashboardService *service.DashboardService, aggregation
 		aggregationService: aggregationService,
 		startTime:          time.Now(),
 	}
+}
+
+var preciseUsageTimePattern = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.[0-9]+)?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$`)
+
+// parsePreciseUsageTimeRange takes precedence over legacy date filters, including invalid ones.
+// Whole-second boundaries keep the existing second-resolution query cache keys exact.
+func parsePreciseUsageTimeRange(c *gin.Context) (start, end time.Time, precise bool, err error) {
+	query := c.Request.URL.Query()
+	if !query.Has("start_time") && !query.Has("end_time") {
+		return start, end, false, nil
+	}
+	precise = true
+	if c.Query("start_time") == "" || c.Query("end_time") == "" {
+		return start, end, precise, errors.New("start_time and end_time must both be provided and non-empty")
+	}
+	parse := func(name string) (time.Time, error) {
+		raw := c.Query(name)
+		match := preciseUsageTimePattern.FindStringSubmatch(raw)
+		if match == nil || (match[1] != "" && strings.Trim(match[1][1:], "0") != "") {
+			return time.Time{}, fmt.Errorf("Invalid %s format, use RFC3339 with timezone and whole seconds", name)
+		}
+		value, parseErr := time.Parse(time.RFC3339, raw)
+		if parseErr != nil {
+			return time.Time{}, fmt.Errorf("Invalid %s format, use RFC3339 with timezone and whole seconds", name)
+		}
+		return value.UTC(), nil
+	}
+	if start, err = parse("start_time"); err != nil {
+		return
+	}
+	if end, err = parse("end_time"); err != nil {
+		return
+	}
+	if !start.Before(end) {
+		err = errors.New("start_time must be earlier than end_time")
+	}
+	return
+}
+
+func parseDashboardQueryTimeRange(c *gin.Context) (start, end time.Time, precise bool, err error) {
+	start, end, precise, err = parsePreciseUsageTimeRange(c)
+	if precise || err != nil {
+		return
+	}
+	start, end = parseTimeRange(c)
+	return
+}
+
+func adminTimeRangeMetadata(start, end time.Time, precise bool) gin.H {
+	metadata := gin.H{"start_date": start.Format("2006-01-02")}
+	if precise {
+		metadata["end_date"] = end.Add(-time.Nanosecond).Format("2006-01-02")
+		metadata["start_time"] = start.UTC().Format(time.RFC3339)
+		metadata["end_time"] = end.UTC().Format(time.RFC3339)
+	} else {
+		metadata["end_date"] = end.AddDate(0, 0, -1).Format("2006-01-02")
+	}
+	return metadata
 }
 
 // parseTimeRange parses start_date, end_date query parameters
@@ -292,7 +352,11 @@ func (h *DashboardHandler) GetUsageTrend(c *gin.Context) {
 // GET /api/v1/admin/dashboard/models
 // Query params: start_date, end_date (YYYY-MM-DD), user_id, api_key_id, account_id, group_id, request_type, stream, billing_type
 func (h *DashboardHandler) GetModelStats(c *gin.Context) {
-	startTime, endTime := parseTimeRange(c)
+	startTime, endTime, precise, err := parseDashboardQueryTimeRange(c)
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
 
 	// Parse optional filter params
 	var userID, apiKeyID, accountID, groupID int64
@@ -372,11 +436,9 @@ func (h *DashboardHandler) GetModelStats(c *gin.Context) {
 	}
 	c.Header("X-Snapshot-Cache", cacheStatusValue(hit))
 
-	response.Success(c, gin.H{
-		"models":     stats,
-		"start_date": startTime.Format("2006-01-02"),
-		"end_date":   endTime.Add(-24 * time.Hour).Format("2006-01-02"),
-	})
+	metadata := adminTimeRangeMetadata(startTime, endTime, precise)
+	metadata["models"] = stats
+	response.Success(c, metadata)
 }
 
 // GetGroupStats handles getting group usage statistics
@@ -672,7 +734,11 @@ func (h *DashboardHandler) GetBatchAPIKeysUsage(c *gin.Context) {
 // GET /api/v1/admin/dashboard/user-breakdown
 // Query params: start_date, end_date, timezone, account_id, cost_scope, group_id, model, endpoint, endpoint_type, limit
 func (h *DashboardHandler) GetUserBreakdown(c *gin.Context) {
-	startTime, endTime := parseTimeRange(c)
+	startTime, endTime, precise, err := parseDashboardQueryTimeRange(c)
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
 
 	dim := usagestats.UserBreakdownDimension{}
 	if v := c.Query("group_id"); v != "" {
@@ -762,9 +828,7 @@ func (h *DashboardHandler) GetUserBreakdown(c *gin.Context) {
 		return
 	}
 
-	response.Success(c, gin.H{
-		"users":      stats,
-		"start_date": startTime.Format("2006-01-02"),
-		"end_date":   endTime.Add(-24 * time.Hour).Format("2006-01-02"),
-	})
+	metadata := adminTimeRangeMetadata(startTime, endTime, precise)
+	metadata["users"] = stats
+	response.Success(c, metadata)
 }

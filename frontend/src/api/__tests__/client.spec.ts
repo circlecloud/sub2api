@@ -75,7 +75,10 @@ describe('API Client', () => {
       expect(config.headers.get('Authorization')).toBeFalsy()
     })
 
-    it('GET 请求自动附加 timezone 参数', async () => {
+    it('GET 请求自动附加浏览器 timezone 参数', async () => {
+      vi.spyOn(Intl, 'DateTimeFormat').mockReturnValue({
+        resolvedOptions: () => ({ timeZone: 'Asia/Shanghai' }),
+      } as Intl.DateTimeFormat)
       const adapter = vi.fn().mockResolvedValue({
         status: 200,
         data: { code: 0, data: {} },
@@ -88,7 +91,46 @@ describe('API Client', () => {
       await apiClient.get('/test')
 
       const config = adapter.mock.calls[0][0]
-      expect(config.params).toHaveProperty('timezone')
+      expect(config.params).toEqual({ timezone: 'Asia/Shanghai' })
+    })
+
+    it.each([undefined, null, ''])('GET 请求在 timezone 为 %s 时附加浏览器时区', async (timezone) => {
+      vi.spyOn(Intl, 'DateTimeFormat').mockReturnValue({
+        resolvedOptions: () => ({ timeZone: 'Asia/Shanghai' }),
+      } as Intl.DateTimeFormat)
+      const adapter = vi.fn().mockResolvedValue({
+        status: 200,
+        data: { code: 0, data: {} },
+        headers: {},
+        config: {},
+        statusText: 'OK',
+      })
+      apiClient.defaults.adapter = adapter
+
+      await apiClient.get('/test', { params: { timezone, page: 2 } })
+
+      expect(adapter.mock.calls[0][0].params).toEqual({
+        timezone: 'Asia/Shanghai',
+        page: 2,
+      })
+    })
+
+    it.each(['America/New_York', '  '])('GET 请求原样保留非空显式 timezone 参数 %s', async (timezone) => {
+      const adapter = vi.fn().mockResolvedValue({
+        status: 200,
+        data: { code: 0, data: {} },
+        headers: {},
+        config: {},
+        statusText: 'OK',
+      })
+      apiClient.defaults.adapter = adapter
+
+      await apiClient.get('/test', { params: { timezone, page: 2 } })
+
+      expect(adapter.mock.calls[0][0].params).toEqual({
+        timezone,
+        page: 2,
+      })
     })
 
     it('POST 请求不附加 timezone 参数', async () => {

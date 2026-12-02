@@ -81,6 +81,9 @@ export interface CreateUsageCleanupTaskRequest {
 }
 
 export interface AdminUsageQueryParams extends UsageQueryParams {
+  /** Paired RFC3339 boundaries; the end is exclusive and overrides date filters. */
+  start_time?: string
+  end_time?: string
   user_id?: number
   exact_total?: boolean
   billing_mode?: string
@@ -129,6 +132,8 @@ export async function getStats(params: {
   period?: string
   start_date?: string
   end_date?: string
+  start_time?: string
+  end_time?: string
   timezone?: string
   nocache?: number
 }): Promise<AdminUsageStatsResponse> {
