@@ -269,17 +269,18 @@ export default {
         provider: '验证服务商',
         providerTurnstile: 'Cloudflare Turnstile',
         providerTencent: '腾讯天御验证码',
-        providerAliyun: '阿里云验证码 2.0'
+        providerAliyun: '阿里云验证码 2.0',
+        providerGeetest: 'GeeTest v4'
       },
       tencentCaptcha: {
         title: '腾讯天御验证码',
         description: '为登录、注册及第三方登录创建账号流程提供滑动验证码保护',
         enable: '启用腾讯天御验证码',
-        enableHint: '启用后将在所有原 Turnstile 场景使用腾讯滑动验证码',
+        enableHint: '启用后将在所有人机验证场景使用腾讯滑动验证码',
         keepExisting: '留空以保留当前值',
         configured: '已配置，留空不会覆盖。',
         required: '启用前必须填写此项。',
-        mutualExclusion: '腾讯天御验证码与 Cloudflare Turnstile、阿里云验证码互斥，开启其中一个会自动关闭其它。',
+        mutualExclusion: '各人机验证服务商互斥，选择其中一个会自动关闭其它服务商。',
         region: '服务站点',
         regionCn: '中国站',
         regionIntl: '国际站',
@@ -312,6 +313,20 @@ export default {
         regionCn: '中国内地',
         regionSgp: '新加坡',
         regionHint: '决定前端脚本接入区域与服务端接入点，需与阿里云验证码实例所属地域一致'
+      },
+      geetest: {
+        title: 'GeeTest v4',
+        description: '登录、注册与验证码流程的机器人防护',
+        enable: '启用 GeeTest',
+        enableHint: '在公开认证页面使用 GeeTest v4',
+        captchaId: 'Captcha ID',
+        captchaKey: 'Captcha Key',
+        captchaIdHint: '从 GeeTest 控制台获取',
+        geetestDashboard: 'GeeTest 控制台',
+        captchaKeyHint: '服务端签名密钥（请保密）',
+        captchaKeyConfiguredHint: 'Captcha Key 已配置，留空以保留当前值。',
+        popupOnSubmit: '提交时弹窗验证',
+        popupOnSubmitHint: '启用后，登录、注册、找回密码等操作会先弹出 GeeTest 验证，通过后再继续提交。'
       },
       apiKeyAcl: {
         title: 'API Key IP 访问控制',

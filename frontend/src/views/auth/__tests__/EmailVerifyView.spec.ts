@@ -2,6 +2,7 @@ import { defineComponent, h } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import EmailVerifyView from '@/views/auth/EmailVerifyView.vue'
+import { storeOAuthAffiliateCode } from '@/utils/oauthAffiliate'
 
 const {
   pushMock,
@@ -169,7 +170,7 @@ describe('EmailVerifyView', () => {
         stubs: {
           AuthLayout: { template: '<div><slot /><slot name="footer" /></div>' },
           Icon: true,
-          TurnstileWidget: CaptchaChallengeStub,
+          CaptchaChallenge: CaptchaChallengeStub,
           transition: false,
         },
       },
@@ -216,7 +217,7 @@ describe('EmailVerifyView', () => {
         stubs: {
           AuthLayout: { template: '<div><slot /><slot name="footer" /></div>' },
           Icon: true,
-          TurnstileWidget: true,
+          CaptchaChallenge: true,
           transition: false,
         },
       },
@@ -253,7 +254,7 @@ describe('EmailVerifyView', () => {
         stubs: {
           AuthLayout: { template: '<div><slot /><slot name="footer" /></div>' },
           Icon: true,
-          TurnstileWidget: {
+          CaptchaChallenge: {
             template: '<button data-testid="resend-captcha" @click="$emit(\'verify\', \'fresh-proof\')">verify</button>',
           },
           transition: false,
@@ -295,7 +296,7 @@ describe('EmailVerifyView', () => {
         stubs: {
           AuthLayout: { template: '<div><slot /><slot name="footer" /></div>' },
           Icon: true,
-          TurnstileWidget: true,
+          CaptchaChallenge: true,
           transition: false,
         },
       },
@@ -484,7 +485,7 @@ describe('EmailVerifyView', () => {
         stubs: {
           AuthLayout: { template: '<div><slot /><slot name="footer" /></div>' },
           Icon: true,
-          TurnstileWidget: true,
+          CaptchaChallenge: true,
           transition: false,
         },
       },
@@ -531,7 +532,7 @@ describe('EmailVerifyView', () => {
         stubs: {
           AuthLayout: { template: '<div><slot /><slot name="footer" /></div>' },
           Icon: true,
-          TurnstileWidget: true,
+          CaptchaChallenge: true,
           transition: false,
         },
       },
@@ -556,6 +557,7 @@ describe('EmailVerifyView', () => {
       provider: 'wechat',
       redirect: '/profile',
     }
+    storeOAuthAffiliateCode('AFF123')
     sessionStorage.setItem(
       'register_data',
       JSON.stringify({
@@ -578,7 +580,7 @@ describe('EmailVerifyView', () => {
         stubs: {
           AuthLayout: { template: '<div><slot /><slot name="footer" /></div>' },
           Icon: true,
-          TurnstileWidget: true,
+          CaptchaChallenge: true,
           transition: false,
         },
       },
@@ -642,7 +644,7 @@ describe('EmailVerifyView', () => {
         stubs: {
           AuthLayout: { template: '<div><slot /><slot name="footer" /></div>' },
           Icon: true,
-          TurnstileWidget: {
+          CaptchaChallenge: {
             template: '<button data-testid="create-turnstile" @click="$emit(\'verify\', \'create-token\')">verify</button>',
             methods: {
               reset: createTurnstileResetMock,
@@ -707,7 +709,7 @@ describe('EmailVerifyView', () => {
         stubs: {
           AuthLayout: { template: '<div><slot /><slot name="footer" /></div>' },
           Icon: true,
-          TurnstileWidget: {
+          CaptchaChallenge: {
             template: '<button data-testid="create-turnstile" @click="$emit(\'verify\', \'create-token\')">verify</button>',
             methods: {
               reset: createTurnstileResetMock,
@@ -771,7 +773,7 @@ describe('EmailVerifyView', () => {
         stubs: {
           AuthLayout: { template: '<div><slot /><slot name="footer" /></div>' },
           Icon: true,
-          TurnstileWidget: true,
+          CaptchaChallenge: true,
           transition: false,
         },
       },
@@ -817,7 +819,7 @@ describe('EmailVerifyView', () => {
         stubs: {
           AuthLayout: { template: '<div><slot /><slot name="footer" /></div>' },
           Icon: true,
-          TurnstileWidget: true,
+          CaptchaChallenge: true,
           transition: false,
         },
       },
@@ -867,7 +869,7 @@ describe('EmailVerifyView', () => {
         stubs: {
           AuthLayout: { template: '<div><slot /><slot name="footer" /></div>' },
           Icon: true,
-          TurnstileWidget: {
+          CaptchaChallenge: {
             template: '<span />',
             methods: {
               reset: createTurnstileResetMock,
@@ -895,8 +897,9 @@ describe('EmailVerifyView', () => {
     expect(registerMock).toHaveBeenCalledWith(expect.objectContaining({
       email: 'normal@example.com',
       verify_code: '654321',
-      tencent_captcha_ticket: undefined,
-      tencent_captcha_randstr: undefined,
     }))
+    const registrationPayload = registerMock.mock.calls[0]?.[0]
+    expect(registrationPayload).not.toHaveProperty('tencent_captcha_ticket')
+    expect(registrationPayload).not.toHaveProperty('tencent_captcha_randstr')
   })
 })

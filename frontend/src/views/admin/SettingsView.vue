@@ -2038,7 +2038,7 @@
                     {{ t("admin.settings.captcha.provider") }}
                   </label>
                   <div
-                    class="grid grid-cols-3 gap-2 rounded-lg bg-gray-100 p-1 dark:bg-dark-700"
+                    class="grid grid-cols-2 gap-2 rounded-lg bg-gray-100 p-1 dark:bg-dark-700 sm:grid-cols-4"
                   >
                     <button
                       type="button"
@@ -2078,6 +2078,19 @@
                       @click="selectCaptchaProvider('aliyun')"
                     >
                       {{ t("admin.settings.captcha.providerAliyun") }}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="captcha-provider-geetest"
+                      class="inline-flex items-center justify-center gap-2 rounded-md px-3 py-2 text-sm font-medium transition"
+                      :class="
+                        captchaProviderSelection === 'geetest'
+                          ? 'bg-white text-primary-700 shadow-sm dark:bg-dark-800 dark:text-primary-300'
+                          : 'text-gray-600 hover:text-gray-900 dark:text-dark-300 dark:hover:text-white'
+                      "
+                      @click="selectCaptchaProvider('geetest')"
+                    >
+                      {{ t("admin.settings.captcha.providerGeetest") }}
                     </button>
                   </div>
                 </div>
@@ -2283,7 +2296,10 @@
                 </div>
 
                 <!-- Aliyun Captcha 2.0 fields -->
-                <div v-else class="grid grid-cols-1 gap-6">
+                <div
+                  v-else-if="captchaProviderSelection === 'aliyun'"
+                  class="grid grid-cols-1 gap-6"
+                >
                   <div class="grid grid-cols-1 gap-6 sm:grid-cols-2">
                     <div>
                       <label
@@ -2394,6 +2410,65 @@
                           : t("admin.settings.aliyunCaptcha.accessKeySecretHint")
                       }}
                     </p>
+                  </div>
+                </div>
+
+                <!-- GeeTest v4 fields -->
+                <div v-else class="grid grid-cols-1 gap-6">
+                  <div>
+                    <label
+                      class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300"
+                    >
+                      {{ t("admin.settings.geetest.captchaId") }}
+                    </label>
+                    <input
+                      v-model="form.geetest_captcha_id"
+                      type="text"
+                      class="input font-mono text-sm"
+                      placeholder="7881246ba509f7e3c5385b792cb1d03c"
+                    />
+                    <p class="mt-1.5 text-xs text-gray-500 dark:text-gray-400">
+                      {{ t("admin.settings.geetest.captchaIdHint") }}
+                      <a
+                        href="https://auth.geetest.com/"
+                        target="_blank"
+                        class="text-primary-600 hover:text-primary-500"
+                        >{{ t("admin.settings.geetest.geetestDashboard") }}</a
+                      >
+                    </p>
+                  </div>
+                  <div>
+                    <label
+                      class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300"
+                    >
+                      {{ t("admin.settings.geetest.captchaKey") }}
+                    </label>
+                    <input
+                      v-model="form.geetest_captcha_key"
+                      type="password"
+                      class="input font-mono text-sm"
+                      placeholder="********"
+                    />
+                    <p class="mt-1.5 text-xs text-gray-500 dark:text-gray-400">
+                      {{
+                        form.geetest_captcha_key_configured
+                          ? t("admin.settings.geetest.captchaKeyConfiguredHint")
+                          : t("admin.settings.geetest.captchaKeyHint")
+                      }}
+                    </p>
+                  </div>
+                  <div
+                    class="flex items-center justify-between rounded-xl border border-gray-200 px-4 py-3 dark:border-dark-600"
+                  >
+                    <div class="pr-4">
+                      <label class="font-medium text-gray-900 dark:text-white">{{
+                        t("admin.settings.geetest.popupOnSubmit")
+                      }}</label>
+                      <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
+                        {{ t("admin.settings.geetest.popupOnSubmitHint") }}
+                      </p>
+                    </div>
+                    <Toggle v-model="form.geetest_popup_on_submit" />
                   </div>
                 </div>
               </div>
@@ -9694,6 +9769,7 @@ type SettingsForm = Omit<
   tencent_captcha_cloud_secret_id: string;
   tencent_captcha_cloud_secret_key: string;
   aliyun_captcha_access_key_secret: string;
+  geetest_captcha_key: string;
   linuxdo_connect_client_secret: string;
   dingtalk_connect_client_secret: string;
   wechat_connect_app_secret: string;
@@ -9861,6 +9937,12 @@ const form = reactive<SettingsForm>({
   aliyun_captcha_region: "cn",
   api_key_acl_trust_forwarded_ip: true,
   forwarded_client_ip_headers: [],
+  // GeeTest
+  geetest_enabled: false,
+  geetest_captcha_id: "",
+  geetest_captcha_key: "",
+  geetest_captcha_key_configured: false,
+  geetest_popup_on_submit: false,
   // LinuxDo Connect OAuth 登录
   linuxdo_connect_enabled: false,
   linuxdo_connect_client_id: "",
@@ -10038,9 +10120,9 @@ const form = reactive<SettingsForm>({
   allow_user_view_error_requests: false,
 });
 
-// 人机验证 UI 状态：单卡片「总开关 + 服务商单选」，落库仍是三个独立
-// enabled 键（与上游一致），由下面的映射保证同一时间至多一家启用。
-type CaptchaProviderSelection = "turnstile" | "tencent" | "aliyun";
+// 人机验证 UI 状态：单卡片「总开关 + 服务商单选」，落库仍使用各服务商
+// enabled 键，由下面的映射保证同一时间至多一家启用。
+type CaptchaProviderSelection = "turnstile" | "tencent" | "aliyun" | "geetest";
 
 const captchaProviderSelection = ref<CaptchaProviderSelection>("turnstile");
 
@@ -10048,6 +10130,7 @@ function applyCaptchaSelection(provider: CaptchaProviderSelection | null): void 
   form.turnstile_enabled = provider === "turnstile";
   form.tencent_captcha_enabled = provider === "tencent";
   form.aliyun_captcha_enabled = provider === "aliyun";
+  form.geetest_enabled = provider === "geetest";
 }
 
 // Keep the settings API representation as user IDs; the selector displays emails.
@@ -10067,7 +10150,8 @@ const captchaMasterEnabled = computed({
   get: () =>
     form.turnstile_enabled ||
     form.tencent_captcha_enabled ||
-    form.aliyun_captcha_enabled,
+    form.aliyun_captcha_enabled ||
+    form.geetest_enabled,
   set: (enabled: boolean) =>
     applyCaptchaSelection(enabled ? captchaProviderSelection.value : null),
 });
@@ -10094,7 +10178,9 @@ const tencentCaptchaLinks = computed(() =>
 );
 
 function syncCaptchaProviderSelection(): void {
-  if (form.tencent_captcha_enabled) {
+  if (form.geetest_enabled) {
+    captchaProviderSelection.value = "geetest";
+  } else if (form.tencent_captcha_enabled) {
     captchaProviderSelection.value = "tencent";
   } else if (form.aliyun_captcha_enabled) {
     captchaProviderSelection.value = "aliyun";
@@ -11106,6 +11192,7 @@ async function loadSettings() {
     form.tencent_captcha_cloud_secret_id = "";
     form.tencent_captcha_cloud_secret_key = "";
     form.aliyun_captcha_access_key_secret = "";
+    form.geetest_captcha_key = "";
     form.linuxdo_connect_client_secret = "";
     form.dingtalk_connect_client_secret = "";
     form.github_oauth_client_secret = "";
@@ -11523,6 +11610,10 @@ async function saveSettings() {
       aliyun_captcha_region: form.aliyun_captcha_region,
       api_key_acl_trust_forwarded_ip: form.api_key_acl_trust_forwarded_ip,
       forwarded_client_ip_headers: form.forwarded_client_ip_headers,
+      geetest_enabled: form.geetest_enabled,
+      geetest_captcha_id: form.geetest_captcha_id,
+      geetest_captcha_key: form.geetest_captcha_key || undefined,
+      geetest_popup_on_submit: form.geetest_popup_on_submit,
       linuxdo_connect_enabled: form.linuxdo_connect_enabled,
       linuxdo_connect_client_id: form.linuxdo_connect_client_id,
       linuxdo_connect_client_secret:
@@ -11844,6 +11935,7 @@ async function saveSettings() {
     smtpPasswordManuallyEdited.value = false;
     form.turnstile_secret_key = "";
     form.aliyun_captcha_access_key_secret = "";
+    form.geetest_captcha_key = "";
     form.linuxdo_connect_client_secret = "";
     form.dingtalk_connect_client_secret = "";
     form.github_oauth_client_secret = "";

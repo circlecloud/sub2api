@@ -51,6 +51,7 @@ type RegisterRequest struct {
 	Email                 string `json:"email" binding:"required,email"`
 	Password              string `json:"password" binding:"required,min=6"`
 	VerifyCode            string `json:"verify_code"`
+	CaptchaToken          string `json:"captcha_token"`
 	TurnstileToken        string `json:"turnstile_token"`
 	TencentCaptchaTicket  string `json:"tencent_captcha_ticket"`
 	TencentCaptchaRandstr string `json:"tencent_captcha_randstr"`
@@ -62,6 +63,7 @@ type RegisterRequest struct {
 // SendVerifyCodeRequest 发送验证码请求
 type SendVerifyCodeRequest struct {
 	Email                 string `json:"email" binding:"required,email"`
+	CaptchaToken          string `json:"captcha_token"`
 	TurnstileToken        string `json:"turnstile_token"`
 	TencentCaptchaTicket  string `json:"tencent_captcha_ticket"`
 	TencentCaptchaRandstr string `json:"tencent_captcha_randstr"`
@@ -77,14 +79,16 @@ type SendVerifyCodeResponse struct {
 type LoginRequest struct {
 	Email                 string `json:"email" binding:"required,email"`
 	Password              string `json:"password" binding:"required"`
+	CaptchaToken          string `json:"captcha_token"`
 	TurnstileToken        string `json:"turnstile_token"`
 	TencentCaptchaTicket  string `json:"tencent_captcha_ticket"`
 	TencentCaptchaRandstr string `json:"tencent_captcha_randstr"`
 }
 
-func captchaProof(turnstileToken, tencentTicket, tencentRandstr string) service.CaptchaProof {
+func captchaProof(captchaToken, turnstileToken, tencentTicket, tencentRandstr string) service.CaptchaProof {
 	return service.CaptchaProof{
-		TurnstileToken: turnstileToken,
+		CaptchaToken:   resolveCaptchaToken(captchaToken, turnstileToken),
+		TurnstileToken: strings.TrimSpace(turnstileToken),
 		TencentTicket:  tencentTicket,
 		TencentRandstr: tencentRandstr,
 	}
@@ -107,6 +111,31 @@ func ensureLoginUserActive(user *service.User) error {
 		return service.ErrUserNotActive
 	}
 	return nil
+}
+
+func resolveCaptchaToken(primary, legacy string) string {
+	if strings.TrimSpace(primary) != "" {
+		return strings.TrimSpace(primary)
+	}
+	return strings.TrimSpace(legacy)
+}
+
+// VerifyCaptcha exposes the existing AuthService captcha verification path for frontend access verification.
+func (h *AuthHandler) VerifyCaptcha(ctx context.Context, token string, remoteIP string) error {
+	return h.VerifyCaptchaProof(ctx, token, "", "", remoteIP)
+}
+
+// VerifyCaptchaProof exposes provider-specific captcha proof fields for frontend access verification.
+func (h *AuthHandler) VerifyCaptchaProof(ctx context.Context, token, tencentTicket, tencentRandstr, remoteIP string) error {
+	if h == nil || h.authService == nil {
+		return service.ErrTurnstileNotConfigured
+	}
+	return h.authService.VerifyCaptcha(ctx, service.CaptchaProof{
+		CaptchaToken:   token,
+		TurnstileToken: token,
+		TencentTicket:  tencentTicket,
+		TencentRandstr: tencentRandstr,
+	}, remoteIP)
 }
 
 // respondWithTokenPair 生成 Token 对并返回认证响应
@@ -183,8 +212,8 @@ func (h *AuthHandler) Register(c *gin.Context) {
 		return
 	}
 
-	// 验证当前启用的验证码（邮箱验证码注册场景避免重复校验一次性票据）
-	proof := captchaProof(req.TurnstileToken, req.TencentCaptchaTicket, req.TencentCaptchaRandstr)
+	// 验证当前启用的验证码（邮箱验证码注册场景避免重复校验一次性票据）。
+	proof := captchaProof(req.CaptchaToken, req.TurnstileToken, req.TencentCaptchaTicket, req.TencentCaptchaRandstr)
 	if err := h.authService.VerifyCaptchaForRegister(c.Request.Context(), proof, ip.GetClientIP(c), req.VerifyCode); err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -216,7 +245,7 @@ func (h *AuthHandler) SendVerifyCode(c *gin.Context) {
 		return
 	}
 
-	proof := captchaProof(req.TurnstileToken, req.TencentCaptchaTicket, req.TencentCaptchaRandstr)
+	proof := captchaProof(req.CaptchaToken, req.TurnstileToken, req.TencentCaptchaTicket, req.TencentCaptchaRandstr)
 	if err := h.authService.VerifyCaptcha(c.Request.Context(), proof, ip.GetClientIP(c)); err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -243,7 +272,7 @@ func (h *AuthHandler) Login(c *gin.Context) {
 		return
 	}
 
-	proof := captchaProof(req.TurnstileToken, req.TencentCaptchaTicket, req.TencentCaptchaRandstr)
+	proof := captchaProof(req.CaptchaToken, req.TurnstileToken, req.TencentCaptchaTicket, req.TencentCaptchaRandstr)
 	if err := h.authService.VerifyCaptcha(c.Request.Context(), proof, ip.GetClientIP(c)); err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -589,6 +618,7 @@ func (h *AuthHandler) ValidateInvitationCode(c *gin.Context) {
 // ForgotPasswordRequest 忘记密码请求
 type ForgotPasswordRequest struct {
 	Email                 string `json:"email" binding:"required,email"`
+	CaptchaToken          string `json:"captcha_token"`
 	TurnstileToken        string `json:"turnstile_token"`
 	TencentCaptchaTicket  string `json:"tencent_captcha_ticket"`
 	TencentCaptchaRandstr string `json:"tencent_captcha_randstr"`
@@ -608,7 +638,7 @@ func (h *AuthHandler) ForgotPassword(c *gin.Context) {
 		return
 	}
 
-	proof := captchaProof(req.TurnstileToken, req.TencentCaptchaTicket, req.TencentCaptchaRandstr)
+	proof := captchaProof(req.CaptchaToken, req.TurnstileToken, req.TencentCaptchaTicket, req.TencentCaptchaRandstr)
 	if err := h.authService.VerifyCaptcha(c.Request.Context(), proof, ip.GetClientIP(c)); err != nil {
 		response.ErrorFrom(c, err)
 		return

@@ -239,6 +239,13 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 	}
 	updates[SettingKeyForwardedClientIPHeaders] = string(forwardedClientIPHeadersJSON)
 
+	// GeeTest 设置（只有非空才更新密钥）
+	updates[SettingKeyGeetestEnabled] = strconv.FormatBool(settings.GeetestEnabled)
+	updates[SettingKeyGeetestCaptchaID] = settings.GeetestCaptchaID
+	if settings.GeetestCaptchaKey != "" {
+		updates[SettingKeyGeetestCaptchaKey] = settings.GeetestCaptchaKey
+	}
+
 	// LinuxDo Connect OAuth 登录
 	updates[SettingKeyLinuxDoConnectEnabled] = strconv.FormatBool(settings.LinuxDoConnectEnabled)
 	updates[SettingKeyLinuxDoConnectClientID] = settings.LinuxDoConnectClientID

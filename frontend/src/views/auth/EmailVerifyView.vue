@@ -66,11 +66,10 @@
           </div>
         </div>
 
-        <!-- Turnstile Widget for Resend -->
-        <div v-if="actionCaptchaEnabled || (turnstileEnabled && showResendTurnstile)">
-          <TurnstileWidget
-            ref="turnstileRef"
-            :site-key="turnstileSiteKey"
+        <!-- Unified Captcha Challenge for Resend -->
+        <div v-if="shouldRenderResendCaptcha">
+          <CaptchaChallenge
+            ref="captchaRef"
             :turnstile-enabled="turnstileEnabled"
             :turnstile-site-key="turnstileSiteKey"
             :tencent-enabled="tencentCaptchaEnabled"
@@ -80,16 +79,19 @@
             :aliyun-scene-id="aliyunCaptchaSceneId"
             :aliyun-prefix="aliyunCaptchaPrefix"
             :aliyun-region="aliyunCaptchaRegion"
-            @verify="onTurnstileVerify"
-            @expire="onTurnstileExpire"
-            @error="onTurnstileError"
+            :geetest-enabled="geetestEnabled"
+            :geetest-captcha-id="geetestCaptchaId"
+            :geetest-popup-on-submit="geetestPopupOnSubmit"
+            geetest-bind-element="#email-verify-resend-button"
+            @verify="onCaptchaVerify"
+            @expire="onCaptchaExpire"
+            @error="onCaptchaError"
           />
         </div>
 
         <div v-if="pendingOAuthCreateCaptchaEnabled" class="space-y-2">
-          <TurnstileWidget
-            ref="createAccountTurnstileRef"
-            :site-key="turnstileSiteKey"
+          <CaptchaChallenge
+            ref="createAccountCaptchaRef"
             :turnstile-enabled="turnstileEnabled"
             :turnstile-site-key="turnstileSiteKey"
             :tencent-enabled="tencentCaptchaEnabled"
@@ -99,16 +101,21 @@
             :aliyun-scene-id="aliyunCaptchaSceneId"
             :aliyun-prefix="aliyunCaptchaPrefix"
             :aliyun-region="aliyunCaptchaRegion"
-            @verify="onCreateAccountTurnstileVerify"
-            @expire="onCreateAccountTurnstileExpire"
-            @error="onCreateAccountTurnstileError"
+            :geetest-enabled="geetestEnabled"
+            :geetest-captcha-id="geetestCaptchaId"
+            :geetest-popup-on-submit="geetestPopupOnSubmit"
+            geetest-bind-element="#email-verify-submit-button"
+            @verify="onCreateAccountCaptchaVerify"
+            @expire="onCreateAccountCaptchaExpire"
+            @error="onCreateAccountCaptchaError"
           />
         </div>
 
         <!-- Submit Button -->
         <button
+          id="email-verify-submit-button"
           type="submit"
-          :disabled="isLoading || !verifyCode || (pendingOAuthCreateTurnstileRequired && !createAccountTurnstileToken)"
+          :disabled="isLoading || !verifyCode || pendingOAuthCreateCaptchaTokenRequired"
           class="btn btn-primary w-full"
         >
           <svg
@@ -147,15 +154,14 @@
           </button>
           <button
             v-else
+            id="email-verify-resend-button"
             type="button"
             @click="handleResendCode"
-            :disabled="
-              isSendingCode || (turnstileEnabled && showResendTurnstile && !resendTurnstileToken)
-            "
+            :disabled="isSendingCode || resendCaptchaTokenRequiredBeforeSend"
             class="text-sm text-primary-600 transition-colors hover:text-primary-500 disabled:cursor-not-allowed disabled:opacity-50 dark:text-primary-400 dark:hover:text-primary-300"
           >
             <span v-if="isSendingCode">{{ t('auth.sendingCode') }}</span>
-            <span v-else-if="captchaEnabled && !showResendTurnstile">
+            <span v-else-if="captchaEnabled && !showResendCaptcha">
               {{ t('auth.clickToResend') }}
             </span>
             <span v-else>{{ t('auth.resendCode') }}</span>
@@ -183,7 +189,7 @@ import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { AuthLayout } from '@/components/layout'
 import Icon from '@/components/icons/Icon.vue'
-import TurnstileWidget from '@/components/CaptchaChallenge.vue'
+import CaptchaChallenge from '@/components/CaptchaChallenge.vue'
 import { useAuthStore, useAppStore } from '@/stores'
 import {
   persistOAuthTokenContext,
@@ -204,6 +210,7 @@ import {
 import {
   clearAllAffiliateReferralCodes,
   loadAffiliateReferralCode,
+  loadOAuthAffiliateCode,
   oauthAffiliatePayload
 } from '@/utils/oauthAffiliate'
 
@@ -245,8 +252,8 @@ type PendingOAuthCreateAccountResponse = {
 
 const email = ref<string>('')
 const password = ref<string>('')
-const initialTurnstileToken = ref<string>('')
-const initialTencentCaptchaRandstr = ref<string>('')
+const initialCaptchaToken = ref<string>('')
+const initialCaptchaRandstr = ref<string>('')
 const promoCode = ref<string>('')
 const invitationCode = ref<string>('')
 const affCode = ref<string>('')
@@ -270,34 +277,47 @@ const aliyunCaptchaEnabled = ref<boolean>(false)
 const aliyunCaptchaSceneId = ref<string>('')
 const aliyunCaptchaPrefix = ref<string>('')
 const aliyunCaptchaRegion = ref<string>('cn')
+const geetestEnabled = ref<boolean>(false)
+const geetestCaptchaId = ref<string>('')
+const geetestPopupOnSubmit = ref<boolean>(false)
 const siteName = ref<string>('Sub2API')
 const registrationEmailSuffixWhitelist = ref<string[]>([])
 // 域名限量注册开关：开启时非白名单域名可注册 1 个账户（由后端判定），前端不做白名单预检。
 const emailDomainQuotaEnabled = ref<boolean>(false)
 
-// Turnstile for resend
-const turnstileRef = ref<InstanceType<typeof TurnstileWidget> | null>(null)
-const createAccountTurnstileRef = ref<InstanceType<typeof TurnstileWidget> | null>(null)
-const resendTurnstileToken = ref<string>('')
-const resendTencentCaptchaRandstr = ref<string>('')
-const createAccountTurnstileToken = ref<string>('')
-const createAccountTencentCaptchaRandstr = ref<string>('')
-const showResendTurnstile = ref<boolean>(false)
-const aliyunCaptchaReady = computed(
-  () =>
-    aliyunCaptchaEnabled.value &&
-    Boolean(aliyunCaptchaSceneId.value) &&
-    Boolean(aliyunCaptchaPrefix.value)
-)
-// 动作触发式验证码（腾讯/阿里云）：重发验证码、创建账号时弹窗验证
+type CaptchaProvider = 'turnstile' | 'tencent' | 'aliyun' | 'geetest'
+const captchaProvider = computed<CaptchaProvider | null>(() => {
+  if (geetestEnabled.value && geetestCaptchaId.value) return 'geetest'
+  if (tencentCaptchaEnabled.value && tencentCaptchaAppId.value) return 'tencent'
+  if (aliyunCaptchaEnabled.value && aliyunCaptchaSceneId.value && aliyunCaptchaPrefix.value) {
+    return 'aliyun'
+  }
+  if (turnstileEnabled.value && turnstileSiteKey.value) return 'turnstile'
+  return null
+})
+const captchaEnabled = computed(() => captchaProvider.value !== null)
 const actionCaptchaEnabled = computed(
   () =>
-    (tencentCaptchaEnabled.value && Boolean(tencentCaptchaAppId.value)) ||
-    aliyunCaptchaReady.value
+    captchaProvider.value === 'tencent' ||
+    captchaProvider.value === 'aliyun' ||
+    (captchaProvider.value === 'geetest' && geetestPopupOnSubmit.value)
 )
-const captchaEnabled = computed(
+const captchaRef = ref<InstanceType<typeof CaptchaChallenge> | null>(null)
+const createAccountCaptchaRef = ref<InstanceType<typeof CaptchaChallenge> | null>(null)
+const resendCaptchaToken = ref<string>('')
+const resendCaptchaRandstr = ref<string>('')
+const createAccountCaptchaToken = ref<string>('')
+const createAccountCaptchaRandstr = ref<string>('')
+const showResendCaptcha = ref<boolean>(false)
+const shouldRenderResendCaptcha = computed(
+  () => captchaEnabled.value && (showResendCaptcha.value || actionCaptchaEnabled.value)
+)
+const resendCaptchaTokenRequiredBeforeSend = computed(
   () =>
-    (turnstileEnabled.value && Boolean(turnstileSiteKey.value)) || actionCaptchaEnabled.value
+    captchaEnabled.value &&
+    !actionCaptchaEnabled.value &&
+    showResendCaptcha.value &&
+    !resendCaptchaToken.value
 )
 
 const errors = ref({
@@ -308,11 +328,14 @@ const errors = ref({
 const validationToastMessage = computed(
   () => errors.value.code || errors.value.turnstile || ''
 )
-const pendingOAuthCreateTurnstileRequired = computed(
-  () => isPendingOAuthFlow() && turnstileEnabled.value
-)
 const pendingOAuthCreateCaptchaEnabled = computed(
   () => isPendingOAuthFlow() && captchaEnabled.value
+)
+const pendingOAuthCreateCaptchaTokenRequired = computed(
+  () =>
+    pendingOAuthCreateCaptchaEnabled.value &&
+    !actionCaptchaEnabled.value &&
+    !createAccountCaptchaToken.value
 )
 
 watch(validationToastMessage, (value, previousValue) => {
@@ -333,16 +356,19 @@ onMounted(async () => {
       const registerData = JSON.parse(registerDataStr)
       email.value = registerData.email || ''
       password.value = registerData.password || ''
-      initialTurnstileToken.value =
-        registerData.tencent_captcha_ticket || registerData.turnstile_token || ''
-      initialTencentCaptchaRandstr.value = registerData.tencent_captcha_randstr || ''
+      initialCaptchaToken.value =
+        registerData.captcha_token ||
+        registerData.tencent_captcha_ticket ||
+        registerData.turnstile_token ||
+        ''
+      initialCaptchaRandstr.value = registerData.tencent_captcha_randstr || ''
       promoCode.value = registerData.promo_code || ''
       invitationCode.value = registerData.invitation_code || ''
-      affCode.value = registerData.aff_code || loadAffiliateReferralCode()
       pendingAuthToken.value = registerData.pending_auth_token || activePendingSession?.token || ''
       pendingAuthTokenField.value = registerData.pending_auth_token_field || activePendingSession?.token_field || 'pending_auth_token'
       pendingProvider.value = registerData.pending_provider || activePendingSession?.provider || ''
       pendingRedirect.value = registerData.pending_redirect || activePendingSession?.redirect || ''
+      affCode.value = registerData.aff_code || resolveEmailVerifyAffiliateCode()
       pendingAdoptionDecision.value = registerData.pending_adoption_decision
         ? {
             adoptDisplayName: registerData.pending_adoption_decision.adopt_display_name === true,
@@ -372,6 +398,9 @@ onMounted(async () => {
     aliyunCaptchaSceneId.value = settings.aliyun_captcha_scene_id || ''
     aliyunCaptchaPrefix.value = settings.aliyun_captcha_prefix || ''
     aliyunCaptchaRegion.value = settings.aliyun_captcha_region || 'cn'
+    geetestEnabled.value = settings.geetest_enabled === true
+    geetestCaptchaId.value = settings.geetest_captcha_id || ''
+    geetestPopupOnSubmit.value = settings.geetest_popup_on_submit === true
     siteName.value = settings.site_name || 'Sub2API'
     registrationEmailSuffixWhitelist.value = normalizeRegistrationEmailSuffixWhitelist(
       settings.registration_email_suffix_whitelist || []
@@ -415,74 +444,112 @@ function startCountdown(seconds: number): void {
   }, 1000)
 }
 
-// ==================== Turnstile Handlers ====================
+// ==================== Captcha Handlers ====================
 
-function onTurnstileVerify(token: string, randstr = ''): void {
-  resendTurnstileToken.value = token
-  resendTencentCaptchaRandstr.value = randstr
+function onCaptchaVerify(token: string, randstr = ''): void {
+  resendCaptchaToken.value = token
+  resendCaptchaRandstr.value = randstr
   errors.value.turnstile = ''
 }
 
-function onTurnstileExpire(): void {
-  resendTurnstileToken.value = ''
-  resendTencentCaptchaRandstr.value = ''
+function onCaptchaExpire(): void {
+  resendCaptchaToken.value = ''
+  resendCaptchaRandstr.value = ''
   errors.value.turnstile = t('auth.turnstileExpired')
 }
 
-function onTurnstileError(): void {
-  resendTurnstileToken.value = ''
-  resendTencentCaptchaRandstr.value = ''
+function onCaptchaError(): void {
+  resendCaptchaToken.value = ''
+  resendCaptchaRandstr.value = ''
   errors.value.turnstile = t('auth.turnstileFailed')
 }
 
-function onCreateAccountTurnstileVerify(token: string, randstr = ''): void {
-  createAccountTurnstileToken.value = token
-  createAccountTencentCaptchaRandstr.value = randstr
+function onCreateAccountCaptchaVerify(token: string, randstr = ''): void {
+  createAccountCaptchaToken.value = token
+  createAccountCaptchaRandstr.value = randstr
   errors.value.turnstile = ''
 }
 
-function onCreateAccountTurnstileExpire(): void {
-  createAccountTurnstileToken.value = ''
-  createAccountTencentCaptchaRandstr.value = ''
+function onCreateAccountCaptchaExpire(): void {
+  createAccountCaptchaToken.value = ''
+  createAccountCaptchaRandstr.value = ''
   errors.value.turnstile = t('auth.turnstileExpired')
 }
 
-function onCreateAccountTurnstileError(): void {
-  createAccountTurnstileToken.value = ''
-  createAccountTencentCaptchaRandstr.value = ''
+function onCreateAccountCaptchaError(): void {
+  createAccountCaptchaToken.value = ''
+  createAccountCaptchaRandstr.value = ''
   errors.value.turnstile = t('auth.turnstileFailed')
 }
 
-function resetCreateAccountTurnstile(): void {
-  createAccountTurnstileToken.value = ''
-  createAccountTencentCaptchaRandstr.value = ''
-  createAccountTurnstileRef.value?.reset()
+function resetCreateAccountCaptcha(): void {
+  createAccountCaptchaToken.value = ''
+  createAccountCaptchaRandstr.value = ''
+  createAccountCaptchaRef.value?.reset()
 }
 
-async function acquireResendActionProof(): Promise<boolean> {
-  if (!actionCaptchaEnabled.value) return true
+function buildCaptchaRequestProof(token: string, randstr: string) {
+  if (!token) return {}
+  if (captchaProvider.value === 'geetest') return { captcha_token: token }
+  if (captchaProvider.value === 'tencent') {
+    return {
+      tencent_captcha_ticket: token,
+      tencent_captcha_randstr: randstr
+    }
+  }
+  return { turnstile_token: token }
+}
 
-  const proof = await turnstileRef.value?.verifyAction()
-  if (!proof) return false
-
-  resendTurnstileToken.value = proof.token
-  resendTencentCaptchaRandstr.value = proof.randstr
+async function acquireResendCaptchaProof(): Promise<boolean> {
+  if (!captchaEnabled.value || resendCaptchaToken.value) return true
+  const proof = await captchaRef.value?.verifyAction()
+  if (!proof) {
+    errors.value.turnstile = actionCaptchaEnabled.value
+      ? t('auth.captchaNotReady')
+      : t('auth.completeVerification')
+    return false
+  }
+  resendCaptchaToken.value = proof.token
+  resendCaptchaRandstr.value = proof.randstr
   return true
 }
 
-async function acquireCreateAccountActionProof(): Promise<boolean> {
-  if (!isPendingOAuthFlow() || !actionCaptchaEnabled.value) return true
-
-  const proof = await createAccountTurnstileRef.value?.verifyAction()
-  if (!proof) return false
-
-  createAccountTurnstileToken.value = proof.token
-  createAccountTencentCaptchaRandstr.value = proof.randstr
+async function acquireCreateAccountCaptchaProof(): Promise<boolean> {
+  if (!isPendingOAuthFlow() || !captchaEnabled.value || createAccountCaptchaToken.value) {
+    return true
+  }
+  const proof = await createAccountCaptchaRef.value?.verifyAction()
+  if (!proof) {
+    errors.value.turnstile = actionCaptchaEnabled.value
+      ? t('auth.captchaNotReady')
+      : t('auth.completeVerification')
+    return false
+  }
+  createAccountCaptchaToken.value = proof.token
+  createAccountCaptchaRandstr.value = proof.randstr
   return true
 }
 
 function isPendingOAuthFlow(): boolean {
   return Boolean(pendingProvider.value.trim())
+}
+
+function resolveEmailVerifyAffiliateCode(): string {
+  if (isPendingOAuthFlow()) {
+    return loadOAuthAffiliateCode() || loadAffiliateReferralCode()
+  }
+  return loadAffiliateReferralCode()
+}
+
+function serializePendingAdoptionDecision(): Record<string, boolean> {
+  const payload: Record<string, boolean> = {}
+  if (typeof pendingAdoptionDecision.value?.adoptDisplayName === 'boolean') {
+    payload.adopt_display_name = pendingAdoptionDecision.value.adoptDisplayName
+  }
+  if (typeof pendingAdoptionDecision.value?.adoptAvatar === 'boolean') {
+    payload.adopt_avatar = pendingAdoptionDecision.value.adoptAvatar
+  }
+  return payload
 }
 
 // 域名限量注册开启时交由后端按额度判定；pending OAuth / 换绑流程沿用后端策略，前端不预检。
@@ -539,23 +606,17 @@ async function sendCode(): Promise<void> {
       return
     }
 
+    const requestToken = resendCaptchaToken.value || initialCaptchaToken.value
+    const requestRandstr = resendCaptchaRandstr.value || initialCaptchaRandstr.value
     const requestPayload = {
       email: email.value,
       [pendingAuthTokenField.value]: pendingAuthToken.value || undefined,
-      // 优先使用重发时新获取的 token（因为初始 token 可能已被使用）
-      turnstile_token:
-        turnstileEnabled.value || aliyunCaptchaEnabled.value
-          ? resendTurnstileToken.value || initialTurnstileToken.value || undefined
-          : undefined,
-      tencent_captcha_ticket: tencentCaptchaEnabled.value
-        ? resendTurnstileToken.value || initialTurnstileToken.value || undefined
-        : undefined,
-      tencent_captcha_randstr: tencentCaptchaEnabled.value
-        ? resendTencentCaptchaRandstr.value || initialTencentCaptchaRandstr.value || undefined
-        : undefined
+      ...buildCaptchaRequestProof(requestToken, requestRandstr)
     } as Parameters<typeof sendVerifyCode>[0]
     captchaProofUsed = Boolean(
-      requestPayload.turnstile_token || requestPayload.tencent_captcha_ticket
+      requestPayload.captcha_token ||
+      requestPayload.turnstile_token ||
+      requestPayload.tencent_captcha_ticket
     )
     const response = isPendingOAuthFlow()
       ? await sendPendingOAuthVerifyCode(requestPayload)
@@ -580,21 +641,33 @@ async function sendCode(): Promise<void> {
     codeSent.value = true
     startCountdown(response.countdown)
 
-    showResendTurnstile.value = false
+    initialCaptchaToken.value = ''
+    initialCaptchaRandstr.value = ''
+    showResendCaptcha.value = false
+    resendCaptchaToken.value = ''
+    resendCaptchaRandstr.value = ''
   } catch (error: unknown) {
+    if (captchaRef.value) {
+      captchaRef.value.reset()
+    }
+    initialCaptchaToken.value = ''
+    initialCaptchaRandstr.value = ''
+    resendCaptchaToken.value = ''
+    resendCaptchaRandstr.value = ''
+
     errorMessage.value = buildRegistrationErrorMessage(error, t('auth.sendCodeFailed'))
 
     appStore.showError(errorMessage.value)
   } finally {
     if (captchaProofUsed) {
       clearStoredCaptchaProof()
-      initialTurnstileToken.value = ''
-      initialTencentCaptchaRandstr.value = ''
-      resendTurnstileToken.value = ''
-      resendTencentCaptchaRandstr.value = ''
-      turnstileRef.value?.reset()
-      if (!requestSucceeded && turnstileEnabled.value) {
-        showResendTurnstile.value = true
+      initialCaptchaToken.value = ''
+      initialCaptchaRandstr.value = ''
+      resendCaptchaToken.value = ''
+      resendCaptchaRandstr.value = ''
+      captchaRef.value?.reset()
+      if (!requestSucceeded && captchaEnabled.value && !actionCaptchaEnabled.value) {
+        showResendCaptcha.value = true
       }
     }
     isSendingCode.value = false
@@ -607,6 +680,7 @@ function clearStoredCaptchaProof(): void {
 
   try {
     const registerData = JSON.parse(registerDataStr) as Record<string, unknown>
+    delete registerData.captcha_token
     delete registerData.turnstile_token
     delete registerData.tencent_captcha_ticket
     delete registerData.tencent_captcha_randstr
@@ -619,18 +693,12 @@ function clearStoredCaptchaProof(): void {
 // ==================== Handlers ====================
 
 async function handleResendCode(): Promise<void> {
-  // Turnstile stays staged; Tencent is acquired from this action.
-  if (turnstileEnabled.value && !showResendTurnstile.value) {
-    showResendTurnstile.value = true
+  if (captchaEnabled.value && !actionCaptchaEnabled.value && !showResendCaptcha.value) {
+    showResendCaptcha.value = true
     return
   }
 
-  if (turnstileEnabled.value && !resendTurnstileToken.value) {
-    errors.value.turnstile = t('auth.completeVerification')
-    return
-  }
-
-  if (!(await acquireResendActionProof())) {
+  if (!(await acquireResendCaptchaProof())) {
     return
   }
 
@@ -666,7 +734,7 @@ async function handleVerify(): Promise<void> {
     return
   }
 
-  if (!(await acquireCreateAccountActionProof())) {
+  if (!(await acquireCreateAccountCaptchaProof())) {
     return
   }
 
@@ -674,32 +742,20 @@ async function handleVerify(): Promise<void> {
 
   try {
     if (isPendingOAuthFlow()) {
+      const invitation = invitationCode.value.trim()
+      const affiliateCode = affCode.value || resolveEmailVerifyAffiliateCode()
       const payload: Record<string, unknown> = {
         email: email.value,
         password: password.value,
         verify_code: verifyCode.value.trim(),
-        ...((turnstileEnabled.value || aliyunCaptchaEnabled.value) &&
-        createAccountTurnstileToken.value
-          ? { turnstile_token: createAccountTurnstileToken.value }
-          : {}),
-        ...(tencentCaptchaEnabled.value && createAccountTurnstileToken.value
-          ? {
-              tencent_captcha_ticket: createAccountTurnstileToken.value,
-              tencent_captcha_randstr: createAccountTencentCaptchaRandstr.value
-          }
-          : {}),
-        ...oauthAffiliatePayload(affCode.value || loadAffiliateReferralCode()),
+        ...buildCaptchaRequestProof(
+          createAccountCaptchaToken.value,
+          createAccountCaptchaRandstr.value
+        ),
+        ...(invitation ? { invitation_code: invitation } : {}),
+        ...oauthAffiliatePayload(affiliateCode),
+        ...serializePendingAdoptionDecision()
       }
-      if (invitationCode.value) {
-        payload.invitation_code = invitationCode.value
-      }
-      if (pendingAdoptionDecision.value?.adoptDisplayName !== undefined) {
-        payload.adopt_display_name = pendingAdoptionDecision.value.adoptDisplayName
-      }
-      if (pendingAdoptionDecision.value?.adoptAvatar !== undefined) {
-        payload.adopt_avatar = pendingAdoptionDecision.value.adoptAvatar
-      }
-
       const { data } = await apiClient.post<PendingOAuthCreateAccountResponse>(
         '/auth/oauth/pending/create-account',
         payload
@@ -723,12 +779,7 @@ async function handleVerify(): Promise<void> {
         email: email.value,
         password: password.value,
         verify_code: verifyCode.value.trim(),
-        turnstile_token:
-          turnstileEnabled.value || aliyunCaptchaEnabled.value
-            ? initialTurnstileToken.value || undefined
-            : undefined,
-        tencent_captcha_ticket: tencentCaptchaEnabled.value ? initialTurnstileToken.value || undefined : undefined,
-        tencent_captcha_randstr: tencentCaptchaEnabled.value ? initialTencentCaptchaRandstr.value || undefined : undefined,
+        ...buildCaptchaRequestProof(initialCaptchaToken.value, initialCaptchaRandstr.value),
         promo_code: promoCode.value || undefined,
         invitation_code: invitationCode.value || undefined,
         ...(affCode.value ? { aff_code: affCode.value } : {})
@@ -749,10 +800,10 @@ async function handleVerify(): Promise<void> {
 
     appStore.showError(errorMessage.value)
   } finally {
-    initialTurnstileToken.value = ''
-    initialTencentCaptchaRandstr.value = ''
+    initialCaptchaToken.value = ''
+    initialCaptchaRandstr.value = ''
     if (pendingOAuthCreateCaptchaEnabled.value) {
-      resetCreateAccountTurnstile()
+      resetCreateAccountCaptcha()
     }
     isLoading.value = false
   }

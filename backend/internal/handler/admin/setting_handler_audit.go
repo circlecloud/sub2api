@@ -146,6 +146,18 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	if before.AliyunCaptchaRegion != after.AliyunCaptchaRegion {
 		changed = append(changed, "aliyun_captcha_region")
 	}
+	if before.GeetestEnabled != after.GeetestEnabled {
+		changed = append(changed, "geetest_enabled")
+	}
+	if before.GeetestCaptchaID != after.GeetestCaptchaID {
+		changed = append(changed, "geetest_captcha_id")
+	}
+	if req.GeetestCaptchaKey != "" {
+		changed = append(changed, "geetest_captcha_key")
+	}
+	if before.GeetestPopupOnSubmit != after.GeetestPopupOnSubmit {
+		changed = append(changed, "geetest_popup_on_submit")
+	}
 	if before.APIKeyACLTrustForwardedIP != after.APIKeyACLTrustForwardedIP {
 		changed = append(changed, "api_key_acl_trust_forwarded_ip")
 	}

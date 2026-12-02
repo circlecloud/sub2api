@@ -16,8 +16,10 @@ const (
 	CSPNonceKey = "csp_nonce"
 	// NonceTemplate is the placeholder in CSP policy for nonce
 	NonceTemplate = "__CSP_NONCE__"
-	// CloudflareInsightsDomain is the domain for Cloudflare Web Analytics
+	// CloudflareInsightsDomain is the domain for Cloudflare Web Analytics.
 	CloudflareInsightsDomain = "https://static.cloudflareinsights.com"
+	// TurnstileCaptchaDomain is the Cloudflare Turnstile widget domain.
+	TurnstileCaptchaDomain = "https://challenges.cloudflare.com"
 	// TencentCaptchaDomain is the Tencent Captcha 2.0 Web SDK domain (Chinese mainland site).
 	TencentCaptchaDomain = "https://turing.captcha.qcloud.com"
 	// TencentCaptchaStaticDomain is the Tencent Captcha static asset domain.
@@ -37,6 +39,13 @@ const (
 	TencentCaptchaRceDomain = "https://rce.tencentrio.com"
 	// TencentCaptchaWorkerSource 是天御国际站创建验证码 Web Worker 时使用的来源。
 	TencentCaptchaWorkerSource = "blob:"
+	// AliyunCaptchaDomain is the Aliyun Captcha Web SDK asset domain.
+	AliyunCaptchaDomain = "https://*.alicdn.com"
+	// GeeTest domains required by the v4 browser SDK.
+	GeeTestDomain       = "https://*.geetest.com"
+	GeeVisitDomain      = "https://*.geevisit.com"
+	GSenseBotDomain     = "https://*.gsensebot.com"
+	GeeTestStaticDomain = "https://dn-staticdown.qbox.me"
 	// StripeDomain is the domain for Stripe.js SDK
 	StripeDomain = "https://*.stripe.com"
 	// AirwallexStaticDomain 是 Airwallex 生产环境 SDK 脚本域名。
@@ -49,40 +58,62 @@ const (
 	AirwallexDemoCheckoutDomain = "https://checkout-demo.airwallex.com"
 )
 
-var requiredCSPDirectiveValues = []struct {
+type cspDirectiveValue struct {
 	directive string
 	value     string
-}{
+}
+
+var requiredCSPDirectiveValues = []cspDirectiveValue{
 	// 插件配置 UI 使用同源 iframe；目标响应仍必须显式放开 X-Frame-Options，
 	// 因此这里只允许 'self' 不会使其他默认 DENY 的管理/API 页面可被嵌入。
-	{"frame-src", "'self'"},
-	{"script-src", CloudflareInsightsDomain},
-	{"script-src", TencentCaptchaDomain},
-	{"frame-src", TencentCaptchaDomain},
-	{"style-src", TencentCaptchaStaticDomain},
-	{"script-src", TencentCaptchaCDNDomain},
-	{"script-src", TencentCaptchaGlobalDomain},
-	{"script-src", TencentCaptchaGlobalCDNDomain},
-	{"script-src", TencentCaptchaPrehandleDomain},
-	{"script-src", TencentCaptchaJQueryDomain},
-	{"connect-src", TencentCaptchaDomain},
-	{"connect-src", TencentCaptchaPrehandleDomain},
-	{"connect-src", TencentCaptchaRceDomain},
-	{"frame-src", TencentCaptchaGlobalDomain},
-	{"frame-src", TencentCaptchaPrehandleDomain},
-	{"worker-src", TencentCaptchaWorkerSource},
-	{"script-src", StripeDomain},
-	{"frame-src", StripeDomain},
-	{"script-src", AirwallexStaticDomain},
-	{"script-src", AirwallexCheckoutDomain},
-	{"style-src", AirwallexStaticDomain},
-	{"style-src", AirwallexCheckoutDomain},
-	{"frame-src", AirwallexCheckoutDomain},
-	{"script-src", AirwallexDemoStaticDomain},
-	{"script-src", AirwallexDemoCheckoutDomain},
-	{"style-src", AirwallexDemoStaticDomain},
-	{"style-src", AirwallexDemoCheckoutDomain},
-	{"frame-src", AirwallexDemoCheckoutDomain},
+	{directive: "frame-src", value: "'self'"},
+	{directive: "script-src", value: CloudflareInsightsDomain},
+	{directive: "script-src", value: TurnstileCaptchaDomain},
+	{directive: "frame-src", value: TurnstileCaptchaDomain},
+	{directive: "script-src", value: TencentCaptchaDomain},
+	{directive: "frame-src", value: TencentCaptchaDomain},
+	{directive: "style-src", value: TencentCaptchaStaticDomain},
+	{directive: "script-src", value: TencentCaptchaCDNDomain},
+	{directive: "script-src", value: TencentCaptchaGlobalDomain},
+	{directive: "script-src", value: TencentCaptchaGlobalCDNDomain},
+	{directive: "script-src", value: TencentCaptchaPrehandleDomain},
+	{directive: "script-src", value: TencentCaptchaJQueryDomain},
+	{directive: "connect-src", value: TencentCaptchaDomain},
+	{directive: "connect-src", value: TencentCaptchaPrehandleDomain},
+	{directive: "connect-src", value: TencentCaptchaRceDomain},
+	{directive: "frame-src", value: TencentCaptchaGlobalDomain},
+	{directive: "frame-src", value: TencentCaptchaPrehandleDomain},
+	{directive: "worker-src", value: TencentCaptchaWorkerSource},
+	{directive: "script-src", value: AliyunCaptchaDomain},
+	{directive: "style-src", value: AliyunCaptchaDomain},
+	{directive: "script-src", value: StripeDomain},
+	{directive: "frame-src", value: StripeDomain},
+	{directive: "script-src", value: AirwallexStaticDomain},
+	{directive: "script-src", value: AirwallexCheckoutDomain},
+	{directive: "style-src", value: AirwallexStaticDomain},
+	{directive: "style-src", value: AirwallexCheckoutDomain},
+	{directive: "frame-src", value: AirwallexCheckoutDomain},
+	{directive: "script-src", value: AirwallexDemoStaticDomain},
+	{directive: "script-src", value: AirwallexDemoCheckoutDomain},
+	{directive: "style-src", value: AirwallexDemoStaticDomain},
+	{directive: "style-src", value: AirwallexDemoCheckoutDomain},
+	{directive: "frame-src", value: AirwallexDemoCheckoutDomain},
+	{directive: "script-src", value: GeeTestDomain},
+	{directive: "script-src", value: GeeVisitDomain},
+	{directive: "script-src", value: GSenseBotDomain},
+	{directive: "script-src", value: GeeTestStaticDomain},
+	{directive: "style-src", value: GeeTestDomain},
+	{directive: "style-src", value: GeeVisitDomain},
+	{directive: "style-src", value: GeeTestStaticDomain},
+	{directive: "frame-src", value: GeeTestDomain},
+	{directive: "frame-src", value: GeeVisitDomain},
+	{directive: "connect-src", value: GeeTestDomain},
+	{directive: "connect-src", value: GeeVisitDomain},
+	{directive: "connect-src", value: GSenseBotDomain},
+	{directive: "img-src", value: GeeTestDomain},
+	{directive: "img-src", value: GeeVisitDomain},
+	{directive: "img-src", value: GSenseBotDomain},
+	{directive: "img-src", value: GeeTestStaticDomain},
 }
 
 // GenerateNonce generates a cryptographically secure random nonce.
@@ -114,7 +145,7 @@ func SecurityHeaders(cfg config.CSPConfig, getFrameSrcOrigins func() []string) g
 		policy = config.DefaultCSPPolicy
 	}
 
-	// Enhance policy with required directives (nonce placeholder and Cloudflare Insights)
+	// Enhance policy with required directives (nonce placeholder and third-party SDK domains)
 	policy = enhanceCSPPolicy(policy)
 
 	return func(c *gin.Context) {
@@ -163,8 +194,8 @@ func isAPIRoutePath(c *gin.Context) bool {
 		strings.HasPrefix(path, "/images")
 }
 
-// enhanceCSPPolicy 确保 CSP 策略包含 nonce 支持和运行时组件必需域名。
-// 这样旧配置文件没有及时补域名时，验证码和支付组件仍能正常加载。
+// enhanceCSPPolicy 确保 CSP 策略包含 nonce 支持、支付 SDK 和四家验证码必需域名。
+// 这样旧配置文件没有及时补域名时，相关前端组件仍能正常加载。
 func enhanceCSPPolicy(policy string) string {
 	// Add nonce placeholder to script-src if not present
 	if !strings.Contains(policy, NonceTemplate) && !strings.Contains(policy, "'nonce-") {

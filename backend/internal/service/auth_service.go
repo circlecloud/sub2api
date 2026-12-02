@@ -81,6 +81,7 @@ type AuthService struct {
 	turnstileService      *TurnstileService
 	tencentCaptchaService *TencentCaptchaService
 	aliyunCaptchaService  *AliyunCaptchaService
+	geeTestService        *GeeTestService
 	emailQueueService     *EmailQueueService
 	promoService          *PromoService
 	affiliateService      *AffiliateService
@@ -90,10 +91,20 @@ type AuthService struct {
 }
 
 type CaptchaProof struct {
-	// TurnstileToken 承载 Cloudflare Turnstile token；阿里云验证码复用该字段承载 captchaVerifyParam
+	// CaptchaToken 保留旧客户端 captcha_token，并承载 GeeTest v4 序列化校验结果。
+	CaptchaToken string
+	// TurnstileToken 承载 Cloudflare Turnstile token；阿里云验证码复用该字段承载 captchaVerifyParam。
 	TurnstileToken string
 	TencentTicket  string
 	TencentRandstr string
+}
+
+func (p CaptchaProof) geetestToken() string {
+	return firstNonEmpty(p.CaptchaToken, p.TurnstileToken)
+}
+
+func (p CaptchaProof) turnstileCompatibleToken() string {
+	return firstNonEmpty(p.TurnstileToken, p.CaptchaToken)
 }
 
 // MCPGrantRevoker revokes MCP authorizations, which outlive browser sessions.
@@ -158,6 +169,10 @@ func (s *AuthService) SetTencentCaptchaService(tencentCaptchaService *TencentCap
 
 func (s *AuthService) SetAliyunCaptchaService(aliyunCaptchaService *AliyunCaptchaService) {
 	s.aliyunCaptchaService = aliyunCaptchaService
+}
+
+func (s *AuthService) SetGeeTestService(geeTestService *GeeTestService) {
+	s.geeTestService = geeTestService
 }
 
 func (s *AuthService) SetMCPGrantRevoker(revoker MCPGrantRevoker) {
@@ -414,51 +429,52 @@ func (s *AuthService) VerifyCaptchaForRegister(ctx context.Context, proof Captch
 	return s.VerifyCaptcha(ctx, proof, remoteIP)
 }
 
+// VerifyCaptcha 验证当前唯一启用的验证码提供商。
 func (s *AuthService) VerifyCaptcha(ctx context.Context, proof CaptchaProof, remoteIP string) error {
-	required := s.cfg != nil && s.cfg.Server.Mode == "release" && s.cfg.Turnstile.Required
-	if s.settingService == nil {
-		if required {
-			return ErrTurnstileNotConfigured
-		}
-		return nil
-	}
-
-	providerConfig, err := s.settingService.GetCaptchaProviderConfig(ctx)
+	providerConfig, err := s.captchaProviderConfig(ctx)
 	if err != nil {
-		logger.LegacyPrintf("service.auth", "%s", "[Auth] Failed to read captcha provider settings")
-		return ErrServiceUnavailable
+		return err
 	}
-	turnstileEnabled := providerConfig.TurnstileEnabled
-	tencentEnabled := providerConfig.Tencent.Enabled
-	aliyunEnabled := providerConfig.Aliyun.Enabled
-	if captchaProvidersConflict(turnstileEnabled, tencentEnabled, aliyunEnabled) {
+	if err := s.requiredCaptchaConfigurationError(providerConfig); err != nil {
+		return err
+	}
+	if captchaProvidersConflict(
+		providerConfig.TurnstileEnabled,
+		providerConfig.Tencent.Enabled,
+		providerConfig.Aliyun.Enabled,
+		providerConfig.Geetest.Enabled,
+	) {
 		return ErrCaptchaProviderConflict
 	}
-	if tencentEnabled {
+
+	if providerConfig.Geetest.Enabled {
+		if s.geeTestService == nil || providerConfig.Geetest.CaptchaID == "" || providerConfig.Geetest.CaptchaKey == "" {
+			return ErrGeeTestNotConfigured
+		}
+		return s.geeTestService.VerifyTokenWithConfig(ctx, providerConfig.Geetest, proof.geetestToken(), remoteIP)
+	}
+	if providerConfig.Tencent.Enabled {
 		if s.tencentCaptchaService == nil {
 			return ErrTencentCaptchaNotConfigured
 		}
 		return s.tencentCaptchaService.VerifyTicketWithConfig(ctx, providerConfig.Tencent, proof.TencentTicket, proof.TencentRandstr, remoteIP)
 	}
-	if aliyunEnabled {
+	if providerConfig.Aliyun.Enabled {
 		if s.aliyunCaptchaService == nil {
 			return ErrAliyunCaptchaNotConfigured
 		}
-		return s.aliyunCaptchaService.VerifyParamWithConfig(ctx, providerConfig.Aliyun, proof.TurnstileToken)
+		return s.aliyunCaptchaService.VerifyParamWithConfig(ctx, providerConfig.Aliyun, proof.turnstileCompatibleToken())
 	}
-	if turnstileEnabled {
+	if providerConfig.TurnstileEnabled {
 		if s.turnstileService == nil || strings.TrimSpace(providerConfig.TurnstileSecretKey) == "" {
 			return ErrTurnstileNotConfigured
 		}
-		return s.turnstileService.VerifyTokenWithSecret(ctx, providerConfig.TurnstileSecretKey, proof.TurnstileToken, remoteIP)
-	}
-	if required {
-		return ErrTurnstileNotConfigured
+		return s.turnstileService.VerifyTokenWithSecret(ctx, providerConfig.TurnstileSecretKey, proof.turnstileCompatibleToken(), remoteIP)
 	}
 	return nil
 }
 
-// captchaProvidersConflict 同一时间仅允许启用一家人机验证服务商
+// captchaProvidersConflict 同一时间仅允许启用一家人机验证服务商。
 func captchaProvidersConflict(enabled ...bool) bool {
 	count := 0
 	for _, e := range enabled {
@@ -469,42 +485,43 @@ func captchaProvidersConflict(enabled ...bool) bool {
 	return count > 1
 }
 
-// VerifyActionCaptchaIfEnabled 仅保护动作触发的扩展入口（OAuth 登录启动、passkey 登录），
-// 腾讯天御与阿里云验证码启用时拦截；不扩大 Cloudflare Turnstile 的既有覆盖范围。
+// VerifyActionCaptchaIfEnabled 保护 OAuth 登录启动和 Passkey 登录等动作入口。
+// 保持 Turnstile 的既有覆盖范围不变，并在腾讯天御、阿里云或 GeeTest 启用时校验。
 func (s *AuthService) VerifyActionCaptchaIfEnabled(ctx context.Context, proof CaptchaProof, remoteIP string) error {
-	if s == nil || s.settingService == nil {
-		return ErrServiceUnavailable
-	}
-
-	providerConfig, err := s.settingService.GetCaptchaProviderConfig(ctx)
+	providerConfig, err := s.captchaProviderConfig(ctx)
 	if err != nil {
-		logger.LegacyPrintf("service.auth", "%s", "[Auth] Failed to read captcha provider settings")
-		return ErrServiceUnavailable
+		return err
 	}
-	tencentEnabled := providerConfig.Tencent.Enabled
-	aliyunEnabled := providerConfig.Aliyun.Enabled
-	if !tencentEnabled && !aliyunEnabled {
-		return nil
+	if err := s.requiredCaptchaConfigurationError(providerConfig); err != nil {
+		return err
 	}
-	if captchaProvidersConflict(providerConfig.TurnstileEnabled, tencentEnabled, aliyunEnabled) {
+	if captchaProvidersConflict(
+		providerConfig.TurnstileEnabled,
+		providerConfig.Tencent.Enabled,
+		providerConfig.Aliyun.Enabled,
+		providerConfig.Geetest.Enabled,
+	) {
 		return ErrCaptchaProviderConflict
 	}
-	if aliyunEnabled {
+	if providerConfig.Geetest.Enabled {
+		if s.geeTestService == nil || providerConfig.Geetest.CaptchaID == "" || providerConfig.Geetest.CaptchaKey == "" {
+			return ErrGeeTestNotConfigured
+		}
+		return s.geeTestService.VerifyTokenWithConfig(ctx, providerConfig.Geetest, proof.geetestToken(), remoteIP)
+	}
+	if providerConfig.Aliyun.Enabled {
 		if s.aliyunCaptchaService == nil {
 			return ErrAliyunCaptchaNotConfigured
 		}
-		return s.aliyunCaptchaService.VerifyParamWithConfig(ctx, providerConfig.Aliyun, proof.TurnstileToken)
+		return s.aliyunCaptchaService.VerifyParamWithConfig(ctx, providerConfig.Aliyun, proof.turnstileCompatibleToken())
 	}
-	if s.tencentCaptchaService == nil {
-		return ErrTencentCaptchaNotConfigured
+	if providerConfig.Tencent.Enabled {
+		if s.tencentCaptchaService == nil {
+			return ErrTencentCaptchaNotConfigured
+		}
+		return s.tencentCaptchaService.VerifyTicketWithConfig(ctx, providerConfig.Tencent, proof.TencentTicket, proof.TencentRandstr, remoteIP)
 	}
-	return s.tencentCaptchaService.VerifyTicketWithConfig(
-		ctx,
-		providerConfig.Tencent,
-		proof.TencentTicket,
-		proof.TencentRandstr,
-		remoteIP,
-	)
+	return nil
 }
 
 // VerifyTurnstileForRegister 保留旧内部接口，生产 handler 使用 VerifyCaptchaForRegister。
@@ -517,12 +534,50 @@ func (s *AuthService) VerifyTurnstile(ctx context.Context, token string, remoteI
 	return s.VerifyCaptcha(ctx, CaptchaProof{TurnstileToken: token}, remoteIP)
 }
 
-// IsTurnstileEnabled 检查是否启用Turnstile验证
-func (s *AuthService) IsTurnstileEnabled(ctx context.Context) bool {
-	if s.turnstileService == nil {
-		return false
+func (s *AuthService) captchaProviderConfig(ctx context.Context) (CaptchaProviderConfig, error) {
+	if s == nil {
+		return CaptchaProviderConfig{}, ErrServiceUnavailable
 	}
-	return s.turnstileService.IsEnabled(ctx)
+	if s.settingService == nil {
+		providerConfig := CaptchaProviderConfig{}
+		if err := s.requiredCaptchaConfigurationError(providerConfig); err != nil {
+			return CaptchaProviderConfig{}, err
+		}
+		return providerConfig, nil
+	}
+	providerConfig, err := s.settingService.GetCaptchaProviderConfig(ctx)
+	if err != nil {
+		logger.LegacyPrintf("service.auth", "%s", "[Auth] Failed to read captcha provider settings")
+		return CaptchaProviderConfig{}, ErrServiceUnavailable
+	}
+	return providerConfig, nil
+}
+
+func (s *AuthService) requiredCaptchaConfigurationError(providerConfig CaptchaProviderConfig) error {
+	if s == nil || s.cfg == nil || s.cfg.Server.Mode != "release" {
+		return nil
+	}
+	if s.cfg.Geetest.Required && (!providerConfig.Geetest.Enabled || s.geeTestService == nil || providerConfig.Geetest.CaptchaID == "" || providerConfig.Geetest.CaptchaKey == "") {
+		logger.LegacyPrintf("service.auth", "%s", "[Auth] GeeTest required but not configured")
+		return ErrGeeTestNotConfigured
+	}
+	if s.cfg.Turnstile.Required && !providerConfig.TurnstileEnabled && !providerConfig.Tencent.Enabled && !providerConfig.Aliyun.Enabled && !providerConfig.Geetest.Enabled {
+		logger.LegacyPrintf("service.auth", "%s", "[Auth] Captcha required but no provider is enabled")
+		return ErrTurnstileNotConfigured
+	}
+	return nil
+}
+
+// IsTurnstileEnabled 检查是否启用且完整配置 Turnstile 验证。
+func (s *AuthService) IsTurnstileEnabled(ctx context.Context) bool {
+	providerConfig, err := s.captchaProviderConfig(ctx)
+	return err == nil && providerConfig.TurnstileEnabled && s.turnstileService != nil && strings.TrimSpace(providerConfig.TurnstileSecretKey) != ""
+}
+
+// IsGeeTestEnabled 检查是否启用且完整配置 GeeTest 验证。
+func (s *AuthService) IsGeeTestEnabled(ctx context.Context) bool {
+	providerConfig, err := s.captchaProviderConfig(ctx)
+	return err == nil && providerConfig.Geetest.Enabled && s.geeTestService != nil && providerConfig.Geetest.CaptchaID != "" && providerConfig.Geetest.CaptchaKey != ""
 }
 
 // IsRegistrationEnabled 检查是否开放注册

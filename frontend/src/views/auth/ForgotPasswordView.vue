@@ -66,10 +66,10 @@
           </div>
         </div>
 
-        <!-- Turnstile Widget -->
+        <!-- Unified Captcha Challenge -->
         <div v-if="captchaEnabled">
-          <TurnstileWidget
-            ref="turnstileRef"
+          <CaptchaChallenge
+            ref="captchaRef"
             :turnstile-enabled="turnstileEnabled"
             :turnstile-site-key="turnstileSiteKey"
             :tencent-enabled="tencentCaptchaEnabled"
@@ -79,16 +79,21 @@
             :aliyun-scene-id="aliyunCaptchaSceneId"
             :aliyun-prefix="aliyunCaptchaPrefix"
             :aliyun-region="aliyunCaptchaRegion"
-            @verify="onTurnstileVerify"
-            @expire="onTurnstileExpire"
-            @error="onTurnstileError"
+            :geetest-enabled="geetestEnabled"
+            :geetest-captcha-id="geetestCaptchaId"
+            :geetest-popup-on-submit="geetestPopupOnSubmit"
+            geetest-bind-element="#forgot-password-submit-button"
+            @verify="onCaptchaVerify"
+            @expire="onCaptchaExpire"
+            @error="onCaptchaError"
           />
         </div>
 
         <!-- Submit Button -->
         <button
+          id="forgot-password-submit-button"
           type="submit"
-          :disabled="isLoading || (turnstileEnabled && !turnstileToken)"
+          :disabled="isLoading || captchaTokenRequiredBeforeSubmit"
           class="btn btn-primary w-full"
         >
           <svg
@@ -137,7 +142,7 @@ import { computed, ref, reactive, onMounted, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { AuthLayout } from '@/components/layout'
 import Icon from '@/components/icons/Icon.vue'
-import TurnstileWidget from '@/components/CaptchaChallenge.vue'
+import CaptchaChallenge from '@/components/CaptchaChallenge.vue'
 import { useAppStore } from '@/stores'
 import { getPublicSettings, forgotPassword } from '@/api/auth'
 
@@ -163,27 +168,33 @@ const aliyunCaptchaEnabled = ref<boolean>(false)
 const aliyunCaptchaSceneId = ref<string>('')
 const aliyunCaptchaPrefix = ref<string>('')
 const aliyunCaptchaRegion = ref<string>('cn')
+const geetestEnabled = ref<boolean>(false)
+const geetestCaptchaId = ref<string>('')
+const geetestPopupOnSubmit = ref<boolean>(false)
 
-// Turnstile
-const turnstileRef = ref<InstanceType<typeof TurnstileWidget> | null>(null)
-const turnstileToken = ref<string>('')
-const tencentCaptchaRandstr = ref<string>('')
-const aliyunCaptchaReady = computed(
-  () =>
-    aliyunCaptchaEnabled.value &&
-    Boolean(aliyunCaptchaSceneId.value) &&
-    Boolean(aliyunCaptchaPrefix.value)
-)
-// 动作触发式验证码（腾讯/阿里云）：提交时弹窗验证
+type CaptchaProvider = 'turnstile' | 'tencent' | 'aliyun' | 'geetest'
+const captchaProvider = computed<CaptchaProvider | null>(() => {
+  if (geetestEnabled.value && geetestCaptchaId.value) return 'geetest'
+  if (tencentCaptchaEnabled.value && tencentCaptchaAppId.value) return 'tencent'
+  if (aliyunCaptchaEnabled.value && aliyunCaptchaSceneId.value && aliyunCaptchaPrefix.value) {
+    return 'aliyun'
+  }
+  if (turnstileEnabled.value && turnstileSiteKey.value) return 'turnstile'
+  return null
+})
+const captchaEnabled = computed(() => captchaProvider.value !== null)
 const actionCaptchaEnabled = computed(
   () =>
-    (tencentCaptchaEnabled.value && Boolean(tencentCaptchaAppId.value)) ||
-    aliyunCaptchaReady.value
+    captchaProvider.value === 'tencent' ||
+    captchaProvider.value === 'aliyun' ||
+    (captchaProvider.value === 'geetest' && geetestPopupOnSubmit.value)
 )
-const captchaEnabled = computed(
-  () =>
-    (turnstileEnabled.value && Boolean(turnstileSiteKey.value)) || actionCaptchaEnabled.value
+const captchaTokenRequiredBeforeSubmit = computed(
+  () => captchaEnabled.value && !actionCaptchaEnabled.value && !captchaToken.value
 )
+const captchaRef = ref<InstanceType<typeof CaptchaChallenge> | null>(null)
+const captchaToken = ref<string>('')
+const captchaRandstr = ref<string>('')
 
 const formData = reactive({
   email: ''
@@ -216,47 +227,65 @@ onMounted(async () => {
     aliyunCaptchaSceneId.value = settings.aliyun_captcha_scene_id || ''
     aliyunCaptchaPrefix.value = settings.aliyun_captcha_prefix || ''
     aliyunCaptchaRegion.value = settings.aliyun_captcha_region || 'cn'
+    geetestEnabled.value = settings.geetest_enabled === true
+    geetestCaptchaId.value = settings.geetest_captcha_id || ''
+    geetestPopupOnSubmit.value = settings.geetest_popup_on_submit === true
   } catch (error) {
     console.error('Failed to load public settings:', error)
   }
 })
 
-// ==================== Turnstile Handlers ====================
+// ==================== Captcha Handlers ====================
 
-function onTurnstileVerify(token: string, randstr = ''): void {
-  turnstileToken.value = token
-  tencentCaptchaRandstr.value = randstr
+function onCaptchaVerify(token: string, randstr = ''): void {
+  captchaToken.value = token
+  captchaRandstr.value = randstr
   errors.turnstile = ''
 }
 
-function onTurnstileExpire(): void {
-  turnstileToken.value = ''
-  tencentCaptchaRandstr.value = ''
+function onCaptchaExpire(): void {
+  captchaToken.value = ''
+  captchaRandstr.value = ''
   errors.turnstile = t('auth.turnstileExpired')
 }
 
-function onTurnstileError(): void {
-  turnstileToken.value = ''
-  tencentCaptchaRandstr.value = ''
+function onCaptchaError(): void {
+  captchaToken.value = ''
+  captchaRandstr.value = ''
   errors.turnstile = t('auth.turnstileFailed')
 }
 
 function resetCaptchaProof(): void {
-  turnstileRef.value?.reset()
-  turnstileToken.value = ''
-  tencentCaptchaRandstr.value = ''
+  captchaRef.value?.reset()
+  captchaToken.value = ''
+  captchaRandstr.value = ''
   errors.turnstile = ''
 }
 
-async function acquireActionProof(): Promise<boolean> {
-  if (!actionCaptchaEnabled.value) return true
-
-  const proof = await turnstileRef.value?.verifyAction()
-  if (!proof) return false
-
-  turnstileToken.value = proof.token
-  tencentCaptchaRandstr.value = proof.randstr
+async function acquireCaptchaProof(): Promise<boolean> {
+  if (!captchaEnabled.value || captchaToken.value) return true
+  const proof = await captchaRef.value?.verifyAction()
+  if (!proof) {
+    errors.turnstile = actionCaptchaEnabled.value
+      ? t('auth.captchaNotReady')
+      : t('auth.completeVerification')
+    return false
+  }
+  captchaToken.value = proof.token
+  captchaRandstr.value = proof.randstr
   return true
+}
+
+function buildCaptchaRequestProof() {
+  if (!captchaToken.value) return {}
+  if (captchaProvider.value === 'geetest') return { captcha_token: captchaToken.value }
+  if (captchaProvider.value === 'tencent') {
+    return {
+      tencent_captcha_ticket: captchaToken.value,
+      tencent_captcha_randstr: captchaRandstr.value
+    }
+  }
+  return { turnstile_token: captchaToken.value }
 }
 
 // ==================== Validation ====================
@@ -277,7 +306,7 @@ function validateForm(): boolean {
   }
 
   // Turnstile validation
-  if (turnstileEnabled.value && !turnstileToken.value) {
+  if (captchaTokenRequiredBeforeSubmit.value) {
     errors.turnstile = t('auth.completeVerification')
     isValid = false
   }
@@ -287,26 +316,13 @@ function validateForm(): boolean {
 
 // ==================== Form Handlers ====================
 
-async function handleSubmit(): Promise<void> {
-  errorMessage.value = ''
-
-  if (!validateForm()) {
-    return
-  }
-
-  if (!(await acquireActionProof())) {
-    return
-  }
-
+async function submitForgotPassword(): Promise<void> {
   isLoading.value = true
 
   try {
     await forgotPassword({
       email: formData.email,
-      turnstile_token:
-        turnstileEnabled.value || aliyunCaptchaEnabled.value ? turnstileToken.value : undefined,
-      tencent_captcha_ticket: tencentCaptchaEnabled.value ? turnstileToken.value : undefined,
-      tencent_captcha_randstr: tencentCaptchaEnabled.value ? tencentCaptchaRandstr.value : undefined
+      ...buildCaptchaRequestProof()
     })
 
     isSubmitted.value = true
@@ -329,6 +345,20 @@ async function handleSubmit(): Promise<void> {
     }
     isLoading.value = false
   }
+}
+
+async function handleSubmit(): Promise<void> {
+  errorMessage.value = ''
+
+  if (!validateForm()) {
+    return
+  }
+
+  if (!(await acquireCaptchaProof())) {
+    return
+  }
+
+  await submitForgotPassword()
 }
 </script>
 

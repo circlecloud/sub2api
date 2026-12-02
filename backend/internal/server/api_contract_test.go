@@ -21,7 +21,6 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
-
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
@@ -764,6 +763,10 @@ func TestAPIContracts(t *testing.T) {
 					"aliyun_captcha_scene_id": "",
 					"aliyun_captcha_prefix": "",
 					"aliyun_captcha_region": "cn",
+					"geetest_enabled": false,
+					"geetest_captcha_id": "",
+					"geetest_captcha_key_configured": false,
+					"geetest_popup_on_submit": false,
 						"linuxdo_connect_enabled": false,
 						"linuxdo_connect_client_id": "",
 						"linuxdo_connect_client_secret_configured": false,
@@ -1123,6 +1126,10 @@ func TestAPIContracts(t *testing.T) {
 					"aliyun_captcha_scene_id": "",
 					"aliyun_captcha_prefix": "",
 					"aliyun_captcha_region": "cn",
+					"geetest_enabled": false,
+					"geetest_captcha_id": "",
+					"geetest_captcha_key_configured": false,
+					"geetest_popup_on_submit": false,
 					"linuxdo_connect_enabled": false,
 					"linuxdo_connect_client_id": "",
 					"linuxdo_connect_client_secret_configured": false,
@@ -2074,6 +2081,7 @@ func (s *stubAccountRepo) BulkUpdate(ctx context.Context, ids []int64, updates s
 	return int64(len(ids)), nil
 }
 
+
 func (s *stubAccountRepo) ListCRSAccountIDs(ctx context.Context) (map[string]int64, error) {
 	return nil, errors.New("not implemented")
 }
@@ -2867,6 +2875,7 @@ func (r *stubUsageLogRepo) GetStatsWithFilters(ctx context.Context, filters usag
 		Endpoints:                []usagestats.EndpointStat{},
 	}, nil
 }
+
 func (r *stubUsageLogRepo) GetAllGroupUsageSummary(ctx context.Context, todayStart time.Time) ([]usagestats.GroupUsageSummary, error) {
 	return nil, errors.New("not implemented")
 }

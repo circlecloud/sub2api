@@ -50,7 +50,7 @@ function mountForgotPassword() {
         AuthLayout: { template: '<div><slot /><slot name="footer" /></div>' },
         Icon: true,
         RouterLink: true,
-        TurnstileWidget: CaptchaChallengeStub
+        CaptchaChallenge: CaptchaChallengeStub
       }
     }
   })

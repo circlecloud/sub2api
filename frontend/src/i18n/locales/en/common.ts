@@ -266,6 +266,7 @@ export default {
     captchaLoading: 'Loading verification…',
     captchaClickToVerify: 'Click to complete verification',
     captchaVerifying: 'Verifying…',
+    captchaNotReady: 'Verification is still loading, please try again shortly',
     completeVerification: 'Please complete the verification',
     verifyYourEmail: 'Verify Your Email',
     sessionExpired: 'Session expired',

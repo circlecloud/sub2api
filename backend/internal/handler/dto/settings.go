@@ -26,6 +26,7 @@ type CustomEndpoint struct {
 	Description string `json:"description"`
 }
 
+
 // SystemSettings represents the admin settings API response payload.
 type SystemSettings struct {
 	RegistrationEnabled                 bool                     `json:"registration_enabled"`
@@ -73,6 +74,10 @@ type SystemSettings struct {
 	AliyunCaptchaSceneID                   string   `json:"aliyun_captcha_scene_id"`
 	AliyunCaptchaPrefix                    string   `json:"aliyun_captcha_prefix"`
 	AliyunCaptchaRegion                    string   `json:"aliyun_captcha_region"`
+	GeetestEnabled                         bool     `json:"geetest_enabled"`
+	GeetestCaptchaID                       string   `json:"geetest_captcha_id"`
+	GeetestCaptchaKeyConfigured            bool     `json:"geetest_captcha_key_configured"`
+	GeetestPopupOnSubmit                   bool     `json:"geetest_popup_on_submit"`
 	APIKeyACLTrustForwardedIP              bool     `json:"api_key_acl_trust_forwarded_ip"`
 	ForwardedClientIPHeaders               []string `json:"forwarded_client_ip_headers"`
 
@@ -389,6 +394,9 @@ type PublicSettings struct {
 	AliyunCaptchaSceneID                string                   `json:"aliyun_captcha_scene_id"`
 	AliyunCaptchaPrefix                 string                   `json:"aliyun_captcha_prefix"`
 	AliyunCaptchaRegion                 string                   `json:"aliyun_captcha_region"`
+	GeetestEnabled                      bool                     `json:"geetest_enabled"`
+	GeetestCaptchaID                    string                   `json:"geetest_captcha_id"`
+	GeetestPopupOnSubmit                bool                     `json:"geetest_popup_on_submit"`
 	SiteName                            string                   `json:"site_name"`
 	SiteLogo                            string                   `json:"site_logo"`
 	SiteSubtitle                        string                   `json:"site_subtitle"`

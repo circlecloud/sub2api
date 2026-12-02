@@ -1632,6 +1632,78 @@ func TestSendPendingOAuthVerifyCodeExistingEmailReturnsBindLoginState(t *testing
 	require.Equal(t, "owner@example.com", storedSession.ResolvedEmail)
 }
 
+func TestSendPendingOAuthVerifyCodeUsesGeeTestCaptchaTokenWhenEnabled(t *testing.T) {
+	geeTestVerifier := &oauthPendingFlowGeeTestVerifierSpy{}
+	handler, client := newOAuthPendingFlowTestHandlerWithDependencies(t, oauthPendingFlowTestHandlerOptions{
+		settingValues: map[string]string{
+			service.SettingKeyGeetestEnabled:    "true",
+			service.SettingKeyGeetestCaptchaID:  "captcha-id",
+			service.SettingKeyGeetestCaptchaKey: "captcha-key",
+		},
+		geeTestVerifier: geeTestVerifier,
+	})
+	ctx := context.Background()
+
+	existingUser, err := client.User.Create().
+		SetEmail("owner@example.com").
+		SetUsername("owner-user").
+		SetPasswordHash("hash").
+		SetRole(service.RoleUser).
+		SetStatus(service.StatusActive).
+		Save(ctx)
+	require.NoError(t, err)
+
+	session, err := client.PendingAuthSession.Create().
+		SetSessionToken("geetest-send-code-session-token").
+		SetIntent("login").
+		SetProviderType("oidc").
+		SetProviderKey("https://issuer.example").
+		SetProviderSubject("oidc-geetest-send-code-123").
+		SetBrowserSessionKey("geetest-send-code-browser-session-key").
+		SetLocalFlowState(map[string]any{
+			oauthCompletionResponseKey: map[string]any{
+				"step": "email_required",
+			},
+		}).
+		SetRedirectTo("/dashboard").
+		SetExpiresAt(time.Now().UTC().Add(10 * time.Minute)).
+		Save(ctx)
+	require.NoError(t, err)
+
+	body := bytes.NewBufferString(`{"email":"owner@example.com","captcha_token":"{\"lot_number\":\"lot-123\",\"captcha_output\":\"output\",\"pass_token\":\"pass-token\",\"gen_time\":\"1710000000\"}"}`)
+	recorder := httptest.NewRecorder()
+	ginCtx, _ := gin.CreateTestContext(recorder)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/oauth/pending/send-verify-code", body)
+	req.Header.Set("Content-Type", "application/json")
+	req.AddCookie(&http.Cookie{Name: oauthPendingSessionCookieName, Value: encodeCookieValue(session.SessionToken)})
+	req.AddCookie(&http.Cookie{Name: oauthPendingBrowserCookieName, Value: encodeCookieValue("geetest-send-code-browser-session-key")})
+	ginCtx.Request = req
+
+	handler.SendPendingOAuthVerifyCode(ginCtx)
+
+	require.Equal(t, http.StatusOK, recorder.Code)
+	require.Equal(t, 1, geeTestVerifier.called)
+	require.Equal(t, "captcha-id", geeTestVerifier.lastCaptchaID)
+	require.Equal(t, "captcha-key", geeTestVerifier.lastCaptchaKey)
+	require.NotNil(t, geeTestVerifier.lastPayload)
+	require.Equal(t, "lot-123", geeTestVerifier.lastPayload.LotNumber)
+	require.Equal(t, "output", geeTestVerifier.lastPayload.CaptchaOutput)
+	require.Equal(t, "pass-token", geeTestVerifier.lastPayload.PassToken)
+	require.Equal(t, "1710000000", geeTestVerifier.lastPayload.GenTime)
+
+	var payload map[string]any
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &payload))
+	require.Equal(t, "pending_session", payload["auth_result"])
+	require.Equal(t, oauthPendingChoiceStep, payload["step"])
+	require.Equal(t, "owner@example.com", payload["email"])
+
+	storedSession, err := client.PendingAuthSession.Get(ctx, session.ID)
+	require.NoError(t, err)
+	require.NotNil(t, storedSession.TargetUserID)
+	require.Equal(t, existingUser.ID, *storedSession.TargetUserID)
+	require.Equal(t, "owner@example.com", storedSession.ResolvedEmail)
+}
+
 func TestCreateOIDCOAuthAccountBlocksBackendModeBeforeCreatingUser(t *testing.T) {
 	handler, client := newOAuthPendingFlowTestHandlerWithDependencies(t, oauthPendingFlowTestHandlerOptions{
 		emailVerifyEnabled: true,
@@ -2521,6 +2593,8 @@ type oauthPendingFlowTestHandlerOptions struct {
 	defaultSubAssigner service.DefaultSubscriptionAssigner
 	affiliateService   *service.AffiliateService
 	affiliateFactory   func(*dbent.Client, *service.SettingService) *service.AffiliateService
+	turnstileVerifier  service.TurnstileVerifier
+	geeTestVerifier    service.GeeTestVerifier
 	totpCache          service.TotpCache
 	totpEncryptor      service.SecretEncryptor
 	userRepoOptions    oauthPendingFlowUserRepoOptions
@@ -2622,6 +2696,14 @@ CREATE TABLE IF NOT EXISTS user_affiliates (
 			},
 		}, options.emailCache)
 	}
+	var turnstileService *service.TurnstileService
+	if options.turnstileVerifier != nil {
+		turnstileService = service.NewTurnstileService(settingSvc, options.turnstileVerifier)
+	}
+	var geeTestService *service.GeeTestService
+	if options.geeTestVerifier != nil {
+		geeTestService = service.NewGeeTestService(settingSvc, options.geeTestVerifier)
+	}
 	authSvc := service.NewAuthService(
 		client,
 		userRepo,
@@ -2630,13 +2712,14 @@ CREATE TABLE IF NOT EXISTS user_affiliates (
 		cfg,
 		settingSvc,
 		emailService,
-		nil,
+		turnstileService,
 		nil,
 		promoService,
 		options.defaultSubAssigner,
 		affiliateService,
 		nil,
 	)
+	authSvc.SetGeeTestService(geeTestService)
 	userSvc := service.NewUserService(userRepo, nil, nil, nil)
 	var totpSvc *service.TotpService
 	if options.totpCache != nil || options.totpEncryptor != nil {
@@ -2658,6 +2741,34 @@ CREATE TABLE IF NOT EXISTS user_affiliates (
 		promoService: promoService,
 		totpService:  totpSvc,
 	}, client
+}
+
+type oauthPendingFlowGeeTestVerifierSpy struct {
+	called         int
+	lastCaptchaID  string
+	lastCaptchaKey string
+	lastPayload    *service.GeeTestValidateRequest
+	result         *service.GeeTestVerifyResponse
+	err            error
+}
+
+func (s *oauthPendingFlowGeeTestVerifierSpy) VerifyToken(
+	_ context.Context,
+	captchaID string,
+	captchaKey string,
+	payload *service.GeeTestValidateRequest,
+) (*service.GeeTestVerifyResponse, error) {
+	s.called++
+	s.lastCaptchaID = captchaID
+	s.lastCaptchaKey = captchaKey
+	s.lastPayload = payload
+	if s.err != nil {
+		return nil, s.err
+	}
+	if s.result != nil {
+		return s.result, nil
+	}
+	return &service.GeeTestVerifyResponse{Result: "success"}, nil
 }
 
 func boolSettingValue(v bool) string {
