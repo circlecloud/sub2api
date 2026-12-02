@@ -1,0 +1,341 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>安全验证</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --page-bg: #f6f8fb;
+      --panel-bg: #ffffff;
+      --panel-border: rgba(15, 23, 42, .08);
+      --text-primary: #111827;
+      --text-secondary: #4b5563;
+      --button-bg: #2563eb;
+      --button-bg-hover: #1d4ed8;
+      --button-text: #ffffff;
+      --error: #dc2626;
+      --shadow: 0 20px 50px rgba(15, 23, 42, .12);
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--page-bg); color: var(--text-primary); }
+    .frontend-security-check { width: min(92vw, 380px); padding: 28px; border: 1px solid var(--panel-border); border-radius: 18px; background: var(--panel-bg); box-shadow: var(--shadow); }
+    h1 { margin: 0 0 10px; font-size: 22px; }
+    p { margin: 0 0 18px; color: var(--text-secondary); line-height: 1.6; }
+    form { width: 100%; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
+    .captcha-shell { width: 100%; min-height: 44px; display: flex; align-items: center; justify-content: center; border-radius: 12px; }
+    #captcha-container { width: 100%; min-height: 44px; display: flex; align-items: center; justify-content: center; }
+    #captcha-container *, #captcha-container iframe { box-sizing: border-box; }
+    .security-check-button { width: 100%; min-height: 44px; border: 0; border-radius: 12px; padding: 12px 16px; background: var(--button-bg); color: var(--button-text); font-size: 15px; cursor: pointer; transition: background-color .18s ease, opacity .18s ease; }
+    .security-check-button:hover:not(:disabled) { background: var(--button-bg-hover); }
+    .security-check-button:disabled { cursor: not-allowed; opacity: .65; }
+    .error { color: var(--error); min-height: 20px; font-size: 14px; line-height: 1.5; }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --page-bg: #020617;
+        --panel-bg: #0f172a;
+        --panel-border: rgba(148, 163, 184, .18);
+        --text-primary: #f8fafc;
+        --text-secondary: #cbd5e1;
+        --button-bg: #3b82f6;
+        --button-bg-hover: #60a5fa;
+        --button-text: #ffffff;
+        --error: #f87171;
+        --shadow: 0 24px 60px rgba(0, 0, 0, .4);
+      }
+    }
+    @media (max-width: 380px) {
+      body { padding: 16px; }
+      .frontend-security-check { width: 100%; padding: 18px; }
+    }
+  </style>
+</head>
+<body>
+  <main class="frontend-security-check">
+    <h1>安全验证</h1>
+    <p>访问前请完成安全验证。</p>
+    <form id="security-check-form" method="post" action="/security-check">
+      <input type="hidden" name="return_to" id="return_to">
+      <input type="hidden" name="captcha_token" id="captcha_token">
+      <input type="hidden" name="tencent_captcha_ticket" id="tencent_captcha_ticket">
+      <input type="hidden" name="tencent_captcha_randstr" id="tencent_captcha_randstr">
+      <input type="hidden" name="aliyun_captcha_verify_param" id="aliyun_captcha_verify_param">
+      <div class="captcha-shell">
+        <div id="captcha-container"></div>
+      </div>
+      <button id="submit-button" class="security-check-button" type="submit" disabled>完成验证</button>
+      <div id="security-check-error" class="error"></div>
+    </form>
+  </main>
+  <script nonce="__CSP_NONCE_VALUE__">
+    window.__FRONTEND_SECURITY_CAPTCHA_CONFIG__ = __FRONTEND_SECURITY_CAPTCHA_CONFIG_JSON__;
+    window.__FRONTEND_SECURITY_RETURN_TO__ = __FRONTEND_SECURITY_RETURN_TO_JSON__;
+    window.__FRONTEND_SECURITY_ERROR__ = __FRONTEND_SECURITY_ERROR_JSON__;
+    (function () {
+      var config = window.__FRONTEND_SECURITY_CAPTCHA_CONFIG__ || {};
+      var form = document.getElementById('security-check-form');
+      var tokenInput = document.getElementById('captcha_token');
+      var tencentTicketInput = document.getElementById('tencent_captcha_ticket');
+      var tencentRandstrInput = document.getElementById('tencent_captcha_randstr');
+      var aliyunParamInput = document.getElementById('aliyun_captcha_verify_param');
+      var submitButton = document.getElementById('submit-button');
+      var errorBox = document.getElementById('security-check-error');
+      var captchaShell = document.querySelector('.captcha-shell');
+      var returnTo = window.__FRONTEND_SECURITY_RETURN_TO__ || '/';
+      var initialError = window.__FRONTEND_SECURITY_ERROR__ || '';
+      var isSubmitting = false;
+
+      document.getElementById('return_to').value = returnTo;
+      form.action = '/security-check?return_to=' + encodeURIComponent(returnTo);
+
+      function setError(message) {
+        if (typeof message === 'string') {
+          errorBox.textContent = message;
+          return;
+        }
+        errorBox.textContent = '安全验证不通过';
+      }
+
+      function hasProof() {
+        if (config.provider === 'fallback') return true;
+        if (config.provider === 'tencent') return !!(tencentTicketInput.value && tencentRandstrInput.value);
+        if (config.provider === 'aliyun') return !!aliyunParamInput.value;
+        return !!tokenInput.value;
+      }
+
+      function updateSubmitButton() {
+        submitButton.disabled = isSubmitting || !hasProof();
+      }
+
+      function submitAfterProof() {
+        updateSubmitButton();
+        if (isSubmitting || !hasProof() || submitButton.disabled) return;
+        form.requestSubmit(submitButton);
+      }
+
+      function clearProof() {
+        tokenInput.value = '';
+        tencentTicketInput.value = '';
+        tencentRandstrInput.value = '';
+        aliyunParamInput.value = '';
+        updateSubmitButton();
+      }
+
+      function setToken(token) {
+        clearProof();
+        tokenInput.value = token || '';
+        updateSubmitButton();
+      }
+
+      function setTencentProof(ticket, randstr) {
+        clearProof();
+        tencentTicketInput.value = ticket || '';
+        tencentRandstrInput.value = randstr || '';
+        updateSubmitButton();
+      }
+
+      function setAliyunProof(param) {
+        clearProof();
+        aliyunParamInput.value = param || '';
+        updateSubmitButton();
+      }
+
+      function loadScript(src, onload) {
+        var script = document.createElement('script');
+        script.src = src;
+        script.async = true;
+        script.defer = true;
+        script.onload = onload;
+        script.onerror = function () { setError('验证码加载失败，请刷新页面重试'); };
+        document.head.appendChild(script);
+      }
+
+      function renderTurnstile() {
+        window.onFrontendSecurityTurnstileLoad = function () {
+          if (!window.turnstile) return;
+          window.turnstile.render('#captcha-container', {
+            sitekey: config.site_key,
+            size: 'flexible',
+            theme: 'auto',
+            callback: function (token) {
+              setToken(token);
+              if (tokenInput.value) submitAfterProof();
+            },
+            'expired-callback': function () { setToken(''); },
+            'error-callback': function () { setToken(''); setError(); }
+          });
+        };
+        loadScript('https://challenges.cloudflare.com/turnstile/v0/api.js?onload=onFrontendSecurityTurnstileLoad');
+      }
+
+      function renderTencent() {
+        loadScript('https://turing.captcha.qcloud.com/TJCaptcha.js', function () {
+          if (!window.TencentCaptcha) {
+            setError('验证码加载失败，请刷新页面重试');
+            return;
+          }
+          var trigger = document.createElement('button');
+          trigger.type = 'button';
+          trigger.className = 'security-check-button';
+          trigger.textContent = '点击进行安全验证';
+          trigger.addEventListener('click', function () {
+            clearProof();
+            setError('');
+            try {
+              var captcha = new window.TencentCaptcha(config.app_id, function (result) {
+                if (result && result.ret === 0) {
+                  var ticket = (result.ticket || '').trim();
+                  var randstr = (result.randstr || '').trim();
+                  if (ticket && randstr && ticket.indexOf('trerror_') !== 0 && result.errorCode === undefined) {
+                    setTencentProof(ticket, randstr);
+                    setError('');
+                    trigger.textContent = '验证已完成';
+                    submitAfterProof();
+                    return;
+                  }
+                }
+                setTencentProof('', '');
+                setError(result && result.ret === 2 ? '请完成安全验证' : undefined);
+              }, {
+                userLanguage: (document.documentElement.lang || '').toLowerCase().indexOf('zh') === 0 ? 'zh-cn' : 'en'
+              });
+              captcha.show();
+            } catch (_) {
+              setTencentProof('', '');
+              setError();
+            }
+          });
+          document.getElementById('captcha-container').appendChild(trigger);
+        });
+      }
+
+      function renderAliyun() {
+        window.AliyunCaptchaConfig = { region: config.region, prefix: config.prefix };
+        loadScript('https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js', function () {
+          if (!window.initAliyunCaptcha) {
+            setError('验证码加载失败，请刷新页面重试');
+            return;
+          }
+          var container = document.getElementById('captcha-container');
+          var trigger = document.createElement('button');
+          trigger.type = 'button';
+          trigger.id = 'frontend-aliyun-captcha-button';
+          trigger.className = 'security-check-button';
+          trigger.textContent = '点击进行安全验证';
+          var element = document.createElement('div');
+          element.id = 'frontend-aliyun-captcha-element';
+          container.appendChild(trigger);
+          container.appendChild(element);
+          window.initAliyunCaptcha({
+            SceneId: config.scene_id,
+            prefix: config.prefix,
+            mode: 'popup',
+            element: '#frontend-aliyun-captcha-element',
+            button: '#frontend-aliyun-captcha-button',
+            captchaVerifyCallback: function (captchaVerifyParam) {
+              setAliyunProof(captchaVerifyParam);
+              setError('');
+              trigger.textContent = '验证已完成';
+              if (aliyunParamInput.value) submitAfterProof();
+              return { captchaResult: true };
+            },
+            onBizResultCallback: function () {},
+            getInstance: function () {},
+            slideStyle: { width: 320, height: 40 },
+            language: (document.documentElement.lang || '').toLowerCase().indexOf('zh') === 0 ? 'cn' : 'en'
+          });
+        });
+      }
+
+      function normalizeGeetestPayload(payload) {
+        if (!payload && window.__frontendSecurityGeetest) {
+          payload = window.__frontendSecurityGeetest.getValidate && window.__frontendSecurityGeetest.getValidate();
+        }
+        if (typeof payload === 'string') {
+          try { payload = JSON.parse(payload); } catch (_) { return ''; }
+        }
+        if (!payload) return '';
+        var result = {
+          lot_number: payload.lot_number || payload.lotNumber,
+          captcha_output: payload.captcha_output || payload.captchaOutput,
+          pass_token: payload.pass_token || payload.passToken,
+          gen_time: payload.gen_time || payload.genTime
+        };
+        return result.lot_number && result.captcha_output && result.pass_token && result.gen_time
+          ? JSON.stringify(result)
+          : '';
+      }
+
+      function renderGeetest() {
+        loadScript('https://static.geetest.com/v4/gt4.js', function () {
+          if (!window.initGeetest4) return;
+          window.initGeetest4({
+            captchaId: config.captcha_id,
+            product: 'float',
+            protocol: 'https://',
+            nativeButton: { width: '100%', height: '44px' }
+          }, function (captchaObj) {
+            window.__frontendSecurityGeetest = captchaObj;
+            captchaObj.appendTo && captchaObj.appendTo('#captcha-container');
+            captchaObj.onReady(function () {
+              setToken('');
+            });
+            captchaObj.onSuccess(function (payload) {
+              var token = normalizeGeetestPayload(payload);
+              setToken(token);
+              setError('');
+              if (token) submitAfterProof();
+            });
+            captchaObj.onError(function () {
+              setToken('');
+              setError();
+            });
+            captchaObj.onFail && captchaObj.onFail(function () {
+              setToken('');
+              setError();
+            });
+            captchaObj.onClose && captchaObj.onClose(function () {
+              if (!tokenInput.value) setError('请完成安全验证');
+            });
+          });
+        });
+      }
+
+      form.addEventListener('submit', function (event) {
+        if (isSubmitting) {
+          event.preventDefault();
+          return;
+        }
+        if (!hasProof()) {
+          event.preventDefault();
+          setError('请先完成安全验证');
+          return;
+        }
+        isSubmitting = true;
+        submitButton.disabled = true;
+        submitButton.textContent = '验证中...';
+      });
+
+      if (initialError) setError(initialError);
+
+      if (config.provider === 'fallback') {
+        if (captchaShell) captchaShell.hidden = true;
+        setToken('fallback');
+      } else if (config.provider === 'geetest' && config.captcha_id) {
+        renderGeetest();
+      } else if (config.provider === 'tencent' && config.app_id) {
+        renderTencent();
+      } else if (config.provider === 'aliyun' && config.scene_id && config.prefix) {
+        renderAliyun();
+      } else if (config.provider === 'turnstile' && config.site_key) {
+        renderTurnstile();
+      } else {
+        clearProof();
+        setError();
+      }
+    })();
+  </script>
+</body>
+</html>

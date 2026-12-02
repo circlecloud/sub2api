@@ -226,6 +226,8 @@ export interface PublicSettings {
   login_agreement_updated_at?: string
   login_agreement_revision?: string
   login_agreement_documents?: LoginAgreementDocument[]
+  // 可选以兼容旧后端或旧的 __APP_CONFIG__ 注入缓存；省略时按未启用处理
+  frontend_access_verification_enabled?: boolean
   turnstile_enabled: boolean
   tencent_captcha_enabled?: boolean
   tencent_captcha_app_id?: string

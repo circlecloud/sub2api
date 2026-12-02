@@ -41,11 +41,13 @@ type FrontendServer struct {
 	baseHTML    []byte
 	cache       *HTMLCache
 	settings    PublicSettingsProvider
+	gate        *frontendGate
 	overrideDir string // local file override directory
 }
 
-// NewFrontendServer creates a new frontend server with settings injection
-func NewFrontendServer(settingsProvider PublicSettingsProvider) (*FrontendServer, error) {
+// NewFrontendServer creates a new frontend server with settings injection.
+// Optional args, when provided, are FrontendAccessVerificationSettingsProvider, CaptchaVerifier, and the frontend session signing key.
+func NewFrontendServer(settingsProvider PublicSettingsProvider, optional ...any) (*FrontendServer, error) {
 	distFS, err := fs.Sub(frontendFS, "dist")
 	if err != nil {
 		return nil, err
@@ -72,6 +74,7 @@ func NewFrontendServer(settingsProvider PublicSettingsProvider) (*FrontendServer
 		baseHTML:    baseHTML,
 		cache:       cache,
 		settings:    settingsProvider,
+		gate:        newFrontendGate(frontendSecurityCheckHTML, optional...),
 		overrideDir: filepath.Join("data", "public"),
 	}, nil
 }
@@ -94,6 +97,11 @@ func (s *FrontendServer) Middleware() gin.HandlerFunc {
 			return
 		}
 
+		if path == frontendGateEntryPath {
+			s.handleFrontendSecurityCheck(c)
+			return
+		}
+
 		cleanPath := strings.TrimPrefix(path, "/")
 		if cleanPath == "" {
 			cleanPath = "index.html"
@@ -101,6 +109,9 @@ func (s *FrontendServer) Middleware() gin.HandlerFunc {
 
 		// For index.html or SPA routes, enforce the optional frontend access gate.
 		if cleanPath == "index.html" || !s.fileExists(cleanPath) {
+			if s.redirectToFrontendSecurityCheckIfNeeded(c) {
+				return
+			}
 			s.serveIndexHTML(c)
 			return
 		}
@@ -320,6 +331,12 @@ func ServeEmbeddedFrontend() gin.HandlerFunc {
 
 		if shouldBypassEmbeddedFrontend(path) {
 			c.Next()
+			return
+		}
+
+		if path == frontendGateEntryPath {
+			c.String(http.StatusNotFound, "404 page not found")
+			c.Abort()
 			return
 		}
 

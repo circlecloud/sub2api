@@ -32,6 +32,12 @@ func (h *SettingHandler) auditSettingsUpdate(c *gin.Context, before *service.Sys
 
 func diffSettings(before *service.SystemSettings, after *service.SystemSettings, beforeAuthSourceDefaults *service.AuthSourceDefaultSettings, afterAuthSourceDefaults *service.AuthSourceDefaultSettings, req UpdateSettingsRequest) []string {
 	changed := make([]string, 0, 20)
+	if !reflect.DeepEqual(before.OpenAIIntelligenceDetection, after.OpenAIIntelligenceDetection) {
+		changed = append(changed, "openai_intelligence_detection")
+	}
+	if before.FrontendAccessVerificationEnabled != after.FrontendAccessVerificationEnabled {
+		changed = append(changed, "frontend_access_verification_enabled")
+	}
 	if before.RegistrationEnabled != after.RegistrationEnabled {
 		changed = append(changed, "registration_enabled")
 	}

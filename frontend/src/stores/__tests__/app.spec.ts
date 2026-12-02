@@ -24,6 +24,7 @@ function createPublicSettings(overrides: Partial<PublicSettings> = {}): PublicSe
     promo_code_enabled: true,
     password_reset_enabled: false,
     invitation_code_enabled: false,
+    frontend_access_verification_enabled: false,
     turnstile_enabled: false,
     turnstile_site_key: '',
     site_name: 'Test Site',
