@@ -831,6 +831,8 @@ export interface SystemSettings {
   openai_stream_rectifier_adaptive_status?: OpenAIStreamRectifierAdaptiveStatus;
   openai_usage_probe_method: "responses" | "wham" | string;
   openai_responses_developer_prefix_models: string[];
+  openai_hide_group_name_in_errors: boolean;
+  openai_model_router_block: OpenAIModelRouterBlockSettings;
   openai_free_model_ids: string[];
   openai_paid_model_ids: string[];
   openai_image_stream_keepalive_enabled: boolean;
@@ -976,6 +978,10 @@ export interface SystemSettings {
   allow_user_view_error_requests: boolean;
 }
 
+export interface OpenAIModelRouterBlockSettings {
+  enabled: boolean;
+}
+
 export interface OpenAISettings {
   enable_openai_stream_rectifier: boolean;
   enable_openai_stream_response_header_rectifier: boolean;
@@ -987,6 +993,8 @@ export interface OpenAISettings {
   openai_stream_rectifier_adaptive_status?: OpenAIStreamRectifierAdaptiveStatus;
   openai_usage_probe_method: "responses" | "wham" | string;
   openai_responses_developer_prefix_models: string[];
+  openai_hide_group_name_in_errors: boolean;
+  openai_model_router_block: OpenAIModelRouterBlockSettings;
   openai_free_model_ids: string[];
   openai_paid_model_ids: string[];
   openai_image_stream_keepalive_enabled: boolean;

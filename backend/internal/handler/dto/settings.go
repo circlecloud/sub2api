@@ -388,6 +388,8 @@ type SystemSettings struct {
 	OpenAIStreamResponseHeaderRectifierTimeouts []int                                 `json:"openai_stream_response_header_rectifier_timeouts"`
 	OpenAIStreamFirstTokenRectifierTimeouts     []int                                 `json:"openai_stream_first_token_rectifier_timeouts"`
 	OpenAIUsageProbeMethod                      string                                `json:"openai_usage_probe_method"`
+	OpenAIModelRouterBlock                      service.OpenAIModelRouterBlockConfig  `json:"openai_model_router_block"`
+	OpenAIHideGroupNameInErrors                 bool                                  `json:"openai_hide_group_name_in_errors"`
 	OpenAIImageStreamKeepaliveEnabled           bool                                  `json:"openai_image_stream_keepalive_enabled"`
 	OpenAIImageStreamKeepaliveIntervalSeconds   int                                   `json:"openai_image_stream_keepalive_interval_seconds"`
 	OpenAILoginImageRequestCooldownSeconds      int                                   `json:"openai_login_image_request_cooldown_seconds"`

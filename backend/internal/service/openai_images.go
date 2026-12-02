@@ -1861,6 +1861,9 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 				break
 			}
 			if err != nil {
+				if IsModelRouterBlocked(err) {
+					return OpenAIUsage{}, 0, nil, nil, err
+				}
 				flushSSEEvent()
 				if native != nil {
 					if streamErr != nil {
@@ -1967,6 +1970,9 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 					s.tryWriteOpenAIImagesStreamLimitError(c, flusher, &clientDisconnected, &lastDownstreamWriteAt)
 					_ = resp.Body.Close()
 					return usage, imageCounter.Count(), imageCounter.Sizes(), firstTokenMs, ev.err
+				}
+				if IsModelRouterBlocked(ev.err) {
+					return OpenAIUsage{}, 0, nil, nil, ev.err
 				}
 				flushSSEEvent()
 				if native != nil {

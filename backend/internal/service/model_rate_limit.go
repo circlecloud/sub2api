@@ -45,6 +45,9 @@ func (a *Account) isModelRateLimitedWithContext(ctx context.Context, requestedMo
 		return false
 	}
 	for _, key := range a.modelRateLimitKeysForRequest(ctx, requestedModel) {
+		if a.IgnoresOpenAITransientSchedulingState() && !a.isModelRouterBlockCooldown(key) && !isIntelligenceConditionReason(a.modelRateLimitReason(key)) {
+			continue
+		}
 		if a.isRateLimitActiveForKey(key) {
 			return true
 		}
@@ -64,6 +67,9 @@ func (a *Account) GetModelRateLimitRemainingTimeWithContext(ctx context.Context,
 	}
 	remaining := time.Duration(0)
 	for _, key := range a.modelRateLimitKeysForRequest(ctx, requestedModel) {
+		if a.IgnoresOpenAITransientSchedulingState() && !a.isModelRouterBlockCooldown(key) && !isIntelligenceConditionReason(a.modelRateLimitReason(key)) {
+			continue
+		}
 		if keyRemaining := a.getRateLimitRemainingForKey(key); keyRemaining > remaining {
 			remaining = keyRemaining
 		}
@@ -189,6 +195,12 @@ func antigravityModelRateLimitKeys(account *Account, model string) []string {
 func isAntigravityGeminiImageModel(model string) bool {
 	normalized := normalizeAntigravityModelName(model)
 	return strings.HasPrefix(normalized, "gemini-") && strings.Contains(normalized, "-image")
+}
+
+func (a *Account) isModelRouterBlockCooldown(scope string) bool {
+	limits, _ := a.Extra[modelRateLimitsKey].(map[string]any)
+	limit, _ := limits[scope].(map[string]any)
+	return limit["reason"] == OpenAIModelRouterBlockCooldownReason
 }
 
 func (a *Account) modelRateLimitResetAt(scope string) *time.Time {

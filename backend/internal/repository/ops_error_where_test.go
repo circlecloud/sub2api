@@ -38,6 +38,23 @@ func TestBuildOpsErrorLogsWhere_UserScopedFilters(t *testing.T) {
 	}
 }
 
+func TestBuildOpsErrorLogsWhere_ModelRouterCategory(t *testing.T) {
+	phases, types := service.CategoryToFilter("model_router")
+	where, args := buildOpsErrorLogsWhere(&service.OpsErrorLogFilter{
+		ErrorPhasesAny: phases,
+		ErrorTypesAny:  types,
+		View:           "all",
+	})
+	if !strings.Contains(where, "e.error_phase = ANY($1) AND e.error_type = ANY($2)") {
+		t.Fatalf("model_router must filter both phase and type: %s", where)
+	}
+	if len(args) != 2 {
+		t.Fatalf("expected phase and type args, got %v", args)
+	}
+	if !strings.Contains(where, "COALESCE(e.status_code, 0) >= 400") {
+		t.Fatalf("model_router must retain the request-error status guard: %s", where)
+	}
+}
 func TestBuildOpsErrorLogsWhere_ModelFuzzy(t *testing.T) {
 	// 默认（ModelFuzzy=false）保持精确匹配
 	exact := &service.OpsErrorLogFilter{Model: "claude"}

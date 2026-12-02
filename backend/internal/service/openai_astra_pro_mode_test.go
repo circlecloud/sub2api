@@ -117,6 +117,35 @@ func TestForward_AstraOAuth_NonAstraLegacyStillStrips(t *testing.T) {
 		"non-Astra legacy mode=pro without effort injects max")
 }
 
+// TestForward_OAuth_HTTPMappedAlias_PreservesReasoningMode checks normalization
+// against the mapped model before the HTTP OAuth forwarding path transforms it.
+func TestForward_OAuth_HTTPMappedAlias_PreservesReasoningMode(t *testing.T) {
+	for _, stream := range []bool{true, false} {
+		t.Run("stream="+map[bool]string{true: "true", false: "false"}[stream], func(t *testing.T) {
+			s := newAstraOAuthSetup(t, false)
+			s.account.Credentials["model_mapping"] = map[string]any{"custom-model": "gpt-6.1-sol"}
+			inner := `{"id":"resp_test","model":"gpt-6.1-sol","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`
+			s.upstream.resp = &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(codexCompletedSSE(inner))),
+			}
+			body := astraRequestBody("custom-model", stream, "pro", "")
+
+			result, err := s.svc.Forward(context.Background(), s.c, s.account, body)
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.NotNil(t, s.upstream.lastReq)
+			require.Equal(t, http.MethodPost, s.upstream.lastReq.Method)
+			require.Equal(t, astraProCodexResponsesURL, s.upstream.lastReq.URL.String())
+			require.Equal(t, "gpt-6.1-sol", gjson.GetBytes(s.upstream.lastBody, "model").String())
+			require.Equal(t, "pro", gjson.GetBytes(s.upstream.lastBody, "reasoning.mode").String())
+			require.False(t, gjson.GetBytes(s.upstream.lastBody, "reasoning.effort").Exists(),
+				"mapped GPT-6.1 alias must not receive legacy effort=max")
+		})
+	}
+}
+
 // TestForward_AstraOAuth_ModeMatrix_Preserved runs the pro/standard/missing-mode
 // x effort=max matrix across both forward branches and both client stream modes.
 // Every attempt receives an upstream SSE fixture; assertions check the final

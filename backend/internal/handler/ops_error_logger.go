@@ -1122,6 +1122,10 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 			return
 		}
 
+		if blocked := service.GetOpenAIModelRouterBlocked(c); blocked != nil {
+			enqueueOpsErrorLog(ops, buildModelRouterBlockedOpsEntry(c, blocked))
+			return
+		}
 		if shouldSkipOpsErrorLogForCyber(c) {
 			return
 		}

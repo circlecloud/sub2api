@@ -440,9 +440,12 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	}
 
 	// 7. Send request
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
+	prepareLatencyMs := time.Since(startTime).Milliseconds()
+	SetOpsLatencyMs(c, OpsGatewayPrepareLatencyMsKey, prepareLatencyMs)
+	proxyURL, err := s.resolveOpenAIRequestProxyURL(ctx, account, upstreamReq)
+	if err != nil {
+		writeAnthropicError(c, http.StatusBadGateway, "api_error", "Resolve proxy failed")
+		return nil, fmt.Errorf("resolve proxy: %w", err)
 	}
 	// Grok may reject encrypted reasoning replayed under a different OAuth
 	// account/cache identity. Match forwardGrokResponses: one strip+retry before
@@ -1731,6 +1734,9 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			}
 		}
 		if err := scanner.Err(); err != nil {
+			if IsModelRouterBlocked(err) {
+				return nil, err
+			}
 			handleScanErr(err)
 			releaseHeld()
 			return resultWithUsage(), fmt.Errorf("stream usage incomplete: %w", err)
@@ -1814,6 +1820,9 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 				return missingTerminalErr()
 			}
 			if ev.err != nil {
+				if IsModelRouterBlocked(ev.err) {
+					return nil, ev.err
+				}
 				handleScanErr(ev.err)
 				releaseHeld()
 				return resultWithUsage(), fmt.Errorf("stream usage incomplete: %w", ev.err)

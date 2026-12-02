@@ -9,8 +9,9 @@ export function mapErrorCategory(phase?: string | null, errType?: string | null)
       return 'auth'
     case 'routing':
       return 'service_unavailable'
-    case 'account_auth':
     case 'upstream':
+      return (errType || '').toLowerCase() === 'invalid_response' ? 'model_router' : 'upstream'
+    case 'account_auth':
     case 'network':
       return 'upstream'
     case 'internal':

@@ -985,6 +985,7 @@ func TestAPIContracts(t *testing.T) {
 				}
 			}`,
 		},
+		// 本用例覆盖数据库设置优先级，并保留本地 OpenAI 调度、模型路由阻断等配置断言。
 		{
 			name: "GET /api/v1/admin/settings",
 			setup: func(t *testing.T, deps *contractDeps) {
@@ -1327,6 +1328,10 @@ func TestAPIContracts(t *testing.T) {
 					"claude_code_client_version": "",
 					"claude_code_client_version_synced": "",
 					"claude_code_version_auto_sync_enabled": true,
+					"openai_model_router_block": {
+						"enabled": false,
+						"rules": []
+					},
 					"openai_fast_policy_settings": {
 						"rules": []
 					},
@@ -1402,6 +1407,7 @@ func TestAPIContracts(t *testing.T) {
 				}
 			}`,
 		},
+		// 上游契约：数据库缺省时，OIDC/微信 OAuth 默认值来自运行时配置。
 		{
 			name: "GET /api/v1/admin/settings falls back to config oauth defaults",
 			setup: func(t *testing.T, deps *contractDeps) {
@@ -1671,6 +1677,10 @@ func TestAPIContracts(t *testing.T) {
 					"claude_code_client_version": "",
 					"claude_code_client_version_synced": "",
 					"claude_code_version_auto_sync_enabled": true,
+					"openai_model_router_block": {
+						"enabled": false,
+						"rules": []
+					},
 					"openai_fast_policy_settings": {
 						"rules": []
 					},

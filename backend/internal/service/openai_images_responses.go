@@ -2249,6 +2249,9 @@ func (s *OpenAIGatewayService) handleOpenAIImagesOAuthStreamingResponse(
 				break
 			}
 			if err != nil {
+				if IsModelRouterBlocked(err) {
+					return OpenAIUsage{}, 0, nil, nil, err
+				}
 				if done, processErr := flushData(); processErr != nil {
 					return usage, imageCount, imageOutputSizes, firstTokenMs, processErr
 				} else if done {
@@ -2356,6 +2359,9 @@ func (s *OpenAIGatewayService) handleOpenAIImagesOAuthStreamingResponse(
 					s.tryWriteOpenAIImagesStreamLimitError(c, flusher, &clientDisconnected, &lastDownstreamWriteAt)
 					_ = resp.Body.Close()
 					return usage, imageCount, imageOutputSizes, firstTokenMs, ev.err
+				}
+				if IsModelRouterBlocked(ev.err) {
+					return OpenAIUsage{}, 0, nil, nil, ev.err
 				}
 				if done, processErr := flushData(); processErr != nil {
 					return usage, imageCount, imageOutputSizes, firstTokenMs, processErr

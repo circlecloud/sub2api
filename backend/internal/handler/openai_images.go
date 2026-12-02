@@ -436,6 +436,11 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 		if result != nil && result.FirstTokenMs != nil {
 			service.SetOpsLatencyMs(c, service.OpsTimeToFirstTokenMsKey, int64(*result.FirstTokenMs))
 		}
+		if service.IsModelRouterBlocked(err) {
+			stopJSONKeepalive()
+			writeModelRouterBlockedError(c, err)
+			return
+		}
 		if err != nil && ((result != nil && (result.ClientDisconnect || result.ClientDisconnected)) || failoverClientGone(c)) {
 			pendingImageCooldown.discardAttempt(err)
 			if hasBillableCodexImagesResult(result) {

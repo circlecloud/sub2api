@@ -4822,6 +4822,28 @@ func TestTryAdvanceOpenAIWSBillingGroup_GenerationTracksActualGroupChange(t *tes
 	})
 }
 
+func TestApplyOpenAIWSUsageBillingState_DetachedConnectionState(t *testing.T) {
+	t.Run("subscription", func(t *testing.T) {
+		apiKey := &service.APIKey{Group: &service.Group{SubscriptionType: service.SubscriptionTypeSubscription}}
+		original := &service.UserSubscription{DailyUsageUSD: 1, WeeklyUsageUSD: 2, MonthlyUsageUSD: 3}
+		updated := original
+		require.True(t, applyOpenAIWSUsageBillingState(nil, apiKey, &updated, &service.OpenAIRecordUsageResult{
+			UsageLog: &service.UsageLog{ActualCost: 5},
+		}))
+		require.NotSame(t, original, updated)
+		require.Equal(t, []float64{6, 7, 8}, []float64{updated.DailyUsageUSD, updated.WeeklyUsageUSD, updated.MonthlyUsageUSD})
+		require.Equal(t, []float64{1, 2, 3}, []float64{original.DailyUsageUSD, original.WeeklyUsageUSD, original.MonthlyUsageUSD})
+	})
+	t.Run("balance", func(t *testing.T) {
+		apiKey := &service.APIKey{User: &service.User{Balance: 42.5}}
+		newBalance := 1.25
+		require.True(t, applyOpenAIWSUsageBillingState(nil, apiKey, nil, &service.OpenAIRecordUsageResult{
+			Billing: &service.UsageBillingApplyResult{Applied: true, NewBalance: &newBalance},
+		}))
+		require.Equal(t, newBalance, apiKey.User.Balance)
+	})
+}
+
 func TestApplyOpenAIWSUsageBillingState_IgnoresUnappliedBillingResult(t *testing.T) {
 	subscriptionGroup := &service.Group{ID: 4501, SubscriptionType: service.SubscriptionTypeSubscription}
 	subscriptionAPIKey := &service.APIKey{Group: subscriptionGroup}
@@ -10725,9 +10747,10 @@ func TestOpenAIResponsesWebSocket_FirstOutputTimeoutWithoutDownstreamReusesClien
 			firstHitCh <- payload
 		}
 
-		writeCtx, cancelWrite := context.WithTimeout(r.Context(), 3*time.Second)
-		_ = conn.Write(writeCtx, coderws.MessageText, []byte(`{"type":"error","error":{"code":"rate_limit_exceeded","type":"usage_limit_reached","message":"The usage limit has been reached"}}`))
-		cancelWrite()
+		select {
+		case <-r.Context().Done():
+		case <-time.After(3 * time.Second):
+		}
 	}))
 	defer firstUpstream.Close()
 
@@ -10746,10 +10769,21 @@ func TestOpenAIResponsesWebSocket_FirstOutputTimeoutWithoutDownstreamReusesClien
 			secondHitCh <- payload
 		}
 
-		writeCtx, cancelWrite := context.WithTimeout(r.Context(), 3*time.Second)
-		_ = conn.Write(writeCtx, coderws.MessageText, []byte(`{"type":"response.completed","response":{"id":"resp_ws_failover_ok","model":"gpt-5.1","usage":{"input_tokens":1,"output_tokens":1}}}`))
-		cancelWrite()
-		_ = conn.Close(coderws.StatusNormalClosure, "done")
+		for _, event := range []string{
+			`{"type":"response.created","response":{"id":"resp_ws_timeout_b","model":"gpt-5.1"}}`,
+			`{"type":"response.output_text.delta","response_id":"resp_ws_timeout_b","delta":"recovered"}`,
+			`{"type":"response.completed","response":{"id":"resp_ws_timeout_b","model":"gpt-5.1","usage":{"input_tokens":1,"output_tokens":1}}}`,
+		} {
+			writeCtx, cancelWrite := context.WithTimeout(r.Context(), 3*time.Second)
+			writeErr := conn.Write(writeCtx, coderws.MessageText, []byte(event))
+			cancelWrite()
+			if writeErr != nil {
+				return
+			}
+		}
+		readCtx, cancelRead = context.WithTimeout(r.Context(), 3*time.Second)
+		_, _, _ = conn.Read(readCtx)
+		cancelRead()
 	}))
 	defer secondUpstream.Close()
 
@@ -11326,10 +11360,8 @@ func runOpenAIResponsesWebSocketUsageLogCase(t *testing.T, tc openAIResponsesWSU
 		}
 	}
 
-	expectedFrames := len(followups) + 1
-	if handshakeLimit {
-		expectedFrames--
-		require.Equal(t, int32(2), firstConnections.Load(), "the same account must reject the replacement handshake")
+	if useHTTPUpstream {
+		upstreamErrCh <- nil
 	}
 	if tc.postCompletedEventCount == 0 || wsMode != service.OpenAIWSIngressModeCtxPool {
 		select {
@@ -11539,7 +11571,6 @@ func runOpenAIResponsesWebSocketBillingGroupExhaustionCase(t *testing.T, tc open
 	cfg.Default.RateMultiplier = 1
 	cfg.Security.URLAllowlist.Enabled = false
 	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
-	cfg.Gateway.OpenAIFirstOutputTimeoutSeconds = 1
 	cfg.Gateway.OpenAIWS.Enabled = true
 	cfg.Gateway.OpenAIWS.APIKeyEnabled = true
 	cfg.Gateway.OpenAIWS.ResponsesWebsocketsV2 = true
@@ -11547,20 +11578,16 @@ func runOpenAIResponsesWebSocketBillingGroupExhaustionCase(t *testing.T, tc open
 	cfg.Gateway.OpenAIWS.DialTimeoutSeconds = 3
 	cfg.Gateway.OpenAIWS.ReadTimeoutSeconds = 3
 	cfg.Gateway.OpenAIWS.WriteTimeoutSeconds = 3
-	cfg.Gateway.OpenAIWS.IngressInterTurnIdleTimeoutSeconds = 3
-	cfg.Gateway.MaxAccountSwitches = 3
+	cfg.Gateway.OpenAIWS.OAuthEnabled = tc.splitTextModels && mode == service.OpenAIWSIngressModeHTTPBridge
 
-	accountRepo := &openAIWSFailoverHandlerAccountRepoStub{accounts: accounts}
-	rateLimitSvc := service.NewRateLimitService(accountRepo, nil, cfg, nil, nil)
-	billingCacheSvc := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
-	gatewaySvc := service.NewOpenAIGatewayService(
-		accountRepo, nil, nil, nil, nil, nil, nil, cfg, nil, nil,
-		service.NewBillingService(cfg, nil), rateLimitSvc, billingCacheSvc,
-		nil, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil,
-	)
-	cache := &concurrencyCacheMock{
-		acquireUserSlotFn: func(context.Context, int64, int, string) (bool, error) { return true, nil },
-		acquireAccountSlotFn: func(context.Context, int64, int, string) (bool, error) {
+	accountRepo := openAIHandlerAccountRepoStub{accounts: accounts}
+	usageRepo := &openAIWSUsageHandlerUsageLogRepoStub{created: make(chan *service.UsageLog, 4)}
+	subRepo := &openAIWSBillingGroupSubRepoStub{subs: subs}
+	billingCacheSvc := service.NewBillingCacheService(nil, openAIHandlerUserRepoStub{user: user}, subRepo, nil, nil, nil, cfg)
+	var acquiresMu sync.Mutex
+	var accountAcquires []int64
+	concurrencyCache := &concurrencyCacheMock{
+		acquireUserSlotFn: func(ctx context.Context, userID int64, maxConcurrency int, requestID string) (bool, error) {
 			return true, nil
 		},
 		acquireAccountSlotFn: func(ctx context.Context, accountID int64, maxConcurrency int, requestID string) (bool, error) {
@@ -11686,7 +11713,6 @@ func runOpenAIResponsesWebSocketBillingGroupExhaustionCase(t *testing.T, tc open
 		concurrencyHelper:   NewConcurrencyHelper(concurrencySvc, SSEPingFormatNone, time.Second),
 		cfg:                 cfg,
 	}
-
 	apiKey := &service.APIKey{
 		ID:      1804,
 		Group:   firstGroup,
@@ -11717,7 +11743,6 @@ func runOpenAIResponsesWebSocketBillingGroupExhaustionCase(t *testing.T, tc open
 			routeState.RecordFailure(0, service.GroupFailurePhaseHandler, service.GroupFailureCodeNoAvailableAccounts, "", service.ErrNoAvailableAccounts)
 		}
 	}
-	handlerDone := make(chan struct{})
 	router := gin.New()
 	router.Use(func(c *gin.Context) {
 		c.Set(string(middleware.ContextKeyAPIKey), apiKey)
@@ -11735,53 +11760,13 @@ func runOpenAIResponsesWebSocketBillingGroupExhaustionCase(t *testing.T, tc open
 		}
 		c.Next()
 	})
-	router.GET("/openai/v1/responses", func(c *gin.Context) {
-		h.ResponsesWebSocket(c)
-		close(handlerDone)
-	})
+	router.GET("/openai/v1/responses", h.ResponsesWebSocket)
 	handlerServer := httptest.NewServer(router)
 	defer handlerServer.Close()
 
-	dialCtx, cancelDial := context.WithTimeout(context.Background(), 3*time.Second)
-	clientConn, _, err := coderws.Dial(
-		dialCtx,
-		"ws"+strings.TrimPrefix(handlerServer.URL, "http")+"/openai/v1/responses",
-		&coderws.DialOptions{CompressionMode: coderws.CompressionContextTakeover},
-	)
-	cancelDial()
-	require.NoError(t, err)
-	defer func() { _ = clientConn.CloseNow() }()
-
-	writeCtx, cancelWrite := context.WithTimeout(context.Background(), 3*time.Second)
-	err = clientConn.Write(writeCtx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5.1","stream":false}`))
-	cancelWrite()
-	require.NoError(t, err)
-
-	var eventTypes []string
-	readCtx, cancelRead := context.WithTimeout(context.Background(), 6*time.Second)
-	for {
-		_, event, readErr := clientConn.Read(readCtx)
-		require.NoError(t, readErr)
-		eventType := gjson.GetBytes(event, "type").String()
-		eventTypes = append(eventTypes, eventType)
-		if eventType == "response.completed" {
-			require.Equal(t, "resp_ws_timeout_b", gjson.GetBytes(event, "response.id").String())
-			break
-		}
-	}
-	cancelRead()
-	require.Contains(t, eventTypes, "response.output_text.delta")
-	require.NoError(t, clientConn.Close(coderws.StatusNormalClosure, "done"))
-
-	select {
-	case <-handlerDone:
-	case <-time.After(3 * time.Second):
-		t.Fatal("websocket handler did not finish after healthy failover turn")
-	}
-	select {
-	case <-firstHitCh:
-	case <-time.After(3 * time.Second):
-		t.Fatal("first upstream did not receive replayable request")
+	userAgent := strings.TrimSpace(tc.userAgent)
+	if userAgent == "" {
+		userAgent = "NarraFork test"
 	}
 	dialCtx, cancelDial := context.WithTimeout(context.Background(), 3*time.Second)
 	clientConn, _, err := coderws.Dial(dialCtx, "ws"+strings.TrimPrefix(handlerServer.URL, "http")+"/openai/v1/responses", &coderws.DialOptions{

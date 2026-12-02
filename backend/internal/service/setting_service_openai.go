@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -52,6 +53,15 @@ func appendOpenAISettingsUpdates(updates map[string]string, settings *SystemSett
 	if settings == nil {
 		return nil
 	}
+
+	if err := settings.OpenAIModelRouterBlock.Validate(); err != nil {
+		return err
+	}
+	routerBlockJSON, err := json.Marshal(settings.OpenAIModelRouterBlock.Clone())
+	if err != nil {
+		return err
+	}
+	updates[SettingKeyOpenAIModelRouterBlock] = string(routerBlockJSON)
 
 	updates[SettingKeyEnableOpenAIStreamRectifier] = fmtBool(settings.EnableOpenAIStreamRectifier)
 	updates[SettingKeyEnableOpenAIStreamResponseHeaderRectifier] = fmtBool(settings.EnableOpenAIStreamResponseHeaderRectifier)
@@ -132,6 +142,13 @@ func applyOpenAISettingsFromMap(result *SystemSettings, settings map[string]stri
 		return
 	}
 
+	result.OpenAIModelRouterBlock = OpenAIModelRouterBlockConfig{}.Clone()
+	if raw, exists := settings[SettingKeyOpenAIModelRouterBlock]; exists {
+		if err := json.Unmarshal([]byte(raw), &result.OpenAIModelRouterBlock); err != nil {
+			result.OpenAIModelRouterBlock.parseError = err
+			slog.Error("[Setting] invalid openai_model_router_block configuration", "error", err)
+		}
+	}
 	result.EnableOpenAIStreamRectifier = parseBoolSettingOrDefault(settings, SettingKeyEnableOpenAIStreamRectifier, defaultOpenAIStreamRectifierEnabledFromConfig(cfg))
 	result.EnableOpenAIStreamResponseHeaderRectifier = parseBoolSettingOrDefault(settings, SettingKeyEnableOpenAIStreamResponseHeaderRectifier, defaultOpenAIStreamResponseHeaderRectifierEnabledFromConfig(cfg))
 	result.EnableOpenAIStreamFirstTokenRectifier = parseBoolSettingOrDefault(settings, SettingKeyEnableOpenAIStreamFirstTokenRectifier, defaultOpenAIStreamFirstTokenRectifierEnabledFromConfig(cfg))
@@ -194,6 +211,7 @@ func copyOpenAISettings(target *SystemSettings, source *SystemSettings) {
 	if target == nil || source == nil {
 		return
 	}
+	target.OpenAIModelRouterBlock = source.OpenAIModelRouterBlock.Clone()
 	target.EnableOpenAIStreamRectifier = source.EnableOpenAIStreamRectifier
 	target.EnableOpenAIStreamResponseHeaderRectifier = source.EnableOpenAIStreamResponseHeaderRectifier
 	target.EnableOpenAIStreamFirstTokenRectifier = source.EnableOpenAIStreamFirstTokenRectifier

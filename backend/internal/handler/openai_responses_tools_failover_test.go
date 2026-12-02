@@ -120,6 +120,37 @@ func TestResponsesSolToolsFailoverExhausted(t *testing.T) {
 	}
 }
 
+func TestResponsesSolToolsFailoverStreamMode(t *testing.T) {
+	toolsUnsupported := &service.UpstreamFailoverError{
+		StatusCode: http.StatusBadRequest,
+		Stage:      service.GatewayFailureStageRequestCompatibility,
+		Reason:     service.OpenAIResponsesToolsUnsupportedReason,
+	}
+	for _, tc := range []struct {
+		name          string
+		streamStarted bool
+		reqStream     bool
+		failure       *service.UpstreamFailoverError
+		wantSSE       bool
+	}{
+		{"json compatibility", false, false, toolsUnsupported, false},
+		{"unstarted compatibility", false, true, toolsUnsupported, false},
+		{"started compatibility", true, true, toolsUnsupported, true},
+		{"started without stream flag", true, false, toolsUnsupported, true},
+		{"unstarted 429", false, true, &service.UpstreamFailoverError{StatusCode: http.StatusTooManyRequests}, false},
+		{"started 429", true, true, &service.UpstreamFailoverError{StatusCode: http.StatusTooManyRequests}, true},
+		{"other 400", false, true, &service.UpstreamFailoverError{StatusCode: http.StatusBadRequest}, true},
+		{"other compatibility", false, true, &service.UpstreamFailoverError{StatusCode: http.StatusBadRequest, Stage: service.GatewayFailureStageRequestCompatibility}, true},
+		{"upstream 503", false, true, &service.UpstreamFailoverError{StatusCode: http.StatusServiceUnavailable}, true},
+		{"json upstream 503", false, false, &service.UpstreamFailoverError{StatusCode: http.StatusServiceUnavailable}, false},
+		{"legacy nil failure", false, true, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.wantSSE, shouldEmitOpenAIResponsesFailoverAsSSE(tc.streamStarted, tc.reqStream, tc.failure))
+		})
+	}
+}
+
 func TestResponsesSolToolsFreshDBFallbackRecovers(t *testing.T) {
 	accounts := solToolsTestAccounts(false, false, true)
 	before, err := json.Marshal(accounts)

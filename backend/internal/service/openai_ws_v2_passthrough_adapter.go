@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -1084,6 +1085,18 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	// 因此使用 atomic.Pointer[string] 在 filter（runClientToUpstream
 	// goroutine）和 OnTurnComplete / final result（runUpstreamToClient
 	// goroutine）之间同步当前 turn 的 usage metadata。
+	type routerTurnState struct {
+		snapshot       *ModelRouterBlockSnapshot
+		model          string
+		confirmBlocked func(error)
+	}
+	newRouterTurn := func(payload []byte, requestedModel string) *routerTurnState {
+		snapshot := s.settingService.GetOpenAIModelRouterBlockSnapshot(ctx)
+		model := gjson.GetBytes(payload, "model").String()
+		return &routerTurnState{snapshot: snapshot, model: model, confirmBlocked: s.newModelRouterBlockCooldown(withModelRouterSchedulingModel(ctx, account, requestedModel), account, snapshot, model)}
+	}
+	var routerTurn atomic.Pointer[routerTurnState]
+	routerTurn.Store(newRouterTurn(firstClientMessage, initialRequestModel))
 	usageMeta.initFromFirstFrame(firstClientMessage, capturedSessionModel)
 	usageMeta.captureRequestedReasoningEffort(originalFirstClientMessage, capturedSessionModel)
 	_, initialUpstreamModel := usageMeta.turnModels(initialRequestModel)
@@ -1474,6 +1487,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				if instructionsMigrated {
 					syncOpenAIResponsesInstructionsEcho(c, out)
 				}
+				routerTurn.Store(newRouterTurn(out, requestModelForThisFrame))
 				termination.upstreamWrite.Unlock()
 				acceptedTurn = true
 			}
@@ -1768,6 +1782,24 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				turn.record(c, nil, handshakeHeaders, wrapOpenAIWSIngressTurnError(exit.Stage, exit.Err, exit.WroteDownstream))
 			},
 			BeforeRelayCancel: func(exit openaiwsv2.RelayExit) {
+				if IsModelRouterBlocked(exit.Err) {
+					RecordOpenAIModelRouterBlocked(c, exit.Err, "websocket_passthrough")
+					termination.closing.Store(true)
+					termination.clientWrite.Lock()
+					defer termination.clientWrite.Unlock()
+					payload, _ := json.Marshal(map[string]any{"type": "error", "error": map[string]string{"type": ModelRouterBlockedErrorType, "code": ModelRouterBlockedErrorCode, "message": exit.Err.Error()}})
+					writeCtx, cancel := context.WithTimeout(context.Background(), s.openAIWSWriteTimeout())
+					_ = clientFrameConn.writeFrame(writeCtx, coderws.MessageText, payload)
+					cancel()
+					terminationHandled.Store(true)
+					_ = clientConn.Close(coderws.StatusPolicyViolation, "model_router")
+					_ = clientConn.CloseNow()
+					return
+				}
+				termination.closing.Store(true)
+				if exit.Stage == "read_client" {
+					relayClientDisconnected.Store(true)
+				}
 				if context.Cause(ctx) != nil {
 					termination.closing.Store(true)
 					return
