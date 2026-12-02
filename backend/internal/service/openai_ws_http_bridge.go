@@ -851,6 +851,11 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		}
 		eventType, eventResponseID, _ := parseOpenAIWSEventEnvelope(upstreamMessage)
 		responseModelObserver.ObserveOpenAI(upstreamMessage, eventType)
+		// Filter only the actual gateway extension events on the upstream SSE path.
+		// Never filter thread/turn/item protocol events.
+		if s.settingService != nil && s.settingService.IsIDEExtensionUpstreamEventsBlocked(ctx) && IsIDEExtensionUpstreamEvent(eventType) {
+			continue
+		}
 		if responseID == "" && eventResponseID != "" {
 			responseID = eventResponseID
 		}

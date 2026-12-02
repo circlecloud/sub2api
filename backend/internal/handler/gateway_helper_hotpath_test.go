@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -787,6 +788,47 @@ func TestWaitForAccountSelectionPlan_ZeroTimeoutUsesDefaultUntilParentCancellati
 	require.ErrorIs(t, <-result, context.Canceled)
 }
 
+func TestConcurrencyHelper_OpenAIQueueEvent_StreamWritesQueueAndClear(t *testing.T) {
+	cache := &helperConcurrencyCacheStub{userSeq: []bool{false, true}, waitAllowed: true}
+	helper := NewConcurrencyHelper(service.NewConcurrencyService(cache), SSEPingFormatNone, 5*time.Millisecond)
+	helper.EnableOpenAIQueueEvents()
+	c, rec := newHelperTestContext(http.MethodPost, "/openai/v1/responses")
+	setOpenAIIDEExtensionEventsAllowed(c, true)
+	streamStarted := false
+
+	release, err := helper.AcquireUserSlotWithQueue(c, 404, 1, true, &streamStarted)
+	require.NoError(t, err)
+	require.NotNil(t, release)
+	release()
+
+	body := rec.Body.String()
+	require.True(t, streamStarted)
+	require.Contains(t, body, "event: queueEvent")
+	require.Contains(t, body, "queueMessage")
+	require.Contains(t, body, "请求排队中 当前 1 队列 1 请稍候...")
+	require.Equal(t, 1, strings.Count(body, "请求排队中 当前 1 队列 1 请稍候..."), "unchanged queue position must not emit duplicate events, body=%q", body)
+	require.True(t, strings.Contains(body, `"queueMessage":""`), "expected clear queue event, body=%q", body)
+}
+
+func TestConcurrencyHelper_OpenAIQueueEvent_ProxyIPWaitWritesAndClears(t *testing.T) {
+	cache := &helperConcurrencyCacheStub{accountSeq: []bool{false, true}, accountWaitCount: 1}
+	helper := NewConcurrencyHelper(service.NewConcurrencyService(cache), SSEPingFormatNone, 5*time.Millisecond)
+	helper.EnableOpenAIQueueEvents()
+	c, rec := newHelperTestContext(http.MethodPost, "/openai/v1/responses")
+	setOpenAIIDEExtensionEventsAllowed(c, true)
+	streamStarted := false
+
+	release, err := helper.waitForSlotWithPingTimeout(c, "proxy_ip", 405, 1, time.Second, true, &streamStarted, true)
+	require.NoError(t, err)
+	require.NotNil(t, release)
+	release()
+
+	body := rec.Body.String()
+	require.True(t, streamStarted)
+	require.Contains(t, body, "代理 IP 排队中 当前 1 队列 1 请稍候...")
+	require.True(t, strings.Contains(body, `"queueMessage":""`), "expected clear queue event, body=%q", body)
+}
+
 func TestConcurrencyHelper_OpenAIQueueEvent_UnauthorizedClientStillQueuesWithoutControlEvents(t *testing.T) {
 	cache := &helperConcurrencyCacheStub{userSeq: []bool{false, true}, waitAllowed: true}
 	helper := NewConcurrencyHelper(service.NewConcurrencyService(cache), SSEPingFormatNone, 5*time.Millisecond)
@@ -804,6 +846,113 @@ func TestConcurrencyHelper_OpenAIQueueEvent_UnauthorizedClientStillQueuesWithout
 	require.Equal(t, 2, cache.userAcquireCalls)
 	require.Equal(t, 1, cache.userWaitIncrements)
 	require.Equal(t, 1, cache.userWaitDecrements)
+}
+
+func TestConcurrencyHelper_OpenAIQueueEvent_UserPositionMessages(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		queuePosition int
+		queueLength   int
+		want          string
+	}{
+		{
+			name:          "third_in_five",
+			queuePosition: 3,
+			queueLength:   5,
+			want:          "请求排队中 当前 3 队列 5 请稍候...",
+		},
+		{
+			name:          "someone_enters_after_this_request",
+			queuePosition: 3,
+			queueLength:   6,
+			want:          "请求排队中 当前 3 队列 6 请稍候...",
+		},
+		{
+			name:          "someone_ahead_leaves",
+			queuePosition: 2,
+			queueLength:   5,
+			want:          "请求排队中 当前 2 队列 5 请稍候...",
+		},
+		{
+			name:          "someone_behind_leaves",
+			queuePosition: 3,
+			queueLength:   5,
+			want:          "请求排队中 当前 3 队列 5 请稍候...",
+		},
+		{
+			name:          "negative_counts_are_clamped",
+			queuePosition: -2,
+			queueLength:   -3,
+			want:          "请求排队中 当前 0 队列 0 请稍候...",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cache := &helperConcurrencyCacheStub{waitCount: tc.queueLength}
+			helper := NewConcurrencyHelper(service.NewConcurrencyService(cache), SSEPingFormatNone, 5*time.Millisecond)
+			helper.EnableOpenAIQueueEvents()
+			c, rec := newHelperTestContext(http.MethodPost, "/openai/v1/responses")
+			setOpenAIIDEExtensionEventsAllowed(c, true)
+			streamStarted := false
+			queueState := &queueEventState{position: tc.queuePosition}
+
+			written := helper.writeUserQueueEvent(c, 909, true, &streamStarted, queueState)
+
+			require.True(t, written)
+			require.True(t, streamStarted)
+			require.Contains(t, rec.Body.String(), tc.want)
+		})
+	}
+}
+
+func TestConcurrencyHelper_OpenAIQueueEvent_AccountWaitWritesQueueAndClear(t *testing.T) {
+	cache := &helperConcurrencyCacheStub{accountSeq: []bool{false, true}, accountWaitCount: 4}
+	helper := NewConcurrencyHelper(service.NewConcurrencyService(cache), SSEPingFormatNone, 5*time.Millisecond)
+	helper.EnableOpenAIQueueEvents()
+	c, rec := newHelperTestContext(http.MethodPost, "/openai/v1/responses")
+	setOpenAIIDEExtensionEventsAllowed(c, true)
+	streamStarted := false
+
+	release, err := helper.AcquireAccountSlotWithWaitTimeout(c, 606, 10, 300*time.Millisecond, true, &streamStarted)
+	require.NoError(t, err)
+	require.NotNil(t, release)
+	release()
+
+	body := rec.Body.String()
+	require.True(t, streamStarted)
+	require.Contains(t, body, "event: queueEvent")
+	require.Contains(t, body, "账号排队中 当前 4 队列 4 请稍候...")
+	require.Equal(t, 1, strings.Count(body, "账号排队中 当前 4 队列 4 请稍候..."), "unchanged account queue position must not emit duplicate events, body=%q", body)
+	require.True(t, strings.Contains(body, `"queueMessage":""`), "expected clear queue event, body=%q", body)
+}
+
+func TestConcurrencyHelper_OpenAIQueueEvent_RefreshesWaitingCountBeforeRetry(t *testing.T) {
+	cache := &helperConcurrencyCacheStub{userSeq: []bool{false, false, true}, waitAllowed: true, waitCount: 2}
+	helper := NewConcurrencyHelper(service.NewConcurrencyService(cache), SSEPingFormatNone, time.Hour)
+	helper.EnableOpenAIQueueEvents()
+	c, rec := newHelperTestContext(http.MethodPost, "/openai/v1/responses")
+	setOpenAIIDEExtensionEventsAllowed(c, true)
+	streamStarted := false
+	time.AfterFunc(20*time.Millisecond, func() {
+		cache.mu.Lock()
+		cache.waitCount = 2
+		cache.mu.Unlock()
+	})
+
+	release, err := helper.AcquireUserSlotWithQueue(c, 505, 3, true, &streamStarted)
+	require.NoError(t, err)
+	require.NotNil(t, release)
+	release()
+
+	body := rec.Body.String()
+	require.True(t, streamStarted)
+	require.Contains(t, body, "请求排队中 当前 3 队列 3 请稍候...")
+	require.Contains(t, body, "请求排队中 当前 2 队列 2 请稍候...")
+	require.Equal(t, 1, strings.Count(body, "请求排队中 当前 2 队列 2 请稍候..."), "unchanged refreshed position must not be repeated, body=%q", body)
+	require.Less(t,
+		strings.Index(body, "请求排队中 当前 3 队列 3 请稍候..."),
+		strings.Index(body, "请求排队中 当前 2 队列 2 请稍候..."),
+	)
+	require.True(t, strings.Contains(body, `"queueMessage":""`), "expected clear queue event, body=%q", body)
 }
 
 type helperConcurrencyCacheStubWithError struct {

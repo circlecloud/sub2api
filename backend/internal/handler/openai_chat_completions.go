@@ -23,6 +23,7 @@ import (
 func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 	streamStarted := false
 	defer h.recoverResponsesPanic(c, &streamStarted)
+	bindOpenAIIDEExtensionEventAllowance(c, h)
 
 	requestStart := time.Now()
 
@@ -228,6 +229,11 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 	c.Request = c.Request.WithContext(ccPricingCtx)
 
 	for {
+		// 每次分组切换后重新解析调度模型；Kiro 保留自身转发映射语义。
+		forwardModel := reqModel
+		if requestPlatform != service.PlatformKiro {
+			forwardModel = openAIChannelForwardModel(channelMapping, reqModel)
+		}
 		if failoverClientGone(c) {
 			return
 		}
@@ -241,6 +247,25 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			rectifierRetrySelection = nil
 		} else {
 			reqLog.Debug("openai_chat_completions.account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
+			// 保留渠道模型库存限制；通过后沿用上游账号调度逻辑。
+			if restrictionErr := h.gatewayService.OpenAIRequestChannelRestrictionError(c.Request.Context(), apiKey.GroupID, reqModel); restrictionErr != nil {
+				err = restrictionErr
+			} else {
+				selection, scheduleDecision, err = h.gatewayService.SelectAccountWithSchedulerForCapability(
+					c.Request.Context(),
+					apiKey.GroupID,
+					"",
+					sessionHash,
+					forwardModel,
+					failedAccountIDs,
+					service.OpenAIUpstreamTransportAny,
+					service.OpenAIEndpointCapabilityChatCompletions,
+					false,
+					false,
+					true,
+					requestPlatform,
+				)
+			}
 		}
 		if err != nil {
 			if failoverClientGone(c) {
@@ -455,7 +480,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 						h.gatewayService.ReportProxyPoolUpstreamStatus(c.Request.Context(), account, failoverErr.StatusCode)
 					}
 					if failoverErr.ShouldReportAccountScheduleFailure() {
-						h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, reqModel, false, nil), false, nil, err)
+						h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIForwardSchedulingModel(account, forwardModel, nil), false, nil, err)
 					}
 					if !failoverErr.ShouldRetryNextAccount() {
 						pendingImageCooldown.finalize(c.Request.Context())
@@ -507,7 +532,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 					)
 					continue
 				}
-				h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, reqModel, false, nil), false, nil, err)
+				h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, forwardModel, false, nil), false, nil, err)
 				upstreamErrorAlreadyCommunicated := openAIForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err)
 				recordOpenAIStreamRectifierSampleIf(recordRectifierSamples, c.Request.Context(), h.gatewayService, buildOpenAIStreamRectifierFailureSample(rectifierScope, account.ID, "", service.GetOpsRectifierRetryCount(c), rectifierState, openAIForwardFailureStatusCode(err)))
 				wroteFallback := false

@@ -1375,6 +1375,32 @@ func recordOpenAIStreamKeepaliveBytes(c *gin.Context, written int) {
 	c.Set(openAIStreamKeepaliveBytesKey, current+written)
 }
 
+const (
+	openAIStreamAttemptOutputBoundaryKey = "openai_stream_attempt_output_boundary"
+	openAIIDEStreamEventBytesKey         = "openai_ide_stream_event_bytes"
+)
+
+// RecordOpenAIIDEStreamEventBytes accounts only locally generated IDE events.
+// Existing model output must never become a replayable prefix on a new attempt.
+func RecordOpenAIIDEStreamEventBytes(c *gin.Context, written int) {
+	if c == nil || written <= 0 {
+		return
+	}
+	total := c.GetInt(openAIIDEStreamEventBytesKey) + written
+	c.Set(openAIIDEStreamEventBytesKey, total)
+	c.Set(openAIStreamAttemptOutputBoundaryKey, total)
+}
+
+func beginOpenAIStreamAttemptOutput(c *gin.Context) {
+	if c != nil && c.Writer != nil {
+		boundary := -1
+		if written := c.GetInt(openAIIDEStreamEventBytesKey); written > 0 {
+			boundary = written
+		}
+		c.Set(openAIStreamAttemptOutputBoundaryKey, boundary)
+	}
+}
+
 func openAIStreamClientOutputStarted(c *gin.Context, localStarted bool) bool {
 	if localStarted {
 		return true
@@ -1382,10 +1408,18 @@ func openAIStreamClientOutputStarted(c *gin.Context, localStarted bool) bool {
 	if c == nil || c.Writer == nil {
 		return false
 	}
-	// compact keepalive comments commit the HTTP response as 200, but they are
-	// not semantic model output and therefore must not block a safe retry.
-	// Without a compact keepalive this is equivalent to checking Writer.Size().
-	return OpenAICompactKeepaliveAdjustedWrittenSize(c) >= 0
+	if IsResponseCommitted(c) {
+		return true
+	}
+	// IDE events precede this upstream attempt; compact heartbeats are also
+	// non-semantic. Only newly written attempt output blocks a safe retry.
+	written := OpenAICompactKeepaliveAdjustedWrittenSize(c)
+	if value, found := c.Get(openAIStreamAttemptOutputBoundaryKey); found {
+		if boundary, ok := value.(int); ok {
+			return written > boundary
+		}
+	}
+	return written >= 0
 }
 
 func openAIStreamEventIsPreamble(eventType string) bool {
@@ -2811,6 +2845,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	mappedModel string,
 	imageIntentOverride ...bool,
 ) (*openaiStreamingResultPassthrough, error) {
+	beginOpenAIStreamAttemptOutput(c)
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {
 		observer = beginUpstreamResponseModelObservation(c)
@@ -2972,7 +3007,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		flushPendingOutput()
 	}
 
-	scanner := bufio.NewScanner(resp.Body)
+	scanner := bufio.NewScanner(s.filterUpstreamIDEEvents(ctx, resp.Body, nil, true))
 	maxLineSize := defaultMaxLineSize
 	if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
 		maxLineSize = s.cfg.Gateway.MaxLineSize
@@ -3423,6 +3458,7 @@ func (s *OpenAIGatewayService) handleNonStreamingResponsePassthrough(
 	mappedModel string,
 	attemptOverrides ...openAINonStreamingResponseAttempt,
 ) (*openaiNonStreamingResultPassthrough, error) {
+	beginOpenAIStreamAttemptOutput(c)
 	attempt := newOpenAINonStreamingResponseAttempt(c, account)
 	if len(attemptOverrides) > 0 {
 		attempt = attemptOverrides[0]

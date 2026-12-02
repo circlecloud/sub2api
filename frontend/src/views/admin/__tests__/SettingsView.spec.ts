@@ -531,6 +531,13 @@ const SettingsKiroExtensionStub = defineComponent({
   },
 });
 
+const SettingsIDEExtensionStub = defineComponent({
+  name: "SettingsIDEExtension",
+  setup(_props, { expose }) {
+    expose({ saveIDEExtensionSettings: settingsIDEExtensionSave });
+    return () => h("div", { "data-testid": "settings-ide-extension-stub" });
+  },
+});
 
 const baseOpenAIChatImageObjectStorage = {
   enabled: false,
@@ -901,6 +908,7 @@ function mountView() {
     global: {
       stubs: {
         AppLayout: AppLayoutStub,
+        RouterLink: true,
         Select: SelectStub,
         Toggle: ToggleStub,
         GroupSelector: GroupSelectorStub,
@@ -4264,6 +4272,7 @@ describe("admin SettingsView payment visible method controls", () => {
       global: {
         stubs: {
           AppLayout: AppLayoutStub,
+          RouterLink: true,
           Select: SelectStub,
           Toggle: ToggleStub,
           GroupSelector: GroupSelectorStub,

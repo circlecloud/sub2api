@@ -6541,6 +6541,12 @@
         </div>
         <!-- /Tab: Kiro -->
 
+        <!-- Tab: IDE Extension -->
+        <div v-show="activeTab === 'ideExtension'" class="space-y-6">
+          <SettingsIDEExtension ref="settingsIDEExtensionRef" />
+        </div>
+        <!-- /Tab: IDE Extension -->
+
         <!-- Tab: General -->
         <div v-show="activeTab === 'general'" class="space-y-6">
           <!-- Site Settings -->
@@ -9226,6 +9232,7 @@ import ImageUpload from "@/components/common/ImageUpload.vue";
 import SettingsOpenAIExtension from "@/views/admin/SettingsOpenAIExtension.vue";
 import SettingsImageGeneration from "@/views/admin/SettingsImageGeneration.vue";
 import SettingsKiroExtension from "@/views/admin/SettingsKiroExtension.vue";
+import SettingsIDEExtension from "@/views/admin/SettingsIDEExtension.vue";
 import BackupSettings from "@/views/admin/BackupView.vue";
 import EmailTemplateEditor from "@/views/admin/settings/EmailTemplateEditor.vue";
 import RechargeBonusTierEditor from "@/components/admin/settings/RechargeBonusTierEditor.vue";
@@ -9328,6 +9335,7 @@ const settingsTabs = [
     icon: "bolt" as const,
     platform: "kiro" as const,
   },
+  { key: "ideExtension" as SettingsTab, icon: "terminal" as const },
   { key: "payment" as SettingsTab, icon: "creditCard" as const },
   { key: "email" as SettingsTab, icon: "mail" as const },
   { key: "backup" as SettingsTab, icon: "database" as const },
@@ -9432,6 +9440,9 @@ const settingsImageGenerationRef = ref<InstanceType<
 > | null>(null);
 const settingsKiroExtensionRef = ref<InstanceType<
   typeof SettingsKiroExtension
+> | null>(null);
+const settingsIDEExtensionRef = ref<InstanceType<
+  typeof SettingsIDEExtension
 > | null>(null);
 const testingSmtp = ref(false);
 const sendingTestEmail = ref(false);
@@ -12604,6 +12615,10 @@ async function saveSettings() {
     }
     if (activeTab.value === "kiro") {
       await settingsKiroExtensionRef.value?.saveKiroSettings();
+      return;
+    }
+    if (activeTab.value === "ideExtension") {
+      await settingsIDEExtensionRef.value?.saveIDEExtensionSettings();
       return;
     }
     const normalizedTableDefaultPageSize = Math.floor(

@@ -477,6 +477,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	compactStartedAt := time.Now()
 	defer h.logOpenAIRemoteCompactOutcome(c, compactStartedAt)
 	setOpenAIClientTransportHTTP(c)
+	bindOpenAIIDEExtensionEventAllowance(c, h)
 
 	requestStart := time.Now()
 
@@ -596,6 +597,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	}
 	defer func() {
 	}()
+	if reqStream {
+		bindOpenAIStreamQueueNotifier(c, &streamStarted)
+	}
 	reqLog = reqLog.With(zap.String("model", reqModel), zap.Bool("stream", reqStream))
 	previousResponseID := strings.TrimSpace(gjson.GetBytes(body, "previous_response_id").String())
 	if previousResponseID != "" {
@@ -1442,6 +1446,7 @@ func (h *OpenAIGatewayHandler) logOpenAIRemoteCompactOutcome(c *gin.Context, sta
 func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 	streamStarted := false
 	defer h.recoverAnthropicMessagesPanic(c, &streamStarted)
+	bindOpenAIIDEExtensionEventAllowance(c, h)
 
 	requestStart := time.Now()
 
@@ -1509,6 +1514,9 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 	bindOpenAIReasoningEffortPolicyForMessagesRequest(c, apiKey, body)
 	preferredMappedModel := resolveOpenAIMessagesDispatchMappedModel(c, apiKey, reqModel)
 	reqStream := gjson.GetBytes(body, "stream").Bool()
+	if reqStream {
+		bindOpenAIStreamQueueNotifier(c, &streamStarted)
+	}
 
 	reqLog = reqLog.With(zap.String("model", reqModel), zap.Bool("stream", reqStream))
 
@@ -2927,6 +2935,7 @@ func (h *OpenAIGatewayHandler) acquireResponsesAccountSlotWithDecisionOptions(
 // ResponsesWebSocket handles OpenAI Responses API WebSocket ingress endpoint
 // GET /openai/v1/responses (Upgrade: websocket)
 func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
+	bindOpenAIIDEExtensionEventAllowance(c, h)
 	if !isOpenAIWSUpgradeRequest(c.Request) {
 		h.errorResponse(c, http.StatusUpgradeRequired, "invalid_request_error", "WebSocket upgrade required (Upgrade: websocket)")
 		return

@@ -1983,6 +1983,29 @@ export async function resetWebSearchUsage(payload: {
   );
 }
 
+// IDE Extension Settings
+export interface IDEExtensionSettings {
+  event_user_agent_keywords: string[];
+  block_upstream_events: boolean;
+}
+
+export async function getIDEExtensionSettings(): Promise<IDEExtensionSettings> {
+  const { data } = await apiClient.get<IDEExtensionSettings>(
+    "/admin/settings/ide-extension",
+  );
+  return data;
+}
+
+export async function updateIDEExtensionSettings(
+  payload: IDEExtensionSettings,
+): Promise<IDEExtensionSettings> {
+  const { data } = await apiClient.put<IDEExtensionSettings>(
+    "/admin/settings/ide-extension",
+    payload,
+  );
+  return data;
+}
+
 // Kiro Settings
 export interface KiroSettings {
   credit_usd_rate: number;
@@ -2190,6 +2213,8 @@ export const settingsAPI = {
   updateWebSearchEmulationConfig,
   testWebSearchEmulation,
   resetWebSearchUsage,
+  getIDEExtensionSettings,
+  updateIDEExtensionSettings,
   getKiroSettings,
   updateKiroSettings,
   syncKiroModelList,

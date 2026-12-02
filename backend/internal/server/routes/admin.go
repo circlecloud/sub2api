@@ -684,6 +684,8 @@ func registerSettingsRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpA
 		adminSettings.GET("/kiro", h.Admin.Setting.GetKiroSettings)
 		adminSettings.PUT("/kiro", h.Admin.Setting.UpdateKiroSettings)
 		adminSettings.POST("/kiro/model-lists/sync", h.Admin.Setting.SyncKiroModelList)
+		adminSettings.GET("/ide-extension", h.Admin.Setting.GetIDEExtensionSettings)
+		adminSettings.PUT("/ide-extension", h.Admin.Setting.UpdateIDEExtensionSettings)
 		adminSettings.GET("/openai/stream-rectifier/adaptive-status", h.Admin.Setting.GetOpenAIStreamRectifierAdaptiveStatus)
 		adminSettings.GET("/openai/stream-rectifier/adaptive-model-statuses", h.Admin.Setting.GetOpenAIStreamRectifierAdaptiveModelStatuses)
 		adminSettings.POST("/openai/chat-image-object-storage/test", h.Admin.Setting.TestOpenAIChatImageObjectStorage)
