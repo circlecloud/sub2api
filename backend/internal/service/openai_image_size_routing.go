@@ -230,7 +230,8 @@ func (s *OpenAIGatewayService) bindOpenAIImageSizeSpilloverAccount(ctx context.C
 			return
 		}
 	}
-	_ = s.BindStickySession(ctx, groupID, sessionHash, selection.Account.ID)
+	selection.preserveStickyBinding = false
+	_ = s.bindOpenAIStickySessionDuringSelection(ctx, groupID, sessionHash, selection.Account.ID)
 }
 
 type openAIAccountSelectFunc func(ctx context.Context) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error)

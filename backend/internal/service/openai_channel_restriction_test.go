@@ -449,6 +449,62 @@ func TestOpenAIWarmPoolCandidates_SkipChannelRestrictedUpstream(t *testing.T) {
 	require.Equal(t, int64(2), warmed[0].ID)
 }
 
+func TestOpenAIWarmPoolFirstTake_PromotesAllowedUpstreamInsteadOfRestricted(t *testing.T) {
+	channelSvc := newTestChannelService(makeStandardRepo(Channel{
+		ID:                 1,
+		Status:             StatusActive,
+		GroupIDs:           []int64{10},
+		RestrictModels:     true,
+		BillingModelSource: BillingModelSourceUpstream,
+		ModelPricing: []ChannelModelPricing{
+			{Platform: PlatformOpenAI, Models: []string{"o3-mini"}},
+		},
+	}, map[int64]string{10: PlatformOpenAI}))
+
+	groupID := int64(10)
+	group := &Group{ID: groupID, Name: "G10", Platform: PlatformOpenAI}
+	cfg := newOpenAIWarmPoolTestConfig()
+	accounts := []Account{
+		{
+			ID:          1,
+			Platform:    PlatformOpenAI,
+			Type:        AccountTypeOAuth,
+			Status:      StatusActive,
+			Schedulable: true,
+			Concurrency: 1,
+			Priority:    0,
+			Groups:      []*Group{group},
+			Credentials: map[string]any{
+				"model_mapping": map[string]any{"gpt-4.1": "gpt-4o"},
+				"refresh_token": "restricted-refresh-token",
+			},
+		},
+		{
+			ID:          2,
+			Platform:    PlatformOpenAI,
+			Type:        AccountTypeOAuth,
+			Status:      StatusActive,
+			Schedulable: true,
+			Concurrency: 1,
+			Priority:    1,
+			Groups:      []*Group{group},
+			Credentials: map[string]any{
+				"model_mapping": map[string]any{"gpt-4.1": "o3-mini"},
+				"refresh_token": "allowed-refresh-token",
+			},
+		},
+	}
+	svc := newOpenAIWarmPoolTestService(cfg, accounts, stubConcurrencyCache{})
+	svc.channelService = channelSvc
+	svc.SetOpenAIWarmPoolUsageReader(&openAIWarmPoolUsageReaderStub{})
+	pool := svc.getOpenAIWarmPool()
+	defer pool.Stop()
+
+	warmed := pool.WarmCandidates(context.Background(), &groupID, cloneAccounts(accounts), "gpt-4.1", nil)
+	require.Len(t, warmed, 1)
+	require.Equal(t, int64(2), warmed[0].ID)
+}
+
 func TestOpenAISelectAccountForModelWithExclusions_StickyRestrictedUpstreamFallsBack(t *testing.T) {
 	t.Parallel()
 

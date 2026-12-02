@@ -540,7 +540,7 @@ type BufferedResponseAccumulator struct {
 	text                 strings.Builder
 	refusal              strings.Builder
 	reasoning            strings.Builder
-	funcCalls            []bufferedFuncCall
+	funcCalls            []*bufferedFuncCall // Keep non-zero builders stationary as the slice grows.
 	outputIndexToFuncIdx map[int]int
 
 	// XAIServerSideSearch is set by callers whose upstream is xAI. A
@@ -573,7 +573,7 @@ func (a *BufferedResponseAccumulator) ProcessEvent(event *ResponsesStreamEvent) 
 		if event.Item != nil && (event.Item.Type == "function_call" || event.Item.Type == "custom_tool_call") {
 			idx := len(a.funcCalls)
 			a.outputIndexToFuncIdx[event.OutputIndex] = idx
-			a.funcCalls = append(a.funcCalls, bufferedFuncCall{
+			a.funcCalls = append(a.funcCalls, &bufferedFuncCall{
 				OutputIndex:           event.OutputIndex,
 				CallID:                event.Item.CallID,
 				Name:                  event.Item.Name,
@@ -710,7 +710,7 @@ func (a *BufferedResponseAccumulator) SupplementResponseOutput(resp *ResponsesRe
 			continue
 		}
 		for funcIndex := range a.funcCalls {
-			call := &a.funcCalls[funcIndex]
+			call := a.funcCalls[funcIndex]
 			matchesCallID := item.CallID != "" && item.CallID == call.CallID
 			if !matchesCallID && call.OutputIndex != outputIndex {
 				continue

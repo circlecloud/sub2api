@@ -185,6 +185,98 @@ export default {
         startTime: '开始时间',
         endTime: '结束时间'
       },
+      openaiWarmPool: {
+        title: 'OpenAI 预热池',
+        description: '查看 OpenAI OAuth 预热池就绪状态与补池活动。',
+        sharedBucket: '共享',
+        loadFailed: '加载 OpenAI 预热池数据失败',
+        logLoadFailed: '加载预热池日志失败',
+        readyListLoadFailed: '加载就绪账号失败',
+        readyListTitle: '就绪账号',
+        readyListEmpty: '暂无就绪账号。',
+        loadMoreReadyList: '加载更多',
+        triggerGlobalRefill: '触发全局补池',
+        triggerGlobalRefillLoading: '触发中...',
+        triggerGlobalRefillSuccess: '已触发全局补池',
+        triggerGlobalRefillFailed: '触发全局补池失败',
+        disabledHint: 'OpenAI 预热池实时监控未启用。',
+        readerUnavailableHint: '预热池快照读取器不可用。',
+        bootstrappingHint: '预热池正在启动，数据可能不完整。',
+        viewReadyList: '查看就绪列表',
+        bucketTitle: '分组池',
+        empty: '暂无预热池分组。',
+        accountTitle: '账号',
+        accountEmpty: '暂无预热池账号。',
+        logTitle: '最近事件',
+        logEmpty: '暂无预热池事件。',
+        summary: {
+          bucketReadyAccounts: '分组池就绪',
+          globalReadyAccounts: '全局就绪',
+          takeCount: '命中次数',
+          probingAccounts: '探测中',
+          coolingAccounts: '冷却中',
+          networkErrorAccounts: '网络异常',
+          networkErrorPoolFull: '网络异常池已满',
+          trackedAccounts: '跟踪账号：{count}',
+          activeGroups: '活跃分组：{count}',
+          targetPerGroup: '每组目标：{count}',
+          refillPerGroup: '每组补池：{count}',
+          groupsBelowTarget: '低于目标分组：{count}',
+          groupsBelowRefill: '低于补池线分组：{count}',
+          lastBucketMaintenance: '最近分组池维护：{time}',
+          lastGlobalMaintenance: '最近全局池维护：{time}'
+        },
+        table: {
+          group: '分组',
+          ready: '就绪账号（分组池 / 全局池）',
+          takeCount: '命中',
+          schedulable: '可调度账号',
+          warmPoolEligible: '可预热账号',
+          probing: '探测中',
+          cooling: '冷却中',
+          status: '状态',
+          lastAccess: '最近访问',
+          lastRefill: '最近补池'
+        },
+        accountTable: {
+          name: '账号',
+          state: '状态',
+          priority: '优先级',
+          expiresAt: '过期时间',
+          failUntil: '失败冷却至',
+          networkErrorUntil: '网络异常至'
+        },
+        readyListTable: {
+          groups: '分组',
+          verifiedAt: '验证时间'
+        },
+        state: {
+          idle: '空闲',
+          ready: '就绪',
+          probing: '探测中',
+          cooling: '冷却中',
+          failed: '失败',
+          network_error: '网络异常'
+        },
+        bucketStatus: {
+          normal: '正常',
+          pendingRefill: '等待补池',
+          refilling: '补池中',
+          ready: '就绪',
+          warming: '预热中',
+          empty: '空',
+          disabled: '禁用'
+        },
+        globalStatus: {
+          normal: '正常',
+          pendingRefill: '等待补池',
+          refilling: '补池中',
+          ready: '就绪',
+          below_target: '低于目标',
+          below_refill: '低于补池线',
+          disabled: '禁用'
+        }
+      },
       fullscreen: {
         enter: '进入全屏'
       },

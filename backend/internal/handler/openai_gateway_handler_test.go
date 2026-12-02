@@ -4432,6 +4432,24 @@ func newOpenAIHandlerForEndpointCapabilityTestWithUsageBillingDeps(
 	return NewOpenAIGatewayHandler(gatewayService, nil, concurrencyService, billingCacheService, &service.APIKeyService{}, nil, nil, nil, nil, cfg)
 }
 
+type openAINoProxyPoolModeRetryCase struct {
+	baseID         int64
+	path           string
+	body           string
+	accountType    string
+	credentials    map[string]any
+	extra          map[string]any
+	success        openAIHandlerHTTPUpstreamStub
+	configureGroup func(*service.Group)
+	run            func(*OpenAIGatewayHandler, *gin.Context)
+}
+
+type openAINoProxyPoolModeRetryResult struct {
+	response       *httptest.ResponseRecorder
+	usageLog       *service.UsageLog
+	billingCommand *service.UsageBillingCommand
+}
+
 func awaitOpenAIHandlerUsageLog(t *testing.T, created <-chan *service.UsageLog) *service.UsageLog {
 	t.Helper()
 	select {
@@ -6343,44 +6361,102 @@ func TestOpenAIResponsesWebSocket_KiroOnlyUnsupportedModelWritesCompletedBeforeC
 	require.Equal(t, "bad prompt", logs[0].InputExcerpt)
 }
 
-func TestOpenAIResponsesWebSocket_PassthroughUsageLogPersistsUserAgentAndReasoningEffort(t *testing.T) {
-	got := runOpenAIResponsesWebSocketUsageLogCase(t, openAIResponsesWSUsageLogCase{
-		firstPayload: `{"type":"response.create","model":"gpt-5.4","stream":false,"reasoning":{"effort":"HIGH"}}`,
-		userAgent:    testStringPtr("codex_cli_rs/0.125.0 test"),
-	})
-
-	require.NotNil(t, got.log.UserAgent)
-	require.Equal(t, "codex_cli_rs/0.125.0 test", *got.log.UserAgent)
-	require.NotNil(t, got.log.ReasoningEffort)
-	require.Equal(t, "high", *got.log.ReasoningEffort)
-	require.True(t, got.log.OpenAIWSMode)
-}
-
-func TestOpenAIResponsesWebSocket_PassthroughUsageLogInfersReasoningFromInitialRequestModel(t *testing.T) {
-	got := runOpenAIResponsesWebSocketUsageLogCase(t, openAIResponsesWSUsageLogCase{
-		firstPayload: `{"type":"response.create","model":"gpt-5.4-xhigh","stream":false}`,
-		userAgent:    testStringPtr("codex_cli_rs/0.125.0 mapped"),
-		channelMapping: map[string]string{
-			"gpt-5.4-xhigh": "gpt-5.4",
+func TestOpenAIResponsesWebSocket_FailoverOnUpstreamErrorBeforeDownstream(t *testing.T) {
+	tests := []struct {
+		name      string
+		upstream  string
+		forbidden string
+	}{
+		{
+			name:      "401_auth_error",
+			upstream:  `{"type":"error","error":{"type":"invalid_authentication_error","code":"invalid_api_key","message":"Incorrect API key provided"}}`,
+			forbidden: "invalid_api_key",
 		},
-	})
+		{
+			name:      "402_billing_error",
+			upstream:  `{"type":"error","error":{"type":"billing_hard_limit_reached","code":"payment_required","message":"billing hard limit reached"}}`,
+			forbidden: "payment_required",
+		},
+		{
+			name:      "429_rate_limit_error",
+			upstream:  `{"type":"error","error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"usage limit reached"}}`,
+			forbidden: "rate_limit_error",
+		},
+	}
 
-	require.Equal(t, "gpt-5.4", gjson.GetBytes(got.upstreamFirstPayload, "model").String(),
-		"上游首帧应使用渠道映射后的模型")
-	require.NotNil(t, got.log.ReasoningEffort)
-	require.Equal(t, "xhigh", *got.log.ReasoningEffort,
-		"usage log reasoning effort 必须使用渠道映射前首帧模型后缀推导")
+	for _, mode := range []string{service.OpenAIWSIngressModeCtxPool, service.OpenAIWSIngressModePassthrough} {
+		for _, tt := range tests {
+			t.Run(mode+"/"+tt.name, func(t *testing.T) {
+				got := runOpenAIResponsesWebSocketAccountFailoverCase(t, openAIResponsesWSAccountFailoverCase{
+					mode: mode,
+					firstUpstreamEvents: []string{
+						tt.upstream,
+					},
+					wantFirstEventType: "response.completed",
+				})
+
+				require.Equal(t, int64(9901), got.firstAccountCallID)
+				require.Equal(t, int64(9902), got.secondAccountCallID)
+				require.Equal(t, "response.completed", gjson.GetBytes(got.clientFirstEvent, "type").String())
+				require.Equal(t, "resp_ws_failover_ok", gjson.GetBytes(got.clientFirstEvent, "response.id").String())
+				require.NotContains(t, string(got.clientFirstEvent), tt.forbidden)
+			})
+		}
+	}
 }
 
-func TestOpenAIResponsesWebSocket_PassthroughUsageLogLeavesUserAgentNilWhenMissing(t *testing.T) {
-	got := runOpenAIResponsesWebSocketUsageLogCase(t, openAIResponsesWSUsageLogCase{
-		firstPayload: `{"type":"response.create","model":"gpt-5.4","stream":false,"reasoning":{"effort":"medium"}}`,
-		userAgent:    testStringPtr(""),
-	})
+func TestOpenAIResponsesWebSocket_AdvancesBillingGroupAfterGroupAccountsFailoverExhausted(t *testing.T) {
+	for _, mode := range []string{service.OpenAIWSIngressModeCtxPool, service.OpenAIWSIngressModePassthrough} {
+		t.Run(mode, func(t *testing.T) {
+			got := runOpenAIResponsesWebSocketAccountFailoverCase(t, openAIResponsesWSAccountFailoverCase{
+				mode: mode,
+				firstUpstreamEvents: []string{
+					`{"type":"error","error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"primary group unavailable"}}`,
+				},
+				wantFirstEventType:    "response.completed",
+				separateBillingGroups: true,
+			})
 
-	require.Nil(t, got.log.UserAgent, "空入站 User-Agent 不应由上游握手 UA 或默认 UA 兜底")
-	require.NotNil(t, got.log.ReasoningEffort)
-	require.Equal(t, "medium", *got.log.ReasoningEffort)
+			require.Equal(t, int64(9901), got.firstAccountCallID)
+			require.Equal(t, int64(9902), got.secondAccountCallID)
+			require.Equal(t, "response.completed", gjson.GetBytes(got.clientFirstEvent, "type").String())
+			require.Equal(t, "resp_ws_failover_ok", gjson.GetBytes(got.clientFirstEvent, "response.id").String())
+			require.NotContains(t, string(got.clientFirstEvent), "rate_limit_exceeded")
+		})
+	}
+}
+
+func TestOpenAIResponsesWebSocket_PreservesLatestUpstreamFailureAcrossBillingGroups(t *testing.T) {
+	for _, mode := range []string{service.OpenAIWSIngressModeCtxPool, service.OpenAIWSIngressModePassthrough} {
+		t.Run(mode, func(t *testing.T) {
+			got := runOpenAIResponsesWebSocketAccountFailoverCase(t, openAIResponsesWSAccountFailoverCase{
+				mode: mode,
+				firstUpstreamEvents: []string{
+					`{"type":"error","error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"primary upstream detail token=sk-primary-secret"}}`,
+				},
+				secondUpstreamEvents: []string{
+					`{"type":"error","error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"backup upstream detail token=sk-backup-secret"}}`,
+				},
+				wantFirstEventType:    "response.completed",
+				wantServerClose:       true,
+				separateBillingGroups: true,
+			})
+
+			require.Equal(t, int64(9901), got.firstAccountCallID)
+			require.Equal(t, int64(9902), got.secondAccountCallID)
+			require.Equal(t, "failed", gjson.GetBytes(got.clientFirstEvent, "response.status").String())
+			require.Equal(t, "rate_limit_exceeded", gjson.GetBytes(got.clientFirstEvent, "response.error.code").String())
+			require.Contains(t, gjson.GetBytes(got.clientFirstEvent, "response.error.message").String(), "backup upstream detail")
+			require.NotContains(t, string(got.clientFirstEvent), "primary upstream detail")
+			require.NotContains(t, string(got.clientFirstEvent), "sk-backup-secret")
+			require.NotContains(t, string(got.clientFirstEvent), "multi_group_route_unavailable")
+			require.Error(t, got.closeErr)
+			var closeErr coderws.CloseError
+			require.ErrorAs(t, got.closeErr, &closeErr)
+			require.Equal(t, coderws.StatusTryAgainLater, closeErr.Code)
+			require.True(t, utf8.ValidString(closeErr.Reason))
+		})
+	}
 }
 
 func TestOpenAIResponsesWebSocket_SimpleModeAdvancesBillingGroupWithZeroUserBalance(t *testing.T) {

@@ -31,9 +31,13 @@ func TestSettingHandler_OAuthSchedulingRateRoundTrip(t *testing.T) {
 		{"zero is explicit", nil, `{"openai_oauth_scheduling_rate_multiplier":0}`, "0", float64(0), http.StatusOK},
 		{"negative is rejected", nil, `{"openai_oauth_scheduling_rate_multiplier":-1}`, "", nil, http.StatusBadRequest},
 		{"string is rejected", nil, `{"openai_oauth_scheduling_rate_multiplier":"invalid"}`, "", nil, http.StatusBadRequest},
+		{"negative preserves override", map[string]string{service.SettingKeyOpenAIOAuthSchedulingRateMultiplier: "0.7"}, `{"openai_oauth_scheduling_rate_multiplier":-1}`, "", nil, http.StatusBadRequest},
+		{"string preserves override", map[string]string{service.SettingKeyOpenAIOAuthSchedulingRateMultiplier: "0.7"}, `{"openai_oauth_scheduling_rate_multiplier":"invalid"}`, "", nil, http.StatusBadRequest},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			repo := &settingHandlerRepoStub{values: tt.initial}
+			repo := newSettingHandlerRepoStub(tt.initial)
+			before := newSettingHandlerRepoStub(repo.values).values
+			beforeCalls := repo.setMultipleCalls
 			svc := service.NewSettingService(repo, &config.Config{})
 			handler := NewSettingHandler(svc, nil, nil, nil, nil, nil, nil)
 			rec := httptest.NewRecorder()
@@ -43,7 +47,8 @@ func TestSettingHandler_OAuthSchedulingRateRoundTrip(t *testing.T) {
 			handler.UpdateSettings(c)
 			require.Equal(t, tt.status, rec.Code, rec.Body.String())
 			if tt.status != http.StatusOK {
-				require.Empty(t, repo.lastUpdates)
+				require.Equal(t, beforeCalls, repo.setMultipleCalls)
+				require.Equal(t, before, repo.values, "rejected updates must preserve stored settings")
 				return
 			}
 			require.Equal(t, tt.stored, repo.values[service.SettingKeyOpenAIOAuthSchedulingRateMultiplier])

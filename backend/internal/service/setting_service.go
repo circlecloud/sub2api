@@ -135,6 +135,10 @@ type SettingService struct {
 	claudeCodeVersionSF         singleflight.Group
 	codexRestrictionPolicyCache atomic.Value // *cachedCodexRestrictionPolicy
 	codexRestrictionPolicySF    singleflight.Group
+	connectionPoolGroupSharingCache      atomic.Pointer[cachedConnectionPoolGroupSharing]
+	connectionPoolGroupSharingSF         singleflight.Group
+	connectionPoolGroupSharingRefreshing atomic.Bool
+	connectionPoolGroupSharingWriteMu    sync.Mutex
 
 	cyberSessionBlockRuntimeMu    sync.Mutex
 	cyberSessionBlockRuntimeCache atomic.Value // *cachedCyberSessionBlockRuntime

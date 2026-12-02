@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"log/slog"
 	"math/rand/v2"
@@ -875,16 +876,43 @@ func (s *AccountUsageService) syncActiveToPassive(ctx context.Context, account *
 func (s *AccountUsageService) getOpenAIUsage(ctx context.Context, account *Account, force bool) (*UsageInfo, error) {
 	now := time.Now()
 	usage := &UsageInfo{Source: "passive"}
+	if method := s.resolveOpenAIUsageUpdateMethod(ctx, account); method != "" {
+		usage.UpdateMethod = method
+	}
 
 	if account == nil {
 		return usage, nil
 	}
+	restricted := adminaccess.RestrictedFromContext(ctx) != nil
 
 	applyExtraToUsage(usage, account.Extra, now)
+	refreshShadowSnapshot := func() bool {
+		if !account.IsSparkShadow() || s.openAIQuotaService == nil {
+			return false
+		}
+		quotaUsage, err := s.openAIQuotaService.QueryUsage(WithScopedAdminAccountOperation(ctx, "accounts.usage.read"), account.ID)
+		if err != nil {
+			if forceRefresh {
+				usage.ErrorCode = errorCodeQuotaRefreshFailed
+				usage.Error = err.Error()
+			}
+			return true
+		}
+		if updates := buildCodexSparkWindowExtraUpdates(quotaUsage, now); hasOpenAIQuotaObservation(updates) {
+			if account.ParentAccountID != nil {
+				notifyOpenAIAutoReset(*account.ParentAccountID)
+			}
+		}
+		return true
+	}
 
-	if (force || shouldRefreshOpenAICodexSnapshot(account, usage, now)) && s.shouldProbeOpenAICodexSnapshot(account.ID, now, force) {
-		if adminaccess.RestrictedFromContext(ctx) != nil {
-			// 受限额度读取只调用额度 API，不生成 /responses 合成请求或消费重置次数。
+	attemptedRefresh := false
+	if restricted {
+		// 受限额度读取只调用额度 API，不生成 /responses 合成请求或消费重置次数。
+		if (forceRefresh || shouldRefreshOpenAICodexSnapshot(account, usage, now)) &&
+			(forceRefresh || (missingSnapshot && s.shouldInitializeOpenAICodexSnapshot(account.ID, now)) ||
+				(!missingSnapshot && s.shouldProbeOpenAICodexSnapshot(account.ID, now))) {
+			attemptedRefresh = true
 			if s.openAIQuotaService != nil {
 				if quotaUsage, err := s.openAIQuotaService.QueryUsage(WithScopedAdminAccountOperation(ctx, "accounts.usage.read"), account.ID); err == nil {
 					updates := buildOpenAIAutoResetUsageUpdates(quotaUsage, now)
@@ -899,29 +927,30 @@ func (s *AccountUsageService) getOpenAIUsage(ctx context.Context, account *Accou
 					}
 				}
 			}
-		} else if account.IsShadow() {
-			// Spark shadow accounts fetch usage from /wham/usage (bengalfox channel)
-			// via the shared OpenAIQuotaService, which resolves credentials from the
-			// parent account.  The result is written to the shadow row's own codex_*
-			// Extra keys and immediately reflected in the returned UsageInfo.
-			if s.openAIQuotaService != nil {
-				if quotaUsage, err := s.openAIQuotaService.QueryUsage(WithScopedAdminAccountOperation(ctx, "accounts.usage.read"), account.ID); err == nil {
-					if updates := buildCodexSparkWindowExtraUpdates(quotaUsage, now); hasOpenAIQuotaObservation(updates) {
-						mergeAccountExtra(account, updates)
-						s.persistOpenAICodexProbeSnapshotContext(ctx, account.ID, updates)
-						if account.ParentAccountID != nil && adminaccess.RestrictedFromContext(ctx) == nil {
-							notifyOpenAIAutoReset(*account.ParentAccountID)
-						}
-						applyExtraToUsage(usage, account.Extra, now)
-						usage.Source = "active"
-					}
+		}
+	} else if forceRefresh {
+		attemptedRefresh = true
+		probeAttempted = true
+		if !refreshShadowSnapshot() {
+			updates, resetAt, err := s.probeOpenAICodexSnapshot(ctx, account, useCurrentSnapshot)
+			if err != nil {
+				switch {
+				case isOpenAIUsageProbeAuthError(err):
+					usage.ErrorCode = errorCodeUnauthenticated
+					usage.NeedsReauth = true
+				case isOpenAIUsageProbePaymentRequiredError(err):
+					usage.ErrorCode = errorCodeForbidden
+				default:
+					usage.ErrorCode = errorCodeQuotaRefreshFailed
 				}
-			}
-		} else {
-			if updates, err := s.probeOpenAICodexSnapshot(ctx, account); err == nil && hasOpenAIQuotaObservation(updates) {
-				mergeAccountExtra(account, updates)
-				applyExtraToUsage(usage, account.Extra, now)
-				usage.Source = "active"
+				usage.Error = err.Error()
+			} else if len(updates) > 0 || resetAt != nil {
+				if err := s.applyOpenAICodexProbeSnapshot(ctx, account.ID, updates); err != nil {
+					usage.ErrorCode = errorCodeNetworkError
+					usage.Error = err.Error()
+				} else {
+					applySnapshot(updates)
+				}
 			}
 		}
 		if usage.Source != "active" {
@@ -931,9 +960,11 @@ func (s *AccountUsageService) getOpenAIUsage(ctx context.Context, account *Accou
 			usage.Error = "Unable to refresh OpenAI quota; displayed values may be from an earlier observation"
 		}
 	}
-
-	if s.usageLogRepo == nil {
-		return usage, nil
+	if attemptedRefresh && !usedCurrentSnapshot && usage.Source != "active" && usage.ErrorCode == "" {
+		// Keep the last observation available, but never turn a failed probe
+		// (or a response without quota data) into a fresh successful read.
+		usage.ErrorCode = errorCodeQuotaRefreshFailed
+		usage.Error = "Unable to refresh OpenAI quota; displayed values may be from an earlier observation"
 	}
 
 	if stats, err := s.usageLogRepo.GetAccountWindowStats(ctx, account.ID, codexWindowStatsStart(usage.FiveHour, 5*time.Hour, now)); err == nil {
@@ -950,6 +981,7 @@ func (s *AccountUsageService) getOpenAIUsage(ctx context.Context, account *Accou
 		usage.SevenDay.WindowStats = windowStatsFromAccountStats(stats)
 	}
 
+	enrichUsageWithAccountError(usage, account)
 	return usage, nil
 }
 
@@ -1010,29 +1042,103 @@ func (s *AccountUsageService) shouldProbeOpenAICodexSnapshot(accountID int64, no
 	return true
 }
 
-func (s *AccountUsageService) probeOpenAICodexSnapshot(ctx context.Context, account *Account) (map[string]any, error) {
-	if account == nil || !account.IsOAuth() {
-		return nil, nil
+func (s *AccountUsageService) probeOpenAICodexSnapshot(ctx context.Context, account *Account, onRejected ...func(*Account)) (map[string]any, *time.Time, error) {
+	if account == nil || !account.IsOpenAIOAuth() {
+		return nil, nil, nil
+	}
+	// Quota reads use WHAM for both credential types, never an inference request.
+	return s.probeOpenAICodexSnapshotViaWham(ctx, account, onRejected...)
+}
+
+func (s *AccountUsageService) getOpenAIUsageProbeMethod(ctx context.Context) string {
+	if s == nil || s.openAIProbeMethodReader == nil {
+		return string(OpenAIUsageProbeMethodWham)
+	}
+	return normalizeOpenAIUsageProbeMethod(s.openAIProbeMethodReader.GetOpenAIUsageProbeMethod(ctx))
+}
+
+func (s *AccountUsageService) resolveOpenAIUsageUpdateMethod(ctx context.Context, account *Account) string {
+	if account == nil || !account.IsOpenAIOAuth() {
+		return ""
+	}
+	return "usage"
+}
+
+func (s *AccountUsageService) probeOpenAICodexSnapshotViaResponses(ctx context.Context, account *Account) (map[string]any, *time.Time, error) {
+	if account.IsOpenAISiwc() {
+		return nil, nil, ErrOpenAISiwcInferenceUnavailable
+	}
+	if account == nil || IsOpenAIWebAccount(account) {
+		return nil, nil, nil
 	}
 	accessToken := ""
 	if !account.IsOpenAIAgentIdentity() {
 		accessToken = account.GetOpenAIAccessToken()
 	}
 	if accessToken == "" && !account.IsOpenAIAgentIdentity() {
-		return nil, fmt.Errorf("no access token available")
+		return nil, nil, fmt.Errorf("no access token available")
 	}
 	modelID := openaipkg.CodexUsageProbeModel
 	payload := createOpenAITestPayload(modelID, true)
 	payloadBytes, err := json.Marshal(payload)
 	if err != nil {
-		return nil, fmt.Errorf("marshal openai probe payload: %w", err)
+		return nil, nil, fmt.Errorf("marshal openai probe payload: %w", err)
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, chatgptCodexURL, bytes.NewReader(payloadBytes))
 	if err != nil {
-		return nil, fmt.Errorf("create openai probe request: %w", err)
+		return nil, nil, fmt.Errorf("create openai probe request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if err := s.applyOpenAIUsageProbeHeaders(reqCtx, req, account, accessToken, "text/event-stream"); err != nil {
+		return nil, nil, err
+	}
+	req.Header.Set("OpenAI-Beta", "responses=experimental")
+
+	resp, err := s.doOpenAIUsageProbe(reqCtx, account, req)
+	if err != nil {
+		return nil, nil, fmt.Errorf("openai codex probe request failed: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusUnauthorized {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+		probeErr := buildOpenAIUsageProbeUnauthorizedError(body)
+		s.handleOpenAIUsageProbeUnauthorized(reqCtx, account, body, probeErr)
+		return nil, nil, probeErr
+	}
+	if resp.StatusCode == http.StatusForbidden {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+		probeErr := buildOpenAIUsageProbeForbiddenError(body)
+		s.handleOpenAIUsageProbeForbidden(reqCtx, account, body, probeErr)
+		return nil, nil, probeErr
+	}
+	if resp.StatusCode == http.StatusPaymentRequired {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+		probeErr := buildOpenAIUsageProbePaymentRequiredError(body)
+		s.handleOpenAIUsageProbePaymentRequired(reqCtx, account, body, probeErr)
+		return nil, nil, probeErr
+	}
+
+	updates, resetAt, err := extractOpenAICodexProbeSnapshotForAccount(resp, account)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(updates) > 0 || resetAt != nil {
+		return updates, resetAt, nil
+	}
+	return nil, nil, nil
+}
+
+var (
+	errOpenAIUsageProbeUnauthorized    = errors.New("openai codex probe returned status 401")
+	errOpenAIUsageProbePaymentRequired = errors.New("openai codex probe returned status 402")
+)
+
+func (s *AccountUsageService) applyOpenAIUsageProbeHeaders(ctx context.Context, req *http.Request, account *Account, accessToken, accept string) error {
+	if req == nil || account == nil {
+		return nil
 	}
 	req.Host = "chatgpt.com"
 	req.Header.Set("Content-Type", "application/json")
@@ -1049,8 +1155,7 @@ func (s *AccountUsageService) probeOpenAICodexSnapshot(ctx context.Context, acco
 	} else {
 		req.Header.Set("Authorization", "Bearer "+accessToken)
 	}
-	req.Header.Set("Accept", "text/event-stream")
-	req.Header.Set("OpenAI-Beta", "responses=experimental")
+	req.Header.Set("Accept", accept)
 	canonical := resolveCodexOutboundIdentity("")
 	req.Header.Set("Originator", canonical.originator)
 	req.Header.Set("Version", canonical.version)
@@ -1107,9 +1212,8 @@ func extractOpenAIUsageProbeErrorCode(body []byte) string {
 	if code := strings.TrimSpace(extractUpstreamErrorCode(body)); code != "" {
 		return code
 	}
-	if hasOpenAIQuotaObservation(updates) {
-		s.persistOpenAICodexProbeSnapshotContext(ctx, account.ID, updates)
-		return updates, nil
+	if code := gjson.GetBytes(body, "code"); code.Type == gjson.String || code.Type == gjson.Number {
+		return strings.TrimSpace(code.String())
 	}
 	return ""
 }
@@ -1343,7 +1447,17 @@ func (s *AccountUsageService) persistOpenAICodexProbeSnapshotContext(ctx context
 		if err := scopedAccountIDAccess(updateCtx, s.accountRepo, accountID, "accounts.usage.read", true); err != nil {
 			return
 		}
-		if err := s.accountRepo.UpdateExtra(updateCtx, accountID, updates); err == nil && adminaccess.RestrictedFromContext(ctx) == nil {
+		restricted := adminaccess.RestrictedFromContext(updateCtx) != nil
+		var err error
+		if restricted {
+			// 受限额度读取只更新快照，不改变调度状态或触发自动重置。
+			err = s.accountRepo.UpdateExtra(updateCtx, accountID, updates)
+		} else {
+			err = s.applyOpenAICodexProbeSnapshot(updateCtx, accountID, updates)
+		}
+		if err != nil {
+			slog.Warn("openai_codex_probe_snapshot_persist_failed", "account_id", accountID, "error", err)
+		} else if !restricted {
 			notifyOpenAIAutoReset(accountID)
 		}
 	}()
@@ -1351,13 +1465,27 @@ func (s *AccountUsageService) persistOpenAICodexProbeSnapshotContext(ctx context
 
 func extractOpenAICodexProbeUpdates(resp *http.Response) (map[string]any, error) {
 	if resp == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if snapshot := ParseCodexRateLimitHeaders(resp.Header); snapshot != nil {
-		return buildCodexUsageExtraUpdates(snapshot, time.Now()), nil
+		baseTime := time.Now()
+		updates := buildCodexUsageExtraUpdates(snapshot, baseTime)
+		resetAt := codexRateLimitResetAtFromSnapshot(snapshot, baseTime)
+		if len(updates) > 0 {
+			return updates, resetAt, nil
+		}
+		return nil, resetAt, nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("openai codex probe returned status %d", resp.StatusCode)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+		resp.Body = io.NopCloser(bytes.NewReader(body))
+		if msg := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(body))); msg != "" {
+			return nil, nil, fmt.Errorf("openai codex probe returned status %d: %s", resp.StatusCode, truncateForLog([]byte(msg), 512))
+		}
+		if raw := sanitizeUpstreamErrorMessage(strings.TrimSpace(string(body))); raw != "" {
+			return nil, nil, fmt.Errorf("openai codex probe returned status %d: %s", resp.StatusCode, truncateForLog([]byte(raw), 512))
+		}
+		return nil, nil, fmt.Errorf("openai codex probe returned status %d", resp.StatusCode)
 	}
 	return nil, nil, nil
 }

@@ -87,6 +87,40 @@ func TestResponsesNoAvailableAccountsPayload_DoesNotAppendRawErrorToMessage(t *t
 	require.NotContains(t, errPayload["metadata"].(map[string]any), "failure_detail")
 }
 
+func TestOpenAIResponsesNoAvailableAccounts_ChannelRestrictionKeepsDetailForNativeCapability(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+
+	groupID := int64(457)
+	detail := "当前分组 Responses Native 不支持 gpt-5.4 模型"
+	decision := service.OpenAIAccountScheduleDecision{
+		FailureReason: "channel_model_restricted",
+		FailureDetail: detail,
+	}
+
+	restrictionErr := &service.OpenAIAccountSelectionError{
+		Reason: service.OpenAISelectionFailureReasonChannelModelRestricted,
+		Detail: detail,
+		Cause:  service.NewChannelModelRestrictionError(groupID, "Responses Native", "gpt-5.4", "gpt-5.4"),
+	}
+	require.Empty(t, openAIResponsesEndpointCapabilityClientMessage(restrictionErr, service.OpenAIEndpointCapabilityResponsesNative))
+
+	h := &OpenAIGatewayHandler{}
+	h.handleOpenAINoAvailableAccounts(c, http.StatusServiceUnavailable, &groupID, nil, "gpt-5.4", decision, service.ErrNoAvailableAccounts, 0, false)
+
+	require.Equal(t, http.StatusServiceUnavailable, w.Code)
+	var payload map[string]any
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &payload))
+	errPayload := payload["error"].(map[string]any)
+	require.Equal(t, detail, errPayload["message"])
+	require.Equal(t, "no_available_accounts", errPayload["reason"])
+	require.NotContains(t, errPayload["message"], "chat_completions upstream accounts are incompatible")
+	metadata := errPayload["metadata"].(map[string]any)
+	require.Equal(t, "channel_model_restricted", metadata["failure_reason"])
+}
+
 func TestHandleOpenAIAccountSelectFailureAbort_LogsAndHandlesRequestCanceled(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	w := httptest.NewRecorder()

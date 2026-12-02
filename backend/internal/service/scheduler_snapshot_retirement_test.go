@@ -128,6 +128,24 @@ func (c *retirementRaceCache) captureAndReopenCounts() (captures, reopens int) {
 	return len(c.captures), len(c.reopens)
 }
 
+func (c *retirementRaceCache) capturedBuckets() []SchedulerBucket {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]SchedulerBucket(nil), c.captures...)
+}
+
+func requireLifecycleBucketsExactlyOnce(t *testing.T, expected, actual []SchedulerBucket) {
+	t.Helper()
+	require.ElementsMatch(t, expected, actual)
+	counts := make(map[string]int, len(actual))
+	for _, bucket := range actual {
+		counts[bucket.String()]++
+	}
+	for _, bucket := range expected {
+		require.Equal(t, 1, counts[bucket.String()], bucket.String())
+	}
+}
+
 func (c *retirementRaceCache) version(bucket SchedulerBucket) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -175,14 +193,19 @@ func TestSchedulerFullRebuildCapturesAllRegistryTokensBeforeDBLoad(t *testing.T)
 		t.Fatal("first DB load did not start")
 	}
 
-	captures, reopens := cache.captureAndReopenCounts()
-	require.Equal(t, 2*schedulerCanonicalBucketCount(), captures, "group0 and active-group canonical tokens must be captured before the first DB load")
+	// These three-part registry identities remain distinct from the four-part
+	// capability-aware canonical buckets, even for the same platform and mode.
+	expectedCaptures := append(expectedGroupLifecycleBuckets(0), expectedGroupLifecycleBuckets(first.GroupID)...)
+	expectedCaptures = append(expectedCaptures, first, queued)
+	requireLifecycleBucketsExactlyOnce(t, expectedCaptures, cache.capturedBuckets())
+	_, reopens := cache.captureAndReopenCounts()
 	require.Zero(t, reopens)
 	require.NoError(t, cache.RetireBucket(context.Background(), queued))
 	_, err := cache.ReopenBucket(context.Background(), queued)
 	require.NoError(t, err)
 	close(releaseDB)
 	require.NoError(t, <-result)
+	requireLifecycleBucketsExactlyOnce(t, expectedCaptures, cache.capturedBuckets())
 
 	_, firstPublished := cache.counts(first)
 	queuedAttempts, queuedPublished := cache.counts(queued)
@@ -192,7 +215,7 @@ func TestSchedulerFullRebuildCapturesAllRegistryTokensBeforeDBLoad(t *testing.T)
 }
 
 func TestSchedulerRebuildRetireAfterDBLoadFencesPublish(t *testing.T) {
-	bucket := SchedulerBucket{GroupID: 62, Platform: PlatformOpenAI, Mode: SchedulerModeSingle}
+	bucket := SchedulerBucket{GroupID: 62, Platform: PlatformGrok, Mode: SchedulerModeSingle}
 	cache := newRetirementRaceCache()
 	dbReturned := make(chan struct{})
 	setEntered := make(chan struct{})
@@ -204,7 +227,7 @@ func TestSchedulerRebuildRetireAfterDBLoadFencesPublish(t *testing.T) {
 	repo := &mockAccountRepoForPlatform{
 		listPlatformFunc: func(context.Context, string) ([]Account, error) {
 			close(dbReturned)
-			return []Account{{ID: 6201, Platform: PlatformOpenAI, Status: StatusActive, Schedulable: true}}, nil
+			return []Account{{ID: 6201, Platform: PlatformGrok, Status: StatusActive, Schedulable: true}}, nil
 		},
 	}
 	svc := NewSchedulerSnapshotService(cache, nil, repo, nil, &config.Config{
@@ -239,7 +262,7 @@ func TestSchedulerRebuildRetireAfterDBLoadFencesPublish(t *testing.T) {
 }
 
 func TestSchedulerFallbackReturnsDBAccountsWhenBucketRetired(t *testing.T) {
-	bucket := SchedulerBucket{GroupID: 63, Platform: PlatformOpenAI, Mode: SchedulerModeSingle}
+	bucket := SchedulerBucket{GroupID: 63, Platform: PlatformOpenAI, Mode: SchedulerModeSingle, Capability: AccountInterfaceCapabilityText}
 	cache := newRetirementRaceCache()
 	require.NoError(t, cache.RetireBucket(context.Background(), bucket))
 	repo := &mockAccountRepoForPlatform{
@@ -258,6 +281,7 @@ func TestSchedulerFallbackReturnsDBAccountsWhenBucketRetired(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, useMixed)
 	require.Len(t, accounts, 1)
+	requireLifecycleBucketsExactlyOnce(t, []SchedulerBucket{bucket}, cache.capturedBuckets())
 	setAttempts, published := cache.counts(bucket)
 	require.Zero(t, setAttempts)
 	require.Zero(t, published)

@@ -86,6 +86,7 @@ const (
 )
 
 type openAIProfitControlGateCtxKey struct{}
+type openAIPreserveStickyBindingCtxKey struct{}
 
 // openAIProfitControlSuppressCtxKey 标记本请求显式跳过利润门（独立图片/视频
 // 端点、Grok 媒体、count_tokens、live 等利润门范围外流量）。所有装门点看到该
@@ -283,18 +284,48 @@ func attachSelectionProfitGate(ctx context.Context, sel *AccountSelectionResult)
 	return sel
 }
 
-// ContextWithSelectionProfitGate 把选号时真实生效的利润门重放到 ctx 上。
-// handler 在拿到选号结果后必须用返回的 ctx 做抢槽后终检
-// （ProfitControlVetoLatest / GatewayProfitControlVetoLatest）与准入后粘性
-// 绑定，否则这两步会因为看不到调度栈内安装的门而退化为空操作。
+// ContextWithSelectionProfitGate 把选号时真实生效的利润门和 sticky binding
+// 保留标记重放到 ctx 上。handler 在拿到选号结果后必须用返回的 ctx 做抢槽后
+// 终检与准入后粘性绑定，否则调度栈内的 selection metadata 会丢失。
 func ContextWithSelectionProfitGate(ctx context.Context, sel *AccountSelectionResult) context.Context {
-	if sel == nil || sel.profitGate == nil {
+	return contextWithSelectionProfitGate(ctx, sel, sel != nil && sel.preservesStickyBinding())
+}
+
+// ContextWithSelectionProfitGateOnly keeps the selection's profit gate for
+// connection-scoped rechecks without carrying a one-selection sticky-preserve
+// marker into later WebSocket turns or failover selections.
+func ContextWithSelectionProfitGateOnly(ctx context.Context, sel *AccountSelectionResult) context.Context {
+	return contextWithSelectionProfitGate(ctx, sel, false)
+}
+
+func contextWithSelectionProfitGate(ctx context.Context, sel *AccountSelectionResult, preserveStickyBinding bool) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if sel == nil {
+		return ctx
+	}
+	existingPreserve, hasPreserve := ctx.Value(openAIPreserveStickyBindingCtxKey{}).(bool)
+	if preserveStickyBinding || hasPreserve {
+		if !hasPreserve || existingPreserve != preserveStickyBinding {
+			ctx = context.WithValue(ctx, openAIPreserveStickyBindingCtxKey{}, preserveStickyBinding)
+		}
+	}
+	if sel.profitGate == nil {
 		return ctx
 	}
 	if existing, ok := ctx.Value(openAIProfitControlGateCtxKey{}).(*openAIProfitControlGate); ok && existing == sel.profitGate {
 		return ctx
 	}
 	return context.WithValue(ctx, openAIProfitControlGateCtxKey{}, sel.profitGate)
+}
+
+func preserveOpenAIStickyBindingFromContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	preserve, _ := ctx.Value(openAIPreserveStickyBindingCtxKey{}).(bool)
+	return preserve
 }
 
 // openAIProfitControlVetoReason 报告利润门是否否决该账号。ctx 中没有门
@@ -342,7 +373,11 @@ func (s *OpenAIGatewayService) ProfitControlVetoLatest(ctx context.Context, sele
 // only after the terminal post-slot check, so an account rejected after a rate
 // refresh cannot become the new sticky target.
 func (s *OpenAIGatewayService) bindOpenAIStickySessionDuringSelection(ctx context.Context, groupID *int64, sessionHash string, accountID int64) error {
-	if gatewayProfitControlGateActive(ctx) || preserveOpenAIGuardianParentBinding(ctx, sessionHash) {
+	if gatewayProfitControlGateActive(ctx) || openAIImageHTTPSizeAdmission(ctx) || preserveOpenAIGuardianParentBinding(ctx, sessionHash) || preserveOpenAIStickyBindingFromContext(ctx) {
+		return nil
+	}
+	// New session admission belongs to the existing post-slot terminal bind point.
+	if s.settingService.GetOpenAISessionSchedulingSettings(ctx).Mode != OpenAISchedulingDefault {
 		return nil
 	}
 	return s.BindStickySession(ctx, groupID, sessionHash, accountID)
@@ -358,7 +393,7 @@ func (s *OpenAIGatewayService) BindStickySessionAfterProfitAdmission(ctx context
 	if sessionHash == "" || accountID <= 0 {
 		return nil
 	}
-	if preserveOpenAIGuardianParentBinding(ctx, sessionHash) {
+	if preserveOpenAIGuardianParentBinding(ctx, sessionHash) || preserveOpenAIStickyBindingFromContext(ctx) {
 		return nil
 	}
 	if !gatewayProfitControlGateActive(ctx) {

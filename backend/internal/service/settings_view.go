@@ -319,6 +319,35 @@ type SystemSettings struct {
 	AccountQuotaNotifyEnabled bool
 	AccountQuotaNotifyEmails  []NotifyEmailEntry
 
+	// OpenAI sticky session and warm pool behavior
+	OpenAISubscriptionPriorityResetEnabled     bool
+	OpenAISubscriptionPriorityExpiryEnabled    bool
+	OpenAISchedulingMode                       string
+	OpenAIStickySessionCapacityRatio           float64
+	OpenAIStickySessionTTLSeconds              int
+	OpenAIStickySessionRenewalSeconds          int
+	OpenAIStickySessionNoSlotAction            string
+	OpenAIWarmPoolEnabled                      bool
+	OpenAIWarmPoolBucketTargetSize             int
+	OpenAIWarmPoolBucketRefillBelow            int
+	OpenAIWarmPoolBucketSyncFillMin            int
+	OpenAIWarmPoolBucketEntryTTLSeconds        int
+	OpenAIWarmPoolBucketRefillCooldownSeconds  int
+	OpenAIWarmPoolBucketRefillIntervalSeconds  int
+	OpenAIWarmPoolGlobalTargetSize             int
+	OpenAIWarmPoolGlobalRefillBelow            int
+	OpenAIWarmPoolGlobalEntryTTLSeconds        int
+	OpenAIWarmPoolGlobalRefillCooldownSeconds  int
+	OpenAIWarmPoolGlobalRefillIntervalSeconds  int
+	OpenAIWarmPoolNetworkErrorPoolSize         int
+	OpenAIWarmPoolNetworkErrorEntryTTLSeconds  int
+	OpenAIWarmPoolProbeMaxCandidates           int
+	OpenAIWarmPoolProbeConcurrency             int
+	OpenAIWarmPoolProbeTimeoutSeconds          int
+	OpenAIWarmPoolProbeFailureCooldownSeconds  int
+	OpenAIWarmPoolStartupGroupIDs              []int64
+	OpenAIWarmPoolReleaseInactiveStartupGroups bool
+
 	// 系统全局默认平台配额（key = platform，nil/缺省 = 不限制）
 	DefaultPlatformQuotas map[string]*DefaultPlatformQuotaSetting `json:"default_platform_quotas"`
 

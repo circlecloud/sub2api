@@ -927,6 +927,47 @@ func TestProxyOpenAIWSHTTPBridgeTurnRetriesRejectedFieldBeforeClientOutput(t *te
 	require.Equal(t, "response.completed", gjson.GetBytes(writes[0], "type").String())
 }
 
+func TestProxyOpenAIWSHTTPBridgeTurnIndexedRetryUsesInstructionsWirePositions(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	upstream := &httpUpstreamSequenceRecorder{responses: []*http.Response{
+		newOpenAIRejectedFieldTestResponse(http.StatusBadRequest, `{"error":{"type":"invalid_request_error","code":"invalid_parameter","param":"input[2].status","message":"Unsupported parameter: input[2].status"}}`),
+		{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_indexed_retry\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n")),
+		},
+	}}
+	svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+	account := &Account{ID: 91, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Concurrency: 1}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+	originalInput := `[{"type":"message","role":"assistant","content":"prior","status":"keep"},{"type":"reasoning","summary":[],"status":"remove"},{"role":"user","content":"next"}]`
+	payload := []byte(`{"type":"response.create","model":"gpt-6.2-sol","instructions":"bridge rules","input":` + originalInput + `}`)
+	var writes [][]byte
+
+	result, err := svc.proxyOpenAIWSHTTPBridgeTurn(
+		context.Background(), c, account, "sk-test", payload, len(payload),
+		"gpt-6.2-sol", false, "", "", "", "", 1,
+		func(message []byte) error {
+			writes = append(writes, append([]byte(nil), message...))
+			return nil
+		},
+	)
+
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Equal(t, 2, upstream.callCount)
+	require.Len(t, upstream.bodies, 2)
+	requireOpenAIWSInstructionsPrefix(t, upstream.bodies[0], "bridge rules", originalInput)
+	requireOpenAIWSInstructionsPrefix(t, upstream.bodies[1], "bridge rules", `[{"type":"message","role":"assistant","content":"prior","status":"keep"},{"type":"reasoning","summary":[]},{"role":"user","content":"next"}]`)
+	// Rebuilding the retry from source must produce exactly one generated prefix.
+	require.Len(t, gjson.GetBytes(upstream.bodies[1], "input").Array(), 4)
+	require.Equal(t, "bridge rules", gjson.GetBytes(payload, "instructions").String())
+	require.JSONEq(t, originalInput, gjson.GetBytes(payload, "input").Raw)
+	require.Len(t, writes, 1)
+	require.Equal(t, "response.completed", gjson.GetBytes(writes[0], "type").String())
+}
+
 func TestProxyOpenAIWSHTTPBridgeTurnSSEErrorFailoverSafety(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

@@ -3,6 +3,7 @@ package repository
 import (
 	"compress/gzip"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -334,6 +335,192 @@ func TestHTTPUpstreamDetachedRequestDrainsAfterClientDisconnect(t *testing.T) {
 type lifecycleFuncBody struct {
 	read  func([]byte) (int, error)
 	close func() error
+}
+
+func (b *lifecycleFuncBody) Read(p []byte) (int, error) { return b.read(p) }
+func (b *lifecycleFuncBody) Close() error               { return b.close() }
+
+func TestTrackedBodyEarlyCloseJoinsReaderAndCleansUpOnce(t *testing.T) {
+	parent, cancelParent := context.WithCancel(t.Context())
+	defer cancelParent()
+	attempt, cancelAttempt := context.WithCancel(parent)
+	defer cancelAttempt()
+	started := make(chan struct{})
+	canceledRead := make(chan struct{})
+	allowExit := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(allowExit) }) }
+	defer release()
+	var active, closedWhileReading, closedBeforeCancel atomic.Bool
+	var closes, cancellations, cleanups atomic.Int32
+	closeErr := errors.New("body close result")
+	body := &lifecycleFuncBody{
+		read: func([]byte) (int, error) {
+			active.Store(true)
+			close(started)
+			<-attempt.Done()
+			close(canceledRead)
+			<-allowExit
+			active.Store(false)
+			return 0, attempt.Err()
+		},
+		close: func() error {
+			closes.Add(1)
+			closedWhileReading.Store(active.Load())
+			closedBeforeCancel.Store(attempt.Err() == nil)
+			return closeErr
+		},
+	}
+	tracked := wrapTrackedBody(body, func() { cleanups.Add(1) }, func() {
+		cancellations.Add(1)
+		cancelAttempt()
+	})
+	readDone := make(chan error, 1)
+	go func() { _, err := tracked.Read(make([]byte, 1)); readDone <- err }()
+	<-started
+	closed := make(chan error, 8)
+	for i := 0; i < cap(closed); i++ {
+		go func() { closed <- tracked.Close() }()
+	}
+	select {
+	case <-canceledRead:
+	case <-time.After(5 * time.Second):
+		t.Fatal("early Close did not cancel its active reader")
+	}
+	require.Zero(t, closes.Load(), "underlying Close must wait for the canceled Read to return")
+	require.Zero(t, cleanups.Load(), "inFlight cannot release while the reader is active")
+	release()
+	select {
+	case err := <-readDone:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("canceled reader did not return")
+	}
+	for i := 0; i < cap(closed); i++ {
+		select {
+		case err := <-closed:
+			require.ErrorIs(t, err, closeErr)
+		case <-time.After(5 * time.Second):
+			t.Fatal("concurrent Close did not return")
+		}
+	}
+	require.EqualValues(t, 1, closes.Load())
+	require.EqualValues(t, 1, cancellations.Load())
+	require.EqualValues(t, 1, cleanups.Load())
+	require.False(t, closedWhileReading.Load())
+	require.False(t, closedBeforeCancel.Load())
+	require.NoError(t, parent.Err())
+	_, err := tracked.Read(make([]byte, 1))
+	require.ErrorIs(t, err, http.ErrBodyReadAfterClose)
+}
+
+func TestTrackedBodyEOFClosePreservesCompletionOrder(t *testing.T) {
+	parent, cancelParent := context.WithCancel(t.Context())
+	defer cancelParent()
+	attempt, cancelAttempt := context.WithCancel(parent)
+	defer cancelAttempt()
+	var closes, cancellations, cleanups atomic.Int32
+	var canceledBeforeClose, cleanupBeforeClose atomic.Bool
+	body := &lifecycleFuncBody{
+		read: strings.NewReader("complete response").Read,
+		close: func() error {
+			canceledBeforeClose.Store(attempt.Err() != nil)
+			closes.Add(1)
+			return nil
+		},
+	}
+	tracked := wrapTrackedBody(body, func() {
+		cleanupBeforeClose.Store(closes.Load() != 1 || attempt.Err() == nil)
+		cleanups.Add(1)
+	}, func() { cancellations.Add(1); cancelAttempt() })
+	payload, err := io.ReadAll(tracked)
+	require.NoError(t, err)
+	require.Equal(t, "complete response", string(payload))
+	require.NoError(t, attempt.Err(), "EOF alone does not release the caller-owned body")
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); _ = tracked.Close() }()
+	}
+	wg.Wait()
+	require.EqualValues(t, 1, closes.Load())
+	require.EqualValues(t, 1, cancellations.Load())
+	require.EqualValues(t, 1, cleanups.Load())
+	require.False(t, canceledBeforeClose.Load())
+	require.False(t, cleanupBeforeClose.Load())
+	require.ErrorIs(t, attempt.Err(), context.Canceled)
+	require.NoError(t, parent.Err())
+}
+
+func TestTrackedBodyNilAndNoBodyReleaseAttempt(t *testing.T) {
+	for _, body := range []io.ReadCloser{nil, http.NoBody} {
+		t.Run(fmt.Sprintf("nil=%v", body == nil), func(t *testing.T) {
+			attempt, cancelAttempt := context.WithCancel(t.Context())
+			defer cancelAttempt()
+			var cancellations, cleanups int
+			tracked := wrapTrackedBody(body, func() { cleanups++ }, func() {
+				cancellations++
+				cancelAttempt()
+			})
+			if body == nil {
+				require.Nil(t, tracked)
+			} else {
+				require.NoError(t, tracked.Close())
+				require.NoError(t, tracked.Close())
+			}
+			require.Equal(t, 1, cancellations)
+			require.Equal(t, 1, cleanups)
+			require.ErrorIs(t, attempt.Err(), context.Canceled)
+			require.NoError(t, t.Context().Err())
+		})
+	}
+}
+
+func TestHTTPUpstreamReconnectAttemptsHaveIndependentCancellation(t *testing.T) {
+	for _, timeout := range []time.Duration{-time.Second, 0, time.Second} {
+		t.Run(timeout.String(), func(t *testing.T) {
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://example.com", strings.NewReader("replayable body"))
+			require.NoError(t, err)
+			var attempts []context.Context
+			var payloads []string
+			var firstBodyCloses, closeIdle int
+			var firstCloseBeforeCancel bool
+			resp, err, cancel := doWithReconnectRetry(req, timeout, func(request *http.Request) (*http.Response, error) {
+				attempts = append(attempts, request.Context())
+				payload, err := io.ReadAll(request.Body)
+				_ = request.Body.Close()
+				if err != nil {
+					return nil, err
+				}
+				payloads = append(payloads, string(payload))
+				if len(attempts) == 1 {
+					return &http.Response{Body: &lifecycleFuncBody{
+						read: strings.NewReader("discarded").Read,
+						close: func() error {
+							firstBodyCloses++
+							firstCloseBeforeCancel = request.Context().Err() == nil
+							return nil
+						},
+					}}, io.ErrUnexpectedEOF
+				}
+				return &http.Response{Body: io.NopCloser(strings.NewReader("complete"))}, nil
+			}, func() { closeIdle++ })
+			defer cancel()
+			require.NoError(t, err)
+			require.Len(t, attempts, 2)
+			require.Equal(t, []string{"replayable body", "replayable body"}, payloads)
+			require.ErrorIs(t, attempts[0].Err(), context.Canceled)
+			require.NoError(t, attempts[1].Err())
+			require.False(t, attempts[0] == attempts[1], "reconnect must own a different attempt context")
+			require.Equal(t, 1, firstBodyCloses)
+			require.False(t, firstCloseBeforeCancel)
+			require.Equal(t, 1, closeIdle)
+			require.NoError(t, resp.Body.Close())
+			cancel()
+			require.ErrorIs(t, attempts[1].Err(), context.Canceled)
+			require.NoError(t, req.Context().Err())
+		})
+	}
 }
 
 // Keep the same benchmark runnable against the base revision: it measures a

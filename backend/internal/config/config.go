@@ -1349,6 +1349,23 @@ func (c *UserMessageQueueConfig) GetEffectiveMode() string {
 // DefaultOpenAIWSClientFirstMessageTimeoutSeconds preserves the legacy ingress deadline.
 const DefaultOpenAIWSClientFirstMessageTimeoutSeconds = 30
 
+const (
+	OpenAIStickySessionNoSlotActionWait              = "wait"
+	OpenAIStickySessionNoSlotActionSwitchAccount     = "switch_account"
+	OpenAIStickySessionNoSlotActionExceedConcurrency = "exceed_concurrency"
+)
+
+func NormalizeOpenAIStickySessionNoSlotAction(value string) string {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case OpenAIStickySessionNoSlotActionSwitchAccount:
+		return OpenAIStickySessionNoSlotActionSwitchAccount
+	case OpenAIStickySessionNoSlotActionExceedConcurrency:
+		return OpenAIStickySessionNoSlotActionExceedConcurrency
+	default:
+		return OpenAIStickySessionNoSlotActionWait
+	}
+}
+
 // GatewayOpenAIWSConfig OpenAI Responses WebSocket 配置。
 // 注意：默认全局开启；如需回滚可使用 force_http 或关闭 enabled。
 type GatewayOpenAIWSConfig struct {
@@ -1440,6 +1457,8 @@ type GatewayOpenAIWSConfig struct {
 	LBTopK int `mapstructure:"lb_top_k"`
 	// StickySessionTTLSeconds: session_hash -> account_id 粘连 TTL
 	StickySessionTTLSeconds int `mapstructure:"sticky_session_ttl_seconds"`
+	// StickySessionNoSlotAction: 粘性账号实时抢槽失败后的动作（wait/switch_account/exceed_concurrency）。
+	StickySessionNoSlotAction string `mapstructure:"sticky_session_no_slot_action"`
 	// SessionHashReadOldFallback: 会话哈希迁移期是否允许“新 key 未命中时回退读旧 SHA-256 key”
 	SessionHashReadOldFallback bool `mapstructure:"session_hash_read_old_fallback"`
 	// SessionHashDualWriteOld: 会话哈希迁移期是否双写旧 SHA-256 key（短 TTL）
@@ -1452,6 +1471,13 @@ type GatewayOpenAIWSConfig struct {
 	StickyPreviousResponseTTLSeconds int `mapstructure:"sticky_previous_response_ttl_seconds"`
 
 	SchedulerScoreWeights GatewayOpenAIWSSchedulerScoreWeights `mapstructure:"scheduler_score_weights"`
+	// AccountWarmPool: OpenAI 账号预热池配置。
+	AccountWarmPool GatewayOpenAIAccountWarmPoolConfig `mapstructure:"account_warm_pool"`
+}
+
+// GatewayOpenAIAccountWarmPoolConfig OpenAI 账号预热池配置。
+type GatewayOpenAIAccountWarmPoolConfig struct {
+	// Enabled: 是否启用账号预热池。
 	Enabled bool `mapstructure:"enabled"`
 	// BucketTargetSize: Bucket 目标账号数。
 	BucketTargetSize int `mapstructure:"bucket_target_size"`
@@ -1488,6 +1514,7 @@ type GatewayOpenAIWSConfig struct {
 	// ProbeFailureCooldownSeconds: 非网络类失败后的冷却时间。
 	ProbeFailureCooldownSeconds int `mapstructure:"probe_failure_cooldown_seconds"`
 	// ReleaseInactiveStartupGroups: 启动预热分组在不活跃时是否释放。
+	ReleaseInactiveStartupGroups bool `mapstructure:"release_inactive_startup_groups"`
 }
 
 // GatewayOpenAIWSSchedulerScoreWeights 账号调度打分权重。
@@ -2110,6 +2137,8 @@ func load(allowMissingJWTSecret bool) (*Config, error) {
 			"valid_modes", []string{UMQModeSerialize, UMQModeThrottle})
 		cfg.Gateway.UserMessageQueue.Mode = ""
 	}
+	cfg.Gateway.OpenAIWS.StickySessionNoSlotAction = NormalizeOpenAIStickySessionNoSlotAction(cfg.Gateway.OpenAIWS.StickySessionNoSlotAction)
+	normalizeOpenAIWarmPoolConfig(&cfg.Gateway.OpenAIWS.AccountWarmPool)
 
 	// Auto-generate TOTP encryption key if not set (32 bytes = 64 hex chars for AES-256)
 	cfg.Totp.EncryptionKey = strings.TrimSpace(cfg.Totp.EncryptionKey)
@@ -2629,6 +2658,7 @@ func setDefaults() {
 	viper.SetDefault("gateway.openai_ws.payload_log_sample_rate", 0.2)
 	viper.SetDefault("gateway.openai_ws.lb_top_k", 7)
 	viper.SetDefault("gateway.openai_ws.sticky_session_ttl_seconds", 3600)
+	viper.SetDefault("gateway.openai_ws.sticky_session_no_slot_action", OpenAIStickySessionNoSlotActionWait)
 	viper.SetDefault("gateway.openai_ws.session_hash_read_old_fallback", true)
 	viper.SetDefault("gateway.openai_ws.session_hash_dual_write_old", true)
 	viper.SetDefault("gateway.openai_ws.metadata_bridge_enabled", true)
@@ -2655,6 +2685,25 @@ func setDefaults() {
 	viper.SetDefault("gateway.image_concurrency.overflow_mode", ImageConcurrencyOverflowModeReject)
 	viper.SetDefault("gateway.image_concurrency.wait_timeout_seconds", 30)
 	viper.SetDefault("gateway.image_concurrency.max_waiting_requests", 100)
+	viper.SetDefault("gateway.openai_ws.account_warm_pool.enabled", true)
+	viper.SetDefault("gateway.openai_ws.account_warm_pool.bucket_target_size", 10)
+	viper.SetDefault("gateway.openai_ws.account_warm_pool.bucket_refill_below", 3)
+	viper.SetDefault("gateway.openai_ws.account_warm_pool.bucket_sync_fill_min", 1)
+	viper.SetDefault("gateway.openai_ws.account_warm_pool.bucket_entry_ttl_seconds", 30)
+	viper.SetDefault("gateway.openai_ws.account_warm_pool.bucket_refill_cooldown_seconds", 15)
+	viper.SetDefault("gateway.openai_ws.account_warm_pool.bucket_refill_interval_seconds", 30)
+	viper.SetDefault("gateway.openai_ws.account_warm_pool.global_target_size", 30)
+	viper.SetDefault("gateway.openai_ws.account_warm_pool.global_refill_below", 10)
+	viper.SetDefault("gateway.openai_ws.account_warm_pool.global_entry_ttl_seconds", 300)
+	viper.SetDefault("gateway.openai_ws.account_warm_pool.global_refill_cooldown_seconds", 60)
+	viper.SetDefault("gateway.openai_ws.account_warm_pool.global_refill_interval_seconds", 300)
+	viper.SetDefault("gateway.openai_ws.account_warm_pool.network_error_pool_size", 3)
+	viper.SetDefault("gateway.openai_ws.account_warm_pool.network_error_entry_ttl_seconds", 120)
+	viper.SetDefault("gateway.openai_ws.account_warm_pool.probe_max_candidates", 24)
+	viper.SetDefault("gateway.openai_ws.account_warm_pool.probe_concurrency", 4)
+	viper.SetDefault("gateway.openai_ws.account_warm_pool.probe_timeout_seconds", 15)
+	viper.SetDefault("gateway.openai_ws.account_warm_pool.probe_failure_cooldown_seconds", 120)
+	viper.SetDefault("gateway.openai_ws.account_warm_pool.release_inactive_startup_groups", false)
 	viper.SetDefault("gateway.openai_proxy_stream_circuit.disabled", false)
 	viper.SetDefault("gateway.openai_proxy_stream_circuit.failure_threshold", 2)
 	viper.SetDefault("gateway.openai_proxy_stream_circuit.window_seconds", 60)
@@ -2867,6 +2916,78 @@ func setEnvReachableDefaults() {
 	viper.SetDefault("dingtalk_connect.sync_corp_email_attr_name", "")
 }
 
+func normalizeOpenAIWarmPoolConfig(cfg *GatewayOpenAIAccountWarmPoolConfig) {
+	if cfg == nil || !cfg.Enabled {
+		return
+	}
+	reasons := make([]string, 0, 8)
+	if cfg.BucketTargetSize <= 0 {
+		reasons = append(reasons, "bucket_target_size must be positive")
+	}
+	if cfg.BucketRefillBelow <= 0 {
+		reasons = append(reasons, "bucket_refill_below must be positive")
+	}
+	if cfg.BucketTargetSize > 0 && cfg.BucketRefillBelow >= cfg.BucketTargetSize {
+		reasons = append(reasons, "bucket_refill_below must be < bucket_target_size")
+	}
+	if cfg.BucketSyncFillMin < 0 {
+		reasons = append(reasons, "bucket_sync_fill_min must be non-negative")
+	}
+	if cfg.BucketTargetSize > 0 && cfg.BucketSyncFillMin > cfg.BucketTargetSize {
+		reasons = append(reasons, "bucket_sync_fill_min must be <= bucket_target_size")
+	}
+	if cfg.BucketEntryTTLSeconds <= 0 {
+		reasons = append(reasons, "bucket_entry_ttl_seconds must be positive")
+	}
+	if cfg.BucketRefillCooldownSeconds < 0 {
+		reasons = append(reasons, "bucket_refill_cooldown_seconds must be non-negative")
+	}
+	if cfg.BucketRefillIntervalSeconds < 0 {
+		reasons = append(reasons, "bucket_refill_interval_seconds must be non-negative")
+	}
+	if cfg.GlobalTargetSize <= 0 {
+		reasons = append(reasons, "global_target_size must be positive")
+	}
+	if cfg.GlobalRefillBelow <= 0 {
+		reasons = append(reasons, "global_refill_below must be positive")
+	}
+	if cfg.GlobalTargetSize > 0 && cfg.GlobalRefillBelow > cfg.GlobalTargetSize {
+		reasons = append(reasons, "global_refill_below must be <= global_target_size")
+	}
+	if cfg.GlobalEntryTTLSeconds <= 0 {
+		reasons = append(reasons, "global_entry_ttl_seconds must be positive")
+	}
+	if cfg.GlobalRefillCooldownSeconds < 0 {
+		reasons = append(reasons, "global_refill_cooldown_seconds must be non-negative")
+	}
+	if cfg.GlobalRefillIntervalSeconds < 0 {
+		reasons = append(reasons, "global_refill_interval_seconds must be non-negative")
+	}
+	if cfg.NetworkErrorPoolSize < 0 {
+		reasons = append(reasons, "network_error_pool_size must be non-negative")
+	}
+	if cfg.NetworkErrorEntryTTLSeconds < 0 {
+		reasons = append(reasons, "network_error_entry_ttl_seconds must be non-negative")
+	}
+	if cfg.ProbeMaxCandidates <= 0 {
+		reasons = append(reasons, "probe_max_candidates must be positive")
+	}
+	if cfg.ProbeConcurrency <= 0 {
+		reasons = append(reasons, "probe_concurrency must be positive")
+	}
+	if cfg.ProbeTimeoutSeconds <= 0 {
+		reasons = append(reasons, "probe_timeout_seconds must be positive")
+	}
+	if cfg.ProbeFailureCooldownSeconds < 0 {
+		reasons = append(reasons, "probe_failure_cooldown_seconds must be non-negative")
+	}
+	if len(reasons) == 0 {
+		return
+	}
+	slog.Warn("invalid gateway.openai_ws.account_warm_pool config, disabling warm pool until it is re-enabled from admin settings",
+		"reasons", reasons)
+	cfg.Enabled = false
+}
 func (c *Config) Validate() error {
 	if c.Gateway.MinOutputTokens < 16 {
 		return fmt.Errorf("gateway.min_output_tokens must be at least 16")
@@ -3794,11 +3915,96 @@ func (c *Config) Validate() error {
 	if totalWeightSum := weights.TotalWeightSum(); math.IsNaN(totalWeightSum) || math.IsInf(totalWeightSum, 0) {
 		return fmt.Errorf("gateway.openai_ws.scheduler_score_weights total-weight sum must be finite")
 	}
+	if warmPool := c.Gateway.OpenAIWS.AccountWarmPool; warmPool.Enabled {
+		if warmPool.BucketTargetSize <= 0 || warmPool.BucketRefillBelow <= 0 || warmPool.BucketRefillBelow >= warmPool.BucketTargetSize {
+			return fmt.Errorf("gateway.openai_ws.account_warm_pool bucket thresholds are invalid")
+		}
+		if warmPool.BucketSyncFillMin < 0 || warmPool.BucketSyncFillMin > warmPool.BucketTargetSize {
+			return fmt.Errorf("gateway.openai_ws.account_warm_pool.bucket_sync_fill_min must be between zero and bucket_target_size")
+		}
+		if warmPool.BucketEntryTTLSeconds <= 0 || warmPool.BucketRefillCooldownSeconds < 0 || warmPool.BucketRefillIntervalSeconds < 0 {
+			return fmt.Errorf("gateway.openai_ws.account_warm_pool bucket durations are invalid")
+		}
+		if warmPool.GlobalTargetSize <= 0 || warmPool.GlobalRefillBelow <= 0 || warmPool.GlobalRefillBelow > warmPool.GlobalTargetSize {
+			return fmt.Errorf("gateway.openai_ws.account_warm_pool global thresholds are invalid")
+		}
+		if warmPool.GlobalEntryTTLSeconds <= 0 || warmPool.GlobalRefillCooldownSeconds < 0 || warmPool.GlobalRefillIntervalSeconds < 0 {
+			return fmt.Errorf("gateway.openai_ws.account_warm_pool global durations are invalid")
+		}
+		if warmPool.NetworkErrorPoolSize < 0 || warmPool.NetworkErrorEntryTTLSeconds < 0 {
+			return fmt.Errorf("gateway.openai_ws.account_warm_pool network error settings must be non-negative")
+		}
+		if warmPool.ProbeMaxCandidates <= 0 || warmPool.ProbeConcurrency <= 0 || warmPool.ProbeTimeoutSeconds <= 0 || warmPool.ProbeFailureCooldownSeconds < 0 {
+			return fmt.Errorf("gateway.openai_ws.account_warm_pool probe settings are invalid")
+		}
+	}
 	if c.Gateway.OpenAIScheduler.StickyEscapeTTFTMs <= 0 {
 		return fmt.Errorf("gateway.openai_scheduler.sticky_escape_ttft_ms must be positive")
 	}
 	if c.Gateway.OpenAIScheduler.StickyEscapeErrorRate < 0 || c.Gateway.OpenAIScheduler.StickyEscapeErrorRate > 1 {
 		return fmt.Errorf("gateway.openai_scheduler.sticky_escape_error_rate must be between 0 and 1")
+	}
+	if c.Gateway.OpenAIWS.AccountWarmPool.Enabled {
+		if c.Gateway.OpenAIWS.AccountWarmPool.BucketTargetSize <= 0 {
+			return fmt.Errorf("gateway.openai_ws.account_warm_pool.bucket_target_size must be positive")
+		}
+		if c.Gateway.OpenAIWS.AccountWarmPool.BucketRefillBelow <= 0 {
+			return fmt.Errorf("gateway.openai_ws.account_warm_pool.bucket_refill_below must be positive")
+		}
+		if c.Gateway.OpenAIWS.AccountWarmPool.BucketRefillBelow >= c.Gateway.OpenAIWS.AccountWarmPool.BucketTargetSize {
+			return fmt.Errorf("gateway.openai_ws.account_warm_pool.bucket_refill_below must be < bucket_target_size")
+		}
+		if c.Gateway.OpenAIWS.AccountWarmPool.BucketSyncFillMin < 0 {
+			return fmt.Errorf("gateway.openai_ws.account_warm_pool.bucket_sync_fill_min must be non-negative")
+		}
+		if c.Gateway.OpenAIWS.AccountWarmPool.BucketSyncFillMin > c.Gateway.OpenAIWS.AccountWarmPool.BucketTargetSize {
+			return fmt.Errorf("gateway.openai_ws.account_warm_pool.bucket_sync_fill_min must be <= bucket_target_size")
+		}
+		if c.Gateway.OpenAIWS.AccountWarmPool.BucketEntryTTLSeconds <= 0 {
+			return fmt.Errorf("gateway.openai_ws.account_warm_pool.bucket_entry_ttl_seconds must be positive")
+		}
+		if c.Gateway.OpenAIWS.AccountWarmPool.BucketRefillCooldownSeconds < 0 {
+			return fmt.Errorf("gateway.openai_ws.account_warm_pool.bucket_refill_cooldown_seconds must be non-negative")
+		}
+		if c.Gateway.OpenAIWS.AccountWarmPool.BucketRefillIntervalSeconds < 0 {
+			return fmt.Errorf("gateway.openai_ws.account_warm_pool.bucket_refill_interval_seconds must be non-negative")
+		}
+		if c.Gateway.OpenAIWS.AccountWarmPool.GlobalTargetSize <= 0 {
+			return fmt.Errorf("gateway.openai_ws.account_warm_pool.global_target_size must be positive")
+		}
+		if c.Gateway.OpenAIWS.AccountWarmPool.GlobalRefillBelow <= 0 {
+			return fmt.Errorf("gateway.openai_ws.account_warm_pool.global_refill_below must be positive")
+		}
+		if c.Gateway.OpenAIWS.AccountWarmPool.GlobalRefillBelow > c.Gateway.OpenAIWS.AccountWarmPool.GlobalTargetSize {
+			return fmt.Errorf("gateway.openai_ws.account_warm_pool.global_refill_below must be <= global_target_size")
+		}
+		if c.Gateway.OpenAIWS.AccountWarmPool.GlobalEntryTTLSeconds <= 0 {
+			return fmt.Errorf("gateway.openai_ws.account_warm_pool.global_entry_ttl_seconds must be positive")
+		}
+		if c.Gateway.OpenAIWS.AccountWarmPool.GlobalRefillCooldownSeconds < 0 {
+			return fmt.Errorf("gateway.openai_ws.account_warm_pool.global_refill_cooldown_seconds must be non-negative")
+		}
+		if c.Gateway.OpenAIWS.AccountWarmPool.GlobalRefillIntervalSeconds < 0 {
+			return fmt.Errorf("gateway.openai_ws.account_warm_pool.global_refill_interval_seconds must be non-negative")
+		}
+		if c.Gateway.OpenAIWS.AccountWarmPool.NetworkErrorPoolSize < 0 {
+			return fmt.Errorf("gateway.openai_ws.account_warm_pool.network_error_pool_size must be non-negative")
+		}
+		if c.Gateway.OpenAIWS.AccountWarmPool.NetworkErrorEntryTTLSeconds < 0 {
+			return fmt.Errorf("gateway.openai_ws.account_warm_pool.network_error_entry_ttl_seconds must be non-negative")
+		}
+		if c.Gateway.OpenAIWS.AccountWarmPool.ProbeMaxCandidates <= 0 {
+			return fmt.Errorf("gateway.openai_ws.account_warm_pool.probe_max_candidates must be positive")
+		}
+		if c.Gateway.OpenAIWS.AccountWarmPool.ProbeConcurrency <= 0 {
+			return fmt.Errorf("gateway.openai_ws.account_warm_pool.probe_concurrency must be positive")
+		}
+		if c.Gateway.OpenAIWS.AccountWarmPool.ProbeTimeoutSeconds <= 0 {
+			return fmt.Errorf("gateway.openai_ws.account_warm_pool.probe_timeout_seconds must be positive")
+		}
+		if c.Gateway.OpenAIWS.AccountWarmPool.ProbeFailureCooldownSeconds < 0 {
+			return fmt.Errorf("gateway.openai_ws.account_warm_pool.probe_failure_cooldown_seconds must be non-negative")
+		}
 	}
 	if c.Gateway.MaxLineSize < 0 {
 		return fmt.Errorf("gateway.max_line_size must be non-negative")

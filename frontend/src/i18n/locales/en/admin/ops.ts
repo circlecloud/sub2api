@@ -185,6 +185,98 @@ export default {
           requestsWithFirstToken: 'Requests With First Token'
         }
       },
+      openaiWarmPool: {
+        title: 'OpenAI Warm Pool',
+        description: 'Inspect OpenAI OAuth warm-pool readiness and refill activity.',
+        sharedBucket: 'Shared',
+        loadFailed: 'Failed to load OpenAI warm pool data',
+        logLoadFailed: 'Failed to load warm pool logs',
+        readyListLoadFailed: 'Failed to load ready accounts',
+        readyListTitle: 'Ready Accounts',
+        readyListEmpty: 'No ready accounts.',
+        loadMoreReadyList: 'Load more',
+        triggerGlobalRefill: 'Trigger global refill',
+        triggerGlobalRefillLoading: 'Triggering...',
+        triggerGlobalRefillSuccess: 'Global refill triggered',
+        triggerGlobalRefillFailed: 'Failed to trigger global refill',
+        disabledHint: 'OpenAI warm pool realtime monitoring is disabled.',
+        readerUnavailableHint: 'Warm-pool snapshot reader is unavailable.',
+        bootstrappingHint: 'Warm pool is bootstrapping; data may be incomplete.',
+        viewReadyList: 'View ready list',
+        bucketTitle: 'Buckets',
+        empty: 'No warm-pool buckets yet.',
+        accountTitle: 'Accounts',
+        accountEmpty: 'No warm-pool accounts yet.',
+        logTitle: 'Recent events',
+        logEmpty: 'No warm-pool events yet.',
+        summary: {
+          bucketReadyAccounts: 'Bucket ready',
+          globalReadyAccounts: 'Global ready',
+          takeCount: 'Takes',
+          probingAccounts: 'Probing',
+          coolingAccounts: 'Cooling',
+          networkErrorAccounts: 'Network errors',
+          networkErrorPoolFull: 'NetworkError pool full',
+          trackedAccounts: 'Tracked accounts: {count}',
+          activeGroups: 'Active groups: {count}',
+          targetPerGroup: 'Target/group: {count}',
+          refillPerGroup: 'Refill/group: {count}',
+          groupsBelowTarget: 'Groups below target: {count}',
+          groupsBelowRefill: 'Groups below refill: {count}',
+          lastBucketMaintenance: 'Last bucket maintenance: {time}',
+          lastGlobalMaintenance: 'Last global maintenance: {time}'
+        },
+        table: {
+          group: 'Group',
+          ready: 'Ready accounts (bucket / global)',
+          takeCount: 'Takes',
+          schedulable: 'Schedulable accounts',
+          warmPoolEligible: 'Prewarm-eligible accounts',
+          probing: 'Probing',
+          cooling: 'Cooling',
+          status: 'Status',
+          lastAccess: 'Last access',
+          lastRefill: 'Last refill'
+        },
+        accountTable: {
+          name: 'Account',
+          state: 'State',
+          priority: 'Priority',
+          expiresAt: 'Expires at',
+          failUntil: 'Fail until',
+          networkErrorUntil: 'Network error until'
+        },
+        readyListTable: {
+          groups: 'Groups',
+          verifiedAt: 'Verified at'
+        },
+        state: {
+          idle: 'Idle',
+          ready: 'Ready',
+          probing: 'Probing',
+          cooling: 'Cooling',
+          failed: 'Failed',
+          network_error: 'Network error'
+        },
+        bucketStatus: {
+          normal: 'Normal',
+          pendingRefill: 'Pending refill',
+          refilling: 'Refilling',
+          ready: 'Ready',
+          warming: 'Warming',
+          empty: 'Empty',
+          disabled: 'Disabled'
+        },
+        globalStatus: {
+          normal: 'Normal',
+          pendingRefill: 'Pending refill',
+          refilling: 'Refilling',
+          ready: 'Ready',
+          below_target: 'Below target',
+          below_refill: 'Below refill',
+          disabled: 'Disabled'
+        }
+      },
       fullscreen: {
         enter: 'Enter Fullscreen'
       },

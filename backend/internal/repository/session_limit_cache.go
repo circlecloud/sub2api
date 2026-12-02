@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -61,7 +62,8 @@ var (
 		-- 检查会话是否已存在（支持刷新时间戳）
 		local exists = redis.call('ZSCORE', key, sessionUUID)
 		if exists ~= false then
-			-- 会话已存在，刷新时间戳
+			-- Reuse makes the session shared; no previous request may delete it.
+			redis.call('DEL', KEYS[2])
 			redis.call('ZADD', key, now, sessionUUID)
 			redis.call('EXPIRE', key, idleTimeout + 60)
 			return 1
@@ -70,10 +72,14 @@ var (
 		-- 检查是否达到会话数量上限
 		local count = redis.call('ZCARD', key)
 		if count < maxSessions then
-			-- 未达上限，添加新会话
+			-- Only a new insertion can grant a cleanup credential.
 			redis.call('ZADD', key, now, sessionUUID)
 			redis.call('EXPIRE', key, idleTimeout + 60)
-			return 1
+			redis.call('DEL', KEYS[2])
+			if ARGV[4] ~= '' then
+				redis.call('SET', KEYS[2], ARGV[4], 'EX', idleTimeout + 60)
+			end
+			return 2
 		end
 
 		-- 达到上限，拒绝新会话
@@ -98,6 +104,7 @@ var (
 		-- 检查会话是否存在
 		local exists = redis.call('ZSCORE', key, sessionUUID)
 		if exists ~= false then
+			redis.call('DEL', KEYS[2])
 			redis.call('ZADD', key, now, sessionUUID)
 			redis.call('EXPIRE', key, idleTimeout + 60)
 		end
@@ -197,10 +204,43 @@ func windowCostKey(accountID int64) string {
 	return fmt.Sprintf("%s%d", windowCostKeyPrefix, accountID)
 }
 
-// RegisterSession 注册会话活动
+func sessionOwnerKey(accountID int64, sessionID string) string {
+	return sessionLimitKey(accountID) + ":owner:" + sessionID
+}
+
+var releaseSessionOwnedScript = redis.NewScript(`
+	if redis.call('GET', KEYS[2]) == ARGV[2] then
+		redis.call('DEL', KEYS[2])
+		return redis.call('ZREM', KEYS[1], ARGV[1])
+	end
+	return 0
+`)
+
+func (c *sessionLimitCache) ReleaseSessionOwned(ctx context.Context, accountID int64, sessionID, token string) error {
+	if sessionID == "" || token == "" {
+		return nil
+	}
+	return releaseSessionOwnedScript.Run(ctx, c.rdb, []string{sessionLimitKey(accountID), sessionOwnerKey(accountID, sessionID)}, sessionID, token).Err()
+}
+
+func (c *sessionLimitCache) RegisterSessionOwned(ctx context.Context, accountID int64, sessionID string, maxSessions int, idleTimeout time.Duration) (bool, string, error) {
+	token := uuid.NewString()
+	result, err := c.registerSession(ctx, accountID, sessionID, maxSessions, idleTimeout, token)
+	if err != nil || result != 2 {
+		token = ""
+	}
+	return result != 0, token, err
+}
+
+// RegisterSession 注册会话活动；旧调用也会使此前的清理凭据失效。
 func (c *sessionLimitCache) RegisterSession(ctx context.Context, accountID int64, sessionUUID string, maxSessions int, idleTimeout time.Duration) (bool, error) {
+	result, err := c.registerSession(ctx, accountID, sessionUUID, maxSessions, idleTimeout, "")
+	return result != 0, err
+}
+
+func (c *sessionLimitCache) registerSession(ctx context.Context, accountID int64, sessionUUID string, maxSessions int, idleTimeout time.Duration, token string) (int, error) {
 	if sessionUUID == "" || maxSessions <= 0 {
-		return true, nil // 无效参数，默认允许
+		return 1, nil // 无效参数，默认允许
 	}
 
 	key := sessionLimitKey(accountID)
@@ -209,11 +249,11 @@ func (c *sessionLimitCache) RegisterSession(ctx context.Context, accountID int64
 		idleTimeoutSeconds = int(c.defaultIdleTimeout.Seconds())
 	}
 
-	result, err := registerSessionScript.Run(ctx, c.rdb, []string{key}, maxSessions, idleTimeoutSeconds, sessionUUID).Int()
+	result, err := registerSessionScript.Run(ctx, c.rdb, []string{key, sessionOwnerKey(accountID, sessionUUID)}, maxSessions, idleTimeoutSeconds, sessionUUID, token).Int()
 	if err != nil {
-		return true, err // 失败开放：缓存错误时允许请求通过
+		return 1, err // 失败开放：缓存错误时允许请求通过
 	}
-	return result == 1, nil
+	return result, nil
 }
 
 // UnregisterSession 立即移除会话注册（不等待空闲超时）
@@ -237,7 +277,7 @@ func (c *sessionLimitCache) RefreshSession(ctx context.Context, accountID int64,
 		idleTimeoutSeconds = int(c.defaultIdleTimeout.Seconds())
 	}
 
-	_, err := refreshSessionScript.Run(ctx, c.rdb, []string{key}, idleTimeoutSeconds, sessionUUID).Result()
+	_, err := refreshSessionScript.Run(ctx, c.rdb, []string{key, sessionOwnerKey(accountID, sessionUUID)}, idleTimeoutSeconds, sessionUUID).Result()
 	return err
 }
 

@@ -48,6 +48,13 @@ type openAITokenRuntimeMetricsStore struct {
 	lastObservedUnixMs atomic.Int64
 }
 
+func isRedisNilCacheMiss(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.TrimSpace(err.Error()) == "redis: nil"
+}
+
 func (m *openAITokenRuntimeMetricsStore) snapshot() OpenAITokenRuntimeMetrics {
 	if m == nil {
 		return OpenAITokenRuntimeMetrics{}
@@ -152,8 +159,6 @@ func (p *OpenAITokenProvider) GetAccessToken(ctx context.Context, account *Accou
 			slog.Warn("openai_token_cache_get_failed", "account_id", account.ID, "error", err)
 		}
 	}
-
-	slog.Debug("openai_token_cache_miss", "account_id", account.ID)
 
 	// 2) Refresh if needed (pre-expiry skew).
 	expiresAt := openAIExpiresAtForProvider(account)

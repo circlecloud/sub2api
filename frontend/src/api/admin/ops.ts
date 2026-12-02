@@ -411,7 +411,99 @@ export interface OpsAccountAvailabilityStatsResponse {
   timestamp?: string
 }
 
-export async function getAccountAvailabilityStats(platform?: string, groupId?: number | null): Promise<OpsAccountAvailabilityStatsResponse> {
+export interface OpsOpenAIWarmPoolSummary {
+  tracked_account_count: number
+  bucket_ready_account_count: number
+  global_ready_account_count: number
+  active_group_count: number
+  global_target_per_active_group: number
+  global_refill_per_active_group: number
+  groups_below_target_count: number
+  groups_below_refill_count: number
+  probing_account_count: number
+  cooling_account_count: number
+  network_error_pool_count: number
+  take_count: number
+  network_error_pool_full: boolean
+  last_bucket_maintenance_at?: string | null
+  last_global_maintenance_at?: string | null
+}
+
+export interface OpsOpenAIWarmPoolBucket {
+  group_id: number
+  group_name: string
+  sort_order?: number
+  schedulable_accounts: number
+  warm_pool_eligible_accounts?: number
+  bucket_ready_accounts: number
+  bucket_target_size: number
+  bucket_refill_below: number
+  take_count: number
+  probing_accounts: number
+  cooling_accounts: number
+  last_access_at?: string | null
+  last_refill_at?: string | null
+}
+
+export interface OpsOpenAIWarmPoolBucketRef {
+  group_id: number
+  group_name: string
+  sort_order?: number
+}
+
+export interface OpsOpenAIWarmPoolGroupCoverage {
+  group_id: number
+  group_name: string
+  sort_order?: number
+  coverage_count: number
+  target_size: number
+  refill_below: number
+}
+
+export interface OpsOpenAIWarmPoolAccount {
+  account_id: number
+  account_name: string
+  platform: string
+  schedulable: boolean
+  priority: number
+  concurrency: number
+  state: 'ready' | 'probing' | 'cooling' | 'network_error' | 'idle' | string
+  groups?: OpsOpenAIWarmPoolBucketRef[]
+  verified_at?: string | null
+  expires_at?: string | null
+  fail_until?: string | null
+  network_error_at?: string | null
+  network_error_until?: string | null
+}
+
+export interface OpsOpenAIWarmPoolNetworkErrorPool {
+  count: number
+  capacity: number
+  oldest_entered_at?: string | null
+}
+
+export interface OpsOpenAIWarmPoolStatsResponse {
+  enabled: boolean
+  warm_pool_enabled: boolean
+  reader_ready: boolean
+  bootstrapping?: boolean
+  timestamp?: string
+  summary?: OpsOpenAIWarmPoolSummary | null
+  buckets: OpsOpenAIWarmPoolBucket[]
+  accounts: OpsOpenAIWarmPoolAccount[]
+  page?: number
+  page_size?: number
+  total?: number
+  pages?: number
+  global_coverages: OpsOpenAIWarmPoolGroupCoverage[]
+  network_error_pool?: OpsOpenAIWarmPoolNetworkErrorPool | null
+}
+
+export async function getAccountAvailabilityStats(
+  platform?: string,
+  groupId?: number | null,
+  options: OpsRealtimeStatsOptions = {}
+): Promise<OpsAccountAvailabilityStatsResponse> {
   const params: Record<string, any> = {}
   if (platform) {
     params.platform = platform
@@ -1329,6 +1421,8 @@ export const opsAPI = {
   getConcurrencyStats,
   getUserConcurrencyStats,
   getAccountAvailabilityStats,
+  getOpenAIWarmPoolStats,
+  triggerOpenAIWarmPoolGlobalRefill,
   getRealtimeTrafficSummary,
   subscribeQPS,
 

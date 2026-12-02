@@ -21,6 +21,72 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func TestOpenAIWSSessionAdmissionReleasesWrappedSlotOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		previousID   string
+		canMove      bool
+		switches     int
+		wantRetry    bool
+		wantExcluded bool
+	}{
+		{name: "reselect", wantRetry: true, wantExcluded: true},
+		{name: "movable_previous_response", previousID: "resp_1", canMove: true, wantRetry: true, wantExcluded: true},
+		{name: "pinned_previous_response", previousID: "resp_1"},
+		{name: "budget_exhausted", switches: 2, wantExcluded: true},
+	} {
+		for _, cancelFirst := range []bool{false, true} {
+			order := "exit_then_cancel"
+			if cancelFirst {
+				order = "cancel_then_exit"
+			}
+			t.Run(tc.name+"/"+order, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				var rejectedReleases, replacementReleases atomic.Int32
+				var slots openAIWSTurnSlots
+				rejectedRelease := wrapReleaseOnDone(ctx, func() { rejectedReleases.Add(1) })
+				slots.setAccount(rejectedRelease)
+				releaseAccountSlot := slots.releaseAccount
+				failed := make(map[int64]struct{})
+				switches := tc.switches
+				func() {
+					defer releaseAccountSlot()
+					retry := retryOpenAIWSSessionAdmission(releaseAccountSlot, tc.previousID, tc.canMove, failed, 1, &switches, 2)
+					require.Equal(t, tc.wantRetry, retry)
+					require.False(t, slots.hasAccount(), "rejected slot must be consumed before reselect or exit")
+					require.Equal(t, int32(1), rejectedReleases.Load())
+					_, excluded := failed[1]
+					require.Equal(t, tc.wantExcluded, excluded)
+					if retry {
+						require.Equal(t, tc.switches+1, switches)
+						slots.setAccount(wrapReleaseOnDone(ctx, func() { replacementReleases.Add(1) }))
+					} else {
+						require.Equal(t, tc.switches, switches)
+					}
+					if cancelFirst {
+						cancel()
+						if retry {
+							require.Eventually(t, func() bool { return replacementReleases.Load() == 1 }, time.Second, time.Millisecond)
+						}
+					}
+				}()
+				cancel()
+				// Exercise a late callback deterministically rather than relying on
+				// the cancellation goroutine being scheduled before the assertion.
+				rejectedRelease()
+				releaseAccountSlot()
+				require.Equal(t, int32(1), rejectedReleases.Load())
+				if tc.wantRetry {
+					require.Equal(t, int32(1), replacementReleases.Load())
+				} else {
+					require.Zero(t, replacementReleases.Load())
+				}
+			})
+		}
+	}
+}
+
 func TestOpenAIWSNextAttemptMessageUsesCurrentTurnPayload(t *testing.T) {
 	firstMessage := []byte(`{"type":"response.create","input":"first"}`)
 	currentTurn := []byte(`{"type":"response.create","input":"turn-281"}`)

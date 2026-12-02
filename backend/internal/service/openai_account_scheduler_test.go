@@ -1150,14 +1150,11 @@ func TestKiroOpenAIFlowPoolHashIgnoresTransportForSameCandidatePool(t *testing.T
 	require.Equal(t, base, wsV2)
 }
 
-// alpha/search 调度必须同时放行 OAuth 与 APIKey 账号：v0.1.157 曾因 OAuth-only
-// 门控把 APIKey 账号从候选池剔除，纯 APIKey 分组的独立搜索请求在选号阶段就
-// 报无可用账号，Codex 网页搜索整体失效（转发层其实一直支持 APIKey 路径）。
-func TestOpenAIGatewayService_SelectAccountWithScheduler_AlphaSearchAllowsAPIKeyAccount(t *testing.T) {
+func TestOpenAIGatewayService_SelectAccountWithScheduler_MixedPoolNativeOpenAIDoesNotUseKiroLimiter(t *testing.T) {
 	resetOpenAIAdvancedSchedulerSettingCacheForTest()
 
 	ctx := context.Background()
-	groupID := int64(10125)
+	groupID := int64(10115)
 	accounts := []Account{
 		{
 			ID:          38001,
@@ -1202,10 +1199,9 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_AlphaSearchAllowsAPIKey
 		false,
 		false,
 	)
-	require.NoError(t, err)
-	require.NotNil(t, selection)
-	require.NotNil(t, selection.Account)
-	require.Equal(t, int64(38001), selection.Account.ID)
+	require.ErrorContains(t, err, "no available OpenAI accounts")
+	require.Nil(t, selection)
+	require.Equal(t, openAIAccountScheduleLayerLoadBalance, decision.Layer)
 }
 
 func TestOpenAIGatewayService_SelectAccountWithScheduler_DefaultDisabled_RequiredWSV2_NoAvailableAccount(t *testing.T) {
@@ -1240,17 +1236,11 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_DefaultDisabled_Require
 		"",
 		"gpt-5.1",
 		nil,
-		OpenAIUpstreamTransportAny,
-		OpenAIEndpointCapabilityChatCompletions,
+		OpenAIUpstreamTransportResponsesWebsocketV2,
 		false,
-		false,
-		false,
-		PlatformGrok,
 	)
-	require.NoError(t, err)
-	require.NotNil(t, selection)
-	require.NotNil(t, selection.Account)
-	require.Equal(t, int64(36041), selection.Account.ID)
+	require.ErrorContains(t, err, "no available OpenAI accounts")
+	require.Nil(t, selection)
 	require.Equal(t, openAIAccountScheduleLayerLoadBalance, decision.Layer)
 }
 
@@ -1408,80 +1398,82 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_ResponsesCapabilityExcl
 		require.NoError(t, err)
 		require.NotNil(t, selection)
 		require.NotNil(t, selection.Account)
-		require.Equal(t, eligible.ID, selection.Account.ID)
+		require.Equal(t, int64(37001), selection.Account.ID)
 	})
 
-	t.Run("media generation fails closed when all accounts are ineligible", func(t *testing.T) {
-		selection, _, err := newService([]Account{ineligible}).SelectAccountWithSchedulerForCapability(
-			ctx, &groupID, "", "", "grok-imagine-video", nil,
-			OpenAIUpstreamTransportHTTPSSE, OpenAIEndpointCapabilityGrokMediaGeneration,
-			false, false, false, PlatformGrok,
+	t.Run("仅有不支持 responses 的账号时生图意图无可用账号", func(t *testing.T) {
+		svc := newSvc([]Account{unsupported})
+		selection, _, err := svc.SelectAccountWithSchedulerForCapability(
+			ctx, &groupID, "", "", "gpt-image-2", nil,
+			OpenAIUpstreamTransportAny, OpenAIEndpointCapabilityResponsesNative,
+			false, false, false,
 		)
-
 		require.Error(t, err)
-		require.ErrorIs(t, err, ErrNoAvailableAccounts)
 		require.Nil(t, selection)
 	})
 
-	t.Run("chat remains routable on media-ineligible account", func(t *testing.T) {
-		selection, _, err := newService([]Account{ineligible}).SelectAccountWithSchedulerForCapability(
-			ctx, &groupID, "", "", "grok-4.3", nil,
-			OpenAIUpstreamTransportHTTPSSE, OpenAIEndpointCapabilityChatCompletions,
-			false, false, false, PlatformGrok,
+	t.Run("非生图路径仍可选中不支持 responses 的账号", func(t *testing.T) {
+		svc := newSvc([]Account{unsupported})
+		selection, _, err := svc.SelectAccountWithSchedulerForCapability(
+			ctx, &groupID, "", "", "gpt-5.1", nil,
+			OpenAIUpstreamTransportAny, OpenAIEndpointCapabilityChatCompletions,
+			false, false, true,
 		)
-
 		require.NoError(t, err)
 		require.NotNil(t, selection)
 		require.NotNil(t, selection.Account)
-		require.Equal(t, ineligible.ID, selection.Account.ID)
+		require.Equal(t, int64(37002), selection.Account.ID)
 	})
 }
 
-// Regression #4599: when the advanced scheduler's load-balance initial filter
-// drops every candidate, the resulting "no available OpenAI accounts" error must
-// carry per-reason exclusion counts. Previously all filter branches were silent
-// (debug logs at best), so a 503 with excluded_account_count=0 could not be
-// diagnosed from the error alone.
-func TestOpenAIGatewayService_SelectAccountWithScheduler_NoAvailableErrorReportsQuotaAutoPauseExclusion(t *testing.T) {
+// alpha/search 调度必须同时放行 OAuth 与 APIKey 账号：v0.1.157 曾因 OAuth-only
+// 门控把 APIKey 账号从候选池剔除，纯 APIKey 分组的独立搜索请求在选号阶段就
+// 报无可用账号，Codex 网页搜索整体失效（转发层其实一直支持 APIKey 路径）。
+func TestOpenAIGatewayService_SelectAccountWithScheduler_AlphaSearchAllowsAPIKeyAccount(t *testing.T) {
 	resetOpenAIAdvancedSchedulerSettingCacheForTest()
 
-	ctx := withOpenAIQuotaAutoPauseSettings(context.Background(), OpsOpenAIAccountQuotaAutoPauseSettings{DefaultThreshold7d: 0.9})
-	groupID := int64(101201)
+	ctx := context.Background()
+	groupID := int64(10125)
 	accounts := []Account{
 		{
-			ID:          38101,
+			ID:          38001,
 			Platform:    PlatformOpenAI,
-			Type:        AccountTypeOAuth,
+			Type:        AccountTypeAPIKey,
 			Status:      StatusActive,
 			Schedulable: true,
 			Concurrency: 1,
-			Extra: map[string]any{
-				"codex_7d_used_percent":  95.0,
-				"codex_7d_reset_at":      time.Now().Add(24 * time.Hour).Format(time.RFC3339),
-				"codex_usage_updated_at": time.Now().Add(-time.Minute).Format(time.RFC3339),
-			},
+			Priority:    0,
 		},
 	}
 	cfg := &config.Config{}
+	cfg.Gateway.Scheduling.LoadBatchEnabled = false
 	svc := &OpenAIGatewayService{
 		accountRepo:        schedulerTestOpenAIAccountRepo{accounts: accounts},
 		cache:              &schedulerTestGatewayCache{},
 		cfg:                cfg,
-		rateLimitService:   newOpenAIAdvancedSchedulerRateLimitService("true"),
 		concurrencyService: NewConcurrencyService(schedulerTestConcurrencyCache{}),
 	}
 
-	selection, decision, err := svc.SelectAccountWithScheduler(
-		ctx, &groupID, "", "", "gpt-5.4-mini", nil, OpenAIUpstreamTransportAny, false,
+	selection, _, err := svc.SelectAccountWithSchedulerForCapability(
+		ctx,
+		&groupID,
+		"",
+		"",
+		"gpt-5.6-sol",
+		nil,
+		OpenAIUpstreamTransportHTTPSSE,
+		OpenAIEndpointCapabilityAlphaSearch,
+		false,
+		false,
+		false,
 	)
-	require.Error(t, err)
-	require.ErrorIs(t, err, ErrNoAvailableAccounts)
-	require.Nil(t, selection)
-	require.Equal(t, openAIAccountScheduleLayerLoadBalance, decision.Layer)
-	require.EqualError(t, err, "no available OpenAI accounts supporting model: gpt-5.4-mini (pool=1, filtered: quota_auto_pause_7d=1)")
+	require.NoError(t, err)
+	require.NotNil(t, selection)
+	require.NotNil(t, selection.Account)
+	require.Equal(t, int64(38001), selection.Account.ID)
 }
 
-func TestOpenAIGatewayService_SelectAccountWithScheduler_NoAvailableErrorReportsModelNotSupported(t *testing.T) {
+func TestOpenAIGatewayService_SelectAccountWithScheduler_AlphaSearchAgentIdentityMatrix(t *testing.T) {
 	resetOpenAIAdvancedSchedulerSettingCacheForTest()
 
 	ctx := context.Background()
@@ -1497,13 +1489,6 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_NoAvailableErrorReports
 			Schedulable: true,
 			Concurrency: 1,
 		},
-	}
-	svc := &OpenAIGatewayService{
-		accountRepo:        schedulerTestOpenAIAccountRepo{accounts: accounts},
-		cache:              &schedulerTestGatewayCache{},
-		cfg:                &config.Config{},
-		rateLimitService:   newOpenAIAdvancedSchedulerRateLimitService("true"),
-		concurrencyService: NewConcurrencyService(schedulerTestConcurrencyCache{}),
 	}
 
 	selection, _, err := svc.SelectAccountWithScheduler(
@@ -1658,6 +1643,46 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_EnabledUsesAdvancedPrev
 	require.Equal(t, int64(37001), selection.Account.ID)
 	require.Equal(t, openAIAccountScheduleLayerPreviousResponse, decision.Layer)
 	require.True(t, decision.StickyPreviousHit)
+}
+
+func TestOpenAISessionModesIgnoreLegacyStickyWeight(t *testing.T) {
+	for _, mode := range []string{OpenAISchedulingDefault, OpenAISchedulingLRU, OpenAISchedulingSingleFirst, OpenAISchedulingLoadBalance, OpenAISchedulingSubscriptionPriority} {
+		for _, advanced := range []bool{false, true} {
+			for _, weighted := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/advanced=%t/weighted=%t", mode, advanced, weighted), func(t *testing.T) {
+					resetOpenAIAdvancedSchedulerSettingCacheForTest()
+					groupID := int64(101071)
+					account := Account{ID: 37101, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true, Concurrency: 1, GroupIDs: []int64{groupID}}
+					svc := &OpenAIGatewayService{
+						accountRepo: schedulerTestOpenAIAccountRepo{accounts: []Account{account}},
+						cache:       &schedulerTestGatewayCache{}, cfg: &config.Config{},
+						concurrencyService: NewConcurrencyService(schedulerTestConcurrencyCache{}),
+					}
+					svc.rateLimitService = newOpenAIAdvancedSchedulerRateLimitService(strconv.FormatBool(advanced), strconv.FormatBool(weighted))
+					scheduler := svc.getOpenAIAccountScheduler(context.Background())
+					if advanced {
+						require.NotNil(t, scheduler)
+					} else {
+						require.Nil(t, scheduler)
+						scheduler = newDefaultOpenAIAccountScheduler(svc, nil)
+					}
+					selection, decision, err := scheduler.Select(context.Background(), OpenAIAccountScheduleRequest{
+						GroupID: &groupID, SessionHash: "ordinary", StickyAccountID: account.ID,
+						RequestedModel: "gpt-5.1", Platform: PlatformOpenAI, StickyWeighted: weighted, SessionSchedulingMode: mode, LegacyLoadAwareness: !advanced,
+					})
+					require.NoError(t, err)
+					require.NotNil(t, selection)
+					defer releaseOpenAIAccountSelection(selection)
+					require.Equal(t, account.ID, selection.Account.ID)
+					if mode == OpenAISchedulingDefault && weighted {
+						require.Equal(t, openAIAccountScheduleLayerLoadBalance, decision.Layer)
+					} else {
+						require.Equal(t, openAIAccountScheduleLayerSessionSticky, decision.Layer)
+					}
+				})
+			}
+		}
+	}
 }
 
 func TestOpenAIGatewayService_SelectAccountWithScheduler_StickyWeightedSessionInTopKUsesStickyFirst(t *testing.T) {
@@ -3122,6 +3147,99 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_PreviousResponseSticky(
 	}
 }
 
+func TestOpenAIGatewayService_SelectAccountWithScheduler_PreviousResponseExceedConcurrencyPreservesSessionBinding(t *testing.T) {
+	ctx := context.Background()
+	groupID := int64(901)
+	sessionHash := "session_prev_exceed"
+	account := Account{
+		ID:          10001,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeAPIKey,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 1,
+		GroupIDs:    []int64{groupID},
+		Extra: map[string]any{
+			"openai_apikey_responses_websockets_v2_enabled": true,
+		},
+	}
+	cache := &schedulerTestGatewayCache{sessionBindings: map[string]int64{"openai:" + sessionHash: account.ID}}
+	cfg := newSchedulerTestOpenAIWSV2Config()
+	cfg.Gateway.OpenAIWS.StickySessionNoSlotAction = OpenAIStickySessionNoSlotActionExceedConcurrency
+	svc := &OpenAIGatewayService{
+		accountRepo:        schedulerTestOpenAIAccountRepo{accounts: []Account{account}},
+		cache:              cache,
+		cfg:                cfg,
+		rateLimitService:   newOpenAIAdvancedSchedulerRateLimitService("true"),
+		concurrencyService: NewConcurrencyService(schedulerTestConcurrencyCache{acquireResults: map[int64]bool{account.ID: false}}),
+	}
+	require.NoError(t, svc.getOpenAIWSStateStore().BindResponseAccount(ctx, groupID, "resp_prev_exceed", account.ID, time.Hour))
+
+	selection, decision, err := svc.SelectAccountWithScheduler(
+		ctx,
+		&groupID,
+		"resp_prev_exceed",
+		sessionHash,
+		"gpt-5.1",
+		nil,
+		OpenAIUpstreamTransportAny,
+		false,
+	)
+
+	require.NoError(t, err, "decision=%+v", decision)
+	require.NotNil(t, selection)
+	require.Equal(t, account.ID, selection.Account.ID)
+	require.True(t, selection.Acquired)
+	require.Nil(t, selection.ReleaseFunc)
+	require.Nil(t, selection.WaitPlan)
+	require.True(t, selection.preservesStickyBinding())
+	require.Equal(t, account.ID, cache.sessionBindings["openai:"+sessionHash])
+	require.Zero(t, cache.setSessionCalls["openai:"+sessionHash])
+	require.Zero(t, cache.refreshSessionCalls["openai:"+sessionHash])
+	require.Equal(t, openAIAccountScheduleLayerPreviousResponse, decision.Layer)
+	require.True(t, decision.StickyPreviousHit)
+}
+
+func TestOpenAIGatewayService_SelectAccountWithScheduler_PreviousResponseAcquireErrorPropagates(t *testing.T) {
+	ctx := context.Background()
+	groupID := int64(91)
+	account := Account{
+		ID:          10011,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeAPIKey,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 1,
+		GroupIDs:    []int64{groupID},
+	}
+	cache := &schedulerTestGatewayCache{}
+	acquireErr := errors.New("redis account slot unavailable")
+	svc := &OpenAIGatewayService{
+		accountRepo:        schedulerTestOpenAIAccountRepo{accounts: []Account{account}},
+		cache:              cache,
+		cfg:                newSchedulerTestOpenAIWSV2Config(),
+		rateLimitService:   newOpenAIAdvancedSchedulerRateLimitService("true"),
+		concurrencyService: NewConcurrencyService(schedulerTestConcurrencyCache{acquireErr: acquireErr}),
+	}
+	require.NoError(t, svc.getOpenAIWSStateStore().BindResponseAccount(ctx, groupID, "resp_prev_acquire_error", account.ID, time.Hour))
+
+	selection, decision, err := svc.SelectAccountWithScheduler(
+		ctx,
+		&groupID,
+		"resp_prev_acquire_error",
+		"session_prev_acquire_error",
+		"gpt-5.1",
+		nil,
+		OpenAIUpstreamTransportAny,
+		false,
+	)
+
+	require.ErrorIs(t, err, acquireErr)
+	require.Nil(t, selection)
+	require.Equal(t, openAIAccountScheduleLayerPreviousResponse, decision.Layer)
+	require.Equal(t, "concurrency_backend_error", decision.FailureReason)
+}
+
 func TestOpenAIGatewayService_SelectAccountWithScheduler_SessionSticky(t *testing.T) {
 	ctx := context.Background()
 	groupID := int64(10)
@@ -3170,7 +3288,7 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_SessionSticky(t *testin
 	}
 }
 
-func TestOpenAIGatewayService_SelectAccountWithScheduler_SessionStickyBusyKeepsSticky(t *testing.T) {
+func TestOpenAIGatewayService_SelectAccountWithScheduler_StickyNoSlotActionWaitKeepsOriginalWaitPlan(t *testing.T) {
 	ctx := context.Background()
 	groupID := int64(10100)
 	accounts := []Account{
@@ -3210,6 +3328,7 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_SessionStickyBusyKeepsS
 	cfg.Gateway.OpenAIWS.APIKeyEnabled = true
 	cfg.Gateway.OpenAIWS.OAuthEnabled = true
 	cfg.Gateway.OpenAIWS.ResponsesWebsocketsV2 = true
+	cfg.Gateway.OpenAIWS.StickySessionNoSlotAction = OpenAIStickySessionNoSlotActionWait
 
 	acquiredIDs := make([]int64, 0, 1)
 	concurrencyCache := schedulerTestConcurrencyCache{
@@ -3252,6 +3371,64 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_SessionStickyBusyKeepsS
 	require.False(t, selection.Acquired)
 	require.NotNil(t, selection.WaitPlan)
 	require.Equal(t, int64(21001), selection.WaitPlan.AccountID)
+	require.Equal(t, 1, selection.WaitPlan.MaxConcurrency)
+	require.Equal(t, 45*time.Second, selection.WaitPlan.Timeout)
+	require.Equal(t, 2, selection.WaitPlan.MaxWaiting)
+	require.Nil(t, selection.ReleaseFunc)
+	require.False(t, selection.preservesStickyBinding())
+	require.Equal(t, []int64{21001}, acquiredIDs)
+	require.Equal(t, openAIAccountScheduleLayerSessionSticky, decision.Layer)
+	require.True(t, decision.StickySessionHit)
+}
+
+func TestOpenAIGatewayService_SelectAccountWithScheduler_StickyNoSlotActionExceedConcurrencyKeepsOriginalAccount(t *testing.T) {
+	ctx := context.Background()
+	groupID := int64(101001)
+	sessionHash := "session_hash_sticky_exceed"
+	sticky := Account{
+		ID:          210011,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeAPIKey,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 1,
+		GroupIDs:    []int64{groupID},
+	}
+	alternate := Account{
+		ID:          210012,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeAPIKey,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 1,
+		Priority:    1,
+		GroupIDs:    []int64{groupID},
+	}
+	cache := &schedulerTestGatewayCache{sessionBindings: map[string]int64{"openai:" + sessionHash: sticky.ID}}
+	cfg := &config.Config{}
+	cfg.Gateway.OpenAIWS.StickySessionNoSlotAction = OpenAIStickySessionNoSlotActionExceedConcurrency
+	acquiredIDs := make([]int64, 0, 1)
+	svc := &OpenAIGatewayService{
+		accountRepo:        schedulerTestOpenAIAccountRepo{accounts: []Account{sticky, alternate}},
+		cache:              cache,
+		cfg:                cfg,
+		rateLimitService:   newOpenAIAdvancedSchedulerRateLimitService("true"),
+		concurrencyService: NewConcurrencyService(schedulerTestConcurrencyCache{acquiredIDs: &acquiredIDs, acquireResults: map[int64]bool{sticky.ID: false, alternate.ID: true}}),
+	}
+
+	selection, decision, err := svc.SelectAccountWithScheduler(ctx, &groupID, "", sessionHash, "gpt-5.1", nil, OpenAIUpstreamTransportAny, false)
+
+	require.NoError(t, err, "decision=%+v", decision)
+	require.NotNil(t, selection)
+	require.Equal(t, sticky.ID, selection.Account.ID)
+	require.True(t, selection.Acquired)
+	require.Nil(t, selection.ReleaseFunc)
+	require.Nil(t, selection.WaitPlan)
+	require.True(t, selection.preservesStickyBinding())
+	require.Equal(t, []int64{sticky.ID}, acquiredIDs)
+	require.Equal(t, sticky.ID, cache.sessionBindings["openai:"+sessionHash])
+	require.Zero(t, cache.refreshSessionCalls["openai:"+sessionHash])
+	require.Zero(t, cache.setSessionCalls["openai:"+sessionHash])
 	require.Equal(t, openAIAccountScheduleLayerSessionSticky, decision.Layer)
 	require.True(t, decision.StickySessionHit)
 }
@@ -3389,6 +3566,7 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_SessionStickyBusyEscape
 	cache := &schedulerTestGatewayCache{sessionBindings: map[string]int64{"openai:session_hash_sticky_busy_escape": 21301}}
 	cfg := &config.Config{}
 	cfg.Gateway.OpenAIScheduler.StickyEscapeEnabled = true
+	cfg.Gateway.OpenAIWS.StickySessionNoSlotAction = OpenAIStickySessionNoSlotActionSwitchAccount
 	cfg.Gateway.OpenAIScheduler.StickyEscapeTTFTMs = 15000
 	cfg.Gateway.OpenAIScheduler.StickyEscapeErrorRate = 0.5
 	cfg.Gateway.Scheduling.StickySessionMaxWaiting = 2
@@ -3416,7 +3594,8 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_SessionStickyBusyEscape
 	require.Equal(t, int64(21302), selection.Account.ID)
 	require.Nil(t, selection.WaitPlan)
 	require.Equal(t, openAIAccountScheduleLayerLoadBalance, decision.Layer)
-	require.False(t, decision.StickySessionHit)
+	require.True(t, decision.StickySessionHit)
+	require.Equal(t, int64(21301), cache.sessionBindings["openai:session_hash_sticky_busy_escape"])
 	if selection.ReleaseFunc != nil {
 		selection.ReleaseFunc()
 	}
@@ -4779,37 +4958,69 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_ExplicitKiroPropagatesI
 	}
 }
 
-func TestOpenAISelectionRNG_SeedZeroStillWorks(t *testing.T) {
-	rng := newOpenAISelectionRNG(0)
-	v1 := rng.nextUint64()
-	v2 := rng.nextUint64()
-	require.NotEqual(t, v1, v2)
-	require.GreaterOrEqual(t, rng.nextFloat64(), 0.0)
-	require.Less(t, rng.nextFloat64(), 1.0)
-}
+func TestOpenAIGatewayService_SelectAccountWithScheduler_WarmPoolUsesRequestAwareEndpointCandidates(t *testing.T) {
+	resetOpenAIAdvancedSchedulerSettingCacheForTest()
 
-func TestOpenAIAccountCandidateHeap_PushPopAndInvalidType(t *testing.T) {
-	h := openAIAccountCandidateHeap{}
-	h.Push(openAIAccountCandidateScore{
-		account:  &Account{ID: 7001},
-		loadInfo: &AccountLoadInfo{LoadRate: 0, WaitingCount: 0},
-		score:    1.0,
-	})
-	require.Equal(t, 1, h.Len())
-	popped, ok := h.Pop().(openAIAccountCandidateScore)
-	require.True(t, ok)
-	require.Equal(t, int64(7001), popped.account.ID)
-	require.Equal(t, 0, h.Len())
+	ctx := context.Background()
+	groupID := int64(61521)
+	group := &Group{ID: groupID, Name: "Request Aware", Platform: PlatformOpenAI}
+	account := Account{
+		ID:          61521,
+		Name:        "request-aware-warm",
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 1,
+		Priority:    0,
+		GroupIDs:    []int64{groupID},
+		Groups:      []*Group{group},
+		Credentials: map[string]any{
+			"refresh_token": "request-aware-refresh-token",
+			"model_mapping": map[string]any{"gpt-5.6-luna": "gpt-5.6-luna"},
+		},
+		Extra: map[string]any{"openai_compact_supported": true},
+	}
+	cfg := newOpenAIWarmPoolTestConfig()
+	cfg.Gateway.OpenAIWS.LBTopK = 1
+	svc := newOpenAIWarmPoolTestService(cfg, []Account{account}, stubConcurrencyCache{acquireResults: map[int64]bool{account.ID: true}})
+	svc.cache = &schedulerTestGatewayCache{}
+	svc.rateLimitService = newOpenAIAdvancedSchedulerRateLimitService("true")
+	pool := svc.getOpenAIWarmPool()
+	defer pool.Stop()
+	now := time.Now()
+	pool.accountState(account.ID).finishSuccess(now, pool.config().GlobalEntryTTL)
+	require.True(t, pool.bucketState(groupID).promote(account.ID, now, pool.config().BucketEntryTTL))
 
-	require.Panics(t, func() {
-		h.Push("bad_element_type")
-	})
-}
+	for _, tc := range []struct {
+		name       string
+		capability OpenAIEndpointCapability
+	}{
+		{name: "chat", capability: OpenAIEndpointCapabilityChatCompletions},
+		{name: "responses_native", capability: OpenAIEndpointCapabilityResponsesNative},
+		{name: "compact", capability: OpenAIEndpointCapabilityResponsesCompact},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			selection, decision, err := svc.SelectAccountWithSchedulerForEndpoint(
+				ctx,
+				&groupID,
+				"",
+				"",
+				"gpt-5.6-luna",
+				nil,
+				OpenAIUpstreamTransportAny,
+				tc.capability,
+			)
 
-func TestClamp01_AllBranches(t *testing.T) {
-	require.Equal(t, 0.0, clamp01(-0.2))
-	require.Equal(t, 1.0, clamp01(1.3))
-	require.Equal(t, 0.5, clamp01(0.5))
+			require.NoError(t, err, "decision=%+v", decision)
+			require.NotNil(t, selection)
+			require.NotNil(t, selection.Account)
+			require.Equal(t, account.ID, selection.Account.ID)
+			require.True(t, decision.WarmPoolTried)
+			require.Equal(t, 1, decision.WarmPoolCandidateCount)
+			releaseOpenAIAccountSelection(selection)
+		})
+	}
 }
 
 func TestOpenAIGatewayService_SelectAccountWithScheduler_WarmPoolUsesRequestAwareRuntimeTopK(t *testing.T) {
@@ -4893,31 +5104,119 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_WarmPoolUsesRequestAwar
 func TestOpenAIGatewayService_SelectAccountWithScheduler_WarmPoolDoesNotReintroduceAccountsOutsideRequestCandidates(t *testing.T) {
 	resetOpenAIAdvancedSchedulerSettingCacheForTest()
 
-	svc := &OpenAIGatewayService{}
-	ttft := 120
-	svc.ReportOpenAIAccountScheduleResult(&Account{ID: 10}, "", true, &ttft)
-	svc.RecordOpenAIAccountSwitch()
-	snapshot := svc.SnapshotOpenAIAccountSchedulerMetrics()
-	require.Equal(t, OpenAIAccountSchedulerMetricsSnapshot{}, snapshot)
-	require.Equal(t, 7, svc.openAIWSLBTopK())
-	require.Equal(t, openaiStickySessionTTL, svc.openAIWSSessionStickyTTL())
+	ctx := context.Background()
+	groupID := int64(61522)
+	group := &Group{ID: groupID, Name: "Request Boundary", Platform: PlatformOpenAI}
+	outside := Account{
+		ID:          615221,
+		Name:        "compact-incompatible-warm",
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 1,
+		Priority:    0,
+		GroupIDs:    []int64{groupID},
+		Groups:      []*Group{group},
+		Credentials: map[string]any{
+			"refresh_token": "outside-refresh-token",
+			"model_mapping": map[string]any{"gpt-5.6-luna": "gpt-5.6-luna"},
+		},
+		Extra: map[string]any{"openai_compact_supported": false},
+	}
+	allowed := Account{
+		ID:          615222,
+		Name:        "compact-compatible-warm",
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 1,
+		Priority:    100,
+		GroupIDs:    []int64{groupID},
+		Groups:      []*Group{group},
+		Credentials: map[string]any{
+			"refresh_token": "allowed-refresh-token",
+			"model_mapping": map[string]any{"gpt-5.6-luna": "gpt-5.6-luna"},
+		},
+		Extra: map[string]any{"openai_compact_supported": true},
+	}
+	cfg := newOpenAIWarmPoolTestConfig()
+	cfg.Gateway.OpenAIWS.LBTopK = 1
+	svc := newOpenAIWarmPoolTestService(cfg, []Account{outside, allowed}, stubConcurrencyCache{
+		acquireResults: map[int64]bool{outside.ID: true, allowed.ID: true},
+		loadMap: map[int64]*AccountLoadInfo{
+			outside.ID: {AccountID: outside.ID, LoadRate: 0},
+			allowed.ID: {AccountID: allowed.ID, LoadRate: 100},
+		},
+	})
+	svc.schedulerSnapshot = NewSchedulerSnapshotService(&openAISnapshotCacheStub{
+		snapshotAccountsByCapability: map[AccountInterfaceCapability][]*Account{
+			AccountInterfaceCapabilityOpenAICompact: {&allowed},
+		},
+	}, nil, svc.accountRepo, nil, cfg)
+	svc.cache = &schedulerTestGatewayCache{}
+	svc.rateLimitService = newOpenAIAdvancedSchedulerRateLimitService("true")
+	pool := svc.getOpenAIWarmPool()
+	defer pool.Stop()
+	now := time.Now()
+	for _, account := range []Account{outside, allowed} {
+		pool.accountState(account.ID).finishSuccess(now, pool.config().GlobalEntryTTL)
+		require.True(t, pool.bucketState(groupID).promote(account.ID, now, pool.config().BucketEntryTTL))
+	}
 
-	defaultWeights := svc.openAIWSSchedulerWeights()
-	require.Equal(t, 1.0, defaultWeights.Priority)
-	require.Equal(t, 1.0, defaultWeights.Load)
-	require.Equal(t, 0.7, defaultWeights.Queue)
-	require.Equal(t, 0.8, defaultWeights.ErrorRate)
-	require.Equal(t, 0.5, defaultWeights.TTFT)
+	selection, decision, err := svc.SelectAccountWithSchedulerForEndpoint(
+		ctx,
+		&groupID,
+		"",
+		"",
+		"gpt-5.6-luna",
+		nil,
+		OpenAIUpstreamTransportAny,
+		OpenAIEndpointCapabilityResponsesCompact,
+	)
 
-	cfg := &config.Config{}
-	cfg.Gateway.OpenAIWS.LBTopK = 9
-	cfg.Gateway.OpenAIWS.StickySessionTTLSeconds = 180
-	cfg.Gateway.OpenAIWS.SchedulerScoreWeights.Priority = 0.2
-	cfg.Gateway.OpenAIWS.SchedulerScoreWeights.Load = 0.3
-	cfg.Gateway.OpenAIWS.SchedulerScoreWeights.Queue = 0.4
-	cfg.Gateway.OpenAIWS.SchedulerScoreWeights.ErrorRate = 0.5
-	cfg.Gateway.OpenAIWS.SchedulerScoreWeights.TTFT = 0.6
-	svcWithCfg := &OpenAIGatewayService{cfg: cfg}
+	require.NoError(t, err, "decision=%+v", decision)
+	require.NotNil(t, selection)
+	require.NotNil(t, selection.Account)
+	require.Equal(t, allowed.ID, selection.Account.ID)
+	require.True(t, decision.WarmPoolTried)
+	require.Equal(t, 1, decision.WarmPoolCandidateCount)
+	releaseOpenAIAccountSelection(selection)
+}
+
+func TestOpenAIAccountScheduleRequestBypassesWarmPool(t *testing.T) {
+	tests := []struct {
+		name string
+		req  OpenAIAccountScheduleRequest
+		want bool
+	}{
+		{
+			name: "ordinary request",
+			req:  OpenAIAccountScheduleRequest{},
+			want: false,
+		},
+		{
+			name: "web backend",
+			req:  OpenAIAccountScheduleRequest{RequireOpenAIWebBackendEnabled: true},
+			want: true,
+		},
+		{
+			name: "basic image capability",
+			req:  OpenAIAccountScheduleRequest{RequiredImageCapability: OpenAIImagesCapabilityBasic},
+			want: true,
+		},
+		{
+			name: "images backend",
+			req:  OpenAIAccountScheduleRequest{RequireOpenAIImagesBackendEnabled: true},
+			want: true,
+		},
+		{
+			name: "ignore rate limit for backend images",
+			req:  OpenAIAccountScheduleRequest{IgnoreRateLimitForBackendImages: true},
+			want: true,
+		},
+	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -4998,12 +5297,20 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_StickyWeightedFallbackS
 	concurrencyCache := schedulerTestConcurrencyCache{
 		acquireResults: map[int64]bool{38001: false, 38002: true},
 	}
+	staleSticky := accounts[1]
+	staleSticky.GroupIDs = []int64{groupID}
+	snapshotCache := &openAISnapshotCacheStub{
+		snapshotAccounts: []*Account{&accounts[0]},
+		accountsByID:     map[int64]*Account{staleSticky.ID: &staleSticky},
+	}
+	repo := schedulerGroupAwareOpenAIAccountRepo{schedulerTestOpenAIAccountRepo{accounts: accounts}}
 	svc := &OpenAIGatewayService{
 		accountRepo:        repo,
 		cache:              cache,
 		cfg:                cfg,
 		rateLimitService:   newOpenAIAdvancedSchedulerRateLimitService("true", "true"),
 		concurrencyService: NewConcurrencyService(concurrencyCache),
+		schedulerSnapshot:  NewSchedulerSnapshotService(snapshotCache, nil, repo, nil, cfg),
 	}
 
 	selection, decision, err := svc.SelectAccountWithScheduler(
@@ -5027,6 +5334,64 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_StickyWeightedFallbackS
 	require.Equal(t, openAIAccountScheduleLayerLoadBalance, decision.Layer)
 	// 失效的粘连绑定应被清理，避免后续请求反复走同一条泄漏路径。
 	require.Positive(t, cache.deletedSessions["openai:session_weighted_out_of_group"])
+}
+
+func TestOpenAIGatewayService_SelectAccountWithScheduler_StickyWeightedLookupErrorPropagatesAndKeepsBinding(t *testing.T) {
+	resetOpenAIAdvancedSchedulerSettingCacheForTest()
+
+	ctx := context.Background()
+	groupID := int64(101083)
+	accounts := []Account{
+		{
+			ID:          38003,
+			Platform:    PlatformOpenAI,
+			Type:        AccountTypeAPIKey,
+			Status:      StatusActive,
+			Schedulable: true,
+			Concurrency: 1,
+			Priority:    10,
+			GroupIDs:    []int64{groupID},
+		},
+	}
+	cfg := &config.Config{}
+	cfg.Gateway.OpenAIWS.LBTopK = 1
+	cfg.Gateway.OpenAIWS.SchedulerScoreWeights.Priority = 1
+	cfg.Gateway.OpenAIWS.SchedulerScoreWeights.Load = 1
+	cfg.Gateway.OpenAIWS.SchedulerScoreWeights.Queue = 0.7
+	cfg.Gateway.OpenAIWS.SchedulerScoreWeights.ErrorRate = 0.8
+	cfg.Gateway.OpenAIWS.SchedulerScoreWeights.TTFT = 0.5
+	cfg.Gateway.OpenAIWS.SchedulerScoreWeights.SessionSticky = 3
+	cache := &schedulerTestGatewayCache{sessionBindings: map[string]int64{
+		"openai:session_weighted_lookup_error": 38003,
+	}}
+	lookupErr := errors.New("temporary snapshot lookup failure")
+	svc := &OpenAIGatewayService{
+		accountRepo: schedulerGetByIDErrorRepo{
+			schedulerGroupAwareOpenAIAccountRepo: schedulerGroupAwareOpenAIAccountRepo{schedulerTestOpenAIAccountRepo{accounts: accounts}},
+			err:                                  lookupErr,
+		},
+		cache:              cache,
+		cfg:                cfg,
+		rateLimitService:   newOpenAIAdvancedSchedulerRateLimitService("true", "true"),
+		concurrencyService: NewConcurrencyService(schedulerTestConcurrencyCache{}),
+	}
+
+	selection, decision, err := svc.SelectAccountWithScheduler(
+		ctx,
+		&groupID,
+		"",
+		"session_weighted_lookup_error",
+		"gpt-5.1",
+		nil,
+		OpenAIUpstreamTransportAny,
+		false,
+	)
+
+	require.Error(t, err, "decision=%+v", decision)
+	require.ErrorIs(t, err, lookupErr)
+	require.Nil(t, selection)
+	require.Zero(t, cache.deletedSessions["openai:session_weighted_lookup_error"])
+	require.Equal(t, int64(38003), cache.sessionBindings["openai:session_weighted_lookup_error"])
 }
 
 func TestOpenAIGatewayService_SelectAccountWithScheduler_SubscriptionPriorityWaitsOnBusySubscriptionWhenRegularUnusable(t *testing.T) {

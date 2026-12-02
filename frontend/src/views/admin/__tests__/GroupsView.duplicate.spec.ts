@@ -9,21 +9,23 @@ import { adminAPI } from '@/api/admin'
 const {
   listGroups,
   duplicateGroup,
+  getLiveCapability,
   updateGroup,
   getModelAllowlistCandidates,
   getUsageSummary,
   getCapacitySummary,
-  getLiveCapability,
+  listVirtualGroups,
   showSuccess,
   showError
 } = vi.hoisted(() => ({
   listGroups: vi.fn(),
   duplicateGroup: vi.fn(),
+  getLiveCapability: vi.fn(),
   updateGroup: vi.fn(),
   getModelAllowlistCandidates: vi.fn(),
   getUsageSummary: vi.fn(),
   getCapacitySummary: vi.fn(),
-  getLiveCapability: vi.fn(),
+  listVirtualGroups: vi.fn(),
   showSuccess: vi.fn(),
   showError: vi.fn()
 }))
@@ -35,16 +37,19 @@ vi.mock('@/api/admin', () => ({
     groups: {
       list: listGroups,
       duplicate: duplicateGroup,
+      getLiveCapability,
       getModelAllowlistCandidates,
       getUsageSummary,
       getCapacitySummary,
-      getLiveCapability,
       getAll: vi.fn(),
       listCompositeRoutes: vi.fn(),
       create: vi.fn(),
       update: updateGroup,
       delete: vi.fn(),
       updateSortOrder: vi.fn()
+    },
+    virtualGroups: {
+      list: listVirtualGroups
     },
     accounts: {
       list: vi.fn(),
@@ -193,11 +198,12 @@ describe('GroupsView group actions', () => {
     for (const fn of [
       listGroups,
       duplicateGroup,
+      getLiveCapability,
       updateGroup,
       getModelAllowlistCandidates,
       getUsageSummary,
       getCapacitySummary,
-      getLiveCapability,
+      listVirtualGroups,
       showSuccess,
       showError
     ]) {
@@ -221,6 +227,7 @@ describe('GroupsView group actions', () => {
     getUsageSummary.mockResolvedValue([])
     getCapacitySummary.mockResolvedValue([])
     getLiveCapability.mockResolvedValue({ supported: false })
+    listVirtualGroups.mockResolvedValue([])
     vi.mocked(adminAPI.groups.getAll).mockReset().mockResolvedValue([])
     vi.mocked(adminAPI.groups.delete).mockReset().mockResolvedValue(undefined)
     vi.mocked(adminAPI.groups.listCompositeRoutes).mockReset().mockResolvedValue([])

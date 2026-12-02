@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -903,6 +904,9 @@ func (c *openAIWSClientFrameConn) writeFrame(ctx context.Context, msgType coderw
 			payload = c.rewriteModelsETag(payload)
 		}
 		eventType := strings.TrimSpace(gjson.GetBytes(payload, "type").String())
+		if strings.HasPrefix(eventType, "response.") && c.restoreInstructionsEcho != nil {
+			payload = c.restoreInstructionsEcho(payload)
+		}
 		if eventType == "error" || eventType == "response.failed" {
 			if sanitized, changed := sanitizeOpenAICapacityShedErrorCodeForClient(payload); changed {
 				payload = sanitized
@@ -951,6 +955,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	if err := validateOpenAIWSBearerToken(account, token); err != nil {
 		return err
 	}
+	firstClientInstructionsSource := firstClientMessage
 	if isOpenAIResponsesLiteWebSocketPayload(firstClientMessage) {
 		liteFirstMessage, _, liteErr := normalizeOpenAIResponsesLitePayloadForAccount(firstClientMessage, account)
 		if liteErr != nil {
@@ -1310,6 +1315,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			}
 			eventType := strings.TrimSpace(gjson.GetBytes(payload, "type").String())
 			isResponseCreate := eventType == "response.create"
+			clientInstructionsSource := payload
 			responseCreateAt := time.Time{}
 			acceptedTurn := false
 			if isResponseCreate {

@@ -98,6 +98,7 @@ type codexTransformResult struct {
 type codexOAuthTransformOptions struct {
 	IsCodexCLI                          bool
 	IsCompact                           bool
+	StoreEnabled                        bool
 	SkipDefaultInstructions             bool
 	PreserveToolCallIDs                 bool
 	OmitPromotedSystemMessagesFromInput bool
@@ -177,10 +178,15 @@ var openAICodexOAuthUnsupportedFields = append([]string{
 	"presence_penalty",
 }, openAIChatGPTInternalUnsupportedFields...)
 
-func applyCodexOAuthTransform(reqBody map[string]any, isCodexCLI bool, isCompact bool) codexTransformResult {
+func applyCodexOAuthTransform(reqBody map[string]any, isCodexCLI bool, isCompact bool, storeEnabledOpt ...bool) codexTransformResult {
+	storeEnabled := false
+	if len(storeEnabledOpt) > 0 {
+		storeEnabled = storeEnabledOpt[0]
+	}
 	return applyCodexOAuthTransformWithOptions(reqBody, codexOAuthTransformOptions{
-		IsCodexCLI: isCodexCLI,
-		IsCompact:  isCompact,
+		IsCodexCLI:   isCodexCLI,
+		IsCompact:    isCompact,
+		StoreEnabled: storeEnabled,
 	})
 }
 
@@ -215,11 +221,13 @@ func applyCodexOAuthTransformWithOptions(reqBody map[string]any, opts codexOAuth
 			result.Modified = true
 		}
 	} else {
-		// OAuth 走 ChatGPT internal API 时，store 必须为 false；显式 true 也会强制覆盖。
-		// 避免上游返回 "Store must be set to false"。
-		if v, ok := reqBody["store"].(bool); !ok || v {
-			reqBody["store"] = false
-			result.Modified = true
+		// OAuth 走 ChatGPT internal API 时，默认 store=false，避免上游拒绝。
+		// 若账号启用 openai_store_enabled，则保留客户端 store 值，允许上游存储响应以支持 previous_response_id 续链。
+		if !opts.StoreEnabled {
+			if v, ok := reqBody["store"].(bool); !ok || v {
+				reqBody["store"] = false
+				result.Modified = true
+			}
 		}
 		if v, ok := reqBody["stream"].(bool); !ok || !v {
 			reqBody["stream"] = true

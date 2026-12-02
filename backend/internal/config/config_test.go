@@ -578,6 +578,7 @@ func TestValidateOpenAIFirstOutputTimeoutMinimum(t *testing.T) {
 	require.NoError(t, cfg.Validate())
 }
 
+
 func TestLoadDefaultOpenAIWSConfig(t *testing.T) {
 	resetViperWithJWTSecret(t)
 
@@ -695,6 +696,9 @@ func TestLoadDefaultOpenAIWSConfig(t *testing.T) {
 	if cfg.Gateway.OpenAIWS.MaxIngressConnectionsPerAPIKey != 64 {
 		t.Fatalf("Gateway.OpenAIWS.MaxIngressConnectionsPerAPIKey = %d, want 64", cfg.Gateway.OpenAIWS.MaxIngressConnectionsPerAPIKey)
 	}
+	if cfg.Gateway.OpenAIWS.StickySessionNoSlotAction != OpenAIStickySessionNoSlotActionWait {
+		t.Fatalf("Gateway.OpenAIWS.StickySessionNoSlotAction = %q, want %q", cfg.Gateway.OpenAIWS.StickySessionNoSlotAction, OpenAIStickySessionNoSlotActionWait)
+	}
 	if !cfg.Gateway.OpenAIWS.AccountWarmPool.Enabled {
 		t.Fatalf("Gateway.OpenAIWS.AccountWarmPool.Enabled = false, want true")
 	}
@@ -719,6 +723,43 @@ func TestLoadOpenAIWarmPoolReleaseInactiveStartupGroupsFromEnv(t *testing.T) {
 	cfg, err := Load()
 	require.NoError(t, err)
 	require.True(t, cfg.Gateway.OpenAIWS.AccountWarmPool.ReleaseInactiveStartupGroups)
+}
+
+func TestLoadOpenAIStickySessionNoSlotActionExplicitValues(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		value    string
+		expected string
+	}{
+		{name: "wait", value: "wait", expected: OpenAIStickySessionNoSlotActionWait},
+		{name: "switch account", value: "switch_account", expected: OpenAIStickySessionNoSlotActionSwitchAccount},
+		{name: "exceed concurrency", value: "exceed_concurrency", expected: OpenAIStickySessionNoSlotActionExceedConcurrency},
+		{name: "normalized", value: " SWITCH_ACCOUNT ", expected: OpenAIStickySessionNoSlotActionSwitchAccount},
+		{name: "invalid", value: "invalid_action", expected: OpenAIStickySessionNoSlotActionWait},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			resetViperWithJWTSecret(t)
+			configFile := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(configFile, []byte(fmt.Sprintf(`gateway:
+  openai_ws:
+    sticky_session_no_slot_action: %q
+`, tt.value)), 0o600))
+			t.Setenv("CONFIG_FILE", configFile)
+
+			cfg, err := Load()
+			require.NoError(t, err)
+			require.Equal(t, tt.expected, cfg.Gateway.OpenAIWS.StickySessionNoSlotAction)
+		})
+	}
+}
+
+func TestLoadOpenAIStickySessionNoSlotActionFromEnv(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	t.Setenv("GATEWAY_OPENAI_WS_STICKY_SESSION_NO_SLOT_ACTION", OpenAIStickySessionNoSlotActionExceedConcurrency)
+
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.Equal(t, OpenAIStickySessionNoSlotActionExceedConcurrency, cfg.Gateway.OpenAIWS.StickySessionNoSlotAction)
 }
 
 func TestLoadInvalidOpenAIWarmPoolConfigDisablesFeature(t *testing.T) {

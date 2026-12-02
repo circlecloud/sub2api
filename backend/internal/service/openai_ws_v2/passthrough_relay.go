@@ -360,6 +360,7 @@ func Relay(
 		}
 		if err := writeUpstream(firstMessageType, firstClientMessage); err != nil {
 			result.Duration = nowFn().Sub(startAt)
+			closeUpstream()
 			emitRelayTrace(onTrace, RelayTraceEvent{
 				Stage:        "write_first_message_failed",
 				Direction:    "client_to_upstream",
@@ -463,7 +464,7 @@ func Relay(
 		secondExit, hasSecondExit = waitRelayExit(exitCh, drainTimeout)
 	} else {
 		relayCancel()
-		_ = upstreamConn.Close()
+		closeUpstream()
 		if clientReaderStarted.Load() {
 			secondExit, hasSecondExit = waitRelayExit(exitCh, 200*time.Millisecond)
 		}
@@ -480,7 +481,7 @@ func Relay(
 	}
 
 	relayCancel()
-	_ = upstreamConn.Close()
+	closeUpstream()
 	// ReadFrame observes relayCtx cancellation and Close is the transport-level
 	// fallback. Join the reader before touching relayState or firing the final
 	// turn callback; otherwise a late read can race Relay's result settlement.
@@ -1690,6 +1691,20 @@ func isTokenEvent(eventType string) bool {
 	return strings.HasSuffix(eventType, ".delta") ||
 		eventType == "response.output_text.done" ||
 		eventType == "response.function_call_arguments.done"
+}
+
+// isVisibleOutputEvent classifies business content independently of token timing.
+func isVisibleOutputEvent(eventType string, message []byte) bool {
+	if !isTokenEvent(eventType) || len(message) == 0 {
+		return false
+	}
+	for _, path := range []string{"delta", "text", "arguments"} {
+		value := gjson.GetBytes(message, path)
+		if value.Type == gjson.String && strings.TrimSpace(value.String()) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // IsMeaningfulEvent reports whether an upstream frame carries business output

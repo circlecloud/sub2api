@@ -164,12 +164,12 @@ func TestLegacySchedulerDecision_PreviousResponseRouting(t *testing.T) {
 		}, map[int64]string{groupID: PlatformOpenAI}))
 		require.NoError(t, svc.getOpenAIWSStateStore().BindResponseAccount(ctx, groupID, responseID, 38102, time.Hour))
 
-		selection, _, err := svc.SelectAccountWithSchedulerForCapability(
+		selection, decision, err := svc.SelectAccountWithSchedulerForCapability(
 			ctx, &groupID, responseID, "", "gpt-5.1", nil,
 			OpenAIUpstreamTransportAny, OpenAIEndpointCapabilityChatCompletions, false, true, true,
 		)
 		require.ErrorIs(t, err, ErrNoAvailableAccounts)
-		require.Contains(t, err.Error(), "channel pricing restriction")
+		require.Equal(t, OpenAISelectionFailureReasonChannelModelRestricted, decision.FailureReason)
 		require.Nil(t, selection)
 		require.Empty(t, released, "the owning account's slot must not be touched for a channel-restricted model")
 	})

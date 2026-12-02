@@ -73,20 +73,23 @@ func (r stubOpenAIAccountRepo) GetByIDs(ctx context.Context, ids []int64) ([]*Ac
 	if len(ids) == 0 {
 		return []*Account{}, nil
 	}
-	index := make(map[int64]*Account, len(r.accounts))
+	index := make(map[int64]Account, len(r.accounts))
 	for i := range r.accounts {
-		account := &r.accounts[i]
-		index[account.ID] = account
+		index[r.accounts[i].ID] = r.accounts[i]
 	}
-	out := make([]*Account, 0, len(ids))
 	seen := make(map[int64]struct{}, len(ids))
+	out := make([]*Account, 0, len(ids))
 	for _, id := range ids {
+		if id <= 0 {
+			continue
+		}
 		if _, ok := seen[id]; ok {
 			continue
 		}
 		seen[id] = struct{}{}
 		if account, ok := index[id]; ok {
-			out = append(out, account)
+			accountCopy := account
+			out = append(out, &accountCopy)
 		}
 	}
 	return out, nil
@@ -1045,6 +1048,87 @@ func (c *stubGatewayCache) GetReasoningContent(_ context.Context, _ string) (str
 	return "", ErrReasoningContentNotFound
 }
 
+type sequentialOpenAISchedulerCache struct {
+	SchedulerCache
+	snapshotAccounts  []*Account
+	getAccountResults []sequentialOpenAISchedulerGetAccountResult
+	getAccountCalls   int
+}
+
+type sequentialOpenAISchedulerGetAccountResult struct {
+	account *Account
+	err     error
+}
+
+func (s *sequentialOpenAISchedulerCache) GetSnapshot(ctx context.Context, bucket SchedulerBucket) ([]*Account, bool, error) {
+	if len(s.snapshotAccounts) == 0 {
+		return nil, false, nil
+	}
+	result := make([]*Account, 0, len(s.snapshotAccounts))
+	for _, account := range s.snapshotAccounts {
+		if account == nil {
+			continue
+		}
+		cloned := *account
+		result = append(result, &cloned)
+	}
+	return result, true, nil
+}
+
+func (s *sequentialOpenAISchedulerCache) GetAccount(ctx context.Context, accountID int64) (*Account, error) {
+	for i, result := range s.getAccountResults {
+		if result.account != nil && result.account.ID != accountID {
+			continue
+		}
+		if sequentialOpenAISchedulerCacheShouldConsumeResult(s.getAccountResults[i+1:], accountID) {
+			s.getAccountResults = append(s.getAccountResults[:i], s.getAccountResults[i+1:]...)
+		}
+		s.getAccountCalls++
+		if result.account == nil {
+			return nil, result.err
+		}
+		cloned := *result.account
+		return &cloned, result.err
+	}
+	return nil, nil
+}
+
+func sequentialOpenAISchedulerCacheShouldConsumeResult(results []sequentialOpenAISchedulerGetAccountResult, accountID int64) bool {
+	if len(results) == 0 {
+		return false
+	}
+	for _, result := range results {
+		if result.account == nil || result.account.ID == accountID {
+			return true
+		}
+	}
+	return false
+}
+
+type sequentialOpenAIAccountRepo struct {
+	stubOpenAIAccountRepo
+	getByIDResults []sequentialOpenAIAccountRepoGetByIDResult
+	getByIDCalls   int
+}
+
+type sequentialOpenAIAccountRepoGetByIDResult struct {
+	account *Account
+	err     error
+}
+
+func (r *sequentialOpenAIAccountRepo) GetByID(ctx context.Context, id int64) (*Account, error) {
+	if r.getByIDCalls < len(r.getByIDResults) {
+		result := r.getByIDResults[r.getByIDCalls]
+		r.getByIDCalls++
+		if result.account == nil {
+			return nil, result.err
+		}
+		cloned := *result.account
+		return &cloned, result.err
+	}
+	return r.stubOpenAIAccountRepo.GetByID(ctx, id)
+}
+
 func TestAttachAccountWaitPlanValidatorInvalidationReasons(t *testing.T) {
 	accountID := int64(8801)
 	expiredAt := time.Now().Add(-time.Minute)
@@ -1930,6 +2014,302 @@ func TestOpenAISelectAccountWithLoadAwareness_PreferNeverUsed(t *testing.T) {
 	if selection == nil || selection.Account == nil || selection.Account.ID != 2 {
 		t.Fatalf("expected account 2")
 	}
+}
+
+func TestOpenAISelectAccountWithLoadAwareness_PreservesFreshDBAccountForAcquireAndReturn(t *testing.T) {
+	groupID := int64(1)
+	stale := &Account{
+		ID:          41001,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeAPIKey,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 1,
+		Priority:    1,
+		GroupIDs:    []int64{groupID},
+		Credentials: map[string]any{"model_mapping": map[string]any{"gpt-4": "gpt-4"}, "api_key": "snapshot-stale"},
+	}
+	fresh := &Account{
+		ID:          stale.ID,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeAPIKey,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 7,
+		Priority:    1,
+		GroupIDs:    []int64{groupID},
+		Credentials: map[string]any{"model_mapping": map[string]any{"gpt-4": "gpt-4"}, "api_key": "db-fresh"},
+	}
+	snapshotCache := &sequentialOpenAISchedulerCache{
+		snapshotAccounts:  []*Account{stale},
+		getAccountResults: []sequentialOpenAISchedulerGetAccountResult{{account: stale}},
+	}
+	repo := &sequentialOpenAIAccountRepo{
+		stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{*fresh}},
+		getByIDResults:        []sequentialOpenAIAccountRepoGetByIDResult{{account: fresh}},
+	}
+	acquiredMaxConcurrency := 0
+	concurrencyCache := stubConcurrencyCache{
+		acquireAccountSlotFn: func(ctx context.Context, accountID int64, maxConcurrency int, requestID string) (bool, error) {
+			acquiredMaxConcurrency = maxConcurrency
+			return true, nil
+		},
+	}
+	svc := &OpenAIGatewayService{
+		accountRepo:        repo,
+		cache:              &stubGatewayCache{},
+		cfg:                &config.Config{},
+		schedulerSnapshot:  &SchedulerSnapshotService{cache: snapshotCache, accountRepo: repo},
+		concurrencyService: NewConcurrencyService(concurrencyCache),
+	}
+
+	selection, err := svc.SelectAccountWithLoadAwareness(context.Background(), &groupID, "", "gpt-4", nil)
+	require.NoError(t, err)
+	require.NotNil(t, selection)
+	require.NotNil(t, selection.Account)
+	require.True(t, selection.Acquired)
+	require.Equal(t, "db-fresh", selection.Account.GetOpenAIApiKey())
+	require.Equal(t, 7, selection.Account.Concurrency)
+	require.Equal(t, 7, acquiredMaxConcurrency)
+	require.Equal(t, 1, repo.getByIDCalls)
+	require.Equal(t, 1, snapshotCache.getAccountCalls, "final DB recheck must not be followed by another snapshot hydration")
+}
+
+func TestOpenAISelectAccountForModelWithExclusions_ReturnsFreshDBCandidateWithoutSnapshotRehydration(t *testing.T) {
+	groupID := int64(1)
+	stale := &Account{
+		ID:          42001,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeAPIKey,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 1,
+		Priority:    1,
+		GroupIDs:    []int64{groupID},
+		Credentials: map[string]any{"model_mapping": map[string]any{"gpt-4": "gpt-4"}, "api_key": "snapshot-stale"},
+	}
+	fresh := &Account{
+		ID:          stale.ID,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeAPIKey,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 9,
+		Priority:    1,
+		GroupIDs:    []int64{groupID},
+		Credentials: map[string]any{"model_mapping": map[string]any{"gpt-4": "gpt-4"}, "api_key": "db-valid"},
+	}
+	snapshotCache := &sequentialOpenAISchedulerCache{
+		snapshotAccounts: []*Account{stale},
+		getAccountResults: []sequentialOpenAISchedulerGetAccountResult{
+			{account: stale},
+			{account: &Account{ID: stale.ID, Credentials: map[string]any{"api_key": "snapshot-must-not-win"}}},
+		},
+	}
+	repo := &sequentialOpenAIAccountRepo{
+		stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{*fresh}},
+		getByIDResults:        []sequentialOpenAIAccountRepoGetByIDResult{{account: fresh}},
+	}
+	svc := &OpenAIGatewayService{
+		accountRepo:       repo,
+		cache:             &stubGatewayCache{},
+		cfg:               &config.Config{},
+		schedulerSnapshot: &SchedulerSnapshotService{cache: snapshotCache, accountRepo: repo},
+	}
+
+	account, err := svc.SelectAccountForModelWithExclusions(context.Background(), &groupID, "", "gpt-4", nil)
+	require.NoError(t, err)
+	require.NotNil(t, account)
+	require.Equal(t, "db-valid", account.GetOpenAIApiKey())
+	require.Equal(t, 9, account.Concurrency)
+	require.Equal(t, 1, repo.getByIDCalls, "final candidate validation must read DB even when the single-account cache is populated")
+	require.Equal(t, 1, snapshotCache.getAccountCalls, "fresh DB candidate must not be discarded by final snapshot hydration")
+}
+
+func TestOpenAIRecheckSelectedAccountForScheduleUsesFreshDB(t *testing.T) {
+	groupID := int64(1)
+	stale := &Account{
+		ID:          42101,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeAPIKey,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 1,
+		Priority:    1,
+		GroupIDs:    []int64{groupID},
+		Credentials: map[string]any{"api_key": "stale"},
+	}
+	cached := &Account{
+		ID:          42101,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeAPIKey,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 3,
+		Priority:    1,
+		GroupIDs:    []int64{groupID},
+		Credentials: map[string]any{"api_key": "cache-current"},
+	}
+	db := &Account{
+		ID:          42101,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeAPIKey,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 9,
+		Priority:    1,
+		GroupIDs:    []int64{groupID},
+		Credentials: map[string]any{"api_key": "db-current"},
+	}
+	snapshotCache := &sequentialOpenAISchedulerCache{
+		getAccountResults: []sequentialOpenAISchedulerGetAccountResult{{account: cached}},
+	}
+	repo := &sequentialOpenAIAccountRepo{
+		stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{*db}},
+		getByIDResults:        []sequentialOpenAIAccountRepoGetByIDResult{{account: db}},
+	}
+	svc := &OpenAIGatewayService{
+		accountRepo:       repo,
+		schedulerSnapshot: &SchedulerSnapshotService{cache: snapshotCache, accountRepo: repo},
+	}
+
+	got := svc.recheckSelectedOpenAIAccountFromDBForSchedule(context.Background(), stale, OpenAIAccountScheduleRequest{GroupID: &groupID}, false)
+	require.NotNil(t, got)
+	require.Equal(t, "db-current", got.GetCredential("api_key"))
+	require.Equal(t, 9, got.Concurrency)
+	require.Equal(t, 1, repo.getByIDCalls, "schedule recheck must bypass a populated single-account cache")
+}
+
+func TestOpenAISelectAccountWithLoadAwareness_WaitPlanUsesFreshDBAccount(t *testing.T) {
+	groupID := int64(1)
+	stale := &Account{
+		ID:          43001,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeAPIKey,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 1,
+		Priority:    1,
+		GroupIDs:    []int64{groupID},
+		Credentials: map[string]any{"model_mapping": map[string]any{"gpt-4": "gpt-4"}, "api_key": "snapshot-stale"},
+	}
+	fresh := &Account{
+		ID:          stale.ID,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeAPIKey,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 7,
+		Priority:    1,
+		GroupIDs:    []int64{groupID},
+		Credentials: map[string]any{"model_mapping": map[string]any{"gpt-4": "gpt-4"}, "api_key": "db-fresh"},
+	}
+	snapshotCache := &sequentialOpenAISchedulerCache{
+		snapshotAccounts:  []*Account{stale},
+		getAccountResults: []sequentialOpenAISchedulerGetAccountResult{{account: stale}},
+	}
+	repo := &sequentialOpenAIAccountRepo{
+		stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{*fresh}},
+		getByIDResults:        []sequentialOpenAIAccountRepoGetByIDResult{{account: fresh}},
+	}
+	acquiredMaxConcurrency := 0
+	concurrencyCache := stubConcurrencyCache{
+		acquireAccountSlotFn: func(ctx context.Context, accountID int64, maxConcurrency int, requestID string) (bool, error) {
+			acquiredMaxConcurrency = maxConcurrency
+			return false, nil
+		},
+	}
+	svc := &OpenAIGatewayService{
+		accountRepo:        repo,
+		cache:              &stubGatewayCache{},
+		cfg:                &config.Config{},
+		schedulerSnapshot:  &SchedulerSnapshotService{cache: snapshotCache, accountRepo: repo},
+		concurrencyService: NewConcurrencyService(concurrencyCache),
+	}
+
+	selection, err := svc.SelectAccountWithLoadAwareness(context.Background(), &groupID, "", "gpt-4", nil)
+	require.NoError(t, err)
+	require.NotNil(t, selection)
+	require.NotNil(t, selection.Account)
+	require.NotNil(t, selection.WaitPlan)
+	require.Equal(t, "db-fresh", selection.Account.GetOpenAIApiKey())
+	require.Equal(t, 7, selection.Account.Concurrency)
+	require.Equal(t, 7, selection.WaitPlan.MaxConcurrency)
+	require.Equal(t, 7, acquiredMaxConcurrency)
+	require.Equal(t, 1, repo.getByIDCalls)
+	require.Equal(t, 1, snapshotCache.getAccountCalls, "WaitPlan construction must not rehydrate the fresh DB account")
+}
+
+func TestOpenAISelectAccountWithLoadAwareness_ContinuesAfterFinalSnapshotFallbackInvalidation(t *testing.T) {
+	groupID := int64(1)
+	primary := &Account{
+		ID:          44001,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeAPIKey,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 1,
+		Priority:    1,
+		GroupIDs:    []int64{groupID},
+		Credentials: map[string]any{"model_mapping": map[string]any{"gpt-4": "gpt-4"}},
+	}
+	primaryInvalidAfterHydration := &Account{
+		ID:          44001,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeAPIKey,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 1,
+		Priority:    1,
+		GroupIDs:    []int64{groupID},
+		Credentials: map[string]any{"model_mapping": map[string]any{"gpt-3.5": "gpt-3.5"}},
+	}
+	backup := &Account{
+		ID:          44002,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeAPIKey,
+		Status:      StatusActive,
+		Schedulable: true,
+		Concurrency: 2,
+		Priority:    1,
+		GroupIDs:    []int64{groupID},
+		Credentials: map[string]any{"model_mapping": map[string]any{"gpt-4": "gpt-4"}, "api_key": "backup-key"},
+	}
+	snapshotCache := &sequentialOpenAISchedulerCache{
+		snapshotAccounts: []*Account{primary, backup},
+		getAccountResults: []sequentialOpenAISchedulerGetAccountResult{
+			{account: primary},
+			{account: primaryInvalidAfterHydration},
+			{account: backup},
+			{account: backup},
+		},
+	}
+	var releaseCalls int
+	concurrencyCache := stubConcurrencyCache{
+		loadMap: map[int64]*AccountLoadInfo{
+			primary.ID: {AccountID: primary.ID, LoadRate: 10},
+			backup.ID:  {AccountID: backup.ID, LoadRate: 20},
+		},
+		releaseAccountSlotFn: func(ctx context.Context, accountID int64, requestID string) error {
+			releaseCalls++
+			return nil
+		},
+	}
+	svc := &OpenAIGatewayService{
+		cache:              &stubGatewayCache{},
+		schedulerSnapshot:  &SchedulerSnapshotService{cache: snapshotCache},
+		concurrencyService: NewConcurrencyService(concurrencyCache),
+	}
+
+	selection, err := svc.SelectAccountWithLoadAwareness(context.Background(), &groupID, "", "gpt-4", nil)
+	require.NoError(t, err)
+	require.NotNil(t, selection)
+	require.NotNil(t, selection.Account)
+	require.Equal(t, backup.ID, selection.Account.ID)
+	require.Zero(t, releaseCalls, "invalid candidate must be rejected before acquiring a slot")
+	require.NotNil(t, selection.ReleaseFunc)
+	selection.ReleaseFunc()
+	require.Equal(t, 1, releaseCalls)
 }
 
 func TestOpenAIStreamingTimeout(t *testing.T) {

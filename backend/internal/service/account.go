@@ -16,7 +16,6 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
-	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/typesafe"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 )
@@ -1967,80 +1966,6 @@ func (a *Account) GetOpenAISessionID() string {
 		return ""
 	}
 	return strings.TrimSpace(a.GetExtraString("openai_session_id"))
-}
-
-func (a *Account) SupportsOpenAIEndpointCapability(capability OpenAIEndpointCapability) bool {
-	if a == nil {
-		return false
-	}
-	if capability == OpenAIEndpointCapabilitySeedance {
-		configured, _ := a.openAIEndpointCapabilitySet()
-		return configured["seedance"] && a.Platform == PlatformOpenAI && a.Type == AccountTypeAPIKey &&
-			strings.TrimSpace(a.GetCredential("base_url")) != ""
-	}
-	if capability == "" {
-		return true
-	}
-	if !a.IsOpenAICompatible() {
-		return false
-	}
-	if a.IsGrok() {
-		switch capability {
-		case OpenAIEndpointCapabilityChatCompletions:
-			return true
-		case OpenAIEndpointCapabilityGrokMediaGeneration:
-			eligible, reason := a.GrokMediaGenerationEligibility()
-			// Unobserved OAuth accounts remain scheduler candidates only so the
-			// request path can run the billing probe before forwarding. The
-			// forwarding gate itself fails closed if that probe is unavailable or
-			// cannot produce positive paid-entitlement evidence.
-			return eligible || reason == "billing_unobserved"
-		default:
-			return false
-		}
-	}
-	switch capability {
-	case OpenAIEndpointCapabilityChatCompletions:
-	case OpenAIEndpointCapabilityLive:
-		return a.Platform == PlatformOpenAI &&
-			a.Type == AccountTypeOAuth &&
-			!a.IsOpenAIPersonalAccessToken() &&
-			!a.IsOpenAIAgentIdentity()
-	case OpenAIEndpointCapabilityResponses:
-		// Responses 支持状态由 accounts.extra 的自动探测标记决定，而非
-		// credentials 能力集。已探测确认不支持 /v1/responses 的 APIKey 上游
-		// 必须排除——否则会在 forward 阶段被静默降级为 Chat Completions，
-		// 无法完成生图（#4417）。未探测/OAuth 账号保留旧行为（不排除）。
-		if a.Type == AccountTypeAPIKey && !openai_compat.ShouldUseResponsesAPI(a.Extra) {
-			return false
-		}
-		// 支持 Responses 的上游同样需具备 chat 能力：复用下方 chat_completions
-		// 配置集校验。
-		capability = OpenAIEndpointCapabilityChatCompletions
-	case OpenAIEndpointCapabilityAlphaSearch:
-		// alpha/search 的转发按账号类型分流：OAuth/PAT 走
-		// chatgpt.com/backend-api/codex/alpha/search，API key 走
-		// {base_url}/v1/alpha/search（见 openAIAlphaSearchURL），两类账号
-		// 都可承接独立搜索请求。上游不支持该端点时由转发层 failover 兜底。
-		if a.Type != AccountTypeOAuth && a.Type != AccountTypeAPIKey {
-			return false
-		}
-	case OpenAIEndpointCapabilityEmbeddings:
-		if a.Type != AccountTypeAPIKey {
-			return false
-		}
-	default:
-		return false
-	}
-
-	configured, found := a.openAIEndpointCapabilitySet()
-	if !found {
-		return true
-	}
-	if capability == OpenAIEndpointCapabilityAlphaSearch && configured[string(OpenAIEndpointCapabilityChatCompletions)] {
-		return true
-	}
-	return configured[string(capability)]
 }
 
 // GrokMediaGenerationEligibility reports whether a Grok account may receive

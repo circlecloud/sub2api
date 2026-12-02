@@ -762,6 +762,7 @@ type AccountWaitPlan struct {
 	AcquireProxySlot func(context.Context) (bool, func(), error)
 	// DetachFromRequestContext 仅用于网关内部重试（如 rectifier 同账号重试）。
 	// 这类重试不应被首轮上游超时链路遗留的 request context cancel 直接打断。
+	DetachFromRequestContext bool
 }
 
 func (p *AccountWaitPlan) EffectiveMaxWaiting() int {

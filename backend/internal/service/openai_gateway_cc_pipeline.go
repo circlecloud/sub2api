@@ -197,8 +197,9 @@ func (s *OpenAIGatewayService) resolveCCFallbackTarget(account *Account) (apiKey
 
 // sendCCUpstreamRequest 构建并发送 CC 上游请求：分离的上游 context、OpenAI HTTP
 // profile、标准头（含流式 Accept 切换）、客户端 header 白名单透传、自定义 UA 与
-// 账号级 header 覆写，最后经代理发出。传输层失败（DNS/TCP/TLS，无 HTTP 响应）
-// 统一由 handleOpenAIUpstreamTransportError 归一为 failover。
+// 账号级 header 覆写，最后经代理发出，并返回基于首次非空 Body Read 的首字节
+// 跟踪器。传输层失败（DNS/TCP/TLS，无 HTTP 响应）统一由
+// handleOpenAIUpstreamTransportError 归一为 failover。
 //
 // userAgent 为空时保留默认 UA；Grok 的默认 UA 兜底由调用方解析后传入。
 func (s *OpenAIGatewayService) sendCCUpstreamRequest(
@@ -211,12 +212,7 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	bearerToken string,
 	userAgent string,
 	grokCacheIdentity string,
-) (*http.Response, error) {
-	// DeepSeek thinking mode 要求历史 assistant 回传 reasoning_content。
-	// Responses→CC 回退在加密-only / 缺 reasoning item 且缓存未命中时会漏掉该
-	// 字段，上游 400 "The `reasoning_content` in the thinking mode must be
-	// passed back to the API"。在共用出站点补空格占位，真实明文不覆盖。
-	body = ensureDeepSeekChatReasoningPlaceholders(account, body)
+) (*http.Response, *FirstByteTracker, error) {
 	// AI Studio rejects replayed tool calls without a Gemini thought signature.
 	body = ensureGeminiChatThoughtSignatures(account, body)
 	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
@@ -257,9 +253,6 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 		}
 		applyGrokCacheHeaders(upstreamReq.Header, grokCacheIdentity)
 	}
-	// 官方 OpenCode / Command Code 上游收敛为规范客户端 UA：客户端透传的编程库
-	// UA 会命中其前置 Cloudflare bot 拦截（CF 1010/403），并被计入账号 403 strike。
-	applyOpenCodeUpstreamUserAgent(account, targetURL, upstreamReq.Header)
 	applyOpenAIChatSessionIDHeader(c, account, upstreamReq.Header, body)
 
 	// 账号级请求头覆写：放在所有内置默认头（含 Grok CLI 身份头）之后应用，
@@ -271,9 +264,19 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	if err != nil {
 		return nil, nil, fmt.Errorf("resolve proxy: %w", err)
 	}
-	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+	upstreamStart := time.Now()
+	resp, err := s.doOpenAIHTTPUpstream(upstreamReq, proxyURL, account)
+	responseHeaderLatencyMs := time.Since(upstreamStart).Milliseconds()
+	SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, responseHeaderLatencyMs)
+	SetOpsLatencyMs(c, OpsOpenAIResponseHeaderLatencyMsKey, responseHeaderLatencyMs)
 	if err != nil {
-		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		if rectifierErr, ok := s.newOpenAIStreamResponseHeaderRectifierTimeoutErrorIfActive(ctx, c, account, err); ok {
+			return nil, nil, rectifierErr
+		}
+		return nil, nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
 	}
 	return resp, trackResponseFirstByte(resp, upstreamStart), nil
 }
