@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { setActivePinia, createPinia } from 'pinia'
 import { useAuthStore } from '@/stores/auth'
+import { accountBatchUsageCache, accountBatchUsageSession, clearAccountBatchUsageCache } from '@/utils/accountBatchUsageCache'
 
 // Mock authAPI
 const mockLogin = vi.fn()
@@ -61,6 +62,34 @@ describe('useAuthStore', () => {
 
   afterEach(() => {
     vi.useRealTimers()
+  })
+
+  it.each(['logout', 'login', 'setToken', 'checkAuth', 'unauthorized'])('isolates batch usage snapshots across %s auth boundaries', async boundary => {
+    clearAccountBatchUsageCache()
+    mockLogin.mockResolvedValue(fakeAuthResponse)
+    mockLogout.mockResolvedValue(undefined)
+    mockGetCurrentUser.mockResolvedValue({ data: fakeAdminUser })
+    const store = useAuthStore()
+    await store.login({ email: fakeUser.email, password: '123456' })
+    accountBatchUsageCache.set(1, { data: { updated_at: '' }, version: 'v1', expiresAt: Date.now() + 300_000 })
+    const session = accountBatchUsageSession.value
+    if (boundary === 'logout') await store.logout()
+    if (boundary === 'login') {
+      mockLogin.mockResolvedValue({ ...fakeAuthResponse, user: fakeAdminUser })
+      await store.login({ email: fakeAdminUser.email, password: '123456' })
+    }
+    if (boundary === 'setToken') await store.setToken('new-user-token')
+    if (boundary === 'checkAuth') {
+      localStorage.setItem('auth_token', 'new-user-token')
+      localStorage.setItem('auth_user', JSON.stringify(fakeAdminUser))
+      store.checkAuth()
+    }
+    if (boundary === 'unauthorized') {
+      mockGetCurrentUser.mockRejectedValue({ status: 401 })
+      await expect(store.refreshUser()).rejects.toEqual({ status: 401 })
+    }
+    expect(accountBatchUsageCache.get(1)).toBeUndefined()
+    expect(accountBatchUsageSession.value).toBeGreaterThan(session)
   })
 
   // --- login ---

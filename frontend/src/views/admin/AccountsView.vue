@@ -654,6 +654,7 @@ import { useIntervalFn } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
+import { accountBatchUsageCache as usageBatchCache, accountBatchUsageSession } from '@/utils/accountBatchUsageCache'
 import { adminAPI } from '@/api/admin'
 import { CONCRETE_PLATFORM_OPTIONS } from '@/constants/platforms'
 import { useTableLoader } from '@/composables/useTableLoader'
@@ -1004,14 +1005,40 @@ const usageBatchByAccountId = ref<Record<string, AccountUsageInfo | null>>({})
 const usageBatchErrorByAccountId = ref<Record<string, string | null>>({})
 const usageBatchLoadingByAccountId = ref<Record<string, boolean>>({})
 const usageBatchRequestTokenByAccountId = ref<Record<string, number>>({})
-const usageBatchCache = new Map<number, { data: AccountUsageInfo; ts: number; refreshKey: string }>()
-const USAGE_BATCH_CACHE_TTL = 5 * 60 * 1000
-const pendingUsageBatchIds = new Set<number>()
+const usageBatchVersions = new Map<number, string>()
+const usageAccountVersion = (account: Account) => JSON.stringify([account.platform, account.type, account.updated_at, account.proxy_id, account.credentials, buildAccountUsageRefreshKey(account)])
+const usageCacheTTL = (account: Account) => account.type === 'firefly' && account.credentials?.auth_mode === 'adobe' ? 3 * 60 * 1000 : 5 * 60 * 1000
+const syncUsageAccountVersion = (account: Account) => {
+  const version = usageAccountVersion(account)
+  const previous = usageBatchVersions.get(account.id) ?? usageBatchCache.get(account.id)?.version
+  usageBatchVersions.set(account.id, version)
+  if (previous === undefined || previous === version) return
+  usageBatchCache.delete(account.id)
+  pendingUsageBatchIds.delete(account.id)
+  usageBatchRequestTokenByAccountId.value[String(account.id)] = ++usageBatchRequestToken
+  // Standard account edits retain the visible prediction while invalidating
+  // reuse. Firefly edits reset their credential-dependent display unless refreshing.
+  if (account.type === 'firefly' && usageBatchLoadingByAccountId.value[String(account.id)] !== true) {
+    setUsageBatchState(account.id, null, null)
+  }
+  setUsageBatchLoading(account.id, false)
+}
+interface UsageBatchRequest { force: boolean; active: boolean; token: number; version: string; ttl: number }
+const pendingUsageBatchIds = new Map<number, UsageBatchRequest>()
+const inFlightUsageRequests = new Map<number, UsageBatchRequest>()
 let usageBatchFlushTimer: ReturnType<typeof setTimeout> | null = null
-let queuedUsageBatchForce = false
 let usageBatchRequestToken = 0
 let usageBatchDisposed = false
 
+watch(accountBatchUsageSession, () => {
+  pendingUsageBatchIds.clear()
+  inFlightUsageRequests.clear()
+  usageBatchVersions.clear()
+  usageBatchByAccountId.value = {}
+  usageBatchErrorByAccountId.value = {}
+  usageBatchLoadingByAccountId.value = {}
+  usageBatchRequestTokenByAccountId.value = {}
+}, { flush: 'sync' })
 
 const buildDefaultTodayStats = (): WindowStats => ({
   requests: 0,
@@ -1059,44 +1086,49 @@ const handleAccountUsageLoaded = (accountID: number, usage: AccountUsageInfo) =>
   setUsageBatchState(accountID, usage, null)
 }
 
-const flushQueuedUsageBatch = async () => {
-  usageBatchFlushTimer = null
-  const accountIDs = Array.from(pendingUsageBatchIds)
-  const force = queuedUsageBatchForce
-  const refreshKeys = new Map(accounts.value.map(account => [account.id, buildAccountUsageRefreshKey(account)]))
-  pendingUsageBatchIds.clear()
-  queuedUsageBatchForce = false
-
-  if (accountIDs.length === 0) return
-
-  const requestTokensByAccount = accountIDs.reduce<Record<string, number>>((acc, accountID) => {
-    acc[String(accountID)] = usageBatchRequestTokenByAccountId.value[String(accountID)] ?? 0
-    return acc
-  }, {})
+const runUsageBatch = async (requests: [number, UsageBatchRequest][]) => {
+  const requestSession = accountBatchUsageSession.value
+  const accountIDs = requests.map(([id]) => id)
+  const { force, active } = requests[0][1]
+  const requestTokensByAccount = Object.fromEntries(requests.map(([id, request]) => [id, request.token]))
+  for (const [id, request] of requests) inFlightUsageRequests.set(id, request)
 
   try {
-    const result = await adminAPI.accounts.getBatchUsage(accountIDs, force)
+    // Anthropic's explicit query must retain source=active; batch reads are passive.
+    const result = active
+      ? { usage: { [accountIDs[0]]: await adminAPI.accounts.getUsage(accountIDs[0], 'active', { force }) }, errors: {} as Record<string, string> }
+      : await adminAPI.accounts.getBatchUsage(accountIDs, force)
+    if (usageBatchDisposed || requestSession !== accountBatchUsageSession.value) return
 
-    const usageMap = result.usage ?? {}
+    const usageMap: Record<string, AccountUsageInfo> = result.usage ?? {}
     const errorMap = result.errors ?? {}
     const now = Date.now()
     const nextUsage = { ...usageBatchByAccountId.value }
     const nextErrors = { ...usageBatchErrorByAccountId.value }
     const nextLoading = { ...usageBatchLoadingByAccountId.value }
 
-    for (const accountID of accountIDs) {
+    for (const [accountID, request] of requests) {
       const key = String(accountID)
       if ((usageBatchRequestTokenByAccountId.value[key] ?? 0) !== requestTokensByAccount[key]) {
         continue
       }
       const usage = usageMap[key] ?? null
-      nextUsage[key] = usage
-      nextErrors[key] = errorMap[key] ?? null
+      const usageError = errorMap[key] || usage?.error
+      nextErrors[key] = usageError ? extractUsageErrorMessage(usageError, t('common.error')) : null
       nextLoading[key] = false
-      if (usage) {
-        usageBatchCache.set(accountID, { data: usage, ts: now, refreshKey: refreshKeys.get(accountID) ?? '' })
-      } else {
-        usageBatchCache.delete(accountID)
+      if (usage?.firefly_adobe) nextUsage[key] = usage
+      if (usageError && usage && !nextUsage[key] &&
+          (usage.five_hour || usage.seven_day || usage.plus_priority)) {
+        const account = accounts.value.find(account => account.id === accountID)
+        if (account?.platform === 'openai' && account.type === 'oauth') {
+          nextUsage[key] = usage
+        }
+      }
+      if (!usageError && usage && Object.keys(usage).length > 0) {
+        // Commit a successful snapshot atomically. Missing/empty responses are not
+        // new data and must not erase the last successful estimate during refresh.
+        nextUsage[key] = usage
+        usageBatchCache.set(accountID, { data: usage, version: request.version, expiresAt: now + request.ttl })
       }
     }
 
@@ -1104,6 +1136,8 @@ const flushQueuedUsageBatch = async () => {
     usageBatchErrorByAccountId.value = nextErrors
     usageBatchLoadingByAccountId.value = nextLoading
   } catch (error) {
+    if (usageBatchDisposed || requestSession !== accountBatchUsageSession.value) return
+    const safeError = extractUsageErrorMessage(error, t('common.error'))
     const nextErrors = { ...usageBatchErrorByAccountId.value }
     const nextLoading = { ...usageBatchLoadingByAccountId.value }
     for (const accountID of accountIDs) {
@@ -1111,27 +1145,51 @@ const flushQueuedUsageBatch = async () => {
       if ((usageBatchRequestTokenByAccountId.value[key] ?? 0) !== requestTokensByAccount[key]) {
         continue
       }
-      nextErrors[key] = 'Failed'
+      nextErrors[key] = safeError
       nextLoading[key] = false
     }
     usageBatchErrorByAccountId.value = nextErrors
     usageBatchLoadingByAccountId.value = nextLoading
     console.error('Failed to load account usage batch:', error)
+  } finally {
+    for (const [id, request] of requests) {
+      if (inFlightUsageRequests.get(id) === request) inFlightUsageRequests.delete(id)
+    }
   }
 }
 
-const queueBatchedUsage = (account: Account, options?: { force?: boolean }) => {
+const flushQueuedUsageBatch = async () => {
+  usageBatchFlushTimer = null
+  const requests = Array.from(pendingUsageBatchIds)
+  pendingUsageBatchIds.clear()
+  const passive = requests.filter(([, request]) => !request.active && !request.force)
+  const forced = requests.filter(([, request]) => !request.active && request.force)
+  const groups = [passive, forced, ...requests.filter(([, request]) => request.active).map(request => [request])]
+  await Promise.all(groups.filter(group => group.length > 0).map(runUsageBatch))
+}
+
+const queueBatchedUsage = (account: Account, options?: { force?: boolean; bypassCache?: boolean }) => {
+  if (isOpenAISiwcAccount(account)) return
   if (!isDesktopViewport.value) return
   if (!accountSupportsBatchUsage(account)) return
 
-  const force = options?.force === true
+  // 异常账号仍查询服务端缓存，但不强制刷新；关闭调度不影响用量查询。
+  const force = options?.force === true && account.status === 'active'
+
+  syncUsageAccountVersion(account)
   const cacheKey = account.id
   const key = String(cacheKey)
   if (account.type === 'firefly' && usageBatchLoadingByAccountId.value[key]) return
 
-  if (force) {
-    usageBatchCache.delete(cacheKey)
-  } else {
+  const pending = pendingUsageBatchIds.get(cacheKey)
+  const inFlight = inFlightUsageRequests.get(cacheKey)
+  const currentFlight = inFlight?.token === usageBatchRequestTokenByAccountId.value[key] ? inFlight : undefined
+  // Coalesce ordinary refreshes with an existing request, including cache bypasses.
+  // Explicit queries may upgrade ordinary reads without being downgraded by them.
+  if (pending && (!force || pending.force)) return
+  if (currentFlight && (!force || currentFlight.force)) return
+
+  if (!force && !options?.bypassCache) {
     const cached = usageBatchCache.get(cacheKey)
     if (cached?.version === usageAccountVersion(account)) {
       setUsageBatchState(cacheKey, cached.data, null)
@@ -1149,8 +1207,13 @@ const queueBatchedUsage = (account: Account, options?: { force?: boolean }) => {
     [key]: ++usageBatchRequestToken
   }
   setUsageBatchLoading(cacheKey, true)
-  pendingUsageBatchIds.add(cacheKey)
-  queuedUsageBatchForce = queuedUsageBatchForce || force
+  pendingUsageBatchIds.set(cacheKey, {
+    force,
+    active: options?.force === true && account.platform === 'anthropic',
+    token: usageBatchRequestToken,
+    version: usageAccountVersion(account),
+    ttl: usageCacheTTL(account)
+  })
 
   if (usageBatchFlushTimer !== null) return
   usageBatchFlushTimer = setTimeout(() => {

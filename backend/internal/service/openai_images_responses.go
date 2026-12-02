@@ -1361,6 +1361,7 @@ func (s *OpenAIGatewayService) handleOpenAIImagesErrorResponse(
 		upstreamMsg,
 		shouldDisable,
 		false,
+		ctx,
 	)
 	shouldFailover := shouldDisable || (account.IsOpenAIOAuthLike() && resp.StatusCode == http.StatusTooManyRequests && failoverErr.RetryableOnSameAccount)
 	kind := "http_error"
@@ -2794,6 +2795,7 @@ func (s *OpenAIGatewayService) handleOpenAIImagesOAuthResponseError(
 			message,
 			shouldDisable,
 			!shouldDisable && account.IsPoolMode() && account.IsPoolModeRetryableStatus(statusCode),
+			ctx,
 		)
 	}
 	var upstreamErr *OpenAIImagesUpstreamError
@@ -2859,6 +2861,7 @@ func (s *OpenAIGatewayService) handleOpenAIImagesOAuthResponseError(
 			upstreamErr.clientMessage(),
 			false,
 			false,
+			ctx,
 		)
 	}
 	serverError := strings.EqualFold(upstreamErr.Code, "server_error") || strings.EqualFold(upstreamErr.ErrorType, "server_error")

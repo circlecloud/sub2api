@@ -408,7 +408,7 @@ func TestUpdateSessionWindow_SamplesFable7dOiHeaders(t *testing.T) {
 }
 
 func TestUpdateSessionWindow_ClearsFable7dOiOnWindowReset(t *testing.T) {
-	// 5h 窗口重置时应连同清除 7d_oi 被动采样数据，与 7d 行为一致。
+	// 5h 窗口重置时清除旧预测采样，以及缺少有效 reset 的 7d/7d_oi 读数。
 	resetUnix := time.Now().Add(3 * time.Hour).Unix()
 
 	repo := &sessionWindowMockRepo{}
@@ -419,16 +419,49 @@ func TestUpdateSessionWindow_ClearsFable7dOiOnWindowReset(t *testing.T) {
 	headers.Set("anthropic-ratelimit-unified-5h-status", "allowed")
 	headers.Set("anthropic-ratelimit-unified-5h-reset", fmt.Sprintf("%d", resetUnix))
 
+	beforeUpdate := time.Now().UTC().Truncate(time.Second)
 	svc.UpdateSessionWindow(context.Background(), account, headers)
+	afterUpdate := time.Now().UTC()
 
-	if len(repo.updateExtraCalls) != 1 {
-		t.Fatalf("expected 1 UpdateExtra (clear) call, got %d", len(repo.updateExtraCalls))
+	if len(repo.updateExtraCalls) != 2 {
+		t.Fatalf("expected 2 UpdateExtra calls (clear, then reset-only sample), got %d", len(repo.updateExtraCalls))
+	}
+	for i, call := range repo.updateExtraCalls {
+		if call.ID != account.ID {
+			t.Errorf("expected UpdateExtra call %d for account %d, got %d", i+1, account.ID, call.ID)
+		}
 	}
 	clearUpdates := repo.updateExtraCalls[0].Updates
-	for _, key := range []string{"passive_usage_7d_oi_utilization", "passive_usage_7d_oi_reset"} {
+	if len(clearUpdates) != 7 {
+		t.Errorf("expected 7 cleared fields on window reset, got %v", clearUpdates)
+	}
+	for _, key := range []string{"session_window_utilization", "passive_usage_5h_sample", "passive_usage_7d_utilization", "passive_usage_7d_reset", "passive_usage_7d_oi_utilization", "passive_usage_7d_oi_reset", "passive_usage_sampled_at"} {
 		if val, present := clearUpdates[key]; !present || val != nil {
 			t.Errorf("expected %s cleared to nil on window reset, got present=%v val=%v", key, present, val)
 		}
+	}
+
+	// Reset-only headers invalidate the 5h tuple after clearing the old window.
+	sampleUpdates := repo.updateExtraCalls[1].Updates
+	if len(sampleUpdates) != 2 {
+		t.Errorf("expected only the invalidated 5h tuple and sample timestamp, got %v", sampleUpdates)
+	}
+	if val, present := sampleUpdates["passive_usage_5h_sample"]; !present || val != nil {
+		t.Errorf("expected passive_usage_5h_sample invalidated to nil, got present=%v val=%v", present, val)
+	}
+	sampledAtRaw, ok := sampleUpdates["passive_usage_sampled_at"].(string)
+	if !ok {
+		t.Fatalf("expected a new sample timestamp, got %v", sampleUpdates["passive_usage_sampled_at"])
+	}
+	sampledAt, err := time.Parse(time.RFC3339, sampledAtRaw)
+	if err != nil {
+		t.Fatalf("expected an RFC3339 sample timestamp, got %q: %v", sampledAtRaw, err)
+	}
+	if sampledAtRaw != sampledAt.UTC().Format(time.RFC3339) {
+		t.Errorf("expected a UTC sample timestamp, got %q", sampledAtRaw)
+	}
+	if sampledAt.Before(beforeUpdate) || sampledAt.After(afterUpdate) {
+		t.Errorf("expected sample timestamp between %v and %v, got %v", beforeUpdate, afterUpdate, sampledAt)
 	}
 }
 

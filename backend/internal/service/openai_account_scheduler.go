@@ -625,6 +625,8 @@ func (s *defaultOpenAIAccountScheduler) Select(
 				previousAccountID, _ = store.GetResponseAccount(ctx, derefGroupID(req.GroupID), previousResponseID)
 			}
 			if previousAccountID > 0 {
+				previous, lookupErr := s.service.finalRecheckOpenAIAccountWithError(ctx, &Account{ID: previousAccountID})
+				now := time.Now()
 				if s.service.settingService.openAIModelListSupportForRequest(ctx, previous, req.RequestedModel, req.RequireCompact) == openAIModelListUnsupported {
 					decision.Layer = openAIAccountScheduleLayerPreviousResponse
 					decision.setFailure(OpenAISelectionFailureReasonModelUnsupported, "previous_response_model_not_supported")
@@ -2366,8 +2368,29 @@ func (s *defaultOpenAIAccountScheduler) tryFallbackToWeightedSticky(
 		if !matchesRequiredOpenAIAccountPlatform(account, req.RequiredAccountPlatform) || !s.isAccountRequestCompatible(ctx, account, req) || !s.isAccountTransportCompatible(account, req.RequiredTransport) || !s.isAccountEndpointCompatible(account, req.RequiredCapability) {
 			continue
 		}
-		account = s.service.recheckSelectedOpenAIAccountFromDB(ctx, account, req.GroupID, req.Platform, req.RequestedModel, req.RequireCompact, req.RequiredCapability)
-		if account == nil {
+		stickyReq := req
+		// Only IDs captured from an existing binding may leave the free-selection
+		// tier. Never infer continuation from a binding created by this attempt.
+		if accountID == req.StickyAccountID && strings.TrimSpace(req.SessionHash) != "" {
+			if boundID, lookupErr := s.service.getStickySessionAccountID(ctx, req.GroupID, req.SessionHash); lookupErr == nil && boundID == accountID {
+				stickyReq.quotaOnly = false
+			}
+		}
+		if accountID == req.StickyPreviousAccountID && strings.TrimSpace(req.PreviousResponseID) != "" {
+			if store := s.service.getOpenAIWSStateStore(); store != nil {
+				if boundID, lookupErr := store.GetResponseAccount(ctx, derefGroupID(req.GroupID), strings.TrimSpace(req.PreviousResponseID)); lookupErr == nil && boundID == accountID {
+					stickyReq.quotaOnly = false
+				}
+			}
+		}
+		stickyCtx := withOpenAIQuotaOnly(ctx, stickyReq.quotaOnly)
+		account = s.service.recheckSelectedOpenAIAccountFromDBForSchedule(stickyCtx, account, stickyReq, req.RequireCompact)
+		if account == nil || !isOpenAIAccountModelRateLimitCompatible(ctx, account, req) ||
+			!matchesRequiredOpenAIAccountPlatform(account, req.RequiredAccountPlatform) ||
+			!s.isAccountRequestCompatible(ctx, account, req) ||
+			!s.isAccountTransportCompatible(account, req.RequiredTransport) ||
+			!s.isAccountEndpointCompatible(account, req.RequiredCapability) ||
+			(!req.SkipGroupMembershipCheck && !openAIStickyAccountMatchesGroup(account, req.GroupID)) {
 			if accountID == req.StickyAccountID && strings.TrimSpace(req.SessionHash) != "" {
 				_ = s.service.deleteStickySessionAccountID(ctx, req.GroupID, req.SessionHash)
 			}
@@ -2911,13 +2934,8 @@ func (s *defaultOpenAIAccountScheduler) selectByLoadBalanceCandidates(
 				teamFilteredCandidates = append(teamFilteredCandidates, candidate)
 			}
 		}
-		// require_privacy_set is a group-scoped eligibility gate. Do not mutate the
-		// shared account: another group may intentionally allow accounts whose
-		// upstream privacy setting has not been confirmed.
-		// Select already resolved the group requirement into req.
-		if req.RequirePrivacySet && !account.IsPrivacySet() {
-			filterStats.exclude("privacy_not_set")
-			continue
+		if len(teamFilteredCandidates) == 0 && len(candidateBase) > 0 {
+			return nil, 0, 0, 0, openAISelectFailureInfo{}, noAvailableOpenAISelectionError(req.RequestedModel, false, openAISelectionFilterStats{}.summary("grok_team_model_rate_limit"))
 		}
 		candidateBase = teamFilteredCandidates
 

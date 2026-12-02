@@ -134,6 +134,50 @@ func TestAccountCanServeInterface_OpenAIWebAccountsDoNotServeText(t *testing.T) 
 	}
 }
 
+func TestOpenAIBackendOnlyWebWhamSchedulingIsolation(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	resetAt, globalReset := now.Add(time.Hour), now.Add(6*time.Hour)
+	for _, tc := range []struct {
+		name          string
+		accountType   string
+		agentIdentity bool
+		codex         bool
+	}{
+		{name: "web", accountType: AccountTypeWeb},
+		{name: "agent identity", accountType: AccountTypeWeb, agentIdentity: true, codex: true},
+		{name: "codex oauth", accountType: AccountTypeOAuth, codex: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := &Account{ID: 6101, Platform: PlatformOpenAI, Type: tc.accountType, Status: StatusActive, Schedulable: true, Extra: map[string]any{
+				"codex_usage_updated_at": now.Format(time.RFC3339),
+				"codex_5h_used_percent":  100.0, "codex_5h_reset_at": resetAt.Format(time.RFC3339),
+				"auto_pause_5h_threshold": 0.9,
+			}}
+			if tc.agentIdentity {
+				account.Credentials = map[string]any{openAIAuthModeCredentialKey: OpenAIAuthModeAgentIdentity}
+			}
+			require.Equal(t, !tc.codex, isOpenAIBackendOnlyWebAccount(account))
+			require.Equal(t, tc.codex, AccountCanServeInterface(account, PlatformOpenAI, AccountInterfaceCapabilityText, false))
+			paused, _ := shouldAutoPauseOpenAIAccountByQuota(context.Background(), account)
+			require.Equal(t, tc.codex, paused)
+			decision := EvaluateAccountSchedulingThreshold(account, map[string]int{PlatformOpenAI: 90}, now)
+			require.Equal(t, tc.codex, decision.ShouldPause)
+			if !tc.codex {
+				account.RateLimitResetAt = &globalReset
+			}
+			repo := newCodexQuotaStateRepo(account)
+			require.NoError(t, projectOpenAICodexRateLimit(context.Background(), repo, account, &resetAt, false))
+			fresh, err := repo.GetByID(context.Background(), account.ID)
+			require.NoError(t, err)
+			if tc.codex {
+				require.Equal(t, &resetAt, fresh.RateLimitResetAt)
+			} else {
+				require.Equal(t, &globalReset, fresh.RateLimitResetAt)
+			}
+		})
+	}
+}
+
 func TestOpenAIGatewayService_ListOpenAIWebBackendPolicyAccountsPrefersWebAccounts(t *testing.T) {
 	ctx := context.Background()
 	groupID := int64(901)

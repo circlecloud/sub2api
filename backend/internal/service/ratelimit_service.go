@@ -16,6 +16,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/tidwall/gjson"
+	"golang.org/x/sync/singleflight"
 )
 
 // RateLimitService 处理限流和过载状态管理
@@ -344,6 +345,11 @@ func (s *RateLimitService) CheckErrorPolicy(ctx context.Context, account *Accoun
 // 返回是否应该停止该账号的调度
 func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Account, statusCode int, headers http.Header, responseBody []byte, requestedModel ...string) (shouldDisable bool) {
 	ctx = withTempUnschedulableModel(ctx, requestedModel)
+	if statusCode == http.StatusTooManyRequests && account.Platform == PlatformAnthropic {
+		// Collect shared and model-specific usage once, before any limit-policy
+		// early return. Sampling only persists headers; it performs no log query.
+		s.samplePassiveUsageFromHeaders(ctx, account, headers)
+	}
 	if account.IsBasispointsExcelShadow() && statusCode == http.StatusTooManyRequests {
 		parent, err := resolveCredentialAccount(ctx, s.accountRepo, account)
 		if err != nil {
@@ -393,8 +399,6 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 	// otherwise a broad "rate limit" keyword rule can shorten a multi-hour
 	// cooldown to a local temporary pause.
 	if statusCode == http.StatusTooManyRequests && account.Platform == PlatformAnthropic {
-		// 429 也携带最新用量；在窗口限流分支提前返回前保留耗尽时的周额度。
-		s.samplePassiveUsageFromHeaders(ctx, account, headers)
 		// Fable may be rejected because the organization has no usage credits for
 		// this model. Anthropic reports that as 429, but it is a model entitlement
 		// failure rather than a shared account window exhaustion.
@@ -1348,12 +1352,11 @@ func (s *RateLimitService) handle429(ctx context.Context, account *Account, head
 		creditsBalance = s.refreshOpenAICodex429Balance(ctx, account)
 	}
 	// OpenAI OAuth stays on the same account for the gateway's bounded retry
-	// window. Persisting a rate-limit reset on the first 429 would make the next
-	// retry ineligible and silently turn same-account recovery into a switch.
-	if account != nil && isOpenAIOAuthAccount(account) && s.runtimeBlocker != nil {
+	// window, except when this 429's balance refresh confirmed exhaustion.
+	if !creditsBalance.exhausted() && isOpenAIOAuthAccount(account) && s.runtimeBlocker != nil {
 		if checker, ok := s.runtimeBlocker.(interface {
-			ShouldRetryOpenAIOAuth429(*Account, http.Header, []byte) bool
-		}); ok && checker.ShouldRetryOpenAIOAuth429(account, headers, responseBody) {
+			ShouldRetryOpenAIOAuth429(*Account, http.Header, []byte, ...context.Context) bool
+		}); ok && checker.ShouldRetryOpenAIOAuth429(account, headers, responseBody, ctx) {
 			return
 		}
 	}
@@ -2319,13 +2322,17 @@ var passiveWeeklyUsageWindows = [...][2]string{
 }
 
 // rolloverPassiveUsageClears returns the Extra updates for a 5h window rollover.
-// The 5h utilization always belongs to the previous window. A weekly reading
-// is kept while its own reset is still ahead: only Fable responses carry 7d_oi,
-// so a Fable-exhausted account that no longer receives Fable traffic would
-// otherwise lose its 7d F reading at every rollover until the weekly reset.
+// The 5h utilization and prediction sample belong to the previous window.
+// A weekly reading is kept while its own reset is still ahead: only Fable
+// responses carry 7d_oi, so a Fable-exhausted account that no longer receives
+// Fable traffic would otherwise lose its 7d F reading at every rollover until
+// the weekly reset.
 // Readings with no reset, or a reset that has passed, are stale and cleared.
 func rolloverPassiveUsageClears(extra map[string]any, now time.Time) map[string]any {
-	updates := map[string]any{"session_window_utilization": nil}
+	updates := map[string]any{
+		"session_window_utilization":  nil,
+		anthropicSampleExtraKey("5h"): nil,
+	}
 	kept := false
 	for _, keys := range passiveWeeklyUsageWindows {
 		if reset := parseExtraFloat64(extra[keys[1]]); reset > 0 && time.Unix(int64(reset), 0).After(now) {
@@ -2345,16 +2352,39 @@ func rolloverPassiveUsageClears(extra map[string]any, now time.Time) map[string]
 // samplePassiveUsageFromHeaders 从 Anthropic 响应头收集 5h/7d/7d_oi 的
 // utilization 与 reset 被动采样数据，合并为一次 Extra 写入。无数据时不写。
 func (s *RateLimitService) samplePassiveUsageFromHeaders(ctx context.Context, account *Account, headers http.Header) {
-	extraUpdates := make(map[string]any, 6)
+	if account == nil || s.accountRepo == nil {
+		return
+	}
+	extraUpdates := make(map[string]any, 8)
+	now := time.Now().UTC()
+	for _, window := range []struct {
+		name    string
+		minutes int
+	}{{"5h", 300}, {"7d", 10080}} {
+		utilRaw := headers.Get("anthropic-ratelimit-unified-" + window.name + "-utilization")
+		resetRaw := headers.Get("anthropic-ratelimit-unified-" + window.name + "-reset")
+		if utilRaw == "" && resetRaw == "" {
+			continue
+		}
+		// Any partial update invalidates the old tuple rather than extending it.
+		extraUpdates[anthropicSampleExtraKey(window.name)] = nil
+		util, err := strconv.ParseFloat(utilRaw, 64)
+		reset, valid := parseAnthropicResetTimestamp(resetRaw, now, time.Duration(window.minutes)*time.Minute)
+		if err != nil || !validQuotaPercent(util*100) || !valid {
+			continue
+		}
+		progress := &UsageProgress{Utilization: util * 100, ResetsAt: &reset, UtilizationSampledAt: &now}
+		writeAnthropicSampleExtra(extraUpdates, window.name, progress)
+	}
 	// 5h utilization（0-1 小数），供 estimateSetupTokenUsage 使用
 	if utilStr := headers.Get("anthropic-ratelimit-unified-5h-utilization"); utilStr != "" {
-		if util, err := strconv.ParseFloat(utilStr, 64); err == nil {
+		if util, err := strconv.ParseFloat(utilStr, 64); err == nil && validQuotaPercent(util*100) {
 			extraUpdates["session_window_utilization"] = util
 		}
 	}
 	// 7d utilization（0-1 小数）
 	if utilStr := headers.Get("anthropic-ratelimit-unified-7d-utilization"); utilStr != "" {
-		if util, err := strconv.ParseFloat(utilStr, 64); err == nil {
+		if util, err := strconv.ParseFloat(utilStr, 64); err == nil && validQuotaPercent(util*100) {
 			extraUpdates["passive_usage_7d_utilization"] = util
 		}
 	}
@@ -2370,7 +2400,7 @@ func (s *RateLimitService) samplePassiveUsageFromHeaders(ctx context.Context, ac
 	// 7d_oi (Fable 专属 7d 窗口) utilization（0-1 小数）
 	var fableUtil *float64
 	if utilStr := headers.Get("anthropic-ratelimit-unified-7d_oi-utilization"); utilStr != "" {
-		if util, err := strconv.ParseFloat(utilStr, 64); err == nil {
+		if util, err := strconv.ParseFloat(utilStr, 64); err == nil && validQuotaPercent(util*100) {
 			extraUpdates["passive_usage_7d_oi_utilization"] = util
 			fableUtil = &util
 		}

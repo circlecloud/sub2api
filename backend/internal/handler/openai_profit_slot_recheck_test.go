@@ -2,13 +2,17 @@
 
 package handler
 
-// 槽位终检与生图跳门回归（handler 半程）：
-//   - 槽位获取成功后的利润终检：越线账号释放槽位并要求调用方排除重选，
-//     不写响应、不绑定粘连；
+// 槽位终检与 SSE 准入回归：
+//   - 槽位获取成功后的利润终检与主 Codex OAuth 准入：释放槽位并要求重选，
+//     不提交下游响应，复用完整选号配置与普通账号状态；
+//   - 连续 SSE 请求在新耗尽观测后阻止账号再次出站；
 //   - openAIResponsesRequiredCapability 的请求能力映射覆盖生图与原生远程压缩。
 
 import (
 	"context"
+	"fmt"
+	"maps"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
@@ -16,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"

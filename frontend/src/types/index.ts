@@ -1804,12 +1804,45 @@ export interface WindowStats {
   upstream_errors?: number | null // Today stats only; absent when ops monitoring is disabled
 }
 
+export interface QuotaPredictionSnapshot extends WindowStats {
+  kind: 'estimate' | 'actual'
+  window_minutes: number
+  sample_start: string
+  sample_end: string
+  used_percent: number
+}
+
+export interface QuotaPredictionReset {
+  cycle_start: string
+  reset_at: string
+  ended_at: string
+  end_reason: 'natural' | 'external' | 'manual'
+  max_used_percent: number
+  actual_stats: QuotaPredictionSnapshot | null
+  stats_updated_at: string
+  stats_unavailable: boolean
+  stats_stale: boolean
+  cycle_id: string
+  reset_time: string
+  window_minutes: number
+  used_percent: number
+  snapshot: QuotaPredictionSnapshot | null
+}
+
 export interface UsageProgress {
   utilization: number // Percentage (0-100+, 100 = 100%)
   utilization_unknown?: boolean
   resets_at: string | null
   remaining_seconds: number
+  window_minutes?: number // 实际窗口分钟数；缺失兼容旧窗口，0 表示非法元数据
+  utilization_sampled_at?: string // 真实、成对的 utilization/reset 采样时间（RFC3339）
   window_stats?: WindowStats | null // 窗口期统计（从窗口开始到当前的使用量）
+  prediction?: {
+    current_start: string
+    current_end: string
+    current: QuotaPredictionSnapshot | null
+    recent_resets: QuotaPredictionReset[]
+  }
   used_requests?: number
   limit_requests?: number
   remaining_requests?: number | null

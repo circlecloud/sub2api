@@ -1220,6 +1220,7 @@ func TestOpenAIGatewayService_OAuthPassthrough_ResponseHeadersAllowXCodex(t *tes
 		}, "\n"))),
 	}
 	upstream := &httpUpstreamRecorder{resp: resp}
+	repo := &snapshotUpdateAccountRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{{ID: 123, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Credentials: map[string]any{"access_token": "oauth-token", "chatgpt_account_id": "chatgpt-acc"}}}}, updateExtraCalls: make(chan map[string]any, 1)}
 
 	svc := &OpenAIGatewayService{
 		accountRepo:           repo,

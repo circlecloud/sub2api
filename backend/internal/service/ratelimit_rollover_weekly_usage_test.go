@@ -50,7 +50,10 @@ func TestUpdateSessionWindow_RolloverKeepsCurrentWeeklyReadings(t *testing.T) {
 	newRateLimitServiceForTest(repo).UpdateSessionWindow(context.Background(), account, headers)
 
 	require.Len(t, repo.updateExtraCalls, 2, "rollover clear, then the new sample")
-	require.Equal(t, map[string]any{"session_window_utilization": nil}, repo.updateExtraCalls[0].Updates)
+	require.Equal(t, map[string]any{
+		"session_window_utilization": nil,
+		"passive_usage_5h_sample":    nil,
+	}, repo.updateExtraCalls[0].Updates)
 
 	merged := applyExtraCalls(extra, repo.updateExtraCalls)
 	require.Equal(t, 0.05, merged["session_window_utilization"])
@@ -58,6 +61,9 @@ func TestUpdateSessionWindow_RolloverKeepsCurrentWeeklyReadings(t *testing.T) {
 	require.Equal(t, 1.0, merged["passive_usage_7d_oi_utilization"], "7d F reading must survive a non-Fable rollover")
 	require.Equal(t, json.Number(strconv.FormatInt(weeklyReset, 10)), merged["passive_usage_7d_oi_reset"])
 	require.NotNil(t, merged["passive_usage_sampled_at"])
+	fiveHour := anthropicPassiveSample(merged, "5h", 300, time.Now())
+	require.NotNil(t, fiveHour, "the new window must replace its prediction sample")
+	require.Equal(t, 5.0, fiveHour.Utilization)
 
 	fable := buildPassiveUsageWindow(merged, "passive_usage_7d_oi_utilization", "passive_usage_7d_oi_reset")
 	require.NotNil(t, fable)
@@ -105,6 +111,8 @@ func TestRolloverPassiveUsageClears(t *testing.T) {
 			updates := rolloverPassiveUsageClears(tc.extra, now)
 			require.Contains(t, updates, "session_window_utilization")
 			require.Nil(t, updates["session_window_utilization"])
+			require.Contains(t, updates, "passive_usage_5h_sample")
+			require.Nil(t, updates["passive_usage_5h_sample"])
 			for _, key := range tc.cleared {
 				value, present := updates[key]
 				require.True(t, present, key)

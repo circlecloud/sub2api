@@ -5,6 +5,8 @@ package repository
 import (
 	"context"
 	"fmt"
+	"io"
+	"net/http"
 	"sync"
 	"testing"
 	"time"
@@ -15,6 +17,7 @@ import (
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/imroc/req/v3"
 	"github.com/lib/pq"
 	"github.com/stretchr/testify/require"
 )
@@ -187,6 +190,78 @@ func TestExcelShadowIntegrationCoexistAndBatchDelete(t *testing.T) {
 	requireExcelIntegrationNoOrphans(t, ctx, f.parent.ID)
 }
 
+func TestWebExcelShadowIntegrationSnapshots(t *testing.T) {
+	ctx := context.Background()
+	f := newExcelIntegrationFixture(t)
+	const accessToken = "fixture-web-access-token"
+	const workspaceID = "fixture-web-workspace"
+	credentials := map[string]any{"session": service.OpenAILoginSessionCredential{
+		AccessToken:      accessToken,
+		ChatGPTAccountID: workspaceID,
+		ExpiresAt:        time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+	}}
+	f.parent.Type = service.AccountTypeWeb
+	f.parent.Credentials = credentials
+	require.NoError(t, f.repo.Update(ctx, f.parent))
+	excel := f.shadow(service.UpstreamProtocolExcel)
+	require.NoError(t, f.repo.CreateShadowWithAccountGroups(ctx, f.parent.ID, excel, nil))
+	require.NoError(t, f.repo.UpdateExtra(ctx, f.parent.ID, map[string]any{"web_usage": 42, "codex_7d_used_percent": 99, "openai_oauth_codex_7d_used_percent": 99}))
+
+	transport := newInProcessTransport(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, http.MethodGet, r.Method)
+		require.Equal(t, "Bearer "+accessToken, r.Header.Get("Authorization"))
+		require.Equal(t, workspaceID, r.Header.Get("ChatGPT-Account-ID"))
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/backend-api/wham/usage":
+			_, _ = io.WriteString(w, `{"rate_limit":{"allowed":true,"primary_window":null,"secondary_window":{"used_percent":25,"limit_window_seconds":604800,"reset_after_seconds":518400}},"credits":{"has_credits":true,"balance":"42.75"}}`)
+		case "/backend-api/wham/rate-limit-reset-credits":
+			_, _ = io.WriteString(w, `{"available_count":0}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}, nil)
+	quota := service.NewOpenAIQuotaService(f.repo, nil, service.NewOpenAITokenProvider(f.repo, nil, nil), func(string) (*req.Client, error) {
+		return newTestReqClient(transport), nil
+	})
+	usage, err := quota.QueryUsage(ctx, excel.ID)
+	require.NoError(t, err)
+
+	// A successful observation cannot be cached if the parent's credentials disappear before the write.
+	require.NoError(t, f.repo.UpdateCredentials(ctx, f.parent.ID, nil))
+	err = quota.CacheCreditsSnapshot(ctx, excel.ID, usage)
+	require.Equal(t, "OPENAI_QUOTA_SHADOW_RESOLVE_FAILED", infraerrors.Reason(err))
+	require.ErrorContains(t, err, "excel_parent_credential_unusable")
+	parent, err := f.repo.GetByID(ctx, f.parent.ID)
+	require.NoError(t, err)
+	require.EqualValues(t, 99, parent.Extra["codex_7d_used_percent"])
+	require.NotContains(t, parent.Extra, "codex_credits_snapshot")
+
+	require.NoError(t, f.repo.UpdateCredentials(ctx, f.parent.ID, credentials))
+	require.NoError(t, quota.CacheCreditsSnapshot(ctx, excel.ID, usage))
+	parent, err = f.repo.GetByID(ctx, f.parent.ID)
+	require.NoError(t, err)
+	require.Equal(t, service.AccountTypeWeb, parent.Type)
+	require.EqualValues(t, 42, parent.Extra["web_usage"])
+	require.EqualValues(t, 25, parent.Extra["codex_7d_used_percent"])
+	require.EqualValues(t, 99, parent.Extra["openai_oauth_codex_7d_used_percent"])
+	require.Equal(t, time.Unix(usage.FetchedAt, 0).UTC().Format(time.RFC3339), parent.Extra["codex_usage_complete_at"])
+	require.Equal(t, map[string]any{
+		"credits":               map[string]any{"has_credits": true, "unlimited": false, "balance": "42.75"},
+		"fetched_at":            float64(usage.FetchedAt),
+		"observed_at_unix_nano": usage.ObservedAtUnixNano,
+	}, parent.Extra["codex_credits_snapshot"])
+	child, err := f.repo.GetByID(ctx, excel.ID)
+	require.NoError(t, err)
+	require.NotContains(t, child.Extra, "codex_7d_used_percent")
+	require.NotContains(t, child.Extra, "codex_credits_snapshot")
+	for key := range child.Extra {
+		require.NotContains(t, key, "openai_oauth_")
+	}
+	spark := f.shadow(service.UpstreamProtocolDefault)
+	err = f.repo.CreateShadowWithAccountGroups(ctx, f.parent.ID, spark, nil)
+	require.Equal(t, "SPARK_SHADOW_INVALID_PARENT", infraerrors.Reason(err))
+}
 
 func TestExcelShadowIntegrationParentTypeInterleavings(t *testing.T) {
 	for _, createFirst := range []bool{true, false} {

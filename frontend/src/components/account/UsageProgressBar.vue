@@ -54,7 +54,7 @@
       </span>
 
       <!-- Reset time -->
-      <span v-if="shouldShowResetTime" class="shrink-0 text-[10px] text-gray-400">
+      <span v-if="shouldShowResetTime" data-testid="usage-progress-reset" class="shrink-0 text-[10px] text-gray-400" :title="formatDateTime(resetsAt) || undefined">
         {{ formatResetTime }}
       </span>
     </div>
@@ -76,14 +76,14 @@ const props = withDefaults(
     resetsAt?: string | null
     color: 'indigo' | 'emerald' | 'purple' | 'amber'
     windowStats?: WindowStats | null
-    estimatedTotalCost?: number | null
+    showEmptyStats?: boolean
     showNowWhenIdle?: boolean
     remainingCapacity?: boolean
     /** fixed: 最小宽度居中徽章；auto: 限宽截断左对齐（监控页组合标签） */
     labelWidth?: 'fixed' | 'auto'
     precisePercent?: boolean
   }>(),
-  { labelWidth: 'fixed' }
+  { labelWidth: 'fixed', showEmptyStats: false }
 )
 
 const { t } = useI18n()
@@ -207,6 +207,7 @@ const formatResetTime = computed(() => {
 
   const date = new Date(props.resetsAt)
   const diffMs = date.getTime() - now.value.getTime()
+  if (!Number.isFinite(diffMs)) return '-'
 
   // resetsAt 已过期：utilization>0 说明后端窗口数据还没刷新（active poll 没回写），
   // 显示「待刷新」以区别于真正可用的「现在」。

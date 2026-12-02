@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mount } from '@vue/test-utils'
 import UsageProgressBar from '../UsageProgressBar.vue'
+import { formatDateTime } from '@/utils/format'
 
 vi.mock('vue-i18n', async () => {
   const actual = await vi.importActual<typeof import('vue-i18n')>('vue-i18n')
@@ -44,6 +45,76 @@ describe('UsageProgressBar', () => {
     vi.useRealTimers()
   })
 
+  it.each([undefined, null, { requests: 0, tokens: 0, cost: 0 }, { requests: 0, tokens: 0, cost: 0, user_cost: 0 }])('显式启用时展示空统计 %j，默认保持隐藏', async windowStats => {
+    const wrapper = mount(UsageProgressBar, {
+      props: { label: '5h', utilization: 0, color: 'indigo', windowStats }
+    })
+    const badges = () => wrapper.findAll('[class~="gap-1.5"] > span').map(badge => badge.text())
+    const original = JSON.stringify(windowStats)
+    try {
+      expect(wrapper.props('showEmptyStats')).toBe(false)
+      expect(badges()).toEqual([])
+      await wrapper.setProps({ showEmptyStats: true })
+      expect(badges()).toEqual(['0 req', '0', 'A $0.00', 'U $0.00'])
+      expect(JSON.stringify(windowStats)).toBe(original)
+      expect(wrapper.props('windowStats')).toEqual(windowStats)
+      await wrapper.setProps({ showEmptyStats: false })
+      expect(badges()).toEqual([])
+    } finally { wrapper.unmount() }
+  })
+
+  it.each([false, true])('有效统计保留原始数值 showEmptyStats=%s', async showEmptyStats => {
+    const windowStats = { requests: 9, tokens: 900, cost: 1.23, user_cost: 4.56 }
+    const wrapper = mount(UsageProgressBar, {
+      props: { label: '7d', utilization: 20, color: 'emerald', windowStats, showEmptyStats }
+    })
+    const badges = () => wrapper.findAll('[class~="gap-1.5"] > span').map(badge => badge.text())
+    try {
+      expect(badges()).toEqual(['9 req', '900', 'A $1.23', 'U $4.56'])
+      expect(wrapper.get('.mb-0\\.5').classes()).toEqual(['mb-0.5', 'flex', 'items-center'])
+      expect(wrapper.get('[class~="gap-1.5"]').classes()).toEqual([
+        'flex', 'items-center', 'gap-1.5', 'text-[9px]', 'text-gray-500', 'dark:text-gray-400'
+      ])
+      for (const badge of wrapper.findAll('[class~="gap-1.5"] > span')) {
+        expect(badge.classes()).toEqual(['rounded', 'bg-gray-100', 'px-1.5', 'py-0.5', 'dark:bg-gray-800'])
+      }
+      expect(wrapper.get('span[title="usage.accountBilled"]').text()).toBe('A $1.23')
+      expect(wrapper.get('span[title="usage.userBilled"]').text()).toBe('U $4.56')
+      await wrapper.setProps({ windowStats: { requests: 9, tokens: 900, cost: 1.23 } })
+      expect(badges()).toEqual(['9 req', '900', 'A $1.23', ...(showEmptyStats ? ['U $0.00'] : [])])
+      expect(windowStats.user_cost).toBe(4.56)
+    } finally { wrapper.unmount() }
+  })
+
+  it('倒计时悬停显示本地时区的完整重置时间并随窗口更新', async () => {
+    const resetsAt = '2026-03-24T07:00:00+08:00'
+    const wrapper = mount(UsageProgressBar, {
+      props: { label: '7d', utilization: 12, resetsAt, color: 'emerald' }
+    })
+    const countdown = () => wrapper.get('.gap-1 > span:last-child')
+    try {
+      expect(countdown().text()).toBe('6d 23h')
+      expect(countdown().attributes('title')).toBe(formatDateTime('2026-03-23T23:00:00Z'))
+      await vi.advanceTimersByTimeAsync(60 * 60 * 1000)
+      expect(countdown().text()).toBe('6d 22h')
+      expect(countdown().attributes('title')).toBe(formatDateTime(resetsAt))
+      await wrapper.setProps({ resetsAt: '2026-03-17T03:30:00Z' })
+      expect(countdown().text()).toBe('2h 30m')
+      expect(countdown().attributes('title')).toBe(formatDateTime('2026-03-17T03:30:00Z'))
+    } finally { wrapper.unmount() }
+  })
+
+  it.each([undefined, null, '', 'invalid-date'])('缺失或无效重置时间不显示错误悬停时间：%s', resetsAt => {
+    const wrapper = mount(UsageProgressBar, {
+      props: { label: '7d', utilization: 0, resetsAt, showNowWhenIdle: true, color: 'emerald' }
+    })
+    try {
+      const countdown = wrapper.get('.gap-1 > span:last-child')
+      expect(countdown.attributes('title')).toBeUndefined()
+      expect(countdown.text()).toBe(resetsAt ? '-' : 'usage.resetNow')
+    } finally { wrapper.unmount() }
+  })
+
   it('showNowWhenIdle=true 且利用率为 0 但有未来 resetsAt 时显示倒计时', () => {
     const wrapper = mount(UsageProgressBar, {
       props: {
@@ -73,6 +144,26 @@ describe('UsageProgressBar', () => {
     expect(wrapper.text()).toContain('2h 30m')
     expect(wrapper.text()).not.toContain('usage.resetNow')
     expect(wrapper.text()).not.toContain('usage.resetPending')
+  })
+
+  it.each(['文生图', '更长的中文窗口名称'])('中文标签 %s 保持至少 44px 且可不换行扩容', label => {
+    const wrapper = mount(UsageProgressBar, {
+      props: {
+        label,
+        utilization: 20,
+        resetsAt: '2026-03-17T02:30:00Z',
+        color: 'indigo'
+      }
+    })
+
+    try {
+      const badge = wrapper.get('[data-testid="usage-progress-label"]')
+      expect(badge.text()).toBe(label)
+      expect(badge.classes()).toContain('whitespace-nowrap')
+      expect(badge.classes()).toContain('min-w-[44px]')
+      expect(badge.classes()).not.toContain('w-[44px]')
+      expect(badge.classes()).not.toContain('truncate')
+    } finally { wrapper.unmount() }
   })
 
   it('showNowWhenIdle=false 时保持原有倒计时行为', () => {
@@ -139,19 +230,21 @@ describe('UsageProgressBar', () => {
     expect(wrapper.text()).not.toContain('usage.resetPending')
   })
 
-  it('剩余容量模式在 100% 时显示满格绿色', () => {
+  it.each([[100, 'green'], [50, 'amber'], [20, 'red']] as const)('剩余容量 %s%% 保持 %s 配色和填充比例', (utilization, color) => {
     const wrapper = mount(UsageProgressBar, {
       props: {
         label: 'Req',
-        utilization: 100,
+        utilization,
         remainingCapacity: true,
         color: 'indigo'
       }
     })
 
-    expect(wrapper.text()).toContain('100%')
-    expect(wrapper.get('.h-1\\.5 > div').attributes('style')).toContain('width: 100%')
-    expect(wrapper.get('.h-1\\.5 > div').classes()).toContain('bg-green-500')
+    try {
+      expect(wrapper.text()).toContain(`${utilization}%`)
+      expect(wrapper.get('.h-1\\.5 > div').attributes('style')).toContain(`width: ${utilization}%`)
+      expect(wrapper.get('.h-1\\.5 > div').classes()).toContain(`bg-${color}-500`)
+    } finally { wrapper.unmount() }
   })
 
   it('剩余容量模式在低量和耗尽时缩短并变红', async () => {
@@ -208,9 +301,14 @@ describe('UsageProgressBar', () => {
     expect(mountAt(90).get('.h-1\\.5 + span').classes()).toContain('text-red-600')
   })
 
-  it('labelWidth 默认 fixed：标签保持最小宽度且不换行，百分比列不变', () => {
+  it.each([
+    ['5h', 'indigo'],
+    ['7d', 'emerald'],
+    ['7d S', 'purple'],
+    ['Claude', 'amber']
+  ] as const)('固定标签 %s 保持原 %s 配色、至少 44px 标签、64px 轨道与 32px 百分比', (label, color) => {
     const wrapper = mount(UsageProgressBar, {
-      props: { label: '5h', utilization: 30, color: 'indigo' }
+      props: { label, utilization: 30, color }
     })
 
     const label = wrapper.get('.gap-1 > span')
@@ -236,14 +334,18 @@ describe('UsageProgressBar', () => {
 
     const label = wrapper.get('.gap-1 > span')
     expect(label.text()).toBe('Pro/7 天')
-    expect(label.classes()).toContain('max-w-[72px]')
-    expect(label.classes()).toContain('truncate')
-    expect(label.classes()).toContain('text-left')
-    expect(label.classes()).not.toContain('w-[32px]')
+    expect(label.classes()).toEqual([
+      'max-w-[72px]', 'shrink-0', 'truncate', 'rounded', 'px-1', 'text-left', 'text-[10px]', 'font-medium',
+      'bg-purple-100', 'text-purple-700', 'dark:bg-purple-900/40', 'dark:text-purple-300'
+    ])
+    expect(label.classes()).not.toContain('w-[44px]')
+    expect(label.classes()).not.toContain('min-w-[44px]')
     expect(label.classes()).not.toContain('text-center')
+    expect(wrapper.get('.h-1\\.5').classes()).toContain('w-16')
 
     const percent = wrapper.get('.h-1\\.5 + span')
     expect(percent.classes()).toContain('w-[32px]')
     expect(percent.classes()).toContain('text-right')
+    wrapper.unmount()
   })
 })

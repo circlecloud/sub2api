@@ -9,6 +9,8 @@ import (
 	"io"
 	"log"
 	"log/slog"
+	"math"
+	"math/big"
 	"math/rand/v2"
 	"net/http"
 	"sort"
@@ -121,15 +123,14 @@ type apiUsageCache struct {
 
 // windowStatsCache 缓存从本地数据库查询的窗口统计（requests, tokens, cost）
 type windowStatsCache struct {
-	stats     *WindowStats
-	timestamp time.Time
-	startTime time.Time
+	windows map[string]quotaWindowStatsCache
 }
 
-// Separate quota windows while keeping at most two cached entries per account.
-type windowStatsCacheKey struct {
-	accountID int64
-	duration  time.Duration
+type quotaWindowStatsCache struct {
+	stats                     *WindowStats
+	start, resetAt, timestamp time.Time
+	// Rolling fallback windows reuse their first query until the one-minute TTL.
+	rolling bool
 }
 
 // antigravityUsageCache 缓存 Antigravity 额度数据
@@ -172,7 +173,7 @@ type openAIProbeFailure struct {
 // UsageCache 封装账户使用量相关的缓存
 type UsageCache struct {
 	apiCache          sync.Map           // accountID -> *apiUsageCache
-	windowStatsCache  sync.Map           // windowStatsCacheKey -> *windowStatsCache
+	windowStatsCache  sync.Map           // accountID -> *windowStatsCache（按 scope 隔离窗口）
 	antigravityCache  sync.Map           // accountID -> *antigravityUsageCache
 	apiFlight         singleflight.Group // 防止同一账号的并发请求击穿缓存（Anthropic）
 	antigravityFlight singleflight.Group // 防止同一 Antigravity 账号的并发请求击穿缓存
@@ -209,15 +210,33 @@ type WindowStats struct {
 	UpstreamErrors *int64 `json:"upstream_errors,omitempty"`
 }
 
+// UsagePrediction exposes server-calculated capacity and the latest recorded resets.
+type UsagePrediction struct {
+	currentResetPending bool
+	Current             *QuotaPredictionSnapshot `json:"current"`
+	RecentResets        []QuotaPredictionReset   `json:"recent_resets"`
+	CurrentStart        time.Time                `json:"current_start"`
+	CurrentEnd          time.Time                `json:"current_end"`
+}
+
 // UsageProgress 使用量进度
 type UsageProgress struct {
-	Utilization        float64      `json:"utilization"`                   // 使用率百分比 (0-100+，100表示100%)
-	UtilizationUnknown bool         `json:"utilization_unknown,omitempty"` // 仅有本地统计，上游使用率未知
-	ResetsAt           *time.Time   `json:"resets_at"`                     // 重置时间
-	RemainingSeconds   int          `json:"remaining_seconds"`             // 距重置剩余秒数
-	WindowStats        *WindowStats `json:"window_stats,omitempty"`        // 窗口期统计（从窗口开始到当前的使用量）
-	UsedRequests       int64        `json:"used_requests,omitempty"`
-	LimitRequests      int64        `json:"limit_requests,omitempty"`
+	// Relative countdowns have only second precision; explicit reset times stay exact.
+	resetAtRelative      bool
+	UtilizationSampledAt *time.Time `json:"utilization_sampled_at,omitempty"`
+	// Only absolute provider boundaries may anchor local quota statistics.
+	resetTrusted bool
+	// Nil means legacy/unspecified; zero explicitly marks invalid window metadata.
+	WindowMinutes      *int             `json:"window_minutes,omitempty"`
+	Prediction         *UsagePrediction `json:"prediction,omitempty"`
+	Utilization        float64          `json:"utilization"`                   // 使用率百分比 (0-100+，100表示100%)
+	UtilizationUnknown bool             `json:"utilization_unknown,omitempty"` // 仅有本地统计，上游使用率未知
+	ResetsAt           *time.Time       `json:"resets_at"`                     // 重置时间
+	RemainingSeconds   int              `json:"remaining_seconds"`             // 距重置剩余秒数
+	WindowStats        *WindowStats     `json:"window_stats,omitempty"`        // 窗口期统计（从窗口开始到当前的使用量）
+	UsedRequests       int64            `json:"used_requests,omitempty"`
+	LimitRequests      int64            `json:"limit_requests,omitempty"`
+	RemainingRequests  *float64         `json:"remaining_requests,omitempty"`
 }
 
 // AntigravityQuotaGroup is a group of Antigravity models that share their quota windows.
@@ -357,7 +376,10 @@ type ClaudeUsageWindow struct {
 
 // ClaudeUsageResponse Anthropic API返回的usage结构
 type ClaudeUsageResponse struct {
-	FiveHour struct {
+	sampledAt                  time.Time
+	fiveHourUtilizationMissing bool
+	sevenDayUtilizationMissing bool
+	FiveHour                   struct {
 		Utilization float64 `json:"utilization"`
 		ResetsAt    string  `json:"resets_at"`
 	} `json:"five_hour"`
@@ -440,6 +462,7 @@ func NewAccountUsageService(
 ) *AccountUsageService {
 	var grokQuotaService *GrokQuotaService
 	var openAIQuotaService *OpenAIQuotaService
+	var quotaPredictionService *QuotaPredictionService
 	var kiroUsageFetcher KiroUsageFetcher
 	var kiroTokenProvider *KiroTokenProvider
 	var cache *UsageCache
@@ -455,6 +478,8 @@ func NewAccountUsageService(
 			grokQuotaService = value
 		case *OpenAIQuotaService:
 			openAIQuotaService = value
+		case *QuotaPredictionService:
+			quotaPredictionService = value
 		case KiroUsageFetcher:
 			kiroUsageFetcher = value
 		case *KiroTokenProvider:
@@ -606,7 +631,7 @@ func (s *AccountUsageService) getUsageForAccount(ctx context.Context, account *A
 					return nil, cache.err
 				}
 				if cache.response != nil && age < apiCacheTTL {
-					apiResp = cache.response
+					apiResp = cachedClaudeUsageResponse(cache)
 				}
 			}
 		}
@@ -632,7 +657,7 @@ func (s *AccountUsageService) getUsageForAccount(ctx context.Context, account *A
 							return nil, cache.err
 						}
 						if cache.response != nil && age < apiCacheTTL {
-							return cache.response, nil
+							return cachedClaudeUsageResponse(cache), nil
 						}
 					}
 				}
@@ -644,6 +669,10 @@ func (s *AccountUsageService) getUsageForAccount(ctx context.Context, account *A
 						timestamp: time.Now(),
 					})
 					return nil, fetchErr
+				}
+				// Preserve the provider observation time across cache hits and singleflight.
+				if resp != nil {
+					resp.sampledAt = time.Now().UTC()
 				}
 				// 缓存成功响应
 				s.cache.apiCache.Store(accountID, &apiUsageCache{
@@ -705,6 +734,9 @@ func (s *AccountUsageService) GetUsage(ctx context.Context, accountID int64, for
 		return nil, fmt.Errorf("get account failed: %w", err)
 	}
 
+	if account.Status != "" && account.Status != StatusActive {
+		return s.getCachedUsageForAccount(ctx, account)
+	}
 	return s.getUsageForAccount(ctx, account, forceProbe)
 }
 
@@ -800,6 +832,93 @@ func (s *AccountUsageService) buildOpenAIResourceUsage(ctx context.Context, acco
 	return usage
 }
 
+// getCachedUsageForAccount 只读取既有缓存/被动快照，不探测上游，也不清除账号异常。
+// 缓存未命中时保留未知状态，不生成不存在的 Excel 额度窗口。
+func (s *AccountUsageService) getCachedUsageForAccount(ctx context.Context, account *Account) (*UsageInfo, error) {
+	if err := scopedAccountAccess(ctx, s.accountRepo, account, "accounts.usage.read", true); err != nil {
+		return nil, err
+	}
+	if account.IsOpenAISiwc() {
+		return buildUnsupportedUsageInfo(ErrOpenAISiwcInferenceUnavailable.Error()), nil
+	}
+	if account.IsBasispointsExcelShadow() {
+		parent, err := resolveCredentialAccount(ctx, s.accountRepo, account)
+		if err != nil {
+			return nil, err
+		}
+		return s.buildOpenAIResourceUsage(ctx, parent), nil
+	}
+	if account.IsFireFlyAdobe() {
+		return s.fireFlyAdobeCredits.Get(ctx, account, false, false), nil
+	}
+	now := time.Now()
+	empty := &UsageInfo{UpdatedAt: &now}
+	if IsOpenAIWebAccount(account) {
+		if account.ChatGPTFreeInitUpdatedAt() == nil {
+			updates, _ := s.loadOpenAIWebInitialUsage(account.ID)
+			account = accountWithExtraUpdates(account, updates)
+		}
+		usage := s.buildChatGPTFreeLoginUsage(account)
+		codex := s.buildOpenAIResourceUsage(ctx, account)
+		usage.FiveHour, usage.SevenDay = codex.FiveHour, codex.SevenDay
+		usage.UpdateMethod = codex.UpdateMethod
+		usage.OpenAICreditsSnapshot = codex.OpenAICreditsSnapshot
+		return usage, nil
+	}
+	if account.Platform == PlatformOpenAI && account.Type == AccountTypeOAuth {
+		empty.Source = "passive"
+		applyExtraToUsage(empty, account.Extra, now)
+		s.addOpenAIWindowStats(ctx, account, empty, now)
+		if s.quotaPredictionService != nil {
+			prediction := s.quotaPredictionService.Read(ctx, account, now, false)
+			attachOpenAIQuotaPrediction(empty, prediction)
+		}
+		return empty, nil
+	}
+	if account.Platform == PlatformAntigravity && s.cache != nil {
+		if cached, ok := s.cache.antigravityCache.Load(account.ID); ok {
+			if entry, ok := cached.(*antigravityUsageCache); ok && entry.usageInfo != nil && time.Since(entry.timestamp) < antigravityCacheTTL(entry.usageInfo) {
+				return s.antigravityUsageWithPrediction(ctx, account, entry.usageInfo, now, false), nil
+			}
+		}
+	}
+	if supportsAnthropicPassiveUsage(account) {
+		if s.cache != nil {
+			if cached, ok := s.cache.apiCache.Load(account.ID); ok {
+				if entry, ok := cached.(*apiUsageCache); ok && entry.response != nil && time.Since(entry.timestamp) < apiCacheTTL {
+					usage := s.buildUsageInfo(cachedClaudeUsageResponse(entry), &entry.timestamp)
+					s.addWindowStats(ctx, account, usage)
+					return usage, nil
+				}
+			}
+		}
+		return s.getPassiveUsageForAccount(ctx, account)
+	}
+	if account.Platform == PlatformGrok && s.grokQuotaFetcher != nil {
+		usage := s.grokQuotaFetcher.BuildUsageInfo(account)
+		if usage.GrokBilling != nil || usage.GrokRequestQuota != nil || usage.GrokTokenQuota != nil {
+			return usage, nil
+		}
+		return empty, nil
+	}
+	if account.Platform == PlatformKiro {
+		if _, ok := account.Extra["kiro_credit_used"]; ok {
+			empty.KiroCredit = &kiro.KiroCreditUsage{
+				Used:              parseExtraFloat64(account.Extra["kiro_credit_used"]),
+				Limit:             parseExtraFloat64(account.Extra["kiro_credit_limit"]),
+				Remaining:         parseExtraFloat64(account.Extra["kiro_credit_remaining"]),
+				Utilization:       parseExtraFloat64(account.Extra["kiro_credit_utilization"]),
+				SubscriptionTitle: account.GetExtraString("kiro_subscription_title"),
+				OverageStatus:     account.GetExtraString("kiro_overage_status"),
+			}
+			if resetAt, err := time.Parse(time.RFC3339, account.GetExtraString("kiro_credit_resets_at")); err == nil {
+				empty.KiroCredit.ResetsAt = &resetAt
+			}
+		}
+	}
+	return empty, nil
+}
+
 // GetUsageForAccount 已加载账号的使用量直通入口（配额监控 fetcher 复用，
 // 避免缓存未命中时账号被加载两次——每次 GetByID 含 proxies/groups 联查）。
 func (s *AccountUsageService) GetUsageForAccount(ctx context.Context, account *Account, force ...bool) (*UsageInfo, error) {
@@ -809,6 +928,7 @@ func (s *AccountUsageService) GetUsageForAccount(ctx context.Context, account *A
 
 // GetUsageBatch 批量获取账号使用量。
 // Anthropic OAuth/SetupToken 统一走 passive 链路，其他账号复用现有主动查询逻辑。
+// 关闭调度不影响查询；非 active 账号仅返回缓存，不探测上游。
 // 单个账号失败不会中断整批请求，错误会按账号返回。
 func (s *AccountUsageService) GetUsageBatch(ctx context.Context, accountIDs []int64, force bool) (map[int64]*UsageInfo, map[int64]string, error) {
 	if adminaccess.RestrictedFromContext(ctx) != nil {
@@ -879,7 +999,9 @@ func (s *AccountUsageService) GetUsageBatch(ctx context.Context, accountIDs []in
 		g.Go(func() error {
 			var usage *UsageInfo
 			var usageErr error
-			if supportsAnthropicPassiveUsage(account) {
+			if account.Status != "" && account.Status != StatusActive {
+				usage, usageErr = s.getCachedUsageForAccount(gctx, account)
+			} else if supportsAnthropicPassiveUsage(account) {
 				usage, usageErr = s.getPassiveUsageForAccount(gctx, account)
 			} else {
 				usage, usageErr = s.getUsageForAccount(gctx, account, force)
@@ -953,6 +1075,7 @@ func (s *AccountUsageService) getPassiveUsageForAccount(ctx context.Context, acc
 	// 构建 7d Fable 窗口（从被动采样的 7d_oi 响应头数据）
 	info.SevenDayFable = buildPassiveUsageWindow(account.Extra, "passive_usage_7d_oi_utilization", "passive_usage_7d_oi_reset")
 
+	applyAnthropicPassiveSamples(info, account.Extra, time.Now())
 	// 添加窗口统计
 	s.addWindowStats(ctx, account, info)
 	if account.IsSyntheticUITest() {
@@ -1001,6 +1124,7 @@ func buildPassiveUsageWindow(extra map[string]any, utilKey, resetKey string) *Us
 		Utilization:      util * 100,
 		ResetsAt:         resetAt,
 		RemainingSeconds: remaining,
+		resetTrusted:     resetAt != nil,
 	}
 }
 
@@ -1033,8 +1157,14 @@ func (s *AccountUsageService) syncActiveToPassive(ctx context.Context, account *
 		}
 	}
 
+	writeAnthropicSampleExtra(extraUpdates, "5h", usage.FiveHour)
+	writeAnthropicSampleExtra(extraUpdates, "7d", usage.SevenDay)
 	if len(extraUpdates) > 0 {
-		extraUpdates["passive_usage_sampled_at"] = time.Now().UTC().Format(time.RFC3339)
+		updatedAt := time.Now().UTC()
+		if usage.UpdatedAt != nil {
+			updatedAt = *usage.UpdatedAt
+		}
+		extraUpdates["passive_usage_sampled_at"] = updatedAt.UTC().Format(time.RFC3339Nano)
 		if err := s.accountRepo.UpdateExtra(ctx, accountID, extraUpdates); err != nil {
 			slog.Warn("sync_active_to_passive_failed", "account_id", accountID, "error", err)
 		}
@@ -1064,8 +1194,12 @@ func (s *AccountUsageService) getOpenAIUsage(ctx context.Context, account *Accou
 		return usage, nil
 	}
 	restricted := adminaccess.RestrictedFromContext(ctx) != nil
+	// Fresh WHAM observations project rate limits in the probe; cached snapshots
+	// only feed display/statistics and preserve the account's recovered state.
 	defer func() {
 		enrichUsageWithAccountError(usage, account)
+		s.addOpenAIWindowStats(ctx, account, usage, time.Now())
+		s.addOpenAIUsagePrediction(ctx, account, usage, time.Now(), forceRefresh)
 	}()
 
 	applyExtraToUsage(usage, account.Extra, now)
@@ -1087,6 +1221,7 @@ func (s *AccountUsageService) getOpenAIUsage(ctx context.Context, account *Accou
 		for key, value := range updates {
 			localUpdates[key] = value
 		}
+		markOpenAIQuotaPredictionSample(localUpdates)
 		mergeAccountExtra(account, localUpdates)
 		if s.accountRepo != nil {
 			if current, err := s.accountRepo.GetByID(ctx, account.ID); err == nil && current != nil {
@@ -1102,6 +1237,15 @@ func (s *AccountUsageService) getOpenAIUsage(ctx context.Context, account *Accou
 		}
 	}
 
+	usedCurrentSnapshot := false
+	useCurrentSnapshot := func(current *Account) {
+		// Rejected observations remain read-only. Display the accepted current
+		// snapshot without mutating the account captured by the caller.
+		account = current
+		usedCurrentSnapshot = true
+		applyExtraToUsage(usage, current.Extra, time.Now())
+	}
+
 	refreshShadowSnapshot := func() bool {
 		if !account.IsSparkShadow() || s.openAIQuotaService == nil {
 			return false
@@ -1115,6 +1259,8 @@ func (s *AccountUsageService) getOpenAIUsage(ctx context.Context, account *Accou
 			return true
 		}
 		if updates := buildCodexSparkWindowExtraUpdates(quotaUsage, now); hasOpenAIQuotaObservation(updates) {
+			s.persistOpenAICodexProbeSnapshotContext(ctx, account.ID, updates)
+			applySnapshot(updates)
 			if account.ParentAccountID != nil {
 				notifyOpenAIAutoReset(*account.ParentAccountID)
 			}
@@ -1203,22 +1349,46 @@ func (s *AccountUsageService) getOpenAIUsage(ctx context.Context, account *Accou
 		usage.Error = "Unable to refresh OpenAI quota; displayed values may be from an earlier observation"
 	}
 
-	if stats, err := s.usageLogRepo.GetAccountWindowStats(ctx, account.ID, codexWindowStatsStart(usage.FiveHour, 5*time.Hour, now)); err == nil {
-		if usage.FiveHour == nil {
+	if s.usageLogRepo != nil {
+		// Legacy missing windows remain unknown; explicit WHAM absence stays nil.
+		// The deferred statistics helper applies the actual quota-cycle metadata.
+		if _, observed := account.Extra["codex_5h_used_percent"]; usage.FiveHour == nil && !observed {
 			usage.FiveHour = &UsageProgress{UtilizationUnknown: true}
 		}
-		usage.FiveHour.WindowStats = windowStatsFromAccountStats(stats)
-	}
-
-	if stats, err := s.usageLogRepo.GetAccountWindowStats(ctx, account.ID, codexWindowStatsStart(usage.SevenDay, 7*24*time.Hour, now)); err == nil {
-		if usage.SevenDay == nil {
+		if _, observed := account.Extra["codex_7d_used_percent"]; usage.SevenDay == nil && !observed {
 			usage.SevenDay = &UsageProgress{UtilizationUnknown: true}
 		}
-		usage.SevenDay.WindowStats = windowStatsFromAccountStats(stats)
 	}
 
 	enrichUsageWithAccountError(usage, account)
 	return usage, nil
+}
+
+// addOpenAIWindowStats is read-only and uses the actual quota cycle length.
+func (s *AccountUsageService) addOpenAIWindowStats(ctx context.Context, account *Account, usage *UsageInfo, now time.Time) {
+	if s.usageLogRepo == nil || account == nil || usage == nil {
+		return
+	}
+	for _, window := range []struct {
+		progress **UsageProgress
+		fallback time.Duration
+	}{
+		{&usage.FiveHour, 5 * time.Hour},
+		{&usage.SevenDay, usagePredictionWindow},
+	} {
+		if *window.progress == nil {
+			continue
+		}
+		progress := *window.progress
+		progress.WindowStats = nil
+		if _, valid := codexWindowDuration(progress, window.fallback); !valid {
+			continue
+		}
+		if stats, err := s.usageLogRepo.GetAccountWindowStats(ctx, account.ID, codexWindowStatsStart(progress, window.fallback, now)); err == nil {
+			progress.WindowStats = windowStatsFromAccountStats(stats)
+		}
+	}
+
 }
 
 func shouldRefreshOpenAICodexSnapshot(account *Account, usage *UsageInfo, now time.Time) bool {
@@ -1229,7 +1399,17 @@ func shouldRefreshOpenAICodexSnapshot(account *Account, usage *UsageInfo, now ti
 		return true
 	}
 	if usage.FiveHour == nil || usage.SevenDay == nil {
-		return true
+		// Legacy/partial snapshots cannot prove that a missing window is absent.
+		// All-unknown snapshots still need discovery, even with a timestamp.
+		completeAt, err := parseTime(fmt.Sprint(account.Extra["codex_usage_complete_at"]))
+		if (usage.FiveHour == nil && usage.SevenDay == nil) || err != nil || completeAt.After(now) || now.Sub(completeAt) >= openAIProbeCacheTTL {
+			return true
+		}
+	}
+	for _, progress := range []*UsageProgress{usage.FiveHour, usage.SevenDay} {
+		if progress != nil && progress.ResetsAt != nil && !now.Before(*progress.ResetsAt) {
+			return true
+		}
 	}
 	if account.IsRateLimited() {
 		return true
@@ -1815,6 +1995,8 @@ func applyExtraToUsage(usage *UsageInfo, extra map[string]any, now time.Time) {
 			usage.OpenAICreditsSnapshot = &snapshot
 		}
 	}
+	usage.FiveHour = buildCodexUsageProgressFromExtra(extra, "5h", now)
+	usage.SevenDay = buildCodexUsageProgressFromExtra(extra, "7d", now)
 }
 
 // errorCodeQuotaRefreshFailed 标记 OpenAI OAuth 额度主动刷新失败：返回值仍是上次
@@ -2324,61 +2506,7 @@ func enrichUsageWithAccountError(info *UsageInfo, account *Account) {
 // addWindowStats 为 usage 数据添加窗口期统计
 // 使用独立缓存（1 分钟），与 API 缓存分离
 func (s *AccountUsageService) addWindowStats(ctx context.Context, account *Account, usage *UsageInfo) {
-	if s.usageLogRepo == nil || usage == nil {
-		return
-	}
-
-	now := time.Now()
-	for _, window := range []struct {
-		progress *UsageProgress
-		duration time.Duration
-	}{
-		{usage.FiveHour, 5 * time.Hour},
-		{usage.SevenDay, 7 * 24 * time.Hour},
-	} {
-		if window.progress == nil {
-			continue
-		}
-
-		startTime := account.GetCurrentWindowStartTime()
-		if supportsAnthropicPassiveUsage(account) {
-			// Only pair local costs with a known, current upstream quota window.
-			// A rolling lookback or expired sample would produce a misleading estimate.
-			if window.progress.ResetsAt == nil || !now.Before(*window.progress.ResetsAt) {
-				continue
-			}
-			startTime = window.progress.ResetsAt.Add(-window.duration)
-			if startTime.After(now) {
-				continue
-			}
-		} else if window.duration != 5*time.Hour {
-			continue
-		}
-
-		key := windowStatsCacheKey{accountID: account.ID, duration: window.duration}
-		if cached, ok := s.cache.windowStatsCache.Load(key); ok {
-			if cache, ok := cached.(*windowStatsCache); ok && cache.startTime.Equal(startTime) && now.Sub(cache.timestamp) < windowStatsCacheTTL {
-				window.progress.WindowStats = cache.stats
-				continue
-			}
-		}
-
-		stats, err := s.usageLogRepo.GetAccountWindowStats(ctx, account.ID, startTime)
-		if err != nil {
-			log.Printf("Failed to get window stats for account %d: %v", account.ID, err)
-			continue
-		}
-		if stats == nil {
-			continue
-		}
-		windowStats := windowStatsFromAccountStats(stats)
-		window.progress.WindowStats = windowStats
-		s.cache.windowStatsCache.Store(key, &windowStatsCache{
-			stats:     windowStats,
-			timestamp: now,
-			startTime: startTime,
-		})
-	}
+	s.addAnthropicWindowUsage(ctx, account, usage, time.Now())
 }
 
 // GetTodayStats 获取账号今日统计
@@ -2583,13 +2711,19 @@ func buildCodexUsageProgressFromExtra(extra map[string]any, window string, now t
 	}
 
 	usedRaw, ok := extra[usedPercentKey]
-	if !ok {
+	if !ok || usedRaw == nil {
 		return nil
 	}
 
-	progress := &UsageProgress{Utilization: parseExtraFloat64(usedRaw)}
+	percent, valid := parseCodexSnapshotPercent(usedRaw)
+	if !valid || !validQuotaPercent(percent) {
+		return nil
+	}
+	progress := &UsageProgress{Utilization: percent, WindowMinutes: codexWindowMinutes(extra, window)}
 	if resetAtRaw, ok := extra[resetAtKey]; ok {
 		if resetAt, err := parseTime(fmt.Sprint(resetAtRaw)); err == nil {
+			// A countdown field alone cannot identify a synthesized absolute reset.
+			progress.resetAtRelative, _ = extra[resetAtKey+"_relative"].(bool)
 			progress.ResetsAt = &resetAt
 			progress.RemainingSeconds = int(time.Until(resetAt).Seconds())
 			if progress.RemainingSeconds < 0 {
@@ -2598,14 +2732,15 @@ func buildCodexUsageProgressFromExtra(extra map[string]any, window string, now t
 		}
 	}
 	if progress.ResetsAt == nil {
-		if resetAfterSeconds := parseExtraInt(extra[resetAfterKey]); resetAfterSeconds > 0 {
+		if resetAfterSeconds, valid := positiveCodexInteger(extra[resetAfterKey], int64(math.MaxInt64/time.Second)); valid {
 			base := now
 			if updatedAtRaw, ok := extra["codex_usage_updated_at"]; ok {
 				if updatedAt, err := parseTime(fmt.Sprint(updatedAtRaw)); err == nil {
 					base = updatedAt
 				}
 			}
-			resetAt := base.Add(time.Duration(resetAfterSeconds) * time.Second)
+			resetAt := base.Truncate(time.Second).Add(time.Duration(resetAfterSeconds) * time.Second)
+			progress.resetAtRelative = true
 			progress.ResetsAt = &resetAt
 			progress.RemainingSeconds = int(time.Until(resetAt).Seconds())
 			if progress.RemainingSeconds < 0 {
@@ -2622,11 +2757,129 @@ func buildCodexUsageProgressFromExtra(extra map[string]any, window string, now t
 	return progress
 }
 
-func codexWindowStatsStart(progress *UsageProgress, fallbackWindow time.Duration, now time.Time) time.Time {
-	if progress != nil && progress.ResetsAt != nil && now.Before(*progress.ResetsAt) {
-		return progress.ResetsAt.Add(-fallbackWindow)
+const usagePredictionWindow = 7 * 24 * time.Hour // Legacy long-window default.
+
+// Bound before converting or multiplying: time.Duration silently wraps on overflow.
+func positiveCodexInteger(raw any, max int64) (int64, bool) {
+	switch raw.(type) {
+	case string, json.Number, float64, float32, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
+	default:
+		return 0, false
 	}
-	return now.Add(-fallbackWindow)
+	value, err := strconv.ParseFloat(strings.TrimSpace(fmt.Sprint(raw)), 64)
+	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || value <= 0 || value > float64(max) || math.Trunc(value) != value {
+		return 0, false
+	}
+	// Parse the original decimal as well: a fractional string must not become
+	// an integer merely because float64 rounded it at a large magnitude.
+	exact, ok := new(big.Rat).SetString(strings.TrimSpace(fmt.Sprint(raw)))
+	if !ok || !exact.IsInt() || !exact.Num().IsInt64() {
+		return 0, false
+	}
+	return exact.Num().Int64(), true
+}
+
+func codexWindowMinutes(extra map[string]any, window string) *int {
+	raw, exists := extra["codex_"+window+"_window_minutes"]
+	if !exists {
+		return nil
+	}
+	minutes := 0
+	if value, valid := positiveCodexInteger(raw, int64(math.MaxInt64/time.Minute)); valid {
+		minutes = int(value)
+	}
+	return &minutes
+}
+
+func codexWindowDuration(progress *UsageProgress, fallback time.Duration) (time.Duration, bool) {
+	if progress == nil || progress.WindowMinutes == nil {
+		return fallback, true
+	}
+	minutes := *progress.WindowMinutes
+	if minutes <= 0 || int64(minutes) > int64(math.MaxInt64/time.Minute) {
+		return 0, false
+	}
+	return time.Duration(minutes) * time.Minute, true
+}
+
+// Prediction deliberately has stricter trust requirements than the existing rolling stats.
+// In particular, a relative reset cannot be anchored to the time of this request.
+func trustedOpenAIUsagePredictionEnd(extra map[string]any, progress *UsageProgress, now time.Time) (time.Time, bool) {
+	if progress == nil || progress.ResetsAt == nil {
+		return time.Time{}, false
+	}
+	duration, valid := codexWindowDuration(progress, usagePredictionWindow)
+	if !valid {
+		return time.Time{}, false
+	}
+	end := *progress.ResetsAt
+	start := end.Add(-duration)
+	if end.IsZero() || now.Before(start) || !now.Before(end) {
+		return time.Time{}, false
+	}
+
+	var sampledAt time.Time
+	if raw, exists := extra["codex_usage_updated_at"]; exists {
+		var err error
+		sampledAt, err = parseTime(fmt.Sprint(raw))
+		if err != nil || sampledAt.IsZero() || sampledAt.Before(start) || sampledAt.After(now) {
+			return time.Time{}, false
+		}
+	}
+	if raw, exists := extra["codex_7d_reset_at"]; exists {
+		if absoluteEnd, err := parseTime(fmt.Sprint(raw)); err == nil {
+			return end, absoluteEnd.Equal(end)
+		}
+	}
+	seconds, valid := positiveCodexInteger(extra["codex_7d_reset_after_seconds"], int64(duration/time.Second))
+	if sampledAt.IsZero() || !valid {
+		return time.Time{}, false
+	}
+	return end, sampledAt.Truncate(time.Second).Add(time.Duration(seconds) * time.Second).Equal(end)
+}
+
+func (s *AccountUsageService) addOpenAIUsagePrediction(ctx context.Context, account *Account, usage *UsageInfo, now time.Time, forceRefresh ...bool) {
+	if usage == nil {
+		return
+	}
+	if usage.SevenDay != nil {
+		usage.SevenDay.Prediction = nil
+	}
+	if account == nil || !account.IsOpenAIOAuth() {
+		return
+	}
+	predictionService := s.quotaPredictionService
+	if predictionService == nil {
+		predictionService = NewQuotaPredictionService(nil, s.usageLogRepo)
+	}
+	progress, sampledAt := openAIQuotaPredictionSample(account.Extra)
+	sample, _ := account.Extra["quota_prediction_sample"].(map[string]any)
+	_, trusted := trustedOpenAIUsagePredictionEnd(sample, progress, now)
+	prediction := predictionService.Observe(ctx, account, progress, sampledAt, now, trusted, forceRefresh...)
+	attachOpenAIQuotaPrediction(usage, prediction)
+}
+
+func validUsagePredictionStats(stats usagestats.AccountStats) bool {
+	if stats.Requests < 1 || stats.Tokens < 0 {
+		return false
+	}
+	for _, value := range []float64{stats.Cost, stats.StandardCost, stats.UserCost} {
+		if value < 0 || math.IsNaN(value) || math.IsInf(value, 0) {
+			return false
+		}
+	}
+	return true
+}
+
+func codexWindowStatsStart(progress *UsageProgress, fallbackWindow time.Duration, now time.Time) time.Time {
+	duration, valid := codexWindowDuration(progress, fallbackWindow)
+	if !valid {
+		return time.Time{} // Caller must skip statistics for explicitly invalid metadata.
+	}
+	if progress != nil && progress.ResetsAt != nil && now.Before(*progress.ResetsAt) {
+		return progress.ResetsAt.Add(-duration)
+	}
+	return now.Add(-duration)
 }
 
 func (s *AccountUsageService) GetAccountUsageStats(ctx context.Context, accountID int64, startTime, endTime time.Time) (*usagestats.AccountUsageStatsResponse, error) {
@@ -2828,6 +3081,20 @@ func (s *AccountUsageService) buildUsageInfo(resp *ClaudeUsageResponse, updatedA
 		}
 	}
 
+	if resp.SevenDay.ResetsAt == "" && !resp.sevenDayUtilizationMissing {
+		info.SevenDay = &UsageProgress{Utilization: resp.SevenDay.Utilization}
+	}
+	sampledAt := resp.sampledAt
+	if sampledAt.IsZero() && updatedAt != nil {
+		sampledAt = *updatedAt
+	}
+	if !resp.sampledAt.IsZero() {
+		at := resp.sampledAt
+		info.UpdatedAt = &at
+	}
+	markAnthropicActiveSample(info.FiveHour, 300, !resp.fiveHourUtilizationMissing, sampledAt)
+	markAnthropicActiveSample(info.SevenDay, 10080, !resp.sevenDayUtilizationMissing, sampledAt)
+
 	// 7天Sonnet窗口
 	if resp.SevenDaySonnet.ResetsAt != "" {
 		if sonnetReset, err := parseTime(resp.SevenDaySonnet.ResetsAt); err == nil {
@@ -2923,6 +3190,7 @@ func (s *AccountUsageService) estimateSetupTokenUsage(account *Account) *UsageIn
 			Utilization:      utilization,
 			ResetsAt:         account.SessionWindowEnd,
 			RemainingSeconds: remaining,
+			resetTrusted:     true,
 		}
 
 		// 窗口已过期（resetAt 在 now 之前）→ 额度已重置，归零；
@@ -2941,6 +3209,8 @@ func (s *AccountUsageService) estimateSetupTokenUsage(account *Account) *UsageIn
 		}
 	}
 
+	// Real header samples can include the shared weekly window for Setup Tokens.
+	applyAnthropicPassiveSamples(info, account.Extra, time.Now())
 	return info
 }
 

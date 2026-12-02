@@ -396,6 +396,28 @@ func (r *usageLogRepository) GetAccountWindowStats(ctx context.Context, accountI
 	return stats, nil
 }
 
+// GetAccountUsagePredictionInterval aggregates exactly [startTime, endTime).
+func (r *usageLogRepository) GetAccountUsagePredictionInterval(ctx context.Context, accountID int64, startTime, endTime time.Time) (*usagestats.AccountStats, error) {
+	if startTime.IsZero() || !startTime.Before(endTime) {
+		return nil, fmt.Errorf("prediction requires a positive bounded interval")
+	}
+	query := fmt.Sprintf(`
+		SELECT COUNT(*),
+		COALESCE(SUM(ul.input_tokens + ul.output_tokens + ul.cache_creation_tokens + ul.cache_read_tokens), 0),
+		COALESCE(SUM(COALESCE(ul.account_stats_cost, ul.total_cost) * COALESCE(ul.account_rate_multiplier, 1)), 0),
+		COALESCE(SUM(ul.total_cost), 0),
+		COALESCE(SUM(%s), 0)
+		FROM usage_logs ul %s
+		WHERE ul.account_id = $1 AND ul.created_at >= $2 AND ul.created_at < $3
+	`, accountStatsDisplayCostSQL, accountStatsDisplayCostJoinSQL)
+	stats := &usagestats.AccountStats{}
+	if err := scanSingleRow(ctx, r.sql, query, []any{accountID, startTime, endTime},
+		&stats.Requests, &stats.Tokens, &stats.Cost, &stats.StandardCost, &stats.UserCost); err != nil {
+		return nil, err
+	}
+	return stats, nil
+}
+
 // GetAccountWindowStatsBatch 批量获取同一窗口起点下多个账号的统计数据。
 // 返回 map[accountID]*AccountStats，未命中的账号会返回零值统计，便于上层直接复用。
 func (r *usageLogRepository) GetAccountWindowStatsBatch(ctx context.Context, accountIDs []int64, startTime time.Time) (map[int64]*usagestats.AccountStats, error) {

@@ -132,6 +132,28 @@ describe('OllamaCloudUsageCell', () => {
     expect(wrapper.emitted<OllamaCloudUsageState[]>('updated')?.[0]?.[0]).toEqual(next)
   })
 
+  it.each([
+    { message: 'upstream unavailable', expected: 'upstream unavailable' },
+    { message: '<html>secret response</html>', expected: 'admin.accounts.ollamaCloud.refreshFailed' },
+    { message: 'Authorization: Bearer private-token', expected: 'admin.accounts.ollamaCloud.refreshFailed' }
+  ])('shows safe failure feedback and preserves cached windows: $message', async ({ message, expected }) => {
+    refreshOllamaCloudUsage.mockRejectedValueOnce({ response: { data: { message } } })
+    const wrapper = mount(OllamaCloudUsageCell, { props: { account: account() } })
+    const button = wrapper.get('[data-testid="ollama-cloud-usage-query"]')
+    await button.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="ollama-cloud-usage-error"]').text()).toBe(expected)
+    expect(wrapper.findAllComponents(UsageProgressBar)[0].props('utilization')).toBe(5.6)
+    expect(button.attributes('disabled')).toBeUndefined()
+    expect(wrapper.emitted('updated')).toBeUndefined()
+    refreshOllamaCloudUsage.mockResolvedValueOnce(usageState())
+    await button.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="ollama-cloud-usage-error"]').exists()).toBe(false)
+    expect(refreshOllamaCloudUsage).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
   it('hides the query action until a browser session is configured', () => {
     const state = usageState()
     state.configured = false

@@ -339,18 +339,22 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 	if err != nil || usage == nil {
 		return s.failState(ctx, accountID, checking, "RESET_CREDIT_QUERY_FAILED", err)
 	}
-	if err := s.persistFreshUsage(ctx, accountID, usage, now); err != nil {
-		return s.failState(ctx, accountID, checking, "USAGE_SNAPSHOT_WRITE_FAILED", err)
-	}
-	if usage.RateLimitResetCredits == nil {
-		return s.failState(ctx, accountID, checking, "RESET_CREDIT_DETAILS_UNAVAILABLE", nil)
-	}
-
 	// 查询期间管理员可能关闭开关；消费前重新读取账号，确保尚未发出的任务可取消。
 	account, err = s.accountRepo.GetByID(ctx, accountID)
 	if err != nil || account == nil {
 		return err
 	}
+	accepted, err := s.persistFreshUsage(ctx, account, usage, now)
+	if err != nil {
+		return s.failState(ctx, accountID, checking, "USAGE_SNAPSHOT_WRITE_FAILED", err)
+	}
+	if !accepted {
+		return nil
+	}
+	if usage.RateLimitResetCredits == nil {
+		return s.failState(ctx, accountID, checking, "RESET_CREDIT_DETAILS_UNAVAILABLE", nil)
+	}
+
 	config = ResolveOpenAIAutoResetCreditConfig(account)
 	if !config.Enabled {
 		return nil
@@ -423,7 +427,7 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 		TTL:        openAIAutoResetAttemptTTL,
 		RequireKey: true,
 	}, func(execCtx context.Context) (any, error) {
-		resetResult, resetErr := s.quota.ResetCreditTargeted(execCtx, accountID, candidate.ID, redeemRequestID)
+		resetResult, resetErr := s.quota.ResetCreditTargeted(withQuotaResetSample(execCtx, accountID, usage), accountID, candidate.ID, redeemRequestID)
 		if resetErr != nil {
 			return nil, resetErr
 		}
@@ -604,7 +608,8 @@ func buildOpenAIAutoResetUsageUpdates(usage *OpenAIQuotaUsage, now time.Time) ma
 	return buildCompleteOpenAIWhamUsageUpdates(rateLimit, snapshot, now)
 }
 
-func (s *OpenAIQuotaAutoResetService) persistFreshUsage(ctx context.Context, accountID int64, usage *OpenAIQuotaUsage, now time.Time) error {
+func (s *OpenAIQuotaAutoResetService) persistFreshUsage(ctx context.Context, account *Account, usage *OpenAIQuotaUsage, now time.Time) (bool, error) {
+	accountID := account.ID
 	updates := buildOpenAIAutoResetUsageUpdates(usage, now)
 	if usage != nil {
 		if updates == nil {
@@ -618,10 +623,10 @@ func (s *OpenAIQuotaAutoResetService) persistFreshUsage(ctx context.Context, acc
 	}
 	if len(updates) > 0 {
 		if err := s.accountRepo.UpdateExtra(ctx, accountID, updates); err != nil {
-			return err
+			return true, err
 		}
 	}
-	return s.quota.CacheResetCreditsSnapshot(ctx, accountID, usage.RateLimitResetCredits)
+	return true, s.quota.CacheResetCreditsSnapshot(ctx, accountID, usage.RateLimitResetCredits)
 }
 
 func selectOpenAIAutoResetCandidate(candidates []openAIAutoResetCreditCandidate, available int, previous *OpenAIAutoResetCreditState, cycleHash string) (openAIAutoResetCreditCandidate, error) {

@@ -17,7 +17,8 @@
       <button
         type="button"
         class="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium text-blue-600 transition-colors hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-50 dark:text-blue-400 dark:hover:bg-blue-900/30"
-        :disabled="loading || resetting"
+        :disabled="loading || resetting || savingCredits"
+        data-testid="quota-query"
         :title="countButtonTitle"
         @click="handleQuery()"
       >
@@ -41,7 +42,8 @@
       <button
         type="button"
         class="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium text-orange-600 transition-colors hover:bg-orange-50 disabled:cursor-not-allowed disabled:opacity-50 dark:text-orange-400 dark:hover:bg-orange-900/30"
-        :disabled="resetting || loading || !canReset"
+        :disabled="resetting || loading || savingCredits || !canReset"
+        data-testid="quota-reset"
         :title="resetButtonTitle"
         @click="openResetConfirm"
       >
@@ -81,11 +83,8 @@
         />
         {{ t('admin.accounts.openaiCredits.points') }} {{ creditsLabel }}
       </button>
-      <OpenAIReferralCell :account="account" />
-    </div>
 
-    <div v-if="creditsCacheWarning" class="text-[10px] text-amber-600 dark:text-amber-400">
-      {{ t('admin.accounts.openaiQuotaReset.pointsCachePersistFailed') }}
+      <OpenAIReferralCell :account="account" />
     </div>
 
     <div
@@ -201,6 +200,7 @@ import {
   type OpenAIQuotaResetResult
 } from '@/api/admin/accounts'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
+import Icon from '@/components/icons/Icon.vue'
 import OpenAIReferralCell from '@/components/account/OpenAIReferralCell.vue'
 
 const props = defineProps<{
@@ -489,12 +489,11 @@ const toggleResetCreditDetails = () => {
 }
 
 const handleQuery = async () => {
-  if (loading.value || resetting.value) return
+  if (loading.value || resetting.value || savingCredits.value) return
   const accountID = props.account.id
   const request = ++generation
   const current = () => request === generation && props.account.id === accountID
   loading.value = true
-  creditsCacheWarning.value = false
   error.value = null
   resetMessage.value = null
   resetWarning.value = null
@@ -521,7 +520,7 @@ const handleQuery = async () => {
 }
 
 const openResetConfirm = () => {
-  if (resetting.value || loading.value) return
+  if (resetting.value || loading.value || savingCredits.value) return
   if (!canReset.value) {
     error.value = t('admin.accounts.openaiQuotaReset.noCreditsAvailable')
     return
@@ -589,8 +588,6 @@ watch(
     // Account row may be reused across paginated lists; reset local state.
     cachedData.value = readCachedResetCredits(props.account)
     data.value = cachedData.value
-    creditsData.value = readCachedCredits(props.account)
-    creditsCacheWarning.value = false
     error.value = null
     resetMessage.value = null
     resetWarning.value = null

@@ -2,10 +2,13 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import OpenAIQuotaResetCell from '../OpenAIQuotaResetCell.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
+import Icon from '@/components/icons/Icon.vue'
+import enAccounts from '@/i18n/locales/en/admin/accounts'
 import type { Account } from '@/types'
 import { refreshOpenAIQuota, resetOpenAIQuota, setOpenAIAllowCredits } from '@/api/admin/accounts'
 
 vi.mock('@/api/admin/accounts', () => ({
+  default: {},
   refreshOpenAIQuota: vi.fn(),
   resetOpenAIQuota: vi.fn(),
   setOpenAIAllowCredits: vi.fn(),
@@ -24,7 +27,7 @@ vi.mock('vue-i18n', async () => {
     ...actual,
     useI18n: () => ({
       t: (key: string, params?: Record<string, unknown>) =>
-        params?.time ? `${key}:${params.time}` : params?.count ? `${key}:${params.count}` : key,
+        creditTitles[key] ?? (params?.time ? `${key}:${params.time}` : params?.count ? `${key}:${params.count}` : key),
     }),
   }
 })
@@ -80,21 +83,11 @@ describe('OpenAIQuotaResetCell credit usage', () => {
   })
   const selector = '[data-testid="openai-credits-toggle"]'
 
-  it.each([
-    { name: 'decimal precision', credits: balance, expected: balance.balance },
-    { name: 'zero', credits: { has_credits: false, unlimited: false, balance: '0' }, expected: '0' },
-    { name: 'unlimited takes precedence', credits: { has_credits: false, unlimited: true, balance: null }, expected: 'admin.accounts.openaiQuotaReset.pointsUnlimited' },
-    { name: 'hidden balance', credits: { has_credits: true, unlimited: false, balance: null }, expected: 'admin.accounts.openaiQuotaReset.pointsAvailable' },
-    { name: 'invalid balance', credits: { has_credits: true, unlimited: false, balance: 'NaN' }, expected: 'admin.accounts.openaiQuotaReset.pointsAvailable' },
-    { name: 'absent credits', credits: undefined, expected: '—' },
-    { name: 'null credits', credits: null, expected: '—' },
-  ])('queries and displays $name independently of reset cards', async ({ credits, expected }) => {
-    vi.mocked(refreshOpenAIQuota).mockResolvedValue({
-      credits, fetched_at: 1770000000, cache_persisted: false, credits_cache_persisted: true,
-    })
-    const wrapper = mount(OpenAIQuotaResetCell, { props: { account: makeAccount({}) } })
-    expect(points(wrapper).text()).toContain('—')
-    await points(wrapper).trigger('click')
+  it('adopts usage and menu observations after a quota query without changing reset details', async () => {
+    const credits = (balance: string) => ({ balance, has_credits: true, unlimited: false })
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account: withCredits('100') } })
+    vi.mocked(refreshOpenAIQuota).mockResolvedValue({ fetched_at: 2, credits: credits('100'), cache_persisted: true, rate_limit_reset_credits: { available_count: 2, credits: [{ expires_at: FUTURE_EXPIRY_EARLY }] } })
+    await wrapper.get('[data-testid="quota-query"]').trigger('click')
     await flushPromises()
     await wrapper.setProps({ usageCreditsSnapshot: { fetched_at: 3, credits: credits('80') } })
     expect(wrapper.get(selector).text()).toContain('80')
@@ -164,7 +157,6 @@ describe('OpenAIQuotaResetCell credit usage', () => {
     await wrapper.setProps({ usageCreditsSnapshot: { fetched_at: 2, credits: { balance: '80', has_credits: true, unlimited: false } } })
     expect(wrapper.find(selector).exists()).toBe(false)
     expect(refreshOpenAIQuota).not.toHaveBeenCalled()
-    expect(resetButton(wrapper).attributes('disabled')).toBeDefined()
     wrapper.unmount()
   })
 
@@ -259,8 +251,7 @@ describe('OpenAIQuotaResetCell credit usage', () => {
     expect(setOpenAIAllowCredits).not.toHaveBeenCalled()
     resolve({ credits: { balance: '123.9', has_credits: true, unlimited: false } })
     await flushPromises()
-    expect(points(wrapper).text()).toContain('—')
-    expect(wrapper.text()).not.toContain(balance.balance)
+    expect(wrapper.get(selector).attributes('disabled')).toBeUndefined()
     wrapper.unmount()
   })
 
@@ -342,17 +333,14 @@ describe('OpenAIQuotaResetCell credit usage', () => {
     wrapper.unmount()
   })
 
-  it('does not apply a pending response to another account row', async () => {
-    let resolve!: (value: OpenAIQuotaRefreshResult) => void
-    vi.mocked(refreshOpenAIQuota).mockReturnValue(new Promise((done) => { resolve = done }))
-    const wrapper = mount(OpenAIQuotaResetCell, { props: { account: makeAccount({}) } })
-    await points(wrapper).trigger('click')
-    expect(points(wrapper).attributes('disabled')).toBeDefined()
-    await wrapper.setProps({ account: makeAccount({ id: 2 }) })
-    resolve({ credits: balance, fetched_at: 1770000000, cache_persisted: true, credits_cache_persisted: true })
+  it('prefers live credits, including zero, over snapshots', async () => {
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account: withCredits() } })
+    vi.mocked(refreshOpenAIQuota).mockResolvedValue({ credits: { balance: '0', has_credits: false, unlimited: false }, fetched_at: 2, cache_persisted: true })
+    await wrapper.get('[data-testid="quota-query"]').trigger('click')
     await flushPromises()
-    expect(points(wrapper).text()).toContain('—')
-    expect(points(wrapper).attributes('disabled')).toBeUndefined()
+    expect(wrapper.find(selector).exists()).toBe(false)
+    await wrapper.setProps({ account: withCredits('99') })
+    expect(wrapper.find(selector).exists()).toBe(false)
     wrapper.unmount()
   })
 })

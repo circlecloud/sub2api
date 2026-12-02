@@ -23,6 +23,440 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type usagePredictionLogRepoStub struct {
+	usageBatchLogRepoStub
+	mu           sync.Mutex
+	history      *usagestats.AccountStats
+	historyErr   error
+	historyCalls int
+	accountID    int64
+	start        time.Time
+	end          time.Time
+	windowStarts []time.Time
+}
+
+func (r *usagePredictionLogRepoStub) GetAccountUsagePredictionInterval(_ context.Context, accountID int64, start, end time.Time) (*usagestats.AccountStats, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.historyCalls++
+	r.accountID, r.start, r.end = accountID, start, end
+	return r.history, r.historyErr
+}
+
+func (r *usagePredictionLogRepoStub) GetAccountWindowStats(_ context.Context, _ int64, start time.Time) (*usagestats.AccountStats, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.windowStarts = append(r.windowStarts, start)
+	return &usagestats.AccountStats{Requests: 408, Tokens: 38800000, Cost: 55.03, StandardCost: 50, UserCost: 5.35}, nil
+}
+
+func usagePredictionTestAccount(now time.Time) Account {
+	return Account{
+		ID: 8701, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+		Status: StatusActive, Schedulable: true, CreatedAt: now.Add(-30 * 24 * time.Hour),
+		Extra: map[string]any{
+			"codex_5h_used_percent":   10.0,
+			"codex_5h_reset_at":       now.Add(time.Hour).Format(time.RFC3339),
+			"codex_7d_used_percent":   3.0,
+			"codex_7d_window_minutes": 10080,
+			"codex_7d_reset_at":       now.Add(24 * time.Hour).Format(time.RFC3339),
+			"codex_usage_updated_at":  now.Format(time.RFC3339),
+		},
+	}
+}
+
+func usablePredictionTestHistory() *usagestats.AccountStats {
+	return &usagestats.AccountStats{Requests: 70, Tokens: 7000, Cost: 70, StandardCost: 35, UserCost: 7}
+}
+
+// observeStableAccountUsage supplies real sample timestamps while keeping the reset fixed.
+func observeStableAccountUsage(svc *AccountUsageService, account *Account, usage *UsageInfo, now time.Time) {
+	offsets := []time.Duration{0}
+	if minutes := codexWindowMinutes(account.Extra, "7d"); minutes != nil && *minutes == 10080 {
+		offsets = []time.Duration{-20 * time.Minute, -10 * time.Minute, 0}
+	}
+	for _, offset := range offsets {
+		at := now.Add(offset)
+		account.Extra["codex_usage_updated_at"] = at.Format(time.RFC3339)
+		markOpenAIQuotaPredictionSample(account.Extra)
+		svc.addOpenAIUsagePrediction(context.Background(), account, usage, at)
+	}
+}
+
+func TestAccountUsageService_PredictionActualWindow(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	for _, minutes := range []int{10080, 43200, 1500, 1} {
+		t.Run(fmt.Sprint(minutes), func(t *testing.T) {
+			duration := time.Duration(minutes) * time.Minute
+			account := usagePredictionTestAccount(now)
+			account.CreatedAt = now.Add(-2 * duration)
+			account.Extra["codex_7d_window_minutes"] = minutes
+			account.Extra["codex_5h_window_minutes"] = 120
+			account.Extra["codex_7d_reset_at"] = now.Add(duration / 2).Format(time.RFC3339)
+			markOpenAIQuotaPredictionSample(account.Extra)
+			repo := &usagePredictionLogRepoStub{history: usablePredictionTestHistory()}
+			usage := &UsageInfo{SevenDay: buildCodexUsageProgressFromExtra(account.Extra, "7d", now)}
+			svc := &AccountUsageService{usageLogRepo: repo, quotaPredictionService: NewQuotaPredictionService(&predictionMemoryCache{}, repo)}
+			observeStableAccountUsage(svc, &account, usage, now)
+			require.Equal(t, minutes, *usage.SevenDay.WindowMinutes)
+			require.Equal(t, "estimate", usage.SevenDay.Prediction.Current.Kind)
+			require.True(t, repo.start.Equal(now.Add(-duration/2)))
+			require.True(t, repo.end.Equal(now))
+			require.True(t, codexWindowStatsStart(usage.SevenDay, usagePredictionWindow, now).Equal(now.Add(-duration/2)))
+			short := buildCodexUsageProgressFromExtra(account.Extra, "5h", now)
+			require.True(t, codexWindowStatsStart(short, 5*time.Hour, now).Equal(short.ResetsAt.Add(-2*time.Hour)))
+			for _, requests := range []int64{0, 1} {
+				t.Run(fmt.Sprint("history_requests=", requests), func(t *testing.T) {
+					history := usablePredictionTestHistory()
+					history.Requests = requests
+					reader := &usagePredictionLogRepoStub{history: history}
+					collector := &AccountUsageService{usageLogRepo: reader, quotaPredictionService: NewQuotaPredictionService(&predictionMemoryCache{}, reader)}
+					observeStableAccountUsage(collector, &account, usage, now)
+					if requests == 0 {
+						require.Nil(t, usage.SevenDay.Prediction)
+					} else {
+						require.NotNil(t, usage.SevenDay.Prediction.Current)
+					}
+				})
+			}
+			// Relative reset trust uses the same actual duration and exact end boundary.
+			delete(account.Extra, "codex_7d_reset_at")
+			account.Extra["codex_7d_reset_after_seconds"] = int64(duration / time.Second)
+			progress := buildCodexUsageProgressFromExtra(account.Extra, "7d", now)
+			_, valid := trustedOpenAIUsagePredictionEnd(account.Extra, progress, now)
+			require.True(t, valid)
+			_, valid = trustedOpenAIUsagePredictionEnd(account.Extra, progress, *progress.ResetsAt)
+			require.False(t, valid)
+			account.Extra["codex_7d_reset_after_seconds"] = int64(duration/time.Second) + 1
+			progress = buildCodexUsageProgressFromExtra(account.Extra, "7d", now)
+			_, valid = trustedOpenAIUsagePredictionEnd(account.Extra, progress, now)
+			require.False(t, valid)
+		})
+	}
+}
+
+func TestAccountUsageService_PredictionWithoutCache(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	t.Run("immediate estimate", func(t *testing.T) {
+		account := usagePredictionTestAccount(now)
+		markOpenAIQuotaPredictionSample(account.Extra)
+		repo := &usagePredictionLogRepoStub{history: usablePredictionTestHistory()}
+		usage := &UsageInfo{SevenDay: buildCodexUsageProgressFromExtra(account.Extra, "7d", now)}
+		svc := &AccountUsageService{usageLogRepo: repo}
+		svc.addOpenAIUsagePrediction(context.Background(), &account, usage, now)
+		require.NotNil(t, usage.SevenDay.Prediction)
+		require.NotNil(t, usage.SevenDay.Prediction.Current)
+		require.Equal(t, "estimate", usage.SevenDay.Prediction.Current.Kind)
+		require.Equal(t, 3.0, usage.SevenDay.Prediction.Current.UsedPercent)
+		require.Equal(t, 10080, usage.SevenDay.Prediction.Current.WindowMinutes)
+		require.Equal(t, int64(2333), usage.SevenDay.Prediction.Current.Requests)
+		require.True(t, usage.SevenDay.Prediction.CurrentStart.Equal(now.Add(-6*24*time.Hour)))
+		require.True(t, usage.SevenDay.Prediction.CurrentEnd.Equal(now.Add(24*time.Hour)))
+		require.True(t, usage.SevenDay.Prediction.Current.SampleStart.Equal(now.Add(-6*24*time.Hour)))
+		require.True(t, usage.SevenDay.Prediction.Current.SampleEnd.Equal(now))
+		require.Equal(t, 1, repo.historyCalls)
+	})
+	t.Run("low usage needs cached samples", func(t *testing.T) {
+		account := usagePredictionTestAccount(now)
+		account.Extra["codex_7d_used_percent"] = 0.5
+		repo := &usagePredictionLogRepoStub{history: usablePredictionTestHistory()}
+		usage := &UsageInfo{SevenDay: buildCodexUsageProgressFromExtra(account.Extra, "7d", now)}
+		svc := &AccountUsageService{usageLogRepo: repo}
+		observeStableAccountUsage(svc, &account, usage, now)
+		require.Nil(t, usage.SevenDay.Prediction)
+		require.Zero(t, repo.historyCalls)
+		// An advisory cache lets subsequent real observations establish the window.
+		svc.quotaPredictionService = NewQuotaPredictionService(&predictionMemoryCache{}, repo)
+		for i := 1; i <= 3; i++ {
+			at := now.Add(time.Duration(i) * 10 * time.Minute)
+			account.Extra["codex_usage_updated_at"] = at.Format(time.RFC3339)
+			markOpenAIQuotaPredictionSample(account.Extra)
+			svc.addOpenAIUsagePrediction(context.Background(), &account, usage, at)
+			if i < 3 {
+				require.Nil(t, usage.SevenDay.Prediction)
+				require.Zero(t, repo.historyCalls)
+			}
+		}
+		require.NotNil(t, usage.SevenDay.Prediction)
+		require.NotNil(t, usage.SevenDay.Prediction.Current)
+		require.Equal(t, "estimate", usage.SevenDay.Prediction.Current.Kind)
+		require.Equal(t, 0.5, usage.SevenDay.Prediction.Current.UsedPercent)
+		require.Equal(t, 10080, usage.SevenDay.Prediction.Current.WindowMinutes)
+		require.Equal(t, int64(14000), usage.SevenDay.Prediction.Current.Requests)
+		require.True(t, usage.SevenDay.Prediction.CurrentStart.Equal(now.Add(-6*24*time.Hour)))
+		require.True(t, usage.SevenDay.Prediction.CurrentEnd.Equal(now.Add(24*time.Hour)))
+		require.True(t, usage.SevenDay.Prediction.Current.SampleStart.Equal(now.Add(-6*24*time.Hour)))
+		require.True(t, usage.SevenDay.Prediction.Current.SampleEnd.Equal(now.Add(30*time.Minute)))
+		require.Equal(t, 1, repo.historyCalls)
+	})
+}
+
+func TestAccountUsageService_PredictionAbnormalAccountKeepsCachedWindow(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	account := usagePredictionTestAccount(now)
+	account.Status = StatusError
+	account.ErrorMessage = "token refresh failed"
+	account.Extra["codex_7d_window_minutes"] = 43200
+	repo := &usagePredictionLogRepoStub{history: usablePredictionTestHistory()}
+	svc := &AccountUsageService{usageLogRepo: repo, cache: NewUsageCache()}
+	usage, err := svc.GetUsageForAccount(context.Background(), &account, true)
+	require.NoError(t, err)
+	require.Equal(t, 43200, *usage.SevenDay.WindowMinutes)
+	require.Nil(t, usage.SevenDay.Prediction)
+	require.NotNil(t, usage.SevenDay.WindowStats)
+	require.Zero(t, repo.historyCalls)
+	require.Len(t, repo.windowStarts, 2)
+	require.Equal(t, StatusError, account.Status)
+	require.Equal(t, "token refresh failed", account.ErrorMessage)
+}
+
+func TestAccountUsageService_CodexWindowMinutesContract(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	for _, raw := range []any{nil, 0, -1, 0.5, "bad", "", true, math.NaN(), math.Inf(1), int64(math.MaxInt64), uint64(math.MaxUint64), int64(math.MaxInt64/time.Minute) + 1} {
+		t.Run(fmt.Sprint(raw), func(t *testing.T) {
+			account := usagePredictionTestAccount(now)
+			account.Extra["codex_7d_window_minutes"] = raw
+			repo := &usagePredictionLogRepoStub{history: usablePredictionTestHistory()}
+			usage, err := (&AccountUsageService{usageLogRepo: repo}).getOpenAIUsage(context.Background(), &account, false)
+			require.NoError(t, err)
+			require.NotNil(t, usage.SevenDay.WindowMinutes)
+			require.Zero(t, *usage.SevenDay.WindowMinutes)
+			require.Nil(t, usage.SevenDay.Prediction)
+			require.Nil(t, usage.SevenDay.WindowStats)
+			require.Zero(t, repo.historyCalls)
+			require.Len(t, repo.windowStarts, 1)
+			data, err := json.Marshal(usage.SevenDay)
+			require.NoError(t, err)
+			require.Contains(t, string(data), `"window_minutes":0`)
+		})
+	}
+	for _, raw := range []any{43200, float64(43200), json.Number("43200"), "43200", int64(math.MaxInt64 / time.Minute)} {
+		minutes := codexWindowMinutes(map[string]any{"codex_7d_window_minutes": raw}, "7d")
+		require.NotNil(t, minutes)
+		duration, valid := codexWindowDuration(&UsageProgress{WindowMinutes: minutes}, usagePredictionWindow)
+		require.True(t, valid)
+		require.Positive(t, duration)
+	}
+	account := usagePredictionTestAccount(now)
+	delete(account.Extra, "codex_7d_window_minutes")
+	for window, fallback := range map[string]time.Duration{"5h": 5 * time.Hour, "7d": usagePredictionWindow} {
+		progress := buildCodexUsageProgressFromExtra(account.Extra, window, now)
+		require.Nil(t, progress.WindowMinutes)
+		duration, valid := codexWindowDuration(progress, fallback)
+		require.True(t, valid)
+		require.Equal(t, fallback, duration)
+		data, err := json.Marshal(progress)
+		require.NoError(t, err)
+		require.NotContains(t, string(data), "window_minutes")
+	}
+	delete(account.Extra, "codex_7d_reset_at")
+	account.Extra["codex_7d_reset_after_seconds"] = int64(math.MaxInt64)
+	require.Nil(t, buildCodexUsageProgressFromExtra(account.Extra, "7d", now).ResetsAt)
+}
+
+func TestAccountUsageService_PredictionTrustedCycle(t *testing.T) {
+	now := time.Date(2026, 8, 12, 13, 17, 0, 0, time.FixedZone("UTC+0530", 19800))
+	for _, tc := range []struct {
+		name   string
+		change func(map[string]any)
+		valid  bool
+	}{
+		{"absolute", func(map[string]any) {}, true},
+		{"absolute without sample", func(e map[string]any) { delete(e, "codex_usage_updated_at") }, true},
+		{"anchored relative", func(e map[string]any) { delete(e, "codex_7d_reset_at"); e["codex_7d_reset_after_seconds"] = 86400 }, true},
+		{"unanchored relative", func(e map[string]any) {
+			delete(e, "codex_7d_reset_at")
+			delete(e, "codex_usage_updated_at")
+			e["codex_7d_reset_after_seconds"] = 86400
+		}, false},
+		{"invalid relative sample", func(e map[string]any) {
+			delete(e, "codex_7d_reset_at")
+			e["codex_usage_updated_at"] = "invalid"
+			e["codex_7d_reset_after_seconds"] = 86400
+		}, false},
+		{"missing reset", func(e map[string]any) { delete(e, "codex_7d_reset_at") }, false},
+		{"missing utilization", func(e map[string]any) { delete(e, "codex_7d_used_percent") }, false},
+		{"expired", func(e map[string]any) { e["codex_7d_reset_at"] = now.Add(-time.Second).Format(time.RFC3339) }, false},
+		{"at end", func(e map[string]any) { e["codex_7d_reset_at"] = now.Format(time.RFC3339) }, false},
+		{"at start", func(e map[string]any) { e["codex_7d_reset_at"] = now.Add(usagePredictionWindow).Format(time.RFC3339) }, true},
+		{"before start", func(e map[string]any) {
+			e["codex_7d_reset_at"] = now.Add(usagePredictionWindow + time.Second).Format(time.RFC3339)
+		}, false},
+		{"old cycle sample", func(e map[string]any) {
+			e["codex_usage_updated_at"] = now.Add(-usagePredictionWindow).Format(time.RFC3339)
+		}, false},
+		{"future sample", func(e map[string]any) { e["codex_usage_updated_at"] = now.Add(time.Second).Format(time.RFC3339) }, false},
+		{"invalid absolute sample", func(e map[string]any) { e["codex_usage_updated_at"] = "invalid" }, false},
+		{"invalid reset", func(e map[string]any) { e["codex_7d_reset_at"] = "invalid" }, false},
+		{"overlong relative", func(e map[string]any) { delete(e, "codex_7d_reset_at"); e["codex_7d_reset_after_seconds"] = 604801 }, false},
+		{"zero utilization", func(e map[string]any) { e["codex_7d_used_percent"] = 0.0 }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := usagePredictionTestAccount(now)
+			tc.change(account.Extra)
+			progress := buildCodexUsageProgressFromExtra(account.Extra, "7d", now)
+			end, valid := trustedOpenAIUsagePredictionEnd(account.Extra, progress, now)
+			require.Equal(t, tc.valid, valid)
+			if valid {
+				require.True(t, end.Equal(*progress.ResetsAt))
+			}
+			repo := &usagePredictionLogRepoStub{history: usablePredictionTestHistory()}
+			usage := &UsageInfo{SevenDay: progress}
+			markOpenAIQuotaPredictionSample(account.Extra)
+			svc := &AccountUsageService{usageLogRepo: repo, quotaPredictionService: NewQuotaPredictionService(&predictionMemoryCache{}, repo)}
+			svc.addOpenAIUsagePrediction(context.Background(), &account, usage, now)
+			if !tc.valid || tc.name == "absolute without sample" || tc.name == "zero utilization" {
+				if progress == nil {
+					require.Nil(t, usage.SevenDay)
+				} else {
+					require.Nil(t, usage.SevenDay.Prediction)
+				}
+				require.Zero(t, repo.historyCalls)
+				return
+			}
+			at := now
+			if tc.name == "at start" {
+				require.Nil(t, usage.SevenDay.Prediction)
+				require.Zero(t, repo.historyCalls)
+				at = now.Add(10 * time.Minute)
+				account.Extra["codex_usage_updated_at"] = at.Format(time.RFC3339)
+				markOpenAIQuotaPredictionSample(account.Extra)
+				svc.addOpenAIUsagePrediction(context.Background(), &account, usage, at)
+			}
+			prediction := usage.SevenDay.Prediction
+			require.NotNil(t, prediction)
+			require.NotNil(t, prediction.Current)
+			require.Equal(t, "estimate", prediction.Current.Kind)
+			require.Equal(t, 10080, prediction.Current.WindowMinutes)
+			require.Equal(t, 3.0, prediction.Current.UsedPercent)
+			require.Equal(t, int64(2333), prediction.Current.Requests)
+			require.True(t, prediction.CurrentStart.Equal(end.Add(-usagePredictionWindow)))
+			require.True(t, prediction.CurrentEnd.Equal(end))
+			require.True(t, prediction.Current.SampleStart.Equal(end.Add(-usagePredictionWindow)))
+			require.True(t, prediction.Current.SampleEnd.Equal(at))
+			require.True(t, repo.start.Equal(prediction.Current.SampleStart))
+			require.True(t, repo.end.Equal(prediction.Current.SampleEnd))
+			require.Equal(t, 1, repo.historyCalls)
+		})
+	}
+}
+
+func TestAccountUsageService_PredictionRelativeBoundaryDoesNotDrift(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	account := usagePredictionTestAccount(now)
+	delete(account.Extra, "codex_7d_reset_at")
+	account.Extra["codex_7d_reset_after_seconds"] = 86400
+	first := buildCodexUsageProgressFromExtra(account.Extra, "7d", now)
+	later := buildCodexUsageProgressFromExtra(account.Extra, "7d", now.Add(time.Hour))
+	require.True(t, first.ResetsAt.Equal(*later.ResetsAt))
+	_, valid := trustedOpenAIUsagePredictionEnd(account.Extra, later, now.Add(time.Hour))
+	require.True(t, valid)
+	mismatchedEnd := later.ResetsAt.Add(time.Hour)
+	later.ResetsAt = &mismatchedEnd
+	_, valid = trustedOpenAIUsagePredictionEnd(account.Extra, later, now.Add(time.Hour))
+	require.False(t, valid)
+	account.Extra["codex_7d_reset_at"] = first.ResetsAt.Format(time.RFC3339)
+	_, valid = trustedOpenAIUsagePredictionEnd(account.Extra, later, now.Add(time.Hour))
+	require.False(t, valid)
+}
+
+func TestAccountUsageService_PredictionHistoryAvailability(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	for _, tc := range []struct {
+		name    string
+		change  func(*Account, *usagePredictionLogRepoStub)
+		status  string
+		queries int
+	}{
+		{"covered", func(*Account, *usagePredictionLogRepoStub) {}, "usable", 1},
+		{"new account", func(a *Account, _ *usagePredictionLogRepoStub) { a.CreatedAt = now }, "insufficient", 0},
+		{"unknown creation", func(a *Account, _ *usagePredictionLogRepoStub) { a.CreatedAt = time.Time{} }, "insufficient", 0},
+		{"created at history start", func(a *Account, _ *usagePredictionLogRepoStub) {
+			a.CreatedAt = now.Add(24*time.Hour - 2*usagePredictionWindow)
+		}, "usable", 1},
+		{"empty history", func(_ *Account, r *usagePredictionLogRepoStub) { r.history = &usagestats.AccountStats{} }, "insufficient", 1},
+		{"nil history", func(_ *Account, r *usagePredictionLogRepoStub) { r.history = nil }, "insufficient", 1},
+		{"negative requests", func(_ *Account, r *usagePredictionLogRepoStub) { r.history.Requests = -1 }, "insufficient", 1},
+		{"negative tokens", func(_ *Account, r *usagePredictionLogRepoStub) { r.history.Tokens = -1 }, "insufficient", 1},
+		{"negative cost", func(_ *Account, r *usagePredictionLogRepoStub) { r.history.Cost = -1 }, "insufficient", 1},
+		{"nan cost", func(_ *Account, r *usagePredictionLogRepoStub) { r.history.Cost = math.NaN() }, "insufficient", 1},
+		{"infinite standard cost", func(_ *Account, r *usagePredictionLogRepoStub) { r.history.StandardCost = math.Inf(1) }, "insufficient", 1},
+		{"infinite user cost", func(_ *Account, r *usagePredictionLogRepoStub) { r.history.UserCost = math.Inf(-1) }, "insufficient", 1},
+		{"query error", func(_ *Account, r *usagePredictionLogRepoStub) { r.historyErr = errors.New("history unavailable") }, "unavailable", 1},
+		{"other platform", func(a *Account, _ *usagePredictionLogRepoStub) { a.Platform = PlatformAnthropic }, "", 0},
+		{"api key", func(a *Account, _ *usagePredictionLogRepoStub) { a.Type = AccountTypeAPIKey }, "", 0},
+		{"openai login", func(a *Account, _ *usagePredictionLogRepoStub) { a.Type = openAILoginAccountType }, "usable", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := usagePredictionTestAccount(now)
+			repo := &usagePredictionLogRepoStub{history: usablePredictionTestHistory()}
+			tc.change(&account, repo)
+			markOpenAIQuotaPredictionSample(account.Extra)
+			usage := &UsageInfo{SevenDay: buildCodexUsageProgressFromExtra(account.Extra, "7d", now)}
+			// A pre-existing result must not survive a boundary or eligibility change.
+			usage.SevenDay.Prediction = &UsagePrediction{}
+			svc := &AccountUsageService{usageLogRepo: repo, quotaPredictionService: NewQuotaPredictionService(&predictionMemoryCache{}, repo)}
+			svc.addOpenAIUsagePrediction(context.Background(), &account, usage, now)
+			require.Equal(t, tc.queries, repo.historyCalls)
+			data, err := json.Marshal(usage)
+			require.NoError(t, err)
+			if tc.status == "" {
+				require.Nil(t, usage.SevenDay.Prediction)
+				require.NotContains(t, string(data), `"prediction"`)
+				return
+			}
+			prediction := usage.SevenDay.Prediction
+			if tc.status == "usable" {
+				require.NotNil(t, prediction)
+				require.NotNil(t, prediction.Current)
+				require.True(t, prediction.CurrentEnd.Equal(*usage.SevenDay.ResetsAt))
+				require.True(t, prediction.CurrentStart.Equal(usage.SevenDay.ResetsAt.Add(-usagePredictionWindow)))
+				require.Equal(t, "estimate", prediction.Current.Kind)
+				require.Equal(t, int64(math.Round(float64(repo.history.Requests)/0.03)), prediction.Current.Requests)
+				require.Empty(t, prediction.RecentResets)
+			} else {
+				require.Nil(t, prediction)
+			}
+		})
+	}
+}
+
+func TestAccountUsageService_PredictionUnsupportedHistoryAndQueryFailure(t *testing.T) {
+	for _, repo := range []UsageLogRepository{
+		nil, &usageBatchLogRepoStub{},
+		&usagePredictionLogRepoStub{historyErr: errors.New("database unavailable")},
+	} {
+		now := time.Now().UTC().Truncate(time.Second)
+		account := usagePredictionTestAccount(now)
+		accounts := &accountUsageCodexProbeRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{account}}}
+		svc := &AccountUsageService{accountRepo: accounts, usageLogRepo: repo, cache: NewUsageCache()}
+		usage, err := svc.GetUsage(context.Background(), account.ID)
+		require.NoError(t, err)
+		require.Empty(t, usage.Error)
+		require.Nil(t, usage.SevenDay.Prediction)
+		if repo != nil {
+			require.NotNil(t, usage.SevenDay.WindowStats)
+		}
+	}
+}
+
+func TestAccountUsageService_PredictionInvalidCyclePreservesRollingStats(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	account := usagePredictionTestAccount(now)
+	account.Extra["codex_7d_reset_at"] = now.Add(-time.Hour).Format(time.RFC3339)
+	repo := &usagePredictionLogRepoStub{history: usablePredictionTestHistory()}
+	svc := &AccountUsageService{usageLogRepo: repo}
+	before := time.Now().Add(-usagePredictionWindow)
+	usage, err := svc.getOpenAIUsage(context.Background(), &account, false)
+	require.NoError(t, err)
+	require.Nil(t, usage.SevenDay.Prediction)
+	require.Zero(t, repo.historyCalls)
+	require.Equal(t, int64(408), usage.SevenDay.WindowStats.Requests)
+	require.Len(t, repo.windowStarts, 2)
+	require.False(t, repo.windowStarts[1].Before(before))
+	require.False(t, repo.windowStarts[1].After(time.Now().Add(-usagePredictionWindow)))
+}
+
 type accountUsageCodexProbeRepo struct {
 	stubOpenAIAccountRepo
 	updateExtraCh         chan map[string]any
@@ -543,15 +977,17 @@ func mockOpenAIWhamUsageProbe(t *testing.T, body string) {
 
 func TestAccountUsageService_ProbeOpenAICodexSnapshotSetsRateLimit(t *testing.T) {
 	resetAt := time.Now().Add(2 * time.Hour).UTC().Truncate(time.Second)
+	mockOpenAIWhamUsageProbe(t, fmt.Sprintf(`{"rate_limit":{"secondary_window":{"used_percent":100,"limit_window_seconds":604800,"reset_at":%d}}}`, resetAt.Unix()))
 	repo := &accountUsageCodexProbeRepo{
-		updateExtraCh: make(chan map[string]any, 1),
-		rateLimitCh:   make(chan time.Time, 1),
+		stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{{ID: 321, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"access_token": "token"}}}},
+		updateExtraCh:         make(chan map[string]any, 1),
+		rateLimitCh:           make(chan time.Time, 1),
+		sessionWindowEndCh:    make(chan time.Time, 1),
 	}
 	svc := &AccountUsageService{accountRepo: repo}
-	svc.persistOpenAICodexProbeSnapshot(321, map[string]any{
-		"codex_7d_used_percent": 100.0,
-		"codex_7d_reset_at":     time.Now().Add(2 * time.Hour).UTC().Truncate(time.Second).Format(time.RFC3339),
-	})
+	updates, _, err := svc.probeOpenAICodexSnapshot(context.Background(), &repo.accounts[0])
+	require.NoError(t, err)
+	svc.persistOpenAICodexProbeSnapshot(321, updates)
 
 	select {
 	case updates := <-repo.updateExtraCh:
@@ -583,7 +1019,186 @@ func TestAccountUsageService_ProbeOpenAICodexSnapshotSetsRateLimit(t *testing.T)
 	require.Equal(t, 1, repo.sessionWindowEndCalls)
 }
 
-func TestAccountUsageService_GetOpenAIUsage_DoesNotPromoteCodexExtraToRateLimit(t *testing.T) {
+func TestAccountUsageService_ProbeOpenAICodexSnapshotBackendOnlyWebPreservesState(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	globalReset, whamReset := now.Add(6*time.Hour), now.Add(time.Hour)
+	limitedAt := now.Add(-time.Hour)
+	for _, used := range []float64{100, 25} {
+		t.Run(fmt.Sprint(used), func(t *testing.T) {
+			mockOpenAIWhamUsageProbe(t, fmt.Sprintf(`{"rate_limit":{"primary_window":{"used_percent":%v,"limit_window_seconds":18000,"reset_at":%d},"secondary_window":{"used_percent":%v,"limit_window_seconds":604800,"reset_at":%d}}}`, used, whamReset.Unix(), used, whamReset.Unix()))
+			account := Account{
+				ID: 324, Platform: PlatformOpenAI, Type: AccountTypeWeb,
+				Credentials: map[string]any{"access_token": "token"},
+				Status:      StatusError, ErrorMessage: "credential failure",
+				RateLimitedAt: &limitedAt, RateLimitResetAt: &globalReset,
+				OverloadUntil: &globalReset, TempUnschedulableUntil: &globalReset,
+				TempUnschedulableReason: "upstream safety block", SessionWindowEnd: &globalReset,
+			}
+			setAccountModelRateLimitSnapshot(&account, openAIImageGenerationRateLimitKey, globalReset, openAIImageRateLimitReason, now)
+			originalLimits := account.Extra[modelRateLimitsKey]
+			repo := &accountUsageCodexProbeRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{account}}, rateLimitCh: make(chan time.Time, 2)}
+			svc := &AccountUsageService{accountRepo: repo}
+			updates, _, err := svc.probeOpenAICodexSnapshot(context.Background(), &account)
+			require.NoError(t, err)
+			require.NoError(t, svc.applyOpenAICodexProbeSnapshot(context.Background(), account.ID, updates))
+			stored := &repo.accounts[0]
+			require.Equal(t, used, stored.Extra["codex_5h_used_percent"])
+			require.Equal(t, used, stored.Extra["codex_7d_used_percent"])
+			require.Equal(t, 1, repo.updateExtraCalls)
+			require.Empty(t, repo.rateLimitCh)
+			require.Zero(t, repo.sessionWindowEndCalls)
+			require.Zero(t, repo.clearRateLimitCalls)
+			require.Equal(t, account.Status, stored.Status)
+			require.Equal(t, account.ErrorMessage, stored.ErrorMessage)
+			require.Equal(t, &limitedAt, stored.RateLimitedAt)
+			require.Equal(t, &globalReset, stored.RateLimitResetAt)
+			require.Equal(t, &globalReset, stored.OverloadUntil)
+			require.Equal(t, &globalReset, stored.TempUnschedulableUntil)
+			require.Equal(t, account.TempUnschedulableReason, stored.TempUnschedulableReason)
+			require.Equal(t, &globalReset, stored.SessionWindowEnd)
+			require.Equal(t, originalLimits, stored.Extra[modelRateLimitsKey])
+		})
+	}
+}
+
+func TestAccountUsageService_ProbeOpenAICodexSnapshotAgentIdentityKeepsCodexCooldown(t *testing.T) {
+	resetAt := time.Now().UTC().Truncate(time.Second).Add(time.Hour)
+	mockOpenAIWhamUsageProbe(t, fmt.Sprintf(`{"rate_limit":{"primary_window":{"used_percent":100,"limit_window_seconds":18000,"reset_at":%d}}}`, resetAt.Unix()))
+	key, privateKey := newTestAgentIdentityKey(t)
+	account := Account{ID: 325, Platform: PlatformOpenAI, Type: AccountTypeWeb, Credentials: map[string]any{
+		openAIAuthModeCredentialKey: OpenAIAuthModeAgentIdentity,
+		"agent_private_key":         privateKey, "agent_runtime_id": key.runtimeID, "task_id": key.taskID,
+	}}
+	repo := &accountUsageCodexProbeRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{account}}, rateLimitCh: make(chan time.Time, 1)}
+	svc := &AccountUsageService{accountRepo: repo}
+	updates, _, err := svc.probeOpenAICodexSnapshot(context.Background(), &account)
+	require.NoError(t, err)
+	require.NoError(t, svc.applyOpenAICodexProbeSnapshot(context.Background(), account.ID, updates))
+	require.Len(t, repo.rateLimitCh, 1)
+	require.Equal(t, &resetAt, repo.accounts[0].RateLimitResetAt)
+	require.Equal(t, 1, repo.sessionWindowEndCalls)
+}
+
+func TestAccountUsageService_ProbeOpenAICodexSnapshotClearsRateLimitWhenSnapshotHealthy(t *testing.T) {
+	mockOpenAIWhamUsageProbe(t, `{"rate_limit":{"primary_window":{"used_percent":10,"limit_window_seconds":18000,"reset_after_seconds":3600},"secondary_window":{"used_percent":20,"limit_window_seconds":604800,"reset_after_seconds":86400}}}`)
+	now := time.Now().UTC().Truncate(time.Second)
+	oldResetAt := now.Add(6 * time.Hour)
+	repo := &accountUsageCodexProbeRepo{
+		updateExtraCh: make(chan map[string]any, 1),
+		stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{{
+			ID:               322,
+			Platform:         PlatformOpenAI,
+			Type:             AccountTypeOAuth,
+			Credentials:      map[string]any{"access_token": "token"},
+			RateLimitResetAt: &oldResetAt,
+		}}},
+	}
+	svc := &AccountUsageService{accountRepo: repo}
+
+	updates, _, err := svc.probeOpenAICodexSnapshot(context.Background(), &repo.accounts[0])
+	require.NoError(t, err)
+	require.NoError(t, svc.applyOpenAICodexProbeSnapshot(context.Background(), 322, updates))
+	require.Equal(t, 1, repo.clearRateLimitCalls)
+	require.Equal(t, int64(322), repo.clearRateLimitID)
+	require.Nil(t, repo.accounts[0].RateLimitResetAt)
+	select {
+	case updates := <-repo.updateExtraCh:
+		require.Equal(t, 10.0, updates["codex_5h_used_percent"])
+		require.Equal(t, 20.0, updates["codex_7d_used_percent"])
+	case <-time.After(time.Second):
+		t.Fatal("expected codex snapshot extra updates")
+	}
+}
+
+func TestAccountUsageService_ProbeOpenAICodexSnapshotDoesNotClearRateLimitForIncompleteSnapshot(t *testing.T) {
+	mockOpenAIWhamUsageProbe(t, `{"rate_limit":{"primary_window":{"used_percent":10,"limit_window_seconds":18000,"reset_after_seconds":3600},"secondary_window":{"limit_window_seconds":604800,"reset_after_seconds":86400}}}`)
+	now := time.Now().UTC().Truncate(time.Second)
+	oldResetAt := now.Add(6 * time.Hour)
+	repo := &accountUsageCodexProbeRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{{
+		ID:               323,
+		Platform:         PlatformOpenAI,
+		Type:             AccountTypeOAuth,
+		Credentials:      map[string]any{"access_token": "token"},
+		RateLimitResetAt: &oldResetAt,
+	}}}}
+	svc := &AccountUsageService{accountRepo: repo}
+
+	updates, _, err := svc.probeOpenAICodexSnapshot(context.Background(), &repo.accounts[0])
+	require.NoError(t, err)
+	require.NotContains(t, updates, "codex_usage_complete_at")
+	require.NoError(t, svc.applyOpenAICodexProbeSnapshot(context.Background(), 323, updates))
+	require.Zero(t, repo.clearRateLimitCalls)
+	require.NotNil(t, repo.accounts[0].RateLimitResetAt)
+	require.Equal(t, oldResetAt, *repo.accounts[0].RateLimitResetAt)
+}
+
+func TestAccountUsageService_PersistOpenAIUsageProbePlanTypeUpdatesCredentials(t *testing.T) {
+	t.Parallel()
+
+	repo := &accountUsageCodexProbeRepo{}
+	account := &Account{
+		ID:       321,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Credentials: map[string]any{
+			"plan_type": "free",
+		},
+	}
+
+	persistOpenAIUsageProbePlanType(context.Background(), repo, account, " PLUS ")
+
+	require.Equal(t, []int64{account.ID}, repo.bulkUpdatedIDs)
+	require.Equal(t, "plus", repo.bulkUpdatedPayload.Credentials["plan_type"])
+	require.Equal(t, "plus", account.Credentials["plan_type"])
+}
+
+func TestAccountUsageService_GetOpenAIUsage_BackendOnlyWebWhamPreservesState(t *testing.T) {
+	client, err := httppool.GetClient(httppool.Options{Timeout: 15 * time.Second, ResponseHeaderTimeout: 10 * time.Second})
+	require.NoError(t, err)
+	transport := client.Transport
+	t.Cleanup(func() { client.Transport = transport })
+	now := time.Now().UTC().Truncate(time.Second)
+	whamReset, globalReset := now.Add(time.Hour), now.Add(6*time.Hour)
+	for _, used := range []float64{100, 25} {
+		t.Run(fmt.Sprint(used), func(t *testing.T) {
+			client.Transport = usagePredictionRoundTripper(func(req *http.Request) (*http.Response, error) {
+				require.Equal(t, chatgptWhamUsageURL, req.URL.String())
+				body := fmt.Sprintf(`{"rate_limit":{"primary_window":{"used_percent":%g,"limit_window_seconds":18000,"reset_at":%d},"secondary_window":{"used_percent":%g,"limit_window_seconds":604800,"reset_at":%d}}}`, used, whamReset.Unix(), used, whamReset.Unix())
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+			})
+			account := Account{ID: 326, Platform: PlatformOpenAI, Type: AccountTypeWeb, Status: StatusActive, Credentials: map[string]any{"access_token": "test-token", "chatgpt_account_id": "workspace"}}
+			if used < 100 {
+				account.RateLimitedAt, account.RateLimitResetAt, account.OverloadUntil = &now, &globalReset, &globalReset
+			}
+			repo := &accountUsageCodexProbeRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{account}}, rateLimitCh: make(chan time.Time, 2)}
+			svc := &AccountUsageService{accountRepo: repo}
+			usage, err := svc.getOpenAIUsage(context.Background(), &account, true)
+			require.NoError(t, err)
+			require.Empty(t, usage.ErrorCode)
+			require.NotNil(t, usage.FiveHour)
+			require.Equal(t, used, usage.FiveHour.Utilization)
+			require.NotNil(t, usage.SevenDay)
+			require.Equal(t, used, usage.SevenDay.Utilization)
+			require.Equal(t, used, repo.accounts[0].Extra["codex_5h_used_percent"])
+			require.Equal(t, used, repo.accounts[0].Extra["codex_7d_used_percent"])
+			require.Empty(t, repo.rateLimitCh, "WHAM reads and deferred Extra synchronization preserve the Web cooldown")
+			require.Zero(t, repo.sessionWindowEndCalls)
+			require.Zero(t, repo.clearRateLimitCalls)
+			if used == 100 {
+				require.Nil(t, account.RateLimitResetAt)
+				require.Nil(t, repo.accounts[0].RateLimitResetAt)
+			} else {
+				require.Equal(t, &globalReset, account.RateLimitResetAt)
+				require.Equal(t, &globalReset, account.OverloadUntil)
+				require.Equal(t, &now, account.RateLimitedAt)
+				require.Equal(t, &globalReset, repo.accounts[0].RateLimitResetAt)
+				require.Equal(t, &globalReset, repo.accounts[0].OverloadUntil)
+			}
+		})
+	}
+}
+
+func TestAccountUsageService_GetOpenAIUsage_CachedCodexExtraPreservesRecovery(t *testing.T) {
 	t.Parallel()
 
 	resetAt := time.Now().Add(6 * 24 * time.Hour).UTC().Truncate(time.Second)
@@ -610,14 +1225,8 @@ func TestAccountUsageService_GetOpenAIUsage_DoesNotPromoteCodexExtraToRateLimit(
 	if usage.SevenDay == nil || usage.SevenDay.Utilization != 100.0 {
 		t.Fatalf("预期 7 天用量仍然可见，实际为 %#v", usage.SevenDay)
 	}
-	if account.RateLimitResetAt != nil {
-		t.Fatalf("不应让已耗尽的 codex extra 改写运行时限流状态: %v", account.RateLimitResetAt)
-	}
-	select {
-	case got := <-repo.rateLimitCh:
-		t.Fatalf("不应将已耗尽的 codex extra 持久化为运行时限流状态: %v", got)
-	case <-time.After(200 * time.Millisecond):
-	}
+	require.Nil(t, account.RateLimitResetAt)
+	require.Empty(t, repo.rateLimitCh, "reading cached usage does not recreate a cleared rate limit")
 }
 
 func TestAccountUsageService_GetOpenAIUsage_PreservesSnapshotObservationTime(t *testing.T) {
@@ -634,7 +1243,8 @@ func TestAccountUsageService_GetOpenAIUsage_PreservesSnapshotObservationTime(t *
 					"codex_usage_updated_at": stamp,
 				},
 			}
-			usage, err := (&AccountUsageService{}).getOpenAIUsage(context.Background(), account, false)
+			// 被动读取使用缓存入口，不把主动刷新失败混入观测时间断言。
+			usage, err := (&AccountUsageService{}).getCachedUsageForAccount(context.Background(), account)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -868,6 +1478,31 @@ func TestAccountUsageService_GetUsage_ErrorAccountWithoutCacheReturnsEmptyUsage(
 	require.Nil(t, usage.SevenDay)
 	require.Zero(t, repo.errorID, "强制刷新异常账号也不应探测上游或写入错误")
 	require.Zero(t, repo.clearErrorCalls, "无缓存时返回默认用量，不应清理账号错误状态")
+	require.Equal(t, StatusError, repo.accounts[0].Status)
+	require.Equal(t, "unauthenticated", repo.accounts[0].ErrorMessage)
+}
+
+// 已加载账号入口仍可主动刷新，与账号列表的异常账号只读缓存入口分开覆盖。
+func TestAccountUsageService_GetUsage_DoesNotClearRecoverableErrorOnDegradedOpenAIUsage(t *testing.T) {
+	t.Parallel()
+
+	repo := &accountUsageCodexProbeRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{{
+		ID:           902,
+		Platform:     PlatformOpenAI,
+		Type:         AccountTypeOAuth,
+		Status:       StatusError,
+		ErrorMessage: "unauthenticated",
+	}}}}
+	svc := &AccountUsageService{accountRepo: repo}
+
+	usage, err := svc.GetUsageForAccount(context.Background(), &repo.accounts[0], true)
+	require.NoError(t, err)
+	require.NotNil(t, usage)
+	require.Equal(t, errorCodeQuotaRefreshFailed, usage.ErrorCode)
+	require.NotEmpty(t, usage.Error)
+	require.Equal(t, "passive", usage.Source)
+	require.Nil(t, usage.UpdatedAt)
+	require.Zero(t, repo.clearErrorCalls, "降级 usage 返回不应清理账号错误状态")
 	require.Equal(t, StatusError, repo.accounts[0].Status)
 	require.Equal(t, "unauthenticated", repo.accounts[0].ErrorMessage)
 }
@@ -1396,6 +2031,38 @@ func TestAccountUsageService_OpenAIWebInitialFailureImmediatelyRetriesProbe(t *t
 	require.Equal(t, int32(2), requestCount.Load())
 }
 
+func TestAccountUsageService_GetUsage_ErrorOpenAIWebWithoutSnapshotDoesNotProbe(t *testing.T) {
+	var requestCount atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requestCount.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	restore := openAIChatGPTConversationInitURLForTest(server.URL + "/backend-api/conversation/init")
+	defer restore()
+
+	repo := &accountUsageCodexProbeRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{{
+		ID: 919, Platform: PlatformOpenAI, Type: AccountTypeWeb,
+		Status: StatusError, ErrorMessage: "unauthenticated",
+		Credentials: map[string]any{"access_token": "login-access-token"},
+	}}}}
+	stubWebCodexProbe(t)
+	svc := &AccountUsageService{accountRepo: repo, cache: NewUsageCache()}
+
+	for _, force := range []bool{false, true} {
+		usage, err := svc.GetUsage(context.Background(), 919, force)
+		require.NoError(t, err)
+		require.NotNil(t, usage)
+		require.Nil(t, usage.OpenAIChatGPTInitUpdatedAt)
+		require.Nil(t, usage.OpenAIImageGen)
+		require.Nil(t, usage.OpenAIFileUpload)
+		require.Empty(t, usage.Error)
+	}
+	require.Zero(t, requestCount.Load())
+	require.Zero(t, repo.clearErrorCalls)
+	require.Equal(t, StatusError, repo.accounts[0].Status)
+}
+
 func TestAccountUsageService_GetUsage_OpenAIWebExistingSnapshotDoesNotProbeWithoutForce(t *testing.T) {
 	var requestCount atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -1675,6 +2342,45 @@ func TestBuildCodexUsageProgressFromExtra_ZerosExpiredWindow(t *testing.T) {
 			t.Fatalf("expected Utilization=0 for expired 7d window, got %v", progress.Utilization)
 		}
 	})
+}
+
+func TestGetUsage_ChatGPTFreeLogin_WithInitExtra(t *testing.T) {
+	t.Parallel()
+
+	account := &Account{
+		ID:       200,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeWeb,
+		Extra: map[string]any{
+			"chatgpt_init_updated_at":               "2026-05-10T04:48:00Z",
+			"chatgpt_limits_image_gen_remaining":    5.0,
+			"chatgpt_limits_image_gen_reset_at":     "2026-05-11T04:49:45.268314Z",
+			"chatgpt_limits_file_upload_remaining":  0.0,
+			"chatgpt_limits_file_upload_reset_at":   "2026-05-10T05:46:48.268279Z",
+			"chatgpt_blocked_file_upload_resets_at": "2026-05-10T05:46:48.275985Z",
+			"chatgpt_blocked_file_upload_limit":     3.0,
+			"chatgpt_blocked_file_upload_title":     "你的上传限额已用尽",
+		},
+	}
+	svc := &AccountUsageService{}
+	info := svc.buildChatGPTFreeLoginUsage(account)
+	require.NotNil(t, info)
+	require.Equal(t, "passive", info.Source)
+	require.NotNil(t, info.OpenAIChatGPTInitUpdatedAt)
+
+	require.NotNil(t, info.OpenAIFileUpload)
+	require.Equal(t, float64(100), info.OpenAIFileUpload.Utilization)
+	require.Equal(t, int64(3), info.OpenAIFileUpload.LimitRequests)
+	require.Equal(t, int64(3), info.OpenAIFileUpload.UsedRequests)
+	require.NotNil(t, info.OpenAIFileUpload.RemainingRequests)
+	require.Equal(t, float64(0), *info.OpenAIFileUpload.RemainingRequests)
+
+	require.NotNil(t, info.OpenAIImageGen)
+	// image_gen 没有 limit 字段，Utilization 降级为 0，但仍保留上游 remaining 次数。
+	require.Equal(t, float64(0), info.OpenAIImageGen.Utilization)
+	require.NotNil(t, info.OpenAIImageGen.RemainingRequests)
+	require.Equal(t, float64(5), *info.OpenAIImageGen.RemainingRequests)
+	require.NotNil(t, info.OpenAIImageGen.ResetsAt)
 }
 
 func TestGetUsage_ChatGPTFreeLogin_BlockedWithoutRemainingShowsExhausted(t *testing.T) {

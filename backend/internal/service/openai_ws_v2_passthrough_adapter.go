@@ -1162,6 +1162,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	var upstreamConn openAIWSClientConn
 	statusCode := 0
 	var handshakeHeaders http.Header
+	var quotaObservationAccount *Account
 	for {
 		headers, err = s.refreshOpenAIAgentIdentityHeaders(ctx, account, headers)
 		if err != nil {
@@ -1171,6 +1172,8 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		upstreamConn, statusCode, handshakeHeaders, err = dialer.Dial(dialCtx, wsURL, headers, proxyURL)
 		cancelDial()
 		if err == nil {
+			quotaObservationAccount = codexQuotaAccountForRequest(account, headers)
+			s.ObserveCodexUsageHeaders(ctx, quotaObservationAccount, handshakeHeaders)
 			break
 		}
 		var handshakeErr *openAIWSHandshakeError

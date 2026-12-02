@@ -250,12 +250,14 @@ func buildOpenAICodexSnapshotFromWhamUsage(rateLimit *openAIWhamRateLimit, now t
 	if rateLimit.PrimaryWindow != nil {
 		snapshot.PrimaryUsedPercent = validOpenAIWhamUsedPercent(rateLimit.PrimaryWindow.UsedPercent)
 		snapshot.PrimaryResetAfterSeconds = whamResetAfterSeconds(rateLimit.PrimaryWindow.ResetAfterSeconds, rateLimit.PrimaryWindow.ResetAt, now)
+		snapshot.PrimaryResetAt = whamResetAt(rateLimit.PrimaryWindow.ResetAt)
 		snapshot.PrimaryWindowMinutes = whamWindowMinutes(rateLimit.PrimaryWindow.LimitWindowSeconds)
 		hasData = hasData || snapshot.PrimaryUsedPercent != nil || snapshot.PrimaryResetAfterSeconds != nil || snapshot.PrimaryWindowMinutes != nil
 	}
 	if rateLimit.SecondaryWindow != nil {
 		snapshot.SecondaryUsedPercent = validOpenAIWhamUsedPercent(rateLimit.SecondaryWindow.UsedPercent)
 		snapshot.SecondaryResetAfterSeconds = whamResetAfterSeconds(rateLimit.SecondaryWindow.ResetAfterSeconds, rateLimit.SecondaryWindow.ResetAt, now)
+		snapshot.SecondaryResetAt = whamResetAt(rateLimit.SecondaryWindow.ResetAt)
 		snapshot.SecondaryWindowMinutes = whamWindowMinutes(rateLimit.SecondaryWindow.LimitWindowSeconds)
 		hasData = hasData || snapshot.SecondaryUsedPercent != nil || snapshot.SecondaryResetAfterSeconds != nil || snapshot.SecondaryWindowMinutes != nil
 	}
@@ -291,6 +293,15 @@ func whamWindowMinutes(limitWindowSeconds *int) *int {
 	return &minutes
 }
 
+// Preserve the upstream boundary separately; rounded relative seconds cannot reconstruct it.
+func whamResetAt(resetAt *int64) *time.Time {
+	if resetAt == nil || *resetAt <= 0 {
+		return nil
+	}
+	value := time.Unix(*resetAt, 0).UTC()
+	return &value
+}
+
 func whamResetAfterSeconds(resetAfter *int, resetAt *int64, now time.Time) *int {
 	if resetAfter != nil && *resetAfter >= 0 {
 		copied := *resetAfter
@@ -299,6 +310,7 @@ func whamResetAfterSeconds(resetAfter *int, resetAt *int64, now time.Time) *int 
 	if resetAt == nil || *resetAt <= 0 {
 		return nil
 	}
+	seconds := int(time.Unix(*resetAt, 0).Sub(now) / time.Second)
 	if seconds < 0 {
 		seconds = 0
 	}
