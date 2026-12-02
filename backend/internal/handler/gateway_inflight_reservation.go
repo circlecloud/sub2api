@@ -51,6 +51,11 @@ func (r *requestInflightReservation) done() {
 }
 
 func refreshBillingGroupInflightReservation(c *gin.Context, apiKey *service.APIKey, subscription *service.UserSubscription) error {
+	if compositePlatformYieldPending(c) {
+		// The old handler owns its old reservation until its defer runs. The
+		// rebuilt handler prices and reserves the new model/platform/funding.
+		return nil
+	}
 	state, _ := c.Request.Context().Value(requestInflightReservationKey{}).(*requestInflightReservation)
 	if state == nil {
 		return nil

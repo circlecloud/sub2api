@@ -122,7 +122,7 @@ func TestOpenAIResponsesWebSocket_CompositeChannelBilling(t *testing.T) {
 				firstPayload:      `{"type":"response.create","model":"gpt-5.6-sol"}`,
 				secondPayload:     `{"type":"response.create","model":"gpt-5.6-sol"}`,
 				group:             compositeWSGroup("gpt-5.6-sol"),
-				compositeResolver: service.NewCompositeRouteResolver(&compositeWSRouteRepo{routes: []service.CompositeModelRoute{{PublicModel: "gpt-5.6-sol", MatchType: service.CompositeRouteMatchExact, TargetPlatform: service.PlatformOpenAI, Endpoint: service.CompositeRouteEndpointResponses, UpstreamModel: "route-target"}}}),
+				compositeResolver: service.NewCompositeRouteResolver(&compositeWSRouteRepo{routes: []service.CompositeModelRoute{{PublicModel: "gpt-5.6-sol", MatchType: service.CompositeRouteMatchExact, TargetPlatform: service.PlatformOpenAI, Endpoint: service.CompositeRouteEndpointResponses, UpstreamModel: "route-target", Enabled: true}}}),
 				channelMapping:    map[string]string{"route-target": "gpt-5.4"}, billingModelSource: source,
 				accountModelMapping: map[string]any{"gpt-5.4": "gpt-5.4"},
 			})

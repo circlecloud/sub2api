@@ -80,10 +80,13 @@ type unexpectedEOFReader struct{}
 func (unexpectedEOFReader) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
 
 type preContentFailoverScenario struct {
-	accounts    []service.Account
-	respond     func(call int) (*http.Response, error)
-	passthrough *service.ErrorPassthroughService
-	requestBody string
+	accounts         []service.Account
+	respond          func(call int) (*http.Response, error)
+	passthrough      *service.ErrorPassthroughService
+	requestBody      string
+	usageRepo        service.UsageLogRepository
+	disableKeepalive bool
+	ide              bool
 }
 
 func preContentAccounts(count int) []service.Account {
@@ -120,13 +123,20 @@ func serveMessagesScenario(t *testing.T, sc preContentFailoverScenario) (*httpte
 	cfg := &config.Config{RunMode: config.RunModeSimple}
 	cfg.Gateway.MaxAccountSwitches = 3
 	cfg.Gateway.StreamKeepaliveInterval = 1
+	if sc.disableKeepalive {
+		cfg.Gateway.StreamKeepaliveInterval = 0
+	}
+	var settings *service.SettingService
+	if sc.ide {
+		settings = service.NewSettingService(&opsErrorLoggerSettingRepoStub{}, cfg)
+	}
 	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
 	billingCache := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
 	t.Cleanup(billingCache.Stop)
 	gateway := service.NewOpenAIGatewayService(
-		repo, nil, nil, nil, nil, nil, nil, cfg, nil, nil,
+		repo, sc.usageRepo, nil, nil, nil, nil, nil, cfg, nil, nil,
 		service.NewBillingService(cfg, nil), nil, billingCache, upstream,
-		&service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil,
+		&service.DeferredService{}, nil, nil, nil, nil, nil, nil, settings,
 	)
 	cache := &concurrencyCacheMock{
 		acquireUserSlotFn:    func(context.Context, int64, int, string) (bool, error) { return true, nil },
@@ -137,6 +147,9 @@ func serveMessagesScenario(t *testing.T, sc preContentFailoverScenario) (*httpte
 		ID: 9102, GroupID: &groupID,
 		User:  &service.User{ID: 9103, Status: service.StatusActive},
 		Group: &service.Group{ID: groupID, Platform: service.PlatformOpenAI, Status: service.StatusActive, AllowMessagesDispatch: true},
+	}
+	if sc.ide {
+		apiKey.User.Balance = 100
 	}
 	router := gin.New()
 	router.Use(func(c *gin.Context) {
@@ -154,6 +167,9 @@ func serveMessagesScenario(t *testing.T, sc preContentFailoverScenario) (*httpte
 	}
 	req := httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewBufferString(requestBody))
 	req.Header.Set("Content-Type", "application/json")
+	if sc.ide {
+		req.Header.Set("User-Agent", "NarraFork/messages-regression")
+	}
 	router.ServeHTTP(rec, req)
 	return rec, upstream
 }
@@ -382,4 +398,178 @@ func TestOpenAIMessagesHTTPStatusFailoverExhaustedIgnoresPassthroughRule(t *test
 	require.Equal(t, 1, upstream.calls(), "body: %q", body)
 	require.NotEqual(t, http.StatusTeapot, rec.Code, "body: %q", body)
 	require.Equal(t, "Upstream service temporarily unavailable", gjson.Get(body, "error.message").String(), "body: %q", body)
+}
+
+func TestOpenAIMessagesEmptySnapshotRequestsNextAccount(t *testing.T) {
+	for _, mode := range []string{"no_ping", "ping", "ide"} {
+		t.Run(mode, func(t *testing.T) {
+			usageRepo := &openAIHandlerUsageLogRepoStub{}
+			rec, upstream := serveMessagesScenario(t, preContentFailoverScenario{
+				accounts: preContentAccounts(2), usageRepo: usageRepo,
+				disableKeepalive: mode != "ping", ide: mode == "ide",
+				respond: func(call int) (*http.Response, error) {
+					if call == 1 {
+						if mode == "ping" {
+							return preContentStallThenFail(preContentHandlerFailed), nil
+						}
+						return preContentSSEResponse(io.NopCloser(strings.NewReader(preContentHandlerCreated + preContentHandlerFailed))), nil
+					}
+					return preContentSSEResponse(io.NopCloser(strings.NewReader(preContentHandlerSuccess))), nil
+				},
+			})
+			require.Equal(t, 2, upstream.calls(), "body: %q", rec.Body.String())
+			require.Equal(t, []int64{9201, 9202}, upstream.hits)
+			require.Contains(t, rec.Body.String(), "answer from second account")
+			require.Equal(t, 1, strings.Count(rec.Body.String(), "event: message_start"))
+			snapshot := usageRepo.snapshot()
+			require.Equal(t, 1, snapshot.calls, "only the successful second attempt is billable")
+			require.NotNil(t, snapshot.lastLog)
+			require.Equal(t, int64(9202), snapshot.lastLog.AccountID)
+			if mode == "ping" {
+				require.Contains(t, rec.Body.String(), "event: ping")
+			}
+			if mode == "ide" {
+				require.Equal(t, 1, strings.Count(rec.Body.String(), "event: quotaBalanceEvent"))
+			}
+		})
+	}
+}
+
+func TestOpenAIMessagesMeasuredFailureIsBilledWithoutReplay(t *testing.T) {
+	failed := strings.Replace(preContentHandlerFailed, `"status":"failed"`, `"status":"failed","usage":{"input_tokens":5,"output_tokens":2,"total_tokens":7}`, 1)
+	for _, mode := range []string{"no_ping", "ping", "ide"} {
+		t.Run(mode, func(t *testing.T) {
+			usageRepo := &openAIHandlerUsageLogRepoStub{}
+			rec, upstream := serveMessagesScenario(t, preContentFailoverScenario{
+				accounts: preContentAccounts(2), usageRepo: usageRepo,
+				disableKeepalive: mode != "ping", ide: mode == "ide",
+				respond: func(call int) (*http.Response, error) {
+					if call == 1 {
+						if mode == "ping" {
+							return preContentStallThenFail(failed), nil
+						}
+						return preContentSSEResponse(io.NopCloser(strings.NewReader(preContentHandlerCreated + failed))), nil
+					}
+					return preContentSSEResponse(io.NopCloser(strings.NewReader(preContentHandlerSuccess))), nil
+				},
+			})
+			require.Equal(t, 1, upstream.calls(), "a measured failed attempt must not be replayed")
+			require.NotContains(t, rec.Body.String(), "answer from second account")
+			snapshot := usageRepo.snapshot()
+			require.Equal(t, 1, snapshot.calls)
+			require.NotNil(t, snapshot.lastLog)
+			require.Equal(t, int64(9201), snapshot.lastLog.AccountID)
+			require.Equal(t, 5, snapshot.lastLog.InputTokens)
+			require.Equal(t, 2, snapshot.lastLog.OutputTokens)
+			if mode != "no_ping" {
+				requireEndsWithSSEError(t, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestOpenAIMessagesExplicitFrameRuleSurvivesEmptySnapshotExhaustion(t *testing.T) {
+	failed := `data: {"type":"response.failed","response":{"status":"failed","error":{"status_code":503,"code":"messages_seam_frame","message":"frame-specific-unavailable"}}}` + "\n\n"
+	for _, mode := range []string{"no_ping", "ping", "ide"} {
+		t.Run(mode, func(t *testing.T) {
+			rec, upstream := serveMessagesScenario(t, preContentFailoverScenario{
+				accounts: preContentAccounts(1), passthrough: newFailedFrameCodeRule("messages_seam_frame"),
+				disableKeepalive: mode != "ping", ide: mode == "ide",
+				respond: func(call int) (*http.Response, error) {
+					if mode == "ping" {
+						return preContentStallThenFail(failed), nil
+					}
+					return preContentSSEResponse(io.NopCloser(strings.NewReader(preContentHandlerCreated + failed))), nil
+				},
+			})
+			require.Equal(t, 1, upstream.calls())
+			require.Contains(t, rec.Body.String(), "frame-specific-unavailable")
+			require.NotContains(t, rec.Body.String(), "Upstream service temporarily unavailable")
+			if mode == "no_ping" {
+				require.Equal(t, http.StatusTeapot, rec.Code)
+			} else {
+				require.Equal(t, http.StatusOK, rec.Code)
+				requireEndsWithSSEError(t, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestOpenAIMessagesContentBeforeFailureNeverRequestsNextAccount(t *testing.T) {
+	for _, ide := range []bool{false, true} {
+		name := "plain"
+		if ide {
+			name = "ide"
+		}
+		t.Run(name, func(t *testing.T) {
+			stream := preContentHandlerCreated +
+				`data: {"type":"response.output_item.added","output_index":0,"item":{"id":"msg_first","type":"message","role":"assistant","content":[]}}` + "\n\n" +
+				`data: {"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"first-only"}` + "\n\n" + preContentHandlerFailed
+			usageRepo := &openAIHandlerUsageLogRepoStub{}
+			rec, upstream := serveMessagesScenario(t, preContentFailoverScenario{
+				accounts: preContentAccounts(2), usageRepo: usageRepo, disableKeepalive: true, ide: ide,
+				respond: func(call int) (*http.Response, error) {
+					if call == 1 {
+						return preContentSSEResponse(io.NopCloser(strings.NewReader(stream))), nil
+					}
+					return preContentSSEResponse(io.NopCloser(strings.NewReader(preContentHandlerSuccess))), nil
+				},
+			})
+			require.Equal(t, 1, upstream.calls())
+			require.Equal(t, 1, strings.Count(rec.Body.String(), "first-only"))
+			require.NotContains(t, rec.Body.String(), "answer from second account")
+			require.Equal(t, 1, usageRepo.snapshot().calls)
+		})
+	}
+}
+
+func TestOpenAIMessagesReplayBoundaryRetainsBillableAndProviderEvidence(t *testing.T) {
+	base := func() (service.Account, service.OpenAIForwardResult) {
+		return service.Account{Platform: service.PlatformOpenAI}, service.OpenAIForwardResult{
+			Stream: true, UpstreamEndpoint: "/v1/responses", ResponseID: "metadata-only", UpstreamResponseModel: "gpt-5.4",
+		}
+	}
+	account, result := base()
+	require.False(t, openAIMessagesResultBlocksReplay(&account, nil))
+	require.False(t, openAIMessagesResultBlocksReplay(&account, &result))
+	for _, tc := range []struct {
+		name string
+		mark func(*service.Account, *service.OpenAIForwardResult)
+	}{
+		{"input_tokens", func(_ *service.Account, r *service.OpenAIForwardResult) { r.Usage.InputTokens = 1 }},
+		{"output_tokens", func(_ *service.Account, r *service.OpenAIForwardResult) { r.Usage.OutputTokens = 1 }},
+		{"thinking_tokens", func(_ *service.Account, r *service.OpenAIForwardResult) { r.Usage.ThinkingTokens = 1 }},
+		{"cache_tokens", func(_ *service.Account, r *service.OpenAIForwardResult) { r.Usage.CacheReadInputTokens = 1 }},
+		{"image_tokens", func(_ *service.Account, r *service.OpenAIForwardResult) { r.Usage.ImageOutputTokens = 1 }},
+		{"images", func(_ *service.Account, r *service.OpenAIForwardResult) { r.ImageCount = 1 }},
+		{"image_inputs", func(_ *service.Account, r *service.OpenAIForwardResult) { r.ImageInputCount = 1 }},
+		{"file_inputs", func(_ *service.Account, r *service.OpenAIForwardResult) { r.FileInputCount = 1 }},
+		{"search", func(_ *service.Account, r *service.OpenAIForwardResult) { r.SearchCount = 1 }},
+		{"web_search", func(_ *service.Account, r *service.OpenAIForwardResult) { r.WebSearchCalls = 1 }},
+		{"video", func(_ *service.Account, r *service.OpenAIForwardResult) { r.VideoCount = 1 }},
+		{"audio", func(_ *service.Account, r *service.OpenAIForwardResult) { r.AudioUsage = &service.AudioUsage{} }},
+		{"credits", func(_ *service.Account, r *service.OpenAIForwardResult) { cost := 1.0; r.CreditCost = &cost }},
+		{"provider_zero_credits", func(_ *service.Account, r *service.OpenAIForwardResult) { cost := 0.0; r.CreditCost = &cost }},
+		{"billable_failure", func(_ *service.Account, r *service.OpenAIForwardResult) { r.BillableFailure = true }},
+		{"provider_usage", func(_ *service.Account, r *service.OpenAIForwardResult) {
+			r.UpstreamUsage = &service.UpstreamUsageMetric{}
+		}},
+		{"final_usage", func(_ *service.Account, r *service.OpenAIForwardResult) { r.ResponsesFinalUsageCaptured = true }},
+		{"excel_estimate", func(_ *service.Account, r *service.OpenAIForwardResult) { r.ExcelLocalUsageCaptured = true }},
+		{"excel_shadow", func(a *service.Account, _ *service.OpenAIForwardResult) {
+			parent := int64(1)
+			a.ParentAccountID, a.UpstreamProtocol = &parent, service.UpstreamProtocolExcel
+		}},
+		{"kiro", func(a *service.Account, _ *service.OpenAIForwardResult) { a.Platform = service.PlatformKiro }},
+		{"unknown_endpoint", func(_ *service.Account, r *service.OpenAIForwardResult) { r.UpstreamEndpoint = "/provider/tasks" }},
+		{"non_stream", func(_ *service.Account, r *service.OpenAIForwardResult) { r.Stream = false }},
+		{"websocket", func(_ *service.Account, r *service.OpenAIForwardResult) { r.OpenAIWSMode = true }},
+		{"client_disconnect", func(_ *service.Account, r *service.OpenAIForwardResult) { r.ClientDisconnected = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account, result := base()
+			tc.mark(&account, &result)
+			require.True(t, openAIMessagesResultBlocksReplay(&account, &result))
+		})
+	}
 }

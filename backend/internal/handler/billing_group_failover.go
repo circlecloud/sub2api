@@ -159,6 +159,9 @@ func advanceAPIKeyToNextBillingGroup(c *gin.Context, apiKey *service.APIKey) (*s
 			return apiKey, nil, false
 		}
 		applyBillingGroupContext(c, nextKey, candidate)
+		if candidate.Group.Platform == service.PlatformComposite {
+			enableCompositePlatformAdmission(c)
+		}
 		if decision.Matched {
 			c.Request = c.Request.WithContext(service.WithCompositeRouteDecision(c.Request.Context(), decision))
 		}
@@ -231,6 +234,15 @@ func resolveBillingGroupCompositeCandidate(c *gin.Context, group *service.Group,
 		resolver = service.NewCompositeRouteResolver(nil)
 	}
 	resolved, err := resolver.Resolve(c.Request.Context(), group.ID, model, endpoint)
+	if state := compositePlatformState(c); state != nil && state.active {
+		var compatible []service.CompositeRouteDecision
+		compatible, err = compositePlatformCandidates(c.Request.Context(), resolver, group.ID, state.model, state.endpoint)
+		if err == nil && len(compatible) > 0 {
+			resolved = compatible[0]
+		} else if err == nil && resolved.Matched {
+			return decision, service.ErrGroupEndpointNotSupported
+		}
+	}
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return decision, err
@@ -271,6 +283,12 @@ func resolveBillingGroupCompositeCandidate(c *gin.Context, group *service.Group,
 			return decision, service.ErrGroupEndpointNotSupported
 		}
 	default:
+		if state := compositePlatformState(c); state != nil && state.active && CompositePlatformDecisionCompatible(state.endpoint, resolved) {
+			// This is a Composite candidate, even though its concrete target is
+			// represented below as a temporary group for the legacy family check.
+			// The safe dispatcher can switch families after the old handler exits.
+			break
+		}
 		if !billingGroupUsesCurrentDispatch(c, dispatchPlatform, &service.Group{Platform: resolved.TargetPlatform}) {
 			return decision, errBillingGroupDispatchBypass
 		}
@@ -286,6 +304,10 @@ func billingGroupCanRebindRequestModel(c *gin.Context) bool {
 	if strings.HasSuffix(path, "/chat/completions") && c.GetString(billingGroupImageTaskModelKey) != "" {
 		// Chat's eligibility callback reuses its already prepared image task.
 		return false
+	}
+	if state := compositePlatformState(c); state != nil && state.active && !state.bound &&
+		(strings.HasSuffix(path, "/messages") || strings.HasSuffix(path, "/responses/compact")) {
+		return true
 	}
 	return strings.HasSuffix(path, "/responses") || strings.HasSuffix(path, "/chat/completions") ||
 		strings.HasSuffix(path, "/embeddings") || strings.Contains(path, "/v1beta/models/")
@@ -392,6 +414,7 @@ func applyBillingGroupContext(c *gin.Context, apiKey *service.APIKey, selection 
 	// handlers/services resolve the new group's platform.
 	ctx := service.ClearCompositeRouteContext(c.Request.Context())
 	ctx = context.WithValue(ctx, ctxkey.Group, selection.Group)
+	ctx = service.WithCompositeBillingSelection(ctx, selection)
 	c.Request = c.Request.WithContext(ctx)
 }
 
@@ -597,6 +620,15 @@ func tryAdvanceAPIKeyToNextBillingGroup(c *gin.Context, apiKey **service.APIKey,
 	if c == nil || c.Request == nil || apiKey == nil || *apiKey == nil {
 		return false
 	}
+	if state := compositePlatformState(c); state != nil && state.active {
+		if state.pending != nil && state.pending.kind == compositePlatformGroupRebind {
+			state.pending = nil
+		}
+		involved := state.scope != nil || ((*apiKey).Group != nil && (*apiKey).Group.Platform == service.PlatformComposite)
+		if involved && !compositePlatformReplaySafe(c, streamStarted, forcedAccount, false) {
+			return false
+		}
+	}
 	var upstreamFailure *service.UpstreamFailoverError
 	qualificationFailure := false
 	c.Set(billingGroupLocalFailureKey, false)
@@ -640,6 +672,7 @@ func tryAdvanceAPIKeyToNextBillingGroup(c *gin.Context, apiKey **service.APIKey,
 	delete(c.Keys, billingGroupValidationFailureKey)
 	c.Set(billingGroupLocalFailureKey, false)
 	c.Set(billingGroupUseUpstreamFailureKey, false)
+	markCompositePlatformGroupRebind(c, *apiKey, nextKey, failure)
 	*apiKey = nextKey
 	if subscription != nil {
 		*subscription = nextSub
@@ -674,6 +707,12 @@ func tryAdvanceAPIKeyToNextBillingGroupValidated(c *gin.Context, apiKey **servic
 	}
 	originalSelection, _ := middleware2.GetBillingGroupSelectionFromContext(c)
 	originalRequest := c.Request
+	originalDispatchPlatform, hadDispatchPlatform := c.Get("billing_group_dispatch_platform")
+	var originalScope *compositePlatformScope
+	var originalPending *compositePlatformYield
+	if state := compositePlatformState(c); state != nil {
+		originalScope, originalPending = state.scope, state.pending
+	}
 
 	for tryAdvanceAPIKeyToNextBillingGroup(c, apiKey, subscription, failure, streamStarted, forcedAccount) {
 		selection, _ := middleware2.GetBillingGroupSelectionFromContext(c)

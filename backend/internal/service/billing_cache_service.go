@@ -981,6 +981,41 @@ func (s *BillingCacheService) checkSimpleModeAPIKeyRateLimits(ctx context.Contex
 	return nil
 }
 
+// checkCompositeSelectionRPM reuses only successful RPM admission. Funding,
+// balance and platform quotas are deliberately checked by the caller each time.
+func (s *BillingCacheService) checkCompositeSelectionRPM(ctx context.Context, user *User, apiKey *APIKey, group *Group) error {
+	scope := compositeRequestAdmissionScopeFromContext(ctx)
+	if scope == nil || user == nil {
+		return s.checkRPM(ctx, user, group)
+	}
+	key := compositeRPMAdmissionKey{userID: user.ID}
+	if apiKey != nil {
+		key.apiKeyID = apiKey.ID
+	}
+	if group != nil {
+		key.selection.groupID = group.ID
+	}
+	if selection, ok := ctx.Value(compositeBillingSelectionContextKey{}).(compositeBillingSelectionKey); ok && selection.bound && selection.groupID == key.selection.groupID {
+		key.selection = selection
+	}
+
+	// Serialize check-and-record, including the increment itself: concurrent
+	// re-entry must not both increment before either publishes its success.
+	scope.mu.Lock()
+	defer scope.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, admitted := scope.rpm[key]; admitted {
+		return nil
+	}
+	admitted, err := s.checkRPMResult(ctx, user, group)
+	if err == nil && admitted {
+		scope.rpm[key] = struct{}{}
+	}
+	return err
+}
+
 // checkRPM 执行并行 RPM 限流，所有适用的限制同时生效，任一超限即拒绝：
 //
 //  1. (用户, 分组) rpm_override       — 最细粒度：管理员为特定用户在特定分组设定的专属限额。
@@ -991,9 +1026,17 @@ func (s *BillingCacheService) checkSimpleModeAPIKeyRateLimits(ctx context.Contex
 // 与旧版"级联互斥"设计不同，新版确保 user.rpm_limit 作为全局天花板不会被 group 或 override 覆盖。
 // Redis 故障一律 fail-open（打 warning，不阻塞业务）。
 func (s *BillingCacheService) checkRPM(ctx context.Context, user *User, group *Group) error {
+	_, err := s.checkRPMResult(ctx, user, group)
+	return err
+}
+
+// checkRPMResult distinguishes complete admission from fail-open so a failed
+// override lookup or counter increment is never recorded as request-local success.
+func (s *BillingCacheService) checkRPMResult(ctx context.Context, user *User, group *Group) (bool, error) {
 	if s == nil || s.userRPMCache == nil || user == nil {
-		return nil
+		return false, nil
 	}
+	admitted := true
 
 	// ── 第一层：分组级检查（override 或 group.rpm_limit） ──
 	if group != nil {
@@ -1009,6 +1052,7 @@ func (s *BillingCacheService) checkRPM(ctx context.Context, user *User, group *G
 					"Warning: rpm override lookup failed for user=%d group=%d: %v",
 					user.ID, group.ID, err,
 				)
+				admitted = false // fallback counters cannot complete an unknown override check
 			} else {
 				override = dbOverride
 			}
@@ -1024,9 +1068,9 @@ func (s *BillingCacheService) checkRPM(ctx context.Context, user *User, group *G
 						"Warning: rpm increment (override) failed for user=%d group=%d: %v",
 						user.ID, group.ID, incErr,
 					)
-					// fail-open
+					admitted = false // fail-open
 				} else if count > *override {
-					return ErrGroupRPMExceeded
+					return false, ErrGroupRPMExceeded
 				}
 			}
 			// override 命中后跳过 group.rpm_limit（override 替代 group），但不 return——继续检查 user 级。
@@ -1039,9 +1083,9 @@ func (s *BillingCacheService) checkRPM(ctx context.Context, user *User, group *G
 					"Warning: rpm increment (group) failed for user=%d group=%d: %v",
 					user.ID, group.ID, err,
 				)
-				// fail-open
+				admitted = false // fail-open
 			} else if count > group.RPMLimit {
-				return ErrGroupRPMExceeded
+				return false, ErrGroupRPMExceeded
 			}
 		}
 	}
@@ -1055,14 +1099,14 @@ func (s *BillingCacheService) checkRPM(ctx context.Context, user *User, group *G
 				"Warning: rpm increment (user) failed for user=%d: %v",
 				user.ID, err,
 			)
-			return nil // fail-open
+			return false, nil // fail-open
 		}
 		if count > user.RPMLimit {
-			return ErrUserRPMExceeded
+			return false, ErrUserRPMExceeded
 		}
 	}
 
-	return nil
+	return admitted, nil
 }
 
 func (s *BillingCacheService) minimumBalanceReserve() float64 {

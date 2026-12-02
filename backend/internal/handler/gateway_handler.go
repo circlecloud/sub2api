@@ -349,11 +349,17 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	// 判断是否真的绑定了粘性会话：有 sessionKey 且已经绑定到某个账号
 	hasBoundSession := sessionKey != "" && sessionBoundAccountID > 0
 	advanceMessagesBillingGroup := func(groupErr error) bool {
+		if tryYieldCompositePlatform(c, groupErr, streamStarted, false, false) {
+			return true
+		}
 		recordCurrentBillingGroupAccountFailure(c, groupErr, streamStarted, false)
 		if !tryAdvanceAPIKeyToNextBillingGroupValidated(c, &apiKey, &subscription, groupErr, streamStarted, false, func(nextKey *service.APIKey, nextSub *service.UserSubscription) error {
 			return h.billingCacheService.CheckBillingEligibility(c.Request.Context(), nextKey.User, nextKey, nextKey.Group, nextSub, service.QuotaPlatform(c.Request.Context(), nextKey))
 		}) {
 			return false
+		}
+		if compositePlatformYieldPending(c) {
+			return true
 		}
 		parsedReq.GroupID = apiKey.GroupID
 		channelMapping, _ = h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, reqModel)
@@ -380,6 +386,12 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 
 		for {
 			selection, err := h.gatewayService.SelectAccountWithLoadAwareness(c.Request.Context(), apiKey.GroupID, sessionKey, reqModel, fs.FailedAccountIDs, "", int64(0)) // Gemini 不使用会话限制
+			if err == nil && (selection == nil || selection.Account == nil) {
+				if selection != nil && selection.ReleaseFunc != nil {
+					selection.ReleaseFunc()
+				}
+				err = service.ErrNoAvailableAccounts
+			}
 			if err != nil {
 				if failoverClientGone(c) {
 					reqLog.Info("gateway.account_select_aborted_client_disconnected", zap.Error(err))
@@ -430,6 +442,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				default: // FailoverExhausted
 					terminalErr := billingGroupSelectionFailoverCause(err, fs.LastFailoverErr)
 					if advanceMessagesBillingGroup(terminalErr) {
+						if compositePlatformYieldPending(c) {
+							return
+						}
 						fs = NewFailoverState(h.maxAccountSwitchesGemini, false)
 						continue
 					}
@@ -545,6 +560,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				reqLog.Debug("gateway.account_slot_profit_vetoed", zap.Int64("account_id", account.ID), zap.String("reason", reason))
 				if fs.RecordProfitVeto(account.ID) == FailoverExhausted {
 					reqLog.Warn("gateway.profit_veto_attempts_exhausted", zap.Int("profit_veto_count", fs.ProfitVetoCount()))
+					if tryYieldCompositePlatform(c, service.ErrNoAvailableAccounts, streamStarted, false, false) {
+						return
+					}
 					markOpsRoutingCapacityLimited(c)
 					h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", profitVetoExhaustedMessage, streamStarted)
 					return
@@ -642,8 +660,11 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				var failoverErr *service.UpstreamFailoverError
 				if errors.As(err, &failoverErr) {
 					// 流式内容已写入客户端，无法撤销，禁止 failover 以防止流拼接腐化
-					if c.Writer.Size() != writerSizeBeforeForward {
-						h.handleFailoverExhausted(c, failoverErr, service.PlatformGemini, true)
+					if result != nil || c.Writer.Size() != writerSizeBeforeForward || c.Writer.Written() {
+						if result != nil {
+							submitForwardUsage(result)
+						}
+						h.handleFailoverExhausted(c, failoverErr, service.PlatformGemini, streamStarted || c.Writer.Written())
 						return
 					}
 					action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account, account.ID, account.Platform, service.SameAccountFailoverRetryLimit(account), failoverErr)
@@ -651,6 +672,21 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					case FailoverContinue:
 						continue
 					case FailoverExhausted:
+						if tryYieldCompositePlatform(c, failoverErr, streamStarted, false, result != nil) {
+							return
+						}
+						if apiKey.Group != nil && apiKey.Group.Platform == service.PlatformComposite && compositePlatformReplaySafe(c, streamStarted, false, result != nil) {
+							if advanceMessagesBillingGroup(failoverErr) {
+								if compositePlatformYieldPending(c) {
+									return
+								}
+								fs = NewFailoverState(h.maxAccountSwitchesGemini, false)
+								continue
+							}
+							if h.handleMultiGroupRouteUnavailable(c, streamStarted) {
+								return
+							}
+						}
 						h.handleFailoverExhausted(c, fs.LastFailoverErr, service.PlatformGemini, streamStarted)
 						return
 					case FailoverCanceled:
@@ -749,6 +785,12 @@ billingGroupLoop:
 				zap.Int("failed_account_count", len(fs.FailedAccountIDs)),
 			)
 			selection, err := h.gatewayService.SelectAccountWithLoadAwareness(c.Request.Context(), currentAPIKey.GroupID, sessionKey, reqModel, fs.FailedAccountIDs, parsedReq.MetadataUserID, subject.UserID)
+			if err == nil && (selection == nil || selection.Account == nil) {
+				if selection != nil && selection.ReleaseFunc != nil {
+					selection.ReleaseFunc()
+				}
+				err = service.ErrNoAvailableAccounts
+			}
 			if err != nil {
 				if failoverClientGone(c) {
 					reqLog.Info("gateway.account_select_aborted_client_disconnected", zap.Error(err))
@@ -820,10 +862,16 @@ billingGroupLoop:
 					return
 				default: // FailoverExhausted
 					terminalErr := billingGroupSelectionFailoverCause(err, fs.LastFailoverErr)
+					if tryYieldCompositePlatform(c, terminalErr, streamStarted, false, false) {
+						return
+					}
 					recordCurrentBillingGroupAccountFailure(c, terminalErr, streamStarted, false)
 					if tryAdvanceAPIKeyToNextBillingGroupValidated(c, &currentAPIKey, &currentSubscription, terminalErr, streamStarted, false, func(nextKey *service.APIKey, nextSub *service.UserSubscription) error {
 						return h.billingCacheService.CheckBillingEligibility(c.Request.Context(), nextKey.User, nextKey, nextKey.Group, nextSub, service.QuotaPlatform(c.Request.Context(), nextKey))
 					}) {
+						if compositePlatformYieldPending(c) {
+							return
+						}
 						if currentAPIKey.Group != nil {
 							fallbackGroupID = currentAPIKey.Group.FallbackGroupIDOnInvalidRequest
 							if forcePlatform, ok := middleware2.GetForcePlatformFromContext(c); ok {
@@ -974,6 +1022,9 @@ billingGroupLoop:
 				reqLog.Debug("gateway.account_slot_profit_vetoed", zap.Int64("account_id", account.ID), zap.String("reason", reason))
 				if fs.RecordProfitVeto(account.ID) == FailoverExhausted {
 					reqLog.Warn("gateway.profit_veto_attempts_exhausted", zap.Int("profit_veto_count", fs.ProfitVetoCount()))
+					if tryYieldCompositePlatform(c, service.ErrNoAvailableAccounts, streamStarted, false, false) {
+						return
+					}
 					markOpsRoutingCapacityLimited(c)
 					h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", profitVetoExhaustedMessage, streamStarted)
 					return
@@ -1246,8 +1297,12 @@ billingGroupLoop:
 				var failoverErr *service.UpstreamFailoverError
 				if errors.As(err, &failoverErr) {
 					// 流式内容已写入客户端，无法撤销，禁止 failover 以防止流拼接腐化
-					if c.Writer.Size() != writerSizeBeforeForward {
-						h.handleFailoverExhausted(c, failoverErr, account.Platform, true)
+					if result != nil || c.Writer.Size() != writerSizeBeforeForward || c.Writer.Written() {
+						if result != nil {
+							sessionRegistrations.Keep(account.ID, sessionKey)
+							submitForwardUsage(result)
+						}
+						h.handleFailoverExhausted(c, failoverErr, account.Platform, streamStarted || c.Writer.Written())
 						return
 					}
 					action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account, account.ID, account.Platform, service.SameAccountFailoverRetryLimit(account), failoverErr)
@@ -1255,6 +1310,31 @@ billingGroupLoop:
 					case FailoverContinue:
 						continue
 					case FailoverExhausted:
+						if tryYieldCompositePlatform(c, failoverErr, streamStarted, false, result != nil) {
+							return
+						}
+						if currentAPIKey.Group != nil && currentAPIKey.Group.Platform == service.PlatformComposite && compositePlatformReplaySafe(c, streamStarted, false, result != nil) {
+							recordCurrentBillingGroupAccountFailure(c, failoverErr, streamStarted, false)
+							if tryAdvanceAPIKeyToNextBillingGroupValidated(c, &currentAPIKey, &currentSubscription, failoverErr, streamStarted, false, func(nextKey *service.APIKey, nextSub *service.UserSubscription) error {
+								return h.billingCacheService.CheckBillingEligibility(c.Request.Context(), nextKey.User, nextKey, nextKey.Group, nextSub, service.QuotaPlatform(c.Request.Context(), nextKey))
+							}) {
+								if compositePlatformYieldPending(c) {
+									return
+								}
+								if currentAPIKey.Group != nil {
+									fallbackGroupID = currentAPIKey.Group.FallbackGroupIDOnInvalidRequest
+									platform = effectiveAPIKeyPlatform(c, currentAPIKey)
+								}
+								parsedReq.GroupID = currentAPIKey.GroupID
+								channelMapping, _ = h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), currentAPIKey.GroupID, reqModel)
+								hasBoundSession = false
+								sessionBoundAccountID = 0
+								continue billingGroupLoop
+							}
+							if h.handleMultiGroupRouteUnavailable(c, streamStarted) {
+								return
+							}
+						}
 						h.handleFailoverExhausted(c, fs.LastFailoverErr, account.Platform, streamStarted)
 						return
 					case FailoverCanceled:
@@ -1287,8 +1367,8 @@ billingGroupLoop:
 				}
 				reqLog.Error("gateway.forward_failed", forwardFailedFields...)
 				// Forward 与错误一起返回的部分结果：流中断前上游已计量的 usage 照常入账，
-				// 避免上游已产生消耗的请求完全漏记（#5148）。failover 错误恒定 result=nil，
-				// 不会走到这里重复计费。
+				// 避免上游已产生消耗的请求完全漏记（#5148）。可重试错误携带部分结果时
+				// 已在上方记录并结束，不会走到这里重复计费。
 				if result != nil {
 					sessionRegistrations.Keep(account.ID, sessionKey)
 					submitForwardUsage(result)
@@ -2432,6 +2512,15 @@ func (h *GatewayHandler) mapUpstreamError(statusCode int) (int, string, string) 
 	default:
 		return http.StatusBadGateway, "upstream_error", "Upstream request failed"
 	}
+}
+
+// accountSlotUnavailableFailoverCause preserves ordinary-group admission while
+// allowing a safe Composite terminal to advance after its last platform.
+func accountSlotUnavailableFailoverCause(c *gin.Context, apiKey *service.APIKey, streamStarted, forcedAccount bool) error {
+	if apiKey != nil && apiKey.Group != nil && apiKey.Group.Platform == service.PlatformComposite && compositePlatformReplaySafe(c, streamStarted, forcedAccount, false) {
+		return service.ErrNoAvailableAccounts
+	}
+	return errors.New("account concurrency slot unavailable")
 }
 
 func accountSelectionClientMessage(err error) string {

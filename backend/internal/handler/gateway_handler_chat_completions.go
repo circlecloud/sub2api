@@ -252,7 +252,14 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 		if failoverClientGone(c) {
 			return
 		}
-		selection, err := h.gatewayService.SelectAccountWithLoadAwareness(c.Request.Context(), apiKey.GroupID, selectionSessionHash, reqModel, fs.FailedAccountIDs, "", int64(0))
+		selectCtx := service.WithAccountInterfaceCapability(c.Request.Context(), service.AccountInterfaceCapabilityOpenAIChat)
+		selection, err := h.gatewayService.SelectAccountWithLoadAwareness(selectCtx, apiKey.GroupID, selectionSessionHash, reqModel, fs.FailedAccountIDs, "", int64(0))
+		if err == nil && (selection == nil || selection.Account == nil) {
+			if selection != nil && selection.ReleaseFunc != nil {
+				selection.ReleaseFunc()
+			}
+			err = service.ErrNoAvailableAccounts
+		}
 		if err != nil {
 			if failoverClientGone(c) {
 				reqLog.Info("gateway.cc.account_select_aborted_client_disconnected", zap.Error(err))
@@ -297,6 +304,18 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 				failoverClientGone(c)
 				return
 			default:
+				terminalErr := billingGroupSelectionFailoverCause(err, fs.LastFailoverErr)
+				if tryYieldCompositePlatform(c, terminalErr, streamStarted, false, false) {
+					return
+				}
+				recordCurrentBillingGroupAccountFailure(c, terminalErr, streamStarted, false)
+				if advanceToNextEligibleBillingGroup(billingGroupSelectionFailoverCause(err, fs.LastFailoverErr)) {
+					if compositePlatformYieldPending(c) {
+						return
+					}
+					refreshBillingGroupRouteContext()
+					continue
+				}
 				if h.handleCCMultiGroupRouteUnavailable(c, streamStarted) {
 					return
 				}
@@ -362,6 +381,9 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 			reqLog.Debug("gateway.cc.account_slot_profit_vetoed", zap.Int64("account_id", account.ID), zap.String("reason", reason))
 			if fs.RecordProfitVeto(account.ID) == FailoverExhausted {
 				reqLog.Warn("gateway.cc.profit_veto_attempts_exhausted", zap.Int("profit_veto_count", fs.ProfitVetoCount()))
+				if tryYieldCompositePlatform(c, service.ErrNoAvailableAccounts, streamStarted, false, false) {
+					return
+				}
 				h.chatCompletionsErrorResponse(c, http.StatusServiceUnavailable, "api_error", profitVetoExhaustedMessage)
 				return
 			}
@@ -427,7 +449,7 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 		}
 
 		// 提交 usage 记录。成功路径与"流中断但 Forward 已观测到 usage 的部分结果"
-		// 错误路径共用；failover 错误恒定 result=nil，不会重复计费。
+		// 错误路径共用；已有部分结果的尝试记录 usage 后结束，不再重放。
 		submitForwardUsage := func(result *service.ForwardResult) {
 			userAgent := c.GetHeader("User-Agent")
 			clientIP := ip.GetClientIP(c)
@@ -495,7 +517,13 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 				case FailoverContinue:
 					continue
 				case FailoverExhausted:
+					if tryYieldCompositePlatform(c, failoverErr, streamStarted, false, result != nil) {
+						return
+					}
 					if advanceToNextEligibleBillingGroup(billingGroupSelectionFailoverCause(err, fs.LastFailoverErr)) {
+						if compositePlatformYieldPending(c) {
+							return
+						}
 						refreshBillingGroupRouteContext()
 						reqLog.Warn("gateway.cc.upstream_failover_billing_group_switching",
 							zap.Int64("account_id", account.ID),

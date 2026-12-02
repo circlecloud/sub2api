@@ -120,6 +120,83 @@ func TestCompositePlatformDispatcherRebuildsOriginalInputAfterDefers(t *testing.
 	}
 }
 
+func TestCompositePlatformDispatcherAdaptsClaude55Thinking(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		thinking string
+		models   []string
+		want     []string
+	}{
+		{name: "first opus", thinking: `{"type":"enabled","budget_tokens":4096}`, models: []string{"claude-opus-5-5"}, want: []string{"adaptive"}},
+		{name: "later opus", thinking: `{"type":"enabled","budget_tokens":4096}`, models: []string{"claude-sonnet-4-5", "claude-opus-5-5"}, want: []string{"enabled", "adaptive"}},
+		{name: "first sonnet", thinking: `{"type":"disabled"}`, models: []string{"claude-sonnet-5-5"}, want: []string{"between_tools"}},
+		{name: "later sonnet", thinking: `{"type":"disabled"}`, models: []string{"claude-sonnet-4-5", "claude-sonnet-5-5"}, want: []string{"disabled", "between_tools"}},
+		{name: "opus to legacy restores budget", thinking: `{"type":"enabled","budget_tokens":4096}`, models: []string{"claude-opus-5-5", "claude-sonnet-4-5"}, want: []string{"adaptive", "enabled"}},
+		{name: "sonnet to legacy restores disabled", thinking: `{"type":"disabled"}`, models: []string{"claude-sonnet-5-5", "claude-sonnet-4-5"}, want: []string{"between_tools", "disabled"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"model":"public-alias","max_tokens":8192,"thinking":` + tc.thinking + `,"messages":[{"role":"user","content":"original"}]}`
+			c, _ := newCompositeFailoverContext(t, service.CompositeRouteEndpointMessages, body)
+			var routes []service.CompositeModelRoute
+			for i, model := range tc.models {
+				routes = append(routes, compositeFailoverRoute(int64(i+1), 1, service.CompositeRouteEndpointMessages, service.PlatformAnthropic, model))
+			}
+			resolver := service.NewCompositeRouteResolver(&compositeFailoverRouteRepo{routes: routes})
+			calls := 0
+			DispatchCompositePlatform(c, resolver, func(c *gin.Context) {
+				i := calls
+				calls++
+				wire, err := io.ReadAll(c.Request.Body)
+				require.NoError(t, err)
+				require.Equal(t, tc.models[i], gjson.GetBytes(wire, "model").String())
+				require.Equal(t, tc.want[i], gjson.GetBytes(wire, "thinking.type").String())
+				require.Equal(t, "original", gjson.GetBytes(wire, "messages.0.content").String())
+				budget := gjson.GetBytes(wire, "thinking.budget_tokens")
+				if tc.want[i] == "enabled" {
+					require.Equal(t, int64(4096), budget.Int())
+				} else {
+					require.False(t, budget.Exists())
+				}
+				if calls < len(tc.models) {
+					require.True(t, tryYieldCompositePlatform(c, service.ErrNoAvailableAccounts, false, false, false))
+					return
+				}
+				c.Status(http.StatusNoContent)
+			})
+			require.Equal(t, len(tc.models), calls)
+			require.Equal(t, http.StatusNoContent, c.Writer.Status())
+			require.JSONEq(t, body, string(compositePlatformState(c).body), "all candidates use unchanged client input")
+		})
+	}
+}
+
+func TestCompositePlatformDispatcherStopsOnModelRewriteError(t *testing.T) {
+	for _, retry := range []bool{false, true} {
+		t.Run(map[bool]string{false: "first candidate", true: "later candidate"}[retry], func(t *testing.T) {
+			c, _ := newCompositeFailoverContext(t, service.CompositeRouteEndpointMessages, `[]`)
+			routes := []service.CompositeModelRoute{compositeFailoverRoute(2, 1, service.CompositeRouteEndpointMessages, service.PlatformAnthropic, "claude-opus-5-5")}
+			if retry {
+				routes = append(routes, compositeFailoverRoute(1, 1, service.CompositeRouteEndpointMessages, service.PlatformAnthropic, "public-alias"))
+			}
+			resolver := service.NewCompositeRouteResolver(&compositeFailoverRouteRepo{routes: routes})
+			calls := 0
+			DispatchCompositePlatform(c, resolver, func(c *gin.Context) {
+				calls++
+				require.True(t, tryYieldCompositePlatform(c, service.ErrNoAvailableAccounts, false, false, false))
+			})
+			wantCalls := 0
+			if retry {
+				wantCalls = 1
+			}
+			require.Equal(t, wantCalls, calls)
+			require.True(t, c.IsAborted())
+			require.Equal(t, http.StatusInternalServerError, c.Writer.Status())
+			value, _ := c.Get("composite_test_recorder")
+			require.Contains(t, value.(*httptest.ResponseRecorder).Body.String(), "Failed to apply composite model route")
+		})
+	}
+}
+
 func TestCompositePlatformYieldRequiresCurrentRetryableFailureAndSafeResponse(t *testing.T) {
 	tests := []struct {
 		name                    string
