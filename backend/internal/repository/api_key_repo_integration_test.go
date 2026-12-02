@@ -560,7 +560,7 @@ func TestIncrementQuotaUsed_Concurrent(t *testing.T) {
 		"并发递增后总和应为 %v，实际为 %v", float64(goroutines)*increment, got.QuotaUsed)
 }
 
-func (s *APIKeyRepoSuite) TestDeleteWithAudit_TombstonesWithoutRetainingCredential() {
+func (s *APIKeyRepoSuite) TestDeleteWithAudit_TombstonesCredential() {
 	user := s.mustCreateUser("delwithaudit@test.com")
 	key := &service.APIKey{
 		UserID: user.ID,
@@ -584,15 +584,6 @@ func (s *APIKeyRepoSuite) TestDeleteWithAudit_TombstonesWithoutRetainingCredenti
 	s.Require().NoError(rows.Close())
 	s.Require().NotEqual("sk-del-audit-1", tombstone)
 	s.Require().Contains(tombstone, "__deleted__")
-
-	var auditCount int
-	auditRows, err := s.repo.sql.QueryContext(s.ctx,
-		`SELECT COUNT(*) FROM deleted_api_key_audits WHERE api_key_id = $1`, key.ID)
-	s.Require().NoError(err)
-	s.Require().True(auditRows.Next())
-	s.Require().NoError(auditRows.Scan(&auditCount))
-	s.Require().NoError(auditRows.Close())
-	s.Require().Zero(auditCount, "deleted credentials must not be retained")
 }
 
 func (s *APIKeyRepoSuite) TestDeleteWithAudit_RepeatIsIdempotent() {

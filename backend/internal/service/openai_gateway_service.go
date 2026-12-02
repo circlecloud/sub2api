@@ -642,6 +642,7 @@ func NewOpenAIGatewayService(
 	var balanceNotifyService *BalanceNotifyService
 	var settingService *SettingService
 	var userPlatformQuotaRepo UserPlatformQuotaRepository
+	var opsRealtimeCache OpsRealtimeCache
 	var openAIChatImageObjectStorage OpenAIChatImageMaterializer
 	var kiroAccountFlowLimiter *KiroAccountFlowLimiter
 	var proxyResolver *ProxyResolver
@@ -658,6 +659,8 @@ func NewOpenAIGatewayService(
 			settingService = v
 		case UserPlatformQuotaRepository:
 			userPlatformQuotaRepo = v
+		case OpsRealtimeCache:
+			opsRealtimeCache = v
 		case OpenAIChatImageMaterializer:
 			openAIChatImageObjectStorage = v
 		case *KiroAccountFlowLimiter:

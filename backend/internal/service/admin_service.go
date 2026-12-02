@@ -28,7 +28,7 @@ type AdminService interface {
 	FindActiveUsersByBlacklistedEmails(ctx context.Context, emails []string) ([]User, error)
 	// BatchDisableUsers 批量禁用普通用户，返回实际禁用的人数。
 	BatchDisableUsers(ctx context.Context, userIDs []int64) (int, error)
-	GetUserAPIKeys(ctx context.Context, userID int64, page, pageSize int, sortBy, sortOrder string) ([]APIKey, int64, error)
+	GetUserAPIKeys(ctx context.Context, userID int64, page, pageSize int, sortBy, sortOrder string, filters APIKeyListFilters) ([]APIKey, int64, error)
 	GetUserUsageStats(ctx context.Context, userID int64, period string) (any, error)
 	GetUserRPMStatus(ctx context.Context, userID int64) (*UserRPMStatus, error)
 	// GetUserBalanceHistory returns paginated balance/concurrency change records for a user.
@@ -321,6 +321,10 @@ type CreateGroupInput struct {
 	ProfitControlEnabled bool
 	ProfitMinMargin      *float64
 	ProfitSafetyBuffer   *float64
+	// Extra holds extensible group settings. The top-level concurrency remains
+	// a compatibility alias and loses to Extra when both are supplied.
+	Extra                   *domain.GroupExtra
+	SubscriptionConcurrency int
 	// 从指定分组复制账号（创建分组后在同一事务内绑定）
 	CopyAccountsFromGroupIDs []int64
 }
@@ -405,8 +409,71 @@ type UpdateGroupInput struct {
 	ProfitControlEnabled *bool
 	ProfitMinMargin      *float64
 	ProfitSafetyBuffer   *float64
+	// Extra is a managed-key patch. SubscriptionConcurrency remains a legacy alias.
+	Extra                   *domain.GroupExtra
+	SubscriptionConcurrency *int
 	// 从指定分组复制账号（同步操作：先清空当前分组的账号绑定，再绑定源分组的账号）
 	CopyAccountsFromGroupIDs []int64
+}
+
+// BulkUpdateGroupsInput describes a field-mask based update for multiple groups.
+// Only fields listed in FieldMask are applied; nil/false/0 values in Patch are
+// treated as explicit values when their field is present in FieldMask.
+type BulkUpdateGroupsInput struct {
+	GroupIDs  []int64              `json:"group_ids"`
+	FieldMask []string             `json:"field_mask"`
+	Patch     BulkUpdateGroupPatch `json:"patch"`
+}
+
+type BulkUpdateGroupPatch struct {
+	RateMultiplier *float64 `json:"rate_multiplier"`
+	IsExclusive    *bool    `json:"is_exclusive"`
+	Status         string   `json:"status"`
+
+	DailyLimitUSD   *float64 `json:"daily_limit_usd"`
+	WeeklyLimitUSD  *float64 `json:"weekly_limit_usd"`
+	MonthlyLimitUSD *float64 `json:"monthly_limit_usd"`
+
+	AllowImageGeneration *bool    `json:"allow_image_generation"`
+	ImageRateIndependent *bool    `json:"image_rate_independent"`
+	ImageRateMultiplier  *float64 `json:"image_rate_multiplier"`
+	ImagePrice1K         *float64 `json:"image_price_1k"`
+	ImagePrice2K         *float64 `json:"image_price_2k"`
+	ImagePrice4K         *float64 `json:"image_price_4k"`
+
+	ClaudeCodeOnly                  *bool  `json:"claude_code_only"`
+	FallbackGroupID                 *int64 `json:"fallback_group_id"`
+	FallbackGroupIDOnInvalidRequest *int64 `json:"fallback_group_id_on_invalid_request"`
+
+	ModelRouting         map[string][]int64 `json:"model_routing"`
+	ModelRoutingEnabled  *bool              `json:"model_routing_enabled"`
+	MCPXMLInject         *bool              `json:"mcp_xml_inject"`
+	SupportedModelScopes *[]string          `json:"supported_model_scopes"`
+
+	AllowMessagesDispatch       *bool                              `json:"allow_messages_dispatch"`
+	DefaultMappedModel          *string                            `json:"default_mapped_model"`
+	RequireOAuthOnly            *bool                              `json:"require_oauth_only"`
+	RequirePrivacySet           *bool                              `json:"require_privacy_set"`
+	MessagesDispatchModelConfig *OpenAIMessagesDispatchModelConfig `json:"messages_dispatch_model_config"`
+
+	RPMLimit                *int `json:"rpm_limit"`
+	SubscriptionConcurrency *int `json:"subscription_concurrency"`
+
+	CopyAccountsFromGroupIDs []int64 `json:"copy_accounts_from_group_ids"`
+}
+
+type BulkUpdateGroupsResult struct {
+	Success    int                     `json:"success"`
+	Failed     int                     `json:"failed"`
+	SuccessIDs []int64                 `json:"success_ids,omitempty"`
+	FailedIDs  []int64                 `json:"failed_ids,omitempty"`
+	Results    []BulkUpdateGroupResult `json:"results"`
+}
+
+type BulkUpdateGroupResult struct {
+	GroupID int64  `json:"group_id"`
+	Success bool   `json:"success"`
+	Error   string `json:"error,omitempty"`
 }
 
 type CreateAccountInput struct {
@@ -418,6 +485,7 @@ type CreateAccountInput struct {
 	Credentials        map[string]any
 	Extra              map[string]any
 	ProxyID            *int64
+	ProxyPoolConfig    *AccountProxyPoolConfig
 	Concurrency        int
 	Priority           int
 	RateMultiplier     *float64 // 账号计费倍率（>=0，允许 0）
@@ -437,20 +505,33 @@ type CreateAccountInput struct {
 // ShadowOptions is the input for CreateShadow.
 // The shadow holds no credentials — the scheduler transparently delegates to the parent account's tokens.
 type ShadowOptions struct {
+	ShadowType  string // spark (default) or excel
 	Name        string
 	Priority    int
 	Concurrency int
 	GroupIDs    []int64
+	// Excel owns its business proxy; Spark keeps parent-managed routing.
 	ProxyID         *int64
 	ProxyPoolConfig *AccountProxyPoolConfig
 }
 
+type OpenAICredentialMode string
+
+const (
+	OpenAICredentialModeSession       OpenAICredentialMode = "session"
+	OpenAICredentialModeAgentIdentity OpenAICredentialMode = "agent_identity"
+	OpenAICredentialModePAT           OpenAICredentialMode = "personal_access_token"
+)
+
 type UpdateAccountInput struct {
-	ProxyMode             string // 受限写入在验权后选择代理。
-	Name                  string
-	Notes                 *string
-	Type                  string // Account type: oauth, setup-token, apikey
-	Credentials           map[string]any
+	ProxyMode   string // 受限写入在验权后选择代理。
+	Name        string
+	Notes       *string
+	Type        string // Account type: oauth, setup-token, apikey
+	Credentials map[string]any
+	// ReplaceCredentials is reserved for locked internal reauthorization paths
+	// that have already built a complete credential snapshot.
+	ReplaceCredentials    bool
 	Extra                 map[string]any
 	ProxyID               *int64
 	ProxyPoolConfig       *AccountProxyPoolConfig
@@ -466,24 +547,38 @@ type UpdateAccountInput struct {
 	GroupSyncEnabled      *bool
 	RateSyncEnabled       *bool
 	SkipMixedChannelCheck bool // 跳过混合渠道检查（用户已确认风险）
+	// RequiredPlatform and AllowedCurrentTypes are enforced only by
+	// UpdateAccountAndClearError after the account row is locked. Handler-side
+	// checks remain a fast path, but these fields provide the transaction's final
+	// identity guarantee against concurrent account edits.
+	RequiredPlatform       string
+	AllowedCurrentTypes    []string
+	CredentialKeysToDelete []string
+	// OpenAICredentialMode makes directed OpenAI reauthorization replace the
+	// mutually exclusive authentication credential set while preserving model
+	// mappings and unrelated account configuration.
+	OpenAICredentialMode OpenAICredentialMode
 }
 
 // BulkUpdateAccountsInput describes the payload for bulk updating accounts.
 type BulkUpdateAccountsInput struct {
-	AccountIDs     []int64
-	Filters        *BulkUpdateAccountFilters
-	Name           string
-	ProxyID        *int64
-	Concurrency    *int
-	Priority       *int
-	RateMultiplier *float64 // 账号计费倍率（>=0，允许 0）
-	LoadFactor     *int
-	Status         string
-	Schedulable    *bool
-	GroupIDs       *[]int64
-	Credentials    map[string]any
-	Extra          map[string]any
-	ProbeEnabled   *bool
+	AccountIDs         []int64
+	Filters            *BulkUpdateAccountFilters
+	Name               string
+	ProxyID            *int64
+	ProxyPoolConfig    *AccountProxyPoolConfig
+	Concurrency        *int
+	Priority           *int
+	RateMultiplier     *float64 // 账号计费倍率（>=0，允许 0）
+	LoadFactor         *int
+	Status             string
+	Schedulable        *bool
+	ExpiresAt          *NullableInt64Update
+	AutoPauseOnExpired *bool
+	GroupIDs           *[]int64
+	Credentials        map[string]any
+	Extra              map[string]any
+	ProbeEnabled       *bool
 	// SkipMixedChannelCheck skips the mixed channel risk check when binding groups.
 	// This should only be set when the caller has explicitly confirmed the risk.
 	SkipMixedChannelCheck bool
@@ -548,6 +643,7 @@ type CreateProxyInput struct {
 	FallbackMode   string
 	BackupProxyID  *int64
 	ExpiryWarnDays int
+
 	PoolLinks                           string
 	PoolStrategy                        string
 	PoolEngine                          string
@@ -586,6 +682,7 @@ type UpdateProxyInput struct {
 	BackupProxyID  *int64
 	ClearBackupID  bool
 	ExpiryWarnDays *int
+
 	PoolLinks                           string
 	PoolStrategy                        string
 	PoolEngine                          string

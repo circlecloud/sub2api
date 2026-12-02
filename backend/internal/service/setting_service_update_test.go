@@ -17,8 +17,13 @@ import (
 )
 
 type settingUpdateRepoStub struct {
-	updates        map[string]string
-	setMultipleErr error
+	updates          map[string]string
+	setMultipleErr   error
+	getAllErr        error
+	getValueErrs     map[string]error
+	values           map[string]string
+	allowGetValue    bool
+	getMultipleCalls int
 }
 
 func (s *settingUpdateRepoStub) Get(ctx context.Context, key string) (*Setting, error) {
@@ -34,7 +39,17 @@ func (s *settingUpdateRepoStub) Set(ctx context.Context, key, value string) erro
 }
 
 func (s *settingUpdateRepoStub) GetMultiple(ctx context.Context, keys []string) (map[string]string, error) {
-	panic("unexpected GetMultiple call")
+	s.getMultipleCalls++
+	result := make(map[string]string, len(keys))
+	for _, key := range keys {
+		if s.values == nil {
+			continue
+		}
+		if value, ok := s.values[key]; ok {
+			result[key] = value
+		}
+	}
+	return result, nil
 }
 
 func (s *settingUpdateRepoStub) SetMultiple(ctx context.Context, settings map[string]string) error {
@@ -46,7 +61,14 @@ func (s *settingUpdateRepoStub) SetMultiple(ctx context.Context, settings map[st
 }
 
 func (s *settingUpdateRepoStub) GetAll(ctx context.Context) (map[string]string, error) {
-	panic("unexpected GetAll call")
+	if s.getAllErr != nil {
+		return nil, s.getAllErr
+	}
+	result := make(map[string]string, len(s.values))
+	for key, value := range s.values {
+		result[key] = value
+	}
+	return result, nil
 }
 
 func (s *settingUpdateRepoStub) Delete(ctx context.Context, key string) error {
@@ -264,6 +286,15 @@ func TestSettingService_UpdateSettings_DefaultSubscriptions_ValidGroup(t *testin
 	require.Equal(t, []DefaultSubscriptionSetting{
 		{GroupID: 11, ValidityDays: 30},
 	}, got)
+}
+
+func TestSettingServiceGetOpenAIUsageProbeMethodDefaultsToWham(t *testing.T) {
+	ctx := context.Background()
+	svc := &SettingService{}
+	require.Equal(t, string(OpenAIUsageProbeMethodWham), svc.GetOpenAIUsageProbeMethod(ctx))
+
+	svc = &SettingService{settingRepo: &settingUpdateRepoStub{allowGetValue: true, values: map[string]string{}}}
+	require.Equal(t, string(OpenAIUsageProbeMethodWham), svc.GetOpenAIUsageProbeMethod(ctx))
 }
 
 func TestSettingService_UpdateSettings_DefaultSubscriptions_RejectsNonSubscriptionGroup(t *testing.T) {

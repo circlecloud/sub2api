@@ -47,7 +47,21 @@ func (h *OpsHandler) GetConcurrencyStats(c *gin.Context) {
 		groupID = &id
 	}
 
-	platform, group, account, collectedAt, err := h.opsService.GetConcurrencyStats(c.Request.Context(), platformFilter, groupID)
+	includeAccount := parseOpsExplicitIncludeAccount(c.Query("include_account"))
+	scopeRaw := strings.TrimSpace(c.Query("scope"))
+	if scopeRaw != "" {
+		switch strings.ToLower(scopeRaw) {
+		case "platform", "group", "account":
+		default:
+			response.BadRequest(c, "Invalid scope")
+			return
+		}
+	}
+	if strings.EqualFold(scopeRaw, "account") {
+		includeAccount = true
+	}
+	scope := normalizeOpsRealtimeScopeForHandler(scopeRaw, platformFilter, groupID, includeAccount)
+	platform, group, account, collectedAt, err := h.opsService.GetConcurrencyStatsWithOptions(c.Request.Context(), platformFilter, groupID, scope)
 	if err != nil {
 		if isOpsRealtimeRequestCanceled(c, err) {
 			return
@@ -146,7 +160,21 @@ func (h *OpsHandler) GetAccountAvailability(c *gin.Context) {
 		groupID = &id
 	}
 
-	platformStats, groupStats, accountStats, collectedAt, err := h.opsService.GetAccountAvailabilityStats(c.Request.Context(), platform, groupID)
+	includeAccount := parseOpsExplicitIncludeAccount(c.Query("include_account"))
+	scopeRaw := strings.TrimSpace(c.Query("scope"))
+	if scopeRaw != "" {
+		switch strings.ToLower(scopeRaw) {
+		case "platform", "group", "account":
+		default:
+			response.BadRequest(c, "Invalid scope")
+			return
+		}
+	}
+	if strings.EqualFold(scopeRaw, "account") {
+		includeAccount = true
+	}
+	scope := normalizeOpsRealtimeScopeForHandler(scopeRaw, platform, groupID, includeAccount)
+	platformStats, groupStats, accountStats, collectedAt, err := h.opsService.GetAccountAvailabilityStatsWithOptions(c.Request.Context(), platform, groupID, scope)
 	if err != nil {
 		if isOpsRealtimeRequestCanceled(c, err) {
 			return
@@ -180,8 +208,86 @@ func isOpsRealtimeRequestCanceled(c *gin.Context, err error) bool {
 	return strings.Contains(err.Error(), "canceling statement due to user request")
 }
 
+// GetOpenAIWarmPoolStats returns realtime OpenAI warm-pool visibility data.
+// GET /api/v1/admin/ops/openai-warm-pool
+//
+// Query params:
+// - group_id: optional
+// - include_account: optional
+// - accounts_only: optional
+// - account_state: optional
+// - page/page_size: optional, only applied for ready-list requests
+func (h *OpsHandler) GetOpenAIWarmPoolStats(c *gin.Context) {
+	if h.opsService == nil {
+		response.Error(c, http.StatusServiceUnavailable, "Ops service not available")
+		return
+	}
+	if err := h.opsService.RequireMonitoringEnabled(c.Request.Context()); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
 
+	var groupID *int64
+	if v := strings.TrimSpace(c.Query("group_id")); v != "" {
+		id, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || id <= 0 {
+			response.BadRequest(c, "Invalid group_id")
+			return
+		}
+		groupID = &id
+	}
 
+	includeAccount := parseOpsWarmPoolIncludeAccount(c, groupID)
+	accountState := parseOpsWarmPoolAccountState(c.Query("account_state"))
+	if strings.TrimSpace(c.Query("account_state")) != "" && accountState == "" {
+		response.BadRequest(c, "Invalid account_state")
+		return
+	}
+	accountsOnly := parseOpsExplicitIncludeAccount(strings.TrimSpace(c.Query("accounts_only")))
+	if accountsOnly {
+		includeAccount = true
+	}
+
+	page, pageSize, paginate := shouldPaginateOpsWarmPoolReadyList(c, includeAccount, accountsOnly, accountState)
+	var stats *service.OpsOpenAIWarmPoolStats
+	var err error
+	if paginate {
+		stats, err = h.opsService.GetOpenAIWarmPoolStatsWithPage(c.Request.Context(), groupID, includeAccount, accountState, accountsOnly, page, pageSize)
+	} else {
+		stats, err = h.opsService.GetOpenAIWarmPoolStatsWithOptions(c.Request.Context(), groupID, includeAccount, accountState, accountsOnly)
+	}
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, stats)
+}
+
+// TriggerOpenAIWarmPoolGlobalRefill manually refills the OpenAI global warm pool.
+// POST /api/v1/admin/ops/openai-warm-pool/refill-global
+func (h *OpsHandler) TriggerOpenAIWarmPoolGlobalRefill(c *gin.Context) {
+	if h.opsService == nil {
+		response.Error(c, http.StatusServiceUnavailable, "Ops service not available")
+		return
+	}
+	if err := h.opsService.TriggerOpenAIWarmPoolGlobalRefill(c.Request.Context()); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, gin.H{"ok": true})
+}
+
+//nolint:unused // 预留给后续 ops 账户明细筛选接线
+func parseOpsIncludeAccount(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return true
+	}
+}
 
 func parseOpsExplicitIncludeAccount(v string) bool {
 	switch strings.ToLower(strings.TrimSpace(v)) {
@@ -199,6 +305,27 @@ func parseOpsWarmPoolIncludeAccount(c *gin.Context, groupID *int64) bool {
 		}
 	}
 	return groupID != nil && *groupID > 0
+}
+
+func normalizeOpsRealtimeScopeForHandler(raw string, platformFilter string, groupIDFilter *int64, includeAccount bool) service.OpsRealtimeScope {
+	scopeRaw := strings.TrimSpace(raw)
+	if strings.EqualFold(scopeRaw, "account") {
+		includeAccount = true
+	}
+	if scopeRaw == "" && groupIDFilter != nil && *groupIDFilter > 0 {
+		if includeAccount {
+			scopeRaw = "account"
+		} else {
+			scopeRaw = "group"
+		}
+	}
+	if scopeRaw == "" && strings.TrimSpace(platformFilter) != "" {
+		scopeRaw = "group"
+	}
+	if scopeRaw == "" {
+		scopeRaw = "platform"
+	}
+	return service.NormalizeOpsRealtimeScope(scopeRaw, platformFilter, groupIDFilter, includeAccount)
 }
 
 func parseOpsWarmPoolAccountState(v string) string {
@@ -220,6 +347,7 @@ func shouldPaginateOpsWarmPoolReadyList(c *gin.Context, includeAccount, accounts
 	page, pageSize = response.ParsePagination(c)
 	return page, pageSize, true
 }
+
 func parseOpsRealtimeWindow(v string) (time.Duration, string, bool) {
 	switch strings.ToLower(strings.TrimSpace(v)) {
 	case "", "1min", "1m":
@@ -274,13 +402,15 @@ func (h *OpsHandler) GetRealtimeTrafficSummary(c *gin.Context) {
 
 	if !h.opsService.IsRealtimeMonitoringEnabled(c.Request.Context()) {
 		disabledSummary := &service.OpsRealtimeTrafficSummary{
-			Window:    windowLabel,
-			StartTime: startTime,
-			EndTime:   endTime,
-			Platform:  platform,
-			GroupID:   groupID,
-			QPS:       service.OpsRateSummary{},
-			TPS:       service.OpsRateSummary{},
+			Window:             windowLabel,
+			StartTime:          startTime,
+			EndTime:            endTime,
+			Platform:           platform,
+			GroupID:            groupID,
+			RecentRequestCount: 0,
+			RecentErrorCount:   0,
+			QPS:                service.OpsRateSummary{},
+			TPS:                service.OpsRateSummary{},
 		}
 		response.Success(c, gin.H{
 			"enabled":   false,

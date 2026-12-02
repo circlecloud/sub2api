@@ -68,6 +68,37 @@ func parseOpsViewParam(c *gin.Context) string {
 	}
 }
 
+func parseOpsStatusCodeFilter(c *gin.Context) ([]int, bool, error) {
+	if c == nil {
+		return nil, false, nil
+	}
+	if statusCodesStr := strings.TrimSpace(c.Query("status_codes")); statusCodesStr != "" {
+		parts := strings.Split(statusCodesStr, ",")
+		out := make([]int, 0, len(parts))
+		for _, part := range parts {
+			p := strings.TrimSpace(part)
+			if p == "" {
+				continue
+			}
+			n, err := strconv.Atoi(p)
+			if err != nil || n < 0 {
+				return nil, false, fmt.Errorf("Invalid status_codes")
+			}
+			out = append(out, n)
+		}
+		return out, false, nil
+	}
+
+	switch strings.ToLower(strings.TrimSpace(c.Query("status_codes_other"))) {
+	case "", "0", "false", "no":
+		return nil, false, nil
+	case "1", "true", "yes":
+		return nil, true, nil
+	default:
+		return nil, false, fmt.Errorf("Invalid status_codes_other")
+	}
+}
+
 func NewOpsHandler(opsService *service.OpsService) *OpsHandler {
 	return &OpsHandler{opsService: opsService}
 }
@@ -183,23 +214,13 @@ func (h *OpsHandler) GetErrorLogs(c *gin.Context) {
 			return
 		}
 	}
-	if statusCodesStr := strings.TrimSpace(c.Query("status_codes")); statusCodesStr != "" {
-		parts := strings.Split(statusCodesStr, ",")
-		out := make([]int, 0, len(parts))
-		for _, part := range parts {
-			p := strings.TrimSpace(part)
-			if p == "" {
-				continue
-			}
-			n, err := strconv.Atoi(p)
-			if err != nil || n < 0 {
-				response.BadRequest(c, "Invalid status_codes")
-				return
-			}
-			out = append(out, n)
-		}
-		filter.StatusCodes = out
+	statusCodes, statusCodesOther, err := parseOpsStatusCodeFilter(c)
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
 	}
+	filter.StatusCodes = statusCodes
+	filter.StatusCodesOther = statusCodesOther
 
 	applyOpsErrorSortParams(c, filter)
 
@@ -296,23 +317,13 @@ func (h *OpsHandler) ListRequestErrors(c *gin.Context) {
 			return
 		}
 	}
-	if statusCodesStr := strings.TrimSpace(c.Query("status_codes")); statusCodesStr != "" {
-		parts := strings.Split(statusCodesStr, ",")
-		out := make([]int, 0, len(parts))
-		for _, part := range parts {
-			p := strings.TrimSpace(part)
-			if p == "" {
-				continue
-			}
-			n, err := strconv.Atoi(p)
-			if err != nil || n < 0 {
-				response.BadRequest(c, "Invalid status_codes")
-				return
-			}
-			out = append(out, n)
-		}
-		filter.StatusCodes = out
+	statusCodes, statusCodesOther, err := parseOpsStatusCodeFilter(c)
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
 	}
+	filter.StatusCodes = statusCodes
+	filter.StatusCodesOther = statusCodesOther
 
 	applyOpsErrorSortParams(c, filter)
 
@@ -510,23 +521,13 @@ func (h *OpsHandler) ListUpstreamErrors(c *gin.Context) {
 			return
 		}
 	}
-	if statusCodesStr := strings.TrimSpace(c.Query("status_codes")); statusCodesStr != "" {
-		parts := strings.Split(statusCodesStr, ",")
-		out := make([]int, 0, len(parts))
-		for _, part := range parts {
-			p := strings.TrimSpace(part)
-			if p == "" {
-				continue
-			}
-			n, err := strconv.Atoi(p)
-			if err != nil || n < 0 {
-				response.BadRequest(c, "Invalid status_codes")
-				return
-			}
-			out = append(out, n)
-		}
-		filter.StatusCodes = out
+	statusCodes, statusCodesOther, err := parseOpsStatusCodeFilter(c)
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
 	}
+	filter.StatusCodes = statusCodes
+	filter.StatusCodesOther = statusCodesOther
 
 	applyOpsErrorSortParams(c, filter)
 

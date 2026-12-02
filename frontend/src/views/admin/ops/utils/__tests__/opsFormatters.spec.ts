@@ -1,6 +1,21 @@
 import { describe, expect, it } from 'vitest'
 
-import { formatMemorySizeMB } from '../opsFormatters'
+import { formatMemorySizeMB, opsRequestTypeLabelKey } from '../opsFormatters'
+
+describe('opsRequestTypeLabelKey', () => {
+  it.each([
+    [1, 'requestTypeSync'],
+    [2, 'requestTypeStream'],
+    [3, 'requestTypeWs'],
+    [4, 'requestTypeCyberBlocked'],
+  ] as const)('maps request_type=%s to %s', (type, key) => {
+    expect(opsRequestTypeLabelKey(type)).toBe(key)
+  })
+
+  it.each([0, 5, 99, null, undefined])('keeps request_type=%s unknown', (type) => {
+    expect(opsRequestTypeLabelKey(type)).toBeNull()
+  })
+})
 
 describe('formatMemorySizeMB', () => {
   it('keeps capacities below one GiB in MB', () => {

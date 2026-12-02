@@ -14,6 +14,7 @@ export interface OpsRequestDetailsPreset {
   title: string
   kind?: OpsRequestDetailsParams['kind']
   sort?: OpsRequestDetailsParams['sort']
+  metric?: 'duration' | 'ttft'
   min_duration_ms?: number
   max_duration_ms?: number
 }
@@ -21,6 +22,8 @@ export interface OpsRequestDetailsPreset {
 interface Props {
   modelValue: boolean
   timeRange: string
+  customStartTime?: string | null
+  customEndTime?: string | null
   preset: OpsRequestDetailsPreset
   platform?: string
   groupId?: number | null
@@ -49,21 +52,81 @@ const accountNameById = ref<Map<number, string>>(new Map())
 
 const close = () => emit('update:modelValue', false)
 
-const showTTFT = computed(() => props.preset.sort === 'ttft_desc')
+const showTTFT = computed(() => (props.preset.metric ?? (props.preset.sort === 'ttft_desc' ? 'ttft' : 'duration')) === 'ttft')
 const latencyLabel = computed(() => t(showTTFT.value ? 'admin.ops.ttftLabel' : 'admin.ops.requestDetails.table.duration'))
 
 function formatLatency(row: OpsRequestDetail): string {
-  const value = showTTFT.value ? row.first_token_ms : row.duration_ms
-  return typeof value === 'number' ? `${value} ms` : '-'
+  return formatLatencyValue(row, showTTFT.value ? 'ttft' : 'duration')
 }
 
 const rangeLabel = computed(() => {
+  if (props.timeRange === 'custom' && props.customStartTime && props.customEndTime) {
+    return `${formatDateTime(props.customStartTime)} - ${formatDateTime(props.customEndTime)}`
+  }
   const minutes = parseTimeRangeMinutes(props.timeRange)
   if (minutes >= 60) return t('admin.ops.requestDetails.rangeHours', { n: Math.round(minutes / 60) })
   return t('admin.ops.requestDetails.rangeMinutes', { n: minutes })
 })
 
+const latencyMetric = computed<'duration' | 'ttft'>(() => showTTFT.value ? 'ttft' : 'duration')
+const latencyColumns = computed<Array<'duration' | 'ttft'>>(() =>
+  latencyMetric.value === 'ttft' ? ['ttft', 'duration'] : ['duration', 'ttft']
+)
+const showTTFTBreakdown = computed(() => latencyMetric.value === 'ttft' || items.value.some((row) => (
+  typeof row.auth_latency_ms === 'number' ||
+  typeof row.routing_latency_ms === 'number' ||
+  typeof row.gateway_prepare_latency_ms === 'number' ||
+  typeof row.upstream_latency_ms === 'number' ||
+  shouldShowFirstByteLatency(row) ||
+  getStreamFirstEventLatency(row) != null
+)))
+const getLatencyColumnLabel = (metric: 'duration' | 'ttft') =>
+  metric === 'ttft'
+    ? t('admin.ops.requestDetails.table.ttft')
+    : t('admin.ops.requestDetails.table.duration')
+const normalizeLatencyMs = (value?: number | string | null) => {
+  if (value == null) return null
+  const normalized = typeof value === 'number' ? value : Number(value)
+  return Number.isFinite(normalized) ? normalized : null
+}
+const formatLatencyMetric = (value?: number | string | null) => {
+  const normalized = normalizeLatencyMs(value)
+  return typeof normalized === 'number' ? `${normalized} ms` : '-'
+}
+const shouldShowFirstByteLatency = (row: Pick<OpsRequestDetail, 'first_byte_ms' | 'first_token_ms' | 'ttft_ms'>) => {
+  const firstByte = normalizeLatencyMs(row.first_byte_ms)
+  const ttft = normalizeLatencyMs(row.first_token_ms ?? row.ttft_ms)
+  return firstByte != null && formatLatencyMetric(firstByte) !== formatLatencyMetric(ttft)
+}
+const getStreamFirstEventLatency = (row: Pick<OpsRequestDetail, 'stream_first_event_ms'>) =>
+  normalizeLatencyMs(row.stream_first_event_ms)
+const formatLatencyValue = (row: OpsRequestDetail, metric: 'duration' | 'ttft') => {
+  const value = metric === 'ttft' ? (row.first_token_ms ?? row.ttft_ms) : row.duration_ms
+  return formatLatencyMetric(value)
+}
+const formatUserDisplay = (row: OpsRequestDetail) => row.user_email || (row.user_id != null ? String(row.user_id) : '-')
+const formatAccountDisplay = (row: OpsRequestDetail) => accountLabel(row)
+const formatAPIKeyDisplay = (row: OpsRequestDetail) => row.api_key_name || (row.api_key_id != null ? String(row.api_key_id) : '-')
+const formatGroupDisplay = (row: OpsRequestDetail) => row.group_name || (row.group_id != null ? String(row.group_id) : '-')
+
+const getTTFTBreakdownItems = (row: OpsRequestDetail) => [
+  { label: t('admin.ops.requestDetails.breakdown.auth'), value: normalizeLatencyMs(row.auth_latency_ms) },
+  { label: t('admin.ops.requestDetails.breakdown.routing'), value: normalizeLatencyMs(row.routing_latency_ms) },
+  { label: t('admin.ops.requestDetails.breakdown.prepare'), value: normalizeLatencyMs(row.gateway_prepare_latency_ms) },
+  { label: t('admin.ops.requestDetails.breakdown.headers'), value: normalizeLatencyMs(row.upstream_latency_ms) },
+  { label: t('admin.ops.requestDetails.breakdown.firstByte'), value: shouldShowFirstByteLatency(row) ? normalizeLatencyMs(row.first_byte_ms) : null },
+  { label: t('admin.ops.requestDetails.breakdown.firstEvent'), value: getStreamFirstEventLatency(row) }
+].filter((item): item is { label: string; value: number } => item.value != null)
+const hasTTFTBreakdown = (row: OpsRequestDetail) => getTTFTBreakdownItems(row).length > 0
+
 function buildTimeParams(): Pick<OpsRequestDetailsParams, 'start_time' | 'end_time'> {
+  if (props.timeRange === 'custom' && props.customStartTime && props.customEndTime) {
+    return {
+      start_time: props.customStartTime,
+      end_time: props.customEndTime
+    }
+  }
+
   const minutes = parseTimeRangeMinutes(props.timeRange)
   const endTime = new Date()
   const startTime = new Date(endTime.getTime() - minutes * 60 * 1000)
@@ -121,6 +184,8 @@ watch(
 watch(
   () => [
     props.timeRange,
+    props.customStartTime,
+    props.customEndTime,
     props.platform,
     props.groupId,
     props.preset.kind,
@@ -163,7 +228,7 @@ const kindBadgeClass = (kind: string) => {
   return 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-300'
 }
 
-// 明细行只带 account_id；账号名来自 lite 账号列表映射，缺项时强制刷新一次缓存（新建账号场景）。
+// 明细行缺少账号名时使用 lite 账号列表映射，缺项时强制刷新一次缓存（新建账号场景）。
 async function refreshAccountNames() {
   const ids = items.value
     .map(row => row.account_id)
@@ -179,6 +244,7 @@ async function refreshAccountNames() {
 }
 
 function accountLabel(row: OpsRequestDetail): string {
+  if (row.account_name) return row.account_name
   const id = row.account_id
   if (typeof id !== 'number' || id <= 0) return '-'
   return accountNameById.value.get(id) || `#${id}`
@@ -279,10 +345,26 @@ function accountLabel(row: OpsRequestDetail): string {
                     {{ t('admin.ops.requestDetails.table.model') }}
                   </th>
                   <th class="px-4 py-3 text-left text-[11px] font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400">
-                    {{ t('admin.ops.requestDetails.table.account') }}
+                    {{ t('admin.ops.errorLog.user') }} / {{ t('admin.ops.errorDetail.account') }} / API Key
                   </th>
                   <th class="px-4 py-3 text-left text-[11px] font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400">
-                    {{ latencyLabel }}
+                    {{ t('admin.ops.errorLog.group') }}
+                  </th>
+                  <th
+                    v-for="metric in latencyColumns"
+                    :key="metric"
+                    class="px-4 py-3 text-left text-[11px] font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400"
+                  >
+                    {{ getLatencyColumnLabel(metric) }}
+                  </th>
+                  <th
+                    v-if="showTTFTBreakdown"
+                    class="px-4 py-3 text-left text-[11px] font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400"
+                  >
+                    <div>{{ t('admin.ops.requestDetails.table.diagnosis') }}</div>
+                    <div class="mt-1 text-[10px] font-medium normal-case tracking-normal text-gray-400 dark:text-gray-500">
+                      {{ t('admin.ops.requestDetails.table.diagnosisHint') }}
+                    </div>
                   </th>
                   <th class="px-4 py-3 text-left text-[11px] font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400">
                     {{ t('admin.ops.requestDetails.table.status') }}
@@ -311,11 +393,51 @@ function accountLabel(row: OpsRequestDetail): string {
                   <td class="max-w-[240px] truncate px-4 py-3 text-xs text-gray-600 dark:text-gray-300" :title="row.model || ''">
                     {{ row.model || '-' }}
                   </td>
-                  <td class="max-w-[180px] truncate px-4 py-3 text-xs text-gray-600 dark:text-gray-300" :title="accountLabel(row)">
-                    {{ accountLabel(row) }}
+                  <td class="px-4 py-3 text-xs text-gray-600 dark:text-gray-300">
+                    <div class="max-w-[180px] space-y-0.5">
+                      <div class="truncate font-medium text-gray-800 dark:text-gray-100" :title="formatUserDisplay(row)">
+                        {{ formatUserDisplay(row) }}
+                      </div>
+                      <div class="truncate text-[11px] text-gray-600 dark:text-gray-300" :title="formatAccountDisplay(row)">
+                        {{ formatAccountDisplay(row) }}
+                      </div>
+                      <div class="truncate font-mono text-[10px] text-gray-500 dark:text-gray-400" :title="formatAPIKeyDisplay(row)">
+                        {{ formatAPIKeyDisplay(row) }}
+                      </div>
+                    </div>
                   </td>
-                  <td class="whitespace-nowrap px-4 py-3 text-xs text-gray-600 dark:text-gray-300">
-                    {{ formatLatency(row) }}
+                  <td class="max-w-[140px] truncate px-4 py-3 text-xs text-gray-600 dark:text-gray-300" :title="formatGroupDisplay(row)">
+                    {{ formatGroupDisplay(row) }}
+                  </td>
+                  <td
+                    v-for="metric in latencyColumns"
+                    :key="`${idx}-${metric}`"
+                    class="whitespace-nowrap px-4 py-3 text-xs text-gray-600 dark:text-gray-300"
+                  >
+                    <div>{{ formatLatencyValue(row, metric) }}</div>
+                    <div
+                      v-if="metric === 'ttft' && shouldShowFirstByteLatency(row)"
+                      data-testid="ops-request-detail-first-byte"
+                      class="mt-0.5 text-[10px] text-gray-400 dark:text-gray-500"
+                    >
+                      {{ t('admin.ops.requestDetails.table.firstByte') }} {{ formatLatencyMetric(row.first_byte_ms) }}
+                    </div>
+                  </td>
+                  <td
+                    v-if="showTTFTBreakdown"
+                    class="min-w-[260px] px-4 py-3 text-xs text-gray-600 dark:text-gray-300"
+                  >
+                    <div v-if="hasTTFTBreakdown(row)" class="grid grid-cols-2 gap-x-3 gap-y-1">
+                      <div
+                        v-for="item in getTTFTBreakdownItems(row)"
+                        :key="`${idx}-${item.label}`"
+                        class="flex items-baseline gap-1 whitespace-nowrap"
+                      >
+                        <span class="text-gray-400 dark:text-gray-500">{{ item.label }}:</span>
+                        <span class="font-medium text-gray-700 dark:text-gray-200">{{ formatLatencyMetric(item.value) }}</span>
+                      </div>
+                    </div>
+                    <span v-else class="text-gray-400">-</span>
                   </td>
                   <td class="whitespace-nowrap px-4 py-3 text-xs text-gray-600 dark:text-gray-300">
                     {{ row.status_code ?? '-' }}

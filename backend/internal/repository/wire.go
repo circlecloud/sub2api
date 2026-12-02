@@ -138,6 +138,10 @@ var ProviderSet = wire.NewSet(
 	NewOpenAI403CounterCache,
 	NewInternal500CounterCache,
 	ProvideConcurrencyCache,
+	NewProxyPoolAssignmentCache,
+	NewProxyPoolMemberQualityCache,
+	NewProxyPoolSelectionStore,
+	NewProxyPoolMemberObservabilityCache,
 	ProvideSessionLimitCache,
 	NewRPMCache,
 	NewUserRPMCache,
@@ -155,6 +159,7 @@ var ProviderSet = wire.NewSet(
 	NewBatchImageDownloadLimiter,
 	NewLeaderLockCache,
 	ProvideSchedulerCache,
+	NewOpsRealtimeCache,
 	NewSchedulerOutboxRepository,
 	NewAuthCacheInvalidationOutboxRepository,
 	NewProxyLatencyCache,
@@ -173,6 +178,7 @@ var ProviderSet = wire.NewSet(
 
 	// Backup infrastructure
 	NewPgDumper,
+	NewS3ObjectStoreFactory,
 	NewS3BackupStoreFactory,
 
 	// Image storage (async image task result offload)

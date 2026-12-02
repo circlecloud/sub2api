@@ -64,17 +64,6 @@ func (r *duplicateChannelMonitorRepoStub) FindByDuplicateOperationID(_ context.C
 	return &cloned, nil
 }
 
-func cloneStringMap(source map[string]string) map[string]string {
-	if source == nil {
-		return nil
-	}
-	cloned := make(map[string]string, len(source))
-	for key, value := range source {
-		cloned[key] = value
-	}
-	return cloned
-}
-
 func mustCloneJSONMap(source map[string]any) map[string]any {
 	if source == nil {
 		return nil

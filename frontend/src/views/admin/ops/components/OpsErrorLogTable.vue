@@ -22,7 +22,7 @@
         </template>
 
         <template #cell-type="{ row }">
-          <span class="inline-flex items-center rounded px-2 py-0.5 text-xs font-medium" :class="getTypeBadge(row).className">
+          <span data-testid="error-type-badge" class="inline-flex items-center rounded px-2 py-0.5 text-xs font-medium" :class="getTypeBadge(row).className">
             {{ getTypeBadge(row).label }}
           </span>
         </template>
@@ -122,7 +122,11 @@
               v-if="effectiveRequestType(row) > 0"
               data-testid="request-type-badge"
               class="inline-flex items-center rounded px-2 py-0.5 text-xs font-medium bg-gray-100 text-gray-800 dark:bg-dark-700 dark:text-gray-200"
-            >{{ formatRequestType(row.request_type) }}</span>
+            >{{ formatRequestType(effectiveRequestType(row)) }}</span>
+            <span
+              v-if="isUpstreamRow(row) && rectifierRetryCount(row) > 0"
+              class="inline-flex items-center rounded px-2 py-0.5 text-xs font-medium bg-blue-100 text-blue-800 dark:bg-blue-900 dark:text-blue-200"
+            >{{ t('admin.ops.rectifierRetries') }} {{ rectifierRetryCount(row) }}</span>
           </div>
         </template>
 
@@ -192,7 +196,7 @@ import IpGeoCell from '@/components/common/IpGeoCell.vue'
 import IpGeoBatchToolbar from '@/components/common/IpGeoBatchToolbar.vue'
 import type { OpsErrorLog } from '@/api/admin/ops'
 import type { Column } from '@/components/common/types'
-import { getSeverityClass, formatDateTime } from '../utils/opsFormatters'
+import { getSeverityClass, formatDateTime, opsRequestTypeLabelKey } from '../utils/opsFormatters'
 import { mapErrorCategory } from '@/utils/errorCategory'
 import { mapErrorSortKey, statusCodeBadgeClass } from '@/utils/errorBadges'
 
@@ -253,36 +257,57 @@ function displayModel(log: OpsErrorLog): string {
 }
 
 function formatRequestType(type: number | null | undefined): string {
-  switch (type) {
-    case 1: return t('admin.ops.errorLog.requestTypeSync')
-    case 2: return t('admin.ops.errorLog.requestTypeStream')
-    case 3: return t('admin.ops.errorLog.requestTypeWs')
-    default: return ''
-  }
+  const key = opsRequestTypeLabelKey(type)
+  return key ? t(`admin.ops.errorLog.${key}`) : ''
+}
+
+function effectiveRequestType(log: OpsErrorLog): number {
+  if (log.request_type != null && log.request_type > 0) return log.request_type
+  return log.stream ? 2 : 1
+}
+
+function displaySeverity(log: OpsErrorLog): string {
+  if (mapErrorCategory(log.phase, log.type) === 'model_router' && log.status_code === 502) return 'P1'
+  return String(log.severity || '')
+}
+
+function rectifierRetryCount(log: OpsErrorLog): number {
+  const count = Number(log.rectifier_retry_count ?? 0)
+  return Number.isFinite(count) && count > 0 ? count : 0
 }
 
 // 徽章配色对齐用量明细(UsageTable)的 bg-X-100/text-X-800 体系
 function getTypeBadge(log: OpsErrorLog): { label: string; className: string } {
   const phase = String(log.phase || '').toLowerCase()
   const owner = String(log.error_owner || '').toLowerCase()
+  const type = String(log.type || '').toLowerCase()
 
+  if (type === 'cyber_policy' || type === 'cyber_policy_session_blocked') {
+    return { label: t('admin.ops.errorLog.typeSecurityPolicy'), className: 'bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200' }
+  }
   if (isUpstreamRow(log)) {
     return { label: t('admin.ops.errorLog.typeUpstream'), className: 'bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200' }
   }
-  if (phase === 'request' && owner === 'client') {
+  if (phase === 'request') {
     return { label: t('admin.ops.errorLog.typeRequest'), className: 'bg-amber-100 text-amber-800 dark:bg-amber-900 dark:text-amber-200' }
   }
-  if (phase === 'auth' && owner === 'client') {
+  if (phase === 'auth') {
     return { label: t('admin.ops.errorLog.typeAuth'), className: 'bg-blue-100 text-blue-800 dark:bg-blue-900 dark:text-blue-200' }
   }
   if (phase === 'account_auth') {
     return { label: t('admin.ops.errorLog.typeAccountAuth'), className: 'bg-orange-100 text-orange-800 dark:bg-orange-900 dark:text-orange-200' }
   }
-  if (phase === 'routing' && owner === 'platform') {
+  if (phase === 'routing') {
     return { label: t('admin.ops.errorLog.typeRouting'), className: 'bg-purple-100 text-purple-800 dark:bg-purple-900 dark:text-purple-200' }
   }
-  if (phase === 'internal' && owner === 'platform') {
+  if (phase === 'internal') {
     return { label: t('admin.ops.errorLog.typeInternal'), className: 'bg-gray-100 text-gray-800 dark:bg-dark-700 dark:text-gray-200' }
+  }
+  if (phase === 'upstream') {
+    return { label: t('admin.ops.errorLog.typeUpstream'), className: 'bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200' }
+  }
+  if (phase === 'network') {
+    return { label: t('admin.ops.errorLog.typeNetwork'), className: 'bg-gray-100 text-gray-800 dark:bg-dark-700 dark:text-gray-200' }
   }
 
   const fallback = phase || owner || t('common.unknown')

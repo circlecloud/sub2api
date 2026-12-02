@@ -27,6 +27,7 @@ func (r *opsRepository) UpsertHourlyMetrics(ctx context.Context, startTime, endT
 	//
 	// IMPORTANT: Postgres UNIQUE treats NULLs as distinct, so the table uses a COALESCE-based
 	// unique index; our ON CONFLICT target must match that expression set.
+	effectiveStatusExpr := opsErrorEffectiveStatusExpr("o")
 	q := `
 WITH usage_base AS (
   SELECT
@@ -79,11 +80,12 @@ error_base AS (
     is_business_limited AS is_business_limited,
     error_owner AS error_owner,
     status_code AS client_status_code,
-    COALESCE(upstream_status_code, status_code, 0) AS effective_status_code
-  FROM ops_error_logs
-  -- Exclude count_tokens requests from error metrics as they are informational probes
+    ` + effectiveStatusExpr + ` AS effective_status_code
+  FROM ops_error_logs o
+  -- Exclude count_tokens probes and recovered rectifier retry rows from error metrics.
   WHERE created_at >= $1 AND created_at < $2
     AND is_count_tokens = FALSE
+    AND COALESCE(rectifier_retry_count, 0) = 0
 ),
 error_agg AS (
   SELECT

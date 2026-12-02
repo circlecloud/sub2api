@@ -2,8 +2,54 @@ package service
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
+
+func TestOpsErrorCodeRedaction(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name string
+		raw  string
+		keep []string
+		hide []string
+	}{
+		{"JSON", `{"error":{"code":"server_error"},"code":"root_code","authorization_code":"auth-secret","code_verifier":"verifier-secret","token":"token-secret"}`, []string{`"code":"server_error"`, `"code":"root_code"`}, []string{"auth-secret", "verifier-secret", "token-secret"}},
+		{"truncated JSON", `{"type":"response.failed","response":{"error":{"code":"server_is_overloaded","authorization_code":"auth-secret","code_verifier":"verifier-secret","token":"token-secret"},"output":[`, []string{`"code":"server_is_overloaded"`}, []string{"auth-secret", "verifier-secret", "token-secret"}},
+		{"SSE", "event: response.failed\ndata: {\"response\":{\"error\":{\"code\":\"rate_limit_exceeded\"}},\"authorization_code\":\"auth-secret\",\"code_verifier\":\"verifier-secret\",\"token\":\"token-secret\"}\n\ndata: [DONE]", []string{`"code":"rate_limit_exceeded"`, "event: response.failed", "data: [DONE]"}, []string{"auth-secret", "verifier-secret", "token-secret"}},
+		{"truncated SSE", "event: error\ndata: {\"error\":{\"code\":\"overloaded_error\",\"authorization_code\":\"auth-secret\"},\"output\":[", []string{`"code":"overloaded_error"`}, []string{"auth-secret"}},
+		{"plain text", `code=server_error authorization_code=auth-secret code_verifier=verifier-secret token=token-secret Bearer bearer-secret`, []string{"code=server_error"}, []string{"auth-secret", "verifier-secret", "token-secret", "bearer-secret"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, sanitize := range []struct {
+				name string
+				fn   func(string) string
+			}{
+				{"text", redactOpsSensitiveText},
+				{"queue body", func(raw string) string { out, _ := SanitizeOpsErrorBodyForQueue(raw); return out }},
+				{"queue text", func(raw string) string { return SanitizeOpsErrorTextForQueue(raw, 20*1024) }},
+				{"storage", func(raw string) string { out, _ := sanitizeErrorBodyForStorage(raw, 20*1024); return out }},
+			} {
+				t.Run(sanitize.name, func(t *testing.T) {
+					out := sanitize.fn(tt.raw)
+					for _, want := range tt.keep {
+						if !strings.Contains(out, want) {
+							t.Errorf("missing %q in %s", want, out)
+						}
+					}
+					for _, secret := range tt.hide {
+						if strings.Contains(out, secret) {
+							t.Errorf("credential %q leaked in %s", secret, out)
+						}
+					}
+					if again := sanitize.fn(out); again != out {
+						t.Errorf("not idempotent: %s -> %s", out, again)
+					}
+				})
+			}
+		})
+	}
+}
 
 func TestIsSensitiveKey_TokenBudgetKeysNotRedacted(t *testing.T) {
 	t.Parallel()

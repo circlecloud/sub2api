@@ -70,42 +70,79 @@ describe('Ops request latency details', () => {
     expect(button).toBeDefined()
     await button!.trigger('click')
     expect(wrapper.emitted('openRequestDetails')).toEqual([[
-      { title: 'admin.ops.ttftLabel', kind: 'success', sort: 'ttft_desc' },
+      { title: 'admin.ops.ttftLabel', kind: 'success', sort: 'ttft_desc', metric: 'ttft' },
     ]])
     wrapper.unmount()
   })
 
-  it.each([true, false])('shows TTFT rather than total duration (desktop: %s)', async (desktop) => {
+  it.each([true, false])('prioritizes TTFT and preserves zero and missing values (desktop: %s)', async (desktop) => {
     viewport.desktop = desktop
     const wrapper = await openDetails('ttft_desc')
     expect(listRequestDetails).toHaveBeenCalledWith(expect.objectContaining({ sort: 'ttft_desc' }))
-    expect(wrapper.text()).toContain('admin.ops.ttftLabel')
-    expect(wrapper.text()).toContain('800 ms')
-    expect(wrapper.text()).toContain('0 ms')
-    expect(wrapper.text()).not.toContain('12000 ms')
-    expect(wrapper.text()).not.toContain('9000 ms')
-    expect(wrapper.text()).not.toContain('5000 ms')
-    if (desktop) expect(wrapper.findAll('tbody tr')[2].findAll('td')[5].text()).toBe('-')
-    else expect(wrapper.text()).toContain('admin.ops.ttftLabel: -')
+    if (desktop) {
+      const headers = wrapper.findAll('thead th').map((header) => header.text())
+      const ttftIndex = headers.indexOf('admin.ops.requestDetails.table.ttft')
+      const durationIndex = headers.indexOf('admin.ops.requestDetails.table.duration')
+      expect(ttftIndex).toBeGreaterThanOrEqual(0)
+      expect(durationIndex).toBe(ttftIndex + 1)
+      const rows = wrapper.findAll('tbody tr')
+      expect(rows.map((row) => row.findAll('td')[ttftIndex].text())).toEqual(['800 ms', '0 ms', '-'])
+      expect(rows.map((row) => row.findAll('td')[durationIndex].text())).toEqual(['12000 ms', '9000 ms', '5000 ms'])
+    } else {
+      expect(wrapper.text()).toContain('admin.ops.ttftLabel: 800 ms')
+      expect(wrapper.text()).toContain('admin.ops.ttftLabel: 0 ms')
+      expect(wrapper.text()).toContain('admin.ops.ttftLabel: -')
+      expect(wrapper.text()).not.toContain('12000 ms')
+      expect(wrapper.text()).not.toContain('9000 ms')
+      expect(wrapper.text()).not.toContain('5000 ms')
+    }
     wrapper.unmount()
   })
 
-  it('shows account names with id fallback in the account column', async () => {
+  it.each([true, false])('shows account names with id fallback (desktop: %s)', async (desktop) => {
+    viewport.desktop = desktop
     const wrapper = await openDetails('ttft_desc')
-    expect(wrapper.text()).toContain('admin.ops.requestDetails.table.account')
-    const accountCells = wrapper.findAll('tbody tr').map(tr => tr.findAll('td')[4].text())
-    expect(accountCells).toEqual(['acc-alpha', 'acc-beta', '#999'])
+    if (desktop) {
+      const headers = wrapper.findAll('thead th').map((header) => header.text())
+      const identityIndex = headers.indexOf('admin.ops.errorLog.user / admin.ops.errorDetail.account / API Key')
+      expect(identityIndex).toBeGreaterThanOrEqual(0)
+      const accountNames = wrapper.findAll('tbody tr').map((row) =>
+        row.findAll('td')[identityIndex].findAll('[title]')[1].text(),
+      )
+      expect(accountNames).toEqual(['acc-alpha', 'acc-beta', '#999'])
+    } else {
+      expect(wrapper.text()).toContain('admin.ops.requestDetails.table.account: acc-alpha')
+      expect(wrapper.text()).toContain('admin.ops.requestDetails.table.account: acc-beta')
+      expect(wrapper.text()).toContain('admin.ops.requestDetails.table.account: #999')
+    }
     // 999 不在账号映射里，应触发一次强制刷新重建缓存
     expect(listAccounts).toHaveBeenCalledTimes(2)
     wrapper.unmount()
   })
 
-  it('keeps total duration for duration details', async () => {
+  it.each([true, false])('prefers the request account name over the account cache (desktop: %s)', async (desktop) => {
+    viewport.desktop = desktop
+    listRequestDetails.mockResolvedValue({
+      items: [{ kind: 'success', account_id: 101, account_name: 'request-account' }],
+      total: 1,
+    })
+    const wrapper = await openDetails('ttft_desc')
+    expect(wrapper.text()).toContain('request-account')
+    expect(wrapper.text()).not.toContain('acc-alpha')
+    wrapper.unmount()
+  })
+
+  it('prioritizes total duration and includes TTFT for duration details', async () => {
     const wrapper = await openDetails('duration_desc')
     expect(listRequestDetails).toHaveBeenCalledWith(expect.objectContaining({ sort: 'duration_desc' }))
-    expect(wrapper.text()).toContain('admin.ops.requestDetails.table.duration')
-    expect(wrapper.text()).toContain('12000 ms')
-    expect(wrapper.text()).not.toContain('800 ms')
+    const headers = wrapper.findAll('thead th').map((header) => header.text())
+    const durationIndex = headers.indexOf('admin.ops.requestDetails.table.duration')
+    const ttftIndex = headers.indexOf('admin.ops.requestDetails.table.ttft')
+    expect(durationIndex).toBeGreaterThanOrEqual(0)
+    expect(ttftIndex).toBe(durationIndex + 1)
+    const rows = wrapper.findAll('tbody tr')
+    expect(rows.map((row) => row.findAll('td')[durationIndex].text())).toEqual(['12000 ms', '9000 ms', '5000 ms'])
+    expect(rows.map((row) => row.findAll('td')[ttftIndex].text())).toEqual(['800 ms', '0 ms', '-'])
     wrapper.unmount()
   })
 })

@@ -166,14 +166,36 @@ func TestGrokImageEditInternalAndRetryableErrorsRemainUpstreamErrors(t *testing.
 
 type grokMediaValidationSettingsRepo struct {
 	service.SettingRepository
+	values map[string]string
 }
 
 func (grokMediaSlotRepo) SetTempUnschedulable(context.Context, int64, time.Time, string) error {
 	return nil
 }
 
-func (*grokMediaValidationSettingsRepo) SetMultiple(context.Context, map[string]string) error {
+func (r *grokMediaValidationSettingsRepo) GetValue(_ context.Context, key string) (string, error) {
+	if value, ok := r.values[key]; ok {
+		return value, nil
+	}
+	return "", service.ErrSettingNotFound
+}
+
+func (r *grokMediaValidationSettingsRepo) SetMultiple(_ context.Context, values map[string]string) error {
+	if r.values == nil {
+		r.values = make(map[string]string, len(values))
+	}
+	for key, value := range values {
+		r.values[key] = value
+	}
 	return nil
+}
+
+func (r *grokMediaValidationSettingsRepo) GetAll(context.Context) (map[string]string, error) {
+	values := make(map[string]string, len(r.values))
+	for key, value := range r.values {
+		values[key] = value
+	}
+	return values, nil
 }
 
 func enableGrokMediaValidationTestScheduler(t *testing.T) {

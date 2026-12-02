@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/opssql"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/lib/pq"
 )
@@ -49,6 +50,7 @@ INSERT INTO ops_error_logs (
   upstream_error_message,
   upstream_error_detail,
   upstream_errors,
+  rectifier_retry_count,
   auth_latency_ms,
   routing_latency_ms,
   gateway_prepare_latency_ms,
@@ -164,6 +166,7 @@ func opsInsertErrorLogArgs(input *service.OpsInsertErrorLogInput) []any {
 		opsNullString(input.UpstreamErrorMessage),
 		opsNullString(input.UpstreamErrorDetail),
 		opsNullString(input.UpstreamErrorsJSON),
+		input.RectifierRetryCount,
 		opsNullInt64(input.AuthLatencyMs),
 		opsNullInt64(input.RoutingLatencyMs),
 		opsNullInt64(input.GatewayPrepareLatencyMs),
@@ -193,10 +196,9 @@ func opsErrorLogsOrderBy(filter *service.OpsErrorLogFilter) string {
 	case "model":
 		column = "COALESCE(NULLIF(TRIM(e.requested_model), ''), e.model)"
 	case "status_code":
-		// 与展示列/过滤保持同义:列表展示 COALESCE(upstream_status_code, status_code, 0),
-		// status_code 过滤也用同一表达式,故排序必须一致——否则 recovered upstream 行
-		//（status_code<400 但展示上游 5xx）排序键与显示值/分页切分不符。
-		column = "COALESCE(e.upstream_status_code, e.status_code, 0)"
+		// 展示、过滤和排序统一使用 effective status；它依次考虑显式上游状态、
+		// 最后一条 upstream_errors 事件和客户端状态，避免分页排序键与显示值分裂。
+		column = opsErrorEffectiveStatusExpr("e")
 	default:
 		column = "e.created_at"
 	}
@@ -247,7 +249,7 @@ SELECT
   COALESCE(e.error_owner, ''),
   COALESCE(e.error_source, ''),
   e.severity,
-  COALESCE(e.upstream_status_code, e.status_code, 0),
+  ` + opsErrorEffectiveStatusExpr("e") + `,
   COALESCE(e.platform, ''),
   COALESCE(e.model, ''),
   COALESCE(e.resolved, false),
@@ -273,6 +275,7 @@ SELECT
   COALESCE(e.upstream_model, ''),
   COALESCE(e.user_agent, ''),
   e.request_type,
+  COALESCE(e.rectifier_retry_count, 0),
   COALESCE(ak.name, ''),
   ak.deleted_at
 FROM ops_error_logs e
@@ -307,7 +310,7 @@ LIMIT $` + itoa(len(args)+1) + ` OFFSET $` + itoa(len(args)+2)
 		var resolvedBy sql.NullInt64
 		var resolvedByName string
 		var requestType sql.NullInt64
-		var apiKeyName string
+		var detailAPIKeyName string
 		var apiKeyDeletedAt sql.NullTime
 		if err := rows.Scan(
 			&item.ID,
@@ -343,7 +346,8 @@ LIMIT $` + itoa(len(args)+1) + ` OFFSET $` + itoa(len(args)+2)
 			&item.UpstreamModel,
 			&item.UserAgent,
 			&requestType,
-			&apiKeyName,
+			&item.RectifierRetryCount,
+			&detailAPIKeyName,
 			&apiKeyDeletedAt,
 		); err != nil {
 			return nil, err
@@ -385,7 +389,7 @@ LIMIT $` + itoa(len(args)+1) + ` OFFSET $` + itoa(len(args)+2)
 			v := int16(requestType.Int64)
 			item.RequestType = &v
 		}
-		item.APIKeyName = apiKeyName
+		item.APIKeyName = detailAPIKeyName
 		item.APIKeyDeleted = apiKeyDeletedAt.Valid
 		out = append(out, &item)
 	}
@@ -418,7 +422,7 @@ SELECT
   COALESCE(e.error_owner, ''),
   COALESCE(e.error_source, ''),
   e.severity,
-  COALESCE(e.upstream_status_code, e.status_code, 0),
+  ` + opsErrorEffectiveStatusExpr("e") + `,
   COALESCE(e.platform, ''),
   COALESCE(e.model, ''),
   COALESCE(e.resolved, false),
@@ -449,6 +453,7 @@ SELECT
   COALESCE(e.upstream_model, ''),
   e.request_type,
   COALESCE(e.user_agent, ''),
+  COALESCE(e.rectifier_retry_count, 0),
   e.auth_latency_ms,
   e.routing_latency_ms,
   e.gateway_prepare_latency_ms,
@@ -529,6 +534,7 @@ LIMIT 1`
 		&out.UpstreamModel,
 		&requestType,
 		&out.UserAgent,
+		&out.RectifierRetryCount,
 		&authLatency,
 		&routingLatency,
 		&gatewayPrepareLatency,
@@ -919,10 +925,19 @@ func escapeLikePattern(s string) string {
 	return likePatternReplacer.Replace(s)
 }
 
+func opsErrorEffectiveStatusExpr(alias string) string {
+	return opssql.ErrorEffectiveStatusExpr(alias)
+}
+
+func opsErrorLastUpstreamEventStatusExpr(alias string) string {
+	return opssql.ErrorLastUpstreamEventStatusExpr(alias)
+}
+
 func buildOpsErrorLogsWhere(filter *service.OpsErrorLogFilter) (string, []any) {
 	clauses := make([]string, 0, 12)
 	args := make([]any, 0, 12)
 	clauses = append(clauses, "1=1")
+	effectiveStatusExpr := opsErrorEffectiveStatusExpr("e")
 
 	phaseFilter := ""
 	if filter != nil {
@@ -945,6 +960,7 @@ func buildOpsErrorLogsWhere(filter *service.OpsErrorLogFilter) (string, []any) {
 	if !opsFilterIncludesRecoveredProviderRows(filter, phaseFilter) {
 		clauses = append(clauses, "(COALESCE(e.status_code, 0) >= 400 OR e.error_type = 'cyber_policy')")
 	}
+	clauses = append(clauses, "COALESCE(e.is_count_tokens, false) = false")
 
 	if filter.StartTime != nil && !filter.StartTime.IsZero() {
 		args = append(args, filter.StartTime.UTC())
@@ -987,8 +1003,8 @@ func buildOpsErrorLogsWhere(filter *service.OpsErrorLogFilter) (string, []any) {
 	}
 
 	// View filter: errors vs excluded vs all.
-	// Excluded = business-limited errors (quota/concurrency/billing).
-	// Upstream 429/529 are included in errors view to match SLA calculation.
+	// Excluded = rows excluded from default error detail views.
+	// Upstream 429/529 are surfaced through their own buckets, not the default errors view.
 	view := ""
 	if filter != nil {
 		view = strings.ToLower(strings.TrimSpace(filter.View))
@@ -996,22 +1012,26 @@ func buildOpsErrorLogsWhere(filter *service.OpsErrorLogFilter) (string, []any) {
 	switch view {
 	case "", "errors":
 		clauses = append(clauses, "COALESCE(e.is_business_limited,false) = false")
+		clauses = append(clauses, "COALESCE(e.rectifier_retry_count, 0) = 0")
+		clauses = append(clauses, effectiveStatusExpr+" NOT IN (429, 529)")
 	case "excluded":
-		clauses = append(clauses, "COALESCE(e.is_business_limited,false) = true")
+		clauses = append(clauses, "(COALESCE(e.is_business_limited,false) = true OR COALESCE(e.rectifier_retry_count, 0) > 0 OR "+effectiveStatusExpr+" IN (429, 529))")
 	case "all":
 		// no-op
 	default:
 		// treat unknown as default 'errors'
 		clauses = append(clauses, "COALESCE(e.is_business_limited,false) = false")
+		clauses = append(clauses, "COALESCE(e.rectifier_retry_count, 0) = 0")
+		clauses = append(clauses, effectiveStatusExpr+" NOT IN (429, 529)")
 	}
 	if len(filter.StatusCodes) > 0 {
 		args = append(args, pq.Array(filter.StatusCodes))
-		clauses = append(clauses, "COALESCE(e.upstream_status_code, e.status_code, 0) = ANY($"+itoa(len(args))+")")
+		clauses = append(clauses, effectiveStatusExpr+" = ANY($"+itoa(len(args))+")")
 	} else if filter.StatusCodesOther {
 		// "Other" means: status codes not in the common list.
 		known := []int{400, 401, 403, 404, 409, 422, 429, 500, 502, 503, 504, 529}
 		args = append(args, pq.Array(known))
-		clauses = append(clauses, "NOT (COALESCE(e.upstream_status_code, e.status_code, 0) = ANY($"+itoa(len(args))+"))")
+		clauses = append(clauses, "NOT ("+effectiveStatusExpr+" = ANY($"+itoa(len(args))+"))")
 	}
 	// Exact correlation keys (preferred for request↔upstream linkage).
 	if rid := strings.TrimSpace(filter.RequestID); rid != "" {

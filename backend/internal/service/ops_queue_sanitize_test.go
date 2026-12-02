@@ -15,9 +15,9 @@ func TestSanitizeOpsUpstreamErrorsForQueueBoundsAndRedacts(t *testing.T) {
 			Platform:             strings.Repeat("p", 100),
 			AccountName:          strings.Repeat("a", 300),
 			UpstreamStatusCode:   500,
-			UpstreamURL:          strings.Repeat("u", 3000),
+			UpstreamURL:          "https://upstream.example/error?access_token=upstream-url-secret&padding=" + strings.Repeat("u", 3000),
 			UpstreamResponseBody: `{"authorization":"Bearer secret","message":"` + strings.Repeat("x", 10_000) + `"}`,
-			Message:              strings.Repeat("m", 3000),
+			Message:              "request failed with Bearer upstream-message-secret " + strings.Repeat("m", 3000),
 			Detail:               `{"api_key":"secret","detail":"` + strings.Repeat("y", 10_000) + `"}`,
 		})
 	}
@@ -35,8 +35,8 @@ func TestSanitizeOpsUpstreamErrorsForQueueBoundsAndRedacts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(events) != 20 {
-		t.Fatalf("event count = %d, want 20", len(events))
+	if len(events) != 32 {
+		t.Fatalf("event count = %d, want 32", len(events))
 	}
 	for i, event := range events {
 		if event.ProxyID == nil || *event.ProxyID != int64(i+1) {
@@ -54,11 +54,14 @@ func TestSanitizeOpsUpstreamErrorsForQueueBoundsAndRedacts(t *testing.T) {
 		if len(event.UpstreamResponseBody) > OpsErrorLogQueueBodyMaxBytes || len(event.Detail) > OpsErrorLogQueueBodyMaxBytes {
 			t.Fatal("event body/detail exceeded queue limit")
 		}
-		if strings.Contains(event.UpstreamResponseBody, "Bearer secret") || strings.Contains(event.Detail, `"secret"`) {
+		if strings.Contains(event.UpstreamURL, "upstream-url-secret") || strings.Contains(event.Message, "upstream-message-secret") || strings.Contains(event.UpstreamResponseBody, "Bearer secret") || strings.Contains(event.Detail, `"secret"`) {
 			t.Fatal("credential material was not redacted")
 		}
 		if i < 4 && (event.UpstreamResponseBody != "" || event.Detail != "") {
 			t.Fatal("older event retained a large body outside the queue body window")
+		}
+		if !strings.Contains(event.Message, "Bearer [REDACTED]") {
+			t.Fatalf("standalone bearer token was not redacted: %q", event.Message)
 		}
 	}
 }
@@ -197,5 +200,23 @@ func TestSanitizeOpsUpstreamErrorsForQueueIgnoresCallerSuppliedDropCount(t *test
 	}
 	if len(events) != 1 || events[0].DroppedEarlierAttempts != 0 {
 		t.Fatalf("caller-supplied drop count must be reset: %+v", events[0])
+	}
+}
+
+func TestSanitizeOpsUpstreamErrorsForQueueRewritesPrefilledJSON(t *testing.T) {
+	raw := `[{"upstream_status_code":401,"message":"request failed with Bearer prefilled-secret","detail":"access_token=prefilled-secret"}]`
+	entry := &OpsInsertErrorLogInput{UpstreamErrorsJSON: &raw}
+
+	if err := SanitizeOpsUpstreamErrorsForQueue(entry); err != nil {
+		t.Fatal(err)
+	}
+	if entry.UpstreamErrors != nil {
+		t.Fatal("parsed upstream events must be released before queueing")
+	}
+	if entry.UpstreamErrorsJSON == nil {
+		t.Fatal("sanitized upstream event JSON is missing")
+	}
+	if strings.Contains(*entry.UpstreamErrorsJSON, "prefilled-secret") {
+		t.Fatalf("prefilled upstream event JSON leaked credentials: %s", *entry.UpstreamErrorsJSON)
 	}
 }

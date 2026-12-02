@@ -17,6 +17,7 @@ const props = withDefaults(defineProps<Props>(), {
 const { t } = useI18n()
 
 const loading = ref(false)
+const hasLoadedOnce = ref(false)
 const errorMessage = ref('')
 const concurrency = ref<OpsConcurrencyStatsResponse | null>(null)
 const availability = ref<OpsAccountAvailabilityStatsResponse | null>(null)
@@ -268,10 +269,19 @@ async function loadData() {
       const userData = await opsAPI.getUserConcurrencyStats()
       userConcurrency.value = userData
     } else {
-      // 常规模式加载账号/平台/分组数据
+      // 常规模式按当前展示维度只请求必要聚合，避免平台视图还构建全量分组/账号结果。
+      const scope = displayDimension.value === 'account'
+        ? 'account'
+        : displayDimension.value === 'group'
+          ? 'group'
+          : 'platform'
+      const requestOptions = {
+        includeAccount: scope === 'account',
+        scope
+      } as const
       const [concData, availData] = await Promise.all([
-        opsAPI.getConcurrencyStats(props.platformFilter, props.groupIdFilter),
-        opsAPI.getAccountAvailabilityStats(props.platformFilter, props.groupIdFilter)
+        opsAPI.getConcurrencyStats(props.platformFilter, props.groupIdFilter, requestOptions),
+        opsAPI.getAccountAvailabilityStats(props.platformFilter, props.groupIdFilter, requestOptions)
       ])
       concurrency.value = concData
       availability.value = availData
@@ -281,6 +291,7 @@ async function loadData() {
     errorMessage.value = err?.response?.data?.detail || t('admin.ops.concurrency.loadFailed')
   } finally {
     loading.value = false
+    hasLoadedOnce.value = true
   }
 }
 
@@ -288,8 +299,8 @@ async function loadData() {
 watch(
   () => props.refreshToken,
   () => {
-    if (!realtimeEnabled.value) return
-    loadData()
+    if (!hasLoadedOnce.value || !realtimeEnabled.value) return
+    void loadData()
   }
 )
 
@@ -297,6 +308,7 @@ watch(
 watch(
   () => showByUser.value,
   () => {
+    if (!realtimeEnabled.value) return
     loadData()
   }
 )
@@ -331,8 +343,9 @@ function formatDuration(seconds: number): string {
 
 watch(
   () => realtimeEnabled.value,
-  async (enabled) => {
-    if (enabled) {
+  async (enabled, previousEnabled) => {
+    if (!enabled) return
+    if (!hasLoadedOnce.value || previousEnabled === false) {
       await loadData()
     }
   },
@@ -399,12 +412,17 @@ watch(
           {{ displayTitle }}
         </span>
         <span class="text-[10px] text-gray-500 dark:text-gray-400">
-          {{ t('admin.ops.concurrency.totalRows', { count: displayRows.length }) }}
+          {{ loading && displayRows.length === 0 ? t('admin.ops.loadingText') : t('admin.ops.concurrency.totalRows', { count: displayRows.length }) }}
         </span>
       </div>
 
+      <!-- 加载中 -->
+      <div v-if="loading && displayRows.length === 0" class="flex flex-1 items-center justify-center text-sm text-gray-500 dark:text-gray-400">
+        {{ t('admin.ops.loadingText') }}
+      </div>
+
       <!-- 空状态 -->
-      <div v-if="displayRows.length === 0" class="flex flex-1 items-center justify-center text-sm text-gray-500 dark:text-gray-400">
+      <div v-else-if="displayRows.length === 0" class="flex flex-1 items-center justify-center text-sm text-gray-500 dark:text-gray-400">
         {{ t('admin.ops.concurrency.empty') }}
       </div>
 

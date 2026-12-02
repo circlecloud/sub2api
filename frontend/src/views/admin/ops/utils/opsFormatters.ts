@@ -23,6 +23,23 @@ export function truncateMessage(msg: string, maxLength = 80): string {
   return msg.length > maxLength ? msg.substring(0, maxLength) + '...' : msg
 }
 
+export type OpsRequestTypeLabelKey =
+  | 'requestTypeSync'
+  | 'requestTypeStream'
+  | 'requestTypeWs'
+  | 'requestTypeCyberBlocked'
+
+/** Ops 错误日志中的数字 request_type → 共享 i18n 键名。 */
+export function opsRequestTypeLabelKey(type: number | null | undefined): OpsRequestTypeLabelKey | null {
+  switch (type) {
+    case 1: return 'requestTypeSync'
+    case 2: return 'requestTypeStream'
+    case 3: return 'requestTypeWs'
+    case 4: return 'requestTypeCyberBlocked'
+    default: return null
+  }
+}
+
 /**
  * 格式化日期时间（短格式，和旧 Ops 页面一致）。
  * 输出: `MM-DD HH:mm:ss`

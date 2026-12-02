@@ -102,10 +102,11 @@ export default {
       exceptions: '异常数',
       requestErrors: '请求错误',
       errorCount: '错误数',
+      rectifierRetries: '整流器重试',
       upstreamErrors: '上游错误',
       errorCountExcl429529: '错误数（排除429/529）',
       sla: 'SLA（排除业务限制）',
-      businessLimited: '业务限制：',
+      businessLimited: '业务限制',
       errors: '错误',
       errorRate: '错误率：',
       upstreamRate: '上游错误率：',
@@ -262,6 +263,9 @@ export default {
           normal: '正常',
           pendingRefill: '等待补池',
           refilling: '补池中',
+          noSchedulable: '无可调度账号',
+          noWarmPoolEligible: '不存在支持预热的账号',
+          all: '已预热全部可预热账号',
           ready: '就绪',
           warming: '预热中',
           empty: '空',
@@ -271,11 +275,21 @@ export default {
           normal: '正常',
           pendingRefill: '等待补池',
           refilling: '补池中',
+          noSchedulable: '无可调度账号',
+          noWarmPoolEligible: '不存在支持预热的账号',
+          all: '已预热全部可预热账号',
           ready: '就绪',
           below_target: '低于目标',
           below_refill: '低于补池线',
           disabled: '禁用'
         }
+      },
+      openaiStreamRectifier: {
+        title: 'OpenAI 动态整流器',
+        description: '查看动态整流器按上游模型计算出的超时建议、有效值与重试统计。',
+        loadFailed: '加载 OpenAI 动态整流器统计失败',
+        modelStatusFallback: '模型级状态暂不可用，当前展示全局状态。',
+        noModelStatus: '暂无模型级动态整流器样本'
       },
       fullscreen: {
         enter: '进入全屏'
@@ -374,11 +388,14 @@ export default {
         typeAccountAuth: '账号认证',
         typeRouting: '路由',
         typeInternal: '内部',
+        typeNetwork: '网络',
+        typeSecurityPolicy: '安全策略',
         endpoint: '端点',
         requestType: '类型',
         requestTypeSync: '同步',
         requestTypeStream: '流式',
-        requestTypeWs: 'WS'
+        requestTypeWs: 'WS',
+        requestTypeCyberBlocked: '安全策略拦截',
       },
       // Error Details Modal
       errorDetails: {
@@ -478,6 +495,7 @@ export default {
         requestTypeSync: '同步',
         requestTypeStream: '流式',
         requestTypeWs: 'WebSocket',
+        requestTypeCyberBlocked: '安全策略拦截',
         modelMapping: '模型映射',
         timings: '时序信息',
         auth: '认证',
@@ -521,6 +539,14 @@ export default {
           success: '成功',
           error: '失败'
         },
+        breakdown: {
+          auth: '认证',
+          routing: '路由',
+          prepare: '网关准备',
+          headers: '上游响应头',
+          firstByte: '首字节',
+          firstEvent: '首事件'
+        },
         table: {
           time: '时间',
           kind: '类型',
@@ -528,6 +554,10 @@ export default {
           model: '模型',
           account: '账号',
           duration: '耗时',
+          ttft: '首 Token 延迟',
+          diagnosis: '诊断',
+          diagnosisHint: '耗时分解',
+          firstByte: '首字节',
           status: '状态码',
           requestId: '请求ID',
           actions: '操作'
@@ -690,16 +720,16 @@ export default {
         alertTitle: '告警评估器',
         groupAvailabilityTitle: '分组可用性监控',
         evalIntervalSeconds: '评估间隔（秒）',
-        metricThresholds: '指标阈值配置',
-        metricThresholdsHint: '配置各项指标的告警阈值，超出阈值时将以红色显示',
+        metricThresholds: '指标阈值',
+        metricThresholdsHint: '配置运维诊断使用的健康阈值。',
         slaMinPercent: 'SLA 最低百分比',
-        slaMinPercentHint: 'SLA 低于此值时显示为红色（默认：99.5%）',
+        slaMinPercentHint: 'SLA 低于此值时视为不健康（默认：99.5%）。',
         ttftP99MaxMs: 'TTFT P99 最大值（毫秒）',
-        ttftP99MaxMsHint: 'TTFT P99 高于此值时显示为红色（默认：500ms）',
+        ttftP99MaxMsHint: 'TTFT P99 高于此值时视为不健康（默认：500 毫秒）。',
         requestErrorRateMaxPercent: '请求错误率最大值（%）',
-        requestErrorRateMaxPercentHint: '请求错误率高于此值时显示为红色（默认：5%）',
+        requestErrorRateMaxPercentHint: '请求错误率高于此值时视为不健康（默认：5%）。',
         upstreamErrorRateMaxPercent: '上游错误率最大值（%）',
-        upstreamErrorRateMaxPercentHint: '上游错误率高于此值时显示为红色（默认：5%）',
+        upstreamErrorRateMaxPercentHint: '上游错误率高于此值时视为不健康（默认：5%）。',
         silencing: {
           title: '告警静默（维护模式）',
           enabled: '启用静默',
@@ -838,6 +868,8 @@ export default {
         errorFiltering: '错误过滤',
         ignoreCountTokensErrors: '忽略 count_tokens 错误',
         ignoreCountTokensErrorsHint: '启用后，count_tokens 请求的错误将不会写入错误日志。',
+        ignoreOpenAIStreamRectifierTimeouts: '忽略 OpenAI 整流器超时错误',
+        ignoreOpenAIStreamRectifierTimeoutsHint: '启用后，OpenAI 整流器 exhausted 后返回给客户端的 502 不会写入运维错误日志，也不会计入 SLA。中间阶段整流超时本身始终不会进入上游错误。',
         ignoreContextCanceled: '忽略客户端断连错误',
         ignoreContextCanceledHint:
           '启用后，客户端主动断开连接（context canceled）的错误将不会写入错误日志。',

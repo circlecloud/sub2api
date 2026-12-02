@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -40,6 +41,7 @@ const (
 	opsErrNoAvailableAccounts        = "no available accounts"
 	opsErrInvalidAPIKey              = "invalid_api_key"
 	opsErrAPIKeyRequired             = "api_key_required"
+	opsReasonNoAvailableAccounts     = "no_available_accounts"
 	opsErrInsufficientBalance        = "insufficient balance"
 	opsErrInsufficientAccountBalance = "insufficient account balance"
 	opsErrInsufficientQuota          = "insufficient_quota"
@@ -48,6 +50,7 @@ const (
 	opsCodeInsufficientBalance   = "INSUFFICIENT_BALANCE"
 	opsCodeUsageLimitExceeded    = "USAGE_LIMIT_EXCEEDED"
 	opsCodeSubscriptionNotFound  = "SUBSCRIPTION_NOT_FOUND"
+	opsCodeSubscriptionExpired   = "SUBSCRIPTION_EXPIRED"
 	opsCodeSubscriptionInvalid   = "SUBSCRIPTION_INVALID"
 	opsCodeUserInactive          = "USER_INACTIVE"
 	opsCodeInvalidAPIKey         = "INVALID_API_KEY"
@@ -56,6 +59,14 @@ const (
 	opsCodeAPIKeyDisabled        = "API_KEY_DISABLED"
 	opsCodeUserNotFound          = "USER_NOT_FOUND"
 	opsCodeAPIKeyQuotaExhausted  = "API_KEY_QUOTA_EXHAUSTED"
+	opsCodeDailyLimitExceeded    = "DAILY_LIMIT_EXCEEDED"
+	opsCodeWeeklyLimitExceeded   = "WEEKLY_LIMIT_EXCEEDED"
+	opsCodeMonthlyLimitExceeded  = "MONTHLY_LIMIT_EXCEEDED"
+	opsCodeAPIKeyRate5hExceeded  = "API_KEY_RATE_5H_EXCEEDED"
+	opsCodeAPIKeyRate1dExceeded  = "API_KEY_RATE_1D_EXCEEDED"
+	opsCodeAPIKeyRate7dExceeded  = "API_KEY_RATE_7D_EXCEEDED"
+	opsCodeGroupRPMExceeded      = "GROUP_RPM_EXCEEDED"
+	opsCodeUserRPMExceeded       = "USER_RPM_EXCEEDED"
 	opsCodeAPIKeyQueryDeprecated = "api_key_in_query_deprecated"
 	opsCodeGroupDeleted          = "GROUP_DELETED"
 	opsCodeGroupDisabled         = "GROUP_DISABLED"
@@ -212,19 +223,86 @@ func enqueueOpsErrorLog(ops *service.OpsService, entry *service.OpsInsertErrorLo
 	if ops == nil || entry == nil {
 		return
 	}
+	entrySanitized := false
+	sanitizeTextField := func(target *string, maxBytes int) {
+		if target == nil {
+			return
+		}
+		original := *target
+		*target = service.SanitizeOpsErrorTextForQueue(original, maxBytes)
+		entrySanitized = entrySanitized || *target != original
+	}
+
+	sanitizeTextField(&entry.RequestID, 128)
+	sanitizeTextField(&entry.ClientRequestID, 128)
+	if entry.ClientIP != nil {
+		sanitizeTextField(entry.ClientIP, 64)
+	}
+	sanitizeTextField(&entry.Platform, 32)
+	sanitizeTextField(&entry.Model, 256)
+	sanitizeTextField(&entry.RequestPath, 2048)
+	sanitizeTextField(&entry.InboundEndpoint, 2048)
+	sanitizeTextField(&entry.UpstreamEndpoint, 2048)
+	sanitizeTextField(&entry.RequestedModel, 256)
+	sanitizeTextField(&entry.UpstreamModel, 256)
+	sanitizeTextField(&entry.ErrorPhase, 64)
+	sanitizeTextField(&entry.ErrorType, 64)
+	sanitizeTextField(&entry.Severity, 32)
+	sanitizeTextField(&entry.ErrorMessage, 2048)
+	sanitizeTextField(&entry.ErrorSource, 64)
+	sanitizeTextField(&entry.ErrorOwner, 64)
+
+	originalUserAgent := entry.UserAgent
 	entry.UserAgent = normalizeOpsPersistentUserAgent(entry.UserAgent)
+	entrySanitized = entrySanitized || entry.UserAgent != originalUserAgent
+
+	originalAPIKeyPrefix := entry.APIKeyPrefix
+	entry.APIKeyPrefix = truncateString(strings.TrimSpace(entry.APIKeyPrefix), 8)
+	entrySanitized = entrySanitized || entry.APIKeyPrefix != originalAPIKeyPrefix
+
 	if entry.ErrorBody != "" {
 		originalBody := entry.ErrorBody
 		body, truncated := service.SanitizeOpsErrorBodyForQueue(originalBody)
 		entry.ErrorBody = body
-		if truncated || body != originalBody {
-			opsErrorLogSanitized.Add(1)
+		entrySanitized = entrySanitized || truncated || body != originalBody
+	}
+	if entry.UpstreamErrorMessage != nil {
+		originalMessage := *entry.UpstreamErrorMessage
+		message := service.SanitizeOpsErrorTextForQueue(originalMessage, 2048)
+		entrySanitized = entrySanitized || message != originalMessage
+		if message == "" {
+			entry.UpstreamErrorMessage = nil
+		} else {
+			entry.UpstreamErrorMessage = &message
 		}
+	}
+	if entry.UpstreamErrorDetail != nil {
+		originalDetail := *entry.UpstreamErrorDetail
+		detail, truncated := service.SanitizeOpsErrorBodyForQueue(originalDetail)
+		entrySanitized = entrySanitized || truncated || detail != originalDetail
+		if detail == "" {
+			entry.UpstreamErrorDetail = nil
+		} else {
+			entry.UpstreamErrorDetail = &detail
+		}
+	}
+	hadRawUpstreamEvents := len(entry.UpstreamErrors) > 0
+	originalUpstreamErrorsJSON := ""
+	if entry.UpstreamErrorsJSON != nil {
+		originalUpstreamErrorsJSON = *entry.UpstreamErrorsJSON
 	}
 	if err := service.SanitizeOpsUpstreamErrorsForQueue(entry); err != nil {
 		opsErrorLogDropped.Add(1)
 		maybeLogOpsErrorLogDrop()
 		return
+	}
+	currentUpstreamErrorsJSON := ""
+	if entry.UpstreamErrorsJSON != nil {
+		currentUpstreamErrorsJSON = *entry.UpstreamErrorsJSON
+	}
+	entrySanitized = entrySanitized || hadRawUpstreamEvents || currentUpstreamErrorsJSON != originalUpstreamErrorsJSON
+	if entrySanitized {
+		opsErrorLogSanitized.Add(1)
 	}
 	select {
 	case <-opsErrorLogShutdownCh:
@@ -266,7 +344,7 @@ func enqueueOpsErrorLog(ops *service.OpsService, entry *service.OpsInsertErrorLo
 }
 
 func normalizeOpsPersistentUserAgent(value string) string {
-	return truncateString(strings.TrimSpace(strings.ToValidUTF8(value, "")), opsErrorLogMaxUserAgentBytes)
+	return service.SanitizeOpsErrorTextForQueue(strings.ToValidUTF8(value, ""), opsErrorLogMaxUserAgentBytes)
 }
 
 func StopOpsErrorLogWorkers() bool {
@@ -473,6 +551,32 @@ func setOpsEndpointContext(c *gin.Context, upstreamModel string, requestType int
 		c.Set(opsUpstreamModelKey, upstreamModel)
 	}
 	c.Set(opsRequestTypeKey, requestType)
+}
+
+func attachOpsRectifierRetryCount(c *gin.Context, entry *service.OpsInsertErrorLogInput) {
+	if c == nil || entry == nil {
+		return
+	}
+	retryCount := service.GetOpsRectifierRetryCount(c)
+	if retryCount <= 0 {
+		return
+	}
+	entry.RectifierRetryCount = int64(retryCount)
+	trimmedBody := strings.TrimSpace(entry.ErrorBody)
+	payloadKey := "rectifier_retry_count"
+	if trimmedBody == "" {
+		entry.ErrorBody = fmt.Sprintf(`{"%s":%d}`, payloadKey, retryCount)
+		return
+	}
+	var bodyObj map[string]any
+	if err := json.Unmarshal([]byte(trimmedBody), &bodyObj); err == nil && bodyObj != nil {
+		bodyObj[payloadKey] = retryCount
+		if merged, err := json.Marshal(bodyObj); err == nil {
+			entry.ErrorBody = string(merged)
+			return
+		}
+	}
+	entry.ErrorBody = trimmedBody + fmt.Sprintf("\n\n%s=%d", payloadKey, retryCount)
 }
 
 
@@ -1145,15 +1249,29 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 				// A marked in-band error is a visible request failure even though its
 				// wire status is already 200. Otherwise retain recovered attempts as a
 				// provider-health row whose 2xx status keeps it outside request SLA.
-				if streamErrs := service.GetOpsStreamErrors(c); len(streamErrs) > 0 {
+				streamErrs := service.GetOpsStreamErrors(c)
+				requestEntry := buildOpsExplicitRequestErrorLogEntry(c)
+				hasRequestOutcome := false
+				for _, streamErr := range streamErrs {
+					if streamErr.CountTowardsSLA || streamErr.RequestScoped {
+						hasRequestOutcome = true
+						break
+					}
+				}
+				// 显式客户端断开结果优先于仅保留 wire 状态的普通流内标记。
+				if len(streamErrs) > 0 && (hasRequestOutcome || requestEntry == nil) {
 					logOpsStreamError(c, ops, status)
 					// 请求级带内结果不承载上游归因，此前尝试的上游错误仍按恢复行记录。
 					if opsStreamErrorsAllRequestScoped(streamErrs) {
 						logOpsRecoveredUpstream(c, ops, status)
 					}
-				} else {
-					logOpsRecoveredUpstream(c, ops, status)
+					return
 				}
+				if requestEntry != nil {
+					enqueueOpsErrorLog(ops, requestEntry)
+				}
+
+				logOpsRecoveredUpstream(c, ops, status)
 				return
 			}
 		}
@@ -1214,7 +1332,7 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 		}
 		normalizedType := normalizeOpsErrorType(parsed.ErrorType, parsed.Code)
 
-		phase, isBusinessLimited, errorOwner, errorSource := classifyOpsErrorLog(c, normalizedType, parsed.Message, parsed.Code, status)
+		phase, isBusinessLimited, errorOwner, errorSource := classifyOpsErrorLog(c, normalizedType, parsed.Message, parsed.Code, parsed.Reason, status)
 
 		entry := &service.OpsInsertErrorLogInput{
 			RequestID:       requestID,
@@ -1303,6 +1421,7 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 				entry.Platform = apiKey.Group.Platform
 			}
 		}
+		applyOpsErrorMetadataContext(parsed.Metadata, entry)
 
 		var clientIP string
 		if ip := strings.TrimSpace(ip.GetClientIP(c)); ip != "" {
@@ -1332,6 +1451,9 @@ func logOpsRecoveredUpstream(c *gin.Context, ops *service.OpsService, finalStatu
 			return
 		}
 		applyOpsUpstreamErrorEvents(entry, visibleEvents)
+	} else if c.GetBool(service.OpsSkipPassthroughKey) {
+		// 单字段上下文沿用请求级透传标记；事件列表按各自的 SkipMonitoring 过滤。
+		return
 	}
 	if entry.UpstreamStatusCode == nil && entry.UpstreamErrorMessage == nil &&
 		entry.UpstreamErrorDetail == nil && len(entry.UpstreamErrors) == 0 {
@@ -1426,6 +1548,10 @@ func logOpsRecoveredUpstream(c *gin.Context, ops *service.OpsService, finalStatu
 		entry.ClientIP = &clientIP
 	}
 	applyOpsLatencyFieldsFromContext(c, entry)
+	attachOpsRectifierRetryCount(c, entry)
+	if shouldSkipOpsErrorLog(c, ops, entry.ErrorMessage, "", entry.RequestPath) {
+		return
+	}
 	enqueueOpsErrorLog(ops, entry)
 }
 
@@ -1489,12 +1615,12 @@ func logOpsStreamErrorValue(c *gin.Context, ops *service.OpsService, wireStatus 
 	var isBusinessLimited bool
 	if streamErr.RequestScoped {
 		// 请求级带内结果只按错误类型分类，此前尝试残留的上游错误上下文不参与判定。
-		phase = classifyOpsPhase(normalizedType, streamErr.Message, streamErr.Code)
+		phase = classifyOpsPhase(normalizedType, streamErr.Message, streamErr.Code, "")
 		isBusinessLimited = true
 		errorOwner = classifyOpsErrorOwner(phase, streamErr.Message)
 		errorSource = classifyOpsErrorSource(phase, streamErr.Message)
 	} else {
-		phase, isBusinessLimited, errorOwner, errorSource = classifyOpsErrorLog(c, normalizedType, streamErr.Message, streamErr.Code, classifyStatus)
+		phase, isBusinessLimited, errorOwner, errorSource = classifyOpsErrorLog(c, normalizedType, streamErr.Message, streamErr.Code, "", classifyStatus)
 	}
 	recordedStatus := wireStatus
 	if streamErr.IntendedStatus >= 400 && (streamErr.CountTowardsSLA || streamErr.RequestScoped) {
@@ -1684,6 +1810,136 @@ func shouldSkipFinalOpsFailure(c *gin.Context) bool {
 	return false
 }
 
+func buildOpsExplicitRequestErrorLogEntry(c *gin.Context) *service.OpsInsertErrorLogInput {
+	if c == nil || c.Request == nil {
+		return nil
+	}
+	statusCode := 0
+	if v, ok := c.Get(service.OpsRequestErrorStatusCodeKey); ok {
+		switch t := v.(type) {
+		case int:
+			statusCode = t
+		case int64:
+			statusCode = int(t)
+		case float64:
+			statusCode = int(t)
+		}
+	}
+	if statusCode <= 0 {
+		return nil
+	}
+	errorType := "client_closed"
+	if v, ok := c.Get(service.OpsRequestErrorTypeKey); ok {
+		if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+			errorType = strings.TrimSpace(s)
+		}
+	}
+	message := "request failed"
+	if v, ok := c.Get(service.OpsRequestErrorMessageKey); ok {
+		if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+			message = strings.TrimSpace(s)
+		}
+	}
+	detail := ""
+	if v, ok := c.Get(service.OpsRequestErrorDetailKey); ok {
+		if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+			detail = strings.TrimSpace(s)
+		}
+	}
+
+	apiKey, _ := middleware2.GetAPIKeyFromContext(c)
+	clientRequestID, _ := c.Request.Context().Value(ctxkey.ClientRequestID).(string)
+	model, _ := c.Get(opsModelKey)
+	streamV, _ := c.Get(opsStreamKey)
+	accountIDV, _ := c.Get(opsAccountIDKey)
+
+	var modelName string
+	if s, ok := model.(string); ok {
+		modelName = s
+	}
+	stream := false
+	if b, ok := streamV.(bool); ok {
+		stream = b
+	}
+	var accountID *int64
+	if v, ok := accountIDV.(int64); ok && v > 0 {
+		accountID = &v
+	}
+
+	requestPath := ""
+	if c.Request.URL != nil {
+		requestPath = c.Request.URL.Path
+	}
+	platform := resolveOpsPlatform(c.Request.Context(), apiKey, guessPlatformFromPath(requestPath))
+	requestID := c.Writer.Header().Get("X-Request-Id")
+	if requestID == "" {
+		requestID = c.Writer.Header().Get("x-request-id")
+	}
+	entry := &service.OpsInsertErrorLogInput{
+		RequestID:        requestID,
+		ClientRequestID:  clientRequestID,
+		AccountID:        accountID,
+		Platform:         platform,
+		Model:            modelName,
+		RequestPath:      requestPath,
+		Stream:           stream,
+		InboundEndpoint:  GetInboundEndpoint(c),
+		UpstreamEndpoint: GetUpstreamEndpoint(c, platform),
+		RequestedModel:   modelName,
+		UpstreamModel: func() string {
+			if v, ok := c.Get(opsUpstreamModelKey); ok {
+				if s, ok := v.(string); ok {
+					return strings.TrimSpace(s)
+				}
+			}
+			return ""
+		}(),
+		RequestType: func() *int16 {
+			if v, ok := c.Get(opsRequestTypeKey); ok {
+				switch t := v.(type) {
+				case int16:
+					return &t
+				case int:
+					v16 := int16(t)
+					return &v16
+				}
+			}
+			return nil
+		}(),
+		UserAgent:         c.GetHeader("User-Agent"),
+		ErrorPhase:        "request",
+		ErrorType:         errorType,
+		Severity:          classifyOpsSeverity(errorType, statusCode),
+		StatusCode:        statusCode,
+		IsBusinessLimited: true,
+		IsCountTokens:     isCountTokensRequest(c),
+		ErrorMessage:      truncateString(message, 2048),
+		ErrorBody:         detail,
+		ErrorSource:       "downstream_client",
+		ErrorOwner:        "client",
+		CreatedAt:         time.Now(),
+	}
+	applyOpsLatencyFieldsFromContext(c, entry)
+	attachOpsRectifierRetryCount(c, entry)
+	if apiKey != nil {
+		entry.APIKeyID = &apiKey.ID
+		entry.APIKeyPrefix = keyPrefix(apiKey.Key, 8)
+		if apiKey.User != nil {
+			entry.UserID = &apiKey.User.ID
+		}
+		if apiKey.GroupID != nil {
+			entry.GroupID = apiKey.GroupID
+		}
+		if apiKey.Group != nil && apiKey.Group.Platform != "" {
+			entry.Platform = apiKey.Group.Platform
+		}
+	}
+	if ip := strings.TrimSpace(ip.GetClientIP(c)); ip != "" {
+		entry.ClientIP = &ip
+	}
+	return entry
+}
+
 // isCountTokensRequest checks if the request is a count_tokens request
 func isCountTokensRequest(c *gin.Context) bool {
 	if c == nil || c.Request == nil || c.Request.URL == nil {
@@ -1827,9 +2083,98 @@ type parsedOpsError struct {
 	ErrorType     string
 	Message       string
 	Code          string
+	Reason        string
+	Metadata      map[string]any
 	StatusCode    int
 	StreamFailure bool
+	// GatewayFailoverExhausted marks a terminal frame written by the gateway's
+	// failover-exhausted handler; its message is the mapped client text.
+	GatewayFailoverExhausted bool
+}
 
+func applyOpsErrorMetadataContext(metadata map[string]any, entry *service.OpsInsertErrorLogInput) {
+	if len(metadata) == 0 || entry == nil {
+		return
+	}
+	if entry.APIKeyID == nil {
+		if id, ok := opsMetadataInt64(metadata, "api_key_id", "apiKeyID", "key_id"); ok {
+			entry.APIKeyID = &id
+		}
+	}
+	if entry.UserID == nil {
+		if id, ok := opsMetadataInt64(metadata, "user_id", "userID"); ok {
+			entry.UserID = &id
+		}
+	}
+	if entry.GroupID == nil {
+		if id, ok := opsMetadataInt64(metadata, "group_id", "groupID"); ok {
+			entry.GroupID = &id
+		}
+	}
+	if entry.AccountID == nil {
+		if id, ok := opsMetadataInt64(metadata, "account_id", "accountID"); ok {
+			entry.AccountID = &id
+		}
+	}
+}
+
+func opsMetadataInt64(metadata map[string]any, keys ...string) (int64, bool) {
+	for _, key := range keys {
+		value, ok := metadata[key]
+		if !ok {
+			continue
+		}
+		id, ok := opsAnyInt64(value)
+		if ok && id > 0 {
+			return id, true
+		}
+	}
+	return 0, false
+}
+
+func opsAnyInt64(value any) (int64, bool) {
+	switch v := value.(type) {
+	case int:
+		return int64(v), true
+	case int8:
+		return int64(v), true
+	case int16:
+		return int64(v), true
+	case int32:
+		return int64(v), true
+	case int64:
+		return v, true
+	case uint:
+		if uint64(v) > uint64(^uint64(0)>>1) {
+			return 0, false
+		}
+		return int64(v), true
+	case uint8:
+		return int64(v), true
+	case uint16:
+		return int64(v), true
+	case uint32:
+		return int64(v), true
+	case uint64:
+		if v > uint64(^uint64(0)>>1) {
+			return 0, false
+		}
+		return int64(v), true
+	case float64:
+		id := int64(v)
+		return id, v == float64(id)
+	case float32:
+		id := int64(v)
+		return id, v == float32(id)
+	case json.Number:
+		id, err := v.Int64()
+		return id, err == nil
+	case string:
+		id, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		return id, err == nil
+	default:
+		return 0, false
+	}
 }
 
 func parseOpsErrorResponse(body []byte) parsedOpsError {
@@ -1846,16 +2191,45 @@ func parseOpsErrorResponse(body []byte) parsedOpsError {
 		return parsedOpsError{Message: truncateString(string(body), 1024)}
 	}
 
-	// Claude/OpenAI-style gateway error: { type:"error", error:{ type, message } }
+	// Claude/OpenAI-style gateway error: { type:"error", error:{ type, code, message } }
 	if errObj, ok := m["error"].(map[string]any); ok {
 		t, _ := errObj["type"].(string)
 		msg, _ := errObj["message"].(string)
+		// Gemini googleError also uses "error": { code, message, status }
+		if msg == "" {
+			if v, ok := errObj["message"]; ok {
+				msg, _ = v.(string)
+			}
+		}
+		var code string
+		if v, ok := errObj["code"]; ok {
+			switch n := v.(type) {
+			case string:
+				code = strings.TrimSpace(n)
+			case float64:
+				code = strconvItoa(int(n))
+			case int:
+				code = strconvItoa(n)
+			}
+		}
+
+		reason, _ := errObj["reason"].(string)
+		reason = strings.TrimSpace(reason)
+		metadata, _ := errObj["metadata"].(map[string]any)
+		if code == "" && t != "" && !isKnownOpsErrorType(t) {
+			code = strings.TrimSpace(t)
+			t = ""
+		}
+		if reason == "" {
+			reason = extractReasonFromSerializedErrorMessage(msg)
+		}
 		if t == "" {
+			// Gemini error and部分网关错误不会提供标准 error.type。
 			t = "api_error"
 		}
-		code := opsJSONScalarString(errObj["code"])
-		return parsedOpsError{ErrorType: t, Message: msg, Code: code}
+		return parsedOpsError{ErrorType: t, Message: msg, Code: code, Reason: reason, Metadata: metadata}
 	}
+
 	if errMessage, ok := m["error"].(string); ok && strings.TrimSpace(errMessage) != "" {
 		t, _ := m["type"].(string)
 		if t == "" || t == "error" {
@@ -1864,15 +2238,22 @@ func parseOpsErrorResponse(body []byte) parsedOpsError {
 		return parsedOpsError{ErrorType: t, Message: strings.TrimSpace(errMessage), Code: opsJSONScalarString(m["code"])}
 	}
 
-	// APIKeyAuth-style: { code:"INSUFFICIENT_BALANCE", message:"..." }
+	// APIKeyAuth-style: { code:"INSUFFICIENT_BALANCE", message:"...", reason:"...", metadata:{...} }
 	code := opsJSONScalarString(m["code"])
 	msg, _ := m["message"].(string)
+	reason, _ := m["reason"].(string)
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = extractReasonFromSerializedErrorMessage(msg)
+	}
+	metadata, _ := m["metadata"].(map[string]any)
 	if code != "" || msg != "" {
-		t, _ := m["type"].(string)
-		if t == "" || t == "error" {
-			t = "api_error"
+		errType, _ := m["type"].(string)
+		errType = strings.TrimSpace(errType)
+		if errType == "" || errType == "error" {
+			errType = "api_error"
 		}
-		return parsedOpsError{ErrorType: t, Message: msg, Code: code}
+		return parsedOpsError{ErrorType: errType, Message: msg, Code: code, Reason: reason, Metadata: metadata}
 	}
 
 	return parsedOpsError{Message: truncateString(string(body), 1024)}
@@ -2138,6 +2519,20 @@ func getOpsAPIKey(c *gin.Context) *service.APIKey {
 	return nil
 }
 
+func extractReasonFromSerializedErrorMessage(message string) string {
+	marker := `reason="`
+	idx := strings.Index(message, marker)
+	if idx < 0 {
+		return ""
+	}
+	start := idx + len(marker)
+	end := strings.Index(message[start:], `"`)
+	if end < 0 {
+		return ""
+	}
+	return strings.TrimSpace(message[start : start+end])
+}
+
 func resolveOpsPlatform(ctx context.Context, apiKey *service.APIKey, fallback string) string {
 	if platform, ok := service.ResolvedTargetPlatformFromContext(ctx); ok {
 		return platform
@@ -2188,27 +2583,63 @@ func isKnownOpsErrorType(t string) bool {
 }
 
 func normalizeOpsErrorType(errType string, code string) string {
-	if errType != "" && isKnownOpsErrorType(errType) {
+	if errType != "" && errType != "api_error" && isKnownOpsErrorType(errType) {
 		return errType
 	}
-	switch strings.TrimSpace(code) {
+	switch normalizeOpsCode(code) {
+	case opsCodeInvalidAPIKey, opsCodeAPIKeyRequired:
+		return "authentication_error"
 	case opsCodeInsufficientBalance:
 		return "billing_error"
-	case opsCodeUsageLimitExceeded, opsCodeSubscriptionNotFound, opsCodeSubscriptionInvalid:
+	case opsCodeUsageLimitExceeded, opsCodeSubscriptionNotFound, opsCodeSubscriptionExpired, opsCodeSubscriptionInvalid, opsCodeAPIKeyQuotaExhausted,
+		opsCodeDailyLimitExceeded, opsCodeWeeklyLimitExceeded, opsCodeMonthlyLimitExceeded,
+		opsCodeAPIKeyRate5hExceeded, opsCodeAPIKeyRate1dExceeded, opsCodeAPIKeyRate7dExceeded:
 		return "subscription_error"
+	case opsCodeGroupRPMExceeded, opsCodeUserRPMExceeded:
+		return "rate_limit_error"
 	default:
 		return "api_error"
 	}
 }
 
-func classifyOpsPhase(errType, message, code string) string {
+func isOpsBusinessLimitCode(code string) bool {
+	switch normalizeOpsCode(code) {
+	case opsCodeInvalidAPIKey, opsCodeAPIKeyRequired,
+		opsCodeInsufficientBalance,
+		opsCodeUsageLimitExceeded, opsCodeSubscriptionNotFound, opsCodeSubscriptionExpired, opsCodeSubscriptionInvalid, opsCodeAPIKeyQuotaExhausted,
+		opsCodeDailyLimitExceeded, opsCodeWeeklyLimitExceeded, opsCodeMonthlyLimitExceeded,
+		opsCodeAPIKeyRate5hExceeded, opsCodeAPIKeyRate1dExceeded, opsCodeAPIKeyRate7dExceeded,
+		opsCodeGroupRPMExceeded, opsCodeUserRPMExceeded,
+		opsCodeUserInactive:
+		return true
+	default:
+		return false
+	}
+}
+
+func classifyOpsPhase(errType, message, code, reason string) string {
 	msg := strings.ToLower(message)
 	// Standardized phases: request|auth|account_auth|routing|upstream|network|internal
 	// Map billing/concurrency/response => request; scheduling => routing.
+	if isOpsRequestCanceledMessage(msg) {
+		return "request"
+	}
 	if isOpsClientAuthError(code, msg) {
 		return "auth"
 	}
 	if isOpsLocalBusinessLimitError(code, msg) {
+		return "request"
+	}
+	if strings.EqualFold(strings.TrimSpace(reason), opsReasonNoAvailableAccounts) {
+		return "routing"
+	}
+	switch normalizeOpsCode(reason) {
+	case opsCodeInvalidAPIKey, opsCodeAPIKeyRequired:
+		return "auth"
+	case opsCodeInsufficientBalance, opsCodeUsageLimitExceeded, opsCodeSubscriptionNotFound, opsCodeSubscriptionExpired, opsCodeSubscriptionInvalid, opsCodeAPIKeyQuotaExhausted,
+		opsCodeDailyLimitExceeded, opsCodeWeeklyLimitExceeded, opsCodeMonthlyLimitExceeded,
+		opsCodeAPIKeyRate5hExceeded, opsCodeAPIKeyRate1dExceeded, opsCodeAPIKeyRate7dExceeded,
+		opsCodeGroupRPMExceeded, opsCodeUserRPMExceeded:
 		return "request"
 	}
 
@@ -2236,6 +2667,10 @@ func classifyOpsPhase(errType, message, code string) string {
 	}
 }
 
+func normalizeOpsCode(code string) string {
+	return strings.ToUpper(strings.TrimSpace(code))
+}
+
 func classifyOpsSeverity(errType string, status int) string {
 	switch errType {
 	case "invalid_request_error", "authentication_error", "permission_error", "forbidden_error", "not_found_error", "model_not_found", "billing_error", "subscription_error":
@@ -2253,11 +2688,14 @@ func classifyOpsSeverity(errType string, status int) string {
 	return "P3"
 }
 
-func classifyOpsErrorLog(c *gin.Context, errType, message, code string, status int) (phase string, isBusinessLimited bool, errorOwner string, errorSource string) {
-	phase = classifyOpsPhase(errType, message, code)
+func classifyOpsErrorLog(c *gin.Context, errType, message, code, reason string, status int) (phase string, isBusinessLimited bool, errorOwner string, errorSource string) {
+	phase = classifyOpsPhase(errType, message, code, reason)
+	if service.OpenAISiwcRequestEligibilityRejected(c) {
+		return "request", true, "client", "client_request"
+	}
 	if service.IsOpsRequestScopedError(c) {
 		// 失败由请求内容决定：只按错误类型分类，上游错误上下文不参与归因。
-		isBusinessLimited = classifyOpsIsBusinessLimited(errType, phase, code, status, message)
+		isBusinessLimited = classifyOpsIsBusinessLimited(errType, phase, code, reason, status, message)
 		return phase, isBusinessLimited, classifyOpsErrorOwner(phase, message), classifyOpsErrorSource(phase, message)
 	}
 	routingCapacityLimited := isOpsRoutingCapacityLimited(c)
@@ -2273,6 +2711,7 @@ func classifyOpsErrorLog(c *gin.Context, errType, message, code string, status i
 	}
 	upstreamError := hasOpsUpstreamErrorContext(c)
 	accountAuthFailure := hasOpsAccountAuthFailure(c)
+	accountSelectBusinessLimited := isOpsOpenAIAccountSelectBusinessLimited(c)
 	if localModelConfiguration && !ingressModelNotAllowed {
 		phase = "routing"
 	} else if accountAuthFailure && !routingCapacityLimited {
@@ -2283,24 +2722,46 @@ func classifyOpsErrorLog(c *gin.Context, errType, message, code string, status i
 	if clientBusinessLimited && !upstreamError && !routingCapacityLimited && !localModelConfiguration {
 		phase = "auth"
 	}
-	if routingCapacityLimited {
+	if routingCapacityLimited || (accountSelectBusinessLimited && !upstreamError) {
 		phase = "routing"
 	}
 	msg := strings.ToLower(message)
+	requestCanceled := isOpsRequestCanceledMessage(msg)
+	if requestCanceled && !localModelConfiguration {
+		phase = "request"
+	}
 	effectiveUpstreamError := upstreamError && !localModelConfiguration
 	localClientAuthError := !effectiveUpstreamError && phase == "auth" && isOpsClientAuthError(code, msg)
-	localBusinessLimited := !effectiveUpstreamError && classifyOpsIsBusinessLimited(errType, phase, code, status, message, localClientAuthError)
-	isBusinessLimited = localModelConfiguration || routingCapacityLimited || (clientBusinessLimited && !effectiveUpstreamError) || localBusinessLimited
+	localBusinessLimited := (!effectiveUpstreamError || requestCanceled) && classifyOpsIsBusinessLimited(errType, phase, code, reason, status, message, localClientAuthError)
+	isBusinessLimited = localModelConfiguration || routingCapacityLimited || accountSelectBusinessLimited || (clientBusinessLimited && !effectiveUpstreamError) || localBusinessLimited
+	// Account exhaustion after a final provider rate limit is not a local capacity
+	// rejection. Explicit local rejection and cancellation still own the failure.
+	_, ingressRejected := middleware2.GetIngressRejectReason(c)
+	if !clientBusinessLimited && !ingressRejected && !requestCanceled && !accountAuthFailure && hasOpsFinalUpstreamRateLimit(c) {
+		phase = "upstream"
+		isBusinessLimited = false
+	}
 	errorOwner = classifyOpsErrorOwner(phase, message)
 	errorSource = classifyOpsErrorSource(phase, message)
 	return phase, isBusinessLimited, errorOwner, errorSource
 }
 
-func classifyOpsIsBusinessLimited(errType, phase, code string, status int, message string, localClientAuthError ...bool) bool {
+func classifyOpsIsBusinessLimited(errType, phase, code, reason string, status int, message string, localClientAuthError ...bool) bool {
 	if len(localClientAuthError) > 0 && localClientAuthError[0] {
 		return true
 	}
-	if isOpsLocalBusinessLimitError(code, strings.ToLower(message)) {
+	msgLower := strings.ToLower(message)
+	if isOpsRequestCanceledMessage(msgLower) {
+		return true
+	}
+	if errType == "invalid_request_error" && phase == "request" {
+		return true
+	}
+	switch normalizeOpsCode(code) {
+	case opsCodeInvalidAPIKey, opsCodeAPIKeyRequired, opsCodeAPIKeyExpired, opsCodeAPIKeyDisabled, opsCodeUserNotFound:
+		return phase == "auth"
+	}
+	if isOpsBusinessLimitCode(code) || isOpsBusinessLimitCode(reason) || isOpsLocalBusinessLimitError(code, msgLower) {
 		return true
 	}
 	if phase == "billing" || phase == "concurrency" {
@@ -2308,15 +2769,41 @@ func classifyOpsIsBusinessLimited(errType, phase, code string, status int, messa
 		return true
 	}
 	// Avoid treating upstream rate limits as business-limited.
-	if errType == "rate_limit_error" && strings.Contains(strings.ToLower(message), "upstream") {
+	if errType == "rate_limit_error" && strings.Contains(msgLower, "upstream") {
 		return false
 	}
 	_ = status
 	return false
 }
 
+func isOpsRequestCanceledMessage(msg string) bool {
+	msg = strings.ToLower(strings.TrimSpace(msg))
+	return strings.Contains(msg, opsErrContextCanceled) ||
+		strings.Contains(msg, "context cancelled") ||
+		strings.Contains(msg, "request canceled") ||
+		strings.Contains(msg, "request cancelled") ||
+		strings.Contains(msg, "client canceled") ||
+		strings.Contains(msg, "client cancelled") ||
+		strings.Contains(msg, "client disconnected") ||
+		strings.Contains(msg, "broken pipe") ||
+		strings.Contains(msg, "connection reset by peer")
+}
+
+func isOpsOpenAIAccountSelectBusinessLimited(c *gin.Context) bool {
+	failure := service.GetOpsOpenAIAccountSelectFailure(c)
+	if failure == nil {
+		return false
+	}
+	switch strings.TrimSpace(failure.FailureReason) {
+	case "channel_model_restricted":
+		return true
+	default:
+		return false
+	}
+}
+
 func isOpsClientAuthError(code string, msg string) bool {
-	switch strings.TrimSpace(code) {
+	switch normalizeOpsCode(code) {
 	case opsCodeInvalidAPIKey,
 		opsCodeAPIKeyRequired,
 		opsCodeAPIKeyExpired,
@@ -2377,6 +2864,37 @@ func isOpsLocalBusinessLimitError(code string, msg string) bool {
 		(strings.Contains(msg, "openai service_tier=") && strings.Contains(msg, " is not allowed for model")) ||
 		strings.Contains(msg, "this account only allows codex official clients") ||
 		strings.Contains(msg, "openai wsv1 is temporarily unsupported")
+}
+
+// hasOpsFinalUpstreamRateLimit uses the explicit attempt status first, then
+// only the last non-nil event. Earlier retries must not own the final failure.
+func hasOpsFinalUpstreamRateLimit(c *gin.Context) bool {
+	if c == nil {
+		return false
+	}
+	if v, ok := c.Get(service.OpsUpstreamStatusCodeKey); ok {
+		switch status := v.(type) {
+		case int:
+			if status != 0 {
+				return status == http.StatusTooManyRequests || status == 529
+			}
+		case int64:
+			if status != 0 {
+				return status == http.StatusTooManyRequests || status == 529
+			}
+		}
+	}
+	if v, ok := c.Get(service.OpsUpstreamErrorsKey); ok {
+		if events, ok := v.([]*service.OpsUpstreamErrorEvent); ok {
+			for i := len(events) - 1; i >= 0; i-- {
+				if event := events[i]; event != nil {
+					return event.Stage != string(service.GatewayFailureStageAccountAuth) &&
+						(event.UpstreamStatusCode == http.StatusTooManyRequests || event.UpstreamStatusCode == 529)
+				}
+			}
+		}
+	}
+	return false
 }
 
 func hasOpsUpstreamErrorContext(c *gin.Context) bool {
@@ -2489,13 +3007,20 @@ func strconvItoa(v int) string {
 
 // shouldSkipOpsErrorLog determines if an error should be skipped from logging based on settings.
 // Returns true for errors that should be filtered according to OpsAdvancedSettings.
-func shouldSkipOpsErrorLog(ctx context.Context, ops *service.OpsService, message, body, requestPath string) bool {
+func containsInvalidAPIKeySignal(s string) bool {
+	return strings.Contains(s, opsErrInvalidAPIKey) ||
+		strings.Contains(s, opsErrAPIKeyRequired) ||
+		strings.Contains(s, "invalid api key") ||
+		strings.Contains(s, "api key required") ||
+		strings.Contains(s, "api key is required")
+}
+
+func shouldSkipOpsErrorLog(c *gin.Context, ops *service.OpsService, message, body, requestPath string) bool {
 	if ops == nil {
 		return false
 	}
-
-	// Get advanced settings to check filter configuration
-	_ = ctx
+	// Request-path filtering reads the atomically refreshed runtime snapshot;
+	// it must not perform per-request repository I/O.
 	settings := ops.OpsAdvancedSettingsSnapshot()
 	if c != nil && service.IsOpsRectifierTimeoutExhausted(c) && settings.IgnoreOpenAIStreamRectifierTimeouts {
 		return true
@@ -2516,16 +3041,19 @@ func shouldSkipOpsErrorLog(ctx context.Context, ops *service.OpsService, message
 		}
 	}
 
-	// Check if "no available accounts" errors should be ignored
+	// Check if "no available accounts" errors should be ignored.
+	// Structured responses may carry reason=no_available_accounts while the user message is localized.
 	if settings.IgnoreNoAvailableAccounts {
-		if strings.Contains(msgLower, opsErrNoAvailableAccounts) || strings.Contains(bodyLower, opsErrNoAvailableAccounts) {
+		if strings.Contains(msgLower, opsErrNoAvailableAccounts) || strings.Contains(bodyLower, opsErrNoAvailableAccounts) ||
+			strings.Contains(msgLower, opsReasonNoAvailableAccounts) || strings.Contains(bodyLower, opsReasonNoAvailableAccounts) {
 			return true
 		}
 	}
 
-	// Check if invalid/missing API key errors should be ignored (user misconfiguration)
+	// Check if invalid/missing API key errors should be ignored (user misconfiguration).
+	// Recovered upstream-error logs may only have a message and no response body, so match both.
 	if settings.IgnoreInvalidApiKeyErrors {
-		if strings.Contains(bodyLower, opsErrInvalidAPIKey) || strings.Contains(bodyLower, opsErrAPIKeyRequired) {
+		if containsInvalidAPIKeySignal(bodyLower) || containsInvalidAPIKeySignal(msgLower) {
 			return true
 		}
 	}

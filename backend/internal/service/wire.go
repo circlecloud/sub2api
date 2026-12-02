@@ -708,6 +708,20 @@ func ProvideSchedulerSnapshotService(
 	if groupCapacityProjector != nil {
 		svc.RegisterObserver(groupCapacityProjector)
 	}
+	if projector := NewOpsRealtimeProjector(opsRealtimeCache, accountRepo); projector != nil {
+		resetCtx, resetCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		if err := opsRealtimeCache.ClearWarmPoolState(resetCtx); err != nil {
+			logger.LegacyPrintf("service.scheduler_snapshot", "[OpsRealtimeProjector] clear warm pool cache on startup failed: %v", err)
+		}
+		resetCancel()
+		svc.RegisterObserver(projector)
+		projector.Start(svc.stopCh)
+		rebuildCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		if err := projector.RebuildAll(rebuildCtx); err != nil {
+			logger.LegacyPrintf("service.scheduler_snapshot", "[OpsRealtimeProjector] initial rebuild failed: %v", err)
+		}
+		cancel()
+	}
 	svc.Start()
 	return svc
 }
@@ -1160,6 +1174,50 @@ func ProvideOpsService(
 	openAIGatewayService *OpenAIGatewayService,
 	geminiCompatService *GeminiMessagesCompatService,
 	antigravityGatewayService *AntigravityGatewayService,
+	opsRealtimeCache OpsRealtimeCache,
+	systemLogSink *OpsSystemLogSink,
+	settingServices ...*SettingService,
+) *OpsService {
+	var settingService *SettingService
+	if len(settingServices) > 0 {
+		settingService = settingServices[0]
+	}
+	return newOpsServiceWithSetting(opsRepo, settingRepo, cfg, accountRepo, userRepo, concurrencyService, gatewayService, openAIGatewayService, geminiCompatService, antigravityGatewayService, opsRealtimeCache, systemLogSink, settingService, nil, nil, nil)
+}
+
+func ProvideOpsServiceForWire(
+	opsRepo OpsRepository,
+	settingRepo SettingRepository,
+	cfg *config.Config,
+	accountRepo AccountRepository,
+	userRepo UserRepository,
+	concurrencyService *ConcurrencyService,
+	gatewayService *GatewayService,
+	openAIGatewayService *OpenAIGatewayService,
+	geminiCompatService *GeminiMessagesCompatService,
+	antigravityGatewayService *AntigravityGatewayService,
+	opsRealtimeCache OpsRealtimeCache,
+	systemLogSink *OpsSystemLogSink,
+	settingService *SettingService,
+	authCacheInvalidationWorker *AuthCacheInvalidationWorker,
+	apiKeyService *APIKeyService,
+	accountUsageService *AccountUsageService,
+) *OpsService {
+	return newOpsServiceWithSetting(opsRepo, settingRepo, cfg, accountRepo, userRepo, concurrencyService, gatewayService, openAIGatewayService, geminiCompatService, antigravityGatewayService, opsRealtimeCache, systemLogSink, settingService, authCacheInvalidationWorker, apiKeyService, accountUsageService)
+}
+
+func newOpsServiceWithSetting(
+	opsRepo OpsRepository,
+	settingRepo SettingRepository,
+	cfg *config.Config,
+	accountRepo AccountRepository,
+	userRepo UserRepository,
+	concurrencyService *ConcurrencyService,
+	gatewayService *GatewayService,
+	openAIGatewayService *OpenAIGatewayService,
+	geminiCompatService *GeminiMessagesCompatService,
+	antigravityGatewayService *AntigravityGatewayService,
+	opsRealtimeCache OpsRealtimeCache,
 	systemLogSink *OpsSystemLogSink,
 	settingService *SettingService,
 	authCacheInvalidationWorker *AuthCacheInvalidationWorker,
@@ -1179,6 +1237,7 @@ func ProvideOpsService(
 		antigravityGatewayService,
 		systemLogSink,
 	)
+	svc.opsRealtimeCache = opsRealtimeCache
 	if settingService != nil {
 		svc.SetOpenAIQuotaAutoPauseSettingsSink(settingService.SetOpenAIQuotaAutoPauseSettings)
 		// Optional warm-up so the first scheduled request after process start observes
@@ -1187,6 +1246,10 @@ func ProvideOpsService(
 	}
 	svc.authCacheInvalidationWorker = authCacheInvalidationWorker
 	svc.apiKeyService = apiKeyService
+	// Usage is constructed before the OpenAI gateway; inject Ops after both are ready.
+	if accountUsageService != nil {
+		accountUsageService.opsMonitoring = svc
+	}
 	svc.StartRuntimeSettingsRefresh(context.Background())
 	return svc
 }
@@ -1399,7 +1462,7 @@ var ProviderSet = wire.NewSet(
 	NewDataManagementService,
 	ProvideBackupService,
 	ProvideOpsSystemLogSink,
-	ProvideOpsService,
+	ProvideOpsServiceForWire,
 	ProvideOpsIngressRejectAggregator,
 	ProvideAuditLogService,
 	ProvideOpsMetricsCollector,

@@ -114,6 +114,16 @@ func (r stubOpenAIAccountRepo) hasAnyGroupMetadata() bool {
 	return false
 }
 
+func (r stubOpenAIAccountRepo) matchesGroup(groupID int64, acc Account) bool {
+	if groupID <= 0 {
+		return true
+	}
+	if !r.hasAnyGroupMetadata() {
+		return true
+	}
+	return opsRealtimeAccountMatchesGroup(acc, groupID)
+}
+
 func (r stubOpenAIAccountRepo) accountForGroupQuery(acc Account, groupID int64) (Account, bool) {
 	if !r.matchesGroup(groupID, acc) {
 		return Account{}, false

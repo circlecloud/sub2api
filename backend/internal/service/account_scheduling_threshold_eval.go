@@ -571,11 +571,3 @@ func parseSchedulingTime(raw string) (time.Time, error) {
 	}
 	return time.Time{}, strconv.ErrSyntax
 }
-
-func cloneTimePtr(src *time.Time) *time.Time {
-	if src == nil {
-		return nil
-	}
-	value := *src
-	return &value
-}

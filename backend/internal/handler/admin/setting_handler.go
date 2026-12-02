@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -505,6 +506,7 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		payload.DefaultPlatformQuotas = platformQuotas
 	}
 
+	applyOpenAISettingsToSystemSettingsDTO(&payload, settings)
 	response.Success(c, systemSettingsResponseData(payload, authSourceDefaults))
 }
 

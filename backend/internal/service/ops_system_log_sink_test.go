@@ -69,6 +69,20 @@ func TestOpsSystemLogSink_ShouldIndex(t *testing.T) {
 			want: true,
 		},
 		{
+			name:  "openai warm pool component",
+			event: &logger.LogEvent{Level: "info", Component: "service.openai_warm_pool"},
+			want:  true,
+		},
+		{
+			name: "openai warm pool component from fields",
+			event: &logger.LogEvent{
+				Level:     "info",
+				Component: "",
+				Fields:    map[string]any{"component": "service.openai_warm_pool"},
+			},
+			want: true,
+		},
+		{
 			name:  "plain info",
 			event: &logger.LogEvent{Level: "info", Component: "app"},
 			want:  false,
@@ -234,6 +248,53 @@ func TestOpsSystemLogSink_StartStopAndFlushSuccess(t *testing.T) {
 	health := sink.Health()
 	if health.WrittenCount == 0 {
 		t.Fatalf("written_count should be >0")
+	}
+}
+
+func TestOpsSystemLogSink_RawFieldsRemainUnredacted(t *testing.T) {
+	var captured []*OpsInsertSystemLogInput
+	repo := &opsRepoMock{
+		BatchInsertSystemLogsFn: func(_ context.Context, inputs []*OpsInsertSystemLogInput) (int64, error) {
+			captured = append(captured, inputs...)
+			return int64(len(inputs)), nil
+		},
+	}
+	sink := NewOpsSystemLogSink(repo)
+	sink.batchSize = 1
+	sink.flushInterval = time.Hour
+	sink.Start()
+	defer sink.Stop()
+
+	raw := `transport failed: authorization=Bearer sk-secret-123`
+	sink.WriteLogEvent(&logger.LogEvent{
+		Time:      time.Now().UTC(),
+		Level:     "warn",
+		Component: "handler.openai_gateway.responses_ws",
+		Message:   "openai.websocket_proxy_failed",
+		Fields: map[string]any{
+			"component":                       "handler.openai_gateway.responses_ws",
+			"error":                           raw,
+			"error_cause":                     raw,
+			"error_response_body":             raw,
+			"access_token":                    "sk-sensitive-123",
+			logger.OpsSystemLogRawFieldsField: []string{" ERROR ", "error_cause", "error_response_body", "authorization"},
+		},
+	})
+	sink.Stop()
+	if len(captured) != 1 {
+		t.Fatalf("captured len = %d, want 1", len(captured))
+	}
+	var extra map[string]any
+	if err := json.Unmarshal([]byte(captured[0].ExtraJSON), &extra); err != nil {
+		t.Fatalf("unmarshal extra json: %v", err)
+	}
+	for _, key := range []string{"error", "error_cause", "error_response_body"} {
+		if got, _ := extra[key].(string); got != raw {
+			t.Fatalf("%s = %q, want raw error", key, got)
+		}
+	}
+	if got, _ := extra["access_token"].(string); got == "sk-sensitive-123" {
+		t.Fatalf("access_token should remain redacted")
 	}
 }
 

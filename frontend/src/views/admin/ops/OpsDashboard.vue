@@ -8,10 +8,10 @@
         {{ errorMessage }}
       </div>
 
-      <OpsDashboardSkeleton v-if="loading && !hasLoadedOnce" :fullscreen="isFullscreen" />
+      <OpsDashboardSkeleton v-if="showInitialDashboardSkeleton" :fullscreen="isFullscreen" />
 
       <OpsDashboardHeader
-        v-else-if="opsEnabled"
+        v-else-if="canRenderOpsContent"
         :overview="overview"
         :platform="platform"
         :group-id="groupId"
@@ -40,35 +40,40 @@
       />
 
       <!-- Row: Concurrency + Throughput -->
-      <div v-if="opsEnabled && !(loading && !hasLoadedOnce)" class="grid grid-cols-1 gap-6 lg:grid-cols-4">
-        <div class="lg:col-span-1 min-h-[360px]">
+      <div
+        v-if="canRenderOpsContent"
+        :class="['grid grid-cols-1 gap-6', showInitialDashboardSkeleton ? 'xl:grid-cols-1' : 'xl:grid-cols-4']"
+      >
+        <div :class="['min-h-[360px]', showInitialDashboardSkeleton ? '' : 'lg:col-span-1']">
           <OpsConcurrencyCard :platform-filter="platform" :group-id-filter="groupId" :refresh-token="dashboardRefreshToken" />
         </div>
-        <div class="lg:col-span-1 h-[360px]">
-          <OpsSwitchRateTrendChart
-            :points="switchTrend?.points ?? []"
-            :loading="loadingSwitchTrend"
-            :time-range="switchTrendTimeRange"
-            :fullscreen="isFullscreen"
-          />
-        </div>
-        <div class="lg:col-span-2 h-[360px]">
-          <OpsThroughputTrendChart
-            :points="throughputTrend?.points ?? []"
-            :by-platform="throughputTrend?.by_platform ?? []"
-            :top-groups="throughputTrend?.top_groups ?? []"
-            :loading="loadingTrend"
-            :time-range="timeRange"
-            :fullscreen="isFullscreen"
-            @select-platform="handleThroughputSelectPlatform"
-            @select-group="handleThroughputSelectGroup"
-            @open-details="handleOpenRequestDetails"
-          />
-        </div>
+        <template v-if="showDeferredDashboardPanels">
+          <div class="lg:col-span-1 min-h-[360px]">
+            <OpsSwitchRateTrendChart
+              :points="switchTrend?.points ?? []"
+              :loading="loadingSwitchTrend"
+              :time-range="switchTrendTimeRange"
+              :fullscreen="isFullscreen"
+            />
+          </div>
+          <div class="lg:col-span-2 min-h-[360px]">
+            <OpsThroughputTrendChart
+              :points="throughputTrend?.points ?? []"
+              :by-platform="throughputTrend?.by_platform ?? []"
+              :top-groups="throughputTrend?.top_groups ?? []"
+              :loading="loadingTrend"
+              :time-range="timeRange"
+              :fullscreen="isFullscreen"
+              @select-platform="handleThroughputSelectPlatform"
+              @select-group="handleThroughputSelectGroup"
+              @open-details="handleOpenRequestDetails"
+            />
+          </div>
+        </template>
       </div>
 
       <!-- Row: Visual Analysis (baseline 3-up grid) -->
-      <div v-if="opsEnabled && !(loading && !hasLoadedOnce)" class="grid grid-cols-1 gap-6 md:grid-cols-3">
+      <div v-if="showDeferredDashboardPanels" class="grid grid-cols-1 gap-6 md:grid-cols-2 xl:grid-cols-3">
         <OpsLatencyChart :latency-data="latencyHistogram" :loading="loadingLatency" />
         <OpsErrorDistributionChart
           :data="errorDistribution"
@@ -84,8 +89,14 @@
         />
       </div>
 
+      <!-- Row: OpenAI Warm Pool + Rectifier -->
+      <div v-if="canRenderOpsContent && (!platform || platform === 'openai')" class="grid grid-cols-1 gap-6">
+        <OpsOpenAIWarmPoolCard :group-id-filter="groupId" :refresh-token="dashboardRefreshToken" />
+        <OpsOpenAIStreamRectifierCard :refresh-token="dashboardRefreshToken" />
+      </div>
+
       <!-- Row: Token Stats -->
-      <div v-if="opsEnabled && showOpenAITokenStats && !(loading && !hasLoadedOnce)" class="grid grid-cols-1 gap-6">
+      <div v-if="showDeferredDashboardPanels && showOpenAITokenStats" class="grid grid-cols-1 gap-6">
         <OpsOpenAITokenStatsCard
           :platform-filter="platform"
           :group-id-filter="groupId"
@@ -94,11 +105,11 @@
       </div>
 
       <!-- Alert Events -->
-      <OpsAlertEventsCard v-if="opsEnabled && showAlertEvents && !(loading && !hasLoadedOnce)" />
+      <OpsAlertEventsCard v-if="showDeferredDashboardPanels && showAlertEvents" />
 
       <!-- System Logs -->
       <OpsSystemLogTable
-        v-if="opsEnabled && !(loading && !hasLoadedOnce)"
+        v-if="showDeferredDashboardPanels"
         :platform-filter="platform"
         :refresh-token="dashboardRefreshToken"
       />
@@ -119,21 +130,29 @@
           :platform="platform"
           :group-id="groupId"
           :error-type="errorDetailsType"
-          :resume-state="resumeListState"
           @update:show="showErrorDetails = $event"
-          @openErrorDetail="openError"
+          @openErrorDetail="openError($event, errorDetailsType)"
         />
 
-        <OpsErrorDetailModal v-model:show="showErrorModal" :error-id="selectedErrorId" :error-type="errorDetailsType" :back-to-list="detailReturnTarget !== null" @back="handleBackToList" />
+        <OpsErrorDetailModal
+          :show="showErrorModal"
+          :error-id="selectedErrorId"
+          :error-type="errorDetailsType"
+          :back-to-list="detailReturnTarget !== null"
+          :z-index="60"
+          @update:show="handleErrorDetailVisibilityChange"
+          @back="handleBackToList"
+        />
 
         <OpsRequestDetailsModal
           v-model="showRequestDetails"
           :time-range="timeRange"
+          :custom-start-time="customStartTime"
+          :custom-end-time="customEndTime"
           :preset="requestDetailsPreset"
           :platform="platform"
           :group-id="groupId"
-          :resume-state="resumeListState"
-          @openErrorDetail="openError"
+          @openErrorDetail="openError($event, 'request')"
         />
       </template>
     </div>
@@ -160,19 +179,23 @@ import { useAdminSettingsStore, useAppStore } from '@/stores'
 import OpsDashboardHeader from './components/OpsDashboardHeader.vue'
 import OpsDashboardSkeleton from './components/OpsDashboardSkeleton.vue'
 import OpsConcurrencyCard from './components/OpsConcurrencyCard.vue'
-import OpsErrorDetailModal from './components/OpsErrorDetailModal.vue'
 import OpsErrorDistributionChart from './components/OpsErrorDistributionChart.vue'
-import OpsErrorDetailsModal from './components/OpsErrorDetailsModal.vue'
 import OpsErrorTrendChart from './components/OpsErrorTrendChart.vue'
 import OpsLatencyChart from './components/OpsLatencyChart.vue'
 import OpsThroughputTrendChart from './components/OpsThroughputTrendChart.vue'
 import OpsSwitchRateTrendChart from './components/OpsSwitchRateTrendChart.vue'
-import OpsAlertEventsCard from './components/OpsAlertEventsCard.vue'
-import OpsOpenAITokenStatsCard from './components/OpsOpenAITokenStatsCard.vue'
-import OpsSystemLogTable from './components/OpsSystemLogTable.vue'
-import OpsRequestDetailsModal, { type OpsRequestDetailsPreset } from './components/OpsRequestDetailsModal.vue'
-import OpsSettingsDialog from './components/OpsSettingsDialog.vue'
-import OpsAlertRulesCard from './components/OpsAlertRulesCard.vue'
+import type { OpsRequestDetailsPreset } from './components/OpsRequestDetailsModal.vue'
+
+const OpsAlertEventsCard = defineAsyncComponent(() => import('./components/OpsAlertEventsCard.vue'))
+const OpsOpenAIStreamRectifierCard = defineAsyncComponent(() => import('./components/OpsOpenAIStreamRectifierCard.vue'))
+const OpsOpenAIWarmPoolCard = defineAsyncComponent(() => import('./components/OpsOpenAIWarmPoolCard.vue'))
+const OpsOpenAITokenStatsCard = defineAsyncComponent(() => import('./components/OpsOpenAITokenStatsCard.vue'))
+const OpsSystemLogTable = defineAsyncComponent(() => import('./components/OpsSystemLogTable.vue'))
+const OpsRequestDetailsModal = defineAsyncComponent(() => import('./components/OpsRequestDetailsModal.vue'))
+const OpsSettingsDialog = defineAsyncComponent(() => import('./components/OpsSettingsDialog.vue'))
+const OpsAlertRulesCard = defineAsyncComponent(() => import('./components/OpsAlertRulesCard.vue'))
+const OpsErrorDetailsModal = defineAsyncComponent(() => import('./components/OpsErrorDetailsModal.vue'))
+const OpsErrorDetailModal = defineAsyncComponent(() => import('./components/OpsErrorDetailModal.vue'))
 
 const route = useRoute()
 const router = useRouter()
@@ -181,6 +204,7 @@ const adminSettingsStore = useAdminSettingsStore()
 const { t } = useI18n()
 
 const opsEnabled = computed(() => adminSettingsStore.opsMonitoringEnabled)
+const opsAvailabilityChecked = ref(false)
 
 type TimeRange = '5m' | '30m' | '1h' | '6h' | '24h' | 'custom'
 const allowedTimeRanges = new Set<TimeRange>(['5m', '30m', '1h', '6h', '24h', 'custom'])
@@ -192,6 +216,10 @@ const loading = ref(true)
 const hasLoadedOnce = ref(false)
 const errorMessage = ref('')
 const lastUpdated = ref<Date | null>(new Date())
+
+const showInitialDashboardSkeleton = computed(() => loading.value && !hasLoadedOnce.value)
+const canRenderOpsContent = computed(() => opsAvailabilityChecked.value && opsEnabled.value)
+const showDeferredDashboardPanels = computed(() => canRenderOpsContent.value && !showInitialDashboardSkeleton.value)
 
 const timeRange = ref<TimeRange>('1h')
 const platform = ref<string>('')
@@ -379,12 +407,9 @@ const requestDetailsPreset = ref<OpsRequestDetailsPreset>({
   sort: 'created_at_desc'
 })
 
-// 记录单条错误详情来自哪个列表，便于"返回列表"时重新打开对应弹窗并保留状态。
+// 记录单条错误详情来自哪个仍在底层显示的列表。
 type DetailReturnTarget = 'errorList' | 'requestList' | null
 const detailReturnTarget = ref<DetailReturnTarget>(null)
-
-// 从详情返回时，列表弹窗应保留上一次的筛选/分页状态而非重置。
-const resumeListState = ref(false)
 
 const showSettingsDialog = ref(false)
 const showAlertRulesCard = ref(false)
@@ -459,7 +484,8 @@ function handleOpenRequestDetails(preset?: OpsRequestDetailsPreset) {
 
   requestDetailsPreset.value = { ...basePreset, ...(preset ?? {}) }
   if (!requestDetailsPreset.value.title) requestDetailsPreset.value.title = basePreset.title
-  // Ensure only one modal visible at a time.
+  // Opening a top-level list replaces any other list or stale detail return target.
+  detailReturnTarget.value = null
   showErrorDetails.value = false
   showErrorModal.value = false
   showRequestDetails.value = true
@@ -467,7 +493,8 @@ function handleOpenRequestDetails(preset?: OpsRequestDetailsPreset) {
 
 function openErrorDetails(kind: 'request' | 'upstream') {
   errorDetailsType.value = kind
-  // Ensure only one modal visible at a time.
+  // Opening a top-level list replaces any other list or stale detail return target.
+  detailReturnTarget.value = null
   showRequestDetails.value = false
   showErrorModal.value = false
   showErrorDetails.value = true
@@ -515,34 +542,23 @@ function onQueryModeChange(v: string | number | boolean | null) {
   queryMode.value = v as QueryMode
 }
 
-function openError(id: number) {
+function openError(id: number, kind: 'request' | 'upstream' = 'request') {
   selectedErrorId.value = id
-  // 记录来源列表，便于详情页"返回列表"。
   detailReturnTarget.value = showRequestDetails.value ? 'requestList' : showErrorDetails.value ? 'errorList' : null
-  // Ensure only one modal visible at a time.
-  showErrorDetails.value = false
-  showRequestDetails.value = false
+  errorDetailsType.value = kind
+  // Keep the source list visible underneath the higher z-index detail modal.
   showErrorModal.value = true
 }
 
-// 从单条错误详情返回其来源列表，重新打开关联弹窗（保留筛选/分页状态）。
+function handleErrorDetailVisibilityChange(show: boolean) {
+  showErrorModal.value = show
+  if (!show) detailReturnTarget.value = null
+}
+
+// The source list remains mounted and visible, so returning only closes the detail layer.
 function handleBackToList() {
-  const target = detailReturnTarget.value
-  resumeListState.value = true
-  if (target === 'requestList') {
-    showErrorModal.value = false
-    showErrorDetails.value = false
-    showRequestDetails.value = true
-  } else if (target === 'errorList') {
-    showErrorModal.value = false
-    showRequestDetails.value = false
-    showErrorDetails.value = true
-  }
+  showErrorModal.value = false
   detailReturnTarget.value = null
-  // 子组件 watch 在本次 show 变化中消费 resumeState 后复位，保证下次手动打开仍会重置筛选。
-  window.setTimeout(() => {
-    resumeListState.value = false
-  }, 0)
 }
 
 function buildApiParams() {
@@ -746,8 +762,10 @@ async function fetchData() {
 
     lastUpdated.value = new Date()
 
-    // Trigger child component refreshes using the same cadence as the header.
-    dashboardRefreshToken.value += 1
+    // 子卡片首刷会自拉数据；只在首刷之后的统一刷新节奏里递增 token。
+    if (hasLoadedOnce.value) {
+      dashboardRefreshToken.value += 1
+    }
 
     // Reset auto refresh countdown after successful fetch
     if (autoRefreshEnabled.value) {
@@ -808,6 +826,8 @@ onMounted(async () => {
   window.addEventListener('keydown', handleKeydown)
 
   await adminSettingsStore.fetch()
+  opsAvailabilityChecked.value = true
+
   if (!adminSettingsStore.opsMonitoringEnabled) {
     await router.replace('/admin/settings')
     return
@@ -816,12 +836,10 @@ onMounted(async () => {
   // Load thresholds configuration
   loadThresholds()
 
-  // Load auto refresh settings
-  await loadDashboardAdvancedSettings()
-
-  if (opsEnabled.value) {
-    await fetchData()
-  }
+  await Promise.all([
+    loadDashboardAdvancedSettings(),
+    fetchData()
+  ])
 
   // Start auto refresh if enabled
   if (autoRefreshEnabled.value) {

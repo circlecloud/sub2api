@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 )
 
@@ -73,6 +74,7 @@ func (s *fakeLegacyModerationService) Check(_ context.Context, input service.Con
 	s.inputs = append(s.inputs, input)
 	return &service.ContentModerationDecision{Allowed: true, Action: service.ContentModerationActionAllow}, nil
 }
+
 func TestCoordinatorModesAndPriority(t *testing.T) {
 	tests := []struct {
 		name           string
@@ -173,6 +175,7 @@ func TestLegacyModerationAdapterPrefersDedicatedBodyAndFallsBackToPromptBody(t *
 	require.Equal(t, legacyBody, moderation.inputs[0].Body)
 	require.Equal(t, promptBody, moderation.inputs[1].Body)
 }
+
 func TestCoordinatorBlockingPriorityCoversBothEngineDecisionMatrix(t *testing.T) {
 	legacyCases := []struct {
 		name     string

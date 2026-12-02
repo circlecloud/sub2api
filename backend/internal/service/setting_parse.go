@@ -380,7 +380,7 @@ func (s *SettingService) parseSettings(settings map[string]string) *SystemSettin
 		PurchaseSubscriptionURL:                strings.TrimSpace(settings[SettingKeyPurchaseSubscriptionURL]),
 		CustomMenuItems:                        settings[SettingKeyCustomMenuItems],
 		CustomEndpoints:                        settings[SettingKeyCustomEndpoints],
-		BackendModeEnabled:                     settings[SettingKeyBackendModeEnabled] == "true",
+		BackendModeEnabled:                     strings.TrimSpace(settings[SettingKeyBackendModeEnabled]) == "true",
 	}
 	result.TableDefaultPageSize, result.TablePageSizeOptions = parseTablePreferences(
 		settings[SettingKeyTableDefaultPageSize],
@@ -871,31 +871,15 @@ func (s *SettingService) parseSettings(settings map[string]string) *SystemSettin
 	// cch_signing=false, claude_oauth_system_prompt_injection=true)
 	result.ConnectionPoolGroupSharingEnabled = settings[SettingKeyConnectionPoolGroupSharingEnabled] == "true"
 	result.OpenAITTFTMode = normalizeOpenAITTFTMode(settings[SettingKeyOpenAITTFTMode])
-	if v, ok := settings[SettingKeyEnableFingerprintUnification]; ok && v != "" {
-		result.EnableFingerprintUnification = v == "true"
-	} else {
-		result.EnableFingerprintUnification = true // default: enabled (current behavior)
-	}
-	result.EnableMetadataPassthrough = settings[SettingKeyEnableMetadataPassthrough] == "true"
-	result.EnableCCHSigning = settings[SettingKeyEnableCCHSigning] == "true"
-	if v, ok := settings[SettingKeyEnableClaudeOAuthSystemPromptInjection]; ok && v != "" {
-		result.EnableClaudeOAuthSystemPromptInjection = v == "true"
-	} else {
-		result.EnableClaudeOAuthSystemPromptInjection = true
-	}
+	result.EnableFingerprintUnification = parseBoolSettingOrDefault(settings, SettingKeyEnableFingerprintUnification, true)
+	result.EnableMetadataPassthrough = parseBoolSettingOrDefault(settings, SettingKeyEnableMetadataPassthrough, false)
+	result.EnableCCHSigning = parseBoolSettingOrDefault(settings, SettingKeyEnableCCHSigning, false)
+	result.EnableClaudeOAuthSystemPromptInjection = parseBoolSettingOrDefault(settings, SettingKeyEnableClaudeOAuthSystemPromptInjection, true)
 	result.ClaudeOAuthSystemPrompt = settings[SettingKeyClaudeOAuthSystemPrompt]
 	result.ClaudeOAuthSystemPromptBlocks = settings[SettingKeyClaudeOAuthSystemPromptBlocks]
-	result.EnableAnthropicCacheTTL1hInjection = settings[SettingKeyEnableAnthropicCacheTTL1hInjection] == "true"
-	if v, ok := settings[SettingKeyRewriteMessageCacheControl]; ok && v != "" {
-		result.RewriteMessageCacheControl = v == "true"
-	} else {
-		result.RewriteMessageCacheControl = s.defaultRewriteMessageCacheControl()
-	}
-	if v, ok := settings[SettingKeyEnableClientDatelineNormalization]; ok && v != "" {
-		result.EnableClientDatelineNormalization = v == "true"
-	} else {
-		result.EnableClientDatelineNormalization = true
-	}
+	result.EnableAnthropicCacheTTL1hInjection = parseBoolSettingOrDefault(settings, SettingKeyEnableAnthropicCacheTTL1hInjection, false)
+	result.RewriteMessageCacheControl = parseBoolSettingOrDefault(settings, SettingKeyRewriteMessageCacheControl, s.defaultRewriteMessageCacheControl())
+	result.EnableClientDatelineNormalization = parseBoolSettingOrDefault(settings, SettingKeyEnableClientDatelineNormalization, true)
 	result.AntigravityUserAgentVersion = antigravity.NormalizeUserAgentVersion(settings[SettingKeyAntigravityUserAgentVersion])
 	result.OpenAICodexUserAgent = normalizeOpenAICodexUserAgentSetting(settings[SettingKeyOpenAICodexUserAgent])
 	result.OpenAICodexClientVersion = NormalizeCodexClientVersion(settings[SettingKeyOpenAICodexClientVersion])

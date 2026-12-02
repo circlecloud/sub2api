@@ -88,7 +88,7 @@ func (s *SettingService) UpdateSettingsWithAuthSourceDefaultsOmitting(ctx contex
 // from the request struct.
 func (s *SettingService) refreshCachedSettingsAfterWrite(ctx context.Context, settings *SystemSettings, omitted OmittedSettingKeys) {
 	if len(omitted) == 0 {
-		s.refreshCachedSettings(settings)
+		s.refreshCachedSettingsAfterGenericUpdate(ctx, settings)
 		return
 	}
 	stored, err := s.GetAllSettings(ctx)
@@ -245,11 +245,14 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 	updates[SettingKeyForwardedClientIPHeaders] = string(forwardedClientIPHeadersJSON)
 
 	// GeeTest 设置（只有非空才更新密钥）
+	settings.GeetestCaptchaID = strings.TrimSpace(settings.GeetestCaptchaID)
+	settings.GeetestCaptchaKey = strings.TrimSpace(settings.GeetestCaptchaKey)
 	updates[SettingKeyGeetestEnabled] = strconv.FormatBool(settings.GeetestEnabled)
 	updates[SettingKeyGeetestCaptchaID] = settings.GeetestCaptchaID
 	if settings.GeetestCaptchaKey != "" {
 		updates[SettingKeyGeetestCaptchaKey] = settings.GeetestCaptchaKey
 	}
+	updates[SettingKeyGeetestPopupOnSubmit] = strconv.FormatBool(settings.GeetestPopupOnSubmit)
 
 	// LinuxDo Connect OAuth 登录
 	updates[SettingKeyLinuxDoConnectEnabled] = strconv.FormatBool(settings.LinuxDoConnectEnabled)
@@ -714,8 +717,30 @@ func (s *SettingService) buildAuthSourceDefaultUpdates(ctx context.Context, sett
 	return updates, nil
 }
 
-func (s *SettingService) refreshCachedSettings(settings *SystemSettings) {
+func (s *SettingService) refreshCachedSettingsAfterGenericUpdate(ctx context.Context, settings *SystemSettings) {
 	if settings == nil {
+		return
+	}
+	if s == nil || s.settingRepo == nil {
+		s.refreshCachedSettings(settings)
+		return
+	}
+	refreshedSettings := *settings
+	currentSettings, err := s.GetAllSettings(ctx)
+	if err != nil {
+		slog.Warn("failed to refresh cached settings after generic update", "error", err)
+		return
+	}
+	copyOpenAISettings(&refreshedSettings, currentSettings)
+	s.refreshCachedSettings(&refreshedSettings)
+}
+
+func (s *SettingService) refreshCachedSettings(settings *SystemSettings) {
+	s.refreshCachedSettingsWithGatewayInvalidation(settings, false)
+}
+
+func (s *SettingService) refreshCachedSettingsWithGatewayInvalidation(settings *SystemSettings, invalidateGateway bool) {
+	if s == nil || settings == nil {
 		return
 	}
 
@@ -829,9 +854,7 @@ func (s *SettingService) refreshCachedSettings(settings *SystemSettings) {
 	allowlistedUsers, _ := ParseCyberPolicyUserAllowlist(settings.CyberPolicyUserAllowlist)
 	s.cyberSessionBlockRuntimeCache.Store(&cachedCyberSessionBlockRuntime{allowlistedUsers: allowlistedUsers})
 	s.cyberSessionBlockRuntimeMu.Unlock()
-	if s.onUpdate != nil {
-		s.onUpdate() // Invalidate cache after settings update
-	}
+	s.triggerOnUpdate() // Invalidate cache after settings update
 	s.notifyChannelMonitorRuntimeListeners()
 }
 

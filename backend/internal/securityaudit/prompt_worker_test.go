@@ -1,9 +1,12 @@
 package securityaudit
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"reflect"
 	"strings"
 	"sync"
@@ -328,6 +331,7 @@ func TestLegacyModerationBodyNeverEntersPromptSnapshotRedisEventOrLogs(t *testin
 	require.NotContains(t, repo.recordBlockingSnapshot.RedactedPreview, imageCanary)
 	require.NotContains(t, logs.String(), imageCanary)
 }
+
 func TestEnqueuerSkipsOffOutOfScopeAndNoText(t *testing.T) {
 	tests := []struct {
 		name string

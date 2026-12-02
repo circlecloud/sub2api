@@ -9,7 +9,16 @@ vi.mock('vue-i18n', async (importOriginal) => {
   const actual = await importOriginal<typeof import('vue-i18n')>()
   return {
     ...actual,
-    useI18n: () => ({ t: (key: string) => key }),
+    useI18n: () => ({
+      t: (key: string) => ({
+        'admin.ops.errorLog.typeRequest': '请求',
+        'admin.ops.errorLog.typeSecurityPolicy': '安全策略',
+        'admin.ops.errorLog.requestTypeSync': '同步',
+        'admin.ops.errorLog.requestTypeStream': '流式',
+        'admin.ops.errorLog.requestTypeWs': 'WebSocket',
+        'admin.ops.errorLog.requestTypeCyberBlocked': '安全策略拦截',
+      } as Record<string, string>)[key] || key,
+    }),
   }
 })
 
@@ -43,6 +52,67 @@ function mountTable(row: Partial<OpsErrorLog>) {
     global: { stubs: { 'el-tooltip': TooltipStub, Pagination: PaginationStub } },
   })
 }
+
+describe('OpsErrorLogTable type badges', () => {
+  it.each(['cyber_policy', 'cyber_policy_session_blocked'])(
+    'uses the localized security policy label instead of raw request for %s rows',
+    (type) => {
+      const wrapper = mountTable({
+        phase: 'request',
+        error_owner: 'provider',
+        type,
+      })
+
+      const badge = wrapper.get('[data-testid="error-type-badge"]')
+      expect(badge.text()).toBe('安全策略')
+      expect(badge.text()).not.toBe('request')
+    }
+  )
+
+  it('localizes known request phases even when the owner is provider', () => {
+    const wrapper = mountTable({
+      phase: 'request',
+      error_owner: 'provider',
+      type: 'provider_error',
+    })
+
+    expect(wrapper.get('[data-testid="error-type-badge"]').text()).toBe('请求')
+  })
+
+  it.each([
+    [1, '同步'],
+    [2, '流式'],
+    [3, 'WebSocket'],
+    [4, '安全策略拦截'],
+  ])('renders request_type=%s with its localized label', (requestType, label) => {
+    const wrapper = mountTable({ request_type: requestType })
+    expect(wrapper.get('[data-testid="request-type-badge"]').text()).toBe(label)
+  })
+
+  it('keeps unknown positive request types blank', () => {
+    const wrapper = mountTable({ request_type: 99 })
+    expect(wrapper.get('[data-testid="request-type-badge"]').text()).toBe('')
+  })
+
+  it.each([
+    [{ type: 'invalid_response', status_code: 502, severity: 'P1', request_type: 2 }, 'P1', '流式'],
+    [{ type: 'invalid_response', status_code: 502, severity: 'error', request_type: null, stream: true }, 'P1', '流式'],
+    [{ type: 'invalid_response', status_code: 502, severity: 'error', request_type: null, stream: false }, 'P1', '同步'],
+  ])('renders current and historical model-router rows consistently', (row, severity, requestType) => {
+    const wrapper = mountTable(row)
+    expect(wrapper.text()).toContain(severity)
+    expect(wrapper.get('[data-testid="request-type-badge"]').text()).toBe(requestType)
+  })
+
+  it.each([
+    [{ type: 'provider_error', status_code: 503, severity: 'P1', request_type: 1 }, 'P1', '同步'],
+    [{ type: 'provider_error', status_code: 502, severity: 'error', request_type: null, stream: false }, 'error', '同步'],
+  ])('preserves ordinary error severity and derives only a missing request type', (row, severity, requestType) => {
+    const wrapper = mountTable(row)
+    expect(wrapper.text()).toContain(severity)
+    expect(wrapper.get('[data-testid="request-type-badge"]').text()).toBe(requestType)
+  })
+})
 
 describe('OpsErrorLogTable user/api-key/account columns', () => {
   // 回归:上游错误行(phase=upstream, owner=provider)以前在单一「用户」列里只显示账号、
@@ -115,10 +185,14 @@ describe('OpsErrorLogTable column order', () => {
 describe('OpsErrorLogTable i18n keys exist in the errorLog namespace', () => {
   const locales: Record<string, any> = { zh: zhLocale, en: enLocale }
   for (const [name, msgs] of Object.entries(locales)) {
-    it(`has apiKey & keyDeletedBadge for ${name}`, () => {
+    it(`has error log and detail security-policy labels for ${name}`, () => {
       const errorLog = msgs?.admin?.ops?.errorLog
+      const errorDetail = msgs?.admin?.ops?.errorDetail
       expect(errorLog?.apiKey).toBeTruthy()
       expect(errorLog?.keyDeletedBadge).toBeTruthy()
+      expect(errorLog?.typeSecurityPolicy).toBe(name === 'zh' ? '安全策略' : 'Security Policy')
+      expect(errorLog?.requestTypeCyberBlocked).toBe(name === 'zh' ? '安全策略拦截' : 'Security Policy Blocked')
+      expect(errorDetail?.requestTypeCyberBlocked).toBe(name === 'zh' ? '安全策略拦截' : 'Security Policy Blocked')
     })
   }
 })

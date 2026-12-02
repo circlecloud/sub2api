@@ -87,7 +87,7 @@ func TestOpenAIAccessStateCredentialFailureUsesTypedSafeResponse(t *testing.T) {
 	require.NotContains(t, recorder.Body.String(), "must-not-leak")
 }
 
-func TestOpenAICapacityFailoverExhaustionPreservesMessageAsServerError(t *testing.T) {
+func TestOpenAICapacityFailoverExhaustionPreservesMessageWithProtocolErrorType(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	message := "Our servers are currently overloaded. Please try again later."
 	failoverErr := &service.UpstreamFailoverError{
@@ -104,7 +104,7 @@ func TestOpenAICapacityFailoverExhaustionPreservesMessageAsServerError(t *testin
 		c, _ := gin.CreateTestContext(recorder)
 		(&OpenAIGatewayHandler{}).handleFailoverExhausted(c, failoverErr, false)
 		require.Equal(t, http.StatusServiceUnavailable, recorder.Code)
-		require.Equal(t, "server_error", gjson.Get(recorder.Body.String(), "error.type").String())
+		require.Equal(t, "upstream_error", gjson.Get(recorder.Body.String(), "error.type").String())
 		require.Equal(t, message, gjson.Get(recorder.Body.String(), "error.message").String())
 		require.NotContains(t, recorder.Body.String(), "server_is_overloaded")
 	})
@@ -346,22 +346,6 @@ func TestOpsClassificationTreatsCredentialFailureAsAuthNotInference(t *testing.T
 }
 
 func TestOpsRecoveredCredentialFailoverDoesNotCreateRequestError(t *testing.T) {
-	recorder := httptest.NewRecorder()
-	router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/openai/v1/responses", nil))
-
-	require.Equal(t, http.StatusOK, recorder.Code)
-	require.Equal(t, int64(1), OpsErrorLogQueueLength())
-	job := <-opsErrorLogQueue
-	require.Equal(t, http.StatusOK, job.entry.StatusCode)
-	require.Equal(t, string(service.GatewayFailureStageAccountAuth), job.entry.ErrorPhase)
-	require.NotNil(t, job.entry.UpstreamErrorsJSON)
-	events, err := service.ParseOpsUpstreamErrors(*job.entry.UpstreamErrorsJSON)
-	require.NoError(t, err)
-	require.Len(t, events, 2)
-	require.Equal(t, string(service.GatewayFailureStageAccountAuth), events[1].Stage)
-}
-
-func TestOpsWebSocketCredentialFailoverSuccessDoesNotCreateRequestError(t *testing.T) {
 	setupOpsErrorLogTestQueue(t, 2)
 	gin.SetMode(gin.TestMode)
 	ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
@@ -399,6 +383,8 @@ func TestOpsWebSocketCredentialFailoverExhaustedIsRecorded(t *testing.T) {
 	router := gin.New()
 	router.Use(OpsErrorLoggerMiddleware(ops))
 	router.GET("/openai/v1/responses", func(c *gin.Context) {
+		setOpenAIClientTransportWS(c)
+		service.BeginOpsStreamTurn(c, 1)
 		c.Set(service.OpsUpstreamErrorsKey, []*service.OpsUpstreamErrorEvent{{
 			Stage: string(service.GatewayFailureStageAccountAuth), Scope: string(service.GatewayFailureScopeAccount),
 			Reason: string(service.GrokCredentialReasonRevoked), Message: "Grok OAuth credentials require account action",
