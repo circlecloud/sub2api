@@ -587,8 +587,12 @@ func getOrCreateGeminiParts(response map[string]any) (result map[string]any, exi
 
 // mergeCollectedPartsToResponse 将收集的所有 parts 合并到 Gemini 响应中
 // 这个函数会合并所有类型的 parts：text、thinking、functionCall、inlineData 等
-// 保持原始顺序，只合并连续的普通 text parts
+// 保持原生 Gemini 的既有 text 合并策略。
 func mergeCollectedPartsToResponse(response map[string]any, collectedParts []map[string]any) map[string]any {
+	return mergeCollectedPartsToResponseWithSignatureMode(response, collectedParts, antigravity.SignatureModeCompatibility)
+}
+
+func mergeCollectedPartsToResponseWithSignatureMode(response map[string]any, collectedParts []map[string]any, signatureMode antigravity.SignatureMode) map[string]any {
 	if len(collectedParts) == 0 {
 		return response
 	}
@@ -597,7 +601,7 @@ func mergeCollectedPartsToResponse(response map[string]any, collectedParts []map
 
 	// 合并策略：
 	// 1. 保持原始顺序
-	// 2. 连续的普通 text parts 合并为一个，并保留关联的 thoughtSignature
+	// 2. Messages 保留带签名 text 的 part 边界；兼容协议沿用既有合并
 	// 3. thinking、functionCall、inlineData 等保持原样
 	var mergedParts []any
 	var textBuffer strings.Builder
@@ -605,9 +609,7 @@ func mergeCollectedPartsToResponse(response map[string]any, collectedParts []map
 
 	flushTextBuffer := func() {
 		if textBuffer.Len() > 0 || textSignature != "" {
-			part := map[string]any{
-				"text": textBuffer.String(),
-			}
+			part := map[string]any{"text": textBuffer.String()}
 			if textSignature != "" {
 				part["thoughtSignature"] = textSignature
 			}
@@ -625,11 +627,14 @@ func mergeCollectedPartsToResponse(response map[string]any, collectedParts []map
 				// thinking part，先刷新 text buffer，然后保留原样
 				flushTextBuffer()
 				mergedParts = append(mergedParts, part)
+			} else if signature, _ := part["thoughtSignature"].(string); signature != "" && signatureMode != antigravity.SignatureModeCompatibility {
+				// 签名只属于当前 part，空 text 也必须独立保留供下一轮回放。
+				flushTextBuffer()
+				mergedParts = append(mergedParts, part)
 			} else {
-				// 普通 text，累积到 buffer
 				_, _ = textBuffer.WriteString(text)
-				if sig, ok := part["thoughtSignature"].(string); ok && sig != "" {
-					textSignature = sig
+				if signature, _ := part["thoughtSignature"].(string); signature != "" {
+					textSignature = signature
 				}
 			}
 		} else {
@@ -777,7 +782,12 @@ func (s *AntigravityGatewayService) writeGoogleError(c *gin.Context, status int,
 
 // collectClaudeStreamResponse 收集上游流式响应，转换为 Claude 非流式格式返回
 // 用于处理客户端非流式请求但上游只支持流式的情况
-func (s *AntigravityGatewayService) collectClaudeStreamResponse(c *gin.Context, resp *http.Response, startTime time.Time, originalModel string) ([]byte, *antigravityStreamResult, error) {
+func (s *AntigravityGatewayService) collectClaudeStreamResponse(c *gin.Context, resp *http.Response, startTime time.Time, originalModel string, trackFirstOutput bool) ([]byte, *antigravityStreamResult, error) {
+	return s.collectClaudeStreamResponseWithSignatureMode(c, resp, startTime, originalModel, trackFirstOutput, antigravity.SignatureModeMessages)
+}
+
+func (s *AntigravityGatewayService) collectClaudeStreamResponseWithSignatureMode(c *gin.Context, resp *http.Response, startTime time.Time, originalModel string, trackFirstOutput bool, signatureMode antigravity.SignatureMode) ([]byte, *antigravityStreamResult, error) {
+	tracker := responseFirstByteTracker(resp, startTime)
 	if upstreamResponseModelObserverFromContext(c) == nil {
 		beginUpstreamResponseModelObservation(c)
 	}
@@ -940,7 +950,7 @@ returnResponse:
 
 	// 将收集的所有 parts 合并到最终响应中
 	if len(collectedParts) > 0 {
-		finalResponse = mergeCollectedPartsToResponse(finalResponse, collectedParts)
+		finalResponse = mergeCollectedPartsToResponseWithSignatureMode(finalResponse, collectedParts, signatureMode)
 	}
 
 	// 序列化为 JSON（Gemini 格式）
@@ -950,7 +960,7 @@ returnResponse:
 	}
 
 	// 转换 Gemini 响应为 Claude 格式
-	claudeResp, agUsage, err := antigravity.TransformGeminiToClaude(geminiBody, originalModel)
+	claudeResp, agUsage, err := antigravity.TransformGeminiToClaudeWithSignatureMode(geminiBody, originalModel, signatureMode)
 	if err != nil {
 		logger.LegacyPrintf("service.antigravity_gateway", "[antigravity-Forward] transform_error error=%v body=%s", err, string(geminiBody))
 		return nil, nil, fmt.Errorf("failed to parse upstream response: %w", err)
@@ -960,6 +970,7 @@ returnResponse:
 	usage := &ClaudeUsage{
 		InputTokens:              agUsage.InputTokens,
 		OutputTokens:             agUsage.OutputTokens,
+		ThinkingTokens:           agUsage.ThinkingTokens,
 		CacheCreationInputTokens: agUsage.CacheCreationInputTokens,
 		CacheReadInputTokens:     agUsage.CacheReadInputTokens,
 		ImageOutputTokens:        agUsage.ImageOutputTokens,
@@ -1037,6 +1048,7 @@ func (s *AntigravityGatewayService) handleClaudeStreamingResponse(c *gin.Context
 		return &ClaudeUsage{
 			InputTokens:              agUsage.InputTokens,
 			OutputTokens:             agUsage.OutputTokens,
+			ThinkingTokens:           agUsage.ThinkingTokens,
 			CacheCreationInputTokens: agUsage.CacheCreationInputTokens,
 			CacheReadInputTokens:     agUsage.CacheReadInputTokens,
 		}

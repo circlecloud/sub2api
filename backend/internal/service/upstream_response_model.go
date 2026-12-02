@@ -271,13 +271,13 @@ func isUpstreamResponseModelTerminalEvent(eventType string) bool {
 	}
 }
 
-func upstreamModelMismatch(sentModel, responseModel string) *bool {
+func upstreamModelMismatch(platform, sentModel, responseModel string) *bool {
 	responseModel = strings.TrimSpace(responseModel)
 	if responseModel == "" {
 		return nil
 	}
 	sentModel = strings.TrimSpace(sentModel)
-	mismatch := sentModel == "" || !upstreamModelsMatchForAudit(sentModel, responseModel)
+	mismatch := sentModel == "" || !upstreamModelsMatchForAudit(platform, sentModel, responseModel)
 	return &mismatch
 }
 
@@ -290,6 +290,18 @@ func upstreamModelsMatchForAudit(platform, sentModel, responseModel string) bool
 	}
 	if strings.EqualFold(sentModel, responseModel) {
 		return true
+	}
+
+	if platform == PlatformAntigravity {
+		sent := parseGeminiThinkingVariant(sentModel)
+		response := parseGeminiThinkingVariant(responseModel)
+		if strings.HasPrefix(sent.base, "gemini-") && sent.base == response.base {
+			// A bare declaration confirms only the base model, not the selected
+			// level or mode. Two explicit variants must agree exactly.
+			return sent.level == "" && sent.mode == "" ||
+				response.level == "" && response.mode == "" ||
+				sent.level == response.level && sent.mode == response.mode
+		}
 	}
 
 	// xAI reports the runtime build ID for these supported public aliases.

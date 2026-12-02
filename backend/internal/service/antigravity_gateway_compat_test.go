@@ -548,6 +548,228 @@ func TestAntigravityCompatOAuthUsesNativeTokenAndRoute(t *testing.T) {
 	}
 }
 
+func TestAntigravityForwardThinkingTokens(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, protocol := range []string{"responses", "chat", "claude"} {
+		for _, stream := range []bool{false, true} {
+			for _, tc := range []struct {
+				name     string
+				metadata string
+				thinking int
+			}{
+				{name: "thinking", metadata: `,"thoughtsTokenCount":80`, thinking: 80},
+				{name: "zero", metadata: `,"thoughtsTokenCount":0`},
+				{name: "absent"},
+			} {
+				t.Run(fmt.Sprintf("%s/stream=%t/%s", protocol, stream, tc.name), func(t *testing.T) {
+					// Final counters replace the earlier usage without adding thinking to output twice.
+					sse := `data: {"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]}}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":20,"cachedContentTokenCount":10}}}` + "\n\n" +
+						`data: {"response":{"candidates":[{"content":{"parts":[{"text":" done"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":30,"cachedContentTokenCount":10` + tc.metadata + `}}}` + "\n\n"
+					upstream := &queuedHTTPUpstreamStub{responses: []*http.Response{{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+						Body:       io.NopCloser(strings.NewReader(sse)),
+					}}}
+					svc := newAntigravityCompatService(config.GatewayConfig{MaxLineSize: defaultMaxLineSize}, upstream)
+					account := newAntigravityCompatAccount(AccountTypeOAuth)
+					request := map[string]any{
+						"model":      "claude-sonnet-4-6",
+						"stream":     stream,
+						"max_tokens": 1024,
+						"messages":   []map[string]any{{"role": "user", "content": "ok"}},
+					}
+					path := "/v1/messages"
+					if protocol != "claude" {
+						request["model"] = "gemini-3.1-pro-high"
+						path = "/v1/chat/completions"
+					}
+					if protocol == "responses" {
+						path = "/v1/responses"
+						delete(request, "messages")
+						request["input"] = "ok"
+					}
+					body, err := json.Marshal(request)
+					require.NoError(t, err)
+					c, recorder := newAntigravityCompatContext(http.MethodPost, path, body)
+					var result *ForwardResult
+					switch protocol {
+					case "responses":
+						result, err = svc.ForwardAsResponses(context.Background(), c, account, body, nil)
+					case "chat":
+						result, err = svc.ForwardAsChatCompletions(context.Background(), c, account, body, nil)
+					case "claude":
+						result, err = svc.Forward(context.Background(), c, account, body, false)
+					}
+					require.NoError(t, err)
+					require.NotNil(t, result)
+					require.Equal(t, stream, result.Stream)
+					require.Equal(t, 1, upstream.callCount)
+					require.Equal(t, http.StatusOK, recorder.Code)
+					require.Contains(t, recorder.Body.String(), "ok")
+					requireAntigravityThinkingUsageLog(t, result, account, ClaudeUsage{
+						InputTokens:          90,
+						OutputTokens:         30 + tc.thinking,
+						ThinkingTokens:       tc.thinking,
+						CacheReadInputTokens: 10,
+					})
+				})
+			}
+		}
+	}
+}
+
+func TestAntigravityForwardUpstreamThinkingTokens(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, stream := range []bool{false, true} {
+		for _, tc := range []struct {
+			name     string
+			metadata string
+			thinking int
+		}{
+			{name: "thinking", metadata: `,"thinking_tokens":80`, thinking: 80},
+			{name: "zero", metadata: `,"thinking_tokens":0`},
+			{name: "absent"},
+		} {
+			t.Run(fmt.Sprintf("stream=%t/%s", stream, tc.name), func(t *testing.T) {
+				usage := fmt.Sprintf(`{"input_tokens":90,"output_tokens":%d,"cache_read_input_tokens":10,"cache_creation_input_tokens":7%s}`, 30+tc.thinking, tc.metadata)
+				payload := `{"type":"message","content":[{"type":"text","text":"ok"}],"usage":` + usage + `}`
+				if stream {
+					payload = "event: message_start\ndata: " + `{"type":"message_start","message":{"usage":{"input_tokens":90,"cache_read_input_tokens":10,"cache_creation_input_tokens":7}}}` + "\n\n" +
+						"event: message_delta\ndata: " + `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":` + usage + `}` + "\n\n"
+				}
+				upstream := &queuedHTTPUpstreamStub{responses: []*http.Response{{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{},
+					Body:       io.NopCloser(strings.NewReader(payload)),
+				}}}
+				svc := newAntigravityCompatService(config.GatewayConfig{MaxLineSize: defaultMaxLineSize}, upstream)
+				account := newAntigravityCompatAccount(AccountTypeUpstream)
+				account.Credentials["base_url"] = "https://upstream.invalid"
+				account.Credentials["api_key"] = "test-key"
+				body := []byte(fmt.Sprintf(`{"model":"claude-sonnet-4-6","stream":%t,"messages":[{"role":"user","content":"ok"}]}`, stream))
+				c, recorder := newAntigravityCompatContext(http.MethodPost, "/v1/messages", body)
+
+				result, err := svc.Forward(context.Background(), c, account, body, false)
+
+				require.NoError(t, err)
+				require.NotNil(t, result)
+				require.Equal(t, stream, result.Stream)
+				require.Equal(t, 1, upstream.callCount)
+				require.Equal(t, payload, recorder.Body.String())
+				requireAntigravityThinkingUsageLog(t, result, account, ClaudeUsage{
+					InputTokens:                     90,
+					OutputTokens:                    30 + tc.thinking,
+					ThinkingTokens:                  tc.thinking,
+					CacheReadInputTokens:            10,
+					CacheCreationInputTokens:        7,
+					cacheCreationInputTokensPresent: true,
+				})
+			})
+		}
+	}
+}
+
+func requireAntigravityThinkingUsageLog(t *testing.T, result *ForwardResult, account *Account, expected ClaudeUsage) {
+	t.Helper()
+	require.Equal(t, expected, result.Usage)
+	// Exercise the existing persistence builder with the real forwarding result, without a database.
+	usageLog := (&GatewayService{}).buildRecordUsageLog(
+		context.Background(), &recordUsageCoreInput{}, result,
+		&APIKey{ID: 1}, &User{ID: 2}, account, nil, result.Model,
+		1, 1, 1, 0, false, nil,
+	)
+	require.Equal(t, expected.InputTokens, usageLog.InputTokens)
+	require.Equal(t, expected.OutputTokens, usageLog.OutputTokens)
+	require.Equal(t, expected.ThinkingTokens, usageLog.ThinkingTokens)
+	require.Equal(t, expected.CacheReadInputTokens, usageLog.CacheReadTokens)
+	require.Equal(t, expected.CacheCreationInputTokens, usageLog.CacheCreationTokens)
+	require.Equal(t, expected.ImageOutputTokens, usageLog.ImageOutputTokens)
+}
+
+func TestAntigravityThinkingVariantAuditAcrossProtocols(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const requested = "gemini-public-alias"
+	const sent = "gemini-4-hydrogen-xhigh"
+	const response = "gemini-4-hydrogen"
+	for _, protocol := range []string{"gemini", "messages", "chat", "responses"} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%t", protocol, stream), func(t *testing.T) {
+				upstream := &queuedHTTPUpstreamStub{responses: []*http.Response{{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body:       io.NopCloser(strings.NewReader(`data: {"response":{"modelVersion":"` + response + `","candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":3}}}` + "\n\n")),
+				}}}
+				svc := newAntigravityCompatService(config.GatewayConfig{MaxLineSize: defaultMaxLineSize}, upstream)
+				account := newAntigravityCompatAccount(AccountTypeOAuth)
+				account.Credentials["model_mapping"] = map[string]any{requested: sent}
+				request := map[string]any{
+					"model": requested, "stream": stream, "max_tokens": 128,
+					"messages": []map[string]any{{"role": "user", "content": "hi"}},
+				}
+				var effort *string
+				path := "/v1/messages"
+				switch protocol {
+				case "gemini":
+					delete(request, "messages")
+					request["contents"] = []map[string]any{{"role": "user", "parts": []map[string]any{{"text": "hi"}}}}
+					request["generationConfig"] = map[string]any{"thinkingConfig": map[string]any{"thinkingLevel": "low"}}
+					effort = optionalTrimmedStringPtr("low")
+					path = "/v1beta/models/" + requested + ":generateContent"
+				case "messages":
+					request["thinking"] = map[string]any{"type": "enabled", "budget_tokens": 4096}
+				case "chat":
+					request["reasoning_effort"] = "medium"
+					effort = optionalTrimmedStringPtr("medium")
+					path = "/v1/chat/completions"
+				case "responses":
+					delete(request, "messages")
+					request["input"] = "hi"
+					path = "/v1/responses"
+				}
+				body, err := json.Marshal(request)
+				require.NoError(t, err)
+				c, recorder := newAntigravityCompatContext(http.MethodPost, path, body)
+				var result *ForwardResult
+				switch protocol {
+				case "gemini":
+					result, err = svc.ForwardGemini(context.Background(), c, account, requested, "generateContent", stream, body, false)
+				case "messages":
+					result, err = svc.Forward(context.Background(), c, account, body, false)
+				case "chat":
+					result, err = svc.ForwardAsChatCompletions(context.Background(), c, account, body, nil)
+				case "responses":
+					result, err = svc.ForwardAsResponses(context.Background(), c, account, body, nil)
+				}
+				require.NoError(t, err)
+				require.NotNil(t, result)
+				require.Equal(t, stream, result.Stream)
+				require.Contains(t, recorder.Body.String(), "ok")
+				require.Len(t, upstream.requestBodies, 1)
+				forwarded := upstream.requestBodies[0]
+				require.Equal(t, sent, gjson.GetBytes(forwarded, "model").String(), "explicit account mapping wins over request thinking settings")
+				if protocol == "gemini" {
+					require.Equal(t, "low", gjson.GetBytes(forwarded, "request.generationConfig.thinkingConfig.thinkingLevel").String())
+				}
+				require.Equal(t, requested, result.Model)
+				require.Equal(t, sent, result.UpstreamModel)
+				require.Equal(t, response, result.UpstreamResponseModel)
+				require.Equal(t, effort, result.ReasoningEffort, "model suffixes and budgets do not fabricate reasoning effort")
+				usageLog := (&GatewayService{}).buildRecordUsageLog(
+					context.Background(), &recordUsageCoreInput{}, result,
+					&APIKey{ID: 1}, &User{ID: 2}, account, nil, requested,
+					1, 1, 1, 0, false, &CostBreakdown{TotalCost: 0.25, ActualCost: 0.25},
+				)
+				require.Equal(t, requested, usageLog.RequestedModel)
+				require.Equal(t, optionalTrimmedStringPtr(sent), usageLog.UpstreamModel)
+				require.Equal(t, optionalTrimmedStringPtr(response), usageLog.UpstreamResponseModel)
+				require.Equal(t, boolPtrForModelAudit(false), usageLog.UpstreamModelMismatch)
+				require.Equal(t, effort, usageLog.ReasoningEffort)
+				require.Equal(t, 0.25, usageLog.ActualCost)
+			})
+		}
+	}
+}
+
 func TestAntigravityCompatRejectsUnsupportedAccountType(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

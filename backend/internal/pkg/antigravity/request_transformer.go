@@ -581,8 +581,9 @@ func buildParts(content json.RawMessage, toolIDToName map[string]string, allowDu
 	for _, block := range blocks {
 		switch block.Type {
 		case "text":
-			if block.Text != "(no content)" && strings.TrimSpace(block.Text) != "" {
-				parts = append(parts, GeminiPart{Text: block.Text})
+			// Signed text is opaque replay data, including empty or whitespace text.
+			if block.Signature != "" || (block.Text != "(no content)" && strings.TrimSpace(block.Text) != "") {
+				parts = append(parts, GeminiPart{Text: block.Text, ThoughtSignature: block.Signature})
 			}
 
 		case "thinking":

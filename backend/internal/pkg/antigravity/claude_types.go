@@ -129,9 +129,15 @@ type ClaudeContentItem struct {
 }
 
 // MarshalJSON 保证 thinking 块始终带 thinking/signature 字段（即使为空），
-// 与 Anthropic 官方一致；Grok Build 等严格客户端缺少 signature 会解析失败。
+// 带签名的空 text 块显式保留 text 字段，供下一轮 Messages 原样回放。
 func (c ClaudeContentItem) MarshalJSON() ([]byte, error) {
 	type claudeContentItem ClaudeContentItem
+	if c.Type == "text" && c.Text == "" && c.Signature != "" {
+		return json.Marshal(struct {
+			Text string `json:"text"`
+			claudeContentItem
+		}{Text: c.Text, claudeContentItem: claudeContentItem(c)})
+	}
 	if c.Type != "thinking" {
 		return json.Marshal(claudeContentItem(c))
 	}

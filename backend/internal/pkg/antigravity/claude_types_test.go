@@ -133,6 +133,26 @@ func TestClaudeContentItem_ThinkingAlwaysHasSignature(t *testing.T) {
 	}
 }
 
+func TestClaudeContentItem_SignedEmptyTextHasExplicitText(t *testing.T) {
+	data, err := json.Marshal(ClaudeContentItem{Type: "text", Signature: "synthetic-text-signature"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var block map[string]any
+	if err := json.Unmarshal(data, &block); err != nil {
+		t.Fatal(err)
+	}
+	if text, ok := block["text"]; !ok || text != "" {
+		t.Fatalf("signed empty text must include text:\"\": %s", data)
+	}
+	if block["signature"] != "synthetic-text-signature" || block["type"] != "text" {
+		t.Fatalf("signature must remain on the text block: %s", data)
+	}
+	if _, ok := block["thinking"]; ok {
+		t.Fatalf("text signature must not become thinking: %s", data)
+	}
+}
+
 func TestIsGeminiReasoningModel_IncludesProAgent(t *testing.T) {
 	t.Parallel()
 

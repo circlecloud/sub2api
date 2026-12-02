@@ -639,3 +639,301 @@ func TestAnthropicEventToResponses_ToolCallArgumentsDoneMatchesDeltas(t *testing
 			done, streamed)
 	}
 }
+
+func TestAnthropicEventToResponses_ReasoningDoneCarriesFullSummary(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		initial string
+		deltas  []string
+	}{
+		{name: "multiple_deltas", deltas: []string{"  first", "\n思考", " last  "}},
+		{name: "empty"},
+		{name: "initial_and_deltas", initial: "initial", deltas: []string{" plus", " delta"}},
+	} {
+		for _, terminal := range []string{"end_turn", "max_tokens", "eof"} {
+			t.Run(tc.name+"/"+terminal, func(t *testing.T) {
+				state := NewAnthropicEventToResponsesState()
+				state.ReasoningTokens = 9
+				var events []ResponsesStreamEvent
+				feed := func(evt AnthropicStreamEvent) {
+					events = append(events, AnthropicEventToResponsesEvents(&evt, state)...)
+				}
+				feed(AnthropicStreamEvent{Type: "message_start", Message: &AnthropicResponse{
+					Model: "gemini-test", Usage: AnthropicUsage{InputTokens: 11, CacheReadInputTokens: 3, CacheCreationInputTokens: 2},
+				}})
+				wantSummaries := []string{tc.initial + strings.Join(tc.deltas, ""), "second summary"}
+				for i, summary := range wantSummaries {
+					block := AnthropicContentBlock{Type: "thinking", Thinking: tc.initial}
+					deltas := tc.deltas
+					if i > 0 {
+						block.Thinking = ""
+						deltas = []string{"second", " summary"}
+					}
+					feed(AnthropicStreamEvent{Type: "content_block_start", ContentBlock: &block})
+					for _, delta := range deltas {
+						feed(AnthropicStreamEvent{Type: "content_block_delta", Delta: &AnthropicDelta{Type: "thinking_delta", Thinking: delta}})
+					}
+					feed(AnthropicStreamEvent{Type: "content_block_delta", Delta: &AnthropicDelta{Type: "signature_delta", Signature: "opaque-signature"}})
+					stopped := AnthropicEventToResponsesEvents(&AnthropicStreamEvent{Type: "content_block_stop"}, state)
+					if len(stopped) != 2 || stopped[0].Type != "response.reasoning_summary_text.done" || stopped[1].Type != "response.output_item.done" {
+						t.Fatalf("reasoning stop events = %#v", stopped)
+					}
+					if stopped[0].Text != summary || stopped[0].ItemID != stopped[1].Item.ID || stopped[0].OutputIndex != stopped[1].OutputIndex || stopped[0].SummaryIndex != 0 {
+						t.Errorf("summary done = %#v, want text %q and matching item identity", stopped[0], summary)
+					}
+					wire, err := json.Marshal(stopped[0])
+					if err != nil {
+						t.Fatal(err)
+					}
+					var decoded map[string]any
+					if err := json.Unmarshal(wire, &decoded); err != nil {
+						t.Fatal(err)
+					}
+					if text, exists := decoded["text"]; !exists || text != summary {
+						t.Errorf("summary done wire = %s, want explicit text %q", wire, summary)
+					}
+					events = append(events, stopped...)
+					feed(AnthropicStreamEvent{Type: "content_block_start", ContentBlock: &AnthropicContentBlock{Type: "text"}})
+					feed(AnthropicStreamEvent{Type: "content_block_delta", Delta: &AnthropicDelta{Type: "text_delta", Text: "answer"}})
+					feed(AnthropicStreamEvent{Type: "content_block_stop"})
+				}
+				stopReason := terminal
+				if terminal == "eof" {
+					stopReason = "end_turn"
+				}
+				feed(AnthropicStreamEvent{Type: "message_delta", Delta: &AnthropicDelta{StopReason: stopReason}, Usage: &AnthropicUsage{OutputTokens: 30}})
+				if terminal == "eof" {
+					events = append(events, FinalizeAnthropicResponsesStream(state)...)
+				} else {
+					feed(AnthropicStreamEvent{Type: "message_stop"})
+				}
+				var doneItems []ResponsesOutput
+				var final *ResponsesResponse
+				var summaries []string
+				deltasByItem := map[string]string{}
+				for _, event := range events {
+					switch event.Type {
+					case "response.reasoning_summary_text.delta":
+						deltasByItem[event.ItemID] += event.Delta
+					case "response.reasoning_summary_text.done":
+						initial := ""
+						if len(summaries) == 0 {
+							initial = tc.initial
+						}
+						if event.Text != initial+deltasByItem[event.ItemID] {
+							t.Errorf("done text %q does not match initial plus streamed deltas", event.Text)
+						}
+						summaries = append(summaries, event.Text)
+					case "response.output_item.done":
+						if event.Item.Type == "reasoning" {
+							summary := ""
+							if len(event.Item.Summary) > 0 {
+								summary = event.Item.Summary[0].Text
+							}
+							if summary != summaries[len(summaries)-1] || event.Item.EncryptedContent != "" {
+								t.Errorf("reasoning item and summary done differ: %#v", event.Item)
+							}
+						}
+						doneItems = append(doneItems, *event.Item)
+					case "response.completed", "response.incomplete":
+						if final != nil {
+							t.Fatal("multiple terminal events")
+						}
+						final = event.Response
+					}
+				}
+				if !reflect.DeepEqual(summaries, wantSummaries) || final == nil || !reflect.DeepEqual(final.Output, doneItems) {
+					t.Fatalf("summaries/final output mismatch: summaries=%#v final=%#v", summaries, final)
+				}
+				wantStatus := "completed"
+				if terminal == "max_tokens" {
+					wantStatus = "incomplete"
+					if final.IncompleteDetails == nil || final.IncompleteDetails.Reason != "max_output_tokens" {
+						t.Fatalf("incomplete details = %#v", final.IncompleteDetails)
+					}
+				}
+				wantUsage := &ResponsesUsage{InputTokens: 16, OutputTokens: 30, TotalTokens: 46, CacheCreationInputTokens: 2, InputTokensDetails: &ResponsesInputTokensDetails{CachedTokens: 3}, OutputTokensDetails: &ResponsesOutputTokensDetails{ReasoningTokens: 9}}
+				if final.Status != wantStatus || !reflect.DeepEqual(final.Usage, wantUsage) {
+					t.Errorf("terminal status/usage = %s %#v, want %s %#v", final.Status, final.Usage, wantStatus, wantUsage)
+				}
+				if extra := FinalizeAnthropicResponsesStream(state); len(extra) != 0 {
+					t.Fatalf("finalization emitted duplicate events: %#v", extra)
+				}
+			})
+		}
+	}
+}
+
+func TestAnthropicToResponses_PreserveContentOrder(t *testing.T) {
+	message := func(texts ...string) ResponsesOutput {
+		item := ResponsesOutput{Type: "message", Role: "assistant", Status: "completed"}
+		for _, text := range texts {
+			item.Content = append(item.Content, ResponsesContentPart{Type: "output_text", Text: text})
+		}
+		return item
+	}
+	reasoning := func(text string) ResponsesOutput {
+		return ResponsesOutput{Type: "reasoning", Summary: []ResponsesSummary{{Type: "summary_text", Text: text}}}
+	}
+	tool := ResponsesOutput{Type: "function_call", CallID: "toolu_lookup", Name: "lookup", Arguments: `{"q":"value"}`, Status: "completed"}
+	for _, tc := range []struct {
+		name          string
+		blocks        []AnthropicContentBlock
+		want          []ResponsesOutput
+		compareStream bool
+	}{
+		{
+			name:          "alternating_text_thinking",
+			compareStream: true,
+			blocks: []AnthropicContentBlock{
+				{Type: "text", Text: "A"}, {Type: "thinking", Thinking: "B", Signature: "opaque-B"},
+				{Type: "text", Text: "C"}, {Type: "thinking", Thinking: "D", Signature: "opaque-D"}, {Type: "text", Text: "E"},
+			},
+			want: []ResponsesOutput{message("A"), reasoning("B"), message("C"), reasoning("D"), message("E")},
+		},
+		{
+			name:          "tools_and_contiguous_text",
+			compareStream: true,
+			blocks: []AnthropicContentBlock{
+				{Type: "text", Text: "A1"}, {Type: "text", Text: "A2"}, {Type: "thinking", Thinking: "B"},
+				{Type: "text", Text: "C"}, {Type: "tool_use", ID: "toolu_lookup", Name: "lookup", Input: json.RawMessage(`{"q":"value"}`)},
+				{Type: "text", Text: "D1"}, {Type: "text", Text: "D2"}, {Type: "thinking", Thinking: "E"}, {Type: "text", Text: "F"},
+			},
+			want: []ResponsesOutput{message("A1", "A2"), reasoning("B"), message("C"), tool, message("D1", "D2"), reasoning("E"), message("F")},
+		},
+		{
+			name: "empty_and_opaque_blocks",
+			blocks: []AnthropicContentBlock{
+				{Type: "text", Text: "A"}, {Type: "thinking", Signature: "opaque-empty"}, {Type: "text", Text: "B"},
+				{Type: "redacted_thinking", Data: "opaque-redacted"}, {Type: "text", Signature: "opaque-text"}, {Type: "text", Text: "C"},
+			},
+			want: []ResponsesOutput{message("A"), message("B"), message("C")},
+		},
+		{name: "empty_response", want: []ResponsesOutput{message("")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := &AnthropicResponse{ID: "msg_order", Model: "gemini-test", StopReason: AnthropicStopReasonPtr("end_turn"), Content: tc.blocks,
+				Usage: AnthropicUsage{InputTokens: 11, OutputTokens: 30, CacheReadInputTokens: 3, CacheCreationInputTokens: 2}}
+			out := AnthropicToResponsesResponseWithOptions(resp, AnthropicToResponsesResponseOptions{PreserveContentOrder: true})
+			for i := range out.Output {
+				if out.Output[i].ID == "" {
+					t.Errorf("output %d has no item ID", i)
+				}
+				out.Output[i].ID = ""
+			}
+			if !reflect.DeepEqual(out.Output, tc.want) {
+				t.Fatalf("ordered output = %#v, want %#v", out.Output, tc.want)
+			}
+			if out.ID != resp.ID || out.Model != resp.Model || out.Status != "completed" || out.CreatedAt <= 0 {
+				t.Errorf("response metadata = %#v", out)
+			}
+			wantUsage := &ResponsesUsage{InputTokens: 16, OutputTokens: 30, TotalTokens: 46, CacheCreationInputTokens: 2, InputTokensDetails: &ResponsesInputTokensDetails{CachedTokens: 3}}
+			if !reflect.DeepEqual(out.Usage, wantUsage) {
+				t.Errorf("usage = %#v, want %#v", out.Usage, wantUsage)
+			}
+			if !tc.compareStream {
+				return
+			}
+			state := NewAnthropicEventToResponsesState()
+			var final *ResponsesResponse
+			var itemDone []ResponsesOutput
+			feed := func(evt AnthropicStreamEvent) {
+				for _, event := range AnthropicEventToResponsesEvents(&evt, state) {
+					if event.Type == "response.output_item.done" {
+						itemDone = append(itemDone, *event.Item)
+					}
+					if event.Type == "response.completed" {
+						final = event.Response
+					}
+				}
+			}
+			feed(AnthropicStreamEvent{Type: "message_start", Message: resp})
+			for _, block := range tc.blocks {
+				start := block
+				start.Text = ""
+				start.Thinking = ""
+				feed(AnthropicStreamEvent{Type: "content_block_start", ContentBlock: &start})
+				switch block.Type {
+				case "text":
+					feed(AnthropicStreamEvent{Type: "content_block_delta", Delta: &AnthropicDelta{Type: "text_delta", Text: block.Text}})
+				case "thinking":
+					feed(AnthropicStreamEvent{Type: "content_block_delta", Delta: &AnthropicDelta{Type: "thinking_delta", Thinking: block.Thinking}})
+				}
+				feed(AnthropicStreamEvent{Type: "content_block_stop"})
+			}
+			feed(AnthropicStreamEvent{Type: "message_delta", Delta: &AnthropicDelta{StopReason: "end_turn"}, Usage: &AnthropicUsage{OutputTokens: resp.Usage.OutputTokens}})
+			feed(AnthropicStreamEvent{Type: "message_stop"})
+			if final == nil || !reflect.DeepEqual(final.Output, itemDone) || !reflect.DeepEqual(final.Usage, out.Usage) || final.Status != out.Status {
+				t.Fatalf("stream terminal output/usage differs: %#v", final)
+			}
+			streamOutput := append([]ResponsesOutput(nil), final.Output...)
+			for i := range streamOutput {
+				streamOutput[i].ID = ""
+				if streamOutput[i].Type == "reasoning" {
+					streamOutput[i].Status = ""
+				}
+			}
+			if !reflect.DeepEqual(streamOutput, out.Output) || state.PreserveThinkingSignatures {
+				t.Fatalf("stream and ordered non-stream output differ: stream=%#v non-stream=%#v", streamOutput, out.Output)
+			}
+		})
+	}
+}
+
+func TestAnthropicEventToResponses_FinalizeOpenThinking(t *testing.T) {
+	for _, tc := range []struct{ name, initial, delta string }{
+		{name: "empty"},
+		{name: "partial", initial: "initial", delta: " plus delta"},
+	} {
+		for _, terminal := range []string{"eof", "message_stop"} {
+			for _, stopReason := range []string{"end_turn", "max_tokens"} {
+				t.Run(tc.name+"/"+terminal+"/"+stopReason, func(t *testing.T) {
+					text := tc.initial + tc.delta
+					state := NewAnthropicEventToResponsesState()
+					AnthropicEventToResponsesEvents(&AnthropicStreamEvent{Type: "message_start", Message: &AnthropicResponse{Model: "gemini-test", Usage: AnthropicUsage{InputTokens: 11}}}, state)
+					AnthropicEventToResponsesEvents(&AnthropicStreamEvent{Type: "content_block_start", ContentBlock: &AnthropicContentBlock{Type: "thinking", Thinking: tc.initial}}, state)
+					AnthropicEventToResponsesEvents(&AnthropicStreamEvent{Type: "content_block_delta", Delta: &AnthropicDelta{Type: "thinking_delta", Thinking: tc.delta}}, state)
+					AnthropicEventToResponsesEvents(&AnthropicStreamEvent{Type: "content_block_delta", Delta: &AnthropicDelta{Type: "signature_delta", Signature: "opaque-signature"}}, state)
+					AnthropicEventToResponsesEvents(&AnthropicStreamEvent{Type: "message_delta", Delta: &AnthropicDelta{StopReason: stopReason}, Usage: &AnthropicUsage{OutputTokens: 30}}, state)
+					var events []ResponsesStreamEvent
+					if terminal == "eof" {
+						events = FinalizeAnthropicResponsesStream(state)
+					} else {
+						events = AnthropicEventToResponsesEvents(&AnthropicStreamEvent{Type: "message_stop"}, state)
+					}
+					wantTerminal, wantStatus := "response.completed", "completed"
+					if stopReason == "max_tokens" {
+						wantTerminal, wantStatus = "response.incomplete", "incomplete"
+					}
+					if len(events) != 3 || events[0].Type != "response.reasoning_summary_text.done" || events[1].Type != "response.output_item.done" || events[2].Type != wantTerminal {
+						t.Fatalf("open thinking finalization events = %#v", events)
+					}
+					item := events[1].Item
+					if item == nil || item.Type != "reasoning" || item.EncryptedContent != "" {
+						t.Fatalf("finalized reasoning item = %#v", item)
+					}
+					if events[0].Text != text || events[0].ItemID != item.ID || events[0].OutputIndex != events[1].OutputIndex || events[0].SummaryIndex != 0 {
+						t.Errorf("finalized summary done = %#v, want text %q and matching item identity", events[0], text)
+					}
+					if text == "" {
+						if len(item.Summary) != 0 {
+							t.Fatalf("empty thinking summary = %#v", item.Summary)
+						}
+					} else if !reflect.DeepEqual(item.Summary, []ResponsesSummary{{Type: "summary_text", Text: text}}) {
+						t.Fatalf("finalized thinking summary = %#v, want %q", item.Summary, text)
+					}
+					final := events[2].Response
+					if final == nil || !reflect.DeepEqual(final.Output, []ResponsesOutput{*item}) || final.Status != wantStatus || final.Usage == nil || final.Usage.InputTokens != 11 || final.Usage.OutputTokens != 30 {
+						t.Fatalf("finalized response = %#v", final)
+					}
+					if wantStatus == "incomplete" && (final.IncompleteDetails == nil || final.IncompleteDetails.Reason != "max_output_tokens") {
+						t.Fatalf("incomplete details = %#v", final.IncompleteDetails)
+					}
+					if len(FinalizeAnthropicResponsesStream(state)) != 0 || len(AnthropicEventToResponsesEvents(&AnthropicStreamEvent{Type: "message_stop"}, state)) != 0 || len(AnthropicEventToResponsesEvents(&AnthropicStreamEvent{Type: "content_block_stop"}, state)) != 0 {
+						t.Fatal("finalization not settled")
+					}
+				})
+			}
+		}
+	}
+}

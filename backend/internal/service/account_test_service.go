@@ -459,6 +459,7 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
 	if err != nil {
 		return s.sendErrorAndEnd(c, "Account not found")
 	}
+	audit.platform = account.Platform
 	bindAccountTestPlatform(c, account)
 	// Validate attachment budgets and content before any provider can send a request.
 	input, err := prepareAccountTestTextInput(prompt, testOpts)

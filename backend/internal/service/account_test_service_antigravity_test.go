@@ -93,12 +93,50 @@ func TestAntigravityBuildGeminiTestRequestWithPrompt_ImageModel(t *testing.T) {
 func TestExtractContentFromSSEResponse_ExtractsTextAndInlineImages(t *testing.T) {
 	t.Parallel()
 
-	sse := "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Here is your image\"},{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}}]}}]}}\n\n"
-	text, images := extractContentFromSSEResponse([]byte(sse))
-	require.Equal(t, "Here is your image", text)
-	require.Len(t, images, 1)
-	require.Equal(t, "image/png", images[0].MimeType)
-	require.Equal(t, "data:image/png;base64,iVBORw0KGgo=", images[0].ImageURL)
+	for _, sse := range []string{
+		`data: {"response":{"candidates":[{"content":{"parts":[{"thought":true,"text":"private thought"},{"text":"Here is your image"},{"inlineData":{"mimeType":"image/png","data":"iVBORw0KGgo="}}]}}]}}` + "\n\n",
+		// Existing streams may end at EOF without blank event separators.
+		": keepalive\nevent: message\n" + `data: {"candidates":[{"content":{"parts":[{"text":"Here is your image"},{"inlineData":{"mimeType":"image/png","data":"iVBORw0KGgo="}}]}}]}` + "\ndata: [DONE]\n",
+	} {
+		text, images, err := extractContentFromSSEResponse([]byte(sse))
+		require.NoError(t, err)
+		require.Equal(t, "Here is your image", text)
+		require.Len(t, images, 1)
+		require.Equal(t, "image/png", images[0].MimeType)
+		require.Equal(t, "data:image/png;base64,iVBORw0KGgo=", images[0].ImageURL)
+	}
+}
+
+func TestExtractContentFromSSEResponse_RejectsInvalidOutput(t *testing.T) {
+	t.Parallel()
+
+	const visibleFrame = `data: {"response":{"candidates":[{"content":{"parts":[{"text":"private generated output"}]}}]}}` + "\n"
+	for _, tc := range []struct {
+		name string
+		sse  string
+		want string
+	}{
+		{name: "EmptyBody", want: "上游返回空响应"},
+		{name: "ThoughtOnly", sse: `data: {"response":{"candidates":[{"content":{"parts":[{"thought":true,"text":"private thought"}]}}]}}`, want: "未返回可见文本或图片"},
+		{name: "MaxTokens", sse: `data: {"response":{"candidates":[{"content":{"parts":[{"thought":true,"text":"private thought"}]},"finishReason":"MAX_TOKENS"}]}}`, want: "finishReason: MAX_TOKENS"},
+		{name: "WhitespaceOnly", sse: `data: {"candidates":[{"content":{"parts":[{"text":" \t\n"}]},"finishReason":"STOP"}]}`, want: "finishReason: STOP"},
+		{name: "PromptBlocked", sse: `data: {"response":{"promptFeedback":{"blockReason":"SAFETY","blockReasonMessage":"private block message"}}}`, want: "promptFeedback.blockReason: SAFETY"},
+		{name: "UnknownReason", sse: `data: {"promptFeedback":{"blockReason":"private block reason"}}`, want: "请求被拦截"},
+		{name: "RootErrorAfterText", sse: visibleFrame + `data: {"error":{"message":"private upstream error"}}`, want: "上游响应包含错误事件"},
+		{name: "WrappedError", sse: `data: {"response":{"error":{"message":"private upstream error"}}}`, want: "上游响应包含错误事件"},
+		{name: "SSEErrorAfterText", sse: visibleFrame + "event: error\ndata: {\"message\":\"private upstream error\"}\n", want: "上游响应包含错误事件"},
+		{name: "InvalidJSON", sse: "data: private invalid JSON", want: "无效或截断的 JSON"},
+		{name: "NullJSONAfterText", sse: visibleFrame + "data: null\n", want: "无效或截断的 JSON"},
+		{name: "TruncatedJSONAfterText", sse: visibleFrame + `data: {"response":{"candidates":[{"content":{"parts":[{"text":"private truncated output`, want: "无效或截断的 JSON"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			text, images, err := extractContentFromSSEResponse([]byte(tc.sse))
+			require.ErrorContains(t, err, tc.want)
+			require.Empty(t, text)
+			require.Empty(t, images)
+			require.NotContains(t, err.Error(), "private")
+		})
+	}
 }
 
 func TestAntigravityShouldUseGeminiTestBuilder_UsesMappedModel(t *testing.T) {

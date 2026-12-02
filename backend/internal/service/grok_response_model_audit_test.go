@@ -37,7 +37,7 @@ func TestGrokResponseAuditNativeJSON(t *testing.T) {
 	require.Equal(t, "grok-4.5-build", result.UpstreamResponseModel)
 	require.Equal(t, "composer-2.5", result.Model)
 	require.Contains(t, rec.Body.String(), `"model":"composer-2.5"`)
-	require.True(t, *upstreamModelMismatch(result.UpstreamModel, result.UpstreamResponseModel))
+	require.True(t, *upstreamModelMismatch(PlatformGrok, result.UpstreamModel, result.UpstreamResponseModel))
 }
 
 func TestGrokResponseAuditNativeProtocols(t *testing.T) {
@@ -96,7 +96,7 @@ func TestGrokResponseAuditNativeNonStreamingSSE(t *testing.T) {
 	require.Equal(t, "grok-composer-2.5-fast", result.UpstreamModel)
 	require.Equal(t, "grok-4.5-build", result.UpstreamResponseModel)
 	require.False(t, result.UpstreamResponseModelConflict)
-	require.True(t, *upstreamModelMismatch(result.UpstreamModel, result.UpstreamResponseModel))
+	require.True(t, *upstreamModelMismatch(PlatformGrok, result.UpstreamModel, result.UpstreamResponseModel))
 	client := rec.Body.String()
 	require.True(t, gjson.Valid(client), "non-streaming client should receive aggregated JSON, got %s", client)
 	require.Equal(t, "composer-2.5", gjson.Get(client, "model").String())
@@ -138,7 +138,7 @@ func TestGrokResponseAuditForwardDoesNotLeakPreviousObservation(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, second.UpstreamResponseModel)
 	require.False(t, second.UpstreamResponseModelConflict)
-	require.Nil(t, upstreamModelMismatch(second.UpstreamModel, second.UpstreamResponseModel))
+	require.Nil(t, upstreamModelMismatch(PlatformGrok, second.UpstreamModel, second.UpstreamResponseModel))
 	require.False(t, gjson.Get(secondRec.Body.String(), "model").Exists())
 	require.NotContains(t, secondRec.Body.String(), "grok-4.5-build")
 	require.Contains(t, rec.Body.String(), "grok-4.5-build")
@@ -214,7 +214,7 @@ func TestGrokResponseAuditChatRaw(t *testing.T) {
 			require.Equal(t, "grok-composer-2.5-fast", result.UpstreamModel)
 			require.Equal(t, "grok-4.5-build", result.UpstreamResponseModel)
 			require.False(t, result.UpstreamResponseModelConflict)
-			require.True(t, *upstreamModelMismatch(result.UpstreamModel, result.UpstreamResponseModel))
+			require.True(t, *upstreamModelMismatch(PlatformGrok, result.UpstreamModel, result.UpstreamResponseModel))
 			require.Contains(t, rec.Body.String(), `"model":"composer-2.5"`)
 			require.NotContains(t, rec.Body.String(), "grok-4.5-build")
 		})
@@ -239,7 +239,7 @@ func TestGrokResponseAuditChatBridge(t *testing.T) {
 			require.Equal(t, "grok-4.7", result.UpstreamModel)
 			require.Equal(t, "grok-4.7-build", result.UpstreamResponseModel)
 			require.False(t, result.UpstreamResponseModelConflict)
-			mismatch := upstreamModelMismatch(result.UpstreamModel, result.UpstreamResponseModel)
+			mismatch := upstreamModelMismatch(PlatformGrok, result.UpstreamModel, result.UpstreamResponseModel)
 			require.NotNil(t, mismatch)
 			require.False(t, *mismatch)
 			require.Contains(t, rec.Body.String(), `"model":"grok-4.7"`)
@@ -266,7 +266,7 @@ func TestGrokResponseAuditMessages(t *testing.T) {
 			require.Equal(t, "grok-4.7", result.UpstreamModel)
 			require.Equal(t, "grok-4.7-build", result.UpstreamResponseModel)
 			require.False(t, result.UpstreamResponseModelConflict)
-			mismatch := upstreamModelMismatch(result.UpstreamModel, result.UpstreamResponseModel)
+			mismatch := upstreamModelMismatch(PlatformGrok, result.UpstreamModel, result.UpstreamResponseModel)
 			require.NotNil(t, mismatch)
 			require.False(t, *mismatch)
 			client := rec.Body.String()
@@ -620,7 +620,7 @@ func grokAuditChatSSE(model string) string {
 
 func requireObservedMismatch(t *testing.T, result *OpenAIForwardResult, wantNil, want bool) {
 	t.Helper()
-	got := upstreamModelMismatch(result.UpstreamModel, result.UpstreamResponseModel)
+	got := upstreamModelMismatch(PlatformGrok, result.UpstreamModel, result.UpstreamResponseModel)
 	if wantNil {
 		require.Nil(t, got)
 		return

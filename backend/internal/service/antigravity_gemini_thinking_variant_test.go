@@ -22,6 +22,38 @@ func newAntigravityAccountWithMapping(mapping map[string]string) *Account {
 	}
 }
 
+func TestGeminiThinkingVariantSuffixHelpersAgree(t *testing.T) {
+	for _, suffix := range []string{"minimal", "low", "medium", "high", "xhigh", "max", "tiered"} {
+		t.Run(suffix, func(t *testing.T) {
+			model := " Models/GEMINI-NEBULA-NEXT-" + suffix + " "
+			variant := parseGeminiThinkingVariant(model)
+			require.Equal(t, "gemini-nebula-next", variant.base)
+			if suffix == "tiered" {
+				require.Empty(t, variant.level)
+				require.Equal(t, "tiered", variant.mode)
+			} else {
+				require.Equal(t, suffix, variant.level)
+				require.Empty(t, variant.mode)
+			}
+			require.True(t, hasGeminiThinkingVariantSuffix(model))
+			require.True(t, geminiModelNameCarriesThinkingTier(model))
+			account := newAntigravityAccountWithMapping(map[string]string{"gemini-nebula-next*": "gemini-nebula-next-high"})
+			_, resolved := resolveGeminiThinkingVariantForLevel(account, "gemini-nebula-next-"+suffix, "high")
+			require.False(t, resolved, "an explicit variant must not get a second suffix")
+		})
+	}
+	for _, model := range []string{"gemini-nebula-next", "gemini-nebula-next-thinking", "gemini-nebula-next-auto", "gemini-nebula-next-latest", "gemini-nebula-next-preview", "gemini-nebula-next-20261001", "gemini-nebula-next-ultra", "gemini-nebula-next-high-preview", "custom-model-high", "claude-nebula-high", "gemini-high", ""} {
+		t.Run(model, func(t *testing.T) {
+			variant := parseGeminiThinkingVariant(model)
+			require.Equal(t, model, variant.base)
+			require.Empty(t, variant.level)
+			require.Empty(t, variant.mode)
+			require.False(t, hasGeminiThinkingVariantSuffix(model))
+			require.False(t, geminiModelNameCarriesThinkingTier(model))
+		})
+	}
+}
+
 func TestGeminiThinkingLevelFromBody(t *testing.T) {
 	tests := []struct {
 		name string
