@@ -51,17 +51,26 @@ func firstNonEmpty(values ...string) string {
 
 // SettingHandler 系统设置处理器
 type SettingHandler struct {
-	settingService           *service.SettingService
-	emailService             *service.EmailService
-	turnstileService         *service.TurnstileService
-	aliyunCaptchaService     *service.AliyunCaptchaService
-	opsService               *service.OpsService
-	paymentConfigService     *service.PaymentConfigService
-	paymentService           *service.PaymentService
-	userAttributeService     *service.UserAttributeService
-	notificationEmailService *service.NotificationEmailService
-	totpService              *service.TotpService
-	userService              *service.UserService
+	imageUpscaleService                 *service.ImageUpscaleService
+	settingService                      *service.SettingService
+	emailService                        *service.EmailService
+	turnstileService                    *service.TurnstileService
+	aliyunCaptchaService                *service.AliyunCaptchaService
+	opsService                          *service.OpsService
+	paymentConfigService                *service.PaymentConfigService
+	paymentService                      *service.PaymentService
+	userAttributeService                *service.UserAttributeService
+	openAIChatImageObjectStorageService *service.OpenAIChatImageObjectStorageService
+	openAIGatewayService                OpenAIStreamRectifierAdaptiveStatusProvider
+	notificationEmailService            *service.NotificationEmailService
+	totpService                         *service.TotpService
+	userService                         *service.UserService
+	openAIModelListService              openAIModelListService
+	googleModelListService              googleModelListService
+	googleQuotaBucketService            GoogleQuotaBucketFetcher
+	openAIExcelModelListService         openAIExcelModelListService
+	adminService                        service.AdminService
+	kiroModelService                    kiroLiveModelService
 }
 
 // NewSettingHandler 创建系统设置处理器
@@ -178,6 +187,10 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		AliyunCaptchaRegion:                                    settings.AliyunCaptchaRegion,
 		APIKeyACLTrustForwardedIP:                              settings.APIKeyACLTrustForwardedIP,
 		ForwardedClientIPHeaders:                               settings.ForwardedClientIPHeaders,
+		GeetestEnabled:                                         settings.GeetestEnabled,
+		GeetestCaptchaID:                                       settings.GeetestCaptchaID,
+		GeetestCaptchaKeyConfigured:                            settings.GeetestCaptchaKeyConfigured,
+		GeetestPopupOnSubmit:                                   settings.GeetestPopupOnSubmit,
 		LinuxDoConnectEnabled:                                  settings.LinuxDoConnectEnabled,
 		LinuxDoConnectClientID:                                 settings.LinuxDoConnectClientID,
 		LinuxDoConnectClientSecretConfigured:                   settings.LinuxDoConnectClientSecretConfigured,

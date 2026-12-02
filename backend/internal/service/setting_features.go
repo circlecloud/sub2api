@@ -489,11 +489,20 @@ type AliyunCaptchaConfig struct {
 	Region          string
 }
 
+// GeetestCaptchaConfig contains GeeTest v4 credentials. It must never be
+// returned by a public handler.
+type GeetestCaptchaConfig struct {
+	Enabled    bool
+	CaptchaID  string
+	CaptchaKey string
+}
+
 type CaptchaProviderConfig struct {
 	TurnstileEnabled   bool
 	TurnstileSecretKey string
 	Tencent            TencentCaptchaConfig
 	Aliyun             AliyunCaptchaConfig
+	Geetest            GeetestCaptchaConfig
 }
 
 func (s *SettingService) GetCaptchaProviderConfig(ctx context.Context) (CaptchaProviderConfig, error) {
@@ -511,6 +520,9 @@ func (s *SettingService) GetCaptchaProviderConfig(ctx context.Context) (CaptchaP
 		SettingKeyAliyunCaptchaAccessKeySecret,
 		SettingKeyAliyunCaptchaSceneID,
 		SettingKeyAliyunCaptchaRegion,
+		SettingKeyGeetestEnabled,
+		SettingKeyGeetestCaptchaID,
+		SettingKeyGeetestCaptchaKey,
 	})
 	if err != nil {
 		return CaptchaProviderConfig{}, fmt.Errorf("read captcha provider settings: %w", err)
@@ -533,6 +545,11 @@ func (s *SettingService) GetCaptchaProviderConfig(ctx context.Context) (CaptchaP
 			SceneID:         values[SettingKeyAliyunCaptchaSceneID],
 			Region:          normalizeAliyunCaptchaRegion(values[SettingKeyAliyunCaptchaRegion]),
 		},
+		Geetest: GeetestCaptchaConfig{
+			Enabled:    values[SettingKeyGeetestEnabled] == "true",
+			CaptchaID:  strings.TrimSpace(values[SettingKeyGeetestCaptchaID]),
+			CaptchaKey: strings.TrimSpace(values[SettingKeyGeetestCaptchaKey]),
+		},
 	}, nil
 }
 
@@ -547,6 +564,33 @@ func (s *SettingService) GetTencentCaptchaConfig(ctx context.Context) TencentCap
 		return TencentCaptchaConfig{}
 	}
 	return config.Tencent
+}
+
+// IsGeetestEnabled 检查是否启用 GeeTest 验证
+func (s *SettingService) IsGeetestEnabled(ctx context.Context) bool {
+	value, err := s.settingRepo.GetValue(ctx, SettingKeyGeetestEnabled)
+	if err != nil {
+		return false
+	}
+	return value == "true"
+}
+
+// GetGeetestCaptchaID 获取 GeeTest captcha ID
+func (s *SettingService) GetGeetestCaptchaID(ctx context.Context) string {
+	value, err := s.settingRepo.GetValue(ctx, SettingKeyGeetestCaptchaID)
+	if err != nil {
+		return ""
+	}
+	return value
+}
+
+// GetGeetestCaptchaKey 获取 GeeTest captcha Key
+func (s *SettingService) GetGeetestCaptchaKey(ctx context.Context) string {
+	value, err := s.settingRepo.GetValue(ctx, SettingKeyGeetestCaptchaKey)
+	if err != nil {
+		return ""
+	}
+	return value
 }
 
 // IsIdentityPatchEnabled 检查是否启用身份补丁（Claude -> Gemini systemInstruction 注入）

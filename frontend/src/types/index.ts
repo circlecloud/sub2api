@@ -117,6 +117,7 @@ export interface AdminUser extends User {
 export interface LoginRequest {
   email: string
   password: string
+  captcha_token?: string
   turnstile_token?: string
   tencent_captcha_ticket?: string
   tencent_captcha_randstr?: string
@@ -128,8 +129,9 @@ export interface TencentCaptchaRequestProof {
 }
 
 // 动作触发式验证码（OAuth 启动、passkey 等入口）的请求凭据：
-// 腾讯填 tencent_captcha_*，阿里云的 captchaVerifyParam 复用 turnstile_token 字段
+// 腾讯填 tencent_captcha_*，阿里云复用 turnstile_token，GeeTest 兼容 captcha_token。
 export interface ActionCaptchaRequestProof extends Partial<TencentCaptchaRequestProof> {
+  captcha_token?: string
   turnstile_token?: string
 }
 
@@ -137,6 +139,7 @@ export interface RegisterRequest {
   email: string
   password: string
   verify_code?: string
+  captcha_token?: string
   turnstile_token?: string
   tencent_captcha_ticket?: string
   tencent_captcha_randstr?: string
@@ -173,6 +176,7 @@ export interface AffiliateTransferResponse {
 
 export interface SendVerifyCodeRequest {
   email: string
+  captcha_token?: string
   turnstile_token?: string
   tencent_captcha_ticket?: string
   tencent_captcha_randstr?: string
@@ -232,6 +236,9 @@ export interface PublicSettings {
   aliyun_captcha_scene_id?: string
   aliyun_captcha_prefix?: string
   aliyun_captcha_region?: string
+  geetest_enabled: boolean
+  geetest_captcha_id: string
+  geetest_popup_on_submit: boolean
   site_name: string
   site_logo: string
   site_subtitle: string

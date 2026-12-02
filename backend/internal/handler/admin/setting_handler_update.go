@@ -75,6 +75,12 @@ type UpdateSettingsRequest struct {
 	APIKeyACLTrustForwardedIP *bool     `json:"api_key_acl_trust_forwarded_ip"`
 	ForwardedClientIPHeaders  *[]string `json:"forwarded_client_ip_headers"`
 
+	// GeeTest 设置
+	GeetestEnabled       *bool   `json:"geetest_enabled"`         // 省略=保持现值
+	GeetestCaptchaID     *string `json:"geetest_captcha_id"`      // 省略=保持现值
+	GeetestCaptchaKey    string  `json:"geetest_captcha_key"`     // 留空=保持现值
+	GeetestPopupOnSubmit *bool   `json:"geetest_popup_on_submit"` // 省略=保持现值
+
 	// LinuxDo Connect OAuth 登录
 	LinuxDoConnectEnabled      bool   `json:"linuxdo_connect_enabled"`
 	LinuxDoConnectClientID     string `json:"linuxdo_connect_client_id"`
@@ -487,6 +493,7 @@ func settingsAuditRequest(req UpdateSettingsRequest) UpdateSettingsRequest {
 	req.TencentCaptchaCloudSecretID = strings.TrimSpace(req.TencentCaptchaCloudSecretID)
 	req.TencentCaptchaCloudSecretKey = strings.TrimSpace(req.TencentCaptchaCloudSecretKey)
 	req.AliyunCaptchaAccessKeySecret = strings.TrimSpace(req.AliyunCaptchaAccessKeySecret)
+	req.GeetestCaptchaKey = strings.TrimSpace(req.GeetestCaptchaKey)
 	return req
 }
 
@@ -543,6 +550,22 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	forwardedClientIPHeaders := append([]string(nil), previousSettings.ForwardedClientIPHeaders...)
 	if req.ForwardedClientIPHeaders != nil {
 		forwardedClientIPHeaders = append([]string(nil), (*req.ForwardedClientIPHeaders)...)
+	}
+	geetestEnabled := previousSettings.GeetestEnabled
+	if req.GeetestEnabled != nil {
+		geetestEnabled = *req.GeetestEnabled
+	}
+	geetestCaptchaID := previousSettings.GeetestCaptchaID
+	if req.GeetestCaptchaID != nil {
+		geetestCaptchaID = strings.TrimSpace(*req.GeetestCaptchaID)
+	}
+	geetestCaptchaKey := strings.TrimSpace(req.GeetestCaptchaKey)
+	if geetestCaptchaKey == "" {
+		geetestCaptchaKey = previousSettings.GeetestCaptchaKey
+	}
+	geetestPopupOnSubmit := previousSettings.GeetestPopupOnSubmit
+	if req.GeetestPopupOnSubmit != nil {
+		geetestPopupOnSubmit = *req.GeetestPopupOnSubmit
 	}
 
 	// 开启敏感操作 step-up 门控属自锁风险操作：仅允许本人已启用 TOTP 的管理员会话开启，
@@ -651,25 +674,59 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	if _, sent := sentFields["turnstile_enabled"]; !sent {
 		turnstileEnabled = previousSettings.TurnstileEnabled
 	}
+	if _, sent := sentFields["turnstile_site_key"]; !sent {
+		req.TurnstileSiteKey = previousSettings.TurnstileSiteKey
+	}
+	if strings.TrimSpace(req.TurnstileSecretKey) == "" {
+		req.TurnstileSecretKey = previousSettings.TurnstileSecretKey
+	}
+
 	tencentCaptchaEnabled := req.TencentCaptchaEnabled
 	if _, sent := sentFields["tencent_captcha_enabled"]; !sent {
 		tencentCaptchaEnabled = previousSettings.TencentCaptchaEnabled
 	}
+	if _, sent := sentFields["tencent_captcha_app_id"]; !sent {
+		req.TencentCaptchaAppID = previousSettings.TencentCaptchaAppID
+	}
+	if req.TencentCaptchaAppSecretKey == "" {
+		req.TencentCaptchaAppSecretKey = previousSettings.TencentCaptchaAppSecretKey
+	}
+	if req.TencentCaptchaCloudSecretID == "" {
+		req.TencentCaptchaCloudSecretID = previousSettings.TencentCaptchaCloudSecretID
+	}
+	if req.TencentCaptchaCloudSecretKey == "" {
+		req.TencentCaptchaCloudSecretKey = previousSettings.TencentCaptchaCloudSecretKey
+	}
+
 	aliyunCaptchaEnabled := req.AliyunCaptchaEnabled
 	if _, sent := sentFields["aliyun_captcha_enabled"]; !sent {
 		aliyunCaptchaEnabled = previousSettings.AliyunCaptchaEnabled
 	}
+	if _, sent := sentFields["aliyun_captcha_access_key_id"]; !sent {
+		req.AliyunCaptchaAccessKeyID = previousSettings.AliyunCaptchaAccessKeyID
+	}
+	if req.AliyunCaptchaAccessKeySecret == "" {
+		req.AliyunCaptchaAccessKeySecret = previousSettings.AliyunCaptchaAccessKeySecret
+	}
+	if _, sent := sentFields["aliyun_captcha_scene_id"]; !sent {
+		req.AliyunCaptchaSceneID = previousSettings.AliyunCaptchaSceneID
+	}
+	if _, sent := sentFields["aliyun_captcha_prefix"]; !sent {
+		req.AliyunCaptchaPrefix = previousSettings.AliyunCaptchaPrefix
+	}
+
 	enabledCaptchaProviders := 0
-	for _, enabled := range []bool{turnstileEnabled, tencentCaptchaEnabled, aliyunCaptchaEnabled} {
+	for _, enabled := range []bool{turnstileEnabled, tencentCaptchaEnabled, aliyunCaptchaEnabled, geetestEnabled} {
 		if enabled {
 			enabledCaptchaProviders++
 		}
 	}
 	if enabledCaptchaProviders > 1 {
-		response.BadRequest(c, "Multiple captcha providers (Cloudflare Turnstile / Tencent Captcha / Aliyun Captcha) cannot be enabled at the same time")
+		response.BadRequest(c, "Multiple captcha providers (Cloudflare Turnstile / Tencent Captcha / Aliyun Captcha / GeeTest) cannot be enabled at the same time")
 		return
 	}
-	// 阿里云地域 normalize：未发送保留已存值，非法值一律按中国内地落库
+
+	// 阿里云地域 normalize：未发送保留已存值，非法值一律按中国内地落库。
 	if _, sent := sentFields["aliyun_captcha_region"]; !sent {
 		req.AliyunCaptchaRegion = previousSettings.AliyunCaptchaRegion
 	}
@@ -684,8 +741,22 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		req.TencentCaptchaRegion = service.TencentCaptchaRegionCN
 	}
 
+	if geetestEnabled {
+		if geetestCaptchaID == "" {
+			response.BadRequest(c, "GeeTest Captcha ID is required when enabled")
+			return
+		}
+		if geetestCaptchaKey == "" {
+			response.BadRequest(c, "GeeTest Captcha Key is required when enabled")
+			return
+		}
+	}
+
 	// Turnstile 参数验证
-	if req.TurnstileEnabled {
+	if turnstileEnabled {
+		if _, sent := sentFields["turnstile_site_key"]; !sent {
+			req.TurnstileSiteKey = previousSettings.TurnstileSiteKey
+		}
 		// 检查必填字段
 		if req.TurnstileSiteKey == "" {
 			response.BadRequest(c, "Turnstile Site Key is required when enabled")
@@ -1550,16 +1621,16 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		SMTPFrom:                            req.SMTPFrom,
 		SMTPFromName:                        req.SMTPFromName,
 		SMTPUseTLS:                          req.SMTPUseTLS,
-		TurnstileEnabled:                    req.TurnstileEnabled,
+		TurnstileEnabled:                    turnstileEnabled,
 		TurnstileSiteKey:                    req.TurnstileSiteKey,
 		TurnstileSecretKey:                  req.TurnstileSecretKey,
-		TencentCaptchaEnabled:               req.TencentCaptchaEnabled,
+		TencentCaptchaEnabled:               tencentCaptchaEnabled,
 		TencentCaptchaAppID:                 req.TencentCaptchaAppID,
 		TencentCaptchaAppSecretKey:          req.TencentCaptchaAppSecretKey,
 		TencentCaptchaCloudSecretID:         req.TencentCaptchaCloudSecretID,
 		TencentCaptchaCloudSecretKey:        req.TencentCaptchaCloudSecretKey,
 		TencentCaptchaRegion:                req.TencentCaptchaRegion,
-		AliyunCaptchaEnabled:                req.AliyunCaptchaEnabled,
+		AliyunCaptchaEnabled:                aliyunCaptchaEnabled,
 		AliyunCaptchaAccessKeyID:            req.AliyunCaptchaAccessKeyID,
 		AliyunCaptchaAccessKeySecret:        req.AliyunCaptchaAccessKeySecret,
 		AliyunCaptchaSceneID:                req.AliyunCaptchaSceneID,
@@ -1572,6 +1643,10 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 			return previousSettings.APIKeyACLTrustForwardedIP
 		}(),
 		ForwardedClientIPHeaders:               forwardedClientIPHeaders,
+		GeetestEnabled:                         geetestEnabled,
+		GeetestCaptchaID:                       geetestCaptchaID,
+		GeetestCaptchaKey:                      geetestCaptchaKey,
+		GeetestPopupOnSubmit:                   geetestPopupOnSubmit,
 		LinuxDoConnectEnabled:                  req.LinuxDoConnectEnabled,
 		LinuxDoConnectClientID:                 req.LinuxDoConnectClientID,
 		LinuxDoConnectClientSecret:             req.LinuxDoConnectClientSecret,
@@ -2236,6 +2311,10 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		AliyunCaptchaRegion:                                    updatedSettings.AliyunCaptchaRegion,
 		APIKeyACLTrustForwardedIP:                              updatedSettings.APIKeyACLTrustForwardedIP,
 		ForwardedClientIPHeaders:                               updatedSettings.ForwardedClientIPHeaders,
+		GeetestEnabled:                                         updatedSettings.GeetestEnabled,
+		GeetestCaptchaID:                                       updatedSettings.GeetestCaptchaID,
+		GeetestCaptchaKeyConfigured:                            updatedSettings.GeetestCaptchaKeyConfigured,
+		GeetestPopupOnSubmit:                                   updatedSettings.GeetestPopupOnSubmit,
 		LinuxDoConnectEnabled:                                  updatedSettings.LinuxDoConnectEnabled,
 		LinuxDoConnectClientID:                                 updatedSettings.LinuxDoConnectClientID,
 		LinuxDoConnectClientSecretConfigured:                   updatedSettings.LinuxDoConnectClientSecretConfigured,

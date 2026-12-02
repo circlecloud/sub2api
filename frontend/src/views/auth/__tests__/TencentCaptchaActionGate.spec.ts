@@ -81,7 +81,7 @@ function mountLogin() {
       stubs: {
         AuthLayout: { template: '<div><slot /><slot name="footer" /></div>' },
         RouterLink: true,
-        TurnstileWidget: CaptchaChallengeStub,
+        CaptchaChallenge: CaptchaChallengeStub,
         Icon: true,
         LoginAgreementPrompt: true,
         TotpLoginModal: true,

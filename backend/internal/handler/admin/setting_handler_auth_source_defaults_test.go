@@ -16,7 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-type settingHandlerRepoStub struct {
+type authSourceDefaultsRepoStub struct {
 	values      map[string]string
 	lastUpdates map[string]string
 }

@@ -143,7 +143,7 @@ func newOAuthEmailFlowAuthService(
 		nil,
 		nil,
 		nil,
-		quotaRepo, // 替换原来的 nil
+		quotaRepo,
 	)
 }
 

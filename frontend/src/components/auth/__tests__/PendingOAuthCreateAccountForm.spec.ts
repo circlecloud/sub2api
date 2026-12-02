@@ -47,7 +47,10 @@ describe('PendingOAuthCreateAccountForm', () => {
     verifyAction.mockReset()
     getPublicSettings.mockResolvedValue({
       turnstile_enabled: false,
-      turnstile_site_key: ''
+      turnstile_site_key: '',
+      geetest_enabled: false,
+      geetest_captcha_id: '',
+      geetest_popup_on_submit: false
     })
   })
 
@@ -101,7 +104,7 @@ describe('PendingOAuthCreateAccountForm', () => {
         isSubmitting: false
       },
       global: {
-        stubs: { TurnstileWidget: CaptchaChallengeStub }
+        stubs: { CaptchaChallenge: CaptchaChallengeStub }
       }
     })
 
@@ -128,6 +131,70 @@ describe('PendingOAuthCreateAccountForm', () => {
       ]
     ])
     expect(turnstileReset).toHaveBeenCalledTimes(2)
+  })
+
+  it('binds GeeTest popup to create-account submit when email verification is disabled', async () => {
+    const geetestToken = JSON.stringify({
+      lot_number: 'lot-create',
+      captcha_output: 'output-create',
+      pass_token: 'pass-create',
+      gen_time: '1710000001'
+    })
+    getPublicSettings.mockResolvedValue({
+      email_verify_enabled: false,
+      turnstile_enabled: false,
+      turnstile_site_key: '',
+      geetest_enabled: true,
+      geetest_captcha_id: 'captcha-id',
+      geetest_popup_on_submit: true
+    })
+    verifyAction.mockResolvedValue({ token: geetestToken, randstr: '' })
+    const CaptchaChallengeStub = defineComponent({
+      props: {
+        geetestBindElement: {
+          type: String,
+          default: ''
+        }
+      },
+      setup(_, { expose }) {
+        expose({ verifyAction, reset: turnstileReset })
+        return () => h('div', { 'data-testid': 'captcha-challenge' })
+      }
+    })
+
+    const wrapper = mount(PendingOAuthCreateAccountForm, {
+      props: {
+        testIdPrefix: 'oidc',
+        initialEmail: 'user@example.com',
+        isSubmitting: false
+      },
+      global: {
+        stubs: { CaptchaChallenge: CaptchaChallengeStub }
+      }
+    })
+
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="oidc-create-account-send-code"]').exists()).toBe(true)
+    expect(wrapper.getComponent(CaptchaChallengeStub).props('geetestBindElement')).toBe(
+      '#oidc-create-account-submit-button'
+    )
+    expect(wrapper.get('[data-testid="oidc-create-account-submit"]').attributes('id')).toBe(
+      'oidc-create-account-submit-button'
+    )
+
+    await wrapper.get('[data-testid="oidc-create-account-password"]').setValue('secret-123')
+    await wrapper.get('[data-testid="oidc-create-account-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(verifyAction).toHaveBeenCalledOnce()
+    expect(wrapper.emitted('submit')?.[0]?.[0]).toMatchObject({
+      email: 'user@example.com',
+      password: 'secret-123',
+      verifyCode: '',
+      captchaToken: geetestToken
+    })
+    expect(turnstileReset).toHaveBeenCalledOnce()
   })
 
   it('emits trimmed email, password, and verify code on submit', async () => {
@@ -220,7 +287,10 @@ describe('PendingOAuthCreateAccountForm', () => {
       invitation_code_enabled: true,
       email_verify_enabled: true,
       turnstile_enabled: false,
-      turnstile_site_key: ''
+      turnstile_site_key: '',
+      geetest_enabled: false,
+      geetest_captcha_id: '',
+      geetest_popup_on_submit: false
     })
 
     const wrapper = mount(PendingOAuthCreateAccountForm, {
@@ -308,9 +378,9 @@ describe('PendingOAuthCreateAccountForm', () => {
       },
       global: {
         stubs: {
-          TurnstileWidget: {
+          CaptchaChallenge: {
             template: '<button data-testid="turnstile-verify" @click="$emit(\'verify\', \'proof-token\')">verify</button>',
-            methods: { reset: turnstileReset }
+            methods: { reset: turnstileReset, verifyAction: () => null }
           }
         }
       }
@@ -325,10 +395,13 @@ describe('PendingOAuthCreateAccountForm', () => {
     expect(wrapper.get('[data-testid="oidc-create-account-send-code"]').attributes('disabled')).toBeDefined()
   })
 
-  it('requires a turnstile token before sending a verify code when turnstile is enabled', async () => {
+  it('requires a provider-mapped token before sending a verify code when Turnstile is enabled', async () => {
     getPublicSettings.mockResolvedValue({
       turnstile_enabled: true,
-      turnstile_site_key: 'site-key'
+      turnstile_site_key: 'site-key',
+      geetest_enabled: false,
+      geetest_captcha_id: '',
+      geetest_popup_on_submit: false
     })
     sendPendingOAuthVerifyCode.mockResolvedValue({
       message: 'sent',
@@ -344,10 +417,16 @@ describe('PendingOAuthCreateAccountForm', () => {
       },
       global: {
         stubs: {
-          TurnstileWidget: {
-            template: '<button data-testid="turnstile-verify" @click="$emit(\'verify\', \'turnstile-token\')">verify</button>',
-            methods: { reset: vi.fn() }
-          }
+          CaptchaChallenge: defineComponent({
+            template:
+              '<button data-testid="captcha-verify" @click="$emit(\'verify\', \'turnstile-token\')">verify</button>',
+            methods: {
+              reset() {},
+              verifyAction() {
+                return null
+              }
+            }
+          })
         }
       }
     })
@@ -357,13 +436,79 @@ describe('PendingOAuthCreateAccountForm', () => {
 
     expect(wrapper.get('[data-testid="linuxdo-create-account-send-code"]').attributes('disabled')).toBeDefined()
 
-    await wrapper.get('[data-testid="turnstile-verify"]').trigger('click')
+    await wrapper.get('[data-testid="captcha-verify"]').trigger('click')
     await wrapper.get('[data-testid="linuxdo-create-account-send-code"]').trigger('click')
     await flushPromises()
 
     expect(sendPendingOAuthVerifyCode).toHaveBeenCalledWith({
       email: 'user@example.com',
       turnstile_token: 'turnstile-token'
+    })
+  })
+
+  it('sends GeeTest payloads through captcha_token when GeeTest is enabled', async () => {
+    const geetestToken = JSON.stringify({
+      lot_number: 'lot-123',
+      captcha_output: 'output',
+      pass_token: 'pass-token',
+      gen_time: '1710000000'
+    })
+
+    getPublicSettings.mockResolvedValue({
+      turnstile_enabled: false,
+      turnstile_site_key: '',
+      geetest_enabled: true,
+      geetest_captcha_id: 'captcha-id',
+      geetest_popup_on_submit: false
+    })
+    sendPendingOAuthVerifyCode.mockResolvedValue({
+      message: 'sent',
+      countdown: 60
+    })
+
+    const wrapper = mount(PendingOAuthCreateAccountForm, {
+      props: {
+        providerName: 'LinuxDo',
+        testIdPrefix: 'linuxdo',
+        initialEmail: '',
+        isSubmitting: false
+      },
+      global: {
+        stubs: {
+          CaptchaChallenge: defineComponent({
+            template:
+              '<button data-testid="captcha-verify" @click="$emit(\'verify\', geetestToken)">verify</button>',
+            data() {
+              return {
+                geetestToken
+              }
+            },
+            methods: {
+              reset() {},
+              showCaptcha() {
+                return false
+              },
+              verifyAction() {
+                return null
+              }
+            }
+          })
+        }
+      }
+    })
+
+    await flushPromises()
+    await wrapper.get('[data-testid="linuxdo-create-account-email"]').setValue('  user@example.com  ')
+
+    expect(wrapper.get('[data-testid="linuxdo-create-account-send-code"]').attributes('disabled')).toBeDefined()
+
+    await wrapper.get('[data-testid="captcha-verify"]').trigger('click')
+    await wrapper.get('[data-testid="linuxdo-create-account-send-code"]').trigger('click')
+    await flushPromises()
+
+    expect(sendPendingOAuthVerifyCode).toHaveBeenCalledWith({
+      email: 'user@example.com',
+      captcha_token: geetestToken
     })
   })
 
@@ -381,9 +526,9 @@ describe('PendingOAuthCreateAccountForm', () => {
       },
       global: {
         stubs: {
-          TurnstileWidget: {
+          CaptchaChallenge: {
             template: '<button data-testid="turnstile-verify" @click="$emit(\'verify\', \'turnstile-token\')">verify</button>',
-            methods: { reset: turnstileReset }
+            methods: { reset: turnstileReset, verifyAction: () => null }
           }
         }
       }
@@ -432,9 +577,9 @@ describe('PendingOAuthCreateAccountForm', () => {
       },
       global: {
         stubs: {
-          TurnstileWidget: {
+          CaptchaChallenge: {
             template: '<button data-testid="turnstile-verify" @click="$emit(\'verify\', \'turnstile-token\')">verify</button>',
-            methods: { reset: turnstileReset }
+            methods: { reset: turnstileReset, verifyAction: () => null }
           }
         }
       }

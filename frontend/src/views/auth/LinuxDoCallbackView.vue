@@ -681,6 +681,7 @@ async function handleCreateAccount(payload: PendingOAuthCreateAccountPayload) {
       email: payload.email,
       password: payload.password,
       verify_code: payload.verifyCode || undefined,
+      ...(payload.captchaToken ? { captcha_token: payload.captchaToken } : {}),
       ...(payload.turnstileToken ? { turnstile_token: payload.turnstileToken } : {}),
       ...(payload.tencentCaptchaTicket
         ? {

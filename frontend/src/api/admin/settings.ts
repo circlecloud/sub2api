@@ -522,6 +522,12 @@ export interface SystemSettings {
   api_key_acl_trust_forwarded_ip: boolean;
   forwarded_client_ip_headers: string[];
 
+  // GeeTest settings
+  geetest_enabled: boolean;
+  geetest_captcha_id: string;
+  geetest_captcha_key_configured: boolean;
+  geetest_popup_on_submit: boolean;
+
   // LinuxDo Connect OAuth settings
   linuxdo_connect_enabled: boolean;
   linuxdo_connect_client_id: string;
@@ -871,6 +877,10 @@ export interface UpdateSettingsRequest {
   aliyun_captcha_region?: string;
   api_key_acl_trust_forwarded_ip?: boolean;
   forwarded_client_ip_headers?: string[];
+  geetest_enabled?: boolean;
+  geetest_captcha_id?: string;
+  geetest_captcha_key?: string;
+  geetest_popup_on_submit?: boolean;
   linuxdo_connect_enabled?: boolean;
   linuxdo_connect_client_id?: string;
   linuxdo_connect_client_secret?: string;

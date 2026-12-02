@@ -66,6 +66,7 @@ func ProvideAuthService(
 	turnstileService *TurnstileService,
 	tencentCaptchaService *TencentCaptchaService,
 	aliyunCaptchaService *AliyunCaptchaService,
+	geeTestService *GeeTestService,
 	emailQueueService *EmailQueueService,
 	promoService *PromoService,
 	defaultSubAssigner DefaultSubscriptionAssigner,
@@ -90,6 +91,7 @@ func ProvideAuthService(
 	)
 	svc.SetTencentCaptchaService(tencentCaptchaService)
 	svc.SetAliyunCaptchaService(aliyunCaptchaService)
+	svc.SetGeeTestService(geeTestService)
 	if mcpOAuthService != nil {
 		svc.SetMCPGrantRevoker(mcpOAuthService)
 	}
@@ -299,9 +301,7 @@ func ProvideGrokQuotaService(
 	usageLogRepo UsageLogRepository,
 	settingService *SettingService,
 ) *GrokQuotaService {
-	service := NewGrokQuotaService(accountRepo, proxyRepo, tokenProvider, httpUpstream, cfg, usageLogRepo)
-	service.SetSettingService(settingService)
-	return service
+	return NewGrokQuotaService(accountRepo, proxyRepo, tokenProvider, httpUpstream, cfg, usageLogRepo, settingService, proxyResolver)
 }
 
 // ProvideCNProviderQuotaService 构造国产供应商 Coding Plan 额度探测服务。

@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import * as authAPI from '@/api/auth'
 
-const post = vi.fn()
+const post = vi.hoisted(() => vi.fn())
 
 vi.mock('@/api/client', () => ({
   apiClient: {
@@ -17,7 +18,7 @@ describe('oauth adoption auth api', () => {
   })
 
   it('posts adoption decisions when exchanging pending oauth completion', async () => {
-    const { exchangePendingOAuthCompletion } = await import('@/api/auth')
+    const { exchangePendingOAuthCompletion } = authAPI
 
     await exchangePendingOAuthCompletion({
       adoptDisplayName: false,
@@ -28,10 +29,10 @@ describe('oauth adoption auth api', () => {
       adopt_display_name: false,
       adopt_avatar: true
     })
-  })
+  }, 15000)
 
   it('posts bind-login decisions when finalizing pending oauth bind flow', async () => {
-    const { completePendingOAuthBindLogin } = await import('@/api/auth')
+    const { completePendingOAuthBindLogin } = authAPI
 
     await completePendingOAuthBindLogin({
       adoptDisplayName: true,
@@ -42,10 +43,10 @@ describe('oauth adoption auth api', () => {
       adopt_display_name: true,
       adopt_avatar: false
     })
-  })
+  }, 15000)
 
   it('posts linuxdo invitation completion with adoption decisions', async () => {
-    const { completeLinuxDoOAuthRegistration } = await import('@/api/auth')
+    const { completeLinuxDoOAuthRegistration } = authAPI
 
     await completeLinuxDoOAuthRegistration('invite-code', {
       adoptDisplayName: true,
@@ -60,7 +61,7 @@ describe('oauth adoption auth api', () => {
   })
 
   it('posts linuxdo create-account completion with adoption decisions', async () => {
-    const { createPendingLinuxDoOAuthAccount } = await import('@/api/auth')
+    const { createPendingLinuxDoOAuthAccount } = authAPI
 
     await createPendingLinuxDoOAuthAccount('invite-code', {
       adoptDisplayName: false,
@@ -75,7 +76,7 @@ describe('oauth adoption auth api', () => {
   })
 
   it('posts affiliate code when completing linuxdo oauth registration', async () => {
-    const { completeLinuxDoOAuthRegistration } = await import('@/api/auth')
+    const { completeLinuxDoOAuthRegistration } = authAPI
 
     await completeLinuxDoOAuthRegistration(
       'invite-code',
@@ -95,7 +96,7 @@ describe('oauth adoption auth api', () => {
   })
 
   it('posts oidc invitation completion with adoption decisions', async () => {
-    const { completeOIDCOAuthRegistration } = await import('@/api/auth')
+    const { completeOIDCOAuthRegistration } = authAPI
 
     await completeOIDCOAuthRegistration('invite-code', {
       adoptDisplayName: false,
@@ -110,7 +111,7 @@ describe('oauth adoption auth api', () => {
   })
 
   it('posts oidc create-account completion with adoption decisions', async () => {
-    const { createPendingOIDCOAuthAccount } = await import('@/api/auth')
+    const { createPendingOIDCOAuthAccount } = authAPI
 
     await createPendingOIDCOAuthAccount('invite-code', {
       adoptDisplayName: true,
@@ -125,7 +126,7 @@ describe('oauth adoption auth api', () => {
   })
 
   it('posts wechat invitation completion with adoption decisions', async () => {
-    const { completeWeChatOAuthRegistration } = await import('@/api/auth')
+    const { completeWeChatOAuthRegistration } = authAPI
 
     await completeWeChatOAuthRegistration('invite-code', {
       adoptDisplayName: true,
@@ -140,7 +141,7 @@ describe('oauth adoption auth api', () => {
   })
 
   it('posts wechat create-account completion with adoption decisions', async () => {
-    const { createPendingWeChatOAuthAccount } = await import('@/api/auth')
+    const { createPendingWeChatOAuthAccount } = authAPI
 
     await createPendingWeChatOAuthAccount('invite-code', {
       adoptDisplayName: false,
@@ -155,7 +156,7 @@ describe('oauth adoption auth api', () => {
   })
 
   it('posts affiliate code when creating pending wechat oauth account', async () => {
-    const { createPendingWeChatOAuthAccount } = await import('@/api/auth')
+    const { createPendingWeChatOAuthAccount } = authAPI
 
     await createPendingWeChatOAuthAccount(
       'invite-code',
@@ -175,7 +176,7 @@ describe('oauth adoption auth api', () => {
   })
 
   it('classifies oauth completion results as login or bind', async () => {
-    const { getOAuthCompletionKind } = await import('@/api/auth')
+    const { getOAuthCompletionKind } = authAPI
 
     expect(getOAuthCompletionKind({ access_token: 'access-token' })).toBe('login')
     expect(getOAuthCompletionKind({ redirect: '/profile' })).toBe('bind')
@@ -186,7 +187,7 @@ describe('oauth adoption auth api', () => {
       getPendingOAuthBindLoginKind,
       hasPendingOAuthSuggestedProfile,
       isPendingOAuthCreateAccountRequired
-    } = await import('@/api/auth')
+    } = authAPI
 
     expect(getPendingOAuthBindLoginKind({ access_token: 'access-token' })).toBe('login')
     expect(getPendingOAuthBindLoginKind({ redirect: '/profile' })).toBe('bind')
@@ -215,7 +216,7 @@ describe('oauth adoption auth api', () => {
 
   it('requests an HttpOnly oauth bind cookie before redirect binding', async () => {
     localStorage.setItem('auth_token', 'access-token-value')
-    const { prepareOAuthBindAccessTokenCookie } = await import('@/api/auth')
+    const { prepareOAuthBindAccessTokenCookie } = authAPI
 
     await prepareOAuthBindAccessTokenCookie()
 

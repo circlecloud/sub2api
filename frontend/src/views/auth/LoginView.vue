@@ -78,10 +78,10 @@
           </div>
         </div>
 
-        <!-- Turnstile Widget -->
+        <!-- Unified Captcha Challenge -->
         <div v-if="captchaEnabled">
-          <TurnstileWidget
-            ref="turnstileRef"
+          <CaptchaChallenge
+            ref="captchaRef"
             :turnstile-enabled="turnstileEnabled"
             :turnstile-site-key="turnstileSiteKey"
             :tencent-enabled="tencentCaptchaEnabled"
@@ -91,16 +91,21 @@
             :aliyun-scene-id="aliyunCaptchaSceneId"
             :aliyun-prefix="aliyunCaptchaPrefix"
             :aliyun-region="aliyunCaptchaRegion"
-            @verify="onTurnstileVerify"
-            @expire="onTurnstileExpire"
-            @error="onTurnstileError"
+            :geetest-enabled="geetestEnabled"
+            :geetest-captcha-id="geetestCaptchaId"
+            :geetest-popup-on-submit="geetestPopupOnSubmit"
+            geetest-bind-element="#login-submit-button"
+            @verify="onCaptchaVerify"
+            @expire="onCaptchaExpire"
+            @error="onCaptchaError"
           />
         </div>
 
         <!-- Submit Button -->
         <button
+          id="login-submit-button"
           type="submit"
-          :disabled="authActionDisabled || (turnstileEnabled && !turnstileToken)"
+          :disabled="authActionDisabled || captchaTokenRequiredBeforeSubmit"
           class="btn btn-primary w-full"
         >
           <svg
@@ -234,7 +239,7 @@ import EmailOAuthButtons from '@/components/auth/EmailOAuthButtons.vue'
 import LoginAgreementPrompt from '@/components/auth/LoginAgreementPrompt.vue'
 import TotpLoginModal from '@/components/auth/TotpLoginModal.vue'
 import Icon from '@/components/icons/Icon.vue'
-import TurnstileWidget from '@/components/CaptchaChallenge.vue'
+import CaptchaChallenge from '@/components/CaptchaChallenge.vue'
 import { useAuthStore, useAppStore } from '@/stores'
 import {
   buildOAuthLoginStartURL,
@@ -280,6 +285,9 @@ const aliyunCaptchaEnabled = ref<boolean>(false)
 const aliyunCaptchaSceneId = ref<string>('')
 const aliyunCaptchaPrefix = ref<string>('')
 const aliyunCaptchaRegion = ref<string>('cn')
+const geetestEnabled = ref<boolean>(false)
+const geetestCaptchaId = ref<string>('')
+const geetestPopupOnSubmit = ref<boolean>(false)
 const linuxdoOAuthEnabled = ref<boolean>(false)
 const dingtalkOAuthEnabled = ref<boolean>(false)
 const wechatOAuthEnabled = ref<boolean>(false)
@@ -298,26 +306,30 @@ const loginAgreementDocuments = ref<LoginAgreementDocument[]>([])
 const agreementAccepted = ref<boolean>(false)
 const showAgreementModal = ref<boolean>(false)
 
-// Turnstile
-const turnstileRef = ref<InstanceType<typeof TurnstileWidget> | null>(null)
-const turnstileToken = ref<string>('')
-const tencentCaptchaRandstr = ref<string>('')
-const aliyunCaptchaReady = computed(
-  () =>
-    aliyunCaptchaEnabled.value &&
-    Boolean(aliyunCaptchaSceneId.value) &&
-    Boolean(aliyunCaptchaPrefix.value)
-)
-// 动作触发式验证码（腾讯/阿里云）：提交、OAuth 启动、passkey 时弹窗验证
+type CaptchaProvider = 'turnstile' | 'tencent' | 'aliyun' | 'geetest'
+
+const captchaProvider = computed<CaptchaProvider | null>(() => {
+  if (geetestEnabled.value && geetestCaptchaId.value) return 'geetest'
+  if (tencentCaptchaEnabled.value && tencentCaptchaAppId.value) return 'tencent'
+  if (aliyunCaptchaEnabled.value && aliyunCaptchaSceneId.value && aliyunCaptchaPrefix.value) {
+    return 'aliyun'
+  }
+  if (turnstileEnabled.value && turnstileSiteKey.value) return 'turnstile'
+  return null
+})
+const captchaEnabled = computed(() => captchaProvider.value !== null)
 const actionCaptchaEnabled = computed(
   () =>
-    (tencentCaptchaEnabled.value && Boolean(tencentCaptchaAppId.value)) ||
-    aliyunCaptchaReady.value
+    captchaProvider.value === 'tencent' ||
+    captchaProvider.value === 'aliyun' ||
+    (captchaProvider.value === 'geetest' && geetestPopupOnSubmit.value)
 )
-const captchaEnabled = computed(
-  () =>
-    (turnstileEnabled.value && Boolean(turnstileSiteKey.value)) || actionCaptchaEnabled.value
+const captchaTokenRequiredBeforeSubmit = computed(
+  () => captchaEnabled.value && !actionCaptchaEnabled.value && !captchaToken.value
 )
+const captchaRef = ref<InstanceType<typeof CaptchaChallenge> | null>(null)
+const captchaToken = ref<string>('')
+const captchaRandstr = ref<string>('')
 
 // 2FA state
 const show2FAModal = ref<boolean>(false)
@@ -392,6 +404,9 @@ onMounted(async () => {
     aliyunCaptchaSceneId.value = settings.aliyun_captcha_scene_id || ''
     aliyunCaptchaPrefix.value = settings.aliyun_captcha_prefix || ''
     aliyunCaptchaRegion.value = settings.aliyun_captcha_region || 'cn'
+    geetestEnabled.value = settings.geetest_enabled === true
+    geetestCaptchaId.value = settings.geetest_captcha_id || ''
+    geetestPopupOnSubmit.value = settings.geetest_popup_on_submit === true
     linuxdoOAuthEnabled.value = settings.linuxdo_oauth_enabled
     dingtalkOAuthEnabled.value = settings.dingtalk_oauth_enabled ?? false
     wechatOAuthEnabled.value = isWeChatWebOAuthEnabled(settings)
@@ -433,7 +448,8 @@ function applyLoginAgreementSettings(settings: {
     settings.login_agreement_revision ||
     `${loginAgreementUpdatedAt.value}:${documents.map((doc) => `${doc.id}:${doc.title}`).join('|')}`
 
-  agreementAccepted.value = !loginAgreementEnabled.value || hasAcceptedLoginAgreement(loginAgreementRevision.value)
+  agreementAccepted.value =
+    !loginAgreementEnabled.value || hasAcceptedLoginAgreement(loginAgreementRevision.value)
   showAgreementModal.value =
     loginAgreementEnabled.value && !agreementAccepted.value && loginAgreementMode.value !== 'checkbox'
 }
@@ -475,41 +491,62 @@ function rejectLoginAgreement(): void {
   appStore.showWarning(t('legal.loginAgreementPrompt.loginRejectedWarning'))
 }
 
-// ==================== Turnstile Handlers ====================
+// ==================== Captcha Handlers ====================
 
-function onTurnstileVerify(token: string, randstr = ''): void {
-  turnstileToken.value = token
-  tencentCaptchaRandstr.value = randstr
+function onCaptchaVerify(token: string, randstr = ''): void {
+  captchaToken.value = token
+  captchaRandstr.value = randstr
   errors.turnstile = ''
 }
 
-function onTurnstileExpire(): void {
-  turnstileToken.value = ''
-  tencentCaptchaRandstr.value = ''
+function onCaptchaExpire(): void {
+  captchaToken.value = ''
+  captchaRandstr.value = ''
   errors.turnstile = t('auth.turnstileExpired')
 }
 
-function onTurnstileError(): void {
-  turnstileToken.value = ''
-  tencentCaptchaRandstr.value = ''
+function onCaptchaError(): void {
+  captchaToken.value = ''
+  captchaRandstr.value = ''
   errors.turnstile = t('auth.turnstileFailed')
 }
 
 function resetCaptchaProof(): void {
-  turnstileRef.value?.reset()
-  turnstileToken.value = ''
-  tencentCaptchaRandstr.value = ''
+  captchaRef.value?.reset()
+  captchaToken.value = ''
+  captchaRandstr.value = ''
   errors.turnstile = ''
 }
 
-async function acquireActionProof(): Promise<boolean> {
-  if (!actionCaptchaEnabled.value) return true
+function buildCaptchaProof(): ActionCaptchaRequestProof {
+  if (!captchaToken.value) return {}
+  if (captchaProvider.value === 'geetest') {
+    return { captcha_token: captchaToken.value }
+  }
+  if (captchaProvider.value === 'tencent') {
+    return {
+      tencent_captcha_ticket: captchaToken.value,
+      tencent_captcha_randstr: captchaRandstr.value
+    }
+  }
+  return { turnstile_token: captchaToken.value }
+}
 
-  const proof = await turnstileRef.value?.verifyAction()
-  if (!proof) return false
+async function acquireCaptchaProof(): Promise<boolean> {
+  if (!captchaEnabled.value) return true
+  if (captchaToken.value) return true
 
-  turnstileToken.value = proof.token
-  tencentCaptchaRandstr.value = proof.randstr
+  const proof = await captchaRef.value?.verifyAction()
+  if (!proof) {
+    errors.turnstile = actionCaptchaEnabled.value
+      ? t('auth.captchaNotReady')
+      : t('auth.completeVerification')
+    return false
+  }
+
+  captchaToken.value = proof.token
+  captchaRandstr.value = proof.randstr
+  errors.turnstile = ''
   return true
 }
 
@@ -549,8 +586,8 @@ function validateForm(): boolean {
     isValid = false
   }
 
-  // Turnstile validation
-  if (turnstileEnabled.value && !turnstileToken.value) {
+  // Captcha validation
+  if (captchaTokenRequiredBeforeSubmit.value) {
     errors.turnstile = t('auth.completeVerification')
     isValid = false
   }
@@ -560,32 +597,14 @@ function validateForm(): boolean {
 
 // ==================== Form Handlers ====================
 
-async function handleLogin(): Promise<void> {
-  // Clear previous error
-  errorMessage.value = ''
-
-  // Validate form
-  if (!validateForm()) {
-    return
-  }
-
-  if (!(await acquireActionProof())) {
-    return
-  }
-
+async function submitLogin(): Promise<void> {
   isLoading.value = true
 
   try {
-    // Call auth store login（阿里云 captchaVerifyParam 复用 turnstile_token 字段）
     const response = await authStore.login({
       email: formData.email,
       password: formData.password,
-      turnstile_token:
-        turnstileEnabled.value || aliyunCaptchaEnabled.value ? turnstileToken.value : undefined,
-      tencent_captcha_ticket: tencentCaptchaEnabled.value ? turnstileToken.value : undefined,
-      tencent_captcha_randstr: tencentCaptchaEnabled.value
-        ? tencentCaptchaRandstr.value
-        : undefined
+      ...buildCaptchaProof()
     })
 
     // Check if 2FA is required
@@ -618,6 +637,22 @@ async function handleLogin(): Promise<void> {
   }
 }
 
+async function handleLogin(): Promise<void> {
+  // Clear previous error
+  errorMessage.value = ''
+
+  // Validate form
+  if (!validateForm()) {
+    return
+  }
+
+  if (!(await acquireCaptchaProof())) {
+    return
+  }
+
+  await submitLogin()
+}
+
 async function handlePasskeyLogin(): Promise<void> {
   if (agreementGateActive.value) {
     appStore.showWarning(t('legal.loginAgreementPrompt.loginRequiredWarning'))
@@ -629,18 +664,8 @@ async function handlePasskeyLogin(): Promise<void> {
 
   passkeyLoading.value = true
   try {
-    let proof: ActionCaptchaRequestProof | undefined
-    if (actionCaptchaEnabled.value) {
-      const result = await turnstileRef.value?.verifyAction()
-      if (!result) return
-      proof = tencentCaptchaEnabled.value
-        ? {
-            tencent_captcha_ticket: result.token,
-            tencent_captcha_randstr: result.randstr
-          }
-        : { turnstile_token: result.token }
-    }
-
+    if (!(await acquireCaptchaProof())) return
+    const proof = buildCaptchaProof()
     await authStore.loginWithPasskey(proof)
     clearAllAffiliateReferralCodes()
     appStore.showSuccess(t('auth.loginSuccess'))
@@ -653,7 +678,7 @@ async function handlePasskeyLogin(): Promise<void> {
     errorMessage.value = extractI18nErrorMessage(error, t, 'auth.errors', fallback)
     appStore.showError(errorMessage.value)
   } finally {
-    if (actionCaptchaEnabled.value) {
+    if (captchaEnabled.value) {
       resetCaptchaProof()
     }
     passkeyLoading.value = false
@@ -663,25 +688,16 @@ async function handlePasskeyLogin(): Promise<void> {
 async function handleOAuthStart(request: OAuthLoginStart): Promise<void> {
   if (authActionDisabled.value) return
 
-  if (!actionCaptchaEnabled.value) {
+  if (!captchaEnabled.value) {
     window.location.href = buildOAuthLoginStartURL(request)
     return
   }
 
   isLoading.value = true
   try {
-    const proof = await turnstileRef.value?.verifyAction()
-    if (!proof) return
-
-    const result = await startOAuthLogin(
-      request,
-      tencentCaptchaEnabled.value
-        ? {
-            tencent_captcha_ticket: proof.token,
-            tencent_captcha_randstr: proof.randstr
-          }
-        : { turnstile_token: proof.token }
-    )
+    if (!(await acquireCaptchaProof())) return
+    const proof = buildCaptchaProof()
+    const result = await startOAuthLogin(request, proof)
     window.location.href = result.authorize_url
   } catch (error: unknown) {
     errorMessage.value = extractI18nErrorMessage(

@@ -62,6 +62,12 @@ type SystemSettings struct {
 	APIKeyACLTrustForwardedIP              bool
 	ForwardedClientIPHeaders               []string
 
+	GeetestEnabled              bool
+	GeetestCaptchaID            string
+	GeetestCaptchaKey           string
+	GeetestCaptchaKeyConfigured bool
+	GeetestPopupOnSubmit        bool
+
 	// LinuxDo Connect OAuth 登录
 	LinuxDoConnectEnabled                bool
 	LinuxDoConnectClientID               string
@@ -351,6 +357,9 @@ type PublicSettings struct {
 	AliyunCaptchaSceneID                string
 	AliyunCaptchaPrefix                 string
 	AliyunCaptchaRegion                 string
+	GeetestEnabled                      bool
+	GeetestCaptchaID                    string
+	GeetestPopupOnSubmit                bool
 	SiteName                            string
 	SiteLogo                            string
 	SiteSubtitle                        string

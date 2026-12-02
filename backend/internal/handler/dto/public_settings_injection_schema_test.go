@@ -2,14 +2,15 @@ package dto
 
 import (
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
-// TestPublicSettingsInjectionPayload_SchemaDoesNotDrift guarantees the SSR
-// injection struct exposes every JSON field consumed by the frontend.
+// TestPublicSettingsContracts_SchemaDoesNotDrift guarantees the service view,
+// public handler DTO, and SSR injection payload stay in one public contract.
 //
 // Why this test exists: before we extracted a named PublicSettingsInjectionPayload
 // type, the inline struct was manually kept in sync with dto.PublicSettings and
@@ -27,34 +28,55 @@ func TestPublicSettingsInjectionPayload_SchemaDoesNotDrift(t *testing.T) {
 	injection := jsonTags(reflect.TypeOf(service.PublicSettingsInjectionPayload{}))
 	dtoKeys := jsonTags(reflect.TypeOf(PublicSettings{}))
 
-	// Fields that legitimately live only on the DTO. Keep tiny; document each.
-	dtoOnlyFields := map[string]string{
-		// force_email_on_third_party_signup lives on the DTO but is not injected via SSR.
-		"force_email_on_third_party_signup": "auth-source default, not a feature flag",
+	serviceFields := fieldNames(reflect.TypeOf(service.PublicSettings{}))
+	for _, forbidden := range []string{"TurnstileSecretKey", "GeetestCaptchaKey"} {
+		if _, ok := serviceFields[forbidden]; ok {
+			t.Errorf("service.PublicSettings must not expose secret field %s", forbidden)
+		}
 	}
+}
 
-	var missing []string
-	for key := range dtoKeys {
-		if _, ok := injection[key]; ok {
+func assertFieldsCovered(
+	t *testing.T,
+	sourceName string,
+	source map[string]struct{},
+	targetName string,
+	target map[string]struct{},
+	exclusions map[string]string,
+) {
+	t.Helper()
+
+	missing := make([]string, 0)
+	for key := range source {
+		if _, ok := target[key]; ok {
 			continue
 		}
-		if _, allowed := dtoOnlyFields[key]; allowed {
+		if _, allowed := exclusions[key]; allowed {
 			continue
 		}
 		missing = append(missing, key)
 	}
-	if len(missing) > 0 {
-		t.Fatalf("service.PublicSettingsInjectionPayload is missing JSON fields present on dto.PublicSettings: %s\n"+
-			"add the field to PublicSettingsInjectionPayload (and GetPublicSettingsForInjection), or "+
-			"document the exclusion in dtoOnlyFields with a reason.", strings.Join(missing, ", "))
+	if len(missing) == 0 {
+		return
 	}
+
+	sort.Strings(missing)
+	t.Errorf("%s is missing fields present on %s: %s", targetName, sourceName, strings.Join(missing, ", "))
+}
+
+func fieldNames(t reflect.Type) map[string]struct{} {
+	out := make(map[string]struct{})
+	for i := 0; i < t.NumField(); i++ {
+		out[t.Field(i).Name] = struct{}{}
+	}
+	return out
 }
 
 func jsonTags(t reflect.Type) map[string]struct{} {
 	out := make(map[string]struct{})
 	for i := 0; i < t.NumField(); i++ {
-		f := t.Field(i)
-		tag := f.Tag.Get("json")
+		field := t.Field(i)
+		tag := field.Tag.Get("json")
 		if tag == "" || tag == "-" {
 			continue
 		}

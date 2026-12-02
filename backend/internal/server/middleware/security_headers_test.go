@@ -125,11 +125,13 @@ func TestSecurityHeaders(t *testing.T) {
 
 		csp := w.Header().Get("Content-Security-Policy")
 		assert.NotEmpty(t, csp)
-		// Policy is auto-enhanced with nonce and Cloudflare Insights domain
+		// Policy is auto-enhanced with nonce, Cloudflare Insights, and GeeTest domains
 		assert.Contains(t, csp, "default-src 'self'")
 		assert.Contains(t, csp, "'nonce-")
 		assert.Contains(t, csp, CloudflareInsightsDomain)
 		assert.Equal(t, 1, countDirectiveValue(csp, "worker-src", TencentCaptchaWorkerSource))
+		assert.Contains(t, csp, GeeTestDomain)
+		assert.Contains(t, csp, GeeVisitDomain)
 	})
 
 	t.Run("old_custom_policy_dynamically_allows_same_origin_frames", func(t *testing.T) {
@@ -315,6 +317,13 @@ func TestEnhanceCSPPolicy(t *testing.T) {
 
 		assert.Contains(t, enhanced, NonceTemplate)
 		assert.Contains(t, enhanced, CloudflareInsightsDomain)
+		assert.Contains(t, enhanced, "https://*.geetest.com")
+		assert.Contains(t, enhanced, "https://*.geevisit.com")
+		assert.Contains(t, enhanced, "style-src")
+
+		assert.Contains(t, enhanced, "https://*.gsensebot.com")
+		assert.Contains(t, enhanced, "https://dn-staticdown.qbox.me")
+		assert.Equal(t, 1, strings.Count(enhanced, NonceTemplate))
 	})
 
 	t.Run("allows_only_same_origin_plugin_frames", func(t *testing.T) {
@@ -336,17 +345,34 @@ func TestEnhanceCSPPolicy(t *testing.T) {
 		policy := "default-src 'self'; script-src 'self' __CSP_NONCE__"
 		enhanced := enhanceCSPPolicy(policy)
 
-		// Should not duplicate
-		count := strings.Count(enhanced, NonceTemplate)
-		assert.Equal(t, 1, count)
+		assert.True(t, directiveHasValue(enhanced, "script-src", NonceTemplate))
+		assert.Equal(t, 1, strings.Count(enhanced, NonceTemplate))
+	})
+
+	t.Run("adds_geetest_domains_to_related_directives", func(t *testing.T) {
+		policy := "default-src 'self'; script-src 'self'; style-src 'self'; frame-src 'self'; connect-src 'self'; img-src 'self'"
+		enhanced := enhanceCSPPolicy(policy)
+
+		assert.True(t, directiveHasValue(enhanced, "script-src", NonceTemplate))
+		for _, value := range []string{GeeTestDomain, GeeVisitDomain, GeeTestStaticDomain} {
+			assert.True(t, directiveHasValue(enhanced, "style-src", value), "style-src should contain %s", value)
+		}
+		for _, value := range []string{GeeTestDomain, GeeVisitDomain, GSenseBotDomain} {
+			assert.True(t, directiveHasValue(enhanced, "connect-src", value), "connect-src should contain %s", value)
+		}
+		for _, value := range []string{GeeTestDomain, GeeVisitDomain, GSenseBotDomain, GeeTestStaticDomain} {
+			assert.True(t, directiveHasValue(enhanced, "img-src", value), "img-src should contain %s", value)
+		}
+		for _, value := range []string{GeeTestDomain, GeeVisitDomain} {
+			assert.True(t, directiveHasValue(enhanced, "frame-src", value), "frame-src should contain %s", value)
+		}
 	})
 
 	t.Run("does_not_duplicate_cloudflare_domain", func(t *testing.T) {
-		policy := "default-src 'self'; script-src 'self' https://static.cloudflareinsights.com"
+		policy := "default-src 'self'; script-src 'self' " + CloudflareInsightsDomain
 		enhanced := enhanceCSPPolicy(policy)
 
-		count := strings.Count(enhanced, CloudflareInsightsDomain)
-		assert.Equal(t, 1, count)
+		assert.Equal(t, 1, strings.Count(enhanced, CloudflareInsightsDomain))
 	})
 
 	t.Run("adds_tencent_captcha_domain_for_web_sdk", func(t *testing.T) {
@@ -386,6 +412,32 @@ func TestEnhanceCSPPolicy(t *testing.T) {
 			assert.Equal(t, 1, countDirectiveValue(config.DefaultCSPPolicy, required.directive, required.value),
 				"DefaultCSPPolicy 缺少 %s %s", required.directive, required.value)
 		}
+	})
+
+	t.Run("does_not_duplicate_required_domains", func(t *testing.T) {
+		policy := "default-src 'self'; script-src 'self' __CSP_NONCE__ " + CloudflareInsightsDomain + " " + TurnstileCaptchaDomain + " " + TencentCaptchaDomain + " " + AliyunCaptchaDomain + " " + GeeTestDomain
+		enhanced := enhanceCSPPolicy(policy)
+
+		for _, value := range []string{NonceTemplate, CloudflareInsightsDomain, TurnstileCaptchaDomain, TencentCaptchaDomain, AliyunCaptchaDomain, GeeTestDomain} {
+			assert.Equal(t, 1, countDirectiveValue(enhanced, "script-src", value))
+		}
+	})
+
+	t.Run("adds_all_captcha_provider_domains", func(t *testing.T) {
+		policy := "default-src 'self'; script-src 'self' __CSP_NONCE__"
+		enhanced := enhanceCSPPolicy(policy)
+
+		assert.Equal(t, 1, countDirectiveValue(enhanced, "script-src", TurnstileCaptchaDomain))
+		assert.Equal(t, 1, countDirectiveValue(enhanced, "frame-src", TurnstileCaptchaDomain))
+		assert.Equal(t, 1, countDirectiveValue(enhanced, "script-src", TencentCaptchaDomain))
+		assert.Equal(t, 1, countDirectiveValue(enhanced, "frame-src", TencentCaptchaDomain))
+		assert.Equal(t, 1, countDirectiveValue(enhanced, "style-src", TencentCaptchaStaticDomain))
+		assert.Equal(t, 1, countDirectiveValue(enhanced, "script-src", AliyunCaptchaDomain))
+		assert.Equal(t, 1, countDirectiveValue(enhanced, "style-src", AliyunCaptchaDomain))
+		assert.Equal(t, 1, countDirectiveValue(enhanced, "script-src", GeeTestDomain))
+		assert.Contains(t, config.DefaultCSPPolicy, TencentCaptchaStaticDomain)
+		assert.Contains(t, config.DefaultCSPPolicy, AliyunCaptchaDomain)
+		assert.Contains(t, config.DefaultCSPPolicy, GeeTestDomain)
 	})
 
 	t.Run("handles_policy_without_script_src", func(t *testing.T) {
@@ -451,6 +503,14 @@ func countDirectiveValue(policy, directive, value string) int {
 		return count
 	}
 	return 0
+}
+
+func TestDirectiveHasValue(t *testing.T) {
+	t.Run("checks_value_within_specific_directive_only", func(t *testing.T) {
+		policy := "script-src 'self' https://*.geetest.com; style-src 'self'"
+		assert.True(t, directiveHasValue(policy, "script-src", "https://*.geetest.com"))
+		assert.False(t, directiveHasValue(policy, "style-src", "https://*.geetest.com"))
+	})
 }
 
 func TestAddToDirective(t *testing.T) {

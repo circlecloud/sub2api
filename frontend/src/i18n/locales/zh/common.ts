@@ -265,6 +265,7 @@ export default {
     captchaLoading: '正在加载验证码…',
     captchaClickToVerify: '点击完成人机验证',
     captchaVerifying: '验证中…',
+    captchaNotReady: '验证组件加载中，请稍后重试',
     completeVerification: '请完成验证',
     verifyYourEmail: '验证您的邮箱',
     sessionExpired: '会话已过期',

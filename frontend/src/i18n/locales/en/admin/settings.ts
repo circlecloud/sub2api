@@ -269,17 +269,18 @@ export default {
         provider: 'Provider',
         providerTurnstile: 'Cloudflare Turnstile',
         providerTencent: 'Tencent Captcha',
-        providerAliyun: 'Aliyun Captcha 2.0'
+        providerAliyun: 'Aliyun Captcha 2.0',
+        providerGeetest: 'GeeTest v4'
       },
       tencentCaptcha: {
         title: 'Tencent Captcha',
         description: 'Slider captcha protection for login, registration, and third-party account creation',
         enable: 'Enable Tencent Captcha',
-        enableHint: 'Use Tencent slider captcha in every existing Turnstile flow',
+        enableHint: 'Use Tencent slider captcha in every existing CAPTCHA flow',
         keepExisting: 'Leave empty to keep current value',
         configured: 'Configured. Leave empty to keep it.',
         required: 'Required before enabling.',
-        mutualExclusion: 'Tencent Captcha, Cloudflare Turnstile and Aliyun Captcha are mutually exclusive. Enabling one disables the others.',
+        mutualExclusion: 'CAPTCHA providers are mutually exclusive. Selecting one disables the others.',
         region: 'Service site',
         regionCn: 'Chinese mainland',
         regionIntl: 'International',
@@ -312,6 +313,20 @@ export default {
         regionCn: 'Mainland China',
         regionSgp: 'Singapore',
         regionHint: 'Determines the frontend script region and the server endpoint; must match your captcha instance region'
+      },
+      geetest: {
+        title: 'GeeTest v4',
+        description: 'Bot protection for login, registration, and verification flows',
+        enable: 'Enable GeeTest',
+        enableHint: 'Use GeeTest v4 on public auth pages',
+        captchaId: 'Captcha ID',
+        captchaKey: 'Captcha Key',
+        captchaIdHint: 'Get this from the GeeTest dashboard',
+        geetestDashboard: 'GeeTest Dashboard',
+        captchaKeyHint: 'Server-side signing key (keep this secret)',
+        captchaKeyConfiguredHint: 'Captcha key configured. Leave empty to keep the current value.',
+        popupOnSubmit: 'Popup on submit',
+        popupOnSubmitHint: 'When enabled, login/register/reset actions will open the GeeTest popup first and continue submission after verification.'
       },
       apiKeyAcl: {
         title: 'API Key IP Access Control',

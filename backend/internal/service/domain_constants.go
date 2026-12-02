@@ -244,6 +244,46 @@ const (
 	SettingKeyLoginAgreementUpdatedAt             = "login_agreement_updated_at"       // 条款更新日期（展示用）
 	SettingKeyLoginAgreementDocuments             = "login_agreement_documents"        // 条款文档列表（JSON，Markdown 内容）
 
+	// OpenAI media backend / object storage 设置
+	SettingKeyOpenAIChatImageObjectStorageConfig     = "openai_chat_image_object_storage_config"     // OpenAI Chat 图片对象存储配置（JSON）
+	SettingKeyOpenAIWebBackendModelMapping           = "openai_web_backend_model_mapping"            // OpenAI Web backend 上游模型映射配置（JSON，canonical）
+	SettingKeyOpenAIWebBackendConfig                 = "openai_web_backend_config"                   // OpenAI Web backend 通用配置（JSON，canonical）
+	SettingKeyOpenAIImageBackendModelMapping         = "openai_image_backend_model_mapping"          // OpenAI 生图 backend 上游模型映射配置（JSON，legacy）
+	SettingKeyOpenAIImageBackendModelMappingConfig   = "openai_image_backend_model_mapping_config"   // OpenAI 生图 backend 上游模型映射配置（JSON，legacy compatibility）
+	SettingKeyOpenAIImageBackendConfig               = "openai_image_backend_config"                 // OpenAI 生图 backend 通用配置（JSON，legacy）
+	SettingKeyOpenAIImageResponsesModelMappingConfig = "openai_image_responses_model_mapping_config" // OpenAI 生图 responses 上游顶层模型映射配置（JSON）
+
+	// FireFly 原生匿名链路设置
+	SettingKeyFireFlyBaseURL                              = "firefly_base_url"
+	SettingKeyFireFlyIMSTokenURL                          = "firefly_ims_token_url"
+	SettingKeyFireFlyClientID                             = "firefly_client_id"
+	SettingKeyFireFlyOrigin                               = "firefly_origin"
+	SettingKeyFireFlyReferer                              = "firefly_referer"
+	SettingKeyFireFlyUserAgent                            = "firefly_user_agent"
+	SettingKeyFireFlyTokenScope                           = "firefly_token_scope"
+	SettingKeyFireFlyFeatureAuthProfileURL                = "firefly_feature_auth_profile_url"
+	SettingKeyFireFlyIMSValidateTokenURL                  = "firefly_ims_validate_token_url"
+	SettingKeyFireFlyGeneratePath                         = "firefly_generate_path"
+	SettingKeyFireFlyUploadImagePath                      = "firefly_upload_image_path"
+	SettingKeyFireFlyPollAttempts                         = "firefly_poll_attempts"
+	SettingKeyFireFlyPollIntervalSeconds                  = "firefly_poll_interval_seconds"
+	SettingKeyFireFlyDeviceTTLSeconds                     = "firefly_device_ttl_seconds"
+	SettingKeyFireFlyDefaultModelID                       = "firefly_default_model_id"
+	SettingKeyFireFlyDefaultModelVersion                  = "firefly_default_model_version"
+	SettingKeyFireFlyModelMappings                        = "firefly_model_mappings"
+	SettingKeyFireFlyModelIDs                             = "firefly_model_ids"
+	SettingKeyFireFlySessionPoolMode                      = "firefly_session_pool_mode"
+	SettingKeyFireFlySessionWarmPoolEnabled               = "firefly_session_warm_pool_enabled"
+	SettingKeyFireFlySessionWarmPoolTargetReady           = "firefly_session_warm_pool_target_ready"
+	SettingKeyFireFlySessionWarmPoolLowWatermark          = "firefly_session_warm_pool_low_watermark"
+	SettingKeyFireFlySessionWarmPoolPerProxyTarget        = "firefly_session_warm_pool_per_proxy_target"
+	SettingKeyFireFlySessionWarmPoolRefillBatchSize       = "firefly_session_warm_pool_refill_batch_size"
+	SettingKeyFireFlySessionWarmPoolRefillIntervalSeconds = "firefly_session_warm_pool_refill_interval_seconds"
+	SettingKeyFireFlySessionWarmPoolProxyCooldownSeconds  = "firefly_session_warm_pool_proxy_cooldown_seconds"
+	SettingKeyFireFly429SessionSwitches                   = "firefly_429_session_switches"
+	SettingKeyFireFlyReferenceDownloadRetries             = "firefly_reference_download_retries"
+	SettingKeyFireFlyResultDownloadRetries                = "firefly_result_download_retries"
+
 	// 邮件服务设置
 	SettingKeySMTPHost     = "smtp_host"      // SMTP服务器地址
 	SettingKeySMTPPort     = "smtp_port"      // SMTP端口
@@ -266,7 +306,7 @@ const (
 	SettingKeyTencentCaptchaCloudSecretKey = "tencent_captcha_cloud_secret_key"
 	SettingKeyTencentCaptchaRegion         = "tencent_captcha_region" // 站点："cn"|"intl"，决定前端 SDK 脚本与服务端接入点
 
-	// 阿里云验证码 2.0 设置（与 Turnstile、腾讯天御互斥，同一时间仅可启用一家）
+	// 阿里云验证码 2.0 设置（与 Turnstile、腾讯天御、GeeTest 互斥，同一时间仅可启用一家）
 	SettingKeyAliyunCaptchaEnabled         = "aliyun_captcha_enabled"           // 是否启用阿里云验证码
 	SettingKeyAliyunCaptchaAccessKeyID     = "aliyun_captcha_access_key_id"     // 阿里云 AccessKey ID
 	SettingKeyAliyunCaptchaAccessKeySecret = "aliyun_captcha_access_key_secret" // 阿里云 AccessKey Secret
@@ -278,6 +318,12 @@ const (
 	SettingKeyAPIKeyACLTrustForwardedIP = "api_key_acl_trust_forwarded_ip" // API Key IP 白/黑名单是否信任转发 IP
 	SettingKeyForwardedClientIPHeaders  = "forwarded_client_ip_headers"    // 自定义 CDN 客户端 IP 请求头（JSON 数组）
 	settingKeyForwardedClientIPModeV2   = "forwarded_client_ip_mode_v2_migrated"
+
+	// GeeTest 设置
+	SettingKeyGeetestEnabled       = "geetest_enabled"         // 是否启用 GeeTest 验证
+	SettingKeyGeetestCaptchaID     = "geetest_captcha_id"      // GeeTest captcha ID
+	SettingKeyGeetestCaptchaKey    = "geetest_captcha_key"     // GeeTest captcha Key
+	SettingKeyGeetestPopupOnSubmit = "geetest_popup_on_submit" // 点击提交时弹出 GeeTest 验证框
 
 	// TOTP 双因素认证设置
 	SettingKeyTotpEnabled    = "totp_enabled"    // 是否启用 TOTP 2FA 功能
@@ -735,6 +781,50 @@ const (
 
 	// Web Search Emulation
 	SettingKeyWebSearchEmulationConfig = "web_search_emulation_config" // JSON 配置
+	// SettingKeyEnableOpenAIStreamRectifier 是否启用 OpenAI 流式整流器（默认 true）
+	SettingKeyEnableOpenAIStreamRectifier               = "enable_openai_stream_rectifier"
+	SettingKeyEnableOpenAIStreamResponseHeaderRectifier = "enable_openai_stream_response_header_rectifier"
+	SettingKeyEnableOpenAIStreamFirstTokenRectifier     = "enable_openai_stream_first_token_rectifier"
+	// SettingKeyEnableOpenAIStreamRectifierAdaptive 是否启用 OpenAI 流式动态整流器（默认 false）
+	SettingKeyEnableOpenAIStreamRectifierAdaptive = "enable_openai_stream_rectifier_adaptive"
+	// SettingKeyOpenAIStreamRectifierAdaptiveConfig OpenAI 流式动态整流器配置（JSON）
+	SettingKeyOpenAIStreamRectifierAdaptiveConfig = "openai_stream_rectifier_adaptive_config"
+	// SettingKeyOpenAIStreamResponseHeaderRectifierTimeouts OpenAI 流式响应头整流超时数组（JSON 数组，单位秒）
+	SettingKeyOpenAIStreamResponseHeaderRectifierTimeouts = "openai_stream_response_header_rectifier_timeouts"
+	// SettingKeyOpenAIStreamFirstTokenRectifierTimeouts OpenAI 流式首 token 整流超时数组（JSON 数组，单位秒）
+	SettingKeyOpenAIStreamFirstTokenRectifierTimeouts = "openai_stream_first_token_rectifier_timeouts"
+	// SettingKeyOpenAIUsageProbeMethod OpenAI OAuth 用量探测方式（responses|wham）
+	// SettingKeyOpenAIImageStreamKeepaliveEnabled 是否向 OpenAI 生图 SSE 下游发送 comment 心跳
+	SettingKeyOpenAIImageStreamKeepaliveEnabled = "openai_image_stream_keepalive_enabled"
+	// SettingKeyOpenAIImageStreamKeepaliveIntervalSeconds OpenAI 生图 SSE comment 心跳间隔（秒）
+	SettingKeyOpenAIImageStreamKeepaliveIntervalSeconds = "openai_image_stream_keepalive_interval_seconds"
+	// SettingKeyOpenAILoginImageRequestCooldownSeconds OpenAI Login 生图账号请求后临时冷却秒数（0=关闭）
+	SettingKeyOpenAILoginImageRequestCooldownSeconds = "openai_login_image_request_cooldown_seconds"
+	// OpenAI OAuth 模型列表设置
+	SettingKeyOpenAIFreeModelIDs = "openai_free_model_ids" // OpenAI OAuth Free 账号允许使用的模型 ID 列表（JSON array）
+	SettingKeyOpenAIPaidModelIDs = "openai_paid_model_ids" // OpenAI OAuth Paid/未知账号允许使用的模型 ID 列表（JSON array）
+
+	// OpenAI 预热池设置
+	SettingKeyOpenAIWarmPoolEnabled                      = "openai_warm_pool_enabled"
+	SettingKeyOpenAIWarmPoolBucketTargetSize             = "openai_warm_pool_bucket_target_size"
+	SettingKeyOpenAIWarmPoolBucketRefillBelow            = "openai_warm_pool_bucket_refill_below"
+	SettingKeyOpenAIWarmPoolBucketSyncFillMin            = "openai_warm_pool_bucket_sync_fill_min"
+	SettingKeyOpenAIWarmPoolBucketEntryTTLSeconds        = "openai_warm_pool_bucket_entry_ttl_seconds"
+	SettingKeyOpenAIWarmPoolBucketRefillCooldownSeconds  = "openai_warm_pool_bucket_refill_cooldown_seconds"
+	SettingKeyOpenAIWarmPoolBucketRefillIntervalSeconds  = "openai_warm_pool_bucket_refill_interval_seconds"
+	SettingKeyOpenAIWarmPoolGlobalTargetSize             = "openai_warm_pool_global_target_size"
+	SettingKeyOpenAIWarmPoolGlobalRefillBelow            = "openai_warm_pool_global_refill_below"
+	SettingKeyOpenAIWarmPoolGlobalEntryTTLSeconds        = "openai_warm_pool_global_entry_ttl_seconds"
+	SettingKeyOpenAIWarmPoolGlobalRefillCooldownSeconds  = "openai_warm_pool_global_refill_cooldown_seconds"
+	SettingKeyOpenAIWarmPoolGlobalRefillIntervalSeconds  = "openai_warm_pool_global_refill_interval_seconds"
+	SettingKeyOpenAIWarmPoolNetworkErrorPoolSize         = "openai_warm_pool_network_error_pool_size"
+	SettingKeyOpenAIWarmPoolNetworkErrorEntryTTLSeconds  = "openai_warm_pool_network_error_entry_ttl_seconds"
+	SettingKeyOpenAIWarmPoolProbeMaxCandidates           = "openai_warm_pool_probe_max_candidates"
+	SettingKeyOpenAIWarmPoolProbeConcurrency             = "openai_warm_pool_probe_concurrency"
+	SettingKeyOpenAIWarmPoolProbeTimeoutSeconds          = "openai_warm_pool_probe_timeout_seconds"
+	SettingKeyOpenAIWarmPoolProbeFailureCooldownSeconds  = "openai_warm_pool_probe_failure_cooldown_seconds"
+	SettingKeyOpenAIWarmPoolStartupGroupIDs              = "openai_warm_pool_startup_group_ids"
+	SettingKeyOpenAIWarmPoolReleaseInactiveStartupGroups = "openai_warm_pool_release_inactive_startup_groups"
 )
 
 // SettingKeyDefaultPlatformQuotas —— 系统全局：每用户 × 平台日/周/月 USD 上限（JSON）。
