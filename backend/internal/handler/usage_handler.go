@@ -46,27 +46,32 @@ type userGroupStat struct {
 
 // UsageHandler handles usage-related requests
 type UsageHandler struct {
-	usageService   *service.UsageService
-	apiKeyService  *service.APIKeyService
-	opsService     *service.OpsService
-	settingService *service.SettingService
-	channelService *service.ChannelService
+	usageService         *service.UsageService
+	usageActivityService *service.UsageActivityService
+	apiKeyService        *service.APIKeyService
+	opsService           *service.OpsService
+	settingService       *service.SettingService
+	channelService       *service.ChannelService
+	billingService       *service.BillingService
 }
 
 // NewUsageHandler creates a new UsageHandler
 func NewUsageHandler(
 	usageService *service.UsageService,
+	usageActivityService *service.UsageActivityService,
 	apiKeyService *service.APIKeyService,
 	opsService *service.OpsService,
 	settingService *service.SettingService,
 	channelService *service.ChannelService,
 ) *UsageHandler {
 	return &UsageHandler{
-		usageService:   usageService,
-		apiKeyService:  apiKeyService,
-		opsService:     opsService,
-		settingService: settingService,
-		channelService: channelService,
+		usageService:         usageService,
+		usageActivityService: usageActivityService,
+		apiKeyService:        apiKeyService,
+		opsService:           opsService,
+		settingService:       settingService,
+		channelService:       channelService,
+		billingService:       billingService,
 	}
 }
 
@@ -482,6 +487,38 @@ func apiKeyDailyUsageRange(days int, userTZ string) (time.Time, time.Time) {
 	startTime := timezone.StartOfDayInUserLocation(now.AddDate(0, 0, -(days-1)), userTZ)
 	endTime := timezone.StartOfDayInUserLocation(now.AddDate(0, 0, 1), userTZ)
 	return startTime, endTime
+}
+
+// DashboardActivity handles the current user's fixed 365-day activity grid.
+// GET /api/v1/usage/dashboard/activity
+func (h *UsageHandler) DashboardActivity(c *gin.Context) {
+	subject, ok := middleware2.GetAuthSubjectFromContext(c)
+	if !ok {
+		response.Unauthorized(c, "User not authenticated")
+		return
+	}
+	if h.usageActivityService == nil {
+		response.InternalError(c, "Usage activity service not available")
+		return
+	}
+
+	timezoneName := strings.TrimSpace(c.Query("timezone"))
+	if timezoneName != "" {
+		if timezoneName == "Local" {
+			response.BadRequest(c, "Invalid timezone")
+			return
+		}
+		if _, err := time.LoadLocation(timezoneName); err != nil {
+			response.BadRequest(c, "Invalid timezone")
+			return
+		}
+	}
+	activity, err := h.usageActivityService.GetDashboardActivity(c.Request.Context(), subject.UserID, timezoneName)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, activity)
 }
 
 // DashboardStats handles getting user dashboard statistics
