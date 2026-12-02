@@ -1,6 +1,7 @@
 package proxyutil
 
 import (
+	"crypto/md5"
 	"net/http"
 	"net/url"
 	"testing"
@@ -62,6 +63,107 @@ func TestConfigureTransportProxy_SOCKS5H(t *testing.T) {
 	assert.NotNil(t, transport.DialContext, "SOCKS5H proxy should set DialContext")
 }
 
+func TestConfigureTransportProxy_ShadowsocksRC4MD5URL(t *testing.T) {
+	transport := &http.Transport{}
+	proxyURL, _ := url.Parse("ss://RC4-MD5:password@proxy.example.com:1080")
+
+	err := ConfigureTransportProxy(transport, proxyURL)
+
+	require.NoError(t, err)
+	assert.Nil(t, transport.Proxy)
+	assert.NotNil(t, transport.DialContext)
+}
+
+func TestNewShadowsocksDialer_PasswordWhitespace(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		password string
+		valid    bool
+	}{
+		{name: "plain", password: "password", valid: true},
+		{name: "leading", password: " \tpassword", valid: true},
+		{name: "trailing", password: "password\r\n ", valid: true},
+		{name: "surrounding", password: " \tp@ss:/?#word\r\n ", valid: true},
+		{name: "unicode", password: "\u2003password\u2003", valid: true},
+		{name: "empty"},
+		{name: "whitespace", password: " \t\r\n "},
+		{name: "unicode_whitespace", password: "\u2003"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u := &url.URL{Scheme: "ss", Host: "proxy.example.com:8388", User: url.UserPassword("aes-128-gcm", tc.password)}
+			proxyURL, err := url.Parse(u.String())
+			require.NoError(t, err)
+
+			dialer, err := newShadowsocksDialer(proxyURL)
+			if !tc.valid {
+				require.ErrorContains(t, err, "requires method, password, and host")
+				require.Nil(t, dialer)
+				return
+			}
+			require.NoError(t, err)
+			ciph, ok := dialer.cipher.(*shadowsocksAEADCipher)
+			require.True(t, ok)
+			// AES-128 uses the first MD5 block of the exact password as its key.
+			key := md5.Sum([]byte(tc.password))
+			assert.Equal(t, key[:], ciph.key)
+		})
+	}
+}
+
+func TestConfigureTransportProxy_Shadowsocks2022URLRejected(t *testing.T) {
+	for _, raw := range []string{
+		"ss2022://2022-blake3-aes-128-gcm:password@proxy.example.com:1080",
+		"ss://2022-blake3-aes-128-gcm:password@proxy.example.com:1080",
+	} {
+		transport := &http.Transport{}
+		proxyURL, _ := url.Parse(raw)
+
+		err := ConfigureTransportProxy(transport, proxyURL)
+
+		require.Error(t, err)
+		assert.Nil(t, transport.Proxy)
+		assert.Nil(t, transport.DialContext)
+	}
+}
+
+func TestConfigureTransportProxy_Shadowsocks(t *testing.T) {
+	methods := []string{
+		"AEAD_AES_128_GCM",
+		"AEAD_AES_192_GCM",
+		"AEAD_AES_256_GCM",
+		"AEAD_CHACHA20_POLY1305",
+		"AEAD_XCHACHA20_POLY1305",
+		"chacha20-ietf-poly1305",
+		"xchacha20-ietf-poly1305",
+		"aes-128-gcm",
+		"aes-192-gcm",
+		"aes-256-gcm",
+		"AES-128-CFB",
+		"AES-192-CFB",
+		"AES-256-CFB",
+		"AES-128-CTR",
+		"AES-192-CTR",
+		"AES-256-CTR",
+		"CHACHA20-IETF",
+		"XCHACHA20",
+		"CHACHA20",
+		"RC4-MD5",
+		"NONE",
+	}
+	for _, method := range methods {
+		t.Run(method, func(t *testing.T) {
+			transport := &http.Transport{}
+			proxyURL, _ := url.Parse("ss://" + method + ":pass@ss.example.com:8388")
+
+			err := ConfigureTransportProxy(transport, proxyURL)
+
+			require.NoError(t, err)
+			assert.Nil(t, transport.Proxy, "Shadowsocks proxy should not set Proxy")
+			assert.NotNil(t, transport.DialContext, "Shadowsocks proxy should set DialContext")
+		})
+	}
+}
+
 func TestConfigureTransportProxy_CaseInsensitive(t *testing.T) {
 	testCases := []struct {
 		scheme   string
@@ -75,6 +177,7 @@ func TestConfigureTransportProxy_CaseInsensitive(t *testing.T) {
 		{"Socks5://socks.example.com:1080", false},
 		{"SOCKS5H://socks.example.com:1080", false},
 		{"Socks5h://socks.example.com:1080", false},
+		{"SS://aes-256-gcm:pass@ss.example.com:8388", false},
 	}
 
 	for _, tc := range testCases {

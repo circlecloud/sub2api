@@ -4,6 +4,7 @@
 //   - HTTP/HTTPS: 通过 Transport.Proxy 设置
 //   - SOCKS5: 通过 Transport.DialContext 设置（客户端本地解析 DNS）
 //   - SOCKS5H: 通过 Transport.DialContext 设置（代理端远程解析 DNS，推荐）
+//   - Shadowsocks(ss): 通过 Transport.DialContext 设置
 //
 // 注意：proxyurl.Parse() 会自动将 socks5:// 升级为 socks5h://，
 // 确保 DNS 也由代理端解析，防止 DNS 泄漏。
@@ -79,6 +80,18 @@ func ConfigureTransportProxy(transport *http.Transport, proxyURL *url.URL) error
 			}
 		}
 		return nil
+
+	case "ss":
+		dialContext, err := newShadowsocksDialContext(proxyURL)
+		if err != nil {
+			return fmt.Errorf("create shadowsocks dialer: %w", err)
+		}
+		transport.Proxy = nil
+		transport.DialContext = dialContext
+		return nil
+
+	case "ss2022":
+		return fmt.Errorf("unsupported proxy scheme: ss2022 (Shadowsocks 2022 is not implemented)")
 
 	default:
 		return fmt.Errorf("unsupported proxy scheme: %s", scheme)

@@ -57,6 +57,33 @@ func TestParse_有效HTTPS代理(t *testing.T) {
 	}
 }
 
+func TestParse_有效Shadowsocks代理(t *testing.T) {
+	raw := "ss://RC4-MD5:password@proxy.example.com:1080"
+	trimmed, parsed, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("有效 Shadowsocks 代理应成功: %v", err)
+	}
+	if trimmed != raw {
+		t.Errorf("trimmed 不匹配: got %q", trimmed)
+	}
+	if parsed == nil || strings.ToLower(parsed.Scheme) != "ss" {
+		t.Fatalf("Scheme 应保持 ss: %#v", parsed)
+	}
+}
+
+func TestParse_SS2022未实现时拒绝(t *testing.T) {
+	cases := []string{
+		"ss2022://2022-blake3-aes-128-gcm:password@proxy.example.com:1080",
+		"ss://2022-blake3-aes-128-gcm:password@proxy.example.com:1080",
+	}
+	for _, raw := range cases {
+		_, _, err := Parse(raw)
+		if err == nil {
+			t.Fatalf("ss2022 应 fail-closed 拒绝: %s", raw)
+		}
+	}
+}
+
 func TestParse_有效SOCKS5代理_自动升级为SOCKS5H(t *testing.T) {
 	trimmed, parsed, err := Parse("socks5://127.0.0.1:1080")
 	if err != nil {
