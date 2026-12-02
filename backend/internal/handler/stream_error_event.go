@@ -14,8 +14,11 @@ import (
 
 // responsesFailedError 对齐 OpenAI Responses 协议 error 子对象。
 type responsesFailedError struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
+	Type     string `json:"type,omitempty"`
+	Code     string `json:"code"`
+	Message  string `json:"message"`
+	Reason   string `json:"reason,omitempty"`
+	Metadata gin.H  `json:"metadata,omitempty"`
 }
 
 // responsesFailedBody 对齐 apicompat.makeResponsesCompletedEvent 输出的 response 子对象字段集。
@@ -30,6 +33,7 @@ type responsesFailedBody struct {
 	Status    string               `json:"status"`
 	Output    []any                `json:"output"`
 	Error     responsesFailedError `json:"error"`
+	Usage     map[string]any       `json:"usage,omitempty"`
 }
 
 // responsesFailedEvent 是写入 SSE data 行的顶层结构。

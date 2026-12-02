@@ -80,6 +80,69 @@ func TestUserRepository_RemoveGroupFromAllowedGroups_RemovesAllOccurrences(t *te
 	require.NotContains(t, u2After.AllowedGroups, targetGroup.ID)
 }
 
+func TestGroupRepository_DeleteCascade_RemovesDeletedGroupFromAPIKeyRoutes(t *testing.T) {
+	ctx := context.Background()
+	entClient := testEntClient(t)
+
+	targetGroup := mustCreateGroup(t, entClient, &service.Group{Name: uniqueTestValue(t, "delete-route-target")})
+	otherGroup := mustCreateGroup(t, entClient, &service.Group{Name: uniqueTestValue(t, "delete-route-other")})
+
+	groupRepo := NewGroupRepository(entClient, integrationDB)
+	apiKeyRepo := NewAPIKeyRepository(entClient, integrationDB)
+	routeRepo := NewAPIKeyGroupRouteRepository(integrationDB, groupRepo)
+
+	u := mustCreateUser(t, entClient, &service.User{
+		Email:         uniqueTestValue(t, "cascade-route-user") + "@example.com",
+		PasswordHash:  "test-password-hash",
+		Role:          service.RoleUser,
+		Status:        service.StatusActive,
+		Concurrency:   5,
+		AllowedGroups: []int64{targetGroup.ID, otherGroup.ID},
+	})
+
+	fallbackKey := &service.APIKey{
+		UserID:  u.ID,
+		Key:     uniqueTestValue(t, "sk-test-delete-route-fallback"),
+		Name:    "route fallback key",
+		GroupID: &targetGroup.ID,
+		Status:  service.StatusActive,
+	}
+	require.NoError(t, apiKeyRepo.Create(ctx, fallbackKey))
+	require.NoError(t, routeRepo.EnableByAPIKeyID(ctx, fallbackKey.ID, []int64{targetGroup.ID, otherGroup.ID}))
+
+	emptyKey := &service.APIKey{
+		UserID:  u.ID,
+		Key:     uniqueTestValue(t, "sk-test-delete-route-empty"),
+		Name:    "route empty key",
+		GroupID: &targetGroup.ID,
+		Status:  service.StatusActive,
+	}
+	require.NoError(t, apiKeyRepo.Create(ctx, emptyKey))
+	require.NoError(t, routeRepo.EnableByAPIKeyID(ctx, emptyKey.ID, []int64{targetGroup.ID}))
+
+	_, err := groupRepo.DeleteCascade(ctx, targetGroup.ID)
+	require.NoError(t, err)
+
+	fallbackRoute, err := routeRepo.GetByAPIKeyID(ctx, fallbackKey.ID)
+	require.NoError(t, err)
+	require.NotNil(t, fallbackRoute)
+	require.Equal(t, []int64{otherGroup.ID}, fallbackRoute.GroupIDs)
+	require.Len(t, fallbackRoute.Groups, 1)
+	require.Equal(t, otherGroup.ID, fallbackRoute.Groups[0].ID)
+
+	fallbackKeyAfter, err := apiKeyRepo.GetByID(ctx, fallbackKey.ID)
+	require.NoError(t, err)
+	require.NotNil(t, fallbackKeyAfter.GroupID)
+	require.Equal(t, otherGroup.ID, *fallbackKeyAfter.GroupID)
+
+	emptyRoute, err := routeRepo.GetByAPIKeyID(ctx, emptyKey.ID)
+	require.NoError(t, err)
+	require.Nil(t, emptyRoute)
+	emptyKeyAfter, err := apiKeyRepo.GetByID(ctx, emptyKey.ID)
+	require.NoError(t, err)
+	require.Nil(t, emptyKeyAfter.GroupID)
+}
+
 func TestGroupRepository_DeleteCascade_PreservesApiKeyGroupID(t *testing.T) {
 	ctx := context.Background()
 	tx := testEntTx(t)

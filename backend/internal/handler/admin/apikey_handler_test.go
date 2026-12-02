@@ -144,6 +144,7 @@ func TestAdminAPIKeyHandler_UpdateGroup_MultiGroupRouting(t *testing.T) {
 	require.NotNil(t, resp.Data.APIKey.GroupRoute)
 	require.Equal(t, []int64{2, 3}, resp.Data.APIKey.GroupRoute.GroupIDs)
 }
+
 func TestAdminAPIKeyHandler_ResetRateLimitUsage(t *testing.T) {
 	svc := newStubAdminService()
 	now := time.Now()
@@ -263,6 +264,6 @@ type failingUpdateGroupService struct {
 	err error
 }
 
-func (f *failingUpdateGroupService) AdminUpdateAPIKeyGroupID(_ context.Context, _ int64, _ *int64) (*service.AdminUpdateAPIKeyGroupIDResult, error) {
+func (f *failingUpdateGroupService) AdminUpdateAPIKeyGroupID(_ context.Context, _ int64, _ *int64, _ *bool, _ *[]int64) (*service.AdminUpdateAPIKeyGroupIDResult, error) {
 	return nil, f.err
 }

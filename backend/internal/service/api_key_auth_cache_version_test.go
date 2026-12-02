@@ -1,6 +1,11 @@
 package service
 
-import "testing"
+import (
+	"encoding/json"
+	"testing"
+
+	"github.com/Wei-Shaw/sub2api/internal/domain"
+)
 
 func TestAPIKeyService_RejectsV10AuthSnapshotWithoutModelAllowlist(t *testing.T) {
 	groupID := int64(9)
@@ -57,5 +62,56 @@ func TestAPIKeyService_RejectsV15AuthSnapshotWithoutReasoningEffortPolicy(t *tes
 	}
 	if apiKey != nil {
 		t.Fatalf("expected no API key from stale snapshot, got %#v", apiKey)
+	}
+}
+func TestAPIKeyService_RejectsV16AuthSnapshotsMissingCombinedSchema(t *testing.T) {
+	tests := []struct {
+		name     string
+		cacheKey string
+		snapshot *APIKeyAuthSnapshot
+	}{
+		{
+			name:     "reasoning policy without multi-group routing",
+			cacheKey: "k-v16-reasoning-only",
+			snapshot: &APIKeyAuthSnapshot{
+				Version: 16,
+				Group: &APIKeyAuthGroupSnapshot{
+					MaxReasoningEffort: "medium",
+					ReasoningEffortMappings: []ReasoningEffortMapping{
+						{From: "high", To: "medium"},
+					},
+				},
+			},
+		},
+		{
+			name:     "multi-group routing without reasoning policy",
+			cacheKey: "k-v16-routing-only",
+			snapshot: &APIKeyAuthSnapshot{
+				Version: 16,
+				GroupRoute: &APIKeyAuthGroupRouteSnapshot{
+					GroupIDs: []int64{7, 9},
+					Groups: []APIKeyAuthGroupSnapshot{
+						{ID: 7},
+						{ID: 9},
+					},
+				},
+			},
+		},
+	}
+
+	svc := &APIKeyService{}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			apiKey, ok, err := svc.applyAuthCacheEntry(tt.cacheKey, &APIKeyAuthCacheEntry{Snapshot: tt.snapshot})
+			if err != nil {
+				t.Fatalf("expected stale snapshot to be ignored without error, got %v", err)
+			}
+			if ok {
+				t.Fatal("expected incompatible v16 auth snapshot to be rejected by v20 schema")
+			}
+			if apiKey != nil {
+				t.Fatalf("expected no API key from stale snapshot, got %#v", apiKey)
+			}
+		})
 	}
 }

@@ -282,6 +282,9 @@ func (s *APIKeyService) loadAuthCacheEntry(ctx context.Context, key, cacheKey st
 		return nil, fmt.Errorf("get api key: %w", err)
 	}
 	apiKey.Key = key
+	if err := s.hydrateGroupRoute(ctx, apiKey); err != nil {
+		return nil, err
+	}
 	snapshot := s.snapshotFromAPIKey(ctx, apiKey)
 	if snapshot == nil {
 		return nil, fmt.Errorf("get api key: %w", ErrAPIKeyNotFound)
@@ -331,6 +334,107 @@ func (s *APIKeyService) applyAuthCacheEntry(key string, entry *APIKeyAuthCacheEn
 	return s.snapshotToAPIKey(key, entry.Snapshot), true, nil
 }
 
+func routeGroupIDsForRPMOverrides(apiKey *APIKey) []int64 {
+	if apiKey == nil || apiKey.GroupRoute == nil {
+		return nil
+	}
+	if len(apiKey.GroupRoute.GroupIDs) > 0 {
+		return apiKey.GroupRoute.GroupIDs
+	}
+	groupIDs := make([]int64, 0, len(apiKey.GroupRoute.Groups))
+	for _, group := range apiKey.GroupRoute.Groups {
+		if group != nil {
+			groupIDs = append(groupIDs, group.ID)
+		}
+	}
+	return groupIDs
+}
+
+
+func groupFromAuthSnapshot(snapshot *APIKeyAuthGroupSnapshot) *Group {
+	if snapshot == nil {
+		return nil
+	}
+	concurrency := snapshot.SubscriptionConcurrency
+	imageTokenBillingEnabled := snapshot.ImageTokenBillingEnabled
+	actualCostMultiplier := cloneFloat64Ptr(snapshot.SubscriptionActualCostMultiplier)
+	resetType := snapshot.SubscriptionResetType
+	switch resetType {
+	case domain.SubscriptionResetTypeCalendar, domain.SubscriptionResetTypePurchase:
+	default:
+		resetType = domain.SubscriptionResetTypeRequest
+	}
+	return &Group{
+		ID:               snapshot.ID,
+		Name:             snapshot.Name,
+		Platform:         snapshot.Platform,
+		IsExclusive:      snapshot.IsExclusive,
+		Status:           snapshot.Status,
+		Hydrated:         true,
+		SubscriptionType: snapshot.SubscriptionType,
+		Extra: domain.GroupExtra{ImageTokenBillingEnabled: &imageTokenBillingEnabled, Subscription: &domain.GroupSubscriptionExtra{
+			ResetType:            resetType,
+			Concurrency:          &concurrency,
+			ActualCostMultiplier: actualCostMultiplier,
+			UsableGroupIDs:       append([]int64(nil), snapshot.SubscriptionUsableGroupIDs...),
+		}},
+		SubscriptionConcurrency:         snapshot.SubscriptionConcurrency,
+		RateMultiplier:                  snapshot.RateMultiplier,
+		DailyLimitUSD:                   snapshot.DailyLimitUSD,
+		WeeklyLimitUSD:                  snapshot.WeeklyLimitUSD,
+		MonthlyLimitUSD:                 snapshot.MonthlyLimitUSD,
+		AllowImageGeneration:            snapshot.AllowImageGeneration,
+		AllowBatchImageGeneration:       snapshot.AllowBatchImageGeneration,
+		ImageCountBilling:               snapshot.ImageCountBilling,
+		ImageRateIndependent:            snapshot.ImageRateIndependent,
+		ImageRateMultiplier:             snapshot.ImageRateMultiplier,
+		ImagePrice1K:                    snapshot.ImagePrice1K,
+		ImagePrice2K:                    snapshot.ImagePrice2K,
+		ImagePrice4K:                    snapshot.ImagePrice4K,
+		VideoRateIndependent:            snapshot.VideoRateIndependent,
+		VideoRateMultiplier:             snapshot.VideoRateMultiplier,
+		VideoPrice480P:                  snapshot.VideoPrice480P,
+		VideoPrice720P:                  snapshot.VideoPrice720P,
+		VideoPrice1080P:                 snapshot.VideoPrice1080P,
+		VideoModelPrices:                NormalizeVideoModelPrices(snapshot.VideoModelPrices),
+		WebSearchPricePerCall:           snapshot.WebSearchPricePerCall,
+		SearchPricePer1k:                snapshot.SearchPricePer1k,
+		AudioRealtimePricePerMin:        snapshot.AudioRealtimePricePerMin,
+		AudioTTSPricePerMillionChars:    snapshot.AudioTTSPricePerMillionChars,
+		AudioSTTPricePerHour:            snapshot.AudioSTTPricePerHour,
+		LongContextPricingEnabled:       snapshot.LongContextPricingEnabled,
+		ModelPricing:                    snapshot.ModelPricing,
+		ClaudeCodeOnly:                  snapshot.ClaudeCodeOnly,
+		FallbackGroupID:                 snapshot.FallbackGroupID,
+		FallbackGroupIDOnInvalidRequest: snapshot.FallbackGroupIDOnInvalidRequest,
+		ModelRouting:                    snapshot.ModelRouting,
+		ModelRoutingEnabled:             snapshot.ModelRoutingEnabled,
+		MCPXMLInject:                    snapshot.MCPXMLInject,
+		SupportedModelScopes:            snapshot.SupportedModelScopes,
+		AllowMessagesDispatch:           snapshot.AllowMessagesDispatch,
+		AllowLive:                       snapshot.AllowLive,
+		ForceOpenAIFast:                 snapshot.ForceOpenAIFast,
+		ForceOpenAIUltrafast:            snapshot.ForceOpenAIUltrafast,
+		FreeOpenAIFast:                  snapshot.FreeOpenAIFast,
+		DefaultMappedModel:              snapshot.DefaultMappedModel,
+		MessagesDispatchModelConfig:     snapshot.MessagesDispatchModelConfig,
+		ModelAllowlist:                  snapshot.ModelAllowlist,
+		CodexModelsManifestConfig:       snapshot.CodexModelsManifestConfig,
+		RPMLimit:                        snapshot.RPMLimit,
+		MaxReasoningEffort:              snapshot.MaxReasoningEffort,
+		MaxReasoningEffortOverLimit:     snapshot.MaxReasoningEffortOverLimit,
+		ReasoningEffortMappings:         snapshot.ReasoningEffortMappings,
+		PeakRateEnabled:                 snapshot.PeakRateEnabled,
+		PeakStart:                       snapshot.PeakStart,
+		PeakEnd:                         snapshot.PeakEnd,
+		PeakRateMultiplier:              snapshot.PeakRateMultiplier,
+		ProfitControlEnabled:            snapshot.ProfitControlEnabled,
+		ProfitMinMargin:                 snapshot.ProfitMinMargin,
+		ProfitSafetyBuffer:              snapshot.ProfitSafetyBuffer,
+		RequirePrivacySet:               snapshot.RequirePrivacySet,
+	}
+}
+
 func (s *APIKeyService) snapshotFromAPIKey(ctx context.Context, apiKey *APIKey) *APIKeyAuthSnapshot {
 	if apiKey == nil || apiKey.User == nil {
 		return nil
@@ -370,75 +474,50 @@ func (s *APIKeyService) snapshotFromAPIKey(ctx context.Context, apiKey *APIKey) 
 	}
 
 	// 填充 (user, group) RPM override —— snapshot 构建时查一次 DB，后续请求零 DB 往返。
-	if apiKey.GroupID != nil && *apiKey.GroupID > 0 && s.userGroupRateRepo != nil {
-		override, err := s.userGroupRateRepo.GetRPMOverrideByUserAndGroup(ctx, apiKey.UserID, *apiKey.GroupID)
-		if err == nil {
-			snapshot.User.UserGroupRPMOverride = override
-			snapshot.User.UserGroupRPMOverrideGroupID = *apiKey.GroupID
+	// 多分组路由需要按实际命中的 group 使用 override，不能复用 api_keys.group_id 的快照值。
+	if s.userGroupRateRepo != nil {
+		if apiKey.GroupID != nil && *apiKey.GroupID > 0 {
+			override, err := s.userGroupRateRepo.GetRPMOverrideByUserAndGroup(ctx, apiKey.UserID, *apiKey.GroupID)
+			if err == nil {
+				snapshot.User.UserGroupRPMOverride = override
+				snapshot.User.UserGroupRPMOverrideGroupID = *apiKey.GroupID
+			}
+			// 查询失败时不记录分组，checkRPM 会回退到 DB 查询。
 		}
-		// 查询失败时不记录分组，checkRPM 会回退到 DB 查询
+		for _, groupID := range routeGroupIDsForRPMOverrides(apiKey) {
+			override, err := s.userGroupRateRepo.GetRPMOverrideByUserAndGroup(ctx, apiKey.UserID, groupID)
+			if err == nil {
+				if snapshot.UserGroupRPMOverrides == nil {
+					snapshot.UserGroupRPMOverrides = make(map[int64]*int)
+				}
+				// 存在且为 nil 表示确认无 override；缺少键表示未查询或查询失败。
+				snapshot.UserGroupRPMOverrides[groupID] = override
+			}
+		}
 	}
 	if apiKey.Group != nil {
-		snapshot.Group = &APIKeyAuthGroupSnapshot{
-			ID:                              apiKey.Group.ID,
-			Name:                            apiKey.Group.Name,
-			Platform:                        apiKey.Group.Platform,
-			IsExclusive:                     apiKey.Group.IsExclusive,
-			Status:                          apiKey.Group.Status,
-			SubscriptionType:                apiKey.Group.SubscriptionType,
-			RateMultiplier:                  apiKey.Group.RateMultiplier,
-			DailyLimitUSD:                   apiKey.Group.DailyLimitUSD,
-			WeeklyLimitUSD:                  apiKey.Group.WeeklyLimitUSD,
-			MonthlyLimitUSD:                 apiKey.Group.MonthlyLimitUSD,
-			AllowImageGeneration:            apiKey.Group.AllowImageGeneration,
-			AllowBatchImageGeneration:       apiKey.Group.AllowBatchImageGeneration,
-			ImageCountBilling:               apiKey.Group.ImageCountBilling,
-			ImageRateIndependent:            apiKey.Group.ImageRateIndependent,
-			ImageRateMultiplier:             apiKey.Group.ImageRateMultiplier,
-			ImagePrice1K:                    apiKey.Group.ImagePrice1K,
-			ImagePrice2K:                    apiKey.Group.ImagePrice2K,
-			ImagePrice4K:                    apiKey.Group.ImagePrice4K,
-			VideoRateIndependent:            apiKey.Group.VideoRateIndependent,
-			VideoRateMultiplier:             apiKey.Group.VideoRateMultiplier,
-			VideoPrice480P:                  apiKey.Group.VideoPrice480P,
-			VideoPrice720P:                  apiKey.Group.VideoPrice720P,
-			VideoPrice1080P:                 apiKey.Group.VideoPrice1080P,
-			VideoModelPrices:                NormalizeVideoModelPrices(apiKey.Group.VideoModelPrices),
-			WebSearchPricePerCall:           apiKey.Group.WebSearchPricePerCall,
-			SearchPricePer1k:                apiKey.Group.SearchPricePer1k,
-			AudioRealtimePricePerMin:        apiKey.Group.AudioRealtimePricePerMin,
-			AudioTTSPricePerMillionChars:    apiKey.Group.AudioTTSPricePerMillionChars,
-			AudioSTTPricePerHour:            apiKey.Group.AudioSTTPricePerHour,
-			LongContextPricingEnabled:       apiKey.Group.LongContextPricingEnabled,
-			ModelPricing:                    apiKey.Group.ModelPricing,
-			ClaudeCodeOnly:                  apiKey.Group.ClaudeCodeOnly,
-			FallbackGroupID:                 apiKey.Group.FallbackGroupID,
-			FallbackGroupIDOnInvalidRequest: apiKey.Group.FallbackGroupIDOnInvalidRequest,
-			ModelRouting:                    apiKey.Group.ModelRouting,
-			ModelRoutingEnabled:             apiKey.Group.ModelRoutingEnabled,
-			MCPXMLInject:                    apiKey.Group.MCPXMLInject,
-			SupportedModelScopes:            apiKey.Group.SupportedModelScopes,
-			AllowMessagesDispatch:           apiKey.Group.AllowMessagesDispatch,
-			AllowLive:                       apiKey.Group.AllowLive,
-			ForceOpenAIFast:                 apiKey.Group.ForceOpenAIFast,
-			ForceOpenAIUltrafast:            apiKey.Group.ForceOpenAIUltrafast,
-			FreeOpenAIFast:                  apiKey.Group.FreeOpenAIFast,
-			DefaultMappedModel:              apiKey.Group.DefaultMappedModel,
-			MessagesDispatchModelConfig:     apiKey.Group.MessagesDispatchModelConfig,
-			ModelAllowlist:                  apiKey.Group.ModelAllowlist,
-			CodexModelsManifestConfig:       apiKey.Group.CodexModelsManifestConfig,
-			RPMLimit:                        apiKey.Group.RPMLimit,
-			MaxReasoningEffort:              apiKey.Group.MaxReasoningEffort,
-			MaxReasoningEffortOverLimit:     apiKey.Group.MaxReasoningEffortOverLimit,
-			ReasoningEffortMappings:         apiKey.Group.ReasoningEffortMappings,
-			PeakRateEnabled:                 apiKey.Group.PeakRateEnabled,
-			PeakStart:                       apiKey.Group.PeakStart,
-			PeakEnd:                         apiKey.Group.PeakEnd,
-			PeakRateMultiplier:              apiKey.Group.PeakRateMultiplier,
-			ProfitControlEnabled:            apiKey.Group.ProfitControlEnabled,
-			ProfitMinMargin:                 apiKey.Group.ProfitMinMargin,
-			ProfitSafetyBuffer:              apiKey.Group.ProfitSafetyBuffer,
-			RequirePrivacySet:               apiKey.Group.RequirePrivacySet,
+		group := groupSnapshotFromGroup(apiKey.Group)
+		snapshot.Group = &group
+	}
+	if apiKey.GroupRoute != nil {
+		snapshot.GroupRoute = &APIKeyAuthGroupRouteSnapshot{
+			GroupIDs: append([]int64(nil), apiKey.GroupRoute.GroupIDs...),
+		}
+		if len(snapshot.GroupRoute.GroupIDs) == 0 && len(apiKey.GroupRoute.Groups) > 0 {
+			snapshot.GroupRoute.GroupIDs = make([]int64, 0, len(apiKey.GroupRoute.Groups))
+			for _, group := range apiKey.GroupRoute.Groups {
+				if group != nil {
+					snapshot.GroupRoute.GroupIDs = append(snapshot.GroupRoute.GroupIDs, group.ID)
+				}
+			}
+		}
+		if len(apiKey.GroupRoute.Groups) > 0 {
+			snapshot.GroupRoute.Groups = make([]APIKeyAuthGroupSnapshot, 0, len(apiKey.GroupRoute.Groups))
+			for _, group := range apiKey.GroupRoute.Groups {
+				if group != nil {
+					snapshot.GroupRoute.Groups = append(snapshot.GroupRoute.Groups, groupSnapshotFromGroup(group))
+				}
+			}
 		}
 	}
 	return snapshot
@@ -484,69 +563,35 @@ func (s *APIKeyService) snapshotToAPIKey(key string, snapshot *APIKeyAuthSnapsho
 		},
 	}
 	if snapshot.Group != nil {
-		apiKey.Group = &Group{
-			ID:                              snapshot.Group.ID,
-			Name:                            snapshot.Group.Name,
-			Platform:                        snapshot.Group.Platform,
-			IsExclusive:                     snapshot.Group.IsExclusive,
-			Status:                          snapshot.Group.Status,
-			Hydrated:                        true,
-			SubscriptionType:                snapshot.Group.SubscriptionType,
-			RateMultiplier:                  snapshot.Group.RateMultiplier,
-			DailyLimitUSD:                   snapshot.Group.DailyLimitUSD,
-			WeeklyLimitUSD:                  snapshot.Group.WeeklyLimitUSD,
-			MonthlyLimitUSD:                 snapshot.Group.MonthlyLimitUSD,
-			AllowImageGeneration:            snapshot.Group.AllowImageGeneration,
-			AllowBatchImageGeneration:       snapshot.Group.AllowBatchImageGeneration,
-			ImageCountBilling:               snapshot.Group.ImageCountBilling,
-			ImageRateIndependent:            snapshot.Group.ImageRateIndependent,
-			ImageRateMultiplier:             snapshot.Group.ImageRateMultiplier,
-			ImagePrice1K:                    snapshot.Group.ImagePrice1K,
-			ImagePrice2K:                    snapshot.Group.ImagePrice2K,
-			ImagePrice4K:                    snapshot.Group.ImagePrice4K,
-			VideoRateIndependent:            snapshot.Group.VideoRateIndependent,
-			VideoRateMultiplier:             snapshot.Group.VideoRateMultiplier,
-			VideoPrice480P:                  snapshot.Group.VideoPrice480P,
-			VideoPrice720P:                  snapshot.Group.VideoPrice720P,
-			VideoPrice1080P:                 snapshot.Group.VideoPrice1080P,
-			VideoModelPrices:                NormalizeVideoModelPrices(snapshot.Group.VideoModelPrices),
-			WebSearchPricePerCall:           snapshot.Group.WebSearchPricePerCall,
-			SearchPricePer1k:                snapshot.Group.SearchPricePer1k,
-			AudioRealtimePricePerMin:        snapshot.Group.AudioRealtimePricePerMin,
-			AudioTTSPricePerMillionChars:    snapshot.Group.AudioTTSPricePerMillionChars,
-			AudioSTTPricePerHour:            snapshot.Group.AudioSTTPricePerHour,
-			LongContextPricingEnabled:       snapshot.Group.LongContextPricingEnabled,
-			ModelPricing:                    snapshot.Group.ModelPricing,
-			ClaudeCodeOnly:                  snapshot.Group.ClaudeCodeOnly,
-			FallbackGroupID:                 snapshot.Group.FallbackGroupID,
-			FallbackGroupIDOnInvalidRequest: snapshot.Group.FallbackGroupIDOnInvalidRequest,
-			ModelRouting:                    snapshot.Group.ModelRouting,
-			ModelRoutingEnabled:             snapshot.Group.ModelRoutingEnabled,
-			MCPXMLInject:                    snapshot.Group.MCPXMLInject,
-			SupportedModelScopes:            snapshot.Group.SupportedModelScopes,
-			AllowMessagesDispatch:           snapshot.Group.AllowMessagesDispatch,
-			AllowLive:                       snapshot.Group.AllowLive,
-			ForceOpenAIFast:                 snapshot.Group.ForceOpenAIFast,
-			ForceOpenAIUltrafast:            snapshot.Group.ForceOpenAIUltrafast,
-			FreeOpenAIFast:                  snapshot.Group.FreeOpenAIFast,
-			DefaultMappedModel:              snapshot.Group.DefaultMappedModel,
-			MessagesDispatchModelConfig:     snapshot.Group.MessagesDispatchModelConfig,
-			ModelAllowlist:                  snapshot.Group.ModelAllowlist,
-			CodexModelsManifestConfig:       snapshot.Group.CodexModelsManifestConfig,
-			RPMLimit:                        snapshot.Group.RPMLimit,
-			MaxReasoningEffort:              snapshot.Group.MaxReasoningEffort,
-			MaxReasoningEffortOverLimit:     snapshot.Group.MaxReasoningEffortOverLimit,
-			ReasoningEffortMappings:         snapshot.Group.ReasoningEffortMappings,
-			PeakRateEnabled:                 snapshot.Group.PeakRateEnabled,
-			PeakStart:                       snapshot.Group.PeakStart,
-			PeakEnd:                         snapshot.Group.PeakEnd,
-			PeakRateMultiplier:              snapshot.Group.PeakRateMultiplier,
-			ProfitControlEnabled:            snapshot.Group.ProfitControlEnabled,
-			ProfitMinMargin:                 snapshot.Group.ProfitMinMargin,
-			ProfitSafetyBuffer:              snapshot.Group.ProfitSafetyBuffer,
-			RequirePrivacySet:               snapshot.Group.RequirePrivacySet,
+		apiKey.Group = groupFromAuthSnapshot(snapshot.Group)
+	}
+	if snapshot.GroupRoute != nil {
+		apiKey.GroupRoute = &APIKeyGroupRoute{
+			APIKeyID:              apiKey.ID,
+			GroupIDs:              append([]int64(nil), snapshot.GroupRoute.GroupIDs...),
+			UserGroupRPMOverrides: snapshot.UserGroupRPMOverrides,
+		}
+		if len(snapshot.GroupRoute.Groups) > 0 {
+			apiKey.GroupRoute.Groups = make([]*Group, 0, len(snapshot.GroupRoute.Groups))
+			for i := range snapshot.GroupRoute.Groups {
+				apiKey.GroupRoute.Groups = append(apiKey.GroupRoute.Groups, groupFromAuthSnapshot(&snapshot.GroupRoute.Groups[i]))
+			}
 		}
 	}
+
+	SetAPIKeyUserGroupRPMOverride(apiKey, int64Value(apiKey.GroupID))
 	s.compileAPIKeyIPRules(apiKey)
 	return apiKey
+}
+func SetAPIKeyUserGroupRPMOverride(apiKey *APIKey, groupID int64) {
+	if apiKey == nil || apiKey.User == nil || groupID <= 0 || apiKey.GroupRoute == nil {
+		return
+	}
+	if override, ok := apiKey.GroupRoute.UserGroupRPMOverrides[groupID]; ok {
+		apiKey.User.UserGroupRPMOverride = override
+		apiKey.User.UserGroupRPMOverrideGroupID = groupID
+		return
+	}
+	apiKey.User.UserGroupRPMOverride = nil
+	apiKey.User.UserGroupRPMOverrideGroupID = 0
 }

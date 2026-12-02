@@ -34,6 +34,20 @@ func ResolvedTargetPlatformFromContext(ctx context.Context) (string, bool) {
 	return platform, true
 }
 
+// ClearCompositeRouteContext masks any composite resolution inherited from an
+// earlier route-group candidate. Route selection can switch groups after the
+// composite middleware has already run, so retaining the old target platform or
+// upstream model would dispatch the request through the wrong provider.
+func ClearCompositeRouteContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return nil
+	}
+	ctx = context.WithValue(ctx, ctxkey.ResolvedTargetPlatform, "")
+	ctx = context.WithValue(ctx, ctxkey.ResolvedUpstreamModel, "")
+	ctx = context.WithValue(ctx, ctxkey.RequestedPublicModel, "")
+	return context.WithValue(ctx, ctxkey.CompositeRouteSource, "")
+}
+
 func WithCompositeRouteDecision(ctx context.Context, decision CompositeRouteDecision) context.Context {
 	if ctx == nil || !decision.Matched {
 		return ctx

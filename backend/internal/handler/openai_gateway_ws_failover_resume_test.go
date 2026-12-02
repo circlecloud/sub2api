@@ -1,9 +1,24 @@
 package handler
 
 import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	coderws "github.com/coder/websocket"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 func TestOpenAIWSNextAttemptMessageUsesCurrentTurnPayload(t *testing.T) {
@@ -277,4 +292,98 @@ func TestOpenAIResponsesWebSocket_LaterTurnWaitPlanInvalidReselectsAccount(t *te
 	require.Equal(t, 3, keyAdmissionCache.rpmCalls)
 	require.Equal(t, 2, keyAdmissionCache.rpmAdmitted)
 	require.Empty(t, keyAdmissionCache.active)
+}
+
+func TestOpenAIResponsesWebSocket_BillingGroupMigrationUsesCurrentTurnContext(t *testing.T) {
+	const (
+		boundFirstPayload    = `{"type":"response.create","model":"gpt-5.4","stream":true,"previous_response_id":"resp_external_bound","input":[{"type":"function_call_output","call_id":"call_external","output":"first"}]}`
+		independentPayload   = `{"type":"response.create","model":"gpt-5.4","stream":true,"input":[{"role":"user","content":"independent"}]}`
+		reconstructedPayload = `{"type":"response.create","model":"gpt-5.4","stream":true,"previous_response_id":"resp_ws_9901_1","input":[{"type":"function_call","call_id":"call_rebuilt","name":"inspect","arguments":"{}"},{"type":"function_call_output","call_id":"call_rebuilt","output":"rebuilt"}]}`
+		boundToolPayload     = `{"type":"response.create","model":"gpt-5.4","stream":true,"previous_response_id":"resp_ws_9901_1","input":[{"type":"function_call_output","call_id":"call_without_context","output":"bound"}]}`
+	)
+	for _, tc := range []struct {
+		name          string
+		mode          string
+		firstPayload  string
+		secondPayload string
+		keepBound     bool
+	}{
+		{name: "bound_first_turn_then_independent_turn", mode: service.OpenAIWSIngressModeCtxPool, firstPayload: boundFirstPayload, secondPayload: independentPayload},
+		{name: "bound_first_turn_then_self_contained_tool_turn", mode: service.OpenAIWSIngressModeCtxPool, firstPayload: boundFirstPayload, secondPayload: reconstructedPayload},
+		{name: "independent_first_turn_then_bound_tool_turn", mode: service.OpenAIWSIngressModeCtxPool, secondPayload: boundToolPayload, keepBound: true},
+		{name: "bound_first_turn_then_self_contained_tool_turn", mode: service.OpenAIWSIngressModePassthrough, firstPayload: boundFirstPayload, secondPayload: reconstructedPayload},
+		{name: "independent_first_turn_then_bound_tool_turn", mode: service.OpenAIWSIngressModePassthrough, secondPayload: boundToolPayload, keepBound: true},
+	} {
+		t.Run(tc.mode+"/"+tc.name, func(t *testing.T) {
+			got := runOpenAIResponsesWebSocketBillingGroupExhaustionCase(t, openAIResponsesWSBillingGroupExhaustionCase{
+				mode: tc.mode, includeSecond: true, firstPayload: tc.firstPayload, secondPayload: tc.secondPayload,
+				waitFirstBilling: true, keepSecondTurnBound: tc.keepBound,
+			})
+			require.Equal(t, []int64{9901}, got.firstAccountCalls)
+			if tc.keepBound {
+				require.Empty(t, got.secondAccountCalls, "a later turn needs its own reconstruction proof")
+				require.NotContains(t, got.accountAcquires, int64(9902))
+				require.Equal(t, coderws.StatusPolicyViolation, coderws.CloseStatus(got.closeErr))
+				return
+			}
+			require.Equal(t, []int64{9902}, got.secondAccountCalls)
+			require.Contains(t, got.accountAcquires, int64(9902))
+			require.Len(t, got.secondAccountPayloads, 1)
+			require.JSONEq(t, gjson.Get(tc.secondPayload, "input").Raw, gjson.GetBytes(got.secondAccountPayloads[0], "input").Raw, "migration must replay this turn rather than the connection's first frame")
+			require.Empty(t, gjson.GetBytes(got.secondAccountPayloads[0], "previous_response_id").String(), "a migrated turn must use its self-contained input")
+			require.True(t, openAIWSClientEventsContainValue(got.clientEvents, "response.completed", "response.id", "resp_ws_9902_1"))
+			require.NoError(t, got.closeErr)
+		})
+	}
+}
+
+func TestOpenAIResponsesWebSocket_BillingGroupMigrationKeepsCurrentTurnModel(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		mode          string
+		sessionUpdate bool
+	}{
+		{name: "oauth_http_bridge_channel_alias", mode: service.OpenAIWSIngressModeHTTPBridge},
+		{name: "passthrough_session_model_alias", mode: service.OpenAIWSIngressModePassthrough, sessionUpdate: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const initialModel, requestedModel = "entry-alias", "premium-alias"
+			mappings := map[int64]map[string]string{
+				4301: {"entry-alias": "gpt-5.6-terra", "premium-alias": "gpt-6.1-sol"},
+				4302: {"entry-alias": "gpt-5.6-terra", "premium-alias": "gpt-6.1-sol", "gpt-6.1-sol": "gpt-5.6-terra"},
+			}
+			firstPayload := fmt.Sprintf(`{"type":"response.create","model":%q,"stream":true,"input":[{"role":"user","content":"initial"}]}`, initialModel)
+			secondPayload := fmt.Sprintf(`{"type":"response.create","model":%q,"stream":true,"input":[{"role":"user","content":"current"}]}`, requestedModel)
+			sessionModel := ""
+			if tc.sessionUpdate {
+				sessionModel = requestedModel
+				secondPayload = `{"type":"response.create","stream":true,"input":[{"role":"user","content":"current"}]}`
+			}
+			got := runOpenAIResponsesWebSocketBillingGroupExhaustionCase(t, openAIResponsesWSBillingGroupExhaustionCase{
+				mode: tc.mode, includeSecond: true, splitTextModels: true, waitFirstBilling: true,
+				firstPayload: firstPayload, secondPayload: secondPayload, channelMappings: mappings, sessionUpdateModel: sessionModel,
+			})
+			require.Equal(t, []int64{9901}, got.firstAccountCalls)
+			require.Equal(t, []int64{9903}, got.secondAccountCalls, "the paid-only current model must exclude the free account before acquiring its slot")
+			require.NotContains(t, got.accountAcquires, int64(9902))
+			require.Len(t, got.secondAccountPayloads, 1)
+			require.Equal(t, "gpt-6.1-sol", gjson.GetBytes(got.secondAccountPayloads[0], "model").String())
+			require.Equal(t, "current", gjson.GetBytes(got.secondAccountPayloads[0], "input.0.content").String())
+			require.Len(t, got.usageLogs, 2)
+			usage := got.usageLogs[1]
+			require.Equal(t, int64(9903), usage.AccountID)
+			require.NotNil(t, usage.GroupID)
+			require.Equal(t, int64(4302), *usage.GroupID)
+			require.Equal(t, requestedModel, usage.RequestedModel)
+			require.NotNil(t, usage.UpstreamModel)
+			require.Equal(t, "gpt-6.1-sol", *usage.UpstreamModel)
+			require.Len(t, got.billingCommands, 2)
+			command := got.billingCommands[1]
+			require.Equal(t, int64(9903), command.AccountID)
+			require.Equal(t, int64(4302), command.ActualGroupID)
+			require.Equal(t, requestedModel, command.Model)
+			require.InDelta(t, 5, command.ActualCost, 1e-8, "billing must use the current upstream model's price rather than the first model's price")
+			require.NoError(t, got.closeErr)
+		})
+	}
 }

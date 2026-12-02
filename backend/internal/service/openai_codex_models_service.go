@@ -121,6 +121,36 @@ type OpenAIModelsResponse struct {
 	NotModified                  bool
 }
 
+// BuildLocalCodexModelsManifest is used only after discovery reports that no
+// account is available. Explicitly empty inventories remain authoritative.
+func (s *OpenAIGatewayService) BuildLocalCodexModelsManifest(ctx context.Context, group *Group, ifNoneMatch string) (*OpenAIModelsResponse, error) {
+	local := &GatewayService{accountRepo: s.accountRepo, settingService: s.settingService, channelService: s.channelService}
+	models, err := local.GetAvailableModelsWithError(ctx, &group.ID, group.Platform)
+	if err != nil {
+		return nil, err
+	}
+	if models == nil && !local.HasRestrictedChannelModelInventory(ctx, &group.ID, group.Platform) {
+		for _, model := range openai.DefaultModels {
+			models = append(models, model.ID)
+		}
+	}
+	models = FilterCodexModelIDsForGroup(models, group)
+	_, catalog, err := loadCodexGroupCatalogAccounts(ctx, s.accountRepo, group.ID)
+	if err != nil {
+		return nil, err
+	}
+	body, err := buildCodexModelsManifestForAccounts(group.Platform, withoutSIWCDiscoveryModels(models, catalog), catalog, group, nil, false)
+	if err != nil {
+		return nil, err
+	}
+	body, _, err = s.mergeSIWCClientDiscovery(ctx, body, catalog, group)
+	if err != nil {
+		return nil, err
+	}
+	response := &OpenAIModelsResponse{Body: body, ETag: codexModelsManifestBodyETag(body)}
+	return openAIModelsResponseForClient(response, ifNoneMatch), nil
+}
+
 // BuildGroupConfiguredCodexModelsManifest builds a Codex catalog from configured
 // public model names, supplemented by defaults for unmapped OpenAI accounts. The
 // boolean result distinguishes "no explicit configuration" from a configured

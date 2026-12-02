@@ -53,6 +53,15 @@ type AdminUser struct {
 	RestrictPublicGroups bool `json:"restrict_public_groups"`
 }
 
+type APIKeyGroupRoute struct {
+	APIKeyID              int64          `json:"api_key_id"`
+	GroupIDs              []int64        `json:"group_ids"`
+	Groups                []*Group       `json:"groups,omitempty"`
+	UserGroupRPMOverrides map[int64]*int `json:"user_group_rpm_overrides,omitempty"`
+	CreatedAt             *time.Time     `json:"created_at,omitempty"`
+	UpdatedAt             *time.Time     `json:"updated_at,omitempty"`
+}
+
 type APIKey struct {
 	ID          int64      `json:"id"`
 	UserID      int64      `json:"user_id"`
@@ -86,8 +95,10 @@ type APIKey struct {
 	Reset1dAt     *time.Time `json:"reset_1d_at,omitempty"`
 	Reset7dAt     *time.Time `json:"reset_7d_at,omitempty"`
 
-	User  *User  `json:"user,omitempty"`
-	Group *Group `json:"group,omitempty"`
+	User                     *User             `json:"user,omitempty"`
+	Group                    *Group            `json:"group,omitempty"`
+	MultiGroupRoutingEnabled bool              `json:"multi_group_routing_enabled"`
+	GroupRoute               *APIKeyGroupRoute `json:"group_route,omitempty"`
 }
 
 type Group struct {

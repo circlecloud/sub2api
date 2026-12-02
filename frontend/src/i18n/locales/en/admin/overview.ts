@@ -632,6 +632,8 @@ export default {
       apiKeys: 'API Keys',
       userApiKeys: 'User API Keys',
       noApiKeys: 'This user has no API keys',
+      failedToLoadKeyGroups: 'Failed to load the user’s available groups',
+      unbindKeyGroup: 'Unbind groups',
       group: 'Group',
       none: 'None',
       groupChangedSuccess: 'Group updated successfully',

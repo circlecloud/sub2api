@@ -198,6 +198,14 @@ export default {
       "label": "Read all user profiles (including contact details)",
       "category": "Users"
     },
+    "users_dcreate": {
+      "label": "Create regular users",
+      "category": "Users"
+    },
+    "users_dapi_ukeys_dcreate": {
+      "label": "Create and view API keys for users (returns plaintext keys; sensitive)",
+      "category": "Users"
+    },
     "users_dbalance_dread": {
       "label": "Read all user balances and transaction history",
       "category": "Finance"
@@ -244,6 +252,14 @@ export default {
     },
     "payment_dplans_dwrite": {
       "label": "Create, edit, and delete payment plans",
+      "category": "Finance"
+    },
+    "redeem_dread": {
+      "label": "View redeem codes",
+      "category": "Finance"
+    },
+    "redeem_dbalance_dwrite": {
+      "label": "Credit user balances using redeem codes",
       "category": "Finance"
     },
     "subscriptions_dread": {

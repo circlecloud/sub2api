@@ -198,6 +198,14 @@ export default {
       "label": "读取全站用户资料（含联系方式）",
       "category": "用户"
     },
+    "users_dcreate": {
+      "label": "创建普通用户",
+      "category": "用户"
+    },
+    "users_dapi_ukeys_dcreate": {
+      "label": "替用户创建与查看调用 key（返回明文 key，敏感）",
+      "category": "用户"
+    },
     "users_dbalance_dread": {
       "label": "读取全站用户余额及流水",
       "category": "财务"
@@ -244,6 +252,14 @@ export default {
     },
     "payment_dplans_dwrite": {
       "label": "创建、修改和删除支付套餐",
+      "category": "财务"
+    },
+    "redeem_dread": {
+      "label": "查看兑换码",
+      "category": "财务"
+    },
+    "redeem_dbalance_dwrite": {
+      "label": "余额兑换码充值入账",
       "category": "财务"
     },
     "subscriptions_dread": {

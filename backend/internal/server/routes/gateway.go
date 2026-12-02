@@ -361,6 +361,9 @@ func RegisterGatewayRoutes(
 	gemini.Use(opsErrorLogger)
 	gemini.Use(endpointNorm)
 	gemini.Use(middleware.APIKeyAuthWithSubscriptionGoogle(apiKeyService, subscriptionService, cfg))
+	gemini.Use(jsonBodyGuard)
+	gemini.Use(geminiModelsGroupMiddleware(compositeResolver))
+	gemini.Use(geminiCachedContentsGroupMiddleware(h.Gateway))
 	gemini.Use(groupModelAllowlist)
 	gemini.Use(rejectConflictingFields)
 	gemini.Use(compositeGeminiTarget)
@@ -548,6 +551,12 @@ func RegisterGatewayRoutes(
 }
 
 func dispatchCodexModelsGateway(c *gin.Context, openAIHandler, generatedHandler gin.HandlerFunc) {
+	_, candidatesPresent := middleware.GetBillingGroupCandidatesFromContext(c)
+	apiKey, _ := middleware.GetAPIKeyFromContext(c)
+	if candidatesPresent || (apiKey != nil && apiKey.GroupRoute != nil) {
+		generatedHandler(c)
+		return
+	}
 	if getGroupPlatform(c) == service.PlatformOpenAI {
 		openAIHandler(c)
 		return

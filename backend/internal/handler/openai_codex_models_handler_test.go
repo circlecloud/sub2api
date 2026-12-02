@@ -116,6 +116,23 @@ func (u *codexModelsFailoverHTTPUpstream) calls() []int64 {
 	return append([]int64(nil), u.accountIDs...)
 }
 
+func TestCodexModelsNoAccountsUsesLocalCatalog(t *testing.T) {
+	for _, pinned := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pinned=%v", pinned), func(t *testing.T) {
+			h := newPinnedCodexTestHandler(nil, &codexModelsPinnedHTTPUpstream{}, 3)
+			group := &service.Group{ID: 83001, Platform: service.PlatformOpenAI, CodexModelsManifestConfig: service.GroupCodexModelsManifestConfig{Enabled: pinned, AccountIDs: []int64{99}}}
+			first := performCodexModelsRequestForGroup(t, h, group, "")
+			require.Equal(t, http.StatusOK, first.Code, first.Body.String())
+			require.NotEmpty(t, codexHandlerManifestSlugs(t, first))
+			group.ModelAllowlist = service.GroupModelAllowlist{Enabled: true, Models: []string{"absent-model"}}
+			filtered := performCodexModelsRequestForGroup(t, h, group, first.Header().Get("ETag"))
+			require.Equal(t, http.StatusOK, filtered.Code)
+			require.Empty(t, codexHandlerManifestSlugs(t, filtered))
+			require.NotEqual(t, first.Header().Get("ETag"), filtered.Header().Get("ETag"))
+		})
+	}
+}
+
 func TestCodexModelsCanceledRequestDoesNotWriteResponse(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
@@ -850,7 +867,7 @@ func TestCodexModelsPinnedAccountsPartialFailureStillSucceeds(t *testing.T) {
 	require.Equal(t, []string{"model-a"}, codexHandlerManifestSlugs(t, recorder))
 }
 
-func TestCodexModelsPinnedAccountsAllUnavailableReturns503ByDefault(t *testing.T) {
+func TestCodexModelsPinnedAccountsAllUnavailableReturnsLocalModels(t *testing.T) {
 	accounts := []service.Account{
 		newPinnedCodexAccount(2, service.StatusActive, false, false),
 	}
@@ -866,8 +883,12 @@ func TestCodexModelsPinnedAccountsAllUnavailableReturns503ByDefault(t *testing.T
 	}
 
 	recorder := performPinnedCodexModelsRequest(t, handler, group, "")
-	require.Equal(t, http.StatusServiceUnavailable, recorder.Code, recorder.Body.String())
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	require.NotEmpty(t, codexHandlerManifestSlugs(t, recorder))
 	require.Empty(t, upstream.accountIDs())
+	again := performPinnedCodexModelsRequest(t, handler, group, recorder.Header().Get("ETag"))
+	require.Equal(t, http.StatusNotModified, again.Code)
+	require.Empty(t, again.Body.String())
 }
 
 func TestCodexModelsPinnedAccountsAllFailedReturnsUpstreamError(t *testing.T) {

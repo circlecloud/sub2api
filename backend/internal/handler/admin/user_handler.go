@@ -2,10 +2,13 @@ package admin
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"math"
+	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -18,6 +21,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
 	"github.com/gin-gonic/gin"
+	"github.com/gin-gonic/gin/binding"
 )
 
 // UserWithConcurrency wraps AdminUser with current concurrency info
@@ -35,6 +39,14 @@ type UserHandler struct {
 	totpService           *service.TotpService                // 角色提升为管理员的 step-up 门控
 	userService           *service.UserService
 	settingService        *service.SettingService // step-up 功能开关
+	attrService           *service.UserAttributeService
+	apiKeyService         *service.APIKeyService
+}
+
+// SetPlatformDeps 注入创建用户写属性与替用户创建调用 key 所需的服务。
+func (h *UserHandler) SetPlatformDeps(attrService *service.UserAttributeService, apiKeyService *service.APIKeyService) {
+	h.attrService = attrService
+	h.apiKeyService = apiKeyService
 }
 
 // NewUserHandler creates a new admin user handler
@@ -70,6 +82,14 @@ type CreateUserRequest struct {
 	RPMLimit             int      `json:"rpm_limit"`
 	AllowedGroups        []int64  `json:"allowed_groups"`
 	RestrictPublicGroups bool     `json:"restrict_public_groups"`
+	// Attributes 按属性 key 写入用户属性值，与用户在同一事务中创建。
+	Attributes map[string]string `json:"attributes"`
+}
+
+// CreateUserAPIKeyRequest 管理员替指定用户创建调用 key，只接受名称与分组。
+type CreateUserAPIKeyRequest struct {
+	Name    string `json:"name"`
+	GroupID *int64 `json:"group_id"`
 }
 
 // UpdateUserRequest represents admin update user request
@@ -287,9 +307,13 @@ func (h *UserHandler) BindAuthIdentity(c *gin.Context) {
 // Create handles creating a new user
 // POST /api/v1/admin/users
 func (h *UserHandler) Create(c *gin.Context) {
+	principal := adminaccess.FromContext(c.Request.Context())
 	var req CreateUserRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err := c.ShouldBindBodyWith(&req, binding.JSON); err != nil {
 		response.BadRequest(c, "Invalid request: "+err.Error())
+		return
+	}
+	if principal != nil && !validateScopedCreateUserRequest(c, &req) {
 		return
 	}
 
@@ -300,7 +324,12 @@ func (h *UserHandler) Create(c *gin.Context) {
 		}
 	}
 
-	user, err := h.adminService.CreateUser(c.Request.Context(), &service.CreateUserInput{
+	attrInputs, ok := h.resolveCreateUserAttributes(c, req.Attributes)
+	if !ok {
+		return
+	}
+
+	input := &service.CreateUserInput{
 		Email:                req.Email,
 		Password:             req.Password,
 		Username:             req.Username,
@@ -312,13 +341,72 @@ func (h *UserHandler) Create(c *gin.Context) {
 		AllowedGroups:        req.AllowedGroups,
 		RestrictPublicGroups: req.RestrictPublicGroups,
 		ActorAdminID:         getAdminIDFromContext(c),
-	})
+	}
+	var user *service.User
+	var err error
+	if len(attrInputs) == 0 {
+		user, err = h.adminService.CreateUser(c.Request.Context(), input)
+	} else {
+		api, supported := h.adminService.(interface {
+			CreateUserWithAttributes(context.Context, *service.CreateUserInput, func(context.Context, int64) error) (*service.User, error)
+		})
+		if !supported {
+			response.Error(c, http.StatusServiceUnavailable, "用户属性写入服务不可用")
+			return
+		}
+		user, err = api.CreateUserWithAttributes(c.Request.Context(), input, func(txCtx context.Context, userID int64) error {
+			return h.attrService.UpdateUserAttributes(txCtx, userID, attrInputs)
+		})
+	}
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
 
+	if principal != nil {
+		response.Success(c, scopedCreatedUserResponse(user, req.Attributes))
+		return
+	}
 	response.Success(c, dto.UserFromServiceAdmin(user))
+}
+
+// resolveCreateUserAttributes 把属性 key 解析为已启用的属性定义并校验取值；任一不合法时返回 400，不创建用户。
+func (h *UserHandler) resolveCreateUserAttributes(c *gin.Context, attributes map[string]string) ([]service.UpdateUserAttributeInput, bool) {
+	if len(attributes) == 0 {
+		return nil, true
+	}
+	if h.attrService == nil {
+		response.Error(c, http.StatusServiceUnavailable, "用户属性服务不可用")
+		return nil, false
+	}
+	defs, err := h.attrService.ListDefinitions(c.Request.Context(), true)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return nil, false
+	}
+	byKey := make(map[string]int64, len(defs))
+	for i := range defs {
+		byKey[defs[i].Key] = defs[i].ID
+	}
+	keys := make([]string, 0, len(attributes))
+	for key := range attributes {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	inputs := make([]service.UpdateUserAttributeInput, 0, len(keys))
+	for _, key := range keys {
+		id, exists := byKey[key]
+		if !exists {
+			response.BadRequest(c, "用户属性不存在或未启用："+key)
+			return nil, false
+		}
+		inputs = append(inputs, service.UpdateUserAttributeInput{AttributeID: id, Value: attributes[key]})
+	}
+	if err := h.attrService.ValidateUserAttributes(c.Request.Context(), inputs); err != nil {
+		response.ErrorFrom(c, err)
+		return nil, false
+	}
+	return inputs, true
 }
 
 // Update handles updating a user
@@ -449,18 +537,135 @@ func (h *UserHandler) GetUserAPIKeys(c *gin.Context) {
 	page, pageSize := response.ParsePagination(c)
 	sortBy := c.DefaultQuery("sort_by", "created_at")
 	sortOrder := c.DefaultQuery("sort_order", "desc")
+	filters := service.APIKeyListFilters{Name: strings.TrimSpace(c.Query("search"))}
+	if runes := []rune(filters.Name); len(runes) > 100 {
+		filters.Name = string(runes[:100])
+	}
+	principal := adminaccess.RestrictedFromContext(c.Request.Context())
+	if principal != nil {
+		groupIDs, groupErr := h.scopedAPIKeyGroupIDs(c, principal)
+		if groupErr != nil {
+			response.ErrorFrom(c, groupErr)
+			return
+		}
+		filters.GroupIDs = groupIDs
+	}
 
-	keys, total, err := h.adminService.GetUserAPIKeys(c.Request.Context(), userID, page, pageSize, sortBy, sortOrder)
+	keys, total, err := h.adminService.GetUserAPIKeys(c.Request.Context(), userID, page, pageSize, sortBy, sortOrder, filters)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
 
+	if principal != nil {
+		out := make([]gin.H, 0, len(keys))
+		for i := range keys {
+			out = append(out, scopedAdminAPIKeyResponse(dto.APIKeyFromService(&keys[i])))
+		}
+		response.Paginated(c, out, total, page, pageSize)
+		return
+	}
 	out := make([]dto.APIKey, 0, len(keys))
 	for i := range keys {
 		out = append(out, *dto.APIKeyFromService(&keys[i]))
 	}
 	response.Paginated(c, out, total, page, pageSize)
+}
+
+// CreateUserAPIKey 替指定普通用户创建调用 key，必须携带 Idempotency-Key，重放返回同一把 key。
+// POST /api/v1/admin/users/:id/api-keys
+func (h *UserHandler) CreateUserAPIKey(c *gin.Context) {
+	userID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || userID <= 0 {
+		response.BadRequest(c, "Invalid user ID")
+		return
+	}
+	if h.apiKeyService == nil {
+		response.Error(c, http.StatusServiceUnavailable, "调用 key 服务不可用")
+		return
+	}
+	if strings.TrimSpace(c.GetHeader("Idempotency-Key")) == "" {
+		response.BadRequest(c, "Idempotency-Key 请求头必填")
+		return
+	}
+	var req CreateUserAPIKeyRequest
+	decoder := json.NewDecoder(http.MaxBytesReader(c.Writer, c.Request.Body, 4096))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&req); err != nil {
+		response.BadRequest(c, "仅支持提交 name 与 group_id")
+		return
+	}
+	req.Name = strings.TrimSpace(req.Name)
+	if req.Name == "" || len(req.Name) > 100 {
+		response.BadRequest(c, "name 必填且不超过 100 字节")
+		return
+	}
+	if req.GroupID == nil || *req.GroupID <= 0 {
+		response.BadRequest(c, "group_id 必填")
+		return
+	}
+
+	ctx := c.Request.Context()
+	target, err := h.adminService.GetUser(ctx, userID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	if target.Role != service.RoleUser {
+		response.Forbidden(c, "只能为普通用户创建调用 key")
+		return
+	}
+	group, err := h.adminService.GetGroup(ctx, *req.GroupID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	if !group.IsActive() || group.IsExclusive {
+		response.Forbidden(c, "分组必须为启用的公开分组")
+		return
+	}
+	if p := adminaccess.RestrictedFromContext(ctx); p != nil && !p.Policy.AllowsGroupConfig("users.api_keys.create", group.ID, group.Platform) {
+		response.Forbidden(c, "分组不在管理密钥授权范围内")
+		return
+	}
+
+	payload := struct {
+		UserID int64                   `json:"user_id"`
+		Body   CreateUserAPIKeyRequest `json:"body"`
+	}{UserID: userID, Body: req}
+	executeAdminIdempotentJSONWithResponse(c, "admin.users.api_keys.create", payload, service.DefaultWriteIdempotencyTTL(), func(execCtx context.Context) (any, error) {
+		key, execErr := h.apiKeyService.Create(execCtx, userID, service.CreateAPIKeyRequest{Name: req.Name, GroupID: req.GroupID})
+		if execErr != nil {
+			return nil, execErr
+		}
+		return dto.APIKeyFromService(key), nil
+	}, func(data any) any {
+		// 首次执行与缓存重放都经过此处，受限密钥只拿到必要字段。
+		if adminaccess.RestrictedFromContext(c.Request.Context()) == nil {
+			return data
+		}
+		var key dto.APIKey
+		raw, marshalErr := json.Marshal(data)
+		if marshalErr != nil || json.Unmarshal(raw, &key) != nil {
+			return nil
+		}
+		return scopedAdminAPIKeyResponse(&key)
+	})
+}
+
+// scopedAPIKeyGroupIDs 返回分权限 key 规则范围内的分组 ID；结果非 nil，空切片表示无可见分组。
+func (h *UserHandler) scopedAPIKeyGroupIDs(c *gin.Context, p *adminaccess.Principal) ([]int64, error) {
+	groups, err := h.adminService.GetAllGroupsIncludingInactive(c.Request.Context())
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]int64, 0, len(groups))
+	for i := range groups {
+		if p.Policy.AllowsGroupConfig("users.api_keys.create", groups[i].ID, groups[i].Platform) {
+			ids = append(ids, groups[i].ID)
+		}
+	}
+	return ids, nil
 }
 
 // GetUserUsage handles getting user's usage statistics

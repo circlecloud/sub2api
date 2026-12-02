@@ -220,6 +220,7 @@ func (s *apiKeyRepoStubForGroupUpdate) UpdateGroupIDByUserAndGroup(context.Conte
 // groupRepoStubForGroupUpdate implements GroupRepository for AdminUpdateAPIKeyGroupID tests.
 type groupRepoStubForGroupUpdate struct {
 	group          *Group
+	groupsByID     map[int64]*Group
 	getErr         error
 	lastGetByIDArg int64
 }
@@ -229,7 +230,13 @@ func (s *groupRepoStubForGroupUpdate) GetByID(_ context.Context, id int64) (*Gro
 	if s.getErr != nil {
 		return nil, s.getErr
 	}
-	clone := *s.group
+	group := s.group
+	if s.groupsByID != nil {
+		if mapped, ok := s.groupsByID[id]; ok {
+			group = mapped
+		}
+	}
+	clone := *group
 	return &clone, nil
 }
 
@@ -305,7 +312,7 @@ func TestAdminService_AdminUpdateAPIKeyGroupID_KeyNotFound(t *testing.T) {
 	repo := &apiKeyRepoStubForGroupUpdate{getErr: ErrAPIKeyNotFound}
 	svc := &adminServiceImpl{apiKeyRepo: repo}
 
-	_, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 999, int64Ptr(1))
+	_, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 999, int64Ptr(1), nil, nil)
 	require.ErrorIs(t, err, ErrAPIKeyNotFound)
 }
 
@@ -314,7 +321,7 @@ func TestAdminService_AdminUpdateAPIKeyGroupID_NilGroupID_NoOp(t *testing.T) {
 	repo := &apiKeyRepoStubForGroupUpdate{key: existing}
 	svc := &adminServiceImpl{apiKeyRepo: repo}
 
-	got, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 1, nil)
+	got, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 1, nil, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), got.APIKey.ID)
 	// Update should NOT have been called (updated stays nil)
@@ -327,7 +334,7 @@ func TestAdminService_AdminUpdateAPIKeyGroupID_Unbind(t *testing.T) {
 	cache := &authCacheInvalidatorStub{}
 	svc := &adminServiceImpl{apiKeyRepo: repo, authCacheInvalidator: cache}
 
-	got, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 1, int64Ptr(0))
+	got, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 1, int64Ptr(0), nil, nil)
 	require.NoError(t, err)
 	require.Nil(t, got.APIKey.GroupID, "group_id should be nil after unbind")
 	require.Nil(t, got.APIKey.Group, "group object should be nil after unbind")
@@ -343,7 +350,7 @@ func TestAdminService_AdminUpdateAPIKeyGroupID_BindActiveGroup(t *testing.T) {
 	cache := &authCacheInvalidatorStub{}
 	svc := &adminServiceImpl{apiKeyRepo: apiKeyRepo, groupRepo: groupRepo, authCacheInvalidator: cache}
 
-	got, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 1, int64Ptr(10))
+	got, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 1, int64Ptr(10), nil, nil)
 	require.NoError(t, err)
 	require.NotNil(t, got.APIKey.GroupID)
 	require.Equal(t, int64(10), *got.APIKey.GroupID)
@@ -363,7 +370,7 @@ func TestAdminService_AdminUpdateAPIKeyGroupID_SameGroup_Idempotent(t *testing.T
 	cache := &authCacheInvalidatorStub{}
 	svc := &adminServiceImpl{apiKeyRepo: apiKeyRepo, groupRepo: groupRepo, authCacheInvalidator: cache}
 
-	got, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 1, int64Ptr(10))
+	got, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 1, int64Ptr(10), nil, nil)
 	require.NoError(t, err)
 	require.NotNil(t, got.APIKey.GroupID)
 	require.Equal(t, int64(10), *got.APIKey.GroupID)
@@ -378,7 +385,7 @@ func TestAdminService_AdminUpdateAPIKeyGroupID_GroupNotFound(t *testing.T) {
 	groupRepo := &groupRepoStubForGroupUpdate{getErr: ErrGroupNotFound}
 	svc := &adminServiceImpl{apiKeyRepo: apiKeyRepo, groupRepo: groupRepo}
 
-	_, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 1, int64Ptr(99))
+	_, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 1, int64Ptr(99), nil, nil)
 	require.ErrorIs(t, err, ErrGroupNotFound)
 }
 
@@ -388,7 +395,7 @@ func TestAdminService_AdminUpdateAPIKeyGroupID_GroupNotActive(t *testing.T) {
 	groupRepo := &groupRepoStubForGroupUpdate{group: &Group{ID: 5, Status: StatusDisabled}}
 	svc := &adminServiceImpl{apiKeyRepo: apiKeyRepo, groupRepo: groupRepo}
 
-	_, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 1, int64Ptr(5))
+	_, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 1, int64Ptr(5), nil, nil)
 	require.Error(t, err)
 	require.Equal(t, "GROUP_NOT_ACTIVE", infraerrors.Reason(err))
 }
@@ -398,7 +405,7 @@ func TestAdminService_AdminUpdateAPIKeyGroupID_UpdateFails(t *testing.T) {
 	repo := &apiKeyRepoStubForGroupUpdate{key: existing, updateErr: errors.New("db write error")}
 	svc := &adminServiceImpl{apiKeyRepo: repo}
 
-	_, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 1, int64Ptr(0))
+	_, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 1, int64Ptr(0), nil, nil)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "update api key")
 }
@@ -408,7 +415,7 @@ func TestAdminService_AdminUpdateAPIKeyGroupID_NegativeGroupID(t *testing.T) {
 	apiKeyRepo := &apiKeyRepoStubForGroupUpdate{key: existing}
 	svc := &adminServiceImpl{apiKeyRepo: apiKeyRepo}
 
-	_, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 1, int64Ptr(-5))
+	_, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 1, int64Ptr(-5), nil, nil)
 	require.Error(t, err)
 	require.Equal(t, "INVALID_GROUP_ID", infraerrors.Reason(err))
 }
@@ -421,7 +428,7 @@ func TestAdminService_AdminUpdateAPIKeyGroupID_PointerIsolation(t *testing.T) {
 	svc := &adminServiceImpl{apiKeyRepo: apiKeyRepo, groupRepo: groupRepo, authCacheInvalidator: cache}
 
 	inputGID := int64(10)
-	got, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 1, &inputGID)
+	got, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 1, &inputGID, nil, nil)
 	require.NoError(t, err)
 	require.NotNil(t, got.APIKey.GroupID)
 	// Mutating the input pointer must NOT affect the stored value
@@ -437,7 +444,7 @@ func TestAdminService_AdminUpdateAPIKeyGroupID_NilCacheInvalidator(t *testing.T)
 	// authCacheInvalidator is nil – should not panic
 	svc := &adminServiceImpl{apiKeyRepo: apiKeyRepo, groupRepo: groupRepo}
 
-	got, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 1, int64Ptr(7))
+	got, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 1, int64Ptr(7), nil, nil)
 	require.NoError(t, err)
 	require.NotNil(t, got.APIKey.GroupID)
 	require.Equal(t, int64(7), *got.APIKey.GroupID)
@@ -455,7 +462,7 @@ func TestAdminService_AdminUpdateAPIKeyGroupID_ExclusiveGroup_AddsAllowedGroup(t
 	cache := &authCacheInvalidatorStub{}
 	svc := &adminServiceImpl{apiKeyRepo: apiKeyRepo, groupRepo: groupRepo, userRepo: userRepo, authCacheInvalidator: cache}
 
-	got, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 1, int64Ptr(10))
+	got, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 1, int64Ptr(10), nil, nil)
 	require.NoError(t, err)
 	require.NotNil(t, got.APIKey.GroupID)
 	require.Equal(t, int64(10), *got.APIKey.GroupID)
@@ -478,7 +485,7 @@ func TestAdminService_AdminUpdateAPIKeyGroupID_NonExclusiveGroup_NoAllowedGroupU
 	cache := &authCacheInvalidatorStub{}
 	svc := &adminServiceImpl{apiKeyRepo: apiKeyRepo, groupRepo: groupRepo, userRepo: userRepo, authCacheInvalidator: cache}
 
-	got, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 1, int64Ptr(10))
+	got, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 1, int64Ptr(10), nil, nil)
 	require.NoError(t, err)
 	require.NotNil(t, got.APIKey.GroupID)
 	// 非专属分组不触发 AddGroupToAllowedGroups
@@ -495,7 +502,7 @@ func TestAdminService_AdminUpdateAPIKeyGroupID_SubscriptionGroup_Blocked(t *test
 	svc := &adminServiceImpl{apiKeyRepo: apiKeyRepo, groupRepo: groupRepo, userRepo: userRepo, userSubRepo: userSubRepo}
 
 	// 无有效订阅时应拒绝绑定
-	_, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 1, int64Ptr(10))
+	_, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 1, int64Ptr(10), nil, nil)
 	require.Error(t, err)
 	require.Equal(t, "SUBSCRIPTION_REQUIRED", infraerrors.Reason(err))
 	require.True(t, userSubRepo.called)
@@ -511,7 +518,7 @@ func TestAdminService_AdminUpdateAPIKeyGroupID_SubscriptionGroup_RequiresRepo(t 
 	userRepo := &userRepoStubForGroupUpdate{}
 	svc := &adminServiceImpl{apiKeyRepo: apiKeyRepo, groupRepo: groupRepo, userRepo: userRepo}
 
-	_, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 1, int64Ptr(10))
+	_, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 1, int64Ptr(10), nil, nil)
 	require.Error(t, err)
 	require.Equal(t, "SUBSCRIPTION_REPOSITORY_UNAVAILABLE", infraerrors.Reason(err))
 	require.False(t, userRepo.addGroupCalled)
@@ -527,7 +534,7 @@ func TestAdminService_AdminUpdateAPIKeyGroupID_SubscriptionGroup_AllowsActiveSub
 	}
 	svc := &adminServiceImpl{apiKeyRepo: apiKeyRepo, groupRepo: groupRepo, userRepo: userRepo, userSubRepo: userSubRepo}
 
-	got, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 1, int64Ptr(10))
+	got, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 1, int64Ptr(10), nil, nil)
 	require.NoError(t, err)
 	require.True(t, userSubRepo.called)
 	require.NotNil(t, got.APIKey.GroupID)
@@ -543,7 +550,7 @@ func TestAdminService_AdminUpdateAPIKeyGroupID_ExclusiveGroup_AllowedGroupAddFai
 	svc := &adminServiceImpl{apiKeyRepo: apiKeyRepo, groupRepo: groupRepo, userRepo: userRepo}
 
 	// 严格模式：AddGroupToAllowedGroups 失败时，整体操作报错
-	_, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 1, int64Ptr(10))
+	_, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 1, int64Ptr(10), nil, nil)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "add group to user allowed groups")
 	require.True(t, userRepo.addGroupCalled)
@@ -558,10 +565,122 @@ func TestAdminService_AdminUpdateAPIKeyGroupID_Unbind_NoAllowedGroupUpdate(t *te
 	cache := &authCacheInvalidatorStub{}
 	svc := &adminServiceImpl{apiKeyRepo: apiKeyRepo, userRepo: userRepo, authCacheInvalidator: cache}
 
-	got, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 1, int64Ptr(0))
+	got, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 1, int64Ptr(0), nil, nil)
 	require.NoError(t, err)
 	require.Nil(t, got.APIKey.GroupID)
 	// 解绑时不修改 allowed_groups
 	require.False(t, userRepo.addGroupCalled)
 	require.False(t, got.AutoGrantedGroupAccess)
+}
+
+func TestAdminService_AdminUpdateAPIKeyGroupID_MultiGroupRouteAutoGrantsExclusiveGroups(t *testing.T) {
+	existing := &APIKey{ID: 1, UserID: 42, Key: "sk-test"}
+	apiKeyRepo := &apiKeyRepoStubForGroupUpdate{key: existing}
+	groupRepo := &groupRepoStubForGroupUpdate{groupsByID: map[int64]*Group{
+		10: {ID: 10, Name: "Exclusive", Status: StatusActive, IsExclusive: true, SubscriptionType: SubscriptionTypeStandard, Platform: PlatformAnthropic},
+	}}
+	userRepo := &userRepoStubForGroupUpdate{}
+	routeRepo := &apiKeyGroupRouteRepoStubForAdminUpdate{}
+	svc := &adminServiceImpl{apiKeyRepo: apiKeyRepo, groupRepo: groupRepo, userRepo: userRepo, groupRouteRepo: routeRepo}
+	enabled := true
+	ids := []int64{10}
+
+	got, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 1, nil, &enabled, &ids)
+
+	require.NoError(t, err)
+	require.True(t, userRepo.addGroupCalled)
+	require.True(t, got.AutoGrantedGroupAccess)
+	require.Equal(t, int64(10), *got.GrantedGroupID)
+}
+
+func TestAdminService_AdminUpdateAPIKeyGroupID_MultiGroupRouteFailureDoesNotGrantExclusiveAccess(t *testing.T) {
+	existing := &APIKey{ID: 1, UserID: 42, Key: "sk-test"}
+	apiKeyRepo := &apiKeyRepoStubForGroupUpdate{key: existing}
+	groupRepo := &groupRepoStubForGroupUpdate{groupsByID: map[int64]*Group{
+		10: {ID: 10, Name: "Exclusive", Status: StatusActive, IsExclusive: true, SubscriptionType: SubscriptionTypeStandard, Platform: PlatformAnthropic},
+	}}
+	userRepo := &userRepoStubForGroupUpdate{}
+	routeRepo := &apiKeyGroupRouteRepoStubForAdminUpdate{enableErr: errors.New("route write failed")}
+	svc := &adminServiceImpl{apiKeyRepo: apiKeyRepo, groupRepo: groupRepo, userRepo: userRepo, groupRouteRepo: routeRepo}
+	enabled := true
+	ids := []int64{10}
+
+	_, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 1, nil, &enabled, &ids)
+
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "enable api key group route")
+	require.False(t, userRepo.addGroupCalled, "route 持久化失败前不得授予 allowed_groups")
+	require.Nil(t, apiKeyRepo.updated, "route repository should own the atomic route + group_id write")
+}
+
+func TestAdminService_AdminUpdateAPIKeyGroupID_MultiGroupGrantFailureRestoresPreviousRoute(t *testing.T) {
+	existing := &APIKey{ID: 1, UserID: 42, Key: "sk-test", GroupID: int64Ptr(5)}
+	apiKeyRepo := &apiKeyRepoStubForGroupUpdate{key: existing}
+	groupRepo := &groupRepoStubForGroupUpdate{groupsByID: map[int64]*Group{
+		10: {ID: 10, Name: "Exclusive", Status: StatusActive, IsExclusive: true, SubscriptionType: SubscriptionTypeStandard, Platform: PlatformAnthropic},
+	}}
+	userRepo := &userRepoStubForGroupUpdate{addGroupErr: errors.New("grant write failed")}
+	routeRepo := &apiKeyGroupRouteRepoStubForAdminUpdate{currentRoute: &APIKeyGroupRoute{APIKeyID: 1, GroupIDs: []int64{5, 6}}}
+	svc := &adminServiceImpl{apiKeyRepo: apiKeyRepo, groupRepo: groupRepo, userRepo: userRepo, groupRouteRepo: routeRepo}
+	enabled := true
+	ids := []int64{10}
+
+	_, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 1, nil, &enabled, &ids)
+
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "add group to user allowed groups")
+	require.Equal(t, []int64{5, 6}, routeRepo.currentRoute.GroupIDs)
+	require.Nil(t, apiKeyRepo.updated, "route repository owns both the forward write and compensation")
+}
+
+func TestAdminService_AdminUpdateAPIKeyGroupID_ExclusiveAPIKeyUpdateFailureDoesNotGrantAccess(t *testing.T) {
+	existing := &APIKey{ID: 1, UserID: 42, Key: "sk-test"}
+	apiKeyRepo := &apiKeyRepoStubForGroupUpdate{key: existing, updateErr: errors.New("api key write failed")}
+	groupRepo := &groupRepoStubForGroupUpdate{group: &Group{ID: 10, Name: "Exclusive", Status: StatusActive, IsExclusive: true, SubscriptionType: SubscriptionTypeStandard}}
+	userRepo := &userRepoStubForGroupUpdate{}
+	svc := &adminServiceImpl{apiKeyRepo: apiKeyRepo, groupRepo: groupRepo, userRepo: userRepo}
+
+	_, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 1, int64Ptr(10), nil, nil)
+
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "update api key")
+	require.False(t, userRepo.addGroupCalled, "API key 持久化失败前不得授予 allowed_groups")
+}
+
+func TestAdminService_AdminUpdateAPIKeyGroupID_MultiGroupRouteRequiresSubscription(t *testing.T) {
+	existing := &APIKey{ID: 1, UserID: 42, Key: "sk-test"}
+	apiKeyRepo := &apiKeyRepoStubForGroupUpdate{key: existing}
+	groupRepo := &groupRepoStubForGroupUpdate{groupsByID: map[int64]*Group{
+		10: {ID: 10, Name: "Sub", Status: StatusActive, SubscriptionType: SubscriptionTypeSubscription, Platform: PlatformAnthropic},
+	}}
+	userSubRepo := &userSubRepoStubForGroupUpdate{getActiveErr: ErrSubscriptionNotFound}
+	routeRepo := &apiKeyGroupRouteRepoStubForAdminUpdate{}
+	svc := &adminServiceImpl{apiKeyRepo: apiKeyRepo, groupRepo: groupRepo, userSubRepo: userSubRepo, groupRouteRepo: routeRepo}
+	enabled := true
+	ids := []int64{10}
+
+	_, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 1, nil, &enabled, &ids)
+
+	require.Error(t, err)
+	require.Equal(t, "SUBSCRIPTION_REQUIRED", infraerrors.Reason(err))
+	require.Empty(t, routeRepo.enableIDs)
+}
+
+func TestAdminService_AdminUpdateAPIKeyGroupID_DisableMultiGroupRouteFallbackRequiresSubscription(t *testing.T) {
+	existing := &APIKey{ID: 1, UserID: 42, Key: "sk-test", GroupID: int64Ptr(10)}
+	apiKeyRepo := &apiKeyRepoStubForGroupUpdate{key: existing}
+	groupRepo := &groupRepoStubForGroupUpdate{group: &Group{ID: 10, Name: "Sub", Status: StatusActive, SubscriptionType: SubscriptionTypeSubscription, Platform: PlatformAnthropic}}
+	userSubRepo := &userSubRepoStubForGroupUpdate{getActiveErr: ErrSubscriptionNotFound}
+	routeRepo := &apiKeyGroupRouteRepoStubForAdminUpdate{currentRoute: &APIKeyGroupRoute{APIKeyID: 1, GroupIDs: []int64{10, 11}}}
+	svc := &adminServiceImpl{apiKeyRepo: apiKeyRepo, groupRepo: groupRepo, userSubRepo: userSubRepo, groupRouteRepo: routeRepo}
+	disabled := false
+
+	_, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), 1, nil, &disabled, nil)
+
+	require.Error(t, err)
+	require.Equal(t, "SUBSCRIPTION_REQUIRED", infraerrors.Reason(err))
+	require.True(t, userSubRepo.called)
+	require.Equal(t, int64(42), userSubRepo.calledUserID)
+	require.Equal(t, int64(10), userSubRepo.calledGroupID)
+	require.False(t, routeRepo.disableCalled)
 }

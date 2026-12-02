@@ -1,0 +1,69 @@
+package admin
+
+import (
+)
+
+
+func setupGroupMutationRouter(adminSvc *stubAdminService) *gin.Engine {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	handler := NewGroupHandler(adminSvc, nil, nil)
+	router.POST("/api/v1/admin/groups", handler.Create)
+	router.PUT("/api/v1/admin/groups/:id", handler.Update)
+	router.POST("/api/v1/admin/groups/bulk-update", handler.BulkUpdateGroups)
+	return router
+}
+
+func setupGroupBulkUpdateRouter(adminSvc *stubAdminService) *gin.Engine {
+	return setupGroupMutationRouter(adminSvc)
+}
+
+func TestGroupHandlerBulkUpdateGroups_PassesFieldMaskPatch(t *testing.T) {
+	adminSvc := newStubAdminService()
+	router := setupGroupBulkUpdateRouter(adminSvc)
+	body := []byte(`{
+		"group_ids": [1, 2],
+		"field_mask": ["status", "rate_multiplier", "fallback_group_id", "copy_accounts_from_group_ids"],
+		"patch": {
+			"status": "inactive",
+			"rate_multiplier": 1.25,
+			"fallback_group_id": null,
+			"copy_accounts_from_group_ids": [10, 11]
+		}
+	}`)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/groups/bulk-update", bytes.NewReader(body))
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.NotNil(t, adminSvc.lastBulkUpdateGroups)
+	require.Equal(t, []int64{1, 2}, adminSvc.lastBulkUpdateGroups.GroupIDs)
+	require.Equal(t, []string{"status", "rate_multiplier", "fallback_group_id", "copy_accounts_from_group_ids"}, adminSvc.lastBulkUpdateGroups.FieldMask)
+	require.Equal(t, "inactive", adminSvc.lastBulkUpdateGroups.Patch.Status)
+	require.NotNil(t, adminSvc.lastBulkUpdateGroups.Patch.RateMultiplier)
+	require.InDelta(t, 1.25, *adminSvc.lastBulkUpdateGroups.Patch.RateMultiplier, 0.0001)
+	require.Nil(t, adminSvc.lastBulkUpdateGroups.Patch.FallbackGroupID)
+	require.Equal(t, []int64{10, 11}, adminSvc.lastBulkUpdateGroups.Patch.CopyAccountsFromGroupIDs)
+
+	var resp struct {
+		Code int                            `json:"code"`
+		Data service.BulkUpdateGroupsResult `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, 0, resp.Code)
+	require.Equal(t, 2, resp.Data.Success)
+}
+
+func TestGroupHandlerBulkUpdateGroups_RejectsEmptyFieldMask(t *testing.T) {
+	adminSvc := newStubAdminService()
+	router := setupGroupBulkUpdateRouter(adminSvc)
+	body := []byte(`{"group_ids": [1], "field_mask": [], "patch": {"status": "inactive"}}`)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/groups/bulk-update", bytes.NewReader(body))
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	require.Nil(t, adminSvc.lastBulkUpdateGroups)
+}

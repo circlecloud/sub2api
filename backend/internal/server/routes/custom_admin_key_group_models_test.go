@@ -169,7 +169,35 @@ func (r *scopedRouteAllowlistRepository) ScopedAdminUpdateGroupModels(ctx contex
 func TestScopedAdminRegisteredGroupModelsUseUpstreamAllowlistSemantics(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	repo := &scopedRouteAllowlistRepository{}
-	api := service.NewAdminService(nil, nil, repo, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	api := service.NewAdminService(
+		nil,  // cfg
+		nil,  // userRepo
+		repo, // groupRepo
+		nil,  // accountRepo
+		nil,  // proxyRepo
+		nil,  // proxyPoolMemberRepo
+		nil,  // apiKeyRepo
+		nil,  // redeemCodeRepo
+		nil,  // userGroupRateRepo
+		nil,  // groupRouteRepo
+		nil,  // userRPMCache
+		nil,  // billingCacheService
+		nil,  // proxyProber
+		nil,  // proxyLatencyCache
+		nil,  // authCacheInvalidator
+		nil,  // entClient
+		nil,  // settingService
+		nil,  // defaultSubAssigner
+		nil,  // userSubRepo
+		nil,  // privacyClientFactory
+		nil,  // proxyResolver
+		nil,  // runtimeBlocker
+		nil,  // affiliateService
+		nil,  // compositeRouteRepo
+		nil,  // compositeResolver
+		nil,  // channelCacheInvalidator
+		nil,  // userPlatformQuotaRepo
+	)
 	settings := service.NewSettingService(nil, nil)
 	settings.SetScopedAdminKeyRepository(&scopedRouteKeys{})
 	key, _, err := settings.CreateScopedAdminKey(context.Background(), service.ScopedAdminKeyInput{Name: "白名单验证", Enabled: true, Policy: adminaccess.Policy{Rules: []adminaccess.Rule{{Permissions: []string{"groups.models.read", "groups.models.write"}, GroupIDs: []int64{2}, Platforms: []string{service.PlatformOpenAI}}}}}, 9)

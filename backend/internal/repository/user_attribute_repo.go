@@ -213,15 +213,27 @@ func (r *userAttributeValueRepository) UpsertBatch(ctx context.Context, userID i
 		return nil
 	}
 
+	// 调用方已开启事务（如"创建用户并写属性"）时复用该事务，由调用方统一提交或回滚。
+	if existingTx := dbent.TxFromContext(ctx); existingTx != nil {
+		return upsertUserAttributeValues(ctx, existingTx.Client(), userID, inputs)
+	}
+
 	tx, err := r.client.Tx(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if err := upsertUserAttributeValues(ctx, tx.Client(), userID, inputs); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func upsertUserAttributeValues(ctx context.Context, client *dbent.Client, userID int64, inputs []service.UpdateUserAttributeInput) error {
 	for _, input := range inputs {
 		// Use upsert (ON CONFLICT DO UPDATE)
-		err := tx.UserAttributeValue.Create().
+		err := client.UserAttributeValue.Create().
 			SetUserID(userID).
 			SetAttributeID(input.AttributeID).
 			SetValue(input.Value).
@@ -233,8 +245,7 @@ func (r *userAttributeValueRepository) UpsertBatch(ctx context.Context, userID i
 			return err
 		}
 	}
-
-	return tx.Commit()
+	return nil
 }
 
 func (r *userAttributeValueRepository) DeleteByAttributeID(ctx context.Context, attributeID int64) error {

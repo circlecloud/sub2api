@@ -78,6 +78,122 @@ func (b *readTrackingBody) Read(p []byte) (int, error) {
 
 func (b *readTrackingBody) Close() error { return nil }
 
+func TestGroupModelAllowlistMultiGroupAdvancesAndRetainsOriginalCandidates(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, body := range []string{`{"model":"public-alias"}`, `{"model":"public-alias","MODEL":"other-alias"}`} {
+		t.Run(body, func(t *testing.T) {
+			groups := []*service.Group{
+				{ID: 1, Name: "restricted", Status: service.StatusActive, ModelAllowlist: service.GroupModelAllowlist{Enabled: true, Models: []string{"different-model"}}},
+				{ID: 2, Name: "allowed", Status: service.StatusActive},
+				{ID: 3, Name: "later restricted", Status: service.StatusActive, ModelAllowlist: service.GroupModelAllowlist{Enabled: true, Models: []string{"mapped-model"}}},
+			}
+			state := service.NewAPIKeyGroupRouteState(groups)
+			candidates := make([]*service.APIKeyGroupSelection, 0, len(groups))
+			for i, group := range groups {
+				selection := &service.APIKeyGroupSelection{Group: group, SortOrder: i}
+				state.SetSelectionAt(i, selection)
+				candidates = append(candidates, selection)
+			}
+			key := &service.APIKey{Group: groups[0], GroupID: &groups[0].ID}
+			router := gin.New()
+			router.Use(func(c *gin.Context) {
+				c.Set(string(ContextKeyAPIKey), key)
+				c.Set(string(ContextKeyBillingGroupRouteState), state)
+				c.Set(string(ContextKeyBillingGroupCandidates), candidates)
+				c.Set(string(ContextKeyBillingGroupSelection), candidates[0])
+			})
+			router.Use(GroupModelAllowlist())
+			router.POST("/v1/responses", func(c *gin.Context) {
+				selected, _ := GetAPIKeyFromContext(c)
+				require.Equal(t, int64(2), selected.Group.ID)
+				require.NoError(t, ValidateBillingGroupModelAllowlist(c, selected.Group))
+				// A rewritten upstream body cannot bypass the next group's public allowlist.
+				c.Request.Body = io.NopCloser(strings.NewReader(`{"model":"mapped-model"}`))
+				require.ErrorIs(t, ValidateBillingGroupModelAllowlist(c, groups[2]), service.ErrGroupModelNotSupported)
+				model, captured := GetBillingGroupRequestModel(c)
+				require.True(t, captured)
+				if strings.Contains(body, "MODEL") {
+					require.Empty(t, model)
+				} else {
+					require.Equal(t, "public-alias", model)
+				}
+				c.Status(http.StatusNoContent)
+			})
+			w := doJSON(t, router, http.MethodPost, "/v1/responses", body)
+			require.Equal(t, http.StatusNoContent, w.Code)
+			require.Len(t, state.PublicFailures(), 1)
+			require.Equal(t, "不支持当前模型", state.PublicFailures()[0].Message)
+			require.Empty(t, state.Failures())
+		})
+	}
+}
+
+func TestGroupModelAllowlistBoundRequestsRetainSelectedGroup(t *testing.T) {
+	for _, tc := range []struct{ method, route, path, body string }{
+		{http.MethodGet, "/v1beta/cachedContents/:cacheID", "/v1beta/cachedContents/cache-id?model=public-alias", ""},
+		{http.MethodGet, "/v1/live/:call_id", "/v1/live/call-id?model=public-alias", ""},
+		{http.MethodPost, "/v1beta/models/*modelAction", "/v1beta/models/public-alias:generateContent", `{"cachedContent":"cachedContents/cache-id","contents":[]}`},
+		{http.MethodPost, "/v1beta/models/*modelAction", "/v1beta/models/public-alias:countTokens", `{"generateContentRequest":{"cachedContent":"cachedContents/cache-id","contents":[]}}`},
+		{http.MethodPost, "/v1beta/models/*modelAction", "/v1beta/models/public-alias:generateContent", `{"cachedContent":"cachedContents/a","generateContentRequest":{"cachedContent":"cachedContents/b"}}`},
+		{http.MethodPost, "/v1beta/models/*modelAction", "/v1beta/models/public-alias:generateContent", `{"cachedContent":"cachedContents/a","cachedContent":"cachedContents/b"}`},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			first := &service.Group{ID: 1, Name: "bound", Status: service.StatusActive, Platform: service.PlatformGemini, ModelAllowlist: service.GroupModelAllowlist{Enabled: true, Models: []string{"other-model"}}}
+			second := &service.Group{ID: 2, Name: "other", Status: service.StatusActive, Platform: service.PlatformGemini}
+			state := service.NewAPIKeyGroupRouteState([]*service.Group{first, second})
+			candidates := []*service.APIKeyGroupSelection{{Group: first, SortOrder: 0}, {Group: second, SortOrder: 1}}
+			for i, candidate := range candidates {
+				state.SetSelectionAt(i, candidate)
+			}
+			router := gin.New()
+			router.Use(func(c *gin.Context) {
+				c.Set(string(ContextKeyAPIKey), &service.APIKey{Group: first, GroupID: &first.ID})
+				c.Set(string(ContextKeyBillingGroupRouteState), state)
+				c.Set(string(ContextKeyBillingGroupCandidates), candidates)
+				c.Set(string(ContextKeyBillingGroupSelection), candidates[0])
+				c.Next()
+				selected, _ := GetBillingGroupSelectionFromContext(c)
+				require.Same(t, candidates[0], selected)
+			})
+			router.Use(GroupModelAllowlist())
+			router.Handle(tc.method, tc.route, func(c *gin.Context) { t.Error("bound request reached handler after allowlist rejection") })
+			w := doJSON(t, router, tc.method, tc.path, tc.body)
+			require.Equal(t, http.StatusNotFound, w.Code)
+			require.Empty(t, state.PublicFailures())
+			require.False(t, state.Complete())
+		})
+	}
+}
+
+func TestCaptureBillingGroupRequestModelSafeFallbackAndBodyRestoration(t *testing.T) {
+	for _, tc := range []struct{ body, model string }{
+		{`{"model":"public-alias"}`, "public-alias"},
+		{`{"model":"same","MODEL":"same"}`, "same"},
+		{`{"model":"first","MODEL":"last"}`, ""},
+		{`{"model":"partial"`, ""},
+		{`{"messages":[]}`, ""},
+	} {
+		t.Run(tc.body, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(tc.body))
+			_, done := CaptureBillingGroupRequestModels(c)
+			require.True(t, done)
+			model, captured := GetBillingGroupRequestModel(c)
+			require.True(t, captured)
+			require.Equal(t, tc.model, model)
+			body, err := io.ReadAll(c.Request.Body)
+			require.NoError(t, err)
+			require.Equal(t, tc.body, string(body))
+		})
+	}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"too-large"}`))
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 5)
+	_, done := CaptureBillingGroupRequestModels(c)
+	require.False(t, done)
+	require.Equal(t, http.StatusRequestEntityTooLarge, c.Writer.Status())
+}
+
 func TestGroupModelAllowlistDisabledDoesNotReadBody(t *testing.T) {
 	router, calls := newGroupModelAllowlistTestRouter(allowlistAPIKey(false, "claude-sonnet-4.5"), "/v1")
 

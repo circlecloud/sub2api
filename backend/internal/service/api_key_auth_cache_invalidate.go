@@ -30,9 +30,40 @@ func (s *APIKeyService) InvalidateAuthCacheByGroupID(ctx context.Context, groupI
 	}
 	keys, err := s.apiKeyRepo.ListKeysByGroupID(ctx, groupID)
 	if err != nil {
-		return
+		keys = nil
 	}
-	s.deleteAuthCacheByKeys(ctx, keys)
+
+	seen := make(map[string]struct{}, len(keys))
+	deduped := make([]string, 0, len(keys))
+	for _, key := range keys {
+		if key == "" {
+			continue
+		}
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		deduped = append(deduped, key)
+	}
+
+	if s.groupRouteRepo != nil {
+		apiKeyIDs, err := s.groupRouteRepo.ListAPIKeyIDsByGroupID(ctx, groupID)
+		if err == nil {
+			for _, id := range apiKeyIDs {
+				key, _, err := s.apiKeyRepo.GetKeyAndOwnerID(ctx, id)
+				if err != nil || key == "" {
+					continue
+				}
+				if _, ok := seen[key]; ok {
+					continue
+				}
+				seen[key] = struct{}{}
+				deduped = append(deduped, key)
+			}
+		}
+	}
+
+	s.deleteAuthCacheByKeys(ctx, deduped)
 }
 
 func (s *APIKeyService) deleteAuthCacheByKeys(ctx context.Context, keys []string) {

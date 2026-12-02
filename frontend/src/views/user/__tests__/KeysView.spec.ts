@@ -2,9 +2,16 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { nextTick } from 'vue'
 
-import type { ApiKey } from '@/types'
+import type { ApiKey, Group } from '@/types'
 import { keysAPI } from '@/api'
 import KeysView from '../KeysView.vue'
+import {
+  buildKeyRoutingPayload,
+  filterCompatibleRouteIds,
+  filterRouteCompatibleGroups,
+  getKeyRouteGroupIds,
+  mergeKeyRouteGroups,
+} from '../keysViewRouting'
 
 const {
   listKeys,
@@ -12,6 +19,7 @@ const {
   getPublicSettings,
   getDashboardApiKeysUsage,
   getAvailableGroups,
+  getGroupModels,
   getUserGroupRates,
   showError,
   showSuccess,
@@ -24,6 +32,7 @@ const {
   getPublicSettings: vi.fn(),
   getDashboardApiKeysUsage: vi.fn(),
   getAvailableGroups: vi.fn(),
+  getGroupModels: vi.fn(),
   getUserGroupRates: vi.fn(),
   showError: vi.fn(),
   showSuccess: vi.fn(),
@@ -45,6 +54,9 @@ const messages: Record<string, string> = {
   'keys.created': 'Created',
   'keys.expiresAt': 'Expires',
   'keys.group': 'Group',
+  'keys.addGroup': 'Add Group',
+  'keys.groupRouteQueue': 'Group Route Queue',
+  'keys.groupRouteQueueHint': 'Group Route Queue Hint',
   'keys.id': 'ID',
   'keys.currentConcurrency': 'Current Concurrency',
   'keys.lastUsedAt': 'Last Used',
@@ -74,6 +86,7 @@ vi.mock('@/api', () => ({
   },
   userGroupsAPI: {
     getAvailable: getAvailableGroups,
+    getModels: getGroupModels,
     getUserGroupRates,
   },
 }))
@@ -139,8 +152,50 @@ const createApiKey = (): ApiKey => ({
   reset_7d_at: null,
 })
 
+const baseGroup = (overrides: Partial<Group>): Group => ({
+  id: 1,
+  name: 'standard',
+  description: null,
+  platform: 'anthropic',
+  rate_multiplier: 1,
+  is_exclusive: false,
+  status: 'active',
+  subscription_type: 'standard',
+  daily_limit_usd: null,
+  weekly_limit_usd: null,
+  monthly_limit_usd: null,
+  image_price_1k: null,
+  image_price_2k: null,
+  image_price_4k: null,
+  claude_code_only: false,
+  fallback_group_id: null,
+  fallback_group_id_on_invalid_request: null,
+  require_oauth_only: false,
+  require_privacy_set: false,
+  created_at: '2026-01-01T00:00:00Z',
+  updated_at: '2026-01-01T00:00:00Z',
+  ...overrides
+})
+
+const baseKey = (overrides: Partial<ApiKey>): ApiKey => ({
+  ...createApiKey(),
+  key: 'sk-test',
+  name: 'test',
+  group_id: 1,
+  created_at: '2026-01-01T00:00:00Z',
+  updated_at: '2026-01-01T00:00:00Z',
+  ...overrides
+})
+
 const AppLayoutStub = {
   template: '<div><slot /></div>',
+}
+
+const BaseDialogStub = {
+  name: 'BaseDialog',
+  props: ['show', 'title', 'closeOnEscape', 'showCloseButton'],
+  emits: ['close'],
+  template: '<div v-if="show" role="dialog"><button v-if="showCloseButton !== false" data-test="close-dialog" @click="$emit(\'close\')">Close</button><slot /><slot name="footer" /></div>',
 }
 
 const TablePageLayoutStub = {
@@ -173,6 +228,7 @@ const DataTableStub = {
           <slot name="cell-id" :value="row.id" :row="row" />
         </div>
         <slot name="cell-name" :value="row.name" :row="row" />
+        <slot name="cell-group" :row="row" />
         <slot name="cell-actions" :row="row" />
         <div data-test="current-concurrency">
           <slot name="cell-current_concurrency" :value="row.current_concurrency" :row="row" />
@@ -231,21 +287,18 @@ const mountView = async () => {
         TablePageLayout: TablePageLayoutStub,
         DataTable: DataTableStub,
         Pagination: PaginationStub,
-        BaseDialog: {
-          props: ['show', 'title'],
-          emits: ['close'],
-          template: '<div v-if="show" role="dialog"><button data-test="close-dialog" @click="$emit(\'close\')">Close</button><slot /><slot name="footer" /></div>',
-        },
+        BaseDialog: BaseDialogStub,
         ConfirmDialog: true,
         EmptyState: true,
         Select: SelectStub,
         SearchInput: SearchInputStub,
         Icon: IconStub,
+        ModelIcon: true,
         UseKeyModal: true,
         BulkEditKeysModal: true,
         EndpointPopover: true,
-        GroupBadge: true,
-        GroupOptionItem: true,
+        GroupBadge: { name: 'GroupBadge', props: ['name', 'unavailable'], template: '<span>{{ name }}</span>' },
+        VueDraggable: { name: 'VueDraggable', props: ['modelValue', 'disabled'], emits: ['update:modelValue'], template: '<div><slot /></div>' },
         Teleport: true,
       },
     },
@@ -269,6 +322,20 @@ const getButtonByText = (wrapper: VueWrapper, text: string) => {
   return button
 }
 
+const expectOrderedSelectionUI = (wrapper: VueWrapper) => {
+  expect(wrapper.findComponent({ name: 'OrderedKeyGroupPicker' }).exists()).toBe(true)
+  expect(wrapper.find('[data-tour="key-form-group"]').exists()).toBe(false)
+  expect(wrapper.find('[data-testid="key-group-default"]').exists()).toBe(false)
+  expect(wrapper.text()).not.toMatch(/默认计费|default billing|keys\.defaultBillingGroup/i)
+}
+
+const expectUnfilteredProviders = (wrapper: VueWrapper, name = 'key-provider') => {
+  const buttons = wrapper.findAll(`button[name="${name}"]`)
+  expect(buttons).toHaveLength(4)
+  expect(buttons.every((button) => button.attributes('aria-pressed') === 'false')).toBe(true)
+  expect(wrapper.findComponent({ name: 'OrderedKeyGroupPicker' }).props('provider')).toBeNull()
+}
+
 describe('user KeysView column settings', () => {
   beforeEach(() => {
     localStorage.clear()
@@ -279,6 +346,7 @@ describe('user KeysView column settings', () => {
     getPublicSettings.mockReset()
     getDashboardApiKeysUsage.mockReset()
     getAvailableGroups.mockReset()
+    getGroupModels.mockReset().mockImplementation(async (id: number) => ({ group_id: id, models: [`available-model-${id}`] }))
     getUserGroupRates.mockReset()
     showError.mockReset()
     showSuccess.mockReset()
@@ -515,6 +583,24 @@ describe('user KeysView column settings', () => {
     expect(currentConcurrencyColumn?.sortable).toBe(true)
   })
 
+  it('builds a cross-platform queue from filtered candidates without duplicates', async () => {
+    getAvailableGroups.mockResolvedValue([
+      baseGroup({ id: 1, name: 'Anthropic', platform: 'anthropic' }),
+      baseGroup({ id: 2, name: 'OpenAI', platform: 'openai' }),
+      baseGroup({ id: 3, name: 'Gemini', platform: 'gemini' }),
+    ])
+    const wrapper = await mountView()
+    await wrapper.get('[data-tour="keys-create-btn"]').trigger('click')
+    for (const [provider, id] of [['anthropic', 1], ['openai', 2], ['other', 3]] as const) {
+      await wrapper.get(`button[name="key-provider"][value="${provider}"]`).trigger('click')
+      await wrapper.get(`[data-testid="key-group-add"][data-group-id="${id}"]`).trigger('click')
+    }
+    expect(wrapper.get('[data-testid="key-group-selected"]').findAll('[data-group-id]').map((row) => Number(row.attributes('data-group-id')))).toEqual([1, 2, 3])
+    expect(wrapper.findAll('[data-testid="key-group-add"]')).toHaveLength(0)
+    expect(wrapper.find('[data-tour="key-form-provider"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
   it.each([
     { key: 'current_concurrency', order: 'asc' },
     { key: 'group', order: 'asc' },
@@ -563,19 +649,14 @@ describe('user KeysView column settings', () => {
     )
   })
 
-  describe('create provider selection', () => {
-    const platforms = ['anthropic', 'openai', 'kimi', 'zhipu', 'deepseek', 'minimax', 'gemini', 'grok', 'antigravity', 'composite', 'opencode_go', 'typesafe']
-    const availableGroups = platforms.map((platform, index) => ({
-      id: index + 1,
-      // Deliberately ambiguous names: classification must follow the platform.
-      name: `Shared group ${index + 1}`,
-      platform,
-      rate_multiplier: 1,
-      subscription_type: 'standard',
+  describe('provider filtering and routing forms', () => {
+    const platforms: Group['platform'][] = ['anthropic', 'openai', 'kimi', 'zhipu', 'deepseek', 'minimax', 'gemini', 'grok', 'antigravity', 'composite', 'opencode_go', 'typesafe', 'kiro', 'command_code', 'cline']
+    const availableGroups = platforms.map((platform, index) => baseGroup({
+      id: index + 1, name: `Shared group ${index + 1}`, platform
     }))
-    const groupSelect = (wrapper: VueWrapper) => wrapper.findComponent('[data-tour="key-form-group"]')
-    const optionIds = (wrapper: VueWrapper) => groupSelect(wrapper).props('options').map((option: { value: number }) => option.value)
-    const chooseProvider = (wrapper: VueWrapper, value: string) => wrapper.get(`input[name="key-provider"][value="${value}"]`).setValue()
+    const picker = (wrapper: VueWrapper) => wrapper.findComponent({ name: 'OrderedKeyGroupPicker' })
+    const candidateIds = (wrapper: VueWrapper) => wrapper.findAll('[data-testid="key-group-add"]').map((row) => Number(row.attributes('data-group-id')))
+    const chooseProvider = (wrapper: VueWrapper, value: string) => wrapper.get(`button[name="key-provider"][value="${value}"]`).trigger('click')
     const openCreate = async () => {
       const wrapper = await mountView()
       await wrapper.get('[data-tour="keys-create-btn"]').trigger('click')
@@ -588,63 +669,250 @@ describe('user KeysView column settings', () => {
 
     it('classifies all configured platforms and retains the complete table filter', async () => {
       const wrapper = await openCreate()
-      expect(wrapper.findAll('input[name="key-provider"]')).toHaveLength(4)
-      expect(optionIds(wrapper)).toEqual([1])
+      expectOrderedSelectionUI(wrapper)
+      expectUnfilteredProviders(wrapper)
+      expect(candidateIds(wrapper)).toEqual(availableGroups.map((group) => group.id))
+      await chooseProvider(wrapper, 'anthropic')
+      expect(candidateIds(wrapper)).toEqual([1])
       await chooseProvider(wrapper, 'openai')
-      expect(optionIds(wrapper)).toEqual([2])
+      expect(candidateIds(wrapper)).toEqual([2])
       await chooseProvider(wrapper, 'domestic')
-      expect(optionIds(wrapper)).toEqual([3, 4, 5, 6])
+      expect(candidateIds(wrapper)).toEqual([3, 4, 5, 6])
       await chooseProvider(wrapper, 'other')
-      expect(optionIds(wrapper)).toEqual([7, 8, 9, 10, 11, 12])
-      expect(wrapper.findAllComponents({ name: 'Select' })[0].props('options')).toHaveLength(14)
+      expect(candidateIds(wrapper)).toEqual([7, 8, 9, 10, 11, 12, 13, 14, 15])
+      expect(wrapper.findAllComponents({ name: 'Select' })[0].props('options')).toHaveLength(17)
+      wrapper.unmount()
     })
 
-    it('clears the previous group on provider change and submits only the newly selected group', async () => {
+    it.each(['create', 'edit', 'quick'])('opens %s unfiltered and restores all candidates when toggling a provider off', async (entry) => {
+      const key = baseKey({ group_id: 1, multi_group_routing_enabled: true, group_route: { group_ids: [1, 2, 99] } })
+      listKeys.mockResolvedValue({ items: [key], total: 1, pages: 1 })
+      const wrapper = await mountView()
+      if (entry === 'create') {
+        await wrapper.get('[data-tour="keys-create-btn"]').trigger('click')
+      } else if (entry === 'edit') {
+        await getButtonByText(wrapper, 'common.edit').trigger('click')
+      } else {
+        await wrapper.get('[data-testid="key-group-trigger-1"]').trigger('click')
+      }
+      const providerName = entry === 'quick' ? 'quick-key-provider' : 'key-provider'
+      expectUnfilteredProviders(wrapper, providerName)
+      const initialIds = entry === 'create' ? [] : [1, 2, 99]
+      expect(candidateIds(wrapper)).toEqual(availableGroups.filter((group) => !initialIds.includes(group.id)).map((group) => group.id))
+      if (entry === 'create') {
+        await wrapper.get('[data-testid="key-group-add"][data-group-id="1"]').trigger('click')
+        await wrapper.get('[data-testid="key-group-add"][data-group-id="2"]').trigger('click')
+      }
+      const selected = entry === 'create' ? [1, 2] : initialIds
+      const domestic = wrapper.get(`button[name="${providerName}"][value="domestic"]`)
+      await domestic.trigger('click')
+      expect(domestic.attributes('aria-pressed')).toBe('true')
+      expect(candidateIds(wrapper)).toEqual([3, 4, 5, 6])
+      expect(picker(wrapper).props('modelValue')).toEqual(selected)
+      await wrapper.get('[data-testid="key-group-search"]').setValue('Shared group 4')
+      expect(candidateIds(wrapper)).toEqual([4])
+      await domestic.trigger('click')
+      expectUnfilteredProviders(wrapper, providerName)
+      expect(candidateIds(wrapper)).toEqual([4])
+      await wrapper.get('[data-testid="key-group-search"]').setValue('')
+      expect(candidateIds(wrapper)).toEqual(availableGroups.filter((group) => !selected.includes(group.id)).map((group) => group.id))
+      expect(picker(wrapper).props('modelValue')).toEqual(selected)
+      expect(keysAPI.create).not.toHaveBeenCalled()
+      expect(updateKey).not.toHaveBeenCalled()
+      wrapper.unmount()
+    })
+
+    it.each(['create', 'edit', 'quick'])('previews the entire selected queue below the %s picker independently of candidate filters', async (entry) => {
+      const key = baseKey({ group_id: 1, multi_group_routing_enabled: true, group_route: { group_ids: [1, 2, 99] } })
+      listKeys.mockResolvedValue({ items: [key], total: 1, pages: 1 })
+      const wrapper = await mountView()
+      expect(getGroupModels).not.toHaveBeenCalled()
+      if (entry === 'create') {
+        await wrapper.get('[data-tour="keys-create-btn"]').trigger('click')
+        expect(wrapper.find('[data-testid="key-group-model-preview"]').exists()).toBe(false)
+        await wrapper.get('[data-testid="key-group-add"][data-group-id="1"]').trigger('click')
+        await wrapper.get('[data-testid="key-group-add"][data-group-id="2"]').trigger('click')
+      } else if (entry === 'edit') {
+        await getButtonByText(wrapper, 'common.edit').trigger('click')
+      } else {
+        await wrapper.get('[data-testid="key-group-trigger-1"]').trigger('click')
+      }
+      await flushPromises()
+      const ids = entry === 'create' ? [1, 2] : [1, 2, 99]
+      const modelIds = () => wrapper.findAll('[data-testid="key-group-model-card"]').map((card) => Number(card.attributes('data-group-id')))
+      expect(modelIds()).toEqual(ids)
+      expect(getGroupModels.mock.calls.map((call) => call[0])).toEqual([1, 2])
+      const providerName = entry === 'quick' ? 'quick-key-provider' : 'key-provider'
+      await wrapper.get(`button[name="${providerName}"][value="other"]`).trigger('click')
+      await wrapper.get('[data-testid="key-group-search"]').setValue('no matching candidates')
+      expect(candidateIds(wrapper)).toEqual([])
+      expect(modelIds()).toEqual(ids)
+      expect(wrapper.findAll('[data-testid="key-group-model-tag"]').map((tag) => tag.text())).toEqual(['available-model-1', 'available-model-2'])
+      await wrapper.findAll('[data-testid="key-group-move-up"]')[1].trigger('click')
+      expect(modelIds()).toEqual(entry === 'create' ? [2, 1] : [2, 1, 99])
+      expect(getGroupModels).toHaveBeenCalledTimes(2)
+      await wrapper.get('[data-test="close-dialog"]').trigger('click')
+      expect(wrapper.find('[data-testid="key-group-model-preview"]').exists()).toBe(false)
+      expect(updateKey).not.toHaveBeenCalled()
+      expect(keysAPI.create).not.toHaveBeenCalled()
+      wrapper.unmount()
+    })
+
+    it('isolates late model responses when closing a quick editor and opening another key with the same group', async () => {
+      const firstKey = baseKey({ id: 1, group_id: 1 })
+      const secondKey = baseKey({ id: 2, group_id: 1 })
+      listKeys.mockResolvedValue({ items: [firstKey, secondKey], total: 2, pages: 1 })
+      let finishFirst!: (value: { group_id: number; models: string[] }) => void
+      let finishSecond!: (value: { group_id: number; models: string[] }) => void
+      getGroupModels.mockReturnValueOnce(new Promise((resolve) => { finishFirst = resolve }))
+        .mockReturnValueOnce(new Promise((resolve) => { finishSecond = resolve }))
+      const wrapper = await mountView()
+      await wrapper.get('[data-testid="key-group-trigger-1"]').trigger('click')
+      const firstSignal = getGroupModels.mock.calls[0][1].signal as AbortSignal
+      await wrapper.get('[data-test="close-dialog"]').trigger('click')
+      expect(firstSignal.aborted).toBe(true)
+      await wrapper.get('[data-testid="key-group-trigger-2"]').trigger('click')
+      finishSecond({ group_id: 1, models: ['second-key-model'] })
+      await flushPromises()
+      finishFirst({ group_id: 1, models: ['late-first-key-model'] })
+      await flushPromises()
+      expect(wrapper.findAll('[data-testid="key-group-model-tag"]').map((tag) => tag.text())).toEqual(['second-key-model'])
+      expect(getGroupModels).toHaveBeenCalledTimes(2)
+      expect(updateKey).not.toHaveBeenCalled()
+      wrapper.unmount()
+    })
+
+    it('keeps model failures local and submits the original routing fields', async () => {
+      getGroupModels.mockRejectedValueOnce(new Error('Inventory unavailable'))
+      const wrapper = await openCreate()
+      await wrapper.get('[data-tour="key-form-name"]').setValue('Routed without preview')
+      await wrapper.get('[data-testid="key-group-add"][data-group-id="1"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[data-testid="key-group-model-preview"]').text()).toContain('keys.groupModelsError')
+      expect(wrapper.get('[data-tour="key-form-submit"]').attributes('disabled')).toBeUndefined()
+      expect(showError).not.toHaveBeenCalled()
+      vi.mocked(keysAPI.create).mockResolvedValue(createApiKey())
+      await wrapper.get('#key-form').trigger('submit')
+      await flushPromises()
+      expect(vi.mocked(keysAPI.create).mock.calls[0].slice(0, 2)).toEqual(['Routed without preview', 1])
+      expect(vi.mocked(keysAPI.create).mock.calls[0][8]).toEqual({ multi_group_routing_enabled: true, billing_group_ids: [1] })
+      wrapper.unmount()
+    })
+
+    it('retains the selected queue across provider and search filters and appends new choices', async () => {
       const wrapper = await openCreate()
       await wrapper.get('[data-tour="key-form-name"]').setValue('My key')
-      await groupSelect(wrapper).vm.$emit('update:modelValue', 1)
+      await wrapper.get('[data-testid="key-group-add"][data-group-id="1"]').trigger('click')
       await chooseProvider(wrapper, 'domestic')
-      expect(groupSelect(wrapper).props('modelValue')).toBeNull()
-      await wrapper.get('#key-form').trigger('submit')
-      expect(keysAPI.create).not.toHaveBeenCalled()
-      expect(showError).toHaveBeenCalledWith('keys.groupRequired')
-
-      await groupSelect(wrapper).vm.$emit('update:modelValue', 5)
-      vi.mocked(keysAPI.create).mockResolvedValue({ ...createApiKey(), group_id: 5 })
+      expect(picker(wrapper).props('modelValue')).toEqual([1])
+      expect(candidateIds(wrapper)).toEqual([3, 4, 5, 6])
+      await wrapper.get('[data-testid="key-group-search"]').setValue('no match')
+      expect(candidateIds(wrapper)).toEqual([])
+      expect(wrapper.get('[data-testid="key-group-selected"]').text()).toContain('Shared group 1')
+      await wrapper.get('[data-testid="key-group-search"]').setValue('')
+      await wrapper.get('[data-testid="key-group-add"][data-group-id="5"]').trigger('click')
+      vi.mocked(keysAPI.create).mockResolvedValue({ ...createApiKey(), group_id: 1 })
       await wrapper.get('#key-form').trigger('submit')
       await flushPromises()
       expect(keysAPI.create).toHaveBeenCalledOnce()
-      expect(vi.mocked(keysAPI.create).mock.calls[0].slice(0, 2)).toEqual(['My key', 5])
+      expect(vi.mocked(keysAPI.create).mock.calls[0].slice(0, 2)).toEqual(['My key', 1])
+      expect(vi.mocked(keysAPI.create).mock.calls[0][8]).toEqual({ multi_group_routing_enabled: true, billing_group_ids: [1, 5] })
+      wrapper.unmount()
     })
 
-    it('defaults to a provider with available groups and disables empty categories', async () => {
+    it('starts unfiltered with a single available category and disables empty categories', async () => {
       getAvailableGroups.mockResolvedValue([availableGroups[5]])
       const wrapper = await openCreate()
-      expect(wrapper.get<HTMLInputElement>('input[value="domestic"]').element.checked).toBe(true)
-      expect(wrapper.get<HTMLInputElement>('input[value="anthropic"]').element.disabled).toBe(true)
-      expect(optionIds(wrapper)).toEqual([6])
+      expectUnfilteredProviders(wrapper)
+      expect(wrapper.get('[data-tour="key-form-provider"]').text()).toContain('keys.providerHints.all')
+      expect(wrapper.get<HTMLButtonElement>('button[value="anthropic"]').element.disabled).toBe(true)
+      expect(candidateIds(wrapper)).toEqual([6])
+      wrapper.unmount()
     })
 
-    it('shows the empty state when no groups are available', async () => {
+    it('requires selection and shows the empty state when no groups are available', async () => {
       getAvailableGroups.mockResolvedValue([])
       const wrapper = await openCreate()
       expect(wrapper.get('[data-tour="key-form-provider"]').text()).toContain('common.noGroupsAvailable')
-      expect(optionIds(wrapper)).toEqual([])
-      expect(wrapper.findAll<HTMLInputElement>('input[name="key-provider"]').every((input) => input.element.disabled)).toBe(true)
+      expect(candidateIds(wrapper)).toEqual([])
+      expect(wrapper.findAll<HTMLButtonElement>('button[name="key-provider"]').every((input) => input.element.disabled)).toBe(true)
+      expect(wrapper.get('[data-tour="key-form-submit"]').attributes('disabled')).toBeDefined()
+      await wrapper.get('#key-form').trigger('submit')
+      expect(showError).toHaveBeenCalledWith('keys.groupRequired')
+      expect(keysAPI.create).not.toHaveBeenCalled()
+      wrapper.unmount()
     })
 
-    it('selects an available provider when groups arrive after opening', async () => {
-      let resolveGroups!: (value: typeof availableGroups) => void
+    it.each(['create', 'edit'])('requires a group after clearing the %s queue', async (entry) => {
+      listKeys.mockResolvedValue({ items: [baseKey({ group_id: 1 })], total: 1, pages: 1 })
+      const wrapper = await mountView()
+      if (entry === 'create') {
+        await wrapper.get('[data-tour="keys-create-btn"]').trigger('click')
+        await wrapper.get('[data-testid="key-group-add"][data-group-id="1"]').trigger('click')
+      } else {
+        await getButtonByText(wrapper, 'common.edit').trigger('click')
+      }
+      await wrapper.get('[data-testid="key-group-remove"]').trigger('click')
+      expect(picker(wrapper).props('modelValue')).toEqual([])
+      expect(wrapper.get('[data-tour="key-form-submit"]').attributes('disabled')).toBeDefined()
+      await wrapper.get('#key-form').trigger('submit')
+      expect(showError).toHaveBeenCalledWith('keys.groupRequired')
+      expect(keysAPI.create).not.toHaveBeenCalled()
+      expect(updateKey).not.toHaveBeenCalled()
+      wrapper.unmount()
+    })
+
+    it('stays unfiltered when groups arrive after opening', async () => {
+      let resolveGroups!: (value: Group[]) => void
       getAvailableGroups.mockReturnValue(new Promise((resolve) => { resolveGroups = resolve }))
       const wrapper = await openCreate()
-      resolveGroups([availableGroups[1]])
+      expectUnfilteredProviders(wrapper)
+      resolveGroups([availableGroups[1], availableGroups[2]])
       await flushPromises()
-      expect(wrapper.get<HTMLInputElement>('input[value="openai"]').element.checked).toBe(true)
-      expect(optionIds(wrapper)).toEqual([2])
+      expectUnfilteredProviders(wrapper)
+      expect(candidateIds(wrapper)).toEqual([2, 3])
+      wrapper.unmount()
     })
 
-    it('resets provider and group when reopening create, and preserves edit options', async () => {
+    it.each([1, 2])('creates an ordered route with %s group(s) and routing enabled', async (count) => {
       const wrapper = await openCreate()
+      await wrapper.get('[data-tour="key-form-name"]').setValue('Routed key')
+      await wrapper.get('[data-testid="key-group-add"][data-group-id="1"]').trigger('click')
+      if (count === 2) {
+        await chooseProvider(wrapper, 'openai')
+        await wrapper.get('[data-testid="key-group-add"][data-group-id="2"]').trigger('click')
+        await wrapper.findAll('[data-testid="key-group-move-up"]')[1].trigger('click')
+      }
+      await chooseProvider(wrapper, 'other')
+      const ids = count === 2 ? [2, 1] : [1]
+      expect(picker(wrapper).props('modelValue')).toEqual(ids)
+      expectOrderedSelectionUI(wrapper)
+      vi.mocked(keysAPI.create).mockResolvedValue({ ...createApiKey(), group_id: ids[0] })
+      await wrapper.get('#key-form').trigger('submit')
+      await flushPromises()
+      const args = vi.mocked(keysAPI.create).mock.calls[0]
+      expect(args.slice(0, 2)).toEqual(['Routed key', ids[0]])
+      expect(args[8]).toEqual({ multi_group_routing_enabled: true, billing_group_ids: ids })
+      wrapper.unmount()
+    })
+
+    it('resets create drafts and opens a historical single key in the same ordered picker', async () => {
+      const key = baseKey({ group_id: 2, group: availableGroups[1], multi_group_routing_enabled: false })
+      listKeys.mockResolvedValue({ items: [key], total: 1, pages: 1 })
+      const wrapper = await openCreate()
+      await chooseProvider(wrapper, 'domestic')
+      await wrapper.get('[data-testid="key-group-add"][data-group-id="5"]').trigger('click')
+      await wrapper.get('[data-test="close-dialog"]').trigger('click')
+      await wrapper.get('[data-tour="keys-create-btn"]').trigger('click')
+      expectUnfilteredProviders(wrapper)
+      expect(candidateIds(wrapper)).toEqual(availableGroups.map((group) => group.id))
+      expect(picker(wrapper).props('modelValue')).toEqual([])
+      await wrapper.get('[data-test="close-dialog"]').trigger('click')
+      await getButtonByText(wrapper, 'common.edit').trigger('click')
+      expectOrderedSelectionUI(wrapper)
+      expectUnfilteredProviders(wrapper)
+      expect(picker(wrapper).props('modelValue')).toEqual([2])
+      expect(candidateIds(wrapper)).toEqual(availableGroups.filter((group) => group.id !== 2).map((group) => group.id))
       await chooseProvider(wrapper, 'domestic')
       await groupSelect(wrapper).vm.$emit('update:modelValue', 5)
       await wrapper.get('[data-test="close-dialog"]').trigger('click')
@@ -653,8 +921,325 @@ describe('user KeysView column settings', () => {
       expect(groupSelect(wrapper).props('modelValue')).toBeNull()
       await wrapper.get('[data-test="close-dialog"]').trigger('click')
       await getButtonByText(wrapper, 'common.edit').trigger('click')
-      expect(wrapper.find('[data-tour="key-form-provider"]').exists()).toBe(false)
-      expect(optionIds(wrapper)).toHaveLength(12)
+      expect(input(wrapper, 'concurrency_limit').element.value).toBe('6')
+      expect(input(wrapper, 'rpm_limit').element.value).toBe('40')
+      wrapper.unmount()
+    })
+
+    it('omits unlimited and unknown badges while preserving existing current-concurrency statistics', async () => {
+      listKeys.mockResolvedValue({ items: [baseKey({ concurrency_limit: 0, rpm_limit: undefined })], total: 1, pages: 1 })
+      const wrapper = await mountView()
+      expect(wrapper.find('[data-testid="key-concurrency-limit-badge"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="key-rpm-limit-badge"]').exists()).toBe(false)
+      expect(wrapper.get('[data-test="current-concurrency"]').text()).toBe('3')
+      expect(listKeys).toHaveBeenCalledOnce()
+      expect(getKeyById).not.toHaveBeenCalled()
+      wrapper.unmount()
+    })
+  })
+
+  describe('quick group routing', () => {
+    const groups = [
+      baseGroup({ id: 1, name: 'Claude', platform: 'anthropic' }),
+      baseGroup({ id: 2, name: 'GPT', platform: 'openai', subscription_type: 'subscription' }),
+      baseGroup({ id: 3, name: 'Kimi', platform: 'kimi' }),
+      baseGroup({ id: 4, name: 'Unavailable Gemini', platform: 'gemini', status: 'inactive' })
+    ]
+    const singleKey = baseKey({ id: 1, name: 'Single', group: groups[0], multi_group_routing_enabled: false })
+    const multiKey = baseKey({ id: 2, name: 'Multi', group_id: 2, group: groups[1], multi_group_routing_enabled: true, group_route: { group_ids: [2, 1, 99], groups: [groups[1], groups[0]] }, model_allowlist: { enabled: true, models: ['retained-model'] } })
+    const picker = (wrapper: VueWrapper) => wrapper.findComponent({ name: 'OrderedKeyGroupPicker' })
+    const provider = (wrapper: VueWrapper, value: string) => wrapper.get(`button[name="quick-key-provider"][value="${value}"]`).trigger('click')
+    const openQuick = async (id = 1) => {
+      const wrapper = await mountView()
+      await wrapper.get(`[data-testid="key-group-trigger-${id}"]`).trigger('click')
+      return wrapper
+    }
+
+    beforeEach(() => {
+      let rows = [singleKey, multiKey]
+      getAvailableGroups.mockResolvedValue(groups)
+      listKeys.mockResolvedValue({ items: rows, total: rows.length, pages: 1 })
+      updateKey.mockImplementation(async (id: number, routing: Record<string, unknown>) => {
+        const updated = {
+          ...rows.find((key) => key.id === id), ...routing,
+          group: groups.find((group) => group.id === routing.group_id),
+          group_route: routing.multi_group_routing_enabled ? { group_ids: routing.billing_group_ids } : null
+        }
+        rows = rows.map((key) => key.id === id ? updated as ApiKey : key)
+        listKeys.mockResolvedValue({ items: rows, total: rows.length, pages: 1 })
+        return updated
+      })
+    })
+
+    it('clones model choices with the routing draft and discards cancelled edits across Keys', async () => {
+      const wrapper = await openQuick(2)
+      await flushPromises()
+      expect(picker(wrapper).props('modelAllowlist')).toEqual(multiKey.model_allowlist)
+      expect(picker(wrapper).props('modelAllowlist')).not.toBe(multiKey.model_allowlist)
+      expect(picker(wrapper).props('modelAllowlist').models).not.toBe(multiKey.model_allowlist!.models)
+      await wrapper.get('[data-testid="key-model-unavailable-option"]').trigger('click')
+      await wrapper.get('button[data-testid="key-group-model-tag"][data-model-id="available-model-2"]').trigger('click')
+      await wrapper.get('[data-testid="key-group-add"][data-group-id="3"]').trigger('click')
+      expect(picker(wrapper).props('modelAllowlist')).toEqual({ enabled: true, models: ['available-model-2'] })
+      expect(multiKey.model_allowlist).toEqual({ enabled: true, models: ['retained-model'] })
+      await wrapper.get('[data-test="close-dialog"]').trigger('click')
+      expect(updateKey).not.toHaveBeenCalled()
+      await wrapper.get('[data-testid="key-group-trigger-1"]').trigger('click')
+      await flushPromises()
+      expect(picker(wrapper).props('modelAllowlist')).toEqual({ enabled: false, models: [] })
+      await wrapper.get('[data-testid="key-model-allowlist-toggle"]').trigger('click')
+      expect(picker(wrapper).props('modelAllowlist')).toEqual({ enabled: true, models: ['available-model-1'] })
+      await wrapper.get('[data-test="close-dialog"]').trigger('click')
+      await wrapper.get('[data-testid="key-group-trigger-2"]').trigger('click')
+      expect(picker(wrapper).props('modelValue')).toEqual([2, 1, 99])
+      expect(picker(wrapper).props('modelAllowlist')).toEqual(multiKey.model_allowlist)
+      expect(updateKey).not.toHaveBeenCalled()
+      wrapper.unmount()
+    })
+
+    it('saves routing and exact public model IDs in one request without changing request limits', async () => {
+      const limitedKey = { ...singleKey, concurrency_limit: 4, rpm_limit: 60 }
+      listKeys.mockResolvedValue({ items: [limitedKey, multiKey], total: 2, pages: 1 })
+      getGroupModels.mockImplementation(async (id: number) => ({ group_id: id, models: ['Foo', 'models/Foo', 'foo', 'Foo-thinking', 'provider/*'] }))
+      const wrapper = await openQuick()
+      await flushPromises()
+      await wrapper.get('[data-testid="key-model-allowlist-toggle"]').trigger('click')
+      await wrapper.get('[data-testid="key-model-clear"]').trigger('click')
+      await wrapper.get('[data-testid="key-model-search"]').setValue('models/foo')
+      await wrapper.get('button[data-testid="key-group-model-tag"][data-model-id="models/Foo"]').trigger('click')
+      await wrapper.get('[data-testid="key-group-add"][data-group-id="2"]').trigger('click')
+      await wrapper.get('[data-testid="key-quick-group-save"]').trigger('click')
+      await flushPromises()
+      expect(updateKey).toHaveBeenCalledOnce()
+      expect(updateKey).toHaveBeenCalledWith(singleKey.id, {
+        group_id: 1, multi_group_routing_enabled: true, billing_group_ids: [1, 2],
+        model_allowlist: { enabled: true, models: ['models/Foo'] }
+      })
+      expect(updateKey.mock.calls[0][1]).not.toHaveProperty('concurrency_limit')
+      expect(updateKey.mock.calls[0][1]).not.toHaveProperty('rpm_limit')
+      expect(getKeyById).not.toHaveBeenCalled()
+      wrapper.unmount()
+    })
+
+    it('requires a concrete model for an enabled quick draft and retains disabled selections', async () => {
+      const wrapper = await openQuick()
+      await flushPromises()
+      await wrapper.get('[data-testid="key-model-allowlist-toggle"]').trigger('click')
+      await wrapper.get('[data-testid="key-model-clear"]').trigger('click')
+      const save = wrapper.get<HTMLButtonElement>('[data-testid="key-quick-group-save"]')
+      expect(save.element.disabled).toBe(true)
+      save.element.dispatchEvent(new MouseEvent('click'))
+      await nextTick()
+      expect(updateKey).not.toHaveBeenCalled()
+      expect(wrapper.text()).toContain('keys.modelAllowlistRequired')
+      await wrapper.get('button[data-testid="key-group-model-tag"]').trigger('click')
+      await wrapper.get('[data-testid="key-model-allowlist-toggle"]').trigger('click')
+      expect(save.element.disabled).toBe(false)
+      await save.trigger('click')
+      await flushPromises()
+      expect(updateKey).toHaveBeenCalledWith(singleKey.id, expect.objectContaining({
+        model_allowlist: { enabled: false, models: ['available-model-1'] }
+      }))
+      wrapper.unmount()
+    })
+
+    it.each([{ models: [] }, { models: ['*'] }, { models: ['provider/*'] }, { models: ['   '] }])('rejects an enabled invalid model draft $models before requesting an update', async ({ models }) => {
+      const wrapper = await openQuick()
+      picker(wrapper).vm.$emit('update:modelAllowlist', { enabled: true, models })
+      await nextTick()
+      const save = wrapper.get<HTMLButtonElement>('[data-testid="key-quick-group-save"]')
+      expect(save.element.disabled).toBe(true)
+      save.element.dispatchEvent(new MouseEvent('click'))
+      await nextTick()
+      expect(updateKey).not.toHaveBeenCalled()
+      expect(wrapper.text()).toContain('keys.modelAllowlistRequired')
+      wrapper.unmount()
+    })
+
+    it('preserves both model and route drafts after errors and retries the same payload', async () => {
+      updateKey.mockRejectedValueOnce({ response: { data: { detail: 'Models rejected' } } })
+      const wrapper = await openQuick()
+      await flushPromises()
+      await wrapper.get('[data-testid="key-model-allowlist-toggle"]').trigger('click')
+      await wrapper.get('[data-testid="key-group-add"][data-group-id="3"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('button[data-testid="key-group-model-tag"][data-model-id="available-model-3"]').trigger('click')
+      await wrapper.get('[data-testid="key-quick-group-save"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[role="alert"]').text()).toBe('Models rejected')
+      expect(picker(wrapper).props('modelValue')).toEqual([1, 3])
+      expect(picker(wrapper).props('modelAllowlist')).toEqual({ enabled: true, models: ['available-model-1', 'available-model-3'] })
+      expect(singleKey.model_allowlist).toBeUndefined()
+      expect(picker(wrapper).props('disabled')).toBe(false)
+      const firstPayload = structuredClone(updateKey.mock.calls[0][1])
+      await wrapper.get('[data-testid="key-quick-group-save"]').trigger('click')
+      await flushPromises()
+      expect(updateKey).toHaveBeenCalledTimes(2)
+      expect(updateKey.mock.calls[1][1]).toEqual(firstPayload)
+      expect(showError).toHaveBeenCalledWith('Models rejected')
+      wrapper.unmount()
+    })
+
+    it('opens historical single keys directly in the same ordered picker', async () => {
+      const wrapper = await openQuick()
+      expect(wrapper.find('[data-testid="key-quick-group-dialog"]').exists()).toBe(true)
+      expect(wrapper.find('#key-form').exists()).toBe(false)
+      expectOrderedSelectionUI(wrapper)
+      expect(picker(wrapper).props('modelValue')).toEqual([1])
+      expectUnfilteredProviders(wrapper, 'quick-key-provider')
+      expect(wrapper.findAll('[data-testid="key-group-add"]').map((row) => Number(row.attributes('data-group-id')))).toEqual([2, 3])
+      expect(updateKey).not.toHaveBeenCalled()
+      wrapper.unmount()
+    })
+
+    it('appends locally, cancels without changing a historical single key, and opens another route', async () => {
+      const wrapper = await openQuick()
+      await provider(wrapper, 'openai')
+      await wrapper.get('[data-testid="key-group-add"][data-group-id="2"]').trigger('click')
+      expect(picker(wrapper).props('modelValue')).toEqual([1, 2])
+      expect(singleKey.group_id).toBe(1)
+      await wrapper.get('[data-test="close-dialog"]').trigger('click')
+      expect(updateKey).not.toHaveBeenCalled()
+      expect(singleKey.multi_group_routing_enabled).toBe(false)
+      const rows = wrapper.findComponent({ name: 'DataTable' }).props('data') as ApiKey[]
+      expect(rows.find((key) => key.id === 1)?.multi_group_routing_enabled).toBe(false)
+      await wrapper.get('[data-testid="key-group-trigger-2"]').trigger('click')
+      expect(picker(wrapper).props('modelValue')).toEqual([2, 1, 99])
+      expectUnfilteredProviders(wrapper, 'quick-key-provider')
+      wrapper.unmount()
+    })
+
+    it('explicitly saves a historical single key as a complete one-group route', async () => {
+      const wrapper = await openQuick()
+      expect(updateKey).not.toHaveBeenCalled()
+      await wrapper.get('[data-testid="key-quick-group-save"]').trigger('click')
+      await flushPromises()
+      expect(updateKey).toHaveBeenCalledWith(1, { group_id: 1, multi_group_routing_enabled: true, billing_group_ids: [1], model_allowlist: { enabled: false, models: [] } })
+      wrapper.unmount()
+    })
+
+    it('saves the full reordered queue and global model allowlist together and refreshes the row', async () => {
+      const wrapper = await openQuick(2)
+      expect(wrapper.get('[data-testid="key-model-allowlist-toggle"]').attributes('aria-checked')).toBe('true')
+      await provider(wrapper, 'domestic')
+      await wrapper.get('[data-testid="key-group-add"][data-group-id="3"]').trigger('click')
+      picker(wrapper).findComponent({ name: 'VueDraggable' }).vm.$emit('update:modelValue', [{ id: 3 }, { id: 2 }, { id: 1 }, { id: 99 }])
+      await nextTick()
+      await wrapper.get('[data-testid="key-quick-group-save"]').trigger('click')
+      await flushPromises()
+      expect(updateKey).toHaveBeenCalledOnce()
+      expect(updateKey).toHaveBeenCalledWith(2, { group_id: 3, multi_group_routing_enabled: true, billing_group_ids: [3, 2, 1, 99], model_allowlist: multiKey.model_allowlist })
+      expect(wrapper.find('[data-testid="key-quick-group-dialog"]').exists()).toBe(false)
+      const rows = wrapper.findComponent({ name: 'DataTable' }).props('data') as ApiKey[]
+      expect(rows.find((key) => key.id === 2)?.group_id).toBe(3)
+      expect(rows.find((key) => key.id === 2)?.model_allowlist).toEqual(multiKey.model_allowlist)
+      expect(rows.find((key) => key.id === 1)?.group_id).toBe(1)
+      expect(multiKey.group_route?.group_ids).toEqual([2, 1, 99])
+      wrapper.unmount()
+    })
+
+    it('keeps routing enabled when the queue is reduced to one group', async () => {
+      const wrapper = await openQuick(2)
+      await wrapper.findAll('[data-testid="key-group-remove"]')[2].trigger('click')
+      await wrapper.findAll('[data-testid="key-group-remove"]')[1].trigger('click')
+      expect(picker(wrapper).props('modelValue')).toEqual([2])
+      await wrapper.get('[data-testid="key-quick-group-save"]').trigger('click')
+      await flushPromises()
+      expect(updateKey).toHaveBeenCalledWith(2, { group_id: 2, multi_group_routing_enabled: true, billing_group_ids: [2], model_allowlist: multiKey.model_allowlist })
+      wrapper.unmount()
+    })
+
+    it('appends to historical one-group routes and submits the reordered first group', async () => {
+      const wrapper = await openQuick()
+      await provider(wrapper, 'openai')
+      await wrapper.get('[data-testid="key-group-add"][data-group-id="2"]').trigger('click')
+      expect(picker(wrapper).props('modelValue')).toEqual([1, 2])
+      await wrapper.findAll('[data-testid="key-group-remove"]')[0].trigger('click')
+      await wrapper.get('[data-testid="key-quick-group-save"]').trigger('click')
+      await flushPromises()
+      expect(updateKey).toHaveBeenCalledWith(1, { group_id: 2, multi_group_routing_enabled: true, billing_group_ids: [2], model_allowlist: { enabled: false, models: [] } })
+      wrapper.unmount()
+    })
+
+    it('allows an empty draft while requiring a group before saving', async () => {
+      const wrapper = await openQuick()
+      await wrapper.get('[data-testid="key-group-remove"]').trigger('click')
+      expect(picker(wrapper).props('modelValue')).toEqual([])
+      expect(wrapper.get('[data-testid="key-group-required"]').text()).toBe('keys.groupRequired')
+      expect(wrapper.get('[data-testid="key-quick-group-save"]').attributes('disabled')).toBeDefined()
+      await wrapper.get('[data-testid="key-quick-group-save"]').trigger('click')
+      expect(updateKey).not.toHaveBeenCalled()
+      wrapper.unmount()
+    })
+
+    it('preserves failed drafts and retries the same routing fields', async () => {
+      updateKey.mockRejectedValueOnce({ response: { data: { detail: 'Route rejected' } } })
+      const wrapper = await openQuick()
+      await provider(wrapper, 'domestic')
+      await wrapper.get('[data-testid="key-group-add"][data-group-id="3"]').trigger('click')
+      await wrapper.get('[data-testid="key-quick-group-save"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[role="alert"]').text()).toBe('Route rejected')
+      expect(picker(wrapper).props('modelValue')).toEqual([1, 3])
+      expect(picker(wrapper).props('disabled')).toBe(false)
+      await wrapper.get('[data-testid="key-quick-group-save"]').trigger('click')
+      await flushPromises()
+      expect(updateKey).toHaveBeenCalledTimes(2)
+      expect(updateKey).toHaveBeenLastCalledWith(1, { group_id: 1, multi_group_routing_enabled: true, billing_group_ids: [1, 3], model_allowlist: { enabled: false, models: [] } })
+      expect(showError).toHaveBeenCalledWith('Route rejected')
+      wrapper.unmount()
+    })
+
+    it('locks pending edits, closes and key switching, and prevents duplicate requests', async () => {
+      let finish!: (key: ApiKey) => void
+      updateKey.mockReturnValueOnce(new Promise((resolve) => { finish = resolve }))
+      const wrapper = await openQuick()
+      await flushPromises()
+      await wrapper.get('[data-testid="key-model-allowlist-toggle"]').trigger('click')
+      await provider(wrapper, 'domestic')
+      await wrapper.get('[data-testid="key-group-add"][data-group-id="3"]').trigger('click')
+      const save = wrapper.get('[data-testid="key-quick-group-save"]')
+      await save.trigger('click')
+      save.element.dispatchEvent(new MouseEvent('click'))
+      const dialog = wrapper.findAllComponents(BaseDialogStub).find((item) => item.props('show'))!
+      dialog.vm.$emit('close')
+      await wrapper.get('[data-testid="key-group-trigger-2"]').trigger('click')
+      await nextTick()
+      expect(updateKey).toHaveBeenCalledOnce()
+      expect(picker(wrapper).props('modelValue')).toEqual([1, 3])
+      expect(picker(wrapper).props('disabled')).toBe(true)
+      expect(dialog.props('closeOnEscape')).toBe(false)
+      expect(dialog.props('showCloseButton')).toBe(false)
+      expect(wrapper.findAll<HTMLButtonElement>('button[name="quick-key-provider"]').every((input) => input.element.disabled)).toBe(true)
+      expect(wrapper.get<HTMLInputElement>('[data-testid="key-model-search"]').element.disabled).toBe(true)
+      expect(wrapper.get<HTMLInputElement>('[data-testid="key-model-only-selected"]').element.disabled).toBe(true)
+      expect(wrapper.get<HTMLButtonElement>('[data-testid="key-model-allowlist-toggle"]').element.disabled).toBe(true)
+      expect(wrapper.findAll<HTMLButtonElement>('button[data-testid="key-group-model-tag"]').every((button) => button.element.disabled)).toBe(true)
+      expect(picker(wrapper).props('modelAllowlist')).toEqual({ enabled: true, models: ['available-model-1'] })
+      finish({ ...singleKey, multi_group_routing_enabled: true, group_route: { group_ids: [1, 3] } })
+      await flushPromises()
+      expect(wrapper.find('[data-testid="key-quick-group-dialog"]').exists()).toBe(false)
+      await wrapper.get('[data-testid="key-group-trigger-2"]').trigger('click')
+      expect(picker(wrapper).props('modelValue')).toEqual([2, 1, 99])
+      wrapper.unmount()
+    })
+
+    it('keeps unavailable snapshots removable without offering source-only subscriptions', async () => {
+      const source = baseGroup({ id: 10, name: 'Subscription source', subscription_type: 'subscription', extra: { subscription: { usable_group_ids: [2] } } })
+      getAvailableGroups.mockResolvedValue([...groups, source])
+      listKeys.mockResolvedValue({ items: [{ ...multiKey, group_id: 10, group: source, group_route: { group_ids: [10, 4, 99], groups: [source, groups[3]] } }], total: 1, pages: 1 })
+      const wrapper = await openQuick(2)
+      expect(picker(wrapper).props('modelValue')).toEqual([10, 4, 99])
+      const selected = wrapper.get('[data-testid="key-group-selected"]')
+      expect(selected.text()).toContain('Subscription source')
+      expect(selected.text()).toContain('Unavailable Gemini')
+      expect(selected.text()).toContain('keys.unknownGroup')
+      await wrapper.findAll('[data-testid="key-group-remove"]')[0].trigger('click')
+      expect(wrapper.find('[data-testid="key-group-add"][data-group-id="10"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="key-group-add"][data-group-id="4"]').exists()).toBe(false)
+      await provider(wrapper, 'openai')
+      expect(wrapper.findAll('[data-testid="key-group-add"]').map((row) => Number(row.attributes('data-group-id')))).toEqual([2])
+      wrapper.unmount()
     })
   })
 
@@ -700,5 +1285,43 @@ describe('user KeysView column settings', () => {
       expect(usage()).not.toContain('$')
       consoleError.mockRestore()
     })
+  })
+})
+
+describe('KeysView routing helpers', () => {
+  it.each([true, false])('builds only routing fields for multi-group mode %s', (multiGroup) => {
+    expect(buildKeyRoutingPayload(multiGroup, [2, 1, 2, 99])).toEqual({
+      group_id: 2, multi_group_routing_enabled: multiGroup, billing_group_ids: multiGroup ? [2, 1, 99] : []
+    })
+  })
+
+  it('represents empty drafts without inventing a group', () => {
+    expect(buildKeyRoutingPayload(true, [])).toEqual({ group_id: null, multi_group_routing_enabled: true, billing_group_ids: [] })
+    expect(buildKeyRoutingPayload(false, [])).toEqual({ group_id: null, multi_group_routing_enabled: false, billing_group_ids: [] })
+  })
+
+  it('copies and deduplicates complete routes and falls back to the primary group', () => {
+    const key = baseKey({ multi_group_routing_enabled: true, group_route: { group_ids: [2, 99, 1, 2] } })
+    const ids = getKeyRouteGroupIds(key)
+    expect(ids).toEqual([2, 99, 1])
+    ids.splice(0, 1)
+    expect(key.group_route?.group_ids).toEqual([2, 99, 1, 2])
+    expect(getKeyRouteGroupIds(baseKey({ multi_group_routing_enabled: true }))).toEqual([1])
+    expect(getKeyRouteGroupIds(baseKey({ multi_group_routing_enabled: false, group_route: key.group_route }))).toEqual([1])
+  })
+
+  it('merges selected snapshots with current available group metadata', () => {
+    const key = baseKey({ group: baseGroup({ id: 1, name: 'Primary' }), group_route: { group_ids: [1, 99], groups: [baseGroup({ id: 1, name: 'Snapshot' }), baseGroup({ id: 99, name: 'Old group' })] } })
+    const merged = mergeKeyRouteGroups(key, [baseGroup({ id: 1, name: 'Current' })])
+    expect(merged.map((group) => [group.id, group.name])).toEqual([[1, 'Current'], [99, 'Old group']])
+  })
+
+  it('allows mixed-platform and billing-type candidates in configured order', () => {
+    const groups = [baseGroup({ id: 1, platform: 'openai' }), baseGroup({ id: 2, platform: 'kiro', subscription_type: 'subscription' }), baseGroup({ id: 3, platform: 'gemini' })]
+    expect(filterRouteCompatibleGroups([1, 3], groups).map((group) => group.id)).toEqual([1, 2, 3])
+  })
+
+  it('preserves route order and unknown IDs while removing duplicates', () => {
+    expect(filterCompatibleRouteIds([2, 1, 2, 99, 3, 99], [baseGroup({ id: 1 }), baseGroup({ id: 2 })])).toEqual([2, 1, 99, 3])
   })
 })

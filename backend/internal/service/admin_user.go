@@ -118,6 +118,53 @@ func normalizeUserRole(role, fallback string) (string, error) {
 }
 
 func (s *adminServiceImpl) CreateUser(ctx context.Context, input *CreateUserInput) (*User, error) {
+	user, err := s.newUserFromCreateInput(ctx, input)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.userRepo.Create(ctx, user); err != nil {
+		return nil, err
+	}
+	s.afterAdminUserCreated(ctx, input, user)
+	return user, nil
+}
+
+// CreateUserWithAttributes 在同一数据库事务内创建用户并执行 writeAttributes，任一步失败整体回滚。
+// writeAttributes 收到的上下文携带该事务，仓储需通过 TxFromContext 复用它。
+func (s *adminServiceImpl) CreateUserWithAttributes(ctx context.Context, input *CreateUserInput, writeAttributes func(context.Context, int64) error) (*User, error) {
+	user, err := s.newUserFromCreateInput(ctx, input)
+	if err != nil {
+		return nil, err
+	}
+	persist := func(txCtx context.Context) error {
+		if err := s.userRepo.Create(txCtx, user); err != nil {
+			return err
+		}
+		if writeAttributes == nil {
+			return nil
+		}
+		return writeAttributes(txCtx, user.ID)
+	}
+	if s.entClient != nil && dbent.TxFromContext(ctx) == nil {
+		tx, err := s.entClient.Tx(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = tx.Rollback() }()
+		if err := persist(dbent.NewTxContext(ctx, tx)); err != nil {
+			return nil, err
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+	} else if err := persist(ctx); err != nil {
+		return nil, err
+	}
+	s.afterAdminUserCreated(ctx, input, user)
+	return user, nil
+}
+
+func (s *adminServiceImpl) newUserFromCreateInput(ctx context.Context, input *CreateUserInput) (*User, error) {
 	balance := 0.0
 	if input.Balance != nil {
 		balance = *input.Balance
@@ -147,9 +194,10 @@ func (s *adminServiceImpl) CreateUser(ctx context.Context, input *CreateUserInpu
 	if err := user.SetPassword(input.Password); err != nil {
 		return nil, err
 	}
-	if err := s.userRepo.Create(ctx, user); err != nil {
-		return nil, err
-	}
+	return user, nil
+}
+
+func (s *adminServiceImpl) afterAdminUserCreated(ctx context.Context, input *CreateUserInput, user *User) {
 	// 创建管理员属权限敏感操作，落审计日志（含操作者），便于事后追溯。
 	if user.Role == RoleAdmin {
 		logger.LegacyPrintf("service.admin", "audit: admin user created actor_admin_id=%d target_user_id=%d",
@@ -157,7 +205,6 @@ func (s *adminServiceImpl) CreateUser(ctx context.Context, input *CreateUserInpu
 	}
 	s.assignDefaultSubscriptions(ctx, user.ID)
 	s.assignDefaultPlatformQuotas(ctx, user)
-	return user, nil
 }
 
 func (s *adminServiceImpl) assignDefaultPlatformQuotas(ctx context.Context, user *User) {
@@ -616,11 +663,24 @@ func (s *adminServiceImpl) tryAccrueAffiliateRebateForAdminRecharge(ctx context.
 	}
 }
 
-func (s *adminServiceImpl) GetUserAPIKeys(ctx context.Context, userID int64, page, pageSize int, sortBy, sortOrder string) ([]APIKey, int64, error) {
+func (s *adminServiceImpl) GetUserAPIKeys(ctx context.Context, userID int64, page, pageSize int, sortBy, sortOrder string, filters APIKeyListFilters) ([]APIKey, int64, error) {
 	params := pagination.PaginationParams{Page: page, PageSize: pageSize, SortBy: sortBy, SortOrder: sortOrder}
-	keys, result, err := s.apiKeyRepo.ListByUserID(ctx, userID, params, APIKeyListFilters{})
+	keys, result, err := s.apiKeyRepo.ListByUserID(ctx, userID, params, filters)
 	if err != nil {
 		return nil, 0, err
+	}
+	if repo := s.apiKeyGroupRouteRepository(); repo != nil && len(keys) > 0 {
+		ids := make([]int64, len(keys))
+		for i := range keys {
+			ids[i] = keys[i].ID
+		}
+		routes, err := repo.GetByAPIKeyIDs(ctx, ids)
+		if err != nil {
+			return nil, 0, fmt.Errorf("get api key group routes: %w", err)
+		}
+		for i := range keys {
+			keys[i].GroupRoute = routes[keys[i].ID]
+		}
 	}
 	return keys, result.Total, nil
 }
@@ -640,7 +700,7 @@ func (s *adminServiceImpl) GetUserRPMStatus(ctx context.Context, userID int64) (
 		logger.LegacyPrintf("service.admin", "failed to get user rpm: user_id=%d err=%v", userID, err)
 	}
 
-	keys, _, err := s.GetUserAPIKeys(ctx, userID, 1, 1000, "", "")
+	keys, _, err := s.GetUserAPIKeys(ctx, userID, 1, 1000, "", "", APIKeyListFilters{})
 	if err != nil {
 		return nil, err
 	}

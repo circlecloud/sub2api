@@ -90,12 +90,13 @@ type AttributeDefinitionResponse struct {
 
 // AttributeValueResponse represents attribute value response
 type AttributeValueResponse struct {
-	ID          int64  `json:"id"`
-	UserID      int64  `json:"user_id"`
-	AttributeID int64  `json:"attribute_id"`
-	Value       string `json:"value"`
-	CreatedAt   string `json:"created_at"`
-	UpdatedAt   string `json:"updated_at"`
+	ID           int64  `json:"id"`
+	UserID       int64  `json:"user_id"`
+	AttributeID  int64  `json:"attribute_id"`
+	AttributeKey string `json:"attribute_key"`
+	Value        string `json:"value"`
+	CreatedAt    string `json:"created_at"`
+	UpdatedAt    string `json:"updated_at"`
 }
 
 // --- Helpers ---
@@ -118,15 +119,35 @@ func defToResponse(def *service.UserAttributeDefinition) *AttributeDefinitionRes
 	}
 }
 
-func valueToResponse(val *service.UserAttributeValue) *AttributeValueResponse {
+func valueToResponse(val *service.UserAttributeValue, keys map[int64]string) *AttributeValueResponse {
 	return &AttributeValueResponse{
-		ID:          val.ID,
-		UserID:      val.UserID,
-		AttributeID: val.AttributeID,
-		Value:       val.Value,
-		CreatedAt:   val.CreatedAt.Format("2006-01-02T15:04:05Z07:00"),
-		UpdatedAt:   val.UpdatedAt.Format("2006-01-02T15:04:05Z07:00"),
+		ID:           val.ID,
+		UserID:       val.UserID,
+		AttributeID:  val.AttributeID,
+		AttributeKey: keys[val.AttributeID],
+		Value:        val.Value,
+		CreatedAt:    val.CreatedAt.Format("2006-01-02T15:04:05Z07:00"),
+		UpdatedAt:    val.UpdatedAt.Format("2006-01-02T15:04:05Z07:00"),
 	}
+}
+
+// userAttributeValuesResponse 查一次全部属性定义（含未启用），为每个值补上属性 key。
+func (h *UserAttributeHandler) userAttributeValuesResponse(c *gin.Context, values []service.UserAttributeValue) ([]*AttributeValueResponse, error) {
+	keys := make(map[int64]string)
+	if len(values) > 0 {
+		defs, err := h.attrService.ListDefinitions(c.Request.Context(), false)
+		if err != nil {
+			return nil, err
+		}
+		for i := range defs {
+			keys[defs[i].ID] = defs[i].Key
+		}
+	}
+	out := make([]*AttributeValueResponse, 0, len(values))
+	for i := range values {
+		out = append(out, valueToResponse(&values[i], keys))
+	}
+	return out, nil
 }
 
 // --- Handlers ---
@@ -271,9 +292,10 @@ func (h *UserAttributeHandler) GetUserAttributes(c *gin.Context) {
 		return
 	}
 
-	out := make([]*AttributeValueResponse, 0, len(values))
-	for i := range values {
-		out = append(out, valueToResponse(&values[i]))
+	out, err := h.userAttributeValuesResponse(c, values)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
 	}
 
 	response.Success(c, out)
@@ -314,9 +336,10 @@ func (h *UserAttributeHandler) UpdateUserAttributes(c *gin.Context) {
 		return
 	}
 
-	out := make([]*AttributeValueResponse, 0, len(values))
-	for i := range values {
-		out = append(out, valueToResponse(&values[i]))
+	out, err := h.userAttributeValuesResponse(c, values)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
 	}
 
 	response.Success(c, out)

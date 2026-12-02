@@ -46,6 +46,7 @@ type APIKey struct {
 	User                *User
 	Group               *Group
 	CurrentConcurrency  int
+	GroupRoute          *APIKeyGroupRoute
 
 	// Quota fields
 	Quota     float64    // Quota limit in USD (0 = unlimited)
@@ -142,4 +143,8 @@ type APIKeyListFilters struct {
 	Search  string
 	Status  string
 	GroupID *int64 // nil=不筛选, 0=无分组, >0=指定分组
+	// Name 非空时只按名称做不区分大小写的包含匹配。
+	Name string
+	// GroupIDs 非 nil 时只返回绑定其中任一分组的 key；空切片表示没有可见分组。
+	GroupIDs []int64
 }

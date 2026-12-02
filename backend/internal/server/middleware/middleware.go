@@ -22,6 +22,14 @@ const (
 	ContextKeyAPIKey ContextKey = "api_key"
 	// ContextKeySubscription 订阅上下文键
 	ContextKeySubscription ContextKey = "subscription"
+	// ContextKeyBillingGroupSelection 当前请求命中的计费分组选择
+	ContextKeyBillingGroupSelection ContextKey = "billing_group_selection"
+	// ContextKeyBillingGroupCandidates 当前请求账单可用的候选计费分组列表
+	ContextKeyBillingGroupCandidates ContextKey = "billing_group_candidates"
+	// ContextKeyBillingGroupRouteState 当前多分组请求按原始路由顺序保存的完整状态
+	ContextKeyBillingGroupRouteState ContextKey = "billing_group_route_state"
+	// ContextKeyCurrentGroupUnavailableReason /v1/usage 预览未命中计费分组原因
+	ContextKeyCurrentGroupUnavailableReason ContextKey = "current_group_unavailable_reason"
 	// ContextKeyForcePlatform 强制平台（用于 /antigravity 路由）
 	ContextKeyForcePlatform ContextKey = "force_platform"
 	// ContextKeyOpsFallbackAPIKey 运维错误日志专用回退键。
@@ -62,8 +70,10 @@ func GetForcePlatformFromContext(c *gin.Context) (string, bool) {
 
 // ErrorResponse 标准错误响应结构
 type ErrorResponse struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
+	Code     string            `json:"code"`
+	Message  string            `json:"message"`
+	Reason   string            `json:"reason,omitempty"`
+	Metadata map[string]string `json:"metadata,omitempty"`
 }
 
 // NewErrorResponse 创建错误响应
@@ -72,6 +82,19 @@ func NewErrorResponse(code, message string) ErrorResponse {
 		Code:    code,
 		Message: message,
 	}
+}
+
+// NewStructuredErrorResponse 创建带可本地化上下文的错误响应
+func NewStructuredErrorResponse(code, message, reason string, metadata map[string]string) ErrorResponse {
+	resp := NewErrorResponse(code, message)
+	resp.Reason = reason
+	if len(metadata) > 0 {
+		resp.Metadata = make(map[string]string, len(metadata))
+		for k, v := range metadata {
+			resp.Metadata[k] = v
+		}
+	}
+	return resp
 }
 
 // AbortWithError 中断请求并返回JSON错误
@@ -90,6 +113,12 @@ func abortWithOpenAIQuotaError(c *gin.Context, statusCode int, message string) {
 			"code":    "insufficient_quota",
 		},
 	})
+	c.Abort()
+}
+
+// AbortWithStructuredError 中断请求并返回带 reason/metadata 的 JSON 错误
+func AbortWithStructuredError(c *gin.Context, statusCode int, code, message, reason string, metadata map[string]string) {
+	c.JSON(statusCode, NewStructuredErrorResponse(code, message, reason, metadata))
 	c.Abort()
 }
 

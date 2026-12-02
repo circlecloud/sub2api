@@ -10,6 +10,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 // GroupModelAllowlist 是分组级模型白名单准入中间件。
@@ -31,11 +32,13 @@ import (
 func GroupModelAllowlist() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		apiKey, ok := GetAPIKeyFromContext(c)
-		if !ok || apiKey == nil || apiKey.Group == nil || !apiKey.Group.ModelAllowlistEnabled() {
+		state, multiGroup := GetBillingGroupRouteStateFromContext(c)
+		multiGroup = multiGroup && state != nil && len(state.Statuses) > 1
+		keyRestricted := ok && apiKey != nil && apiKey.ModelAllowlist != nil && apiKey.ModelAllowlist.Enabled && apiKeyRequestChecksModels(c)
+		if !ok || apiKey == nil || (!keyRestricted && (apiKey.Group == nil || (!multiGroup && !apiKey.Group.ModelAllowlistEnabled()))) {
 			c.Next()
 			return
 		}
-		allowlist := apiKey.Group.ModelAllowlist
 		if c.Request == nil {
 			c.Next()
 			return
@@ -56,7 +59,6 @@ func GroupModelAllowlist() gin.HandlerFunc {
 			case http.MethodPost, http.MethodPut, http.MethodPatch:
 				candidates, done := groupModelAllowlistModelsFromBody(c)
 				if !done {
-					// 请求体读取失败（如超限 413）已写出响应。
 					return
 				}
 				models = candidates
@@ -68,12 +70,30 @@ func GroupModelAllowlist() gin.HandlerFunc {
 				}
 			}
 		}
-
-		blocked := ""
-		for _, candidate := range models {
-			if !allowlist.Allows(candidate) {
-				blocked = candidate
+		blocked := blockedBillingGroupModel(apiKey.Group, models)
+		if blocked != "" && multiGroup && CanAdvanceBillingGroupModelAllowlist(c) {
+			selection, _ := GetBillingGroupSelectionFromContext(c)
+			state.RecordSelectionFailureFromError(selection, service.GroupFailurePhaseHandler, service.ErrGroupModelNotSupported)
+			candidates, _ := GetBillingGroupCandidatesFromContext(c)
+			for _, candidate := range candidates {
+				if candidate == nil || candidate.Group == nil || (selection != nil && candidate.SortOrder <= selection.SortOrder) {
+					continue
+				}
+				if err := ValidateBillingGroupEndpoint(c, candidate.Group); err != nil {
+					state.RecordSelectionFailureFromError(candidate, service.GroupFailurePhaseHandler, err)
+					continue
+				}
+				if nextBlocked := blockedBillingGroupModel(candidate.Group, models); nextBlocked != "" {
+					state.RecordSelectionFailureFromError(candidate, service.GroupFailurePhaseHandler, service.ErrGroupModelNotSupported)
+					continue
+				}
+				ApplyAPIKeyBillingGroupSelection(c, apiKey, candidate)
+				c.Request = c.Request.WithContext(service.ClearCompositeRouteContext(c.Request.Context()))
+				blocked = ""
 				break
+			}
+			if blocked != "" && abortWithMultiGroupRouteState(c, state) {
+				return
 			}
 		}
 		if blocked == "" {
@@ -102,6 +122,164 @@ func isResponsesWebSocketRoute(c *gin.Context) bool {
 	return false
 }
 
+// Request-local resolver bindings are set before protocol dispatch so later
+// group switches resolve against the same configured model ownership rules.
+const BillingGroupCompositeResolverKey = "billing_group_composite_resolver"
+const BillingGroupCompositeEndpointKey = "billing_group_composite_endpoint"
+
+const billingGroupRequestModelsKey = "billing_group_original_request_models"
+const billingGroupRequestModelKey = "billing_group_original_request_model"
+const billingGroupBoundRequestKey = "billing_group_bound_request"
+
+// Only replayable generation requests can advance before handler dispatch.
+// Resource operations and explicit cache/account bindings retain their local rejection.
+func CanAdvanceBillingGroupModelAllowlist(c *gin.Context) bool {
+	if c == nil || c.Request == nil || c.Request.Method != http.MethodPost || HasForcePlatform(c) || c.GetBool(billingGroupBoundRequestKey) {
+		return false
+	}
+	path := c.FullPath()
+	if path == "" {
+		path = c.Request.URL.Path
+	}
+	return strings.HasSuffix(path, "/messages") || strings.HasSuffix(path, "/chat/completions") ||
+		strings.HasSuffix(path, "/responses") || strings.HasSuffix(path, "/embeddings") ||
+		strings.HasSuffix(path, "/models/*modelAction")
+}
+
+func ValidateBillingGroupEndpoint(c *gin.Context, group *service.Group) error {
+	if c == nil || c.Request == nil || group == nil || HasForcePlatform(c) {
+		return nil
+	}
+	path := c.FullPath()
+	if path == "" {
+		path = c.Request.URL.Path
+	}
+	if strings.Contains(path, "/v1beta/models/") && group.Platform != service.PlatformGemini && group.Platform != service.PlatformComposite {
+		return service.ErrGroupEndpointNotSupported
+	}
+	return nil
+}
+
+// CaptureBillingGroupRequestModels retains the original admission candidates
+// and an unambiguous public model before any group-specific rewriting.
+func CaptureBillingGroupRequestModels(c *gin.Context) ([]string, bool) {
+	if c == nil || c.Request == nil {
+		return nil, true
+	}
+	if isResponsesWebSocketRoute(c) {
+		// The model belongs to a frame that has not arrived during authentication.
+		c.Set(billingGroupRequestModelsKey, []string(nil))
+		c.Set(billingGroupRequestModelKey, "")
+		return nil, true
+	}
+	if cached, ok := c.Get(billingGroupRequestModelsKey); ok {
+		models, _ := cached.([]string)
+		return models, true
+	}
+	var models []string
+	if model := groupModelAllowlistModelFromParams(c); model != "" {
+		models = []string{model}
+		if state, ok := GetBillingGroupRouteStateFromContext(c); ok && state != nil && len(state.Statuses) > 1 && c.Request.Method == http.MethodPost {
+			// Gemini's model is in the URL, but explicit cache bindings live in
+			// the body and must be observed before considering a group switch.
+			if _, done := groupModelAllowlistModelsFromBody(c); !done {
+				return nil, false
+			}
+			c.Set(billingGroupRequestModelKey, model)
+		}
+	} else {
+		switch c.Request.Method {
+		case http.MethodPost, http.MethodPut, http.MethodPatch:
+			var done bool
+			models, done = groupModelAllowlistModelsFromBody(c)
+			if !done {
+				return nil, false
+			}
+		}
+		if len(models) == 0 {
+			if model := strings.TrimSpace(c.Query("model")); model != "" {
+				models = []string{model}
+			}
+		}
+	}
+	c.Set(billingGroupRequestModelsKey, models)
+	if _, exists := c.Get(billingGroupRequestModelKey); !exists {
+		c.Set(billingGroupRequestModelKey, unambiguousBillingGroupModel(models))
+	}
+	return models, true
+}
+
+func unambiguousBillingGroupModel(models []string) string {
+	model := ""
+	for _, candidate := range models {
+		if model != "" && model != candidate {
+			return ""
+		}
+		model = candidate
+	}
+	return model
+}
+
+func GetBillingGroupRequestModel(c *gin.Context) (string, bool) {
+	if c == nil {
+		return "", false
+	}
+	value, exists := c.Get(billingGroupRequestModelKey)
+	model, _ := value.(string)
+	return model, exists
+}
+
+// EnforceSelectedBillingGroupModelAllowlist validates a final resource-bound
+// selection without opening a new group-rotation path.
+func EnforceSelectedBillingGroupModelAllowlist(c *gin.Context) bool {
+	apiKey, ok := GetAPIKeyFromContext(c)
+	keyRestricted := ok && apiKey != nil && apiKey.ModelAllowlist != nil && apiKey.ModelAllowlist.Enabled && apiKeyRequestChecksModels(c)
+	if !ok || apiKey == nil || (!keyRestricted && (apiKey.Group == nil || !apiKey.Group.ModelAllowlistEnabled())) {
+		return true
+	}
+	models, done := CaptureBillingGroupRequestModels(c)
+	if !done {
+		return false
+	}
+	if len(models) > 0 && apiKeyRequestChecksModels(c) && !EnforceAPIKeyModelAllowlist(c, models...) {
+		return false
+	}
+	if blocked := blockedBillingGroupModel(apiKey.Group, models); blocked != "" {
+		service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
+		MarkIngressRejected(c, IngressRejectModelNotAllowed)
+		groupModelAllowlistErrorWriter(c)(c, http.StatusNotFound, fmt.Sprintf("Model %q is not available for this group", blocked))
+		c.Abort()
+		return false
+	}
+	return true
+}
+
+func blockedBillingGroupModel(group *service.Group, models []string) string {
+	if group == nil || !group.ModelAllowlistEnabled() {
+		return ""
+	}
+	for _, model := range models {
+		if !group.ModelAllowlist.Allows(model) {
+			return model
+		}
+	}
+	return ""
+}
+
+// ValidateBillingGroupModelAllowlist rechecks all original parser candidates on
+// every HTTP group switch. WS turns retain their existing per-frame validation.
+func ValidateBillingGroupModelAllowlist(c *gin.Context, group *service.Group) error {
+	if c == nil || isResponsesWebSocketRoute(c) {
+		return nil
+	}
+	models, _ := c.Get(billingGroupRequestModelsKey)
+	original, _ := models.([]string)
+	if blockedBillingGroupModel(group, original) != "" {
+		return service.ErrGroupModelNotSupported
+	}
+	return nil
+}
+
 // groupModelAllowlistModelsFromBody 读取请求体并提取客户端模型名，随后把请求体
 // 回填（PrereadBody），保证后续 handler 零拷贝重读。读取失败按现有合成中间件
 // 的方式返回 400/413（返回 false 表示已写出响应并 Abort）。
@@ -119,7 +297,17 @@ func groupModelAllowlistModelsFromBody(c *gin.Context) ([]string, bool) {
 		return nil, false
 	}
 	requestmodel.ResetRequestBody(c.Request, body)
-	return requestmodel.FromBodyCandidates(c.FullPath(), c.GetHeader("Content-Type"), body), true
+	if ref, bindingErr := service.FindGeminiCachedContentReference(body); ref != nil || bindingErr != nil {
+		c.Set(billingGroupBoundRequestKey, true)
+	}
+	models := requestmodel.FromBodyCandidates(c.FullPath(), c.GetHeader("Content-Type"), body)
+	// Invalid/ambiguous input must never advertise a guessed or mapped model.
+	if gjson.ValidBytes(body) || requestmodel.ValidMultipartBody(c.GetHeader("Content-Type"), body) {
+		c.Set(billingGroupRequestModelKey, unambiguousBillingGroupModel(models))
+	} else {
+		c.Set(billingGroupRequestModelKey, "")
+	}
+	return models, true
 }
 
 // groupModelAllowlistModelFromParams 从路由参数提取模型名：Gemini 原生 URL 的

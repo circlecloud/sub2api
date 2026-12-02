@@ -180,7 +180,14 @@ func (s *UserAttributeService) GetBatchUserAttributes(ctx context.Context, userI
 
 // UpdateUserAttributes batch updates attribute values for a user
 func (s *UserAttributeService) UpdateUserAttributes(ctx context.Context, userID int64, inputs []UpdateUserAttributeInput) error {
-	// Validate all values before updating
+	if err := s.ValidateUserAttributes(ctx, inputs); err != nil {
+		return err
+	}
+	return s.valueRepo.UpsertBatch(ctx, userID, inputs)
+}
+
+// ValidateUserAttributes 按已启用的属性定义校验输入值，不写入数据。
+func (s *UserAttributeService) ValidateUserAttributes(ctx context.Context, inputs []UpdateUserAttributeInput) error {
 	defs, err := s.defRepo.List(ctx, true)
 	if err != nil {
 		return fmt.Errorf("list definitions: %w", err)
@@ -201,8 +208,7 @@ func (s *UserAttributeService) UpdateUserAttributes(ctx context.Context, userID 
 			return err
 		}
 	}
-
-	return s.valueRepo.UpsertBatch(ctx, userID, inputs)
+	return nil
 }
 
 // validateValue validates a value against its definition

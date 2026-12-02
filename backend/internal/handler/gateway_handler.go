@@ -15,6 +15,8 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
+	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
+	apii18n "github.com/Wei-Shaw/sub2api/internal/i18n"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
@@ -174,19 +176,6 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	reqStream := parsedReq.Stream
 	bindRequestedReasoningEffort(c, body, reqModel)
 	ensureCompositeTargetPlatform(c, apiKey, reqModel)
-	if policyBody, changed, err := applyAnthropicReasoningEffortPolicyForRequest(c, apiKey, body); err != nil {
-		respondOpenAIReasoningEffortPolicyError(c, err, h.errorResponse)
-		return
-	} else if changed {
-		if err := parsedReq.ReplaceBody(policyBody); err != nil {
-			reqLog.Warn("gateway.reasoning_effort_policy_parse_failed", zap.Error(err))
-			h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to apply reasoning effort policy")
-			return
-		}
-		body = parsedReq.Body.Bytes()
-		reqModel = parsedReq.Model
-		reqStream = parsedReq.Stream
-	}
 	reqLog = reqLog.With(zap.String("model", reqModel), zap.Bool("stream", reqStream))
 
 	// 解析渠道级模型映射
@@ -265,9 +254,18 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	// 2. 【新增】Wait后二次检查余额/订阅
 	if err := h.billingCacheService.CheckBillingEligibility(c.Request.Context(), apiKey.User, apiKey, apiKey.Group, subscription, service.QuotaPlatform(c.Request.Context(), apiKey)); err != nil {
 		reqLog.Info("gateway.billing_eligibility_check_failed", zap.Error(err))
-		status, code, message, retryAfter := billingErrorDetails(err)
-		if retryAfter > 0 {
-			c.Header("Retry-After", strconv.Itoa(retryAfter))
+		if !tryAdvanceAPIKeyToNextBillingGroupAfterValidationFailure(c, &apiKey, &subscription, err, streamStarted, false, func(nextKey *service.APIKey, nextSub *service.UserSubscription) error {
+			return h.billingCacheService.CheckBillingEligibility(c.Request.Context(), nextKey.User, nextKey, nextKey.Group, nextSub, service.QuotaPlatform(c.Request.Context(), nextKey))
+		}) {
+			if h.handleMultiGroupRouteUnavailable(c, streamStarted) {
+				return
+			}
+			status, code, message, reason, metadata, retryAfter := billingErrorDetailsWithMetadata(c.Request, err)
+			if retryAfter > 0 {
+				c.Header("Retry-After", strconv.Itoa(retryAfter))
+			}
+			h.handleStreamingAwareErrorWithMetadata(c, status, code, message, reason, metadata, streamStarted)
+			return
 		}
 		h.handleStreamingAwareError(c, status, code, message, streamStarted)
 		return
@@ -339,6 +337,28 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	}
 	// 判断是否真的绑定了粘性会话：有 sessionKey 且已经绑定到某个账号
 	hasBoundSession := sessionKey != "" && sessionBoundAccountID > 0
+	advanceMessagesBillingGroup := func(groupErr error) bool {
+		recordCurrentBillingGroupAccountFailure(c, groupErr, streamStarted, false)
+		if !tryAdvanceAPIKeyToNextBillingGroupValidated(c, &apiKey, &subscription, groupErr, streamStarted, false, func(nextKey *service.APIKey, nextSub *service.UserSubscription) error {
+			return h.billingCacheService.CheckBillingEligibility(c.Request.Context(), nextKey.User, nextKey, nextKey.Group, nextSub, service.QuotaPlatform(c.Request.Context(), nextKey))
+		}) {
+			return false
+		}
+		parsedReq.GroupID = apiKey.GroupID
+		channelMapping, _ = h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, reqModel)
+		if forcePlatform, ok := middleware2.GetForcePlatformFromContext(c); ok {
+			platform = forcePlatform
+		} else if apiKey.Group != nil {
+			platform = apiKey.Group.Platform
+		}
+		sessionKey = sessionHash
+		if platform == service.PlatformGemini && sessionHash != "" {
+			sessionKey = "gemini:" + sessionHash
+		}
+		sessionBoundAccountID = 0
+		hasBoundSession = false
+		return true
+	}
 
 	if platform == service.PlatformGemini {
 		fs := NewFailoverState(h.maxAccountSwitchesGemini, hasBoundSession)
@@ -354,7 +374,17 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					reqLog.Info("gateway.account_select_aborted_client_disconnected", zap.Error(err))
 					return
 				}
-				if len(fs.FailedAccountIDs) == 0 {
+				if len(fs.FailedAccountIDs) == 0 || !isBillingGroupAccountExhaustion(err) {
+					if advanceMessagesBillingGroup(billingGroupSelectionFailoverCause(err, fs.LastFailoverErr)) {
+						if compositePlatformYieldPending(c) {
+							return
+						}
+						fs = NewFailoverState(h.maxAccountSwitchesGemini, false)
+						continue
+					}
+					if h.handleMultiGroupRouteUnavailable(c, streamStarted) {
+						return
+					}
 					cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, reqModel, reqModel, service.PlatformGemini)
 					if !cls.ModelNotFound {
 						markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
@@ -366,11 +396,15 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						zap.Bool("model_not_found", cls.ModelNotFound),
 						zap.Error(err),
 					)
-					message := cls.Message
-					if !cls.ModelNotFound {
-						message = "No available accounts: " + err.Error()
+					if cls.ModelNotFound {
+						h.handleStreamingAwareError(c, cls.Status, cls.ErrType, cls.Message, streamStarted)
+						return
 					}
-					h.handleStreamingAwareError(c, cls.Status, cls.ErrType, message, streamStarted)
+					if clientMessage := accountSelectionClientMessage(err); clientMessage != "No available accounts" {
+						h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", clientMessage, streamStarted)
+						return
+					}
+					h.handleNoAvailableAccounts(c, http.StatusServiceUnavailable, apiKey.GroupID, apiKey.Group, reqModel, service.OpenAIAccountScheduleDecision{}, err, len(fs.FailedAccountIDs), streamStarted)
 					return
 				}
 				action := fs.HandleSelectionExhausted(c.Request.Context())
@@ -383,6 +417,13 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					failoverClientGone(c)
 					return
 				default: // FailoverExhausted
+					if advanceMessagesBillingGroup(terminalErr) {
+						fs = NewFailoverState(h.maxAccountSwitchesGemini, false)
+						continue
+					}
+					if h.handleMultiGroupRouteUnavailable(c, streamStarted) {
+						return
+					}
 					if fs.LastFailoverErr != nil {
 						h.handleFailoverExhausted(c, fs.LastFailoverErr, service.PlatformGemini, streamStarted)
 					} else {
@@ -423,7 +464,20 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						zap.String("model", reqModel),
 						zap.String("platform", platform),
 					)
-					h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "No available accounts", streamStarted)
+					if tryYieldCompositePlatform(c, service.ErrNoAvailableAccounts, streamStarted, false, false) {
+						return
+					}
+					if advanceMessagesBillingGroup(accountSlotUnavailableFailoverCause(c, apiKey, streamStarted, false)) {
+						if compositePlatformYieldPending(c) {
+							return
+						}
+						fs = NewFailoverState(h.maxAccountSwitchesGemini, false)
+						continue
+					}
+					if h.handleMultiGroupRouteUnavailable(c, streamStarted) {
+						return
+					}
+					h.handleNoAvailableAccounts(c, http.StatusServiceUnavailable, apiKey.GroupID, apiKey.Group, reqModel, service.OpenAIAccountScheduleDecision{}, service.ErrNoAvailableAccounts, len(fs.FailedAccountIDs), streamStarted)
 					return
 				}
 				waitScope := accountWaitPlanSlotType(selection.WaitPlan)
@@ -436,7 +490,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						zap.Int64("account_id", account.ID),
 						zap.Int("max_waiting", selection.WaitPlan.MaxWaiting),
 					)
-					h.handleStreamingAwareErrorWithCode(c, http.StatusTooManyRequests, "rate_limit_error", gatewayQueueFullCode, "Too many pending requests, please retry later", streamStarted)
+					h.handleStreamingAwareErrorDetails(c, http.StatusTooManyRequests, "rate_limit_error", gatewayQueueFullCode, "Too many pending requests, please retry later", waitQueueFullReason(waitScope), nil, streamStarted)
 					return
 				}
 				if err == nil && canWait {
@@ -527,7 +581,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						h.handleFailoverExhausted(c, failoverErr, service.PlatformGemini, true)
 						return
 					}
-					action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account.ID, account.Platform, account.GetPoolModeRetryCount(), failoverErr)
+					action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account, account.ID, account.Platform, service.SameAccountFailoverRetryLimit(account), failoverErr)
 					switch action {
 					case FailoverContinue:
 						continue
@@ -668,7 +722,12 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		}
 	}()
 
+billingGroupLoop:
 	for {
+		releaseSessionSlots()
+		// 当前计费组在利润门下实际尝试转发的账号。终值写回只覆盖其中除最终服务账号以外的 ID；
+		// fs.FailedAccountIDs 会被退避重试重置，不能用作这个集合。
+		var attemptedAccountIDs []int64
 		fs := NewFailoverState(h.maxAccountSwitches, hasBoundSession)
 		retryWithFallback := false
 
@@ -692,7 +751,38 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					reqLog.Info("gateway.account_select_aborted_client_disconnected", zap.Error(err))
 					return
 				}
-				if len(fs.FailedAccountIDs) == 0 {
+				if service.IsKiroAccountQueueLimitError(err) {
+					h.handleStreamingAwareErrorWithMetadata(c, http.StatusTooManyRequests, "rate_limit_error", service.KiroAccountQueueTooLongClientMessage, kiroAccountQueueErrorReason(err), nil, streamStarted)
+					return
+				}
+				if len(fs.FailedAccountIDs) == 0 || !isBillingGroupAccountExhaustion(err) {
+					if tryYieldCompositePlatform(c, billingGroupSelectionFailoverCause(err, fs.LastFailoverErr), streamStarted, false, false) {
+						return
+					}
+					recordCurrentBillingGroupAccountFailure(c, err, streamStarted, false)
+					if tryAdvanceAPIKeyToNextBillingGroupValidated(c, &currentAPIKey, &currentSubscription, billingGroupSelectionFailoverCause(err, fs.LastFailoverErr), streamStarted, false, func(nextKey *service.APIKey, nextSub *service.UserSubscription) error {
+						return h.billingCacheService.CheckBillingEligibility(c.Request.Context(), nextKey.User, nextKey, nextKey.Group, nextSub, service.QuotaPlatform(c.Request.Context(), nextKey))
+					}) {
+						if compositePlatformYieldPending(c) {
+							return
+						}
+						if currentAPIKey.Group != nil {
+							fallbackGroupID = currentAPIKey.Group.FallbackGroupIDOnInvalidRequest
+							if forcePlatform, ok := middleware2.GetForcePlatformFromContext(c); ok {
+								platform = forcePlatform
+							} else {
+								platform = currentAPIKey.Group.Platform
+							}
+						}
+						parsedReq.GroupID = currentAPIKey.GroupID
+						channelMapping, _ = h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), currentAPIKey.GroupID, reqModel)
+						hasBoundSession = false
+						sessionBoundAccountID = 0
+						continue billingGroupLoop
+					}
+					if h.handleMultiGroupRouteUnavailable(c, streamStarted) {
+						return
+					}
 					cls := classifyNoAccountErrorFromGin(c, h.gatewayService, currentAPIKey, reqModel, reqModel, platform)
 					if !cls.ModelNotFound {
 						markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
@@ -705,11 +795,15 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						zap.Bool("model_not_found", cls.ModelNotFound),
 						zap.Error(err),
 					)
-					message := cls.Message
-					if !cls.ModelNotFound {
-						message = "No available accounts: " + err.Error()
+					if cls.ModelNotFound {
+						h.handleStreamingAwareError(c, cls.Status, cls.ErrType, cls.Message, streamStarted)
+						return
 					}
-					h.handleStreamingAwareError(c, cls.Status, cls.ErrType, message, streamStarted)
+					if clientMessage := accountSelectionClientMessage(err); clientMessage != "No available accounts" {
+						h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", clientMessage, streamStarted)
+						return
+					}
+					h.handleNoAvailableAccounts(c, http.StatusServiceUnavailable, currentAPIKey.GroupID, currentAPIKey.Group, reqModel, service.OpenAIAccountScheduleDecision{}, err, len(fs.FailedAccountIDs), streamStarted)
 					return
 				}
 				action := fs.HandleSelectionExhausted(c.Request.Context())
@@ -722,6 +816,27 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					failoverClientGone(c)
 					return
 				default: // FailoverExhausted
+					recordCurrentBillingGroupAccountFailure(c, terminalErr, streamStarted, false)
+					if tryAdvanceAPIKeyToNextBillingGroupValidated(c, &currentAPIKey, &currentSubscription, terminalErr, streamStarted, false, func(nextKey *service.APIKey, nextSub *service.UserSubscription) error {
+						return h.billingCacheService.CheckBillingEligibility(c.Request.Context(), nextKey.User, nextKey, nextKey.Group, nextSub, service.QuotaPlatform(c.Request.Context(), nextKey))
+					}) {
+						if currentAPIKey.Group != nil {
+							fallbackGroupID = currentAPIKey.Group.FallbackGroupIDOnInvalidRequest
+							if forcePlatform, ok := middleware2.GetForcePlatformFromContext(c); ok {
+								platform = forcePlatform
+							} else {
+								platform = currentAPIKey.Group.Platform
+							}
+						}
+						parsedReq.GroupID = currentAPIKey.GroupID
+						channelMapping, _ = h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), currentAPIKey.GroupID, reqModel)
+						hasBoundSession = false
+						sessionBoundAccountID = 0
+						continue billingGroupLoop
+					}
+					if h.handleMultiGroupRouteUnavailable(c, streamStarted) {
+						return
+					}
 					if fs.LastFailoverErr != nil {
 						h.handleFailoverExhausted(c, fs.LastFailoverErr, platform, streamStarted)
 					} else {
@@ -772,7 +887,34 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						zap.String("model", reqModel),
 						zap.String("platform", platform),
 					)
-					h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "No available accounts", streamStarted)
+					if tryYieldCompositePlatform(c, service.ErrNoAvailableAccounts, streamStarted, false, false) {
+						return
+					}
+					recordCurrentBillingGroupAccountFailure(c, service.ErrNoAvailableAccounts, streamStarted, false)
+					if tryAdvanceAPIKeyToNextBillingGroupValidated(c, &currentAPIKey, &currentSubscription, accountSlotUnavailableFailoverCause(c, currentAPIKey, streamStarted, false), streamStarted, false, func(nextKey *service.APIKey, nextSub *service.UserSubscription) error {
+						return h.billingCacheService.CheckBillingEligibility(c.Request.Context(), nextKey.User, nextKey, nextKey.Group, nextSub, service.QuotaPlatform(c.Request.Context(), nextKey))
+					}) {
+						if compositePlatformYieldPending(c) {
+							return
+						}
+						if currentAPIKey.Group != nil {
+							fallbackGroupID = currentAPIKey.Group.FallbackGroupIDOnInvalidRequest
+							if forcePlatform, ok := middleware2.GetForcePlatformFromContext(c); ok {
+								platform = forcePlatform
+							} else {
+								platform = currentAPIKey.Group.Platform
+							}
+						}
+						parsedReq.GroupID = currentAPIKey.GroupID
+						channelMapping, _ = h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), currentAPIKey.GroupID, reqModel)
+						hasBoundSession = false
+						sessionBoundAccountID = 0
+						continue billingGroupLoop
+					}
+					if h.handleMultiGroupRouteUnavailable(c, streamStarted) {
+						return
+					}
+					h.handleNoAvailableAccounts(c, http.StatusServiceUnavailable, currentAPIKey.GroupID, currentAPIKey.Group, reqModel, service.OpenAIAccountScheduleDecision{}, service.ErrNoAvailableAccounts, len(fs.FailedAccountIDs), streamStarted)
 					return
 				}
 				waitScope := accountWaitPlanSlotType(selection.WaitPlan)
@@ -785,7 +927,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						zap.Int64("account_id", account.ID),
 						zap.Int("max_waiting", selection.WaitPlan.MaxWaiting),
 					)
-					h.handleStreamingAwareErrorWithCode(c, http.StatusTooManyRequests, "rate_limit_error", gatewayQueueFullCode, "Too many pending requests, please retry later", streamStarted)
+					h.handleStreamingAwareErrorDetails(c, http.StatusTooManyRequests, "rate_limit_error", gatewayQueueFullCode, "Too many pending requests, please retry later", waitQueueFullReason(waitScope), nil, streamStarted)
 					return
 				}
 				if err == nil && canWait {
@@ -1053,21 +1195,20 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 							if retryAfter > 0 {
 								c.Header("Retry-After", strconv.Itoa(retryAfter))
 							}
-							h.handleStreamingAwareError(c, status, code, message, streamStarted)
+							h.handleStreamingAwareErrorWithMetadata(c, status, code, message, reason, metadata, streamStarted)
 							return
 						}
 						// 兜底重试按"直接请求兜底分组"处理：清除强制平台，允许按分组平台调度
 						ctx := context.WithValue(c.Request.Context(), ctxkey.ForcePlatform, "")
 						c.Request = c.Request.WithContext(ctx)
+						applyFallbackGroupContext(c, fallbackAPIKey)
 						currentAPIKey = fallbackAPIKey
-						currentSubscription = nil
+						currentSubscription = fallbackSelection.Subscription
+						platform = fallbackGroup.Platform
+						parsedReq.GroupID = currentAPIKey.GroupID
+						channelMapping, _ = h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), currentAPIKey.GroupID, reqModel)
 						fallbackUsed = true
 						retryWithFallback = true
-						// 原分组账号已确定性失败（prompt too long），先释放其会话注册再走兜底分组
-						for _, acc := range sessionSlotAccounts {
-							h.gatewayService.ReleaseAccountSession(context.Background(), acc, sessionKey)
-						}
-						sessionSlotAccounts = make(map[int64]*service.Account)
 						break
 					}
 					_ = h.antigravityGatewayService.WriteMappedClaudeError(c, account, promptTooLongErr.StatusCode, promptTooLongErr.RequestID, promptTooLongErr.Body)
@@ -1080,7 +1221,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						h.handleFailoverExhausted(c, failoverErr, account.Platform, true)
 						return
 					}
-					action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account.ID, account.Platform, account.GetPoolModeRetryCount(), failoverErr)
+					action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account, account.ID, account.Platform, service.SameAccountFailoverRetryLimit(account), failoverErr)
 					switch action {
 					case FailoverContinue:
 						// 本次尝试已确定性失败，立即释放该账号的会话注册
@@ -1280,31 +1421,49 @@ func (h *GatewayHandler) CodexModels(c *gin.Context) {
 	if value, exists := middleware2.GetForcePlatformFromContext(c); exists {
 		forcedPlatform = strings.TrimSpace(value)
 	}
-	modelIDs := h.codexModelIDsForGroup(c.Request.Context(), apiKey.Group, forcedPlatform)
-	modelIDs = service.FilterCodexModelIDsForGroup(modelIDs, apiKey.Group)
-	body, err := h.gatewayService.BuildCodexModelsManifestForGroup(
-		c.Request.Context(),
-		apiKey.Group,
-		forcedPlatform,
-		modelIDs,
-	)
+	groups := modelRouteGroupsFromContext(c, apiKey)
+	if groups == nil {
+		groups = []*service.Group{apiKey.Group}
+	}
+	bodies := make([][]byte, 0, len(groups))
+	for _, group := range groups {
+		if group.Platform == service.PlatformOpenAI && (forcedPlatform == "" || forcedPlatform == service.PlatformOpenAI) && h.openAIGatewayService != nil {
+			openAIHandler := &OpenAIGatewayHandler{gatewayService: h.openAIGatewayService, maxAccountSwitches: h.maxAccountSwitches}
+			manifest, err := openAIHandler.codexModelsForGroup(c, group)
+			if c.Request.Context().Err() != nil {
+				return
+			}
+			if err != nil {
+				writeOpenAIModelsError(c, pkgerrors.Code(err), "upstream_error", pkgerrors.Message(err))
+				return
+			}
+			bodies = append(bodies, manifest.Body)
+			continue
+		}
+		modelIDs, err := h.codexModelIDsForGroup(c.Request.Context(), group, forcedPlatform)
+		if err != nil {
+			writeOpenAIModelsError(c, pkgerrors.Code(err), "api_error", pkgerrors.Message(err))
+			return
+		}
+		modelIDs = service.FilterCodexDiscoveryModelIDsForGroup(modelIDs, group)
+		body, err := h.gatewayService.BuildCodexModelsManifestForGroup(c.Request.Context(), group, forcedPlatform, modelIDs)
+		if err != nil {
+			h.errorResponse(c, http.StatusInternalServerError, "api_error", "Failed to build Codex models manifest")
+			return
+		}
+		bodies = append(bodies, body)
+	}
+	response, err := mergeModelDiscoveryResponses(bodies, true, c.GetHeader("If-None-Match"))
 	if err != nil {
 		h.errorResponse(c, http.StatusInternalServerError, "api_error", "Failed to build Codex models manifest")
 		return
 	}
-	etag := service.CodexModelsManifestETag(body)
-	c.Header("ETag", etag)
-	if service.CodexModelsManifestETagMatches(c.GetHeader("If-None-Match"), etag) {
-		c.Status(http.StatusNotModified)
-		c.Writer.WriteHeaderNow()
-		return
-	}
-	c.Data(http.StatusOK, "application/json", body)
+	writeOpenAIModelsResponse(c, response)
 }
 
-func (h *GatewayHandler) codexModelIDsForGroup(ctx context.Context, group *service.Group, platformOverride string) []string {
+func (h *GatewayHandler) codexModelIDsForGroup(ctx context.Context, group *service.Group, platformOverride string) ([]string, error) {
 	if h == nil || h.gatewayService == nil || group == nil {
-		return nil
+		return nil, nil
 	}
 
 	groupID := &group.ID
@@ -1323,12 +1482,15 @@ func (h *GatewayHandler) codexModelIDsForGroup(ctx context.Context, group *servi
 			models = group.ModelAllowlist.FilterForListing(models)
 		}
 		if filtered, err := h.gatewayService.FilterCompositeCodexModels(ctx, group.ID, models); err == nil {
-			return filtered
+			return filtered, nil
 		}
-		return models
+		return models, nil
 	}
 
-	availableModels := h.gatewayService.GetAvailableModels(ctx, groupID, platform)
+	availableModels, err := h.gatewayService.GetDiscoveryModelsWithError(ctx, groupID, platform)
+	if err != nil {
+		return nil, err
+	}
 	fallbackModels := defaultCodexModelIDsForPlatform(platform)
 	if group.ModelAllowlistEnabled() {
 		return group.ModelAllowlist.FilterForListing(modelListingSource(platform, availableModels, fallbackModels))
@@ -1336,7 +1498,6 @@ func (h *GatewayHandler) codexModelIDsForGroup(ctx context.Context, group *servi
 	if len(availableModels) > 0 {
 		return availableModels
 	}
-	return fallbackModels
 }
 
 // compositeAvailableModels lists the models the composite group can serve.
@@ -1429,6 +1590,10 @@ type grokModelListItem struct {
 }
 
 func writeGrokModelsList(c *gin.Context, modelIDs []string) {
+	writeModelsListResponse(c, buildGrokModelsList(modelIDs))
+}
+
+func buildGrokModelsList(modelIDs []string) []grokModelListItem {
 	defaults := xai.DefaultModels()
 	defaultsByID := make(map[string]xai.Model, len(defaults))
 	for _, model := range defaults {
@@ -1463,7 +1628,7 @@ func writeGrokModelsList(c *gin.Context, modelIDs []string) {
 		models = append(models, item)
 	}
 
-	writeModelsListResponse(c, models)
+	return models
 }
 
 func grokModelSupportsConfigurableReasoning(modelID string) bool {
@@ -2257,13 +2422,22 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 
 	// 校验 billing eligibility（订阅/余额）
 	// 【注意】不计算并发，但需要校验订阅/余额
-	if err := h.billingCacheService.CheckBillingEligibility(c.Request.Context(), apiKey.User, apiKey, apiKey.Group, subscription, service.QuotaPlatform(c.Request.Context(), apiKey)); err != nil {
-		status, code, message, retryAfter := billingErrorDetails(err)
-		if retryAfter > 0 {
-			c.Header("Retry-After", strconv.Itoa(retryAfter))
+	validateCountTokensBillingGroup := func(candidateKey *service.APIKey, candidateSub *service.UserSubscription) error {
+		return h.billingCacheService.CheckBillingEligibility(c.Request.Context(), candidateKey.User, candidateKey, candidateKey.Group, candidateSub, service.QuotaPlatform(c.Request.Context(), candidateKey))
+	}
+	if err := validateCountTokensBillingGroup(apiKey, subscription); err != nil {
+		if !tryAdvanceAPIKeyToNextBillingGroupAfterValidationFailure(c, &apiKey, &subscription, err, false, false, validateCountTokensBillingGroup) {
+			if h.handleMultiGroupRouteUnavailable(c, false) {
+				return
+			}
+			status, code, message, reason, metadata, retryAfter := billingErrorDetailsWithMetadata(c.Request, err)
+			if retryAfter > 0 {
+				c.Header("Retry-After", strconv.Itoa(retryAfter))
+			}
+			h.errorResponseWithMetadata(c, status, code, message, reason, metadata)
+			return
 		}
-		h.errorResponse(c, status, code, message)
-		return
+		parsedReq.GroupID = apiKey.GroupID
 	}
 
 	// 计算粘性会话 hash
@@ -2539,42 +2713,74 @@ func extractQuotaResetSeconds(err error) int {
 	return int(math.Ceil(secs))
 }
 
-func billingErrorDetails(err error) (status int, code, message string, retryAfter int) {
+func billingErrorDetails(req *http.Request, err error) (status int, code, message string, retryAfter int) {
+	status, code, message, _, _, retryAfter = billingErrorDetailsWithMetadata(req, err)
+	return status, code, message, retryAfter
+}
+
+func billingErrorDetailsWithMetadata(req *http.Request, err error) (status int, code, message, reason string, metadata gin.H, retryAfter int) {
+	appErr := pkgerrors.FromError(err)
+	reason = pkgerrors.Reason(err)
+	metadataMap := map[string]string(nil)
+	if appErr != nil {
+		metadataMap = appErr.Metadata
+	}
+	metadata = billingErrorMetadataPayload(metadataMap)
+
 	if errors.Is(err, service.ErrBillingServiceUnavailable) {
-		msg := pkgerrors.Message(err)
+		msg := localizedBillingMessage(req, reason, reason, metadataMap, pkgerrors.Message(err))
 		if msg == "" {
 			msg = "Billing service temporarily unavailable. Please retry later."
 		}
-		return http.StatusServiceUnavailable, "billing_service_error", msg, 0
+		return http.StatusServiceUnavailable, "billing_service_error", msg, reason, metadata, 0
 	}
-	if errors.Is(err, service.ErrAPIKeyRateLimit5hExceeded) {
-		msg := pkgerrors.Message(err)
-		return http.StatusTooManyRequests, "rate_limit_exceeded", msg, 0
+
+	if errors.Is(err, service.ErrSubscriptionExpired) {
+		msg := localizedBillingMessage(req, "SUBSCRIPTION_EXPIRED", reason, metadataMap, pkgerrors.Message(err))
+		return http.StatusForbidden, "SUBSCRIPTION_EXPIRED", msg, reason, metadata, 0
 	}
-	if errors.Is(err, service.ErrAPIKeyRateLimit1dExceeded) {
-		msg := pkgerrors.Message(err)
-		return http.StatusTooManyRequests, "rate_limit_exceeded", msg, 0
+	if errors.Is(err, service.ErrSubscriptionInvalid) {
+		msg := localizedBillingMessage(req, "SUBSCRIPTION_INVALID", reason, metadataMap, pkgerrors.Message(err))
+		if strings.TrimSpace(msg) == "" {
+			msg = "subscription is invalid or expired"
+		}
+		return http.StatusForbidden, "SUBSCRIPTION_INVALID", msg, reason, metadata, 0
 	}
-	if errors.Is(err, service.ErrAPIKeyRateLimit7dExceeded) {
-		msg := pkgerrors.Message(err)
-		return http.StatusTooManyRequests, "rate_limit_exceeded", msg, 0
+	if errors.Is(err, service.ErrSubscriptionSuspended) {
+		msg := localizedBillingMessage(req, "SUBSCRIPTION_SUSPENDED", reason, metadataMap, pkgerrors.Message(err))
+		if strings.TrimSpace(msg) == "" {
+			msg = "subscription is suspended"
+		}
+		return http.StatusForbidden, "SUBSCRIPTION_SUSPENDED", msg, reason, metadata, 0
 	}
+
+	if errors.Is(err, service.ErrAPIKeyRateLimit5hExceeded) ||
+		errors.Is(err, service.ErrAPIKeyRateLimit1dExceeded) ||
+		errors.Is(err, service.ErrAPIKeyRateLimit7dExceeded) ||
+		errors.Is(err, service.ErrDailyLimitExceeded) ||
+		errors.Is(err, service.ErrWeeklyLimitExceeded) ||
+		errors.Is(err, service.ErrMonthlyLimitExceeded) {
+		msg := localizedBillingMessage(req, "rate_limit_exceeded", reason, metadataMap, pkgerrors.Message(err))
+		return http.StatusTooManyRequests, "rate_limit_exceeded", msg, reason, metadata, 0
+	}
+
 	// 用户/分组 RPM 超限统一映射为 HTTP 429；保留与其它 rate_limit 一致的错误码便于客户端分类。
 	// 返回 Retry-After 秒数（当前分钟剩余秒数），让 SDK 自动退避。
 	if errors.Is(err, service.ErrGroupRPMExceeded) || errors.Is(err, service.ErrUserRPMExceeded) {
-		msg := pkgerrors.Message(err)
+		msg := localizedBillingMessage(req, "rate_limit_exceeded", reason, metadataMap, pkgerrors.Message(err))
 		retrySeconds := 60 - int(time.Now().Unix()%60)
-		return http.StatusTooManyRequests, "rate_limit_exceeded", msg, retrySeconds
+		return http.StatusTooManyRequests, "rate_limit_exceeded", msg, reason, metadata, retrySeconds
 	}
 	if errors.Is(err, service.ErrUserPlatformDailyQuotaExhausted) ||
 		errors.Is(err, service.ErrUserPlatformWeeklyQuotaExhausted) ||
 		errors.Is(err, service.ErrUserPlatformMonthlyQuotaExhausted) {
 		// 与 RPM 超限一致映射 429 + Retry-After，让 SDK 自动退避（而非 403 直接失败）。
 		// 错误码用 rate_limit_exceeded 与 OpenAI 兼容客户端一致；细分类型由 ErrCode + window_resets_at metadata 区分。
-		msg := pkgerrors.Message(err)
-		return http.StatusTooManyRequests, "rate_limit_exceeded", msg, extractQuotaResetSeconds(err)
+		msg := localizedBillingMessage(req, "rate_limit_exceeded", reason, metadataMap, pkgerrors.Message(err))
+		return http.StatusTooManyRequests, "rate_limit_exceeded", msg, reason, metadata, extractQuotaResetSeconds(err)
 	}
-	msg := pkgerrors.Message(err)
+
+	msg := localizedBillingMessage(req, "billing_error", reason, metadataMap, pkgerrors.Message(err))
 	if msg == "" {
 		logger.L().With(
 			zap.String("component", "handler.gateway.billing"),
@@ -2582,7 +2788,29 @@ func billingErrorDetails(err error) (status int, code, message string, retryAfte
 		).Warn("gateway.billing_error_missing_message")
 		msg = "Billing error"
 	}
-	return http.StatusForbidden, "billing_error", msg, 0
+	return http.StatusForbidden, "billing_error", msg, reason, metadata, 0
+}
+
+func billingErrorMetadataPayload(metadata map[string]string) gin.H {
+	if len(metadata) == 0 {
+		return nil
+	}
+	payload := make(gin.H, len(metadata))
+	for key, value := range metadata {
+		key = strings.TrimSpace(key)
+		if key == "" {
+			continue
+		}
+		payload[key] = value
+	}
+	if len(payload) == 0 {
+		return nil
+	}
+	return payload
+}
+
+func localizedBillingMessage(req *http.Request, code, reason string, metadata map[string]string, fallback string) string {
+	return apii18n.LocalizeBillingMessage(req, code, reason, metadata, fallback)
 }
 
 func (h *GatewayHandler) metadataBridgeEnabled() bool {

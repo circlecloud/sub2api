@@ -28,6 +28,12 @@ const geminiCachedContentPersistTimeout = 15 * time.Second
 
 const geminiCachedContentUnavailableMessage = "The account holding this cached content is temporarily unavailable"
 
+// SelectGeminiCachedContentsGroup 在白名单中间件之前绑定资源归属组。
+func (h *GatewayHandler) SelectGeminiCachedContentsGroup(c *gin.Context) bool {
+	_, _, _, ok := h.geminiCachedContentsPreamble(c, "handler.gemini_v1beta.cached_contents.select_group")
+	return ok
+}
+
 // geminiCachedContentsPreamble 校验显式缓存管理接口的公共前置条件：gemini 分组、非 composite 分组、功能已装配。
 func (h *GatewayHandler) geminiCachedContentsPreamble(c *gin.Context, component string) (*service.APIKey, middleware.AuthSubject, *zap.Logger, bool) {
 	apiKey, ok := middleware.GetAPIKeyFromContext(c)
@@ -43,6 +49,34 @@ func (h *GatewayHandler) geminiCachedContentsPreamble(c *gin.Context, component 
 	if h.geminiCachedContentService == nil {
 		googlePlatformError(c, http.StatusNotFound, "Explicit context caching is not enabled")
 		return nil, middleware.AuthSubject{}, nil, false
+	}
+	// 资源操作必须使用缓存所属的已授权候选组，不能沿用集合接口的首个 Gemini 组。
+	if cacheID := c.Param("cacheID"); cacheID != "" {
+		if candidates, hasCandidates := middleware.GetBillingGroupCandidatesFromContext(c); hasCandidates && len(candidates) > 0 {
+			var selected *service.APIKeyGroupSelection
+			for _, candidate := range candidates {
+				if candidate == nil || candidate.Group == nil || !candidate.Group.IsActive() || candidate.Group.Platform != service.PlatformGemini {
+					continue
+				}
+				_, err := h.geminiCachedContentService.Resolve(c.Request.Context(), apiKey.ID, &candidate.Group.ID, cacheID)
+				if errors.Is(err, service.ErrGeminiCachedContentNotFound) {
+					continue
+				}
+				if err != nil {
+					requestLogger(c, component).Error("gemini.cached_content.lookup_failed", zap.Error(err))
+					googleError(c, http.StatusInternalServerError, "Failed to load cached content")
+					return nil, middleware.AuthSubject{}, nil, false
+				}
+				selected = candidate
+				break
+			}
+			if selected == nil {
+				googleError(c, http.StatusForbidden, service.GeminiCachedContentNotFoundMessage)
+				return nil, middleware.AuthSubject{}, nil, false
+			}
+			apiKey = cloneAPIKeyForBillingGroup(apiKey, selected.Group)
+			applyBillingGroupContext(c, apiKey, selected)
+		}
 	}
 	if apiKey.Group == nil || apiKey.GroupID == nil || apiKey.Group.Platform == service.PlatformComposite {
 		googleError(c, http.StatusBadRequest, "Explicit context caching is not supported for this API key group")

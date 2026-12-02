@@ -8,7 +8,7 @@ vi.mock('@/api/client', () => ({
   apiClient: { get },
 }))
 
-import { getUsageSummary } from '@/api/admin/groups'
+import { getAll, getUsageSummary } from '@/api/admin/groups'
 
 describe('admin group usage summary API', () => {
   beforeEach(() => {
@@ -25,5 +25,19 @@ describe('admin group usage summary API', () => {
     await expect(getUsageSummary()).resolves.toEqual(summary)
 
     expect(get).toHaveBeenCalledWith('/admin/groups/usage-summary')
+  })
+
+  it('forwards cancellation when loading active group candidates', async () => {
+    const controller = new AbortController()
+    await getAll({ signal: controller.signal })
+    expect(get).toHaveBeenCalledWith('/admin/groups/all', { params: undefined, signal: controller.signal })
+  })
+
+  it('forwards cancellation across paginated inventory requests', async () => {
+    const controller = new AbortController()
+    get.mockResolvedValueOnce({ data: { items: [{ id: 1 }], pages: 2 } }).mockResolvedValueOnce({ data: { items: [{ id: 2 }], pages: 2 } })
+    await expect(getAll({ include_inactive: true, signal: controller.signal })).resolves.toEqual([{ id: 1 }, { id: 2 }])
+    expect(get).toHaveBeenCalledTimes(2)
+    expect(get.mock.calls.every((call) => call[1].signal === controller.signal)).toBe(true)
   })
 })

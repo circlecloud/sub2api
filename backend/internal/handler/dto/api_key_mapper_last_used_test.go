@@ -45,3 +45,24 @@ func TestAPIKeyFromService_MapsNilLastUsedAt(t *testing.T) {
 	require.Nil(t, out.LastUsedAt)
 	require.Nil(t, out.LastUsedIP)
 }
+
+func TestAPIKeyFromService_MapsMultiGroupRoute(t *testing.T) {
+	src := &service.APIKey{
+		ID:     7,
+		UserID: 2,
+		Key:    "sk-map-group-route",
+		Name:   "GroupRoute",
+		Status: service.StatusActive,
+		GroupRoute: &service.APIKeyGroupRoute{
+			APIKeyID: 7,
+			GroupIDs: []int64{11, 12},
+		},
+	}
+
+	out := APIKeyFromService(src)
+	require.NotNil(t, out)
+	require.True(t, out.MultiGroupRoutingEnabled)
+	require.NotNil(t, out.GroupRoute)
+	require.Equal(t, int64(7), out.GroupRoute.APIKeyID)
+	require.Equal(t, []int64{11, 12}, out.GroupRoute.GroupIDs)
+}

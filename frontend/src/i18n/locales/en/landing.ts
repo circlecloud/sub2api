@@ -148,6 +148,13 @@ export default {
     // Status
     quotaMode: 'Key Quota Mode',
     walletBalance: 'Wallet Balance',
+    multiGroupRouting: 'Multi-group routing',
+    currentGroup: 'Current group',
+    billingMode: 'Billing mode',
+    subscriptionBilling: 'Subscription billing',
+    balanceBilling: 'Balance billing',
+    groupRouteOrder: 'Group order',
+    unavailableReason: 'Unavailable reason',
     // Ring card titles
     totalQuota: 'Total Quota',
     limit5h: '5-Hour Limit',

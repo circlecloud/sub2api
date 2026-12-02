@@ -19,6 +19,7 @@ import (
 
 type authRepoStub struct {
 	getByKeyForAuth   func(ctx context.Context, key string) (*APIKey, error)
+	getKeyAndOwnerID  func(ctx context.Context, id int64) (string, int64, error)
 	listKeysByUserID  func(ctx context.Context, userID int64) ([]string, error)
 	listKeysByGroupID func(ctx context.Context, groupID int64) ([]string, error)
 }
@@ -32,7 +33,10 @@ func (s *authRepoStub) GetByID(ctx context.Context, id int64) (*APIKey, error) {
 }
 
 func (s *authRepoStub) GetKeyAndOwnerID(ctx context.Context, id int64) (string, int64, error) {
-	panic("unexpected GetKeyAndOwnerID call")
+	if s.getKeyAndOwnerID == nil {
+		panic("unexpected GetKeyAndOwnerID call")
+	}
+	return s.getKeyAndOwnerID(ctx, id)
 }
 
 func (s *authRepoStub) GetByKey(ctx context.Context, key string) (*APIKey, error) {
@@ -531,6 +535,36 @@ func TestAPIKeyService_InvalidateAuthCacheByGroupID(t *testing.T) {
 
 	svc.InvalidateAuthCacheByGroupID(context.Background(), 9)
 	require.Len(t, cache.deleteAuthKeys, 2)
+}
+
+func TestAPIKeyService_InvalidateAuthCacheByGroupID_IncludesRouteNonPrimary(t *testing.T) {
+	cache := &authCacheStub{}
+	repo := &authRepoStub{
+		listKeysByGroupID: func(ctx context.Context, groupID int64) ([]string, error) {
+			require.Equal(t, int64(9), groupID)
+			return []string{"k-primary", "k-dup"}, nil
+		},
+		getKeyAndOwnerID: func(ctx context.Context, id int64) (string, int64, error) {
+			switch id {
+			case 10:
+				return "k-route", 7, nil
+			case 11:
+				return "k-dup", 7, nil
+			default:
+				require.Failf(t, "unexpected api key id", "%d", id)
+				return "", 0, nil
+			}
+		},
+	}
+	routeRepo := &groupRouteRepoStub{listIDsByGroup: map[int64][]int64{9: {10, 11}}}
+	cfg := &config.Config{APIKeyAuth: config.APIKeyAuthCacheConfig{L2TTLSeconds: 60}}
+	svc := NewAPIKeyService(repo, nil, nil, nil, nil, cache, cfg, WithAPIKeyGroupRouteRepository(routeRepo))
+
+	svc.InvalidateAuthCacheByGroupID(context.Background(), 9)
+
+	require.Len(t, cache.deleteAuthKeys, 3)
+	require.ElementsMatch(t, []string{svc.authCacheKey("k-primary"), svc.authCacheKey("k-dup"), svc.authCacheKey("k-route")}, cache.deleteAuthKeys)
+	require.Equal(t, []int64{9}, routeRepo.listedGroupIDs)
 }
 
 func TestAPIKeyService_InvalidateAuthCacheByKey(t *testing.T) {

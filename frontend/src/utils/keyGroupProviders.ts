@@ -1,4 +1,4 @@
-import type { GroupPlatform } from '@/types'
+import type { Group, GroupPlatform } from '@/types'
 
 export type KeyGroupProvider = 'anthropic' | 'openai' | 'domestic' | 'other'
 
@@ -24,6 +24,13 @@ const PROVIDER_BY_PLATFORM: Record<GroupPlatform, KeyGroupProvider> = {
 
 export function getKeyGroupProvider(platform: GroupPlatform): KeyGroupProvider {
   return PROVIDER_BY_PLATFORM[platform] ?? 'other'
+}
+
+/** A scoped subscription source is only bindable when its scope includes itself. */
+export function isKeyGroupSelectable(group: Pick<Group, 'id' | 'status' | 'subscription_type' | 'extra'>): boolean {
+  if (group.status === 'inactive') return false
+  const usableGroupIds = group.extra?.subscription?.usable_group_ids
+  return group.subscription_type !== 'subscription' || !usableGroupIds?.length || usableGroupIds.includes(group.id)
 }
 
 // Collections use representative provider marks rather than an invented brand logo.

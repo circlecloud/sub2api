@@ -607,6 +607,8 @@ export default {
       apiKeys: 'API密钥',
       userApiKeys: '用户 API 密钥',
       noApiKeys: '此用户暂无 API 密钥',
+      failedToLoadKeyGroups: '用户可用分组加载失败',
+      unbindKeyGroup: '解除分组绑定',
       group: '分组',
       none: '无',
       groupChangedSuccess: '分组修改成功',
