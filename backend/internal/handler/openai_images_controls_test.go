@@ -686,6 +686,7 @@ func TestOpenAIImageQualityPolicy_ForcedTextToolPreservesRequestModelOnFallback(
 	} {
 		t.Run(string(route.protocol), func(t *testing.T) {
 			c, _, key := newBillingGroupFailoverTestContext(t)
+			key.Group.AllowImageGeneration = true
 			h := &OpenAIGatewayHandler{}
 			ctx := h.withOpenAIImageGenerationToolContext(c, key, route.protocol, "gpt-5.4", []byte(route.body))
 			require.True(t, service.OpenAIImageGenerationToolForcedFromContext(ctx))

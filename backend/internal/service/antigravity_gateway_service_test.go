@@ -558,6 +558,137 @@ func TestAntigravityTestConnectionWithPrompt_InvalidAttachmentsFailBeforeUpstrea
 	}
 }
 
+func TestAntigravityTestConnectionWithPrompt_ImageAliasAttachmentsRequireAuthenticationAndWhitelist(t *testing.T) {
+	for _, accountType := range []string{AccountTypeOAuth, AccountTypeUpstream} {
+		t.Run(accountType, func(t *testing.T) {
+			upstream := &queuedHTTPUpstreamStub{}
+			svc := &AntigravityGatewayService{httpUpstream: upstream}
+			account := &Account{
+				Platform: PlatformAntigravity, Type: accountType,
+				Credentials: map[string]any{"model_mapping": map[string]any{"image-alias": "gemini-2.5-flash-image"},
+					"access_token": "test-token", "api_key": "test-token", "project_id": "test-project"},
+			}
+			opts := AccountTestOptions{
+				ImageDataURL: "data:image/png;base64,YQ==",
+				TextFiles:    []AccountTestTextFile{{Filename: "说明.txt", FileData: "data:text/plain;base64,aGk="}},
+			}
+			result, err := svc.TestConnectionWithPrompt(context.Background(), account, "image-alias", "画一只猫", opts)
+			require.ErrorContains(t, err, "token provider not configured")
+			require.Nil(t, result)
+			svc.tokenProvider = &AntigravityTokenProvider{}
+			result, err = svc.TestConnectionWithPrompt(context.Background(), account, "unlisted-image-alias", "画一只猫", opts)
+			require.ErrorContains(t, err, "not in whitelist")
+			require.Nil(t, result)
+			require.Zero(t, upstream.callCount)
+		})
+	}
+}
+
+func TestAntigravityBuildGeminiTestRequest_ImageOptions(t *testing.T) {
+	svc := &AntigravityGatewayService{}
+	for _, tc := range []struct {
+		name, model, ratio, size, wantRatio, wantSize, wantError string
+	}{
+		{"pro", "models/GEMINI-3-PRO-IMAGE-PREVIEW-VIP", " 16:9 ", " 2k ", "16:9", "2K", ""},
+		{"flash", "gemini-3.1-flash-image-preview", "1:8", "512", "1:8", "512", ""},
+		{"flash25", "gemini-2.5-flash-image", "21:9", "", "21:9", "", ""},
+		{"lite_default", "gemini-3.1-flash-lite-image", "1:1", "", "1:1", "", ""},
+		{"text_rejected", "gemini-2.5-flash", "1:1", "", "", "", "require a Gemini image model"},
+		{"flash25_size", "gemini-2.5-flash-image", "16:9", "1K", "", "", "gemini_image_size"},
+		{"pro_ratio", "gemini-3-pro-image", "1:4", "", "", "", "gemini_aspect_ratio"},
+		{"lite_resolution", "gemini-3.1-flash-lite-image", "1:1", "4K", "", "", "only supports default"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := svc.buildGeminiTestRequestWithPrompt("test-project", tc.model, "draw", AccountTestOptions{GeminiAspectRatio: tc.ratio, GeminiImageSize: tc.size})
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				require.Empty(t, raw)
+				return
+			}
+			require.NoError(t, err)
+			var wrapped map[string]any
+			require.NoError(t, json.Unmarshal(raw, &wrapped))
+			require.Equal(t, tc.model, wrapped["model"])
+			request := wrapped["request"].(map[string]any)
+			generation := request["generationConfig"].(map[string]any)
+			config := generation["imageConfig"].(map[string]any)
+			require.Equal(t, tc.wantRatio, config["aspectRatio"])
+			if tc.wantSize == "" {
+				require.NotContains(t, config, "imageSize")
+			} else {
+				require.Equal(t, tc.wantSize, config["imageSize"])
+			}
+			require.Equal(t, []any{"TEXT", "IMAGE"}, generation["responseModalities"])
+			require.NotEmpty(t, request["systemInstruction"])
+		})
+	}
+	_, err := svc.buildClaudeTestRequestWithPrompt("test-project", "claude-sonnet-4-6", "hi", AccountTestOptions{GeminiAspectRatio: "1:1"})
+	require.ErrorContains(t, err, "require the Gemini image test route")
+}
+
+func TestAntigravityTestConnectionWithPrompt_GeminiImageOptions(t *testing.T) {
+	for _, accountType := range []string{AccountTypeOAuth, AccountTypeUpstream} {
+		for _, tc := range []struct {
+			name, model, ratio, size, wantRatio string
+		}{
+			{"default", "gemini-3.1-flash-image", "", "", "1:1"},
+			{"pro", "gemini-3-pro-image-preview", "16:9", "2K", "16:9"},
+			{"flash", "gemini-3.1-flash-image-preview", "8:1", "512", "8:1"},
+			{"lite_default", "gemini-3.1-flash-lite-image", "1:1", "", "1:1"},
+		} {
+			t.Run(accountType+"/"+tc.name, func(t *testing.T) {
+				upstream := &queuedHTTPUpstreamStub{responses: []*http.Response{{
+					StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body: io.NopCloser(strings.NewReader("data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"},{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"QUJD\"}}]},\"finishReason\":\"STOP\"}]}}\n\n")),
+				}}}
+				svc := &AntigravityGatewayService{settingService: NewSettingService(&antigravitySettingRepoStub{}, &config.Config{}), tokenProvider: &AntigravityTokenProvider{}, httpUpstream: upstream}
+				account := &Account{ID: 101, Platform: PlatformAntigravity, Type: accountType, Status: StatusActive, Concurrency: 1, Credentials: map[string]any{
+					"access_token": "test-token", "api_key": "test-token", "project_id": "test-project",
+					"model_mapping": map[string]any{"image-*": tc.model, tc.model: "claude-sonnet-4-6"},
+				}}
+				result, err := svc.TestConnectionWithPrompt(context.Background(), account, "image-alias", "draw", AccountTestOptions{GeminiAspectRatio: tc.ratio, GeminiImageSize: tc.size})
+				require.NoError(t, err)
+				require.Equal(t, tc.model, result.MappedModel)
+				require.Equal(t, "ok", result.Text)
+				require.Len(t, result.Images, 1)
+				require.Equal(t, "data:image/png;base64,QUJD", result.Images[0].ImageURL)
+				require.Equal(t, 1, upstream.callCount)
+				var wrapped map[string]any
+				require.NoError(t, json.Unmarshal(upstream.requestBodies[0], &wrapped))
+				require.Equal(t, tc.model, wrapped["model"])
+				request := wrapped["request"].(map[string]any)
+				generation := request["generationConfig"].(map[string]any)
+				config := generation["imageConfig"].(map[string]any)
+				require.Equal(t, tc.wantRatio, config["aspectRatio"])
+				if tc.size == "" {
+					require.NotContains(t, config, "imageSize")
+				} else {
+					require.Equal(t, tc.size, config["imageSize"])
+				}
+				require.Equal(t, []any{"TEXT", "IMAGE"}, generation["responseModalities"])
+			})
+		}
+	}
+}
+
+func TestAntigravityTestConnectionWithPrompt_GeminiImageOptionsFailBeforeAuthentication(t *testing.T) {
+	for _, tc := range []struct{ name, model, ratio, size, want string }{
+		{"mapped_claude", "claude-sonnet-4-6", "1:1", "", "require a Gemini image model"},
+		{"mapped_text", "gemini-2.5-flash", "", "2K", "require a Gemini image model"},
+		{"mapped_flash25", "gemini-2.5-flash-image", "16:9", "2K", "gemini_image_size 2K is not supported"},
+		{"mapped_lite", "gemini-3.1-flash-lite-image", "16:9", "", "only supports default test options"},
+		{"mapped_non_native_route", "models/gemini-3-pro-image", "16:9", "2K", "require the Gemini image test route"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := &Account{ID: 1, Platform: PlatformAntigravity, Type: AccountTypeOAuth, Credentials: map[string]any{"model_mapping": map[string]any{"image-alias": tc.model}}}
+			upstream := &queuedHTTPUpstreamStub{}
+			svc := &AntigravityGatewayService{httpUpstream: upstream}
+			_, err := svc.TestConnectionWithPrompt(context.Background(), account, "image-alias", "draw", AccountTestOptions{GeminiAspectRatio: tc.ratio, GeminiImageSize: tc.size})
+			require.ErrorContains(t, err, tc.want)
+			require.Zero(t, upstream.callCount)
+		})
+	}
+}
 
 func TestAntigravityBuildGeminiTestRequest_ImageGenerationDefaults(t *testing.T) {
 	svc := &AntigravityGatewayService{}

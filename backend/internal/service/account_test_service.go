@@ -461,6 +461,9 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
 	}
 	audit.platform = account.Platform
 	bindAccountTestPlatform(c, account)
+	if testOpts.hasGeminiImageOptions() && ((!account.IsGemini() && account.Platform != PlatformAntigravity) || account.IsBasispointsExcelShadow()) {
+		return s.sendErrorAndEnd(c, "Gemini image options require a Gemini or Antigravity account")
+	}
 	// Validate attachment budgets and content before any provider can send a request.
 	input, err := prepareAccountTestTextInput(prompt, testOpts)
 	if err != nil {
@@ -2822,20 +2825,9 @@ func geminiDefaultTestModel(account *Account) string {
 func (s *AccountTestService) testGeminiAccountConnection(c *gin.Context, account *Account, modelID string, prompt string, opts ...AccountTestOptions) error {
 	ctx := c.Request.Context()
 
-	// Determine the model to use
-	testModelID := modelID
-	if testModelID == "" {
-		testModelID = geminiDefaultTestModel(account)
-	}
-
-	// For static upstream credentials with model mapping, map the model
-	if account.Type == AccountTypeAPIKey || account.Type == AccountTypeServiceAccount {
-		mapping := account.GetModelMapping()
-		if len(mapping) > 0 {
-			if mappedModel, exists := mapping[testModelID]; exists {
-				testModelID = mappedModel
-			}
-		}
+	testModelID := accountTestGeminiModel(account, modelID)
+	if account.Platform == PlatformAntigravity && testModelID == "" {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("model %s not in whitelist", modelID))
 	}
 
 	// Set SSE headers
@@ -2898,10 +2890,16 @@ func (s *AccountTestService) testGeminiAccountConnection(c *gin.Context, account
 // APIKey 类型走原生协议（与 gateway_handler 路由一致），OAuth/Upstream 走 CRS 中转。
 func (s *AccountTestService) routeAntigravityTest(c *gin.Context, account *Account, modelID string, prompt string) error {
 	if account.Type == AccountTypeAPIKey {
-		if strings.HasPrefix(modelID, "gemini-") {
-			return s.testGeminiAccountConnection(c, account, modelID, prompt)
+		if _, err := accountTestGeminiImageConfig(mappedModel, options); err != nil {
+			return s.sendErrorAndEnd(c, err.Error())
 		}
-		return s.testClaudeAccountConnection(c, account, modelID)
+		if options.hasGeminiImageOptions() && !strings.HasPrefix(mappedModel, "gemini-") {
+			return s.sendErrorAndEnd(c, "Gemini image options require the Gemini image test route")
+		}
+		if strings.HasPrefix(mappedModel, "gemini-") {
+			return s.testGeminiAccountConnection(c, account, modelID, prompt, opts...)
+		}
+		return s.testClaudeAccountConnection(c, account, modelID, opts...)
 	}
 	return s.testAntigravityAccountConnection(c, account, modelID, prompt, opts...)
 }
@@ -3076,59 +3074,6 @@ func (s *AccountTestService) buildCodeAssistRequest(ctx context.Context, accessT
 	req.Header.Set("User-Agent", geminicli.GeminiCLIUserAgent)
 
 	return req, nil
-}
-
-// createGeminiTestPayload creates a minimal test payload for Gemini API.
-// Image models use the image-generation path so the frontend can preview the returned image.
-func createGeminiTestPayload(modelID string, prompt string) []byte {
-	if isImageGenerationModel(modelID) {
-		imagePrompt := strings.TrimSpace(prompt)
-		if imagePrompt == "" {
-			imagePrompt = defaultGeminiImageTestPrompt
-		}
-
-		payload := map[string]any{
-			"contents": []map[string]any{
-				{
-					"role": "user",
-					"parts": []map[string]any{
-						{"text": imagePrompt},
-					},
-				},
-			},
-			"generationConfig": map[string]any{
-				"responseModalities": []string{"TEXT", "IMAGE"},
-				"imageConfig": map[string]any{
-					"aspectRatio": "1:1",
-				},
-			},
-		}
-		bytes, _ := json.Marshal(payload)
-		return bytes
-	}
-
-	textPrompt := strings.TrimSpace(prompt)
-	if textPrompt == "" {
-		textPrompt = defaultGeminiTextTestPrompt
-	}
-
-	payload := map[string]any{
-		"contents": []map[string]any{
-			{
-				"role": "user",
-				"parts": []map[string]any{
-					{"text": textPrompt},
-				},
-			},
-		},
-		"systemInstruction": map[string]any{
-			"parts": []map[string]any{
-				{"text": "You are a helpful AI assistant."},
-			},
-		},
-	}
-	bytes, _ := json.Marshal(payload)
-	return bytes
 }
 
 // processGeminiStream processes SSE stream from Gemini API

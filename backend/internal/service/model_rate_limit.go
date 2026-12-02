@@ -130,6 +130,15 @@ func WithOpenAIImageGenerationIntent(ctx context.Context) context.Context {
 	return context.WithValue(ctx, ctxkey.OpenAIImageGenerationIntent, true)
 }
 
+// WithOpenAIImageGenerationIntentNone clears image intent on a redispatched
+// request without replacing its cancellation or authentication context.
+func WithOpenAIImageGenerationIntentNone(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, ctxkey.OpenAIImageGenerationIntent, false)
+}
+
 func OpenAIImageGenerationIntentFromContext(ctx context.Context) bool {
 	if ctx == nil {
 		return false

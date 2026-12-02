@@ -407,8 +407,32 @@ func (s *AntigravityGatewayService) TestConnection(ctx context.Context, account 
 	return s.TestConnectionWithPrompt(ctx, account, modelID, "")
 }
 
-// TestConnectionWithPrompt 测试 Antigravity 账号连接，支持为图片生成模型指定测试提示词。
-func (s *AntigravityGatewayService) TestConnectionWithPrompt(ctx context.Context, account *Account, modelID string, prompt string) (*TestConnectionResult, error) {
+// TestConnectionWithPrompt 测试 Antigravity 账号连接，支持测试消息和附件。
+func (s *AntigravityGatewayService) TestConnectionWithPrompt(ctx context.Context, account *Account, modelID string, prompt string, opts ...AccountTestOptions) (*TestConnectionResult, error) {
+	options := firstAccountTestOptions(opts)
+	input, err := prepareAccountTestTextInput(prompt, options)
+	if err != nil {
+		return nil, fmt.Errorf("构建请求失败: %w", err)
+	}
+	options.textInput = input
+	account, err = hydrateAntigravityModelDefaults(ctx, s.settingService, account)
+	if err != nil {
+		return nil, err
+	}
+
+	// Validate native image options against the mapped model before authentication.
+	mappedModel := s.getMappedModel(account, modelID)
+	if options.hasGeminiImageOptions() {
+		if mappedModel == "" {
+			return nil, fmt.Errorf("model %s not in whitelist", modelID)
+		}
+		if _, err := accountTestGeminiImageConfig(mappedModel, options); err != nil {
+			return nil, err
+		}
+		if !shouldUseAntigravityGeminiTestRequest(modelID, mappedModel) {
+			return nil, errors.New("Gemini image options require the Gemini image test route")
+		}
+	}
 
 	// 获取 token
 	if s.tokenProvider == nil {
@@ -423,9 +447,6 @@ func (s *AntigravityGatewayService) TestConnectionWithPrompt(ctx context.Context
 	if err != nil {
 		return nil, err
 	}
-
-	// 模型映射
-	mappedModel := s.getMappedModel(account, modelID)
 	if mappedModel == "" {
 		return nil, fmt.Errorf("model %s not in whitelist", modelID)
 	}
@@ -572,34 +593,53 @@ func testConnectionHandleError(
 	return nil
 }
 
-// buildGeminiTestRequestWithPrompt 构建 Gemini 格式测试请求
-// 文本模型使用最小 token 消耗：输入 "." + maxOutputTokens: 1；图片模型使用图片生成配置
-func (s *AntigravityGatewayService) buildGeminiTestRequestWithPrompt(projectID, model, prompt string) ([]byte, error) {
-	if isImageGenerationModel(model) {
-		imagePrompt := strings.TrimSpace(prompt)
-		if imagePrompt == "" {
-			imagePrompt = defaultGeminiImageTestPrompt
-		}
-		payload := map[string]any{
-			"contents": []map[string]any{
-				{
-					"role": "user",
-					"parts": []map[string]any{
-						{"text": imagePrompt},
-					},
-				},
-			},
-			"systemInstruction": map[string]any{
-				"parts": []map[string]any{
-					{"text": antigravity.GetDefaultIdentityPatch()},
-				},
-			},
-			"generationConfig": map[string]any{
-				"responseModalities": []string{"TEXT", "IMAGE"},
-				"imageConfig": map[string]any{
-					"aspectRatio": "1:1",
-				},
-			},
+// buildGeminiTestRequestWithPrompt 构建 Gemini 格式测试请求。
+// 文本探测保留默认 hi 提示词和足够的输出预算，支持消息原文与附件；图片模型保留图片生成配置。
+func (s *AntigravityGatewayService) buildGeminiTestRequestWithPrompt(projectID, model, prompt string, opts ...AccountTestOptions) ([]byte, error) {
+	prepared, err := prepareAntigravityTestRequest(model, prompt, firstAccountTestOptions(opts), true)
+	if err != nil {
+		return nil, err
+	}
+	return s.wrapV1InternalRequest(projectID, model, prepared.request)
+}
+
+type preparedAntigravityTest struct {
+	input      *accountTestTextInput
+	request    json.RawMessage
+	imageModel bool
+}
+
+// Preparation is independent of transport, credentials and protocol envelopes.
+func prepareAntigravityTestRequest(model, prompt string, options AccountTestOptions, geminiModel bool) (*preparedAntigravityTest, error) {
+	input, err := prepareAccountTestTextInput(prompt, options)
+	if err != nil {
+		return nil, err
+	}
+	var request []byte
+	if geminiModel {
+		request, err = prepareAntigravityGeminiTestRequest(model, prompt, options)
+	} else {
+		request, err = prepareAntigravityClaudeTestRequest(model, prompt, options)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &preparedAntigravityTest{input: input, request: request, imageModel: isImageGenerationModel(model)}, nil
+}
+
+func prepareAntigravityGeminiTestRequest(model, prompt string, options AccountTestOptions) ([]byte, error) {
+	imageConfig, err := accountTestGeminiImageConfig(model, options)
+	if err != nil {
+		return nil, err
+	}
+	input, err := prepareAccountTestTextInput(prompt, options)
+	if err != nil {
+		return nil, err
+	}
+	if imageConfig != nil {
+		payload := accountTestGeminiImageRequest(input, imageConfig)
+		payload["systemInstruction"] = map[string]any{
+			"parts": []map[string]any{{"text": antigravity.GetDefaultIdentityPatch()}},
 		}
 		payloadBytes, _ := json.Marshal(payload)
 		return s.wrapV1InternalRequest(projectID, model, payloadBytes)

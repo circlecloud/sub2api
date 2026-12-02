@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"mime/multipart"
 	"net/textproto"
 	"path"
+	"slices"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -220,6 +222,187 @@ func (input *accountTestTextInput) ChatContent(fallback string) any {
 	return content
 }
 
+// NormalizeAccountTestGeminiImageOptions validates the native Gemini image enums.
+func NormalizeAccountTestGeminiImageOptions(aspectRatio, imageSize string) (string, string, error) {
+	aspectRatio = strings.TrimSpace(aspectRatio)
+	imageSize = strings.ToUpper(strings.TrimSpace(imageSize))
+	switch aspectRatio {
+	case "", "1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9", "1:4", "4:1", "1:8", "8:1":
+	default:
+		return "", "", fmt.Errorf("invalid gemini_aspect_ratio: unsupported aspect ratio %q", aspectRatio)
+	}
+	switch imageSize {
+	case "", "512", "1K", "2K", "4K":
+	default:
+		return "", "", fmt.Errorf("invalid gemini_image_size: expected 512, 1K, 2K or 4K")
+	}
+	return aspectRatio, imageSize, nil
+}
+
+func (opts AccountTestOptions) hasGeminiImageOptions() bool {
+	return strings.TrimSpace(opts.GeminiAspectRatio) != "" || strings.TrimSpace(opts.GeminiImageSize) != ""
+}
+
+// GeminiImageCapabilities describes explicit options for one final account-test model.
+type GeminiImageCapabilities struct {
+	ModelID      string   `json:"model_id"`
+	AspectRatios []string `json:"aspect_ratios"`
+	ImageSizes   []string `json:"image_sizes"`
+}
+
+func accountTestGeminiImageCapabilities(model string) *GeminiImageCapabilities {
+	if !isImageGenerationModel(model) {
+		return nil
+	}
+	capabilities := &GeminiImageCapabilities{ModelID: model, AspectRatios: []string{}, ImageSizes: []string{}}
+	normalized := strings.TrimPrefix(strings.ToLower(model), "models/")
+	for _, family := range []string{"gemini-2.5-flash-image", "gemini-3-pro-image", "gemini-3.1-flash-image"} {
+		if normalized != family && !strings.HasPrefix(normalized, family+"-") {
+			continue
+		}
+		capabilities.AspectRatios = []string{"1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9"}
+		if family != "gemini-2.5-flash-image" {
+			capabilities.ImageSizes = []string{"1K", "2K", "4K"}
+		}
+		if family == "gemini-3.1-flash-image" {
+			capabilities.AspectRatios = append(capabilities.AspectRatios, "1:4", "4:1", "1:8", "8:1")
+			capabilities.ImageSizes = append([]string{"512"}, capabilities.ImageSizes...)
+		}
+		break
+	}
+	return capabilities
+}
+
+func accountTestGeminiModel(account *Account, model string) string {
+	if model == "" {
+		model = geminiDefaultTestModel(account)
+	}
+	if account.Platform == PlatformAntigravity {
+		return mapAntigravityModel(account, model)
+	}
+	if account.Type == AccountTypeAPIKey || account.Type == AccountTypeServiceAccount {
+		if mapped, exists := account.GetModelMapping()[model]; exists {
+			return mapped
+		}
+	}
+	return model
+}
+
+// AccountTestGeminiImageCapabilities resolves the same model and protocol as connection tests.
+// It only reads local account/settings data; it does not authenticate or discover upstream models.
+func AccountTestGeminiImageCapabilities(ctx context.Context, settings *SettingService, account *Account, modelIDs []string) (map[string]*GeminiImageCapabilities, error) {
+	result := make(map[string]*GeminiImageCapabilities)
+	if account == nil || (!account.IsGemini() && account.Platform != PlatformAntigravity) || account.IsBasispointsExcelShadow() {
+		return result, nil
+	}
+	var err error
+	account, err = hydrateAntigravityModelDefaults(ctx, settings, account)
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range modelIDs {
+		var model string
+		if account.UsesAntigravityIDE() {
+			model, err = ResolveAntigravityIDEModel(account, id)
+			if err != nil || !strings.HasPrefix(model, "gemini-") {
+				continue
+			}
+		} else if account.Platform == PlatformAntigravity {
+			switch account.Type {
+			case AccountTypeAPIKey:
+				model = mapAntigravityModel(account, id)
+				if !strings.HasPrefix(model, "gemini-") {
+					continue
+				}
+			case AccountTypeOAuth, AccountTypeUpstream:
+				model = (&AntigravityGatewayService{}).getMappedModel(account, id)
+				if !shouldUseAntigravityGeminiTestRequest(id, model) {
+					continue
+				}
+			default:
+				continue
+			}
+		} else {
+			switch account.Type {
+			case AccountTypeAPIKey, AccountTypeOAuth, AccountTypeServiceAccount:
+				model = accountTestGeminiModel(account, id)
+			default:
+				continue
+			}
+		}
+		if capabilities := accountTestGeminiImageCapabilities(model); capabilities != nil {
+			result[id] = capabilities
+		}
+	}
+	return result, nil
+}
+
+// accountTestGeminiImageConfig uses the final upstream model, not its requested alias.
+func accountTestGeminiImageConfig(model string, opts AccountTestOptions) (map[string]any, error) {
+	aspectRatio, imageSize, err := NormalizeAccountTestGeminiImageOptions(opts.GeminiAspectRatio, opts.GeminiImageSize)
+	if err != nil {
+		return nil, err
+	}
+	capabilities := accountTestGeminiImageCapabilities(model)
+	if capabilities == nil {
+		if opts.hasGeminiImageOptions() {
+			return nil, fmt.Errorf("Gemini image options require a Gemini image model; got %q", model)
+		}
+		return nil, nil
+	}
+	if aspectRatio == "" {
+		aspectRatio = "1:1"
+	}
+	if len(capabilities.AspectRatios) == 0 && (aspectRatio != "1:1" || imageSize != "") {
+		return nil, fmt.Errorf("Gemini image model %q only supports default test options", model)
+	}
+	if aspectRatio != "1:1" && !slices.Contains(capabilities.AspectRatios, aspectRatio) {
+		return nil, fmt.Errorf("gemini_aspect_ratio %s is not supported by model %q", aspectRatio, model)
+	}
+	if imageSize != "" && !slices.Contains(capabilities.ImageSizes, imageSize) {
+		return nil, fmt.Errorf("gemini_image_size %s is not supported by model %q", imageSize, model)
+	}
+	config := map[string]any{"aspectRatio": aspectRatio}
+	if imageSize != "" {
+		config["imageSize"] = imageSize
+	}
+	return config, nil
+}
+
+func accountTestGeminiPayload(model, prompt string, opts AccountTestOptions) ([]byte, error) {
+	imageConfig, err := accountTestGeminiImageConfig(model, opts)
+	if err != nil {
+		return nil, err
+	}
+	input, err := prepareAccountTestTextInput(prompt, opts)
+	if err != nil {
+		return nil, err
+	}
+	if imageConfig != nil {
+		return json.Marshal(accountTestGeminiImageRequest(input, imageConfig))
+	}
+	return json.Marshal(map[string]any{
+		"contents": []map[string]any{{"role": "user", "parts": input.GeminiParts(defaultGeminiTextTestPrompt)}},
+		"systemInstruction": map[string]any{
+			"parts": []map[string]any{{"text": "You are a helpful AI assistant."}},
+		},
+	})
+}
+
+func accountTestGeminiImageRequest(input *accountTestTextInput, imageConfig map[string]any) map[string]any {
+	imageInput := *input
+	// A generation probe always needs an instruction, even with only reference images.
+	if strings.TrimSpace(imageInput.Prompt) == "" {
+		imageInput.Prompt = defaultGeminiImageTestPrompt
+	}
+	return map[string]any{
+		"contents": []map[string]any{{"role": "user", "parts": imageInput.GeminiParts(defaultGeminiImageTestPrompt)}},
+		"generationConfig": map[string]any{
+			"responseModalities": []string{"TEXT", "IMAGE"},
+			"imageConfig":        imageConfig,
+		},
+	}
+}
 
 func buildAccountTestTextOnlyMultipart(request map[string]any) ([]byte, string, error) {
 	var buf bytes.Buffer

@@ -87,6 +87,163 @@ func TestOpenAIWSSessionAdmissionReleasesWrappedSlotOnce(t *testing.T) {
 	}
 }
 
+func TestOpenAIWSTurnSlotsReleaseCallbacksRunOutsideLock(t *testing.T) {
+	var slots openAIWSTurnSlots
+	var firstUser, firstAccount, nextUser, nextAccount atomic.Int32
+	accountReleaseStarted := make(chan struct{})
+	allowAccountRelease := make(chan struct{})
+	var unblock sync.Once
+	t.Cleanup(func() { unblock.Do(func() { close(allowAccountRelease) }) })
+	slots.setUser(func() { firstUser.Add(1) })
+	slots.setAccount(func() {
+		firstAccount.Add(1)
+		close(accountReleaseStarted)
+		<-allowAccountRelease
+	})
+	epoch := slots.beginAttempt()
+	completed := make(chan struct{})
+	go func() {
+		slots.completeTurn(epoch)
+		close(completed)
+	}()
+	select {
+	case <-accountReleaseStarted:
+	case <-time.After(time.Second):
+		t.Fatal("first turn did not enter its detached release callback")
+	}
+
+	published := make(chan bool, 1)
+	go func() {
+		sequence, active := slots.beginTurn(epoch)
+		published <- active && slots.publish(epoch, sequence, openAIWSTurnSlotReleases{
+			user:    func() { nextUser.Add(1) },
+			account: func() { nextAccount.Add(1) },
+		})
+	}()
+	select {
+	case accepted := <-published:
+		require.True(t, accepted)
+	case <-time.After(time.Second):
+		t.Fatal("new admission waited for an old release callback under the slot lock")
+	}
+	unblock.Do(func() { close(allowAccountRelease) })
+	<-completed
+	require.Equal(t, int32(1), firstUser.Load())
+	require.Equal(t, int32(1), firstAccount.Load())
+	require.Zero(t, nextUser.Load(), "the old completion releases only its detached callbacks")
+	require.Zero(t, nextAccount.Load())
+	slots.completeTurn(epoch)
+	slots.endAttempt(epoch)
+	slots.release()
+	require.Equal(t, int32(1), nextUser.Load())
+	require.Equal(t, int32(1), nextAccount.Load())
+}
+
+func TestOpenAIWSTurnSlotsLateCompletionsPreserveNewAdmission(t *testing.T) {
+	var slots openAIWSTurnSlots
+	var userReleases, accountReleases [3]atomic.Int32
+	slots.setUser(func() { userReleases[0].Add(1) })
+	slots.setAccount(func() { accountReleases[0].Add(1) })
+	epoch := slots.beginAttempt()
+	// Two successive BeforeTurn calls may both carry ingress turn=2. Slot
+	// ownership instead advances once per admission, independently of that ID.
+	for index := 1; index < 3; index++ {
+		sequence, active := slots.beginTurn(epoch)
+		require.True(t, active)
+		require.True(t, slots.publish(epoch, sequence, openAIWSTurnSlotReleases{
+			user:    func() { userReleases[index].Add(1) },
+			account: func() { accountReleases[index].Add(1) },
+		}))
+	}
+	for completed := 0; completed < 2; completed++ {
+		slots.completeTurn(epoch)
+		require.Zero(t, userReleases[2].Load())
+		require.Zero(t, accountReleases[2].Load(), "a previous completion must not release the third admission")
+	}
+	slots.completeTurn(epoch)
+	slots.endAttempt(epoch)
+	for index := range userReleases {
+		require.Equal(t, int32(1), userReleases[index].Load())
+		require.Equal(t, int32(1), accountReleases[index].Load())
+	}
+}
+
+func TestOpenAIWSTurnSlotsEndedAttemptRejectsLateAcquisition(t *testing.T) {
+	for _, accountAcquired := range []bool{false, true} {
+		name := "user_only"
+		if accountAcquired {
+			name = "both_slots"
+		}
+		t.Run(name, func(t *testing.T) {
+			var slots openAIWSTurnSlots
+			oldEpoch := slots.beginAttempt()
+			sequence, active := slots.beginTurn(oldEpoch)
+			require.True(t, active)
+			acquired := make(chan struct{})
+			allowPublish := make(chan struct{})
+			published := make(chan bool, 1)
+			var lateUser, lateAccount, nextUser, nextAccount atomic.Int32
+			go func() {
+				releases := openAIWSTurnSlotReleases{user: func() { lateUser.Add(1) }}
+				if accountAcquired {
+					releases.account = func() { lateAccount.Add(1) }
+				}
+				close(acquired)
+				<-allowPublish
+				published <- slots.publish(oldEpoch, sequence, releases)
+			}()
+			<-acquired
+			slots.endAttempt(oldEpoch)
+			slots.setUser(func() { nextUser.Add(1) })
+			slots.setAccount(func() { nextAccount.Add(1) })
+			nextEpoch := slots.beginAttempt()
+			close(allowPublish)
+			require.False(t, <-published)
+			slots.completeTurn(oldEpoch)
+			slots.endAttempt(oldEpoch)
+			require.Equal(t, int32(1), lateUser.Load())
+			if accountAcquired {
+				require.Equal(t, int32(1), lateAccount.Load())
+			} else {
+				require.Zero(t, lateAccount.Load())
+			}
+			require.Zero(t, nextUser.Load())
+			require.Zero(t, nextAccount.Load())
+			slots.endAttempt(nextEpoch)
+			slots.release()
+			require.Equal(t, int32(1), nextUser.Load())
+			require.Equal(t, int32(1), nextAccount.Load())
+		})
+	}
+}
+
+func TestOpenAIWSTurnSlotsConcurrentCleanupReleasesOnce(t *testing.T) {
+	var slots openAIWSTurnSlots
+	var users, accounts atomic.Int32
+	slots.setUser(func() { users.Add(1) })
+	slots.setAccount(func() { accounts.Add(1) })
+	epoch := slots.beginAttempt()
+	start := make(chan struct{})
+	var done sync.WaitGroup
+	for range 16 {
+		done.Add(1)
+		go func() {
+			defer done.Done()
+			<-start
+			slots.completeTurn(epoch)
+			slots.releaseAccount()
+			slots.endAttempt(epoch)
+			slots.release()
+		}()
+	}
+	close(start)
+	done.Wait()
+	require.Equal(t, int32(1), users.Load())
+	require.Equal(t, int32(1), accounts.Load())
+	require.False(t, slots.hasUser())
+	require.False(t, slots.hasAccount())
+}
+
 func TestOpenAIWSNextAttemptMessageUsesCurrentTurnPayload(t *testing.T) {
 	firstMessage := []byte(`{"type":"response.create","input":"first"}`)
 	currentTurn := []byte(`{"type":"response.create","input":"turn-281"}`)

@@ -74,6 +74,50 @@ func TestComposeExcelShadowRuntimeAccountIsolation(t *testing.T) {
 	require.Equal(t, "gpt-5.6-sol", shadow.GetModelMapping()["gpt-5.6-sol"])
 }
 
+func TestComposeExcelShadowRuntimeAccountImageSizePolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		parentTiers []string
+		shadowExtra map[string]any
+		wantTiers   []string
+	}{
+		{"parent 1K shadow 4K", []string{ImageBillingSize1K}, map[string]any{AccountExtraOpenAIImageSizeTiers: []string{ImageBillingSize4K}}, []string{ImageBillingSize4K}},
+		{"parent 4K shadow 1K", []string{ImageBillingSize4K}, map[string]any{AccountExtraOpenAIImageSizeTiers: []any{ImageBillingSize1K}}, []string{ImageBillingSize1K}},
+		{"missing extra", []string{ImageBillingSize1K}, nil, nil},
+		{"missing key", []string{ImageBillingSize1K}, map[string]any{}, nil},
+		{"empty", []string{ImageBillingSize1K}, map[string]any{AccountExtraOpenAIImageSizeTiers: []any{}}, nil},
+		{"all tiers", []string{ImageBillingSize1K}, map[string]any{AccountExtraOpenAIImageSizeTiers: []any{ImageBillingSize1K, ImageBillingSize2K, ImageBillingSize4K}}, nil},
+		{"legacy invalid tiers", []string{ImageBillingSize1K}, map[string]any{AccountExtraOpenAIImageSizeTiers: []any{"invalid"}}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent, shadow, _ := excelResourceAccounts()
+			parent.Extra = map[string]any{AccountExtraOpenAIImageSizeTiers: tc.parentTiers, "shared": "parent"}
+			shadow.Extra = tc.shadowExtra
+			before, err := json.Marshal([]*Account{parent, shadow})
+			require.NoError(t, err)
+			runtime, err := ComposeExcelShadowRuntimeAccount(shadow, parent)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantTiers, runtime.OpenAIImageSizeTiers())
+			require.Equal(t, "parent", runtime.Extra["shared"])
+			raw, present := shadow.Extra[AccountExtraOpenAIImageSizeTiers]
+			if present {
+				require.Contains(t, runtime.Extra, AccountExtraOpenAIImageSizeTiers)
+				require.Equal(t, raw, runtime.Extra[AccountExtraOpenAIImageSizeTiers])
+			} else {
+				require.NotContains(t, runtime.Extra, AccountExtraOpenAIImageSizeTiers)
+			}
+			for _, tier := range []string{ImageBillingSize1K, ImageBillingSize2K, ImageBillingSize4K} {
+				require.Equal(t, shadow.SupportsOpenAIImageSizeTier(tier), runtime.SupportsOpenAIImageSizeTier(tier))
+			}
+			runtime.Extra[AccountExtraOpenAIImageSizeTiers] = []string{ImageBillingSize2K}
+			runtime.Extra["shared"] = "runtime"
+			after, err := json.Marshal([]*Account{parent, shadow})
+			require.NoError(t, err)
+			require.JSONEq(t, string(before), string(after))
+		})
+	}
+}
+
 func TestComposeExcelShadowRuntimeAccountPreservesRouteSchedulingState(t *testing.T) {
 	parent, shadow, _ := excelResourceAccounts()
 	now, until := time.Now(), time.Now().Add(time.Hour)

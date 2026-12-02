@@ -429,6 +429,80 @@ type openAIWSPassthroughTermination struct {
 	upstreamWrite sync.Mutex
 }
 
+func newOpenAIWSPassthroughFailureTurn(c *gin.Context, request *http.Request, models ...string) *openAIWSPassthroughFailureTurn {
+	// Admission has finished binding this turn's model and request context.
+	// The previous turn's AfterTurn hook can still Set unrelated Gin keys, so
+	// use synchronized Gets rather than Copy, which iterates Keys without a lock.
+	turnContext := &gin.Context{Request: request}
+	for _, key := range []string{
+		openAIClientTransportContextKey,
+		OpsStreamTurnKey,
+		OpsUpstreamModelKey,
+		OpsSkipPassthroughKey,
+		OpsUpstreamStatusCodeKey,
+		OpsUpstreamErrorMessageKey,
+		OpsUpstreamErrorDetailKey,
+		errorPassthroughServiceContextKey,
+	} {
+		if value, ok := c.Get(key); ok {
+			turnContext.Set(key, value)
+		}
+	}
+	cloneEvents := func(events []*OpsUpstreamErrorEvent) []*OpsUpstreamErrorEvent {
+		if events == nil {
+			return nil
+		}
+		cloned := make([]*OpsUpstreamErrorEvent, len(events))
+		for i, event := range events {
+			if event == nil {
+				continue
+			}
+			copyOfEvent := *event
+			if event.ProxyID != nil {
+				proxyID := *event.ProxyID
+				copyOfEvent.ProxyID = &proxyID
+			}
+			cloned[i] = &copyOfEvent
+		}
+		return cloned
+	}
+	if value, ok := c.Get(OpsUpstreamErrorsKey); ok {
+		if events, ok := value.([]*OpsUpstreamErrorEvent); ok {
+			turnContext.Set(OpsUpstreamErrorsKey, cloneEvents(events))
+		}
+	}
+	cloneFailure := func(failure OpsStreamError) OpsStreamError {
+		failure.UpstreamErrors = cloneEvents(failure.UpstreamErrors)
+		return failure
+	}
+	// Preserve first-wins attribution and the ordered history already recorded
+	// before admission, including a failure for this same turn.
+	if failure, ok := GetOpsStreamError(c); ok {
+		turnContext.Set(OpsStreamErrorKey, cloneFailure(failure))
+	}
+	if value, ok := c.Get(OpsStreamErrorsKey); ok {
+		if failures, ok := value.([]OpsStreamError); ok {
+			var cloned []OpsStreamError
+			if failures != nil {
+				cloned = make([]OpsStreamError, len(failures))
+				for i, failure := range failures {
+					cloned[i] = cloneFailure(failure)
+				}
+			}
+			turnContext.Set(OpsStreamErrorsKey, cloned)
+		}
+	}
+	base := context.Background()
+	if request != nil {
+		base = request.Context()
+	}
+	requestModel, upstreamModel := "", ""
+	if len(models) == 2 {
+		requestModel, upstreamModel = strings.TrimSpace(models[0]), strings.TrimSpace(models[1])
+	}
+	conditionCtx := withIntelligenceConditionAttempt(base, requestModel, upstreamModel)
+	return &openAIWSPassthroughFailureTurn{ctx: turnContext, conditionCtx: conditionCtx}
+}
 
 func (t *openAIWSPassthroughFailureTurn) record(c *gin.Context, payload []byte, headers http.Header, transportErr error) {
 	t.mu.Lock()
@@ -1283,6 +1357,12 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	trackedUpstreamFrameConn.termination = termination
 	turnLifecycle := newOpenAIWSPassthroughTurnLifecycle(true)
 	turnLifecycle.termination = termination
+	// Freeze request metadata before Relay starts either reader. Hooks may
+	// replace c.Request; the clone retains cancellation and identity context.
+	var failureRequest *http.Request
+	if c.Request != nil {
+		failureRequest = c.Request.Clone(c.Request.Context())
+	}
 	var failureTurn atomic.Pointer[openAIWSPassthroughFailureTurn]
 	var exitFailureTurn atomic.Pointer[openAIWSPassthroughFailureTurn]
 	terminationHandled := atomic.Bool{}

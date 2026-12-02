@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -220,6 +221,22 @@ func (s *OpenAIGatewayService) SelectAccountWithSchedulerForImageTask(ctx contex
 	}
 	selectErr := withOpenAIAccountSelectionDecision(ErrNoAvailableAccounts, lastDecision)
 	return nil, lastDecision, OpenAIImageRoutePlan{}, s.classifyOpenAIImageTaskSelectionError(ctx, groupID, requestedModel, requirements, selectErr)
+}
+
+func (s *OpenAIGatewayService) classifyOpenAIImageTaskSelectionError(ctx context.Context, groupID *int64, requestedModel string, requirements *OpenAIImageSchedulingRequirements, err error) error {
+	if _, classified := OpenAIImageSizeRequestErrorDetail(err); classified {
+		return err
+	}
+	if !errors.Is(err, ErrNoAvailableAccounts) || requirements == nil || requirements.Task == nil || requirements.Task.OpenAIImagePreuploadBinding() != nil {
+		return err
+	}
+	if mapped := strings.TrimSpace(requirements.ChannelMappedModel); mapped != "" && !openAIImageTaskUsesSeparateToolModel(requirements.Task) {
+		requestedModel = mapped
+	}
+	if tier, rejected := s.OpenAIImageSizeTierUnsupported(ctx, groupID, requestedModel, requirements.Task.imageInputSize(), OpenAIEndpointCapabilityAny, OpenAIImagesCapabilityBasic); rejected {
+		return &OpenAIImageSizeRequestError{Size: requirements.Task.imageInputSize(), Tier: tier}
+	}
+	return err
 }
 
 // Each priority tier shares the existing load/fairness and bounded wait machinery.

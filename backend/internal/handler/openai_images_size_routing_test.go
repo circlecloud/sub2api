@@ -14,11 +14,13 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
+	"go.uber.org/zap"
 )
 
 type openAIImagesSizeRoutingAccountRepo struct {
@@ -35,20 +37,30 @@ func (r openAIImagesSizeRoutingAccountRepo) ListModelAvailabilityCandidates(_ co
 
 func newOpenAIImagesSizeRoutingTestHandler(t *testing.T, accounts []service.Account, upstream service.HTTPUpstream) *OpenAIGatewayHandler {
 	t.Helper()
+	return newOpenAIImagesSizeRoutingTestHandlerWithRepo(t, openAIImagesSizeRoutingAccountRepo{openAIImagesFailoverAccountRepo{accounts: accounts}}, upstream)
+}
+
+func newOpenAIImagesSizeRoutingTestHandlerWithRepo(t *testing.T, repo service.AccountRepository, upstream service.HTTPUpstream, caches ...*concurrencyCacheMock) *OpenAIGatewayHandler {
+	t.Helper()
 	cfg := &config.Config{RunMode: config.RunModeSimple}
-	gatewayService := service.NewOpenAIGatewayService(
-		openAIImagesSizeRoutingAccountRepo{openAIImagesFailoverAccountRepo{accounts: accounts}},
-		nil, nil, nil, nil, nil, nil,
-		cfg,
-		nil, nil, nil, nil, nil,
-		upstream,
-		nil, nil, nil, nil, nil, nil, nil, nil,
-	)
+	cache := newOpenAIImageSlotTestConcurrencyCache()
+	if len(caches) > 0 {
+		cache = caches[0]
+	}
+	concurrencyService := service.NewConcurrencyService(cache)
 	billingService := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
 	t.Cleanup(billingService.Stop)
+	gatewayService := service.NewOpenAIGatewayService(
+		repo,
+		nil, nil, nil, nil, nil, nil,
+		cfg,
+		nil, concurrencyService, service.NewBillingService(cfg, nil), nil, billingService,
+		upstream,
+		&service.DeferredService{}, nil, nil, nil, nil,
+	)
 	handler := NewOpenAIGatewayHandler(
 		gatewayService,
-		service.NewConcurrencyService(nil),
+		concurrencyService,
 		billingService,
 		service.NewAPIKeyService(nil, nil, nil, nil, nil, nil, cfg),
 		nil, nil, nil, nil,
@@ -372,4 +384,285 @@ func TestOpenAIGatewayHandlerImages_SizeSpilloverSessionAdmission(t *testing.T) 
 			})
 		}
 	}
+}
+
+func TestOpenAIImageHTTPSizeRouting_EntrypointsKeepOriginalSize(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name, path, body string
+		chatOnly         bool
+		async            bool
+	}{
+		{"images shorthand", "/v1/images/generations", `{"model":"gpt-image-2","prompt":"draw","size":"4k"}`, false, false},
+		{"responses image model", "/v1/responses", `{"model":"gpt-image-2","input":"draw","size":"3840x2160"}`, false, false},
+		{"chat image model", "/v1/chat/completions", `{"model":"gpt-image-2","messages":[{"role":"user","content":"draw"}],"size":"3840x2160"}`, false, false},
+		{"chat image passthrough", "/v1/chat/completions", `{"model":"gpt-image-2","messages":[{"role":"user","content":"draw"}],"size":"3840x2160"}`, true, false},
+		{"chat native tool", "/v1/chat/completions", `{"model":"gpt-5.4","messages":[{"role":"user","content":"draw"}],"tools":[{"type":"image_generation","size":"3840x2160"}]}`, true, false},
+		{"async images shorthand", "/v1/images/generations/async", `{"model":"gpt-image-2","prompt":"draw","size":"4k"}`, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const groupID = int64(3145)
+			account := newOpenAIResponsesNativeAndImagesAPIKeyAccount(1, groupID, []any{"chat_completions", "images_generations"})
+			delete(account.Credentials, "model_mapping")
+			account.Extra = map[string]any{
+				service.AccountExtraOpenAIImageSizeTiers: []any{"1K"},
+				openai_compat.ExtraKeyResponsesMode:      string(openai_compat.ResponsesSupportModeForceResponses),
+			}
+			if tc.chatOnly {
+				account.Extra[openai_compat.ExtraKeyResponsesMode] = string(openai_compat.ResponsesSupportModeForceChatCompletions)
+			}
+			upstream := &openAIHandlerHTTPUpstreamStub{}
+			h := newOpenAIImagesSizeRoutingTestHandler(t, []service.Account{account}, upstream)
+			w, c := newOpenAIImagesHandlerTestContext(groupID, tc.path, tc.body)
+			key, _ := middleware2.GetAPIKeyFromContext(c)
+			key.Group.Platform = service.PlatformOpenAI
+			if tc.async {
+				taskCtx, recorder, cancel, err := newAsyncImageContext(c, []byte(tc.body), time.Minute)
+				require.NoError(t, err)
+				defer cancel()
+				(&AsyncImageHandler{openAI: h}).executeWithGateway(service.PlatformOpenAI, taskCtx)
+				w, c = recorder, taskCtx
+			} else if tc.path == "/v1/responses" {
+				h.Responses(c)
+			} else if tc.path == "/v1/chat/completions" {
+				h.ChatCompletions(c)
+			} else {
+				h.Images(c)
+			}
+			require.Empty(t, upstream.requests, "a configured size rejection must precede every upstream side effect; response=%s", w.Body.String())
+			require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+			plan := service.OpenAIImageRoutePlan{Upstream: service.OpenAIImageProtocolResponses}
+			require.True(t, service.IsOpenAIImageSizePolicyRejection(service.ValidateOpenAIImageSizeForAccount(c.Request.Context(), &account, nil, plan)), "the entrypoint must retain the original 4K requirement")
+		})
+	}
+}
+
+type openAIImageHTTPAdmissionSnapshotRepo struct {
+	openAIImagesSizeRoutingAccountRepo
+	latest *service.Account
+	reads  int
+}
+
+func (r *openAIImageHTTPAdmissionSnapshotRepo) GetByID(context.Context, int64) (*service.Account, error) {
+	r.reads++
+	copy := *r.latest
+	return &copy, nil
+}
+
+func TestOpenAIImageHTTPSizeAdmission_RechecksOneSnapshotAndReleasesRejectedSlot(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	account := newOpenAIResponsesNativeAndImagesAPIKeyAccount(1, 3146, []any{"chat_completions", "images_generations"})
+	delete(account.Credentials, "model_mapping")
+	account.Extra = map[string]any{service.AccountExtraOpenAIImageSizeTiers: []any{"4K"}}
+	latest := account
+	latest.Extra = map[string]any{service.AccountExtraOpenAIImageSizeTiers: []any{"1K"}}
+	repo := &openAIImageHTTPAdmissionSnapshotRepo{latest: &latest}
+	h := newOpenAIImagesSizeRoutingTestHandlerWithRepo(t, repo, nil)
+	body := []byte(`{"model":"gpt-image-2","input":"draw","size":"3840x2160"}`)
+	task, err := service.ParseOpenAIResponsesImageTask(body)
+	require.NoError(t, err)
+	plan, err := service.PlanOpenAIImageRoute(service.OpenAIImageRoutePlanInput{Task: task, Account: &account})
+	require.NoError(t, err)
+	_, c := newOpenAIImagesHandlerTestContext(3146, "/v1/responses", string(body))
+	ctx := service.WithOpenAIImageRequestRetryState(c.Request.Context())
+	ctx = service.WithOpenAIImageHTTPSizeAdmission(service.PrepareOpenAIImageSizeRouting(ctx, task))
+	c.Request = c.Request.WithContext(ctx)
+	released := 0
+	selection := &service.AccountSelectionResult{Account: &account, Acquired: true, ReleaseFunc: func() { released++ }}
+	started := false
+	release, status, err := h.acquireResponsesAccountSlotWithDecisionOptions(c, nil, "", selection, service.OpenAIAccountScheduleDecision{}, false, &started, zap.NewNop(), openAIAccountSlotAcquireOptions{
+		validateAccountAdmission: true,
+		imageAdmissionTask:       task,
+		imageAdmissionPlan:       &plan,
+	})
+	require.Nil(t, release)
+	require.Equal(t, openAIAccountSlotAcquireRetrySelection, status)
+	require.True(t, service.IsOpenAIImageSizePolicyRejection(err), "%v", err)
+	require.Equal(t, 1, released)
+	require.Equal(t, 1, repo.reads, "health, credits, profit and size checks share one authoritative account snapshot")
+	require.Equal(t, ctx, service.WithOpenAIImageRequestRetryState(c.Request.Context()))
+}
+
+type openAIImageHTTPChangedSizeRepo struct {
+	openAIImagesSizeRoutingAccountRepo
+	changed        service.Account
+	admissionReads int
+	onAdmission    func()
+}
+
+func (r *openAIImageHTTPChangedSizeRepo) GetByID(ctx context.Context, id int64) (*service.Account, error) {
+	if id == r.changed.ID {
+		// The selector may hydrate candidates after acquiring a slot. Change the
+		// policy only after its recorded selection, at HTTP terminal admission.
+		if diagnostics := service.OpenAIImageSchedulingDiagnosticSnapshot(ctx); diagnostics != nil {
+			for _, attempt := range diagnostics.Attempts {
+				if attempt.AccountID == id && attempt.Outcome == "selected" {
+					if r.admissionReads == 0 && r.onAdmission != nil {
+						r.onAdmission()
+					}
+					r.admissionReads++
+					copy := r.changed
+					return &copy, nil
+				}
+			}
+		}
+	}
+	return r.openAIImagesSizeRoutingAccountRepo.GetByID(ctx, id)
+}
+
+func TestOpenAIImageHTTPSizeAdmission_BudgetExhaustionDoesNotClassifyOneAccountAsPoolRejection(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name, path, body string
+		chatOnly         bool
+	}{
+		{"images", "/v1/images/generations", `{"model":"gpt-image-2","prompt":"draw","size":"3840x2160"}`, false},
+		{"responses image", "/v1/responses", `{"model":"gpt-image-2","input":"draw","size":"3840x2160"}`, false},
+		{"chat image", "/v1/chat/completions", `{"model":"gpt-image-2","messages":[{"role":"user","content":"draw"}],"size":"3840x2160"}`, false},
+		{"chat image passthrough", "/v1/chat/completions", `{"model":"gpt-image-2","messages":[{"role":"user","content":"draw"}],"size":"3840x2160"}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const groupID = int64(3147)
+			first := newOpenAIResponsesNativeAndImagesAPIKeyAccount(1, groupID, []any{"chat_completions", "images_generations"})
+			delete(first.Credentials, "model_mapping")
+			first.Extra = map[string]any{
+				service.AccountExtraOpenAIImageSizeTiers: []any{"4K"},
+				openai_compat.ExtraKeyResponsesMode:      string(openai_compat.ResponsesSupportModeForceResponses),
+			}
+			if tc.chatOnly {
+				first.Extra[openai_compat.ExtraKeyResponsesMode] = string(openai_compat.ResponsesSupportModeForceChatCompletions)
+			}
+			second := first
+			second.ID, second.Priority = 2, 10
+			changed := first
+			changed.Extra = map[string]any{
+				service.AccountExtraOpenAIImageSizeTiers: []any{"1K"},
+				openai_compat.ExtraKeyResponsesMode:      first.Extra[openai_compat.ExtraKeyResponsesMode],
+			}
+			repo := &openAIImageHTTPChangedSizeRepo{
+				openAIImagesSizeRoutingAccountRepo: openAIImagesSizeRoutingAccountRepo{openAIImagesFailoverAccountRepo{accounts: []service.Account{first, second}}},
+				changed:                            changed,
+			}
+			var acquiredIDs []int64
+			var acquiresBeforeAdmission int
+			var releasesBeforeAdmission int32
+			cache := newOpenAIImageSlotTestConcurrencyCache()
+			cache.acquireAccountSlotFn = func(_ context.Context, id int64, _ int, _ string) (bool, error) {
+				acquiredIDs = append(acquiredIDs, id)
+				return true, nil
+			}
+			repo.onAdmission = func() {
+				acquiresBeforeAdmission = len(acquiredIDs)
+				releasesBeforeAdmission = cache.releaseAccountCalled
+			}
+			upstream := &openAIHandlerHTTPUpstreamStub{}
+			h := newOpenAIImagesSizeRoutingTestHandlerWithRepo(t, repo, upstream, cache)
+			h.maxAccountSwitches = 0
+			w, c := newOpenAIImagesHandlerTestContext(groupID, tc.path, tc.body)
+			key, _ := middleware2.GetAPIKeyFromContext(c)
+			key.Group.Platform = service.PlatformOpenAI
+
+			if tc.path == "/v1/responses" {
+				h.Responses(c)
+			} else if tc.path == "/v1/chat/completions" {
+				h.ChatCompletions(c)
+			} else {
+				h.Images(c)
+			}
+
+			require.Empty(t, upstream.requests, w.Body.String())
+			require.Equal(t, http.StatusServiceUnavailable, w.Code, w.Body.String())
+			require.Equal(t, "api_error", gjson.GetBytes(w.Body.Bytes(), "error.type").String())
+			require.Equal(t, 1, repo.admissionReads, "the changed policy is first observed by terminal HTTP admission")
+			require.Positive(t, acquiresBeforeAdmission)
+			require.Equal(t, first.ID, acquiredIDs[acquiresBeforeAdmission-1])
+			require.Equal(t, acquiresBeforeAdmission-1, int(releasesBeforeAdmission), "all preselection probes are released except the selected slot")
+			require.Len(t, acquiredIDs, acquiresBeforeAdmission, "exhausted handler retry budget starts no new selection after terminal admission")
+			require.Equal(t, releasesBeforeAdmission+1, cache.releaseAccountCalled, "terminal rejection releases the selected slot exactly once")
+			plan := service.OpenAIImageRoutePlan{Upstream: service.OpenAIImageProtocolResponses}
+			require.True(t, service.IsOpenAIImageSizePolicyRejection(service.ValidateOpenAIImageSizeForAccount(c.Request.Context(), &changed, nil, plan)))
+			require.NoError(t, service.ValidateOpenAIImageSizeForAccount(c.Request.Context(), &second, nil, plan), "a second 4K account still proves the request is pool-compatible")
+		})
+	}
+}
+
+func TestOpenAIResponsesImageSizeRouting_InvalidSizeReturns400(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	account := newOpenAIResponsesNativeAndImagesAPIKeyAccount(1, 1, []any{"chat_completions", "images_generations"})
+	delete(account.Credentials, "model_mapping")
+	upstream := &openAIHandlerHTTPUpstreamStub{}
+	h := newOpenAIImagesSizeRoutingTestHandler(t, []service.Account{account}, upstream)
+	w, c := newOpenAIImagesHandlerTestContext(1, "/v1/responses", `{"model":"gpt-image-2","input":"draw","size":"unsupported-size"}`)
+	key, _ := middleware2.GetAPIKeyFromContext(c)
+	key.Group.Platform = service.PlatformOpenAI
+
+	h.Responses(c)
+
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	require.Equal(t, "invalid_request_error", gjson.GetBytes(w.Body.Bytes(), "error.type").String())
+	require.Contains(t, gjson.GetBytes(w.Body.Bytes(), "error.message").String(), "unsupported-size")
+	require.Empty(t, upstream.requests)
+}
+
+func TestOpenAIResponsesImageSizeRouting_ChannelAliasPreparesBeforeDedicatedRoute(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	channelService := service.NewChannelService(openAIHandlerChannelRepoStub{
+		channels:       []service.Channel{{ID: 1, Name: "image channel", Status: service.StatusActive, GroupIDs: []int64{1}, ModelMapping: map[string]map[string]string{service.PlatformOpenAI: {"image-alias": "gpt-image-2"}}}},
+		groupPlatforms: map[int64]string{1: service.PlatformOpenAI},
+	}, nil, nil, nil, nil)
+	account := newOpenAIResponsesNativeAndImagesAPIKeyAccount(1, 1, []any{"chat_completions", "images_generations"})
+	delete(account.Credentials, "model_mapping")
+	account.Extra = map[string]any{service.AccountExtraOpenAIImageSizeTiers: []any{"1K"}}
+	upstream := &openAIHandlerHTTPUpstreamStub{}
+	h := newOpenAIHandlerForEndpointCapabilityTestWithOptionalDeps(t, []service.Account{account}, &config.Config{RunMode: config.RunModeSimple}, upstream, nil, channelService)
+	w, c := newOpenAIImagesHandlerTestContext(1, "/v1/responses", `{"model":"image-alias","input":"draw","size":"3840x2160"}`)
+	key, _ := middleware2.GetAPIKeyFromContext(c)
+	key.Group.Platform = service.PlatformOpenAI
+
+	h.Responses(c)
+
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	require.Equal(t, "invalid_request_error", gjson.GetBytes(w.Body.Bytes(), "error.type").String())
+	require.Contains(t, gjson.GetBytes(w.Body.Bytes(), "error.message").String(), "4K")
+	require.Empty(t, upstream.requests)
+	require.True(t, service.IsOpenAIImageSizePolicyRejection(service.ValidateOpenAIImageSizeForAccount(c.Request.Context(), &account, nil, service.OpenAIImageRoutePlan{Upstream: service.OpenAIImageProtocolResponses})))
+}
+
+func TestOpenAIResponsesImageSizeRouting_StrippedToolsClearStateAndKeepRequestBookkeeping(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	account := newOpenAIResponsesNativeAndImagesAPIKeyAccount(1, 1, []any{"chat_completions", "images_generations"})
+	delete(account.Credentials, "model_mapping")
+	account.Extra = map[string]any{
+		service.AccountExtraOpenAIImageSizeTiers: []any{"1K"},
+		openai_compat.ExtraKeyResponsesMode:      string(openai_compat.ResponsesSupportModeForceResponses),
+	}
+	upstream := &openAIHandlerHTTPUpstreamStub{
+		statusCode: http.StatusOK,
+		headers:    http.Header{"Content-Type": {"application/json"}},
+		body:       `{"id":"resp_text","object":"response","model":"gpt-5.4","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}],"usage":{"input_tokens":1,"output_tokens":1}}`,
+	}
+	h := newOpenAIImagesSizeRoutingTestHandler(t, []service.Account{account}, upstream)
+	w, c := newOpenAIImagesHandlerTestContext(1, "/v1/responses", `{"model":"gpt-5.4","input":"hello","tools":[{"type":"image_generation","size":"3840x2160"}]}`)
+	key, _ := middleware2.GetAPIKeyFromContext(c)
+	key.Group.Platform, key.Group.AllowImageGeneration = service.PlatformOpenAI, false
+	previousTask, err := service.ParseOpenAIResponsesImageTask([]byte(`{"model":"gpt-image-2","input":"draw","size":"3840x2160"}`))
+	require.NoError(t, err)
+	ctx := service.WithOpenAIImageRequestRetryState(service.WithOpenAIImageGenerationIntent(c.Request.Context()))
+	ctx = service.WithOpenAIImageSchedulingDiagnostics(ctx, previousTask)
+	ctx = service.WithOpenAIImageGenerationToolMode(ctx, service.OpenAIImageGenerationToolForced)
+	ctx = service.WithOpenAIForcedImageToolTask(ctx, previousTask)
+	ctx = service.WithOpenAIImageHTTPSizeAdmission(service.PrepareOpenAIImageSizeRouting(ctx, previousTask))
+	c.Request = c.Request.WithContext(ctx)
+	before := service.OpenAIImageSchedulingDiagnosticSnapshot(ctx)
+
+	h.Responses(c)
+
+	require.Len(t, upstream.requests, 1, w.Body.String())
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.False(t, gjson.GetBytes(upstream.lastBody, "tools.0").Exists())
+	require.False(t, service.OpenAIImageGenerationToolForcedFromContext(c.Request.Context()))
+	require.False(t, service.OpenAIImageGenerationIntentFromContext(c.Request.Context()))
+	require.NoError(t, service.ValidateOpenAIImageSizeForAccount(c.Request.Context(), &account, nil, service.OpenAIImageRoutePlan{Upstream: service.OpenAIImageProtocolResponses}))
+	require.Equal(t, before.Request, service.OpenAIImageSchedulingDiagnosticSnapshot(c.Request.Context()).Request)
+	require.Equal(t, c.Request.Context(), service.WithOpenAIImageRequestRetryState(c.Request.Context()))
 }

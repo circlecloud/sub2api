@@ -790,6 +790,107 @@ func TestAccountHandlerGetAvailableModels_GeminiGoogleOneUsesConservativeCatalog
 	require.NotContains(t, ids, "gemini-2.5-flash-image")
 }
 
+func TestAccountHandlerGetAvailableModels_GeminiImageCapabilities(t *testing.T) {
+	for _, tc := range []struct {
+		name, platform, accountType, requested, mapped, variant, wantModel string
+		wantRatios, wantSizes                                              int
+	}{
+		{"gemini_api", service.PlatformGemini, service.AccountTypeAPIKey, "image-alias", "gemini-3.1-flash-image", "", "gemini-3.1-flash-image", 14, 4},
+		{"gemini_service_account", service.PlatformGemini, service.AccountTypeServiceAccount, "image-alias", "gemini-2.5-flash-image", "", "gemini-2.5-flash-image", 10, 0},
+		{"gemini_oauth", service.PlatformGemini, service.AccountTypeOAuth, "gemini-3-pro-image", "gemini-2.5-flash-image", "", "gemini-3-pro-image", 10, 3},
+		{"antigravity_inherited_api", service.PlatformAntigravity, service.AccountTypeAPIKey, "gemini-3-pro-image", "", "", "gemini-3.1-flash-image", 14, 4},
+		{"antigravity_inherited_oauth", service.PlatformAntigravity, service.AccountTypeOAuth, "gemini-3-pro-image", "", "", "gemini-3.1-flash-image", 14, 4},
+		{"antigravity_inherited_upstream", service.PlatformAntigravity, service.AccountTypeUpstream, "gemini-3-pro-image", "", "", "gemini-3.1-flash-image", 14, 4},
+		{"antigravity_oauth_variant_to_flash25", service.PlatformAntigravity, service.AccountTypeOAuth, "gemini-3-pro-image", "gemini-3-pro-image", "gemini-2.5-flash-image", "gemini-2.5-flash-image", 10, 0},
+		{"antigravity_upstream_variant_to_pro", service.PlatformAntigravity, service.AccountTypeUpstream, "gemini-2.5-flash-image", "gemini-2.5-flash-image", "gemini-3-pro-image", "gemini-3-pro-image", 10, 3},
+		{"antigravity_api_direct", service.PlatformAntigravity, service.AccountTypeAPIKey, "gemini-3-pro-image", "gemini-3-pro-image", "gemini-2.5-flash-image", "gemini-3-pro-image", 10, 3},
+		{"unknown_image_options", service.PlatformAntigravity, service.AccountTypeOAuth, "image-alias", "gemini-3.1-flash-lite-image", "", "gemini-3.1-flash-lite-image", 0, 0},
+		{"text_model", service.PlatformGemini, service.AccountTypeAPIKey, "image-alias", "gemini-3.1-flash", "", "", 0, 0},
+		{"claude_route", service.PlatformAntigravity, service.AccountTypeOAuth, "image-alias", "claude-sonnet-4-6", "", "", 0, 0},
+		{"strict_api_route", service.PlatformAntigravity, service.AccountTypeAPIKey, "image-alias", "GEMINI-3-PRO-IMAGE", "", "", 0, 0},
+		{"non_native_route", service.PlatformAntigravity, service.AccountTypeOAuth, "image-alias", "models/gemini-3-pro-image", "", "", 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := service.Account{ID: 51, Platform: tc.platform, Type: tc.accountType, Credentials: map[string]any{}}
+			if tc.mapped != "" {
+				mapping := map[string]any{tc.requested: tc.mapped}
+				if tc.variant != "" {
+					mapping[tc.requested+"-high"] = tc.variant
+				}
+				account.Credentials["model_mapping"] = mapping
+			}
+			adminSvc := &availableModelsAdminService{account: account}
+			repo := newSettingHandlerRepoStub(map[string]string{service.SettingKeyAntigravityModelIDs: `["gemini-3-pro-image"]`})
+			upstream := &syncUpstreamHTTPUpstream{err: errors.New("unexpected upstream request")}
+			handler := &AccountHandler{adminService: adminSvc, settingService: service.NewSettingService(repo, nil), accountTestService: service.NewAccountTestService(nil, nil, nil, nil, nil, upstream, &config.Config{}, nil, nil)}
+			router := gin.New()
+			router.GET("/accounts/:id/models", handler.GetAvailableModels)
+			recorder := httptest.NewRecorder()
+			router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/accounts/51/models", nil))
+			require.Equal(t, http.StatusOK, recorder.Code)
+			var body struct {
+				Data []map[string]any `json:"data"`
+			}
+			require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &body))
+			var item map[string]any
+			for _, candidate := range body.Data {
+				if candidate["id"] == tc.requested {
+					item = candidate
+				}
+			}
+			require.NotNil(t, item)
+			require.Equal(t, "model", item["type"])
+			require.NotEmpty(t, item["display_name"])
+			require.Contains(t, item, "created_at")
+			if tc.wantModel == "" {
+				require.NotContains(t, item, "gemini_image_capabilities")
+			} else {
+				capabilities := item["gemini_image_capabilities"].(map[string]any)
+				require.Equal(t, tc.wantModel, capabilities["model_id"])
+				require.Len(t, capabilities["aspect_ratios"], tc.wantRatios)
+				require.Len(t, capabilities["image_sizes"], tc.wantSizes)
+				require.IsType(t, []any{}, capabilities["aspect_ratios"])
+				require.IsType(t, []any{}, capabilities["image_sizes"])
+			}
+			require.Zero(t, upstream.calls)
+			require.Zero(t, repo.setMultipleCalls)
+		})
+	}
+}
+
+func TestAccountHandlerGetAvailableModels_GeminiImageCapabilitiesRefresh(t *testing.T) {
+	const requested = "gemini-3-pro-image"
+	adminSvc := &availableModelsAdminService{account: service.Account{ID: 51, Platform: service.PlatformAntigravity, Type: service.AccountTypeOAuth}}
+	repo := newSettingHandlerRepoStub(map[string]string{service.SettingKeyAntigravityModelIDs: `["gemini-3-pro-image"]`})
+	handler := &AccountHandler{adminService: adminSvc, settingService: service.NewSettingService(repo, nil)}
+	router := gin.New()
+	router.GET("/accounts/:id/models", handler.GetAvailableModels)
+	for _, tc := range []struct {
+		query, target, want string
+		sizes               int
+	}{
+		{"", "", "gemini-3.1-flash-image", 4},
+		{"?refresh=true", "gemini-2.5-flash-image", "gemini-2.5-flash-image", 0},
+		{"?refresh=true", "gemini-3-pro-image-high", "gemini-3-pro-image-high", 3},
+	} {
+		if tc.target != "" {
+			adminSvc.account.Credentials = map[string]any{"model_mapping": map[string]any{requested: requested, requested + "-high": tc.target}}
+		}
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/accounts/51/models"+tc.query, nil))
+		require.Equal(t, http.StatusOK, recorder.Code)
+		var body struct {
+			Data []accountTestAvailableModelItem `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &body))
+		require.Len(t, body.Data, 1)
+		require.Equal(t, requested, body.Data[0].ID)
+		require.NotNil(t, body.Data[0].GeminiImageCapabilities)
+		require.Equal(t, tc.want, body.Data[0].GeminiImageCapabilities.ModelID)
+		require.Len(t, body.Data[0].GeminiImageCapabilities.ImageSizes, tc.sizes)
+	}
+}
+
 func TestAccountHandlerGetAvailableModels_Antigravity(t *testing.T) {
 	defaults := antigravity.DefaultModels()
 	known := defaults[0]

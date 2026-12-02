@@ -95,7 +95,7 @@
       </template>
       <!-- OpenAI images: account-local size tier routing -->
       <div
-        v-if="allOpenAIPassthroughCapable"
+        v-if="targetSelectedPlatforms.includes('openai')"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
       >
         <div class="mb-3 flex items-center justify-between gap-4">
@@ -110,6 +110,7 @@
             v-model="enableOpenAIImageSizeTiers"
             id="bulk-edit-openai-image-size-tiers-enabled"
             data-testid="bulk-edit-openai-image-size-tiers-enabled"
+            :disabled="!canEditOpenAIImageSizeTiers"
             type="checkbox"
             aria-controls="bulk-edit-openai-image-size-tiers-body"
             class="rounded border-gray-300 text-primary-600 focus:ring-primary-500"
@@ -117,17 +118,20 @@
         </div>
         <div
           id="bulk-edit-openai-image-size-tiers-body"
-          :class="!enableOpenAIImageSizeTiers && 'pointer-events-none opacity-50'"
+          :class="(!canEditOpenAIImageSizeTiers || !enableOpenAIImageSizeTiers) && 'pointer-events-none opacity-50'"
           role="group"
           aria-labelledby="bulk-edit-openai-image-size-tiers-label"
         >
           <OpenAIImageSizeTiersField
             v-model="openAIImageSizeTiers"
-            :disabled="!enableOpenAIImageSizeTiers"
+            :disabled="!canEditOpenAIImageSizeTiers || !enableOpenAIImageSizeTiers"
             hide-label
             test-id-prefix="bulk-edit-openai-image-size-tier"
           />
         </div>
+        <p v-if="!canEditOpenAIImageSizeTiers" class="input-hint" data-testid="bulk-edit-openai-image-size-tiers-unavailable">
+          {{ t('admin.accounts.openai.imageSizeTiersBulkUnavailable') }}
+        </p>
       </div>
 
       <fieldset v-if="!allExcelTargets" :disabled="!canEditInheritedSettings" class="min-w-0 space-y-5" data-testid="bulk-shadow-credential-settings">
@@ -1918,6 +1922,7 @@ import OpenAIImageSizeTiersField from '@/components/account/OpenAIImageSizeTiers
 import {
   OPENAI_IMAGE_SIZE_TIERS,
   OPENAI_IMAGE_SIZE_TIERS_EXTRA_KEY,
+  isOpenAIImageSizeTiersEditable,
   openAIImageSizeTiersPayload,
   type OpenAIImageSizeTier
 } from '@/components/account/openaiImageSizeTiers'
@@ -2608,7 +2613,7 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
     extra.openai_long_context_billing_enabled = openAILongContextBillingEnabled.value
   }
 
-  if (enableOpenAIImageSizeTiers.value && allOpenAIPassthroughCapable.value) {
+  if (enableOpenAIImageSizeTiers.value && canEditOpenAIImageSizeTiers.value) {
     // extra 按 JSONB 合并写入，不限档位用空列表覆盖旧值。
     ensureExtra()[OPENAI_IMAGE_SIZE_TIERS_EXTRA_KEY] = openAIImageSizeTiersPayload(openAIImageSizeTiers.value) ?? []
   }

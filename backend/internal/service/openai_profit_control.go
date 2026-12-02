@@ -278,6 +278,9 @@ func attachSelectionProfitGate(ctx context.Context, sel *AccountSelectionResult)
 	if sel == nil {
 		return nil
 	}
+	if preserveOpenAIStickyBindingFromContext(ctx) {
+		sel.preserveStickyBinding = true
+	}
 	if gate, ok := ctx.Value(openAIProfitControlGateCtxKey{}).(*openAIProfitControlGate); ok && gate != nil {
 		sel.profitGate = gate
 	}
@@ -407,6 +410,8 @@ func (s *OpenAIGatewayService) BindStickySessionAfterProfitAdmission(ctx context
 	if preserveOpenAIGuardianParentBinding(ctx, sessionHash) || preserveOpenAIStickyBindingFromContext(ctx) {
 		return nil
 	}
+	// HTTP size admission delays the write but does not itself preserve an old
+	// target. Spillover/guardian preservation is carried explicitly above.
 	if !gatewayProfitControlGateActive(ctx) {
 		return s.BindStickySession(ctx, groupID, sessionHash, accountID)
 	}

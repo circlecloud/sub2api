@@ -119,8 +119,8 @@ describe('AccountTestModal', () => {
     getAvailableModels.mockReset()
     getAvailableModels.mockResolvedValue([
       { id: 'gemini-2.0-flash', display_name: 'Gemini 2.0 Flash' },
-      { id: 'gemini-2.5-flash-image', display_name: 'Gemini 2.5 Flash Image' },
-      { id: 'gemini-3.1-flash-image', display_name: 'Gemini 3.1 Flash Image' }
+      geminiImageModel('gemini-2.5-flash-image'),
+      geminiImageModel('gemini-3.1-flash-image', ['512', '1K', '2K', '4K'], [...geminiRatios, '1:4', '4:1', '1:8', '8:1'])
     ])
     copyToClipboard.mockReset()
     Object.defineProperty(globalThis, 'localStorage', {
@@ -1049,6 +1049,7 @@ describe('AccountTestModal', () => {
     { platform: 'antigravity', type: 'oauth', model: 'alias-custom', mapping: { 'alias-*': 'gemini-2.5-flash-image' }, image: true },
     { platform: 'antigravity', type: 'upstream', model: 'alias', mapping: { alias: 'gemini-3.1-flash-image' }, image: true },
     { platform: 'antigravity', type: 'apikey', model: 'gemini-alias', mapping: { 'gemini-alias': 'gemini-2.5-flash-image' }, image: true },
+    { platform: 'antigravity', type: 'apikey', model: 'alias', mapping: { alias: 'gemini-2.5-flash-image' }, image: true }
   ])('$platform $type $model 按真实测试路由和映射确定文本或生图输入语义', async ({ platform, type, model, mapping, image }) => {
     mockImageReader()
     getAvailableModels.mockResolvedValue([{ id: model, display_name: model }])
@@ -1063,10 +1064,39 @@ describe('AccountTestModal', () => {
     wrapper.unmount()
   })
 
-    ;(wrapper.vm as any).selectedModelId = 'gpt-5.4'
-    ;(wrapper.vm as any).testMode = 'compact'
-    await (wrapper.vm as any).startTest()
+  const geminiRatios = ['1:1', '2:3', '3:2', '3:4', '4:3', '4:5', '5:4', '9:16', '16:9', '21:9']
+  const geminiImageModel = (id: string, imageSizes: string[] = [], aspectRatios = geminiRatios, modelID = id) => ({
+    id, display_name: id,
+    gemini_image_capabilities: { model_id: modelID, aspect_ratios: aspectRatios, image_sizes: imageSizes }
+  })
+  const selectValues = (wrapper: ReturnType<typeof mountModal>, testId: string) => wrapper.get(`[data-testid="${testId}"]`).findAll('option').map(option => option.attributes('value'))
+  const expectNoOpenAIImageParameters = (request: Record<string, unknown>) => {
+    for (const field of ['mode', 'image_size', 'quality', 'output_format', 'image_upscale', 'frame_count', 'svg']) expect(request).not.toHaveProperty(field)
+  }
+
+  it.each([
+    { model: 'gemini-2.5-flash-image', ratios: geminiRatios, sizes: [] },
+    { model: 'models/GEMINI-3-PRO-IMAGE-PREVIEW', ratios: geminiRatios, sizes: ['1K', '2K', '4K'] },
+    { model: 'gemini-3.1-flash-image-vip', ratios: [...geminiRatios, '1:4', '4:1', '1:8', '8:1'], sizes: ['512', '1K', '2K', '4K'] }
+  ])('Gemini $model 按服务端能力提供比例与分辨率，默认省略分辨率', async ({ model, ratios, sizes }) => {
+    getAvailableModels.mockResolvedValue([geminiImageModel(model, sizes, ratios)])
+    const wrapper = mountModal()
+    await wrapper.setProps({ show: true })
     await flushPromises()
+    expect(selectValues(wrapper, 'gemini-aspect-ratio-select')).toEqual(ratios)
+    expect(wrapper.get('[data-testid="gemini-aspect-ratio-select"]').element).toHaveProperty('value', '1:1')
+    expect(wrapper.get('[data-testid="gemini-image-parameters"] .grid').classes()).toEqual(expect.arrayContaining(['grid-cols-1', 'sm:grid-cols-2']))
+    if (sizes.length) {
+      expect(selectValues(wrapper, 'gemini-image-size-select')).toEqual(['', ...sizes])
+      expect(wrapper.get('[data-testid="gemini-image-size-select"]').element).toHaveProperty('value', '')
+    } else expect(wrapper.find('[data-testid="gemini-image-size-select"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="image-size-field"]').exists()).toBe(false)
+    const request = await submitTest(wrapper)
+    expect(request).toMatchObject({ model_id: model, gemini_aspect_ratio: '1:1' })
+    expect(request).not.toHaveProperty('gemini_image_size')
+    expectNoOpenAIImageParameters(request)
+    wrapper.unmount()
+  })
 
   it.each(['gemini-3.1-flash-lite-image', 'models/GEMINI-3.1-FLASH-LITE-IMAGE-PREVIEW'])('Gemini %s 保留默认生图测试和附件策略', async model => {
     getAvailableModels.mockResolvedValue([geminiImageModel(model, [], [])])

@@ -31,7 +31,34 @@ type OpenAIImageRequirementSummary struct {
 	AccountBound       bool                `json:"account_bound"`
 }
 
+type OpenAIImageRouteDiagnostic struct {
+	Protocol            OpenAIImageProtocol      `json:"protocol"`
+	Capability          OpenAIEndpointCapability `json:"endpoint_capability,omitempty"`
+	Reason              string                   `json:"reason,omitempty"`
+	RequestSizeTier     string                   `json:"request_size_tier,omitempty"`
+	GenerationSizeTier  string                   `json:"generation_size_tier,omitempty"`
+	GenerationSizeKnown bool                     `json:"generation_size_known"`
+	SizeProfile         string                   `json:"size_profile,omitempty"`
+	SizeStage           string                   `json:"size_stage,omitempty"`
+}
 
+type OpenAIImageAccountDiagnostic struct {
+	Routes                 []OpenAIImageRouteDiagnostic    `json:"routes,omitempty"`
+	AccountID              int64                           `json:"account_id"`
+	Priority               int                             `json:"priority"`
+	Position               int                             `json:"position"`
+	Outcome                string                          `json:"outcome"`
+	Protocol               OpenAIImageProtocol             `json:"protocol,omitempty"`
+	Capability             OpenAIEndpointCapability        `json:"endpoint_capability,omitempty"`
+	Reason                 string                          `json:"reason,omitempty"`
+	Adaptations            []ExcelImageParameterAdaptation `json:"adaptations,omitempty"`
+	GenerationSizeTier     string                          `json:"generation_size_tier,omitempty"`
+	GenerationSizeKnown    bool                            `json:"generation_size_known"`
+	SizeProfile            string                          `json:"size_profile,omitempty"`
+	HighestAllowedSizeTier string                          `json:"highest_allowed_size_tier,omitempty"`
+	SizeBucket             string                          `json:"size_bucket,omitempty"`
+	SizeFallbackReason     string                          `json:"size_fallback_reason,omitempty"`
+}
 
 type OpenAIImageSchedulingDiagnostics struct {
 	Version         int                            `json:"version"`

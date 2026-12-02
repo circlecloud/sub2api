@@ -405,10 +405,12 @@ describe('BulkEditAccountModal', () => {
     const mountExcel = (count = 2) => mountModal({ accountIds: Array.from({ length: count }, (_, i) => i + 1),
       selectedAccounts: Array.from({ length: count }, (_, i) => excel(i + 1)), selectedPlatforms: ['openai'], selectedTypes: ['oauth'] })
 
+    it.each([1, 2])('starts every modification unchecked for %s Excel targets', async count => {
       const wrapper = mountExcel(count)
       await flushPromises()
       expect(wrapper.getComponent(ExcelFastBillingFields).props('modelValue')).toBeNull()
       expect(wrapper.get('[data-testid="excel-fast-billing"]').classes()).toEqual(expect.arrayContaining(['border-t', 'pt-4']))
+      expect(wrapper.findAll('input[type=checkbox][id^="bulk-edit-"][id$="-enabled"]').every(input => !(input.element as HTMLInputElement).checked)).toBe(true)
       await wrapper.get('#bulk-edit-status-enabled').setValue(true)
       await wrapper.get('form').trigger('submit')
       await flushPromises()
@@ -1865,6 +1867,232 @@ describe('BulkEditAccountModal', () => {
     await unrestricted.get('#bulk-edit-openai-image-size-tiers-enabled').setValue(true)
     await unrestricted.get('#bulk-edit-account-form').trigger('submit.prevent')
     await flushPromises()
+
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], {
+      extra: { openai_image_size_tiers: [] }
+    })
+    unrestricted.unmount()
+
+    const mixed = mountModal({
+      selectedPlatforms: ['openai', 'anthropic'],
+      selectedTypes: ['apikey']
+    })
+    expect(mixed.get('#bulk-edit-openai-image-size-tiers-enabled').element.matches(':disabled')).toBe(true)
+    expect(mixed.get('[data-testid="bulk-edit-openai-image-size-tiers-unavailable"]').text())
+      .toBe('admin.accounts.openai.imageSizeTiersBulkUnavailable')
+    mixed.unmount()
+  })
+
+  describe('independent image size tiers', () => {
+    const excel = (id: number) => ({ id, platform: 'openai', type: 'oauth', parent_account_id: 10,
+      upstream_protocol: 'excel', quota_dimension: 'global', extra: { openai_image_size_tiers: ['4K'] } })
+
+    it.each(['excel', 'mixed'])('updates every %s target only when selected and explicitly clears restrictions', async mode => {
+      const selectedAccounts = [mode === 'mixed'
+        ? { id: 1, platform: 'openai', type: 'apikey', extra: { openai_image_size_tiers: ['1K'] } }
+        : excel(1), excel(2)]
+      const original = structuredClone(selectedAccounts)
+      const wrapper = mountModal({ selectedAccounts, selectedPlatforms: ['openai'],
+        selectedTypes: mode === 'mixed' ? ['apikey', 'oauth'] : ['oauth'] })
+      await flushPromises()
+      const toggle = wrapper.get<HTMLInputElement>('#bulk-edit-openai-image-size-tiers-enabled')
+      expect(toggle.element.matches(':disabled')).toBe(false)
+      expect(toggle.element.checked).toBe(false)
+      expect(toggle.element.closest('[data-testid="bulk-shadow-credential-settings"]')).toBeNull()
+      for (const tier of ['1K', '2K', '4K']) {
+        expect(wrapper.get<HTMLInputElement>(`[data-testid="bulk-edit-openai-image-size-tier-${tier}"]`).element.checked).toBe(true)
+      }
+      await wrapper.get('#bulk-edit-priority-enabled').setValue(true)
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(adminAPI.accounts.bulkUpdate).toHaveBeenLastCalledWith([1, 2], { priority: 1 })
+      await wrapper.get('#bulk-edit-priority-enabled').setValue(false)
+      await toggle.setValue(true)
+      await wrapper.get('[data-testid="bulk-edit-openai-image-size-tier-1K"]').setValue(false)
+      await wrapper.get('[data-testid="bulk-edit-openai-image-size-tier-4K"]').setValue(false)
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(adminAPI.accounts.bulkUpdate).toHaveBeenLastCalledWith([1, 2], { extra: { openai_image_size_tiers: ['2K'] } })
+      await wrapper.get('[data-testid="bulk-edit-openai-image-size-tier-1K"]').setValue(true)
+      await wrapper.get('[data-testid="bulk-edit-openai-image-size-tier-4K"]').setValue(true)
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(adminAPI.accounts.bulkUpdate).toHaveBeenLastCalledWith([1, 2], { extra: { openai_image_size_tiers: [] } })
+      expect(selectedAccounts).toEqual(original)
+      wrapper.unmount()
+    })
+
+    it('keeps only size and intelligence extra when saving Excel targets', async () => {
+      const wrapper = mountModal({ selectedAccounts: [excel(1), excel(2)], selectedPlatforms: ['openai'], selectedTypes: ['oauth'] })
+      await flushPromises()
+      await wrapper.get('#bulk-edit-openai-image-size-tiers-enabled').setValue(true)
+      await wrapper.get('[data-testid="bulk-edit-openai-image-size-tier-2K"]').setValue(false)
+      await wrapper.get('[data-testid="bulk-edit-openai-image-size-tier-4K"]').setValue(false)
+      await wrapper.get('[data-testid="update-intelligence"]').setValue(true)
+      wrapper.getComponent('[data-testid="intelligence-account-mode"]').vm.$emit('update:modelValue', 'disabled')
+      const setup = (wrapper.vm as any).$.setupState
+      setup.enableOpenAIPassthrough = true
+      setup.openaiPassthroughEnabled = true
+      setup.enableOpenAIFlattenNamespaces = true
+      setup.openaiFlattenNamespacesEnabled = true
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(adminAPI.accounts.bulkUpdate).toHaveBeenLastCalledWith([1, 2], { extra: {
+        openai_image_size_tiers: ['1K'], intelligence_detection_lm_detector_config: { mode: 'disabled' }
+      } })
+      wrapper.unmount()
+    })
+
+    it.each(['spark', 'missing', 'unknown', 'unsupported', 'filtered'])('disables sizes and rejects stale drafts for %s targets', async mode => {
+      const wrapper = mountModal({ selectedAccounts: [excel(1), excel(2)], selectedPlatforms: ['openai'], selectedTypes: ['oauth'] })
+      await flushPromises()
+      await wrapper.get('#bulk-edit-openai-image-size-tiers-enabled').setValue(true)
+      await wrapper.get('[data-testid="bulk-edit-openai-image-size-tier-4K"]').setValue(false)
+      const filters = { platform: 'openai', type: 'oauth' }
+      await wrapper.setProps(mode === 'filtered'
+        ? { target: { mode: 'filtered', filters, previewCount: 2, selectedPlatforms: ['openai'], selectedTypes: ['oauth'] } } as any
+        : { selectedAccounts: mode === 'missing' ? [excel(1)] : [excel(1), { ...excel(2),
+          ...(mode === 'spark' ? { upstream_protocol: 'default', quota_dimension: 'spark' }
+            : mode === 'unsupported' ? { parent_account_id: null, upstream_protocol: 'default', type: 'web' }
+              : { upstream_protocol: undefined }) }] } as any)
+      const toggle = wrapper.get<HTMLInputElement>('#bulk-edit-openai-image-size-tiers-enabled')
+      expect(toggle.element.matches(':disabled')).toBe(true)
+      expect(toggle.element.checked).toBe(false)
+      expect(wrapper.get('[data-testid="bulk-edit-openai-image-size-tiers-unavailable"]').text())
+        .toBe('admin.accounts.openai.imageSizeTiersBulkUnavailable')
+      await wrapper.get('#bulk-edit-priority-enabled').setValue(true)
+      const setup = (wrapper.vm as any).$.setupState
+      setup.enableOpenAIImageSizeTiers = true
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(adminAPI.accounts.bulkUpdate).not.toHaveBeenCalled()
+      expect(showError).toHaveBeenCalledWith('admin.accounts.openai.imageSizeTiersBulkUnavailable')
+      setup.enableOpenAIImageSizeTiers = false
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      if (mode === 'filtered') expect(adminAPI.accounts.bulkUpdate).toHaveBeenLastCalledWith({ filters, priority: 1 })
+      else expect(adminAPI.accounts.bulkUpdate).toHaveBeenLastCalledWith([1, 2], { priority: 1 })
+      wrapper.unmount()
+    })
+
+    it('applies an explicit unrestricted size policy to all complete filtered Excel targets', async () => {
+      const filters = { platform: 'openai', type: 'oauth', upstream_protocol: 'excel' }
+      const wrapper = mountModal({ target: { mode: 'filtered', filters, previewCount: 20,
+        selectedPlatforms: ['openai'], selectedTypes: ['oauth'], capabilities: getAccountEditCapabilities([excel(1)]) } })
+      await flushPromises()
+      expect(wrapper.get('#bulk-edit-openai-image-size-tiers-enabled').element.matches(':disabled')).toBe(false)
+      await wrapper.get('#bulk-edit-openai-image-size-tiers-enabled').setValue(true)
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(adminAPI.accounts.bulkUpdate).toHaveBeenLastCalledWith({ filters, extra: { openai_image_size_tiers: [] } })
+      wrapper.unmount()
+    })
+  })
+
+  it.each([
+    ['images_generations'],
+    ['images_edits'],
+    ['images_generations', 'images_edits'],
+    ['chat_completions', 'embeddings'],
+    ['chat_completions', 'seedance'],
+    ['images_generations', 'seedance'],
+    ['seedance'],
+    [...defaultOpenAIEndpointCapabilities, 'seedance'],
+    ['seedream'],
+    ['chat_completions', 'seedance', 'seedream']
+  ].map(selected => ({ selected })))('通过图片复选框精确替换能力并使用最终资格：%j', async ({ selected }) => {
+    const wrapper = mountModal({ selectedPlatforms: ['openai'], selectedTypes: ['apikey'] })
+    await wrapper.get('#bulk-edit-openai-endpoint-capabilities-enabled').setValue(true)
+    for (const capability of selected) {
+      await wrapper.get(`[data-testid="bulk-edit-openai-endpoint-capability-${capability}"]`).setValue(true)
+    }
+    for (const capability of visibleOpenAIEndpointCapabilities) {
+      if (!selected.includes(capability)) await wrapper.get(`[data-testid="bulk-edit-openai-endpoint-capability-${capability}"]`).setValue(false)
+    }
+    await wrapper.get('#bulk-edit-openai-responses-mode-enabled').setValue(true)
+    if (selected.includes('chat_completions')) {
+      await wrapper.get('[data-testid="bulk-edit-openai-responses-mode-select"]').setValue('force_chat_completions')
+    }
+    await wrapper.get('[data-testid="bulk-edit-text-as-image-apply"]').trigger('click')
+    const toggle = wrapper.get('[data-testid="bulk-edit-text-as-image"]')
+    const eligible = selected.includes('images_edits') || selected.includes('seedream')
+    expect(toggle.attributes('disabled') !== undefined).toBe(!eligible)
+    if (eligible) await toggle.trigger('click')
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    const payload = getLastBulkUpdatePayload()
+    expect(payload.credentials).toEqual({ openai_capabilities: serializeOpenAIEndpointCapabilities(selected) })
+    expect(isOpenAITextAsImageEligible('openai', 'apikey', payload.credentials?.openai_capabilities, payload.extra)).toBe(eligible)
+    expect(payload.extra?.openai_images_edits_text_as_image).toBe(eligible)
+    await wrapper.setProps({ show: false })
+    await wrapper.setProps({ show: true })
+    expect(wrapper.get<HTMLInputElement>('#bulk-edit-openai-endpoint-capabilities-enabled').element.checked).toBe(false)
+    for (const capability of visibleOpenAIEndpointCapabilities) {
+      expect(wrapper.get<HTMLInputElement>(`[data-testid="bulk-edit-openai-endpoint-capability-${capability}"]`).element.checked).toBe(defaultOpenAIEndpointCapabilities.includes(capability))
+    }
+    wrapper.unmount()
+  })
+
+  it.each(['seedream', 'images_edits', 'images_generations'] as const)('批量开启转换依据最终能力 %s 而非原始配置', async finalRoute => {
+    const wrapper = mountModal({
+      selectedPlatforms: ['openai'], selectedTypes: ['apikey'],
+      selectedAccounts: [
+        { id: 1, platform: 'openai', type: 'apikey', credentials: { openai_capabilities: ['seedream'] }, extra: {} },
+        { id: 2, platform: 'openai', type: 'apikey', credentials: { openai_capabilities: ['seedance'] }, extra: { openai_responses_supported: false } }
+      ]
+    })
+    await wrapper.get('[data-testid="bulk-edit-text-as-image-apply"]').trigger('click')
+    const toggle = wrapper.get('[data-testid="bulk-edit-text-as-image"]')
+    expect(toggle.attributes('disabled')).toBeDefined()
+    await wrapper.get('#bulk-edit-openai-endpoint-capabilities-enabled').setValue(true)
+    const checkbox = (value: string) => wrapper.get(`[data-testid="bulk-edit-openai-endpoint-capability-${value}"]`)
+    await checkbox('seedream').setValue(true)
+    await checkbox('chat_completions').setValue(false)
+    await checkbox('embeddings').setValue(false)
+    expect(toggle.attributes('disabled')).toBeUndefined()
+    expect(toggle.attributes('aria-checked')).toBe('false')
+    await toggle.trigger('click')
+    await checkbox('images_generations').setValue(true)
+    expect(toggle.attributes('disabled')).toBeDefined()
+    expect(toggle.attributes('aria-checked')).toBe('true')
+    if (finalRoute !== 'images_generations') await checkbox(finalRoute).setValue(true)
+    if (finalRoute === 'images_edits') await checkbox('images_generations').setValue(false)
+    const eligible = finalRoute !== 'images_generations'
+    expect(toggle.attributes('disabled') !== undefined).toBe(!eligible)
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    const payload = getLastBulkUpdatePayload()
+    expect(payload.credentials).toEqual({ openai_capabilities: serializeOpenAIEndpointCapabilities([finalRoute]) })
+    expect(payload.extra?.openai_images_edits_text_as_image).toBe(eligible ? true : undefined)
+    await wrapper.setProps({ show: false })
+    await wrapper.setProps({ show: true })
+    expect(wrapper.get('[data-testid="bulk-edit-text-as-image-apply"]').attributes('aria-checked')).toBe('false')
+    expect(wrapper.get('[data-testid="bulk-edit-text-as-image"]').attributes('aria-checked')).toBe('false')
+    wrapper.unmount()
+  })
+
+  it.each(['images_generations', 'images_edits'] as const)('批量切换 Seedream 与 %s 并保存最终能力', async image => {
+    const wrapper = mountModal({ selectedPlatforms: ['openai'], selectedTypes: ['apikey'] })
+    await wrapper.get('#bulk-edit-openai-endpoint-capabilities-enabled').setValue(true)
+    const checkbox = (value: string) => wrapper.get<HTMLInputElement>(`[data-testid="bulk-edit-openai-endpoint-capability-${value}"]`)
+    await checkbox('seedream').setValue(true)
+    expect(checkbox('images_generations').element.checked).toBe(false)
+    expect(checkbox('images_edits').element.checked).toBe(false)
+    await checkbox(image).setValue(true)
+    expect(checkbox('seedream').element.checked).toBe(false)
+    await checkbox('seedream').setValue(true)
+    await checkbox('chat_completions').setValue(false)
+    await checkbox('embeddings').setValue(false)
+    await checkbox('seedream').setValue(false)
+    expect(checkbox('seedream').element.checked).toBe(true)
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(getLastBulkUpdatePayload().credentials).toEqual({ openai_capabilities: {
+      seedream: true, chat_completions: false, embeddings: false, images_generations: false, images_edits: false
+    } })
+    expect(getLastBulkUpdatePayload().extra ?? {}).not.toHaveProperty('openai_images_edits_text_as_image')
+    wrapper.unmount()
+  })
 
   it('批量编辑其他字段时保留 Seedream 配置和地址', async () => {
     const selectedAccounts = [1, 2].map(id => ({ id, platform: 'openai' as const, type: 'apikey' as const,

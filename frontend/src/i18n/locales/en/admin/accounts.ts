@@ -1189,7 +1189,9 @@ export default {
           'Only applies to non-streaming Images responses of OpenAI API Key accounts. When an upstream image item has a url but no b64_json, the gateway downloads the url and fills b64_json with its base64 content (url is kept) for clients built on the official API; the response is returned unchanged if the download fails.',
         imageSizeTiers: 'Image size tiers',
         imageSizeTiersDesc:
-          'Limits the image size tiers this account serves, using the billing tiers: longest edge ≤1024 is 1K, ≤2048 is 2K, larger is 4K (2560x1440 is 4K). Requests with an explicit size are only scheduled to accounts allowing that tier; requests without a size or with auto prefer accounts without a tier limit, then accounts allowing 4K, 2K and 1K in that order. Selecting all tiers means no limit. Applies to the Images API and the Responses image generation tool.',
+          'All tiers (1K / 2K / 4K) are allowed by default; selecting all means no limit. Image sizes are configured independently for this account, without inheriting from the parent or changing other accounts. A manual subset limits the sizes this account may serve. Explicit sizes prefer available accounts with the best-matching highest allowed tier, then fall back to higher tiers. Requests without a size or with auto prefer unrestricted accounts, then accounts allowing 4K, 2K and 1K. Allowed tiers do not guarantee route support; generated sizes remain subject to route capabilities.',
+        imageSizeTiersBulkUnavailable:
+          'Bulk editing requires complete identity details for every target, supported OpenAI account types, and Excel-only shadows. Ineligible accounts are not skipped.',
         imageSizeTiersAtLeastOne: 'Keep at least one tier',
         endpointCapabilities: 'Endpoint capabilities',
         endpointCapabilitiesDesc:
@@ -2365,6 +2367,10 @@ export default {
       testMessageHint: 'Leave blank to use the original default message for this test.',
       textTestMode: 'Mode: Text test',
       imagePromptLabel: 'Image prompt',
+      geminiImageAspectRatio: 'Aspect ratio',
+      geminiImageResolution: 'Resolution',
+      geminiImageResolutionDefault: 'Default',
+      geminiImageParametersInvalid: 'Choose an aspect ratio and resolution supported by this model.',
       imageSize: 'Image size',
       imageSizePreset: 'Aspect ratio + resolution tier',
       imageSizeRatio: 'Aspect ratio',

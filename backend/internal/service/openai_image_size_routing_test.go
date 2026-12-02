@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -198,7 +199,7 @@ func TestSelectAccountWithSchedulerForImages_UnspecifiedSizePreferenceOrder(t *t
 		for _, tc := range cases {
 			t.Run(mode.name+"/"+tc.name, func(t *testing.T) {
 				svc := newOpenAIImageSizeSchedulerTestService(mode, tc.accounts, nil, schedulerTestConcurrencyCache{})
-				for _, size := range []string{"", "auto", "3:2"} {
+				for _, size := range []string{"", "auto"} {
 					selection, err := selectOpenAIImageSizeTestAccount(t, svc, 93003, "", size)
 					require.NoError(t, err, size)
 					require.Equal(t, tc.want, selection.Account.ID, size)
@@ -672,4 +673,505 @@ func TestOpenAIImageSizeTierUnsupported(t *testing.T) {
 	require.False(t, unsupported, "ordinary Responses can use the chat compatibility bridge")
 	_, unsupported = svc.OpenAIImageSizeTierUnsupported(context.Background(), &groupID, "gpt-5.4", "3840x2160", OpenAIEndpointCapabilityChatCompletions, "")
 	require.False(t, unsupported)
+}
+
+func TestOpenAIImageSizeStaticDiagnosisUsesPreparedTask(t *testing.T) {
+	account := newOpenAIImageSizeTestAccount(925, 0, "1K")
+	svc := &OpenAIGatewayService{accountRepo: schedulerTestOpenAIAccountRepo{accounts: []Account{account}}}
+	original := "4k"
+	task := &OpenAIImageTask{Downstream: OpenAIImageProtocolImages, Model: "gpt-image-2", Prompt: "draw", Endpoint: openAIImagesGenerationsEndpoint, N: 1, Size: "auto", originalSize: &original}
+	ctx := PrepareOpenAIImageSizeRouting(context.Background(), task)
+	groupID := int64(93022)
+	tier, rejected := svc.OpenAIImageSizeTierUnsupported(ctx, &groupID, task.Model, "auto", OpenAIEndpointCapabilityAny, OpenAIImagesCapabilityBasic)
+	require.True(t, rejected)
+	require.Equal(t, "4K", tier)
+	ctx = WithOpenAIImageSizeRouting(context.Background(), "3:2")
+	tier, rejected = svc.OpenAIImageSizeTierUnsupported(ctx, &groupID, task.Model, "auto", OpenAIEndpointCapabilityAny, OpenAIImagesCapabilityBasic)
+	require.True(t, rejected)
+	require.Equal(t, openAIImageSizeInvalidDiagnostic, tier)
+	require.Contains(t, OpenAIImageSizeTierUnsupportedMessage("3:2", tier), "cannot be interpreted")
+	requestErr := &OpenAIImageSizeRequestError{Size: "3:2", Tier: tier}
+	message, classified := OpenAIImageSizeRequestErrorDetail(requestErr)
+	require.True(t, classified)
+	require.Contains(t, message, "3:2")
+	require.ErrorIs(t, requestErr, ErrNoAvailableAccounts)
+}
+
+func TestOpenAIImageSizePreparationLifecycle(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctx = WithOpenAIImageRequestRetryState(ctx)
+	budget := openAIImageRouteAttemptBudgetFromContext(ctx)
+	original := "4k"
+	task := &OpenAIImageTask{Size: "auto", originalSize: &original, imageUpscaleSize: "4k"}
+	ctx = PrepareOpenAIImageSizeRouting(ctx, task)
+	ctx = PrepareOpenAIImageSizeRouting(ctx, task)
+	size, active := openAIImageSizeRoutingFromContext(ctx)
+	require.True(t, active)
+	require.Equal(t, "4k", size)
+	require.Same(t, budget, openAIImageRouteAttemptBudgetFromContext(ctx))
+	ctx = WithOpenAIImageHTTPSizeAdmission(ctx)
+	ctx = PrepareOpenAIImageSizeRouting(ctx, nil)
+	_, active = openAIImageSizeRoutingFromContext(ctx)
+	require.False(t, active)
+	require.False(t, openAIImageHTTPSizeAdmission(ctx))
+	require.Same(t, budget, openAIImageRouteAttemptBudgetFromContext(ctx))
+	cancel()
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
+	request := &OpenAIImageTask{Size: "1024x1024", imageUpscaleSize: "4k"}
+	ctx = PrepareOpenAIImageSizeRouting(context.Background(), request)
+	size, _ = openAIImageSizeRoutingFromContext(ctx)
+	require.Equal(t, "1024x1024", size)
+}
+
+func TestOpenAIImageSizeRoutePolicyContract(t *testing.T) {
+	account := newOpenAIImageSizeTestAccount(1, 0, "1K")
+	for _, tc := range []struct{ size, tier string }{{"1024x512", "1K"}, {"512x1025", "2K"}, {"2048x1024", "2K"}, {"2049x1024", "4K"}} {
+		tier, ok := classifyOpenAIImageRoutingTier(tc.size)
+		require.True(t, ok)
+		require.Equal(t, tc.tier, tier)
+	}
+	for _, tc := range []struct {
+		tiers []string
+		rank  int
+	}{{nil, 2}, {[]string{"1K"}, 0}, {[]string{"1K", "2K"}, 1}, {[]string{"1K", "4K"}, 2}, {[]string{"2K"}, 1}} {
+		candidate := newOpenAIImageSizeTestAccount(1, 0, tc.tiers...)
+		require.Equal(t, tc.rank, openAIImageHighestAllowedRank(&candidate))
+	}
+	plan := OpenAIImageRoutePlan{Upstream: OpenAIImageProtocolImages}
+	seedream := account
+	seedream.Credentials = map[string]any{openAIEndpointCapabilitiesCredentialKey: []string{"seedream"}}
+	task := &OpenAIImageTask{Downstream: OpenAIImageProtocolImages, RequestModel: "seedream-4-5", Size: "1K", ExplicitSize: true}
+	resolved, tier, err := resolveOpenAIImageRouteSize(&seedream, task, plan, task.imageInputSize())
+	require.NoError(t, err)
+	require.Equal(t, "1K", tier)
+	require.Equal(t, "2K", resolved.ImageGenerationSizeTier)
+	err = ValidateOpenAIImageSizeForAccount(context.Background(), &seedream, task, plan)
+	require.True(t, IsOpenAIImageSizePolicyRejection(err))
+	require.Contains(t, err.Error(), "generated")
+	seedream.Extra = map[string]any{AccountExtraOpenAIImageSizeTiers: []string{"2K"}}
+	err = ValidateOpenAIImageSizeForAccount(context.Background(), &seedream, task, plan)
+	require.Contains(t, err.Error(), "requested")
+	seedream.Extra = map[string]any{AccountExtraOpenAIImageSizeTiers: []string{"1K", "2K"}}
+	require.NoError(t, ValidateOpenAIImageSizeForAccount(context.Background(), &seedream, task, plan))
+	for _, tc := range []struct{ size, model, want string }{{"1.5K", "seedream-5-0-pro", "2K"}, {"3K", "seedream-5-0-lite", "4K"}} {
+		task.Size, task.RequestModel = tc.size, tc.model
+		resolved, tier, err = resolveOpenAIImageRouteSize(&seedream, task, plan, tc.size)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, tier)
+		require.Equal(t, tc.want, resolved.ImageGenerationSizeTier)
+	}
+	ctx := WithOpenAIImageSizeRouting(context.Background(), "auto")
+	for _, protocol := range []OpenAIImageProtocol{OpenAIImageProtocolImages, OpenAIImageProtocolResponses, OpenAIImageProtocolChatCompletions, OpenAIImageProtocolExcel, OpenAIImageProtocolBackend} {
+		resolved, _, err = resolveOpenAIImageRouteSize(&account, nil, OpenAIImageRoutePlan{Upstream: protocol}, "auto")
+		require.NoError(t, err)
+		require.Empty(t, resolved.ImageGenerationSizeTier)
+	}
+	firefly := OpenAIImageRoutePlan{Upstream: OpenAIImageProtocolFireFly}
+	resolved, _, err = resolveOpenAIImageRouteSize(&account, nil, firefly, "auto")
+	require.NoError(t, err)
+	require.Equal(t, "1K", resolved.ImageGenerationSizeTier)
+	account.Extra = map[string]any{AccountExtraOpenAIImageSizeTiers: []string{"4K"}}
+	require.True(t, IsOpenAIImageSizePolicyRejection(ValidateOpenAIImageSizeForAccount(ctx, &account, nil, firefly)))
+	require.NoError(t, ValidateOpenAIImageSizeForAccount(WithOpenAIImageSizePolicyProbe(ctx), &account, nil, firefly))
+	invalid := WithOpenAIImageSizeRouting(context.Background(), "3:2")
+	err = ValidateOpenAIImageSizeForAccount(WithOpenAIImageSizePolicyProbe(invalid), &account, nil, plan)
+	require.Error(t, err)
+	require.False(t, IsOpenAIImageSizePolicyRejection(err))
+	require.False(t, openAIImageSizeRoutingUsesPreference(invalid))
+}
+
+func TestOpenAIImageExcelLargeDimensionsRemainKnownRequestHints(t *testing.T) {
+	account := newOpenAIImageSizeTestAccount(926, 0, "4K")
+	plan := OpenAIImageRoutePlan{Upstream: OpenAIImageProtocolExcel}
+	for _, size := range []string{"18446744073709551616x18446744073709551616", "24000000000000000000x13500000000000000000", "18446744073709551617x18446744073709551616"} {
+		t.Run(size, func(t *testing.T) {
+			task := &OpenAIImageTask{Size: size}
+			resolved, requestTier, err := resolveOpenAIImageRouteSize(&account, task, plan, size)
+			require.NoError(t, err)
+			require.Equal(t, ImageBillingSize4K, requestTier)
+			require.Empty(t, resolved.ImageGenerationSizeTier, "Excel prompt hints do not determine generation resolution")
+			require.NoError(t, ValidateOpenAIImageSizeForAccount(context.Background(), &account, task, plan))
+			limited := newOpenAIImageSizeTestAccount(927, 0, "1K")
+			err = ValidateOpenAIImageSizeForAccount(context.Background(), &limited, task, plan)
+			require.True(t, IsOpenAIImageSizePolicyRejection(err))
+			require.Contains(t, err.Error(), "requested")
+			require.Equal(t, size, task.Size)
+		})
+	}
+}
+
+func TestOpenAIImageSizeStaticDiagnosisPreservesExcelRejectedRequestTier(t *testing.T) {
+	parent, shadow, _ := excelResourceAccounts()
+	shadow.Credentials = excelImageAccountFixture().Credentials
+	shadow.Extra = map[string]any{AccountExtraOpenAIImageSizeTiers: []string{ImageBillingSize1K}}
+	repo := &imageSizeLegacyParentRecheckRepo{schedulerTestOpenAIAccountRepo: schedulerTestOpenAIAccountRepo{accounts: []Account{*shadow}}, parent: parent}
+	svc := &OpenAIGatewayService{accountRepo: repo}
+	task := excelImageTaskFixture()
+	task.Size = "18446744073709551616x18446744073709551616"
+	groupID := int64(93025)
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+	}{
+		{"task", PrepareOpenAIImageSizeRouting(context.Background(), task)},
+		{"native_tool", WithOpenAIImageSizeRouting(context.Background(), task.Size)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tier, rejected := svc.OpenAIImageSizeTierUnsupported(tc.ctx, &groupID, task.Model, task.Size, OpenAIEndpointCapabilityAny, OpenAIImagesCapabilityBasic)
+			require.True(t, rejected)
+			require.Equal(t, ImageBillingSize4K, tier)
+			require.Contains(t, OpenAIImageSizeTierUnsupportedMessage(task.Size, tier), "4K tier")
+		})
+	}
+	runtime, err := svc.resolveOpenAIExcelSchedulingAccount(context.Background(), shadow)
+	require.NoError(t, err)
+	var rejectedRoute OpenAIImageRouteDiagnostic
+	plan, reason := evaluateOpenAIImageAccount(NewOpenAIImageSchedulingRequirements(task, "", false, nil), runtime, func(route OpenAIImageRouteDiagnostic) { rejectedRoute = route })
+	require.Equal(t, openAIImageSizeTierUnsupportedReason, reason)
+	require.Equal(t, ImageBillingSize4K, rejectedRoute.RequestSizeTier)
+	require.Equal(t, "requested", rejectedRoute.SizeStage)
+	require.False(t, rejectedRoute.GenerationSizeKnown)
+	require.Empty(t, rejectedRoute.GenerationSizeTier)
+	require.Empty(t, plan.ImageGenerationSizeTier)
+}
+
+func TestOpenAIImageSizeDiagnosticsRecordCompatibilityAfterBucketSkips(t *testing.T) {
+	_, shadow, _ := excelResourceAccounts()
+	task := &OpenAIImageTask{Downstream: OpenAIImageProtocolResponses, Model: "gpt-image-2", Prompt: "draw", Size: "2048x2048", OutputFormat: "jpeg", Background: "transparent", N: 1}
+	ctx := WithOpenAIImageSchedulingDiagnostics(context.Background(), task)
+	collector := imageDiagnosticCollector(ctx)
+	for _, reason := range []string{"image_size_bucket_mismatch", "image_size_scan_excluded", "image_size_preference_mismatch"} {
+		collector.account(shadow, reason, OpenAIImageRoutePlan{}, task)
+	}
+	collector.account(shadow, "", OpenAIImageRoutePlan{Upstream: OpenAIImageProtocolExcel}, task)
+	diagnostic := OpenAIImageSchedulingDiagnosticSnapshot(ctx)
+	require.Equal(t, 1, diagnostic.Total)
+	require.Equal(t, 1, diagnostic.Compatible)
+	require.Empty(t, diagnostic.Reasons)
+	require.Len(t, diagnostic.Accounts, 1)
+	require.NotEmpty(t, diagnostic.Accounts[0].Adaptations)
+}
+
+func TestOpenAIImageExplicitBestFitSchedulerContract(t *testing.T) {
+	for _, mode := range openAIImageSizeSchedulerModes {
+		for _, tc := range []struct {
+			name, size string
+			busy       []int64
+			want       []int64
+			waiting    bool
+		}{
+			{"lowest_bucket", "1K", nil, []int64{901, 902}, false},
+			{"same_bucket_continues", "1K", []int64{901}, []int64{902}, false},
+			{"higher_bucket_after_exhaustion", "1K", []int64{901, 902}, []int64{903}, false},
+			{"second_tier", "2K", nil, []int64{903}, false},
+			{"all_busy_waits_lowest", "1K", []int64{901, 902, 903, 904}, []int64{901, 902}, true},
+		} {
+			t.Run(mode.name+"/"+tc.name, func(t *testing.T) {
+				accounts := []Account{newOpenAIImageSizeTestAccount(901, 10, "1K"), newOpenAIImageSizeTestAccount(902, 20, "1K"), newOpenAIImageSizeTestAccount(903, 0, "1K", "2K"), newOpenAIImageSizeTestAccount(904, -10)}
+				results := make(map[int64]bool)
+				for _, id := range tc.busy {
+					results[id] = false
+				}
+				var acquiredIDs []int64
+				svc := newOpenAIImageSizeSchedulerTestService(mode, accounts, nil, schedulerTestConcurrencyCache{acquireResults: results, acquiredIDs: &acquiredIDs})
+				selection, err := selectOpenAIImageSizeTestAccount(t, svc, 93020, "", tc.size)
+				require.NoError(t, err)
+				require.NotNil(t, selection)
+				require.NotNil(t, selection.Account)
+				require.Contains(t, tc.want, selection.Account.ID)
+				if tc.waiting {
+					require.False(t, selection.Acquired)
+					require.NotNil(t, selection.WaitPlan)
+					require.Equal(t, selection.Account.ID, selection.WaitPlan.AccountID)
+				} else {
+					require.True(t, selection.Acquired)
+					require.Nil(t, selection.WaitPlan)
+				}
+				switch tc.name {
+				case "lowest_bucket", "same_bucket_continues":
+					require.NotContains(t, acquiredIDs, int64(903))
+					require.NotContains(t, acquiredIDs, int64(904))
+				case "higher_bucket_after_exhaustion", "all_busy_waits_lowest":
+					firstProbe := make(map[int64]int)
+					for i, id := range acquiredIDs {
+						if _, seen := firstProbe[id]; !seen {
+							firstProbe[id] = i
+						}
+					}
+					require.Contains(t, firstProbe, int64(901))
+					require.Contains(t, firstProbe, int64(902))
+					require.Contains(t, firstProbe, int64(903))
+					require.Less(t, firstProbe[901], firstProbe[903], "both busy lower-bucket accounts must be probed before promotion")
+					require.Less(t, firstProbe[902], firstProbe[903], "lower-bucket probe order remains scheduler-owned")
+				}
+
+			})
+		}
+	}
+}
+
+func TestOpenAIImageSizeLegacySlotBudgetDoesNotPromoteUnexhaustedBucket(t *testing.T) {
+	for _, mode := range openAIImageSizeSchedulerModes[1:] {
+		t.Run(mode.name, func(t *testing.T) {
+			groupID := int64(93023)
+			accounts := make([]Account, 0, openAIAccountSelectionProbeLimit+2)
+			busy := make(map[int64]bool)
+			for i := 0; i <= openAIAccountSelectionProbeLimit; i++ {
+				account := newOpenAIImageSizeTestAccount(int64(94000+i), i, "1K")
+				accounts = append(accounts, account)
+				busy[account.ID] = false
+			}
+			higher := newOpenAIImageSizeTestAccount(95000, -100, "1K", "2K")
+			accounts = append(accounts, higher)
+			var acquiredIDs []int64
+			svc := newOpenAIImageSizeSchedulerTestService(mode, accounts, nil, schedulerTestConcurrencyCache{acquireResults: busy, acquiredIDs: &acquiredIDs})
+			ctx := WithOpenAIImageSizeRouting(context.Background(), "1024x1024")
+			selection, err := svc.SelectAccountWithLoadAwareness(ctx, &groupID, "", "gpt-image-2", nil)
+			require.NoError(t, err)
+			require.NotNil(t, selection.WaitPlan)
+			require.Equal(t, accounts[0].ID, selection.Account.ID)
+			require.Len(t, acquiredIDs, openAIAccountSelectionProbeLimit, "the real legacy acquisition path shares the finite request budget")
+			require.NotContains(t, acquiredIDs, higher.ID)
+			require.NotContains(t, acquiredIDs, accounts[openAIAccountSelectionProbeLimit].ID)
+		})
+	}
+}
+
+type imageSizeLegacyParentRecheckRepo struct {
+	schedulerTestOpenAIAccountRepo
+	parent                    *Account
+	failure                   error
+	parentReadsInSecondBucket int
+}
+
+func (repo *imageSizeLegacyParentRecheckRepo) GetByID(ctx context.Context, id int64) (*Account, error) {
+	if id != repo.parent.ID {
+		return repo.schedulerTestOpenAIAccountRepo.GetByID(ctx, id)
+	}
+	if pass, _ := ctx.Value(openAIImageSizePassCtxKey{}).(*openAIImageSizePass); pass != nil && pass.explicit && pass.rank == 1 {
+		repo.parentReadsInSecondBucket++
+		if repo.parentReadsInSecondBucket > 1 {
+			return nil, repo.failure
+		}
+	}
+	return repo.parent, nil
+}
+
+func TestOpenAIImageSizeLegacyParentRecheckErrorOverridesEarlierWait(t *testing.T) {
+	groupID := int64(93024)
+	parent, shadow, _ := excelResourceAccounts()
+	low := newOpenAIImageSizeTestAccount(95100, 0, "1K")
+	shadow.Extra = map[string]any{AccountExtraOpenAIImageSizeTiers: []string{"1K", "2K"}}
+	failure := errors.New("parent database recheck failed")
+	repo := &imageSizeLegacyParentRecheckRepo{schedulerTestOpenAIAccountRepo: schedulerTestOpenAIAccountRepo{accounts: []Account{low, *shadow}}, parent: parent, failure: failure}
+	var acquiredIDs []int64
+	svc := newOpenAIImageSizeSchedulerTestService(openAIImageSizeSchedulerModes[1], []Account{low, *shadow}, nil, schedulerTestConcurrencyCache{acquireResults: map[int64]bool{low.ID: false}, acquiredIDs: &acquiredIDs})
+	svc.accountRepo = repo
+	ctx := WithOpenAIImageSizeRouting(context.Background(), "1024x1024")
+	selection, err := svc.SelectAccountWithLoadAwareness(ctx, &groupID, "", "gpt-5.6-sol", nil)
+	require.Nil(t, selection)
+	require.ErrorIs(t, err, failure)
+	require.Equal(t, 2, repo.parentReadsInSecondBucket, "Excel hydration succeeds before the actual L2 parent-health recheck fails")
+	require.Contains(t, acquiredIDs, low.ID, "the lower bucket already produced a busy wait candidate")
+}
+
+func TestOpenAIImageAdmissionRejectsChangedChatOnlyRoute(t *testing.T) {
+	for _, tc := range []struct {
+		name, previousMode, currentMode string
+		upstream                        OpenAIImageProtocol
+	}{
+		{"chat_to_responses", "force_chat_completions", "force_responses", OpenAIImageProtocolChatCompletions},
+		{"responses_to_chat", "force_responses", "force_chat_completions", OpenAIImageProtocolResponses},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			selected := newOpenAIImageSizeTestAccount(95200, 0)
+			selected.Extra = map[string]any{"openai_responses_mode": tc.previousMode, "openai_responses_supported": false}
+			latest := selected
+			latest.Extra = map[string]any{"openai_responses_mode": tc.currentMode, "openai_responses_supported": false}
+			require.True(t, latest.SupportsOpenAIEndpointCapability(OpenAIEndpointCapabilityChatCompletions))
+			require.NotEqual(t, IsOpenAIAPIKeyChatCompletionsOnlyUpstream(&selected), IsOpenAIAPIKeyChatCompletionsOnlyUpstream(&latest))
+			repo := &imageSizeAdmissionSnapshotRepo{account: &latest}
+			svc := &OpenAIGatewayService{accountRepo: repo}
+			task := &OpenAIImageTask{Downstream: OpenAIImageProtocolChatCompletions, Model: "gpt-image-2", Prompt: "draw", Size: "1024x1024", N: 1}
+			ctx := WithOpenAIImageHTTPSizeAdmission(PrepareOpenAIImageSizeRouting(context.Background(), task))
+			plan := OpenAIImageRoutePlan{Downstream: OpenAIImageProtocolChatCompletions, Upstream: tc.upstream}
+			fresh, err := svc.RecheckOpenAIImageAdmission(ctx, &selected, task, plan)
+			require.Nil(t, fresh)
+			require.ErrorContains(t, err, "route changed")
+			require.Equal(t, 1, repo.reads)
+		})
+	}
+}
+
+func TestOpenAIImageAdmissionChatModeDoesNotChangeOtherDownstreams(t *testing.T) {
+	for _, downstream := range []OpenAIImageProtocol{OpenAIImageProtocolImages, OpenAIImageProtocolResponses} {
+		t.Run(string(downstream), func(t *testing.T) {
+			selected := newOpenAIImageSizeTestAccount(95201, 0)
+			selected.Extra = map[string]any{"openai_responses_mode": "force_responses"}
+			latest := selected
+			latest.Extra = map[string]any{"openai_responses_mode": "force_chat_completions"}
+			task := &OpenAIImageTask{Downstream: downstream, Model: "gpt-image-2", Prompt: "draw", Endpoint: openAIImagesGenerationsEndpoint, Size: "1024x1024", N: 1}
+			plan, err := PlanOpenAIImageRoute(OpenAIImageRoutePlanInput{Task: cloneOpenAIImageTask(task), Account: &selected, ResponsesImagesFallback: downstream == OpenAIImageProtocolResponses})
+			require.NoError(t, err)
+			repo := &imageSizeAdmissionSnapshotRepo{account: &latest}
+			svc := &OpenAIGatewayService{accountRepo: repo}
+			ctx := WithOpenAIImageHTTPSizeAdmission(PrepareOpenAIImageSizeRouting(context.Background(), task))
+			fresh, err := svc.RecheckOpenAIImageAdmission(ctx, &selected, task, plan)
+			require.NoError(t, err)
+			require.Equal(t, latest.Extra, fresh.Extra)
+			require.Equal(t, 1, repo.reads)
+		})
+	}
+}
+
+func TestOpenAIImageTaskPreparesOriginalSizeAndDefersHTTPSticky(t *testing.T) {
+	for _, mode := range openAIImageSizeSchedulerModes {
+		t.Run(mode.name, func(t *testing.T) {
+			groupID := int64(93021)
+			accounts := []Account{newOpenAIImageSizeTestAccount(911, 10, "1K"), newOpenAIImageSizeTestAccount(912, 0, "4K")}
+			for i := range accounts {
+				accounts[i].GroupIDs = []int64{groupID}
+			}
+			cache := &schedulerTestGatewayCache{sessionBindings: map[string]int64{"openai:best-fit": 912}}
+			svc := newOpenAIImageSizeSchedulerTestService(mode, accounts, cache, schedulerTestConcurrencyCache{})
+			original := "1k"
+			task := &OpenAIImageTask{Downstream: OpenAIImageProtocolImages, Model: "gpt-image-2", Prompt: "draw", Endpoint: openAIImagesGenerationsEndpoint, N: 1, Size: "auto", originalSize: &original}
+			ctx := WithOpenAIImageHTTPSizeAdmission(context.Background())
+			selection, _, _, err := svc.SelectAccountWithSchedulerForImageTask(ctx, &groupID, "best-fit", task.Model, nil, NewOpenAIImageSchedulingRequirements(task, "", false, nil))
+			require.NoError(t, err)
+			require.Equal(t, int64(911), selection.Account.ID)
+			require.Equal(t, int64(912), cache.sessionBindings["openai:best-fit"])
+			require.Zero(t, cache.setSessionCalls["openai:best-fit"])
+		})
+	}
+}
+
+func TestOpenAIImageSizePassesPropagateErrorsAndFreezeAdmission(t *testing.T) {
+	for _, failure := range []error{context.Canceled, context.DeadlineExceeded, errors.New("repository unavailable")} {
+		t.Run(failure.Error(), func(t *testing.T) {
+			ctx := WithOpenAIImageSizeRouting(context.Background(), "1024x1024")
+			account := newOpenAIImageSizeTestAccount(1, 0, "1K")
+			calls := 0
+			var admission context.Context
+			selection, _, err := selectOpenAIAccountByImageSizePasses(ctx, func(passCtx context.Context) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
+				calls++
+				if calls == 1 {
+					admission = openAIImageSizeAdmissionContext(passCtx)
+					return &AccountSelectionResult{Account: &account, WaitPlan: &AccountWaitPlan{AccountID: account.ID}}, OpenAIAccountScheduleDecision{}, nil
+				}
+				require.Empty(t, openAIImageSizeHardVetoReason(admission, &account))
+				vetoed, reason := openAIImageSizeVetoReason(passCtx, &account)
+				require.True(t, vetoed)
+				require.Equal(t, "image_size_scan_excluded", reason)
+				return nil, OpenAIAccountScheduleDecision{}, failure
+			})
+			require.Nil(t, selection)
+			require.ErrorIs(t, err, failure)
+			require.Equal(t, 2, calls)
+		})
+	}
+}
+
+func TestOpenAIImageSizePassesKeepLegacyErrorsAndBudgetBoundary(t *testing.T) {
+	ctx := WithOpenAIImageSizeRouting(context.Background(), "1024x1024")
+	account := newOpenAIImageSizeTestAccount(1, 0, "1K")
+	failure := errors.New("legacy repository unavailable")
+	calls := 0
+	selection, _, err := selectOpenAIAccountByImageSizePasses(ctx, func(passCtx context.Context) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
+		calls++
+		if calls == 1 {
+			return &AccountSelectionResult{Account: &account, WaitPlan: &AccountWaitPlan{AccountID: 1}}, OpenAIAccountScheduleDecision{}, nil
+		}
+		recordOpenAIImageSizeScanError(passCtx, failure)
+		return nil, OpenAIAccountScheduleDecision{}, ErrNoAvailableAccounts
+	})
+	require.Nil(t, selection)
+	require.ErrorIs(t, err, failure)
+	calls = 0
+	selection, _, err = selectOpenAIAccountByImageSizePasses(ctx, func(passCtx context.Context) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
+		calls++
+		budget := openAIImageSizeSelectionBudget(passCtx)
+		budget.rechecks = openAIAccountSelectionProbeLimit
+		return &AccountSelectionResult{Account: &account, WaitPlan: &AccountWaitPlan{AccountID: 1}}, OpenAIAccountScheduleDecision{}, nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), selection.Account.ID)
+	require.Equal(t, 1, calls, "a defensive budget stop must not masquerade as bucket exhaustion")
+}
+
+type imageSizeAdmissionSnapshotRepo struct {
+	AccountRepository
+	account *Account
+	reads   int
+}
+
+func (repo *imageSizeAdmissionSnapshotRepo) GetByID(_ context.Context, _ int64) (*Account, error) {
+	repo.reads++
+	if repo.account == nil {
+		return nil, ErrAccountNotFound
+	}
+	latest := *repo.account
+	return &latest, nil
+}
+
+func TestOpenAIImageSizeWaitAndFinalAdmissionShareSnapshots(t *testing.T) {
+	selected := newOpenAIImageSizeTestAccount(920, 0, "1K")
+	repo := &imageSizeAdmissionSnapshotRepo{account: &selected}
+	svc := &OpenAIGatewayService{accountRepo: repo}
+	ctx := WithOpenAIImageSizeRouting(context.Background(), "1024x1024")
+	selection, err := svc.newSelectionResult(ctx, &selected, false, nil, &AccountWaitPlan{AccountID: selected.ID, MaxConcurrency: 1})
+	require.NoError(t, err)
+	require.NoError(t, selection.WaitPlan.ValidateAccountForWait(ctx))
+	require.Equal(t, 1, repo.reads)
+	latest := selected
+	latest.Extra = map[string]any{AccountExtraOpenAIImageSizeTiers: []string{"4K"}}
+	repo.account = &latest
+	require.Error(t, selection.WaitPlan.ValidateAccountForWait(ctx))
+	require.Equal(t, 2, repo.reads)
+	_, err = svc.RecheckOpenAIImageAdmission(ctx, &selected, nil, OpenAIImageRoutePlan{Upstream: OpenAIImageProtocolImages})
+	require.True(t, IsOpenAIImageSizePolicyRejection(err))
+	require.Equal(t, 3, repo.reads, "the terminal health, credits, profit and size checks share one fresh account")
+	repo.account = &selected
+	fresh, err := svc.RecheckOpenAIImageAdmission(ctx, &selected, nil, OpenAIImageRoutePlan{Upstream: OpenAIImageProtocolImages})
+	require.NoError(t, err)
+	require.NotSame(t, &selected, fresh)
+	require.Equal(t, 4, repo.reads)
+}
+
+func TestOpenAIImageAdmissionConstrainedChatRetainsTextQuota(t *testing.T) {
+	selected := newOpenAIImagePreuploadBindingBackendAccount(928, 42, true)
+	resetAt := time.Now().Add(time.Hour)
+	selected.RateLimitResetAt = &resetAt
+	require.True(t, isOpenAIBackendImageAccountAdmissionEligible(selected, time.Now()))
+	require.False(t, isOpenAIDefaultAccountAdmissionEligible(selected, time.Now()))
+	repo := &imageSizeAdmissionSnapshotRepo{account: selected}
+	svc := &OpenAIGatewayService{accountRepo: repo}
+	task := &OpenAIImageTask{Downstream: OpenAIImageProtocolChatCompletions, Model: "gpt-image-2", Prompt: strings.Repeat("x", fireFlyPromptMaxCharacters+1), Size: "1024x1024", N: 1}
+	require.True(t, ComputeFireFlyImageConstraintsForTask(task).Avoid)
+	ctx := WithOpenAIImageHTTPSizeAdmission(PrepareOpenAIImageSizeRouting(context.Background(), task))
+	fresh, err := svc.RecheckOpenAIImageAdmission(ctx, selected, task, OpenAIImageRoutePlan{Upstream: OpenAIImageProtocolBackend, Downstream: OpenAIImageProtocolChatCompletions})
+	require.Nil(t, fresh)
+	require.True(t, IsAccountWaitPlanInvalid(err))
+	require.Equal(t, 1, repo.reads)
+}
+
+func TestOpenAIImageSizeHTTPStickyMarkerScope(t *testing.T) {
+	account := newOpenAIImageSizeTestAccount(921, 0)
+	cache := &schedulerTestGatewayCache{}
+	svc := newOpenAIImageSizeSchedulerTestService(openAIImageSizeSchedulerModes[0], []Account{account}, cache, schedulerTestConcurrencyCache{})
+	ctx := WithOpenAIImageSizeRouting(context.Background(), "auto")
+	require.NoError(t, svc.bindOpenAIStickySessionDuringSelection(WithOpenAIImageHTTPSizeAdmission(ctx), nil, "http", account.ID))
+	require.Zero(t, cache.setSessionCalls["openai:http"])
+	require.NoError(t, svc.BindStickySessionAfterProfitAdmission(WithOpenAIImageHTTPSizeAdmission(ctx), nil, "http", account.ID))
+	require.Equal(t, account.ID, cache.sessionBindings["openai:http"])
+	require.NoError(t, svc.bindOpenAIStickySessionDuringSelection(ctx, nil, "shared", account.ID))
+	require.Equal(t, account.ID, cache.sessionBindings["openai:shared"])
+	cache.sessionBindings["openai:http-switch"] = account.ID + 1
+	require.NoError(t, svc.BindStickySessionAfterProfitAdmission(WithOpenAIImageHTTPSizeAdmission(ctx), nil, "http-switch", account.ID))
+	require.Equal(t, account.ID, cache.sessionBindings["openai:http-switch"], "HTTP admission delays a normal successful switch without pinning the previous target")
+	cache.sessionBindings["openai:http-preserve"] = account.ID + 1
+	preserved := context.WithValue(WithOpenAIImageHTTPSizeAdmission(ctx), openAIPreserveStickyBindingCtxKey{}, true)
+	require.NoError(t, svc.BindStickySessionAfterProfitAdmission(preserved, nil, "http-preserve", account.ID))
+	require.Equal(t, account.ID+1, cache.sessionBindings["openai:http-preserve"])
 }

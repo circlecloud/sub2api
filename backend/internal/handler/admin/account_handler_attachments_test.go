@@ -11,6 +11,69 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestAccountRequestGeminiImageOptions(t *testing.T) {
+	var req TestAccountRequest
+	require.NoError(t, json.Unmarshal([]byte(`{"gemini_aspect_ratio":"16:9","gemini_image_size":"2K","image_size":"2048x1024","quality":"high","output_format":"webp"}`), &req))
+	require.Equal(t, "16:9", req.GeminiAspectRatio)
+	require.Equal(t, "2K", req.GeminiImageSize)
+	require.Equal(t, "2048x1024", req.ImageSize)
+	require.Equal(t, "high", req.Quality)
+	require.Equal(t, "webp", req.OutputFormat)
+	var legacy TestAccountRequest
+	require.NoError(t, json.Unmarshal([]byte(`{}`), &legacy))
+	require.Empty(t, legacy.GeminiAspectRatio)
+	require.Empty(t, legacy.GeminiImageSize)
+}
+
+func TestAccountRequestGeminiImageOptionsRejectsInvalid(t *testing.T) {
+	for _, tc := range []struct{ body, want string }{
+		{`{"gemini_aspect_ratio":"7:3"}`, "invalid gemini_aspect_ratio"},
+		{`{"gemini_image_size":"512px"}`, "invalid gemini_image_size"},
+		{`{"gemini_image_size":"1024x1024"}`, "invalid gemini_image_size"},
+		{`{"gemini_aspect_ratio":42}`, "Invalid test request"},
+		{`{"gemini_aspect_ratio":false}`, "Invalid test request"},
+		{`{"gemini_image_size":512}`, "Invalid test request"},
+		{`{"gemini_image_size":[]}`, "Invalid test request"},
+		{`{"gemini_image_size":{}}`, "Invalid test request"},
+	} {
+		t.Run(tc.body, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest("POST", "/1/test", strings.NewReader(tc.body))
+			c.Params = gin.Params{{Key: "id", Value: "1"}}
+			(&AccountHandler{}).Test(c)
+			require.Equal(t, 400, recorder.Code)
+			require.Contains(t, recorder.Body.String(), tc.want)
+		})
+	}
+}
+
+func TestAccountRequestGeminiImageOptionsReachMappedModelValidation(t *testing.T) {
+	for _, tc := range []struct{ name, body, want string }{
+		{"normalized_size", `{"gemini_aspect_ratio":" 16:9 ","gemini_image_size":" 2k "}`, "gemini_image_size 2K is not supported"},
+		{"normalized_ratio", `{"gemini_aspect_ratio":" 1:8 "}`, "gemini_aspect_ratio 1:8 is not supported"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := &service.Account{ID: 1, Platform: service.PlatformGemini, Type: service.AccountTypeAPIKey, Credentials: map[string]any{"model_mapping": map[string]any{"alias": "gemini-2.5-flash-image"}}}
+			repo := &accountImageOptionsTestRepo{account: account}
+			handler := &AccountHandler{accountTestService: service.NewAccountTestService(repo, nil, nil, nil, nil)}
+			var body map[string]any
+			require.NoError(t, json.Unmarshal([]byte(tc.body), &body))
+			body["model_id"] = "alias"
+			encoded, err := json.Marshal(body)
+			require.NoError(t, err)
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest("POST", "/1/test", strings.NewReader(string(encoded)))
+			c.Params = gin.Params{{Key: "id", Value: "1"}}
+			handler.Test(c)
+			require.Equal(t, 1, repo.calls)
+			require.Contains(t, recorder.Header().Get("Content-Type"), "text/event-stream")
+			require.Contains(t, recorder.Body.String(), tc.want)
+		})
+	}
+}
+
 func TestAccountRequestImageSize(t *testing.T) {
 	var req TestAccountRequest
 	require.NoError(t, json.Unmarshal([]byte(`{"image_size":"3000x2000","mode":"image_responses"}`), &req))
