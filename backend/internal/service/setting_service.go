@@ -174,6 +174,12 @@ type SettingService struct {
 
 	channelMonitorRuntimeListenersMu sync.Mutex
 	channelMonitorRuntimeListeners   []func()
+
+	ideExtensionEventUserAgentKeywordsMu     sync.Mutex
+	ideExtensionEventUserAgentKeywordsCached bool
+	ideExtensionEventUserAgentKeywords       []string
+	ideExtensionBlockUpstreamEvents          bool
+	ideExtensionBlockUpstreamEventsCached    bool
 }
 
 // DefaultPlatformQuotaSetting 单 platform 三档限额（nil = 沿用上层；0 = 显式禁用；>0 = 上限）

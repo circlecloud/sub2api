@@ -1623,14 +1623,16 @@ func TestWriteOpenAIStreamRectifierRetrySucceededEvent_WritesOnlyAfterRetry(t *t
 	setOpenAIIDEExtensionEventsAllowed(c, true)
 	streamStarted := false
 
-	dialCtx, cancelDial := context.WithTimeout(context.Background(), 3*time.Second)
-	clientConn, response, err := coderws.Dial(dialCtx, "ws"+strings.TrimPrefix(wsServer.URL, "http")+"/openai/v1/responses", nil)
-	cancelDial()
-	require.Error(t, err)
-	require.Nil(t, clientConn)
-	require.NotNil(t, response)
-	require.Equal(t, http.StatusServiceUnavailable, response.StatusCode)
-	_ = response.Body.Close()
+	require.False(t, writeOpenAIStreamRectifierRetrySucceededEvent(c, &streamStarted))
+	require.False(t, streamStarted)
+	require.Empty(t, w.Body.String())
+
+	service.IncrementOpsRectifierRetryCount(c)
+	written := writeOpenAIStreamRectifierRetrySucceededEvent(c, &streamStarted)
+
+	require.True(t, written)
+	require.True(t, streamStarted)
+	require.Equal(t, "event: queueEvent\ndata: {\"queueMessage\":\"自动重试成功，正在继续响应...\"}\n\n", w.Body.String())
 }
 
 func TestWriteOpenAIStreamRectifierQueueClearEvent_WritesEmptyMessageOnlyAfterRetry(t *testing.T) {
@@ -1721,8 +1723,9 @@ func TestBuildOpenAIQuotaBalancePayload_BalanceModeAddsDetailedUsage(t *testing.
 	require.True(t, repo.statsCalls[0].endTime.Equal(now))
 }
 
-func TestOpenAIResponsesWebSocket_PreviousResponseIDKindLoggedBeforeAcquireFailure(t *testing.T) {
-	gin.SetMode(gin.TestMode)
+func TestBuildOpenAIQuotaBalancePayload_BalanceModeSkipsTypedNilUsageProvider(t *testing.T) {
+	now := time.Date(2026, 5, 20, 15, 30, 0, 0, time.Local)
+	var usageService *service.UsageService
 
 	require.NotPanics(t, func() {
 		payload, ok := buildOpenAIQuotaBalancePayloadAt(&service.APIKey{User: &service.User{ID: 42, Balance: 50}}, nil, now, usageService)
@@ -1777,70 +1780,305 @@ func TestBuildOpenAIQuotaBalancePayload_SubscriptionWithMixedLimits(t *testing.T
 
 	payload, ok := buildOpenAIQuotaBalancePayloadAt(&service.APIKey{Group: group}, subscription, now)
 
+	require.True(t, ok)
+	require.Equal(t, "$33.00", payload.QuotaBalance)
+	require.NotNil(t, payload.DetailedQuotaBalance)
+	require.Equal(t, strings.Join([]string{
+		"套餐名称 Pro 月卡",
+		fmt.Sprintf("日限额度 %s $67.00/$100.00", formatOpenAIQuotaProgressBar(67, &daily)),
+		"下次重置 23 小时 0 分钟",
+		"周使用额 $998.00",
+		fmt.Sprintf("月限额度 %s $20.00/$500.00", formatOpenAIQuotaProgressBar(20, &monthly)),
+		"下次重置 29 天 23 小时",
+		"剩余时间 38 天",
+	}, "\n"), *payload.DetailedQuotaBalance)
+}
+
+func TestBuildOpenAIQuotaBalancePayload_SubscriptionWithLimitShowsNextUsageReset(t *testing.T) {
+	daily := 100.0
+	now := time.Date(2026, 5, 19, 3, 45, 0, 0, time.UTC)
+	windowStart := time.Date(2026, 5, 19, 0, 0, 0, 0, time.UTC)
+	group := &service.Group{
+		Name:             "Pro 日卡",
+		SubscriptionType: service.SubscriptionTypeSubscription,
+		DailyLimitUSD:    &daily,
+	}
+	subscription := &service.UserSubscription{
+		ExpiresAt:        now.Add(3 * 24 * time.Hour),
+		DailyUsageUSD:    20,
+		DailyWindowStart: &windowStart,
+	}
+
+	payload, ok := buildOpenAIQuotaBalancePayloadAt(&service.APIKey{Group: group}, subscription, now)
+
+	require.True(t, ok)
+	require.NotNil(t, payload.DetailedQuotaBalance)
+	require.Contains(t, *payload.DetailedQuotaBalance, "下次重置 20 小时 15 分钟")
+}
+
+func TestBuildOpenAIQuotaBalancePayload_UnlimitedSubscriptionShowsThreeUsageWindows(t *testing.T) {
+	now := time.Date(2026, 5, 19, 8, 0, 0, 0, time.UTC)
+	expiresAt := now.Add(38*24*time.Hour + 5*time.Hour)
+	windowStart := now.Add(-time.Hour)
+	group := &service.Group{
+		Name:             "无限套餐",
+		SubscriptionType: service.SubscriptionTypeSubscription,
+	}
+	subscription := &service.UserSubscription{
+		ExpiresAt:          expiresAt,
+		DailyUsageUSD:      67,
+		WeeklyUsageUSD:     998,
+		MonthlyUsageUSD:    1234.56,
+		DailyWindowStart:   &windowStart,
+		WeeklyWindowStart:  &windowStart,
+		MonthlyWindowStart: &windowStart,
+	}
+
+	payload, ok := buildOpenAIQuotaBalancePayloadAt(&service.APIKey{Group: group}, subscription, now)
+
+	require.True(t, ok)
+	require.Equal(t, "剩余 38 天", payload.QuotaBalance)
+	require.NotNil(t, payload.DetailedQuotaBalance)
+	require.Equal(t, strings.Join([]string{
+		"套餐名称 无限套餐",
+		"日使用额 $67.00",
+		"周使用额 $998.00",
+		"月使用额 $1234.56",
+		"剩余时间 38 天",
+	}, "\n"), *payload.DetailedQuotaBalance)
+	require.NotContains(t, *payload.DetailedQuotaBalance, "套餐限额")
+	require.NotContains(t, *payload.DetailedQuotaBalance, "限额度")
+}
+
+func TestBuildOpenAIQuotaBalancePayload_UnlimitedSubscriptionMoreThanOneYearUsesInfinityDays(t *testing.T) {
+	now := time.Date(2026, 5, 19, 8, 0, 0, 0, time.UTC)
+	group := &service.Group{Name: "永久套餐", SubscriptionType: service.SubscriptionTypeSubscription}
+	subscription := &service.UserSubscription{ExpiresAt: now.Add(400 * 24 * time.Hour)}
+
+	payload, ok := buildOpenAIQuotaBalancePayloadAt(&service.APIKey{Group: group}, subscription, now)
+
+	require.True(t, ok)
+	require.Equal(t, "剩余 ∞ 天", payload.QuotaBalance)
+	require.NotNil(t, payload.DetailedQuotaBalance)
+	require.Contains(t, *payload.DetailedQuotaBalance, "剩余时间 1 年")
+}
+
+func TestFormatOpenAIQuotaRemainingDuration(t *testing.T) {
+	now := time.Date(2026, 5, 19, 8, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name      string
+		expiresAt time.Time
+		want      string
+	}{
+		{"years", now.Add(400 * 24 * time.Hour), "1 年"},
+		{"days only over seven days", now.Add(38*24*time.Hour + 5*time.Hour), "38 天"},
+		{"days hours under seven days", now.Add(5*24*time.Hour + 3*time.Hour + 10*time.Minute), "5 天 3 小时"},
+		{"hours minutes under one day", now.Add(5*time.Hour + 12*time.Minute + 10*time.Second), "5 小时 12 分钟"},
+		{"minutes seconds under one hour", now.Add(12*time.Minute + 30*time.Second), "12 分钟 30 秒"},
+		{"seconds under one minute", now.Add(30 * time.Second), "30 秒"},
+		{"expired", now.Add(-time.Second), "0 秒"},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, formatOpenAIQuotaRemainingDuration(tt.expiresAt, now))
+		})
+	}
+}
+
+func TestFormatOpenAIQuotaProgressBar_UsesBrailleGlyphsWithoutPercentText(t *testing.T) {
+	limit := 100.0
+	cases := []struct {
+		name  string
+		used  float64
+		limit *float64
+		want  string
+	}{
+		{"zero", 0, &limit, "[⡀⡀⡀⡀⡀⡀⡀⡀⡀⡀]"},
+		{"tiny", 1, &limit, "[⡀⡀⡀⡀⡀⡀⡀⡀⡀⡀]"},
+		{"half", 50, &limit, "[⣿⣿⣿⣿⣿⡀⡀⡀⡀⡀]"},
+		{"sixty seven", 67, &limit, "[⣿⣿⣿⣿⣿⣿⣶⡀⡀⡀]"},
+		{"over", 123, &limit, "[⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿]"},
+		{"unlimited", 998, nil, "[⡀⡀⡀⡀⡀⡀⡀⡀⡀⡀]"},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			got := formatOpenAIQuotaProgressBar(tt.used, tt.limit)
+			require.Equal(t, tt.want, got)
+			require.NotContains(t, got, "%")
+			require.NotContains(t, got, "∞")
+		})
+	}
+}
+
+func TestWriteOpenAIQuotaBalanceEvent_BalanceModeUsesRemainingBalanceSnapshot(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodGet, "/", nil)
+	setOpenAIIDEExtensionEventsAllowed(c, true)
+	streamStarted := false
+
+	written := writeOpenAIQuotaBalanceEvent(c, &streamStarted, &service.APIKey{User: &service.User{Balance: 50}}, nil)
+
+	require.True(t, written)
+	require.True(t, streamStarted)
+	require.Equal(t, "event: quotaBalanceEvent\ndata: {\"quotaBalance\":\"$50.00\"}\n\n", w.Body.String())
+}
+
+func TestWriteOpenAIQuotaBalanceEvent_BalanceModeWritesDetailedUsage(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodGet, "/", nil)
+	setOpenAIIDEExtensionEventsAllowed(c, true)
+	streamStarted := false
+	repo := &openAIHandlerUsageLogRepoStub{actualCostSummary: &usagestats.UserActualCostSummary{
+		TodayActualCost:   2,
+		WeeklyActualCost:  3.5,
+		MonthlyActualCost: 4.75,
+	}}
+	usageService := service.NewUsageService(repo, nil, nil, nil)
+
+	written := writeOpenAIQuotaBalanceEvent(c, &streamStarted, &service.APIKey{User: &service.User{ID: 42, Balance: 50}}, nil, usageService)
+
+	require.True(t, written)
+	require.True(t, streamStarted)
+	payload := decodeOpenAIQuotaBalanceSSEPayload(t, w.Body.String())
+	require.Equal(t, "$50.00", payload.QuotaBalance)
+	require.NotNil(t, payload.DetailedQuotaBalance)
+	require.Equal(t, strings.Join([]string{
+		"今日消费 $2.00",
+		"本周消费 $3.50",
+		"本月消费 $4.75",
+	}, "\n"), *payload.DetailedQuotaBalance)
+}
+
+func TestWriteOpenAIWSQuotaBalanceEvent_BalanceModeWritesDetailedUsage(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	repo := &openAIHandlerUsageLogRepoStub{actualCostSummary: &usagestats.UserActualCostSummary{
+		TodayActualCost:   2,
+		WeeklyActualCost:  3.5,
+		MonthlyActualCost: 4.75,
+	}}
+	usageService := service.NewUsageService(repo, nil, nil, nil)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := coderws.Accept(w, r, nil)
+		require.NoError(t, err)
+		defer func() { _ = conn.CloseNow() }()
+		ctx := withOpenAIIDEExtensionEventsAllowed(r.Context(), true)
+		written, err := writeOpenAIWSQuotaBalanceEvent(ctx, conn, &service.APIKey{User: &service.User{ID: 42, Balance: 50}}, nil, usageService)
+		require.NoError(t, err)
+		require.True(t, written)
+	}))
+	defer server.Close()
+	dialCtx, cancelDial := context.WithTimeout(context.Background(), 3*time.Second)
+	conn, _, err := coderws.Dial(dialCtx, "ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	cancelDial()
+	require.NoError(t, err)
+	defer func() { _ = conn.CloseNow() }()
+
 	readCtx, cancelRead := context.WithTimeout(context.Background(), 3*time.Second)
-	_, _, err = clientConn.Read(readCtx)
+	_, event, err := conn.Read(readCtx)
 	cancelRead()
-	require.Error(t, err)
-	var closeErr coderws.CloseError
-	require.ErrorAs(t, err, &closeErr)
-	require.Equal(t, coderws.StatusInternalError, closeErr.Code)
-	require.Contains(t, strings.ToLower(closeErr.Reason), "failed to acquire user concurrency slot")
+	require.NoError(t, err)
+	require.Equal(t, "quotaBalanceEvent", gjson.GetBytes(event, "type").String())
+	require.Equal(t, "$50.00", gjson.GetBytes(event, "quotaBalance").String())
+	require.Equal(t, strings.Join([]string{
+		"今日消费 $2.00",
+		"本周消费 $3.50",
+		"本月消费 $4.75",
+	}, "\n"), gjson.GetBytes(event, "detailedQuotaBalance").String())
 }
 
-type contentModerationHandlerSettingRepo struct {
-	values map[string]string
-}
-
-func (r *contentModerationHandlerSettingRepo) Get(ctx context.Context, key string) (*service.Setting, error) {
-	if value, ok := r.values[key]; ok {
-		return &service.Setting{Key: key, Value: value}, nil
+func TestWriteOpenAIQuotaBalanceEvent_SubscriptionModeWritesDetailedQuotaBalance(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodGet, "/", nil)
+	setOpenAIIDEExtensionEventsAllowed(c, true)
+	streamStarted := false
+	dailyLimit := 100.0
+	weeklyLimit := 50.0
+	now := time.Now()
+	expiresAt := now.Add(5*time.Hour + 12*time.Minute)
+	windowStart := now.Add(-time.Hour)
+	group := &service.Group{
+		Name:             "Pro 周卡",
+		SubscriptionType: service.SubscriptionTypeSubscription,
+		DailyLimitUSD:    &dailyLimit,
+		WeeklyLimitUSD:   &weeklyLimit,
 	}
-	return nil, service.ErrSettingNotFound
+	subscription := &service.UserSubscription{
+		ExpiresAt:         expiresAt,
+		DailyUsageUSD:     20,
+		WeeklyUsageUSD:    10,
+		DailyWindowStart:  &windowStart,
+		WeeklyWindowStart: &windowStart,
+	}
+
+	written := writeOpenAIQuotaBalanceEvent(c, &streamStarted, &service.APIKey{Group: group}, subscription)
+
+	require.True(t, written)
+	require.True(t, streamStarted)
+	payload := decodeOpenAIQuotaBalanceSSEPayload(t, w.Body.String())
+	require.Equal(t, "$40.00", payload.QuotaBalance)
+	require.NotNil(t, payload.DetailedQuotaBalance)
+	require.Contains(t, *payload.DetailedQuotaBalance, "套餐名称 Pro 周卡")
+	require.Contains(t, *payload.DetailedQuotaBalance, fmt.Sprintf("日限额度 %s $20.00/$100.00", formatOpenAIQuotaProgressBar(20, &dailyLimit)))
+	require.Contains(t, *payload.DetailedQuotaBalance, fmt.Sprintf("周限额度 %s $10.00/$50.00", formatOpenAIQuotaProgressBar(10, &weeklyLimit)))
+	require.Contains(t, *payload.DetailedQuotaBalance, "月使用额 $0.00")
+	require.Contains(t, *payload.DetailedQuotaBalance, "剩余时间")
 }
 
-func (r *contentModerationHandlerSettingRepo) GetValue(ctx context.Context, key string) (string, error) {
-	if value, ok := r.values[key]; ok {
-		return value, nil
+func TestWriteOpenAIQuotaBalanceEvent_UnlimitedSubscriptionWritesRemainingTimeAndDetails(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodGet, "/", nil)
+	setOpenAIIDEExtensionEventsAllowed(c, true)
+	streamStarted := false
+	group := &service.Group{Name: "无限套餐", SubscriptionType: service.SubscriptionTypeSubscription}
+	now := time.Now()
+	windowStart := now.Add(-time.Hour)
+	subscription := &service.UserSubscription{
+		ExpiresAt:          now.Add(5*time.Hour + 12*time.Minute),
+		DailyUsageUSD:      1.25,
+		WeeklyUsageUSD:     5,
+		MonthlyUsageUSD:    9.9,
+		DailyWindowStart:   &windowStart,
+		WeeklyWindowStart:  &windowStart,
+		MonthlyWindowStart: &windowStart,
 	}
-	return "", service.ErrSettingNotFound
+
+	written := writeOpenAIQuotaBalanceEvent(c, &streamStarted, &service.APIKey{Group: group}, subscription)
+
+	require.True(t, written)
+	require.True(t, streamStarted)
+	payload := decodeOpenAIQuotaBalanceSSEPayload(t, w.Body.String())
+	require.Contains(t, payload.QuotaBalance, "剩余")
+	require.NotNil(t, payload.DetailedQuotaBalance)
+	require.Contains(t, *payload.DetailedQuotaBalance, "套餐名称 无限套餐")
+	require.Contains(t, *payload.DetailedQuotaBalance, "日使用额 $1.25")
+	require.Contains(t, *payload.DetailedQuotaBalance, "周使用额 $5.00")
+	require.Contains(t, *payload.DetailedQuotaBalance, "月使用额 $9.90")
+	require.NotContains(t, *payload.DetailedQuotaBalance, "套餐限额")
+	require.NotContains(t, *payload.DetailedQuotaBalance, "限额度")
 }
 
-func (r *contentModerationHandlerSettingRepo) Set(ctx context.Context, key, value string) error {
-	if r.values == nil {
-		r.values = map[string]string{}
-	}
-}
+func TestWriteOpenAIStreamInitialEvents_WritesQuotaBeforeDone(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	setOpenAIIDEExtensionEventsAllowed(c, true)
+	streamStarted := false
 
-func (r *contentModerationHandlerSettingRepo) GetMultiple(ctx context.Context, keys []string) (map[string]string, error) {
-	out := map[string]string{}
-	for _, key := range keys {
-		if value, ok := r.values[key]; ok {
-			out[key] = value
-		}
-	}
-}
+	writeOpenAIStreamInitialEvents(c, &streamStarted, true, &service.APIKey{User: &service.User{Balance: 50}}, nil)
+	_, _ = fmt.Fprint(c.Writer, "data: [DONE]\n\n")
 
-func (r *contentModerationHandlerSettingRepo) SetMultiple(ctx context.Context, settings map[string]string) error {
-	if r.values == nil {
-		r.values = map[string]string{}
-	}
-	for key, value := range settings {
-		r.values[key] = value
-	}
-	return nil
-}
-
-func (r *contentModerationHandlerSettingRepo) GetAll(ctx context.Context) (map[string]string, error) {
-	out := make(map[string]string, len(r.values))
-	for key, value := range r.values {
-		out[key] = value
-	}
-	return out, nil
-}
-
-func (r *contentModerationHandlerSettingRepo) Delete(ctx context.Context, key string) error {
-	delete(r.values, key)
-	return nil
+	body := w.Body.String()
+	require.Contains(t, body, "event: quotaBalanceEvent")
+	require.Less(t, strings.Index(body, "event: quotaBalanceEvent"), strings.Index(body, "data: [DONE]"))
 }
 
 func TestWriteOpenAIStreamCompletionEvents_DoesNotEmitQuotaAfterDone(t *testing.T) {

@@ -340,6 +340,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	requestBodyLen int,
 	imageIntent openAIImageIntentBoundary,
 ) (*OpenAIForwardResult, error) {
+	beginOpenAIStreamAttemptOutput(c)
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {
 		observer = beginUpstreamResponseModelObservation(c)

@@ -1271,6 +1271,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketFromClient(
 			// Filter only upstream IDE extension lifecycle events. Events generated
 			// by this service are written through writeClientMessage elsewhere and
 			// therefore remain unaffected.
+			if s.settingService != nil && s.settingService.IsIDEExtensionUpstreamEventsBlocked(ctx) && IsIDEExtensionUpstreamEvent(eventType) {
+				continue
+			}
 			if normalized, changed := normalizeCompletedImageGenerationStatus(upstreamMessage); changed {
 				upstreamMessage = normalized
 			}
