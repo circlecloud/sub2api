@@ -1310,7 +1310,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			return restoreOpenAIResponsesInstructionsEchoInEvent(c, payload)
 		},
 		rewriteModelsETag: func(payload []byte) []byte {
-			return rewriteCodexResponseMetadataModelsETag(getOpenAIGroupIDFromContext(c), payload)
+			return rewriteCodexResponseMetadataModelsETag(c, payload)
 		},
 	}
 	policyClientConn := &openAIWSPolicyEnforcingFrameConn{

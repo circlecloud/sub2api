@@ -104,6 +104,26 @@ func writeOpenAIModelsError(c *gin.Context, status int, errorType, message strin
 }
 
 func writeOpenAIModelsResponse(c *gin.Context, manifest *service.OpenAIModelsResponse) {
+	apiKey, _ := middleware2.GetAPIKeyFromContext(c)
+	if apiKeyModelRestricted(apiKey) {
+		field, idField := "data", "id"
+		var envelope map[string]json.RawMessage
+		if json.Unmarshal(manifest.Body, &envelope) == nil {
+			if _, ok := envelope["models"]; ok {
+				field, idField = "models", "slug"
+			}
+		}
+		body, err := filterAPIKeyModelCatalog(manifest.Body, apiKey, field, idField)
+		if err != nil {
+			writeOpenAIModelsError(c, http.StatusBadGateway, "upstream_error", "Invalid model catalogue")
+			return
+		}
+		filtered := *manifest
+		filtered.Body = body
+		filtered.ETag = service.CodexModelsManifestETag(body)
+		filtered.NotModified = service.CodexModelsManifestETagMatches(c.GetHeader("If-None-Match"), filtered.ETag)
+		manifest = &filtered
+	}
 	if c.Param("model") != "" {
 		writeRetrievedModel(c, manifest.Body)
 		return

@@ -144,6 +144,12 @@
           <template #cell-name="{ value, row }">
             <div class="flex items-center gap-1.5">
               <span class="font-medium text-gray-900 dark:text-white">{{ value }}</span>
+              <span
+                v-if="row.model_allowlist?.enabled"
+                class="shrink-0 rounded bg-primary-50 px-1.5 py-0.5 text-xs text-primary-700 dark:bg-primary-900/30 dark:text-primary-300"
+                :title="t('keys.modelAllowlistEnabled', { count: row.model_allowlist.models.length })"
+                data-testid="key-model-allowlist-badge"
+              >{{ t('keys.modelAllowlistEnabled', { count: row.model_allowlist.models.length }) }}</span>
               <Icon
                 v-if="row.ip_whitelist?.length > 0 || row.ip_blacklist?.length > 0"
                 name="shield"
@@ -1585,7 +1591,14 @@ const editKey = (key: ApiKey) => {
   formProvider.value = null
   formData.value = {
     name: key.name,
-    group_id: key.group_id,
+    enable_request_limits: key.concurrency_limit > 0 || key.rpm_limit > 0,
+    concurrency_limit: key.concurrency_limit,
+    rpm_limit: key.rpm_limit,
+    billing_group_ids: [...routeGroupIds],
+    model_allowlist: {
+      enabled: key.model_allowlist?.enabled ?? false,
+      models: [...(key.model_allowlist?.models ?? [])]
+    },
     status: key.status === 'quota_exhausted' || key.status === 'expired' ? 'inactive' : key.status,
     use_custom_key: false,
     custom_key: '',
@@ -1642,12 +1655,20 @@ const saveGroupRouting = async () => {
     groupRoutingError.value = t('keys.groupRequired')
     return
   }
+  if (quickModelAllowlistInvalid.value) {
+    groupRoutingError.value = t('keys.modelAllowlistRequired')
+    return
+  }
   const keyId = groupRoutingKey.value.id
   const routingData = buildKeyRoutingPayload(true, quickGroupIds.value)
   groupRoutingPending.value = true
   groupRoutingError.value = ''
   try {
-    await keysAPI.update(key.id, { group_id: newGroupId })
+    const updatedKey = await keysAPI.update(keyId, {
+      ...routingData,
+      model_allowlist: { ...quickModelAllowlist.value, models: [...quickModelAllowlist.value.models] }
+    })
+    if (updatedKey) apiKeys.value = apiKeys.value.map((key) => key.id === keyId ? updatedKey : key)
     appStore.showSuccess(t('keys.groupChangedSuccess'))
     groupRoutingKey.value = null
     quickGroupIds.value = []
@@ -1677,6 +1698,11 @@ const handleSubmit = async () => {
   const routingData = buildKeyRoutingPayload(true, formData.value.billing_group_ids)
   if (routingData.group_id === null) {
     appStore.showError(t('keys.groupRequired'))
+    return
+  }
+
+  if (modelAllowlistInvalid.value) {
+    appStore.showError(t('keys.modelAllowlistRequired'))
     return
   }
 

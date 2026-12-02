@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -190,12 +191,25 @@ func (s *OpenAIGatewayService) RecordCodexModelsManifestETag(groupID int64, mani
 	codexModelsETags.record(groupID, upstreamETags, manifest.ETag, time.Now())
 }
 
-// rewriteCodexResponseMetadataModelsETag translates the x-models-etag header of
-// a codex.response.metadata event into the ETag the gateway served for the
-// group, or removes it when no mapping is known. Other messages are returned
-// unchanged.
-func rewriteCodexResponseMetadataModelsETag(groupID int64, message []byte) []byte {
-	return rewriteCodexResponseMetadataModelsETagWith(codexModelsETags, groupID, message, time.Now())
+// SharedCodexModelsETagGroupID returns the registry scope for ordinary keys.
+// Ordered routes and key allowlists can produce different catalogs for the same
+// group. Those clients rely on their catalog cache TTL.
+func (k *APIKey) SharedCodexModelsETagGroupID() int64 {
+	if k == nil || k.GroupID == nil || k.GroupRoute != nil || (k.ModelAllowlist != nil && k.ModelAllowlist.Enabled) {
+		return 0
+	}
+	return *k.GroupID
+}
+
+// rewriteCodexResponseMetadataModelsETag translates a shared group ETag and
+// removes the upstream header when the client has no matching registry entry.
+func rewriteCodexResponseMetadataModelsETag(c *gin.Context, message []byte) []byte {
+	var apiKey *APIKey
+	if c != nil {
+		value, _ := c.Get("api_key")
+		apiKey, _ = value.(*APIKey)
+	}
+	return rewriteCodexResponseMetadataModelsETagWith(codexModelsETags, apiKey.SharedCodexModelsETagGroupID(), message, time.Now())
 }
 
 func rewriteCodexResponseMetadataModelsETagWith(registry *codexModelsETagRegistry, groupID int64, message []byte, now time.Time) []byte {

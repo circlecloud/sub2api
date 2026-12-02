@@ -91,6 +91,9 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 		reqLog.Info("openai.images.group_route_policy_applied", zap.String("capability", string(parsed.RequiredCapability)))
 	}
 	requestModel := parsed.Model
+	if !middleware2.EnforceAPIKeyModelAllowlist(c, clientRequestedModel(c, requestModel)) {
+		return
+	}
 	ensureCompositeTargetPlatform(c, apiKey, requestModel)
 	clientRequestModel := clientRequestedModel(c, requestModel)
 	routingModel := requestModel

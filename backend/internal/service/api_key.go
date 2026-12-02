@@ -1,7 +1,11 @@
 package service
 
 import (
+	"strings"
 	"time"
+	"unicode"
+
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 )
@@ -36,6 +40,8 @@ type APIKey struct {
 	Status      string
 	IPWhitelist []string
 	IPBlacklist []string
+	// Nil means this optional configuration has not been loaded (for example in usage logs).
+	ModelAllowlist *APIKeyModelAllowlist
 	// 预编译的 IP 规则，用于认证热路径避免重复 ParseIP/ParseCIDR。
 	CompiledIPWhitelist *ip.CompiledIPRules `json:"-"`
 	CompiledIPBlacklist *ip.CompiledIPRules `json:"-"`
@@ -66,6 +72,67 @@ type APIKey struct {
 	Window5hStart *time.Time // Start of current 5h window
 	Window1dStart *time.Time // Start of current 1d window
 	Window7dStart *time.Time // Start of current 7d window
+}
+
+// APIKeyModelAllowlist restricts client-visible model IDs independently of groups.
+type APIKeyModelAllowlist struct {
+	Enabled bool     `json:"enabled"`
+	Models  []string `json:"models"`
+}
+
+func normalizeAPIKeyModelID(model string) string {
+	return strings.TrimSpace(model)
+}
+
+// Normalize returns a detached configuration, preserving nil for unloaded data.
+func (a *APIKeyModelAllowlist) Normalize() *APIKeyModelAllowlist {
+	if a == nil {
+		return nil
+	}
+	out := &APIKeyModelAllowlist{Enabled: a.Enabled, Models: make([]string, 0, len(a.Models))}
+	seen := make(map[string]struct{}, len(a.Models))
+	for _, model := range a.Models {
+		model = normalizeAPIKeyModelID(model)
+		if _, exists := seen[model]; !exists {
+			seen[model] = struct{}{}
+			out.Models = append(out.Models, model)
+		}
+	}
+	return out
+}
+
+// Validate accepts only concrete IDs; it never expands patterns or model aliases.
+func (a *APIKeyModelAllowlist) Validate() error {
+	if a == nil {
+		return nil
+	}
+	if a.Enabled && len(a.Models) == 0 {
+		return infraerrors.BadRequest("API_KEY_MODEL_ALLOWLIST_INVALID", "enabled model allowlist must contain at least one model")
+	}
+	for _, raw := range a.Models {
+		model := normalizeAPIKeyModelID(raw)
+		if model == "" || strings.Contains(model, "*") || strings.ContainsFunc(model, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+			return infraerrors.BadRequest("API_KEY_MODEL_ALLOWLIST_INVALID", "model allowlist must contain concrete model IDs without wildcards or whitespace")
+		}
+	}
+	return nil
+}
+
+// Allows compares exact, case-sensitive client model IDs before routing/mapping.
+func (a *APIKeyModelAllowlist) Allows(model string) bool {
+	if a == nil || !a.Enabled {
+		return true
+	}
+	model = normalizeAPIKeyModelID(model)
+	if model == "" || strings.Contains(model, "*") {
+		return false
+	}
+	for _, allowed := range a.Models {
+		if normalizeAPIKeyModelID(allowed) == model {
+			return true
+		}
+	}
+	return false
 }
 
 func (k *APIKey) IsActive() bool {

@@ -4,7 +4,7 @@
  */
 
 import { apiClient } from './client'
-import type { ApiKey, CreateApiKeyRequest, UpdateApiKeyRequest, PaginatedResponse } from '@/types'
+import type { ApiKey, ModelAllowlist, CreateApiKeyRequest, UpdateApiKeyRequest, PaginatedResponse } from '@/types'
 
 /**
  * List all API keys for current user
@@ -106,6 +106,9 @@ export async function create(
   }
   if (routingData?.billing_group_ids !== undefined) {
     payload.billing_group_ids = routingData.billing_group_ids
+  }
+  if (modelAllowlist !== undefined) {
+    payload.model_allowlist = modelAllowlist
   }
 
   const { data } = await apiClient.post<ApiKey>('/keys', payload)

@@ -100,6 +100,13 @@ func kiroUpstreamHTTPClientOptions(proxyURL string) httpclient.Options {
 	}
 }
 
+func kiroAccountTestExchangeObserver(proxyURL string) kiro.ExchangeObserver {
+	return func(req *http.Request, send func() (*http.Response, error)) (*http.Response, error) {
+		rememberAccountTestDiagnosticProxy(req, proxyURL)
+		return observeAccountTestExchange(req, send)
+	}
+}
+
 func (s *KiroGatewayService) ForwardAnthropic(ctx context.Context, c *gin.Context, account *Account, body []byte, parsed kiro.AnthropicRequest, hasBoundSession bool) (*ForwardResult, error) {
 	start := time.Now()
 	if s == nil {

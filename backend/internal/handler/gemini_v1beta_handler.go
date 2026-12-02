@@ -160,9 +160,12 @@ func (h *GatewayHandler) geminiGroupModels(c *gin.Context, apiKey *service.APIKe
 		googleError(c, http.StatusServiceUnavailable, "Unable to list Antigravity models")
 		return nil
 	}
+	// Inventory entries are public IDs; add the protocol resource segment once.
 	agModels := make([]gemini.Model, 0, len(agModelIDs))
 	for _, id := range agModelIDs {
-		agModels = append(agModels, gemini.FallbackModel(id))
+		model := gemini.FallbackModel(id)
+		model.Name = "models/" + id
+		agModels = append(agModels, model)
 	}
 	if forcePlatform == service.PlatformAntigravity {
 		return geminiModelsListResult(filterGeminiModels(agModels))
@@ -181,7 +184,9 @@ func (h *GatewayHandler) geminiGroupModels(c *gin.Context, apiKey *service.APIKe
 		}
 		declaredModels := make([]gemini.Model, 0, len(ids))
 		for _, id := range ids {
-			declaredModels = append(declaredModels, gemini.FallbackModel(id))
+			model := gemini.FallbackModel(id)
+			model.Name = "models/" + id
+			declaredModels = append(declaredModels, model)
 		}
 		return geminiModelsListResult(filterGeminiModels(declaredModels))
 	}

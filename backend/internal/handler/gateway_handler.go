@@ -1472,7 +1472,7 @@ func (h *GatewayHandler) CodexModels(c *gin.Context) {
 	if groups == nil {
 		groups = []*service.Group{apiKey.Group}
 	}
-	bodies := make([][]byte, 0, len(groups))
+	manifests := make([]*service.OpenAIModelsResponse, 0, len(groups))
 	for _, group := range groups {
 		if group.Platform == service.PlatformOpenAI && (forcedPlatform == "" || forcedPlatform == service.PlatformOpenAI) && h.openAIGatewayService != nil {
 			openAIHandler := &OpenAIGatewayHandler{gatewayService: h.openAIGatewayService, maxAccountSwitches: h.maxAccountSwitches}
@@ -1484,7 +1484,7 @@ func (h *GatewayHandler) CodexModels(c *gin.Context) {
 				writeOpenAIModelsError(c, pkgerrors.Code(err), "upstream_error", pkgerrors.Message(err))
 				return
 			}
-			bodies = append(bodies, manifest.Body)
+			manifests = append(manifests, manifest)
 			continue
 		}
 		modelIDs, err := h.codexModelIDsForGroup(c.Request.Context(), group, forcedPlatform)
@@ -1498,14 +1498,17 @@ func (h *GatewayHandler) CodexModels(c *gin.Context) {
 			h.errorResponse(c, http.StatusInternalServerError, "api_error", "Failed to build Codex models manifest")
 			return
 		}
-		bodies = append(bodies, body)
+		manifests = append(manifests, &service.OpenAIModelsResponse{Body: body})
 	}
-	response, err := mergeModelDiscoveryResponses(bodies, true, c.GetHeader("If-None-Match"))
+	response, err := mergeCodexModelsResponses(manifests, c.GetHeader("If-None-Match"))
+	if c.Request.Context().Err() != nil {
+		return
+	}
 	if err != nil {
 		h.errorResponse(c, http.StatusInternalServerError, "api_error", "Failed to build Codex models manifest")
 		return
 	}
-	writeOpenAIModelsResponse(c, response)
+	writeCodexModelsResponse(c, h.openAIGatewayService, apiKey, groups, response)
 }
 
 func (h *GatewayHandler) codexModelIDsForGroup(ctx context.Context, group *service.Group, platformOverride string) ([]string, error) {

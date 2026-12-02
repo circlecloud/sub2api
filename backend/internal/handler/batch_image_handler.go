@@ -39,6 +39,9 @@ func (h *BatchImageHandler) Submit(c *gin.Context) {
 		batchImageError(c, infraerrors.New(http.StatusUnauthorized, "API_KEY_REQUIRED", "API key is required"))
 		return
 	}
+	if !middleware.EnforceAPIKeyModelAllowlist(c, req.Model) {
+		return
+	}
 	if !h.checkSecurityAuditBeforeSubmit(c, &req) {
 		return
 	}
@@ -151,10 +154,28 @@ func (h *BatchImageHandler) Models(c *gin.Context) {
 		return
 	}
 	// 分组级模型白名单：ListModels 已按分组账号枚举，这里再按白名单过滤一次。
-	if apiKey, ok := middleware.GetAPIKeyFromContext(c); ok && apiKey != nil && apiKey.Group != nil {
-		got.Data = filterBatchImageModelsByAllowlist(got.Data, apiKey.Group.ModelAllowlist)
+	if apiKey, ok := middleware.GetAPIKeyFromContext(c); ok && apiKey != nil {
+		if apiKey.Group != nil {
+			got.Data = filterBatchImageModelsByAllowlist(got.Data, apiKey.Group.ModelAllowlist)
+		}
+		got.Data = filterBatchImageModelsByAPIKey(got.Data, apiKey)
 	}
 	c.JSON(http.StatusOK, got)
+}
+
+func filterBatchImageModelsByAPIKey(models []service.BatchImagePublicModel, apiKey *service.APIKey) []service.BatchImagePublicModel {
+	if !apiKeyModelRestricted(apiKey) {
+		return models
+	}
+	filtered := make([]service.BatchImagePublicModel, 0, len(models))
+	for _, model := range models {
+		for _, id := range apiKeyListingIDs(apiKey, model.ID) {
+			entry := model
+			entry.ID = id
+			filtered = append(filtered, entry)
+		}
+	}
+	return filtered
 }
 
 // filterBatchImageModelsByAllowlist 按分组模型白名单过滤批量生图模型列表。

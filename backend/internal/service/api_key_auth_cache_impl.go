@@ -15,7 +15,12 @@ import (
 	"github.com/dgraph-io/ristretto"
 )
 
-const apiKeyAuthSnapshotVersion = 28 // v28: group force_openai_ultrafast (OpenAI gateway reads it from ctx)
+// v36: API key request concurrency/RPM limits with explicit field-presence validation.
+// Retains API key/group model allowlists, shared subscription usable groups,
+// image count/token billing, group privacy and ultrafast, optional subscription
+// actual-cost multiplier, reset type/concurrency, Codex manifest and group route/RPM
+// snapshots with queried group IDs and confirmed nil overrides.
+const apiKeyAuthSnapshotVersion = 36
 
 type apiKeyAuthCacheConfig struct {
 	l1Size        int
@@ -329,7 +334,16 @@ func (s *APIKeyService) applyAuthCacheEntry(key string, entry *APIKeyAuthCacheEn
 	if entry.Snapshot == nil {
 		return nil, false, nil
 	}
-	if entry.Snapshot.Version != apiKeyAuthSnapshotVersion {
+	if entry.Snapshot.Version != apiKeyAuthSnapshotVersion || entry.Snapshot.ModelAllowlist == nil {
+		return nil, false, nil
+	}
+	if err := entry.Snapshot.ModelAllowlist.Validate(); err != nil {
+		return nil, false, nil
+	}
+	if entry.Snapshot.ConcurrencyLimit == nil || entry.Snapshot.RPMLimit == nil {
+		return nil, false, nil
+	}
+	if err := validateAPIKeyRequestLimits(entry.Snapshot.ConcurrencyLimit, entry.Snapshot.RPMLimit); err != nil {
 		return nil, false, nil
 	}
 	return s.snapshotToAPIKey(key, entry.Snapshot), true, nil
@@ -512,20 +526,21 @@ func (s *APIKeyService) snapshotFromAPIKey(ctx context.Context, apiKey *APIKey) 
 		return nil
 	}
 	snapshot := &APIKeyAuthSnapshot{
-		Version:     apiKeyAuthSnapshotVersion,
-		APIKeyID:    apiKey.ID,
-		UserID:      apiKey.UserID,
-		GroupID:     apiKey.GroupID,
-		Name:        apiKey.Name,
-		Status:      apiKey.Status,
-		IPWhitelist: apiKey.IPWhitelist,
-		IPBlacklist: apiKey.IPBlacklist,
-		Quota:       apiKey.Quota,
-		QuotaUsed:   apiKey.QuotaUsed,
-		ExpiresAt:   apiKey.ExpiresAt,
-		RateLimit5h: apiKey.RateLimit5h,
-		RateLimit1d: apiKey.RateLimit1d,
-		RateLimit7d: apiKey.RateLimit7d,
+		Version:        apiKeyAuthSnapshotVersion,
+		APIKeyID:       apiKey.ID,
+		UserID:         apiKey.UserID,
+		Name:           apiKey.Name,
+		GroupID:        apiKey.GroupID,
+		Status:         apiKey.Status,
+		IPWhitelist:    apiKey.IPWhitelist,
+		IPBlacklist:    apiKey.IPBlacklist,
+		ModelAllowlist: apiKey.ModelAllowlist.Normalize(),
+		Quota:          apiKey.Quota,
+		QuotaUsed:      apiKey.QuotaUsed,
+		ExpiresAt:      apiKey.ExpiresAt,
+		RateLimit5h:    apiKey.RateLimit5h,
+		RateLimit1d:    apiKey.RateLimit1d,
+		RateLimit7d:    apiKey.RateLimit7d,
 		User: APIKeyAuthUserSnapshot{
 			ID:                         apiKey.User.ID,
 			Status:                     apiKey.User.Status,
@@ -543,6 +558,10 @@ func (s *APIKeyService) snapshotFromAPIKey(ctx context.Context, apiKey *APIKey) 
 			TotalRecharged:             apiKey.User.TotalRecharged,
 			RPMLimit:                   apiKey.User.RPMLimit,
 		},
+	}
+
+	if snapshot.ModelAllowlist == nil {
+		snapshot.ModelAllowlist = &APIKeyModelAllowlist{Models: []string{}}
 	}
 
 	// 填充 (user, group) RPM override —— snapshot 构建时查一次 DB，后续请求零 DB 往返。
@@ -601,20 +620,21 @@ func (s *APIKeyService) snapshotToAPIKey(key string, snapshot *APIKeyAuthSnapsho
 		return nil
 	}
 	apiKey := &APIKey{
-		ID:          snapshot.APIKeyID,
-		UserID:      snapshot.UserID,
-		GroupID:     snapshot.GroupID,
-		Key:         key,
-		Name:        snapshot.Name,
-		Status:      snapshot.Status,
-		IPWhitelist: snapshot.IPWhitelist,
-		IPBlacklist: snapshot.IPBlacklist,
-		Quota:       snapshot.Quota,
-		QuotaUsed:   snapshot.QuotaUsed,
-		ExpiresAt:   snapshot.ExpiresAt,
-		RateLimit5h: snapshot.RateLimit5h,
-		RateLimit1d: snapshot.RateLimit1d,
-		RateLimit7d: snapshot.RateLimit7d,
+		ID:             snapshot.APIKeyID,
+		UserID:         snapshot.UserID,
+		Name:           snapshot.Name,
+		GroupID:        snapshot.GroupID,
+		Key:            key,
+		Status:         snapshot.Status,
+		IPWhitelist:    snapshot.IPWhitelist,
+		IPBlacklist:    snapshot.IPBlacklist,
+		ModelAllowlist: snapshot.ModelAllowlist.Normalize(),
+		Quota:          snapshot.Quota,
+		QuotaUsed:      snapshot.QuotaUsed,
+		ExpiresAt:      snapshot.ExpiresAt,
+		RateLimit5h:    snapshot.RateLimit5h,
+		RateLimit1d:    snapshot.RateLimit1d,
+		RateLimit7d:    snapshot.RateLimit7d,
 		User: &User{
 			ID:                          snapshot.User.ID,
 			Status:                      snapshot.User.Status,

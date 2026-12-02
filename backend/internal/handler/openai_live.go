@@ -56,6 +56,13 @@ func (h *OpenAIGatewayHandler) Live(c *gin.Context) {
 		return
 	}
 	model := strings.TrimSpace(gjson.GetBytes(request.Session, "model").String())
+	if model == "" {
+		if !middleware2.EnforceAPIKeyModelAllowlist(c) {
+			return
+		}
+	} else if !middleware2.EnforceAPIKeyModelAllowlist(c, clientRequestedModel(c, model)) {
+		return
+	}
 	if !compositeTargetPlatformAllowed(c, apiKey, model, service.PlatformOpenAI) {
 		h.errorResponse(c, http.StatusNotFound, "not_found_error", "Live only supports OpenAI models for Composite groups")
 		return

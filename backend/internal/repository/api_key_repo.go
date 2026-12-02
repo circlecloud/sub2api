@@ -95,7 +95,14 @@ func (r *apiKeyRepository) AfterCommit(ctx context.Context, fn func(context.Cont
 }
 
 func (r *apiKeyRepository) Create(ctx context.Context, key *service.APIKey) error {
-	builder := r.client.APIKey.Create().
+	return r.WithTx(ctx, func(writeCtx context.Context) error {
+		return r.create(writeCtx, key)
+	})
+}
+
+func (r *apiKeyRepository) create(ctx context.Context, key *service.APIKey) error {
+	client := clientFromContext(ctx, r.client)
+	builder := client.APIKey.Create().
 		SetUserID(key.UserID).
 		SetKey(key.Key).
 		SetName(key.Name).
@@ -117,13 +124,25 @@ func (r *apiKeyRepository) Create(ctx context.Context, key *service.APIKey) erro
 	}
 
 	created, err := builder.Save(ctx)
-	if err == nil {
-		key.ID = created.ID
-		key.LastUsedAt = created.LastUsedAt
-		key.CreatedAt = created.CreatedAt
-		key.UpdatedAt = created.UpdatedAt
+	if err != nil {
+		return translatePersistenceError(err, nil, service.ErrAPIKeyExists)
 	}
-	return translatePersistenceError(err, nil, service.ErrAPIKeyExists)
+	key.ID = created.ID
+	key.LastUsedAt = created.LastUsedAt
+	key.CreatedAt = created.CreatedAt
+	key.UpdatedAt = created.UpdatedAt
+	if key.ModelAllowlist != nil {
+		if err := r.patchModelAllowlist(ctx, key); err != nil {
+			return err
+		}
+	}
+	if err := r.patchRequestLimit(ctx, key.ID, "concurrency_limit", key.ConcurrencyLimit); err != nil {
+		return err
+	}
+	if err := r.patchRequestLimit(ctx, key.ID, "rpm_limit", key.RPMLimit); err != nil {
+		return err
+	}
+	return hydrateAPIKeyExtras(ctx, sqlExecutorFromContext(ctx, r.sql), key)
 }
 
 func (r *apiKeyRepository) GetByID(ctx context.Context, id int64) (*service.APIKey, error) {
@@ -336,6 +355,12 @@ func (r *apiKeyRepository) Update(ctx context.Context, key *service.APIKey, fiel
 		return nil
 	}
 
+	if (fields.ModelAllowlist || fields.ConcurrencyLimit || fields.RPMLimit) && dbent.TxFromContext(ctx) == nil {
+		return r.WithTx(ctx, func(writeCtx context.Context) error {
+			return r.Update(writeCtx, key, fields)
+		})
+	}
+
 	// 使用原子操作：将软删除检查与更新合并到同一语句，避免竞态条件。
 	// 之前的实现先检查 Exist 再 UpdateOneID，若在两步之间发生软删除，
 	// 则会更新已删除的记录。
@@ -425,6 +450,15 @@ func (r *apiKeyRepository) Update(ctx context.Context, key *service.APIKey, fiel
 	if affected == 0 {
 		// 更新影响行数为 0，说明记录不存在或已被软删除。
 		return service.ErrAPIKeyNotFound
+	}
+
+	if fields.ModelAllowlist {
+		if err := r.patchModelAllowlist(ctx, key); err != nil {
+			return err
+		}
+		if err := hydrateAPIKeyExtras(ctx, sqlExecutorFromContext(ctx, r.sql), key); err != nil {
+			return err
+		}
 	}
 
 	// 使用同一时间戳回填，避免并发删除导致二次查询失败。

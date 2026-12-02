@@ -564,7 +564,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketFromClient(
 		writeCtx, cancel := newOpenAIWSDownstreamWriteContext(ctx, hooks, s.openAIWSWriteTimeout())
 		defer cancel()
 		message = restoreCodexToolNamesFromContext(c, message)
-		message = rewriteCodexResponseMetadataModelsETag(getOpenAIGroupIDFromContext(c), message)
+		message = rewriteCodexResponseMetadataModelsETag(c, message)
 		eventType := strings.TrimSpace(gjson.GetBytes(message, "type").String())
 		if strings.HasPrefix(eventType, "response.") {
 			message = restoreOpenAIResponsesInstructionsEchoInEvent(c, message)

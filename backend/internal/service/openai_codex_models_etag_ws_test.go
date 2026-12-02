@@ -19,6 +19,11 @@ import (
 // returns the events the client received up to response.completed.
 func runCodexMetadataWSTurn(t *testing.T, passthrough bool, groupID int64, upstreamEvents [][]byte) [][]byte {
 	t.Helper()
+	return runCodexMetadataWSTurnForKey(t, passthrough, &APIKey{GroupID: &groupID}, upstreamEvents)
+}
+
+func runCodexMetadataWSTurnForKey(t *testing.T, passthrough bool, apiKey *APIKey, upstreamEvents [][]byte) [][]byte {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 
 	cfg := &config.Config{}
@@ -78,7 +83,7 @@ func runCodexMetadataWSTurn(t *testing.T, passthrough bool, groupID int64, upstr
 
 		ginCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
 		ginCtx.Request = r.Clone(r.Context())
-		ginCtx.Set("api_key", &APIKey{GroupID: &groupID})
+		ginCtx.Set("api_key", apiKey)
 
 		readCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 		_, firstMessage, readErr := conn.Read(readCtx)
@@ -153,6 +158,48 @@ func TestCodexResponseMetadataModelsETagIsTranslatedOverWebSocket(t *testing.T) 
 			metadata := codexMetadataEvent(t, events)
 			require.Equal(t, `W/"gateway-manifest"`, gjson.GetBytes(metadata, "headers.x-models-etag").String())
 			require.Equal(t, "kept", gjson.GetBytes(metadata, "headers.x-codex-other").String())
+		})
+	}
+}
+
+func TestCodexResponseMetadataModelsETagIsolatedOverWebSocket(t *testing.T) {
+	groupID, otherGroupID := int64(96_041), int64(96_042)
+	(&OpenAIGatewayService{}).RecordCodexModelsManifestETag(groupID, &OpenAIModelsResponse{
+		ETag:         `W/"ordinary-group-catalog"`,
+		upstreamETag: `W/"shared-source"`,
+	})
+	for _, mode := range []struct {
+		name        string
+		passthrough bool
+	}{{name: "ctx_pool"}, {name: "passthrough", passthrough: true}} {
+		t.Run(mode.name, func(t *testing.T) {
+			for _, tc := range []struct {
+				name string
+				key  *APIKey
+				want string
+			}{
+				{name: "key_allowlist", key: &APIKey{ID: 2, GroupID: &groupID,
+					ModelAllowlist: &APIKeyModelAllowlist{Enabled: true, Models: []string{"gpt-5.1"}}}},
+				{name: "ordered_route", key: &APIKey{ID: 3, GroupID: &groupID,
+					GroupRoute: &APIKeyGroupRoute{GroupIDs: []int64{otherGroupID, groupID}}}},
+				{name: "different_group", key: &APIKey{ID: 4, GroupID: &otherGroupID}},
+				{name: "ordinary_key", key: &APIKey{ID: 1, GroupID: &groupID}, want: `W/"ordinary-group-catalog"`},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					events := runCodexMetadataWSTurnForKey(t, mode.passthrough, tc.key, [][]byte{
+						[]byte(`{"type":"codex.response.metadata","headers":{"x-models-etag":"W/\"shared-source\"","x-codex-other":"kept"}}`),
+						[]byte(`{"type":"response.completed","response":{"id":"resp_metadata_scoped","model":"gpt-5.1","usage":{"input_tokens":1,"output_tokens":1}}}`),
+					})
+					metadata := codexMetadataEvent(t, events)
+					etag := gjson.GetBytes(metadata, "headers.x-models-etag")
+					if tc.want == "" {
+						require.False(t, etag.Exists())
+					} else {
+						require.Equal(t, tc.want, etag.String())
+					}
+					require.Equal(t, "kept", gjson.GetBytes(metadata, "headers.x-codex-other").String())
+				})
+			}
 		})
 	}
 }
