@@ -534,11 +534,20 @@ func (h *GatewayHandler) responsesErrorResponseWithMetadata(c *gin.Context, stat
 	})
 }
 
+func (h *GatewayHandler) responsesNoAvailableAccountsResponse(c *gin.Context, status int, groupID *int64, group *service.Group, requestedModel string, decision service.OpenAIAccountScheduleDecision, err error, excludedAccountCount int) {
+	if h.handleResponsesMultiGroupRouteUnavailable(c, false) {
+		return
+	}
+	message, reason, metadata := buildNoAvailableAccountsStructuredError(groupID, group, requestedModel, decision, err, excludedAccountCount, group != nil && group.Platform == service.PlatformOpenAI && h.settingService.OpenAIHideGroupNameInErrors(c.Request.Context()))
+	h.responsesErrorResponseWithMetadata(c, status, "api_error", message, reason, metadata)
+}
+
 // handleResponsesFailoverExhausted writes a failover-exhausted error in Responses format.
 func (h *GatewayHandler) handleResponsesFailoverExhausted(c *gin.Context, lastErr *service.UpstreamFailoverError, streamStarted bool) {
 	if lastErr != nil {
 		applyRateLimitRetryAfter(c, lastErr, h.cfg)
 	}
+
 	statusCode := http.StatusBadGateway
 	if lastErr != nil && lastErr.StatusCode > 0 {
 		statusCode = lastErr.StatusCode
@@ -569,5 +578,5 @@ func (h *GatewayHandler) handleResponsesFailoverExhausted(c *gin.Context, lastEr
 		}
 		return
 	}
-	h.responsesErrorResponse(c, status, code, message)
+	h.responsesErrorResponseWithMetadata(c, status, code, message, errorReasonFailoverExhausted, buildFailoverExhaustedMetadata(lastErr))
 }

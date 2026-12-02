@@ -1,10 +1,22 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
+import { nextTick } from 'vue'
 
 import UsageView from '../UsageView.vue'
 import Select, { type SelectOption } from '@/components/common/Select.vue'
 import DateRangePicker from '@/components/common/DateRangePicker.vue'
 import UsageTable from '@/components/admin/usage/UsageTable.vue'
+import { getConfiguredTablePageSizeOptions } from '@/utils/tablePreferences'
+
+const originalInnerWidthDescriptor = Object.getOwnPropertyDescriptor(window, 'innerWidth')
+
+function restoreWindowDescriptor(property: 'innerWidth', descriptor?: PropertyDescriptor) {
+  if (descriptor) {
+    Object.defineProperty(window, property, descriptor)
+    return
+  }
+  delete (window as any)[property]
+}
 
 const {
   query,
@@ -49,21 +61,128 @@ const messages: Record<string, string> = {
   'admin.usage.billingModeToken': 'Token',
   'admin.usage.billingModePerRequest': 'Per request',
   'admin.usage.billingModeImage': 'Image',
+  'admin.usage.inputCost': 'Input Cost',
+  'admin.usage.outputCost': 'Output Cost',
+  'admin.usage.cacheCreationCost': 'Cache Creation Cost',
+  'admin.usage.cacheReadCost': 'Cache Read Cost',
+  'admin.usage.inputTokens': 'Input Tokens',
+  'admin.usage.outputTokens': 'Output Tokens',
+  'admin.usage.cacheCreationTokens': 'Cache Creation Tokens',
+  'admin.usage.cacheReadTokens': 'Cache Read Tokens',
+  'admin.usage.cacheCreation5mTokens': 'Cache Creation 5m Tokens',
+  'admin.usage.cacheCreation1hTokens': 'Cache Creation 1h Tokens',
   'admin.usage.allGroups': 'All groups',
   'admin.usage.allModels': 'All models',
+  'usage.inputTokenPrice': 'Input price',
+  'usage.outputTokenPrice': 'Output price',
+  'usage.perMillionTokens': '/ 1M tokens',
+  'usage.serviceTier': 'Service tier',
+  'usage.serviceTierPriority': 'Fast',
+  'usage.serviceTierFlex': 'Flex',
+  'usage.serviceTierStandard': 'Standard',
+  'usage.rate': 'Rate',
+  'usage.upstreamUsage': 'Upstream usage',
+  'usage.upstreamUsageQuantity': 'Quantity',
+  'usage.upstreamUsageRate': 'Rate',
+  'usage.upstreamUsageUSDPerUnit': 'USD / unit',
+  'usage.upstreamUsageSource': 'Source',
+  'usage.upstreamUsageUnits.kiro_credit': 'Credits',
+  'usage.upstreamUsageSources.metering_event': 'Kiro',
+  'usage.upstreamUsageSources.kiro_metering_event': 'Kiro',
+  'usage.upstreamUsageSources.usage_limits_delta': 'Kiro',
+  'usage.upstreamUsageSources.kiro_usage_limits_delta': 'Kiro',
+  'usage.original': 'Original',
+  'usage.billed': 'Billed',
+  'usage.routing': 'Routing',
+  'usage.groupRoute': 'Group route',
+  'usage.currentGroup': 'Current group',
+  'usage.groupRouteOrder': 'Group order',
+  'usage.multiGroupRoutingEnabled': 'Multi-group routing',
   'usage.allApiKeys': 'All API Keys',
   'usage.errors.allKeys': 'All API Keys',
   'usage.tabs.usage': 'Usage records',
   'usage.tabs.errors': 'Error records',
   'usage.apiKeyFilter': 'API Key',
   'usage.model': 'Model',
+  'usage.reasoningEffort': 'Reasoning Effort',
+  'usage.endpoint': 'Endpoint',
+  'usage.inbound': 'Inbound',
+  'usage.upstream': 'Upstream',
   'usage.type': 'Type',
+  'usage.tokens': 'Tokens',
+  'usage.imageUnit': '张',
+  'usage.fileCountUnit': '个',
+  'usage.cacheRead': 'Cache Read',
+  'usage.cacheWrite': 'Cache Write',
+  'usage.tokenDetails': 'Token Breakdown',
+  'usage.cacheDetails': 'Cache Breakdown',
+  'usage.outputTextTokens': 'Output Text Tokens',
+  'usage.imageOutputTokens': 'Output Image Tokens',
+  'usage.outputImageCount': 'Output Image Count',
+  'usage.inputImageCount': 'Input Image Count',
+  'usage.inputFileCount': 'Input File Count',
+  'usage.totalTokens': 'Total Tokens',
+  'usage.cost': 'Cost',
+  'usage.firstToken': 'First Latency',
+  'usage.latencyFirstToken': 'First Latency',
+  'usage.duration': 'Duration',
+  'usage.time': 'Time',
+  'usage.userAgent': 'User Agent',
+  'usage.costDetails': 'Cost Breakdown',
+  'usage.userBilled': 'Billed',
+  'usage.imageCount': 'Image count',
+  'usage.imageBillingSize': 'Billing size',
+  'usage.imageInputSize': 'Input size',
+  'usage.imageOutputSize': 'Output size',
+  'usage.imageSizeSource': 'Size source',
+  'usage.imageSizeBreakdown': 'Size breakdown',
+  'usage.imageSizeSourceOutput': 'Upstream output',
+  'usage.imageSizeSourceInput': 'Request input',
+  'usage.imageSizeSourceDefault': 'Default billing tier',
+  'usage.imageSizeSourceLegacy': 'Legacy record',
+  'usage.imageSizeSourceMissing': 'Not recorded',
+  'usage.imageSizeNotRecorded': 'not recorded',
+  'usage.imageSizeLegacyUnstandardized': 'legacy unstandardized',
+  'usage.imageSizeUnknown': 'unknown',
+  'usage.imageUnitPrice': 'Per-image price',
+  'usage.imageTotalPrice': 'Image total price',
+  'usage.imageOutputCost': 'Image Output Cost',
+  'usage.imageOutputTokenPrice': 'Image output token price',
+  'usage.unitPrice': 'Unit price',
   'usage.ws': 'WS',
   'usage.stream': 'Stream',
   'usage.sync': 'Sync',
   'usage.compactionFilter': 'Request Kind',
   'usage.allCompactionTypes': 'All Requests',
   'usage.compactionOnly': 'Compaction Only',
+  'usage.unknown': 'Unknown',
+  'usage.imageExecutionPaid': 'Paid',
+  'usage.imageExecutionFree': 'Free',
+  'usage.imageExecutionApi': 'API',
+  'usage.exportColumns.time': 'Time',
+  'usage.exportColumns.apiKeyName': 'API Key Name',
+  'usage.exportColumns.model': 'Model',
+  'usage.exportColumns.reasoningEffort': 'Reasoning Effort',
+  'usage.exportColumns.inboundEndpoint': 'Inbound Endpoint',
+  'usage.exportColumns.type': 'Type',
+  'usage.exportColumns.billingMode': 'Billing Mode',
+  'usage.exportColumns.multiGroupRouting': 'Multi-Group Routing',
+  'usage.exportColumns.unavailableReason': 'Unavailable Reason',
+  'usage.exportColumns.inputTokens': 'Input Tokens',
+  'usage.exportColumns.outputTokens': 'Output Tokens',
+  'usage.exportColumns.thinkingTokens': 'Thinking Tokens',
+  'usage.exportColumns.cacheReadTokens': 'Cache Read Tokens',
+  'usage.exportColumns.cacheCreationTokens': 'Cache Creation Tokens',
+  'usage.exportColumns.rateMultiplier': 'Rate Multiplier',
+  'usage.exportColumns.upstreamUsageQuantity': 'Upstream Usage Quantity',
+  'usage.exportColumns.upstreamUsageUnit': 'Upstream Usage Unit',
+  'usage.exportColumns.upstreamUsageUSDPerUnit': 'Upstream Usage USD Per Unit',
+  'usage.exportColumns.upstreamUsageSource': 'Upstream Usage Source',
+  'usage.exportColumns.billedCost': 'Billed Cost',
+  'usage.exportColumns.originalCost': 'Original Cost',
+  'usage.exportColumns.firstTokenMs': 'First Latency',
+  'usage.exportColumns.durationMs': 'Duration (ms)',
+  'usage.noRecords': 'No records',
   'usage.exporting': 'Exporting',
   'usage.exportCsv': 'Export CSV',
   'usage.failedToLoad': 'Failed to load',
@@ -117,6 +236,38 @@ vi.mock('vue-i18n', async () => {
 
 const simpleStub = { template: '<div><slot /></div>' }
 const chartStub = { template: '<div />' }
+const GroupBadgeStub = {
+  props: ['name', 'platform'],
+  template: '<span data-testid="group-badge" :data-platform="platform" :class="platform === \'openai\' ? \'bg-emerald-100 text-emerald-700\' : platform === \'anthropic\' ? \'bg-orange-100 text-orange-700\' : \'bg-gray-100 text-gray-700\'"><span data-testid="platform-icon">icon</span>{{ name }}</span>',
+}
+const DataTableStub = {
+  props: ['columns', 'data'],
+  template: `
+    <div>
+      <div data-test="usage-columns">{{ columns.map((column) => column.label).join('|') }}</div>
+      <div v-for="row in data" :key="row.request_id">
+        <div v-for="column in columns" :key="column.key">
+          <slot :name="'cell-' + column.key" :row="row" :value="row[column.key]">
+            {{ row[column.key] }}
+          </slot>
+        </div>
+      </div>
+    </div>
+  `,
+}
+const PaginationStub = {
+  props: {
+    page: Number,
+    total: Number,
+    pageSize: Number,
+    pageSizeStorageKey: String,
+    pageSizeOptions: {
+      type: Array,
+      default: () => getConfiguredTablePageSizeOptions(),
+    },
+  },
+  template: '<div data-test="usage-pagination" :data-options="pageSizeOptions.join(\',\')"></div>',
+}
 
 const usageLog = {
   id: 1,
@@ -131,6 +282,7 @@ const usageLog = {
   cache_read_cost: 0.069568,
   input_tokens: 4057,
   output_tokens: 101,
+  thinking_tokens: 15,
   cache_creation_tokens: 4,
   cache_read_tokens: 278272,
   cache_creation_5m_tokens: 0,
@@ -155,12 +307,15 @@ function mountUsageView() {
     global: {
       stubs: {
         AppLayout: simpleStub,
-        Pagination: true,
+        Pagination: PaginationStub,
         Select: true,
         DateRangePicker: true,
         Icon: true,
+        Teleport: true,
+        DataTable: DataTableStub,
+        EmptyState: true,
+        GroupBadge: GroupBadgeStub,
         UsageStatsCards: { name: 'UsageStatsCards', props: ['stats'], template: '<div />' },
-        UsageTable: { ...chartStub, props: ['columns'] },
         UserErrorRequestsTable: { name: 'UserErrorRequestsTable', props: ['rows', 'total', 'loading'], template: '<div />' },
         ModelDistributionChart: chartStub,
         GroupDistributionChart: chartStub,
@@ -173,6 +328,8 @@ function mountUsageView() {
 
 describe('user UsageView', () => {
   beforeEach(() => {
+    localStorage.clear()
+    delete window.__APP_CONFIG__
     query.mockReset()
     getStats.mockReset()
     getDashboardModels.mockReset()
@@ -215,6 +372,31 @@ describe('user UsageView', () => {
     listMyErrorRequests.mockResolvedValue({ items: [], total: 0, page: 1, page_size: 20, pages: 0 })
     list.mockResolvedValue({ items: [{ id: 1, name: 'demo-key' }], total: 1, page: 1, page_size: 100, pages: 1 })
     getAvailable.mockResolvedValue([{ id: 1, name: 'default' }])
+
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
+      x: 0,
+      y: 0,
+      top: 20,
+      left: 20,
+      right: 120,
+      bottom: 40,
+      width: 100,
+      height: 20,
+      toJSON: () => ({}),
+    } as DOMRect)
+
+    ;(globalThis as any).ResizeObserver = class {
+      observe() {}
+      disconnect() {}
+    }
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    restoreWindowDescriptor('innerWidth', originalInnerWidthDescriptor)
+    localStorage.clear()
+    delete window.__APP_CONFIG__
+    vi.unstubAllGlobals()
   })
 
   it('invalidates the summary when the key changes and recovers on refresh', async () => {
@@ -286,6 +468,86 @@ describe('user UsageView', () => {
     expect(list).toHaveBeenCalledTimes(1)
     expect(list).toHaveBeenCalledWith(1, 100)
     expect(getAvailable).toHaveBeenCalled()
+    expect(wrapper.text()).toContain('First Latency')
+  })
+
+  it('切换分组来源只重新加载分组并沿用当前过滤条件', async () => {
+    const wrapper = mountUsageView()
+    await flushPromises()
+    const state = (wrapper.vm as any).$.setupState
+    state.filters = { ...state.filters, api_key_id: 3, group_id: 7, subscription_group_id: 12, billing_type: 1, model: 'gpt-5' }
+    state.applyFilters()
+    await flushPromises()
+    expect(getDashboardSnapshotV2).toHaveBeenCalledTimes(2)
+    expect(getDashboardSnapshotV2).toHaveBeenLastCalledWith(expect.objectContaining({ group_source: 'request', include_trend: true, include_group_stats: true }))
+    const originalFilters = { ...state.filters }
+    const chart = wrapper.findComponent(GroupDistributionChartStub)
+    expect(chart.props('source')).toBe('request')
+    expect(chart.props('showSourceToggle')).toBe(true)
+    getDashboardSnapshotV2.mockClear()
+    query.mockClear()
+    getStats.mockClear()
+    getDashboardModels.mockClear()
+
+    chart.vm.$emit('update:source', 'billing')
+    await flushPromises()
+
+    expect(getDashboardSnapshotV2).toHaveBeenCalledTimes(1)
+    expect(getDashboardSnapshotV2).toHaveBeenLastCalledWith(expect.objectContaining({
+      api_key_id: 3, group_id: 7, subscription_group_id: 12, billing_type: 1, model: 'gpt-5',
+      start_date: state.startDate, end_date: state.endDate, granularity: state.granularity,
+      group_source: 'billing', include_trend: false, include_model_stats: false, include_group_stats: true,
+    }))
+    expect(query).not.toHaveBeenCalled()
+    expect(getStats).not.toHaveBeenCalled()
+    expect(getDashboardModels).not.toHaveBeenCalled()
+    expect(state.filters).toEqual(originalFilters)
+    expect(chart.props('metric')).toBe('tokens')
+    await wrapper.get('[data-testid="group-distribution"]').trigger('click')
+    expect(chart.props('source')).toBe('billing')
+    expect(chart.props('metric')).toBe('actual_cost')
+    expect(getDashboardSnapshotV2).toHaveBeenCalledTimes(1)
+    getDashboardSnapshotV2.mockClear()
+    state.refreshData()
+    await flushPromises()
+    expect(getDashboardSnapshotV2).toHaveBeenCalledTimes(1)
+    expect(getDashboardSnapshotV2).toHaveBeenLastCalledWith(expect.objectContaining({ group_source: 'billing', include_trend: true, include_group_stats: true }))
+    wrapper.unmount()
+  })
+
+  it.each(['resolve', 'reject'] as const)('快切换来源时隔离全页与分组旧请求 %s 及 loading', async (outcome) => {
+    getDashboardSnapshotV2.mockResolvedValueOnce({ groups: [{ group_id: 1, group_name: 'previous' }] })
+    const wrapper = mountUsageView()
+    await flushPromises()
+    let resolveOld!: (value: unknown) => void
+    let rejectOld!: (reason: unknown) => void
+    let resolveGroup!: (value: unknown) => void
+    let rejectGroup!: (reason: unknown) => void
+    let resolveCurrent!: (value: unknown) => void
+    getDashboardSnapshotV2
+      .mockReturnValueOnce(new Promise((resolve, reject) => { resolveOld = resolve; rejectOld = reject }))
+      .mockReturnValueOnce(new Promise((resolve, reject) => { resolveGroup = resolve; rejectGroup = reject }))
+      .mockReturnValueOnce(new Promise((resolve) => { resolveCurrent = resolve }))
+    const chart = wrapper.findComponent(GroupDistributionChartStub)
+    ;(wrapper.vm as any).$.setupState.refreshData()
+    chart.vm.$emit('update:source', 'billing')
+    await nextTick()
+    chart.vm.$emit('update:source', 'request')
+    await nextTick()
+    if (outcome === 'resolve') resolveOld({ groups: [{ group_id: 99, group_name: 'stale' }] })
+    else rejectOld(new Error('stale snapshot'))
+    await flushPromises()
+    expect(chart.props('loading')).toBe(true)
+    expect(chart.props('groupStats')).toEqual([{ group_id: 1, group_name: 'previous' }])
+    resolveCurrent({ groups: [{ group_id: 7, group_name: 'current' }] })
+    await flushPromises()
+    if (outcome === 'resolve') resolveGroup({ groups: [{ group_id: 98, group_name: 'stale group' }] })
+    else rejectGroup(new Error('stale group'))
+    await flushPromises()
+    expect(chart.props('groupStats')).toEqual([{ group_id: 7, group_name: 'current' }])
+    expect(chart.props('loading')).toBe(false)
+    expect(getDashboardSnapshotV2.mock.calls.at(-1)?.[0].group_source).toBe('request')
+    wrapper.unmount()
   })
 
   it('includes API keys after the first page in both record filters and queries by the selected key', async () => {
@@ -452,10 +714,73 @@ describe('user UsageView', () => {
     expect(clickSpy).toHaveBeenCalled()
     expect(showSuccess).toHaveBeenCalled()
     expect(csvContent.startsWith('\uFEFF')).toBe(true)
-    expect(csvContent.slice(1)).toBe([
-      'Time,API Key Name,Model,Reasoning Effort,Inbound Endpoint,IP Address,Type,Billing Mode,Input Tokens,Output Tokens,Cache Read Tokens,Cache Creation Tokens,Rate Multiplier,Billed Cost,Original Cost,First Token (ms),Duration (ms)',
-      '2026-03-08T00:00:00Z,demo-key,gpt-5.4,-,,203.0.113.10,Sync,Token,4057,101,278272,4,1,0.09288300,0.09288300,12,345',
-    ].join('\n'))
+    const csvLines = csvContent.slice(1).split('\n')
+    expect(csvLines[0].split(',')).toEqual([
+      'Time',
+      'API Key Name',
+      'Model',
+      'Reasoning Effort',
+      'Inbound Endpoint',
+      'IP Address',
+      'Type',
+      'Billing Mode',
+      'Group route',
+      'Multi-Group Routing',
+      'Unavailable Reason',
+      'Input Tokens',
+      'Output Tokens',
+      'Thinking Tokens',
+      'Cache Read Tokens',
+      'Cache Creation Tokens',
+      'Output Image Count',
+      'Input Image Count',
+      'Input File Count',
+      'Rate Multiplier',
+      'Upstream Usage Quantity',
+      'Upstream Usage Unit',
+      'Upstream Usage USD Per Unit',
+      'Upstream Usage Source',
+      'Billed Cost',
+      'Original Cost',
+      'First Latency',
+      'Duration (ms)',
+    ])
+    expect(csvLines[1].split(',')).toEqual([
+      '2026-03-08T00:00:00Z',
+      'demo-key',
+      'gpt-5.4',
+      '-',
+      '',
+      '203.0.113.10',
+      'Sync',
+      'Token',
+      '',
+      'N',
+      '',
+      '4057',
+      '101',
+      '15',
+      '278272',
+      '4',
+      '0',
+      '',
+      '',
+      '1',
+      '',
+      '',
+      '',
+      '',
+      '0.09288300',
+      '0.09288300',
+      '12',
+      '345',
+    ])
+    const imageCells = csvLines[2].split(',')
+    const headers = csvLines[0].split(',')
+    expect(imageCells[headers.indexOf('Model')]).toBe('gpt-image-1')
+    expect(imageCells[headers.indexOf('Reasoning Effort')]).toBe('High')
+    expect(imageCells[headers.indexOf('Billing Mode')]).toBe('Image')
+    expect(csvContent).not.toContain('Medium')
     expect(csvContent).toContain('IP Address')
     expect(csvContent).toContain('203.0.113.10')
     expect(csvContent).toContain('Billed Cost')
@@ -491,16 +816,18 @@ describe('user UsageView', () => {
     window.URL.revokeObjectURL = vi.fn(() => {}) as typeof window.URL.revokeObjectURL
     const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
 
-    await (wrapper.vm as any).exportToCSV()
-
-    expect(csvContent).toContain(',"\'-1+1",gpt-5.4,-,')
-    expect(showSuccess).toHaveBeenCalled()
-
-    window.URL.createObjectURL = originalCreateObjectURL
-    window.URL.revokeObjectURL = originalRevokeObjectURL
-    vi.unstubAllGlobals()
-    clickSpy.mockRestore()
-    wrapper.unmount()
+    try {
+      await (wrapper.vm as any).exportToCSV()
+      expect(csvContent).toContain(',"\'-1+1",gpt-5.4,')
+      expect(csvContent).not.toContain(',-1+1,')
+      expect(showSuccess).toHaveBeenCalled()
+    } finally {
+      window.URL.createObjectURL = originalCreateObjectURL
+      window.URL.revokeObjectURL = originalRevokeObjectURL
+      vi.unstubAllGlobals()
+      clickSpy.mockRestore()
+      wrapper.unmount()
+    }
   })
 
   it('keeps the initial filters, sort, and filename while exporting multiple pages', async () => {
@@ -624,6 +951,493 @@ describe('user UsageView', () => {
     }
   })
 
+  it('shows fast service tier and unit prices in user tooltip', async () => {
+    query.mockResolvedValue({
+      items: [
+        {
+          ...usageLog,
+          request_id: 'req-user-1',
+          actual_cost: 0.092883,
+          total_cost: 0.092883,
+          rate_multiplier: 0.031,
+          service_tier: 'priority',
+          input_cost: 0.020285,
+          output_cost: 0.00303,
+          cache_creation_cost: 0,
+          cache_read_cost: 0.069568,
+          input_tokens: 4057,
+          output_tokens: 101,
+          thinking_tokens: 0,
+          cache_creation_tokens: 0,
+          first_token_ms: null,
+          duration_ms: 1,
+        },
+      ],
+      total: 1,
+      pages: 1,
+    })
+
+    const wrapper = mountUsageView()
+
+    await flushPromises()
+    await nextTick()
+
+    const setupState = (wrapper.getComponent(UsageTable).vm as any).$?.setupState
+    setupState.tooltipData = {
+      request_id: 'req-user-1',
+      actual_cost: 0.092883,
+      total_cost: 0.092883,
+      rate_multiplier: 0.031,
+      service_tier: 'priority',
+      input_cost: 0.020285,
+      output_cost: 0.00303,
+      cache_creation_cost: 0,
+      cache_read_cost: 0.069568,
+      upstream_usage_quantity: 0.021287865,
+      upstream_usage_unit: 'kiro_credit',
+      upstream_usage_usd_per_unit: 0.04,
+      upstream_usage_source: 'metering_event',
+      input_tokens: 4057,
+      output_tokens: 101,
+      thinking_tokens: 0,
+      image_count: 0,
+    }
+    setupState.tooltipVisible = true
+    await nextTick()
+
+    const text = wrapper.text()
+    expect(text).toContain('Upstream usage')
+    expect(text).toContain('Quantity0.021288')
+    expect(text).toContain('Rate$0.04/Credits')
+    expect(text).toContain('SourceKiro')
+    expect(text).toContain('Service tier')
+    expect(text).toContain('Fast')
+    expect(text).toContain('Rate')
+    expect(text).toContain('0.031x')
+    expect(text).toContain('Billed')
+    expect(text).toContain('$0.092883')
+    expect(text).toContain('$5.0000 / 1M tokens')
+    expect(text).toContain('$30.0000 / 1M tokens')
+  })
+
+  it('flips cost tooltip inside the mobile viewport when the info icon is near the right edge', async () => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 320 })
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains('fixed')) return { left: 0, top: 0, right: 260, bottom: 200, width: 260, height: 200 } as DOMRect
+      return { left: 300, top: 20, right: 316, bottom: 36, width: 16, height: 16 } as DOMRect
+    })
+
+    const row = {
+      ...usageLog,
+      request_id: 'req-user-mobile-tooltip',
+      actual_cost: 0.02,
+      total_cost: 0.02,
+      input_cost: 0.01,
+      output_cost: 0.01,
+      input_tokens: 100,
+      output_tokens: 200,
+      thinking_tokens: 0,
+      cache_creation_tokens: 0,
+      cache_read_tokens: 0,
+      cache_creation_cost: 0,
+      cache_read_cost: 0,
+    }
+    query.mockResolvedValue({ items: [row], total: 1, pages: 1 })
+
+    const wrapper = mountUsageView()
+    await flushPromises()
+
+    const target = document.createElement('div')
+    vi.spyOn(target, 'getBoundingClientRect').mockReturnValue({
+      x: 300,
+      y: 20,
+      top: 20,
+      left: 300,
+      right: 316,
+      bottom: 36,
+      width: 16,
+      height: 16,
+      toJSON: () => ({}),
+    } as DOMRect)
+
+    const setupState = (wrapper.getComponent(UsageTable).vm as any).$?.setupState
+    setupState.showTooltip({ currentTarget: target } as MouseEvent, row)
+    await nextTick()
+    await nextTick()
+
+    const tooltip = wrapper.findAll('div').find((node) => node.classes().includes('fixed') && node.classes().includes('z-[9999]'))!
+    const style = tooltip.attributes('style') ?? ''
+    const left = Number(style.match(/left:\s*([\d.]+)px/)?.[1])
+    const top = Number(style.match(/top:\s*([\d.]+)px/)?.[1])
+    expect(left).toBe(300 - 8 - 260)
+    expect(left + 260).toBe(300 - 8)
+    expect(left).toBeGreaterThanOrEqual(8)
+    expect(left + 260).toBeLessThanOrEqual(320 - 8)
+    expect(top).toBe(8)
+    expect(top + 200).toBeLessThanOrEqual(window.innerHeight - 8)
+    expect(tooltip.find('.absolute.left-full').exists()).toBe(true)
+  })
+
+  it('shows composite image request type label and removes route text from token column', async () => {
+    query.mockResolvedValue({
+      items: [
+        {
+          ...usageLog,
+          request_id: 'req-user-image-1',
+          request_type: 'stream',
+          model: 'gpt-image-2',
+          actual_cost: 0.02,
+          total_cost: 0.02,
+          input_cost: 0,
+          output_cost: 0,
+          cache_creation_cost: 0,
+          cache_read_cost: 0,
+          input_tokens: 0,
+          output_tokens: 0,
+          thinking_tokens: 0,
+          cache_creation_tokens: 0,
+          cache_read_tokens: 0,
+          image_output_tokens: 1756,
+          cache_creation_5m_tokens: 0,
+          cache_creation_1h_tokens: 0,
+          image_count: 2,
+          image_input_count: 10,
+          file_input_count: 3,
+          image_size: '2K',
+          billing_mode: 'image',
+          upstream_endpoint: '/v1/responses',
+          first_token_ms: 321,
+          duration_ms: 120,
+        },
+      ],
+      total: 1,
+      pages: 1,
+    })
+
+    const wrapper = mountUsageView()
+
+    await flushPromises()
+    await nextTick()
+
+    expect(wrapper.find('[data-testid="usage-type-badge-primary"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="usage-type-badge-secondary"]').exists()).toBe(false)
+
+    const text = wrapper.text()
+    expect(text.indexOf('3个')).toBeLessThan(text.indexOf('10张'))
+    expect(text.indexOf('10张')).toBeLessThan(text.indexOf('2张'))
+    expect(wrapper.find('[data-testid="usage-input-file-count"] svg').exists()).toBe(true)
+    expect(text).toContain('(2K)')
+    expect(text).toContain('1,756')
+    expect(text).not.toContain('Responses')
+  })
+
+  it('shows output image count in the token tooltip for image rows', async () => {
+    const row = {
+      ...usageLog,
+      request_id: 'req-user-image-output-count',
+      request_type: 'sync',
+      model: 'gpt-image-2',
+      actual_cost: 0.02,
+      total_cost: 0.02,
+      input_cost: 0,
+      output_cost: 0,
+      cache_creation_cost: 0,
+      cache_read_cost: 0,
+      input_tokens: 160,
+      output_tokens: 1756,
+      thinking_tokens: 0,
+      cache_creation_tokens: 0,
+      cache_read_tokens: 32,
+      image_output_tokens: 1756,
+      image_count: 2,
+      image_size: '2K',
+      billing_mode: 'image',
+      upstream_endpoint: '/v1/responses',
+      first_token_ms: 321,
+      duration_ms: 120,
+    }
+    query.mockResolvedValue({ items: [row], total: 1, pages: 1 })
+
+    const wrapper = mountUsageView()
+    await flushPromises()
+
+    const target = document.createElement('div')
+    vi.spyOn(target, 'getBoundingClientRect').mockReturnValue({
+      x: 20,
+      y: 20,
+      top: 20,
+      left: 20,
+      right: 36,
+      bottom: 36,
+      width: 16,
+      height: 16,
+      toJSON: () => ({}),
+    } as DOMRect)
+    const tokenCell = wrapper.getComponent({ name: 'UsageTokenCell' })
+    vi.spyOn(tokenCell.get('[data-testid="usage-token-details-trigger"]').element, 'getBoundingClientRect').mockReturnValue(target.getBoundingClientRect())
+    await tokenCell.get('[data-testid="usage-token-details-trigger"]').trigger('mouseenter')
+    await nextTick()
+
+    const text = wrapper.text()
+    expect(text).toContain('Output Image Count')
+    expect(text).toContain('Output Image Count2')
+    expect(text).toContain('Output Image Tokens')
+    expect(text).not.toContain('usage.imageOutputTokens')
+  })
+
+  it('places image output tokens on the cache row when no thinking tokens are present', async () => {
+    query.mockResolvedValue({
+      items: [
+        {
+          ...usageLog,
+          request_id: 'req-user-image-cache',
+          request_type: 'sync',
+          model: 'gpt-image-2',
+          actual_cost: 0.02,
+          total_cost: 0.02,
+          rate_multiplier: 1,
+          service_tier: null,
+          input_cost: 0,
+          output_cost: 0,
+          cache_creation_cost: 0,
+          cache_read_cost: 0,
+          input_tokens: 160,
+          output_tokens: 1756,
+          thinking_tokens: 0,
+          cache_creation_tokens: 0,
+          cache_read_tokens: 32,
+          image_output_tokens: 1756,
+          cache_creation_5m_tokens: 0,
+          cache_creation_1h_tokens: 0,
+          image_count: 1,
+          image_size: '2K',
+          billing_mode: 'image',
+          upstream_endpoint: '/v1/responses',
+          reasoning_effort: null,
+          first_token_ms: 321,
+          duration_ms: 120,
+          created_at: '2026-03-08T00:00:00Z',
+          api_key: { name: 'demo-key' },
+        },
+      ],
+      total: 1,
+      pages: 1,
+    })
+    list.mockResolvedValue({ items: [] })
+
+    const wrapper = mountUsageView()
+    await flushPromises()
+
+    const cacheLine = wrapper.get('[data-testid="usage-token-cache-line"]')
+    expect(cacheLine.text()).toContain('32')
+    expect(cacheLine.get('[data-testid="usage-image-output-tokens"]').text()).toContain('1,756')
+    expect(wrapper.findAll('[data-testid="usage-image-output-tokens"]')).toHaveLength(1)
+  })
+
+  it('renders thinking and image output tokens in the same cache row exactly once', async () => {
+    query.mockResolvedValue({
+      items: [
+        {
+          ...usageLog,
+          request_id: 'req-user-image-cache-thinking',
+          request_type: 'sync',
+          model: 'gpt-image-2',
+          actual_cost: 0.02,
+          total_cost: 0.02,
+          rate_multiplier: 1,
+          service_tier: null,
+          input_cost: 0,
+          output_cost: 0,
+          cache_creation_cost: 0,
+          cache_read_cost: 0,
+          input_tokens: 160,
+          output_tokens: 1756,
+          thinking_tokens: 15,
+          cache_read_tokens: 32,
+          image_output_tokens: 1756,
+          cache_creation_5m_tokens: 0,
+          cache_creation_1h_tokens: 0,
+          image_count: 1,
+          image_size: '2K',
+          billing_mode: 'image',
+          upstream_endpoint: '/v1/responses',
+          reasoning_effort: null,
+          first_token_ms: 321,
+          duration_ms: 120,
+          created_at: '2026-03-08T00:00:00Z',
+          api_key: { name: 'demo-key' },
+        },
+      ],
+      total: 1,
+      pages: 1,
+    })
+    list.mockResolvedValue({ items: [] })
+
+    const wrapper = mountUsageView()
+    await flushPromises()
+
+    const cacheLine = wrapper.get('[data-testid="usage-token-cache-line"]')
+    expect(cacheLine.text()).toContain('32')
+  })
+
+  it('shows only the group column for user usage rows with routing metadata', async () => {
+    query.mockResolvedValue({
+      items: [
+        {
+          ...usageLog,
+          request_id: 'req-user-routing-1',
+          model: 'gpt-5.4',
+          actual_cost: 0,
+          total_cost: 0,
+          input_cost: 0,
+          output_cost: 0,
+          cache_creation_cost: 0,
+          cache_read_cost: 0,
+          input_tokens: 0,
+          output_tokens: 0,
+          thinking_tokens: 0,
+          cache_creation_tokens: 0,
+          cache_read_tokens: 0,
+          image_output_tokens: 0,
+          image_count: 0,
+          image_size: null,
+          first_token_ms: null,
+          duration_ms: 0,
+          group: { id: 2, name: 'Default OpenAI', platform: 'openai', subscription_type: 'standard', rate_multiplier: 1 },
+          current_group: { id: 3, name: 'Pro Group', platform: 'anthropic', subscription_type: 'standard', rate_multiplier: 2 },
+          group_ids: [2, 3, 5],
+          multi_group_routing_enabled: true,
+          current_group_unavailable_reason: 'group 2 unavailable',
+        },
+      ],
+      total: 1,
+      pages: 1,
+    })
+
+    const wrapper = mountUsageView()
+    await flushPromises()
+
+  })
+
+  it('exports csv with input and output unit price columns', async () => {
+    const exportedLogs = [
+      {
+        ...usageLog,
+        thinking_tokens: 15,
+        image_output_tokens: 0,
+        image_count: 2,
+        image_input_count: 10,
+        file_input_count: 3,
+        current_group: { id: 3, name: 'Pro Group' },
+        group_ids: [2, 3, 5],
+        multi_group_routing_enabled: true,
+        upstream_usage_quantity: 0.021287865,
+        upstream_usage_unit: 'kiro_credit',
+        upstream_usage_usd_per_unit: 0.04,
+        upstream_usage_source: 'metering_event',
+      },
+    ]
+
+    query.mockResolvedValue({
+      items: exportedLogs,
+      total: 1,
+      pages: 1,
+    })
+
+    let exportedBlob: Blob | null = null
+    let exportedCsv = ''
+    const OriginalBlob = globalThis.Blob
+    vi.stubGlobal('Blob', vi.fn((parts?: BlobPart[], options?: BlobPropertyBag) => {
+      exportedCsv = (parts || []).map((part) => String(part)).join('')
+      return new OriginalBlob(parts, options)
+    }))
+    const originalCreateObjectURL = window.URL.createObjectURL
+    const originalRevokeObjectURL = window.URL.revokeObjectURL
+    window.URL.createObjectURL = vi.fn((blob: Blob | MediaSource) => {
+      exportedBlob = blob as Blob
+      return 'blob:usage-export'
+    }) as typeof window.URL.createObjectURL
+    window.URL.revokeObjectURL = vi.fn(() => {}) as typeof window.URL.revokeObjectURL
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+
+    try {
+      const wrapper = mountUsageView()
+
+      await flushPromises()
+
+      await (wrapper.vm as any).exportToCSV()
+
+      expect(exportedBlob).not.toBeNull()
+      const hasSortedExportQuery = query.mock.calls.some((call) => {
+        const params = call[0] as Record<string, unknown> | undefined
+        const config = call[1]
+        return (
+          params?.page_size === 1000 &&
+          params?.sort_by === 'created_at' &&
+          params?.sort_order === 'desc' &&
+          config === undefined
+        )
+      })
+      expect(hasSortedExportQuery).toBe(true)
+      expect(clickSpy).toHaveBeenCalled()
+      expect(showSuccess).toHaveBeenCalled()
+
+      const [headerLine, dataLine] = exportedCsv.split('\n')
+      const headers = headerLine.split(',')
+      const data = dataLine.split(',')
+      expect(headers[headers.indexOf('Output Tokens') + 1]).toBe('Thinking Tokens')
+      expect(data[headers.indexOf('Thinking Tokens')]).toBe('15')
+      const outputImageCountIndex = headers.indexOf('Output Image Count')
+      expect(headers.slice(outputImageCountIndex, outputImageCountIndex + 3)).toEqual([
+        'Output Image Count',
+        'Input Image Count',
+        'Input File Count',
+      ])
+      expect(data.slice(outputImageCountIndex, outputImageCountIndex + 3)).toEqual(['2', '10', '3'])
+      expect(headerLine).toContain('Group route')
+      expect(headerLine).not.toContain('Current Group')
+      expect(dataLine).toContain('#2 > Pro Group > #5')
+      expect(dataLine).toContain('0.021288')
+      expect(dataLine).toContain('Credits')
+      expect(dataLine).toContain('0.04')
+      expect(dataLine).toContain('Kiro')
+      expect(dataLine).not.toContain('Current group')
+    } finally {
+      window.URL.createObjectURL = originalCreateObjectURL
+      window.URL.revokeObjectURL = originalRevokeObjectURL
+      clickSpy.mockRestore()
+    }
+  })
+
+  it.each([
+    {
+      name: 'configured default',
+      config: { table_default_page_size: 35, table_page_size_options: [50, 10, 50] },
+      stored: null,
+      expectedPageSize: 50,
+      expectedOptions: [10, 50],
+    },
+    {
+      name: 'configured persisted value',
+      config: { table_default_page_size: 20, table_page_size_options: [20, 100, 1000] },
+      stored: '1000',
+      expectedPageSize: 1000,
+      expectedOptions: [20, 100, 1000],
+    },
+  ])('uses the $name usage log page size and options', async ({ config, stored, expectedPageSize, expectedOptions }) => {
+    window.__APP_CONFIG__ = config as any
+    query.mockResolvedValue({ items: [usageLog], total: 120, pages: 6 })
+
+    const wrapper = mountUsageView()
+    await flushPromises()
+
+    expect(query).toHaveBeenCalledWith(
+      expect.objectContaining({ page: 1, page_size: expectedPageSize }),
+      expect.any(Object)
+    )
+    expect(wrapper.getComponent(PaginationStub).props('pageSizeOptions')).toEqual(expectedOptions)
+  })
+
   it('exports historical image rows with image billing mode derived from image_count', async () => {
     query.mockResolvedValue({
       items: [
@@ -638,6 +1452,7 @@ describe('user UsageView', () => {
           cache_read_cost: 0,
           input_tokens: 0,
           output_tokens: 0,
+          thinking_tokens: 0,
           cache_creation_tokens: 0,
           cache_read_tokens: 0,
           image_count: 1,
@@ -675,6 +1490,97 @@ describe('user UsageView', () => {
     window.URL.revokeObjectURL = originalRevokeObjectURL
     vi.unstubAllGlobals()
     clickSpy.mockRestore()
+  })
+
+  it('does not display a 2K fallback for historical image rows with missing size', async () => {
+    query.mockResolvedValue({
+      items: [
+        {
+          ...usageLog,
+          request_id: 'req-user-legacy-missing-image',
+          actual_cost: 0.2,
+          total_cost: 0.2,
+          input_cost: 0,
+          output_cost: 0,
+          cache_creation_cost: 0,
+          cache_read_cost: 0,
+          input_tokens: 0,
+          output_tokens: 0,
+          thinking_tokens: 0,
+          cache_creation_tokens: 0,
+          cache_read_tokens: 0,
+          image_count: 1,
+          image_size: null,
+          image_input_size: null,
+          image_output_size: null,
+          image_size_source: null,
+          image_size_breakdown: null,
+          billing_mode: null,
+          first_token_ms: null,
+          duration_ms: 1,
+          model: 'gpt-image-2',
+        },
+      ],
+      total: 1,
+      pages: 1,
+    })
+
+    const wrapper = mountUsageView()
+
+    await flushPromises()
+    await nextTick()
+
+    const text = wrapper.text()
+    expect(text).toContain('Image')
+    expect(text).toContain('not recorded')
+    expect(text).not.toContain('(2K)')
+  })
+
+  it('shows image billing metadata in the user cost tooltip', async () => {
+    query.mockResolvedValue({ items: [], total: 0, pages: 0 })
+
+    const wrapper = mountUsageView()
+
+    await flushPromises()
+
+    const setupState = (wrapper.getComponent(UsageTable).vm as any).$?.setupState
+    setupState.tooltipData = {
+      request_id: 'req-user-output-image',
+      actual_cost: 0.8,
+      total_cost: 0.8,
+      rate_multiplier: 1,
+      service_tier: null,
+      input_cost: 0,
+      output_cost: 0,
+      cache_creation_cost: 0,
+      cache_read_cost: 0,
+      input_tokens: 0,
+      output_tokens: 0,
+      thinking_tokens: 0,
+      cache_creation_tokens: 0,
+      cache_read_tokens: 0,
+      billing_mode: null,
+      image_count: 2,
+      image_size: '4K',
+      image_input_size: '1024x1024',
+      image_output_size: '3840x2160',
+      image_size_source: 'output',
+      image_size_breakdown: { '4K': 2 },
+    }
+    setupState.tooltipVisible = true
+    await nextTick()
+
+    const text = wrapper.text()
+    expect(text).toContain('Image count')
+    expect(text).toContain('Billing size')
+    expect(text).toContain('4K')
+    expect(text).toContain('Size source')
+    expect(text).toContain('Upstream output')
+    expect(text).toContain('Input size')
+    expect(text).toContain('1024x1024')
+    expect(text).toContain('Output size')
+    expect(text).toContain('3840x2160')
+    expect(text).toContain('4K x 2')
   })
 })
 

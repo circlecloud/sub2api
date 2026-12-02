@@ -767,6 +767,141 @@ func TestObserveUpstreamMessage_NoMeaningfulEventLeavesStreamFirstEventNil(t *te
 	require.Nil(t, state.activeTurn.streamFirstEventMs)
 }
 
+func TestObserveUpstreamMessage_FirstTokenUsesEventType(t *testing.T) {
+	t.Parallel()
+	for _, eventType := range []string{
+		"response.output_text.delta", "response.function_call_arguments.delta",
+		"response.output_text.done", "response.function_call_arguments.done",
+	} {
+		t.Run(eventType, func(t *testing.T) {
+			start := time.Unix(100, 0)
+			state := &relayState{messageFirstByteAt: start.Add(900 * time.Microsecond)}
+			state.setPendingTurnStartedAt(start)
+			for _, metadata := range []string{"response.created", "response.in_progress"} {
+				observeUpstreamMessage(state, []byte(`{"type":"`+metadata+`","response":{"id":"r"}}`), start, func() time.Time { return start.Add(time.Millisecond) }, nil)
+				require.Nil(t, state.activeTurn.firstTokenMs)
+				require.Nil(t, state.activeTurn.streamFirstEventMs)
+			}
+			observeUpstreamMessage(state, []byte(`{"type":"`+eventType+`","response_id":"r","delta":"","text":"   ","arguments":""}`), start, func() time.Time { return start.Add(100100 * time.Microsecond) }, nil)
+			require.Equal(t, 100, *state.activeTurn.firstTokenMs)
+			require.Equal(t, 99, *state.activeTurn.streamFirstEventMs)
+			terminal := observeUpstreamMessage(state, []byte(`{"type":"response.failed","response":{"id":"r","error":{"message":"failed"}}}`), start, func() time.Time { return start.Add(time.Second) }, nil)
+			require.Equal(t, 100, *terminal.firstToken)
+			require.Equal(t, 99, *terminal.streamFirstEvent)
+		})
+	}
+}
+
+func TestRelayOutputTimingPreambleDelayAndIndependentRounding(t *testing.T) {
+	start := time.Unix(100, 0)
+	state := &relayState{messageFirstByteAt: start.Add(900 * time.Microsecond)}
+	state.setPendingTurnStartedAt(start)
+	observe := func(payload string, at time.Time) observedUpstreamEvent {
+		return observeUpstreamMessage(state, []byte(payload), start, func() time.Time { return at }, nil)
+	}
+	observe(`{"type":"response.created","response":{"id":"r"}}`, start.Add(time.Millisecond))
+	require.Nil(t, state.activeTurn.firstTokenMs)
+	require.Nil(t, state.activeTurn.streamFirstEventMs)
+	require.Equal(t, start.Add(900*time.Microsecond), state.activeTurn.firstByteAt)
+	state.messageFirstByteAt = start.Add(100 * time.Millisecond)
+	observe(`{"type":"response.output_text.delta","response_id":"r","delta":"hello"}`, start.Add(100100*time.Microsecond))
+	require.Equal(t, 100, *state.activeTurn.firstTokenMs)
+	require.Equal(t, 99, *state.activeTurn.streamFirstEventMs) // Not floor(T-R)-floor(B-R).
+	terminal := observe(`{"type":"response.completed","response":{"id":"r"}}`, start.Add(110*time.Millisecond))
+	require.Equal(t, 100, *terminal.firstToken)
+	require.Equal(t, 99, *terminal.streamFirstEvent)
+	observe(`{"type":"response.output_text.delta","response_id":"r","delta":"late"}`, start.Add(time.Second))
+	require.Equal(t, 100, *state.firstTokenMs)
+	require.Equal(t, 99, *state.streamFirstEventMs)
+}
+
+func TestRelayOutputTimingMetadataWithoutOutput(t *testing.T) {
+	for _, terminal := range []string{
+		`{"type":"response.completed","response":{"id":"r","output":[]}}`,
+		`{"type":"response.failed","response":{"id":"r","error":{"message":"failed"}}}`,
+	} {
+		t.Run(terminal, func(t *testing.T) {
+			start := time.Unix(100, 0)
+			state := &relayState{messageFirstByteAt: start.Add(time.Millisecond)}
+			state.setPendingTurnStartedAt(start)
+			observeUpstreamMessage(state, []byte(`{"type":"response.created","response":{"id":"r"}}`), start, func() time.Time { return start.Add(2 * time.Millisecond) }, nil)
+			observed := observeUpstreamMessage(state, []byte(terminal), start, func() time.Time { return start.Add(20 * time.Millisecond) }, nil)
+			require.True(t, observed.terminal)
+			require.Nil(t, observed.firstToken)
+			require.Nil(t, observed.streamFirstEvent)
+		})
+	}
+}
+
+func TestRelayAttemptTimingRejectsOldAndInvalidEvents(t *testing.T) {
+	start := time.Unix(100, 0)
+	state := &relayState{completedResponseIDs: map[string]struct{}{"old": {}}, messageFirstByteAt: start.Add(10 * time.Millisecond)}
+	state.setPendingTurnStartedAt(start)
+	state.turnStartUnixNano.Store(start.UnixNano())
+	for _, payload := range []string{`{}`, `{"type":"response.created"`, `{"type":"ping"}`, `{"type":"response.completed","response":{"id":"old"}}`} {
+		observeUpstreamMessage(state, []byte(payload), start, func() time.Time { return start.Add(20 * time.Millisecond) }, nil)
+	}
+	require.Nil(t, state.firstTokenMs)
+	observeUpstreamMessage(state, []byte(`{"type":"response.created","response":{"id":"new"}}`), start, func() time.Time { return start.Add(30 * time.Millisecond) }, nil)
+	require.Nil(t, state.activeTurn.firstTokenMs)
+	require.Nil(t, state.activeTurn.streamFirstEventMs)
+	observeUpstreamMessage(state, []byte(`{"type":"response.output_text.delta","response_id":"new","delta":"hello"}`), start, func() time.Time { return start.Add(35 * time.Millisecond) }, nil)
+	require.Equal(t, 35, *state.activeTurn.firstTokenMs)
+	require.Equal(t, 25, *state.activeTurn.streamFirstEventMs)
+	observeUpstreamMessage(state, []byte(`{"type":"error","error":{"message":"failed"}}`), start, func() time.Time { return start.Add(40 * time.Millisecond) }, nil)
+	terminal := finalizePendingBareError(state, start.Add(time.Second))
+	require.Equal(t, 40*time.Millisecond, terminal.duration)
+	require.Contains(t, state.completedResponseIDs, "new")
+	state.setPendingTurnStartedAt(start.Add(time.Second))
+	late := observeUpstreamMessage(state, []byte(`{"type":"response.completed","response":{"id":"new"}}`), start, func() time.Time { return start.Add(2 * time.Second) }, nil)
+	require.False(t, late.terminal)
+	require.Nil(t, state.activeTurn)
+}
+
+func TestObserveUpstreamMessage_StreamFirstEventUsesAbsoluteFirstByteTime(t *testing.T) {
+	t.Parallel()
+
+	turnAcceptedAt := time.Unix(100, 0)
+	upstreamWriteAt := turnAcceptedAt.Add(30 * time.Millisecond)
+	firstByteAt := upstreamWriteAt.Add(20 * time.Millisecond)
+	tokenAt := turnAcceptedAt.Add(70 * time.Millisecond)
+	state := &relayState{
+		requestModel: "gpt-5",
+		relayFirstByteAt: func() time.Time {
+			return firstByteAt
+		},
+		currentTurnFirstByteAt: func() time.Time {
+			return firstByteAt
+		},
+	}
+	state.messageFirstByteAt = firstByteAt
+	state.turnStartUnixNano.Store(turnAcceptedAt.UnixNano())
+	state.setPendingTurnStartedAt(turnAcceptedAt)
+
+	observeUpstreamMessage(
+		state,
+		[]byte(`{"type":"response.output_text.delta","response_id":"resp_segmented","delta":"hello"}`),
+		turnAcceptedAt,
+		func() time.Time { return tokenAt },
+		nil,
+	)
+	completed := observeUpstreamMessage(
+		state,
+		[]byte(`{"type":"response.completed","response":{"id":"resp_segmented","usage":{"input_tokens":1,"output_tokens":1}}}`),
+		turnAcceptedAt,
+		func() time.Time { return turnAcceptedAt.Add(100 * time.Millisecond) },
+		nil,
+	)
+
+	var turn RelayTurnResult
+	emitTurnComplete(func(current RelayTurnResult) { turn = current }, state, completed)
+	expectedStreamFirstEventMs := int(tokenAt.Sub(firstByteAt).Milliseconds())
+	mismatchedOriginSubtraction := int(tokenAt.Sub(turnAcceptedAt).Milliseconds()) - int(firstByteAt.Sub(upstreamWriteAt).Milliseconds())
+	require.Equal(t, 70, *turn.FirstTokenMs)
+	require.Equal(t, expectedStreamFirstEventMs, *turn.StreamFirstEventMs)
+	require.NotEqual(t, expectedStreamFirstEventMs, mismatchedOriginSubtraction, "首事件必须使用同一 turn 的原始首字节与首输出时间戳")
+}
+
 func TestObserveUpstreamMessage_StreamFirstEventIsTurnLocalAcrossTurns(t *testing.T) {
 	t.Parallel()
 
@@ -820,6 +955,67 @@ func TestObserveUpstreamMessage_StreamFirstEventIsTurnLocalAcrossTurns(t *testin
 	require.Equal(t, int(firstTokenAt.Sub(firstByteAt).Milliseconds()), *first.StreamFirstEventMs)
 	require.Equal(t, 50, *second.FirstTokenMs)
 	require.Equal(t, int(secondTokenAt.Sub(secondFirstByteAt).Milliseconds()), *second.StreamFirstEventMs)
+}
+
+func TestEmitTurnComplete_FirstByteSnapshotStaysTurnLocalAcrossRapidTurns(t *testing.T) {
+	t.Parallel()
+
+	base := time.Unix(200, 0)
+	firstStart := base
+	secondStart := base.Add(time.Millisecond)
+	firstByteAt := firstStart.Add(7 * time.Millisecond)
+	secondByteAt := secondStart.Add(3 * time.Millisecond)
+	firstMs := 7
+	secondMs := 3
+	snapshots := map[int]FirstByteSnapshot{
+		1: {At: firstByteAt, Ms: &firstMs},
+		2: {At: secondByteAt, Ms: &secondMs},
+	}
+	state := &relayState{
+		requestModel: "gpt-5",
+		firstByteSnapshotForTurn: func(turnIndex int) FirstByteSnapshot {
+			return snapshots[turnIndex]
+		},
+		nextTurnIndex: 2,
+	}
+
+	var turns []RelayTurnResult
+	observeTurn := func(responseID string, startedAt, completedAt time.Time) {
+		state.activeTurn = nil
+		state.activeTurnIndex = len(turns) + 1
+		state.setPendingTurnStartedAt(startedAt)
+		state.turnStartUnixNano.Store(startedAt.UnixNano())
+		observeUpstreamMessage(
+			state,
+			[]byte(`{"type":"response.output_text.delta","response_id":"`+responseID+`","delta":"x"}`),
+			startedAt,
+			func() time.Time { return startedAt.Add(2 * time.Millisecond) },
+			nil,
+		)
+		completed := observeUpstreamMessage(
+			state,
+			[]byte(`{"type":"response.completed","response":{"id":"`+responseID+`","usage":{"input_tokens":1,"output_tokens":1}}}`),
+			startedAt,
+			func() time.Time { return completedAt },
+			nil,
+		)
+		emitTurnComplete(func(turn RelayTurnResult) { turns = append(turns, turn) }, state, completed)
+	}
+
+	observeTurn("resp_first", firstStart, firstStart.Add(10*time.Millisecond))
+	observeTurn("resp_second", secondStart, secondStart.Add(10*time.Millisecond))
+
+	require.Len(t, turns, 2)
+	require.Equal(t, "resp_first", turns[0].RequestID)
+	require.Equal(t, firstByteAt, turns[0].FirstByteSnapshot.At)
+	require.Equal(t, 7, *turns[0].FirstByteSnapshot.Ms)
+	require.Equal(t, firstByteAt, turns[0].FirstByteAt)
+	require.Equal(t, 7, *turns[0].FirstByteMs)
+	require.Equal(t, "resp_second", turns[1].RequestID)
+	require.Equal(t, secondByteAt, turns[1].FirstByteSnapshot.At)
+	require.Equal(t, 3, *turns[1].FirstByteSnapshot.Ms)
+	require.Equal(t, secondByteAt, turns[1].FirstByteAt)
+	require.Equal(t, 3, *turns[1].FirstByteMs)
 }
 
 func TestObserveUpstreamMessage_ResponseIDFallbackPolicy(t *testing.T) {

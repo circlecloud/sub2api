@@ -2,11 +2,14 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -28,6 +31,30 @@ type openAIWSPassthroughHandlerHarness struct {
 }
 
 func newOpenAIWSPassthroughHandlerHarness(t *testing.T, upstreamURL string, settings ...map[string]string) *openAIWSPassthroughHandlerHarness {
+	t.Helper()
+	return newOpenAIWSPassthroughHandlerHarnessWithMode(t, upstreamURL, service.OpenAIWSIngressModePassthrough, settings...)
+}
+
+func newOpenAIWSPassthroughHandlerHarnessWithMode(t *testing.T, upstreamURL string, mode string, settings ...map[string]string) *openAIWSPassthroughHandlerHarness {
+	t.Helper()
+	return newOpenAIWSPassthroughHandlerHarnessWithOptions(t, upstreamURL, nil, 1, mode, settings...)
+}
+
+func newOpenAIWSPassthroughHandlerHarnessWithOps(t *testing.T, upstreamURL string, ops *service.OpsService, modes ...string) *openAIWSPassthroughHandlerHarness {
+	t.Helper()
+	return newOpenAIWSPassthroughHandlerHarnessWithAccounts(t, upstreamURL, ops, 1, modes...)
+}
+
+func newOpenAIWSPassthroughHandlerHarnessWithAccounts(t *testing.T, upstreamURL string, ops *service.OpsService, accountCount int, modes ...string) *openAIWSPassthroughHandlerHarness {
+	t.Helper()
+	mode := service.OpenAIWSIngressModePassthrough
+	if len(modes) > 0 {
+		mode = modes[0]
+	}
+	return newOpenAIWSPassthroughHandlerHarnessWithOptions(t, upstreamURL, ops, accountCount, mode)
+}
+
+func newOpenAIWSPassthroughHandlerHarnessWithOptions(t *testing.T, upstreamURL string, ops *service.OpsService, accountCount int, mode string, settings ...map[string]string) *openAIWSPassthroughHandlerHarness {
 	t.Helper()
 	gatewayCache := testutil.NewRedisGatewayCache(t)
 
@@ -57,7 +84,7 @@ func newOpenAIWSPassthroughHandlerHarness(t *testing.T, upstreamURL string, sett
 		Credentials: map[string]any{"api_key": "sk-test", "base_url": upstreamURL},
 		Extra: map[string]any{
 			"openai_apikey_responses_websockets_v2_enabled": true,
-			"openai_apikey_responses_websockets_v2_mode":    service.OpenAIWSIngressModePassthrough,
+			"openai_apikey_responses_websockets_v2_mode":    mode,
 		},
 	}
 	cfg := &config.Config{}
@@ -74,7 +101,12 @@ func newOpenAIWSPassthroughHandlerHarness(t *testing.T, upstreamURL string, sett
 	cfg.Gateway.OpenAIWS.WriteTimeoutSeconds = 3
 	cfg.Gateway.OpenAIWS.IngressInterTurnIdleTimeoutSeconds = 3
 
-	accountRepo := &openAIWSUsageHandlerAccountRepoStub{account: account}
+	accounts := make([]service.Account, accountCount)
+	for i := range accounts {
+		accounts[i] = account
+		accounts[i].ID += int64(i)
+	}
+	accountRepo := &openAIWSFailoverHandlerAccountRepoStub{accounts: accounts}
 	usageRepo := &openAIWSUsageHandlerUsageLogRepoStub{created: make(chan *service.UsageLog, 2)}
 	billingCacheSvc := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
 	gatewaySvc := service.NewOpenAIGatewayService(
@@ -92,6 +124,7 @@ func newOpenAIWSPassthroughHandlerHarness(t *testing.T, upstreamURL string, sett
 		apiKeyService:            &service.APIKeyService{},
 		contentModerationService: moderationSvc,
 		concurrencyHelper:        NewConcurrencyHelper(service.NewConcurrencyService(concurrencyCache), SSEPingFormatNone, time.Second),
+		cfg:                      cfg,
 	}
 
 	apiKey := &service.APIKey{
@@ -108,10 +141,13 @@ func newOpenAIWSPassthroughHandlerHarness(t *testing.T, upstreamURL string, sett
 		c.Set(string(middleware.ContextKeyAPIKey), apiKey)
 		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: apiKey.User.ID, Concurrency: 1})
 		c.Next()
+		if ops != nil {
+			logOpsStreamError(c, ops, c.Writer.Status())
+		}
+		close(handlerDone)
 	})
 	router.GET("/openai/v1/responses", func(c *gin.Context) {
 		h.ResponsesWebSocket(c)
-		close(handlerDone)
 	})
 	handlerServer := httptest.NewServer(router)
 	t.Cleanup(handlerServer.Close)
@@ -132,6 +168,295 @@ func newOpenAIWSPassthroughHandlerHarness(t *testing.T, upstreamURL string, sett
 	}
 }
 
+func TestOpenAIResponsesWebSocketPassthroughFinalFrameAndOps(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, scenario := range []string{"transport", "protocol_then_close", "second_turn", "completed_close", "second_turn_close"} {
+		t.Run(scenario, func(t *testing.T) {
+			setupOpsErrorLogTestQueue(t, 8)
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("X-Request-Id", "req_relay_ops")
+				conn, err := coderws.Accept(w, r, nil)
+				if err != nil {
+					return
+				}
+				defer conn.CloseNow()
+				ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+				defer cancel()
+				if _, _, err := conn.Read(ctx); err != nil {
+					return
+				}
+				if scenario == "second_turn" || scenario == "completed_close" || scenario == "second_turn_close" {
+					if err := conn.Write(ctx, coderws.MessageText, []byte(`{"type":"response.completed","response":{"id":"resp_first"}}`)); err != nil {
+						return
+					}
+					if scenario != "completed_close" {
+						if _, _, err := conn.Read(ctx); err != nil {
+							return
+						}
+					}
+					if scenario == "second_turn" {
+						_ = conn.Write(ctx, coderws.MessageText, []byte(`{"type":"error","request_id":"req_second","error":{"code":"rate_limit_exceeded","message":"second turn original"}}`))
+					}
+				} else if scenario == "protocol_then_close" {
+					_ = conn.Write(ctx, coderws.MessageText, []byte(`{"type":"response.failed","response":{"id":"resp_failed","error":{"code":"bad_argument","message":"original business error"}}}`))
+				}
+				_ = conn.Close(coderws.StatusInternalError, "transport detail")
+			}))
+			defer upstream.Close()
+			ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+			harness := newOpenAIWSPassthroughHandlerHarnessWithOps(t, upstream.URL, ops)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			request := []byte(`{"type":"response.create","model":"gpt-5.1","input":"test"}`)
+			require.NoError(t, harness.clientConn.Write(ctx, coderws.MessageText, request))
+			failures := 0
+			for {
+				_, body, err := harness.clientConn.Read(ctx)
+				if err != nil {
+					want := coderws.StatusInternalError
+					if scenario == "second_turn" {
+						want = coderws.StatusTryAgainLater
+					}
+					if scenario == "completed_close" {
+						want = coderws.StatusNormalClosure
+					}
+					require.Equal(t, want, coderws.CloseStatus(err))
+					break
+				}
+				event := gjson.GetBytes(body, "type").String()
+				if event == "response.completed" && (scenario == "second_turn" || scenario == "second_turn_close") {
+					require.NoError(t, harness.clientConn.Write(ctx, coderws.MessageText, request))
+				}
+				if event == "error" || event == "response.failed" {
+					failures++
+					if scenario == "second_turn" {
+						require.Equal(t, "req_second", gjson.GetBytes(body, "request_id").String())
+					}
+				}
+			}
+			wantFailures := 1
+			if scenario == "completed_close" {
+				wantFailures = 0
+			}
+			require.Equal(t, wantFailures, failures, "only unfinished turns may receive a final failure")
+			select {
+			case <-harness.handlerDone:
+			case <-ctx.Done():
+				t.Fatal("handler did not finish")
+			}
+			require.Equal(t, int64(wantFailures), OpsErrorLogQueueLength())
+			if wantFailures == 0 {
+				return
+			}
+			job := <-opsErrorLogQueue
+			if scenario == "protocol_then_close" {
+				require.Equal(t, "original business error", job.entry.ErrorMessage)
+			}
+			if scenario == "second_turn" {
+				require.Equal(t, "second turn original", job.entry.ErrorMessage)
+			}
+			require.NotNil(t, job.entry.UpstreamErrorDetail)
+		})
+	}
+}
+
+func TestOpenAIResponsesWebSocketAuthFailoverFinalOps(t *testing.T) {
+	for _, recover := range []bool{false, true} {
+		name := "exhausted"
+		if recover {
+			name = "recovered"
+		}
+		t.Run(name, func(t *testing.T) {
+			setupOpsErrorLogTestQueue(t, 8)
+			var attempts atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				attempt := attempts.Add(1)
+				conn, err := coderws.Accept(w, r, nil)
+				if err != nil {
+					return
+				}
+				defer conn.CloseNow()
+				ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+				defer cancel()
+				if _, _, err := conn.Read(ctx); err != nil {
+					return
+				}
+				if recover && attempt > 1 {
+					_ = conn.Write(ctx, coderws.MessageText, []byte(`{"type":"response.completed","response":{"id":"resp_recovered"}}`))
+					_, _, _ = conn.Read(ctx)
+					return
+				}
+				_ = conn.Write(ctx, coderws.MessageText, []byte(`{"type":"error","error":{"type":"authentication_error","code":"deactivated_workspace","message":"invalid credential"}}`))
+				_, _, _ = conn.Read(ctx)
+			}))
+			defer upstream.Close()
+			ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+			harness := newOpenAIWSPassthroughHandlerHarnessWithAccounts(t, upstream.URL, ops, 2)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			require.NoError(t, harness.clientConn.Write(ctx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5.1","input":"test"}`)))
+			failures := 0
+			for {
+				_, body, err := harness.clientConn.Read(ctx)
+				if err != nil {
+					break
+				}
+				if gjson.GetBytes(body, "response.error").Exists() || gjson.GetBytes(body, "error").Exists() {
+					failures++
+					continue
+				}
+				if gjson.GetBytes(body, "type").String() == "response.completed" {
+					require.True(t, recover)
+					_ = harness.clientConn.Close(coderws.StatusNormalClosure, "done")
+					break
+				}
+				if gjson.GetBytes(body, "type").String() == "response.failed" {
+					failures++
+				}
+			}
+			select {
+			case <-harness.handlerDone:
+			case <-ctx.Done():
+				t.Fatal("handler did not finish")
+			}
+			require.EqualValues(t, 2, attempts.Load())
+			if recover {
+				require.Zero(t, failures)
+				require.Zero(t, OpsErrorLogQueueLength())
+			} else {
+				require.Equal(t, 1, failures)
+				require.EqualValues(t, 1, OpsErrorLogQueueLength())
+				job := <-opsErrorLogQueue
+				require.Equal(t, 401, *job.entry.UpstreamStatusCode)
+			}
+		})
+	}
+}
+
+func TestOpenAIResponsesWebSocketHandshakeFinalFailureOps(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		code   string
+	}{
+		{"empty_403", 403, "", "upstream_error"},
+		{"json_401", 401, `{"error":{"code":"invalid_api_key","message":"invalid credential"}}`, "invalid_api_key"},
+		{"json_429", 429, `{"error":{"code":"rate_limit_exceeded","message":"please wait"}}`, "rate_limit_exceeded"},
+		{"html_502", 502, `<html>Authorization: Bearer private-secret</html>`, ""},
+		{"truncated_400", 400, `{"error":{"code":"denied","message":"` + strings.Repeat("x", 2048) + `"}}`, "upstream_websocket_error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupOpsErrorLogTestQueue(t, 8)
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("X-Request-Id", "req_handshake_ops")
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer upstream.Close()
+			ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+			harness := newOpenAIWSPassthroughHandlerHarnessWithOps(t, upstream.URL, ops)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			require.NoError(t, harness.clientConn.Write(ctx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5.1","input":"test"}`)))
+			failures := 0
+			for {
+				_, body, err := harness.clientConn.Read(ctx)
+				if err != nil {
+					require.NotEqual(t, coderws.StatusAbnormalClosure, coderws.CloseStatus(err))
+					break
+				}
+				if gjson.GetBytes(body, "response.error").Exists() {
+					failures++
+					require.NotContains(t, string(body), "private-secret")
+					require.NotContains(t, string(body), "<html>")
+					if tc.code != "" {
+						require.Equal(t, tc.code, gjson.GetBytes(body, "response.error.code").String())
+					}
+				}
+			}
+			require.Equal(t, 1, failures)
+			select {
+			case <-harness.handlerDone:
+			case <-ctx.Done():
+				t.Fatal("handler did not finish")
+			}
+			require.Equal(t, int64(1), OpsErrorLogQueueLength())
+			job := <-opsErrorLogQueue
+			require.NotNil(t, job.entry.UpstreamStatusCode)
+			require.Equal(t, tc.status, *job.entry.UpstreamStatusCode)
+			require.NotNil(t, job.entry.UpstreamErrorDetail)
+			require.Contains(t, *job.entry.UpstreamErrorDetail, "req_handshake_ops")
+			require.NotContains(t, *job.entry.UpstreamErrorDetail, "private-secret")
+		})
+	}
+}
+
+func TestOpenAIResponsesWebSocketStructuredHandshakeFailure(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, mode := range []string{service.OpenAIWSIngressModePassthrough, service.OpenAIWSIngressModeCtxPool} {
+		for _, tc := range []struct {
+			name        string
+			status      int
+			message     string
+			closeStatus coderws.StatusCode
+		}{
+			{"non_failover", http.StatusBadRequest, "The requested model is unavailable", coderws.StatusPolicyViolation},
+			{"failover", http.StatusServiceUnavailable, "The model service is temporarily unavailable", coderws.StatusTryAgainLater},
+			{"long_utf8", http.StatusBadRequest, strings.Repeat("模型暂不可用", 20), coderws.StatusPolicyViolation},
+			{"transport", 0, "Upstream request failed", coderws.StatusInternalError},
+		} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if tc.status == 0 {
+						conn, _, err := w.(http.Hijacker).Hijack()
+						if err == nil {
+							_ = conn.Close()
+						}
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(tc.status)
+					_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"code": "model_unavailable", "message": tc.message}})
+				}))
+				defer upstream.Close()
+				harness := newOpenAIWSPassthroughHandlerHarnessWithMode(t, upstream.URL, mode)
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				require.NoError(t, harness.clientConn.Write(ctx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5.1","input":"test"}`)))
+				terminalCount := 0
+				for {
+					_, payload, err := harness.clientConn.Read(ctx)
+					if err != nil {
+						var closeErr coderws.CloseError
+						require.ErrorAs(t, err, &closeErr)
+						wantStatus := tc.closeStatus
+						if mode == service.OpenAIWSIngressModeCtxPool && tc.status == http.StatusBadRequest {
+							wantStatus = coderws.StatusInternalError // generic branch preserves its existing status
+						}
+						require.Equal(t, wantStatus, closeErr.Code)
+						require.NotEmpty(t, closeErr.Reason)
+						require.True(t, strings.HasPrefix(tc.message, closeErr.Reason))
+						require.True(t, utf8.ValidString(closeErr.Reason))
+						require.LessOrEqual(t, len(closeErr.Reason), 120)
+						break
+					}
+					if gjson.GetBytes(payload, "response.error").Exists() {
+						terminalCount++
+						wantCode := "model_unavailable"
+						if tc.status == 0 {
+							wantCode = "upstream_error"
+						}
+						require.Equal(t, wantCode, gjson.GetBytes(payload, "response.error.code").String())
+						require.Equal(t, tc.message, gjson.GetBytes(payload, "response.error.message").String())
+					}
+				}
+				require.Equal(t, 1, terminalCount, "exactly one terminal error event before close")
+			})
+		}
+	}
+}
 
 func TestOpenAIResponsesWebSocketV2PassthroughCyberMarkIsConsumedAfterTurn(t *testing.T) {
 	gin.SetMode(gin.TestMode)

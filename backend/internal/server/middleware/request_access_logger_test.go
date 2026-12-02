@@ -10,6 +10,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 )
 
@@ -197,6 +198,59 @@ func TestLogger_AccessLogIncludesCoreFields(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("access log event not found")
+	}
+}
+
+func TestLogger_WebSocketUsesLatestTurnModel(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name        string
+		transport   service.OpenAIClientTransport
+		metadata    string
+		setMetadata bool
+		wantModel   string
+	}{
+		{name: "websocket latest turn", transport: service.OpenAIClientTransportWS, metadata: "last-turn-model", setMetadata: true, wantModel: "last-turn-model"},
+		{name: "websocket no metadata", transport: service.OpenAIClientTransportWS, wantModel: "first-model"},
+		{name: "websocket blank metadata", transport: service.OpenAIClientTransportWS, metadata: " \t ", setMetadata: true, wantModel: "first-model"},
+		{name: "http context model", transport: service.OpenAIClientTransportHTTP, metadata: "ops-only-model", setMetadata: true, wantModel: "first-model"},
+		{name: "unknown transport context model", transport: service.OpenAIClientTransportUnknown, metadata: "ops-only-model", setMetadata: true, wantModel: "first-model"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sink := initMiddlewareTestLogger(t)
+			router := gin.New()
+			router.Use(Logger())
+			request := httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+			request = request.WithContext(context.WithValue(request.Context(), ctxkey.Model, "first-model"))
+			router.GET("/v1/responses", func(c *gin.Context) {
+				service.SetOpenAIClientTransport(c, tc.transport)
+				if tc.setMetadata {
+					c.Set(opsModelContextKey, tc.metadata)
+				}
+				if c.Request != request {
+					t.Fatal("access logger replaced the connection request")
+				}
+				c.Status(http.StatusNoContent)
+			})
+			recorder := httptest.NewRecorder()
+			router.ServeHTTP(recorder, request)
+			if recorder.Code != http.StatusNoContent {
+				t.Fatalf("status=%d", recorder.Code)
+			}
+			for _, event := range sink.list() {
+				if event == nil || event.Message != "http request completed" {
+					continue
+				}
+				if got := event.Fields["model"]; got != tc.wantModel {
+					t.Fatalf("model=%v, want %q", got, tc.wantModel)
+				}
+				if got := request.Context().Value(ctxkey.Model); got != "first-model" {
+					t.Fatalf("connection context model=%v", got)
+				}
+				return
+			}
+			t.Fatal("access log event not found")
+		})
 	}
 }
 

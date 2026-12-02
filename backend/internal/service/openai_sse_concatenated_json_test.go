@@ -82,7 +82,9 @@ func TestOpenAIWSv2StreamingRepairsConcatenatedJSONDocumentsInSingleMessage(t *t
 	require.NotNil(t, result)
 	require.Equal(t, 7, result.Usage.InputTokens)
 	require.Equal(t, 9, result.Usage.OutputTokens)
+	// 仅有元数据和完成事件时，不记录首 token 和首流事件耗时。
 	require.Nil(t, result.FirstTokenMs)
+	require.Nil(t, result.StreamFirstEventMs)
 	assertOpenAISSEFrames(t, recorder.Body.String(), []string{
 		"response.in_progress",
 		"response.output_item.added",

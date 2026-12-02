@@ -1997,13 +1997,22 @@ func explicitRequestedReasoningEffortFromBody(body []byte) string {
 	return raw
 }
 
+// normalizeRequestedReasoningEffortForLog preserves explicit auto for usage logs
+// without adding it to group policy values or inferring it from model suffixes.
+func normalizeRequestedReasoningEffortForLog(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), "auto") {
+		return "auto"
+	}
+	return normalizeReasoningEffortMappingSource(raw)
+}
+
 // CanonicalRequestedReasoningEffort extracts the client-requested effort before
 // group policy rewriting and before model-family remapping (max -> xhigh).
-// Empty or unknown values return nil. "max" is preserved even for models that
-// later persist "xhigh".
+// Empty or unknown values return nil. Explicit "auto" is preserved, as is "max"
+// even for models that later persist "xhigh".
 func CanonicalRequestedReasoningEffort(body []byte, modelCandidates ...string) *string {
 	if raw := explicitRequestedReasoningEffortFromBody(body); raw != "" {
-		return optionalTrimmedStringPtr(normalizeReasoningEffortMappingSource(raw))
+		return optionalTrimmedStringPtr(normalizeRequestedReasoningEffortForLog(raw))
 	}
 	for _, model := range modelCandidates {
 		if value := canonicalReasoningEffortFromModelSuffix(model); value != "" {
@@ -2839,7 +2848,7 @@ func CanonicalRequestedReasoningEffortFromReqBody(reqBody map[string]any, modelC
 		}
 	}
 	if raw != "" {
-		return optionalTrimmedStringPtr(normalizeReasoningEffortMappingSource(raw))
+		return optionalTrimmedStringPtr(normalizeRequestedReasoningEffortForLog(raw))
 	}
 	return CanonicalRequestedReasoningEffort(nil, modelCandidates...)
 }

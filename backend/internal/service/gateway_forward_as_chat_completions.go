@@ -175,6 +175,7 @@ func (s *GatewayService) ForwardAsChatCompletions(
 		}
 		break
 	}
+	firstByteTracker := trackResponseFirstByte(resp, upstreamStart)
 	defer func() { _ = resp.Body.Close() }()
 
 	// 12. Handle error response with failover
@@ -240,6 +241,9 @@ func (s *GatewayService) ForwardAsChatCompletions(
 		result, handleErr = s.handleCCBufferedFromAnthropic(resp, c, originalModel, mappedModel, reasoningEffort, startTime)
 	}
 
+	if result != nil {
+		result.FirstByteMs = firstByteTracker.Value()
+	}
 	return result, handleErr
 }
 
@@ -277,6 +281,7 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 ) (*ForwardResult, error) {
 	observer := beginUpstreamResponseModelObservation(c)
 	requestID := resp.Header.Get("x-request-id")
+	firstByteTracker := streamResponseTiming(resp, startTime)
 
 	scanner := bufio.NewScanner(resp.Body)
 	maxLineSize := defaultMaxLineSize
@@ -414,7 +419,8 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 		UpstreamModel:                 mappedModel,
 		ReasoningEffort:               reasoningEffort,
 		Stream:                        false,
-		Duration:                      time.Since(startTime),
+		Duration:                      firstByteTracker.Duration(),
+		FirstByteMs:                   firstByteTracker.Value(),
 	}, nil
 }
 
@@ -449,7 +455,7 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 
 	var usage ClaudeUsage
 	var firstTokenMs *int
-	firstChunk := true
+	firstByteTracker := streamResponseTiming(resp, startTime)
 	writerSizeBeforeStream := c.Writer.Size()
 
 	stream := newAnthropicCompatStream(s.cfg, c, resp, "forward_as_cc", requestID)
@@ -467,8 +473,10 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 			UpstreamModel:                 mappedModel,
 			ReasoningEffort:               reasoningEffort,
 			Stream:                        true,
-			Duration:                      time.Since(startTime),
+			Duration:                      firstByteTracker.Duration(),
+			FirstByteMs:                   firstByteTracker.Value(),
 			FirstTokenMs:                  firstTokenMs,
+			StreamFirstEventMs:            firstByteTracker.StreamEventLatency(),
 			ClientDisconnect:              stream.clientDisconnected,
 		}
 	}
@@ -502,10 +510,8 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 			c.Writer.Flush()
 			return
 		}
-		if firstChunk {
-			firstChunk = false
-			ms := int(time.Since(startTime).Milliseconds())
-			firstTokenMs = &ms
+		if firstTokenMs == nil {
+			firstTokenMs, _ = firstByteTracker.RecordOutputAt(time.Now())
 		}
 
 		// Extract usage from message_delta
@@ -539,24 +545,21 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 		c.Writer.Flush()
 	}
 
+	var dataLines []string
 	for {
 		line, ok := stream.nextLine()
 		if !ok {
 			break
 		}
-		// 与缓冲路径一致：接受 SSE 紧凑格式（冒号后无空格，#4653 同根因）。
-		if _, ok := extractOpenAISSEEventLine(line); !ok {
+		if data, ok := extractOpenAISSEDataLine(line); ok {
+			dataLines = append(dataLines, data)
 			continue
 		}
-
-		dataLine, ok := stream.nextLine()
-		if !ok {
-			break
-		}
-		payload, ok := extractOpenAISSEDataLine(dataLine)
-		if !ok {
+		if line != "" {
 			continue
 		}
+		payload := strings.Join(dataLines, "\n")
+		dataLines = nil
 
 		var restored [2][]byte
 		n := 1
@@ -584,6 +587,27 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 		}
 		if stream.upstreamErrType != "" {
 			break
+		}
+	}
+
+	// A valid pending message_stop remains terminal even if the next read fails.
+	// Preserve pending message_delta status and usage only at clean EOF, without
+	// dispatching either tail as a new timing/output event.
+	if len(dataLines) > 0 {
+		payload := strings.Join(dataLines, "\n")
+		var event apicompat.AnthropicStreamEvent
+		if err := json.Unmarshal([]byte(payload), &event); err == nil {
+			switch {
+			case event.Type == "message_stop":
+				stream.observe(&event, payload)
+			case event.Type == "message_delta" && errors.Is(stream.readErr, io.EOF):
+				stream.observe(&event, payload)
+				if event.Usage != nil {
+					mergeAnthropicUsage(&usage, *event.Usage)
+					ccState.IncludeUsage = true
+					syncAnthropicResponsesUsage(anthState, usage)
+				}
+			}
 		}
 	}
 

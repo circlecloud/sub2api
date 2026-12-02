@@ -1,6 +1,10 @@
 package service
 
-import "time"
+import (
+	"encoding/json"
+	"strings"
+	"time"
+)
 
 // UserErrorRequest 是面向终端用户的"错误请求"精简脱敏视图（白名单）。
 // 严禁包含 account / api_key_prefix / upstream_endpoint / user_email 等
@@ -130,6 +134,76 @@ type UserErrorRequestDetail struct {
 	UpstreamStatusCode *int   `json:"upstream_status_code,omitempty"`
 }
 
+// userVisibleOpsErrorBody removes scheduling internals in all persisted forms:
+// nested JSON, a bare failure object, and the legacy text suffix. It runs on
+// the server-side projection; the administrator's stored body remains intact.
+func userVisibleOpsErrorBody(body string) string {
+	const marker = "openai_account_select_failure="
+	for {
+		index := strings.Index(body, marker)
+		if index < 0 {
+			break
+		}
+		rest := body[index+len(marker):]
+		decoder := json.NewDecoder(strings.NewReader(rest))
+		var ignored any
+		if decoder.Decode(&ignored) != nil {
+			body = body[:index]
+			break
+		}
+		body = body[:index] + rest[decoder.InputOffset():]
+	}
+	var value any
+	if json.Unmarshal([]byte(body), &value) != nil {
+		return strings.TrimSpace(body)
+	}
+	var strip func(any) any
+	strip = func(value any) any {
+		switch node := value.(type) {
+		case map[string]any:
+			_, reason := node["failure_reason"]
+			_, detail := node["failure_detail"]
+			_, candidates := node["candidate_count"]
+			_, image := node["image_scheduling"]
+			if reason || detail || candidates || image {
+				for _, key := range []string{"layer", "failure_reason", "failure_detail", "candidate_count", "top_k", "load_skew", "warm_pool_tried", "warm_pool_candidate_count", "excluded_account_count", "image_scheduling"} {
+					delete(node, key)
+				}
+				// The bare failure's error is a scheduler detail string. Preserve a
+				// structured user error if other middleware added diagnostics beside it.
+				if _, scalarError := node["error"].(string); scalarError {
+					delete(node, "error")
+				}
+				if len(node) == 0 {
+					return nil
+				}
+			}
+			delete(node, "openai_account_select_failure")
+			delete(node, "image_scheduling")
+			for key, child := range node {
+				node[key] = strip(child)
+			}
+			return node
+		case []any:
+			for i := range node {
+				node[i] = strip(node[i])
+			}
+			return node
+		default:
+			return value
+		}
+	}
+	value = strip(value)
+	if value == nil {
+		return ""
+	}
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return ""
+	}
+	return string(encoded)
+}
+
 // ToUserErrorRequestDetail 把内部 OpsErrorLogDetail 裁剪为用户安全详情视图。
 func ToUserErrorRequestDetail(e *OpsErrorLogDetail) *UserErrorRequestDetail {
 	if e == nil {
@@ -138,7 +212,7 @@ func ToUserErrorRequestDetail(e *OpsErrorLogDetail) *UserErrorRequestDetail {
 	base := ToUserErrorRequest(&e.OpsErrorLog)
 	return &UserErrorRequestDetail{
 		UserErrorRequest:   *base,
-		ErrorBody:          e.ErrorBody,
+		ErrorBody:          userVisibleOpsErrorBody(e.ErrorBody),
 		UpstreamStatusCode: e.UpstreamStatusCode,
 	}
 }

@@ -17,7 +17,7 @@ import (
 )
 
 // ForwardUpstream 使用 base_url + /v1/messages + 双 header 认证透传上游 Claude 请求
-func (s *AntigravityGatewayService) ForwardUpstream(ctx context.Context, c *gin.Context, account *Account, body []byte) (*ForwardResult, error) {
+func (s *AntigravityGatewayService) ForwardUpstream(ctx context.Context, c *gin.Context, account *Account, body []byte) (forwardResult *ForwardResult, forwardErr error) {
 	beginUpstreamResponseModelObservation(c)
 	startTime := time.Now()
 	sessionID := getSessionID(c)
@@ -77,7 +77,10 @@ func (s *AntigravityGatewayService) ForwardUpstream(ctx context.Context, c *gin.
 	}
 
 	// 发送请求
+	upstreamStart := time.Now()
 	resp, err := s.httpUpstream.Do(req, proxyURL, account.ID, account.Concurrency)
+	firstByteTracker := trackResponseFirstByte(resp, upstreamStart)
+	defer func() { firstByteTracker.applyForwardTiming(forwardResult) }()
 	if err != nil {
 		logger.LegacyPrintf("service.antigravity_gateway", "%s upstream request failed: %v", prefix, err)
 		return nil, fmt.Errorf("upstream request failed: %w", err)
@@ -147,6 +150,7 @@ func (s *AntigravityGatewayService) ForwardUpstream(ctx context.Context, c *gin.
 		Stream:                        claudeReq.Stream,
 		Duration:                      duration,
 		FirstTokenMs:                  firstTokenMs,
+		FirstByteMs:                   firstByteTracker.Value(),
 		ClientDisconnect:              clientDisconnect,
 		UpstreamHeaders:               resp.Header,
 		Usage:                         *usage,
@@ -154,7 +158,13 @@ func (s *AntigravityGatewayService) ForwardUpstream(ctx context.Context, c *gin.
 }
 
 // streamUpstreamResponse 透传上游 SSE 流并提取 Claude usage
-func (s *AntigravityGatewayService) streamUpstreamResponse(c *gin.Context, resp *http.Response, startTime time.Time) *antigravityStreamResult {
+func (s *AntigravityGatewayService) streamUpstreamResponse(c *gin.Context, resp *http.Response, startTime time.Time) (streamResult *antigravityStreamResult) {
+	tracker := streamResponseTiming(resp, startTime)
+	defer func() {
+		if streamResult != nil {
+			streamResult.firstTokenMs, _ = tracker.OutputLatencies()
+		}
+	}()
 	usage := &ClaudeUsage{}
 	var firstTokenMs *int
 
@@ -260,8 +270,7 @@ func (s *AntigravityGatewayService) streamUpstreamResponse(c *gin.Context, resp 
 
 			// 记录首 token 时间
 			if firstTokenMs == nil && len(line) > 0 {
-				ms := int(time.Since(startTime).Milliseconds())
-				firstTokenMs = &ms
+				firstTokenMs, _ = tracker.RecordOutputAt(time.Now())
 			}
 
 			// 尝试从 message_delta 或 message_stop 事件提取 usage

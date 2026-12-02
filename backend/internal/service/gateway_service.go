@@ -939,6 +939,7 @@ type ClaudeUsage struct {
 	CacheCreation5mTokens    int // 5分钟缓存创建token（来自嵌套 cache_creation 对象）
 	CacheCreation1hTokens    int // 1小时缓存创建token（来自嵌套 cache_creation 对象）
 	ImageOutputTokens        int `json:"image_output_tokens,omitempty"`
+	ThinkingTokens           int `json:"thinking_tokens,omitempty"`
 
 	// thinkingTokens 是 usage.output_tokens_details.thinking_tokens（output_tokens 的子集，不另计费），
 	// 只用于转 OpenAI 格式时输出 reasoning_tokens；上游给了才算数（0 也算）。
@@ -949,6 +950,14 @@ type ClaudeUsage struct {
 	cacheCreationInputTokensFromDetails bool
 	promptTotalTokens                   int
 	promptTotalPresent                  bool
+}
+
+// UpstreamUsageMetric records provider-native usage units and their USD conversion.
+type UpstreamUsageMetric struct {
+	Quantity   float64
+	Unit       string
+	USDPerUnit float64
+	Source     string
 }
 
 // ForwardResult 转发结果
@@ -978,16 +987,20 @@ type ForwardResult struct {
 	FirstTokenMs                *int // 首字时间（流式请求）
 	ClientDisconnect            bool // 客户端是否在流式传输过程中断开
 	ReasoningEffort             *string
+	// ReasoningEffortCaptured distinguishes an observed omitted wire effort from a legacy fallback.
+	ReasoningEffortCaptured bool `json:"-"`
 	// RequestedReasoningEffort is the client-requested effort before mapping.
 	RequestedReasoningEffort *string
-	// ServiceTier records the tier requested by the client. OpenAI uses
+	// ServiceTier records the billable tier requested by the client. OpenAI uses
 	// service_tier; Anthropic speed=fast is normalized to "fast". Usage recording
 	// lowers it to UpstreamResponseServiceTier when the upstream reports a
 	// cheaper tier (see ResolveBillingServiceTier).
 	ServiceTier *string
 
 	// 图片生成计费字段（图片生成模型使用）
-	ImageCount int // 生成的图片数量
+	ImageCount      int // 生成的图片数量
+	ImageInputCount int // 输入图片数量（图生图/遮罩等输入元素）
+	FileInputCount  int // 输入文件数量（参考文件输入元素）
 	// ImageEndpoint 标记请求来自专用图片端点（/v1/images/*、图片模型端点）。
 	// 分组 image_count_billing 开关只对这类请求生效，混合的 Responses/Chat/WS
 	// 请求带图片工具时仍按 token 计费。
@@ -1006,6 +1019,10 @@ type ForwardResult struct {
 	// UpstreamPriceMultiplier 是上游按实际请求端点计价相对计费模型价格的倍数（见 VertexUpstreamPriceMultiplier），
 	// 只作用于 token 费用；0 按 1 处理。
 	UpstreamPriceMultiplier float64
+
+	// CreditCost records upstream credit delta for providers billed by credits (Kiro).
+	// UpstreamUsage records the provider-native usage metric persisted with usage logs.
+	UpstreamUsage *UpstreamUsageMetric
 }
 
 // upstreamPriceFactor 返回 UpstreamPriceMultiplier，未设置时为 1。

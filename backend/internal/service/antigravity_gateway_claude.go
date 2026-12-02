@@ -27,7 +27,7 @@ import (
 //	      └─ retryDelay <  7s → 等待后重试 1 次
 //	          ├─ 成功 → 正常返回
 //	          └─ 失败 → 设置模型限流 + 清除粘性绑定 → 切换账号
-func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte, isStickySession bool) (*ForwardResult, error) {
+func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte, isStickySession bool) (forwardResult *ForwardResult, forwardErr error) {
 	beginUpstreamResponseModelObservation(c)
 	// 上游透传账号直接转发，不走 OAuth token 刷新
 	if account.Type == AccountTypeUpstream {
@@ -138,6 +138,14 @@ func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context,
 		return nil, s.writeClaudeError(c, http.StatusBadGateway, "upstream_error", "Upstream request failed after retries")
 	}
 	resp := result.resp
+	firstByteTracker := result.firstByteTracker
+	defer func() {
+		firstByteTracker.applyForwardTiming(forwardResult)
+		if forwardResult != nil && !claudeReq.Stream {
+			forwardResult.FirstTokenMs = nil
+			forwardResult.StreamFirstEventMs = nil
+		}
+	}()
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode >= 400 {
@@ -233,6 +241,7 @@ func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context,
 				if retryResp.StatusCode < 400 {
 					_ = resp.Body.Close()
 					resp = retryResp
+					firstByteTracker = retryResult.firstByteTracker
 					respBody = nil
 					break
 				}
@@ -347,6 +356,7 @@ func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context,
 							if retryResp.StatusCode < 400 {
 								_ = resp.Body.Close()
 								resp = retryResp
+								firstByteTracker = retryResult.firstByteTracker
 								respBody = nil
 							} else {
 								retryBody := s.readUpstreamErrorBody(retryResp)
@@ -487,6 +497,7 @@ func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context,
 		Stream:                        claudeReq.Stream,
 		Duration:                      time.Since(startTime),
 		FirstTokenMs:                  firstTokenMs,
+		FirstByteMs:                   firstByteTracker.Value(),
 		ClientDisconnect:              clientDisconnect,
 	}, nil
 }

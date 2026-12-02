@@ -537,6 +537,7 @@ func (h *GatewayHandler) chatCompletionsErrorResponseWithMetadata(c *gin.Context
 	})
 }
 
+
 // handleCCFailoverExhausted writes a failover-exhausted error in CC format.
 func (h *GatewayHandler) handleCCFailoverExhausted(c *gin.Context, lastErr *service.UpstreamFailoverError, streamStarted bool) {
 	if streamStarted {
@@ -567,5 +568,5 @@ func (h *GatewayHandler) handleCCFailoverExhausted(c *gin.Context, lastErr *serv
 		h.chatCompletionsErrorResponse(c, http.StatusBadGateway, "upstream_error", service.OpenAISilentRefusalClientMessage())
 		return
 	}
-	h.chatCompletionsErrorResponse(c, statusCode, "server_error", "All available accounts exhausted")
+	h.chatCompletionsErrorResponseWithMetadata(c, statusCode, "server_error", "All available accounts exhausted", errorReasonFailoverExhausted, buildFailoverExhaustedMetadata(lastErr))
 }

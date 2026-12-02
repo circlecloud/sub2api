@@ -8,6 +8,16 @@ export interface UsageRequestTypeLike {
 
 const VALID_REQUEST_TYPES = new Set<UsageRequestType>(['unknown', 'sync', 'stream', 'ws_v2', 'cyber', 'live'])
 
+export interface UsageRequestTypeBadgePart {
+  label: string
+  className: string
+}
+
+export interface UsageRequestTypeBadgeParts {
+  primary: UsageRequestTypeBadgePart
+  secondary: UsageRequestTypeBadgePart | null
+}
+
 export const isUsageRequestType = (value: unknown): value is UsageRequestType => {
   return typeof value === 'string' && VALID_REQUEST_TYPES.has(value as UsageRequestType)
 }
@@ -20,6 +30,56 @@ export const resolveUsageRequestType = (value: UsageRequestTypeLike): UsageReque
     return 'ws_v2'
   }
   return value.stream ? 'stream' : 'sync'
+}
+
+const resolveUsageRequestTypePrimaryBadge = (
+  value: UsageRequestTypeLike,
+  t: (key: string) => string,
+): UsageRequestTypeBadgePart => {
+  const requestType = resolveUsageRequestType(value)
+  if (requestType === 'cyber') {
+    return {
+      label: t('usage.cyber'),
+      className: 'bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200',
+    }
+  }
+  if (requestType === 'ws_v2') {
+    return {
+      label: t('usage.ws'),
+      className: 'bg-violet-100 text-violet-800 dark:bg-violet-900 dark:text-violet-200',
+    }
+  }
+  if (requestType === 'stream') {
+    return {
+      label: t('usage.stream'),
+      className: 'bg-blue-100 text-blue-800 dark:bg-blue-900 dark:text-blue-200',
+    }
+  }
+  if (requestType === 'sync') {
+    return {
+      label: t('usage.sync'),
+      className: 'bg-gray-100 text-gray-800 dark:bg-gray-700 dark:text-gray-200',
+    }
+  }
+  return {
+    label: t('usage.unknown'),
+    className: 'bg-amber-100 text-amber-800 dark:bg-amber-900 dark:text-amber-200',
+  }
+}
+
+export const getUsageRequestTypeBadgeParts = (
+  value: UsageRequestTypeLike,
+  t: (key: string) => string,
+): UsageRequestTypeBadgeParts => {
+  return {
+    primary: resolveUsageRequestTypePrimaryBadge(value, t),
+    secondary: resolveUsageImageExecutionSecondaryBadge(value, t),
+  }
+}
+
+export const formatUsageRequestTypeLabel = (value: UsageRequestTypeLike, t: (key: string) => string): string => {
+  const badges = getUsageRequestTypeBadgeParts(value, t)
+  return [badges.primary.label, badges.secondary?.label].filter(Boolean).join(' ')
 }
 
 export const requestTypeToLegacyStream = (requestType?: UsageRequestType | null): boolean | null | undefined => {

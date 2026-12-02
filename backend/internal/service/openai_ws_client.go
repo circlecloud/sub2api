@@ -309,8 +309,9 @@ func (d *coderOpenAIWSClientDialer) SnapshotTransportMetrics() OpenAIWSTransport
 }
 
 type coderOpenAIWSClientConn struct {
-	conn          *coderws.Conn
-	upstreamPings atomic.Int64
+	conn               *coderws.Conn
+	upstreamPings      atomic.Int64
+	messageFirstByteAt time.Time
 }
 
 func (c *coderOpenAIWSClientConn) UpstreamPingCount() int64 {
@@ -340,7 +341,7 @@ func (c *coderOpenAIWSClientConn) ReadMessage(ctx context.Context) ([]byte, erro
 		ctx = context.Background()
 	}
 
-	msgType, payload, err := c.conn.Read(ctx)
+	msgType, payload, err := c.readApplicationMessage(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -359,11 +360,28 @@ func (c *coderOpenAIWSClientConn) ReadFrame(ctx context.Context) (coderws.Messag
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	msgType, payload, err := c.conn.Read(ctx)
+	msgType, payload, err := c.readApplicationMessage(ctx)
 	if err != nil {
 		return coderws.MessageText, nil, err
 	}
 	return msgType, payload, nil
+}
+
+// MessageFirstByteAt belongs to the last ReadFrame/ReadMessage, not a turn.
+// Only the reader may access it, before starting the next read. The pool queues
+// a per-message snapshot; consumers bind that snapshot after response ownership.
+func (c *coderOpenAIWSClientConn) MessageFirstByteAt() time.Time { return c.messageFirstByteAt }
+
+func (c *coderOpenAIWSClientConn) readApplicationMessage(ctx context.Context) (coderws.MessageType, []byte, error) {
+	c.messageFirstByteAt = time.Time{}
+	kind, reader, err := c.conn.Reader(ctx)
+	if err != nil {
+		return kind, nil, err
+	}
+	tracker := NewFirstByteTracker(time.Now())
+	payload, err := io.ReadAll(&firstByteReadCloser{ReadCloser: io.NopCloser(reader), tracker: tracker})
+	c.messageFirstByteAt = tracker.At()
+	return kind, payload, err
 }
 
 func (c *coderOpenAIWSClientConn) WriteFrame(ctx context.Context, msgType coderws.MessageType, payload []byte) error {

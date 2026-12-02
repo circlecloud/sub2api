@@ -90,6 +90,17 @@ type OpenAIWSClientCloseError struct {
 	err        error
 }
 
+// openAIWSTerminationHandledError preserves the original errors.As/Is chain;
+// it only suppresses duplicate client output in the handler.
+type openAIWSTerminationHandledError struct{ error }
+
+func (e *openAIWSTerminationHandledError) Unwrap() error { return e.error }
+
+func OpenAIWSTerminationHandled(err error) bool {
+	var handled *openAIWSTerminationHandledError
+	return errors.As(err, &handled)
+}
+
 type openAIWSIngressTurnError struct {
 	stage           string
 	cause           error

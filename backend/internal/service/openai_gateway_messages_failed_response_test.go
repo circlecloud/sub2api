@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -180,6 +181,57 @@ func TestForwardAsAnthropic_StreamingGenericBareErrorBeforeOutputIsNotHiddenByFa
 	var failoverErr *UpstreamFailoverError
 	require.False(t, errors.As(err, &failoverErr))
 	require.Contains(t, rec.Body.String(), "mixed tools failed")
+}
+
+func TestForwardAsAnthropic_StreamingInterruptedUsagePreservesOutputTiming(t *testing.T) {
+	for _, withOutput := range []bool{false, true} {
+		t.Run(fmt.Sprintf("output=%t", withOutput), func(t *testing.T) {
+			body := []byte(`{"model":"gpt-5.4","max_tokens":32,"messages":[{"role":"user","content":"hello"}],"stream":true}`)
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(body))
+			c.Request.Header.Set("Content-Type", "application/json")
+			chunks := []string{messagesTimingSSE(`{"type":"response.created","response":{"id":"resp_partial","usage":{"input_tokens":10,"output_tokens":2}}}`)}
+			if withOutput {
+				chunks = append(chunks, messagesTimingSSE(`{"type":"response.output_text.delta","output_index":0,"delta":"partial"}`))
+			}
+			readErr := errors.New("upstream read interrupted")
+			reader := &messagesTimingChunkReader{chunks: chunks, beforeChunk: func(index int) {
+				if index > 0 {
+					time.Sleep(20 * time.Millisecond)
+				}
+			}}
+			upstream := &httpUpstreamRecorder{resp: &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(io.MultiReader(reader, errReadCloser{err: readErr})),
+			}}
+			svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
+
+			result, err := svc.ForwardAsAnthropic(context.Background(), c, rawChatCompletionsTestAccount(), body, "", "")
+
+			require.ErrorIs(t, err, readErr)
+			require.NotNil(t, result)
+			require.Equal(t, 10, result.Usage.InputTokens)
+			require.Equal(t, 2, result.Usage.OutputTokens)
+			require.NotNil(t, result.FirstByteMs)
+			if withOutput {
+				require.NotNil(t, result.FirstTokenMs)
+				require.NotNil(t, result.StreamFirstEventMs)
+				require.GreaterOrEqual(t, *result.StreamFirstEventMs, 20)
+				require.Contains(t, []int{0, 1}, *result.FirstTokenMs-*result.FirstByteMs-*result.StreamFirstEventMs)
+				require.Equal(t, int64(*result.FirstTokenMs), c.GetInt64(OpsTimeToFirstTokenMsKey))
+				require.Equal(t, int64(*result.StreamFirstEventMs), c.GetInt64(OpsStreamFirstEventLatencyMsKey))
+			} else {
+				require.Nil(t, result.FirstTokenMs)
+				require.Nil(t, result.StreamFirstEventMs)
+				_, hasFirst := c.Get(OpsTimeToFirstTokenMsKey)
+				_, hasStream := c.Get(OpsStreamFirstEventLatencyMsKey)
+				require.False(t, hasFirst)
+				require.False(t, hasStream)
+			}
+		})
+	}
 }
 
 func TestForwardAsAnthropic_BufferedResponseFailed_Failover(t *testing.T) {

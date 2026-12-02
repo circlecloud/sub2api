@@ -1,13 +1,50 @@
 package service
 
 import (
+	"context"
 	"fmt"
+	coderws "github.com/coder/websocket"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestOpenAIWSApplicationReadCandidatePrecedesCompleteMessage(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := coderws.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		writer, err := conn.Writer(ctx, coderws.MessageText)
+		if err != nil {
+			return
+		}
+		// Exceed the writer buffer to flush a non-final application fragment.
+		_, _ = writer.Write([]byte(`{"type":"response.created","padding":"` + strings.Repeat("a", 8192)))
+		time.Sleep(60 * time.Millisecond)
+		_, _ = writer.Write([]byte(`"}`))
+		_ = writer.Close()
+		<-ctx.Done()
+	}))
+	defer server.Close()
+	conn, _, err := coderws.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	require.NoError(t, err)
+	defer conn.CloseNow()
+	client := &coderOpenAIWSClientConn{conn: conn}
+	_, payload, err := client.ReadFrame(ctx)
+	require.NoError(t, err)
+	require.NotEmpty(t, payload)
+	require.False(t, client.MessageFirstByteAt().IsZero())
+	require.GreaterOrEqual(t, time.Since(client.MessageFirstByteAt()), 40*time.Millisecond)
+	cancel()
+}
 
 func TestCoderOpenAIWSClientDialer_ProxyHTTPClientReuse(t *testing.T) {
 	dialer := newDefaultOpenAIWSClientDialer()
@@ -114,6 +151,7 @@ func TestCoderOpenAIWSClientDialer_ProxyTransportTLSHandshakeTimeout(t *testing.
 func TestCoderOpenAIWSClientConn_DoesNotSupportIdlePingWithoutReader(t *testing.T) {
 	require.False(t, (&coderOpenAIWSClientConn{}).SupportsIdlePingWithoutReader())
 }
+
 func TestCoderOpenAIWSClientDialer_ShadowsocksTransport(t *testing.T) {
 	dialer := newDefaultOpenAIWSClientDialer()
 	impl, ok := dialer.(*coderOpenAIWSClientDialer)

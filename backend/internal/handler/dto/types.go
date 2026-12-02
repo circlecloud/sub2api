@@ -671,22 +671,32 @@ type UsageLog struct {
 
 	InputTokens         int `json:"input_tokens"`
 	OutputTokens        int `json:"output_tokens"`
+	ThinkingTokens      int `json:"thinking_tokens"`
 	CacheCreationTokens int `json:"cache_creation_tokens"`
 	CacheReadTokens     int `json:"cache_read_tokens"`
+	TextInputTokens     int `json:"text_input_tokens"`
+	ImageInputTokens    int `json:"image_input_tokens"`
+	TextOutputTokens    int `json:"text_output_tokens"`
+	ImageOutputTokens   int `json:"image_output_tokens"`
 
 	CacheCreation5mTokens  int `json:"cache_creation_5m_tokens"`
 	CacheCreation1hTokens  int `json:"cache_creation_1h_tokens"`
 	CacheCreation30mTokens int `json:"cache_creation_30m_tokens"`
 	CacheCreation12hTokens int `json:"cache_creation_12h_tokens"`
 
-	InputCost                 float64 `json:"input_cost"`
-	OutputCost                float64 `json:"output_cost"`
-	CacheCreationCost         float64 `json:"cache_creation_cost"`
-	CacheReadCost             float64 `json:"cache_read_cost"`
-	TotalCost                 float64 `json:"total_cost"`
-	ActualCost                float64 `json:"actual_cost"`
-	RateMultiplier            float64 `json:"rate_multiplier"`
-	LongContextBillingApplied bool    `json:"long_context_billing_applied"`
+	InputCost                 float64  `json:"input_cost"`
+	OutputCost                float64  `json:"output_cost"`
+	CacheCreationCost         float64  `json:"cache_creation_cost"`
+	CacheReadCost             float64  `json:"cache_read_cost"`
+	TotalCost                 float64  `json:"total_cost"`
+	ActualCost                float64  `json:"actual_cost"`
+	RateMultiplier            float64  `json:"rate_multiplier"`
+	LongContextBillingApplied bool     `json:"long_context_billing_applied"`
+	UpstreamUsageQuantity     *float64 `json:"upstream_usage_quantity"`
+	UpstreamUsageUnit         *string  `json:"upstream_usage_unit"`
+	UpstreamUsageUSDPerUnit   *float64 `json:"upstream_usage_usd_per_unit"`
+	UpstreamUsageSource       *string  `json:"upstream_usage_source"`
+	ContextUsagePercentage    *float64 `json:"context_usage_percentage,omitempty"`
 
 	BillingType  int8   `json:"billing_type"`
 	RequestType  string `json:"request_type"`
@@ -694,18 +704,24 @@ type UsageLog struct {
 	OpenAIWSMode bool   `json:"openai_ws_mode"`
 	// NativeCompactionV2 is true only for requests positively identified at
 	// runtime as the native OpenAI remote compaction v2 wire.
-	NativeCompactionV2 bool `json:"native_compaction_v2"`
-	DurationMs         *int `json:"duration_ms"`
-	FirstTokenMs       *int `json:"first_token_ms"`
+	NativeCompactionV2      bool `json:"native_compaction_v2"`
+	DurationMs              *int `json:"duration_ms"`
+	FirstTokenMs            *int `json:"first_token_ms"`
+	FirstByteMs             *int `json:"first_byte_ms"`
+	AuthLatencyMs           *int `json:"auth_latency_ms"`
+	RoutingLatencyMs        *int `json:"routing_latency_ms"`
+	GatewayPrepareLatencyMs *int `json:"gateway_prepare_latency_ms"`
+	UpstreamLatencyMs       *int `json:"upstream_latency_ms"`
+	StreamFirstEventMs      *int `json:"stream_first_event_ms"`
 
 	// 图片生成字段
 	ImageCount         int            `json:"image_count"`
+	ImageInputCount    int            `json:"image_input_count"`
+	FileInputCount     int            `json:"file_input_count"`
 	ImageSize          *string        `json:"image_size"`
 	ImageInputSize     *string        `json:"image_input_size"`
 	ImageOutputSize    *string        `json:"image_output_size"`
-	ImageInputTokens   int            `json:"image_input_tokens"`
 	ImageInputCost     float64        `json:"image_input_cost"`
-	ImageOutputTokens  int            `json:"image_output_tokens"`
 	ImageOutputCost    float64        `json:"image_output_cost"`
 	ImageSizeSource    *string        `json:"image_size_source"`
 	ImageSizeBreakdown map[string]int `json:"image_size_breakdown"`
@@ -865,6 +881,7 @@ type ResetQuotaResult struct {
 	NewExpiresAt      time.Time         `json:"new_expires_at"`
 	Note              string            `json:"note"`
 }
+
 type BulkAssignResult struct {
 	SuccessCount  int                     `json:"success_count"`
 	CreatedCount  int                     `json:"created_count"`

@@ -291,6 +291,31 @@ func max(a, b int) int {
 	return b
 }
 
+func TestOpenAIGatewayServiceRecordUsage_PersistsFirstByteMs(t *testing.T) {
+	usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+	billingRepo := &openAIRecordUsageBillingRepoStub{result: &UsageBillingApplyResult{Applied: true}}
+	svc := newOpenAIRecordUsageServiceWithBillingRepoForTest(usageRepo, billingRepo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
+	firstByteMs := 42
+
+	err := svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+		Result: &OpenAIForwardResult{
+			RequestID:   "resp_first_byte",
+			Usage:       OpenAIUsage{},
+			Model:       "gpt-5.1",
+			Duration:    time.Second,
+			FirstByteMs: &firstByteMs,
+		},
+		APIKey:  &APIKey{ID: 1000, Quota: 100, Group: &Group{RateMultiplier: 1}},
+		User:    &User{ID: 2000},
+		Account: &Account{ID: 3000, Type: AccountTypeAPIKey},
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, usageRepo.lastLog)
+	require.NotNil(t, usageRepo.lastLog.FirstByteMs)
+	require.Equal(t, firstByteMs, *usageRepo.lastLog.FirstByteMs)
+}
+
 func TestOpenAIGatewayServiceRecordUsage_ZeroUsageStillWritesUsageLog(t *testing.T) {
 	usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
 	billingRepo := &openAIRecordUsageBillingRepoStub{result: &UsageBillingApplyResult{Applied: true}}
@@ -1745,36 +1770,47 @@ func TestOpenAIGatewayServiceRecordUsage_UsesRequestedModelAndUpstreamModelMetad
 }
 
 func TestOpenAIGatewayServiceRecordUsage_PersistsRequestedReasoningEffort(t *testing.T) {
-	usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
-	userRepo := &openAIRecordUsageUserRepoStub{}
-	subRepo := &openAIRecordUsageSubRepoStub{}
-	svc := newOpenAIRecordUsageServiceForTest(usageRepo, userRepo, subRepo, nil)
-	requested := "max"
-	forwarded := "xhigh"
+	for _, requested := range []string{"max", "auto", ""} {
+		t.Run("requested="+requested, func(t *testing.T) {
+			usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+			userRepo := &openAIRecordUsageUserRepoStub{}
+			subRepo := &openAIRecordUsageSubRepoStub{}
+			svc := newOpenAIRecordUsageServiceForTest(usageRepo, userRepo, subRepo, nil)
+			var requestedEffort *string
+			if requested != "" {
+				requestedEffort = &requested
+			}
+			forwarded := "xhigh"
 
-	err := svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
-		Result: &OpenAIForwardResult{
-			RequestID:                "resp_requested_effort",
-			Model:                    "gpt-5.4",
-			ReasoningEffort:          &forwarded,
-			RequestedReasoningEffort: &requested,
-			Usage: OpenAIUsage{
-				InputTokens:  20,
-				OutputTokens: 10,
-			},
-			Duration: time.Second,
-		},
-		APIKey:  &APIKey{ID: 10},
-		User:    &User{ID: 20},
-		Account: &Account{ID: 30},
-	})
+			err := svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+				Result: &OpenAIForwardResult{
+					RequestID:                "resp_requested_effort",
+					Model:                    "gpt-5.4",
+					ReasoningEffort:          &forwarded,
+					RequestedReasoningEffort: requestedEffort,
+					Usage: OpenAIUsage{
+						InputTokens:  20,
+						OutputTokens: 10,
+					},
+					Duration: time.Second,
+				},
+				APIKey:  &APIKey{ID: 10},
+				User:    &User{ID: 20},
+				Account: &Account{ID: 30},
+			})
 
-	require.NoError(t, err)
-	require.NotNil(t, usageRepo.lastLog)
-	require.NotNil(t, usageRepo.lastLog.ReasoningEffort)
-	require.Equal(t, forwarded, *usageRepo.lastLog.ReasoningEffort)
-	require.NotNil(t, usageRepo.lastLog.RequestedReasoningEffort)
-	require.Equal(t, requested, *usageRepo.lastLog.RequestedReasoningEffort)
+			require.NoError(t, err)
+			require.NotNil(t, usageRepo.lastLog)
+			require.NotNil(t, usageRepo.lastLog.ReasoningEffort)
+			require.Equal(t, forwarded, *usageRepo.lastLog.ReasoningEffort)
+			require.NotNil(t, usageRepo.lastLog.RequestedReasoningEffort)
+			if requested == "" {
+				require.Equal(t, forwarded, *usageRepo.lastLog.RequestedReasoningEffort)
+			} else {
+				require.Equal(t, requested, *usageRepo.lastLog.RequestedReasoningEffort)
+			}
+		})
+	}
 }
 
 func TestOpenAIGatewayServiceRecordUsage_PreservesChannelMappedUpstreamModel(t *testing.T) {

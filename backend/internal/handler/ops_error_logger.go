@@ -439,7 +439,9 @@ func opsErrorLogConfig() (workerCount int, queueSize int) {
 	return workerCount, queueSize
 }
 
-func setOpsRequestContext(c *gin.Context, model string, stream bool) {
+// setOpsRequestMetadata updates Gin's synchronized request metadata without
+// replacing the connection request shared by concurrent WebSocket turn hooks.
+func setOpsRequestMetadata(c *gin.Context, model string, stream bool) {
 	if c == nil {
 		return
 	}
@@ -447,6 +449,14 @@ func setOpsRequestContext(c *gin.Context, model string, stream bool) {
 	captureBillingGroupDisplayModel(c, model)
 	c.Set(opsModelKey, model)
 	c.Set(opsStreamKey, stream)
+}
+
+func setOpsRequestContext(c *gin.Context, model string, stream bool) {
+	if c == nil {
+		return
+	}
+	model = strings.TrimSpace(model)
+	setOpsRequestMetadata(c, model, stream)
 	if c.Request != nil && model != "" {
 		ctx := context.WithValue(c.Request.Context(), ctxkey.Model, model)
 		c.Request = c.Request.WithContext(ctx)
@@ -465,11 +475,17 @@ func setOpsEndpointContext(c *gin.Context, upstreamModel string, requestType int
 	c.Set(opsRequestTypeKey, requestType)
 }
 
+
 func setOpsSelectedAccount(c *gin.Context, accountID int64, platform ...string) {
 	if c == nil || accountID <= 0 {
 		return
 	}
 	service.ClearOpsUpstreamModel(c)
+	service.ClearExcelFinalUpstreamDiagnostic(c)
+	// These observations belong to the selected attempt, including same-account retries.
+	for _, key := range []string{service.OpsFirstByteLatencyMsKey, service.OpsTimeToFirstTokenMsKey, service.OpsStreamFirstEventLatencyMsKey} {
+		c.Set(key, nil)
+	}
 	c.Set(opsAccountIDKey, accountID)
 	if c.Request != nil {
 		ctx := context.WithValue(c.Request.Context(), ctxkey.AccountID, accountID)
@@ -1675,9 +1691,12 @@ func applyOpsLatencyFieldsFromContext(c *gin.Context, entry *service.OpsInsertEr
 	}
 	entry.AuthLatencyMs = getContextLatencyMs(c, service.OpsAuthLatencyMsKey)
 	entry.RoutingLatencyMs = getContextLatencyMs(c, service.OpsRoutingLatencyMsKey)
+	entry.GatewayPrepareLatencyMs = getContextLatencyMs(c, service.OpsGatewayPrepareLatencyMsKey)
 	entry.UpstreamLatencyMs = getContextLatencyMs(c, service.OpsUpstreamLatencyMsKey)
 	entry.ResponseLatencyMs = getContextLatencyMs(c, service.OpsResponseLatencyMsKey)
 	entry.TimeToFirstTokenMs = getContextLatencyMs(c, service.OpsTimeToFirstTokenMsKey)
+	entry.FirstByteLatencyMs = getContextLatencyMs(c, service.OpsFirstByteLatencyMsKey)
+	entry.StreamFirstEventLatencyMs = getContextLatencyMs(c, service.OpsStreamFirstEventLatencyMsKey)
 }
 
 // applyOpsUpstreamFieldsFromContext captures attempt-level upstream context.
@@ -1845,6 +1864,7 @@ func parseOpsErrorResponse(body []byte) parsedOpsError {
 	}
 
 	return parsedOpsError{Message: truncateString(string(body), 1024)}
+
 }
 
 func opsJSONScalarString(value any) string {

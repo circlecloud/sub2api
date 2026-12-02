@@ -30,6 +30,10 @@ const (
 	// OpsSystemLogSkipField keeps an event in the standard logger while
 	// preventing the database-backed Ops system-log sink from indexing it.
 	OpsSystemLogSkipField = "ops_system_log_skip"
+	// OpsSystemLogRawFieldsField contains a list of explicitly approved field
+	// names whose values must remain unchanged in the Ops system-log index.
+	// It is intentionally opt-in and scoped to individual log events.
+	OpsSystemLogRawFieldsField = "ops_system_log_raw_fields"
 )
 
 type Sink interface {

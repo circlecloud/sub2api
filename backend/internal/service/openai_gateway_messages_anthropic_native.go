@@ -101,6 +101,7 @@ func (s *OpenAIGatewayService) forwardAnthropicViaNativeAnthropicEndpoint(
 		proxyURL = account.Proxy.URL()
 	}
 
+	startTime = time.Now()
 	upstreamCtx, releaseUpstreamCtx := detachStreamUpstreamContext(ctx, clientStream)
 	upstreamReq, _, err := s.buildNativeAnthropicUpstreamRequest(upstreamCtx, c, account, body, apiKey, targetURL)
 	releaseUpstreamCtx()
@@ -347,7 +348,14 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 	}
 
 	usage := &ClaudeUsage{}
-	var firstTokenMs *int
+	var firstTokenMs, streamFirstEventMs *int
+	firstByteTracker := streamResponseTiming(resp, startTime)
+	var firstOutputObserver anthropicFirstOutputObserver
+	recordFirstOutput := func(hasOutput bool) {
+		if firstTokenMs == nil && hasOutput {
+			firstTokenMs, streamFirstEventMs = firstByteTracker.RecordOutputAt(time.Now())
+		}
+	}
 	clientDisconnected := false
 	sawTerminalEvent := false
 
@@ -445,45 +453,46 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 				queueBudget.release(len(ev.line))
 			}
 			if !ok {
+				recordFirstOutput(firstOutputObserver.Finish())
 				if !clientDisconnected {
 					flusher.Flush()
 				}
 				if !sawTerminalEvent {
-					return s.nativeAnthropicStreamResult(c, resp, usage, firstTokenMs, clientDisconnected, originalModel, billingModel, upstreamModel, reasoningEffort, startTime),
+					return s.nativeAnthropicStreamResult(c, resp, usage, firstTokenMs, streamFirstEventMs, clientDisconnected, originalModel, billingModel, upstreamModel, reasoningEffort, startTime),
 						fmt.Errorf("stream usage incomplete: missing terminal event")
 				}
-				return s.nativeAnthropicStreamResult(c, resp, usage, firstTokenMs, clientDisconnected, originalModel, billingModel, upstreamModel, reasoningEffort, startTime), nil
+				return s.nativeAnthropicStreamResult(c, resp, usage, firstTokenMs, streamFirstEventMs, clientDisconnected, originalModel, billingModel, upstreamModel, reasoningEffort, startTime), nil
 			}
 			if ev.err != nil {
+				recordFirstOutput(firstOutputObserver.Finish())
 				if sawTerminalEvent {
-					return s.nativeAnthropicStreamResult(c, resp, usage, firstTokenMs, clientDisconnected, originalModel, billingModel, upstreamModel, reasoningEffort, startTime), nil
+					return s.nativeAnthropicStreamResult(c, resp, usage, firstTokenMs, streamFirstEventMs, clientDisconnected, originalModel, billingModel, upstreamModel, reasoningEffort, startTime), nil
 				}
 				if clientDisconnected {
-					return s.nativeAnthropicStreamResult(c, resp, usage, firstTokenMs, clientDisconnected, originalModel, billingModel, upstreamModel, reasoningEffort, startTime),
+					return s.nativeAnthropicStreamResult(c, resp, usage, firstTokenMs, streamFirstEventMs, clientDisconnected, originalModel, billingModel, upstreamModel, reasoningEffort, startTime),
 						fmt.Errorf("stream usage incomplete after disconnect: %w", ev.err)
 				}
 				if errors.Is(ev.err, context.Canceled) || errors.Is(ev.err, context.DeadlineExceeded) {
-					return s.nativeAnthropicStreamResult(c, resp, usage, firstTokenMs, clientDisconnected, originalModel, billingModel, upstreamModel, reasoningEffort, startTime),
+					return s.nativeAnthropicStreamResult(c, resp, usage, firstTokenMs, streamFirstEventMs, clientDisconnected, originalModel, billingModel, upstreamModel, reasoningEffort, startTime),
 						fmt.Errorf("stream usage incomplete: %w", ev.err)
 				}
 				if errors.Is(ev.err, bufio.ErrTooLong) {
 					logger.LegacyPrintf("service.gateway", "[CN Anthropic 直通] SSE line too long: account=%d max_size=%d error=%v", account.ID, maxLineSize, ev.err)
-					return s.nativeAnthropicStreamResult(c, resp, usage, firstTokenMs, clientDisconnected, originalModel, billingModel, upstreamModel, reasoningEffort, startTime), ev.err
+					return s.nativeAnthropicStreamResult(c, resp, usage, firstTokenMs, streamFirstEventMs, clientDisconnected, originalModel, billingModel, upstreamModel, reasoningEffort, startTime), ev.err
 				}
-				return s.nativeAnthropicStreamResult(c, resp, usage, firstTokenMs, clientDisconnected, originalModel, billingModel, upstreamModel, reasoningEffort, startTime),
+				return s.nativeAnthropicStreamResult(c, resp, usage, firstTokenMs, streamFirstEventMs, clientDisconnected, originalModel, billingModel, upstreamModel, reasoningEffort, startTime),
 					fmt.Errorf("stream read error: %w", ev.err)
 			}
 
 			line := ev.line
+			if firstTokenMs == nil {
+				recordFirstOutput(firstOutputObserver.AddLine(line))
+			}
 			if data, ok := extractAnthropicSSEDataLine(line); ok {
 				trimmed := strings.TrimSpace(data)
 				observer.ObserveAnthropic([]byte(trimmed))
 				if anthropicStreamEventIsTerminal("", trimmed) {
 					sawTerminalEvent = true
-				}
-				if firstTokenMs == nil && trimmed != "" && trimmed != "[DONE]" {
-					ms := int(time.Since(startTime).Milliseconds())
-					firstTokenMs = &ms
 				}
 				parseSSEUsagePassthrough(data, usage)
 			} else {
@@ -518,14 +527,14 @@ func (s *OpenAIGatewayService) handleNativeAnthropicStreamingResponse(
 				continue
 			}
 			if clientDisconnected {
-				return s.nativeAnthropicStreamResult(c, resp, usage, firstTokenMs, clientDisconnected, originalModel, billingModel, upstreamModel, reasoningEffort, startTime),
+				return s.nativeAnthropicStreamResult(c, resp, usage, firstTokenMs, streamFirstEventMs, clientDisconnected, originalModel, billingModel, upstreamModel, reasoningEffort, startTime),
 					fmt.Errorf("stream usage incomplete after timeout")
 			}
 			logger.LegacyPrintf("service.gateway", "[CN Anthropic 直通] Stream data interval timeout: account=%d model=%s interval=%s", account.ID, upstreamModel, streamInterval)
 			if s.rateLimitService != nil {
 				s.rateLimitService.HandleStreamTimeout(ctx, account, upstreamModel)
 			}
-			return s.nativeAnthropicStreamResult(c, resp, usage, firstTokenMs, clientDisconnected, originalModel, billingModel, upstreamModel, reasoningEffort, startTime),
+			return s.nativeAnthropicStreamResult(c, resp, usage, firstTokenMs, streamFirstEventMs, clientDisconnected, originalModel, billingModel, upstreamModel, reasoningEffort, startTime),
 				fmt.Errorf("stream data interval timeout")
 
 		case <-keepaliveCh:
@@ -558,7 +567,7 @@ func (s *OpenAIGatewayService) nativeAnthropicStreamResult(
 	c *gin.Context,
 	resp *http.Response,
 	usage *ClaudeUsage,
-	firstTokenMs *int,
+	firstTokenMs, streamFirstEventMs *int,
 	clientDisconnect bool,
 	originalModel string,
 	billingModel string,
@@ -569,6 +578,7 @@ func (s *OpenAIGatewayService) nativeAnthropicStreamResult(
 	if usage == nil {
 		usage = &ClaudeUsage{}
 	}
+	tracker := responseFirstByteTracker(resp, startTime)
 	return &OpenAIForwardResult{
 		RequestID:                     resp.Header.Get("x-request-id"),
 		UpstreamHeaders:               resp.Header,
@@ -583,7 +593,9 @@ func (s *OpenAIGatewayService) nativeAnthropicStreamResult(
 		Stream:                        true,
 		ReasoningEffort:               reasoningEffort,
 		Duration:                      time.Since(startTime),
+		FirstByteMs:                   tracker.Value(),
 		FirstTokenMs:                  firstTokenMs,
+		StreamFirstEventMs:            tracker.StreamEventLatency(),
 		ClientDisconnect:              clientDisconnect,
 	}
 }

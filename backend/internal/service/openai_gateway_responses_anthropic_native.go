@@ -116,6 +116,7 @@ func (s *OpenAIGatewayService) forwardResponsesViaNativeAnthropic(
 		proxyURL = account.Proxy.URL()
 	}
 
+	startTime = time.Now()
 	upstreamCtx, releaseUpstreamCtx := detachStreamUpstreamContext(ctx, reqStream)
 	upstreamReq, forwardedBody, err := s.buildNativeAnthropicUpstreamRequest(upstreamCtx, c, account, anthropicBody, apiKey, targetURL, body)
 	releaseUpstreamCtx()
@@ -350,7 +351,7 @@ func (s *OpenAIGatewayService) handleResponsesStreamingFromNativeAnthropic(
 
 	var usage ClaudeUsage
 	var firstTokenMs *int
-	firstChunk := true
+	firstByteTracker := streamResponseTiming(resp, startTime)
 	clientDisconnected := false
 
 	scanner := bufio.NewScanner(resp.Body)
@@ -363,18 +364,19 @@ func (s *OpenAIGatewayService) handleResponsesStreamingFromNativeAnthropic(
 
 	resultWithUsage := func() *OpenAIForwardResult {
 		return &OpenAIForwardResult{
-			RequestID:        requestID,
-			UpstreamHeaders:  resp.Header,
-			Usage:            claudeUsageToOpenAIUsage(&usage),
-			Model:            originalModel,
-			BillingModel:     billingModel,
-			UpstreamModel:    upstreamModel,
-			UpstreamEndpoint: "/v1/messages",
-			ReasoningEffort:  reasoningEffort,
-			Stream:           true,
-			Duration:         time.Since(startTime),
-			FirstTokenMs:     firstTokenMs,
-			ClientDisconnect: clientDisconnected,
+			RequestID:          requestID,
+			UpstreamHeaders:    resp.Header,
+			Usage:              claudeUsageToOpenAIUsage(&usage),
+			Model:              originalModel,
+			BillingModel:       billingModel,
+			UpstreamModel:      upstreamModel,
+			UpstreamEndpoint:   "/v1/messages",
+			ReasoningEffort:    reasoningEffort,
+			Stream:             true,
+			Duration:           time.Since(startTime),
+			FirstTokenMs:       firstTokenMs,
+			StreamFirstEventMs: firstByteTracker.StreamEventLatency(),
+			ClientDisconnect:   clientDisconnected,
 		}
 	}
 
@@ -408,10 +410,8 @@ func (s *OpenAIGatewayService) handleResponsesStreamingFromNativeAnthropic(
 	// output_tokens 只在末尾 message_delta 携带，提前退出会把整段生成记成 ~1
 	// token，payg 上游照常计费而平台漏记。断连后只采集 usage，避免继续累积转换输出。
 	processAnthropicEvent := func(event *apicompat.AnthropicStreamEvent) {
-		if firstChunk {
-			firstChunk = false
-			ms := int(time.Since(startTime).Milliseconds())
-			firstTokenMs = &ms
+		if firstTokenMs == nil {
+			firstTokenMs, _ = firstByteTracker.RecordOutputAt(time.Now())
 		}
 
 		if event.Type == "message_delta" && event.Usage != nil {
@@ -454,34 +454,35 @@ func (s *OpenAIGatewayService) handleResponsesStreamingFromNativeAnthropic(
 		}
 	}
 
+	var dataLines []string
 	for {
 		line, rerr := pump.next()
 		if rerr != nil {
 			if errors.Is(rerr, errAnthropicNativeStreamIdle) {
 				return onIdle()
 			}
-			logReadErr(rerr)
-			streamStatus.readErr = rerr
-			break
-		}
-		if _, ok := extractOpenAISSEEventLine(line); !ok {
-			continue
-		}
-
-		dataLine, rerr := pump.next()
-		if rerr != nil {
-			if errors.Is(rerr, errAnthropicNativeStreamIdle) {
-				return onIdle()
+			// Preserve terminal usage at clean EOF even without a blank separator,
+			// without treating an incomplete SSE frame as a new timing/output event.
+			if errors.Is(rerr, io.EOF) && len(dataLines) > 0 {
+				var event apicompat.AnthropicStreamEvent
+				if err := json.Unmarshal([]byte(strings.Join(dataLines, "\n")), &event); err == nil && event.Type == "message_delta" && event.Usage != nil {
+					mergeAnthropicUsage(&usage, *event.Usage)
+					syncAnthropicResponsesUsage(state, usage)
+				}
 			}
 			logReadErr(rerr)
 			streamStatus.readErr = rerr
 			break
 		}
-		payload, ok := extractOpenAISSEDataLine(dataLine)
-		if !ok {
+		if data, ok := extractOpenAISSEDataLine(line); ok {
+			dataLines = append(dataLines, data)
 			continue
 		}
-
+		if line != "" {
+			continue
+		}
+		payload := strings.Join(dataLines, "\n")
+		dataLines = nil
 		var event apicompat.AnthropicStreamEvent
 		if err := json.Unmarshal([]byte(payload), &event); err != nil {
 			continue

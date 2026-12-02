@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -189,6 +190,43 @@ func TestOpenAIWSResponseBody(t *testing.T) {
 	wrappedClose := NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "upstream websocket authentication failed", dialErr)
 	require.Equal(t, dialBody, OpenAIWSResponseBody(wrappedClose))
 	require.Nil(t, OpenAIWSResponseBody(errors.New("no response body")))
+}
+
+func TestOpenAIWSClientUpstreamError(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, code, message string
+	}{
+		{"structured", `{"error":{"code":"invalid_model","message":"Model unavailable"}}`, "invalid_model", "Model unavailable"},
+		{"nested", `{"type":"response.failed","response":{"error":{"code":"invalid_model","message":"Model unavailable"}}}`, "invalid_model", "Model unavailable"},
+		{"capacity", `{"type":"error","error":{"code":"server_is_overloaded","message":"At capacity"}}`, "server_error", "At capacity"},
+		{"network_diagnostics", `{"error":{"code":"upstream_error","message":"proxyconnect tcp 10.0.0.1:3128: connection refused"}}`, "upstream_error", ""},
+		{"html", `<html>proxy password=secret</html>`, "", ""},
+		{"unstructured", `{"message":"proxy password=secret"}`, "", ""},
+		{"wrong_types", `{"error":{"code":123,"message":{"password":"secret"}}}`, "", ""},
+		{"secrets", `{"error":{"code":"invalid_model","message":"See https://user:secret@proxy.test/path sk-secret"}}`, "invalid_model", "See [redacted] [redacted]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cause := &openAIWSHandshakeError{Body: []byte(tc.body), Err: errors.New("private transport diagnostics")}
+			s := &OpenAIGatewayService{}
+			mapped := s.mapOpenAIWSPassthroughDialError(cause, http.StatusBadRequest, nil)
+			for _, err := range []error{
+				fmt.Errorf("outer: %w", mapped),
+				wrapOpenAIWSIngressTurnError("read_upstream", mapped, false),
+				&UpstreamFailoverError{StatusCode: http.StatusBadGateway, ResponseBody: []byte(tc.body)},
+			} {
+				code, message := OpenAIWSClientUpstreamError(err)
+				require.Equal(t, tc.code, code)
+				require.Equal(t, tc.message, message)
+			}
+		})
+	}
+	_, safeMessage := OpenAIWSClientUpstreamError(&UpstreamFailoverError{ResponseBody: []byte(`{"error":{"message":"Authorization: Bearer private-token password=private-pass api_key=private-key"}}`)})
+	for _, secret := range []string{"private-token", "private-pass", "private-key"} {
+		require.NotContains(t, safeMessage, secret)
+	}
+	code, message := OpenAIWSClientUpstreamError(fmt.Errorf("dial socks5://user:secret@proxy.test: %w", io.EOF))
+	require.Empty(t, code)
+	require.Empty(t, message)
 }
 
 func TestClassifyOpenAIWSDialError(t *testing.T) {

@@ -60,7 +60,7 @@ func (s *AntigravityGatewayService) ForwardAsChatCompletions(
 	account *Account,
 	body []byte,
 	_ *ParsedRequest,
-) (*ForwardResult, error) {
+) (forwardResult *ForwardResult, forwardErr error) {
 	if err := s.validateAntigravityCompatAccount(c, account); err != nil {
 		return nil, err
 	}
@@ -107,7 +107,7 @@ func (s *AntigravityGatewayService) ForwardAsResponses(
 	account *Account,
 	body []byte,
 	_ *ParsedRequest,
-) (*ForwardResult, error) {
+) (forwardResult *ForwardResult, forwardErr error) {
 	if err := s.validateAntigravityCompatAccount(c, account); err != nil {
 		return nil, err
 	}
@@ -213,7 +213,7 @@ func (s *AntigravityGatewayService) forwardAntigravityCompat(
 	c *gin.Context,
 	account *Account,
 	request antigravityCompatRequest,
-) (*ForwardResult, error) {
+) (forwardResult *ForwardResult, forwardErr error) {
 	beginUpstreamResponseModelObservation(c)
 	call, err := s.prepareAntigravityCompatCall(ctx, c, account, request)
 	if err != nil {
@@ -437,8 +437,11 @@ func (s *AntigravityGatewayService) consumeAntigravityCompatResponse(
 	account *Account,
 	call *antigravityCompatUpstreamCall,
 	resp *http.Response,
-) (*ForwardResult, error) {
+) (forwardResult *ForwardResult, forwardErr error) {
 	defer func() { _ = resp.Body.Close() }()
+	if tracked, ok := resp.Body.(*firstByteReadCloser); ok {
+		defer func() { tracked.tracker.applyForwardTiming(forwardResult) }()
+	}
 	if resp.StatusCode >= http.StatusBadRequest {
 		return nil, s.handleAntigravityCompatHTTPError(ctx, c, account, call, resp)
 	}
@@ -617,7 +620,7 @@ func (s *AntigravityGatewayService) handleChatCompletionsNonStreamingFromAntigra
 	startTime time.Time,
 	originalModel string,
 ) (*antigravityStreamResult, error) {
-	claudeResponse, result, err := s.collectClaudeStreamResponse(c, resp, startTime, originalModel)
+	claudeResponse, result, err := s.collectClaudeStreamResponseWithSignatureMode(c, resp, startTime, originalModel, true, antigravity.SignatureModeCompatibility)
 	if err != nil {
 		return nil, s.mapAntigravityCompatCollectionError(c, err)
 	}
@@ -636,7 +639,7 @@ func (s *AntigravityGatewayService) handleResponsesNonStreamingFromAntigravity(
 	startTime time.Time,
 	originalModel string,
 ) (*antigravityStreamResult, error) {
-	claudeResponse, result, err := s.collectClaudeStreamResponse(c, resp, startTime, originalModel)
+	claudeResponse, result, err := s.collectClaudeStreamResponseWithSignatureMode(c, resp, startTime, originalModel, true, antigravity.SignatureModeCompatibility)
 	if err != nil {
 		return nil, s.mapAntigravityCompatCollectionError(c, err)
 	}

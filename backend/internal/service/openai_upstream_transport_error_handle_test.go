@@ -227,7 +227,8 @@ func TestHandleOpenAIUpstreamTransportError_PersistentEvictsAndFailsOver(t *test
 	// Failover error (handler will switch accounts), not a direct response.
 	var fo *UpstreamFailoverError
 	require.True(t, errors.As(retErr, &fo), "persistent error must return *UpstreamFailoverError")
-	require.Equal(t, http.StatusBadGateway, fo.StatusCode)
+	require.Zero(t, fo.StatusCode)
+	require.Equal(t, http.StatusBadGateway, fo.ClientStatusCode)
 
 	// Persistent → account temporarily unscheduled for ~10min, reason carries cause.
 	require.Len(t, repo.tempUnschedCalls, 1)
@@ -263,7 +264,8 @@ func TestHandleOpenAIUpstreamTransportError_TransientFailsOverWithoutEviction(t 
 
 	var fo *UpstreamFailoverError
 	require.True(t, errors.As(err, &fo), "transient error must return *UpstreamFailoverError")
-	require.Equal(t, http.StatusBadGateway, fo.StatusCode)
+	require.Zero(t, fo.StatusCode)
+	require.Equal(t, http.StatusBadGateway, fo.ClientStatusCode)
 
 	// Transient → do NOT evict.
 	require.Empty(t, repo.tempUnschedCalls)
@@ -381,7 +383,8 @@ func TestForwardAsRawChatCompletions_TransportErrorFailsOver(t *testing.T) {
 	require.Equal(t, proxy.URL(), upstream.proxyURL)
 	var fo *UpstreamFailoverError
 	require.True(t, errors.As(err, &fo), "transport error must trigger account failover")
-	require.Equal(t, http.StatusBadGateway, fo.StatusCode)
+	require.Zero(t, fo.StatusCode)
+	require.Equal(t, http.StatusBadGateway, fo.ClientStatusCode)
 	require.Empty(t, repo.tempUnschedCalls, "plain EOF is transient: fail over but do not evict")
 	require.Equal(t, 0, rec.Body.Len(), "service must not write a hard 502 before handler can fail over")
 

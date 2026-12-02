@@ -89,6 +89,30 @@ func TestRedactText_DefaultPathDoesNotUseExtraCache(t *testing.T) {
 	}
 }
 
+func TestRedactTextExcludingKeys(t *testing.T) {
+	for _, raw := range []string{
+		`{"code":"keep-me","authorization_code":"auth-secret","code_verifier":"verifier-secret","token":"token-secret"}`,
+		`{"code":"keep-me","authorization_code":"auth-secret","code_verifier":"verifier-secret","token":"token-secret",`,
+		`code=keep-me&authorization_code=auth-secret&code_verifier=verifier-secret&token=token-secret`,
+	} {
+		out := RedactTextExcludingKeys(raw, []string{" CODE "}, "token")
+		if !strings.Contains(out, "keep-me") {
+			t.Fatalf("excluded code was redacted: %s", out)
+		}
+		for _, secret := range []string{"auth-secret", "verifier-secret", "token-secret"} {
+			if strings.Contains(out, secret) {
+				t.Fatalf("sensitive value leaked: %s", out)
+			}
+		}
+		if out := RedactText(raw, "token"); strings.Contains(out, "keep-me") {
+			t.Fatalf("default text redaction changed: %s", out)
+		}
+	}
+	if out := RedactJSON([]byte(`{"code":"keep-me"}`)); strings.Contains(out, "keep-me") {
+		t.Fatalf("default JSON redaction changed: %s", out)
+	}
+}
+
 func clearExtraTextPatternCache() {
 	extraTextPatternCache.Range(func(key, value any) bool {
 		extraTextPatternCache.Delete(key)

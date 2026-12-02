@@ -1068,6 +1068,8 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		firstOutputTimeout = s.openAIFirstOutputTimeout(reasoningEffortValue)
 	}
 
+	var attemptTracker *FirstByteTracker
+	defer func() { attemptTracker.applyOpenAITiming(forwardResult) }()
 	httpInvalidEncryptedContentRetryTried := false
 	compactModelFallbackRetried := false
 	agentTaskRecoveryTried := false
@@ -1149,6 +1151,10 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		}
 		if headerGuard != nil {
 			resp.Body = &openAIRequestContextReadCloser{ReadCloser: resp.Body, cleanup: headerGuard.close}
+		}
+		firstByteTracker := trackResponseFirstByte(resp, upstreamStart)
+		if resp.StatusCode < http.StatusBadRequest {
+			attemptTracker = firstByteTracker
 		}
 
 		// Handle error response
@@ -1399,8 +1405,11 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			ReasoningEffort:               reasoningEffort,
 			Stream:                        reqStream,
 			OpenAIWSMode:                  false,
-			Duration:                      time.Since(startTime),
+			ResponseHeaders:               resp.Header.Clone(),
+			Duration:                      time.Since(firstByteTracker.start),
 			FirstTokenMs:                  firstTokenMs,
+			FirstByteMs:                   firstByteTracker.Value(),
+			StreamFirstEventMs:            firstByteTracker.StreamEventLatency(),
 		}
 		if imageCount > 0 {
 			forwardResult.ImageCount = imageCount

@@ -69,3 +69,12 @@ export function getUsageServiceTierLabel(
   if (tier === 'standard') return translate('usage.serviceTierStandard')
   return tier
 }
+
+export function getUsageServiceTierTagLabel(
+  serviceTier: string | null | undefined,
+  translate: (key: string) => string,
+): string | null {
+  const tier = normalizeUsageServiceTier(serviceTier)
+  if (!tier || tier === 'standard') return null
+  return getUsageServiceTierLabel(tier, translate)
+}

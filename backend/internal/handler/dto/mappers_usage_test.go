@@ -8,6 +8,50 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestUsageLogFromService_LatencyDetails(t *testing.T) {
+	t.Parallel()
+	auth, routing, prepare, upstream := 3, 17, 29, 1130
+	zero := 0
+	for _, tt := range []struct {
+		name string
+		log  *service.UsageLog
+	}{
+		{name: "recorded", log: &service.UsageLog{
+			AuthLatencyMs: &auth, RoutingLatencyMs: &routing,
+			GatewayPrepareLatencyMs: &prepare, UpstreamLatencyMs: &upstream,
+		}},
+		{name: "zero", log: &service.UsageLog{
+			AuthLatencyMs: &zero, RoutingLatencyMs: &zero,
+			GatewayPrepareLatencyMs: &zero, UpstreamLatencyMs: &zero,
+		}},
+		{name: "missing", log: &service.UsageLog{}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			for name, mapped := range map[string]any{
+				"user":  UsageLogFromService(tt.log),
+				"admin": UsageLogFromServiceAdmin(tt.log),
+			} {
+				t.Run(name, func(t *testing.T) {
+					encoded, err := json.Marshal(mapped)
+					require.NoError(t, err)
+					var fields map[string]json.RawMessage
+					require.NoError(t, json.Unmarshal(encoded, &fields))
+					for key, expected := range map[string]*int{
+						"auth_latency_ms":            tt.log.AuthLatencyMs,
+						"routing_latency_ms":         tt.log.RoutingLatencyMs,
+						"gateway_prepare_latency_ms": tt.log.GatewayPrepareLatencyMs,
+						"upstream_latency_ms":        tt.log.UpstreamLatencyMs,
+					} {
+						require.Contains(t, fields, key)
+						var actual *int
+						require.NoError(t, json.Unmarshal(fields[key], &actual))
+						require.Equal(t, expected, actual, key)
+					}
+				})
+			}
+		})
+	}
+}
 
 func TestUsageLogFromServiceAdmin_DisplayActualCostSemantics(t *testing.T) {
 	t.Parallel()
@@ -122,6 +166,7 @@ func TestUsageLogFromServiceAdmin_DisplayActualCostSemantics(t *testing.T) {
 		})
 	}
 }
+
 func TestUsageLogFromService_IncludesOpenAIWSMode(t *testing.T) {
 	t.Parallel()
 
@@ -241,6 +286,56 @@ func TestUsageLogFromService_IncludesServiceTierForUserAndAdmin(t *testing.T) {
 	require.InDelta(t, 1.5, *adminDTO.AccountRateMultiplier, 1e-12)
 }
 
+func TestUsageLogFromService_IncludesTokenBreakdownForUserAndAdmin(t *testing.T) {
+	t.Parallel()
+
+	log := &service.UsageLog{
+		RequestID:         "req_img_tokens",
+		Model:             "gpt-image-2",
+		TextInputTokens:   120,
+		ImageInputTokens:  30,
+		TextOutputTokens:  42,
+		ImageOutputTokens: 1756,
+		ThinkingTokens:    88,
+	}
+
+	userDTO := UsageLogFromService(log)
+	adminDTO := UsageLogFromServiceAdmin(log)
+
+	require.Equal(t, 120, userDTO.TextInputTokens)
+	require.Equal(t, 30, userDTO.ImageInputTokens)
+	require.Equal(t, 42, userDTO.TextOutputTokens)
+	require.Equal(t, 1756, userDTO.ImageOutputTokens)
+	require.Equal(t, 88, userDTO.ThinkingTokens)
+	require.Equal(t, 120, adminDTO.TextInputTokens)
+	require.Equal(t, 30, adminDTO.ImageInputTokens)
+	require.Equal(t, 42, adminDTO.TextOutputTokens)
+	require.Equal(t, 1756, adminDTO.ImageOutputTokens)
+	require.Equal(t, 88, adminDTO.ThinkingTokens)
+}
+
+func TestUsageLogFromService_IncludesInputMediaCountsForUserAndAdmin(t *testing.T) {
+	t.Parallel()
+
+	log := &service.UsageLog{
+		RequestID:       "req_input_media_counts",
+		Model:           "gpt-image-2",
+		ImageInputCount: 10,
+		FileInputCount:  3,
+		ImageCount:      2,
+		InputTokens:     123,
+		OutputTokens:    456,
+	}
+
+	userDTO := UsageLogFromService(log)
+	adminDTO := UsageLogFromServiceAdmin(log)
+
+	require.Equal(t, 10, userDTO.ImageInputCount)
+	require.Equal(t, 3, userDTO.FileInputCount)
+	require.Equal(t, 10, adminDTO.ImageInputCount)
+	require.Equal(t, 3, adminDTO.FileInputCount)
+}
+
 func TestUsageLogFromService_UsesRequestedModelAndKeepsUpstreamAdminOnly(t *testing.T) {
 	t.Parallel()
 
@@ -346,6 +441,25 @@ func TestUsageLogFromService_UsersSeeRequestedReasoningEffortOnly(t *testing.T) 
 	require.NoError(t, err)
 	require.Contains(t, string(adminJSON), `"reasoning_effort":"max"`)
 	require.Contains(t, string(adminJSON), `"upstream_reasoning_effort":"xhigh"`)
+
+	requested = "auto"
+	for _, forwarded := range []string{"none", "medium", "auto", ""} {
+		t.Run("auto/"+forwarded, func(t *testing.T) {
+			row := &service.UsageLog{RequestedReasoningEffort: &requested}
+			if forwarded != "" {
+				row.ReasoningEffort = &forwarded
+			}
+			userDTO := UsageLogFromService(row)
+			adminDTO := UsageLogFromServiceAdmin(row)
+			require.Equal(t, &requested, userDTO.ReasoningEffort)
+			require.Equal(t, &requested, adminDTO.ReasoningEffort)
+			if forwarded == "auto" || forwarded == "" {
+				require.Nil(t, adminDTO.UpstreamReasoningEffort)
+			} else {
+				require.Equal(t, &forwarded, adminDTO.UpstreamReasoningEffort)
+			}
+		})
+	}
 }
 
 func TestUsageLogFromService_OmitsUpstreamReasoningEffortWhenUnmapped(t *testing.T) {
@@ -367,6 +481,62 @@ func TestUsageLogFromService_OmitsUpstreamReasoningEffortWhenUnmapped(t *testing
 	adminJSON, err := json.Marshal(adminDTO)
 	require.NoError(t, err)
 	require.NotContains(t, string(adminJSON), "upstream_reasoning_effort")
+
+	for requested, forwarded := range map[string]string{" MAX ": "max", "x-high": "xhigh", " Auto ": "auto"} {
+		log.RequestedReasoningEffort = &requested
+		log.ReasoningEffort = &forwarded
+		require.Nil(t, UsageLogFromServiceAdmin(log).UpstreamReasoningEffort)
+	}
+}
+
+func TestUsageLogFromService_IncludesUpstreamUsageFields(t *testing.T) {
+	t.Parallel()
+
+	quantity := 2.5
+	unit := "kiro_credit"
+	usdPerUnit := 0.04
+	source := "metering_event"
+	log := &service.UsageLog{
+		RequestID:               "req_upstream_usage",
+		Model:                   "claude-sonnet-4-6",
+		UpstreamUsageQuantity:   &quantity,
+		UpstreamUsageUnit:       &unit,
+		UpstreamUsageUSDPerUnit: &usdPerUnit,
+		UpstreamUsageSource:     &source,
+	}
+
+	userDTO := UsageLogFromService(log)
+	adminDTO := UsageLogFromServiceAdmin(log)
+
+	require.NotNil(t, userDTO.UpstreamUsageQuantity)
+	require.InDelta(t, quantity, *userDTO.UpstreamUsageQuantity, 1e-12)
+	require.NotNil(t, userDTO.UpstreamUsageUnit)
+	require.Equal(t, unit, *userDTO.UpstreamUsageUnit)
+	require.NotNil(t, userDTO.UpstreamUsageUSDPerUnit)
+	require.InDelta(t, usdPerUnit, *userDTO.UpstreamUsageUSDPerUnit, 1e-12)
+	require.NotNil(t, userDTO.UpstreamUsageSource)
+	require.Equal(t, source, *userDTO.UpstreamUsageSource)
+	require.NotNil(t, adminDTO.UpstreamUsageQuantity)
+	require.InDelta(t, quantity, *adminDTO.UpstreamUsageQuantity, 1e-12)
+}
+
+func TestUsageLogFromService_IncludesKiroContextUsagePercentage(t *testing.T) {
+	t.Parallel()
+
+	pct := 37.5
+	log := &service.UsageLog{
+		RequestID:              "req_kiro_context_pct",
+		Model:                  "claude-sonnet-4.6",
+		ContextUsagePercentage: &pct,
+	}
+
+	userDTO := UsageLogFromService(log)
+	adminDTO := UsageLogFromServiceAdmin(log)
+
+	require.NotNil(t, userDTO.ContextUsagePercentage)
+	require.InDelta(t, pct, *userDTO.ContextUsagePercentage, 1e-12)
+	require.NotNil(t, adminDTO.ContextUsagePercentage)
+	require.InDelta(t, pct, *adminDTO.ContextUsagePercentage, 1e-12)
 }
 
 func TestUsageLogFromService_FallsBackToLegacyModelWhenRequestedModelMissing(t *testing.T) {

@@ -116,6 +116,16 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	token string,
 	firstClientMessage []byte,
 	hooks *OpenAIWSIngressHooks,
+) error {
+	return s.proxyResponsesWebSocketFromClient(ctx, c, clientConn, account, token, firstClientMessage, hooks, clientConn.Write)
+}
+
+// The writer is explicit to keep downstream write failures deterministic in
+// regression tests without depending on socket reset timing.
+func (s *OpenAIGatewayService) proxyResponsesWebSocketFromClient(
+	ctx context.Context, c *gin.Context, clientConn *coderws.Conn, account *Account,
+	token string, firstClientMessage []byte, hooks *OpenAIWSIngressHooks,
+	writeClientFrame func(context.Context, coderws.MessageType, []byte) error,
 ) (returnErr error) {
 	if s == nil {
 		return errors.New("service is nil")
@@ -198,6 +208,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				firstClientMessage,
 				hooks,
 				wsDecision,
+				writeClientFrame,
 			)
 		case OpenAIWSIngressModeHTTPBridge:
 			forceHTTPBridge = true
@@ -553,7 +564,16 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		defer cancel()
 		message = restoreCodexToolNamesFromContext(c, message)
 		message = rewriteCodexResponseMetadataModelsETag(getOpenAIGroupIDFromContext(c), message)
-		return clientConn.Write(writeCtx, coderws.MessageText, message)
+		eventType := strings.TrimSpace(gjson.GetBytes(message, "type").String())
+		if strings.HasPrefix(eventType, "response.") {
+			message = restoreOpenAIResponsesInstructionsEchoInEvent(c, message)
+		}
+		if eventType == "error" || eventType == "response.failed" {
+			if sanitized, changed := sanitizeOpenAICapacityShedErrorCodeForClient(message); changed {
+				message = sanitized
+			}
+		}
+		return writeClientFrame(writeCtx, coderws.MessageText, message)
 	}
 
 	readClientMessage := func() ([]byte, error) {
@@ -1103,6 +1123,8 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		return lease, nil
 	}
 
+	attemptStartedAt := time.Now()
+	completedTimingResponseIDs := make(map[string]struct{})
 	var rejectedFieldRetryState *openAIResponsesRejectedFieldRetryState
 	responseModelObserver := upstreamResponseModelObserverFromContext(c)
 	if responseModelObserver == nil {
@@ -1145,8 +1167,15 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		}
 
 		responseID := ""
+		defer func() {
+			if responseID != "" {
+				completedTimingResponseIDs[responseID] = struct{}{}
+			}
+		}()
 		usage := OpenAIUsage{}
 		imageCounter := newOpenAIImageOutputCounter()
+		var firstByteAt time.Time
+		var firstByteMs *int
 		var firstTokenMs *int
 		var streamFirstEventMs *int
 		reqStream := openAIWSPayloadBoolFromRaw(payload, "stream", true)
@@ -1156,6 +1185,18 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		turnStoreDisabled := s.isOpenAIWSStoreDisabledInRequestRaw(payload, account)
 		turnHasFunctionCallOutput := openAIWSRawPayloadHasToolCallOutput(payload)
 		eventCount := 0
+		var ignoredErrorDiagnostics []json.RawMessage
+		logIgnoredError := func(reason, eventType, eventResponseID string, body []byte) {
+			if (eventType != "error" && eventType != "response.failed") || len(ignoredErrorDiagnostics) >= 4 {
+				return
+			}
+			detail := openAIWSFailureDetail("response_id_"+reason, body, nil, nil)
+			detail, _ = sjson.Set(detail, "current_response_id", truncateString(redactOpenAIWSDiagnostic(responseID), openAIWSIDValueMaxLen))
+			ignoredErrorDiagnostics = append(ignoredErrorDiagnostics, json.RawMessage(detail))
+			logOpenAIWSModeInfo("ingress_ws_ignored_error account_id=%d turn=%d reason=%s current_response_id=%s event_response_id=%s detail=%s",
+				account.ID, turn, reason, truncateOpenAIWSLogValue(redactOpenAIWSDiagnostic(responseID), openAIWSIDValueMaxLen),
+				truncateOpenAIWSLogValue(redactOpenAIWSDiagnostic(eventResponseID), openAIWSIDValueMaxLen), detail)
+		}
 		tokenEventCount := 0
 		terminalEventCount := 0
 		replayCollector := &openAIWSToolCallReplayCollector{}
@@ -1179,6 +1220,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			upstreamMessage, readErr := lease.ReadMessageWithContextTimeout(ctx, s.openAIWSReadTimeout())
 			if readErr != nil {
 				lease.MarkBroken()
+				if len(ignoredErrorDiagnostics) > 0 {
+					readErr = &openAIWSIgnoredErrorContext{cause: readErr, details: ignoredErrorDiagnostics}
+				}
 				return nil, wrapOpenAIWSIngressTurnError(
 					"read_upstream",
 					fmt.Errorf("read upstream websocket event: %w", readErr),
@@ -1186,7 +1230,28 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				)
 			}
 			eventType, eventResponseID, _ := parseOpenAIWSEventEnvelope(upstreamMessage)
+			if _, old := completedTimingResponseIDs[eventResponseID]; old {
+				logIgnoredError("completed", eventType, eventResponseID, upstreamMessage)
+				continue
+			}
+			if responseID != "" && eventResponseID != "" && responseID != eventResponseID {
+				logIgnoredError("mismatch", eventType, eventResponseID, upstreamMessage)
+				continue
+			}
+			if firstByteMs == nil {
+				if b := lease.MessageFirstByteAt(); !b.IsZero() && !b.Before(turnStart) {
+					firstByteAt = b
+					ms := int(b.Sub(turnStart).Milliseconds())
+					firstByteMs = &ms
+				}
+			}
+			if isOpenAIWSTerminalEvent(eventType) && finishedAt.IsZero() {
+				finishedAt = time.Now()
+			}
 			responseModelObserver.ObserveOpenAI(upstreamMessage, eventType)
+			// Filter only upstream IDE extension lifecycle events. Events generated
+			// by this service are written through writeClientMessage elsewhere and
+			// therefore remain unaffected.
 			if normalized, changed := normalizeCompletedImageGenerationStatus(upstreamMessage); changed {
 				upstreamMessage = normalized
 			}
@@ -1206,6 +1271,10 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					ms := int(firstTokenAt.Sub(turnStart).Milliseconds())
 					if ms >= 0 {
 						firstTokenMs = &ms
+						if !firstByteAt.IsZero() {
+							streamMs := int(firstTokenAt.Sub(firstByteAt).Milliseconds())
+							streamFirstEventMs = &streamMs
+						}
 					}
 				}
 			}
@@ -1403,10 +1472,6 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			if isTerminalEvent {
 				terminalEventCount++
 			}
-			if firstTokenMs == nil && isTokenEvent {
-				ms := int(time.Since(turnStart).Milliseconds())
-				firstTokenMs = &ms
-			}
 			imageCounter.AddSSEData(upstreamMessage)
 			markOpenAIWSFinalUpstreamFailure(c, eventType, upstreamMessage, lease.HandshakeHeaders())
 			if !clientDisconnected {
@@ -1506,7 +1571,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					OpenAIWSMode:                  true,
 					UpstreamTerminalEvent:         terminalEvent,
 					ResponseHeaders:               lease.HandshakeHeaders(),
-					Duration:                      time.Since(turnStart),
+					Duration:                      openAIWSAttemptDuration(turnStart, finishedAt),
 					FirstTokenMs:                  firstTokenMs,
 					FirstByteMs:                   firstByteMs,
 					StreamFirstEventMs:            streamFirstEventMs,
@@ -2125,10 +2190,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			if retryIngressTurn(relayErr, turn, connID) {
 				continue
 			}
+			// Keep the upstream stage and its diagnostic context for final Ops;
+			// callers can still inspect the root cause through errors.Is/As.
 			finalErr := relayErr
-			if unwrapped := errors.Unwrap(relayErr); unwrapped != nil {
-				finalErr = unwrapped
-			}
 			if hooks != nil && hooks.AfterTurn != nil {
 				hooks.AfterTurn(turn, nil, finalErr)
 			}

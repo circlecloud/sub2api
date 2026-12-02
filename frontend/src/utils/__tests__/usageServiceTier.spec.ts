@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { formatUsageServiceTier, getUsageServiceTierLabel, normalizeUsageServiceTier } from '@/utils/usageServiceTier'
 
 describe('usageServiceTier utils', () => {
-  it('normalizes fast/default aliases', () => {
+  it('normalizes legacy and default aliases', () => {
     expect(normalizeUsageServiceTier('fast')).toBe('priority')
     expect(normalizeUsageServiceTier(' default ')).toBe('standard')
     expect(normalizeUsageServiceTier('STANDARD')).toBe('standard')
@@ -61,5 +61,19 @@ describe('usageServiceTier utils', () => {
     expect(getUsageServiceTierLabel('flex', translate)).toBe('Flex')
     expect(getUsageServiceTierLabel(undefined, translate)).toBe('Standard')
     expect(getUsageServiceTierLabel('custom-tier', translate)).toBe('custom-tier')
+  })
+
+  it('returns labels for visible service tier tags', () => {
+    const translate = (key: string) => ({
+      'usage.serviceTierPriority': 'Fast',
+      'usage.serviceTierFlex': 'Flex',
+      'usage.serviceTierStandard': 'Standard',
+    })[key] ?? key
+
+    expect(getUsageServiceTierTagLabel('standard', translate)).toBeNull()
+    expect(getUsageServiceTierTagLabel('priority', translate)).toBe('Fast')
+    expect(getUsageServiceTierTagLabel(' fast ', translate)).toBe('Fast')
+    expect(getUsageServiceTierTagLabel('flex', translate)).toBe('Flex')
+    expect(getUsageServiceTierTagLabel('future-tier', translate)).toBe('future-tier')
   })
 })

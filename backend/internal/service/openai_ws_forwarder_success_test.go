@@ -25,151 +25,179 @@ import (
 
 func TestOpenAIGatewayService_Forward_WSv2_SuccessAndBindSticky(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		eventType string
+		wantToken bool
+	}{
+		{"response.in_progress", false},
+		{"response.output_text.delta", true},
+		{"response.function_call_arguments.delta", true},
+		{"response.output_text.done", true},
+		{"response.function_call_arguments.done", false},
+	} {
+		t.Run(tc.eventType, func(t *testing.T) {
 
-	type receivedPayload struct {
-		Type               string
-		PreviousResponseID string
-		StreamExists       bool
-		Stream             bool
-	}
-	receivedCh := make(chan receivedPayload, 1)
+			type receivedPayload struct {
+				Type               string
+				PreviousResponseID string
+				StreamExists       bool
+				Stream             bool
+			}
+			receivedCh := make(chan receivedPayload, 1)
 
-	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
-	wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := upgrader.Upgrade(w, r, nil)
-		if err != nil {
-			t.Errorf("upgrade websocket failed: %v", err)
-			return
-		}
-		defer func() {
-			_ = conn.Close()
-		}()
+			upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+			wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := upgrader.Upgrade(w, r, nil)
+				if err != nil {
+					t.Errorf("upgrade websocket failed: %v", err)
+					return
+				}
+				defer func() {
+					_ = conn.Close()
+				}()
 
-		var request map[string]any
-		if err := conn.ReadJSON(&request); err != nil {
-			t.Errorf("read ws request failed: %v", err)
-			return
-		}
-		requestJSON := requestToJSONString(request)
-		receivedCh <- receivedPayload{
-			Type:               strings.TrimSpace(gjson.Get(requestJSON, "type").String()),
-			PreviousResponseID: strings.TrimSpace(gjson.Get(requestJSON, "previous_response_id").String()),
-			StreamExists:       gjson.Get(requestJSON, "stream").Exists(),
-			Stream:             gjson.Get(requestJSON, "stream").Bool(),
-		}
+				var request map[string]any
+				if err := conn.ReadJSON(&request); err != nil {
+					t.Errorf("read ws request failed: %v", err)
+					return
+				}
+				requestJSON := requestToJSONString(request)
+				receivedCh <- receivedPayload{
+					Type:               strings.TrimSpace(gjson.Get(requestJSON, "type").String()),
+					PreviousResponseID: strings.TrimSpace(gjson.Get(requestJSON, "previous_response_id").String()),
+					StreamExists:       gjson.Get(requestJSON, "stream").Exists(),
+					Stream:             gjson.Get(requestJSON, "stream").Bool(),
+				}
 
-		if err := conn.WriteJSON(map[string]any{
-			"type": "response.created",
-			"response": map[string]any{
-				"id":    "resp_new_1",
-				"model": "gpt-5.1",
-			},
-		}); err != nil {
-			t.Errorf("write response.created failed: %v", err)
-			return
-		}
-		if err := conn.WriteJSON(map[string]any{
-			"type": "response.completed",
-			"response": map[string]any{
-				"id":    "resp_new_1",
-				"model": "gpt-5.1",
-				"usage": map[string]any{
-					"input_tokens":  12,
-					"output_tokens": 7,
-					"input_tokens_details": map[string]any{
-						"cached_tokens": 3,
+				if err := conn.WriteJSON(map[string]any{
+					"type": "response.created",
+					"response": map[string]any{
+						"id":    "resp_new_1",
+						"model": "gpt-5.1",
 					},
+				}); err != nil {
+					t.Errorf("write response.created failed: %v", err)
+					return
+				}
+				time.Sleep(20 * time.Millisecond)
+				if err := conn.WriteJSON(map[string]any{"type": tc.eventType, "response_id": "resp_new_1", "delta": "", "text": "   ", "arguments": ""}); err != nil {
+					t.Errorf("write token candidate failed: %v", err)
+					return
+				}
+				if err := conn.WriteJSON(map[string]any{
+					"type": "response.completed",
+					"response": map[string]any{
+						"id":    "resp_new_1",
+						"model": "gpt-5.1",
+						"usage": map[string]any{
+							"input_tokens":  12,
+							"output_tokens": 7,
+							"input_tokens_details": map[string]any{
+								"cached_tokens": 3,
+							},
+						},
+					},
+				}); err != nil {
+					t.Errorf("write response.completed failed: %v", err)
+					return
+				}
+			}))
+			defer wsServer.Close()
+
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/openai/v1/responses", nil)
+			c.Request.Header.Set("User-Agent", "unit-test-agent/1.0")
+			groupID := int64(1001)
+			c.Set("api_key", &APIKey{GroupID: &groupID})
+
+			cfg := &config.Config{}
+			cfg.Security.URLAllowlist.Enabled = false
+			cfg.Security.URLAllowlist.AllowInsecureHTTP = true
+			cfg.Gateway.OpenAIWS.Enabled = true
+			cfg.Gateway.OpenAIWS.OAuthEnabled = true
+			cfg.Gateway.OpenAIWS.APIKeyEnabled = true
+			cfg.Gateway.OpenAIWS.ResponsesWebsocketsV2 = true
+			cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 2
+			cfg.Gateway.OpenAIWS.QueueLimitPerConn = 8
+			cfg.Gateway.OpenAIWS.DialTimeoutSeconds = 3
+			cfg.Gateway.OpenAIWS.ReadTimeoutSeconds = 30
+			cfg.Gateway.OpenAIWS.WriteTimeoutSeconds = 10
+			cfg.Gateway.OpenAIWS.StickyResponseIDTTLSeconds = 3600
+
+			upstream := &httpUpstreamRecorder{
+				resp: &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"usage":{"input_tokens":1,"output_tokens":1}}`)),
 				},
-			},
-		}); err != nil {
-			t.Errorf("write response.completed failed: %v", err)
-			return
-		}
-	}))
-	defer wsServer.Close()
+			}
 
-	rec := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(rec)
-	c.Request = httptest.NewRequest(http.MethodPost, "/openai/v1/responses", nil)
-	c.Request.Header.Set("User-Agent", "unit-test-agent/1.0")
-	groupID := int64(1001)
-	c.Set("api_key", &APIKey{GroupID: &groupID})
+			cache := &stubGatewayCache{}
+			svc := &OpenAIGatewayService{
+				cfg:              cfg,
+				httpUpstream:     upstream,
+				cache:            cache,
+				openaiWSResolver: NewOpenAIWSProtocolResolver(cfg),
+				toolCorrector:    NewCodexToolCorrector(),
+			}
 
-	cfg := &config.Config{}
-	cfg.Security.URLAllowlist.Enabled = false
-	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
-	cfg.Gateway.OpenAIWS.Enabled = true
-	cfg.Gateway.OpenAIWS.OAuthEnabled = true
-	cfg.Gateway.OpenAIWS.APIKeyEnabled = true
-	cfg.Gateway.OpenAIWS.ResponsesWebsocketsV2 = true
-	cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 2
-	cfg.Gateway.OpenAIWS.QueueLimitPerConn = 8
-	cfg.Gateway.OpenAIWS.DialTimeoutSeconds = 3
-	cfg.Gateway.OpenAIWS.ReadTimeoutSeconds = 30
-	cfg.Gateway.OpenAIWS.WriteTimeoutSeconds = 10
-	cfg.Gateway.OpenAIWS.StickyResponseIDTTLSeconds = 3600
+			account := &Account{
+				ID:          9,
+				Name:        "openai-ws",
+				Platform:    PlatformOpenAI,
+				Type:        AccountTypeAPIKey,
+				Status:      StatusActive,
+				Schedulable: true,
+				Concurrency: 2,
+				Credentials: map[string]any{
+					"api_key":  "sk-test",
+					"base_url": wsServer.URL,
+				},
+				Extra: map[string]any{
+					"responses_websockets_v2_enabled": true,
+				},
+			}
 
-	upstream := &httpUpstreamRecorder{
-		resp: &http.Response{
-			StatusCode: http.StatusOK,
-			Header:     http.Header{"Content-Type": []string{"application/json"}},
-			Body:       io.NopCloser(strings.NewReader(`{"usage":{"input_tokens":1,"output_tokens":1}}`)),
-		},
+			body := []byte(`{"model":"gpt-5.1","stream":false,"previous_response_id":"resp_prev_1","input":[{"type":"input_text","text":"hello"}]}`)
+			result, err := svc.Forward(context.Background(), c, account, body)
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.Equal(t, 12, result.Usage.InputTokens)
+			require.Equal(t, 7, result.Usage.OutputTokens)
+			require.Equal(t, 3, result.Usage.CacheReadInputTokens)
+			require.Equal(t, "resp_new_1", result.RequestID)
+			require.True(t, result.OpenAIWSMode)
+			if tc.wantToken {
+				require.NotNil(t, result.FirstTokenMs)
+				require.NotNil(t, result.FirstByteMs)
+				require.NotNil(t, result.StreamFirstEventMs)
+				require.GreaterOrEqual(t, *result.StreamFirstEventMs, 15)
+				require.Contains(t, []int{0, 1}, *result.FirstTokenMs-*result.FirstByteMs-*result.StreamFirstEventMs)
+			} else {
+				require.Nil(t, result.FirstTokenMs)
+				require.Nil(t, result.StreamFirstEventMs)
+			}
+			require.False(t, gjson.GetBytes(upstream.lastBody, "model").Exists(), "WSv2 成功时不应回落 HTTP 上游")
+
+			received := <-receivedCh
+			require.Equal(t, "response.create", received.Type)
+			require.Equal(t, "resp_prev_1", received.PreviousResponseID)
+			require.True(t, received.StreamExists, "WS 请求应携带 stream 字段")
+			require.False(t, received.Stream, "应保持客户端 stream=false 的原始语义")
+
+			store := svc.getOpenAIWSStateStore()
+			mappedAccountID, getErr := store.GetResponseAccount(context.Background(), groupID, "resp_new_1")
+			require.NoError(t, getErr)
+			require.Equal(t, account.ID, mappedAccountID)
+			connID, ok := store.GetResponseConn("resp_new_1")
+			require.True(t, ok)
+			require.NotEmpty(t, connID)
+
+			responseBody := rec.Body.Bytes()
+			require.Equal(t, "resp_new_1", gjson.GetBytes(responseBody, "id").String())
+		})
 	}
-
-	cache := &stubGatewayCache{}
-	svc := &OpenAIGatewayService{
-		cfg:              cfg,
-		httpUpstream:     upstream,
-		cache:            cache,
-		openaiWSResolver: NewOpenAIWSProtocolResolver(cfg),
-		toolCorrector:    NewCodexToolCorrector(),
-	}
-
-	account := &Account{
-		ID:          9,
-		Name:        "openai-ws",
-		Platform:    PlatformOpenAI,
-		Type:        AccountTypeAPIKey,
-		Status:      StatusActive,
-		Schedulable: true,
-		Concurrency: 2,
-		Credentials: map[string]any{
-			"api_key":  "sk-test",
-			"base_url": wsServer.URL,
-		},
-		Extra: map[string]any{
-			"responses_websockets_v2_enabled": true,
-		},
-	}
-
-	body := []byte(`{"model":"gpt-5.1","stream":false,"previous_response_id":"resp_prev_1","input":[{"type":"input_text","text":"hello"}]}`)
-	result, err := svc.Forward(context.Background(), c, account, body)
-	require.NoError(t, err)
-	require.NotNil(t, result)
-	require.Equal(t, 12, result.Usage.InputTokens)
-	require.Equal(t, 7, result.Usage.OutputTokens)
-	require.Equal(t, 3, result.Usage.CacheReadInputTokens)
-	require.Equal(t, "resp_new_1", result.RequestID)
-	require.True(t, result.OpenAIWSMode)
-	require.False(t, gjson.GetBytes(upstream.lastBody, "model").Exists(), "WSv2 成功时不应回落 HTTP 上游")
-
-	received := <-receivedCh
-	require.Equal(t, "response.create", received.Type)
-	require.Equal(t, "resp_prev_1", received.PreviousResponseID)
-	require.True(t, received.StreamExists, "WS 请求应携带 stream 字段")
-	require.False(t, received.Stream, "应保持客户端 stream=false 的原始语义")
-
-	store := svc.getOpenAIWSStateStore()
-	mappedAccountID, getErr := store.GetResponseAccount(context.Background(), groupID, "resp_new_1")
-	require.NoError(t, getErr)
-	require.Equal(t, account.ID, mappedAccountID)
-	connID, ok := store.GetResponseConn("resp_new_1")
-	require.True(t, ok)
-	require.NotEmpty(t, connID)
-
-	responseBody := rec.Body.Bytes()
-	require.Equal(t, "resp_new_1", gjson.GetBytes(responseBody, "id").String())
 }
 
 func TestOpenAIGatewayService_Forward_WSv2_UsesPatchedBodyAfterValidationDecode(t *testing.T) {

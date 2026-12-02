@@ -9,10 +9,12 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"regexp"
 	"sort"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/util/logredact"
 	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -719,6 +721,167 @@ func IsOpenAIWSTransportFailure(err error) bool {
 	return isOpenAIWSNetworkTransportError(err, false)
 }
 
+func isOpenAIWSNetworkTransportError(err error, allowDeadline bool) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, errOpenAIWSPassthroughActiveTurnTimeout) || errors.Is(err, errOpenAIWSPreflightPingTimeout) {
+		return true
+	}
+	var closeErr *OpenAIWSClientCloseError
+	if errors.As(err, &closeErr) && closeErr != nil {
+		underlying := closeErr.Unwrap()
+		// Some preflight ping failures are deliberately mapped to the same
+		// client close reason used for continuation-capacity failures. Inspect
+		// the wrapped cause before applying the business-close reason gate.
+		if errors.Is(underlying, errOpenAIWSPreflightPingTimeout) || isOpenAIWSNetworkTransportError(underlying, false) {
+			return true
+		}
+		reason := strings.ToLower(closeErr.Reason())
+		switch {
+		case strings.Contains(reason, "upstream websocket connect timeout"),
+			strings.Contains(reason, "upstream websocket read timeout"):
+			return true
+		case strings.Contains(reason, "upstream websocket proxy failed"):
+			return isOpenAIWSNetworkTransportError(underlying, false)
+		default:
+			return false
+		}
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return allowDeadline
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr != nil {
+		return true
+	}
+	message := strings.ToLower(strings.TrimSpace(err.Error()))
+	for _, marker := range []string{
+		"no such host", "temporary failure in name resolution", "connection refused",
+		"connection reset", "broken pipe", "unexpected eof", "tls", "i/o timeout",
+		"dial tcp", "proxyconnect tcp", "no route to host", "read tcp", "write tcp",
+	} {
+		if strings.Contains(message, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// Ignored response errors are diagnostic context only, never the cause of the
+// current turn's failure. Preserve Unwrap for transport classification.
+type openAIWSIgnoredErrorContext struct {
+	cause   error
+	details []json.RawMessage
+}
+
+func (e *openAIWSIgnoredErrorContext) Error() string { return e.cause.Error() }
+func (e *openAIWSIgnoredErrorContext) Unwrap() error { return e.cause }
+
+func redactOpenAIWSDiagnostic(text string) string {
+	text = openAIWSClientErrorSecretPattern.ReplaceAllString(text, "[redacted]")
+	text = openAIWSDiagnosticCookiePattern.ReplaceAllString(text, "${1}[redacted]")
+	return logredact.RedactText(strings.ToValidUTF8(text, ""), "api_key", "apikey", "token", "authorization", "cookie", "set-cookie")
+}
+
+// openAIWSFailureDetail keeps transport and HTTP status in separate channels.
+// coder/websocket already bounds rejected handshake bodies to 1 KiB; reaching
+// that boundary alone is not proof of truncation.
+func openAIWSFailureDetail(source string, body []byte, headers http.Header, err error) string {
+	const limit = 8192
+	truncated := len(body) > limit
+	if truncated {
+		body = body[:limit]
+	}
+	redact := redactOpenAIWSDiagnostic
+	detail := map[string]any{"source": source, "body": redact(string(body)), "body_truncated": truncated}
+	if source == "protocol_frame" {
+		detail["http_status_kind"] = "protocol_mapping"
+	} else if source == "handshake" {
+		detail["http_status_kind"] = "handshake_response"
+	}
+	if source == "handshake" && len(body) >= 1024 && !truncated {
+		detail["body_may_be_truncated"] = true
+	}
+	if id := headers.Get("x-request-id"); id != "" {
+		detail["upstream_request_id"] = truncateString(redact(id), 256)
+	}
+	if gjson.ValidBytes(body) {
+		_, responseID, _ := parseOpenAIWSEventEnvelope(body)
+		if responseID != "" {
+			detail["response_id"] = truncateString(redact(responseID), 256)
+		}
+	}
+	if err != nil {
+		detail["error"] = truncateString(redact(err.Error()), 1024)
+		if status := coderws.CloseStatus(err); status != -1 {
+			detail["ws_close_code"] = int(status)
+		}
+		var ignored *openAIWSIgnoredErrorContext
+		if errors.As(err, &ignored) && len(ignored.details) > 0 {
+			detail["ignored_response_errors"] = ignored.details
+		}
+	}
+	encoded, _ := json.Marshal(detail)
+	return string(encoded)
+}
+
+// RecordOpenAIWSFinalUpstreamError is only for a final, non-retrying handler
+// branch. Local model/billing/control errors are deliberately not upstream errors.
+func RecordOpenAIWSFinalUpstreamError(c *gin.Context, err error) bool {
+	if c == nil || err == nil || errors.Is(err, context.Canceled) || errors.Is(err, ErrOpenAIWSIngressLeaseLost) || IsOpenAIWSSessionPreemptedError(err) {
+		return false
+	}
+	var headers http.Header
+	status, source := http.StatusBadGateway, ""
+	var dialErr *openAIWSDialError
+	var failoverErr *UpstreamFailoverError
+	var turnErr *openAIWSIngressTurnError
+	var closeErr *OpenAIWSClientCloseError
+	if errors.As(err, &closeErr) && !errors.As(err, &dialErr) && !errors.As(err, &failoverErr) &&
+		!IsOpenAIWSTransportFailure(err) && !errors.Is(err, errOpenAIWSPassthroughFirstOutputTimeout) {
+		return false
+	}
+	switch {
+	case errors.As(err, &dialErr):
+		status, headers, source = dialErr.StatusCode, dialErr.ResponseHeaders, "handshake"
+	case errors.As(err, &failoverErr):
+		// Account-auth also classifies actual upstream access rejection. Local
+		// credential acquisition failures must remain outside upstream Ops.
+		if failoverErr.IsCredentialFailure() && failoverErr.Reason != OpenAIUpstreamAccessStateReason {
+			return false
+		}
+		status, headers, source = failoverErr.StatusCode, failoverErr.ResponseHeaders, "upstream_response"
+	case errors.As(err, &turnErr) && (turnErr.stage == "read_upstream" || turnErr.stage == "write_upstream"):
+		source = turnErr.stage
+	case IsOpenAIWSTransportFailure(err):
+		source = "upstream_transport"
+	default:
+		return false
+	}
+	if status < 400 || status > 599 {
+		status = http.StatusBadGateway
+	}
+	if previous, ok := GetOpsStreamError(c); ok && previous.Turn == c.GetInt(OpsStreamTurnKey) {
+		return true
+	}
+	body := OpenAIWSResponseBody(err)
+	code, message := OpenAIWSClientUpstreamError(err)
+	if code == "" {
+		code = "upstream_websocket_error"
+	}
+	if message == "" {
+		message = "upstream websocket request failed"
+	}
+	SetOpsUpstreamError(c, status, message, openAIWSFailureDetail(source, body, headers, err))
+	MarkOpsStreamFailure(c, "upstream_error", code, message, status)
+	return true
+}
+
 // OpenAIWSResponseBody returns a copy of the bounded upstream handshake body
 // carried by a failover or dial error. It is intended for diagnostics only.
 func OpenAIWSResponseBody(err error) []byte {
@@ -735,6 +898,50 @@ func OpenAIWSResponseBody(err error) []byte {
 	}
 	return nil
 }
+
+// OpenAIWSClientUpstreamError only accepts structured upstream error fields, never
+// transport Error() strings or arbitrary HTTP bodies. Wrappers retain these via Unwrap.
+func OpenAIWSClientUpstreamError(err error) (code, message string) {
+	var failoverErr *UpstreamFailoverError
+	if errors.As(err, &failoverErr) && failoverErr != nil && failoverErr.IsCredentialFailure() {
+		return "", ""
+	}
+	body := OpenAIWSResponseBody(err)
+	if !gjson.ValidBytes(body) {
+		return "", ""
+	}
+	body, _ = sanitizeOpenAICapacityShedErrorCodeForClient(body)
+	for _, path := range []string{"error", "response.error"} {
+		upstream := gjson.GetBytes(body, path)
+		if !upstream.IsObject() {
+			continue
+		}
+		if value := upstream.Get("code"); value.Type == gjson.String {
+			code = strings.TrimSpace(value.String())
+			// Codes are protocol identifiers, not a second free-text channel.
+			if !openAIWSClientErrorCodePattern.MatchString(code) {
+				code = ""
+			}
+		}
+		if value := upstream.Get("message"); value.Type == gjson.String {
+			// Some gateways serialize transport diagnostics as error.message.
+			// Do not promote those internal addresses to a client-visible reason.
+			if !isOpenAIWSNetworkTransportError(errors.New(value.String()), false) {
+				message = openAIWSClientErrorSecretPattern.ReplaceAllString(value.String(), "[redacted]")
+				message = logredact.RedactText(message, "api_key", "apikey", "token", "authorization")
+				message = strings.ToValidUTF8(message, "")
+			}
+		}
+		return code, message
+	}
+	return "", ""
+}
+
+var (
+	openAIWSClientErrorCodePattern   = regexp.MustCompile(`^[a-zA-Z0-9_.-]{1,128}$`)
+	openAIWSClientErrorSecretPattern = regexp.MustCompile(`(?i)(?:[a-z][a-z0-9+.-]*://[^\s"<>]+|bearer\s+[^\s",;]+|sk-[a-z0-9_-]+|eyJ[a-z0-9_-]*\.[a-z0-9_-]+\.[a-z0-9_-]+)`)
+	openAIWSDiagnosticCookiePattern  = regexp.MustCompile(`(?i)(\b(?:set-cookie|cookie)\s*[:=]\s*)[^\r\n"<>]+`)
+)
 
 func isOpenAIWSClientDisconnectError(err error) bool {
 	if err == nil {

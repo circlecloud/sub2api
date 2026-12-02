@@ -37,13 +37,16 @@ var usageLogInsertArgTypes = [...]string{
 	"bigint",      // subscription_id
 	"integer",     // input_tokens
 	"integer",     // output_tokens
+	"integer",     // thinking_tokens
 	"integer",     // cache_creation_tokens
 	"integer",     // cache_read_tokens
 	"integer",     // cache_creation_5m_tokens
 	"integer",     // cache_creation_1h_tokens
+	"integer",     // text_input_tokens
+	"integer",     // image_input_tokens
+	"integer",     // text_output_tokens
 	"integer",     // image_output_tokens
 	"numeric",     // image_output_cost
-	"integer",     // image_input_tokens
 	"numeric",     // image_input_cost
 	"numeric",     // input_cost
 	"numeric",     // output_cost
@@ -59,9 +62,12 @@ var usageLogInsertArgTypes = [...]string{
 	"boolean",     // openai_ws_mode
 	"integer",     // duration_ms
 	"integer",     // first_token_ms
+	"integer",     // first_byte_ms
 	"text",        // user_agent
 	"text",        // ip_address
 	"integer",     // image_count
+	"integer",     // image_input_count
+	"integer",     // file_input_count
 	"text",        // image_size
 	"text",        // image_input_size
 	"text",        // image_output_size
@@ -82,6 +88,15 @@ var usageLogInsertArgTypes = [...]string{
 	"text",        // billing_tier
 	"text",        // billing_mode
 	"numeric",     // account_stats_cost
+	"numeric",     // upstream_usage_quantity
+	"text",        // upstream_usage_unit
+	"numeric",     // upstream_usage_usd_per_unit
+	"text",        // upstream_usage_source
+	"integer",     // auth_latency_ms
+	"integer",     // routing_latency_ms
+	"integer",     // gateway_prepare_latency_ms
+	"integer",     // upstream_latency_ms
+	"integer",     // stream_first_event_ms
 	"text",        // upstream_request_id
 	"text",        // session_id
 	"boolean",     // native_compaction_v2
@@ -240,13 +255,16 @@ func (r *usageLogRepository) createSingle(ctx context.Context, sqlq sqlExecutor,
 			subscription_id,
 			input_tokens,
 			output_tokens,
+			thinking_tokens,
 			cache_creation_tokens,
 			cache_read_tokens,
 			cache_creation_5m_tokens,
 			cache_creation_1h_tokens,
+			text_input_tokens,
+			image_input_tokens,
+			text_output_tokens,
 			image_output_tokens,
 			image_output_cost,
-			image_input_tokens,
 			image_input_cost,
 			input_cost,
 			output_cost,
@@ -262,9 +280,12 @@ func (r *usageLogRepository) createSingle(ctx context.Context, sqlq sqlExecutor,
 			openai_ws_mode,
 			duration_ms,
 			first_token_ms,
+			first_byte_ms,
 			user_agent,
 			ip_address,
 			image_count,
+			image_input_count,
+			file_input_count,
 			image_size,
 			image_input_size,
 			image_output_size,
@@ -285,6 +306,15 @@ func (r *usageLogRepository) createSingle(ctx context.Context, sqlq sqlExecutor,
 			billing_tier,
 			billing_mode,
 			account_stats_cost,
+			upstream_usage_quantity,
+			upstream_usage_unit,
+			upstream_usage_usd_per_unit,
+			upstream_usage_source,
+			auth_latency_ms,
+			routing_latency_ms,
+			gateway_prepare_latency_ms,
+			upstream_latency_ms,
+			stream_first_event_ms,
 			upstream_request_id,
 			session_id,
 			native_compaction_v2,
@@ -293,11 +323,14 @@ func (r *usageLogRepository) createSingle(ctx context.Context, sqlq sqlExecutor,
 			created_at
 		) VALUES (
 			$1, $2, $3, $4, $5, $6, $7, $8, $9,
-			$10, $11,
-			$12, $13, $14, $15,
-			$16, $17, $18, $19,
-			$20, $21, $22, $23, $24, $25,
-			$26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63, $64
+			$10, $11, $12, $13, $14, $15, $16, $17, $18,
+			$19, $20, $21, $22, $23, $24, $25, $26, $27,
+			$28, $29, $30, $31, $32, $33, $34, $35, $36,
+			$37, $38, $39, $40, $41, $42, $43, $44, $45,
+			$46, $47, $48, $49, $50, $51, $52, $53, $54,
+			$55, $56, $57, $58, $59, $60, $61, $62, $63,
+			$64, $65, $66, $67, $68, $69, $70, $71, $72,
+			$73, $74, $75, $76, $77, $78, $79, $80
 		)
 		ON CONFLICT (request_id, api_key_id) DO NOTHING
 		RETURNING id, created_at
@@ -702,13 +735,16 @@ func buildUsageLogBatchInsertQuery(keys []string, preparedByKey map[string]usage
 			subscription_id,
 			input_tokens,
 			output_tokens,
+			thinking_tokens,
 			cache_creation_tokens,
 			cache_read_tokens,
 			cache_creation_5m_tokens,
 			cache_creation_1h_tokens,
+			text_input_tokens,
+			image_input_tokens,
+			text_output_tokens,
 			image_output_tokens,
 			image_output_cost,
-			image_input_tokens,
 			image_input_cost,
 			input_cost,
 			output_cost,
@@ -724,9 +760,12 @@ func buildUsageLogBatchInsertQuery(keys []string, preparedByKey map[string]usage
 			openai_ws_mode,
 			duration_ms,
 			first_token_ms,
+			first_byte_ms,
 			user_agent,
 			ip_address,
 			image_count,
+			image_input_count,
+			file_input_count,
 			image_size,
 			image_input_size,
 			image_output_size,
@@ -747,6 +786,15 @@ func buildUsageLogBatchInsertQuery(keys []string, preparedByKey map[string]usage
 			billing_tier,
 			billing_mode,
 			account_stats_cost,
+			upstream_usage_quantity,
+			upstream_usage_unit,
+			upstream_usage_usd_per_unit,
+			upstream_usage_source,
+			auth_latency_ms,
+			routing_latency_ms,
+			gateway_prepare_latency_ms,
+			upstream_latency_ms,
+			stream_first_event_ms,
 			upstream_request_id,
 			session_id,
 			native_compaction_v2,
@@ -755,9 +803,8 @@ func buildUsageLogBatchInsertQuery(keys []string, preparedByKey map[string]usage
 			created_at
 		) AS (VALUES `)
 
-	// Each batch row prepends the synthetic input_index before the 60
-	// usage-log column values.
-	args := make([]any, 0, len(keys)*61)
+	// Each batch row prepends the synthetic input_index before the usage-log column values.
+	args := make([]any, 0, len(keys)*(1+len(usageLogInsertArgTypes)))
 	argPos := 1
 	for idx, key := range keys {
 		if idx > 0 {
@@ -799,13 +846,16 @@ func buildUsageLogBatchInsertQuery(keys []string, preparedByKey map[string]usage
 				subscription_id,
 				input_tokens,
 				output_tokens,
+				thinking_tokens,
 				cache_creation_tokens,
 				cache_read_tokens,
 				cache_creation_5m_tokens,
 				cache_creation_1h_tokens,
+				text_input_tokens,
+				image_input_tokens,
+				text_output_tokens,
 				image_output_tokens,
 				image_output_cost,
-				image_input_tokens,
 				image_input_cost,
 				input_cost,
 				output_cost,
@@ -821,9 +871,12 @@ func buildUsageLogBatchInsertQuery(keys []string, preparedByKey map[string]usage
 				openai_ws_mode,
 				duration_ms,
 				first_token_ms,
+				first_byte_ms,
 				user_agent,
 				ip_address,
 				image_count,
+				image_input_count,
+				file_input_count,
 				image_size,
 				image_input_size,
 				image_output_size,
@@ -844,6 +897,15 @@ func buildUsageLogBatchInsertQuery(keys []string, preparedByKey map[string]usage
 				billing_tier,
 				billing_mode,
 				account_stats_cost,
+				upstream_usage_quantity,
+				upstream_usage_unit,
+				upstream_usage_usd_per_unit,
+				upstream_usage_source,
+				auth_latency_ms,
+				routing_latency_ms,
+				gateway_prepare_latency_ms,
+				upstream_latency_ms,
+				stream_first_event_ms,
 				upstream_request_id,
 				session_id,
 				native_compaction_v2,
@@ -865,13 +927,16 @@ func buildUsageLogBatchInsertQuery(keys []string, preparedByKey map[string]usage
 				subscription_id,
 				input_tokens,
 				output_tokens,
+				thinking_tokens,
 				cache_creation_tokens,
 				cache_read_tokens,
 				cache_creation_5m_tokens,
 				cache_creation_1h_tokens,
+				text_input_tokens,
+				image_input_tokens,
+				text_output_tokens,
 				image_output_tokens,
 				image_output_cost,
-				image_input_tokens,
 				image_input_cost,
 				input_cost,
 				output_cost,
@@ -887,9 +952,12 @@ func buildUsageLogBatchInsertQuery(keys []string, preparedByKey map[string]usage
 				openai_ws_mode,
 				duration_ms,
 				first_token_ms,
+				first_byte_ms,
 				user_agent,
 				ip_address,
 				image_count,
+				image_input_count,
+				file_input_count,
 				image_size,
 				image_input_size,
 				image_output_size,
@@ -910,6 +978,15 @@ func buildUsageLogBatchInsertQuery(keys []string, preparedByKey map[string]usage
 				billing_tier,
 				billing_mode,
 				account_stats_cost,
+				upstream_usage_quantity,
+				upstream_usage_unit,
+				upstream_usage_usd_per_unit,
+				upstream_usage_source,
+				auth_latency_ms,
+				routing_latency_ms,
+				gateway_prepare_latency_ms,
+				upstream_latency_ms,
+				stream_first_event_ms,
 				upstream_request_id,
 				session_id,
 				native_compaction_v2,
@@ -971,13 +1048,16 @@ func buildUsageLogBestEffortInsertQuery(preparedList []usageLogInsertPrepared) (
 			subscription_id,
 			input_tokens,
 			output_tokens,
+			thinking_tokens,
 			cache_creation_tokens,
 			cache_read_tokens,
 			cache_creation_5m_tokens,
 			cache_creation_1h_tokens,
+			text_input_tokens,
+			image_input_tokens,
+			text_output_tokens,
 			image_output_tokens,
 			image_output_cost,
-			image_input_tokens,
 			image_input_cost,
 			input_cost,
 			output_cost,
@@ -993,9 +1073,12 @@ func buildUsageLogBestEffortInsertQuery(preparedList []usageLogInsertPrepared) (
 			openai_ws_mode,
 			duration_ms,
 			first_token_ms,
+			first_byte_ms,
 			user_agent,
 			ip_address,
 			image_count,
+			image_input_count,
+			file_input_count,
 			image_size,
 			image_input_size,
 			image_output_size,
@@ -1016,6 +1099,15 @@ func buildUsageLogBestEffortInsertQuery(preparedList []usageLogInsertPrepared) (
 			billing_tier,
 			billing_mode,
 			account_stats_cost,
+			upstream_usage_quantity,
+			upstream_usage_unit,
+			upstream_usage_usd_per_unit,
+			upstream_usage_source,
+			auth_latency_ms,
+			routing_latency_ms,
+			gateway_prepare_latency_ms,
+			upstream_latency_ms,
+			stream_first_event_ms,
 			upstream_request_id,
 			session_id,
 			native_compaction_v2,
@@ -1024,7 +1116,7 @@ func buildUsageLogBestEffortInsertQuery(preparedList []usageLogInsertPrepared) (
 			created_at
 		) AS (VALUES `)
 
-	args := make([]any, 0, len(preparedList)*60)
+	args := make([]any, 0, len(preparedList)*len(usageLogInsertArgTypes))
 	argPos := 1
 	for idx, prepared := range preparedList {
 		if idx > 0 {
@@ -1063,13 +1155,16 @@ func buildUsageLogBestEffortInsertQuery(preparedList []usageLogInsertPrepared) (
 			subscription_id,
 			input_tokens,
 			output_tokens,
+			thinking_tokens,
 			cache_creation_tokens,
 			cache_read_tokens,
 			cache_creation_5m_tokens,
 			cache_creation_1h_tokens,
+			text_input_tokens,
+			image_input_tokens,
+			text_output_tokens,
 			image_output_tokens,
 			image_output_cost,
-			image_input_tokens,
 			image_input_cost,
 			input_cost,
 			output_cost,
@@ -1085,9 +1180,12 @@ func buildUsageLogBestEffortInsertQuery(preparedList []usageLogInsertPrepared) (
 			openai_ws_mode,
 			duration_ms,
 			first_token_ms,
+			first_byte_ms,
 			user_agent,
 			ip_address,
 			image_count,
+			image_input_count,
+			file_input_count,
 			image_size,
 			image_input_size,
 			image_output_size,
@@ -1108,6 +1206,15 @@ func buildUsageLogBestEffortInsertQuery(preparedList []usageLogInsertPrepared) (
 			billing_tier,
 			billing_mode,
 			account_stats_cost,
+			upstream_usage_quantity,
+			upstream_usage_unit,
+			upstream_usage_usd_per_unit,
+			upstream_usage_source,
+			auth_latency_ms,
+			routing_latency_ms,
+			gateway_prepare_latency_ms,
+			upstream_latency_ms,
+			stream_first_event_ms,
 			upstream_request_id,
 			session_id,
 			native_compaction_v2,
@@ -1129,13 +1236,16 @@ func buildUsageLogBestEffortInsertQuery(preparedList []usageLogInsertPrepared) (
 			subscription_id,
 			input_tokens,
 			output_tokens,
+			thinking_tokens,
 			cache_creation_tokens,
 			cache_read_tokens,
 			cache_creation_5m_tokens,
 			cache_creation_1h_tokens,
+			text_input_tokens,
+			image_input_tokens,
+			text_output_tokens,
 			image_output_tokens,
 			image_output_cost,
-			image_input_tokens,
 			image_input_cost,
 			input_cost,
 			output_cost,
@@ -1151,9 +1261,12 @@ func buildUsageLogBestEffortInsertQuery(preparedList []usageLogInsertPrepared) (
 			openai_ws_mode,
 			duration_ms,
 			first_token_ms,
+			first_byte_ms,
 			user_agent,
 			ip_address,
 			image_count,
+			image_input_count,
+			file_input_count,
 			image_size,
 			image_input_size,
 			image_output_size,
@@ -1174,6 +1287,15 @@ func buildUsageLogBestEffortInsertQuery(preparedList []usageLogInsertPrepared) (
 			billing_tier,
 			billing_mode,
 			account_stats_cost,
+			upstream_usage_quantity,
+			upstream_usage_unit,
+			upstream_usage_usd_per_unit,
+			upstream_usage_source,
+			auth_latency_ms,
+			routing_latency_ms,
+			gateway_prepare_latency_ms,
+			upstream_latency_ms,
+			stream_first_event_ms,
 			upstream_request_id,
 			session_id,
 			native_compaction_v2,
@@ -1203,13 +1325,16 @@ func execUsageLogInsertNoResult(ctx context.Context, sqlq sqlExecutor, prepared 
 			subscription_id,
 			input_tokens,
 			output_tokens,
+			thinking_tokens,
 			cache_creation_tokens,
 			cache_read_tokens,
 			cache_creation_5m_tokens,
 			cache_creation_1h_tokens,
+			text_input_tokens,
+			image_input_tokens,
+			text_output_tokens,
 			image_output_tokens,
 			image_output_cost,
-			image_input_tokens,
 			image_input_cost,
 			input_cost,
 			output_cost,
@@ -1225,9 +1350,12 @@ func execUsageLogInsertNoResult(ctx context.Context, sqlq sqlExecutor, prepared 
 			openai_ws_mode,
 			duration_ms,
 			first_token_ms,
+			first_byte_ms,
 			user_agent,
 			ip_address,
 			image_count,
+			image_input_count,
+			file_input_count,
 			image_size,
 			image_input_size,
 			image_output_size,
@@ -1248,6 +1376,15 @@ func execUsageLogInsertNoResult(ctx context.Context, sqlq sqlExecutor, prepared 
 			billing_tier,
 			billing_mode,
 			account_stats_cost,
+			upstream_usage_quantity,
+			upstream_usage_unit,
+			upstream_usage_usd_per_unit,
+			upstream_usage_source,
+			auth_latency_ms,
+			routing_latency_ms,
+			gateway_prepare_latency_ms,
+			upstream_latency_ms,
+			stream_first_event_ms,
 			upstream_request_id,
 			session_id,
 			native_compaction_v2,
@@ -1256,11 +1393,14 @@ func execUsageLogInsertNoResult(ctx context.Context, sqlq sqlExecutor, prepared 
 			created_at
 		) VALUES (
 			$1, $2, $3, $4, $5, $6, $7, $8, $9,
-			$10, $11,
-			$12, $13, $14, $15,
-			$16, $17, $18, $19,
-			$20, $21, $22, $23, $24, $25,
-			$26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63, $64
+			$10, $11, $12, $13, $14, $15, $16, $17, $18,
+			$19, $20, $21, $22, $23, $24, $25, $26, $27,
+			$28, $29, $30, $31, $32, $33, $34, $35, $36,
+			$37, $38, $39, $40, $41, $42, $43, $44, $45,
+			$46, $47, $48, $49, $50, $51, $52, $53, $54,
+			$55, $56, $57, $58, $59, $60, $61, $62, $63,
+			$64, $65, $66, $67, $68, $69, $70, $71, $72,
+			$73, $74, $75, $76, $77, $78, $79, $80
 		)
 		ON CONFLICT (request_id, api_key_id) DO NOTHING
 	`, prepared.args...)
@@ -1284,6 +1424,13 @@ func prepareUsageLogInsert(log *service.UsageLog) usageLogInsertPrepared {
 	subscriptionID := nullInt64(log.SubscriptionID)
 	duration := nullInt(log.DurationMs)
 	firstToken := nullInt(log.FirstTokenMs)
+	firstByte := nullInt(log.FirstByteMs)
+	authLatency := nullInt(log.AuthLatencyMs)
+	routingLatency := nullInt(log.RoutingLatencyMs)
+	gatewayPrepareLatency := nullInt(log.GatewayPrepareLatencyMs)
+	upstreamLatency := nullInt(log.UpstreamLatencyMs)
+	streamFirstEvent := nullInt(log.StreamFirstEventMs)
+	upstreamRequestID := nullString(log.UpstreamRequestID)
 	userAgent := nullString(log.UserAgent)
 	ipAddress := nullString(log.IPAddress)
 	imageSize := nullString(log.ImageSize)
@@ -1302,7 +1449,20 @@ func prepareUsageLogInsert(log *service.UsageLog) usageLogInsertPrepared {
 	modelMappingChain := nullString(log.ModelMappingChain)
 	billingTier := nullString(log.BillingTier)
 	billingMode := nullString(log.BillingMode)
-	upstreamRequestID := nullString(log.UpstreamRequestID)
+	accountStatsCost := sql.NullFloat64{}
+	if log.AccountStatsCost != nil {
+		accountStatsCost = sql.NullFloat64{Float64: *log.AccountStatsCost, Valid: true}
+	}
+	upstreamUsageQuantity := sql.NullFloat64{}
+	if log.UpstreamUsageQuantity != nil {
+		upstreamUsageQuantity = sql.NullFloat64{Float64: *log.UpstreamUsageQuantity, Valid: true}
+	}
+	upstreamUsageUnit := nullString(log.UpstreamUsageUnit)
+	upstreamUsageUSDPerUnit := sql.NullFloat64{}
+	if log.UpstreamUsageUSDPerUnit != nil {
+		upstreamUsageUSDPerUnit = sql.NullFloat64{Float64: *log.UpstreamUsageUSDPerUnit, Valid: true}
+	}
+	upstreamUsageSource := nullString(log.UpstreamUsageSource)
 	sessionID := nullString(log.SessionID)
 	requestedModel := strings.TrimSpace(log.RequestedModel)
 	if requestedModel == "" {
@@ -1336,13 +1496,16 @@ func prepareUsageLogInsert(log *service.UsageLog) usageLogInsertPrepared {
 			subscriptionID,
 			log.InputTokens,
 			log.OutputTokens,
+			log.ThinkingTokens,
 			log.CacheCreationTokens,
 			log.CacheReadTokens,
 			log.CacheCreation5mTokens,
 			log.CacheCreation1hTokens,
+			log.TextInputTokens,
+			log.ImageInputTokens,
+			log.TextOutputTokens,
 			log.ImageOutputTokens,
 			log.ImageOutputCost,
-			log.ImageInputTokens,
 			log.ImageInputCost,
 			log.InputCost,
 			log.OutputCost,
@@ -1358,9 +1521,12 @@ func prepareUsageLogInsert(log *service.UsageLog) usageLogInsertPrepared {
 			log.OpenAIWSMode,
 			duration,
 			firstToken,
+			firstByte,
 			userAgent,
 			ipAddress,
 			log.ImageCount,
+			log.ImageInputCount,
+			log.FileInputCount,
 			imageSize,
 			imageInputSize,
 			imageOutputSize,
@@ -1380,9 +1546,19 @@ func prepareUsageLogInsert(log *service.UsageLog) usageLogInsertPrepared {
 			modelMappingChain,
 			billingTier,
 			billingMode,
-			log.AccountStatsCost, // account_stats_cost
-			upstreamRequestID,    // upstream_request_id
-			sessionID,            // session_id
+			accountStatsCost,
+			upstreamUsageQuantity,
+			upstreamUsageUnit,
+			upstreamUsageUSDPerUnit,
+			upstreamUsageSource,
+			authLatency,
+			routingLatency,
+			gatewayPrepareLatency,
+			upstreamLatency,
+			streamFirstEvent,
+			upstreamRequestID,
+			contextUsagePercentage,
+			sessionID,
 			log.NativeCompactionV2,
 			log.CacheCreation30mTokens,
 			log.CacheCreation12hTokens,

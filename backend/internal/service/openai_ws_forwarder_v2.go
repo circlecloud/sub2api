@@ -41,6 +41,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	if s == nil || account == nil {
 		return nil, wrapOpenAIWSFallback("invalid_state", errors.New("service or account is nil"))
 	}
+	startTime = time.Now() // Each actual WS attempt excludes prior sends and backoff.
 	responseModelObserver := &upstreamResponseModelObserver{}
 
 	wsHost := "-"
@@ -366,6 +367,10 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	usage := &OpenAIUsage{}
 	imageCounter := newOpenAIImageOutputCounter()
 	var firstTokenMs *int
+	var firstByteMs, streamFirstEventMs *int
+	var firstByteAt time.Time
+	var finishedAt time.Time
+	receivedTokenEvent := false
 	responseID := ""
 	var finalResponse []byte
 	wroteDownstream := false
@@ -431,8 +436,10 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 			OpenAIWSMode:                  true,
 			UpstreamTerminalEvent:         upstreamTerminalEvent,
 			ResponseHeaders:               lease.HandshakeHeaders(),
-			Duration:                      time.Since(startTime),
+			Duration:                      openAIWSAttemptDuration(startTime, finishedAt),
 			FirstTokenMs:                  firstTokenMs,
+			FirstByteMs:                   firstByteMs,
+			StreamFirstEventMs:            streamFirstEventMs,
 			ClientDisconnect:              clientDisconnected,
 		}
 	}
@@ -612,6 +619,16 @@ readLoop:
 		}
 
 		eventType, eventResponseID, responseField := parseOpenAIWSEventEnvelope(message)
+		if responseID != "" && eventResponseID != "" && responseID != eventResponseID {
+			continue
+		}
+		if firstByteMs == nil {
+			if b := lease.MessageFirstByteAt(); !b.IsZero() && !b.Before(startTime) {
+				firstByteAt = b
+				ms := int(b.Sub(startTime).Milliseconds())
+				firstByteMs = &ms
+			}
+		}
 		if eventType == "" {
 			continue
 		}
@@ -626,7 +643,16 @@ readLoop:
 			responseID = eventResponseID
 		}
 
+		// Both latency segments end at the first token event.
+		if firstTokenMs == nil && isOpenAIWSTokenEvent(eventType) {
+			at := time.Now()
+			ms := int(at.Sub(startTime).Milliseconds())
 			firstTokenMs = &ms
+			if !firstByteAt.IsZero() {
+				streamMs := int(at.Sub(firstByteAt).Milliseconds())
+				streamFirstEventMs = &streamMs
+			}
+		}
 		isTokenEvent := isOpenAIWSTokenEvent(eventType)
 		if isTokenEvent {
 			tokenEventCount++
@@ -634,6 +660,9 @@ readLoop:
 		}
 		isTerminalEvent := isOpenAIWSTerminalEvent(eventType)
 		if isTerminalEvent {
+			if finishedAt.IsZero() {
+				finishedAt = time.Now()
+			}
 			terminalEventCount++
 		}
 		if debugEnabled && shouldLogOpenAIWSEvent(eventCount, eventType) {
@@ -854,6 +883,7 @@ readLoop:
 	result := resultWithUsage()
 	result.ImageCount = imageCounter.Count()
 	result.ImageOutputSizes = imageCounter.Sizes()
+	result.RequestedReasoningEffort = CanonicalRequestedReasoningEffortFromReqBody(reqBody, originalModel, mappedModel)
 	return result, nil
 }
 

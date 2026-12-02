@@ -49,6 +49,79 @@ func requireGeminiTransportFailover(t *testing.T, err error) *UpstreamFailoverEr
 	return failoverErr
 }
 
+func TestGeminiForwardTransportErrorBoundaries(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, route := range []string{"native", "messages", "chat", "countTokens"} {
+		for _, tc := range []struct {
+			name           string
+			err            error
+			clientDeadline bool
+			persistent     bool
+		}{
+			{"transient", errors.New("EOF"), false, false},
+			{"persistent", errors.New("dial tcp 1.2.3.4:443: connect: connection refused"), false, true},
+			{"upstream_deadline", context.DeadlineExceeded, false, false},
+			{"client_canceled", context.Canceled, false, false},
+			{"client_deadline", context.DeadlineExceeded, true, false},
+		} {
+			t.Run(route+"/"+tc.name, func(t *testing.T) {
+				ctx := context.Background()
+				if tc.clientDeadline {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithDeadline(ctx, time.Now().Add(-time.Second))
+					defer cancel()
+				}
+				svc, upstream, repo := newGeminiTransportErrorService(tc.err)
+				c, rec := newGeminiNativeTestContext(t)
+				account := geminiPoolModeAPIKeyAccount()
+				var result *ForwardResult
+				var err error
+				switch route {
+				case "messages":
+					result, err = svc.Forward(ctx, c, account, []byte(`{"model":"gemini-2.5-flash","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`))
+				case "chat":
+					result, err = svc.ForwardAsChatCompletions(ctx, c, account, []byte(`{"model":"gemini-2.5-flash","messages":[{"role":"user","content":"hi"}]}`))
+				default:
+					action := "generateContent"
+					if route == "countTokens" {
+						action = route
+					}
+					result, err = svc.ForwardNative(ctx, c, account, "gemini-2.5-flash", action, false, []byte(geminiTransportTestNativeBody))
+				}
+				require.Equal(t, 1, upstream.calls)
+				if tc.err == context.Canceled || tc.clientDeadline {
+					require.True(t, err == tc.err, "return the original client error")
+					require.Nil(t, result)
+					require.Zero(t, repo.calls)
+					require.False(t, c.Writer.Written())
+					return
+				}
+				if tc.persistent {
+					require.Equal(t, 1, repo.calls)
+					require.Equal(t, account.ID, repo.lastID)
+				} else {
+					require.Zero(t, repo.calls)
+				}
+				if route == "countTokens" {
+					require.NoError(t, err)
+					require.NotNil(t, result)
+					require.Equal(t, http.StatusOK, rec.Code)
+					require.Contains(t, rec.Body.String(), `"totalTokens"`)
+				} else {
+					require.Nil(t, result)
+					requireGeminiTransportFailover(t, err)
+					require.False(t, c.Writer.Written())
+				}
+				raw, ok := c.Get(OpsUpstreamErrorsKey)
+				require.True(t, ok)
+				events := raw.([]*OpsUpstreamErrorEvent)
+				require.Len(t, events, 1, "record each transport failure exactly once")
+				require.Equal(t, "request_error", events[0].Kind)
+			})
+		}
+	}
+}
+
 func TestGeminiForwardNative_TransientTransportErrorFailsOverWithoutRetry(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	svc, httpStub, repo := newGeminiTransportErrorService(errors.New(`Post "https://upstream/v1beta/models/gemini-2.5-flash:generateContent": EOF`))

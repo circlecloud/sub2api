@@ -462,6 +462,27 @@ const showDatePicker = ref(false)
 const resultData = ref<any>(null)
 const now = ref(new Date())
 let resetTimer: ReturnType<typeof setInterval> | null = null
+let ringAnimationFrame: number | null = null
+let ringTickFrame: number | null = null
+let ringAnimationTimeout: ReturnType<typeof setTimeout> | null = null
+let viewUnmounted = false
+
+function cancelRingAnimation() {
+  if (ringAnimationTimeout) {
+    clearTimeout(ringAnimationTimeout)
+    ringAnimationTimeout = null
+  }
+  if (typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+    if (ringAnimationFrame !== null) {
+      window.cancelAnimationFrame(ringAnimationFrame)
+    }
+    if (ringTickFrame !== null) {
+      window.cancelAnimationFrame(ringTickFrame)
+    }
+  }
+  ringAnimationFrame = null
+  ringTickFrame = null
+}
 
 // ==================== Date Range State ====================
 
@@ -556,27 +577,52 @@ function getRingOffset(ring: RingItem): number {
 }
 
 function triggerRingAnimation(items: RingItem[]) {
+  cancelRingAnimation()
+  if (viewUnmounted) return
+
   ringAnimated.value = false
   displayPcts.value = items.map(() => 0)
 
   nextTick(() => {
-    requestAnimationFrame(() => {
-      setTimeout(() => {
+    if (viewUnmounted) return
+    const targets = items.map(item => item.isBalance ? 0 : item.pct)
+    if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') {
+      ringAnimated.value = true
+      displayPcts.value = targets.map(target => Math.round(target))
+      return
+    }
+
+    ringAnimationFrame = window.requestAnimationFrame(() => {
+      ringAnimationFrame = null
+      if (viewUnmounted) return
+
+      ringAnimationTimeout = setTimeout(() => {
+        ringAnimationTimeout = null
+        if (viewUnmounted) return
+
         ringAnimated.value = true
 
         // Animate percentage numbers
         const duration = 1000
         const startTime = performance.now()
-        const targets = items.map(item => item.isBalance ? 0 : item.pct)
 
         function tick() {
+          if (viewUnmounted) return
           const elapsed = performance.now() - startTime
           const p = Math.min(elapsed / duration, 1)
           const ease = 1 - Math.pow(1 - p, 3)
           displayPcts.value = targets.map(target => Math.round(ease * target))
-          if (p < 1) requestAnimationFrame(tick)
+          if (p < 1) {
+            ringTickFrame = window.requestAnimationFrame(() => {
+              ringTickFrame = null
+              tick()
+            })
+          }
         }
-        requestAnimationFrame(tick)
+        ringTickFrame = window.requestAnimationFrame(() => {
+          ringTickFrame = null
+          tick()
+        })
       }, 50)
     })
   })
@@ -597,7 +643,7 @@ const statusInfo = computed(() => {
     }
     return {
       label: t('keyUsage.quotaMode'),
-      statusText: statusMap[data.status] || data.status || 'Unknown',
+      statusText: data.status ? (statusMap[data.status] || data.status) : 'Unknown',
       isActive: isValid && data.status === 'active',
     }
   }
@@ -688,6 +734,40 @@ const detailRows = computed<DetailRow[]>(() => {
   const ICON_CALENDAR = '<rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/>'
   const ICON_DOLLAR = '<line x1="12" y1="1" x2="12" y2="23"/><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/>'
   const ICON_CHECK = '<polyline points="20 6 9 17 4 12"/>'
+  const ICON_ROUTE = '<polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/><line x1="4" y1="4" x2="9" y2="9"/>'
+
+  rows.push({
+    iconBg: data.multi_group_routing_enabled ? 'bg-primary-500/10' : 'bg-gray-500/10',
+    iconColor: data.multi_group_routing_enabled ? 'text-primary-500' : 'text-gray-500',
+    iconSvg: ICON_ROUTE,
+    label: t('keyUsage.multiGroupRouting'),
+    value: data.multi_group_routing_enabled ? t('common.enabled') : t('common.disabled'),
+    valueClass: data.multi_group_routing_enabled ? 'text-primary-500' : 'text-gray-500',
+  })
+  if (data.current_group) {
+    rows.push({
+      iconBg: 'bg-emerald-500/10', iconColor: 'text-emerald-500', iconSvg: ICON_CHECK,
+      label: t('keyUsage.currentGroup'), value: data.current_group.name || `#${data.current_group.id}`, valueClass: '',
+    })
+  }
+  rows.push({
+    iconBg: 'bg-indigo-500/10', iconColor: 'text-indigo-500', iconSvg: ICON_DOLLAR,
+    label: t('keyUsage.billingMode'),
+    value: data.billing_mode || (data.subscription ? t('keyUsage.subscriptionBilling') : t('keyUsage.balanceBilling')),
+    valueClass: '',
+  })
+  if (Array.isArray(data.group_ids) && data.group_ids.length > 0) {
+    rows.push({
+      iconBg: 'bg-primary-500/10', iconColor: 'text-primary-500', iconSvg: ICON_ROUTE,
+      label: t('keyUsage.groupRouteOrder'), value: data.group_ids.join(' → '), valueClass: 'font-mono',
+    })
+  }
+  if (data.current_group_unavailable_reason) {
+    rows.push({
+      iconBg: 'bg-amber-500/10', iconColor: 'text-amber-500', iconSvg: ICON_SHIELD,
+      label: t('keyUsage.unavailableReason'), value: data.current_group_unavailable_reason, valueClass: 'text-amber-500',
+    })
+  }
 
   if (data.mode === 'quota_limited') {
     if (data.quota) {
@@ -737,21 +817,21 @@ const detailRows = computed<DetailRow[]>(() => {
 
     if (data.subscription) {
       const sub = data.subscription
-      if (sub.daily_limit_usd > 0) {
+      if (sub.daily_limit_usd != null && sub.daily_limit_usd > 0) {
         const pct = (sub.daily_usage_usd / sub.daily_limit_usd) * 100
         rows.push({
           iconBg: 'bg-primary-500/10', iconColor: 'text-primary-500', iconSvg: ICON_DOLLAR,
           label: `${t('keyUsage.usedQuota')} (${locale.value === 'zh' ? '日' : 'D'})`, value: `${usd(sub.daily_usage_usd)} / ${usd(sub.daily_limit_usd)}`, valueClass: getUsageColor(pct),
         })
       }
-      if (sub.weekly_limit_usd > 0) {
+      if (sub.weekly_limit_usd != null && sub.weekly_limit_usd > 0) {
         const pct = (sub.weekly_usage_usd / sub.weekly_limit_usd) * 100
         rows.push({
           iconBg: 'bg-indigo-500/10', iconColor: 'text-indigo-500', iconSvg: ICON_DOLLAR,
           label: `${t('keyUsage.usedQuota')} (${locale.value === 'zh' ? '周' : 'W'})`, value: `${usd(sub.weekly_usage_usd)} / ${usd(sub.weekly_limit_usd)}`, valueClass: getUsageColor(pct),
         })
       }
-      if (sub.monthly_limit_usd > 0) {
+      if (sub.monthly_limit_usd != null && sub.monthly_limit_usd > 0) {
         const pct = (sub.monthly_usage_usd / sub.monthly_limit_usd) * 100
         rows.push({
           iconBg: 'bg-emerald-500/10', iconColor: 'text-emerald-500', iconSvg: ICON_DOLLAR,
@@ -810,8 +890,7 @@ const usageStatCells = computed<StatCell[]>(() => {
   ]
 })
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-const modelStats = computed<any[]>(() => resultData.value?.model_stats || [])
+const modelStats = computed(() => resultData.value?.model_stats || [])
 
 interface DailyUsageRow {
   date: string
@@ -939,6 +1018,8 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  viewUnmounted = true
+  cancelRingAnimation()
   if (resetTimer) clearInterval(resetTimer)
 })
 </script>

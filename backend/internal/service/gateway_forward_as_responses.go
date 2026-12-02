@@ -181,6 +181,7 @@ func (s *GatewayService) ForwardAsResponses(
 		}
 		break
 	}
+	trackResponseFirstByte(resp, startTime)
 	defer func() { _ = resp.Body.Close() }()
 
 	// Bill the final Anthropic effort after conversion and account normalization.
@@ -481,6 +482,7 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 ) (*ForwardResult, error) {
 	observer := beginUpstreamResponseModelObservation(c)
 	requestID := resp.Header.Get("x-request-id")
+	firstByteTracker := streamResponseTiming(resp, startTime)
 
 	scanner := bufio.NewScanner(resp.Body)
 	maxLineSize := defaultMaxLineSize
@@ -634,7 +636,8 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 		UpstreamModel:                 mappedModel,
 		ReasoningEffort:               reasoningEffort,
 		Stream:                        false,
-		Duration:                      time.Since(startTime),
+		Duration:                      firstByteTracker.Duration(),
+		FirstByteMs:                   firstByteTracker.Value(),
 	}, nil
 }
 
@@ -668,8 +671,8 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 	toolNameRestorer := newToolNameStreamRestorer(toolNameRewriteFromContext(c))
 	var usage ClaudeUsage
 	var firstTokenMs *int
-	firstChunk := true
 	writerSizeBeforeStream := c.Writer.Size()
+	firstByteTracker := streamResponseTiming(resp, startTime)
 
 	stream := newAnthropicCompatStream(s.cfg, c, resp, "forward_as_responses", requestID)
 	defer stream.stop()
@@ -686,20 +689,16 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 			UpstreamModel:                 mappedModel,
 			ReasoningEffort:               reasoningEffort,
 			Stream:                        true,
-			Duration:                      time.Since(startTime),
+			Duration:                      firstByteTracker.Duration(),
+			FirstByteMs:                   firstByteTracker.Value(),
 			FirstTokenMs:                  firstTokenMs,
+			StreamFirstEventMs:            firstByteTracker.StreamEventLatency(),
 			ClientDisconnect:              stream.clientDisconnected,
 		}
 	}
 
 	// processEvent handles a single parsed Anthropic SSE event.
 	processEvent := func(event *apicompat.AnthropicStreamEvent) {
-		if firstChunk {
-			firstChunk = false
-			ms := int(time.Since(startTime).Milliseconds())
-			firstTokenMs = &ms
-		}
-
 		// Extract usage from message_delta
 		if event.Type == "message_delta" && event.Usage != nil {
 			mergeAnthropicUsage(&usage, *event.Usage)
@@ -728,6 +727,11 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 					zap.String("request_id", requestID),
 				)
 				continue
+			}
+			// Use the shared visible-output definition, not message_start or
+			// other lifecycle/usage-only events, for the first real token.
+			if firstTokenMs == nil && openAIStreamDataStartsVisibleOutput(string(payload), evt.Type) {
+				firstTokenMs, _ = firstByteTracker.RecordOutputAt(time.Now())
 			}
 			payload = reverseToolNamesIfPresent(c, payload)
 			payloads, _, err := clientToolRestorer.RestoreEvent(payload)
@@ -762,38 +766,43 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 		}
 		if finalEvents := apicompat.FinalizeAnthropicResponsesStream(state); len(finalEvents) > 0 {
 			for _, evt := range finalEvents {
-				sse, err := apicompat.ResponsesEventToSSE(evt)
+				payload, err := json.Marshal(evt)
 				if err != nil {
 					continue
 				}
-				out := reverseToolNamesIfPresentString(c, sse)
-				fmt.Fprint(c.Writer, out) //nolint:errcheck
+				if firstTokenMs == nil && openAIStreamDataStartsVisibleOutput(string(payload), evt.Type) {
+					firstTokenMs, _ = firstByteTracker.RecordOutputAt(time.Now())
+				}
+				payloads, _, err := clientToolRestorer.RestoreEvent(reverseToolNamesIfPresent(c, payload))
+				if err != nil {
+					continue
+				}
+				for _, restored := range payloads {
+					fmt.Fprintf(c.Writer, "event: %s\ndata: %s\n\n", gjson.GetBytes(restored, "type").String(), restored) //nolint:errcheck
+				}
 			}
 			c.Writer.Flush()
 		}
 		return resultWithUsage(), nil
 	}
 
-	// Read Anthropic SSE events
+	// Dispatch only complete upstream SSE frames, never synthesized output.
+	var dataLines []string
 	for {
 		line, ok := stream.nextLine()
 		if !ok {
 			break
 		}
-		eventType, ok := parseAnthropicSSEField(line, "event")
-		if !ok {
+		if data, ok := parseAnthropicSSEField(line, "data"); ok {
+			dataLines = append(dataLines, data)
 			continue
 		}
-
-		// Read data line
-		dataLine, ok := stream.nextLine()
-		if !ok {
-			break
-		}
-		payload, ok := parseAnthropicSSEField(dataLine, "data")
-		if !ok {
+		if line != "" {
 			continue
 		}
+		payload := strings.Join(dataLines, "\n")
+		dataLines = nil
+		eventType := gjson.Get(payload, "type").String()
 
 		var restored [2][]byte
 		n := 1
@@ -822,6 +831,26 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 		}
 		if stream.upstreamErrType != "" {
 			break
+		}
+	}
+
+	// A valid pending message_stop remains terminal even if the next read fails.
+	// Preserve pending message_delta status and usage only at clean EOF, without
+	// dispatching either tail as a new timing/output event.
+	if len(dataLines) > 0 {
+		payload := strings.Join(dataLines, "\n")
+		var event apicompat.AnthropicStreamEvent
+		if err := json.Unmarshal([]byte(payload), &event); err == nil {
+			switch {
+			case event.Type == "message_stop":
+				stream.observe(&event, payload)
+			case event.Type == "message_delta" && errors.Is(stream.readErr, io.EOF):
+				stream.observe(&event, payload)
+				if event.Usage != nil {
+					mergeAnthropicUsage(&usage, *event.Usage)
+					syncAnthropicResponsesUsage(state, usage)
+				}
+			}
 		}
 	}
 

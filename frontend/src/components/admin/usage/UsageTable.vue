@@ -24,7 +24,7 @@
         :server-side-sort="serverSideSort"
         :default-sort-key="defaultSortKey"
         :default-sort-order="defaultSortOrder"
-        @sort="(key, order) => $emit('sort', key, order)"
+        @sort="handleSort"
       >
         <template #cell-user="{ row }">
           <div class="text-sm">
@@ -123,16 +123,58 @@
         </template>
 
         <template #cell-group="{ row }">
-          <span v-if="row.group" class="inline-flex items-center rounded px-2 py-0.5 text-xs font-medium bg-indigo-100 text-indigo-800 dark:bg-indigo-900 dark:text-indigo-200">
-            {{ row.group.name }}
-          </span>
+          <GroupBadge
+            v-if="row.group"
+            :name="row.group.name"
+            :platform="row.group.platform"
+            :subscription-type="row.group.subscription_type"
+            :rate-multiplier="row.group.rate_multiplier"
+            :show-rate="false"
+          />
           <span v-else class="text-sm text-gray-400 dark:text-gray-500">-</span>
+        </template>
+
+        <template #cell-routing="{ row }">
+          <div class="space-y-1 text-xs text-gray-600 dark:text-gray-300">
+            <div v-if="getUsageGroupRouteItems(row).length" class="flex flex-wrap items-center gap-1">
+              <template v-for="(group, index) in getUsageGroupRouteItems(row)" :key="`${group.id ?? group.name}-${index}`">
+                <GroupBadge
+                  data-testid="usage-group-route-badge"
+                  :name="group.name"
+                  :platform="group.platform"
+                  :subscription-type="group.subscription_type"
+                  :rate-multiplier="group.rate_multiplier"
+                  :show-rate="false"
+                />
+                <span v-if="index < getUsageGroupRouteItems(row).length - 1" class="text-gray-400 dark:text-gray-500">→</span>
+              </template>
+            </div>
+            <span v-else class="text-sm text-gray-400 dark:text-gray-500">-</span>
+            <div v-if="row.multi_group_routing_enabled" class="text-primary-600 dark:text-primary-400">
+              {{ t('usage.multiGroupRoutingEnabled') }}
+            </div>
+            <div v-if="row.current_group_unavailable_reason" class="text-amber-600 dark:text-amber-400" :title="row.current_group_unavailable_reason">
+              {{ row.current_group_unavailable_reason }}
+            </div>
+          </div>
         </template>
 
         <template #cell-stream="{ row }">
           <div class="flex flex-wrap items-center gap-1">
-            <span data-testid="request-type-badge" class="inline-flex items-center rounded px-2 py-0.5 text-xs font-medium" :class="getRequestTypeBadgeClass(row)">
-              {{ getRequestTypeLabel(row) }}
+            <span
+              data-testid="usage-type-badge-primary"
+              class="inline-flex items-center rounded px-2 py-0.5 text-xs font-medium"
+              :class="getRequestTypeBadges(row).primary.className"
+            >
+              {{ getRequestTypeBadges(row).primary.label }}
+            </span>
+            <span
+              v-if="getRequestTypeBadges(row).secondary"
+              data-testid="usage-type-badge-secondary"
+              class="inline-flex items-center rounded px-2 py-0.5 text-xs font-medium"
+              :class="getRequestTypeBadges(row).secondary?.className"
+            >
+              {{ getRequestTypeBadges(row).secondary?.label }}
             </span>
             <span
               v-if="row.native_compaction_v2"
@@ -145,64 +187,83 @@
         </template>
 
         <template #cell-billing_mode="{ row }">
-          <span class="inline-flex items-center rounded px-2 py-0.5 text-xs font-medium" :class="getBillingModeBadgeClass(getDisplayBillingMode(row))">
-            {{ getBillingModeLabel(getDisplayBillingMode(row), t) }}
-          </span>
+          <div data-testid="usage-billing-mode-cell" class="flex flex-wrap items-center gap-1">
+            <span
+              data-testid="usage-billing-mode-label"
+              class="inline-flex items-center rounded px-2 py-0.5 text-xs font-medium"
+              :class="getBillingModeBadgeClass(getDisplayBillingMode(row))"
+            >
+              {{ getBillingModeLabel(getDisplayBillingMode(row), t) }}
+            </span>
+            <span
+              v-if="getUsageServiceTierTagLabel(row.service_tier, t)"
+              data-testid="usage-service-tier-tag"
+              class="inline-flex items-center rounded px-2 py-0.5 text-xs font-medium"
+              :class="normalizeUsageServiceTier(row.service_tier) === 'ultrafast'
+                ? 'bg-violet-100 text-violet-800 dark:bg-violet-900/30 dark:text-violet-300'
+                : 'bg-cyan-100 text-cyan-800 dark:bg-cyan-900/30 dark:text-cyan-300'"
+            >
+              {{ getUsageServiceTierTagLabel(row.service_tier, t) }}
+            </span>
+            <span
+              v-if="row.long_context_billing_applied"
+              data-testid="usage-long-context-tag"
+              class="inline-flex items-center rounded bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-800 dark:bg-amber-900/30 dark:text-amber-300"
+            >
+              {{ t('usage.longContext') }}
+            </span>
+          </div>
+        </template>
+
+        <template #cell-billing_source="{ row }">
+          <div data-testid="usage-billing-source-cell" class="flex flex-wrap items-center gap-1">
+            <span
+              data-testid="usage-billing-source-type"
+              class="inline-flex items-center rounded px-2 py-0.5 text-xs font-medium"
+              :class="row.billing_type === 1
+                ? 'bg-violet-100 text-violet-700 dark:bg-violet-900/30 dark:text-violet-300'
+                : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300'"
+            >
+              {{ t(row.billing_type === 1 ? 'usage.subscriptionSource' : 'usage.balanceSource') }}
+            </span>
+            <GroupBadge
+              v-if="row.billing_type === 1 && getSubscriptionSourceName(row)"
+              data-testid="usage-billing-source-group"
+              :name="getSubscriptionSourceName(row)"
+              :platform="row.subscription?.group?.platform"
+              subscription-type="subscription"
+              :show-rate="false"
+              :title="getSubscriptionSourceName(row)"
+              class="min-w-0 max-w-64"
+            />
+          </div>
         </template>
 
         <template #cell-tokens="{ row }">
-          <!-- 图片生成请求（仅按次计费时显示图片格式） -->
-          <div v-if="isImageUsage(row)" class="flex items-center gap-1.5">
-            <svg class="h-4 w-4 text-indigo-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" />
-            </svg>
-            <span class="font-medium text-gray-900 dark:text-white">{{ row.image_count }}{{ t('usage.imageUnit') }}</span>
-            <span class="text-gray-400">({{ formatImageBillingSize(row, t) }})</span>
-          </div>
-          <!-- Token 请求 -->
-          <div v-else class="flex items-center gap-1.5">
-            <div class="space-y-1 text-sm">
-              <div class="flex items-center gap-2">
-                <div class="inline-flex items-center gap-1">
-                  <Icon name="arrowDown" size="sm" class="h-3.5 w-3.5 text-emerald-500" />
-                  <span class="font-medium text-gray-900 dark:text-white">{{ row.input_tokens?.toLocaleString() || 0 }}</span>
-                </div>
-                <div class="inline-flex items-center gap-1">
-                  <Icon name="arrowUp" size="sm" class="h-3.5 w-3.5 text-violet-500" />
-                  <span class="font-medium text-gray-900 dark:text-white">{{ row.output_tokens?.toLocaleString() || 0 }}</span>
-                </div>
+          <UsageTokenCell :row="row" />
+        </template>
+
+        <template #cell-cost="{ row }">
+          <div data-testid="usage-cost-cell" class="flex items-center gap-1.5 text-sm">
+            <div>
+              <div class="flex items-center gap-1.5">
+                <span class="font-medium text-green-600 dark:text-green-400">${{ effectiveActualCost(row).toFixed(6) }}</span>
+                <span
+                  v-if="getDisplayBillingMultiplier(row) != null"
+                  data-testid="usage-billing-multiplier"
+                  class="inline-flex items-center rounded px-1 py-px text-[10px] font-semibold leading-tight bg-amber-100 text-amber-700 ring-1 ring-inset ring-amber-200 dark:bg-amber-500/20 dark:text-amber-300 dark:ring-amber-500/30"
+                >x{{ formatUsageBillingMultiplier(getDisplayBillingMultiplier(row)) }}</span>
               </div>
-              <div v-if="row.cache_read_tokens > 0 || row.cache_creation_tokens > 0" class="flex items-center gap-2">
-                <div v-if="row.cache_read_tokens > 0" class="inline-flex items-center gap-1">
-                  <svg class="h-3.5 w-3.5 text-sky-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 8h14M5 8a2 2 0 110-4h14a2 2 0 110 4M5 8v10a2 2 0 002 2h10a2 2 0 002-2V8m-9 4h4" /></svg>
-                  <span class="font-medium text-sky-600 dark:text-sky-400">{{ formatCacheTokens(row.cache_read_tokens) }}</span>
-                </div>
-                <div v-if="row.cache_creation_tokens > 0" class="inline-flex items-center gap-1">
-                  <svg class="h-3.5 w-3.5 text-amber-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" /></svg>
-                  <span class="font-medium text-amber-600 dark:text-amber-400">{{ formatCacheTokens(row.cache_creation_tokens) }}</span>
-                  <span v-if="row.cache_creation_1h_tokens > 0" class="inline-flex items-center rounded px-1 py-px text-[10px] font-medium leading-tight bg-orange-100 text-orange-600 ring-1 ring-inset ring-orange-200 dark:bg-orange-500/20 dark:text-orange-400 dark:ring-orange-500/30">1h</span>
-                  <span v-if="(row.cache_creation_12h_tokens ?? 0) > 0" class="inline-flex items-center rounded px-1 py-px text-[10px] font-medium leading-tight bg-orange-100 text-orange-600 ring-1 ring-inset ring-orange-200 dark:bg-orange-500/20 dark:text-orange-400 dark:ring-orange-500/30">12h</span>
-                  <span v-if="row.cache_ttl_overridden" :title="t('usage.cacheTtlOverriddenHint')" class="inline-flex items-center rounded px-1 py-px text-[10px] font-medium leading-tight bg-rose-100 text-rose-600 ring-1 ring-inset ring-rose-200 dark:bg-rose-500/20 dark:text-rose-400 dark:ring-rose-500/30 cursor-help">R</span>
-                </div>
-              </div>
-              <div v-if="hasImageInputTokens(row)" class="flex items-center gap-2">
-                <div class="inline-flex items-center gap-1">
-                  <svg class="h-3.5 w-3.5 text-fuchsia-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" /></svg>
-                  <span class="font-medium text-fuchsia-600 dark:text-fuchsia-400">{{ row.image_input_tokens.toLocaleString() }}</span>
-                </div>
-              </div>
-              <div v-if="hasImageOutputTokens(row)" class="flex items-center gap-2">
-                <div class="inline-flex items-center gap-1">
-                  <svg class="h-3.5 w-3.5 text-pink-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" /></svg>
-                  <span class="font-medium text-pink-600 dark:text-pink-400">{{ row.image_output_tokens.toLocaleString() }}</span>
-                </div>
+              <div v-if="showAccountBilling && row.account_rate_multiplier != null" class="mt-0.5 text-[11px] text-orange-500 dark:text-orange-400">
+                A ${{ accountBilled(row).toFixed(6) }}
               </div>
             </div>
-            <!-- Token Detail Tooltip -->
+            <!-- Cost Detail Tooltip -->
             <div
-              class="group relative"
-              @mouseenter="showTokenTooltip($event, row)"
-              @mouseleave="hideTokenTooltip"
+              data-testid="usage-cost-tooltip-trigger"
+              class="group relative self-center"
+              @mouseenter="showTooltip($event, row)"
+              @mouseleave="hideTooltip"
             >
               <div class="flex h-4 w-4 cursor-help items-center justify-center rounded-full bg-gray-100 transition-colors group-hover:bg-blue-100 dark:bg-gray-700 dark:group-hover:bg-blue-900/50">
                 <Icon name="infoCircle" size="xs" class="text-gray-400 group-hover:text-blue-500 dark:text-gray-500 dark:group-hover:text-blue-400" />
@@ -211,51 +272,45 @@
           </div>
         </template>
 
-        <template #cell-cost="{ row }">
-          <div class="text-sm">
-            <div class="flex items-center gap-1.5">
-              <span class="font-medium text-green-600 dark:text-green-400">${{ row.actual_cost?.toFixed(6) || '0.000000' }}</span>
-              <span
-                v-if="row.long_context_billing_applied"
-                data-testid="long-context-billing-marker"
-                :title="t('admin.usage.longContextPricingTooltip')"
-                class="inline-flex items-center rounded px-1 py-px text-[10px] font-semibold leading-tight bg-amber-100 text-amber-700 ring-1 ring-inset ring-amber-200 dark:bg-amber-500/20 dark:text-amber-300 dark:ring-amber-500/30"
-              >{{ t('admin.usage.longContext') }}</span>
-              <!-- Cost Detail Tooltip -->
-              <div
-                class="group relative"
-                @mouseenter="showTooltip($event, row)"
-                @mouseleave="hideTooltip"
-              >
-                <div class="flex h-4 w-4 cursor-help items-center justify-center rounded-full bg-gray-100 transition-colors group-hover:bg-blue-100 dark:bg-gray-700 dark:group-hover:bg-blue-900/50">
-                  <Icon name="infoCircle" size="xs" class="text-gray-400 group-hover:text-blue-500 dark:text-gray-500 dark:group-hover:text-blue-400" />
-                </div>
-              </div>
-            </div>
-            <div v-if="showAccountBilling && row.account_rate_multiplier != null" class="mt-0.5 text-[11px] text-orange-500 dark:text-orange-400">
-              A ${{ accountBilled(row).toFixed(6) }}
-            </div>
-          </div>
-        </template>
-
-        <!-- 合并首字/总耗时的健康度列：左侧色条上端随首字档、下端随总耗时档，中段(40%-60%)短渐变过渡，便于纵向扫视整体健康状况 -->
+        <!-- 首延迟优先 R→T，同步缺失时用 R→B 补位；首字节 R→B、首事件 B→T 保留接口原值；秒输出与悬浮详情的输出速率同源，按输出时长（总耗时减首输出）计算。 -->
         <template #cell-latency="{ row }">
           <div class="flex items-stretch gap-2">
             <span
+              data-testid="usage-latency-health"
               class="w-1 shrink-0 rounded-full"
-              :class="row.first_token_ms != null
-                ? ['bg-gradient-to-b from-40% to-60%', LATENCY_BAR_FROM_CLASSES[firstTokenSeverity(row.first_token_ms)], LATENCY_BAR_TO_CLASSES[durationSeverity(row.duration_ms ?? 0)]]
-                : LATENCY_BAR_CLASSES[durationSeverity(row.duration_ms ?? 0)]"
+              :class="latencyHealthMs(row) != null
+                ? ['bg-gradient-to-b from-40% to-60%', LATENCY_BAR_FROM_CLASSES[initialLatencySeverity(row)], LATENCY_BAR_TO_CLASSES[durationSeverity(normalizeLatencyMs(row.duration_ms) ?? 0)]]
+                : LATENCY_BAR_CLASSES[durationSeverity(normalizeLatencyMs(row.duration_ms) ?? 0)]"
               aria-hidden="true"
             ></span>
             <div class="grid grid-cols-[max-content_max-content] items-baseline gap-x-2 gap-y-0.5 text-xs">
-              <span class="text-gray-400 dark:text-gray-500">{{ t('usage.latencyFirstToken') }}</span>
-              <span v-if="row.first_token_ms != null" class="font-medium tabular-nums" :class="LATENCY_TEXT_CLASSES[firstTokenSeverity(row.first_token_ms)]">{{ formatDuration(row.first_token_ms) }}</span>
-              <span v-else class="text-gray-400 dark:text-gray-500">-</span>
+              <span class="text-gray-400 dark:text-gray-500" :title="getFirstLatencyHint(row)">{{ t('usage.latencyFirstToken') }}</span>
+              <span v-if="getUsageFirstLatency(row).ms != null" data-testid="usage-first-latency" class="font-medium tabular-nums" :class="LATENCY_TEXT_CLASSES[firstTokenSeverity(getUsageFirstLatency(row).ms ?? 0)]" :title="getFirstLatencyHint(row)">{{ formatDuration(getUsageFirstLatency(row).ms) }}</span>
+              <span v-else data-testid="usage-first-latency" class="text-gray-400 dark:text-gray-500">-</span>
+              <template v-if="normalizeLatencyMs(row.first_byte_ms) != null">
+                <span class="text-gray-400 dark:text-gray-500">{{ t('usage.latencyFirstByte') }}</span>
+                <span data-testid="usage-first-byte" class="font-medium tabular-nums" :class="LATENCY_TEXT_CLASSES[firstTokenSeverity(normalizeLatencyMs(row.first_byte_ms) ?? 0)]">{{ formatDuration(row.first_byte_ms) }}</span>
+              </template>
+              <template v-if="normalizeLatencyMs(row.stream_first_event_ms) != null">
+                <span class="text-gray-400 dark:text-gray-500">{{ t('usage.latencyFirstEvent') }}</span>
+                <span data-testid="usage-first-event" class="font-medium tabular-nums" :class="LATENCY_TEXT_CLASSES[firstTokenSeverity(normalizeLatencyMs(row.stream_first_event_ms) ?? 0)]">{{ formatDuration(row.stream_first_event_ms) }}</span>
+              </template>
               <span class="text-gray-400 dark:text-gray-500">{{ t('usage.latencyDuration') }}</span>
-              <span class="font-medium tabular-nums" :class="LATENCY_TEXT_CLASSES[durationSeverity(row.duration_ms ?? 0)]">{{ formatDuration(row.duration_ms) }}</span>
-              <span class="text-gray-400 dark:text-gray-500" :title="t('usage.outputTpsHint')">{{ t('usage.outputTps') }}</span>
-              <span data-testid="output-tps" class="font-medium tabular-nums text-gray-700 dark:text-gray-300">{{ formatUsageOutputRate(row) }}</span>
+              <span class="font-medium tabular-nums" :class="LATENCY_TEXT_CLASSES[durationSeverity(normalizeLatencyMs(row.duration_ms) ?? 0)]">{{ formatDuration(row.duration_ms) }}</span>
+              <template v-if="getUsageOutputRate(row) != null">
+                <span class="text-gray-400 dark:text-gray-500" :title="t('usage.outputTpsHint')">{{ t('usage.outputTps') }}</span>
+                <span data-testid="output-tps" class="font-medium tabular-nums" :class="LATENCY_TEXT_CLASSES[outputTpsSeverity(getUsageOutputRate(row)) ?? 'critical']">{{ formatUsageOutputRate(row) }}</span>
+              </template>
+            </div>
+            <div
+              data-testid="usage-latency-tooltip-trigger"
+              class="group relative self-center"
+              @mouseenter="showLatencyTooltip($event, row)"
+              @mouseleave="hideLatencyTooltip"
+            >
+              <div class="flex h-4 w-4 cursor-help items-center justify-center rounded-full bg-gray-100 transition-colors group-hover:bg-blue-100 dark:bg-gray-700 dark:group-hover:bg-blue-900/50">
+                <Icon name="infoCircle" size="xs" class="text-gray-400 group-hover:text-blue-500 dark:text-gray-500 dark:group-hover:text-blue-400" />
+              </div>
             </div>
           </div>
         </template>
@@ -282,24 +337,6 @@
           <span v-else class="text-sm text-gray-400 dark:text-gray-500">-</span>
         </template>
 
-        <template #cell-upstream_request_id="{ row }">
-          <div v-if="row.upstream_request_id" class="flex max-w-[160px] items-center gap-1.5">
-            <span class="truncate font-mono text-xs text-gray-500 dark:text-gray-400" :title="row.upstream_request_id">
-              {{ row.upstream_request_id }}
-            </span>
-            <button
-              type="button"
-              class="shrink-0 rounded p-0.5 text-gray-400 transition-colors hover:bg-gray-100 hover:text-gray-600 dark:hover:bg-dark-700 dark:hover:text-gray-300"
-              :class="copiedRequestId === row.upstream_request_id ? 'text-green-500 hover:text-green-500' : ''"
-              :title="copiedRequestId === row.upstream_request_id ? t('keys.copied') : t('keys.copyToClipboard')"
-              @click="copyUpstreamRequestId(row.upstream_request_id)"
-            >
-              <Icon :name="copiedRequestId === row.upstream_request_id ? 'check' : 'copy'" size="sm" class="h-3.5 w-3.5" />
-            </button>
-          </div>
-          <span v-else class="text-sm text-gray-400 dark:text-gray-500">-</span>
-        </template>
-
         <template #cell-user_agent="{ row }">
           <span v-if="row.user_agent" class="text-sm text-gray-600 dark:text-gray-400 block max-w-[320px] truncate" :title="row.user_agent">{{ formatUserAgent(row.user_agent) }}</span>
           <span v-else class="text-sm text-gray-400 dark:text-gray-500">-</span>
@@ -318,96 +355,41 @@
     </div>
   </div>
 
-  <!-- Token Tooltip Portal -->
+
+  <!-- Latency Tooltip Portal -->
   <Teleport to="body">
     <div
-      v-if="tokenTooltipVisible"
-      ref="tokenTooltipEl"
+      v-if="latencyTooltipVisible"
+      ref="latencyTooltipEl"
       class="fixed z-[9999] pointer-events-none"
       :style="{
-        left: tokenTooltipPosition.x + 'px',
-        top: tokenTooltipPosition.y + 'px'
+        left: latencyTooltipPosition.x + 'px',
+        top: latencyTooltipPosition.y + 'px'
       }"
     >
-      <div class="whitespace-nowrap rounded-lg border border-gray-700 bg-gray-900 px-3 py-2.5 text-xs text-white shadow-xl dark:border-gray-600 dark:bg-gray-800">
-        <div class="space-y-1.5">
-          <div>
-            <div class="text-xs font-semibold text-gray-300 mb-1">{{ t('usage.tokenDetails') }}</div>
-            <div v-if="tokenTooltipData && tokenTooltipData.input_tokens > 0 && !hasImageInputTokens(tokenTooltipData)" class="flex items-center justify-between gap-4">
-              <span class="text-gray-400">{{ t('admin.usage.inputTokens') }}</span>
-              <span class="font-medium text-white">{{ tokenTooltipData.input_tokens.toLocaleString() }}</span>
-            </div>
-            <div v-if="tokenTooltipData && hasImageInputTokens(tokenTooltipData) && textInputTokens(tokenTooltipData) > 0" class="flex items-center justify-between gap-4">
-              <span class="text-gray-400">{{ t('admin.usage.inputTokens') }}</span>
-              <span class="font-medium text-white">{{ textInputTokens(tokenTooltipData).toLocaleString() }}</span>
-            </div>
-            <div v-if="tokenTooltipData && hasImageInputTokens(tokenTooltipData)" class="flex items-center justify-between gap-4">
-              <span class="text-gray-400">{{ t('usage.imageInputTokens') }}</span>
-              <span class="font-medium text-fuchsia-300">{{ tokenTooltipData.image_input_tokens.toLocaleString() }}</span>
-            </div>
-            <div v-if="tokenTooltipData && tokenTooltipData.output_tokens > 0 && !hasImageOutputTokens(tokenTooltipData)" class="flex items-center justify-between gap-4">
-              <span class="text-gray-400">{{ t('admin.usage.outputTokens') }}</span>
-              <span class="font-medium text-white">{{ tokenTooltipData.output_tokens.toLocaleString() }}</span>
-            </div>
-            <div v-if="tokenTooltipData && hasImageOutputTokens(tokenTooltipData) && textOutputTokens(tokenTooltipData) > 0" class="flex items-center justify-between gap-4">
-              <span class="text-gray-400">{{ t('admin.usage.outputTokens') }}</span>
-              <span class="font-medium text-white">{{ textOutputTokens(tokenTooltipData).toLocaleString() }}</span>
-            </div>
-            <div v-if="tokenTooltipData && hasImageOutputTokens(tokenTooltipData)" class="flex items-center justify-between gap-4">
-              <span class="text-gray-400">{{ t('usage.imageOutputTokens') }}</span>
-              <span class="font-medium text-pink-300">{{ tokenTooltipData.image_output_tokens.toLocaleString() }}</span>
-            </div>
-            <div v-if="tokenTooltipData && tokenTooltipData.cache_creation_tokens > 0">
-              <!-- Expand only the lifetimes reported by the upstream. -->
-              <template v-if="tokenTooltipData.cache_creation_5m_tokens > 0 || tokenTooltipData.cache_creation_1h_tokens > 0 || (tokenTooltipData.cache_creation_30m_tokens ?? 0) > 0 || (tokenTooltipData.cache_creation_12h_tokens ?? 0) > 0">
-                <div v-if="tokenTooltipData.cache_creation_5m_tokens > 0" class="flex items-center justify-between gap-4">
-                  <span class="text-gray-400 flex items-center gap-1.5">
-                    {{ t('admin.usage.cacheCreation5mTokens') }}
-                    <span class="inline-flex items-center rounded px-1 py-px text-[10px] font-medium leading-tight bg-amber-500/20 text-amber-400 ring-1 ring-inset ring-amber-500/30">5m</span>
-                  </span>
-                  <span class="font-medium text-white">{{ tokenTooltipData.cache_creation_5m_tokens.toLocaleString() }}</span>
-                </div>
-                <div v-if="tokenTooltipData.cache_creation_1h_tokens > 0" class="flex items-center justify-between gap-4">
-                  <span class="text-gray-400 flex items-center gap-1.5">
-                    {{ t('admin.usage.cacheCreation1hTokens') }}
-                    <span class="inline-flex items-center rounded px-1 py-px text-[10px] font-medium leading-tight bg-orange-500/20 text-orange-400 ring-1 ring-inset ring-orange-500/30">1h</span>
-                  </span>
-                  <span class="font-medium text-white">{{ tokenTooltipData.cache_creation_1h_tokens.toLocaleString() }}</span>
-                </div>
-                <template v-for="bucket in [{ ttl: '30m', tokens: tokenTooltipData.cache_creation_30m_tokens ?? 0 }, { ttl: '12h', tokens: tokenTooltipData.cache_creation_12h_tokens ?? 0 }]" :key="bucket.ttl">
-                  <div v-if="bucket.tokens > 0" class="flex items-center justify-between gap-4">
-                    <span class="text-gray-400 flex items-center gap-1.5">
-                      {{ t('admin.usage.cacheCreationTokens') }}
-                      <span class="inline-flex items-center rounded px-1 py-px text-[10px] font-medium leading-tight bg-amber-500/20 text-amber-400 ring-1 ring-inset ring-amber-500/30">{{ bucket.ttl }}</span>
-                    </span>
-                    <span class="font-medium text-white">{{ bucket.tokens.toLocaleString() }}</span>
-                  </div>
-                </template>
-              </template>
-              <!-- 无明细时，只显示聚合值 -->
-              <div v-else class="flex items-center justify-between gap-4">
-                <span class="text-gray-400">{{ t('admin.usage.cacheCreationTokens') }}</span>
-                <span class="font-medium text-white">{{ tokenTooltipData.cache_creation_tokens.toLocaleString() }}</span>
-              </div>
-            </div>
-            <div v-if="tokenTooltipData && tokenTooltipData.cache_ttl_overridden" class="flex items-center justify-between gap-4">
-              <span class="text-gray-400 flex items-center gap-1.5">
-                {{ t('usage.cacheTtlOverriddenLabel') }}
-                <span class="inline-flex items-center rounded px-1 py-px text-[10px] font-medium leading-tight bg-rose-500/20 text-rose-400 ring-1 ring-inset ring-rose-500/30">R-{{ tokenTooltipData.cache_creation_1h_tokens > 0 ? '5m' : '1H' }}</span>
-              </span>
-              <span class="font-medium text-rose-400">{{ tokenTooltipData.cache_creation_1h_tokens > 0 ? t('usage.cacheTtlOverridden1h') : t('usage.cacheTtlOverridden5m') }}</span>
-            </div>
-            <div v-if="tokenTooltipData && tokenTooltipData.cache_read_tokens > 0" class="flex items-center justify-between gap-4">
-              <span class="text-gray-400">{{ t('admin.usage.cacheReadTokens') }}</span>
-              <span class="font-medium text-white">{{ tokenTooltipData.cache_read_tokens.toLocaleString() }}</span>
-            </div>
-          </div>
-          <div class="flex items-center justify-between gap-6 border-t border-gray-700 pt-1.5">
-            <span class="text-gray-400">{{ t('usage.totalTokens') }}</span>
-            <span class="font-semibold text-blue-400">{{ ((tokenTooltipData?.input_tokens || 0) + (tokenTooltipData?.output_tokens || 0) + (tokenTooltipData?.cache_creation_tokens || 0) + (tokenTooltipData?.cache_read_tokens || 0)).toLocaleString() }}</span>
+      <div data-testid="usage-latency-tooltip" class="w-max max-w-[calc(100vw-1rem)] whitespace-normal rounded-lg border border-gray-700 bg-gray-900 px-3 py-2.5 text-xs leading-4 text-white shadow-xl dark:border-gray-600 dark:bg-gray-800 sm:whitespace-nowrap [&_span]:whitespace-nowrap">
+        <div data-testid="usage-latency-tooltip-title" class="mb-1 text-xs font-semibold text-gray-300">{{ t('usage.latencyDetailTitle') }}</div>
+        <div data-testid="usage-latency-details" class="flex min-w-0 flex-col gap-0.5">
+          <div
+            v-for="item in getLatencyDetailItems(latencyTooltipData)"
+            :key="item.key"
+            data-testid="usage-latency-detail"
+            :data-latency-key="item.key"
+            class="flex items-center justify-between gap-2"
+            :class="item.key === 'total' ? 'border-t border-gray-700 pt-2 font-semibold' : ''"
+          >
+            <span :class="item.key === 'total' ? 'text-white' : 'text-gray-400'">{{ item.label }}</span>
+            <span class="tabular-nums text-white">{{ item.value == null ? '—' : item.key === 'output-rate' ? formatOutputRate(item.value) : formatDuration(item.value) }}</span>
           </div>
         </div>
-        <div class="absolute right-full top-1/2 h-0 w-0 -translate-y-1/2 border-b-[6px] border-r-[6px] border-t-[6px] border-b-transparent border-r-gray-900 border-t-transparent dark:border-r-gray-800"></div>
+        <div
+          v-if="latencyTooltipPlacement === 'right'"
+          class="absolute right-full top-1/2 h-0 w-0 -translate-y-1/2 border-b-[6px] border-r-[6px] border-t-[6px] border-b-transparent border-r-gray-900 border-t-transparent dark:border-r-gray-800"
+        ></div>
+        <div
+          v-else
+          class="absolute left-full top-1/2 h-0 w-0 -translate-y-1/2 border-b-[6px] border-l-[6px] border-t-[6px] border-b-transparent border-l-gray-900 border-t-transparent dark:border-l-gray-800"
+        ></div>
       </div>
     </div>
   </Teleport>
@@ -423,7 +405,7 @@
         top: tooltipPosition.y + 'px'
       }"
     >
-      <div class="whitespace-nowrap rounded-lg border border-gray-700 bg-gray-900 px-3 py-2.5 text-xs text-white shadow-xl dark:border-gray-600 dark:bg-gray-800">
+      <div class="w-max max-w-[calc(100vw-1rem)] whitespace-normal rounded-lg border border-gray-700 bg-gray-900 px-3 py-2.5 text-xs text-white shadow-xl dark:border-gray-600 dark:bg-gray-800 sm:whitespace-nowrap [&_span]:whitespace-nowrap">
         <div class="space-y-1.5">
           <!-- Cost Breakdown -->
           <div class="mb-2 border-b border-gray-700 pb-1.5">
@@ -554,6 +536,21 @@
               <span class="text-gray-400">{{ t('usage.cacheReadPrice') }}</span>
               <span class="font-medium text-sky-300">{{ formatTokenPricePerMillion(tooltipData.cache_read_cost, tooltipData.cache_read_tokens) }} {{ t('usage.perMillionTokens') }}</span>
             </div>
+            <template v-if="hasUpstreamUsage(tooltipData)">
+              <div class="mt-1.5 border-t border-gray-700 pt-1.5 text-xs font-semibold text-gray-300">{{ t('usage.upstreamUsage') }}</div>
+              <div class="flex items-center justify-between gap-4">
+                <span class="text-gray-400">{{ t('usage.upstreamUsageQuantity') }}</span>
+                <span class="font-medium text-white">{{ formatUpstreamUsageQuantity(tooltipData) }}</span>
+              </div>
+              <div class="flex items-center justify-between gap-4">
+                <span class="text-gray-400">{{ t('usage.upstreamUsageRate') }}</span>
+                <span class="font-medium text-sky-300">{{ formatUpstreamUsageRate(tooltipData) }}</span>
+              </div>
+              <div class="flex items-center justify-between gap-4">
+                <span class="text-gray-400">{{ t('usage.upstreamUsageSource') }}</span>
+                <span class="font-medium text-white">{{ formatUpstreamUsageSource(tooltipData) }}</span>
+              </div>
+            </template>
           </div>
           <!-- Rate and Summary -->
           <div class="flex items-center justify-between gap-6">
@@ -590,7 +587,14 @@
             </div>
           </template>
         </div>
-        <div class="absolute right-full top-1/2 h-0 w-0 -translate-y-1/2 border-b-[6px] border-r-[6px] border-t-[6px] border-b-transparent border-r-gray-900 border-t-transparent dark:border-r-gray-800"></div>
+        <div
+          v-if="tooltipPlacement === 'right'"
+          class="absolute right-full top-1/2 h-0 w-0 -translate-y-1/2 border-b-[6px] border-r-[6px] border-t-[6px] border-b-transparent border-r-gray-900 border-t-transparent dark:border-r-gray-800"
+        ></div>
+        <div
+          v-else
+          class="absolute left-full top-1/2 h-0 w-0 -translate-y-1/2 border-b-[6px] border-l-[6px] border-t-[6px] border-b-transparent border-l-gray-900 border-t-transparent dark:border-l-gray-800"
+        ></div>
       </div>
     </div>
   </Teleport>
@@ -620,15 +624,13 @@ import {
   durationSeverity,
   firstTokenSeverity,
   formatUsageOutputRate,
+  getUsageFirstLatency,
+  getUsageOutputDuration,
+  getUsageOutputRate,
+  outputTpsSeverity,
 } from '@/utils/latencyHealth'
-import {
-  BILLING_MODE_TOKEN,
-  getBillingModeLabel,
-  getBillingModeBadgeClass,
-  isImageUsage,
-  getDisplayBillingMode,
-  imageUnitPrice,
-} from '@/utils/billingMode'
+import { BILLING_MODE_IMAGE, BILLING_MODE_TOKEN, getBillingModeBadgeClass, getBillingModeLabel } from '@/utils/billingMode'
+import type { SideTooltipPlacement } from '@/utils/floatingTooltip'
 import {
   formatImageBillingSize,
   formatImageInputSize,
@@ -642,21 +644,14 @@ import {
   textInputTokens,
   hasImageInputCost,
 } from '@/utils/imageUsage'
-
-/** Compute the account-billed cost for display: (account_stats_cost ?? total_cost) * rate_multiplier */
-function accountBilled(row: { total_cost?: number | null; account_stats_cost?: number | null; account_rate_multiplier?: number | null }): number {
-  const base = row.account_stats_cost != null ? row.account_stats_cost : (row.total_cost ?? 0)
-  const result = base * (row.account_rate_multiplier ?? 1)
-  return Number.isNaN(result) ? 0 : result
-}
-
-
 import DataTable from '@/components/common/DataTable.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
 import IpGeoCell from '@/components/common/IpGeoCell.vue'
 import Icon from '@/components/icons/Icon.vue'
+import GroupBadge from '@/components/common/GroupBadge.vue'
+import UsageTokenCell from '@/components/usage/UsageTokenCell.vue'
 import { fetchBatch, getEntry } from '@/utils/ipGeoLookup'
-import type { AdminUsageLog } from '@/types'
+import type { AdminUsageLog, Group, GroupPlatform, SubscriptionType } from '@/types'
 import type { Column } from '@/components/common/types'
 
 interface Props {
@@ -744,13 +739,13 @@ const handleBatchFetchIpGeo = async () => {
   }
 }
 
-const copyIdentifier = async (value: string, copiedMessage: string) => {
+const copyRequestId = async (requestId: string) => {
   try {
-    await navigator.clipboard.writeText(value)
-    copiedRequestId.value = value
-    appStore.showSuccess(copiedMessage)
+    await navigator.clipboard.writeText(requestId)
+    copiedRequestId.value = requestId
+    appStore.showSuccess(t('admin.usage.requestIdCopied'))
     window.setTimeout(() => {
-      if (copiedRequestId.value === value) copiedRequestId.value = null
+      if (copiedRequestId.value === requestId) copiedRequestId.value = null
     }, 2000)
   } catch {
     appStore.showError(t('common.copyFailed'))
@@ -765,46 +760,50 @@ const handleSort = (key: string, order: 'asc' | 'desc') => {
 const tooltipVisible = ref(false)
 const tooltipPosition = ref({ x: 0, y: 0 })
 const tooltipEl = ref<HTMLElement | null>(null)
+const tooltipPlacement = ref<SideTooltipPlacement>('right')
 const tooltipData = ref<AdminUsageLog | null>(null)
 
-// Tooltip state - token
-const tokenTooltipVisible = ref(false)
-const tokenTooltipPosition = ref({ x: 0, y: 0 })
-const tokenTooltipEl = ref<HTMLElement | null>(null)
-const tokenTooltipData = ref<AdminUsageLog | null>(null)
+// Tooltip state - latency
+const latencyTooltipVisible = ref(false)
+const latencyTooltipPosition = ref({ x: 0, y: 0 })
+const latencyTooltipEl = ref<HTMLElement | null>(null)
+const latencyTooltipPlacement = ref<SideTooltipPlacement>('right')
+const latencyTooltipData = ref<AdminUsageLog | null>(null)
 
-const getRequestTypeLabel = (row: AdminUsageLog): string => {
-  const requestType = resolveUsageRequestType(row)
-  if (requestType === 'cyber') return t('usage.cyber')
-  if (requestType === 'live') return t('usage.live')
-  if (requestType === 'ws_v2') return t('usage.ws')
-  if (requestType === 'stream') return t('usage.stream')
-  if (requestType === 'sync') return t('usage.sync')
-  return t('usage.unknown')
+const getRequestTypeBadges = (row: AdminUsageLog) => {
+  if (resolveUsageRequestType(row) === 'live') {
+    return {
+      primary: {
+        label: t('usage.live'),
+        className: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-200'
+      },
+      secondary: null
+    }
+  }
+  const badges = getUsageRequestTypeBadgeParts(row, t)
+  if (!showAccountBilling && (row.image_count ?? 0) > 0) {
+    return { ...badges, secondary: null }
+  }
+  return badges
 }
-
-const getRequestTypeBadgeClass = (row: AdminUsageLog): string => {
-  const requestType = resolveUsageRequestType(row)
-  if (requestType === 'cyber') return 'bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200'
-  if (requestType === 'live') return 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-200'
-  if (requestType === 'ws_v2') return 'bg-violet-100 text-violet-800 dark:bg-violet-900 dark:text-violet-200'
-  if (requestType === 'stream') return 'bg-blue-100 text-blue-800 dark:bg-blue-900 dark:text-blue-200'
-  if (requestType === 'sync') return 'bg-gray-100 text-gray-800 dark:bg-gray-700 dark:text-gray-200'
-  return 'bg-amber-100 text-amber-800 dark:bg-amber-900 dark:text-amber-200'
-}
-
-
 
 const formatUserAgent = (ua: string): string => {
   return ua
 }
 
-// 超过 1 分钟简化为 "Xm Ys"，免去人工换算（超过 1 小时再进位为 "Xh Ym"）
-const formatDuration = (ms: number | null | undefined): string => {
-  if (ms == null) return '-'
-  if (ms < 1000) return `${ms}ms`
-  if (ms < 60_000) return `${(ms / 1000).toFixed(2)}s`
-  const totalSec = Math.round(ms / 1000)
+const normalizeLatencyMs = (ms: number | string | null | undefined): number | null => {
+  if (ms == null) return null
+  const value = typeof ms === 'number' ? ms : Number(ms)
+  return Number.isFinite(value) ? value : null
+}
+
+// 超过 1 分钟简化为 "Xm Ys"，免去人工换算（超过 1 小时再进位为 "Xh Ym"）。
+const formatDuration = (ms: number | string | null | undefined): string => {
+  const value = normalizeLatencyMs(ms)
+  if (value == null) return '-'
+  if (value < 1000) return `${value}ms`
+  if (value < 60_000) return `${(value / 1000).toFixed(2)}s`
+  const totalSec = Math.round(value / 1000)
   if (totalSec < 3600) return `${Math.floor(totalSec / 60)}m ${totalSec % 60}s`
   return `${Math.floor(totalSec / 3600)}h ${Math.floor((totalSec % 3600) / 60)}m`
 }
@@ -813,7 +812,8 @@ const formatDuration = (ms: number | null | undefined): string => {
 const placeTooltip = async (
   rect: DOMRect,
   tipEl: Ref<HTMLElement | null>,
-  position: Ref<{ x: number; y: number }>
+  position: Ref<{ x: number; y: number }>,
+  placement: Ref<SideTooltipPlacement>
 ) => {
   // 先放在左上角渲染，测量时宽度不受右侧剩余空间挤压
   position.value = { x: 0, y: 0 }
@@ -828,9 +828,163 @@ const placeTooltip = async (
     'right'
   )
   position.value = { x: left, y: top }
+  placement.value = left >= rect.right ? 'right' : 'left'
+}
+
+const getFirstLatencyHint = (row: AdminUsageLog): string => {
+  const hint = t('usage.latencyFirstTokenHint')
+  return getUsageFirstLatency(row).source === 'first_byte'
+    ? `${hint} ${t('usage.latencyFirstTokenFallbackHint')}`
+    : hint
+}
+
+// 同步健康条与首延迟展示值一致；其它请求保留首 Token / 首字节的既有健康分档。
+const latencyHealthMs = (row: AdminUsageLog): number | null =>
+  resolveUsageRequestType(row) === 'sync'
+    ? getUsageFirstLatency(row).ms
+    : normalizeLatencyMs(row.first_token_ms) ?? normalizeLatencyMs(row.first_byte_ms)
+
+const initialLatencySeverity = (row: AdminUsageLog) =>
+  firstTokenSeverity(latencyHealthMs(row) ?? 0)
+
+const normalizeLatencyDetailMs = (ms: number | string | null | undefined): number | null => {
+  if (typeof ms !== 'number' && (typeof ms !== 'string' || ms.trim() === '')) return null
+  const value = normalizeLatencyMs(ms)
+  return value != null && value >= 0 ? value : null
+}
+
+const getLatencyDetailItems = (row: AdminUsageLog | null) => {
+  if (!row) return []
+  const total = normalizeLatencyDetailMs(row.duration_ms)
+  const firstByte = normalizeLatencyDetailMs(row.first_byte_ms)
+  const upstream = normalizeLatencyDetailMs(row.upstream_latency_ms)
+  const requestDuration = upstream != null && firstByte != null && upstream >= firstByte ? upstream - firstByte : null
+  const response = total != null && firstByte != null && total >= firstByte ? total - firstByte : null
+  const outputDuration = getUsageOutputDuration(row)
+  const outputRate = getUsageOutputRate(row)
+  return [
+    { key: 'auth', label: t('usage.latencyDetailAuth'), value: normalizeLatencyDetailMs(row.auth_latency_ms) },
+    { key: 'routing', label: t('usage.latencyDetailRouting'), value: normalizeLatencyDetailMs(row.routing_latency_ms) },
+    { key: 'request-duration', label: t('usage.latencyDetailRequestDuration'), value: requestDuration },
+    { key: 'first-byte', label: t('usage.latencyDetailFirstByte'), value: firstByte },
+    { key: 'first-event', label: t('usage.latencyDetailFirstEvent'), value: normalizeLatencyDetailMs(row.stream_first_event_ms) },
+    { key: 'response', label: t('usage.latencyDetailResponse'), value: response },
+    { key: 'output-duration', label: t('usage.latencyOutputDuration'), value: outputDuration },
+    { key: 'output-rate', label: t('usage.latencyOutputRate'), value: outputRate },
+    { key: 'total', label: t('usage.latencyDetailTotal'), value: total },
+  ].filter(item => item.value != null)
+}
+
+const imageUnitPrice = (row: AdminUsageLog | null): number => {
+  if (!row || row.image_count <= 0) return 0
+  const total = row.total_cost ?? 0
+  const price = total / row.image_count
+  return Number.isFinite(price) ? price : 0
+}
+
 const effectiveActualCost = (row: Pick<AdminUsageLog, 'actual_cost' | 'display_actual_cost'>): number => {
   const value = row.display_actual_cost ?? row.actual_cost ?? 0
   return Number.isFinite(value) ? value : 0
+}
+
+const accountBilled = (row: {
+  total_cost?: number | null
+  account_stats_cost?: number | null
+  account_rate_multiplier?: number | null
+}): number => {
+  const base = row.account_stats_cost != null ? row.account_stats_cost : (row.total_cost ?? 0)
+  const result = base * (row.account_rate_multiplier ?? 1)
+  return Number.isFinite(result) ? result : 0
+}
+
+const isImageUsage = (row: Pick<AdminUsageLog, 'billing_mode' | 'image_count'> | null | undefined): boolean => {
+  return (row?.image_count ?? 0) > 0 && row?.billing_mode !== BILLING_MODE_TOKEN
+}
+
+
+const getDisplayBillingMode = (row: Pick<AdminUsageLog, 'billing_mode' | 'image_count'> | null | undefined): string | null | undefined => {
+  if (isImageUsage(row)) {
+    return BILLING_MODE_IMAGE
+  }
+  return row?.billing_mode
+}
+
+type UsageRouteLog = AdminUsageLog & {
+  current_group?: Group | null
+  group_ids?: number[] | null
+  multi_group_routing_enabled?: boolean | null
+  current_group_unavailable_reason?: string | null
+}
+
+type UsageRouteGroupItem = {
+  id: number | null
+  name: string
+  platform?: GroupPlatform
+  subscription_type?: SubscriptionType
+  rate_multiplier?: number
+}
+
+const normalizeUsageRouteGroup = (group: Group | null | undefined, fallbackId?: number | null): UsageRouteGroupItem | null => {
+  if (group) {
+    return {
+      id: group.id,
+      name: group.name,
+      platform: group.platform,
+      subscription_type: group.subscription_type,
+      rate_multiplier: group.rate_multiplier,
+    }
+  }
+  if (fallbackId != null) return { id: fallbackId, name: `#${fallbackId}` }
+  return null
+}
+
+const getUsageGroupById = (log: UsageRouteLog, groupId: number): UsageRouteGroupItem => {
+  if (log.current_group?.id === groupId) return normalizeUsageRouteGroup(log.current_group, groupId)!
+  if (log.group?.id === groupId) return normalizeUsageRouteGroup(log.group, groupId)!
+  return { id: groupId, name: `#${groupId}` }
+}
+
+const getUsageGroupRouteItems = (log: UsageRouteLog): UsageRouteGroupItem[] => {
+  if (log.group_ids?.length) {
+    return log.group_ids.map((groupId) => getUsageGroupById(log, groupId))
+  }
+
+  const currentGroup = normalizeUsageRouteGroup(log.current_group || log.group, log.group_id)
+  return currentGroup ? [currentGroup] : []
+}
+
+const hasUpstreamUsage = (row: AdminUsageLog | null): boolean => {
+  return row?.upstream_usage_quantity != null && !!row.upstream_usage_unit
+}
+
+const translateWithFallback = (key: string, fallback: string): string => {
+  const translated = t(key)
+  return translated === key ? fallback : translated
+}
+
+const formatUpstreamUsageQuantity = (row: AdminUsageLog | null): string => {
+  const value = row?.upstream_usage_quantity
+  return value == null ? '-' : value.toFixed(6)
+}
+
+const formatUpstreamUsageUnit = (row: AdminUsageLog | null): string => {
+  const unit = row?.upstream_usage_unit
+  if (!unit) return '-'
+  return translateWithFallback(`usage.upstreamUsageUnits.${unit}`, unit)
+}
+
+const formatUpstreamUsageRate = (row: AdminUsageLog | null): string => {
+  const value = row?.upstream_usage_usd_per_unit
+  if (value == null) return '-'
+  // Trim trailing zeros; whole-dollar rates keep two decimals ($1.00, $0.04).
+  const formatted = value.toFixed(6).replace(/0+$/, '').replace(/\.$/, '.00')
+  return `$${formatted}/${formatUpstreamUsageUnit(row)}`
+}
+
+const formatUpstreamUsageSource = (row: AdminUsageLog | null): string => {
+  const source = row?.upstream_usage_source
+  if (!source) return '-'
+  return translateWithFallback(`usage.upstreamUsageSources.${source}`, source)
 }
 
 const getCacheCreationPriceTokens = (row: AdminUsageLog): number => {
@@ -842,6 +996,10 @@ const getCacheCreationPriceTokens = (row: AdminUsageLog): number => {
     .reduce((total, tokens) => total + (Number.isFinite(tokens) && tokens > 0 ? tokens : 0), 0)
 }
 
+
+const showModelBillingDetails = (row: AdminUsageLog | null): boolean => {
+  if (!row || isImageUsage(row)) return false
+  if (row.billing_mode && row.billing_mode !== BILLING_MODE_TOKEN) return false
   return getUsageBillingMultiplier(row.service_tier, row.long_context_billing_applied) != null
 }
 
@@ -851,7 +1009,7 @@ const showTooltip = (event: MouseEvent, row: AdminUsageLog) => {
   const rect = target.getBoundingClientRect()
   tooltipData.value = row
   tooltipVisible.value = true
-  placeTooltip(rect, tooltipEl, tooltipPosition)
+  placeTooltip(rect, tooltipEl, tooltipPosition, tooltipPlacement)
 }
 
 const hideTooltip = () => {
@@ -859,17 +1017,18 @@ const hideTooltip = () => {
   tooltipData.value = null
 }
 
-// Token tooltip functions
-const showTokenTooltip = (event: MouseEvent, row: AdminUsageLog) => {
+
+const showLatencyTooltip = (event: MouseEvent, row: AdminUsageLog) => {
   const target = event.currentTarget as HTMLElement
   const rect = target.getBoundingClientRect()
-  tokenTooltipData.value = row
-  tokenTooltipVisible.value = true
-  placeTooltip(rect, tokenTooltipEl, tokenTooltipPosition)
+  latencyTooltipData.value = row
+  latencyTooltipVisible.value = true
+  placeTooltip(rect, latencyTooltipEl, latencyTooltipPosition, latencyTooltipPlacement)
 }
 
-const hideTokenTooltip = () => {
-  tokenTooltipVisible.value = false
-  tokenTooltipData.value = null
+const hideLatencyTooltip = () => {
+  latencyTooltipVisible.value = false
+  latencyTooltipData.value = null
 }
+
 </script>

@@ -435,6 +435,7 @@ func (s *OpenAIGatewayService) RecordUsageWithResult(ctx context.Context, input 
 		UpstreamEndpoint:         optionalTrimmedStringPtr(input.UpstreamEndpoint),
 		InputTokens:              actualInputTokens,
 		OutputTokens:             result.Usage.OutputTokens,
+		ThinkingTokens:           result.Usage.ThinkingTokens,
 		CacheCreationTokens:      result.Usage.CacheCreationInputTokens,
 		CacheCreation5mTokens:    result.Usage.CacheCreation5mTokens,
 		CacheCreation1hTokens:    result.Usage.CacheCreation1hTokens,
@@ -446,11 +447,18 @@ func (s *OpenAIGatewayService) RecordUsageWithResult(ctx context.Context, input 
 		TextOutputTokens:         textOutputTokens,
 		ImageOutputTokens:        result.Usage.ImageOutputTokens,
 		ImageCount:               result.ImageCount,
+		ImageInputCount:          result.ImageInputCount,
+		FileInputCount:           result.FileInputCount,
 		ImageSize:                optionalTrimmedStringPtr(result.ImageSize),
 		ImageInputSize:           optionalTrimmedStringPtr(result.ImageInputSize),
 		ImageOutputSize:          optionalTrimmedStringPtr(result.ImageOutputSize),
 		ImageSizeSource:          optionalTrimmedStringPtr(result.ImageSizeSource),
 		ImageSizeBreakdown:       imageSizeBreakdown,
+		UpstreamUsageQuantity:    optionalUpstreamUsageQuantity(result.UpstreamUsage),
+		UpstreamUsageUnit:        optionalUpstreamUsageUnit(result.UpstreamUsage),
+		UpstreamUsageUSDPerUnit:  optionalUpstreamUsageUSDPerUnit(result.UpstreamUsage),
+		UpstreamUsageSource:      optionalUpstreamUsageSource(result.UpstreamUsage),
+		ContextUsagePercentage:   cloneFloat64Ptr(result.ContextUsagePercentage),
 		NativeCompactionV2:       input.NativeCompactionV2,
 	}
 	isVideoUsage := isGrokVideoUsageResult(result, billingModels)
@@ -488,7 +496,13 @@ func (s *OpenAIGatewayService) RecordUsageWithResult(ctx context.Context, input 
 	}
 	usageLog.OpenAIWSMode = result.OpenAIWSMode
 	usageLog.DurationMs = &durationMs
+	usageLog.AuthLatencyMs = result.AuthLatencyMs
+	usageLog.RoutingLatencyMs = result.RoutingLatencyMs
+	usageLog.GatewayPrepareLatencyMs = result.GatewayPrepareMs
+	usageLog.UpstreamLatencyMs = result.UpstreamLatencyMs
+	usageLog.FirstByteMs = result.FirstByteMs
 	usageLog.FirstTokenMs = result.FirstTokenMs
+	usageLog.StreamFirstEventMs = result.StreamFirstEventMs
 	usageLog.CreatedAt = time.Now()
 	// 设置渠道信息
 	usageLog.ChannelID = optionalInt64Ptr(input.ChannelID)

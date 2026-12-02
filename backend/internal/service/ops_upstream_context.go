@@ -22,12 +22,21 @@ const (
 	OpsUpstreamErrorsKey       = "ops_upstream_errors"
 	OpsUpstreamModelKey        = "ops_upstream_model"
 
+	OpsRequestErrorStatusCodeKey = "ops_request_error_status_code"
+	OpsRequestErrorTypeKey       = "ops_request_error_type"
+	OpsRequestErrorMessageKey    = "ops_request_error_message"
+	OpsRequestErrorDetailKey     = "ops_request_error_detail"
+
 	// Optional stage latencies (milliseconds) for troubleshooting and alerting.
-	OpsAuthLatencyMsKey      = "ops_auth_latency_ms"
-	OpsRoutingLatencyMsKey   = "ops_routing_latency_ms"
-	OpsUpstreamLatencyMsKey  = "ops_upstream_latency_ms"
-	OpsResponseLatencyMsKey  = "ops_response_latency_ms"
-	OpsTimeToFirstTokenMsKey = "ops_time_to_first_token_ms"
+	OpsAuthLatencyMsKey                 = "ops_auth_latency_ms"
+	OpsRoutingLatencyMsKey              = "ops_routing_latency_ms"
+	OpsGatewayPrepareLatencyMsKey       = "ops_gateway_prepare_latency_ms"
+	OpsUpstreamLatencyMsKey             = "ops_upstream_latency_ms"
+	OpsOpenAIResponseHeaderLatencyMsKey = "ops_openai_response_header_latency_ms"
+	OpsResponseLatencyMsKey             = "ops_response_latency_ms"
+	OpsTimeToFirstTokenMsKey            = "ops_time_to_first_token_ms"
+	OpsFirstByteLatencyMsKey            = "ops_first_byte_latency_ms"
+	OpsStreamFirstEventLatencyMsKey     = "ops_stream_first_event_latency_ms"
 	// OpenAI WS 关键观测字段
 	OpsOpenAIWSQueueWaitMsKey = "ops_openai_ws_queue_wait_ms"
 	OpsOpenAIWSConnPickMsKey  = "ops_openai_ws_conn_pick_ms"
@@ -68,6 +77,15 @@ const (
 	OpsClientBusinessLimitedReasonLocalFeatureGate        = "local_feature_gate"
 	OpsClientBusinessLimitedReasonLocalPolicyDenied       = "local_policy_denied"
 	OpsClientBusinessLimitedReasonLocalModelConfiguration = "local_model_configuration"
+
+	// OpsRectifierTimeoutExhaustedKey 标记请求最终因为 OpenAI 整流器 exhausted 返回错误。
+	// ops_error_logger 会结合 Ops 高级设置决定是否忽略该类错误记录。
+	OpsRectifierTimeoutExhaustedKey = "ops_rectifier_timeout_exhausted"
+	// OpsRectifierRetryCountKey 保存单个请求内真正发生的 rectifier retry 总次数。
+	// 仅在 advance 分支累加，不包含 reconnect / failover reset 等其他重试语义。
+	OpsRectifierRetryCountKey = "ops_rectifier_retry_count"
+	// OpsOpenAIAccountSelectFailureKey 保存 OpenAI 账号选择失败的结构化排障信息。
+	OpsOpenAIAccountSelectFailureKey = "ops_openai_account_select_failure"
 )
 
 func MarkResponseCommitted(c *gin.Context) { c.Set(ResponseCommittedKey, true) }
@@ -106,6 +124,35 @@ func ClearOpsUpstreamModel(c *gin.Context) {
 		return
 	}
 	c.Set(OpsUpstreamModelKey, "")
+}
+
+func GetOpsLatencyMs(c *gin.Context, key string) int64 {
+	if c == nil || strings.TrimSpace(key) == "" {
+		return 0
+	}
+	v, ok := c.Get(key)
+	if !ok {
+		return 0
+	}
+	switch value := v.(type) {
+	case int:
+		if value > 0 {
+			return int64(value)
+		}
+	case int32:
+		if value > 0 {
+			return int64(value)
+		}
+	case int64:
+		if value > 0 {
+			return value
+		}
+	case float64:
+		if value > 0 {
+			return int64(value)
+		}
+	}
+	return 0
 }
 
 func MarkOpsClientBusinessLimited(c *gin.Context, reason string) {
@@ -280,24 +327,35 @@ func markOpsStreamError(c *gin.Context, streamErr OpsStreamError) {
 		if value, ok := c.Get(OpsStreamTurnKey); ok {
 			streamErr.Turn, _ = value.(int)
 		}
-		var errorsForRequest []OpsStreamError
-		if value, ok := c.Get(OpsStreamErrorsKey); ok {
-			errorsForRequest, _ = value.([]OpsStreamError)
-		}
-		if len(errorsForRequest) > 0 && errorsForRequest[len(errorsForRequest)-1].Turn == streamErr.Turn {
-			return
-		}
-		errorsForRequest = append(errorsForRequest, streamErr)
-		if len(errorsForRequest) > maxOpsStreamErrorsPerRequest {
-			errorsForRequest = append([]OpsStreamError(nil), errorsForRequest[len(errorsForRequest)-maxOpsStreamErrorsPerRequest:]...)
-		}
-		c.Set(OpsStreamErrorsKey, errorsForRequest)
-		c.Set(OpsStreamErrorKey, streamErr)
+		appendOpsStreamFailureSnapshot(c, streamErr)
 		return
 	}
 	if _, exists := c.Get(OpsStreamErrorKey); exists {
 		return
 	}
+	c.Set(OpsStreamErrorKey, streamErr)
+}
+
+// appendOpsStreamFailureSnapshot commits an already attributed WS failure.
+// Callers serialize commits; do not re-snapshot the current (possibly next) turn.
+func appendOpsStreamFailureSnapshot(c *gin.Context, streamErr OpsStreamError) {
+	if c == nil {
+		return
+	}
+	var existing []OpsStreamError
+	if value, ok := c.Get(OpsStreamErrorsKey); ok {
+		existing, _ = value.([]OpsStreamError)
+	}
+	for _, previous := range existing {
+		if previous.Turn == streamErr.Turn {
+			return
+		}
+	}
+	existing = append(append([]OpsStreamError(nil), existing...), streamErr)
+	if len(existing) > maxOpsStreamErrorsPerRequest {
+		existing = existing[len(existing)-maxOpsStreamErrorsPerRequest:]
+	}
+	c.Set(OpsStreamErrorsKey, existing)
 	c.Set(OpsStreamErrorKey, streamErr)
 }
 
@@ -402,6 +460,67 @@ func GetOpsStreamErrors(c *gin.Context) []OpsStreamError {
 // original upstream status code before mapping it to a client-facing code.
 func SetOpsUpstreamError(c *gin.Context, upstreamStatusCode int, upstreamMessage, upstreamDetail string) {
 	setOpsUpstreamError(c, upstreamStatusCode, upstreamMessage, upstreamDetail)
+}
+
+func MarkOpsRectifierTimeoutExhausted(c *gin.Context) {
+	if c == nil {
+		return
+	}
+	c.Set(OpsRectifierTimeoutExhaustedKey, true)
+}
+
+func IsOpsRectifierTimeoutExhausted(c *gin.Context) bool {
+	if c == nil {
+		return false
+	}
+	v, ok := c.Get(OpsRectifierTimeoutExhaustedKey)
+	if !ok {
+		return false
+	}
+	flag, _ := v.(bool)
+	return flag
+}
+
+func GetOpsRectifierRetryCount(c *gin.Context) int {
+	if c == nil {
+		return 0
+	}
+	v, ok := c.Get(OpsRectifierRetryCountKey)
+	if !ok {
+		return 0
+	}
+	switch value := v.(type) {
+	case int:
+		if value > 0 {
+			return value
+		}
+	case int32:
+		if value > 0 {
+			return int(value)
+		}
+	case int64:
+		if value > 0 {
+			return int(value)
+		}
+	case float64:
+		if value > 0 {
+			return int(value)
+		}
+	}
+	return 0
+}
+
+func SetOpsRectifierRetryCount(c *gin.Context, count int) {
+	if c == nil || count < 0 {
+		return
+	}
+	c.Set(OpsRectifierRetryCountKey, count)
+}
+
+func IncrementOpsRectifierRetryCount(c *gin.Context) int {
+	count := GetOpsRectifierRetryCount(c) + 1
+	SetOpsRectifierRetryCount(c, count)
+	return count
 }
 
 func setOpsUpstreamError(c *gin.Context, upstreamStatusCode int, upstreamMessage, upstreamDetail string) {

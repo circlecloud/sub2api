@@ -184,9 +184,9 @@ func TestIsUpstreamModelRestrictedByChannel_CompactMappingMatchesForwardPath(t *
 			require.False(t, svc.isUpstreamModelRestrictedByChannel(
 				ctx, 10, account, "gpt-5.4", true,
 			))
-			require.True(t, svc.isUpstreamModelRestrictedByChannel(
-				context.Background(), 10, account, "gpt-5.4", true,
-			), "without the forward-model context the restriction check follows a different chain")
+			// Local contract: channel mapping sources are allowed without forward-model context.
+			require.False(t, svc.isUpstreamModelRestrictedByChannel(context.Background(), 10, account, "gpt-5.4", true))
+			require.True(t, svc.isUpstreamModelRestrictedByChannel(context.Background(), 10, account, "gpt-5.4-unknown", true))
 		})
 	}
 }

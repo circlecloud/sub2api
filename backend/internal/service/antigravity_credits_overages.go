@@ -164,8 +164,9 @@ func shouldMarkCreditsExhausted(resp *http.Response, respBody []byte, reqErr err
 }
 
 type creditsOveragesRetryResult struct {
-	handled bool
-	resp    *http.Response
+	handled          bool
+	resp             *http.Response
+	firstByteTracker *FirstByteTracker
 }
 
 // attemptCreditsOveragesRetry 在确认免费配额耗尽后，尝试注入 AI Credits 继续请求。
