@@ -65,7 +65,7 @@
             </div>
             <div v-if="hasPaymentType(order)" class="flex justify-between">
               <span class="text-gray-500 dark:text-gray-400">{{ t('payment.orders.paymentMethod') }}</span>
-              <span class="font-medium text-gray-900 dark:text-white">{{ t(paymentMethodI18nKey(order.payment_type), normalizedOrderPaymentType(order.payment_type)) }}</span>
+              <span class="font-medium text-gray-900 dark:text-white">{{ orderPaymentMethodDisplay }}</span>
             </div>
             <div class="flex justify-between">
               <span class="text-gray-500 dark:text-gray-400">{{ t('payment.orders.status') }}</span>
@@ -130,6 +130,7 @@ type ResolvedOrder = PaymentOrder | PublicOrderVerifyResult
 const order = ref<ResolvedOrder | null>(null)
 const loading = ref(true)
 const currency = ref('CNY')
+const recoveredProviderDisplayName = ref('')
 
 interface ReturnInfo {
   outTradeNo: string
@@ -194,6 +195,13 @@ const statusTitle = computed(() => {
 function normalizedOrderPaymentType(paymentType: string): string {
   return normalizePaymentMethodForDisplay(paymentType || '') || paymentType || ''
 }
+
+const orderPaymentMethodDisplay = computed(() => {
+  const recoveredProviderName = recoveredProviderDisplayName.value.trim()
+  if (recoveredProviderName) return recoveredProviderName
+  if (!hasPaymentType(order.value)) return ''
+  return t(paymentMethodI18nKey(order.value.payment_type), normalizedOrderPaymentType(order.value.payment_type))
+})
 
 function formatGatewayAmount(value: number): string {
   return formatPaymentAmount(value, currency.value, localeCode.value)
@@ -377,6 +385,7 @@ onMounted(async () => {
     routeOrderId,
     routeOutTradeNo: outTradeNo,
   })
+  recoveredProviderDisplayName.value = restored?.providerDisplayName?.trim() || ''
   if (restored?.orderId) {
     orderId = restored.orderId
   }

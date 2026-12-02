@@ -5,7 +5,7 @@
       <label class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">
         {{ t('payment.quickAmounts') }}
       </label>
-      <div class="grid grid-cols-3 gap-x-4 gap-y-4 pt-2">
+      <div class="grid gap-x-4 gap-y-4 pt-2" :class="filteredAmounts.length <= 4 && !showSecondLine ? 'grid-cols-4' : 'grid-cols-3'">
         <button
           v-for="amt in filteredAmounts"
           :key="amt"

@@ -180,12 +180,12 @@
             <!-- Brand logo overlay -->
             <div class="pointer-events-none absolute inset-0 flex items-center justify-center">
               <span :class="['rounded-full p-2 shadow ring-2 ring-white', qrLogoBgClass]">
-                <img :src="qrLogoIcon" alt="" class="h-5 w-5 brightness-0 invert" />
+                <img v-if="qrLogoIcon" :src="qrLogoIcon" :alt="qrLogoAlt" :class="qrLogoIconClass" />
               </span>
             </div>
           </div>
           <p v-if="scanHint" class="text-center text-sm text-gray-500 dark:text-gray-400">{{ scanHint }}</p>
-          <button v-if="payUrl" class="btn btn-secondary text-sm" @click="reopenPopup">
+          <button v-if="showReopenPayButton" class="btn btn-secondary text-sm" @click="reopenPopup">
             {{ t('payment.qr.openPayWindow') }}
           </button>
         </div>
@@ -229,14 +229,15 @@ import { usePaymentStore } from '@/stores/payment'
 import { useAppStore } from '@/stores'
 import { paymentAPI } from '@/api/payment'
 import { extractI18nErrorMessage } from '@/utils/apiError'
-import { getPaymentPopupFeatures, isBuiltInAlipayMethod, isBuiltInWxpayMethod } from '@/components/payment/providerConfig'
+import { getPaymentPopupFeatures } from '@/components/payment/providerConfig'
 import { currencySymbol, formatPaymentAmount, normalizePaymentCurrency } from '@/components/payment/currency'
+import { normalizeVisibleMethod } from '@/components/payment/paymentFlow'
 import type { PaymentOrder } from '@/types/payment'
 import Icon from '@/components/icons/Icon.vue'
 import QRCode from 'qrcode'
 import alipayIcon from '@/assets/icons/alipay.svg'
 import wxpayIcon from '@/assets/icons/wxpay.svg'
-import paymentIcon from '@/assets/icons/payment.svg'
+import miaopayIcon from '@/assets/icons/miaopay.svg'
 import {
   createAlipayDeepLinkLauncher,
   type AlipayDeepLinkLauncher,
@@ -250,6 +251,7 @@ const props = defineProps<{
   qrCode: string
   expiresAt: string
   paymentType: string
+  providerDisplayName?: string
   payUrl?: string
   orderType?: string
   currency?: string
@@ -296,40 +298,60 @@ let alipayLauncher: AlipayDeepLinkLauncher | null = null
 const VERIFY_RETRY_INTERVAL_MS = 15000
 const VERIFY_RETRY_MAX_ATTEMPTS = 6
 
-const isAlipay = computed(() => isBuiltInAlipayMethod(props.paymentType))
-const isWxpay = computed(() => isBuiltInWxpayMethod(props.paymentType))
+const paymentBrand = computed(() => normalizeVisibleMethod(props.paymentType) || props.paymentType.trim().toLowerCase())
+const isAlipay = computed(() => paymentBrand.value === 'alipay')
+const isWxpay = computed(() => paymentBrand.value === 'wxpay')
 const isMobileAlipayDeepLink = computed(() => props.mobileAlipayDeepLink === true && isAlipay.value && !!qrUrl.value)
 const showQRCode = computed(() => !!qrUrl.value && (!isMobileAlipayDeepLink.value || deepLinkFallbackVisible.value))
 
 const qrBorderClass = computed(() => {
-  if (isAlipay.value) return 'border-[#00AEEF] bg-blue-50 dark:border-[#00AEEF]/70 dark:bg-blue-950/20'
-  if (isWxpay.value) return 'border-[#2BB741] bg-green-50 dark:border-[#2BB741]/70 dark:bg-green-950/20'
+  if (paymentBrand.value === 'alipay') return 'border-[#00AEEF] bg-blue-50 dark:border-[#00AEEF]/70 dark:bg-blue-950/20'
+  if (paymentBrand.value === 'wxpay') return 'border-[#2BB741] bg-green-50 dark:border-[#2BB741]/70 dark:bg-green-950/20'
+  if (paymentBrand.value === 'miaopay') return 'border-[#F97316] bg-orange-50 dark:border-[#F97316]/70 dark:bg-orange-950/20'
   return 'border-gray-200 bg-white dark:border-dark-600 dark:bg-dark-800'
 })
 
 const qrLogoBgClass = computed(() => {
-  if (isAlipay.value) return 'bg-[#00AEEF]'
-  if (isWxpay.value) return 'bg-[#2BB741]'
+  if (paymentBrand.value === 'alipay') return 'bg-[#00AEEF]'
+  if (paymentBrand.value === 'wxpay') return 'bg-[#2BB741]'
+  if (paymentBrand.value === 'miaopay') return 'bg-white'
   return 'bg-gray-400'
 })
 
 const qrLogoIcon = computed(() => {
-  if (isAlipay.value) return alipayIcon
-  if (isWxpay.value) return wxpayIcon
-  return paymentIcon
+  if (paymentBrand.value === 'alipay') return alipayIcon
+  if (paymentBrand.value === 'wxpay') return wxpayIcon
+  if (paymentBrand.value === 'miaopay') return miaopayIcon
+  return ''
 })
 
+const qrLogoAlt = computed(() => {
+  if (!qrLogoIcon.value) return ''
+  return t(`payment.methods.${paymentBrand.value}`)
+})
+
+const qrLogoIconClass = computed(() => (
+  paymentBrand.value === 'miaopay'
+    ? 'h-5 w-5'
+    : 'h-5 w-5 brightness-0 invert'
+))
+
 const scanTitle = computed(() => {
-  if (isAlipay.value) return t('payment.qr.scanAlipay')
-  if (isWxpay.value) return t('payment.qr.scanWxpay')
+  const providerDisplayName = props.providerDisplayName?.trim()
+  if (providerDisplayName) return providerDisplayName
+  if (paymentBrand.value === 'alipay') return t('payment.qr.scanAlipay')
+  if (paymentBrand.value === 'wxpay') return t('payment.qr.scanWxpay')
   return t('payment.qr.scanToPay')
 })
 
 const scanHint = computed(() => {
-  if (isAlipay.value) return t('payment.qr.scanAlipayHint')
-  if (isWxpay.value) return t('payment.qr.scanWxpayHint')
+  if (paymentBrand.value === 'alipay') return t('payment.qr.scanAlipayHint')
+  if (paymentBrand.value === 'wxpay') return t('payment.qr.scanWxpayHint')
+  if (paymentBrand.value === 'miaopay') return t('payment.qr.scanMiaopayHint')
   return ''
 })
+
+const showReopenPayButton = computed(() => Boolean(props.payUrl) && paymentBrand.value !== 'miaopay')
 
 const countdownDisplay = computed(() => {
   const m = Math.floor(remainingSeconds.value / 60)

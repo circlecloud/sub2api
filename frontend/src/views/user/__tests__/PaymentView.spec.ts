@@ -20,6 +20,9 @@ const routerResolve = vi.hoisted(() => vi.fn(() => ({ href: '/payment/stripe?moc
 const createOrder = vi.hoisted(() => vi.fn())
 const refreshUser = vi.hoisted(() => vi.fn())
 const fetchActiveSubscriptions = vi.hoisted(() => vi.fn().mockResolvedValue(undefined))
+const activeSubscriptionsState = vi.hoisted(() => ({
+  value: [] as Array<Record<string, any>>,
+}))
 const showError = vi.hoisted(() => vi.fn())
 const showInfo = vi.hoisted(() => vi.fn())
 const showWarning = vi.hoisted(() => vi.fn())
@@ -88,7 +91,7 @@ vi.mock('@/stores/payment', () => ({
 
 vi.mock('@/stores/subscriptions', () => ({
   useSubscriptionStore: () => ({
-    activeSubscriptions: [],
+    activeSubscriptions: activeSubscriptionsState.value,
     fetchActiveSubscriptions,
   }),
 }))
@@ -190,6 +193,26 @@ function checkoutInfoWithPlansFixture(options: {
         },
       },
       plans: [plan],
+    },
+  }
+}
+
+function checkoutInfoWithMiaopayFixture() {
+  return {
+    data: {
+      ...checkoutInfoFixture().data,
+      methods: {
+        miaopay: {
+          daily_limit: 0,
+          daily_used: 0,
+          daily_remaining: 0,
+          single_min: 0,
+          single_max: 0,
+          fee_rate: 1.5,
+          available: true,
+          display_name: '圈云支付',
+        },
+      },
     },
   }
 }
@@ -393,7 +416,7 @@ describe('PaymentView recharge rate preview', () => {
   it('uses the selected payment method currency in both locale templates', async () => {
     translate.mockClear()
     routeState.path = '/purchase'
-    routeState.query = {}
+    routeState.query = { tab: 'recharge' }
     getCheckoutInfo.mockReset().mockResolvedValue(checkoutInfoFixture({
       balance_recharge_multiplier: 0.5,
       methods: {
@@ -414,6 +437,8 @@ describe('PaymentView recharge rate preview', () => {
       },
     })
     await flushPromises()
+
+    expect(wrapper.find('[data-testid="recharge-modal"]').exists()).toBe(true)
     wrapper.getComponent(AmountInput).vm.$emit('update:modelValue', 10)
     await flushPromises()
 
@@ -523,13 +548,15 @@ describe('PaymentView payment recovery', () => {
     routeState.query = {}
     routerReplace.mockReset().mockResolvedValue(undefined)
     routerPush.mockReset().mockResolvedValue(undefined)
-    routerResolve.mockClear()
+    routerResolve.mockReset().mockReturnValue({ href: '/payment/stripe?mock=1' })
     createOrder.mockReset()
     refreshUser.mockReset()
     fetchActiveSubscriptions.mockReset().mockResolvedValue(undefined)
+    activeSubscriptionsState.value = []
     showError.mockReset()
     showInfo.mockReset()
     showWarning.mockReset()
+    getCheckoutInfo.mockReset().mockResolvedValue(checkoutInfoWithMiaopayFixture())
     bridgeInvoke.mockReset()
     window.localStorage.clear()
     ;(window as Window & { WeixinJSBridge?: { invoke: typeof bridgeInvoke } }).WeixinJSBridge = undefined
@@ -591,12 +618,184 @@ describe('PaymentView payment recovery', () => {
     })
     await flushPromises()
     await flushPromises()
+
+    const setupState = wrapper.vm.$.setupState as any
+    expect(setupState.paymentState.paymentType).toBe('ldc')
+    expect(setupState.selectedMethod).toBe('ldc')
+
     await wrapper.find('[data-test="payment-done"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="open-recharge-modal-button"]').trigger('click')
     await flushPromises()
 
     expect(wrapper.find('[data-test="method-selector"]').text()).toBe('ldc')
   })
 })
+
+describe('PaymentView visible payment methods', () => {
+  beforeEach(() => {
+    vi.useRealTimers()
+    routeState.path = '/purchase'
+    routeState.query = {}
+    routerReplace.mockReset().mockResolvedValue(undefined)
+    routerPush.mockReset().mockResolvedValue(undefined)
+    routerResolve.mockReset().mockReturnValue({ href: '/payment/stripe?mock=1' })
+    createOrder.mockReset()
+    refreshUser.mockReset()
+    fetchActiveSubscriptions.mockReset().mockResolvedValue(undefined)
+    activeSubscriptionsState.value = []
+    showError.mockReset()
+    showInfo.mockReset()
+    showWarning.mockReset()
+    getCheckoutInfo.mockReset().mockResolvedValue(checkoutInfoWithMiaopayFixture())
+    bridgeInvoke.mockReset()
+    window.localStorage.clear()
+    ;(window as Window & { WeixinJSBridge?: { invoke: typeof bridgeInvoke } }).WeixinJSBridge = {
+      invoke: bridgeInvoke,
+    }
+  })
+
+  it('defaults to subscriptions and opens the recharge modal from the sidebar', async () => {
+    getCheckoutInfo.mockResolvedValue(checkoutInfoWithPlansFixture())
+
+    const wrapper = shallowMount(PaymentView, {
+      global: {
+        stubs: {
+          AppLayout: { template: '<div><slot /></div>' },
+          Teleport: true,
+          Transition: false,
+        },
+      },
+    })
+    await flushPromises()
+
+    const setupState = wrapper.vm.$.setupState as any
+    expect(wrapper.find('[data-testid="payment-sidebar"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="balance-card"]').text()).toContain('payment.currentBalance')
+    expect(wrapper.find('[data-testid="recharge-modal"]').exists()).toBe(false)
+
+    await wrapper.get('[data-testid="open-recharge-modal-button"]').trigger('click')
+    await flushPromises()
+
+    expect(setupState.showRechargeModal).toBe(true)
+    expect(setupState.amount).toBe(10)
+    expect(wrapper.find('[data-testid="recharge-modal"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="recharge-modal"]').text()).toContain('payment.creditedBalance')
+    expect(wrapper.find('[data-testid="recharge-modal"]').text()).toContain('payment.rechargeRatePreview')
+  })
+
+  it('keeps standalone Miaopay methods visible and submits them without alias fallback', async () => {
+    createOrder.mockResolvedValue({
+      order_id: 901,
+      amount: 66,
+      pay_amount: 66,
+      fee_rate: 0,
+      expires_at: '2099-01-01T00:10:00.000Z',
+      payment_type: 'miaopay',
+      qr_code: 'https://pay.example.com/miaopay/qr/901',
+      out_trade_no: 'sub2_miaopay_901',
+      provider_display_name: '圈云支付',
+    })
+
+    const wrapper = shallowMount(PaymentView, {
+      global: {
+        stubs: {
+          Teleport: true,
+          Transition: false,
+        },
+      },
+    })
+    await flushPromises()
+
+    const setupState = wrapper.vm.$.setupState as any
+    expect(setupState.enabledMethods).toEqual(['miaopay'])
+    expect(setupState.selectedMethod).toBe('miaopay')
+    expect(setupState.methodOptions[0].displayName).toBe('圈云支付')
+
+    setupState.amount = 66
+    await flushPromises()
+    await setupState.handleSubmitRecharge()
+    await flushPromises()
+
+    expect(createOrder).toHaveBeenCalledWith(expect.objectContaining({
+      payment_type: 'miaopay',
+      payment_source: 'hosted_redirect',
+    }))
+    expect(window.localStorage.getItem(PAYMENT_RECOVERY_STORAGE_KEY)).toContain('miaopay')
+    expect(window.localStorage.getItem(PAYMENT_RECOVERY_STORAGE_KEY)).toContain('圈云支付')
+  })
+})
+
+describe('PaymentView subscription confirmation', () => {
+  beforeEach(() => {
+    routeState.path = '/purchase'
+    routeState.query = {
+      tab: 'subscription',
+      group: '3',
+    }
+    routerReplace.mockReset().mockResolvedValue(undefined)
+    routerPush.mockReset().mockResolvedValue(undefined)
+    routerResolve.mockReset().mockReturnValue({ href: '/payment/stripe?mock=1' })
+    createOrder.mockReset()
+    refreshUser.mockReset()
+    fetchActiveSubscriptions.mockReset().mockResolvedValue(undefined)
+    activeSubscriptionsState.value = []
+    showError.mockReset()
+    showInfo.mockReset()
+    showWarning.mockReset()
+    getCheckoutInfo.mockReset().mockResolvedValue({
+      data: {
+        ...checkoutInfoFixture().data,
+        plans: [
+          {
+            id: 7,
+            group_id: 3,
+            name: 'Starter',
+            description: '适合日常使用',
+            price: 128,
+            original_price: 0,
+            validity_days: 30,
+            validity_unit: 'day',
+            rate_multiplier: 1,
+            daily_limit_usd: null,
+            weekly_limit_usd: null,
+            monthly_limit_usd: null,
+            features: ['支持 GPT-4', '不限请求次数'],
+            group_platform: 'openai',
+            sort_order: 1,
+            for_sale: true,
+            group_name: 'OpenAI',
+          },
+        ],
+      },
+    })
+    bridgeInvoke.mockReset()
+    window.localStorage.clear()
+    ;(window as Window & { WeixinJSBridge?: { invoke: typeof bridgeInvoke } }).WeixinJSBridge = {
+      invoke: bridgeInvoke,
+    }
+  })
+
+  it('shows plan features on the subscription confirmation view', async () => {
+    const wrapper = shallowMount(PaymentView, {
+      global: {
+        stubs: {
+          AppLayout: { template: '<div><slot /></div>' },
+          Teleport: true,
+          Transition: false,
+        },
+      },
+    })
+
+    await flushPromises()
+
+    const text = wrapper.text()
+
+    expect(text).not.toContain('payment.planFeatures')
+    expect(text).toContain('支持 GPT-4')
+    expect(text).toContain('不限请求次数')
+    expect(text.indexOf('payment.planCard.unlimited')).toBeLessThan(text.indexOf('支持 GPT-4'))
+  })
 
   it('shows minutes for active subscriptions expiring within 24 hours', async () => {
     vi.useFakeTimers()
@@ -642,6 +841,119 @@ describe('PaymentView payment recovery', () => {
     }
   })
 
+  it('lets users renew directly from the active subscription list', async () => {
+    routeState.query = {
+      tab: 'subscription',
+    }
+    activeSubscriptionsState.value = [
+      {
+        id: 101,
+        group_id: 3,
+        status: 'active',
+        expires_at: '2099-01-31T00:00:00.000Z',
+        group: {
+          name: 'OpenAI',
+          platform: 'openai',
+          rate_multiplier: 1,
+          daily_limit_usd: null,
+          weekly_limit_usd: null,
+          monthly_limit_usd: null,
+        },
+      },
+    ]
+
+    const wrapper = shallowMount(PaymentView, {
+      global: {
+        stubs: {
+          AppLayout: { template: '<div><slot /></div>' },
+          Teleport: true,
+          Transition: false,
+        },
+      },
+    })
+
+    await flushPromises()
+
+    await wrapper.get('[data-testid="active-subscription-renew-button"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('Starter')
+    expect(wrapper.text()).toContain('payment.createOrder')
+  })
+
+  it('shows a scrollable renewal plan picker when a subscription group has multiple plans', async () => {
+    routeState.query = {
+      tab: 'subscription',
+      group: '3',
+    }
+    getCheckoutInfo.mockResolvedValue({
+      data: {
+        ...checkoutInfoFixture().data,
+        plans: [
+          {
+            id: 7,
+            group_id: 3,
+            name: 'Starter Monthly',
+            description: '月付套餐',
+            price: 128,
+            original_price: 0,
+            validity_days: 30,
+            validity_unit: 'day',
+            rate_multiplier: 1,
+            daily_limit_usd: null,
+            weekly_limit_usd: null,
+            monthly_limit_usd: null,
+            features: ['支持 GPT-4'],
+            group_platform: 'openai',
+            sort_order: 1,
+            for_sale: true,
+            group_name: 'OpenAI',
+          },
+          {
+            id: 8,
+            group_id: 3,
+            name: 'Starter Yearly',
+            description: '年付套餐',
+            price: 998,
+            original_price: 0,
+            validity_days: 365,
+            validity_unit: 'day',
+            rate_multiplier: 1,
+            daily_limit_usd: null,
+            weekly_limit_usd: null,
+            monthly_limit_usd: null,
+            features: ['支持 GPT-4', '优先通道'],
+            group_platform: 'openai',
+            sort_order: 2,
+            for_sale: true,
+            group_name: 'OpenAI',
+          },
+        ],
+      },
+    })
+
+    const wrapper = shallowMount(PaymentView, {
+      global: {
+        stubs: {
+          AppLayout: { template: '<div><slot /></div>' },
+          Teleport: true,
+          Transition: false,
+        },
+      },
+    })
+
+    await flushPromises()
+
+    const modal = wrapper.get('[data-testid="renewal-plan-modal"]')
+    const modalList = wrapper.get('[data-testid="renewal-plan-modal-list"]')
+
+    expect(modalList.findAll('subscription-plan-card-stub')).toHaveLength(2)
+    expect(modal.classes()).toContain('max-h-[min(85vh,100%)]')
+    expect(modalList.classes()).toContain('overflow-y-auto')
+    expect(modalList.classes()).toContain('sm:grid-cols-2')
+  })
+})
+
 describe('PaymentView WeChat JSAPI flow', () => {
   beforeEach(() => {
     routeState.path = '/purchase'
@@ -655,6 +967,7 @@ describe('PaymentView WeChat JSAPI flow', () => {
     createOrder.mockReset()
     refreshUser.mockReset()
     fetchActiveSubscriptions.mockReset().mockResolvedValue(undefined)
+    activeSubscriptionsState.value = []
     showError.mockReset()
     showInfo.mockReset()
     showWarning.mockReset()
@@ -693,6 +1006,40 @@ describe('PaymentView WeChat JSAPI flow', () => {
       },
     })
     expect(window.localStorage.getItem(PAYMENT_RECOVERY_STORAGE_KEY)).toBeNull()
+  })
+
+  it('restores legacy direct payment snapshots as canonical visible methods', async () => {
+    routeState.query = {}
+    window.localStorage.setItem(PAYMENT_RECOVERY_STORAGE_KEY, JSON.stringify({
+      orderId: 902,
+      amount: 88,
+      qrCode: 'weixin://wxpay/bizpayurl?pr=legacy-direct',
+      expiresAt: '2099-01-01T00:10:00.000Z',
+      paymentType: 'wxpay_direct',
+      payUrl: '',
+      outTradeNo: 'legacy-direct-out-trade-no',
+      clientSecret: '',
+      payAmount: 88,
+      orderType: 'balance',
+      paymentMode: 'native',
+      resumeToken: '',
+      createdAt: Date.UTC(2099, 0, 1, 0, 0, 0),
+    }))
+
+    const wrapper = shallowMount(PaymentView, {
+      global: {
+        stubs: {
+          AppLayout: { template: '<div><slot /></div>' },
+          Teleport: true,
+          Transition: false,
+        },
+      },
+    })
+    await flushPromises()
+
+    const setupState = wrapper.vm.$.setupState as any
+    expect(setupState.selectedMethod).toBe('wxpay')
+    expect(setupState.paymentState.paymentType).toBe('wxpay')
   })
 
   it('resets payment state when JSAPI reports cancellation', async () => {
@@ -884,34 +1231,41 @@ describe('PaymentView subscription feature flag', () => {
     appStoreState.setPublicSettings(undefined)
   })
 
-  function tabLabels(wrapper: Awaited<ReturnType<typeof mountSubscriptionPlanList>>) {
-    return wrapper
-      .findAll('button')
-      .map((button) => button.text())
-      .filter((text) => text === 'payment.tabTopUp' || text === 'payment.tabSubscribe')
+  async function expectSidebarRecharge(wrapper: Awaited<ReturnType<typeof mountSubscriptionPlanList>>) {
+    const sidebar = wrapper.get('[data-testid="payment-sidebar"]')
+    expect(sidebar.get('[data-testid="balance-card"]').text()).toContain('payment.rechargeAccount')
+    expect(wrapper.find('[data-testid="recharge-modal"]').exists()).toBe(false)
+    await sidebar.get('[data-testid="open-recharge-modal-button"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="recharge-modal"]').findComponent(AmountInput).exists()).toBe(true)
+    expect(createOrder).not.toHaveBeenCalled()
   }
 
-  it('keeps the top-up / subscribe switcher when subscription_enabled is absent (opt-out default)', async () => {
+  it('keeps subscription plans and sidebar recharge when subscription_enabled is absent (opt-out default)', async () => {
     const wrapper = await mountSubscriptionPlanList(2)
 
-    expect(tabLabels(wrapper)).toEqual(['payment.tabTopUp', 'payment.tabSubscribe'])
     expect(wrapper.findAllComponents(SubscriptionPlanCard)).toHaveLength(2)
+    await expectSidebarRecharge(wrapper)
+    wrapper.unmount()
   })
 
-  it('drops the subscribe tab, hides the switcher and ignores ?tab=subscription when subscriptions are disabled', async () => {
+  it('hides subscription content and keeps sidebar recharge for ?tab=subscription when subscriptions are disabled', async () => {
     appStoreState.setPublicSettings({ subscription_enabled: false })
     const wrapper = await mountSubscriptionPlanList(2)
 
-    expect(tabLabels(wrapper)).toEqual([])
+    expect(wrapper.find('main').exists()).toBe(false)
     expect(wrapper.findAllComponents(SubscriptionPlanCard)).toHaveLength(0)
-    expect(wrapper.text()).toContain('payment.rechargeAccount')
+    await expectSidebarRecharge(wrapper)
+    wrapper.unmount()
   })
 
   it('shows an unavailable notice instead of a doomed top-up form when balance recharge is disabled too', async () => {
     appStoreState.setPublicSettings({ subscription_enabled: false })
     const wrapper = await mountSubscriptionConfirm({ checkout: { balance_disabled: true } })
 
-    expect(tabLabels(wrapper)).toEqual([])
+    expect(wrapper.find('[data-testid="payment-sidebar"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="recharge-modal"]').exists()).toBe(false)
+    expect(wrapper.findComponent(AmountInput).exists()).toBe(false)
     expect(wrapper.findAllComponents(SubscriptionPlanCard)).toHaveLength(0)
     expect(wrapper.text()).not.toContain('payment.confirmSubscription')
     expect(wrapper.text()).not.toContain('payment.rechargeAccount')
@@ -919,20 +1273,20 @@ describe('PaymentView subscription feature flag', () => {
     wrapper.unmount()
   })
 
-  it('falls back from the subscribe tab to top-up when the flag flips off after mount', async () => {
+  it('hides subscription plans and keeps sidebar recharge when the flag flips off after mount', async () => {
     const wrapper = await mountSubscriptionPlanList(2)
     expect(wrapper.findAllComponents(SubscriptionPlanCard)).toHaveLength(2)
 
     appStoreState.setPublicSettings({ subscription_enabled: false })
     await flushPromises()
 
-    expect(tabLabels(wrapper)).toEqual([])
+    expect(wrapper.find('main').exists()).toBe(false)
     expect(wrapper.findAllComponents(SubscriptionPlanCard)).toHaveLength(0)
-    expect(wrapper.text()).toContain('payment.rechargeAccount')
+    await expectSidebarRecharge(wrapper)
     wrapper.unmount()
   })
 
-  it('enters the subscribe tab when a subscription-only site turns subscriptions back on', async () => {
+  it('restores subscription plans while keeping recharge unavailable when a subscription-only site turns subscriptions back on', async () => {
     appStoreState.setPublicSettings({ subscription_enabled: false })
     const wrapper = await mountSubscriptionConfirm({ checkout: { balance_disabled: true } })
     expect(wrapper.text()).toContain('payment.billingUnavailable')
@@ -941,8 +1295,11 @@ describe('PaymentView subscription feature flag', () => {
     await flushPromises()
 
     expect(wrapper.text()).not.toContain('payment.billingUnavailable')
-    expect(wrapper.text()).not.toContain('payment.rechargeAccount')
-    expect(wrapper.findAllComponents(SubscriptionPlanCard).length).toBeGreaterThan(0)
+    expect(wrapper.get('[data-testid="balance-card"]').text()).toContain('payment.rechargeAccount')
+    expect(wrapper.find('[data-testid="open-recharge-modal-button"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="recharge-modal"]').exists()).toBe(false)
+    expect(wrapper.findComponent(AmountInput).exists()).toBe(false)
+    expect(wrapper.findAllComponents(SubscriptionPlanCard)).toHaveLength(1)
     wrapper.unmount()
   })
 })

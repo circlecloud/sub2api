@@ -109,7 +109,7 @@ func (s *PaymentService) CreateOrder(ctx context.Context, req CreateOrderRequest
 	if err != nil {
 		return nil, err
 	}
-	resp, err := s.invokeProvider(ctx, order, req, cfg, limitAmount, payAmountStr, payAmount, plan, sel)
+	resp, err := s.invokeProvider(ctx, order, req, user, cfg, limitAmount, payAmountStr, payAmount, plan, sel)
 	if err != nil {
 		_, _ = s.entClient.PaymentOrder.UpdateOneID(order.ID).
 			SetStatus(OrderStatusFailed).
@@ -302,6 +302,11 @@ func buildPaymentOrderProviderSnapshot(sel *payment.InstanceSelection, req Creat
 			snapshot["merchant_app_id"] = merchantAppID
 		}
 	}
+	if providerKey == payment.TypeMiaoPay {
+		if merchantAppID := strings.TrimSpace(sel.Config["appId"]); merchantAppID != "" {
+			snapshot["merchant_app_id"] = merchantAppID
+		}
+	}
 	if providerKey == payment.TypeEasyPay {
 		if merchantID := strings.TrimSpace(sel.Config["pid"]); merchantID != "" {
 			snapshot["merchant_id"] = merchantID
@@ -408,7 +413,7 @@ func (s *PaymentService) usesOfficialWxpayVisibleMethod(ctx context.Context) boo
 	return inst.ProviderKey == payment.TypeWxpay
 }
 
-func (s *PaymentService) invokeProvider(ctx context.Context, order *dbent.PaymentOrder, req CreateOrderRequest, cfg *PaymentConfig, limitAmount float64, payAmountStr string, payAmount float64, plan *dbent.SubscriptionPlan, sel *payment.InstanceSelection) (*CreateOrderResponse, error) {
+func (s *PaymentService) invokeProvider(ctx context.Context, order *dbent.PaymentOrder, req CreateOrderRequest, user *User, cfg *PaymentConfig, limitAmount float64, payAmountStr string, payAmount float64, plan *dbent.SubscriptionPlan, sel *payment.InstanceSelection) (*CreateOrderResponse, error) {
 	prov, err := provider.CreateProvider(sel.ProviderKey, sel.InstanceID, sel.Config)
 	if err != nil {
 		slog.Error("[PaymentService] CreateProvider failed", "provider", sel.ProviderKey, "instance", sel.InstanceID, "error", err)
@@ -456,7 +461,7 @@ func (s *PaymentService) invokeProvider(ctx context.Context, order *dbent.Paymen
 		ClientIP:    req.ClientIP,
 		IsMobile:    req.IsMobile,
 		ReturnURL:   providerReturnURL,
-	}, sel, outTradeNo, payAmountStr, subject)
+	}, order, sel, outTradeNo, payAmountStr, subject)
 	providerReq.AlipayMobilePrecreate = shouldUseAlipayMobilePrecreate(req, cfg, sel)
 	finishProviderCall := servertiming.ObserveDependency(ctx, "payment")
 	pr, err := prov.CreatePayment(ctx, providerReq)
@@ -479,15 +484,10 @@ func (s *PaymentService) invokeProvider(ctx context.Context, order *dbent.Paymen
 	if err != nil {
 		return nil, fmt.Errorf("update order with payment details: %w", err)
 	}
-	s.writeAuditLog(ctx, order.ID, "ORDER_CREATED", fmt.Sprintf("user:%d", req.UserID), map[string]any{
-		"paymentAmount":  req.Amount,
-		"creditedAmount": order.Amount,
-		"bonusAmount":    order.BonusAmount,
-		"payAmount":      order.PayAmount,
-		"paymentType":    req.PaymentType,
-		"orderType":      req.OrderType,
-		"paymentSource":  NormalizePaymentSource(req.PaymentSource),
-	})
+	existingSub := s.loadExistingSubscriptionForAudit(ctx, order)
+	auditDetail := buildOrderCreatedAuditDetail(req, order, user, plan, existingSub)
+	auditDetail["bonusAmount"] = order.BonusAmount
+	s.writeAuditLog(ctx, order.ID, "ORDER_CREATED", fmt.Sprintf("user:%d", req.UserID), auditDetail)
 	resultType := pr.ResultType
 	if resultType == "" {
 		resultType = payment.CreatePaymentResultOrderCreated
@@ -522,7 +522,27 @@ func removePostgresTextNUL(value string) string {
 	return strings.ReplaceAll(value, "\x00", "")
 }
 
-func buildProviderCreatePaymentRequest(req CreateOrderRequest, sel *payment.InstanceSelection, orderID, amount, subject string) payment.CreatePaymentRequest {
+func (s *PaymentService) loadExistingSubscriptionForAudit(ctx context.Context, order *dbent.PaymentOrder) *UserSubscription {
+	if s == nil || s.subscriptionSvc == nil || s.subscriptionSvc.userSubRepo == nil || order == nil {
+		return nil
+	}
+	if order.UserID <= 0 || order.SubscriptionGroupID == nil || *order.SubscriptionGroupID <= 0 {
+		return nil
+	}
+	existingSub, err := s.subscriptionSvc.userSubRepo.GetByUserIDAndGroupID(ctx, order.UserID, *order.SubscriptionGroupID)
+	if err != nil {
+		return nil
+	}
+	return existingSub
+}
+
+func buildProviderCreatePaymentRequest(req CreateOrderRequest, order *dbent.PaymentOrder, sel *payment.InstanceSelection, orderID, amount, subject string) payment.CreatePaymentRequest {
+	userName := ""
+	userEmail := ""
+	if order != nil {
+		userName = strings.TrimSpace(order.UserName)
+		userEmail = strings.TrimSpace(order.UserEmail)
+	}
 	return payment.CreatePaymentRequest{
 		OrderID:            orderID,
 		Amount:             amount,
@@ -532,6 +552,8 @@ func buildProviderCreatePaymentRequest(req CreateOrderRequest, sel *payment.Inst
 		OpenID:             strings.TrimSpace(req.OpenID),
 		ClientIP:           req.ClientIP,
 		IsMobile:           req.IsMobile,
+		UserName:           userName,
+		UserEmail:          userEmail,
 		InstanceSubMethods: selectedInstanceSupportedTypes(sel),
 	}
 }
@@ -549,7 +571,7 @@ func (s *PaymentService) buildPaymentSubject(plan *dbent.SubscriptionPlan, limit
 		if productName == "" {
 			productName = "Sub2API Subscription " + plan.Name
 		}
-		return applyPaymentProductNameAffix(productName, cfg)
+		return productName
 	}
 	currency := payment.DefaultPaymentCurrency
 	if sel != nil {
@@ -742,28 +764,36 @@ func classifyCreatePaymentError(req CreateOrderRequest, providerKey string, err 
 }
 
 func buildCreateOrderResponse(order *dbent.PaymentOrder, req CreateOrderRequest, payAmount float64, sel *payment.InstanceSelection, pr *payment.CreatePaymentResponse, resultType payment.CreatePaymentResultType) *CreateOrderResponse {
+	providerDisplayName := ""
+	paymentMode := ""
+	if sel != nil {
+		providerDisplayName = strings.TrimSpace(sel.InstanceName)
+		paymentMode = sel.PaymentMode
+	}
+
 	return &CreateOrderResponse{
-		OrderID:      order.ID,
-		Amount:       order.Amount,
-		PayAmount:    payAmount,
-		FeeRate:      order.FeeRate,
-		BonusAmount:  order.BonusAmount,
-		Status:       OrderStatusPending,
-		ResultType:   resultType,
-		PaymentType:  req.PaymentType,
-		OutTradeNo:   order.OutTradeNo,
-		PayURL:       pr.PayURL,
-		QRCode:       pr.QRCode,
-		ClientSecret: pr.ClientSecret,
-		IntentID:     pr.IntentID,
-		Currency:     pr.Currency,
-		CountryCode:  pr.CountryCode,
-		PaymentEnv:   pr.PaymentEnv,
-		OAuth:        pr.OAuth,
-		JSAPI:        pr.JSAPI,
-		JSAPIPayload: pr.JSAPI,
-		ExpiresAt:    order.ExpiresAt,
-		PaymentMode:  sel.PaymentMode,
+		OrderID:             order.ID,
+		Amount:              order.Amount,
+		PayAmount:           payAmount,
+		FeeRate:             order.FeeRate,
+		BonusAmount:         order.BonusAmount,
+		Status:              OrderStatusPending,
+		ResultType:          resultType,
+		PaymentType:         req.PaymentType,
+		ProviderDisplayName: providerDisplayName,
+		OutTradeNo:          order.OutTradeNo,
+		PayURL:              pr.PayURL,
+		QRCode:              pr.QRCode,
+		ClientSecret:        pr.ClientSecret,
+		IntentID:            pr.IntentID,
+		Currency:            pr.Currency,
+		CountryCode:         pr.CountryCode,
+		PaymentEnv:          pr.PaymentEnv,
+		OAuth:               pr.OAuth,
+		JSAPI:               pr.JSAPI,
+		JSAPIPayload:        pr.JSAPI,
+		ExpiresAt:           order.ExpiresAt,
+		PaymentMode:         paymentMode,
 	}
 }
 

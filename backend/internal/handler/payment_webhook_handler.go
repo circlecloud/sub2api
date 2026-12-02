@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/payment"
@@ -65,6 +66,12 @@ func (h *PaymentWebhookHandler) StripeWebhook(c *gin.Context) {
 // POST /api/v1/payment/webhook/airwallex
 func (h *PaymentWebhookHandler) AirwallexWebhook(c *gin.Context) {
 	h.handleNotify(c, payment.TypeAirwallex)
+}
+
+// MiaoPayNotify handles MiaoPay payment notifications.
+// POST /api/v1/payment/webhook/miaopay
+func (h *PaymentWebhookHandler) MiaoPayNotify(c *gin.Context) {
+	h.handleNotify(c, payment.TypeMiaoPay)
 }
 
 // handleNotify is the shared logic for all provider webhook handlers.
@@ -172,9 +179,62 @@ func extractOutTradeNo(rawBody, providerKey string) string {
 		if err := json.Unmarshal([]byte(rawBody), &payload); err == nil {
 			return strings.TrimSpace(payload.Data.Object.MerchantOrderID)
 		}
+	case payment.TypeMiaoPay:
+		if outTradeNo := extractJSONField(rawBody, "out_order_id"); outTradeNo != "" {
+			return outTradeNo
+		}
+		return extractJSONField(rawBody, "outOrderId")
 	}
 	// For other providers (Stripe, Alipay direct, WxPay direct), the registry
 	// typically has only one instance, so no instance lookup is needed.
+	return ""
+}
+
+func extractJSONField(rawBody, field string) string {
+	decoder := json.NewDecoder(strings.NewReader(rawBody))
+	decoder.UseNumber()
+	var payload any
+	if err := decoder.Decode(&payload); err != nil {
+		return ""
+	}
+	return extractJSONFieldValue(payload, field)
+}
+
+func extractJSONFieldValue(value any, field string) string {
+	switch typed := value.(type) {
+	case map[string]any:
+		for key, item := range typed {
+			if strings.EqualFold(key, field) {
+				switch scalar := item.(type) {
+				case string:
+					return strings.TrimSpace(scalar)
+				case json.Number:
+					return scalar.String()
+				case float64:
+					return strconv.FormatFloat(scalar, 'f', -1, 64)
+				case float32:
+					return strconv.FormatFloat(float64(scalar), 'f', -1, 64)
+				case int:
+					return strconv.Itoa(scalar)
+				case int64:
+					return strconv.FormatInt(scalar, 10)
+				case int32:
+					return strconv.FormatInt(int64(scalar), 10)
+				}
+			}
+		}
+		for _, item := range typed {
+			if result := extractJSONFieldValue(item, field); result != "" {
+				return result
+			}
+		}
+	case []any:
+		for _, item := range typed {
+			if result := extractJSONFieldValue(item, field); result != "" {
+				return result
+			}
+		}
+	}
 	return ""
 }
 
@@ -212,15 +272,18 @@ const (
 	wxpaySuccessMessage = "成功"
 )
 
-// writeSuccessResponse 返回各支付服务商要求的成功响应。
-// 微信支付需要 JSON {"code":"SUCCESS","message":"成功"}；
-// Stripe 和空中云汇接受空 200，其它服务商接受纯文本 "success"。
+// writeSuccessResponse sends the provider-specific success response.
+// WeChat Pay requires JSON {"code":"SUCCESS","message":"成功"};
+// Stripe and Airwallex expect an empty 200; MiaoPay expects plain text "ok";
+// others accept plain text "success".
 func writeSuccessResponse(c *gin.Context, providerKey string) {
 	switch providerKey {
 	case payment.TypeWxpay:
 		c.JSON(http.StatusOK, wxpaySuccessResponse{Code: wxpaySuccessCode, Message: wxpaySuccessMessage})
 	case payment.TypeStripe, payment.TypeAirwallex:
 		c.String(http.StatusOK, "")
+	case payment.TypeMiaoPay:
+		c.String(http.StatusOK, "ok")
 	default:
 		c.String(http.StatusOK, "success")
 	}
