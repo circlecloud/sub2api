@@ -226,6 +226,66 @@ func TestGPT55RetirementSchedulerAndDiagnosis(t *testing.T) {
 	}
 }
 
+func TestOpenAICompactModelCompatibilityGates(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		requestedModel string
+		requireCompact bool
+		credentials    map[string]any
+		want           bool
+	}{
+		{
+			name:           "ordinary_retired_model",
+			requestedModel: "gpt-5.5",
+			credentials:    map[string]any{"compact_model_mapping": map[string]any{"gpt-5.5": "gpt-6.1-sol"}},
+		},
+		{
+			name:           "compact_replacement",
+			requestedModel: "gpt-5.5",
+			requireCompact: true,
+			credentials:    map[string]any{"compact_model_mapping": map[string]any{"gpt-5.5": "gpt-6.1-sol"}},
+			want:           true,
+		},
+		{
+			name:           "compact_retired_target",
+			requestedModel: "gpt-6.1-sol",
+			requireCompact: true,
+			credentials:    map[string]any{"compact_model_mapping": map[string]any{"gpt-6.1-sol": "gpt-5.5"}},
+		},
+		{
+			name:           "ordinary_unmapped_model",
+			requestedModel: "gpt-6.1-sol",
+			credentials:    map[string]any{"model_mapping": map[string]any{"allowed": "gpt-6.1-sol"}},
+		},
+		{
+			name:           "ordinary_mapped_model",
+			requestedModel: "allowed",
+			credentials:    map[string]any{"model_mapping": map[string]any{"allowed": "gpt-6.1-sol"}},
+			want:           true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			account := &Account{
+				ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+				Status: StatusActive, Schedulable: true, Credentials: tc.credentials,
+			}
+			require.Equal(t, tc.want, isOpenAIAccountRequestedModelCompatibleForRequest(ctx, account, tc.requestedModel, tc.requireCompact, nil))
+			scheduler := &defaultOpenAIAccountScheduler{}
+			ok, reason := scheduler.isAccountRequestCompatibleReason(ctx, account, OpenAIAccountScheduleRequest{
+				RequestedModel: tc.requestedModel,
+				RequireCompact: tc.requireCompact,
+			})
+			require.Equal(t, tc.want, ok)
+			if tc.want {
+				require.Empty(t, reason)
+			} else {
+				require.Equal(t, "model_not_supported", reason)
+			}
+		})
+	}
+}
+
 func TestGPT55RetirementEmptyListingSource(t *testing.T) {
 	// A configured alias targeting retired GPT-5.5 must not reappear in a generated catalog.
 	account := Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"model_mapping": map[string]any{"legacy": "gpt-5.5"}}}

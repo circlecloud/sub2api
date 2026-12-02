@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -877,7 +878,11 @@ func (s *AccountTestService) keepGrokCatalogFailure(ctx context.Context, account
 
 // readUpstreamModelsResponse 发送模型列表请求并读取受限大小的响应体；非 2xx 返回带状态码的同步错误。
 func (s *AccountTestService) readUpstreamModelsResponse(req *http.Request, account *Account) ([]byte, error) {
-	resp, err := s.doUpstreamModelsRequest(req, upstreamModelsProxyURL(account), account)
+	proxyURL, err := ResolveAccountProxyURL(req.Context(), s.proxyResolver, account, req.URL.String())
+	if err != nil {
+		return nil, newUpstreamModelSyncUpstreamError("Failed to resolve upstream model proxy", err)
+	}
+	resp, err := s.doUpstreamModelsRequest(req, proxyURL, account)
 	if err != nil {
 		return nil, newUpstreamModelSyncUpstreamError("Failed to request upstream model list", err)
 	}
@@ -1225,8 +1230,9 @@ func buildOpenAIAPIKeyModelsRequest(ctx context.Context, account *Account, valid
 			fmt.Sprintf("Unsupported OpenAI account type for upstream model sync: %s", account.Type), nil,
 		)
 	}
-	apiKey := strings.TrimSpace(account.GetOpenAIProtocolAPIKey())
-	if apiKey == "" {
+
+	authToken := strings.TrimSpace(account.GetOpenAIProtocolAPIKey())
+	if authToken == "" {
 		return nil, newUpstreamModelSyncConfigError("No OpenAI API key is available", nil)
 	}
 
@@ -1241,12 +1247,13 @@ func buildOpenAIAPIKeyModelsRequest(ctx context.Context, account *Account, valid
 		return nil, newUpstreamModelSyncConfigError("Invalid OpenAI base URL", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, buildOpenAIModelsURL(normalizedBaseURL), nil)
+	modelsURL := buildOpenAIModelsURL(normalizedBaseURL)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, modelsURL, nil)
 	if err != nil {
 		return nil, newUpstreamModelSyncConfigError("Invalid OpenAI model list URL", err)
 	}
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Authorization", "Bearer "+apiKey)
+	req.Header.Set("Authorization", "Bearer "+authToken)
 	// 账号级请求头覆写：模型列表探测与真实转发保持一致的最终头
 	account.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
 	return req, nil
@@ -1431,6 +1438,10 @@ func buildV1ModelsURL(base string) string {
 	return normalized + "/v1/models"
 }
 
+const defaultOpenAIChatGPTBackendCodexBaseURL = "https://chatgpt.com/backend-api/codex"
+
+var openAIChatGPTBackendClientVersionPattern = regexp.MustCompile(`\b(\d+\.\d+\.\d+)\b`)
+
 func buildOpenAIModelsURL(base string) string {
 	return buildOpenAIEndpointURL(base, "/v1/models")
 }
@@ -1452,6 +1463,83 @@ func buildVertexPublisherModelsURL(location, pageToken string) (string, error) {
 	return fmt.Sprintf("https://%s/v1beta1/publishers/google/models?%s", host, query.Encode()), nil
 }
 
+func isOpenAIPublicAPIBaseURL(base string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(base))
+	if err != nil || parsed == nil {
+		return false
+	}
+	if !strings.EqualFold(parsed.Scheme, "https") && !strings.EqualFold(parsed.Scheme, "http") {
+		return false
+	}
+	return strings.EqualFold(parsed.Hostname(), "api.openai.com")
+}
+
+func buildOpenAIChatGPTBackendModelsURL(base string, clientVersion string) string {
+	normalized := strings.TrimRight(strings.TrimSpace(base), "/")
+	switch {
+	case strings.HasSuffix(normalized, "/models"):
+		return appendOpenAIChatGPTBackendClientVersion(normalized, clientVersion)
+	case strings.HasSuffix(normalized, "/backend-api/codex") || strings.HasSuffix(normalized, "/api/codex"):
+		return appendOpenAIChatGPTBackendClientVersion(normalized+"/models", clientVersion)
+	case strings.HasSuffix(normalized, "/backend-api"):
+		return appendOpenAIChatGPTBackendClientVersion(normalized+"/codex/models", clientVersion)
+	default:
+		return appendOpenAIChatGPTBackendClientVersion(normalized+"/backend-api/codex/models", clientVersion)
+	}
+}
+
+func appendOpenAIChatGPTBackendClientVersion(rawURL string, clientVersion string) string {
+	clientVersion = normalizeOpenAIChatGPTBackendClientVersion(clientVersion)
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		if strings.Contains(rawURL, "?") {
+			return rawURL + "&client_version=" + clientVersion
+		}
+		return rawURL + "?client_version=" + clientVersion
+	}
+	query := parsed.Query()
+	query.Set("client_version", clientVersion)
+	parsed.RawQuery = query.Encode()
+	return parsed.String()
+}
+
+func (s *AccountTestService) openAIChatGPTBackendIdentityHeaders(ctx context.Context) http.Header {
+	userAgent := DefaultOpenAICodexUserAgent
+	if s != nil && s.settingService != nil {
+		userAgent = s.settingService.GetOpenAICodexUserAgent(ctx)
+	}
+
+	headers := make(http.Header)
+	headers.Set("User-Agent", userAgent)
+	if version := extractOpenAIChatGPTBackendClientVersion(userAgent); version != "" {
+		headers.Set("version", version)
+	}
+	ensureCodexIdentityHeaders(headers)
+	enforceCodexIdentityHeaders(headers)
+	headers.Set("version", normalizeOpenAIChatGPTBackendClientVersion(headers.Get("version")))
+	return headers
+}
+
+func (s *AccountTestService) openAIChatGPTBackendClientVersion(ctx context.Context) string {
+	return s.openAIChatGPTBackendIdentityHeaders(ctx).Get("version")
+}
+
+func extractOpenAIChatGPTBackendClientVersion(userAgent string) string {
+	match := openAIChatGPTBackendClientVersionPattern.FindStringSubmatch(strings.TrimSpace(userAgent))
+	if len(match) >= 2 {
+		return match[1]
+	}
+	return ""
+}
+
+func normalizeOpenAIChatGPTBackendClientVersion(version string) string {
+	version = strings.TrimSpace(version)
+	if version == "" || CompareVersions(version, codexUpstreamMinVersion) < 0 {
+		return codexCLIVersion
+	}
+	return version
+}
+
 func buildGeminiModelsURL(base string) string {
 	normalized := strings.TrimRight(strings.TrimSpace(base), "/")
 	if strings.HasSuffix(normalized, "/v1beta/models") {
@@ -1464,13 +1552,14 @@ func buildGeminiModelsURL(base string) string {
 }
 
 type upstreamModelEntry struct {
-	ID           string          `json:"id"`
-	Slug         string          `json:"slug"`
-	Model        string          `json:"model"`
-	ModelID      string          `json:"modelId"`
-	ModelIDSnake string          `json:"model_id"`
-	Name         string          `json:"name"`
-	Meta         json.RawMessage `json:"_meta"`
+	ID             string          `json:"id"`
+	Slug           string          `json:"slug"`
+	Model          string          `json:"model"`
+	ModelID        string          `json:"modelId"`
+	ModelIDSnake   string          `json:"model_id"`
+	Name           string          `json:"name"`
+	Meta           json.RawMessage `json:"_meta"`
+	SupportedInAPI *bool           `json:"supported_in_api"`
 }
 
 type upstreamModelEntryMetadata struct {
@@ -1505,7 +1594,7 @@ type upstreamModelCapabilityEntry struct {
 }
 
 func extractUpstreamModelIDs(body []byte) ([]string, error) {
-	return extractUpstreamModelIDsWithSelector(body, upstreamModelEntryID)
+	return extractUpstreamModelIDsWithSelector(body, upstreamModelEntryID, true)
 }
 
 func extractGrokUpstreamModelIDs(body []byte) ([]string, error) {
@@ -1527,6 +1616,9 @@ func extractUpstreamModelCatalog(body []byte, grok bool) ([]string, map[string]U
 	for _, raw := range entries {
 		var capability upstreamModelCapabilityEntry
 		if err := json.Unmarshal(raw, &capability); err != nil {
+			continue
+		}
+		if !grok && !upstreamModelEntrySupportedInAPI(capability.upstreamModelEntry) {
 			continue
 		}
 		modelID := strings.TrimSpace(selectID(capability.upstreamModelEntry))
@@ -1743,7 +1835,7 @@ func normalizeCodexInputModalities(modalities []string) []string {
 	return normalized
 }
 
-func extractUpstreamModelIDsWithSelector(body []byte, selectID func(upstreamModelEntry) string) ([]string, error) {
+func extractUpstreamModelIDsWithSelector(body []byte, selectID func(upstreamModelEntry) string, filterSupportedInAPI bool) ([]string, error) {
 	var response struct {
 		Data   []upstreamModelEntry `json:"data"`
 		Models []upstreamModelEntry `json:"models"`
@@ -1756,24 +1848,32 @@ func extractUpstreamModelIDsWithSelector(body []byte, selectID func(upstreamMode
 
 		models := make([]string, 0, len(arrayResponse))
 		for _, entry := range arrayResponse {
-			models = append(models, selectID(entry))
+			if !filterSupportedInAPI || upstreamModelEntrySupportedInAPI(entry) {
+				models = append(models, selectID(entry))
+			}
 		}
 		return dedupeAndSortModelIDs(models), nil
 	}
 
 	models := make([]string, 0, len(response.Data)+len(response.Models))
 	for _, entry := range response.Data {
-		models = append(models, selectID(entry))
+		if !filterSupportedInAPI || upstreamModelEntrySupportedInAPI(entry) {
+			models = append(models, selectID(entry))
+		}
 	}
 	for _, entry := range response.Models {
-		models = append(models, selectID(entry))
+		if !filterSupportedInAPI || upstreamModelEntrySupportedInAPI(entry) {
+			models = append(models, selectID(entry))
+		}
 	}
 
 	if len(models) == 0 {
 		var arrayResponse []upstreamModelEntry
 		if err := json.Unmarshal(body, &arrayResponse); err == nil {
 			for _, entry := range arrayResponse {
-				models = append(models, selectID(entry))
+				if !filterSupportedInAPI || upstreamModelEntrySupportedInAPI(entry) {
+					models = append(models, selectID(entry))
+				}
 			}
 		}
 	}
@@ -1788,6 +1888,9 @@ func upstreamModelEntryID(entry upstreamModelEntry) string {
 	}
 	if modelID == "" {
 		modelID = strings.TrimSpace(entry.Name)
+	}
+	if modelID == "" {
+		modelID = strings.TrimSpace(entry.Model)
 	}
 	return strings.TrimPrefix(modelID, "models/")
 }
@@ -1823,6 +1926,10 @@ func grokUpstreamModelEntryID(entry upstreamModelEntry) string {
 		}
 	}
 	return ""
+}
+
+func upstreamModelEntrySupportedInAPI(entry upstreamModelEntry) bool {
+	return entry.SupportedInAPI == nil || *entry.SupportedInAPI
 }
 
 func dedupeAndSortModelIDs(models []string) []string {

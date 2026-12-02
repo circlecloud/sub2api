@@ -381,14 +381,15 @@ func TestGatewayCodexModels_CompositeUsesCompleteEffectiveModelList(t *testing.T
 	require.ElementsMatch(t, append(want, "grok-4.6"), codexModelSlugsForTest(got.Models))
 }
 
-func TestGatewayModels_UnmappedOpenAIAccountsSupplementMappedModels(t *testing.T) {
+// The full inventory fixture deliberately uses an API key parent; OAuth inventory
+// follows the locally added administrator settings contract tested separately below.
+func TestGatewayModels_UnmappedOpenAIAPIKeyAccountsSupplementMappedModels(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	const groupID int64 = 28
 	const sparkModel = "gpt-5.3-codex-spark"
 	const alias = "team-coder"
 	parentID := int64(1)
 	accounts := []service.Account{
-		{ID: parentID, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth},
+		{ID: parentID, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey},
 		{
 			ID: 2, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
 			ParentAccountID: &parentID, QuotaDimension: "spark",
@@ -399,12 +400,6 @@ func TestGatewayModels_UnmappedOpenAIAccountsSupplementMappedModels(t *testing.T
 			Credentials: map[string]any{"model_mapping": map[string]any{alias: "gpt-5.6-sol"}},
 		},
 	}
-	subscriptionDefaults := make([]string, 0)
-	for _, model := range openai.DefaultModelIDs() {
-		if model != "gpt-5.5" {
-			subscriptionDefaults = append(subscriptionDefaults, model)
-		}
-	}
 	tests := []struct {
 		name     string
 		accounts []service.Account
@@ -412,9 +407,9 @@ func TestGatewayModels_UnmappedOpenAIAccountsSupplementMappedModels(t *testing.T
 		want     []string
 	}{
 		{
-			name:     "unmapped parent and Spark shadow retain defaults and aliases",
+			name:     "unmapped API key parent and Spark shadow retain defaults and aliases",
 			accounts: accounts,
-			want:     append(append([]string{}, subscriptionDefaults...), alias),
+			want:     append(openai.DefaultModelIDs(), alias),
 		},
 		{
 			name:     "unmapped API key account also contributes defaults",
@@ -422,9 +417,9 @@ func TestGatewayModels_UnmappedOpenAIAccountsSupplementMappedModels(t *testing.T
 			want:     append(openai.DefaultModelIDs(), alias),
 		},
 		{
-			name:     "unmapped accounts alone retain default response shape",
+			name:     "unmapped API key accounts alone retain default response shape",
 			accounts: accounts[:1],
-			want:     subscriptionDefaults,
+			want:     openai.DefaultModelIDs(),
 		},
 		{
 			name:     "custom list can select defaults and aliases",
@@ -449,11 +444,11 @@ func TestGatewayModels_UnmappedOpenAIAccountsSupplementMappedModels(t *testing.T
 			// longer hides the aliases declared on ordinary accounts.
 			name: "passthrough account contributes defaults without hiding mapped aliases",
 			accounts: append([]service.Account{{
-				ID: 5, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+				ID: 5, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
 				Credentials: map[string]any{"model_mapping": map[string]any{"stale-model": "stale-model"}},
 				Extra:       map[string]any{"openai_passthrough": true},
 			}}, accounts[1:]...),
-			want: append(append([]string{}, subscriptionDefaults...), alias),
+			want: append(openai.DefaultModelIDs(), alias),
 		},
 		{
 			name:     "unmapped accounts from another platform do not add defaults",
@@ -461,8 +456,9 @@ func TestGatewayModels_UnmappedOpenAIAccountsSupplementMappedModels(t *testing.T
 			want:     []string{sparkModel, alias},
 		},
 	}
-	for _, tt := range tests {
+	for index, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			groupID := int64(2800 + index)
 			h := newGatewayModelsHandlerForTest(&gatewayModelsAccountRepoStub{
 				byGroup: map[int64][]service.Account{groupID: tt.accounts},
 			})
@@ -496,6 +492,126 @@ func TestGatewayModels_UnmappedOpenAIAccountsSupplementMappedModels(t *testing.T
 	require.False(t, accounts[1].IsModelSupported("gpt-5.6-sol"))
 }
 
+func TestGatewayModels_OpenAIOAuthConfiguredInventory(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	freeModels := []string{"oauth-free-a", "oauth-free-b"}
+	paidModels := []string{"oauth-paid-a", "oauth-paid-b"}
+	configured := &service.OpenAIModelListSettings{FreeModelIDs: freeModels, PaidModelIDs: paidModels}
+	defaults, err := (*service.SettingService)(nil).GetOpenAIModelListSettings(context.Background())
+	require.NoError(t, err)
+	freeAccount := service.Account{
+		ID: 1, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+		Credentials: map[string]any{"plan_type": "free"},
+	}
+	paidAccount := service.Account{
+		ID: 2, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+		Credentials: map[string]any{"plan_type": "plus"},
+	}
+	aliasAccount := service.Account{
+		ID: 3, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+		Credentials: map[string]any{"model_mapping": map[string]any{"oauth-alias": "gpt-5.6-sol"}},
+	}
+	apiKeyAccount := service.Account{ID: 4, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey}
+	tests := []struct {
+		name     string
+		accounts []service.Account
+		settings *service.OpenAIModelListSettings
+		config   service.GroupModelAllowlist
+		want     []string
+	}{
+		{
+			name:     "free OAuth uses administrator free list",
+			accounts: []service.Account{freeAccount},
+			settings: configured,
+			want:     freeModels,
+		},
+		{
+			name:     "plus OAuth uses administrator paid list",
+			accounts: []service.Account{paidAccount},
+			settings: configured,
+			want:     paidModels,
+		},
+		{
+			name:     "free and paid OAuth inventories coexist with mapped alias",
+			accounts: []service.Account{freeAccount, paidAccount, aliasAccount},
+			settings: configured,
+			want:     []string{"oauth-free-a", "oauth-free-b", "oauth-paid-a", "oauth-paid-b", "oauth-alias"},
+		},
+		{
+			name:     "allowlist selects free paid and alias models in configured order",
+			accounts: []service.Account{freeAccount, paidAccount, aliasAccount},
+			settings: configured,
+			config: service.GroupModelAllowlist{
+				Enabled: true,
+				Models:  []string{"oauth-free-a", "oauth-paid-a", "oauth-alias", "missing-model"},
+			},
+			want: []string{"oauth-free-a", "oauth-paid-a", "oauth-alias"},
+		},
+		{
+			name:     "OAuth and unmapped API key inventories coexist",
+			accounts: []service.Account{freeAccount, paidAccount, apiKeyAccount},
+			settings: configured,
+			want:     append(openai.DefaultModelIDs(), "oauth-free-a", "oauth-free-b", "oauth-paid-a", "oauth-paid-b"),
+		},
+		{
+			name:     "overlapping OAuth and API key inventories are deduplicated",
+			accounts: []service.Account{freeAccount, apiKeyAccount},
+			settings: &service.OpenAIModelListSettings{
+				FreeModelIDs: []string{"oauth-free-a", openai.DefaultModelIDs()[0]},
+				PaidModelIDs: paidModels,
+			},
+			want: append(openai.DefaultModelIDs(), "oauth-free-a"),
+		},
+		{
+			name:     "unconfigured free OAuth falls back to free defaults",
+			accounts: []service.Account{freeAccount},
+			want:     defaults.FreeModelIDs,
+		},
+		{
+			name:     "unconfigured plus OAuth falls back to paid defaults",
+			accounts: []service.Account{paidAccount},
+			want:     defaults.PaidModelIDs,
+		},
+	}
+	for index, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Each case owns its settings repository, service/cache and group. The
+			// second request exercises the same contract on the cached path.
+			groupID := int64(2900 + index)
+			settingsRepo := newGatewayModelsSettingRepoStub()
+			settingSvc := service.NewSettingService(settingsRepo, nil)
+			if tt.settings != nil {
+				require.NoError(t, settingSvc.UpdateOpenAIModelListSettings(context.Background(), tt.settings))
+			}
+			h := &GatewayHandler{gatewayService: newGatewayHandlerModelsTestServiceWithSettings(
+				&gatewayModelsAccountRepoStub{byGroup: map[int64][]service.Account{groupID: tt.accounts}},
+				settingSvc,
+			)}
+			group := &service.Group{ID: groupID, Platform: service.PlatformOpenAI, ModelAllowlist: tt.config}
+			for range 2 {
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+				c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{GroupID: &groupID, Group: group})
+				h.Models(c)
+				require.Equal(t, http.StatusOK, rec.Code)
+				var got gatewayModelsResponseForTest
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+				require.Equal(t, "list", got.Object)
+				require.ElementsMatch(t, tt.want, modelIDsForTest(got.Data))
+				if tt.config.Enabled {
+					require.Equal(t, tt.want, modelIDsForTest(got.Data))
+				}
+				for _, model := range got.Data {
+					require.Equal(t, "model", model.Object, model.ID)
+					require.Positive(t, model.Created, model.ID)
+					require.Equal(t, "openai", model.OwnedBy, model.ID)
+					require.Empty(t, model.CreatedAt, model.ID)
+				}
+			}
+		})
+	}
+}
 func TestGatewayCodexModels_GeneratedManifestUsesFinalBodyETag(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	const groupID int64 = 122

@@ -1134,7 +1134,20 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketFromClient(
 		if lease == nil {
 			return nil, errors.New("upstream websocket lease is nil")
 		}
-		turnStart := time.Now()
+		var injectErr error
+		// Only rewrite this attempt's wire bytes. The retained client payload is
+		// still needed by HTTP bridge fallback and reconnect replay.
+		sourcePayload := payload
+		payload, injectErr = s.settingService.migrateOpenAIResponsesInstructions(ctx, account, sourcePayload, "")
+		if injectErr != nil {
+			return nil, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", injectErr)
+		}
+		rememberOpenAIResponsesClientInstructions(c, clientPayload)
+		if !bytes.Equal(sourcePayload, payload) {
+			syncOpenAIResponsesInstructionsEcho(c, payload)
+		}
+		turnStart := attemptStartedAt
+		var finishedAt time.Time
 		wroteDownstream := false
 		upstreamPayload := payload
 		if account.UsesOpenAICodexProtocol() {

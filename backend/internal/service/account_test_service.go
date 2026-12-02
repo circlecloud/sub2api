@@ -962,7 +962,15 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 		upstreamTestModelID = normalizeOpenAIModelForUpstream(credentialAccount, testModelID)
 	}
 	payload := createOpenAITestPayload(upstreamTestModelID, isOAuth)
-	payloadBytes, _ := json.Marshal(payload)
+	payload["input"] = input.ResponsesInput("hi")
+	payloadBytes, err := json.Marshal(payload)
+	if err != nil {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to encode test payload: %s", err))
+	}
+	payloadBytes, err = s.settingService.migrateOpenAIResponsesInstructions(ctx, account, payloadBytes, upstreamTestModelID)
+	if err != nil {
+		return s.sendErrorAndEnd(c, err.Error())
+	}
 
 	// Send test_start event once. A task-invalid Agent Identity response may
 	// restart this probe after registering a replacement task.

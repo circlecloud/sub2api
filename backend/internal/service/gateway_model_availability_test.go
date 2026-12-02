@@ -10,6 +10,120 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestGetAvailableModels_GeminiAntigravityInventory(t *testing.T) {
+	for _, restricted := range []bool{false, true} {
+		name := "unrestricted"
+		if restricted {
+			name = "restricted"
+		}
+		t.Run(name, func(t *testing.T) {
+			groupID := int64(42)
+			accounts := []Account{
+				{ID: 1, Platform: PlatformAntigravity, Extra: map[string]any{"mixed_scheduling": true}, Credentials: map[string]any{"model_mapping": map[string]any{
+					"company-model":      "gemini-3-flash",
+					"claude-alias":       "gemini-3-flash",
+					"gemini-false-alias": "claude-sonnet-4-5",
+					"gemini-blocked":     "claude-sonnet-4-5",
+				}}},
+				{ID: 2, Platform: PlatformGemini, Credentials: map[string]any{"model_mapping": map[string]any{"native-alias": "native-upstream", "gemini-false-alias": "gemini-3-flash"}}},
+				{ID: 3, Platform: PlatformAntigravity, Credentials: map[string]any{"model_mapping": map[string]any{"disabled-mixed": "gemini-3-flash"}}},
+			}
+			svc := &GatewayService{accountRepo: &modelsListAccountRepoStub{byGroup: map[int64][]Account{groupID: accounts}}}
+			if restricted {
+				channel := &Channel{ID: 1, Status: StatusActive, GroupIDs: []int64{groupID}, RestrictModels: true, BillingModelSource: BillingModelSourceRequested, ModelPricing: []ChannelModelPricing{{Platform: PlatformGemini, Models: []string{"company-model", "claude-alias", "gemini-false-alias", "gemini-empty", "gemini-blocked", "native-alias", "disabled-mixed"}}}}
+				cache := newEmptyChannelCache()
+				cache.loadedAt = time.Now()
+				cache.byID[channel.ID] = channel
+				cache.channelByGroupID[groupID] = channel
+				cache.groupPlatform[groupID] = PlatformGemini
+				expandPricingToCache(cache, channel, groupID, PlatformGemini)
+				svc.channelService = &ChannelService{}
+				svc.channelService.cache.Store(cache)
+			}
+			models := svc.GetAvailableModels(context.Background(), &groupID, PlatformGemini)
+			require.Contains(t, models, "company-model")
+			require.Contains(t, models, "claude-alias")
+			require.Contains(t, models, "native-alias")
+			require.Contains(t, models, "gemini-false-alias", "native account may independently contribute the same alias")
+			require.NotContains(t, models, "gemini-empty")
+			require.NotContains(t, models, "gemini-blocked")
+			require.NotContains(t, models, "disabled-mixed")
+			if restricted {
+				require.Len(t, models, 4)
+			}
+		})
+	}
+}
+
+func TestGetAvailableModels_GeminiAntigravityDefaultInventory(t *testing.T) {
+	groupID := int64(43)
+	account := Account{ID: 1, Platform: PlatformAntigravity, Extra: map[string]any{"mixed_scheduling": true}}
+	svc := &GatewayService{accountRepo: &modelsListAccountRepoStub{byGroup: map[int64][]Account{groupID: {account}}}}
+	models := svc.GetAvailableModels(context.Background(), &groupID, PlatformGemini)
+	require.NotEmpty(t, models)
+	require.Contains(t, models, "gemini-3-flash")
+	for model, target := range account.GetModelMapping() {
+		if isAntigravityGeminiModel(target) {
+			require.Contains(t, models, model)
+		} else {
+			require.NotContains(t, models, model)
+		}
+	}
+	for _, platform := range []string{PlatformAnthropic, PlatformAntigravity, ""} {
+		allModels := svc.GetAvailableModels(context.Background(), &groupID, platform)
+		require.Len(t, allModels, len(account.GetModelMapping()), platform)
+	}
+}
+
+func TestAccountModelCanContributeInventory_UsesEffectiveMapping(t *testing.T) {
+	account := &Account{Platform: PlatformAntigravity, Credentials: map[string]any{"model_mapping": map[string]any{
+		"company-*":      "gemini-3-flash",
+		"gemini-*":       "claude-sonnet-4-5",
+		"gemini-allowed": "gemini-3-flash",
+	}}}
+	for _, tt := range []struct {
+		model string
+		want  bool
+	}{
+		{"company-chat", true},
+		{"models/company-chat", true},
+		{"gemini-blocked", false},
+		{"gemini-allowed", true},
+		{"missing-alias", false},
+	} {
+		t.Run(tt.model, func(t *testing.T) {
+			require.Equal(t, tt.want, accountModelCanContributeInventory(account, PlatformGemini, tt.model))
+		})
+	}
+	for _, platform := range []string{PlatformAnthropic, PlatformAntigravity, PlatformOpenAI, PlatformKiro, ""} {
+		require.True(t, accountModelCanContributeInventory(account, platform, "gemini-blocked"))
+	}
+}
+
+func TestAntigravityGeminiModelIDs_UsesMappedTargets(t *testing.T) {
+	account := Account{ID: 1, Platform: PlatformAntigravity, Status: StatusActive, Schedulable: true, Credentials: map[string]any{"model_mapping": map[string]any{
+		"company-model":      "gemini-3-flash",
+		"claude-alias":       "gemini-3-flash",
+		"gemini-false-alias": "claude-sonnet-4-5",
+	}}}
+	svc := &GeminiMessagesCompatService{accountRepo: &mockAccountRepoForGemini{accounts: []Account{account}}}
+	models, err := svc.AntigravityGeminiModelIDs(context.Background(), nil, false)
+	require.NoError(t, err)
+	require.Contains(t, models, "company-model")
+	require.Contains(t, models, "claude-alias")
+	require.NotContains(t, models, "gemini-3-flash", "only configured request keys contribute")
+	require.NotContains(t, models, "gemini-false-alias")
+	require.NotContains(t, models, "gemini-empty")
+	models, err = svc.AntigravityGeminiModelIDs(context.Background(), nil, true)
+	require.NoError(t, err)
+	require.Empty(t, models, "mixed scheduling must be explicitly enabled")
+	account.Extra = map[string]any{"mixed_scheduling": true}
+	svc.accountRepo = &mockAccountRepoForGemini{accounts: []Account{account}}
+	models, err = svc.AntigravityGeminiModelIDs(context.Background(), nil, true)
+	require.NoError(t, err)
+	require.Contains(t, models, "company-model")
+}
+
 func TestDiagnoseModelAvailabilityForPlatform_NoModel_AlwaysAvailable(t *testing.T) {
 	repo := &mockAccountRepoForPlatform{accounts: nil, accountsByID: map[int64]*Account{}}
 	svc := &GatewayService{accountRepo: repo, cfg: testConfig()}

@@ -1,11 +1,28 @@
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { effectScope, ref } from 'vue'
 
 vi.mock('@/api/admin/accounts', () => ({
   getAntigravityDefaultModelMapping: vi.fn()
 }))
 
-import { buildModelMappingObject, getModelsByPlatform, getPresetMappingsByPlatform, splitModelMappingObject } from '../useModelWhitelist'
+import { getAntigravityDefaultModelMapping, getKiroDefaultModelMapping } from '@/api/admin/accounts'
+import {
+  buildModelMappingObject,
+  fetchKiroDefaultMappings,
+  getDefaultModelSelection,
+  getModelsByPlatform,
+  getPresetMappingsByPlatform,
+  getModelCatalogPresets,
+  getAllModelOptions,
+  splitModelMappingObject,
+  useAntigravityModelDraft
+} from '../useModelWhitelist'
 import { BUILTIN_PLATFORM_CATALOG, resetPlatformCatalog, setPlatformCatalog } from '@/constants/platformCatalog'
+
+const importFreshModelWhitelist = async () => {
+  vi.resetModules()
+  return await import('../useModelWhitelist')
+}
 
 describe('useModelWhitelist', () => {
   it('Kimi Coding Plan model options include exact K3.1 IDs', () => {
@@ -72,8 +89,20 @@ describe('useModelWhitelist', () => {
       expect.objectContaining({ label: 'GPT-6.1 Sol', from: 'gpt-6.1-sol', to: 'gpt-6.1-sol' }),
       expect.objectContaining({ label: 'GPT-6.1 Terra', from: 'gpt-6.1-terra', to: 'gpt-6.1-terra' }),
       expect.objectContaining({ label: 'GPT-6', from: 'gpt-6', to: 'gpt-6' }),
-      expect.objectContaining({ label: 'GPT-6 Astra', from: 'gpt-6-astra', to: 'gpt-6-astra' })
+      expect.objectContaining({ label: 'GPT-6 Astra', from: 'gpt-6-astra', to: 'gpt-6-astra' }),
+      expect.objectContaining({ label: 'GPT-6 Sol', from: 'gpt-6-sol', to: 'gpt-6-sol' }),
+      expect.objectContaining({ label: 'GPT-6 Luna', from: 'gpt-6-luna', to: 'gpt-6-luna' })
     ]))
+  })
+
+  it('合并后模型目录与预设各保留一份目标项', () => {
+    expect(getModelsByPlatform('claude').filter((model) => model === 'claude-opus-5-5')).toHaveLength(1)
+    for (const platform of ['anthropic', 'claude']) {
+      expect(getPresetMappingsByPlatform(platform).filter((preset) => preset.from === 'claude-opus-5-5')).toHaveLength(1)
+    }
+    for (const model of ['gpt-6-sol', 'gpt-6-luna']) {
+      expect(getPresetMappingsByPlatform('openai').filter((preset) => preset.from === model)).toHaveLength(1)
+    }
   })
 
   it('openai 模型列表不再暴露已下线的 ChatGPT 登录 Codex 模型', () => {
@@ -85,6 +114,27 @@ describe('useModelWhitelist', () => {
     expect(models).not.toContain('gpt-5.1-codex-max')
     expect(models).not.toContain('gpt-5.1-codex-mini')
     expect(models).not.toContain('gpt-5.2-codex')
+  })
+
+  it.each(['oauth', 'web'])('OpenAI %s 的候选由后端目录提供', (accountType) => {
+    expect(getDefaultModelSelection('openai', { accountType })).toEqual([])
+  })
+
+  it('目录预设保留外部图片别名并使用 identity mapping', () => {
+    expect(getModelCatalogPresets([' image-alias ', 'gpt-image-2', '', 'image-alias'])
+      .map(({ from, to }) => ({ from, to }))).toEqual([
+      { from: 'image-alias', to: 'image-alias' },
+      { from: 'gpt-image-2', to: 'gpt-image-2' }
+    ])
+    expect(getModelCatalogPresets([])).toEqual([])
+  })
+
+  it('openai apikey 默认模型仍然使用当前完整模型目录', () => {
+    const models = getDefaultModelSelection('openai', { accountType: 'apikey' })
+
+    expect(models).toContain('gpt-5.5')
+    expect(models).toContain('gpt-5.4-nano')
+    expect(models).toContain('gpt-image-2')
   })
 
   it('antigravity 模型列表包含图片模型兼容项', () => {
@@ -144,6 +194,23 @@ describe('useModelWhitelist', () => {
     expect(getPresetMappingsByPlatform('anthropic')).toEqual(expect.arrayContaining([
       expect.objectContaining({ label: 'Haiku 5.5', from: 'claude-haiku-5-5', to: 'claude-haiku-5-5' })
     ]))
+  })
+
+  it.each(['anthropic', 'claude'])('%s 预设包含 Opus 5.5，保持平台边界', (platform) => {
+    expect(getPresetMappingsByPlatform(platform)).toContainEqual(expect.objectContaining({
+      label: 'Opus 5.5', from: 'claude-opus-5-5', to: 'claude-opus-5-5'
+    }))
+    expect(getPresetMappingsByPlatform('antigravity')).toContainEqual(expect.objectContaining({
+      from: 'claude-opus-5-5', to: 'claude-opus-5-5-high'
+    }))
+    expect(getPresetMappingsByPlatform('antigravity').some((preset) =>
+      preset.to === 'claude-opus-5-5'
+    )).toBe(false)
+    for (const model of ['gpt-6-sol', 'gpt-6-luna']) {
+      expect(getDefaultModelSelection('openai', { accountType: 'apikey' })).toContain(model)
+      expect(getDefaultModelSelection('openai', { accountType: 'oauth' })).not.toContain(model)
+      expect(getModelsByPlatform('antigravity')).not.toContain(model)
+    }
   })
 
   it('xAI 模型列表包含 Grok 4.5 官方模型和别名', () => {

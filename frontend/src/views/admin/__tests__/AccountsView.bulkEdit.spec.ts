@@ -72,6 +72,7 @@ vi.mock('@/api/admin', () => ({
       getUpstreamBillingProbeSettings,
       previewBulkUpdateTargets,
       resolveBulkUpdateTargets,
+      getBatchAvailableModels,
       previewBatchDelete,
       confirmBatchDelete,
       getUsage,

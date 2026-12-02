@@ -80,6 +80,10 @@ func TestNormalizeOpenAICompatRequestedModel(t *testing.T) {
 		{name: "gpt reasoning alias strips xhigh", input: "gpt-5.4-xhigh", want: "gpt-5.4"},
 		{name: "gpt reasoning alias strips none", input: "gpt-5.4-none", want: "gpt-5.4"},
 		{name: "codex max model stays intact", input: "gpt-5.1-codex-max", want: "gpt-5.1-codex-max"},
+		{name: "astra max suffix", input: "gpt-6-astra-max", want: "gpt-6-astra"},
+		{name: "sol max suffix", input: "gpt-5.6-sol-max", want: "gpt-5.6-sol"},
+		{name: "luna max suffix", input: "openai/gpt-5.6-luna-max", want: "gpt-5.6-luna"},
+		{name: "unsupported max suffix stays intact", input: "gpt-5.4-max", want: "gpt-5.4-max"},
 		{name: "non openai model unchanged", input: "claude-opus-4-6", want: "claude-opus-4-6"},
 	}
 
@@ -102,6 +106,23 @@ func TestApplyOpenAICompatModelNormalization(t *testing.T) {
 		require.NotNil(t, req.OutputConfig)
 		require.Equal(t, "max", req.OutputConfig.Effort)
 	})
+
+	for _, model := range []string{"gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-luna"} {
+		t.Run("max suffix/"+model, func(t *testing.T) {
+			req := &apicompat.AnthropicRequest{Model: model + "-max"}
+			applyOpenAICompatModelNormalization(req)
+			require.Equal(t, model, req.Model)
+			require.NotNil(t, req.OutputConfig)
+			require.Equal(t, "max", req.OutputConfig.Effort)
+			require.Equal(t, "max", openAICompatAnthropicReasoningEffort(req, model, "xhigh"))
+			require.Equal(t, "xhigh", openAICompatAnthropicReasoningEffort(req, "gpt-5.4", "xhigh"))
+			req.OutputConfig.Effort = "low"
+			req.Model = model + "-max"
+			applyOpenAICompatModelNormalization(req)
+			require.Equal(t, model, req.Model)
+			require.Equal(t, "low", req.OutputConfig.Effort)
+		})
+	}
 
 	t.Run("explicit output config wins over model suffix", func(t *testing.T) {
 		req := &apicompat.AnthropicRequest{

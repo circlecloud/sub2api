@@ -5,6 +5,8 @@ import {
   resetPlatformCatalog,
   setPlatformCatalog
 } from '@/constants/platformCatalog'
+import { defineComponent } from 'vue'
+import ModelWhitelistSelector from '../ModelWhitelistSelector.vue'
 
 const {
   copyToClipboard,
@@ -24,16 +26,6 @@ const {
   syncUpstreamModelsPreview: vi.fn()
 }))
 
-vi.mock('vue-i18n', async () => {
-  const actual = await vi.importActual<typeof import('vue-i18n')>('vue-i18n')
-  return {
-    ...actual,
-    useI18n: () => ({
-      t: (key: string, params?: Record<string, string>) => key === 'common.copy' ? '复制' : key === 'admin.accounts.modelMappingConflict' ? `Model mapping conflict: ${params?.from} → ${params?.to}` : key === 'admin.accounts.syncUpstreamModelsError' ? `${key}: ${params?.message}` : key
-    })
-  }
-})
-
 vi.mock('@/stores/app', () => ({
   useAppStore: () => ({
     showError,
@@ -50,13 +42,43 @@ vi.mock('@/api/admin/accounts', () => ({
   }
 }))
 
+vi.mock('vue-i18n', async () => {
+  const actual = await vi.importActual<typeof import('vue-i18n')>('vue-i18n')
+  return {
+    ...actual,
+    useI18n: () => ({
+      t: (key: string, params?: Record<string, unknown>) => {
+        if (key === 'common.copy') return '复制'
+        if (key === 'admin.accounts.modelMappingConflict') {
+          return `Model mapping conflict: ${params?.from} → ${params?.to}`
+        }
+        if (key === 'admin.accounts.syncUpstreamModelsError') {
+          return `${key}: ${params?.message}`
+        }
+        if (key === 'admin.accounts.modelCount') {
+          return `${key}:${params?.count ?? ''}`
+        }
+        return key
+      }
+    })
+  }
+})
+
 vi.mock('@/composables/useClipboard', () => ({
   useClipboard: () => ({
     copyToClipboard
   })
 }))
 
-import ModelWhitelistSelector from '../ModelWhitelistSelector.vue'
+const IconStub = defineComponent({
+  name: 'Icon',
+  template: '<span />'
+})
+
+const ModelIconStub = defineComponent({
+  name: 'ModelIcon',
+  template: '<span />'
+})
 
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -77,7 +99,8 @@ function mountSelector(props: Record<string, unknown> = {}) {
     },
     global: {
       stubs: {
-        ModelIcon: true
+        Icon: IconStub,
+        ModelIcon: ModelIconStub
       }
     }
   })
@@ -260,18 +283,7 @@ describe('ModelWhitelistSelector', () => {
         }
       ]
     })
-    const wrapper = mount(ModelWhitelistSelector, {
-      props: {
-        modelValue: [],
-        platform: 'openai',
-        accountId: 46
-      },
-      global: {
-        stubs: {
-          ModelIcon: true
-        }
-      }
-    })
+    const wrapper = mountSelector({ accountId: 46 })
 
     const syncButton = wrapper
       .findAll('button')
@@ -627,5 +639,128 @@ describe('ModelWhitelistSelector', () => {
     expect(showError).not.toHaveBeenCalled()
     expect(showSuccess).not.toHaveBeenCalled()
     expect(showWarning).not.toHaveBeenCalled()
+  })
+
+  it('显式 availableModels 会覆盖平台默认模型列表', async () => {
+    const wrapper = mountSelector({
+      modelValue: ['gpt-5.4'],
+      availableModels: ['gpt-5.4', 'gpt-5.4-mini', 'gpt-5.3-codex', 'gpt-5.2']
+    })
+
+    await wrapper.get('div.cursor-pointer').trigger('click')
+
+    const text = wrapper.text()
+    expect(text).toContain('gpt-5.4-mini')
+    expect(text).toContain('gpt-5.3-codex')
+    expect(text).toContain('gpt-5.2')
+    expect(text).not.toContain('gpt-4o')
+    expect(text).not.toContain('gpt-5.4-nano')
+  })
+
+  it('模型搜索框和自定义输入框按 Enter 不触发表单默认提交', async () => {
+    const wrapper = mountSelector()
+
+    await wrapper.get('div.cursor-pointer').trigger('click')
+
+    const searchInput = wrapper.get('input[placeholder="admin.accounts.searchModels"]')
+    const searchEnter = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      bubbles: true,
+      cancelable: true
+    })
+    searchInput.element.dispatchEvent(searchEnter)
+    expect(searchEnter.defaultPrevented).toBe(true)
+
+    const customInput = wrapper.get('input[placeholder="admin.accounts.enterCustomModelName"]')
+    const customEnter = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      bubbles: true,
+      cancelable: true
+    })
+    customInput.element.dispatchEvent(customEnter)
+    expect(customEnter.defaultPrevented).toBe(true)
+  })
+
+  it('显式 availableModels 不会阻止手动填入自定义模型名', async () => {
+    const wrapper = mountSelector({
+      modelValue: ['gpt-upstream-a'],
+      availableModels: ['gpt-upstream-a']
+    })
+
+    const customInput = wrapper.get('input[placeholder="admin.accounts.enterCustomModelName"]')
+    await customInput.setValue('custom-model-from-user')
+    const addButton = wrapper.findAll('button').find(button => button.text().includes('admin.accounts.addModel'))
+    expect(addButton).toBeTruthy()
+    await addButton!.trigger('click')
+
+    expect(wrapper.emitted('update:modelValue')?.[0]?.[0]).toEqual([
+      'gpt-upstream-a',
+      'custom-model-from-user'
+    ])
+  })
+
+  it('显式 availableModels 下填入相关模型使用显式列表', async () => {
+    const wrapper = mountSelector({
+      accountType: 'oauth',
+      modelValue: ['existing-model'],
+      availableModels: [' paid-model-a ', '', 'paid-model-b', 'paid-model-a']
+    })
+
+    const fillRelatedButton = wrapper
+      .findAll('button')
+      .find((button) => button.text().includes('admin.accounts.fillRelatedModels'))
+    expect(fillRelatedButton).toBeTruthy()
+
+    await fillRelatedButton!.trigger('click')
+
+    expect(wrapper.emitted('update:modelValue')?.[0]?.[0]).toEqual([
+      'existing-model',
+      'paid-model-a',
+      'paid-model-b'
+    ])
+  })
+
+  it.each(['oauth', 'web'])('OpenAI %s 未取得后端目录时保留已有模型和手动输入', async (accountType) => {
+    const wrapper = mountSelector({ accountType, modelValue: ['existing-model'] })
+    await wrapper.find('div.cursor-pointer').trigger('click')
+    expect(wrapper.text()).not.toContain('gpt-5.5')
+
+    const fillRelatedButton = wrapper
+      .findAll('button')
+      .find((button) => button.text().includes('admin.accounts.fillRelatedModels'))
+    expect(fillRelatedButton).toBeTruthy()
+
+    await fillRelatedButton!.trigger('click')
+
+    expect(wrapper.emitted('update:modelValue')?.[0]?.[0]).toEqual(['existing-model'])
+    await wrapper.get('input[placeholder="admin.accounts.enterCustomModelName"]').setValue('manual-model')
+    await wrapper.findAll('button').find(button => button.text().includes('admin.accounts.addModel'))!.trigger('click')
+    expect(wrapper.emitted('update:modelValue')?.[1]?.[0]).toEqual(['existing-model', 'manual-model'])
+  })
+
+  it('父级目录获取与隐藏内置同步入口兼容并保留外部加载状态', async () => {
+    const wrapper = mountSelector({
+      accountType: 'web',
+      accountId: 46,
+      availableModels: [],
+      showSyncButton: false,
+      showUpstreamModelsButton: true,
+      upstreamModelsLoading: true
+    })
+    const button = syncButton(wrapper)
+    expect(button.text()).toBe('admin.accounts.fetchingUpstreamModels')
+    expect((button.element as HTMLButtonElement).disabled).toBe(true)
+
+    await wrapper.setProps({ upstreamModelsLoading: false })
+    expect(button.text()).toBe('admin.accounts.fetchUpstreamModels')
+    expect((button.element as HTMLButtonElement).disabled).toBe(false)
+    await button.trigger('click')
+
+    expect(wrapper.emitted('fetch-upstream-models')).toEqual([[]])
+    expect(syncUpstreamModels).not.toHaveBeenCalled()
+    expect(syncUpstreamModelsPreview).not.toHaveBeenCalled()
+    expect(wrapper.emitted('upstream-sync-finished')).toBeUndefined()
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+    wrapper.unmount()
   })
 })

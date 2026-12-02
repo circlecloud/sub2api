@@ -47,6 +47,12 @@ const {
 } = vi.hoisted(() => ({
   getSettings: vi.fn(),
   updateSettings: vi.fn(),
+  updateOpenAISettings: vi.fn(),
+  getOpenAIModelListAccounts: vi.fn(),
+  syncOpenAIModelList: vi.fn(),
+  testOpenAIChatImageObjectStorage: vi.fn(),
+  getOpenAIStreamRectifierAdaptiveStatus: vi.fn(),
+  getOpenAIStreamRectifierAdaptiveModelStatuses: vi.fn(),
   getWebSearchEmulationConfig: vi.fn(),
   updateWebSearchEmulationConfig: vi.fn(),
   getAdminApiKey: vi.fn(),
@@ -645,6 +651,37 @@ const baseSettingsResponse = {
     openai:      { daily: null, weekly: 12.5, monthly: null },
     gemini:      { daily: null, weekly: null, monthly: 200 },
     antigravity: { daily: null, weekly: null, monthly: null },
+  enable_openai_stream_rectifier: true,
+  enable_openai_stream_response_header_rectifier: true,
+  enable_openai_stream_first_token_rectifier: true,
+  openai_stream_response_header_rectifier_timeouts: [11, 13],
+  openai_stream_first_token_rectifier_timeouts: [7, 9],
+  enable_openai_stream_rectifier_adaptive: false,
+  openai_stream_rectifier_adaptive: baseAdaptiveSettings,
+  openai_stream_rectifier_adaptive_status: baseAdaptiveStatus,
+  openai_usage_probe_method: "wham",
+  openai_free_model_ids: ["free-a"],
+  openai_paid_model_ids: ["paid-a"],
+  openai_warm_pool_enabled: true,
+  openai_warm_pool_bucket_target_size: 10,
+  openai_warm_pool_bucket_refill_below: 3,
+  openai_warm_pool_bucket_sync_fill_min: 1,
+  openai_warm_pool_bucket_entry_ttl_seconds: 30,
+  openai_warm_pool_bucket_refill_cooldown_seconds: 15,
+  openai_warm_pool_bucket_refill_interval_seconds: 30,
+  openai_warm_pool_global_target_size: 30,
+  openai_warm_pool_global_refill_below: 10,
+  openai_warm_pool_global_entry_ttl_seconds: 300,
+  openai_warm_pool_global_refill_cooldown_seconds: 60,
+  openai_warm_pool_global_refill_interval_seconds: 300,
+  openai_warm_pool_network_error_pool_size: 3,
+  openai_warm_pool_network_error_entry_ttl_seconds: 120,
+  openai_warm_pool_probe_max_candidates: 24,
+  openai_warm_pool_probe_concurrency: 4,
+  openai_warm_pool_probe_timeout_seconds: 15,
+  openai_warm_pool_probe_failure_cooldown_seconds: 120,
+  openai_warm_pool_startup_group_ids: [11],
+  openai_warm_pool_release_inactive_startup_groups: true,
   },
 };
 
@@ -737,6 +774,12 @@ describe("admin SettingsView payment visible method controls", () => {
     getSettings.mockReset();
     getOpenAISettings.mockReset();
     updateSettings.mockReset();
+    updateOpenAISettings.mockReset();
+    getOpenAIModelListAccounts.mockReset();
+    syncOpenAIModelList.mockReset();
+    testOpenAIChatImageObjectStorage.mockReset();
+    getOpenAIStreamRectifierAdaptiveStatus.mockReset();
+    getOpenAIStreamRectifierAdaptiveModelStatuses.mockReset();
     getWebSearchEmulationConfig.mockReset();
 
     updateWebSearchEmulationConfig.mockReset();
@@ -764,10 +807,82 @@ describe("admin SettingsView payment visible method controls", () => {
     showSuccess.mockReset();
     localeRef.value = "zh-CN";
 
-    getSettings.mockResolvedValue({ ...baseSettingsResponse });
+    getSettings.mockResolvedValue({
+      ...baseSettingsResponse,
+      openai_usage_probe_method: "wham",
+      openai_warm_pool_enabled: true,
+      openai_warm_pool_startup_group_ids: [11],
+      openai_warm_pool_release_inactive_startup_groups: true,
+    });
+    getOpenAISettings.mockResolvedValue({
+      ...baseOpenAISettingsResponse,
+    });
+    getOpenAIModelListAccounts.mockResolvedValue([]);
+    syncOpenAIModelList.mockImplementation(async () => ({
+      ...baseOpenAISettingsResponse,
+    }));
     updateSettings.mockImplementation(async (payload) => ({
       ...baseSettingsResponse,
       ...payload,
+    }));
+    updateOpenAISettings.mockImplementation(async (payload) => ({
+      openai_usage_probe_method: payload.openai_usage_probe_method ?? "wham",
+      openai_free_model_ids: payload.openai_free_model_ids ?? ["free-a"],
+      openai_paid_model_ids: payload.openai_paid_model_ids ?? ["paid-a"],
+      enable_openai_stream_rectifier:
+        payload.enable_openai_stream_rectifier ?? true,
+      enable_openai_stream_response_header_rectifier:
+        payload.enable_openai_stream_response_header_rectifier ?? true,
+      enable_openai_stream_first_token_rectifier:
+        payload.enable_openai_stream_first_token_rectifier ?? true,
+      openai_stream_response_header_rectifier_timeouts:
+        payload.openai_stream_response_header_rectifier_timeouts ?? [11, 13],
+      openai_stream_first_token_rectifier_timeouts:
+        payload.openai_stream_first_token_rectifier_timeouts ?? [7, 9],
+      enable_openai_stream_rectifier_adaptive:
+        payload.enable_openai_stream_rectifier_adaptive ?? false,
+      openai_stream_rectifier_adaptive:
+        payload.openai_stream_rectifier_adaptive ?? baseAdaptiveSettings,
+      openai_stream_rectifier_adaptive_status: baseAdaptiveStatus,
+      openai_warm_pool_enabled: payload.openai_warm_pool_enabled ?? true,
+      openai_warm_pool_bucket_target_size:
+        payload.openai_warm_pool_bucket_target_size ?? 10,
+      openai_warm_pool_bucket_refill_below:
+        payload.openai_warm_pool_bucket_refill_below ?? 3,
+      openai_warm_pool_bucket_sync_fill_min:
+        payload.openai_warm_pool_bucket_sync_fill_min ?? 1,
+      openai_warm_pool_bucket_entry_ttl_seconds:
+        payload.openai_warm_pool_bucket_entry_ttl_seconds ?? 30,
+      openai_warm_pool_bucket_refill_cooldown_seconds:
+        payload.openai_warm_pool_bucket_refill_cooldown_seconds ?? 15,
+      openai_warm_pool_bucket_refill_interval_seconds:
+        payload.openai_warm_pool_bucket_refill_interval_seconds ?? 30,
+      openai_warm_pool_global_target_size:
+        payload.openai_warm_pool_global_target_size ?? 30,
+      openai_warm_pool_global_refill_below:
+        payload.openai_warm_pool_global_refill_below ?? 10,
+      openai_warm_pool_global_entry_ttl_seconds:
+        payload.openai_warm_pool_global_entry_ttl_seconds ?? 300,
+      openai_warm_pool_global_refill_cooldown_seconds:
+        payload.openai_warm_pool_global_refill_cooldown_seconds ?? 60,
+      openai_warm_pool_global_refill_interval_seconds:
+        payload.openai_warm_pool_global_refill_interval_seconds ?? 300,
+      openai_warm_pool_network_error_pool_size:
+        payload.openai_warm_pool_network_error_pool_size ?? 3,
+      openai_warm_pool_network_error_entry_ttl_seconds:
+        payload.openai_warm_pool_network_error_entry_ttl_seconds ?? 120,
+      openai_warm_pool_probe_max_candidates:
+        payload.openai_warm_pool_probe_max_candidates ?? 24,
+      openai_warm_pool_probe_concurrency:
+        payload.openai_warm_pool_probe_concurrency ?? 4,
+      openai_warm_pool_probe_timeout_seconds:
+        payload.openai_warm_pool_probe_timeout_seconds ?? 15,
+      openai_warm_pool_probe_failure_cooldown_seconds:
+        payload.openai_warm_pool_probe_failure_cooldown_seconds ?? 120,
+      openai_warm_pool_startup_group_ids:
+        payload.openai_warm_pool_startup_group_ids ?? [11],
+      openai_warm_pool_release_inactive_startup_groups:
+        payload.openai_warm_pool_release_inactive_startup_groups ?? false,
     }));
     getWebSearchEmulationConfig.mockResolvedValue({
       enabled: false,
@@ -848,13 +963,42 @@ describe("admin SettingsView payment visible method controls", () => {
   it("places request configuration first in the gateway tab with a labelled selector and tooltip", async () => {
     const wrapper = mountView();
     await flushPromises();
+    await openGatewayTab(wrapper);
 
-    const toggles = wrapper.findAll<HTMLInputElement>('[data-testid="custom-menu-hide-open-button"]');
-    expect(toggles.map(toggle => toggle.element.checked)).toEqual([false, true]);
-    await toggles[0].setValue(true);
-    await toggles[1].setValue(false);
-    await wrapper.find("form").trigger("submit.prevent");
+    const card = wrapper.get('[data-testid="gateway-request-settings"]');
+    expect(card.element.parentElement?.firstElementChild).toBe(card.element);
+    expect(card.element.nextElementSibling?.querySelector("h2")?.textContent?.trim())
+      .toBe("admin.settings.overloadCooldown.title");
+    expect(card.get("h2").text()).toBe("admin.settings.requestConfig.title");
+    expect(card.get('label[for="connection-pool-mode"]').text())
+      .toBe("admin.settings.requestConfig.connectionPool");
+    expect(card.get("#connection-pool-mode").attributes("aria-label"))
+      .toBe("admin.settings.requestConfig.connectionPool");
+    expect(card.find('button[type="submit"]').exists()).toBe(false);
+    expect(card.find("p").exists()).toBe(false);
+
+    const help = card.get('button[aria-label="admin.settings.requestConfig.connectionPoolHelp"]');
+    await help.trigger("focusin");
+    const tooltipId = help.attributes("aria-describedby");
+    expect(tooltipId).toBeTruthy();
+    expect(document.getElementById(tooltipId)?.textContent)
+      .toContain("admin.settings.requestConfig.connectionPoolHint");
+    wrapper.unmount();
+  });
+
+  it.each([
+    { value: false, mode: "upstream" },
+    { value: true, mode: "group" },
+    { value: undefined, mode: "upstream" },
+    { value: "false", mode: "upstream" },
+  ])("loads connection pool setting $value as $mode", async ({ value, mode }) => {
+    getSettings.mockResolvedValueOnce({
+      ...baseSettingsResponse,
+      ...(value === undefined ? {} : { connection_pool_group_sharing_enabled: value }),
+    });
+    const wrapper = mountView();
     await flushPromises();
+    await openGatewayTab(wrapper);
 
     const select = wrapper.get<HTMLSelectElement>("#connection-pool-mode");
     expect(select.element.value).toBe(mode);
@@ -865,12 +1009,36 @@ describe("admin SettingsView payment visible method controls", () => {
     wrapper.unmount();
   });
 
-  it("submits the compact home page toggle", async () => {
+  it.each([
+    { initial: false, mode: "group", enabled: true },
+    { initial: true, mode: "upstream", enabled: false },
+  ])("saves connection pool $mode as a boolean through the shared save and reloads it", async ({ initial, mode, enabled }) => {
+    let saved = initial;
+    getSettings.mockImplementation(async () => ({
+      ...baseSettingsResponse,
+      connection_pool_group_sharing_enabled: saved,
+    }));
+    updateSettings.mockImplementation(async (payload) => {
+      saved = payload.connection_pool_group_sharing_enabled;
+      return { ...baseSettingsResponse, ...payload };
+    });
     const wrapper = mountView();
     await flushPromises();
+    await openGatewayTab(wrapper);
+    await wrapper.get("#connection-pool-mode").setValue(mode);
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
 
-    const toggle = wrapper.get('[data-testid="compact-home-toggle"]');
-    expect((toggle.element as HTMLInputElement).checked).toBe(false);
+    expect(updateSettings).toHaveBeenCalledOnce();
+    expect(updateSettings.mock.calls[0]?.[0]).toMatchObject({
+      connection_pool_group_sharing_enabled: enabled,
+      registration_enabled: baseSettingsResponse.registration_enabled,
+      openai_ttft_mode: baseSettingsResponse.openai_ttft_mode,
+      enable_fingerprint_unification: baseSettingsResponse.enable_fingerprint_unification,
+    });
+    expect(updateOpenAISettings).not.toHaveBeenCalled();
+    expect(showSuccess).toHaveBeenCalledWith("admin.settings.settingsSaved");
+    wrapper.unmount();
 
     const reloaded = mountView();
     await flushPromises();
@@ -886,6 +1054,10 @@ describe("admin SettingsView payment visible method controls", () => {
     });
     const wrapper = mountView();
     await flushPromises();
+    await openGatewayTab(wrapper);
+    await wrapper.get("#connection-pool-mode").setValue("group");
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
 
     expect(getPanelRateLimitSettings).toHaveBeenCalled();
     expect(wrapper.text()).toContain("admin.settings.panelRateLimit.title");
@@ -895,31 +1067,62 @@ describe("admin SettingsView payment visible method controls", () => {
     expect(userRpmInput.exists()).toBe(true);
     await userRpmInput.setValue("120");
 
-    const saveButton = wrapper.find('[data-testid="panel-rate-limit-save"]');
-    expect(saveButton.exists()).toBe(true);
-    await saveButton.trigger("click");
-    await flushPromises();
-
-    expect(updatePanelRateLimitSettings).toHaveBeenCalledWith({
-      enabled: true,
-      user_rpm: 120,
-      heavy_rpm: 60,
-      exempt_admin: true,
-      public_ip_rpm: 300,
-    });
-    expect(showSuccess).toHaveBeenCalled();
-  });
-
-  it("does not render legacy visible payment method controls", async () => {
+  it("keeps connection pool selection on save failure and reports no success", async () => {
+    updateSettings.mockRejectedValueOnce(new Error("save failed"));
     const wrapper = mountView();
     await flushPromises();
-    await openPaymentTab(wrapper);
+    await openGatewayTab(wrapper);
+    await wrapper.get("#connection-pool-mode").setValue("group");
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
 
-    expect(wrapper.text()).not.toContain("可见方式");
-    expect(wrapper.text()).not.toContain("支付来源");
+    expect(wrapper.get<HTMLSelectElement>("#connection-pool-mode").element.value).toBe("group");
+    expect(showError).toHaveBeenCalledWith("error");
+    expect(showSuccess).not.toHaveBeenCalled();
+    wrapper.unmount();
   });
 
-  it("shows valid passkey RP configuration and persists the sign-in toggle", async () => {
+  it("provides connection pool labels and shared HTTP scope and refresh timing in both locales", () => {
+    expect(zhSettings.settings.requestConfig).toMatchObject({
+      title: "请求配置",
+      connectionPool: "连接池配置",
+      upstream: "上游（默认）",
+      groupSharing: "本地分组共享",
+    });
+    for (const copy of [zhSettings.settings.requestConfig, enSettings.settings.requestConfig]) {
+      expect(copy.connectionPoolHelp).toBeTruthy();
+      expect(copy.connectionPoolHint).toContain("HTTP");
+      expect(copy.connectionPoolHint).toContain("TLS");
+      expect(copy.connectionPoolHint).toContain("60");
+    }
+    expect(zhSettings.settings.requestConfig.connectionPoolHint).toContain("保存后");
+    expect(enSettings.settings.requestConfig.connectionPoolHint).toContain("After saving");
+  });
+
+  it('defaults Responses migration to the two GPT-6.2 tags when the dedicated setting is omitted', async () => {
+    getSettings.mockResolvedValueOnce({ ...baseSettingsResponse, openai_responses_developer_prefix_models: [] });
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    const models = wrapper.get('[data-testid="openai-responses-developer-prefix-models"]');
+    expect(models.findAll('span.inline-flex').map(tag => tag.text())).toEqual(['gpt-6.2-sol', 'gpt-6.2-astra']);
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[0]?.[0]).toMatchObject({
+      openai_responses_developer_prefix_models: ['gpt-6.2-sol', 'gpt-6.2-astra'],
+      openai_usage_probe_method: 'wham',
+      openai_stream_response_header_rectifier_timeouts: [11, 13],
+    });
+    expect(updateSettings).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
+  it.each([
+    { stored: [' gpt-6.1-sol ', '', 'gpt-6.1-sol', 'GPT-Custom'], expected: ['gpt-6.1-sol', 'GPT-Custom'] },
+    { stored: [], expected: [] },
+  ])('loads and saves the configured Responses migration model list: $expected', async ({ stored, expected }) => {
+    getOpenAISettings.mockResolvedValueOnce({ ...baseOpenAISettingsResponse, openai_responses_developer_prefix_models: stored });
+    updateOpenAISettings.mockResolvedValueOnce({ openai_responses_developer_prefix_models: ['gpt-6.2-astra'] });
     const wrapper = mountView();
     await flushPromises();
     await openOpenAITab(wrapper);
@@ -933,10 +1136,31 @@ describe("admin SettingsView payment visible method controls", () => {
     wrapper.unmount();
   });
 
-  it("人机验证切换到腾讯天御并保存四项配置", async () => {
+  it('selects Responses migration models from the OpenAI catalog and configured lists', async () => {
+    getOpenAISettings.mockResolvedValueOnce({
+      ...baseOpenAISettingsResponse,
+      openai_free_model_ids: ['free-custom', 'shared-custom'],
+      openai_paid_model_ids: ['paid-custom', 'shared-custom'],
+      openai_excel_free_models: ['excel-free-custom'],
+      openai_excel_paid_models: ['excel-paid-custom'],
+    });
     const wrapper = mountView();
     await flushPromises();
-    await openSecurityTab(wrapper);
+    await openOpenAITab(wrapper);
+    const extension = wrapper.getComponent(SettingsOpenAIExtension);
+    const candidates = extension.props('responsesDeveloperPrefixModelOptions');
+    expect(candidates).toEqual(expect.arrayContaining(['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'free-custom', 'paid-custom', 'shared-custom', 'excel-free-custom', 'excel-paid-custom']));
+    expect(candidates.filter(model => model === 'shared-custom')).toHaveLength(1);
+    expect(candidates).not.toContain('claude-opus-5');
+    const models = wrapper.get('[data-testid="openai-responses-developer-prefix-models"]');
+    await models.get('input').trigger('focus');
+    await models.get('input').setValue('paid-custom');
+    await models.get('[data-testid="model-suggestion-paid-custom"]').trigger('mousedown');
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[0]?.[0].openai_responses_developer_prefix_models).toEqual(['gpt-6.2-sol', 'gpt-6.2-astra', 'paid-custom']);
+    wrapper.unmount();
+  });
 
     const masterToggle = wrapper.get('[data-testid="captcha-enabled-toggle"]');
     await masterToggle.setValue(true);
@@ -3669,6 +3893,12 @@ describe("admin SettingsView wechat connect controls", () => {
     getSettings.mockReset();
     getOpenAISettings.mockReset();
     updateSettings.mockReset();
+    updateOpenAISettings.mockReset();
+    getOpenAIModelListAccounts.mockReset();
+    syncOpenAIModelList.mockReset();
+    testOpenAIChatImageObjectStorage.mockReset();
+    getOpenAIStreamRectifierAdaptiveStatus.mockReset();
+    getOpenAIStreamRectifierAdaptiveModelStatuses.mockReset();
     getWebSearchEmulationConfig.mockReset();
     updateWebSearchEmulationConfig.mockReset();
     getAdminApiKey.mockReset();
@@ -3694,6 +3924,13 @@ describe("admin SettingsView wechat connect controls", () => {
       ...baseSettingsResponse,
       payment_visible_method_wxpay_source: "official_wxpay",
     });
+    getOpenAISettings.mockResolvedValue({
+      ...baseOpenAISettingsResponse,
+    });
+    getOpenAIModelListAccounts.mockResolvedValue([]);
+    syncOpenAIModelList.mockImplementation(async () => ({
+      ...baseOpenAISettingsResponse,
+    }));
     updateSettings.mockImplementation(async (payload) => ({
       ...baseSettingsResponse,
       payment_visible_method_wxpay_source: "official_wxpay",

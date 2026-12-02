@@ -1,5 +1,5 @@
 <template>
-  <div>
+  <div class="relative">
     <!-- Tags display -->
     <div class="flex flex-wrap gap-1.5 rounded-lg border border-gray-200 bg-white p-2 dark:border-dark-600 dark:bg-dark-800 min-h-[2.5rem]">
       <span
@@ -26,18 +26,48 @@
         @keydown.enter="handleEnter"
         @keydown.tab="handleTab"
         @keydown.backspace="handleBackspace"
+        @keydown.escape="suggestionsOpen = false"
         @paste="handlePaste"
-        @blur="addModel"
+        @focus="openSuggestions"
+        @click="openSuggestions"
+        @blur="handleBlur"
+        @compositionstart="composing = true"
+        @compositionend="composing = false"
       />
     </div>
-    <p class="mt-1 text-xs text-gray-400">
-      {{ t('admin.channels.form.modelInputHint', 'Press Enter to add, supports paste for batch import.') }}
+    <div
+      v-if="showSuggestions"
+      data-testid="model-suggestions"
+      class="absolute z-20 mt-1 max-h-56 w-full overflow-auto rounded-lg border border-gray-200 bg-white p-1 shadow-lg dark:border-dark-600 dark:bg-dark-800"
+    >
+      <div v-if="suggestionsLoading" class="px-2 py-1.5 text-xs text-gray-400">
+        {{ t('admin.channels.form.loadingGroupModels', '正在加载关联分组模型...') }}
+      </div>
+      <template v-else>
+        <button
+          v-for="model in filteredSuggestedModels"
+          :key="model"
+          type="button"
+          :data-testid="`model-suggestion-${model}`"
+          class="block w-full rounded px-2 py-1.5 text-left text-xs hover:bg-gray-100 dark:hover:bg-dark-700"
+          :class="getPlatformTagClass(props.platform || '')"
+          @mousedown.prevent="addSuggestedModel(model)"
+        >
+          {{ model }}
+        </button>
+        <div v-if="filteredSuggestedModels.length === 0" class="px-2 py-1.5 text-xs text-gray-400">
+          {{ t('admin.channels.form.noGroupModels', '当前关联分组暂无可选模型') }}
+        </div>
+      </template>
+    </div>
+    <p v-if="!readonly && !hideHint" class="mt-1 text-xs text-gray-400">
+      {{ rawPaste ? t('admin.channels.form.modelsPlaceholder') : t('admin.channels.form.modelInputHint', 'Press Enter to add, supports paste for batch import.') }}
     </p>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import Icon from '@/components/icons/Icon.vue'
 import { getPlatformTagClass } from './types'
@@ -48,14 +78,30 @@ const props = defineProps<{
   models: string[]
   placeholder?: string
   platform?: string
+  suggestedModels?: string[]
+  suggestionsLoading?: boolean
+  restrictToSuggestions?: boolean
 }>()
 
 const emit = defineEmits<{
   'update:models': [models: string[]]
+  'open:suggestions': []
 }>()
 
 const inputValue = ref('')
 const inputRef = ref<HTMLInputElement>()
+const suggestionsOpen = ref(false)
+
+const filteredSuggestedModels = computed(() => {
+  const keyword = inputValue.value.trim().toLowerCase()
+  return (props.suggestedModels || [])
+    .map(model => model.trim())
+    .filter(Boolean)
+    .filter((model, index, all) => all.indexOf(model) === index)
+    .filter(model => !props.models.includes(model))
+    .filter(model => !keyword || model.toLowerCase().includes(keyword))
+})
+
 
 function addModel() {
   const val = inputValue.value.trim()
@@ -76,6 +122,28 @@ function handleTab(event: KeyboardEvent) {
   if (event.isComposing || !inputValue.value.trim()) return
   event.preventDefault()
   addModel()
+}
+
+function openSuggestions() {
+  suggestionsOpen.value = true
+  emit('open:suggestions')
+}
+
+function handleBlur() {
+  addModel()
+  window.setTimeout(() => {
+    suggestionsOpen.value = false
+  }, 100)
+}
+
+function addSuggestedModel(model: string) {
+  const trimmed = model.trim()
+  if (!trimmed || !canAdd(trimmed)) return
+  if (!props.models.includes(trimmed)) {
+    emit('update:models', [...props.models, trimmed].slice(0, props.maxModels))
+  }
+  inputValue.value = ''
+  suggestionsOpen.value = false
 }
 
 function removeModel(idx: number) {

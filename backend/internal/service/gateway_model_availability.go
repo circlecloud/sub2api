@@ -2,10 +2,13 @@ package service
 
 import (
 	"context"
+	"errors"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	openaipkg "github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 )
 
 // ModelAvailabilityDiagnosis describes whether the requested model can be
@@ -16,11 +19,11 @@ import (
 // model_not_found from 503 service_unavailable.
 type ModelAvailabilityDiagnosis struct {
 	// HasAccountsInPool is true if the group has at least one persistently
-	// eligible account on the queried platform (or, for Anthropic/Gemini, on
-	// the platform plus mixed-scheduled Antigravity accounts).
+	// eligible account in the scheduler-compatible platform pool (including
+	// mixed Antigravity for Anthropic/Gemini and Kiro for OpenAI-compatible text).
 	HasAccountsInPool bool
-	// HasModelSupport is true if at least one account's model mapping admits
-	// the requested model.
+	// HasModelSupport is true if at least one account's configured mapping or
+	// dynamic account-level inventory admits the requested model.
 	HasModelSupport bool
 	// HasRetiredSubscriptionModel records a ChatGPT upstream blocked by model
 	// retirement, so an unsupported request can include migration guidance.
@@ -160,4 +163,326 @@ func accountCooldownRemaining(ctx context.Context, account *Account, requestedMo
 		}
 	}
 	return remaining
+}
+
+
+
+
+
+
+
+
+func modelListProjectionPlatforms(platform string) []string {
+	platform = strings.TrimSpace(platform)
+	switch platform {
+	case "":
+		return nil
+	case PlatformAnthropic:
+		// Anthropic messages can be served by native Anthropic and mixed
+		// Antigravity accounts.
+		return []string{PlatformAnthropic, PlatformAntigravity}
+	case PlatformGemini:
+		// The generic gateway only mixes Antigravity into Gemini.
+		return []string{PlatformGemini, PlatformAntigravity}
+	default:
+		return []string{platform}
+	}
+}
+
+// GetAvailableModels returns the list of models available for a group.
+// It aggregates model_mapping keys from all schedulable accounts in the group.
+func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64, platform string) []string {
+	var loadErr error
+	return s.getAvailableModels(ctx, groupID, platform, &loadErr)
+}
+
+func (s *GatewayService) getModelsInventory(ctx context.Context, groupID *int64, platform string, loadErr *error, discovery bool, projection *discoveryAccountProjection) []string {
+	ctx = WithAntigravityModelRequestSnapshot(ctx)
+	_, restrictedInventory := s.restrictedChannelModelIDsForModelsList(ctx, groupID, platform)
+
+	var accounts []Account
+	var err error
+	hasExcel := false
+	hasSIWC := false
+	if platform == PlatformOpenAI || platform == "" {
+		accounts, err = s.listAccountsForAvailableModels(ctx, groupID, platform)
+		if err != nil || len(accounts) == 0 {
+			*loadErr = err
+			if err == nil && platform == PlatformOpenAI {
+				hasSource, sourceErr := hasOpenAISiwcInventorySource(ctx, s.accountRepo, groupID)
+				*loadErr = sourceErr
+				if sourceErr == nil && hasSource {
+					return []string{}
+				}
+			}
+			return nil
+		}
+		for i := range accounts {
+			hasExcel = hasExcel || accounts[i].IsBasispointsExcelShadow()
+			hasSIWC = hasSIWC || accounts[i].IsOpenAISiwc()
+		}
+	}
+	cacheKey := modelsListCacheKey(groupID, platform)
+	useModelsListCache := !discovery && platform != PlatformKiro && !restrictedInventory && !hasExcel && !hasSIWC
+	if useModelsListCache && s.modelsListCache != nil {
+		if cached, found := s.modelsListCache.Get(cacheKey); found {
+			if models, ok := cached.([]string); ok {
+				modelsListCacheHitTotal.Add(1)
+				return cloneStringSlice(models)
+			}
+		}
+	}
+	if !discovery {
+		modelsListCacheMissTotal.Add(1)
+	}
+
+	if accounts == nil {
+		accounts, err = s.listAccountsForAvailableModels(ctx, groupID, platform)
+		if err != nil || len(accounts) == 0 {
+			*loadErr = err
+			return nil
+		}
+	}
+	for i := range accounts {
+		if accounts[i].Platform == PlatformAntigravity {
+			// Settings-backed catalogs must not outlive the current request.
+			useModelsListCache = false
+			break
+		}
+	}
+	// Excel settings and parent plans are authoritative on every request.
+	accounts = s.projectModelInventoryAccounts(ctx, accounts)
+
+	// Filter by external interface compatibility if specified.
+	if platform != "" {
+		capability := AccountInterfaceCapabilityText
+		useMixed := platform == PlatformAnthropic || platform == PlatformGemini
+		filtered := make([]Account, 0, len(accounts))
+		for i := range accounts {
+			if accountCanContributeModelInventory(&accounts[i], platform, capability, useMixed) {
+				filtered = append(filtered, accounts[i])
+			}
+		}
+		accounts = filtered
+	}
+
+	if projection != nil {
+		projected := make([]Account, 0, len(accounts))
+		for i := range accounts {
+			isAntigravity := accounts[i].Platform == PlatformAntigravity
+			if (projection.nativeOnly && isAntigravity) || (projection.antigravityOnly && !isAntigravity) {
+				continue
+			}
+			projected = append(projected, accounts[i])
+		}
+		accounts = projected
+		projection.hasSources = len(accounts) > 0
+		if len(accounts) == 0 {
+			return nil
+		}
+	}
+
+	if onlySIWCDiscoveryAccounts(accounts) {
+		models := make([]string, 0)
+		seen := make(map[string]bool)
+		for i := range accounts {
+			for _, model := range OpenAISiwcConfiguredModelIDs(&accounts[i]) {
+				if !seen[model] {
+					seen[model] = true
+					models = append(models, model)
+				}
+			}
+		}
+		return s.filterAvailableModelsByChannelRestriction(ctx, groupID, platform, models, accounts)
+	}
+
+	// Every Antigravity inventory surface uses the same effective account catalog.
+	accounts, err = hydrateAntigravitySchedulingAccounts(ctx, s.settingService, accounts)
+	if err != nil {
+		*loadErr = err
+		return nil
+	}
+	agModels := make(map[int][]string)
+	independentSources := 0
+	var directoryErr error
+	for i := range accounts {
+		if accounts[i].Platform != PlatformAntigravity {
+			independentSources++
+			continue
+		}
+		agModels[i], err = AntigravityDiscoveryModelIDs(ctx, s.settingService, &accounts[i], platform)
+		if err != nil {
+			if directoryErr == nil {
+				directoryErr = err
+			}
+			agModels[i] = []string{}
+			continue
+		}
+		independentSources++
+	}
+	if independentSources == 0 && directoryErr != nil {
+		*loadErr = directoryErr
+		return nil
+	}
+
+	if restrictedInventory {
+		modelSet := make(map[string]struct{})
+		for i := range accounts {
+			var modelIDs []string
+			if projected, ok := agModels[i]; ok {
+				modelIDs = projected
+			} else if platform == PlatformGemini && accounts[i].Platform == PlatformAntigravity {
+				// The shared admin catalog contains defaults only for Antigravity;
+				// gateway inventory must include the account's effective aliases.
+				for model := range accounts[i].GetModelMapping() {
+					modelIDs = append(modelIDs, model)
+				}
+			} else {
+				modelIDs = AccountAvailableModelIDs(ctx, s.settingService, &accounts[i])
+			}
+			_, catalogProjected := agModels[i]
+			for _, model := range modelIDs {
+				model = strings.TrimSpace(model)
+				// Antigravity IDs already passed protocol filtering on their catalog
+				// snapshot. Do not re-resolve them using the transport-only account.
+				if model != "" && (catalogProjected || accountModelCanContributeInventory(&accounts[i], platform, model)) {
+					modelSet[model] = struct{}{}
+				}
+			}
+		}
+		models := make([]string, 0, len(modelSet))
+		for model := range modelSet {
+			models = append(models, model)
+		}
+		sort.Strings(models)
+		models = s.filterAvailableModelsByChannelRestriction(ctx, groupID, platform, models, accounts)
+		if platform == PlatformOpenAI {
+			models = filterRetiredOpenAIModelIDs(accounts, models)
+			if len(models) == 0 {
+				return models
+			}
+		}
+		return cloneStringSlice(models)
+	}
+
+	if platform == PlatformKiro {
+		models := s.kiroAvailableModelsForAccounts(ctx, accounts)
+		if len(models) > 0 {
+			models = s.filterAvailableModelsByChannelRestriction(ctx, groupID, platform, models, accounts)
+			return cloneStringSlice(models)
+		}
+	}
+
+	modelSet := make(map[string]struct{})
+	hasAnyMapping := hasExcel
+	passthroughDefaultSet := make(map[string]struct{})
+	passthroughDefaults := make([]string, 0)
+	addPassthroughDefaults := func(defaults []string) {
+		for _, model := range defaults {
+			if _, exists := passthroughDefaultSet[model]; exists {
+				continue
+			}
+			passthroughDefaultSet[model] = struct{}{}
+			passthroughDefaults = append(passthroughDefaults, model)
+		}
+	}
+
+	openAIModelIDsForAccount := s.openAIModelIDsForAvailableModelsRequest(ctx)
+	for i, acc := range accounts {
+		if acc.IsOpenAISiwc() {
+			hasAnyMapping = true
+			for _, model := range OpenAISiwcConfiguredModelIDs(&acc) {
+				modelSet[model] = struct{}{}
+			}
+			continue
+		}
+		if projected, ok := agModels[i]; ok {
+			hasAnyMapping = true
+			for _, id := range projected {
+				modelSet[id] = struct{}{}
+			}
+			continue
+		}
+		if discovery && len(agModels) > 0 && len(acc.GetModelMapping()) == 0 && (acc.Platform == PlatformGemini || acc.Platform == PlatformAnthropic) {
+			addPassthroughDefaults(AccountAvailableModelIDs(ctx, s.settingService, &acc))
+			continue
+		}
+		decision := s.appendDefaultModelInventoryForAccount(ctx, platform, acc, addPassthroughDefaults, openAIModelIDsForAccount)
+		if decision.skipMapping {
+			continue
+		}
+
+		mapping := acc.GetModelMapping()
+		if len(mapping) > 0 {
+			hasAnyMapping = true
+			for model := range mapping {
+				if accountModelCanContributeInventory(&acc, platform, model) {
+					modelSet[model] = struct{}{}
+				}
+			}
+		}
+	}
+
+	// If no account has model_mapping, OpenAI passthrough/controlled OAuth groups
+	// fall back to defaults; other platforms keep the handler-level fallback.
+	if !hasAnyMapping {
+		if platform == PlatformKiro && len(accounts) > 0 {
+			models := s.kiroAvailableModelsForAccounts(ctx, accounts)
+			if len(models) > 0 {
+				models = s.filterAvailableModelsByChannelRestriction(ctx, groupID, platform, models, accounts)
+				return cloneStringSlice(models)
+			}
+		}
+		if len(passthroughDefaults) > 0 {
+			models := cloneStringSlice(passthroughDefaults)
+			models = s.filterAvailableModelsByChannelRestriction(ctx, groupID, platform, models, accounts)
+			if platform == PlatformOpenAI {
+				models = filterRetiredOpenAIModelIDs(accounts, models)
+				if len(models) == 0 {
+					return models
+				}
+			}
+			if useModelsListCache && s.modelsListCache != nil {
+				s.modelsListCache.Set(cacheKey, cloneStringSlice(models), s.modelsListCacheTTL)
+				modelsListCacheStoreTotal.Add(1)
+			}
+			return models
+		}
+		if platform == PlatformOpenAI {
+			models := filterRetiredOpenAIModelIDs(accounts, openaipkg.DefaultModelIDs())
+			if len(models) != len(openaipkg.DefaultModels) {
+				return models
+			}
+		}
+		if useModelsListCache && s.modelsListCache != nil {
+			s.modelsListCache.Set(cacheKey, []string(nil), s.modelsListCacheTTL)
+			modelsListCacheStoreTotal.Add(1)
+		}
+		return nil
+	}
+
+	for _, model := range passthroughDefaults {
+		modelSet[model] = struct{}{}
+	}
+
+	models := make([]string, 0, len(modelSet))
+	for model := range modelSet {
+		models = append(models, model)
+	}
+	sort.Strings(models)
+	models = s.filterAvailableModelsByChannelRestriction(ctx, groupID, platform, models, accounts)
+	if platform == PlatformOpenAI {
+		models = filterRetiredOpenAIModelIDs(accounts, models)
+		// Preserve an authoritative empty catalog instead of caching nil and
+		// allowing listing callers to resurrect retired defaults.
+		if len(models) == 0 {
+			return models
+		}
+	}
+
+	if useModelsListCache && s.modelsListCache != nil {
+		s.modelsListCache.Set(cacheKey, cloneStringSlice(models), s.modelsListCacheTTL)
+		modelsListCacheStoreTotal.Add(1)
+	}
+	return cloneStringSlice(models)
 }

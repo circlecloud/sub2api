@@ -247,7 +247,7 @@ func (s *OpenAIGatewayService) MergeGroupConfiguredCodexModels(
 		}
 		changed = true
 	}
-	filtered, retired, err := filterRetiredOpenAIPublicModelsBody(body, accounts, true)
+	filtered, retired, err := s.filterRetiredCodexModelsForGroup(ctx, body, accounts, group)
 	if err != nil {
 		return fmt.Errorf("filter retired Codex models: %w", err)
 	}

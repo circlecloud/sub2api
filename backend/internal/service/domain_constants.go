@@ -798,6 +798,9 @@ const (
 	SettingKeyOpenAIStreamResponseHeaderRectifierTimeouts = "openai_stream_response_header_rectifier_timeouts"
 	// SettingKeyOpenAIStreamFirstTokenRectifierTimeouts OpenAI 流式首 token 整流超时数组（JSON 数组，单位秒）
 	SettingKeyOpenAIStreamFirstTokenRectifierTimeouts = "openai_stream_first_token_rectifier_timeouts"
+	// SettingKeyOpenAIResponsesDeveloperPrefixModels enables instructions migration for exact upstream model IDs.
+	SettingKeyOpenAIResponsesDeveloperPrefixModels = "openai_responses_developer_prefix_models"
+
 	// SettingKeyOpenAIUsageProbeMethod OpenAI OAuth 用量探测方式（responses|wham）
 	// SettingKeyOpenAIImageStreamKeepaliveEnabled 是否向 OpenAI 生图 SSE 下游发送 comment 心跳
 	SettingKeyOpenAIImageStreamKeepaliveEnabled = "openai_image_stream_keepalive_enabled"

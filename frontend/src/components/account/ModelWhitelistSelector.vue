@@ -44,6 +44,7 @@
             class="input w-full text-sm"
             :placeholder="t('admin.accounts.searchModels')"
             @click.stop
+            @keydown.enter.prevent.stop
           />
         </div>
         <div class="max-h-52 overflow-auto">
@@ -102,14 +103,16 @@
         {{ t('admin.accounts.fillRelatedModels') }}
       </button>
       <button
-        v-if="canSyncUpstream && showSyncButton"
+        v-if="showFetchUpstreamModelsButton"
         type="button"
         data-testid="sync-upstream-models"
-        @click="syncUpstreamModels"
-        :disabled="isSyncingUpstream"
+        :disabled="effectiveUpstreamModelsLoading || isUpdatingSelection"
+        @click="handleFetchUpstreamModels"
         class="rounded-lg border border-emerald-200 px-3 py-1.5 text-sm text-emerald-600 hover:bg-emerald-50 disabled:cursor-not-allowed disabled:opacity-60 dark:border-emerald-800 dark:text-emerald-400 dark:hover:bg-emerald-900/30"
       >
-        {{ isSyncingUpstream ? t('admin.accounts.syncUpstreamModelsLoading') : t('admin.accounts.syncUpstreamModels') }}
+        {{ effectiveUpstreamModelsLoading
+          ? t((props.showUpstreamModelsButton || props.updateModels) ? 'admin.accounts.fetchingUpstreamModels' : 'admin.accounts.syncUpstreamModelsLoading')
+          : t((props.showUpstreamModelsButton || props.updateModels) ? 'admin.accounts.fetchUpstreamModels' : 'admin.accounts.syncUpstreamModels') }}
       </button>
       <button
         type="button"
@@ -129,7 +132,7 @@
           type="text"
           class="input flex-1"
           :placeholder="t('admin.accounts.enterCustomModelName')"
-          @keydown.enter.prevent="handleEnter"
+          @keydown.enter.prevent.stop="handleEnter"
           @compositionstart="isComposing = true"
           @compositionend="isComposing = false"
         />
@@ -160,18 +163,22 @@ import { extractApiErrorMessage } from '@/utils/apiError'
 
 const { t } = useI18n()
 
+type ModelOption = {
+  value: string
+  label: string
+}
+
+type AvailableModel = string | ModelOption
+
 const props = withDefaults(defineProps<{
   modelValue: string[]
   modelMappings?: { from: string; to: string }[]
   platform?: string
   platforms?: string[]
+  accountType?: string | null
   accountId?: number
-  syncCredentials?: {
-    platform: string
-    type: string
-    base_url?: string
-    api_key: string
-  }
+  availableModels?: AvailableModel[]
+  syncCredentials?: SyncUpstreamPreviewParams
   showSyncButton?: boolean
 }>(), { showSyncButton: true })
 
@@ -179,6 +186,9 @@ const emit = defineEmits<{
   'update:modelValue': [value: string[]]
   'upstream-synced': []
   'upstream-sync-finished': []
+  'upstream-catalog': [catalog: SyncUpstreamModelsResult]
+  'fetch-upstream-models': []
+  'clear-all': []
 }>()
 
 const appStore = useAppStore()
@@ -230,10 +240,38 @@ const canSyncUpstream = computed(() => {
   }
   return false
 })
+const showFetchUpstreamModelsButton = computed(() =>
+  Boolean(props.showUpstreamModelsButton) || (canSyncUpstream.value && props.showSyncButton)
+)
+const effectiveUpstreamModelsLoading = computed(() => Boolean(props.upstreamModelsLoading) || isSyncingUpstream.value)
 
-const availableOptions = computed(() => {
+const buildExplicitOptions = (models: AvailableModel[]) => {
+  const seen = new Set<string>()
+  const options: ModelOption[] = []
+
+  for (const model of models) {
+    const rawValue = typeof model === 'string' ? model : model.value
+    const value = rawValue.trim()
+    if (!value || seen.has(value)) continue
+    seen.add(value)
+
+    if (typeof model === 'string') {
+      options.push(allModels.find(option => option.value === value) ?? { value, label: value })
+    } else {
+      const label = model.label.trim() || value
+      options.push({ value, label })
+    }
+  }
+
+  return options
+}
+
+const resolveAvailableModelIDs = () => {
+  if (props.availableModels !== undefined) {
+    return buildExplicitOptions(props.availableModels).map(option => option.value)
+  }
   if (normalizedPlatforms.value.length === 0) {
-    return allModels
+    return catalogOptions.value.map(model => model.value)
   }
 
   const allowedModels = new Set<string>()
@@ -243,8 +281,45 @@ const availableOptions = computed(() => {
     }
   }
 
-  return allModels.filter(model => allowedModels.has(model.value))
-})
+  return Array.from(allowedModels)
+}
+
+const resolveDefaultModelSelectionIDs = () => {
+  if (normalizedPlatforms.value.length === 0) {
+    return catalogOptions.value.map(model => model.value)
+  }
+
+  const selectedModels = new Set<string>()
+  for (const platform of normalizedPlatforms.value) {
+    for (const model of getDefaultModelSelection(platform.toLowerCase(), {
+      accountType: props.accountType,
+      antigravityModelIDs: googleSettingsStore.settings?.antigravity_model_ids
+    })) {
+      selectedModels.add(model)
+    }
+  }
+
+  return Array.from(selectedModels)
+}
+
+const shouldUseDefaultFillSelection = () =>
+  props.accountType === 'oauth' && normalizedPlatforms.value.some(platform => platform.toLowerCase() === 'openai')
+
+const resolveFillRelatedModelIDs = () => {
+  if (props.availableModels !== undefined) {
+    return resolveAvailableModelIDs()
+  }
+  if (shouldUseDefaultFillSelection()) {
+    return resolveDefaultModelSelectionIDs()
+  }
+
+  return resolveAvailableModelIDs()
+}
+
+const availableOptions = computed(() => buildExplicitOptions([
+  ...(props.availableModels ?? resolveAvailableModelIDs()),
+  ...props.modelValue
+]))
 
 const filteredModels = computed(() => {
   const query = searchQuery.value.toLowerCase().trim()
@@ -324,7 +399,7 @@ const syncUpstreamModels = async () => {
     if (accountId) {
       result = await accountsAPI.syncUpstreamModels(accountId)
     } else if (previewCredentials) {
-      result = await accountsAPI.syncUpstreamModelsPreview(previewCredentials as SyncUpstreamPreviewParams)
+      result = await accountsAPI.syncUpstreamModelsPreview(previewCredentials)
     } else {
       return
     }
@@ -388,7 +463,18 @@ const syncUpstreamModels = async () => {
   }
 }
 
-defineExpose({ syncUpstreamModels, isSyncingUpstream })
+const selectModel = (model: string) => updateSelection([...props.modelValue, model])
+const isPending = computed(() => Boolean(props.updateModels) &&
+  (isUpdatingSelection.value || isLoadingRelatedModels.value || isSyncingUpstream.value))
+defineExpose({ syncUpstreamModels, isSyncingUpstream, selectModel, isUpdatingSelection, isPending })
+
+const handleFetchUpstreamModels = () => {
+  if (props.showUpstreamModelsButton) {
+    emit('fetch-upstream-models')
+    return
+  }
+  void syncUpstreamModels()
+}
 
 const clearAll = () => {
   emit('update:modelValue', [])

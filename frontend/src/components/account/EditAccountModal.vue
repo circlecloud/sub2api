@@ -378,6 +378,8 @@
               :model-mappings="modelMappings"
               :platform="account?.platform || 'anthropic'"
               :account-id="account?.id"
+              :account-type="account?.type || null"
+              :available-models="effectiveAvailableModels"
               :show-sync-button="account.platform !== 'grok' || !account.id"
               :show-upstream-models-button="canFetchUpstreamModels"
               :upstream-models-loading="fetchingUpstreamModels"
@@ -981,6 +983,8 @@
             :model-mappings="modelMappings"
             :platform="account?.platform || 'anthropic'"
             :account-id="account?.id"
+            :account-type="account?.type || null"
+            :available-models="effectiveAvailableModels"
             :show-sync-button="account.platform !== 'grok' || !account.id"
             :show-upstream-models-button="canFetchUpstreamModels"
             :upstream-models-loading="fetchingUpstreamModels"
@@ -1253,7 +1257,17 @@
 
           <!-- Whitelist Mode -->
           <div v-if="modelRestrictionMode === 'whitelist'">
-            <ModelWhitelistSelector v-model="allowedModels" :model-mappings="modelMappings" :platform="account?.platform || 'anthropic'" :account-id="account?.id" />
+            <ModelWhitelistSelector
+              v-model="allowedModels"
+              :model-mappings="modelMappings"
+              :platform="account?.platform || 'anthropic'"
+              :account-id="account?.id"
+              :available-models="effectiveAvailableModels"
+              :show-upstream-models-button="canFetchUpstreamModels"
+              :upstream-models-loading="fetchingUpstreamModels"
+              @upstream-catalog="acceptExcelUpstreamCatalog"
+              @fetch-upstream-models="fetchUpstreamModelsIntoWhitelist"
+            />
             <p class="text-xs text-gray-500 dark:text-gray-400">
               {{ t('admin.accounts.selectedModels', { count: allowedModels.length }) }}
               <span v-if="allowedModels.length === 0 && modelMappings.length === 0">{{
@@ -1475,7 +1489,16 @@
 
           <!-- Whitelist Mode -->
           <div v-if="modelRestrictionMode === 'whitelist'">
-            <ModelWhitelistSelector v-model="allowedModels" :model-mappings="modelMappings" platform="anthropic" />
+            <ModelWhitelistSelector
+              v-model="allowedModels"
+              :model-mappings="modelMappings"
+              platform="anthropic"
+              :available-models="effectiveAvailableModels"
+              :show-upstream-models-button="canFetchUpstreamModels"
+              :upstream-models-loading="fetchingUpstreamModels"
+              @upstream-catalog="acceptExcelUpstreamCatalog"
+              @fetch-upstream-models="fetchUpstreamModelsIntoWhitelist"
+            />
             <p class="text-xs text-gray-500 dark:text-gray-400">
               {{ t('admin.accounts.selectedModels', { count: allowedModels.length }) }}
               <span v-if="allowedModels.length === 0 && modelMappings.length === 0">{{ t('admin.accounts.supportsAllModels') }}</span>
@@ -3536,6 +3559,15 @@ import {
 } from '@/components/account/proxyPoolConcurrency'
 import { VERTEX_LOCATION_OPTIONS } from '@/constants/account'
 import {
+  buildModelMappingObject,
+  getPresetMappingsByPlatform,
+  getModelCatalogPresets,
+  splitModelMappingObject,
+  useAntigravityModelDraft,
+  isValidWildcardPattern,
+  commonErrorCodes,
+} from '@/composables/useModelWhitelist'
+import {
   OPENAI_WS_MODE_CTX_POOL,
   OPENAI_WS_MODE_OFF,
   OPENAI_WS_MODE_PASSTHROUGH,
@@ -3545,13 +3577,6 @@ import {
   resolveOpenAIWSModeFromExtra,
   type OpenAIWSMode,
 } from '@/utils/openaiWsMode'
-import {
-  getPresetMappingsByPlatform,
-  commonErrorCodes,
-  buildModelMappingObject,
-  splitModelMappingObject,
-  isValidWildcardPattern
-} from '@/composables/useModelWhitelist'
 
 interface Props {
   show: boolean
@@ -3899,6 +3924,9 @@ const modelMappings = ref<ModelMapping[]>([])
 const openAICompactModelMappings = ref<ModelMapping[]>([])
 const modelRestrictionMode = ref<'whitelist' | 'mapping'>('whitelist')
 const allowedModels = ref<string[]>([])
+const fetchingUpstreamModels = ref(false)
+const upstreamAvailableModels = ref<string[] | null>(null)
+const availableModelsLoadSeq = ref(0)
 const DEFAULT_POOL_MODE_RETRY_COUNT = 3
 const MAX_POOL_MODE_RETRY_COUNT = 10
 const DEFAULT_POOL_MODE_RETRY_STATUS_CODES = [401, 403, 429]
@@ -4519,8 +4547,78 @@ const openAICompactStatusKey = computed(() => {
   return 'admin.accounts.openai.compactAuto'
 })
 
+const openAIAvailableModels = computed(() => {
+  if (isExcelShadow.value) return []
+  if (props.account?.platform !== 'openai' || (props.account.type !== 'oauth' && !isOpenAILoginAccount.value)) {
+    return undefined
+  }
+  return []
+})
+
+const normalizeUpstreamModelIds = (models: Array<{ id?: string }>): string[] => {
+  return Array.from(new Set(models.map(model => model.id?.trim()).filter((id): id is string => Boolean(id))))
+}
+
+const loadOpenAIOAuthAvailableModels = async (account: Account) => {
+  if (account.platform !== 'openai' || (account.type !== 'oauth' && !isOpenAIWebAccount(account))) {
+    availableModelsLoadSeq.value += 1
+    return
+  }
+
+  const seq = availableModelsLoadSeq.value + 1
+  availableModelsLoadSeq.value = seq
+  try {
+    const models = await adminAPI.accounts.getAvailableModels(account.id)
+    if (availableModelsLoadSeq.value !== seq) return
+    upstreamAvailableModels.value = normalizeUpstreamModelIds(models)
+  } catch {
+    if (availableModelsLoadSeq.value === seq) {
+      upstreamAvailableModels.value = null
+    }
+  }
+}
+
+const fetchUpstreamModelsIntoWhitelist = async () => {
+  if (!props.account || !canFetchUpstreamModels.value || fetchingUpstreamModels.value) return
+
+  const seq = ++availableModelsLoadSeq.value
+  const accountId = props.account.id
+  fetchingUpstreamModels.value = true
+  try {
+    const models = await adminAPI.accounts.getAvailableModels(accountId, { refresh: true })
+    if (availableModelsLoadSeq.value !== seq || props.account?.id !== accountId) return
+    const modelIds = normalizeUpstreamModelIds(models)
+    upstreamAvailableModels.value = modelIds
+    allowedModels.value = Array.from(new Set([...allowedModels.value, ...modelIds]))
+    appStore.showSuccess(t('admin.accounts.fetchUpstreamModelsSuccess', { count: modelIds.length }))
+  } catch (error) {
+    if (availableModelsLoadSeq.value !== seq || props.account?.id !== accountId) return
+    console.error('Failed to fetch upstream models:', error)
+    appStore.showError(t('admin.accounts.fetchUpstreamModelsFailed'))
+  } finally {
+    if (availableModelsLoadSeq.value === seq) fetchingUpstreamModels.value = false
+  }
+}
+
+const applyOpenAICompactModelMapping = (credentials: Record<string, unknown>) => {
+  if (isExcelShadow.value) return
+  if (!supportsOpenAICompactConfig.value) {
+    delete credentials.compact_model_mapping
+    return
+  }
+
+  const compactModelMapping = buildModelMappingObject('mapping', [], openAICompactModelMappings.value)
+  if (compactModelMapping) {
+    credentials.compact_model_mapping = compactModelMapping
+  } else {
+    delete credentials.compact_model_mapping
+  }
+}
+
 // Computed: current preset mappings based on platform
-const presetMappings = computed(() => getPresetMappingsByPlatform(props.account?.platform || 'anthropic'))
+const presetMappings = computed(() => isOpenAIBackendOnlyWebAccount(props.account)
+  ? getModelCatalogPresets(upstreamAvailableModels.value ?? [])
+  : getPresetMappingsByPlatform(props.account?.platform || 'anthropic', googleSettingsStore.settings?.antigravity_model_ids))
 const tempUnschedScopeOptions = computed<Array<{ value: TempUnschedulableScope; label: string; description: string }>>(() => [
   {
     value: 'model',
@@ -4760,6 +4858,8 @@ const syncFormFromAccount = (newAccount: Account | null) => {
     syncingForm.value = false
   })
   antigravityMixedChannelConfirmed.value = false
+  fetchingUpstreamModels.value = false
+  upstreamAvailableModels.value = null
   showMixedChannelWarning.value = false
   mixedChannelWarningDetails.value = null
   mixedChannelWarningRawMessage.value = ''

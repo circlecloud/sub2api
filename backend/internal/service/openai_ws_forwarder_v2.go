@@ -342,7 +342,18 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		return nil, err
 	}
 
-	if err := lease.WriteJSONWithContextTimeout(ctx, payload, s.openAIWSWriteTimeout()); err != nil {
+	outboundPayload, err := json.Marshal(payload)
+	if err != nil {
+		return nil, wrapOpenAIWSFallback("write_request", err)
+	}
+	// Keep the reconstruction/retry map intact: only the outgoing copy moves
+	// instructions into the developer prefix for the final upstream model.
+	outboundPayload, err = s.settingService.migrateOpenAIResponsesInstructions(ctx, account, outboundPayload, "")
+	if err != nil {
+		return nil, wrapOpenAIWSFallback("write_request", err)
+	}
+	syncOpenAIResponsesInstructionsEcho(c, outboundPayload)
+	if err := lease.WriteJSONWithContextTimeout(ctx, json.RawMessage(outboundPayload), s.openAIWSWriteTimeout()); err != nil {
 		lease.MarkBroken()
 		logOpenAIWSModeInfo(
 			"write_request_fail account_id=%d conn_id=%s cause=%s payload_bytes=%d",
@@ -482,6 +493,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		if clientDisconnected {
 			return
 		}
+		message = restoreOpenAIResponsesInstructionsEchoInEvent(c, message)
 		if stripped, ok := stripOpenAISafetyReviewDetailsForClient(message); ok {
 			message = stripped
 		}
@@ -844,6 +856,7 @@ readLoop:
 			responseID = strings.TrimSpace(gjson.GetBytes(finalResponse, "id").String())
 		}
 
+		finalResponse = restoreOpenAIResponsesInstructionsEchoInResponse(c, finalResponse)
 		c.Data(http.StatusOK, "application/json", stripOpenAISafetyReviewDetailsFromFailedResponseForClient(finalResponse))
 	} else {
 		flushStreamWriter(true)

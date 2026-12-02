@@ -181,6 +181,90 @@ func TestModelsDiscoveryAggregatesPinnedGroups(t *testing.T) {
 	}
 }
 
+func TestModelsDiscoveryChannelRestrictionsPreserveAuthorizedGroup(t *testing.T) {
+	for _, codex := range []bool{false, true} {
+		t.Run(map[bool]string{false: "ordinary", true: "codex"}[codex], func(t *testing.T) {
+			gin.SetMode(gin.TestMode)
+			accounts := []service.Account{
+				newPinnedCodexAccount(1, service.StatusActive, true, false),
+				newPinnedCodexAccount(2, service.StatusActive, true, false),
+			}
+			upstream := &codexModelsPinnedHTTPUpstream{bodies: map[int64]string{
+				1: `{"data":[{"id":"gpt-5.4","custom":"first-denied"},{"id":"gpt-5.4-mini","custom":"first-denied"}]}`,
+				2: `{"data":[{"id":"gpt-5.4-mini","custom":"second-allowed"},{"id":"gpt-5.4","custom":"second-denied"}]}`,
+			}}
+			if codex {
+				upstream.bodies = map[int64]string{
+					1: `{"models":[{"slug":"gpt-5.4","custom":"first-denied"},{"slug":"gpt-5.4-mini","custom":"first-denied"}]}`,
+					2: `{"models":[{"slug":"gpt-5.4-mini","custom":"second-allowed"},{"slug":"gpt-5.4","custom":"second-denied"}]}`,
+				}
+			}
+			first := &service.Group{ID: 86001, Platform: service.PlatformOpenAI, CodexModelsManifestConfig: service.GroupCodexModelsManifestConfig{Enabled: true, AccountIDs: []int64{1}}}
+			second := &service.Group{ID: 86002, Platform: service.PlatformOpenAI, CodexModelsManifestConfig: service.GroupCodexModelsManifestConfig{Enabled: true, AccountIDs: []int64{2}}}
+			channels := service.NewChannelService(&gatewayModelsChannelRepoStub{
+				channels: []service.Channel{
+					{ID: 1, Status: service.StatusActive, GroupIDs: []int64{first.ID}, RestrictModels: true, BillingModelSource: service.BillingModelSourceRequested,
+						ModelPricing: []service.ChannelModelPricing{{Platform: service.PlatformOpenAI, Models: []string{"not-in-upstream"}}}},
+					{ID: 2, Status: service.StatusActive, GroupIDs: []int64{second.ID}, RestrictModels: true, BillingModelSource: service.BillingModelSourceRequested,
+						ModelPricing: []service.ChannelModelPricing{{Platform: service.PlatformOpenAI, Models: []string{"gpt-5.4-mini"}}}},
+				},
+				groupPlatforms: map[int64]string{first.ID: service.PlatformOpenAI, second.ID: service.PlatformOpenAI},
+			}, nil, nil, nil, nil)
+			svc := service.NewOpenAIGatewayService(
+				codexModelsFailoverAccountRepo{accounts: accounts},
+				nil, nil, nil, nil, nil, nil, &config.Config{RunMode: config.RunModeSimple},
+				nil, nil, nil, nil, nil, upstream, nil, nil, nil, nil, channels,
+			)
+			h := &GatewayHandler{openAIGatewayService: svc}
+			request := func(groups []*service.Group, allowlist *service.APIKeyModelAllowlist, etag string) *httptest.ResponseRecorder {
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodGet, "/v1/models?client_version=0.147.0", nil)
+				c.Request.Header.Set("If-None-Match", etag)
+				c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{Group: first, GroupID: &first.ID, ModelAllowlist: allowlist})
+				candidates := make([]*service.APIKeyGroupSelection, 0, len(groups))
+				for _, group := range groups {
+					candidates = append(candidates, &service.APIKeyGroupSelection{Group: group})
+				}
+				c.Set(string(middleware2.ContextKeyBillingGroupCandidates), candidates)
+				if codex {
+					h.CodexModels(c)
+				} else {
+					h.Models(c)
+				}
+				return rec
+			}
+			modelIDs := func(rec *httptest.ResponseRecorder) []string {
+				if codex {
+					return codexHandlerManifestSlugs(t, rec)
+				}
+				return ordinaryPinnedModelIDs(t, rec)
+			}
+			empty := request([]*service.Group{first}, nil, "")
+			require.Equal(t, http.StatusOK, empty.Code, empty.Body.String())
+			require.Empty(t, modelIDs(empty), "a channel-restricted empty catalog must not fall back or add priced models")
+			groups := []*service.Group{first, second}
+			union := request(groups, nil, empty.Header().Get("ETag"))
+			require.Equal(t, http.StatusOK, union.Code, union.Body.String())
+			require.Equal(t, []string{"gpt-5.4-mini"}, modelIDs(union))
+			require.Contains(t, union.Body.String(), `"custom":"second-allowed"`)
+			require.NotContains(t, union.Body.String(), "first-denied")
+			require.NotContains(t, union.Body.String(), "second-denied")
+			require.NotEqual(t, empty.Header().Get("ETag"), union.Header().Get("ETag"))
+			again := request(groups, nil, union.Header().Get("ETag"))
+			require.Equal(t, http.StatusNotModified, again.Code)
+			require.Empty(t, again.Body.String())
+			keyAllowlist := &service.APIKeyModelAllowlist{Enabled: true, Models: []string{"gpt-5.4"}}
+			keyFiltered := request(groups, keyAllowlist, union.Header().Get("ETag"))
+			require.Equal(t, http.StatusOK, keyFiltered.Code, keyFiltered.Body.String())
+			require.Empty(t, modelIDs(keyFiltered))
+			require.NotEqual(t, union.Header().Get("ETag"), keyFiltered.Header().Get("ETag"))
+			require.Equal(t, http.StatusNotModified, request(groups, keyAllowlist, keyFiltered.Header().Get("ETag")).Code)
+			require.Equal(t, []int64{1, 2}, upstream.accountIDs(), "group and key projections must share the raw upstream cache")
+		})
+	}
+}
+
 func TestMergeModelDiscoveryResponsesPreservesGroupMetadata(t *testing.T) {
 	bodies := [][]byte{
 		[]byte(`{"models":[{"slug":"shared","display_name":"first","input_modalities":["text"]},{"slug":"one"}],"version":"v1"}`),

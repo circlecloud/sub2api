@@ -671,6 +671,10 @@ export interface SystemSettings {
   codex_cli_only_whitelist: string;
   codex_cli_only_allow_app_server_clients: boolean;
   codex_cli_only_engine_fingerprint_signals: string;
+  openai_usage_probe_method: "responses" | "wham" | string;
+  openai_responses_developer_prefix_models: string[];
+  openai_free_model_ids: string[];
+  openai_paid_model_ids: string[];
   web_search_emulation_enabled?: boolean;
 
   // Payment configuration
@@ -776,6 +780,35 @@ export interface SystemSettings {
 
   // Allow user view error requests
   allow_user_view_error_requests: boolean;
+}
+
+export interface OpenAISettings {
+  openai_usage_probe_method: "responses" | "wham" | string;
+  openai_responses_developer_prefix_models: string[];
+  openai_free_model_ids: string[];
+  openai_paid_model_ids: string[];
+}
+
+
+export type OpenAIModelListTier = "free" | "paid";
+
+export interface OpenAIModelListAccountCandidate {
+  id: number;
+  name: string;
+  email: string;
+  plan_type: string;
+  type: string;
+  status: string;
+}
+
+export interface OpenAIModelListAccountsParams {
+  tier: OpenAIModelListTier;
+  q?: string;
+}
+
+export interface SyncOpenAIModelListRequest {
+  tier: OpenAIModelListTier;
+  account_id: number;
 }
 
 export interface UpdateSettingsRequest {
@@ -1116,6 +1149,41 @@ export async function updateSettings(
   const { data } = await apiClient.put<SystemSettings>(
     "/admin/settings",
     settings,
+  );
+  return data;
+}
+
+export async function getOpenAISettings(): Promise<OpenAISettings> {
+  const { data } = await apiClient.get<OpenAISettings>("/admin/settings/openai");
+  return data;
+}
+
+export async function updateOpenAISettings(
+  settings: UpdateOpenAISettingsRequest,
+): Promise<OpenAISettings> {
+  const { data } = await apiClient.put<OpenAISettings>(
+    "/admin/settings/openai",
+    settings,
+  );
+  return data;
+}
+
+export async function getOpenAIModelListAccounts(
+  params: OpenAIModelListAccountsParams,
+): Promise<OpenAIModelListAccountCandidate[]> {
+  const { data } = await apiClient.get<OpenAIModelListAccountCandidate[]>(
+    "/admin/settings/openai/model-lists/accounts",
+    { params: { tier: params.tier, q: params.q ?? "" } },
+  );
+  return data;
+}
+
+export async function syncOpenAIModelList(
+  payload: SyncOpenAIModelListRequest,
+): Promise<OpenAISettings> {
+  const { data } = await apiClient.post<OpenAISettings>(
+    "/admin/settings/openai/model-lists/sync",
+    payload,
   );
   return data;
 }
@@ -1643,6 +1711,9 @@ export const settingsAPI = {
   getSettings,
   getOpenAISettings,
   updateSettings,
+  updateOpenAISettings,
+  getOpenAIModelListAccounts,
+  syncOpenAIModelList,
   testSmtpConnection,
   sendTestEmail,
   getEmailTemplates,

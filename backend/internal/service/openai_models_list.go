@@ -44,9 +44,13 @@ func (s *OpenAIGatewayService) FetchOpenAIModelsList(ctx context.Context, accoun
 	if err != nil {
 		return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_MODELS_REQUEST_INVALID", "cannot build upstream model list request: %v", err)
 	}
+	proxyURL, err := ResolveAccountProxyURL(ctx, s.proxyResolver, account, req.URL.String())
+	if err != nil {
+		return nil, fmt.Errorf("resolve proxy: %w", err)
+	}
 	request := openAIModelsRequest{
 		url: req.URL.String(), headers: req.Header,
-		proxyURL: upstreamModelsProxyURL(account), accountID: account.ID,
+		proxyURL: proxyURL, accountID: account.ID,
 		credentialAccountID: credentialAccount.ID, credentialAccount: credentialAccount,
 		accountConcurrency: account.Concurrency, useAPIKeyUpstream: true,
 		standardModelsList: true,
@@ -182,6 +186,17 @@ func projectAccountModelAliases(body []byte, account *Account, group *Group, cod
 	if (passthrough && !account.IsOpenAIPassthroughModelFilterEnabled()) || len(account.GetModelMapping()) == 0 {
 		return body, nil
 	}
+	resolveTarget := account.ResolveMappedModel
+	if passthrough {
+		resolveTarget = func(model string) (string, bool) {
+			// Filtering changes eligibility, never the upstream/public model name.
+			return model, account.IsModelSupported(model)
+		}
+	}
+	return projectAccountModelAliasesForTarget(body, account, group, codex, resolveTarget, nil)
+}
+
+func projectAccountModelAliasesForTarget(body []byte, account *Account, group *Group, codex bool, resolveTarget func(string) (string, bool), channelAliases []string) ([]byte, error) {
 	field, idField := "data", "id"
 	if codex {
 		field, idField = "models", "slug"
@@ -219,9 +234,11 @@ func projectAccountModelAliases(body []byte, account *Account, group *Group, cod
 			candidates = append(candidates, id)
 		}
 	}
-	aliases := make([]string, 0, len(account.GetModelMapping()))
-	for alias := range account.GetModelMapping() {
-		aliases = append(aliases, alias)
+	aliases := append([]string(nil), channelAliases...)
+	if account.IsOpenAISiwc() || !account.IsOpenAIPassthroughEnabled() {
+		for alias := range account.GetModelMapping() {
+			aliases = append(aliases, alias)
+		}
 	}
 	sort.Strings(aliases)
 	candidates = append(candidates, aliases...)
@@ -238,11 +255,7 @@ func projectAccountModelAliases(body []byte, account *Account, group *Group, cod
 		if _, ok := seen[id]; ok {
 			continue
 		}
-		target, matched := account.ResolveMappedModel(id)
-		if passthrough {
-			// Filtering changes eligibility, never the upstream/public model name.
-			target, matched = id, account.IsModelSupported(id)
-		}
+		target, matched := resolveTarget(id)
 		raw, available := byID[strings.TrimSpace(target)]
 		if !matched || !available {
 			continue
@@ -276,6 +289,134 @@ func projectAccountModelAliases(body []byte, account *Account, group *Group, cod
 	return json.Marshal(envelope)
 }
 
+// projectAccountModelsForGroup selects metadata from the same upstream target
+// that Forward uses after channel and account mapping. A configured public alias
+// is visible only when that account's upstream catalog contains its real target.
+func (s *OpenAIGatewayService) projectAccountModelsForGroup(ctx context.Context, body []byte, account *Account, group *Group, codex bool) ([]byte, error) {
+	if s == nil || s.channelService == nil || group == nil || group.Platform != PlatformOpenAI {
+		return projectAccountModelsBody(body, account, group, codex)
+	}
+	channel, err := s.channelService.GetChannelForGroup(ctx, group.ID)
+	if err != nil || channel == nil || len(channel.ModelMapping[PlatformOpenAI]) == 0 {
+		return projectAccountModelsBody(body, account, group, codex)
+	}
+	aliases := make([]string, 0, len(channel.ModelMapping[PlatformOpenAI]))
+	for alias := range channel.ModelMapping[PlatformOpenAI] {
+		aliases = append(aliases, alias)
+	}
+	return projectAccountModelAliasesForTarget(body, account, group, codex, func(model string) (string, bool) {
+		mapping := s.channelService.ResolveChannelMapping(ctx, group.ID, model)
+		target := resolveOpenAIAccountUpstreamModelForRequest(account, mapping.MappedModel, false)
+		return target, supportsOpenAIRequestModel(account, mapping.MappedModel, false)
+	}, aliases)
+}
+
+// filterRetiredCodexModelsForGroup keeps the existing retirement decision while
+// passing it the channel-mapped request model used by account selection/Forward.
+// This also checks aliases appended from local group configuration after remote
+// account catalogs have already been projected and merged.
+func (s *OpenAIGatewayService) filterRetiredCodexModelsForGroup(ctx context.Context, body []byte, accounts []Account, group *Group) ([]byte, bool, error) {
+	if s == nil || s.channelService == nil || group == nil {
+		return filterRetiredOpenAIPublicModelsBody(body, accounts, true)
+	}
+	envelope, entries, err := modelCatalogEntries(body, "models")
+	if err != nil {
+		return nil, false, err
+	}
+	filtered := make([]json.RawMessage, 0, len(entries))
+	for _, raw := range entries {
+		var model struct {
+			Slug string `json:"slug"`
+		}
+		_ = json.Unmarshal(raw, &model)
+		mapping := s.channelService.ResolveChannelMapping(ctx, group.ID, model.Slug)
+		if strings.TrimSpace(model.Slug) == "" || !openAIModelRetiredForAccounts(accounts, mapping.MappedModel) {
+			filtered = append(filtered, raw)
+		}
+	}
+	if len(filtered) == len(entries) {
+		return body, false, nil
+	}
+	envelope["models"], err = json.Marshal(filtered)
+	if err != nil {
+		return nil, false, err
+	}
+	encoded, err := json.Marshal(envelope)
+	return encoded, true, err
+}
+
+// filterAccountModelsByChannelRestriction runs before account and group unions so
+// upstream restrictions keep the exact account that contributed each public ID.
+func (s *OpenAIGatewayService) filterAccountModelsByChannelRestriction(ctx context.Context, body []byte, account *Account, group *Group, codex bool) ([]byte, error) {
+	if s == nil || s.channelService == nil || group == nil || account == nil {
+		return body, nil
+	}
+	channel, err := s.channelService.GetChannelForGroup(ctx, group.ID)
+	if err != nil || channel == nil || !channel.RestrictModels {
+		return body, nil
+	}
+	field, idField := "data", "id"
+	if codex {
+		field, idField = "models", "slug"
+	}
+	envelope, entries, err := modelCatalogEntries(body, field)
+	if err != nil {
+		return nil, err
+	}
+	filtered := make([]json.RawMessage, 0, len(entries))
+	for _, raw := range entries {
+		var entry map[string]json.RawMessage
+		var requestedModel string
+		if json.Unmarshal(raw, &entry) == nil {
+			_ = json.Unmarshal(entry[idField], &requestedModel)
+		}
+		requestedModel = strings.TrimSpace(requestedModel)
+		if requestedModel == "" {
+			filtered = append(filtered, raw)
+			continue
+		}
+		mapping := s.channelService.ResolveChannelMapping(ctx, group.ID, requestedModel)
+		billingModel := billingModelForRestriction(mapping.BillingModelSource, requestedModel, mapping.MappedModel)
+		if mapping.BillingModelSource == BillingModelSourceUpstream {
+			// Forward applies the channel mapping before account mapping and
+			// honors passthrough and upstream normalization for this account.
+			billingModel = resolveOpenAIAccountUpstreamModelForRequest(account, mapping.MappedModel, false)
+		}
+		if billingModel == "" || !s.channelService.IsModelRestricted(ctx, group.ID, billingModel) {
+			filtered = append(filtered, raw)
+		}
+	}
+	if len(filtered) == len(entries) {
+		return body, nil
+	}
+	envelope[field], err = json.Marshal(filtered)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(envelope)
+}
+
+// ApplyCodexModelsPolicy projects remote entries and applies channel restrictions
+// before merging accounts, without altering the shared upstream cache.
+func (s *OpenAIGatewayService) ApplyCodexModelsPolicy(ctx context.Context, response *OpenAIModelsResponse, account *Account, group *Group) error {
+	if group == nil || group.Platform != PlatformOpenAI {
+		return nil
+	}
+	body, err := s.projectAccountModelsForGroup(ctx, response.Body, account, group, true)
+	if err != nil {
+		return err
+	}
+	body, err = s.filterAccountModelsByChannelRestriction(ctx, body, account, group, true)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(response.Body, body) {
+		response.Body = body
+		response.ETag = codexModelsManifestBodyETag(body)
+	}
+	return nil
+}
+
 // ApplyPinnedCodexModelsMapping projects all remotely discovered Codex catalogs,
 // including ordinary discovery and pinned scheduler fallback. Locally generated
 // catalogs retain their existing policy and do not pass through this function.
@@ -302,7 +443,11 @@ func (s *OpenAIGatewayService) FetchPinnedOpenAIModelsList(ctx context.Context, 
 		if err != nil {
 			return nil, err
 		}
-		response.Body, err = projectAccountModelsBody(response.Body, account, group, false)
+		response.Body, err = s.projectAccountModelsForGroup(ctx, response.Body, account, group, false)
+		if err != nil {
+			return nil, err
+		}
+		response.Body, err = s.filterAccountModelsByChannelRestriction(ctx, response.Body, account, group, false)
 		return response, err
 	}
 	results, err := s.fetchPinnedOpenAIModels(ctx, group, fetch)

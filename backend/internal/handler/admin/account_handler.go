@@ -3178,29 +3178,16 @@ func (h *AccountHandler) respondAvailableModels(c *gin.Context, account *service
 
 	// Explicit account mappings expose their request-side names to connectivity tests.
 	if account.Platform == service.PlatformAntigravity {
-		response.Success(c, antigravityAccountTestModels(account.Credentials["model_mapping"]))
-		return
-	}
-
-	// Handle Grok accounts
-	if account.Platform == service.PlatformGrok {
-		defaultModels := xai.DefaultModels()
-
-		hasExplicitMapping := false
-		switch rawMapping := account.Credentials["model_mapping"].(type) {
-		case map[string]any:
-			hasExplicitMapping = len(rawMapping) > 0
-		case map[string]string:
-			hasExplicitMapping = len(rawMapping) > 0
+		c.Request = c.Request.WithContext(service.WithAntigravityModelRequestSnapshot(c.Request.Context()))
+		var items []service.AvailableModelDescriptor
+		var err error
+		if strings.EqualFold(strings.TrimSpace(c.Query("refresh")), "true") {
+			items, err = service.AntigravityModelCandidateDescriptors(c.Request.Context(), h.settingService, account)
+		} else {
+			items, err = service.AccountDiscoveryModelDescriptors(c.Request.Context(), h.settingService, account)
 		}
-		if !hasExplicitMapping {
-			response.Success(c, defaultModels)
-			return
-		}
-
-		mapping := account.GetModelMapping()
-		if len(mapping) == 0 {
-			response.Success(c, defaultModels)
+		if err != nil {
+			response.InternalError(c, "Failed to load model directory: "+err.Error())
 			return
 		}
 
@@ -3213,43 +3200,25 @@ func (h *AccountHandler) respondAvailableModels(c *gin.Context, account *service
 		for requestedModel := range mapping {
 			requestedModels = append(requestedModels, requestedModel)
 		}
-		sort.Strings(requestedModels)
-
-		var models []xai.Model
-		for _, requestedModel := range requestedModels {
-			if defaultModel, found := defaultByID[requestedModel]; found {
-				models = append(models, defaultModel)
-				continue
-			}
-			models = append(models, xai.Model{
-				ID:          requestedModel,
-				Object:      "model",
-				OwnedBy:     "xai",
-				DisplayName: requestedModel,
-			})
-		}
-		response.Success(c, models)
+		response.Success(c, availableModelItemsFromDescriptors(items))
 		return
+	}
+
+	// Explicit inventory takes precedence; preserve live discovery for unmapped OpenAI accounts.
+	if account.IsOpenAI() && len(account.GetModelMapping()) == 0 && h.accountTestService != nil {
+		if models, fetchErr := h.accountTestService.FetchOpenAIAccountModels(c.Request.Context(), account); fetchErr == nil {
+			response.Success(c, models)
+			return
+		}
 	}
 
 	// TypeSafe accounts serve only the native System One model.
 	if account.IsTypeSafe() {
-		response.Success(c, []claude.Model{{ID: typesafe.JevLatestModel, Type: "model", DisplayName: typesafe.JevLatestModel}})
+		response.Success(c, []availableModelItem{{ID: typesafe.JevLatestModel, Type: "model", DisplayName: typesafe.JevLatestModel}})
 		return
 	}
-
-	// Handle Claude/Anthropic accounts
-	// For OAuth and Setup-Token accounts: return default models
-	if account.IsOAuth() {
-		response.Success(c, claude.DefaultModels)
-		return
-	}
-
-	// For API Key accounts: return models based on model_mapping
-	mapping := account.GetModelMapping()
-	if len(mapping) == 0 {
-		// No mapping configured, return default models
-		response.Success(c, claude.DefaultModels)
+	if account.IsGemini() {
+		h.respondAccountTestAvailableModels(c, account, h.buildAvailableModelsForAccount(account))
 		return
 	}
 

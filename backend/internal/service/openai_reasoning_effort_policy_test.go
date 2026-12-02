@@ -50,6 +50,19 @@ func TestCanonicalRequestedReasoningEffort(t *testing.T) {
 	require.Equal(t, "high", *claude)
 
 	require.Nil(t, CanonicalRequestedReasoningEffort([]byte(`{"model":"gpt-5.4"}`), "gpt-5.4"))
+	for raw, expected := range map[string]string{" Auto ": "auto", "high": "high"} {
+		fromBytes := CanonicalRequestedReasoningEffort([]byte(`{"reasoning":{"effort":"`+raw+`"}}`), "gpt-5.4-max")
+		fromMap := CanonicalRequestedReasoningEffortFromReqBody(map[string]any{"reasoning": map[string]any{"effort": raw}}, "gpt-5.4-max")
+		fromFlatBytes := CanonicalRequestedReasoningEffort([]byte(`{"reasoning_effort":"` + raw + `"}`))
+		fromFlatMap := CanonicalRequestedReasoningEffortFromReqBody(map[string]any{"reasoning_effort": raw})
+		require.Equal(t, &expected, fromBytes)
+		require.Equal(t, fromBytes, fromMap)
+		require.Equal(t, fromBytes, fromFlatBytes)
+		require.Equal(t, fromBytes, fromFlatMap)
+	}
+	require.Nil(t, CanonicalRequestedReasoningEffortFromReqBody(nil))
+	require.Nil(t, CanonicalRequestedReasoningEffort(nil, "gpt-5.4-auto"))
+	require.Empty(t, NormalizeMaxReasoningEffort("auto"), "logging must not expand group policy values")
 }
 
 func TestCanonicalRequestedReasoningEffortFromConfigurationUpdates(t *testing.T) {
@@ -90,6 +103,10 @@ func TestRequestedReasoningEffortContext(t *testing.T) {
 	got := RequestedReasoningEffortFromContext(ctx)
 	require.NotNil(t, got)
 	require.Equal(t, "max", *got)
+	auto := "auto"
+	require.Equal(t, &auto, RequestedReasoningEffortFromContext(WithRequestedReasoningEffort(nil, " auto ")))
+	require.Nil(t, RequestedReasoningEffortFromContext(nil))
+	require.Nil(t, RequestedReasoningEffortFromContext(WithRequestedReasoningEffort(nil, "")))
 }
 
 func TestNormalizeMaxReasoningEffort(t *testing.T) {

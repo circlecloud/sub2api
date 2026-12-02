@@ -109,6 +109,12 @@ func splitOpenAICompatReasoningModel(model string) (normalizedModel string, reas
 		reasoningEffort = last
 	case "xhigh", "extrahigh":
 		reasoningEffort = "xhigh"
+	case "max":
+		baseModel := strings.TrimRight(modelID[:len(modelID)-len(last)], "-_ ")
+		if !supportsOpenAIReasoningEffortMax(baseModel) {
+			return trimmed, "", false
+		}
+		return normalizeCodexModel(baseModel), "max", true
 	default:
 		return trimmed, "", false
 	}
@@ -118,7 +124,7 @@ func splitOpenAICompatReasoningModel(model string) (normalizedModel string, reas
 
 func openAIReasoningEffortToClaudeOutputEffort(effort string) string {
 	switch strings.TrimSpace(effort) {
-	case "low", "medium", "high":
+	case "low", "medium", "high", "max":
 		return effort
 	case "xhigh":
 		return "max"

@@ -95,24 +95,6 @@ type Account struct {
 
 const openAILongContextBillingEnabledKey = "openai_long_context_billing_enabled"
 
-const (
-	OpenAIEndpointCapabilityChatCompletions OpenAIEndpointCapability = "chat_completions"
-	OpenAIEndpointCapabilityEmbeddings      OpenAIEndpointCapability = "embeddings"
-	OpenAIEndpointCapabilityAlphaSearch     OpenAIEndpointCapability = "alpha_search"
-	OpenAIEndpointCapabilityLive            OpenAIEndpointCapability = "live"
-	// OpenAIEndpointCapabilityGrokMediaGeneration keeps image/video generation
-	// away from Grok accounts that are explicitly disabled or whose billing
-	// entitlement probe was forbidden. Video status lookups intentionally do not
-	// require this capability so already-submitted requests remain queryable.
-	OpenAIEndpointCapabilityGrokMediaGeneration OpenAIEndpointCapability = "grok_media_generation"
-	// OpenAIEndpointCapabilityResponses 表示上游确实提供 /v1/responses 端点。
-	// 与其他能力不同：支持状态来自 accounts.extra 的自动探测标记
-	// （openai_responses_supported / openai_responses_mode），而非
-	// credentials["openai_capabilities"] 配置集。仅用于生图意图的 /v1/responses
-	// 调度，避免把请求调度到会在 forward 阶段被降级为 Chat Completions 的账号（#4417）。
-	OpenAIEndpointCapabilityResponses OpenAIEndpointCapability = "responses"
-)
-
 const openAIEndpointCapabilitiesCredentialKey = "openai_capabilities"
 
 // GrokMediaEligibleExtraKey is an optional per-account override stored in
@@ -2113,22 +2095,47 @@ func grokMediaEligibilityOverride(extra map[string]any) (bool, bool) {
 	return value, ok
 }
 
-func (a *Account) openAIEndpointCapabilitySet() (map[string]bool, bool) {
-	if a == nil || a.Credentials == nil {
-		return nil, false
+func (a *Account) openAIEndpointCapabilityExplicitState(capability string) OpenAIEndpointSupportState {
+	capability = strings.ToLower(strings.TrimSpace(capability))
+	if capability == "" || a == nil || !a.IsOpenAIApiKey() {
+		return OpenAIEndpointSupportUnknown
 	}
-	raw, found := a.Credentials[openAIEndpointCapabilitiesCredentialKey]
-	if !found || raw == nil {
+	configured, found := a.openAIEndpointCapabilitySet()
+	if !found {
+		return OpenAIEndpointSupportUnknown
+	}
+	if configured[capability] {
+		return OpenAIEndpointSupportSupported
+	}
+	return OpenAIEndpointSupportUnsupported
+}
+
+func (a *Account) openAIEndpointCapabilitySet() (map[string]bool, bool) {
+	if a == nil {
 		return nil, false
 	}
 
+	defaultSet := func() (map[string]bool, bool) {
+	}
+	if a.Credentials == nil {
+		return defaultSet()
+	}
+	raw, found := a.Credentials[openAIEndpointCapabilitiesCredentialKey]
+	if !found || raw == nil {
+		return defaultSet()
+	}
+
 	result := make(map[string]bool)
-	add := func(value string) {
+	hasValidCapability := false
+	add := func(value string, enabled bool) {
 		value = strings.ToLower(strings.TrimSpace(value))
-		if value == "" {
+		if value == "" || (a.IsOpenAI() && !isConfigurableOpenAIAPIKeyEndpointCapability(value)) {
 			return
 		}
-		result[value] = true
+		hasValidCapability = true
+		if enabled {
+			result[value] = true
+		}
 	}
 
 	// 空容器（{} / []）与未配置一致：不限制任何能力。
@@ -2137,41 +2144,42 @@ func (a *Account) openAIEndpointCapabilitySet() (map[string]bool, bool) {
 	switch capabilities := raw.(type) {
 	case []any:
 		if len(capabilities) == 0 {
-			return nil, false
+			return defaultSet()
 		}
 		for _, item := range capabilities {
 			if value, ok := item.(string); ok {
-				add(value)
+				add(value, true)
 			}
 		}
 	case []string:
 		if len(capabilities) == 0 {
-			return nil, false
+			return defaultSet()
 		}
 		for _, value := range capabilities {
-			add(value)
+			add(value, true)
 		}
 	case map[string]any:
 		if len(capabilities) == 0 {
-			return nil, false
+			return defaultSet()
 		}
 		for key, value := range capabilities {
 			enabled, ok := value.(bool)
-			if ok && enabled {
-				add(key)
+			if ok {
+				add(key, enabled)
 			}
 		}
 	case map[string]bool:
 		if len(capabilities) == 0 {
-			return nil, false
+			return defaultSet()
 		}
 		for key, enabled := range capabilities {
-			if enabled {
-				add(key)
-			}
+			add(key, enabled)
 		}
 	}
 
+	if !hasValidCapability && a.IsOpenAIApiKey() {
+		return defaultSet()
+	}
 	return result, true
 }
 
