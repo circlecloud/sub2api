@@ -13,6 +13,7 @@ import (
 	_ "image/gif"
 	"image/jpeg"
 	"log/slog"
+	"math"
 	"math/big"
 	"mime/multipart"
 	"net/http"
@@ -1148,6 +1149,43 @@ func (s *OpenAIGatewayService) forwardExcelImages(ctx context.Context, c *gin.Co
 		return result, progressErr
 	}
 	return result, nil
+}
+
+// markExcelImageSafetyViolation only annotates parsed Excel error messages for
+// final client serialization; upstream error fields retain their original values.
+func markExcelImageSafetyViolation(err error, statusCode int, body []byte) {
+	var upstreamErr *OpenAIImagesUpstreamError
+	if !errors.As(err, &upstreamErr) || upstreamErr == nil ||
+		!strings.Contains(strings.ToLower(upstreamErr.Message), "safety_violations") {
+		return
+	}
+	root := gjson.ParseBytes(body)
+	message := root.Get("error.message")
+	if statusCode >= 200 && statusCode < 300 {
+		if !root.Get("error").IsObject() {
+			message = root.Get("data.0.error.message")
+		}
+	} else if strings.TrimSpace(message.String()) != "" {
+		if message.Type == gjson.String {
+			inner := strings.TrimSpace(message.Str)
+			if strings.HasPrefix(inner, "{") {
+				if nested := gjson.Get(inner, "error.message"); strings.TrimSpace(nested.String()) != "" {
+					message = nested
+				}
+			}
+		}
+	} else {
+		message = root.Get("detail")
+		if strings.TrimSpace(message.String()) == "" {
+			message = root.Get("message")
+		}
+	}
+	// Shared parsing stringifies structured values. Only a real message string
+	// may trigger this mapping, never a prompt embedded in an error object.
+	if message.Type != gjson.String {
+		return
+	}
+	upstreamErr.ExcelSafetyViolation = true
 }
 
 // Only copy measured counters. Generic Responses parsing infers missing splits.

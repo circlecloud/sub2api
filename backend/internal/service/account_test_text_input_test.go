@@ -249,6 +249,45 @@ func TestAccountTestTextInputImageOnlyAntigravityRequests(t *testing.T) {
 	}
 }
 
+func TestAccountTestTextInputImageOnlyExcelRequests(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+		count      int
+	}{{"single", "[user sent an image]", 1}, {"multiple", "[user sent images]", 2}} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent, child := excelTestParent(), excelTestAccount()
+			child.Credentials = map[string]any{"model_mapping": map[string]any{"text-alias": "gpt-5.6-sol"}}
+			uploads, requests := 0, 0
+			transport := &excelTestHTTP{do: func(req *http.Request, _ string, id int64, _ int) (*http.Response, error) {
+				require.Equal(t, parent.ID, id)
+				if req.URL.String() == excelAttachmentsURL {
+					uploads++
+					return excelTestResponse(http.StatusOK, `{"openai_file_id":"file_image_only"}`), nil
+				}
+				requests++
+				body, err := io.ReadAll(req.Body)
+				require.NoError(t, err)
+				parts := excelConnectionUserMessage(t, excelObject(t, body))["content"].([]any)
+				require.Equal(t, map[string]any{"type": "input_text", "text": tc.want}, parts[0])
+				require.Greater(t, len(parts), 1)
+				require.Equal(t, basispointsExcelResponsesURL, req.URL.String())
+				require.NotEmpty(t, parts[1].(map[string]any)["file_id"])
+				return excelTestSSE(t), nil
+			}}
+			repo := &excelRuntimeProbeRepo{parent: parent, child: child}
+			svc := &AccountTestService{accountRepo: repo, httpUpstream: transport, rateLimitService: newExcelTestRateLimiter(t, repo)}
+			images := make([]string, tc.count)
+			for i := range images {
+				images[i] = "data:image/png;base64," + excelTestPNG
+			}
+			c, _ := excelTestContext("{}")
+			require.NoError(t, svc.TestAccountConnection(c, child.ID, "text-alias", " \n\t ", "", AccountTestOptions{ImageDataURLs: images}))
+			require.Equal(t, 1, requests)
+			require.Positive(t, uploads)
+		})
+	}
+}
+
 func TestAccountTestTextInputPreservesPromptDocumentsAndNilDefaults(t *testing.T) {
 	input, err := prepareAccountTestTextInput(accountTextTestPrompt, accountTextTestOptions())
 	require.NoError(t, err)

@@ -1,6 +1,8 @@
 package service
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +12,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -40,10 +43,81 @@ func excelPublicHTTPErrorPayload(body []byte, headers http.Header) map[string]an
 		return nil
 	}
 	var payload map[string]any
+	if decodeExcelToolJSON(body, &payload) == nil && payload != nil {
+		return payload
+	}
+	contentType := strings.ToLower(headers.Get("Content-Type"))
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || bytes.HasPrefix(trimmed, []byte("{")) || bytes.HasPrefix(trimmed, []byte("[")) ||
+		strings.Contains(contentType, "json") || contentType != "" && !strings.HasPrefix(contentType, "text/plain") || !utf8.Valid(body) {
+		return nil
+	}
+	for _, value := range body {
+		if value < 0x20 && value != '\n' && value != '\r' && value != '\t' || value == 0x7f {
+			return nil
+		}
+	}
+	return map[string]any{"error": map[string]any{"message": string(body)}}
+}
+
+func excelRequestErrorRedactor(ctx context.Context, c *gin.Context, accounts ...*Account) *excelErrorRedactor {
+	var values []string
+	if existing := excelErrorRedactorFromContext(ctx); existing != nil {
+		values = append(values, existing.values...)
+	}
+	if c != nil && c.Request != nil {
+		if existing := excelErrorRedactorFromContext(c.Request.Context()); existing != nil {
+			values = append(values, existing.values...)
+		}
+		values = append(values, excelErrorHeaderCredentials(c.Request.Header)...)
+	}
+	for _, account := range accounts {
+		if account != nil {
+			for key := range account.Credentials {
+				if excelSensitiveErrorKey(key) || key == "cookie_header" {
+					value := account.GetCredential(key)
+					values = append(values, value)
+					if key == "cookie" || key == "cookie_header" {
+						values = append(values, excelErrorHeaderCredentials(http.Header{"Cookie": {value}})...)
+					}
+				}
+			}
+		}
+	}
+	return newExcelErrorRedactor(values...)
+}
+
+func excelPublicTransportHeaders(upstream http.Header, redactor *excelErrorRedactor) http.Header {
+	values := map[string]any{}
+	for key, entries := range upstream {
+		values[key] = strings.Join(entries, ", ")
+	}
+	headers := excelSafeRetryHeaders(map[string]any{"headers": values})
+	for key, entries := range headers {
+		for index, value := range entries {
+			headers[key][index] = redactor.text(value)
+		}
+	}
+	if contentType := upstream.Get("Content-Type"); strings.HasPrefix(strings.ToLower(contentType), "application/json") || strings.HasPrefix(strings.ToLower(contentType), "text/event-stream") {
+		headers.Set("Content-Type", redactor.text(contentType))
+	}
+	return headers
+}
+
+func excelHTTPTextErrorFields(body []byte, upstream http.Header, statuses ...int) gin.H {
+	payload := excelPublicHTTPErrorPayload(body, upstream)
 	fields := gin.H(excelSafeErrorDetail(payload))
+	if len(statuses) > 0 {
+		fields = gin.H(excelPublicHTTPErrorDetail(statuses[0], payload))
+	}
 	response, _ := payload["response"].(map[string]any)
 	detail, _ := payload["error"].(map[string]any)
+	responseError, _ := response["error"].(map[string]any)
 	values := map[string]any{}
+	for key, entries := range upstream {
+		values[key] = strings.Join(entries, ", ")
+	}
+	headers := excelSafeRetryHeaders(payload, response, detail, responseError, map[string]any{"headers": values})
 	if len(headers) > 0 {
 		safe := map[string]any{}
 		for key := range headers {
@@ -66,6 +140,13 @@ func excelPublicHTTPErrorPayload(body []byte, headers http.Header) map[string]an
 func (s *OpenAIGatewayService) handleExcelHTTPClientError(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, ingress string, requestedModel ...string) (*OpenAIForwardResult, error) {
 	ensureExcelUpstreamAttempt(c, account)
 	body := s.redactAgentIdentitySensitiveBody(ctx, account, s.readUpstreamErrorBody(resp))
+	defer s.recordExcelUpstreamDiagnostic(ctx, c, account, resp.StatusCode, resp.Header, body, fmt.Errorf("Excel upstream returned HTTP %d", resp.StatusCode), false)
+	redactor := excelRequestErrorRedactor(ctx, c, account)
+	ctx = withExcelErrorRedactor(ctx, redactor)
+	c.Request = c.Request.WithContext(ctx)
+	payload := excelPublicHTTPErrorPayload(body, resp.Header)
+	public := redactor.redact(excelPublicHTTPErrorDetail(resp.StatusCode, payload)).(map[string]any)
+	message, _ := public["message"].(string)
 	detail := ""
 	if s.cfg != nil && s.cfg.Gateway.LogUpstreamErrorBody {
 		limit := s.cfg.Gateway.LogUpstreamErrorBodyMaxBytes
@@ -81,16 +162,43 @@ func (s *OpenAIGatewayService) handleExcelHTTPClientError(ctx context.Context, r
 		UpstreamStatusCode: resp.StatusCode, UpstreamRequestID: resp.Header.Get("x-request-id"),
 		Kind: "http_error", Message: message, Detail: detail,
 	})
+	status := resp.StatusCode
+	errType, _ := public["type"].(string)
+	fields := excelHTTPTextErrorFields(body, resp.Header, resp.StatusCode)
+	localRuleMatched := false
 	if hit, code, cyberMessage := detectOpenAICyberPolicy(body); hit {
 		MarkOpsCyberPolicy(c, CyberPolicyMark{Code: code, Message: cyberMessage, Body: truncateString(string(body), 4096), UpstreamStatus: resp.StatusCode})
+	} else if ruleStatus, ruleType, ruleMessage, matched := applyExcelErrorPassthroughRule(c, resp.StatusCode, body, http.StatusBadGateway, "upstream_error", "Upstream request failed"); matched {
 		status, errType, message = ruleStatus, ruleType, sanitizeExcelHTTPErrorText(ruleMessage)
 		fields = nil // A policy replacement must not leak the original error metadata.
+	} else {
+		stateCtx, done := openAIAccountStateContext(ctx)
+		localRuleMatched = s.rateLimitService.tryExcelLocalTempUnschedulable(stateCtx, account, resp.StatusCode, body, firstRequestedModel(requestedModel))
+		done()
 	}
+	if localRuleMatched && ctx.Err() == nil && !c.Writer.Written() && !IsResponseCommitted(c) {
+		safeBody, _ := json.Marshal(map[string]any{"error": public})
+		return nil, &UpstreamFailoverError{Origin: GatewayFailureOriginUpstream, StatusCode: resp.StatusCode, ResponseBody: safeBody, HideResponseBodyInError: true, ExcelRetryExhausted: excelRetryExhausted(c)}
+	}
+	// Unmatched request validation has no account-health side effects or failover.
 	writeErr := writeExcelHTTPError(c, ingress, status, errType, message, fields)
 	return nil, errors.Join(fmt.Errorf("Excel upstream error: %d message=%s", resp.StatusCode, message), writeErr)
 }
 
+// A matched Excel rule owns this failure; only misses reach shared policy.
 func (s *RateLimitService) handleExcelUpstreamError(ctx context.Context, route, parent *Account, status int, headers http.Header, body []byte, model string) bool {
+	shouldDisable, _ := s.handleExcelUpstreamErrorPolicy(ctx, route, parent, status, headers, body, model)
+	return shouldDisable
+}
+
+func (s *RateLimitService) handleExcelUpstreamErrorPolicy(ctx context.Context, route, parent *Account, status int, headers http.Header, body []byte, model string) (shouldDisable, localRuleMatched bool) {
+	if s.tryExcelLocalTempUnschedulable(ctx, route, status, body, model) {
+		return true, true
+	}
+	return s.handleExcelUpstreamDefaultError(ctx, route, parent, status, headers, body, model), false
+}
+
+func (s *RateLimitService) handleExcelUpstreamDefaultError(ctx context.Context, route, parent *Account, status int, headers http.Header, body []byte, model string) bool {
 	if s == nil {
 		return false
 	}
@@ -128,6 +236,7 @@ func (s *RateLimitService) handleExcelUpstreamError(ctx context.Context, route, 
 			s.handleAuthError(ctx, parent, sanitizeUpstreamErrorMessage(extractUpstreamErrorMessage(body)))
 			return true
 		}
+		// Dedicated image accounts do not acquire a cooldown from image 429s.
 		return false
 	}
 	if excelSharedHTTPFailure(status, body) {
@@ -137,6 +246,7 @@ func (s *RateLimitService) handleExcelUpstreamError(ctx context.Context, route, 
 		case http.StatusTooManyRequests:
 			s.handleExcelTextQuota(ctx, route, parent, headers, body)
 		case 529:
+			s.handle529(ctx, route)
 		default:
 			s.handleAuthError(ctx, parent, sanitizeUpstreamErrorMessage(extractUpstreamErrorMessage(body)))
 			return true
@@ -146,6 +256,7 @@ func (s *RateLimitService) handleExcelUpstreamError(ctx context.Context, route, 
 	return s.HandleTempUnschedulable(ctx, route, status, body, model)
 }
 
+// OpenAIExcelTextRateLimitKey identifies historical model cooldown entries.
 const OpenAIExcelTextRateLimitKey = "openai:excel_text"
 
 func (s *RateLimitService) handleExcelTextQuota(ctx context.Context, route, parent *Account, headers http.Header, body []byte) {
@@ -187,9 +298,20 @@ func excelTextQuotaBodyReset(body []byte, now time.Time) time.Time {
 // handleExcelHTTPError retains the shared response policy and Excel event owners.
 // Queue heartbeats make retries/failover unsafe before any upstream SSE arrives.
 func (s *OpenAIGatewayService) handleExcelHTTPError(ctx context.Context, resp *http.Response, c *gin.Context, account, parent *Account, model, ingress string) (*OpenAIForwardResult, error) {
+	ensureExcelUpstreamAttempt(c, account)
 	StopOpenAICompactSSEKeepaliveCommitted(c)
 	failure := s.readUpstreamErrorBody(resp)
 	failure = s.redactAgentIdentitySensitiveBody(ctx, account, failure)
+	defer s.recordExcelUpstreamDiagnostic(ctx, c, account, resp.StatusCode, resp.Header, failure, fmt.Errorf("Excel upstream returned HTTP %d", resp.StatusCode), false)
+	if IsResponseCommitted(c) {
+		return nil, fmt.Errorf("Excel upstream error: %d (response already completed)", resp.StatusCode)
+	}
+	redactor := excelRequestErrorRedactor(ctx, c, account, parent)
+	ctx = withExcelErrorRedactor(ctx, redactor)
+	c.Request = c.Request.WithContext(ctx)
+	payload := excelPublicHTTPErrorPayload(failure, resp.Header)
+	public := redactor.redact(excelPublicHTTPErrorDetail(resp.StatusCode, payload)).(map[string]any)
+	message, _ := public["message"].(string)
 	setOpsUpstreamError(c, resp.StatusCode, message, "")
 	status := resp.StatusCode
 	errType, _ := public["type"].(string)
@@ -210,8 +332,40 @@ func (s *OpenAIGatewayService) handleExcelHTTPError(ctx context.Context, resp *h
 		UpstreamStatusCode: resp.StatusCode, UpstreamRequestID: resp.Header.Get("x-request-id"),
 		Kind: "http_error", Message: message,
 	})
+	if shouldDisable && ctx.Err() == nil && !c.Writer.Written() {
+		// Account ownership and retry classification have already consumed the
+		// original body. Shared final handlers receive only its public projection.
+		safeBody, _ := json.Marshal(map[string]any{"error": public})
+		return nil, &UpstreamFailoverError{Origin: GatewayFailureOriginUpstream, StatusCode: resp.StatusCode, ResponseBody: safeBody, HideResponseBodyInError: true, ExcelRetryExhausted: excelRetryExhausted(c)}
+	}
+	fields := excelHTTPTextErrorFields(failure, resp.Header, resp.StatusCode)
 	writeErr := writeExcelHTTPError(c, ingress, status, errType, message, fields)
 	return nil, errors.Join(fmt.Errorf("Excel upstream error: %d", resp.StatusCode), writeErr)
+}
+
+// Rules still match the original body, but only an administrator-owned explicit
+// replacement may become public text. PassthroughBody never publishes raw text.
+func applyExcelErrorPassthroughRule(c *gin.Context, upstreamStatus int, body []byte, defaultStatus int, defaultType, defaultMessage string) (int, string, string, bool) {
+	svc := getBoundErrorPassthroughService(c)
+	if svc == nil {
+		return defaultStatus, defaultType, defaultMessage, false
+	}
+	rule := svc.MatchRule(PlatformOpenAI, upstreamStatus, body)
+	if rule == nil {
+		return defaultStatus, defaultType, defaultMessage, false
+	}
+	status := upstreamStatus
+	if !rule.PassthroughCode && rule.ResponseCode != nil {
+		status = *rule.ResponseCode
+	}
+	message := defaultMessage
+	if !rule.PassthroughBody && rule.CustomMessage != nil {
+		message = sanitizeExcelHTTPErrorText(*rule.CustomMessage)
+	}
+	if rule.SkipMonitoring {
+		c.Set(OpsSkipPassthroughKey, true)
+	}
+	return status, "upstream_error", message, true
 }
 
 // Written includes queue keepalives even before the first upstream SSE byte.
@@ -227,6 +381,13 @@ func writeExcelHTTPError(c *gin.Context, ingress string, status int, errType, me
 		err := fmt.Errorf("Excel error cannot be appended to a committed non-SSE response")
 		_ = c.Error(err)
 		return err
+	}
+	redactor := excelRequestErrorRedactor(c.Request.Context(), c)
+	message = redactor.text(message)
+	for _, names := range c.Writer.Header().Values("Connection") {
+		for _, name := range strings.Split(names, ",") {
+			c.Writer.Header().Del(strings.TrimSpace(name))
+		}
 	}
 	for _, key := range []string{"Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization", "Te", "Trailer", "Transfer-Encoding", "Upgrade", "Set-Cookie", "Authorization", "Content-Length", "Content-Encoding"} {
 		c.Writer.Header().Del(key)

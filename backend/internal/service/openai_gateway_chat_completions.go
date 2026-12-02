@@ -878,6 +878,9 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 	// When the terminal event has an empty output array, reconstruct from
 	// accumulated delta events so the client receives the full content.
 	acc.SupplementResponseOutput(finalResponse)
+	if bufferedExcel {
+		finalResponse = excelBufferedVisibleReasoningResponse(finalResponse)
+	}
 
 	chatResp := apicompat.ResponsesToChatCompletions(finalResponse, originalModel)
 
@@ -1001,6 +1004,9 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		observer = beginUpstreamResponseModelObservation(c)
 	}
 	rectifier, rectifierEnabled := getOpenAIStreamFirstTokenRectifier(ctx)
+	if excelBufferedProtocolRepairBody(resp.Body) {
+		rectifierEnabled = false
+	}
 	firstByteTracker := streamResponseTiming(resp, startTime)
 	startTime = firstByteTracker.start
 	var firstEventGate *firstEventGate

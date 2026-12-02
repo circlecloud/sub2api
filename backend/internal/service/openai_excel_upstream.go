@@ -15,6 +15,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/tidwall/gjson"
 	"strconv"
 	"strings"
@@ -331,6 +332,19 @@ func pinExcelCredentialHeaders(headers http.Header, parent *Account, authorizati
 
 type excelIdentity struct{ UserID, APIKeyID int64 }
 type excelIdentityContextKey struct{}
+type excelToolGuidanceChoiceContextKey struct{}
+
+// Preserve only the original dictionary's prompt semantics across unsupported
+// field removal and compatibility conversion; it never changes tool authority.
+func withExcelToolGuidanceChoice(ctx context.Context, raw map[string]any) context.Context {
+	if _, captured := ctx.Value(excelToolGuidanceChoiceContextKey{}).(map[string]any); captured {
+		return ctx
+	}
+	if choice, ok := raw["tool_choice"].(map[string]any); ok {
+		return context.WithValue(ctx, excelToolGuidanceChoiceContextKey{}, cloneExcelObject(choice))
+	}
+	return ctx
+}
 
 func withExcelIdentity(ctx context.Context, c *gin.Context) context.Context {
 	identity := excelIdentity{}
@@ -489,6 +503,22 @@ func (w *excelDeliveryWriter) WriteString(s string) (int, error) {
 		w.err = err
 	}
 	return n, err
+}
+
+func normalizeExcelResponsesBody(ctx context.Context, account *Account, body []byte, identityInput any, stream bool, snapshots ...OpenAIExcelSettings) ([]byte, error) {
+	evidence := excelDashboardObserve(ctx)
+	var raw map[string]any
+	if err := evidence.decodeRequest("request_json", body, &raw); err != nil || raw == nil {
+		if err == nil {
+			evidence.report("request_json", "", body, fmt.Errorf("expected a JSON object"))
+		}
+		return nil, fmt.Errorf("invalid Excel Responses request")
+	}
+	prepared, err := prepareExcelToolsObserved(raw, evidence)
+	if err != nil {
+		return nil, err
+	}
+	return normalizeExcelResponsesBodyPrepared(ctx, account, body, identityInput, stream, prepared, snapshots...)
 }
 
 func normalizeExcelResponsesBodyPrepared(ctx context.Context, account *Account, body []byte, identityInput any, stream bool, prepared *excelPreparedTools, snapshots ...OpenAIExcelSettings) ([]byte, error) {
@@ -1694,6 +1724,11 @@ func (s *OpenAIGatewayService) forwardExcelResponses(ctx context.Context, c *gin
 		}
 		return result, nil
 	}
+}
+
+func excelNativeErrorRedactor(token string, headers ...http.Header) *excelErrorRedactor {
+	values := append([]string{token}, excelErrorHeaderCredentials(headers...)...)
+	return newExcelErrorRedactor(values...)
 }
 
 func (s *OpenAIGatewayService) buildExcelUpstreamRequest(ctx context.Context, account, parent *Account, body []byte, token string) (*http.Request, error) {

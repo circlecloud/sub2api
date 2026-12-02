@@ -152,6 +152,14 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
+	if err := adminOpenAIExcelToolTransportConfig(settings).Validate(); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	if err := adminOpenAIExcelJSONRawFieldsConfig(settings).Validate(); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
 	authSourceDefaults, err := h.settingService.GetAuthSourceDefaultSettings(c.Request.Context())
 	if err != nil {
 		response.ErrorFrom(c, err)

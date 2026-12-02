@@ -1127,6 +1127,27 @@ func (h *OpenAIGatewayHandler) handleOpenAIImageLocalError(c *gin.Context, err e
 	return true
 }
 
+const excelImageSafetyViolationOutputKey = "excel_image_safety_violation_output"
+
+// bindExcelImageSafetyViolation scopes the wire-only override to one terminal
+// error output, so account retries and Ops attribution retain upstream fields.
+func bindExcelImageSafetyViolation(c *gin.Context, err error) func() {
+	var upstreamErr *service.OpenAIImagesUpstreamError
+	if c == nil || !errors.As(err, &upstreamErr) || upstreamErr == nil || !upstreamErr.ExcelSafetyViolation {
+		return func() {}
+	}
+	previous := c.GetBool(excelImageSafetyViolationOutputKey)
+	c.Set(excelImageSafetyViolationOutputKey, true)
+	return func() { c.Set(excelImageSafetyViolationOutputKey, previous) }
+}
+
+func applyExcelImageSafetyErrorFields(c *gin.Context, errorObj gin.H) {
+	if c.GetBool(excelImageSafetyViolationOutputKey) {
+		errorObj["type"] = "image_generation_user_error"
+		errorObj["code"] = "content_policy_violation"
+	}
+}
+
 func (h *OpenAIGatewayHandler) handleOpenAIImageClientFacingError(c *gin.Context, err error, streamStarted bool, fireFlyResponsesPath ...bool) bool {
 	if c == nil || c.Writer == nil || service.IsResponseCommitted(c) {
 		return false

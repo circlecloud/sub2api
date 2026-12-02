@@ -741,6 +741,9 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 	// When the terminal event has an empty output array, reconstruct from
 	// accumulated delta events so the client receives the full content.
 	acc.SupplementResponseOutput(finalResponse)
+	if bufferedExcel {
+		finalResponse = excelAnthropicRefusalResponse(excelBufferedVisibleReasoningResponse(finalResponse))
+	}
 
 	anthropicResp := apicompat.ResponsesToAnthropic(finalResponse, compositeClientModel(c.Request.Context(), originalModel))
 
@@ -1331,7 +1334,11 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 	searchCount := 0
 	streamSearchSeen := make(map[string]struct{})
 	countSearch := account != nil && account.IsGrok()
+	bufferedExcel := excelBufferedProtocolRepairBody(resp.Body)
 	rectifier, rectifierEnabled := getOpenAIStreamFirstTokenRectifier(ctx)
+	if bufferedExcel {
+		rectifierEnabled = false
+	}
 	firstByteTracker := streamResponseTiming(resp, startTime)
 	startTime = firstByteTracker.start
 	var firstEventGate *firstEventGate
@@ -1920,6 +1927,61 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			c.Writer.Flush()
 		}
 	}
+}
+
+func excelAnthropicRefusalParts(parts []apicompat.ResponsesContentPart) []apicompat.ResponsesContentPart {
+	if parts == nil {
+		return nil
+	}
+	out := append([]apicompat.ResponsesContentPart(nil), parts...)
+	for i := range out {
+		if out[i].Type == "refusal" {
+			out[i].Type, out[i].Text, out[i].Refusal = "output_text", out[i].Refusal, ""
+		}
+	}
+	return out
+}
+
+func excelAnthropicRefusalResponse(response *apicompat.ResponsesResponse) *apicompat.ResponsesResponse {
+	if response == nil {
+		return nil
+	}
+	copy := *response
+	copy.Output = append([]apicompat.ResponsesOutput(nil), response.Output...)
+	for i := range copy.Output {
+		copy.Output[i].Content = excelAnthropicRefusalParts(copy.Output[i].Content)
+	}
+	return &copy
+}
+
+func excelAnthropicRefusalEvent(event apicompat.ResponsesStreamEvent, payload []byte) apicompat.ResponsesStreamEvent {
+	copy := event
+	copy.Response = excelAnthropicRefusalResponse(event.Response)
+	if event.Item != nil {
+		item := *event.Item
+		item.Content = excelAnthropicRefusalParts(item.Content)
+		copy.Item = &item
+	}
+	if event.Part != nil {
+		part := *event.Part
+		if part.Type == "refusal" {
+			part.Type, part.Text, part.Refusal = "output_text", part.Refusal, ""
+		}
+		copy.Part = &part
+	}
+	switch event.Type {
+	case "response.refusal.delta":
+		copy.Type = "response.output_text.delta"
+	case "response.refusal.done":
+		copy.Type = "response.output_text.done"
+		var wire struct {
+			Refusal string `json:"refusal"`
+		}
+		if json.Unmarshal(payload, &wire) == nil {
+			copy.Text = wire.Refusal
+		}
+	}
+	return copy
 }
 
 // writeAnthropicError writes an error response in Anthropic Messages API format.

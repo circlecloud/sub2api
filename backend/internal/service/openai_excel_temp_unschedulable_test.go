@@ -82,6 +82,166 @@ func excelTempLocalRule(code int, keyword, scope string, duration int) map[strin
 	return map[string]any{"error_code": code, "keywords": []any{keyword}, "scope": scope, "duration_minutes": duration}
 }
 
+type excelTempRuleSafetySpy struct {
+	TempUnschedCache
+	state       *TempUnschedState
+	invalidated int
+	recovered   int
+}
+
+func (s *excelTempRuleSafetySpy) InvalidateToken(context.Context, *Account) error {
+	s.invalidated++
+	return nil
+}
+
+func (s *excelTempRuleSafetySpy) TryEnqueueOpenAIOAuthRecovery(int64, string) error {
+	s.recovered++
+	return nil
+}
+
+func (s *excelTempRuleSafetySpy) SetTempUnsched(_ context.Context, _ int64, state *TempUnschedState) error {
+	s.state = state
+	return nil
+}
+
+func (s *excelTempRuleSafetySpy) GetTempUnsched(context.Context, int64) (*TempUnschedState, error) {
+	return s.state, nil
+}
+
+func TestExcelLocalHTTPRulesOwnMatchedFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name, code, keyword, scope, model string
+		status                            int
+		persistFailure                    bool
+	}{
+		{"network", "employee_api_key_requires_corporate_network", "CORPORATE_NETWORK", TempUnschedScopeAccount, "gpt-5.6-sol", 401, false},
+		{"other-code", "route_authorization_pending", "authorization_pending", TempUnschedScopeAccount, "gpt-5.6-sol", 401, false},
+		{"status-only-revoked", "token_revoked", "", TempUnschedScopeAccount, "gpt-5.6-sol", 401, false},
+		{"model", "token_revoked", "", TempUnschedScopeModel, "gpt-5.6-sol", 401, false},
+		{"unknown-model", "token_revoked", "", TempUnschedScopeModel, "", 401, false},
+		{"quota", "usage_limit_reached", "", TempUnschedScopeAccount, "gpt-5.6-sol", 429, false},
+		{"persistence-failure", "token_revoked", "", TempUnschedScopeAccount, "gpt-5.6-sol", 401, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			route, parent := excelTestAccount(), excelTestParent()
+			repo := &excelTempRuleRepo{route: route, parent: parent}
+			if tc.persistFailure {
+				repo.tempErr = errors.New("fixture persistence failure")
+			}
+			spy := &excelTempRuleSafetySpy{}
+			limiter := NewRateLimitService(repo, nil, &config.Config{}, nil, spy)
+			limiter.SetTokenCacheInvalidator(spy)
+			limiter.SetOpenAIOAuthRecoveryScheduler(spy)
+			gateway := &OpenAIGatewayService{}
+			limiter.SetAccountRuntimeBlocker(gateway)
+			rule := TempUnschedulableRule{ErrorCode: tc.status, DurationMinutes: 5, Scope: tc.scope}
+			if tc.keyword != "" {
+				rule.Keywords = []string{tc.keyword}
+			}
+			ctx := withOpenAIExcelTempUnschedulableRules(context.Background(), OpenAIExcelSettings{TempUnschedulableRules: []TempUnschedulableRule{
+				{ErrorCode: tc.status, Keywords: []string{"different local rule"}, DurationMinutes: 1},
+				rule,
+				{ErrorCode: tc.status, DurationMinutes: 9},
+			}})
+			body := excelJSON(t, map[string]any{"error": map[string]any{"code": tc.code}})
+			modelScoped := tc.scope == TempUnschedScopeModel && tc.model != ""
+			for attempt := 0; attempt < 2; attempt++ {
+				disabled, matched := limiter.handleExcelUpstreamErrorPolicy(ctx, route, parent, tc.status, nil, body, tc.model)
+				require.True(t, disabled)
+				require.True(t, matched)
+				hits := repo.tempHits
+				if modelScoped {
+					hits = repo.modelHits
+					require.Empty(t, repo.tempHits)
+				} else {
+					require.Empty(t, repo.modelHits)
+				}
+				require.Len(t, hits, attempt+1, "repeated 401 must renew the route rule")
+				hit := hits[attempt]
+				require.Equal(t, route.ID, hit.id)
+				var state TempUnschedState
+				require.NoError(t, json.Unmarshal([]byte(hit.reason), &state))
+				require.Equal(t, excelLocalTempRuleSource, state.Source)
+				require.Equal(t, 1, state.RuleIndex, "the first actual match owns the failure")
+				require.Equal(t, int64(5*60), state.UntilUnix-state.TriggeredAtUnix)
+				require.True(t, isExcelLocalTempUnschedReason(hit.reason))
+				if !modelScoped && !tc.persistFailure {
+					route.TempUnschedulableUntil, route.TempUnschedulableReason = &hit.until, hit.reason
+					cached, err := limiter.GetTempUnschedStatus(ctx, route.ID)
+					require.NoError(t, err)
+					require.Equal(t, excelLocalTempRuleSource, cached.Source)
+					spy.state = nil
+					reloaded, err := limiter.GetTempUnschedStatus(ctx, route.ID)
+					require.NoError(t, err)
+					require.Equal(t, cached, reloaded, "DB reload retains local provenance")
+				}
+			}
+			require.Empty(t, repo.errorIDs)
+			require.Empty(t, repo.extraUpdateIDs)
+			require.Empty(t, repo.overloadedIDs)
+			require.Zero(t, spy.invalidated)
+			require.Zero(t, spy.recovered)
+			require.False(t, gateway.peekOpenAIAccountRuntimeBlock(parent).blocked)
+			require.Equal(t, !modelScoped, gateway.peekOpenAIAccountRuntimeBlock(route).blocked)
+			if tc.persistFailure {
+				require.Nil(t, spy.state, "failed persistence must not advertise a shared cache cooldown")
+			}
+		})
+	}
+}
+
+func TestExcelLocalHTTPRuleForwardFailover(t *testing.T) {
+	for _, tc := range []struct {
+		name, ingress string
+		status        int
+		image         bool
+	}{
+		{"text", "responses", 401, false},
+		{"validation-status", "chat", 422, false},
+		{"chat-unavailable", "chat", 503, false},
+		{"messages", "messages", 401, false},
+		{"image", "", 401, true},
+		{"image-unavailable", "", 503, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			transport := &excelTestHTTP{do: func(*http.Request, string, int64, int) (*http.Response, error) {
+				return newOpenAIUpstreamErrorResponse(tc.status, `{"error":{"code":"employee_api_key_requires_corporate_network","message":"channel_policy route refused"},"diagnostic":"private-diagnostic"}`), nil
+			}}
+			svc, route := excelPublicTestService(t, transport), excelTestAccount()
+			if tc.image {
+				svc, route = excelImageServiceFixture(transport), excelImageAccountFixture()
+			}
+			repo := &excelTempRuleRepo{parent: excelTestParent(), route: route}
+			svc.accountRepo = repo
+			svc.rateLimitService = newExcelTestRateLimiter(t, repo)
+			route.Credentials["temp_unschedulable_enabled"] = true
+			route.Credentials["temp_unschedulable_rules"] = []any{excelTempLocalRule(tc.status, "channel_policy", TempUnschedScopeAccount, 5)}
+			raw := excelJSON(t, excelPublicRequest(tc.ingress, false))
+			c, w := excelTestContext(string(raw))
+			var result any
+			var err error
+			if tc.image {
+				result, err = svc.forwardExcelImages(c.Request.Context(), c, route, excelImageTaskFixture(), "")
+			} else {
+				result, err = excelPublicForward(svc, c, route, raw, tc.ingress)
+			}
+			var failover *UpstreamFailoverError
+			require.ErrorAs(t, err, &failover)
+			require.Nil(t, result, "the scheduler must be allowed to select the next account")
+			require.Equal(t, tc.status, failover.StatusCode)
+			require.False(t, c.Writer.Written(), w.Body.String())
+			require.NotContains(t, string(failover.ResponseBody), "private-diagnostic")
+			require.NotContains(t, err.Error(), "channel_policy")
+			require.Len(t, repo.tempHits, 1, "one upstream failure executes account policy once")
+			require.Equal(t, route.ID, repo.tempHits[0].id)
+			require.Empty(t, repo.errorIDs)
+			require.Equal(t, 1, transport.calls)
+			events, _ := c.Get(OpsUpstreamErrorsKey)
+			require.Len(t, events, 1, "the HTTP failure is registered once")
+		})
+	}
+}
+
 func TestExcelTempUnschedulableLocalInheritance(t *testing.T) {
 	global := TempUnschedulableRule{ErrorCode: 503, Keywords: []string{"unavailable"}, DurationMinutes: 7, Scope: TempUnschedScopeAccount}
 	local := excelTempLocalRule(503, "unavailable", TempUnschedScopeModel, 3)

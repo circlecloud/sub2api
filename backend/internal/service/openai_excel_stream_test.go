@@ -22,6 +22,259 @@ func excelCompletedResponse(output []any) map[string]any {
 	return map[string]any{"id": "resp_excel", "model": "gpt-5.6-sol", "status": "completed", "output": output, "usage": excelMeasuredUsage()}
 }
 
+func TestExcelNativeCustomStreamTerminalContract(t *testing.T) {
+	for _, scenario := range []string{"terminal_only", "terminal_only_null_status", "empty_input", "missing_input_done", "terminal_revised", "terminal_missing_id", "published_repair_failure"} {
+		t.Run(scenario, func(t *testing.T) {
+			native := map[string]any{"type": "custom_tool_call", "name": "patch", "id": "native_custom", "call_id": "native_custom_call", "status": "completed", "input": "opaque"}
+			catalog := excelTestCatalog(map[string]string{"patch": "custom"})
+			opts := excelToolOptions{Protocol: ExcelToolProtocolJSON, parallel: true}
+			repairs := 0
+			if scenario == "published_repair_failure" {
+				settings := defaultOpenAIExcelSettings()
+				settings.ProtocolRepairEnabled = true
+				opts.runtime = &excelStreamRuntime{settings: settings, protocolRepair: func(context.Context, []byte) (io.ReadCloser, error) {
+					repairs++
+					return nil, fmt.Errorf("unexpected repair")
+				}}
+			}
+			if scenario == "empty_input" {
+				native["input"] = ""
+			}
+			if scenario == "terminal_only_null_status" {
+				native["status"] = nil
+			}
+			var wire string
+			if scenario != "terminal_only" && scenario != "terminal_only_null_status" && scenario != "terminal_missing_id" {
+				wire += excelFrame(t, earlyParityStart(native, 0))
+				if native["input"] != "" {
+					wire += excelFrame(t, earlyParityDelta(native, 0, native["input"].(string)))
+				}
+				if scenario != "missing_input_done" && scenario != "published_repair_failure" {
+					wire += excelFrame(t, map[string]any{"type": "response.custom_tool_call_input.done", "output_index": 0, "item_id": native["id"], "input": native["input"]})
+					wire += excelFrame(t, map[string]any{"type": "response.output_item.done", "output_index": 0, "item": native})
+				}
+			}
+			final := cloneExcelObject(native)
+			if scenario == "terminal_revised" {
+				final["extension"] = "revised"
+			}
+			if scenario == "terminal_missing_id" {
+				final["id"] = nil
+			}
+			wire += excelFrame(t, earlyParityCompleted(final))
+			body := newExcelStreamBodyWithOptions(context.Background(), io.NopCloser(strings.NewReader(wire)), catalog, t.Name(), time.Hour, false, opts)
+			defer body.Close()
+			raw, _ := io.ReadAll(body)
+			<-body.done
+			terminal, response, _, err := body.state.snapshot()
+			if scenario == "terminal_only" || scenario == "terminal_only_null_status" || scenario == "empty_input" {
+				require.NoError(t, err)
+				require.Equal(t, "response.completed", terminal)
+				require.True(t, excelJSONEqual([]any{native}, response["output"]))
+				require.Equal(t, 1, strings.Count(string(raw), "event: response.output_item.added\n"))
+				require.Equal(t, 1, strings.Count(string(raw), "event: response.custom_tool_call_input.done\n"))
+				require.Equal(t, 1, strings.Count(string(raw), "event: response.output_item.done\n"))
+			} else {
+				require.Error(t, err)
+				require.Equal(t, "response.failed", terminal)
+				require.NotContains(t, string(raw), "event: response.completed")
+				_, cached := excelToolReplay.get(t.Name(), "native_custom_call")
+				require.False(t, cached)
+			}
+			require.Zero(t, repairs, "published custom content prohibits repair")
+		})
+	}
+}
+
+func TestExcelNativeCustomCompletionRetainedOnFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name, ending string
+		repair       bool
+	}{
+		{"ordinary_terminal_revised", "terminal_revised", false},
+		{"repair_terminal_revised", "terminal_revised", true},
+		{"repair_incomplete", "incomplete", true},
+		{"repair_eof", "eof", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ending := tc.ending
+			tools := []any{map[string]any{"type": "custom", "name": "patch"}}
+			_, catalog, err := excelCanonicalTools(tools)
+			require.NoError(t, err)
+			opts := excelBufferedTestOptions(t, tools)
+			opts.parallel = true
+			opts.runtime.settings.ProtocolRepairEnabled = tc.repair
+			repairs := 0
+			opts.runtime.protocolRepair = func(context.Context, []byte) (io.ReadCloser, error) {
+				repairs++
+				return nil, fmt.Errorf("unexpected repair")
+			}
+			native := map[string]any{"type": "custom_tool_call", "name": "patch", "namespace": nil, "id": "retained_custom", "call_id": "retained_call", "status": "completed", "input": "trusted opaque", "extension": nil}
+			unfinished := map[string]any{"type": "custom_tool_call", "name": "patch", "id": "unfinished_custom", "call_id": "unfinished_call", "status": "in_progress", "input": "unfinished opaque"}
+			message := map[string]any{"type": "message", "id": "message_prefix", "role": "assistant", "status": "completed", "content": []any{map[string]any{"type": "output_text", "text": "prefix", "annotations": []any{}}}}
+			wire := excelFrame(t, earlyParityStart(native, 1)) + excelFrame(t, earlyParityDelta(native, 1, native["input"].(string)))
+			wire += excelFrame(t, map[string]any{"type": "response.custom_tool_call_input.done", "output_index": 1, "item_id": native["id"], "input": native["input"]})
+			wire += excelFrame(t, map[string]any{"type": "response.output_item.done", "output_index": 1, "item": native})
+			wire += excelFrame(t, earlyParityStart(unfinished, 2)) + excelFrame(t, earlyParityDelta(unfinished, 2, unfinished["input"].(string)))
+			if ending != "eof" {
+				final := cloneExcelObject(native)
+				if ending == "terminal_revised" {
+					final["input"] = "conflicting opaque"
+				}
+				response := excelCompletedResponse([]any{message, final, unfinished})
+				typ := "response.completed"
+				if ending == "incomplete" {
+					typ, response["status"] = "response.incomplete", "incomplete"
+					response["incomplete_details"] = map[string]any{"reason": "max_output_tokens"}
+					response["retryable"] = true
+				}
+				wire += excelFrame(t, map[string]any{"type": typ, "response": response})
+			}
+			body := newExcelStreamBodyWithOptions(context.Background(), io.NopCloser(strings.NewReader(wire)), catalog, t.Name(), time.Hour, false, opts)
+			defer body.Close()
+			raw, _ := io.ReadAll(body)
+			<-body.done
+			terminal, response, _, err := body.state.snapshot()
+			require.Error(t, err)
+			wantTerminal := "response.failed"
+			wantOutput := []any{native}
+			if ending == "incomplete" {
+				wantTerminal, wantOutput = "response.incomplete", []any{message, native}
+			}
+			require.Equal(t, wantTerminal, terminal)
+			require.True(t, excelJSONEqual(wantOutput, response["output"]), "unexpected retained output: %v", response["output"])
+			require.Equal(t, true, response["partial"])
+			require.Equal(t, false, response["retryable"])
+			events := excelBufferedEvents(t, raw)
+			require.NotEmpty(t, events)
+			wireResponse := events[len(events)-1]["response"].(map[string]any)
+			require.True(t, excelJSONEqual(wantOutput, wireResponse["output"]))
+			done := 0
+			for _, event := range events {
+				if item, ok := event["item"].(map[string]any); ok && event["type"] == "response.output_item.done" && item["type"] == "custom_tool_call" {
+					done++
+					require.True(t, excelJSONEqual(native, item))
+					require.Equal(t, float64(1), event["output_index"])
+				}
+			}
+			require.Equal(t, 1, done, "delivered native completion must not be synthesized again")
+			require.Zero(t, repairs)
+			body.confirmDelivery(true)
+			for _, callID := range []string{"retained_call", "unfinished_call"} {
+				_, cached := excelToolReplay.get(t.Name(), callID)
+				require.False(t, cached)
+			}
+		})
+	}
+}
+
+func TestExcelStreamToolPublicationNameValidation(t *testing.T) {
+	const name = "functions.exec"
+	for _, kind := range []string{"function", "custom"} {
+		for _, route := range []string{"direct", "transport"} {
+			t.Run(fmt.Sprintf("%s/%s", kind, route), func(t *testing.T) {
+				tools := excelTestNamespaceTools("functions.nested", map[string]any{"type": kind, "name": name})
+				_, catalog, err := excelCanonicalTools(tools)
+				require.NoError(t, err)
+				field, typ, payload := "arguments", "function_call", `{"value":"private_payload"}`
+				if kind == "custom" {
+					field, typ, payload = "input", "custom_tool_call", "private_payload"
+				}
+				native := map[string]any{"type": typ, "name": name, "namespace": "functions.nested", "id": "private_item", "call_id": "private_call", "status": "completed", field: payload}
+				if route != "direct" {
+					envelope := map[string]any{"name": "functions.nested." + name, field: payload}
+					if kind == "function" {
+						envelope[field] = map[string]any{"value": "private_payload"}
+					}
+					code := string(excelJSON(t, envelope))
+					native = excelNativeCall(t, map[string]any{})
+					native["id"], native["call_id"] = "private_item", "private_call"
+					native["arguments"] = earlyParityJSONArguments(t, code)
+				}
+				wireField, _ := excelCallField(native)
+				text := native[wireField].(string)
+				split := strings.Index(text, "private_payload")
+				require.NotEqual(t, -1, split)
+				wire := excelFrame(t, earlyParityStart(native, 0))
+				wire += excelFrame(t, earlyParityDelta(native, 0, text[:split]))
+				wire += excelFrame(t, earlyParityDelta(native, 0, text[split:]))
+				if kind == "custom" && route == "direct" {
+					wire += excelFrame(t, map[string]any{"type": "response.custom_tool_call_input.done", "output_index": 0, "item_id": native["id"], "input": native["input"]})
+				} else {
+					wire += excelFrame(t, map[string]any{"type": "response.function_call_arguments.done", "output_index": 0, "item_id": native["id"], "arguments": native["arguments"]})
+				}
+				wire += excelFrame(t, map[string]any{"type": "response.output_item.done", "output_index": 0, "item": native})
+				wire += excelFrame(t, earlyParityCompleted(native))
+				body := newExcelStreamBodyWithOptions(context.Background(), io.NopCloser(strings.NewReader(wire)), catalog, t.Name(), time.Hour, false, excelToolOptions{Protocol: ExcelToolProtocolJSON, parallel: true})
+				defer body.Close()
+				raw, _ := io.ReadAll(body)
+				<-body.done
+				terminal, response, _, err := body.state.snapshot()
+				require.NoError(t, err)
+				require.Equal(t, "response.completed", terminal)
+				output := response["output"].([]any)
+				require.Len(t, output, 1)
+				call := output[0].(map[string]any)
+				require.Equal(t, name, call["name"])
+				require.Equal(t, "functions.nested", call["namespace"])
+				require.Equal(t, "private_call", call["call_id"])
+				require.Equal(t, payload, call[field])
+				require.NotContains(t, string(raw), "run_officejs")
+			})
+		}
+	}
+}
+
+func TestExcelStreamUndeclaredNameFailureRetainsValidatedPrefix(t *testing.T) {
+	for _, kind := range []string{"function", "custom"} {
+		t.Run(kind, func(t *testing.T) {
+			tools := excelTestNamespaceTools("functions", map[string]any{"type": kind, "name": "exec"})
+			_, catalog, err := excelCanonicalTools(tools)
+			require.NoError(t, err)
+			field, typ, text := "arguments", "function_call", ` {"safe":9007199254740993} `
+			if kind == "custom" {
+				field, typ, text = "input", "custom_tool_call", "safe\r\n\\input"
+			}
+			native := map[string]any{"type": typ, "name": "exec", "namespace": "functions", "id": "fc_valid", "call_id": "call_valid", "status": "completed", field: text}
+			invalid := map[string]any{"type": typ, "name": "unlisted.exec", "namespace": "functions", "id": "fc_invalid", "call_id": "call_invalid", "status": "completed", field: "private_payload"}
+			if kind == "function" {
+				invalid[field] = `{"private":"private_payload"}`
+			} else {
+				invalid = excelNativeCall(t, map[string]any{"name": "functions.unlisted.exec", "input": "private_payload"})
+				invalid["id"], invalid["call_id"] = "fc_invalid", "call_invalid"
+			}
+			wire := excelFrame(t, earlyParityStart(native, 0)) + excelFrame(t, earlyParityDelta(native, 0, text))
+			if kind == "custom" {
+				wire += excelFrame(t, map[string]any{"type": "response.custom_tool_call_input.done", "output_index": 0, "item_id": native["id"], "input": text})
+			}
+			wire += excelFrame(t, map[string]any{"type": "response.output_item.done", "output_index": 0, "item": native})
+			invalidField, _ := excelCallField(invalid)
+			wire += excelFrame(t, earlyParityStart(invalid, 1)) + excelFrame(t, earlyParityDelta(invalid, 1, invalid[invalidField].(string)))
+			wire += excelFrame(t, earlyParityCompleted(native, invalid))
+			body := newExcelStreamBodyWithOptions(context.Background(), io.NopCloser(strings.NewReader(wire)), catalog, t.Name(), time.Hour, false, excelToolOptions{Protocol: ExcelToolProtocolJSON, parallel: true})
+			defer body.Close()
+			raw, _ := io.ReadAll(body)
+			<-body.done
+			terminal, response, _, err := body.state.snapshot()
+			require.Error(t, err, "terminal=%s response=%v", terminal, response)
+			require.Equal(t, "response.failed", terminal)
+			output := response["output"].([]any)
+			require.Len(t, output, 1)
+			call := output[0].(map[string]any)
+			require.Equal(t, "exec", call["name"])
+			require.Equal(t, "functions", call["namespace"])
+			require.Equal(t, typ, call["type"])
+			require.Equal(t, text, call[field])
+			require.Equal(t, false, response["retryable"])
+			require.NotContains(t, string(raw), "unlisted.exec")
+			require.NotContains(t, string(raw), "private_payload")
+			require.Contains(t, string(raw), "response.output_item.done")
+			_, cached := excelToolReplay.get(t.Name(), call["call_id"].(string))
+			require.False(t, cached)
+		})
+	}
+}
+
 func TestExcelStreamNamespacedBareNativePermissionGates(t *testing.T) {
 	for _, permission := range []string{"none", "ambiguous", "wrong_namespace", "malformed_namespace", "unknown_qualified", "wrong_type"} {
 		for _, phase := range []string{"created", "in_progress", "added", "terminal"} {

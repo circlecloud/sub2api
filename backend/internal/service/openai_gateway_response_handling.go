@@ -2315,6 +2315,9 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 	bodyText := string(body)
 	terminalType, terminalPayload, terminalOK := extractOpenAISSETerminalEvent(bodyText)
 	if account != nil && account.IsBasispointsExcelShadow() {
+		if excelTextGatewayFailure(c) {
+			return nil, fmt.Errorf("Excel upstream returned an invalid response")
+		}
 		if !terminalOK || terminalType == "error" {
 			if !excelTextRequest(c) && excelRetryExhausted(c) {
 				return nil, s.writeOpenAINonStreamingProtocolError(resp, c, extractOpenAISSEErrorMessage(terminalPayload))
@@ -2401,6 +2404,20 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 		restoredBody = restoreOpenAIResponsesInstructionsEchoInResponse(c, restoredBody)
 		body = ensureOpenAIResponseObjectCreatedAt(restoredBody)
 	} else {
+		terminalType, terminalPayload, terminalOK := extractOpenAISSETerminalEvent(bodyText)
+		if terminalOK {
+			msg := extractOpenAISSEErrorMessage(terminalPayload)
+			if failoverErr := s.newOpenAINonStreamingImageSSEFailoverError(resp, c, false, terminalType, terminalPayload, msg, mappedModel, attemptOverrides...); failoverErr != nil {
+				return nil, failoverErr
+			}
+			if terminalType == "response.failed" {
+				if msg == "" {
+					msg = "Upstream compact response failed"
+				}
+				return nil, s.writeOpenAINonStreamingProtocolError(resp, c, msg)
+			}
+		}
+		usage = s.parseSSEUsageFromBody(bodyText)
 		if originalModel != mappedModel {
 			bodyText = s.replaceModelInSSEBody(bodyText, mappedModel, originalModel)
 		}

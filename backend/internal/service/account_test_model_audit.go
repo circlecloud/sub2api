@@ -89,6 +89,11 @@ func observeAccountTestModelExchange(req *http.Request, send func() (*http.Respo
 		}
 		audit.mu.Unlock()
 	}
+	return observeAccountTestModelResponse(req, send)
+}
+
+func observeAccountTestModelResponse(req *http.Request, send func() (*http.Response, error)) (*http.Response, error) {
+	audit, _ := req.Context().Value(accountTestModelAuditKey{}).(*accountTestModelAudit)
 	resp, err := send()
 	if audit != nil && err == nil && resp != nil && resp.Body != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 	}

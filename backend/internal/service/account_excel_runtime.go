@@ -83,6 +83,19 @@ func ComposeExcelShadowRuntimeAccount(shadow, parent *Account) (*Account, error)
 	return &out, nil
 }
 
+// Explicit Excel provenance also covers status-only and authentication rules.
+// Historical unmarked reasons retain their original shared/local classification.
+func isExcelLocalTempUnschedReason(reason string) bool {
+	var state TempUnschedState
+	if json.Unmarshal([]byte(reason), &state) != nil || state.RuleIndex < 0 ||
+		state.StatusCode < 400 || state.StatusCode >= 600 || state.TriggeredAtUnix <= 0 || state.UntilUnix <= state.TriggeredAtUnix {
+		return false
+	}
+	if state.Source == excelLocalTempRuleSource {
+		return true
+	}
+	return strings.TrimSpace(state.MatchedKeyword) != "" && !excelSharedHTTPFailure(state.StatusCode, []byte(state.ErrorMessage))
+}
 
 // Structured business errors never become credential failures because of their
 // message text. Plain reasons are limited to markers written by auth/refresh code.

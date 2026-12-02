@@ -1,6 +1,8 @@
 package handler
 
 import (
+	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -85,6 +87,14 @@ func TestExcelMessages_ClientDisconnectPreservesMeasuredUsageGuard(t *testing.T)
 			require.Positive(t, billingRepo.lastCommand.BalanceCost)
 		})
 	}
+}
+
+func excelHandlerSettingsWithLegacyRows(cfg *config.Config) *service.SettingService {
+	return service.NewSettingService(&contentModerationHandlerSettingRepo{values: map[string]string{
+		"openai_excel_passthrough_url":           "https://retired-excel-bridge.invalid/v1",
+		"openai_excel_passthrough_text_enabled":  "true",
+		"openai_excel_passthrough_image_enabled": "true",
+	}}, cfg)
 }
 
 func testExcelCompatHandlerTerminalUsage(t *testing.T, terminal string) {

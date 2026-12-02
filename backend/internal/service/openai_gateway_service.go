@@ -353,6 +353,18 @@ type OpenAIForwardResult struct {
 	wsAccountFailoverReplayInput []json.RawMessage
 }
 
+func (r *OpenAIForwardResult) isExcelTextResult() bool {
+	return r != nil && r.UpstreamEndpoint == excelResponsesEndpoint
+}
+
+// HasExcelBillableUsage preserves measured usage on failures. Local estimates
+// require a successfully delivered turn.
+func (r *OpenAIForwardResult) HasExcelBillableUsage() bool {
+	if r != nil && IsExcelImagesEndpoint(r.UpstreamEndpoint) && (r.ImageCount > 0 || r.BillableFailure) {
+		return true // Image results bill by measured tokens or image count.
+	}
+	return r != nil && (r.ResponsesFinalUsageCaptured || (r.ExcelLocalUsageCaptured && r.isExcelTextResult() && r.UpstreamTerminalEvent == "response.completed" && r.StreamCompleted && !r.UpstreamError))
+}
 
 // SucceededForScheduling reports whether this result is an upstream success
 // that may clear model-scoped transient state. The zero value remains a success

@@ -2,9 +2,12 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { defineComponent, h, reactive } from "vue";
 
 import { adminAPI } from "@/api";
+import type { OpenAIExcelToolProtocol, OpenAIModelListAccountCandidate, SystemSettings } from "@/api/admin/settings";
 import SettingsOpenAIExtension from "../SettingsOpenAIExtension.vue";
+import { defaultExcelJSONRawFields, excelJSONRawMethodRows, type ExcelJSONRawMethodRow } from '@/utils/openaiExcelJSONRawFields';
 import ModelTagInput from '@/components/admin/channel/ModelTagInput.vue';
 import { getModelsByPlatform } from '@/composables/useModelWhitelist';
+import { createExcelToolTransportRow, excelToolTransportRows, type ExcelToolTransportRow } from '@/utils/openaiExcelToolTransport';
 
 const {
   getOpenAIModelListAccounts,
@@ -267,6 +270,45 @@ function createModelListAccount(
   };
 }
 
+function mountExtension(form = createForm(), excelToolTransportLoaded = true, excelJSONRawFieldsLoaded = true, selectStub: typeof SelectStub | false = SelectStub, router?: Router) {
+  const rows = reactive(excelToolTransportRows(form.openai_excel_tool_transport.models));
+  const methodRows = reactive(excelJSONRawMethodRows(form.openai_excel_json_raw_fields));
+  const wrapper = mount(SettingsOpenAIExtension, {
+    attachTo: router ? document.body : undefined,
+    props: {
+      form,
+      responsesDeveloperPrefixModelOptions: [...getModelsByPlatform('openai'), ...form.openai_free_model_ids, ...form.openai_paid_model_ids],
+      excelTempRules: [],
+      excelTempRulesLoaded: true,
+      excelToolTransportRows: rows,
+      excelToolTransportLoaded,
+      excelJSONRawFieldsLoaded,
+      excelJSONRawMethodRows: methodRows,
+      excelToolFilterLoaded: true,
+      excelToolFilterNamesDraft: form.openai_excel_tool_filter.names.join('\n'),
+      'onUpdate:excelToolFilterNamesDraft': (value: string) => { void wrapper.setProps({ excelToolFilterNamesDraft: value }); },
+      'onUpdate:excelJSONRawMethodRows': (value: ExcelJSONRawMethodRow[]) => {
+        methodRows.splice(0, methodRows.length, ...value);
+      },
+      'onUpdate:excelToolTransportRows': (value: ExcelToolTransportRow[]) => {
+        rows.splice(0, rows.length, ...value);
+      },
+      activeGroups: [],
+      proxies: [],
+    },
+    global: {
+      plugins: router ? [router] : [],
+      stubs: {
+        RouterLink: router ? false : RouterLinkStub,
+        Select: selectStub,
+        Toggle: ToggleStub,
+        ProxySelector: true,
+        GroupSelector: true,
+      },
+    },
+  });
+  return wrapper;
+}
 
 async function openOpenAISection(
   wrapper: ReturnType<typeof mountExtension>,

@@ -12,6 +12,11 @@ import (
 
 // OpenAIExcelSettings is a per-request snapshot of Excel channel settings.
 type OpenAIExcelSettings struct {
+	ConfigUnavailable       bool `json:"-"` // Storage failed before a trusted Excel settings snapshot was available.
+	ToolTransport           OpenAIExcelToolTransportConfig
+	JSONRawFields           OpenAIExcelJSONRawFieldsConfig
+	ToolFilter              OpenAIExcelToolFilterConfig
+	ProtocolRepairEnabled   bool
 	FastBillingEnabled      bool
 	FastBillingModels       []string
 	RetryIntervals          []int
@@ -58,6 +63,10 @@ func (rules *OpenAIExcelTempUnschedulableRulesInput) UnmarshalJSON(data []byte) 
 
 func defaultOpenAIExcelSettings() OpenAIExcelSettings {
 	return OpenAIExcelSettings{
+		ToolTransport:           DefaultOpenAIExcelToolTransportConfig(),
+		JSONRawFields:           DefaultOpenAIExcelJSONRawFieldsConfig(),
+		ToolFilter:              DefaultOpenAIExcelToolFilterConfig(),
+		ProtocolRepairEnabled:   false,
 		FastBillingModels:       []string{},
 		RetryIntervals:          []int{},
 		RetryStatusCodes:        []int{429},
@@ -72,6 +81,15 @@ func defaultOpenAIExcelSettings() OpenAIExcelSettings {
 }
 
 func (s OpenAIExcelSettings) Validate() error {
+	if err := s.ToolTransport.Validate(); err != nil {
+		return err
+	}
+	if err := s.JSONRawFields.Validate(); err != nil {
+		return err
+	}
+	if err := s.ToolFilter.Validate(); err != nil {
+		return err
+	}
 	if s.ContextCompactThreshold < 1 {
 		return infraerrors.BadRequest("OPENAI_EXCEL_INVALID", "Excel context compact threshold must be a positive integer")
 	}
@@ -160,6 +178,18 @@ func cloneOpenAIExcelTempUnschedulableRules(rules []TempUnschedulableRule) []Tem
 
 func openAIExcelSettingsFromSystem(settings *SystemSettings) OpenAIExcelSettings {
 	result := defaultOpenAIExcelSettings()
+	if settings.OpenAIExcelToolTransport != nil {
+		result.ToolTransport = settings.OpenAIExcelToolTransport.Clone()
+	}
+	if settings.OpenAIExcelJSONRawFields != nil {
+		result.JSONRawFields = settings.OpenAIExcelJSONRawFields.Clone()
+	}
+	if settings.OpenAIExcelToolFilter != nil {
+		result.ToolFilter = settings.OpenAIExcelToolFilter.Clone()
+	}
+	if settings.OpenAIExcelProtocolRepairEnabled != nil {
+		result.ProtocolRepairEnabled = *settings.OpenAIExcelProtocolRepairEnabled
+	}
 	result.TempUnschedulableRules = cloneOpenAIExcelTempUnschedulableRules(settings.OpenAIExcelTempUnschedulableRules)
 	result.FastBillingEnabled = settings.OpenAIExcelFastBillingEnabled
 	result.FastBillingModels = append([]string{}, settings.OpenAIExcelFastBillingModels...)
@@ -192,6 +222,7 @@ func openAIExcelSettingsFromSystem(settings *SystemSettings) OpenAIExcelSettings
 
 func parseOpenAIExcelSettings(values map[string]string) OpenAIExcelSettings {
 	result := defaultOpenAIExcelSettings()
+	result.ProtocolRepairEnabled = values[SettingKeyOpenAIExcelProtocolRepairEnabled] == "true"
 	result.FastBillingEnabled = values[SettingKeyOpenAIExcelFastBillingEnabled] == "true"
 	for key, target := range map[string]*[]string{SettingKeyOpenAIExcelFastBillingModels: &result.FastBillingModels, SettingKeyOpenAIExcelFreeModels: &result.FreeModels, SettingKeyOpenAIExcelPaidModels: &result.PaidModels} {
 		var models []string
@@ -242,15 +273,61 @@ func parseOpenAIExcelSettings(values map[string]string) OpenAIExcelSettings {
 	if action := values[SettingKeyOpenAIExcelBlankDeltaAction]; action == "error" || action == "complete_tools" {
 		result.BlankDeltaAction = action
 	}
+	// Preserve corrupt protocol configuration for the request boundary to reject.
+	result.ToolTransport = parseOpenAIExcelToolTransport(values)
+	result.JSONRawFields = parseOpenAIExcelJSONRawFields(values)
+	result.ToolFilter = parseOpenAIExcelToolFilter(values)
 	return result
 }
 
 func appendOpenAIExcelSettingsUpdates(updates map[string]string, settings *SystemSettings) error {
 	excel := openAIExcelSettingsFromSystem(settings)
+	// A loaded snapshot is not update presence. Ignore its protocol value when
+	// validating unrelated settings, including a corrupt value awaiting repair.
+	if !settings.OpenAIExcelToolTransportSet {
+		excel.ToolTransport = DefaultOpenAIExcelToolTransportConfig()
+	}
+	if !settings.OpenAIExcelJSONRawFieldsSet {
+		excel.JSONRawFields = DefaultOpenAIExcelJSONRawFieldsConfig()
+	}
+	if !settings.OpenAIExcelToolFilterSet {
+		excel.ToolFilter = DefaultOpenAIExcelToolFilterConfig()
+	}
 	if err := excel.Validate(); err != nil {
 		return err
 	}
 	excel.normalizeRetryConditions()
+	if settings.OpenAIExcelToolTransportSet {
+		value := excel.ToolTransport.Clone()
+		settings.OpenAIExcelToolTransport = &value
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			return err
+		}
+		updates[SettingKeyOpenAIExcelToolTransport] = string(encoded)
+	}
+	if settings.OpenAIExcelJSONRawFieldsSet {
+		value := excel.JSONRawFields.Clone()
+		settings.OpenAIExcelJSONRawFields = &value
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			return err
+		}
+		updates[SettingKeyOpenAIExcelJSONRawFields] = string(encoded)
+	}
+	if settings.OpenAIExcelToolFilterSet {
+		value := excel.ToolFilter.Clone()
+		value.Names, _ = normalizeOpenAIExcelToolFilterNames(value.Names)
+		settings.OpenAIExcelToolFilter = &value
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			return err
+		}
+		updates[SettingKeyOpenAIExcelToolFilter] = string(encoded)
+	}
+	if settings.OpenAIExcelProtocolRepairEnabled != nil {
+		updates[SettingKeyOpenAIExcelProtocolRepairEnabled] = fmtBool(excel.ProtocolRepairEnabled)
+	}
 	// Loaded/API snapshots carry a non-nil model list, including an empty list.
 	// A zero-value service update must leave the existing billing policy intact.
 	if settings.OpenAIExcelFastBillingEnabled || settings.OpenAIExcelFastBillingModels != nil {
@@ -338,6 +415,9 @@ func (s *SettingService) UpdateOpenAIExcelModelList(ctx context.Context, tier st
 
 func (s *SettingService) GetOpenAIExcelSettings(ctx context.Context) OpenAIExcelSettings {
 	result := s.getGatewayForwardingSettings(ctx).openAIExcel
+	result.ToolTransport = result.ToolTransport.Clone()
+	result.JSONRawFields = result.JSONRawFields.Clone()
+	result.ToolFilter = result.ToolFilter.Clone()
 	result.FastBillingModels = append([]string{}, result.FastBillingModels...)
 	result.RetryIntervals = append([]int{}, result.RetryIntervals...)
 	result.RetryStatusCodes = append([]int{}, result.RetryStatusCodes...)

@@ -57,7 +57,16 @@ func (s *settingUpdateRepoStub) SetMultiple(ctx context.Context, settings map[st
 	for k, v := range settings {
 		s.updates[k] = v
 	}
-	return s.setMultipleErr
+	if s.setMultipleErr != nil {
+		return s.setMultipleErr
+	}
+	if s.values == nil {
+		s.values = make(map[string]string, len(settings))
+	}
+	for k, v := range settings {
+		s.values[k] = v
+	}
+	return nil
 }
 
 func (s *settingUpdateRepoStub) GetAll(ctx context.Context) (map[string]string, error) {
@@ -980,6 +989,8 @@ func TestSettingService_UpdateSettings_WriteFailureDoesNotRefreshForwardedIPRunt
 	})
 
 	require.ErrorContains(t, err, "database unavailable")
+	require.Equal(t, "true", repo.updates[SettingKeyAPIKeyACLTrustForwardedIP])
+	require.Nil(t, repo.values)
 	runtimeSettings := cfg.ForwardedClientIPSettings()
 	require.False(t, runtimeSettings.TrustForwardedIP)
 	require.Equal(t, []string{"X-Existing-IP"}, runtimeSettings.Headers)

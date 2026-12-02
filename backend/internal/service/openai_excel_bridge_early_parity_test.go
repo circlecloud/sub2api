@@ -308,6 +308,11 @@ func earlyParityEncoded(t *testing.T, text string) string {
 	return encoded[1 : len(encoded)-1]
 }
 
+func earlyParityJSONArguments(t *testing.T, code any) string {
+	t.Helper()
+	return string(excelJSON(t, map[string]any{"summary": "Call client tool", "code": code, "extended_summary": "Client tool arguments", "destructive": false, "references": []any{}}))
+}
+
 func earlyParityNative(arguments string) map[string]any {
 	return map[string]any{"type": "function_call", "name": "run_officejs", "id": "fc_transport", "call_id": "call_transport", "status": "completed", "arguments": arguments}
 }
@@ -698,6 +703,19 @@ func TestExcelEarlyParityInvalidTailNeverCommits(t *testing.T) {
 	}
 }
 
+func TestExcelEarlyParityCancellationNeverCommits(t *testing.T) {
+	s := newEarlyParityStream(t, false)
+	inner := `{"name":"lookup","arguments":{"q":"preview"}}`
+	first := `{"summary":"Call client tool","code":"` + earlyParityEncoded(t, inner)
+	native := earlyParityNative(first)
+	s.gate(false, earlyParityStart(native, 0), earlyParityDelta(native, 0, first))
+	require.Equal(t, `{"q":"preview"}`, s.preview(0))
+	require.NoError(t, s.w.CloseWithError(context.Canceled))
+	require.Error(t, s.drain())
+	s.assertPreviewOnly()
+	_, cached := excelToolReplay.get(s.scope, native["call_id"].(string))
+	require.False(t, cached)
+}
 
 func TestExcelJSONFailureKeepsCompletionAndReplayGated(t *testing.T) {
 	for _, suffix := range []string{
@@ -756,6 +774,65 @@ func TestExcelJSONFailureKeepsCompletionAndReplayGated(t *testing.T) {
 	}
 }
 
+func TestExcelEarlyParityCustomRawUnicode(t *testing.T) {
+	for _, namespace := range []string{"", "functions"} {
+		for _, direct := range []bool{false, true} {
+			t.Run(fmt.Sprintf("namespace=%s/direct_%t", namespace, direct), func(t *testing.T) {
+				name := "patch"
+				tools := []any{map[string]any{"type": "custom", "name": name}}
+				if namespace != "" {
+					name = "exec"
+					tools = excelTestNamespaceTools(namespace, map[string]any{"type": "custom", "name": name})
+				}
+				_, catalog, err := excelCanonicalTools(tools)
+				require.NoError(t, err)
+				s := newEarlyParityStreamWithOptions(t, catalog, excelTestJSONOptions(t, map[string]any{"tools": tools}))
+				parts := []string{"begin你好", "\nline", "😀\t\"quoted", "\"\\end"}
+				want := []string{"begin你好", "begin你好\nline", "begin你好\nline😀\t\"quoted", "begin你好\nline😀\t\"quoted\"\\end"}
+				var native map[string]any
+				if direct {
+					native = map[string]any{"type": "custom_tool_call", "name": name, "id": "custom_direct", "call_id": "custom_call", "status": "completed", "input": strings.Join(parts, "")}
+					if namespace != "" {
+						native["namespace"] = namespace
+					}
+				} else {
+					key := excelQualifiedToolName(name, namespace)
+					inner := []string{`{"name":` + string(excelJSON(t, key)) + `,"input":"begin你好`, `\nline\uD83D`, `\uDE00\t\"quoted`, `\"\\end"}`}
+					for i, part := range inner {
+						parts[i] = earlyParityEncoded(t, part)
+					}
+					parts[0] = `{"summary":"Call client tool","code":"` + parts[0]
+					parts[len(parts)-1] += `","extended_summary":"Client tool arguments","destructive":false,"references":[]}`
+					native = earlyParityNative(strings.Join(parts, ""))
+				}
+				for i, part := range parts {
+					events := []map[string]any{earlyParityDelta(native, 0, part)}
+					if i == 0 {
+						events = append([]map[string]any{earlyParityStart(native, 0)}, events...)
+					}
+					s.gate(true, events...)
+					require.Equal(t, want[i], s.preview(0))
+					call := s.starts()[0]
+					require.Equal(t, name, call["name"])
+					if namespace == "" {
+						require.NotContains(t, call, "namespace")
+					} else {
+						require.Equal(t, namespace, call["namespace"])
+					}
+					require.Equal(t, native["call_id"], call["call_id"])
+					wantID := native["id"]
+					if !direct {
+						wantID = "ctc_" + native["call_id"].(string)
+					}
+					require.Equal(t, wantID, call["id"])
+				}
+				field, event := excelCallField(native)
+				require.NoError(t, s.finish(map[string]any{"type": event + ".done", "output_index": 0, "item_id": native["id"], field: native[field]}, map[string]any{"type": "response.output_item.done", "output_index": 0, "item": native}, earlyParityCompleted(native)))
+				s.assertCompleted(want[len(want)-1])
+			})
+		}
+	}
+}
 
 func TestExcelEarlyParityNamespacedBareNative(t *testing.T) {
 	for _, kind := range []string{"function", "custom"} {
@@ -810,3 +887,74 @@ func TestExcelEarlyParityNamespacedBareNative(t *testing.T) {
 	}
 }
 
+func TestExcelNativeCustomPhasesPublishBeforeTerminal(t *testing.T) {
+	for _, repairEnabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("repair=%t", repairEnabled), func(t *testing.T) {
+			tools := append(excelTestNamespaceTools("functions", map[string]any{"type": "custom", "name": "exec"}), map[string]any{"type": "function", "name": "lookup"})
+			_, catalog, err := excelCanonicalTools(tools)
+			require.NoError(t, err)
+			opts := excelTestJSONOptions(t, map[string]any{"tools": tools, "parallel_tool_calls": true})
+			if repairEnabled {
+				settings := defaultOpenAIExcelSettings()
+				settings.ProtocolRepairEnabled = true
+				opts.runtime = &excelStreamRuntime{settings: settings}
+			}
+			s := newEarlyParityStreamWithOptions(t, catalog, opts)
+			native := map[string]any{"type": "custom_tool_call", "name": "functions.exec", "namespace": "functions", "id": "native_custom", "call_id": "native_custom_call", "input": "合成\r\nopaque", "status": "completed", "arguments": nil, "extension": map[string]any{"keep": true}}
+			phases := []map[string]any{
+				earlyParityStart(native, 0),
+				{"type": "response.custom_tool_call_input.delta", "output_index": 0, "item_id": native["id"], "delta": "", "extension": "empty"},
+				{"type": "response.custom_tool_call_input.delta", "output_index": 0, "item_id": native["id"], "delta": native["input"], "extension": "opaque"},
+				{"type": "response.custom_tool_call_input.done", "output_index": 0, "item_id": native["id"], "input": native["input"], "extension": nil},
+				{"type": "response.output_item.done", "output_index": 0, "item": native, "extension": "closed"},
+			}
+			for _, phase := range phases {
+				phase["sequence_number"] = 900
+				written := s.write(excelFrame(t, phase), false)
+				deadline := time.NewTimer(earlyParityDeadline)
+				found := false
+				for !found {
+					select {
+					case frame, ok := <-s.frames:
+						require.True(t, ok)
+						require.NoError(t, frame.err)
+						got := s.observe(frame)
+						if got["type"] == phase["type"] {
+							delete(got, "sequence_number")
+							want := cloneExcelObject(phase)
+							delete(want, "sequence_number")
+							require.True(t, excelJSONEqual(want, got), "native phase changed: want=%v got=%v", want, got)
+							found = true
+						}
+					case <-deadline.C:
+						t.Fatal("native phase was withheld until terminal")
+					}
+				}
+				deadline.Stop()
+				require.NoError(t, <-written)
+				_, cached := excelToolReplay.get(s.scope, "native_custom_call")
+				require.False(t, cached)
+			}
+			wrapped := excelNativeCall(t, map[string]any{"name": "lookup", "arguments": map[string]any{"q": "mixed"}})
+			require.NoError(t, s.finish(earlyParityCompleted(native, wrapped)))
+			s.assertCompleted(native["input"].(string), `{"q":"mixed"}`)
+		})
+	}
+}
+
+func TestExcelEarlyParityDerivesMissingNativeItemIdentity(t *testing.T) {
+	for _, id := range []any{nil, "", false, []any{"opaque"}, map[string]any{"opaque": true}} {
+		t.Run(fmt.Sprintf("%T", id), func(t *testing.T) {
+			native := excelNativeCall(t, map[string]any{"name": "lookup", "arguments": map[string]any{"q": "stable"}})
+			native["id"] = id
+			s := newEarlyParityStream(t, true)
+			s.gate(false, earlyParityStart(native, 0), earlyParityDelta(native, 0, native["arguments"].(string)))
+			require.Len(t, s.starts(), 1)
+			require.Equal(t, excelClientItemID(native, false), s.starts()[0]["id"])
+			require.Equal(t, native["call_id"], s.starts()[0]["call_id"])
+			require.Equal(t, id, native["id"], "client identity must not mutate the upstream snapshot")
+			require.NoError(t, s.finish(map[string]any{"type": "response.function_call_arguments.done", "output_index": 0, "item_id": native["id"], "arguments": native["arguments"]}, map[string]any{"type": "response.output_item.done", "output_index": 0, "item": native}, earlyParityCompleted(native)))
+			s.assertCompleted(`{"q":"stable"}`)
+		})
+	}
+}

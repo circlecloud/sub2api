@@ -326,6 +326,36 @@ func TestExcelImagesHandlerMockUpstreamEndToEnd(t *testing.T) {
 	}
 }
 
+func TestExcelImagesHandlerUnauthorizedSwitchesAccounts(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const groupID int64 = 77303
+	accounts := newExcelImagesHandlerAccounts(groupID)
+	accounts[0].Credentials["refresh_token"] = "fixture-refresh-token"
+	second := newExcelImagesHandlerAccounts(groupID)
+	second[0].ID += 10
+	second[1].ID += 10
+	second[1].ParentAccountID = &second[0].ID
+	second[1].Priority++
+	accounts = append(accounts, second...)
+	pngBase64 := base64.StdEncoding.EncodeToString(newExcelImagesHandlerPNG(t))
+	upstream := &excelImagesHandlerUpstream{openAIHandlerHTTPUpstreamStub: openAIHandlerHTTPUpstreamStub{
+		responses: []openAIHandlerHTTPUpstreamStub{
+			{statusCode: http.StatusUnauthorized, body: `{"error":{"type":"invalid_request_error","code":"employee_api_key_requires_corporate_network","message":"Your IP is not authorized to make this request."}}`},
+			{statusCode: http.StatusOK, headers: http.Header{"Content-Type": {"application/json"}}, body: `{"data":[{"b64_json":"` + pngBase64 + `"}],"usage":{"input_tokens":3,"output_tokens":7}}`},
+		},
+	}}
+	h := newExcelImagesHandler(t, groupID, accounts, upstream)
+	rec, c := newOpenAIImagesHandlerTestContext(groupID, "/v1/images/generations", `{"model":"gpt-image-2","prompt":"draw a square"}`)
+	h.Images(c)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Equal(t, []int64{accounts[0].ID, second[0].ID}, upstream.accountIDs)
+	require.Len(t, upstream.requests, 2)
+	require.Len(t, gjson.Get(rec.Body.String(), "data").Array(), 1)
+	require.Equal(t, pngBase64, gjson.Get(rec.Body.String(), "data.0.b64_json").String())
+	require.False(t, gjson.Get(rec.Body.String(), "error").Exists())
+	require.NotContains(t, rec.Body.String(), "corporate_network")
+}
+
 func TestExcelImagesHandlerMixedPoolStreamUsesExcelPriority(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	const groupID int64 = 77303
@@ -454,6 +484,121 @@ func TestExcelImagesHTTPErrorCodeHandler(t *testing.T) {
 				require.NotContains(t, recorder.Body.String(), "private")
 			})
 		}
+	}
+}
+
+func TestExcelImageSafetyErrorOutput(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const groupID int64 = 77303
+	const message = "Your request was rejected by the safety system. safety_violations=[sexual]."
+	const requestID = "req-excel-safety-output"
+	const upstreamError = "openai images upstream error: moderation_blocked: " + message
+	for _, tc := range []struct {
+		name, path, body string
+		stream           bool
+		recordUsage      bool
+		httpError        bool
+		ruleFailover     bool
+		wantStatus       int
+		wantMessage      string
+	}{
+		{name: "images_json", path: "/v1/images/generations", body: `{"model":"gpt-image-2","prompt":"draw a square"}`, recordUsage: true, wantStatus: http.StatusBadGateway, wantMessage: "Upstream request failed"},
+		{name: "images_rule_failover", path: "/v1/images/generations", body: `{"model":"gpt-image-2","prompt":"draw a square"}`, httpError: true, ruleFailover: true, wantStatus: http.StatusBadGateway, wantMessage: "Upstream request failed"},
+		{name: "responses_sse", path: "/v1/responses", body: `{"model":"gpt-image-2","input":"draw a square","tools":[{"type":"image_generation"}],"stream":true}`, stream: true, recordUsage: true, wantStatus: http.StatusOK, wantMessage: upstreamError},
+		{name: "images_http_error", path: "/v1/images/generations", body: `{"model":"gpt-image-2","prompt":"draw a square"}`, httpError: true, wantStatus: http.StatusBadRequest, wantMessage: message},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec, c := newOpenAIImagesHandlerTestContext(groupID, tc.path, tc.body)
+			body := `{"data":[{"error":{"type":"upstream_error","code":"moderation_blocked","message":"` + message + `","status":400}}],"usage":{"input_tokens":3,"output_tokens":7}}`
+			headers := http.Header{"Content-Type": {"application/json"}, "X-Request-Id": {requestID}}
+			upstream := &excelImagesHandlerUpstream{openAIHandlerHTTPUpstreamStub: openAIHandlerHTTPUpstreamStub{
+				statusCode: http.StatusOK, headers: headers, body: body,
+			}}
+			accounts := newExcelImagesHandlerAccounts(groupID)
+			if tc.httpError {
+				upstream.statusCode = http.StatusBadRequest
+				upstream.body = `{"error":{"type":"upstream_error","code":"moderation_blocked","message":"` + message + `"}}`
+			}
+			if tc.ruleFailover {
+				accounts[1].Credentials["temp_unschedulable_enabled"] = true
+				accounts[1].Credentials["temp_unschedulable_rules"] = []any{map[string]any{
+					"error_code": http.StatusBadRequest, "keywords": []any{"safety_violations"}, "duration_minutes": 1,
+				}}
+			}
+			usageRepo := &openAIHandlerUsageLogRepoStub{created: make(chan *service.UsageLog, 1)}
+			h := newExcelImagesHandler(t, groupID, accounts, upstream, usageRepo)
+			if tc.path == "/v1/responses" {
+				h.Responses(c)
+			} else {
+				h.Images(c)
+			}
+			output := rec.Body.String()
+			require.Equal(t, tc.wantStatus, rec.Code, output)
+			terminalPayload := gjson.Parse(output)
+			errorObj := terminalPayload.Get("error")
+			if tc.stream {
+				require.Equal(t, 1, strings.Count(output, "event: response.failed\n"), output)
+				for _, line := range strings.Split(output, "\n") {
+					if !strings.HasPrefix(line, "data: ") {
+						continue
+					}
+					event := gjson.Parse(strings.TrimPrefix(line, "data: "))
+					if candidate := event.Get("response.error"); candidate.Exists() {
+						terminalPayload, errorObj = event, candidate
+						require.True(t, event.Get("response.usage").Exists())
+					}
+				}
+				require.True(t, service.OpenAIImageStreamErrorCommunicated(c))
+				require.NotContains(t, output, "event: response.completed\n")
+				require.NotContains(t, output, "[DONE]")
+				value, exists := c.Get(service.OpsStreamErrorKey)
+				require.True(t, exists)
+				streamError, ok := value.(service.OpsStreamError)
+				require.True(t, ok)
+				require.Equal(t, "upstream_error", streamError.ErrType)
+				require.Equal(t, upstreamError, streamError.Message)
+				require.Equal(t, http.StatusBadGateway, streamError.IntendedStatus)
+				require.Empty(t, streamError.Code)
+			}
+			require.Equal(t, "image_generation_user_error", errorObj.Get("type").String(), output)
+			require.Equal(t, "content_policy_violation", errorObj.Get("code").String(), output)
+			require.Equal(t, tc.wantMessage, errorObj.Get("message").String(), output)
+			if tc.httpError {
+				require.Equal(t, requestID, rec.Header().Get("X-Request-Id"))
+				require.Equal(t, http.StatusBadRequest, c.GetInt(service.OpsUpstreamStatusCodeKey))
+				require.Equal(t, message, c.GetString(service.OpsUpstreamErrorMessageKey))
+				if tc.ruleFailover {
+					require.Empty(t, c.GetString(service.OpsUpstreamErrorDetailKey))
+				} else {
+					require.Equal(t, upstreamError, c.GetString(service.OpsUpstreamErrorDetailKey))
+				}
+			} else {
+				require.Empty(t, rec.Header().Get("X-Request-Id"))
+				require.Zero(t, c.GetInt(service.OpsUpstreamStatusCodeKey))
+				require.Empty(t, c.GetString(service.OpsUpstreamErrorMessageKey))
+				require.Empty(t, c.GetString(service.OpsUpstreamErrorDetailKey))
+			}
+			if tc.ruleFailover {
+				require.Equal(t, "failover_exhausted", errorObj.Get("reason").String())
+				require.Equal(t, int64(http.StatusBadRequest), errorObj.Get("metadata.upstream_status_code").Int())
+				require.Equal(t, requestID, errorObj.Get("metadata.upstream_request_id").String())
+			} else {
+				require.False(t, errorObj.Get("reason").Exists())
+				require.False(t, errorObj.Get("metadata").Exists())
+			}
+			require.False(t, errorObj.Get("metadata.retryable").Exists())
+			require.False(t, terminalPayload.Get("retryable").Exists())
+			require.False(t, c.GetBool(excelImageSafetyViolationOutputKey))
+			if tc.recordUsage {
+				usage := awaitOpenAIHandlerUsageLog(t, usageRepo.created)
+				require.Equal(t, 3, usage.InputTokens)
+				require.Equal(t, 7, usage.OutputTokens)
+				require.Equal(t, requestID, usage.RequestID)
+				require.Equal(t, 1, usageRepo.snapshot().calls)
+			}
+			require.Len(t, upstream.requests, 1)
+			require.Zero(t, h.gatewayService.SnapshotOpenAIAccountSchedulerMetrics().AccountSwitchTotal)
+		})
 	}
 }
 

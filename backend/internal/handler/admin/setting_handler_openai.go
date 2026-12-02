@@ -78,6 +78,75 @@ type UpdateOpenAISettingsRequest struct {
 	OpenAIImageResponsesModelMapping            *dto.OpenAIImageResponsesModelMappingSettings `json:"openai_image_responses_model_mapping"`
 }
 
+func adminOpenAIExcelToolTransportConfig(settings *service.SystemSettings) service.OpenAIExcelToolTransportConfig {
+	if settings != nil && settings.OpenAIExcelToolTransport != nil {
+		return settings.OpenAIExcelToolTransport.Clone()
+	}
+	return service.DefaultOpenAIExcelToolTransportConfig()
+}
+
+func applyAdminOpenAIExcelToolTransportUpdate(target, previous *service.SystemSettings, input service.OpenAIExcelToolTransportInput) {
+	value := adminOpenAIExcelToolTransportConfig(previous)
+	target.OpenAIExcelToolTransportSet = input.Config != nil
+	if input.Config != nil {
+		value = input.Config.Clone()
+	}
+	target.OpenAIExcelToolTransport = &value
+}
+
+func appendAdminOpenAIExcelToolTransportDiff(changed []string, before, after *service.SystemSettings) []string {
+	if !reflect.DeepEqual(adminOpenAIExcelToolTransportConfig(before), adminOpenAIExcelToolTransportConfig(after)) {
+		changed = append(changed, service.SettingKeyOpenAIExcelToolTransport)
+	}
+	return changed
+}
+
+func adminOpenAIExcelJSONRawFieldsConfig(settings *service.SystemSettings) service.OpenAIExcelJSONRawFieldsConfig {
+	if settings != nil && settings.OpenAIExcelJSONRawFields != nil {
+		return settings.OpenAIExcelJSONRawFields.Clone()
+	}
+	return service.DefaultOpenAIExcelJSONRawFieldsConfig()
+}
+
+func applyAdminOpenAIExcelJSONRawFieldsUpdate(target, previous *service.SystemSettings, input service.OpenAIExcelJSONRawFieldsInput) {
+	value := adminOpenAIExcelJSONRawFieldsConfig(previous)
+	target.OpenAIExcelJSONRawFieldsSet = input.Config != nil
+	if input.Config != nil {
+		value = input.Config.Clone()
+	}
+	target.OpenAIExcelJSONRawFields = &value
+}
+
+func appendAdminOpenAIExcelJSONRawFieldsDiff(changed []string, before, after *service.SystemSettings) []string {
+	if !reflect.DeepEqual(adminOpenAIExcelJSONRawFieldsConfig(before), adminOpenAIExcelJSONRawFieldsConfig(after)) {
+		changed = append(changed, service.SettingKeyOpenAIExcelJSONRawFields)
+	}
+	return changed
+}
+
+func adminOpenAIExcelToolFilterConfig(settings *service.SystemSettings) service.OpenAIExcelToolFilterConfig {
+	if settings != nil && settings.OpenAIExcelToolFilter != nil {
+		return settings.OpenAIExcelToolFilter.Clone()
+	}
+	return service.DefaultOpenAIExcelToolFilterConfig()
+}
+
+func applyAdminOpenAIExcelToolFilterUpdate(target, previous *service.SystemSettings, input service.OpenAIExcelToolFilterInput) {
+	value := adminOpenAIExcelToolFilterConfig(previous)
+	target.OpenAIExcelToolFilterSet = input.Config != nil
+	if input.Config != nil {
+		value = input.Config.Clone()
+	}
+	target.OpenAIExcelToolFilter = &value
+}
+
+func appendAdminOpenAIExcelToolFilterDiff(changed []string, before, after *service.SystemSettings) []string {
+	if !reflect.DeepEqual(adminOpenAIExcelToolFilterConfig(before), adminOpenAIExcelToolFilterConfig(after)) {
+		changed = append(changed, service.SettingKeyOpenAIExcelToolFilter)
+	}
+	return changed
+}
+
 func cloneAdminOpenAIExcelTempUnschedulableRules(rules []service.TempUnschedulableRule) []service.TempUnschedulableRule {
 	cloned := make([]service.TempUnschedulableRule, len(rules))
 	for i, rule := range rules {

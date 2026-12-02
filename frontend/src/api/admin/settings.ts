@@ -830,6 +830,10 @@ export interface SystemSettings {
   enable_openai_stream_rectifier_adaptive: boolean;
   openai_stream_rectifier_adaptive: OpenAIStreamRectifierAdaptiveSettings;
   openai_stream_rectifier_adaptive_status?: OpenAIStreamRectifierAdaptiveStatus;
+  openai_excel_protocol_repair_enabled: boolean;
+  openai_excel_tool_transport: OpenAIExcelToolTransport;
+  openai_excel_json_raw_fields: OpenAIExcelJSONRawFields;
+  openai_excel_tool_filter: OpenAIExcelToolFilter;
   openai_excel_fast_billing_enabled: boolean;
   openai_excel_fast_billing_models: string[];
   openai_excel_free_models: string[];
@@ -989,6 +993,30 @@ export interface SystemSettings {
   allow_user_view_error_requests: boolean;
 }
 
+export type OpenAIExcelToolFilterMode = "whitelist" | "blacklist" | "off";
+
+export interface OpenAIExcelToolFilter {
+  mode: OpenAIExcelToolFilterMode;
+  names: string[];
+}
+
+export type OpenAIExcelToolProtocol = "raw" | "json" | "json_raw";
+
+export interface OpenAIExcelJSONRawFieldGroups {
+  code: string[];
+  references: string[];
+  extended_summary: string[];
+}
+
+export interface OpenAIExcelJSONRawFields extends OpenAIExcelJSONRawFieldGroups {
+  methods: Record<string, OpenAIExcelJSONRawFieldGroups>;
+}
+
+export interface OpenAIExcelToolTransport {
+  default: OpenAIExcelToolProtocol;
+  models: Record<string, OpenAIExcelToolProtocol>;
+}
+
 export interface OpenAIModelRouterBlockSettings {
   enabled: boolean;
   rules: { request_model: string; response_model: string; cooldown_minutes: number }[];
@@ -1005,6 +1033,10 @@ export interface OpenAISettings {
   enable_openai_stream_rectifier_adaptive: boolean;
   openai_stream_rectifier_adaptive: OpenAIStreamRectifierAdaptiveSettings;
   openai_stream_rectifier_adaptive_status?: OpenAIStreamRectifierAdaptiveStatus;
+  openai_excel_protocol_repair_enabled: boolean;
+  openai_excel_tool_transport: OpenAIExcelToolTransport;
+  openai_excel_json_raw_fields: OpenAIExcelJSONRawFields;
+  openai_excel_tool_filter: OpenAIExcelToolFilter;
   openai_excel_fast_billing_enabled: boolean;
   openai_excel_fast_billing_models: string[];
   openai_excel_free_models: string[];
@@ -1060,6 +1092,11 @@ export interface OpenAISettings {
   openai_warm_pool_release_inactive_startup_groups: boolean;
 }
 
+export type UpdateOpenAISettingsRequest = Partial<Omit<OpenAISettings, 'openai_web_image_model_ids' | 'openai_excel_tool_transport' | 'openai_excel_json_raw_fields' | 'openai_excel_tool_filter'>> & {
+  openai_excel_tool_transport?: OpenAIExcelToolTransport | null;
+  openai_excel_json_raw_fields?: OpenAIExcelJSONRawFields | null;
+  openai_excel_tool_filter?: OpenAIExcelToolFilter | null;
+};
 
 export type OpenAIModelListTier = "free" | "paid";
 
@@ -1083,6 +1120,10 @@ export interface SyncOpenAIModelListRequest {
 }
 
 export interface UpdateSettingsRequest {
+  openai_excel_tool_filter?: OpenAIExcelToolFilter | null;
+  openai_excel_protocol_repair_enabled?: boolean;
+  openai_excel_tool_transport?: OpenAIExcelToolTransport | null;
+  openai_excel_json_raw_fields?: OpenAIExcelJSONRawFields | null;
   openai_excel_temp_unschedulable_rules?: TempUnschedulableRule[];
   frontend_access_verification_enabled?: boolean;
   registration_enabled?: boolean;

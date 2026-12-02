@@ -85,6 +85,22 @@ type cachedGatewayForwardingSettings struct {
 var gatewayForwardingCache atomic.Value // *cachedGatewayForwardingSettings
 var gatewayForwardingSF singleflight.Group
 
+// Expire the currently published snapshot without replacing a concurrent update.
+// Keeping its Excel settings preserves the existing storage-error fallback.
+func expireGatewayForwardingSettingsCache() {
+	for {
+		cached, _ := gatewayForwardingCache.Load().(*cachedGatewayForwardingSettings)
+		if cached == nil || cached.expiresAt == 0 {
+			return
+		}
+		expired := *cached
+		expired.expiresAt = 0
+		if gatewayForwardingCache.CompareAndSwap(cached, &expired) {
+			return
+		}
+	}
+}
+
 const gatewayForwardingCacheTTL = 60 * time.Second
 const gatewayForwardingErrorTTL = 5 * time.Second
 const gatewayForwardingDBTimeout = 5 * time.Second
@@ -728,35 +744,125 @@ func (s *SettingService) getGatewayForwardingSettings(ctx context.Context) cache
 					return *cached, nil
 				}
 			}
-		}
-		dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), gatewayForwardingDBTimeout)
-		defer cancel()
-		values, err := s.settingRepo.GetMultiple(dbCtx, []string{
-			SettingKeyOpenAITTFTMode,
-			SettingKeyEnableFingerprintUnification,
-			SettingKeyEnableMetadataPassthrough,
-			SettingKeyEnableCCHSigning,
-			SettingKeyEnableClaudeOAuthSystemPromptInjection,
-			SettingKeyClaudeOAuthSystemPrompt,
-			SettingKeyClaudeOAuthSystemPromptBlocks,
-			SettingKeyEnableAnthropicCacheTTL1hInjection,
-			SettingKeyRewriteMessageCacheControl,
-			SettingKeyEnableClientDatelineNormalization,
-		})
-		if err != nil {
-			slog.Warn("failed to get gateway forwarding settings", "error", err)
-			gatewayForwardingCache.Store(&cachedGatewayForwardingSettings{
-				openAITTFTMode:                   OpenAITTFTModeSemantic,
-				fingerprintUnification:           true,
-				metadataPassthrough:              false,
-				cchSigning:                       false,
-				claudeOAuthSystemPromptInjection: true,
-				anthropicCacheTTL1hInjection:     false,
-				rewriteMessageCacheControl:       s.defaultRewriteMessageCacheControl(),
-				clientDatelineNormalization:      true,
-				expiresAt:                        time.Now().Add(gatewayForwardingErrorTTL).UnixNano(),
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), gatewayForwardingDBTimeout)
+			values, err := s.settingRepo.GetMultiple(dbCtx, []string{
+				SettingKeyOpenAITTFTMode,
+				SettingKeyOpenAIResponsesDeveloperPrefixModels,
+				SettingKeyEnableFingerprintUnification,
+				SettingKeyEnableMetadataPassthrough,
+				SettingKeyEnableCCHSigning,
+				SettingKeyEnableClaudeOAuthSystemPromptInjection,
+				SettingKeyClaudeOAuthSystemPrompt,
+				SettingKeyClaudeOAuthSystemPromptBlocks,
+				SettingKeyEnableAnthropicCacheTTL1hInjection,
+				SettingKeyRewriteMessageCacheControl,
+				SettingKeyEnableClientDatelineNormalization,
+				SettingKeyEnableOpenAIStreamRectifier,
+				SettingKeyEnableOpenAIStreamResponseHeaderRectifier,
+				SettingKeyEnableOpenAIStreamFirstTokenRectifier,
+				SettingKeyEnableOpenAIStreamRectifierAdaptive,
+				SettingKeyOpenAIStreamRectifierAdaptiveConfig,
+				SettingKeyOpenAIStreamResponseHeaderRectifierTimeouts,
+				SettingKeyOpenAIStreamFirstTokenRectifierTimeouts,
+				SettingKeyOpenAIExcelToolTransport,
+				SettingKeyOpenAIExcelJSONRawFields,
+				SettingKeyOpenAIExcelToolFilter,
+				SettingKeyOpenAIExcelProtocolRepairEnabled,
+				SettingKeyOpenAIExcelFastBillingEnabled,
+				SettingKeyOpenAIExcelFastBillingModels,
+				SettingKeyOpenAIExcelFreeModels,
+				SettingKeyOpenAIExcelPaidModels,
+				SettingKeyOpenAIExcelContextCompactThreshold,
+				SettingKeyOpenAIExcelRetryIntervals,
+				SettingKeyOpenAIExcelRetryStatusCodes,
+				SettingKeyOpenAIExcelRetrySSEErrorCodes,
+				SettingKeyOpenAIExcelTempUnschedulableRules,
+				SettingKeyOpenAIExcelBlankDeltaThreshold,
+				SettingKeyOpenAIExcelBlankDeltaAction,
+				SettingKeyOpenAIImageStreamKeepaliveEnabled,
+				SettingKeyOpenAIImageStreamKeepaliveIntervalSeconds,
+				SettingKeyOpenAILoginImageRequestCooldownSeconds,
+				SettingKeyOpenAIStickySessionNoSlotAction,
+				SettingKeyOpenAISchedulingMode,
+				SettingKeyOpenAISubscriptionPriorityResetEnabled,
+				SettingKeyOpenAISubscriptionPriorityExpiryEnabled,
+				SettingKeyOpenAIStickySessionCapacityRatio,
+				SettingKeyOpenAIStickySessionTTLSeconds,
+				SettingKeyOpenAIStickySessionRenewalSeconds,
 			})
-			return gatewayForwardingSettingsResult{openAITTFTMode: OpenAITTFTModeSemantic, fp: true, claudeOAuthSystemPromptInjection: true, rewriteMessageCacheControl: s.defaultRewriteMessageCacheControl(), clientDatelineNormalization: true}, nil
+			cancel()
+			if err != nil {
+				slog.Warn("failed to get gateway forwarding settings", "error", err)
+				fallback := defaults
+				// Keep the last Excel configuration available during storage failures.
+				if cached, ok := gatewayForwardingCache.Load().(*cachedGatewayForwardingSettings); ok && cached != nil {
+					fallback.openAIExcel = cached.openAIExcel
+				} else {
+					fallback.openAIExcel.ConfigUnavailable = true
+				}
+				fallback.expiresAt = time.Now().Add(gatewayForwardingErrorTTL).UnixNano()
+				if gatewayForwardingCache.CompareAndSwap(loaded, &fallback) {
+					return fallback, nil
+				}
+				continue
+			}
+			result := defaults
+			result.openAIExcel = parseOpenAIExcelSettings(values)
+			result.openAIResponsesDeveloperPrefixModels = parseOpenAIResponsesDeveloperPrefixModels(values[SettingKeyOpenAIResponsesDeveloperPrefixModels])
+			result.openAITTFTMode = normalizeOpenAITTFTMode(values[SettingKeyOpenAITTFTMode])
+			result.fingerprintUnification = parseBoolSettingOrDefault(values, SettingKeyEnableFingerprintUnification, result.fingerprintUnification)
+			result.metadataPassthrough = parseBoolSettingOrDefault(values, SettingKeyEnableMetadataPassthrough, result.metadataPassthrough)
+			result.cchSigning = parseBoolSettingOrDefault(values, SettingKeyEnableCCHSigning, result.cchSigning)
+			result.claudeOAuthSystemPromptInjection = parseBoolSettingOrDefault(values, SettingKeyEnableClaudeOAuthSystemPromptInjection, result.claudeOAuthSystemPromptInjection)
+			result.claudeOAuthSystemPrompt = values[SettingKeyClaudeOAuthSystemPrompt]
+			result.claudeOAuthSystemPromptBlocks = values[SettingKeyClaudeOAuthSystemPromptBlocks]
+			result.anthropicCacheTTL1hInjection = parseBoolSettingOrDefault(values, SettingKeyEnableAnthropicCacheTTL1hInjection, result.anthropicCacheTTL1hInjection)
+			result.rewriteMessageCacheControl = parseBoolSettingOrDefault(values, SettingKeyRewriteMessageCacheControl, result.rewriteMessageCacheControl)
+			result.clientDatelineNormalization = parseBoolSettingOrDefault(values, SettingKeyEnableClientDatelineNormalization, result.clientDatelineNormalization)
+			result.openAIStreamRectifier = parseBoolSettingOrDefault(values, SettingKeyEnableOpenAIStreamRectifier, result.openAIStreamRectifier)
+			result.openAIStreamResponseHeaderRectifier = parseBoolSettingOrDefault(values, SettingKeyEnableOpenAIStreamResponseHeaderRectifier, result.openAIStreamResponseHeaderRectifier)
+			result.openAIStreamFirstTokenRectifier = parseBoolSettingOrDefault(values, SettingKeyEnableOpenAIStreamFirstTokenRectifier, result.openAIStreamFirstTokenRectifier)
+			result.openAIStreamRectifierAdaptive = parseBoolSettingOrDefault(values, SettingKeyEnableOpenAIStreamRectifierAdaptive, result.openAIStreamRectifierAdaptive)
+			result.openAIStreamRectifierAdaptiveSettings = parseOpenAIStreamRectifierAdaptiveSettingsSettingOrDefault(
+				values[SettingKeyOpenAIStreamRectifierAdaptiveConfig],
+				adaptiveDefaults,
+			)
+			result.openAIStreamResponseHeaderTimeouts = parseOpenAIStreamRectifierTimeoutsSettingOrDefault(
+				values,
+				SettingKeyOpenAIStreamResponseHeaderRectifierTimeouts,
+				result.openAIStreamResponseHeaderTimeouts,
+			)
+			result.openAIStreamFirstTokenRectifierTimeouts = parseOpenAIStreamRectifierTimeoutsSettingOrDefault(
+				values,
+				SettingKeyOpenAIStreamFirstTokenRectifierTimeouts,
+				result.openAIStreamFirstTokenRectifierTimeouts,
+			)
+			result.openAIImageStreamKeepaliveEnabled = parseBoolSettingOrDefault(values, SettingKeyOpenAIImageStreamKeepaliveEnabled, result.openAIImageStreamKeepaliveEnabled)
+			result.openAIImageStreamKeepaliveInterval = NormalizeOpenAIImageStreamKeepaliveIntervalSeconds(parseIntSettingOrDefault(values, SettingKeyOpenAIImageStreamKeepaliveIntervalSeconds, result.openAIImageStreamKeepaliveInterval))
+			result.openAILoginImageRequestCooldownSeconds = NormalizeOpenAILoginImageRequestCooldownSeconds(parseIntSettingOrDefault(values, SettingKeyOpenAILoginImageRequestCooldownSeconds, result.openAILoginImageRequestCooldownSeconds))
+			result.openAIStickySessionNoSlotAction = parseOpenAIStickySessionNoSlotActionSettingOrDefault(values, result.openAIStickySessionNoSlotAction)
+			sessionSettings := DefaultOpenAISessionSchedulingSettings()
+			sessionSettings.SubscriptionPriorityResetEnabled = parseBoolSettingOrDefault(values, SettingKeyOpenAISubscriptionPriorityResetEnabled, true)
+			sessionSettings.SubscriptionPriorityExpiryEnabled = parseBoolSettingOrDefault(values, SettingKeyOpenAISubscriptionPriorityExpiryEnabled, true)
+			sessionSettings.Mode = values[SettingKeyOpenAISchedulingMode]
+			if sessionSettings.Mode == "" {
+				sessionSettings.Mode = OpenAISchedulingDefault
+			}
+			sessionSettings.CapacityRatio = parseFloatSettingOrDefault(values, SettingKeyOpenAIStickySessionCapacityRatio, sessionSettings.CapacityRatio)
+			sessionSettings.TTLSeconds = parseIntSettingOrDefault(values, SettingKeyOpenAIStickySessionTTLSeconds, sessionSettings.TTLSeconds)
+			sessionSettings.RenewalSeconds = parseIntSettingOrDefault(values, SettingKeyOpenAIStickySessionRenewalSeconds, sessionSettings.RenewalSeconds)
+			if err := sessionSettings.Validate(); err == nil {
+				result.openAISessionScheduling = sessionSettings
+			}
+			result.expiresAt = time.Now().Add(gatewayForwardingCacheTTL).UnixNano()
+			if gatewayForwardingCache.CompareAndSwap(loaded, &result) {
+				return result, nil
+			}
+			// A write or a fresher read won the race. Re-read rather than publish the
+			// pre-write values after the cache has been invalidated.
 		}
 	})
 	if result, ok := val.(cachedGatewayForwardingSettings); ok {

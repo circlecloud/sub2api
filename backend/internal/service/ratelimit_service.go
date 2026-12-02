@@ -3112,7 +3112,11 @@ func (s *RateLimitService) triggerTempUnschedulable(ctx context.Context, account
 	now := time.Now()
 	until := now.Add(time.Duration(rule.DurationMinutes) * time.Minute)
 	modelKey := firstRequestedModel(requestedModel)
+	localExcelRule := isExcelLocalTempRuleHit(ctx, account, statusCode, ruleIndex)
 	modelScoped := tempUnschedHitUsesModelScope(account, rule, modelKey, statusCode, responseBody)
+	if localExcelRule || conditionRun(ctx) != nil {
+		modelScoped = tempUnschedRuleUsesModelScope(rule, modelKey, statusCode)
+	}
 
 	state := &TempUnschedState{
 		UntilUnix:       until.Unix(),
@@ -3126,6 +3130,9 @@ func (s *RateLimitService) triggerTempUnschedulable(ctx context.Context, account
 	if modelScoped {
 		state.Scope = TempUnschedScopeModel
 		state.Model = modelKey
+	}
+	if localExcelRule {
+		state.Source = excelLocalTempRuleSource
 	}
 
 	reason := ""
@@ -3163,7 +3170,7 @@ func (s *RateLimitService) triggerTempUnschedulable(ctx context.Context, account
 	}
 	if err := s.accountRepo.SetTempUnschedulable(ctx, account.ID, until, reason); err != nil {
 		slog.Warn("temp_unsched_set_failed", "account_id", account.ID, "error", err)
-		return false
+		return localExcelRule
 	}
 
 	if s.tempUnschedCache != nil {

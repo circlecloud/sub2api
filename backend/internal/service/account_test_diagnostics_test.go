@@ -276,6 +276,132 @@ func TestAccountTestDiagnosticsCredentialSpellings(t *testing.T) {
 	require.JSONEq(t, `{"message":"denied [REDACTED]","custom":"TAIL"}`, got)
 }
 
+func TestAccountTestDiagnosticsUnknownPasswordAndTokenSSE(t *testing.T) {
+	const jsonSecret = "unknown-json-credential-sentinel"
+	const assignmentSecret = "unknown-assignment-credential-sentinel"
+	for _, field := range []string{"password", "passwd", "pwd", "token", "PASSWORD", "Token"} {
+		for _, truncated := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/truncated=%t", field, truncated), func(t *testing.T) {
+				message := fmt.Sprintf("tokens quota %s=%s; retry-after-ms=2", field, assignmentSecret)
+				raw := "event: error\ndata: " + fmt.Sprintf(`{"type":"tokens","code":"rate_limit_exceeded","headers":{"retry-after-ms":"2","x-ratelimit-limit-tokens":"120000"},"tokens":42,"message":%q,%q:%q}`, message, field, jsonSecret) + "\n\n"
+				limit := int64(4096)
+				if truncated {
+					limit = int64(strings.Index(raw, jsonSecret) + len(jsonSecret) - 5)
+				}
+				c, d := diagnosticTestContext(limit)
+				response, err := observeAccountTestExchange(c.Request, func() (*http.Response, error) {
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(raw))}, nil
+				})
+				require.NoError(t, err)
+				_, err = io.ReadAll(response.Body)
+				require.NoError(t, err)
+				require.NoError(t, response.Body.Close())
+				require.Empty(t, d.secrets, "these upstream credentials are not registered request secrets")
+				captured := raw[:min(int64(len(raw)), limit)]
+				title := "Stream read error: generic"
+				if truncated {
+					title = "Stream read error: rate_limit_exceeded " + message + " " + captured
+				}
+				event := withAccountTestDiagnostics(c, TestEvent{Type: "error", Error: title, Text: message + " " + captured})
+				require.Equal(t, http.StatusOK, event.UpstreamStatusCode)
+				require.NotNil(t, event.ErrorResponseBody)
+				require.Equal(t, truncated, event.ErrorResponseBodyTruncated)
+				for _, output := range []string{event.Error, event.Text, *event.ErrorResponseBody} {
+					require.NotContains(t, output, "unknown-json-credential")
+					require.NotContains(t, output, "unknown-assignment-credential")
+					require.Contains(t, output, "rate_limit_exceeded")
+					require.Contains(t, output, "tokens")
+					require.Contains(t, output, "[REDACTED]")
+				}
+				for _, output := range []string{event.Text, *event.ErrorResponseBody} {
+					require.Contains(t, output, `"type":"tokens"`)
+					require.Contains(t, output, `"tokens":42`)
+					require.Contains(t, output, `"retry-after-ms":"2"`)
+					require.Contains(t, output, `"x-ratelimit-limit-tokens":"120000"`)
+				}
+				require.Contains(t, event.Error, "retry-after-ms=2")
+			})
+		}
+	}
+}
+
+func TestAccountTestDiagnosticsQuotedAssignmentsSSE(t *testing.T) {
+	const secret = "fixture-quoted-secret-sentinel"
+	for _, tc := range []struct {
+		name, field, open, close, value string
+	}{
+		{name: "single", field: "password", open: "'", close: "'", value: secret + " with spaces"},
+		{name: "double", field: "token", open: `"`, close: `"`, value: secret + " with spaces"},
+		{name: "escaped_double", field: "passwd", open: `\"`, close: `\"`, value: secret + " with spaces"},
+		{name: "single_escaped_quote", field: "pwd", open: "'", close: "'", value: secret + `\'fixture-quote-tail`},
+		{name: "double_escaped_quote", field: "password", open: `"`, close: `"`, value: secret + `\"fixture-quote-tail`},
+		{name: "escaped_double_escaped_quote", field: "token", open: `\"`, close: `\"`, value: secret + `\\\"fixture-quote-tail`},
+	} {
+		for _, mode := range []string{"complete", "unterminated_assignment", "truncated_value", "truncated_quote_escape"} {
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				message := "tokens quota retry-after-ms=2 " + tc.field + "=" + tc.open + tc.value
+				if mode == "unterminated_assignment" {
+					message += "\nafter=keep-diagnostic tokens=42"
+				} else {
+					message += tc.close + "; after=keep-diagnostic tokens=42"
+				}
+				encodedMessage, err := json.Marshal(message)
+				require.NoError(t, err)
+				raw := "event: error\ndata: " + `{"type":"tokens","code":"rate_limit_exceeded","headers":{"retry-after-ms":"2","x-ratelimit-limit-tokens":"120000"},"tokens":42,"message":` + string(encodedMessage) + `,"tail":"keep-diagnostic"}` + "\n\n"
+				limit := int64(4096)
+				truncated := strings.HasPrefix(mode, "truncated_")
+				if mode == "truncated_value" {
+					limit = int64(strings.Index(raw, secret) + len(secret) - 3)
+				} else if mode == "truncated_quote_escape" {
+					encodedValue, err := json.Marshal(tc.value)
+					require.NoError(t, err)
+					value := string(encodedValue[1 : len(encodedValue)-1])
+					limit = int64(strings.Index(raw, value) + len(value) + 1)
+				}
+				c, d := diagnosticTestContext(limit)
+				response, err := observeAccountTestExchange(c.Request, func() (*http.Response, error) {
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(raw))}, nil
+				})
+				require.NoError(t, err)
+				_, err = io.ReadAll(response.Body)
+				require.NoError(t, err)
+				require.NoError(t, response.Body.Close())
+				require.Empty(t, d.secrets)
+				title := "Stream read error: generic"
+				if truncated {
+					title = "Stream read error: rate_limit_exceeded retry-after-ms=2 " + raw[:limit]
+				}
+				event := withAccountTestDiagnostics(c, TestEvent{Type: "error", Code: "request_failed", Error: title, Text: "rate_limit_exceeded " + message})
+				require.Equal(t, "request_failed", event.Code)
+				require.Equal(t, http.StatusOK, event.UpstreamStatusCode)
+				require.NotNil(t, event.ErrorResponseBody)
+				require.Equal(t, truncated, event.ErrorResponseBodyTruncated)
+				for _, output := range []string{event.Error, event.Text, *event.ErrorResponseBody} {
+					require.NotContains(t, output, "fixture-quoted-secret")
+					require.NotContains(t, output, "fixture-quote-tail")
+					require.Contains(t, output, "[REDACTED]")
+					require.Contains(t, output, "rate_limit_exceeded")
+					require.Contains(t, output, "tokens")
+					require.Contains(t, output, "retry-after-ms")
+				}
+				require.Contains(t, event.Text, "after=keep-diagnostic")
+				if !truncated {
+					require.Contains(t, event.Error, "after=keep-diagnostic")
+					payload := strings.TrimSuffix(strings.TrimPrefix(*event.ErrorResponseBody, "event: error\ndata: "), "\n\n")
+					var decoded map[string]any
+					require.NoError(t, json.Unmarshal([]byte(payload), &decoded))
+					require.Equal(t, "rate_limit_exceeded", decoded["code"])
+					require.Equal(t, "tokens", decoded["type"])
+					require.Equal(t, float64(42), decoded["tokens"])
+					require.Equal(t, "keep-diagnostic", decoded["tail"])
+					require.Equal(t, map[string]any{"retry-after-ms": "2", "x-ratelimit-limit-tokens": "120000"}, decoded["headers"])
+					require.Contains(t, decoded["message"], "after=keep-diagnostic")
+				}
+			})
+		}
+	}
+}
+
 func TestAccountTestDiagnosticsProtocols(t *testing.T) {
 	protocols := []struct {
 		name string
@@ -370,6 +496,51 @@ func TestAccountTestDiagnosticsTruncatedCredentialHTTPError(t *testing.T) {
 	require.Equal(t, "denied [REDACTED]", *failure.ErrorResponseBody)
 	require.Equal(t, err.Error(), failure.Error)
 	require.NotContains(t, sanitizeAccountTestLog(c, "API returned 401: "+raw[:20]), "private-")
+}
+
+func TestAccountTestDiagnosticsNestedHTTPRejectionAndReset(t *testing.T) {
+	c, d := diagnosticTestContext(4096)
+	c.Request.Header.Set("Authorization", "Bearer nested-request-secret")
+	for _, status := range []int{422, 401} {
+		raw := fmt.Sprintf(`{"error":{"code":"fixture_rejected","message":"nested-request-secret denied"},"status":%d,"vendor":{"retry":"retained"}}`, status)
+		var inner *accountTestDiagnosticBody
+		resp, err := observeAccountTestExchange(c.Request, func() (*http.Response, error) {
+			response, err := observeAccountTestExchange(c.Request.Clone(c.Request.Context()), func() (*http.Response, error) {
+				return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(raw))}, nil
+			})
+			require.NoError(t, err)
+			inner = d.current
+			body, err := io.ReadAll(response.Body)
+			require.NoError(t, err)
+			require.Equal(t, raw, string(body))
+			require.NoError(t, response.Body.Close())
+			return nil, errors.New("safe bridge rejection")
+		})
+		require.Error(t, err)
+		require.Nil(t, resp)
+		require.Same(t, inner, d.current, "a consumed inner HTTP response is authoritative for this send")
+		event := withAccountTestDiagnostics(c, TestEvent{Type: "error", Error: "safe bridge rejection"})
+		require.True(t, *event.UpstreamResponseReceived)
+		require.Equal(t, status, event.UpstreamStatusCode)
+		require.Equal(t, strings.ReplaceAll(raw, "nested-request-secret", "[REDACTED]"), *event.ErrorResponseBody)
+		require.False(t, event.ErrorResponseBodyTruncated)
+	}
+
+	_, err := observeAccountTestExchange(c.Request, func() (*http.Response, error) { return nil, errors.New("new transport failure") })
+	require.Error(t, err)
+	event := withAccountTestDiagnostics(c, TestEvent{Type: "error", Error: "new transport failure"})
+	require.False(t, *event.UpstreamResponseReceived)
+	require.Zero(t, event.UpstreamStatusCode)
+	require.Nil(t, event.ErrorResponseBody)
+
+	response, err := observeAccountTestExchange(c.Request, func() (*http.Response, error) {
+		return &http.Response{StatusCode: 503, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"error":{"message":"new attempt"}}`))}, nil
+	})
+	require.NoError(t, err)
+	require.NoError(t, response.Body.Close())
+	event = withAccountTestDiagnostics(c, TestEvent{Type: "error"})
+	require.Equal(t, 503, event.UpstreamStatusCode)
+	require.Equal(t, `{"error":{"message":"new attempt"}}`, *event.ErrorResponseBody)
 }
 
 func TestAccountTestDiagnosticsTransportError(t *testing.T) {

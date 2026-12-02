@@ -125,6 +125,10 @@ func writeResponsesFailedSSEWithDetails(c *gin.Context, errType, code, message, 
 	if errType == service.ModelRouterBlockedErrorType && code == service.ModelRouterBlockedErrorCode {
 		errorType = errType
 	}
+	if c.GetBool(excelImageSafetyViolationOutputKey) {
+		errorType = "image_generation_user_error"
+		code = "content_policy_violation"
+	}
 	retryable, _ := metadata["retryable"].(bool)
 	payload, err := json.Marshal(responsesFailedEvent{
 		Type:      "response.failed",

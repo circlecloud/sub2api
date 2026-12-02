@@ -40,6 +40,27 @@ func (s *excelStreamState) snapshot() (string, map[string]any, map[string]any, e
 	return s.terminal, cloneExcelObject(s.response), cloneExcelObject(s.usage), s.err
 }
 
+type excelStreamBody struct {
+	*io.PipeReader
+	sourceMu               sync.Mutex
+	source                 io.ReadCloser
+	cancel                 context.CancelFunc
+	done                   chan struct{}
+	state                  *excelStreamState
+	retryWait              *excelRetryWaitState
+	readBytes              atomic.Int64
+	terminalEnd            atomic.Int64
+	replayMu               sync.Mutex
+	replayFinish           func(bool)
+	deliveryDecided        bool
+	deliveryOK             bool
+	bufferedProtocolRepair bool
+}
+
+func excelBufferedProtocolRepairBody(source io.ReadCloser) bool {
+	body, ok := source.(*excelStreamBody)
+	return ok && body.bufferedProtocolRepair
+}
 
 // Synchronize terminal state before handing its last bytes to a compatibility
 // handler. Reading is not client delivery and never commits replay.
@@ -95,12 +116,21 @@ func (b *excelStreamBody) Close() error {
 }
 
 
+type excelStreamExtension struct {
+	event     map[string]any
+	eventName string
+}
+
 func excelNativeSearchEvent(name string) bool {
 	switch name {
 	case "response.web_search_call.in_progress", "response.web_search_call.searching", "response.web_search_call.completed":
 		return true
 	}
 	return false
+}
+
+func excelLegalSSEEvent(name string) bool {
+	return excelKnownSSEEvent(name) || excelOrdinaryExtensionEvent(name)
 }
 
 func excelKnownSSEEvent(name string) bool {
@@ -176,6 +206,104 @@ func readExcelSSEFrames(ctx context.Context, source io.Reader, frames chan<- exc
 	}
 }
 
+// Private classifier input; public projections are applied only at delivery.
+func excelStreamFailureDetail(payload map[string]any) map[string]any {
+	root := payload
+	if response, ok := payload["response"].(map[string]any); ok {
+		root = response
+	}
+	if detail, ok := root["error"].(map[string]any); ok {
+		return cloneExcelObject(detail)
+	}
+	if detail, ok := payload["error"].(map[string]any); ok {
+		return cloneExcelObject(detail)
+	}
+	flatError := payload["type"] == "error"
+	for _, source := range []map[string]any{root, payload} {
+		for _, key := range []string{"code", "message", "error_type"} {
+			if _, exists := source[key]; exists {
+				flatError = true
+			}
+		}
+	}
+	if !flatError {
+		return map[string]any{}
+	}
+	detail := map[string]any{}
+	for _, key := range []string{"code", "message", "param", "reason", "reason_code", "metadata", "details", "status_code", "plan_type", "resets_at", "resets_in_seconds"} {
+		if value, exists := root[key]; exists {
+			detail[key] = value
+		} else if value, exists := payload[key]; exists {
+			detail[key] = value
+		}
+	}
+	kind, _ := root["type"].(string)
+	if kind == "error" || strings.HasPrefix(kind, "response.") || kind == "" {
+		kind, _ = payload["error_type"].(string)
+	}
+	if kind != "" {
+		detail["type"] = kind
+	}
+	return detail
+}
+
+// Normalize a bare limit error once for the terminal-only HTTP status classifier.
+// Retry permission still comes only from the original response envelope.
+func excelSSEErrorFailureEvent(event, started map[string]any) map[string]any {
+	normalized := cloneExcelObject(event)
+	response := cloneExcelObject(started)
+	if response == nil {
+		response = map[string]any{}
+	}
+	delete(response, "usage")
+	delete(response, "retryable")
+	upstream, _ := event["response"].(map[string]any)
+	for key, value := range cloneExcelObject(upstream) {
+		response[key] = value
+	}
+	detail := excelStreamFailureDetail(event)
+	if _, exists := detail["status_code"]; !exists {
+		if status, exists := upstream["status_code"]; exists {
+			detail["status_code"] = status
+		} else if status, exists := event["status_code"]; exists {
+			detail["status_code"] = status
+		}
+	}
+	response["status"], response["output"], response["error"] = "failed", []any{}, detail
+	if retryable, known := excelResponseRetryable(event); known {
+		response["retryable"] = retryable
+	} else {
+		delete(response, "retryable")
+	}
+	normalized["type"], normalized["response"] = "response.failed", response
+	delete(normalized, "retryable")
+	return normalized
+}
+
+// Bare errors may finish an attempt early only when the configured SSE policy
+// matches. A retryable hint alone keeps the ordinary terminal-first behavior.
+func excelImmediateSSEErrorRetry(event map[string]any, settings OpenAIExcelSettings) bool {
+	if event["type"] != "error" || len(settings.RetryIntervals) == 0 || excelQuotaExhausted(event) {
+		return false
+	}
+	retryable, known := excelResponseRetryable(event)
+	if known && !retryable {
+		return false
+	}
+	if _, matched := excelRetrySSEHeaders(event, settings.RetrySSEErrorCodes); !matched {
+		return false
+	}
+	normalized := excelSSEErrorFailureEvent(event, nil)
+	_, matched := excelRetrySSEHeaders(normalized, settings.RetrySSEErrorCodes)
+	payload, _ := json.Marshal(normalized)
+	if status, explicit := openAIExplicitStreamFailureStatus(payload); explicit {
+		matched = excelRetryHTTPStatus(status, settings.RetryStatusCodes)
+	}
+	if known {
+		matched = retryable
+	}
+	return matched
+}
 
 func newExcelStreamBodyWithOptions(ctx context.Context, source io.ReadCloser, catalog excelToolCatalog, scope string, keepalive time.Duration, requireTruncationUsage bool, opts excelToolOptions) *excelStreamBody {
 	if opts.redaction == nil {
@@ -1702,6 +1830,145 @@ func newExcelStreamBodyWithOptions(ctx context.Context, source io.ReadCloser, ca
 	return body
 }
 
+// Only independently closed JSON code can recover an unfinished references
+// container. The original observed stages remain separate from this candidate.
+func (p *excelToolPreviews) jsonBlankCompletion(index int) (map[string]any, error) {
+	s := p.states[index]
+	if p.opts.Protocol != ExcelToolProtocolJSON || s == nil || s.parser == nil || s.calls[0] == nil || !excelToolDeclared(s.names[0], p.catalog) {
+		return nil, excelToolError("incomplete_tool_call")
+	}
+	parser := s.parser
+	if parser.failed || !parser.codeString || !parser.rawCodeClosed || parser.inner == nil || !parser.inner.complete || parser.inner.invalid || parser.outer.invalid {
+		return nil, excelToolError("incomplete_tool_call")
+	}
+	values := cloneExcelObject(parser.outerValues)
+	values["code"] = parser.code.String()
+	if !parser.outer.complete {
+		for _, key := range []string{"summary", "extended_summary", "code", "destructive"} {
+			if _, exists := values[key]; !exists {
+				return nil, excelToolError("incomplete_tool_call")
+			}
+		}
+		if _, ok := values["destructive"].(bool); !ok || len(parser.outer.stack) == 0 {
+			return nil, excelToolError("incomplete_tool_call")
+		}
+		root := parser.outer.stack[0]
+		if root.kind != '{' || len(root.path) != 0 || root.key != "references" || len(root.seen) != 5 || !root.seen["references"] {
+			return nil, excelToolError("incomplete_tool_call")
+		}
+		for _, key := range []string{"summary", "extended_summary", "code", "destructive"} {
+			if !root.seen[key] {
+				return nil, excelToolError("incomplete_tool_call")
+			}
+		}
+		if len(parser.outer.stack) == 1 {
+			if parser.outer.mode != 0 || root.state != 'v' && root.state != ',' {
+				return nil, excelToolError("incomplete_tool_call")
+			}
+		} else {
+			if parser.outer.stack[1].kind != '[' {
+				return nil, excelToolError("incomplete_tool_call")
+			}
+			for _, frame := range parser.outer.stack[1:] {
+				if len(frame.path) == 0 || frame.path[0] != "references" {
+					return nil, excelToolError("incomplete_tool_call")
+				}
+			}
+		}
+		for key := range values {
+			if key != "summary" && key != "extended_summary" && key != "code" && key != "destructive" && key != "references" {
+				return nil, excelToolError("incomplete_tool_call")
+			}
+		}
+		values["references"] = []any{}
+	}
+	encoded, err := json.Marshal(values)
+	if err != nil {
+		return nil, err
+	}
+	candidate := cloneExcelObject(s.native)
+	candidate["arguments"], candidate["status"] = string(encoded), "completed"
+	calls, _, err := decodeExcelToolBatch(candidate, p.catalog, p.opts)
+	if err != nil || len(calls) != 1 {
+		return nil, excelToolError("incomplete_tool_call")
+	}
+	field, _ := excelCallField(calls[0])
+	if calls[0][field] != s.calls[0].text.String() {
+		return nil, excelToolError("streamed_arguments_mismatch")
+	}
+	return candidate, nil
+}
+
+// Extension names alone do not authorize executable payloads. Check nested
+// typed items as well, while leaving ordinary names and text untouched.
+func excelExtensionHasToolData(value any) bool {
+	switch value := value.(type) {
+	case map[string]any:
+		typ, _ := value["type"].(string)
+		if strings.HasSuffix(typ, "_call") || strings.HasSuffix(typ, "_call_output") || (typ == "function" || typ == "custom") && value["name"] != nil {
+			return true
+		}
+		for key, child := range value {
+			key = strings.ReplaceAll(strings.ReplaceAll(strings.ToLower(key), "_", ""), "-", "")
+			switch key {
+			case "arguments", "input", "callid", "response", "tools", "tool", "toolname", "toolid", "toolcallid", "toolarguments", "toolinput", "toolcalls", "tooloutput", "toolresult", "toolnamespace", "toolschema", "toolparameters",
+				"function", "functioncall", "functionname", "functionid", "functionarguments", "functioninput", "functioncallarguments", "customtoolcall", "customtoolcallinput":
+				return true
+			}
+			if excelExtensionHasToolData(child) {
+				return true
+			}
+		}
+	case []any:
+		for _, child := range value {
+			if excelExtensionHasToolData(child) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Resolve extension ownership against the complete native output, never arrival
+// order. Unknown owners cannot authorize data on a successful response.
+func excelStreamExtensionIndex(event map[string]any, output []any) (int, error) {
+	index := -1
+	if value, exists := event["output_index"]; exists {
+		n, ok := excelNumericValue(value)
+		if !ok || n < 0 || math.Trunc(n) != n || n >= float64(len(output)) {
+			return 0, excelToolError("streamed_identity_mismatch")
+		}
+		index = int(n)
+	}
+	id, _ := event["item_id"].(string)
+	if item, ok := event["item"].(map[string]any); ok {
+		itemID, _ := item["id"].(string)
+		if id != "" && id != itemID {
+			return 0, excelToolError("streamed_identity_mismatch")
+		}
+		id = itemID
+	}
+	if index < 0 && id != "" {
+		for i, value := range output {
+			item, _ := value.(map[string]any)
+			if item["id"] == id {
+				if index >= 0 {
+					return 0, excelToolError("duplicate_call_identity")
+				}
+				index = i
+			}
+		}
+	}
+	if index < 0 || index >= len(output) {
+		return 0, excelToolError("invalid_native_identity")
+	}
+	item, ok := output[index].(map[string]any)
+	if !ok || id != "" && item["id"] != id {
+		return 0, excelToolError("streamed_identity_mismatch")
+	}
+	return index, nil
+}
+
 // Identity and argument previews are independent of completion. Selected
 // transport completions require a validated successful turn; delivery commits replay.
 type excelToolPreview struct {
@@ -1712,6 +1979,12 @@ type excelToolPreview struct {
 	done      bool
 	validated map[string]any
 }
+type excelNativeCustomPreview struct {
+	events    []map[string]any
+	inputDone bool
+	itemDone  map[string]any
+}
+
 type excelToolPreviewState struct {
 	custom     *excelNativeCustomPreview
 	markerName string
@@ -1729,11 +2002,153 @@ type excelToolPreviewState struct {
 	calls      map[int]*excelToolPreview
 	validated  map[int]map[string]any
 }
+type excelToolPreviews struct {
+	terminalValidated bool
+	catalog           excelToolCatalog
+	opts              excelToolOptions
+	states            map[int]*excelToolPreviewState
+	seen              map[int]bool
+	closed            map[int]bool
+	err               error
+}
 
 func newExcelToolPreviews(catalog excelToolCatalog, opts excelToolOptions) *excelToolPreviews {
 	opts.jsonRawBindings = excelJSONRawCloneBindings(opts.jsonRawBindings)
 	return &excelToolPreviews{catalog: catalog, opts: opts, states: map[int]*excelToolPreviewState{}, seen: map[int]bool{}, closed: map[int]bool{}}
 }
+
+// Native custom phases share preview indexing and replay reconciliation, but their
+// business payloads are never reconstructed by the wrapped-transport codec.
+func (p *excelToolPreviews) observeNativeCustom(index int, event map[string]any) error {
+	typ, _ := event["type"].(string)
+	item, _ := event["item"].(map[string]any)
+	s := p.states[index]
+	if typ == "response.output_item.added" {
+		if s != nil {
+			return excelToolError("duplicate_tool_stage")
+		}
+		if p.opts.toolsDisabled || !excelToolOutputAllowed(item, p.catalog, p.opts) {
+			return excelToolError("catalog_mismatch")
+		}
+		name, _, err := excelResolveNativeCustomTool(item, p.catalog, p.opts)
+		if err != nil {
+			return err
+		}
+		if err := excelValidateNativeCustomIdentity(item, true); err != nil {
+			return err
+		}
+		if item["status"] != "in_progress" || item["input"] != "" {
+			return excelToolError("streamed_arguments_mismatch")
+		}
+		if !p.opts.parallel && len(p.states) != 0 {
+			return excelToolError("multiple_calls")
+		}
+		if err := p.checkIdentity(index, item); err != nil {
+			return err
+		}
+		s = &excelToolPreviewState{custom: &excelNativeCustomPreview{}, direct: true, native: cloneExcelObject(item), width: 1, names: map[int]string{0: name}, calls: map[int]*excelToolPreview{0: {item: cloneExcelObject(item), index: index}}, validated: map[int]map[string]any{}}
+		p.states[index], p.seen[index] = s, true
+	} else if s == nil || s.custom == nil || s.custom.itemDone != nil {
+		return excelToolError("incomplete_tool_call")
+	}
+	if s.custom == nil {
+		return excelToolError("call_type_mismatch")
+	}
+	if value, exists := event["item_id"]; exists && !excelNativeIdentityEqual(value, s.native["id"]) {
+		return excelToolError("streamed_identity_mismatch")
+	}
+	for _, key := range []string{"name", "namespace", "call_id"} {
+		if value, exists := event[key]; exists && !excelNativeIdentityEqual(value, s.native[key]) {
+			return excelToolError("streamed_identity_mismatch")
+		}
+	}
+	if item != nil {
+		for _, key := range []string{"id", "call_id", "name", "namespace", "type"} {
+			if !excelNativeIdentityEqual(item[key], s.native[key]) {
+				return excelToolError("streamed_identity_mismatch")
+			}
+		}
+	}
+	switch typ {
+	case "response.output_item.added":
+	case "response.custom_tool_call_input.delta", "response.custom_tool_call_input.done":
+		if _, exists := event["item_id"]; !exists {
+			return excelToolError("invalid_native_identity")
+		}
+		if s.custom.inputDone {
+			return excelToolError("duplicate_tool_stage")
+		}
+		if typ == "response.custom_tool_call_input.delta" {
+			text, ok := event["delta"].(string)
+			if !ok {
+				return excelToolError("custom_input_type")
+			}
+			if len(text) > excelToolClientMaxBytes-s.raw.Len() {
+				return excelToolError("client_arguments_size_limit")
+			}
+			s.raw.WriteString(text)
+		} else {
+			text, ok := event["input"].(string)
+			if !ok || text != s.raw.String() {
+				return excelToolError("streamed_arguments_mismatch")
+			}
+			s.custom.inputDone = true
+		}
+	case "response.output_item.done":
+		if !s.custom.inputDone || item["status"] != "completed" || item["input"] != s.raw.String() {
+			return excelToolError("streamed_arguments_mismatch")
+		}
+		call, err := decodeExcelToolMember(item, nil, p.catalog, p.opts, 0, false)
+		if err != nil {
+			return err
+		}
+		s.custom.itemDone, s.validated[0] = call, call
+	default:
+		return excelToolError("call_type_mismatch")
+	}
+	s.custom.events = append(s.custom.events, cloneExcelObject(event))
+	return nil
+}
+
+func (p *excelToolPreviews) checkIdentity(index int, item map[string]any) error {
+	for prior, state := range p.states {
+		if prior == index {
+			continue
+		}
+		candidates := []map[string]any{state.native}
+		for _, preview := range state.calls {
+			candidates = append(candidates, preview.item)
+		}
+		for _, candidate := range candidates {
+			for _, key := range []string{"id", "call_id"} {
+				if value, ok := item[key].(string); ok && value != "" && candidate[key] == value {
+					return excelToolError("duplicate_call_identity")
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (p *excelToolPreviews) validateNativeCustomTerminal(output []any) error {
+	for index, state := range p.states {
+		if state.custom == nil {
+			continue
+		}
+		if index >= len(output) || state.custom.itemDone == nil || !state.custom.inputDone || !excelJSONEqual(state.custom.itemDone, output[index]) {
+			return excelToolError("incomplete_tool_call")
+		}
+	}
+	for _, value := range output {
+		if item, ok := value.(map[string]any); ok && item["type"] == "custom_tool_call" {
+			if err := excelValidateNativeCustomIdentity(item, true); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (p *excelToolPreviews) observe(index int, item map[string]any, fragment string, snapshot *string, done bool) (resultErr error) {
 	previous := p.err
 	if p.opts.dashboard.ctx != nil {

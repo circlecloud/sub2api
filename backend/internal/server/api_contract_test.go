@@ -1450,6 +1450,14 @@ func TestAPIContracts(t *testing.T) {
 					"openai_excel_free_models": ["gpt-5.6-luna", "gpt-6-luna"],
 					"openai_excel_paid_models": ["gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-6-astra", "gpt-6-luna", "gpt-6-sol", "gpt-6.1-sol"],
 					"openai_excel_context_compact_threshold": 918000,
+					"openai_excel_protocol_repair_enabled": false,
+					"openai_excel_tool_transport": {"default": "raw", "models": {}},
+					"openai_excel_json_raw_fields": {
+						"code": ["code", "content", "command", "cmd", "query", "pattern"],
+						"references": [],
+						"extended_summary": ["explanation", "description", "path", "cwd", "workdir"],
+						"methods": {}
+					},
 					"openai_excel_fast_billing_enabled": false,
 					"openai_excel_fast_billing_models": [],
 					"openai_excel_retry_intervals": [],
@@ -1886,6 +1894,14 @@ func TestAPIContracts(t *testing.T) {
 					"openai_excel_free_models": ["gpt-5.6-luna", "gpt-6-luna"],
 					"openai_excel_paid_models": ["gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-6-astra", "gpt-6-luna", "gpt-6-sol", "gpt-6.1-sol"],
 					"openai_excel_context_compact_threshold": 918000,
+					"openai_excel_protocol_repair_enabled": false,
+					"openai_excel_tool_transport": {"default": "raw", "models": {}},
+					"openai_excel_json_raw_fields": {
+						"code": ["code", "content", "command", "cmd", "query", "pattern"],
+						"references": [],
+						"extended_summary": ["explanation", "description", "path", "cwd", "workdir"],
+						"methods": {}
+					},
 					"openai_excel_fast_billing_enabled": false,
 					"openai_excel_fast_billing_models": [],
 					"openai_excel_retry_intervals": [],

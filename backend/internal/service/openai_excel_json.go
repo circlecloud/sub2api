@@ -580,7 +580,47 @@ type excelToolParseError struct {
 func (e excelToolParseError) Error() string { return e.err.Error() }
 func (e excelToolParseError) Unwrap() error { return e.err }
 
+type excelTransportParser struct {
+	rawFields            []string
+	jsonRaw              bool
+	wireBytes            int
+	rawNonce             string
+	rawPending           string
+	rawFieldIndex        int
+	rawCodeClosed        bool
+	outer, inner         *excelJSONTokens
+	mode                 excelTransportMode
+	outerValues          map[string]any
+	code                 strings.Builder
+	codeString           bool
+	rawStarted           bool
+	rawPublished         int
+	clientBytes          int
+	rawPreview           strings.Builder
+	names                map[int]string
+	arguments            map[excelArgumentKey][]string
+	events               []excelTransportEvent
+	failed               bool
+	jsonRawSlots         map[int]*excelJSONRawStreamSlot
+	jsonRawSlot          int
+	jsonRawMetadata      map[string]any
+	jsonRawMetadataKnown bool
+	jsonRawPreview       bool
+	readDashboardPayload func() string
+}
 
+// member_done is a complete syntactic envelope, not catalog authorization.
+// The owner must validate it before publishing a tool completion.
+type excelTransportEvent struct {
+	kind        string
+	member      int
+	field       string
+	text        string
+	envelope    map[string]any
+	rawEnvelope *excelRawToolEnvelope
+	width       int
+	err         error
+}
 
 func (p *excelTransportParser) drainEvents() []excelTransportEvent {
 	events := p.events
@@ -588,6 +628,14 @@ func (p *excelTransportParser) drainEvents() []excelTransportEvent {
 	return events
 }
 
+func (p *excelTransportParser) feed(text string) {
+	p.wireBytes += len(text)
+	if p.wireBytes > excelToolOuterMaxBytes {
+		p.fail(excelToolError("response_size_limit"))
+		return
+	}
+	p.outer.feed(text)
+}
 
 func (p *excelTransportParser) finish() {
 	if p.inner.mode == 'n' && !p.inner.invalid {
@@ -608,4 +656,36 @@ func (p *excelTransportParser) fail(err error) {
 	}
 }
 
+func (p *excelTransportParser) emit(event excelTransportEvent) {
+	if !p.failed {
+		p.events = append(p.events, event)
+	}
+}
 
+func (p *excelTransportParser) rawDelta(field, text string) {
+	if text == "" {
+		return
+	}
+	limit := excelToolClientMaxBytes
+	size := len(text)
+	if field == "input" {
+		size = len(excelRawFunctionFragment(text))
+		if p.rawPublished == 0 {
+			size += len(`{"input":""}`)
+		}
+	} else if p.mode == excelTransportJSONEnvelope {
+		// JSON preserves the original object token; final semantic reconstruction
+		// is separately bounded after decoding, and the outer wire remains capped.
+		limit = excelToolOuterMaxBytes
+	}
+	p.clientBytes += size
+	p.rawPublished += len(text)
+	if p.clientBytes > limit {
+		p.fail(excelToolError("client_arguments_size_limit"))
+		return
+	}
+	p.rawPreview.WriteString(text)
+	key := excelArgumentKey{0, field}
+	p.arguments[key] = append(p.arguments[key], text)
+	p.emit(excelTransportEvent{kind: "delta", field: field, text: text})
+}

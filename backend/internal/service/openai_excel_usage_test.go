@@ -25,6 +25,18 @@ type excelResourceAccountRepo struct {
 	extraUpdated []int64
 }
 
+func (r *excelResourceAccountRepo) GetByID(_ context.Context, id int64) (*Account, error) {
+	r.reads = append(r.reads, id)
+	if r.err != nil {
+		return nil, r.err
+	}
+	for _, account := range []*Account{r.parent, r.route} {
+		if account != nil && account.ID == id {
+			return account, nil
+		}
+	}
+	return nil, ErrAccountNotFound
+}
 func (r *excelResourceAccountRepo) UpdateOpenAIOAuthCredentialsIfUnchanged(ctx context.Context, id int64, expectedCredentials map[string]any, expectedProxyID *int64, credentials map[string]any) (bool, error) {
 	repo, ok := r.AccountRepository.(OpenAIOAuthRefreshSuccessRepository)
 	if !ok {
@@ -40,6 +52,24 @@ func (r *excelResourceAccountRepo) SetModelRateLimit(_ context.Context, id int64
 			why = reason[0]
 		}
 		setAccountModelRateLimitSnapshot(r.parent, scope, until, why, time.Now())
+	}
+	return nil
+}
+func (r *excelResourceAccountRepo) SetRateLimited(_ context.Context, id int64, until time.Time) error {
+	r.rateLimited = append(r.rateLimited, id)
+	for _, account := range []*Account{r.parent, r.route} {
+		if account != nil && account.ID == id {
+			now := time.Now()
+			account.RateLimitedAt, account.RateLimitResetAt = &now, &until
+		}
+	}
+	return nil
+}
+func (r *excelResourceAccountRepo) ClearRateLimit(_ context.Context, id int64) error {
+	for _, account := range []*Account{r.parent, r.route} {
+		if account != nil && account.ID == id {
+			account.RateLimitedAt, account.RateLimitResetAt, account.OverloadUntil = nil, nil, nil
+		}
 	}
 	return nil
 }

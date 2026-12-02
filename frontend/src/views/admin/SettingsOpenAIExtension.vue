@@ -357,6 +357,7 @@
       aria-labelledby="openai-section-tab-excel"
       class="space-y-6"
     >
+
       <div class="card" data-testid="openai-excel-models-card">
         <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
           <h2 class="text-lg font-semibold text-gray-900 dark:text-white">
@@ -398,6 +399,104 @@
         </div>
       </div>
 
+      <div class="card" data-testid="openai-excel-tool-transport-card">
+        <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
+          <h2 class="text-lg font-semibold text-gray-900 dark:text-white">{{ t('admin.settings.openaiExcel.toolTransportTitle') }}</h2>
+        </div>
+        <div class="space-y-4 p-6">
+          <p v-if="!excelToolTransportLoaded" role="alert" class="text-sm text-amber-700 dark:text-amber-400" data-testid="openai-excel-tool-transport-unavailable">{{ t('admin.settings.openaiExcel.toolTransportUnavailable') }}</p>
+          <fieldset :disabled="!excelToolTransportLoaded" class="min-w-0 space-y-4 disabled:opacity-50" data-testid="openai-excel-tool-transport-fields">
+            <div class="max-w-sm">
+              <label for="openai-excel-tool-transport-default" class="input-label">{{ t('admin.settings.openaiExcel.toolTransportDefault') }}</label>
+              <Select id="openai-excel-tool-transport-default" v-model="form.openai_excel_tool_transport.default" :options="excelToolProtocolOptions" :searchable="false" data-testid="openai-excel-tool-transport-default" />
+            </div>
+            <div class="space-y-3">
+              <h3 class="text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('admin.settings.openaiExcel.toolTransportOverrides') }}</h3>
+              <div v-for="(row, index) in excelToolTransportRowsModel" :key="row.id" class="grid min-w-0 grid-cols-1 items-start gap-3 sm:grid-cols-[minmax(0,1fr)_10rem_auto]" :data-testid="`openai-excel-tool-transport-row-${index}`">
+                <div class="min-w-0">
+                  <label :for="`openai-excel-tool-transport-model-${row.id}`" class="input-label">{{ t('admin.settings.openaiExcel.toolTransportModel') }}</label>
+                  <ModelTagInput :ref="value => setExcelToolTransportInputRef(row.id, value)" v-model:models="row.models" :input-id="`openai-excel-tool-transport-model-${row.id}`" :suggested-models="excelToolTransportCandidates" preserve-whitespace raw-paste platform="openai" :data-testid="`openai-excel-tool-transport-model-${index}`" />
+                </div>
+                <div>
+                  <label :for="`openai-excel-tool-transport-protocol-${index}`" class="input-label">{{ t('admin.settings.openaiExcel.toolTransportTitle') }}</label>
+                  <Select :id="`openai-excel-tool-transport-protocol-${index}`" v-model="row.protocol" :options="excelToolProtocolOptions" :searchable="false" :data-testid="`openai-excel-tool-transport-protocol-${index}`" />
+                </div>
+                <div>
+                  <span class="input-label">{{ t('common.actions') }}</span>
+                  <div class="flex gap-2">
+                    <button type="button" class="btn btn-secondary" :data-testid="`openai-excel-tool-transport-remove-${index}`" :aria-label="t('common.delete')" :title="t('common.delete')" @click="removeExcelToolTransportOverride(index)">-</button>
+                    <button type="button" class="btn btn-secondary" :data-testid="`openai-excel-tool-transport-add-${index}`" :aria-label="t('admin.settings.openaiExcel.toolTransportAdd')" :title="t('admin.settings.openaiExcel.toolTransportAdd')" @click="addExcelToolTransportOverride">+</button>
+                  </div>
+                </div>
+              </div>
+              <p v-if="excelToolTransportError" role="alert" class="text-sm text-red-600 dark:text-red-400" data-testid="openai-excel-tool-transport-error">{{ excelToolTransportError }}</p>
+              <button v-if="excelToolTransportRowsModel.length === 0" type="button" class="btn btn-secondary" data-testid="openai-excel-tool-transport-add" :aria-label="t('admin.settings.openaiExcel.toolTransportAdd')" :title="t('admin.settings.openaiExcel.toolTransportAdd')" @click="addExcelToolTransportOverride">+</button>
+            </div>
+            <p class="text-xs text-gray-500 dark:text-gray-400">{{ t('admin.settings.openaiExcel.toolTransportFallback') }}</p>
+          </fieldset>
+          <div class="min-w-0 space-y-3 border-t border-gray-100 pt-5 dark:border-dark-700" data-testid="openai-excel-json-raw-config">
+            <h3 class="min-w-0 break-words text-sm font-semibold text-gray-900 dark:text-white">{{ t('admin.settings.openaiExcel.jsonRawFieldsTitle') }}</h3>
+            <p class="text-xs text-gray-500 dark:text-gray-400">{{ t('admin.settings.openaiExcel.jsonRawFieldsHint') }}</p>
+            <p v-if="!excelJSONRawFieldsLoaded" role="alert" class="text-sm text-amber-700 dark:text-amber-400" data-testid="openai-excel-json-raw-unavailable">{{ t('admin.settings.openaiExcel.jsonRawUnavailable') }}</p>
+            <fieldset :disabled="!excelJSONRawFieldsLoaded" class="min-w-0 space-y-4 disabled:opacity-50" data-testid="openai-excel-json-raw-fields">
+              <div class="min-w-0 divide-y divide-gray-100 dark:divide-dark-700">
+                <div v-for="group in excelJSONRawGroups" :key="group.key" class="grid min-w-0 grid-cols-1 gap-2 py-3 first:pt-0 last:pb-0 sm:grid-cols-[11rem_minmax(0,1fr)] sm:gap-4" :data-testid="`openai-excel-json-raw-global-${group.key}`">
+                  <label :for="`openai-excel-json-raw-global-${group.key}-input`" class="min-w-0 break-words text-sm font-medium text-gray-700 sm:pt-3 dark:text-gray-300">{{ t(group.label) }}</label>
+                  <JSONRawFieldTagsInput :ref="value => setExcelJSONRawInputRef(`global-${group.key}`, value)" v-model="form.openai_excel_json_raw_fields[group.key]" :disabled="!excelJSONRawFieldsLoaded" :groups="form.openai_excel_json_raw_fields" :group="group.key" :input-id="`openai-excel-json-raw-global-${group.key}-input`" :input-aria-label="t(group.label)" />
+                </div>
+              </div>
+              <div class="min-w-0 space-y-3">
+                <div class="flex min-w-0 flex-wrap items-center justify-between gap-3">
+                  <h4 class="min-w-0 break-words text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('admin.settings.openaiExcel.jsonRawMethods') }}</h4>
+                  <button type="button" class="btn btn-secondary min-w-0 max-w-full whitespace-normal break-words" :disabled="excelJSONRawMethodRowsModel.length >= 32" data-testid="openai-excel-json-raw-method-add" @click="addExcelJSONRawMethod">{{ t('admin.settings.openaiExcel.jsonRawAddMethod') }}</button>
+                </div>
+                <p class="text-xs text-gray-500 dark:text-gray-400">{{ t('admin.settings.openaiExcel.jsonRawMethodsHint') }}</p>
+                <p v-if="excelJSONRawMethodRowsModel.length === 0" class="text-xs text-gray-500 dark:text-gray-400" data-testid="openai-excel-json-raw-methods-empty">{{ t('admin.settings.openaiExcel.jsonRawEmptyMethods') }}</p>
+                <div v-for="(row, index) in excelJSONRawMethodRowsModel" :key="row.id" class="min-w-0 space-y-3 rounded-lg border border-gray-200 p-4 dark:border-dark-600" :data-testid="`openai-excel-json-raw-method-${index}`">
+                  <div class="flex flex-wrap items-end gap-3">
+                    <div class="min-w-0 flex-1">
+                      <label :for="`openai-excel-json-raw-method-name-${row.id}`" class="input-label">{{ t('admin.settings.openaiExcel.jsonRawMethodName') }}</label>
+                      <JSONRawMethodNameInput :ref="value => setExcelJSONRawInputRef(`method-name-${row.id}`, value)" v-model="row.name" class="min-w-0 max-w-full break-words" :input-id="`openai-excel-json-raw-method-name-${row.id}`" :test-id="`openai-excel-json-raw-method-name-${index}`" :error-message="excelJSONRawMethodError(row.name)" />
+                    </div>
+                    <button type="button" class="btn btn-secondary" :data-testid="`openai-excel-json-raw-method-remove-${index}`" @click="removeExcelJSONRawMethod(index)">{{ t('common.delete') }}</button>
+                  </div>
+                  <div class="min-w-0 divide-y divide-gray-100 dark:divide-dark-600">
+                    <div v-for="group in excelJSONRawGroups" :key="group.key" class="grid min-w-0 grid-cols-1 gap-2 py-3 first:pt-0 last:pb-0 sm:grid-cols-[11rem_minmax(0,1fr)] sm:gap-4" :data-testid="`openai-excel-json-raw-method-${index}-${group.key}`">
+                      <label :for="`openai-excel-json-raw-method-${row.id}-${group.key}-input`" class="min-w-0 break-words text-sm font-medium text-gray-700 sm:pt-3 dark:text-gray-300">{{ t(group.label) }}</label>
+                      <JSONRawFieldTagsInput :ref="value => setExcelJSONRawInputRef(`method-${row.id}-${group.key}`, value)" v-model="row[group.key]" :disabled="!excelJSONRawFieldsLoaded" :groups="row" :group="group.key" :input-id="`openai-excel-json-raw-method-${row.id}-${group.key}-input`" :input-aria-label="`${row.name || t('admin.settings.openaiExcel.jsonRawMethodName')}: ${t(group.label)}`" />
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <p v-if="excelJSONRawFieldsError" role="alert" class="break-words text-sm text-red-600 dark:text-red-400" data-testid="openai-excel-json-raw-error">{{ excelJSONRawFieldsError }}</p>
+            </fieldset>
+          </div>
+        </div>
+      </div>
+
+      <div class="card" data-testid="openai-excel-tool-filter-card">
+        <div class="flex items-center gap-2 border-b border-gray-100 px-6 py-4 dark:border-dark-700">
+          <h2 class="text-lg font-semibold text-gray-900 dark:text-white">{{ t('admin.settings.openaiExcel.toolFilterTitle') }}</h2>
+          <HelpTooltip :content="t('admin.settings.openaiExcel.toolFilterHint')" />
+        </div>
+        <div class="space-y-4 p-6">
+          <p v-if="!excelToolFilterLoaded" role="alert" class="text-sm text-amber-700 dark:text-amber-400" data-testid="openai-excel-tool-filter-unavailable">{{ t('admin.settings.openaiExcel.toolFilterUnavailable') }}</p>
+          <fieldset :disabled="!excelToolFilterLoaded" class="min-w-0 space-y-4 disabled:opacity-50" data-testid="openai-excel-tool-filter-fields">
+            <div class="max-w-sm">
+              <label for="openai-excel-tool-filter-mode" class="input-label">{{ t('admin.settings.openaiExcel.toolFilterMode') }}</label>
+              <Select id="openai-excel-tool-filter-mode" v-model="form.openai_excel_tool_filter.mode" :options="excelToolFilterOptions" :searchable="false" data-testid="openai-excel-tool-filter-mode" />
+            </div>
+            <div>
+              <div class="mb-2 flex items-center gap-2">
+                <label for="openai-excel-tool-filter-names" class="text-sm font-medium text-gray-700 dark:text-gray-300">{{ excelToolFilterNamesLabel }}</label>
+                <HelpTooltip :content="t('admin.settings.openaiExcel.toolFilterNamesHint')" />
+              </div>
+              <ExcelToolFilterTagsInput ref="excelToolFilterInput" v-model="excelToolFilterNamesModel" :mode="form.openai_excel_tool_filter.mode" :disabled="!excelToolFilterLoaded || form.openai_excel_tool_filter.mode === 'off'" input-id="openai-excel-tool-filter-names" :input-aria-label="excelToolFilterNamesLabel" />
+            </div>
+          </fieldset>
+        </div>
+      </div>
+
       <div class="card" data-testid="openai-excel-fast-billing-card">
         <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
           <h2 class="text-lg font-semibold text-gray-900 dark:text-white">{{ t('admin.settings.openaiExcel.fastBillingTitle') }}</h2>
@@ -432,6 +531,19 @@
           <fieldset :disabled="!excelTempRulesLoaded" class="min-w-0 disabled:opacity-50" data-testid="openai-excel-temp-unsched-fields">
             <TempUnschedRulesFields v-model="excelTempRulesModel" :enabled="true" hide-enabled-toggle />
           </fieldset>
+        </div>
+      </div>
+
+      <div class="card" data-testid="openai-excel-protocol-repair-card">
+        <div class="border-b border-gray-100 px-6 py-4 dark:border-dark-700">
+          <h2 class="text-lg font-semibold text-gray-900 dark:text-white">{{ t('admin.settings.openaiExcel.protocolRepairTitle') }}</h2>
+        </div>
+        <div class="space-y-3 p-6">
+          <div class="flex items-center justify-between gap-4">
+            <label for="openai-excel-protocol-repair-enabled" class="text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('admin.settings.openaiExcel.protocolRepairEnabled') }}</label>
+            <Toggle id="openai-excel-protocol-repair-enabled" v-model="form.openai_excel_protocol_repair_enabled" data-testid="openai-excel-protocol-repair-enabled" :aria-label="t('admin.settings.openaiExcel.protocolRepairEnabled')" />
+          </div>
+          <p class="text-xs text-gray-500 dark:text-gray-400">{{ t('admin.settings.openaiExcel.protocolRepairHint') }}</p>
         </div>
       </div>
 
@@ -1348,6 +1460,8 @@ import {
   type ComponentPublicInstance,
 } from 'vue'
 import { useI18n } from 'vue-i18n'
+import ModelTagInput from '@/components/admin/channel/ModelTagInput.vue'
+import { createExcelToolTransportRow, excelToolTransportRowsError, type ExcelToolTransportRow } from '@/utils/openaiExcelToolTransport'
 import { adminAPI } from '@/api'
 import type {
   OpenAIImageBackendModelMappingSettings,
@@ -1366,6 +1480,16 @@ import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import GroupSelector from '@/components/common/GroupSelector.vue'
 import PositiveIntegerTagsInput from '@/components/common/PositiveIntegerTagsInput.vue'
 import ExcelRetryTagsInput from '@/components/common/ExcelRetryTagsInput.vue'
+import ExcelToolFilterTagsInput from '@/components/common/ExcelToolFilterTagsInput.vue'
+import JSONRawFieldTagsInput from '@/components/common/JSONRawFieldTagsInput.vue'
+import JSONRawMethodNameInput from '@/components/common/JSONRawMethodNameInput.vue'
+import {
+  createExcelJSONRawMethodRow,
+  excelJSONRawFieldsFromDraft,
+  excelJSONRawMethodNameError,
+  type ExcelJSONRawFieldGroup,
+  type ExcelJSONRawMethodRow,
+} from '@/utils/openaiExcelJSONRawFields'
 import { extractApiErrorMessage } from '@/utils/apiError'
 import { openAIPlanTypeLabel } from '@/utils/planType'
 import { useAppStore } from '@/stores'
@@ -1376,7 +1500,27 @@ const props = defineProps<{
   activeGroups: AdminGroup[]
   excelTempRules: TempUnschedRuleForm[]
   excelTempRulesLoaded: boolean
+  excelToolTransportRows: ExcelToolTransportRow[]
+  excelToolTransportLoaded: boolean
+  excelJSONRawMethodRows: ExcelJSONRawMethodRow[]
+  excelJSONRawFieldsLoaded: boolean
+  excelToolFilterLoaded: boolean
+  excelToolFilterNamesDraft: string
 }>()
+const emit = defineEmits<{
+  'update:excelTempRules': [TempUnschedRuleForm[]]
+  'update:excelToolTransportRows': [ExcelToolTransportRow[]]
+  'update:excelJSONRawMethodRows': [ExcelJSONRawMethodRow[]]
+  'update:excelToolFilterNamesDraft': [string]
+}>()
+const excelToolTransportRowsModel = computed({
+  get: () => props.excelToolTransportRows,
+  set: value => emit('update:excelToolTransportRows', value),
+})
+const excelJSONRawMethodRowsModel = computed({
+  get: () => props.excelJSONRawMethodRows,
+  set: value => emit('update:excelJSONRawMethodRows', value),
+})
 const excelTempRulesModel = computed({
   get: () => props.excelTempRules,
   set: value => emit('update:excelTempRules', value),
@@ -1386,6 +1530,27 @@ const form = toRef(props, 'form')
 const activeGroups = toRef(props, 'activeGroups')
 const { t } = useI18n()
 const appStore = useAppStore()
+
+const excelToolFilterNamesModel = computed({
+  get: () => props.excelToolFilterNamesDraft,
+  set: value => emit('update:excelToolFilterNamesDraft', value),
+})
+const excelToolFilterOptions = computed(() => [
+  { value: 'whitelist', label: t('admin.settings.openaiExcel.toolFilterWhitelist') },
+  { value: 'blacklist', label: t('admin.settings.openaiExcel.toolFilterBlacklist') },
+  { value: 'off', label: t('admin.settings.openaiExcel.toolFilterOff') },
+])
+const excelToolFilterNamesLabel = computed(() => {
+  const labels = { whitelist: 'toolFilterWhitelist', blacklist: 'toolFilterBlacklist', off: 'toolFilterNames' }
+  return t(`admin.settings.openaiExcel.${labels[form.value.openai_excel_tool_filter.mode]}`)
+})
+const excelToolFilterInput = ref<InstanceType<typeof ExcelToolFilterTagsInput> | null>(null)
+function snapshotExcelToolFilterInputDraft() {
+  return excelToolFilterInput.value?.getDraft() ?? ''
+}
+function validateExcelToolFilter() {
+  if (props.excelToolFilterLoaded) excelToolFilterInput.value?.validate()
+}
 
 const modelRouterBlockError = computed(() => {
   const { rules } = form.value.openai_model_router_block
@@ -1432,6 +1597,87 @@ const openAISchedulingHint = computed(() => {
       return t('admin.settings.openaiScheduling.defaultHint')
   }
 })
+
+const excelToolProtocolOptions = [
+  { value: 'raw', label: 'RAW' },
+  { value: 'json', label: 'JSON' },
+  { value: 'json_raw', label: 'JSON RAW' },
+]
+const excelToolTransportCandidates = computed(() => [...new Set([
+  ...parseOpenAIModelList(excelFreeModelsText.value),
+  ...parseOpenAIModelList(excelPaidModelsText.value),
+])])
+const excelToolTransportError = computed(() => {
+  if (!props.excelToolTransportLoaded) return ''
+  if (!['raw', 'json', 'json_raw'].includes(form.value.openai_excel_tool_transport.default)) {
+    return t('admin.settings.openaiExcel.toolTransportInvalidProtocol')
+  }
+  const error = excelToolTransportRowsError(excelToolTransportRowsModel.value)
+  return error ? t(`admin.settings.openaiExcel.${error.key}`, { row: error.row }) : ''
+})
+type ModelTagInputHandle = { commitPending: () => boolean; getDraft: () => string }
+const excelToolTransportInputRefs = new Map<number, ModelTagInputHandle>()
+function setExcelToolTransportInputRef(id: number, value: Element | ComponentPublicInstance | null) {
+  if (value) excelToolTransportInputRefs.set(id, value as unknown as ModelTagInputHandle)
+  else excelToolTransportInputRefs.delete(id)
+}
+function snapshotExcelToolTransportInputDrafts() {
+  return excelToolTransportRowsModel.value.map(row => [row.id, excelToolTransportInputRefs.get(row.id)?.getDraft() ?? ''])
+    .filter(([, draft]) => draft !== '')
+}
+function addExcelToolTransportOverride() {
+  excelToolTransportRowsModel.value = [...excelToolTransportRowsModel.value, createExcelToolTransportRow(form.value.openai_excel_tool_transport.default)]
+}
+function removeExcelToolTransportOverride(index: number) {
+  excelToolTransportRowsModel.value = excelToolTransportRowsModel.value.filter((_, rowIndex) => rowIndex !== index)
+}
+function validateExcelToolTransport() {
+  if (!props.excelToolTransportLoaded) return
+  for (const [index, row] of excelToolTransportRowsModel.value.entries()) {
+    if (excelToolTransportInputRefs.get(row.id)?.commitPending() === false) {
+      throw new Error(t('admin.settings.openaiExcel.toolTransportInvalidModel', { row: index + 1 }))
+    }
+  }
+  if (excelToolTransportError.value) throw new Error(excelToolTransportError.value)
+}
+
+const excelJSONRawGroups: { key: ExcelJSONRawFieldGroup; label: string }[] = [
+  { key: 'code', label: 'admin.settings.openaiExcel.jsonRawCodeFields' },
+  { key: 'references', label: 'admin.settings.openaiExcel.jsonRawReferenceFields' },
+  { key: 'extended_summary', label: 'admin.settings.openaiExcel.jsonRawMetadataFields' },
+]
+type JSONRawInputHandle = { validate: () => void; getDraft: () => string }
+const excelJSONRawInputRefs = new Map<string, JSONRawInputHandle>()
+function setExcelJSONRawInputRef(key: string, value: Element | ComponentPublicInstance | null) {
+  if (value) excelJSONRawInputRefs.set(key, value as unknown as JSONRawInputHandle)
+  else excelJSONRawInputRefs.delete(key)
+}
+const excelJSONRawFieldsError = computed(() => {
+  if (!props.excelJSONRawFieldsLoaded) return ''
+  try { excelJSONRawFieldsFromDraft(form.value.openai_excel_json_raw_fields, excelJSONRawMethodRowsModel.value); return '' }
+  catch (error) { return t(`admin.settings.openaiExcel.${error instanceof Error ? error.message : 'jsonRawInvalidConfig'}`) }
+})
+function excelJSONRawMethodError(name: string) {
+  const key = excelJSONRawMethodNameError(name, excelJSONRawMethodRowsModel.value.map(row => row.name))
+  return key ? t(`admin.settings.openaiExcel.${key}`) : ''
+}
+function addExcelJSONRawMethod() {
+  if (excelJSONRawMethodRowsModel.value.length < 32) {
+    excelJSONRawMethodRowsModel.value = [...excelJSONRawMethodRowsModel.value, createExcelJSONRawMethodRow()]
+  }
+}
+function removeExcelJSONRawMethod(index: number) {
+  excelJSONRawMethodRowsModel.value = excelJSONRawMethodRowsModel.value.filter((_, rowIndex) => rowIndex !== index)
+}
+function validateExcelJSONRawFields() {
+  if (!props.excelJSONRawFieldsLoaded) return
+  excelJSONRawInputRefs.forEach(input => input.validate())
+  if (excelJSONRawFieldsError.value) throw new Error(excelJSONRawFieldsError.value)
+}
+function snapshotExcelJSONRawInputDrafts() {
+  return [...excelJSONRawInputRefs.entries()].map(([key, input]) => [key, input.getDraft()])
+    .filter(([, draft]) => draft !== '').sort(([left], [right]) => left! < right! ? -1 : left! > right! ? 1 : 0)
+}
 
 const excelFastBillingConfig = computed<ExcelFastBillingConfig | null>({
   get: () => ({ enabled: form.value.openai_excel_fast_billing_enabled, models: form.value.openai_excel_fast_billing_models ?? [] }),
@@ -2108,6 +2354,12 @@ function validateOpenAIImageResponsesModelMapping() {
 
 defineExpose({
   validateExcelRetrySettings,
+  validateExcelToolTransport,
+  snapshotExcelToolTransportInputDrafts,
+  validateExcelJSONRawFields,
+  validateExcelToolFilter,
+  snapshotExcelToolFilterInputDraft,
+  snapshotExcelJSONRawInputDrafts,
   validateOpenAIModelRouterBlock,
   validateOpenAISessionScheduling,
   validateOpenAIModelLists,

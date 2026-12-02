@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -1592,6 +1593,437 @@ func TestExcelImageErrorsAndNoReplay(t *testing.T) {
 	require.Equal(t, 1, tr.calls)
 	var failover *UpstreamFailoverError
 	require.False(t, errors.As(err, &failover))
+}
+
+func TestExcelImageIOErrorDiagnostics(t *testing.T) {
+	const bearerToken = "excel-transport-bearer-secret"
+	const cookieToken = "excel-transport-cookie-secret"
+	const queryToken = "excel-transport-query-secret"
+	const proxyPassword = "excel-transport-proxy-secret"
+	const requestID = "req-excel-image-read-error"
+	var logs bytes.Buffer
+	previousLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previousLogger) })
+
+	for _, tc := range []struct {
+		name, stage, reason, errorType, code, message string
+		status                                        int
+		cause                                         error
+		bodyRead, longCause                           bool
+	}{
+		{
+			name: "transport_failed", stage: "request_send", reason: "proxyconnect tcp: connection reset by peer",
+			errorType: "upstream_error", code: "transport_error", status: http.StatusBadGateway,
+			message: "Excel image transport failed; execution status is unknown",
+		},
+		{
+			name: "request_timeout", stage: "request_send", reason: "TLS handshake: context deadline exceeded", cause: context.DeadlineExceeded,
+			errorType: "upstream_error", code: "upstream_timeout", status: http.StatusGatewayTimeout,
+			message: "Excel image request timed out; execution status is unknown",
+		},
+		{
+			name: "response_timeout", stage: "response_body_read", reason: "read: context deadline exceeded", cause: context.DeadlineExceeded, bodyRead: true,
+			errorType: "upstream_error", code: "upstream_timeout", status: http.StatusGatewayTimeout,
+			message: "Excel image response timed out; execution status is unknown",
+		},
+		{
+			name: "response_read_failed", stage: "response_body_read", reason: "http2: stream error: INTERNAL_ERROR; received from peer", bodyRead: true,
+			errorType: "api_error", code: "invalid_image_response", status: http.StatusBadGateway,
+			message: "Excel image response read failed",
+		},
+		{
+			name: "bounded_cause", stage: "request_send", reason: "lookup: no such host", longCause: true,
+			errorType: "upstream_error", code: "transport_error", status: http.StatusBadGateway,
+			message: "Excel image transport failed; execution status is unknown",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs.Reset()
+			account := excelImageAccountFixture()
+			account.Name = "Excel image route"
+			account.Proxy = &Proxy{ID: 72, Name: "Excel image proxy", Protocol: ProxyProtocolHTTP, Host: "proxy.example.invalid", Port: 8080, Username: "proxy-user", Password: proxyPassword}
+			account.ProxyID = &account.Proxy.ID
+			rawCause := tc.reason + "; Authorization: Bearer " + bearerToken + "; Cookie: \"session=" + cookieToken + "\"; https://proxy-user:" + proxyPassword + "@proxy.example.invalid/private-proxy-path?access_token=" + queryToken + "; credential echo parent-token"
+			if tc.longCause {
+				rawCause += strings.Repeat(" ordinary diagnostic", 200)
+			}
+			ioErr := errors.New(rawCause)
+			if tc.cause != nil {
+				ioErr = fmt.Errorf("%s: %w", rawCause, tc.cause)
+			}
+			var body *imageProgressBoundaryBody
+			tr := &excelTestHTTP{do: func(req *http.Request, proxy string, _ int64, _ int) (*http.Response, error) {
+				require.Nil(t, req.GetBody)
+				require.Contains(t, proxy, proxyPassword)
+				if !tc.bodyRead {
+					return nil, ioErr
+				}
+				body = &imageProgressBoundaryBody{Reader: io.MultiReader(strings.NewReader(`{"private_response":"body-must-not-be-recorded"}`), iotest.ErrReader(ioErr))}
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"X-Request-Id": {requestID}}, Body: body}, nil
+			}}
+			c, rec := excelTestContext("")
+			svc := excelImageServiceFixture(tr, account)
+			// Low-level I/O diagnostics do not depend on raw upstream body logging.
+			svc.cfg.Gateway.LogUpstreamErrorBody = false
+			task := excelImageTaskFixture()
+			result, err := svc.forwardExcelImages(c.Request.Context(), c, account, task, "")
+			require.Nil(t, result)
+			var upstreamErr *OpenAIImagesUpstreamError
+			require.ErrorAs(t, err, &upstreamErr)
+			require.Equal(t, tc.status, upstreamErr.StatusCode)
+			require.Equal(t, tc.errorType, upstreamErr.ErrorType)
+			require.Equal(t, tc.code, upstreamErr.Code)
+			require.Equal(t, tc.message, upstreamErr.Message)
+			publicBody := openAIImagesUpstreamErrorBody(upstreamErr)
+			require.Equal(t, tc.message, gjson.GetBytes(publicBody, "error.message").String())
+			require.NotContains(t, string(publicBody), tc.reason)
+			require.Equal(t, 1, tr.calls)
+			var failover *UpstreamFailoverError
+			require.False(t, errors.As(err, &failover))
+			require.False(t, c.Writer.Written())
+			require.Empty(t, rec.Body.String())
+			if body != nil {
+				require.True(t, body.closed)
+			}
+
+			message := "Excel image transport failed"
+			if tc.bodyRead {
+				message = "Excel image response read failed"
+			}
+			require.Equal(t, http.StatusBadGateway, c.GetInt(OpsUpstreamStatusCodeKey))
+			require.Equal(t, message, c.GetString(OpsUpstreamErrorMessageKey))
+			detail := c.GetString(OpsUpstreamErrorDetailKey)
+			require.True(t, json.Valid([]byte(detail)))
+			require.Equal(t, tc.stage, gjson.Get(detail, "error_stage").String())
+			require.Equal(t, "direct", gjson.Get(detail, "target_type").String())
+			cause := gjson.Get(detail, "error_cause").String()
+			require.Contains(t, cause, tc.reason)
+			require.Contains(t, cause, "[redacted]")
+			require.LessOrEqual(t, len(cause), 2048)
+			if tc.longCause {
+				require.Len(t, cause, 2048)
+			}
+			value, exists := c.Get(OpsUpstreamErrorsKey)
+			require.True(t, exists)
+			events := value.([]*OpsUpstreamErrorEvent)
+			require.Len(t, events, 1)
+			event := events[0]
+			require.Equal(t, "request_error", event.Kind)
+			require.Equal(t, tc.stage, event.Stage)
+			require.Equal(t, message, event.Message)
+			require.Equal(t, detail, event.Detail)
+			require.Equal(t, account.ID, event.AccountID)
+			require.Equal(t, account.Name, event.AccountName)
+			require.Equal(t, account.Platform, event.Platform)
+			if tc.bodyRead {
+				require.Equal(t, http.StatusOK, event.UpstreamStatusCode)
+				require.Equal(t, requestID, event.UpstreamRequestID)
+			} else {
+				require.Zero(t, event.UpstreamStatusCode)
+				require.Empty(t, event.UpstreamRequestID)
+			}
+			require.Equal(t, account.ProxyID, event.ProxyID)
+			require.Equal(t, account.Proxy.Name, event.ProxyName)
+			require.Empty(t, event.UpstreamURL)
+			require.Empty(t, event.UpstreamResponseBody)
+			entry := &OpsInsertErrorLogInput{UpstreamErrors: events}
+			require.NoError(t, SanitizeOpsUpstreamErrorsForQueue(entry))
+			require.NotNil(t, entry.UpstreamErrorsJSON)
+			storedEvents, err := ParseOpsUpstreamErrors(*entry.UpstreamErrorsJSON)
+			require.NoError(t, err)
+			require.Len(t, storedEvents, 1)
+			require.JSONEq(t, detail, storedEvents[0].Detail)
+
+			var completed gjson.Result
+			for _, line := range strings.Split(logs.String(), "\n") {
+				if gjson.Get(line, "msg").String() == "excel.images.completed" {
+					require.False(t, completed.Exists(), "exactly one completion log per attempt")
+					completed = gjson.Parse(line)
+				}
+			}
+			require.True(t, completed.Exists())
+			require.Equal(t, tc.code, completed.Get("error_class").String())
+			require.Equal(t, tc.stage, completed.Get("error_stage").String())
+			require.Equal(t, "direct", completed.Get("target_type").String())
+			require.Equal(t, cause, completed.Get("error_cause").String())
+			for _, secret := range []string{bearerToken, cookieToken, queryToken, proxyPassword, "parent-token", "private-proxy-path", "body-must-not-be-recorded", task.Prompt} {
+				require.NotContains(t, detail, secret)
+				require.NotContains(t, *entry.UpstreamErrorsJSON, secret)
+				require.NotContains(t, logs.String(), secret)
+			}
+		})
+	}
+}
+
+func TestExcelImageSafetyViolations(t *testing.T) {
+	const message = "Your request was rejected by the safety system. safety_violations=[sexual]."
+	const requestID = "req-excel-image-safety"
+	for _, tc := range []struct {
+		name, message   string
+		status          int
+		nested          bool
+		safetyViolation bool
+		messageObject   bool
+	}{
+		{name: "http_error", message: message, status: http.StatusForbidden, safetyViolation: true},
+		{name: "json_error_with_usage", message: message, status: http.StatusOK, safetyViolation: true},
+		{name: "nested_error_with_usage", message: strings.ReplaceAll(message, "safety_violations", "SAFETY_VIOLATIONS"), status: http.StatusOK, nested: true, safetyViolation: true},
+		{name: "other_error", message: `{"prompt":"safety_violations"}`, status: http.StatusBadRequest, messageObject: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			errorObj := gin.H{"type": "upstream_error", "code": "moderation_blocked", "message": tc.message, "param": "prompt", "status": http.StatusUnprocessableEntity}
+			if tc.messageObject {
+				errorObj["message"] = json.RawMessage(tc.message)
+			}
+			payload := gin.H{"id": "resp-excel-safety", "diagnostic": "safety_violations"}
+			if tc.nested {
+				payload["data"] = []gin.H{{"error": errorObj}}
+			} else {
+				payload["error"] = errorObj
+			}
+			if tc.status == http.StatusOK {
+				payload["usage"] = json.RawMessage(`{"input_tokens":3,"output_tokens":7,"input_tokens_details":{"text_tokens":3},"output_tokens_details":{"image_tokens":7}}`)
+			}
+			body, err := json.Marshal(payload)
+			require.NoError(t, err)
+			headers := http.Header{"Content-Type": {"application/json"}, "X-Request-Id": {requestID}, "Retry-After": {"9"}}
+			var original *OpenAIImagesUpstreamError
+			if tc.status == http.StatusOK {
+				_, _, _, parseErr := parseOpenAIImageImagesJSONBody(body, excelImageTaskFixture())
+				require.ErrorAs(t, parseErr, &original)
+			} else {
+				original = openAIImagesUpstreamErrorFromHTTP(tc.status, headers, body)
+				original.Message = sanitizeExcelHTTPErrorText(original.Message)
+			}
+			tr := &excelTestHTTP{do: func(*http.Request, string, int64, int) (*http.Response, error) {
+				return &http.Response{StatusCode: tc.status, Header: headers, Body: io.NopCloser(bytes.NewReader(body))}, nil
+			}}
+			c, rec := excelTestContext("")
+			account, task := excelImageAccountFixture(), excelImageTaskFixture()
+			task.Prompt = "draw the word safety_violations"
+			plan, err := PlanOpenAIImageRoute(OpenAIImageRoutePlanInput{Task: task, Account: account})
+			require.NoError(t, err)
+			require.Equal(t, OpenAIImageProtocolExcel, plan.Upstream)
+			result, err := excelImageServiceFixture(tr, account).ForwardOpenAIImageByRoute(c.Request.Context(), c, account, task, plan, "")
+			var upstreamErr *OpenAIImagesUpstreamError
+			require.ErrorAs(t, err, &upstreamErr)
+			require.Equal(t, original.Error(), upstreamErr.Error())
+			require.Equal(t, openAIImagesUpstreamErrorBody(original), openAIImagesUpstreamErrorBody(upstreamErr))
+			original.ExcelSafetyViolation = tc.safetyViolation
+			require.Equal(t, original, upstreamErr, "only the wire-output flag may differ from the original parsed error")
+			if tc.status == http.StatusOK {
+				require.Equal(t, http.StatusUnprocessableEntity, upstreamErr.StatusCode)
+				require.Equal(t, "resp-excel-safety", upstreamErr.UpstreamRequestID)
+				require.NotNil(t, result)
+				require.Equal(t, requestID, result.RequestID)
+				require.Equal(t, headers, result.ResponseHeaders)
+				require.Equal(t, OpenAIUsage{InputTokens: 3, OutputTokens: 7, TextInputTokens: 3, ImageOutputTokens: 7}, result.Usage)
+				require.True(t, result.UpstreamError)
+				require.True(t, result.BillableFailure)
+				require.True(t, result.ResponsesFinalUsageCaptured)
+			} else {
+				require.Nil(t, result)
+				require.Equal(t, tc.status, upstreamErr.StatusCode)
+				require.Equal(t, requestID, upstreamErr.UpstreamRequestID)
+				require.Equal(t, headers, upstreamErr.ResponseHeaders)
+			}
+			var failover *UpstreamFailoverError
+			require.False(t, errors.As(err, &failover))
+			require.Equal(t, 1, tr.calls)
+			require.Empty(t, rec.Body.String())
+		})
+	}
+}
+
+func TestExcelImageUnauthorizedFailoverOutputSafety(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		semanticOutput, committed bool
+	}{
+		{name: "gateway_progress"},
+		{name: "semantic_output", semanticOutput: true},
+		{name: "committed", committed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := &excelTestHTTP{do: func(*http.Request, string, int64, int) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusUnauthorized, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"error":{"message":"denied"}}`))}, nil
+			}}
+			c, _ := excelTestContext("")
+			writer := NewOpenAIResponsesImageProgressWriter(c, "gpt-image-2")
+			if tc.semanticOutput {
+				require.NoError(t, writer.EmitReasoning("already delivered"))
+			}
+			if tc.committed {
+				MarkResponseCommitted(c)
+			}
+			ctx := WithOpenAIResponsesImageProgressWriter(c.Request.Context(), writer)
+			task := excelImageTaskFixture()
+			task.Downstream, task.Stream = OpenAIImageProtocolResponses, true
+			result, err := excelImageServiceFixture(tr).forwardExcelImages(ctx, c, excelImageAccountFixture(), task, "")
+			require.Nil(t, result)
+			var failover *UpstreamFailoverError
+			require.ErrorAs(t, err, &failover)
+			require.Equal(t, !tc.semanticOutput && !tc.committed, failover.SafeToFailoverAfterWrite)
+			require.Equal(t, tc.semanticOutput, writer.HasSemanticOutput())
+			require.Equal(t, 1, tr.calls)
+		})
+	}
+}
+
+func TestExcelImageHTTPErrorOpsDetails(t *testing.T) {
+	const message = "Your IP is not authorized to make this request."
+	const code = "employee_api_key_requires_corporate_network"
+	const requestID = "req-excel-image-corporate-network"
+	const proxyPassword = "upstream-proxy-password"
+	const responseToken = "upstream-token-secret"
+	const unsafeBodyDetail = "Upstream error body is not complete valid JSON; original contents cannot be safely retained"
+	for _, tc := range []struct {
+		name          string
+		enabled       bool
+		limit         int
+		padding       int
+		wantLimit     int
+		nilConfig     bool
+		direct        bool
+		readTruncated bool
+	}{
+		{name: "structured_body", enabled: true, limit: 4096, wantLimit: 4096},
+		{name: "default_limit", enabled: true, padding: 3000, wantLimit: 2048},
+		{name: "configured_limit", enabled: true, limit: 256, padding: 3000, wantLimit: 256},
+		{name: "disabled_direct", limit: 4096, direct: true},
+		{name: "nil_config", nilConfig: true},
+		{name: "read_limit", enabled: true, limit: 4096, padding: int(openAIUpstreamErrorBodyReadLimitForConfig(nil)) + 1, wantLimit: 4096, readTruncated: true},
+		{name: "read_limit_disabled", limit: 4096, padding: int(openAIUpstreamErrorBodyReadLimitForConfig(nil)) + 1, readTruncated: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key, privateKey := newTestAgentIdentityKey(t)
+			identity := key.runtimeID + ` parent-token AgentAssertion echoed-assertion`
+			safeIdentity := `[redacted] [redacted] AgentAssertion [redacted]`
+			errorFields := `"error":{"type":"invalid_request_error","code":"` + code + `","message":"` + message + `","param":"api_key"},"diagnostic":"ordinary diagnostic","identity":"`
+			suffix := `","padding":"` + strings.Repeat("x", tc.padding) + `"}`
+			body := `{"proxy_password":"` + proxyPassword + `","token":"` + responseToken + `",` + errorFields + identity + suffix
+			bodyReader := strings.NewReader(body)
+			safeBody := `{"proxy_password":"[REDACTED]","token":"[REDACTED]",` + errorFields + safeIdentity + suffix
+			var safePayload map[string]any
+			require.NoError(t, json.Unmarshal([]byte(safeBody), &safePayload))
+			safeJSON, err := json.Marshal(safePayload)
+			require.NoError(t, err)
+			safeBody = string(safeJSON)
+			account := excelImageAccountFixture()
+			account.Name = "Excel image route"
+			account.Proxy = &Proxy{ID: 72, Name: "Excel image proxy", Protocol: ProxyProtocolHTTP, Host: "proxy.example.invalid", Port: 8080, Username: "proxy-user", Password: "proxy-secret"}
+			account.ProxyID = &account.Proxy.ID
+			if tc.direct {
+				account.Proxy, account.ProxyID = nil, nil
+			}
+			tr := &excelTestHTTP{do: func(_ *http.Request, proxy string, accountID int64, _ int) (*http.Response, error) {
+				require.Equal(t, *account.ParentAccountID, accountID)
+				if tc.direct {
+					require.Empty(t, proxy)
+				} else {
+					require.Contains(t, proxy, "proxy-user:proxy-secret@")
+				}
+				return &http.Response{StatusCode: http.StatusForbidden, Header: http.Header{"X-Request-Id": {requestID}}, Body: io.NopCloser(bodyReader)}, nil
+			}}
+			svc := excelImageServiceFixture(tr, account)
+			svc.cfg.Gateway.LogUpstreamErrorBody = tc.enabled
+			svc.cfg.Gateway.LogUpstreamErrorBodyMaxBytes = tc.limit
+			if tc.nilConfig {
+				svc.cfg = nil
+			}
+			parent := svc.accountRepo.(*excelTestRepo).parent
+			parent.Credentials["auth_mode"] = OpenAIAuthModeAgentIdentity
+			parent.Credentials["agent_runtime_id"] = key.runtimeID
+			parent.Credentials["agent_private_key"] = privateKey
+			parent.Credentials["task_id"] = key.taskID
+			c, _ := excelTestContext("")
+			task := excelImageTaskFixture()
+			result, err := svc.forwardExcelImages(c.Request.Context(), c, account, task, "")
+			require.Nil(t, result)
+			var upstreamErr *OpenAIImagesUpstreamError
+			require.ErrorAs(t, err, &upstreamErr)
+			require.Equal(t, http.StatusForbidden, upstreamErr.StatusCode)
+			require.Equal(t, "invalid_request_error", upstreamErr.ErrorType)
+			require.Equal(t, code, upstreamErr.Code)
+			require.Equal(t, message, upstreamErr.Message)
+			require.Equal(t, "api_key", upstreamErr.Param)
+			require.Equal(t, requestID, upstreamErr.UpstreamRequestID)
+			require.Equal(t, 1, tr.calls)
+			if tc.readTruncated {
+				readLimit := openAIUpstreamErrorBodyReadLimitForConfig(svc.cfg)
+				require.Greater(t, int64(len(body)), readLimit)
+				require.True(t, json.Valid([]byte(body)))
+				require.False(t, json.Valid([]byte(body[:readLimit])))
+				require.Equal(t, len(body)-int(readLimit), bodyReader.Len())
+			}
+			var failover *UpstreamFailoverError
+			require.False(t, errors.As(err, &failover))
+			wantDetail := ""
+			if tc.wantLimit > 0 {
+				if tc.readTruncated {
+					wantDetail = unsafeBodyDetail
+				} else {
+					wantDetail = strings.TrimSpace(safeBody[:min(len(safeBody), tc.wantLimit)])
+				}
+			}
+			require.Equal(t, http.StatusForbidden, c.GetInt(OpsUpstreamStatusCodeKey))
+			require.Equal(t, message, c.GetString(OpsUpstreamErrorMessageKey))
+			require.Equal(t, wantDetail, c.GetString(OpsUpstreamErrorDetailKey))
+			value, exists := c.Get(OpsUpstreamErrorsKey)
+			require.True(t, exists)
+			events := value.([]*OpsUpstreamErrorEvent)
+			require.Len(t, events, 1)
+			event := events[0]
+			require.Equal(t, "http_error", event.Kind)
+			require.Equal(t, http.StatusForbidden, event.UpstreamStatusCode)
+			require.Equal(t, requestID, event.UpstreamRequestID)
+			require.Equal(t, message, event.Message)
+			require.Equal(t, wantDetail, event.Detail)
+			require.Equal(t, account.ID, event.AccountID)
+			require.Equal(t, account.Name, event.AccountName)
+			require.Equal(t, account.Platform, event.Platform)
+			if tc.direct {
+				require.Nil(t, event.ProxyID)
+				require.Equal(t, opsProxyNameDirect, event.ProxyName)
+			} else {
+				require.Equal(t, account.ProxyID, event.ProxyID)
+				require.Equal(t, account.Proxy.Name, event.ProxyName)
+			}
+			require.Empty(t, event.UpstreamURL)
+			require.NotContains(t, event.Detail, task.Prompt)
+			if tc.wantLimit > 0 {
+				require.LessOrEqual(t, len(event.Detail), tc.wantLimit)
+				require.NotEqual(t, "{}", event.Detail)
+				if tc.readTruncated {
+					require.Equal(t, unsafeBodyDetail, event.Detail)
+				} else {
+					require.Contains(t, event.Detail, code)
+					require.Contains(t, event.Detail, "ordinary diagnostic")
+					if len(safeBody) <= tc.wantLimit {
+						require.JSONEq(t, safeBody, event.Detail)
+					}
+				}
+			}
+			queuedDetail, _ := SanitizeOpsErrorBodyForQueue(event.Detail)
+			storedDetail, _ := sanitizeErrorBodyForStorage(event.Detail, opsMaxStoredErrorBodyBytes)
+			require.Equal(t, event.Detail, queuedDetail)
+			require.Equal(t, event.Detail, storedDetail)
+			entry := &OpsInsertErrorLogInput{UpstreamErrors: events}
+			require.NoError(t, SanitizeOpsUpstreamErrorsForQueue(entry))
+			require.NotNil(t, entry.UpstreamErrorsJSON)
+			storedEvents, err := ParseOpsUpstreamErrors(*entry.UpstreamErrorsJSON)
+			require.NoError(t, err)
+			require.Len(t, storedEvents, 1)
+			require.Equal(t, event.Detail, storedEvents[0].Detail)
+			for _, secret := range []string{proxyPassword, responseToken, key.runtimeID, "parent-token", "echoed-assertion", "proxy-secret"} {
+				require.NotContains(t, event.Detail, secret)
+				require.NotContains(t, queuedDetail, secret)
+				require.NotContains(t, storedDetail, secret)
+				require.NotContains(t, *entry.UpstreamErrorsJSON, secret)
+			}
+		})
+	}
 }
 
 func TestExcelImageMissingPriceAndWrongProtocolSpendNothing(t *testing.T) {
