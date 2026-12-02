@@ -105,6 +105,22 @@ func PlanOpenAIImageRoute(input OpenAIImageRoutePlanInput) (OpenAIImageRoutePlan
 	return plan, nil
 }
 
+func resolveOpenAIImageRoutePlanFireFlyConstraint(input OpenAIImageRoutePlanInput) FireFlyImageConstraintResult {
+	if input.FireFlyConstraint != nil {
+		return *input.FireFlyConstraint
+	}
+	return ComputeFireFlyImageConstraintsForTask(input.Task)
+}
+
+func fireFlyImageRoutePlanConstraintError(constraint FireFlyImageConstraintResult) error {
+	if constraint.Avoid {
+		if err := constraint.Err(); err != nil {
+			return err
+		}
+	}
+	return fmt.Errorf("firefly image upstream is not compatible with this request")
+}
+
 func resolveOpenAIImageRoutePlanDownstream(task *OpenAIImageTask) (OpenAIImageProtocol, error) {
 	if task == nil {
 		return "", fmt.Errorf("openai image task is required")
@@ -417,6 +433,16 @@ func planOpenAIChatCompletionsImageRoute(task *OpenAIImageTask, account *Account
 		return plan, nil
 	default:
 		return OpenAIImageRoutePlan{}, fmt.Errorf("unsupported openai oauth images route: %s", account.ResolveOpenAIWebBackendRoute())
+	}
+}
+
+func planOpenAIFireFlyImageRoute(downstream OpenAIImageProtocol) OpenAIImageRoutePlan {
+	return OpenAIImageRoutePlan{
+		Downstream:       downstream,
+		Upstream:         OpenAIImageProtocolFireFly,
+		SelectorKind:     OpenAIImageAccountSelectorImages,
+		ImagesCapability: OpenAIImagesCapabilityBasic,
+		Transport:        OpenAIUpstreamTransportHTTPSSE,
 	}
 }
 

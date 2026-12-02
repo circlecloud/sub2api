@@ -2479,9 +2479,10 @@ func (s *BillingService) CalculateImageCost(model string, imageSize string, imag
 	actualCost := totalCost * rateMultiplier
 
 	return &CostBreakdown{
-		TotalCost:   totalCost,
-		ActualCost:  actualCost,
-		BillingMode: string(BillingModeImage),
+		ImageOutputCost: totalCost,
+		TotalCost:       totalCost,
+		ActualCost:      actualCost,
+		BillingMode:     string(BillingModeImage),
 	}
 }
 

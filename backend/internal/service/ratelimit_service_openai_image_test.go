@@ -16,6 +16,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/gin-gonic/gin"
+	reqv3 "github.com/imroc/req/v3"
 	"github.com/stretchr/testify/require"
 )
 
@@ -858,15 +859,30 @@ func TestOpenAIGatewayServiceForwardImages_ProxyImageRateLimitReturnsPendingCool
 	c, _ := gin.CreateTestContext(rec)
 	c.Request = req
 
+	client := newOpenAIImageTestReqClient(t, func(req *http.Request) (*http.Response, error) {
+		switch req.URL.String() {
+		case openAIChatGPTStartURL:
+			return newOpenAIImageTestHTTPResponse(req, http.StatusOK, http.Header{"Content-Type": []string{"text/html"}}, nil), nil
+		case openAIChatGPTChatRequirementsURL:
+			return newOpenAIImageTestHTTPResponse(req, http.StatusOK, nil, []byte(`{"token":"chat-token","arkose":{"required":false},"proofofwork":{"required":false}}`)), nil
+		case openAIChatGPTConversationPrepareURL:
+			return newOpenAIImageTestHTTPResponse(req, http.StatusOK, nil, []byte(`{"conduit_token":"conduit-token"}`)), nil
+		case openAIChatGPTConversationURL:
+			return newOpenAIImageTestHTTPResponse(req, http.StatusTooManyRequests, http.Header{"X-Request-Id": []string{"req_img_rate_limited"}}, []byte(errorBody)), nil
+		default:
+			t.Fatalf("unexpected backend request: %s %s", req.Method, req.URL.String())
+			return nil, nil
+		}
+	})
+	withOpenAIWebBackendAPIClientFactory(t, func(string) (*reqv3.Client, error) {
+		return client, nil
+	})
+
 	svc := &OpenAIGatewayService{
 		rateLimitService: &RateLimitService{accountRepo: repo},
-		httpUpstream: &httpUpstreamRecorder{
-			resp: &http.Response{
-				StatusCode: http.StatusTooManyRequests,
-				Header:     http.Header{"X-Request-Id": []string{"req_img_rate_limited"}},
-				Body:       io.NopCloser(strings.NewReader(errorBody)),
-			},
-		},
+		proxyResolver: NewProxyResolver(&proxyResolverMemberRepoStub{members: []ProxyPoolMember{
+			{ID: 1, ProxyID: 7, NormalizedURL: "http://pool-a.example:8080", Scheme: ProxyProtocolHTTP, Status: ProxyPoolMemberStatusActive, Enabled: true},
+		}}),
 	}
 	parsed, err := svc.ParseOpenAIImagesRequest(c, body)
 	require.NoError(t, err)
@@ -875,6 +891,11 @@ func TestOpenAIGatewayServiceForwardImages_ProxyImageRateLimitReturnsPendingCool
 		Name:     "openai-oauth",
 		Platform: PlatformOpenAI,
 		Type:     AccountTypeOAuth,
+		Proxy: &Proxy{
+			ID:                 7,
+			Protocol:           ProxyProtocolPool,
+			PoolSwitchOnStatus: true,
+		},
 		Credentials: map[string]any{
 			"access_token": "token-123",
 		},
@@ -886,6 +907,7 @@ func TestOpenAIGatewayServiceForwardImages_ProxyImageRateLimitReturnsPendingCool
 	var failoverErr *UpstreamFailoverError
 	require.ErrorAs(t, err, &failoverErr)
 	require.Equal(t, http.StatusTooManyRequests, failoverErr.StatusCode)
+	require.True(t, failoverErr.RetryableOnSameAccount)
 	require.Contains(t, string(failoverErr.ResponseBody), "input-images per min")
 	require.True(t, failoverErr.HasPendingOpenAIImageCooldown())
 	require.Empty(t, repo.modelRateLimitCalls)

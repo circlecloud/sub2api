@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
@@ -26,6 +27,8 @@ func (s *adminServiceImpl) ListAccounts(ctx context.Context, page, pageSize int,
 		if err := s.ValidateAccountGroupBindings(ctx, []int64{groupID}); err != nil {
 			return nil, 0, err
 		}
+
+// Account management implementations
 	}
 	params := pagination.PaginationParams{Page: page, PageSize: pageSize, SortBy: sortBy, SortOrder: sortOrder}
 	accounts, result, err := s.accountRepo.ListWithFilters(ctx, params, filters)
@@ -508,6 +511,16 @@ func buildAccountForCreate(input *CreateAccountInput, accountExtra map[string]an
 }
 
 func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccountInput) (*Account, error) {
+	if input.Type == AccountTypeFireFly {
+		if input.Platform != PlatformOpenAI {
+			return nil, infraerrors.BadRequest("FIREFLY_PLATFORM_UNSUPPORTED", "firefly accounts require openai platform")
+		}
+		credentials, err := NormalizeFireFlyAccountCredentials(input.Credentials, true)
+		if err != nil {
+			return nil, err
+		}
+		input.Credentials = credentials
+	}
 	accountExtra, err := normalizeOpenAILongContextBillingExtra(input.Platform, input.Extra)
 	if err != nil {
 		return nil, err
@@ -520,7 +533,18 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 	if err != nil {
 		return nil, err
 	}
-	if err := ValidateUpstreamRequestIDHeaderExtra(accountExtra); err != nil {
+	accountExtra, proxyPoolCfg, err := NormalizeAccountProxyPoolConfigExtra(accountExtra, input.ProxyPoolConfig)
+	if err != nil {
+		return nil, err
+	}
+	var selectedProxy *Proxy
+	if input.ProxyID != nil && *input.ProxyID > 0 && s.proxyRepo != nil {
+		selectedProxy, err = s.proxyRepo.GetByID(ctx, *input.ProxyID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := ValidateAccountProxyPoolCombination(proxyPoolCfg, selectedProxy); err != nil {
 		return nil, err
 	}
 
@@ -567,6 +591,33 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 	if err := s.ValidateAccountGroupBindings(ctx, groupIDs); err != nil {
 		return nil, err
 	}
+	account.Proxy = selectedProxy
+	if account.IsFireFlyAdobe() {
+		if input.ProxyID != nil && *input.ProxyID > 0 && selectedProxy == nil {
+			return nil, ErrFireFlyAdobeConfiguration
+		}
+		if err := s.validateGroupIDsExist(ctx, groupIDs); err != nil {
+			return nil, err
+		}
+		credentials, authErr := s.fireFlyAdobeAuth.ValidateCookie(ctx, account.GetCredential("cookie_header"), selectedProxy)
+		if authErr != nil {
+			return nil, authErr
+		}
+		account.Credentials = credentials
+		account.AutoPauseOnExpired = true
+		if s.accountDuplicateRepo == nil {
+			return nil, ErrFireFlyAdobeConfiguration
+		}
+		groups := make([]AccountGroup, 0, len(groupIDs))
+		for i, groupID := range groupIDs {
+			groups = append(groups, AccountGroup{GroupID: groupID, Priority: i + 1})
+		}
+		if err := s.accountDuplicateRepo.CreateWithAccountGroups(ctx, account, groups); err != nil {
+			return nil, err
+		}
+		s.ensureAccountProxyPoolAssignmentBestEffort(ctx, "create", account)
+		return s.accountRepo.GetByID(ctx, account.ID)
+	}
 	if err := s.accountRepo.Create(ctx, account); err != nil {
 		return nil, err
 	}
@@ -578,7 +629,9 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 		}
 	}
 
-	AfterAccountCommit(ctx, func(_ context.Context) {
+	AfterAccountCommit(ctx, func(commitCtx context.Context) {
+		s.ensureAccountProxyPoolAssignmentBestEffort(commitCtx, "create", account)
+
 		// OAuth 账号：创建后异步设置隐私。
 		// 使用 Ensure（幂等）而非 Force：新建账号 Extra 为空时效果相同，但更安全。
 		if account.Type == AccountTypeOAuth {
@@ -682,9 +735,17 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	if account.IsCredentialShadow() && input.Credentials != nil {
 		account.Credentials = sanitizeSparkShadowCredentials(input.Credentials)
 	} else if len(input.Credentials) > 0 {
-		// 敏感子键采用"incoming 没提供就保留"的合并语义：前端响应已脱敏，
-		// 全对象 PUT 编辑时不会再带回 token，避免覆盖时清空已有凭证。
-		account.Credentials = MergePreservingSensitiveCreds(account.Credentials, input.Credentials)
+		if account.IsOpenAISiwc() {
+			account.Credentials = MergeCredentials(account.Credentials, input.Credentials)
+		} else if account.Platform == PlatformOpenAI && targetType == AccountTypeWeb {
+			// OpenAI Web 编辑页只拥有 model_mapping。邮箱、mailbox/provider 标识和
+			// 会话凭据都不展示，因此必须按增量合并，不能把未提交的隐藏字段删除。
+			account.Credentials = MergeOpenAIWebCredentialEdit(account.Credentials, input.Credentials)
+		} else {
+			// 敏感子键采用"incoming 没提供就保留"的合并语义：前端响应已脱敏，
+			// 全对象 PUT 编辑时不会再带回 token，避免覆盖时清空已有凭证。
+			account.Credentials = MergePreservingSensitiveCreds(account.Credentials, input.Credentials)
+		}
 		// 校验并规范化请求头覆写配置（header 名小写化、格式检查）
 		if err := NormalizeHeaderOverrideCredentials(account.Credentials); err != nil {
 			return nil, err
@@ -976,6 +1037,10 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		}
 	}
 
+	// 事务内避免通过基础 repository client 发起事务外重查；调用方会在提交后读取。
+	if dbent.TxFromContext(ctx) != nil {
+		return account, nil
+	}
 	// 重新查询以确保返回完整数据（包括正确的 Proxy 关联对象）
 	updated, err := s.accountRepo.GetByID(ctx, id)
 	if err != nil {
@@ -1303,7 +1368,7 @@ func (s *adminServiceImpl) UpdateAccountExtra(ctx context.Context, id int64, upd
 }
 
 // BulkUpdateAccounts updates multiple accounts in one request.
-// It merges credentials/extra keys instead of overwriting the whole object.
+// It merges ordinary credentials/extra keys, while normalized FireFly credentials replace the whole object.
 func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUpdateAccountsInput) (*BulkUpdateAccountsResult, error) {
 	if input == nil {
 		return nil, errors.New("input is required")
@@ -1321,13 +1386,39 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	delete(input.Extra, OllamaCloudUsageSnapshotExtraKey)
 	delete(input.Extra, OpenCodeGoUsageAutoRefreshExtraKey)
 	delete(input.Extra, OpenCodeGoUsageSnapshotExtraKey)
+	delete(input.Extra, OpenAISiwcModelCatalogExtraKey)
+	delete(input.Extra, OpenAISiwcModelCatalogRevisionExtraKey)
 
-	if len(input.AccountIDs) == 0 && input.Filters != nil {
-		accountIDs, err := s.resolveBulkUpdateTargetIDs(ctx, input.Filters)
+	usingIDs := len(input.AccountIDs) > 0
+	usingFilters := input.Filters != nil
+	if usingIDs == usingFilters {
+		return nil, errors.New("exactly one of account_ids or filters must be provided")
+	}
+	if isFilterOnlySchedulableBulkUpdate(input) && !*input.Schedulable {
+		if updater, ok := s.accountRepo.(accountBulkFilterUpdater); ok {
+			repoUpdates := AccountBulkUpdate{Schedulable: input.Schedulable}
+			rows, err := updater.BulkUpdateByFilter(ctx, *input.Filters, repoUpdates)
+			if err != nil {
+				return nil, err
+			}
+			return &BulkUpdateAccountsResult{Success: int(rows)}, nil
+		}
+	}
+	if usingFilters {
+		targets, err := s.ResolveBulkUpdateTargets(ctx, *input.Filters)
 		if err != nil {
 			return nil, err
 		}
-		input.AccountIDs = accountIDs
+		input.AccountIDs = input.AccountIDs[:0]
+		cachedAccounts := make([]*Account, 0, len(targets))
+		for _, target := range targets {
+			if target.ID <= 0 {
+				continue
+			}
+			input.AccountIDs = append(input.AccountIDs, target.ID)
+			cachedAccounts = append(cachedAccounts, &Account{ID: target.ID, Platform: target.Platform, Type: target.Type})
+		}
+		ctx = context.WithValue(ctx, bulkUpdateResolvedTargetsContextKey{}, cachedAccounts)
 	}
 
 	result := &BulkUpdateAccountsResult{
@@ -1352,11 +1443,30 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 		return nil, err
 	}
 
-	needMixedChannelCheck := input.GroupIDs != nil && !input.SkipMixedChannelCheck
+	needMixedChannelCheck := input.GroupIDs != nil && len(*input.GroupIDs) > 0 && !input.SkipMixedChannelCheck
+	_, hasLongContextBillingUpdate := input.Extra[openAILongContextBillingEnabledKey]
+	_, hasTextAsImageUpdate := input.Extra[openAIImagesEditsTextAsImageKey]
 
 	// 预取所有目标账号，供凭据守卫/代理守卫/混合渠道检查共用，避免多次 DB 查询。
+	// 过滤器解析结果只有 ID/platform/type；凭据或代理更新必须重新加载完整账号，
+	// 否则无法识别 ParentAccountID，可能绕过 Spark Shadow 的凭据与代理继承守卫。
 	var cachedTargets []*Account
-	if len(input.Credentials) > 0 || input.ProxyID != nil || needMixedChannelCheck || openAISettings.any() || input.ProbeEnabled != nil || input.RateMultiplier != nil {
+	requiresFullTargets := len(input.Credentials) > 0 ||
+		(input.Schedulable != nil && *input.Schedulable) ||
+		input.Concurrency != nil || input.LoadFactor != nil ||
+		input.ProxyID != nil ||
+		input.ProxyPoolConfig != nil ||
+		(input.GroupIDs != nil && len(*input.GroupIDs) > 0) ||
+		hasLongContextBillingUpdate || hasTextAsImageUpdate || callerExtra != nil || len(input.Extra) > 0 ||
+		openAISettings.any() ||
+		input.ProbeEnabled != nil ||
+		input.RateMultiplier != nil
+	if !requiresFullTargets {
+		if resolved, _ := ctx.Value(bulkUpdateResolvedTargetsContextKey{}).([]*Account); len(resolved) > 0 {
+			cachedTargets = resolved
+		}
+	}
+	if requiresFullTargets {
 		loaded, err := s.accountRepo.GetByIDs(ctx, input.AccountIDs)
 		if err != nil {
 			return nil, err
@@ -1390,11 +1500,38 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	// 影子账号绝不持有凭据:批量更新携带凭据时,目标中不得含影子(外审 G5,与单账号
 	// UpdateAccount 守卫对齐)。覆盖显式 IDs 与 filter 解析出的 IDs(此处 AccountIDs 已解析完成)。
 	if len(input.Credentials) > 0 {
+		hasFireFlyTarget := false
+		hasNonFireFlyTarget := false
 		for _, acc := range cachedTargets {
-			if acc != nil && acc.IsCredentialShadow() {
+			if acc == nil {
+				continue
+			}
+			if err := validateOpenAISiwcCredentialEdit(acc, acc.Platform, acc.Type, input.Credentials, false); err != nil {
+				return nil, err
+			}
+			if acc.IsCredentialShadow() && !isAllowedShadowCredentialsUpdate(acc, input.Credentials) {
 				return nil, infraerrors.Newf(http.StatusBadRequest, "SPARK_SHADOW_NO_CREDENTIALS",
 					"spark shadow account %d cannot hold credentials; manage credentials on the parent account", acc.ID)
 			}
+			if acc.Type != AccountTypeFireFly {
+				hasNonFireFlyTarget = true
+				continue
+			}
+			hasFireFlyTarget = true
+			if acc.Platform != PlatformOpenAI {
+				return nil, infraerrors.BadRequest("FIREFLY_PLATFORM_UNSUPPORTED", "firefly accounts require openai platform")
+			}
+		}
+		if hasFireFlyTarget && hasNonFireFlyTarget {
+			return nil, infraerrors.BadRequest("FIREFLY_CREDENTIALS_MIXED_TARGETS", "firefly credential updates cannot include non-firefly accounts")
+		}
+		if hasFireFlyTarget {
+			credentials, normalizeErr := NormalizeFireFlyAccountCredentials(input.Credentials, false)
+			if normalizeErr != nil {
+				return nil, normalizeErr
+			}
+			input.Credentials = credentials
+			replaceFireFlyCredentials = true
 		}
 	}
 
@@ -1422,6 +1559,23 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 
 	// 预检查混合渠道风险：在任何写操作之前，若发现风险立即返回错误。
 	if needMixedChannelCheck {
+		seenPlatforms := map[string]struct{}{}
+		for _, account := range cachedTargets {
+			if account == nil {
+				continue
+			}
+			if p := getAccountPlatform(account.Platform); p != "" {
+				seenPlatforms[p] = struct{}{}
+			}
+		}
+		if len(seenPlatforms) > 1 {
+			groupID := (*input.GroupIDs)[0]
+			groupName := fmt.Sprintf("Group %d", groupID)
+			if group, _ := s.groupRepo.GetByID(ctx, groupID); group != nil {
+				groupName = group.Name
+			}
+			return nil, &MixedChannelError{GroupID: groupID, GroupName: groupName}
+		}
 		for _, accountID := range input.AccountIDs {
 			platform := platformByID[accountID]
 			if platform == "" {
@@ -1477,7 +1631,10 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 
 	// Prepare bulk updates for columns and JSONB fields.
 	repoUpdates := AccountBulkUpdate{
+		ExpiresAt:                  input.ExpiresAt,
+		AutoPauseOnExpired:         input.AutoPauseOnExpired,
 		Credentials:                input.Credentials,
+		ReplaceCredentials:         replaceFireFlyCredentials,
 		Extra:                      input.Extra,
 		ProbeEnabled:               input.ProbeEnabled,
 		EnsureCodexFingerprintSeed: ShouldEnsureCodexFingerprintSeedForExtraUpdates(input.Extra),
@@ -1530,6 +1687,12 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	if input.Schedulable != nil {
 		repoUpdates.Schedulable = input.Schedulable
 	}
+	if input.ExpiresAt != nil {
+		repoUpdates.ExpiresAt = input.ExpiresAt
+	}
+	if input.AutoPauseOnExpired != nil {
+		repoUpdates.AutoPauseOnExpired = input.AutoPauseOnExpired
+	}
 
 	// Run bulk update for column/jsonb fields first.
 	if _, err := s.accountRepo.BulkUpdate(ctx, input.AccountIDs, repoUpdates); err != nil {
@@ -1549,9 +1712,19 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 		}
 	}
 
-	// Handle group bindings per account (requires individual operations).
-	for _, accountID := range input.AccountIDs {
-		entry := BulkUpdateAccountResult{AccountID: accountID}
+	if input.GroupIDs != nil {
+		if binder, ok := s.accountRepo.(accountBatchGroupBinder); ok {
+			if err := binder.BindGroupsBatch(ctx, input.AccountIDs, *input.GroupIDs); err != nil {
+				return nil, err
+			}
+		} else {
+			for _, accountID := range input.AccountIDs {
+				if err := s.accountRepo.BindGroups(ctx, accountID, *input.GroupIDs); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
 
 		if input.GroupIDs != nil {
 			if err := s.accountRepo.BindGroups(ctx, accountID, *input.GroupIDs); err != nil {
@@ -1564,6 +1737,9 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 			}
 		}
 
+	// Build per-account result entries after successful writes.
+	for _, accountID := range input.AccountIDs {
+		entry := BulkUpdateAccountResult{AccountID: accountID}
 		entry.Success = true
 		result.Success++
 		result.SuccessIDs = append(result.SuccessIDs, accountID)
@@ -1640,6 +1816,12 @@ func (s *adminServiceImpl) RefreshAccountCredentials(ctx context.Context, id int
 	account, err := s.accountRepo.GetByID(ctx, id)
 	if err != nil {
 		return nil, err
+	}
+	if account.IsFireFlyAdobe() {
+		if _, err := s.fireFlyAdobeAuth.EnsureIdentity(ctx, id, true); err != nil {
+			return nil, err
+		}
+		return s.accountRepo.GetByID(ctx, id)
 	}
 	// TODO: Implement refresh logic
 	return account, nil

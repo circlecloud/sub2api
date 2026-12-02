@@ -22,6 +22,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
@@ -987,8 +988,13 @@ type ForwardResult struct {
 	UpstreamResponseServiceTier string
 	Stream                      bool
 	Duration                    time.Duration
-	FirstTokenMs                *int // 首字时间（流式请求）
-	ClientDisconnect            bool // 客户端是否在流式传输过程中断开
+	AuthLatencyMs               *int        // 认证阶段耗时
+	RoutingLatencyMs            *int        // 首次路由阶段耗时
+	FirstTokenMs                *int        // 首字时间（流式请求）
+	FirstByteMs                 *int        // 首字节时间（上游 body / WS 消息）
+	StreamFirstEventMs          *int        // 上游流开始后的首事件延迟
+	ResponseHeaders             http.Header // 上游响应头，用于整流器和诊断数据
+	ClientDisconnect            bool        // 客户端是否在流式传输过程中断开
 	ReasoningEffort             *string
 	// ReasoningEffortCaptured distinguishes an observed omitted wire effort from a legacy fallback.
 	ReasoningEffortCaptured bool `json:"-"`
@@ -1980,23 +1986,20 @@ func (s *GatewayService) InvalidateAvailableModelsCache(groupID *int64, platform
 	// 完整匹配时精准失效；否则按维度批量失效。
 	if groupID != nil && normalizedPlatform != "" {
 		s.modelsListCache.Delete(modelsListCacheKey(groupID, normalizedPlatform))
+		s.modelsListCache.Delete(modelsAvailabilitySetCacheKey(groupID, normalizedPlatform))
 		return
 	}
 
 	targetGroup := derefGroupID(groupID)
 	for key := range s.modelsListCache.Items() {
-		parts := strings.SplitN(key, "|", 2)
-		if len(parts) != 2 {
-			continue
-		}
-		groupPart, parseErr := strconv.ParseInt(parts[0], 10, 64)
-		if parseErr != nil {
+		groupPart, platformPart, ok := parseModelsCacheKey(key)
+		if !ok {
 			continue
 		}
 		if groupID != nil && groupPart != targetGroup {
 			continue
 		}
-		if normalizedPlatform != "" && parts[1] != normalizedPlatform {
+		if normalizedPlatform != "" && platformPart != normalizedPlatform {
 			continue
 		}
 		s.modelsListCache.Delete(key)

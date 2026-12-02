@@ -101,6 +101,9 @@ const {
 }));
 
 const localeRef = vi.hoisted(() => ({ value: "zh-CN" }));
+const settingsFireFlyExtensionSave = vi.hoisted(() => vi.fn());
+const settingsKiroExtensionSave = vi.hoisted(() => vi.fn());
+const settingsIDEExtensionSave = vi.hoisted(() => vi.fn());
 
 vi.mock("@/api", () => ({
   adminAPI: {
@@ -506,6 +509,13 @@ const ImageUploadStub = defineComponent({
   },
 });
 
+const SettingsFireFlyExtensionStub = defineComponent({
+  name: "SettingsFireFlyExtension",
+  setup(_props, { expose }) {
+    expose({ saveFireFlySettings: settingsFireFlyExtensionSave });
+    return () => h("div", { "data-testid": "settings-firefly-extension-stub" });
+  },
+});
 
 const SettingsKiroExtensionStub = defineComponent({
   name: "SettingsKiroExtension",
@@ -896,6 +906,9 @@ function mountView() {
         GroupOptionItem: true,
         ProxySelector: ProxySelectorStub,
         ImageUpload: ImageUploadStub,
+        SettingsFireFlyExtension: SettingsFireFlyExtensionStub,
+        SettingsKiroExtension: SettingsKiroExtensionStub,
+        SettingsIDEExtension: SettingsIDEExtensionStub,
         BackupSettings: true,
       },
     },
@@ -1137,7 +1150,9 @@ describe("admin SettingsView regression guards", () => {
     adminSettingsFetch.mockReset();
     showError.mockReset();
     showSuccess.mockReset();
-    localeRef.value = "zh-CN";
+    settingsFireFlyExtensionSave.mockReset();
+    settingsKiroExtensionSave.mockReset();
+    settingsIDEExtensionSave.mockReset();
 
     getSettings.mockResolvedValue({
       ...baseSettingsResponse,
@@ -3843,6 +3858,7 @@ describe("admin SettingsView payment visible method controls", () => {
     const wrapper = mountView();
 
     await flushPromises();
+    await openImageObjectStorageTab(wrapper);
 
     assertOpenAIChatImageObjectStorageDefaults(wrapper);
   });
@@ -4087,6 +4103,7 @@ describe("admin SettingsView payment visible method controls", () => {
     const wrapper = mountView();
 
     await flushPromises();
+    await openImageObjectStorageTab(wrapper);
 
     const selector = wrapper.get(
       '[data-testid="openai-chat-image-object-storage-proxy"]',
@@ -4250,6 +4267,9 @@ describe("admin SettingsView payment visible method controls", () => {
           GroupOptionItem: true,
           ProxySelector: ProxySelectorStub,
           ImageUpload: ImageUploadStub,
+          SettingsFireFlyExtension: SettingsFireFlyExtensionStub,
+          SettingsKiroExtension: SettingsKiroExtensionStub,
+          SettingsIDEExtension: SettingsIDEExtensionStub,
           BackupSettings: true,
         },
       },
@@ -4751,6 +4771,9 @@ describe("admin SettingsView wechat connect controls", () => {
     adminSettingsFetch.mockReset();
     showError.mockReset();
     showSuccess.mockReset();
+    settingsFireFlyExtensionSave.mockReset();
+    settingsKiroExtensionSave.mockReset();
+    settingsIDEExtensionSave.mockReset();
 
     getSettings.mockResolvedValue({
       ...baseSettingsResponse,

@@ -8,11 +8,15 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -291,4 +295,53 @@ func TestOpenAIImagesNativeTerminalChain(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBindOpenAIImagesAttemptContext_PreservesBillingFailoverContext(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	type requestMetadataKey struct{}
+
+	firstGroup := &service.Group{ID: 3131, Status: service.StatusActive}
+	secondGroup := &service.Group{ID: 3132, Status: service.StatusActive}
+	firstSelection := &service.APIKeyGroupSelection{Group: firstGroup, SortOrder: 0}
+	secondSelection := &service.APIKeyGroupSelection{Group: secondGroup, SortOrder: 1}
+	apiKey := &service.APIKey{ID: 100, Group: firstGroup, GroupID: &firstGroup.ID, User: &service.User{ID: 101}}
+
+	requestCtx := context.WithValue(context.Background(), requestMetadataKey{}, "multi-group-request")
+	requestCtx = context.WithValue(requestCtx, ctxkey.Group, firstGroup)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil).WithContext(requestCtx)
+	c.Set(string(middleware2.ContextKeyAPIKey), apiKey)
+	c.Set(string(middleware2.ContextKeyBillingGroupSelection), firstSelection)
+	c.Set(string(middleware2.ContextKeyBillingGroupCandidates), []*service.APIKeyGroupSelection{firstSelection, secondSelection})
+
+	initialAttemptCtx := bindOpenAIImagesAttemptContext(c)
+	require.True(t, service.OpenAIImageGenerationIntentFromContext(initialAttemptCtx))
+	require.True(t, service.OpenAIImagesEndpointFromContext(initialAttemptCtx))
+	require.True(t, service.WithOpenAIImageRequestRetryState(initialAttemptCtx) == initialAttemptCtx)
+
+	switched := tryAdvanceAPIKeyToNextBillingGroupValidated(c, &apiKey, nil, billingGroupTestUpstreamFailure(), false, false, nil)
+	require.True(t, switched)
+	require.True(t, service.WithOpenAIImageRequestRetryState(c.Request.Context()) == c.Request.Context())
+	failoverAttemptCtx := bindOpenAIImagesAttemptContext(c)
+
+	require.True(t, service.OpenAIImageGenerationIntentFromContext(failoverAttemptCtx))
+	require.True(t, service.OpenAIImagesEndpointFromContext(failoverAttemptCtx))
+	require.True(t, service.WithOpenAIImageRequestRetryState(failoverAttemptCtx) == failoverAttemptCtx)
+	require.Equal(t, "multi-group-request", failoverAttemptCtx.Value(requestMetadataKey{}))
+	group, ok := failoverAttemptCtx.Value(ctxkey.Group).(*service.Group)
+	require.True(t, ok)
+	require.Same(t, secondGroup, group)
+	selection, ok := middleware2.GetBillingGroupSelectionFromContext(c)
+	require.True(t, ok)
+	require.Same(t, secondSelection, selection)
+}
+
+func TestOpenAIResponsesImageIntentContext_DoesNotSetImagesEndpoint(t *testing.T) {
+	responsesCtx := service.WithOpenAIImageGenerationIntent(context.Background())
+	responsesCtx = service.WithOpenAIImageRequestRetryState(responsesCtx)
+
+	require.True(t, service.OpenAIImageGenerationIntentFromContext(responsesCtx))
+	require.False(t, service.OpenAIImagesEndpointFromContext(responsesCtx))
+	require.True(t, service.WithOpenAIImageRequestRetryState(responsesCtx) == responsesCtx)
 }

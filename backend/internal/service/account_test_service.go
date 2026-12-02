@@ -4540,6 +4540,27 @@ func (s *AccountTestService) testOpenAIImageAPIKey(c *gin.Context, ctx context.C
 	return s.emitOpenAIImageTestEventsFromResponseBody(c, body)
 }
 
+func (s *AccountTestService) testOpenAIImageFireFly(c *gin.Context, ctx context.Context, account *Account, modelID, prompt string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	s.startOpenAIImageTestStream(c, modelID)
+	gateway := s.newOpenAIImageTestGateway()
+	result, err := gateway.ForwardOpenAIImageToFireFly(ctx, account, &OpenAIImageTask{
+		Downstream:     OpenAIImageProtocolImages,
+		Model:          strings.TrimSpace(modelID),
+		Prompt:         prompt,
+		Endpoint:       openAIImagesGenerationsEndpoint,
+		ResponseFormat: "b64_json",
+		N:              1,
+	}, "")
+	if err != nil {
+		return s.sendErrorAndEnd(c, err.Error())
+	}
+	return s.emitOpenAIImageTestEventsFromResult(c, result)
+}
+
 // testOpenAIImageOAuth tests OpenAI image generation using an OAuth account.
 func (s *AccountTestService) testOpenAIImageOAuth(c *gin.Context, ctx context.Context, account *Account, modelID, prompt string) error {
 	if ctx == nil {

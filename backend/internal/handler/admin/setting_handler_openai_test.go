@@ -1,6 +1,24 @@
 package admin
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
+	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
 )
 
 func TestSettingHandler_OpenAIResponsesDeveloperPrefixModels(t *testing.T) {
@@ -190,6 +208,46 @@ func TestApplyOpenAISettingsDTO_IncludesImageStreamKeepalive(t *testing.T) {
 
 	require.True(t, resp.OpenAIImageStreamKeepaliveEnabled)
 	require.Equal(t, 15, resp.OpenAIImageStreamKeepaliveIntervalSeconds)
+}
+
+func TestApplyOpenAISettingsDTO_DoesNotExposeFireFlyGatewayConfig(t *testing.T) {
+	resp := buildOpenAISettingsDTO(&service.SystemSettings{})
+
+	payload, err := json.Marshal(resp)
+	require.NoError(t, err)
+
+	for _, forbidden := range []string{
+		"firefly",
+		"firefly_image_base_url",
+		"gateway_firefly_image_base_url",
+		"firefly_base_url",
+		"firefly_api_key",
+	} {
+		require.NotContains(t, string(payload), forbidden)
+	}
+}
+
+func TestSettingHandler_GetOpenAISettings_DoesNotExposeFireFlyGatewayConfig(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	handler := NewSettingHandler(service.NewSettingService(newSettingHandlerRepoStub(map[string]string{}), &config.Config{}), nil, nil, nil, nil, nil)
+	router := gin.New()
+	router.GET("/api/v1/admin/settings/openai", handler.GetOpenAISettings)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/settings/openai", nil)
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	body := rec.Body.String()
+	for _, forbidden := range []string{
+		"firefly",
+		"firefly_image_base_url",
+		"gateway_firefly_image_base_url",
+		"firefly_base_url",
+		"firefly_api_key",
+	} {
+		require.NotContains(t, body, forbidden)
+	}
 }
 
 func TestSettingHandler_GetOpenAISettings_ReturnsModelLists(t *testing.T) {

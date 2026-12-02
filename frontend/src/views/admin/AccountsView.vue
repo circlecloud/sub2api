@@ -929,6 +929,8 @@ const pendingUsageBatchIds = new Set<number>()
 let usageBatchFlushTimer: ReturnType<typeof setTimeout> | null = null
 let queuedUsageBatchForce = false
 let usageBatchRequestToken = 0
+let usageBatchDisposed = false
+
 
 const buildDefaultTodayStats = (): WindowStats => ({
   requests: 0,
@@ -1044,12 +1046,13 @@ const queueBatchedUsage = (account: Account, options?: { force?: boolean }) => {
   const force = options?.force === true
   const cacheKey = account.id
   const key = String(cacheKey)
+  if (account.type === 'firefly' && usageBatchLoadingByAccountId.value[key]) return
 
   if (force) {
     usageBatchCache.delete(cacheKey)
   } else {
     const cached = usageBatchCache.get(cacheKey)
-    if (cached && cached.refreshKey === buildAccountUsageRefreshKey(account) && Date.now() - cached.ts < USAGE_BATCH_CACHE_TTL) {
+    if (cached?.version === usageAccountVersion(account)) {
       setUsageBatchState(cacheKey, cached.data, null)
       setUsageBatchLoading(cacheKey, false)
       return
@@ -1450,6 +1453,7 @@ const batchUpdate = (updater: (draft: Set<number>) => void) => {
 
 // Only page membership changes trigger State snapshots; runtime usage patches do not.
 watch(accounts, syncVisibleSelectedAccountMetadata)
+watch(accounts, (rows) => rows.forEach(syncUsageAccountVersion), { flush: 'sync' })
 
 const swipeVirtualContext: SwipeSelectVirtualContext = {
   getVirtualizer: () => dataTableRef.value?.virtualizer ?? null,
@@ -2963,6 +2967,12 @@ const applyUpdatedAccountWithSortAwareness = async (updatedAccount: Account) => 
 }
 
 const handleAccountUpdated = async (updatedAccount: Account) => {
+  if (updatedAccount.type === 'firefly' && updatedAccount.credentials?.auth_mode === 'adobe') {
+    usageBatchCache.delete(updatedAccount.id)
+    setUsageBatchState(updatedAccount.id, null, null)
+    usageBatchRequestTokenByAccountId.value[String(updatedAccount.id)] = ++usageBatchRequestToken
+    setUsageBatchLoading(updatedAccount.id, false)
+  }
   await applyUpdatedAccountWithSortAwareness(updatedAccount)
   enterAutoRefreshSilentWindow()
 }
@@ -3370,6 +3380,8 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  accountSnapshotsDisposed = true
+  usageBatchDisposed = true
   upstreamBillingRateAbortController?.abort()
   if (usageBatchFlushTimer !== null) {
     clearTimeout(usageBatchFlushTimer)

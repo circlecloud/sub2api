@@ -782,6 +782,7 @@ type adminServiceImpl struct {
 
 	privacyClientFactory PrivacyClientFactory
 	proxyResolver        *ProxyResolver
+	fireFlyAdobeAuth     *FireFlyAdobeAuthService
 	runtimeBlocker       AccountRuntimeBlocker
 	affiliateService     adminRechargeAffiliateAccruer
 	compositeRouteRepo   CompositeModelRouteRepository
@@ -906,6 +907,7 @@ func ProvideAdminService(
 	compositeResolver *CompositeRouteResolver,
 	channelCacheInvalidator ChannelCacheInvalidator,
 	userPlatformQuotaRepo UserPlatformQuotaRepository,
+	fireFlyAdobeAuth *FireFlyAdobeAuthService,
 ) AdminService {
 	svc := NewAdminService(
 		cfg,
@@ -936,6 +938,7 @@ func ProvideAdminService(
 		channelCacheInvalidator,
 		userPlatformQuotaRepo,
 	).(*adminServiceImpl)
+	svc.fireFlyAdobeAuth = fireFlyAdobeAuth
 	svc.tokenCacheInvalidator = tokenCacheInvalidator
 	return svc
 }

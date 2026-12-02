@@ -691,6 +691,73 @@ func TestBuildAccountTestOpenAIImageTask(t *testing.T) {
 	}
 }
 
+func TestBuildAccountTestOpenAIImageTaskCapabilityOptions(t *testing.T) {
+	upscale := true
+	noUpscale := false
+	for _, encoding := range []string{"json", "multipart image", "multipart text"} {
+		for _, test := range []struct {
+			name         string
+			options      AccountTestOptions
+			wantSize     bool
+			wantNative   bool
+			backendError string
+		}{
+			{name: "defaults"},
+			{name: "disabled upscale", options: AccountTestOptions{ImageUpscale: &noUpscale}},
+			{name: "explicit auto size", options: AccountTestOptions{ImageSize: "auto"}, wantSize: true},
+			{name: "explicit size", options: AccountTestOptions{ImageSize: "1024x1024"}, wantSize: true},
+			{name: "explicit auto quality", options: AccountTestOptions{Quality: "auto"}, wantNative: true},
+			{name: "explicit quality", options: AccountTestOptions{Quality: "high"}, wantNative: true},
+			{name: "explicit png", options: AccountTestOptions{OutputFormat: "png"}, wantNative: true},
+			{name: "explicit webp", options: AccountTestOptions{OutputFormat: "webp"}, wantNative: true, backendError: "output_format=webp"},
+			{name: "explicit jpeg", options: AccountTestOptions{OutputFormat: "jpeg"}, wantNative: true, backendError: "output_format=jpeg"},
+			{name: "upscale", options: AccountTestOptions{ImageUpscale: &upscale}, wantNative: true},
+		} {
+			t.Run(encoding+"/"+test.name, func(t *testing.T) {
+				account := testAccountImageModeOAuth("free")
+				options := test.options
+				switch encoding {
+				case "multipart image":
+					account = testAccountImageModeAPIKey([]any{"images_edits"})
+					options.ImageDataURL = "data:image/png;base64," + base64.StdEncoding.EncodeToString(testFireFlyPNGBytes(t))
+				case "multipart text":
+					options.TextFiles = []AccountTestTextFile{{Filename: "prompt.txt", FileData: "data:text/plain;base64,aGVsbG8="}}
+				}
+				task, body, err := buildAccountTestOpenAIImageTask(account, "gpt-image-2", "draw a cat", OpenAIImageProtocolImages, options)
+				require.NoError(t, err)
+				require.Equal(t, test.wantSize, task.ExplicitSize)
+				wantCapability := OpenAIImagesCapabilityBasic
+				if test.wantSize || test.wantNative {
+					wantCapability = OpenAIImagesCapabilityNative
+				}
+				require.Equal(t, wantCapability, task.ImagesCapability, "the builder retains the requested native capability")
+				parsed := task.ToImagesRequest()
+				require.Equal(t, encoding != "json", strings.HasPrefix(parsed.ContentType, "multipart/"))
+				// Wire defaults stay compatible with existing upstream payloads.
+				wire := &OpenAIImagesRequest{}
+				require.NoError(t, parseOpenAIImagesRequestBody(parsed.ContentType, body, wire))
+				wantSize, err := NormalizeAccountTestImageSize(options.ImageSize)
+				require.NoError(t, err)
+				quality, format, err := NormalizeAccountTestImageOutput(options.Quality, options.OutputFormat)
+				require.NoError(t, err)
+				require.Equal(t, wantSize, wire.Size)
+				require.Equal(t, quality, wire.Quality)
+				require.Equal(t, format, wire.OutputFormat)
+				before := *task
+				plan, err := planAccountTestOpenAIImageRoute(testAccountImageModeOAuth("free"), task)
+				require.Equal(t, &before, task, "backend planning does not downgrade the canonical task")
+				if test.backendError != "" {
+					require.ErrorContains(t, err, test.backendError)
+				} else {
+					require.NoError(t, err)
+					require.Equal(t, OpenAIImageProtocolBackend, plan.Upstream)
+					require.Equal(t, OpenAIImagesCapabilityBasic, plan.ImagesCapability)
+				}
+			})
+		}
+	}
+}
+
 func TestAccountImageWriterDefersSuccessUntilForwardCompletes(t *testing.T) {
 	for _, protocol := range []OpenAIImageProtocol{OpenAIImageProtocolImages, OpenAIImageProtocolResponses} {
 		t.Run(string(protocol), func(t *testing.T) {

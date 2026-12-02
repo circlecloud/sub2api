@@ -229,6 +229,7 @@ func ProvideAccountHandler(
 		rpmCache,
 		tokenCacheInvalidator,
 	)
+	handler.fireFlyAdobeAuth = fireFlyAdobeAuth
 	handler.grokImportProber = grokQuotaService
 	handler.cfg = cfg
 	handler.proxyResolver = proxyResolver

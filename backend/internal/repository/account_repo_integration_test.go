@@ -156,6 +156,58 @@ func TestAccountRepoSuite(t *testing.T) {
 	suite.Run(t, new(AccountRepoSuite))
 }
 
+func TestFireFlyAccountTransactionsRollback(t *testing.T) {
+	ctx := context.Background()
+	repo := newAccountRepositoryWithSQL(integrationEntClient, integrationDB, nil)
+	group := mustCreateGroup(t, integrationEntClient, &service.Group{Name: "firefly-rollback", Platform: service.PlatformOpenAI})
+	t.Cleanup(func() { _, _ = integrationDB.ExecContext(ctx, "DELETE FROM groups WHERE id=$1", group.ID) })
+	makeAccount := func(name string) *service.Account {
+		return &service.Account{Name: name, Platform: service.PlatformOpenAI, Type: service.AccountTypeFireFly, Status: service.StatusActive, Credentials: map[string]any{"auth_mode": "adobe", "cookie_header": "sid=old"}, Extra: map[string]any{}, Concurrency: 1}
+	}
+	existing := makeAccount("firefly-rollback-existing")
+	require.NoError(t, repo.CreateWithAccountGroups(ctx, existing, []service.AccountGroup{{GroupID: group.ID, Priority: 1}}))
+	t.Cleanup(func() { _, _ = integrationDB.ExecContext(ctx, "DELETE FROM accounts WHERE id=$1", existing.ID) })
+	expected, err := repo.GetByID(ctx, existing.ID)
+	require.NoError(t, err)
+	var before int
+	require.NoError(t, integrationDB.QueryRowContext(ctx, "SELECT count(*) FROM scheduler_outbox").Scan(&before))
+	_, err = integrationDB.ExecContext(ctx, `CREATE FUNCTION firefly_test_fail_outbox() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'test outbox failure'; END $$; CREATE TRIGGER firefly_test_outbox BEFORE INSERT ON scheduler_outbox FOR EACH ROW EXECUTE FUNCTION firefly_test_fail_outbox()`)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = integrationDB.ExecContext(ctx, "DROP TRIGGER IF EXISTS firefly_test_outbox ON scheduler_outbox; DROP FUNCTION IF EXISTS firefly_test_fail_outbox()")
+	})
+	created := makeAccount("firefly-rollback-created")
+	require.ErrorContains(t, repo.CreateWithAccountGroups(ctx, created, []service.AccountGroup{{GroupID: group.ID, Priority: 1}}), "test outbox failure")
+	var count int
+	require.NoError(t, integrationDB.QueryRowContext(ctx, "SELECT count(*) FROM accounts WHERE name=$1", created.Name).Scan(&count))
+	require.Zero(t, count)
+	require.NoError(t, integrationDB.QueryRowContext(ctx, "SELECT count(*) FROM account_groups WHERE account_id=$1", created.ID).Scan(&count))
+	require.Zero(t, count)
+	// Fail only after credential and group mutations, including the first outbox insert.
+	_, err = integrationDB.ExecContext(ctx, `CREATE OR REPLACE FUNCTION firefly_test_fail_outbox() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.event_type = 'account_groups_changed' THEN RAISE EXCEPTION 'test group outbox failure'; END IF; RETURN NEW; END $$`)
+	require.NoError(t, err)
+	updated := *expected
+	updated.Credentials = map[string]any{"auth_mode": "adobe", "cookie_header": "sid=new"}
+	groups := []int64{}
+	applied, err := repo.UpdateFireFlyAccountIfUnchanged(ctx, expected, &updated, &groups)
+	require.ErrorContains(t, err, "test group outbox failure")
+	require.False(t, applied)
+	actual, err := repo.GetByID(ctx, existing.ID)
+	require.NoError(t, err)
+	require.Equal(t, expected.Credentials, actual.Credentials)
+	require.Equal(t, expected.GroupIDs, actual.GroupIDs)
+	require.NoError(t, integrationDB.QueryRowContext(ctx, "SELECT count(*) FROM scheduler_outbox").Scan(&count))
+	require.Equal(t, before, count)
+	_, err = integrationDB.ExecContext(ctx, "DROP TRIGGER firefly_test_outbox ON scheduler_outbox; DROP FUNCTION firefly_test_fail_outbox()")
+	require.NoError(t, err)
+	applied, err = repo.UpdateFireFlyAccountIfUnchanged(ctx, expected, &updated, &groups)
+	require.NoError(t, err)
+	require.True(t, applied)
+	applied, err = repo.UpdateFireFlyAccountIfUnchanged(ctx, expected, &updated, &groups)
+	require.NoError(t, err)
+	require.False(t, applied)
+}
+
 // --- Create / GetByID / Update / Delete ---
 
 func (s *AccountRepoSuite) TestCreate() {

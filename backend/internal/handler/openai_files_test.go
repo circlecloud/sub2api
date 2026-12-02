@@ -1,8 +1,55 @@
 package handler
 
 import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"mime"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
+	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
+func TestOpenAIGatewayFiles_SuccessForwardsToStandardV1Files(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	groupID := int64(93001)
+	upstream := &openAIFilesHandlerHTTPUpstream{response: &http.Response{
+		StatusCode: http.StatusOK,
+		Header: http.Header{
+			"Content-Type": []string{"application/json"},
+		},
+		Body: io.NopCloser(strings.NewReader(`{"id":"file-handler","object":"file","bytes":11,"created_at":1710000000,"filename":"knowledge.txt","purpose":"assistants"}`)),
+	}}
+	h := newOpenAIFilesHandlerForTest(t, []service.Account{newOpenAIFilesAPIKeyAccount(930011, groupID)}, upstream)
+	body, contentType := newOpenAIFilesMultipartBody(t, "assistants", "knowledge.txt", []byte("hello files"))
+	w, c := newOpenAIFilesHandlerTestContext(groupID, service.PlatformOpenAI, "/v1/files", bytes.NewReader(body))
+	c.Request.Header.Set("Content-Type", contentType)
+
+	h.Files(c)
+
+	require.Equalf(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
+	require.Equal(t, "file-handler", gjson.Get(w.Body.String(), "id").String())
+	require.Equal(t, "file", gjson.Get(w.Body.String(), "object").String())
+	require.Equal(t, int64(11), gjson.Get(w.Body.String(), "bytes").Int())
+	require.NotNil(t, upstream.request)
+	require.Equal(t, "/v1/files", upstream.request.URL.Path)
+	requireMultipartFileUploadForwarded(t, upstream.request.Header.Get("Content-Type"), upstream.body, "assistants", "knowledge.txt", []byte("hello files"))
+}
 
 func TestOpenAIGatewayFiles_FailsOverToNextBillingGroupAfterUnsupportedGroup(t *testing.T) {
 	gin.SetMode(gin.TestMode)
@@ -201,6 +248,94 @@ func TestShouldReplayOpenAIAccountSlotWaitError_PreservesCurrentSelectionErrors(
 	}
 }
 
+func TestOpenAIGatewayFiles_MissingPurposeReturns400(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	groupID := int64(93002)
+	h := newOpenAIFilesHandlerForTest(t, []service.Account{newOpenAIFilesAPIKeyAccount(930021, groupID)}, nil)
+	body, contentType := newOpenAIFilesMultipartBody(t, "", "knowledge.txt", []byte("hello files"))
+	w, c := newOpenAIFilesHandlerTestContext(groupID, service.PlatformOpenAI, "/v1/files", bytes.NewReader(body))
+	c.Request.Header.Set("Content-Type", contentType)
+
+	h.Files(c)
+
+	require.Equalf(t, http.StatusBadRequest, w.Code, "body=%s", w.Body.String())
+	require.Contains(t, w.Body.String(), "purpose")
+}
+
+func TestOpenAIGatewayFiles_UpstreamErrorPassesThroughStatusRetryAfterAndJSONBody(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	groupID := int64(93004)
+	upstreamBody := `{"error":{"message":"rate limited","type":"rate_limit_error","code":"rate_limit"}}`
+	upstream := &openAIFilesHandlerHTTPUpstream{response: &http.Response{
+		StatusCode: http.StatusTooManyRequests,
+		Header: http.Header{
+			"Content-Type": []string{"application/json"},
+			"Retry-After":  []string{"7"},
+		},
+		Body: io.NopCloser(strings.NewReader(upstreamBody)),
+	}}
+	h := newOpenAIFilesHandlerForTest(t, []service.Account{newOpenAIFilesAPIKeyAccount(930041, groupID)}, upstream)
+	body, contentType := newOpenAIFilesMultipartBody(t, "assistants", "knowledge.txt", []byte("hello files"))
+	w, c := newOpenAIFilesHandlerTestContext(groupID, service.PlatformOpenAI, "/v1/files", bytes.NewReader(body))
+	c.Request.Header.Set("Content-Type", contentType)
+
+	h.Files(c)
+
+	require.Equalf(t, http.StatusTooManyRequests, w.Code, "body=%s", w.Body.String())
+	require.Equal(t, "7", w.Header().Get("Retry-After"))
+	require.Equal(t, "rate_limit_error", gjson.Get(w.Body.String(), "error.type").String())
+	require.Equal(t, "rate limited", gjson.Get(w.Body.String(), "error.message").String())
+	require.False(t, gjson.Get(w.Body.String(), "error.type").String() == "api_error")
+}
+
+func TestOpenAIGatewayFiles_UpstreamNonJSONErrorPreservesRetryAfterAndFallsBack(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	groupID := int64(93005)
+	upstream := &openAIFilesHandlerHTTPUpstream{response: &http.Response{
+		StatusCode: http.StatusTooManyRequests,
+		Header: http.Header{
+			"Content-Type": []string{"text/plain"},
+			"Retry-After":  []string{"7"},
+		},
+		Body: io.NopCloser(strings.NewReader("too many requests")),
+	}}
+	h := newOpenAIFilesHandlerForTest(t, []service.Account{newOpenAIFilesAPIKeyAccount(930051, groupID)}, upstream)
+	body, contentType := newOpenAIFilesMultipartBody(t, "assistants", "knowledge.txt", []byte("hello files"))
+	w, c := newOpenAIFilesHandlerTestContext(groupID, service.PlatformOpenAI, "/v1/files", bytes.NewReader(body))
+	c.Request.Header.Set("Content-Type", contentType)
+
+	h.Files(c)
+
+	require.Equalf(t, http.StatusTooManyRequests, w.Code, "body=%s", w.Body.String())
+	require.Equal(t, "7", w.Header().Get("Retry-After"))
+	require.Equal(t, "api_error", gjson.Get(w.Body.String(), "error.type").String())
+	require.Contains(t, gjson.Get(w.Body.String(), "error.message").String(), "upstream returned status 429")
+	require.NotEqual(t, "too many requests", strings.TrimSpace(w.Body.String()))
+}
+
+func TestOpenAIGatewayFiles_NonOpenAIGroupReturns404(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	groupID := int64(93003)
+	h := newOpenAIFilesHandlerForTest(t, nil, nil)
+	body, contentType := newOpenAIFilesMultipartBody(t, "assistants", "knowledge.txt", []byte("hello files"))
+	w, c := newOpenAIFilesHandlerTestContext(groupID, service.PlatformAnthropic, "/v1/files", bytes.NewReader(body))
+	c.Request.Header.Set("Content-Type", contentType)
+
+	h.Files(c)
+
+	require.Equalf(t, http.StatusNotFound, w.Code, "body=%s", w.Body.String())
+	require.Equal(t, "Files API is not supported for this platform", gjson.Get(w.Body.String(), "error.message").String())
+}
+
+func newOpenAIFilesHandlerForTest(t *testing.T, accounts []service.Account, httpUpstream service.HTTPUpstream) *OpenAIGatewayHandler {
+	t.Helper()
+	return newOpenAIFilesHandlerWithConcurrencyForTest(t, accounts, httpUpstream, nil, nil)
+}
+
 func newOpenAIFilesHandlerWithConcurrencyForTest(t *testing.T, accounts []service.Account, httpUpstream service.HTTPUpstream, cfg *config.Config, concurrencyCache *concurrencyCacheMock) *OpenAIGatewayHandler {
 	t.Helper()
 	if cfg == nil {
@@ -296,4 +431,38 @@ type openAIFilesHandlerHTTPUpstream struct {
 	accountID int64
 	response  *http.Response
 	err       error
+}
+
+func (u *openAIFilesHandlerHTTPUpstream) Do(req *http.Request, proxyURL string, accountID int64, accountConcurrency int) (*http.Response, error) {
+	u.request = req
+	u.accountID = accountID
+	if req != nil && req.Body != nil {
+		u.body, _ = io.ReadAll(req.Body)
+	}
+	if u.err != nil {
+		return nil, u.err
+	}
+	return u.response, nil
+}
+
+func (u *openAIFilesHandlerHTTPUpstream) DoWithTLS(req *http.Request, proxyURL string, accountID int64, accountConcurrency int, profile *tlsfingerprint.Profile) (*http.Response, error) {
+	return u.Do(req, proxyURL, accountID, accountConcurrency)
+}
+
+func requireMultipartFileUploadForwarded(t *testing.T, contentType string, body []byte, wantPurpose string, wantFilename string, wantData []byte) {
+	t.Helper()
+	_, params, err := mime.ParseMediaType(contentType)
+	require.NoError(t, err)
+	reader := multipart.NewReader(bytes.NewReader(body), params["boundary"])
+	form, err := reader.ReadForm(20 << 20)
+	require.NoError(t, err)
+	require.Equal(t, []string{wantPurpose}, form.Value["purpose"])
+	require.Len(t, form.File["file"], 1)
+	require.Equal(t, wantFilename, form.File["file"][0].Filename)
+	fh, err := form.File["file"][0].Open()
+	require.NoError(t, err)
+	defer fh.Close()
+	got, err := io.ReadAll(fh)
+	require.NoError(t, err)
+	require.Equal(t, wantData, got)
 }

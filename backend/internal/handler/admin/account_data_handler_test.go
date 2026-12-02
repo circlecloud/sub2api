@@ -417,6 +417,67 @@ func TestExportDataSelectedIDsOverrideFilters(t *testing.T) {
 	require.Equal(t, 0, adminSvc.lastListAccounts.calls)
 }
 
+func TestImportDataAcceptsOpenAIWebAndFireFlyAccounts(t *testing.T) {
+	router, adminSvc := setupAccountDataRouter()
+
+	dataPayload := map[string]any{
+		"data": map[string]any{
+			"type":    dataType,
+			"version": dataVersion,
+			"proxies": []map[string]any{
+				{
+					"proxy_key": "http|127.0.0.1|8080||",
+					"name":      "firefly-proxy",
+					"protocol":  "http",
+					"host":      "127.0.0.1",
+					"port":      8080,
+					"status":    "active",
+				},
+			},
+			"accounts": []map[string]any{
+				{
+					"name":        "openai-web-account",
+					"platform":    service.PlatformOpenAI,
+					"type":        service.AccountTypeWeb,
+					"credentials": map[string]any{"email": "web@example.com", "access_token": "web-token"},
+				},
+				{
+					"name":        "firefly-account",
+					"platform":    service.PlatformOpenAI,
+					"type":        "firefly",
+					"credentials": map[string]any{},
+					"proxy_key":   "http|127.0.0.1|8080||",
+				},
+			},
+		},
+		"skip_default_group_bind": true,
+	}
+
+	body, _ := json.Marshal(dataPayload)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/data", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var resp struct {
+		Code int              `json:"code"`
+		Data DataImportResult `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, 0, resp.Code)
+	require.Equal(t, 2, resp.Data.AccountCreated)
+	require.Equal(t, 0, resp.Data.AccountFailed)
+	require.Len(t, adminSvc.createdAccounts, 2)
+	require.Equal(t, service.PlatformOpenAI, adminSvc.createdAccounts[0].Platform)
+	require.Equal(t, service.AccountTypeWeb, adminSvc.createdAccounts[0].Type)
+	require.Equal(t, "web@example.com", adminSvc.createdAccounts[0].Credentials["email"])
+	require.Equal(t, "web-token", adminSvc.createdAccounts[0].Credentials["access_token"])
+	require.Equal(t, service.PlatformOpenAI, adminSvc.createdAccounts[1].Platform)
+	require.Equal(t, "firefly", adminSvc.createdAccounts[1].Type)
+	require.Empty(t, adminSvc.createdAccounts[1].Credentials)
+	require.NotNil(t, adminSvc.createdAccounts[1].ProxyID)
+}
 func TestImportDataReusesProxyAndSkipsDefaultGroup(t *testing.T) {
 	router, adminSvc := setupAccountDataRouter()
 

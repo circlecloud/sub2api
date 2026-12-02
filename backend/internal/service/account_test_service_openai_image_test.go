@@ -2,8 +2,10 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +17,66 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
+
+func TestAccountTestService_OpenAIImageFireFlyUsesNativeRouteWithoutOpenAIAccessToken(t *testing.T) {
+	withTestFireFlyBFPDeviceMinter(t)
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/1/test", nil)
+
+	upstream := &httpUpstreamRecorder{responses: []*http.Response{
+		fireFlyImageHTTPResponse(http.StatusOK, `{"access_token":"ims-token","guestId":"ims-guest-1","expires_in":"3600"}`),
+		fireFlyImageHTTPResponse(http.StatusAccepted, `{"links":{"result":{"href":"https://poll.example.test/result/account-test"}}}`),
+		fireFlyImageHTTPResponse(http.StatusOK, `{"status":"succeeded","outputs":[{"presignedUrl":"https://cdn.example.test/generated.jpg"}]}`),
+		fireFlyImageHTTPResponse(http.StatusOK, `generated-image`),
+		fireFlyImageHTTPResponse(http.StatusOK, fireFlyFeatureAuthQuotaResponse(1, 1)),
+	}}
+	repo := newFireFlyTestSettingRepo()
+	repo.setValue(SettingKeyFireFlyBaseURL, "https://firefly-native.test")
+	repo.setValue(SettingKeyFireFlyGeneratePath, "https://firefly-native.test/v3/custom/generate?mode=async")
+	repo.setValue(SettingKeyFireFlyPollAttempts, "1")
+	repo.setValue(SettingKeyFireFlyPollIntervalSeconds, "1")
+	account := &Account{
+		ID:          55,
+		Name:        "openai-firefly",
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeFireFly,
+		Credentials: map[string]any{fireFlyAnonymousCredentialCountKey: 1},
+		Concurrency: 1,
+	}
+	svc := &AccountTestService{
+		httpUpstream:   upstream,
+		settingService: newFireFlyTestSettingService(repo),
+	}
+
+	err := svc.testOpenAIAccountConnection(c, account, "gpt-image-2", "draw a cat", "")
+	require.NoError(t, err)
+	require.NotContains(t, rec.Body.String(), "No access token available")
+	require.Contains(t, rec.Body.String(), "data:image/jpeg;base64,Z2VuZXJhdGVkLWltYWdl")
+	require.Contains(t, rec.Body.String(), `"success":true`)
+	require.Len(t, upstream.requests, 5)
+	require.Equal(t, defaultFireFlyIMSTokenURL, upstream.requests[0].URL.String())
+	require.Equal(t, "/v3/custom/generate", upstream.requests[1].URL.Path)
+	require.Contains(t, collectAccountTestImageModeStatusText(parseAccountTestImageModeEvents(t, rec.Body.String())), "上游协议: /v3/custom/generate")
+	require.Equal(t, "/v1/feature-auth-profile", upstream.requests[4].URL.Path)
+	submitBody := upstream.bodies[1]
+	require.Equal(t, "draw a cat", gjson.GetBytes(submitBody, "prompt").String())
+	require.Equal(t, int64(1024), gjson.GetBytes(submitBody, "size.width").Int())
+	require.Equal(t, int64(1024), gjson.GetBytes(submitBody, "size.height").Int())
+	seeds := gjson.GetBytes(submitBody, "seeds").Array()
+	require.Len(t, seeds, 1)
+	require.Equal(t, int64(190654), seeds[0].Int())
+	require.Equal(t, "text2image", gjson.GetBytes(submitBody, "generationMetadata.module").String())
+	require.Equal(t, "ff-image-editor", gjson.GetBytes(submitBody, "generationMetadata.submodule").String())
+	require.Equal(t, int64(3), gjson.GetBytes(submitBody, "generationSettings.detailLevel").Int())
+	expectedNonce := fmt.Sprintf("%x", sha256.Sum256([]byte("ims-guest-1-draw a cat")))
+	require.Equal(t, expectedNonce, upstream.requests[1].Header.Get("X-Nonce"))
+	require.Equal(t, expectedNonce, upstream.requests[2].Header.Get("X-Nonce"))
+	require.Equal(t, "gpt-image", gjson.GetBytes(submitBody, "modelId").String())
+	require.Equal(t, "2", gjson.GetBytes(submitBody, "modelVersion").String())
+	require.False(t, gjson.GetBytes(submitBody, "modelSpecificPayload.input_fidelity").Exists())
+}
 
 func TestAccountTestService_OpenAIImageFireFlyReferenceUsesNativeAuthentication(t *testing.T) {
 	withTestFireFlyBFPDeviceMinter(t)
@@ -43,12 +105,111 @@ func TestAccountTestService_OpenAIImageFireFlyReferenceUsesNativeAuthentication(
 			require.Equal(t, "Bearer ims-reference-token", upstream.requests[1].Header.Get("Authorization"))
 			require.Equal(t, "Bearer ims-reference-token", upstream.requests[2].Header.Get("Authorization"))
 			require.Equal(t, "/v2/3p-images/generate-async", upstream.requests[2].URL.Path)
+			require.Contains(t, collectAccountTestImageModeStatusText(parseAccountTestImageModeEvents(t, rec.Body.String())), "上游协议: "+fireFlyEndpointPath(defaultFireFlyGeneratePath))
 			require.Contains(t, string(upstream.bodies[1]), string(image))
 			require.Equal(t, "reference-blob", gjson.GetBytes(upstream.bodies[2], "referenceBlobs.0.id").String())
 			require.Equal(t, "edit reference", gjson.GetBytes(upstream.bodies[2], "prompt").String())
 			require.Contains(t, rec.Body.String(), `"success":true`)
 		})
 	}
+}
+
+func TestAccountTestService_OpenAIImageFireFlyResolvesBoundProxyPoolMember(t *testing.T) {
+	withTestFireFlyBFPDeviceMinter(t)
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/1/test", nil)
+
+	upstream := &httpUpstreamRecorder{responses: []*http.Response{
+		fireFlyImageHTTPResponse(http.StatusOK, `{"access_token":"ims-token","guestId":"ims-guest-1","expires_in":"3600"}`),
+		fireFlyImageHTTPResponse(http.StatusAccepted, `{"links":{"result":{"href":"https://poll.example.test/result/account-test-pool"}}}`),
+		fireFlyImageHTTPResponse(http.StatusOK, `{"status":"succeeded","outputs":[{"presignedUrl":"https://cdn.example.test/generated-pool.jpg"}]}`),
+		fireFlyImageHTTPResponse(http.StatusOK, `generated-pool-image`),
+		fireFlyImageHTTPResponse(http.StatusOK, fireFlyFeatureAuthQuotaResponse(1, 1)),
+	}}
+	resolver := NewProxyResolver(&proxyResolverMemberRepoStub{members: []ProxyPoolMember{
+		{ID: 22, ProxyID: 42, NormalizedURL: "http://pool-firefly.example:8080", Scheme: ProxyProtocolHTTP, Status: ProxyPoolMemberStatusActive, Enabled: true},
+	}})
+	repo := newFireFlyTestSettingRepo()
+	repo.setValue(SettingKeyFireFlyBaseURL, "https://firefly-native.test")
+	repo.setValue(SettingKeyFireFlyPollAttempts, "1")
+	repo.setValue(SettingKeyFireFlyPollIntervalSeconds, "1")
+	pool := &Proxy{ID: 42, Protocol: ProxyProtocolPool, PoolStrategy: PoolStrategyStickyAccount}
+	account := &Account{
+		ID:          57,
+		Name:        "openai-firefly-pool",
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeFireFly,
+		Credentials: map[string]any{fireFlyAnonymousCredentialCountKey: 1},
+		Concurrency: 1,
+		ProxyID:     &pool.ID,
+		Proxy:       pool,
+	}
+	svc := &AccountTestService{
+		httpUpstream:   upstream,
+		proxyResolver:  resolver,
+		settingService: newFireFlyTestSettingService(repo),
+	}
+
+	err := svc.testOpenAIAccountConnection(c, account, "gpt-image-2", "draw a pool cat", "")
+	require.NoError(t, err)
+	require.NotContains(t, rec.Body.String(), ErrNoProxyPoolMembersAvailable.Error())
+	require.Contains(t, rec.Body.String(), "data:image/jpeg;base64,Z2VuZXJhdGVkLXBvb2wtaW1hZ2U=")
+	require.Contains(t, rec.Body.String(), `"success":true`)
+	require.Len(t, upstream.requests, 5)
+	require.Equal(t, []string{
+		"http://pool-firefly.example:8080",
+		"http://pool-firefly.example:8080",
+		"http://pool-firefly.example:8080",
+		"",
+		"http://pool-firefly.example:8080",
+	}, upstream.proxyURLs)
+}
+
+func TestAccountTestService_OpenAIImageFireFlyRoutesNonGPTImageModelToNativeRoute(t *testing.T) {
+	withTestFireFlyBFPDeviceMinter(t)
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/1/test", nil)
+
+	upstream := &httpUpstreamRecorder{responses: []*http.Response{
+		fireFlyImageHTTPResponse(http.StatusOK, `{"access_token":"ims-token","guestId":"ims-guest-1","expires_in":"3600"}`),
+		fireFlyImageHTTPResponse(http.StatusAccepted, `{"links":{"result":{"href":"https://poll.example.test/result/account-test"}}}`),
+		fireFlyImageHTTPResponse(http.StatusOK, `{"status":"succeeded","outputs":[{"presignedUrl":"https://cdn.example.test/generated.jpg"}]}`),
+		fireFlyImageHTTPResponse(http.StatusOK, `generated-image`),
+		fireFlyImageHTTPResponse(http.StatusOK, fireFlyFeatureAuthQuotaResponse(1, 1)),
+	}}
+	repo := newFireFlyTestSettingRepo()
+	repo.setValue(SettingKeyFireFlyBaseURL, "https://firefly-native.test")
+	repo.setValue(SettingKeyFireFlyPollAttempts, "1")
+	repo.setValue(SettingKeyFireFlyPollIntervalSeconds, "1")
+	account := &Account{
+		ID:          56,
+		Name:        "openai-firefly-imagen",
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeFireFly,
+		Credentials: map[string]any{fireFlyAnonymousCredentialCountKey: 1},
+		Concurrency: 1,
+	}
+	svc := &AccountTestService{
+		httpUpstream:   upstream,
+		settingService: newFireFlyTestSettingService(repo),
+	}
+
+	err := svc.testOpenAIAccountConnection(c, account, "imagen-4", "draw an imagen cat", "")
+	require.NoError(t, err)
+	require.NotContains(t, rec.Body.String(), "Unsupported account type")
+	require.Contains(t, rec.Body.String(), "data:image/jpeg;base64,Z2VuZXJhdGVkLWltYWdl")
+	require.Contains(t, rec.Body.String(), `"success":true`)
+	require.Len(t, upstream.requests, 5)
+	require.Equal(t, "/v2/3p-images/generate-async", upstream.requests[1].URL.Path)
+	require.Equal(t, "/v1/feature-auth-profile", upstream.requests[4].URL.Path)
+	submitBody := upstream.bodies[1]
+	require.Equal(t, "draw an imagen cat", gjson.GetBytes(submitBody, "prompt").String())
+	require.Equal(t, "imagen", gjson.GetBytes(submitBody, "modelId").String())
+	require.Equal(t, "4.0-generate-preview", gjson.GetBytes(submitBody, "modelVersion").String())
 }
 
 func TestAccountTestService_OpenAIImageOAuthHandlesOutputItemDoneFallback(t *testing.T) {

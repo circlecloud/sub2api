@@ -7,15 +7,27 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/jpeg"
 	"image/png"
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/gin-gonic/gin"
+	"github.com/imroc/req/v3"
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 	_ "unsafe"
 )
 
@@ -42,6 +54,41 @@ type openAIHandlerRoundTripperFunc func(*http.Request) (*http.Response, error)
 
 func (f openAIHandlerRoundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
+}
+
+func withTestFireFlyBrowserHTTPClient(t *testing.T, upstream *openAIHandlerHTTPUpstreamStub) {
+	t.Helper()
+	t.Cleanup(setFireFlyBrowserHTTPClientFactoryForHandlerTest(func(proxyURL string, _ *service.FireFlySettings) (*http.Client, error) {
+		jar, err := cookiejar.New(nil)
+		if err != nil {
+			return nil, err
+		}
+		return &http.Client{
+			Jar: jar,
+			Transport: openAIHandlerRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				return upstream.Do(req, proxyURL, 0, 0)
+			}),
+		}, nil
+	}))
+}
+
+func withTestFireFlyBFPDeviceMinter(t *testing.T) {
+	t.Helper()
+	var seq atomic.Int64
+	t.Cleanup(setFireFlyBFPDeviceMinterForHandlerTest(func(ctx context.Context, usesRemaining int, proxyURL string, _ *service.FireFlySettings) (*service.FireFlyAnonymousDevice, error) {
+		_ = ctx
+		now := time.Now()
+		n := seq.Add(1)
+		return &service.FireFlyAnonymousDevice{
+			FP:            fmt.Sprintf("fp-handler-firefly-test-%d", n),
+			ARP:           fmt.Sprintf("arp-handler-firefly-test-%d", n),
+			ForterID:      fmt.Sprintf("guest-handler-firefly-test-%d", n),
+			UsesRemaining: usesRemaining,
+			MintedAt:      now,
+			ExpiresAt:     now.Add(time.Hour),
+			ProxyURL:      strings.TrimSpace(proxyURL),
+		}, nil
+	}))
 }
 
 func TestOpenAIImagePreparedSSEHeaderReturnsJSONError(t *testing.T) {
@@ -108,6 +155,55 @@ func TestOpenAIImageLocalErrorContract(t *testing.T) {
 	_, c := newOpenAIImagesHandlerTestContext(1, "/v1/images/edits", "{}")
 	for _, err := range []error{nil, context.DeadlineExceeded, errors.New("upstream failure")} {
 		require.False(t, (&OpenAIGatewayHandler{}).handleOpenAIImageLocalError(c, err, false))
+	}
+}
+
+func TestOpenAIImageRoutesLocalRenderFailure(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	// U+10FFFF has no glyph in the bundled fonts and fails before HTTP forwarding.
+	file := "data:text/plain;base64,9I+/vw=="
+	for _, route := range []struct{ path, body string }{
+		{"/v1/images/edits", `{"model":"gpt-image-2","prompt":"edit","image":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aD1sAAAAASUVORK5CYII=","file":"` + file + `"}`},
+		{"/v1/responses", `{"model":"gpt-image-2","tools":[{"type":"image_generation"}],"input":[{"role":"user","content":[{"type":"input_text","text":"edit"},{"type":"input_image","image_url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aD1sAAAAASUVORK5CYII="},{"type":"input_file","filename":"reference.txt","file_data":"` + file + `"}]}]}`},
+	} {
+		t.Run(route.path, func(t *testing.T) {
+			account := newOpenAIResponsesNativeAndImagesAPIKeyAccount(1, 1, []any{"images_edits", "images_generations"})
+			account.Extra = map[string]any{"openai_images_edits_text_as_image": true}
+			upstream := &openAIHandlerHTTPUpstreamStub{}
+			h := newOpenAIHandlerForImageSlotTestWithCache(t, []service.Account{account}, &config.Config{}, upstream, nil, nil)
+			w, c := newOpenAIImagesHandlerTestContext(1, route.path, route.body)
+			switch route.path {
+			case "/v1/images/edits":
+				var body bytes.Buffer
+				writer := multipart.NewWriter(&body)
+				require.NoError(t, writer.WriteField("model", "gpt-image-2"))
+				require.NoError(t, writer.WriteField("prompt", "edit"))
+				part, err := writer.CreateFormFile("image", "source.jpg")
+				require.NoError(t, err)
+				_, err = io.WriteString(part, newOpenAIHandlerFireFlyReferenceJPEG())
+				require.NoError(t, err)
+				part, err = writer.CreateFormFile("file", "reference.txt")
+				require.NoError(t, err)
+				text, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(file, "data:text/plain;base64,"))
+				require.NoError(t, err)
+				_, err = part.Write(text)
+				require.NoError(t, err)
+				require.NoError(t, writer.Close())
+				c.Request = httptest.NewRequest(http.MethodPost, route.path, &body)
+				c.Request.Header.Set("Content-Type", writer.FormDataContentType())
+				h.Images(c)
+			case "/v1/responses":
+				h.Responses(c)
+			default:
+				h.ChatCompletions(c)
+			}
+			require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+			require.Contains(t, w.Body.String(), "text_reference_invalid")
+			require.Empty(t, upstream.requests)
+			metrics := h.gatewayService.SnapshotOpenAIAccountSchedulerMetrics()
+			require.Zero(t, metrics.RuntimeStatsAccountCount, "local failures must not report scheduler results")
+			require.Zero(t, metrics.AccountSwitchTotal)
+		})
 	}
 }
 
@@ -201,6 +297,143 @@ func TestOpenAIImageTextReferenceRouteCapture(t *testing.T) {
 	}
 }
 
+func TestOpenAIImageRoutesCanceledDoesNotPenalizeAccount(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, route := range []struct{ path, body string }{
+		{"/v1/images/generations", `{"model":"gpt-image-2","prompt":"draw"}`},
+		{"/v1/responses", `{"model":"gpt-image-2","tools":[{"type":"image_generation"}],"input":"draw"}`},
+		{"/v1/chat/completions", `{"model":"gpt-image-2","messages":[{"role":"user","content":"draw"}]}`},
+	} {
+		t.Run(route.path, func(t *testing.T) {
+			account := newOpenAIResponsesNativeAndImagesAPIKeyAccount(1, 1, []any{"images_generations", "images_edits"})
+			upstream := &openAIHandlerHTTPUpstreamStub{err: context.Canceled}
+			cache := newOpenAIImageSlotTestConcurrencyCache()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			cache.acquireAccountSlotFn = func(context.Context, int64, int, string) (bool, error) {
+				cancel()
+				return true, nil
+			}
+			h := newOpenAIHandlerForImageSlotTestWithCache(t, []service.Account{account}, &config.Config{}, upstream, nil, cache)
+			w, c := newOpenAIImagesHandlerTestContext(1, route.path, route.body)
+			c.Request = c.Request.WithContext(ctx)
+			switch route.path {
+			case "/v1/images/generations":
+				h.Images(c)
+			case "/v1/responses":
+				h.Responses(c)
+			default:
+				h.ChatCompletions(c)
+			}
+			require.ErrorIs(t, ctx.Err(), context.Canceled)
+			require.LessOrEqual(t, len(upstream.requests), 1, "cancellation must not retry")
+			require.Empty(t, w.Body.String())
+			metrics := h.gatewayService.SnapshotOpenAIAccountSchedulerMetrics()
+			require.Zero(t, metrics.RuntimeStatsAccountCount)
+			require.Zero(t, metrics.AccountSwitchTotal)
+		})
+	}
+}
+
+func TestOpenAIImages_RejectsUnsupportedRouteBeforeAcquiringAccountSlot(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	groupID := int64(9700)
+	cache := newOpenAIImageSlotTestConcurrencyCache()
+	accounts := []service.Account{newOpenAIImagesPreuploadBackendAccount(9701, groupID, true)}
+	h := newOpenAIHandlerForImageSlotTestWithCache(t, accounts, &config.Config{}, nil, nil, cache)
+	imageRefs := strings.TrimRight(strings.Repeat(`"https://example.com/ref.png",`, 17), ",")
+	body := `{"model":"gpt-image-2","prompt":"edit these","images":[` + imageRefs + `]}`
+	w, c := newOpenAIImagesHandlerTestContext(groupID, "/openai/v1/images/edits", body)
+
+	h.Images(c)
+
+	require.NotEqual(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
+	require.Zero(t, atomic.LoadInt32(&cache.releaseAccountCalled))
+}
+
+func newOpenAIHandlerFireFlySettingService(baseURL string, overrides ...map[string]string) *service.SettingService {
+	values := map[string]string{
+		service.SettingKeyFireFlyBaseURL:             baseURL,
+		service.SettingKeyFireFlyPollAttempts:        "1",
+		service.SettingKeyFireFlyPollIntervalSeconds: "1",
+	}
+	for _, override := range overrides {
+		for key, value := range override {
+			values[key] = value
+		}
+	}
+	return service.NewSettingService(&openAIHandlerFireFlySettingRepoStub{values: values}, &config.Config{})
+}
+
+func newOpenAIHandlerFireFlyNativeSuccessUpstream(imageBytes string) *openAIHandlerHTTPUpstreamStub {
+	return newOpenAIHandlerFireFlyNativeResponderUpstream(imageBytes)
+}
+
+func newOpenAIHandlerFireFlyNativeEditSuccessUpstream(imageBytes string) *openAIHandlerHTTPUpstreamStub {
+	return newOpenAIHandlerFireFlyNativeResponderUpstream(imageBytes)
+}
+
+func newOpenAIHandlerFireFlyAnonymousPool(accounts []service.Account) *service.FireFlyAnonymousPool {
+	pool := service.NewFireFlyAnonymousPool()
+	now := time.Now()
+	for _, account := range accounts {
+		if account.Type != service.AccountTypeFireFly {
+			continue
+		}
+		proxyURL := ""
+		if account.Proxy != nil {
+			proxyURL = account.Proxy.URL()
+		}
+		pool.Release(account.ID, &service.FireFlyAnonymousDevice{
+			FP:            fmt.Sprintf("fp-handler-firefly-%d", account.ID),
+			ARP:           fmt.Sprintf("arp-handler-firefly-%d", account.ID),
+			ForterID:      fmt.Sprintf("guest-handler-firefly-%d", account.ID),
+			UsesRemaining: 2,
+			MintedAt:      now,
+			ExpiresAt:     now.Add(time.Hour),
+			ProxyURL:      proxyURL,
+		}, nil)
+	}
+	return pool
+}
+
+func newOpenAIHandlerForFireFlyEndpointCapabilityTestWithUsageRepoAndSettingService(t *testing.T, accounts []service.Account, cfg *config.Config, httpUpstream service.HTTPUpstream, usageLogRepo service.UsageLogRepository, settingService *service.SettingService) *OpenAIGatewayHandler {
+	t.Helper()
+	return newOpenAIHandlerForEndpointCapabilityTestWithUsageRepoAndSettingService(t, accounts, cfg, httpUpstream, usageLogRepo, settingService, newOpenAIHandlerFireFlyAnonymousPool(accounts))
+}
+
+func newOpenAIHandlerFireFlyReferenceJPEG() string {
+	img := image.NewRGBA(image.Rect(0, 0, 1, 1))
+	img.Set(0, 0, color.RGBA{R: 255, A: 255})
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, nil); err != nil {
+		panic(err)
+	}
+	return buf.String()
+}
+
+func requireOpenAIHandlerFireFlyImageUsageLog(t *testing.T, usageRepo *openAIHandlerUsageLogRepoStub, wantImageCount, wantImageInputCount, wantFileInputCount int, wantImageSize string, wantCost float64) *service.UsageLog {
+	t.Helper()
+	require.Equal(t, 1, usageRepo.snapshot().calls)
+	require.NotNil(t, usageRepo.snapshot().lastLog)
+	log := usageRepo.snapshot().lastLog
+	require.Equal(t, wantImageCount, log.ImageCount)
+	require.Equal(t, wantImageInputCount, log.ImageInputCount)
+	require.Equal(t, wantFileInputCount, log.FileInputCount)
+	if wantImageSize != "" {
+		require.NotNil(t, log.ImageSize)
+		require.Equal(t, wantImageSize, *log.ImageSize)
+	}
+	require.NotNil(t, log.BillingMode)
+	require.Equal(t, string(service.BillingModeImage), *log.BillingMode)
+	require.Zero(t, log.ImageOutputCost, "per-image usage stores totals without a token image-output component")
+	require.InDelta(t, wantCost, log.TotalCost, 1e-12)
+	require.InDelta(t, wantCost, log.ActualCost, 1e-12)
+	require.InDelta(t, 1.0, log.RateMultiplier, 1e-12)
+	return log
+}
+
 func configureOpenAIHandlerImageUsagePricing(t *testing.T, c *gin.Context, imagePrice1K, imagePrice2K float64) {
 	t.Helper()
 	apiKeyValue, ok := c.Get(string(middleware.ContextKeyAPIKey))
@@ -212,7 +445,71 @@ func configureOpenAIHandlerImageUsagePricing(t *testing.T, c *gin.Context, image
 	apiKey.Group.ImagePrice2K = &imagePrice2K
 }
 
+func newOpenAIHandlerFireFlyNativeResponderUpstream(imageBytes string) *openAIHandlerHTTPUpstreamStub {
+	referenceJPEG := newOpenAIHandlerFireFlyReferenceJPEG()
+	return &openAIHandlerHTTPUpstreamStub{responder: func(req *http.Request, accountID int64) (*http.Response, error) {
+		status := http.StatusOK
+		contentType := "application/json"
+		body := `{"access_token":"ims-token","expires_in":3600}`
+		if req != nil {
+			switch {
+			case strings.Contains(req.URL.Path, "/v2/storage/image"):
+				body = `{"id":"blob-ref","mediaType":"image/jpeg"}`
+			case strings.Contains(req.URL.Path, "/v2/3p-images/generate-async"):
+				status = http.StatusAccepted
+				body = `{"links":{"result":{"href":"https://poll.firefly.test/result/1"}}}`
+			case strings.Contains(req.URL.Host, "poll.firefly.test"):
+				body = `{"status":"succeeded","outputs":[{"presignedUrl":"https://cdn.firefly.test/generated.jpg"}]}`
+			case strings.Contains(req.URL.Host, "cdn.firefly.test"):
+				contentType = "image/jpeg"
+				body = imageBytes
+			case strings.Contains(req.URL.Host, "example.com"):
+				contentType = "image/jpeg"
+				body = referenceJPEG
+			}
+		}
+		return &http.Response{
+			StatusCode: status,
+			Header:     http.Header{"Content-Type": []string{contentType}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+			Request:    req,
+		}, nil
+	}}
+}
+
 const openAIHandlerFireFlyInvalidSizeMessage = "Invalid image size 512x512: total minimum number of pixels in the requested resolution must be at least 655,360 (got 262,144)"
+
+func newOpenAIHandlerFireFlyInvalidSizeUpstream() *openAIHandlerHTTPUpstreamStub {
+	upstream := newOpenAIHandlerFireFlyNativeResponderUpstream("unused")
+	upstream.responder = func(req *http.Request, accountID int64) (*http.Response, error) {
+		status := http.StatusOK
+		body := `{"access_token":"ims-token","expires_in":3600}`
+		if req != nil && strings.Contains(req.URL.Path, "/v2/3p-images/generate-async") {
+			status = http.StatusBadRequest
+			body = `{"error":{"message":"` + openAIHandlerFireFlyInvalidSizeMessage + `","type":"invalid_request_error"}}`
+		}
+		return &http.Response{
+			StatusCode: status,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+			Request:    req,
+		}, nil
+	}
+	return upstream
+}
+
+func requireOpenAIHandlerFireFlyRequestByPathContains(t *testing.T, upstream *openAIHandlerHTTPUpstreamStub, pathContains string) (*http.Request, []byte) {
+	t.Helper()
+
+	for i, req := range upstream.requests {
+		if req == nil || req.URL == nil || !strings.Contains(req.URL.Path, pathContains) {
+			continue
+		}
+		return req, openAIHandlerRecordedRequestBody(t, upstream, req, i)
+	}
+	require.Failf(t, "missing FireFly upstream request", "path does not contain %q", pathContains)
+	return nil, nil
+}
 
 func openAIHandlerRecordedRequestBody(t *testing.T, upstream *openAIHandlerHTTPUpstreamStub, req *http.Request, index int) []byte {
 	t.Helper()
@@ -229,6 +526,79 @@ func openAIHandlerRecordedRequestBody(t *testing.T, upstream *openAIHandlerHTTPU
 	return body
 }
 
+func requireOpenAIHandlerFireFlyNativeSubmitBody(t *testing.T, upstream *openAIHandlerHTTPUpstreamStub) []byte {
+	t.Helper()
+	_, body := requireOpenAIHandlerFireFlyRequestByPathContains(t, upstream, "/v2/3p-images/generate-async")
+	require.NotNil(t, body)
+	return body
+}
+
+func requireOpenAIHandlerFireFlyUploadRequest(t *testing.T, upstream *openAIHandlerHTTPUpstreamStub) *http.Request {
+	t.Helper()
+	req, _ := requireOpenAIHandlerFireFlyRequestByPathContains(t, upstream, "/v2/storage/image")
+	return req
+}
+
+func requireOpenAIHandlerFireFlyRequestPathSequence(t *testing.T, upstream *openAIHandlerHTTPUpstreamStub, want []string) {
+	t.Helper()
+	require.NotNil(t, upstream)
+	got := openAIHandlerFireFlyRequestPathSequence(upstream)
+	requireOpenAIHandlerFireFlySubsequence(t, got, want)
+}
+
+func openAIHandlerFireFlyRequestPathSequence(upstream *openAIHandlerHTTPUpstreamStub) []string {
+	if upstream == nil {
+		return nil
+	}
+	paths := make([]string, 0, len(upstream.requests))
+	for _, req := range upstream.requests {
+		if req == nil || req.URL == nil {
+			paths = append(paths, "")
+			continue
+		}
+		paths = append(paths, req.URL.String())
+	}
+	return paths
+}
+
+func requireOpenAIHandlerFireFlySubsequence(t *testing.T, got, want []string) {
+	t.Helper()
+	next := 0
+	for _, entry := range got {
+		if next < len(want) && strings.Contains(entry, want[next]) {
+			next++
+		}
+	}
+	require.Equalf(t, len(want), next, "missing FireFly request subsequence %v in %v", want, got)
+}
+
+func openAIHandlerFireFlyRequestsByPathContains(upstream *openAIHandlerHTTPUpstreamStub, pathContains string) []*http.Request {
+	if upstream == nil {
+		return nil
+	}
+	requests := make([]*http.Request, 0)
+	for _, req := range upstream.requests {
+		if req != nil && req.URL != nil && strings.Contains(req.URL.Path, pathContains) {
+			requests = append(requests, req)
+		}
+	}
+	return requests
+}
+
+func openAIHandlerFireFlyRequestBodiesByPathContains(t *testing.T, upstream *openAIHandlerHTTPUpstreamStub, pathContains string) [][]byte {
+	t.Helper()
+	if upstream == nil {
+		return nil
+	}
+	bodies := make([][]byte, 0)
+	for i, req := range upstream.requests {
+		if req != nil && req.URL != nil && strings.Contains(req.URL.Path, pathContains) {
+			bodies = append(bodies, openAIHandlerRecordedRequestBody(t, upstream, req, i))
+		}
+	}
+	return bodies
+}
+
 func (u *openAIHandlerHTTPUpstreamStub) requestsAccountIDsByPath(pathContains string) []int64 {
 	if u == nil {
 		return nil
@@ -243,6 +613,17 @@ func (u *openAIHandlerHTTPUpstreamStub) requestsAccountIDsByPath(pathContains st
 		}
 	}
 	return accountIDs
+}
+
+func requireOpenAIHandlerFireFlyRemoteReferenceRequest(t *testing.T, upstream *openAIHandlerHTTPUpstreamStub, rawURL string) *http.Request {
+	t.Helper()
+	for _, req := range upstream.requests {
+		if req != nil && req.URL != nil && req.URL.String() == rawURL {
+			return req
+		}
+	}
+	require.Failf(t, "missing FireFly reference request", "url %q", rawURL)
+	return nil
 }
 
 type openAIHandlerFireFlySettingRepoStub struct {
@@ -293,6 +674,491 @@ func (r *openAIHandlerFireFlySettingRepoStub) GetAll(context.Context) (map[strin
 func (r *openAIHandlerFireFlySettingRepoStub) Delete(_ context.Context, key string) error {
 	delete(r.values, key)
 	return nil
+}
+
+func TestOpenAIImages_FireFlyAccountRoutesGenerationsThroughFireFlyAdapter(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	groupID := int64(9901)
+	usageRepo := &openAIHandlerUsageLogRepoStub{}
+	upstream := newOpenAIHandlerFireFlyNativeSuccessUpstream("firefly-cat")
+	accounts := []service.Account{newOpenAIHandlerFireFlyAccount(990101, groupID)}
+	cfg := &config.Config{}
+	h := newOpenAIHandlerForFireFlyEndpointCapabilityTestWithUsageRepoAndSettingService(t, accounts, cfg, upstream, usageRepo, newOpenAIHandlerFireFlySettingService("https://firefly.test/v1"))
+
+	w, c := newOpenAIImagesHandlerTestContext(groupID, "/v1/images/generations", `{"model":"gpt-image-2","prompt":"a firefly cat","size":"1024x1024"}`)
+	configureOpenAIHandlerImageUsagePricing(t, c, 0.12, 0.34)
+	h.Images(c)
+
+	require.Equalf(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
+	requireOpenAIHandlerFireFlyRequestPathSequence(t, upstream, []string{
+		"adobeid-na1.services.adobe.com/ims/check/v6/token",
+		"/v2/3p-images/generate-async",
+		"https://poll.firefly.test/result/1",
+		"https://cdn.firefly.test/generated.jpg",
+	})
+	submitBody := requireOpenAIHandlerFireFlyNativeSubmitBody(t, upstream)
+	require.Equal(t, "a firefly cat", gjson.GetBytes(submitBody, "prompt").String())
+	require.Equal(t, "gpt-image", gjson.GetBytes(submitBody, "modelId").String())
+	require.Equal(t, 1024, int(gjson.GetBytes(submitBody, "size.width").Int()))
+	require.Equal(t, 1024, int(gjson.GetBytes(submitBody, "size.height").Int()))
+	require.Equal(t, "ZmlyZWZseS1jYXQ=", gjson.Get(w.Body.String(), "data.0.b64_json").String())
+	usageLog := requireOpenAIHandlerFireFlyImageUsageLog(t, usageRepo, 1, 0, 0, service.ImageBillingSize1K, 0.12)
+	require.NotNil(t, usageLog.InboundEndpoint)
+	require.Equal(t, EndpointImagesGenerations, *usageLog.InboundEndpoint)
+	require.NotNil(t, usageLog.UpstreamEndpoint)
+	require.Equal(t, "/v2/3p-images/generate-async", *usageLog.UpstreamEndpoint)
+}
+
+func TestOpenAIImages_FireFlyNonFailoverUpstreamErrorWritesSingleJSONBody(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	groupID := int64(9915)
+	upstream := newOpenAIHandlerFireFlyInvalidSizeUpstream()
+	accounts := []service.Account{newOpenAIHandlerFireFlyAccount(991501, groupID)}
+	h := newOpenAIHandlerForFireFlyEndpointCapabilityTestWithUsageRepoAndSettingService(t, accounts, &config.Config{}, upstream, &openAIHandlerUsageLogRepoStub{}, newOpenAIHandlerFireFlySettingService("https://firefly.test/v1"))
+
+	w, c := newOpenAIImagesHandlerTestContext(groupID, "/v1/images/generations", `{"model":"gpt-image-2","prompt":"small firefly image","size":"512x512"}`)
+	h.Images(c)
+
+	require.Equalf(t, http.StatusBadGateway, w.Code, "body=%s", w.Body.String())
+	require.Truef(t, json.Valid(w.Body.Bytes()), "body must be one valid JSON document, got %s", w.Body.String())
+	require.Equal(t, 1, strings.Count(w.Body.String(), "Upstream request failed"), "fallback error must not be duplicated")
+	require.NotContains(t, w.Body.String(), openAIHandlerFireFlyInvalidSizeMessage)
+	require.Equal(t, "Upstream request failed", gjson.Get(w.Body.String(), "error.message").String())
+	require.Equal(t, "upstream_error", gjson.Get(w.Body.String(), "error.type").String())
+}
+
+func TestOpenAIImages_HigherPriorityFireFlySelectedForCompatibleRequest(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	groupID := int64(9907)
+	var backendCalls atomic.Int32
+	backendClient := newOpenAIImageTestReqClientForHandlerTest(t, func(req *http.Request) (*http.Response, error) {
+		backendCalls.Add(1)
+		t.Fatalf("compatible FireFly request must prefer FireFly over Web Backend: %s %s", req.Method, req.URL.String())
+		return nil, context.Canceled
+	})
+	withOpenAIWebBackendAPIClientFactoryForHandlerTest(t, func(proxyURL string) (*req.Client, error) {
+		return backendClient, nil
+	})
+
+	usageRepo := &openAIHandlerUsageLogRepoStub{}
+	upstream := newOpenAIHandlerFireFlyNativeSuccessUpstream("firefly-preferred")
+	fireFly := newOpenAIHandlerFireFlyAccount(990702, groupID)
+	fireFly.Priority = -1
+	webBackend := service.Account{
+		ID:          990701,
+		Platform:    service.PlatformOpenAI,
+		Type:        service.AccountTypeOAuth,
+		Status:      service.StatusActive,
+		Schedulable: true,
+		Concurrency: 1,
+		Priority:    0,
+		GroupIDs:    []int64{groupID},
+		Credentials: map[string]any{"refresh_token": "refresh-token"},
+		Extra: map[string]any{
+			"openai_oauth_web_backend_enabled": true,
+		},
+	}
+	accounts := []service.Account{fireFly, webBackend}
+	cfg := &config.Config{}
+	h := newOpenAIHandlerForFireFlyEndpointCapabilityTestWithUsageRepoAndSettingService(t, accounts, cfg, upstream, usageRepo, newOpenAIHandlerFireFlySettingService("https://firefly.test/v1"))
+
+	w, c := newOpenAIImagesHandlerTestContext(groupID, "/v1/images/generations", `{"model":"gpt-image-2","prompt":"a compatible firefly preferred cat","size":"1024x1024"}`)
+	h.Images(c)
+
+	require.Equalf(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
+	requireOpenAIHandlerFireFlyNativeSubmitBody(t, upstream)
+	require.Equal(t, int32(0), backendCalls.Load())
+	require.Equal(t, 1, usageRepo.snapshot().calls)
+	require.NotNil(t, usageRepo.snapshot().lastLog)
+	require.NotNil(t, usageRepo.snapshot().lastLog.UpstreamEndpoint)
+	require.Equal(t, "/v2/3p-images/generate-async", *usageRepo.snapshot().lastLog.UpstreamEndpoint)
+}
+
+func TestOpenAIImages_FireFlyAccountRoutesImageReferencesToEdits(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	groupID := int64(9902)
+	usageRepo := &openAIHandlerUsageLogRepoStub{}
+	upstream := newOpenAIHandlerFireFlyNativeEditSuccessUpstream("firefly-edit")
+	accounts := []service.Account{newOpenAIHandlerFireFlyAccount(990201, groupID)}
+	cfg := &config.Config{}
+	h := newOpenAIHandlerForFireFlyEndpointCapabilityTestWithUsageRepoAndSettingService(t, accounts, cfg, upstream, usageRepo, newOpenAIHandlerFireFlySettingService("https://firefly.test"))
+
+	w, c := newOpenAIImagesHandlerTestContext(groupID, "/v1/images/edits", `{"model":"gpt-image-2","prompt":"edit a firefly cat","image":"https://example.com/ref.png"}`)
+	configureOpenAIHandlerImageUsagePricing(t, c, 0.12, 0.34)
+	h.Images(c)
+
+	require.Equalf(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
+	requireOpenAIHandlerFireFlyRequestPathSequence(t, upstream, []string{
+		"adobeid-na1.services.adobe.com/ims/check/v6/token",
+		"https://example.com/ref.png",
+		"/v2/storage/image",
+		"/v2/3p-images/generate-async",
+		"https://poll.firefly.test/result/1",
+		"https://cdn.firefly.test/generated.jpg",
+	})
+	requireOpenAIHandlerFireFlyRemoteReferenceRequest(t, upstream, "https://example.com/ref.png")
+	requireOpenAIHandlerFireFlyUploadRequest(t, upstream)
+	submitBody := requireOpenAIHandlerFireFlyNativeSubmitBody(t, upstream)
+	require.Equal(t, "edit a firefly cat", gjson.GetBytes(submitBody, "prompt").String())
+	require.Equal(t, "blob-ref", gjson.GetBytes(submitBody, "referenceBlobs.0.id").String())
+	require.Equal(t, "ZmlyZWZseS1lZGl0", gjson.Get(w.Body.String(), "data.0.b64_json").String())
+	usageLog := requireOpenAIHandlerFireFlyImageUsageLog(t, usageRepo, 1, 1, 0, service.ImageBillingSize2K, 0.34)
+	require.NotNil(t, usageLog.InboundEndpoint)
+	require.Equal(t, EndpointImagesEdits, *usageLog.InboundEndpoint)
+	require.NotNil(t, usageLog.UpstreamEndpoint)
+	require.Equal(t, "/v2/3p-images/generate-async", *usageLog.UpstreamEndpoint)
+}
+
+func TestOpenAIImages_FireFlyRemoteImageHeaderTimeoutReturns502WithoutFailover(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	groupID := int64(9922)
+	firstAccount := newOpenAIHandlerFireFlyAccount(992201, groupID)
+	firstAccount.Priority = 0
+	secondAccount := newOpenAIHandlerFireFlyAccount(992202, groupID)
+	secondAccount.Priority = 10
+	accounts := []service.Account{firstAccount, secondAccount}
+	timeoutErr := &service.UpstreamResponseHeaderTimeoutError{Timeout: 30 * time.Second, Err: context.DeadlineExceeded}
+	referenceDownloads := 0
+	upstream := &openAIHandlerHTTPUpstreamStub{responder: func(req *http.Request, _ int64) (*http.Response, error) {
+		if req != nil && req.URL.String() == "https://example.com/ref.png" {
+			referenceDownloads++
+			return nil, timeoutErr
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"access_token":"ims-token","expires_in":3600}`)),
+			Request:    req,
+		}, nil
+	}}
+	h := newOpenAIHandlerForFireFlyEndpointCapabilityTestWithUsageRepoAndSettingService(t, accounts, &config.Config{}, upstream, nil, newOpenAIHandlerFireFlySettingService("https://firefly.test/v1"))
+	h.maxAccountSwitches = 2
+
+	w, c := newOpenAIImagesHandlerTestContext(groupID, "/v1/images/edits", `{"model":"gpt-image-2","prompt":"edit a timeout image","image":"https://example.com/ref.png"}`)
+	h.Images(c)
+
+	require.Equalf(t, http.StatusBadGateway, w.Code, "body=%s", w.Body.String())
+	require.Equal(t, "upstream_error", gjson.Get(w.Body.String(), "error.type").String())
+	require.Equal(t, "upstream_timeout", gjson.Get(w.Body.String(), "error.code").String())
+	require.Equal(t, 1, referenceDownloads, "typed timeout must not retry or switch accounts")
+	tokenAccountIDs := upstream.requestsAccountIDsByPath("/ims/check/v6/token")
+	require.Len(t, tokenAccountIDs, 1, "typed timeout must remain terminal in the Images handler")
+}
+
+func TestOpenAIImages_FireFlySubmit500RetriesSameAccountAndRecordsUsage(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	groupID := int64(9903)
+	firstAccountID := int64(990301)
+	secondAccountID := int64(990302)
+	usageRepo := &openAIHandlerUsageLogRepoStub{}
+	submitCalls := 0
+	var submitAccountIDs []int64
+	upstream := &openAIHandlerHTTPUpstreamStub{responder: func(req *http.Request, accountID int64) (*http.Response, error) {
+		status := http.StatusOK
+		contentType := "application/json"
+		body := `{"access_token":"ims-token","expires_in":3600}`
+		header := http.Header{"Content-Type": []string{contentType}}
+		if req != nil {
+			switch {
+			case strings.Contains(req.URL.Path, "/v2/3p-images/generate-async"):
+				submitCalls++
+				submitAccountIDs = append(submitAccountIDs, accountID)
+				if submitCalls == 1 {
+					status = http.StatusInternalServerError
+					header.Set("X-Request-Id", "req_firefly_failover_a")
+					body = `{"error":{"type":"api_error","code":"runtime_error","message":"firefly temporarily unavailable"}}`
+				} else {
+					status = http.StatusAccepted
+					header.Set("X-Request-Id", "req_firefly_failover_b")
+					body = `{"links":{"result":{"href":"https://poll.firefly.test/result/failover"}}}`
+				}
+			case strings.Contains(req.URL.Host, "poll.firefly.test"):
+				body = `{"status":"succeeded","outputs":[{"presignedUrl":"https://cdn.firefly.test/failover.jpg"}]}`
+			case strings.Contains(req.URL.Host, "cdn.firefly.test"):
+				contentType = "image/jpeg"
+				header.Set("Content-Type", contentType)
+				body = "firefly-failover"
+			}
+		}
+		return &http.Response{
+			StatusCode: status,
+			Header:     header,
+			Body:       io.NopCloser(strings.NewReader(body)),
+			Request:    req,
+		}, nil
+	}}
+	firstAccount := newOpenAIHandlerFireFlyAccount(firstAccountID, groupID)
+	firstAccount.Priority = 0
+	secondAccount := newOpenAIHandlerFireFlyAccount(secondAccountID, groupID)
+	secondAccount.Priority = 10
+	accounts := []service.Account{firstAccount, secondAccount}
+	cfg := &config.Config{}
+	h := newOpenAIHandlerForFireFlyEndpointCapabilityTestWithUsageRepoAndSettingService(t, accounts, cfg, upstream, usageRepo, newOpenAIHandlerFireFlySettingService("https://firefly.test/v1"))
+	h.maxAccountSwitches = 2
+
+	w, c := newOpenAIImagesHandlerTestContext(groupID, "/v1/images/generations", `{"model":"gpt-image-2","prompt":"draw a firefly failover cat"}`)
+	h.Images(c)
+
+	require.Equal(t, []int64{firstAccountID, firstAccountID}, submitAccountIDs, "submit 500 retry must remain on the same account and route")
+	require.Equalf(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
+	require.Equal(t, "ZmlyZWZseS1mYWlsb3Zlcg==", gjson.Get(w.Body.String(), "data.0.b64_json").String())
+	require.Equal(t, 1, usageRepo.snapshot().calls)
+	require.NotNil(t, usageRepo.snapshot().lastLog)
+	require.NotNil(t, usageRepo.snapshot().lastLog.UpstreamEndpoint)
+	require.Equal(t, "/v2/3p-images/generate-async", *usageRepo.snapshot().lastLog.UpstreamEndpoint)
+
+	_, hasOpsFailure := c.Get(service.OpsUpstreamErrorsKey)
+	require.False(t, hasOpsFailure, "a recovered same-route submit retry must not be recorded as account failover")
+}
+
+func TestOpenAIImages_FireFlySubmit503RetriesSameAccountThenSwitchesAccount(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	groupID := int64(99031)
+	firstAccountID := int64(9903101)
+	secondAccountID := int64(9903102)
+	usageRepo := &openAIHandlerUsageLogRepoStub{}
+	var submitAccountIDs []int64
+	upstream := &openAIHandlerHTTPUpstreamStub{responder: func(req *http.Request, accountID int64) (*http.Response, error) {
+		status := http.StatusOK
+		contentType := "application/json"
+		body := `{"access_token":"ims-token","guestId":"guest","expires_in":3600}`
+		if req != nil {
+			switch {
+			case strings.Contains(req.URL.Path, "/v2/3p-images/generate-async"):
+				submitAccountIDs = append(submitAccountIDs, accountID)
+				if accountID == firstAccountID {
+					status = http.StatusServiceUnavailable
+					body = `{"error":{"type":"server_error","code":"service_unavailable","message":"generation temporarily unavailable"}}`
+				} else {
+					status = http.StatusAccepted
+					body = `{"links":{"result":{"href":"https://poll.firefly.test/result/account-failover"}}}`
+				}
+			case strings.Contains(req.URL.Host, "poll.firefly.test"):
+				body = `{"status":"succeeded","outputs":[{"presignedUrl":"https://cdn.firefly.test/account-failover.jpg"}]}`
+			case strings.Contains(req.URL.Host, "cdn.firefly.test"):
+				contentType = "image/jpeg"
+				body = "firefly-account-failover"
+			}
+		}
+		return &http.Response{
+			StatusCode: status,
+			Header:     http.Header{"Content-Type": []string{contentType}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+			Request:    req,
+		}, nil
+	}}
+	firstAccount := newOpenAIHandlerFireFlyAccount(firstAccountID, groupID)
+	firstAccount.Priority = 0
+	secondAccount := newOpenAIHandlerFireFlyAccount(secondAccountID, groupID)
+	secondAccount.Priority = 10
+	h := newOpenAIHandlerForFireFlyEndpointCapabilityTestWithUsageRepoAndSettingService(
+		t,
+		[]service.Account{firstAccount, secondAccount},
+		&config.Config{},
+		upstream,
+		usageRepo,
+		newOpenAIHandlerFireFlySettingService("https://firefly.test/v1"),
+	)
+	h.maxAccountSwitches = 2
+
+	w, c := newOpenAIImagesHandlerTestContext(groupID, "/v1/images/generations", `{"model":"gpt-image-2","prompt":"draw after account failover"}`)
+	h.Images(c)
+
+	require.Equal(t, []int64{firstAccountID, firstAccountID, secondAccountID}, submitAccountIDs)
+	require.Equalf(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
+	require.Equal(t, "ZmlyZWZseS1hY2NvdW50LWZhaWxvdmVy", gjson.Get(w.Body.String(), "data.0.b64_json").String())
+	require.Equal(t, 1, usageRepo.snapshot().calls)
+}
+
+func TestOpenAIImages_FireFlySubmitClientStatusSwitchesAccountWithoutInnerRetry(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	for index, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{name: "401", status: http.StatusUnauthorized, body: `{"error":{"type":"authentication_error","code":"invalid_token","message":"Oauth token is not valid"}}`},
+		{name: "429", status: http.StatusTooManyRequests, body: `{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"rate limited on submit"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			groupID := int64(99032 + index)
+			firstAccountID := int64(9903201 + index*10)
+			secondAccountID := firstAccountID + 1
+			var submitAccountIDs []int64
+			upstream := &openAIHandlerHTTPUpstreamStub{responder: func(req *http.Request, accountID int64) (*http.Response, error) {
+				status := http.StatusOK
+				contentType := "application/json"
+				body := `{"access_token":"ims-token","guestId":"guest","expires_in":3600}`
+				if req != nil {
+					switch {
+					case strings.Contains(req.URL.Path, "/v2/3p-images/generate-async"):
+						submitAccountIDs = append(submitAccountIDs, accountID)
+						if accountID == firstAccountID {
+							status = tc.status
+							body = tc.body
+						} else {
+							status = http.StatusAccepted
+							body = `{"links":{"result":{"href":"https://poll.firefly.test/result/client-status-account-failover"}}}`
+						}
+					case strings.Contains(req.URL.Host, "poll.firefly.test"):
+						body = `{"status":"succeeded","outputs":[{"presignedUrl":"https://cdn.firefly.test/client-status-account-failover.jpg"}]}`
+					case strings.Contains(req.URL.Host, "cdn.firefly.test"):
+						contentType = "image/jpeg"
+						body = "firefly-client-status-account-failover"
+					}
+				}
+				return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": []string{contentType}}, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+			}}
+			firstAccount := newOpenAIHandlerFireFlyAccount(firstAccountID, groupID)
+			firstAccount.Priority = 0
+			secondAccount := newOpenAIHandlerFireFlyAccount(secondAccountID, groupID)
+			secondAccount.Priority = 10
+			h := newOpenAIHandlerForFireFlyEndpointCapabilityTestWithUsageRepoAndSettingService(
+				t,
+				[]service.Account{firstAccount, secondAccount},
+				&config.Config{},
+				upstream,
+				&openAIHandlerUsageLogRepoStub{},
+				newOpenAIHandlerFireFlySettingService("https://firefly.test/v1"),
+			)
+			h.maxAccountSwitches = 2
+			w, c := newOpenAIImagesHandlerTestContext(groupID, "/v1/images/generations", `{"model":"gpt-image-2","prompt":"draw after client status failover"}`)
+
+			h.Images(c)
+
+			require.Equal(t, []int64{firstAccountID, secondAccountID}, submitAccountIDs, "client-status submit must skip inner retry but allow the outer account switch")
+			require.Equalf(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
+			require.Equal(t, "ZmlyZWZseS1jbGllbnQtc3RhdHVzLWFjY291bnQtZmFpbG92ZXI=", gjson.Get(w.Body.String(), "data.0.b64_json").String())
+		})
+	}
+}
+
+func TestOpenAIImages_FireFlyContentPolicyErrorUsesOpenAIImagesErrorFormat(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	groupID := int64(9904)
+	upstream := &openAIHandlerHTTPUpstreamStub{responder: func(req *http.Request, accountID int64) (*http.Response, error) {
+		status := http.StatusOK
+		header := http.Header{"Content-Type": []string{"application/json"}}
+		body := `{"access_token":"ims-token","expires_in":3600}`
+		if req != nil && strings.Contains(req.URL.Path, "/v2/3p-images/generate-async") {
+			status = http.StatusBadRequest
+			header.Set("X-Request-Id", "req_firefly_policy")
+			body = `{"error":{"message":"content rejected by policy","code":"content_policy_violation"}}`
+		}
+		return &http.Response{
+			StatusCode: status,
+			Header:     header,
+			Body:       io.NopCloser(strings.NewReader(body)),
+			Request:    req,
+		}, nil
+	}}
+	accounts := []service.Account{newOpenAIHandlerFireFlyAccount(990401, groupID)}
+	cfg := &config.Config{}
+	h := newOpenAIHandlerForFireFlyEndpointCapabilityTestWithUsageRepoAndSettingService(t, accounts, cfg, upstream, nil, newOpenAIHandlerFireFlySettingService("https://firefly.test/v1"))
+
+	w, c := newOpenAIImagesHandlerTestContext(groupID, "/v1/images/generations", `{"model":"gpt-image-2","prompt":"blocked content"}`)
+	h.Images(c)
+
+	require.Equalf(t, http.StatusBadGateway, w.Code, "body=%s", w.Body.String())
+	require.Equal(t, "upstream_error", gjson.Get(w.Body.String(), "error.type").String())
+	require.False(t, gjson.Get(w.Body.String(), "error.code").Exists())
+	require.Equal(t, "Upstream request failed", gjson.Get(w.Body.String(), "error.message").String())
+	require.NotContains(t, w.Body.String(), "content rejected by policy")
+}
+
+func TestOpenAIImages_FireFlyUnsafePollErrorUsesContentPolicyCode(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const upstreamMessage = "The generated images appear to be unsafe. Try modifying the prompts or the seeds."
+	groupID := int64(9924)
+	upstream := newOpenAIHandlerFireFlyNativeResponderUpstream("unused")
+	upstream.responder = func(req *http.Request, accountID int64) (*http.Response, error) {
+		status := http.StatusOK
+		body := `{"access_token":"ims-token","expires_in":3600}`
+		if req != nil {
+			switch {
+			case strings.Contains(req.URL.Path, "/v2/3p-images/generate-async"):
+				status = http.StatusAccepted
+				body = `{"links":{"result":{"href":"https://poll.firefly.test/result/unsafe-images"}}}`
+			case strings.Contains(req.URL.Host, "poll.firefly.test"):
+				body = `{"status":"failed","error_code":"upstream_error","message":"` + upstreamMessage + `"}`
+			}
+		}
+		return &http.Response{
+			StatusCode: status,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+			Request:    req,
+		}, nil
+	}
+	accounts := []service.Account{newOpenAIHandlerFireFlyAccount(992401, groupID)}
+	h := newOpenAIHandlerForFireFlyEndpointCapabilityTestWithUsageRepoAndSettingService(t, accounts, &config.Config{}, upstream, nil, newOpenAIHandlerFireFlySettingService("https://firefly.test/v1"))
+
+	w, c := newOpenAIImagesHandlerTestContext(groupID, "/v1/images/generations", `{"model":"gpt-image-2","prompt":"blocked content"}`)
+	h.Images(c)
+
+	require.Equalf(t, http.StatusBadRequest, w.Code, "body=%s", w.Body.String())
+	require.Equal(t, "invalid_request_error", gjson.Get(w.Body.String(), "error.type").String())
+	require.Equal(t, "content_policy_violation", gjson.Get(w.Body.String(), "error.code").String())
+	require.Equal(t, upstreamMessage, gjson.Get(w.Body.String(), "error.message").String())
+}
+
+func TestOpenAIImages_FireFlyProxyCredentialRedactedFromUpstreamError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	groupID := int64(9905)
+	upstream := &openAIHandlerHTTPUpstreamStub{err: errors.New("proxyconnect tcp: proxy http://user:pass@127.0.0.1:8080 refused")}
+	account := newOpenAIHandlerFireFlyAccount(990501, groupID)
+	account.Proxy.Protocol = service.ProxyProtocolHTTP
+	account.Proxy.Host = "127.0.0.1"
+	account.Proxy.Port = 8080
+	account.Proxy.Username = "user"
+	account.Proxy.Password = "pass"
+	cfg := &config.Config{}
+	h := newOpenAIHandlerForFireFlyEndpointCapabilityTestWithUsageRepoAndSettingService(t, []service.Account{account}, cfg, upstream, nil, newOpenAIHandlerFireFlySettingService("https://firefly.test/v1"))
+
+	w, c := newOpenAIImagesHandlerTestContext(groupID, "/v1/images/generations", `{"model":"gpt-image-2","prompt":"draw a cat"}`)
+	h.Images(c)
+
+	require.NotEqual(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
+	requireFireFlyProxyCredentialRedacted(t, w.Body.String())
+	if rawMessage, ok := c.Get(service.OpsUpstreamErrorMessageKey); ok {
+		requireFireFlyProxyCredentialRedacted(t, rawMessage)
+	}
+	if rawDetail, ok := c.Get(service.OpsUpstreamErrorDetailKey); ok {
+		requireFireFlyProxyCredentialRedacted(t, rawDetail)
+	}
+	if rawEvents, ok := c.Get(service.OpsUpstreamErrorsKey); ok {
+		events, ok := rawEvents.([]*service.OpsUpstreamErrorEvent)
+		require.True(t, ok)
+		for _, event := range events {
+			requireFireFlyProxyCredentialRedacted(t, event.Message)
+			requireFireFlyProxyCredentialRedacted(t, event.Detail)
+			requireFireFlyProxyCredentialRedacted(t, event.UpstreamURL)
+		}
+	}
+}
+
+func requireFireFlyProxyCredentialRedacted(t *testing.T, value any) {
+	t.Helper()
+	text := ""
+	if value != nil {
+		text = strings.TrimSpace(fmt.Sprint(value))
+	}
+	require.NotContains(t, text, "user:pass")
+	require.NotContains(t, text, "user@")
+	require.NotContains(t, text, "user:")
+	require.NotContains(t, text, ":pass")
+	require.NotContains(t, text, "pass@")
 }
 
 func TestOpenAIImages_APIKeyRouteUsesNativeImagesUpstreamAndImagesEgress(t *testing.T) {
@@ -449,6 +1315,77 @@ func TestOpenAIImages_APIKeyPoolModeRetriesSameAccountWithoutProxyPool(t *testin
 	require.Equalf(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
 	require.Equal(t, []int64{accountID, accountID}, upstream.calls)
 	require.Equal(t, "cG9vbC1yZXRyeQ==", gjson.Get(w.Body.String(), "data.0.b64_json").String())
+}
+
+func TestOpenAIImages_HigherPriorityAccountWinsOverStickySession(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	groupID := int64(9702)
+	stickyAccountID := int64(970201)
+	fallbackAccountID := int64(970202)
+	accounts := []service.Account{
+		{
+			ID:          stickyAccountID,
+			Platform:    service.PlatformOpenAI,
+			Type:        service.AccountTypeAPIKey,
+			Status:      service.StatusActive,
+			Schedulable: true,
+			Concurrency: 1,
+			Priority:    10,
+			GroupIDs:    []int64{groupID},
+			Credentials: map[string]any{"api_key": "sk-sticky-images"},
+		},
+		{
+			ID:          fallbackAccountID,
+			Platform:    service.PlatformOpenAI,
+			Type:        service.AccountTypeAPIKey,
+			Status:      service.StatusActive,
+			Schedulable: true,
+			Concurrency: 1,
+			Priority:    0,
+			GroupIDs:    []int64{groupID},
+			Credentials: map[string]any{"api_key": "sk-fallback-images"},
+		},
+	}
+	cfg := &config.Config{}
+	cfg.Gateway.Scheduling.LoadBatchEnabled = false
+	cfg.Gateway.OpenAIWS.LBTopK = 1
+	stickyCache := &openAIHandlerStickyCacheStub{accountID: stickyAccountID}
+	var accountAcquireAttempts atomic.Int32
+	concurrencyCache := &concurrencyCacheMock{
+		acquireUserSlotFn: func(ctx context.Context, userID int64, maxConcurrency int, requestID string) (bool, error) {
+			return true, nil
+		},
+		acquireAccountSlotFn: func(ctx context.Context, accountID int64, maxConcurrency int, requestID string) (bool, error) {
+			return accountAcquireAttempts.Add(1) > 1, nil
+		},
+		incrementAccountWaitCountFn: func(ctx context.Context, accountID int64, maxWait int) (bool, error) {
+			return true, nil
+		},
+	}
+	upstream := &openAIHandlerHTTPUpstreamStub{
+		statusCode: http.StatusOK,
+		headers: http.Header{
+			"Content-Type": []string{"application/json"},
+			"X-Request-Id": []string{"req_images_queue_retry"},
+		},
+		body: `{"created":1710000000,"data":[{"b64_json":"cmV0cmllZA==","revised_prompt":"draw a retry cat","output_format":"png"}],"usage":{"input_tokens":11,"output_tokens":22,"output_tokens_details":{"image_tokens":1}}}`,
+	}
+	h := newOpenAIHandlerForImageSlotTestWithCache(t, accounts, cfg, upstream, stickyCache, concurrencyCache)
+	h.maxAccountSwitches = 2
+
+	w, c := newOpenAIImagesHandlerTestContext(groupID, "/openai/v1/images/generations", `{"model":"gpt-image-2","prompt":"draw a retry cat"}`)
+	c.Request.Header.Set("session_id", "sticky-images-queue-full-session")
+	h.Images(c)
+
+	require.Equalf(t, http.StatusOK, w.Code, "body=%s", w.Body.String())
+	require.Equal(t, fallbackAccountID, upstream.lastAccountID)
+	require.Equal(t, int32(2), accountAcquireAttempts.Load(), "the scheduler probes the highest-priority account before the handler waits for its slot")
+	require.Positive(t, stickyCache.getSessionCalls)
+	require.Positive(t, stickyCache.setSessionCalls)
+	require.Zero(t, stickyCache.refreshCalls)
+	require.Equal(t, fallbackAccountID, stickyCache.setAccountID)
+	require.Equal(t, "cmV0cmllZA==", gjson.Get(w.Body.String(), "data.0.b64_json").String())
 }
 
 func TestOpenAIImages_UpstreamErrorStreamWithoutImagesReturnsErrorAndSkipsUsage(t *testing.T) {
@@ -793,6 +1730,49 @@ func TestOpenAIImages_BillingEligibilityErrorReturnsLocalizedChineseMessage(t *t
 	require.Contains(t, gjson.Get(w.Body.String(), "error.message").String(), "专业版订阅")
 }
 
+func TestOpenAIImages_CompositeMultipartPreservesRequestedModel(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	groupID := int64(2902)
+	usageRepo := &openAIHandlerUsageLogRepoStub{}
+	upstream := &openAIHandlerHTTPUpstreamStub{
+		statusCode: http.StatusOK,
+		headers:    http.Header{"Content-Type": []string{"application/json"}},
+		body:       `{"data":[{"b64_json":"aGVsbG8="}]}`,
+	}
+	accounts := []service.Account{{
+		ID: 2903, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+		Status: service.StatusActive, Schedulable: true, Concurrency: 1, GroupIDs: []int64{groupID},
+		Credentials: map[string]any{"api_key": "image-key", "model_mapping": map[string]any{"gpt-image-2": "gpt-image-1"}},
+	}}
+	h := newOpenAIHandlerForEndpointCapabilityTestWithUsageRepo(t, accounts, &config.Config{}, upstream, usageRepo)
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	require.NoError(t, writer.WriteField("model", "public-image"))
+	require.NoError(t, writer.WriteField("prompt", "edit"))
+	require.NoError(t, writer.WriteField("size", "1024x1024"))
+	part, err := writer.CreateFormFile("image", "input.png")
+	require.NoError(t, err)
+	_, err = part.Write([]byte("image-bytes"))
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+	w, c := newOpenAIImagesHandlerTestContext(groupID, "/openai/v1/images/edits", body.String())
+	c.Request.Header.Set("Content-Type", writer.FormDataContentType())
+	c.Request = c.Request.WithContext(service.WithCompositeRouteDecision(c.Request.Context(), service.CompositeRouteDecision{
+		Matched: true, TargetPlatform: service.PlatformOpenAI, PublicModel: "public-image", UpstreamModel: "gpt-image-2",
+	}))
+	configureOpenAIHandlerImageUsagePricing(t, c, 0.02, 0.04)
+	h.Images(c)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	log := requireOpenAIHandlerFireFlyImageUsageLog(t, usageRepo, 1, 1, 0, "1K", 0.02)
+	require.Equal(t, "public-image", log.RequestedModel)
+	require.Equal(t, "public-image", log.Model)
+	routingModel, ok := service.ResolvedUpstreamModelFromContext(c.Request.Context())
+	require.True(t, ok)
+	require.Equal(t, "gpt-image-2", routingModel)
+	require.NotNil(t, log.UpstreamModel)
+	require.Equal(t, "gpt-image-1", *log.UpstreamModel)
+}
+
 func TestOpenAIImages_RouteCapturesInboundEndpointBeforeAsyncUsageTask(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -974,6 +1954,26 @@ func (s *openAIImagesUserRPMCacheStub) GetUserRPM(ctx context.Context, userID in
 	return s.userCount, nil
 }
 
+func newOpenAIHandlerFireFlyAccount(accountID, groupID int64) service.Account {
+	proxyID := int64(990000)
+	return service.Account{
+		ID:          accountID,
+		Platform:    service.PlatformOpenAI,
+		Type:        service.AccountTypeFireFly,
+		Status:      service.StatusActive,
+		Schedulable: true,
+		Concurrency: 1,
+		GroupIDs:    []int64{groupID},
+		Credentials: map[string]any{},
+		ProxyID:     &proxyID,
+		Proxy: &service.Proxy{
+			ID:       proxyID,
+			Protocol: service.ProxyProtocolDirect,
+			Status:   service.StatusActive,
+		},
+	}
+}
+
 func newOpenAIImagesHandlerTestContext(groupID int64, path string, body string) (*httptest.ResponseRecorder, *gin.Context) {
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
@@ -998,6 +1998,45 @@ func newOpenAIImageSlotTestConcurrencyCache() *concurrencyCacheMock {
 			return true, nil
 		},
 	}
+}
+
+func newOpenAIHandlerForImageSlotTestWithCache(t *testing.T, accounts []service.Account, cfg *config.Config, httpUpstream service.HTTPUpstream, gatewayCache service.GatewayCache, cache *concurrencyCacheMock) *OpenAIGatewayHandler {
+	t.Helper()
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
+	cfg.RunMode = config.RunModeSimple
+	if cache == nil {
+		cache = newOpenAIImageSlotTestConcurrencyCache()
+	}
+	concurrencyService := service.NewConcurrencyService(cache)
+	billingCacheService := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg)
+	if httpUpstream == nil {
+		httpUpstream = &openAIHandlerHTTPUpstreamStub{}
+	}
+	gatewayService := service.NewOpenAIGatewayService(
+		openAIHandlerAccountRepoStub{accounts: accounts},
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		gatewayCache,
+		cfg,
+		nil,
+		concurrencyService,
+		service.NewBillingService(cfg, nil),
+		nil,
+		billingCacheService,
+		httpUpstream,
+		&service.DeferredService{},
+		nil,
+		nil,
+		nil,
+		nil,
+		newOpenAIHandlerFireFlySettingService("https://firefly.test/v1"),
+	)
+	return NewOpenAIGatewayHandler(gatewayService, nil, concurrencyService, billingCacheService, &service.APIKeyService{}, nil, nil, nil, nil, cfg)
 }
 
 func withOpenAIWebBackendAPIClientFactoryForHandlerTest(t *testing.T, factory func(proxyURL string) (*req.Client, error)) {

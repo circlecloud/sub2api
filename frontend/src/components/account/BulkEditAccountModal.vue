@@ -1038,8 +1038,52 @@
         </div>
       </div>
 
+      <!-- FireFly anonymous credential count -->
+      <div v-if="allOpenAIFireFly" class="border-t border-gray-200 pt-4 dark:border-dark-600">
+        <div class="mb-3 flex items-center justify-between">
+          <div class="flex-1 pr-4">
+            <label
+              id="bulk-edit-firefly-anonymous-credential-count-label"
+              class="input-label mb-0"
+              for="bulk-edit-firefly-anonymous-credential-count-enabled"
+            >
+              {{ t('admin.accounts.firefly.anonymousCredentialCount') }}
+            </label>
+            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+              {{ t('admin.accounts.firefly.anonymousCredentialCountHint') }}
+            </p>
+          </div>
+          <input
+            v-model="enableFireFlyAnonymousCredentialCount"
+            id="bulk-edit-firefly-anonymous-credential-count-enabled"
+            type="checkbox"
+            aria-controls="bulk-edit-firefly-anonymous-credential-count-body"
+            class="rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+          />
+        </div>
+        <div
+          id="bulk-edit-firefly-anonymous-credential-count-body"
+          :class="!enableFireFlyAnonymousCredentialCount && 'pointer-events-none opacity-50'"
+          role="group"
+          aria-labelledby="bulk-edit-firefly-anonymous-credential-count-label"
+        >
+          <input
+            v-model.number="fireflyAnonymousCredentialCount"
+            type="number"
+            min="1"
+            max="128"
+            step="1"
+            :disabled="!enableFireFlyAnonymousCredentialCount"
+            class="input"
+            :class="!enableFireFlyAnonymousCredentialCount && 'cursor-not-allowed opacity-50'"
+            data-testid="bulk-edit-firefly-anonymous-credential-count"
+          />
+        </div>
+      </div>
+
       <!-- OpenAI OAuth images backend scheduling -->
       <div
+        v-if="allOpenAIOAuthAccounts"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
       >
         <div class="mb-3 flex items-center justify-between">
@@ -1903,23 +1947,17 @@ const allOpenAISetupToken = computed(() => openAIUniformAccountType.value === 's
 const allOpenAIOAuthLike = computed(() => allOpenAIOAuth.value || allOpenAISetupToken.value)
 
 // 严格 OAuth（不含 setup-token）：namespace 摊平兼容开关只对 OAuth 账号生效
-const allOpenAIOAuthOnly = computed(() => {
-  return (
+const allOpenAIOAuthOnly = allOpenAIOAuth
+const allOpenAIAPIKey = computed(() => openAIUniformAccountType.value === 'apikey')
+const allOpenAIFireFly = computed(
+  () =>
     targetSelectedPlatforms.value.length === 1 &&
     targetSelectedPlatforms.value[0] === 'openai' &&
-    targetSelectedTypes.value.length > 0 &&
-    targetSelectedTypes.value.every(t => t === 'oauth')
-  )
-})
-
-const allOpenAIAPIKey = computed(() => {
-  return (
-    targetSelectedPlatforms.value.length === 1 &&
-    targetSelectedPlatforms.value[0] === 'openai' &&
-    targetSelectedTypes.value.length > 0 &&
-    targetSelectedTypes.value.every(t => t === 'apikey')
-  )
-})
+    targetSelectedTypes.value.length === 1 &&
+    targetSelectedTypes.value[0] === 'firefly'
+)
+const allOpenAIApikeyAccounts = allOpenAIAPIKey
+const allOpenAIOAuthAccounts = allOpenAIOAuth
 
 // 上游倍率自动探测已放宽到全部 API-key 平台：只要求所选类型全为 apikey，
 // 平台不限（sub2api 上游即可应答 /v1/sub2api/billing）。
@@ -1930,7 +1968,15 @@ const allBillingProbeCapable = computed(() => {
   )
 })
 
-// 是否全部为支持请求头覆写的平台/账号类型
+const selectedOpenAIWSModeAccountType = computed<AccountType | null>(() => {
+  if (allOpenAIOAuthLike.value) return 'oauth'
+  if (allOpenAIApikeyAccounts.value) return 'apikey'
+  return null
+})
+const showOpenAIPassthroughSection = computed(() => openAIUniformAccountType.value !== null)
+const showOpenAIWSModeSection = computed(() => allOpenAIOAuthLike.value)
+const showOpenAICompactSection = computed(() => openAIUniformAccountType.value !== null && capabilities.value.can_edit_compact)
+
 // 所选平台 × 所选类型的全组合均需具备覆写资格（实际选中账号是该组合的子集，
 // 按交叉积判定偏保守但绝不放行不合资格的账号）
 const allHeaderOverrideCapable = computed(() => {
@@ -2017,6 +2063,7 @@ const updateOpenAICompactModelMapping = ref(false)
 const enableOpenAIWSMode = ref(false)
 const enableOpenAIAPIKeyWSMode = ref(false)
 const enableUpstreamBillingAutoProbe = ref(false)
+const enableFireFlyAnonymousCredentialCount = ref(false)
 const enableCodexCLIOnly = ref(false)
 const enableCodexCLIOnlyAppServer = ref(false)
 const enableRpmLimit = ref(false)
@@ -2062,6 +2109,7 @@ const compactModelMappingRows = ref<ModelMapping[]>([])
 const openaiOAuthResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
 const openaiAPIKeyResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
 const upstreamBillingAutoProbeMode = ref<'enabled' | 'disabled'>('enabled')
+const fireflyAnonymousCredentialCount = ref(8)
 const codexCLIOnlyEnabled = ref(false)
 const codexCLIOnlyAppServerEnabled = ref(false)
 type CodexFingerprintMode = 'off' | 'device' | 'session' | 'full'
@@ -2550,7 +2598,12 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
     updates.upstream_billing_probe_enabled = upstreamBillingAutoProbeMode.value === 'enabled'
   }
 
-  if (enableCodexCLIOnly.value) {
+  if (enableFireFlyAnonymousCredentialCount.value && allOpenAIFireFly.value) {
+    credentials.anonymous_credential_count = Number(fireflyAnonymousCredentialCount.value)
+    credentialsChanged = true
+  }
+
+  if (enableCodexCLIOnly.value && allOpenAIOAuth.value) {
     const extra = ensureExtra()
     extra.codex_cli_only = codexCLIOnlyEnabled.value
   }
@@ -2698,6 +2751,7 @@ const handleSubmit = async () => {
     enableOpenAIWSMode.value ||
     enableOpenAIAPIKeyWSMode.value ||
     enableUpstreamBillingAutoProbe.value ||
+    enableFireFlyAnonymousCredentialCount.value ||
     enableCodexCLIOnly.value ||
     enableCodexCLIOnlyAppServer.value ||
     enableCodexFingerprintMode.value ||
@@ -2731,6 +2785,14 @@ const handleSubmit = async () => {
     })
     if (headerError) {
       appStore.showError(t(`admin.accounts.headerOverride.${headerError}`))
+      return
+    }
+  }
+
+  if (enableFireFlyAnonymousCredentialCount.value && allOpenAIFireFly.value) {
+    const count = Number(fireflyAnonymousCredentialCount.value)
+    if (!Number.isFinite(count) || !Number.isInteger(count) || count < 1 || count > 128) {
+      appStore.showError(t('admin.accounts.firefly.anonymousCredentialCountInvalid'))
       return
     }
   }
@@ -2857,6 +2919,7 @@ watch(
       enableOpenAIWSMode.value = false
       enableOpenAIAPIKeyWSMode.value = false
       enableUpstreamBillingAutoProbe.value = false
+      enableFireFlyAnonymousCredentialCount.value = false
       enableCodexCLIOnly.value = false
       enableCodexCLIOnlyAppServer.value = false
       enableCodexFingerprintMode.value = false
@@ -2900,6 +2963,7 @@ watch(
       openaiOAuthResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
       openaiAPIKeyResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
       upstreamBillingAutoProbeMode.value = 'enabled'
+      fireflyAnonymousCredentialCount.value = 8
       codexCLIOnlyEnabled.value = false
       codexCLIOnlyAppServerEnabled.value = false
       rpmLimitEnabled.value = false

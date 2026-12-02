@@ -1016,7 +1016,50 @@ export type KnownAccountPlatform = 'anthropic' | 'openai' | 'gemini' | 'antigrav
 export type AccountPlatform = KnownAccountPlatform | (string & {})
 export type AccountType = 'oauth' | 'web' | 'setup-token' | 'apikey' | 'upstream' | 'bedrock' | 'service_account' | 'firefly'
 export type OAuthAddMethod = 'oauth' | 'setup-token'
-export type ProxyProtocol = 'http' | 'https' | 'socks5' | 'socks5h'
+export type AntigravityRequestMode = 'default' | 'ide'
+
+export interface AccountCredentials extends Record<string, unknown> {
+  anonymous_credential_count?: number
+  plan_type?: string
+  chatgpt_plan_type?: string
+  subscription_expires_at?: string
+  session?: Record<string, unknown>
+}
+
+export interface FireFlyAccountCredentials extends AccountCredentials {
+  auth_mode?: 'anonymous' | 'adobe'
+  anonymous_credential_count?: number
+  cookie_header?: string
+  has_cookie_header?: boolean
+  has_access_token?: boolean
+  auth_status?: string
+  auth_checked_at?: string
+}
+
+export interface FireFlyAdobeUsage {
+  total: number | null
+  used: number | null
+  available: number | null
+  used_percent: number | null
+  plan_cap: string | null
+  credit_pools: { name: string; total: number | null; used: number | null; available: number | null }[] | null
+  available_until: string | null
+  resets_at: string | null
+  updated_at: string | null
+  attempted_at: string | null
+  stale: boolean
+  needs_reauth: boolean
+  error_code?: string
+  error?: string
+}
+
+export type ProxyProtocol = 'http' | 'https' | 'socks5' | 'socks5h' | 'ss' | 'direct' | 'pool'
+
+export interface ProxyPoolJSONConfig {
+  account_ip_binding?: {
+    allow_shared_accounts: boolean
+  }
+}
 
 // Claude Model type (returned by /v1/models and account models API)
 export interface ClaudeModel {
@@ -1560,7 +1603,7 @@ export interface Account {
   // aws_secret_access_key / aws_session_token / service_account_json / service_account /
   // private_key 不会出现，
   // 改为通过 credentials_status.has_<key> 暴露存在性。
-  credentials?: Record<string, unknown>
+  credentials?: AccountCredentials
   credentials_status?: Record<string, boolean>
   ollama_cloud_usage?: OllamaCloudUsageState
   opencode_go_usage?: OpenCodeGoUsageState
@@ -1800,6 +1843,7 @@ export interface GrokBillingSummary {
 }
 
 export interface AccountUsageInfo {
+  firefly_adobe?: FireFlyAdobeUsage | null
   source?: 'passive' | 'active'
   update_method?: 'usage' | 'response'
   updated_at: string | null
@@ -1914,7 +1958,7 @@ export interface CreateAccountRequest {
   notes?: string | null
   platform: AccountPlatform
   type: AccountType
-  credentials: Record<string, unknown>
+  credentials: FireFlyAccountCredentials
   extra?: Record<string, unknown>
   proxy_id?: number | null
   proxy_pool_config?: AccountProxyPoolConfig | null
@@ -1934,7 +1978,7 @@ export interface UpdateAccountRequest {
   name?: string
   notes?: string | null
   type?: AccountType
-  credentials?: Record<string, unknown>
+  credentials?: FireFlyAccountCredentials
   extra?: Record<string, unknown>
   proxy_id?: number | null
   proxy_pool_config?: AccountProxyPoolConfig | null
@@ -2049,7 +2093,7 @@ export interface AdminDataAccount {
   notes?: string | null
   platform: AccountPlatform
   type: AccountType
-  credentials: Record<string, unknown>
+  credentials: FireFlyAccountCredentials
   extra?: Record<string, unknown>
   proxy_key?: string | null
   concurrency: number

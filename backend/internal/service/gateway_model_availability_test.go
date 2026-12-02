@@ -303,6 +303,29 @@ func TestDiagnoseModelAvailabilityForPlatform_RateLimitedSupportingAccountRemain
 	require.True(t, diag.HasModelSupport, "a configured model remains supported while every matching account is temporarily cooling down")
 }
 
+func TestIsOpenAIAccountRequestedModelCompatible_PreservesUnifiedRules(t *testing.T) {
+	ctx := context.Background()
+
+	mapped := &Account{
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeAPIKey,
+		Credentials: map[string]any{
+			"model_mapping":       map[string]any{"claude-opus-4.7": "gpt-5.1"},
+			"openai_capabilities": []any{"chat_completions"},
+		},
+	}
+	require.True(t, isOpenAIAccountRequestedModelCompatible(ctx, mapped, "claude-opus-4.7", nil, OpenAIEndpointCapabilityResponses))
+	require.False(t, isOpenAIAccountRequestedModelCompatible(ctx, mapped, "claude-sonnet-4.6", nil, OpenAIEndpointCapabilityResponses), "known Claude models require an explicit OpenAI account mapping")
+	require.False(t, isOpenAIAccountRequestedModelCompatible(ctx, mapped, "claude-opus-4.7", nil, OpenAIEndpointCapabilityEmbeddings))
+
+	fireFly := &Account{Platform: PlatformOpenAI, Type: AccountTypeFireFly}
+	require.True(t, isOpenAIAccountRequestedModelCompatible(ctx, fireFly, "gpt-image-2", nil))
+	require.False(t, isOpenAIAccountRequestedModelCompatible(ctx, fireFly, "gpt-5.1", nil, OpenAIEndpointCapabilityResponses))
+
+	kiroFree := &Account{Platform: PlatformKiro, Type: AccountTypeOAuth, Extra: map[string]any{"kiro_subscription_title": "KIRO FREE"}}
+	require.False(t, isOpenAIAccountRequestedModelCompatible(ctx, kiroFree, "claude-sonnet-4.6", nil, OpenAIEndpointCapabilityResponses))
+}
+
 func TestOpenAIDiagnoseModelAvailabilityForPlatform_RateLimitedSupportingAccountRemainsConfigured(t *testing.T) {
 	groupID := int64(43)
 	cooldownUntil := time.Now().Add(time.Hour)

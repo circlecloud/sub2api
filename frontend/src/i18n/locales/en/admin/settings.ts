@@ -9,9 +9,19 @@ export default {
         security: 'Security',
         users: 'Users',
         gateway: 'Gateway',
+        openai: 'OpenAI',
+        google: 'Google Settings',
+        firefly: 'Image Generation',
+        kiro: 'Kiro',
+        intelligence: 'Intelligence Detection',
+        ideExtension: 'IDE Extension',
         email: 'Email',
         backup: 'Backup',
         payment: 'Payment',
+      },
+      imageGeneration: {
+        firefly: 'FireFly Settings',
+        objectStorage: 'Object Storage',
       },
       features: {
         frontendAccessVerification: {

@@ -306,10 +306,8 @@ func TestAccountTestService_OpenAIOAuthTestNormalizesGPT56Alias(t *testing.T) {
 	err := svc.testOpenAIAccountConnection(ctx, account, "gpt-5.6", "", "")
 	require.NoError(t, err)
 	require.Len(t, upstream.requests, 1)
-
-	body, err := io.ReadAll(upstream.requests[0].Body)
-	require.NoError(t, err)
-	require.Equal(t, "gpt-5.6-sol", gjson.GetBytes(body, "model").String())
+	require.Len(t, upstream.requestBodies, 1)
+	require.Equal(t, "gpt-5.6-sol", gjson.GetBytes(upstream.requestBodies[0], "model").String())
 }
 
 func TestAccountTestService_OpenAIShadowUsesParentCredentialsAndShadowModel(t *testing.T) {

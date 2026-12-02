@@ -620,6 +620,69 @@ describe('BulkEditAccountModal', () => {
       selectedTypes: ['apikey']
     })
 
+    expect(wrapper.find('#bulk-edit-openai-apikey-ws-mode-enabled').exists()).toBe(true)
+    expect(wrapper.find('#bulk-edit-upstream-billing-auto-probe-enabled').exists()).toBe(true)
+    expect(wrapper.find('#bulk-edit-openai-ws-mode-enabled').exists()).toBe(false)
+    expect(wrapper.find('#bulk-edit-openai-images-backend-enabled').exists()).toBe(false)
+    expect(wrapper.find('#bulk-edit-openai-codex-cli-only-enabled').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('admin.accounts.openai.imagesBackend')
+  })
+
+  it('OpenAI Setup Token 复用 OAuth WS，但不显示仅 OAuth 可用的 Web Backend/Codex 字段', () => {
+    const wrapper = mountModal({
+      selectedPlatforms: ['openai'],
+      selectedTypes: ['setup-token']
+    })
+
+    expect(wrapper.find('#bulk-edit-openai-ws-mode-enabled').exists()).toBe(true)
+    expect(wrapper.find('#bulk-edit-openai-apikey-ws-mode-enabled').exists()).toBe(false)
+    expect(wrapper.find('#bulk-edit-upstream-billing-auto-probe-enabled').exists()).toBe(false)
+    expect(wrapper.find('#bulk-edit-openai-images-backend-enabled').exists()).toBe(false)
+    expect(wrapper.find('#bulk-edit-openai-codex-cli-only-enabled').exists()).toBe(false)
+  })
+
+  it('OpenAI FireFly 批量编辑可提交匿名凭证数量', async () => {
+    const wrapper = mountModal({
+      selectedPlatforms: ['openai'],
+      selectedTypes: ['firefly']
+    })
+
+    expect(wrapper.text()).toContain('admin.accounts.firefly.anonymousCredentialCount')
+    await wrapper.get('#bulk-edit-firefly-anonymous-credential-count-enabled').setValue(true)
+    await wrapper.get('[data-testid="bulk-edit-firefly-anonymous-credential-count"]').setValue(24)
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledTimes(1)
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], {
+      credentials: {
+        anonymous_credential_count: 24
+      }
+    })
+  })
+
+  it('OpenAI FireFly 批量编辑拒绝非法匿名凭证数量', async () => {
+    const wrapper = mountModal({
+      selectedPlatforms: ['openai'],
+      selectedTypes: ['firefly']
+    })
+
+    await wrapper.get('#bulk-edit-firefly-anonymous-credential-count-enabled').setValue(true)
+    await wrapper.get('[data-testid="bulk-edit-firefly-anonymous-credential-count"]').setValue(129)
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(adminAPI.accounts.bulkUpdate).not.toHaveBeenCalled()
+  })
+
+  it('OpenAI FireFly 批量目标仅显示匿名凭证数量，不显示 OAuth/API Key/Web/Compact 字段', () => {
+    const wrapper = mountModal({
+      selectedPlatforms: ['openai'],
+      selectedTypes: ['firefly']
+    })
+
+    expect(wrapper.find('#bulk-edit-firefly-anonymous-credential-count-enabled').exists()).toBe(true)
+    expect(wrapper.find('#bulk-edit-openai-passthrough-enabled').exists()).toBe(false)
     expect(wrapper.find('#bulk-edit-openai-ws-mode-enabled').exists()).toBe(false)
     expect(wrapper.find('#bulk-edit-openai-apikey-ws-mode-enabled').exists()).toBe(false)
     expect(wrapper.find('#bulk-edit-upstream-billing-auto-probe-enabled').exists()).toBe(false)
@@ -1358,7 +1421,21 @@ describe('BulkEditAccountModal', () => {
     })
   })
 
-  it('筛选 OpenAI 账号批量编辑应提交 Compact 模式和专属模型映射', async () => {
+  it('OpenAI FireFly 批量编辑应拒绝低于下限的匿名凭证数量', async () => {
+    const wrapper = mountModal({
+      selectedPlatforms: ['openai'],
+      selectedTypes: ['firefly']
+    })
+
+    await wrapper.get('#bulk-edit-firefly-anonymous-credential-count-enabled').setValue(true)
+    await wrapper.get('[data-testid="bulk-edit-firefly-anonymous-credential-count"]').setValue(0)
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(adminAPI.accounts.bulkUpdate).not.toHaveBeenCalled()
+  })
+
+  it('筛选 OpenAI OAuth 账号时排除继承配置与凭证并保留分组更新', async () => {
     const wrapper = mountModal({
       accountIds: [],
       selectedPlatforms: [],

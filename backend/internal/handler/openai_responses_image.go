@@ -1015,6 +1015,64 @@ func streamStartedValue(streamStarted *bool) bool {
 	return streamStarted != nil && *streamStarted
 }
 
+func openAIImageClientFacingUpstreamError(err error) (message string, status int, errType string, code string, headers http.Header, ok bool) {
+	if err == nil {
+		return "", 0, "", "", nil, false
+	}
+	if terminalErr, terminal := service.FireFlyImageSubmitTerminalErrorDetail(err); terminal {
+		message = strings.TrimSpace(terminalErr.FireFlyImageTerminalClientMessage())
+		if message == "" {
+			message = "Upstream request failed"
+		}
+		status = terminalErr.FireFlyImageTerminalStatusCode()
+		if status <= 0 {
+			status = http.StatusBadGateway
+		}
+		errType = "upstream_error"
+		var imageUpstreamErr *service.OpenAIImagesUpstreamError
+		if cause := terminalErr.FireFlyImageTerminalCause(); errors.As(cause, &imageUpstreamErr) && imageUpstreamErr != nil {
+			errType = strings.TrimSpace(imageUpstreamErr.ErrorType)
+			if errType == "" {
+				errType = strings.TrimSpace(imageUpstreamErr.Code)
+			}
+			if errType == "" {
+				errType = "upstream_error"
+			}
+			code = imageUpstreamErr.ClientErrorCode()
+		}
+		return message, status, errType, code, terminalErr.FireFlyImageTerminalResponseHeaders(), true
+	}
+	var imageUpstreamErr *service.OpenAIImagesUpstreamError
+	if errors.As(err, &imageUpstreamErr) && imageUpstreamErr != nil {
+		message = strings.TrimSpace(imageUpstreamErr.Message)
+		if message == "" {
+			message = strings.TrimSpace(imageUpstreamErr.Code)
+		}
+		if message == "" {
+			message = strings.TrimSpace(imageUpstreamErr.ErrorType)
+		}
+		if message == "" {
+			return "", 0, "", "", nil, false
+		}
+		status = imageUpstreamErr.StatusCode
+		if status < http.StatusBadRequest || status >= http.StatusInternalServerError {
+			status = http.StatusBadGateway
+		}
+		errType = strings.TrimSpace(imageUpstreamErr.ErrorType)
+		if errType == "" {
+			errType = strings.TrimSpace(imageUpstreamErr.Code)
+		}
+		if errType == "" {
+			errType = "upstream_error"
+		}
+		code = imageUpstreamErr.ClientErrorCode()
+		return message, status, errType, code, imageUpstreamErr.ResponseHeaders, true
+	}
+	if upstreamMsg, upstreamStatus, ok := service.ExtractOpenAIImageUpstreamClientErrorDetail(err); ok {
+		return upstreamMsg, upstreamStatus, "invalid_request_error", "", nil, true
+	}
+	return "", 0, "", "", nil, false
+}
 
 func copyOpenAIImageTerminalResponseHeaders(c *gin.Context, header http.Header) {
 	if c == nil || c.Writer == nil || len(header) == 0 {
@@ -1055,6 +1113,58 @@ func (h *OpenAIGatewayHandler) handleOpenAIImageLocalError(c *gin.Context, err e
 	return true
 }
 
+func (h *OpenAIGatewayHandler) handleOpenAIImageClientFacingError(c *gin.Context, err error, streamStarted bool, fireFlyResponsesPath ...bool) bool {
+	if c == nil || c.Writer == nil || service.IsResponseCommitted(c) {
+		return false
+	}
+	defer bindExcelImageSafetyViolation(c, err)()
+	upstreamMsg, upstreamStatus, upstreamErrType, upstreamCode, upstreamHeaders, ok := openAIImageClientFacingUpstreamError(err)
+	if !ok {
+		return false
+	}
+	copyOpenAIImageTerminalResponseHeaders(c, upstreamHeaders)
+	service.SetOpsUpstreamError(c, upstreamStatus, upstreamMsg, err.Error())
+	if streamStarted {
+		fireFlyErrorWithCode := len(fireFlyResponsesPath) > 0 && fireFlyResponsesPath[0] && upstreamCode != ""
+		if fireFlyErrorWithCode && inboundIsResponses(c) {
+			service.MarkOpsStreamError(c, upstreamErrType, upstreamMsg, upstreamStatus)
+			if writeResponsesFailedSSEWithCode(c, upstreamErrType, upstreamCode, upstreamMsg) {
+				return true
+			}
+		}
+		if fireFlyErrorWithCode {
+			h.handleStreamingAwareErrorWithCode(c, upstreamStatus, upstreamErrType, upstreamCode, upstreamMsg, true, false)
+		} else {
+			h.handleStreamingAwareError(c, upstreamStatus, upstreamErrType, upstreamMsg, true)
+		}
+		return true
+	}
+	var imageUpstreamErr *service.OpenAIImagesUpstreamError
+	if terminalErr, terminal := service.FireFlyImageSubmitTerminalErrorDetail(err); terminal {
+		_ = errors.As(terminalErr.FireFlyImageTerminalCause(), &imageUpstreamErr)
+	} else {
+		_ = errors.As(err, &imageUpstreamErr)
+	}
+	if imageUpstreamErr != nil || upstreamCode != "" {
+		errorObj := gin.H{
+			"type":    upstreamErrType,
+			"message": upstreamMsg,
+		}
+		if upstreamCode != "" {
+			errorObj["code"] = upstreamCode
+		}
+		if imageUpstreamErr != nil {
+			if param := strings.TrimSpace(imageUpstreamErr.Param); param != "" {
+				errorObj["param"] = param
+			}
+		}
+		applyExcelImageSafetyErrorFields(c, errorObj)
+		c.JSON(upstreamStatus, gin.H{"error": errorObj})
+		return true
+	}
+	h.handleStreamingAwareError(c, upstreamStatus, upstreamErrType, upstreamMsg, false)
+	return true
+}
 
 func resolveOpenAIImageUpstreamLabel(upstream service.OpenAIImageProtocol) string {
 	switch upstream {

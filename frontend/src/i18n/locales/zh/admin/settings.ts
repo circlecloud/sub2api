@@ -9,9 +9,19 @@ export default {
         security: '安全与认证',
         users: '用户默认值',
         gateway: '网关服务',
+        openai: 'OpenAI 设置',
+        google: 'Google 配置',
+        firefly: '生图配置',
+        kiro: 'Kiro 设置',
+        intelligence: '降智检测',
+        ideExtension: 'IDE 扩展',
         email: '邮件设置',
         backup: '数据备份',
         payment: '支付设置',
+      },
+      imageGeneration: {
+        firefly: 'FireFly 配置',
+        objectStorage: '对象存储',
       },
       features: {
         frontendAccessVerification: {

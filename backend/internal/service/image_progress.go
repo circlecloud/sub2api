@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 type imageProgressReporter struct {
@@ -316,6 +317,14 @@ func (p *imageProgressReporter) UploadingInput(label string) error {
 	return p.startStage(fmt.Sprintf("正在上传 %s", strings.TrimSpace(label)))
 }
 
+func (p *imageProgressReporter) UploadingInputRetry(inputNumber, current, total int, retryErr error) error {
+	var upstreamErr *FireFlyImageUpstreamError
+	if !errors.As(retryErr, &upstreamErr) && isFireFlyTimeoutError(retryErr) {
+		return p.emit(fmt.Sprintf("第 %d 张参考图上传超时，正在重试第 %d/%d 次", inputNumber, current, total))
+	}
+	return p.emit(fmt.Sprintf("第 %d 张参考图上传失败（%s），正在重试第 %d/%d 次", inputNumber, imageProgressSafeErrorReason(retryErr), current, total))
+}
+
 func (p *imageProgressReporter) InputUploadCompleted() error {
 	if !p.Enabled() || p.inputUploadCompletedSent {
 		return nil
@@ -408,6 +417,132 @@ func imageProgressSafeErrorReason(err error) string {
 	default:
 		return "上游请求失败"
 	}
+}
+
+func fireFlyImageProgressSafeUpstreamReason(err *FireFlyImageUpstreamError) string {
+	statusCode := 0
+	category := FireFlyErrorUnknown
+	code := ""
+	message := ""
+	if err != nil {
+		statusCode = err.StatusCode
+		category = err.Category
+		code = sanitizeFireFlyProgressErrorToken(err.Code)
+		message = sanitizeFireFlyProgressErrorMessage(err.Message)
+		if message == "" {
+			message = sanitizeFireFlyProgressErrorBody(err.Body)
+		}
+	}
+	if statusCode == http.StatusTooManyRequests || fireFlyProgressErrorDetailLooksRateLimited(code, message) {
+		return fireFlyImageProgressAppendUpstreamDetail("上游限流 429", code, message)
+	}
+	switch category {
+	case FireFlyErrorQuotaExceeded:
+		if statusCode > 0 {
+			return fireFlyImageProgressAppendUpstreamDetail(fmt.Sprintf("上游额度或限流错误 %d", statusCode), code, message)
+		}
+		return fireFlyImageProgressAppendUpstreamDetail("上游额度或限流错误", code, message)
+	case FireFlyErrorUnauthorized, FireFlyErrorInvalidUsage:
+		return "上游鉴权失败"
+	case FireFlyErrorContentPolicyViolation:
+		return "内容安全策略拦截"
+	case FireFlyErrorBadRequest:
+		return "请求参数不被上游接受"
+	case FireFlyErrorRuntime:
+		if statusCode > 0 {
+			return fmt.Sprintf("上游服务异常 %d", statusCode)
+		}
+		return "上游服务异常"
+	default:
+		if statusCode > 0 {
+			return fireFlyImageProgressAppendUpstreamDetail(fmt.Sprintf("上游请求失败 %d", statusCode), code, message)
+		}
+		return fireFlyImageProgressAppendUpstreamDetail("上游请求失败", code, message)
+	}
+}
+
+func fireFlyImageProgressAppendUpstreamDetail(base, code, message string) string {
+	if code != "" && message != "" {
+		return fmt.Sprintf("%s（%s）：%s", base, code, message)
+	}
+	if code != "" {
+		return fmt.Sprintf("%s（%s）", base, code)
+	}
+	if message != "" {
+		return fmt.Sprintf("%s：%s", base, message)
+	}
+	return base
+}
+
+func fireFlyProgressErrorDetailLooksRateLimited(code, message string) bool {
+	text := strings.ToLower(strings.TrimSpace(code + " " + message))
+	return strings.Contains(text, "429") || strings.Contains(text, "too many requests") || strings.Contains(text, "rate limit") || strings.Contains(text, "rate_limit")
+}
+
+func sanitizeFireFlyProgressErrorToken(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" || fireFlyProgressErrorTextLooksSensitive(value) {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range value {
+		switch {
+		case r >= 'a' && r <= 'z':
+			b.WriteRune(r)
+		case r >= 'A' && r <= 'Z':
+			b.WriteRune(r)
+		case r >= '0' && r <= '9':
+			b.WriteRune(r)
+		case r == '_' || r == '-' || r == '.':
+			b.WriteRune(r)
+		}
+		if b.Len() >= 64 {
+			break
+		}
+	}
+	return b.String()
+}
+
+func sanitizeFireFlyProgressErrorMessage(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" || fireFlyProgressErrorTextLooksSensitive(value) {
+		return ""
+	}
+	value = strings.NewReplacer("\r", " ", "\n", " ", "\t", " ").Replace(value)
+	value = strings.Join(strings.Fields(value), " ")
+	if len([]rune(value)) > 96 {
+		value = string([]rune(value)[:96])
+	}
+	return value
+}
+
+func sanitizeFireFlyProgressErrorBody(body []byte) string {
+	value := strings.TrimSpace(string(body))
+	if value == "" || fireFlyProgressErrorTextLooksSensitive(value) {
+		return ""
+	}
+	value = strings.NewReplacer("\r", " ", "\n", " ", "\t", " ").Replace(value)
+	value = strings.Join(strings.Fields(value), " ")
+	if len([]rune(value)) > 160 {
+		value = string([]rune(value)[:160])
+	}
+	return value
+}
+
+func fireFlyProgressErrorTextLooksSensitive(value string) bool {
+	lower := strings.ToLower(value)
+	return strings.Contains(lower, "authorization") || strings.Contains(lower, "bearer ") || strings.Contains(lower, "access_token") || strings.Contains(lower, "refresh_token") || strings.Contains(lower, "ims-token") || strings.Contains(lower, "arp") || strings.Contains(lower, "forter") || strings.Contains(lower, "proxy") || strings.Contains(lower, "http://") || strings.Contains(lower, "https://") || fireFlyProgressErrorTextContainsStandaloneFP(lower)
+}
+
+func fireFlyProgressErrorTextContainsStandaloneFP(value string) bool {
+	for _, field := range strings.FieldsFunc(value, func(r rune) bool {
+		return !(unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-')
+	}) {
+		if field == "fp" {
+			return true
+		}
+	}
+	return false
 }
 
 func fireFlyProgressErrorIsPollTimeout(err error) bool {

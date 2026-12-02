@@ -493,7 +493,35 @@
             </div>
           </button>
 
+          <button
+            type="button"
+            @click="accountCategory = 'firefly'"
+            data-testid="openai-firefly-type-option"
+            :class="[
+              'flex min-w-0 items-start gap-3 break-words rounded-lg border-2 p-3 text-left transition-all',
+              accountCategory === 'firefly'
+                ? 'border-amber-500 bg-amber-50 dark:bg-amber-900/20'
+                : 'border-gray-200 hover:border-amber-300 dark:border-dark-600 dark:hover:border-amber-700'
+            ]"
+          >
+            <div
+              :class="[
+                'flex h-8 w-8 shrink-0 items-center justify-center rounded-lg',
+                accountCategory === 'firefly'
+                  ? 'bg-amber-500 text-white'
+                  : 'bg-gray-100 text-gray-500 dark:bg-dark-600 dark:text-gray-400'
+              ]"
+            >
+              <AdobeExperienceCloudIcon size="sm" />
+            </div>
+            <div class="min-w-0 flex-1">
+              <span class="block break-words text-sm font-medium text-gray-900 dark:text-white">{{ t('admin.accounts.firefly.title') }}</span>
+              <span class="text-xs text-gray-500 dark:text-gray-400">{{ t('admin.accounts.firefly.selectionHint') }}</span>
+            </div>
+          </button>
+
         </div>
+        <FireFlyAuthFields v-if="isOpenAIFireFlyFlow" v-model="fireflyAuthMode" v-model:cookie="fireflyCookie" v-model:count="fireflyAnonymousCredentialCount" class="mt-5" />
       </div>
 
       <!-- Account Type Selection (Grok) -->
@@ -5603,6 +5631,12 @@ const form = reactive({
 })
 
 const isOAuthFlow = computed(() => {
+  if (isOpenAIFireFlyFlow.value) {
+    return false
+  }
+  if (isOpenAILoginCreateFlow.value || isOpenAISiwcCreateFlow.value) {
+    return true
+  }
   // Antigravity upstream 类型不需要 OAuth 流程
   if (form.platform === 'antigravity' && antigravityAccountType.value === 'upstream') {
     return false
@@ -5616,8 +5650,14 @@ const isOAuthFlow = computed(() => {
 
 const isGrokSSOInputMethod = computed(() => form.platform === 'grok' && oauthFlowRef.value?.inputMethod === 'sso_cookie')
 
-const isManualInputMethod = computed(() => {
-  return oauthFlowRef.value?.inputMethod === 'manual'
+const isOpenAIOAuthCreateFlow = computed(() => form.platform === 'openai' && accountCategory.value === 'oauth-based')
+const isOpenAIFireFlyFlow = computed(() => form.platform === 'openai' && accountCategory.value === 'firefly')
+const isHeaderOverrideAvailable = computed(() => isHeaderOverrideCapable(form.platform, form.type))
+const fireflyAnonymousCredentialCount = ref(8)
+const fireflyAuthMode = ref<'anonymous' | 'adobe'>('anonymous')
+const fireflyCookie = ref('')
+watch([isOpenAIFireFlyFlow, fireflyAuthMode, () => props.show], ([firefly, mode, show]) => {
+  if (!firefly || mode !== 'adobe' || !show) fireflyCookie.value = ''
 })
 const isAccountNameRequiredOnStep1 = computed(
   () => !(isOpenAIOAuthCreateFlow.value || isOpenAILoginCreateFlow.value || isOpenAISiwcCreateFlow.value || isGrokSSOInputMethod.value)
@@ -5664,6 +5704,14 @@ watch(
 watch(
   [accountCategory, addMethod, antigravityAccountType, () => form.platform],
   ([category, method, agType]) => {
+    if (form.platform === 'openai' && category === 'web') {
+      form.type = 'web'
+      return
+    }
+    if (form.platform === 'openai' && category === 'firefly') {
+      form.type = 'firefly'
+      return
+    }
     // Antigravity upstream 类型（实际创建为 apikey）
     if (form.platform === 'antigravity' && agType === 'upstream') {
       form.type = 'apikey'
@@ -5741,6 +5789,9 @@ watch(
       form.load_factor = null
     }
     if (newPlatform !== 'gemini' && newPlatform !== 'anthropic' && accountCategory.value === 'service_account') {
+      accountCategory.value = 'oauth-based'
+    }
+    if (newPlatform !== 'openai' && (accountCategory.value === 'web' || accountCategory.value === 'firefly' || accountCategory.value === 'siwc')) {
       accountCategory.value = 'oauth-based'
     }
     if (newPlatform !== 'anthropic' && accountCategory.value === 'bedrock') {
@@ -6441,6 +6492,12 @@ const resetForm = () => {
   codexCLIOnlyEnabled.value = false
   codexCLIOnlyAppServerEnabled.value = false
   codexFingerprintMode.value = 'off'
+  fireflyAnonymousCredentialCount.value = 8
+  fireflyAuthMode.value = 'anonymous'
+  fireflyCookie.value = ''
+  openAIOAuthPaidModels.value = []
+  openAIWebImageModels.value = []
+  openAIOAuthAllowedModelsEdited = false
   openAIOAuthInventoryRequest++
   anthropicPassthroughEnabled.value = false
   anthropicAPIKeyAuthScheme.value = 'x_api_key'
@@ -6820,6 +6877,28 @@ const handleOpenAILoginFlowCompleted = () => {
 }
 
 const handleSubmit = async () => {
+  if (isOpenAIFireFlyFlow.value) {
+    if (!form.name.trim()) {
+      appStore.showError(t('admin.accounts.pleaseEnterAccountName'))
+      return
+    }
+    if (fireflyAuthMode.value === 'adobe') {
+      if (!fireflyCookie.value.trim()) {
+        appStore.showError(t('admin.accounts.firefly.cookieRequired'))
+        return
+      }
+      await createAccountAndFinish('openai', 'firefly', { auth_mode: 'adobe', cookie_header: fireflyCookie.value.trim() })
+      return
+    }
+    const count = Number(fireflyAnonymousCredentialCount.value)
+    if (!Number.isFinite(count) || !Number.isInteger(count) || count < 1 || count > 128) {
+      appStore.showError(t('admin.accounts.firefly.anonymousCredentialCountInvalid'))
+      return
+    }
+    await createAccountAndFinish('openai', 'firefly', { auth_mode: 'anonymous', anonymous_credential_count: count })
+    return
+  }
+
   // For OAuth-based type, handle OAuth flow (goes to step 2)
   if (isOAuthFlow.value) {
     if (isAccountNameRequiredOnStep1.value && !form.name.trim()) {
@@ -7168,7 +7247,7 @@ const createAccountAndFinish = async (
   credentials: Record<string, unknown>,
   extra?: Record<string, unknown>
 ) => {
-  if (!applyTempUnschedConfig(credentials)) {
+  if (type !== 'firefly' && !applyTempUnschedConfig(credentials)) {
     return
   }
   // Inject quota limits for apikey/bedrock/service_account accounts
@@ -7203,7 +7282,7 @@ const createAccountAndFinish = async (
       finalExtra = quotaExtra
     }
   }
-  if (platform === 'openai') {
+  if (platform === 'openai' && type !== 'firefly') {
     if (type === 'apikey') {
       applyOpenAIEndpointCapabilities(credentials)
     }

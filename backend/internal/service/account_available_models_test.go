@@ -38,6 +38,312 @@ func TestAccountAvailableModels_OpenAIWebConfiguredCatalog(t *testing.T) {
 	require.Equal(t, []string{"gpt-image-2", "gpt-image-2.5"}, AccountAvailableModelIDs(ctx, nil, &Account{Platform: PlatformOpenAI, Type: AccountTypeWeb}))
 }
 
+
+func TestAccountModelCandidateDescriptors_OtherAccountKindsKeepRestrictions(t *testing.T) {
+	for _, account := range []*Account{
+		{Platform: PlatformOpenAI, Type: AccountTypeAPIKey},
+		{Platform: PlatformGemini, Type: AccountTypeAPIKey},
+		nil,
+	} {
+		if account != nil {
+			account.Credentials = map[string]any{"model_mapping": map[string]any{"only-model": "only-model"}}
+		}
+		require.Equal(t, AccountAvailableModelDescriptors(context.Background(), nil, account), AccountModelCandidateDescriptors(context.Background(), nil, account))
+	}
+}
+
+func TestAccountAvailableModelDescriptors_OpenAIOAuthUsesConfiguredFreeModelIDs(t *testing.T) {
+	ctx := context.Background()
+	svc := newKiroTestSettingService(newKiroTestSettingRepo())
+	require.NoError(t, svc.UpdateOpenAIModelListSettings(ctx, &OpenAIModelListSettings{
+		FreeModelIDs: []string{"free-text-a", "gpt-5.4-mini"},
+		PaidModelIDs: []string{"paid-text-a"},
+	}))
+	account := &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"plan_type": "free"}}
+
+	got := accountAvailableModelDescriptorIDs(AccountAvailableModelDescriptors(ctx, svc, account))
+
+	require.Equal(t, []string{"free-text-a", "gpt-5.4-mini"}, got)
+}
+
+func TestAccountAvailableModelDescriptors_OpenAIOAuthUsesConfiguredPaidModelIDsForPaidAndUnknownPlans(t *testing.T) {
+	ctx := context.Background()
+	svc := newKiroTestSettingService(newKiroTestSettingRepo())
+	require.NoError(t, svc.UpdateOpenAIModelListSettings(ctx, &OpenAIModelListSettings{
+		FreeModelIDs: []string{"free-text-a"},
+		PaidModelIDs: []string{"paid-text-a", "gpt-5.4"},
+	}))
+
+	for _, tc := range []struct {
+		name     string
+		planType string
+	}{
+		{name: "paid", planType: "plus"},
+		{name: "unknown", planType: "enterprise-ish"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"plan_type": tc.planType}}
+
+			got := accountAvailableModelDescriptorIDs(AccountAvailableModelDescriptors(ctx, svc, account))
+
+			require.Equal(t, []string{"paid-text-a", "gpt-5.4"}, got)
+		})
+	}
+}
+
+
+
+
+func TestAccountAvailableModelDescriptors_OpenAIAPIKeyKeepsDefaultModels(t *testing.T) {
+	ctx := context.Background()
+	svc := newKiroTestSettingService(newKiroTestSettingRepo())
+	require.NoError(t, svc.UpdateOpenAIModelListSettings(ctx, &OpenAIModelListSettings{
+		FreeModelIDs: []string{"free-text-a"},
+		PaidModelIDs: []string{"paid-text-a"},
+	}))
+	account := &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
+
+	got := accountAvailableModelDescriptorIDs(AccountAvailableModelDescriptors(ctx, svc, account))
+
+	require.Equal(t, openaipkg.DefaultModelIDs(), got)
+}
+
+func TestAccountAvailableModelDescriptors_OpenAIOAuthPassthroughExplicitMappingWins(t *testing.T) {
+	ctx := context.Background()
+	svc := newKiroTestSettingService(newKiroTestSettingRepo())
+	require.NoError(t, svc.UpdateOpenAIModelListSettings(ctx, &OpenAIModelListSettings{
+		FreeModelIDs: []string{"free-default"},
+		PaidModelIDs: []string{"paid-default"},
+	}))
+	account := &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{
+		"plan_type":          "free",
+		"openai_passthrough": true,
+		"model_mapping":      map[string]any{"explicit-alias": "upstream-model"},
+	}}
+
+	got := accountAvailableModelDescriptorIDs(AccountAvailableModelDescriptors(ctx, svc, account))
+
+	require.Equal(t, []string{"explicit-alias"}, got)
+}
+
+func TestAccountAvailableModelDescriptors_OpenAIWebExplicitMappingDoesNotMixImageBackendDefaults(t *testing.T) {
+	ctx := context.Background()
+	repo := newKiroTestSettingRepo()
+	repo.data[SettingKeyOpenAIImageBackendModelMappingConfig] = `{"default_model":"auto","model_mapping":{"gpt-image-1.5":"auto"}}`
+	svc := newKiroTestSettingService(repo)
+	account := &Account{Platform: PlatformOpenAI, Type: AccountTypeWeb, Credentials: map[string]any{
+		"model_mapping": map[string]any{"login-explicit": "upstream-model"},
+	}}
+
+	got := accountAvailableModelDescriptorIDs(AccountAvailableModelDescriptors(ctx, svc, account))
+
+	require.Equal(t, []string{"login-explicit"}, got)
+}
+
+func TestAccountAvailableModelDescriptors_OpenAIImageBackendKeepsAPIKeyDefaultMetadata(t *testing.T) {
+	ctx := context.Background()
+	repo := newKiroTestSettingRepo()
+	repo.data[SettingKeyOpenAIImageBackendModelMappingConfig] = `{"default_model":"auto","model_mapping":{"gpt-image-1.5":"auto"}}`
+	svc := newKiroTestSettingService(repo)
+	account := &Account{Platform: PlatformOpenAI, Type: AccountTypeWeb}
+
+	items := AccountAvailableModelDescriptors(ctx, svc, account)
+
+	require.Len(t, items, 1)
+	require.Equal(t, AvailableModelDescriptor{ID: "gpt-image-1.5", Type: "model", DisplayName: "GPT Image 1.5"}, items[0])
+}
+
+func TestAccountAvailableModelDescriptors_OpenAIImageBackendDoesNotUseFreePaidModelLists(t *testing.T) {
+	ctx := context.Background()
+	svc := newKiroTestSettingService(newKiroTestSettingRepo())
+	require.NoError(t, svc.UpdateOpenAIModelListSettings(ctx, &OpenAIModelListSettings{
+		FreeModelIDs: []string{"gpt-image-1.5"},
+		PaidModelIDs: []string{"gpt-image-1"},
+	}))
+	account := &Account{Platform: PlatformOpenAI, Type: AccountTypeWeb}
+
+	got := accountAvailableModelDescriptorIDs(AccountAvailableModelDescriptors(ctx, svc, account))
+
+	require.Equal(t, []string{"gpt-image-2", "gpt-image-2.5"}, got)
+}
+
+func TestAccountAvailableModelDescriptors_FireFlyUsesConfiguredModelIDs(t *testing.T) {
+	ctx := context.Background()
+	repo := newFireFlyTestSettingRepo()
+	repo.setValue(SettingKeyOpenAIImageBackendModelMappingConfig, `{"default_model":"auto","model_mapping":{"gpt-image-1":"auto"}}`)
+	repo.setValue(SettingKeyFireFlyModelIDs, `["gpt-image-2","gpt-image-1.5"]`)
+	svc := newFireFlyTestSettingService(repo)
+	account := &Account{Platform: PlatformOpenAI, Type: AccountTypeFireFly}
+
+	got := accountAvailableModelDescriptorIDs(AccountAvailableModelDescriptors(ctx, svc, account))
+
+	require.Equal(t, []string{"gpt-image-2", "gpt-image-1.5"}, got)
+	require.NotContains(t, got, "gpt-image-1")
+	require.NotContains(t, got, "gpt-4o")
+	require.NotContains(t, got, "gpt-4.1")
+	require.NotContains(t, got, "gpt-5.4")
+}
+
+func TestFireFlyModelIDsForModelsListUsesDownstreamModelIDsFromMappings(t *testing.T) {
+	ctx := context.Background()
+	svc := newFireFlyTestSettingService(newFireFlyTestSettingRepo())
+	settings := defaultFireFlySettings()
+	settings.ModelMappings = []FireFlyModelMapping{
+		{ModelID: "gpt-image-2", UpstreamModelID: "gpt-image", UpstreamModelVersion: "2"},
+		{ModelID: "custom-down", UpstreamModelID: "custom-up", UpstreamModelVersion: "v1"},
+	}
+	require.NoError(t, svc.UpdateFireFlySettings(ctx, settings))
+
+	got := FireFlyModelIDsForModelsList(ctx, svc)
+
+	require.Equal(t, []string{"gpt-image-2", "custom-down"}, got)
+	require.NotContains(t, got, "gpt-image")
+	require.NotContains(t, got, "custom-up")
+}
+
+func TestGatewayServiceFireFlySupportsConfiguredModelsOnly(t *testing.T) {
+	ctx := context.Background()
+	repo := newFireFlyTestSettingRepo()
+	repo.setValue(SettingKeyFireFlyModelIDs, `["gpt-image-2","gpt-image-1.5"]`)
+	gatewaySvc := &GatewayService{settingService: newFireFlyTestSettingService(repo)}
+	account := &Account{Platform: PlatformOpenAI, Type: AccountTypeFireFly}
+
+	require.False(t, gatewaySvc.isModelSupportedByAccountWithContext(ctx, account, "gpt-4o"))
+	require.False(t, gatewaySvc.isModelSupportedByAccountWithContext(ctx, account, "gpt-5.4"))
+	require.False(t, gatewaySvc.isModelSupportedByAccountWithContext(ctx, account, "gpt-image-1"))
+	require.True(t, gatewaySvc.isModelSupportedByAccountWithContext(ctx, account, "gpt-image-1.5"))
+	require.True(t, gatewaySvc.isModelSupportedByAccountWithContext(ctx, account, "gpt-image-2"))
+}
+
+func TestGatewayServiceOpenAIOAuthModelSupportUsesConfiguredTierListsWhenNoMapping(t *testing.T) {
+	ctx := context.Background()
+	settingSvc := newKiroTestSettingService(newKiroTestSettingRepo())
+	require.NoError(t, settingSvc.UpdateOpenAIModelListSettings(ctx, &OpenAIModelListSettings{
+		FreeModelIDs: []string{"free-only-model"},
+		PaidModelIDs: []string{"paid-only-model"},
+	}))
+	gatewaySvc := &GatewayService{settingService: settingSvc}
+
+	freeAccount := &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"plan_type": "free"}}
+	paidAccount := &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"plan_type": "plus"}}
+
+	require.True(t, gatewaySvc.isModelSupportedByAccountWithContext(ctx, freeAccount, "free-only-model"))
+	require.False(t, gatewaySvc.isModelSupportedByAccountWithContext(ctx, freeAccount, "paid-only-model"))
+	require.True(t, gatewaySvc.isModelSupportedByAccountWithContext(ctx, paidAccount, "paid-only-model"))
+	require.False(t, gatewaySvc.isModelSupportedByAccountWithContext(ctx, paidAccount, "free-only-model"))
+}
+
+func TestGatewayServiceOpenAIOAuthExplicitMappingWinsOverConfiguredTierList(t *testing.T) {
+	ctx := context.Background()
+	settingSvc := newKiroTestSettingService(newKiroTestSettingRepo())
+	require.NoError(t, settingSvc.UpdateOpenAIModelListSettings(ctx, &OpenAIModelListSettings{
+		FreeModelIDs: []string{"free-default"},
+		PaidModelIDs: []string{"paid-default"},
+	}))
+	gatewaySvc := &GatewayService{settingService: settingSvc}
+	account := &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{
+		"plan_type":     "free",
+		"model_mapping": map[string]any{"explicit-model": "upstream-model"},
+	}}
+
+	require.True(t, gatewaySvc.isModelSupportedByAccountWithContext(ctx, account, "explicit-model"))
+	require.False(t, gatewaySvc.isModelSupportedByAccountWithContext(ctx, account, "free-default"))
+}
+
+func TestAccountAvailableModelsSignature_FireFlyUsesGlobalCatalogSignature(t *testing.T) {
+	accountA := &Account{Platform: PlatformOpenAI, Type: AccountTypeFireFly, Credentials: map[string]any{
+		"model_mapping": map[string]any{"account-local-a": "upstream-a"},
+	}}
+	accountB := &Account{Platform: PlatformOpenAI, Type: AccountTypeFireFly, Credentials: map[string]any{
+		"model_mapping": map[string]any{"account-local-b": "upstream-b"},
+	}}
+
+	signatureA := AccountAvailableModelsSignature(accountA)
+	signatureB := AccountAvailableModelsSignature(accountB)
+
+	require.Equal(t, PlatformOpenAI+"|firefly", signatureA)
+	require.Equal(t, signatureA, signatureB)
+}
+
+func TestFireFlyGlobalModelCatalogIgnoresAccountLocalMappingDuringEligibilityCheck(t *testing.T) {
+	account := &Account{
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeFireFly,
+		Status:      StatusActive,
+		Schedulable: true,
+		Credentials: map[string]any{
+			"model_mapping": map[string]any{"account-local": "upstream-local"},
+		},
+	}
+	req := OpenAIAccountScheduleRequest{
+		Platform:                PlatformOpenAI,
+		RequestedModel:          "global-firefly-model",
+		RequiredImageCapability: OpenAIImagesCapabilityNative,
+	}
+
+	require.True(t, isOpenAIAccountEligibleForScheduleRequest(account, req, false))
+}
+
+func TestOpenAIAccountEligibilityCombinesEndpointAndImageCapabilities(t *testing.T) {
+	req := OpenAIAccountScheduleRequest{
+		Platform:                               PlatformOpenAI,
+		RequestedModel:                         "gpt-image-2",
+		RequiredImageCapability:                OpenAIImagesCapabilityBasic,
+		RequiredAPIKeyImagesEndpointCapability: OpenAIEndpointCapabilityImagesGenerations,
+	}
+	legacyDefault := &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true}
+	explicit := &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true, Credentials: map[string]any{
+		openAIEndpointCapabilitiesCredentialKey: []any{"images_generations"},
+	}}
+	disabled := &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true, Credentials: map[string]any{
+		openAIEndpointCapabilitiesCredentialKey: []any{"images_edits"},
+	}}
+	oauth := &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, Credentials: map[string]any{
+		"plan_type":                             "plus",
+		openAIEndpointCapabilitiesCredentialKey: []any{"images_edits"},
+	}}
+
+	scheduler := &defaultOpenAIAccountScheduler{}
+	for _, account := range []*Account{legacyDefault, explicit, oauth} {
+		compatible, reason := scheduler.isAccountRequestCompatibleReason(context.Background(), account, req)
+		require.True(t, compatible)
+		require.Empty(t, reason)
+	}
+	compatible, reason := scheduler.isAccountRequestCompatibleReason(context.Background(), disabled, req)
+	require.False(t, compatible)
+	require.Equal(t, OpenAISelectionFailureReasonEndpointIncompatible, reason)
+}
+
+func TestAccountAvailableModelsSignature_WebSeparatesBackendAndAgentIdentity(t *testing.T) {
+	web := &Account{Platform: PlatformOpenAI, Type: AccountTypeWeb, Credentials: map[string]any{"plan_type": "free"}}
+	freeSignature := AccountAvailableModelsSignature(web)
+	web.Credentials["plan_type"] = "plus"
+	require.Equal(t, freeSignature, AccountAvailableModelsSignature(web))
+	web.Credentials["auth_mode"] = OpenAIAuthModeAgentIdentity
+	require.NotEqual(t, freeSignature, AccountAvailableModelsSignature(web))
+	require.Contains(t, AccountAvailableModelsSignature(web), "openai_model_list_tier=paid")
+}
+
+func TestAccountAvailableModelsSignature_OpenAIOAuthSeparatesModelListTierAndKeepsMapping(t *testing.T) {
+	freeAccount := &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{
+		"plan_type":     "free",
+		"model_mapping": map[string]any{"alias-model": "upstream-model"},
+	}}
+	paidAccount := &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{
+		"plan_type":     "plus",
+		"model_mapping": map[string]any{"alias-model": "upstream-model"},
+	}}
+
+	freeSignature := AccountAvailableModelsSignature(freeAccount)
+	paidSignature := AccountAvailableModelsSignature(paidAccount)
+
+	require.NotEqual(t, freeSignature, paidSignature)
+	require.Contains(t, freeSignature, "openai_model_list_tier=free")
+	require.Contains(t, paidSignature, "openai_model_list_tier=paid")
+	require.Contains(t, freeSignature, "mapping=alias-model=upstream-model")
+	require.Contains(t, paidSignature, "mapping=alias-model=upstream-model")
+}
+
 func accountAvailableModelDescriptorIDs(items []AvailableModelDescriptor) []string {
 	ids := make([]string, 0, len(items))
 	for _, item := range items {

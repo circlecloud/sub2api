@@ -1,8 +1,18 @@
 <template>
   <div class="inline-flex flex-col gap-0.5 text-xs font-medium">
     <!-- Row 1: Platform + Type -->
-    <div class="inline-flex items-center overflow-hidden rounded-md">
-      <span :class="['inline-flex items-center gap-1 px-2 py-1', platformClass]">
+    <div
+      data-testid="platform-auth-row"
+      class="inline-flex items-center overflow-hidden rounded-md"
+    >
+      <span
+        data-testid="platform-badge"
+        :class="[
+          'inline-flex items-center gap-1 px-2 py-1',
+          platformClass,
+          primaryBadgeRoundClass('platform')
+        ]"
+      >
         <PlatformIcon :platform="platform" size="xs" />
         <span>{{ platformLabel }}</span>
       </span>
@@ -24,6 +34,10 @@
         </svg>
         <!-- Setup Token icon -->
         <Icon v-else-if="type === 'setup-token'" name="shield" size="xs" />
+        <!-- OpenAI Web icon -->
+        <Icon v-else-if="type === 'web'" name="browser" size="xs" />
+        <!-- FireFly icon -->
+        <AdobeExperienceCloudIcon v-else-if="type === 'firefly'" size="xs" />
         <!-- API Key icon -->
         <Icon v-else-if="type === 'service_account'" name="cloud" size="xs" />
         <Icon v-else name="key" size="xs" />
@@ -94,6 +108,7 @@ import {
 import { formatDateOnly, formatDateTimeToMinute } from '@/utils/format'
 import GrokFreeIcon from './GrokFreeIcon.vue'
 import PlatformIcon from './PlatformIcon.vue'
+import AdobeExperienceCloudIcon from './AdobeExperienceCloudIcon.vue'
 import Icon from '@/components/icons/Icon.vue'
 
 const { t } = useI18n()
@@ -143,6 +158,10 @@ const typeLabel = computed(() => {
       return 'Token'
     case 'apikey':
       return 'Key'
+    case 'web':
+      return 'Web'
+    case 'firefly':
+      return 'FireFly'
     case 'bedrock':
       return 'AWS'
     case 'service_account':

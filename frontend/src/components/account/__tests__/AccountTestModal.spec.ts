@@ -118,6 +118,36 @@ describe('AccountTestModal', () => {
     localStorage.clear()
   })
 
+  it('appends mixed attachments, removes items, and submits compatible payloads', async () => {
+    const wrapper = mount(AccountTestModal, {
+      props: { show: true, account: { ...buildAccount(), type: 'apikey' } },
+      global: { stubs: { BaseDialog: BaseDialogStub, Select: SelectStub, TextArea: TextAreaStub, Icon: true } }
+    })
+    const vm = wrapper.vm as any
+    await flushPromises()
+    vm.testPrompt = 'draw a cat'
+    const upload = async (files: File[]) => {
+      await vm.onImageFileChange({ target: { files, value: '' } })
+      await flushPromises()
+    }
+    await upload([new File(['png'], 'first.png', { type: 'image/png' }), new File(['中文'], 'notes.md', { type: 'text/markdown' })])
+    await upload([new File(['png'], 'second.png', { type: 'image/png' })])
+    expect(wrapper.findAll('[data-testid="test-attachment"]')).toHaveLength(3)
+    await vm.startTest()
+    const payload = JSON.parse((global.fetch as any).mock.calls[0][1].body)
+    expect(payload.image_data_urls).toHaveLength(2)
+    expect(payload).not.toHaveProperty('image_data_url')
+    expect(payload.text_files).toEqual([{ filename: 'notes.md', file_data: 'data:text/markdown;base64,5Lit5paH' }])
+    vm.status = 'idle'
+    await flushPromises()
+    await wrapper.findAll('[data-testid="remove-attachment"]')[0]!.trigger('click')
+    await vm.startTest()
+    expect(JSON.parse((global.fetch as any).mock.calls[1][1].body)).toHaveProperty('image_data_url')
+    await wrapper.setProps({ account: { ...buildAccount(), id: 2 } })
+    expect(vm.attachments).toEqual([])
+    wrapper.unmount()
+  })
+
   it('posts compact mode for OpenAI compact probe', async () => {
     const wrapper = mount(AccountTestModal, {
       props: {

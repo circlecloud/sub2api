@@ -2373,10 +2373,75 @@ func (s *OpenAIGatewayService) newSelectionResult(ctx context.Context, account *
 	if err != nil {
 		return nil, err
 	}
-	if hydrated == nil {
-		return nil, fmt.Errorf("selected openai account %d not found during hydration", account.ID)
+	admissionCtx := openAIImageSizeAdmissionContext(ctx)
+	if waitPlan != nil && account != nil && account.IsBasispointsExcelShadow() {
+		waitPlan.AccountID = account.SchedulingAccountID()
+		previousValidator := waitPlan.ValidateAccountForWait
+		waitPlan.ValidateAccountForWait = func(waitCtx context.Context) error {
+			latest, err := s.recheckExcelSelectionForAdmission(waitCtx, account, waitPlan.MaxConcurrency)
+			if err != nil {
+				return err
+			}
+			if reason := openAIImageSizeHardVetoReason(admissionCtx, latest); reason != "" {
+				return &AccountWaitPlanInvalidError{AccountID: account.ID, Reason: AccountWaitPlanInvalidUnschedulable, Err: fmt.Errorf("%s", reason)}
+			}
+			if previousValidator != nil {
+				return previousValidator(waitCtx)
+			}
+			return nil
+		}
+	} else {
+		check := resolveOpenAIAccountAdmissionCheck(ctx, account)
+		if !isOpenAIBackendImageAdmissionRequest(ctx, account) {
+			ordinaryCheck := check
+			quotaOnly, _ := ctx.Value(openAIQuotaOnlyContextKey{}).(bool)
+			check = func(latest *Account, now time.Time) bool {
+				return ordinaryCheck(latest, now) && openAICodexCreditsAdmissionAllowed(ctx, latest, quotaOnly, now)
+			}
+		}
+		if _, imageSized := openAIImageSizeRoutingFromContext(admissionCtx); imageSized {
+			ordinaryCheck := check
+			check = func(latest *Account, now time.Time) bool {
+				vetoed, _ := openAIProfitControlVetoReason(admissionCtx, latest)
+				return ordinaryCheck(latest, now) && !vetoed && openAIImageSizeHardVetoReason(admissionCtx, latest) == ""
+			}
+		}
+		waitPlan = attachAccountWaitPlanValidator(s.accountRepo, waitPlan, check)
 	}
-	return hydrated, nil
+	selection := &AccountSelectionResult{
+		Account:          account,
+		Acquired:         acquired,
+		ReleaseFunc:      release,
+		WaitPlan:         waitPlan,
+		AcquireProxySlot: accountProxyPoolAcquireFunc(s.proxyResolver, account, preferredProxyURLs),
+	}
+	return attachSelectionProfitGate(ctx, selection), nil
+}
+
+func (s *OpenAIGatewayService) fireFlyReadyProxyURLs(ctx context.Context, account *Account) []string {
+	if s == nil || account == nil || !account.IsOpenAIFireFly() || s.settingService == nil || s.fireFlyAnonymousPool == nil {
+		return nil
+	}
+	cfg, handled := account.EffectiveProxyPoolConfig()
+	if !handled || cfg.Count <= 1 {
+		return nil
+	}
+	settings, err := s.settingService.GetFireFlySettings(ctx)
+	if err != nil || settings == nil || normalizeFireFlySessionPoolMode(settings.SessionPoolMode) != FireFlySessionPoolModeGlobalProxy {
+		return nil
+	}
+	stats := s.fireFlyAnonymousPool.Stats(time.Now())
+	proxyURLs := make([]string, 0, len(stats.ReadySessionsByProxyURL))
+	for proxyURL, ready := range stats.ReadySessionsByProxyURL {
+		if ready > 0 && strings.TrimSpace(proxyURL) != "" {
+			proxyURLs = append(proxyURLs, proxyURL)
+		}
+	}
+	return proxyURLs
+}
+
+func (s *OpenAIGatewayService) newAcquiredSelectionResult(ctx context.Context, account *Account, release func()) (*AccountSelectionResult, error) {
+	return s.newSelectionResult(ctx, account, true, release, nil)
 }
 
 // NewDetachedAccountRetrySelection 为整流器等同账号内部重试构造统一的选号结果。

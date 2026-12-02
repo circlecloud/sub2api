@@ -1006,6 +1006,52 @@ func TestProxyResolverResolveURLDoesNotHoldExplicitLease(t *testing.T) {
 	require.Equal(t, 0, resolver.Telemetry().MemberRuntime(9, 7).InUse)
 }
 
+func TestProxyResolverUpstreamErrorsExposeProxyPoolResponseHeaders(t *testing.T) {
+	t.Parallel()
+
+	header := http.Header{"Retry-After": []string{"12"}}
+	fireflyErr := fireFlyImageUpstreamError(http.StatusTooManyRequests, header, []byte(`{"error":"rate limited"}`))
+	failoverErr := &UpstreamFailoverError{StatusCode: http.StatusTooManyRequests, ResponseHeaders: header}
+
+	var fireflyHeaderErr proxyPoolResponseHeaderError = fireflyErr
+	var failoverHeaderErr proxyPoolResponseHeaderError = failoverErr
+	require.Equal(t, "12", fireflyHeaderErr.ProxyPoolResponseHeaders().Get("Retry-After"))
+	require.Equal(t, "12", failoverHeaderErr.ProxyPoolResponseHeaders().Get("Retry-After"))
+}
+
+func TestProxyResolverRunWithProxyPoolFailoverRotatesMemberOnFireFlyRateLimit(t *testing.T) {
+	t.Parallel()
+
+	repo := &proxyResolverMemberRepoStub{members: []ProxyPoolMember{
+		{ID: 7, ProxyID: 9, NormalizedURL: "socks5://a.example:1080", Scheme: ProxyProtocolSOCKS5, Status: ProxyPoolMemberStatusActive, Enabled: true},
+		{ID: 8, ProxyID: 9, NormalizedURL: "socks5://b.example:1080", Scheme: ProxyProtocolSOCKS5, Status: ProxyPoolMemberStatusActive, Enabled: true},
+	}}
+	resolver := NewProxyResolver(repo)
+	account := &Account{ID: 123, Proxy: &Proxy{ID: 9, Protocol: ProxyProtocolPool, PoolStrategy: PoolStrategyRoundRobin, PoolSwitchOnStatus: true, PoolFailThreshold: 2, PoolRecoverySeconds: 60}}
+	targetURL := "https://firefly.test/v2/3p-images/generate-async"
+	started := time.Now()
+	used := []string{}
+
+	err := resolver.RunWithProxyPoolFailover(context.Background(), ProxyPoolFailoverInput{Account: account, TargetURL: targetURL, Do: func(ctx context.Context) error {
+		proxyURL, err := resolveProxyResolverURL(resolver, ctx, account, targetURL)
+		require.NoError(t, err)
+		used = append(used, proxyURL)
+		if len(used) == 1 {
+			return fireFlyImageUpstreamError(http.StatusTooManyRequests, http.Header{"Retry-After": []string{"120"}}, []byte(`{"error":{"type":"rate_limit_error","message":"rate limited"}}`))
+		}
+		return nil
+	}})
+
+	require.NoError(t, err)
+	require.Equal(t, []string{"socks5://a.example:1080", "socks5://b.example:1080"}, used)
+	require.Len(t, repo.failures, 1)
+	require.Equal(t, int64(7), repo.failures[0].MemberID)
+	require.Equal(t, http.StatusTooManyRequests, repo.failures[0].StatusCode)
+	require.Equal(t, 120, repo.failures[0].RecoverySeconds)
+	require.NotNil(t, repo.members[0].DisabledUntil)
+	require.True(t, repo.members[0].DisabledUntil.After(started.Add(119*time.Second)), "disabled_until should honor Retry-After")
+}
+
 func TestProxyPoolErrorOnlyAssignedMembersExhausted(t *testing.T) {
 	t.Parallel()
 
@@ -1057,6 +1103,128 @@ func TestProxyResolverRunWithProxyPoolFailoverReturnsInitialAssignmentExhaustion
 	require.Equal(t, 1, attempts)
 	require.Empty(t, repo.failures)
 	require.Empty(t, resolver.Telemetry().Logs(account.Proxy.ID, 10))
+}
+
+func TestProxyResolverRunWithProxyPoolFailoverPreservesUpstreamErrorWhenAssignmentExhaustsDuringSwitch(t *testing.T) {
+	t.Parallel()
+
+	repo := &proxyResolverMemberRepoStub{members: []ProxyPoolMember{
+		{ID: 7, ProxyID: 9, NormalizedURL: "socks5://a.example:1080", Scheme: ProxyProtocolSOCKS5, Status: ProxyPoolMemberStatusActive, Enabled: true},
+	}}
+	resolver := NewProxyResolverWithAssignmentCache(repo, nil, newAdminAccountProxyPoolCache())
+	account := adminAccountProxyPoolAccount(123, 9, 1)
+	account.Proxy.PoolSwitchOnStatus = true
+	account.Proxy.PoolFailThreshold = 2
+	account.Proxy.PoolRecoverySeconds = 60
+	targetURL := "https://firefly.test/v2/storage/image"
+	ctx := context.WithValue(context.Background(), ctxkey.RequestID, "switch-assignment-exhaustion")
+	upstreamErr := fireFlyImageUpstreamError(http.StatusTooManyRequests, nil, []byte(`{"error":{"message":"rate limited while uploading"}}`))
+	attempts := 0
+
+	err := resolver.RunWithProxyPoolFailover(ctx, ProxyPoolFailoverInput{
+		Account:   account,
+		TargetURL: targetURL,
+		MaxTries:  2,
+		Do: func(attemptCtx context.Context) error {
+			attempts++
+			_, resolveErr := resolveProxyResolverURL(resolver, attemptCtx, account, targetURL)
+			if resolveErr != nil {
+				return resolveErr
+			}
+			return upstreamErr
+		},
+	})
+
+	require.Same(t, upstreamErr, err)
+	require.Equal(t, 2, attempts)
+	require.Len(t, repo.failures, 1)
+	require.Equal(t, int64(7), repo.failures[0].MemberID)
+	require.Equal(t, http.StatusTooManyRequests, repo.failures[0].StatusCode)
+	logs := resolver.Telemetry().Logs(account.Proxy.ID, 10)
+	require.Len(t, logs, 1, "assignment exhaustion must not be recorded as a synthetic member 503")
+	require.Equal(t, http.StatusTooManyRequests, logs[0].StatusCode)
+	require.NotContains(t, logs[0].Error, "PROXY_POOL_ASSIGNED_MEMBERS_EXHAUSTED")
+}
+
+func TestProxyResolverRunWithProxyPoolFailoverReturnsJoinedAssignmentInfrastructureErrorDuringSwitch(t *testing.T) {
+	t.Parallel()
+
+	repo := &proxyResolverMemberRepoStub{members: []ProxyPoolMember{
+		{ID: 7, ProxyID: 9, NormalizedURL: "socks5://a.example:1080", Scheme: ProxyProtocolSOCKS5, Status: ProxyPoolMemberStatusActive, Enabled: true},
+	}}
+	resolver := NewProxyResolver(repo)
+	account := &Account{ID: 123, Proxy: &Proxy{ID: 9, Protocol: ProxyProtocolPool, PoolStrategy: PoolStrategyRoundRobin, PoolSwitchOnStatus: true, PoolFailThreshold: 2, PoolRecoverySeconds: 60}}
+	targetURL := "https://firefly.test/v2/storage/image"
+	upstreamErr := fireFlyImageUpstreamError(http.StatusTooManyRequests, nil, []byte(`{"error":{"message":"rate limited while uploading"}}`))
+	infrastructureErr := errors.New("redis lock release failed")
+	joinedErr := errors.Join(ErrProxyPoolAssignedMembersExhausted, infrastructureErr)
+	attempts := 0
+
+	err := resolver.RunWithProxyPoolFailover(context.Background(), ProxyPoolFailoverInput{
+		Account:   account,
+		TargetURL: targetURL,
+		MaxTries:  2,
+		Do: func(attemptCtx context.Context) error {
+			attempts++
+			if attempts == 1 {
+				_, resolveErr := resolveProxyResolverURL(resolver, attemptCtx, account, targetURL)
+				require.NoError(t, resolveErr)
+				return upstreamErr
+			}
+			return fmt.Errorf("resolve firefly proxy: %w", joinedErr)
+		},
+	})
+
+	require.ErrorIs(t, err, ErrProxyPoolAssignedMembersExhausted)
+	require.ErrorIs(t, err, infrastructureErr)
+	require.NotSame(t, upstreamErr, err)
+	require.Equal(t, 2, attempts)
+	require.Len(t, repo.failures, 1)
+	require.Len(t, resolver.Telemetry().Logs(account.Proxy.ID, 10), 1, "joined allocation errors must not create synthetic member telemetry")
+}
+
+func TestProxyResolverAssignmentFailoverReplacesFailedBindingFromGlobalReadyMembers(t *testing.T) {
+	t.Parallel()
+
+	members := []ProxyPoolMember{
+		{ID: 7, ProxyID: 9, NormalizedURL: "socks5://a.example:1080", Scheme: ProxyProtocolSOCKS5, Status: ProxyPoolMemberStatusActive, Enabled: true},
+		{ID: 8, ProxyID: 9, NormalizedURL: "socks5://b.example:1080", Scheme: ProxyProtocolSOCKS5, Status: ProxyPoolMemberStatusActive, Enabled: true},
+		{ID: 9, ProxyID: 9, NormalizedURL: "socks5://c.example:1080", Scheme: ProxyProtocolSOCKS5, Status: ProxyPoolMemberStatusActive, Enabled: true},
+	}
+	repo := &proxyResolverMemberRepoStub{members: append([]ProxyPoolMember(nil), members...)}
+	candidates := &proxyResolverCandidateSource{members: append([]ProxyPoolMember(nil), members...)}
+	cache := newAdminAccountProxyPoolCache()
+	resolver := NewProxyResolverWithAssignmentCache(repo, nil, cache).WithCandidateSource(candidates)
+	account := adminAccountProxyPoolAccount(123, 9, 2)
+	account.Proxy.PoolCandidateEnabled = true
+	account.Proxy.PoolCandidateEnabledSet = true
+	account.Proxy.PoolSwitchOnStatus = true
+	account.Proxy.PoolFailThreshold = 2
+	account.Proxy.PoolRecoverySeconds = 60
+	targetURL := "https://firefly.test/v2/3p-images/generate-async"
+	selected := make([]int64, 0, 2)
+	ctx := context.WithValue(context.Background(), ctxkey.RequestID, "assignment-member-replacement")
+
+	err := resolver.RunWithProxyPoolFailover(ctx, ProxyPoolFailoverInput{Account: account, TargetURL: targetURL, MaxTries: 2, Do: func(ctx context.Context) error {
+		resolved, resolveErr := resolver.Resolve(ctx, ResolveProxyInput{Proxy: account.Proxy, Account: account, AccountID: account.ID, TargetURL: targetURL, TargetHost: targetHostFromURL(targetURL)})
+		require.NoError(t, resolveErr)
+		require.NotNil(t, resolved.MemberID)
+		selected = append(selected, *resolved.MemberID)
+		if len(selected) == 1 {
+			return fireFlyImageUpstreamError(http.StatusTooManyRequests, nil, []byte(`{"error":{"type":"rate_limit_error","message":"rate limited"}}`))
+		}
+		return nil
+	}})
+
+	require.NoError(t, err)
+	require.Len(t, selected, 2)
+	require.NotEqual(t, selected[0], selected[1])
+	bindings := cache.accountMembers(9, account.ID)
+	require.Len(t, bindings, 2)
+	require.NotContains(t, bindings, selected[0], "the failed IP must be replaced instead of retained for this request")
+	require.Contains(t, bindings, selected[1])
+	require.Len(t, repo.failures, 1)
+	require.Equal(t, selected[0], repo.failures[0].MemberID)
 }
 
 func TestProxyResolverRunWithProxyPoolFailoverUsesRetryAfterFromFailoverHeaders(t *testing.T) {

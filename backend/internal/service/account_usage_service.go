@@ -385,6 +385,7 @@ type ClaudeUsageFetcher interface {
 
 // AccountUsageService 账号使用量查询服务
 type AccountUsageService struct {
+	fireFlyAdobeCredits     *FireFlyAdobeCreditsService
 	accountRepo             AccountRepository
 	usageLogRepo            UsageLogRepository
 	usageFetcher            ClaudeUsageFetcher
@@ -499,6 +500,9 @@ func (s *AccountUsageService) getUsageForAccount(ctx context.Context, account *A
 	}
 	if account == nil {
 		return nil, fmt.Errorf("account is required")
+	}
+	if account.IsFireFlyAdobe() {
+		return s.fireFlyAdobeCredits.Get(ctx, account, account.Status == "" || account.Status == StatusActive, forceProbe), nil
 	}
 	accountID := account.ID
 
@@ -781,6 +785,9 @@ func (s *AccountUsageService) GetPassiveUsage(ctx context.Context, accountID int
 func (s *AccountUsageService) getPassiveUsageForAccount(ctx context.Context, account *Account) (*UsageInfo, error) {
 	if err := scopedAccountAccess(ctx, s.accountRepo, account, "accounts.usage.read", false); err != nil {
 		return nil, err
+	}
+	if account.IsFireFlyAdobe() {
+		return s.fireFlyAdobeCredits.Get(ctx, account, false, false), nil
 	}
 	if !supportsAnthropicPassiveUsage(account) {
 		return nil, fmt.Errorf("passive usage only supported for Anthropic OAuth/SetupToken accounts")

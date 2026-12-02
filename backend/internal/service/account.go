@@ -1502,6 +1502,13 @@ func (a *Account) IsOpenAILongContextBillingEnabled() bool {
 
 const OpenAIHasRefreshTokenCredentialKey = "has_refresh_token"
 
+func IsOpenAIFireFlyAccount(account *Account) bool {
+	return account != nil && account.Platform == PlatformOpenAI && account.Type == AccountTypeFireFly
+}
+
+func (a *Account) IsOpenAIFireFly() bool {
+	return IsOpenAIFireFlyAccount(a)
+}
 
 func (a *Account) IsAnthropic() bool {
 	return a.Platform == PlatformAnthropic
@@ -2200,6 +2207,9 @@ func (a *Account) SupportsOpenAIImageCapability(capability OpenAIImagesCapabilit
 	}
 	if a == nil || !a.IsOpenAI() {
 		return false
+	}
+	if a.IsOpenAIFireFly() {
+		return true
 	}
 	switch capability {
 	case OpenAIImagesCapabilityBasic:

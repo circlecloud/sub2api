@@ -12,6 +12,21 @@ func RedactCredentials(in map[string]any) (out map[string]any, status map[string
 	if in == nil {
 		return nil, nil
 	}
+	if in["auth_mode"] == service.FireFlyAuthModeAdobe {
+		out = map[string]any{"auth_mode": service.FireFlyAuthModeAdobe}
+		status = map[string]bool{}
+		for _, key := range []string{"cookie_header", "access_token"} {
+			present := isCredentialValuePresent(in[key])
+			out["has_"+key] = present
+			status["has_"+key] = present
+		}
+		for _, key := range []string{"auth_status", "auth_checked_at"} {
+			if value, ok := in[key].(string); ok {
+				out[key] = value
+			}
+		}
+		return out, status
+	}
 	out = make(map[string]any, len(in))
 	for k, v := range in {
 		if service.IsSensitiveCredentialKey(k) {

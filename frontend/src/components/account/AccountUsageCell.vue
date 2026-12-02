@@ -811,6 +811,7 @@
     </template>
 
     <div
+      v-if="!isFireFlyAdobeAccount && !isOpenAILoginAccount && (refreshError || error)"
       data-testid="account-usage-refresh-error"
       class="mt-1 max-w-[200px] truncate text-[10px] text-red-600 dark:text-red-400"
       :title="refreshError || error || undefined"
@@ -915,6 +916,16 @@
 const _usageCache = new Map<number, { data: import('@/types').AccountUsageInfo; ts: number; refreshKey: string; version?: string }>()
 const USAGE_CACHE_TTL = 5 * 60 * 1000 // 5 minutes
 const USAGE_CACHE_MAX_ENTRIES = 500
+const fireflyUsageRequests = new Map<string, Promise<import('@/types').AccountUsageInfo>>()
+function fetchFireflyUsage(key: string, fetch: () => Promise<import('@/types').AccountUsageInfo>) {
+  const pending = fireflyUsageRequests.get(key)
+  if (pending) return pending
+  const request = Promise.resolve().then(fetch).finally(() => {
+    if (fireflyUsageRequests.get(key) === request) fireflyUsageRequests.delete(key)
+  })
+  fireflyUsageRequests.set(key, request)
+  return request
+}
 
 function pruneUsageCache(now = Date.now()) {
   for (const [id, entry] of _usageCache) {
@@ -950,6 +961,7 @@ import { enqueueUsageRequest } from '@/utils/usageLoadQueue'
 import { formatCompactNumber, formatDateTime } from '@/utils/format'
 import { isOfficialGeminiBaseUrl } from '@/utils/geminiExplicitCache'
 import { supportsAccountQuota } from '@/utils/accountQuota'
+import FireFlyAdobeUsage from './FireFlyAdobeUsage.vue'
 import UsageProgressBar from './UsageProgressBar.vue'
 import UsageWindowStats from './UsageWindowStats.vue'
 import QuotaWindowPrediction from './QuotaWindowPrediction.vue'
@@ -1045,6 +1057,9 @@ const isGeminiVertex = computed(() => {
 
 // Show usage windows for OAuth and Setup Token accounts
 const isOpenAILoginAccount = computed(() => isOpenAIWebAccount(props.account))
+const isFireFlyAdobeAccount = computed(() => props.account.platform === 'openai' && props.account.type === 'firefly' && props.account.credentials?.auth_mode === 'adobe')
+
+const fireflyUsageVersion = computed(() => isFireFlyAdobeAccount.value ? JSON.stringify([props.account.updated_at, props.account.proxy_id, props.account.credentials?.auth_checked_at]) : undefined)
 
 const openAILoginMediaImageCount = computed(() => {
   if (!isOpenAILoginAccount.value) return null
@@ -1053,6 +1068,8 @@ const openAILoginMediaImageCount = computed(() => {
 })
 
 const showUsageWindows = computed(() => {
+  if (isSIWC.value) return false
+  if (isOpenAILoginAccount.value || isFireFlyAdobeAccount.value) return true
   // Gemini: we can always compute local usage windows from DB logs (simulated quotas).
   // 第三方上游 API Key 没有模拟配额，按普通 Key 账号展示今日统计与额度进度条。
   if (props.account.platform === 'gemini') return !isGeminiThirdPartyApiKey.value
@@ -2347,7 +2364,10 @@ watch(fireflyUsageVersion, (next, previous) => {
   if (!next || next === previous) return
   latestUsageRequestSequence++
   _usageCache.delete(props.account.id)
-  requestAutoLoad(isAnthropicOAuthOrSetupToken.value ? 'passive' : undefined)
+  usageInfo.value = null
+  error.value = null
+  refreshError.value = null
+  requestAutoLoad({ bypassCache: true })
 })
 
 watch(

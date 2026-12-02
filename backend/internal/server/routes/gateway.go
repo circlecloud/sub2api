@@ -27,6 +27,30 @@ import (
 // single-file limit plus 1MB multipart framing/metadata overhead.
 const openAIFilesRequestBodyLimitBytes int64 = (512 << 20) + (1 << 20)
 
+func requestBodyLimitExcept(maxBytes int64, skip func(*gin.Context) bool, budgets ...*pkghttputil.BodyMemoryBudget) gin.HandlerFunc {
+	bodyLimit := middleware.RequestBodyLimit(maxBytes, budgets...)
+	return func(c *gin.Context) {
+		if skip != nil && skip(c) {
+			// 上传路由只豁免通用大小上限，后续中间件读体前仍须挂载共享预算。
+			if len(budgets) > 0 {
+				ctx, release := pkghttputil.WithRequestBodyMemoryBudget(c.Request.Context(), budgets[0])
+				defer release()
+				c.Request = c.Request.WithContext(ctx)
+			}
+			c.Next()
+			return
+		}
+		bodyLimit(c)
+	}
+}
+
+func isStandardOpenAIFilesUploadRoute(c *gin.Context) bool {
+	if c == nil || c.Request == nil || c.Request.URL == nil {
+		return false
+	}
+	return c.Request.Method == http.MethodPost && c.Request.URL.Path == "/v1/files"
+}
+
 // RegisterGatewayRoutes 注册 API 网关路由（Claude/OpenAI/Gemini 兼容）
 func RegisterGatewayRoutes(
 	r *gin.Engine,
@@ -42,8 +66,9 @@ func RegisterGatewayRoutes(
 	bodyMemoryBudget := pkghttputil.NewBodyMemoryBudget(cfg.Gateway.RequestBodyMemoryBudgetBytes)
 	bodyLimit := middleware.RequestBodyLimit(cfg.Gateway.MaxBodySize, bodyMemoryBudget)
 	textBodyLimit := middleware.RequestBodyLimit(cfg.Gateway.TextMaxBodySize, bodyMemoryBudget)
+	filesBodyLimit := middleware.RequestBodyLimit(openAIFilesRequestBodyLimitBytes, bodyMemoryBudget)
 	// 分组链上的中间件（白名单、字段歧义检查、合成路由）会在 handler 之前读完
-	// 请求体，路由级的上限来不及生效；纯文本入口的上限必须在分组层按路由选择。
+	// 请求体，路由级的上限来不及生效；文本与文件上传的上限必须在分组层按路由选择。
 	textBodyRoutes := map[string]bool{
 		"/v1/systemone":                   true,
 		"/v1/alpha/search":                true,
@@ -51,6 +76,10 @@ func RegisterGatewayRoutes(
 		"/backend-api/codex/alpha/search": true,
 	}
 	groupBodyLimit := func(c *gin.Context) {
+		if isStandardOpenAIFilesUploadRoute(c) {
+			filesBodyLimit(c)
+			return
+		}
 		if textBodyRoutes[c.FullPath()] {
 			textBodyLimit(c)
 			return

@@ -436,6 +436,9 @@ func (h *AccountHandler) importData(ctx context.Context, req DataImportRequest) 
 		}
 
 		enrichCredentialsFromIDToken(&item)
+		if accountType == service.AccountTypeFireFly && item.Credentials["auth_mode"] == service.FireFlyAuthModeAdobe {
+			item.Credentials = map[string]any{"auth_mode": service.FireFlyAuthModeAdobe, "cookie_header": item.Credentials["cookie_header"]}
+		}
 		if err := service.ValidateOpenAIImagesEditsTextAsImageAccount(&service.Account{
 			Platform: item.Platform, Type: accountType, Credentials: item.Credentials, Extra: item.Extra,
 		}); err != nil {
@@ -684,11 +687,11 @@ func validateDataAccount(item DataAccount) error {
 	if strings.TrimSpace(item.Type) == "" {
 		return errors.New("account type is required")
 	}
-	if len(item.Credentials) == 0 {
+	if len(item.Credentials) == 0 && item.Type != service.AccountTypeFireFly {
 		return errors.New("account credentials is required")
 	}
 	switch item.Type {
-	case service.AccountTypeOAuth, service.AccountTypeSetupToken, service.AccountTypeAPIKey, service.AccountTypeUpstream:
+	case service.AccountTypeOAuth, service.AccountTypeWeb, service.AccountTypeSetupToken, service.AccountTypeAPIKey, service.AccountTypeUpstream, service.AccountTypeFireFly:
 	default:
 		return fmt.Errorf("account type is invalid: %s", item.Type)
 	}
