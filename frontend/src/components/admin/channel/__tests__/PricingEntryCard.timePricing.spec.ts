@@ -80,6 +80,38 @@ describe('PricingEntryCard time pricing visibility', () => {
   })
 })
 
+describe('PricingEntryCard group multiplier switch', () => {
+  it.each(['token', 'per_request', 'image', 'video', 'credit'] as const)(
+    'preserves pricing fields when toggling the group multiplier for %s pricing',
+    async billingMode => {
+      const entry = createEntry(billingMode)
+      const wrapper = shallowMount(PricingEntryCard, {
+        props: { entry },
+        global: { stubs: { Toggle: false } },
+      })
+      const toggle = wrapper.get('[role="switch"]')
+      expect(toggle.attributes('aria-checked')).toBe('false')
+      expect(wrapper.get(`label[for="${toggle.attributes('id')}"]`).text())
+        .toBe('admin.channels.form.ignoreGroupRateMultiplier')
+      expect(wrapper.get(`[id="${toggle.attributes('aria-describedby')}"]`).text())
+        .toBe('admin.channels.form.ignoreGroupRateMultiplierHint')
+
+      await toggle.trigger('click')
+      const enabledEntry = { ...entry, ignore_group_rate_multiplier: true }
+      expect(wrapper.emitted('update')?.[0]?.[0]).toEqual(enabledEntry)
+      expect(entry.ignore_group_rate_multiplier).toBeUndefined()
+
+      await wrapper.setProps({ entry: enabledEntry })
+      expect(toggle.attributes('aria-checked')).toBe('true')
+      await toggle.trigger('click')
+      expect(wrapper.emitted('update')?.[1]?.[0]).toEqual({
+        ...entry,
+        ignore_group_rate_multiplier: false,
+      })
+    },
+  )
+})
+
 describe('PricingEntryCard request multipliers', () => {
   it('shows Fast and Flex controls only when explicitly enabled', () => {
     const hidden = shallowMount(PricingEntryCard, { props: { entry: createEntry() } })

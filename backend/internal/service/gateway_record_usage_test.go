@@ -168,6 +168,49 @@ func TestGatewayServiceRecordUsage_BillingFingerprintFallsBackToContextRequestID
 	require.Equal(t, "local:req-local-123", billingRepo.lastCmd.RequestPayloadHash)
 }
 
+func TestResolveChannelUsageBillingModel_PreservesSourceSemantics(t *testing.T) {
+	tests := []struct {
+		name     string
+		fields   ChannelUsageFields
+		explicit string
+		want     string
+	}{
+		{
+			name:   "requested",
+			fields: ChannelUsageFields{OriginalModel: "public-model", ChannelMappedModel: "channel-model", BillingModelSource: BillingModelSourceRequested},
+			want:   "public-model",
+		},
+		{
+			name:   "channel mapped",
+			fields: ChannelUsageFields{OriginalModel: "public-model", ChannelMappedModel: "channel-model", BillingModelSource: BillingModelSourceChannelMapped},
+			want:   "channel-model",
+		},
+		{
+			name:   "upstream",
+			fields: ChannelUsageFields{OriginalModel: "public-model", ChannelMappedModel: "channel-model", BillingModelSource: BillingModelSourceUpstream},
+			want:   "upstream-model",
+		},
+		{
+			name:     "explicit billing model without channel override",
+			fields:   ChannelUsageFields{OriginalModel: "public-model", ChannelMappedModel: "public-model"},
+			explicit: "billing-model",
+			want:     "billing-model",
+		},
+		{
+			name:     "unmapped channel keeps explicit billing model",
+			fields:   ChannelUsageFields{OriginalModel: "public-model", ChannelMappedModel: "public-model", BillingModelSource: BillingModelSourceChannelMapped},
+			explicit: "billing-model",
+			want:     "billing-model",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, resolveChannelUsageBillingModel(tt.fields, "request-result-model", "upstream-model", tt.explicit))
+		})
+	}
+}
+
 func TestGatewayServiceRecordUsage_PreservesRequestedAndUpstreamModels(t *testing.T) {
 	usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
 	svc := newGatewayRecordUsageServiceForTest(usageRepo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{})

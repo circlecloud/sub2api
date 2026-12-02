@@ -7,6 +7,7 @@ import (
 	"math"
 	"testing"
 
+	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
@@ -135,8 +136,8 @@ func TestAccountStatsReasoningPricingRoundTrip(t *testing.T) {
 }
 
 func TestGroupReasoningPricingRoundTripAndBilling(t *testing.T) {
-	ctx := context.Background()
 	tx := testEntTx(t)
+	ctx := dbent.NewTxContext(context.Background(), tx)
 	repo := newGroupRepositoryWithSQL(tx.Client(), tx)
 	inputPrice, outputPrice := 1e-6, 2e-6
 	allLevels := map[string]float64{"none": 0.5, "minimal": 0.75, "low": 0.9, "medium": 1.25, "high": 1.5, "xhigh": 2, "max": 3}

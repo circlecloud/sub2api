@@ -129,8 +129,9 @@ func TestCalculateCostUnified_ImageMode(t *testing.T) {
 	cs := newTestChannelServiceWithCache(t, &channelCache{
 		pricingByGroupModel: map[channelModelKey]*ChannelModelPricing{
 			{groupID: 2, model: "gemini-image"}: {
-				BillingMode:     BillingModeImage,
-				PerRequestPrice: testPtrFloat64(0.10),
+				BillingMode:               BillingModeImage,
+				PerRequestPrice:           testPtrFloat64(0.10),
+				IgnoreGroupRateMultiplier: false,
 			},
 		},
 		channelByGroupID: map[int64]*Channel{
@@ -156,16 +157,16 @@ func TestCalculateCostUnified_ImageMode(t *testing.T) {
 		GroupID:        &groupID,
 		Tokens:         UsageTokens{},
 		RequestCount:   2,
-		RateMultiplier: 1.0,
+		RateMultiplier: 2.5,
 		Resolver:       resolver,
 	}
 	cost, err := bs.CalculateCostUnified(input)
 	require.NoError(t, err)
 	require.NotNil(t, cost)
 
-	// 2 * $0.10 = $0.20
+	// 2 * $0.10 = $0.20; the disabled ignore flag preserves the 2.5x multiplier.
 	require.InDelta(t, 0.20, cost.TotalCost, 1e-10)
-	require.InDelta(t, 0.20, cost.ActualCost, 1e-10)
+	require.InDelta(t, 0.50, cost.ActualCost, 1e-10)
 	require.Equal(t, string(BillingModeImage), cost.BillingMode)
 }
 
@@ -397,6 +398,32 @@ func TestCalculateCostUnified_UsesPreResolvedPricing(t *testing.T) {
 	// 2 * $0.07 = $0.14
 	require.InDelta(t, 0.14, cost.TotalCost, 1e-10)
 	require.Equal(t, string(BillingModePerRequest), cost.BillingMode)
+}
+
+func TestCalculateCostUnified_IgnoreGroupRateMultiplierForResolvedModes(t *testing.T) {
+	billing := NewBillingService(&config.Config{}, nil)
+	resolver := &ModelPricingResolver{}
+	base := &ModelPricing{InputPricePerToken: 0.001, OutputPricePerToken: 0.002}
+
+	cases := []struct {
+		name     string
+		resolved *ResolvedPricing
+		input    CostInput
+		want     float64
+	}{
+		{"token", &ResolvedPricing{Mode: BillingModeToken, BasePricing: base, IgnoreGroupRateMultiplier: true}, CostInput{Tokens: UsageTokens{InputTokens: 1000}, RateMultiplier: 4}, 1},
+		{"per_request", &ResolvedPricing{Mode: BillingModePerRequest, DefaultPerRequestPrice: 0.5, IgnoreGroupRateMultiplier: true}, CostInput{RequestCount: 2, RateMultiplier: 4}, 1},
+		{"credit", &ResolvedPricing{Mode: BillingModeCredit, CreditUSDPerUnit: 0.5, IgnoreGroupRateMultiplier: true}, CostInput{UpstreamUsageQuantity: 2, RateMultiplier: 4}, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.input.Resolver = resolver
+			tc.input.Resolved = tc.resolved
+			cost, err := billing.CalculateCostUnified(tc.input)
+			require.NoError(t, err)
+			require.InDelta(t, tc.want, cost.ActualCost, 1e-10)
+		})
+	}
 }
 
 // ---------------------------------------------------------------------------

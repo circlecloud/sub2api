@@ -30,7 +30,7 @@ func (c *capturedReasoningMultipliersJSON) Match(value driver.Value) bool {
 func reasoningPricingRow(multipliers any) *sqlmock.Rows {
 	return sqlmock.NewRows(channelModelPricingTimePricingColumns).AddRow(
 		int64(11), int64(7), "openai", `["custom-model"]`, service.BillingModeToken,
-		nil, nil, nil, nil, nil, nil, nil, nil, nil, multipliers, nil, nil, nil, nil,
+		nil, nil, nil, nil, nil, nil, nil, nil, nil, multipliers, false, nil, nil, nil, nil,
 		time.Time{}, time.Time{},
 	)
 }
@@ -56,9 +56,9 @@ func TestChannelReasoningEffortMultipliersRoundTrip(t *testing.T) {
 				}
 				stored := &capturedReasoningMultipliersJSON{}
 				if operation == "update" {
-					mock.ExpectExec(`(?s)UPDATE channel_model_pricing.*reasoning_effort_multipliers = \$12.*WHERE id = \$18`).
+					mock.ExpectExec(`(?s)UPDATE channel_model_pricing.*ultrafast_multiplier = \$11, reasoning_effort_multipliers = \$12, ignore_group_rate_multiplier = \$13, image_input_price = \$14, image_output_price = \$15, per_request_price = \$16, time_pricing = \$17, platform = \$18.*WHERE id = \$19`).
 						WithArgs([]byte(`["custom-model"]`), service.BillingModeToken,
-							nil, nil, nil, nil, nil, nil, nil, nil, nil, stored, nil, nil, nil, nil, "openai", int64(11)).
+							nil, nil, nil, nil, nil, nil, nil, nil, nil, stored, false, nil, nil, nil, nil, "openai", int64(11)).
 						WillReturnResult(sqlmock.NewResult(0, 1))
 					require.NoError(t, repo.UpdateModelPricing(ctx, pricing))
 				} else {
@@ -67,9 +67,9 @@ func TestChannelReasoningEffortMultipliersRoundTrip(t *testing.T) {
 						mock.ExpectExec(`DELETE FROM channel_model_pricing WHERE channel_id = \$1`).
 							WithArgs(int64(7)).WillReturnResult(sqlmock.NewResult(0, 1))
 					}
-					mock.ExpectQuery(`INSERT INTO channel_model_pricing .*reasoning_effort_multipliers`).
+					mock.ExpectQuery(`INSERT INTO channel_model_pricing .*reasoning_effort_multipliers, image_input_price, image_output_price, per_request_price, time_pricing, ignore_group_rate_multiplier\)`).
 						WithArgs(int64(7), "openai", []byte(`["custom-model"]`), service.BillingModeToken,
-							nil, nil, nil, nil, nil, nil, nil, nil, nil, stored, nil, nil, nil, nil).
+							nil, nil, nil, nil, nil, nil, nil, nil, nil, stored, nil, nil, nil, nil, false).
 						WillReturnRows(sqlmock.NewRows([]string{"id", "created_at", "updated_at"}).AddRow(int64(11), time.Time{}, time.Time{}))
 					if operation == "replace" {
 						mock.ExpectCommit()

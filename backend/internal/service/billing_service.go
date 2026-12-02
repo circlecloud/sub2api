@@ -247,19 +247,13 @@ func isClaudeFable51Model(model string) bool {
 	return false
 }
 
-func reasoningEffortBillingMultiplier(effort string, multipliers map[string]float64) float64 {
-	effort = strings.ToLower(strings.TrimSpace(effort))
-	if effort != "none" {
-		effort = NormalizeMaxReasoningEffort(effort)
-	}
-	if effort == "" {
+// maxReasoningEffortBillingMultiplier adapts legacy callers to configured effort pricing.
+// All models use a neutral multiplier when no valid level multiplier is configured.
+func maxReasoningEffortBillingMultiplier(_ string, effort string, pricing *ModelPricing) float64 {
+	if pricing == nil {
 		return 1
 	}
-	multiplier := multipliers[effort]
-	if multiplier <= 0 || math.IsNaN(multiplier) || math.IsInf(multiplier, 0) {
-		return 1
-	}
-	return multiplier
+	return reasoningEffortBillingMultiplier(effort, pricing.ReasoningEffortMultipliers)
 }
 
 func resolvedChannelTimeMultiplier(resolved *ResolvedPricing, at time.Time) float64 {
@@ -1738,6 +1732,15 @@ func (s *BillingService) CalculateCostUnified(input CostInput) (*CostBreakdown, 
 			GroupID: input.GroupID,
 			Group:   input.Group,
 		})
+	} else if input.Resolver == nil {
+		// 预解析结果已经包含计费所需字段；使用空 resolver 调用纯转换 helper，
+		// 避免依赖 nil receiver 行为。
+		input.Resolver = &ModelPricingResolver{}
+	}
+
+	// 仅统一 resolver 路径支持按定价条目忽略分组倍率；旧路径保持原有语义。
+	if resolved.IgnoreGroupRateMultiplier {
+		input.RateMultiplier = 1
 	}
 
 	// 保存时强制 > 0；若仍有负数泄漏（缓存/迁移残留），按 0 处理避免按 1x 误扣。
@@ -1750,9 +1753,8 @@ func (s *BillingService) CalculateCostUnified(input CostInput) (*CostBreakdown, 
 	switch resolved.Mode {
 	case BillingModePerRequest, BillingModeImage, BillingModeVideo:
 		breakdown, err = s.calculatePerRequestCost(resolved, input)
-		if err == nil && resolved.channelPricing != nil {
-			applyCostBreakdownMultiplier(breakdown, reasoningEffortBillingMultiplier(input.ReasoningEffort, resolved.channelPricing.ReasoningEffortMultipliers))
-		}
+	case BillingModeCredit:
+		breakdown, err = s.calculateCreditCost(resolved, input)
 	default: // BillingModeToken
 		breakdown, err = s.calculateTokenCost(resolved, input)
 	}
@@ -2047,6 +2049,11 @@ func (s *BillingService) calculatePerRequestCost(resolved *ResolvedPricing, inpu
 	}
 
 	totalCost := unitPrice * units
+	// channelPricing holds the selected group or channel card, not merged overrides.
+	// Unit billing consumes only explicit configuration, without token-model defaults.
+	if resolved.channelPricing != nil {
+		totalCost *= reasoningEffortBillingMultiplier(input.ReasoningEffort, resolved.channelPricing.ReasoningEffortMultipliers)
+	}
 	actualCost := totalCost * input.RateMultiplier
 
 	return &CostBreakdown{
@@ -2145,6 +2152,7 @@ func (s *BillingService) applyModelSpecificPricingPolicyEx(model string, pricing
 		return pricing
 	}
 	cloned := *pricing
+	cloned.ReasoningEffortMultipliers = maps.Clone(pricing.ReasoningEffortMultipliers)
 	if openAIModelSupportsUltrafast(normalized) {
 		cloned.UltrafastMultiplier = openAIUltrafastMultiplier(normalized, pricingAt)
 	}

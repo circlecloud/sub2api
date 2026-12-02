@@ -2,9 +2,28 @@ package service
 
 import (
 	"context"
+	"math"
 	"strings"
 	"time"
 )
+
+// reasoningEffortBillingMultiplier returns the configured positive, finite
+// multiplier for a normalized reasoning effort. Unknown or invalid values use
+// the neutral multiplier so account statistics remain billable.
+func reasoningEffortBillingMultiplier(effort string, multipliers map[string]float64) float64 {
+	effort = strings.ToLower(strings.TrimSpace(effort))
+	if effort != "none" {
+		effort = NormalizeMaxReasoningEffort(effort)
+	}
+	if effort == "" {
+		return 1
+	}
+	multiplier, ok := multipliers[effort]
+	if !ok || multiplier <= 0 || math.IsNaN(multiplier) || math.IsInf(multiplier, 0) {
+		return 1
+	}
+	return multiplier
+}
 
 // resolveAccountStatsCost 计算账号统计定价费用。
 // 返回 nil 表示不覆盖，使用默认公式（total_cost × account_rate_multiplier）。

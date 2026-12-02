@@ -212,6 +212,8 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsChatCompletions(
 		c.Header("x-request-id", requestID)
 	}
 
+	// REST normalization changes tools only; Code Assist wraps this same payload.
+	// Charge for explicit Gemini levels, not unforwarded OpenAI reasoning inputs.
 	reasoningEffort := extractGeminiReasoningEffortFromBody(geminiReq)
 
 	if resp.StatusCode >= 400 {

@@ -240,7 +240,7 @@
               <label class="input-label">{{ t('admin.channels.form.billingModelSource', 'Billing Basis') }}</label>
               <Select v-model="form.billing_model_source" :options="billingModelSourceOptions" />
               <p class="mt-1 text-xs text-gray-400">
-                {{ t('admin.channels.form.billingModelSourceHint', 'Controls which model name is used for pricing lookup') }}
+                {{ t('admin.channels.form.billingModelSourceHint', 'Controls pricing lookup: requested = client model, channel_mapped = after channel mapping, upstream = final upstream model.') }}
               </p>
             </div>
 
@@ -385,50 +385,112 @@
               </div>
             </div>
 
-            <!-- Model Mapping -->
+            <!-- Model Whitelist / Mapping -->
             <div>
-              <div class="mb-1 flex items-center justify-between">
-                <label class="input-label text-xs mb-0">{{ t('admin.channels.form.modelMapping', 'Model Mapping') }}</label>
-                <button type="button" @click="addMappingEntry(sIdx)" class="text-xs text-primary-600 hover:text-primary-700">
-                  + {{ t('common.add', 'Add') }}
-                </button>
-              </div>
-              <div
-                v-if="Object.keys(section.model_mapping).length === 0"
-                class="rounded border border-dashed border-gray-300 p-2 text-center text-xs text-gray-400 dark:border-dark-500"
-              >
-                {{ t('admin.channels.form.noMappingRules', 'No mapping rules. Click "Add" to create one.') }}
-              </div>
-              <div v-else class="space-y-1">
-                <div
-                  v-for="(_, srcModel) in section.model_mapping"
-                  :key="srcModel"
-                  class="flex items-center gap-2"
-                >
-                  <input
-                    :value="srcModel"
-                    type="text"
-                    class="input flex-1 text-xs"
-                    :class="platformTextClass(section.platform)"
-                    :placeholder="t('admin.channels.form.mappingSource', 'Source model')"
-                    @change="renameMappingKey(sIdx, srcModel, ($event.target as HTMLInputElement).value)"
-                  />
-                  <span class="text-gray-400 text-xs">→</span>
-                  <input
-                    :value="section.model_mapping[srcModel]"
-                    type="text"
-                    class="input flex-1 text-xs"
-                    :class="platformTextClass(section.platform)"
-                    :placeholder="t('admin.channels.form.mappingTarget', 'Target model')"
-                    @input="section.model_mapping[srcModel] = ($event.target as HTMLInputElement).value"
-                  />
+              <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <label class="input-label text-xs mb-0">{{ t('admin.channels.form.modelWhitelistOrMapping', '白名单 / 模型映射') }}</label>
+                <div class="flex items-center gap-3">
                   <button
                     type="button"
-                    @click="removeMappingEntry(sIdx, srcModel)"
-                    class="rounded p-0.5 text-gray-400 hover:text-red-500"
+                    :data-testid="`import-model-mapping-${section.platform}`"
+                    :disabled="section.group_ids.length === 0 || importingModelMapping[section.platform]"
+                    @click="importMappingForSection(sIdx)"
+                    class="text-xs text-primary-600 hover:text-primary-700 disabled:cursor-not-allowed disabled:text-gray-400"
                   >
-                    <Icon name="trash" size="sm" />
+                    {{ importingModelMapping[section.platform]
+                      ? t('admin.channels.form.importingSelectedGroupModels', 'Importing...')
+                      : t('admin.channels.form.importSelectedGroupModels', '导入所选分组模型') }}
                   </button>
+                  <button
+                    v-if="section.model_mapping_mode === 'mapping'"
+                    type="button"
+                    @click="addMappingEntry(sIdx)"
+                    class="text-xs text-primary-600 hover:text-primary-700"
+                  >
+                    + {{ t('common.add', 'Add') }}
+                  </button>
+                </div>
+              </div>
+
+              <div class="mb-3 flex gap-2">
+                <button
+                  type="button"
+                  :data-testid="`channel-mapping-mode-whitelist-${section.platform}`"
+                  @click="setChannelMappingMode(sIdx, 'whitelist')"
+                  :class="[
+                    'flex-1 rounded-lg px-3 py-2 text-xs font-medium transition-all',
+                    section.model_mapping_mode === 'whitelist'
+                      ? 'bg-primary-100 text-primary-700 dark:bg-primary-900/30 dark:text-primary-400'
+                      : 'bg-gray-100 text-gray-600 hover:bg-gray-200 dark:bg-dark-600 dark:text-gray-400 dark:hover:bg-dark-500'
+                  ]"
+                >
+                  {{ t('admin.channels.form.modelWhitelist', '白名单') }}
+                </button>
+                <button
+                  type="button"
+                  :data-testid="`channel-mapping-mode-mapping-${section.platform}`"
+                  @click="setChannelMappingMode(sIdx, 'mapping')"
+                  :class="[
+                    'flex-1 rounded-lg px-3 py-2 text-xs font-medium transition-all',
+                    section.model_mapping_mode === 'mapping'
+                      ? 'bg-purple-100 text-purple-700 dark:bg-purple-900/30 dark:text-purple-400'
+                      : 'bg-gray-100 text-gray-600 hover:bg-gray-200 dark:bg-dark-600 dark:text-gray-400 dark:hover:bg-dark-500'
+                  ]"
+                >
+                  {{ t('admin.channels.form.modelMapping', '模型映射') }}
+                </button>
+              </div>
+
+              <div v-if="section.model_mapping_mode === 'whitelist'">
+                <ModelTagInput
+                  :models="channelMappingWhitelistModels(section)"
+                  :platform="section.platform"
+                  @update:models="updateChannelMappingWhitelist(sIdx, $event)"
+                  :placeholder="t('admin.channels.form.modelWhitelistPlaceholder', '输入模型名后按回车添加到白名单')"
+                />
+                <p class="mt-1 text-xs text-gray-400">
+                  {{ t('admin.channels.form.modelWhitelistHint', '白名单会保存为等值模型映射（model → model），方便限制和删除可请求模型。') }}
+                </p>
+              </div>
+
+              <div v-else>
+                <div
+                  v-if="Object.keys(section.model_mapping).length === 0"
+                  class="rounded border border-dashed border-gray-300 p-2 text-center text-xs text-gray-400 dark:border-dark-500"
+                >
+                  {{ t('admin.channels.form.noMappingRules', 'No mapping rules. Click "Add" to create one.') }}
+                </div>
+                <div v-else class="space-y-1">
+                  <div
+                    v-for="(_, srcModel) in section.model_mapping"
+                    :key="srcModel"
+                    class="flex items-center gap-2"
+                  >
+                    <input
+                      :value="srcModel"
+                      type="text"
+                      class="input flex-1 text-xs"
+                      :class="platformTextClass(section.platform)"
+                      :placeholder="t('admin.channels.form.mappingSource', 'Source model')"
+                      @change="renameMappingKey(sIdx, srcModel, ($event.target as HTMLInputElement).value)"
+                    />
+                    <span class="text-gray-400 text-xs">→</span>
+                    <input
+                      :value="section.model_mapping[srcModel]"
+                      type="text"
+                      class="input flex-1 text-xs"
+                      :class="platformTextClass(section.platform)"
+                      :placeholder="t('admin.channels.form.mappingTarget', 'Target model')"
+                      @input="section.model_mapping[srcModel] = ($event.target as HTMLInputElement).value"
+                    />
+                    <button
+                      type="button"
+                      @click="removeMappingEntry(sIdx, srcModel)"
+                      class="rounded p-0.5 text-gray-400 hover:text-red-500"
+                    >
+                      <Icon name="trash" size="sm" />
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>
@@ -466,6 +528,9 @@
                   :platform="section.platform"
                   enable-time-pricing
                   enable-tier-multipliers
+                  :suggested-models="pricingModelSuggestionsForSection(section)"
+                  :suggested-models-loading="isPricingModelSuggestionsLoading(section)"
+                  @open-model-suggestions="loadPricingModelSuggestions(sIdx)"
                   @update="updatePricingEntry(sIdx, idx, $event)"
                   @remove="removePricingEntry(sIdx, idx)"
                 />
@@ -596,6 +661,9 @@
                       :key="pIdx"
                       :entry="entry"
                       :platform="section.platform"
+                      :suggested-models="pricingModelSuggestionsForSection(section)"
+                      :suggested-models-loading="isPricingModelSuggestionsLoading(section)"
+                      @open-model-suggestions="loadPricingModelSuggestions(sIdx)"
                       @update="rule.pricing.splice(pIdx, 1, $event)"
                       @remove="removeRulePricingEntry(sIdx, ruleIndex, pIdx)"
                     />
@@ -668,6 +736,7 @@ import Icon from '@/components/icons/Icon.vue'
 import PlatformIcon from '@/components/common/PlatformIcon.vue'
 import Toggle from '@/components/common/Toggle.vue'
 import PricingEntryCard from '@/components/admin/channel/PricingEntryCard.vue'
+import ModelTagInput from '@/components/admin/channel/ModelTagInput.vue'
 import { getPersistedPageSize } from '@/composables/usePersistedPageSize'
 import { useKeyedDebouncedSearch } from '@/composables/useKeyedDebouncedSearch'
 
@@ -708,6 +777,8 @@ interface FormPricingRule {
   pricing: PricingFormEntry[]
 }
 
+type ChannelMappingMode = 'whitelist' | 'mapping'
+
 // ── Platform Section type ──
 interface PlatformSection {
   platform: GroupPlatform
@@ -715,6 +786,7 @@ interface PlatformSection {
   collapsed: boolean
   group_ids: number[]
   model_mapping: Record<string, string>
+  model_mapping_mode: ChannelMappingMode
   model_pricing: PricingFormEntry[]
   web_search_emulation: boolean
   codex_image_generation_bridge: boolean
@@ -773,6 +845,9 @@ const submitting = ref(false)
 const showDeleteDialog = ref(false)
 const deletingChannel = ref<Channel | null>(null)
 const activeTab = ref<string>('basic')
+const importingModelMapping = reactive<Record<string, boolean>>({})
+const pricingModelSuggestions = reactive<Record<string, string[]>>({})
+const pricingModelSuggestionsLoading = reactive<Record<string, boolean>>({})
 
 // Groups
 const allGroups = ref<AdminGroup[]>([])
@@ -817,6 +892,7 @@ function addPlatformSection(platform: GroupPlatform) {
     collapsed: false,
     group_ids: [],
     model_mapping: {},
+    model_mapping_mode: 'whitelist',
     model_pricing: [],
     web_search_emulation: false,
     codex_image_generation_bridge: false,
@@ -898,6 +974,7 @@ function addPricingEntry(sectionIdx: number) {
     cache_write_1h_price: null,
     cache_write_12h_price: null,
     cache_read_price: null,
+    ignore_group_rate_multiplier: false,
     fast_multiplier: null,
     flex_multiplier: null,
     ultrafast_multiplier: null,
@@ -965,7 +1042,80 @@ function removePricingEntry(sectionIdx: number, idx: number) {
   form.platforms[sectionIdx].model_pricing.splice(idx, 1)
 }
 
+function isMissingDefaultPrice(value: unknown): boolean {
+  return value == null || value === ''
+}
+
+function pricingDefaultPriceError(entry: PricingFormEntry): string | null {
+  if ((entry.billing_mode === 'per_request' || entry.billing_mode === 'image') &&
+      isMissingDefaultPrice(entry.per_request_price) &&
+      (!entry.intervals || entry.intervals.length === 0)) {
+    return t('admin.channels.form.perRequestPriceRequired', '按次/图片计费模式必须设置默认价格或至少一个计费层级')
+  }
+  return null
+}
+
+function pricingModelSuggestionKey(section: PlatformSection): string {
+  return `${section.platform}:${[...section.group_ids].sort((a, b) => a - b).join(',')}`
+}
+
+function pricingModelSuggestionsForSection(section: PlatformSection): string[] {
+  return pricingModelSuggestions[pricingModelSuggestionKey(section)] || []
+}
+
+function isPricingModelSuggestionsLoading(section: PlatformSection): boolean {
+  return pricingModelSuggestionsLoading[pricingModelSuggestionKey(section)] === true
+}
+
+async function loadPricingModelSuggestions(sectionIdx: number) {
+  const section = form.platforms[sectionIdx]
+  if (!section || section.group_ids.length === 0) return
+  const key = pricingModelSuggestionKey(section)
+  if (pricingModelSuggestionsLoading[key]) return
+  if ((pricingModelSuggestions[key] || []).length > 0) return
+
+  pricingModelSuggestionsLoading[key] = true
+  try {
+    const result = await adminAPI.channels.importModelMapping({
+      platform: section.platform,
+      group_ids: [...section.group_ids],
+      existing_mapping: {},
+      mode: 'fill_missing'
+    })
+    pricingModelSuggestions[key] = Object.keys(result.mapping || {}).sort()
+  } catch (error: unknown) {
+    appStore.showError(extractApiErrorMessage(error, t('admin.channels.form.loadGroupModelsError', 'Failed to load associated group models')))
+  } finally {
+    pricingModelSuggestionsLoading[key] = false
+  }
+}
+
 // ── Model Mapping helpers ──
+function isIdentityModelMapping(mapping: Record<string, string>): boolean {
+  return Object.entries(mapping).every(([source, target]) => source === target)
+}
+
+function channelMappingWhitelistModels(section: PlatformSection): string[] {
+  return Object.entries(section.model_mapping)
+    .filter(([source, target]) => source === target)
+    .map(([source]) => source)
+}
+
+function updateChannelMappingWhitelist(sectionIdx: number, models: string[]) {
+  const uniqueModels = [...new Set(models.map(model => model.trim()).filter(Boolean))]
+  form.platforms[sectionIdx].model_mapping = Object.fromEntries(uniqueModels.map(model => [model, model]))
+}
+
+function setChannelMappingMode(sectionIdx: number, mode: ChannelMappingMode) {
+  const section = form.platforms[sectionIdx]
+  if (!section || section.model_mapping_mode === mode) return
+  if (mode === 'whitelist') {
+    const sourceModels = Object.keys(section.model_mapping).map(model => model.trim()).filter(Boolean)
+    section.model_mapping = Object.fromEntries([...new Set(sourceModels)].map(model => [model, model]))
+  }
+  section.model_mapping_mode = mode
+}
+
 function addMappingEntry(sectionIdx: number) {
   const mapping = form.platforms[sectionIdx].model_mapping
   let key = ''
@@ -989,6 +1139,36 @@ function renameMappingKey(sectionIdx: number, oldKey: string, newKey: string) {
   const value = mapping[oldKey]
   delete mapping[oldKey]
   mapping[newKey] = value
+}
+
+async function importMappingForSection(sectionIdx: number) {
+  const section = form.platforms[sectionIdx]
+  if (!section || section.group_ids.length === 0 || importingModelMapping[section.platform]) return
+
+  importingModelMapping[section.platform] = true
+  try {
+    const result = await adminAPI.channels.importModelMapping({
+      platform: section.platform,
+      group_ids: [...section.group_ids],
+      existing_mapping: { ...section.model_mapping },
+      mode: 'fill_missing'
+    })
+    section.model_mapping = { ...result.mapping }
+    section.model_mapping_mode = isIdentityModelMapping(section.model_mapping) ? 'whitelist' : 'mapping'
+    appStore.showSuccess(t(
+      'admin.channels.form.importModelMappingSuccess',
+      {
+        imported: result.imported_count,
+        skipped: result.skipped_count,
+        accounts: result.source_account_count
+      },
+      `Imported ${result.imported_count} model mappings, skipped ${result.skipped_count}, from ${result.source_account_count} source accounts.`
+    ))
+  } catch (error: unknown) {
+    appStore.showError(extractApiErrorMessage(error, t('admin.channels.form.importModelMappingError', 'Failed to import model mapping')))
+  } finally {
+    importingModelMapping[section.platform] = false
+  }
 }
 
 // ── Account Stats Pricing helpers ──
@@ -1130,6 +1310,7 @@ function accountStatsRulesToAPI(): AccountStatsPricingRule[] {
             cache_write_1h_price: mTokToPerToken(p.cache_write_1h_price),
             cache_write_12h_price: mTokToPerToken(p.cache_write_12h_price),
             cache_read_price: mTokToPerToken(p.cache_read_price),
+            ignore_group_rate_multiplier: p.ignore_group_rate_multiplier === true,
             reasoning_effort_multipliers: formReasoningEffortMultipliersToAPI(p.reasoning_effort_multipliers),
             image_input_price: mTokToPerToken(p.image_input_price),
             image_output_price: mTokToPerToken(p.image_output_price),
@@ -1175,6 +1356,7 @@ function formToAPI(): { group_ids: number[], model_pricing: ChannelModelPricing[
         cache_write_1h_price: mTokToPerToken(entry.cache_write_1h_price),
         cache_write_12h_price: mTokToPerToken(entry.cache_write_12h_price),
         cache_read_price: mTokToPerToken(entry.cache_read_price),
+        ignore_group_rate_multiplier: entry.ignore_group_rate_multiplier === true,
         fast_multiplier: entry.fast_multiplier != null && entry.fast_multiplier !== '' ? Number(entry.fast_multiplier) : null,
         flex_multiplier: entry.flex_multiplier != null && entry.flex_multiplier !== '' ? Number(entry.flex_multiplier) : null,
         ultrafast_multiplier: entry.ultrafast_multiplier != null && entry.ultrafast_multiplier !== '' ? Number(entry.ultrafast_multiplier) : null,
@@ -1272,6 +1454,7 @@ function apiToForm(channel: Channel): PlatformSection[] {
         cache_write_1h_price: perTokenToMTok(p.cache_write_1h_price),
         cache_write_12h_price: perTokenToMTok(p.cache_write_12h_price),
         cache_read_price: perTokenToMTok(p.cache_read_price),
+        ignore_group_rate_multiplier: p.ignore_group_rate_multiplier === true,
         fast_multiplier: p.fast_multiplier,
         flex_multiplier: p.flex_multiplier,
         ultrafast_multiplier: p.ultrafast_multiplier,
@@ -1297,6 +1480,7 @@ function apiToForm(channel: Channel): PlatformSection[] {
       collapsed: false,
       group_ids: groupIds,
       model_mapping: { ...mapping },
+      model_mapping_mode: isIdentityModelMapping(mapping) ? 'whitelist' : 'mapping',
       model_pricing: pricing,
       web_search_emulation: webSearchEnabled,
       codex_image_generation_bridge: codexImageGenerationBridgeEnabled,
@@ -1400,6 +1584,9 @@ function resetForm() {
   ruleAccountSearchRunner.clearAll()
   clearAllRuleAccountSearchState()
   ruleAccountNameCache.value = {}
+  Object.keys(importingModelMapping).forEach(key => { importingModelMapping[key] = false })
+  Object.keys(pricingModelSuggestions).forEach(key => { delete pricingModelSuggestions[key] })
+  Object.keys(pricingModelSuggestionsLoading).forEach(key => { delete pricingModelSuggestionsLoading[key] })
 }
 
 async function openCreateDialog() {
@@ -1570,15 +1757,24 @@ async function handleSubmit() {
     }
   }
 
-  // 校验 per_request/image 模式必须有价格 (只校验启用的平台)
+  // 校验按次/图片/credit 模式必须有价格 (只校验启用的平台)
   for (const section of form.platforms.filter(s => s.enabled)) {
     for (const entry of section.model_pricing) {
       if (entry.models.length === 0) continue
-      if ((entry.billing_mode === 'per_request' || entry.billing_mode === 'image') &&
-          (entry.per_request_price == null || entry.per_request_price === '') &&
-          (!entry.intervals || entry.intervals.length === 0)) {
-        appStore.showError(t('admin.channels.form.perRequestPriceRequired'))
+      const priceError = pricingDefaultPriceError(entry)
+      if (priceError) {
+        appStore.showError(priceError)
         return
+      }
+    }
+    for (const rule of section.account_stats_pricing_rules) {
+      for (const entry of rule.pricing) {
+        if (entry.models.length === 0) continue
+        const priceError = pricingDefaultPriceError(entry)
+        if (priceError) {
+          appStore.showError(priceError)
+          return
+        }
       }
     }
   }

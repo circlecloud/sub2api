@@ -2,6 +2,7 @@ package admin
 
 import (
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 
@@ -134,25 +135,27 @@ type channelResponse struct {
 }
 
 type channelModelPricingResponse struct {
-	ID                         int64                       `json:"id"`
-	Platform                   string                      `json:"platform"`
-	Models                     []string                    `json:"models"`
-	BillingMode                string                      `json:"billing_mode"`
-	InputPrice                 *float64                    `json:"input_price"`
-	OutputPrice                *float64                    `json:"output_price"`
-	CacheWritePrice            *float64                    `json:"cache_write_price"`
-	CacheWrite1hPrice          *float64                    `json:"cache_write_1h_price"`
-	CacheWrite12hPrice         *float64                    `json:"cache_write_12h_price"`
-	CacheReadPrice             *float64                    `json:"cache_read_price"`
-	FastMultiplier             *float64                    `json:"fast_multiplier"`
-	FlexMultiplier             *float64                    `json:"flex_multiplier"`
-	UltrafastMultiplier        *float64                    `json:"ultrafast_multiplier"`
-	ReasoningEffortMultipliers map[string]float64          `json:"reasoning_effort_multipliers"`
-	ImageInputPrice            *float64                    `json:"image_input_price"`
-	ImageOutputPrice           *float64                    `json:"image_output_price"`
-	PerRequestPrice            *float64                    `json:"per_request_price"`
-	Intervals                  []pricingIntervalResponse   `json:"intervals"`
-	TimePricing                *channelTimePricingResponse `json:"time_pricing"`
+	ID                           int64                       `json:"id"`
+	Platform                     string                      `json:"platform"`
+	Models                       []string                    `json:"models"`
+	BillingMode                  string                      `json:"billing_mode"`
+	IgnoreGroupRateMultiplier    bool                        `json:"ignore_group_rate_multiplier"`
+	InputPrice                   *float64                    `json:"input_price"`
+	OutputPrice                  *float64                    `json:"output_price"`
+	CacheWritePrice              *float64                    `json:"cache_write_price"`
+	CacheWrite1hPrice            *float64                    `json:"cache_write_1h_price"`
+	CacheWrite12hPrice           *float64                    `json:"cache_write_12h_price"`
+	CacheReadPrice               *float64                    `json:"cache_read_price"`
+	FastMultiplier               *float64                    `json:"fast_multiplier"`
+	FlexMultiplier               *float64                    `json:"flex_multiplier"`
+	UltrafastMultiplier          *float64                    `json:"ultrafast_multiplier"`
+	ReasoningEffortMultipliers   map[string]float64          `json:"reasoning_effort_multipliers,omitempty"`
+	MaxReasoningEffortMultiplier *float64                    `json:"max_reasoning_effort_multiplier"`
+	ImageInputPrice              *float64                    `json:"image_input_price"`
+	ImageOutputPrice             *float64                    `json:"image_output_price"`
+	PerRequestPrice              *float64                    `json:"per_request_price"`
+	Intervals                    []pricingIntervalResponse   `json:"intervals"`
+	TimePricing                  *channelTimePricingResponse `json:"time_pricing"`
 }
 
 type channelTimePricingResponse struct {
@@ -289,6 +292,13 @@ func pricingToResponse(p *service.ChannelModelPricing) channelModelPricingRespon
 	}
 }
 
+func maxReasoningEffortMultiplierFromMap(multipliers map[string]float64) *float64 {
+	if multiplier, ok := multipliers["max"]; ok {
+		return &multiplier
+	}
+	return nil
+}
+
 func timePricingToResponse(value *service.ChannelTimePricing) *channelTimePricingResponse {
 	if value == nil {
 		return nil
@@ -370,10 +380,20 @@ func pricingRequestToService(reqs []channelModelPricingRequest, allowChannelMult
 			flexMultiplier = r.FlexMultiplier
 			ultrafastMultiplier = r.UltrafastMultiplier
 		}
+		reasoningEffortMultipliers := maps.Clone(r.ReasoningEffortMultipliers)
+		if r.MaxReasoningEffortMultiplier != nil {
+			if reasoningEffortMultipliers == nil {
+				reasoningEffortMultipliers = make(map[string]float64)
+			}
+			if _, exists := reasoningEffortMultipliers["max"]; !exists {
+				reasoningEffortMultipliers["max"] = *r.MaxReasoningEffortMultiplier
+			}
+		}
 		result = append(result, service.ChannelModelPricing{
 			Platform:                   platform,
 			Models:                     r.Models,
 			BillingMode:                billingMode,
+			IgnoreGroupRateMultiplier:  r.IgnoreGroupRateMultiplier,
 			InputPrice:                 r.InputPrice,
 			OutputPrice:                r.OutputPrice,
 			CacheWritePrice:            r.CacheWritePrice,
@@ -383,7 +403,7 @@ func pricingRequestToService(reqs []channelModelPricingRequest, allowChannelMult
 			FastMultiplier:             fastMultiplier,
 			FlexMultiplier:             flexMultiplier,
 			UltrafastMultiplier:        ultrafastMultiplier,
-			ReasoningEffortMultipliers: r.ReasoningEffortMultipliers,
+			ReasoningEffortMultipliers: reasoningEffortMultipliers,
 			ImageInputPrice:            r.ImageInputPrice,
 			ImageOutputPrice:           r.ImageOutputPrice,
 			PerRequestPrice:            r.PerRequestPrice,

@@ -36,6 +36,39 @@ func forwardResultBillingModel(requestedModel, upstreamModel string) string {
 	return strings.TrimSpace(upstreamModel)
 }
 
+func resolveChannelUsageBillingModel(fields ChannelUsageFields, requestedModel, upstreamModel, explicitBillingModel string) string {
+	requestedModel = strings.TrimSpace(requestedModel)
+	upstreamModel = strings.TrimSpace(upstreamModel)
+	explicitBillingModel = strings.TrimSpace(explicitBillingModel)
+	originalModel := strings.TrimSpace(fields.OriginalModel)
+	channelMappedModel := strings.TrimSpace(fields.ChannelMappedModel)
+
+	switch fields.BillingModelSource {
+	case BillingModelSourceRequested:
+		if originalModel != "" {
+			return originalModel
+		}
+		return forwardResultBillingModel(requestedModel, upstreamModel)
+	case BillingModelSourceUpstream:
+		if upstreamModel != "" {
+			return upstreamModel
+		}
+		if explicitBillingModel != "" {
+			return explicitBillingModel
+		}
+		return forwardResultBillingModel(requestedModel, upstreamModel)
+	case BillingModelSourceChannelMapped:
+		if channelMappedModel != "" && (originalModel == "" || channelMappedModel != originalModel) {
+			return channelMappedModel
+		}
+	}
+
+	if explicitBillingModel != "" {
+		return explicitBillingModel
+	}
+	return forwardResultBillingModel(requestedModel, upstreamModel)
+}
+
 func optionalInt64Ptr(v int64) *int64 {
 	if v == 0 {
 		return nil

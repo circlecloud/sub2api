@@ -20,6 +20,7 @@ func TestRecordUsage_ImageReasoningPricing(t *testing.T) {
 						name := fmt.Sprintf("%s/%s/%s/independent=%t/effort=%s", platform, source, mode, independent, effort)
 						t.Run(name, func(t *testing.T) {
 							usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+							billingRepo := &openAIRecordUsageBillingRepoStub{result: &UsageBillingApplyResult{Applied: true}}
 							userRepo := &openAIRecordUsageUserRepoStub{}
 							subRepo := &openAIRecordUsageSubRepoStub{}
 							groupID := int64(77)
@@ -59,7 +60,7 @@ func TestRecordUsage_ImageReasoningPricing(t *testing.T) {
 									APIKey: apiKey, User: user, Account: account,
 								}))
 							} else {
-								svc := newOpenAIRecordUsageServiceForTest(usageRepo, userRepo, subRepo, nil)
+								svc := newOpenAIRecordUsageServiceWithBillingRepoForTest(usageRepo, billingRepo, userRepo, subRepo, nil)
 								svc.resolver = resolver
 								require.NoError(t, svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
 									Result: &OpenAIForwardResult{
@@ -80,7 +81,23 @@ func TestRecordUsage_ImageReasoningPricing(t *testing.T) {
 							require.NotNil(t, usageRepo.lastLog)
 							require.InDelta(t, wantTotal, usageRepo.lastLog.TotalCost, 1e-12)
 							require.InDelta(t, wantTotal*wantRate, usageRepo.lastLog.ActualCost, 1e-12)
-							require.InDelta(t, wantTotal*wantRate, userRepo.lastAmount, 1e-12)
+							require.InDelta(t, wantRate, usageRepo.lastLog.RateMultiplier, 1e-12)
+							if platform == PlatformOpenAI {
+								if mode == BillingModeImage {
+									require.Zero(t, usageRepo.lastLog.ImageOutputCost)
+								}
+								require.Equal(t, 1, billingRepo.calls)
+								require.NotNil(t, billingRepo.lastCmd)
+								require.Equal(t, user.ID, billingRepo.lastCmd.UserID)
+								require.Equal(t, apiKey.ID, billingRepo.lastCmd.APIKeyID)
+								require.Equal(t, account.ID, billingRepo.lastCmd.AccountID)
+								require.Equal(t, 2, billingRepo.lastCmd.ImageCount)
+								require.InDelta(t, wantTotal*wantRate, billingRepo.lastCmd.BalanceCost, 1e-12)
+								require.Zero(t, billingRepo.lastCmd.SubscriptionCost)
+								require.Zero(t, userRepo.lastAmount)
+							} else {
+								require.InDelta(t, wantTotal*wantRate, userRepo.lastAmount, 1e-12)
+							}
 							require.Equal(t, forwardedEffort, usageRepo.lastLog.ReasoningEffort)
 							require.Equal(t, 2, usageRepo.lastLog.ImageCount)
 							require.Equal(t, string(mode), *usageRepo.lastLog.BillingMode)
@@ -120,7 +137,7 @@ func TestCalculateRecordUsageCost_MediaReasoningPricing(t *testing.T) {
 					svc := &GatewayService{billingService: resolver.billingService, resolver: resolver}
 					cost = svc.calculateRecordUsageCost(context.Background(), &ForwardResult{
 						ReasoningEffort: &effort, AudioUsage: &AudioUsage{Mode: "tts", DurationOrUnits: 2},
-					}, apiKey, model, 0.5, 0.5, time.Time{})
+					}, apiKey, &Account{Platform: PlatformAnthropic, Type: AccountTypeAPIKey}, model, 0.5, 0.5, time.Time{})
 				} else {
 					svc := &OpenAIGatewayService{billingService: resolver.billingService, resolver: resolver}
 					result := &OpenAIForwardResult{ReasoningEffort: &effort}

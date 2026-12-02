@@ -2221,7 +2221,7 @@ func TestNewModelPricingCatalogFallbackAndContext(t *testing.T) {
 		for _, model := range []string{"claude-opus-5-5", "anthropic/claude-opus-5.5"} {
 			t.Run(source+"/"+model, func(t *testing.T) {
 				tokens := UsageTokens{InputTokens: 300000, OutputTokens: 500, CacheReadTokens: 1000, CacheCreationTokens: 1000, CacheCreation5mTokens: 400, CacheCreation1hTokens: 600}
-				for tier, mult := range map[string]float64{"": 1, "fast": 2} {
+				for tier, mult := range map[string]float64{"": 1, "priority": 2, "fast": 2, "flex": 0.5} {
 					cost, err := svc.CalculateCostWithServiceTier(model, tokens, 1, tier)
 					require.NoError(t, err)
 					require.InDelta(t, 1.2*mult, cost.InputCost, 1e-10)
@@ -2280,6 +2280,69 @@ func TestNewModelPricingCatalogFallbackAndContext(t *testing.T) {
 				}
 			})
 		}
+		t.Run(source+"/opus-channel", func(t *testing.T) {
+			tokens := UsageTokens{InputTokens: 300000, OutputTokens: 500, CacheReadTokens: 1000, CacheCreationTokens: 1000, CacheCreation5mTokens: 400, CacheCreation1hTokens: 600}
+			for _, fastMultiplier := range []*float64{nil, testPtrFloat64(1), testPtrFloat64(1.5)} {
+				pricing, err := svc.GetModelPricingWithChannel("claude-opus-5-5", &ChannelModelPricing{FastMultiplier: fastMultiplier})
+				require.NoError(t, err)
+				for tier, mult := range map[string]float64{"": 1, "priority": 2, "fast": 2, "flex": 0.5} {
+					if fastMultiplier != nil && (tier == "priority" || tier == "fast") {
+						mult = *fastMultiplier
+					}
+					for _, ttl := range []struct {
+						fiveMinute, oneHour int
+						want                float64
+					}{
+						{400, 600, 400*5e-6 + 600*8e-6},
+						{1000, 0, 1000 * 5e-6},
+						{0, 1000, 1000 * 8e-6},
+						{0, 0, 1000 * 5e-6},
+					} {
+						usage := tokens
+						usage.CacheCreation5mTokens, usage.CacheCreation1hTokens = ttl.fiveMinute, ttl.oneHour
+						for repeat := 0; repeat < 2; repeat++ {
+							cost := svc.computeTokenBreakdown(pricing, usage, 0.8, tier, true)
+							require.InDelta(t, ttl.want*mult, cost.CacheCreationCost, 1e-10)
+							require.InDelta(t, (1.2+ttl.want+1000*0.2e-6+500*20e-6)*mult, cost.TotalCost, 1e-10)
+							require.InDelta(t, cost.TotalCost*0.8, cost.ActualCost, 1e-10)
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestNewModelPricingCacheCreationTierAndContext(t *testing.T) {
+	svc := newTestBillingService()
+	for _, mode := range []string{"split", "flat", "empty_split"} {
+		t.Run(mode, func(t *testing.T) {
+			pricing := *svc.getFallbackPricing("claude-opus-5-5")
+			pricing.LongContextInputThreshold = 200
+			pricing.LongContextInputMultiplier = 2
+			pricing.LongContextOutputMultiplier = 1.5
+			base := 400*pricing.CacheCreation5mPrice + 600*pricing.CacheCreation1hPrice
+			if mode != "split" {
+				base = 1000 * pricing.CacheCreationPricePerToken
+				if mode == "flat" {
+					pricing.SupportsCacheBreakdown = false
+				} else {
+					pricing.CacheCreation5mPrice, pricing.CacheCreation1hPrice = 0, 0
+				}
+			}
+			tokens := UsageTokens{InputTokens: 300, CacheCreationTokens: 1000, CacheCreation5mTokens: 400, CacheCreation1hTokens: 600}
+			for _, longContext := range []bool{false, true} {
+				for tier, tierMultiplier := range map[string]float64{"": 1, "priority": 2, "fast": 2, "flex": 0.5} {
+					cost := svc.computeTokenBreakdown(&pricing, tokens, 0.8, tier, longContext)
+					want := base * tierMultiplier
+					if longContext {
+						want *= pricing.LongContextInputMultiplier
+					}
+					require.InDelta(t, want, cost.CacheCreationCost, 1e-12, tier)
+					require.Equal(t, longContext, cost.LongContextBillingApplied)
+				}
+			}
+		})
 	}
 }
 
@@ -2305,6 +2368,30 @@ func TestNewModelPricingChannelOverridesAndFamilyIsolation(t *testing.T) {
 	require.Equal(t, 10e-6, prices.InputPricePerToken)
 	require.Equal(t, "gpt-6-sol", normalizeKnownOpenAICodexModel("openai/gpt-6-sol-max"))
 	require.Equal(t, "gpt-6-luna", normalizeKnownOpenAICodexModel("gpt-6-luna-openai-compact"))
+}
+
+func TestNewModelPricingBillingFallbackAliases(t *testing.T) {
+	svc := newTestBillingService()
+	for _, tc := range []struct {
+		model string
+		card  string
+	}{
+		{"gpt-6-sol", "gpt-6-sol"},
+		{"openai/gpt-6-sol-max", "gpt-6-sol"},
+		{"gpt-6-luna", "gpt-6-luna"},
+		{"gpt-6-luna-openai-compact", "gpt-6-luna"},
+		{"claude-opus-5-5", "claude-opus-5-5"},
+		{"anthropic/claude-opus-5-5-thinking", "claude-opus-5-5"},
+		{"claude-opus-5", "claude-opus-5"},
+		{"claude-opus-4-5", "claude-opus-4.5"},
+		{"gpt-5.6-sol", "gpt-5.6-sol"},
+		{"gpt-5.6-luna", "gpt-5.6-luna"},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			require.NotNil(t, svc.fallbackPrices[tc.card])
+			require.Same(t, svc.fallbackPrices[tc.card], svc.getFallbackPricing(tc.model))
+		})
+	}
 }
 
 func TestNewModelPricingExplicitZeroCacheWrite(t *testing.T) {
