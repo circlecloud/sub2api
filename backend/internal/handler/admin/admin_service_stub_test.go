@@ -47,6 +47,7 @@ type stubAdminService struct {
 	updateAccountCalls                  int
 	updateAccountExtraCalls             int
 	checkMixedErr                       error
+	lastBulkUpdateGroups                *service.BulkUpdateGroupsInput
 	lastMixedCheck                      struct {
 		accountID int64
 		platform  string

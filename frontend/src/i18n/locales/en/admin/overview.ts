@@ -565,6 +565,9 @@ export default {
       passwordCopied: 'Password copied',
       creating: 'Creating...',
       updating: 'Updating...',
+      exclusive: 'Exclusive',
+      nonExclusive: 'Non-Exclusive',
+      public: 'Public',
       form: {
         emailLabel: 'Email',
         emailPlaceholder: 'Enter email',

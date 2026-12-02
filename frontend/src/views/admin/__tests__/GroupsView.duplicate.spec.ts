@@ -1,5 +1,5 @@
 import { defineComponent } from 'vue'
-import { flushPromises, mount } from '@vue/test-utils'
+import { DOMWrapper, enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { AdminGroup } from '@/types'
@@ -40,6 +40,7 @@ vi.mock('@/api/admin', () => ({
       getCapacitySummary,
       getLiveCapability,
       getAll: vi.fn(),
+      listCompositeRoutes: vi.fn(),
       create: vi.fn(),
       update: updateGroup,
       delete: vi.fn(),
@@ -142,7 +143,7 @@ const DataTableStub = defineComponent({
     columns: { type: Array, default: () => [] },
     loading: { type: Boolean, default: false }
   },
-  template: '<div><div v-for="row in data" :key="row.id"><slot name="cell-actions" :row="row" /></div></div>'
+  template: '<div><div v-for="row in data" :key="row.id" :data-group-id="row.id"><slot name="cell-status" :value="row.status" /><div data-testid="group-row-actions"><slot name="cell-actions" :row="row" /></div></div></div>'
 })
 
 const BaseDialogStub = defineComponent({
@@ -152,8 +153,11 @@ const BaseDialogStub = defineComponent({
   template: '<div v-if="show"><slot /><slot name="footer" /></div>'
 })
 
-function mountView() {
+enableAutoUnmount(afterEach)
+
+function mountView(stubTeleport = true) {
   return mount(GroupsView, {
+    attachTo: document.body,
     global: {
       stubs: {
         AppLayout: AppLayoutStub,
@@ -169,13 +173,19 @@ function mountView() {
         GroupCapacityBadge: true,
         GroupRateMultipliersModal: true,
         GroupRPMOverridesModal: true,
-        VueDraggable: true
+        VueDraggable: true,
+        Teleport: stubTeleport
       }
     }
   })
 }
 
-describe('GroupsView duplicate action', () => {
+async function openMenu(wrapper: ReturnType<typeof mountView>, index = 0) {
+  await wrapper.findAll('[data-testid="group-more"]')[index]!.trigger('click')
+  await flushPromises()
+}
+
+describe('GroupsView group actions', () => {
   beforeEach(() => {
     authState.isSimpleMode = false
     localStorage.clear()
@@ -195,7 +205,7 @@ describe('GroupsView duplicate action', () => {
     }
 
     listGroups.mockResolvedValue({
-      items: [sourceGroup],
+      items: [{ ...sourceGroup }],
       total: 1,
       page: 1,
       page_size: 20,
@@ -211,16 +221,113 @@ describe('GroupsView duplicate action', () => {
     getUsageSummary.mockResolvedValue([])
     getCapacitySummary.mockResolvedValue([])
     getLiveCapability.mockResolvedValue({ supported: false })
+    vi.mocked(adminAPI.groups.getAll).mockReset().mockResolvedValue([])
+    vi.mocked(adminAPI.groups.delete).mockReset().mockResolvedValue(undefined)
+    vi.mocked(adminAPI.groups.listCompositeRoutes).mockReset().mockResolvedValue([])
   })
 
   afterEach(() => {
     vi.restoreAllMocks()
   })
 
+  it.each([
+    ['active', 'inactive', 'admin.users.disable'],
+    ['inactive', 'active', 'admin.users.enable']
+  ] as const)('places the %s status action first and submits only the next status', async (status, nextStatus, label) => {
+    listGroups.mockResolvedValue({ items: [{ ...sourceGroup, status }], total: 1, page: 1, page_size: 20, pages: 1 })
+    updateGroup.mockResolvedValue({ ...sourceGroup, status: nextStatus })
+    const wrapper = mountView()
+    await flushPromises()
+
+    const button = wrapper.get('[data-testid="group-toggle-status"]')
+    expect(button.element.parentElement?.firstElementChild).toBe(button.element)
+    expect(button.text()).toBe(label)
+    const actions = wrapper.get('[data-group-id="42"] [data-testid="group-row-actions"]').findAll('button')
+    expect(actions.map(action => action.attributes('data-testid'))).toEqual(['group-toggle-status', 'group-edit', 'group-more'])
+    expect(button.classes()).toContain(status === 'active' ? 'text-red-600' : 'text-green-600')
+    expect(button.classes()).not.toContain('text-gray-500')
+    expect(actions[2]!.text()).toBe('common.more')
+    expect(actions[2]!.get('icon-stub').attributes('name')).toBe('more')
+    const initialIndexCalls = vi.mocked(adminAPI.groups.getAll).mock.calls.length
+    await button.trigger('click')
+    await flushPromises()
+
+    expect(updateGroup).toHaveBeenCalledWith(42, { status: nextStatus })
+    expect(showSuccess).toHaveBeenCalledWith('admin.groups.groupUpdated')
+    expect(listGroups).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(adminAPI.groups.getAll)).toHaveBeenCalledTimes(initialIndexCalls)
+    expect(wrapper.get('[data-group-id="42"]').text()).toContain(`admin.accounts.status.${nextStatus}`)
+    expect(button.text()).toBe(nextStatus === 'active' ? 'admin.users.disable' : 'admin.users.enable')
+    expect(button.classes()).toContain(nextStatus === 'active' ? 'text-red-600' : 'text-green-600')
+    expect(wrapper.getComponent(DataTableStub).props('loading')).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('locks only the selected status action while its request is pending', async () => {
+    let resolveUpdate!: (value: AdminGroup) => void
+    updateGroup.mockImplementationOnce(() => new Promise<AdminGroup>((resolve) => { resolveUpdate = resolve }))
+    listGroups.mockResolvedValue({ items: [{ ...sourceGroup }, { ...sourceGroup, id: 43 }], total: 2, page: 1, page_size: 20, pages: 1 })
+    const wrapper = mountView()
+    await flushPromises()
+    const buttons = wrapper.findAll('[data-testid="group-toggle-status"]')
+    void buttons[0]!.trigger('click')
+    void buttons[0]!.trigger('click')
+    await wrapper.vm.$nextTick()
+
+    expect(updateGroup).toHaveBeenCalledTimes(1)
+    expect(buttons[0]!.attributes('disabled')).toBeDefined()
+    expect(buttons[1]!.attributes('disabled')).toBeUndefined()
+    expect(wrapper.getComponent(DataTableStub).props('loading')).toBe(false)
+    expect(wrapper.get('[data-group-id="42"]').text()).toContain('admin.accounts.status.active')
+    resolveUpdate({ ...sourceGroup, status: 'inactive' })
+    await flushPromises()
+    expect(buttons[0]!.attributes('disabled')).toBeUndefined()
+    expect(wrapper.findAll('[data-group-id]').map(row => row.attributes('data-group-id'))).toEqual(['42', '43'])
+    expect(wrapper.get('[data-group-id="42"]').text()).toContain('admin.accounts.status.inactive')
+    expect(wrapper.get('[data-group-id="43"]').text()).toContain('admin.accounts.status.active')
+    expect(listGroups).toHaveBeenCalledTimes(1)
+    expect(wrapper.getComponent(DataTableStub).props('loading')).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('does not report success when the returned status does not match the requested change', async () => {
+    updateGroup.mockResolvedValueOnce(sourceGroup)
+    const wrapper = mountView()
+    await flushPromises()
+    await wrapper.get('[data-testid="group-toggle-status"]').trigger('click')
+    await flushPromises()
+    expect(showSuccess).not.toHaveBeenCalled()
+    expect(showError).toHaveBeenCalledWith('admin.groups.failedToUpdate')
+    expect(listGroups).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('[data-testid="group-toggle-status"]').attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('preserves the status and restores the action when updating fails', async () => {
+    updateGroup.mockRejectedValueOnce({ message: 'status update failed' })
+    const wrapper = mountView()
+    await flushPromises()
+    const button = wrapper.get('[data-testid="group-toggle-status"]')
+    const initialIndexCalls = vi.mocked(adminAPI.groups.getAll).mock.calls.length
+    await button.trigger('click')
+    await flushPromises()
+
+    expect(showError).toHaveBeenCalledWith('status update failed')
+    expect(vi.mocked(adminAPI.groups.getAll)).toHaveBeenCalledTimes(initialIndexCalls)
+    expect(wrapper.getComponent(DataTableStub).props('loading')).toBe(false)
+    expect(wrapper.get('[data-group-id="42"]').text()).toContain('admin.accounts.status.active')
+    expect(showSuccess).not.toHaveBeenCalled()
+    expect(listGroups).toHaveBeenCalledTimes(1)
+    expect(button.text()).toBe('admin.users.disable')
+    expect(button.attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
   it('duplicates the selected group, reports success, and refreshes the list', async () => {
     const wrapper = mountView()
     await flushPromises()
 
+    await openMenu(wrapper)
     await wrapper.get('[data-testid="group-duplicate"]').trigger('click')
     await flushPromises()
 
@@ -238,10 +345,28 @@ describe('GroupsView duplicate action', () => {
     const wrapper = mountView()
     await flushPromises()
 
+    expect(wrapper.find('[data-testid="group-toggle-status"]').exists()).toBe(false)
+    expect(updateGroup).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-testid="group-row-actions"]').findAll('button').map(button => button.attributes('data-testid'))).toEqual(['group-edit', 'group-more'])
+    await openMenu(wrapper)
+    expect(wrapper.get('[data-testid="group-action-menu"]').findAll('[role="menuitem"]').map(button => button.attributes('data-testid'))).toEqual(['group-delete'])
     expect(wrapper.find('[data-testid="group-duplicate"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="group-composite-routes"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="group-rate-multipliers"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="group-rpm-overrides"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('guards an already-rendered status action after entering simple mode', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    const button = wrapper.get('[data-testid="group-toggle-status"]')
+    authState.isSimpleMode = true
+    await button.trigger('click')
+    await flushPromises()
+    expect(updateGroup).not.toHaveBeenCalled()
+    expect(showSuccess).not.toHaveBeenCalled()
+    expect(listGroups).toHaveBeenCalledTimes(1)
     wrapper.unmount()
   })
 
@@ -253,17 +378,24 @@ describe('GroupsView duplicate action', () => {
     const wrapper = mountView()
     await flushPromises()
 
+    await openMenu(wrapper)
     const button = wrapper.get('[data-testid="group-duplicate"]')
-    void button.trigger('click')
-    void button.trigger('click')
-    await wrapper.vm.$nextTick()
+    await button.trigger('click')
+    expect(wrapper.find('[data-testid="group-action-menu"]').exists()).toBe(false)
+    await openMenu(wrapper)
 
     expect(duplicateGroup).toHaveBeenCalledTimes(1)
-    expect(button.attributes('disabled')).toBeDefined()
-    expect(button.attributes('title')).toBe('admin.groups.duplicating')
+    const pendingButton = wrapper.get('[data-testid="group-duplicate"]')
+    expect(pendingButton.attributes('disabled')).toBeDefined()
+    expect(pendingButton.attributes('title')).toBe('admin.groups.duplicating')
+    await pendingButton.trigger('click')
+    expect(duplicateGroup).toHaveBeenCalledTimes(1)
+    await wrapper.get('[data-testid="group-action-menu"]').trigger('keydown', { key: 'Escape' })
+    expect(wrapper.find('[data-testid="group-action-menu"]').exists()).toBe(false)
 
     resolveDuplicate({ ...sourceGroup, id: 43, name: 'Primary (Copy)', status: 'inactive' })
     await flushPromises()
+    await openMenu(wrapper)
     expect(wrapper.get('[data-testid="group-duplicate"]').attributes('disabled')).toBeUndefined()
     wrapper.unmount()
   })
@@ -273,10 +405,12 @@ describe('GroupsView duplicate action', () => {
     const wrapper = mountView()
     await flushPromises()
 
+    await openMenu(wrapper)
     await wrapper.get('[data-testid="group-duplicate"]').trigger('click')
     await flushPromises()
 
     expect(showError).toHaveBeenCalledWith('duplicate failed')
+    await openMenu(wrapper)
     expect(wrapper.get('[data-testid="group-duplicate"]').attributes('disabled')).toBeUndefined()
     wrapper.unmount()
   })
@@ -284,7 +418,7 @@ describe('GroupsView duplicate action', () => {
   it('does not report a successful duplicate as failed when the refresh fails', async () => {
     listGroups
       .mockResolvedValueOnce({
-        items: [sourceGroup],
+        items: [{ ...sourceGroup }],
         total: 1,
         page: 1,
         page_size: 20,
@@ -294,12 +428,189 @@ describe('GroupsView duplicate action', () => {
     const wrapper = mountView()
     await flushPromises()
 
+    await openMenu(wrapper)
     await wrapper.get('[data-testid="group-duplicate"]').trigger('click')
     await flushPromises()
 
     expect(showSuccess).toHaveBeenCalledWith('admin.groups.duplicateSuccess')
     expect(showError).toHaveBeenCalledWith('admin.groups.failedToLoad')
     expect(showError).not.toHaveBeenCalledWith('admin.groups.duplicateFailed')
+    wrapper.unmount()
+  })
+
+  it('keeps the current filtered row, pagination and sort when its status changes', async () => {
+    updateGroup.mockResolvedValueOnce({ ...sourceGroup, status: 'inactive' })
+    const wrapper = mountView()
+    await flushPromises()
+    const vm = wrapper.vm as unknown as {
+      filters: { status: string }; pagination: { page: number }; sortState: { sort_by: string; sort_order: string }; completeGroups: AdminGroup[]
+    }
+    vm.filters.status = 'active'
+    vm.pagination.page = 3
+    vm.sortState.sort_by = 'name'
+    vm.sortState.sort_order = 'desc'
+    vm.completeGroups = [{ ...sourceGroup }]
+    const row = wrapper.get('[data-group-id="42"]').element
+    const initialIndexCalls = vi.mocked(adminAPI.groups.getAll).mock.calls.length
+    await wrapper.get('[data-testid="group-toggle-status"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-group-id="42"]').element).toBe(row)
+    expect(vm.filters.status).toBe('active')
+    expect(vm.pagination.page).toBe(3)
+    expect(vm.sortState).toEqual({ sort_by: 'name', sort_order: 'desc' })
+    expect(vm.completeGroups[0]!.status).toBe('inactive')
+    expect(listGroups).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(adminAPI.groups.getAll)).toHaveBeenCalledTimes(initialIndexCalls)
+    expect(wrapper.getComponent(DataTableStub).props('loading')).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('preserves a confirmed status when an older full-index request finishes later', async () => {
+    let resolveIndex!: (groups: AdminGroup[]) => void
+    vi.mocked(adminAPI.groups.getAll).mockReturnValueOnce(new Promise<AdminGroup[]>((resolve) => { resolveIndex = resolve }))
+    updateGroup.mockResolvedValueOnce({ ...sourceGroup, status: 'inactive' })
+    const wrapper = mountView()
+    await flushPromises()
+    await wrapper.get('[data-testid="group-toggle-status"]').trigger('click')
+    await flushPromises()
+    resolveIndex([{ ...sourceGroup, name: 'Index metadata', status: 'active' }])
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { completeGroups: AdminGroup[] }
+    expect(vm.completeGroups[0]).toMatchObject({ id: 42, name: 'Index metadata', status: 'inactive' })
+    expect(wrapper.get('[data-group-id="42"]').text()).toContain('admin.accounts.status.inactive')
+    expect(adminAPI.groups.getAll).toHaveBeenCalledTimes(1)
+    expect(listGroups).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('opens existing rate and RPM editors from the menu', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="group-duplicate"]').exists()).toBe(false)
+    await openMenu(wrapper)
+    expect(wrapper.get('[data-testid="group-action-menu"]').findAll('[role="menuitem"]').map(item => item.attributes('data-testid'))).toEqual([
+      'group-duplicate', 'group-rate-multipliers', 'group-rpm-overrides', 'group-delete'
+    ])
+    await wrapper.get('[data-testid="group-rate-multipliers"]').trigger('click')
+    const rates = wrapper.getComponent({ name: 'GroupRateMultipliersModal' })
+    expect(rates.props('show')).toBe(true)
+    expect(rates.props('group')).toMatchObject({ id: 42 })
+    expect(wrapper.find('[data-testid="group-action-menu"]').exists()).toBe(false)
+    rates.vm.$emit('close')
+    await openMenu(wrapper)
+    await wrapper.get('[data-testid="group-rpm-overrides"]').trigger('click')
+    const rpm = wrapper.getComponent({ name: 'GroupRPMOverridesModal' })
+    expect(rpm.props('show')).toBe(true)
+    expect(rpm.props('group')).toMatchObject({ id: 42 })
+    wrapper.unmount()
+  })
+
+  it('exposes composite routes only for composite groups and runs the existing loader', async () => {
+    listGroups.mockResolvedValueOnce({ items: [{ ...sourceGroup, platform: 'composite' }], total: 1, page: 1, page_size: 20, pages: 1 })
+    const wrapper = mountView()
+    await flushPromises()
+    await openMenu(wrapper)
+    await wrapper.get('[data-testid="group-composite-routes"]').trigger('click')
+    await flushPromises()
+    expect(adminAPI.groups.listCompositeRoutes).toHaveBeenCalledWith(42)
+    expect(wrapper.find('[data-testid="group-action-menu"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('keeps deletion separated and requires the existing confirmation', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    await openMenu(wrapper)
+    const menu = wrapper.get('[data-testid="group-action-menu"]')
+    expect(menu.get('[role="separator"]').exists()).toBe(true)
+    await menu.get('[data-testid="group-delete"]').trigger('click')
+    const confirmation = wrapper.findAllComponents({ name: 'ConfirmDialog' }).find(dialog => dialog.props('title') === 'admin.groups.deleteGroup')!
+    expect(confirmation.props('show')).toBe(true)
+    expect(adminAPI.groups.delete).not.toHaveBeenCalled()
+    confirmation.vm.$emit('cancel')
+    await flushPromises()
+    expect(adminAPI.groups.delete).not.toHaveBeenCalled()
+    await openMenu(wrapper)
+    await wrapper.get('[data-testid="group-delete"]').trigger('click')
+    confirmation.vm.$emit('confirm')
+    await flushPromises()
+    expect(adminAPI.groups.delete).toHaveBeenCalledWith(42)
+    wrapper.unmount()
+  })
+
+  it('teleports a measured menu above a bottom-edge trigger and supports keyboard focus', async () => {
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.dataset.testid === 'group-more') return new DOMRect(window.innerWidth - 44, window.innerHeight - 44, 40, 40)
+      if (this.dataset.testid === 'group-action-menu') return new DOMRect(0, 0, 208, 240)
+      return new DOMRect()
+    })
+    const wrapper = mountView(false)
+    await flushPromises()
+    const trigger = wrapper.get('[data-testid="group-more"]')
+    await openMenu(wrapper)
+    const menuElement = document.body.querySelector<HTMLElement>('[data-testid="group-action-menu"]')!
+    const menu = new DOMWrapper(menuElement)
+    expect(wrapper.element.contains(menuElement)).toBe(false)
+    expect(menuElement.style.top).toBe(`${window.innerHeight - 288}px`)
+    expect(menuElement.style.left).toBe(`${window.innerWidth - 216}px`)
+    expect(trigger.attributes('aria-expanded')).toBe('true')
+    expect(document.activeElement).toBe(menu.get('[data-testid="group-duplicate"]').element)
+    await menu.get('[data-testid="group-duplicate"]').trigger('keydown', { key: 'ArrowDown' })
+    expect(document.activeElement).toBe(menu.get('[data-testid="group-rate-multipliers"]').element)
+    await menu.get('[data-testid="group-rate-multipliers"]').trigger('keydown', { key: 'End' })
+    expect(document.activeElement).toBe(menu.get('[data-testid="group-delete"]').element)
+    await menu.get('[data-testid="group-delete"]').trigger('keydown', { key: 'Escape' })
+    expect(document.body.querySelector('[data-testid="group-action-menu"]')).toBeNull()
+    expect(document.activeElement).toBe(trigger.element)
+    expect(trigger.attributes('aria-expanded')).toBe('false')
+    wrapper.unmount()
+  })
+
+  it('limits a tall menu to available viewport space and keeps its own scrolling usable', async () => {
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.dataset.testid === 'group-more') return new DOMRect(0, window.innerHeight / 2, 40, 40)
+      if (this.dataset.testid === 'group-action-menu') return new DOMRect(0, 0, 208, 2000)
+      return new DOMRect()
+    })
+    const wrapper = mountView()
+    await flushPromises()
+    await openMenu(wrapper)
+    const menu = wrapper.get('[data-testid="group-action-menu"]')
+    const element = menu.element as HTMLElement
+    expect(element.style.left).toBe('8px')
+    expect(element.style.top).toBe('8px')
+    expect(Number.parseFloat(element.style.maxHeight)).toBeLessThan(window.innerHeight - 16)
+    await menu.trigger('scroll')
+    expect(wrapper.find('[data-testid="group-action-menu"]').exists()).toBe(true)
+    window.dispatchEvent(new Event('scroll'))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="group-action-menu"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('closes on outside clicks, resize, repeated trigger clicks, and Tab', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    await openMenu(wrapper)
+    document.body.click()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="group-action-menu"]').exists()).toBe(false)
+    await openMenu(wrapper)
+    window.dispatchEvent(new Event('resize'))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="group-action-menu"]').exists()).toBe(false)
+    await openMenu(wrapper)
+    await wrapper.get('[data-testid="group-more"]').trigger('click')
+    expect(wrapper.find('[data-testid="group-action-menu"]').exists()).toBe(false)
+    for (const shiftKey of [false, true]) {
+      await openMenu(wrapper)
+      const event = new KeyboardEvent('keydown', { key: 'Tab', shiftKey, bubbles: true, cancelable: true })
+      wrapper.get('[data-testid="group-duplicate"]').element.dispatchEvent(event)
+      await wrapper.vm.$nextTick()
+      expect(wrapper.find('[data-testid="group-action-menu"]').exists()).toBe(false)
+      expect(document.activeElement).toBe(wrapper.get('[data-testid="group-more"]').element)
+      expect(event.defaultPrevented).toBe(false)
+    }
     wrapper.unmount()
   })
 

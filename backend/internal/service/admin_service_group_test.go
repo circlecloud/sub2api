@@ -20,13 +20,13 @@ func ptrString[T ~string](v T) *string {
 
 // groupRepoStubForAdmin 用于测试 AdminService 的 GroupRepository Stub
 type groupRepoStubForAdmin struct {
-	created  *Group // 记录 Create 调用的参数
-	updated  *Group // 记录 Update 调用的参数
-	getByID  *Group // GetByID 返回值
-	getErr   error  // GetByID 返回的错误
-	createID int64
-
-	getByIDByID map[int64]*Group
+	created    *Group  // 记录 Create 调用的参数
+	updated    *Group  // 记录 Update 调用的参数
+	updates    []Group // 记录批量 Update 调用的参数快照
+	getByID    *Group  // GetByID 返回值
+	getByIDMap map[int64]*Group
+	getErr     error // GetByID 返回的错误
+	createID   int64
 
 	deleteAccountGroupsByGroupIDFn func(groupID int64) (int64, error)
 	bindAccountsToGroupFn          func(groupID int64, accountIDs []int64) error
@@ -154,7 +154,7 @@ func TestAdminServiceSimpleModeRejectsDirectCompositeGroupAccess(t *testing.T) {
 func TestAdminServiceSimpleModeRejectsAccountListCompositeFilter(t *testing.T) {
 	repo := &groupRepoStubForAdmin{getByID: &Group{ID: 9, Platform: PlatformComposite}}
 	svc := &adminServiceImpl{cfg: &config.Config{RunMode: config.RunModeSimple}, groupRepo: repo}
-	_, _, err := svc.ListAccounts(context.Background(), 1, 20, "", "", "", "", 9, "", "", "")
+	_, _, err := svc.ListAccounts(context.Background(), 1, 20, AccountListFilters{GroupIDs: "9"}, "", "")
 	require.Error(t, err)
 }
 
@@ -2496,4 +2496,62 @@ func TestAdminService_UpdateGroup_ForceOpenAIUltrafast(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, repo.updated.ForceOpenAIUltrafast)
 	})
+}
+
+func TestAdminService_BulkUpdateGroups_UpdatesImageGenerationControls(t *testing.T) {
+	allowImageGeneration := false
+	imageRateIndependent := true
+	imageRateMultiplier := 0.75
+
+	repo := &groupRepoStubForAdmin{
+		getByIDMap: map[int64]*Group{
+			1: {
+				ID:                   1,
+				Name:                 "openai-one",
+				Platform:             PlatformOpenAI,
+				RateMultiplier:       1,
+				Status:               StatusActive,
+				AllowImageGeneration: true,
+				ImageRateIndependent: false,
+				ImageRateMultiplier:  1.0,
+			},
+			2: {
+				ID:                   2,
+				Name:                 "openai-two",
+				Platform:             PlatformOpenAI,
+				RateMultiplier:       1,
+				Status:               StatusActive,
+				AllowImageGeneration: true,
+				ImageRateIndependent: false,
+				ImageRateMultiplier:  1.0,
+			},
+		},
+	}
+	svc := &adminServiceImpl{groupRepo: repo}
+
+	result, err := svc.BulkUpdateGroups(context.Background(), &BulkUpdateGroupsInput{
+		GroupIDs: []int64{1, 2},
+		FieldMask: []string{
+			"allow_image_generation",
+			"image_rate_independent",
+			"image_rate_multiplier",
+		},
+		Patch: BulkUpdateGroupPatch{
+			AllowImageGeneration: &allowImageGeneration,
+			ImageRateIndependent: &imageRateIndependent,
+			ImageRateMultiplier:  &imageRateMultiplier,
+		},
+	})
+
+	require.NoError(t, err)
+	require.Equal(t, 2, result.Success)
+	require.Equal(t, 0, result.Failed)
+	require.ElementsMatch(t, []int64{1, 2}, result.SuccessIDs)
+	require.Len(t, repo.updates, 2)
+
+	for _, updated := range repo.updates {
+		require.False(t, updated.AllowImageGeneration)
+		require.True(t, updated.ImageRateIndependent)
+		require.InDelta(t, 0.75, updated.ImageRateMultiplier, 1e-12)
+	}
 }

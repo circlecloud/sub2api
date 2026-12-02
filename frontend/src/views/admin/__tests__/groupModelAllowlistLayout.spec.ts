@@ -23,4 +23,11 @@ describe("groups model allowlist layout", () => {
       "btn btn-secondary shrink-0 whitespace-nowrap",
     );
   });
+
+  it("loads model allowlist candidates with the group platform", () => {
+    expect(groupsViewSource).toContain("getModelAllowlistCandidates(groupID, platform)");
+    expect(groupsViewSource).toContain('t("admin.groups.modelAllowlist.title")');
+    expect(groupsViewSource).toContain('t("admin.groups.modelAllowlist.hint")');
+    expect(groupsViewSource).not.toContain("modelsListEndpoint");
+  });
 });
