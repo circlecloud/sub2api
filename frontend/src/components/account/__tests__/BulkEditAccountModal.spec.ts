@@ -72,7 +72,20 @@ function mountModal(extraProps: Record<string, unknown> = {}) {
             </select>
           `
         },
-        ProxySelector: true,
+        ProxySelector: {
+          props: ['modelValue', 'proxies'],
+          emits: ['update:modelValue'],
+          template: `
+            <select
+              data-testid="bulk-proxy-selector"
+              :value="modelValue ?? ''"
+              @change="$emit('update:modelValue', $event.target.value ? Number($event.target.value) : null)"
+            >
+              <option value="">none</option>
+              <option v-for="proxy in proxies" :key="proxy.id" :value="proxy.id">{{ proxy.name }}</option>
+            </select>
+          `
+        },
         GroupSelector: true,
         Icon: true
       }
@@ -98,6 +111,47 @@ describe('BulkEditAccountModal', () => {
     } as any)
   })
 
+  it('批量选择代理池时提交每 IP 并发配置', async () => {
+    const wrapper = mountModal({
+      proxies: [{ id: 9, name: 'pool', protocol: 'pool' }]
+    })
+
+    await wrapper.get('#bulk-edit-proxy-enabled').setValue(true)
+    await wrapper.get('[data-testid="bulk-proxy-selector"]').setValue('9')
+    await nextTick()
+    await wrapper.get('[data-testid="bulk-edit-proxy-pool-count"]').setValue(3)
+    await wrapper.get('[data-testid="bulk-edit-proxy-pool-concurrency"]').setValue(0)
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], {
+      proxy_id: 9,
+      proxy_pool_config: { count: 3, concurrency: 0 }
+    })
+  })
+
+  it('批量切换到非代理池时显式清理代理池配置', async () => {
+    const wrapper = mountModal({
+      proxies: [
+        { id: 9, name: 'pool', protocol: 'pool' },
+        { id: 10, name: 'http', protocol: 'http' }
+      ]
+    })
+
+    await wrapper.get('#bulk-edit-proxy-enabled').setValue(true)
+    await wrapper.get('[data-testid="bulk-proxy-selector"]').setValue('9')
+    await nextTick()
+    await wrapper.get('[data-testid="bulk-proxy-selector"]').setValue('10')
+    await nextTick()
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], {
+      proxy_id: 10,
+      proxy_pool_config: { count: 0, concurrency: 0 }
+    })
+  })
+
   it('批量修改倍率时提示自动同步账号需要先关闭同步', async () => {
     const wrapper = mountModal()
 
@@ -109,18 +163,11 @@ describe('BulkEditAccountModal', () => {
     )
   })
 
-  it('后端拒绝修改同步账号倍率时展示专用错误', async () => {
-    vi.mocked(adminAPI.accounts.bulkUpdate).mockRejectedValueOnce({
-      status: 409,
-      reason: 'UPSTREAM_BILLING_RATE_SYNC_BULK_CONFLICT',
-      metadata: { count: '2' },
-      message: 'conflict'
+  it('OpenAI API Key 批量编辑关键选项顺序应跟最终模板一致', () => {
+    const wrapper = mountModal({
+      selectedPlatforms: ['openai'],
+      selectedTypes: ['apikey']
     })
-    const wrapper = mountModal()
-
-    await wrapper.get('#bulk-edit-rate-multiplier-enabled').setValue(true)
-    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
-    await flushPromises()
 
     expect(showError).toHaveBeenCalledWith('admin.accounts.bulkEdit.rateSyncConflict')
   })

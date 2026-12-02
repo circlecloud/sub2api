@@ -106,6 +106,21 @@ const OAuthAuthorizationFlowStub = defineComponent({
   `,
 })
 
+const ProxySelectorStub = defineComponent({
+  name: 'ProxySelector',
+  props: {
+    modelValue: { type: Number, default: null },
+    proxies: { type: Array, default: () => [] }
+  },
+  emits: ['update:modelValue'],
+  template: `
+    <div data-testid="create-proxy-selector">
+      <button type="button" data-testid="create-select-pool" @click="$emit('update:modelValue', 9)">pool</button>
+      <button type="button" data-testid="create-select-http" @click="$emit('update:modelValue', 10)">http</button>
+    </div>
+  `
+})
+
 const GroupSelectorStub = defineComponent({
   name: 'GroupSelector',
   props: {
@@ -144,9 +159,10 @@ const ModelWhitelistSelectorStub = defineComponent({
   >models</button>`,
 })
 
-function mountModal(groups: any[] = []) {
+function mountModal(groups: any[] = [], proxies: any[] = [], realModels = false, realSelect = false) {
   return mount(CreateAccountModal, {
-    props: { show: true, proxies: [], groups },
+    attachTo: realSelect ? document.body : undefined,
+    props: { show: true, proxies, groups },
     global: {
       stubs: {
         BaseDialog: BaseDialogStub,
@@ -155,7 +171,7 @@ function mountModal(groups: any[] = []) {
         Select: true,
         Icon: true,
         PlatformIcon: true,
-        ProxySelector: true,
+        ProxySelector: ProxySelectorStub,
         ProxyAdBanner: true,
         GroupSelector: GroupSelectorStub,
         ModelWhitelistSelector: ModelWhitelistSelectorStub,
@@ -351,6 +367,28 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
 
     expect(wrapper.find('[data-testid="openai-long-context-billing-toggle"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="create-openai-ws-mode"]').exists()).toBe(true)
+  })
+
+  it('clears proxy pool config when switching from pool proxy to non-pool proxy', async () => {
+    const wrapper = mountModal([], [
+      { id: 9, name: 'pool', protocol: 'pool' },
+      { id: 10, name: 'http', protocol: 'http' }
+    ])
+    await selectButtonByText(wrapper, 'OpenAI')
+    await selectButtonByText(wrapper, 'API Key')
+    await wrapper.get('form#create-account-form input[type="text"]').setValue('OpenAI proxy switch')
+    await wrapper.get('form#create-account-form input[type="password"]').setValue('test-api-key')
+
+    await wrapper.get('[data-testid="create-select-pool"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="create-select-http"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('form#create-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(createAccountMock).toHaveBeenCalledTimes(1)
+    expect(createAccountMock.mock.calls[0]?.[0]).toMatchObject({ proxy_id: 10 })
+    expect(createAccountMock.mock.calls[0]?.[0]?.proxy_pool_config).toBeNull()
   })
 
   it('sends false explicitly for normal OpenAI account creation by default', async () => {

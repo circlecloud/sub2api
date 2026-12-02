@@ -253,18 +253,18 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 				h.responsesErrorResponse(c, http.StatusServiceUnavailable, "api_error", "No available accounts")
 				return
 			}
-			accountReleaseFunc, err = h.concurrencyHelper.AcquireAccountSlotWithWaitTimeout(
+			waitScope := accountWaitPlanSlotType(selection.WaitPlan)
+			accountReleaseFunc, err = h.concurrencyHelper.waitForAccountSelectionPlan(
 				c,
-				account.ID,
-				selection.WaitPlan.MaxConcurrency,
-				selection.WaitPlan.Timeout,
+				selection.WaitPlan,
 				reqStream,
 				&streamStarted,
+				true,
 			)
 			if err != nil {
 				fs.finalizePendingOpenAIImageCooldownBeforeUpstreamAttempt(requestCtx)
 				reqLog.Warn("gateway.responses.account_slot_acquire_failed", zap.Int64("account_id", account.ID), zap.Error(err))
-				h.handleConcurrencyError(c, err, "account", streamStarted)
+				h.handleConcurrencyError(c, err, waitScope, streamStarted)
 				return
 			}
 		}

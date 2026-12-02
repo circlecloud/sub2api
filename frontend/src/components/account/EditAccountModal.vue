@@ -3413,6 +3413,8 @@ import { SCHEDULING_THRESHOLD_PLATFORMS } from '@/api/admin/settings'
 import { useQuotaNotifyState } from '@/composables/useQuotaNotifyState'
 import type {
   Account,
+  AntigravityRequestMode,
+  AccountProxyPoolConfig,
   Proxy,
   AdminGroup,
   Group,
@@ -3507,6 +3509,10 @@ import { createStableObjectKeyResolver } from '@/utils/stableObjectKey'
 import { supportsAccountQuota } from '@/utils/accountQuota'
 import { getAccountExpiryTimestamp } from '@/components/account/accountExpiry'
 import { allSelectedGroupsEnableLongContextPricing } from '@/components/account/longContextBilling'
+import {
+  calculateEffectiveProxyPoolConcurrency,
+  getAssignedProxyPoolCount
+} from '@/components/account/proxyPoolConcurrency'
 import { VERTEX_LOCATION_OPTIONS } from '@/constants/account'
 import {
   OPENAI_WS_MODE_CTX_POOL,
@@ -4532,6 +4538,7 @@ const form = reactive({
   name: '',
   notes: '',
   proxy_id: null as number | null,
+  proxy_pool_config: null as AccountProxyPoolConfig | null,
   concurrency: 1,
   load_factor: null as number | null,
   priority: 1,
@@ -4540,6 +4547,43 @@ const form = reactive({
   group_ids: [] as number[],
   expires_at: null as number | null
 })
+
+const selectedProxy = computed(() => props.proxies.find(proxy => proxy.id === form.proxy_id) ?? null)
+const currentProxyPoolAssignment = computed(() => {
+  if (form.proxy_id !== props.account?.proxy_id) return null
+  return props.account?.proxy_pool_assignment ?? null
+})
+const currentProxyPoolAssignmentSummary = computed(() => {
+  const assignment = currentProxyPoolAssignment.value
+  const assignedCount = getAssignedProxyPoolCount(assignment)
+  if (!assignment || assignedCount === null) return null
+  return { assignment, assignedCount }
+})
+const proxyPoolCount = computed({
+  get: () => form.proxy_pool_config?.count ?? 1,
+  set: (value: number) => {
+    form.proxy_pool_config = { count: value, concurrency: form.proxy_pool_config?.concurrency ?? 0 }
+  }
+})
+const proxyPoolConcurrency = computed({
+  get: () => form.proxy_pool_config?.concurrency ?? 0,
+  set: (value: number) => {
+    form.proxy_pool_config = { count: form.proxy_pool_config?.count ?? 1, concurrency: value }
+  }
+})
+
+const effectiveProxyPoolConcurrency = computed(() => {
+  const config = form.proxy_pool_config
+  if (!config) return form.concurrency
+  return calculateEffectiveProxyPoolConcurrency({
+    accountConcurrency: form.concurrency,
+    perIPConcurrency: config.concurrency,
+    targetCount: config.count,
+    assignment: currentProxyPoolAssignmentSummary.value?.assignment
+  })
+})
+
+
 
 const handleUpstreamBillingRateSyncChange = (enabled: boolean) => {
   upstreamBillingRateSyncEnabled.value = enabled
@@ -4660,6 +4704,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   form.name = newAccount.name
   form.notes = newAccount.notes || ''
   form.proxy_id = newAccount.proxy_id
+  form.proxy_pool_config = newAccount.proxy_pool_config ? { ...newAccount.proxy_pool_config } : null
   form.concurrency = newAccount.concurrency
   form.load_factor = newAccount.load_factor ?? null
   form.priority = newAccount.priority

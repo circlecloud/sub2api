@@ -10,6 +10,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 	"github.com/stretchr/testify/require"
+	_ "modernc.org/sqlite"
 )
 
 // resetQuotaUserSubRepoStub 支持 GetByID、ResetUsageWindows，

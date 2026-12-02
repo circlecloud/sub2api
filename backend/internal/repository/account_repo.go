@@ -286,6 +286,36 @@ func (r *accountRepository) GetByID(ctx context.Context, id int64) (*service.Acc
 	return &accounts[0], nil
 }
 
+// GetWaitPlanAccount returns only the authoritative fields needed to validate
+// an account while a request waits for concurrency resources. It intentionally
+// avoids proxy/group hydration on the polling path.
+func (r *accountRepository) GetWaitPlanAccount(ctx context.Context, id int64) (*service.Account, error) {
+	client := clientFromContext(ctx, r.client)
+	m, err := client.Account.Query().
+		Where(dbaccount.IDEQ(id)).
+		Select(
+			dbaccount.FieldID,
+			dbaccount.FieldPlatform,
+			dbaccount.FieldType,
+			dbaccount.FieldParentAccountID,
+			dbaccount.FieldQuotaDimension,
+			dbaccount.FieldUpstreamProtocol,
+			dbaccount.FieldCredentials,
+			dbaccount.FieldExtra,
+			dbaccount.FieldStatus,
+			dbaccount.FieldExpiresAt,
+			dbaccount.FieldAutoPauseOnExpired,
+			dbaccount.FieldSchedulable,
+			dbaccount.FieldRateLimitResetAt,
+			dbaccount.FieldOverloadUntil,
+			dbaccount.FieldTempUnschedulableUntil,
+		).
+		Only(ctx)
+	if err != nil {
+		return nil, translatePersistenceError(err, service.ErrAccountNotFound, nil)
+	}
+	return accountEntityToService(m), nil
+}
 func (r *accountRepository) GetByIDs(ctx context.Context, ids []int64) ([]*service.Account, error) {
 	if len(ids) == 0 {
 		return []*service.Account{}, nil
@@ -331,6 +361,16 @@ func (r *accountRepository) GetByIDs(ctx context.Context, ids []int64) ([]*servi
 	if err != nil {
 		return nil, err
 	}
+	proxyIDs := make([]int64, 0, len(entAccounts))
+	for _, entAcc := range entAccounts {
+		if entAcc.ProxyID != nil {
+			proxyIDs = append(proxyIDs, *entAcc.ProxyID)
+		}
+	}
+	proxyMap, err := r.loadProxies(ctx, proxyIDs)
+	if err != nil {
+		return nil, err
+	}
 
 	outByID := make(map[int64]*service.Account, len(entAccounts))
 	for _, entAcc := range entAccounts {
@@ -339,9 +379,8 @@ func (r *accountRepository) GetByIDs(ctx context.Context, ids []int64) ([]*servi
 			continue
 		}
 
-		// Prefer the preloaded proxy edge when available.
-		if entAcc.Edges.Proxy != nil {
-			out.Proxy = proxyEntityToService(entAcc.Edges.Proxy)
+		if entAcc.ProxyID != nil {
+			out.Proxy = proxyMap[*entAcc.ProxyID]
 		}
 
 		if groups, ok := groupsByAccount[entAcc.ID]; ok {
@@ -3620,6 +3659,15 @@ func (r *accountRepository) loadProxies(ctx context.Context, proxyIDs []int64) (
 		}
 		for _, p := range proxies {
 			proxyMap[p.ID] = proxyEntityToService(p)
+		}
+	}
+	configs, err := (&proxyRepository{sql: r.sql}).loadProxyPoolConfigs(ctx, uniquePositiveInt64s(proxyIDs))
+	if err != nil {
+		return nil, err
+	}
+	for proxyID, proxy := range proxyMap {
+		if proxy != nil && proxy.IsPool() {
+			applyLoadedProxyPoolConfig(proxy, configs[proxyID])
 		}
 	}
 	return proxyMap, nil

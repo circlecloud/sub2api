@@ -289,6 +289,35 @@ func TestProxyHandlerUpdateAcceptsBackupProxy(t *testing.T) {
 	require.Equal(t, int64(9), *adminSvc.updatedProxies[0].BackupProxyID)
 }
 
+func TestProxyHandlerUpdatePassesPoolConfig(t *testing.T) {
+	router, adminSvc := setupAdminRouter()
+
+	body, err := json.Marshal(map[string]any{
+		"name":       "pool",
+		"protocol":   service.ProxyProtocolPool,
+		"pool_links": "socks5://proxy.example:1080",
+		"pool_config": map[string]any{
+			"account_ip_binding": map[string]any{
+				"allow_shared_accounts": false,
+			},
+		},
+	})
+	require.NoError(t, err)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/admin/proxies/4", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	adminSvc.mu.Lock()
+	defer adminSvc.mu.Unlock()
+	require.Len(t, adminSvc.updatedProxies, 1)
+	config := adminSvc.updatedProxies[0].PoolConfig
+	require.NotNil(t, config)
+	require.NotNil(t, config.AccountIPBinding)
+	require.False(t, config.AccountIPBinding.AllowSharedAccounts)
+}
+
 func TestProxyHandlerEndpoints(t *testing.T) {
 	router, _ := setupAdminRouter()
 

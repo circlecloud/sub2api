@@ -3,6 +3,7 @@ package admin
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -77,6 +78,124 @@ func TestAccountHandlerListLiteUsesCompactDTOAndETag(t *testing.T) {
 	require.NoError(t, json.Unmarshal(recFull.Body.Bytes(), &fullPayload))
 	require.Contains(t, fullPayload.Data.Items[0], "groups")
 	require.Contains(t, fullPayload.Data.Items[0], "account_groups")
+}
+
+type accountListAssignmentCache struct {
+	service.ProxyPoolAssignmentCache
+	counts map[int64]int
+	reads  int
+}
+
+func (c *accountListAssignmentCache) GetAccountMembers(context.Context, int64, int64) ([]int64, error) {
+	c.reads++
+	return []int64{11, 12}, nil
+}
+
+func (c *accountListAssignmentCache) GetActiveMemberCounts(context.Context, int64, int64, []int64) (map[int64]int, error) {
+	return c.counts, nil
+}
+
+type accountListPoolMemberRepo struct {
+	handlerProxyPoolMemberRepo
+	reads int
+}
+
+func (r *accountListPoolMemberRepo) ListMembersByProxyID(context.Context, int64) ([]service.ProxyPoolMember, error) {
+	r.reads++
+	return r.members, nil
+}
+
+func TestAccountHandlerListLitePreservesProxyPoolAssignment(t *testing.T) {
+	cache := &accountListAssignmentCache{counts: map[int64]int{11: 1, 12: 2}}
+	latency := 42
+	repo := &accountListPoolMemberRepo{handlerProxyPoolMemberRepo: handlerProxyPoolMemberRepo{
+		members: []service.ProxyPoolMember{
+			{ID: 11, ProxyID: 7, NormalizedURL: "http://user:secret@192.0.2.11:8080", Scheme: "http", Country: "US", Region: "CA", LatencyMs: &latency, Enabled: true, Status: service.ProxyPoolMemberStatusActive},
+			{ID: 12, ProxyID: 7, NormalizedURL: "socks5://192.0.2.12:1080", Scheme: "socks5", Enabled: true, Status: service.ProxyPoolMemberStatusActive},
+		},
+	}}
+	resolver := service.NewProxyResolverWithAssignmentCache(repo, nil, cache)
+	router, adminSvc := setupAccountListRouter(resolver)
+	poolID := int64(7)
+	adminSvc.accounts = []service.Account{
+		{
+			ID: 501, Name: "pool-account", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+			Status: service.StatusActive, Concurrency: 8, ProxyID: &poolID,
+			Proxy:       &service.Proxy{ID: poolID, Protocol: service.ProxyProtocolPool},
+			Extra:       map[string]any{service.AccountProxyPoolConfigExtraKey: service.AccountProxyPoolConfig{Count: 2, Concurrency: 3}},
+			Credentials: map[string]any{"email": "pool@example.com", "access_token": "private-token"},
+		},
+		{ID: 502, Name: "no-pool", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth},
+	}
+	request := func(lite bool, etag string) (*httptest.ResponseRecorder, []map[string]any) {
+		t.Helper()
+		url := "/api/v1/admin/accounts?page=1&page_size=20"
+		if lite {
+			url += "&lite=1"
+		}
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, url, nil)
+		req.Header.Set("If-None-Match", etag)
+		reads := cache.reads
+		memberReads := repo.reads
+		router.ServeHTTP(rec, req)
+		// Compact conversion must reuse the snapshot, not query it again.
+		require.Equal(t, reads+1, cache.reads)
+		require.Equal(t, memberReads+1, repo.reads)
+		if rec.Code == http.StatusNotModified {
+			return rec, nil
+		}
+		require.Equal(t, http.StatusOK, rec.Code)
+		var payload struct {
+			Data struct {
+				Items []map[string]any `json:"items"`
+			} `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &payload))
+		require.Len(t, payload.Data.Items, 2)
+		require.NotContains(t, payload.Data.Items[1], "proxy_pool_assignment")
+		return rec, payload.Data.Items
+	}
+
+	for _, lite := range []bool{false, true} {
+		t.Run("lite="+strconv.FormatBool(lite), func(t *testing.T) {
+			cache.counts[11] = 1
+			rec, items := request(lite, "")
+			require.NotEmpty(t, rec.Header().Get("ETag"))
+			summary := items[0]["proxy_pool_assignment"].(map[string]any)
+			require.Equal(t, float64(2), summary["desired_count"])
+			require.Equal(t, float64(2), summary["assigned_count"])
+			require.Equal(t, float64(2), summary["available_count"])
+			require.Equal(t, float64(6), summary["effective_concurrency"])
+			require.Equal(t, "ready", summary["status"])
+			slots := summary["proxy_concurrency_slots"].([]any)
+			require.Len(t, slots, 2)
+			require.Equal(t, map[string]any{
+				"member_id": float64(11), "current_concurrency": float64(1), "max_concurrency": float64(3),
+				"address": "http://192.0.2.11:8080", "protocol": "http", "country": "US", "region": "CA",
+				"latency_ms": float64(42), "health_status": "healthy",
+			}, slots[0])
+			require.Equal(t, "socks5://192.0.2.12:1080", slots[1].(map[string]any)["address"])
+			require.Equal(t, float64(2), slots[1].(map[string]any)["current_concurrency"])
+			if lite {
+				require.NotContains(t, items[0], "groups")
+				require.NotContains(t, items[0], "account_groups")
+				require.NotContains(t, items[0]["credentials"], "access_token")
+			}
+			_, other := request(!lite, "")
+			require.Equal(t, summary, other[0]["proxy_pool_assignment"])
+			unchanged, _ := request(lite, rec.Header().Get("ETag"))
+			require.Equal(t, http.StatusNotModified, unchanged.Code)
+
+			// Only runtime slot occupancy changes; account timestamps stay untouched.
+			cache.counts[11] = 2
+			changed, updated := request(lite, rec.Header().Get("ETag"))
+			require.Equal(t, http.StatusOK, changed.Code)
+			require.NotEqual(t, rec.Header().Get("ETag"), changed.Header().Get("ETag"))
+			updatedSlots := updated[0]["proxy_pool_assignment"].(map[string]any)["proxy_concurrency_slots"].([]any)
+			require.Equal(t, float64(2), updatedSlots[0].(map[string]any)["current_concurrency"])
+		})
+	}
 }
 
 func TestAccountHandlerListLiteStaysBelowResponseBudget(t *testing.T) {

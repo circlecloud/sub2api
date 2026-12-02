@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"time"
 
@@ -256,7 +257,8 @@ type FailoverState struct {
 	// SwitchCount 也不前进的活锁。清空后必须把它们放回排除集。
 	profitVetoedAccountIDs map[int64]struct{}
 	// profitVetoCount 本次请求累计的利润否决次数，用于 maxProfitVetoAttempts 上限。
-	profitVetoCount int
+	profitVetoCount      int
+	pendingImageCooldown pendingOpenAIImageCooldownState
 }
 
 // NewFailoverState 创建 failover 状态
@@ -270,6 +272,22 @@ func NewFailoverState(maxSwitches int, hasBoundSession bool) *FailoverState {
 	}
 }
 
+// retryAccountSelectionAfterWaitPlanInvalid recognizes a wait-plan invalidation,
+// excludes the stale account, and lets the caller re-enter its existing selection loop.
+// No upstream attempt occurred; each entry keeps its existing selection-budget semantics.
+func retryAccountSelectionAfterWaitPlanInvalid(failedAccountIDs map[int64]struct{}, accountID int64, err error) bool {
+	var invalidErr *service.AccountWaitPlanInvalidError
+	if !errors.As(err, &invalidErr) || failedAccountIDs == nil {
+		return false
+	}
+	if invalidErr.AccountID > 0 {
+		accountID = invalidErr.AccountID
+	}
+	if accountID > 0 {
+		failedAccountIDs[accountID] = struct{}{}
+	}
+	return true
+}
 // RecordProfitVeto 记录一次分组利润门终检否决：把账号加入排除列表（同时登记到
 // 利润否决集，使其不被 503 退避分支清掉）并递增否决计数。
 //
@@ -375,8 +393,19 @@ func (s *FailoverState) HandleFailoverError(
 		s.finalizePendingOpenAIImageCooldown(ctx)
 		return FailoverExhausted
 	}
+	proxyPoolStatusRetry := service.ShouldRetryProxyPoolSwitchFailover(account, failoverErr.StatusCode)
+	proxyPoolRetry := failoverErr.ProxyPoolTransportFailure || proxyPoolStatusRetry
+	retryOnSameAccount := failoverErr.RetryableOnSameAccount
 
-	// 同账号重试不算切换账号，粘性会话仅在实际切换时强制缓存计费。
+	// 代理池状态码失败必须按 attempt 在下一次 resolver 选择前上报一次；transport
+	// failure 已由 resolver 隔离，两个控制面都不得改写账号级重试资格。
+	if proxyPoolStatusRetry {
+		if reporter, ok := gatewayService.(ProxyPoolUpstreamStatusReporter); ok {
+			reporter.ReportProxyPoolUpstreamStatus(ctx, account, failoverErr.StatusCode)
+		}
+	}
+
+	// 同账号重试不算切换账号，粘性会话仅在实际切换时强制缓存计费；代理池状态只负责隔离失败成员。
 	retryCount := s.SameAccountRetryCount[accountID]
 	sameAccountRetry := sameAccountRetryAllowed(failoverErr, retryCount, retryLimit)
 	if needForceCacheBilling(s.hasBoundSession, failoverErr, sameAccountRetry) {
@@ -404,7 +433,7 @@ func (s *FailoverState) HandleFailoverError(
 		gatewayService.TempUnscheduleRetryableError(ctx, accountID, failoverErr)
 	}
 
-	// 加入失败列表
+	// 加入失败列表，使下一轮选择切换真实账号；账号池仍只记录真实账号 ID。
 	s.FailedAccountIDs[accountID] = struct{}{}
 
 	if ctx != nil && ctx.Err() != nil {

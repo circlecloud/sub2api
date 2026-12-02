@@ -7,6 +7,39 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestUpdateProxyPoolConfigWritesPoolConfigJSONB(t *testing.T) {
+	t.Parallel()
+
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherRegexp))
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	mock.ExpectExec(regexp.QuoteMeta(`
+		UPDATE proxies
+		SET pool_config = COALESCE(pool_config, '{}'::jsonb) || $2::jsonb
+		WHERE id = $1 AND deleted_at IS NULL
+	`)).
+		WithArgs(int64(9), jsonConfigArg{t: t}).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	err = updateProxyPoolConfig(context.Background(), db, &service.Proxy{
+		ID:                         9,
+		Protocol:                   service.ProxyProtocolPool,
+		PoolStrategy:               service.PoolStrategyRoundRobin,
+		PoolEngine:                 service.PoolEngineNative,
+		PoolHealthCheckURL:         "https://example.com/health",
+		PoolCheckIntervalSeconds:   30,
+		PoolFailThreshold:          2,
+		PoolRecoverySeconds:        120,
+		PoolSwitchOnStatus:         true,
+		PoolAutoDisableOnFailure:   true,
+		PoolSwitchStatusCodes:      []int{503, 502},
+		PoolAllowSharedAccounts:    false,
+		PoolAllowSharedAccountsSet: true,
+	})
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
 
 func TestProxyPoolConfigFromJSONCompatibility(t *testing.T) {
 	t.Parallel()

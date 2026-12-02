@@ -1192,6 +1192,17 @@ export default {
       expired: 'Expired',
       proxy: 'Proxy',
       noProxy: 'No Proxy',
+      proxyPool: {
+        count: 'Linked IP count',
+        concurrency: 'Concurrency per IP',
+        concurrencyHint: '0 = unlimited',
+        effectiveConcurrency: 'Effective concurrency: {value}',
+        assigned: 'Assigned {assigned}/{desired}',
+        degraded: 'Proxy pool capacity is insufficient; later requests will refill automatically.',
+        balanceHint: 'A session keeps its IP only while it is among the least busy; a full or busier IP switches immediately, and waiting starts only when all IPs are full.',
+        inherited: 'Inherits proxy IP settings from the parent account',
+        memberTooltip: 'Member #{id}\nAddress: {address}\nProtocol: {protocol}\nCountry/region: {country}\nLatency: {latency}\nHealth: {health}'
+      },
       concurrency: 'Concurrency',
       loadFactor: 'Load Factor',
       loadFactorHint: 'Higher load factor increases scheduling frequency',

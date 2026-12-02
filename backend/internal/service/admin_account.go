@@ -1352,6 +1352,10 @@ func (s *adminServiceImpl) DeleteAccount(ctx context.Context, id int64) error {
 	if err := s.accountRepo.Delete(ctx, id); err != nil {
 		return err
 	}
+	s.fireFlyAdobeAuth.InvalidateAccount(id)
+	if s.proxyResolver != nil {
+		s.proxyResolver.ClearAccountProxyPoolAssignment(ctx, id)
+	}
 	return nil
 }
 

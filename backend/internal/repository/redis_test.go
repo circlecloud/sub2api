@@ -1,12 +1,56 @@
 package repository
 
 import (
+	"net"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/stretchr/testify/require"
 )
+
+func TestInitRedisPingsBeforeReturning(t *testing.T) {
+	mr := miniredis.RunT(t)
+	host, portText, err := net.SplitHostPort(mr.Addr())
+	require.NoError(t, err)
+	port, err := strconv.Atoi(portText)
+	require.NoError(t, err)
+	cfg := testRedisConfig(host, port)
+
+	client, err := InitRedis(cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	require.NotNil(t, client)
+}
+
+func TestInitRedisFailsFastWhenUnavailable(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	host, portText, err := net.SplitHostPort(listener.Addr().String())
+	require.NoError(t, err)
+	port, err := strconv.Atoi(portText)
+	require.NoError(t, err)
+	require.NoError(t, listener.Close())
+	cfg := testRedisConfig(host, port)
+
+	client, err := InitRedis(cfg)
+	require.ErrorContains(t, err, "connect Redis")
+	require.Nil(t, client)
+}
+
+func testRedisConfig(host string, port int) *config.Config {
+	return &config.Config{Redis: config.RedisConfig{
+		Host:                host,
+		Port:                port,
+		DialTimeoutSeconds:  1,
+		ReadTimeoutSeconds:  1,
+		WriteTimeoutSeconds: 1,
+		PoolSize:            4,
+		MinIdleConns:        0,
+	}}
+}
 
 func TestBuildRedisOptions(t *testing.T) {
 	cfg := &config.Config{

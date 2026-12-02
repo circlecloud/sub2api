@@ -1365,6 +1365,7 @@ const createForm = reactive({
   pool_switch_on_status: false,
   pool_auto_disable_on_failure: false,
   pool_switch_status_codes_text: '429',
+  pool_allow_shared_accounts: true,
 })
 
 const editForm = reactive({
@@ -1389,6 +1390,7 @@ const editForm = reactive({
   pool_switch_on_status: false,
   pool_auto_disable_on_failure: false,
   pool_switch_status_codes_text: '429',
+  pool_allow_shared_accounts: true,
 })
 
 const allProxiesForBackup = ref<Proxy[]>([])
@@ -1810,6 +1812,7 @@ const handleEdit = async (proxy: Proxy) => {
   editForm.pool_switch_on_status = proxy.pool_switch_on_status ?? false
   editForm.pool_auto_disable_on_failure = proxy.pool_auto_disable_on_failure ?? false
   editForm.pool_switch_status_codes_text = formatPoolSwitchStatusCodes(proxy.pool_switch_status_codes)
+  editForm.pool_allow_shared_accounts = proxy.pool_config?.account_ip_binding?.allow_shared_accounts ?? true
   editPasswordVisible.value = false
   editPasswordDirty.value = false
   showEditModal.value = true

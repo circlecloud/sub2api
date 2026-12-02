@@ -209,6 +209,39 @@ func (t *ProxyPoolTelemetry) RecordRuntimeEvent(entry ProxyPoolSwitchLogEntry) P
 	return entry
 }
 
+func (t *ProxyPoolTelemetry) ClearMemberFailure(poolID, memberID int64) {
+	if t == nil || poolID == 0 || memberID == 0 {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	state := t.memberRuntimeLocked(poolID, memberID)
+	state.LastFailureAt = time.Time{}
+	state.LastStatusCode = 0
+	state.LastEventType = ""
+	state.LastError = ""
+	state.LastRetryAfterRaw = ""
+	state.LastRetryAfterSeconds = 0
+	state.LastDisabledUntil = time.Time{}
+	t.setMemberRuntimeLocked(poolID, memberID, state)
+}
+
+func (t *ProxyPoolTelemetry) RemoveMember(poolID, memberID int64) {
+	if t == nil || poolID == 0 || memberID == 0 {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	members := t.runtime[poolID]
+	if members == nil {
+		return
+	}
+	delete(members, memberID)
+	if len(members) == 0 {
+		delete(t.runtime, poolID)
+	}
+}
+
 func (t *ProxyPoolTelemetry) MemberRuntime(poolID, memberID int64) ProxyPoolMemberRuntimeState {
 	if t == nil || poolID == 0 || memberID == 0 {
 		return ProxyPoolMemberRuntimeState{}

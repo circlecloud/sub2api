@@ -88,6 +88,8 @@ export default {
       poolSwitchStatusCodes: 'Switch status codes',
       poolSwitchStatusCodesPlaceholder: '429, 529',
       poolSwitchStatusCodesHelp: 'Comma-separated HTTP status codes that trigger switching to another pool member.',
+      poolAllowSharedAccounts: 'Allow pool IPs to be linked to multiple accounts',
+      poolAllowSharedAccountsHint: 'When disabled, each pool member is assigned to only one logical account using account multi-IP mode.',
       poolAddress: 'Proxy pool ({count})',
       poolStrategies: {
         sticky_account: 'Sticky by account',
@@ -160,7 +162,29 @@ export default {
           unnamed: 'Unnamed member',
           enabled: 'Enabled',
           disabled: 'Disabled',
+          configuration: 'Member config',
+          configurationLine: 'Member config: {enabled} · {status}',
+          testSuccess: 'Member connection is healthy',
+          testSuccessWithLatency: 'Member connection is healthy with {latency}ms latency',
+          testFailed: 'Member connection test failed',
+          qualityCheckDone: 'Member quality check completed: score {score} ({grade})',
+          qualityCheckFailed: 'Member quality check failed',
+          qualityReportTitle: 'Proxy Pool Member Quality Report',
+          deleteTitle: 'Delete Proxy Pool Member',
+          deleteConfirm: "Delete member '{name}'? This will update the proxy pool configuration.",
+          deleteSuccess: 'Proxy pool member deleted',
+          deleteFailed: 'Failed to delete proxy pool member',
           consecutiveFailures: 'Consecutive {count}',
+          reasons: {
+            member_disabled: 'Member configuration is disabled',
+            rate_limited: 'Member is in rate-limit cooldown',
+            network_or_probe_failure: 'Network or health probe failed',
+            probe_or_network_failure: 'Network or health probe failed',
+            cooldown: 'Member is in failure cooldown',
+            request_in_flight: 'Member is processing a request',
+            healthy: 'Member is healthy',
+            unknown: 'Status reason: {reason}'
+          },
           columns: {
             member: 'Member',
             location: 'Location',
@@ -245,6 +269,8 @@ export default {
           responseHeaders: 'Response headers',
           eventTypes: {
             rate_limit_switch: 'Rate-limit switch',
+            status_switch: 'Status switch',
+            network_switch: 'Network switch',
             probe_failure: 'Probe failure',
             member_disabled: 'Member disabled',
             unknown: 'Unknown event'

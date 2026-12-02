@@ -773,6 +773,16 @@
             :proxies="proxies"
             aria-labelledby="bulk-edit-proxy-label"
           />
+          <div v-if="selectedProxy?.protocol === 'pool'" class="mt-3 grid grid-cols-1 gap-3 rounded-lg border border-gray-200 p-3 dark:border-dark-600 sm:grid-cols-2">
+            <div>
+              <label class="input-label">{{ t('admin.accounts.proxyPool.count') }}</label>
+            </div>
+            <div>
+              <label class="input-label">{{ t('admin.accounts.proxyPool.concurrency') }}</label>
+              <input data-testid="bulk-edit-proxy-pool-concurrency" v-model.number="proxyPoolConcurrency" type="number" min="0" max="256" class="input" @input="proxyPoolConcurrency = Math.min(256, Math.max(0, proxyPoolConcurrency || 0))" />
+              <p class="input-hint">{{ t('admin.accounts.proxyPool.concurrencyHint') }}</p>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -1785,6 +1795,9 @@ const interceptWarmupRequests = ref(false)
 const headerOverrideEnabled = ref(false)
 const headerOverrideRows = ref<HeaderOverrideRow[]>([])
 const proxyId = ref<number | null>(null)
+const proxyPoolCount = ref(1)
+const proxyPoolConcurrency = ref(0)
+const selectedProxy = computed(() => props.proxies.find(proxy => proxy.id === proxyId.value) ?? null)
 const concurrency = ref(1)
 const loadFactor = ref<number | null>(null)
 const priority = ref(1)
@@ -2043,6 +2056,11 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
   if (enableProxy.value) {
     // 后端期望 proxy_id: 0 表示清除代理，而不是 null
     updates.proxy_id = proxyId.value === null ? 0 : proxyId.value
+    if (selectedProxy.value?.protocol === 'pool') {
+      updates.proxy_pool_config = {
+      }
+      updates.proxy_pool_config = { count: 0, concurrency: 0 }
+    }
   }
 
   if (enableConcurrency.value) {
@@ -2517,6 +2535,10 @@ watch(
       headerOverrideEnabled.value = false
       headerOverrideRows.value = []
       proxyId.value = null
+      updateIntelligence.value = false
+      intelligenceConfig.value = null
+      proxyPoolCount.value = 1
+      proxyPoolConcurrency.value = 0
       concurrency.value = 1
       loadFactor.value = null
       priority.value = 1

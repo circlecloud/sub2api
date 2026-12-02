@@ -4199,6 +4199,7 @@ import { useGrokOAuth } from '@/composables/useGrokOAuth'
 import type {
   Proxy,
   AdminGroup,
+  AccountProxyPoolConfig,
   AccountPlatform,
   AccountType,
   CheckMixedChannelResponse,
@@ -4302,6 +4303,28 @@ interface OAuthFlowExposed {
 
 const { t } = useI18n()
 const browserTimeZone = getBrowserTimeZone()
+
+const form = reactive({
+  name: '',
+  notes: '',
+  platform: 'anthropic' as AccountPlatform,
+  type: 'oauth' as AccountType, // Will be 'oauth', 'setup-token', or 'apikey'
+  credentials: {} as Record<string, unknown>,
+  extra: {} as Record<string, unknown>,
+  proxy_id: null as number | null,
+  proxy_pool_config: null as AccountProxyPoolConfig | null,
+  concurrency: 10,
+  load_factor: null as number | null,
+  priority: 1,
+  rate_multiplier: 1,
+  group_ids: [] as number[],
+  expires_at: null as number | null
+})
+
+const selectedProxy = computed(() => props.proxies.find(proxy => proxy.id === form.proxy_id) ?? null)
+const effectiveProxyPoolConfig = computed(() =>
+  selectedProxy.value?.protocol === 'pool' ? form.proxy_pool_config : null
+)
 
 const oauthStepTitle = computed(() => {
   if (form.platform === 'openai') return t('admin.accounts.oauth.openai.title')
@@ -5731,6 +5754,7 @@ const resetForm = () => {
   form.type = 'oauth'
   form.credentials = {}
   form.proxy_id = null
+  form.proxy_pool_config = null
   form.concurrency = 10
   form.load_factor = null
   form.priority = 1
@@ -6483,6 +6507,7 @@ const createAccountAndFinish = async (
     credentials,
     extra: finalExtra,
     proxy_id: form.proxy_id,
+    proxy_pool_config: effectiveProxyPoolConfig.value,
     concurrency: form.concurrency,
     load_factor: form.load_factor ?? undefined,
     priority: form.priority,
@@ -6551,6 +6576,7 @@ const handleGrokValidateRT = async (refreshTokenInput: string) => {
           credentials,
           extra: withUpstreamRequestIdHeader(extra),
           proxy_id: form.proxy_id,
+          proxy_pool_config: effectiveProxyPoolConfig.value,
           concurrency: form.concurrency,
           load_factor: form.load_factor ?? undefined,
           priority: form.priority,
@@ -6617,6 +6643,7 @@ const handleGrokImportSSO = async (ssoInput: string) => {
       name: form.name || undefined,
       notes: form.notes || undefined,
       proxy_id: form.proxy_id,
+          proxy_pool_config: effectiveProxyPoolConfig.value,
       group_ids: form.group_ids,
       credentials,
       concurrency: form.concurrency,
@@ -6728,6 +6755,7 @@ const handleGrokAuthorizePassword = async (emailPasswordInput: string) => {
           credentials,
           extra: withUpstreamRequestIdHeader(extra),
           proxy_id: form.proxy_id,
+          proxy_pool_config: effectiveProxyPoolConfig.value,
           concurrency: form.concurrency,
           load_factor: form.load_factor ?? undefined,
           priority: form.priority,
@@ -6827,6 +6855,7 @@ const handleOpenAIExchange = async (authCode: string) => {
         credentials,
         extra: withUpstreamRequestIdHeader(extra),
         proxy_id: form.proxy_id,
+          proxy_pool_config: effectiveProxyPoolConfig.value,
         concurrency: form.concurrency,
         load_factor: form.load_factor ?? undefined,
         priority: form.priority,
@@ -6932,6 +6961,7 @@ const handleOpenAIImportCodexSession = async (content: string) => {
       name: form.name,
       notes: form.notes || null,
       proxy_id: form.proxy_id,
+          proxy_pool_config: effectiveProxyPoolConfig.value,
       concurrency: form.concurrency,
       load_factor: form.load_factor ?? undefined,
       priority: form.priority,
@@ -7010,6 +7040,7 @@ const handleOpenAIImportCodexPAT = async (accessToken: string) => {
       name: form.name,
       notes: form.notes || null,
       proxy_id: form.proxy_id,
+          proxy_pool_config: effectiveProxyPoolConfig.value,
       concurrency: form.concurrency,
       load_factor: form.load_factor ?? undefined,
       priority: form.priority,
@@ -7108,6 +7139,7 @@ const handleOpenAIBatchRT = async (refreshTokenInput: string, clientId?: string)
             credentials,
             extra: withUpstreamRequestIdHeader(extra),
             proxy_id: form.proxy_id,
+          proxy_pool_config: effectiveProxyPoolConfig.value,
             concurrency: form.concurrency,
             load_factor: form.load_factor ?? undefined,
             priority: form.priority,
@@ -7206,6 +7238,7 @@ const handleAntigravityValidateRT = async (refreshTokenInput: string) => {
           credentials,
           extra: withUpstreamRequestIdHeader(buildAntigravityExtra()),
           proxy_id: form.proxy_id,
+          proxy_pool_config: effectiveProxyPoolConfig.value,
           concurrency: form.concurrency,
           load_factor: form.load_factor ?? undefined,
           priority: form.priority,
@@ -7587,6 +7620,7 @@ const handleCookieAuth = async (sessionKey: string) => {
           credentials,
           extra: withUpstreamRequestIdHeader(extra),
           proxy_id: form.proxy_id,
+          proxy_pool_config: effectiveProxyPoolConfig.value,
           concurrency: form.concurrency,
           load_factor: form.load_factor ?? undefined,
           priority: form.priority,

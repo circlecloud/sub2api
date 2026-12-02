@@ -571,6 +571,7 @@ func TestAdminServiceBulkUpdateAccounts_ShadowLongContextAllowsOtherUpdates(t *t
 	require.NoError(t, err)
 	require.Equal(t, 1, result.LongContextInheritedCount)
 	require.Equal(t, 1, repo.bulkUpdateCalls)
+	require.True(t, repo.lastBulkUpdate.SkipExtraForShadows)
 	require.NotNil(t, repo.lastBulkUpdate.Status)
 	require.Equal(t, status, *repo.lastBulkUpdate.Status)
 }
@@ -593,3 +594,4 @@ func TestAdminServiceBulkUpdateAccounts_ValidatesFilterResolvedOpenAITargets(t *
 	require.Equal(t, []int64{7}, repo.getByIDsIDs)
 	require.Zero(t, repo.bulkUpdateCalls)
 }
+

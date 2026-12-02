@@ -29,6 +29,14 @@ const (
 	ProxyPoolPort   = 0
 )
 
+type ProxyPoolAccountIPBindingConfig struct {
+	AllowSharedAccounts bool `json:"allow_shared_accounts"`
+}
+
+type ProxyPoolJSONConfig struct {
+	AccountIPBinding *ProxyPoolAccountIPBindingConfig `json:"account_ip_binding,omitempty"`
+}
+
 type Proxy struct {
 	ID             int64
 	Name           string
@@ -65,6 +73,8 @@ type Proxy struct {
 	PoolCandidateFailureCooldownSeconds int
 	PoolCandidateScanBatchSize          int
 	PoolLinks                           string
+	PoolAllowSharedAccounts             bool
+	PoolAllowSharedAccountsSet          bool
 }
 
 func (p *Proxy) IsActive() bool {
@@ -99,6 +109,13 @@ func (p *Proxy) IsPool() bool {
 		return false
 	}
 	return strings.EqualFold(strings.TrimSpace(p.Protocol), ProxyProtocolPool)
+}
+
+func (p *Proxy) PoolAllowsSharedAccounts() bool {
+	if p == nil || !p.PoolAllowSharedAccountsSet {
+		return true
+	}
+	return p.PoolAllowSharedAccounts
 }
 
 func (p *Proxy) GetPoolSwitchStatusCodes() []int {

@@ -231,6 +231,19 @@ export async function listPoolObservabilityMembers(
   return data
 }
 
+export async function getPoolObservabilityMemberGeos(
+  proxyId: number,
+  memberIds: number[],
+  options?: FetchOptions
+): Promise<ProxyPoolMemberGeo[]> {
+  const { data } = await apiClient.post<ProxyPoolMemberGeo[]>(
+    `/admin/proxies/${proxyId}/pool-observability/member-geos`,
+    { member_ids: memberIds },
+    { signal: options?.signal }
+  )
+  return data
+}
+
 export async function getPoolObservabilityLogs(
   proxyId: number,
   limit?: number,
@@ -258,6 +271,44 @@ export async function getPoolObservabilityMemberDetail(
       params: typeof limit === 'number' ? { limit } : undefined,
       signal: options?.signal
     }
+  )
+  return data
+}
+
+export async function testPoolObservabilityMember(
+  proxyId: number,
+  memberId: number,
+  options?: FetchOptions
+): Promise<ProxyTestResult> {
+  const { data } = await apiClient.post<ProxyTestResult>(
+    `/admin/proxies/${proxyId}/pool-observability/members/${memberId}/test`,
+    undefined,
+    { signal: options?.signal }
+  )
+  return data
+}
+
+export async function checkPoolObservabilityMemberQuality(
+  proxyId: number,
+  memberId: number,
+  options?: FetchOptions
+): Promise<ProxyQualityCheckResult> {
+  const { data } = await apiClient.post<ProxyQualityCheckResult>(
+    `/admin/proxies/${proxyId}/pool-observability/members/${memberId}/quality-check`,
+    undefined,
+    { signal: options?.signal }
+  )
+  return data
+}
+
+export async function deletePoolObservabilityMember(
+  proxyId: number,
+  memberId: number,
+  options?: FetchOptions
+): Promise<{ message: string }> {
+  const { data } = await apiClient.delete<{ message: string }>(
+    `/admin/proxies/${proxyId}/pool-observability/members/${memberId}`,
+    { signal: options?.signal }
   )
   return data
 }
@@ -345,8 +396,12 @@ export const proxiesAPI = {
   getProxyAccounts,
   getPoolObservability,
   listPoolObservabilityMembers,
+  getPoolObservabilityMemberGeos,
   getPoolObservabilityLogs,
   getPoolObservabilityMemberDetail,
+  testPoolObservabilityMember,
+  checkPoolObservabilityMemberQuality,
+  deletePoolObservabilityMember,
   batchCreate,
   batchDelete,
   exportData,

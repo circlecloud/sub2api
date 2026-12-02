@@ -1,6 +1,14 @@
 package service
 
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
+	"github.com/stretchr/testify/require"
+)
 
 type adminProxyAtomicRepoStub struct {
 	createCalled            bool
@@ -59,6 +67,10 @@ func (s *adminProxyAtomicRepoStub) UpdateWithPoolMembers(_ context.Context, prox
 	return nil
 }
 
+func (s *adminProxyAtomicRepoStub) Delete(_ context.Context, id int64) error {
+	s.deleteCalls = append(s.deleteCalls, id)
+	return nil
+}
 func (s *adminProxyAtomicRepoStub) List(context.Context, pagination.PaginationParams) ([]Proxy, *pagination.PaginationResult, error) {
 	panic("unexpected List call")
 }
@@ -182,5 +194,42 @@ func TestUpdateProxyPoolUsesAtomicRepositoryWrite(t *testing.T) {
 	}
 	if memberRepo.replaceCalled {
 		t.Fatal("ReplaceMembers was called outside atomic repository write")
+	}
+}
+
+func TestAdminProxyPoolUpdateAndDeleteCleanObservabilityStatesBestEffort(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		run  func(context.Context, *adminServiceImpl) error
+	}{
+		{
+			name: "update",
+			run: func(ctx context.Context, svc *adminServiceImpl) error {
+				_, err := svc.UpdateProxy(ctx, 7, &UpdateProxyInput{Protocol: ProxyProtocolPool, PoolLinks: "socks5h://proxy.example.com:1080\n"})
+				return err
+			},
+		},
+		{
+			name: "delete",
+			run: func(ctx context.Context, svc *adminServiceImpl) error {
+				return svc.DeleteProxy(ctx, 7)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proxyRepo := &adminProxyAtomicRepoStub{getByIDResult: &Proxy{Name: "pool", Protocol: ProxyProtocolPool, Status: StatusActive}}
+			memberRepo := &adminProxyAtomicMemberRepoStub{members: []ProxyPoolMember{{ID: 101, ProxyID: 7}, {ID: 102, ProxyID: 7}}}
+			cache := &proxyPoolMemberObservabilityCacheStub{deleteErr: errors.New("redis unavailable")}
+			resolver := NewProxyResolverWithObservabilityCache(memberRepo, nil, nil, cache)
+			svc := &adminServiceImpl{proxyRepo: proxyRepo, proxyPoolMemberRepo: memberRepo, proxyResolver: resolver}
+
+			require.NoError(t, tc.run(context.Background(), svc))
+			deletes := cache.Deletes()
+			require.Len(t, deletes, 1)
+			require.Equal(t, int64(7), deletes[0].poolID)
+			require.ElementsMatch(t, []int64{101, 102}, deletes[0].memberIDs)
+		})
 	}
 }

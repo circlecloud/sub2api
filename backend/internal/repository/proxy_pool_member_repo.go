@@ -129,6 +129,59 @@ func replaceProxyPoolMembers(ctx context.Context, exec sqlExecutor, poolID int64
 	return nil
 }
 
+func (r *proxyPoolMemberRepository) SoftDeleteProxyPoolMember(ctx context.Context, poolID, memberID int64) error {
+	result, err := r.db.ExecContext(ctx, `
+		UPDATE proxy_pool_members
+		SET deleted_at = NOW(), updated_at = GREATEST(clock_timestamp(), updated_at + INTERVAL '1 millisecond')
+		WHERE id = $1 AND proxy_id = $2 AND deleted_at IS NULL
+	`, memberID, poolID)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return service.ErrProxyPoolMemberNotFound
+	}
+	return nil
+}
+
+// Health observations use last_checked_at; updated_at is the member identity
+// version. Availability and display edits preserve it for live State credentials.
+func (r *proxyPoolMemberRepository) RecordProxyPoolMemberFailure(ctx context.Context, input service.ProxyPoolMemberFailureInput) (service.ProxyPoolMemberFailureResult, error) {
+	recoverySeconds := input.RecoverySeconds
+	if recoverySeconds <= 0 {
+		recoverySeconds = service.DefaultProxyPoolRecoverySeconds
+	}
+	threshold := input.Threshold
+	if threshold <= 0 {
+		threshold = service.DefaultProxyPoolFailThreshold
+	}
+	now := input.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	var result service.ProxyPoolMemberFailureResult
+	err := r.db.QueryRowContext(ctx, `
+		UPDATE proxy_pool_members
+		SET failure_count = failure_count + 1,
+		    consecutive_failures = CASE WHEN $7 = 429 THEN consecutive_failures + 1 ELSE 0 END,
+		    last_error = $3,
+		    last_checked_at = $4,
+		    disabled_until = CASE
+		        WHEN $7 = 429 AND consecutive_failures + 1 >= $5 THEN GREATEST(
+		            $4::timestamptz + INTERVAL '24 hours',
+		            $4::timestamptz + ($6::text || ' seconds')::interval
+		        )
+		        ELSE $4::timestamptz + ($6::text || ' seconds')::interval
+		    END
+		WHERE id = $1 AND proxy_id = $2 AND deleted_at IS NULL
+		RETURNING consecutive_failures, disabled_until
+	`, input.MemberID, input.PoolID, "upstream status "+strconv.Itoa(input.StatusCode), now, threshold, recoverySeconds, input.StatusCode).Scan(&result.ConsecutiveFailures, &result.DisabledUntil)
+	return result, err
+}
 
 func (r *proxyPoolMemberRepository) RecordProxyPoolMemberSuccess(ctx context.Context, input service.ProxyPoolMemberSuccessInput) error {
 	now := input.Now
@@ -378,6 +431,19 @@ func (r *proxyPoolMemberRepository) ListMembersByProxyIDPage(ctx context.Context
 		return nil, 0, err
 	}
 	return members, total, nil
+}
+
+func proxyPoolMemberPageOffset(page, pageSize int) int64 {
+	if page <= 1 || pageSize <= 0 {
+		return 0
+	}
+	const maxInt64 = int64(^uint64(0) >> 1)
+	pageIndex := int64(page - 1)
+	size := int64(pageSize)
+	if pageIndex > maxInt64/size {
+		return maxInt64
+	}
+	return pageIndex * size
 }
 
 func proxyPoolMemberPageWhereSQL(poolID int64, now time.Time, status, search string, memberIDs, excludeMemberIDs, runtimeStatusMemberIDs []int64) (string, []any) {

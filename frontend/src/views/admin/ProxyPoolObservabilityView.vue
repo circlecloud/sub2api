@@ -509,19 +509,27 @@ import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 
 import { adminAPI } from '@/api/admin'
+import { useAppStore } from '@/stores/app'
 import DataTable from '@/components/common/DataTable.vue'
 import Pagination from '@/components/common/Pagination.vue'
 import Select from '@/components/common/Select.vue'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import AutoRefreshButton from '@/components/common/AutoRefreshButton.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
+import Icon from '@/components/icons/Icon.vue'
 import { useAutoRefresh } from '@/composables/useAutoRefresh'
+import { useClipboard } from '@/composables/useClipboard'
 import { formatDateTime } from '@/utils/format'
+import type { ProxyPoolMemberGeo, ProxyPoolObservabilityLogPage, ProxyPoolObservabilityMember, ProxyPoolObservabilitySnapshot, ProxyPoolObservabilityStatus, ProxyPoolSwitchLogEntry, ProxyQualityCheckResult, ProxyTestResult } from '@/types'
 import type { Column, SortDescriptor } from '@/components/common/types'
 
 const route = useRoute()
 const router = useRouter()
 const { t } = useI18n()
+const appStore = useAppStore()
+const { copyToClipboard } = useClipboard()
 
 const proxyId = computed(() => Number(route.params.id))
 const isValidProxyId = computed(() => Number.isFinite(proxyId.value) && proxyId.value > 0)
@@ -599,8 +607,19 @@ let suppressMemberWatchers = false
 const logsLimit = 100
 let snapshotController: AbortController | null = null
 let membersController: AbortController | null = null
+let memberGeosController: AbortController | null = null
 let logsController: AbortController | null = null
 let requestSeq = 0
+let memberRequestSeq = 0
+let memberDetailSeq = 0
+let memberActionSeq = 0
+const memberTestControllers = new Map<number, AbortController>()
+const memberTestSeqs = new Map<number, number>()
+const memberQualityControllers = new Map<number, AbortController>()
+const memberQualitySeqs = new Map<number, number>()
+let memberDeleteController: AbortController | null = null
+let memberDeleteSeq = 0
+let latestQualityReportSeq = 0
 
 const poolLabel = computed(() => {
   const pool = snapshot.value?.pool
@@ -649,12 +668,34 @@ const memberDetailLoading = ref(false)
 const memberDetailError = ref('')
 const memberDetailLimit = 100
 let memberDetailController: AbortController | null = null
+const testingMemberIds = ref<Set<number>>(new Set())
+const qualityCheckingMemberIds = ref<Set<number>>(new Set())
+const deletingMemberIds = ref<Set<number>>(new Set())
+const qualityReportOpen = ref(false)
+const qualityReportMember = ref<ProxyPoolObservabilityMember | null>(null)
+const qualityReport = ref<ProxyQualityCheckResult | null>(null)
+const memberDeleteOpen = ref(false)
+const deletingMember = ref<ProxyPoolObservabilityMember | null>(null)
+const memberDeleteLoading = computed(() => Boolean(deletingMember.value && deletingMemberIds.value.has(deletingMember.value.member_id)))
 
 const logs = computed(() => logsPage.value?.items || [])
 const memberDetailLogs = computed(() => memberDetailLogsPage.value?.items || [])
 const memberDetailTitle = computed(() => selectedMember.value ? `${memberTitle(selectedMember.value)} #${selectedMember.value.member_id}` : '')
 const refreshing = computed(() => snapshotLoading.value || membersLoading.value || logsLoading.value || memberDetailLoading.value)
 const isCanceled = (err: any) => err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED' || err?.name === 'AbortError'
+
+function abortMemberActions() {
+  memberActionSeq += 1
+  for (const controller of memberTestControllers.values()) controller.abort()
+  for (const controller of memberQualityControllers.values()) controller.abort()
+  memberDeleteController?.abort()
+  memberTestControllers.clear()
+  memberTestSeqs.clear()
+  memberQualityControllers.clear()
+  memberQualitySeqs.clear()
+  memberDeleteController = null
+  memberDeleteSeq = memberActionSeq
+}
 
 function abortAll() {
   snapshotController?.abort()
@@ -725,6 +766,71 @@ async function loadSnapshot(seq = requestSeq) {
   }
 }
 
+async function loadMembers(seq = requestSeq) {
+  if (!isValidProxyId.value) return
+  const memberSeq = ++memberRequestSeq
+  membersController?.abort()
+  memberGeosController?.abort()
+  membersController = new AbortController()
+  membersLoading.value = true
+  membersError.value = ''
+  try {
+    const sortParams = memberQuery.sort_by && memberQuery.sort_order
+      ? { sort_by: memberQuery.sort_by, sort_order: memberQuery.sort_order }
+      : {}
+    const page = await adminAPI.proxies.listPoolObservabilityMembers(
+      proxyId.value,
+      {
+        page: memberPage.page,
+        page_size: Math.min(memberPage.page_size, 200),
+        status: memberQuery.status,
+        search: memberQuery.search,
+        ...sortParams,
+      },
+      { signal: membersController.signal }
+    )
+    if (seq !== requestSeq || memberSeq !== memberRequestSeq) return
+    const pageMembers = (page.data || []).map(member => ({
+      ...member,
+      exit_ip: undefined,
+      country: undefined,
+      country_code: undefined,
+      region: undefined,
+      city: undefined,
+      geo_checked_at: undefined,
+    }))
+    members.value = pageMembers
+    memberPage.total = page.total || 0
+    memberPage.page = page.page || memberPage.page
+    memberPage.page_size = page.page_size || memberPage.page_size
+
+    const memberIds = pageMembers.map(member => member.member_id).filter(memberId => memberId > 0)
+    if (memberIds.length === 0) return
+    memberGeosController = new AbortController()
+    try {
+      const geos = await adminAPI.proxies.getPoolObservabilityMemberGeos(
+        proxyId.value,
+        memberIds,
+        { signal: memberGeosController.signal }
+      )
+      if (seq !== requestSeq || memberSeq !== memberRequestSeq) return
+      const geoByMemberId = new Map<number, ProxyPoolMemberGeo>(geos.map(geo => [geo.member_id, geo]))
+      members.value = pageMembers.map(member => {
+        const geo = geoByMemberId.get(member.member_id)
+        return geo ? { ...member, ...geo } : member
+      })
+    } catch (err: any) {
+      if (!isCanceled(err) && seq === requestSeq && memberSeq === memberRequestSeq) {
+        members.value = pageMembers
+      }
+    }
+  } catch (err: any) {
+    if (isCanceled(err) || seq !== requestSeq || memberSeq !== memberRequestSeq) return
+    membersError.value = err?.message || t('admin.proxies.poolObservability.members.loadFailed')
+  } finally {
+    if (seq === requestSeq && memberSeq === memberRequestSeq) membersLoading.value = false
+  }
+}
 
 async function loadLogs(seq = requestSeq) {
   if (!isValidProxyId.value) return
@@ -773,6 +879,241 @@ function closeMemberDetail() {
   memberDetailLoading.value = false
 }
 
+async function openMemberDetail(row: ProxyPoolObservabilityMember) {
+  const poolId = proxyId.value
+  const detailSeq = ++memberDetailSeq
+  selectedMember.value = row
+  memberDetailLogsPage.value = null
+  memberDetailError.value = ''
+  memberDetailOpen.value = true
+  memberDetailController?.abort()
+  const controller = new AbortController()
+  memberDetailController = controller
+  memberDetailLoading.value = true
+  try {
+    const detail = await adminAPI.proxies.getPoolObservabilityMemberDetail(poolId, row.member_id, memberDetailLimit, { signal: controller.signal })
+    if (detailSeq !== memberDetailSeq || poolId !== proxyId.value || selectedMember.value?.member_id !== row.member_id) return
+    selectedMember.value = detail.member ? { ...row, ...detail.member } : row
+    memberDetailLogsPage.value = detail.logs || null
+  } catch (err: any) {
+    if (!isCanceled(err) && detailSeq === memberDetailSeq && poolId === proxyId.value && selectedMember.value?.member_id === row.member_id) {
+      memberDetailError.value = err?.message || t('admin.proxies.poolObservability.members.loadFailed')
+    }
+  } finally {
+    if (detailSeq === memberDetailSeq) {
+      memberDetailLoading.value = false
+      if (memberDetailController === controller) memberDetailController = null
+    }
+  }
+}
+
+function setMemberLoading(target: typeof testingMemberIds, memberId: number, loading: boolean) {
+  const next = new Set(target.value)
+  if (loading) next.add(memberId)
+  else next.delete(memberId)
+  target.value = next
+}
+
+function updateMember(memberId: number, updates: Partial<ProxyPoolObservabilityMember>) {
+  const index = members.value.findIndex(member => member.member_id === memberId)
+  if (index < 0) return
+  members.value[index] = { ...members.value[index], ...updates }
+}
+
+function applyConnectivityDisplayStatus(
+  member: ProxyPoolObservabilityMember | undefined,
+  updates: Partial<ProxyPoolObservabilityMember>,
+  reachable: boolean,
+) {
+  const currentStatus = member ? memberDisplayStatus(member) : 'enabled'
+  if (currentStatus === 'disabled' || currentStatus === 'rate_limited') return
+  if (!reachable) {
+    updates.display_status = 'unreachable'
+    updates.status_label = statusLabel('unreachable')
+    updates.display_status_reason = 'network_or_probe_failure'
+    return
+  }
+  updates.display_status = 'enabled'
+  updates.status_label = statusLabel('enabled')
+  updates.display_status_reason = 'healthy'
+}
+
+function applyMemberTestResult(memberId: number, result: ProxyTestResult) {
+  const member = members.value.find(item => item.member_id === memberId)
+  const updates: Partial<ProxyPoolObservabilityMember> = {
+    connectivity_status: result.success ? 'reachable' : 'unreachable',
+    latency_status: result.success ? 'success' : 'failed',
+    latency_message: result.message,
+  }
+  applyConnectivityDisplayStatus(member, updates, result.success)
+  if (result.success) {
+    updates.latency_ms = result.latency_ms
+    updates.exit_ip = result.ip_address
+    updates.country = result.country
+    updates.country_code = result.country_code
+    updates.region = result.region
+    updates.city = result.city
+  } else {
+    updates.latency_ms = null
+  }
+  updateMember(memberId, updates)
+}
+
+function summarizeQualityStatus(result: ProxyQualityCheckResult): ProxyPoolObservabilityMember['quality_status'] {
+  if (result.challenge_count > 0) return 'challenge'
+  if (result.failed_count > 0) return 'failed'
+  if (result.warn_count > 0) return 'warn'
+  return 'healthy'
+}
+
+function applyMemberQualityResult(memberId: number, result: ProxyQualityCheckResult) {
+  const member = members.value.find(item => item.member_id === memberId)
+  const baseStep = result.items.find(item => item.target === 'base_connectivity')
+  const updates: Partial<ProxyPoolObservabilityMember> = {
+    quality_status: summarizeQualityStatus(result),
+    quality_score: result.score,
+    quality_grade: result.grade,
+    quality_summary: result.summary,
+    quality_checked: result.checked_at,
+    exit_ip: result.exit_ip,
+    country: result.country,
+    country_code: result.country_code,
+  }
+  if (baseStep?.status === 'pass') {
+    updates.connectivity_status = 'reachable'
+    updates.latency_status = 'success'
+    updates.latency_ms = result.base_latency_ms
+    updates.latency_message = result.summary
+    applyConnectivityDisplayStatus(member, updates, true)
+  } else if (baseStep) {
+    updates.connectivity_status = 'unreachable'
+    updates.latency_status = 'failed'
+    updates.latency_ms = null
+    updates.latency_message = baseStep.message || result.summary
+    applyConnectivityDisplayStatus(member, updates, false)
+  }
+  updateMember(memberId, updates)
+}
+
+function actionErrorMessage(err: any, fallbackKey: string): string {
+  return err?.response?.data?.detail || err?.message || t(fallbackKey)
+}
+
+async function handleMemberTest(row: ProxyPoolObservabilityMember) {
+  const poolId = proxyId.value
+  const memberId = row.member_id
+  const actionSeq = ++memberActionSeq
+  memberTestControllers.get(memberId)?.abort()
+  const controller = new AbortController()
+  memberTestControllers.set(memberId, controller)
+  memberTestSeqs.set(memberId, actionSeq)
+  setMemberLoading(testingMemberIds, memberId, true)
+  try {
+    const result = await adminAPI.proxies.testPoolObservabilityMember(poolId, memberId, { signal: controller.signal })
+    if (memberTestSeqs.get(memberId) !== actionSeq || poolId !== proxyId.value) return
+    applyMemberTestResult(memberId, result)
+    if (result.success) {
+      appStore.showSuccess(result.latency_ms
+        ? t('admin.proxies.poolObservability.members.testSuccessWithLatency', { latency: result.latency_ms })
+        : t('admin.proxies.poolObservability.members.testSuccess'))
+    } else {
+      appStore.showError(result.message || t('admin.proxies.poolObservability.members.testFailed'))
+    }
+  } catch (err: any) {
+    if (isCanceled(err) || memberTestSeqs.get(memberId) !== actionSeq || poolId !== proxyId.value) return
+    const message = actionErrorMessage(err, 'admin.proxies.poolObservability.members.testFailed')
+    applyMemberTestResult(memberId, { success: false, message })
+    appStore.showError(message)
+  } finally {
+    if (memberTestSeqs.get(memberId) === actionSeq) {
+      memberTestSeqs.delete(memberId)
+      if (memberTestControllers.get(memberId) === controller) memberTestControllers.delete(memberId)
+      setMemberLoading(testingMemberIds, memberId, false)
+    }
+  }
+}
+
+async function handleMemberQualityCheck(row: ProxyPoolObservabilityMember) {
+  const poolId = proxyId.value
+  const memberId = row.member_id
+  const actionSeq = ++memberActionSeq
+  latestQualityReportSeq = actionSeq
+  closeQualityReport(false)
+  memberQualityControllers.get(memberId)?.abort()
+  const controller = new AbortController()
+  memberQualityControllers.set(memberId, controller)
+  memberQualitySeqs.set(memberId, actionSeq)
+  setMemberLoading(qualityCheckingMemberIds, memberId, true)
+  try {
+    const result = await adminAPI.proxies.checkPoolObservabilityMemberQuality(poolId, memberId, { signal: controller.signal })
+    if (memberQualitySeqs.get(memberId) !== actionSeq || latestQualityReportSeq !== actionSeq || poolId !== proxyId.value) return
+    applyMemberQualityResult(memberId, result)
+    qualityReportMember.value = members.value.find(member => member.member_id === memberId) || row
+    qualityReport.value = result
+    qualityReportOpen.value = true
+    appStore.showSuccess(t('admin.proxies.poolObservability.members.qualityCheckDone', { score: result.score, grade: result.grade }))
+  } catch (err: any) {
+    if (isCanceled(err) || memberQualitySeqs.get(memberId) !== actionSeq || latestQualityReportSeq !== actionSeq || poolId !== proxyId.value) return
+    closeQualityReport(false)
+    appStore.showError(actionErrorMessage(err, 'admin.proxies.poolObservability.members.qualityCheckFailed'))
+  } finally {
+    if (memberQualitySeqs.get(memberId) === actionSeq) {
+      memberQualitySeqs.delete(memberId)
+      if (memberQualityControllers.get(memberId) === controller) memberQualityControllers.delete(memberId)
+      setMemberLoading(qualityCheckingMemberIds, memberId, false)
+    }
+  }
+}
+
+function closeQualityReport(invalidateRequest = true) {
+  if (invalidateRequest) latestQualityReportSeq = ++memberActionSeq
+  qualityReportOpen.value = false
+  qualityReportMember.value = null
+  qualityReport.value = null
+}
+
+function openMemberDelete(row: ProxyPoolObservabilityMember) {
+  if (memberDeleteLoading.value) return
+  deletingMember.value = row
+  memberDeleteOpen.value = true
+}
+
+function closeMemberDelete() {
+  if (memberDeleteLoading.value) return
+  memberDeleteOpen.value = false
+  deletingMember.value = null
+}
+
+async function confirmMemberDelete() {
+  const row = deletingMember.value
+  if (!row || memberDeleteLoading.value) return
+  const poolId = proxyId.value
+  const actionSeq = ++memberActionSeq
+  memberDeleteSeq = actionSeq
+  memberDeleteController?.abort()
+  const controller = new AbortController()
+  memberDeleteController = controller
+  setMemberLoading(deletingMemberIds, row.member_id, true)
+  try {
+    await adminAPI.proxies.deletePoolObservabilityMember(poolId, row.member_id, { signal: controller.signal })
+    if (memberDeleteSeq !== actionSeq || poolId !== proxyId.value || deletingMember.value?.member_id !== row.member_id) return
+    memberDeleteOpen.value = false
+    deletingMember.value = null
+    if (members.value.length === 1 && memberPage.page > 1) memberPage.page -= 1
+    await loadAll()
+    if (memberDeleteSeq === actionSeq && poolId === proxyId.value) {
+      appStore.showSuccess(t('admin.proxies.poolObservability.members.deleteSuccess'))
+    }
+  } catch (err: any) {
+    if (isCanceled(err) || memberDeleteSeq !== actionSeq || poolId !== proxyId.value) return
+    appStore.showError(actionErrorMessage(err, 'admin.proxies.poolObservability.members.deleteFailed'))
+  } finally {
+    if (memberDeleteSeq === actionSeq) {
+      if (memberDeleteController === controller) memberDeleteController = null
+      setMemberLoading(deletingMemberIds, row.member_id, false)
+    }
+  }
+}
 
 function normalizeMemberSorts(sorts: unknown): SortDescriptor[] {
   if (!Array.isArray(sorts)) return []
@@ -871,6 +1212,34 @@ function latencyLabel(value?: number | null): string {
   return typeof value === 'number' ? `${value}ms` : '-'
 }
 
+function memberLatencyError(member: ProxyPoolObservabilityMember): string {
+  return member.latency_status === 'failed' ? member.latency_message || '' : ''
+}
+
+function memberLatencyFailed(member: ProxyPoolObservabilityMember): boolean {
+  return member.latency_status === 'failed'
+}
+
+function copyMemberLatencyError(member: ProxyPoolObservabilityMember) {
+  void copyToClipboard(memberLatencyError(member))
+}
+
+function displayStatusReasonLabel(reason: string): string {
+  const knownReasons = new Set([
+    'member_disabled',
+    'rate_limited',
+    'network_or_probe_failure',
+    'probe_or_network_failure',
+    'cooldown',
+    'request_in_flight',
+    'healthy',
+  ])
+  if (knownReasons.has(reason)) {
+    return t(`admin.proxies.poolObservability.members.reasons.${reason}`)
+  }
+  return t('admin.proxies.poolObservability.members.reasons.unknown', { reason })
+}
+
 function memberLocationLabel(member: ProxyPoolObservabilityMember): string {
   const parts = [member.country, member.city].filter(Boolean)
   if (parts.length > 0) return parts.join(' · ')
@@ -885,6 +1254,14 @@ function statusLabel(status?: string): string {
   const key = status || 'available'
   return t(`admin.proxies.poolObservability.status.${key}`)
 }
+
+const knownEventTypes = new Set([
+  'rate_limit_switch',
+  'status_switch',
+  'network_switch',
+  'probe_failure',
+  'member_disabled',
+])
 
 function eventTypeLabel(eventType?: string): string {
   const key = eventType && knownEventTypes.has(eventType) ? eventType : 'unknown'
@@ -935,6 +1312,53 @@ function statusCodeClass(code: number): string {
   if (code >= 500) return 'badge-danger'
   if (code >= 400) return 'badge-warning'
   return 'badge-success'
+}
+
+function qualityOverallClass(status?: string): string {
+  if (status === 'healthy') return 'badge-success'
+  if (status === 'warn') return 'badge-warning'
+  return 'badge-danger'
+}
+
+function qualityOverallLabel(status?: string): string {
+  if (status === 'healthy') return t('admin.proxies.qualityStatusHealthy')
+  if (status === 'warn') return t('admin.proxies.qualityStatusWarn')
+  if (status === 'challenge') return t('admin.proxies.qualityStatusChallenge')
+  return t('admin.proxies.qualityStatusFail')
+}
+
+function qualityStatusClass(status: string): string {
+  if (status === 'pass') return 'badge-success'
+  if (status === 'warn') return 'badge-warning'
+  return 'badge-danger'
+}
+
+function qualityStatusLabel(status: string): string {
+  if (status === 'pass') return t('admin.proxies.qualityStatusPass')
+  if (status === 'warn') return t('admin.proxies.qualityStatusWarn')
+  if (status === 'challenge') return t('admin.proxies.qualityStatusChallenge')
+  return t('admin.proxies.qualityStatusFail')
+}
+
+function qualityTargetLabel(target: string): string {
+  switch (target) {
+    case 'base_connectivity':
+      return t('admin.proxies.qualityTargetBase')
+    case 'chatgpt_login':
+      return t('admin.proxies.qualityTargetChatGPTLogin')
+    case 'openai':
+      return 'OpenAI'
+    case 'anthropic':
+      return 'Anthropic'
+    case 'google':
+      return 'Google'
+    default:
+      return target
+  }
+}
+
+function formatQualityCheckedAt(timestamp: number): string {
+  return new Date(timestamp * 1000).toLocaleString()
 }
 
 function retryAfterLabel(log: ProxyPoolSwitchLogEntry): string {

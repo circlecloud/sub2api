@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 )
 
 const (
@@ -46,6 +48,10 @@ const (
 
 var DefaultProxyPoolSwitchStatusCodes = []int{429}
 
+var (
+	ErrNoProxyPoolMembersAvailable = errors.New("no proxy pool members available")
+	ErrProxyPoolMemberNotFound     = infraerrors.NotFound("PROXY_POOL_MEMBER_NOT_FOUND", "proxy pool member not found")
+)
 
 type ProxyPoolMember struct {
 	ID                  int64
@@ -92,6 +98,11 @@ type ProxyPoolMemberFailureInput struct {
 	Now             time.Time
 }
 
+type ProxyPoolMemberFailureResult struct {
+	ConsecutiveFailures int
+	DisabledUntil       time.Time
+}
+
 type ProxyPoolCandidateProbeQuery struct {
 	PoolID           int64
 	Now              time.Time
@@ -107,6 +118,15 @@ type ProxyPoolPersistedReadyQuery struct {
 	MemberIDs        []int64
 	ExcludeMemberIDs []int64
 	EntryTTLSeconds  int
+}
+
+type ProxyPoolAssignmentCandidateQuery struct {
+	ExistingMemberIDs  []int64
+	ExcludeMemberIDs   []int64
+	Limit              int
+	Minimum            int
+	AllowOnDemandProbe bool
+	ExistingOnly       bool
 }
 
 type ProxyPoolMemberProbeSuccessInput struct {
@@ -130,6 +150,13 @@ type ProxyPoolMemberSuccessInput struct {
 	Now      time.Time
 }
 
+type ProxyPoolMemberFailureRecorder interface {
+	RecordProxyPoolMemberFailure(ctx context.Context, input ProxyPoolMemberFailureInput) (ProxyPoolMemberFailureResult, error)
+}
+
+type ProxyPoolMemberAdminRepository interface {
+	SoftDeleteProxyPoolMember(ctx context.Context, poolID, memberID int64) error
+}
 
 type ProxyPoolMemberSuccessRecorder interface {
 	RecordProxyPoolMemberSuccess(ctx context.Context, input ProxyPoolMemberSuccessInput) error
@@ -255,6 +282,58 @@ func (s *ProxyPoolSelector) SwitchNext(poolID, accountID int64, targetHost strin
 	s.bumps[assignmentBumpKey(poolID, accountID)]++
 	s.bumps[exactKey]++
 	delete(s.assignments, assignmentKey)
+}
+
+func (s *ProxyPoolSelector) RemoveMember(poolID, memberID int64) {
+	if s == nil || poolID == 0 || memberID == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for key, assignment := range s.assignments {
+		if assignment.PoolID == poolID && assignment.MemberID == memberID {
+			delete(s.assignments, key)
+		}
+	}
+	for accountID, selections := range s.last {
+		filtered := selections[:0]
+		for _, selection := range selections {
+			if selection.PoolID != poolID || selection.MemberID != memberID {
+				filtered = append(filtered, selection)
+			}
+		}
+		if len(filtered) == 0 {
+			delete(s.last, accountID)
+		} else {
+			s.last[accountID] = filtered
+		}
+	}
+}
+
+func (s *ProxyPoolSelector) ClearPool(poolID int64) {
+	if s == nil || poolID == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for key, assignment := range s.assignments {
+		if assignment.PoolID == poolID {
+			delete(s.assignments, key)
+		}
+	}
+	for accountID, selections := range s.last {
+		filtered := selections[:0]
+		for _, selection := range selections {
+			if selection.PoolID != poolID {
+				filtered = append(filtered, selection)
+			}
+		}
+		if len(filtered) == 0 {
+			delete(s.last, accountID)
+		} else {
+			s.last[accountID] = filtered
+		}
+	}
 }
 
 func (s *ProxyPoolSelector) AssignmentSnapshot(poolID int64, now time.Time) []ProxyPoolAssignmentSnapshot {
@@ -502,6 +581,26 @@ func (s *ProxyPoolSelector) ConsumeLastSelectionForPool(accountID, poolID int64)
 
 func (s *ProxyPoolSelector) ConsumeLatestSelectionForPool(accountID, poolID int64) (memberID int64, ok bool) {
 	return s.consumeSelectionForPool(accountID, poolID, true)
+}
+
+func (s *ProxyPoolSelector) LatestSelectionForPool(accountID, poolID int64) (memberID int64, ok bool) {
+	if s == nil || accountID == 0 || poolID == 0 {
+		return 0, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	selections := unexpiredLastSelections(s.last[accountID], s.currentTime())
+	if len(selections) == 0 {
+		delete(s.last, accountID)
+		return 0, false
+	}
+	s.last[accountID] = selections
+	for i := len(selections) - 1; i >= 0; i-- {
+		if selections[i].PoolID == poolID {
+			return selections[i].MemberID, true
+		}
+	}
+	return 0, false
 }
 
 func (s *ProxyPoolSelector) consumeSelectionForPool(accountID, poolID int64, latest bool) (memberID int64, ok bool) {

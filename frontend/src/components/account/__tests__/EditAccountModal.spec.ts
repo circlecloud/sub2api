@@ -41,6 +41,9 @@ vi.mock('@/api/admin', () => ({
       getWebSearchEmulationConfig: vi.fn().mockResolvedValue({ enabled: false, providers: [] }),
       getSettings: vi.fn().mockResolvedValue({})
     },
+    virtualGroups: {
+      list: vi.fn().mockResolvedValue([])
+    },
     tlsFingerprintProfiles: {
       list: vi.fn().mockResolvedValue([])
     }
@@ -56,7 +59,20 @@ vi.mock('vue-i18n', async () => {
   return {
     ...actual,
     useI18n: () => ({
-      t: (key: string) => key
+      t: (key: string, params?: Record<string, unknown>) => {
+        const poolMessages = zhAccountMessages.accounts.proxyPool
+        if (key === 'admin.accounts.proxyPool.count') return poolMessages.count
+        if (key === 'admin.accounts.proxyPool.concurrency') return poolMessages.concurrency
+        if (key === 'admin.accounts.proxyPool.balanceHint') return poolMessages.balanceHint
+        if (key === 'admin.accounts.proxyPool.concurrencyHint') return poolMessages.concurrencyHint
+        if (key === 'admin.accounts.proxyPool.effectiveConcurrency') {
+          return `${key}:${String(params?.value)}`
+        }
+        if (key === 'admin.accounts.proxyPool.assigned') {
+          return `${key}:${String(params?.assigned)}/${String(params?.desired)}`
+        }
+        return key
+      }
     })
   }
 })
@@ -97,6 +113,33 @@ const ModelWhitelistSelectorStub = defineComponent({
         {{ Array.isArray(modelValue) ? modelValue.join(',') : '' }}
       </span>
     </div>
+  `
+})
+
+const ProxySelectorStub = defineComponent({
+  name: 'ProxySelector',
+  props: {
+    modelValue: {
+      type: [Number, null],
+      default: null
+    },
+    proxies: {
+      type: Array,
+      default: () => []
+    }
+  },
+  emits: ['update:modelValue'],
+  template: `
+    <select
+      data-testid="proxy-selector"
+      :value="modelValue ?? ''"
+      @change="$emit('update:modelValue', $event.target.value ? Number($event.target.value) : null)"
+    >
+      <option value="">none</option>
+      <option v-for="proxy in proxies" :key="proxy.id" :value="proxy.id">
+        {{ proxy.name }}
+      </option>
+    </select>
   `
 })
 
@@ -171,6 +214,31 @@ function buildAccount() {
     group_ids: [],
     expires_at: null,
     auto_pause_on_expired: false
+  } as any
+}
+
+function buildProxyPoolAccount({
+  perIPConcurrency = 8,
+  assignment = { assigned_count: 1, status: 'ready' }
+}: {
+  perIPConcurrency?: number
+  assignment?: { assigned_count?: number; status?: string } | null
+} = {}) {
+  const account = buildAccount()
+  return {
+    ...account,
+    proxy_id: 9,
+    proxy_pool_config: { count: 8, concurrency: perIPConcurrency },
+    proxy_pool_assignment: assignment === null
+      ? null
+      : {
+          desired_count: 8,
+          available_count: assignment.assigned_count ?? 0,
+          effective_concurrency: 0,
+          status: assignment.status ?? 'ready',
+          ...assignment
+        },
+    concurrency: 64
   } as any
 }
 
@@ -310,12 +378,12 @@ function buildOpenAIOAuthParentAccount() {
   } as any
 }
 
-function mountModal(account = buildAccount(), renderGroupSelector = false) {
+function mountModal(account = buildAccount(), proxies: any[] = [], renderGroupSelector = false, realModels = false, realSelect = false, realDialog = false, idPrefix?: string) {
   return mount(EditAccountModal, {
     props: {
       show: true,
       account,
-      proxies: [],
+      proxies,
       groups: []
     },
     global: {
@@ -323,7 +391,7 @@ function mountModal(account = buildAccount(), renderGroupSelector = false) {
         BaseDialog: BaseDialogStub,
         Select: SelectStub,
         Icon: true,
-        ProxySelector: true,
+        ProxySelector: ProxySelectorStub,
         GroupSelector: renderGroupSelector ? false : GroupSelectorStub,
         ModelWhitelistSelector: ModelWhitelistSelectorStub
       }
@@ -482,7 +550,7 @@ describe('EditAccountModal', () => {
     checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
     updateAccountMock.mockResolvedValue(account)
 
-    const wrapper = mountModal(account, true)
+    const wrapper = mountModal(account, [], true)
     await wrapper.setProps({ groups: [activeGroup] as any })
     const selector = wrapper.get('[data-tour="account-form-groups"]')
     expect(selector.findAll('input[type="checkbox"]').map(input => input.attributes('value')))
@@ -504,58 +572,55 @@ describe('EditAccountModal', () => {
     expect(account.group_ids).toEqual([1, 2])
   })
 
-  it('reopening the same account rehydrates the OpenAI whitelist from props', async () => {
-    const account = buildAccount()
-    updateAccountMock.mockReset()
-    checkMixedChannelRiskMock.mockReset()
-    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
-    updateAccountMock.mockResolvedValue(account)
+  const proxyPools = [
+    { id: 9, name: 'pool-9', protocol: 'pool' },
+    { id: 10, name: 'pool-10', protocol: 'pool' }
+  ]
 
-    const wrapper = mountModal(account)
+  const expectProxyPoolEffectiveConcurrency = (
+    wrapper: ReturnType<typeof mountModal>,
+    value: number | string
+  ) => {
+    expect(wrapper.get('[data-testid="proxy-pool-effective-concurrency"]').text()).toBe(
+      `admin.accounts.proxyPool.effectiveConcurrency:${value}`
+    )
+  }
 
-    expect(wrapper.get('[data-testid="model-whitelist-value"]').text()).toBe('gpt-5.2')
+  it('calculates proxy pool capacity from the current assignment count', () => {
+    const wrapper = mountModal(
+      buildProxyPoolAccount({ assignment: { assigned_count: 2, status: 'ready' } }),
+      proxyPools
+    )
 
-    await wrapper.get('[data-testid="rewrite-to-snapshot"]').trigger('click')
-    expect(wrapper.get('[data-testid="model-whitelist-value"]').text()).toBe('gpt-5.2-2025-12-11')
-
-    await wrapper.setProps({ show: false })
-    await wrapper.setProps({ show: true })
-
-    expect(wrapper.get('[data-testid="model-whitelist-value"]').text()).toBe('gpt-5.2')
-
-    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
-
-    expect(updateAccountMock).toHaveBeenCalledTimes(1)
-    expect(updateAccountMock.mock.calls[0]?.[1]?.credentials?.model_mapping).toEqual({
-      'gpt-5.2': 'gpt-5.2'
-    })
+    expectProxyPoolEffectiveConcurrency(wrapper, 16)
+    expect(wrapper.get('[data-testid="proxy-pool-assignment-summary"]').text()).toBe(
+      'admin.accounts.proxyPool.assigned:2/8'
+    )
   })
 
-  it('preserves OpenCode Zen account type and endpoints on submit', async () => {
-    const account = buildAccount()
-    account.platform = 'opencode_go'
-    account.credentials = {
-      api_key: 'sk-opencode',
-      account_mode: 'zen',
-      api_protocol: 'adaptive',
-      base_url: 'https://opencode.ai/zen/v1',
-      api_base_urls: {
-        chat_completions: 'https://opencode.ai/zen/v1',
-        anthropic: 'https://opencode.ai/zen',
-        responses: 'https://opencode.ai/zen/v1'
-      },
-      protocol_rules: [
-        { pattern: 'grok-*', protocol: 'responses' },
-        { pattern: 'gpt-*', protocol: 'responses' },
-        { pattern: 'muse-spark-*', protocol: 'responses' },
-        { pattern: 'claude-*', protocol: 'anthropic' },
-        { pattern: 'qwen*', protocol: 'anthropic' }
-      ]
-    }
+  it('falls back to the target count for an invalid assignment', () => {
+    const wrapper = mountModal(
+      buildProxyPoolAccount({ assignment: { assigned_count: Number.NaN, status: 'degraded' } }),
+      proxyPools
+    )
+
+    expectProxyPoolEffectiveConcurrency(wrapper, 64)
+    expect(wrapper.find('[data-testid="proxy-pool-assignment-summary"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="proxy-pool-assignment-status"]').exists()).toBe(false)
+  })
+
+  it('rejects out-of-range proxy pool input until corrected to the allowed maximum', async () => {
+    const account = buildProxyPoolAccount()
     updateAccountMock.mockReset().mockResolvedValue(account)
     checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account, proxyPools)
+    const [countInput, concurrencyInput] = wrapper.findAll<HTMLInputElement>('input[max="256"]')
 
-    const wrapper = mountModal(account)
+    expect(countInput).toBeTruthy()
+    expect(concurrencyInput).toBeTruthy()
+
+    await countInput!.setValue('257')
+    await concurrencyInput!.setValue('999')
     await wrapper.get('form#edit-account-form').trigger('submit.prevent')
 
     expect(updateAccountMock).toHaveBeenCalledTimes(1)

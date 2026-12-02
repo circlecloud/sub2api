@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
@@ -31,6 +32,51 @@ func NewProxyHandler(adminService service.AdminService, opts ...*service.ProxyPo
 	return h
 }
 
+type proxyPoolMemberGeoRequest struct {
+	MemberIDs []int64 `json:"member_ids"`
+}
+
+func normalizeProxyPoolMemberGeoRequestIDs(memberIDs []int64) ([]int64, error) {
+	seen := make(map[int64]struct{}, len(memberIDs))
+	out := make([]int64, 0, len(memberIDs))
+	for _, memberID := range memberIDs {
+		if memberID <= 0 {
+			return nil, infraerrors.BadRequest("INVALID_PROXY_POOL_MEMBER_IDS", "member_ids must be positive")
+		}
+		if _, exists := seen[memberID]; exists {
+			continue
+		}
+		seen[memberID] = struct{}{}
+		out = append(out, memberID)
+		if len(out) > service.MaxProxyPoolObservabilityPageSize {
+			return nil, infraerrors.BadRequest("TOO_MANY_PROXY_POOL_MEMBER_IDS", "member_ids must contain at most 200 unique IDs")
+		}
+	}
+	return out, nil
+}
+
+type proxyPoolRequestFields struct {
+	PoolLinks                           string                       `json:"pool_links"`
+	PoolStrategy                        string                       `json:"pool_strategy"`
+	PoolEngine                          string                       `json:"pool_engine"`
+	PoolHealthCheckURL                  string                       `json:"pool_health_check_url"`
+	PoolCheckIntervalSeconds            int                          `json:"pool_check_interval_seconds" binding:"omitempty,min=0"`
+	PoolFailThreshold                   int                          `json:"pool_fail_threshold" binding:"omitempty,min=0"`
+	PoolRecoverySeconds                 int                          `json:"pool_recovery_seconds" binding:"omitempty,min=0"`
+	PoolSwitchOnStatus                  bool                         `json:"pool_switch_on_status"`
+	PoolAutoDisableOnFailure            bool                         `json:"pool_auto_disable_on_failure"`
+	PoolSwitchStatusCodes               []int                        `json:"pool_switch_status_codes"`
+	PoolCandidateEnabled                *bool                        `json:"pool_candidate_enabled"`
+	PoolCandidateSize                   int                          `json:"pool_candidate_size" binding:"omitempty,min=0"`
+	PoolCandidateRefillBelow            int                          `json:"pool_candidate_refill_below" binding:"omitempty,min=0"`
+	PoolCandidateEntryTTLSeconds        int                          `json:"pool_candidate_entry_ttl_seconds" binding:"omitempty,min=0"`
+	PoolCandidateProbeIntervalSeconds   int                          `json:"pool_candidate_probe_interval_seconds" binding:"omitempty,min=0"`
+	PoolCandidateProbeTimeoutSeconds    int                          `json:"pool_candidate_probe_timeout_seconds" binding:"omitempty,min=0"`
+	PoolCandidateProbeConcurrency       int                          `json:"pool_candidate_probe_concurrency" binding:"omitempty,min=0"`
+	PoolCandidateFailureCooldownSeconds int                          `json:"pool_candidate_failure_cooldown_seconds" binding:"omitempty,min=0"`
+	PoolCandidateScanBatchSize          int                          `json:"pool_candidate_scan_batch_size" binding:"omitempty,min=0"`
+	PoolConfig                          *service.ProxyPoolJSONConfig `json:"pool_config"`
+}
 
 func (f *proxyPoolRequestFields) applyLegacySwitchOn429(raw json.RawMessage) {
 	var payload struct {
@@ -54,6 +100,26 @@ type CreateProxyRequest struct {
 	BackupProxyID  *int64 `json:"backup_proxy_id"`
 	ExpiryWarnDays int    `json:"expiry_warn_days" binding:"omitempty,min=0"`
 
+	PoolLinks                           string                       `json:"pool_links"`
+	PoolStrategy                        string                       `json:"pool_strategy"`
+	PoolEngine                          string                       `json:"pool_engine"`
+	PoolHealthCheckURL                  string                       `json:"pool_health_check_url"`
+	PoolCheckIntervalSeconds            int                          `json:"pool_check_interval_seconds" binding:"omitempty,min=0"`
+	PoolFailThreshold                   int                          `json:"pool_fail_threshold" binding:"omitempty,min=0"`
+	PoolRecoverySeconds                 int                          `json:"pool_recovery_seconds" binding:"omitempty,min=0"`
+	PoolSwitchOnStatus                  bool                         `json:"pool_switch_on_status"`
+	PoolAutoDisableOnFailure            bool                         `json:"pool_auto_disable_on_failure"`
+	PoolSwitchStatusCodes               []int                        `json:"pool_switch_status_codes"`
+	PoolCandidateEnabled                *bool                        `json:"pool_candidate_enabled"`
+	PoolCandidateSize                   int                          `json:"pool_candidate_size" binding:"omitempty,min=0"`
+	PoolCandidateRefillBelow            int                          `json:"pool_candidate_refill_below" binding:"omitempty,min=0"`
+	PoolCandidateEntryTTLSeconds        int                          `json:"pool_candidate_entry_ttl_seconds" binding:"omitempty,min=0"`
+	PoolCandidateProbeIntervalSeconds   int                          `json:"pool_candidate_probe_interval_seconds" binding:"omitempty,min=0"`
+	PoolCandidateProbeTimeoutSeconds    int                          `json:"pool_candidate_probe_timeout_seconds" binding:"omitempty,min=0"`
+	PoolCandidateProbeConcurrency       int                          `json:"pool_candidate_probe_concurrency" binding:"omitempty,min=0"`
+	PoolCandidateFailureCooldownSeconds int                          `json:"pool_candidate_failure_cooldown_seconds" binding:"omitempty,min=0"`
+	PoolCandidateScanBatchSize          int                          `json:"pool_candidate_scan_batch_size" binding:"omitempty,min=0"`
+	PoolConfig                          *service.ProxyPoolJSONConfig `json:"pool_config"`
 }
 
 func (r *CreateProxyRequest) UnmarshalJSON(data []byte) error {
@@ -83,6 +149,26 @@ type UpdateProxyRequest struct {
 	BackupProxyID  dto.NullableInt64Field `json:"backup_proxy_id"`
 	ExpiryWarnDays *int                   `json:"expiry_warn_days" binding:"omitempty,min=0"`
 
+	PoolLinks                           string                       `json:"pool_links"`
+	PoolStrategy                        string                       `json:"pool_strategy"`
+	PoolEngine                          string                       `json:"pool_engine"`
+	PoolHealthCheckURL                  string                       `json:"pool_health_check_url"`
+	PoolCheckIntervalSeconds            int                          `json:"pool_check_interval_seconds" binding:"omitempty,min=0"`
+	PoolFailThreshold                   int                          `json:"pool_fail_threshold" binding:"omitempty,min=0"`
+	PoolRecoverySeconds                 int                          `json:"pool_recovery_seconds" binding:"omitempty,min=0"`
+	PoolSwitchOnStatus                  bool                         `json:"pool_switch_on_status"`
+	PoolAutoDisableOnFailure            bool                         `json:"pool_auto_disable_on_failure"`
+	PoolSwitchStatusCodes               []int                        `json:"pool_switch_status_codes"`
+	PoolCandidateEnabled                *bool                        `json:"pool_candidate_enabled"`
+	PoolCandidateSize                   int                          `json:"pool_candidate_size" binding:"omitempty,min=0"`
+	PoolCandidateRefillBelow            int                          `json:"pool_candidate_refill_below" binding:"omitempty,min=0"`
+	PoolCandidateEntryTTLSeconds        int                          `json:"pool_candidate_entry_ttl_seconds" binding:"omitempty,min=0"`
+	PoolCandidateProbeIntervalSeconds   int                          `json:"pool_candidate_probe_interval_seconds" binding:"omitempty,min=0"`
+	PoolCandidateProbeTimeoutSeconds    int                          `json:"pool_candidate_probe_timeout_seconds" binding:"omitempty,min=0"`
+	PoolCandidateProbeConcurrency       int                          `json:"pool_candidate_probe_concurrency" binding:"omitempty,min=0"`
+	PoolCandidateFailureCooldownSeconds int                          `json:"pool_candidate_failure_cooldown_seconds" binding:"omitempty,min=0"`
+	PoolCandidateScanBatchSize          int                          `json:"pool_candidate_scan_batch_size" binding:"omitempty,min=0"`
+	PoolConfig                          *service.ProxyPoolJSONConfig `json:"pool_config"`
 }
 
 func (r *UpdateProxyRequest) UnmarshalJSON(data []byte) error {
@@ -291,6 +377,7 @@ func (h *ProxyHandler) Create(c *gin.Context) {
 			PoolCandidateProbeConcurrency:       req.PoolCandidateProbeConcurrency,
 			PoolCandidateFailureCooldownSeconds: req.PoolCandidateFailureCooldownSeconds,
 			PoolCandidateScanBatchSize:          req.PoolCandidateScanBatchSize,
+			PoolConfig:                          req.PoolConfig,
 		})
 		if err != nil {
 			return nil, err
@@ -360,6 +447,7 @@ func (h *ProxyHandler) Update(c *gin.Context) {
 		PoolCandidateProbeConcurrency:       req.PoolCandidateProbeConcurrency,
 		PoolCandidateFailureCooldownSeconds: req.PoolCandidateFailureCooldownSeconds,
 		PoolCandidateScanBatchSize:          req.PoolCandidateScanBatchSize,
+		PoolConfig:                          req.PoolConfig,
 	})
 	if err != nil {
 		response.ErrorFrom(c, err)
@@ -495,6 +583,36 @@ func (h *ProxyHandler) ListPoolObservabilityMembers(c *gin.Context) {
 	response.Success(c, members)
 }
 
+// GetPoolObservabilityMemberGeos handles batch reading cached member geo data.
+// POST /api/v1/admin/proxies/:id/pool-observability/member-geos
+func (h *ProxyHandler) GetPoolObservabilityMemberGeos(c *gin.Context) {
+	proxyID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		response.BadRequest(c, "Invalid proxy ID")
+		return
+	}
+	if h.poolObservability == nil {
+		response.InternalError(c, "proxy pool observability service unavailable")
+		return
+	}
+	var req proxyPoolMemberGeoRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, "Invalid request body")
+		return
+	}
+	memberIDs, err := normalizeProxyPoolMemberGeoRequestIDs(req.MemberIDs)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	geos, err := h.poolObservability.GetMemberGeos(c.Request.Context(), proxyID, memberIDs)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, geos)
+}
+
 // GetPoolObservabilityMemberDetail handles getting proxy pool member detail.
 // GET /api/v1/admin/proxies/:id/pool-observability/members/:member_id
 func (h *ProxyHandler) GetPoolObservabilityMemberDetail(c *gin.Context) {
@@ -513,6 +631,70 @@ func (h *ProxyHandler) GetPoolObservabilityMemberDetail(c *gin.Context) {
 		return
 	}
 	response.Success(c, detail)
+}
+
+func (h *ProxyHandler) TestPoolObservabilityMember(c *gin.Context) {
+	proxyID, memberID, ok := parseProxyPoolMemberParams(c)
+	if !ok {
+		return
+	}
+	if h.poolObservability == nil {
+		response.InternalError(c, "proxy pool observability service unavailable")
+		return
+	}
+	result, err := h.poolObservability.TestMember(c.Request.Context(), proxyID, memberID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, result)
+}
+
+func (h *ProxyHandler) CheckPoolObservabilityMemberQuality(c *gin.Context) {
+	proxyID, memberID, ok := parseProxyPoolMemberParams(c)
+	if !ok {
+		return
+	}
+	if h.poolObservability == nil {
+		response.InternalError(c, "proxy pool observability service unavailable")
+		return
+	}
+	result, err := h.poolObservability.CheckMemberQuality(c.Request.Context(), proxyID, memberID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, result)
+}
+
+func (h *ProxyHandler) DeletePoolObservabilityMember(c *gin.Context) {
+	proxyID, memberID, ok := parseProxyPoolMemberParams(c)
+	if !ok {
+		return
+	}
+	if h.poolObservability == nil {
+		response.InternalError(c, "proxy pool observability service unavailable")
+		return
+	}
+	if err := h.poolObservability.DeleteMember(c.Request.Context(), proxyID, memberID); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, gin.H{"message": "Proxy pool member deleted successfully"})
+}
+
+func parseProxyPoolMemberParams(c *gin.Context) (int64, int64, bool) {
+	proxyID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || proxyID <= 0 {
+		response.BadRequest(c, "Invalid proxy ID")
+		return 0, 0, false
+	}
+	memberID, err := strconv.ParseInt(c.Param("member_id"), 10, 64)
+	if err != nil || memberID <= 0 {
+		response.BadRequest(c, "Invalid proxy pool member ID")
+		return 0, 0, false
+	}
+	return proxyID, memberID, true
 }
 
 // GetPoolObservabilityLogs handles getting proxy pool switch logs.

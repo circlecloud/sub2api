@@ -67,6 +67,9 @@ func (s *helperConcurrencyCacheStub) GetAccountConcurrencyBatch(ctx context.Cont
 }
 
 func (s *helperConcurrencyCacheStub) IncrementAccountWaitCount(ctx context.Context, accountID int64, maxWait int) (bool, error) {
+	if s.accountWaitErr != nil {
+		return false, s.accountWaitErr
+	}
 	return true, nil
 }
 
@@ -277,6 +280,38 @@ func TestWaitForSlotWithPingTimeout_AccountAndUserAcquire(t *testing.T) {
 	})
 }
 
+func TestWaitForAccountSelectionPlan_RetriesUntilProxySlotAvailable(t *testing.T) {
+	cache := &helperConcurrencyCacheStub{accountSeq: []bool{true, true}}
+	concurrency := service.NewConcurrencyService(cache)
+	helper := NewConcurrencyHelper(concurrency, SSEPingFormatNone, 5*time.Millisecond)
+	c, _ := newHelperTestContext(http.MethodPost, "/v1/messages")
+	streamStarted := false
+	proxyAcquireCalls := 0
+	proxyReleaseCalls := 0
+	plan := &service.AccountWaitPlan{
+		AccountID:      101,
+		MaxConcurrency: 2,
+		Timeout:        time.Second,
+		Scope:          "proxy_ip",
+		AcquireProxySlot: func(context.Context) (bool, func(), error) {
+			proxyAcquireCalls++
+			if proxyAcquireCalls == 1 {
+				return false, nil, nil
+			}
+			return true, func() { proxyReleaseCalls++ }, nil
+		},
+	}
+
+	release, err := helper.waitForAccountSelectionPlan(c, plan, false, &streamStarted, true)
+	require.NoError(t, err)
+	require.NotNil(t, release)
+	require.Equal(t, 2, proxyAcquireCalls)
+	require.Equal(t, 1, cache.accountReleaseCalls, "account slot must be released when the proxy slot is unavailable")
+
+	release()
+	require.Equal(t, 2, cache.accountReleaseCalls)
+	require.Equal(t, 1, proxyReleaseCalls)
+}
 func TestAcquireUserSlotWithWait_ImmediateAcquireSkipsWaitQueue(t *testing.T) {
 	cache := &helperConcurrencyCacheStub{
 		userSeq: []bool{true},
@@ -492,6 +527,84 @@ func TestAcquireAccountSlotWithWaitTimeout_ImmediateAttemptBeforeBackoff(t *test
 	require.GreaterOrEqual(t, cache.accountAcquireCalls, 1)
 }
 
+
+func TestConcurrencyHelper_AcquireAccountSelectionPlanWithQueue_UsesEffectiveMaxWaitingAndReleasesCounter(t *testing.T) {
+	cache := &helperConcurrencyCacheStub{accountSeq: []bool{false, true}}
+	helper := NewConcurrencyHelper(service.NewConcurrencyService(cache), SSEPingFormatNone, 5*time.Millisecond)
+	c, _ := newHelperTestContext(http.MethodPost, "/v1/responses")
+	streamStarted := false
+	plan := &service.AccountWaitPlan{
+		AccountID:      606,
+		MaxConcurrency: 3,
+		Timeout:        time.Second,
+	}
+
+	release, err := helper.AcquireAccountSelectionPlanWithQueue(c, plan, false, &streamStarted, true)
+	require.NoError(t, err)
+	require.NotNil(t, release)
+	require.Equal(t, []int{3}, cache.accountWaitMaxWaits, "unset MaxWaiting must fall back to account concurrency")
+	require.Equal(t, 1, cache.accountWaitIncrements)
+	require.Equal(t, 1, cache.accountWaitDecrements)
+	require.Zero(t, cache.accountWaitCount)
+
+	release()
+	require.Equal(t, 1, cache.accountReleaseCalls)
+}
+
+func TestConcurrencyHelper_AcquireAccountSelectionPlanWithQueue_FailOpenIncrementDoesNotDecrementPhantomCounter(t *testing.T) {
+	cache := &helperConcurrencyCacheStub{
+		accountSeq:     []bool{false, true},
+		accountWaitErr: errors.New("redis unavailable"),
+	}
+	helper := NewConcurrencyHelper(service.NewConcurrencyService(cache), SSEPingFormatNone, 5*time.Millisecond)
+	c, _ := newHelperTestContext(http.MethodPost, "/v1/responses")
+	streamStarted := false
+	plan := &service.AccountWaitPlan{
+		AccountID:      608,
+		MaxConcurrency: 1,
+		MaxWaiting:     1,
+		Timeout:        time.Second,
+	}
+
+	release, err := helper.AcquireAccountSelectionPlanWithQueue(c, plan, false, &streamStarted, true)
+	require.NoError(t, err)
+	require.NotNil(t, release)
+	require.Equal(t, 1, cache.accountWaitIncrements)
+	require.Equal(t, 0, cache.accountWaitDecrements, "failed increments must not be compensated with a decrement")
+	require.Zero(t, cache.accountWaitCount)
+
+	release()
+	require.Equal(t, 1, cache.accountReleaseCalls)
+}
+
+func TestWaitForAccountSelectionPlan_ZeroTimeoutUsesDefaultUntilParentCancellation(t *testing.T) {
+	cache := &helperConcurrencyCacheStub{accountSeq: []bool{false}}
+	helper := NewConcurrencyHelper(service.NewConcurrencyService(cache), SSEPingFormatNone, 5*time.Millisecond)
+	c, _ := newHelperTestContext(http.MethodPost, "/v1/responses")
+	ctx, cancel := context.WithCancel(c.Request.Context())
+	c.Request = c.Request.WithContext(ctx)
+	streamStarted := false
+	result := make(chan error, 1)
+
+	go func() {
+		release, err := helper.waitForAccountSelectionPlan(c, &service.AccountWaitPlan{
+			AccountID:      609,
+			MaxConcurrency: 1,
+		}, false, &streamStarted, false)
+		if release != nil {
+			release()
+		}
+		result <- err
+	}()
+
+	select {
+	case err := <-result:
+		t.Fatalf("zero plan timeout must use the default wait duration, returned early: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	cancel()
+	require.ErrorIs(t, <-result, context.Canceled)
+}
 type helperConcurrencyCacheStubWithError struct {
 	helperConcurrencyCacheStub
 	err error

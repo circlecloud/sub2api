@@ -319,13 +319,12 @@ func (h *GatewayHandler) acquireWebSearchAccountSlot(
 		}
 	}
 	streamStarted := false
-	slotRelease, err := h.concurrencyHelper.AcquireAccountSlotWithWaitTimeout(
+	slotRelease, err := h.concurrencyHelper.waitForAccountSelectionPlan(
 		c,
-		account.ID,
-		selected.WaitPlan.MaxConcurrency,
-		selected.WaitPlan.Timeout,
+		selected.WaitPlan,
 		false,
 		&streamStarted,
+		true,
 	)
 	releaseWait()
 	if err != nil {

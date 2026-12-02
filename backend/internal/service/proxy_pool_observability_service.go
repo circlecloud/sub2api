@@ -2,13 +2,17 @@ package service
 
 import (
 	"context"
+	"log/slog"
 	"net"
 	"net/url"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"go.uber.org/zap"
 )
 
 const (
@@ -37,12 +41,46 @@ type ProxyPoolMemberCounts struct {
 	Inactive  int64
 }
 
+type ProxyPoolMemberPageQuery struct {
+	PoolID                 int64
+	Now                    time.Time
+	Page                   int
+	PageSize               int
+	Status                 string
+	Search                 string
+	SortBy                 string
+	SortOrder              string
+	MemberIDs              []int64
+	ExcludeMemberIDs       []int64
+	RuntimeSortMemberIDs   []int64
+	RuntimeSortValues      []int64
+	RuntimeStatusMemberIDs []int64
+}
 
 type ProxyPoolMemberObservabilityRepository interface {
 	CountMembersByProxyID(ctx context.Context, poolID int64, now time.Time) (ProxyPoolMemberCounts, error)
 	ListMembersByProxyIDPage(ctx context.Context, input ProxyPoolMemberPageQuery) ([]ProxyPoolMember, int64, error)
 }
 
+type ProxyPoolMemberQualityCache interface {
+	SetMemberQuality(context.Context, int64, int64, *ProxyQualityCheckResult, time.Duration) error
+	GetMemberQualities(context.Context, int64, []int64) (map[int64]ProxyQualityCheckResult, error)
+	DeleteMemberQuality(context.Context, int64, int64) error
+}
+
+type ProxyPoolObservabilityService struct {
+	proxyRepo                ProxyRepository
+	memberRepo               ProxyPoolMemberRepository
+	observabilityRepo        ProxyPoolMemberObservabilityRepository
+	resolver                 *ProxyResolver
+	memberGeoCache           ProxyPoolMemberGeoCache
+	memberQualityCache       ProxyPoolMemberQualityCache
+	memberObservabilityCache ProxyPoolMemberObservabilityCache
+	selectionStore           ProxyPoolSelectionStore
+	selectionReadLastLog     atomic.Int64
+	proxyProber              ProxyExitInfoProber
+	now                      func() time.Time
+}
 
 type ProxyPoolObservabilitySnapshot struct {
 	GeneratedAt time.Time                      `json:"generated_at"`
@@ -151,7 +189,60 @@ type ProxyPoolObservabilityLogPage struct {
 	Limit    int                       `json:"limit"`
 }
 
+type ProxyPoolObservabilityMemberDetail struct {
+	Member  ProxyPoolObservabilityMember  `json:"member"`
+	Logs    ProxyPoolObservabilityLogPage `json:"logs"`
+	Quality *ProxyQualityCheckResult      `json:"quality,omitempty"`
+}
 
+func NewProxyPoolObservabilityService(proxyRepo ProxyRepository, memberRepo ProxyPoolMemberRepository, resolver *ProxyResolver) *ProxyPoolObservabilityService {
+	return newProxyPoolObservabilityService(proxyRepo, memberRepo, resolver, nil, nil, nil)
+}
+
+func ProvideProxyPoolObservabilityService(proxyRepo ProxyRepository, memberRepo ProxyPoolMemberRepository, resolver *ProxyResolver, proxyProber ProxyExitInfoProber, qualityCache ProxyPoolMemberQualityCache, observabilityCache ProxyPoolMemberObservabilityCache) *ProxyPoolObservabilityService {
+	return newProxyPoolObservabilityService(proxyRepo, memberRepo, resolver, proxyProber, qualityCache, observabilityCache)
+}
+
+func newProxyPoolObservabilityService(proxyRepo ProxyRepository, memberRepo ProxyPoolMemberRepository, resolver *ProxyResolver, proxyProber ProxyExitInfoProber, qualityCache ProxyPoolMemberQualityCache, observabilityCaches ...ProxyPoolMemberObservabilityCache) *ProxyPoolObservabilityService {
+	obsRepo, _ := memberRepo.(ProxyPoolMemberObservabilityRepository)
+	var memberGeoCache ProxyPoolMemberGeoCache
+	var selectionStore ProxyPoolSelectionStore
+	if resolver != nil {
+		memberGeoCache = resolver.memberGeoCache
+		selectionStore = resolver.selectionStore
+	}
+	var observabilityCache ProxyPoolMemberObservabilityCache
+	if len(observabilityCaches) > 0 {
+		observabilityCache = observabilityCaches[0]
+	}
+	if resolver != nil && resolver.observabilityCache != nil {
+		observabilityCache = resolver.observabilityCache
+	}
+	return &ProxyPoolObservabilityService{
+		proxyRepo: proxyRepo, memberRepo: memberRepo, observabilityRepo: obsRepo, resolver: resolver,
+		memberGeoCache: memberGeoCache, memberQualityCache: qualityCache, memberObservabilityCache: observabilityCache,
+		selectionStore: selectionStore, proxyProber: proxyProber, now: time.Now,
+	}
+}
+
+func (s *ProxyPoolObservabilityService) WithMemberGeoCache(cache ProxyPoolMemberGeoCache) *ProxyPoolObservabilityService {
+	if s == nil {
+		return nil
+	}
+	s.memberGeoCache = cache
+	return s
+}
+
+func (s *ProxyPoolObservabilityService) setMemberConnectivityState(ctx context.Context, poolID, memberID int64, state ProxyPoolMemberConnectivityState) {
+	if s == nil || s.memberObservabilityCache == nil || poolID <= 0 || memberID <= 0 {
+		return
+	}
+	cacheCtx, cancel := proxyPoolMemberObservabilityDetachedContext(ctx)
+	defer cancel()
+	if err := s.memberObservabilityCache.SetMemberConnectivityState(cacheCtx, poolID, memberID, state, DefaultProxyPoolMemberConnectivityTTL); err != nil {
+		slog.Warn("proxy pool member observability cache write failed", "pool_id", poolID, "member_id", memberID, "error", err)
+	}
+}
 
 func (s *ProxyPoolObservabilityService) GetSnapshot(ctx context.Context, poolID int64) (*ProxyPoolObservabilitySnapshot, error) {
 	proxy, err := s.requirePoolProxy(ctx, poolID)
@@ -221,6 +312,185 @@ func (s *ProxyPoolObservabilityService) countMembersPage(ctx context.Context, qu
 	return total, err
 }
 
+func (s *ProxyPoolObservabilityService) ListMembers(ctx context.Context, input ProxyPoolObservabilityMemberQuery) (*ProxyPoolObservabilityMemberPage, error) {
+	if _, err := s.requirePoolProxy(ctx, input.PoolID); err != nil {
+		return nil, err
+	}
+	if s.observabilityRepo == nil {
+		return nil, infraerrors.InternalServer("PROXY_POOL_OBSERVABILITY_REPOSITORY_UNAVAILABLE", "proxy pool observability repository unavailable")
+	}
+	page := normalizeProxyPoolObservabilityPage(input.Page)
+	pageSize := normalizeProxyPoolObservabilityPageSize(input.PageSize)
+	status := normalizeProxyPoolObservabilityStatus(input.Status)
+	search := strings.TrimSpace(input.Search)
+	if len(search) > 100 {
+		search = search[:100]
+	}
+	now := s.currentTime()
+	telemetry := s.telemetry()
+	runtime := s.runtimeSnapshot(ctx, input.PoolID)
+	assignments := s.assignmentSnapshot(input.PoolID, now)
+	recentSwitchCounts := proxyPoolObservabilityRecentSwitchCounts(telemetry.Logs(input.PoolID, MaxProxyPoolSwitchLogQueryLimit))
+	query := ProxyPoolMemberPageQuery{PoolID: input.PoolID, Now: now, Page: page, PageSize: pageSize, Status: status, Search: search, SortBy: input.SortBy, SortOrder: input.SortOrder, MemberIDs: input.MemberIDs}
+	query.RuntimeSortMemberIDs, query.RuntimeSortValues = proxyPoolObservabilityRuntimeSortValues(runtime, strings.ToLower(strings.TrimSpace(input.SortBy)))
+	switch status {
+	case ProxyPoolObservabilityStatusRateLimited:
+		query.RuntimeStatusMemberIDs = proxyPoolObservabilityRuntimeStatusMemberIDs(runtime, status, now)
+	case ProxyPoolObservabilityStatusInUse:
+		query.MemberIDs = intersectProxyPoolObservabilityMemberIDs(input.MemberIDs, proxyPoolObservabilityRuntimeStatusMemberIDs(runtime, status, now))
+		if len(query.MemberIDs) == 0 {
+			return &ProxyPoolObservabilityMemberPage{Data: []ProxyPoolObservabilityMember{}, Total: 0, Page: page, PageSize: pageSize}, nil
+		}
+	case ProxyPoolObservabilityStatusUnreachable:
+		query.RuntimeStatusMemberIDs = proxyPoolObservabilityRuntimeStatusMemberIDs(runtime, status, now)
+		query.ExcludeMemberIDs = proxyPoolObservabilityRuntimeNonUnreachablePriorityMemberIDs(runtime, now)
+	case ProxyPoolObservabilityStatusEnabled:
+		query.ExcludeMemberIDs = proxyPoolObservabilityRuntimePriorityMemberIDs(runtime, now)
+	}
+	members, total, err := s.observabilityRepo.ListMembersByProxyIDPage(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	qualities := make(map[int64]ProxyQualityCheckResult)
+	connectivityStates := make(map[int64]ProxyPoolMemberConnectivityState)
+	upstreamStates := make(map[int64]ProxyPoolMemberUpstreamState)
+	memberIDs := make([]int64, 0, len(members))
+	for _, member := range members {
+		memberIDs = append(memberIDs, member.ID)
+	}
+	if s.memberQualityCache != nil && len(memberIDs) > 0 {
+		if cached, cacheErr := s.memberQualityCache.GetMemberQualities(ctx, input.PoolID, memberIDs); cacheErr == nil {
+			qualities = cached
+		}
+	}
+	if s.memberObservabilityCache != nil && len(memberIDs) > 0 {
+		cacheCtx, cancel := proxyPoolMemberObservabilityContext(ctx)
+		cached, cacheErr := s.memberObservabilityCache.GetMemberConnectivityStates(cacheCtx, input.PoolID, memberIDs)
+		cancel()
+		if cacheErr == nil {
+			connectivityStates = cached
+		} else {
+			slog.Warn("proxy pool member connectivity cache read failed", "pool_id", input.PoolID, "error", cacheErr)
+		}
+		cacheCtx, cancel = proxyPoolMemberObservabilityContext(ctx)
+		cachedUpstream, cacheErr := s.memberObservabilityCache.GetMemberUpstreamStates(cacheCtx, input.PoolID, memberIDs)
+		cancel()
+		if cacheErr == nil {
+			upstreamStates = cachedUpstream
+		} else {
+			slog.Warn("proxy pool member upstream cache read failed", "pool_id", input.PoolID, "error", cacheErr)
+		}
+	}
+	data := make([]ProxyPoolObservabilityMember, 0, len(members))
+	for _, member := range members {
+		state := runtime[member.ID]
+		connectivity, hasConnectivity := connectivityStates[member.ID]
+		upstream, hasUpstream := upstreamStates[member.ID]
+		item := proxyPoolObservabilityMemberFromService(member, state, now, proxyPoolMemberCachedObservability{
+			connectivity: connectivity, hasConnectivity: hasConnectivity, upstream: upstream, hasUpstream: hasUpstream,
+		})
+		proxyPoolObservabilityApplyRuntimeEnhancements(&item, assignments[member.ID], recentSwitchCounts[member.ID])
+		if quality, ok := qualities[member.ID]; ok {
+			proxyPoolObservabilityApplyQuality(&item, quality)
+		}
+		data = append(data, item)
+	}
+	return &ProxyPoolObservabilityMemberPage{Data: data, Total: total, Page: page, PageSize: pageSize}, nil
+}
+
+func (s *ProxyPoolObservabilityService) GetMemberGeos(ctx context.Context, poolID int64, memberIDs []int64) ([]ProxyPoolMemberGeo, error) {
+	if _, err := s.requirePoolProxy(ctx, poolID); err != nil {
+		return nil, err
+	}
+	normalizedIDs, err := normalizeProxyPoolMemberGeoIDs(memberIDs)
+	if err != nil {
+		return nil, err
+	}
+	if len(normalizedIDs) == 0 || s == nil || s.memberGeoCache == nil {
+		return []ProxyPoolMemberGeo{}, nil
+	}
+	if s.observabilityRepo == nil {
+		return nil, infraerrors.InternalServer("PROXY_POOL_OBSERVABILITY_REPOSITORY_UNAVAILABLE", "proxy pool observability repository unavailable")
+	}
+	members, _, err := s.observabilityRepo.ListMembersByProxyIDPage(ctx, ProxyPoolMemberPageQuery{
+		PoolID:    poolID,
+		Now:       s.currentTime(),
+		Page:      1,
+		PageSize:  len(normalizedIDs),
+		Status:    ProxyPoolObservabilityStatusAll,
+		MemberIDs: normalizedIDs,
+	})
+	if err != nil {
+		return nil, err
+	}
+	validSet := make(map[int64]struct{}, len(members))
+	for _, member := range members {
+		validSet[member.ID] = struct{}{}
+	}
+	validIDs := make([]int64, 0, len(members))
+	for _, memberID := range normalizedIDs {
+		if _, ok := validSet[memberID]; ok {
+			validIDs = append(validIDs, memberID)
+		}
+	}
+	if len(validIDs) == 0 {
+		return []ProxyPoolMemberGeo{}, nil
+	}
+	geos, err := s.memberGeoCache.GetMemberGeos(ctx, poolID, validIDs)
+	if err != nil {
+		return []ProxyPoolMemberGeo{}, nil
+	}
+	out := make([]ProxyPoolMemberGeo, 0, len(geos))
+	for _, memberID := range validIDs {
+		if geo, ok := geos[memberID]; ok {
+			geo.MemberID = memberID
+			out = append(out, geo)
+		}
+	}
+	return out, nil
+}
+
+func intersectProxyPoolObservabilityMemberIDs(requested, runtime []int64) []int64 {
+	if len(requested) == 0 {
+		return append([]int64(nil), runtime...)
+	}
+	allowed := make(map[int64]struct{}, len(runtime))
+	for _, memberID := range runtime {
+		allowed[memberID] = struct{}{}
+	}
+	seen := make(map[int64]struct{}, len(requested))
+	out := make([]int64, 0, len(requested))
+	for _, memberID := range requested {
+		if _, ok := allowed[memberID]; !ok {
+			continue
+		}
+		if _, exists := seen[memberID]; exists {
+			continue
+		}
+		seen[memberID] = struct{}{}
+		out = append(out, memberID)
+	}
+	return out
+}
+
+func normalizeProxyPoolMemberGeoIDs(memberIDs []int64) ([]int64, error) {
+	seen := make(map[int64]struct{}, len(memberIDs))
+	out := make([]int64, 0, len(memberIDs))
+	for _, memberID := range memberIDs {
+		if memberID <= 0 {
+			return nil, infraerrors.BadRequest("INVALID_PROXY_POOL_MEMBER_IDS", "member_ids must be positive")
+		}
+		if _, exists := seen[memberID]; exists {
+			continue
+		}
+		seen[memberID] = struct{}{}
+		out = append(out, memberID)
+		if len(out) > MaxProxyPoolObservabilityPageSize {
+			return nil, infraerrors.BadRequest("TOO_MANY_PROXY_POOL_MEMBER_IDS", "member_ids must contain at most 200 unique IDs")
+		}
+	}
+	return out, nil
+}
 
 func (s *ProxyPoolObservabilityService) GetMemberDetail(ctx context.Context, poolID, memberID int64, limit int) (*ProxyPoolObservabilityMemberDetail, error) {
 	if memberID <= 0 {
@@ -249,6 +519,116 @@ func (s *ProxyPoolObservabilityService) GetMemberDetail(ctx context.Context, poo
 		}
 	}
 	return detail, nil
+}
+
+func (s *ProxyPoolObservabilityService) TestMember(ctx context.Context, poolID, memberID int64) (*ProxyTestResult, error) {
+	member, err := s.requirePoolMember(ctx, poolID, memberID)
+	if err != nil {
+		return nil, err
+	}
+	if s.proxyProber == nil {
+		return nil, infraerrors.InternalServer("PROXY_PROBER_UNAVAILABLE", "proxy probe service unavailable")
+	}
+	exitInfo, latencyMs, probeErr := s.proxyProber.ProbeProxy(ctx, member.NormalizedURL)
+	checkedAt := s.currentTime()
+	if probeErr != nil {
+		s.setMemberConnectivityState(ctx, poolID, memberID, ProxyPoolMemberConnectivityState{
+			Status: ProxyPoolMemberConnectivityUnreachable, Error: probeErr.Error(), CheckedAt: checkedAt,
+		})
+		return &ProxyTestResult{Success: false, Message: probeErr.Error(), LatencyMs: latencyMs}, nil
+	}
+	s.setMemberConnectivityState(ctx, poolID, memberID, ProxyPoolMemberConnectivityState{
+		Status: ProxyPoolMemberConnectivityReachable, LatencyMs: int(latencyMs), CheckedAt: checkedAt,
+	})
+	result := &ProxyTestResult{Success: true, Message: "Proxy is accessible", LatencyMs: latencyMs}
+	if exitInfo != nil {
+		result.IPAddress = exitInfo.IP
+		result.City = exitInfo.City
+		result.Region = exitInfo.Region
+		result.Country = exitInfo.Country
+		result.CountryCode = exitInfo.CountryCode
+	}
+	return result, nil
+}
+
+func (s *ProxyPoolObservabilityService) CheckMemberQuality(ctx context.Context, poolID, memberID int64) (*ProxyQualityCheckResult, error) {
+	member, err := s.requirePoolMember(ctx, poolID, memberID)
+	if err != nil {
+		return nil, err
+	}
+	result, _ := runProxyQualityCheck(ctx, poolID, member.NormalizedURL, s.proxyProber)
+	checkedAt := s.currentTime()
+	for _, item := range result.Items {
+		if item.Target != "base_connectivity" {
+			continue
+		}
+		if item.Status == "pass" {
+			s.setMemberConnectivityState(ctx, poolID, memberID, ProxyPoolMemberConnectivityState{
+				Status: ProxyPoolMemberConnectivityReachable, LatencyMs: int(item.LatencyMs), CheckedAt: checkedAt,
+			})
+		} else {
+			s.setMemberConnectivityState(ctx, poolID, memberID, ProxyPoolMemberConnectivityState{
+				Status: ProxyPoolMemberConnectivityUnreachable, Error: item.Message, CheckedAt: checkedAt,
+			})
+		}
+		break
+	}
+	if s.memberQualityCache != nil {
+		_ = s.memberQualityCache.SetMemberQuality(ctx, poolID, memberID, result, DefaultProxyPoolMemberQualityTTL)
+	}
+	return result, nil
+}
+
+func (s *ProxyPoolObservabilityService) DeleteMember(ctx context.Context, poolID, memberID int64) error {
+	if _, err := s.requirePoolMember(ctx, poolID, memberID); err != nil {
+		return err
+	}
+	adminRepo, ok := s.memberRepo.(ProxyPoolMemberAdminRepository)
+	if !ok {
+		return infraerrors.InternalServer("PROXY_POOL_MEMBER_REPOSITORY_UNAVAILABLE", "proxy pool member repository unavailable")
+	}
+	if s.resolver != nil {
+		// Mark the candidate removed before the database write so an in-flight
+		// probe cannot persist success/failure after the soft delete commits.
+		s.resolver.MarkProxyPoolMemberRemoved(poolID, memberID)
+	}
+	if err := adminRepo.SoftDeleteProxyPoolMember(ctx, poolID, memberID); err != nil {
+		if s.resolver != nil {
+			s.resolver.RestoreProxyPoolMember(poolID, memberID)
+		}
+		return err
+	}
+	if s.resolver != nil {
+		s.resolver.finalizeProxyPoolMemberRemoval(ctx, poolID, memberID)
+	}
+	if s.memberQualityCache != nil {
+		_ = s.memberQualityCache.DeleteMemberQuality(ctx, poolID, memberID)
+	}
+	deleteProxyPoolMemberObservabilityStates(ctx, s.memberObservabilityCache, poolID, []int64{memberID})
+	return nil
+}
+
+func (s *ProxyPoolObservabilityService) requirePoolMember(ctx context.Context, poolID, memberID int64) (*ProxyPoolMember, error) {
+	if memberID <= 0 {
+		return nil, infraerrors.BadRequest("INVALID_PROXY_POOL_MEMBER_ID", "invalid proxy pool member id")
+	}
+	if _, err := s.requirePoolProxy(ctx, poolID); err != nil {
+		return nil, err
+	}
+	if s.observabilityRepo == nil {
+		return nil, infraerrors.InternalServer("PROXY_POOL_OBSERVABILITY_REPOSITORY_UNAVAILABLE", "proxy pool observability repository unavailable")
+	}
+	members, _, err := s.observabilityRepo.ListMembersByProxyIDPage(ctx, ProxyPoolMemberPageQuery{
+		PoolID: poolID, Now: s.currentTime(), Page: 1, PageSize: 1, Status: ProxyPoolObservabilityStatusAll, MemberIDs: []int64{memberID},
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(members) == 0 {
+		return nil, ErrProxyPoolMemberNotFound
+	}
+	member := members[0]
+	return &member, nil
 }
 
 func (s *ProxyPoolObservabilityService) ListLogs(ctx context.Context, poolID int64, limit int) (*ProxyPoolObservabilityLogPage, error) {
@@ -288,6 +668,73 @@ func (s *ProxyPoolObservabilityService) telemetry() *ProxyPoolTelemetry {
 		return s.resolver.Telemetry()
 	}
 	return NewProxyPoolTelemetry(DefaultProxyPoolSwitchLogCapacity)
+}
+
+func (s *ProxyPoolObservabilityService) runtimeSnapshot(ctx context.Context, poolID int64) map[int64]ProxyPoolMemberRuntimeState {
+	runtime := s.telemetry().RuntimeSnapshot()[poolID]
+	if runtime == nil {
+		runtime = make(map[int64]ProxyPoolMemberRuntimeState)
+	}
+	selectionCutoff := s.currentTime().Add(-DefaultProxyPoolSelectionTTL)
+	for memberID, state := range runtime {
+		if !state.LastSelectedAt.IsZero() && !state.LastSelectedAt.After(selectionCutoff) {
+			clearProxyPoolSelectionRuntime(&state)
+			runtime[memberID] = state
+		}
+	}
+	if s == nil || s.selectionStore == nil || poolID <= 0 {
+		return runtime
+	}
+
+	readCtx, cancel := proxyPoolSelectionContext(ctx)
+	selections, err := s.selectionStore.ListSelections(readCtx, poolID)
+	cancel()
+	if err != nil {
+		s.logSelectionReadFailure(poolID, err)
+		return runtime
+	}
+	for memberID, selection := range selections {
+		if selection.LastSelectedAt.IsZero() || !selection.LastSelectedAt.After(selectionCutoff) {
+			continue
+		}
+		state := runtime[memberID]
+		if selection.TotalSelections > state.TotalSelections {
+			state.TotalSelections = selection.TotalSelections
+		}
+		if selection.LastSelectedAt.After(state.LastSelectedAt) {
+			state.LastSelectedAt = selection.LastSelectedAt
+			state.LastTargetURL = selection.LastTargetURL
+			state.LastTargetHost = selection.LastTargetHost
+		}
+		runtime[memberID] = state
+	}
+	return runtime
+}
+
+func clearProxyPoolSelectionRuntime(state *ProxyPoolMemberRuntimeState) {
+	state.TotalSelections = 0
+	state.LastSelectedAt = time.Time{}
+	state.LastTargetURL = ""
+	state.LastTargetHost = ""
+}
+
+func (s *ProxyPoolObservabilityService) logSelectionReadFailure(poolID int64, err error) {
+	if s == nil || err == nil {
+		return
+	}
+	now := time.Now().UnixNano()
+	last := s.selectionReadLastLog.Load()
+	if last != 0 && now-last < int64(proxyPoolSelectionLogInterval) {
+		return
+	}
+	if !s.selectionReadLastLog.CompareAndSwap(last, now) {
+		return
+	}
+	logger.L().Named("service.proxy_pool").Warn("读取代理池最近选择数据失败，已降级本地数据",
+		zap.String("component", "service.proxy_pool"),
+		zap.Int64("pool_id", poolID),
+		zap.Error(err),
+	)
 }
 
 func (s *ProxyPoolObservabilityService) currentTime() time.Time {
@@ -407,6 +854,72 @@ func proxyPoolObservabilityRuntimeSortValues(runtime map[int64]ProxyPoolMemberRu
 	return ids, values
 }
 
+type proxyPoolMemberCachedObservability struct {
+	connectivity    ProxyPoolMemberConnectivityState
+	hasConnectivity bool
+	upstream        ProxyPoolMemberUpstreamState
+	hasUpstream     bool
+}
+
+func proxyPoolObservabilityMemberFromService(member ProxyPoolMember, state ProxyPoolMemberRuntimeState, now time.Time, cachedStates ...proxyPoolMemberCachedObservability) ProxyPoolObservabilityMember {
+	cached := proxyPoolMemberCachedObservability{}
+	if len(cachedStates) > 0 {
+		cached = cachedStates[0]
+	}
+	connectivity := cached.connectivity
+	hasConnectivity := cached.hasConnectivity
+	upstream := cached.upstream
+	hasUpstream := cached.hasUpstream
+	status, reason := proxyPoolObservabilityMemberDisplayStatus(member, state, now, cached)
+	item := ProxyPoolObservabilityMember{
+		MemberID: member.ID, ProxyID: member.ProxyID, Name: member.Name, RawURL: member.RawURL, NormalizedURL: member.NormalizedURL, DisplayAddress: proxyPoolObservabilityDisplayAddress(member), Scheme: member.Scheme,
+		MemberStatus: member.Status, Enabled: member.Enabled, Weight: member.Weight, Priority: member.Priority, SortOrder: member.SortOrder,
+		SuccessCount: member.SuccessCount, FailureCount: member.FailureCount, ConsecutiveFailures: member.ConsecutiveFailures,
+		ObservabilityStatus: status, StatusLabel: proxyPoolObservabilityStatusLabel(status, member, state, now, upstream, hasUpstream), CurrentStateLabel: proxyPoolObservabilityCurrentStateLabel(state), DisplayStatus: status, DisplayStatusReason: reason, InUse: state.InUse, TotalSelections: state.TotalSelections, LastSelectedAt: state.LastSelectedAt,
+		LastTargetURL: state.LastTargetURL, LastTargetHost: state.LastTargetHost, LastRetryAfterRaw: state.LastRetryAfterRaw,
+	}
+	if hasConnectivity {
+		item.ConnectivityStatus = connectivity.Status
+		checkedAt := connectivity.CheckedAt
+		if !checkedAt.IsZero() {
+			item.LastCheckedAt = &checkedAt
+		}
+		switch connectivity.Status {
+		case ProxyPoolMemberConnectivityReachable:
+			latency := connectivity.LatencyMs
+			item.LatencyMs = &latency
+			item.LatencyStatus = "success"
+			item.LatencyMessage = "Proxy is accessible"
+		case ProxyPoolMemberConnectivityUnreachable:
+			item.LatencyStatus = "failed"
+			item.LatencyMessage = connectivity.Error
+			if connectivity.Error != "" {
+				errorMessage := connectivity.Error
+				item.LastError = &errorMessage
+			}
+			item.LastFailureAt = connectivity.CheckedAt
+		}
+	}
+	if hasUpstream {
+		item.UpstreamStatus = upstream.Status
+		item.UpstreamStatusCode = upstream.StatusCode
+		item.LastStatusCode = upstream.StatusCode
+		item.LastRetryAfterSeconds = upstream.RetryAfterSeconds
+		if upstream.DisabledUntil != nil {
+			disabledUntil := *upstream.DisabledUntil
+			item.DisabledUntil = &disabledUntil
+			item.LastDisabledUntil = disabledUntil
+		}
+		if upstream.Status != ProxyPoolMemberUpstreamOK {
+			item.LastFailureAt = upstream.ObservedAt
+		}
+		if upstream.Error != "" {
+			errorMessage := upstream.Error
+			item.LastError = &errorMessage
+		}
+	}
+	return item
+}
 
 func (s *ProxyPoolObservabilityService) assignmentSnapshot(poolID int64, now time.Time) map[int64]int64 {
 	out := make(map[int64]int64)
@@ -419,6 +932,19 @@ func (s *ProxyPoolObservabilityService) assignmentSnapshot(poolID int64, now tim
 		}
 	}
 	return out
+}
+
+func proxyPoolObservabilityApplyQuality(item *ProxyPoolObservabilityMember, quality ProxyQualityCheckResult) {
+	if item == nil {
+		return
+	}
+	item.QualityStatus = proxyQualityOverallStatus(&quality)
+	score := quality.Score
+	checked := quality.CheckedAt
+	item.QualityScore = &score
+	item.QualityGrade = quality.Grade
+	item.QualitySummary = quality.Summary
+	item.QualityChecked = &checked
 }
 
 func proxyPoolObservabilityApplyRuntimeEnhancements(item *ProxyPoolObservabilityMember, assignedAccountID int64, recentSwitchCount int64) {
@@ -538,6 +1064,45 @@ func proxyPoolObservabilityFilterMemberLogs(logs []ProxyPoolSwitchLogEntry, memb
 	return out
 }
 
+func proxyPoolObservabilityMemberDisplayStatus(member ProxyPoolMember, state ProxyPoolMemberRuntimeState, now time.Time, cachedStates ...proxyPoolMemberCachedObservability) (string, string) {
+	cached := proxyPoolMemberCachedObservability{}
+	if len(cachedStates) > 0 {
+		cached = cachedStates[0]
+	}
+	connectivity := cached.connectivity
+	hasConnectivity := cached.hasConnectivity
+	upstream := cached.upstream
+	hasUpstream := cached.hasUpstream
+	if member.Status != ProxyPoolMemberStatusActive || !member.Enabled {
+		return ProxyPoolObservabilityStatusDisabled, "member_disabled"
+	}
+	if hasUpstream && upstream.Status == ProxyPoolMemberUpstreamRateLimited && upstream.DisabledUntil != nil && upstream.DisabledUntil.After(now) {
+		return ProxyPoolObservabilityStatusRateLimited, "rate_limited"
+	}
+	if proxyPoolRuntimeStateRateLimited(state, now) || proxyPoolMemberPersistedRateLimited(member, now) {
+		return ProxyPoolObservabilityStatusRateLimited, "rate_limited"
+	}
+	if hasConnectivity && connectivity.Status == ProxyPoolMemberConnectivityUnreachable {
+		return ProxyPoolObservabilityStatusUnreachable, "network_or_probe_failure"
+	}
+	if proxyPoolRuntimeStateUnreachable(state, now) {
+		return ProxyPoolObservabilityStatusUnreachable, "network_or_probe_failure"
+	}
+	if member.LastError != nil {
+		return ProxyPoolObservabilityStatusUnreachable, "awaiting_probe"
+	}
+	if member.DisabledUntil != nil && member.DisabledUntil.After(now) {
+		return ProxyPoolObservabilityStatusUnreachable, "cooldown"
+	}
+	if state.InUse > 0 {
+		return ProxyPoolObservabilityStatusInUse, "request_in_flight"
+	}
+	return ProxyPoolObservabilityStatusEnabled, ""
+}
+
+func proxyPoolMemberPersistedRateLimited(member ProxyPoolMember, now time.Time) bool {
+	return member.LastError != nil && *member.LastError == "upstream status 429" && member.DisabledUntil != nil && member.DisabledUntil.After(now)
+}
 
 func proxyPoolRuntimeStateRateLimited(state ProxyPoolMemberRuntimeState, now time.Time) bool {
 	return state.LastEventType == ProxyPoolEventRateLimitSwitch && !state.LastDisabledUntil.IsZero() && state.LastDisabledUntil.After(now)
