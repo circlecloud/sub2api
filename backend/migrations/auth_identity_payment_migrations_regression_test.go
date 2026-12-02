@@ -156,6 +156,19 @@ func TestMigration135AllowsGitHubAndGoogleAuthProviders(t *testing.T) {
 	require.Contains(t, sql, "'google'")
 }
 
+func TestMigration137BackfillsResetEnabledFromForSale(t *testing.T) {
+	content, err := FS.ReadFile("137_subscription_plan_reset_enabled.sql")
+	require.NoError(t, err)
+
+	sql := string(content)
+	require.Contains(t, sql, "ADD COLUMN IF NOT EXISTS reset_enabled BOOLEAN")
+	require.Contains(t, sql, "UPDATE subscription_plans")
+	require.Contains(t, sql, "SET reset_enabled = for_sale")
+	require.Contains(t, sql, "WHERE reset_enabled IS NULL")
+	require.Contains(t, sql, "ALTER COLUMN reset_enabled SET DEFAULT TRUE")
+	require.Contains(t, sql, "ALTER COLUMN reset_enabled SET NOT NULL")
+}
+
 func TestMigration151AddsAccountAutoPauseExpiryPartialIndex(t *testing.T) {
 	content, err := FS.ReadFile("151_account_autopause_expiry_index_notx.sql")
 	require.NoError(t, err)

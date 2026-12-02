@@ -76,12 +76,175 @@ func newGroupRepositoryWithSQL(client *dbent.Client, sqlq sqlExecutor) *groupRep
 	return &groupRepository{client: client, sql: sqlq}
 }
 
+func sqlExecutorFromContext(ctx context.Context, fallback sqlExecutor) sqlExecutor {
+	if tx := dbent.TxFromContext(ctx); tx != nil {
+		return tx.Client()
+	}
+	return fallback
+}
+
+func isUndefinedGroupExtraColumn(err error) bool {
+	if err == nil {
+		return false
+	}
+	var pqErr *pq.Error
+	if errors.As(err, &pqErr) && pqErr.Code == "42703" {
+		return true
+	}
+	message := strings.ToLower(err.Error())
+	return strings.Contains(message, "no such column: extra") || strings.Contains(message, "column extra does not exist")
+}
+
+func hydrateGroupExtras(ctx context.Context, executor sqlExecutor, groups ...*service.Group) error {
+	ids := make([]int64, 0, len(groups))
+	byID := make(map[int64][]*service.Group, len(groups))
+	for _, item := range groups {
+		if item == nil {
+			continue
+		}
+		if _, exists := byID[item.ID]; !exists {
+			ids = append(ids, item.ID)
+		}
+		byID[item.ID] = append(byID[item.ID], item)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	if executor == nil {
+		for _, item := range groups {
+			if item != nil {
+				item.NormalizeExtra()
+			}
+		}
+		return nil
+	}
+
+	placeholders := make([]string, len(ids))
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		placeholders[i] = fmt.Sprintf("$%d", i+1)
+		args[i] = id
+	}
+	rows, err := executor.QueryContext(ctx, `SELECT id, extra, subscription_concurrency FROM groups WHERE id IN (`+strings.Join(placeholders, ",")+`)`, args...)
+	if err != nil {
+		if isUndefinedGroupExtraColumn(err) {
+			for _, item := range groups {
+				if item != nil {
+					item.NormalizeExtra()
+				}
+			}
+			return nil
+		}
+		return fmt.Errorf("load group extra: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var id int64
+		var raw []byte
+		var legacyConcurrency int
+		if err := rows.Scan(&id, &raw, &legacyConcurrency); err != nil {
+			return fmt.Errorf("scan group extra: %w", err)
+		}
+		items := byID[id]
+		if len(items) == 0 {
+			continue
+		}
+		var extra domain.GroupExtra
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &extra); err != nil {
+				return fmt.Errorf("decode group %d extra: %w", id, err)
+			}
+		}
+		for _, item := range items {
+			item.SubscriptionConcurrency = legacyConcurrency
+			item.Extra = extra.Clone().Normalized(legacyConcurrency)
+			item.SubscriptionConcurrency = item.SubscriptionConcurrencyValue()
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate group extra: %w", err)
+	}
+	for _, item := range groups {
+		if item != nil {
+			item.NormalizeExtra()
+		}
+	}
+	return nil
+}
+
+func groupPointers(groups []service.Group) []*service.Group {
+	out := make([]*service.Group, len(groups))
+	for i := range groups {
+		out[i] = &groups[i]
+	}
+	return out
+}
+
+func writeGroupExtraDocument(ctx context.Context, executor sqlExecutor, item *service.Group) error {
+	if executor == nil || item == nil {
+		return nil
+	}
+	item.NormalizeExtra()
+	raw, err := json.Marshal(item.Extra)
+	if err != nil {
+		return fmt.Errorf("marshal group extra: %w", err)
+	}
+	_, err = executor.ExecContext(ctx, `UPDATE groups SET extra = $2::jsonb, subscription_concurrency = $3 WHERE id = $1`, item.ID, string(raw), item.SubscriptionConcurrencyValue())
+	if err != nil {
+		if isUndefinedGroupExtraColumn(err) {
+			return fmt.Errorf("write group extra: groups.extra is unavailable; apply database migrations before starting this version: %w", err)
+		}
+		return fmt.Errorf("write group extra: %w", err)
+	}
+	return nil
+}
+
+func mergeGroupManagedExtra(ctx context.Context, executor sqlExecutor, item *service.Group) error {
+	if executor == nil || item == nil {
+		return nil
+	}
+	item.NormalizeExtra()
+	_, err := executor.ExecContext(ctx, `
+		UPDATE groups
+		SET extra = jsonb_set(
+			COALESCE(extra, '{}'::jsonb),
+			'{subscription}',
+			true
+		WHERE id = $1
+	`, item.ID, string(item.SubscriptionResetType()), item.SubscriptionConcurrencyValue(), actualCostMultiplier != nil, actualCostMultiplier, item.Extra.ImageTokenBillingEnabled)
+	if err != nil {
+		if isUndefinedGroupExtraColumn(err) {
+			return fmt.Errorf("merge group extra: groups.extra is unavailable; apply database migrations before starting this version: %w", err)
+		}
+		return fmt.Errorf("merge group extra: %w", err)
+	}
+	return nil
+}
+
 func (r *groupRepository) Create(ctx context.Context, groupIn *service.Group) error {
-	if err := createGroupRecord(ctx, r.client, groupIn); err != nil {
+	if dbent.TxFromContext(ctx) == nil {
+		tx, err := r.client.Tx(ctx)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+		txCtx := dbent.NewTxContext(ctx, tx)
+		txRepo := &groupRepository{client: tx.Client(), sql: tx.Client()}
+		if err := txRepo.Create(txCtx, groupIn); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+
+	client := clientFromContext(ctx, r.client)
+	if err := createGroupRecord(ctx, client, groupIn); err != nil {
 		return err
 	}
-	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventGroupChanged, nil, &groupIn.ID, nil); err != nil {
-		logger.LegacyPrintf("repository.group", "[SchedulerOutbox] enqueue group create failed: group=%d err=%v", groupIn.ID, err)
+	if err := writeGroupExtraDocument(ctx, client, groupIn); err != nil {
+		return err
+	}
+	if err := enqueueSchedulerOutbox(ctx, client, service.SchedulerOutboxEventGroupChanged, nil, &groupIn.ID, nil); err != nil {
+		return err
 	}
 	return nil
 }
@@ -199,7 +362,11 @@ func (r *groupRepository) FindByDuplicateOperationID(ctx context.Context, operat
 	if err != nil {
 		return nil, fmt.Errorf("find group duplicate operation: %w", err)
 	}
-	return groupEntityToService(row), nil
+	out := groupEntityToService(row)
+	if err := hydrateGroupExtras(ctx, sqlExecutorFromContext(ctx, r.sql), out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // CreateFromSource atomically persists a copied group, clones the source
@@ -208,21 +375,26 @@ func (r *groupRepository) CreateFromSource(ctx context.Context, groupIn *service
 	if groupIn == nil {
 		return errors.New("group is nil")
 	}
-	tx, err := r.client.Tx(ctx)
-	if err != nil && !errors.Is(err, dbent.ErrTxStarted) {
-		return err
-	}
-
-	var txClient *dbent.Client
-	if err == nil {
+	var (
+		tx       *dbent.Tx
+		txClient *dbent.Client
+	)
+	if activeTx := dbent.TxFromContext(ctx); activeTx != nil {
+		txClient = activeTx.Client()
+	} else {
+		var err error
+		tx, err = r.client.Tx(ctx)
+		if err != nil {
+			return err
+		}
 		defer func() { _ = tx.Rollback() }()
 		txClient = tx.Client()
-	} else {
-		// Reuse a caller-owned transaction when this repository is already transactional.
-		txClient = r.client
 	}
 
 	if err := createGroupRecord(ctx, txClient, groupIn); err != nil {
+		return err
+	}
+	if err := writeGroupExtraDocument(ctx, txClient, groupIn); err != nil {
 		return err
 	}
 	result, err := txClient.ExecContext(
@@ -285,11 +457,26 @@ func (r *groupRepository) GetByIDLite(ctx context.Context, id int64) (*service.G
 }
 
 func (r *groupRepository) Update(ctx context.Context, groupIn *service.Group) error {
+	if dbent.TxFromContext(ctx) == nil {
+		tx, err := r.client.Tx(ctx)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+		txCtx := dbent.NewTxContext(ctx, tx)
+		txRepo := &groupRepository{client: tx.Client(), sql: tx.Client()}
+		if err := txRepo.Update(txCtx, groupIn); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+
 	modelPricing, err := json.Marshal(groupIn.ModelPricing)
 	if err != nil {
 		return fmt.Errorf("marshal group model pricing: %w", err)
 	}
-	builder := r.client.Group.UpdateOneID(groupIn.ID).
+	client := clientFromContext(ctx, r.client)
+	builder := client.Group.UpdateOneID(groupIn.ID).
 		SetName(groupIn.Name).
 		SetDescription(groupIn.Description).
 		SetPlatform(groupIn.Platform).
@@ -451,8 +638,11 @@ func (r *groupRepository) Update(ctx context.Context, groupIn *service.Group) er
 		return translatePersistenceError(err, service.ErrGroupNotFound, service.ErrGroupExists)
 	}
 	groupIn.UpdatedAt = updated.UpdatedAt
-	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventGroupChanged, nil, &groupIn.ID, nil); err != nil {
-		logger.LegacyPrintf("repository.group", "[SchedulerOutbox] enqueue group update failed: group=%d err=%v", groupIn.ID, err)
+	if err := mergeGroupManagedExtra(ctx, client, groupIn); err != nil {
+		return err
+	}
+	if err := enqueueSchedulerOutbox(ctx, client, service.SchedulerOutboxEventGroupChanged, nil, &groupIn.ID, nil); err != nil {
+		return err
 	}
 	return nil
 }
@@ -529,6 +719,9 @@ func (r *groupRepository) listWithFiltersQuery(ctx context.Context, q *dbent.Gro
 		groupIDs = append(groupIDs, g.ID)
 	}
 
+	if err := hydrateGroupExtras(ctx, sqlExecutorFromContext(ctx, r.sql), groupPointers(outGroups)...); err != nil {
+		return nil, nil, err
+	}
 	counts, err := r.loadAccountCounts(ctx, groupIDs)
 	if err == nil {
 		for i := range outGroups {
@@ -625,6 +818,9 @@ func (r *groupRepository) listWithAccountCountSort(ctx context.Context, q *dbent
 			outGroups[idx] = *g
 		}
 	}
+	if err := hydrateGroupExtras(ctx, sqlExecutorFromContext(ctx, r.sql), groupPointers(outGroups)...); err != nil {
+		return nil, nil, err
+	}
 
 	return outGroups, paginationResultFromTotal(int64(total), params), nil
 }
@@ -700,6 +896,9 @@ func (r *groupRepository) ListActive(ctx context.Context) ([]service.Group, erro
 		groupIDs = append(groupIDs, g.ID)
 	}
 
+	if err := hydrateGroupExtras(ctx, sqlExecutorFromContext(ctx, r.sql), groupPointers(outGroups)...); err != nil {
+		return nil, err
+	}
 	counts, err := r.loadAccountCounts(ctx, groupIDs)
 	if err == nil {
 		for i := range outGroups {
@@ -773,6 +972,9 @@ func (r *groupRepository) ListActiveByPlatform(ctx context.Context, platform str
 		groupIDs = append(groupIDs, g.ID)
 	}
 
+	if err := hydrateGroupExtras(ctx, sqlExecutorFromContext(ctx, r.sql), groupPointers(outGroups)...); err != nil {
+		return nil, err
+	}
 	counts, err := r.loadAccountCounts(ctx, groupIDs)
 	if err == nil {
 		for i := range outGroups {

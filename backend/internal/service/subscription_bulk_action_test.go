@@ -100,7 +100,7 @@ func TestBulkSubscriptionAction_PartialSuccessAndDeduplication(t *testing.T) {
 			expiresAt := time.Now().AddDate(0, 0, 30)
 			repo := &bulkActionSubscriptionRepo{subscriptions: map[int64]*UserSubscription{}}
 			for _, id := range []int64{1, 2} {
-				sub := &UserSubscription{ID: id, UserID: id, GroupID: 10, Status: SubscriptionStatusActive, ExpiresAt: expiresAt, DailyUsageUSD: 2, WeeklyUsageUSD: 5, MonthlyUsageUSD: 8}
+				sub := &UserSubscription{ID: id, UserID: id, GroupID: 10, Group: &Group{ID: 10}, Status: SubscriptionStatusActive, ExpiresAt: expiresAt, DailyUsageUSD: 2, WeeklyUsageUSD: 5, MonthlyUsageUSD: 8}
 				if action == "restore" {
 					deletedAt := time.Now().Add(-time.Hour)
 					sub.DeletedAt = &deletedAt

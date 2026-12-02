@@ -137,6 +137,7 @@ export interface SubscriptionPlan {
   monthly_limit_usd?: number | null
   supported_model_scopes?: string[]
   name: string
+  product_name?: string
   description: string
   price: number
   original_price?: number
@@ -147,6 +148,7 @@ export interface SubscriptionPlan {
   /** Stored as JSON string in backend; API layer should parse before use */
   features: string[]
   for_sale: boolean
+  reset_enabled: boolean
   sort_order: number
 }
 

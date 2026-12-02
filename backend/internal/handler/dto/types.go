@@ -174,6 +174,9 @@ type Group struct {
 	// ReasoningEffortMappings Anthropic/OpenAI 推理强度映射，可按模型精确名、前缀或后缀限定。
 	ReasoningEffortMappings []domain.ReasoningEffortMapping `json:"reasoning_effort_mappings"`
 
+	Extra                   domain.GroupExtra `json:"extra"`
+	SubscriptionConcurrency int               `json:"subscription_concurrency"`
+
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
@@ -820,6 +823,9 @@ type UserSubscription struct {
 	DailyWindowStart   *time.Time `json:"daily_window_start"`
 	WeeklyWindowStart  *time.Time `json:"weekly_window_start"`
 	MonthlyWindowStart *time.Time `json:"monthly_window_start"`
+	DailyResetTime     *time.Time `json:"daily_reset_time"`
+	WeeklyResetTime    *time.Time `json:"weekly_reset_time"`
+	MonthlyResetTime   *time.Time `json:"monthly_reset_time"`
 
 	DailyUsageUSD   float64 `json:"daily_usage_usd"`
 	WeeklyUsageUSD  float64 `json:"weekly_usage_usd"`

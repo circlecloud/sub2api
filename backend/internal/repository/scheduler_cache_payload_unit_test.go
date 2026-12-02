@@ -107,10 +107,33 @@ func TestSchedulerCacheReadsLegacyExpandedGroups(t *testing.T) {
 		ID: 8843, GroupIDs: []int64{2}, Groups: []*service.Group{{ID: 2, Name: "legacy"}},
 		AccountGroups: []service.AccountGroup{{AccountID: 8843, GroupID: 2, Priority: 4, Group: &service.Group{ID: 2}}},
 	}
+	// Future group settings must survive legacy cache reads alongside empty extras.
+	const futureExtra = `{"future_group_setting":{"enabled":true,"limit":17}}`
+	require.NoError(t, json.Unmarshal([]byte(futureExtra), &account.Groups[0].Extra))
 	payload, err := json.Marshal(account)
 	require.NoError(t, err)
+	require.Contains(t, string(payload), "future_group_setting")
+	// Compare decoded objects: private empty maps may differ from Go zero values.
+	var expected service.Account
+	require.NoError(t, json.Unmarshal(payload, &expected))
 	require.NoError(t, cache.rdb.Set(ctx, schedulerAccountKey("8843"), payload, 0).Err())
 	full, err := cache.GetAccount(ctx, account.ID)
 	require.NoError(t, err)
-	require.Equal(t, &account, full, "rolling upgrades can still read records written by old instances")
+	require.Equal(t, &expected, full, "rolling upgrades can still read records written by old instances")
+	require.Equal(t, account.GroupIDs, full.GroupIDs)
+	require.Len(t, full.Groups, 1)
+	require.Equal(t, int64(2), full.Groups[0].ID)
+	require.Equal(t, "legacy", full.Groups[0].Name)
+	require.Len(t, full.AccountGroups, 1)
+	require.Equal(t, account.ID, full.AccountGroups[0].AccountID)
+	require.Equal(t, int64(2), full.AccountGroups[0].GroupID)
+	require.Equal(t, 4, full.AccountGroups[0].Priority)
+	require.NotNil(t, full.AccountGroups[0].Group)
+	require.Equal(t, int64(2), full.AccountGroups[0].Group.ID)
+	roundTrip, err := json.Marshal(full)
+	require.NoError(t, err)
+	require.JSONEq(t, string(payload), string(roundTrip), "legacy cache reads must retain every serialized field")
+	extra, err := json.Marshal(full.Groups[0].Extra)
+	require.NoError(t, err)
+	require.JSONEq(t, futureExtra, string(extra), "unknown group configuration must survive rolling upgrades")
 }

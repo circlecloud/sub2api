@@ -35,7 +35,7 @@
           </div>
         </template>
         <template #cell-validity_days="{ value, row }">
-          <span class="text-sm">{{ value }} {{ t('payment.admin.' + (row.validity_unit || 'days')) }}</span>
+          <span class="text-sm">{{ value }} {{ t(validityUnitTranslationKey(row.validity_unit)) }}</span>
         </template>
         <template #cell-for_sale="{ value, row }">
           <button
@@ -45,6 +45,25 @@
               value ? 'bg-primary-500' : 'bg-gray-300 dark:bg-dark-600'
             ]"
             @click="toggleForSale(row)"
+          >
+            <span :class="[
+              'pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out',
+              value ? 'translate-x-4' : 'translate-x-0'
+            ]" />
+          </button>
+        </template>
+        <template #cell-reset_enabled="{ value, row }">
+          <button
+            type="button"
+            role="switch"
+            :aria-checked="value ? 'true' : 'false'"
+            :aria-label="t('payment.admin.resetEnabledHint')"
+            :title="t('payment.admin.resetEnabledHint')"
+            :class="[
+              'relative inline-flex h-5 w-9 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2',
+              value ? 'bg-primary-500' : 'bg-gray-300 dark:bg-dark-600'
+            ]"
+            @click="toggleResetEnabled(row)"
           >
             <span :class="[
               'pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out',
@@ -101,6 +120,21 @@ function planCurrencySymbol(currency?: string): string {
   return currencySymbol(currency || 'USD')
 }
 
+function validityUnitTranslationKey(unit?: string | null): 'payment.admin.days' | 'payment.admin.weeks' | 'payment.admin.months' {
+  switch ((unit || '').trim().toLowerCase()) {
+    case 'week':
+    case 'weeks':
+      return 'payment.admin.weeks'
+    case 'month':
+    case 'months':
+      return 'payment.admin.months'
+    case 'day':
+    case 'days':
+    default:
+      return 'payment.admin.days'
+  }
+}
+
 // ==================== Groups ====================
 
 const groups = ref<AdminGroup[]>([])
@@ -149,6 +183,7 @@ const planColumns = computed((): Column[] => [
   { key: 'price', label: t('payment.admin.price') },
   { key: 'validity_days', label: t('payment.admin.validity') },
   { key: 'for_sale', label: t('payment.admin.forSale') },
+  { key: 'reset_enabled', label: t('payment.admin.resetEnabled') },
   { key: 'sort_order', label: t('payment.admin.sortOrder') },
   { key: 'actions', label: t('common.actions') },
 ])
@@ -180,6 +215,16 @@ async function toggleForSale(plan: SubscriptionPlan) {
   try {
     await adminPaymentAPI.updatePlan(plan.id, { for_sale: !plan.for_sale })
     plan.for_sale = !plan.for_sale
+  } catch (err: unknown) {
+    appStore.showError(extractI18nErrorMessage(err, t, 'payment.errors', t('common.error')))
+  }
+}
+
+/** Quick toggle reset eligibility from the list */
+async function toggleResetEnabled(plan: SubscriptionPlan) {
+  try {
+    await adminPaymentAPI.updatePlan(plan.id, { reset_enabled: !plan.reset_enabled })
+    plan.reset_enabled = !plan.reset_enabled
   } catch (err: unknown) {
     appStore.showError(extractI18nErrorMessage(err, t, 'payment.errors', t('common.error')))
   }

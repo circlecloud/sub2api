@@ -370,3 +370,177 @@ func TestVerifyOrderPublicRejectsBlankOutTradeNo(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, resp.Code)
 	require.Equal(t, "INVALID_OUT_TRADE_NO", resp.Reason)
 }
+
+type paymentHandlerSettingRepoStub struct {
+	values           map[string]string
+	afterGetMultiple func()
+}
+
+func (s *paymentHandlerSettingRepoStub) Get(context.Context, string) (*service.Setting, error) {
+	return nil, nil
+}
+
+func (s *paymentHandlerSettingRepoStub) GetValue(_ context.Context, key string) (string, error) {
+	return s.values[key], nil
+}
+
+func (s *paymentHandlerSettingRepoStub) Set(context.Context, string, string) error {
+	return nil
+}
+
+func (s *paymentHandlerSettingRepoStub) GetMultiple(_ context.Context, keys []string) (map[string]string, error) {
+	if s.afterGetMultiple != nil {
+		callback := s.afterGetMultiple
+		s.afterGetMultiple = nil
+		callback()
+	}
+	values := make(map[string]string, len(keys))
+	for _, key := range keys {
+		values[key] = s.values[key]
+	}
+	return values, nil
+}
+
+func (s *paymentHandlerSettingRepoStub) SetMultiple(context.Context, map[string]string) error {
+	return nil
+}
+
+func (s *paymentHandlerSettingRepoStub) GetAll(context.Context) (map[string]string, error) {
+	return s.values, nil
+}
+
+func (s *paymentHandlerSettingRepoStub) Delete(context.Context, string) error {
+	return nil
+}
+
+func newPaymentHandlerConfigClient(t *testing.T, databaseName string) (*dbent.Client, *sql.DB) {
+	t.Helper()
+
+	db, err := sql.Open("sqlite", "file:"+databaseName+"?mode=memory&cache=shared")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	_, err = db.Exec("PRAGMA foreign_keys = ON")
+	require.NoError(t, err)
+
+	drv := entsql.OpenDB(dialect.SQLite, db)
+	client := enttest.NewClient(t, enttest.WithOptions(dbent.Driver(drv)))
+	t.Cleanup(func() { _ = client.Close() })
+	return client, db
+}
+
+func createPaymentHandlerSalePlan(t *testing.T, client *dbent.Client, resetEnabled bool) {
+	t.Helper()
+
+	ctx := context.Background()
+	group := client.Group.Create().
+		SetName("payment-handler-plan-group").
+		SetPlatform(service.PlatformOpenAI).
+		SaveX(ctx)
+	client.SubscriptionPlan.Create().
+		SetGroupID(int64(group.ID)).
+		SetName("payment-handler-plan").
+		SetPrice(9.9).
+		SetValidityDays(30).
+		SetValidityUnit("day").
+		SetForSale(true).
+		SetResetEnabled(resetEnabled).
+		SaveX(ctx)
+}
+
+func TestGetPlansIncludesResetEnabled(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	client, db := newPaymentHandlerConfigClient(t, "payment_handler_plans_reset_enabled")
+	createPaymentHandlerSalePlan(t, client, false)
+	configSvc := service.NewPaymentConfigService(client, nil, nil, repository.NewGroupRepository(client, db))
+	h := NewPaymentHandler(nil, configSvc)
+
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/api/v1/payment/plans", nil)
+
+	h.GetPlans(ctx)
+
+	require.Equal(t, http.StatusOK, recorder.Code)
+	var resp struct {
+		Code int              `json:"code"`
+		Data []map[string]any `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &resp))
+	require.Equal(t, 0, resp.Code)
+	require.Len(t, resp.Data, 1)
+	require.Contains(t, resp.Data[0], "reset_enabled")
+	require.Equal(t, false, resp.Data[0]["reset_enabled"])
+	require.Equal(t, []any{}, resp.Data[0]["usable_group_ids"])
+	require.Len(t, resp.Data[0]["usable_groups"], 1)
+}
+
+func TestGetCheckoutInfoIncludesResetEnabled(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	client, db := newPaymentHandlerConfigClient(t, "payment_handler_checkout_reset_enabled")
+	createPaymentHandlerSalePlan(t, client, false)
+	configSvc := service.NewPaymentConfigService(client, &paymentHandlerSettingRepoStub{values: map[string]string{}}, nil, repository.NewGroupRepository(client, db))
+	h := NewPaymentHandler(nil, configSvc)
+
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/api/v1/payment/checkout-info", nil)
+
+	h.GetCheckoutInfo(ctx)
+
+	require.Equal(t, http.StatusOK, recorder.Code)
+	var resp struct {
+		Code int `json:"code"`
+		Data struct {
+			Plans []map[string]any `json:"plans"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &resp))
+	require.Equal(t, 0, resp.Code)
+	require.Len(t, resp.Data.Plans, 1)
+	require.Contains(t, resp.Data.Plans[0], "reset_enabled")
+	require.Equal(t, false, resp.Data.Plans[0]["reset_enabled"])
+	require.Equal(t, []any{}, resp.Data.Plans[0]["usable_group_ids"])
+	require.Len(t, resp.Data.Plans[0]["usable_groups"], 1)
+}
+
+func TestGetCheckoutInfoReturnsListPlansErrorLikeGetPlans(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	plansClient, plansDB := newPaymentHandlerConfigClient(t, "payment_handler_plans_error")
+	require.NoError(t, plansDB.Close())
+	plansHandler := NewPaymentHandler(nil, service.NewPaymentConfigService(plansClient, nil, nil))
+	plansRecorder := httptest.NewRecorder()
+	plansContext, _ := gin.CreateTestContext(plansRecorder)
+	plansContext.Request = httptest.NewRequest(http.MethodGet, "/api/v1/payment/plans", nil)
+	plansHandler.GetPlans(plansContext)
+
+	checkoutClient, checkoutDB := newPaymentHandlerConfigClient(t, "payment_handler_checkout_plans_error")
+	settingRepo := &paymentHandlerSettingRepoStub{
+		values: map[string]string{},
+		afterGetMultiple: func() {
+			require.NoError(t, checkoutDB.Close())
+		},
+	}
+	checkoutHandler := NewPaymentHandler(nil, service.NewPaymentConfigService(checkoutClient, settingRepo, nil))
+	checkoutRecorder := httptest.NewRecorder()
+	checkoutContext, _ := gin.CreateTestContext(checkoutRecorder)
+	checkoutContext.Request = httptest.NewRequest(http.MethodGet, "/api/v1/payment/checkout-info", nil)
+	checkoutHandler.GetCheckoutInfo(checkoutContext)
+
+	type errorResponse struct {
+		Code     int               `json:"code"`
+		Message  string            `json:"message"`
+		Reason   string            `json:"reason"`
+		Metadata map[string]string `json:"metadata"`
+	}
+	var plansResp errorResponse
+	var checkoutResp errorResponse
+	require.NoError(t, json.Unmarshal(plansRecorder.Body.Bytes(), &plansResp))
+	require.NoError(t, json.Unmarshal(checkoutRecorder.Body.Bytes(), &checkoutResp))
+	require.Equal(t, http.StatusInternalServerError, plansRecorder.Code)
+	require.Equal(t, plansRecorder.Code, checkoutRecorder.Code)
+	require.Equal(t, plansResp, checkoutResp)
+}

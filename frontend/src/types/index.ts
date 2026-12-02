@@ -559,6 +559,19 @@ export type VideoModelPrices = Record<string, Record<string, number>>
 
 export type SubscriptionType = 'standard' | 'subscription'
 
+export type SubscriptionResetType = 'request' | 'calendar' | 'purchase'
+
+export interface GroupSubscriptionExtra {
+  reset_type?: SubscriptionResetType
+  concurrency?: number
+  [key: string]: unknown
+}
+
+export interface GroupExtra {
+  subscription?: GroupSubscriptionExtra
+  [key: string]: unknown
+}
+
 export interface OpenAIMessagesDispatchModelConfig {
   opus_mapped_model?: string
   sonnet_mapped_model?: string
@@ -595,6 +608,7 @@ export interface Group {
   max_reasoning_effort?: string // Anthropic/OpenAI reasoning ceiling; empty means unlimited
   max_reasoning_effort_over_limit?: string // downgrade (default) or deny when over the ceiling
   reasoning_effort_mappings?: ReasoningEffortMapping[]
+  extra?: GroupExtra
   subscription_concurrency?: number // Subscription-mode concurrency cap (0 = unlimited)
   is_exclusive: boolean
   status: 'active' | 'inactive'
@@ -911,6 +925,7 @@ export interface CreateGroupRequest {
   max_reasoning_effort?: string
   max_reasoning_effort_over_limit?: string
   reasoning_effort_mappings?: ReasoningEffortMapping[]
+  extra?: GroupExtra
   subscription_concurrency?: number
   require_oauth_only?: boolean
   require_privacy_set?: boolean
@@ -981,6 +996,7 @@ export interface UpdateGroupRequest {
   max_reasoning_effort?: string
   max_reasoning_effort_over_limit?: string
   reasoning_effort_mappings?: ReasoningEffortMapping[]
+  extra?: GroupExtra
   subscription_concurrency?: number
   require_oauth_only?: boolean
   require_privacy_set?: boolean
@@ -2577,6 +2593,9 @@ export interface UserSubscription {
   daily_window_start: string | null
   weekly_window_start: string | null
   monthly_window_start: string | null
+  daily_reset_time?: string | null
+  weekly_reset_time?: string | null
+  monthly_reset_time?: string | null
   created_at: string
   updated_at: string
   revoked_at?: string | null

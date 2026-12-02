@@ -7,17 +7,43 @@
           <input v-model="planForm.name" type="text" class="input" required />
         </div>
         <div>
-          <label class="input-label">{{ t('payment.admin.group') }} <span class="text-red-500">*</span></label>
-          <Select v-model="planForm.group_id" :options="groupOptions" :placeholder="t('payment.admin.selectGroup')" class="w-full">
-            <template #selected="{ option }">
-              <span v-if="option?.platform" :class="platformTextClass(String(option.platform))">{{ option.label }}</span>
-              <span v-else>{{ option?.label || t('payment.admin.selectGroup') }}</span>
-            </template>
-            <template #option="{ option, selected }">
-              <span class="flex-1 truncate text-left" :class="option.platform ? platformTextClass(String(option.platform)) : ''">{{ option.label }}</span>
-              <Icon v-if="selected" name="check" size="sm" class="text-primary-500" :stroke-width="2" />
-            </template>
-          </Select>
+          <label class="input-label">{{ t('payment.admin.productName') }}</label>
+          <input v-model="planForm.product_name" type="text" class="input" />
+          <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">{{ t('payment.admin.productNameHint') }}</p>
+        </div>
+      </div>
+
+      <div>
+        <label class="input-label">{{ t('payment.admin.group') }} <span class="text-red-500">*</span></label>
+        <Select v-model="planForm.group_id" :options="groupOptions" :placeholder="t('payment.admin.selectGroup')" class="w-full">
+          <template #selected="{ option }">
+            <span v-if="option?.platform" :class="platformTextClass(String(option.platform))">{{ option.label }}</span>
+            <span v-else>{{ option?.label || t('payment.admin.selectGroup') }}</span>
+          </template>
+          <template #option="{ option, selected }">
+            <span class="flex-1 truncate text-left" :class="option.platform ? platformTextClass(String(option.platform)) : ''">{{ option.label }}</span>
+            <Icon v-if="selected" name="check" size="sm" class="text-primary-500" :stroke-width="2" />
+          </template>
+        </Select>
+      </div>
+
+      <div v-if="planForm.group_id" data-testid="plan-usable-groups">
+        <GroupSelector
+          v-model="selectedAvailableGroupIds"
+          :groups="usableGroupOptions"
+          :virtual-groups="[]"
+          :label="t('payment.planCard.usableGroups')"
+        />
+        <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">{{ t('payment.admin.usableGroupsHint') }}</p>
+        <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">{{ t('admin.groups.usableGroups.platformHint') }}</p>
+        <p v-if="planForm.usable_group_ids.length === 0" class="mt-1 text-xs text-gray-500 dark:text-gray-400">{{ t('payment.admin.usableGroupsEmpty') }}</p>
+        <div v-if="unavailableGroupIds.length" class="mt-2 flex flex-wrap gap-2">
+          <span v-for="id in unavailableGroupIds" :key="id" class="inline-flex items-center gap-1 rounded bg-amber-100 px-2 py-1 text-xs text-amber-800 dark:bg-amber-900/30 dark:text-amber-300">
+            {{ unavailableGroupName(id) }} · {{ t('payment.planCard.groupUnavailable') }}
+            <button type="button" :aria-label="t('common.remove')" @click="planForm.usable_group_ids = planForm.usable_group_ids.filter(value => value !== id)">
+              <Icon name="x" size="sm" />
+            </button>
+          </span>
         </div>
       </div>
 
@@ -64,21 +90,44 @@
         <textarea v-model="planFeaturesText" rows="3" class="input" :placeholder="t('payment.admin.featuresPlaceholder')"></textarea>
         <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">{{ t('payment.admin.featuresHint') }}</p>
       </div>
-      <div class="flex items-center gap-3">
-        <label class="text-sm text-gray-700 dark:text-gray-300">{{ t('payment.admin.forSale') }}</label>
-        <button
-          type="button"
-          :class="[
-            'relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2',
-            planForm.for_sale ? 'bg-primary-500' : 'bg-gray-300 dark:bg-dark-600'
-          ]"
-          @click="planForm.for_sale = !planForm.for_sale"
-        >
-          <span :class="[
-            'pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out',
-            planForm.for_sale ? 'translate-x-5' : 'translate-x-0'
-          ]" />
-        </button>
+      <div class="space-y-3 rounded-lg border border-gray-200 p-3 dark:border-dark-600">
+        <div class="flex items-center gap-3">
+          <label class="text-sm text-gray-700 dark:text-gray-300">{{ t('payment.admin.forSale') }}</label>
+          <button
+            type="button"
+            :class="[
+              'relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2',
+              planForm.for_sale ? 'bg-primary-500' : 'bg-gray-300 dark:bg-dark-600'
+            ]"
+            @click="planForm.for_sale = !planForm.for_sale"
+          >
+            <span :class="[
+              'pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out',
+              planForm.for_sale ? 'translate-x-5' : 'translate-x-0'
+            ]" />
+          </button>
+        </div>
+        <div class="flex items-center gap-3">
+          <label class="text-sm text-gray-700 dark:text-gray-300">{{ t('payment.admin.resetEnabledHint') }}</label>
+          <button
+            type="button"
+            data-test="plan-reset-enabled-switch"
+            role="switch"
+            :aria-checked="planForm.reset_enabled ? 'true' : 'false'"
+            :aria-label="t('payment.admin.resetEnabledHint')"
+            :class="[
+              'relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2',
+              planForm.reset_enabled ? 'bg-primary-500' : 'bg-gray-300 dark:bg-dark-600'
+            ]"
+            @click="planForm.reset_enabled = !planForm.reset_enabled"
+          >
+            <span :class="[
+              'pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out',
+              planForm.reset_enabled ? 'translate-x-5' : 'translate-x-0'
+            ]" />
+          </button>
+        </div>
+        <p class="text-xs text-gray-500 dark:text-gray-400">{{ t('payment.admin.resetEnabledDesc') }}</p>
       </div>
     </form>
     <template #footer>
@@ -122,14 +171,37 @@ const { t } = useI18n()
 const appStore = useAppStore()
 
 const saving = ref(false)
-const planForm = reactive({ name: '', group_id: null as number | null, description: '', price: 0, original_price: 0, currency: '', validity_days: 30, validity_unit: 'days', sort_order: 0, for_sale: true })
+const planForm = reactive({
+  name: '',
+  product_name: '',
+  group_id: null as number | null,
+  usable_group_ids: [] as number[],
+  description: '',
+  price: 0,
+  original_price: 0,
+  currency: '',
+  validity_days: 30,
+  validity_unit: 'day',
+  sort_order: 0,
+  for_sale: true,
+  reset_enabled: true,
+})
 const planFeaturesText = ref('')
 
 const validityUnitOptions = computed(() => [
-  { value: 'days', label: t('payment.admin.days') },
-  { value: 'weeks', label: t('payment.admin.weeks') },
-  { value: 'months', label: t('payment.admin.months') },
+  { value: 'day', label: t('payment.admin.days') },
+  { value: 'week', label: t('payment.admin.weeks') },
+  { value: 'month', label: t('payment.admin.months') },
 ])
+
+function normalizeValidityUnit(unit?: string | null): string {
+  const normalized = (unit || '').trim().toLowerCase()
+  if (!normalized) return 'day'
+  if (normalized === 'days') return 'day'
+  if (normalized === 'weeks') return 'week'
+  if (normalized === 'months') return 'month'
+  return normalized
+}
 
 const groupOptions = computed(() =>
   props.groups
@@ -175,10 +247,36 @@ const subscriptionCnyPreview = computed(() => {
 watch(() => props.show, (visible) => {
   if (!visible) return
   if (props.plan) {
-    Object.assign(planForm, { name: props.plan.name, group_id: props.plan.group_id, description: props.plan.description, price: props.plan.price, original_price: props.plan.original_price || 0, currency: props.plan.currency || '', validity_days: props.plan.validity_days, validity_unit: props.plan.validity_unit || 'days', sort_order: props.plan.sort_order || 0, for_sale: props.plan.for_sale })
+    Object.assign(planForm, {
+      name: props.plan.name,
+      product_name: props.plan.product_name || '',
+      group_id: props.plan.group_id,
+      description: props.plan.description,
+      price: props.plan.price,
+      original_price: props.plan.original_price || 0,
+      currency: props.plan.currency || '',
+      validity_days: props.plan.validity_days,
+      validity_unit: normalizeValidityUnit(props.plan.validity_unit),
+      sort_order: props.plan.sort_order || 0,
+      for_sale: props.plan.for_sale,
+      reset_enabled: props.plan.reset_enabled ?? props.plan.for_sale,
+    })
     planFeaturesText.value = (props.plan.features || []).join('\n')
   } else {
-    Object.assign(planForm, { name: '', group_id: null, description: '', price: 0, original_price: 0, currency: '', validity_days: 30, validity_unit: 'days', sort_order: 0, for_sale: true })
+    Object.assign(planForm, {
+      name: '',
+      product_name: '',
+      group_id: null,
+      description: '',
+      price: 0,
+      original_price: 0,
+      currency: '',
+      validity_days: 30,
+      validity_unit: 'day',
+      sort_order: 0,
+      for_sale: true,
+      reset_enabled: true,
+    })
     planFeaturesText.value = ''
   }
 })
@@ -188,15 +286,17 @@ function buildPlanPayload() {
   const features = planFeaturesText.value.split('\n').map(f => f.trim()).filter(Boolean).join('\n')
   return {
     name: planForm.name,
+    product_name: planForm.product_name.trim(),
     group_id: planForm.group_id,
     description: planForm.description,
     price: planForm.price,
     original_price: planForm.original_price || 0,
     currency: planForm.currency.trim().toUpperCase(),
     validity_days: planForm.validity_days,
-    validity_unit: planForm.validity_unit,
+    validity_unit: normalizeValidityUnit(planForm.validity_unit),
     sort_order: planForm.sort_order,
     for_sale: planForm.for_sale,
+    reset_enabled: planForm.reset_enabled,
     features,
   }
 }

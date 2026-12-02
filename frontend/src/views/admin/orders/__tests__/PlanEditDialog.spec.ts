@@ -1,33 +1,38 @@
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent } from 'vue'
-import { mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 
 import PlanEditDialog from '../PlanEditDialog.vue'
 import type { AdminGroup } from '@/types'
 
-vi.mock('vue-i18n', () => ({
-  useI18n: () => ({
-    t: (key: string, params?: Record<string, unknown>) => {
-      if (key === 'payment.admin.subscriptionCnyPayPreview') return `preview ${params?.amount}`
-      if (key === 'payment.admin.subscriptionCnyPayPreviewWithFee') return `fee ${params?.feeRate} ${params?.total}`
-      return key
-    },
-  }),
+const { updatePlan, createPlan, showError, showSuccess, authState } = vi.hoisted(() => ({
+  updatePlan: vi.fn(),
+  createPlan: vi.fn(),
+  showError: vi.fn(),
+  showSuccess: vi.fn(),
+  authState: { isSimpleMode: false },
 }))
 
 vi.mock('@/stores/app', () => ({
   useAppStore: () => ({
-    showError: vi.fn(),
-    showSuccess: vi.fn(),
+    showError,
+    showSuccess,
   }),
 }))
 
-vi.mock('@/api/admin/payment', () => ({
-  adminPaymentAPI: {
-    createPlan: vi.fn(),
-    updatePlan: vi.fn(),
-  },
-}))
+vi.mock('vue-i18n', async () => {
+  const actual = await vi.importActual<typeof import('vue-i18n')>('vue-i18n')
+  return {
+    ...actual,
+    useI18n: () => ({
+      t: (key: string, params?: Record<string, unknown>) => {
+        if (key === 'payment.admin.subscriptionCnyPayPreview') return `preview ${params?.amount}`
+        if (key === 'payment.admin.subscriptionCnyPayPreviewWithFee') return `fee ${params?.feeRate} ${params?.total}`
+        return key
+      },
+    }),
+  }
+})
 
 const BaseDialogStub = defineComponent({
   name: 'BaseDialog',
@@ -138,7 +143,15 @@ function mountDialog({
   })
 }
 
-describe('PlanEditDialog', () => {
+describe('PlanEditDialog subscription CNY payment preview', () => {
+  beforeEach(() => {
+    authState.isSimpleMode = false
+    updatePlan.mockReset().mockResolvedValue({})
+    createPlan.mockReset().mockResolvedValue({})
+    showError.mockReset()
+    showSuccess.mockReset()
+  })
+
   it('shows CNY channel charge using the configured subscription rate and fee', async () => {
     const wrapper = mountDialog({
       paymentConfig: {
@@ -192,5 +205,506 @@ describe('PlanEditDialog', () => {
 
     expect(options).toContain('OpenAI + Claude + Gemini + Grok — composite (1.2x)')
     expect(options).not.toContain('Standard OpenAI — openai (1x)')
+  })
+})
+
+describe('PlanEditDialog', () => {
+  beforeEach(() => {
+    authState.isSimpleMode = false
+    updatePlan.mockReset().mockResolvedValue({})
+    createPlan.mockReset().mockResolvedValue({})
+    showError.mockReset()
+    showSuccess.mockReset()
+  })
+
+  it('loads each source group scope and submits standard target selection or explicit empty scope', async () => {
+    const wrapper = mountDialog({ groups: [
+      groupFixture({ id: 1, extra: { subscription: { usable_group_ids: [10] } } }),
+      groupFixture({ id: 2, extra: { subscription: { usable_group_ids: [11] } } }),
+      groupFixture({ id: 10, name: 'Target B', subscription_type: 'standard' }),
+      groupFixture({ id: 11, name: 'Target C', subscription_type: 'standard' }),
+      groupFixture({ id: 12, subscription_type: 'standard', status: 'inactive' }),
+    ] })
+    const sourceSelect = wrapper.findAllComponents(SelectStub)[0].get('select')
+    await sourceSelect.setValue('1')
+    const targets = wrapper.findComponent(GroupSelectorStub)
+    expect(targets.props('modelValue')).toEqual([10])
+    expect((targets.props('groups') as AdminGroup[]).map(group => group.id)).toEqual([1, 10, 11])
+    await targets.get('input[value="11"]').setValue(true)
+    expect(targets.props('modelValue')).toEqual([10, 11])
+
+    await wrapper.find('input[type="text"]').setValue('Plan')
+    await wrapper.find('textarea').setValue('Description')
+    await wrapper.find('input[type="number"]').setValue('5')
+    await wrapper.get('#plan-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(createPlan).toHaveBeenLastCalledWith(expect.objectContaining({ group_id: 1, usable_group_ids: [10, 11] }))
+
+    await sourceSelect.setValue('2')
+    expect(targets.props('modelValue')).toEqual([11])
+    await targets.get('input[value="11"]').setValue(false)
+    expect(targets.props('modelValue')).toEqual([])
+    await wrapper.get('#plan-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(createPlan).toHaveBeenLastCalledWith(expect.objectContaining({ group_id: 2, usable_group_ids: [] }))
+    expect(wrapper.text()).toContain('payment.admin.usableGroupsEmpty')
+    expect(wrapper.text()).toContain('payment.admin.usableGroupsHint')
+  })
+
+  it('recomputes platform-compatible targets and reloads each source scope on source selection events', async () => {
+    const wrapper = mountDialog({ groups: [
+      groupFixture({ id: 1, name: 'OpenAI source', extra: { subscription: { usable_group_ids: [20] } } }),
+      groupFixture({ id: 2, name: 'Composite source', platform: 'composite', extra: { subscription: { usable_group_ids: [10, 20] } } }),
+      groupFixture({ id: 3, name: 'Claude source', platform: 'anthropic', extra: { subscription: { usable_group_ids: [20] } } }),
+      groupFixture({ id: 10, name: 'OpenAI target', subscription_type: 'standard' }),
+      groupFixture({ id: 20, name: 'Claude target', platform: 'anthropic', subscription_type: 'standard' }),
+      groupFixture({ id: 30, name: 'Gemini target', platform: 'gemini', subscription_type: 'standard' }),
+      groupFixture({ id: 40, name: 'Inactive target', subscription_type: 'standard', status: 'inactive' }),
+    ] })
+    const source = wrapper.findAllComponents(SelectStub)[0].get('select')
+    await source.setValue('1')
+    const targets = wrapper.findComponent(GroupSelectorStub)
+    expect((targets.props('groups') as AdminGroup[]).map(group => group.id)).toEqual([1, 10])
+    expect(targets.props('modelValue')).toEqual([])
+    expect(wrapper.get('[data-testid="plan-usable-groups"]').text()).toContain('Claude target · payment.planCard.groupUnavailable')
+    await wrapper.get('button[aria-label="common.remove"]').trigger('click')
+    expect(wrapper.text()).toContain('payment.admin.usableGroupsEmpty')
+
+    await source.setValue('2')
+    expect((targets.props('groups') as AdminGroup[]).map(group => group.id)).toEqual([2, 10, 20, 30])
+    expect(targets.props('modelValue')).toEqual([10, 20])
+    await targets.get('input[value="30"]').setValue(true)
+    expect(targets.props('modelValue')).toEqual([10, 20, 30])
+    await source.setValue('3')
+    expect((targets.props('groups') as AdminGroup[]).map(group => group.id)).toEqual([3, 20])
+    expect(targets.props('modelValue')).toEqual([20])
+    wrapper.unmount()
+  })
+
+  it('selects only the current real source itself and saves self with standard targets', async () => {
+    const wrapper = mountDialog({ groups: [
+      groupFixture({ id: 1, name: 'First source' }),
+      groupFixture({ id: 2, name: 'Second source' }),
+      groupFixture({ id: 10, subscription_type: 'standard' }),
+    ] })
+    expect(wrapper.findComponent(GroupSelectorStub).exists()).toBe(false)
+    const source = wrapper.findAllComponents(SelectStub)[0].get('select')
+    await source.setValue('1')
+    const targets = wrapper.findComponent(GroupSelectorStub)
+    expect(targets.find('input[value="0"]').exists()).toBe(false)
+    expect(targets.find('input[value="2"]').exists()).toBe(false)
+    await targets.get('input[value="1"]').setValue(true)
+    await targets.get('input[value="10"]').setValue(true)
+    await wrapper.find('input[type="text"]').setValue('Plan')
+    await wrapper.find('textarea').setValue('Description')
+    await wrapper.find('input[type="number"]').setValue('5')
+    await wrapper.get('#plan-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(createPlan).toHaveBeenLastCalledWith(expect.objectContaining({ group_id: 1, usable_group_ids: [1, 10] }))
+    await source.setValue('2')
+    expect(targets.find('input[value="1"]').exists()).toBe(false)
+    expect(targets.find('input[value="2"]').exists()).toBe(true)
+    expect(targets.props('modelValue')).toEqual([])
+    await targets.get('input[value="2"]').setValue(true)
+    await wrapper.get('#plan-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(createPlan).toHaveBeenLastCalledWith(expect.objectContaining({ group_id: 2, usable_group_ids: [2] }))
+    wrapper.unmount()
+  })
+
+  it('loads explicit self as available, omits unchanged scope and preserves ID order on edits', async () => {
+    const wrapper = mountDialog({ groups: [
+      groupFixture({ id: 1, extra: { subscription: { usable_group_ids: [10, 1] } } }),
+      groupFixture({ id: 10, subscription_type: 'standard' }),
+      groupFixture({ id: 11, subscription_type: 'standard' }),
+    ] })
+    const plan = { id: 7, group_id: 1, name: 'Plan', description: 'desc', price: 5, validity_days: 30, validity_unit: 'day', features: [], for_sale: true, reset_enabled: true, sort_order: 0 }
+    await wrapper.setProps({ show: false, plan })
+    await wrapper.setProps({ show: true })
+    const targets = wrapper.findComponent(GroupSelectorStub)
+    expect(targets.props('modelValue')).toEqual([10, 1])
+    expect(wrapper.text()).not.toContain('payment.planCard.groupUnavailable')
+    await wrapper.get('#plan-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updatePlan.mock.calls[0][1]).not.toHaveProperty('usable_group_ids')
+    await targets.get('input[value="11"]').setValue(true)
+    await wrapper.get('#plan-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updatePlan).toHaveBeenLastCalledWith(7, expect.objectContaining({ usable_group_ids: [10, 1, 11] }))
+    for (const id of [10, 1, 11]) await targets.get(`input[value="${id}"]`).setValue(false)
+    await wrapper.get('#plan-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updatePlan).toHaveBeenLastCalledWith(7, expect.objectContaining({ usable_group_ids: [] }))
+    wrapper.unmount()
+  })
+
+  it('preserves hidden Composite self IDs in SimpleMode until explicitly removed', async () => {
+    authState.isSimpleMode = true
+    const wrapper = mountDialog({ groups: [
+      groupFixture({ id: 1, name: 'Composite source', platform: 'composite', extra: { subscription: { usable_group_ids: [1, 10] } } }),
+      groupFixture({ id: 10, subscription_type: 'standard' }),
+      groupFixture({ id: 20, platform: 'anthropic', subscription_type: 'standard' }),
+      groupFixture({ id: 30, platform: 'composite', subscription_type: 'standard' }),
+    ] })
+    const plan = { id: 7, group_id: 1, name: 'Plan', description: 'desc', price: 5, validity_days: 30, validity_unit: 'day', features: [], for_sale: true, reset_enabled: true, sort_order: 0 }
+    await wrapper.setProps({ show: false, plan })
+    await wrapper.setProps({ show: true })
+    const targets = wrapper.findComponent(GroupSelectorStub)
+    expect((targets.props('groups') as AdminGroup[]).map(group => group.id)).toEqual([10, 20])
+    expect(targets.props('modelValue')).toEqual([10])
+    expect(wrapper.get('[data-testid="plan-usable-groups"]').text()).toContain('Composite source · payment.planCard.groupUnavailable')
+    targets.vm.$emit('update:modelValue', [10])
+    await wrapper.vm.$nextTick()
+    await wrapper.get('#plan-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updatePlan.mock.calls[0][1]).not.toHaveProperty('usable_group_ids')
+    await targets.get('input[value="20"]').setValue(true)
+    await wrapper.get('#plan-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updatePlan).toHaveBeenLastCalledWith(7, expect.objectContaining({ usable_group_ids: [1, 10, 20] }))
+    expect(wrapper.text()).toContain('payment.planCard.groupUnavailable')
+    await wrapper.get('button[aria-label="common.remove"]').trigger('click')
+    await wrapper.get('#plan-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updatePlan).toHaveBeenLastCalledWith(7, expect.objectContaining({ usable_group_ids: [10, 20] }))
+    expect(wrapper.text()).not.toContain('payment.planCard.groupUnavailable')
+    wrapper.unmount()
+  })
+
+  it('keeps Composite self selectable in normal mode', async () => {
+    const wrapper = mountDialog({ groups: [
+      groupFixture({ id: 1, name: 'Composite source', platform: 'composite', extra: { subscription: { usable_group_ids: [1] } } }),
+      groupFixture({ id: 2, platform: 'composite' }),
+      groupFixture({ id: 10, subscription_type: 'standard' }),
+    ] })
+    await wrapper.findAllComponents(SelectStub)[0].get('select').setValue('1')
+    const targets = wrapper.findComponent(GroupSelectorStub)
+    expect((targets.props('groups') as AdminGroup[]).map(group => group.id)).toEqual([1, 10])
+    expect(targets.props('modelValue')).toEqual([1])
+    expect((targets.get('input[value="1"]').element as HTMLInputElement).checked).toBe(true)
+    expect(wrapper.text()).not.toContain('payment.planCard.groupUnavailable')
+    wrapper.unmount()
+  })
+
+  it('preserves unavailable target IDs until explicitly removed and reloads shared scope on reopening', async () => {
+    const wrapper = mountDialog({ groups: [groupFixture({ id: 1, extra: { subscription: { usable_group_ids: [999] } } })] })
+    const plan = { id: 7, group_id: 1, name: 'Plan', description: 'desc', price: 5, validity_days: 30, validity_unit: 'day', features: [], for_sale: true, reset_enabled: true, sort_order: 0 }
+    await wrapper.setProps({ show: false, plan })
+    await wrapper.setProps({ show: true })
+    expect(wrapper.text()).toContain('payment.planCard.groupUnavailable')
+    await wrapper.get('#plan-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updatePlan.mock.calls[0][1]).not.toHaveProperty('usable_group_ids')
+    await wrapper.get('button[aria-label="common.remove"]').trigger('click')
+    expect(wrapper.text()).not.toContain('payment.planCard.groupUnavailable')
+    expect(wrapper.text()).toContain('payment.admin.usableGroupsEmpty')
+    await wrapper.get('#plan-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updatePlan).toHaveBeenLastCalledWith(7, expect.objectContaining({ usable_group_ids: [] }))
+    await wrapper.setProps({ show: false, groups: [
+      groupFixture({ id: 1, extra: { subscription: { usable_group_ids: [10] } } }),
+      groupFixture({ id: 10, subscription_type: 'standard' }),
+    ] })
+    await wrapper.setProps({ show: true })
+    expect(wrapper.findComponent(GroupSelectorStub).props('modelValue')).toEqual([10])
+  })
+
+  it('loads and submits product_name for existing plans', async () => {
+    const wrapper = mount(PlanEditDialog, {
+      props: {
+        show: false,
+        plan: {
+          id: 7,
+          group_id: 3,
+          name: 'Pro 月卡',
+          product_name: '旧订单名称',
+          description: 'desc',
+          price: 99,
+          original_price: 199,
+          validity_days: 30,
+          validity_unit: 'days',
+          features: ['feature-a'],
+          for_sale: true,
+          sort_order: 1,
+        } as any,
+        groups: [
+          {
+            id: 3,
+            name: 'OpenAI',
+            platform: 'openai',
+            rate_multiplier: 1,
+            subscription_type: 'subscription',
+          },
+        ] as any,
+      },
+      global: {
+        stubs: {
+          BaseDialog: BaseDialogStub,
+          Select: true,
+          Icon: true,
+          GroupBadge: true,
+          GroupSelector: true,
+        },
+      },
+    })
+
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+
+    const setupState = (wrapper.vm as any).$?.setupState
+    expect(setupState.planForm.product_name).toBe('旧订单名称')
+
+    setupState.planForm.product_name = '新的订单名称'
+    await wrapper.get('#plan-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(updatePlan).toHaveBeenCalledWith(7, expect.objectContaining({
+      product_name: '新的订单名称',
+    }))
+  })
+
+  it('submits canonical validity_unit for new monthly plans', async () => {
+    const wrapper = mount(PlanEditDialog, {
+      props: {
+        show: false,
+        plan: null,
+        groups: [
+          {
+            id: 3,
+            name: 'OpenAI',
+            platform: 'openai',
+            rate_multiplier: 1,
+            subscription_type: 'subscription',
+          },
+        ] as any,
+      },
+      global: {
+        stubs: {
+          BaseDialog: BaseDialogStub,
+          Select: true,
+          Icon: true,
+          GroupBadge: true,
+          GroupSelector: true,
+        },
+      },
+    })
+
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+
+    const setupState = (wrapper.vm as any).$?.setupState
+    setupState.planForm.name = 'Pro 月卡'
+    setupState.planForm.group_id = 3
+    setupState.planForm.description = 'desc'
+    setupState.planForm.price = 99
+    setupState.planForm.validity_days = 1
+    setupState.planForm.validity_unit = 'months'
+
+    await wrapper.get('#plan-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(createPlan).toHaveBeenCalledWith(expect.objectContaining({
+      validity_unit: 'month',
+    }))
+  })
+
+  it('normalizes legacy validity_unit when editing existing plans', async () => {
+    const wrapper = mount(PlanEditDialog, {
+      props: {
+        show: false,
+        plan: {
+          id: 8,
+          group_id: 3,
+          name: 'Legacy 月卡',
+          product_name: '',
+          description: 'desc',
+          price: 99,
+          original_price: 199,
+          validity_days: 1,
+          validity_unit: 'months',
+          features: [],
+          for_sale: true,
+          sort_order: 1,
+        } as any,
+        groups: [
+          {
+            id: 3,
+            name: 'OpenAI',
+            platform: 'openai',
+            rate_multiplier: 1,
+            subscription_type: 'subscription',
+          },
+        ] as any,
+      },
+      global: {
+        stubs: {
+          BaseDialog: BaseDialogStub,
+          Select: true,
+          Icon: true,
+          GroupBadge: true,
+          GroupSelector: true,
+        },
+      },
+    })
+
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+
+    const setupState = (wrapper.vm as any).$?.setupState
+    expect(setupState.planForm.validity_unit).toBe('month')
+  })
+
+  it('includes reset_enabled=true in create payload by default', async () => {
+    const wrapper = mount(PlanEditDialog, {
+      props: {
+        show: false,
+        plan: null,
+        groups: [
+          {
+            id: 3,
+            name: 'OpenAI',
+            platform: 'openai',
+            rate_multiplier: 1,
+            subscription_type: 'subscription',
+          },
+        ] as any,
+      },
+      global: {
+        stubs: {
+          BaseDialog: BaseDialogStub,
+          Select: true,
+          Icon: true,
+          GroupBadge: true,
+          GroupSelector: true,
+        },
+      },
+    })
+
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+
+    const resetSwitch = wrapper.get('[data-test="plan-reset-enabled-switch"]')
+    expect(resetSwitch.attributes('role')).toBe('switch')
+    expect(resetSwitch.attributes('aria-checked')).toBe('true')
+
+    const setupState = (wrapper.vm as any).$?.setupState
+    setupState.planForm.name = 'Pro 月卡'
+    setupState.planForm.group_id = 3
+    setupState.planForm.description = 'desc'
+    setupState.planForm.price = 99
+    setupState.planForm.validity_days = 30
+
+    await wrapper.get('#plan-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(createPlan).toHaveBeenCalledWith(expect.objectContaining({
+      reset_enabled: true,
+    }))
+  })
+
+  it('includes reset_enabled in edit payload when enabled', async () => {
+    const wrapper = mount(PlanEditDialog, {
+      props: {
+        show: false,
+        plan: {
+          id: 9,
+          group_id: 3,
+          name: 'Pro 月卡',
+          product_name: '',
+          description: 'desc',
+          price: 99,
+          original_price: 199,
+          validity_days: 30,
+          validity_unit: 'day',
+          features: [],
+          for_sale: false,
+          reset_enabled: true,
+          sort_order: 1,
+        } as any,
+        groups: [
+          {
+            id: 3,
+            name: 'OpenAI',
+            platform: 'openai',
+            rate_multiplier: 1,
+            subscription_type: 'subscription',
+          },
+        ] as any,
+      },
+      global: {
+        stubs: {
+          BaseDialog: BaseDialogStub,
+          Select: true,
+          Icon: true,
+          GroupBadge: true,
+          GroupSelector: true,
+        },
+      },
+    })
+
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+
+    await wrapper.get('#plan-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(updatePlan).toHaveBeenCalledWith(9, expect.objectContaining({
+      reset_enabled: true,
+    }))
+  })
+
+  it('preserves reset_enabled=false when for_sale is true on existing plans', async () => {
+    const wrapper = mount(PlanEditDialog, {
+      props: {
+        show: false,
+        plan: {
+          id: 10,
+          group_id: 3,
+          name: 'Legacy Reset Disabled',
+          product_name: '',
+          description: 'desc',
+          price: 99,
+          original_price: 199,
+          validity_days: 30,
+          validity_unit: 'day',
+          features: [],
+          for_sale: true,
+          reset_enabled: false,
+          sort_order: 1,
+        } as any,
+        groups: [
+          {
+            id: 3,
+            name: 'OpenAI',
+            platform: 'openai',
+            rate_multiplier: 1,
+            subscription_type: 'subscription',
+          },
+        ] as any,
+      },
+      global: {
+        stubs: {
+          BaseDialog: BaseDialogStub,
+          Select: true,
+          Icon: true,
+          GroupBadge: true,
+          GroupSelector: true,
+        },
+      },
+    })
+
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+
+    const setupState = (wrapper.vm as any).$?.setupState
+    expect(setupState.planForm.reset_enabled).toBe(false)
+
+    await wrapper.get('#plan-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(updatePlan).toHaveBeenCalledWith(10, expect.objectContaining({
+      for_sale: true,
+      reset_enabled: false,
+    }))
   })
 })

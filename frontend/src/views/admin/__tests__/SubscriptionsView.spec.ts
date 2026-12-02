@@ -57,6 +57,10 @@ const messages: Record<string, string> = {
   'admin.subscriptions.remainingHoursMinutes': '剩余 {hours} 小时 {minutes} 分钟',
   'admin.subscriptions.remainingMinutes': '剩余 {minutes} 分钟',
   'admin.subscriptions.status.expired': '已过期',
+  'admin.subscriptions.resetInDaysHours': '{days} 天 {hours} 小时后重置',
+  'admin.subscriptions.resetInHoursMinutes': '{hours} 小时 {minutes} 分钟后重置',
+  'admin.subscriptions.resetInMinutes': '{minutes} 分钟后重置',
+  'admin.subscriptions.windowNotActive': '窗口未激活',
 }
 
 vi.mock('vue-i18n', async () => {
@@ -238,6 +242,28 @@ describe('Admin SubscriptionsView', () => {
 
       const setupState = (wrapper.vm as any).$?.setupState
       expect(setupState.formatRemainingDuration('2026-05-16T05:30:00Z')).toBe('剩余 5 小时 30 分钟')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('formats quota countdowns from authoritative calendar reset times', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-02-15T12:00:00Z'))
+
+    try {
+      const wrapper = mountView()
+      await flushPromises()
+
+      const setupState = (wrapper.vm as any).$?.setupState
+      const subscription = {
+        daily_window_start: null,
+        weekly_window_start: null,
+        monthly_window_start: '2026-02-01T05:00:00Z',
+        monthly_reset_time: '2026-03-01T05:00:00Z',
+      }
+
+      expect(setupState.formatResetTime(subscription, 'monthly')).toBe('13 天 17 小时后重置')
     } finally {
       vi.useRealTimers()
     }

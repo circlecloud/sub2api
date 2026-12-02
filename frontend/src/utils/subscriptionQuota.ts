@@ -14,6 +14,42 @@ export interface RemainingDurationParts {
   minutes: number
 }
 
+export type SubscriptionResetPeriod = 'daily' | 'weekly' | 'monthly'
+
+type SubscriptionResetTiming = Pick<
+  UserSubscription,
+  | 'daily_window_start'
+  | 'weekly_window_start'
+  | 'monthly_window_start'
+  | 'daily_reset_time'
+  | 'weekly_reset_time'
+  | 'monthly_reset_time'
+>
+
+const LEGACY_RESET_HOURS: Record<SubscriptionResetPeriod, number> = {
+  daily: 24,
+  weekly: 7 * 24,
+  monthly: 30 * 24
+}
+
+export function getSubscriptionResetTime(
+  subscription: SubscriptionResetTiming,
+  period: SubscriptionResetPeriod
+): Date | null {
+  const resetTime = subscription[`${period}_reset_time`]
+  if (resetTime) {
+    const authoritativeReset = new Date(resetTime)
+    if (Number.isFinite(authoritativeReset.getTime())) return authoritativeReset
+  }
+
+  const windowStart = subscription[`${period}_window_start`]
+  if (!windowStart) return null
+
+  const start = new Date(windowStart)
+  if (!Number.isFinite(start.getTime())) return null
+  return new Date(start.getTime() + LEGACY_RESET_HOURS[period] * 60 * 60 * 1000)
+}
+
 export function isOneTimeDailyQuota(
   subscription: Pick<UserSubscription, 'starts_at' | 'expires_at'>
 ): boolean {

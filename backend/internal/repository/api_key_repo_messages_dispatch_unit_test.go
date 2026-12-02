@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 )
@@ -61,6 +62,8 @@ func TestAPIKeyRepository_GetByKeyForAuth_PreservesMessagesDispatchModelConfig_S
 		}).
 		Save(ctx)
 	require.NoError(t, err)
+	_, err = repo.sql.ExecContext(ctx, `UPDATE groups SET extra = $1, subscription_concurrency = $2 WHERE id = $3`, `{"subscription":{"reset_type":"calendar","concurrency":6}}`, 6, group.ID)
+	require.NoError(t, err)
 
 	key := &service.APIKey{
 		UserID:  user.ID,
@@ -76,4 +79,6 @@ func TestAPIKeyRepository_GetByKeyForAuth_PreservesMessagesDispatchModelConfig_S
 	require.Equal(t, key.Name, got.Name)
 	require.NotNil(t, got.Group)
 	require.Equal(t, group.MessagesDispatchModelConfig, got.Group.MessagesDispatchModelConfig)
+	require.Equal(t, domain.SubscriptionResetTypeCalendar, got.Group.SubscriptionResetType())
+	require.Equal(t, 6, got.Group.SubscriptionConcurrencyValue())
 }

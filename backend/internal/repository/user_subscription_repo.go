@@ -18,6 +18,26 @@ type userSubscriptionRepository struct {
 	client *dbent.Client
 }
 
+func hydrateSubscriptionGroupExtra(ctx context.Context, executor sqlExecutor, subscription *service.UserSubscription) error {
+	if subscription == nil || subscription.Group == nil {
+		return nil
+	}
+	return hydrateGroupExtras(ctx, executor, subscription.Group)
+}
+
+func hydrateSubscriptionGroupExtras(ctx context.Context, executor sqlExecutor, subscriptions []service.UserSubscription) error {
+	byID := make(map[int64]*service.Group)
+	for i := range subscriptions {
+		if subscriptions[i].Group != nil {
+			byID[subscriptions[i].Group.ID] = subscriptions[i].Group
+		}
+	}
+	groups := make([]*service.Group, 0, len(byID))
+	for _, item := range byID {
+		groups = append(groups, item)
+	}
+	return hydrateGroupExtras(ctx, executor, groups...)
+}
 
 func NewUserSubscriptionRepository(client *dbent.Client) service.UserSubscriptionRepository {
 	return &userSubscriptionRepository{client: client}
@@ -73,7 +93,11 @@ func (r *userSubscriptionRepository) GetByID(ctx context.Context, id int64) (*se
 	if err != nil {
 		return nil, translatePersistenceError(err, service.ErrSubscriptionNotFound, nil)
 	}
-	return userSubscriptionEntityToService(m), nil
+	out := userSubscriptionEntityToService(m)
+	if err := hydrateSubscriptionGroupExtra(ctx, client, out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (r *userSubscriptionRepository) GetByIDForUpdate(ctx context.Context, id int64) (*service.UserSubscription, error) {
@@ -100,7 +124,11 @@ func (r *userSubscriptionRepository) GetByIDIncludeDeleted(ctx context.Context, 
 	if err != nil {
 		return nil, translatePersistenceError(err, service.ErrSubscriptionNotFound, nil)
 	}
-	return userSubscriptionEntityToServicePreserveStatus(m), nil
+	out := userSubscriptionEntityToServicePreserveStatus(m)
+	if err := hydrateSubscriptionGroupExtra(ctx, client, out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (r *userSubscriptionRepository) GetByUserIDAndGroupID(ctx context.Context, userID, groupID int64) (*service.UserSubscription, error) {
@@ -123,7 +151,11 @@ func (r *userSubscriptionRepository) getByUserIDAndGroupID(ctx context.Context, 
 	if err != nil {
 		return nil, translatePersistenceError(err, service.ErrSubscriptionNotFound, nil)
 	}
-	return userSubscriptionEntityToService(m), nil
+	out := userSubscriptionEntityToService(m)
+	if err := hydrateSubscriptionGroupExtra(ctx, client, out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (r *userSubscriptionRepository) GetActiveByUserIDAndGroupID(ctx context.Context, userID, groupID int64) (*service.UserSubscription, error) {
@@ -141,7 +173,11 @@ func (r *userSubscriptionRepository) GetActiveByUserIDAndGroupID(ctx context.Con
 	if err != nil {
 		return nil, translatePersistenceError(err, service.ErrSubscriptionNotFound, nil)
 	}
-	return userSubscriptionEntityToService(m), nil
+	out := userSubscriptionEntityToService(m)
+	if err := hydrateSubscriptionGroupExtra(ctx, client, out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (r *userSubscriptionRepository) Update(ctx context.Context, sub *service.UserSubscription) error {
@@ -217,7 +253,11 @@ func (r *userSubscriptionRepository) ListByUserID(ctx context.Context, userID in
 	if err != nil {
 		return nil, err
 	}
-	return userSubscriptionEntitiesToService(subs), nil
+	result := userSubscriptionEntitiesToService(subs)
+	if err := hydrateSubscriptionGroupExtras(ctx, client, result); err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 func (r *userSubscriptionRepository) ListActiveByUserID(ctx context.Context, userID int64) ([]service.UserSubscription, error) {
@@ -235,7 +275,11 @@ func (r *userSubscriptionRepository) ListActiveByUserID(ctx context.Context, use
 	if err != nil {
 		return nil, err
 	}
-	return userSubscriptionEntitiesToService(subs), nil
+	result := userSubscriptionEntitiesToService(subs)
+	if err := hydrateSubscriptionGroupExtras(ctx, client, result); err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 func (r *userSubscriptionRepository) ListByGroupID(ctx context.Context, groupID int64, params pagination.PaginationParams) ([]service.UserSubscription, *pagination.PaginationResult, error) {
@@ -258,7 +302,11 @@ func (r *userSubscriptionRepository) ListByGroupID(ctx context.Context, groupID 
 		return nil, nil, err
 	}
 
-	return userSubscriptionEntitiesToService(subs), paginationResultFromTotal(int64(total), params), nil
+	result := userSubscriptionEntitiesToService(subs)
+	if err := hydrateSubscriptionGroupExtras(ctx, client, result); err != nil {
+		return nil, nil, err
+	}
+	return result, paginationResultFromTotal(int64(total), params), nil
 }
 
 func (r *userSubscriptionRepository) List(ctx context.Context, params pagination.PaginationParams, userID, groupID *int64, status, platform, sortBy, sortOrder string) ([]service.UserSubscription, *pagination.PaginationResult, error) {
@@ -354,6 +402,9 @@ func (r *userSubscriptionRepository) List(ctx context.Context, params pagination
 		if err := r.attachUserSubscriptionRelations(ctx, result); err != nil {
 			return nil, nil, err
 		}
+	}
+	if err := hydrateSubscriptionGroupExtras(ctx, client, result); err != nil {
+		return nil, nil, err
 	}
 
 	return result, paginationResultFromTotal(int64(total), params), nil

@@ -13,6 +13,32 @@ func TestValidatePlanRequired_AllValid(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestComputeValidityDaysAcceptsSingularAndPluralUnits(t *testing.T) {
+	tests := []struct {
+		name string
+		days int
+		unit string
+		want int
+	}{
+		{name: "day singular", days: 3, unit: "day", want: 3},
+		{name: "day plural", days: 3, unit: "days", want: 3},
+		{name: "empty", days: 3, unit: "", want: 3},
+		{name: "unknown", days: 3, unit: "fortnight", want: 3},
+		{name: "week singular", days: 3, unit: "week", want: 21},
+		{name: "week plural", days: 3, unit: "weeks", want: 21},
+		{name: "week with spaces and case", days: 3, unit: " WEEKS ", want: 21},
+		{name: "month singular", days: 3, unit: "month", want: 90},
+		{name: "month plural", days: 3, unit: "months", want: 90},
+		{name: "month with spaces and case", days: 3, unit: " MONTHS ", want: 90},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, psComputeValidityDays(tt.days, tt.unit))
+		})
+	}
+}
+
 func TestValidatePlanRequired_EmptyName(t *testing.T) {
 	err := validatePlanRequired("", 1, 9.99, 30, "days", nil)
 	require.Error(t, err)
@@ -127,6 +153,29 @@ func TestValidatePlanPatch_ValidOriginalPrice(t *testing.T) {
 func TestValidatePlanPatch_NilOriginalPrice(t *testing.T) {
 	err := validatePlanPatch(UpdatePlanRequest{OriginalPrice: nil})
 	require.NoError(t, err)
+}
+
+func TestValidatePlanPatch_NormalizePlanValidityUnit(t *testing.T) {
+	tests := []struct {
+		name string
+		unit string
+		want string
+	}{
+		{name: "day singular", unit: "day", want: "day"},
+		{name: "day plural", unit: "days", want: "day"},
+		{name: "week singular", unit: "week", want: "week"},
+		{name: "week plural", unit: "weeks", want: "week"},
+		{name: "month singular", unit: "month", want: "month"},
+		{name: "month plural", unit: "months", want: "month"},
+		{name: "trim and lower", unit: " MONTHS ", want: "month"},
+		{name: "unknown", unit: "fortnight", want: "fortnight"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, normalizePlanValidityUnit(tt.unit))
+		})
+	}
 }
 
 // --- validatePlanPatch: other fields ---

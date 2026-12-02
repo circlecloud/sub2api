@@ -12,7 +12,9 @@ import (
 	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
+	"github.com/Wei-Shaw/sub2api/ent/subscriptionplan"
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
@@ -66,6 +68,13 @@ type SubscriptionService struct {
 
 	maintenanceQueue *SubscriptionMaintenanceQueue
 	now              func() time.Time
+}
+
+func (s *SubscriptionService) currentTime() time.Time {
+	if s != nil && s.now != nil {
+		return s.now()
+	}
+	return time.Now()
 }
 
 type SubscriptionServiceOption func(*SubscriptionService)
@@ -630,23 +639,23 @@ func (s *SubscriptionService) withSubscriptionUpdateTx(ctx context.Context, upda
 func (s *SubscriptionService) updateExistingSubscriptionTerm(
 	ctx context.Context,
 	subscriptionID int64,
+	group *Group,
 	validityDays int,
 	notes string,
 	assignmentSemantics bool,
+	operationAt time.Time,
 ) error {
 	return s.withSubscriptionUpdateTx(ctx, func(execCtx context.Context) error {
 		existingSub, err := s.userSubRepo.GetByIDForUpdate(execCtx, subscriptionID)
 		if err != nil {
 			return fmt.Errorf("lock subscription for renewal: %w", err)
 		}
+		existingSub.Group = group
 		if assignmentSemantics && existingSub.Status == SubscriptionStatusSuspended {
 			return nil
 		}
 
-		now := time.Now()
-		if s.now != nil {
-			now = s.now()
-		}
+		now := operationAt
 		isExpired := !existingSub.ExpiresAt.After(now)
 		if assignmentSemantics {
 			isExpired = existingSub.Status == SubscriptionStatusExpired ||
@@ -691,15 +700,13 @@ func (s *SubscriptionService) updateExistingSubscriptionTerm(
 
 func renewedSubscriptionTerm(existingSub *UserSubscription, notes string, startsAt, expiresAt time.Time) *UserSubscription {
 	renewed := *existingSub
-	// 日窗口按日历日对齐（0 点刷新）；周/月窗口按订阅期限对齐（锚点为新周期起点）。
-	dailyWindowStart := timezone.StartOfDay(startsAt)
-	periodicWindowStart := startsAt
+	dailyWindowStart, weeklyWindowStart, monthlyWindowStart := subscriptionWindowStarts(existingSub.Group, startsAt)
 	renewed.StartsAt = startsAt
 	renewed.ExpiresAt = expiresAt
 	renewed.Status = SubscriptionStatusActive
 	renewed.DailyWindowStart = &dailyWindowStart
-	renewed.WeeklyWindowStart = &periodicWindowStart
-	renewed.MonthlyWindowStart = &periodicWindowStart
+	renewed.WeeklyWindowStart = &weeklyWindowStart
+	renewed.MonthlyWindowStart = &monthlyWindowStart
 	renewed.DailyUsageUSD = 0
 	renewed.WeeklyUsageUSD = 0
 	renewed.MonthlyUsageUSD = 0
@@ -730,7 +737,6 @@ func (s *SubscriptionService) createSubscription(ctx context.Context, input *Ass
 		validityDays = MaxValidityDays
 	}
 
-	now := time.Now()
 	expiresAt := now.AddDate(0, 0, validityDays)
 	if expiresAt.After(MaxExpiresAt) {
 		expiresAt = MaxExpiresAt
@@ -746,6 +752,12 @@ func (s *SubscriptionService) createSubscription(ctx context.Context, input *Ass
 		Notes:      input.Notes,
 		CreatedAt:  now,
 		UpdatedAt:  now,
+	}
+	if group != nil && group.SubscriptionResetType() == domain.SubscriptionResetTypePurchase {
+		dailyWindowStart, weeklyWindowStart, monthlyWindowStart := subscriptionWindowStarts(group, now)
+		sub.DailyWindowStart = &dailyWindowStart
+		sub.WeeklyWindowStart = &weeklyWindowStart
+		sub.MonthlyWindowStart = &monthlyWindowStart
 	}
 	// 只有当 AssignedBy > 0 时才设置（0 表示系统分配，如兑换码）
 	if input.AssignedBy > 0 {
@@ -844,11 +856,10 @@ func (s *SubscriptionService) assignSubscriptionWithReuse(ctx context.Context, i
 		if getErr != nil {
 			return nil, false, getErr
 		}
-		now := time.Now()
 		if sub.Status == SubscriptionStatusExpired ||
-			(sub.Status != SubscriptionStatusSuspended && !sub.ExpiresAt.After(now)) {
+			(sub.Status != SubscriptionStatusSuspended && !sub.ExpiresAt.After(operationAt)) {
 			validityDays := normalizeAssignValidityDays(input.ValidityDays)
-			if err := s.updateExistingSubscriptionTerm(ctx, sub.ID, validityDays, input.Notes, true); err != nil {
+			if err := s.updateExistingSubscriptionTerm(ctx, sub.ID, group, validityDays, input.Notes, true, operationAt); err != nil {
 				return nil, false, err
 			}
 			s.maybeInvalidateAssignmentCaches(ctx, input.UserID, input.GroupID, false)
@@ -863,7 +874,7 @@ func (s *SubscriptionService) assignSubscriptionWithReuse(ctx context.Context, i
 		return sub, true, nil
 	}
 
-	sub, err := s.createSubscription(ctx, input)
+	sub, err := s.createSubscription(ctx, input, group, operationAt)
 	if err != nil {
 		if errors.Is(err, ErrSubscriptionAlreadyExists) {
 			existing, getErr := s.userSubRepo.GetByUserIDAndGroupID(ctx, input.UserID, input.GroupID)
@@ -1465,9 +1476,45 @@ func startOfDay(t time.Time) time.Time {
 	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location())
 }
 
-// CheckAndActivateWindow 检查并激活窗口（首次使用时）
+func subscriptionWindowStarts(group *Group, at time.Time) (daily, weekly, monthly time.Time) {
+	if group == nil {
+		return at, at, at
+	}
+	switch group.SubscriptionResetType() {
+	case domain.SubscriptionResetTypeCalendar:
+		return timezone.StartOfDay(at), timezone.StartOfWeek(at), timezone.StartOfMonth(at)
+	case domain.SubscriptionResetTypePurchase:
+		anchor := timezone.StartOfDay(at)
+		return anchor, anchor, anchor
+	default:
+		return at, at, at
+	}
+}
+
+func (s *SubscriptionService) resetSubscriptionUsageAt(ctx context.Context, id int64, group *Group, daily, weekly, monthly bool, resetAt time.Time) error {
+	dailyStart, weeklyStart, monthlyStart := subscriptionWindowStarts(group, resetAt)
+	if weeklyStart.Equal(monthlyStart) {
+		return s.userSubRepo.ResetUsageWindows(ctx, id, daily, weekly, monthly, dailyStart, weeklyStart)
+	}
+	if daily {
+		if err := s.userSubRepo.ResetUsageWindows(ctx, id, true, false, false, dailyStart, dailyStart); err != nil {
+			return err
+		}
+	}
+	if weekly {
+		if err := s.userSubRepo.ResetUsageWindows(ctx, id, false, true, false, weeklyStart, weeklyStart); err != nil {
+			return err
+		}
+	}
+	if monthly {
+		return s.userSubRepo.ResetUsageWindows(ctx, id, false, false, true, monthlyStart, monthlyStart)
+	}
+	return nil
+}
+
+// CheckAndActivateWindow 检查并激活待激活窗口（首次使用时）
 func (s *SubscriptionService) CheckAndActivateWindow(ctx context.Context, sub *UserSubscription) error {
-	return s.checkAndActivateWindowAt(ctx, sub, s.now())
+	return s.checkAndActivateWindowAt(ctx, sub, s.currentTime())
 }
 
 func (s *SubscriptionService) checkAndActivateWindowAt(ctx context.Context, sub *UserSubscription, windowStart time.Time) error {
@@ -1478,9 +1525,36 @@ func (s *SubscriptionService) checkAndActivateWindowAt(ctx context.Context, sub 
 		return nil
 	}
 
-	// 日窗口锚定当天 0 点（日历日语义）；周/月窗口锚定首次使用时刻（期限对齐语义，
-	// 锚点不得早于 StartsAt，否则最后一个不完整周期会重复发放额度，见 issue #5051）。
-	return s.userSubRepo.ActivateWindows(ctx, sub.ID, timezone.StartOfDay(now), now)
+	dailyStart, weeklyStart, monthlyStart := subscriptionWindowStarts(sub.Group, windowStart)
+	if daily && weekly && monthly && weeklyStart.Equal(monthlyStart) {
+		if err := s.userSubRepo.ActivateWindows(ctx, sub.ID, dailyStart, weeklyStart); err != nil {
+			return err
+		}
+		sub.DailyWindowStart = &dailyStart
+		sub.WeeklyWindowStart = &weeklyStart
+		sub.MonthlyWindowStart = &monthlyStart
+		return nil
+	}
+	for _, pending := range []struct {
+		enabled                bool
+		start                  time.Time
+		daily, weekly, monthly bool
+		target                 **time.Time
+	}{
+		{daily, dailyStart, true, false, false, &sub.DailyWindowStart},
+		{weekly, weeklyStart, false, true, false, &sub.WeeklyWindowStart},
+		{monthly, monthlyStart, false, false, true, &sub.MonthlyWindowStart},
+	} {
+		if !pending.enabled {
+			continue
+		}
+		if err := s.userSubRepo.ActivatePendingWindows(ctx, sub.ID, pending.start, pending.daily, pending.weekly, pending.monthly); err != nil {
+			return err
+		}
+		start := pending.start
+		*pending.target = &start
+	}
+	return nil
 }
 
 // AdminResetQuota manually resets the daily, weekly, and/or monthly usage windows.
@@ -1508,10 +1582,16 @@ func (s *SubscriptionService) AdminResetQuota(ctx context.Context, subscriptionI
 	if err != nil {
 		return nil, err
 	}
-	now := s.now()
-	// 日窗口锚点取当天 0 点：手动重置只清空用量，不改变“每天 0 点刷新”的节奏。
-	// 周/月窗口保持锚定重置时刻（期限对齐滚动窗口语义）。
-	if err := s.userSubRepo.ResetUsageWindows(ctx, sub.ID, resetDaily, resetWeekly, resetMonthly, timezone.StartOfDay(now), now); err != nil {
+	now := s.currentTime()
+	group := sub.Group
+	if group == nil {
+		group, err = s.groupRepo.GetByID(execCtx, sub.GroupID)
+		if err != nil {
+			return nil, err
+		}
+		sub.Group = group
+	}
+	if err := s.resetSubscriptionUsageAt(execCtx, sub.ID, group, resetDaily, resetWeekly, resetMonthly, now); err != nil {
 		return nil, err
 	}
 	if s.redeemRepo != nil {
@@ -1637,7 +1717,11 @@ func (s *SubscriptionService) CheckUsageLimits(ctx context.Context, sub *UserSub
 // 仅做内存检查，不触发 DB 写入。调用方必须在放行请求前同步完成窗口维护。
 // 返回 needsMaintenance 表示是否需要执行窗口维护并回读数据库快照。
 func (s *SubscriptionService) ValidateAndCheckLimits(sub *UserSubscription, group *Group) (needsMaintenance bool, err error) {
-	now := s.now()
+	return s.validateAndCheckLimitsAt(sub, group, s.currentTime())
+}
+
+func (s *SubscriptionService) validateAndCheckLimitsAt(sub *UserSubscription, group *Group, now time.Time) (needsMaintenance bool, err error) {
+	sub.Group = group
 	// 1. 验证订阅状态
 	if sub.Status == SubscriptionStatusExpired {
 		return false, ErrSubscriptionExpired
@@ -1696,6 +1780,7 @@ func (s *SubscriptionService) DoWindowMaintenance(sub *UserSubscription) {
 	if s == nil {
 		return
 	}
+	maintenanceAt := s.currentTime()
 	if s.maintenanceQueue != nil {
 		err := s.maintenanceQueue.TryEnqueue(func() {
 			s.doWindowMaintenanceAt(sub, maintenanceAt)
@@ -1811,11 +1896,13 @@ func (s *SubscriptionService) GetSubscriptionProgress(ctx context.Context, subsc
 
 // calculateProgress 根据已加载的订阅和分组数据计算使用进度（纯内存计算，无 DB 查询）
 func (s *SubscriptionService) calculateProgress(sub *UserSubscription, group *Group) *SubscriptionProgress {
+	sub.Group = group
+	now := s.currentTime()
 	progress := &SubscriptionProgress{
 		ID:            sub.ID,
 		GroupName:     group.Name,
 		ExpiresAt:     sub.ExpiresAt,
-		ExpiresInDays: sub.DaysRemaining(),
+		ExpiresInDays: sub.daysRemainingAt(now),
 	}
 
 	// 日进度
@@ -1832,7 +1919,7 @@ func (s *SubscriptionService) calculateProgress(sub *UserSubscription, group *Gr
 			Percentage:      (sub.DailyUsageUSD / limit) * 100,
 			WindowStart:     *sub.DailyWindowStart,
 			ResetsAt:        resetsAt,
-			ResetsInSeconds: int64(time.Until(resetsAt).Seconds()),
+			ResetsInSeconds: int64(resetsAt.Sub(now).Seconds()),
 		}
 		if progress.Daily.RemainingUSD < 0 {
 			progress.Daily.RemainingUSD = 0
@@ -1859,7 +1946,7 @@ func (s *SubscriptionService) calculateProgress(sub *UserSubscription, group *Gr
 			Percentage:      (sub.WeeklyUsageUSD / limit) * 100,
 			WindowStart:     *sub.WeeklyWindowStart,
 			ResetsAt:        resetsAt,
-			ResetsInSeconds: int64(time.Until(resetsAt).Seconds()),
+			ResetsInSeconds: int64(resetsAt.Sub(now).Seconds()),
 		}
 		if progress.Weekly.RemainingUSD < 0 {
 			progress.Weekly.RemainingUSD = 0
@@ -1886,7 +1973,7 @@ func (s *SubscriptionService) calculateProgress(sub *UserSubscription, group *Gr
 			Percentage:      (sub.MonthlyUsageUSD / limit) * 100,
 			WindowStart:     *sub.MonthlyWindowStart,
 			ResetsAt:        resetsAt,
-			ResetsInSeconds: int64(time.Until(resetsAt).Seconds()),
+			ResetsInSeconds: int64(resetsAt.Sub(now).Seconds()),
 		}
 		if progress.Monthly.RemainingUSD < 0 {
 			progress.Monthly.RemainingUSD = 0
@@ -1939,13 +2026,316 @@ func (s *SubscriptionService) ValidateSubscription(ctx context.Context, sub *Use
 	return nil
 }
 
+const quotaResetUsageThreshold = 0.95
 
+// reachedQuotaLimits returns quota dimensions whose usage has reached the reset threshold.
+func reachedQuotaLimits(sub *UserSubscription, group *Group) []string {
+	if sub == nil || group == nil {
+		return nil
+	}
+	limits := make([]string, 0, 3)
+	if group.HasDailyLimit() && isQuotaResetThresholdReached(sub.DailyUsageUSD, *group.DailyLimitUSD) {
+		limits = append(limits, "daily")
+	}
+	if group.HasWeeklyLimit() && isQuotaResetThresholdReached(sub.WeeklyUsageUSD, *group.WeeklyLimitUSD) {
+		limits = append(limits, "weekly")
+	}
+	if group.HasMonthlyLimit() && isQuotaResetThresholdReached(sub.MonthlyUsageUSD, *group.MonthlyLimitUSD) {
+		limits = append(limits, "monthly")
+	}
+	return limits
+}
 
+func isQuotaResetThresholdReached(usage, limit float64) bool {
+	return limit > 0 && usage >= limit*quotaResetUsageThreshold
+}
 
+// isAnyQuotaLimitReached 检查用户订阅是否有任意一个限额维度的使用量已达到手动重置阈值。
+func isAnyQuotaLimitReached(sub *UserSubscription, group *Group) bool {
+	return len(reachedQuotaLimits(sub, group)) > 0
+}
 
+// ResetQuotaResult holds the result of a user-initiated quota reset.
+type ResetQuotaResult struct {
+	Subscription      *UserSubscription `json:"subscription"`
+	DaysConsumed      int               `json:"days_consumed"`
+	Resets            []string          `json:"resets"` // "daily", "weekly", "monthly"
+	PreviousExpiresAt time.Time         `json:"previous_expires_at"`
+	NewExpiresAt      time.Time         `json:"new_expires_at"`
+	Note              string            `json:"note"`
+}
 
+func (s *SubscriptionService) UserResetQuotaByPlan(ctx context.Context, userID, groupID, planID int64) (*ResetQuotaResult, error) {
+	// 1. 在事务内加锁读取订阅，避免并发重置/续期丢失更新。
+	execCtx := ctx
+	var tx *dbent.Tx
+	committed := false
+	if dbent.TxFromContext(ctx) == nil && s.entClient != nil {
+		var err error
+		tx, err = s.entClient.Tx(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("begin transaction: %w", err)
+		}
+		execCtx = dbent.NewTxContext(ctx, tx)
+		defer func() {
+			if !committed {
+				_ = tx.Rollback()
+			}
+		}()
+	}
+	entClient := s.entClient
+	if activeTx := dbent.TxFromContext(execCtx); activeTx != nil {
+		entClient = activeTx.Client()
+	}
 
+	sub, err := s.userSubRepo.GetByUserIDAndGroupIDForUpdate(execCtx, userID, groupID)
+	if err != nil {
+		if errors.Is(err, ErrSubscriptionNotFound) {
+			return nil, ErrSubscriptionNotFound
+		}
+		return nil, err
+	}
+	now := s.currentTime()
+	if sub.Status != SubscriptionStatusActive || !sub.ExpiresAt.After(now) {
+		return nil, ErrSubscriptionNotFound
+	}
 
+	// 2. 查询套餐并验证归属/重置开关
+	plan, err := entClient.SubscriptionPlan.Get(execCtx, planID)
+	if err != nil {
+		return nil, infraerrors.BadRequest("PLAN_NOT_FOUND", "subscription plan not found")
+	}
+	if plan.GroupID != groupID {
+		return nil, infraerrors.BadRequest("PLAN_GROUP_MISMATCH", "plan does not belong to the specified group")
+	}
+	if !plan.ResetEnabled {
+		return nil, infraerrors.BadRequest("PLAN_RESET_DISABLED", "quota reset is disabled for this plan")
+	}
+
+	// 3. 校验是否有任意限额达到手动重置阈值
+	group, err := s.groupRepo.GetByID(ctx, groupID)
+	if err != nil {
+		return nil, err
+	}
+	if !isAnyQuotaLimitReached(sub, group) {
+		return nil, infraerrors.BadRequest("QUOTA_NOT_REACHED", "no quota usage has reached 95%, reset is not allowed")
+	}
+
+	// 4. 计算重置维度与到期时间。日限额重置扣减后必须剩余 >24h；
+	// 周/月限额重置允许补偿到套餐天数 - 1 天，并单独记录补偿时长。
+	validityDays := psComputeValidityDays(plan.ValidityDays, plan.ValidityUnit)
+	resets := resetDimensionsForValidityDaysAndGroup(validityDays, group)
+	if len(resets) == 0 {
+		return nil, infraerrors.BadRequest("PLAN_RESET_NO_LIMITS", "plan does not reset any configured quota limit")
+	}
+
+	previousExpiresAt := sub.ExpiresAt
+	newExpiresAt, compensationDuration, ok := calculateQuotaResetExpiry(now, previousExpiresAt, validityDays, resets)
+	if !ok {
+		return nil, infraerrors.BadRequest("INSUFFICIENT_DAYS", "insufficient remaining days for quota reset")
+	}
+	deductedDays := validityDays
+	resetQuotaUSD := quotaResetAmountUSD(group, resets)
+	note := quotaResetNote(plan.Name, deductedDays, previousExpiresAt, newExpiresAt, resets)
+
+	// 7. 在事务中扣减时长、重置窗口、写兑换记录并追加订阅备注，避免半成功。
+	if err := s.userSubRepo.ExtendExpiry(execCtx, sub.ID, newExpiresAt); err != nil {
+		return nil, err
+	}
+	if err := s.resetQuotaWindows(execCtx, entClient, sub, group, validityDays, now); err != nil {
+		return nil, err
+	}
+	if err := s.appendSubscriptionResetNote(execCtx, sub, note); err != nil {
+		return nil, err
+	}
+	if s.redeemRepo != nil {
+		usedAt := now
+		resetNote, err := quotaResetAuditNote(plan.Name, group, groupID, deductedDays, resetQuotaUSD, resets, previousExpiresAt, newExpiresAt, usedAt)
+		if err != nil {
+			return nil, fmt.Errorf("marshal quota reset audit note: %w", err)
+		}
+		deductionNote, err := quotaResetDeductionAuditNote(plan.Name, group, groupID, deductedDays, resets, previousExpiresAt, newExpiresAt, usedAt)
+		if err != nil {
+			return nil, fmt.Errorf("marshal quota reset deduction audit note: %w", err)
+		}
+		resetCodePrefix := fmt.Sprintf("RESET-%d-%d", now.Unix(), rand.IntN(9999))
+		deductionRecord := &RedeemCode{
+			Code:         resetCodePrefix + "-D",
+			Type:         RedeemTypeSubscriptionDeduct,
+			Value:        -float64(deductedDays),
+			Status:       StatusUsed,
+			UsedBy:       &userID,
+			UsedAt:       &usedAt,
+			Notes:        deductionNote,
+			GroupID:      &groupID,
+			ValidityDays: deductedDays,
+		}
+		if err := s.redeemRepo.Create(execCtx, deductionRecord); err != nil {
+			return nil, err
+		}
+		resetRecord := &RedeemCode{
+			Code:         resetCodePrefix + "-Q",
+			Type:         RedeemTypeQuotaReset,
+			Value:        resetQuotaUSD,
+			Status:       StatusUsed,
+			UsedBy:       &userID,
+			UsedAt:       &usedAt,
+			Notes:        resetNote,
+			GroupID:      &groupID,
+			ValidityDays: deductedDays,
+		}
+		if err := s.redeemRepo.Create(execCtx, resetRecord); err != nil {
+			return nil, err
+		}
+		if compensationDuration > 0 {
+			compensationDays := compensationDuration.Hours() / 24
+			compensationNote, err := quotaResetCompensationAuditNote(plan.Name, group, groupID, compensationDays, resets, previousExpiresAt.AddDate(0, 0, -validityDays), newExpiresAt, usedAt)
+			if err != nil {
+				return nil, fmt.Errorf("marshal quota reset compensation audit note: %w", err)
+			}
+			compensationRecord := &RedeemCode{
+				Code:         resetCodePrefix + "-C",
+				Type:         RedeemTypeSubscription,
+				Value:        compensationDays,
+				Status:       StatusUsed,
+				UsedBy:       &userID,
+				UsedAt:       &usedAt,
+				Notes:        compensationNote,
+				GroupID:      &groupID,
+				ValidityDays: int(compensationDays),
+			}
+			if err := s.redeemRepo.Create(execCtx, compensationRecord); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if tx != nil {
+		if err := tx.Commit(); err != nil {
+			return nil, fmt.Errorf("commit transaction: %w", err)
+		}
+		committed = true
+	}
+
+	// 8. 失效缓存并广播跨实例 L1 失效
+	s.invalidateSubscription(ctx, sub.UserID, sub.GroupID)
+
+	// 9. 返回结果
+	updatedSub, err := s.userSubRepo.GetByID(ctx, sub.ID)
+	if err != nil {
+		return nil, err
+	}
+	return &ResetQuotaResult{
+		Subscription:      updatedSub,
+		DaysConsumed:      deductedDays,
+		Resets:            resets,
+		PreviousExpiresAt: previousExpiresAt,
+		NewExpiresAt:      newExpiresAt,
+		Note:              note,
+	}, nil
+}
+
+func (s *SubscriptionService) resetQuotaWindows(ctx context.Context, entClient *dbent.Client, sub *UserSubscription, group *Group, validityDays int, resetAt time.Time) error {
+	if tx := dbent.TxFromContext(ctx); tx != nil {
+		entClient = tx.Client()
+	}
+	if validityDays >= 30 {
+		return s.resetSubscriptionUsageAt(ctx, sub.ID, group, true, true, true, resetAt)
+	}
+	if validityDays >= 7 {
+		if err := s.resetSubscriptionUsageAt(ctx, sub.ID, group, true, true, false, resetAt); err != nil {
+			return err
+		}
+		if group.HasWeeklyLimit() && group.HasMonthlyLimit() {
+			deduct := *group.WeeklyLimitUSD
+			if sub.MonthlyUsageUSD > 0 && deduct > 0 {
+				actualDeduct := minFloat64(deduct, sub.MonthlyUsageUSD)
+				_, err := entClient.UserSubscription.UpdateOneID(sub.ID).
+					AddMonthlyUsageUsd(-actualDeduct).
+					Save(ctx)
+				return err
+			}
+		}
+		return nil
+	}
+	if validityDays >= 1 {
+		if err := s.resetSubscriptionUsageAt(ctx, sub.ID, group, true, false, false, resetAt); err != nil {
+			return err
+		}
+		if group.HasDailyLimit() {
+			deduct := *group.DailyLimitUSD
+			if deduct > 0 {
+				if group.HasWeeklyLimit() && sub.WeeklyUsageUSD > 0 {
+					actualDeduct := minFloat64(deduct, sub.WeeklyUsageUSD)
+					if _, err := entClient.UserSubscription.UpdateOneID(sub.ID).
+						AddWeeklyUsageUsd(-actualDeduct).
+						Save(ctx); err != nil {
+						return err
+					}
+				}
+				if group.HasMonthlyLimit() && sub.MonthlyUsageUSD > 0 {
+					actualDeduct := minFloat64(deduct, sub.MonthlyUsageUSD)
+					if _, err := entClient.UserSubscription.UpdateOneID(sub.ID).
+						AddMonthlyUsageUsd(-actualDeduct).
+						Save(ctx); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func minFloat64(a, b float64) float64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func calculateQuotaResetExpiry(now, previousExpiresAt time.Time, validityDays int, resets []string) (time.Time, time.Duration, bool) {
+	if validityDays <= 0 {
+		return time.Time{}, 0, false
+	}
+
+	newExpiresAt := previousExpiresAt.AddDate(0, 0, -validityDays)
+	remainingAfterDeduction := newExpiresAt.Sub(now)
+	if quotaResetAllowsDateCompensation(resets) {
+		if !previousExpiresAt.After(now.Add(time.Duration(validityDays) * 24 * time.Hour)) {
+			return time.Time{}, 0, false
+		}
+		targetRemaining := time.Duration(validityDays-1) * 24 * time.Hour
+		if remainingAfterDeduction < targetRemaining {
+			compensatedExpiresAt := now.Add(targetRemaining)
+			return compensatedExpiresAt, compensatedExpiresAt.Sub(newExpiresAt), true
+		}
+		return newExpiresAt, 0, true
+	}
+
+	if remainingAfterDeduction <= 24*time.Hour {
+		return time.Time{}, 0, false
+	}
+	return newExpiresAt, 0, true
+}
+
+func quotaResetAllowsDateCompensation(resets []string) bool {
+	for _, reset := range resets {
+		if reset == "weekly" || reset == "monthly" {
+			return true
+		}
+	}
+	return false
+}
+
+func requiredRemainingDaysForQuotaReset(validityDays int, resets []string) int {
+	if validityDays <= 0 {
+		return 0
+	}
+	if quotaResetAllowsDateCompensation(resets) {
+		return validityDays
+	}
+	return validityDays + 1
+}
 
 func quotaResetCompensationNote(planName string, compensation time.Duration, previousExpiresAt, newExpiresAt time.Time) string {
 	return fmt.Sprintf(
@@ -1957,6 +2347,29 @@ func quotaResetCompensationNote(planName string, compensation time.Duration, pre
 	)
 }
 
+func formatQuotaResetCompensationDuration(duration time.Duration) string {
+	if duration%time.Hour == 0 {
+		hours := int(duration / time.Hour)
+		if hours%24 == 0 {
+			return fmt.Sprintf("%d天", hours/24)
+		}
+		return fmt.Sprintf("%d小时", hours)
+	}
+	minutes := int(duration.Round(time.Minute) / time.Minute)
+	return fmt.Sprintf("%d分钟", minutes)
+}
+
+func (s *SubscriptionService) appendSubscriptionResetNote(ctx context.Context, sub *UserSubscription, note string) error {
+	if strings.TrimSpace(note) == "" {
+		return nil
+	}
+	newNotes := sub.Notes
+	if strings.TrimSpace(newNotes) != "" {
+		newNotes += "\n"
+	}
+	newNotes += note
+	return s.userSubRepo.UpdateNotes(ctx, sub.ID, newNotes)
+}
 
 func resetDimensionsForValidityDays(validityDays int) []string {
 	resets := make([]string, 0, 3)
@@ -1972,6 +2385,16 @@ func resetDimensionsForValidityDays(validityDays int) []string {
 	return resets
 }
 
+func resetDimensionsForValidityDaysAndGroup(validityDays int, group *Group) []string {
+	resets := resetDimensionsForValidityDays(validityDays)
+	filtered := resets[:0]
+	for _, dim := range resets {
+		if resetDimensionHasLimit(group, dim) {
+			filtered = append(filtered, dim)
+		}
+	}
+	return filtered
+}
 
 func quotaResetNote(planName string, actualConsumed int, previousExpiresAt, newExpiresAt time.Time, resets []string) string {
 	return fmt.Sprintf(
@@ -1984,13 +2407,231 @@ func quotaResetNote(planName string, actualConsumed int, previousExpiresAt, newE
 	)
 }
 
+const subscriptionQuotaEventSchema = "subscription_quota_event/v1"
 
+type subscriptionQuotaEventNote struct {
+	Schema               string    `json:"schema"`
+	Event                string    `json:"event"`
+	Reason               string    `json:"reason,omitempty"`
+	PlanName             string    `json:"plan_name"`
+	GroupID              int64     `json:"group_id"`
+	GroupName            string    `json:"group_name"`
+	GroupDailyLimitUSD   float64   `json:"group_daily_limit_usd"`
+	GroupWeeklyLimitUSD  float64   `json:"group_weekly_limit_usd"`
+	GroupMonthlyLimitUSD float64   `json:"group_monthly_limit_usd"`
+	ResetQuotaUSD        float64   `json:"reset_quota_usd,omitempty"`
+	ConsumedDays         int       `json:"consumed_days,omitempty"`
+	DeductedDays         int       `json:"deducted_days,omitempty"`
+	CompensationDays     float64   `json:"compensation_days,omitempty"`
+	Resets               []string  `json:"resets"`
+	PreviousExpiresAt    time.Time `json:"previous_expires_at"`
+	NewExpiresAt         time.Time `json:"new_expires_at"`
+	OccurredAt           time.Time `json:"occurred_at"`
+}
 
+func quotaResetAuditNote(planName string, group *Group, groupID int64, actualConsumed int, resetQuotaUSD float64, resets []string, previousExpiresAt, newExpiresAt, occurredAt time.Time) (string, error) {
+	note := newSubscriptionQuotaEventNote("quota_reset", "quota_reset", planName, group, groupID, actualConsumed, 0, resetQuotaUSD, resets, previousExpiresAt, newExpiresAt, occurredAt)
+	return marshalSubscriptionQuotaEventNote(note)
+}
 
+func quotaResetDeductionAuditNote(planName string, group *Group, groupID int64, actualConsumed int, resets []string, previousExpiresAt, newExpiresAt, occurredAt time.Time) (string, error) {
+	note := newSubscriptionQuotaEventNote("subscription_deduct", "quota_reset", planName, group, groupID, 0, actualConsumed, 0, resets, previousExpiresAt, newExpiresAt, occurredAt)
+	return marshalSubscriptionQuotaEventNote(note)
+}
 
+func quotaResetCompensationAuditNote(planName string, group *Group, groupID int64, compensationDays float64, resets []string, previousExpiresAt, newExpiresAt, occurredAt time.Time) (string, error) {
+	note := newSubscriptionQuotaEventNote("subscription_compensation", "quota_reset", planName, group, groupID, 0, 0, 0, resets, previousExpiresAt, newExpiresAt, occurredAt)
+	note.CompensationDays = compensationDays
+	return marshalSubscriptionQuotaEventNote(note)
+}
 
+func quotaResetAdminAuditNote(group *Group, groupID int64, resetQuotaUSD float64, resets []string, occurredAt time.Time) (string, error) {
+	note := newSubscriptionQuotaEventNote("quota_reset", "admin_reset", "", group, groupID, 0, 0, resetQuotaUSD, resets, time.Time{}, time.Time{}, occurredAt)
+	return marshalSubscriptionQuotaEventNote(note)
+}
 
+func newSubscriptionQuotaEventNote(event, reason, planName string, group *Group, groupID int64, consumedDays, deductedDays int, resetQuotaUSD float64, resets []string, previousExpiresAt, newExpiresAt, occurredAt time.Time) subscriptionQuotaEventNote {
+	note := subscriptionQuotaEventNote{
+		Schema:            subscriptionQuotaEventSchema,
+		Event:             event,
+		Reason:            reason,
+		PlanName:          planName,
+		GroupID:           groupID,
+		ResetQuotaUSD:     resetQuotaUSD,
+		ConsumedDays:      consumedDays,
+		DeductedDays:      deductedDays,
+		Resets:            append([]string(nil), resets...),
+		PreviousExpiresAt: previousExpiresAt.UTC(),
+		NewExpiresAt:      newExpiresAt.UTC(),
+		OccurredAt:        occurredAt.UTC(),
+	}
+	if group != nil {
+		note.GroupName = group.Name
+		note.GroupDailyLimitUSD = quotaLimitValue(group.DailyLimitUSD)
+		note.GroupWeeklyLimitUSD = quotaLimitValue(group.WeeklyLimitUSD)
+		note.GroupMonthlyLimitUSD = quotaLimitValue(group.MonthlyLimitUSD)
+	}
+	return note
+}
 
+func quotaResetDimensions(resetDaily, resetWeekly, resetMonthly bool) []string {
+	resets := make([]string, 0, 3)
+	if resetDaily {
+		resets = append(resets, "daily")
+	}
+	if resetWeekly {
+		resets = append(resets, "weekly")
+	}
+	if resetMonthly {
+		resets = append(resets, "monthly")
+	}
+	return resets
+}
 
+func quotaResetAmountUSD(group *Group, resets []string) float64 {
+	if group == nil {
+		return 0
+	}
+	for i := len(resets) - 1; i >= 0; i-- {
+		var amount float64
+		switch resets[i] {
+		case "monthly":
+			amount = quotaLimitValue(group.MonthlyLimitUSD)
+		case "weekly":
+			amount = quotaLimitValue(group.WeeklyLimitUSD)
+		case "daily":
+			amount = quotaLimitValue(group.DailyLimitUSD)
+		}
+		if amount > 0 {
+			return amount
+		}
+	}
+	return 0
+}
 
+func quotaLimitValue(limit *float64) float64 {
+	if limit == nil {
+		return 0
+	}
+	return *limit
+}
 
+func marshalSubscriptionQuotaEventNote(note subscriptionQuotaEventNote) (string, error) {
+	payload, err := json.Marshal(note)
+	if err != nil {
+		return "", err
+	}
+	return string(payload), nil
+}
+
+func hasReachedLimit(reached []string, dim string) bool {
+	for _, item := range reached {
+		if item == dim {
+			return true
+		}
+	}
+	return false
+}
+
+func resetDimensionHasLimit(group *Group, dim string) bool {
+	if group == nil {
+		return false
+	}
+	switch dim {
+	case "daily":
+		return group.HasDailyLimit()
+	case "weekly":
+		return group.HasWeeklyLimit()
+	case "monthly":
+		return group.HasMonthlyLimit()
+	default:
+		return false
+	}
+}
+
+func resetWarning(group *Group, reached, resets []string) string {
+	for _, dim := range resets {
+		if resetDimensionHasLimit(group, dim) && !hasReachedLimit(reached, dim) {
+			return "WASTEFUL_RESET"
+		}
+	}
+	return ""
+}
+
+// ResetOption represents a single reset option available to the user.
+type ResetOption struct {
+	PlanID                int64    `json:"plan_id"`
+	PlanName              string   `json:"plan_name"`
+	CostDays              int      `json:"cost_days"`
+	RequiredRemainingDays int      `json:"required_remaining_days"`
+	Resets                []string `json:"resets"`
+	Available             bool     `json:"available"`
+	Warning               string   `json:"warning,omitempty"`
+}
+
+// ResetOptionsResponse holds the response for reset options query.
+type ResetOptionsResponse struct {
+	RemainingDays int           `json:"remaining_days"`
+	ExpiresAt     time.Time     `json:"expires_at"`
+	ReachedLimits []string      `json:"reached_limits"`
+	Options       []ResetOption `json:"options"`
+}
+
+func (s *SubscriptionService) GetResetOptions(ctx context.Context, userID, groupID int64) (*ResetOptionsResponse, error) {
+	// 1. 查询用户活跃订阅
+	sub, err := s.userSubRepo.GetActiveByUserIDAndGroupID(ctx, userID, groupID)
+	if err != nil {
+		return nil, ErrSubscriptionNotFound
+	}
+
+	// 2. 计算剩余天数
+	now := time.Now()
+	remaining := sub.ExpiresAt.Sub(now)
+	remainingDays := int(remaining.Hours() / 24)
+
+	// 3. 查询该分组下所有允许用于重置的套餐；套餐可不在售但仍允许存量用户重置。
+	plans, err := s.entClient.SubscriptionPlan.Query().
+		Where(
+			subscriptionplan.GroupIDEQ(groupID),
+			subscriptionplan.ResetEnabledEQ(true),
+		).
+		Order(subscriptionplan.BySortOrder()).
+		All(ctx)
+	if err != nil {
+		return nil, err
+	}
+	group, err := s.groupRepo.GetByID(ctx, groupID)
+	if err != nil {
+		return nil, err
+	}
+	reachedLimits := reachedQuotaLimits(sub, group)
+
+	// 4. 构建选项
+	options := make([]ResetOption, 0, len(plans))
+	for _, plan := range plans {
+		validityDays := psComputeValidityDays(plan.ValidityDays, plan.ValidityUnit)
+		resets := resetDimensionsForValidityDaysAndGroup(validityDays, group)
+		if len(resets) == 0 {
+			continue
+		}
+
+		_, _, available := calculateQuotaResetExpiry(now, sub.ExpiresAt, validityDays, resets)
+
+		options = append(options, ResetOption{
+			PlanID:                plan.ID,
+			PlanName:              plan.Name,
+			CostDays:              validityDays,
+			RequiredRemainingDays: requiredRemainingDaysForQuotaReset(validityDays, resets),
+			Resets:                resets,
+			Available:             available,
+			Warning:               resetWarning(group, reachedLimits, resets),
+		})
+	}
+
+	return &ResetOptionsResponse{
+		RemainingDays: remainingDays,
+		ExpiresAt:     sub.ExpiresAt,
+		ReachedLimits: reachedLimits,
+		Options:       options,
+	}, nil
+}

@@ -115,6 +115,16 @@ func TestAPIKeyService_RejectsV16AuthSnapshotsMissingCombinedSchema(t *testing.T
 		})
 	}
 }
+func TestAPIKeyAuthGroupSnapshotMissingResetTypeDefaultsToRequest(t *testing.T) {
+	group := groupFromAuthSnapshot(&APIKeyAuthGroupSnapshot{ID: 7, SubscriptionConcurrency: 3})
+	if group.SubscriptionResetType() != domain.SubscriptionResetTypeRequest {
+		t.Fatalf("expected missing reset type to default to request, got %q", group.SubscriptionResetType())
+	}
+	if group.SubscriptionConcurrencyValue() != 3 {
+		t.Fatalf("expected concurrency fallback 3, got %d", group.SubscriptionConcurrencyValue())
+	}
+}
+
 func TestAPIKeyAuthGroupSnapshot_SubscriptionConcurrencyJSONZeroValueCompatible(t *testing.T) {
 	var legacy APIKeyAuthGroupSnapshot
 	if err := json.Unmarshal([]byte(`{"id":7,"subscription_type":"subscription"}`), &legacy); err != nil {
