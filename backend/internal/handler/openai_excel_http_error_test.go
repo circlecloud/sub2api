@@ -68,6 +68,16 @@ func (r *excelHandlerHTTPErrorRepo) SetRateLimited(_ context.Context, id int64, 
 	return nil
 }
 
+func (r *excelHandlerHTTPErrorRepo) ClearRateLimit(_ context.Context, id int64) error {
+	for i := range r.accounts {
+		if r.accounts[i].ID == id {
+			r.accounts[i].RateLimitedAt = nil
+			r.accounts[i].RateLimitResetAt = nil
+		}
+	}
+	return nil
+}
+
 func newExcelHTTPErrorHandler(t *testing.T, repo *excelHandlerHTTPErrorRepo, cfg *config.Config, upstream service.HTTPUpstream, usage *openAIHandlerUsageLogRepoStub, billing *openAIHandlerUsageBillingRepoStub, user *service.User) *OpenAIGatewayHandler {
 	t.Helper()
 	concurrency := service.NewConcurrencyService(&concurrencyCacheMock{
@@ -87,6 +97,31 @@ func newExcelHTTPErrorHandler(t *testing.T, repo *excelHandlerHTTPErrorRepo, cfg
 	return NewOpenAIGatewayHandler(gateway, nil, concurrency, cache, &service.APIKeyService{}, nil, nil, nil, nil, cfg)
 }
 
+func assertExcelHTTPShadowCooldownIsolation(t *testing.T, repo *excelHandlerHTTPErrorRepo, cfg *config.Config, upstream service.HTTPUpstream, usage *openAIHandlerUsageLogRepoStub, billing *openAIHandlerUsageBillingRepoStub, user *service.User, groupID int64) {
+	t.Helper()
+	ctx := context.Background()
+	sibling := repo.accounts[1]
+	sibling.ID += 10
+	sibling.Name = "excel-sibling"
+	sibling.RateLimitedAt, sibling.RateLimitResetAt = nil, nil
+	repo.accounts = append(repo.accounts, sibling)
+	// A fresh handler reads the route cooldown from the account repository.
+	h := newExcelHTTPErrorHandler(t, repo, cfg, upstream, usage, billing, user)
+	selected, err := h.gatewayService.SelectAccountForModelWithExclusions(ctx, &groupID, "", "gpt-5.6-sol", nil)
+	require.NoError(t, err, "a sibling route has independent scheduling state")
+	require.NotNil(t, selected)
+	require.Equal(t, sibling.ID, selected.ID)
+	cooled, err := repo.GetByID(ctx, repo.accounts[1].ID)
+	require.NoError(t, err)
+	require.NotNil(t, cooled.RateLimitResetAt)
+	require.True(t, cooled.RateLimitResetAt.After(time.Now()))
+	require.NoError(t, repo.ClearRateLimit(ctx, cooled.ID))
+	selected, err = h.gatewayService.SelectAccountForModelWithExclusions(ctx, &groupID, "", "gpt-5.6-sol", map[int64]struct{}{sibling.ID: {}})
+	require.NoError(t, err, "ordinary recovery restores the shadow without changing its parent")
+	require.NotNil(t, selected)
+	require.Equal(t, cooled.ID, selected.ID)
+	require.NotNil(t, repo.accounts[0].RateLimitResetAt)
+}
 
 // The upstream has not sent SSE when the queue keepalive commits downstream.
 // Exercise the real public handlers, including their fallback and usage paths.

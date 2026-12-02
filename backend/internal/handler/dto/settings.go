@@ -381,6 +381,10 @@ type SystemSettings struct {
 	CodexCLIOnlyAllowAppServerClients    bool   `json:"codex_cli_only_allow_app_server_clients"`
 	CodexCLIOnlyEngineFingerprintSignals string `json:"codex_cli_only_engine_fingerprint_signals"`
 
+	OpenAIExcelToolTransport service.OpenAIExcelToolTransportConfig `json:"openai_excel_tool_transport"`
+	OpenAIExcelJSONRawFields service.OpenAIExcelJSONRawFieldsConfig `json:"openai_excel_json_raw_fields"`
+	OpenAIExcelToolFilter    service.OpenAIExcelToolFilterConfig    `json:"openai_excel_tool_filter"`
+
 	EnableOpenAIStreamRectifier                 bool                                  `json:"enable_openai_stream_rectifier"`
 	EnableOpenAIStreamResponseHeaderRectifier   bool                                  `json:"enable_openai_stream_response_header_rectifier"`
 	EnableOpenAIStreamFirstTokenRectifier       bool                                  `json:"enable_openai_stream_first_token_rectifier"`
@@ -391,6 +395,7 @@ type SystemSettings struct {
 	OpenAIUsageProbeMethod                      string                                `json:"openai_usage_probe_method"`
 	OpenAIModelRouterBlock                      service.OpenAIModelRouterBlockConfig  `json:"openai_model_router_block"`
 	OpenAIHideGroupNameInErrors                 bool                                  `json:"openai_hide_group_name_in_errors"`
+	OpenAIExcelProtocolRepairEnabled            bool                                  `json:"openai_excel_protocol_repair_enabled"`
 	OpenAIExcelFastBillingEnabled               bool                                  `json:"openai_excel_fast_billing_enabled"`
 	OpenAIExcelFastBillingModels                []string                              `json:"openai_excel_fast_billing_models"`
 	OpenAIExcelFreeModels                       []string                              `json:"openai_excel_free_models"`

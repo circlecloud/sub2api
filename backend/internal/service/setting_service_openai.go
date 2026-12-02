@@ -152,6 +152,17 @@ func applyOpenAISettingsFromMap(result *SystemSettings, settings map[string]stri
 	}
 
 	excel := parseOpenAIExcelSettings(settings)
+	toolTransport := excel.ToolTransport.Clone()
+	result.OpenAIExcelToolTransport = &toolTransport
+	result.OpenAIExcelToolTransportSet = false
+	jsonRawFields := excel.JSONRawFields.Clone()
+	result.OpenAIExcelJSONRawFields = &jsonRawFields
+	result.OpenAIExcelJSONRawFieldsSet = false
+	toolFilter := excel.ToolFilter.Clone()
+	result.OpenAIExcelToolFilter = &toolFilter
+	result.OpenAIExcelToolFilterSet = false
+	protocolRepairEnabled := excel.ProtocolRepairEnabled
+	result.OpenAIExcelProtocolRepairEnabled = &protocolRepairEnabled
 	result.OpenAIExcelFastBillingEnabled = excel.FastBillingEnabled
 	result.OpenAIExcelFastBillingModels = excel.FastBillingModels
 	result.OpenAIExcelFreeModels = excel.FreeModels
@@ -243,6 +254,43 @@ func copyOpenAISettings(target *SystemSettings, source *SystemSettings) {
 	target.OpenAIStreamFirstTokenRectifierTimeouts = cloneIntSlice(source.OpenAIStreamFirstTokenRectifierTimeouts)
 	target.OpenAIUsageProbeMethod = normalizeOpenAIUsageProbeMethod(source.OpenAIUsageProbeMethod)
 	target.OpenAIHideGroupNameInErrors = source.OpenAIHideGroupNameInErrors
+	if source.OpenAIExcelToolTransport != nil || source.OpenAIExcelToolTransportSet {
+		value := DefaultOpenAIExcelToolTransportConfig()
+		if source.OpenAIExcelToolTransport != nil {
+			value = source.OpenAIExcelToolTransport.Clone()
+		}
+		target.OpenAIExcelToolTransport = &value
+	} else if target.OpenAIExcelToolTransport != nil {
+		value := target.OpenAIExcelToolTransport.Clone()
+		target.OpenAIExcelToolTransport = &value
+	}
+	target.OpenAIExcelToolTransportSet = false
+	if source.OpenAIExcelJSONRawFields != nil || source.OpenAIExcelJSONRawFieldsSet {
+		value := DefaultOpenAIExcelJSONRawFieldsConfig()
+		if source.OpenAIExcelJSONRawFields != nil {
+			value = source.OpenAIExcelJSONRawFields.Clone()
+		}
+		target.OpenAIExcelJSONRawFields = &value
+	} else if target.OpenAIExcelJSONRawFields != nil {
+		value := target.OpenAIExcelJSONRawFields.Clone()
+		target.OpenAIExcelJSONRawFields = &value
+	}
+	target.OpenAIExcelJSONRawFieldsSet = false
+	if source.OpenAIExcelToolFilter != nil || source.OpenAIExcelToolFilterSet {
+		value := DefaultOpenAIExcelToolFilterConfig()
+		if source.OpenAIExcelToolFilter != nil {
+			value = source.OpenAIExcelToolFilter.Clone()
+		}
+		target.OpenAIExcelToolFilter = &value
+	} else if target.OpenAIExcelToolFilter != nil {
+		value := target.OpenAIExcelToolFilter.Clone()
+		target.OpenAIExcelToolFilter = &value
+	}
+	target.OpenAIExcelToolFilterSet = false
+	if source.OpenAIExcelProtocolRepairEnabled != nil {
+		value := *source.OpenAIExcelProtocolRepairEnabled
+		target.OpenAIExcelProtocolRepairEnabled = &value
+	}
 	if source.OpenAIExcelFastBillingEnabled || source.OpenAIExcelFastBillingModels != nil {
 		target.OpenAIExcelFastBillingEnabled = source.OpenAIExcelFastBillingEnabled
 	}
@@ -446,11 +494,16 @@ func (s *SettingService) UpdateOpenAISettingsWithAdditionalUpdates(ctx context.C
 	if err := s.settingRepo.SetMultiple(ctx, updates); err != nil {
 		return err
 	}
+	s.refreshOpenAIExcelToolFilterAfterWrite(ctx, updates)
 	if previousSettings == nil {
 		previousSettings = &SystemSettings{}
 	}
 	refreshedSettings := *previousSettings
 	copyOpenAISettings(&refreshedSettings, settings)
+	refreshedSettings.OpenAIExcelToolTransportSet = settings.OpenAIExcelToolTransportSet
+	refreshedSettings.OpenAIExcelJSONRawFieldsSet = settings.OpenAIExcelJSONRawFieldsSet
+	refreshedSettings.OpenAIExcelToolFilterSet = settings.OpenAIExcelToolFilterSet
+	s.refreshCachedSettingsWithGatewayInvalidation(&refreshedSettings, !settings.OpenAIExcelToolTransportSet || !settings.OpenAIExcelJSONRawFieldsSet || !settings.OpenAIExcelToolFilterSet)
 	// Additional OpenAI fields are not represented in SystemSettings. Reload the
 	// shared batch snapshot instead of publishing a partially reconstructed list.
 	expireGatewayForwardingSettingsCache()

@@ -150,6 +150,238 @@ func TestExcelTransportCustomPromptBoundaries(t *testing.T) {
 	})
 }
 
+func TestExcelTransportJSONRawFunctionSummaries(t *testing.T) {
+	raw := []byte(`{
+		"model":"gpt-5.6-sol", "input":"hello",
+		"tools":[
+			{"type":"function", "name":"count", "parameters":{
+				"type":"object", "properties":{"amount":{"type":"integer"}}
+			}},
+			{"type":"custom", "name":"script"},
+			{"type":"namespace", "name":"mcp__cua_repl", "tools":[
+				{"type":"function", "name":"js", "parameters":{
+					"type":"object", "additionalProperties":false,
+					"properties":{"code":{"type":"string"}, "title":{"type":"string"},
+						"timeout_ms":{"type":"integer"}, "completion_summary":{"type":"string"}},
+					"oneOf":[
+						{"type":"object", "additionalProperties":false, "required":["code"],
+							"properties":{"code":{"type":"string"}, "title":{"type":"string"}, "timeout_ms":{"type":"integer"}}},
+						{"type":"object", "additionalProperties":false, "required":["completion_summary"],
+							"properties":{"completion_summary":{"type":"string"}}}
+					]
+				}}
+			]},
+			{"type":"function", "name":"attach", "parameters":{
+				"type":"object", "required":["", "file\"name"],
+				"properties":{"":{"type":"string"}, "雪":{"type":"string"}, "file\"name":{"type":"string"}}
+			}}
+		]
+	}`)
+	for _, protocol := range []ExcelToolProtocol{ExcelToolProtocolJSONRaw, ExcelToolProtocolJSON, ExcelToolProtocolRAW} {
+		t.Run(string(protocol), func(t *testing.T) {
+			settings := defaultOpenAIExcelSettings()
+			settings.ToolTransport.Default = protocol
+			settings.JSONRawFields.References = []string{"雪", `file"name`}
+			body, err := normalizeExcelResponsesBody(context.Background(), excelTestAccount(), raw, nil, false, settings)
+			require.NoError(t, err)
+			input := excelObject(t, body)["input"].([]any)
+			require.GreaterOrEqual(t, len(input), 3)
+			for _, item := range input[:2] {
+				message := item.(map[string]any)
+				require.Equal(t, "developer", message["role"])
+				prompt := message["content"].([]any)[0].(map[string]any)["text"].(string)
+				if protocol != ExcelToolProtocolJSONRaw {
+					require.NotContains(t, prompt, "excel2api.probe.json/function/")
+					continue
+				}
+
+				var example excelJSONRawToolOuter
+				decodeExcelTransportPromptJSON(t, excelTransportPromptExample(t, prompt, "Outer arguments JSON: "), &example)
+				require.Equal(t, "excel2api.probe.json/custom/script", example.Summary)
+				require.Contains(t, prompt, `When client argument "code" is present (including an empty string), outer run_officejs.summary must be exactly "excel2api.probe.json/function/mcp__cua_repl.js/code".`)
+				require.Contains(t, prompt, `Only if the complete original schema permits valid client arguments without "code" and that argument is omitted, use the all-metadata layout with outer run_officejs.summary exactly "excel2api.probe.json/function/mcp__cua_repl.js", outer run_officejs.code="", and outer run_officejs.references=[].`)
+				for _, field := range []string{"completion_summary", "title", "timeout_ms"} {
+					require.Contains(t, prompt, fmt.Sprintf(`Client argument %q -> the %q key of the JSON object encoded in outer run_officejs.extended_summary.`, field, field))
+				}
+				require.Contains(t, prompt, `Use the all-metadata layout with outer run_officejs.summary exactly "excel2api.probe.json/function/count", outer run_officejs.code="", and outer run_officejs.references=[].`)
+				require.Contains(t, prompt, `When client argument "" is present (including an empty string), start outer run_officejs.summary with exactly "excel2api.probe.json/function/attach/".`)
+				require.Contains(t, prompt, `Append '/' and the exact field name for each supplied bound reference string (including empty strings), in this order ["雪","file\"name"]. Match outer run_officejs.references to those suffixes, with no placeholders.`)
+				require.Contains(t, prompt, `If the bound code and all listed references are supplied in schema-valid client arguments, outer run_officejs.summary must be exactly "excel2api.probe.json/function/attach//雪/file\"name".`)
+				require.NotContains(t, prompt, `outer run_officejs.summary exactly "excel2api.probe.json/function/attach",`)
+			}
+		})
+	}
+}
+
+func TestExcelTransportReferenceAndFieldConstraints(t *testing.T) {
+	var raw map[string]any
+	require.NoError(t, decodeExcelToolJSON([]byte(`{"tools":[{"type":"function","name":"edit","parameters":{"type":"object","properties":{"code":{"type":"string","enum":["inline","file\\path\"雪"]},"path":{"type":"string","enum":["Sheet1!A1","Sheet2!B2"]},"extra":{"enum":[{"items":["雪",null]},[1,true],false]},"mode":{"type":"string","enum":["inline","file"]}},"required":["code","path","mode","extra"]}}]}`), &raw))
+	for _, protocol := range []ExcelToolProtocol{ExcelToolProtocolJSON, ExcelToolProtocolRAW, ExcelToolProtocolJSONRaw} {
+		prepared, err := prepareExcelTools(raw)
+		require.NoError(t, err)
+		fields := OpenAIExcelJSONRawFieldsConfig{Code: []string{"code"}, References: []string{"path"}, ExtendedSummary: []string{"mode"}, Methods: map[string]OpenAIExcelJSONRawFieldGroups{}}
+		require.NoError(t, prepared.selectProtocol(OpenAIExcelToolTransportConfig{Default: protocol, Models: map[string]ExcelToolProtocol{}}, "model", fields))
+		prompt := excelSelectedProtocolInstructions(prepared, true)
+		if protocol != ExcelToolProtocolJSONRaw {
+			require.Contains(t, prompt, "outer run_officejs.references=[]")
+			require.Contains(t, prompt, "do not put workbook annotations")
+			continue
+		}
+		require.Contains(t, prompt, `Client argument "code" -> outer run_officejs.code. Copy the complete original string unchanged. Required. Allowed values: ["inline","file\\path\"雪"].`)
+		require.Contains(t, prompt, `Client argument "path" -> outer run_officejs.references[0]. Copy the complete original string unchanged. Required. Allowed values: ["Sheet1!A1","Sheet2!B2"].`)
+		require.Contains(t, prompt, `Client argument "mode" -> the "mode" key of the JSON object encoded in outer run_officejs.extended_summary. Preserve its original JSON type and value. Required. Allowed values: ["inline","file"].`)
+		require.Contains(t, prompt, `Allowed values: [{"items":["雪",null]},[1,true],false].`)
+		require.Contains(t, prompt, "There is no three-reference limit")
+	}
+}
+
+func TestExcelCustomScriptHistoryStaysInsideInput(t *testing.T) {
+	for _, tc := range []struct{ name, input string }{
+		{"exec", "// @exec: {\"yield_time_ms\": 1000, \"label\": \"合成\"}\nconst tasks = [\"C:\\\\work\", \"literal \\\\n\"];\r\n\tawait Promise.all(tasks.map(async value => tools.exec_command({cmd: value})));\ntext(\"quoted \\\"value\\\"\");\n"},
+		{"apply_patch", "*** Begin Patch\n*** Add File: 合成.txt\n+first \"quoted\" line\n+second C:\\work; literal \\n\n*** End Patch\n"},
+	} {
+		for _, flattened := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/flattened=%t", tc.name, flattened), func(t *testing.T) {
+				tools := []any{map[string]any{"type": "namespace", "name": "functions", "tools": []any{excelGuidanceTestTool(tc.name)}}}
+				_, catalog, err := excelCanonicalTools(tools)
+				require.NoError(t, err)
+				history := map[string]any{"type": "custom_tool_call", "name": tc.name, "namespace": "functions", "call_id": t.Name(), "input": tc.input, "status": "completed"}
+				if flattened {
+					history["name"] = "functions." + tc.name
+					delete(history, "namespace")
+				}
+				prepared, err := prepareExcelTools(map[string]any{"tools": tools})
+				require.NoError(t, err)
+				native, client, _, err := excelRebuildHistoryCallPrepared(history, t.Name(), prepared, catalog)
+				require.NoError(t, err)
+				require.Equal(t, []byte(tc.input), []byte(client["input"].(string)))
+				assertEnvelope := func(native map[string]any) {
+					t.Helper()
+					require.Equal(t, "run_officejs", native["name"])
+					require.Equal(t, t.Name(), native["call_id"])
+					var outer map[string]any
+					decodeExcelTransportPromptJSON(t, native["arguments"].(string), &outer)
+					require.Equal(t, excelRAWMarkerPrefix+"custom/"+excelHistoryNonce(t.Name())+"/functions."+tc.name, outer["summary"])
+					require.Equal(t, []byte(tc.input), []byte(outer["code"].(string)))
+					calls, _, err := decodeExcelToolBatch(native, catalog, excelToolOptions{Protocol: ExcelToolProtocolRAW, RequestNonce: excelHistoryNonce(t.Name())})
+					require.NoError(t, err)
+					require.Len(t, calls, 1)
+					require.Equal(t, tc.name, calls[0]["name"])
+					require.Equal(t, "functions", calls[0]["namespace"])
+					require.Equal(t, t.Name(), calls[0]["call_id"])
+					require.Equal(t, tc.input, calls[0]["input"])
+				}
+				assertEnvelope(native)
+				body, err := normalizeExcelResponsesBody(context.Background(), excelTestAccount(), excelJSON(t, map[string]any{
+					"model": "gpt-5.6-sol", "tools": tools, "prompt_cache_key": t.Name(),
+					"input": []any{history, map[string]any{"type": "custom_tool_call_output", "call_id": t.Name(), "output": "finished\n\"合成\""}},
+				}), nil, false)
+				require.NoError(t, err)
+				input := excelObject(t, body)["input"].([]any)
+				require.Len(t, input, 4)
+				require.NotContains(t, string(body), excelRAWRuntimePrefix)
+				assertEnvelope(input[2].(map[string]any))
+				require.Equal(t, "function_call_output", input[3].(map[string]any)["type"])
+				require.Equal(t, t.Name(), input[3].(map[string]any)["call_id"])
+				require.Equal(t, "finished\n\"合成\"", input[3].(map[string]any)["output"])
+				bad := cloneExcelObject(native)
+				bad["arguments"] = string(excelJSON(t, map[string]any{"code": tc.input}))
+				_, _, err = decodeExcelToolBatch(bad, catalog, excelToolOptions{Protocol: ExcelToolProtocolJSON})
+				require.Error(t, err)
+				_, _, _, err = excelRebuildHistoryCallPrepared(bad, t.Name(), &excelPreparedTools{Protocol: ExcelToolProtocolJSON})
+				require.Error(t, err)
+			})
+		}
+	}
+}
+
+func TestExcelGuidanceStableProtocolPrefix(t *testing.T) {
+	const caller = "  调用方要求：保留正文。\n"
+	declarations := func(reverse bool) []any {
+		leaves := []any{excelGuidanceTestTool("exec"), excelGuidanceTestTool("wait"), excelGuidanceTestTool("apply_patch")}
+		if reverse {
+			leaves[0], leaves[2] = leaves[2], leaves[0]
+		}
+		tools := []any{
+			map[string]any{"type": "namespace", "name": "functions", "description": "Client workflow; functions.unlisted is only documentation.", "tools": leaves},
+			map[string]any{"type": "namespace", "name": "workspace", "description": "Workspace ancestor", "tools": []any{
+				map[string]any{"type": "namespace", "name": "files", "description": "File descendants", "tools": []any{map[string]any{"type": "function", "name": "lookup", "parameters": map[string]any{"type": "object"}}}},
+			}},
+			map[string]any{"type": "namespace", "name": "empty", "description": "Empty context must not appear", "tools": []any{}},
+			excelGuidanceTestTool("update_plan"),
+		}
+		if reverse {
+			tools[0], tools[2] = tools[2], tools[0]
+		}
+		return tools
+	}
+	for _, parallel := range []bool{false, true} {
+		t.Run(fmt.Sprintf("parallel=%t", parallel), func(t *testing.T) {
+			var prefix []any
+			for turn := 0; turn < 2; turn++ {
+				tools := declarations(turn == 1)
+				before := excelJSON(t, tools)
+				history := []any{map[string]any{"role": "user", "content": "first\n\"原文\""}}
+				if turn == 1 {
+					history = append(history, map[string]any{"role": "assistant", "content": "ack"}, map[string]any{"role": "user", "content": "continue"})
+				}
+				body, err := normalizeExcelResponsesBody(context.Background(), excelTestAccount(), excelJSON(t, map[string]any{
+					"model": "gpt-5.6-sol", "tools": tools, "instructions": caller, "input": history, "parallel_tool_calls": parallel,
+				}), nil, false)
+				require.NoError(t, err)
+				require.Equal(t, before, excelJSON(t, tools))
+				input := excelObject(t, body)["input"].([]any)
+				text := func(index int) string {
+					message := input[index].(map[string]any)
+					require.Equal(t, "developer", message["role"])
+					return message["content"].([]any)[0].(map[string]any)["text"].(string)
+				}
+				protocol := text(0)
+				guidanceAt := strings.Index(protocol, "Declared tool contract guidance:")
+				namespaceAt := strings.Index(protocol, "Namespace context (not callable tools):")
+				catalogAt := strings.Index(protocol, "Available client tools: ")
+				require.GreaterOrEqual(t, guidanceAt, 0)
+				require.Greater(t, namespaceAt, guidanceAt)
+				require.Greater(t, catalogAt, namespaceAt)
+				for _, marker := range []string{
+					"functions.exec: CUSTOM input", "functions.wait: cell_id is a string", "functions.apply_patch: preserve the complete original patch",
+					"Prefer native custom_tool_call when its native channel is available",
+					"Only when the native custom channel is unavailable, use the selected run_officejs custom fallback",
+					"after its result, take the next substantive action using the declared tool's applicable call path",
+					"Workspace ancestor", "File descendants",
+				} {
+					require.Contains(t, protocol[:catalogAt], marker)
+				}
+				require.NotContains(t, protocol, "In JSON_ENVELOPE mode, place")
+				require.NotContains(t, protocol, "Empty context must not appear")
+				for _, prompt := range []string{protocol, text(1)} {
+					require.Contains(t, prompt, "Polling still-running tasks")
+					require.Contains(t, prompt, "after state changes or at the user's request")
+					require.Contains(t, prompt, "only a display alias of the outer native transport")
+					require.Contains(t, prompt, "including its functions. namespace prefix")
+					require.Contains(t, prompt, "code is the complete opaque original input")
+					var outer map[string]any
+					decodeExcelTransportPromptJSON(t, excelTransportPromptExample(t, prompt, "Outer arguments JSON: "), &outer)
+					inner, err := excelDecodeToolOuterValues(outer, excelToolOptions{Protocol: ExcelToolProtocolRAW, RequestNonce: strings.Repeat("0", 32)})
+					require.NoError(t, err)
+					require.Equal(t, "functions.apply_patch", inner.(*excelRawToolEnvelope).name)
+				}
+				require.Contains(t, text(1), "Reminder:")
+				require.Equal(t, caller, text(2))
+				require.Equal(t, "first\n\"原文\"", input[3].(map[string]any)["content"].([]any)[0].(map[string]any)["text"])
+				if prefix != nil {
+					require.Equal(t, prefix, input[:3], "declaration ordering and appended history must keep the complete fixed prefix stable")
+				}
+				prefix = input[:3]
+				_, catalog, err := excelCanonicalTools(tools)
+				require.NoError(t, err)
+				require.Len(t, catalog, 5)
+				_, _, err = decodeExcelToolBatch(excelNativeCall(t, map[string]any{"name": "functions.unlisted", "arguments": map[string]any{}}), catalog, excelToolOptions{Protocol: ExcelToolProtocolJSON})
+				require.Error(t, err, "namespace prose cannot authorize a callable")
+			}
+		})
+	}
+}
 
 func TestExcelTransportPromptSerialization(t *testing.T) {
 	settings := defaultOpenAIExcelSettings()
@@ -368,5 +600,30 @@ func TestExcelTransportPromptSerialization(t *testing.T) {
 			require.Equal(t, "caller policy", input[1].(map[string]any)["content"].([]any)[0].(map[string]any)["text"])
 			require.Equal(t, "hello", input[2].(map[string]any)["content"].([]any)[0].(map[string]any)["text"])
 		})
+	}
+}
+
+func TestExcelTransportPromptPreservesCallerInstructions(t *testing.T) {
+	const caller = "  Emit meaningful incremental progress instead of repeated blank deltas.\n保留调用方原始 instructions。  "
+	for _, tools := range [][]any{nil, {excelGuidanceTestTool("exec")}} {
+		raw := map[string]any{"model": "gpt-5.6-sol", "instructions": caller, "input": "history"}
+		if tools != nil {
+			raw["tools"] = tools
+		}
+		body, err := normalizeExcelResponsesBody(context.Background(), excelTestAccount(), excelJSON(t, raw), nil, false)
+		require.NoError(t, err)
+		input := excelObject(t, body)["input"].([]any)
+		callerAt := len(input) - 2
+		require.NotContains(t, string(body), excelRAWRuntimePrefix)
+		for _, message := range input[:callerAt] {
+			text := message.(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+			for _, injected := range []string{"Emit meaningful incremental progress", "repeated blank deltas", "End promptly after completing all tool JSON", "Preserve semantic whitespace in code and tool arguments"} {
+				require.NotContains(t, text, injected)
+			}
+			require.Contains(t, text, "this request permits a text response")
+			require.Contains(t, text, "This fallback does not override tool_choice or required-tool constraints")
+		}
+		require.Equal(t, caller, input[callerAt].(map[string]any)["content"].([]any)[0].(map[string]any)["text"])
+		require.Equal(t, "history", input[callerAt+1].(map[string]any)["content"].([]any)[0].(map[string]any)["text"])
 	}
 }

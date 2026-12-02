@@ -509,6 +509,12 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	if after.OpenAIExcelPaidModels != nil && !slices.Equal(before.OpenAIExcelPaidModels, after.OpenAIExcelPaidModels) {
 		changed = append(changed, service.SettingKeyOpenAIExcelPaidModels)
 	}
+	changed = appendAdminOpenAIExcelToolTransportDiff(changed, before, after)
+	changed = appendAdminOpenAIExcelJSONRawFieldsDiff(changed, before, after)
+	changed = appendAdminOpenAIExcelToolFilterDiff(changed, before, after)
+	if resolveBoolSetting(before.OpenAIExcelProtocolRepairEnabled, false) != resolveBoolSetting(after.OpenAIExcelProtocolRepairEnabled, false) {
+		changed = append(changed, service.SettingKeyOpenAIExcelProtocolRepairEnabled)
+	}
 	if before.OpenAIExcelFastBillingEnabled != after.OpenAIExcelFastBillingEnabled {
 		changed = append(changed, service.SettingKeyOpenAIExcelFastBillingEnabled)
 	}

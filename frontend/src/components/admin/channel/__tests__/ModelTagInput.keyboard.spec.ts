@@ -60,6 +60,62 @@ describe('model tag keyboard navigation', () => {
     expect(wrapper.emitted('update:models')).toBeUndefined()
   })
 
+  it('exposes pending drafts and commits them without requiring blur', async () => {
+    const wrapper = mount(ModelTagInput, { props: { models: ['Model'], inputId: 'model-tags' } })
+    const input = wrapper.get('input')
+    expect(input.attributes('id')).toBe('model-tags')
+    expect(wrapper.vm.getDraft()).toBe('')
+    await input.setValue('model')
+    expect(wrapper.vm.getDraft()).not.toBe('')
+    expect(wrapper.vm.commitPending()).toBe(true)
+    expect(wrapper.emitted('update:models')).toEqual([[['Model', 'model']]])
+    expect(wrapper.vm.getDraft()).toBe('')
+    await input.trigger('compositionstart')
+    await input.setValue('unfinished')
+    expect(wrapper.vm.commitPending()).toBe(false)
+    expect((input.element as HTMLInputElement).value).toBe('unfinished')
+    expect(wrapper.emitted('update:models')).toHaveLength(1)
+    await input.trigger('compositionend')
+    expect(wrapper.vm.commitPending()).toBe(true)
+  })
+
+  it('preserves exact whitespace only when requested while retaining default trimming', async () => {
+    for (const preserveWhitespace of [false, true]) {
+      const wrapper = mount(ModelTagInput, { props: { models: [], preserveWhitespace } })
+      await wrapper.get('input').setValue(' model ')
+      expect(wrapper.vm.commitPending()).toBe(true)
+      expect(wrapper.emitted('update:models')).toEqual([[[preserveWhitespace ? ' model ' : 'model']]])
+      await wrapper.get('input').trigger('paste', { clipboardData: { getData: () => ' first ,Second' } })
+      expect(wrapper.emitted('update:models')?.[1]).toEqual([[preserveWhitespace ? ' first ' : 'first', 'Second']])
+    }
+  })
+
+  it.each([
+    { value: '', start: 0, end: 0, pasted: 'model,variant;suffix', expected: 'model,variant;suffix' },
+    { value: 'prefix', start: 6, end: 6, pasted: '-suffix', expected: 'prefix-suffix' },
+    { value: 'prefix-old-tail', start: 7, end: 10, pasted: 'new,variant;suffix', expected: 'prefix-new,variant;suffix-tail' },
+  ])('lets native raw paste preserve punctuation, existing drafts and selection: $expected', async ({ value, start, end, pasted, expected }) => {
+    const wrapper = mount(ModelTagInput, { props: { models: [], rawPaste: true, preserveWhitespace: true } })
+    const input = wrapper.get<HTMLInputElement>('input')
+    await input.setValue(value)
+    input.element.setSelectionRange(start, end)
+    const paste = new Event('paste', { bubbles: true, cancelable: true })
+    Object.defineProperty(paste, 'clipboardData', { value: { getData: () => pasted } })
+    input.element.dispatchEvent(paste)
+    expect(paste.defaultPrevented).toBe(false)
+    expect(input.element.value).toBe(value)
+    expect(input.element.selectionStart).toBe(start)
+    expect(input.element.selectionEnd).toBe(end)
+    expect(wrapper.emitted('update:models')).toBeUndefined()
+    // jsdom leaves native text insertion to the test after the unhandled paste event.
+    input.element.setRangeText(pasted, start, end, 'end')
+    await input.trigger('input')
+    expect(wrapper.vm.commitPending()).toBe(true)
+    expect(wrapper.emitted('update:models')).toEqual([[[expected]]])
+    expect(wrapper.text()).toContain('admin.channels.form.modelsPlaceholder')
+    expect(wrapper.text()).not.toContain('admin.channels.form.modelInputHint')
+  })
+
   it('still commits a pending model with Tab, then allows the next Tab to leave', async () => {
     const wrapper = mount(ModelTagInput, { props: { models: ['gpt-4o'] } })
     const input = wrapper.get('input')

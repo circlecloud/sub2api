@@ -75,6 +75,8 @@ type Account struct {
 	excelParentPlanType      string
 	excelParentResolved      bool
 	excelDefaultModelMapping map[string]string
+	// Freeze the Excel policy used by a request when it enters the queue.
+	excelSettings *OpenAIExcelSettings
 
 	// model_mapping 热路径缓存（非持久化字段）
 	modelMappingCache               map[string]string

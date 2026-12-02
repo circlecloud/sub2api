@@ -48,6 +48,8 @@ type OpenAIImagesUpstreamError struct {
 	// Account policies and failover continue to use the structured Code field.
 	httpDisplayCode string
 
+	// ExcelSafetyViolation only controls the final client-facing error fields.
+	ExcelSafetyViolation bool `json:"-"`
 
 	// SynthesizedFromModelText marks an error the gateway inferred from the
 	// model's plain-text output instead of reading it off a structured upstream

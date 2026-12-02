@@ -80,6 +80,9 @@ const { t } = useI18n()
 
 const props = defineProps<{
   models: string[]
+  inputId?: string
+  preserveWhitespace?: boolean
+  rawPaste?: boolean
   readonly?: boolean
   disabledModels?: string[]
   tagClass?: (model: string) => string
@@ -97,6 +100,7 @@ const emit = defineEmits<{
 }>()
 
 const inputValue = ref('')
+const composing = ref(false)
 const inputRef = ref<HTMLInputElement>()
 const suggestionsOpen = ref(false)
 
@@ -110,6 +114,9 @@ const filteredSuggestedModels = computed(() => {
     .filter(model => !keyword || model.toLowerCase().includes(keyword))
 })
 
+function normalizeInput(value: string) {
+  return props.preserveWhitespace ? value : value.trim()
+}
 
 function addModel() {
   const val = inputValue.value.trim()
@@ -168,6 +175,7 @@ function handleBackspace(event: KeyboardEvent) {
 }
 
 function handlePaste(e: ClipboardEvent) {
+  if (props.rawPaste) return
   e.preventDefault()
   const text = e.clipboardData?.getData('text') || ''
   const items = text.split(/[,\n;]+/).map(s => s.trim()).filter(Boolean)
@@ -176,4 +184,14 @@ function handlePaste(e: ClipboardEvent) {
   emit('update:models', unique.slice(0, props.maxModels))
   inputValue.value = ''
 }
+
+function commitPending() {
+  addModel()
+  return !composing.value && inputValue.value.trim() === ''
+}
+
+defineExpose({
+  commitPending,
+  getDraft: () => inputValue.value !== '' || composing.value ? JSON.stringify([inputValue.value, composing.value]) : '',
+})
 </script>

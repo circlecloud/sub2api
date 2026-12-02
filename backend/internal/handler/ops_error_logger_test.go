@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1022,6 +1023,73 @@ func TestOpsCaptureWriter_CapturesSplitDataOnlyTerminalMarkers(t *testing.T) {
 			require.Equal(t, tt.wantError, parsed.Message)
 			require.LessOrEqual(t, len(state.probe), opsTerminalSSEFrameProbeLimit)
 		})
+	}
+}
+
+func TestOpsErrorLoggerMiddleware_ExcelCurrentDiagnosticBoundary(t *testing.T) {
+	for _, actualStatus := range []int{0, http.StatusOK} {
+		for _, boundary := range []string{"current", "service_reset", "same_account", "other_account", "later_event", "native_account"} {
+			t.Run(boundary+fmt.Sprint(actualStatus), func(t *testing.T) {
+				setupOpsErrorLogTestQueue(t, 2)
+				gin.SetMode(gin.TestMode)
+				ops := service.NewOpsService(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+				router := gin.New()
+				router.Use(OpsErrorLoggerMiddleware(ops))
+				router.POST("/v1/responses", func(c *gin.Context) {
+					parentID := int64(41)
+					account := &service.Account{ID: 42, ParentAccountID: &parentID, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, UpstreamProtocol: service.UpstreamProtocolExcel, QuotaDimension: service.QuotaDimensionGlobal}
+					setOpsSelectedAccount(c, account.ID, service.PlatformOpenAI)
+					event := &service.OpsUpstreamErrorEvent{AccountID: account.ID, Platform: account.Platform, UpstreamStatusCode: actualStatus, Message: "EXCEL_DIAGNOSTIC_SENTINEL", Detail: "original diagnostic detail", Kind: "upstream_error"}
+					c.Set(service.OpsUpstreamErrorsKey, []*service.OpsUpstreamErrorEvent{event})
+					if boundary == "native_account" {
+						account = &service.Account{ID: 42, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey}
+					}
+					service.BindExcelFinalUpstreamDiagnostic(c, account, event)
+					switch boundary {
+					case "service_reset":
+						service.ResetExcelRetryExhaustion(c)
+					case "same_account":
+						setOpsSelectedAccount(c, account.ID, service.PlatformOpenAI)
+					case "other_account":
+						setOpsSelectedAccount(c, 43, service.PlatformKiro)
+					case "later_event":
+						c.Set(service.OpsUpstreamErrorsKey, []*service.OpsUpstreamErrorEvent{event, {AccountID: account.ID, Message: "later failure"}})
+					}
+					c.Header("Content-Type", "text/event-stream")
+					_, _ = c.Writer.WriteString("event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"type\":\"server_error\",\"status_code\":502,\"message\":\"public safe failure\"}}}\n\n")
+				})
+				w := httptest.NewRecorder()
+				router.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/responses", nil))
+				require.Equal(t, 200, w.Code)
+				require.Equal(t, int64(1), OpsErrorLogQueueLength())
+				job := <-opsErrorLogQueue
+				require.Equal(t, "public safe failure", job.entry.ErrorMessage)
+				require.NotContains(t, job.entry.ErrorBody, "EXCEL_DIAGNOSTIC_SENTINEL")
+				if boundary == "current" {
+					require.Equal(t, "EXCEL_DIAGNOSTIC_SENTINEL", *job.entry.UpstreamErrorMessage)
+					require.Equal(t, "original diagnostic detail", *job.entry.UpstreamErrorDetail)
+					if actualStatus == 0 {
+						require.Nil(t, job.entry.UpstreamStatusCode)
+					} else {
+						require.Equal(t, actualStatus, *job.entry.UpstreamStatusCode)
+					}
+				} else {
+					require.Equal(t, "public safe failure", *job.entry.UpstreamErrorMessage)
+					require.Equal(t, 502, *job.entry.UpstreamStatusCode)
+				}
+				wantEvents := 1
+				if boundary == "later_event" {
+					wantEvents++
+				}
+				require.NotNil(t, job.entry.UpstreamErrorsJSON)
+				queuedEvents, parseErr := service.ParseOpsUpstreamErrors(*job.entry.UpstreamErrorsJSON)
+				require.NoError(t, parseErr)
+				require.Len(t, queuedEvents, wantEvents)
+				if boundary == "other_account" {
+					require.Equal(t, int64(43), *job.entry.AccountID)
+				}
+			})
+		}
 	}
 }
 
@@ -2197,6 +2265,54 @@ func TestApplyOpsUpstreamFieldsUsesLastNonNilAttempt(t *testing.T) {
 	require.NotNil(t, entry.UpstreamErrorDetail)
 	require.Equal(t, "final detail", *entry.UpstreamErrorDetail)
 	require.Len(t, entry.UpstreamErrors, 4)
+}
+
+func TestApplyOpsUpstreamFieldsPreservesExcelImageHTTPErrorDetail(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const message = "Your IP is not authorized to make this request."
+	const code = "employee_api_key_requires_corporate_network"
+	const requestID = "req-excel-image-corporate-network"
+	const body = `{"error":{"type":"invalid_request_error","code":"employee_api_key_requires_corporate_network","message":"Your IP is not authorized to make this request.","param":"api_key"},"diagnostic":"[redacted]"}`
+	for _, tc := range []struct{ name, detail string }{
+		{name: "enabled", detail: body},
+		{name: "disabled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
+			upstreamErr := &service.OpenAIImagesUpstreamError{
+				StatusCode: http.StatusForbidden, ErrorType: "invalid_request_error", Code: code,
+				Message: message, Param: "api_key", UpstreamRequestID: requestID,
+				ResponseHeaders: http.Header{"X-Request-Id": {requestID}},
+			}
+			service.SetOpsUpstreamError(c, http.StatusForbidden, message, tc.detail)
+			c.Set(service.OpsUpstreamErrorsKey, []*service.OpsUpstreamErrorEvent{{
+				Platform: service.PlatformOpenAI, AccountID: 42, Kind: "http_error",
+				UpstreamStatusCode: http.StatusForbidden, UpstreamRequestID: requestID,
+				Message: message, Detail: tc.detail,
+			}})
+
+			require.True(t, (&OpenAIGatewayHandler{}).handleOpenAIImageClientFacingError(c, upstreamErr, false))
+			require.Equal(t, http.StatusForbidden, c.Writer.Status())
+			require.Equal(t, upstreamErr.Error(), c.GetString(service.OpsUpstreamErrorDetailKey))
+			entry := &service.OpsInsertErrorLogInput{}
+			applyOpsUpstreamFieldsFromContext(c, entry)
+
+			require.NotNil(t, entry.UpstreamStatusCode)
+			require.Equal(t, http.StatusForbidden, *entry.UpstreamStatusCode)
+			require.NotNil(t, entry.UpstreamErrorMessage)
+			require.Equal(t, message, *entry.UpstreamErrorMessage)
+			if tc.detail == "" {
+				require.Nil(t, entry.UpstreamErrorDetail)
+			} else {
+				require.NotNil(t, entry.UpstreamErrorDetail)
+				require.JSONEq(t, body, *entry.UpstreamErrorDetail)
+			}
+			require.Len(t, entry.UpstreamErrors, 1)
+			require.Equal(t, requestID, entry.UpstreamErrors[0].UpstreamRequestID)
+			require.Equal(t, tc.detail, entry.UpstreamErrors[0].Detail)
+		})
+	}
 }
 
 func TestApplyOpsUpstreamFieldsFinalStatuslessAttemptClearsStaleContext(t *testing.T) {

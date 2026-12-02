@@ -818,6 +818,10 @@ const (
 	// SettingKeyOpenAIUsageProbeMethod OpenAI OAuth 用量探测方式（responses|wham）
 	SettingKeyOpenAIUsageProbeMethod             = "openai_usage_probe_method"
 	SettingKeyOpenAIHideGroupNameInErrors        = "openai_hide_group_name_in_errors"
+	SettingKeyOpenAIExcelToolTransport           = "openai_excel_tool_transport"
+	SettingKeyOpenAIExcelJSONRawFields           = "openai_excel_json_raw_fields"
+	SettingKeyOpenAIExcelToolFilter              = "openai_excel_tool_filter"
+	SettingKeyOpenAIExcelProtocolRepairEnabled   = "openai_excel_protocol_repair_enabled"
 	SettingKeyOpenAIExcelFastBillingEnabled      = "openai_excel_fast_billing_enabled"
 	SettingKeyOpenAIExcelFastBillingModels       = "openai_excel_fast_billing_models"
 	SettingKeyOpenAIExcelFreeModels              = "openai_excel_free_models"

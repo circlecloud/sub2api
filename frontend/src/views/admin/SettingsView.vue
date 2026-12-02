@@ -6522,6 +6522,12 @@
             :responses-developer-prefix-model-options="openAIResponsesDeveloperPrefixModelOptions"
             v-model:excel-temp-rules="openaiExcelTempRules"
             :excel-temp-rules-loaded="openaiExcelTempRulesLoaded"
+            v-model:excel-tool-transport-rows="openaiExcelToolTransportRows"
+            :excel-tool-transport-loaded="openaiExcelToolTransportLoaded"
+            v-model:excelJSONRawMethodRows="openaiExcelJSONRawMethodRows"
+            :excelJSONRawFieldsLoaded="openaiExcelJSONRawFieldsLoaded"
+            v-model:excelToolFilterNamesDraft="openaiExcelToolFilterNamesDraft"
+            :excelToolFilterLoaded="openaiExcelToolFilterLoaded"
             :active-groups="activeGroups"
           />
         </div>
@@ -9158,6 +9164,16 @@
         @confirm="handleAffiliateConfirm"
         @cancel="cancelAffiliateConfirm"
       />
+      <ConfirmDialog
+        data-testid="openai-excel-tool-filter-confirm"
+        :show="excelToolFilterConfirm.show"
+        :title="t('admin.settings.openaiExcel.toolFilterConfirmTitle')"
+        :message="excelToolFilterConfirm.message"
+        :confirm-text="t('common.save')"
+        danger
+        @confirm="finishExcelToolFilterConfirm(true)"
+        @cancel="finishExcelToolFilterConfirm(false)"
+      />
       <!-- 关闭 step-up 开关等敏感保存操作触发的 TOTP 二次验证 -->
       <TotpStepUpDialog :controller="settingsStepUp" />
     </div>
@@ -9194,6 +9210,10 @@ import type {
   OpenAIWebBackendConfig,
   OpenAIWebBackendModelMappingSettings,
   OpenAISettings,
+  OpenAIExcelToolProtocol,
+  OpenAIExcelToolTransport,
+  OpenAIExcelJSONRawFields,
+  OpenAIExcelToolFilter,
   SystemSettings,
   UpdateOpenAISettingsRequest,
   UpdateSettingsRequest,
@@ -9234,6 +9254,29 @@ import ProxySelector from "@/components/common/ProxySelector.vue";
 import ImageUpload from "@/components/common/ImageUpload.vue";
 import SettingsOpenAIExtension from "@/views/admin/SettingsOpenAIExtension.vue";
 import { normalizeExcelRetryTags } from "@/components/common/ExcelRetryTagsInput.vue";
+import {
+  excelToolTransportModelEntries,
+  excelToolTransportModelsFromRows,
+  excelToolTransportRows,
+  type ExcelToolTransportRow,
+} from "@/utils/openaiExcelToolTransport";
+import {
+  cloneExcelJSONRawFields,
+  cloneExcelJSONRawGroups,
+  defaultExcelJSONRawFields,
+  excelJSONRawFieldsFromDraft,
+  excelJSONRawFieldsSnapshot,
+  excelJSONRawMethodRows,
+  validateExcelJSONRawFields,
+  type ExcelJSONRawMethodRow,
+} from "@/utils/openaiExcelJSONRawFields";
+import {
+  cloneExcelToolFilter,
+  defaultExcelToolFilter,
+  excelToolFilterFromDraft,
+  excelToolFilterNeedsConfirmation,
+  validateExcelToolFilter,
+} from "@/utils/openaiExcelToolFilter";
 import SettingsImageGeneration from "@/views/admin/SettingsImageGeneration.vue";
 import SettingsKiroExtension from "@/views/admin/SettingsKiroExtension.vue";
 import SettingsIDEExtension from "@/views/admin/SettingsIDEExtension.vue";
@@ -9564,6 +9607,80 @@ const openaiFastPolicyForm = reactive({
 const openaiFastPolicyLoaded = ref(false);
 const openaiExcelTempRulesLoaded = ref(false);
 const openaiExcelTempRules = ref<TempUnschedRuleForm[]>([]);
+const openaiExcelToolTransportSaved = ref<OpenAIExcelToolTransport | null>(null);
+const openaiExcelToolTransportRows = ref<ExcelToolTransportRow[]>([]);
+const openaiExcelToolTransportLoaded = computed(() => openaiExcelToolTransportSaved.value !== null);
+function snapshotExcelToolTransportDraft() {
+  return JSON.stringify([
+    form.openai_excel_tool_transport.default,
+    openaiExcelToolTransportRows.value,
+    settingsOpenAIExtensionRef.value?.snapshotExcelToolTransportInputDrafts(),
+  ]);
+}
+function sortedExcelToolTransportModels(entries: [string, OpenAIExcelToolProtocol][]) {
+  return entries.sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0);
+}
+const openaiExcelToolTransportDirty = computed(() => {
+  const saved = openaiExcelToolTransportSaved.value;
+  if (!saved) return false;
+  return form.openai_excel_tool_transport.default !== saved.default ||
+    openaiExcelToolTransportRows.value.some(row => row.models.length === 0) ||
+    JSON.stringify(sortedExcelToolTransportModels(excelToolTransportModelEntries(openaiExcelToolTransportRows.value))) !==
+    JSON.stringify(sortedExcelToolTransportModels(Object.entries(saved.models)));
+});
+
+const openaiExcelJSONRawFieldsSaved = ref<OpenAIExcelJSONRawFields | null>(null);
+const openaiExcelJSONRawMethodRows = ref<ExcelJSONRawMethodRow[]>([]);
+const openaiExcelJSONRawFieldsLoaded = computed(() => openaiExcelJSONRawFieldsSaved.value !== null);
+function snapshotExcelJSONRawFieldsDraft() {
+  return JSON.stringify([
+    cloneExcelJSONRawGroups(form.openai_excel_json_raw_fields),
+    openaiExcelJSONRawMethodRows.value.map(row => ({ name: row.name, ...cloneExcelJSONRawGroups(row) })),
+    settingsOpenAIExtensionRef.value?.snapshotExcelJSONRawInputDrafts(),
+  ]);
+}
+const openaiExcelJSONRawFieldsDirty = computed(() => {
+  const saved = openaiExcelJSONRawFieldsSaved.value;
+  if (!saved) return false;
+  try {
+    return excelJSONRawFieldsSnapshot(excelJSONRawFieldsFromDraft(form.openai_excel_json_raw_fields, openaiExcelJSONRawMethodRows.value)) !==
+      excelJSONRawFieldsSnapshot(saved);
+  } catch { return true; }
+});
+
+const openaiExcelToolFilterSaved = ref<OpenAIExcelToolFilter | null>(null);
+const openaiExcelToolFilterNamesDraft = ref("");
+const openaiExcelToolFilterLoaded = computed(() => openaiExcelToolFilterSaved.value !== null);
+function snapshotExcelToolFilterDraft() {
+  return JSON.stringify([form.openai_excel_tool_filter.mode, openaiExcelToolFilterNamesDraft.value, settingsOpenAIExtensionRef.value?.snapshotExcelToolFilterInputDraft()]);
+}
+function buildExcelToolFilterDraft() {
+  try {
+    return excelToolFilterFromDraft(form.openai_excel_tool_filter.mode, openaiExcelToolFilterNamesDraft.value);
+  } catch (error) {
+    throw new Error(t(`admin.settings.openaiExcel.${error instanceof Error ? error.message : 'toolFilterInvalidConfig'}`));
+  }
+}
+const openaiExcelToolFilterDirty = computed(() => {
+  if (!openaiExcelToolFilterSaved.value) return false;
+  if (settingsOpenAIExtensionRef.value?.snapshotExcelToolFilterInputDraft()) return true;
+  try {
+    return JSON.stringify(buildExcelToolFilterDraft()) !== JSON.stringify(openaiExcelToolFilterSaved.value);
+  } catch { return true; }
+});
+const excelToolFilterConfirm = reactive({ show: false, message: "" });
+let resolveExcelToolFilterConfirm: ((confirmed: boolean) => void) | null = null;
+function finishExcelToolFilterConfirm(confirmed: boolean) {
+  excelToolFilterConfirm.show = false;
+  const resolve = resolveExcelToolFilterConfirm;
+  resolveExcelToolFilterConfirm = null;
+  resolve?.(confirmed);
+}
+function confirmExcelToolFilter(config: OpenAIExcelToolFilter): Promise<boolean> {
+  excelToolFilterConfirm.message = t(`admin.settings.openaiExcel.${config.mode === 'off' ? 'toolFilterConfirmOff' : 'toolFilterConfirmEmptyBlacklist'}`);
+  excelToolFilterConfirm.show = true;
+  return new Promise(resolve => { resolveExcelToolFilterConfirm = resolve; });
+}
 
 const tablePageSizeMin = 5;
 const tablePageSizeMax = 1000;
@@ -12077,6 +12194,9 @@ const claudeSyncedVersionLabel = computed(() => {
 async function loadSettings() {
   loading.value = true;
   loadFailed.value = false;
+  openaiExcelToolTransportSaved.value = null;
+  openaiExcelJSONRawFieldsSaved.value = null;
+  openaiExcelToolFilterSaved.value = null;
   try {
     const [settingsResult, openAISettingsResult] = await Promise.allSettled([
       adminAPI.settings.getSettings(),
@@ -12166,6 +12286,13 @@ async function loadSettings() {
       applyReturnedSettings(openAISettingsResult.value);
     } else {
       const defaults = createDefaultOpenAISettings();
+      applyReturnedSettings({
+        ...defaults,
+        openai_excel_temp_unschedulable_rules: undefined,
+        openai_excel_tool_transport: undefined,
+        openai_excel_json_raw_fields: undefined,
+        openai_excel_tool_filter: undefined,
+      });
       appStore.showError(
         extractApiErrorMessage(openAISettingsResult.reason, t("common.error")),
       );
@@ -12458,6 +12585,130 @@ function applySettingsAutofillSuppression() {
   });
 }
 
+function applyReturnedSettings(updated: Partial<SystemSettings> | OpenAISettings, preserveExcelToolTransportDraft = false, preserveExcelJSONRawFieldsDraft = false, preserveExcelToolFilterDraft = false) {
+  const webBackendConfig =
+    updated.openai_web_backend_config ?? updated.openai_image_backend_config;
+  const webBackendModelMapping =
+    updated.openai_web_backend_model_mapping ?? updated.openai_image_backend_model_mapping;
+
+  for (const [key, value] of Object.entries(updated)) {
+    if (key === "openai_fast_policy_settings") continue;
+    if (key.startsWith("openai_excel_") && !isOpenAISettingsKey(key)) continue;
+    if (
+      key === "openai_web_backend_config" ||
+      key === "openai_image_backend_config" ||
+      key === "openai_web_backend_model_mapping" ||
+      key === "openai_image_backend_model_mapping"
+    ) {
+      continue;
+    }
+    if (value !== null && value !== undefined) {
+      if (key === "openai_excel_tool_transport") {
+        const config = value as OpenAIExcelToolTransport;
+        if (["raw", "json", "json_raw"].includes(config.default) && config.models && typeof config.models === "object" && !Array.isArray(config.models) &&
+          Object.entries(config.models).every(([model, protocol]) => model && !/^\p{White_Space}|\p{White_Space}$/u.test(model) && !/\p{Cc}/u.test(model) && ["raw", "json", "json_raw"].includes(protocol))) {
+          openaiExcelToolTransportSaved.value = { default: config.default, models: { ...config.models } };
+          if (!preserveExcelToolTransportDraft) {
+            form.openai_excel_tool_transport = { default: config.default, models: { ...config.models } };
+            openaiExcelToolTransportRows.value = excelToolTransportRows(config.models);
+          }
+        }
+        continue;
+      }
+      if (key === "openai_excel_json_raw_fields") {
+        try {
+          const config = validateExcelJSONRawFields(value);
+          openaiExcelJSONRawFieldsSaved.value = cloneExcelJSONRawFields(config);
+          if (!preserveExcelJSONRawFieldsDraft) {
+            form.openai_excel_json_raw_fields = cloneExcelJSONRawFields(config);
+            openaiExcelJSONRawMethodRows.value = excelJSONRawMethodRows(config);
+          }
+        } catch { /* Preserve the draft and keep unavailable configuration disabled. */ }
+        continue;
+      }
+      if (key === "openai_excel_tool_filter") {
+        try {
+          const config = validateExcelToolFilter(value);
+          openaiExcelToolFilterSaved.value = cloneExcelToolFilter(config);
+          if (!preserveExcelToolFilterDraft) {
+            form.openai_excel_tool_filter = cloneExcelToolFilter(config);
+            openaiExcelToolFilterNamesDraft.value = config.names.join("\n");
+          }
+        } catch { /* Keep untrusted configuration unavailable and preserve the draft. */ }
+        continue;
+      }
+      if (key === "openai_excel_temp_unschedulable_rules") {
+        if (Array.isArray(value)) {
+          const rules = value as SystemSettings["openai_excel_temp_unschedulable_rules"];
+          form.openai_excel_temp_unschedulable_rules = rules.map(rule => ({ ...rule, keywords: [...(rule.keywords ?? [])] }));
+          openaiExcelTempRules.value = rules.map(rule => ({
+            error_code: rule.error_code,
+            keywords: (rule.keywords ?? []).join(", "),
+            duration_minutes: rule.duration_minutes,
+            description: rule.description ?? "",
+            scope: rule.scope,
+          }));
+          openaiExcelTempRulesLoaded.value = true;
+        }
+        continue;
+      }
+      if (key === "openai_intelligence_detection") {
+        const config = value as OpenAISettings["openai_intelligence_detection"];
+        form.openai_intelligence_detection = normalizeIntelligenceDetection(config);
+        continue;
+      }
+      if (key === "openai_responses_developer_prefix_models") {
+        if (Array.isArray(value) && value.every(model => typeof model === "string")) {
+          form.openai_responses_developer_prefix_models = normalizeStringList(value);
+        }
+        continue;
+      }
+      if (key === "openai_model_router_block") {
+        const config = value as OpenAISettings["openai_model_router_block"];
+        form.openai_model_router_block = {
+          enabled: config.enabled,
+          rules: config.rules.map((rule) => ({ ...rule })),
+        };
+        continue;
+      }
+      if (key === "openai_warm_pool_startup_group_ids") {
+        (form as Record<string, unknown>)[key] = normalizePositiveIntModelValue(value);
+        continue;
+      }
+      if (key === "openai_chat_image_object_storage") {
+        syncOpenAIChatImageObjectStorageState(
+          value as Partial<OpenAIChatImageObjectStorageSettings>,
+        );
+        continue;
+      }
+      if (key === "openai_image_responses_model_mapping") {
+        form.openai_image_responses_model_mapping =
+          normalizeOpenAIImageResponsesModelMappingSettings(
+            value as Partial<OpenAIImageResponsesModelMappingSettings>,
+          );
+        continue;
+      }
+      if (key === "openai_stream_rectifier_adaptive") {
+        form.openai_stream_rectifier_adaptive = {
+          ...createDefaultOpenAIStreamRectifierAdaptiveSettings(),
+          ...(value as Partial<SystemSettings["openai_stream_rectifier_adaptive"]>),
+        };
+        continue;
+      }
+      (form as Record<string, unknown>)[key] = value;
+    }
+  }
+  if (
+    "openai_oauth_scheduling_rate_multiplier" in updated &&
+    updated.openai_oauth_scheduling_rate_multiplier === null
+  ) {
+    form.openai_oauth_scheduling_rate_multiplier = null;
+  }
+
+  form.openai_image_backend_model_mapping =
+    normalizeOpenAIImageBackendModelMappingSettings(webBackendModelMapping);
+  form.openai_image_backend_config = normalizeOpenAIImageBackendConfig(webBackendConfig);
+}
 
 function buildOpenAISettingsPayload(): UpdateOpenAISettingsRequest {
   if (openaiExcelTempRulesLoaded.value && !openaiExcelTempRules.value.every(isValidTempUnschedRule)) {
@@ -12598,6 +12849,53 @@ function buildOpenAISettingsPayload(): UpdateOpenAISettingsRequest {
   };
 }
 
+async function saveOpenAISettings() {
+  let payload: UpdateOpenAISettingsRequest;
+  try {
+    settingsOpenAIExtensionRef.value?.validateOpenAIModelRouterBlock();
+    settingsOpenAIExtensionRef.value?.validateOpenAISessionScheduling();
+    settingsOpenAIExtensionRef.value?.validateOpenAIModelLists();
+    settingsOpenAIExtensionRef.value?.validateOpenAIImageBackendModelMapping();
+    settingsOpenAIExtensionRef.value?.validateOpenAIImageResponsesModelMapping();
+    settingsOpenAIExtensionRef.value?.validateExcelRetrySettings();
+    settingsOpenAIExtensionRef.value?.validateExcelToolTransport();
+    settingsOpenAIExtensionRef.value?.validateExcelJSONRawFields();
+    settingsOpenAIExtensionRef.value?.validateExcelToolFilter();
+    // Freeze every submitted field before confirmation or asynchronous saving.
+    payload = JSON.parse(JSON.stringify(buildOpenAISettingsPayload())) as UpdateOpenAISettingsRequest;
+  } catch (error: unknown) {
+    appStore.showError(
+      error instanceof Error ? error.message : t("common.error"),
+    );
+    return;
+  }
+
+  const excelToolTransportDraftBeforeSave = snapshotExcelToolTransportDraft();
+  const excelJSONRawFieldsDraftBeforeSave = snapshotExcelJSONRawFieldsDraft();
+  const excelToolFilterDraftBeforeSave = snapshotExcelToolFilterDraft();
+  if (payload.openai_excel_tool_filter && excelToolFilterNeedsConfirmation(payload.openai_excel_tool_filter) &&
+    !await confirmExcelToolFilter(payload.openai_excel_tool_filter)) return;
+  const updated = await adminAPI.settings.updateOpenAISettings(payload);
+  const preserveExcelToolTransportDraft = excelToolTransportDraftBeforeSave !== snapshotExcelToolTransportDraft();
+  const preserveExcelJSONRawFieldsDraft = excelJSONRawFieldsDraftBeforeSave !== snapshotExcelJSONRawFieldsDraft();
+  const preserveExcelToolFilterDraft = excelToolFilterDraftBeforeSave !== snapshotExcelToolFilterDraft();
+  // Object storage has its own save scope; preserve any unsaved edits in that tab.
+  applyReturnedSettings({
+    ...updated,
+    openai_excel_tool_transport: openaiExcelToolTransportLoaded.value
+      ? updated.openai_excel_tool_transport ?? payload.openai_excel_tool_transport ?? undefined
+      : undefined,
+    openai_excel_json_raw_fields: openaiExcelJSONRawFieldsLoaded.value
+      ? updated.openai_excel_json_raw_fields ?? payload.openai_excel_json_raw_fields ?? undefined
+      : undefined,
+    openai_excel_tool_filter: openaiExcelToolFilterLoaded.value
+      ? updated.openai_excel_tool_filter ?? payload.openai_excel_tool_filter ?? undefined
+      : undefined,
+    openai_chat_image_object_storage: undefined,
+    openai_intelligence_detection: undefined,
+  }, preserveExcelToolTransportDraft, preserveExcelJSONRawFieldsDraft, preserveExcelToolFilterDraft);
+  appStore.showSuccess(t("admin.settings.settingsSaved"));
+}
 
 async function saveImageObjectStorageSettings() {
   const updated = await adminAPI.settings.updateOpenAISettings({

@@ -80,6 +80,15 @@ func TestExcelHTTPClientErrorPolicy(t *testing.T) {
 	}
 }
 
+type excelHTTPSharedPolicyRepo struct {
+	excelHTTPErrorAccountRepo
+	rateLimitedIDs   []int64
+	overloadedIDs    []int64
+	errorIDs         []int64
+	extraUpdateIDs   []int64
+	excelScopeIDs    []int64
+	rateLimitResetAt time.Time
+}
 
 func (r *excelHTTPSharedPolicyRepo) SetModelRateLimit(_ context.Context, id int64, scope string, _ time.Time, _ ...string) error {
 	if scope != OpenAIExcelTextRateLimitKey {

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"math"
 	"net/http"
 	"testing"
@@ -266,6 +267,204 @@ func TestExcelTemporaryRulesStayLocal(t *testing.T) {
 	require.False(t, svc.peekOpenAIAccountRuntimeBlock(parent).blocked)
 	svc.ClearAccountSchedulingBlock(runtime.ID)
 	require.False(t, svc.peekOpenAIAccountRuntimeBlock(runtime).blocked)
+}
+
+func TestExcelLocalRuleRuntimeProjection(t *testing.T) {
+	parent, shadow, _ := excelResourceAccounts()
+	sibling := *shadow
+	sibling.ID++
+	now := time.Now()
+	until := now.Add(5 * time.Minute)
+	state := TempUnschedState{Source: excelLocalTempRuleSource, StatusCode: 401, RuleIndex: 0, TriggeredAtUnix: now.Unix(), UntilUnix: until.Unix()}
+	reasonBytes, err := json.Marshal(state)
+	require.NoError(t, err)
+	reason := string(reasonBytes)
+	parent.TempUnschedulableUntil, parent.TempUnschedulableReason = &until, reason
+	parent.Extra = map[string]any{modelRateLimitsKey: map[string]any{"parent-local-model": map[string]any{"reason": reason, "reset_at": until.Format(time.RFC3339)}}}
+	shadow.TempUnschedulableUntil, shadow.TempUnschedulableReason = &until, reason
+	require.True(t, parent.IsCredentialUsableForExcel())
+	projected, err := ComposeExcelShadowRuntimeAccount(shadow, parent)
+	require.NoError(t, err)
+	require.Equal(t, reason, projected.TempUnschedulableReason)
+	require.NotContains(t, projected.Extra, modelRateLimitsKey)
+	other, err := ComposeExcelShadowRuntimeAccount(&sibling, parent)
+	require.NoError(t, err)
+	require.Nil(t, other.TempUnschedulableUntil)
+	require.NotContains(t, other.Extra, modelRateLimitsKey)
+	state.Source = ""
+	legacy, err := json.Marshal(state)
+	require.NoError(t, err)
+	parent.TempUnschedulableReason = string(legacy)
+	require.False(t, parent.IsCredentialUsableForExcel(), "a persisted authentication pause is distinct from an explicit local route rule")
+}
+
+func TestExcelForwardRefreshesExpiredParentCredentials(t *testing.T) {
+	parent, shadow, _ := excelResourceAccounts()
+	past, future := time.Now().Add(-time.Hour), time.Now().Add(time.Hour)
+	parent.AutoPauseOnExpired, parent.ExpiresAt = true, &past
+	parent.Credentials["expires_at"] = past.Format(time.RFC3339)
+	parent.RateLimitResetAt, parent.TempUnschedulableUntil, parent.OverloadUntil = &future, &future, &future
+	parent.SessionWindowEnd = &future
+	parent.Extra = map[string]any{"codex_5h_used_percent": 100.0, "codex_7d_used_percent": 100.0,
+		"codex_5h_reset_at": future.Format(time.RFC3339), "codex_7d_reset_at": future.Format(time.RFC3339),
+		"codex_usage_updated_at": time.Now().Format(time.RFC3339)}
+	refreshRepo := &excelDiscoveryRefreshRepo{account: parent}
+	repo := &excelResourceAccountRepo{AccountRepository: refreshRepo, parent: parent, route: shadow}
+	executor := &excelDiscoveryRefreshExecutor{}
+	provider := NewOpenAITokenProvider(repo, nil, nil)
+	provider.SetRefreshAPI(NewOAuthRefreshAPI(repo, nil), executor)
+	svc := &OpenAIGatewayService{accountRepo: repo, openAITokenProvider: provider}
+	credential, runtime, token, err := svc.prepareExcelSession(context.Background(), shadow)
+	require.NoError(t, err)
+	require.Equal(t, parent.ID, credential.ID)
+	require.Equal(t, shadow.ID, runtime.ID)
+	require.Nil(t, runtime.RateLimitResetAt)
+	require.Nil(t, runtime.TempUnschedulableUntil)
+	require.Nil(t, runtime.OverloadUntil)
+	require.Nil(t, runtime.SessionWindowEnd)
+	require.Equal(t, openAIQuotaHeadroomNeutralFactor, openAIQuotaHeadroomFactor(runtime, time.Now()))
+	_, hasResetWindow := openAISchedulingResetWindowEnd(runtime, time.Now())
+	require.False(t, hasResetWindow)
+	require.Equal(t, "fresh-token", token)
+	require.Equal(t, 1, executor.calls)
+	require.Equal(t, []int64{parent.ID}, refreshRepo.updateIDs)
+}
+
+func TestExcelWebParentUsesNestedSessionCredentials(t *testing.T) {
+	for _, kind := range []string{"access", "refresh"} {
+		t.Run(kind, func(t *testing.T) {
+			parent, shadow, _ := excelResourceAccounts()
+			parent.Type = AccountTypeWeb
+			session := map[string]any{"access_token": "nested-access", "expires_at": time.Now().Add(time.Hour).Format(time.RFC3339)}
+			wantToken := "nested-access"
+			wantRefreshes := 0
+			if kind == "refresh" {
+				delete(session, "access_token")
+				session["refresh_token"] = "nested-refresh"
+				session["expires_at"] = time.Now().Add(-time.Hour).Format(time.RFC3339)
+				wantToken, wantRefreshes = "fresh-token", 1
+			}
+			parent.Credentials = map[string]any{openAILoginCredentialSessionKey: session}
+			require.True(t, parent.IsCredentialUsableForExcel())
+			refreshRepo := &excelDiscoveryRefreshRepo{account: parent}
+			repo := &excelResourceAccountRepo{AccountRepository: refreshRepo, parent: parent, route: shadow}
+			executor := &excelDiscoveryRefreshExecutor{}
+			provider := NewOpenAITokenProvider(repo, nil, nil)
+			provider.SetRefreshAPI(NewOAuthRefreshAPI(repo, nil), executor)
+			svc := &OpenAIGatewayService{accountRepo: repo, openAITokenProvider: provider}
+			_, runtime, token, err := svc.prepareExcelSession(context.Background(), shadow)
+			require.NoError(t, err)
+			require.Equal(t, shadow.ID, runtime.ID)
+			require.Equal(t, wantToken, token)
+			require.Equal(t, wantRefreshes, executor.calls)
+			parent.Status = StatusError
+			require.False(t, parent.IsCredentialUsableForExcel(), "authentication failures remain authoritative")
+		})
+	}
+}
+
+type excelCredentialRecoveryRepo struct {
+	excelResourceAccountRepo
+	tempIDs  []int64
+	errorIDs []int64
+}
+
+func (r *excelCredentialRecoveryRepo) SetTempUnschedulable(ctx context.Context, id int64, until time.Time, reason string) error {
+	account, err := r.GetByID(ctx, id)
+	if err != nil {
+		return err
+	}
+	if account == nil || account.ID != id {
+		return ErrAccountNotFound
+	}
+	r.tempIDs = append(r.tempIDs, id)
+	account.TempUnschedulableUntil, account.TempUnschedulableReason = &until, reason
+	return nil
+}
+
+func (r *excelCredentialRecoveryRepo) SetError(ctx context.Context, id int64, message string) error {
+	account, err := r.GetByID(ctx, id)
+	if err != nil {
+		return err
+	}
+	if account == nil || account.ID != id {
+		return ErrAccountNotFound
+	}
+	r.errorIDs = append(r.errorIDs, id)
+	account.Status, account.ErrorMessage = StatusError, message
+	return nil
+}
+
+func TestExcelParentAuthenticationRecoveryWindow(t *testing.T) {
+	for _, kind := range []string{AccountTypeOAuth, AccountTypeWeb} {
+		t.Run(kind, func(t *testing.T) {
+			parent, shadow, _ := excelResourceAccounts()
+			parent.Type = kind
+			if kind == AccountTypeWeb {
+				parent.Credentials = map[string]any{openAILoginCredentialSessionKey: map[string]any{
+					"access_token": "nested-access", "refresh_token": "nested-refresh",
+				}}
+			}
+			repo := &excelCredentialRecoveryRepo{excelResourceAccountRepo: excelResourceAccountRepo{parent: parent, route: shadow}}
+			gateway := &OpenAIGatewayService{accountRepo: repo}
+			spy := &excelTempRuleSafetySpy{}
+			limiter := &RateLimitService{accountRepo: repo, cfg: &config.Config{}, tokenCacheInvalidator: spy, openAIOAuthRecovery: spy, runtimeBlocker: gateway}
+			ctx := context.Background()
+			before, err := gateway.resolveOpenAIExcelSchedulingAccount(ctx, shadow)
+			require.NoError(t, err)
+			require.NotNil(t, before)
+			require.True(t, limiter.handleExcelUpstreamDefaultError(ctx, shadow, parent, http.StatusUnauthorized, nil, []byte(`{"error":{"message":"access token expired"}}`), ""))
+			require.Empty(t, repo.errorIDs, "refreshable credentials must retain active status")
+			require.Equal(t, StatusActive, parent.Status)
+			require.Equal(t, []int64{parent.ID}, repo.tempIDs)
+			require.NotNil(t, parent.TempUnschedulableUntil)
+			require.True(t, isOpenAIAuthUnavailableReason(parent.TempUnschedulableReason))
+			require.Nil(t, shadow.TempUnschedulableUntil)
+			require.Equal(t, 1, spy.invalidated)
+			wantQueued := 1
+			if kind == AccountTypeWeb {
+				wantQueued = 0
+			}
+			require.Equal(t, wantQueued, spy.recovered, "the OAuth recovery queue does not consume Web sessions")
+			blocked, reason, err := gateway.resolveOpenAIExcelSchedulingAccountWithReason(ctx, shadow)
+			require.NoError(t, err)
+			require.Nil(t, blocked)
+			require.Equal(t, openAIExcelParentCredentialReason, reason)
+			_, _, err = gateway.resolveExcelForwardAccount(ctx, before)
+			require.Error(t, err)
+			past := time.Now().Add(-time.Second)
+			parent.TempUnschedulableUntil = &past
+			recovered, err := gateway.resolveOpenAIExcelSchedulingAccount(ctx, shadow)
+			require.NoError(t, err)
+			require.NotNil(t, recovered)
+			require.True(t, gateway.peekOpenAIAccountRuntimeBlock(parent).blocked, "expired DB state is authoritative even while an older parent memory block remains")
+		})
+	}
+}
+
+func TestExcelParent429PauseWithOAuthTextStaysRouteLocal(t *testing.T) {
+	parent, shadow, _ := excelResourceAccounts()
+	parent.Credentials["temp_unschedulable_enabled"] = true
+	parent.Credentials["temp_unschedulable_rules"] = []any{map[string]any{
+		"error_code": http.StatusTooManyRequests, "keywords": []any{"OAuth rate limit"}, "duration_minutes": 5,
+	}}
+	repo := &excelCredentialRecoveryRepo{excelResourceAccountRepo: excelResourceAccountRepo{parent: parent, route: shadow}}
+	gateway := &OpenAIGatewayService{accountRepo: repo}
+	limiter := &RateLimitService{accountRepo: repo, cfg: &config.Config{}, runtimeBlocker: gateway}
+	ctx := context.Background()
+	require.True(t, limiter.HandleTempUnschedulable(ctx, parent, http.StatusTooManyRequests, []byte("OAuth rate limit")))
+	require.Equal(t, []int64{parent.ID}, repo.tempIDs)
+	var state TempUnschedState
+	require.NoError(t, json.Unmarshal([]byte(parent.TempUnschedulableReason), &state))
+	require.Equal(t, http.StatusTooManyRequests, state.StatusCode)
+	require.Equal(t, "OAuth rate limit", state.ErrorMessage)
+	for _, reason := range []string{parent.TempUnschedulableReason, "OAuth rate limit 401"} {
+		parent.TempUnschedulableReason = reason
+		require.True(t, parent.IsCredentialUsableForExcel())
+		selected, err := gateway.resolveOpenAIExcelSchedulingAccount(ctx, shadow)
+		require.NoError(t, err)
+		require.NotNil(t, selected, "parent business error text does not govern the shadow")
+	}
 }
 
 func TestComposeExcelShadowRuntimeAccountInvalidParent(t *testing.T) {

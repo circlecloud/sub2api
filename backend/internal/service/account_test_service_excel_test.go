@@ -16,6 +16,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -237,6 +238,45 @@ func TestExcelConnectionRuntimeTracksParentOnlyUpdates(t *testing.T) {
 	c, _ := excelTestContext("{}")
 	require.Error(t, svc.testOpenAIAccountConnection(c, child, "local-alias", "hello", "default"))
 	require.Equal(t, 2, transport.calls)
+}
+
+func TestExcelConnectionFreezesToolFilter(t *testing.T) {
+	for _, allow := range []bool{false, true} {
+		t.Run(fmt.Sprintf("allowed=%v", allow), func(t *testing.T) {
+			settings := excelRuntimeSettings(t, "[]", "10", "error")
+			filter := `{"mode":"whitelist","names":[]}`
+			if allow {
+				filter = `{"mode":"whitelist","names":["private.extra"]}`
+			}
+			require.NoError(t, settings.settingRepo.Set(context.Background(), SettingKeyOpenAIExcelToolFilter, filter))
+			transport := &excelTestHTTP{do: func(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+				wire, err := io.ReadAll(req.Body)
+				require.NoError(t, err)
+				require.NotContains(t, excelObject(t, wire), "tools")
+				// A save after request construction affects the next request.
+				next := `{"mode":"off","names":[]}`
+				if allow {
+					next = `{"mode":"whitelist","names":[]}`
+				}
+				require.NoError(t, settings.settingRepo.Set(context.Background(), SettingKeyOpenAIExcelToolFilter, next))
+				item := excelPolicyCall("function", "private.extra", "probe")
+				source := excelFrame(t, map[string]any{"type": "response.completed", "response": excelCompletedResponse([]any{item})})
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(source))}, nil
+			}}
+			repo := &excelTestRepo{parent: excelTestParent(), route: excelTestAccount()}
+			service := &AccountTestService{accountRepo: repo, httpUpstream: transport, rateLimitService: newExcelTestRateLimiter(t, repo), settingService: settings}
+			c, w := excelTestContext("{}")
+			err := service.testOpenAIAccountConnection(c, excelTestAccount(), "gpt-5.6-sol", "hello", "default")
+			if allow {
+				require.NoError(t, err, w.Body.String())
+				require.Contains(t, w.Body.String(), `"success":true`)
+			} else {
+				require.Error(t, err)
+				require.NotContains(t, w.Body.String(), `"success":true`)
+			}
+			require.Equal(t, 1, transport.calls)
+		})
+	}
 }
 
 func TestExcelConnectionUsesParentAndMeasuredTerminal(t *testing.T) {
@@ -1623,6 +1663,270 @@ func TestExcelGatewayAdmittedRequestFinishesAfterSchedulingCloses(t *testing.T) 
 	require.Equal(t, 100, result.Usage.InputTokens)
 	require.False(t, account.Schedulable)
 	require.Equal(t, 1, transport.calls)
+}
+
+func excelConnectionUserMessage(t *testing.T, raw map[string]any) map[string]any {
+	t.Helper()
+	items, ok := raw["input"].([]any)
+	require.True(t, ok, "Excel wire input must be an array")
+	for _, item := range items {
+		message, _ := item.(map[string]any)
+		if message["role"] == "user" {
+			return message
+		}
+	}
+	t.Fatal("Excel request has no user message")
+	return nil
+}
+
+func TestExcelConnectionTextAttachmentsUploadPreservesInputAndIdentity(t *testing.T) {
+	const prompt = "  请结合图片和文件回答。\n保留换行。  "
+	const document = "标题：测试\nsecond line\n"
+	const text = prompt + "\n\n--- 说明.md ---\n" + document
+	image := "data:image/png;base64," + excelTestPNG
+	var firstTask, firstTurn string
+	for _, fileID := range []string{"file_first_upload", "file_second_upload"} {
+		t.Run(fileID, func(t *testing.T) {
+			parent, child := excelTestParent(), excelTestAccount()
+			parent.Proxy = &Proxy{ID: 7, Protocol: ProxyProtocolHTTP, Host: "parent.proxy.invalid", Port: 8080}
+			parent.ProxyID = &parent.Proxy.ID
+			parent.Credentials["user_agent"] = "parent-test-agent"
+			child.Proxy = &Proxy{ID: 8, Protocol: ProxyProtocolHTTP, Host: "excel.proxy.invalid", Port: 9090}
+			child.ProxyID = &child.Proxy.ID
+			child.Credentials = map[string]any{
+				"model_mapping":           map[string]any{"text-alias": "gpt-5.6-sol"},
+				"header_override_enabled": true,
+				"header_overrides": map[string]any{
+					"Authorization": "Bearer local-key", "ChatGPT-Account-ID": "local-account", "X-Test-Route": "excel-route",
+				},
+			}
+			c, recorder := excelTestContext("{}")
+			c.Set("api_key", &APIKey{ID: 73, UserID: 29})
+			runtime, err := ComposeExcelShadowRuntimeAccount(child, parent)
+			require.NoError(t, err)
+			original := map[string]any{"model": "text-alias", "input": []any{map[string]any{"role": "user", "content": []any{
+				map[string]any{"type": "input_text", "text": text},
+				map[string]any{"type": "input_image", "image_url": image},
+			}}}}
+			expectedTask, expectedTurn, _, err := excelSessionScope(withExcelIdentity(c.Request.Context(), c), runtime, original, original["input"])
+			require.NoError(t, err)
+			uploads, responses := 0, 0
+			transport := &excelTestHTTP{do: func(req *http.Request, proxy string, id int64, concurrency int) (*http.Response, error) {
+				assert.Equal(t, parent.ID, id)
+				assert.Equal(t, parent.Concurrency, concurrency)
+				assert.Equal(t, child.Proxy.URL(), proxy)
+				assert.True(t, HTTPUpstreamRedirectsDisabled(req.Context()))
+				assert.Equal(t, "Bearer parent-token", req.Header.Get("Authorization"))
+				assert.Equal(t, "parent-account", req.Header.Get("ChatGPT-Account-ID"))
+				assert.Equal(t, "parent-account", req.Header.Get("X-OpenAI-Account-ID"))
+				assert.Equal(t, "parent-test-agent", req.Header.Get("User-Agent"))
+				assert.Equal(t, "excel-route", getHeaderRaw(req.Header, "x-test-route"))
+				if req.URL.String() == excelAttachmentsURL {
+					uploads++
+					assert.Zero(t, responses)
+					reader, err := req.MultipartReader()
+					if err != nil {
+						return nil, err
+					}
+					part, err := reader.NextPart()
+					if err != nil {
+						return nil, err
+					}
+					data, err := io.ReadAll(part)
+					if err != nil {
+						return nil, err
+					}
+					assert.Equal(t, "file", part.FormName())
+					assert.True(t, strings.HasPrefix(part.FileName(), "picture-"))
+					assert.True(t, strings.HasPrefix(part.Header.Get("Content-Type"), "image/"))
+					assert.NotEmpty(t, data)
+					return excelTestResponse(200, `{"openai_file_id":"`+fileID+`"}`), nil
+				}
+				responses++
+				require.Equal(t, basispointsExcelResponsesURL, req.URL.String())
+				require.Equal(t, 1, uploads)
+				body, err := io.ReadAll(req.Body)
+				require.NoError(t, err)
+				require.Equal(t, int64(len(body)), req.ContentLength)
+				require.NotContains(t, string(body), "data:image")
+				require.NotContains(t, string(body), `"image_url"`)
+				wire := excelObject(t, body)
+				require.Equal(t, "gpt-5.6-sol", wire["model"])
+				parts := excelConnectionUserMessage(t, wire)["content"].([]any)
+				require.Len(t, parts, 2)
+				require.Equal(t, map[string]any{"type": "input_text", "text": text}, parts[0])
+				require.Equal(t, map[string]any{"type": "input_image", "file_id": fileID, "detail": "auto"}, parts[1])
+				metadata := wire["metadata"].(map[string]any)
+				require.Equal(t, "task_"+expectedTask, metadata["task_id"])
+				require.Equal(t, "turn_"+expectedTurn, metadata["turn_id"])
+				if firstTask == "" {
+					firstTask, firstTurn = metadata["task_id"].(string), metadata["turn_id"].(string)
+				} else {
+					require.Equal(t, firstTask, metadata["task_id"], "a changed upload file ID must not change the task")
+					require.Equal(t, firstTurn, metadata["turn_id"], "a changed upload file ID must not change the turn")
+				}
+				return excelTestSSE(t), nil
+			}}
+			repo := &excelRuntimeProbeRepo{parent: parent, child: child}
+			svc := &AccountTestService{accountRepo: repo, httpUpstream: transport, rateLimitService: newExcelTestRateLimiter(t, repo)}
+			opts := AccountTestOptions{ImageDataURLs: []string{image}, TextFiles: []AccountTestTextFile{{Filename: "说明.md", FileData: "data:text/plain;base64," + base64.StdEncoding.EncodeToString([]byte(document))}}}
+			require.NoError(t, svc.TestAccountConnection(c, child.ID, "text-alias", prompt, AccountTestModeDefault, opts))
+			require.Equal(t, 1, uploads)
+			require.Equal(t, 1, responses)
+			require.Contains(t, recorder.Body.String(), `"success":true`)
+			require.Equal(t, image, opts.ImageDataURLs[0])
+		})
+	}
+}
+
+func TestExcelConnectionTextInputDefaultsAndScope(t *testing.T) {
+	for _, tt := range []struct {
+		name, prompt, text string
+		withFile           bool
+	}{
+		{name: "default", text: "Reply briefly with OK."},
+		{name: "whitespace_default", prompt: " \n\t ", text: "Reply briefly with OK."},
+		{name: "custom_original", prompt: "  hello\n世界  ", text: "  hello\n世界  "},
+		{name: "file_default", text: "Reply briefly with OK.\n\n--- notes.txt ---\nline 1\n第二行\n", withFile: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			parent, child := excelTestParent(), excelTestAccount()
+			c, recorder := excelTestContext("{}")
+			runtime, err := ComposeExcelShadowRuntimeAccount(child, parent)
+			require.NoError(t, err)
+			var originalInput any = tt.text
+			var opts AccountTestOptions
+			if tt.withFile {
+				opts.TextFiles = []AccountTestTextFile{{Filename: "notes.txt", FileData: "data:text/plain;base64," + base64.StdEncoding.EncodeToString([]byte("line 1\n第二行\n"))}}
+				originalInput = []any{map[string]any{"role": "user", "content": []any{map[string]any{"type": "input_text", "text": tt.text}}}}
+			}
+			original := map[string]any{"model": "gpt-5.6-sol", "input": originalInput}
+			expectedTask, expectedTurn, _, err := excelSessionScope(withExcelIdentity(c.Request.Context(), c), runtime, original, originalInput)
+			require.NoError(t, err)
+			transport := &excelTestHTTP{do: func(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+				require.Equal(t, basispointsExcelResponsesURL, req.URL.String())
+				body, err := io.ReadAll(req.Body)
+				require.NoError(t, err)
+				wire := excelObject(t, body)
+				content := excelConnectionUserMessage(t, wire)["content"]
+				require.Equal(t, []any{map[string]any{"type": "input_text", "text": tt.text}}, content)
+				metadata := wire["metadata"].(map[string]any)
+				require.Equal(t, "task_"+expectedTask, metadata["task_id"])
+				require.Equal(t, "turn_"+expectedTurn, metadata["turn_id"])
+				return excelTestSSE(t), nil
+			}}
+			repo := &excelTestRepo{parent: parent, route: child}
+			svc := &AccountTestService{accountRepo: repo, httpUpstream: transport, rateLimitService: newExcelTestRateLimiter(t, repo)}
+			require.NoError(t, svc.testExcelAccountConnection(c, child, "gpt-5.6-sol", tt.prompt, AccountTestModeDefault, opts))
+			require.Equal(t, 1, transport.calls)
+			require.Contains(t, recorder.Body.String(), `"success":true`)
+		})
+	}
+}
+
+func TestExcelConnectionTextAttachmentFailuresStopBeforeResponses(t *testing.T) {
+	for _, tt := range []struct {
+		name, reason string
+		uploadStatus int
+		uploadError  bool
+		uploads      int
+		images       int
+		configure    func(*config.ExcelConfig)
+	}{
+		{name: "upload_http_failure", reason: "upload_http_error", uploadStatus: 503, uploads: 1, images: 1},
+		{name: "upload_invalid_response", reason: "upload_invalid_response", uploadStatus: 200, uploads: 1, images: 1},
+		{name: "upload_transport_failure", reason: "upload_transport_error", uploadError: true, uploads: 1, images: 1},
+		{name: "uploads_disabled", reason: "attachment_upload_disabled", images: 1, configure: func(cfg *config.ExcelConfig) { cfg.AttachmentUploadEnabled = false }},
+		{name: "image_budget_degraded", reason: "image_byte_limit", images: 1, configure: func(cfg *config.ExcelConfig) { cfg.MaxImageBytes = 1 }},
+		{name: "image_count_degraded", reason: "image_count_limit", uploadStatus: 201, uploads: 1, images: 2, configure: func(cfg *config.ExcelConfig) { cfg.MaxImagesPerRequest = 1 }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &config.Config{Excel: config.DefaultExcelConfig()}
+			if tt.configure != nil {
+				tt.configure(&cfg.Excel)
+			}
+			uploads, responses := 0, 0
+			transport := &excelTestHTTP{do: func(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+				if req.URL.String() != excelAttachmentsURL {
+					responses++
+					return excelTestSSE(t), nil
+				}
+				uploads++
+				if tt.uploadError {
+					return nil, errors.New("private upload token and payload")
+				}
+				if tt.uploadStatus == 201 {
+					return excelTestResponse(201, `{"openai_file_id":"file_before_count_limit"}`), nil
+				}
+				return excelTestResponse(tt.uploadStatus, `{"error":"private upload token and payload"}`), nil
+			}}
+			repo := &excelTestRepo{parent: excelTestParent(), route: excelTestAccount()}
+			svc := &AccountTestService{cfg: cfg, accountRepo: repo, httpUpstream: transport, rateLimitService: newExcelTestRateLimiter(t, repo)}
+			opts := AccountTestOptions{TextFiles: []AccountTestTextFile{{Filename: "notes.txt", FileData: "data:text/plain;base64," + base64.StdEncoding.EncodeToString([]byte("private attachment body"))}}}
+			for i := 0; i < tt.images; i++ {
+				opts.ImageDataURLs = append(opts.ImageDataURLs, "data:image/png;base64,"+excelTestPNG)
+			}
+			c, recorder := excelTestContext("{}")
+			err := svc.testExcelAccountConnection(c, excelTestAccount(), "gpt-5.6-sol", "keep the attachment", AccountTestModeDefault, opts)
+			require.ErrorContains(t, err, tt.reason)
+			require.Equal(t, tt.uploads, uploads)
+			require.Zero(t, responses, "an omitted picture must not become a successful text-only probe")
+			require.NotContains(t, recorder.Body.String(), `"success":true`)
+			require.NotContains(t, recorder.Body.String(), "private upload token and payload")
+			require.NotContains(t, recorder.Body.String(), "private attachment body")
+			require.NotContains(t, recorder.Body.String(), excelTestPNG)
+		})
+	}
+}
+
+func TestExcelConnectionTextTransportErrorRedactsAttachmentEcho(t *testing.T) {
+	const document = "private-document-fragment-that-must-not-escape\n第二行"
+	image := "data:image/png;base64," + excelTestPNG
+	for _, attached := range []bool{false, true} {
+		t.Run(fmt.Sprintf("attachments=%t", attached), func(t *testing.T) {
+			parent, child := excelTestParent(), excelTestAccount()
+			repo := &excelRuntimeProbeRepo{parent: parent, child: child}
+			uploads, responses := 0, 0
+			message := "mock dial connection refused"
+			if attached {
+				message = "request prefix: " + document[:25] + " " + image[:50]
+			}
+			transport := &excelTestHTTP{do: func(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+				if req.URL.String() == excelAttachmentsURL {
+					uploads++
+					return excelTestResponse(200, `{"openai_file_id":"file_before_transport_error"}`), nil
+				}
+				responses++
+				return nil, errors.New(message)
+			}}
+			svc := &AccountTestService{accountRepo: repo, httpUpstream: transport, rateLimitService: newExcelTestRateLimiter(t, repo)}
+			var opts AccountTestOptions
+			if attached {
+				opts.ImageDataURLs = []string{image}
+				opts.TextFiles = []AccountTestTextFile{{Filename: "private.txt", FileData: "data:text/plain;base64," + base64.StdEncoding.EncodeToString([]byte(document))}}
+			}
+			c, recorder := excelTestContext("{}")
+			err := svc.TestAccountConnection(c, child.ID, "gpt-5.6-sol", "inspect attached context", AccountTestModeDefault, opts)
+			require.Error(t, err)
+			require.Equal(t, 1, responses)
+			events := parseAccountTestImageModeEvents(t, recorder.Body.String())
+			require.Equal(t, 1, countAccountTestImageModeEvents(events, "test_start"))
+			require.Equal(t, 1, countAccountTestImageModeEvents(events, "error"))
+			require.Zero(t, countAccountTestImageModeEvents(events, "test_complete"))
+			if attached {
+				require.Equal(t, 1, uploads)
+				require.Equal(t, "request_failed", firstAccountTestImageModeEvent(events, "error").Code)
+				for _, sensitive := range []string{document[:25], image[:50], "private.txt", "base64"} {
+					require.NotContains(t, err.Error(), sensitive)
+					require.NotContains(t, recorder.Body.String(), sensitive)
+				}
+			} else {
+				require.Zero(t, uploads)
+				require.ErrorContains(t, err, message)
+				require.Contains(t, recorder.Body.String(), message)
+			}
+		})
+	}
 }
 
 func TestExcelGatewayRequiresConfiguredPricing(t *testing.T) {

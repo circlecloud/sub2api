@@ -86,6 +86,26 @@ func TestExcelInnerJSONRepairLeavesInvalidSyntax(t *testing.T) {
 	require.Equal(t, `\{"q":1}`, excelRepairJSONBackslashes(`\{"q":1}`))
 }
 
+func TestExcelInnerJSONMalformedPayloadNeverCommits(t *testing.T) {
+	bad := []string{`{"name":"lookup","arguments":{"q":"bad\x"}}`, `{"name":"lookup","arguments":{"q":"old","q":"new"}}`, `{"name":"lookup","arguments":{"q":"open`}
+	for _, control := range []string{"\n", "\r", "\t", "\x00"} {
+		bad = append(bad, `{"name":"lookup","arguments":{"q":"left`+control+`right"}}`)
+	}
+	for index, inner := range bad {
+		for _, size := range []int{1, 4096} {
+			t.Run(fmt.Sprintf("%d/%d", index, size), func(t *testing.T) {
+				native := earlyParityNative(earlyParityJSONArguments(t, inner))
+				events, body, err := excelJSONStreamRun(t, native, size, nil)
+				require.Error(t, err)
+				assertExcelInnerFailedPrefix(t, events, 0)
+				_, _, _, stateErr := body.state.snapshot()
+				require.Error(t, stateErr)
+				_, cached := excelToolReplay.get(t.Name()+fmt.Sprint(size), native["call_id"].(string))
+				require.False(t, cached)
+			})
+		}
+	}
+}
 
 func TestExcelInnerJSONOuterAndDirectRemainStrict(t *testing.T) {
 	valid := `{"name":"lookup","arguments":{"q":"valid"}}`
@@ -229,3 +249,22 @@ func TestExcelInnerJSONDuplicateMemberNeverCompletes(t *testing.T) {
 	require.True(t, p.failed)
 }
 
+func TestExcelInnerJSONUnescapedQuoteHistoryPatterns(t *testing.T) {
+	for _, inner := range []string{`{"name":"lookup","arguments":{"q":"synthetic "/synthetic" suffix"}}`, `{"name":"lookup","arguments":{"q":"synthetic "$SYNTH" suffix"}}`} {
+		for _, size := range []int{1, 4096} {
+			t.Run(fmt.Sprintf("%s/%d", excelDigest(inner)[:8], size), func(t *testing.T) {
+				require.Equal(t, inner, excelRepairJSONBackslashes(inner))
+				_, decodeErr := decodeExcelTransportCode(inner)
+				require.Error(t, decodeErr)
+				native := earlyParityNative(earlyParityJSONArguments(t, inner))
+				events, body, err := excelJSONStreamRun(t, native, size, nil)
+				require.Error(t, err)
+				assertExcelInnerFailedPrefix(t, events, 0)
+				_, _, _, stateErr := body.state.snapshot()
+				require.Error(t, stateErr)
+				_, cached := excelToolReplay.get(t.Name()+fmt.Sprint(size), native["call_id"].(string))
+				require.False(t, cached)
+			})
+		}
+	}
+}

@@ -18,6 +18,63 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestCodexImportProfileEmailPriority(t *testing.T) {
+	jwt := func(email, profileEmail, accountID string) string {
+		return buildCodexImportTestJWT(t, time.Now().Add(time.Hour), map[string]any{
+			"email": email, "aud": openai.WebOAuthClientID,
+			"https://api.openai.com/profile": map[string]any{"email": profileEmail},
+			"https://api.openai.com/auth":    map[string]any{"chatgpt_account_id": accountID},
+		})
+	}
+	accessToken := jwt("", " access@example.com ", "access-account")
+	for _, tc := range []struct {
+		name, email, idToken, accessToken, wantEmail, wantAccount string
+	}{
+		{"access profile", "", "", accessToken, "access@example.com", "access-account"},
+		{"top-level before profile", "", "", jwt("top@example.com", "nested@example.com", "access-account"), "top@example.com", "access-account"},
+		{"blank top-level", "", "", jwt(" ", "nested@example.com", "access-account"), "nested@example.com", "access-account"},
+		{"explicit before claims", "json@example.com", jwt("", "id@example.com", "id-account"), accessToken, "json@example.com", "json-account"},
+		{"ID before access", "", jwt("", "id@example.com", "id-account"), accessToken, "id@example.com", "id-account"},
+		{"missing ID email", "", jwt("", "", "id-account"), accessToken, "access@example.com", "id-account"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			value := map[string]any{"access_token": tc.accessToken, "id_token": tc.idToken, "email": tc.email}
+			if tc.email != "" {
+				value["chatgpt_account_id"] = "json-account"
+			}
+			item, err := normalizeCodexImportEntry(codexImportEntry{Index: 1, Value: value})
+			require.NoError(t, err)
+			require.Equal(t, tc.wantEmail, item.Email)
+			require.Equal(t, tc.wantEmail, item.Credentials["email"])
+			require.Equal(t, tc.wantAccount, item.AccountID)
+			require.NotNil(t, item.TokenExpiresAt)
+		})
+	}
+}
+
+func TestCodexImportMalformedProfilePreservesTokenValidation(t *testing.T) {
+	for _, profile := range []any{"invalid-profile", map[string]any{"email": 123}} {
+		for _, expired := range []bool{false, true} {
+			expiresAt := time.Now().Add(time.Hour)
+			if expired {
+				expiresAt = time.Now().Add(-time.Hour)
+			}
+			token := buildCodexImportTestJWT(t, expiresAt, map[string]any{
+				"email": "top@example.com", "https://api.openai.com/profile": profile,
+				"https://api.openai.com/auth": map[string]any{"chatgpt_account_id": "local-account"},
+			})
+			item, err := normalizeCodexImportEntry(codexImportEntry{Index: 1, Value: token})
+			if expired {
+				require.ErrorContains(t, err, "已过期")
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, "top@example.com", item.Email)
+				require.Equal(t, "local-account", item.AccountID)
+			}
+		}
+	}
+}
+
 type codexImportProxyRepo struct {
 	service.ProxyRepository
 	proxy *service.Proxy
@@ -258,6 +315,38 @@ func TestImportCodexSessionsPlatformLookupBoundaries(t *testing.T) {
 			}
 			require.Equal(t, wantID, codexCredentialString(svc.createdAccounts[0].Credentials, "chatgpt_account_id"))
 		})
+	}
+}
+
+func TestImportCodexSessionsWebEmailUpdate(t *testing.T) {
+	for _, directed := range []bool{false, true} {
+		for _, email := range []string{"", "new@example.com"} {
+			t.Run(fmt.Sprintf("directed=%t/email=%s", directed, email), func(t *testing.T) {
+				svc := newCodexImportMemoryAdminService([]service.Account{{
+					ID: 42, Platform: service.PlatformOpenAI, Type: service.AccountTypeWeb,
+					Credentials: map[string]any{"email": "existing@example.com", "chatgpt_account_id": "local-account", "chatgpt_user_id": "local-user", "client_id": openai.WebOAuthClientID},
+				}})
+				handler := NewAccountHandler(svc, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+				request := CodexSessionImportRequest{Type: service.AccountTypeWeb}
+				if directed {
+					request.AccountID = &svc.accounts[0].ID
+				}
+				value := map[string]any{"access_token": buildCodexImportTestJWT(t, time.Now().Add(time.Hour), map[string]any{
+					"client_id": openai.WebOAuthClientID, "sub": "local-user",
+					"https://api.openai.com/auth": map[string]any{"chatgpt_account_id": "local-account"},
+				}), "email": email}
+				svc.accounts[0].Credentials["access_token"] = value["access_token"]
+				result, err := handler.importCodexSessions(context.Background(), request, []codexImportEntry{{Index: 1, Value: value}})
+				require.NoError(t, err)
+				require.Equal(t, 1, result.Updated)
+				require.Zero(t, result.Failed)
+				wantEmail := email
+				if email == "" {
+					wantEmail = "existing@example.com"
+				}
+				require.Equal(t, wantEmail, svc.accounts[0].Credentials["email"])
+			})
+		}
 	}
 }
 

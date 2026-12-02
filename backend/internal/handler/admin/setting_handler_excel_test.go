@@ -11,10 +11,326 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
+
+func TestSettingHandler_ExcelToolTransportRoundTrip(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	paths := []string{"/api/v1/admin/settings", "/api/v1/admin/settings/openai"}
+	key := service.SettingKeyOpenAIExcelToolTransport
+	for _, path := range paths {
+		t.Run(path, func(t *testing.T) {
+			repo := newSettingHandlerRepoStub(map[string]string{})
+			svc := service.NewSettingService(repo, &config.Config{})
+			handler := NewSettingHandler(svc, nil, nil, nil, nil, nil)
+			router := gin.New()
+			router.GET(paths[0], handler.GetSettings)
+			router.GET(paths[1], handler.GetOpenAISettings)
+			router.PUT(paths[0], handler.UpdateSettings)
+			router.PUT(paths[1], handler.UpdateOpenAISettings)
+			request := func(method, endpoint, payload string, want service.OpenAIExcelToolTransportConfig) {
+				req := httptest.NewRequest(method, endpoint, strings.NewReader(payload))
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, req)
+				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+				var response struct {
+					Data map[string]json.RawMessage `json:"data"`
+				}
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
+				require.Contains(t, response.Data, key)
+				var got service.OpenAIExcelToolTransportConfig
+				require.NoError(t, json.Unmarshal(response.Data[key], &got))
+				require.Equal(t, want, got)
+			}
+			defaults := service.DefaultOpenAIExcelToolTransportConfig()
+			for _, endpoint := range paths {
+				request(http.MethodGet, endpoint, "", defaults)
+			}
+			require.NotContains(t, repo.values, key)
+			want := service.OpenAIExcelToolTransportConfig{Default: service.ExcelToolProtocolJSON, Models: map[string]service.ExcelToolProtocol{"Custom/SOL": service.ExcelToolProtocolRAW, "custom/sol": service.ExcelToolProtocolJSON}}
+			request(http.MethodPut, path, `{"openai_excel_tool_transport":{"default":"json","models":{"Custom/SOL":"raw","custom/sol":"json"}}}`, want)
+			inFlight := svc.GetOpenAIExcelSettings(t.Context())
+			stored := repo.values[key]
+			for _, endpoint := range paths {
+				request(http.MethodGet, endpoint, "", want)
+				request(http.MethodPut, endpoint, `{}`, want)
+				request(http.MethodPut, endpoint, `{"openai_excel_blank_delta_threshold":32}`, want)
+				require.Equal(t, stored, repo.values[key])
+			}
+			cleared := service.DefaultOpenAIExcelToolTransportConfig()
+			cleared.Default = service.ExcelToolProtocolJSON
+			request(http.MethodPut, path, `{"openai_excel_tool_transport":{"default":"json","models":{}}}`, cleared)
+			request(http.MethodPut, path, `{"openai_excel_tool_transport":null}`, defaults)
+			for _, endpoint := range paths {
+				request(http.MethodGet, endpoint, "", defaults)
+			}
+			require.Equal(t, want, inFlight.ToolTransport)
+			require.Equal(t, defaults, svc.GetOpenAIExcelSettings(t.Context()).ToolTransport)
+		})
+	}
+}
+
+func TestSettingHandler_ExcelToolTransportRejectInvalid(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, path := range []string{"/api/v1/admin/settings", "/api/v1/admin/settings/openai"} {
+		t.Run(path, func(t *testing.T) {
+			stored := `{"default":"json","models":{"Custom":"raw"}}`
+			repo := newSettingHandlerRepoStub(map[string]string{service.SettingKeyOpenAIExcelToolTransport: stored})
+			svc := service.NewSettingService(repo, &config.Config{})
+			handler := NewSettingHandler(svc, nil, nil, nil, nil, nil)
+			router := gin.New()
+			if strings.HasSuffix(path, "/openai") {
+				router.PUT(path, handler.UpdateOpenAISettings)
+			} else {
+				router.PUT(path, handler.UpdateSettings)
+			}
+			for _, value := range []string{
+				`{}`, `[]`, `"raw"`, `true`, `{"default":"raw"}`, `{"models":{}}`,
+				`{"default":"raw","models":null}`, `{"default":"raw","models":[]}`,
+				`{"default":"RAW","models":{}}`, `{"default":"raw","models":{},"version":1}`,
+				`{"default":"raw","models":{},"default":"json"}`,
+				`{"default":"raw","models":{"model":"raw","model":"json"}}`,
+				`{"default":"raw","models":{"":"json"}}`,
+				`{"default":"raw","models":{" leading":"json"}}`,
+				`{"default":"raw","models":{"trailing ":"json"}}`,
+				`{"default":"raw","models":{"control\nmodel":"json"}}`,
+				`{"default":"raw","models":{"model":"JSON"}}`,
+				`{"default":"raw","models":{"model":false}}`,
+			} {
+				req := httptest.NewRequest(http.MethodPut, path, strings.NewReader(`{"openai_excel_tool_transport":`+value+`}`))
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, req)
+				require.Equal(t, http.StatusBadRequest, rec.Code, value+": "+rec.Body.String())
+				require.Equal(t, stored, repo.values[service.SettingKeyOpenAIExcelToolTransport])
+			}
+			req := httptest.NewRequest(http.MethodPut, path, strings.NewReader(`{"openai_excel_tool_transport":null,"openai_excel_tool_transport":{"default":"json","models":{}}}`))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+			require.Equal(t, stored, repo.values[service.SettingKeyOpenAIExcelToolTransport])
+		})
+	}
+}
+
+func TestSettingHandler_ExcelToolTransportCorruptStorageRepair(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	paths := []string{"/api/v1/admin/settings", "/api/v1/admin/settings/openai"}
+	key := service.SettingKeyOpenAIExcelToolTransport
+	for _, path := range paths {
+		for _, replacement := range []string{`null`, `{"default":"json","models":{"Custom/SOL":"raw"}}`} {
+			t.Run(path+"/"+replacement, func(t *testing.T) {
+				repo := newSettingHandlerRepoStub(map[string]string{key: "broken-private-stored-config"})
+				svc := service.NewSettingService(repo, &config.Config{})
+				handler := NewSettingHandler(svc, nil, nil, nil, nil, nil)
+				router := gin.New()
+				router.GET(paths[0], handler.GetSettings)
+				router.GET(paths[1], handler.GetOpenAISettings)
+				router.PUT(paths[0], handler.UpdateSettings)
+				router.PUT(paths[1], handler.UpdateOpenAISettings)
+				request := func(method, endpoint, body string, status int) *httptest.ResponseRecorder {
+					req := httptest.NewRequest(method, endpoint, strings.NewReader(body))
+					req.Header.Set("Content-Type", "application/json")
+					rec := httptest.NewRecorder()
+					router.ServeHTTP(rec, req)
+					require.Equal(t, status, rec.Code, rec.Body.String())
+					require.NotContains(t, rec.Body.String(), "broken-private-stored-config")
+					return rec
+				}
+				for _, endpoint := range paths {
+					request(http.MethodGet, endpoint, "", http.StatusInternalServerError)
+					request(http.MethodPut, endpoint, `{"openai_excel_blank_delta_threshold":33}`, http.StatusInternalServerError)
+					require.Equal(t, "broken-private-stored-config", repo.values[key])
+				}
+				request(http.MethodPut, path, `{"openai_excel_tool_transport":`+replacement+`}`, http.StatusOK)
+				for _, endpoint := range paths {
+					request(http.MethodGet, endpoint, "", http.StatusOK)
+				}
+				require.NoError(t, svc.GetOpenAIExcelSettings(t.Context()).ToolTransport.Validate())
+				want := service.ExcelToolProtocolJSON
+				if replacement == "null" {
+					want = service.ExcelToolProtocolRAW
+				}
+				require.Equal(t, want, svc.GetOpenAIExcelSettings(t.Context()).ToolTransport.Default)
+			})
+		}
+	}
+}
+
+func TestSettingHandler_ExcelToolTransportAuditDTOAndSnapshots(t *testing.T) {
+	before := &service.SystemSettings{}
+	config := service.OpenAIExcelToolTransportConfig{Default: service.ExcelToolProtocolJSON, Models: map[string]service.ExcelToolProtocol{"Custom/SOL": service.ExcelToolProtocolRAW}}
+	after := &service.SystemSettings{OpenAIExcelToolTransport: &config}
+	want := []string{service.SettingKeyOpenAIExcelToolTransport}
+	require.Equal(t, want, appendAdminOpenAIDiff(nil, before, after))
+	require.ElementsMatch(t, want, diffSettings(before, after, nil, nil, UpdateSettingsRequest{}))
+	require.Equal(t, service.DefaultOpenAIExcelToolTransportConfig(), buildOpenAISettingsDTO(nil).OpenAIExcelToolTransport)
+	payload := buildOpenAISettingsDTO(after)
+	payload.OpenAIExcelToolTransport.Models["Custom/SOL"] = service.ExcelToolProtocolJSON
+	require.Equal(t, service.ExcelToolProtocolRAW, config.Resolve("Custom/SOL"))
+	var general dto.SystemSettings
+	applyOpenAISettingsToSystemSettingsDTO(&general, after)
+	general.OpenAIExcelToolTransport.Models["Custom/SOL"] = service.ExcelToolProtocolJSON
+	require.Equal(t, service.ExcelToolProtocolRAW, config.Resolve("Custom/SOL"))
+	target := &service.SystemSettings{}
+	applyAdminOpenAIExcelToolTransportUpdate(target, after, service.OpenAIExcelToolTransportInput{})
+	require.False(t, target.OpenAIExcelToolTransportSet)
+	target.OpenAIExcelToolTransport.Models["Custom/SOL"] = service.ExcelToolProtocolJSON
+	require.Equal(t, service.ExcelToolProtocolRAW, config.Resolve("Custom/SOL"))
+	applyAdminOpenAIExcelToolTransportUpdate(target, before, service.OpenAIExcelToolTransportInput{Config: &config})
+	require.True(t, target.OpenAIExcelToolTransportSet)
+	target.OpenAIExcelToolTransport.Models["Custom/SOL"] = service.ExcelToolProtocolJSON
+	require.Equal(t, service.ExcelToolProtocolRAW, config.Resolve("Custom/SOL"))
+}
+
+func TestSettingHandler_ExcelLegacyBridgeFieldsAreIgnored(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	paths := []string{"/api/v1/admin/settings", "/api/v1/admin/settings/openai"}
+	for _, path := range paths {
+		t.Run(path, func(t *testing.T) {
+			legacySettings := map[string]string{
+				"openai_excel_passthrough_url":           "invalid stored address",
+				"openai_excel_passthrough_text_enabled":  "false",
+				"openai_excel_passthrough_image_enabled": "true",
+			}
+			repo := newSettingHandlerRepoStub(legacySettings)
+			svc := service.NewSettingService(repo, &config.Config{})
+			handler := NewSettingHandler(svc, nil, nil, nil, nil, nil)
+			router := gin.New()
+			router.GET(paths[0], handler.GetSettings)
+			router.GET(paths[1], handler.GetOpenAISettings)
+			router.PUT(paths[0], handler.UpdateSettings)
+			router.PUT(paths[1], handler.UpdateOpenAISettings)
+			request := func(method, endpoint, payload string) {
+				t.Helper()
+				req := httptest.NewRequest(method, endpoint, strings.NewReader(payload))
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, req)
+				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+				var response struct {
+					Data map[string]json.RawMessage `json:"data"`
+				}
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
+				for key := range legacySettings {
+					require.NotContains(t, response.Data, key)
+				}
+				require.JSONEq(t, "true", string(response.Data[service.SettingKeyOpenAIExcelProtocolRepairEnabled]))
+			}
+
+			request(http.MethodPut, path, `{
+				"openai_excel_passthrough_url": "https://bridge.example",
+				"openai_excel_passthrough_text_enabled": true,
+				"openai_excel_passthrough_image_enabled": false,
+				"openai_excel_protocol_repair_enabled": true
+			}`)
+			for _, endpoint := range paths {
+				request(http.MethodGet, endpoint, "")
+			}
+			for key, value := range legacySettings {
+				require.Equal(t, value, repo.values[key], key)
+			}
+			require.Equal(t, "true", repo.values[service.SettingKeyOpenAIExcelProtocolRepairEnabled])
+			require.True(t, svc.GetOpenAIExcelSettings(t.Context()).ProtocolRepairEnabled)
+		})
+	}
+}
+
+func TestSettingHandler_ExcelProtocolRepairRoundTrip(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	paths := []string{"/api/v1/admin/settings", "/api/v1/admin/settings/openai"}
+	for _, path := range paths {
+		t.Run(path, func(t *testing.T) {
+			repo := newSettingHandlerRepoStub(map[string]string{})
+			svc := service.NewSettingService(repo, &config.Config{})
+			handler := NewSettingHandler(svc, nil, nil, nil, nil, nil)
+			router := gin.New()
+			router.GET(paths[0], handler.GetSettings)
+			router.GET(paths[1], handler.GetOpenAISettings)
+			router.PUT(paths[0], handler.UpdateSettings)
+			router.PUT(paths[1], handler.UpdateOpenAISettings)
+			request := func(method, endpoint string, payload map[string]any) map[string]json.RawMessage {
+				body, err := json.Marshal(payload)
+				require.NoError(t, err)
+				req := httptest.NewRequest(method, endpoint, bytes.NewReader(body))
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, req)
+				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+				var response struct {
+					Data map[string]json.RawMessage `json:"data"`
+				}
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
+				return response.Data
+			}
+			assertEnabled := func(data map[string]json.RawMessage, want bool) {
+				require.Contains(t, data, service.SettingKeyOpenAIExcelProtocolRepairEnabled)
+				var enabled bool
+				require.NoError(t, json.Unmarshal(data[service.SettingKeyOpenAIExcelProtocolRepairEnabled], &enabled))
+				require.Equal(t, want, enabled)
+			}
+			for _, endpoint := range paths {
+				assertEnabled(request(http.MethodGet, endpoint, nil), false)
+			}
+			require.NotContains(t, repo.values, service.SettingKeyOpenAIExcelProtocolRepairEnabled)
+			assertEnabled(request(http.MethodPut, path, map[string]any{service.SettingKeyOpenAIExcelProtocolRepairEnabled: true}), true)
+			require.Equal(t, "true", repo.values[service.SettingKeyOpenAIExcelProtocolRepairEnabled])
+			inFlight := svc.GetOpenAIExcelSettings(context.Background())
+			require.True(t, inFlight.ProtocolRepairEnabled)
+			for _, endpoint := range paths {
+				assertEnabled(request(http.MethodGet, endpoint, nil), true)
+				assertEnabled(request(http.MethodPut, endpoint, map[string]any{}), true)
+				assertEnabled(request(http.MethodPut, endpoint, map[string]any{service.SettingKeyOpenAIExcelProtocolRepairEnabled: nil}), true)
+				require.Equal(t, "true", repo.values[service.SettingKeyOpenAIExcelProtocolRepairEnabled])
+			}
+			assertEnabled(request(http.MethodPut, path, map[string]any{service.SettingKeyOpenAIExcelProtocolRepairEnabled: false}), false)
+			require.Equal(t, "false", repo.values[service.SettingKeyOpenAIExcelProtocolRepairEnabled])
+			require.False(t, svc.GetOpenAIExcelSettings(context.Background()).ProtocolRepairEnabled)
+			require.True(t, inFlight.ProtocolRepairEnabled)
+			for _, endpoint := range paths {
+				assertEnabled(request(http.MethodPut, endpoint, map[string]any{}), false)
+				assertEnabled(request(http.MethodGet, endpoint, nil), false)
+			}
+		})
+	}
+}
+
+func TestSettingHandler_ExcelProtocolRepairAuditAndMerge(t *testing.T) {
+	snapshot := func(value bool) *service.SystemSettings {
+		return &service.SystemSettings{OpenAIExcelProtocolRepairEnabled: &value}
+	}
+	for _, values := range [][2]bool{{false, true}, {true, false}, {true, true}, {false, false}} {
+		before, after := snapshot(values[0]), snapshot(values[1])
+		var want []string
+		if values[0] != values[1] {
+			want = []string{service.SettingKeyOpenAIExcelProtocolRepairEnabled}
+		}
+		require.Equal(t, want, appendAdminOpenAIDiff(nil, before, after))
+		require.ElementsMatch(t, want, diffSettings(before, after, nil, nil, UpdateSettingsRequest{}))
+	}
+	for _, before := range []*service.SystemSettings{{}, snapshot(false)} {
+		require.Empty(t, appendAdminOpenAIDiff(nil, before, snapshot(false)))
+		require.Empty(t, diffSettings(before, snapshot(false), nil, nil, UpdateSettingsRequest{}))
+	}
+	require.False(t, buildOpenAISettingsDTO(nil).OpenAIExcelProtocolRepairEnabled)
+	require.True(t, buildOpenAISettingsDTO(snapshot(true)).OpenAIExcelProtocolRepairEnabled)
+	previous := snapshot(true)
+	target := &service.SystemSettings{}
+	applyAdminOpenAISettingsUpdate(target, previous, UpdateOpenAISettingsRequest{})
+	require.NotSame(t, previous.OpenAIExcelProtocolRepairEnabled, target.OpenAIExcelProtocolRepairEnabled)
+	require.True(t, *target.OpenAIExcelProtocolRepairEnabled)
+	disabled := false
+	applyAdminOpenAISettingsUpdate(target, previous, UpdateOpenAISettingsRequest{OpenAIExcelProtocolRepairEnabled: &disabled})
+	require.False(t, *target.OpenAIExcelProtocolRepairEnabled)
+	require.True(t, *previous.OpenAIExcelProtocolRepairEnabled)
+	disabled = true
+	require.False(t, *target.OpenAIExcelProtocolRepairEnabled)
+}
 
 func TestSettingHandler_ExcelTempUnschedulableRulesRoundTrip(t *testing.T) {
 	gin.SetMode(gin.TestMode)
@@ -300,6 +616,12 @@ func TestSettingHandler_ExcelSettingsRejectInvalid(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, path := range []string{"/api/v1/admin/settings", "/api/v1/admin/settings/openai"} {
 		for _, payload := range []map[string]any{
+			{service.SettingKeyOpenAIExcelProtocolRepairEnabled: "true"},
+			{service.SettingKeyOpenAIExcelProtocolRepairEnabled: "false"},
+			{service.SettingKeyOpenAIExcelProtocolRepairEnabled: 0},
+			{service.SettingKeyOpenAIExcelProtocolRepairEnabled: 1},
+			{service.SettingKeyOpenAIExcelProtocolRepairEnabled: []bool{true}},
+			{service.SettingKeyOpenAIExcelProtocolRepairEnabled: map[string]bool{"enabled": true}},
 			{service.SettingKeyOpenAIExcelTempUnschedulableRules: false},
 			{service.SettingKeyOpenAIExcelTempUnschedulableRules: "[]"},
 			{service.SettingKeyOpenAIExcelTempUnschedulableRules: []any{nil}},
@@ -366,6 +688,7 @@ func TestSettingHandler_ExcelSettingsRejectInvalid(t *testing.T) {
 			rec := httptest.NewRecorder()
 			router.ServeHTTP(rec, req)
 			require.Equal(t, http.StatusBadRequest, rec.Code, "%s %s", path, body)
+			require.NotContains(t, rec.Body.String(), "secret")
 			require.Zero(t, repo.setMultipleCalls, "%s %s", path, body)
 			require.Empty(t, repo.values, "%s %s", path, body)
 		}

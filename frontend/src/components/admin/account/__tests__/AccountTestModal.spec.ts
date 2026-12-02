@@ -940,6 +940,7 @@ describe('AccountTestModal', () => {
   it.each([
     { platform: 'openai', type: 'apikey', model: 'gpt-5' },
     { platform: 'openai', type: 'oauth', model: 'gpt-5' },
+    { platform: 'openai', type: 'oauth', upstream_protocol: 'excel', parent_account_id: 9, model: 'gpt-5' },
     { platform: 'anthropic', type: 'apikey', model: 'claude-sonnet-4-6' },
     { platform: 'gemini', type: 'apikey', model: 'gemini-2.0-flash' },
     { platform: 'gemini', type: 'oauth', model: 'gemini-2.0-flash' },

@@ -415,6 +415,10 @@ func (b *accountTestDiagnosticBody) finishFrame() {
 var accountTestDiagnosticCredential = regexp.MustCompile(`(?i)("(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|password|passwd|pwd|token|ticket|x-codex-turn-state|turn[_-]?state|session[_-]?id)"\s*:\s*)"(?:[^"\\]|\\.)*"`)
 var accountTestDiagnosticHeader = regexp.MustCompile(`(?im)^((?:authorization|proxy-authorization|cookie|set-cookie|x-api-key)\s*:\s*)[^\r\n]*`)
 var accountTestDiagnosticBearer = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9_+/=.-]+`)
+var accountTestDiagnosticAssignment = regexp.MustCompile(`(?im)\b((?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|passwd|pwd|token|ticket|x-codex-turn-state)\s*=\s*)(?:\\"(?:[^"\\\r\n]|\\[^"\\\r\n]|\\{2}[^"\\\r\n]|\\{3}"|\\{4})*(?:\\"|\\{0,3}$)|"(?:[^"\\\r\n]|\\[^\r\n])*(?:"|\\?$)|'(?:[^'\\\r\n]|\\[^\r\n])*(?:'|\\?$)|[^\s&;,<>"']+)`)
+var accountTestDiagnosticJSONString = regexp.MustCompile(`"(?:[^"\\\r\n]|\\.)*"`)
+var accountTestDiagnosticPartialJSONString = regexp.MustCompile(`"(?:[^"\\\r\n]|\\.)*\\?$`)
+var accountTestDiagnosticPartialCredential = regexp.MustCompile(`(?i)("(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|password|passwd|pwd|token|ticket|x-codex-turn-state|turn[_-]?state|session[_-]?id)"\s*:\s*)"[^"\r\n]*$`)
 
 func redactAccountTestDiagnosticPartial(message string, secrets []string) string {
 	longest := 0
@@ -445,6 +449,67 @@ func accountTestDiagnosticSecretVariants(secrets []string) []string {
 		}
 	}
 	return variants
+}
+
+// JSON messages encode assignment quotes and backslashes. Redact their decoded
+// string contents, then re-encode only changed strings so sibling fields and
+// their types retain the original representation.
+func redactAccountTestDiagnosticAssignmentString(raw string, partial bool) string {
+	if !strings.Contains(raw, "=") {
+		return raw
+	}
+	// An unfinished JSON escape has at most five trailing bytes. Keep partial
+	// strings unterminated after redaction; response completeness is unchanged.
+	for trim := 0; trim <= min(5, len(raw)-1); trim++ {
+		candidate := raw[:len(raw)-trim]
+		if partial {
+			candidate += `"`
+		}
+		var value string
+		if err := json.Unmarshal([]byte(candidate), &value); err != nil {
+			if !partial {
+				return raw
+			}
+			continue
+		}
+		redacted := accountTestDiagnosticAssignment.ReplaceAllString(value, `${1}[REDACTED]`)
+		if redacted == value {
+			return raw
+		}
+		encoded, _ := json.Marshal(redacted)
+		if partial {
+			encoded = encoded[:len(encoded)-1]
+		}
+		return string(encoded)
+	}
+	return raw
+}
+
+func redactAccountTestDiagnosticAssignments(message string) string {
+	isJSONValue := func(start int) bool {
+		prefix := strings.TrimRight(message[:start], " \t\r\n")
+		return prefix == "" || strings.HasSuffix(prefix, ":") || strings.HasSuffix(prefix, "[") || strings.HasSuffix(prefix, ",")
+	}
+	// Process JSON string values separately: an encoded newline must not make
+	// the next diagnostic field part of an unquoted assignment's value.
+	var output strings.Builder
+	cursor := 0
+	for _, span := range accountTestDiagnosticJSONString.FindAllStringIndex(message, -1) {
+		if !isJSONValue(span[0]) {
+			continue
+		}
+		output.WriteString(accountTestDiagnosticAssignment.ReplaceAllString(message[cursor:span[0]], `${1}[REDACTED]`))
+		output.WriteString(redactAccountTestDiagnosticAssignmentString(message[span[0]:span[1]], false))
+		cursor = span[1]
+	}
+	if tail := accountTestDiagnosticPartialJSONString.FindStringIndex(message[cursor:]); tail != nil && isJSONValue(cursor+tail[0]) {
+		start := cursor + tail[0]
+		output.WriteString(accountTestDiagnosticAssignment.ReplaceAllString(message[cursor:start], `${1}[REDACTED]`))
+		output.WriteString(redactAccountTestDiagnosticAssignmentString(message[start:], true))
+		cursor = len(message)
+	}
+	output.WriteString(accountTestDiagnosticAssignment.ReplaceAllString(message[cursor:], `${1}[REDACTED]`))
+	return output.String()
 }
 
 func redactAccountTestDiagnostic(message string, secrets []string) string {

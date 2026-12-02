@@ -48,6 +48,7 @@ func (s *SettingService) UpdateSettingsOmitting(ctx context.Context, settings *S
 	if err := s.persistSystemSettings(ctx, updates); err != nil {
 		return err
 	}
+	s.refreshOpenAIExcelToolFilterAfterWrite(ctx, updates)
 	s.refreshCachedSettingsAfterWrite(ctx, settings, omitted)
 	return nil
 }
@@ -78,6 +79,7 @@ func (s *SettingService) UpdateSettingsWithAuthSourceDefaultsOmitting(ctx contex
 	if err := s.persistSystemSettings(ctx, updates); err != nil {
 		return err
 	}
+	s.refreshOpenAIExcelToolFilterAfterWrite(ctx, updates)
 	s.refreshCachedSettingsAfterWrite(ctx, settings, omitted)
 	return nil
 }
@@ -760,18 +762,89 @@ func (s *SettingService) refreshCachedSettingsWithGatewayInvalidation(settings *
 		expiresAt: time.Now().Add(backendModeCacheTTL).UnixNano(),
 	})
 	gatewayForwardingSF.Forget("gateway_forwarding")
-	gatewayForwardingCache.Store(&cachedGatewayForwardingSettings{
-		openAITTFTMode:                   normalizeOpenAITTFTMode(settings.OpenAITTFTMode),
-		fingerprintUnification:           settings.EnableFingerprintUnification,
-		metadataPassthrough:              settings.EnableMetadataPassthrough,
-		cchSigning:                       settings.EnableCCHSigning,
-		claudeOAuthSystemPromptInjection: settings.EnableClaudeOAuthSystemPromptInjection,
-		claudeOAuthSystemPrompt:          settings.ClaudeOAuthSystemPrompt,
-		claudeOAuthSystemPromptBlocks:    settings.ClaudeOAuthSystemPromptBlocks,
-		anthropicCacheTTL1hInjection:     settings.EnableAnthropicCacheTTL1hInjection,
-		rewriteMessageCacheControl:       settings.RewriteMessageCacheControl,
-		clientDatelineNormalization:      settings.EnableClientDatelineNormalization,
-		expiresAt:                        time.Now().Add(gatewayForwardingCacheTTL).UnixNano(),
+	gatewaySettings := &cachedGatewayForwardingSettings{
+		openAIExcel:                         openAIExcelSettingsFromSystem(settings),
+		openAITTFTMode:                      normalizeOpenAITTFTMode(settings.OpenAITTFTMode),
+		fingerprintUnification:              settings.EnableFingerprintUnification,
+		metadataPassthrough:                 settings.EnableMetadataPassthrough,
+		cchSigning:                          settings.EnableCCHSigning,
+		claudeOAuthSystemPromptInjection:    settings.EnableClaudeOAuthSystemPromptInjection,
+		claudeOAuthSystemPrompt:             settings.ClaudeOAuthSystemPrompt,
+		claudeOAuthSystemPromptBlocks:       settings.ClaudeOAuthSystemPromptBlocks,
+		anthropicCacheTTL1hInjection:        settings.EnableAnthropicCacheTTL1hInjection,
+		rewriteMessageCacheControl:          settings.RewriteMessageCacheControl,
+		clientDatelineNormalization:         settings.EnableClientDatelineNormalization,
+		openAIStreamRectifier:               settings.EnableOpenAIStreamRectifier,
+		openAIStreamResponseHeaderRectifier: settings.EnableOpenAIStreamResponseHeaderRectifier,
+		openAIStreamFirstTokenRectifier:     settings.EnableOpenAIStreamFirstTokenRectifier,
+		openAIStreamRectifierAdaptive:       settings.EnableOpenAIStreamRectifierAdaptive,
+		openAIStreamRectifierAdaptiveSettings: normalizeOpenAIStreamRectifierAdaptiveSettingsWithDefaults(
+			settings.OpenAIStreamRectifierAdaptiveSettings,
+			defaultOpenAIStreamRectifierAdaptiveSettingsFromConfig(s.cfg),
+		),
+		openAIStreamResponseHeaderTimeouts: normalizeOpenAIStreamRectifierTimeouts(
+			settings.OpenAIStreamResponseHeaderRectifierTimeouts,
+			defaultOpenAIResponseHeaderRectifierTimeoutsFromConfig(s.cfg),
+		),
+		openAIStreamFirstTokenRectifierTimeouts: normalizeOpenAIStreamRectifierTimeouts(
+			settings.OpenAIStreamFirstTokenRectifierTimeouts,
+			defaultOpenAIFirstTokenRectifierTimeoutsFromConfig(s.cfg),
+		),
+		openAIImageStreamKeepaliveEnabled:      settings.OpenAIImageStreamKeepaliveEnabled,
+		openAIImageStreamKeepaliveInterval:     NormalizeOpenAIImageStreamKeepaliveIntervalSeconds(settings.OpenAIImageStreamKeepaliveIntervalSeconds),
+		openAILoginImageRequestCooldownSeconds: NormalizeOpenAILoginImageRequestCooldownSeconds(settings.OpenAILoginImageRequestCooldownSeconds),
+		openAIStickySessionNoSlotAction:        NormalizeOpenAIStickySessionNoSlotAction(settings.OpenAIStickySessionNoSlotAction),
+		openAISessionScheduling: OpenAISessionSchedulingSettings{
+			SubscriptionPriorityResetEnabled:  settings.OpenAISubscriptionPriorityResetEnabled,
+			SubscriptionPriorityExpiryEnabled: settings.OpenAISubscriptionPriorityExpiryEnabled,
+			Mode:                              settings.OpenAISchedulingMode, CapacityRatio: settings.OpenAIStickySessionCapacityRatio,
+			TTLSeconds: settings.OpenAIStickySessionTTLSeconds, RenewalSeconds: settings.OpenAIStickySessionRenewalSeconds,
+		},
+		expiresAt: time.Now().Add(gatewayForwardingCacheTTL).UnixNano(),
+	}
+	if invalidateGateway {
+		// Keep omitted protocol objects from the latest published snapshot, while
+		// retaining explicit changes for storage-error fallback after invalidation.
+		for {
+			loaded := gatewayForwardingCache.Load()
+			cached, _ := loaded.(*cachedGatewayForwardingSettings)
+			if cached == nil {
+				gatewaySettings.expiresAt = 0
+				if gatewayForwardingCache.CompareAndSwap(loaded, gatewaySettings) {
+					break
+				}
+				continue
+			}
+			expired := *cached
+			expired.expiresAt = 0
+			if settings.OpenAIExcelToolTransportSet {
+				expired.openAIExcel.ToolTransport = gatewaySettings.openAIExcel.ToolTransport.Clone()
+			}
+			if settings.OpenAIExcelJSONRawFieldsSet {
+				expired.openAIExcel.JSONRawFields = gatewaySettings.openAIExcel.JSONRawFields.Clone()
+			}
+			if gatewayForwardingCache.CompareAndSwap(cached, &expired) {
+				break
+			}
+		}
+	} else {
+		// The filter is published from the actual write, independently of loaded
+		// SystemSettings snapshots that may predate another administrator's save.
+		for {
+			loaded := gatewayForwardingCache.Load()
+			cached, _ := loaded.(*cachedGatewayForwardingSettings)
+			if cached != nil {
+				gatewaySettings.openAIExcel.ToolFilter = cached.openAIExcel.ToolFilter.Clone()
+			}
+			if gatewayForwardingCache.CompareAndSwap(loaded, gatewaySettings) {
+				break
+			}
+		}
+	}
+	openAIWarmPoolSF.Forget("openai_warm_pool")
+	openAIWarmPoolCache.Store(&cachedOpenAIWarmPoolSettings{
+		settings:  openAIWarmPoolSettingsFromSystemSettings(settings, defaultOpenAIWarmPoolSettingsFromConfig(s.cfg)),
+		expiresAt: time.Now().Add(openAIWarmPoolCacheTTL).UnixNano(),
 	})
 	s.antigravityUAVersionSF.Forget("antigravity_user_agent_version")
 	antigravityUserAgentVersion := antigravity.NormalizeUserAgentVersion(settings.AntigravityUserAgentVersion)

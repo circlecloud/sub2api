@@ -22,8 +22,12 @@ import (
 
 // UpdateSettingsRequest 更新设置请求
 type UpdateSettingsRequest struct {
+	OpenAIExcelToolTransport          service.OpenAIExcelToolTransportInput           `json:"openai_excel_tool_transport"`
+	OpenAIExcelJSONRawFields          service.OpenAIExcelJSONRawFieldsInput           `json:"openai_excel_json_raw_fields"`
+	OpenAIExcelToolFilter             service.OpenAIExcelToolFilterInput              `json:"openai_excel_tool_filter"`
 	OpenAIExcelTempUnschedulableRules *service.OpenAIExcelTempUnschedulableRulesInput `json:"openai_excel_temp_unschedulable_rules"`
 
+	OpenAIExcelProtocolRepairEnabled   *bool     `json:"openai_excel_protocol_repair_enabled"`
 	OpenAIExcelFastBillingEnabled      *bool     `json:"openai_excel_fast_billing_enabled"`
 	OpenAIExcelFastBillingModels       *[]string `json:"openai_excel_fast_billing_models"`
 	OpenAIExcelFreeModels              *[]string `json:"openai_excel_free_models"`
@@ -533,6 +537,18 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
+	}
+	if req.OpenAIExcelToolTransport.Config == nil {
+		if err := adminOpenAIExcelToolTransportConfig(previousSettings).Validate(); err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+	}
+	if req.OpenAIExcelJSONRawFields.Config == nil {
+		if err := adminOpenAIExcelJSONRawFieldsConfig(previousSettings).Validate(); err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
 	}
 	previousAuthSourceDefaults, err := h.settingService.GetAuthSourceDefaultSettings(c.Request.Context())
 	if err != nil {
@@ -2205,6 +2221,11 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		},
 		ForceEmailOnThirdPartySignup: boolValueOrDefault(req.ForceEmailOnThirdPartySignup, previousAuthSourceDefaults.ForceEmailOnThirdPartySignup),
 	}
+	applyAdminOpenAIExcelToolTransportUpdate(settings, previousSettings, req.OpenAIExcelToolTransport)
+	applyAdminOpenAIExcelJSONRawFieldsUpdate(settings, previousSettings, req.OpenAIExcelJSONRawFields)
+	applyAdminOpenAIExcelToolFilterUpdate(settings, previousSettings, req.OpenAIExcelToolFilter)
+	applyAdminOpenAIExcelModelSettingsUpdate(settings, previousSettings, req.OpenAIExcelFreeModels, req.OpenAIExcelPaidModels, req.OpenAIExcelContextCompactThreshold, req.OpenAIExcelFastBillingEnabled, req.OpenAIExcelFastBillingModels)
+	applyAdminOpenAIExcelSettingsUpdate(settings, previousSettings, req.OpenAIExcelRetryIntervals, req.OpenAIExcelRetryStatusCodes, req.OpenAIExcelRetrySSEErrorCodes, req.OpenAIExcelBlankDeltaThreshold, req.OpenAIExcelBlankDeltaAction, req.OpenAIExcelTempUnschedulableRules, req.OpenAIExcelProtocolRepairEnabled)
 	if err := h.settingService.UpdateSettingsWithAuthSourceDefaultsOmitting(c.Request.Context(), settings, authSourceDefaults, omitted); err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -2297,6 +2318,10 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	payload := dto.SystemSettings{
 		OpenAIExcelFreeModels:                                  append([]string{}, updatedSettings.OpenAIExcelFreeModels...),
 		OpenAIExcelPaidModels:                                  append([]string{}, updatedSettings.OpenAIExcelPaidModels...),
+		OpenAIExcelToolTransport:                               adminOpenAIExcelToolTransportConfig(updatedSettings),
+		OpenAIExcelJSONRawFields:                               adminOpenAIExcelJSONRawFieldsConfig(updatedSettings),
+		OpenAIExcelToolFilter:                                  adminOpenAIExcelToolFilterConfig(updatedSettings),
+		OpenAIExcelProtocolRepairEnabled:                       resolveBoolSetting(updatedSettings.OpenAIExcelProtocolRepairEnabled, false),
 		OpenAIExcelFastBillingEnabled:                          updatedSettings.OpenAIExcelFastBillingEnabled,
 		OpenAIExcelFastBillingModels:                           updatedSettings.OpenAIExcelFastBillingModels,
 		OpenAIExcelContextCompactThreshold:                     updatedSettings.OpenAIExcelContextCompactThreshold,

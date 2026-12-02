@@ -477,6 +477,10 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
 		}
 	}
 
+	// Excel must resolve shared configuration before inspecting any stored Extra.
+	if account.IsBasispointsExcelShadow() {
+		return s.testExcelAccountConnection(c, account, modelID, prompt, normalizeAccountTestMode(mode), opts...)
+	}
 
 	// Synthetic UI load-test accounts exercise the real SSE parsing and modal
 	// interactions, but intentionally do not send their placeholder credentials

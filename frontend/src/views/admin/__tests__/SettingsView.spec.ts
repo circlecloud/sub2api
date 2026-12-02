@@ -848,6 +848,15 @@ const baseSettingsResponse = {
     openai:      { daily: null, weekly: 12.5, monthly: null },
     gemini:      { daily: null, weekly: null, monthly: 200 },
     antigravity: { daily: null, weekly: null, monthly: null },
+    grok:        { daily: null, weekly: null, monthly: null },
+    kiro:        { daily: 3, weekly: 15, monthly: 60 },
+  },
+};
+
+const baseOpenAISettingsResponse = {
+  openai_excel_tool_transport: { default: 'raw', models: {} },
+  openai_excel_json_raw_fields: defaultExcelJSONRawFields(),
+  openai_excel_tool_filter: { mode: 'whitelist', names: [] },
   openai_excel_temp_unschedulable_rules: [],
   enable_openai_stream_rectifier: true,
   enable_openai_stream_response_header_rectifier: true,
@@ -901,6 +910,9 @@ const baseSettingsResponse = {
     default_model: "auto",
     model_mapping: {},
   },
+  openai_image_backend_model_mapping: {
+    default_model: "auto",
+    model_mapping: {},
   },
 };
 
@@ -1452,13 +1464,10 @@ describe("admin SettingsView regression guards", () => {
     await wrapper.get("form").trigger("submit.prevent");
     await flushPromises();
 
-    expect(getPanelRateLimitSettings).toHaveBeenCalled();
-    expect(wrapper.text()).toContain("admin.settings.panelRateLimit.title");
-    expect(wrapper.text()).toContain("admin.settings.panelRateLimit.proxySafeNote");
-
-    const userRpmInput = wrapper.find('[data-testid="panel-rate-limit-user-rpm"]');
-    expect(userRpmInput.exists()).toBe(true);
-    await userRpmInput.setValue("120");
+    expect(updateSettings.mock.calls[0]?.[0].connection_pool_group_sharing_enabled).toBe(true);
+    expect(wrapper.get<HTMLSelectElement>("#connection-pool-mode").element.value).toBe("upstream");
+    wrapper.unmount();
+  });
 
   it("keeps connection pool selection on save failure and reports no success", async () => {
     updateSettings.mockRejectedValueOnce(new Error("save failed"));
@@ -1554,6 +1563,2033 @@ describe("admin SettingsView regression guards", () => {
     expect(updateOpenAISettings.mock.calls[0]?.[0].openai_responses_developer_prefix_models).toEqual(['gpt-6.2-sol', 'gpt-6.2-astra', 'paid-custom']);
     wrapper.unmount();
   });
+
+  it('sends an explicit empty Responses migration list after removing every tag and preserves other OpenAI changes', async () => {
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    const models = wrapper.get('[data-testid="openai-responses-developer-prefix-models"]');
+    await models.get('span.inline-flex button').trigger('click');
+    await models.get('span.inline-flex button').trigger('click');
+    await wrapper.get('[data-testid="openai-usage-probe-method"]').setValue('responses');
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    const payload = updateOpenAISettings.mock.calls[0]?.[0];
+    expect(payload).toMatchObject({
+      openai_responses_developer_prefix_models: [],
+      openai_usage_probe_method: 'responses',
+      enable_openai_stream_rectifier: true,
+      openai_free_model_ids: ['free-a'],
+      openai_paid_model_ids: ['paid-a'],
+    });
+    expect(payload).not.toHaveProperty('site_name');
+    expect(payload).not.toHaveProperty('openai_intelligence_detection');
+    expect(updateSettings).not.toHaveBeenCalled();
+    expect(wrapper.getComponent(SettingsOpenAIExtension).props('form').openai_responses_developer_prefix_models).toEqual([]);
+    wrapper.unmount();
+  });
+
+  it("groups Excel settings into independent cards with responsive retry regions", async () => {
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, "excel");
+    const section = wrapper.get('[data-testid="openai-section-excel"]');
+    const cards = [
+      ['models', 'modelsTitle', ['openai-excel-free-models', 'openai-excel-paid-models']],
+      ['tool-transport', 'toolTransportTitle', ['openai-excel-tool-transport-default', 'openai-excel-tool-transport-add']],
+      ['tool-filter', 'toolFilterTitle', ['openai-excel-tool-filter-mode', 'openai-excel-tool-filter-names']],
+      ['fast-billing', 'fastBillingTitle', ['excel-fast-billing-enabled']],
+      ['context', 'contextCompactTitle', ['openai-excel-context-compact-threshold']],
+      ['temp-unsched', 'tempUnschedTitle', ['openai-excel-temp-unsched-fields']],
+      ['protocol-repair', 'protocolRepairTitle', ['openai-excel-protocol-repair-enabled']],
+      ['retry', 'autoRetry', ['openai-excel-retry-intervals', 'openai-excel-retry-count', 'openai-excel-retry-status-codes', 'openai-excel-retry-sse-error-codes']],
+      ['blank-output', 'blankOutputTitle', ['openai-excel-blank-delta-threshold', 'openai-excel-blank-delta-action']],
+    ] as const;
+    expect(section.findAll(':scope > .card').map(card => card.attributes('data-testid'))).toEqual(cards.map(([id]) => `openai-excel-${id}-card`));
+    for (const [id, title, fields] of cards) {
+      const card = section.get(`[data-testid="openai-excel-${id}-card"]`);
+      expect(card.classes()).toContain('card');
+      expect(card.get('h2').text()).toBe(`admin.settings.openaiExcel.${title}`);
+      for (const field of fields) {
+        expect(section.findAll(`[data-testid="${field}"]`)).toHaveLength(1);
+        expect(section.get(`[data-testid="${field}"]`).element.closest('.card')).toBe(card.element);
+      }
+    }
+    const fastBilling = section.get('[data-testid="openai-excel-fast-billing-card"]');
+    expect(fastBilling.get('h2').element.parentElement?.classList.contains('border-b')).toBe(true);
+    expect(fastBilling.get('[data-testid="excel-fast-billing"]').classes()).toContain('pt-4');
+    expect(fastBilling.get('[data-testid="excel-fast-billing"]').classes()).not.toContain('border-t');
+    const retry = section.get('[data-testid="openai-excel-retry-card"]');
+    const basics = retry.get('[data-testid="openai-excel-retry-basics"]');
+    expect(basics.get('[data-testid="openai-excel-retry-intervals"]').exists()).toBe(true);
+    expect(basics.get<HTMLInputElement>('[data-testid="openai-excel-retry-count"]').element.readOnly).toBe(true);
+    expect(basics.text()).toContain('admin.settings.openaiExcel.retryCountHint');
+    const triggers = retry.get('[data-testid="openai-excel-retry-triggers"]');
+    expect(triggers.classes()).toEqual(expect.arrayContaining(['grid-cols-1', 'lg:grid-cols-2']));
+    const http = triggers.get('[data-testid="openai-excel-retry-http-region"]');
+    const sse = triggers.get('[data-testid="openai-excel-retry-sse-region"]');
+    expect(http.element.parentElement).toBe(triggers.element);
+    expect(sse.element.parentElement).toBe(triggers.element);
+    expect(http.get('[data-testid="openai-excel-retry-status-codes"]').exists()).toBe(true);
+    expect(sse.get('[data-testid="openai-excel-retry-sse-error-codes"]').exists()).toBe(true);
+    expect(retry.text()).toContain('admin.settings.openaiExcel.retryWaitHint');
+    expect(retry.text()).toContain('admin.settings.openaiExcel.retrySafetyHint');
+    expect(section.text()).not.toContain('admin.settings.openaiExcel.retryUpgradeHint');
+    wrapper.unmount();
+  });
+
+  it.each([zhSettings, enSettings])("provides localized Excel card headings and operational guidance", locale => {
+    const copy = locale.settings.openaiExcel;
+    for (const key of ['modelsTitle', 'toolTransportTitle', 'toolTransportDefault', 'toolTransportOverrides', 'toolTransportModel', 'toolTransportAdd', 'toolTransportReset', 'toolTransportFallback', 'toolTransportUnavailable', 'toolTransportInvalidModel', 'toolTransportDuplicateModel', 'toolTransportInvalidProtocol', 'fastBillingTitle', 'contextCompactTitle', 'tempUnschedTitle', 'tempUnschedHint', 'tempUnschedUnavailable', 'tempUnschedInvalid', 'protocolRepairTitle', 'protocolRepairEnabled', 'protocolRepairHint', 'autoRetry', 'blankOutputTitle', 'retryCountHint', 'retryWaitHint', 'retrySafetyHint'] as const) {
+      expect(copy[key].trim().length).toBeGreaterThan(0);
+    }
+    expect(copy).not.toHaveProperty('retryUpgradeHint');
+  });
+
+  it('loads the default tool filter and keeps unchanged filtering out of legacy OpenAI saves', async () => {
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    expect(wrapper.get<HTMLSelectElement>('[data-testid="openai-excel-tool-filter-mode"]').element.value).toBe('whitelist');
+    expect(wrapper.get<HTMLInputElement>('[data-testid="openai-excel-tool-filter-names"]').element.value).toBe('');
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[0]?.[0]).not.toHaveProperty('openai_excel_tool_filter');
+    expect(updateOpenAISettings.mock.calls[0]?.[0]).toMatchObject({ openai_excel_blank_delta_threshold: 10, openai_excel_blank_delta_action: 'complete_tools' });
+    wrapper.unmount();
+  });
+
+  it.each(['whitelist', 'blacklist'])('saves a complete %s filter with exact Unicode names and acknowledges a partial response', async mode => {
+    updateOpenAISettings.mockResolvedValue({ openai_usage_probe_method: 'wham' });
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    await wrapper.get('[data-testid="openai-excel-tool-filter-mode"]').setValue(mode);
+    await wrapper.get('[data-testid="openai-excel-tool-filter-names"]').trigger('paste', { clipboardData: { getData: () => ' private.compute \nprivate.compute\nPrivate.compute\n℘计算' } });
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    const expected = { mode, names: ['private.compute', 'Private.compute', '℘计算'] };
+    expect(updateOpenAISettings.mock.calls[0]?.[0].openai_excel_tool_filter).toEqual(expected);
+    expect(wrapper.getComponent('[data-testid="openai-excel-tool-filter-confirm"]').props('show')).toBe(false);
+    expect(wrapper.findAll('[data-testid="tool-filter-tag-value"]').map(tag => tag.text())).toEqual(expected.names);
+    expect(wrapper.get<HTMLInputElement>('[data-testid="openai-excel-tool-filter-names"]').element.value).toBe('');
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[1]?.[0]).not.toHaveProperty('openai_excel_tool_filter');
+    wrapper.unmount();
+  });
+
+  it.each([
+    { value: 'pending.tool', error: 'toolFilterPendingName' },
+    { value: 'valid,bad*name,other', error: 'toolFilterInvalidName' },
+  ])('blocks saving $value until tool tag input is confirmed and valid', async ({ value, error }) => {
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    const names = wrapper.get<HTMLInputElement>('[data-testid="openai-excel-tool-filter-names"]');
+    await names.setValue(value);
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings).not.toHaveBeenCalled();
+    expect(showError).toHaveBeenCalledWith(expect.stringContaining(error));
+    expect(names.element.value).toBe(value);
+    expect(wrapper.get('[data-testid="openai-excel-tool-filter-error"]').text()).toContain(error);
+    expect(wrapper.findAll('[data-testid="tool-filter-tag-value"]')).toHaveLength(0);
+    await names.setValue('ready.tool');
+    await names.trigger('keydown', { key: 'Enter' });
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[0]?.[0].openai_excel_tool_filter).toEqual({ mode: 'whitelist', names: ['ready.tool'] });
+    wrapper.unmount();
+  });
+
+  it('refills saved tool tags from the acknowledged server configuration', async () => {
+    const saved = { mode: 'blacklist', names: ['Server.tool', '执行'] };
+    updateOpenAISettings.mockResolvedValue({ openai_excel_tool_filter: saved });
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    const names = wrapper.get<HTMLInputElement>('[data-testid="openai-excel-tool-filter-names"]');
+    await names.setValue('submitted.tool');
+    await names.trigger('keydown', { key: 'Enter' });
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(wrapper.findAll('[data-testid="tool-filter-tag-value"]').map(tag => tag.text())).toEqual(saved.names);
+    expect(names.element.value).toBe('');
+    expect(wrapper.get<HTMLSelectElement>('[data-testid="openai-excel-tool-filter-mode"]').element.value).toBe('blacklist');
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[1]?.[0]).not.toHaveProperty('openai_excel_tool_filter');
+    wrapper.unmount();
+  });
+
+  it.each(['off', 'blacklist'])('keeps a canceled %s admission change retryable, including a failed confirmed save', async mode => {
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    await wrapper.get('[data-testid="openai-excel-tool-filter-mode"]').setValue(mode);
+    await wrapper.get('form').trigger('submit.prevent');
+    const dialog = wrapper.getComponent('[data-testid="openai-excel-tool-filter-confirm"]');
+    expect(dialog.props('show')).toBe(true);
+    expect(dialog.props('message')).toContain(mode === 'off' ? 'toolFilterConfirmOff' : 'toolFilterConfirmEmptyBlacklist');
+    expect(updateOpenAISettings).not.toHaveBeenCalled();
+    dialog.vm.$emit('cancel');
+    await flushPromises();
+    expect(updateOpenAISettings).not.toHaveBeenCalled();
+    expect(wrapper.get<HTMLSelectElement>('[data-testid="openai-excel-tool-filter-mode"]').element.value).toBe(mode);
+    updateOpenAISettings.mockRejectedValueOnce(new Error('filter save unavailable')).mockResolvedValue({ openai_usage_probe_method: 'wham' });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await wrapper.get('form').trigger('submit.prevent');
+      expect(dialog.props('show')).toBe(true);
+      dialog.vm.$emit('confirm');
+      await flushPromises();
+      expect(updateOpenAISettings.mock.calls[attempt]?.[0].openai_excel_tool_filter).toEqual({ mode, names: [] });
+    }
+    expect(showError).toHaveBeenCalled();
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(dialog.props('show')).toBe(false);
+    expect(updateOpenAISettings.mock.calls[2]?.[0]).not.toHaveProperty('openai_excel_tool_filter');
+    wrapper.unmount();
+  });
+
+  it.each(['off', 'blacklist'])('binds %s confirmation to the entire submitted snapshot while preserving later edits', async mode => {
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    const names = wrapper.get<HTMLInputElement>('[data-testid="openai-excel-tool-filter-names"]');
+    const modeInput = wrapper.get('[data-testid="openai-excel-tool-filter-mode"]');
+    if (mode === 'off') {
+      await names.setValue('retained.tool');
+      await names.trigger('keydown', { key: 'Enter' });
+    }
+    await modeInput.setValue(mode);
+    await wrapper.get('form').trigger('submit.prevent');
+    const dialog = wrapper.getComponent('[data-testid="openai-excel-tool-filter-confirm"]');
+    expect(dialog.props('show')).toBe(true);
+    await modeInput.setValue('whitelist');
+    await names.setValue('later.tool');
+    const extension = wrapper.getComponent(SettingsOpenAIExtension);
+    const adaptiveBefore = extension.props('form').openai_stream_rectifier_adaptive.window_seconds;
+    extension.props('form').openai_stream_rectifier_adaptive.window_seconds = adaptiveBefore + 1;
+    await wrapper.get('form').trigger('submit.prevent');
+    expect(updateOpenAISettings).not.toHaveBeenCalled();
+    dialog.vm.$emit('confirm');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[0]?.[0].openai_excel_tool_filter).toEqual({ mode, names: mode === 'off' ? ['retained.tool'] : [] });
+    expect(updateOpenAISettings.mock.calls[0]?.[0].openai_stream_rectifier_adaptive.window_seconds).toBe(adaptiveBefore);
+    expect(names.element.value).toBe('later.tool');
+    expect((modeInput.element as HTMLSelectElement).value).toBe('whitelist');
+    expect(wrapper.findAll('[data-testid="tool-filter-tag-value"]').map(tag => tag.text())).toEqual(mode === 'off' ? ['retained.tool'] : []);
+    if (mode === 'off') await wrapper.get('[data-testid="tool-filter-tag-remove"]').trigger('click');
+    await names.trigger('keydown', { key: 'Enter' });
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(dialog.props('show')).toBe(false);
+    expect(updateOpenAISettings.mock.calls[1]?.[0].openai_excel_tool_filter).toEqual({ mode: 'whitelist', names: ['later.tool'] });
+    wrapper.unmount();
+  });
+
+  it.each([false, true].flatMap(included => ['committed', 'pending', 'composing'].map(edit => ({ included, edit }))))('retains $edit filter edits during an in-flight save when request inclusion is $included', async ({ included, edit }) => {
+    let finishSave!: (response: unknown) => void;
+    updateOpenAISettings.mockImplementationOnce(() => new Promise(resolve => { finishSave = resolve; })).mockResolvedValue({ openai_usage_probe_method: 'wham' });
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    const names = wrapper.get<HTMLInputElement>('[data-testid="openai-excel-tool-filter-names"]');
+    if (included) {
+      await names.setValue('submitted.tool');
+      await names.trigger('keydown', { key: 'Enter' });
+    }
+    await wrapper.get('form').trigger('submit.prevent');
+    const acknowledged = { mode: 'whitelist', names: included ? ['submitted.tool'] : [] };
+    if (included) expect(updateOpenAISettings.mock.calls[0]?.[0].openai_excel_tool_filter).toEqual(acknowledged);
+    else expect(updateOpenAISettings.mock.calls[0]?.[0]).not.toHaveProperty('openai_excel_tool_filter');
+    await names.setValue('later.tool');
+    if (edit === 'committed') await names.trigger('keydown', { key: 'Enter' });
+    if (edit === 'composing') await names.trigger('compositionstart');
+    finishSave({ openai_excel_tool_filter: { ...acknowledged, names: ['server.tool'] } });
+    await flushPromises();
+    expect(names.element.value).toBe(edit === 'committed' ? '' : 'later.tool');
+    expect(wrapper.findAll('[data-testid="tool-filter-tag-value"]').map(tag => tag.text())).toEqual([...acknowledged.names, ...(edit === 'committed' ? ['later.tool'] : [])]);
+    if (edit !== 'committed') {
+      await wrapper.get('form').trigger('submit.prevent');
+      await flushPromises();
+      expect(updateOpenAISettings).toHaveBeenCalledTimes(1);
+      expect(showError).toHaveBeenCalledWith(expect.stringContaining('toolFilterPendingName'));
+      if (edit === 'composing') await names.trigger('compositionend');
+      await names.trigger('keydown', { key: 'Tab' });
+    }
+    await wrapper.get('[data-testid="openai-excel-tool-filter-mode"]').setValue('blacklist');
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[1]?.[0].openai_excel_tool_filter).toEqual({ mode: 'blacklist', names: [...acknowledged.names, 'later.tool'] });
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[2]?.[0]).not.toHaveProperty('openai_excel_tool_filter');
+    wrapper.unmount();
+  });
+
+  it('preserves filter drafts across generic and object-storage saves and keeps their payloads independent', async () => {
+    const stored = { mode: 'blacklist', names: ['stored.tool'] };
+    getOpenAISettings.mockResolvedValueOnce({ ...baseOpenAISettingsResponse, openai_excel_tool_filter: stored });
+    updateSettings.mockImplementationOnce(async payload => ({ ...baseSettingsResponse, ...payload, openai_excel_tool_filter: stored }));
+    updateOpenAISettings.mockResolvedValue({ ...baseOpenAISettingsResponse, openai_excel_tool_filter: stored });
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    await wrapper.get('[data-testid="openai-excel-tool-filter-names"]').setValue('draft.tool');
+    await openSecurityTab(wrapper);
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateSettings.mock.calls[0]?.[0]).not.toHaveProperty('openai_excel_tool_filter');
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    expect(wrapper.get<HTMLInputElement>('[data-testid="openai-excel-tool-filter-names"]').element.value).toBe('draft.tool');
+    await openImageObjectStorageTab(wrapper);
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(Object.keys(updateOpenAISettings.mock.calls[0]?.[0])).toEqual(['openai_chat_image_object_storage']);
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    expect(wrapper.get<HTMLInputElement>('[data-testid="openai-excel-tool-filter-names"]').element.value).toBe('draft.tool');
+    expect(wrapper.findAll('[data-testid="tool-filter-tag-value"]').map(tag => tag.text())).toEqual(['stored.tool']);
+    await wrapper.get('[data-testid="openai-excel-tool-filter-names"]').trigger('keydown', { key: 'Enter' });
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[1]?.[0].openai_excel_tool_filter).toEqual({ mode: 'blacklist', names: ['stored.tool', 'draft.tool'] });
+    wrapper.unmount();
+  });
+
+  it.each(['failure', 'missing', 'invalid', 'null'])('keeps an untrusted filter disabled and omitted after loading %s', async state => {
+    const stored = { mode: 'off', names: ['server.tool'] };
+    getSettings.mockResolvedValueOnce({ ...baseSettingsResponse, openai_excel_tool_filter: stored });
+    updateSettings.mockImplementationOnce(async payload => ({ ...baseSettingsResponse, ...payload, openai_excel_tool_filter: stored }));
+    if (state === 'failure') getOpenAISettings.mockRejectedValueOnce(new Error('unavailable'));
+    else getOpenAISettings.mockResolvedValueOnce({ ...baseOpenAISettingsResponse, openai_excel_tool_filter: state === 'missing' ? undefined : state === 'null' ? null : { mode: 'blacklist', names: null } });
+    updateOpenAISettings.mockResolvedValueOnce({ openai_excel_tool_filter: stored });
+    const wrapper = mountView();
+    await flushPromises();
+    await openSecurityTab(wrapper);
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateSettings.mock.calls[0]?.[0]).not.toHaveProperty('openai_excel_tool_filter');
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    const fields = wrapper.get('[data-testid="openai-excel-tool-filter-fields"]');
+    expect(fields.attributes('disabled')).toBeDefined();
+    expect(wrapper.get('[data-testid="openai-excel-tool-filter-unavailable"]').attributes('role')).toBe('alert');
+    if (state === 'failure') {
+      await wrapper.get('[data-testid="openai-free-model-list"]').setValue('free-a');
+      await wrapper.get('[data-testid="openai-paid-model-list"]').setValue('paid-a');
+    }
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings).toHaveBeenCalledTimes(1);
+    expect(updateOpenAISettings.mock.calls[0]?.[0]).not.toHaveProperty('openai_excel_tool_filter');
+    expect(fields.attributes('disabled')).toBeDefined();
+    expect(wrapper.get<HTMLSelectElement>('[data-testid="openai-excel-tool-filter-mode"]').element.value).toBe('whitelist');
+    wrapper.unmount();
+  });
+
+  it('loads the default RAW protocol and omits its unchanged object from unrelated OpenAI saves', async () => {
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    const card = wrapper.get('[data-testid="openai-excel-tool-transport-card"]');
+    expect(card.get<HTMLSelectElement>('[data-testid="openai-excel-tool-transport-default"]').element.value).toBe('raw');
+    expect(card.findAll('[data-testid^="openai-excel-tool-transport-row-"]')).toHaveLength(0);
+    expect(card.find('[data-testid="openai-excel-tool-transport-unavailable"]').exists()).toBe(false);
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings).toHaveBeenCalledTimes(1);
+    expect(updateOpenAISettings.mock.calls[0]?.[0]).not.toHaveProperty('openai_excel_tool_transport');
+    wrapper.unmount();
+  });
+
+  it('round-trips JSON RAW tags and full method replacements with independent field routing', async () => {
+    const stored = { code: ['Code', 'code'], references: ['Ref'], extended_summary: ['meta/path'], methods: { 'Excel.Run': { code: ['Body'], references: [], extended_summary: [] } } };
+    getOpenAISettings.mockResolvedValueOnce({ ...baseOpenAISettingsResponse, openai_excel_json_raw_fields: stored });
+    updateOpenAISettings.mockImplementation(async payload => ({ openai_excel_json_raw_fields: payload.openai_excel_json_raw_fields, openai_excel_tool_transport: payload.openai_excel_tool_transport }));
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    const config = wrapper.get('[data-testid="openai-excel-json-raw-config"]');
+    const code = config.get('[data-testid="openai-excel-json-raw-global-code"]');
+    expect(code.findAll('[data-testid="json-raw-tag-value"]').map(tag => tag.text())).toEqual(['Code', 'code']);
+    await wrapper.get('[data-testid="openai-excel-tool-transport-default"]').setValue('json_raw');
+    await code.get('[data-testid="json-raw-tag-remove"]').trigger('click');
+    await code.get('[data-testid="json-raw-tag-remove"]').trigger('click');
+    expect(code.findAll('[data-testid="json-raw-tag-value"]')).toHaveLength(0);
+    expect(code.get<HTMLInputElement>('[data-testid="json-raw-tags-input"]').element.value).toBe('');
+    expect(code.get('[data-testid="json-raw-tag-add"]').element.matches(':disabled')).toBe(true);
+    await config.get('[data-testid="openai-excel-json-raw-method-name-0"]').setValue('Excel.Execute');
+    await config.get('[data-testid="openai-excel-json-raw-method-0-code"] [data-testid="json-raw-tag-remove"]').trigger('click');
+    await config.get('[data-testid="openai-excel-json-raw-method-0-references"] input').setValue('MethodRef');
+    await config.get('[data-testid="openai-excel-json-raw-method-0-references"] input').trigger('keydown', { key: 'Enter' });
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    const expected = { code: [], references: ['Ref'], extended_summary: ['meta/path'], methods: { 'Excel.Execute': { code: [], references: ['MethodRef'], extended_summary: [] } } };
+    expect(updateOpenAISettings.mock.calls[0]?.[0].openai_excel_json_raw_fields).toEqual(expected);
+    expect(updateOpenAISettings.mock.calls[0]?.[0].openai_excel_tool_transport).toEqual({ default: 'json_raw', models: {} });
+    expect(stored).toEqual({ code: ['Code', 'code'], references: ['Ref'], extended_summary: ['meta/path'], methods: { 'Excel.Run': { code: ['Body'], references: [], extended_summary: [] } } });
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[1]?.[0]).not.toHaveProperty('openai_excel_json_raw_fields');
+    expect(updateOpenAISettings.mock.calls[1]?.[0]).not.toHaveProperty('openai_excel_tool_transport');
+    wrapper.unmount();
+  });
+
+  it('preserves existing special field and method names through ordinary inputs and unrelated edits', async () => {
+    const methodName = 'Excel.\tRun\r\n';
+    const renamed = 'Excel.\tExecute\r\n';
+    const codeName = 'line\r\ncode';
+    const literal = 'literal\\n';
+    const referenceName = ' reference\\n ';
+    const stored = { code: [codeName], references: [literal], extended_summary: [], methods: { [methodName]: { code: [], references: [], extended_summary: [] } } };
+    getOpenAISettings.mockResolvedValueOnce({ ...baseOpenAISettingsResponse, openai_excel_json_raw_fields: stored });
+    updateOpenAISettings.mockResolvedValue({ openai_usage_probe_method: 'wham' });
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    const config = wrapper.get('[data-testid="openai-excel-json-raw-config"]');
+    expect(config.get('[data-testid="openai-excel-json-raw-global-code"] [data-testid="json-raw-tag-value"]').text()).toBe(JSON.stringify(codeName));
+    expect(config.get<HTMLTextAreaElement>('[data-testid="openai-excel-json-raw-method-name-0"]').element.value).toBe(methodName.replace(/\r\n?/g, '\n'));
+    expect(config.find('details').exists()).toBe(false);
+    expect(config.find('input[type="checkbox"]').exists()).toBe(false);
+    const references = config.get('[data-testid="openai-excel-json-raw-global-references"]');
+    await references.get('input').setValue(referenceName);
+    await references.get('input').trigger('keydown', { key: 'Enter' });
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[0]?.[0].openai_excel_json_raw_fields).toEqual({
+      code: [codeName], references: [literal, referenceName], extended_summary: [], methods: { [methodName]: { code: [], references: [], extended_summary: [] } },
+    });
+    expect(Object.keys(stored.methods)).toEqual([methodName]);
+    await config.get('[data-testid="openai-excel-json-raw-method-name-0"]').setValue(renamed.replace(/\r\n?/g, '\n'));
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[1]?.[0].openai_excel_json_raw_fields.methods).toEqual({ [renamed]: { code: [], references: [], extended_summary: [] } });
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[2]?.[0]).not.toHaveProperty('openai_excel_json_raw_fields');
+    wrapper.unmount();
+  });
+
+  it.each([
+    { value: 'Unconfirmed', error: 'jsonRawPendingField' },
+    { value: 'code', error: 'jsonRawDuplicateField' },
+    { value: 'bad/name', error: 'jsonRawInvalidField' },
+  ])('blocks JSON RAW saves and preserves pending or invalid tag input: $value', async ({ value, error }) => {
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    const references = wrapper.get('[data-testid="openai-excel-json-raw-global-references"]');
+    await references.get('input').setValue(value);
+    await references.get('input').trigger('blur');
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings).not.toHaveBeenCalled();
+    expect(updateSettings).not.toHaveBeenCalled();
+    expect(showError).toHaveBeenCalledWith(`admin.settings.openaiExcel.${error}`);
+    expect(references.get<HTMLInputElement>('input').element.value).toBe(value);
+    expect(references.get('[data-testid="json-raw-tags-error"]').text()).toContain(error);
+    wrapper.unmount();
+  });
+
+  it('preserves local JSON RAW drafts across unrelated saves and retries a failed field save', async () => {
+    const stored = { code: ['Source'], references: [], extended_summary: [], methods: { Existing: { code: [], references: [], extended_summary: [] } } };
+    getOpenAISettings.mockResolvedValueOnce({ ...baseOpenAISettingsResponse, openai_excel_json_raw_fields: stored });
+    updateSettings.mockImplementationOnce(async payload => ({ ...baseSettingsResponse, ...payload, openai_excel_json_raw_fields: stored }));
+    updateOpenAISettings.mockRejectedValueOnce(new Error('save unavailable')).mockResolvedValue({ openai_usage_probe_method: 'wham' });
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    const config = wrapper.get('[data-testid="openai-excel-json-raw-config"]');
+    await config.get('[data-testid="openai-excel-json-raw-method-name-0"]').setValue('DraftMethod');
+    await config.get('[data-testid="openai-excel-json-raw-global-references"] input').setValue('DraftRef');
+    await openSecurityTab(wrapper);
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateSettings.mock.calls[0]?.[0]).not.toHaveProperty('openai_excel_json_raw_fields');
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    expect(config.get<HTMLTextAreaElement>('[data-testid="openai-excel-json-raw-method-name-0"]').element.value).toBe('DraftMethod');
+    expect(config.get<HTMLInputElement>('[data-testid="openai-excel-json-raw-global-references"] input').element.value).toBe('DraftRef');
+    await config.get('[data-testid="openai-excel-json-raw-global-references"] input').trigger('keydown', { key: 'Enter' });
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    const expected = { ...stored, references: ['DraftRef'], methods: { DraftMethod: { code: [], references: [], extended_summary: [] } } };
+    expect(updateOpenAISettings).toHaveBeenCalledTimes(2);
+    expect(updateOpenAISettings.mock.calls.map(([payload]) => payload.openai_excel_json_raw_fields)).toEqual([expected, expected]);
+    wrapper.unmount();
+  });
+
+  it.each(['failure', 'missing', 'invalid'])('protects JSON RAW drafts and omits unloaded settings after GET %s', async mode => {
+    const stored = { code: ['Source'], references: [], extended_summary: [], methods: {} };
+    getSettings.mockResolvedValueOnce({ ...baseSettingsResponse, openai_excel_json_raw_fields: stored });
+    updateSettings.mockImplementationOnce(async payload => ({ ...baseSettingsResponse, ...payload, openai_excel_json_raw_fields: stored }));
+    if (mode === 'failure') getOpenAISettings.mockRejectedValueOnce(new Error('OpenAI unavailable'));
+    else if (mode === 'invalid') getOpenAISettings.mockResolvedValueOnce({ ...baseOpenAISettingsResponse, openai_excel_json_raw_fields: { ...stored, references: ['Source'] } });
+    else {
+      const { openai_excel_json_raw_fields: _fields, ...response } = baseOpenAISettingsResponse;
+      getOpenAISettings.mockResolvedValueOnce(response);
+    }
+    updateOpenAISettings.mockResolvedValueOnce({ openai_excel_json_raw_fields: stored });
+    const wrapper = mountView();
+    await flushPromises();
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateSettings.mock.calls[0]?.[0]).not.toHaveProperty('openai_excel_json_raw_fields');
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    const config = wrapper.get('[data-testid="openai-excel-json-raw-config"]');
+    expect(config.get('[data-testid="openai-excel-json-raw-unavailable"]').attributes('role')).toBe('alert');
+    expect(config.get('[data-testid="openai-excel-json-raw-fields"]').attributes('disabled')).toBeDefined();
+    if (mode === 'failure') {
+      await wrapper.get('[data-testid="openai-free-model-list"]').setValue('free-a');
+      await wrapper.get('[data-testid="openai-paid-model-list"]').setValue('paid-a');
+    }
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings).toHaveBeenCalledTimes(1);
+    expect(updateOpenAISettings.mock.calls[0]?.[0]).not.toHaveProperty('openai_excel_json_raw_fields');
+    expect(config.get('[data-testid="openai-excel-json-raw-fields"]').attributes('disabled')).toBeDefined();
+    expect(config.get('[data-testid="openai-excel-json-raw-global-code"]').findAll('[data-testid="json-raw-tag-value"]').map(tag => tag.text())).toEqual(defaultExcelJSONRawFields().code);
+    wrapper.unmount();
+  });
+
+  it.each(['confirmed', 'pending', 'method', 'composing-method'])('preserves JSON RAW %s edits during save and acknowledges only the saved baseline', async edit => {
+    const stored = { code: ['Source'], references: [], extended_summary: [], methods: { Existing: { code: [], references: [], extended_summary: [] } } };
+    getOpenAISettings.mockResolvedValueOnce({ ...baseOpenAISettingsResponse, openai_excel_json_raw_fields: stored });
+    let finishSave!: (response: unknown) => void;
+    updateOpenAISettings.mockImplementationOnce(() => new Promise(resolve => { finishSave = resolve; })).mockResolvedValue({ openai_usage_probe_method: 'wham' });
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    const config = wrapper.get('[data-testid="openai-excel-json-raw-config"]');
+    const references = config.get('[data-testid="openai-excel-json-raw-global-references"]');
+    await references.get('input').setValue('SavedRef');
+    await references.get('input').trigger('keydown', { key: 'Enter' });
+    await wrapper.get('form').trigger('submit.prevent');
+    expect(updateOpenAISettings).toHaveBeenCalledTimes(1);
+    const acknowledged = { ...stored, references: ['SavedRef'] };
+    expect(updateOpenAISettings.mock.calls[0]?.[0].openai_excel_json_raw_fields).toEqual(acknowledged);
+    if (edit === 'confirmed' || edit === 'pending') {
+      await config.get('[data-testid="openai-excel-json-raw-global-code"] input').setValue('NewSource');
+      if (edit === 'confirmed') await config.get('[data-testid="openai-excel-json-raw-global-code"] input').trigger('keydown', { key: 'Enter' });
+    } else if (edit === 'method') await config.get('[data-testid="openai-excel-json-raw-method-name-0"]').setValue('Renamed');
+    else if (edit === 'composing-method') {
+      await config.get('[data-testid="openai-excel-json-raw-method-name-0"]').trigger('compositionstart');
+      await config.get('[data-testid="openai-excel-json-raw-method-name-0"]').setValue('DraftMethod');
+    }
+    expect(updateOpenAISettings.mock.calls[0]?.[0].openai_excel_json_raw_fields).toEqual(acknowledged);
+    finishSave({ openai_excel_json_raw_fields: acknowledged });
+    await flushPromises();
+    if (edit === 'pending') {
+      expect(config.get<HTMLInputElement>('[data-testid="openai-excel-json-raw-global-code"] input').element.value).toBe('NewSource');
+      await wrapper.get('form').trigger('submit.prevent');
+      await flushPromises();
+      expect(updateOpenAISettings).toHaveBeenCalledTimes(1);
+      await config.get('[data-testid="openai-excel-json-raw-global-code"] input').trigger('keydown', { key: 'Enter' });
+    }
+    if (edit === 'composing-method') {
+      expect(config.get<HTMLTextAreaElement>('[data-testid="openai-excel-json-raw-method-name-0"]').element.value).toBe('DraftMethod');
+      await wrapper.get('form').trigger('submit.prevent');
+      await flushPromises();
+      expect(updateOpenAISettings).toHaveBeenCalledTimes(1);
+      expect(showError).toHaveBeenCalledWith('admin.settings.openaiExcel.jsonRawPendingField');
+      await config.get('[data-testid="openai-excel-json-raw-method-name-0"]').trigger('compositionend');
+    }
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    const expected = edit === 'method' || edit === 'composing-method'
+      ? { ...acknowledged, methods: { [edit === 'method' ? 'Renamed' : 'DraftMethod']: { code: [], references: [], extended_summary: [] } } }
+      : { ...acknowledged, code: ['Source', 'NewSource'] };
+    expect(updateOpenAISettings.mock.calls[1]?.[0].openai_excel_json_raw_fields).toEqual(expected);
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[2]?.[0]).not.toHaveProperty('openai_excel_json_raw_fields');
+    wrapper.unmount();
+  });
+
+  it('round-trips default and exact case-sensitive model drafts and explicit clearing', async () => {
+    const stored = { default: 'raw', models: { 'GPT-Custom-Suffix': 'json' } };
+    getOpenAISettings.mockResolvedValueOnce({ ...baseOpenAISettingsResponse, openai_excel_tool_transport: stored });
+    updateOpenAISettings.mockImplementation(async payload => ({ openai_excel_tool_transport: payload.openai_excel_tool_transport }));
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    const card = wrapper.get('[data-testid="openai-excel-tool-transport-card"]');
+    expect(card.get('[data-testid="openai-excel-tool-transport-model-0"]').text()).toContain('GPT-Custom-Suffix');
+    expect(card.get<HTMLSelectElement>('[data-testid="openai-excel-tool-transport-protocol-0"]').element.value).toBe('json');
+    await card.get('[data-testid="openai-excel-tool-transport-default"]').setValue('json');
+    await card.get('[data-testid="openai-excel-tool-transport-add-0"]').trigger('click');
+    await card.get('[data-testid="openai-excel-tool-transport-model-1"] input').setValue('gpt-custom-suffix');
+    await card.get('[data-testid="openai-excel-tool-transport-protocol-1"]').setValue('raw');
+    expect(updateOpenAISettings).not.toHaveBeenCalled();
+    expect(stored).toEqual({ default: 'raw', models: { 'GPT-Custom-Suffix': 'json' } });
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[0]?.[0].openai_excel_tool_transport).toEqual({
+      default: 'json', models: { 'GPT-Custom-Suffix': 'json', 'gpt-custom-suffix': 'raw' },
+    });
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[1]?.[0]).not.toHaveProperty('openai_excel_tool_transport');
+    await card.get('[data-testid="openai-excel-tool-transport-remove-0"]').trigger('click');
+    await card.get('[data-testid="openai-excel-tool-transport-remove-0"]').trigger('click');
+    expect(updateOpenAISettings).toHaveBeenCalledTimes(2);
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[2]?.[0].openai_excel_tool_transport).toEqual({ default: 'json', models: {} });
+    wrapper.unmount();
+  });
+
+  it('groups loaded protocol models into tags and flattens multiple tags per row when saving', async () => {
+    const stored = { default: 'raw', models: { Alpha: 'json', Beta: 'json', Gamma: 'raw' } };
+    getOpenAISettings.mockResolvedValueOnce({ ...baseOpenAISettingsResponse, openai_excel_tool_transport: stored });
+    updateOpenAISettings.mockImplementation(async payload => ({ openai_excel_tool_transport: payload.openai_excel_tool_transport }));
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    const card = wrapper.get('[data-testid="openai-excel-tool-transport-card"]');
+    expect(card.findAll('[data-testid^="openai-excel-tool-transport-row-"]')).toHaveLength(2);
+    const models = card.get('[data-testid="openai-excel-tool-transport-model-0"]');
+    expect(models.text()).toContain('Alpha');
+    expect(models.text()).toContain('Beta');
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[0]?.[0]).not.toHaveProperty('openai_excel_tool_transport');
+    await models.get('input').setValue('alpha');
+    await card.get('[data-testid="openai-excel-tool-transport-protocol-0"]').setValue('json_raw');
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[1]?.[0].openai_excel_tool_transport).toEqual({
+      default: 'raw', models: { Alpha: 'json_raw', Beta: 'json_raw', alpha: 'json_raw', Gamma: 'raw' },
+    });
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[2]?.[0]).not.toHaveProperty('openai_excel_tool_transport');
+    expect(stored.models).toEqual({ Alpha: 'json', Beta: 'json', Gamma: 'raw' });
+    wrapper.unmount();
+  });
+
+  it('tracks reverted protocol rows and defaults without treating candidate changes as protocol edits', async () => {
+    getOpenAISettings.mockResolvedValueOnce({ ...baseOpenAISettingsResponse, openai_excel_tool_transport: { default: 'json', models: { 'Custom-ID': 'raw' } } });
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    const card = wrapper.get('[data-testid="openai-excel-tool-transport-card"]');
+    await card.get('[data-testid="openai-excel-tool-transport-default"]').setValue('raw');
+    await card.get('[data-testid="openai-excel-tool-transport-default"]').setValue('json');
+    await card.get('[data-testid="openai-excel-tool-transport-add-0"]').trigger('click');
+    await card.get('[data-testid="openai-excel-tool-transport-remove-1"]').trigger('click');
+    await wrapper.get('[data-testid="openai-excel-free-models"]').setValue('fresh-candidate\nCustom-ID');
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[0]?.[0]).not.toHaveProperty('openai_excel_tool_transport');
+    expect(updateOpenAISettings.mock.calls[0]?.[0].openai_excel_free_models).toEqual(['fresh-candidate', 'Custom-ID']);
+    wrapper.unmount();
+  });
+
+  it('retains submitted protocol drafts on partial responses and marks successful replacement saved', async () => {
+    updateOpenAISettings.mockResolvedValue({ openai_usage_probe_method: 'wham' });
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    const card = wrapper.get('[data-testid="openai-excel-tool-transport-card"]');
+    await card.get('[data-testid="openai-excel-tool-transport-add"]').trigger('click');
+    await card.get('[data-testid="openai-excel-tool-transport-model-0"] input').setValue('__proto__');
+    await card.get('[data-testid="openai-excel-tool-transport-protocol-0"]').setValue('json');
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[0]?.[0].openai_excel_tool_transport).toEqual({ default: 'raw', models: { ['__proto__']: 'json' } });
+    expect(card.get('[data-testid="openai-excel-tool-transport-model-0"]').text()).toContain('__proto__');
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[1]?.[0]).not.toHaveProperty('openai_excel_tool_transport');
+    wrapper.unmount();
+  });
+
+  it.each(['edited', 'cleared'])('preserves %s protocol drafts when generic saves return stored settings', async action => {
+    const stored = { default: 'json', models: { 'Stored-ID': 'raw' } };
+    getOpenAISettings.mockResolvedValueOnce({ ...baseOpenAISettingsResponse, openai_excel_tool_transport: stored });
+    updateSettings.mockImplementationOnce(async payload => ({ ...baseSettingsResponse, ...payload, openai_excel_tool_transport: stored }));
+    updateOpenAISettings.mockResolvedValue({ openai_usage_probe_method: 'wham' });
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    const card = wrapper.get('[data-testid="openai-excel-tool-transport-card"]');
+    if (action === 'edited') {
+      await card.get('[data-testid="openai-excel-tool-transport-model-0"] button').trigger('click');
+      await card.get('[data-testid="openai-excel-tool-transport-model-0"] input').setValue('Draft-ID-Suffix');
+    } else await card.get('[data-testid="openai-excel-tool-transport-remove-0"]').trigger('click');
+    await openSecurityTab(wrapper);
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateSettings.mock.calls[0]?.[0]).not.toHaveProperty('openai_excel_tool_transport');
+    expect(updateOpenAISettings).not.toHaveBeenCalled();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[0]?.[0].openai_excel_tool_transport).toEqual({
+      default: 'json',
+      models: action === 'edited' ? { 'Draft-ID-Suffix': 'raw' } : {},
+    });
+    wrapper.unmount();
+  });
+
+  it.each(['', ' leading', 'Stored-ID'])('blocks saving invalid protocol override %j and preserves the draft', async model => {
+    getOpenAISettings.mockResolvedValueOnce({ ...baseOpenAISettingsResponse, openai_excel_tool_transport: { default: 'raw', models: { 'Stored-ID': 'json' } } });
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    const card = wrapper.get('[data-testid="openai-excel-tool-transport-card"]');
+    await card.get('[data-testid="openai-excel-tool-transport-add-0"]').trigger('click');
+    await card.get('[data-testid="openai-excel-tool-transport-model-1"] input').setValue(model);
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings).not.toHaveBeenCalled();
+    expect(showError).toHaveBeenCalledWith(`admin.settings.openaiExcel.${model === 'Stored-ID' ? 'toolTransportDuplicateModel' : 'toolTransportInvalidModel'}`);
+    expect(card.get<HTMLInputElement>('[data-testid="openai-excel-tool-transport-model-1"] input').element.value).toBe('');
+    expect(card.findAllComponents(ModelTagInput)[1]!.props('models')).toEqual(model === '' ? [] : [model]);
+    expect(card.findAll('[data-testid^="openai-excel-tool-transport-row-"]')).toHaveLength(2);
+    wrapper.unmount();
+  });
+
+  it('keeps dirty protocol drafts retryable after an update failure', async () => {
+    updateOpenAISettings.mockRejectedValueOnce(new Error('save failed')).mockResolvedValueOnce({ openai_usage_probe_method: 'wham' });
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    await wrapper.get('[data-testid="openai-excel-tool-transport-default"]').setValue('json');
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(wrapper.get<HTMLSelectElement>('[data-testid="openai-excel-tool-transport-default"]').element.value).toBe('json');
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    for (const [payload] of updateOpenAISettings.mock.calls) {
+      expect(payload.openai_excel_tool_transport).toEqual({ default: 'json', models: {} });
+    }
+    wrapper.unmount();
+  });
+
+  it.each([false, true].flatMap(includeProtocol => ['default', 'rows', 'pending'].map(edit => ({ includeProtocol, edit }))))('preserves pending protocol $edit edits and acknowledges the saved baseline when request inclusion is $includeProtocol', async ({ includeProtocol, edit }) => {
+    const stored = { default: 'raw', models: { 'Stored-ID': 'json' } };
+    getOpenAISettings.mockResolvedValueOnce({ ...baseOpenAISettingsResponse, openai_excel_tool_transport: stored });
+    let finishSave!: (response: unknown) => void;
+    updateOpenAISettings.mockImplementationOnce(() => new Promise(resolve => { finishSave = resolve; }))
+      .mockResolvedValue({ openai_usage_probe_method: 'wham' });
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    const card = wrapper.get('[data-testid="openai-excel-tool-transport-card"]');
+    await wrapper.get('[data-testid="openai-free-model-list"]').setValue('free-a\nunrelated-new');
+    if (includeProtocol) await card.get('[data-testid="openai-excel-tool-transport-default"]').setValue('json');
+    await wrapper.get('form').trigger('submit.prevent');
+    expect(updateOpenAISettings).toHaveBeenCalledTimes(1);
+    const acknowledged = { default: includeProtocol ? 'json' : 'raw', models: { ...stored.models } };
+    if (includeProtocol) expect(updateOpenAISettings.mock.calls[0]?.[0].openai_excel_tool_transport).toEqual(acknowledged);
+    else expect(updateOpenAISettings.mock.calls[0]?.[0]).not.toHaveProperty('openai_excel_tool_transport');
+    if (edit === 'default') await card.get('[data-testid="openai-excel-tool-transport-default"]').setValue(includeProtocol ? 'raw' : 'json');
+    else if (edit === 'rows') {
+      await card.get('[data-testid="openai-excel-tool-transport-model-0"] button').trigger('click');
+      await card.get('[data-testid="openai-excel-tool-transport-model-0"] input').setValue('New-Custom-ID-Suffix');
+      await card.get('[data-testid="openai-excel-tool-transport-model-0"] input').trigger('keydown', { key: 'Enter' });
+      await card.get('[data-testid="openai-excel-tool-transport-protocol-0"]').setValue('raw');
+    } else if (edit === 'pending') {
+      await card.get('[data-testid="openai-excel-tool-transport-model-0"] input').setValue('New-Custom-ID-Suffix');
+    }
+    const draft = {
+      default: edit === 'default' ? (includeProtocol ? 'raw' : 'json') : acknowledged.default,
+      models: edit === 'rows' ? { 'New-Custom-ID-Suffix': 'raw' } : edit === 'pending' ? { ...stored.models, 'New-Custom-ID-Suffix': 'json' } : stored.models,
+    };
+    finishSave({ openai_excel_tool_transport: acknowledged });
+    await flushPromises();
+    expect(card.get<HTMLSelectElement>('[data-testid="openai-excel-tool-transport-default"]').element.value).toBe(draft.default);
+    if (edit === 'pending') expect(card.get<HTMLInputElement>('[data-testid="openai-excel-tool-transport-model-0"] input').element.value).toBe('New-Custom-ID-Suffix');
+    else expect(card.get('[data-testid="openai-excel-tool-transport-model-0"]').text()).toContain(edit === 'rows' ? 'New-Custom-ID-Suffix' : 'Stored-ID');
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[1]?.[0].openai_excel_tool_transport).toEqual(draft);
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[2]?.[0]).not.toHaveProperty('openai_excel_tool_transport');
+    expect(stored).toEqual({ default: 'raw', models: { 'Stored-ID': 'json' } });
+    wrapper.unmount();
+  });
+
+  it.each(['failure', 'missing', 'invalid'])('protects unloaded protocol settings after OpenAI GET %s and unrelated saves', async mode => {
+    const stored = { default: 'json', models: { 'Stored-ID': 'raw' } };
+    getSettings.mockResolvedValueOnce({ ...baseSettingsResponse, openai_excel_tool_transport: stored });
+    updateSettings.mockImplementationOnce(async payload => ({ ...baseSettingsResponse, ...payload, openai_excel_tool_transport: stored }));
+    if (mode === 'failure') getOpenAISettings.mockRejectedValueOnce(new Error('OpenAI unavailable'));
+    else if (mode === 'invalid') getOpenAISettings.mockResolvedValueOnce({ ...baseOpenAISettingsResponse, openai_excel_tool_transport: { default: 'invalid', models: {} } });
+    else {
+      const { openai_excel_tool_transport: _transport, ...response } = baseOpenAISettingsResponse;
+      getOpenAISettings.mockResolvedValueOnce(response);
+    }
+    updateOpenAISettings.mockResolvedValueOnce({ openai_excel_tool_transport: stored });
+    const wrapper = mountView();
+    await flushPromises();
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateSettings.mock.calls[0]?.[0]).not.toHaveProperty('openai_excel_tool_transport');
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    const card = wrapper.get('[data-testid="openai-excel-tool-transport-card"]');
+    expect(card.get('[data-testid="openai-excel-tool-transport-unavailable"]').attributes('role')).toBe('alert');
+    expect(card.get('[data-testid="openai-excel-tool-transport-add"]').element.matches(':disabled')).toBe(true);
+    if (mode === 'failure') {
+      await wrapper.get('[data-testid="openai-free-model-list"]').setValue('free-a');
+      await wrapper.get('[data-testid="openai-paid-model-list"]').setValue('paid-a');
+    }
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings).toHaveBeenCalledTimes(1);
+    expect(updateOpenAISettings.mock.calls[0]?.[0]).not.toHaveProperty('openai_excel_tool_transport');
+    expect(card.get('[data-testid="openai-excel-tool-transport-unavailable"]').exists()).toBe(true);
+    expect(card.get('[data-testid="openai-excel-tool-transport-fields"]').attributes('disabled')).toBeDefined();
+    wrapper.unmount();
+  });
+
+  it("round-trips ordered Excel global temporary rules without resetting drafts on partial responses", async () => {
+    const rules = [
+      { error_code: 401, duration_minutes: 12, keywords: [], description: 'stored account rule', scope: 'account' },
+      { error_code: 503, duration_minutes: 8, keywords: ['busy'], description: 'stored model rule', scope: 'model' },
+    ];
+    getOpenAISettings.mockResolvedValueOnce({ ...baseOpenAISettingsResponse, openai_excel_temp_unschedulable_rules: rules });
+    updateOpenAISettings.mockResolvedValue({ openai_usage_probe_method: 'wham' });
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, "excel");
+    const card = wrapper.get('[data-testid="openai-excel-temp-unsched-card"]');
+    expect(card.find('[data-testid="temp-unsched-toggle"]').exists()).toBe(false);
+    expect(card.get<HTMLInputElement>('[data-testid="temp-unsched-scope-account-0"]').element.checked).toBe(true);
+    expect(card.get<HTMLInputElement>('[data-testid="temp-unsched-scope-model-1"]').element.checked).toBe(true);
+    expect(card.get<HTMLInputElement>('[data-testid="temp-unsched-keywords-0"]').element.value).toBe('');
+    await card.findAll('[aria-label="admin.accounts.bulkEdit.moveUp"]')[1].trigger('click');
+    await card.get('[data-testid="temp-unsched-error-code-0"]').setValue('503,429');
+    await card.get('[data-testid="temp-unsched-keywords-0"]').setValue(' busy; quota ');
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    const expected = [503, 429].map(error_code => ({ ...rules[1], error_code, keywords: ['busy', 'quota'] })).concat(rules[0]);
+    expect(updateOpenAISettings.mock.calls[0]?.[0].openai_excel_temp_unschedulable_rules).toEqual(expected);
+    expect(card.get<HTMLInputElement>('[data-testid="temp-unsched-error-code-0"]').element.value).toBe('503,429');
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[1]?.[0].openai_excel_temp_unschedulable_rules).toEqual(expected);
+    expect(card.findAll('[aria-label="删除"]')).toHaveLength(2);
+    for (let remaining = 1; remaining >= 0; remaining--) {
+      await card.get('[data-testid="temp-unsched-rule-0"] [aria-label="删除"]').trigger('click');
+      expect(card.findAll('[data-testid^="temp-unsched-rule-"]')).toHaveLength(remaining);
+    }
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[2]?.[0].openai_excel_temp_unschedulable_rules).toEqual([]);
+    expect(card.find('[data-testid="temp-unsched-rule-0"]').exists()).toBe(false);
+    await card.get('[data-testid="temp-unsched-add"]').trigger('click');
+    expect(card.find('[data-testid="temp-unsched-rule-0"]').exists()).toBe(true);
+    wrapper.unmount();
+  });
+
+  it.each(['429,', 'not-a-code', '99', ''])('rejects the complete global temporary rule form for invalid codes %s', async codes => {
+    getOpenAISettings.mockResolvedValueOnce({ ...baseOpenAISettingsResponse, openai_excel_temp_unschedulable_rules: [{ error_code: 503, keywords: [], duration_minutes: 2, description: '', scope: 'model' }] });
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    const card = wrapper.get('[data-testid="openai-excel-temp-unsched-card"]');
+    await card.get('[data-testid="temp-unsched-add"]').trigger('click');
+    await card.get('[data-testid="temp-unsched-error-code-1"]').setValue(codes);
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings).not.toHaveBeenCalled();
+    expect(updateSettings).not.toHaveBeenCalled();
+    expect(showError).toHaveBeenCalledWith('admin.settings.openaiExcel.tempUnschedInvalid');
+    expect(card.findAll('[data-testid^="temp-unsched-rule-"]')).toHaveLength(2);
+    wrapper.unmount();
+  });
+
+  it.each([0, -1, ''])('rejects invalid global temporary rule duration %s', async duration => {
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    const card = wrapper.get('[data-testid="openai-excel-temp-unsched-card"]');
+    await card.get('[data-testid="temp-unsched-add"]').trigger('click');
+    await card.get('[data-testid="temp-unsched-error-code-0"]').setValue('429');
+    await card.get('[data-testid="temp-unsched-duration-0"]').setValue(duration);
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings).not.toHaveBeenCalled();
+    expect(showError).toHaveBeenCalledWith('admin.settings.openaiExcel.tempUnschedInvalid');
+    wrapper.unmount();
+  });
+
+  it.each(['edited', 'cleared'])('preserves the %s Excel rule draft when generic saving returns stored rules', async draftState => {
+    const storedRules = [{ error_code: 503, keywords: ['stored'], duration_minutes: 5, description: 'stored rule', scope: 'model' }];
+    getOpenAISettings.mockResolvedValueOnce({ ...baseOpenAISettingsResponse, openai_excel_temp_unschedulable_rules: storedRules });
+    updateSettings.mockImplementationOnce(async payload => ({ ...baseSettingsResponse, ...payload, openai_excel_temp_unschedulable_rules: storedRules }));
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    const card = wrapper.get('[data-testid="openai-excel-temp-unsched-card"]');
+    if (draftState === 'cleared') await card.get('[aria-label="删除"]').trigger('click');
+    else {
+      await card.get('[data-testid="temp-unsched-error-code-0"]').setValue('429');
+      await card.get('[data-testid="temp-unsched-keywords-0"]').setValue('draft');
+    }
+    await openSecurityTab(wrapper);
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateSettings).toHaveBeenCalledTimes(1);
+    expect(updateSettings.mock.calls[0]?.[0]).not.toHaveProperty('openai_excel_temp_unschedulable_rules');
+    expect(updateOpenAISettings).not.toHaveBeenCalled();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    expect(card.find('[data-testid="openai-excel-temp-unsched-unavailable"]').exists()).toBe(false);
+    if (draftState === 'cleared') expect(card.findAll('[data-testid^="temp-unsched-rule-"]')).toHaveLength(0);
+    else {
+      expect(card.get<HTMLInputElement>('[data-testid="temp-unsched-error-code-0"]').element.value).toBe('429');
+      expect(card.get<HTMLInputElement>('[data-testid="temp-unsched-keywords-0"]').element.value).toBe('draft');
+    }
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings).toHaveBeenCalledTimes(1);
+    expect(updateOpenAISettings.mock.calls[0]?.[0].openai_excel_temp_unschedulable_rules).toEqual(
+      draftState === 'cleared' ? [] : [{ ...storedRules[0], error_code: 429, keywords: ['draft'] }],
+    );
+    wrapper.unmount();
+  });
+
+  it('saves an explicitly loaded empty global temporary rule list', async () => {
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[0]?.[0].openai_excel_temp_unschedulable_rules).toEqual([]);
+    wrapper.unmount();
+  });
+
+  it.each(['failure', 'missing'])('preserves unloaded global temporary rules after OpenAI GET %s', async mode => {
+    const storedRules = [{ error_code: 503, keywords: [], duration_minutes: 5, description: '' }];
+    getSettings.mockResolvedValueOnce({ ...baseSettingsResponse, openai_excel_temp_unschedulable_rules: storedRules });
+    updateSettings.mockImplementationOnce(async payload => ({ ...baseSettingsResponse, ...payload, openai_excel_temp_unschedulable_rules: storedRules }));
+    if (mode === 'failure') getOpenAISettings.mockRejectedValueOnce(new Error('OpenAI unavailable'));
+    else {
+      const { openai_excel_temp_unschedulable_rules: _rules, ...response } = baseOpenAISettingsResponse;
+      getOpenAISettings.mockResolvedValueOnce(response);
+    }
+    const wrapper = mountView();
+    await flushPromises();
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateSettings).toHaveBeenCalledTimes(1);
+    expect(updateSettings.mock.calls[0]?.[0]).not.toHaveProperty('openai_excel_temp_unschedulable_rules');
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    const card = wrapper.get('[data-testid="openai-excel-temp-unsched-card"]');
+    expect(card.get('[data-testid="openai-excel-temp-unsched-unavailable"]').text()).toBe('admin.settings.openaiExcel.tempUnschedUnavailable');
+    expect(card.get('[data-testid="temp-unsched-add"]').element.matches(':disabled')).toBe(true);
+    if (mode === 'failure') {
+      expect(wrapper.get<HTMLTextAreaElement>('[data-testid="openai-free-model-list"]').element.value).toBe('');
+      expect(wrapper.get<HTMLTextAreaElement>('[data-testid="openai-paid-model-list"]').element.value).toBe('');
+      await wrapper.get('form').trigger('submit.prevent');
+      await flushPromises();
+      expect(updateOpenAISettings).not.toHaveBeenCalled();
+      expect(showError).toHaveBeenLastCalledWith('admin.settings.openaiModelList.modelListEmpty');
+      await wrapper.get('[data-testid="openai-free-model-list"]').setValue('free-a');
+      await wrapper.get('[data-testid="openai-paid-model-list"]').setValue('paid-a');
+    }
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings).toHaveBeenCalledTimes(1);
+    expect(updateOpenAISettings.mock.calls[0]?.[0]).not.toHaveProperty('openai_excel_temp_unschedulable_rules');
+    wrapper.unmount();
+  });
+
+  it('saves built-in Excel settings even when older responses include retired fields', async () => {
+    const retired = {
+      openai_excel_passthrough_url: 'https://bridge.example/v1',
+      openai_excel_passthrough_text_enabled: true,
+      openai_excel_passthrough_image_enabled: false,
+    };
+    getSettings.mockResolvedValueOnce({ ...baseSettingsResponse, ...retired });
+    getOpenAISettings.mockResolvedValueOnce({
+      ...baseOpenAISettingsResponse,
+      ...retired,
+      openai_excel_context_compact_threshold: 123456,
+    });
+    updateSettings.mockImplementationOnce(async payload => ({ ...baseSettingsResponse, ...payload, ...retired }));
+    updateOpenAISettings.mockResolvedValueOnce({ ...retired, openai_excel_context_compact_threshold: 234567 });
+
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    const threshold = wrapper.get<HTMLInputElement>('[data-testid="openai-excel-context-compact-threshold"]');
+    const form = wrapper.getComponent(SettingsOpenAIExtension).props('form');
+    expect(threshold.element.value).toBe('123456');
+    for (const key of Object.keys(retired)) expect(form).not.toHaveProperty(key);
+    await threshold.setValue('234000');
+
+    await openSecurityTab(wrapper);
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateSettings).toHaveBeenCalledTimes(1);
+    expect(updateSettings.mock.calls[0]?.[0]).toHaveProperty('site_name', baseSettingsResponse.site_name);
+    expect(updateOpenAISettings).not.toHaveBeenCalled();
+    for (const key of Object.keys(retired)) {
+      expect(updateSettings.mock.calls[0]?.[0]).not.toHaveProperty(key);
+      expect(form).not.toHaveProperty(key);
+    }
+
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    expect(threshold.element.value).toBe('234000');
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings).toHaveBeenCalledTimes(1);
+    expect(updateOpenAISettings.mock.calls[0]?.[0]).toHaveProperty('openai_excel_context_compact_threshold', 234000);
+    expect(threshold.element.value).toBe('234567');
+    for (const key of Object.keys(retired)) {
+      expect(updateOpenAISettings.mock.calls[0]?.[0]).not.toHaveProperty(key);
+      expect(form).not.toHaveProperty(key);
+    }
+    wrapper.unmount();
+  });
+
+  it.each([undefined, false, true])('loads protocol repair with an off default for old responses: %s', async enabled => {
+    getOpenAISettings.mockResolvedValueOnce({ ...baseOpenAISettingsResponse, openai_excel_protocol_repair_enabled: enabled });
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    const toggle = wrapper.get<HTMLInputElement>('[data-testid="openai-excel-protocol-repair-enabled"]');
+    expect(toggle.element.checked).toBe(enabled === true);
+    await toggle.setValue(false);
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls.at(-1)?.[0]).toHaveProperty('openai_excel_protocol_repair_enabled', false);
+    expect(toggle.element.checked).toBe(false);
+    wrapper.unmount();
+  });
+
+  it.each([undefined, false, true])('merges returned protocol repair values without resetting omitted drafts: %s', async returned => {
+    updateOpenAISettings.mockResolvedValueOnce({ openai_excel_protocol_repair_enabled: returned });
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    const toggle = wrapper.get<HTMLInputElement>('[data-testid="openai-excel-protocol-repair-enabled"]');
+    await toggle.setValue(true);
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls.at(-1)?.[0]).toHaveProperty('openai_excel_protocol_repair_enabled', true);
+    expect(toggle.element.checked).toBe(returned !== false);
+    wrapper.unmount();
+  });
+
+  it.each([false, true])('keeps the protocol repair draft %s isolated from generic saving and returned settings', async draft => {
+    getOpenAISettings.mockResolvedValueOnce({ ...baseOpenAISettingsResponse, openai_excel_protocol_repair_enabled: !draft });
+    updateSettings.mockImplementationOnce(async payload => ({ ...baseSettingsResponse, ...payload, openai_excel_protocol_repair_enabled: !draft }));
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    const toggle = wrapper.get<HTMLInputElement>('[data-testid="openai-excel-protocol-repair-enabled"]');
+    await toggle.setValue(draft);
+    await openSecurityTab(wrapper);
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateSettings).toHaveBeenCalledTimes(1);
+    expect(updateSettings.mock.calls[0]?.[0]).not.toHaveProperty('openai_excel_protocol_repair_enabled');
+    expect(updateOpenAISettings).not.toHaveBeenCalled();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, 'excel');
+    expect(toggle.element.checked).toBe(draft);
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[0]?.[0]).toHaveProperty('openai_excel_protocol_repair_enabled', draft);
+    wrapper.unmount();
+  });
+
+  it("loads and saves Excel Fast billing policy", async () => {
+    getOpenAISettings.mockResolvedValueOnce({ ...baseOpenAISettingsResponse, openai_excel_fast_billing_enabled: true, openai_excel_fast_billing_models: ['gpt-5.6-sol'] });
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, "excel");
+    const section = wrapper.get('[data-testid="openai-section-excel"]');
+    expect(section.get('[data-testid="excel-fast-billing-models"]').text()).toContain('gpt-5.6-sol');
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls.at(-1)?.[0]).toMatchObject({ openai_excel_fast_billing_enabled: true, openai_excel_fast_billing_models: ['gpt-5.6-sol'] });
+    await section.get('[data-testid="excel-fast-billing-enabled"]').setValue(false);
+    expect(section.find('[data-testid="excel-fast-billing-models"]').exists()).toBe(false);
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls.at(-1)?.[0]).toMatchObject({ openai_excel_fast_billing_enabled: false, openai_excel_fast_billing_models: ['gpt-5.6-sol'] });
+    wrapper.unmount();
+  });
+
+  it.each([undefined, "", "gpt-5.4-mini"])("preserves Responses model inheritance or explicit configuration: %s", async (defaultModel) => {
+    getOpenAISettings.mockResolvedValueOnce({
+      ...baseOpenAISettingsResponse,
+      openai_image_responses_model_mapping: defaultModel === undefined ? undefined : {
+        default_model: defaultModel,
+        model_mapping: { "gpt-image-2": " " },
+      },
+    });
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[0]?.[0]).toMatchObject({
+      openai_image_responses_model_mapping: {
+        default_model: defaultModel ?? "",
+        model_mapping: defaultModel === undefined ? {} : { "gpt-image-2": "" },
+      },
+    });
+    wrapper.unmount();
+  });
+
+  it("defaults Excel channel settings and saves them explicitly", async () => {
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, "excel");
+    expect(wrapper.get('[data-testid="openai-section-excel"]').isVisible()).toBe(true);
+    expect(wrapper.get('[data-testid="openai-excel-blank-delta-threshold"]').attributes("min")).toBe("1");
+    expect(wrapper.get('[data-testid="openai-excel-blank-delta-threshold"]').attributes("max")).toBe("10000");
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[0]?.[0]).toMatchObject({
+      openai_excel_protocol_repair_enabled: false,
+      openai_excel_free_models: ["gpt-5.6-luna", "gpt-6-luna"],
+      openai_excel_paid_models: ["gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-6-astra", "gpt-6-luna", "gpt-6-sol", "gpt-6.1-sol"],
+      openai_excel_context_compact_threshold: 918000,
+      openai_excel_retry_intervals: [],
+      openai_excel_retry_status_codes: [429],
+      openai_excel_retry_sse_error_codes: ["rate_limit_exceeded"],
+      openai_excel_blank_delta_threshold: 10,
+      openai_excel_blank_delta_action: "complete_tools",
+    });
+    wrapper.unmount();
+  });
+
+  it.each([50, 100])("preserves saved Excel blank delta threshold %s", async (threshold) => {
+    getOpenAISettings.mockResolvedValueOnce({
+      ...baseOpenAISettingsResponse,
+      openai_excel_blank_delta_threshold: threshold,
+      openai_excel_blank_delta_action: "complete_tools",
+    });
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, "excel");
+    expect(wrapper.get<HTMLInputElement>('[data-testid="openai-excel-blank-delta-threshold"]').element.value).toBe(String(threshold));
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[0]?.[0]).toMatchObject({
+      openai_excel_blank_delta_threshold: threshold,
+      openai_excel_blank_delta_action: "complete_tools",
+    });
+    wrapper.unmount();
+  });
+
+  it("loads and independently edits manual Excel model lists without fetching models", async () => {
+    getOpenAISettings.mockResolvedValueOnce({
+      ...baseOpenAISettingsResponse,
+      openai_excel_free_models: ["free-one", "free-two"],
+      openai_excel_paid_models: ["paid-one"],
+      openai_excel_context_compact_threshold: 123456,
+    });
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    const candidateCalls = getOpenAIModelListAccounts.mock.calls.length;
+    await openOpenAISectionTab(wrapper, "excel");
+    const section = wrapper.get('[data-testid="openai-section-excel"]');
+    const freeModels = section.get<HTMLTextAreaElement>('[data-testid="openai-excel-free-models"]');
+    const paidModels = section.get<HTMLTextAreaElement>('[data-testid="openai-excel-paid-models"]');
+    expect(freeModels.element.value).toBe("free-one\nfree-two");
+    expect(paidModels.element.value).toBe("paid-one");
+    expect(section.get<HTMLInputElement>('[data-testid="openai-excel-context-compact-threshold"]').element.value).toBe("123456");
+    await freeModels.setValue(" custom-free,custom-free\nsecond-free ");
+    await section.get('[data-testid="openai-excel-context-compact-threshold"]').setValue(918000);
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[0]?.[0]).toMatchObject({
+      openai_excel_free_models: ["custom-free", "second-free"],
+      openai_excel_paid_models: ["paid-one"],
+      openai_excel_context_compact_threshold: 918000,
+    });
+    await paidModels.setValue("custom-paid");
+    await freeModels.setValue("");
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[1]?.[0]).toMatchObject({
+      openai_excel_free_models: [],
+      openai_excel_paid_models: ["custom-paid"],
+    });
+    await paidModels.setValue("");
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[2]?.[0]).toMatchObject({ openai_excel_free_models: [], openai_excel_paid_models: [] });
+    expect(syncOpenAIModelList).not.toHaveBeenCalled();
+    expect(getOpenAIModelListAccounts).toHaveBeenCalledTimes(candidateCalls);
+    expect(section.find('[data-testid="openai-free-sync-button"]').exists()).toBe(false);
+    expect(section.find('[data-testid="openai-paid-sync-button"]').exists()).toBe(false);
+    wrapper.unmount();
+  });
+
+  it("loads explicitly empty Excel model lists without restoring defaults", async () => {
+    getOpenAISettings.mockResolvedValueOnce({ ...baseOpenAISettingsResponse, openai_excel_free_models: [], openai_excel_paid_models: [] });
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    expect(wrapper.get<HTMLTextAreaElement>('[data-testid="openai-excel-free-models"]').element.value).toBe("");
+    expect(wrapper.get<HTMLTextAreaElement>('[data-testid="openai-excel-paid-models"]').element.value).toBe("");
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[0]?.[0]).toMatchObject({ openai_excel_free_models: [], openai_excel_paid_models: [] });
+    wrapper.unmount();
+  });
+
+  it.each([0, -1, 1.5, "", "918k"])("rejects invalid Excel context compaction threshold %s", async (value) => {
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await wrapper.get('[data-testid="openai-excel-context-compact-threshold"]').setValue(value);
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateOpenAISettings).not.toHaveBeenCalled();
+    expect(showError).toHaveBeenCalledWith("admin.settings.openaiExcel.invalidContextCompactThreshold");
+    wrapper.unmount();
+  });
+
+  it.each([false, true])("ignores legacy Excel retry values with new fields present: %s", async (hasNewFields) => {
+    getSettings.mockResolvedValueOnce({ ...baseSettingsResponse, openai_excel_rate_limit_retry_intervals: [8] });
+    const expected = {
+      openai_excel_retry_intervals: hasNewFields ? [2, 2] : [],
+      openai_excel_retry_status_codes: hasNewFields ? [503] : [429],
+      openai_excel_retry_sse_error_codes: hasNewFields ? ['Custom_Code'] : ['rate_limit_exceeded'],
+    };
+    getOpenAISettings.mockResolvedValueOnce({ ...baseOpenAISettingsResponse, openai_excel_rate_limit_retry_intervals: [9], ...(hasNewFields ? expected : {}) });
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, "excel");
+    const count = wrapper.get<HTMLInputElement>('[data-testid="openai-excel-retry-count"]');
+    expect(count.element.readOnly).toBe(true);
+    expect(count.element.value).toBe(hasNewFields ? '2' : '0');
+    await wrapper.find('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[0]?.[0]).toMatchObject(expected);
+    expect(updateOpenAISettings.mock.calls[0]?.[0]).not.toHaveProperty('openai_excel_rate_limit_retry_intervals');
+    wrapper.unmount();
+  });
+
+  it("loads, normalizes, saves and clears both Excel retry triggers independently", async () => {
+    getOpenAISettings.mockResolvedValueOnce({ ...baseOpenAISettingsResponse, openai_excel_retry_intervals: [3, 1, 1], openai_excel_retry_status_codes: [429, 503], openai_excel_retry_sse_error_codes: ['rate_limit_exceeded', 'Custom_Code'] });
+    updateOpenAISettings.mockImplementation(async payload => ({ ...payload }));
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, "excel");
+    const status = wrapper.get('[data-testid="openai-excel-retry-status-codes"]');
+    const sse = wrapper.get('[data-testid="openai-excel-retry-sse-error-codes"]');
+    expect(status.findAll('[data-testid="retry-tag-value"]').map(tag => tag.text())).toEqual(['429', '503']);
+    expect(sse.findAll('[data-testid="retry-tag-value"]').map(tag => tag.text())).toEqual(['rate_limit_exceeded', 'Custom_Code']);
+    await status.get('input').setValue('503 400,599');
+    await status.get('input').trigger('blur');
+    await sse.get('input').setValue(' Custom_Code ,custom_code, internal space ');
+    // Saving commits an unblurred draft too.
+    await wrapper.find('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[0]?.[0]).toMatchObject({ openai_excel_retry_intervals: [3, 1, 1], openai_excel_retry_status_codes: [429, 503, 400, 599], openai_excel_retry_sse_error_codes: ['rate_limit_exceeded', 'Custom_Code', 'custom_code', 'internal space'] });
+    expect(sse.findAll('[data-testid="retry-tag-value"]').map(tag => tag.text())).toEqual(['rate_limit_exceeded', 'Custom_Code', 'custom_code', 'internal space']);
+    for (const tags of [status, sse]) {
+      while (tags.find('[data-testid="retry-tag-remove"]').exists()) await tags.get('[data-testid="retry-tag-remove"]').trigger('click');
+      await wrapper.find('form').trigger('submit.prevent');
+      await flushPromises();
+    }
+    expect(updateOpenAISettings.mock.calls[1]?.[0]).toMatchObject({ openai_excel_retry_intervals: [3, 1, 1], openai_excel_retry_status_codes: [], openai_excel_retry_sse_error_codes: ['rate_limit_exceeded', 'Custom_Code', 'custom_code', 'internal space'] });
+    expect(updateOpenAISettings.mock.calls[2]?.[0]).toMatchObject({ openai_excel_retry_intervals: [3, 1, 1], openai_excel_retry_status_codes: [], openai_excel_retry_sse_error_codes: [] });
+    expect(wrapper.get<HTMLInputElement>('[data-testid="openai-excel-retry-count"]').element.value).toBe('3');
+    wrapper.unmount();
+  });
+
+  it.each([{ intervals: [] }, { intervals: [2, 2] }])("preserves explicitly empty triggers and omitted save-response fields %j", async ({ intervals }) => {
+    const expected = { openai_excel_retry_intervals: intervals, openai_excel_retry_status_codes: [], openai_excel_retry_sse_error_codes: [] };
+    getOpenAISettings.mockResolvedValueOnce({ ...baseOpenAISettingsResponse, ...expected });
+    updateOpenAISettings.mockResolvedValue({ openai_excel_rate_limit_retry_intervals: [99] });
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    for (let i = 0; i < 2; i++) {
+      await wrapper.find('form').trigger('submit.prevent');
+      await flushPromises();
+      expect(updateOpenAISettings.mock.calls[i]?.[0]).toMatchObject(expected);
+      expect(updateOpenAISettings.mock.calls[i]?.[0]).not.toHaveProperty('openai_excel_rate_limit_retry_intervals');
+    }
+    wrapper.unmount();
+  });
+
+  it.each([
+    ['intervals', '1,0,2', 'invalidRetryIntervals'],
+    ['intervals', '301', 'invalidRetryIntervals'],
+    ['intervals', '1.5', 'invalidRetryIntervals'],
+    ['intervals', Array(11).fill(1).join(','), 'invalidRetryIntervals'],
+    ['status-codes', '429,399,503', 'invalidRetryStatusCodes'],
+    ['status-codes', '600', 'invalidRetryStatusCodes'],
+    ['status-codes', '429.5', 'invalidRetryStatusCodes'],
+    ['status-codes', 'garbage', 'invalidRetryStatusCodes'],
+    ['status-codes', Array.from({ length: 21 }, (_, i) => 400 + i).join(','), 'invalidRetryStatusCodes'],
+    ['sse-error-codes', 'valid,   ,another', 'invalidRetrySseErrorCodes'],
+    ['sse-error-codes', 'x'.repeat(129), 'invalidRetrySseErrorCodes'],
+    ['sse-error-codes', Array.from({ length: 21 }, (_, i) => `error_${i}`).join(','), 'invalidRetrySseErrorCodes'],
+  ])("rejects invalid Excel retry draft %s: %s without dropping input", async (field, value, error) => {
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, "excel");
+    const tags = wrapper.get(`[data-testid="openai-excel-retry-${field}"]`);
+    const input = tags.get<HTMLInputElement>('input');
+    await input.setValue(value);
+    await input.trigger('blur');
+    expect(tags.get('[role="alert"]').text()).toBe(`admin.settings.openaiExcel.${error}`);
+    expect(input.element.value).toBe(value);
+    expect(input.element.validity.valid).toBe(false);
+    await wrapper.find('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings).not.toHaveBeenCalled();
+    expect(showError).toHaveBeenCalledWith(`admin.settings.openaiExcel.${error}`);
+    // Correcting the rejected draft clears validation and allows saving.
+    await input.setValue(field === 'intervals' ? '1' : field === 'status-codes' ? '429' : 'valid');
+    await wrapper.find('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings).toHaveBeenCalledTimes(1);
+    expect(tags.find('[role="alert"]').exists()).toBe(false);
+    wrapper.unmount();
+  });
+
+  it("offers shared and loaded platform models in the intelligence tab", async () => {
+    const wrapper = mountView();
+    await flushPromises();
+    useGoogleSettingsStore().$patch({ settings: { antigravity_model_ids: ['private-google'], antigravity_free_model_ids: ['private-free'], antigravity_paid_model_ids: ['private-paid'] } });
+    await wrapper.get('#settings-tab-intelligence').trigger('click');
+    await wrapper.get('[data-testid="intelligence-enabled"]').setValue(true);
+    await wrapper.get('[data-testid="intelligence-model-tags"] input').trigger('focus');
+    for (const model of ['free-a', 'paid-a', 'private-google', 'private-free', 'private-paid', 'claude-opus-5', 'deepseek-v4-pro']) {
+      expect(wrapper.find(`[data-testid="model-suggestion-${model}"]`).exists(), model).toBe(true);
+    }
+    await wrapper.get('[data-testid="model-suggestion-private-google"]').trigger('mousedown');
+    await wrapper.find('form').trigger('submit.prevent'); await flushPromises();
+    expect(Object.keys(updateOpenAISettings.mock.calls[0][0])).toEqual(['openai_intelligence_detection']);
+    expect(updateOpenAISettings.mock.calls[0][0].openai_intelligence_detection.rules).toEqual([{ model: 'private-google', mode: 'observe' }]);
+    wrapper.unmount();
+  });
+
+  it("opens intelligence before IDE extensions and preserves drafts across top-level tabs", async () => {
+    getOpenAISettings.mockResolvedValueOnce({
+      ...baseOpenAISettingsResponse,
+      openai_intelligence_detection: { engine: 'lm-detector', enabled: true, interval_minutes: 20, history_count: 5, rules: [{ model: 'gpt-test', mode: 'observe' }], auto_max_accounts: 4, auto_max_tasks_per_account: 2 },
+    });
+    updateOpenAISettings.mockResolvedValueOnce({
+      ...baseOpenAISettingsResponse,
+      openai_intelligence_detection: { engine: 'lm-detector', enabled: false, interval_minutes: 20, history_count: 5, rules: [], auto_max_accounts: 4, auto_max_tasks_per_account: 2 },
+    });
+    const wrapper = mountView();
+    await flushPromises();
+    const tabs = wrapper.findAll('.settings-tabs > [role="tab"]');
+    const detectionIndex = tabs.findIndex(tab => tab.attributes('id') === 'settings-tab-intelligence');
+    expect(tabs[detectionIndex + 1]?.attributes('id')).toBe('settings-tab-ideExtension');
+    expect(zhLocale.admin.settings.tabs.intelligence).toBe('降智检测');
+    expect(enLocale.admin.settings.tabs.intelligence).toBe('Intelligence Detection');
+    await wrapper.get('#settings-tab-intelligence').trigger('click');
+    const card = wrapper.get('[data-testid="openai-intelligence-detection"]');
+    expect(card.element.parentElement?.id).toBe('settings-panel-intelligence');
+    expect(card.isVisible()).toBe(true);
+    await card.get('[data-testid="intelligence-auto-max-accounts"]').setValue(7);
+    await card.get('[data-testid="intelligence-auto-max-tasks-per-account"]').setValue(3);
+    await card.get('[data-testid="intelligence-mapping-add"]').trigger('click');
+    await wrapper.get('#settings-tab-openai').trigger('click');
+    expect(wrapper.get<HTMLElement>('#settings-panel-intelligence').element.style.display).toBe('none');
+    await wrapper.find('form').trigger('submit.prevent'); await flushPromises();
+    expect(updateOpenAISettings.mock.calls[0][0]).not.toHaveProperty('openai_intelligence_detection');
+    await wrapper.get('#settings-tab-intelligence').trigger('click');
+    expect(wrapper.get('[data-testid="openai-intelligence-detection"]').element).toBe(card.element);
+    expect(card.findAll('[data-testid="intelligence-mapping-row"]')).toHaveLength(1);
+    expect(card.get<HTMLInputElement>('[data-testid="intelligence-auto-max-accounts"]').element.value).toBe('7');
+    expect(card.get<HTMLInputElement>('[data-testid="intelligence-auto-max-tasks-per-account"]').element.value).toBe('3');
+    await wrapper.find('form').trigger('submit.prevent'); await flushPromises();
+    expect(updateOpenAISettings).toHaveBeenCalledTimes(1);
+    expect(showError).toHaveBeenCalledWith('admin.settings.openaiIntelligenceDetection.invalidMappingModel');
+    wrapper.unmount();
+  });
+
+  it.each([undefined, 0, 6])("loads automatic detection limits from response value %s and saves independent edits", async value => {
+    getOpenAISettings.mockResolvedValueOnce({
+      ...baseOpenAISettingsResponse,
+      openai_intelligence_detection: { engine: 'lm-detector', enabled: true, interval_minutes: 20, history_count: 5, rules: [{ model: 'gpt-test', mode: 'observe' }], auto_max_accounts: value, auto_max_tasks_per_account: value },
+    });
+    updateOpenAISettings.mockImplementation(async payload => ({ ...payload }));
+    const wrapper = mountView();
+    await flushPromises();
+    await wrapper.get('#settings-tab-intelligence').trigger('click');
+    const accounts = () => wrapper.get<HTMLInputElement>('[data-testid="intelligence-auto-max-accounts"]');
+    const tasks = () => wrapper.get<HTMLInputElement>('[data-testid="intelligence-auto-max-tasks-per-account"]');
+    expect(accounts().element.value).toBe(String(value || 4));
+    expect(tasks().element.value).toBe(String(value || 2));
+    await accounts().setValue(8);
+    expect(tasks().element.value).toBe(String(value || 2));
+    await tasks().setValue(5);
+    await wrapper.get('#settings-tab-openai').trigger('click');
+    await wrapper.get('#settings-tab-intelligence').trigger('click');
+    expect(accounts().element.value).toBe('8');
+    expect(tasks().element.value).toBe('5');
+    await wrapper.find('form').trigger('submit.prevent'); await flushPromises();
+    expect(updateOpenAISettings).toHaveBeenCalledTimes(1);
+    expect(Object.keys(updateOpenAISettings.mock.calls[0][0])).toEqual(['openai_intelligence_detection']);
+    expect(updateOpenAISettings.mock.calls[0][0].openai_intelligence_detection).toMatchObject({ auto_max_accounts: 8, auto_max_tasks_per_account: 5 });
+    expect(accounts().element.value).toBe('8');
+    expect(tasks().element.value).toBe('5');
+    expect(updateSettings).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
+  it("rejects every invalid automatic limit draft and retains both fields after a failed save", async () => {
+    getOpenAISettings.mockResolvedValueOnce({
+      ...baseOpenAISettingsResponse,
+      openai_intelligence_detection: { engine: 'lm-detector', enabled: true, interval_minutes: 20, history_count: 5, rules: [{ model: 'gpt-test', mode: 'observe' }] },
+    });
+    updateOpenAISettings.mockRejectedValueOnce({ response: { status: 413 } });
+    const wrapper = mountView();
+    await flushPromises();
+    await wrapper.get('#settings-tab-intelligence').trigger('click');
+    for (const [id, max, message] of [['auto-max-accounts', 64, 'invalidAutoMaxAccounts'], ['auto-max-tasks-per-account', 20, 'invalidAutoMaxTasksPerAccount']] as const) {
+      const input = wrapper.get<HTMLInputElement>(`[data-testid="intelligence-${id}"]`);
+      for (const value of ['', 0, -1, 1.5, max + 1]) {
+        await input.setValue(value);
+        await wrapper.find('form').trigger('submit.prevent'); await flushPromises();
+        expect(updateOpenAISettings).not.toHaveBeenCalled();
+        expect(showError).toHaveBeenLastCalledWith(`admin.settings.openaiIntelligenceDetection.${message}`);
+        expect(input.element.value).toBe(String(value));
+      }
+      await input.setValue(max);
+    }
+    const accounts = wrapper.get<HTMLInputElement>('[data-testid="intelligence-auto-max-accounts"]');
+    const tasks = wrapper.get<HTMLInputElement>('[data-testid="intelligence-auto-max-tasks-per-account"]');
+    await wrapper.find('form').trigger('submit.prevent'); await flushPromises();
+    expect(updateOpenAISettings).toHaveBeenCalledTimes(1);
+    expect(updateOpenAISettings.mock.calls[0][0].openai_intelligence_detection).toMatchObject({ auto_max_accounts: 64, auto_max_tasks_per_account: 20 });
+    expect(showError).toHaveBeenLastCalledWith('admin.settings.openaiIntelligenceDetection.requestTooLarge');
+    expect(accounts.element.value).toBe('64');
+    expect(tasks.element.value).toBe('20');
+    updateOpenAISettings.mockImplementationOnce(async payload => ({ ...payload }));
+    await wrapper.find('form').trigger('submit.prevent'); await flushPromises();
+    expect(updateOpenAISettings).toHaveBeenCalledTimes(2);
+    expect(updateOpenAISettings.mock.calls[1][0].openai_intelligence_detection).toMatchObject({ auto_max_accounts: 64, auto_max_tasks_per_account: 20 });
+    wrapper.unmount();
+  });
+
+  it("saves degradation and linked model rules with stable source order after response refill", async () => {
+    getOpenAISettings.mockResolvedValueOnce({
+      ...baseOpenAISettingsResponse,
+      openai_intelligence_detection: { engine: 'lm-detector', enabled: true, interval_minutes: 20, history_count: 5, rules: [{ model: 'gpt-test', mode: 'observe' }], degraded_model_rules: [], linked_model_rules: [{ id: 'saved-group', request_models: ['gpt-test', 'B'], blocked_request_models: ['B', 'C'] }] },
+    });
+    updateOpenAISettings.mockImplementation(async payload => ({ ...payload }));
+    const wrapper = mountView();
+    await flushPromises();
+    await wrapper.get('#settings-tab-intelligence').trigger('click');
+    const rules = wrapper.get('[data-testid="intelligence-degraded-model-rules"]');
+    const linked = wrapper.get('[data-testid="intelligence-linked-model-rules"]');
+    expect(linked.find('[data-testid="intelligence-linked-blocked"]').exists()).toBe(false);
+    expect(linked.find('[data-testid="intelligence-rule-arrow"]').exists()).toBe(false);
+    expect(linked.getComponent(ModelTagInput).props('models')).toEqual(['gpt-test', 'B']);
+    await linked.get('[data-testid="intelligence-linked-request"] input').setValue(' C ');
+    await wrapper.find('form').trigger('submit.prevent'); await flushPromises();
+    const linkedRules = [{ id: 'saved-group', request_models: ['gpt-test', 'B', 'C'], blocked_request_models: ['gpt-test', 'B', 'C'] }];
+    expect(updateOpenAISettings.mock.calls[0][0].openai_intelligence_detection.linked_model_rules).toEqual(linkedRules);
+    expect(linked.get('[data-testid="intelligence-linked-request"]').getComponent(ModelTagInput).props('models')).toEqual(linkedRules[0].request_models);
+    expect(updateOpenAISettings.mock.calls[0][0].openai_intelligence_detection.degraded_model_rules).toEqual([]);
+    await rules.get('[data-testid="intelligence-degraded-rule-add"]').trigger('click');
+    await rules.get('[data-testid="intelligence-degraded-request"] input').setValue(' GPT-6.1-Sol-high ');
+    await rules.get('[data-testid="intelligence-degraded-target"] input').setValue(' GPT-5.6-Luna-high ');
+    await wrapper.find('form').trigger('submit.prevent'); await flushPromises();
+    const grouped = [{ request_models: ['gpt-6.1-sol'], target_models: ['gpt-5.6-luna', 'GPT-5.6-Luna-high'] }];
+    const firstPayload = updateOpenAISettings.mock.calls[1][0].openai_intelligence_detection;
+    expect(firstPayload.degraded_model_rules).toEqual(grouped);
+    expect(rules.get('[data-testid="intelligence-degraded-request"]').getComponent(ModelTagInput).props('models')).toEqual(['gpt-6.1-sol']);
+    expect(rules.get('[data-testid="intelligence-degraded-target"]').getComponent(ModelTagInput).props('models')).toEqual(grouped[0].target_models);
+    const target = rules.get('[data-testid="intelligence-degraded-target"]');
+    while (target.find('span > button').exists()) await target.get('span > button').trigger('click');
+    expect(firstPayload.degraded_model_rules).toEqual(grouped);
+    await wrapper.find('form').trigger('submit.prevent'); await flushPromises();
+    expect(updateOpenAISettings.mock.calls[2][0].openai_intelligence_detection.degraded_model_rules).toEqual([{ request_models: ['gpt-6.1-sol'], target_models: [] }]);
+    expect(rules.get('[data-testid="intelligence-degraded-target"]').find('span > button').exists()).toBe(false);
+    await rules.get('[data-testid="intelligence-degraded-rule-remove"]').trigger('click');
+    await wrapper.find('form').trigger('submit.prevent'); await flushPromises();
+    expect(updateOpenAISettings.mock.calls[3][0].openai_intelligence_detection.degraded_model_rules).toEqual([]);
+    expect(updateOpenAISettings.mock.calls[3][0].openai_intelligence_detection.linked_model_rules).toEqual(linkedRules);
+    expect(updateSettings).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
+  it("rejects oversized degradation rules after pasting without losing editable tags", async () => {
+    const models = Array.from({ length: 19 }, (_, index) => `request-${index}`);
+    const extras = ['extra-1', 'extra-2', 'extra-3'];
+    getOpenAISettings.mockResolvedValueOnce({
+      ...baseOpenAISettingsResponse,
+      openai_intelligence_detection: { engine: 'lm-detector', enabled: true, interval_minutes: 20, history_count: 5, rules: [{ model: 'gpt-test', mode: 'observe' }], degraded_model_rules: [{ request_models: [...models], target_models: [...models] }] },
+    });
+    const wrapper = mountView();
+    await flushPromises();
+    await wrapper.get('#settings-tab-intelligence').trigger('click');
+    for (const side of ['request', 'target']) await wrapper.get(`[data-testid="intelligence-degraded-${side}"] input`).trigger('paste', { clipboardData: { getData: () => extras.join(',') } });
+    await wrapper.find('form').trigger('submit.prevent'); await flushPromises();
+    expect(updateOpenAISettings).not.toHaveBeenCalled();
+    expect(showError).toHaveBeenCalledWith('admin.settings.openaiIntelligenceDetection.invalidDegradedRules');
+    for (const side of ['request', 'target']) expect(wrapper.get(`[data-testid="intelligence-degraded-${side}"]`).getComponent(ModelTagInput).props('models')).toEqual([...models, ...extras]);
+    wrapper.unmount();
+  });
+
+  it("saves condition detection and retains both trigger configurations", async () => {
+    getOpenAISettings.mockResolvedValueOnce({
+      ...baseOpenAISettingsResponse,
+      openai_intelligence_detection: { engine: 'lm-detector', enabled: true, interval_minutes: 23, history_count: 5, rules: [{ model: 'gpt-test', mode: 'observe' }] },
+    });
+    updateOpenAISettings.mockImplementation(async payload => ({ ...payload }));
+    const wrapper = mountView();
+    await flushPromises();
+    await wrapper.get('#settings-tab-intelligence').trigger('click');
+    await wrapper.get('[data-testid="intelligence-trigger-condition"]').setValue(true);
+    const card = wrapper.get('[data-testid="openai-intelligence-detection"]');
+    await card.get('[data-testid="temp-unsched-add"]').trigger('click');
+    await card.get('[data-testid="temp-unsched-on-trigger-0"]').setValue('pause');
+    await wrapper.find('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[0][0].openai_intelligence_detection).toMatchObject({ trigger_mode: 'condition', interval_minutes: 23, condition_rules: [{ error_code: 429, keywords: ['Rate limit exceeded'], duration_minutes: 30, window_minutes: 5, threshold: 10, scope: 'model', on_trigger: 'pause' }] });
+    await wrapper.get('[data-testid="intelligence-trigger-interval"]').setValue(true);
+    await wrapper.find('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[1][0].openai_intelligence_detection).toMatchObject({ trigger_mode: 'interval', interval_minutes: 23, condition_rules: [expect.objectContaining({ on_trigger: 'pause' })] });
+    expect(updateSettings).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
+  it("intelligence detection reads legacy references and saves fingerprint settings", async () => {
+    const attachment = { filename: 'question.png', mime_type: 'image/png', size: 100, sha256: 'digest', redis_key: 'image:key', availability: 'missing' };
+    getOpenAISettings.mockResolvedValueOnce({
+      ...baseOpenAISettingsResponse,
+      openai_intelligence_detection: { engine: 'lm-detector', enabled: true, interval_minutes: 20, history_count: 5, rules: [{ model: 'gpt-test', question: '', expected_answer: '2', attachments: [attachment] }] },
+    });
+    const wrapper = mountView();
+    await flushPromises();
+    await wrapper.get('#settings-tab-intelligence').trigger('click');
+    expect(wrapper.get('[data-testid="openai-intelligence-detection"]').text()).toContain('gpt-test');
+    await wrapper.get('[data-testid="intelligence-history-count"]').setValue(8);
+    await wrapper.find('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings).toHaveBeenCalledTimes(1);
+    const detection = updateOpenAISettings.mock.calls[0][0].openai_intelligence_detection;
+    expect(detection.history_count).toBe(8);
+    expect(detection.rules[0].mode).toBe('enable');
+    expect(detection.rules[0]).toEqual({ model: 'gpt-test', mode: 'enable' });
+    expect(detection.global_default_enabled).toBe(false);
+    expect(detection.bank_auto_update_enabled).toBe(false);
+    expect(attachment.availability).toBe('missing');
+    expect(updateSettings).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
+  it("intelligence model modes and disabled configuration roundtrip through saving", async () => {
+    const attachment = { filename: 'a.txt', mime_type: 'text/plain', size: 1, data_base64: 'YQ==' };
+    getOpenAISettings.mockResolvedValueOnce({
+      ...baseOpenAISettingsResponse,
+      openai_intelligence_detection: { engine: 'lm-detector', enabled: true, interval_minutes: 20, history_count: 5, rules: [{ model: 'gpt-test', mode: 'observe', question: 'Q', expected_answer: 'A', attachments: [attachment] }] },
+    });
+    updateOpenAISettings.mockImplementation(async payload => ({ ...payload }));
+    const wrapper = mountView();
+    await flushPromises();
+    await wrapper.get('#settings-tab-intelligence').trigger('click');
+    const card = wrapper.get('[data-testid="openai-intelligence-detection"]');
+    expect(card.element.compareDocumentPosition(wrapper.get('button[type="submit"]').element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    await wrapper.get('[data-testid="intelligence-mode-gpt-test"]').trigger('click');
+    await wrapper.find('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[0][0].openai_intelligence_detection.rules[0]).toEqual({ model: 'gpt-test', mode: 'enable' });
+    expect(wrapper.get('[data-testid="intelligence-mode-gpt-test"]').attributes('aria-label')).toContain('mode.enable');
+    await wrapper.get('[data-testid="intelligence-enabled"]').setValue(false);
+    await wrapper.find('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[1][0].openai_intelligence_detection).toMatchObject({ enabled: false, rules: [{ model: 'gpt-test', mode: 'enable' }] });
+    expect(wrapper.find('[data-testid="intelligence-question"]').exists()).toBe(false);
+    await wrapper.get('[data-testid="intelligence-enabled"]').setValue(true);
+    expect(wrapper.get('[data-testid="intelligence-mode-gpt-test"]').attributes('aria-label')).toContain('mode.enable');
+    expect(wrapper.find('[data-testid="intelligence-expected-model"]').exists()).toBe(false);
+    wrapper.unmount();
+  });
+
+  it("intelligence detection retains settings when the deployment rejects request size", async () => {
+    getOpenAISettings.mockResolvedValueOnce({
+      ...baseOpenAISettingsResponse,
+      openai_intelligence_detection: { engine: 'lm-detector', enabled: true, interval_minutes: 20, history_count: 5, rules: [{ model: 'gpt-test', question: '1+1?', expected_answer: '2', attachments: [] }] },
+    });
+    updateOpenAISettings.mockRejectedValueOnce({ response: { status: 413 } });
+    const wrapper = mountView();
+    await flushPromises();
+    await wrapper.get('#settings-tab-intelligence').trigger('click');
+    await wrapper.get('[data-testid="intelligence-history-count"]').setValue(7);
+    await wrapper.find('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(wrapper.get<HTMLInputElement>('[data-testid="intelligence-history-count"]').element.value).toBe('7');
+    expect(showError).toHaveBeenCalledWith('admin.settings.openaiIntelligenceDetection.requestTooLarge');
+    wrapper.unmount();
+  });
+
+  it("intelligence detection prevents saving an enabled empty rule list", async () => {
+    getOpenAISettings.mockResolvedValueOnce({
+      ...baseOpenAISettingsResponse,
+      openai_intelligence_detection: { engine: 'lm-detector', enabled: true, interval_minutes: 20, history_count: 5, rules: [] },
+    });
+    const wrapper = mountView();
+    await flushPromises();
+    await wrapper.get('#settings-tab-intelligence').trigger('click');
+    await wrapper.find('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateOpenAISettings).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
+  it("loads Excel tags in order, preserves duplicates and submits an explicit empty list after clearing", async () => {
+    getOpenAISettings.mockResolvedValueOnce({
+      ...baseOpenAISettingsResponse,
+      openai_excel_retry_intervals: [3, 1, 1],
+      openai_excel_blank_delta_threshold: 100,
+      openai_excel_blank_delta_action: "error",
+    });
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, "excel");
+    const tags = wrapper.get('[data-testid="openai-excel-retry-intervals"]');
+    expect(tags.findAll('[data-testid="retry-tag-value"]').map(tag => tag.text())).toEqual(["3", "1", "1"]);
+    const input = tags.get('[data-testid="retry-tags-input"]');
+    await input.setValue("300,1");
+    await input.trigger("keydown", { key: "Enter" });
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[0]?.[0]).toMatchObject({
+      openai_excel_retry_intervals: [3, 1, 1, 300, 1],
+      openai_excel_blank_delta_threshold: 100,
+      openai_excel_blank_delta_action: "error",
+    });
+    expect(wrapper.get<HTMLInputElement>('[data-testid="openai-excel-retry-count"]').element.value).toBe('5');
+    while (tags.find('[data-testid="retry-tag-remove"]').exists()) {
+      await tags.get('[data-testid="retry-tag-remove"]').trigger("click");
+    }
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[1]?.[0].openai_excel_retry_intervals).toEqual([]);
+    expect(wrapper.get<HTMLInputElement>('[data-testid="openai-excel-retry-count"]').element.value).toBe('0');
+    expect(updateSettings).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
+  it.each([1, 10000])("saves Excel boundary threshold %s and ten retry tags", async (threshold) => {
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await openOpenAISectionTab(wrapper, "excel");
+    const input = wrapper.get('[data-testid="openai-excel-retry-intervals"] [data-testid="retry-tags-input"]');
+    await input.setValue("1,300,1,300,1,300,1,300,1,300");
+    await input.trigger("blur");
+    await wrapper.get('[data-testid="openai-excel-blank-delta-threshold"]').setValue(threshold);
+    await wrapper.get('[data-testid="openai-excel-blank-delta-action"]').setValue("error");
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateOpenAISettings.mock.calls[0]?.[0]).toMatchObject({
+      openai_excel_retry_intervals: [1, 300, 1, 300, 1, 300, 1, 300, 1, 300],
+      openai_excel_blank_delta_threshold: threshold,
+      openai_excel_blank_delta_action: "error",
+    });
+    wrapper.unmount();
+  });
+
+  it.each([
+    { openai_excel_retry_intervals: [0] },
+    { openai_excel_retry_intervals: [301] },
+    { openai_excel_retry_intervals: [1.5] },
+    { openai_excel_retry_intervals: Array(11).fill(1) },
+    { openai_excel_retry_status_codes: [399] },
+    { openai_excel_retry_status_codes: [600] },
+    { openai_excel_retry_status_codes: [429, '503'] },
+    { openai_excel_retry_status_codes: Array.from({ length: 21 }, (_, i) => 400 + i) },
+    { openai_excel_retry_status_codes: '429' },
+    { openai_excel_retry_sse_error_codes: [' '] },
+    { openai_excel_retry_sse_error_codes: ['x'.repeat(129)] },
+    { openai_excel_retry_sse_error_codes: [429] },
+    { openai_excel_retry_sse_error_codes: Array.from({ length: 21 }, (_, i) => `code_${i}`) },
+    { openai_excel_retry_sse_error_codes: 'rate_limit_exceeded' },
+    { openai_excel_blank_delta_threshold: 0 },
+    { openai_excel_blank_delta_threshold: 10001 },
+    { openai_excel_blank_delta_threshold: 1.5 },
+    { openai_excel_blank_delta_action: "invalid" },
+  ])("rejects invalid Excel settings %j before saving", async (invalid) => {
+    getOpenAISettings.mockResolvedValueOnce({ ...baseOpenAISettingsResponse, ...invalid });
+    const wrapper = mountView();
+    await flushPromises();
+    await openOpenAITab(wrapper);
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateOpenAISettings).not.toHaveBeenCalled();
+    expect(showError).toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
+  it("loads and saves the open button visibility for each custom menu", async () => {
+    const menuItems = [
+      { id: "docs", label: "Docs", url: "https://example.com/docs", icon_svg: "", visibility: "user", sort_order: 0 },
+      { id: "help", label: "Help", url: "https://example.com/help", icon_svg: "", visibility: "user", sort_order: 1, hide_open_button: true },
+    ];
+    getSettings.mockResolvedValue({ ...baseSettingsResponse, custom_menu_items: menuItems });
+    const wrapper = mountView();
+    await flushPromises();
+
+    const toggles = wrapper.findAll<HTMLInputElement>('[data-testid="custom-menu-hide-open-button"]');
+    expect(toggles.map(toggle => toggle.element.checked)).toEqual([false, true]);
+    await toggles[0].setValue(true);
+    await toggles[1].setValue(false);
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateSettings).toHaveBeenCalledWith(expect.objectContaining({
+      custom_menu_items: [
+        { ...menuItems[0], hide_open_button: true },
+        { ...menuItems[1], hide_open_button: false },
+      ],
+    }));
+    wrapper.unmount();
+  });
+
+  it("submits the compact home page toggle", async () => {
+    const wrapper = mountView();
+    await flushPromises();
+
+    const toggle = wrapper.get('[data-testid="compact-home-toggle"]');
+    expect((toggle.element as HTMLInputElement).checked).toBe(false);
+
+    await toggle.setValue(true);
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateSettings).toHaveBeenCalledWith(
+      expect.objectContaining({ compact_home_enabled: true }),
+    );
+  });
+
+  it("renders panel rate limit card and saves settings", async () => {
+    getPanelRateLimitSettings.mockClear();
+    updatePanelRateLimitSettings.mockClear();
+    getPanelRateLimitSettings.mockResolvedValue({
+      enabled: true,
+      user_rpm: 240,
+      heavy_rpm: 60,
+      exempt_admin: true,
+      public_ip_rpm: 300,
+    });
+    updatePanelRateLimitSettings.mockImplementation(async (payload) => payload);
+
+    const wrapper = mountView();
+    await flushPromises();
+
+    expect(getPanelRateLimitSettings).toHaveBeenCalled();
+    expect(wrapper.text()).toContain("admin.settings.panelRateLimit.title");
+    expect(wrapper.text()).toContain("admin.settings.panelRateLimit.proxySafeNote");
+
+    const userRpmInput = wrapper.find('[data-testid="panel-rate-limit-user-rpm"]');
+    expect(userRpmInput.exists()).toBe(true);
+    await userRpmInput.setValue("120");
+
+    const saveButton = wrapper.find('[data-testid="panel-rate-limit-save"]');
+    expect(saveButton.exists()).toBe(true);
+    await saveButton.trigger("click");
+    await flushPromises();
+
+    expect(updatePanelRateLimitSettings).toHaveBeenCalledWith({
+      enabled: true,
+      user_rpm: 120,
+      heavy_rpm: 60,
+      exempt_admin: true,
+      public_ip_rpm: 300,
+    });
+    expect(showSuccess).toHaveBeenCalled();
+  });
+
+  it("keeps settings tab dark colors on scoped tab selectors", () => {
+    const source = readFileSync("src/views/admin/SettingsView.vue", "utf8");
+    const shellMatch = source.match(/\.settings-tabs-shell \{([\s\S]*?)\n\}/);
+    const activeMatch = source.match(/\.settings-tab-active \{([\s\S]*?)\n\}/);
+
+    expect(shellMatch?.[1]).toContain("dark:bg-dark-900/90");
+    expect(shellMatch?.[1]).toContain("dark:border-dark-700");
+    expect(activeMatch?.[1]).toContain("dark:bg-dark-800");
+    expect(activeMatch?.[1]).toContain("dark:text-primary-300");
+    expect(activeMatch?.[1]).toContain("dark:border-primary-500/40");
+    expect(activeMatch?.[1]).not.toContain("bg-white");
+    expect(source).not.toContain(":global(.dark) .settings-tab-active");
+  });
+
+  it("keeps settings tab hover colors dark-mode safe", () => {
+    const source = readFileSync("src/views/admin/SettingsView.vue", "utf8");
+    const hoverMatch = source.match(/\.settings-tab:not\(\.settings-tab-active\):hover,[\s\S]*?\.settings-tab:not\(\.settings-tab-active\):focus-visible \{([\s\S]*?)\n\}/);
+
+    expect(source).toContain(".dark .settings-tab::before");
+    expect(source).not.toContain(":global(.dark) .settings-tab::before");
+    expect(hoverMatch?.[1]).toContain("dark:bg-dark-800/80");
+    expect(hoverMatch?.[1]).not.toContain("bg-white");
+  });
+
+  it("lets settings tabs keep intrinsic widths and scroll horizontally", () => {
+    const source = readFileSync("src/views/admin/SettingsView.vue", "utf8");
+    const scrollMatch = source.match(/\.settings-tabs-scroll \{([\s\S]*?)\n\}/);
+    const desktopMatch = source.match(/@media \(min-width: 768px\) \{([\s\S]*?)\n\}/);
+    const labelMatch = source.match(/\.settings-tab-label \{([\s\S]*?)\n\}/);
+
+    expect(scrollMatch?.[1]).toContain("overflow-x-auto");
+    expect(scrollMatch?.[1]).toContain("max-w-full");
+    expect(desktopMatch?.[1]).not.toContain("flex-1");
+    expect(desktopMatch?.[1]).not.toContain("basis-0");
+    expect(desktopMatch?.[1]).not.toContain("overflow-hidden");
+    expect(labelMatch?.[1]).not.toContain("overflow-hidden");
+    expect(labelMatch?.[1]).not.toContain("text-ellipsis");
+  });
+
+  it("renders tabs shell and settings autofill suppression markers", async () => {
+    const wrapper = mountView();
+
+    await flushPromises();
+
+    const form = wrapper.get("form");
+    expect(wrapper.find(".settings-tabs-shell").exists()).toBe(true);
+    expect(
+      wrapper.find(".settings-tabs-shell .settings-tabs-scroll").exists(),
+    ).toBe(true);
+    expect(form.attributes("autocomplete")).toBe("off");
+    expect(form.attributes("data-lpignore")).toBe("true");
+    expect(form.attributes("data-1p-ignore")).toBe("true");
+    expect(form.attributes("data-form-type")).toBe("other");
+    expect(
+      wrapper.get('input[name="settings-autofill-username"]').attributes(
+        "data-autofill-decoy",
+      ),
+    ).toBe("true");
+    expect(
+      wrapper.get('input[name="settings-autofill-password"]').attributes(
+        "data-autofill-decoy",
+      ),
+    ).toBe("true");
+    expect(wrapper.get("textarea").attributes("data-lpignore")).toBe("true");
+    expect(wrapper.get("textarea").attributes("data-1p-ignore")).toBe("true");
+  });
+
+  it("places Google immediately after OpenAI in visual and keyboard navigation order", async () => {
+    expect(zhLocale.admin.settings.tabs.google).toBe('Google 配置');
+    expect(enLocale.admin.settings.tabs.google).toBe('Google Settings');
+    const wrapper = mountView();
+    await flushPromises();
+    const tabs = wrapper.findAll('.settings-tabs > [role="tab"]');
+    const openAIIndex = tabs.findIndex((tab) => tab.attributes('id') === 'settings-tab-openai');
+    expect(tabs[openAIIndex + 1]?.attributes('id')).toBe('settings-tab-google');
+    expect(getGoogleSettings).not.toHaveBeenCalled();
+    await wrapper.get('#settings-tab-openai').trigger('keydown', { key: 'ArrowRight' });
+    await flushPromises();
+    expect(wrapper.get('#settings-tab-google').attributes('aria-selected')).toBe('true');
+    expect(wrapper.get('#settings-tab-google').attributes('tabindex')).toBe('0');
+    expect(wrapper.get('[data-testid="settings-panel-google"]').isVisible()).toBe(true);
+    expect(getGoogleSettings).toHaveBeenCalledTimes(1);
+    await wrapper.get('#settings-tab-google').trigger('keydown', { key: 'ArrowLeft' });
+    expect(wrapper.get('#settings-tab-openai').attributes('aria-selected')).toBe('true');
+    wrapper.unmount();
+  });
+
+  it("saves Google through the existing dock and preserves drafts across tabs", async () => {
+    const wrapper = mountView();
+    await flushPromises();
+    await wrapper.get('#settings-tab-google').trigger('click');
+    await flushPromises();
+    await wrapper.get('[data-testid="google-free-model-ids"]').setValue('new-model, new-model\ncustom-model');
+    await wrapper.get('#settings-tab-openai').trigger('click');
+    await wrapper.get('#settings-tab-google').trigger('click');
+    expect(getGoogleSettings).toHaveBeenCalledTimes(1);
+    expect(wrapper.get<HTMLTextAreaElement>('[data-testid="google-free-model-ids"]').element.value).toBe('new-model, new-model\ncustom-model');
+    await wrapper.get('form').trigger('submit.prevent');
+    await flushPromises();
+    expect(updateGoogleSettings).toHaveBeenCalledWith({ antigravity_free_model_ids: ['new-model', 'custom-model'] });
+    expect(updateSettings).not.toHaveBeenCalled();
+    expect(updateOpenAISettings).not.toHaveBeenCalled();
+    expect(settingsFireFlyExtensionSave).not.toHaveBeenCalled();
+    expect(settingsKiroExtensionSave).not.toHaveBeenCalled();
+    expect(settingsIDEExtensionSave).not.toHaveBeenCalled();
+    expect(showSuccess).toHaveBeenCalledTimes(1);
+    wrapper.unmount();
+  });
+
+  it("disables Google dock saving during loading and failed loads until retry succeeds", async () => {
+    let rejectLoad!: (cause: Error) => void;
+    getGoogleSettings.mockReturnValueOnce(new Promise((_resolve, reject) => { rejectLoad = reject; }));
+    const wrapper = mountView();
+    await flushPromises();
+    await wrapper.get('#settings-tab-google').trigger('click');
+    await flushPromises();
+    expect(wrapper.get<HTMLButtonElement>('[data-testid="settings-save-button"]').element.disabled).toBe(true);
+    await wrapper.get('form').trigger('submit.prevent');
+    expect(updateGoogleSettings).not.toHaveBeenCalled();
+    rejectLoad(new Error('offline'));
+    await flushPromises();
+    expect(wrapper.get<HTMLButtonElement>('[data-testid="settings-save-button"]').element.disabled).toBe(true);
+    await wrapper.get('[data-testid="google-settings-retry"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.get<HTMLButtonElement>('[data-testid="settings-save-button"]').element.disabled).toBe(false);
+    wrapper.unmount();
+  });
+
+  it("uses the footer save button to delegate FireFly settings save", async () => {
+    const wrapper = mountView();
+    await flushPromises();
+
+    await openFireFlyTab(wrapper);
+    expect(wrapper.get('[data-testid="settings-firefly-extension-stub"]').exists()).toBe(true);
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(settingsFireFlyExtensionSave).toHaveBeenCalledTimes(1);
+    expect(updateSettings).not.toHaveBeenCalled();
+    expect(updateOpenAISettings).not.toHaveBeenCalled();
+    expect(settingsKiroExtensionSave).not.toHaveBeenCalled();
+    expect(settingsIDEExtensionSave).not.toHaveBeenCalled();
+  });
+
+  it("uses the footer save button to delegate Kiro settings save", async () => {
+    const wrapper = mountView();
+    await flushPromises();
+
+    await openKiroTab(wrapper);
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(settingsKiroExtensionSave).toHaveBeenCalledTimes(1);
+    expect(updateSettings).not.toHaveBeenCalled();
+    expect(updateOpenAISettings).not.toHaveBeenCalled();
+    expect(settingsFireFlyExtensionSave).not.toHaveBeenCalled();
+    expect(settingsIDEExtensionSave).not.toHaveBeenCalled();
+  });
+
+  it("uses the footer save button to delegate IDE extension settings save", async () => {
+    const wrapper = mountView();
+    await flushPromises();
+
+    await openIDEExtensionTab(wrapper);
+    expect(wrapper.get('[data-testid="settings-ide-extension-stub"]').exists()).toBe(true);
+    await wrapper.get("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(settingsIDEExtensionSave).toHaveBeenCalledTimes(1);
+    expect(updateSettings).not.toHaveBeenCalled();
+    expect(updateOpenAISettings).not.toHaveBeenCalled();
+    expect(settingsFireFlyExtensionSave).not.toHaveBeenCalled();
+    expect(settingsKiroExtensionSave).not.toHaveBeenCalled();
+  });
+
+  it("scrolls the settings tab bar horizontally with a plain mouse wheel", async () => {
+    const wrapper = mountView();
+
+    await flushPromises();
+
+    const tabScroll = wrapper.get(".settings-tabs-scroll").element as HTMLElement;
+    Object.defineProperty(tabScroll, "clientWidth", {
+      configurable: true,
+      value: 300,
+    });
+    Object.defineProperty(tabScroll, "scrollWidth", {
+      configurable: true,
+      value: 900,
+    });
+    tabScroll.scrollLeft = 0;
+
+    const event = new WheelEvent("wheel", {
+      cancelable: true,
+      deltaY: 120,
+    });
+    const preventDefault = vi.spyOn(event, "preventDefault");
+
+    tabScroll.dispatchEvent(event);
+
+    expect(tabScroll.scrollLeft).toBe(120);
+    expect(preventDefault).toHaveBeenCalledOnce();
+  });
+
+  it("shows valid passkey RP configuration and persists the sign-in toggle", async () => {
+    const wrapper = mountView();
+
+    await flushPromises();
+    await openSecurityTab(wrapper);
+
+    const settings = wrapper.get('[data-testid="passkey-settings"]');
+    const toggle = settings.get('[data-testid="passkey-toggle"]');
+    expect(toggle.attributes("disabled")).toBeUndefined();
+    expect(settings.text()).toContain("sub3.nebula-spaces.com");
+    expect(settings.text()).toContain("https://sub3.nebula-spaces.com");
+    expect(settings.text()).not.toContain("webauthn.enabled");
+
+    await toggle.setValue(false);
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateSettings).toHaveBeenCalledWith(
+      expect.objectContaining({ passkey_enabled: false }),
+    );
+  });
+
+  it("人机验证切换到腾讯天御并保存四项配置", async () => {
+    const wrapper = mountView();
+    await flushPromises();
+    await openSecurityTab(wrapper);
 
     const masterToggle = wrapper.get('[data-testid="captcha-enabled-toggle"]');
     await masterToggle.setValue(true);
@@ -4186,17 +6222,6 @@ describe("admin SettingsView payment visible method controls", () => {
         }),
       }),
     );
-  });
-
-  it("submits Claude OAuth system prompt injection gateway settings", async () => {
-    const blocks = `[{"type":"text","text":"custom block","cache_control":true}]`;
-    getSettings.mockResolvedValueOnce({
-      ...baseSettingsResponse,
-      enable_claude_oauth_system_prompt_injection: false,
-      claude_oauth_system_prompt_blocks: blocks,
-    });
-
-    const wrapper = mountView();
 
     await wrapper
       .get('[data-testid="openai-chat-image-object-storage-proxy-none"]')
