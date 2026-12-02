@@ -60,6 +60,9 @@ func (s *bmUpdateRepoStub) Get(ctx context.Context, key string) (*Setting, error
 
 func (s *bmUpdateRepoStub) GetValue(ctx context.Context, key string) (string, error) {
 	if s.getValueFn == nil {
+		if key == SettingKeyOpenAIIntelligenceDetection || key == intelligenceEngineSettingsKey(IntelligenceEngineLMDetector) {
+			return "", ErrSettingNotFound
+		}
 		panic("unexpected GetValue call")
 	}
 	return s.getValueFn(ctx, key)
@@ -184,10 +187,12 @@ func TestUpdateSettings_InvalidatesBackendModeCache(t *testing.T) {
 		expiresAt: time.Now().Add(backendModeCacheTTL).UnixNano(),
 	})
 
+	var policyKeys []string
 	repo := &bmUpdateRepoStub{
 		getValueFn: func(ctx context.Context, key string) (string, error) {
-			require.Equal(t, SettingKeyBackendModeEnabled, key)
-			return "true", nil
+			policyKeys = append(policyKeys, key)
+			require.Contains(t, []string{SettingKeyOpenAIIntelligenceDetection, intelligenceEngineSettingsKey(IntelligenceEngineLMDetector)}, key)
+			return "", ErrSettingNotFound
 		},
 	}
 	svc := NewSettingService(repo, &config.Config{})
@@ -196,6 +201,8 @@ func TestUpdateSettings_InvalidatesBackendModeCache(t *testing.T) {
 		BackendModeEnabled: false,
 	})
 	require.NoError(t, err)
+	require.Contains(t, policyKeys, SettingKeyOpenAIIntelligenceDetection)
+	require.Contains(t, policyKeys, intelligenceEngineSettingsKey(IntelligenceEngineLMDetector))
 	require.Equal(t, "false", repo.updates[SettingKeyBackendModeEnabled])
 	require.False(t, svc.IsBackendModeEnabled(context.Background()))
 }

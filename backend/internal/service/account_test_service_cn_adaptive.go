@@ -3,6 +3,7 @@ package service
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/proberequest"
 	"github.com/gin-gonic/gin"
 )
 
@@ -36,6 +38,9 @@ func (s *AccountTestService) testCNProviderAdaptiveConnection(c *gin.Context, ac
 	}
 	if requestedModelID == "" {
 		requestedModelID = openai.DefaultTestModel
+	}
+	if proberequest.Enabled(c.Request.Context()) {
+		return s.testCNProviderDetectionConnection(c, account, requestedModelID, prompt, opts...)
 	}
 	testModelID := account.GetMappedModel(requestedModelID)
 
@@ -69,7 +74,72 @@ func (s *AccountTestService) testCNProviderAdaptiveConnection(c *gin.Context, ac
 	return nil
 }
 
-func (s *AccountTestService) testCNProviderAdaptiveAnthropicConnection(c *gin.Context, account *Account, testModelID string, authToken string) error {
+// Detection needs one completion, with compatibility fallback sharing the
+// sample's physical budget. HTTP status retries remain with the sampler.
+func (s *AccountTestService) testCNProviderDetectionConnection(c *gin.Context, account *Account, requestedModelID, prompt string, opts ...AccountTestOptions) error {
+	ctx := c.Request.Context()
+	budget := proberequest.FromContext(ctx)
+	testModelID := account.GetMappedModel(requestedModelID)
+	authToken := strings.TrimSpace(account.GetOpenAIProtocolAPIKey())
+	if authToken == "" {
+		return s.sendErrorAndEnd(c, "No API key available")
+	}
+	var attempts []func() error
+	if account.providerSupportsProtocol(APIProtocolChatCompletions) {
+		attempts = append(attempts, func() error {
+			return s.testCNProviderChatCompletionsConnection(c, account, requestedModelID, prompt, opts...)
+		})
+	}
+	if account.SupportsNativeCNResponses() {
+		attempts = append(attempts, func() error {
+			return s.testCNProviderAdaptiveResponsesConnection(c, account, testModelID, authToken, opts...)
+		})
+	}
+	if account.providerSupportsProtocol(APIProtocolAnthropic) {
+		attempts = append(attempts, func() error {
+			if err := s.testCNProviderAdaptiveAnthropicConnection(c, account, testModelID, authToken, opts...); err != nil {
+				return err
+			}
+			s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
+			return nil
+		})
+	}
+	if len(attempts) == 0 {
+		return s.sendErrorAndEnd(c, "No supported native detection endpoint")
+	}
+	consume, _ := ctx.Value(intelligenceTextEventKey{}).(func(TestEvent))
+	for index, attempt := range attempts {
+		// Hold a rejected endpoint's terminal events until fallback is decided.
+		// Accepted content still reaches the sampler immediately for early stop.
+		var pending []TestEvent
+		request := c.Request
+		c.Request = request.WithContext(context.WithValue(ctx, intelligenceTextEventKey{}, func(event TestEvent) {
+			if consume != nil && event.Type != "error" && event.Type != "test_complete" {
+				consume(event)
+			} else {
+				pending = append(pending, event)
+			}
+		}))
+		err := attempt()
+		c.Request = request
+		status, _ := budget.LastResponse()
+		compatibilityFailure := status == http.StatusNotFound || status == http.StatusMethodNotAllowed || status == http.StatusUnsupportedMediaType
+		if err != nil && compatibilityFailure && ctx.Err() == nil && budget.Remaining() > 0 && index+1 < len(attempts) {
+			continue
+		}
+		for _, event := range pending {
+			if consume != nil {
+				consume(event)
+			} else {
+				s.sendEvent(c, event)
+			}
+		}
+		return err
+	}
+	return nil
+}
+
+func (s *AccountTestService) testCNProviderAdaptiveAnthropicConnection(c *gin.Context, account *Account, testModelID string, authToken string, opts ...AccountTestOptions) error {
 	ctx := c.Request.Context()
 	baseURL, err := s.validateUpstreamBaseURL(account.GetCNProtocolBaseURL(APIProtocolAnthropic))
 	if err != nil {

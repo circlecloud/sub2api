@@ -18,6 +18,12 @@ type TempUnschedState struct {
 	TriggerWindowMinutes int    `json:"trigger_window_minutes,omitempty"` // 计数窗口（分钟）
 	Scope                string `json:"scope,omitempty"`                  // 隔离粒度：account / model
 	Model                string `json:"model,omitempty"`                  // 模型级时被冷却的模型键
+	SampleModel          string `json:"sample_model,omitempty"`
+	RequestModel         string `json:"request_model,omitempty"`
+	LinkedGroupID        string `json:"linked_group_id,omitempty"`
+	TaskID               string `json:"task_id,omitempty"`
+	Phase                string `json:"phase,omitempty"`
+	Source               string `json:"source,omitempty"` // 内部策略来源，不属于规则配置
 }
 
 // TempUnschedCache 临时不可调度缓存接口

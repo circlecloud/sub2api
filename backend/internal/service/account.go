@@ -229,7 +229,8 @@ func (a *Account) IsSchedulableAt(now time.Time) bool {
 			return false
 		}
 	}
-	if a.TempUnschedulableUntil != nil && now.Before(*a.TempUnschedulableUntil) {
+	if a.TempUnschedulableUntil != nil && now.Before(*a.TempUnschedulableUntil) &&
+		(!a.IgnoresOpenAITransientSchedulingState() || isIntelligenceConditionReason(a.TempUnschedulableReason)) {
 		return false
 	}
 	if a.SupportsAccountQuota() && a.IsQuotaExceeded() {

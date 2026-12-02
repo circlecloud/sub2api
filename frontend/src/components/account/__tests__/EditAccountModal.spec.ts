@@ -493,6 +493,7 @@ describe('EditAccountModal', () => {
     await wrapper.setProps({ show: true })
     await flushPromises()
     expect(load.mock.calls).toEqual([[{ force: true }], [{ force: true }]])
+    expect(getAvailableModelsMock.mock.calls).toEqual([[3, { refresh: true }], [3], [3, { refresh: true }], [3]])
     await wrapper.get('[data-testid="antigravity-mode-mapping"]').trigger('click')
     expect(wrapper.findAll('button').some(button => button.text() === '+ reopened-tier')).toBe(true)
     wrapper.unmount()
@@ -723,6 +724,99 @@ describe('EditAccountModal', () => {
     expect(wrapper.getComponent(ModelWhitelistSelectorStub).props('modelMappings')).toEqual([
       { from: 'gpt-latest', to: 'deepseek-chat' }
     ])
+  })
+
+  it.each(['anthropic', 'gemini', 'antigravity', 'grok', 'kiro', 'deepseek'])('saves detection policy for %s accounts', async platform => {
+    const account = { ...buildAccount(), platform, type: 'apikey', extra: { keep_me: true } }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    await flushPromises()
+    wrapper.getComponent('[data-testid="intelligence-account-mode"]').vm.$emit('update:modelValue', 'disabled')
+    await flushPromises()
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent'); await flushPromises()
+    expect(updateAccountMock.mock.calls[0][1].extra.intelligence_detection_lm_detector_config).toEqual({ mode: 'disabled' })
+    expect(updateAccountMock.mock.calls[0][1].extra.keep_me).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('edits the selected lm-detector policy while preserving unrelated account configuration', async () => {
+    const key = 'intelligence_detection_lm_detector_config'
+    const other = 'unrelated_config'
+    const account = { ...buildAccount(), extra: { [key]: { mode: 'enabled', rules: [{ model: 'selected-model', mode: 'observe' }] }, [other]: { mode: 'enabled', rules: [{ model: 'other-model', mode: 'disabled' }] }, keep_me: true } }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    try {
+      await flushPromises()
+      wrapper.getComponent('[data-testid="intelligence-account-mode"]').vm.$emit('update:modelValue', 'disabled')
+      await flushPromises()
+      await wrapper.get('form#edit-account-form').trigger('submit.prevent'); await flushPromises()
+      expect(updateAccountMock.mock.calls[0][1].extra[key]).toEqual({ mode: 'disabled', rules: [{ model: 'selected-model', mode: 'observe' }] })
+      expect(updateAccountMock.mock.calls[0][1].extra[other]).toEqual(account.extra[other])
+      expect(updateAccountMock.mock.calls[0][1].extra.keep_me).toBe(true)
+      expect(account.extra[key].mode).toBe('enabled')
+    } finally { wrapper.unmount() }
+  })
+
+  it.each(['inherit', 'enabled', 'disabled'])('saves fingerprint mode %s with its rule policy while preserving other extra', async mode => {
+    const account = { ...buildAccount(), type: 'oauth', extra: { intelligence_detection_lm_detector_config: { mode: 'inherit', activation_revision: 'server-revision' }, keep_me: true } }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    await flushPromises()
+    wrapper.getComponent('[data-testid="intelligence-account-mode"]').vm.$emit('update:modelValue', mode)
+    await flushPromises()
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent'); await flushPromises()
+    expect(updateAccountMock.mock.calls[0][1].extra.intelligence_detection_lm_detector_config).toEqual({ mode, ...(mode === 'inherit' ? { rules: null } : mode === 'enabled' ? { rules: [{ model: 'global', mode: 'observe' }] } : {}) })
+    expect(updateAccountMock.mock.calls[0][1].extra.keep_me).toBe(true)
+    expect(account.extra.intelligence_detection_lm_detector_config.activation_revision).toBe('server-revision')
+    wrapper.unmount()
+  })
+
+  it.each(['saved', 'inherit', 'disabled'])('saves configured detection rules with account mode action: %s', async action => {
+    const rules = [{ model: 'custom', mode: 'disabled' }, { model: 'second', mode: 'observe' }]
+    const account = { ...buildAccount(), type: 'oauth', extra: { intelligence_detection_lm_detector_config: { mode: 'enabled', rules, activation_revision: 'server' } } }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account); await flushPromises()
+    expect(wrapper.get('[data-testid="intelligence-model-tags"]').text()).toContain('custom')
+    expect(wrapper.get('[data-testid="intelligence-model-tags"]').text()).toContain('second')
+    expect(getAvailableModelsMock).toHaveBeenCalledWith(account.id)
+    expect(wrapper.find('[data-testid="intelligence-model-source"]').exists()).toBe(false)
+    if (action !== 'saved') wrapper.getComponent('[data-testid="intelligence-account-mode"]').vm.$emit('update:modelValue', action)
+    await flushPromises()
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent'); await flushPromises()
+    expect(updateAccountMock.mock.calls[0][1].extra.intelligence_detection_lm_detector_config).toEqual(action === 'inherit' ? { mode: 'inherit', rules: null } : { mode: action === 'saved' ? 'enabled' : action, rules })
+    expect(account.extra.intelligence_detection_lm_detector_config.rules).toEqual(rules)
+    wrapper.unmount()
+  })
+
+  it.each(['inherit', 'enabled', 'disabled'].flatMap(mode => ['global', undefined].map(quota_dimension => ({ mode, quota_dimension }))))('saves Excel fingerprint mode $mode on the child with quota $quota_dimension', async ({ mode, quota_dimension }) => {
+    const inheritedExtra = {
+      intelligence_detection_lm_detector_config: { mode: 'enabled', activation_revision: 'server-revision' },
+      openai_passthrough: true,
+      quota_limit: 100
+    }
+    const originalExtra = structuredClone(inheritedExtra)
+    const account = { ...buildOpenAISparkShadowAccount(), upstream_protocol: 'excel', quota_dimension, extra: inheritedExtra }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    await flushPromises()
+    const field = wrapper.getComponent('[data-testid="intelligence-account-mode"]')
+    expect(field.props('modelValue')).toBe('enabled')
+    field.vm.$emit('update:modelValue', mode)
+    await flushPromises()
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    expect(account.id).not.toBe(account.parent_account_id)
+    expect(updateAccountMock.mock.calls[0][0]).toBe(account.id)
+    expect(updateAccountMock.mock.calls[0][1].extra).toEqual({ openai_image_size_tiers: [], intelligence_detection_lm_detector_config: { mode, ...(mode === 'inherit' ? { rules: null } : mode === 'enabled' ? { rules: [{ model: 'global', mode: 'observe' }] } : {}) } })
+    expect(account.extra).toEqual(originalExtra)
+    expect(account.extra.intelligence_detection_lm_detector_config.activation_revision).toBe('server-revision')
+    wrapper.unmount()
   })
 
 

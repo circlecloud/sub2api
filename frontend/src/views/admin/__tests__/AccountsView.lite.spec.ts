@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { DOMWrapper, flushPromises, mount } from '@vue/test-utils'
-import { defineComponent } from 'vue'
+import { defineComponent, ref } from 'vue'
 
 import AccountsView from '../AccountsView.vue'
 
@@ -18,6 +18,7 @@ vi.mock('@/api/admin/settings', async () => ({ ...await vi.importActual('@/api/a
 import AccountCapacityCell from '@/components/account/AccountCapacityCell.vue'
 import Pagination from '@/components/common/Pagination.vue'
 import AccountActionMenu from '@/components/admin/account/AccountActionMenu.vue'
+import type { Account, IntelligenceModelStatus, IntelligenceStatus } from '@/types'
 
 const {
   listAccounts,
@@ -81,7 +82,7 @@ vi.mock('@/stores/auth', () => ({
 
 vi.mock('vue-i18n', async () => {
   const actual = await vi.importActual<typeof import('vue-i18n')>('vue-i18n')
-  return { ...actual, useI18n: () => ({ t: (key: string) => key }) }
+  return { ...actual, useI18n: () => ({ t: (key: string) => key, locale: ref('en') }) }
 })
 
 const DataTableStub = defineComponent({
@@ -191,6 +192,18 @@ const fullAccount = {
   credentials: { api_key: 'redacted' },
   extra: { detail_only: true }
 }
+
+const intelligenceModel = (patch: Partial<IntelligenceModelStatus> = {}): IntelligenceModelStatus => ({
+  model: 'upstream-a', request_model: 'alias',
+  blocked: true, cooldown_reason: 'intelligence_degraded', cooldown_until: '2099-01-01T00:00:00Z', history: [], ...patch,
+})
+const intelligenceStatus = (models = [intelligenceModel()]): IntelligenceStatus => ({
+  engine: 'lm-detector', enabled: true, applicable: true, global_enabled: true, mode: 'enable', history_count: 5, models,
+})
+const intelligenceRow = (): Account => ({
+  ...listRow, updated_at: '2026-11-01T00:00:00Z', current_concurrency: 0,
+  proxy_pool_assignment: null, intelligence_status: intelligenceStatus(),
+}) as Account
 
 describe('admin AccountsView lite account list', () => {
   beforeEach(() => {
@@ -602,6 +615,153 @@ describe('admin AccountsView lite account list', () => {
         expect(rpm()).toBe(String(current_rpm))
         expect(cell.element).toBe(element)
       }
+    } finally { wrapper.unmount() }
+  })
+
+  it.each([
+    { field: 'blocked', patch: { blocked: false }, recoverable: false },
+    { field: 'cooldown_reason', patch: { cooldown_reason: undefined }, recoverable: false },
+    { field: 'cooldown_until', patch: { cooldown_until: '2099-01-02T00:00:00Z' }, recoverable: true },
+    { field: 'request_model', patch: { request_model: 'new-alias' }, recoverable: true },
+    { field: 'upstream_model', patch: { model: 'upstream-b' }, recoverable: true },
+    { field: 'require_compact', patch: { require_compact: true }, recoverable: true },
+  ] satisfies Array<{ field: string; patch: Partial<IntelligenceModelStatus>; recoverable: boolean }>)('applies same-updated_at intelligence $field changes to rows and their recovery menu', async ({ patch, recoverable }) => {
+    vi.useFakeTimers()
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    localStorage.setItem('account-auto-refresh', JSON.stringify({ enabled: true, interval_seconds: 5 }))
+    const row = intelligenceRow()
+    const nextModel = intelligenceModel(patch)
+    listAccounts.mockResolvedValue({ items: [row], total: 1 })
+    const wrapper = mountView(false)
+    try {
+      await flushPromises()
+      const cell = wrapper.getComponent(AccountCapacityCell)
+      const previous = cell.props('account')
+      const element = cell.element
+      listWithEtag.mockResolvedValue({ notModified: false, data: { items: [{ ...row, intelligence_status: intelligenceStatus([nextModel]) }], total: 1 } })
+      await vi.advanceTimersByTimeAsync(6000)
+      await flushPromises()
+      expect(cell.props('account')).not.toBe(previous)
+      expect(cell.props('account').updated_at).toBe(previous.updated_at)
+      expect(cell.props('account').intelligence_status?.models[0]).toEqual(nextModel)
+      expect(cell.element).toBe(element)
+      await wrapper.findAll('button').find(button => button.text() === 'common.more')!.trigger('click')
+      const menu = wrapper.getComponent(AccountActionMenu)
+      expect(menu.props('account')).toBe(cell.props('account'))
+      expect(document.body.querySelector('.action-menu-content')?.textContent?.includes('admin.accounts.recoverState')).toBe(recoverable)
+    } finally { wrapper.unmount() }
+  })
+
+  it('reflects revoked and restored intelligence snapshots without an account timestamp change', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    localStorage.setItem('account-auto-refresh', JSON.stringify({ enabled: true, interval_seconds: 5 }))
+    const row = intelligenceRow()
+    listAccounts.mockResolvedValue({ items: [row], total: 1 })
+    const wrapper = mountView(false)
+    try {
+      await flushPromises()
+      const cell = wrapper.getComponent(AccountCapacityCell)
+      for (const state of [
+        { status: undefined, recoverable: false },
+        { status: intelligenceStatus(), recoverable: true },
+        { status: intelligenceStatus([intelligenceModel({ blocked: false, cooldown_reason: undefined, cooldown_until: undefined })]), recoverable: false },
+        { status: intelligenceStatus(), recoverable: true },
+      ]) {
+        listWithEtag.mockResolvedValue({ notModified: false, data: { items: [{ ...row, intelligence_status: state.status }], total: 1 } })
+        await vi.advanceTimersByTimeAsync(6000)
+        await flushPromises()
+        expect(cell.props('account').updated_at).toBe(row.updated_at)
+        expect(cell.props('account').intelligence_status).toEqual(state.status)
+        await wrapper.findAll('button').find(button => button.text() === 'common.more')!.trigger('click')
+        expect(document.body.querySelector('.action-menu-content')?.textContent?.includes('admin.accounts.recoverState')).toBe(state.recoverable)
+        wrapper.getComponent(AccountActionMenu).vm.$emit('close')
+        await flushPromises()
+      }
+    } finally { wrapper.unmount() }
+  })
+
+  it('retains the row for history-only updates and equivalent model ordering', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    localStorage.setItem('account-auto-refresh', JSON.stringify({ enabled: true, interval_seconds: 5 }))
+    const row = { ...intelligenceRow(), intelligence_status: intelligenceStatus([intelligenceModel(), intelligenceModel({ model: 'upstream-b' })]) }
+    listAccounts.mockResolvedValue({ items: [row], total: 1 })
+    const wrapper = mountView()
+    try {
+      await flushPromises()
+      const cell = wrapper.getComponent(AccountCapacityCell)
+      const previous = cell.props('account')
+      const history: IntelligenceModelStatus['history'] = [{ engine: 'lm-detector', checked_at: '2026-11-02T00:00:00Z', request_model: 'alias', round_id: "round", upstream_model: "upstream", policy: { applied: false }, source: {}, execution: {  completed_samples: 3, total_samples: 3, requests: 3, status: 'completed' }, analysis: { status: "scored", calibrated: true, valid_samples: 3, probability: null }, comparison: { status: 'mismatch' } }]
+      const models = row.intelligence_status.models.map(model => ({ ...model, history }))
+      for (const nextModels of [models, [...models].reverse()]) {
+        listWithEtag.mockResolvedValue({ notModified: false, data: { items: [{ ...row, intelligence_status: intelligenceStatus(nextModels) }], total: 1 } })
+        await vi.advanceTimersByTimeAsync(6000)
+        await flushPromises()
+        expect(cell.props('account')).toBe(previous)
+        expect(cell.props('account').intelligence_status?.models[0]?.history).toEqual([])
+      }
+    } finally { wrapper.unmount() }
+  })
+
+  it('updates an already-open recovery menu when an in-flight automatic refresh revokes blocking', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    localStorage.setItem('account-auto-refresh', JSON.stringify({ enabled: true, interval_seconds: 5 }))
+    const row = intelligenceRow()
+    listAccounts.mockResolvedValue({ items: [row], total: 1 })
+    let finishList!: (value: unknown) => void
+    listWithEtag.mockImplementationOnce(() => new Promise(resolve => { finishList = resolve }))
+    const wrapper = mountView(false)
+    try {
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(6000)
+      expect(listWithEtag).toHaveBeenCalledTimes(1)
+      await wrapper.findAll('button').find(button => button.text() === 'common.more')!.trigger('click')
+      const menu = wrapper.getComponent(AccountActionMenu)
+      expect(document.body.querySelector('.action-menu-content')?.textContent).toContain('admin.accounts.recoverState')
+      finishList({ notModified: false, data: { items: [{ ...row, intelligence_status: intelligenceStatus([intelligenceModel({ blocked: false, cooldown_reason: undefined, cooldown_until: undefined })]) }], total: 1 } })
+      await flushPromises()
+      expect(menu.props('show')).toBe(true)
+      expect(menu.props('account')?.intelligence_status?.models[0]?.blocked).toBe(false)
+      expect(document.body.querySelector('.action-menu-content')?.textContent).not.toContain('admin.accounts.recoverState')
+    } finally { wrapper.unmount() }
+  })
+
+  it('synchronizes terminal intelligence state only to the currently-open same-account menu', async () => {
+    const row = intelligenceRow()
+    const unblocked = intelligenceStatus([intelligenceModel({ blocked: false, cooldown_reason: undefined, cooldown_until: undefined })])
+    const sibling = { ...row, id: 43, name: 'sibling', intelligence_status: unblocked }
+    listAccounts.mockResolvedValue({ items: [row, sibling], total: 2 })
+    const wrapper = mountView(false)
+    try {
+      await flushPromises()
+      const [cell] = wrapper.findAllComponents(AccountCapacityCell)
+      const scope = cell!.props('snapshotScope')
+      const previous = cell!.props('account').intelligence_status
+      await wrapper.findAll('button').filter(button => button.text() === 'common.more')[0]!.trigger('click')
+      const menu = wrapper.getComponent(AccountActionMenu)
+      expect(document.body.querySelector('.action-menu-content')?.textContent).toContain('admin.accounts.recoverState')
+      cell!.vm.$emit('intelligence-terminal', row.id, { ...row, intelligence_status: unblocked }, scope, previous)
+      await flushPromises()
+      expect(menu.props('account')?.intelligence_status?.models[0]?.blocked).toBe(false)
+      expect(document.body.querySelector('.action-menu-content')?.textContent).not.toContain('admin.accounts.recoverState')
+      const current = cell!.props('account').intelligence_status
+      cell!.vm.$emit('intelligence-terminal', row.id, row, scope, previous)
+      cell!.vm.$emit('intelligence-terminal', row.id, row, (scope || 0) + 1, current)
+      await flushPromises()
+      expect(menu.props('account')?.intelligence_status?.models[0]?.blocked).toBe(false)
+      menu.vm.$emit('close')
+      await flushPromises()
+      await wrapper.findAll('button').filter(button => button.text() === 'common.more')[1]!.trigger('click')
+      const selectedSibling = menu.props('account')
+      cell!.vm.$emit('intelligence-terminal', row.id, row, scope, current)
+      await flushPromises()
+      expect(cell!.props('account').intelligence_status?.models[0]?.blocked).toBe(true)
+      expect(menu.props('show')).toBe(true)
+      expect(menu.props('account')).toBe(selectedSibling)
+      expect(menu.props('account')?.id).toBe(sibling.id)
+      expect(document.body.querySelector('.action-menu-content')?.textContent).not.toContain('admin.accounts.recoverState')
     } finally { wrapper.unmount() }
   })
 

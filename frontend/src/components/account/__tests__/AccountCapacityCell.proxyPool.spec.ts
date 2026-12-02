@@ -8,7 +8,9 @@ vi.mock('@/stores/app', () => ({ useAppStore: () => toast }))
 vi.mock('@/api/admin/accounts', () => ({ default: {}, getById: vi.fn(), testIntelligence: vi.fn(), getCapacity: vi.fn() }))
 import AccountCapacityCell from '../AccountCapacityCell.vue'
 import CapacityBadge from '../CapacityBadge.vue'
+import AccountIntelligenceStatus from '../AccountIntelligenceStatus.vue'
 import HelpTooltip from '@/components/common/HelpTooltip.vue'
+import type { Account, IntelligenceTaskSnapshot, ProxyPoolConcurrencySlot } from '@/types'
 
 vi.mock('vue-i18n', async () => {
   const actual = await vi.importActual<typeof import('vue-i18n')>('vue-i18n')
@@ -64,8 +66,201 @@ const account = (slots: ProxyPoolConcurrencySlot[], effectiveConcurrency = 10): 
   }
 })
 
+describe('capacity intelligence eligibility', () => {
+  it.each<[string, Partial<Account>, boolean]>([
+    ['OAuth', { type: 'oauth' }, true],
+    ['API key', { type: 'apikey' }, true],
+    ['Web parent', { type: 'web' }, true],
+    ['Excel shadow', { type: 'oauth', parent_account_id: 2, upstream_protocol: 'excel', quota_dimension: 'global' }, true],
+    ['Excel shadow sharing Web credentials', { type: 'oauth', parent_account_id: 2, upstream_protocol: 'excel', credentials: { session_token: 'shared-web-session' } }, true],
+    ['Spark shadow', { parent_account_id: 2, upstream_protocol: 'default', quota_dimension: 'spark' }, true],
+    ['other shadow', { parent_account_id: 2, upstream_protocol: 'default' }, true],
+    ['Web child', { type: 'web', parent_account_id: 2, upstream_protocol: 'excel' }, true],
+    ['setup token', { type: 'setup-token' }, true],
+    ['Grok OAuth', { platform: 'grok', type: 'oauth' }, true],
+    ['Grok Excel identity', { platform: 'grok', parent_account_id: 2, upstream_protocol: 'excel' }, true],
+    ['Anthropic API key', { platform: 'anthropic', type: 'apikey' }, true],
+    ['Gemini API key', { platform: 'gemini', type: 'apikey' }, true],
+    ['Antigravity OAuth', { platform: 'antigravity', type: 'oauth' }, true],
+    ['Kiro API key', { platform: 'kiro', type: 'apikey' }, true],
+    ['DeepSeek API key', { platform: 'deepseek', type: 'apikey' }, true]
+  ])('%s visibility and refresh follow the same eligibility', async (_label, identity, eligible) => {
+    const value: Account = { ...account([]), ...identity, intelligence_status: { engine: 'lm-detector',
+      enabled: true, applicable: true, history_count: 5,
+      models: [{ model: 'routed', request_model: 'requested',   blocked: false, history: [] }]
+    } }
+    vi.mocked(getById).mockClear().mockResolvedValue(value)
+    vi.mocked(getCapacity).mockResolvedValue({ account_id: value.id, current_concurrency: 0 })
+    const wrapper = mount(AccountCapacityCell, { props: { account: value }, global: { stubs: { teleport: true } } })
+    expect(wrapper.find('[data-testid="intelligence-model-name"]').exists()).toBe(eligible)
+    await wrapper.get('[data-testid="capacity-refresh"]').trigger('click')
+    await flushPromises()
+    expect(getById).toHaveBeenCalledTimes(eligible ? 1 : 0)
+    expect(wrapper.emitted('merge-intelligence')?.length ?? 0).toBe(eligible ? 1 : 0)
+    expect(testIntelligence).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
 
+  it('removes the intelligence row when every model loses support and restores it when support returns', async () => {
+    const value = account([])
+    value.intelligence_status = { engine: 'lm-detector', enabled: true, applicable: true, history_count: 5,
+      models: [{ model: 'routed', request_model: 'requested', blocked: false, history: [{
+        engine: 'lm-detector', round_id: 'round', checked_at: '2026-01-01T00:00:00Z',
+        execution: { status: 'completed', completed_samples: 3, total_samples: 3, requests: 3 },
+        analysis: { status: 'scored', calibrated: true, valid_samples: 3, probability: null },
+        comparison: { status: 'match' }, policy: { applied: false }, source: {},
+      }] }],
+    }
+    const wrapper = mount(AccountCapacityCell, { props: { account: value }, global: { stubs: { teleport: true } } })
+    try {
+      expect(wrapper.find('[data-testid="intelligence-status-lm-detector"]').exists()).toBe(true)
+      await wrapper.setProps({ account: { ...value, intelligence_status: { ...value.intelligence_status, models: value.intelligence_status.models.map(model => ({ ...model, paused_reason: 'unsupported_model', task_id: 'accepted-task' })) } } })
+      expect(wrapper.find('[data-testid="intelligence-status-lm-detector"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="intelligence-model-tag"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="account-concurrency-row"]').exists()).toBe(true)
+      await wrapper.setProps({ account: value })
+      expect(wrapper.get('[data-testid="intelligence-result-lm-detector"]').text()).toBe('✓')
+    } finally { wrapper.unmount() }
+  })
+})
 
+describe('intelligence event forwarding', () => {
+  it('forwards the exact terminal snapshot when opening an unsaved round', async () => {
+    const value = account([])
+    value.intelligence_status = { engine: 'lm-detector', enabled: true, applicable: true, history_count: 5, models: [{ model: 'routed', request_model: 'requested', blocked: false, history: [] }] }
+    const initial: IntelligenceTaskSnapshot = { engine: 'lm-detector', account_id: value.id, task_id: 'unsaved-task', version: 2, request_model: 'requested', upstream_model: 'routed', expected_model_id: 'requested', mode: 'observe', total: 3, source: 'manual', status: 'failed', samples: [], saved: false, reason: 'storage_error', started_at: '', updated_at: '' }
+    const wrapper = mount(AccountCapacityCell, { props: { account: value }, global: { stubs: { teleport: true } } })
+    wrapper.getComponent(AccountIntelligenceStatus).vm.$emit('open-test', 'requested', undefined, 'routed', initial)
+    await flushPromises()
+    expect(wrapper.emitted('test-intelligence')).toEqual([[value, 'requested', undefined, 'routed', initial]])
+    expect(wrapper.emitted('test-intelligence')?.[0]?.[4]).toBe(initial)
+    expect(testIntelligence).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('forwards account and request model without starting a request', async () => {
+    const value = account([])
+    value.intelligence_status = { engine: 'lm-detector', enabled: true, applicable: true, history_count: 5, models: [{ model: 'routed', request_model: 'requested',   blocked: false, history: [] }] }
+    const wrapper = mount(AccountCapacityCell, { attachTo: document.body, props: { account: value }, global: { stubs: { teleport: true } } })
+    await wrapper.get('[data-testid="intelligence-model-name"]').trigger('click')
+    expect(wrapper.emitted('test-intelligence')).toBeUndefined()
+    await wrapper.get('[data-testid="intelligence-view-details"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.emitted('test-intelligence')).toEqual([[value, 'requested', undefined, 'routed']])
+    const round = { engine: 'lm-detector',  checked_at: '2026-01-01T00:00:00Z', request_model: 'requested', round_id: "round", upstream_model: "upstream", policy: { applied: false }, source: {}, execution: { status: "completed", completed_samples: 3, total_samples: 3, requests: 3 }, analysis: { status: "scored", calibrated: true, valid_samples: 3, probability: null }, comparison: { status: "match" } }
+    const updated = { ...value, intelligence_status: { ...value.intelligence_status, models: value.intelligence_status.models.map(model => ({ ...model, history: [round] })) } }
+    await wrapper.setProps({ account: updated })
+    await wrapper.get('[data-testid="intelligence-result-lm-detector"]').trigger('click')
+    expect(wrapper.emitted('test-intelligence')).toHaveLength(1)
+    await wrapper.get('[data-testid="intelligence-tip"]').get('[data-testid="intelligence-view-details"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.emitted('test-intelligence')?.[1]).toEqual([updated, 'requested', round, 'upstream'])
+    wrapper.unmount()
+  })
+})
+
+describe('capacity refresh intelligence snapshots', () => {
+  const value = (): Account => ({ ...account([]), intelligence_status: { engine: 'lm-detector',
+    enabled: true, applicable: true, history_count: 5,
+    models: [{ model: 'requested',   blocked: false, history: [] }],
+  } })
+  beforeEach(() => { vi.mocked(getById).mockReset(); toast.showError.mockClear() })
+
+  it.each([true, false])('reads and merges saved detection while capacity fails (automatic detection enabled=%s)', async enabled => {
+    const original = value()
+    const updated = value()
+    for (const account of [original, updated]) {
+      account.intelligence_status!.enabled = enabled
+      if (!enabled) account.intelligence_status!.models[0]!.paused_reason = 'disabled'
+    }
+    updated.intelligence_status!.models[0]!.history = [{ engine: 'lm-detector', checked_at: '2026-01-01T00:00:00Z', round_id: "round", upstream_model: "upstream", policy: { applied: false }, source: {}, execution: {  completed_samples: 3, total_samples: 3, requests: 3, status: 'completed' }, analysis: { status: "scored", calibrated: true, valid_samples: 3, probability: null }, comparison: { status: 'match' } }]
+    let resolve!: (account: Account) => void
+    vi.mocked(getById).mockImplementationOnce(() => new Promise(done => { resolve = done }))
+    vi.mocked(getCapacity).mockRejectedValueOnce(new Error('capacity unavailable'))
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const wrapper = mount(AccountCapacityCell, { props: { account: original, snapshotScope: 2 } })
+    const refresh = wrapper.get('[data-testid="capacity-refresh"]')
+    await refresh.trigger('click')
+    await refresh.trigger('click')
+    expect(refresh.attributes('disabled')).toBeDefined()
+    expect(getById).toHaveBeenCalledTimes(1)
+    expect(getById).toHaveBeenCalledWith(1, expect.any(AbortSignal))
+    resolve(updated)
+    await flushPromises()
+    expect(wrapper.emitted('merge-intelligence')).toEqual([[1, updated.intelligence_status, 2, original.intelligence_status]])
+    await wrapper.setProps({ account: updated })
+    expect(wrapper.get('[data-testid="intelligence-result-lm-detector"]').text()).toBe('✓')
+    expect(refresh.attributes('disabled')).toBeUndefined()
+    expect(wrapper.emitted('test-intelligence')).toBeUndefined()
+    expect(testIntelligence).not.toHaveBeenCalled()
+    wrapper.unmount()
+    error.mockRestore()
+  })
+
+  it('preserves detection on failure while allowing capacity updates and retry', async () => {
+    vi.mocked(getCapacity).mockResolvedValue({ current_concurrency: 1 })
+    vi.mocked(getById).mockRejectedValueOnce(new Error('unavailable'))
+    const wrapper = mount(AccountCapacityCell, { props: { account: value() } })
+    await wrapper.get('[data-testid="capacity-refresh"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.emitted('merge-capacity')).toHaveLength(1)
+    expect(wrapper.emitted('merge-intelligence')).toBeUndefined()
+    expect(toast.showError).toHaveBeenCalledWith(expect.stringContaining('intelligence.refreshFailed'))
+    expect(wrapper.get('[data-testid="capacity-refresh"]').attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it.each(['scope', 'account', 'newer-status', 'unmount'])('ignores late detection after %s changes', async change => {
+    let resolve!: (account: Account) => void
+    vi.mocked(getById).mockImplementationOnce(() => new Promise(done => { resolve = done }))
+    const wrapper = mount(AccountCapacityCell, { props: { account: value(), snapshotScope: 1 } })
+    await wrapper.get('[data-testid="capacity-refresh"]').trigger('click')
+    if (change === 'scope') await wrapper.setProps({ snapshotScope: 2 })
+    if (change === 'account') await wrapper.setProps({ account: { ...value(), id: 2 } })
+    if (change === 'newer-status') await wrapper.setProps({ account: value() })
+    if (change === 'unmount') wrapper.unmount()
+    resolve(value())
+    await flushPromises()
+    expect(wrapper.emitted('merge-intelligence')).toBeUndefined()
+    if (change !== 'unmount') wrapper.unmount()
+  })
+
+  it.each(['missing', 'inapplicable', 'hidden-model'])('skips detection reads for %s status', async kind => {
+    const original = value()
+    if (kind === 'missing') original.intelligence_status = undefined
+    if (kind === 'inapplicable') original.intelligence_status!.applicable = false
+    if (kind === 'hidden-model') original.intelligence_status!.models[0]!.require_compact = true
+    const wrapper = mount(AccountCapacityCell, { props: { account: original } })
+    await wrapper.get('[data-testid="capacity-refresh"]').trigger('click')
+    await flushPromises()
+    expect(getById).not.toHaveBeenCalled()
+    expect(wrapper.emitted('test-intelligence')).toBeUndefined()
+    expect(testIntelligence).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it.each(['pool', 'direct', 'config'])('discards the old Excel pool snapshot after a %s change', async change => {
+    const original = { ...account([slot(77)]), parent_account_id: 42, upstream_protocol: 'excel' as const,
+      proxy_pool_config: { count: 1, concurrency: 3 } }
+    let finish!: (result: Awaited<ReturnType<typeof getCapacity>>) => void
+    vi.mocked(getCapacity).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const wrapper = mount(AccountCapacityCell, { props: { account: original } })
+    try {
+      expect(wrapper.find('[data-testid="proxy-concurrency-slots"]').exists()).toBe(true)
+      await wrapper.get('[data-testid="capacity-refresh"]').trigger('click')
+      const signal = vi.mocked(getCapacity).mock.calls.at(-1)![1]!
+      await wrapper.setProps({ account: { ...original, proxy_pool_assignment: null,
+        ...(change === 'pool' ? { proxy_id: 10 } : change === 'direct' ? { proxy_id: null, proxy_pool_config: null } : { proxy_pool_config: { count: 2, concurrency: 0 } }) } })
+      expect(signal.aborted).toBe(true)
+      expect(wrapper.find('[data-testid="proxy-concurrency-slots"]').exists()).toBe(false)
+      expect(wrapper.get('[data-testid="capacity-refresh"]').attributes('disabled')).toBeUndefined()
+      finish({ current_concurrency: 9, proxy_pool_assignment: original.proxy_pool_assignment })
+      await flushPromises()
+      expect(wrapper.emitted('merge-capacity')).toBeUndefined()
+      expect(wrapper.find('[data-testid="proxy-concurrency-slots"]').exists()).toBe(false)
+    } finally { wrapper.unmount() }
+  })
+})
 
 describe('AccountCapacityCell proxy pool slots', () => {
   afterEach(() => {

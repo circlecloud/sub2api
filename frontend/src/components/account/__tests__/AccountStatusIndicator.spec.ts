@@ -32,7 +32,7 @@ function tooltipFor(button: { attributes: (name: string) => string }) {
   return document.getElementById(button.attributes('aria-controls'))!
 }
 import AccountStatusIndicator from '../AccountStatusIndicator.vue'
-import type { Account } from '@/types'
+import type { Account, IntelligenceModelStatus, IntelligenceStatus } from '@/types'
 
 vi.mock('vue-i18n', async () => {
   const actual = await vi.importActual<typeof import('vue-i18n')>('vue-i18n')
@@ -104,9 +104,33 @@ function makeExcelWebAccount(overrides: Partial<Account> = {}): Account {
   })
 }
 
+function intelligenceModel(overrides: Partial<IntelligenceModelStatus> = {}): IntelligenceModelStatus {
+  return {
+    request_model: 'request-alias', model: 'routed-model',
+     blocked: true, cooldown_reason: 'intelligence_degraded',
+    cooldown_until: '2099-01-01T00:00:00Z', history: [], ...overrides,
+  }
+}
+
+function intelligenceStatus(models = [intelligenceModel()]): IntelligenceStatus {
+  return { engine: 'lm-detector', enabled: true, applicable: true, history_count: 5, models }
+}
+
 describe('AccountStatusIndicator', () => {
   const future = '2099-01-01T00:00:00Z'
   const modelLimit = { rate_limited_at: '2026-01-01T00:00:00Z', rate_limit_reset_at: future }
+
+  it.each(['pending', 'confirmed'])('shows lm-detector model suspension phase %s without credit fallback', async phase => {
+    const reason = JSON.stringify({ source: 'lm-detector', phase, task_id: 'private-task', scope: 'model', model: 'route' })
+    const wrapper = mount(AccountStatusIndicator, { props: { account: makeAccount({ extra: { allow_overages: true, model_rate_limits: { route: { ...modelLimit, reason } } } }) } })
+    const button = wrapper.get('[data-model-status="rate_limit"]')
+    const label = `admin.accounts.tempUnschedulable.${phase === 'confirmed' ? 'lmConfirmed' : 'lmPending'}`
+    expect(button.text()).toContain(label)
+    expect(wrapper.find('[data-model-status="credits_active"]').exists()).toBe(false)
+    await button.trigger('click')
+    expect(tooltipFor(button).textContent).toContain(label)
+    expect(tooltipFor(button).textContent).not.toContain('private-task')
+  })
   const codexCreditsExtra = {
     openai_allow_credits: true,
     codex_5h_used_percent: 100,
@@ -634,6 +658,122 @@ describe('AccountStatusIndicator', () => {
   it('普通账号沿用本行状态', () => {
     const wrapper = mount(AccountStatusIndicator, { props: { account: makeAccount({}) } })
     expect(wrapper.find('[data-testid="parent-credential-status"]').exists()).toBe(false)
+  })
+
+  it.each(['zh', 'en'] as const)('%s 合并普通与降智冷却，显示可读路由、原因及恢复时间', async (locale) => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-11-01T00:00:00Z'))
+    await loadLocaleMessages(locale)
+    i18n.global.locale.value = locale
+    testOptions.useRealI18n = true
+    testOptions.useRealCountdown = true
+    const cooldownUntil = '2026-11-01T01:00:00Z'
+    const rawScope = 'openai:intelligence:internal-scope-hash'
+    const evidenceKey = 'private-evidence-key'
+    const account = makeAccount({
+      intelligence_status: intelligenceStatus([intelligenceModel({ cooldown_until: cooldownUntil, evidence_key: evidenceKey })]),
+      extra: { model_rate_limits: {
+        'request-alias': { ...modelLimit, rate_limit_reset_at: cooldownUntil },
+        [rawScope]: { ...modelLimit, reason: 'intelligence_degraded' },
+        'openai:intelligence:legacy-scope': { ...modelLimit, reason: 'openai:intelligence:openai:intelligence:result:v2:legacy' },
+      } },
+    })
+    const original = structuredClone(account)
+    const wrapper = mount(AccountStatusIndicator, { props: { account }, global: { plugins: [i18n] } })
+    expect(wrapper.findAll('[data-model-status]')).toHaveLength(2)
+    const normal = wrapper.get('[data-model-status="rate_limit"]')
+    const degraded = wrapper.get('[data-model-status="intelligence_degraded"]')
+    expect(normal.text()).toBe('request-alias 1h 0m')
+    expect(degraded.text()).toContain('request-alias → routed-model')
+    expect(degraded.text()).toContain(locale === 'zh' ? '指纹检测限制' : 'Fingerprint restriction')
+    expect(degraded.text()).toContain('1h 0m')
+    await degraded.trigger('click')
+    expect(degraded.attributes('aria-expanded')).toBe('true')
+    expect(tooltipFor(degraded).textContent?.trim()).toBe(i18n.global.t('admin.accounts.intelligence.lmDetector.restrictionUntil', {
+      model: 'request-alias → routed-model', time: formatDateTimeToMinute(cooldownUntil),
+    }))
+    expect(tooltipFor(normal).textContent?.trim()).toBe(i18n.global.t('admin.accounts.status.modelRateLimitedUntil', {
+      model: 'request-alias', time: formatDateTimeToMinute(cooldownUntil),
+    }))
+    expect(wrapper.html()).not.toContain(rawScope)
+    expect(wrapper.html()).not.toContain(evidenceKey)
+    expect(tooltipFor(degraded).textContent).not.toContain(evidenceKey)
+    expect(account).toEqual(original)
+  })
+
+  it('同一请求模型的多上游与 Compact 冷却分别展示并随路由快照更新', async () => {
+    const models = [
+      intelligenceModel({ model: 'route-a', evidence_key: 'evidence-a' }),
+      intelligenceModel({ model: 'route-b', evidence_key: 'evidence-b' }),
+      intelligenceModel({ model: 'route-a', require_compact: true, evidence_key: 'evidence-compact' }),
+    ]
+    const account = makeAccount({ intelligence_status: intelligenceStatus(models) })
+    const wrapper = mount(AccountStatusIndicator, { props: { account } })
+    const buttons = wrapper.findAll('[data-model-status="intelligence_degraded"]')
+    expect(buttons).toHaveLength(3)
+    expect(buttons[0]!.text()).toContain('request-alias → route-a')
+    expect(buttons[1]!.text()).toContain('request-alias → route-b')
+    expect(buttons[2]!.text()).toContain('admin.accounts.intelligence.compactTarget')
+    expect(new Set(buttons.map(button => button.attributes('aria-controls'))).size).toBe(3)
+    await wrapper.setProps({ account: { ...account, intelligence_status: intelligenceStatus([models[1]!, models[2]!]) } })
+    const remaining = wrapper.findAll('[data-model-status="intelligence_degraded"]')
+    expect(remaining).toHaveLength(2)
+    expect(remaining[0]!.text()).toContain('request-alias → route-b')
+    expect(remaining[1]!.text()).toContain('admin.accounts.intelligence.compactTarget')
+    expect(remaining[0]!.attributes('aria-controls')).toBe(buttons[1]!.attributes('aria-controls'))
+    expect(remaining[1]!.attributes('aria-controls')).toBe(buttons[2]!.attributes('aria-controls'))
+    expect(wrapper.html()).not.toContain('evidence-')
+  })
+
+  it.each([
+    { blocked: false },
+    { cooldown_until: '2000-01-01T00:00:00Z' },
+    { cooldown_until: 'invalid-date' },
+    { cooldown_until: undefined },
+    { cooldown_reason: undefined },
+  ] satisfies Partial<IntelligenceModelStatus>[])('历史不匹配或无有效当前冷却时不展示降智条目：%j', (patch) => {
+    const history: IntelligenceModelStatus['history'] = [{ engine: 'lm-detector', checked_at: '2026-01-01', request_model: 'request-alias', round_id: "round", upstream_model: "upstream", policy: { applied: false }, source: {}, execution: {  completed_samples: 3, total_samples: 3, requests: 3, status: 'completed' }, analysis: { status: "scored", calibrated: true, valid_samples: 3, probability: null }, comparison: { status: 'mismatch' } }]
+    const wrapper = mount(AccountStatusIndicator, { props: { account: makeAccount({
+      intelligence_status: intelligenceStatus([intelligenceModel({ ...patch, history })]),
+      extra: { model_rate_limits: { 'openai:intelligence:stale-hash': { ...modelLimit, reason: 'intelligence_degraded' } } },
+    }) } })
+    expect(wrapper.findAll('[data-model-status]')).toHaveLength(0)
+    expect(wrapper.text()).not.toContain('admin.accounts.intelligence.lmDetector.restrictedShort')
+    expect(wrapper.html()).not.toContain('stale-hash')
+  })
+
+  it.each([false, true])('降智冷却独立于 allow_overages 与积分耗尽状态（积分耗尽=%s）', async (creditsExhausted) => {
+    const wrapper = mount(AccountStatusIndicator, { props: { account: makeAccount({
+      intelligence_status: intelligenceStatus(),
+      extra: { allow_overages: true, model_rate_limits: {
+        'request-alias': modelLimit, ...(creditsExhausted ? { AICredits: modelLimit } : {}),
+        'redacted-cooldown-scope': { ...modelLimit, reason: 'intelligence_degraded' },
+      } },
+    }) } })
+    expect(wrapper.find(`[data-model-status="${creditsExhausted ? 'rate_limit' : 'credits_active'}"]`).exists()).toBe(true)
+    expect(wrapper.findAll('[data-model-status="intelligence_degraded"]')).toHaveLength(1)
+    const degraded = wrapper.get('[data-model-status="intelligence_degraded"]')
+    expect(degraded.text()).toContain('admin.accounts.intelligence.lmDetector.restrictedShort')
+    expect(degraded.find('.bg-amber-100').exists()).toBe(false)
+    await degraded.trigger('click')
+    expect(tooltipFor(degraded).textContent).toContain('admin.accounts.intelligence.lmDetector.restrictionUntil')
+    expect(tooltipFor(degraded).textContent).not.toContain('admin.accounts.status.modelCreditOveragesUntil')
+    expect(wrapper.html()).not.toContain('redacted-cooldown-scope')
+  })
+
+  it('模型冷却到期后随时钟移除，保留尚未到期的其他模型', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] })
+    vi.setSystemTime(new Date('2026-11-01T00:00:00Z'))
+    const wrapper = mount(AccountStatusIndicator, { props: { account: makeAccount({
+      intelligence_status: intelligenceStatus([intelligenceModel({ cooldown_until: '2026-11-01T00:00:02Z' })]),
+      extra: { model_rate_limits: { ordinary: { ...modelLimit, rate_limit_reset_at: '2026-11-01T00:00:03Z' } } },
+    }) } })
+    expect(wrapper.findAll('[data-model-status]')).toHaveLength(2)
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(wrapper.find('[data-model-status="intelligence_degraded"]').exists()).toBe(false)
+    expect(wrapper.find('[data-model-status="rate_limit"]').exists()).toBe(true)
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(wrapper.findAll('[data-model-status]')).toHaveLength(0)
   })
 
   it('Claude 5 系列模型限流时显示 Opus 和 Sonnet 的短别名', () => {

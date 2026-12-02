@@ -845,6 +845,7 @@ export interface SystemSettings {
   openai_excel_retry_sse_error_codes: string[];
   openai_excel_blank_delta_threshold: number;
   openai_excel_blank_delta_action: "error" | "complete_tools";
+  openai_intelligence_detection: OpenAIIntelligenceDetectionConfig;
   openai_usage_probe_method: "responses" | "wham" | string;
   openai_responses_developer_prefix_models: string[];
   openai_hide_group_name_in_errors: boolean;
@@ -993,6 +994,102 @@ export interface SystemSettings {
   allow_user_view_error_requests: boolean;
 }
 
+export interface OpenAIIntelligenceAttachment {
+  filename: string;
+  mime_type: string;
+  size: number;
+  data_base64?: string;
+  sha256?: string;
+  redis_key?: string;
+  availability?: "available" | "missing";
+}
+
+export type OpenAIIntelligenceMode = "observe" | "enable" | "disabled";
+
+export interface OpenAIIntelligenceRule {
+  model: string;
+  mode?: OpenAIIntelligenceMode | "";
+  expected_model_id?: string;
+  question?: string;
+  expected_answer?: string;
+  attachments?: OpenAIIntelligenceAttachment[];
+}
+
+export interface OpenAIIntelligenceDegradedModelRule {
+  request_models: string[];
+  target_models: string[];
+}
+
+export interface OpenAIIntelligenceLinkedModelRule {
+  id: string;
+  request_models: string[];
+  blocked_request_models: string[];
+}
+
+export interface OpenAIIntelligenceDetectionConfig {
+  enabled: boolean;
+  global_default_enabled?: boolean;
+  bank_auto_update_enabled?: boolean;
+  parallel_requests?: boolean;
+  loose_mode?: boolean;
+  match_pass_rate?: number;
+  mismatch_pass_rate?: number;
+  request_error_retry_count?: number;
+  auto_max_accounts?: number;
+  auto_max_tasks_per_account?: number;
+  interval_minutes: number;
+  trigger_mode?: 'interval' | 'condition';
+  condition_rules?: import('@/types').IntelligenceConditionRule[];
+  history_count: number;
+  rules: OpenAIIntelligenceRule[];
+  model_mappings?: Array<{ model: string; expected_model_id: string }>;
+  degraded_model_rules?: OpenAIIntelligenceDegradedModelRule[];
+  linked_model_rules?: OpenAIIntelligenceLinkedModelRule[];
+  linked_model_rules_oauth_only?: boolean;
+  engine: 'lm-detector';
+  revision?: string;
+}
+
+export interface IntelligenceBankStatus {
+  engine: 'lm-detector';
+  metadata?: { built_at?: string; model_count?: number; [key: string]: unknown };
+  configured: boolean;
+  models: string[];
+  hash: string;
+  activation_revision: string;
+  available: boolean;
+  last_checked_at?: string | null;
+  last_updated_at?: string | null;
+  source: string;
+  error?: string;
+  error_code?: string;
+  update_error?: string;
+  update_error_code?: string;
+  auto_update_enabled: boolean;
+}
+
+function requireIntelligenceBank(data: IntelligenceBankStatus): IntelligenceBankStatus {
+  if (data.engine !== 'lm-detector') throw new Error('invalid_intelligence_engine');
+  return data;
+}
+
+export async function getIntelligenceBank(): Promise<IntelligenceBankStatus> {
+  const { data } = await apiClient.get<IntelligenceBankStatus>("/admin/openai/intelligence/bank");
+  return requireIntelligenceBank(data);
+}
+
+export async function updateIntelligenceBank(): Promise<IntelligenceBankStatus> {
+  const { data } = await apiClient.post<IntelligenceBankStatus>("/admin/openai/intelligence/bank");
+  return requireIntelligenceBank(data);
+}
+
+export async function importIntelligenceBank(file: File): Promise<IntelligenceBankStatus> {
+  const body = new FormData();
+  body.append('file', file);
+  const { data } = await apiClient.post<IntelligenceBankStatus>("/admin/openai/intelligence/bank/import", body, { headers: { "Content-Type": 'multipart/form-data' } });
+  return requireIntelligenceBank(data);
+}
+
 export type OpenAIExcelToolFilterMode = "whitelist" | "blacklist" | "off";
 
 export interface OpenAIExcelToolFilter {
@@ -1048,6 +1145,7 @@ export interface OpenAISettings {
   openai_excel_retry_sse_error_codes: string[];
   openai_excel_blank_delta_threshold: number;
   openai_excel_blank_delta_action: "error" | "complete_tools";
+  openai_intelligence_detection: OpenAIIntelligenceDetectionConfig;
   openai_usage_probe_method: "responses" | "wham" | string;
   openai_responses_developer_prefix_models: string[];
   openai_hide_group_name_in_errors: boolean;

@@ -105,6 +105,23 @@ func (r *excelTextRecoveryRepo) ClearModelRateLimits(_ context.Context, id int64
 	}
 	return nil
 }
+func (r *excelTextRecoveryRepo) ClearModelRateLimitsExceptIntelligence(_ context.Context, id int64) error {
+	if account := r.accounts[id]; account != nil {
+		limits, _ := account.Extra[modelRateLimitsKey].(map[string]any)
+		for scope := range limits {
+			if !IsIntelligenceCooldownScope(scope) {
+				delete(limits, scope)
+			}
+		}
+	}
+	return nil
+}
+func (r *excelTextRecoveryRepo) ClearTempUnschedulable(_ context.Context, id int64) error {
+	if account := r.accounts[id]; account != nil {
+		account.TempUnschedulableUntil, account.TempUnschedulableReason = nil, ""
+	}
+	return nil
+}
 func (r *excelTextRecoveryRepo) GetByID(_ context.Context, id int64) (*Account, error) {
 	r.reads = append(r.reads, id)
 	return r.accounts[id], r.getErrors[id]

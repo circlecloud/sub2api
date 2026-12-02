@@ -15,6 +15,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/proberequest"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -35,6 +36,9 @@ func (u *queuedHTTPUpstream) Do(_ *http.Request, _ string, _ int64, _ int) (*htt
 }
 
 func (u *queuedHTTPUpstream) DoWithTLS(req *http.Request, _ string, _ int64, _ int, profile *tlsfingerprint.Profile) (*http.Response, error) {
+	if err := proberequest.Acquire(req.Context()); err != nil {
+		return nil, err
+	}
 	u.requests = append(u.requests, req)
 	if req != nil && req.Body != nil {
 		body, _ := io.ReadAll(req.Body)
@@ -48,6 +52,7 @@ func (u *queuedHTTPUpstream) DoWithTLS(req *http.Request, _ string, _ int64, _ i
 	}
 	resp := u.responses[0]
 	u.responses = u.responses[1:]
+	proberequest.ObserveResponse(req.Context(), resp)
 	return resp, nil
 }
 

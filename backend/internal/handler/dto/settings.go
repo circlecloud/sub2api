@@ -173,6 +173,8 @@ type OpenAIStreamRectifierAdaptiveSettings struct {
 
 // SystemSettings represents the admin settings API response payload.
 type SystemSettings struct {
+	OpenAIIntelligenceDetection service.OpenAIIntelligenceDetectionConfig `json:"openai_intelligence_detection"`
+
 	RegistrationEnabled                 bool                     `json:"registration_enabled"`
 	EmailVerifyEnabled                  bool                     `json:"email_verify_enabled"`
 	RegistrationEmailSuffixWhitelist    []string                 `json:"registration_email_suffix_whitelist"`

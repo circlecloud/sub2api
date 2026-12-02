@@ -55,11 +55,20 @@ func ProvideAdminHandlers(
 	ollamaCloudUsage *service.OllamaCloudUsageService,
 	opencodeGoUsage *service.OpenCodeGoUsageService,
 	claudeResetCredits *service.ClaudeResetCreditService,
+	settingService *service.SettingService,
+	intelligenceStore *service.IntelligenceStore,
+	intelligenceService *service.OpenAIIntelligenceService,
+	ideOAuthService *service.AntigravityIDEOAuthService,
+	ideTokenProvider *service.AntigravityIDETokenProvider,
 ) *AdminHandlers {
 	accountHandler.SetUpstreamBillingProbeService(upstreamBillingProbe)
 	accountHandler.SetOllamaCloudUsageService(ollamaCloudUsage)
 	accountHandler.SetOpenCodeGoUsageService(opencodeGoUsage)
 	accountHandler.SetClaudeResetCreditService(claudeResetCredits)
+	accountHandler.SetIntelligenceStore(intelligenceStore)
+	accountHandler.SetIntelligenceService(intelligenceService)
+	accountHandler.SetAntigravityIDETokenProvider(ideTokenProvider)
+	antigravityOAuthHandler.SetIDEOAuthService(ideOAuthService)
 	return &AdminHandlers{
 		Dashboard:              dashboardHandler,
 		User:                   userHandler,

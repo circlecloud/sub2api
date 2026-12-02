@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/proberequest"
 )
 
 type dependencyModuleKey struct{}
@@ -59,6 +61,12 @@ func Do(client *http.Client, req *http.Request) (*http.Response, error) {
 	response, err := client.Do(req) //nolint:gosec // G704: 同上
 	RecordDependency(req.Context(), dependencyModule(req), startedAt, time.Now())
 	return response, err
+}
+
+// WithProbeRequestBudget preserves timing while metering the underlying send.
+// Each view is private; the shared business transport remains unchanged.
+func (t *timingRoundTripper) WithProbeRequestBudget() http.RoundTripper {
+	return &timingRoundTripper{base: proberequest.WrapTransport(t.base)}
 }
 
 func (t *timingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {

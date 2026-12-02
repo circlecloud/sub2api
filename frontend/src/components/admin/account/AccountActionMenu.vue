@@ -83,7 +83,7 @@
 
 <script setup lang="ts">
 import { computed, ref, watch, onUnmounted } from 'vue'
-import { useResizeObserver, useWindowSize } from '@vueuse/core'
+import { useNow, useResizeObserver, useWindowSize } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 import { Icon } from '@/components/icons'
 import type { Account } from '@/types'
@@ -141,8 +141,10 @@ const canDuplicate = computed(() => {
   if (!props.account || props.account.parent_account_id != null) return false
   return ['apikey', 'upstream', 'bedrock', 'service_account'].includes(props.account.type)
 })
+const now = useNow({ interval: 1000 })
 const isRateLimited = computed(() => {
-  if (props.account?.rate_limit_reset_at && new Date(props.account.rate_limit_reset_at) > new Date()) {
+  const currentTime = now.value.getTime()
+  if (props.account?.rate_limit_reset_at && Date.parse(props.account.rate_limit_reset_at) > currentTime) {
     return true
   }
   return intelligenceModelCooldowns(props.account?.intelligence_status, currentTime).length > 0 ||

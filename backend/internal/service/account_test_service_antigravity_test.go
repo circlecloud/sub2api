@@ -3,11 +3,13 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 func TestAntigravityAPIKeyTest_UsesWildcardMappingOnce(t *testing.T) {
@@ -182,4 +184,123 @@ func TestAntigravityBuildClaudeTestRequest_UsesPromptAndRoomToAnswer(t *testing.
 	raw, err = svc.buildClaudeTestRequest("proj-123", "claude-sonnet-4-6", "")
 	require.NoError(t, err)
 	require.Contains(t, string(raw), `"hi"`)
+}
+
+func TestAntigravityTextTestOutputBudget(t *testing.T) {
+	svc := &AntigravityGatewayService{}
+	for _, model := range []string{"gemini-4-hydrogen-high", "claude-sonnet-4-6"} {
+		t.Run(model, func(t *testing.T) {
+			build := svc.buildGeminiTestRequestWithPrompt
+			if model == "claude-sonnet-4-6" {
+				build = svc.buildClaudeTestRequestWithPrompt
+			}
+			body, err := build("test-project", model, "1, 2, 3", AccountTestOptions{maxOutputTokens: intelligenceTextMaxTokens})
+			require.NoError(t, err)
+			require.EqualValues(t, intelligenceTextMaxTokens, gjson.GetBytes(body, "request.generationConfig.maxOutputTokens").Int())
+		})
+	}
+}
+
+func TestIntelligenceAntigravityLowestThinkingRoute(t *testing.T) {
+	const model = "gemini-4-hydrogen"
+	for _, tc := range []struct {
+		name, requested, want string
+		levels                []string
+		alias                 bool
+	}{
+		{name: "minimal", want: "minimal", levels: []string{"minimal", "low", "high", "tiered"}},
+		{name: "low", want: "low", levels: []string{"low", "high"}},
+		{name: "medium", want: "medium", levels: []string{"medium", "high"}},
+		{name: "explicit_alias", want: "high", levels: []string{"low", "high"}, alias: true},
+		{name: "explicit_high", requested: model + "-high", want: "high", levels: []string{"minimal", "high"}},
+		{name: "tiered_fallback", want: "tiered", levels: []string{"tiered"}},
+		{name: "bare_without_variants", levels: []string{""}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mapping := make(map[string]string)
+			for _, level := range tc.levels {
+				variant := model
+				if level != "" {
+					variant += "-" + level
+				}
+				mapping[variant] = variant
+			}
+			if tc.alias {
+				mapping[model] = model + "-high"
+			}
+			account := newAntigravityAccountWithMapping(mapping)
+			account.Type = AccountTypeOAuth
+			account.Credentials["access_token"], account.Credentials["project_id"] = "test-token", "test-project"
+			requested := tc.requested
+			if requested == "" {
+				requested = model
+			}
+			want := model
+			if tc.want != "" {
+				want += "-" + tc.want
+			}
+			predicted := intelligenceUpstreamModel(account, requested, false)
+			require.Equal(t, want, predicted)
+			response := "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"1, 2, 3\"}]},\"finishReason\":\"STOP\"}]}}\n\n"
+			upstream := &queuedHTTPUpstreamStub{responses: []*http.Response{newJSONResponse(http.StatusOK, response)}}
+			svc := &AccountTestService{antigravityGatewayService: &AntigravityGatewayService{tokenProvider: &AntigravityTokenProvider{}, httpUpstream: upstream}}
+			observed := &intelligenceResponse{model: requested}
+			svc.sampleIntelligenceAccountText(context.Background(), account, requested, "1, 2, 3", observed)
+			require.Empty(t, observed.failure)
+			require.True(t, observed.complete)
+			require.Equal(t, 1, upstream.callCount)
+			require.Equal(t, predicted, gjson.GetBytes(upstream.requestBodies[0], "model").String())
+			require.Equal(t, mapping, account.GetModelMapping())
+		})
+	}
+}
+
+func TestIntelligenceAntigravityTextProbe(t *testing.T) {
+	// Match the observed failure's shape without replaying a paid request or private content.
+	const maxTokens = `data: {"response":{"modelVersion":"gemini-4-hydrogen","candidates":[{"content":{"parts":[{"thought":true,"text":"reasoning"}]},"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":448,"candidatesTokenCount":0,"totalTokenCount":704}}}` + "\n\n"
+	const visible = `data: {"response":{"candidates":[{"content":{"parts":[{"text":"1, 2, 3"}]}}]}}` + "\n\n"
+	const terminal = `data: {"response":{"modelVersion":"gemini-4-hydrogen","candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":448,"candidatesTokenCount":12,"totalTokenCount":460}}}` + "\n\n"
+	for _, tc := range []struct {
+		name, requested, response, want string
+		status                          int
+	}{
+		{"complete_default", "gemini-4-hydrogen", visible + terminal, "", http.StatusOK},
+		{"complete_low", "gemini-4-hydrogen-low", visible + terminal, "", http.StatusOK},
+		{"thinking_budget_exhausted", "gemini-4-hydrogen", maxTokens, "output_tokens_exhausted", http.StatusOK},
+		{"business_error_200", "gemini-4-hydrogen", `data: {"error":{"message":"private upstream detail"}}` + "\n\n", "upstream_error", http.StatusOK},
+		{"non_2xx", "gemini-4-hydrogen", `{"error":{"message":"invalid request"}}`, "http_400", http.StatusBadRequest},
+		{"missing_terminal", "gemini-4-hydrogen", visible, "missing_terminal", http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := &Account{ID: 718, Platform: PlatformAntigravity, Type: AccountTypeOAuth, Credentials: map[string]any{
+				"access_token": "test-token", "project_id": "test-project",
+				"model_mapping": map[string]any{"gemini-4-hydrogen-high": "gemini-4-hydrogen-high", "gemini-4-hydrogen-low": "gemini-4-hydrogen-low"},
+			}}
+			upstream := &queuedHTTPUpstreamStub{responses: []*http.Response{newJSONResponse(tc.status, tc.response)}}
+			svc := &AccountTestService{antigravityGatewayService: &AntigravityGatewayService{tokenProvider: &AntigravityTokenProvider{}, httpUpstream: upstream}}
+			observed := &intelligenceResponse{model: tc.requested}
+			svc.sampleIntelligenceAccountText(context.Background(), account, tc.requested, "1, 2, 3", observed)
+			require.Equal(t, 1, upstream.callCount)
+			require.Equal(t, tc.want, observed.failure)
+			require.Equal(t, tc.want == "", observed.complete)
+			require.EqualValues(t, intelligenceTextMaxTokens, gjson.GetBytes(upstream.requestBodies[0], "request.generationConfig.maxOutputTokens").Int())
+			require.Equal(t, "1, 2, 3", gjson.GetBytes(upstream.requestBodies[0], "request.contents.0.parts.0.text").String())
+			wantModel := tc.requested
+			if wantModel == "gemini-4-hydrogen" {
+				wantModel += "-low"
+			}
+			require.Equal(t, wantModel, gjson.GetBytes(upstream.requestBodies[0], "model").String())
+			require.Equal(t, intelligenceUpstreamModel(account, tc.requested, false), wantModel)
+			if tc.want == "" {
+				require.Equal(t, "1, 2, 3", observed.text.String())
+				require.EqualValues(t, 12, observed.usage.OutputTokens)
+			}
+			if tc.name == "thinking_budget_exhausted" {
+				require.EqualValues(t, 448, observed.usage.InputTokens)
+				require.Zero(t, observed.usage.OutputTokens)
+				require.Equal(t, "gemini-4-hydrogen", observed.responseModel)
+				require.Empty(t, observed.text.String())
+			}
+		})
+	}
 }

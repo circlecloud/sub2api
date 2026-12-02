@@ -1268,10 +1268,28 @@ func ProvideOpsIngressRejectAggregator(opsRepo OpsRepository, opsService *OpsSer
 	return aggregator
 }
 
+func ProvideIntelligenceStore(client *redis.Client) *IntelligenceStore {
+	return NewIntelligenceStore(client)
+}
+
+// ProvideOpenAIIntelligenceService owns an independent probe lifecycle.
+func ProvideOpenAIIntelligenceService(settings *SettingService, store *IntelligenceStore, tests *AccountTestService, accounts AccountRepository, gateway *OpenAIGatewayService, cfg *config.Config) *OpenAIIntelligenceService {
+	store.initLMDetector(cfg.LMDetector.DataDir)
+	svc := NewOpenAIIntelligenceService(settings, store, tests, accounts)
+	if gateway != nil && gateway.rateLimitService != nil {
+		svc.rateLimits = gateway.rateLimitService
+		gateway.rateLimitService.intelligenceService = svc
+	}
+	settings.SetOnUpdateCallback(svc.NotifyConfigChanged)
+	svc.Start()
+	return svc
+}
+
 // ProvideSettingService wires SettingService with group reader and proxy repo.
-func ProvideSettingService(scopedKeys ScopedAdminKeyRepository, settingRepo SettingRepository, groupRepo GroupRepository, proxyRepo ProxyRepository, cfg *config.Config) *SettingService {
+func ProvideSettingService(scopedKeys ScopedAdminKeyRepository, settingRepo SettingRepository, groupRepo GroupRepository, proxyRepo ProxyRepository, cfg *config.Config, intelligenceStore *IntelligenceStore) *SettingService {
 	svc := NewSettingService(settingRepo, cfg)
 	svc.scopedAdminKeyRepo = scopedKeys
+	svc.SetIntelligenceStore(intelligenceStore)
 	svc.SetDefaultSubscriptionGroupReader(groupRepo)
 	svc.SetProxyRepository(proxyRepo)
 	if err := svc.LoadForwardedClientIPSettings(context.Background()); err != nil {
@@ -1461,6 +1479,8 @@ var ProviderSet = wire.NewSet(
 	ProvideOllamaCloudUsageService,
 	ProvideOpenCodeGoUsageService,
 	ProvideSettingService,
+	ProvideIntelligenceStore,
+	ProvideOpenAIIntelligenceService,
 	NewDataManagementService,
 	ProvideBackupService,
 	ProvideOpsSystemLogSink,

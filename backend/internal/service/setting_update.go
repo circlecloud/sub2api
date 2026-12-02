@@ -484,6 +484,18 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 	// Backend Mode
 	updates[SettingKeyBackendModeEnabled] = strconv.FormatBool(settings.BackendModeEnabled)
 
+	intelligence, err := s.prepareIntelligenceConfig(ctx, settings.OpenAIIntelligenceDetection)
+	if err != nil {
+		return nil, err
+	}
+	settings.OpenAIIntelligenceDetection = intelligence
+	intelligenceJSON, err := intelligenceStorageJSON(intelligence)
+	if err != nil {
+		return nil, err
+	}
+	updates[SettingKeyOpenAIIntelligenceDetection] = string(intelligenceJSON)
+	updates[intelligenceEngineSettingsKey(intelligence.engine())] = string(intelligenceJSON)
+
 	// Gateway forwarding behavior
 	mode := normalizeOpenAITTFTMode(settings.OpenAITTFTMode)
 	if strings.TrimSpace(settings.OpenAITTFTMode) != "" && strings.ToLower(strings.TrimSpace(settings.OpenAITTFTMode)) != OpenAITTFTModeSemantic && strings.ToLower(strings.TrimSpace(settings.OpenAITTFTMode)) != OpenAITTFTModeVisible {

@@ -2373,6 +2373,8 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		if apiKey.GroupID != nil && *apiKey.GroupID > 0 {
 			forwardCtx = service.WithHTTPUpstreamPoolGroupID(forwardCtx, *apiKey.GroupID)
 		}
+		c.Request = c.Request.WithContext(service.WithIntelligenceConditionRequestModel(c.Request.Context(), currentRoutingModel))
+		forwardCtx = service.WithIntelligenceConditionRequestModel(forwardCtx, currentRoutingModel)
 		h.writeOpenAIStreamInitialEvents(c, &streamStarted, reqStream, apiKey, subscription)
 		writerSizeBeforeForward := service.OpenAICompactKeepaliveAdjustedWrittenSize(c)
 		result, err := func() (*service.OpenAIForwardResult, error) {

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -10,6 +12,33 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestExcelAccountStateProductionWire(t *testing.T) {
+	generated, err := os.ReadFile("wire_gen.go")
+	require.NoError(t, err)
+	source := string(generated)
+	require.Contains(t, source, "rateLimitService := service.ProvideRateLimitService(accountRepository,")
+	require.Contains(t, source, "ollamaCloudUsageService, openAIOAuthRecoveryQueue)")
+	require.Regexp(t, `adminService := service\.ProvideAdminService\([^\n]*fireFlyAdobeAuthService, antigravityIDEManagement\)`, source)
+	require.NotContains(t, source, "ExcelQuotaStore")
+	require.NotContains(t, source, "excelQuotaStore")
+}
+
+func TestLMDetectorProductionWire(t *testing.T) {
+	generated, err := os.ReadFile("wire_gen.go")
+	require.NoError(t, err)
+	source := string(generated)
+	require.Contains(t, source, "intelligenceStore := service.ProvideIntelligenceStore(redisClient)")
+	require.Contains(t, source, "configConfig, intelligenceStore)")
+	require.Contains(t, source, "openAIIntelligenceService := service.ProvideOpenAIIntelligenceService(settingService, intelligenceStore, accountTestService, accountRepository, openAIGatewayService, configConfig)")
+	require.Regexp(t, `adminHandlers := handler\.ProvideAdminHandlers\([^\n]*settingService, intelligenceStore, openAIIntelligenceService, antigravityIDEOAuthService, antigravityIDETokenProvider\)`, source)
+	require.Contains(t, source, "proxyResolver, openAIIntelligenceService, store)")
+	require.Contains(t, source, "intelligence.Stop()")
+	provider, err := os.ReadFile("../../internal/service/wire.go")
+	require.NoError(t, err)
+	require.Contains(t, string(provider), "store.initLMDetector(cfg.LMDetector.DataDir)")
+	require.Contains(t, string(provider), "settings.SetOnUpdateCallback(svc.NotifyConfigChanged)")
+	require.Contains(t, string(provider), "svc.Start()")
+}
 
 func TestProvideServiceBuildInfo(t *testing.T) {
 	in := handler.BuildInfo{
@@ -22,7 +51,19 @@ func TestProvideServiceBuildInfo(t *testing.T) {
 }
 
 func TestProvideCleanup_WithMinimalDependencies_NoPanic(t *testing.T) {
-	cfg := &config.Config{}
+	dataDir := t.TempDir()
+	t.Setenv("DATA_DIR", dataDir)
+	excelDashboard := provideExcelDashboard()
+	require.NotNil(t, excelDashboard)
+	t.Cleanup(func() { require.NoError(t, excelDashboard.Close()) })
+	require.FileExists(t, filepath.Join(dataDir, "excel-dashboard", "index.sqlite"))
+
+	cfg := &config.Config{LMDetector: config.LMDetectorConfig{DataDir: t.TempDir()}}
+	settings := service.NewSettingService(nil, cfg)
+	store := service.ProvideIntelligenceStore(nil)
+	settings.SetIntelligenceStore(store)
+	intelligenceSvc := service.ProvideOpenAIIntelligenceService(settings, store, nil, nil, nil, cfg)
+	t.Cleanup(intelligenceSvc.Stop)
 
 	oauthSvc := service.NewOAuthService(nil, nil)
 	openAIOAuthSvc := service.NewOpenAIOAuthService(nil, nil)
@@ -96,21 +137,24 @@ func TestProvideCleanup_WithMinimalDependencies_NoPanic(t *testing.T) {
 		openAIOAuthSvc,
 		geminiOAuthSvc,
 		antigravityOAuthSvc,
-		nil, // grokOAuth
-		nil, // openAIGateway
-		nil, // scheduledTestRunner
-		nil, // backupSvc
-		nil, // paymentOrderExpiry
-		nil, // channelMonitorRunner
-		nil, // channelMonitorV2Aggregator
-		nil, // quotaFlusher
-		nil, // upstreamBillingProbe
-		nil, // ollamaCloudUsage
-		nil, // opencodeGoUsage
-		nil, // auditLog
-		nil, // openAIAutoReset
-		nil, // promptAudit
-		nil, // pluginManager
+		grokOAuthSvc,
+		nil,           // openAIGateway
+		nil,           // scheduledTestRunner
+		nil,           // backupSvc
+		nil,           // paymentOrderExpiry
+		nil,           // channelMonitorRunner
+		nil,           // channelMonitorV2Aggregator
+		nil,           // quotaFlusher
+		nil,           // upstreamBillingProbe
+		nil,           // ollamaCloudUsage
+		nil,           // opencodeGoUsage
+		nil,           // auditLog
+		nil,           // openAIAutoReset
+		nil,           // promptAudit
+		nil,           // pluginManager
+		proxyResolver, // proxy pool worker/cleanup
+		intelligenceSvc,
+		excelDashboard,
 	)
 
 	require.NotPanics(t, cleanup)

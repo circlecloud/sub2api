@@ -5,6 +5,7 @@ import { KeepAlive, defineComponent, h, ref, type Component } from 'vue'
 import { useGoogleSettingsStore } from '@/stores/googleSettings'
 
 import AccountsView from '../AccountsView.vue'
+import { activeIntelligenceEngine } from '@/utils/intelligenceEngine'
 import { accountBatchUsageCache, clearAccountBatchUsageCache } from '@/utils/accountBatchUsageCache'
 import { formatDateTime } from '@/utils/format'
 import AccountUsageCell from '@/components/account/AccountUsageCell.vue'
@@ -16,6 +17,7 @@ import { getGoogleSettings, getOpenAISettings, updateGoogleSettings, type Google
 
 vi.mock('@/api/admin/accounts', async () => ({ ...await vi.importActual('@/api/admin/accounts'), getById, observeIntelligence: vi.fn(), testIntelligence: vi.fn(), cancelIntelligence: vi.fn() }))
 vi.mock('@/api/admin/settings', async () => ({ ...await vi.importActual('@/api/admin/settings'), getOpenAISettings: vi.fn(), getGoogleSettings: vi.fn(), updateGoogleSettings: vi.fn() }))
+import type { Account, AccountUsageInfo, IntelligenceTestEvent } from '@/types'
 
 const {
   updateAccount,

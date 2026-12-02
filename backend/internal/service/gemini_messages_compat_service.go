@@ -278,7 +278,8 @@ func (s *GeminiMessagesCompatService) isAccountUsableForRequestWithPrecheck(
 ) bool {
 	// 检查模型调度能力
 	// Check model scheduling capability
-	if !account.IsSchedulableForModelWithContext(ctx, requestedModel) {
+	if !account.IsSchedulableForModelWithContext(ctx, requestedModel) ||
+		s.antigravityModelSettings().intelligenceModelBlocked(ctx, account, requestedModel) {
 		return false
 	}
 

@@ -2309,18 +2309,20 @@ func (r *accountRepository) SetGrokOAuthRefreshTempUnschedulableIfCredentialsUnc
 // when account status changes. Called when account is set to error, disabled,
 // unschedulable, or temporarily unschedulable, ensuring scheduler and sticky session
 // logic can promptly detect the latest account state and avoid using unavailable accounts.
-func (r *accountRepository) syncSchedulerAccountSnapshot(ctx context.Context, accountID int64) {
+func (r *accountRepository) syncSchedulerAccountSnapshot(ctx context.Context, accountID int64) error {
 	if r == nil || r.schedulerCache == nil || accountID <= 0 {
-		return
+		return nil
 	}
 	account, err := r.GetByID(ctx, accountID)
 	if err != nil {
 		logger.LegacyPrintf("repository.account", "[Scheduler] sync account snapshot read failed: id=%d err=%v", accountID, err)
-		return
+		return err
 	}
 	if err := r.schedulerCache.SetAccount(ctx, account); err != nil {
 		logger.LegacyPrintf("repository.account", "[Scheduler] sync account snapshot write failed: id=%d err=%v", accountID, err)
+		return err
 	}
+	return nil
 }
 
 func (r *accountRepository) syncSchedulerAccountSnapshotDetached(ctx context.Context, accountID int64) {
@@ -3222,15 +3224,35 @@ func (r *accountRepository) ClearAntigravityQuotaScopes(ctx context.Context, id 
 }
 
 func (r *accountRepository) ClearModelRateLimits(ctx context.Context, id int64) error {
+	return r.clearModelRateLimits(ctx, id, false)
+}
+
+// ClearModelRateLimitsExceptIntelligence clears ordinary transient cooldowns
+// from the locked database value, retaining concurrent source-owned evidence.
+func (r *accountRepository) ClearModelRateLimitsExceptIntelligence(ctx context.Context, id int64) error {
+	return r.clearModelRateLimits(ctx, id, true)
+}
+
+func (r *accountRepository) clearModelRateLimits(ctx context.Context, id int64, preserveIntelligence bool) error {
 	if scoped := r.accountTransactionScope(ctx); scoped != r {
-		return scoped.ClearModelRateLimits(ctx, id)
+		return scoped.clearModelRateLimits(ctx, id, preserveIntelligence)
+	}
+	query := `UPDATE accounts SET extra = COALESCE(extra, '{}'::jsonb) - 'model_rate_limits',
+		updated_at = NOW() WHERE id = $1 AND deleted_at IS NULL`
+	if preserveIntelligence {
+		query = `UPDATE accounts SET extra = jsonb_set(COALESCE(extra, '{}'::jsonb), '{model_rate_limits}',
+			COALESCE((SELECT jsonb_object_agg(key, value)
+			 FROM jsonb_each(COALESCE(extra->'model_rate_limits', '{}'::jsonb))
+			 WHERE key LIKE ANY($2::text[]) OR
+			 CASE WHEN LEFT(LTRIM(COALESCE(value->>'reason','')),1)='{' THEN (value->>'reason')::jsonb ELSE '{}'::jsonb END @> '{"source":"lm-detector"}'::jsonb), '{}'::jsonb), true),
+			updated_at = NOW() WHERE id = $1 AND deleted_at IS NULL`
 	}
 	client := clientFromContext(ctx, r.client)
-	result, err := client.ExecContext(
-		ctx,
-		"UPDATE accounts SET extra = COALESCE(extra, '{}'::jsonb) - 'model_rate_limits', updated_at = NOW() WHERE id = $1 AND deleted_at IS NULL",
-		id,
-	)
+	args := []any{id}
+	if preserveIntelligence {
+		args = append(args, pq.Array(service.IntelligenceCooldownScopePatterns()))
+	}
+	result, err := client.ExecContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}

@@ -209,9 +209,18 @@
 import { computed, toRaw, useId } from 'vue'
 import { useI18n } from 'vue-i18n'
 import Toggle from '@/components/common/Toggle.vue'
+import Select from '@/components/common/Select.vue'
 import Icon from '@/components/icons/Icon.vue'
+import { defaultIntelligenceConditionForm, type TempUnschedRuleForm } from '@/utils/tempUnschedRules'
+const props = defineProps<{ enabled: boolean; modelValue: TempUnschedRuleForm[]; hideEnabledToggle?: boolean; scene?: 'temporary' | 'intelligence' }>()
 const emit = defineEmits<{ 'update:enabled': [boolean]; 'update:modelValue': [TempUnschedRuleForm[]] }>()
 const { t } = useI18n()
+const conditionScene = computed(() => props.scene === 'intelligence')
+const conditionText = (key: string) => t(`admin.settings.openaiIntelligenceDetection.conditions.${key}`)
+const onTriggerOptions = computed(() => [
+  { value: 'continue', label: conditionText('continue') },
+  { value: 'pause', label: conditionText('pause') },
+])
 const instanceId = useId()
 const scopeOptions = computed(() => [
   { value: 'model' as const, label: t('admin.accounts.tempUnschedulable.scopeModel'), description: conditionScene.value ? conditionText('scopeModelDesc') : t('admin.accounts.tempUnschedulable.scopeModelDesc') },
@@ -260,6 +269,11 @@ const presets = computed(() => [
   { key: 'rateLimit', rule: { error_code: 429, keywords: 'rate limit, too many requests', duration_minutes: 10, description: t('admin.accounts.tempUnschedulable.presets.rateLimitDesc') } },
   { key: 'unavailable', rule: { error_code: 503, keywords: 'unavailable, maintenance', duration_minutes: 30, description: t('admin.accounts.tempUnschedulable.presets.unavailableDesc') } }
 ])
+function add(rule?: TempUnschedRuleForm) {
+  if (conditionScene.value && props.modelValue.length >= 20) return
+  const value = rule ?? (conditionScene.value ? defaultIntelligenceConditionForm() : { error_code: null, keywords: '', duration_minutes: 30, description: '' })
+  emit('update:modelValue', [...props.modelValue, { ...value, scope: value.scope ?? 'model' }])
+}
 function remove(index: number) { emit('update:modelValue', props.modelValue.filter((_, i) => i !== index)) }
 function update<K extends keyof TempUnschedRuleForm>(index: number, key: K, value: TempUnschedRuleForm[K]) {
   const rows = [...props.modelValue]

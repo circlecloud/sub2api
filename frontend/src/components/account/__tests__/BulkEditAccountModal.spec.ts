@@ -61,8 +61,9 @@ vi.mock('vue-i18n', async () => {
   }
 })
 
-function mountModal(extraProps: Record<string, unknown> = {}) {
+function mountModal(extraProps: Record<string, unknown> = {}, attachTo?: HTMLElement) {
   return mount(BulkEditAccountModal, {
+    ...(attachTo ? { attachTo } : {}),
     props: {
       show: true,
       accountIds: [1, 2],
@@ -201,6 +202,7 @@ describe('BulkEditAccountModal', () => {
     expect(candidateIDs()).toEqual(expect.arrayContaining(['openai-public-alias', 'gemini-3-flash', 'saved-ag', 'saved-outside']))
     expect(candidateIDs()).not.toContain('configured-ag')
     expect(selector.props('modelValue')).toEqual(['saved-outside'])
+    expect(adminAPI.accounts.getBatchAvailableModels).toHaveBeenCalledTimes(mode === 'selected' ? 2 : 1)
     await wrapper.findAll('button').find(button => button.text() === 'admin.accounts.modelMapping')!.trigger('click')
     const presetLabels = wrapper.findAll('button').map(button => button.text())
     expect(presetLabels).toContain('+ openai-public-alias')
@@ -273,6 +275,8 @@ describe('BulkEditAccountModal', () => {
     showError.mockReset()
     showSuccess.mockReset()
     translate.mockClear()
+    vi.mocked(getOpenAISettings).mockResolvedValue({    openai_intelligence_detection: { engine: 'lm-detector', rules: [{ model: 'global-model', mode: 'enable' }] } } as Awaited<ReturnType<typeof getOpenAISettings>>)
+    vi.mocked(adminAPI.accounts.getBatchAvailableModels).mockClear()
 
     vi.mocked(adminAPI.accounts.bulkUpdate).mockResolvedValue({
       success: 2,
@@ -915,6 +919,177 @@ describe('BulkEditAccountModal', () => {
     else expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], updates)
     expect(showError).not.toHaveBeenCalled()
     wrapper.unmount()
+  })
+
+  it('bulk updates only the selected lm-detector policy field', async () => {
+    const wrapper = mountModal({ selectedAccounts: [{ id: 1, platform: 'anthropic', type: 'setup-token' }, { id: 2, platform: 'gemini', type: 'service_account' }], selectedPlatforms: ['anthropic', 'gemini'], selectedTypes: ['setup-token', 'service_account'] })
+    try {
+      await flushPromises()
+      await wrapper.get('[data-testid="update-intelligence"]').setValue(true)
+      wrapper.getComponent('[data-testid="intelligence-account-mode"]').vm.$emit('update:modelValue', 'disabled')
+      await flushPromises()
+      await wrapper.get('form').trigger('submit'); await flushPromises()
+      const key = 'intelligence_detection_lm_detector_config'
+      expect(getLastBulkUpdatePayload()).toEqual({ extra: { [key]: { mode: 'disabled' } } })
+    } finally { wrapper.unmount() }
+  })
+
+  it.each(['inherit', 'enabled', 'disabled'])('sends fingerprint mode %s only when selected', async mode => {
+    const wrapper = mountModal({ selectedAccounts: [{ id: 1, platform: 'anthropic', type: 'setup-token' }, { id: 2, platform: 'gemini', type: 'service_account' }], selectedPlatforms: ['anthropic', 'gemini'], selectedTypes: ['setup-token', 'service_account'] })
+    await flushPromises()
+    await wrapper.get('[data-testid="update-intelligence"]').setValue(true)
+    wrapper.getComponent('[data-testid="intelligence-account-mode"]').vm.$emit('update:modelValue', mode)
+    await flushPromises()
+    await wrapper.get('form').trigger('submit'); await flushPromises()
+    expect(getLastBulkUpdatePayload()).toEqual({ extra: { intelligence_detection_lm_detector_config: { mode, ...(mode === 'inherit' ? { rules: null } : mode === 'enabled' ? { rules: [{ model: 'global-model', mode: 'enable' }] } : {}) } } })
+    wrapper.unmount()
+  })
+
+  it.each(['ordinary', 'excel-mixed'])('clears overrides by selecting update with default inheritance for %s targets', async kind => {
+    const selectedAccounts = [1, 2].map(id => ({ id, platform: 'openai', type: 'oauth', ...(kind === 'excel-mixed' && id === 1 ? { parent_account_id: 10, upstream_protocol: 'excel', quota_dimension: 'global' } : {}), extra: { intelligence_detection_lm_detector_config: { mode: 'enabled', rules: [{ model: `old-${id}`, mode: 'enable' }] } } }))
+    const wrapper = mountModal({ selectedAccounts, selectedPlatforms: ['openai'], selectedTypes: ['oauth'] })
+    await flushPromises()
+    const header = wrapper.get('[data-testid="intelligence-batch-header"]')
+    expect(header.classes()).toEqual(expect.arrayContaining(['items-center', 'justify-between']))
+    expect(header.get('label').attributes('for')).toBe(header.get('input').attributes('id'))
+    expect(wrapper.find('[data-testid="intelligence-model-source"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="update-intelligence"]').setValue(true)
+    await wrapper.get('form').trigger('submit'); await flushPromises()
+    expect(getLastBulkUpdatePayload()).toEqual({ extra: { intelligence_detection_lm_detector_config: { mode: 'inherit', rules: null } } })
+    await wrapper.get('[data-testid="update-intelligence"]').setValue(false)
+    await wrapper.get('#bulk-edit-status-enabled').setValue(true)
+    await wrapper.get('form').trigger('submit'); await flushPromises()
+    expect(getLastBulkUpdatePayload()).toEqual({ status: 'active' })
+    await wrapper.setProps({ show: false }); await wrapper.setProps({ show: true }); await flushPromises()
+    expect(wrapper.get('[data-testid="update-intelligence"]').element.matches(':checked')).toBe(false)
+    await wrapper.get('[data-testid="update-intelligence"]').setValue(true)
+    await wrapper.get('form').trigger('submit'); await flushPromises()
+    expect(getLastBulkUpdatePayload()).toEqual({ extra: { intelligence_detection_lm_detector_config: { mode: 'inherit', rules: null } } })
+    wrapper.unmount()
+  })
+
+  it('copies global rules and adds only selected-account model candidates', async () => {
+    const wrapper = mountModal({ selectedAccounts: [1, 2].map(id => ({ id, platform: 'openai', type: 'oauth' })) })
+    await flushPromises()
+    await wrapper.get('[data-testid="update-intelligence"]').setValue(true)
+    wrapper.getComponent('[data-testid="intelligence-account-mode"]').vm.$emit('update:modelValue', 'enabled')
+    await flushPromises()
+    expect(adminAPI.accounts.getBatchAvailableModels).toHaveBeenCalledWith([1, 2])
+    const input = wrapper.get('[data-testid="intelligence-model-tags"] input')
+    await input.setValue(' replacement ')
+    await input.trigger('keydown', { key: 'Enter' })
+    await wrapper.get('form').trigger('submit'); await flushPromises()
+    expect(getLastBulkUpdatePayload()).toEqual({ extra: { intelligence_detection_lm_detector_config: { mode: 'enabled', rules: [{ model: 'global-model', mode: 'enable' }, { model: 'replacement', mode: 'observe' }] } } })
+    wrapper.unmount()
+  })
+
+  it.each(['failed', 'pending'])('blocks selected intelligence updates while settings are %s and allows recovery', async state => {
+    let resolveSettings!: (value: Awaited<ReturnType<typeof getOpenAISettings>>) => void
+    if (state === 'failed') vi.mocked(getOpenAISettings).mockRejectedValue(new Error('offline'))
+    else vi.mocked(getOpenAISettings).mockReturnValue(new Promise(resolve => { resolveSettings = resolve }))
+    const wrapper = mountModal({ selectedAccounts: [1, 2].map(id => ({ id, platform: 'openai', type: 'oauth', extra: { intelligence_detection_lm_detector_config: { mode: 'enabled', rules: [{ model: `saved-${id}`, mode: 'enable' }] } } })) })
+    await flushPromises()
+    await wrapper.get('[data-testid="update-intelligence"]').setValue(true)
+    await wrapper.get('form').trigger('submit'); await flushPromises()
+    expect(adminAPI.accounts.bulkUpdate).not.toHaveBeenCalled()
+    expect(showError).toHaveBeenCalledWith('admin.accounts.intelligence.unavailable')
+    await wrapper.get('[data-testid="update-intelligence"]').setValue(false)
+    await wrapper.get('#bulk-edit-status-enabled').setValue(true)
+    await wrapper.get('form').trigger('submit'); await flushPromises()
+    expect(getLastBulkUpdatePayload()).toEqual({ status: 'active' })
+    await wrapper.get('#bulk-edit-status-enabled').setValue(false)
+    await wrapper.get('[data-testid="update-intelligence"]').setValue(true)
+    const settings = { openai_intelligence_detection: { engine: 'lm-detector', rules: [{ model: 'global', mode: 'enable' }] } } as Awaited<ReturnType<typeof getOpenAISettings>>
+    if (state === 'failed') {
+      vi.mocked(getOpenAISettings).mockResolvedValue(settings)
+      await wrapper.get('[data-testid="intelligence-account-settings"] button').trigger('click')
+    } else resolveSettings(settings)
+    await flushPromises()
+    await wrapper.get('form').trigger('submit'); await flushPromises()
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledTimes(2)
+    expect(getLastBulkUpdatePayload()).toEqual({ extra: { intelligence_detection_lm_detector_config: { mode: 'inherit', rules: null } } })
+    wrapper.unmount()
+  })
+
+  it('rejects enabling an empty global rule list', async () => {
+    vi.mocked(getOpenAISettings).mockResolvedValue({ openai_intelligence_detection: { engine: 'lm-detector', rules: [] } } as Awaited<ReturnType<typeof getOpenAISettings>>)
+    const wrapper = mountModal({ selectedAccounts: [1, 2].map(id => ({ id, platform: 'openai', type: 'oauth' })) })
+    await flushPromises()
+    await wrapper.get('[data-testid="update-intelligence"]').setValue(true)
+    wrapper.getComponent('[data-testid="intelligence-account-mode"]').vm.$emit('update:modelValue', 'enabled')
+    await flushPromises()
+    await wrapper.get('form').trigger('submit'); await flushPromises()
+    expect(adminAPI.accounts.bulkUpdate).not.toHaveBeenCalled()
+    expect(showError).toHaveBeenCalledWith('admin.settings.openaiIntelligenceDetection.invalidRules')
+    wrapper.unmount()
+  })
+
+  describe('Excel fingerprint policy', () => {
+    const excel = (id: number) => ({ id, platform: 'openai', type: 'oauth', parent_account_id: 10, upstream_protocol: 'excel', quota_dimension: 'global' })
+
+    it.each(['excel', 'oauth', 'web'].flatMap(kind => ['inherit', 'enabled', 'disabled'].map(mode => ({ kind, mode }))))('saves mode $mode for Excel mixed with $kind targets', async ({ kind, mode }) => {
+      const selectedAccounts = [excel(1), kind === 'excel' ? { ...excel(2), quota_dimension: undefined } : { id: 2, platform: 'openai', type: kind }]
+      const wrapper = mountModal({ selectedAccounts, selectedPlatforms: ['openai'], selectedTypes: [...new Set(selectedAccounts.map(account => account.type))] })
+      await flushPromises()
+      expect(wrapper.get('[data-testid="update-intelligence"]').element.matches(':checked')).toBe(false)
+      await wrapper.get('#bulk-edit-status-enabled').setValue(true)
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(adminAPI.accounts.bulkUpdate).toHaveBeenLastCalledWith([1, 2], { status: 'active' })
+      await wrapper.get('#bulk-edit-status-enabled').setValue(false)
+      await wrapper.get('[data-testid="update-intelligence"]').setValue(true)
+      wrapper.getComponent('[data-testid="intelligence-account-mode"]').vm.$emit('update:modelValue', mode)
+      await flushPromises()
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(adminAPI.accounts.bulkUpdate).toHaveBeenLastCalledWith([1, 2], { extra: { intelligence_detection_lm_detector_config: { mode, ...(mode === 'inherit' ? { rules: null } : mode === 'enabled' ? { rules: [{ model: 'global-model', mode: 'enable' }] } : {}) } } })
+      wrapper.unmount()
+    })
+
+    it('keeps fingerprint editing available and resets its draft when switching to API key targets', async () => {
+      const wrapper = mountModal({ selectedAccounts: [excel(1), excel(2)], selectedPlatforms: ['openai'], selectedTypes: ['oauth'] })
+      await flushPromises()
+      await wrapper.get('[data-testid="update-intelligence"]').setValue(true)
+      wrapper.getComponent('[data-testid="intelligence-account-mode"]').vm.$emit('update:modelValue', 'enabled')
+      await flushPromises()
+      await wrapper.setProps({ selectedAccounts: [excel(1), { id: 2, platform: 'openai', type: 'apikey' }], selectedTypes: ['oauth', 'apikey'] })
+      await flushPromises()
+      expect(wrapper.get('[data-testid="update-intelligence"]').element.matches(':checked')).toBe(false)
+      expect(wrapper.getComponent('[data-testid="intelligence-account-mode"]').props('modelValue')).toBe('inherit')
+      await wrapper.get('#bulk-edit-status-enabled').setValue(true)
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(adminAPI.accounts.bulkUpdate).toHaveBeenLastCalledWith([1, 2], { status: 'active' })
+      await wrapper.get('#bulk-edit-status-enabled').setValue(false)
+      await wrapper.get('[data-testid="update-intelligence"]').setValue(true)
+      wrapper.getComponent('[data-testid="intelligence-account-mode"]').vm.$emit('update:modelValue', 'enabled')
+      await flushPromises()
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(adminAPI.accounts.bulkUpdate).toHaveBeenLastCalledWith([1, 2], { extra: { intelligence_detection_lm_detector_config: { mode: 'enabled', rules: [{ model: 'global-model', mode: 'enable' }] } } })
+      wrapper.unmount()
+    })
+
+    it.each(['spark', 'filtered'])('applies detection policy to resolved %s targets', async kind => {
+      const selectedAccounts = [excel(1), excel(2)]
+      const wrapper = mountModal({ selectedAccounts, selectedPlatforms: ['openai'], selectedTypes: ['oauth'] })
+      await flushPromises()
+      await wrapper.get('[data-testid="update-intelligence"]').setValue(true)
+      wrapper.getComponent('[data-testid="intelligence-account-mode"]').vm.$emit('update:modelValue', 'enabled')
+      await flushPromises()
+      const filters = { platform: 'openai', type: 'oauth' }
+      await wrapper.setProps(kind === 'filtered'
+        ? { target: { mode: 'filtered', filters, selectedPlatforms: ['openai'], selectedTypes: ['oauth'], capabilities: getAccountEditCapabilities(selectedAccounts) } } as any
+        : { selectedAccounts: [excel(1), { ...excel(2), upstream_protocol: 'default', quota_dimension: 'spark' }] } as any)
+      expect(wrapper.find('[data-testid="update-intelligence"]').exists()).toBe(kind === 'spark')
+      expect(wrapper.find('[data-testid="intelligence-account-mode"]').exists()).toBe(kind === 'spark')
+      await wrapper.get('#bulk-edit-status-enabled').setValue(true)
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      if (kind === 'filtered') expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith({ filters, status: 'active' })
+      else expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], { status: 'active' })
+      wrapper.unmount()
+    })
   })
 
   it('omits extra when State is never selected for update', async () => {

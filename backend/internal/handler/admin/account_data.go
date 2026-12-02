@@ -436,7 +436,9 @@ func (h *AccountHandler) importData(ctx context.Context, req DataImportRequest) 
 			}
 		}
 
+		item.Extra = service.PortableIntelligenceAccountExtra(item.Extra)
 		enrichCredentialsFromIDToken(&item)
+		accountType := item.Type
 		if accountType == service.AccountTypeFireFly && item.Credentials["auth_mode"] == service.FireFlyAuthModeAdobe {
 			item.Credentials = map[string]any{"auth_mode": service.FireFlyAuthModeAdobe, "cookie_header": item.Credentials["cookie_header"]}
 		}

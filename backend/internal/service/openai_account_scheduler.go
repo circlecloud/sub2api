@@ -589,6 +589,7 @@ func (s *defaultOpenAIAccountScheduler) Select(
 			req.PreserveStickyBinding = true
 		}
 	}
+	ctx = s.service.withIntelligenceScheduling(ctx, req)
 	if !req.RequireOpenAIWebBackendEnabled && (req.RequiredImageCapability != "" || req.RequireOpenAIImagesBackendEnabled || req.ImageRequirements != nil) {
 		ctx = WithOpenAIImagesEndpoint(ctx)
 	}

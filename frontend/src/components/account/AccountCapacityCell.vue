@@ -66,7 +66,11 @@ import { getById, getCapacity, type AccountCapacitySnapshot } from '@/api/admin/
 import { useI18n } from 'vue-i18n'
 import type { Account, IntelligenceResult, IntelligenceTaskSnapshot, ProxyPoolConcurrencySlot } from '@/types'
 import CapacityBadge from '@/components/account/CapacityBadge.vue'
-import QuotaBadge from '@/components/account/QuotaBadge.vue'
+import AccountIntelligenceStatus from '@/components/account/AccountIntelligenceStatus.vue'
+import { hasVisibleIntelligenceStatus } from '@/utils/intelligenceHistory'
+import { isIntelligenceEligible } from '@/utils/openaiIntelligenceDetection'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
+import Icon from '@/components/icons/Icon.vue'
 
 const props = defineProps<{
   account: Account

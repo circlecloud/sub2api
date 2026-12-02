@@ -29,6 +29,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/proberequest"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyurl"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyutil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/servertiming"
@@ -407,13 +408,20 @@ func (s *httpUpstreamService) Do(req *http.Request, proxyURL string, accountID i
 		return servertiming.Do(requestClient, request)
 	}, entry.client.CloseIdleConnections, s.upstreamDrainTimeout())
 	if err != nil {
-		s.recordOpenAIHTTP2Failure(profile, entry.protocolMode, entry.proxyKey, err)
+		if !proberequest.Enabled(req.Context()) {
+			s.recordOpenAIHTTP2Failure(profile, entry.protocolMode, entry.proxyKey, err)
+		}
 		// 请求失败，立即减少计数
 		atomic.AddInt64(&entry.inFlight, -1)
 		atomic.StoreInt64(&entry.lastUsed, time.Now().UnixNano())
 		return nil, err
 	}
-	s.recordOpenAIHTTP2Success(profile, entry.protocolMode, entry.proxyKey)
+	if !proberequest.Enabled(req.Context()) {
+		s.recordOpenAIHTTP2Success(profile, entry.protocolMode, entry.proxyKey)
+	}
+
+	// 如果上游返回了压缩内容，解压后再交给业务层
+	decompressResponseBody(resp)
 
 	// 包装响应体，在关闭时自动减少计数并更新时间戳
 	// 这确保了流式响应（如 SSE）在完全读取前不会被淘汰
@@ -461,7 +469,31 @@ func (s *httpUpstreamService) DoWithTLS(req *http.Request, proxyURL string, acco
 		return nil, &service.GatewayFailureOriginError{Origin: service.GatewayFailureOriginLocal, Err: err}
 	}
 
-	entry, err := s.acquireClientWithTLS(proxyURL, accountID, accountConcurrency, profile, upstreamProfile)
+	var detectionTransport *http.Transport
+	if proberequest.Enabled(req.Context()) {
+		// Fingerprint dialers carry their own ALPN configuration. Build a
+		// private HTTP/1 dialer instead of changing the cached business client.
+		_, parsedProxy, err := normalizeProxyURL(proxyURL)
+		if err != nil {
+			return nil, err
+		}
+		isolation := s.getIsolationMode()
+		if upstreamProfile == service.HTTPUpstreamProfileAntigravityIDE {
+			isolation = config.ConnectionPoolIsolationAccountProxy
+		}
+		settings := s.applyProfilePoolSettings(s.resolvePoolSettings(isolation, accountConcurrency), upstreamProfile)
+		settings = s.applyPoolPolicy(poolPolicy, upstreamPoolPolicyInput{
+			isolation: isolation, poolGroupID: poolGroupIDOverride, profile: upstreamProfile,
+			responseHeaderTimeout: responseHeaderTimeoutOverride,
+		}, upstreamPoolPolicyResult{settings: settings}).settings
+		detectionProfile := *profile
+		detectionProfile.ALPNProtocols = []string{"http/1.1"}
+		detectionTransport, err = buildUpstreamTransportWithTLSFingerprint(settings, parsedProxy, &detectionProfile)
+		if err != nil {
+			return nil, err
+		}
+	}
+	entry, err := s.acquireClientWithTLSProfileResponseHeaderTimeout(proxyURL, accountID, poolGroupIDOverride, accountConcurrency, profile, upstreamProfile, responseHeaderTimeoutOverride, poolPolicy)
 	if err != nil {
 		slog.Debug("tls_fingerprint_acquire_client_failed", "account_id", accountID, "error", err)
 		return nil, &service.GatewayFailureOriginError{Origin: service.GatewayFailureOriginLocal, Err: err}
@@ -705,7 +737,21 @@ func (t *grokAccessDeniedFallbackTransport) RoundTrip(req *http.Request) (*http.
 	fallbackResp, fallbackErr := t.base.RoundTrip(fallbackReq)
 	if fallbackErr != nil {
 		slog.Debug("grok_cli_access_denied_api_fallback_failed", "path", req.URL.EscapedPath(), "error", fallbackErr)
+		if proberequest.Enabled(req.Context()) {
+			if resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			return nil, fallbackErr
+		}
 		return resp, nil
+	}
+	if proberequest.Enabled(req.Context()) {
+		// Sampling must see the most recent physical response, including its
+		// real 429/529 status and Retry-After header.
+		if resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		return fallbackResp, nil
 	}
 	if fallbackResp.StatusCode < http.StatusOK || fallbackResp.StatusCode >= http.StatusMultipleChoices {
 		if fallbackResp.Body != nil {

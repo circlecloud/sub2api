@@ -26,6 +26,7 @@ type UpdateSettingsRequest struct {
 	OpenAIExcelJSONRawFields          service.OpenAIExcelJSONRawFieldsInput           `json:"openai_excel_json_raw_fields"`
 	OpenAIExcelToolFilter             service.OpenAIExcelToolFilterInput              `json:"openai_excel_tool_filter"`
 	OpenAIExcelTempUnschedulableRules *service.OpenAIExcelTempUnschedulableRulesInput `json:"openai_excel_temp_unschedulable_rules"`
+	OpenAIIntelligenceDetection       *service.OpenAIIntelligenceDetectionConfig      `json:"openai_intelligence_detection"`
 
 	OpenAIExcelProtocolRepairEnabled   *bool     `json:"openai_excel_protocol_repair_enabled"`
 	OpenAIExcelFastBillingEnabled      *bool     `json:"openai_excel_fast_billing_enabled"`
@@ -1630,7 +1631,12 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		return
 	}
 
+	intelligence := previousSettings.OpenAIIntelligenceDetection.Clone()
+	if req.OpenAIIntelligenceDetection != nil {
+		intelligence = req.OpenAIIntelligenceDetection.Clone()
+	}
 	settings := &service.SystemSettings{
+		OpenAIIntelligenceDetection: intelligence,
 		// 系统全局 platform quota 默认值（整体替换语义）
 		DefaultPlatformQuotas:       req.DefaultPlatformQuotas,
 		AccountSchedulingThresholds: req.AccountSchedulingThresholds,
@@ -2331,6 +2337,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		OpenAIExcelTempUnschedulableRules:                      cloneAdminOpenAIExcelTempUnschedulableRules(updatedSettings.OpenAIExcelTempUnschedulableRules),
 		OpenAIExcelBlankDeltaThreshold:                         updatedSettings.OpenAIExcelBlankDeltaThreshold,
 		OpenAIExcelBlankDeltaAction:                            updatedSettings.OpenAIExcelBlankDeltaAction,
+		OpenAIIntelligenceDetection:                            updatedSettings.OpenAIIntelligenceDetection.Clone(),
 		OpenAIModelRouterBlock:                                 updatedSettings.OpenAIModelRouterBlock.Clone(),
 		FrontendAccessVerificationEnabled:                      updatedSettings.FrontendAccessVerificationEnabled,
 		RegistrationEnabled:                                    updatedSettings.RegistrationEnabled,

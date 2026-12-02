@@ -1546,33 +1546,28 @@ func shouldForwardOpenAIResponsesViaRawChatCompletions(account *Account) bool {
 }
 
 func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Context, account *Account, body []byte, token string, isStream bool, promptCacheKey string, isCodexCLI bool) (*http.Request, error) {
-	// Determine target URL based on account type
-	var targetURL string
-	switch account.Type {
-	case AccountTypeOAuth:
-		// OAuth accounts use ChatGPT internal API
-		targetURL = chatgptCodexURL
-	case AccountTypeSetupToken:
-		if account.IsOpenAIOAuthLike() {
-			targetURL = chatgptCodexURL
-		} else {
-			targetURL = openaiPlatformAPIURL
+	if account.IsOpenAISiwc() {
+		return s.buildOpenAISiwcUpstreamRequest(ctx, c, account, body)
+	}
+	if account.IsBasispointsExcelShadow() {
+		ctx = withExcelIdentity(ctx, c)
+		settings := excelRequestSettings(ctx, s.settingService, account)
+		if settings.ConfigUnavailable {
+			return nil, fmt.Errorf("Excel configuration unavailable")
 		}
 		normalized, err := normalizeExcelResponsesBody(ctx, account, body, nil, isStream, settings)
 		if err != nil {
 			return nil, err
 		}
-		if baseURL == "" {
-			targetURL = openaiPlatformAPIURL
-		} else {
-			validatedURL, err := s.validateUpstreamBaseURL(baseURL)
-			if err != nil {
-				return nil, err
-			}
-			targetURL = buildOpenAIResponsesURLForPlatform(account.Platform, validatedURL)
+		parent, err := resolveCredentialAccount(ctx, s.accountRepo, account)
+		if err != nil {
+			return nil, err
 		}
-	default:
-		targetURL = openaiPlatformAPIURL
+		return s.buildExcelUpstreamRequest(ctx, account, parent, normalized, token)
+	}
+	targetURL, err := s.openAIResponsesTargetURL(account)
+	if err != nil {
+		return nil, err
 	}
 	targetURL = appendOpenAIResponsesRequestPathSuffix(targetURL, openAIResponsesRequestPathSuffix(c))
 
@@ -1586,18 +1581,10 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 		}
 		syncOpenAIResponsesInstructionsEcho(c, body)
 	}
-	req = req.WithContext(WithHTTPUpstreamProfile(req.Context(), HTTPUpstreamProfileOpenAI))
 
-	// Build authentication for this request. Agent Identity signs a fresh
-	// assertion here; OAuth/PAT/API-key keep their existing Bearer behavior.
-	authHeaders, err := s.buildOpenAIAuthenticationHeaders(ctx, account, token)
+	req, err := s.buildOpenAIAuthenticatedRequest(ctx, account, targetURL, body, token)
 	if err != nil {
-		return nil, fmt.Errorf("build openai authentication headers: %w", err)
-	}
-	for key, values := range authHeaders {
-		for _, value := range values {
-			req.Header.Add(key, value)
-		}
+		return nil, err
 	}
 
 	// Set headers specific to OAuth accounts (ChatGPT internal API)

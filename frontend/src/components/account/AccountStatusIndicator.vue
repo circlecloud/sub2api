@@ -103,7 +103,7 @@
       <div :class="isCompactAccountRateLimited ? 'overflow-x-auto whitespace-nowrap' : undefined">{{ rateLimitTooltip }}</div>
     </HelpTooltip>
 
-    <!-- Model Status Indicators (普通限流 / 超量请求中) -->
+    <!-- Model Status Indicators -->
     <div
       v-if="activeModelStatuses.length > 0"
       :class="[
@@ -168,11 +168,13 @@
         <div class="[overflow-wrap:anywhere]">
           <p v-if="item.lmPhase">{{ t(`admin.accounts.tempUnschedulable.${item.lmPhase === 'confirmed' ? 'lmConfirmed' : 'lmPending'}`) }}</p>
           {{
-            item.kind === 'credits_exhausted'
-              ? t('admin.accounts.status.creditsExhaustedUntil', { time: formatDateTimeToMinute(item.reset_at) })
-              : item.kind === 'credits_active'
-                ? t('admin.accounts.status.modelCreditOveragesUntil', { model: formatScopeName(item.model), time: formatDateTimeToMinute(item.reset_at) })
-                : t('admin.accounts.status.modelRateLimitedUntil', { model: formatScopeName(item.model), time: formatDateTimeToMinute(item.reset_at) })
+            item.kind === 'intelligence_degraded'
+              ? t(findIntelligenceEngine(account.intelligence_status?.engine)?.restrictionUntilLabel || 'admin.accounts.intelligence.degradedRestricted', { model: formatScopeName(item.model), time: formatDateTimeToMinute(item.reset_at) })
+              : item.kind === 'credits_exhausted'
+                ? t('admin.accounts.status.creditsExhaustedUntil', { time: formatDateTimeToMinute(item.reset_at) })
+                : item.kind === 'credits_active'
+                  ? t('admin.accounts.status.modelCreditOveragesUntil', { model: formatScopeName(item.model), time: formatDateTimeToMinute(item.reset_at) })
+                  : t('admin.accounts.status.modelRateLimitedUntil', { model: formatScopeName(item.model), time: formatDateTimeToMinute(item.reset_at) })
           }}
         </div>
       </HelpTooltip>
@@ -208,6 +210,7 @@
 
 <script setup lang="ts">
 import { computed } from 'vue'
+import { useNow } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 import Icon from '@/components/icons/Icon.vue'
 import HelpTooltip from '@/components/common/HelpTooltip.vue'
@@ -215,8 +218,11 @@ import type { Account } from '@/types'
 import { OPENAI_WEB_EXCEL_CLIENT_ID } from '@/composables/useOpenAIOAuth'
 import { getOpenAIWebClientId, isOpenAIWebAccount, readOpenAIOAuthResourceSnapshot, supportsOpenAICredits } from '@/utils/openaiWebAccount'
 import { formatCountdown, formatDateTime, formatDateTimeToMinute, formatCountdownWithSuffix, formatTime } from '@/utils/format'
+import { intelligenceModelCooldowns } from '@/utils/intelligencePresentation'
+import { findIntelligenceEngine } from '@/utils/intelligenceEngine'
 
 const { t } = useI18n()
+const now = useNow({ interval: 1000 })
 
 const props = defineProps<{
   account: Account
@@ -321,38 +327,51 @@ const rateLimitTooltip = computed(() => mainRateLimit.value?.source === 'credits
 )
 
 type AccountModelStatusItem = {
-  kind: 'rate_limit' | 'credits_exhausted' | 'credits_active'
+  key: string
+  kind: 'rate_limit' | 'credits_exhausted' | 'credits_active' | 'intelligence_degraded'
   model: string
   reset_at: string
+  lmPhase?: 'pending' | 'confirmed'
 }
 
-// Computed: active model statuses (普通模型限流 + 积分耗尽 + 走积分中)
+function conditionPhase(reason?: string): 'pending' | 'confirmed' | undefined {
+  if (!reason?.startsWith('{')) return
+  try {
+    const state = JSON.parse(reason) as { source?: string; phase?: string }
+    if (state?.source === 'lm-detector' && (state.phase === 'pending' || state.phase === 'confirmed')) return state.phase
+  } catch { /* Other rate-limit reasons retain their existing presentation. */ }
+}
+
 const activeModelStatuses = computed<AccountModelStatusItem[]>(() => {
   const extra = props.account.extra as Record<string, unknown> | undefined
   const modelLimits = props.account.extra?.model_rate_limits ?? {}
   const currentTime = now.value.getTime()
   const items: AccountModelStatusItem[] = []
 
-  if (!modelLimits) return items
-
-  // 检查 AICredits key 是否生效（积分是否耗尽）
-  const aiCreditsEntry = modelLimits['AICredits']
-  const hasActiveAICredits = aiCreditsEntry && new Date(aiCreditsEntry.rate_limit_reset_at) > now
+  // Internal cooldown scopes are represented by their readable intelligence projection.
+  const visibleModelLimits = Object.entries(modelLimits).filter(([model, info]) =>
+    !model.startsWith('openai:intelligence:') && info.reason !== 'intelligence_degraded' &&
+    !info.reason?.startsWith('openai:intelligence:') && Date.parse(info.rate_limit_reset_at) > currentTime
+  )
+  const hasActiveAICredits = visibleModelLimits.some(([model]) => model === 'AICredits')
   const allowOverages = !!(extra?.allow_overages)
 
-  for (const [model, info] of Object.entries(modelLimits)) {
-    if (new Date(info.rate_limit_reset_at) <= now) continue
+  for (const [model, info] of visibleModelLimits) {
+    const lmPhase = conditionPhase(info.reason)
+    const kind = model === 'AICredits' ? 'credits_exhausted'
+      : !lmPhase && allowOverages && !hasActiveAICredits ? 'credits_active' : 'rate_limit'
+    items.push({ key: model, kind, model, reset_at: info.rate_limit_reset_at, ...(lmPhase ? { lmPhase } : {}) })
+  }
 
-    if (model === 'AICredits') {
-      // AICredits key → 积分已用尽
-      items.push({ kind: 'credits_exhausted', model, reset_at: info.rate_limit_reset_at })
-    } else if (allowOverages && !hasActiveAICredits) {
-      // 普通模型限流 + overages 启用 + 积分可用 → 正在走积分
-      items.push({ kind: 'credits_active', model, reset_at: info.rate_limit_reset_at })
-    } else {
-      // 普通模型限流
-      items.push({ kind: 'rate_limit', model, reset_at: info.rate_limit_reset_at })
-    }
+  for (const model of intelligenceModelCooldowns(props.account.intelligence_status, currentTime)) {
+    const requestModel = model.request_model || model.model
+    const route = requestModel === model.model ? requestModel : `${requestModel} → ${model.model}`
+    items.push({
+      key: JSON.stringify(['intelligence_degraded', requestModel, model.model, !!model.require_compact]),
+      kind: 'intelligence_degraded',
+      model: model.require_compact ? `${route} · ${t('admin.accounts.intelligence.compactTarget')}` : route,
+      reset_at: model.cooldown_until
+    })
   }
 
   return items

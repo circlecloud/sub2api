@@ -84,6 +84,7 @@ const props = defineProps<{
   preserveWhitespace?: boolean
   rawPaste?: boolean
   readonly?: boolean
+  hideHint?: boolean
   disabledModels?: string[]
   tagClass?: (model: string) => string
   maxModels?: number
@@ -114,13 +115,19 @@ const filteredSuggestedModels = computed(() => {
     .filter(model => !keyword || model.toLowerCase().includes(keyword))
 })
 
+const showSuggestions = computed(() => !props.readonly && suggestionsOpen.value && (props.restrictToSuggestions || props.suggestionsLoading || (props.suggestedModels || []).length > 0))
+
+function canAdd(model: string) {
+  return !props.readonly && (!props.restrictToSuggestions || (!props.suggestionsLoading && props.suggestedModels?.some(item => item.trim() === model)))
+}
+
 function normalizeInput(value: string) {
   return props.preserveWhitespace ? value : value.trim()
 }
 
 function addModel() {
-  const val = inputValue.value.trim()
-  if (!val) return
+  const val = normalizeInput(inputValue.value)
+  if (composing.value || !val || !canAdd(val)) return
   if (!props.models.includes(val)) {
     emit('update:models', [...props.models, val].slice(0, props.maxModels))
   }
@@ -134,7 +141,8 @@ function handleEnter(event: KeyboardEvent) {
 }
 
 function handleTab(event: KeyboardEvent) {
-  if (event.isComposing || !inputValue.value.trim()) return
+  const model = inputValue.value.trim()
+  if (event.isComposing || !model || !canAdd(model)) return
   event.preventDefault()
   addModel()
 }
@@ -178,7 +186,7 @@ function handlePaste(e: ClipboardEvent) {
   if (props.rawPaste) return
   e.preventDefault()
   const text = e.clipboardData?.getData('text') || ''
-  const items = text.split(/[,\n;]+/).map(s => s.trim()).filter(Boolean)
+  const items = text.split(/[,\n;]+/).map(normalizeInput).filter(item => item && canAdd(item))
   if (items.length === 0) return
   const unique = [...new Set([...props.models, ...items])]
   emit('update:models', unique.slice(0, props.maxModels))

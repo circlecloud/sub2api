@@ -192,6 +192,7 @@ func (s *RateLimitService) handleExcelUpstreamError(ctx context.Context, route, 
 }
 
 func (s *RateLimitService) handleExcelUpstreamErrorPolicy(ctx context.Context, route, parent *Account, status int, headers http.Header, body []byte, model string) (shouldDisable, localRuleMatched bool) {
+	ctx = withIntelligenceConditionEvent(ctx)
 	if s.tryExcelLocalTempUnschedulable(ctx, route, status, body, model) {
 		return true, true
 	}

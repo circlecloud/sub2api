@@ -42,6 +42,7 @@
           </p>
         </div>
 
+        <p v-if="state?.source === 'lm-detector'" class="text-sm font-medium text-amber-700 dark:text-amber-300" data-testid="temp-unsched-lm-phase">{{ t(`admin.accounts.tempUnschedulable.${state.phase === 'confirmed' ? 'lmConfirmed' : 'lmPending'}`) }}</p>
         <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div class="rounded-lg border border-gray-200 p-3 dark:border-dark-600">
             <p class="text-xs text-gray-500 dark:text-gray-400">
@@ -189,7 +190,7 @@ const ruleIndexDisplay = computed(() => {
   return state.value.rule_index + 1
 })
 
-const hasThresholdEvidence = computed(() => (state.value?.trigger_count || 0) > 1)
+const hasThresholdEvidence = computed(() => (state.value?.trigger_count || 0) > 1 || (state.value?.source === 'lm-detector' && (state.value.trigger_count || 0) > 0))
 
 const triggerEvidenceText = computed(() => {
   const count = state.value?.trigger_count || 0

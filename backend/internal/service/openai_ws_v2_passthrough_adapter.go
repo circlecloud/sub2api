@@ -429,6 +429,17 @@ type openAIWSPassthroughTermination struct {
 	upstreamWrite sync.Mutex
 }
 
+type openAIWSPassthroughFailureTurn struct {
+	ctx                         *gin.Context
+	mu                          sync.Mutex
+	payload                     []byte
+	recorded                    bool
+	delivered                   bool
+	conditionCtx                context.Context
+	conditionResponseID         string
+	conditionPreviousResponseID string
+}
+
 func newOpenAIWSPassthroughFailureTurn(c *gin.Context, request *http.Request, models ...string) *openAIWSPassthroughFailureTurn {
 	// Admission has finished binding this turn's model and request context.
 	// The previous turn's AfterTurn hook can still Set unrelated Gin keys, so
@@ -502,6 +513,25 @@ func newOpenAIWSPassthroughFailureTurn(c *gin.Context, request *http.Request, mo
 	}
 	conditionCtx := withIntelligenceConditionAttempt(base, requestModel, upstreamModel)
 	return &openAIWSPassthroughFailureTurn{ctx: turnContext, conditionCtx: conditionCtx}
+}
+
+func (t *openAIWSPassthroughFailureTurn) conditionContext(payload []byte, active bool) context.Context {
+	eventType, responseID, _ := parseOpenAIWSEventEnvelope(payload)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	previousResponse := responseID != "" && responseID == t.conditionPreviousResponseID
+	if eventType == "response.created" && responseID != "" && t.conditionResponseID == "" && !previousResponse {
+		t.conditionResponseID = responseID
+	}
+	knownResponse := responseID != "" && t.conditionResponseID != "" && responseID == t.conditionResponseID
+	if previousResponse || !active && !knownResponse || responseID != "" && t.conditionResponseID != "" && responseID != t.conditionResponseID {
+		// A frame outside the accepted turn keeps its existing account handling,
+		// but cannot contribute an observation under a guessed route.
+		event := &intelligenceConditionEvent{}
+		event.seen.Store(true)
+		return context.WithValue(t.conditionCtx, intelligenceConditionEventKey{}, event)
+	}
+	return t.conditionCtx
 }
 
 func (t *openAIWSPassthroughFailureTurn) record(c *gin.Context, payload []byte, headers http.Header, transportErr error) {
@@ -1242,6 +1272,8 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		if err != nil {
 			return fmt.Errorf("refresh ws authentication headers: %w", err)
 		}
+		dialRequestModel, dialUpstreamModel := usageMeta.turnModels("")
+		conditionCtx := withIntelligenceConditionAttempt(ctx, dialRequestModel, dialUpstreamModel)
 		dialCtx, cancelDial := context.WithTimeout(ctx, s.openAIWSDialTimeout())
 		upstreamConn, statusCode, handshakeHeaders, err = dialer.Dial(dialCtx, wsURL, headers, proxyURL)
 		cancelDial()
@@ -1364,6 +1396,8 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		failureRequest = c.Request.Clone(c.Request.Context())
 	}
 	var failureTurn atomic.Pointer[openAIWSPassthroughFailureTurn]
+	conditionRequestModel, conditionUpstreamModel := usageMeta.turnModels("")
+	failureTurn.Store(newOpenAIWSPassthroughFailureTurn(c, failureRequest, conditionRequestModel, conditionUpstreamModel))
 	var exitFailureTurn atomic.Pointer[openAIWSPassthroughFailureTurn]
 	terminationHandled := atomic.Bool{}
 	var acceptedTurnStartedAt atomic.Pointer[time.Time]
@@ -1591,6 +1625,15 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					syncOpenAIResponsesInstructionsEcho(c, out)
 				}
 				routerTurn.Store(newRouterTurn(out, requestModelForThisFrame))
+				nextFailureTurn := newOpenAIWSPassthroughFailureTurn(c, failureRequest, requestModelForThisFrame, actualModel)
+				previousFailureTurn := failureTurn.Load()
+				previousFailureTurn.mu.Lock()
+				nextFailureTurn.conditionPreviousResponseID = previousFailureTurn.conditionResponseID
+				if nextFailureTurn.conditionPreviousResponseID == "" {
+					nextFailureTurn.conditionPreviousResponseID = previousFailureTurn.conditionPreviousResponseID
+				}
+				previousFailureTurn.mu.Unlock()
+				failureTurn.Store(nextFailureTurn)
 				termination.upstreamWrite.Unlock()
 				acceptedTurn = true
 			}
@@ -1986,6 +2029,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				}
 				eventType, _, _ := parseOpenAIWSEventEnvelope(payload)
 				turn := failureTurn.Load()
+				conditionCtx := turn.conditionContext(payload, turnLifecycle.hasInFlightTurn())
 				defer func() {
 					if eventType != "error" && eventType != "response.failed" {
 						return

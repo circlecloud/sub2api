@@ -56,6 +56,7 @@ func RegisterAdminRoutes(
 
 		// OpenAI OAuth / Login
 		registerOpenAIOAuthRoutes(admin, h)
+		registerLMDetectorBankRoutes(admin, h)
 
 		// 邮件验证码服务
 		registerMailCodeRoutes(admin, h)

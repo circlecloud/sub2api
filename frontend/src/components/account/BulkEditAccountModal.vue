@@ -1762,6 +1762,9 @@
         </div>
       </div>
 
+      <IntelligenceDetectionFields v-if="allIntelligenceEligible" ref="intelligenceFields" v-model="intelligenceConfig" batch :account-ids="accountIds" :disabled="!updateIntelligence">
+        <template #header-actions><div class="mb-3 flex items-center justify-between" data-testid="intelligence-batch-header"><label for="bulk-edit-intelligence-enabled" class="input-label mb-0">{{ t('admin.accounts.intelligence.title') }}</label><input id="bulk-edit-intelligence-enabled" v-model="updateIntelligence" type="checkbox" class="rounded border-gray-300 text-primary-600 focus:ring-primary-500" data-testid="update-intelligence" /></div></template>
+      </IntelligenceDetectionFields>
       <!-- Status -->
       <div class="border-t border-gray-200 pt-4 dark:border-dark-600">
         <div class="mb-3 flex items-center justify-between">
@@ -1869,6 +1872,9 @@
 </template>
 
 <script setup lang="ts">
+import IntelligenceDetectionFields from './IntelligenceDetectionFields.vue'
+import { intelligenceAccountConfigKey } from '@/utils/intelligenceEngine'
+import { intelligenceAccountPayload, isIntelligenceEligible, validateIntelligenceAccount, type IntelligenceAccountConfig } from '@/utils/openaiIntelligenceDetection'
 import { ref, watch, computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
@@ -2169,6 +2175,10 @@ const enableCodexCLIOnlyAppServer = ref(false)
 const enableRpmLimit = ref(false)
 
 // State - field values
+const intelligenceConfig = ref<IntelligenceAccountConfig | null>(null)
+const intelligenceFields = ref<InstanceType<typeof IntelligenceDetectionFields>>()
+const updateIntelligence = ref(false)
+const allIntelligenceEligible = computed(() => targetMode.value === 'selected' && props.accountIds.length > 0 && props.accountIds.every(id => isIntelligenceEligible(props.selectedAccounts?.find(account => account.id === id))))
 const submitting = ref(false)
 const showMixedChannelWarning = ref(false)
 const mixedChannelWarningMessage = ref('')
@@ -2791,6 +2801,12 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
     updates.credentials = credentials
   }
 
+  if (updateIntelligence.value && allIntelligenceEligible.value) {
+    const config = intelligenceAccountPayload(intelligenceConfig.value)
+    // 勾选更新即显式应用默认继承策略，清除目标账号的规则覆盖。
+    if (config.mode === 'inherit') config.rules = null
+    ensureExtra()[intelligenceAccountConfigKey()] = config
+  }
 
   // 同步校验提交数据，避免勾选后切换目标把继承字段写回影子。
   if (!canEditProxy.value) {
@@ -2815,6 +2831,9 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
     if (extra) {
       // 长上下文批改沿用后端按母账号执行、影子计入 inherited_count 的机制。
       for (const field of Object.keys(extra)) {
+        if (field !== 'openai_long_context_billing_enabled' &&
+          !(field === intelligenceAccountConfigKey() && allIntelligenceEligible.value) &&
+          !(field === OPENAI_IMAGE_SIZE_TIERS_EXTRA_KEY && canEditOpenAIImageSizeTiers.value)) delete extra[field]
       }
     }
   }
@@ -2871,7 +2890,22 @@ const preCheckMixedChannelRisk = async (built: Record<string, unknown>): Promise
 }
 
 const handleSubmit = async () => {
-  if (targetMode.value === 'selected' && props.accountIds.length === 0) {
+  if (updateIntelligence.value && allIntelligenceEligible.value && !intelligenceFields.value?.settingsReady) {
+    appStore.showError(t('admin.accounts.intelligence.unavailable'))
+    return
+  }
+  const intelligenceError = updateIntelligence.value && allIntelligenceEligible.value && validateIntelligenceAccount(intelligenceConfig.value)
+  if (intelligenceError) {
+    appStore.showError(t(`admin.settings.openaiIntelligenceDetection.${intelligenceError}`))
+    return
+  }
+  if (submitting.value || capabilityRejected.value) return
+  if (enableOpenAIImageSizeTiers.value && !canEditOpenAIImageSizeTiers.value) {
+    appStore.showError(t('admin.accounts.openai.imageSizeTiersBulkUnavailable'))
+    return
+  }
+  if ((targetMode.value === 'selected' && props.accountIds.length === 0) ||
+    (targetMode.value === 'filtered' && targetPreviewCount.value === 0)) {
     appStore.showError(t('admin.accounts.bulkEdit.noSelection'))
     return
   }
@@ -2921,6 +2955,7 @@ const handleSubmit = async () => {
     enableCodexCLIOnlyAppServer.value ||
     enableCodexFingerprintMode.value ||
     enableRpmLimit.value ||
+    (updateIntelligence.value && allIntelligenceEligible.value) ||
     userMsgQueueMode.value !== null
 
   if (!hasAnyFieldEnabled) {

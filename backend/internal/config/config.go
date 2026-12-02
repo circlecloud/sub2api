@@ -11,6 +11,7 @@ import (
 	"net/textproto"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -92,6 +93,7 @@ type Config struct {
 	Default                 DefaultConfig                 `mapstructure:"default"`
 	RateLimit               RateLimitConfig               `mapstructure:"rate_limit"`
 	Pricing                 PricingConfig                 `mapstructure:"pricing"`
+	LMDetector              LMDetectorConfig              `mapstructure:"lm_detector"`
 	Gateway                 GatewayConfig                 `mapstructure:"gateway"`
 	APIKeyAuth              APIKeyAuthCacheConfig         `mapstructure:"api_key_auth_cache"`
 	APIKeyCreate            APIKeyCreateConfig            `mapstructure:"api_key_create"`
@@ -785,6 +787,11 @@ type TokenRefreshConfig struct {
 	AttemptTimeoutSeconds int `mapstructure:"attempt_timeout_seconds"`
 	// 单个后台刷新周期的总超时（秒）
 	CycleTimeoutSeconds int `mapstructure:"cycle_timeout_seconds"`
+}
+
+// LMDetectorConfig stores immutable LM Detector reference packages.
+type LMDetectorConfig struct {
+	DataDir string `mapstructure:"data_dir"`
 }
 
 type PricingConfig struct {
@@ -2107,6 +2114,17 @@ func load(allowMissingJWTSecret bool) (*Config, error) {
 	if err := viper.Unmarshal(&cfg); err != nil {
 		return nil, fmt.Errorf("unmarshal config error: %w", err)
 	}
+	if strings.TrimSpace(cfg.LMDetector.DataDir) == "" {
+		if oldCache := strings.TrimSpace(viper.GetString("model_fingerprint_bank.cache_dir")); oldCache != "" {
+			cfg.LMDetector.DataDir = filepath.Join(filepath.Dir(oldCache), "intelligence-lm-detector")
+		} else {
+			dataDir := strings.TrimSpace(os.Getenv("DATA_DIR"))
+			if dataDir == "" {
+				dataDir = "data"
+			}
+			cfg.LMDetector.DataDir = filepath.Join(dataDir, "intelligence-lm-detector")
+		}
+	}
 	if trustedProxiesEnvConfigured {
 		cfg.Server.TrustedProxies = normalizeStringSlice(strings.Split(trustedProxiesEnv, ","))
 	}
@@ -2555,6 +2573,7 @@ func setDefaults() {
 	viper.SetDefault("excel.image_generation_timeout_seconds", excelDefaults.ImageGenerationTimeoutSeconds)
 	viper.SetDefault("excel.upload_cache_size", excelDefaults.UploadCacheSize)
 	viper.SetDefault("excel.picture_retry_limit", excelDefaults.PictureRetryLimit)
+
 	// Image storage (async image task result offload to S3-compatible object storage)
 	viper.SetDefault("image_storage.enabled", false)
 	viper.SetDefault("image_storage.region", "auto")
@@ -2615,6 +2634,10 @@ func setDefaults() {
 	viper.SetDefault("pricing.remote_url", "https://raw.githubusercontent.com/Wei-Shaw/model-price-repo/main/model_prices_and_context_window.json")
 	viper.SetDefault("pricing.hash_url", "https://raw.githubusercontent.com/Wei-Shaw/model-price-repo/main/model_prices_and_context_window.sha256")
 	viper.SetDefault("pricing.data_dir", "./data")
+	viper.SetDefault("lm_detector.data_dir", "")
+	// Deployment path alias only: an explicit old cache directory located the
+	// existing LM packages beside it. No old bank content or source is read.
+	viper.SetDefault("model_fingerprint_bank.cache_dir", "")
 	viper.SetDefault("pricing.fallback_file", "./resources/model-pricing/model_prices_and_context_window.json")
 	viper.SetDefault("pricing.override_file", "")
 	viper.SetDefault("pricing.update_interval_hours", 24)

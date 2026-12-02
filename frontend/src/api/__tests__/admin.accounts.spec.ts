@@ -172,6 +172,17 @@ describe('admin accounts api', () => {
     expect(put).not.toHaveBeenCalled()
   })
 
+  it('forwards an explicit abort signal when loading account details', async () => {
+    const signal = new AbortController().signal
+    const response = { id: 42, platform: 'openai' }
+    get.mockResolvedValueOnce({ data: response })
+
+    expect(await getById(42, signal)).toEqual(response)
+    expect(get).toHaveBeenCalledOnce()
+    expect(get.mock.calls[0]).toStrictEqual(['/admin/accounts/42', { signal }])
+    expect(get.mock.calls[0][1].signal).toBe(signal)
+  })
+
   it('round-trips local Excel proxy settings and explicit cleared assignments', async () => {
     const response = { id: 43, parent_account_id: 42, upstream_protocol: 'excel', proxy_id: 9,
       proxy_pool_config: { count: 2, concurrency: 4 }, proxy_pool_assignment: null }

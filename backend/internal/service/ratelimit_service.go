@@ -30,6 +30,7 @@ type RateLimitService struct {
 	timeoutCounterCache   TimeoutCounterCache
 	openAI403CounterCache OpenAI403CounterCache
 	settingService        *SettingService
+	intelligenceService   *OpenAIIntelligenceService
 	tokenCacheInvalidator TokenCacheInvalidator
 	openAIOAuthRecovery   OpenAIOAuthRecoveryScheduler
 	runtimeBlocker        AccountRuntimeBlocker
@@ -64,6 +65,9 @@ type SuccessfulTestRecoveryResult struct {
 // AccountRecoveryOptions 控制账号恢复时的附加行为。
 type AccountRecoveryOptions struct {
 	InvalidateToken bool
+	// PreserveIntelligenceCooldown keeps fingerprint evidence separate from
+	// quota/ordinary-test recovery. Explicit administrator recovery defaults off.
+	PreserveIntelligenceCooldown bool
 }
 
 type geminiUsageCacheEntry struct {
@@ -324,8 +328,7 @@ func (s *RateLimitService) CheckErrorPolicy(ctx context.Context, account *Accoun
 	if account.IsPoolMode() {
 		// 池模式只跳过默认账号状态处理；管理员显式配置的临时不可调度规则仍应生效。
 		// 401 只在非凭据级且命中显式模型级规则时由规则处理，其余保留现有认证错误语义。
-		if tempUnschedRulesApply(account, statusCode, responseBody, tempUnschedulableModel(ctx, nil)) &&
-			s.tryTempUnschedulable(ctx, account, statusCode, responseBody) {
+		if s.tryTempUnschedulableWhenApplicable(ctx, account, statusCode, responseBody, tempUnschedulableModel(ctx, nil)) {
 			return ErrorPolicyTempUnscheduled
 		}
 		return ErrorPolicySkipped
@@ -366,8 +369,7 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 	// 池模式默认不标记本地账号状态；但管理员显式配置的临时不可调度规则优先。
 	// 401 只在非凭据级且命中显式模型级规则时由规则处理，其余保留池模式现有的认证处理。
 	if account.IsPoolMode() && !customErrorCodesEnabled {
-		if tempUnschedRulesApply(account, statusCode, responseBody, tempUnschedulableModel(ctx, nil)) &&
-			s.tryTempUnschedulable(ctx, account, statusCode, responseBody) {
+		if s.tryTempUnschedulableWhenApplicable(ctx, account, statusCode, responseBody, tempUnschedulableModel(ctx, nil)) {
 			return true
 		}
 		slog.Info("pool_mode_error_skipped", "account_id", account.ID, "status_code", statusCode)
@@ -415,10 +417,8 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 
 	// 先尝试临时不可调度规则（401 仅限非凭据级且命中显式模型级规则）
 	// 如果匹配成功，直接返回，不执行后续禁用逻辑
-	if tempUnschedRulesApply(account, statusCode, responseBody, tempUnschedulableModel(ctx, requestedModel)) {
-		if s.tryTempUnschedulable(ctx, account, statusCode, responseBody, firstRequestedModel(requestedModel)) {
-			return true
-		}
+	if s.tryTempUnschedulableWhenApplicable(ctx, account, statusCode, responseBody, tempUnschedulableModel(ctx, requestedModel)) {
+		return true
 	}
 
 	upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(responseBody))
@@ -2307,9 +2307,9 @@ func (s *RateLimitService) UpdateSessionWindow(ctx context.Context, account *Acc
 	// 被动采样：从响应头收集 5h + 7d + 7d_oi utilization，合并为一次 DB 写入
 	s.samplePassiveUsageFromHeaders(ctx, account, headers)
 
-	// 如果状态为allowed且之前有限流，说明窗口已重置，清除限流状态
+	// 窗口允许只证明额度恢复，不构成其他模型的指纹 match。
 	if status == "allowed" && account.IsRateLimited() {
-		if err := s.ClearRateLimit(ctx, account.ID); err != nil {
+		if err := s.clearRateLimit(ctx, account.ID, true); err != nil {
 			slog.Warn("rate_limit_clear_failed", "account_id", account.ID, "error", err)
 		}
 	}
@@ -2429,28 +2429,63 @@ func (s *RateLimitService) samplePassiveUsageFromHeaders(ctx context.Context, ac
 	}
 }
 
-// ClearRateLimit 清除账号的限流状态
+// ClearRateLimit 清除账号的限流状态，保留显式管理员恢复的全量清除语义。
 func (s *RateLimitService) ClearRateLimit(ctx context.Context, accountID int64) error {
+	return s.clearRateLimit(ctx, accountID, false)
+}
 
+type intelligencePreservingModelRateLimitRepository interface {
+	ClearModelRateLimitsExceptIntelligence(context.Context, int64) error
+}
+
+func (s *RateLimitService) clearRateLimit(ctx context.Context, accountID int64, preserveIntelligence bool) error {
+	clearModels := s.accountRepo.ClearModelRateLimits
+	if preserveIntelligence {
+		repo, ok := s.accountRepo.(intelligencePreservingModelRateLimitRepository)
+		if !ok {
+			return fmt.Errorf("source-preserving model cooldown recovery unavailable")
+		}
+		clearModels = repo.ClearModelRateLimitsExceptIntelligence
+	}
 	if err := s.accountRepo.ClearRateLimit(ctx, accountID); err != nil {
 		return err
 	}
 	if err := s.accountRepo.ClearAntigravityQuotaScopes(ctx, accountID); err != nil {
 		return err
 	}
-	if err := s.accountRepo.ClearModelRateLimits(ctx, accountID); err != nil {
+	if err := clearModels(ctx, accountID); err != nil {
 		return err
 	}
 	// 清除限流时一并清理临时不可调度状态，避免周限/窗口重置后仍被本地临时状态阻断。
-	if err := s.accountRepo.ClearTempUnschedulable(ctx, accountID); err != nil {
+	clearTemp := s.accountRepo.ClearTempUnschedulable
+	preserveTemp := false
+	if preserveIntelligence {
+		repo, ok := s.accountRepo.(interface {
+			ClearTempUnschedulableExceptIntelligence(context.Context, int64) error
+		})
+		if ok {
+			clearTemp = repo.ClearTempUnschedulableExceptIntelligence
+			preserveTemp = true
+		}
+	}
+	if err := clearTemp(ctx, accountID); err != nil {
 		return err
 	}
-	if s.tempUnschedCache != nil {
+	if preserveTemp {
+		s.refreshConditionTempCache(ctx, accountID)
+	} else if s.tempUnschedCache != nil {
 		if err := s.tempUnschedCache.DeleteTempUnsched(ctx, accountID); err != nil {
 			slog.Warn("temp_unsched_cache_delete_failed", "account_id", accountID, "error", err)
 		}
 	}
 	s.ResetOpenAI403Counter(ctx, accountID)
+	if preserveTemp {
+		account, err := s.accountRepo.GetByID(ctx, accountID)
+		var state TempUnschedState
+		if err == nil && account != nil && json.Unmarshal([]byte(account.TempUnschedulableReason), &state) == nil && state.Source == IntelligenceConditionSource {
+			return nil
+		}
+	}
 	s.notifyAccountSchedulingBlockCleared(accountID)
 	return nil
 }
@@ -2505,8 +2540,8 @@ func (s *RateLimitService) recoverAccountState(ctx context.Context, accountID in
 	return result, nil
 }
 
-// RecoverAccountAfterSuccessfulTest 将一次成功测试视为正常请求，
-// 按需恢复 error / rate-limit / overload / temp-unsched / model-rate-limit 等运行时状态。
+// RecoverAccountAfterSuccessfulTest 按需恢复普通测试确认的瞬态运行时状态。
+// 普通连通成功不构成模型指纹 match，保留所有内部降智来源的冷却。
 func (s *RateLimitService) RecoverAccountAfterSuccessfulTest(ctx context.Context, accountID int64) (*SuccessfulTestRecoveryResult, error) {
 	return s.recoverAccountState(ctx, accountID, AccountRecoveryOptions{PreserveIntelligenceCooldown: true})
 }
@@ -2530,7 +2565,7 @@ func (s *RateLimitService) ClearTempUnschedulable(ctx context.Context, accountID
 	return modelClearErr
 }
 
-func hasRecoverableRuntimeState(account *Account) bool {
+func hasRecoverableRuntimeStateForRecovery(account *Account, preserveIntelligence bool) bool {
 	if account == nil {
 		return false
 	}
@@ -3133,6 +3168,36 @@ func (s *RateLimitService) triggerTempUnschedulable(ctx context.Context, account
 	}
 	if localExcelRule {
 		state.Source = excelLocalTempRuleSource
+	}
+	if run := conditionRun(ctx); run != nil {
+		state.Source, state.TaskID, state.Phase = IntelligenceConditionSource, run.TaskID, run.Phase
+		state.TriggerCount, state.TriggerThreshold, state.TriggerWindowMinutes = run.Count, run.Rule.Threshold, run.Rule.WindowMinutes
+		// Pause ownership follows the trigger; lease checks follow the sample.
+		state.Model = modelKey
+		state.SampleModel = run.SampleUpstreamModel
+		state.RequestModel = run.SampleRequestModel
+		state.LinkedGroupID = run.LinkedGroupID
+		repo, ok := s.accountRepo.(intelligenceConditionRepository)
+		if !ok {
+			return false
+		}
+		scope := ""
+		if modelScoped {
+			scope = modelKey
+		}
+		owner := ""
+		if run.Paused {
+			owner = run.TaskID
+		}
+		written, err := repo.SetIntelligenceTempUnschedulable(ctx, account.ID, scope, state, owner)
+		if err != nil || !written {
+			return false
+		}
+		if !modelScoped {
+			s.refreshConditionTempCache(ctx, account.ID)
+			s.notifyAccountSchedulingBlocked(account, until, IntelligenceConditionSource)
+		}
+		return true
 	}
 
 	reason := ""
