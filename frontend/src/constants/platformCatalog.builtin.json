@@ -22,6 +22,12 @@
       "litellm_provider": "gemini"
     },
     {
+      "id": "kiro",
+      "display_name": "Kiro",
+      "gateway": "kiro",
+      "cn_provider": false
+    },
+    {
       "id": "antigravity",
       "display_name": "Antigravity",
       "gateway": "antigravity",
@@ -284,6 +290,7 @@
     "anthropic",
     "gemini",
     "openai",
+    "kiro",
     "antigravity",
     "grok",
     "kimi",

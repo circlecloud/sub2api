@@ -19,6 +19,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
@@ -39,6 +40,7 @@ import (
 type OpenAIGatewayHandler struct {
 	compositeResolver          *service.CompositeRouteResolver
 	gatewayService             *service.OpenAIGatewayService
+	kiroGatewayService         *service.KiroGatewayService
 	billingCacheService        *service.BillingCacheService
 	usageService               *service.UsageService
 	apiKeyService              *service.APIKeyService
@@ -215,7 +217,7 @@ func resolveOpenAIMessagesDispatchMappedModel(c *gin.Context, apiKey *service.AP
 	if apiKey == nil || apiKey.Group == nil {
 		return ""
 	}
-	// composite 解析到 grok/CN/OpenCode 目标时调度级映射不适用（Group 级映射的
+	// composite 解析到 grok/CN/OpenCode Go 目标时调度级映射不适用（Group 级映射的
 	// gpt-5.x 默认值是 openai 专属,发给这些上游必错）,模型改写交给账号级 model_mapping。
 	if apiKey.Group.Platform == service.PlatformComposite && c != nil && c.Request != nil {
 		if platform, ok := service.ResolvedTargetPlatformFromContext(c.Request.Context()); ok &&
@@ -294,11 +296,19 @@ func wrapUsageRecordTaskContext(parent context.Context, task service.UsageRecord
 
 func openAICompatibleRequestPlatform(ctx context.Context, apiKey *service.APIKey) string {
 	if platform, ok := service.ResolvedTargetPlatformFromContext(ctx); ok {
+		platform = strings.TrimSpace(platform)
+		if platform == service.PlatformKiro {
+			return service.PlatformKiro
+		}
 		// 保留 grok 与国产供应商原值，其他归一为 openai（与调度器精确匹配语义一致）。
 		return service.NormalizeOpenAICompatiblePlatform(platform)
 	}
 	if apiKey != nil && apiKey.Group != nil {
-		return service.NormalizeOpenAICompatiblePlatform(apiKey.Group.Platform)
+		platform := strings.TrimSpace(apiKey.Group.Platform)
+		if platform == service.PlatformKiro {
+			return service.PlatformKiro
+		}
+		return service.NormalizeOpenAICompatiblePlatform(platform)
 	}
 	return service.PlatformOpenAI
 }
@@ -324,14 +334,16 @@ func allowOpenAICompatibleMessagesDispatch(c *gin.Context, apiKey *service.APIKe
 	if apiKey == nil || apiKey.Group == nil {
 		return true
 	}
-	if apiKey.Group.Platform == service.PlatformGrok {
+	platform := strings.TrimSpace(apiKey.Group.Platform)
+	switch platform {
+	case service.PlatformGrok:
 		return true
 	}
 	// 国产供应商分组与 grok 同语义:/v1/messages 就是其主要服务形态(anthropic
 	// 协议账号原生直通 Claude Code),无需 allow_messages_dispatch 开关授权——
 	// 该开关对非 openai/composite 平台恒被 sanitizeGroupMessagesDispatchFields 置 false,
 	// 若不豁免,CN 分组将永远 403。
-	if service.IsMultiProtocolAPIKeyProvider(apiKey.Group.Platform) {
+	if service.IsMultiProtocolAPIKeyProvider(platform) {
 		return true
 	}
 	// composite 分组解析到 grok/CN/OpenCode Go 目标时与对应独立分组同语义豁免；
@@ -348,7 +360,7 @@ func allowOpenAICompatibleMessagesDispatch(c *gin.Context, apiKey *service.APIKe
 func openAICompatibleTextTargetAllowed(c *gin.Context, apiKey *service.APIKey, model string) bool {
 	return compositeTargetPlatformAllowed(c, apiKey, model,
 		domain.PlatformIDsWhere(func(spec domain.PlatformSpec) bool {
-			return spec.Gateway == domain.PlatformGatewayOpenAI
+			return spec.Gateway == domain.PlatformGatewayOpenAI || spec.ID == service.PlatformKiro
 		})...)
 }
 
@@ -370,6 +382,7 @@ func NewOpenAIGatewayHandler(
 	gatewayService *service.OpenAIGatewayService,
 	deps ...any,
 ) *OpenAIGatewayHandler {
+	var kiroGatewayService *service.KiroGatewayService
 	var concurrencyService *service.ConcurrencyService
 	var billingCacheService *service.BillingCacheService
 	var usageService *service.UsageService
@@ -383,6 +396,8 @@ func NewOpenAIGatewayHandler(
 	var cfg *config.Config
 	for _, dep := range deps {
 		switch v := dep.(type) {
+		case *service.KiroGatewayService:
+			kiroGatewayService = v
 		case *service.ConcurrencyService:
 			concurrencyService = v
 		case *service.BillingCacheService:
@@ -443,10 +458,18 @@ func (h *OpenAIGatewayHandler) SetKiroGatewayService(kiroGatewayService *service
 	if h == nil {
 		return
 	}
+	h.kiroGatewayService = kiroGatewayService
 }
 
 // Responses handles OpenAI Responses API endpoint
 // POST /openai/v1/responses
+func openAIChannelRestrictionDecision(err error) service.OpenAIAccountScheduleDecision {
+	return service.OpenAIAccountScheduleDecision{
+		FailureReason: service.OpenAISelectionFailureReasonChannelModelRestricted,
+		FailureDetail: strings.TrimSpace(err.Error()),
+	}
+}
+
 func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	// 局部兜底：确保该 handler 内部任何 panic 都不会击穿到进程级。
 	streamStarted := false
@@ -668,11 +691,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		forwardModel,
 		legacyCompact,
 	))
-
-	// 提前校验 function_call_output 是否具备可关联上下文，避免上游 400。
-	if !h.validateFunctionCallOutputRequest(c, body, reqLog) {
-		return
-	}
+	c.Request = c.Request.WithContext(h.withOpenAIImageGenerationToolContext(c, apiKey, service.OpenAIImageProtocolResponses, forwardModel, body, imageTask))
+	imageSizeRouted := requestPlatform == service.PlatformOpenAI && (imageTask != nil || imageIntent || service.IsOpenAIImageGenerationModel(forwardModel))
+	imageSize := service.OpenAIResponsesImageRequestSize(body)
 
 	// 绑定错误透传服务，允许 service 层在非 failover 错误场景复用规则。
 	if h.errorPassthroughService != nil {
@@ -681,7 +702,6 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 
 	// Get subscription info (may be nil)
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
-	requestPlatform := openAICompatibleRequestPlatform(c.Request.Context(), apiKey)
 
 	service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
 	routingStart := time.Now()
@@ -729,6 +749,43 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	))
 	requireCompact := legacyCompact
 	needsResponses := nativeV2 || legacyCompact
+	var requireOpenAICompact bool
+	var requiredCapability service.OpenAIEndpointCapability
+	var nativeResponsesCompatMessage string
+	refreshResponsesRequiredCapability := func() {
+		requireOpenAICompact = requireCompact && requestPlatform == service.PlatformOpenAI
+		requiredCapability = openAIResponsesRequiredCapabilityForRequest(imageIntent, needsResponses, requestPlatform)
+		nativeResponsesCompatMessage = ""
+		if requestPlatform == service.PlatformGrok {
+			requiredCapability = service.OpenAIEndpointCapabilityChatCompletions
+		} else if requireOpenAICompact {
+			requiredCapability = service.OpenAIEndpointCapabilityResponsesCompact
+		} else {
+			nativeReasons := apicompat.ResponsesRequestNativeResponsesReasonsFromBody(body)
+			requiresNativeResponses := nativeV2 || len(nativeReasons) > 0
+			if !nativeV2 && requiresNativeResponses && requestPlatform == service.PlatformKiro {
+				requiresNativeResponses = false
+				for _, reason := range nativeReasons {
+					switch strings.TrimSpace(reason) {
+					case "include", "reasoning.summary", "tools":
+						// Kiro 兼容层会丢弃 include、reasoning.summary 和非 function tools。
+					case "input":
+						requiresNativeResponses = !apicompat.ResponsesRequestInputOnlyKiroCompatSoftNativeItemsFromBody(body)
+					default:
+						requiresNativeResponses = true
+					}
+					if requiresNativeResponses {
+						break
+					}
+				}
+			}
+			if requiresNativeResponses {
+				requiredCapability = service.OpenAIEndpointCapabilityResponsesNative
+				nativeResponsesCompatMessage = "This request requires native /v1/responses semantics and cannot use stateless /v1/responses compatibility; unsupported fields: " + strings.Join(nativeReasons, ", ")
+			}
+		}
+	}
+	refreshResponsesRequiredCapability()
 	if h.maybeHandleResponsesImageRoute(
 		c,
 		apiKey,
@@ -763,17 +820,33 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	var lastFailoverErr *service.UpstreamFailoverError
 	var oauth429FailoverState service.OpenAIOAuth429FailoverState
 	var passthroughFailoverState openAIPassthroughFailoverState
-
-	// 生图意图的 /v1/responses 请求必须调度到确实支持 Responses API 的账号，否则
-	// 会在 forward 阶段被静默降级为无法生图的 Chat Completions 直转（#4417）。
-	// 仅对 OpenAI 平台生效：Grok 生图走独立的 forwardGrokResponses 路径，不应被过滤。
-	// 复用前置权限与并发阶段在未修改 body 上确认的显式生图意图，避免大 tools 请求重复扫描。
-	// 该判断已排除 Codex 被动 image_gen namespace，避免 CC-only 账号被误过滤（#4476）。
-	needsResponses := nativeV2 || legacyCompact
-	requiredCapability := openAIResponsesRequiredCapabilityForRequest(imageIntent, needsResponses, requestPlatform)
-	imageSizeRouted := imageIntent && requestPlatform == service.PlatformOpenAI
-	imageSize := ""
-	if imageSizeRouted {
+	var lastAccountSlotWaitErr error
+	var rectifierRetrySelection *service.AccountSelectionResult
+	var pendingImageCooldown pendingOpenAIImageCooldownState
+	defer pendingImageCooldown.discard()
+	resetAccountFailoverAfterBillingGroupAdvance := func() {
+		failedAccountIDs = make(map[int64]struct{})
+		sameAccountRetryCount = make(map[int64]int)
+		lastFailoverErr = nil
+		lastAccountSlotWaitErr = nil
+		switchCount = 0
+		rectifierState.reset()
+		rectifierRetrySelection = nil
+	}
+	refreshResponsesBillingGroupRouteContext := func() {
+		resetAccountFailoverAfterBillingGroupAdvance()
+		channelMapping, _ = h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, reqModel)
+		forwardBody = openAIModelMappedBody(body, channelMapping.Mapped, channelMapping.MappedModel, h.gatewayService.ReplaceModelInBody)
+		forwardModel = openAIChannelForwardModel(channelMapping, reqModel)
+		requestPlatform = openAICompatibleRequestPlatform(c.Request.Context(), apiKey)
+		imageIntent = service.IsExplicitImageGenerationIntent("/v1/responses", forwardModel, forwardBody)
+		refreshResponsesRequiredCapability()
+		if imageIntent && requestPlatform == service.PlatformOpenAI {
+			requiredCapability = service.OpenAIEndpointCapabilityResponsesNative
+		}
+		c.Request = c.Request.WithContext(service.WithOpenAIForwardModel(c.Request.Context(), forwardModel, legacyCompact))
+		c.Request = c.Request.WithContext(h.withOpenAIImageGenerationToolContext(c, apiKey, service.OpenAIImageProtocolResponses, forwardModel, body))
+		imageSizeRouted = requestPlatform == service.PlatformOpenAI && imageIntent
 		imageSize = service.OpenAIResponsesImageRequestSize(body)
 		c.Request = c.Request.WithContext(service.WithOpenAIImageSizeRouting(c.Request.Context(), imageSize))
 	}
@@ -845,10 +918,21 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				}
 				cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, reqModel, reqModel, requestPlatform)
 				cls = classifySelectionFailureError(err, cls)
-				if !cls.ModelNotFound {
-					markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
+				clientMessage := openAIResponsesEndpointCapabilityClientMessage(err, requiredCapability)
+				if clientMessage == "" {
+					clientMessage = service.ResolveOpenAIEndpointCapabilityClientMessage(scheduleDecision.FailureReason, requiredCapability)
 				}
-				h.handleStreamingAwareError(c, cls.Status, cls.ErrType, cls.Message, streamStarted)
+				if clientMessage != "" {
+					markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
+					h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", clientMessage, streamStarted)
+					return
+				}
+				if cls.ModelNotFound {
+					h.handleStreamingAwareError(c, cls.Status, cls.ErrType, cls.Message, streamStarted)
+					return
+				}
+				markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
+				h.handleOpenAINoAvailableAccounts(c, http.StatusServiceUnavailable, apiKey.GroupID, apiKey.Group, reqModel, scheduleDecision, err, len(failedAccountIDs), streamStarted)
 				return
 			}
 			if lastFailoverErr != nil {
@@ -863,7 +947,8 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			if !cls.ModelNotFound {
 				markOpsRoutingCapacityLimited(c)
 			}
-			h.handleStreamingAwareError(c, cls.Status, cls.ErrType, cls.Message, streamStarted)
+			markOpsRoutingCapacityLimited(c)
+			h.handleOpenAINoAvailableAccounts(c, http.StatusServiceUnavailable, apiKey.GroupID, apiKey.Group, reqModel, scheduleDecision, service.ErrNoAvailableAccounts, len(failedAccountIDs), streamStarted)
 			return
 		}
 		if previousResponseID != "" && selection != nil && selection.Account != nil {
@@ -910,6 +995,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		if rejectSelectedAccountIfModerated(c, account.ID, selectionReleaseFunc(selection), h.openAISecurityAuditError) {
 			return
 		}
+		// 选号后再按目标校验，让安全切组仍可进入明确的 Kiro 兼容路径。
 		sessionHash = ensureOpenAIPoolModeSessionHash(sessionHash, account)
 		reqLog.Debug("openai.account_selected", zap.Int64("account_id", account.ID), zap.String("account_name", account.Name))
 		setOpsSelectedAccount(c, account.ID, account.Platform)
@@ -964,7 +1050,15 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					accountReleaseFunc()
 				}
 			}()
-			return h.gatewayService.Forward(c.Request.Context(), c, account, attemptBody)
+			if account.Platform == service.PlatformKiro {
+				service.SetActualOpenAIUpstreamEndpoint(c, EndpointKiroGenerate)
+				if h.kiroGatewayService == nil {
+					return nil, errors.New("kiro gateway service unavailable")
+				}
+				gatewayResult, forwardErr := h.kiroGatewayService.ForwardAsResponses(service.WithKiroCacheKey(forwardCtx, kiroCacheKey), c, account, forwardBodyForAccount, parsedReq)
+				return service.OpenAIForwardResultFromGatewayForwardResult(gatewayResult), forwardErr
+			}
+			return h.gatewayService.Forward(forwardCtx, c, account, attemptBody)
 		}()
 		if h.handleForwardRequestBodyMemoryOverload(c, err, streamStarted) {
 			return
@@ -1455,12 +1549,29 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 
 	if err := h.billingCacheService.CheckBillingEligibility(c.Request.Context(), apiKey.User, apiKey, apiKey.Group, subscription, service.QuotaPlatform(c.Request.Context(), apiKey)); err != nil {
 		reqLog.Info("openai_messages.billing_eligibility_check_failed", zap.Error(err))
-		status, code, message, retryAfter := billingErrorDetails(err)
-		if retryAfter > 0 {
-			c.Header("Retry-After", strconv.Itoa(retryAfter))
+		if tryAdvanceAPIKeyToNextBillingGroupAfterValidationFailure(c, &apiKey, &subscription, err, streamStarted, false, func(nextKey *service.APIKey, nextSub *service.UserSubscription) error {
+			if !compositePlatformYieldPending(c) && !allowOpenAICompatibleMessagesDispatch(c, nextKey) {
+				return service.ErrGroupEndpointNotSupported
+			}
+			return h.billingCacheService.CheckBillingEligibility(c.Request.Context(), nextKey.User, nextKey, nextKey.Group, nextSub, service.QuotaPlatform(c.Request.Context(), nextKey))
+		}) {
+			if compositePlatformYieldPending(c) {
+				return
+			}
+			channelMappingMsg, _ = h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, reqModel)
+			preferredMappedModel = resolveOpenAIMessagesDispatchMappedModel(c, apiKey, reqModel)
+			requestPlatform = openAICompatibleRequestPlatform(c.Request.Context(), apiKey)
+		} else {
+			if h.handleAnthropicMultiGroupRouteUnavailable(c, streamStarted) {
+				return
+			}
+			status, code, message, reason, metadata, retryAfter := billingErrorDetailsWithMetadata(c.Request, err)
+			if retryAfter > 0 {
+				c.Header("Retry-After", strconv.Itoa(retryAfter))
+			}
+			h.anthropicStreamingAwareErrorWithMetadata(c, status, code, message, reason, metadata, streamStarted)
+			return
 		}
-		h.anthropicStreamingAwareError(c, status, code, message, streamStarted)
-		return
 	}
 
 	// 余额模式在途预留（与计费同口径估算；计费任务扣减余额缓存后才释放）。
@@ -1505,6 +1616,50 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 	var lastFailoverErr *service.UpstreamFailoverError
 	var oauth429FailoverState service.OpenAIOAuth429FailoverState
 	effectiveMappedModel := preferredMappedModel
+	refreshMessagesRectifierContext := func() {
+		schedulerBucket = h.gatewayService.ResolveOpenAISchedulerBucketString(apiKey.GroupID)
+		messageRectifierMapping = channelMappingMsg
+		if strings.TrimSpace(preferredMappedModel) != "" {
+			messageRectifierMapping = service.ChannelMappingResult{Mapped: true, MappedModel: preferredMappedModel}
+		}
+		rectifierScope = openAIStreamRectifierScope(EndpointMessages, reqModel, messageRectifierMapping, apiKey.GroupID)
+		requestRectifierCtx = service.WithOpenAIStreamRectifierAdaptiveScope(c.Request.Context(), rectifierScope)
+		rectifierPolicy = h.gatewayService.ResolveOpenAIStreamRectifierPolicy(requestRectifierCtx)
+		requestRectifierCtx = service.WithOpenAIStreamRectifierPolicy(requestRectifierCtx, rectifierPolicy)
+		recordRectifierSamples = shouldRecordOpenAIStreamRectifierSamples(reqStream, rectifierPolicy)
+	}
+	resetMessageAccountFailoverAfterBillingGroupAdvance := func() {
+		failedAccountIDs = make(map[int64]struct{})
+		sameAccountRetryCount = make(map[int64]int)
+		lastFailoverErr = nil
+		lastAccountSlotWaitErr = nil
+		switchCount = 0
+		rectifierState.reset()
+		rectifierRetrySelection = nil
+	}
+	refreshMessagesBillingGroupRouteContext := func() {
+		resetMessageAccountFailoverAfterBillingGroupAdvance()
+		preferredMappedModel = resolveOpenAIMessagesDispatchMappedModel(c, apiKey, reqModel)
+		effectiveMappedModel = preferredMappedModel
+		channelMappingMsg, _ = h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, reqModel)
+		requestPlatform = openAICompatibleRequestPlatform(c.Request.Context(), apiKey)
+		requiredCapability = service.OpenAIEndpointCapabilityMessages
+		if requestPlatform != service.PlatformOpenAI {
+			requiredCapability = service.OpenAIEndpointCapabilityChatCompletions
+		}
+		refreshMessagesRectifierContext()
+		if c.Keys != nil {
+			delete(c.Keys, openAIQuotaBalanceEventWrittenKey)
+		}
+	}
+	advanceToNextEligibleMessagesBillingGroup := func(failure error) bool {
+		return tryAdvanceAPIKeyToNextBillingGroupValidated(c, &apiKey, &subscription, failure, streamStarted, false, func(nextKey *service.APIKey, nextSub *service.UserSubscription) error {
+			if !compositePlatformYieldPending(c) && !allowOpenAICompatibleMessagesDispatch(c, nextKey) {
+				return service.ErrGroupEndpointNotSupported
+			}
+			return h.billingCacheService.CheckBillingEligibility(c.Request.Context(), nextKey.User, nextKey, nextKey.Group, nextSub, service.QuotaPlatform(c.Request.Context(), nextKey))
+		})
+	}
 
 	// 分组利润控制：Messages 文本入口同样请求级装门并固定 pricingAt。
 	msgPricingCtx, pricingAt := h.gatewayService.WithOpenAIRequestPricingContext(c.Request.Context(), apiKey.GroupID)
@@ -1611,7 +1766,6 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		forwardStart := time.Now()
 
 		defaultMappedModel := strings.TrimSpace(effectiveMappedModel)
-		// 应用渠道模型映射到请求体
 		forwardBody := mappedBodyForMessages(channelMappingMsg.Mapped, channelMappingMsg.MappedModel)
 		rectifierUpstreamModel := service.ResolveOpenAIStreamRectifierUpstreamModel(account, strings.TrimSpace(gjson.GetBytes(forwardBody, "model").String()), defaultMappedModel)
 		rectifierScope = openAIStreamRectifierScopeForModel(rectifierUpstreamModel, apiKey.GroupID, EndpointMessages)
@@ -2848,6 +3002,8 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	}()
 	wsConn.SetReadLimit(service.ResolveOpenAIWSClientReadLimitBytes(h.cfg))
 
+	ctx = bindOpenAIWSQueueNotifier(ctx, wsConn)
+	c.Request = c.Request.WithContext(ctx)
 	firstMessageTimeout := service.ResolveOpenAIWSClientFirstMessageTimeout(h.cfg)
 	msgType, firstMessage, err := service.ReadOpenAIWSClientMessage(
 		ctx,

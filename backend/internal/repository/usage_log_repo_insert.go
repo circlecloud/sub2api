@@ -98,6 +98,7 @@ var usageLogInsertArgTypes = [...]string{
 	"integer",     // upstream_latency_ms
 	"integer",     // stream_first_event_ms
 	"text",        // upstream_request_id
+	"numeric",     // context_usage_percentage
 	"text",        // session_id
 	"boolean",     // native_compaction_v2
 	"integer",     // cache_creation_30m_tokens
@@ -316,6 +317,7 @@ func (r *usageLogRepository) createSingle(ctx context.Context, sqlq sqlExecutor,
 			upstream_latency_ms,
 			stream_first_event_ms,
 			upstream_request_id,
+			context_usage_percentage,
 			session_id,
 			native_compaction_v2,
 			cache_creation_30m_tokens,
@@ -796,6 +798,7 @@ func buildUsageLogBatchInsertQuery(keys []string, preparedByKey map[string]usage
 			upstream_latency_ms,
 			stream_first_event_ms,
 			upstream_request_id,
+			context_usage_percentage,
 			session_id,
 			native_compaction_v2,
 			cache_creation_30m_tokens,
@@ -907,6 +910,7 @@ func buildUsageLogBatchInsertQuery(keys []string, preparedByKey map[string]usage
 				upstream_latency_ms,
 				stream_first_event_ms,
 				upstream_request_id,
+				context_usage_percentage,
 				session_id,
 				native_compaction_v2,
 				cache_creation_30m_tokens,
@@ -988,6 +992,7 @@ func buildUsageLogBatchInsertQuery(keys []string, preparedByKey map[string]usage
 				upstream_latency_ms,
 				stream_first_event_ms,
 				upstream_request_id,
+				context_usage_percentage,
 				session_id,
 				native_compaction_v2,
 				cache_creation_30m_tokens,
@@ -1109,6 +1114,7 @@ func buildUsageLogBestEffortInsertQuery(preparedList []usageLogInsertPrepared) (
 			upstream_latency_ms,
 			stream_first_event_ms,
 			upstream_request_id,
+			context_usage_percentage,
 			session_id,
 			native_compaction_v2,
 			cache_creation_30m_tokens,
@@ -1216,6 +1222,7 @@ func buildUsageLogBestEffortInsertQuery(preparedList []usageLogInsertPrepared) (
 			upstream_latency_ms,
 			stream_first_event_ms,
 			upstream_request_id,
+			context_usage_percentage,
 			session_id,
 			native_compaction_v2,
 			cache_creation_30m_tokens,
@@ -1297,6 +1304,7 @@ func buildUsageLogBestEffortInsertQuery(preparedList []usageLogInsertPrepared) (
 			upstream_latency_ms,
 			stream_first_event_ms,
 			upstream_request_id,
+			context_usage_percentage,
 			session_id,
 			native_compaction_v2,
 			cache_creation_30m_tokens,
@@ -1386,6 +1394,7 @@ func execUsageLogInsertNoResult(ctx context.Context, sqlq sqlExecutor, prepared 
 			upstream_latency_ms,
 			stream_first_event_ms,
 			upstream_request_id,
+			context_usage_percentage,
 			session_id,
 			native_compaction_v2,
 			cache_creation_30m_tokens,
@@ -1431,6 +1440,10 @@ func prepareUsageLogInsert(log *service.UsageLog) usageLogInsertPrepared {
 	upstreamLatency := nullInt(log.UpstreamLatencyMs)
 	streamFirstEvent := nullInt(log.StreamFirstEventMs)
 	upstreamRequestID := nullString(log.UpstreamRequestID)
+	contextUsagePercentage := sql.NullFloat64{}
+	if log.ContextUsagePercentage != nil {
+		contextUsagePercentage = sql.NullFloat64{Float64: *log.ContextUsagePercentage, Valid: true}
+	}
 	userAgent := nullString(log.UserAgent)
 	ipAddress := nullString(log.IPAddress)
 	imageSize := nullString(log.ImageSize)

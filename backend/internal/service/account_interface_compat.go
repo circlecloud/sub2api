@@ -202,3 +202,43 @@ func accountInterfaceCapabilityFromOpenAIEndpoint(requiredCapability OpenAIEndpo
 	}
 }
 
+// OpenAIForwardResultFromGatewayForwardResult adapts Kiro/Gateway forwarding
+// results so OpenAI-platform handlers can reuse the existing OpenAI usage path.
+func OpenAIForwardResultFromGatewayForwardResult(result *ForwardResult) *OpenAIForwardResult {
+	if result == nil {
+		return nil
+	}
+	// ClaudeUsage 的 input/cache_read/cache_creation 互斥；OpenAI 记账把 InputTokens
+	// 视为含缓存的总输入并扣除缓存分项，因此这里合回总数。
+	totalInputTokens := result.Usage.InputTokens + result.Usage.CacheReadInputTokens + result.Usage.CacheCreationInputTokens
+	usage := OpenAIUsage{
+		InputTokens:              totalInputTokens,
+		OutputTokens:             result.Usage.OutputTokens,
+		CacheCreationInputTokens: result.Usage.CacheCreationInputTokens,
+		CacheReadInputTokens:     result.Usage.CacheReadInputTokens,
+		TextInputTokens:          totalInputTokens,
+		TextOutputTokens:         normalizeOpenAITextOutputBreakdown(result.Usage.OutputTokens, 0, result.Usage.ImageOutputTokens, result.Usage.ThinkingTokens),
+		ImageOutputTokens:        result.Usage.ImageOutputTokens,
+		ThinkingTokens:           result.Usage.ThinkingTokens,
+	}
+	return &OpenAIForwardResult{
+		RequestID:              result.RequestID,
+		Usage:                  usage,
+		Model:                  result.Model,
+		UpstreamModel:          result.UpstreamModel,
+		ReasoningEffort:        result.ReasoningEffort,
+		Stream:                 result.Stream,
+		Duration:               result.Duration,
+		FirstTokenMs:           result.FirstTokenMs,
+		FirstByteMs:            result.FirstByteMs,
+		StreamFirstEventMs:     result.StreamFirstEventMs,
+		ResponseHeaders:        result.ResponseHeaders.Clone(),
+		ImageCount:             result.ImageCount,
+		ImageInputCount:        result.ImageInputCount,
+		FileInputCount:         result.FileInputCount,
+		ImageSize:              result.ImageSize,
+		CreditCost:             result.CreditCost,
+		UpstreamUsage:          result.UpstreamUsage,
+		ContextUsagePercentage: cloneFloat64Ptr(result.ContextUsagePercentage),
+	}
+}

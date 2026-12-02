@@ -32,6 +32,9 @@ type ResolvedPricing struct {
 	// 按次/图片模式：默认价格（未命中层级时使用）
 	DefaultPerRequestPrice float64
 
+	// Credit 模式：每上游 credit 的 USD 单价。
+	CreditUSDPerUnit float64
+
 	// 来源标识
 	Source string // "channel", "litellm", "fallback"
 
@@ -95,6 +98,14 @@ func (r *ModelPricingResolver) Resolve(ctx context.Context, input PricingInput) 
 			if mode == "" {
 				mode = BillingModeToken
 			}
+			if mode == BillingModeCredit {
+				resolved := &ResolvedPricing{
+					Mode:   mode,
+					Source: PricingSourceChannel,
+				}
+				r.applyCreditOverrides(chPricing, resolved)
+				return resolved
+			}
 			if mode == BillingModePerRequest || mode == BillingModeImage || mode == BillingModeVideo {
 				resolved := &ResolvedPricing{
 					Mode:           mode,
@@ -137,6 +148,10 @@ func (r *ModelPricingResolver) resolveConfiguredPricing(config *ChannelModelPric
 		mode = BillingModeToken
 	}
 	resolved := &ResolvedPricing{Mode: mode, Source: source, channelPricing: config}
+	if mode == BillingModeCredit {
+		r.applyCreditOverrides(config, resolved)
+		return resolved
+	}
 	if mode == BillingModePerRequest || mode == BillingModeImage || mode == BillingModeVideo {
 		r.applyRequestTierOverrides(config, resolved)
 		return resolved
@@ -246,6 +261,8 @@ func (r *ModelPricingResolver) applyChannelOverrides(ctx context.Context, groupI
 		r.applyTokenOverrides(chPricing, resolved)
 	case BillingModePerRequest, BillingModeImage, BillingModeVideo:
 		r.applyRequestTierOverrides(chPricing, resolved)
+	case BillingModeCredit:
+		r.applyCreditOverrides(chPricing, resolved)
 	}
 }
 
@@ -310,6 +327,15 @@ func (r *ModelPricingResolver) applyRequestTierOverrides(chPricing *ChannelModel
 	resolved.RequestTiers = filterValidIntervals(chPricing.Intervals)
 	if chPricing.PerRequestPrice != nil {
 		resolved.DefaultPerRequestPrice = *chPricing.PerRequestPrice
+	}
+}
+
+// applyCreditOverrides 应用 credit 模式的渠道覆盖。
+// 复用 PerRequestPrice 字段表示 USD / upstream credit。
+func (r *ModelPricingResolver) applyCreditOverrides(chPricing *ChannelModelPricing, resolved *ResolvedPricing) {
+	resolved.IgnoreGroupRateMultiplier = chPricing.IgnoreGroupRateMultiplier
+	if chPricing.PerRequestPrice != nil {
+		resolved.CreditUSDPerUnit = *chPricing.PerRequestPrice
 	}
 }
 

@@ -1,6 +1,13 @@
 package admin
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -127,6 +134,120 @@ func TestAccountHandlerGetBatchAvailableModels_OpenAIWebUsesImageCatalog(t *test
 	ids := collectAvailableModelIDs(resp.Data.Models)
 	require.Equal(t, []string{"gpt-image-2", "gpt-image-2.5"}, ids)
 	require.NotContains(t, ids, "gpt-5.5")
+}
+
+func TestAccountHandlerGetBatchAvailableModels_KiroFreeSignatureUsesLatestFreeModelList(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	svc := &batchAvailableModelsAdminService{
+		stubAdminService: newStubAdminService(),
+		projectionAccounts: []*service.Account{
+			{
+				ID:          303,
+				Name:        "kiro-free-a",
+				Platform:    service.PlatformKiro,
+				Type:        service.AccountTypeOAuth,
+				Credentials: map[string]any{},
+				Extra: map[string]any{
+					"kiro_subscription_title": "KIRO FREE",
+				},
+			},
+			{
+				ID:          404,
+				Name:        "kiro-free-b",
+				Platform:    service.PlatformKiro,
+				Type:        service.AccountTypeOAuth,
+				Credentials: map[string]any{},
+				Extra: map[string]any{
+					"kiro_subscription_title": "KIRO FREE",
+				},
+			},
+		},
+	}
+
+	handler := NewAccountHandler(svc, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	method := reflect.ValueOf(handler).MethodByName("GetBatchAvailableModels")
+	require.True(t, method.IsValid(), "AccountHandler should expose GetBatchAvailableModels")
+
+	rec := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(rec)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/models/batch", bytes.NewReader([]byte(`{"account_ids":[303,404]}`)))
+	ctx.Request.Header.Set("Content-Type", "application/json")
+
+	method.Call([]reflect.Value{reflect.ValueOf(ctx)})
+
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var resp struct {
+		Data struct {
+			Count          int `json:"count"`
+			SignatureCount int `json:"signature_count"`
+			Models         []struct {
+				ID string `json:"id"`
+			} `json:"models"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, 2, resp.Data.Count)
+	require.Equal(t, 1, resp.Data.SignatureCount)
+	require.Equal(t, expectedKiroFreeModelIDs(), collectAvailableModelIDs(resp.Data.Models))
+}
+
+func TestAccountHandlerGetBatchAvailableModels_KiroFreeAndPaidUseSeparateSignatures(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	svc := &batchAvailableModelsAdminService{
+		stubAdminService: newStubAdminService(),
+		projectionAccounts: []*service.Account{
+			{
+				ID:          505,
+				Name:        "kiro-power",
+				Platform:    service.PlatformKiro,
+				Type:        service.AccountTypeOAuth,
+				Credentials: map[string]any{},
+				Extra: map[string]any{
+					"kiro_subscription_title": "KIRO POWER",
+				},
+			},
+			{
+				ID:          606,
+				Name:        "kiro-free",
+				Platform:    service.PlatformKiro,
+				Type:        service.AccountTypeOAuth,
+				Credentials: map[string]any{},
+				Extra: map[string]any{
+					"kiro_subscription_title": "KIRO FREE",
+				},
+			},
+		},
+	}
+
+	handler := NewAccountHandler(svc, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	method := reflect.ValueOf(handler).MethodByName("GetBatchAvailableModels")
+	require.True(t, method.IsValid(), "AccountHandler should expose GetBatchAvailableModels")
+
+	rec := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(rec)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/models/batch", bytes.NewReader([]byte(`{"account_ids":[505,606]}`)))
+	ctx.Request.Header.Set("Content-Type", "application/json")
+
+	method.Call([]reflect.Value{reflect.ValueOf(ctx)})
+
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var resp struct {
+		Data struct {
+			SignatureCount int `json:"signature_count"`
+			Models         []struct {
+				ID string `json:"id"`
+			} `json:"models"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, 2, resp.Data.SignatureCount)
+	ids := collectAvailableModelIDs(resp.Data.Models)
+	require.NotContains(t, ids, "claude-opus-4-7")
+	require.Contains(t, ids, "claude-sonnet-4")
 }
 
 func TestAccountHandlerGetBatchAvailableModels_UsesProjectionAndIntersectsSignatures(t *testing.T) {

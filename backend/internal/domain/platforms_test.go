@@ -6,17 +6,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// 重构前各处手写的平台列表，作为平台清单派生结果的等价基准；重构后新登记的平台
-// （Command Code、Cline）按同类平台（OpenCode）的位置补入。
+// 平台清单派生结果的显式基准；Kiro 位于展示顺序的 Gemini 之后，回退顺序保留历史三平台前缀。
 var (
 	legacyDisplayOrder = []string{
-		PlatformAnthropic, PlatformOpenAI, PlatformGemini, PlatformAntigravity, PlatformGrok,
+		PlatformAnthropic, PlatformOpenAI, PlatformGemini, PlatformKiro, PlatformAntigravity, PlatformGrok,
 		PlatformKimi, PlatformZhipu, PlatformDeepseek, PlatformMiniMax, PlatformOpenCodeGo, PlatformTypeSafe,
 		PlatformCommandCode,
 		PlatformCline,
 	}
 	legacyCompositePrecedence = []string{
-		PlatformAnthropic, PlatformGemini, PlatformOpenAI, PlatformAntigravity, PlatformGrok,
+		PlatformAnthropic, PlatformGemini, PlatformOpenAI, PlatformKiro, PlatformAntigravity, PlatformGrok,
 		PlatformKimi, PlatformZhipu, PlatformDeepseek, PlatformMiniMax, PlatformOpenCodeGo, PlatformTypeSafe,
 		PlatformCommandCode,
 		PlatformCline,
@@ -31,7 +30,7 @@ var (
 		PlatformAnthropic: "anthropic", PlatformOpenAI: "openai", PlatformGemini: "gemini",
 		PlatformAntigravity: "anthropic", PlatformGrok: "xai", PlatformKimi: "moonshot",
 		PlatformZhipu: "zhipu", PlatformDeepseek: "deepseek", PlatformMiniMax: "minimax",
-		PlatformOpenCodeGo: "opencode-go", PlatformTypeSafe: "typesafe", PlatformCommandCode: "", PlatformCline: "",
+		PlatformOpenCodeGo: "opencode-go", PlatformTypeSafe: "typesafe", PlatformCommandCode: "", PlatformCline: "", PlatformKiro: "",
 	}
 )
 
@@ -65,6 +64,16 @@ func TestPlatformListPredicates(t *testing.T) {
 		require.False(t, IsGroupPlatform(invalid), invalid)
 		require.False(t, UsesOpenAIGateway(invalid), invalid)
 	}
+}
+
+func TestKiroPlatformRegistration(t *testing.T) {
+	spec, ok := LookupPlatform(PlatformKiro)
+	require.True(t, ok)
+	require.Equal(t, "Kiro", spec.DisplayName)
+	require.Equal(t, PlatformGatewayKiro, spec.Gateway)
+	require.False(t, spec.CNProvider)
+	require.Empty(t, spec.LiteLLMProvider)
+	require.False(t, UsesOpenAIGateway(PlatformKiro))
 }
 
 func TestPlatformsReturnsCopy(t *testing.T) {

@@ -1031,8 +1031,11 @@ type ForwardResult struct {
 	UpstreamPriceMultiplier float64
 
 	// CreditCost records upstream credit delta for providers billed by credits (Kiro).
+	CreditCost *float64
 	// UpstreamUsage records the provider-native usage metric persisted with usage logs.
 	UpstreamUsage *UpstreamUsageMetric
+	// ContextUsagePercentage records Kiro's raw contextUsagePercentage event value.
+	ContextUsagePercentage *float64
 }
 
 // upstreamPriceFactor 返回 UpstreamPriceMultiplier，未设置时为 1。
@@ -1106,13 +1109,27 @@ type UpstreamFailoverError struct {
 }
 
 func (e *UpstreamFailoverError) Error() string {
-	if e != nil && e.Stage == GatewayFailureStageAccountAuth {
+	if e == nil {
+		return "upstream error: 0 (failover)"
+	}
+	if e.Stage == GatewayFailureStageAccountAuth {
 		return fmt.Sprintf("credential failure: %s (failover)", e.Reason)
 	}
 	if e != nil && e.Stage == GatewayFailureStageRequestCompatibility {
 		return fmt.Sprintf("request compatibility failure: %s (failover)", e.Reason)
 	}
-	return fmt.Sprintf("upstream error: %d (failover)", e.StatusCode)
+	if e.HideResponseBodyInError {
+		return fmt.Sprintf("upstream error: %d (failover)", e.StatusCode)
+	}
+	detail := strings.TrimSpace(string(e.ResponseBody))
+	if detail == "" {
+		detail = strings.TrimSpace(extractUpstreamErrorMessage(e.ResponseBody))
+	}
+	detail = sanitizeUpstreamErrorMessage(detail)
+	if detail == "" {
+		return fmt.Sprintf("upstream error: %d (failover)", e.StatusCode)
+	}
+	return fmt.Sprintf("upstream error: %d (failover): %s", e.StatusCode, truncate(detail, 512))
 }
 
 func (e *UpstreamFailoverError) ShouldRetryNextAccount() bool {
@@ -1194,43 +1211,45 @@ func (s *GatewayService) TempUnscheduleRetryableError(ctx context.Context, accou
 
 // GatewayService handles API gateway operations
 type GatewayService struct {
-	accountRepo           AccountRepository
-	groupRepo             GroupRepository
-	usageLogRepo          UsageLogRepository
-	usageBillingRepo      UsageBillingRepository
-	userRepo              UserRepository
-	userSubRepo           UserSubscriptionRepository
-	userGroupRateRepo     UserGroupRateRepository
-	cache                 GatewayCache
-	digestStore           *DigestSessionStore
-	cfg                   *config.Config
-	schedulerSnapshot     *SchedulerSnapshotService
-	billingService        *BillingService
-	rateLimitService      *RateLimitService
-	billingCacheService   *BillingCacheService
-	identityService       *IdentityService
-	httpUpstream          HTTPUpstream
-	deferredService       *DeferredService
-	concurrencyService    *ConcurrencyService
-	claudeTokenProvider   *ClaudeTokenProvider
-	sessionLimitCache     SessionLimitCache // 会话数量限制缓存（仅 Anthropic OAuth/SetupToken）
-	rpmCache              RPMCache          // RPM 计数缓存（仅 Anthropic OAuth/SetupToken）
-	userGroupRateResolver *userGroupRateResolver
-	userGroupRateCache    *gocache.Cache
-	userGroupRateSF       singleflight.Group
-	modelsListCache       *gocache.Cache
-	modelsListCacheTTL    time.Duration
-	settingService        *SettingService
-	responseHeaderFilter  *responseheaders.CompiledHeaderFilter
-	debugModelRouting     atomic.Bool
-	debugClaudeMimic      atomic.Bool
-	channelService        *ChannelService
-	resolver              *ModelPricingResolver
-	compositeResolver     *CompositeRouteResolver
-	debugGatewayBodyFile  atomic.Pointer[os.File] // non-nil when SUB2API_DEBUG_GATEWAY_BODY is set
-	tlsFPProfileService   *TLSFingerprintProfileService
-	balanceNotifyService  *BalanceNotifyService
-	userPlatformQuotaRepo UserPlatformQuotaRepository
+	accountRepo            AccountRepository
+	groupRepo              GroupRepository
+	usageLogRepo           UsageLogRepository
+	usageBillingRepo       UsageBillingRepository
+	userRepo               UserRepository
+	userSubRepo            UserSubscriptionRepository
+	userGroupRateRepo      UserGroupRateRepository
+	cache                  GatewayCache
+	digestStore            *DigestSessionStore
+	cfg                    *config.Config
+	schedulerSnapshot      *SchedulerSnapshotService
+	billingService         *BillingService
+	rateLimitService       *RateLimitService
+	billingCacheService    *BillingCacheService
+	identityService        *IdentityService
+	httpUpstream           HTTPUpstream
+	proxyResolver          *ProxyResolver
+	deferredService        *DeferredService
+	concurrencyService     *ConcurrencyService
+	kiroAccountFlowLimiter *KiroAccountFlowLimiter
+	claudeTokenProvider    *ClaudeTokenProvider
+	sessionLimitCache      SessionLimitCache // 会话数量限制缓存（仅 Anthropic OAuth/SetupToken）
+	rpmCache               RPMCache          // RPM 计数缓存（仅 Anthropic OAuth/SetupToken）
+	userGroupRateResolver  *userGroupRateResolver
+	userGroupRateCache     *gocache.Cache
+	userGroupRateSF        singleflight.Group
+	modelsListCache        *gocache.Cache
+	modelsListCacheTTL     time.Duration
+	settingService         *SettingService
+	responseHeaderFilter   *responseheaders.CompiledHeaderFilter
+	debugModelRouting      atomic.Bool
+	debugClaudeMimic       atomic.Bool
+	channelService         *ChannelService
+	resolver               *ModelPricingResolver
+	compositeResolver      *CompositeRouteResolver
+	debugGatewayBodyFile   atomic.Pointer[os.File] // non-nil when SUB2API_DEBUG_GATEWAY_BODY is set
+	tlsFPProfileService    *TLSFingerprintProfileService
+	balanceNotifyService   *BalanceNotifyService
+	userPlatformQuotaRepo  UserPlatformQuotaRepository
 }
 
 // NewGatewayService creates a new GatewayService
@@ -1266,50 +1285,55 @@ func NewGatewayService(
 ) *GatewayService {
 	var userPlatformQuotaRepo UserPlatformQuotaRepository
 	var proxyResolver *ProxyResolver
+	var kiroAccountFlowLimiter *KiroAccountFlowLimiter
 	for _, dep := range optionalDeps {
 		switch value := dep.(type) {
 		case UserPlatformQuotaRepository:
 			userPlatformQuotaRepo = value
 		case *ProxyResolver:
 			proxyResolver = value
+		case *KiroAccountFlowLimiter:
+			kiroAccountFlowLimiter = value
 		}
 	}
 	userGroupRateTTL := resolveUserGroupRateCacheTTL(cfg)
 	modelsListTTL := resolveModelsListCacheTTL(cfg)
 
 	svc := &GatewayService{
-		accountRepo:           accountRepo,
-		groupRepo:             groupRepo,
-		usageLogRepo:          usageLogRepo,
-		usageBillingRepo:      usageBillingRepo,
-		userRepo:              userRepo,
-		userSubRepo:           userSubRepo,
-		userGroupRateRepo:     userGroupRateRepo,
-		cache:                 cache,
-		digestStore:           digestStore,
-		cfg:                   cfg,
-		schedulerSnapshot:     schedulerSnapshot,
-		concurrencyService:    concurrencyService,
-		billingService:        billingService,
-		rateLimitService:      rateLimitService,
-		billingCacheService:   billingCacheService,
-		identityService:       identityService,
-		httpUpstream:          httpUpstream,
-		deferredService:       deferredService,
-		claudeTokenProvider:   claudeTokenProvider,
-		sessionLimitCache:     sessionLimitCache,
-		rpmCache:              rpmCache,
-		userGroupRateCache:    gocache.New(userGroupRateTTL, time.Minute),
-		settingService:        settingService,
-		modelsListCache:       gocache.New(modelsListTTL, time.Minute),
-		modelsListCacheTTL:    modelsListTTL,
-		responseHeaderFilter:  compileResponseHeaderFilter(cfg),
-		tlsFPProfileService:   tlsFPProfileService,
-		channelService:        channelService,
-		resolver:              resolver,
-		compositeResolver:     compositeResolver,
-		balanceNotifyService:  balanceNotifyService,
-		userPlatformQuotaRepo: userPlatformQuotaRepo,
+		accountRepo:            accountRepo,
+		groupRepo:              groupRepo,
+		usageLogRepo:           usageLogRepo,
+		usageBillingRepo:       usageBillingRepo,
+		userRepo:               userRepo,
+		userSubRepo:            userSubRepo,
+		userGroupRateRepo:      userGroupRateRepo,
+		cache:                  cache,
+		digestStore:            digestStore,
+		cfg:                    cfg,
+		schedulerSnapshot:      schedulerSnapshot,
+		concurrencyService:     concurrencyService,
+		kiroAccountFlowLimiter: kiroAccountFlowLimiter,
+		billingService:         billingService,
+		rateLimitService:       rateLimitService,
+		billingCacheService:    billingCacheService,
+		identityService:        identityService,
+		httpUpstream:           httpUpstream,
+		proxyResolver:          proxyResolver,
+		deferredService:        deferredService,
+		claudeTokenProvider:    claudeTokenProvider,
+		sessionLimitCache:      sessionLimitCache,
+		rpmCache:               rpmCache,
+		userGroupRateCache:     gocache.New(userGroupRateTTL, time.Minute),
+		settingService:         settingService,
+		modelsListCache:        gocache.New(modelsListTTL, time.Minute),
+		modelsListCacheTTL:     modelsListTTL,
+		responseHeaderFilter:   compileResponseHeaderFilter(cfg),
+		tlsFPProfileService:    tlsFPProfileService,
+		channelService:         channelService,
+		resolver:               resolver,
+		compositeResolver:      compositeResolver,
+		balanceNotifyService:   balanceNotifyService,
+		userPlatformQuotaRepo:  userPlatformQuotaRepo,
 	}
 	if compositeResolver != nil {
 		compositeResolver.SetModelOwnershipResolver(svc.resolveCompositeModelOwnership)

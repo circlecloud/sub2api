@@ -98,6 +98,9 @@ func (s *adminServiceImpl) GetGroupModelsListCandidates(ctx context.Context, id 
 	}
 
 	candidates := defaultModelsListCandidateIDs(platform)
+	if platform == PlatformKiro {
+		candidates = s.settingService.KiroModelIDsForAccount(ctx, nil)
+	}
 	if id <= 0 || s.accountRepo == nil {
 		return candidates, nil
 	}
@@ -116,9 +119,14 @@ func (s *adminServiceImpl) GetGroupModelsListCandidates(ctx context.Context, id 
 			if !isConcreteRequestPlatform(acc.Platform) {
 				continue
 			}
+		} else if platform == PlatformOpenAI {
+			if !AccountCanServeInterface(&acc, PlatformOpenAI, AccountInterfaceCapabilityText, false) {
+				continue
+			}
 		} else if acc.Platform != platform {
 			continue
 		}
+
 		for model := range acc.GetModelMapping() {
 			model = strings.TrimSpace(model)
 			if model == "" {
@@ -300,6 +308,8 @@ func defaultModelsListCandidateIDs(platform string) []string {
 		return DefaultOpenCodeGoModelIDs()
 	case PlatformTypeSafe:
 		return []string{typesafe.JevLatestModel}
+	case PlatformKiro:
+		return DefaultKiroRouteModelIDs()
 	case PlatformComposite:
 		return compositeDefaultModelsListCandidateIDs()
 	default:
@@ -358,6 +368,7 @@ func groupSupportsOAuthOnlyFilter(platform string) bool {
 		platform == PlatformAnthropic ||
 		platform == PlatformGemini ||
 		platform == PlatformGrok ||
+		platform == PlatformKiro ||
 		platform == PlatformComposite
 }
 

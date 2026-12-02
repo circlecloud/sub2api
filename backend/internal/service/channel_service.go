@@ -118,16 +118,27 @@ type ChannelMappingResult struct {
 // upstreamModel: 上游实际使用的模型名（ForwardResult.UpstreamModel）。
 // 返回空字符串表示无映射。
 func (r ChannelMappingResult) BuildModelMappingChain(reqModel, upstreamModel string) string {
-	if !r.Mapped {
-		if upstreamModel != "" && upstreamModel != reqModel {
-			return reqModel + "→" + upstreamModel
-		}
+	steps := make([]string, 0, 3)
+	steps = appendModelMappingStep(steps, reqModel)
+	if r.Mapped {
+		steps = appendModelMappingStep(steps, r.MappedModel)
+	}
+	steps = appendModelMappingStep(steps, upstreamModel)
+	if len(steps) < 2 {
 		return ""
 	}
-	if upstreamModel != "" && upstreamModel != r.MappedModel {
-		return reqModel + "→" + r.MappedModel + "→" + upstreamModel
+	return strings.Join(steps, "→")
+}
+
+func appendModelMappingStep(steps []string, model string) []string {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return steps
 	}
-	return reqModel + "→" + r.MappedModel
+	if len(steps) > 0 && steps[len(steps)-1] == model {
+		return steps
+	}
+	return append(steps, model)
 }
 
 // ToUsageFields 将渠道映射结果转为使用记录字段
@@ -456,6 +467,17 @@ func (c *channelCache) matchWildcardMapping(groupID int64, platform, modelLower 
 	return ""
 }
 
+func (c *channelCache) hasWildcardMappingSource(groupID int64, platform, modelLower string) bool {
+	gpKey := channelGroupPlatformKey{groupID: groupID, platform: platform}
+	wildcards := c.wildcardMappingByGP[gpKey]
+	for _, wc := range wildcards {
+		if strings.HasPrefix(modelLower, wc.prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // lookupPricingAcrossPlatforms 在分组平台内查找模型定价。
 // 各平台严格独立，只在本平台内查找（先精确匹配，再通配符）。
 func lookupPricingAcrossPlatforms(cache *channelCache, groupID int64, groupPlatform, modelLower string) *ChannelModelPricing {
@@ -490,6 +512,21 @@ func lookupMappingAcrossPlatforms(cache *channelCache, groupID int64, groupPlatf
 		}
 	}
 	return ""
+}
+
+func lookupMappingSourceAcrossPlatforms(cache *channelCache, groupID int64, groupPlatform, modelLower string) bool {
+	for _, p := range matchingPlatforms(groupPlatform) {
+		key := channelModelKey{groupID: groupID, platform: p, model: modelLower}
+		if _, ok := cache.mappingByGroupModel[key]; ok {
+			return true
+		}
+	}
+	for _, p := range matchingPlatforms(groupPlatform) {
+		if cache.hasWildcardMappingSource(groupID, p, modelLower) {
+			return true
+		}
+	}
+	return false
 }
 
 // GetChannelForGroup 获取分组关联的渠道（热路径 O(1)）
@@ -657,6 +694,11 @@ func checkRestricted(lk *channelLookup, groupID int64, model string) bool {
 	if lookupPricingAcrossPlatforms(lk.cache, groupID, lk.platform, modelLower) != nil {
 		return false
 	}
+	// restrict_models 也允许渠道模型映射的 source 模型通过；计价仍由
+	// BillingModelSource 决定，不在限制检查中改变。
+	if lookupMappingSourceAcrossPlatforms(lk.cache, groupID, lk.platform, modelLower) {
+		return false
+	}
 	return true
 }
 
@@ -789,6 +831,15 @@ func validatePricingBillingMode(pricing []ChannelModelPricing) error {
 }
 
 func checkBillingModeRequirements(p ChannelModelPricing) error {
+	if p.BillingMode == BillingModeCredit {
+		if p.PerRequestPrice == nil {
+			return infraerrors.BadRequest(
+				"BILLING_MODE_MISSING_PRICE",
+				"credit billing mode requires per_request_price",
+			)
+		}
+		return nil
+	}
 	if p.BillingMode == BillingModePerRequest || p.BillingMode == BillingModeImage || p.BillingMode == BillingModeVideo {
 		if p.PerRequestPrice == nil && len(p.Intervals) == 0 {
 			return infraerrors.BadRequest(

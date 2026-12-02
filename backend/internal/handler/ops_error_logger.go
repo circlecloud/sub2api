@@ -1268,8 +1268,11 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 		}
 		applyOpsLatencyFieldsFromContext(c, entry)
 		applyOpsUpstreamFieldsFromContext(c, entry)
-		if parsed.StreamFailure {
-			if message := strings.TrimSpace(parsed.Message); message != "" {
+		if parsed.StreamFailure && service.ExcelFinalUpstreamDiagnostic(c) == nil {
+			// A gateway failover-exhausted frame only carries the mapped client
+			// text; keep the more specific upstream message recorded by the service.
+			keepUpstreamMessage := parsed.GatewayFailoverExhausted && entry.UpstreamErrorMessage != nil
+			if message := strings.TrimSpace(parsed.Message); message != "" && !keepUpstreamMessage {
 				entry.UpstreamErrorMessage = &message
 			}
 			if status >= 400 {

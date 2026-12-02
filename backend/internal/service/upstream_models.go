@@ -237,7 +237,6 @@ func (s *AccountTestService) SyncUpstreamModelCatalog(ctx context.Context, accou
 	}
 	liveListAvailable := err == nil
 	if err != nil {
-		configuredModels := configuredUpstreamModelsForCapabilitySync(account)
 		if !upstreamModelListEndpointUnsupported(err) || len(configuredModels) == 0 {
 			s.keepGrokCatalogFailure(ctx, account, grokObservation)
 			return nil, err
@@ -283,7 +282,7 @@ func (s *AccountTestService) SyncUpstreamModelCatalog(ctx context.Context, accou
 	// Capability enrichment also covers concrete model_mapping targets. Admins may
 	// whitelist models that the live /models list omitted; those still need registry
 	// metadata so Codex catalogs can advertise reasoning and modalities.
-	enrichIDs := dedupeAndSortModelIDs(append(append([]string{}, models...), configuredUpstreamModelsForCapabilitySync(account)...))
+	enrichIDs := dedupeAndSortModelIDs(append(append([]string{}, models...), configuredModels...))
 	// Dedicated image/video generators are not Codex agent catalog entries and often
 	// omit context windows in public registries. Keep them out of completeness checks
 	// so they do not mask successful agent-model capability sync.
@@ -382,12 +381,20 @@ func configuredUpstreamModelsForCapabilitySync(account *Account) []string {
 	if account == nil {
 		return nil
 	}
-	models := make([]string, 0)
-	for requestedModel, mappedModel := range account.GetModelMapping() {
-		// Antigravity 运行时补齐的默认透传不是管理员配置的目标，上游目录未列出时不应拉低能力同步完整度。
-		if account.isAntigravityInjectedDefaultPassthrough(requestedModel, mappedModel) {
-			continue
+	if account.Platform == PlatformKiro {
+		models := make([]string, 0)
+		for _, requested := range AccountAvailableModelIDs(ctx, settings, account) {
+			if strings.Contains(requested, "*") {
+				continue
+			}
+			if mapped, supported := settings.KiroResolveSupportedModel(ctx, account, requested); supported {
+				models = append(models, mapped)
+			}
 		}
+		return dedupeAndSortModelIDs(models), nil
+	}
+	models := make([]string, 0)
+	for _, mappedModel := range account.GetModelMapping() {
 		mappedModel = strings.TrimSpace(mappedModel)
 		if mappedModel == "" || strings.Contains(mappedModel, "*") {
 			continue

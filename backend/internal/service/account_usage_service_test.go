@@ -152,6 +152,67 @@ func (r *accountUsageCodexProbeRepo) ClearError(_ context.Context, id int64) err
 	return nil
 }
 
+func TestAccountUsageService_GetUsage_KiroAPIKeyReturnsCreditUsage(t *testing.T) {
+	reset := float64(time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC).Unix())
+	fetcher := &kiroUsageFetcherStub{limits: &kiro.UsageLimitsResponse{
+		NextDateReset:        &reset,
+		SubscriptionInfo:     &kiro.SubscriptionInfo{SubscriptionTitle: "KIRO FREE"},
+		OverageConfiguration: &kiro.OverageConfiguration{OverageStatus: "ENABLED"},
+		UsageBreakdownList: []kiro.UsageBreakdown{{
+			CurrentUsageWithPrecision: 125,
+			UsageLimitWithPrecision:   100,
+		}},
+	}}
+	repo := &accountUsageCodexProbeRepo{updateExtraCh: make(chan map[string]any, 1)}
+	account := Account{
+		ID:       501,
+		Platform: PlatformKiro,
+		Type:     AccountTypeAPIKey,
+		Credentials: map[string]any{
+			"api_key":     "ksk_test",
+			"api_region":  "eu-west-1",
+			"machine_id":  "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+			"profile_arn": "arn:aws:codewhisperer:eu-west-1:123456789012:profile/test",
+		},
+	}
+	repo.accounts = []Account{account}
+	svc := &AccountUsageService{
+		accountRepo:       repo,
+		cache:             NewUsageCache(),
+		kiroUsageFetcher:  fetcher,
+		kiroTokenProvider: nil,
+	}
+
+	usage, err := svc.GetUsage(context.Background(), account.ID, true)
+	require.NoError(t, err)
+	require.NotNil(t, usage)
+	require.NotNil(t, usage.KiroCredit)
+	require.Equal(t, "ksk_test", fetcher.token)
+	require.Equal(t, "eu-west-1", fetcher.opts.APIRegion)
+	require.True(t, fetcher.opts.IsAPIKey)
+	require.Equal(t, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", fetcher.opts.MachineID)
+	require.Equal(t, "arn:aws:codewhisperer:eu-west-1:123456789012:profile/test", fetcher.opts.ProfileARN)
+	require.Equal(t, "KIRO FREE", usage.KiroCredit.SubscriptionTitle)
+	require.Equal(t, "ENABLED", usage.KiroCredit.OverageStatus)
+	select {
+	case updates := <-repo.updateExtraCh:
+		require.Equal(t, "KIRO FREE", updates["kiro_subscription_title"])
+		require.Equal(t, "ENABLED", updates["kiro_overage_status"])
+		require.NotContains(t, updates, "kiro_overage_started")
+		require.InDelta(t, -25, updates["kiro_credit_remaining"], 1e-9)
+		require.InDelta(t, 125, updates["kiro_credit_utilization"], 1e-9)
+		require.Equal(t, time.Unix(int64(reset), 0).UTC().Format(time.RFC3339), updates["kiro_credit_resets_at"])
+	case <-time.After(time.Second):
+		t.Fatal("expected kiro subscription snapshot to be persisted to account extra")
+	}
+	require.InDelta(t, 125, usage.KiroCredit.Used, 1e-9)
+	require.InDelta(t, 100, usage.KiroCredit.Limit, 1e-9)
+	require.InDelta(t, -25, usage.KiroCredit.Remaining, 1e-9)
+	require.InDelta(t, 125, usage.KiroCredit.Utilization, 1e-9)
+	require.Nil(t, usage.FiveHour)
+	require.Nil(t, usage.SevenDay)
+}
+
 func TestOpenAIWebUsageForceRefreshProbeErrorReturnsUsageError(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusTooManyRequests)

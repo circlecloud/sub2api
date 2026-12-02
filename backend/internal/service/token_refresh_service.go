@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/util/logredact"
 )
@@ -158,6 +159,10 @@ func NewTokenRefreshService(
 	if len(grokOAuthServices) > 0 {
 		grokOAuthService = grokOAuthServices[0]
 	}
+	if kiroOAuthService != nil {
+		kiroOAuthService.proxyResolver = proxyResolver
+	}
+	kiroRefresher := NewKiroTokenRefresher(kiroOAuthService)
 	grokRefresher := NewGrokTokenRefresher(grokOAuthService)
 
 	// Each provider is registered exactly once. The same registry supplies both
@@ -167,7 +172,14 @@ func NewTokenRefreshService(
 		{platform: PlatformOpenAI, refresher: openAIRefresher, executor: openAIRefresher},
 		{platform: PlatformGemini, refresher: geminiRefresher, executor: geminiRefresher},
 		{platform: PlatformAntigravity, refresher: agRefresher, executor: agRefresher},
+		{platform: PlatformKiro, refresher: kiroRefresher, executor: kiroRefresher},
 		{platform: PlatformGrok, refresher: grokRefresher, executor: grokRefresher},
+	}
+	s.refreshers = make([]TokenRefresher, 0, len(s.registrations))
+	s.executors = make([]OAuthRefreshExecutor, 0, len(s.registrations))
+	for _, registration := range s.registrations {
+		s.refreshers = append(s.refreshers, registration.refresher)
+		s.executors = append(s.executors, registration.executor)
 	}
 
 	return s
@@ -193,6 +205,23 @@ func (s *TokenRefreshService) setCandidateAfterID(afterID int64) {
 	s.candidateMu.Lock()
 	s.afterID = afterID
 	s.candidateMu.Unlock()
+}
+
+func (s *TokenRefreshService) SetProxyResolver(proxyResolver *ProxyResolver) {
+	if s == nil {
+		return
+	}
+	s.proxyResolver = proxyResolver
+	for _, registration := range s.registrations {
+		switch refresher := registration.refresher.(type) {
+		case *OpenAITokenRefresher:
+			refresher.SetProxyResolver(proxyResolver)
+		case *KiroTokenRefresher:
+			if refresher != nil && refresher.kiroOAuthService != nil {
+				refresher.kiroOAuthService.proxyResolver = proxyResolver
+			}
+		}
+	}
 }
 
 // SetPrivacyDeps 注入 OpenAI privacy opt-out 所需依赖

@@ -37,6 +37,21 @@ type accountModelProjectionReader interface {
 	GetAccountsModelProjectionByIDs(ctx context.Context, ids []int64) ([]*service.Account, error)
 }
 
+type kiroLiveModelService interface {
+	FetchAvailableModelsForAccount(ctx context.Context, account *service.Account) ([]kiro.Model, error)
+}
+
+func (h *AccountHandler) SetKiroModelService(kiroModelService kiroLiveModelService) {
+	h.kiroModelService = kiroModelService
+}
+
+func (h *AccountHandler) SetSettingService(settingService *service.SettingService) {
+	if h == nil {
+		return
+	}
+	h.settingService = settingService
+}
+
 func (h *AccountHandler) GetBatchAvailableModels(c *gin.Context) {
 	var req batchAvailableModelsRequest
 	if err := c.ShouldBindJSON(&req); err != nil {

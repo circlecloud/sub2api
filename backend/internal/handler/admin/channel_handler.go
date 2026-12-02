@@ -20,11 +20,24 @@ type ChannelHandler struct {
 	channelService *service.ChannelService
 	billingService *service.BillingService
 	pricingService *service.PricingService
+	adminService   service.AdminService
+	settingService *service.SettingService
 }
 
 // NewChannelHandler creates a new admin channel handler
-func NewChannelHandler(channelService *service.ChannelService, billingService *service.BillingService, pricingService *service.PricingService) *ChannelHandler {
-	return &ChannelHandler{channelService: channelService, billingService: billingService, pricingService: pricingService}
+func NewChannelHandler(channelService *service.ChannelService, billingService *service.BillingService, pricingService *service.PricingService, adminServices ...service.AdminService) *ChannelHandler {
+	h := &ChannelHandler{channelService: channelService, billingService: billingService, pricingService: pricingService}
+	if len(adminServices) > 0 {
+		h.adminService = adminServices[0]
+	}
+	return h
+}
+
+func (h *ChannelHandler) SetSettingService(settingService *service.SettingService) {
+	if h == nil {
+		return
+	}
+	h.settingService = settingService
 }
 
 // --- Request / Response types ---
@@ -59,24 +72,26 @@ type updateChannelRequest struct {
 }
 
 type channelModelPricingRequest struct {
-	Platform                   string                     `json:"platform" binding:"omitempty,max=50"`
-	Models                     []string                   `json:"models" binding:"required,min=1,max=100"`
-	BillingMode                string                     `json:"billing_mode" binding:"omitempty,oneof=token per_request image"`
-	InputPrice                 *float64                   `json:"input_price" binding:"omitempty,min=0"`
-	OutputPrice                *float64                   `json:"output_price" binding:"omitempty,min=0"`
-	CacheWritePrice            *float64                   `json:"cache_write_price" binding:"omitempty,min=0"`
-	CacheWrite1hPrice          *float64                   `json:"cache_write_1h_price" binding:"omitempty,min=0"`
-	CacheWrite12hPrice         *float64                   `json:"cache_write_12h_price" binding:"omitempty,min=0"`
-	CacheReadPrice             *float64                   `json:"cache_read_price" binding:"omitempty,min=0"`
-	FastMultiplier             *float64                   `json:"fast_multiplier" binding:"omitempty,gt=0"`
-	FlexMultiplier             *float64                   `json:"flex_multiplier" binding:"omitempty,gt=0"`
-	UltrafastMultiplier        *float64                   `json:"ultrafast_multiplier" binding:"omitempty,gt=0"`
-	ReasoningEffortMultipliers map[string]float64         `json:"reasoning_effort_multipliers"`
-	ImageInputPrice            *float64                   `json:"image_input_price" binding:"omitempty,min=0"`
-	ImageOutputPrice           *float64                   `json:"image_output_price" binding:"omitempty,min=0"`
-	PerRequestPrice            *float64                   `json:"per_request_price" binding:"omitempty,min=0"`
-	Intervals                  []pricingIntervalRequest   `json:"intervals"`
-	TimePricing                *channelTimePricingRequest `json:"time_pricing"`
+	Platform                     string                     `json:"platform" binding:"omitempty,max=50"`
+	Models                       []string                   `json:"models" binding:"required,min=1,max=100"`
+	BillingMode                  string                     `json:"billing_mode" binding:"omitempty,oneof=token per_request image credit"`
+	IgnoreGroupRateMultiplier    bool                       `json:"ignore_group_rate_multiplier"`
+	InputPrice                   *float64                   `json:"input_price" binding:"omitempty,min=0"`
+	OutputPrice                  *float64                   `json:"output_price" binding:"omitempty,min=0"`
+	CacheWritePrice              *float64                   `json:"cache_write_price" binding:"omitempty,min=0"`
+	CacheWrite1hPrice            *float64                   `json:"cache_write_1h_price" binding:"omitempty,min=0"`
+	CacheWrite12hPrice           *float64                   `json:"cache_write_12h_price" binding:"omitempty,min=0"`
+	CacheReadPrice               *float64                   `json:"cache_read_price" binding:"omitempty,min=0"`
+	FastMultiplier               *float64                   `json:"fast_multiplier" binding:"omitempty,gt=0"`
+	FlexMultiplier               *float64                   `json:"flex_multiplier" binding:"omitempty,gt=0"`
+	UltrafastMultiplier          *float64                   `json:"ultrafast_multiplier" binding:"omitempty,gt=0"`
+	ReasoningEffortMultipliers   map[string]float64         `json:"reasoning_effort_multipliers"`
+	MaxReasoningEffortMultiplier *float64                   `json:"max_reasoning_effort_multiplier" binding:"omitempty,gt=0"`
+	ImageInputPrice              *float64                   `json:"image_input_price" binding:"omitempty,min=0"`
+	ImageOutputPrice             *float64                   `json:"image_output_price" binding:"omitempty,min=0"`
+	PerRequestPrice              *float64                   `json:"per_request_price" binding:"omitempty,min=0"`
+	Intervals                    []pricingIntervalRequest   `json:"intervals"`
+	TimePricing                  *channelTimePricingRequest `json:"time_pricing"`
 }
 
 type channelTimePricingRequest struct {
@@ -270,25 +285,27 @@ func pricingToResponse(p *service.ChannelModelPricing) channelModelPricingRespon
 		intervals = append(intervals, intervalToResponse(iv))
 	}
 	return channelModelPricingResponse{
-		ID:                         p.ID,
-		Platform:                   platform,
-		Models:                     models,
-		BillingMode:                billingMode,
-		InputPrice:                 p.InputPrice,
-		OutputPrice:                p.OutputPrice,
-		CacheWritePrice:            p.CacheWritePrice,
-		CacheWrite1hPrice:          p.CacheWrite1hPrice,
-		CacheWrite12hPrice:         p.CacheWrite12hPrice,
-		CacheReadPrice:             p.CacheReadPrice,
-		FastMultiplier:             p.FastMultiplier,
-		FlexMultiplier:             p.FlexMultiplier,
-		UltrafastMultiplier:        p.UltrafastMultiplier,
-		ReasoningEffortMultipliers: p.ReasoningEffortMultipliers,
-		ImageInputPrice:            p.ImageInputPrice,
-		ImageOutputPrice:           p.ImageOutputPrice,
-		PerRequestPrice:            p.PerRequestPrice,
-		Intervals:                  intervals,
-		TimePricing:                timePricingToResponse(p.TimePricing),
+		ID:                           p.ID,
+		Platform:                     platform,
+		Models:                       models,
+		BillingMode:                  billingMode,
+		IgnoreGroupRateMultiplier:    p.IgnoreGroupRateMultiplier,
+		InputPrice:                   p.InputPrice,
+		OutputPrice:                  p.OutputPrice,
+		CacheWritePrice:              p.CacheWritePrice,
+		CacheWrite1hPrice:            p.CacheWrite1hPrice,
+		CacheWrite12hPrice:           p.CacheWrite12hPrice,
+		CacheReadPrice:               p.CacheReadPrice,
+		FastMultiplier:               p.FastMultiplier,
+		FlexMultiplier:               p.FlexMultiplier,
+		UltrafastMultiplier:          p.UltrafastMultiplier,
+		ReasoningEffortMultipliers:   maps.Clone(p.ReasoningEffortMultipliers),
+		MaxReasoningEffortMultiplier: maxReasoningEffortMultiplierFromMap(p.ReasoningEffortMultipliers),
+		ImageInputPrice:              p.ImageInputPrice,
+		ImageOutputPrice:             p.ImageOutputPrice,
+		PerRequestPrice:              p.PerRequestPrice,
+		Intervals:                    intervals,
+		TimePricing:                  timePricingToResponse(p.TimePricing),
 	}
 }
 
@@ -653,16 +670,17 @@ func (h *ChannelHandler) GetModelDefaultPricing(c *gin.Context) {
 	}
 
 	response.Success(c, gin.H{
-		"found":                        true,
-		"input_price":                  pricing.InputPricePerToken,
-		"output_price":                 pricing.OutputPricePerToken,
-		"cache_write_price":            cacheWritePrice,
-		"cache_write_1h_price":         cacheWrite1hPrice,
-		"cache_write_12h_price":        pricing.CacheCreation12hPricePerToken,
-		"cache_read_price":             pricing.CacheReadPricePerToken,
-		"reasoning_effort_multipliers": pricing.ReasoningEffortMultipliers,
-		"image_input_price":            pricing.ImageInputPricePerToken,
-		"image_output_price":           pricing.ImageOutputPricePerToken,
+		"found":                           true,
+		"input_price":                     pricing.InputPricePerToken,
+		"output_price":                    pricing.OutputPricePerToken,
+		"cache_write_price":               cacheWritePrice,
+		"cache_write_1h_price":            cacheWrite1hPrice,
+		"cache_write_12h_price":           pricing.CacheCreation12hPricePerToken,
+		"cache_read_price":                pricing.CacheReadPricePerToken,
+		"reasoning_effort_multipliers":    pricing.ReasoningEffortMultipliers,
+		"max_reasoning_effort_multiplier": maxReasoningEffortMultiplierFromMap(pricing.ReasoningEffortMultipliers),
+		"image_input_price":               pricing.ImageInputPricePerToken,
+		"image_output_price":              pricing.ImageOutputPricePerToken,
 	})
 }
 

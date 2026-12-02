@@ -100,6 +100,46 @@ func TestPreferRouteGroupForRequestModel_SelectsOpenAIForOpenAIModel(t *testing.
 	require.JSONEq(t, `{"model":"gpt-5.4","messages":[]}`, string(restored))
 }
 
+func TestPreferRouteGroupForRequestModel_KeepsKiroForClaudeModel(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	body := []byte(`{"model":"claude-sonnet-4-6","messages":[]}`)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+
+	kiroGroup := &service.Group{ID: 21, Platform: service.PlatformKiro, Status: service.StatusActive, Hydrated: true}
+	openAIGroup := &service.Group{ID: 22, Platform: service.PlatformOpenAI, Status: service.StatusActive, Hydrated: true}
+	apiKey := &service.APIKey{ID: 2, GroupID: &kiroGroup.ID, Group: kiroGroup, User: &service.User{ID: 8}}
+	c.Set(string(middleware.ContextKeyAPIKey), apiKey)
+	c.Set(string(middleware.ContextKeyBillingGroupCandidates), []*service.APIKeyGroupSelection{
+		{Group: kiroGroup, SortOrder: 0},
+		{Group: openAIGroup, SortOrder: 1},
+	})
+
+	preferRouteGroupForRequestModel(c, nil)
+
+	selected, ok := middleware.GetAPIKeyFromContext(c)
+	require.True(t, ok)
+	require.NotNil(t, selected.GroupID)
+	require.Equal(t, kiroGroup.ID, *selected.GroupID)
+	restored := make([]byte, len(body))
+	_, err := c.Request.Body.Read(restored)
+	require.NoError(t, err)
+	require.Equal(t, body, restored)
+}
+
+func TestSameRouteDispatchFamilyKiroMessagesUsesNativeFamily(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	kiro := &service.Group{Platform: service.PlatformKiro}
+	anthropic := &service.Group{Platform: service.PlatformAnthropic}
+	openAI := &service.Group{Platform: service.PlatformOpenAI}
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	require.True(t, sameRouteDispatchFamily(c, kiro, anthropic))
+	require.False(t, sameRouteDispatchFamily(c, kiro, openAI))
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	require.True(t, sameRouteDispatchFamily(c, kiro, openAI))
+}
+
 func TestPreferRouteGroupForRequestModel_DoesNotDefaultNonImageRequests(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	rec := httptest.NewRecorder()
@@ -395,6 +435,72 @@ func TestPreferRouteGroupForGemini_SelectsGeminiAfterOpenAI(t *testing.T) {
 	selection, ok := middleware.GetBillingGroupSelectionFromContext(c)
 	require.True(t, ok)
 	require.Same(t, geminiSelection, selection)
+}
+
+func TestPreferRouteGroupForPlatform_KeepsKiroWhenNoOpenAICandidate(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/search", strings.NewReader(`{"query":"news"}`))
+
+	kiroGroup := &service.Group{ID: 31, Platform: service.PlatformKiro, Status: service.StatusActive, Hydrated: true}
+	kiroSubscription := &service.UserSubscription{ID: 311, GroupID: kiroGroup.ID}
+	kiroSelection := &service.APIKeyGroupSelection{Group: kiroGroup, Subscription: kiroSubscription, SortOrder: 0}
+	apiKey := &service.APIKey{ID: 3, GroupID: &kiroGroup.ID, Group: kiroGroup, User: &service.User{ID: 9}}
+	c.Set(string(middleware.ContextKeyAPIKey), apiKey)
+	c.Set(string(middleware.ContextKeyBillingGroupSelection), kiroSelection)
+	c.Set(string(middleware.ContextKeyBillingGroupCandidates), []*service.APIKeyGroupSelection{kiroSelection})
+	c.Set(string(middleware.ContextKeySubscription), kiroSubscription)
+
+	preferRouteGroupForPlatform(c, service.PlatformOpenAI)
+
+	selected, ok := middleware.GetAPIKeyFromContext(c)
+	require.True(t, ok)
+	require.Same(t, apiKey, selected)
+	selection, ok := middleware.GetBillingGroupSelectionFromContext(c)
+	require.True(t, ok)
+	require.Same(t, kiroSelection, selection)
+	subscription, ok := middleware.GetSubscriptionFromContext(c)
+	require.True(t, ok)
+	require.Same(t, kiroSubscription, subscription)
+}
+
+func TestGatewayRoutesOpenAIWebTasksSelectOpenAIAfterKiro(t *testing.T) {
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{method: http.MethodPost, path: "/v1/search", body: `{"query":"latest news"}`},
+		{method: http.MethodPost, path: "/v1/ppt/generations", body: `{"prompt":"make a deck"}`},
+		{method: http.MethodPost, path: "/v1/psd/generations", body: `{"prompt":"make a psd","base64_images":["aW1hZ2U="]}`},
+		{method: http.MethodGet, path: "/v1/editable-file-tasks"},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			kiroGroup := &service.Group{ID: 41, Platform: service.PlatformKiro, Status: service.StatusActive, Hydrated: true}
+			openAIGroup := &service.Group{ID: 42, Platform: service.PlatformOpenAI, Status: service.StatusActive, Hydrated: true}
+			openAISubscription := &service.UserSubscription{ID: 421, GroupID: openAIGroup.ID}
+			kiroSelection := &service.APIKeyGroupSelection{Group: kiroGroup, SortOrder: 0}
+			openAISelection := &service.APIKeyGroupSelection{Group: openAIGroup, Subscription: openAISubscription, SortOrder: 1}
+			router, capture := newGatewayRouteSelectionTestRouter(t, []*service.APIKeyGroupSelection{kiroSelection, openAISelection}, false)
+
+			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+			if tc.body != "" {
+				req.Header.Set("Content-Type", "application/json")
+			}
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+
+			require.NotEqual(t, http.StatusNotFound, w.Code, "path=%s body=%s", tc.path, w.Body.String())
+			require.NotContains(t, w.Body.String(), "not supported for this platform")
+			require.NotNil(t, capture.apiKey)
+			require.Equal(t, openAIGroup.ID, *capture.apiKey.GroupID)
+			require.Same(t, openAISelection, capture.selection)
+			require.Same(t, openAISubscription, capture.subscription)
+			require.NotNil(t, capture.group)
+			require.Equal(t, openAIGroup.ID, capture.group.ID)
+		})
+	}
 }
 
 func TestGatewayRoutesSyncImagesSelectDefaultModelForAliases(t *testing.T) {

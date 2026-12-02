@@ -12,7 +12,7 @@ import { listPlatformIds } from "@/constants/platformCatalog";
 
 /** 与后端 AllowedQuotaPlatforms 一致的全部具体平台（平台清单）。 */
 const quotaPlatforms = [
-  "anthropic", "openai", "gemini", "antigravity", "grok",
+  "anthropic", "openai", "gemini", "kiro", "antigravity", "grok",
   "kimi", "zhipu", "deepseek", "minimax", "opencode_go", "typesafe", "command_code", "cline",
 ];
 
@@ -88,6 +88,7 @@ describe("admin settings auth source defaults helpers", () => {
       auth_source_default_email_platform_quotas: {
         anthropic: { daily: 10, weekly: 50, monthly: 200 },
         openai:    { daily: null, weekly: null, monthly: null },
+        kiro:      { daily: 3, weekly: 15, monthly: 60 },
       } as DefaultPlatformQuotasMap,
     });
 
@@ -95,9 +96,42 @@ describe("admin settings auth source defaults helpers", () => {
     expect(state.email.platform_quotas.anthropic).toEqual({ daily: 10, weekly: 50, monthly: 200 });
     // openai 全 null 应被保留
     expect(state.email.platform_quotas.openai).toEqual({ daily: null, weekly: null, monthly: null });
+    expect(state.email.platform_quotas.kiro).toEqual({ daily: 3, weekly: 15, monthly: 60 });
     // 未出现的平台（gemini/antigravity）归一化为 null
     expect(state.email.platform_quotas.gemini).toEqual({ daily: null, weekly: null, monthly: null });
     expect(state.email.platform_quotas.antigravity).toEqual({ daily: null, weekly: null, monthly: null });
+  });
+
+  it("preserves Kiro quotas for every auth source through load and save", () => {
+    const kiroQuota = { daily: 4, weekly: 20, monthly: 80 };
+    const state = buildAuthSourceDefaultsState({
+      auth_source_default_email_platform_quotas: { kiro: kiroQuota },
+      auth_source_default_linuxdo_platform_quotas: { kiro: kiroQuota },
+      auth_source_default_oidc_platform_quotas: { kiro: kiroQuota },
+      auth_source_default_wechat_platform_quotas: { kiro: kiroQuota },
+      auth_source_default_github_platform_quotas: { kiro: kiroQuota },
+      auth_source_default_google_platform_quotas: { kiro: kiroQuota },
+      auth_source_default_dingtalk_platform_quotas: { kiro: kiroQuota },
+    });
+    const payload: UpdateSettingsRequest = {};
+
+    appendAuthSourceDefaultsToUpdateRequest(payload, state);
+
+    for (const source of [
+      "email",
+      "linuxdo",
+      "oidc",
+      "wechat",
+      "github",
+      "google",
+      "dingtalk",
+    ] as const) {
+      expect(state[source].platform_quotas.kiro).toEqual(kiroQuota);
+      const savedQuotas = (payload as Record<string, unknown>)[
+        `auth_source_default_${source}_platform_quotas`
+      ] as DefaultPlatformQuotasMap;
+      expect(savedQuotas.kiro).toEqual(kiroQuota);
+    }
   });
 
   it("appends auth source defaults back onto update payload", () => {
@@ -213,6 +247,7 @@ describe("admin settings auth source defaults helpers", () => {
         platform_quotas: {
           anthropic: { daily: 10, weekly: 50, monthly: 200 },
           openai:    { daily: 0, weekly: null, monthly: null },
+          kiro:      { daily: 2, weekly: 8, monthly: 30 },
         },
       },
       linuxdo: { balance: 0, concurrency: 5, subscriptions: [], grant_on_signup: false, grant_on_first_bind: false, platform_quotas: {} },
@@ -227,6 +262,7 @@ describe("admin settings auth source defaults helpers", () => {
     expect(emailQuotas.anthropic).toEqual({ daily: 10, weekly: 50, monthly: 200 });
     // 0 是合法值（不限额=0 与"不设"不同，保留）
     expect(emailQuotas.openai?.daily).toBe(0);
+    expect(emailQuotas.kiro).toEqual({ daily: 2, weekly: 8, monthly: 30 });
     // 缺失平台归一化为全 null
     expect(emailQuotas.gemini).toEqual({ daily: null, weekly: null, monthly: null });
     expect(emailQuotas.antigravity).toEqual({ daily: null, weekly: null, monthly: null });
@@ -243,12 +279,14 @@ describe("normalizePlatformQuotasMap", () => {
     expect(result.grok).toEqual({ daily: null, weekly: null, monthly: null });
     expect(result.kimi).toEqual({ daily: null, weekly: null, monthly: null });
     expect(result.opencode_go).toEqual({ daily: null, weekly: null, monthly: null });
+    expect(result.kiro).toEqual({ daily: null, weekly: null, monthly: null });
   });
 
   it("无参数时返回平台清单中的全部平台全 null", () => {
     const result = normalizePlatformQuotasMap();
     expect(listPlatformIds()).toEqual(quotaPlatforms);
     expect(Object.keys(result)).toEqual(quotaPlatforms);
+    expect(result).toEqual(allNullQuotas);
     for (const v of Object.values(result)) {
       expect(v).toEqual({ daily: null, weekly: null, monthly: null });
     }
@@ -263,13 +301,15 @@ describe("normalizePlatformQuotasMap", () => {
 });
 
 describe("sanitizePlatformQuotasMap", () => {
-  it("保留合法的正数和零值", () => {
+  it("保留合法的正数、零值和 Kiro 配额", () => {
     const result = sanitizePlatformQuotasMap({
       anthropic: { daily: 10.5, weekly: 0, monthly: null },
+      kiro: { daily: 2, weekly: 9, monthly: 40 },
     });
     expect(result.anthropic?.daily).toBe(10.5);
     expect(result.anthropic?.weekly).toBe(0);
     expect(result.anthropic?.monthly).toBe(null);
+    expect(result.kiro).toEqual({ daily: 2, weekly: 9, monthly: 40 });
   });
 
   it("空字符串（v-model.number 空输入）清洗为 null", () => {
@@ -297,6 +337,7 @@ describe("sanitizePlatformQuotasMap", () => {
   it("缺失平台填充为全 null", () => {
     const result = sanitizePlatformQuotasMap({});
     expect(Object.keys(result)).toEqual(quotaPlatforms);
+    expect(result).toEqual(allNullQuotas);
     for (const v of Object.values(result)) {
       expect(v).toEqual({ daily: null, weekly: null, monthly: null });
     }

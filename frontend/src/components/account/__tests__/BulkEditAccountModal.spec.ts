@@ -32,7 +32,8 @@ vi.mock('@/api/admin', () => ({
 }))
 
 vi.mock('@/api/admin/accounts', () => ({
-  getAntigravityDefaultModelMapping: vi.fn()
+  getAntigravityDefaultModelMapping: vi.fn(),
+  getKiroDefaultModelMapping: vi.fn()
 }))
 
 vi.mock('vue-i18n', async () => {

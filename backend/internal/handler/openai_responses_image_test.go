@@ -27,6 +27,31 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func TestPrepareResponsesImageTask_MatchesOriginalAliasAndPrefersQuality(t *testing.T) {
+	_, c := newOpenAIImagesHandlerTestContext(1, "/v1/responses", "")
+	key, _ := middleware2.GetAPIKeyFromContext(c)
+	key.Group.Platform = service.PlatformOpenAI
+	key.Group.ReasoningEffortMappings = []service.ReasoningEffortMapping{
+		{From: "high", To: "medium", Model: "image-alias", MatchType: "exact"},
+		{From: "high", To: "deny", Model: "gpt-image-2", MatchType: "exact"},
+		{From: "low", To: "deny"},
+	}
+	h := &OpenAIGatewayHandler{gatewayService: &service.OpenAIGatewayService{}}
+	body := []byte(`{"model":"image-alias","input":"draw","quality":"high","reasoning":{"effort":"low"},"tools":[{"type":"image_generation","quality":"low"}]}`)
+
+	task, err := h.prepareResponsesImageTask(c, key, body, "image-alias", service.ChannelMappingResult{Mapped: true, MappedModel: "gpt-image-2"})
+
+	require.NoError(t, err)
+	require.NotNil(t, task)
+	require.Equal(t, "image-alias", task.ReasoningEffortRequestModel)
+	require.Equal(t, "gpt-image-2", task.RequestModel)
+	require.Equal(t, "high", valueOfOpenAIImagePolicyTestString(task.RequestedReasoningEffort()))
+	require.Equal(t, "medium", task.Quality)
+	require.Equal(t, "medium", gjson.GetBytes(task.Body, "tools.0.quality").String())
+	require.False(t, gjson.GetBytes(task.Body, "quality").Exists())
+	require.False(t, gjson.GetBytes(task.Body, "reasoning.effort").Exists())
+}
+
 func TestOpenAIResponses_TextImageToolRetainsTextReasoningPolicy(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	account := newOpenAIResponsesNativeAndImagesAPIKeyAccount(1, 1, []any{"chat_completions", "images_generations"})
@@ -152,6 +177,69 @@ func TestOpenAIImageModel_BackendIgnoresCodexCooldownAfterSlotWait(t *testing.T)
 			require.True(t, service.OpenAIImageGenerationIntentFromContext(requestCtx))
 			require.True(t, service.WithOpenAIImageRequestRetryState(requestCtx) == requestCtx)
 			require.Equal(t, tc.name, requestCtx.Value(requestMetadataKey{}))
+		})
+	}
+}
+
+func TestOpenAIResponsesImage_EligibilityFallbackRebuildsTaskForChannelTarget(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name, target, options, requested, quality string
+		first, second                             []service.ReasoningEffortMapping
+		text                                      bool
+	}{
+		{"image to text", "gpt-5.4", `"reasoning":{"effort":"high"},"tools":[{"type":"image_generation","quality":"low"}]`, "high", "medium", []service.ReasoningEffortMapping{{From: "low", To: "high"}}, []service.ReasoningEffortMapping{{From: "high", To: "medium"}, {From: "medium", To: "deny"}, {From: "low", To: "deny"}}, true},
+		{"image target changes", "gpt-image-2.5-sunburst", `"reasoning":{"effort":"xhigh"},"tools":[{"type":"image_generation"}]`, "xhigh", "xhigh", []service.ReasoningEffortMapping{{From: "xhigh", To: "high"}}, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			channelService := service.NewChannelService(openAIHandlerChannelRepoStub{
+				channels: []service.Channel{
+					{ID: 1, Name: "first image channel", Status: service.StatusActive, GroupIDs: []int64{1}, ModelMapping: map[string]map[string]string{service.PlatformOpenAI: {"image-alias": "gpt-image-2"}}},
+					{ID: 2, Name: "fallback channel", Status: service.StatusActive, GroupIDs: []int64{2}, ModelMapping: map[string]map[string]string{service.PlatformOpenAI: {"image-alias": tc.target}}},
+				},
+				groupPlatforms: map[int64]string{1: service.PlatformOpenAI, 2: service.PlatformOpenAI},
+			}, nil, nil, nil, nil)
+			account := newOpenAIResponsesNativeAndImagesAPIKeyAccount(2, 2, []any{"chat_completions", "images_generations"})
+			account.Extra = map[string]any{openai_compat.ExtraKeyResponsesMode: string(openai_compat.ResponsesSupportModeForceResponses)}
+			delete(account.Credentials, "model_mapping")
+			upstream := &openAIHandlerHTTPUpstreamStub{statusCode: http.StatusOK, headers: http.Header{"Content-Type": {"application/json"}}}
+			if tc.text {
+				upstream.body = `{"id":"resp_fallback_text","object":"response","model":"gpt-5.4","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}],"usage":{"input_tokens":3,"output_tokens":4}}`
+			} else {
+				upstream.body = `{"id":"resp_fallback_image","object":"response","model":"gpt-image-2.5-sunburst","output":[{"type":"image_generation_call","result":"aW1hZ2U=","output_format":"png"}],"usage":{"input_tokens":3,"output_tokens":4,"output_tokens_details":{"image_tokens":4}}}`
+			}
+			cfg := &config.Config{RunMode: config.RunModeStandard}
+			usageRepo := &openAIHandlerUsageLogRepoStub{}
+			h := newOpenAIHandlerForEndpointCapabilityTestWithOptionalDeps(t, []service.Account{account}, cfg, upstream, usageRepo, channelService)
+			configureOpenAIImagePolicyGroupRPM(t, h, cfg, &openAIImagePolicyGroupRPMCache{failGroupID: 1})
+			w, c := newOpenAIImagesHandlerTestContext(1, "/v1/responses", `{"model":"image-alias","input":"draw",`+tc.options+`}`)
+			key, _ := middleware2.GetAPIKeyFromContext(c)
+			first := key.Group
+			first.Platform, first.Status, first.RPMLimit = service.PlatformOpenAI, service.StatusActive, 1
+			first.ReasoningEffortMappings = tc.first
+			second := &service.Group{ID: 2, Platform: service.PlatformOpenAI, Status: service.StatusActive, AllowImageGeneration: true, ReasoningEffortMappings: tc.second}
+			c.Set(string(middleware2.ContextKeyBillingGroupSelection), &service.APIKeyGroupSelection{Group: first})
+			c.Set(string(middleware2.ContextKeyBillingGroupCandidates), []*service.APIKeyGroupSelection{{Group: first}, {Group: second, SortOrder: 1}})
+
+			h.Responses(c)
+
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			require.Len(t, upstream.requests, 1)
+			if tc.text {
+				require.Equal(t, tc.target, gjson.GetBytes(upstream.lastBody, "model").String(), string(upstream.lastBody))
+				require.Equal(t, "medium", gjson.GetBytes(upstream.lastBody, "reasoning.effort").String())
+				require.Equal(t, "low", gjson.GetBytes(upstream.lastBody, "tools.0.quality").String())
+				require.Equal(t, "message", gjson.GetBytes(w.Body.Bytes(), "output.0.type").String())
+			} else {
+				require.Equal(t, "gpt-6-luna", gjson.GetBytes(upstream.lastBody, "model").String())
+				require.Equal(t, tc.target, gjson.GetBytes(upstream.lastBody, "tools.0.model").String(), string(upstream.lastBody))
+				require.Equal(t, tc.quality, gjson.GetBytes(upstream.lastBody, "tools.0.quality").String())
+				require.False(t, gjson.GetBytes(upstream.lastBody, "reasoning.effort").Exists())
+			}
+			usage := usageRepo.snapshot()
+			require.Equal(t, 1, usage.calls)
+			require.Equal(t, tc.requested, valueOfOpenAIImagePolicyTestString(usage.lastLog.RequestedReasoningEffort))
+			require.Equal(t, tc.quality, valueOfOpenAIImagePolicyTestString(usage.lastLog.ReasoningEffort))
 		})
 	}
 }

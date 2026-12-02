@@ -104,6 +104,34 @@ func newGatewayRoutesTestHandlers(cfg *config.Config) *handler.Handlers {
 	}
 }
 
+func TestGatewayRoutesKiroMessagesUsesNativeHandler(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	cfg := &config.Config{}
+	h := newGatewayRoutesTestHandlers(cfg)
+	h.OpenAIGateway = nil
+	router := gin.New()
+	RegisterGatewayRoutes(router, h, servermiddleware.APIKeyAuthMiddleware(func(c *gin.Context) {
+		group := &service.Group{ID: 1, Platform: service.PlatformKiro}
+		c.Set(string(servermiddleware.ContextKeyAPIKey), &service.APIKey{ID: 1, GroupID: &group.ID, Group: group})
+		c.Set(string(servermiddleware.ContextKeyUser), servermiddleware.AuthSubject{UserID: 1, Concurrency: 1})
+		c.Next()
+	}), nil, nil, nil, nil, nil, cfg)
+	for _, path := range []string{"/v1/messages", "/messages"} {
+		t.Run(path, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, path, nil)
+			req.Header.Set("Content-Type", "application/json")
+			router.ServeHTTP(rec, req)
+			require.Equal(t, http.StatusBadRequest, rec.Code)
+			require.Contains(t, rec.Body.String(), "Request body is empty", "Kiro must reach the native Messages parser")
+		})
+	}
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", nil))
+	require.Equal(t, http.StatusNotFound, rec.Code)
+	require.Contains(t, rec.Body.String(), "Token counting is not supported")
+}
+
 func TestGatewayRoutesOpenAIResponsesCompactPathIsRegistered(t *testing.T) {
 	router := newGatewayRoutesTestRouter()
 
@@ -731,6 +759,33 @@ func TestGatewayRoutesEditableFileDownloadIsPublicButRequiresRegisteredArtifact(
 	unregisteredW := httptest.NewRecorder()
 	router.ServeHTTP(unregisteredW, unregistered)
 	require.Equal(t, http.StatusNotFound, unregisteredW.Code)
+}
+
+func TestGatewayRoutesOpenAIWebTasksRejectKiroOnlyKey(t *testing.T) {
+	router := newGatewayRoutesTestRouter(service.PlatformKiro)
+
+	for _, tc := range []struct {
+		method  string
+		path    string
+		body    string
+		feature string
+	}{
+		{method: http.MethodPost, path: "/v1/search", body: `{"query":"latest news"}`, feature: "Search API"},
+		{method: http.MethodPost, path: "/v1/ppt/generations", body: `{"prompt":"make a deck"}`, feature: "PPT generations API"},
+		{method: http.MethodPost, path: "/v1/psd/generations", body: `{"prompt":"make a psd","base64_images":["aW1hZ2U="]}`, feature: "PSD generations API"},
+		{method: http.MethodGet, path: "/v1/editable-file-tasks", feature: "Editable file tasks API"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		if tc.body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		w := httptest.NewRecorder()
+
+		router.ServeHTTP(w, req)
+		require.Equal(t, http.StatusNotFound, w.Code, "path=%s body=%s", tc.path, w.Body.String())
+		require.Contains(t, w.Body.String(), tc.feature+" is not supported for this platform")
+		require.NotContains(t, w.Body.String(), "Images API")
+	}
 }
 
 type gatewayRoutesAccountRepoStub struct{}

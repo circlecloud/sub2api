@@ -351,6 +351,21 @@ func TestPricingRequestToService_WithAllFields(t *testing.T) {
 	require.Equal(t, float64Ptr(0.5), r.PerRequestPrice)
 }
 
+func TestChannelModelPricingRequest_AllowsCreditBillingMode(t *testing.T) {
+	req := channelModelPricingRequest{
+		Platform:        "kiro",
+		Models:          []string{"claude-sonnet-4.6"},
+		BillingMode:     "credit",
+		PerRequestPrice: float64Ptr(0.25),
+	}
+
+	require.NoError(t, binding.Validator.ValidateStruct(req))
+	pricing := pricingRequestToService([]channelModelPricingRequest{req}, true)
+	require.Len(t, pricing, 1)
+	require.Equal(t, service.BillingModeCredit, pricing[0].BillingMode)
+	require.Equal(t, float64Ptr(0.25), pricing[0].PerRequestPrice)
+}
+
 func TestPricingRequestToService_WithIntervals(t *testing.T) {
 	reqs := []channelModelPricingRequest{
 		{

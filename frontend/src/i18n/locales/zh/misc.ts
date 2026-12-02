@@ -1,5 +1,9 @@
 export default {
 
+  platforms: {
+    kiro: 'Kiro'
+  },
+
   // Subscription Progress (Header component)
   subscriptionProgress: {
     title: '我的订阅',

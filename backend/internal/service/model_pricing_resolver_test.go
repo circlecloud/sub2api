@@ -496,7 +496,54 @@ func TestResolve_WithChannelOverride_ImageTierLabels(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Source tracking & default mode
+// 4. Credit mode overrides
+// ---------------------------------------------------------------------------
+
+func TestResolve_WithChannelOverride_Credit(t *testing.T) {
+	r := newResolverWithChannel(t, []ChannelModelPricing{{
+		Platform:        "anthropic",
+		Models:          []string{"claude-sonnet-4"},
+		BillingMode:     BillingModeCredit,
+		PerRequestPrice: testPtrFloat64(0.25),
+	}})
+
+	resolved := r.Resolve(context.Background(), PricingInput{
+		Model:   "claude-sonnet-4",
+		GroupID: groupIDPtr(),
+	})
+
+	require.NotNil(t, resolved)
+	require.Equal(t, BillingModeCredit, resolved.Mode)
+	require.Equal(t, "channel", resolved.Source)
+	require.InDelta(t, 0.25, resolved.CreditUSDPerUnit, 1e-12)
+	require.Nil(t, resolved.BasePricing)
+}
+
+func TestResolve_WithChannelOverride_CreditUsesPerRequestPriceAsUSDPerCredit(t *testing.T) {
+	r := newResolverWithChannel(t, []ChannelModelPricing{{
+		Platform:        "anthropic",
+		Models:          []string{"kiro-sonnet"},
+		BillingMode:     BillingModeCredit,
+		PerRequestPrice: testPtrFloat64(0.03),
+		InputPrice:      testPtrFloat64(99e-6),
+		OutputPrice:     testPtrFloat64(199e-6),
+	}})
+
+	resolved := r.Resolve(context.Background(), PricingInput{
+		Model:   "kiro-sonnet",
+		GroupID: groupIDPtr(),
+	})
+
+	require.NotNil(t, resolved)
+	require.Equal(t, BillingModeCredit, resolved.Mode)
+	require.Equal(t, PricingSourceChannel, resolved.Source)
+	require.InDelta(t, 0.03, resolved.CreditUSDPerUnit, 1e-12)
+	require.Nil(t, resolved.BasePricing)
+	require.Empty(t, resolved.Intervals)
+}
+
+// ---------------------------------------------------------------------------
+// 5. Source tracking & default mode
 // ---------------------------------------------------------------------------
 
 func TestResolve_WithChannelOverride_SourceIsChannel(t *testing.T) {

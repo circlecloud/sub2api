@@ -1,6 +1,42 @@
 package domain
 
-import "testing"
+import (
+	"regexp"
+	"testing"
+)
+
+var kiroDateLikeModelVersionPattern = regexp.MustCompile(`20[0-9]{6}`)
+
+func containsDateLikeModelVersion(model string) bool {
+	return kiroDateLikeModelVersionPattern.MatchString(model)
+}
+
+func TestPlatformKiroConstant(t *testing.T) {
+	t.Parallel()
+
+	if PlatformKiro != "kiro" {
+		t.Fatalf("unexpected PlatformKiro: got %q want %q", PlatformKiro, "kiro")
+	}
+}
+
+func TestKiroSubscriptionCatalogDefaults(t *testing.T) {
+	t.Parallel()
+	paid := make(map[string]bool, len(DefaultKiroPaidModelIDs))
+	for _, model := range DefaultKiroPaidModelIDs {
+		if paid[model] || model == "" {
+			t.Fatalf("invalid paid catalog ID %q", model)
+		}
+		paid[model] = true
+		if containsDateLikeModelVersion(model) {
+			t.Fatalf("subscription catalog should not expose dated model ID %q", model)
+		}
+	}
+	for _, model := range DefaultKiroFreeModelIDs {
+		if !paid[model] {
+			t.Fatalf("paid catalog should include free model %q", model)
+		}
+	}
+}
 
 func TestDefaultAntigravityModelMapping_ImageCompatibilityAliases(t *testing.T) {
 	t.Parallel()

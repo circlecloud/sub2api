@@ -106,7 +106,10 @@ func RegisterGatewayRoutes(
 	rejectConflictingFields := middleware.RejectConflictingRequestFields()
 
 	isOpenAIResponsesCompatibleGatewayPlatform := func(c *gin.Context) bool {
-		// openai、grok 与多协议 API Key 供应商经 OpenAI 网关转发（平台清单）。
+		platform := getGroupPlatform(c)
+		return platform == service.PlatformKiro || domain.UsesOpenAIGateway(platform)
+	}
+	isOpenAIMessagesCompatibleGatewayPlatform := func(c *gin.Context) bool {
 		return domain.UsesOpenAIGateway(getGroupPlatform(c))
 	}
 	countTokensHandler := func(c *gin.Context) {
@@ -117,6 +120,15 @@ func RegisterGatewayRoutes(
 		switch platform := getGroupPlatform(c); {
 		case platform == service.PlatformGrok:
 			h.OpenAIGateway.GrokCountTokens(c)
+		case platform == service.PlatformKiro:
+			service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalFeatureGate)
+			c.JSON(http.StatusNotFound, gin.H{
+				"type": "error",
+				"error": gin.H{
+					"type":    "not_found_error",
+					"message": "Token counting is not supported for this platform",
+				},
+			})
 		case domain.UsesOpenAIGateway(platform):
 			h.OpenAIGateway.CountTokens(c)
 		default:
@@ -325,7 +337,8 @@ func RegisterGatewayRoutes(
 		// System One carries only JSON text; groupBodyLimit applies the text body limit.
 		gateway.POST("/systemone", h.Gateway.SystemOne)
 		// /v1/messages/count_tokens: OpenAI bridges upstream, Grok estimates
-		// locally, and Anthropic-compatible platforms retain their existing path.
+		// locally, Kiro returns an Anthropic-compatible unsupported response,
+		// and other Anthropic-compatible platforms retain their existing path.
 		gateway.POST("/messages/count_tokens", countTokensHandler)
 		// Codex CLI / Codex app refresh their model picker from the provider's
 		// /models endpoint with a client_version query and expect the ChatGPT
@@ -995,6 +1008,27 @@ func selectRouteGroupForPlatform(candidates []*service.APIKeyGroupSelection, pla
 	return nil
 }
 
+
+func sameRouteDispatchFamily(c *gin.Context, first, second *service.Group) bool {
+	if first.Platform == service.PlatformComposite || second.Platform == service.PlatformComposite {
+		// Composite dispatch requires its own resolved decision, not only a type match.
+		return first == second
+	}
+	if first.Platform == second.Platform {
+		return true
+	}
+	path := c.FullPath()
+	if path == "" && c.Request != nil {
+		path = c.Request.URL.Path
+	}
+	if strings.HasSuffix(path, "/messages") || strings.HasSuffix(path, "/chat/completions") || strings.Contains(path, "/responses") {
+		openAI := func(platform string) bool {
+			return domain.UsesOpenAIGateway(platform) || (platform == service.PlatformKiro && !strings.HasSuffix(path, "/messages"))
+		}
+		return openAI(first.Platform) == openAI(second.Platform)
+	}
+	return false
+}
 
 func selectRouteGroupForRequestModel(ctx context.Context, gatewayHandler *handler.GatewayHandler, candidates []*service.APIKeyGroupSelection, model string) *service.APIKeyGroupSelection {
 	if len(candidates) == 0 {

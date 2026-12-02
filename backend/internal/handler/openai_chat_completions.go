@@ -166,6 +166,23 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 	}
 	defer inflightRelease()
 
+	if requestPlatform == service.PlatformKiro && service.IsOpenAIImageGenerationModel(reqModel) {
+		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "This model is not supported on the Chat Completions endpoint for Kiro")
+		return
+	}
+	// A forced image_generation tool_choice on a text model executes image
+	// generation, so it shares the image concurrency slot with Responses/Images.
+	// Image models are classified as none here and take the dedicated route.
+	if service.OpenAIImageGenerationToolForcedFromContext(c.Request.Context()) {
+		imageReleaseFunc, imageAcquired := h.acquireImageGenerationSlot(c, streamStarted)
+		if !imageAcquired {
+			return
+		}
+		if imageReleaseFunc != nil {
+			defer imageReleaseFunc()
+		}
+	}
+
 	if h.maybeHandleChatCompletionsImageRoute(
 		c,
 		apiKey,
@@ -185,6 +202,8 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 
 	sessionHash := h.gatewayService.GenerateSessionHash(c, body)
 	promptCacheKey := h.gatewayService.ExtractSessionID(c, body)
+	// 重试循环可能为池模式账号改写 sessionHash，Kiro 会话缓存 key 取改写前的原始值。
+	kiroCacheKey := sessionHash
 
 	maxAccountSwitches := h.maxAccountSwitches
 	switchCount := 0
@@ -282,7 +301,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		setContextLatencyMsIfAbsent(c, service.OpsRoutingLatencyMsKey, time.Since(routingStart).Milliseconds())
 
 		forwardBody := body
-		if channelMapping.Mapped {
+		if account.Platform != service.PlatformKiro && channelMapping.Mapped {
 			forwardBody = h.gatewayService.ReplaceModelInBody(body, channelMapping.MappedModel)
 		}
 		rectifierUpstreamModel := service.ResolveOpenAIStreamRectifierUpstreamModel(account, strings.TrimSpace(gjson.GetBytes(forwardBody, "model").String()), "")
@@ -308,7 +327,15 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 					accountReleaseFunc()
 				}
 			}()
-			return h.gatewayService.ForwardAsChatCompletions(c.Request.Context(), c, account, forwardBody, promptCacheKey, "")
+			if account.Platform == service.PlatformKiro {
+				service.SetActualOpenAIUpstreamEndpoint(c, EndpointKiroGenerate)
+				if h.kiroGatewayService == nil {
+					return nil, errors.New("kiro gateway service unavailable")
+				}
+				gatewayResult, forwardErr := h.kiroGatewayService.ForwardAsChatCompletions(service.WithKiroCacheKey(forwardCtx, kiroCacheKey), c, account, forwardBody, parsedReq)
+				return service.OpenAIForwardResultFromGatewayForwardResult(gatewayResult), forwardErr
+			}
+			return h.gatewayService.ForwardAsChatCompletions(forwardCtx, c, account, forwardBody, promptCacheKey, "")
 		}()
 		var cyberBlockBodyChat []byte
 		if service.GetOpsCyberPolicy(c) != nil {

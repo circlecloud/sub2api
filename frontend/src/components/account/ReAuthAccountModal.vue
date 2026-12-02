@@ -2,7 +2,7 @@
   <BaseDialog
     :show="show"
     :title="t('admin.accounts.reAuthorizeAccount')"
-    width="normal"
+    width="wide"
     @close="handleClose"
   >
     <div v-if="account" class="space-y-4">
@@ -18,8 +18,8 @@
                 ? 'from-green-500 to-green-600'
                 : isGemini
                   ? 'from-blue-500 to-blue-600'
-                  : isAntigravity
-                    ? 'from-purple-500 to-purple-600'
+                  : isAntigravity || isKiro
+                    ? 'from-[#b07fff] to-[#9f63ff]'
                     : 'from-orange-500 to-orange-600'
             ]"
           >
@@ -37,7 +37,9 @@
                     ? t('admin.accounts.geminiAccount')
                     : isAntigravity
                       ? t('admin.accounts.antigravityAccount')
-                      : t('admin.accounts.claudeCodeAccount')
+                      : isKiro
+                        ? t('platforms.kiro')
+                        : t('admin.accounts.claudeCodeAccount')
               }}
             </span>
           </div>
@@ -116,7 +118,17 @@
         </div>
       </div>
 
+      <OpenAISiwcAuthorizationPanel v-if="isSIWC" :account="account" :proxies="props.proxies" @updated="emit('updated', $event)" @authorized="handleSIWCAuthorized" />
+      <template v-else-if="isKiro">
+        <KiroOAuthPanel
+          v-model:credentials="kiroCredentials"
+          :proxy-id="props.account?.proxy_id ?? null"
+          @authorized="handleKiroAuthorized"
+        />
+      </template>
+
       <OAuthAuthorizationFlow
+        v-else
         ref="oauthFlowRef"
         :add-method="addMethod"
         :auth-url="currentAuthUrl"
@@ -142,7 +154,7 @@
           {{ t('common.cancel') }}
         </button>
         <button
-          v-if="isManualInputMethod"
+          v-if="!isSIWC && !isKiro && isManualInputMethod"
           type="button"
           :disabled="!canExchangeCode"
           class="btn btn-primary"
@@ -241,6 +253,8 @@ const isOpenAILike = computed(() => isOpenAI.value)
 const isGemini = computed(() => props.account?.platform === 'gemini')
 const isAnthropic = computed(() => props.account?.platform === 'anthropic')
 const isAntigravity = computed(() => props.account?.platform === 'antigravity')
+const isKiro = computed(() => props.account?.platform === 'kiro')
+
 
 // Computed - current OAuth state based on platform
 const currentAuthUrl = computed(() => {
@@ -302,16 +316,21 @@ watch(
               ? 'ai_studio'
               : 'code_assist'
       }
+      if (isKiro.value) {
+        kiroCredentials.value = { ...((props.account.credentials || {}) as Record<string, unknown>) }
+      }
     } else {
       resetState()
     }
-  }
+  },
+  { immediate: true }
 )
 
 // Methods
 const resetState = () => {
   addMethod.value = 'oauth'
   geminiOAuthType.value = 'code_assist'
+  kiroCredentials.value = {}
   claudeOAuth.resetState()
   openaiOAuth.resetState()
   geminiOAuth.resetState()
@@ -321,6 +340,24 @@ const resetState = () => {
 
 const handleClose = () => {
   emit('close')
+}
+
+const handleKiroAuthorized = async (credentials: Record<string, unknown>) => {
+  if (!props.account) return
+  const mergedCredentials = { ...kiroCredentials.value, ...credentials }
+  kiroCredentials.value = mergedCredentials
+  try {
+    await adminAPI.accounts.update(props.account.id, {
+      type: 'oauth',
+      credentials: mergedCredentials
+    })
+    await adminAPI.accounts.clearError(props.account.id)
+    appStore.showSuccess(t('admin.accounts.reAuthorizedSuccess'))
+    emit('reauthorized')
+    handleClose()
+  } catch (error: any) {
+    appStore.showError(error.response?.data?.detail || t('admin.accounts.oauth.authFailed'))
+  }
 }
 
 const handleGenerateUrl = async () => {

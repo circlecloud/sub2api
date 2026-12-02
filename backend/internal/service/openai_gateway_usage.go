@@ -284,23 +284,34 @@ func (s *OpenAIGatewayService) RecordUsageWithResult(ctx context.Context, input 
 	if result.ServiceTier != nil {
 		serviceTier = strings.TrimSpace(*result.ServiceTier)
 	}
-	longContextBillingGate := openAILongContextBillingGate(billingAccount)
-	modelLongContextExempt := openAISubscriptionLongContextExempt(billingAccount, result)
-	cost, err = s.calculateOpenAIRecordUsageCost(
-		ctx,
-		result,
-		apiKey,
-		billingModels,
-		multiplier,
-		imageMultiplier,
-		videoMultiplier,
-		baseMultiplier,
-		tokens,
-		serviceTier,
-		longContextBillingGate,
-		modelLongContextExempt,
-		pricingAt,
-	)
+	var longContextBillingGate *bool
+	var modelLongContextExempt bool
+	if account != nil && account.Platform == PlatformKiro {
+		var group *Group
+		if apiKey != nil {
+			group = apiKey.Group
+		}
+		cost = resolveKiroCreditCostBreakdown(ctx, s.resolver, s.settingService, group, billingModel, result.CreditCost, multiplier)
+	} else {
+		longContextBillingGate = openAILongContextBillingGate(credentialAccount)
+		modelLongContextExempt = openAISubscriptionLongContextExempt(credentialAccount, result)
+		cost, err = s.calculateOpenAIRecordUsageCost(
+			ctx,
+			result,
+			apiKey,
+			billingModels,
+			multiplier,
+			imageMultiplier,
+			videoMultiplier,
+			baseMultiplier,
+			tokens,
+			serviceTier,
+			longContextBillingGate,
+			pricingAt,
+			modelLongContextExempt,
+		)
+	}
+	applyKiroUpstreamUsageRate(account, result.UpstreamUsage, cost)
 	if err != nil {
 		if account.IsBasispointsExcelShadow() || (apiKey.Group.IsImageTokenBillingEnabled() && hasTrustedImageTokenUsage(result) && (result.ImageCount > 0 || result.BillableFailure)) || !isUsagePricingUnavailableError(err) {
 			return nil, err
@@ -550,8 +561,8 @@ func (s *OpenAIGatewayService) RecordUsageWithResult(ctx context.Context, input 
 	// 计算账号统计定价费用（使用最终上游模型匹配自定义规则）
 	if apiKey.GroupID != nil {
 		applyAccountStatsCost(ctx, usageLog, s.channelService, s.billingService,
-			account.ID, *apiKey.GroupID, result.UpstreamModel, result.Model,
-			tokens, cost.TotalCost, pricingAt,
+			billingAccount.ID, *apiKey.GroupID, result.UpstreamModel, result.Model,
+			mergeKiroCacheReadForAccountStats(account, tokens), cost.TotalCost, pricingAt,
 			accountStatsLongContextPricingEnabled(longContextBillingGate) && !modelLongContextExempt, 1,
 		)
 	}

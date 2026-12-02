@@ -922,9 +922,25 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 		clearBinding()
 		return nil, 0, "", nil
 	}
-	if account != nil && isGrokModelQuotaBlocked(account.ID, upstreamModel, now) {
-		clearBinding()
-		return nil, false, nil
+	if account.Platform == PlatformKiro {
+		selection, _, flowErr := s.acquireConfirmedKiroOpenAIAccountFlow(
+			ctx, req, []*Account{account},
+			fmt.Sprintf("layer=%s account_id=%d", openAIAccountScheduleLayerSessionSticky, account.ID),
+		)
+		if flowErr != nil {
+			return nil, 0, "", flowErr
+		}
+		if selection != nil && selection.Account != nil {
+			_ = s.service.refreshStickySessionTTL(ctx, req.GroupID, sessionHash, s.service.openAIWSSessionStickyTTL())
+		}
+		return selection, 0, "", nil
+	}
+	action := s.service.openAIStickySessionNoSlotAction(ctx)
+	if req.DisableStickyEscape || req.GuardianParentAccountID > 0 || req.StickyWeighted {
+		action = OpenAIStickySessionNoSlotActionWait
+	}
+	if strings.TrimSpace(req.PreviousResponseID) != "" && action == OpenAIStickySessionNoSlotActionSwitchAccount {
+		action = OpenAIStickySessionNoSlotActionWait
 	}
 	escapeCfg := s.service.openAIStickyEscapeConfig()
 	if reason, errorRate, ttft, shouldEscape := s.shouldEscapeStickyAccount(accountID, escapeCfg); shouldEscape && !req.DisableStickyEscape {
@@ -1984,6 +2000,7 @@ func (s *defaultOpenAIAccountScheduler) tryAcquireOpenAISelectionOrderWithBudget
 			result.ReleaseFunc()
 		}
 	}
+	kiroFlowCandidates := make([]*Account, 0)
 	if req.ImageRequirements != nil && req.StickyAccountID != 0 {
 		for i, candidate := range selectionOrder {
 			if candidate.account != nil && candidate.account.ID == req.StickyAccountID && !candidate.account.IsOpenAIFireFly() {
@@ -2005,8 +2022,7 @@ func (s *defaultOpenAIAccountScheduler) tryAcquireOpenAISelectionOrderWithBudget
 		if candidate.account == nil {
 			continue
 		}
-		if candidate.loadKnown && candidate.account.Concurrency > 0 &&
-			candidate.loadInfo.CurrentConcurrency >= candidate.account.Concurrency {
+		if budget != nil && budget.deduplicate && budget.wasAttempted(openAIAccountSchedulingID(candidate.account)) {
 			continue
 		}
 		RecordOpenAIImageSchedulingAttempt(ctx, candidate.account, OpenAIImageRoutePlan{}, "candidate")
@@ -2031,8 +2047,26 @@ func (s *defaultOpenAIAccountScheduler) tryAcquireOpenAISelectionOrderWithBudget
 				}
 			}
 		}
-		if result == nil || !result.Acquired {
-			continue
+		var (
+			result     *AcquireResult
+			attempted  bool
+			acquireErr error
+		)
+		if candidate.account.Platform != PlatformKiro {
+			if candidate.loadKnown && candidate.account.Concurrency > 0 &&
+				candidate.loadInfo.CurrentConcurrency >= candidate.account.Concurrency {
+				continue
+			}
+			result, attempted, acquireErr = s.tryAcquireOpenAIAccountSlot(ctx, openAIAccountSchedulingID(candidate.account), candidate.account.Concurrency, budget)
+			if !attempted {
+				break
+			}
+			if acquireErr != nil {
+				return nil, compactBlocked, acquireErr
+			}
+			if result == nil || !result.Acquired {
+				continue
+			}
 		}
 
 		var (
@@ -2083,6 +2117,11 @@ func (s *defaultOpenAIAccountScheduler) tryAcquireOpenAISelectionOrderWithBudget
 			release(result)
 			continue
 		}
+		if fresh.Platform == PlatformKiro {
+			release(result)
+			kiroFlowCandidates = append(kiroFlowCandidates, fresh)
+			continue
+		}
 
 		if fresh.Concurrency != candidate.account.Concurrency {
 			release(result)
@@ -2100,11 +2139,49 @@ func (s *defaultOpenAIAccountScheduler) tryAcquireOpenAISelectionOrderWithBudget
 		if req.SessionHash != "" && !req.PreserveStickyBinding && !fresh.IsOpenAIFireFly() {
 			_ = s.service.bindOpenAIStickySessionDuringSelection(ctx, req.GroupID, req.SessionHash, fresh.ID)
 		}
-		return attachSelectionProfitGate(ctx, &AccountSelectionResult{
-			Account:     fresh,
-			Acquired:    true,
-			ReleaseFunc: result.ReleaseFunc,
-		}), compactBlocked, nil
+		selection, selectionErr := s.newSelectionResult(ctx, fresh, true, result.ReleaseFunc, nil, waitAllowed)
+		if selectionErr != nil && !waitAllowed && errors.Is(selectionErr, ErrProxyPoolAssignedMembersExhausted) {
+			continue
+		}
+		return selection, compactBlocked, selectionErr
+	}
+	kiroSelection, _, kiroErr := s.acquireConfirmedKiroOpenAIAccountFlow(
+		ctx,
+		req,
+		kiroFlowCandidates,
+		fmt.Sprintf("selection_order=%d kiro_candidates=%d", len(selectionOrder), len(kiroFlowCandidates)),
+		waitAllowed,
+	)
+	if kiroErr != nil && !waitAllowed && errors.Is(kiroErr, ErrProxyPoolAssignedMembersExhausted) {
+		kiroErr = nil
+		for _, candidate := range kiroFlowCandidates {
+			kiroSelection, _, candidateErr := s.acquireConfirmedKiroOpenAIAccountFlow(
+				ctx,
+				req,
+				[]*Account{candidate},
+				fmt.Sprintf("selection_order=%d kiro_candidate_id=%d", len(selectionOrder), candidate.ID),
+				false,
+			)
+			if candidateErr != nil {
+				if errors.Is(candidateErr, ErrProxyPoolAssignedMembersExhausted) {
+					continue
+				}
+				return nil, compactBlocked, candidateErr
+			}
+			if kiroSelection != nil {
+				break
+			}
+		}
+	}
+	if kiroErr != nil {
+		return nil, compactBlocked, kiroErr
+	}
+
+	if kiroSelection != nil && kiroSelection.Account != nil {
+		if req.SessionHash != "" && !req.PreserveStickyBinding {
+			_ = s.service.bindOpenAIStickySessionDuringSelection(ctx, req.GroupID, req.SessionHash, kiroSelection.Account.ID)
+		}
+		return kiroSelection, compactBlocked, nil
 	}
 	return nil, compactBlocked, nil
 }
@@ -2127,6 +2204,89 @@ func (s *defaultOpenAIAccountScheduler) consumeOpenAISelectionDBRecheck(budget *
 		return true
 	}
 	return budget.recordRecheck()
+}
+
+func kiroOpenAIFlowErrorWithDetail(err error, detail string) error {
+	if err == nil {
+		return nil
+	}
+	detail = strings.TrimSpace(detail)
+	if detail == "" {
+		return err
+	}
+	return fmt.Errorf("%w (%s)", err, detail)
+}
+
+func (s *defaultOpenAIAccountScheduler) acquireConfirmedKiroOpenAIAccountFlow(
+	ctx context.Context,
+	req OpenAIAccountScheduleRequest,
+	candidates []*Account,
+	filterDetail string,
+	allowWait ...bool,
+) (*AccountSelectionResult, bool, error) {
+	if s == nil || s.service == nil {
+		return nil, false, nil
+	}
+	waitAllowed := true
+	if len(allowWait) > 0 {
+		waitAllowed = allowWait[0]
+	}
+	selection, attempted, flowErr := s.service.acquireKiroOpenAIAccountFlowWithWaitPolicy(
+		ctx,
+		req.GroupID,
+		req.RequestedModel,
+		kiroOpenAIFlowCapabilities(req.RequiredCapability),
+		candidates,
+		waitAllowed,
+		req.RequiredCapability,
+	)
+	if flowErr != nil {
+		return nil, attempted, kiroOpenAIFlowErrorWithDetail(flowErr, filterDetail)
+	}
+	if !attempted || selection == nil {
+		return selection, attempted, nil
+	}
+
+	releaseSelection := func() {
+		if selection.ReleaseFunc != nil {
+			release := selection.ReleaseFunc
+			selection.ReleaseFunc = nil
+			release()
+		}
+	}
+	if selection.Account == nil {
+		releaseSelection()
+		return nil, true, nil
+	}
+	account := selection.Account
+	if req.ExcludedIDs != nil {
+		if _, excluded := req.ExcludedIDs[account.ID]; excluded {
+			releaseSelection()
+			return nil, true, nil
+		}
+	}
+	fresh, freshErr := s.service.recheckSelectedOpenAIAccountFromDBForScheduleWithError(ctx, account, req, req.RequireCompact)
+	if freshErr != nil {
+		releaseSelection()
+		if errors.Is(freshErr, ErrAccountNotFound) {
+			return nil, true, nil
+		}
+		return nil, true, freshErr
+	}
+	if fresh == nil || !isOpenAIAccountEligibleForScheduleRequest(fresh, req, req.RequireCompact) ||
+		!isOpenAIAccountModelRateLimitCompatible(ctx, fresh, req) ||
+		(!req.SkipGroupMembershipCheck && !openAIStickyAccountMatchesGroup(fresh, req.GroupID)) {
+		releaseSelection()
+		return nil, true, nil
+	}
+	if compatible, _ := s.isAccountRequestCompatibleReason(ctx, fresh, req); !compatible ||
+		!s.isAccountTransportCompatible(fresh, req.RequiredTransport) ||
+		!s.isAccountEndpointCompatible(fresh, req.RequiredCapability) {
+		releaseSelection()
+		return nil, true, nil
+	}
+	selection.Account = fresh
+	return attachSelectionProfitGate(ctx, selection), true, nil
 }
 
 func (s *defaultOpenAIAccountScheduler) tryFallbackToWeightedSticky(
@@ -2183,7 +2343,27 @@ func (s *defaultOpenAIAccountScheduler) tryFallbackToWeightedSticky(
 			isGrokModelQuotaBlocked(account.ID, upstreamModel, now) {
 			continue
 		}
-		result, acquireErr := s.service.tryAcquireAccountSlot(ctx, account.ID, account.Concurrency)
+		if account.Platform == PlatformKiro {
+			selection, attempted, flowErr := s.acquireConfirmedKiroOpenAIAccountFlow(
+				ctx,
+				req,
+				[]*Account{account},
+				fmt.Sprintf("layer=weighted_sticky account_id=%d", account.ID),
+			)
+			if flowErr != nil {
+				return nil, flowErr
+			}
+			if attempted {
+				if selection == nil || selection.Account == nil {
+					continue
+				}
+				if req.SessionHash != "" && !req.PreserveStickyBinding {
+					_ = s.service.bindOpenAIStickySessionDuringSelection(ctx, req.GroupID, req.SessionHash, selection.Account.ID)
+				}
+				return selection, nil
+			}
+		}
+		result, acquireErr := s.service.tryAcquireOpenAIImageSizeBudgetedSlot(ctx, openAIAccountSchedulingID(account), account.Concurrency)
 		if acquireErr != nil {
 			return nil, acquireErr
 		}
@@ -2776,7 +2956,7 @@ func (s *defaultOpenAIAccountScheduler) selectByLoadBalanceCandidates(
 				var result *AccountSelectionResult
 				var failureInfo openAISelectFailureInfo
 				candidateCount, topK, loadSkew := regularAttempt.candidateCount, regularAttempt.topK, regularAttempt.loadSkew
-				fallbackErr := regularAttempt.err
+				fallbackErr := withKiroFlowFilterDetail(regularAttempt.err)
 				if regularAttempt.err == nil {
 					result, candidateCount, topK, loadSkew, failureInfo, fallbackErr = s.finishLoadBalanceSelectionFallback(ctx, req, regularAttempt, budget, filterStats, allowWaitPlan)
 					if fallbackErr == nil && result != nil {
@@ -3003,6 +3183,7 @@ func (s *defaultOpenAIAccountScheduler) finishLoadBalanceSelectionFallback(
 			return isOpenAIAccountBusyWaitCandidateBetter(selectionOrder[i], selectionOrder[j])
 		})
 	}
+	kiroFlowCandidates := make([]*Account, 0)
 	var waitSelection *AccountSelectionResult
 	newWaitSelection := func(account *Account) (*AccountSelectionResult, error) {
 		return s.newSelectionResult(ctx, account, false, nil, &AccountWaitPlan{
@@ -3091,6 +3272,7 @@ func (s *defaultOpenAIAccountScheduler) finishLoadBalanceSelectionFallback(
 		if req.SessionHash != "" && !req.PreserveStickyBinding {
 			_ = s.service.bindOpenAIStickySessionDuringSelection(ctx, req.GroupID, req.SessionHash, kiroSelection.Account.ID)
 		}
+		return kiroSelection, candidateCount, topK, loadSkew, openAISelectFailureInfo{}, nil
 	}
 	detail := filterStats.summary("selection_order_exhausted")
 	err := noAvailableOpenAISelectionError(req.RequestedModel, compactBlocked, detail)
@@ -3364,6 +3546,14 @@ func isOpenAIRequestedModelCompatibleWithAccount(account *Account, requestedMode
 	// This gate checks explicit mapping ownership; callers check retirement
 	// against the actual request's ordinary or compact upstream target.
 	return len(mapping) > 0 && account.isModelMappingSupported(requestedModel)
+}
+
+func isKiroAccountModelCompatible(ctx context.Context, account *Account, requestedModel string, settingService *SettingService) bool {
+	if account == nil || account.Platform != PlatformKiro || strings.TrimSpace(requestedModel) == "" {
+		return true
+	}
+	_, supported := settingService.KiroResolveSupportedModel(ctx, account, requestedModel)
+	return supported
 }
 
 func IsKnownClaudeRequestedModel(model string) bool {

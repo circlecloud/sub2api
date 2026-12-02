@@ -13,6 +13,8 @@ func TestCompositeRoutesCNProvidersMigration(t *testing.T) {
 
 	sql := strings.Join(strings.Fields(string(content)), " ")
 	require.Contains(t, sql, "DROP CONSTRAINT IF EXISTS composite_model_routes_target_platform_check")
-	require.Contains(t, sql,
-		"CHECK (target_platform IN ('anthropic', 'openai', 'gemini', 'antigravity', 'grok', 'kimi', 'zhipu', 'deepseek'))")
+	const expectedCheck = "CHECK (target_platform IN ('anthropic', 'openai', 'gemini', 'antigravity', 'kiro', 'grok', 'kimi', 'zhipu', 'deepseek'))"
+	require.Contains(t, sql, expectedCheck)
+	require.Less(t, strings.Index(sql, "'kiro'"), strings.Index(sql, "'grok'"))
+	require.NotContains(t, sql, "'composite'")
 }

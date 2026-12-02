@@ -63,6 +63,9 @@ func ProvideSchedulerCache(rdb *redis.Client, cfg *config.Config) service.Schedu
 	return newSchedulerCacheWithChunkSizes(rdb, mgetChunkSize, writeChunkSize)
 }
 
+func ProvideRedisUniversalClient(rdb *redis.Client) redis.UniversalClient {
+	return rdb
+}
 
 // ProvideHTTPUpstream warms the saved pool policy before serving requests.
 func ProvideHTTPUpstream(cfg *config.Config, settings *service.SettingService) service.HTTPUpstream {
@@ -158,6 +161,8 @@ var ProviderSet = wire.NewSet(
 	NewTLSFingerprintProfileCache,
 	NewChannelCache,
 	NewContentModerationHashCache,
+	ProvideRedisUniversalClient,
+	NewKiroAccountFlowStore,
 
 	// Encryptors
 	NewAESEncryptor,

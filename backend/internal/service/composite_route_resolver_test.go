@@ -268,6 +268,32 @@ func TestCompositeRouteResolverOwnershipLookupErrorFallsBackOnlyForDetectableMod
 	require.False(t, unknown.Matched)
 }
 
+func TestCompositeRouteResolverExplicitKiroRouteRewritesModel(t *testing.T) {
+	resolver := NewCompositeRouteResolver(compositeRouteRepoStub{
+		routes: []CompositeModelRoute{
+			{
+				ID:             11,
+				GroupID:        7,
+				PublicModel:    "router/kiro-sonnet",
+				MatchType:      CompositeRouteMatchExact,
+				TargetPlatform: PlatformKiro,
+				UpstreamModel:  "claude-sonnet-4.6",
+				Endpoint:       CompositeRouteEndpointChatCompletions,
+				Priority:       100,
+				Enabled:        true,
+			},
+		},
+	})
+
+	decision, err := resolver.Resolve(context.Background(), 7, "router/kiro-sonnet", CompositeRouteEndpointChatCompletions)
+
+	require.NoError(t, err)
+	require.True(t, decision.Matched)
+	require.Equal(t, CompositeRouteSourceExplicit, decision.Source)
+	require.Equal(t, PlatformKiro, decision.TargetPlatform)
+	require.Equal(t, "claude-sonnet-4.6", decision.UpstreamModel)
+}
+
 func TestCompositeRouteResolverPrefersEndpointSpecificLongestPrefix(t *testing.T) {
 	resolver := NewCompositeRouteResolver(compositeRouteRepoStub{
 		routes: []CompositeModelRoute{

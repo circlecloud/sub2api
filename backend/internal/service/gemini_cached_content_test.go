@@ -374,7 +374,7 @@ func TestGeminiCachedContentStoragePricingAndSurcharge(t *testing.T) {
 		Model:                  "gemini-3.8-flash",
 		Usage:                  ClaudeUsage{InputTokens: 10000},
 		CacheStorageTokenHours: tokenHours,
-	}, apiKey, "gemini-3.8-flash", 2, 2, time.Now())
+	}, apiKey, nil, "gemini-3.8-flash", 2, 2, time.Now())
 	inputCost := 10000 * 0.00000075
 	require.InDelta(t, inputCost+storage, cost.TotalCost, 1e-12)
 	require.InDelta(t, (inputCost+storage)*2, cost.ActualCost, 1e-12)
@@ -382,7 +382,7 @@ func TestGeminiCachedContentStoragePricingAndSurcharge(t *testing.T) {
 	storageOnly := gateway.calculateRecordUsageCost(context.Background(), &ForwardResult{
 		Model:                  "gemini-3.8-flash",
 		CacheStorageTokenHours: tokenHours,
-	}, apiKey, "gemini-3.8-flash", 1.5, 1.5, time.Now())
+	}, apiKey, nil, "gemini-3.8-flash", 1.5, 1.5, time.Now())
 	require.InDelta(t, storage, storageOnly.TotalCost, 1e-12)
 	require.InDelta(t, storage*1.5, storageOnly.ActualCost, 1e-12)
 }
@@ -397,6 +397,7 @@ func TestUpstreamPriceMultiplierScalesTokenCostOnly(t *testing.T) {
 	gateway := &GatewayService{billingService: NewBillingService(&config.Config{}, pricing)}
 	groupID := int64(3)
 	apiKey := &APIKey{GroupID: &groupID, Group: &Group{ID: groupID, Hydrated: true}}
+	account := &Account{Platform: PlatformGemini, Type: AccountTypeServiceAccount}
 
 	const (
 		inputTokens  = 10000
@@ -414,7 +415,7 @@ func TestUpstreamPriceMultiplierScalesTokenCostOnly(t *testing.T) {
 		Usage:                   ClaudeUsage{InputTokens: inputTokens, OutputTokens: outputTokens, CacheReadInputTokens: cacheTokens},
 		CacheStorageTokenHours:  tokenHours,
 		UpstreamPriceMultiplier: 1.1,
-	}, apiKey, "gemini-3.7-flash", 2, 2, time.Now())
+	}, apiKey, account, "gemini-3.7-flash", 2, 2, time.Now())
 	require.InDelta(t, baseInput*1.1, cost.InputCost, 1e-12)
 	require.InDelta(t, baseOutput*1.1, cost.OutputCost, 1e-12)
 	require.InDelta(t, baseCacheRead*1.1, cost.CacheReadCost, 1e-12)
@@ -425,14 +426,14 @@ func TestUpstreamPriceMultiplierScalesTokenCostOnly(t *testing.T) {
 	unset := gateway.calculateRecordUsageCost(context.Background(), &ForwardResult{
 		Model: "gemini-3.7-flash",
 		Usage: ClaudeUsage{InputTokens: inputTokens, OutputTokens: outputTokens, CacheReadInputTokens: cacheTokens},
-	}, apiKey, "gemini-3.7-flash", 1, 1, time.Now())
+	}, apiKey, account, "gemini-3.7-flash", 1, 1, time.Now())
 	require.InDelta(t, baseInput+baseOutput+baseCacheRead, unset.TotalCost, 1e-12)
 
 	storageOnly := gateway.calculateRecordUsageCost(context.Background(), &ForwardResult{
 		Model:                   "gemini-3.7-flash",
 		CacheStorageTokenHours:  tokenHours,
 		UpstreamPriceMultiplier: 1.1,
-	}, apiKey, "gemini-3.7-flash", 1, 1, time.Now())
+	}, apiKey, account, "gemini-3.7-flash", 1, 1, time.Now())
 	require.InDelta(t, storage, storageOnly.TotalCost, 1e-12)
 }
 
@@ -445,6 +446,7 @@ func TestUpstreamPriceMultiplierSkipsConfiguredPricing(t *testing.T) {
 	pricing.pricingData = data
 	billing := NewBillingService(&config.Config{}, pricing)
 	gateway := &GatewayService{billingService: billing, resolver: NewModelPricingResolver(nil, billing)}
+	account := &Account{Platform: PlatformGemini, Type: AccountTypeServiceAccount}
 
 	const (
 		inputTokens  = 10000
@@ -458,14 +460,14 @@ func TestUpstreamPriceMultiplierSkipsConfiguredPricing(t *testing.T) {
 	}}}}
 	cost := gateway.calculateRecordUsageCost(context.Background(), &ForwardResult{
 		Model: "gemini-3.7-flash", Usage: usage, UpstreamPriceMultiplier: 1.1,
-	}, configured, "gemini-3.7-flash", 1, 1, time.Now())
+	}, configured, account, "gemini-3.7-flash", 1, 1, time.Now())
 	require.InDelta(t, inputTokens*groupInput+outputTokens*groupOutput, cost.TotalCost, 1e-12)
 
 	defaultGroupID := int64(6)
 	defaultPriced := &APIKey{GroupID: &defaultGroupID, Group: &Group{ID: defaultGroupID, Hydrated: true}}
 	cost = gateway.calculateRecordUsageCost(context.Background(), &ForwardResult{
 		Model: "gemini-3.7-flash", Usage: usage, UpstreamPriceMultiplier: 1.1,
-	}, defaultPriced, "gemini-3.7-flash", 1, 1, time.Now())
+	}, defaultPriced, account, "gemini-3.7-flash", 1, 1, time.Now())
 	require.InDelta(t, (inputTokens*0.00000075+outputTokens*0.00000375)*1.1, cost.TotalCost, 1e-12)
 }
 

@@ -1345,6 +1345,7 @@ function generateRoutedCodexFiles(
     anthropic: 'Anthropic',
     openai: 'OpenAI',
     gemini: 'Gemini',
+    kiro: 'Kiro',
     antigravity: 'Antigravity',
     grok: 'Grok',
     kimi: 'Kimi',

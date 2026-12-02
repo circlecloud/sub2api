@@ -2,6 +2,7 @@ package admin
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -239,10 +240,10 @@ func TestGroupHandlerEndpoints(t *testing.T) {
 	require.Contains(t, rec.Body.String(), "openrouter/gpt-5")
 
 	body, _ := json.Marshal(map[string]any{
-		"public_model":    "openrouter/gpt-5",
+		"public_model":    "router/kiro-sonnet",
 		"match_type":      "exact",
-		"target_platform": "openai",
-		"upstream_model":  "gpt-5",
+		"target_platform": "kiro",
+		"upstream_model":  "claude-sonnet-4.6",
 		"endpoint":        "chat_completions",
 		"enabled":         true,
 	})
@@ -251,7 +252,21 @@ func TestGroupHandlerEndpoints(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	router.ServeHTTP(rec, req)
 	require.Equal(t, http.StatusCreated, rec.Code)
-	require.Contains(t, rec.Body.String(), "gpt-5")
+	require.Contains(t, rec.Body.String(), "claude-sonnet-4.6")
+
+	body, _ = json.Marshal(map[string]any{
+		"public_model":    "router/invalid",
+		"match_type":      "exact",
+		"target_platform": "unknown",
+		"upstream_model":  "unknown-model",
+		"endpoint":        "chat_completions",
+		"enabled":         true,
+	})
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/admin/groups/2/composite-routes", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusBadRequest, rec.Code)
 
 	body, _ = json.Marshal(map[string]any{
 		"public_model":    "openrouter/gpt-5",

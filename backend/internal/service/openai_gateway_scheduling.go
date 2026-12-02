@@ -296,13 +296,10 @@ func (s *OpenAIGatewayService) SelectAccountForTokenCount(
 	)
 }
 
-// NormalizeOpenAICompatiblePlatform 保留走 OpenAI 网关的平台（openai、grok 与多协议
-// API Key 供应商，见平台清单）的原值，其他值一律归一为 openai。调度器据此对账号与请求做精确平台匹配：
-// kimi 分组请求只命中 kimi 账号，语义与 openai/grok 一致。
-// （upstream 曾将本函数改为未导出 normalizeOpenAICompatiblePlatform，本分支的
-// handler 调度入口仍需导出，保持导出名。）
+// NormalizeOpenAICompatiblePlatform 保留走 OpenAI 网关的平台及显式 Kiro 目标，
+// 其他值归一为 openai。调度器据此对账号与请求做精确平台匹配。
 func NormalizeOpenAICompatiblePlatform(platform string) string {
-	if domain.UsesOpenAIGateway(platform) {
+	if platform == PlatformKiro || domain.UsesOpenAIGateway(platform) {
 		return platform
 	}
 	return PlatformOpenAI
@@ -1183,6 +1180,7 @@ func (s *OpenAIGatewayService) selectAccountForModelWithExclusions(ctx context.C
 	if len(accounts) == 0 {
 		return nil, noAvailableOpenAISelectionError("", false)
 	}
+	accounts = prioritizeKiroFreeAccountsWhenAvailable(ctx, s.settingService, accounts, requestedModel)
 
 	// 3. 按优先级 + LRU 选择最佳账号
 	// Select by priority + LRU
@@ -1242,7 +1240,15 @@ func (s *OpenAIGatewayService) tryStickySessionHit(ctx context.Context, groupID 
 
 	// 验证账号是否可用于当前请求
 	// Verify account is usable for current request
-	if !isOpenAICompatibleAccountEligibleForRequest(ctx, account, platform, requestedModel, false, requiredCapability) {
+	if account.Platform == PlatformKiro && !kiroAccountHasFreeSubscription(account) && strings.TrimSpace(requestedModel) != "" {
+		accounts, err := s.listSchedulableAccounts(ctx, groupID, platform, accountInterfaceCapabilityFromOpenAIEndpoint(requiredCapability, requireCompact))
+		if err == nil && s.shouldSkipKiroPaidForFreeCandidate(ctx, accounts, account, requestedModel) {
+			_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
+			return nil
+		}
+	}
+
+	if !isOpenAICompatibleAccountEligibleForRequestWithSettings(ctx, account, platform, requestedModel, requireCompact, requiredCapability, s.settingService) {
 		return nil
 	}
 	if !parentHealthyForShadow(account, s.parentAccountLookup(ctx)) {
@@ -1439,7 +1445,20 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 		selectionSessionHash = ""
 	}
 	if s.concurrencyService == nil || !cfg.LoadBatchEnabled {
-		account, stickyHit, err := s.selectAccountForModelWithExclusionsStickyHit(ctx, groupID, platform, sessionHash, requestedModel, excludedIDs, requireCompact, stickyAccountID, requiredCapability, preferLowUpstreamRate)
+		account, err := s.selectAccountForModelWithExclusions(ctx, groupID, platform, selectionSessionHash, requestedModel, excludedIDs, requireCompact, stickyAccountID, requiredCapability, preferLowUpstreamRate)
+		if err != nil {
+			return nil, err
+		}
+		if account.Platform == PlatformKiro {
+			selection, attempted, flowErr := s.acquireKiroOpenAIAccountFlow(ctx, groupID, requestedModel, kiroOpenAIFlowCapabilities(requiredCapability), []*Account{account}, requiredCapability)
+			if flowErr != nil {
+				return nil, flowErr
+			}
+			if attempted {
+				return selection, nil
+			}
+		}
+		result, err := s.tryAcquireOpenAIImageSizeBudgetedSlot(ctx, openAIAccountSchedulingID(account), account.Concurrency)
 		if err != nil {
 			return nil, err
 		}
@@ -1469,6 +1488,7 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 	if err != nil {
 		return nil, err
 	}
+	accounts = prioritizeKiroFreeAccountsWhenAvailable(ctx, s.settingService, accounts, requestedModel)
 	if len(accounts) == 0 {
 		return nil, noAvailableOpenAISelectionError(requestedModel, false, openAISelectionFilterStats{}.summary(""))
 	}
@@ -1601,6 +1621,7 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 			selectionOrder = append(selectionOrder, available...)
 		}
 
+		kiroFlowCandidates := make([]*Account, 0)
 		for _, item := range selectionOrder {
 			fresh := s.resolveFreshSchedulableOpenAIAccount(ctx, item.account, platform, requestedModel, false, requiredCapability)
 			if fresh == nil {
@@ -1635,6 +1656,19 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 				return selection, true, nil
 			}
 		}
+		kiroSelection, _, kiroErr := s.acquireKiroOpenAIAccountFlow(ctx, groupID, requestedModel, kiroOpenAIFlowCapabilities(requiredCapability), kiroFlowCandidates, requiredCapability)
+		if isOpenAISelectedAccountInvalidAfterHydration(kiroErr) {
+			kiroErr = nil
+		}
+		if kiroErr != nil {
+			return nil, true, kiroErr
+		}
+		if kiroSelection != nil {
+			if sessionHash != "" && !preserveStickyBinding && !gatewayProfitControlGateActive(ctx) && !openAIImageHTTPSizeAdmission(ctx) {
+				_ = s.setStickySessionAccountID(ctx, groupID, sessionHash, kiroSelection.Account.ID, openaiStickySessionTTL)
+			}
+			return kiroSelection, true, nil
+		}
 		return nil, true, nil
 	}
 
@@ -1662,8 +1696,26 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 			if needsUpstreamCheck && s.isUpstreamModelRestrictedByChannel(ctx, *groupID, fresh, requestedModel, requireCompact) {
 				continue
 			}
-			result, err := s.tryAcquireAccountSlot(ctx, fresh.ID, fresh.Concurrency)
-			if err == nil && result != nil && result.Acquired {
+			if fresh.Platform == PlatformKiro {
+				selection, attempted, flowErr := s.acquireKiroOpenAIAccountFlow(ctx, groupID, requestedModel, kiroOpenAIFlowCapabilities(requiredCapability), []*Account{fresh}, requiredCapability)
+				if flowErr != nil {
+					return nil, flowErr
+				}
+				if attempted {
+					if selection != nil && sessionHash != "" && !preserveStickyBinding && !gatewayProfitControlGateActive(ctx) && !openAIImageHTTPSizeAdmission(ctx) {
+						_ = s.setStickySessionAccountID(ctx, groupID, sessionHash, selection.Account.ID, openaiStickySessionTTL)
+					}
+					if selection != nil {
+						return selection, nil
+					}
+					continue
+				}
+			}
+			result, err := s.tryAcquireOpenAIImageSizeBudgetedSlot(ctx, openAIAccountSchedulingID(fresh), fresh.Concurrency)
+			if err != nil {
+				return nil, err
+			}
+			if result != nil && result.Acquired {
 				selection, selectErr := s.newAcquiredSelectionResult(ctx, fresh, result.ReleaseFunc)
 				if selectErr != nil {
 					return nil, selectErr
@@ -1710,6 +1762,9 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 			continue
 		}
 		if needsUpstreamCheck && s.isUpstreamModelRestrictedByChannel(ctx, *groupID, fresh, requestedModel, requireCompact) {
+			continue
+		}
+		if fresh.Platform == PlatformKiro {
 			continue
 		}
 		return s.newSelectionResult(ctx, fresh, false, nil, &AccountWaitPlan{
@@ -1779,6 +1834,7 @@ func (s *OpenAIGatewayService) listSchedulableAccountsFromDBForPlatform(ctx cont
 }
 
 func (s *OpenAIGatewayService) listSchedulableAccountsFromDBForPlatformWithOptions(ctx context.Context, groupID *int64, platform string, options openAIInterfaceAccountListOptions) ([]Account, error) {
+	platform = NormalizeOpenAICompatiblePlatform(platform)
 	var accounts []Account
 	var err error
 	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
@@ -2473,7 +2529,150 @@ func (s *OpenAIGatewayService) newAcquiredSelectionResultForRequest(ctx context.
 	if account == nil || s == nil {
 		return &AccountSelectionResult{Account: account, Acquired: true, ReleaseFunc: release}, nil
 	}
-	return selection, err
+	if account.Platform != PlatformKiro || platform != PlatformKiro {
+		if s.validateSelectedOpenAIAccountForRequest(ctx, account, platform, requestedModel, requireCompact, requiredCapability) != nil {
+			if release != nil {
+				release()
+			}
+			return nil, &openAISelectedAccountInvalidAfterHydrationError{
+				accountID:      account.ID,
+				requestedModel: requestedModel,
+			}
+		}
+	}
+	return s.newSelectionResult(ctx, account, true, release, nil, allowWait...)
+}
+
+func (s *OpenAIGatewayService) acquireKiroOpenAIAccountFlow(ctx context.Context, groupID *int64, requestedModel string, capabilities []string, candidates []*Account, requiredCapability ...OpenAIEndpointCapability) (*AccountSelectionResult, bool, error) {
+	return s.acquireKiroOpenAIAccountFlowWithWaitPolicy(ctx, groupID, requestedModel, capabilities, candidates, true, requiredCapability...)
+}
+
+func (s *OpenAIGatewayService) acquireKiroOpenAIAccountFlowWithWaitPolicy(ctx context.Context, groupID *int64, requestedModel string, capabilities []string, candidates []*Account, allowWait bool, requiredCapability ...OpenAIEndpointCapability) (*AccountSelectionResult, bool, error) {
+	if s == nil || len(candidates) == 0 {
+		return nil, false, nil
+	}
+	kiroCandidates := make([]*Account, 0, len(candidates))
+	ids := make([]int64, 0, len(candidates))
+	for _, candidate := range candidates {
+		if candidate == nil || candidate.Platform != PlatformKiro {
+			continue
+		}
+		kiroCandidates = append(kiroCandidates, candidate)
+		ids = append(ids, candidate.ID)
+	}
+	if len(kiroCandidates) == 0 {
+		return nil, false, nil
+	}
+
+	if s.kiroAccountFlowLimiter == nil {
+		return nil, true, errors.New("kiro account flow limiter is not configured")
+	}
+	settings, err := s.settingService.kiroSettingsCachedWithError(ctx)
+	if err != nil {
+		slog.Warn("kiro account flow settings unavailable", "error", err)
+		return nil, true, fmt.Errorf("kiro account flow settings unavailable: %w", err)
+	}
+	flowOptions := KiroAccountFlowLimiterOptions{
+		AccountRequestInterval: time.Duration(settings.AccountRequestIntervalSeconds) * time.Second,
+		AccountQueueTimeout:    time.Duration(settings.AccountQueueTimeoutSeconds) * time.Second,
+		AccountQueueMaxSize:    settings.AccountQueueMaxSize,
+	}
+	poolModel := canonicalKiroAccountFlowPoolModel(requestedModel, kiroCandidates)
+	poolHash := KiroAccountFlowPoolHash(ids, derefGroupID(groupID), poolModel, capabilities)
+	logAccountID := int64(0)
+	if len(kiroCandidates) > 0 && kiroCandidates[0] != nil {
+		logAccountID = kiroCandidates[0].ID
+	}
+	slog.Debug("kiro account flow acquire start",
+		"kiro_flow_queue_key", poolHash,
+		"pool_hash", poolHash,
+		"position_ahead", 0,
+		"queue_length", -1,
+		"queue_max_size", flowOptions.AccountQueueMaxSize,
+		"queue_timeout_seconds", flowOptions.AccountQueueTimeout.Seconds(),
+		"account_id", logAccountID,
+		"cooldown_ms", flowOptions.AccountRequestInterval.Milliseconds(),
+		"interval_seconds", flowOptions.AccountRequestInterval.Seconds(),
+	)
+	result, err := s.kiroAccountFlowLimiter.Acquire(ctx, KiroAccountFlowAcquireRequest{
+		PoolHash: poolHash,
+		Accounts: kiroCandidates,
+		Options:  flowOptions,
+		NoWait:   !allowWait,
+	})
+	if err != nil {
+		slog.Warn("kiro account flow acquire failed",
+			"kiro_flow_queue_key", poolHash,
+			"pool_hash", poolHash,
+			"position_ahead", -1,
+			"queue_length", -1,
+			"queue_max_size", flowOptions.AccountQueueMaxSize,
+			"queue_timeout_seconds", flowOptions.AccountQueueTimeout.Seconds(),
+			"account_id", logAccountID,
+			"cooldown_ms", flowOptions.AccountRequestInterval.Milliseconds(),
+			"interval_seconds", flowOptions.AccountRequestInterval.Seconds(),
+			"error", err,
+		)
+		return nil, true, err
+	}
+	if result == nil || result.Account == nil {
+		return nil, true, nil
+	}
+	capability := OpenAIEndpointCapabilityAny
+	if len(requiredCapability) > 0 {
+		capability = requiredCapability[0]
+	}
+	selection, err := s.newAcquiredSelectionResultForRequest(ctx, result.Account, result.Release, PlatformKiro, requestedModel, false, capability, false)
+	if err != nil {
+		return nil, true, err
+	}
+	return selection, true, nil
+}
+
+func canonicalKiroAccountFlowPoolModel(requestedModel string, candidates []*Account) string {
+	fallback := strings.TrimSpace(requestedModel)
+	if fallback == "" {
+		return fallback
+	}
+	canonical := ""
+	matchedAny := false
+	for _, candidate := range candidates {
+		if candidate == nil || candidate.Platform != PlatformKiro {
+			continue
+		}
+		mappedModel := resolveKiroMappedModel(candidate, fallback)
+		mappedModel = strings.TrimSpace(mappedModel)
+		if mappedModel == "" {
+			return fallback
+		}
+		if !matchedAny {
+			canonical = mappedModel
+			matchedAny = true
+			continue
+		}
+		if canonical != mappedModel {
+			return fallback
+		}
+	}
+	if !matchedAny {
+		return fallback
+	}
+	return canonical
+}
+
+func kiroOpenAIFlowCapabilities(requiredCapability OpenAIEndpointCapability, extra ...string) []string {
+	caps := make([]string, 0, 1+len(extra))
+	if capability := strings.TrimSpace(string(normalizeOpenAIEndpointCapability(requiredCapability))); capability != "" {
+		caps = append(caps, capability)
+	}
+	for _, item := range extra {
+		item = strings.TrimSpace(item)
+		if item == "" || isOpenAIUpstreamTransportFlowDimension(item) {
+			continue
+		}
+		caps = append(caps, item)
+	}
+	return caps
 }
 
 func isOpenAIUpstreamTransportFlowDimension(value string) bool {

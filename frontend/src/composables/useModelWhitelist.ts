@@ -74,6 +74,23 @@ const geminiModels = [
   'gemini-4-carbon'
 ]
 
+// Kiro 上游模型 ID（用于 Kiro 账号模型映射目标）
+const kiroModels = [
+  'auto',
+  'claude-opus-4.7',
+  'claude-opus-4.6',
+  'claude-sonnet-4.6',
+  'claude-opus-4.5',
+  'claude-sonnet-4.5',
+  'claude-sonnet-4',
+  'claude-haiku-4.5',
+  'deepseek-3.2',
+  'minimax-m2.5',
+  'minimax-m2.1',
+  'glm-5',
+  'qwen3-coder-next'
+]
+
 // Antigravity 官方支持的模型（精确匹配）
 // 基于官方 API 返回的模型列表，只支持 Claude 4.5+ 和 Gemini 2.5+
 const antigravityModels = [
@@ -404,6 +421,23 @@ const grokPresetMappings = [
   { label: 'Imagine Video', from: 'grok-imagine-video-1.5', to: 'grok-imagine-video-1.5', color: 'bg-amber-100 text-amber-700 hover:bg-amber-200 dark:bg-amber-900/30 dark:text-amber-400' }
 ]
 
+// Kiro 预设映射（请求模型 -> Kiro 上游模型 ID）
+const kiroPresetMappings = [
+  { label: 'Auto', from: 'auto', to: 'auto', color: 'bg-slate-100 text-slate-700 hover:bg-slate-200 dark:bg-slate-900/30 dark:text-slate-400' },
+  { label: 'Opus 4.7', from: 'claude-opus-4.7', to: 'claude-opus-4.7', color: 'bg-sky-100 text-sky-700 hover:bg-sky-200 dark:bg-sky-900/30 dark:text-sky-400' },
+  { label: 'Opus 4.6', from: 'claude-opus-4.6', to: 'claude-opus-4.6', color: 'bg-sky-100 text-sky-700 hover:bg-sky-200 dark:bg-sky-900/30 dark:text-sky-400' },
+  { label: 'Sonnet 4.6', from: 'claude-sonnet-4.6', to: 'claude-sonnet-4.6', color: 'bg-cyan-100 text-cyan-700 hover:bg-cyan-200 dark:bg-cyan-900/30 dark:text-cyan-400' },
+  { label: 'Opus 4.5', from: 'claude-opus-4.5', to: 'claude-opus-4.5', color: 'bg-sky-100 text-sky-700 hover:bg-sky-200 dark:bg-sky-900/30 dark:text-sky-400' },
+  { label: 'Sonnet 4.5', from: 'claude-sonnet-4.5', to: 'claude-sonnet-4.5', color: 'bg-cyan-100 text-cyan-700 hover:bg-cyan-200 dark:bg-cyan-900/30 dark:text-cyan-400' },
+  { label: 'Sonnet 4', from: 'claude-sonnet-4', to: 'claude-sonnet-4', color: 'bg-cyan-100 text-cyan-700 hover:bg-cyan-200 dark:bg-cyan-900/30 dark:text-cyan-400' },
+  { label: 'Haiku 4.5', from: 'claude-haiku-4.5', to: 'claude-haiku-4.5', color: 'bg-emerald-100 text-emerald-700 hover:bg-emerald-200 dark:bg-emerald-900/30 dark:text-emerald-400' },
+  { label: 'DeepSeek 3.2', from: 'deepseek-3.2', to: 'deepseek-3.2', color: 'bg-rose-100 text-rose-700 hover:bg-rose-200 dark:bg-rose-900/30 dark:text-rose-400' },
+  { label: 'MiniMax M2.5', from: 'minimax-m2.5', to: 'minimax-m2.5', color: 'bg-violet-100 text-violet-700 hover:bg-violet-200 dark:bg-violet-900/30 dark:text-violet-400' },
+  { label: 'MiniMax M2.1', from: 'minimax-m2.1', to: 'minimax-m2.1', color: 'bg-violet-100 text-violet-700 hover:bg-violet-200 dark:bg-violet-900/30 dark:text-violet-400' },
+  { label: 'GLM 5', from: 'glm-5', to: 'glm-5', color: 'bg-lime-100 text-lime-700 hover:bg-lime-200 dark:bg-lime-900/30 dark:text-lime-400' },
+  { label: 'Qwen3 Coder Next', from: 'qwen3-coder-next', to: 'qwen3-coder-next', color: 'bg-amber-100 text-amber-700 hover:bg-amber-200 dark:bg-amber-900/30 dark:text-amber-400' }
+]
+
 // Antigravity 预设映射（支持通配符）
 const antigravityPresetMappings = [
   // Claude 5.5 / Gemini 4 Argon / 3.8 Flash 推荐映射
@@ -480,9 +514,12 @@ const bedrockPresetMappings = [
   { label: 'Haiku 4.5', from: 'claude-haiku-4-5', to: 'us.anthropic.claude-haiku-4-5-20251001-v1:0', color: 'bg-green-100 text-green-700 hover:bg-green-200 dark:bg-green-900/30 dark:text-green-400' },
 ]
 
-// Antigravity 默认映射（从后端 API 获取，与 constants.go 保持一致）
-// 使用 fetchAntigravityDefaultMappings() 异步获取
-import { getAntigravityDefaultModelMapping } from '@/api/admin/accounts'
+// Antigravity / Kiro 默认映射（从后端 API 获取）
+// - fetchAntigravityDefaultMappings()：与 constants.go 保持一致，结果在模块内缓存
+// - fetchKiroDefaultMappings()：来自后台 Kiro 订阅目录，目录可随时更新，因此每次调用都请求接口、不缓存
+import { getAntigravityDefaultModelMapping, getKiroDefaultModelMapping } from '@/api/admin/accounts'
+
+let _antigravityDefaultMappingsCache: ModelMappingEntry[] | null = null
 
 const cloneModelMappings = (mappings: ModelMappingEntry[]): ModelMappingEntry[] =>
   mappings.map((mapping) => ({ ...mapping }))
@@ -499,7 +536,16 @@ export async function fetchAntigravityDefaultMappings(): Promise<ModelMappingEnt
     console.warn('[fetchAntigravityDefaultMappings] API failed, using empty fallback', e)
     return []
   }
-  return _antigravityDefaultMappingsCache
+}
+
+export async function fetchKiroDefaultMappings(): Promise<ModelMappingEntry[]> {
+  try {
+    const mapping = await getKiroDefaultModelMapping()
+    return cloneModelMappings(Object.entries(mapping).map(([from, to]) => ({ from, to })))
+  } catch (e) {
+    console.warn('[fetchKiroDefaultMappings] API failed, using empty fallback', e)
+    return []
+  }
 }
 
 // =====================

@@ -317,6 +317,12 @@ vi.mock("vue-i18n", async () => {
     "admin.settings.platformQuota.weekly": "周限额 (USD)",
     "admin.settings.platformQuota.monthly": "月限额 (USD, 30天滚动)",
     "admin.settings.platformQuota.placeholder": "不限",
+    "admin.settings.platformQuota.platforms.anthropic": "Anthropic",
+    "admin.settings.platformQuota.platforms.openai": "OpenAI",
+    "admin.settings.platformQuota.platforms.gemini": "Gemini",
+    "admin.settings.platformQuota.platforms.antigravity": "Antigravity",
+    "admin.settings.platformQuota.platforms.grok": "Grok",
+    "admin.settings.platformQuota.platforms.kiro": "Kiro",
     "admin.settings.defaults.defaultPlatformQuotas": "默认平台限额（注册时分配）",
     "admin.settings.defaults.defaultPlatformQuotasHint": "新用户注册时自动写入平台限额记录；已有用户不受影响。留空 = 该平台该窗口不限制。",
     "admin.settings.defaults.platformQuotaNotice": "月限额为 30 天滚动窗口，非自然月",
@@ -1204,6 +1210,8 @@ describe("admin SettingsView regression guards", () => {
         payload.openai_stream_rectifier_adaptive ?? baseAdaptiveSettings,
       openai_stream_rectifier_adaptive_status: baseAdaptiveStatus,
       openai_warm_pool_enabled: payload.openai_warm_pool_enabled ?? true,
+      openai_sticky_session_no_slot_action:
+        payload.openai_sticky_session_no_slot_action ?? "wait",
       openai_warm_pool_bucket_target_size:
         payload.openai_warm_pool_bucket_target_size ?? 10,
       openai_warm_pool_bucket_refill_below:
@@ -5073,23 +5081,34 @@ describe("admin SettingsView platform quota matrix", () => {
     getProviders.mockResolvedValue({ data: [] });
   });
 
-  it("从 baseSettings 加载默认平台配额数据并在 Users tab 渲染 6 平台行", async () => {
+  it("从 baseSettings 加载默认平台配额数据并在 Users tab 渲染 7 平台行", async () => {
     const wrapper = mountView();
     await flushPromises();
     await openUsersTab(wrapper);
 
     expect(getSettings).toHaveBeenCalled();
 
-    const html = wrapper.html();
-    // 表格行的平台字段：font-mono 渲染纯英文 platform key
-    expect(html).toContain("anthropic");
-    expect(html).toContain("openai");
-    expect(html).toContain("gemini");
-    expect(html).toContain("antigravity");
-    expect(html).toContain("typesafe");
+    for (const platform of [
+      "anthropic",
+      "openai",
+      "gemini",
+      "antigravity",
+      "grok",
+      "typesafe",
+      "kiro",
+    ]) {
+      expect(
+        wrapper.get(`[data-testid="default-platform-quota-row-${platform}"]`).exists(),
+      ).toBe(true);
+    }
+    expect(
+      wrapper.get('[data-testid="default-platform-quota-row-kiro"]').text(),
+    ).toContain("Kiro");
+    expect(zhLocale.admin.settings.platformQuota.platforms.kiro).toBe("Kiro");
+    expect(enLocale.admin.settings.platformQuota.platforms.kiro).toBe("Kiro");
   });
 
-  it("保存时 updateSettings payload 应包含嵌套 default_platform_quotas 对象（含全 6 平台）", async () => {
+  it("保存时 updateSettings payload 应包含嵌套 default_platform_quotas 对象（含全 7 平台）", async () => {
     const wrapper = mountView();
     await flushPromises();
     await openUsersTab(wrapper);
@@ -5105,7 +5124,15 @@ describe("admin SettingsView platform quota matrix", () => {
     // 应携带嵌套对象，而非扁平字段
     expect(payload).toHaveProperty("default_platform_quotas");
     const quotas = payload["default_platform_quotas"] as Record<string, unknown>;
-    const platforms = ["anthropic", "openai", "gemini", "antigravity", "grok", "typesafe"];
+    const platforms = [
+      "anthropic",
+      "openai",
+      "gemini",
+      "antigravity",
+      "grok",
+      "typesafe",
+      "kiro",
+    ];
     for (const p of platforms) {
       expect(quotas).toHaveProperty(p);
       const pq = quotas[p] as Record<string, unknown>;
@@ -5119,13 +5146,70 @@ describe("admin SettingsView platform quota matrix", () => {
     expect(payload).not.toHaveProperty("default_platform_quota_openai_weekly");
   });
 
-  it("加载后 form.default_platform_quotas 含全 6 平台，从嵌套 JSON 正确读取数值", async () => {
+  it("加载并保存无关设置时保留系统和全部认证来源的 Kiro 配额", async () => {
+    const authSources = [
+      "email",
+      "linuxdo",
+      "oidc",
+      "wechat",
+      "github",
+      "google",
+      "dingtalk",
+    ] as const;
+    const authSourceKiroQuotas = Object.fromEntries(
+      authSources.map((source, index) => [
+        `auth_source_default_${source}_platform_quotas`,
+        {
+          kiro: {
+            daily: index + 1,
+            weekly: (index + 1) * 10,
+            monthly: (index + 1) * 100,
+          },
+        },
+      ]),
+    );
+    getSettings.mockResolvedValueOnce({
+      ...baseSettingsResponse,
+      ...authSourceKiroQuotas,
+      default_platform_quotas: {
+        ...baseSettingsResponse.default_platform_quotas,
+        kiro: { daily: 6, weekly: 30, monthly: 120 },
+      },
+    });
+
+    const wrapper = mountView();
+    await flushPromises();
+    await openSecurityTab(wrapper);
+    (wrapper.vm.$.setupState as any).form.site_subtitle = "Unrelated settings change";
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    const payload = updateSettings.mock.calls.at(-1)![0] as Record<string, unknown>;
+    const systemQuotas = payload.default_platform_quotas as Record<
+      string,
+      Record<string, number | null>
+    >;
+    expect(systemQuotas.kiro).toEqual({ daily: 6, weekly: 30, monthly: 120 });
+
+    for (const [index, source] of authSources.entries()) {
+      const quotas = payload[
+        `auth_source_default_${source}_platform_quotas`
+      ] as Record<string, Record<string, number | null>>;
+      expect(quotas.kiro).toEqual({
+        daily: index + 1,
+        weekly: (index + 1) * 10,
+        monthly: (index + 1) * 100,
+      });
+    }
+  });
+
+  it("加载后 form.default_platform_quotas 含全 7 平台，从嵌套 JSON 正确读取数值", async () => {
     getSettings.mockResolvedValueOnce({
       ...baseSettingsResponse,
       default_platform_quotas: {
         anthropic: { daily: 5, weekly: null, monthly: null },
         openai:    { daily: null, weekly: 12.5, monthly: null },
-        // gemini / antigravity 缺失 → 应被归一化为全 null
+        // gemini / antigravity / grok / typesafe / kiro 缺失 → 应被归一化为全 null
       },
     });
 
@@ -5145,6 +5229,8 @@ describe("admin SettingsView platform quota matrix", () => {
     expect(quotas["gemini"]).toEqual({ daily: null, weekly: null, monthly: null });
     expect(quotas["antigravity"]).toEqual({ daily: null, weekly: null, monthly: null });
     expect(quotas["typesafe"]).toEqual({ daily: null, weekly: null, monthly: null });
+    expect(quotas["grok"]).toEqual({ daily: null, weekly: null, monthly: null });
+    expect(quotas["kiro"]).toEqual({ daily: null, weekly: null, monthly: null });
   });
 
   it("空输入（v-model.number 产出 \"\"）在提交时清洗为 null 而非空字符串", async () => {
@@ -5164,16 +5250,12 @@ describe("admin SettingsView platform quota matrix", () => {
     await openUsersTab(wrapper);
 
     // 找到 anthropic daily 输入框并清空（模拟用户删除值）
-    const inputs = wrapper.findAll('input[type="number"]');
-    const anthropicDailyInput = inputs.find((i) => {
-      const parent = i.element.closest("tr");
-      return parent?.textContent?.includes("anthropic");
-    });
+    const anthropicDailyInput = wrapper
+      .get('[data-testid="default-platform-quota-row-anthropic"]')
+      .find('input[type="number"]');
 
-    if (anthropicDailyInput) {
-      // 设置为空字符串，模拟 v-model.number 在清空时产出 ""
-      await anthropicDailyInput.setValue("");
-    }
+    // 设置为空字符串，模拟 v-model.number 在清空时产出 ""
+    await anthropicDailyInput.setValue("");
 
     await wrapper.find("form").trigger("submit.prevent");
     await flushPromises();

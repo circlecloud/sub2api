@@ -231,6 +231,23 @@ func (a *Account) IsCredentialUsableForShadow() bool {
 	return true
 }
 
+func (a *Account) KiroCreditCooldownRemaining(now time.Time) time.Duration {
+	if a == nil || a.Platform != PlatformKiro || a.Extra == nil {
+		return 0
+	}
+	resetAt := a.getExtraTime("kiro_credit_resets_at")
+	if resetAt.IsZero() || !now.Before(resetAt) {
+		return 0
+	}
+	if a.getExtraBool("kiro_overage_started") {
+		return resetAt.Sub(now)
+	}
+	if remainingRaw, ok := a.Extra["kiro_credit_remaining"]; ok && parseExtraFloat64(remainingRaw) <= 0 {
+		return resetAt.Sub(now)
+	}
+	return 0
+}
+
 func (a *Account) IsRateLimited() bool {
 	if a.RateLimitResetAt == nil {
 		return false
@@ -584,6 +601,17 @@ func normalizeOpenAICompactMode(mode string) string {
 	}
 }
 
+func cloneStringMap(mapping map[string]string) map[string]string {
+	if len(mapping) == 0 {
+		return nil
+	}
+	result := make(map[string]string, len(mapping))
+	for key, value := range mapping {
+		result[key] = value
+	}
+	return result
+}
+
 func stringMappingFromRaw(raw any) map[string]string {
 	switch mapping := raw.(type) {
 	case map[string]any:
@@ -674,6 +702,9 @@ func (a *Account) SharedSnapshotCurrent() bool {
 }
 
 func (a *Account) resolveModelMapping(rawMapping map[string]any) map[string]string {
+	if a.Platform == PlatformKiro {
+		return accountExplicitModelMapping(a)
+	}
 	if a.Credentials == nil {
 		// Antigravity 平台使用默认映射
 		if a.Platform == domain.PlatformAntigravity {
@@ -948,6 +979,9 @@ func resolveRequestedModelInMapping(mapping map[string]string, requestedModel st
 // IsModelSupported 检查模型是否在 model_mapping 中（支持通配符）
 // 如果未配置 mapping，返回 true（允许所有模型）。
 //
+// Kiro 按默认订阅目录校验；需要后台配置目录的调用方应使用
+// SettingService.KiroResolveSupportedModel，与调度及转发保持一致。
+//
 // 例外：OpenAI OAuth 账号（Codex 上游）的空映射与透传模式都会排除明确属于
 // 其他厂商家族的模型（claude-*/deepseek-*/glm-* 等）——转发阶段 normalizeOpenAIModelForUpstream
 // 会把未知模型原样透传，Codex 上游对这类模型必然返回不可重试的 400，导致
@@ -962,6 +996,12 @@ func (a *Account) IsModelSupported(requestedModel string) bool {
 }
 
 func (a *Account) isModelMappingSupported(requestedModel string) bool {
+	if a.Platform == PlatformKiro {
+		// Settings-aware scheduling uses SettingService.KiroResolveSupportedModel.
+		// Account-only callers retain the default subscription catalog fallback.
+		_, supported := KiroResolveSupportedModel(nil, a, requestedModel)
+		return supported
+	}
 	// 透传模式仅替换认证、模型语义交由上游决定，因此除下面 OAuth 的异族厂商模型外放行所有模型。
 	// 该短路必须在 model_mapping 判定之前：账号从"白名单模式"切换到透传后，
 	// credentials 里常残留旧的非空 model_mapping，若不在此放行，透传账号会被
@@ -1008,6 +1048,9 @@ func (a *Account) GetMappedModel(requestedModel string) string {
 // ResolveMappedModel 获取映射后的模型名，并返回是否命中了账号级映射。
 // matched=true 表示命中了精确映射或通配符映射，即使映射结果与原模型名相同。
 func (a *Account) ResolveMappedModel(requestedModel string) (mappedModel string, matched bool) {
+	if a.Platform == PlatformKiro {
+		return resolveKiroModelMapping(a, requestedModel)
+	}
 	mapping := a.GetModelMapping()
 	if len(mapping) == 0 {
 		return requestedModel, false
@@ -2072,6 +2115,10 @@ func (a *Account) openAIEndpointCapabilitySet() (map[string]bool, bool) {
 	}
 
 	defaultSet := func() (map[string]bool, bool) {
+		if a.IsOpenAI() {
+			return defaultOpenAIAPIKeyEndpointCapabilitySet(), true
+		}
+		return nil, false
 	}
 	if a.Credentials == nil {
 		return defaultSet()

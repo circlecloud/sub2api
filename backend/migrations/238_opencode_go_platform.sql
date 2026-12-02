@@ -12,7 +12,7 @@ ALTER TABLE user_platform_quotas
 
 ALTER TABLE user_platform_quotas
     ADD CONSTRAINT user_platform_quotas_platform_check
-    CHECK (platform IN ('anthropic', 'openai', 'gemini', 'antigravity', 'grok',
+    CHECK (platform IN ('anthropic', 'openai', 'gemini', 'antigravity', 'kiro', 'grok',
                         'kimi', 'zhipu', 'deepseek', 'minimax', 'opencode_go'));
 
 ALTER TABLE composite_model_routes
@@ -20,7 +20,7 @@ ALTER TABLE composite_model_routes
 
 ALTER TABLE composite_model_routes
     ADD CONSTRAINT composite_model_routes_target_platform_check
-    CHECK (target_platform IN ('anthropic', 'openai', 'gemini', 'antigravity', 'grok',
+    CHECK (target_platform IN ('anthropic', 'openai', 'gemini', 'antigravity', 'kiro', 'grok',
                                'kimi', 'zhipu', 'deepseek', 'minimax', 'opencode_go'));
 
 DO $$

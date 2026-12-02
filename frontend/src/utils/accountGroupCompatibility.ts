@@ -8,6 +8,10 @@ export function compatibleGroupPlatformsForAccount(
     return null
   }
 
+  if (platform === 'kiro') {
+    return ['kiro', 'composite']
+  }
+
   if (platform === 'antigravity' && mixedScheduling) {
     return ['antigravity', 'anthropic', 'gemini', 'composite']
   }

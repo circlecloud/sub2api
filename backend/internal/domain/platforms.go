@@ -19,6 +19,8 @@ const (
 	PlatformGatewayGemini PlatformGateway = "gemini"
 	// PlatformGatewayAntigravity 由 Antigravity 网关处理。
 	PlatformGatewayAntigravity PlatformGateway = "antigravity"
+	// PlatformGatewayKiro 使用 Kiro 专属上游适配，入站接口由路由层显式分派。
+	PlatformGatewayKiro PlatformGateway = "kiro"
 )
 
 // PlatformSpec 描述一个具体（非 composite）平台。
@@ -38,6 +40,7 @@ var platformList = []PlatformSpec{
 	{ID: PlatformAnthropic, DisplayName: "Anthropic", Gateway: PlatformGatewayAnthropic, LiteLLMProvider: "anthropic"},
 	{ID: PlatformOpenAI, DisplayName: "OpenAI", Gateway: PlatformGatewayOpenAI, LiteLLMProvider: "openai"},
 	{ID: PlatformGemini, DisplayName: "Gemini", Gateway: PlatformGatewayGemini, LiteLLMProvider: "gemini"},
+	{ID: PlatformKiro, DisplayName: "Kiro", Gateway: PlatformGatewayKiro},
 	{ID: PlatformAntigravity, DisplayName: "Antigravity", Gateway: PlatformGatewayAntigravity, LiteLLMProvider: "anthropic"},
 	{ID: PlatformGrok, DisplayName: "Grok", Gateway: PlatformGatewayOpenAI, LiteLLMProvider: "xai"},
 	{ID: PlatformKimi, DisplayName: "Kimi", Gateway: PlatformGatewayOpenAI, CNProvider: true, LiteLLMProvider: "moonshot"},
@@ -106,7 +109,7 @@ var compositePrecedenceHead = []string{PlatformAnthropic, PlatformGemini, Platfo
 
 // CompositePrecedencePlatformIDs 返回按平台依次回退时的顺序：组合分组在请求目标
 // 解析前逐平台查找定价 / 模型映射（先命中者生效）、拼接默认模型列表，以及调度快照
-// 遍历。沿用历史顺序 anthropic、gemini、openai，其余按展示顺序，新登记的平台追加在末尾。
+// 遍历。沿用历史前缀 anthropic、gemini、openai，其余平台按目录展示顺序排列。
 func CompositePrecedencePlatformIDs() []string {
 	out := make([]string, 0, len(platformList))
 	seen := make(map[string]struct{}, len(platformList))

@@ -139,6 +139,357 @@ func TestRecordCyberPolicyUsageLog_SkipsWhenIncomplete(t *testing.T) {
 	require.Equal(t, 0, usageRepo.calls, "APIKey/User/Account 缺失或 Model 空时跳过，不记不扣费")
 }
 
+func TestGatewayServiceRecordUsage_KiroMissingCreditCostDoesNotFallbackToTokenBilling(t *testing.T) {
+	usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+	billingRepo := &openAIRecordUsageBillingRepoStub{result: &UsageBillingApplyResult{Applied: true}}
+	svc := newKiroClaudeRecordUsageServiceForTest(usageRepo, billingRepo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{})
+	apiKey := &APIKey{ID: 7, UserID: 9}
+	user := &User{ID: 9}
+	account := &Account{ID: 42, Platform: PlatformKiro}
+	result := &ForwardResult{
+		Model: "claude-sonnet-4-6",
+		Usage: ClaudeUsage{InputTokens: 1000, OutputTokens: 500},
+	}
+
+	err := svc.RecordUsage(context.Background(), &RecordUsageInput{
+		Result:  result,
+		APIKey:  apiKey,
+		User:    user,
+		Account: account,
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, usageRepo.lastLog)
+	require.NotNil(t, usageRepo.lastLog.BillingMode)
+	require.Equal(t, string(BillingModeCredit), *usageRepo.lastLog.BillingMode)
+	require.Zero(t, usageRepo.lastLog.TotalCost)
+	require.Zero(t, usageRepo.lastLog.ActualCost)
+}
+
+func TestGatewayServiceRecordUsage_PersistsKiroContextUsagePercentage(t *testing.T) {
+	usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+	billingRepo := &openAIRecordUsageBillingRepoStub{result: &UsageBillingApplyResult{Applied: true}}
+	svc := newKiroClaudeRecordUsageServiceForTest(usageRepo, billingRepo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{})
+	apiKey := &APIKey{ID: 7, UserID: 9}
+	user := &User{ID: 9}
+	account := &Account{ID: 42, Platform: PlatformKiro}
+	pct := 37.5
+
+	err := svc.RecordUsage(context.Background(), &RecordUsageInput{
+		Result: &ForwardResult{
+			Model:                  "claude-sonnet-4-6",
+			Usage:                  ClaudeUsage{InputTokens: 375000, OutputTokens: 500},
+			ContextUsagePercentage: &pct,
+		},
+		APIKey:  apiKey,
+		User:    user,
+		Account: account,
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, usageRepo.lastLog)
+	require.NotNil(t, usageRepo.lastLog.ContextUsagePercentage)
+	require.InDelta(t, pct, *usageRepo.lastLog.ContextUsagePercentage, 1e-12)
+}
+
+func TestOpenAIGatewayServiceRecordUsage_KiroMissingCreditCostDoesNotFallbackToTokenBilling(t *testing.T) {
+	usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+	billingRepo := &openAIRecordUsageBillingRepoStub{result: &UsageBillingApplyResult{Applied: true}}
+	svc := newOpenAIRecordUsageServiceWithBillingRepoForTest(usageRepo, billingRepo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
+	account := &Account{ID: 42, Platform: PlatformKiro}
+	apiKey := &APIKey{ID: 7, UserID: 9}
+	user := &User{ID: 9}
+	result := &OpenAIForwardResult{
+		Model: "gpt-5.4",
+		Usage: OpenAIUsage{InputTokens: 1000, OutputTokens: 500},
+	}
+
+	err := svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+		Result:  result,
+		APIKey:  apiKey,
+		User:    user,
+		Account: account,
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, usageRepo.lastLog)
+	require.NotNil(t, usageRepo.lastLog.BillingMode)
+	require.Equal(t, string(BillingModeCredit), *usageRepo.lastLog.BillingMode)
+	require.Zero(t, usageRepo.lastLog.TotalCost)
+	require.Zero(t, usageRepo.lastLog.ActualCost)
+}
+
+func TestOpenAIGatewayServiceRecordUsage_PersistsKiroContextUsagePercentage(t *testing.T) {
+	usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+	billingRepo := &openAIRecordUsageBillingRepoStub{result: &UsageBillingApplyResult{Applied: true}}
+	svc := newOpenAIRecordUsageServiceWithBillingRepoForTest(usageRepo, billingRepo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
+	account := &Account{ID: 42, Platform: PlatformKiro}
+	apiKey := &APIKey{ID: 7, UserID: 9}
+	user := &User{ID: 9}
+	pct := 37.5
+
+	err := svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+		Result: &OpenAIForwardResult{
+			Model:                  "gpt-5.4",
+			Usage:                  OpenAIUsage{InputTokens: 375000, OutputTokens: 500},
+			ContextUsagePercentage: &pct,
+		},
+		APIKey:  apiKey,
+		User:    user,
+		Account: account,
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, usageRepo.lastLog)
+	require.NotNil(t, usageRepo.lastLog.ContextUsagePercentage)
+	require.InDelta(t, pct, *usageRepo.lastLog.ContextUsagePercentage, 1e-12)
+}
+
+func TestGatewayServiceRecordUsage_CompositeKiroPersistsCreditUsageAndModels(t *testing.T) {
+	groupID := int64(505)
+	creditCost := 8.0
+	channelRate := 0.25
+	usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+	billingRepo := &openAIRecordUsageBillingRepoStub{result: &UsageBillingApplyResult{Applied: true}}
+	svc := newKiroClaudeRecordUsageServiceForTest(usageRepo, billingRepo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{})
+	svc.resolver = newCompositeKiroChannelPricingResolverForTest(t, groupID, "claude-sonnet-4.6", channelRate)
+	apiKey := &APIKey{ID: 7, UserID: 9, GroupID: i64p(groupID), Group: &Group{ID: groupID, Platform: PlatformComposite, RateMultiplier: 1.1}}
+	user := &User{ID: 9}
+	account := &Account{ID: 42, Platform: PlatformKiro}
+	ctx := WithCompositeRouteDecision(context.Background(), CompositeRouteDecision{
+		Matched:        true,
+		PublicModel:    "router/kiro-sonnet",
+		TargetPlatform: PlatformKiro,
+		UpstreamModel:  "claude-sonnet-4.6",
+	})
+
+	err := svc.RecordUsage(ctx, &RecordUsageInput{
+		Result: &ForwardResult{
+			Model:      "router/kiro-sonnet",
+			CreditCost: &creditCost,
+			Usage:      ClaudeUsage{InputTokens: 1_000_000, OutputTokens: 500_000},
+			UpstreamUsage: &UpstreamUsageMetric{
+				Quantity: creditCost,
+				Unit:     "kiro_credit",
+				Source:   "metering_event",
+			},
+		},
+		APIKey:        apiKey,
+		User:          user,
+		Account:       account,
+		QuotaPlatform: PlatformKiro,
+		ChannelUsageFields: ChannelUsageFields{
+			OriginalModel:      "router/kiro-sonnet",
+			ChannelMappedModel: "claude-sonnet-4.6",
+			BillingModelSource: BillingModelSourceUpstream,
+		},
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, usageRepo.lastLog)
+	require.Equal(t, "router/kiro-sonnet", usageRepo.lastLog.RequestedModel)
+	require.NotNil(t, usageRepo.lastLog.UpstreamModel)
+	require.Equal(t, "claude-sonnet-4.6", *usageRepo.lastLog.UpstreamModel)
+	require.NotNil(t, usageRepo.lastLog.BillingMode)
+	require.Equal(t, string(BillingModeCredit), *usageRepo.lastLog.BillingMode)
+	require.InDelta(t, 2.0, usageRepo.lastLog.TotalCost, 1e-12)
+	require.InDelta(t, 2.2, usageRepo.lastLog.ActualCost, 1e-12)
+	require.NotNil(t, usageRepo.lastLog.UpstreamUsageQuantity)
+	require.InDelta(t, creditCost, *usageRepo.lastLog.UpstreamUsageQuantity, 1e-12)
+	require.NotNil(t, usageRepo.lastLog.UpstreamUsageUSDPerUnit)
+	require.InDelta(t, channelRate, *usageRepo.lastLog.UpstreamUsageUSDPerUnit, 1e-12)
+	require.NotNil(t, usageRepo.lastLog.UpstreamUsageUnit)
+	require.Equal(t, "kiro_credit", *usageRepo.lastLog.UpstreamUsageUnit)
+	require.NotNil(t, usageRepo.lastLog.UpstreamUsageSource)
+	require.Equal(t, "metering_event", *usageRepo.lastLog.UpstreamUsageSource)
+}
+
+func TestOpenAIGatewayServiceRecordUsage_CompositeKiroBackfillsUpstreamModelAndUsesCreditPricing(t *testing.T) {
+	groupID := int64(506)
+	creditCost := 4.0
+	channelRate := 0.5
+	usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+	billingRepo := &openAIRecordUsageBillingRepoStub{result: &UsageBillingApplyResult{Applied: true}}
+	svc := newOpenAIRecordUsageServiceWithBillingRepoForTest(usageRepo, billingRepo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
+	svc.resolver = newCompositeKiroChannelPricingResolverForTest(t, groupID, "claude-sonnet-4.6", channelRate)
+	ctx := WithCompositeRouteDecision(context.Background(), CompositeRouteDecision{
+		Matched:        true,
+		PublicModel:    "router/kiro-chat",
+		TargetPlatform: PlatformKiro,
+		UpstreamModel:  "claude-sonnet-4.6",
+	})
+
+	err := svc.RecordUsage(ctx, &OpenAIRecordUsageInput{
+		Result: &OpenAIForwardResult{
+			Model:      "router/kiro-chat",
+			CreditCost: &creditCost,
+			Usage:      OpenAIUsage{InputTokens: 1_000_000, OutputTokens: 500_000},
+			UpstreamUsage: &UpstreamUsageMetric{
+				Quantity: creditCost,
+				Unit:     "kiro_credit",
+				Source:   "metering_event",
+			},
+		},
+		APIKey: &APIKey{
+			ID:      7,
+			UserID:  9,
+			GroupID: i64p(groupID),
+			Group:   &Group{ID: groupID, Platform: PlatformComposite, RateMultiplier: 1.0},
+		},
+		User:          &User{ID: 9},
+		Account:       &Account{ID: 42, Platform: PlatformKiro},
+		QuotaPlatform: PlatformKiro,
+		ChannelUsageFields: ChannelUsageFields{
+			OriginalModel:      "router/kiro-chat",
+			ChannelMappedModel: "claude-sonnet-4.6",
+			BillingModelSource: BillingModelSourceUpstream,
+		},
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, usageRepo.lastLog)
+	require.Equal(t, "router/kiro-chat", usageRepo.lastLog.RequestedModel)
+	require.NotNil(t, usageRepo.lastLog.UpstreamModel)
+	require.Equal(t, "claude-sonnet-4.6", *usageRepo.lastLog.UpstreamModel)
+	require.NotNil(t, usageRepo.lastLog.BillingMode)
+	require.Equal(t, string(BillingModeCredit), *usageRepo.lastLog.BillingMode)
+	require.InDelta(t, 2.0, usageRepo.lastLog.TotalCost, 1e-12)
+	require.NotNil(t, usageRepo.lastLog.UpstreamUsageUSDPerUnit)
+	require.InDelta(t, channelRate, *usageRepo.lastLog.UpstreamUsageUSDPerUnit, 1e-12)
+}
+
+func TestGatewayServiceCalculateRecordUsageCost_KiroCreditChannelPricingOverridesDefaultRate(t *testing.T) {
+	groupID := int64(501)
+	creditCost := 8.0
+	channelRate := 0.25
+	billingService := NewBillingService(&config.Config{}, nil)
+	svc := &GatewayService{
+		billingService: billingService,
+		resolver: newChannelPricingResolverForTest(t, groupID, PlatformKiro, "claude-sonnet-4.6", ChannelModelPricing{
+			Platform:        PlatformKiro,
+			BillingMode:     BillingModeCredit,
+			PerRequestPrice: &channelRate,
+		}),
+	}
+
+	cost := svc.calculateRecordUsageCost(
+		context.Background(),
+		&ForwardResult{Model: "claude-sonnet-4.6", CreditCost: &creditCost},
+		&APIKey{GroupID: i64p(groupID), Group: &Group{ID: groupID, Platform: PlatformKiro}},
+		&Account{ID: 42, Platform: PlatformKiro},
+		"claude-sonnet-4.6",
+		1.5,
+		1.0,
+		time.Time{},
+	)
+
+	require.NotNil(t, cost)
+	require.Equal(t, string(BillingModeCredit), cost.BillingMode)
+	require.InDelta(t, 2.0, cost.TotalCost, 1e-12)
+	require.InDelta(t, 3.0, cost.ActualCost, 1e-12)
+}
+
+func TestGatewayServiceCalculateRecordUsageCost_KiroTokenChannelPricingDoesNotOverrideCreditRate(t *testing.T) {
+	groupID := int64(502)
+	creditCost := 8.0
+	inputPrice := 99.0
+	billingService := NewBillingService(&config.Config{}, nil)
+	svc := &GatewayService{
+		billingService: billingService,
+		resolver: newChannelPricingResolverForTest(t, groupID, PlatformKiro, "claude-sonnet-4.6", ChannelModelPricing{
+			Platform:    PlatformKiro,
+			BillingMode: BillingModeToken,
+			InputPrice:  &inputPrice,
+		}),
+	}
+
+	cost := svc.calculateRecordUsageCost(
+		context.Background(),
+		&ForwardResult{Model: "claude-sonnet-4.6", CreditCost: &creditCost},
+		&APIKey{GroupID: i64p(groupID), Group: &Group{ID: groupID, Platform: PlatformKiro}},
+		&Account{ID: 42, Platform: PlatformKiro},
+		"claude-sonnet-4.6",
+		1.5,
+		1.0,
+		time.Time{},
+	)
+
+	require.NotNil(t, cost)
+	require.Equal(t, string(BillingModeCredit), cost.BillingMode)
+	require.InDelta(t, creditCost*defaultKiroCreditUSDRate, cost.TotalCost, 1e-12)
+	require.InDelta(t, creditCost*defaultKiroCreditUSDRate*1.5, cost.ActualCost, 1e-12)
+}
+
+func TestOpenAIGatewayServiceRecordUsage_KiroTokenChannelPricingDoesNotOverrideCreditRate(t *testing.T) {
+	groupID := int64(504)
+	creditCost := 8.0
+	inputPrice := 99.0
+	usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+	billingRepo := &openAIRecordUsageBillingRepoStub{result: &UsageBillingApplyResult{Applied: true}}
+	svc := newOpenAIRecordUsageServiceWithBillingRepoForTest(usageRepo, billingRepo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
+	svc.resolver = newChannelPricingResolverForTest(t, groupID, PlatformKiro, "claude-sonnet-4.6", ChannelModelPricing{
+		Platform:    PlatformKiro,
+		BillingMode: BillingModeToken,
+		InputPrice:  &inputPrice,
+	})
+	account := &Account{ID: 42, Platform: PlatformKiro}
+	apiKey := &APIKey{ID: 7, UserID: 9, GroupID: i64p(groupID), Group: &Group{ID: groupID, Platform: PlatformKiro, RateMultiplier: 1.1}}
+	user := &User{ID: 9}
+
+	err := svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+		Result: &OpenAIForwardResult{
+			Model:      "claude-sonnet-4.6",
+			CreditCost: &creditCost,
+			Usage:      OpenAIUsage{InputTokens: 1000, OutputTokens: 500},
+		},
+		APIKey:  apiKey,
+		User:    user,
+		Account: account,
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, usageRepo.lastLog)
+	require.NotNil(t, usageRepo.lastLog.BillingMode)
+	require.Equal(t, string(BillingModeCredit), *usageRepo.lastLog.BillingMode)
+	require.InDelta(t, creditCost*defaultKiroCreditUSDRate, usageRepo.lastLog.TotalCost, 1e-12)
+	require.InDelta(t, creditCost*defaultKiroCreditUSDRate*1.1, usageRepo.lastLog.ActualCost, 1e-12)
+}
+
+func TestOpenAIGatewayServiceRecordUsage_KiroCreditChannelPricingOverridesDefaultRate(t *testing.T) {
+	groupID := int64(503)
+	creditCost := 8.0
+	channelRate := 0.25
+	usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+	billingRepo := &openAIRecordUsageBillingRepoStub{result: &UsageBillingApplyResult{Applied: true}}
+	svc := newOpenAIRecordUsageServiceWithBillingRepoForTest(usageRepo, billingRepo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
+	svc.resolver = newChannelPricingResolverForTest(t, groupID, PlatformKiro, "claude-sonnet-4.6", ChannelModelPricing{
+		Platform:        PlatformKiro,
+		BillingMode:     BillingModeCredit,
+		PerRequestPrice: &channelRate,
+	})
+	account := &Account{ID: 42, Platform: PlatformKiro}
+	apiKey := &APIKey{ID: 7, UserID: 9, GroupID: i64p(groupID), Group: &Group{ID: groupID, Platform: PlatformKiro, RateMultiplier: 1.1}}
+	user := &User{ID: 9}
+
+	err := svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+		Result: &OpenAIForwardResult{
+			Model:      "claude-sonnet-4.6",
+			CreditCost: &creditCost,
+			Usage:      OpenAIUsage{InputTokens: 1000, OutputTokens: 500},
+		},
+		APIKey:  apiKey,
+		User:    user,
+		Account: account,
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, usageRepo.lastLog)
+	require.NotNil(t, usageRepo.lastLog.BillingMode)
+	require.Equal(t, string(BillingModeCredit), *usageRepo.lastLog.BillingMode)
+	require.InDelta(t, 2.0, usageRepo.lastLog.TotalCost, 1e-12)
+	require.InDelta(t, 2.2, usageRepo.lastLog.ActualCost, 1e-12)
+}
+
 type openAIRecordUsageUserRepoStub struct {
 	UserRepository
 
@@ -218,6 +569,44 @@ func (s *openAIUserGroupRateRepoStub) GetByUserAndGroup(ctx context.Context, use
 
 func i64p(v int64) *int64 {
 	return &v
+}
+
+func newKiroClaudeRecordUsageServiceForTest(usageRepo UsageLogRepository, billingRepo UsageBillingRepository, userRepo UserRepository, subRepo UserSubscriptionRepository) *GatewayService {
+	cfg := &config.Config{}
+	cfg.Default.RateMultiplier = 1.1
+	svc := NewGatewayService(
+		nil,
+		nil,
+		usageRepo,
+		billingRepo,
+		userRepo,
+		subRepo,
+		nil,
+		nil,
+		cfg,
+		nil,
+		nil,
+		NewBillingService(cfg, nil),
+		nil,
+		&BillingCacheService{},
+		nil,
+		nil,
+		&DeferredService{},
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+	)
+	if svc.usageBillingRepo == nil {
+		svc.usageBillingRepo = &openAIRecordUsageBillingRepoStub{balanceRepo: userRepo, subscriptionRepo: subRepo, accountRepo: func() AccountRepository { return svc.accountRepo }}
+	}
+	return svc
 }
 
 func newOpenAIRecordUsageServiceForTest(usageRepo UsageLogRepository, userRepo UserRepository, subRepo UserSubscriptionRepository, rateRepo UserGroupRateRepository) *OpenAIGatewayService {
@@ -3156,10 +3545,33 @@ func TestOpenAIGatewayServiceRecordUsage_ChannelImageBillingUsesImageCountAndInd
 func newCompositeKiroChannelPricingResolverForTest(t *testing.T, groupID int64, model string, creditUSDPerUnit float64) *ModelPricingResolver {
 	t.Helper()
 	cache := newEmptyChannelCache()
-	cache.pricingByGroupModel[channelModelKey{groupID: groupID, model: model}] = &ChannelModelPricing{
+	cache.pricingByGroupModel[channelModelKey{groupID: groupID, platform: PlatformKiro, model: normalizeChannelPricingModelName(model)}] = &ChannelModelPricing{
+		Platform:        PlatformKiro,
+		Models:          []string{model},
+		BillingMode:     BillingModeCredit,
+		PerRequestPrice: &creditUSDPerUnit,
+	}
+	cache.channelByGroupID[groupID] = &Channel{ID: groupID, Status: StatusActive}
+	cache.groupPlatform[groupID] = PlatformComposite
+	cache.loadedAt = time.Now()
+	cs := &ChannelService{}
+	cs.cache.Store(cache)
+	return NewModelPricingResolver(cs, NewBillingService(&config.Config{}, nil))
+}
+
+func newOpenAIImageChannelPricingResolverForTest(t *testing.T, groupID int64, model string, price float64) *ModelPricingResolver {
+	t.Helper()
+	return newChannelPricingResolverForTest(t, groupID, "", model, ChannelModelPricing{
 		BillingMode:     BillingModeImage,
 		PerRequestPrice: &price,
-	}
+	})
+}
+
+func newChannelPricingResolverForTest(t *testing.T, groupID int64, platform, model string, pricing ChannelModelPricing) *ModelPricingResolver {
+	t.Helper()
+	cache := newEmptyChannelCache()
+	pricing.Models = []string{model}
+	cache.pricingByGroupModel[channelModelKey{groupID: groupID, platform: platform, model: normalizeChannelPricingModelName(model)}] = &pricing
 	cache.channelByGroupID[groupID] = &Channel{ID: groupID, Status: StatusActive}
 	cache.groupPlatform[groupID] = platform
 	cache.loadedAt = time.Now()
@@ -3227,6 +3639,7 @@ func TestGatewayServiceCalculateRecordUsageCost_ChannelImageBillingUsesImageCoun
 		context.Background(),
 		&ForwardResult{Model: "gemini-image", ImageCount: 2, ImageSize: "1K"},
 		&APIKey{GroupID: i64p(groupID), Group: &Group{ID: groupID}},
+		nil,
 		"gemini-image",
 		0.15,
 		1.0,
@@ -3266,6 +3679,7 @@ func TestGatewayServiceCalculateRecordUsageCost_ChannelImageBillingUsesSizeTier(
 		context.Background(),
 		&ForwardResult{Model: "gemini-image", ImageCount: 2, ImageSize: "4K"},
 		&APIKey{GroupID: i64p(groupID), Group: &Group{ID: groupID}},
+		nil,
 		"gemini-image",
 		1.0,
 		1.0,
@@ -3298,6 +3712,7 @@ func TestGatewayServiceCalculateRecordUsageCost_GroupImagePriceOverridesChannelI
 				ImagePrice2K: &groupImagePrice2K,
 			},
 		},
+		nil,
 		"gemini-image",
 		1.0,
 		1.0,
@@ -3387,6 +3802,7 @@ func TestGatewayServiceCalculateRecordUsageCost_ChannelImageBillingNormalizesMis
 		context.Background(),
 		&ForwardResult{Model: "gemini-image", ImageCount: 2, ImageSize: ""},
 		&APIKey{GroupID: i64p(groupID), Group: &Group{ID: groupID}},
+		&Account{ID: 42, Platform: PlatformGemini},
 		"gemini-image",
 		1.0,
 		1.0,
@@ -3670,6 +4086,7 @@ func TestOpenAIGatewayServiceRecordUsage_ServiceTierNeverRaisedByUpstreamRespons
 	require.NoError(t, calcErr)
 	require.InDelta(t, baseCost.TotalCost, usageRepo.lastLog.TotalCost, 1e-10)
 }
+
 func TestOpenAIGatewayServiceRecordUsage_ImageBillingUsesSizeParameterTier(t *testing.T) {
 	price2K := 0.15
 	price4K := 0.30

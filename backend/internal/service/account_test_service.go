@@ -268,6 +268,7 @@ func NewAccountTestService(
 	antigravityGatewayService *AntigravityGatewayService,
 	args ...any,
 ) *AccountTestService {
+	var kiroGatewayService *KiroGatewayService
 	var rateLimitService *RateLimitService
 	var httpUpstream HTTPUpstream
 	var openAITokenProvider *OpenAITokenProvider
@@ -278,6 +279,8 @@ func NewAccountTestService(
 
 	for _, arg := range args {
 		switch value := arg.(type) {
+		case *KiroGatewayService:
+			kiroGatewayService = value
 		case *RateLimitService:
 			rateLimitService = value
 		case HTTPUpstream:

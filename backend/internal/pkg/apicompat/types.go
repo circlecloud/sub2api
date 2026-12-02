@@ -648,6 +648,13 @@ type ResponsesUsage struct {
 	// ServerSideToolUsageDetails is xAI's per-class success count object,
 	// kept raw so Grok search counting can read it from a decoded response.
 	ServerSideToolUsageDetails json.RawMessage `json:"server_side_tool_usage_details,omitempty"`
+
+	ContextWindow          int      `json:"context_window,omitempty"`
+	ContextUsagePercentage *float64 `json:"context_usage_percentage,omitempty"`
+	ContextUsageEstimated  bool     `json:"context_usage_estimated,omitempty"`
+	ContextWindowModel     string   `json:"context_window_model,omitempty"`
+	ContextWindowSource    string   `json:"context_window_source,omitempty"`
+	CreditCost             float64  `json:"credit_cost,omitempty"`
 }
 
 func (u *ResponsesUsage) UnmarshalJSON(data []byte) error {

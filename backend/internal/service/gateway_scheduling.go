@@ -6,11 +6,13 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	mathrand "math/rand"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -48,7 +50,9 @@ func (s *GatewayService) SelectAccountForModelWithExclusions(ctx context.Context
 		groupID = resolvedGroupID
 		ctx = s.withGroupContext(ctx, group)
 		platform = group.Platform
-		if group.Platform == PlatformComposite {
+		if resolved, ok := ResolvedTargetPlatformFromContext(ctx); ok {
+			platform = resolved
+		} else if group.Platform == PlatformComposite {
 			decision, ok, err := s.resolveCompositeRouteDecision(ctx, group, requestedModel, CompositeRouteEndpointAny)
 			if err != nil {
 				return nil, err
@@ -60,10 +64,13 @@ func (s *GatewayService) SelectAccountForModelWithExclusions(ctx context.Context
 			requestedModel = decision.UpstreamModel
 			ctx = WithCompositeRouteDecision(ctx, decision)
 		}
+	} else if resolved, ok := ResolvedTargetPlatformFromContext(ctx); ok {
+		platform = resolved
 	} else {
 		// 无分组时只使用原生 anthropic 平台
 		platform = PlatformAnthropic
 	}
+	ctx = WithResolvedTargetPlatform(ctx, platform)
 	ctx = s.withGatewayProfitControlGate(ctx, groupID)
 
 	// Claude Code 限制可能已将 groupID 解析为 fallback group，
@@ -161,6 +168,28 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 			derefGroupID(groupID), groupPlatform, requestedModel, shortSessionHash(sessionHash), stickyAccountID, cfg.LoadBatchEnabled, s.concurrencyService != nil)
 	}
 
+	if _, resolved := ResolvedTargetPlatformFromContext(ctx); !resolved && group != nil && group.Platform == PlatformComposite {
+		if forced, _ := ctx.Value(ctxkey.ForcePlatform).(string); forced == "" {
+			decision, matched, routeErr := s.resolveCompositeRouteDecision(ctx, group, requestedModel, CompositeRouteEndpointAny)
+			if routeErr != nil {
+				return nil, routeErr
+			}
+			if !matched {
+				return nil, newNoAvailableAccountsError(requestedModel, "composite target platform unknown")
+			}
+			ctx = WithCompositeRouteDecision(ctx, decision)
+			requestedModel = decision.UpstreamModel
+		}
+	}
+	platform, hasForcePlatform, err := s.resolvePlatform(ctx, groupID, group, requestedModel)
+	if err != nil {
+		return nil, err
+	}
+	ctx = WithResolvedTargetPlatform(ctx, platform)
+	if platform == PlatformKiro {
+		return s.selectKiroAccountWithFlow(ctx, groupID, sessionHash, requestedModel, excludedIDs, stickyAccountID)
+	}
+
 	if s.concurrencyService == nil || !cfg.LoadBatchEnabled {
 		// 复制排除列表，用于会话限制拒绝时的重试
 		localExcluded := make(map[int64]struct{})
@@ -211,10 +240,6 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 		}
 	}
 
-	platform, hasForcePlatform, err := s.resolvePlatform(ctx, groupID, group, requestedModel)
-	if err != nil {
-		return nil, err
-	}
 	preferOAuth := platform == PlatformGemini
 	if s.debugModelRoutingEnabled() && requestedModel != "" && modelRoutingAppliesToTargetPlatform(platform) {
 		logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] load-aware enabled: group_id=%v model=%s session=%s platform=%s", derefGroupID(groupID), requestedModel, shortSessionHash(sessionHash), platform)
@@ -791,6 +816,98 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 		})
 	}
 	return nil, ErrNoAvailableAccounts
+}
+
+func (s *GatewayService) selectKiroAccountWithFlow(ctx context.Context, groupID *int64, sessionHash, requestedModel string, excludedIDs map[int64]struct{}, stickyAccountID int64) (*AccountSelectionResult, error) {
+	accounts, _, err := s.listSchedulableAccounts(ctx, groupID, PlatformKiro, true)
+	if err != nil {
+		return nil, err
+	}
+	ctx = s.withWindowCostPrefetch(ctx, accounts)
+	ctx = s.withRPMPrefetch(ctx, accounts)
+	group := s.groupFromContext(ctx, derefGroupID(groupID))
+	skipGroupMembership := s.cfg != nil && s.cfg.RunMode == config.RunModeSimple
+	eligible := func(account *Account) bool {
+		if account == nil || !s.isAccountAllowedForPlatform(ctx, account, PlatformKiro, false) ||
+			(!skipGroupMembership && !s.isAccountInGroup(account, groupID)) || !s.isAccountSchedulableForModelSelection(ctx, account, requestedModel) ||
+			!s.isAccountSchedulableForQuota(account) || !s.isAccountSchedulableForWindowCost(ctx, account, account.ID == stickyAccountID) ||
+			!s.isAccountSchedulableForRPM(ctx, account, account.ID == stickyAccountID) ||
+			!s.isGatewayAccountProfitEligible(ctx, account) ||
+			(requestedModel != "" && !s.isModelSupportedByAccountWithContext(ctx, account, requestedModel)) ||
+			s.isStickyAccountUpstreamRestricted(ctx, groupID, account, requestedModel) {
+			return false
+		}
+		_, excluded := excludedIDs[account.ID]
+		return !excluded && (group == nil || !group.RequirePrivacySet || account.IsPrivacySet())
+	}
+	candidates := make([]*Account, 0, len(accounts))
+	for i := range accounts {
+		if eligible(&accounts[i]) {
+			candidates = append(candidates, &accounts[i])
+		}
+	}
+	if len(candidates) == 0 {
+		return nil, newNoAvailableAccountsError(requestedModel, "kiro_candidates=0")
+	}
+	sortAccountsByPriorityAndLastUsed(candidates, false)
+	for i, candidate := range candidates {
+		if candidate.ID == stickyAccountID {
+			copy(candidates[1:i+1], candidates[:i])
+			candidates[0] = candidate
+			break
+		}
+	}
+	settings, err := s.settingService.kiroSettingsCachedWithError(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("kiro account flow settings unavailable: %w", err)
+	}
+	ids := make([]int64, len(candidates))
+	for i, candidate := range candidates {
+		ids[i] = candidate.ID
+	}
+	result, err := s.kiroAccountFlowLimiter.Acquire(ctx, KiroAccountFlowAcquireRequest{
+		PoolHash: KiroAccountFlowPoolHash(ids, derefGroupID(groupID), canonicalKiroAccountFlowPoolModel(requestedModel, candidates), []string{"messages"}),
+		Accounts: candidates,
+		Options: KiroAccountFlowLimiterOptions{
+			AccountRequestInterval: time.Duration(settings.AccountRequestIntervalSeconds) * time.Second,
+			AccountQueueTimeout:    time.Duration(settings.AccountQueueTimeoutSeconds) * time.Second,
+			AccountQueueMaxSize:    settings.AccountQueueMaxSize,
+		},
+	})
+	if errors.Is(err, ErrKiroAccountFlowNoAccounts) {
+		return nil, fmt.Errorf("%w: %w", ErrNoAvailableAccounts, err)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if result == nil || result.Account == nil {
+		return nil, ErrNoAvailableAccounts
+	}
+	release := sync.OnceFunc(result.Release)
+	if err := ctx.Err(); err != nil {
+		release()
+		return nil, err
+	}
+	fresh, err := s.accountRepo.GetByID(ctx, result.Account.ID)
+	if err != nil || !eligible(fresh) {
+		release()
+		if err != nil {
+			return nil, err
+		}
+		return nil, ErrNoAvailableAccounts
+	}
+	if fresh.Concurrency > 0 && (result.Account.Concurrency <= 0 || fresh.Concurrency < result.Account.Concurrency) {
+		release()
+		return nil, newNoAvailableAccountsError(requestedModel, "kiro_concurrency_decreased")
+	}
+	selection, err := s.newSelectionResultFromHydratedAccount(ctx, fresh, true, release, nil, false)
+	if err != nil {
+		return nil, err
+	}
+	if sessionHash != "" {
+		_ = s.bindGatewayStickySessionDuringSelection(ctx, groupID, sessionHash, fresh.ID)
+	}
+	return selection, nil
 }
 
 func (s *GatewayService) tryAcquireByLegacyOrder(ctx context.Context, candidates []*Account, groupID *int64, sessionHash string, preferOAuth bool) (*AccountSelectionResult, bool, error) {
@@ -1578,20 +1695,28 @@ func (s *GatewayService) isAccountBlockedBySchedulingThreshold(ctx context.Conte
 }
 
 func (s *GatewayService) hydrateSelectedAccount(ctx context.Context, account *Account) (*Account, error) {
-	if account == nil || s.schedulerSnapshot == nil {
-		return account, nil
+	hydrated := account
+	if account != nil && s.schedulerSnapshot != nil {
+		var err error
+		hydrated, err = s.schedulerSnapshot.GetAccount(ctx, account.ID)
+		if err != nil {
+			return nil, err
+		}
+		if hydrated == nil {
+			return nil, fmt.Errorf("selected gateway account %d not found during hydration", account.ID)
+		}
 	}
-	hydrated, err := s.schedulerSnapshot.GetAccount(ctx, account.ID)
-	if err != nil {
-		return nil, err
-	}
-	if hydrated == nil {
-		return nil, fmt.Errorf("selected gateway account %d not found during hydration", account.ID)
+	if platform, ok := ResolvedTargetPlatformFromContext(ctx); ok {
+		forced, _ := ctx.Value(ctxkey.ForcePlatform).(string)
+		useMixed := forced == "" && (platform == PlatformAnthropic || platform == PlatformGemini)
+		if !s.isAccountAllowedForPlatform(ctx, hydrated, platform, useMixed) {
+			return nil, ErrNoAvailableAccounts
+		}
 	}
 	return hydrated, nil
 }
 
-func (s *GatewayService) newSelectionResult(ctx context.Context, account *Account, acquired bool, release func(), waitPlan *AccountWaitPlan) (*AccountSelectionResult, error) {
+func (s *GatewayService) newSelectionResult(ctx context.Context, account *Account, acquired bool, release func(), waitPlan *AccountWaitPlan, allowWait ...bool) (*AccountSelectionResult, error) {
 	hydrated, err := s.hydrateSelectedAccount(ctx, account)
 	if err != nil {
 		// release 只在成功结果里返回给调用方；hydrate 失败时这里不释放的话，
@@ -1601,7 +1726,12 @@ func (s *GatewayService) newSelectionResult(ctx context.Context, account *Accoun
 		}
 		return nil, err
 	}
+	return s.newSelectionResultFromHydratedAccount(ctx, hydrated, acquired, release, waitPlan, allowWait...)
+}
+
+func (s *GatewayService) newSelectionResultFromHydratedAccount(ctx context.Context, hydrated *Account, acquired bool, release func(), waitPlan *AccountWaitPlan, allowWait ...bool) (*AccountSelectionResult, error) {
 	cfg := s.schedulingConfig()
+	var err error
 	acquired, release, waitPlan, err = prepareAccountSelectionProxyPool(
 		ctx,
 		s.proxyResolver,
@@ -1611,6 +1741,7 @@ func (s *GatewayService) newSelectionResult(ctx context.Context, account *Accoun
 		waitPlan,
 		cfg.FallbackWaitTimeout,
 		cfg.FallbackMaxWaiting,
+		allowWait...,
 	)
 	if err != nil {
 		return nil, err

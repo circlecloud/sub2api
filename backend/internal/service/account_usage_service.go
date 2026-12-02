@@ -20,6 +20,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	httppool "github.com/Wei-Shaw/sub2api/internal/pkg/httpclient"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/kiro"
 	openaipkg "github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
@@ -106,6 +107,10 @@ type openAIUsageProbeMethodReader interface {
 	GetOpenAIUsageProbeMethod(ctx context.Context) string
 }
 
+type KiroUsageFetcher interface {
+	FetchUsageLimits(ctx context.Context, accessToken string, opts kiro.RequestOptions) (*kiro.UsageLimitsResponse, error)
+}
+
 // apiUsageCache 缓存从 Anthropic API 获取的使用率数据（utilization, resets_at）
 // 同时支持缓存错误响应（负缓存），防止 429 等错误导致的重试风暴
 type apiUsageCache struct {
@@ -145,14 +150,17 @@ type openAIWebUsageFlight struct {
 }
 
 const (
-	apiCacheTTL         = 3 * time.Minute
-	apiErrorCacheTTL    = 1 * time.Minute        // 负缓存 TTL：429 等错误缓存 1 分钟
-	antigravityErrorTTL = 1 * time.Minute        // Antigravity 错误缓存 TTL（可恢复错误）
-	apiQueryMaxJitter   = 800 * time.Millisecond // 用量查询最大随机延迟
-	windowStatsCacheTTL = 1 * time.Minute
-	openAIProbeCacheTTL = 10 * time.Minute
-	grokProbeRetryTTL   = 1 * time.Minute
-	grokFreeQuotaWindow = 24 * time.Hour
+	errorCodeUnsupported    = "unsupported"
+	apiCacheTTL             = 3 * time.Minute
+	apiErrorCacheTTL        = 1 * time.Minute        // 负缓存 TTL：429 等错误缓存 1 分钟
+	antigravityErrorTTL     = 1 * time.Minute        // Antigravity 错误缓存 TTL（可恢复错误）
+	apiQueryMaxJitter       = 800 * time.Millisecond // 用量查询最大随机延迟
+	windowStatsCacheTTL     = 1 * time.Minute
+	openAIProbeCacheTTL     = 10 * time.Minute
+	openAIWebInitialTTL     = 5 * time.Second
+	grokProbeRetryTTL       = 1 * time.Minute
+	grokFreeQuotaWindow     = 24 * time.Hour
+	openAICodexProbeVersion = codexCLIVersion // 与网关出站身份同源，避免两处硬编码版本各自漂移
 )
 
 // UsageCache 封装账户使用量相关的缓存
@@ -301,6 +309,9 @@ type UsageInfo struct {
 	// Antigravity AI Credits 余额
 	AICredits []AICredit `json:"ai_credits,omitempty"`
 
+	// Kiro Credit 使用量（Kiro 按 Credit 计量，不是 Anthropic 5h/7d 窗口）
+	KiroCredit *kiro.KiroCreditUsage `json:"kiro_credit,omitempty"`
+
 	// OpenAI Free（Login）账号的 ChatGPT init 额度信息。
 	// 来源：chatgpt.com/backend-api/conversation/init 的 blocked_features / limits_progress。
 	OpenAIImageGen             *UsageProgress `json:"openai_image_gen,omitempty"`
@@ -394,6 +405,9 @@ type AccountUsageService struct {
 	grokQuotaFetcher        *GrokQuotaFetcher
 	grokQuotaService        *GrokQuotaService
 	openAIQuotaService      *OpenAIQuotaService
+	quotaPredictionService  *QuotaPredictionService
+	kiroUsageFetcher        KiroUsageFetcher
+	kiroTokenProvider       *KiroTokenProvider
 	cache                   *UsageCache
 	identityCache           IdentityCache
 	tlsFPProfileService     *TLSFingerprintProfileService
@@ -417,6 +431,8 @@ func NewAccountUsageService(
 ) *AccountUsageService {
 	var grokQuotaService *GrokQuotaService
 	var openAIQuotaService *OpenAIQuotaService
+	var kiroUsageFetcher KiroUsageFetcher
+	var kiroTokenProvider *KiroTokenProvider
 	var cache *UsageCache
 	var identityCache IdentityCache
 	var tlsFPProfileService *TLSFingerprintProfileService
@@ -430,6 +446,10 @@ func NewAccountUsageService(
 			grokQuotaService = value
 		case *OpenAIQuotaService:
 			openAIQuotaService = value
+		case KiroUsageFetcher:
+			kiroUsageFetcher = value
+		case *KiroTokenProvider:
+			kiroTokenProvider = value
 		case *UsageCache:
 			cache = value
 		case IdentityCache:
@@ -455,6 +475,9 @@ func NewAccountUsageService(
 		grokQuotaFetcher:        grokQuotaFetcher,
 		grokQuotaService:        grokQuotaService,
 		openAIQuotaService:      openAIQuotaService,
+		quotaPredictionService:  quotaPredictionService,
+		kiroUsageFetcher:        kiroUsageFetcher,
+		kiroTokenProvider:       kiroTokenProvider,
 		cache:                   cache,
 		identityCache:           identityCache,
 		tlsFPProfileService:     tlsFPProfileService,
@@ -515,6 +538,14 @@ func (s *AccountUsageService) getUsageForAccount(ctx context.Context, account *A
 
 	if IsOpenAIWebAccount(account) {
 		return s.getOpenAIWebUsage(ctx, account, forceProbe), nil
+	}
+
+	if account.Platform == PlatformKiro {
+		usage, err := s.getKiroUsage(ctx, account)
+		if err == nil && usageAllowsRecoverableErrorClear(usage) {
+			s.tryClearRecoverableAccountError(ctx, account)
+		}
+		return usage, err
 	}
 
 	if account.Platform == PlatformOpenAI && account.Type == AccountTypeOAuth {
@@ -1595,7 +1626,103 @@ const errorCodeQuotaRefreshFailed = "quota_refresh_failed"
 func hasOpenAIQuotaObservation(updates map[string]any) bool {
 	_, has5h := updates["codex_5h_used_percent"]
 	_, has7d := updates["codex_7d_used_percent"]
-	return has5h || has7d
+	if has5h || has7d {
+		return true
+	}
+	// A full WHAM response also observes an explicitly absent credits balance.
+	credits, ok := updates[openaiQuotaCreditsKey].(openAICreditsSnapshot)
+	return ok && credits.FetchedAt > 0
+}
+
+func (s *AccountUsageService) getKiroUsage(ctx context.Context, account *Account) (*UsageInfo, error) {
+	now := time.Now()
+	usage := &UsageInfo{UpdatedAt: &now}
+	if s.kiroUsageFetcher == nil {
+		usage.ErrorCode = errorCodeUnsupported
+		usage.Error = "kiro usage fetcher is not configured"
+		return usage, nil
+	}
+
+	accessToken, err := s.kiroAccessTokenForUsage(ctx, account)
+	if err != nil {
+		usage.ErrorCode = errorCodeUnauthenticated
+		usage.Error = err.Error()
+		usage.NeedsReauth = account.Type == AccountTypeOAuth
+		return usage, nil
+	}
+	limits, err := s.kiroUsageFetcher.FetchUsageLimits(ctx, accessToken, buildKiroRequestOptions(account))
+	if err != nil {
+		usage.ErrorCode = errorCodeNetworkError
+		usage.Error = err.Error()
+		return usage, nil
+	}
+	credit := limits.CreditUsage()
+	usage.KiroCredit = &credit
+	s.persistKiroSubscriptionSnapshot(ctx, account, credit)
+	return usage, nil
+}
+
+func (s *AccountUsageService) persistKiroSubscriptionSnapshot(ctx context.Context, account *Account, credit kiro.KiroCreditUsage) {
+	if account == nil || s == nil || s.accountRepo == nil {
+		return
+	}
+	updates := map[string]any{}
+	trimmedTitle := strings.TrimSpace(credit.SubscriptionTitle)
+	if trimmedTitle != "" && account.GetExtraString("kiro_subscription_title") != trimmedTitle {
+		updates["kiro_subscription_title"] = trimmedTitle
+	}
+	if strings.TrimSpace(credit.OverageStatus) != "" && account.GetExtraString("kiro_overage_status") != credit.OverageStatus {
+		updates["kiro_overage_status"] = credit.OverageStatus
+	}
+	if existing := parseExtraFloat64(account.Extra["kiro_credit_used"]); existing != credit.Used {
+		updates["kiro_credit_used"] = credit.Used
+	}
+	if existing := parseExtraFloat64(account.Extra["kiro_credit_limit"]); existing != credit.Limit {
+		updates["kiro_credit_limit"] = credit.Limit
+	}
+	if existing := parseExtraFloat64(account.Extra["kiro_credit_remaining"]); existing != credit.Remaining {
+		updates["kiro_credit_remaining"] = credit.Remaining
+	}
+	if existing := parseExtraFloat64(account.Extra["kiro_credit_utilization"]); existing != credit.Utilization {
+		updates["kiro_credit_utilization"] = credit.Utilization
+	}
+	if credit.ResetsAt != nil {
+		resetAt := credit.ResetsAt.UTC().Format(time.RFC3339)
+		if account.GetExtraString("kiro_credit_resets_at") != resetAt {
+			updates["kiro_credit_resets_at"] = resetAt
+		}
+	}
+	if len(updates) == 0 {
+		return
+	}
+	_ = s.accountRepo.UpdateExtra(ctx, account.ID, updates)
+	if account.Extra == nil {
+		account.Extra = map[string]any{}
+	}
+	for key, value := range updates {
+		account.Extra[key] = value
+	}
+}
+
+func (s *AccountUsageService) kiroAccessTokenForUsage(ctx context.Context, account *Account) (string, error) {
+	if account == nil {
+		return "", errors.New("account is nil")
+	}
+	if account.Type == AccountTypeAPIKey {
+		apiKey := firstNonEmpty(account.GetCredential("api_key"), account.GetCredential("kiro_api_key"), account.GetCredential("kiroApiKey"))
+		if apiKey == "" {
+			return "", errors.New("kiro api_key not found")
+		}
+		return apiKey, nil
+	}
+	if account.Type == AccountTypeOAuth && s.kiroTokenProvider != nil {
+		return s.kiroTokenProvider.GetAccessToken(ctx, account)
+	}
+	accessToken := strings.TrimSpace(account.GetCredential("access_token"))
+	if accessToken == "" {
+		return "", errors.New("kiro access_token not found")
+	}
+	return accessToken, nil
 }
 
 func (s *AccountUsageService) getGeminiUsage(ctx context.Context, account *Account) (*UsageInfo, error) {

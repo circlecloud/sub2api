@@ -111,6 +111,9 @@ func (h *SettingHandler) SetOpenAIGatewayService(openAIGatewayService OpenAIStre
 // SetNotificationEmailService attaches the notification template service without changing
 // the constructor signature used by existing unit tests.
 func (h *SettingHandler) SetNotificationEmailService(notificationEmailService *service.NotificationEmailService) {
+	if h == nil {
+		return
+	}
 	h.notificationEmailService = notificationEmailService
 }
 
@@ -125,8 +128,19 @@ func (h *SettingHandler) SetAliyunCaptchaService(aliyunCaptchaService *service.A
 // step-up gated operation), without changing the constructor signature used by
 // existing unit tests.
 func (h *SettingHandler) SetStepUpDeps(totpService *service.TotpService, userService *service.UserService) {
+	if h == nil {
+		return
+	}
 	h.totpService = totpService
 	h.userService = userService
+}
+
+func (h *SettingHandler) SetKiroModelSyncDeps(adminService service.AdminService, kiroModelService kiroLiveModelService) {
+	if h == nil {
+		return
+	}
+	h.adminService = adminService
+	h.kiroModelService = kiroModelService
 }
 
 // GetSettings 获取所有系统设置

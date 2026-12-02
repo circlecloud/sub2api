@@ -40,8 +40,22 @@
         <p class="input-hint">{{ t('admin.accounts.notesHint') }}</p>
       </div>
 
-      <!-- API Key fields (only for apikey type) -->
-      <div v-if="account.type === 'apikey'" class="space-y-4">
+      <FireFlyAuthFields v-if="isOpenAIFireFlyAccount" :model-value="fireflyAuthMode" v-model:cookie="fireflyCookie" v-model:count="fireflyAnonymousCredentialCount" fixed :has-cookie="account.credentials?.has_cookie_header === true" />
+
+      <KiroAccountFields
+        v-if="account.platform === 'kiro'"
+        v-model:credentials="kiroCredentials"
+        v-model:extra="kiroExtra"
+        :proxy-id="form.proxy_id"
+        :account-type="account?.type === 'apikey' ? 'apikey' : 'oauth'"
+        :available-models="upstreamAvailableModels ?? openAIAvailableModels"
+        :show-upstream-models-button="canFetchUpstreamModels"
+        :upstream-models-loading="fetchingUpstreamModels"
+        @fetch-upstream-models="fetchUpstreamModelsIntoWhitelist"
+      />
+
+      <!-- API Key fields (only for generic apikey type; Kiro has dedicated fields) -->
+      <div v-if="account.type === 'apikey' && account.platform !== 'kiro'" class="space-y-4">
         <div v-if="!isCNApiKeyAccount || editApiProtocol !== 'adaptive'">
           <label class="input-label">{{ t('admin.accounts.baseUrl') }}</label>
           <input
@@ -392,7 +406,7 @@
             <div v-if="modelRestrictionMode === 'whitelist'">
               <p class="text-xs text-gray-500 dark:text-gray-400">
                 {{ t('admin.accounts.selectedModels', { count: allowedModels.length }) }}
-                <span v-if="allowedModels.length === 0 && modelMappings.length === 0">{{
+                <span v-if="!isExcelShadow && allowedModels.length === 0 && modelMappings.length === 0">{{
                   t('admin.accounts.supportsAllModels')
                 }}</span>
               </p>
@@ -3504,6 +3518,8 @@ import {
 import OpenCodeGoProtocolRulesEditor from '@/components/account/OpenCodeGoProtocolRulesEditor.vue'
 import HeaderOverrideEditor from '@/components/account/HeaderOverrideEditor.vue'
 import OllamaCloudUsageSettings from '@/components/account/OllamaCloudUsageSettings.vue'
+import KiroAccountFields from '@/components/account/KiroAccountFields.vue'
+import { sanitizeKiroCredentialsForAccountType } from '@/components/account/kiroCredentialCleanup'
 import {
   applyAntigravityProjectID,
   applyHeaderOverride,
@@ -4900,6 +4916,9 @@ const syncFormFromAccount = (newAccount: Account | null) => {
 
   // Load intercept warmup requests setting (applies to all account types)
   const credentials = newAccount.credentials as Record<string, unknown> | undefined
+  fireflyAnonymousCredentialCount.value = normalizeFireFlyAnonymousCredentialCount(credentials?.anonymous_credential_count)
+  kiroCredentials.value = newAccount.platform === 'kiro' ? { ...(credentials || {}) } : {}
+  kiroExtra.value = newAccount.platform === 'kiro' ? { ...((newAccount.extra as Record<string, unknown> | undefined) || {}) } : {}
   interceptWarmupRequests.value = credentials?.intercept_warmup_requests === true
   autoPauseOnExpired.value = newAccount.auto_pause_on_expired === true
   editVertexProjectId.value = ''
@@ -5953,6 +5972,12 @@ const submitUpdateAccount = async (accountID: number, updatePayload: Record<stri
   }
 }
 
+const buildKiroCredentialsForAccountType = () =>
+  sanitizeKiroCredentialsForAccountType(
+    kiroCredentials.value,
+    props.account?.type === 'apikey' ? 'apikey' : 'oauth'
+  )
+
 const normalizeConcurrency = () => {
   form.concurrency = normalizeNonNegativeFinite(form.concurrency)
 }
@@ -6005,8 +6030,26 @@ const handleSubmit = async () => {
       }
     }
 
-    // For apikey type, handle credentials update
-    if (props.account.type === 'apikey') {
+    // For Kiro accounts, KiroAccountFields owns credentials and extra editing.
+    if (isOpenAIFireFlyAccount.value) {
+      updatePayload.type = 'firefly'
+      if (fireflyAuthMode.value === 'adobe') {
+        updatePayload.credentials = {
+          auth_mode: 'adobe',
+          ...(fireflyCookie.value.trim() ? { cookie_header: fireflyCookie.value.trim() } : {})
+        }
+      } else {
+        const count = Number(fireflyAnonymousCredentialCount.value)
+        if (!Number.isFinite(count) || !Number.isInteger(count) || count < 1 || count > 128) {
+          appStore.showError(t('admin.accounts.firefly.anonymousCredentialCountInvalid'))
+          return
+        }
+        updatePayload.credentials = { auth_mode: 'anonymous', anonymous_credential_count: count }
+      }
+    } else if (props.account.platform === 'kiro') {
+      updatePayload.credentials = buildKiroCredentialsForAccountType()
+      updatePayload.extra = { ...kiroExtra.value }
+    } else if (props.account.type === 'apikey') {
       const currentCredentials = (props.account.credentials as Record<string, unknown>) || {}
       const newBaseUrl = editBaseUrl.value.trim() || defaultBaseUrl.value
       const shouldApplyModelMapping = !isOpenAIModelRestrictionDisabled.value

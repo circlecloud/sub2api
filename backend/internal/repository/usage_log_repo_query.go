@@ -522,6 +522,7 @@ func scanUsageLog(scanner interface{ Scan(...any) error }) (*service.UsageLog, e
 		upstreamLatencyMs         sql.NullInt64
 		streamFirstEventMs        sql.NullInt64
 		upstreamRequestID         sql.NullString
+		contextUsagePercentage    sql.NullFloat64
 		sessionID                 sql.NullString
 		nativeCompactionV2        bool
 		cacheCreation30m          int
@@ -605,6 +606,7 @@ func scanUsageLog(scanner interface{ Scan(...any) error }) (*service.UsageLog, e
 		&upstreamLatencyMs,
 		&streamFirstEventMs,
 		&upstreamRequestID,
+		&contextUsagePercentage,
 		&sessionID,
 		&nativeCompactionV2,
 		&cacheCreation30m,

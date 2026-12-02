@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -28,6 +29,8 @@ type RequestMetadata struct {
 	PrefetchedStickyGroupID    *int64
 	SingleAccountRetry         *bool
 	AccountSwitchCount         *int
+	// KiroCacheKey 是 Kiro 会话级上下文用量的缓存 key（取自 handler 的原始会话哈希）。
+	KiroCacheKey *string
 }
 
 var (
@@ -147,6 +150,26 @@ func WithAccountSwitchCount(ctx context.Context, value int, bridgeOldKeys bool) 
 	}, func(base context.Context) context.Context {
 		return context.WithValue(base, ctxkey.AccountSwitchCount, value)
 	})
+}
+
+// WithKiroCacheKey 挂载 Kiro 会话缓存 key；空 key 不挂载，保持无缓存拆分的行为。
+func WithKiroCacheKey(ctx context.Context, key string) context.Context {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return ctx
+	}
+	return updateRequestMetadata(ctx, false, func(md *RequestMetadata) {
+		v := key
+		md.KiroCacheKey = &v
+	}, nil)
+}
+
+// KiroCacheKeyFromContext 读取 WithKiroCacheKey 挂载的 Kiro 会话缓存 key。
+func KiroCacheKeyFromContext(ctx context.Context) (string, bool) {
+	if md := metadataFromContext(ctx); md != nil && md.KiroCacheKey != nil && *md.KiroCacheKey != "" {
+		return *md.KiroCacheKey, true
+	}
+	return "", false
 }
 
 func IsMaxTokensOneHaikuRequestFromContext(ctx context.Context) (bool, bool) {

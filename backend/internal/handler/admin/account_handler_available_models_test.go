@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -24,6 +25,18 @@ type availableModelsAdminService struct {
 	account service.Account
 }
 
+type availableModelsKiroLiveService struct {
+	calls   int
+	account *service.Account
+	models  []kiro.Model
+	err     error
+}
+
+func (s *availableModelsKiroLiveService) FetchAvailableModelsForAccount(_ context.Context, account *service.Account) ([]kiro.Model, error) {
+	s.calls++
+	s.account = account
+	return s.models, s.err
+}
 
 func (s *availableModelsAdminService) GetAccount(_ context.Context, id int64) (*service.Account, error) {
 	if s.account.ID == id {
@@ -33,11 +46,15 @@ func (s *availableModelsAdminService) GetAccount(_ context.Context, id int64) (*
 	return s.stubAdminService.GetAccount(context.Background(), id)
 }
 
-func setupAvailableModelsRouter(adminSvc service.AdminService) *gin.Engine {
+func setupAvailableModelsRouter(adminSvc service.AdminService, liveServices ...*availableModelsKiroLiveService) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
 	handler := NewAccountHandler(adminSvc, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	if len(liveServices) > 0 {
+		handler.SetKiroModelService(liveServices[0])
+	}
 	router.GET("/api/v1/admin/accounts/:id/models", handler.GetAvailableModels)
+	router.GET("/api/v1/admin/accounts/kiro/default-model-mapping", handler.GetKiroDefaultModelMapping)
 	return router
 }
 
@@ -279,10 +296,336 @@ func TestAccountHandlerGetAvailableModels_OpenAIOAuthUsesExplicitModelMapping(t 
 	}
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
 	require.Len(t, resp.Data, 1)
-	require.Equal(t, "gpt-5", resp.Data[0].ID)
+	require.Equal(t, "gpt-5.4", resp.Data[0].ID)
 }
 
-func TestAccountHandlerGetAvailableModels_OpenAIOAuthPassthroughFallsBackToDefaults(t *testing.T) {
+func TestAccountHandlerKiroOAuthAvailableModelsUsesExplicitModelMapping(t *testing.T) {
+	svc := &availableModelsAdminService{
+		stubAdminService: newStubAdminService(),
+		account: service.Account{
+			ID:       44,
+			Name:     "kiro-oauth",
+			Platform: service.PlatformKiro,
+			Type:     service.AccountTypeOAuth,
+			Status:   service.StatusActive,
+			Credentials: map[string]any{
+				"model_mapping": map[string]any{
+					"claude-sonnet-4.6": "claude-sonnet-4.6",
+					"claude-opus-4.6":   "claude-opus-4.6",
+					"claude-haiku-4.5":  "claude-haiku-4.5",
+				},
+			},
+		},
+	}
+	router := setupAvailableModelsRouter(svc)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/accounts/44/models", nil)
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var resp struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, []string{
+		"claude-haiku-4.5",
+		"claude-opus-4.6",
+		"claude-sonnet-4.6",
+	}, collectAvailableModelIDs(resp.Data))
+}
+
+func TestAccountHandlerKiroAPIKeyAvailableModelsUsesExplicitModelMapping(t *testing.T) {
+	svc := &availableModelsAdminService{
+		stubAdminService: newStubAdminService(),
+		account: service.Account{
+			ID:       45,
+			Name:     "kiro-apikey",
+			Platform: service.PlatformKiro,
+			Type:     service.AccountTypeAPIKey,
+			Status:   service.StatusActive,
+			Credentials: map[string]any{
+				"model_mapping": map[string]any{
+					"custom-kiro-model": "claude-sonnet-4.6",
+				},
+			},
+		},
+	}
+	router := setupAvailableModelsRouter(svc)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/accounts/45/models", nil)
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var resp struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, []string{"custom-kiro-model"}, collectAvailableModelIDs(resp.Data))
+}
+
+func TestAccountHandlerKiroOAuthAvailableModelsFallsBackToDefaultModels(t *testing.T) {
+	svc := &availableModelsAdminService{
+		stubAdminService: newStubAdminService(),
+		account: service.Account{
+			ID:          46,
+			Name:        "kiro-oauth-defaults",
+			Platform:    service.PlatformKiro,
+			Type:        service.AccountTypeOAuth,
+			Status:      service.StatusActive,
+			Credentials: map[string]any{},
+		},
+	}
+	router := setupAvailableModelsRouter(svc)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/accounts/46/models", nil)
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var resp struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, expectedKiroDefaultModelIDs(), collectAvailableModelIDs(resp.Data))
+}
+
+func TestAccountHandlerKiroFreeAvailableModelsUsesLatestFreeModelList(t *testing.T) {
+	svc := &availableModelsAdminService{
+		stubAdminService: newStubAdminService(),
+		account: service.Account{
+			ID:          47,
+			Name:        "kiro-free-defaults",
+			Platform:    service.PlatformKiro,
+			Type:        service.AccountTypeOAuth,
+			Status:      service.StatusActive,
+			Credentials: map[string]any{},
+			Extra: map[string]any{
+				"kiro_subscription_title": "KIRO FREE",
+			},
+		},
+	}
+	router := setupAvailableModelsRouter(svc)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/accounts/47/models", nil)
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var resp struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, expectedKiroFreeModelIDs(), collectAvailableModelIDs(resp.Data))
+}
+
+func TestAccountHandlerGetAvailableModels_KiroDefaultDoesNotFetchLive(t *testing.T) {
+	svc := &availableModelsAdminService{
+		stubAdminService: newStubAdminService(),
+		account: service.Account{
+			ID:          49,
+			Name:        "kiro-default-no-live",
+			Platform:    service.PlatformKiro,
+			Type:        service.AccountTypeOAuth,
+			Status:      service.StatusActive,
+			Credentials: map[string]any{},
+		},
+	}
+	live := &availableModelsKiroLiveService{models: []kiro.Model{{ID: "live-only", Object: "model", OwnedBy: "kiro"}}}
+	router := setupAvailableModelsRouter(svc, live)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/accounts/49/models", nil)
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Zero(t, live.calls)
+
+	var resp struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, expectedKiroDefaultModelIDs(), collectAvailableModelIDs(resp.Data))
+}
+
+func TestAccountHandlerGetAvailableModels_KiroRefreshUsesLiveModels(t *testing.T) {
+	svc := &availableModelsAdminService{
+		stubAdminService: newStubAdminService(),
+		account: service.Account{
+			ID:          50,
+			Name:        "kiro-refresh-live",
+			Platform:    service.PlatformKiro,
+			Type:        service.AccountTypeOAuth,
+			Status:      service.StatusActive,
+			Credentials: map[string]any{},
+		},
+	}
+	live := &availableModelsKiroLiveService{models: []kiro.Model{{ID: "claude-sonnet-4.6", Object: "model", OwnedBy: "kiro"}}}
+	router := setupAvailableModelsRouter(svc, live)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/accounts/50/models?refresh=true", nil)
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, 1, live.calls)
+	require.NotNil(t, live.account)
+	require.Equal(t, int64(50), live.account.ID)
+
+	var resp struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, []string{"claude-sonnet-4.6"}, collectAvailableModelIDs(resp.Data))
+}
+
+func TestAccountHandlerGetAvailableModels_KiroRefreshReturnsLiveError(t *testing.T) {
+	svc := &availableModelsAdminService{
+		stubAdminService: newStubAdminService(),
+		account: service.Account{
+			ID:          51,
+			Name:        "kiro-refresh-error",
+			Platform:    service.PlatformKiro,
+			Type:        service.AccountTypeOAuth,
+			Status:      service.StatusActive,
+			Credentials: map[string]any{},
+		},
+	}
+	live := &availableModelsKiroLiveService{err: errors.New("kiro live fetch failed")}
+	router := setupAvailableModelsRouter(svc, live)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/accounts/51/models?refresh=true", nil)
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, 1, live.calls)
+	require.NotEqual(t, http.StatusOK, rec.Code)
+	require.Contains(t, rec.Body.String(), "kiro live fetch failed")
+}
+
+func TestAccountHandlerKiroAPIKeyAvailableModelsFallsBackToDefaultModels(t *testing.T) {
+	svc := &availableModelsAdminService{
+		stubAdminService: newStubAdminService(),
+		account: service.Account{
+			ID:          47,
+			Name:        "kiro-apikey-defaults",
+			Platform:    service.PlatformKiro,
+			Type:        service.AccountTypeAPIKey,
+			Status:      service.StatusActive,
+			Credentials: map[string]any{},
+		},
+	}
+	router := setupAvailableModelsRouter(svc)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/accounts/47/models", nil)
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var resp struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, expectedKiroDefaultModelIDs(), collectAvailableModelIDs(resp.Data))
+}
+
+func TestAccountHandlerGetKiroDefaultModelMapping(t *testing.T) {
+	router := setupAvailableModelsRouter(newStubAdminService())
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/accounts/kiro/default-model-mapping", nil)
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var resp struct {
+		Data map[string]string `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	want := make(map[string]string)
+	for _, id := range (*service.SettingService)(nil).KiroModelIDsForAccount(context.Background(), nil) {
+		want[id] = id
+	}
+	require.Equal(t, want, resp.Data)
+}
+
+func TestAccountHandlerGetKiroDefaultModelMappingUsesConfiguredCatalog(t *testing.T) {
+	settings := service.NewSettingService(newSettingHandlerRepoStub(map[string]string{
+		service.SettingKeyKiroPaidModelIDs: `["claude-sonnet-5.5"]`,
+		service.SettingKeyKiroFreeModelIDs: `["auto"]`,
+	}), nil)
+	handler := &AccountHandler{settingService: settings}
+	writer := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(writer)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/admin/accounts/kiro/default-model-mapping", nil)
+	handler.GetKiroDefaultModelMapping(c)
+	require.Equal(t, http.StatusOK, writer.Code)
+	var resp struct {
+		Data map[string]string `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(writer.Body.Bytes(), &resp))
+	require.Equal(t, map[string]string{"claude-sonnet-5.5": "claude-sonnet-5.5", "auto": "auto"}, resp.Data)
+}
+
+func TestAccountHandlerGetKiroDefaultModelMappingReturnsCopy(t *testing.T) {
+	mapping := kiroDefaultModelMappingResponse(context.Background(), nil)
+	mapping["mutated-model"] = "polluted-upstream"
+
+	fresh := kiroDefaultModelMappingResponse(context.Background(), nil)
+	require.NotContains(t, fresh, "mutated-model")
+	require.Equal(t, len(fresh)+1, len(mapping))
+}
+
+func TestAccountHandlerGetAvailableModels_OpenAIAPIKeyFallsBackToDefaultModels(t *testing.T) {
+	svc := &availableModelsAdminService{
+		stubAdminService: newStubAdminService(),
+		account: service.Account{
+			ID:          48,
+			Name:        "openai-apikey-defaults",
+			Platform:    service.PlatformOpenAI,
+			Type:        service.AccountTypeAPIKey,
+			Status:      service.StatusActive,
+			Credentials: map[string]any{},
+		},
+	}
+	router := setupAvailableModelsRouter(svc)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/accounts/48/models", nil)
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var resp struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Equal(t, openai.DefaultModelIDs(), collectAvailableModelIDs(resp.Data))
+}
+
+func TestAccountHandlerGetAvailableModels_OpenAIOAuthPassthroughExplicitMappingWins(t *testing.T) {
 	svc := &availableModelsAdminService{
 		stubAdminService: newStubAdminService(),
 		account: service.Account{
@@ -353,6 +696,15 @@ func TestAccountHandlerGetAvailableModels_OpenAIAPIKeyDefaultsToConcreteGPT56Sol
 func collectAvailableModelIDs(models []struct {
 	ID string `json:"id"`
 }) []string {
+	ids := make([]string, 0, len(models))
+	for _, model := range models {
+		ids = append(ids, model.ID)
+	}
+	return ids
+}
+
+func expectedKiroDefaultModelIDs() []string {
+	models := kiro.DefaultModels()
 	ids := make([]string, 0, len(models))
 	for _, model := range models {
 		ids = append(ids, model.ID)
@@ -709,5 +1061,19 @@ func TestAccountHandlerGetAvailableModels_TypeSafeOnlyReturnsJev(t *testing.T) {
 		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
 		require.Len(t, resp.Data, 1)
 		require.Equal(t, "jev-latest", resp.Data[0].ID)
+	}
+}
+
+func expectedKiroFreeModelIDs() []string {
+	return []string{
+		"auto",
+		"claude-sonnet-4.5",
+		"claude-sonnet-4",
+		"claude-haiku-4.5",
+		"deepseek-3.2",
+		"minimax-m2.5",
+		"minimax-m2.1",
+		"glm-5",
+		"qwen3-coder-next",
 	}
 }

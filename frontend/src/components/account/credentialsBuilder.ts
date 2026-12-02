@@ -755,8 +755,7 @@ export function applyHeaderOverride(
     credentials[HEADER_OVERRIDE_ENABLED_CREDENTIAL_KEY] = true
     credentials[HEADER_OVERRIDES_CREDENTIAL_KEY] = buildHeaderOverridesObject(rows)
   } else if (mode === 'edit') {
-    delete credentials[HEADER_OVERRIDE_ENABLED_CREDENTIAL_KEY]
-    delete credentials[HEADER_OVERRIDES_CREDENTIAL_KEY]
+    clearHeaderOverride(credentials)
   }
 }
 

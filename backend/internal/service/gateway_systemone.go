@@ -187,10 +187,12 @@ func (s *GatewayService) handleSystemOneErrorResponse(ctx context.Context, c *gi
 	event.Kind = "failover"
 	appendOpsUpstreamError(c, event)
 	failoverErr := &UpstreamFailoverError{
-		StatusCode:             resp.StatusCode,
-		ResponseBody:           respBody,
-		ResponseHeaders:        resp.Header.Clone(),
-		RetryableOnSameAccount: !shouldDisable && account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode),
+		Origin:                  GatewayFailureOriginUpstream,
+		StatusCode:              resp.StatusCode,
+		ResponseBody:            respBody,
+		HideResponseBodyInError: true,
+		ResponseHeaders:         resp.Header.Clone(),
+		RetryableOnSameAccount:  !shouldDisable && ShouldRetryFailoverOnSameAccount(account, resp.StatusCode),
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
 		failoverErr.Stage = GatewayFailureStageAccountAuth

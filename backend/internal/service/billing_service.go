@@ -1693,6 +1693,7 @@ type CostInput struct {
 	RequestCount              int     // 按次计费时使用
 	UsageUnits                float64 // 音频等连续计量单位（分钟/小时/百万字符）
 	SizeTier                  string  // 按次/图片模式的层级标签（"1K","2K","4K","HD" 等）
+	UpstreamUsageQuantity     float64 // credit 模式的上游用量
 	RateMultiplier            float64
 	PricingAt                 time.Time             // 渠道分时定价使用的计费时刻
 	ServiceTier               string                // "priority","flex","" 等
@@ -1707,24 +1708,23 @@ type CostInput struct {
 // CalculateCostUnified 统一计费入口，支持三种计费模式。
 // 使用 ModelPricingResolver 解析定价，然后根据 BillingMode 分发计算。
 func (s *BillingService) CalculateCostUnified(input CostInput) (*CostBreakdown, error) {
-	if input.Resolver == nil {
-		// 无 Resolver，回退到旧路径
-		applyLongContextBilling := true
-		if input.LongContextBillingEnabled != nil {
-			applyLongContextBilling = *input.LongContextBillingEnabled
-		}
-		pricing, err := s.getModelPricingAt(input.Model, input.PricingAt)
-		if err != nil {
-			return nil, err
-		}
-		breakdown := s.computeTokenBreakdown(pricing, input.Tokens, input.RateMultiplier, input.ServiceTier, applyLongContextBilling && !input.DisableModelLongContextPricing)
-		applyCostBreakdownMultiplier(breakdown, reasoningEffortBillingMultiplier(input.ReasoningEffort, pricing.ReasoningEffortMultipliers))
-		return breakdown, nil
-	}
-
-	// 优先使用预解析结果，避免重复 Resolve 调用
+	// 优先使用预解析结果，避免重复 Resolve 调用。
 	resolved := input.Resolved
 	if resolved == nil {
+		if input.Resolver == nil {
+			// 未提供预解析结果或 Resolver 时，回退到旧路径。
+			applyLongContextBilling := true
+			if input.LongContextBillingEnabled != nil {
+				applyLongContextBilling = *input.LongContextBillingEnabled
+			}
+			pricing, err := s.getModelPricingAt(input.Model, input.PricingAt)
+			if err != nil {
+				return nil, err
+			}
+			breakdown := s.computeTokenBreakdown(pricing, input.Tokens, input.RateMultiplier, input.ServiceTier, applyLongContextBilling && !input.DisableModelLongContextPricing)
+			applyCostBreakdownMultiplier(breakdown, reasoningEffortBillingMultiplier(input.ReasoningEffort, pricing.ReasoningEffortMultipliers))
+			return breakdown, nil
+		}
 		resolved = input.Resolver.Resolve(input.Ctx, PricingInput{
 			Model:   input.Model,
 			GroupID: input.GroupID,
@@ -2027,6 +2027,25 @@ func normalizeCacheCreationBreakdown(tokens UsageTokens) (int, int) {
 }
 
 // calculatePerRequestCost 按次/图片计费
+func (s *BillingService) calculateCreditCost(resolved *ResolvedPricing, input CostInput) (*CostBreakdown, error) {
+	return creditCostBreakdown(input.UpstreamUsageQuantity, resolved.CreditUSDPerUnit, input.RateMultiplier), nil
+}
+
+func creditCostBreakdown(quantity float64, usdPerUnit float64, rateMultiplier float64) *CostBreakdown {
+	if quantity < 0 {
+		quantity = 0
+	}
+	if rateMultiplier < 0 {
+		rateMultiplier = 0
+	}
+	totalCost := quantity * usdPerUnit
+	return &CostBreakdown{
+		TotalCost:   totalCost,
+		ActualCost:  totalCost * rateMultiplier,
+		BillingMode: string(BillingModeCredit),
+	}
+}
+
 func (s *BillingService) calculatePerRequestCost(resolved *ResolvedPricing, input CostInput) (*CostBreakdown, error) {
 	units := input.UsageUnits
 	if units <= 0 {

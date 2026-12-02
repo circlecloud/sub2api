@@ -179,6 +179,37 @@ func (a *Account) SupportsOpenAIEndpointCapability(capability OpenAIEndpointCapa
 			return false
 		}
 	}
+	if !a.IsOpenAI() {
+		// Compatible providers retain the upstream text capability contract.
+		switch capability {
+		case OpenAIEndpointCapabilityChatCompletions:
+		case OpenAIEndpointCapabilityResponses:
+			if a.Type == AccountTypeAPIKey && !openai_compat.ShouldUseResponsesAPI(a.Extra) {
+				return false
+			}
+			capability = OpenAIEndpointCapabilityChatCompletions
+		case OpenAIEndpointCapabilityAlphaSearch:
+			if a.Type != AccountTypeOAuth && a.Type != AccountTypeAPIKey {
+				return false
+			}
+		case OpenAIEndpointCapabilityEmbeddings:
+			if a.Type != AccountTypeAPIKey {
+				return false
+			}
+		case OpenAIEndpointCapabilityResponsesNative, OpenAIEndpointCapabilityMessages,
+			OpenAIEndpointCapabilityResponsesCompact, OpenAIEndpointCapabilityResponsesWebSocket:
+			// Local text adapters use the existing text-generation capability contract.
+			configured, found := a.openAIEndpointCapabilitySet()
+			return !found || configured[string(capability)] || configured[string(OpenAIEndpointCapabilityChatCompletions)]
+		default:
+			return false
+		}
+		configured, found := a.openAIEndpointCapabilitySet()
+		if !found {
+			return true
+		}
+		return configured[string(capability)] || (capability == OpenAIEndpointCapabilityAlphaSearch && configured[string(OpenAIEndpointCapabilityChatCompletions)])
+	}
 	if capability == OpenAIEndpointCapabilityAlphaSearch && !IsOpenAIChatGPTCodexAccount(a) && a.Type != AccountTypeAPIKey {
 		return false
 	}

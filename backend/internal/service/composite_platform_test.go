@@ -229,11 +229,31 @@ func TestDetectModelPlatform(t *testing.T) {
 	}
 }
 
+func TestConcretePlatformOrder(t *testing.T) {
+	require.Equal(t, []string{
+		PlatformAnthropic,
+		PlatformGemini,
+		PlatformOpenAI,
+		PlatformKiro,
+		PlatformAntigravity,
+		PlatformGrok,
+		PlatformKimi,
+		PlatformZhipu,
+		PlatformDeepseek,
+		PlatformMiniMax,
+		PlatformOpenCodeGo,
+		PlatformTypeSafe,
+		PlatformCommandCode,
+		PlatformCline,
+	}, ConcretePlatformOrder())
+}
+
 func TestQuotaPlatformCompositeUsesResolvedOrForceOnly(t *testing.T) {
 	apiKey := &APIKey{Group: &Group{Platform: PlatformComposite}}
 
 	require.Equal(t, "", QuotaPlatform(context.Background(), apiKey))
 	require.Equal(t, PlatformGemini, QuotaPlatform(WithResolvedTargetPlatform(context.Background(), PlatformGemini), apiKey))
+	require.Equal(t, PlatformKiro, QuotaPlatform(WithResolvedTargetPlatform(context.Background(), PlatformKiro), apiKey))
 	require.Equal(t, PlatformAntigravity, QuotaPlatform(context.WithValue(context.Background(), ctxkey.ForcePlatform, PlatformAntigravity), apiKey))
 
 	ctx := WithResolvedTargetPlatform(context.Background(), PlatformAnthropic)
@@ -241,7 +261,29 @@ func TestQuotaPlatformCompositeUsesResolvedOrForceOnly(t *testing.T) {
 	require.Equal(t, PlatformAntigravity, QuotaPlatform(ctx, apiKey))
 }
 
-func TestCompositeGroupSchedulerHasAllCanonicalPlatformBuckets(t *testing.T) {
+func TestBulkAccountEventRebuildPlatformsScopesKiroToItsOwnBucket(t *testing.T) {
+	platforms, ok := bulkAccountEventRebuildPlatforms(PlatformKiro)
+
+	require.True(t, ok)
+	require.Equal(t, []string{PlatformKiro}, platforms)
+}
+
+func TestBulkAccountEventRebuildPlatformsUsesRegisteredPlatforms(t *testing.T) {
+	for _, platform := range ConcretePlatformOrder() {
+		platforms, ok := bulkAccountEventRebuildPlatforms(platform)
+		require.True(t, ok, platform)
+		if platform == PlatformAntigravity {
+			require.Equal(t, []string{PlatformAntigravity, PlatformAnthropic, PlatformGemini}, platforms)
+		} else {
+			require.Equal(t, []string{platform}, platforms)
+		}
+	}
+	platforms, ok := bulkAccountEventRebuildPlatforms("unknown")
+	require.False(t, ok)
+	require.Nil(t, platforms)
+}
+
+func TestSchedulerCanonicalBucketsIncludeAllSchedulablePlatforms(t *testing.T) {
 	seen := make(map[string]struct{})
 	for _, bucket := range schedulerCanonicalBuckets(99) {
 		seen[bucket.Platform] = struct{}{}
@@ -251,7 +293,7 @@ func TestCompositeGroupSchedulerHasAllCanonicalPlatformBuckets(t *testing.T) {
 		platforms = append(platforms, platform)
 	}
 	require.ElementsMatch(t,
-		[]string{PlatformAnthropic, PlatformGemini, PlatformOpenAI, PlatformAntigravity, PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepseek, PlatformMiniMax, PlatformOpenCodeGo, PlatformTypeSafe, PlatformCommandCode, PlatformCline},
+		[]string{PlatformAnthropic, PlatformGemini, PlatformOpenAI, PlatformKiro, PlatformAntigravity, PlatformGrok, PlatformKimi, PlatformZhipu, PlatformDeepseek, PlatformMiniMax, PlatformOpenCodeGo, PlatformTypeSafe, PlatformCommandCode, PlatformCline},
 		platforms,
 	)
 }

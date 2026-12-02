@@ -1879,6 +1879,38 @@ func TestAnthropicEventToResponses_CacheTokensFromMessageDelta(t *testing.T) {
 	assert.Equal(t, 11, completed.Response.Usage.InputTokensDetails.CachedTokens)
 }
 
+func TestAnthropicEventToResponses_ReasoningTokensInCompletedUsage(t *testing.T) {
+	for _, reasoningTokens := range []int{0, 5} {
+		state := NewAnthropicEventToResponsesState()
+		state.ReasoningTokens = reasoningTokens
+
+		AnthropicEventToResponsesEvents(&AnthropicStreamEvent{
+			Type:    "message_start",
+			Message: &AnthropicResponse{ID: "msg_reasoning", Model: "claude-sonnet-4-5-20250929"},
+		}, state)
+		AnthropicEventToResponsesEvents(&AnthropicStreamEvent{
+			Type:  "message_delta",
+			Usage: &AnthropicUsage{OutputTokens: 8},
+		}, state)
+		events := AnthropicEventToResponsesEvents(&AnthropicStreamEvent{Type: "message_stop"}, state)
+
+		var completed *ResponsesStreamEvent
+		for i := range events {
+			if events[i].Type == "response.completed" {
+				completed = &events[i]
+			}
+		}
+		require.NotNil(t, completed)
+		require.NotNil(t, completed.Response.Usage)
+		if reasoningTokens == 0 {
+			assert.Nil(t, completed.Response.Usage.OutputTokensDetails)
+			continue
+		}
+		require.NotNil(t, completed.Response.Usage.OutputTokensDetails)
+		assert.Equal(t, reasoningTokens, completed.Response.Usage.OutputTokensDetails.ReasoningTokens)
+	}
+}
+
 func TestOpus55ResponsesAdaptiveThinkingAndToolChoice(t *testing.T) {
 	for _, effort := range []string{"", "low", "medium", "high", "xhigh", "max"} {
 		req := &ResponsesRequest{Model: "claude-opus-5-5", Input: json.RawMessage(`"hello"`), Reasoning: &ResponsesReasoning{Effort: effort}}

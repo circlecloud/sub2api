@@ -10,6 +10,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/kiro"
 	openaipkg "github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 )
@@ -74,6 +75,14 @@ func AccountAvailableModelDescriptors(ctx context.Context, settingService *Setti
 	if account.Platform == PlatformAntigravity {
 	}
 
+	if account.Platform == PlatformKiro {
+		if explicitMapping := accountExplicitModelMapping(account); len(explicitMapping) > 0 {
+			items := availableModelDescriptorsFromMapping(explicitMapping, availableModelDescriptorsFromKiro(kiro.DefaultModels()))
+			return filterKiroAvailableModelDescriptors(ctx, settingService, account, items)
+		}
+		return availableModelDescriptorsFromKiroModelIDs(kiroModelIDsForAccount(ctx, settingService, account))
+	}
+
 	if account.Platform == PlatformGrok {
 		defaults := availableModelDescriptorsFromXAI(xai.DefaultModels())
 		if mapping := accountExplicitModelMapping(account); len(mapping) > 0 {
@@ -113,6 +122,9 @@ func AccountAvailableModelsSignature(account *Account) string {
 		return ""
 	}
 	if account.Platform == PlatformAntigravity {
+	}
+	if account.Platform == PlatformKiro {
+		return PlatformKiro + "|subscription=" + stableKiroSubscriptionSignature(account) + "|mapping=" + stableAccountModelMappingSignature(account.GetModelMapping())
 	}
 	if account.IsOpenAIFireFly() {
 		return PlatformOpenAI + "|firefly"
@@ -306,6 +318,27 @@ func availableModelDescriptorsFromAntigravity(models []antigravity.ClaudeModel) 
 	return items
 }
 
+func KiroAvailableModelDescriptorsFromModels(ctx context.Context, settingService *SettingService, account *Account, models []kiro.Model) []AvailableModelDescriptor {
+	items := availableModelDescriptorsFromKiro(models)
+	return filterKiroAvailableModelDescriptors(ctx, settingService, account, items)
+}
+
+func KiroConfiguredModelDescriptorsForAccount(ctx context.Context, settingService *SettingService, account *Account) []AvailableModelDescriptor {
+	return availableModelDescriptorsFromKiroModelIDs(kiroModelIDsForAccount(ctx, settingService, account))
+}
+
+func availableModelDescriptorsFromKiro(models []kiro.Model) []AvailableModelDescriptor {
+	items := make([]AvailableModelDescriptor, 0, len(models))
+	for _, model := range models {
+		items = append(items, AvailableModelDescriptor{
+			ID:          strings.TrimSpace(model.ID),
+			Type:        normalizedAvailableModelType(model.Object),
+			DisplayName: strings.TrimSpace(model.ID),
+		})
+	}
+	return items
+}
+
 func availableModelDescriptorsFromXAI(models []xai.Model) []AvailableModelDescriptor {
 	items := make([]AvailableModelDescriptor, 0, len(models))
 	for _, model := range models {
@@ -316,6 +349,14 @@ func availableModelDescriptorsFromXAI(models []xai.Model) []AvailableModelDescri
 		})
 	}
 	return items
+}
+
+func availableModelDescriptorsFromKiroModelIDs(ids []string) []AvailableModelDescriptor {
+	models := make([]kiro.Model, 0, len(ids))
+	for _, id := range ids {
+		models = append(models, kiro.Model{ID: id, Object: "model", OwnedBy: "kiro"})
+	}
+	return availableModelDescriptorsFromKiro(models)
 }
 
 func availableModelDescriptorsFromMapping(mapping map[string]string, defaults []AvailableModelDescriptor) []AvailableModelDescriptor {
@@ -361,11 +402,45 @@ func genericAvailableModelDescriptor(id string) AvailableModelDescriptor {
 	return AvailableModelDescriptor{ID: id, Type: "model", DisplayName: id}
 }
 
+func filterKiroAvailableModelDescriptors(ctx context.Context, settingService *SettingService, account *Account, items []AvailableModelDescriptor) []AvailableModelDescriptor {
+	if account == nil || account.Platform != PlatformKiro || len(items) == 0 {
+		return items
+	}
+	if settingService == nil {
+		settingService = (*SettingService)(nil)
+	}
+	filtered := make([]AvailableModelDescriptor, 0, len(items))
+	for _, item := range items {
+		if _, supported := settingService.KiroResolveSupportedModel(ctx, account, item.ID); supported {
+			filtered = append(filtered, item)
+		}
+	}
+	return filtered
+}
+
+func kiroModelIDsForAccount(ctx context.Context, settingService *SettingService, account *Account) []string {
+	if settingService == nil {
+		settingService = (*SettingService)(nil)
+	}
+	return settingService.KiroModelIDsForAccount(ctx, account)
+}
+
 func accountExplicitModelMapping(account *Account) map[string]string {
 	if account == nil || account.Credentials == nil {
 		return nil
 	}
 	return stringMappingFromRaw(account.Credentials["model_mapping"])
+}
+
+func stableKiroSubscriptionSignature(account *Account) string {
+	if account == nil {
+		return "unknown"
+	}
+	title := strings.ToLower(strings.TrimSpace(account.GetExtraString("kiro_subscription_title")))
+	if title == "" {
+		return "unknown"
+	}
+	return title
 }
 
 func openAIModelListTierSignature(account *Account) string {
@@ -405,6 +480,14 @@ func preferredAvailableModelLabel(label, fallback string) string {
 		return label
 	}
 	return strings.TrimSpace(fallback)
+}
+
+// DefaultKiroRouteModelIDs returns subscription defaults for callers without a
+// setting service. Account catalogs use KiroModelIDsForAccount with live settings.
+func DefaultKiroRouteModelIDs() []string {
+	ids := (*SettingService)(nil).KiroModelIDsForAccount(context.Background(), nil)
+	sort.Strings(ids)
+	return ids
 }
 
 func modelsAvailabilitySetCacheKey(groupID *int64, platform string) string {

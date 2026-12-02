@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -215,11 +216,19 @@ func TestForwardSystemOneErrorPolicy(t *testing.T) {
 			}
 			var failoverErr *UpstreamFailoverError
 			require.ErrorAs(t, err, &failoverErr)
+			require.Equal(t, status, failoverErr.StatusCode)
+			require.Equal(t, "private upstream body ts-secret", string(failoverErr.ResponseBody))
+			require.True(t, failoverErr.HideResponseBodyInError)
 			require.True(t, failoverErr.ShouldRetryNextAccount())
 			if status == http.StatusUnauthorized {
 				require.Equal(t, GatewayFailureStageAccountAuth, failoverErr.Stage)
 				require.Equal(t, GatewayFailureScopeAccount, failoverErr.Scope)
 				require.Equal(t, TypeSafeCredentialRejectedReason, failoverErr.Reason)
+				require.Equal(t, "credential failure: typesafe_api_key_rejected (failover)", err.Error())
+			} else {
+				require.Equal(t, fmt.Sprintf("upstream error: %d (failover)", status), err.Error())
+				legacyErr := &UpstreamFailoverError{StatusCode: status, ResponseBody: failoverErr.ResponseBody}
+				require.Equal(t, fmt.Sprintf("upstream error: %d (failover): private upstream body ts-secret", status), legacyErr.Error())
 			}
 		})
 	}

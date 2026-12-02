@@ -84,12 +84,15 @@
       <!-- Platform Selection - Segmented Control Style -->
       <div>
         <label class="input-label">{{ t('admin.accounts.platform') }}</label>
-        <div class="mt-2 flex min-w-0 max-w-full flex-nowrap overflow-x-auto rounded-lg bg-gray-100 p-1 dark:bg-dark-700 max-sm:[&>button]:flex-none [&>button]:whitespace-nowrap" data-tour="account-form-platform">
+        <div
+          class="mt-2 grid grid-cols-2 gap-1 rounded-lg bg-gray-100 p-1 dark:bg-dark-700 sm:grid-cols-4 lg:flex lg:flex-wrap lg:[&>button]:flex-auto"
+          data-tour="account-form-platform"
+        >
           <button
             type="button"
             @click="form.platform = 'anthropic'"
             :class="[
-              'flex min-w-[7.5rem] flex-none items-center justify-center gap-2 rounded-md px-4 py-2.5 text-sm font-medium transition-all sm:flex-1',
+              'flex min-h-11 min-w-0 items-center justify-center gap-2 rounded-md px-3 py-2.5 text-sm font-medium transition-all',
               form.platform === 'anthropic'
                 ? 'bg-white text-orange-600 shadow-sm dark:bg-dark-600 dark:text-orange-400'
                 : 'text-gray-600 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-200'
@@ -102,7 +105,7 @@
             type="button"
             @click="form.platform = 'openai'"
             :class="[
-              'flex min-w-[7.5rem] flex-none items-center justify-center gap-2 rounded-md px-4 py-2.5 text-sm font-medium transition-all sm:flex-1',
+              'flex min-h-11 min-w-0 items-center justify-center gap-2 rounded-md px-3 py-2.5 text-sm font-medium transition-all',
               form.platform === 'openai'
                 ? 'bg-white text-emerald-600 shadow-sm dark:bg-dark-600 dark:text-emerald-400'
                 : 'text-gray-600 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-200'
@@ -127,7 +130,7 @@
             type="button"
             @click="form.platform = 'gemini'"
             :class="[
-              'flex min-w-[7.5rem] flex-none items-center justify-center gap-2 rounded-md px-4 py-2.5 text-sm font-medium transition-all sm:flex-1',
+              'flex min-h-11 min-w-0 items-center justify-center gap-2 rounded-md px-3 py-2.5 text-sm font-medium transition-all',
               form.platform === 'gemini'
                 ? 'bg-white text-blue-600 shadow-sm dark:bg-dark-600 dark:text-blue-400'
                 : 'text-gray-600 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-200'
@@ -150,9 +153,23 @@
           </button>
           <button
             type="button"
+            data-testid="kiro-platform-option"
+            @click="form.platform = 'kiro'"
+            :class="[
+              'flex min-h-11 min-w-0 items-center justify-center gap-2 rounded-md px-3 py-2.5 text-sm font-medium transition-all',
+              form.platform === 'kiro'
+                ? 'bg-white text-purple-600 shadow-sm dark:bg-dark-600 dark:text-purple-400'
+                : 'text-gray-600 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-200'
+            ]"
+          >
+            <Icon name="sparkles" size="sm" />
+            Kiro
+          </button>
+          <button
+            type="button"
             @click="form.platform = 'antigravity'"
             :class="[
-              'flex min-w-[7.5rem] flex-none items-center justify-center gap-2 rounded-md px-4 py-2.5 text-sm font-medium transition-all sm:flex-1',
+              'flex min-h-11 min-w-0 items-center justify-center gap-2 rounded-md px-3 py-2.5 text-sm font-medium transition-all',
               form.platform === 'antigravity'
                 ? 'bg-white text-purple-600 shadow-sm dark:bg-dark-600 dark:text-purple-400'
                 : 'text-gray-600 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-200'
@@ -165,7 +182,7 @@
             type="button"
             @click="form.platform = 'grok'"
             :class="[
-              'flex flex-1 items-center justify-center gap-2 rounded-md px-4 py-2.5 text-sm font-medium transition-all',
+              'flex min-h-11 min-w-0 items-center justify-center gap-2 rounded-md px-3 py-2.5 text-sm font-medium transition-all',
               form.platform === 'grok'
                 ? 'bg-white text-zinc-900 shadow-sm dark:bg-dark-600 dark:text-zinc-100'
                 : 'text-gray-600 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-200'
@@ -178,7 +195,7 @@
             type="button"
             @click="selectTypeSafePlatform()"
             :class="[
-              'flex flex-1 items-center justify-center gap-2 rounded-md px-4 py-2.5 text-sm font-medium transition-all',
+              'flex min-h-11 min-w-0 items-center justify-center gap-2 rounded-md px-3 py-2.5 text-sm font-medium transition-all',
               form.platform === 'typesafe'
                 ? 'bg-white text-sky-700 shadow-sm dark:bg-dark-600 dark:text-sky-300'
                 : 'text-gray-600 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-200'
@@ -189,12 +206,15 @@
           </button>
         </div>
         <!-- 国产厂商：Kimi / Zhipu GLM / DeepSeek / MiniMax -->
-        <div class="mt-2 flex min-w-0 max-w-full flex-nowrap overflow-x-auto rounded-lg bg-gray-100 p-1 dark:bg-dark-700 max-sm:[&>button]:flex-none [&>button]:whitespace-nowrap" data-testid="platform-row-cn">
+        <div
+          class="mt-2 grid grid-cols-2 gap-1 rounded-lg bg-gray-100 p-1 dark:bg-dark-700 sm:grid-cols-4"
+          data-testid="platform-row-cn"
+        >
           <button
             type="button"
             @click="selectCNPlatform('kimi')"
             :class="[
-              'flex flex-1 items-center justify-center gap-2 rounded-md px-3 py-2.5 text-sm font-medium transition-all',
+              'flex min-h-11 min-w-0 items-center justify-center gap-2 rounded-md px-3 py-2.5 text-sm font-medium transition-all',
               form.platform === 'kimi'
                 ? 'bg-white text-pink-600 shadow-sm dark:bg-dark-600 dark:text-pink-400'
                 : 'text-gray-600 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-200'
@@ -207,7 +227,7 @@
             type="button"
             @click="selectCNPlatform('zhipu')"
             :class="[
-              'flex flex-1 items-center justify-center gap-2 rounded-md px-3 py-2.5 text-sm font-medium transition-all',
+              'flex min-h-11 min-w-0 items-center justify-center gap-2 rounded-md px-3 py-2.5 text-sm font-medium transition-all',
               form.platform === 'zhipu'
                 ? 'bg-white text-indigo-600 shadow-sm dark:bg-dark-600 dark:text-indigo-400'
                 : 'text-gray-600 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-200'
@@ -220,7 +240,7 @@
             type="button"
             @click="selectCNPlatform('deepseek')"
             :class="[
-              'flex flex-1 items-center justify-center gap-2 rounded-md px-3 py-2.5 text-sm font-medium transition-all',
+              'flex min-h-11 min-w-0 items-center justify-center gap-2 rounded-md px-3 py-2.5 text-sm font-medium transition-all',
               form.platform === 'deepseek'
                 ? 'bg-white text-teal-600 shadow-sm dark:bg-dark-600 dark:text-teal-400'
                 : 'text-gray-600 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-200'
@@ -233,7 +253,7 @@
             type="button"
             @click="selectCNPlatform('minimax')"
             :class="[
-              'flex flex-1 items-center justify-center gap-2 rounded-md px-3 py-2.5 text-sm font-medium transition-all',
+              'flex min-h-11 min-w-0 items-center justify-center gap-2 rounded-md px-3 py-2.5 text-sm font-medium transition-all',
               form.platform === 'minimax'
                 ? 'bg-white text-rose-600 shadow-sm dark:bg-dark-600 dark:text-rose-400'
                 : 'text-gray-600 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-200'
@@ -245,13 +265,16 @@
         </div>
 
         <!-- 多模型聚合平台：OpenCode 与平台清单中登记的其他多协议供应商 -->
-        <div class="mt-2 flex min-w-0 max-w-full flex-nowrap overflow-x-auto rounded-lg bg-gray-100 p-1 dark:bg-dark-700 max-sm:[&>button]:flex-none [&>button]:whitespace-nowrap" data-testid="platform-row-aggregators">
+        <div
+          class="mt-2 grid grid-cols-2 gap-1 rounded-lg bg-gray-100 p-1 dark:bg-dark-700 sm:flex sm:flex-wrap sm:[&>button]:flex-auto"
+          data-testid="platform-row-aggregators"
+        >
           <button
             type="button"
             data-testid="platform-button-opencode_go"
             @click="selectOpenCodeGoPlatform()"
             :class="[
-              'flex flex-1 items-center justify-center gap-2 rounded-md px-3 py-2.5 text-sm font-medium transition-all',
+              'flex min-h-11 min-w-0 items-center justify-center gap-2 rounded-md px-3 py-2.5 text-sm font-medium transition-all',
               form.platform === 'opencode_go'
                 ? 'bg-white text-amber-700 shadow-sm dark:bg-dark-600 dark:text-amber-300'
                 : 'text-gray-600 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-200'
@@ -268,7 +291,7 @@
             :data-testid="`platform-button-${spec.id}`"
             @click="selectGenericMultiProtocolPlatform(spec.id)"
             :class="[
-              'flex flex-1 items-center justify-center gap-2 rounded-md px-3 py-2.5 text-sm font-medium transition-all',
+              'flex min-h-11 min-w-0 items-center justify-center gap-2 rounded-md px-3 py-2.5 text-sm font-medium transition-all',
               form.platform === spec.id
                 ? 'bg-white text-primary-600 shadow-sm dark:bg-dark-600 dark:text-primary-400'
                 : 'text-gray-600 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-200'
@@ -280,10 +303,91 @@
         </div>
       </div>
 
+      <div v-if="form.platform === 'kiro'">
+        <label class="input-label">{{ t('admin.accounts.accountType') }}</label>
+        <div class="mt-2 grid grid-cols-1 gap-3 sm:grid-cols-2" data-tour="account-form-type">
+          <button
+            type="button"
+            data-testid="kiro-oauth-type-option"
+            @click="accountCategory = 'oauth-based'"
+            :class="[
+              'flex min-w-0 items-start gap-3 break-words rounded-lg border-2 p-3 text-left transition-all',
+              accountCategory === 'oauth-based'
+                ? 'border-purple-500 bg-purple-50 dark:bg-purple-900/20'
+                : 'border-gray-200 hover:border-purple-300 dark:border-dark-600 dark:hover:border-purple-700'
+            ]"
+          >
+            <div
+              :class="[
+                'flex h-8 w-8 shrink-0 items-center justify-center rounded-lg',
+                accountCategory === 'oauth-based'
+                  ? 'bg-purple-500 text-white'
+                  : 'bg-gray-100 text-gray-500 dark:bg-dark-600 dark:text-gray-400'
+              ]"
+            >
+              <Icon name="key" size="sm" />
+            </div>
+            <div class="min-w-0 flex-1">
+              <span class="block break-words text-sm font-medium text-gray-900 dark:text-white">
+                {{ t('admin.accounts.kiro.accountType.oauthTitle') }}
+              </span>
+              <span class="text-xs text-gray-500 dark:text-gray-400">
+                {{ t('admin.accounts.kiro.accountType.oauthDesc') }}
+              </span>
+            </div>
+          </button>
+          <button
+            type="button"
+            data-testid="kiro-api-key-type-option"
+            @click="accountCategory = 'apikey'"
+            :class="[
+              'flex min-w-0 items-start gap-3 break-words rounded-lg border-2 p-3 text-left transition-all',
+              accountCategory === 'apikey'
+                ? 'border-purple-500 bg-purple-50 dark:bg-purple-900/20'
+                : 'border-gray-200 hover:border-purple-300 dark:border-dark-600 dark:hover:border-purple-700'
+            ]"
+          >
+            <div
+              :class="[
+                'flex h-8 w-8 shrink-0 items-center justify-center rounded-lg',
+                accountCategory === 'apikey'
+                  ? 'bg-purple-500 text-white'
+                  : 'bg-gray-100 text-gray-500 dark:bg-dark-600 dark:text-gray-400'
+              ]"
+            >
+              <Icon name="key" size="sm" />
+            </div>
+            <div class="min-w-0 flex-1">
+              <span class="block break-words text-sm font-medium text-gray-900 dark:text-white">
+                {{ t('admin.accounts.kiro.accountType.apiKeyTitle') }}
+              </span>
+              <span class="text-xs text-gray-500 dark:text-gray-400">
+                {{ t('admin.accounts.kiro.accountType.apiKeyDesc') }}
+              </span>
+            </div>
+          </button>
+        </div>
+        <p
+          v-if="accountCategory === 'oauth-based'"
+          data-testid="kiro-oauth-next-hint"
+          class="mt-2 rounded-lg border border-purple-200 bg-purple-50 px-3 py-2 text-xs leading-relaxed text-purple-800 dark:border-purple-800/40 dark:bg-purple-900/20 dark:text-purple-200"
+        >
+          {{ t('admin.accounts.kiro.createOAuthNextHint') }}
+        </p>
+      </div>
+
+      <KiroAccountFields
+        v-if="form.platform === 'kiro' && form.type === 'apikey'"
+        v-model:credentials="form.credentials"
+        v-model:extra="form.extra"
+        :proxy-id="form.proxy_id"
+        :account-type="form.type === 'apikey' ? 'apikey' : 'oauth'"
+      />
+
       <!-- Account Type Selection (Anthropic) -->
       <div v-if="form.platform === 'anthropic'">
         <label class="input-label">{{ t('admin.accounts.accountType') }}</label>
-        <div class="mt-2 grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4" data-tour="account-form-type">
+        <div class="mt-2 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4" data-tour="account-form-type">
           <button
             type="button"
             @click="accountCategory = 'oauth-based'"
@@ -413,7 +517,7 @@
       <!-- Account Type Selection (OpenAI) -->
       <div v-if="form.platform === 'openai'">
         <label class="input-label">{{ t('admin.accounts.accountType') }}</label>
-        <div class="mt-2 grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-5" data-tour="account-form-type">
+        <div class="mt-2 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4" data-tour="account-form-type">
           <button
             type="button"
             @click="accountCategory = 'oauth-based'"
@@ -1602,8 +1706,8 @@
         </div>
       </div>
 
-      <!-- API Key input (only for apikey type, excluding Antigravity which has its own fields) -->
-      <div v-if="form.type === 'apikey' && form.platform !== 'antigravity'" class="space-y-4">
+      <!-- API Key input (only for generic apikey type; Kiro and Antigravity have dedicated fields) -->
+      <div v-if="form.type === 'apikey' && form.platform !== 'antigravity' && form.platform !== 'kiro'" class="space-y-4">
         <div v-if="!isMultiProtocolPlatform || apiProtocol !== 'adaptive'">
           <label class="input-label">{{ t('admin.accounts.baseUrl') }}</label>
           <input
@@ -1897,6 +2001,7 @@
             <button
               type="button"
               @click="poolModeEnabled = !poolModeEnabled"
+              data-testid="pool-mode-toggle"
               :class="[
                 'relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2',
                 poolModeEnabled ? 'bg-primary-600' : 'bg-gray-200 dark:bg-dark-600'
@@ -1940,6 +2045,7 @@
             <input
               v-model="poolModeRetryStatusCodesInput"
               type="text"
+              data-testid="pool-mode-retry-status-codes"
               class="input"
               :placeholder="DEFAULT_POOL_MODE_RETRY_STATUS_CODES.join(', ')"
             />
@@ -3469,8 +3575,8 @@
         data-testid="create-openai-ws-mode"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
       >
-        <div class="flex items-center justify-between">
-          <div>
+        <div class="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+          <div class="min-w-0">
             <label class="input-label mb-0">{{ t('admin.accounts.openai.wsMode') }}</label>
             <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
               {{ t('admin.accounts.openai.wsModeDesc') }}
@@ -3479,7 +3585,7 @@
               {{ t(openAIWSModeHintKey) }}
             </p>
           </div>
-          <div class="w-52">
+          <div class="sm:w-52 sm:shrink-0">
             <Select v-model="openaiResponsesWebSocketV2Mode" :options="openAIWSModeOptions" />
           </div>
         </div>
@@ -4530,6 +4636,9 @@ import { buildOpenAILoginCreatePayload, type OpenAILoginCreateMode, type OpenAIL
 import AccountBulkLoginCredentialForm from '@/components/admin/account/AccountBulkLoginCredentialForm.vue'
 import ProxySelector from '@/components/common/ProxySelector.vue'
 import OpenAILoginFlowLogModal from '@/components/admin/account/OpenAILoginFlowLogModal.vue'
+import KiroAccountFields from '@/components/account/KiroAccountFields.vue'
+import KiroOAuthPanel from '@/components/account/KiroOAuthPanel.vue'
+import { sanitizeKiroCredentialsForAccountType } from '@/components/account/kiroCredentialCleanup'
 import {
   applyAntigravityProjectID,
   applyHeaderOverride,
@@ -4630,6 +4739,7 @@ const oauthStepTitle = computed(() => {
   if (form.platform === 'gemini') return t('admin.accounts.oauth.gemini.title')
   if (form.platform === 'antigravity') return t('admin.accounts.oauth.antigravity.title')
   if (form.platform === 'grok') return t('admin.accounts.oauth.grok.title')
+  if (form.platform === 'kiro') return t('admin.accounts.oauth.kiro.title')
   return t('admin.accounts.oauth.title')
 })
 
@@ -5646,6 +5756,9 @@ const isOAuthFlow = computed(() => {
   if (form.platform === 'anthropic' && accountCategory.value === 'bedrock') {
     return false
   }
+  if (form.platform === 'kiro') {
+    return accountCategory.value === 'oauth-based'
+  }
   return accountCategory.value === 'oauth-based'
 })
 
@@ -5711,6 +5824,10 @@ watch(
     }
     if (form.platform === 'openai' && category === 'firefly') {
       form.type = 'firefly'
+      return
+    }
+    if (form.platform === 'kiro') {
+      form.type = category === 'apikey' ? 'apikey' : 'oauth'
       return
     }
     // Antigravity upstream 类型（实际创建为 apikey）
@@ -5788,6 +5905,9 @@ watch(
       modelRestrictionMode.value = 'mapping'
       form.concurrency = 1
       form.load_factor = null
+    }
+    if (newPlatform === 'kiro') {
+      accountCategory.value = 'oauth-based'
     }
     if (newPlatform !== 'gemini' && newPlatform !== 'anthropic' && accountCategory.value === 'service_account') {
       accountCategory.value = 'oauth-based'
@@ -6403,6 +6523,7 @@ const resetForm = () => {
   form.platform = 'anthropic'
   form.type = 'oauth'
   form.credentials = {}
+  form.extra = {}
   form.proxy_id = null
   form.proxy_pool_config = null
   form.concurrency = 10
@@ -6877,7 +6998,27 @@ const handleOpenAILoginFlowCompleted = () => {
   handleClose()
 }
 
+const buildKiroCredentialsForType = (type: 'oauth' | 'apikey') =>
+  sanitizeKiroCredentialsForAccountType(form.credentials, type)
+
 const handleSubmit = async () => {
+  if (form.platform === 'kiro' && form.type === 'apikey') {
+    if (!form.name.trim()) {
+      appStore.showError(t('admin.accounts.pleaseEnterAccountName'))
+      return
+    }
+
+    const credentials = buildKiroCredentialsForType('apikey')
+    const kiroApiKey = typeof credentials.api_key === 'string' ? credentials.api_key.trim() : ''
+    if (!kiroApiKey) {
+      appStore.showError(t('admin.accounts.pleaseEnterApiKey'))
+      return
+    }
+
+    await createAccountAndFinish('kiro', 'apikey', credentials, { ...form.extra })
+    return
+  }
+
   if (isOpenAIFireFlyFlow.value) {
     if (!form.name.trim()) {
       appStore.showError(t('admin.accounts.pleaseEnterAccountName'))
@@ -7242,6 +7383,12 @@ const handleValidateSessionToken = (_sessionToken: string) => {
 }
 
 // Create account and handle success/failure
+const handleKiroAuthorized = async (credentials: Record<string, unknown>) => {
+  const mergedCredentials = sanitizeKiroCredentialsForAccountType({ ...form.credentials, ...credentials }, 'oauth')
+  form.credentials = mergedCredentials
+  await createAccountAndFinish('kiro', 'oauth', mergedCredentials, { ...form.extra })
+}
+
 const createAccountAndFinish = async (
   platform: AccountPlatform,
   type: AccountType,

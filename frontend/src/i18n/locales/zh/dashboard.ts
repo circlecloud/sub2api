@@ -445,6 +445,15 @@ export default {
     upstreamUsageRate: '费率',
     upstreamUsageUSDPerUnit: 'USD / 单位',
     upstreamUsageSource: '来源',
+    upstreamUsageUnits: {
+      kiro_credit: '点数'
+    },
+    upstreamUsageSources: {
+      metering_event: 'Kiro',
+      kiro_metering_event: 'Kiro',
+      usage_limits_delta: 'Kiro',
+      kiro_usage_limits_delta: 'Kiro'
+    },
     mapping: '映射',
     path: '路径',
     inboundEndpoint: '入站端点',
