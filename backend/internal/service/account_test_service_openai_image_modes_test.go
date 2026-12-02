@@ -373,6 +373,37 @@ func TestAccountTestAPIKeyImageEditsMultipart(t *testing.T) {
 	}
 }
 
+func TestAccountTestAPIKeyImageEditsMappedResponseFormat(t *testing.T) {
+	account := testAccountImageModeAPIKey([]any{OpenAIEndpointCapabilityImagesEdits})
+	account.Credentials["model_mapping"] = map[string]any{"gpt-image-2": "dall-e-2"}
+	options := AccountTestOptions{ImageDataURL: "data:image/png;base64," + base64.StdEncoding.EncodeToString(testFireFlyPNGBytes(t))}
+	task, _, err := buildAccountTestOpenAIImageTask(account, "gpt-image-2", "edit this cat", OpenAIImageProtocolImages, options)
+	require.NoError(t, err)
+	require.Equal(t, "gpt-image-2", task.Model)
+	require.Equal(t, "b64_json", task.ResponseFormat)
+
+	upstream := &accountTestImageModeUpstream{responses: []*http.Response{
+		accountTestImageModeResponse("application/json", `{"data":[{"b64_json":"aGVsbG8="}]}`),
+	}}
+	svc := &AccountTestService{httpUpstream: upstream}
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/test", nil)
+	require.NoError(t, svc.testOpenAIAccountConnection(c, account, "gpt-image-2", "edit this cat", AccountTestModeImage, options), recorder.Body.String())
+	require.Len(t, upstream.requests, 1)
+	req := httptest.NewRequest(http.MethodPost, openAIImagesEditsEndpoint, bytes.NewReader(upstream.bodies[0]))
+	req.Header.Set("Content-Type", upstream.requests[0].Header.Get("Content-Type"))
+	require.NoError(t, req.ParseMultipartForm(1<<20))
+	t.Cleanup(func() { _ = req.MultipartForm.RemoveAll() })
+	require.Equal(t, "dall-e-2", req.FormValue("model"))
+	require.Equal(t, "b64_json", req.FormValue("response_format"))
+	events := parseAccountTestImageModeEvents(t, recorder.Body.String())
+	require.Equal(t, "data:image/png;base64,aGVsbG8=", firstAccountTestImageModeEvent(events, "image").ImageURL)
+	require.Equal(t, 1, countAccountTestImageModeEvents(events, "image"))
+	require.Equal(t, 1, countAccountTestImageModeEvents(events, "test_complete"))
+	require.Zero(t, countAccountTestImageModeEvents(events, "error"))
+}
+
 func TestAccountTestGeminiCompatibleImageValidation(t *testing.T) {
 	for _, model := range []string{"gemini-2.5-flash", "gemini-3-pro-preview", "gemini-3.1-flash", "gpt-image"} {
 		require.False(t, isOpenAIImageGenerationModel(model), model)
@@ -471,6 +502,284 @@ func TestAccountTestSeedreamImageEndpointStatus(t *testing.T) {
 				require.Contains(t, status, "上游协议: "+openAIImagesGenerationsEndpoint)
 				require.NotContains(t, status, "上游协议: "+openAIImagesEditsEndpoint)
 			})
+		}
+	}
+}
+
+// Exercise the account-test adapter with a real dispatcher client and synthetic
+// upstream images, including native Responses streaming and multipart edits.
+func TestAccountTestImageAutoSizeUpscaleDispatch(t *testing.T) {
+	original := postprocessFixture(t, 16, 16)
+	for _, downstream := range []OpenAIImageProtocol{OpenAIImageProtocolImages, OpenAIImageProtocolResponses} {
+		for _, upstreamProtocol := range []OpenAIImageProtocol{OpenAIImageProtocolImages, OpenAIImageProtocolResponses} {
+			for _, editing := range []bool{false, true} {
+				for _, tc := range []struct {
+					name, target string
+					width, calls int
+				}{
+					{"enlarge", "32x32", 32, 1},
+					{"equal", "16x16", 16, 0},
+					{"shrink", "8x8", 8, 0},
+					{"explicit_auto", "auto", 32, 1},
+					{"quality_only", "", 16, 0},
+				} {
+					t.Run(fmt.Sprintf("%s/%s/edit=%t/%s", downstream, upstreamProtocol, editing, tc.name), func(t *testing.T) {
+						var dispatches atomic.Int32
+						output := upscaleWebP(t, 32, 32)
+						dispatcher := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+							if postprocessLegacyProbe(w, r) {
+								return
+							}
+							dispatches.Add(1)
+							if err := r.ParseMultipartForm(1 << 20); err != nil {
+								t.Error(err)
+								w.WriteHeader(http.StatusBadRequest)
+								return
+							}
+							defer r.MultipartForm.RemoveAll()
+							assertSize := r.FormValue("size")
+							if assertSize != tc.target || r.FormValue("quality") != "high" || r.FormValue("model") != "RealESRNet_x4plus" {
+								t.Errorf("unexpected dispatcher parameters: %v", r.MultipartForm.Value)
+							}
+							w.Header().Set("Content-Type", "image/webp")
+							_, _ = w.Write(output)
+						}))
+						defer dispatcher.Close()
+						upscale, _ := newUpscaleFixture(t, dispatcher.URL)
+						response := accountTestImageModeResponse("application/json", `{"data":[{"b64_json":"`+original.B64JSON+`","output_format":"png"}]}`)
+						capabilities := []any{"images_generations", "images_edits"}
+						if upstreamProtocol == OpenAIImageProtocolResponses {
+							capabilities = []any{"chat_completions"}
+							item := map[string]any{"id": "ig_auto", "type": "image_generation_call", "status": "completed", "result": original.B64JSON, "output_format": "png"}
+							done, err := json.Marshal(map[string]any{"type": "response.output_item.done", "output_index": 0, "item": item})
+							require.NoError(t, err)
+							completed, err := json.Marshal(map[string]any{"type": "response.completed", "response": map[string]any{"id": "resp_auto", "status": "completed", "output": []any{item}}})
+							require.NoError(t, err)
+							response = accountTestImageModeResponse("text/event-stream", fmt.Sprintf("event: response.output_item.done\ndata: %s\n\nevent: response.completed\ndata: %s\n\ndata: [DONE]\n\n", done, completed))
+						}
+						upstream := &accountTestImageModeUpstream{responses: []*http.Response{response}}
+						svc := &AccountTestService{httpUpstream: upstream}
+						svc.SetOpenAIGatewayService(&OpenAIGatewayService{httpUpstream: upstream, imageUpscaleService: upscale})
+						opts := AccountTestOptions{ImageSize: "auto", ImageUpscale: new(true), ImageUpscaleSize: tc.target, ImageUpscaleQuality: "high", ImageUpscaleModel: "RealESRNet_x4plus"}
+						if editing {
+							opts.ImageDataURL = "data:image/png;base64," + original.B64JSON
+						}
+						recorder := httptest.NewRecorder()
+						c, _ := gin.CreateTestContext(recorder)
+						c.Request = httptest.NewRequest(http.MethodPost, "/test", nil)
+						require.NoError(t, svc.testOpenAIImageByDownstream(c, c.Request.Context(), testAccountImageModeAPIKey(capabilities), "gpt-image-2", "draw", downstream, opts))
+						require.Len(t, upstream.requests, 1)
+						request := upstream.requests[0]
+						switch {
+						case upstreamProtocol == OpenAIImageProtocolResponses:
+							require.Equal(t, "auto", gjson.GetBytes(upstream.bodies[0], "tools.0.size").String())
+							require.Zero(t, gjson.GetBytes(upstream.bodies[0], "tools.0.partial_images").Int())
+						case editing:
+							require.NoError(t, request.ParseMultipartForm(1<<20))
+							defer request.MultipartForm.RemoveAll()
+							require.Equal(t, "auto", request.FormValue("size"))
+						default:
+							require.Equal(t, "auto", gjson.GetBytes(upstream.bodies[0], "size").String())
+						}
+						require.EqualValues(t, tc.calls, dispatches.Load())
+						events := parseAccountTestImageModeEvents(t, recorder.Body.String())
+						require.Zero(t, countAccountTestImageModeEvents(events, "error"))
+						require.Equal(t, 1, countAccountTestImageModeEvents(events, "test_complete"))
+						var finalImageURL string
+						for _, event := range events {
+							if event.Type == "image" {
+								finalImageURL = event.ImageURL
+							}
+						}
+						require.NotEmpty(t, finalImageURL)
+						data, _, err := decodeAccountTestDataURL(finalImageURL)
+						require.NoError(t, err)
+						img, _ := postprocessDecode(t, OpenAIImageArtifact{B64JSON: base64.StdEncoding.EncodeToString(data)})
+						require.Equal(t, tc.width, img.Bounds().Dx())
+						require.Equal(t, tc.width, img.Bounds().Dy())
+					})
+				}
+			}
+		}
+	}
+}
+
+func TestAccountTestImageUpscaleModelDispatch(t *testing.T) {
+	original := postprocessFixture(t, 16, 8)
+	output := upscaleWebP(t, 32, 16)
+	for _, downstream := range []OpenAIImageProtocol{OpenAIImageProtocolImages, OpenAIImageProtocolResponses} {
+		for _, originalMode := range []bool{false, true} {
+			for _, model := range []string{"", "auto", "realesr-general-x4v3", "RealESRGAN_x2plus", "RealESRGAN_x4plus", "RealESRNet_x4plus"} {
+				t.Run(fmt.Sprintf("%s/original=%t/model=%s", downstream, originalMode, model), func(t *testing.T) {
+					var dispatches atomic.Int32
+					dispatcher := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if postprocessLegacyProbe(w, r) {
+							return
+						}
+						dispatches.Add(1)
+						require.NoError(t, r.ParseMultipartForm(1<<20))
+						defer r.MultipartForm.RemoveAll()
+						expected := map[string][]string{"size": {"auto"}, "quality": {"medium"}, "output_format": {"webp"}, "output_compression": {"90"}, "background": {"auto"}}
+						if model != "" {
+							expected["model"] = []string{model}
+						}
+						require.Equal(t, expected, r.MultipartForm.Value)
+						file, header, err := r.FormFile("image")
+						require.NoError(t, err)
+						defer file.Close()
+						if originalMode {
+							require.Equal(t, "image/png", header.Header.Get("Content-Type"))
+							data, err := io.ReadAll(file)
+							require.NoError(t, err)
+							require.Equal(t, original.B64JSON, base64.StdEncoding.EncodeToString(data))
+						} else {
+							require.Equal(t, "image/webp", header.Header.Get("Content-Type"))
+						}
+						w.Header().Set("Content-Type", "image/webp")
+						_, _ = w.Write(output)
+					}))
+					defer dispatcher.Close()
+					upscale, _ := newUpscaleFixture(t, dispatcher.URL)
+					upstream := &accountTestImageModeUpstream{responses: []*http.Response{accountTestImageModeResponse("application/json", `{"data":[{"b64_json":"`+original.B64JSON+`","output_format":"png"}],"usage":{"input_tokens":11,"output_tokens":22}}`)}}
+					svc := &AccountTestService{httpUpstream: upstream}
+					svc.SetOpenAIGatewayService(&OpenAIGatewayService{httpUpstream: upstream, imageUpscaleService: upscale})
+					opts := AccountTestOptions{ImageSize: "auto", Quality: "low", OutputFormat: "png", ImageUpscale: new(true), ImageUpscaleSize: "auto", ImageUpscaleQuality: "medium", ImageUpscaleModel: model, ImageUpscaleOriginal: new(originalMode)}
+					recorder := httptest.NewRecorder()
+					c, _ := gin.CreateTestContext(recorder)
+					c.Request = httptest.NewRequest(http.MethodPost, "/test", nil)
+					// Public policy headers are not an input to typed admin options.
+					c.Request.Header.Set("X-Image-Upscale-Model", "invalid-inbound-model")
+					c.Request.Header.Set("X-Image-Upscale", "false")
+					require.NoError(t, svc.testOpenAIImageByDownstream(c, c.Request.Context(), testAccountImageModeAPIKey([]any{"images_generations"}), "gpt-image-2", "draw", downstream, opts))
+					require.EqualValues(t, 1, dispatches.Load())
+					require.Len(t, upstream.requests, 1)
+					for key := range upstream.requests[0].Header {
+						require.False(t, IsOpenAIImageUpscaleHeader(key), key)
+					}
+					require.Equal(t, "gpt-image-2", gjson.GetBytes(upstream.bodies[0], "model").String())
+					require.Equal(t, "auto", gjson.GetBytes(upstream.bodies[0], "size").String())
+					require.Equal(t, "low", gjson.GetBytes(upstream.bodies[0], "quality").String())
+					require.Equal(t, "png", gjson.GetBytes(upstream.bodies[0], "output_format").String())
+					require.NotContains(t, string(upstream.bodies[0]), "image_upscale")
+					events := parseAccountTestImageModeEvents(t, recorder.Body.String())
+					require.Zero(t, countAccountTestImageModeEvents(events, "error"))
+					require.Equal(t, 1, countAccountTestImageModeEvents(events, "test_complete"))
+					require.Equal(t, 2, countAccountTestImageModeEvents(events, "image"))
+					var previewEvent, imageEvent TestEvent
+					for _, event := range events {
+						if event.Type != "image" {
+							continue
+						}
+						switch event.ImageRole {
+						case "original":
+							previewEvent = event
+						case "upscaled":
+							imageEvent = event
+						}
+					}
+					require.NotEmpty(t, previewEvent.ImagePairID)
+					require.Equal(t, previewEvent.ImagePairID, imageEvent.ImagePairID)
+					previewData, previewMIME, err := decodeAccountTestDataURL(previewEvent.ImageURL)
+					require.NoError(t, err)
+					require.Equal(t, "image/png", previewMIME)
+					require.Equal(t, original.B64JSON, base64.StdEncoding.EncodeToString(previewData))
+					data, mime, err := decodeAccountTestDataURL(imageEvent.ImageURL)
+					require.NoError(t, err)
+					img, _ := postprocessDecode(t, OpenAIImageArtifact{B64JSON: base64.StdEncoding.EncodeToString(data)})
+					require.Equal(t, 32, img.Bounds().Dx())
+					require.Equal(t, 16, img.Bounds().Dy())
+					if originalMode {
+						require.Equal(t, "image/webp", mime)
+						require.Equal(t, output, data)
+					} else {
+						require.Equal(t, "image/png", mime)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestAccountTestImageUpscaleModelTypedValidation(t *testing.T) {
+	for _, model := range []string{"invalid", "AUTO", " auto", "auto ", "realesrnet_x4plus"} {
+		for _, enabled := range []*bool{nil, new(false), new(true)} {
+			options := AccountTestOptions{ImageUpscale: enabled, ImageUpscaleModel: model}
+			require.ErrorContains(t, options.ApplyImageUpscaleEncoding(&OpenAIImageTask{}), "image_upscale_model")
+		}
+	}
+}
+
+
+func TestAccountTestImageUpscalePolicy(t *testing.T) {
+	original := postprocessFixture(t, 16, 16)
+	for _, protocol := range []OpenAIImageProtocol{OpenAIImageProtocolImages, OpenAIImageProtocolResponses} {
+		for _, editing := range []bool{false, true} {
+			for _, tc := range []struct {
+				name    string
+				enabled *bool
+				size    string
+				width   int
+				target  string
+			}{
+				{"legacy", nil, "8x8", 16, ""},
+				{"enabled", new(true), "8x8", 8, ""},
+				{"disabled", new(false), "8x8", 16, "8x8"},
+				{"auto", new(true), "auto", 16, ""},
+				{"equal", new(true), "16x16", 16, ""},
+				{"target_auto", new(true), "8x8", 16, "auto"},
+				{"independent", new(true), "1024x1024", 8, "8*8"},
+				{"generation_auto", new(true), "auto", 8, "8x8"},
+				{"tier_1k", nil, "1k", 16, ""},
+				{"tier_2k_disabled", new(false), "2k", 16, ""},
+				{"tier_4k_target", nil, "4k", 8, "8x8"},
+			} {
+				t.Run(fmt.Sprintf("%s/edit=%t/%s", protocol, editing, tc.name), func(t *testing.T) {
+					upstream := &accountTestImageModeUpstream{responses: []*http.Response{accountTestImageModeResponse("application/json", `{"data":[{"b64_json":"`+original.B64JSON+`","output_format":"png"}]}`)}}
+					svc := &AccountTestService{httpUpstream: upstream}
+					account := testAccountImageModeAPIKey([]any{"images_generations", "images_edits"})
+					opts := AccountTestOptions{ImageSize: tc.size, ImageUpscale: tc.enabled, ImageUpscaleSize: tc.target, ImageUpscaleQuality: "high", ImageUpscaleModel: "RealESRNet_x4plus", Quality: "low"}
+					if editing {
+						opts.ImageDataURL = "data:image/png;base64," + original.B64JSON
+					}
+					recorder := httptest.NewRecorder()
+					c, _ := gin.CreateTestContext(recorder)
+					c.Request = httptest.NewRequest(http.MethodPost, "/test", nil)
+					// Only the typed admin option controls policy, not an inbound header.
+					c.Request.Header.Set("x-image-upscale", "true")
+					require.NoError(t, svc.testOpenAIImageByDownstream(c, c.Request.Context(), account, "gpt-image-2", "draw", protocol, opts))
+					require.Len(t, upstream.requests, 1)
+					require.Empty(t, upstream.requests[0].Header.Get("x-image-upscale"))
+					require.Empty(t, upstream.requests[0].Header.Get("x-image-upscale-quality"))
+					require.NotContains(t, string(upstream.bodies[0]), "image_upscale")
+					upstreamSize := tc.size
+					if tc.size == "1k" || tc.size == "2k" || tc.size == "4k" {
+						upstreamSize = "auto"
+					}
+					if editing {
+						require.NoError(t, upstream.requests[0].ParseMultipartForm(1<<20))
+						require.Equal(t, upstreamSize, upstream.requests[0].FormValue("size"))
+						require.Equal(t, "low", upstream.requests[0].FormValue("quality"))
+						require.Equal(t, "0", upstream.requests[0].FormValue("partial_images"))
+						require.Contains(t, upstream.requests[0].Header.Get("Content-Type"), "multipart/form-data")
+					} else {
+						require.Equal(t, upstreamSize, gjson.GetBytes(upstream.bodies[0], "size").String())
+						require.Equal(t, "low", gjson.GetBytes(upstream.bodies[0], "quality").String())
+						require.Equal(t, int64(0), gjson.GetBytes(upstream.bodies[0], "partial_images").Int())
+					}
+					var finalImageURL string
+					for _, event := range parseAccountTestImageModeEvents(t, recorder.Body.String()) {
+						if event.Type != "image" {
+							continue
+						}
+						finalImageURL = event.ImageURL
+					}
+					require.NotEmpty(t, finalImageURL)
+					data, _, err := decodeAccountTestDataURL(finalImageURL)
+					require.NoError(t, err)
+					img, _ := postprocessDecode(t, OpenAIImageArtifact{B64JSON: base64.StdEncoding.EncodeToString(data)})
+					require.Equal(t, tc.width, img.Bounds().Dx())
+				})
+			}
 		}
 	}
 }
@@ -703,6 +1012,97 @@ func TestAccountTestImagesPartialFinalFallback(t *testing.T) {
 			require.Equal(t, 1, countAccountTestImageModeEvents(events, "image"))
 			require.Equal(t, 1, countAccountTestImageModeEvents(events, "test_complete"))
 		})
+	}
+}
+
+func TestAccountTestImagePreviewOptIn(t *testing.T) {
+	original := postprocessFixture(t, 16, 16)
+	enabled, disabled := true, false
+	for _, protocol := range []OpenAIImageProtocol{OpenAIImageProtocolImages, OpenAIImageProtocolResponses} {
+		for _, setting := range []struct {
+			name          string
+			upscale       *bool
+			images, width int
+		}{{"default", nil, 1, 16}, {"disabled", &disabled, 1, 16}, {"enabled", &enabled, 2, 8}} {
+			t.Run(string(protocol)+"/"+setting.name, func(t *testing.T) {
+				upstream := &accountTestImageModeUpstream{responses: []*http.Response{accountTestImageModeResponse("application/json", `{"data":[{"b64_json":"`+original.B64JSON+`","output_format":"png"}]}`)}}
+				svc := &AccountTestService{httpUpstream: upstream}
+				recorder := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(recorder)
+				c.Request = httptest.NewRequest(http.MethodPost, "/test", nil)
+				err := svc.testOpenAIImageByDownstream(c, c.Request.Context(), testAccountImageModeAPIKey([]any{"images_generations"}), "gpt-image-2", "draw", protocol, AccountTestOptions{ImageSize: "8x8", ImageUpscale: setting.upscale})
+				require.NoError(t, err)
+				require.Len(t, upstream.bodies, 1)
+				require.Zero(t, gjson.GetBytes(upstream.bodies[0], "partial_images").Int())
+				events := parseAccountTestImageModeEvents(t, recorder.Body.String())
+				require.Equal(t, setting.images, countAccountTestImageModeEvents(events, "image"))
+				require.Equal(t, 1, countAccountTestImageModeEvents(events, "test_complete"))
+				var images []string
+				for _, event := range events {
+					if event.Type == "image" {
+						images = append(images, event.ImageURL)
+					}
+				}
+				if setting.upscale != nil && *setting.upscale {
+					data, _, err := decodeAccountTestDataURL(images[0])
+					require.NoError(t, err)
+					require.Equal(t, original.B64JSON, base64.StdEncoding.EncodeToString(data))
+				}
+				data, _, err := decodeAccountTestDataURL(images[len(images)-1])
+				require.NoError(t, err)
+				image, _ := postprocessDecode(t, OpenAIImageArtifact{B64JSON: base64.StdEncoding.EncodeToString(data)})
+				require.Equal(t, setting.width, image.Bounds().Dx())
+			})
+		}
+	}
+}
+
+func TestBuildAccountTestOpenAIImageTaskPartialImages(t *testing.T) {
+	imageURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(testFireFlyPNGBytes(t))
+	enabled, disabled := true, false
+	for _, protocol := range []OpenAIImageProtocol{OpenAIImageProtocolImages, OpenAIImageProtocolResponses} {
+		for _, setting := range []struct {
+			name    string
+			upscale *bool
+			want    int
+		}{{"default", nil, 0}, {"disabled", &disabled, 0}, {"enabled", &enabled, 1}} {
+			for _, attachment := range []string{"none", "image", "text", "image_and_text"} {
+				t.Run(string(protocol)+"/"+setting.name+"/"+attachment, func(t *testing.T) {
+					options := AccountTestOptions{ImageUpscale: setting.upscale}
+					if strings.Contains(attachment, "image") {
+						options.ImageDataURL = imageURL
+					}
+					if strings.Contains(attachment, "text") {
+						options.TextFiles = []AccountTestTextFile{{Filename: "prompt.txt", FileData: "data:text/plain;base64,aGVsbG8="}}
+					}
+					account := testAccountImageModeAPIKey([]any{OpenAIEndpointCapabilityImagesEdits})
+					account.Credentials["model_mapping"] = map[string]any{"customer-art": "gpt-image-2"}
+					task, body, err := buildAccountTestOpenAIImageTask(account, "customer-art", "draw", protocol, options)
+					require.NoError(t, err)
+					require.NotNil(t, task.PartialImages)
+					require.Equal(t, setting.want, *task.PartialImages)
+					require.NotNil(t, task.imageUpstreamPartialImages)
+					require.Zero(t, *task.imageUpstreamPartialImages)
+					require.Equal(t, protocol == OpenAIImageProtocolResponses || setting.want > 0, task.Stream)
+					require.Equal(t, body, task.Body)
+					if strings.HasPrefix(task.ContentType, "multipart/") {
+						req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body))
+						req.Header.Set("Content-Type", task.ContentType)
+						require.NoError(t, req.ParseMultipartForm(1<<20))
+						defer req.MultipartForm.RemoveAll()
+						require.Equal(t, fmt.Sprint(setting.want), req.FormValue("partial_images"))
+					} else {
+						path := "partial_images"
+						if protocol == OpenAIImageProtocolResponses {
+							path = "tools.0.partial_images"
+						}
+						value := gjson.GetBytes(body, path)
+						require.True(t, value.Exists())
+						require.Equal(t, int64(setting.want), value.Int())
+					}
+				})
+			}
+		}
 	}
 }
 

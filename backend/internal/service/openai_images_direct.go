@@ -178,7 +178,8 @@ func parseCodexDirectImagesResponse(body []byte) ([]openAIResponsesImageResult, 
 		return nil, upstreamErr
 	}
 	var results []openAIResponsesImageResult
-	for _, item := range root.Get("data").Array() {
+	formatFallback := &OpenAIImageTask{OutputFormat: root.Get("output_format").String()}
+	for outputIndex, item := range root.Get("data").Array() {
 		result := strings.TrimSpace(item.Get("b64_json").String())
 		if result == "" {
 			continue
@@ -189,7 +190,12 @@ func parseCodexDirectImagesResponse(body []byte) ([]openAIResponsesImageResult, 
 			}
 			return root.Get(key).String()
 		}
+		if index, ok := boundedJSONNonNegativeInt(item.Get("output_index")); ok {
+			outputIndex = index
+		}
 		results = append(results, openAIResponsesImageResult{
+			sourceItemID: strings.TrimSpace(item.Get("id").String()), sourceOutputIndex: &outputIndex,
+			URL:    strings.TrimSpace(item.Get("url").String()),
 			Result: result, RevisedPrompt: item.Get("revised_prompt").String(),
 			OutputFormat: meta("output_format"), Size: meta("size"),
 			Quality: meta("quality"), Background: meta("background"), Model: meta("model"),

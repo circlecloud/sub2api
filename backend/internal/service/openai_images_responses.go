@@ -22,13 +22,16 @@ import (
 )
 
 type openAIResponsesImageResult struct {
-	Result        string
-	RevisedPrompt string
-	OutputFormat  string
-	Size          string
-	Background    string
-	Quality       string
-	Model         string
+	sourceItemID      string
+	sourceOutputIndex *int
+	Result            string
+	URL               string
+	RevisedPrompt     string
+	OutputFormat      string
+	Size              string
+	Background        string
+	Quality           string
+	Model             string
 }
 
 type OpenAIImagesUpstreamError struct {
@@ -200,6 +203,12 @@ func openAIImagesUpstreamErrorResponseBody(err *OpenAIImagesUpstreamError) []byt
 }
 
 func openAIResponsesImageResultKey(itemID string, result openAIResponsesImageResult) string {
+	if id := strings.TrimSpace(itemID); id != "" {
+		return "item:" + id
+	}
+	if result.sourceOutputIndex != nil {
+		return fmt.Sprintf("index:%d", *result.sourceOutputIndex)
+	}
 	if strings.TrimSpace(result.Result) != "" {
 		return strings.TrimSpace(result.OutputFormat) + "|" + strings.TrimSpace(result.Result)
 	}
@@ -213,7 +222,10 @@ func appendOpenAIResponsesImageResultDedup(results *[]openAIResponsesImageResult
 	if results == nil {
 		return false
 	}
-	key := openAIResponsesImageResultKey(itemID, result)
+	if id := strings.TrimSpace(itemID); id != "" {
+		result.sourceItemID = id
+	}
+	key := openAIResponsesImageResultKey(result.sourceItemID, result)
 	if key != "" {
 		if _, exists := seen[key]; exists {
 			return false
@@ -606,7 +618,7 @@ func extractOpenAIImagesFromResponsesCompleted(payload []byte) ([]openAIResponse
 	)
 	output := gjson.GetBytes(payload, "response.output")
 	if output.IsArray() {
-		for _, item := range output.Array() {
+		for outputIndex, item := range output.Array() {
 			if item.Get("type").String() != "image_generation_call" {
 				continue
 			}
@@ -665,7 +677,7 @@ func extractOpenAIImageFromResponsesOutputItemDone(payload []byte) (openAIRespon
 	if index, ok := boundedJSONNonNegativeInt(gjson.GetBytes(payload, "output_index")); ok {
 		entry.sourceOutputIndex = &index
 	}
-	return entry, strings.TrimSpace(item.Get("id").String()), true, nil
+	return entry, entry.sourceItemID, true, nil
 }
 
 func collectOpenAIImagesFromResponsesBody(body []byte) ([]openAIResponsesImageResult, int64, []byte, openAIResponsesImageResult, bool, error) {

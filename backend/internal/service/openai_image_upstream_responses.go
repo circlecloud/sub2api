@@ -340,6 +340,15 @@ func resolveOpenAIImageResponsesRequestModel(task *OpenAIImageTask, channelMappe
 	return "gpt-image-2"
 }
 
+func buildOpenAIImageResponsesUpstreamRequest(task *OpenAIImageTask, requestModel string, mainModel string) ([]byte, string, error) {
+	body, seed, err := buildOpenAIImageResponsesUpstreamRequestBody(task, requestModel, mainModel)
+	if err != nil {
+		return nil, "", err
+	}
+	body, _, err = rewriteOpenAIImageUpstreamPartialBudget(task, body, "application/json", true)
+	return body, seed, err
+}
+
 func buildOpenAIImageResponsesUpstreamRequestBody(task *OpenAIImageTask, requestModel string, mainModel string) ([]byte, string, error) {
 	if task == nil {
 		return nil, "", fmt.Errorf("openai image task is required")

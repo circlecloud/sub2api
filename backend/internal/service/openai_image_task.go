@@ -47,6 +47,13 @@ type OpenAIImageTask struct {
 	ContentType                  string
 	Size                         string
 	originalSize                 *string
+	imageUpscaleGroupID          *int64
+	imageUpscaleOverride         *bool
+	imageUpscaleSize             string
+	imageUpscaleQuality          string
+	imageUpscaleOriginal         bool
+	imageUpscaleOptions          ImageUpscaleOptions
+	imagePostProcessor           *openAIImagePostProcessor
 	SizeTier                     string
 	Quality                      string
 	Complexity                   string
@@ -55,6 +62,48 @@ type OpenAIImageTask struct {
 	SVG                          *OpenAIImagesSVGOptions
 	MarkupImageURL               string
 	MarkupUpload                 *OpenAIImagesUpload
+	// ReasoningEffortRequestModel is the inbound model used only for group policy matching.
+	ReasoningEffortRequestModel  string
+	originalQuality              *string
+	originalQualitySource        string
+	qualityPolicyValue           string
+	qualityPolicyChanged         bool
+	qualityOriginalNativeOptions bool
+
+	Background        string
+	OutputFormat      string
+	Moderation        string
+	InputFidelity     string
+	Style             string
+	OutputCompression *int
+	PartialImages     *int
+	// Preserve the downstream preview budget when adapters strip upstream options.
+	downstreamPartialImages    *int
+	imageUpstreamPartialImages *int
+	N                          int
+	ExplicitN                  bool
+	Stream                     bool
+	IncludeUsage               bool
+	ResponseFormat             string
+	ExplicitModel              bool
+	ExplicitSize               bool
+	HasMask                    bool
+	HasNativeOptions           bool
+	ImagesCapability           OpenAIImagesCapability
+	Multipart                  bool
+	Body                       []byte
+	bodyHash                   string
+	preuploadBinding           *OpenAIImagePreuploadBinding
+	// forcedImageTool marks a task derived from a text request that forces
+	// image_generation; Excel may then write it back as Chat Completions.
+	forcedImageTool             bool
+	referenceValuesNormalized   bool
+	referenceNormalizationKey   string
+	referenceNormalizationError error
+	preuploadBindingGroupID     *int64
+	fireFlyReferenceBlobs       []FireFlyReferenceBlob
+	fireFlyReferenceBlobsKey    string
+	fireFlyReferenceBytes       []fireFlyReferenceBytesCache
 }
 
 type fireFlyReferenceBytesCache struct {
@@ -64,6 +113,15 @@ type fireFlyReferenceBytesCache struct {
 }
 
 type OpenAIImageArtifact struct {
+	sourceItemID      string
+	sourceOutputIndex *int
+	outputSize        string // Logging metadata; independent of token-estimation Width/Height.
+	B64JSON           string
+	URL               string
+	PublicURL         string
+	MIMEType          string
+	OutputFormat      string
+	RevisedPrompt     string
 	// Width and Height are decoded from downloaded artifact bytes for usage accounting.
 	Width  int `json:"-"`
 	Height int `json:"-"`
@@ -148,9 +206,31 @@ func (task *OpenAIImageTask) imageInputSize() string {
 	return strings.TrimSpace(task.Size)
 }
 
+// partialImageLimit applies only to public image protocols; Chat keeps its existing behavior.
+func (task *OpenAIImageTask) partialImageLimit() int {
+	if task == nil {
+		return 0
+	}
+	if task.Downstream != OpenAIImageProtocolResponses && task.Downstream != OpenAIImageProtocolImages {
+		return -1
+	}
+	value := task.downstreamPartialImages
+	if value == nil {
+		value = task.PartialImages
+	}
+	if value == nil || *value < 0 {
+		return 0
+	}
+	return *value
+}
+
 func (task *OpenAIImageTask) normalize() {
 	if task == nil {
 		return
+	}
+	if task.downstreamPartialImages == nil {
+		limit := task.partialImageLimit()
+		task.downstreamPartialImages = &limit
 	}
 	task.Model = strings.TrimSpace(task.Model)
 	task.RequestModel = strings.TrimSpace(task.RequestModel)
@@ -170,6 +250,14 @@ func (task *OpenAIImageTask) normalize() {
 	task.ResponseFormat = strings.ToLower(strings.TrimSpace(task.ResponseFormat))
 	if task.N <= 0 {
 		task.N = 1
+	}
+	task.SizeTier = normalizeOpenAIImageSizeTier(task.imageInputSize())
+	if imageUpscaleTierEdge(task.Size) > 0 {
+		if task.originalSize == nil {
+			size := task.Size
+			task.originalSize = &size
+		}
+		task.Size = "auto"
 	}
 	if !task.HasMask && (task.MaskUpload != nil || task.MaskImageURL != "") {
 		task.HasMask = true
@@ -191,8 +279,22 @@ func cloneOpenAIImageTask(task *OpenAIImageTask) *OpenAIImageTask {
 		size := *task.originalSize
 		originalSize = &size
 	}
+	var originalQuality *string
+	if task.originalQuality != nil {
+		quality := *task.originalQuality
+		originalQuality = &quality
+	}
 	cloned := &OpenAIImageTask{
 		originalSize:                 originalSize,
+		imageUpscaleGroupID:          cloneOpenAIImageInt64Ptr(task.imageUpscaleGroupID),
+		imageUpscaleOverride:         task.imageUpscaleOverride,
+		imageUpscaleSize:             task.imageUpscaleSize,
+		imageUpscaleQuality:          task.imageUpscaleQuality,
+		imageUpscaleOriginal:         task.imageUpscaleOriginal,
+		imageUpscaleOptions:          task.imageUpscaleOptions,
+		imagePostProcessor:           task.imagePostProcessor,
+		downstreamPartialImages:      cloneOpenAIImageIntPtr(task.downstreamPartialImages),
+		imageUpstreamPartialImages:   cloneOpenAIImageIntPtr(task.imageUpstreamPartialImages),
 		Downstream:                   task.Downstream,
 		Model:                        task.Model,
 		RequestModel:                 task.RequestModel,
@@ -256,6 +358,7 @@ func cloneOpenAIImageTask(task *OpenAIImageTask) *OpenAIImageTask {
 		counts := *task.excelInputMediaCounts
 		cloned.excelInputMediaCounts = &counts
 	}
+	cloned.imageUpscaleOptions.OutputCompression = cloneOpenAIImageIntPtr(task.imageUpscaleOptions.OutputCompression)
 	cloned.normalize()
 	if err := normalizeOpenAIImageTaskReferenceValues(cloned); err != nil {
 		cloned.referenceNormalizationError = err
@@ -306,6 +409,7 @@ func (task *OpenAIImageTask) ToImagesRequest() *OpenAIImagesRequest {
 		ExplicitN:                    task.ExplicitN,
 		Size:                         strings.TrimSpace(task.Size),
 		ExplicitSize:                 task.ExplicitSize,
+		SizeTier:                     normalizeOpenAIImageSizeTier(task.imageInputSize()),
 		ResponseFormat:               strings.ToLower(strings.TrimSpace(task.ResponseFormat)),
 		Quality:                      strings.TrimSpace(task.Quality),
 		Complexity:                   strings.TrimSpace(task.Complexity),

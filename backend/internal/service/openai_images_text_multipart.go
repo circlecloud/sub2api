@@ -145,6 +145,9 @@ func (s *OpenAIGatewayService) buildOpenAINativeTextReferenceBody(ctx context.Co
 			continue
 		}
 		if part.FileName() == "" {
+			if name == "response_format" && IsGPTImageGenerationModel(model) {
+				continue
+			}
 			if (name == "prompt" || name == "model") && strings.EqualFold(part.Header.Get("Content-Transfer-Encoding"), "quoted-printable") {
 				data, err = io.ReadAll(quotedprintable.NewReader(bytes.NewReader(data)))
 				if err != nil {

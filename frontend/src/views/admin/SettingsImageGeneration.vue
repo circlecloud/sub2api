@@ -55,12 +55,15 @@
 </template>
 
 <script setup lang="ts">
+import { nextTick, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import AdobeExperienceCloudIcon from '@/components/common/AdobeExperienceCloudIcon.vue'
 import Icon from '@/components/icons/Icon.vue'
 import type { OpenAIChatImageObjectStorageSettings } from '@/api/admin/settings'
+import type { AdminGroup, Proxy } from '@/types'
 import SettingsFireFlyExtension from './SettingsFireFlyExtension.vue'
 import SettingsImageObjectStorage from './SettingsImageObjectStorage.vue'
+import SettingsImageUpscale from './SettingsImageUpscale.vue'
 
 const props = defineProps<{
   objectStorage: OpenAIChatImageObjectStorageSettings
@@ -69,9 +72,13 @@ const props = defineProps<{
   saveObjectStorage: () => Promise<void>
 }>()
 const { t } = useI18n()
+const tabs = ['firefly', 'objectStorage', 'upscale'] as const
 type ImageSettingsTab = typeof tabs[number]
 const activeTab = ref<ImageSettingsTab>('firefly')
+const upscaleVisited = ref(false)
 const fireflyRef = ref<InstanceType<typeof SettingsFireFlyExtension> | null>(null)
+const upscaleRef = ref<InstanceType<typeof SettingsImageUpscale> | null>(null)
+watch(activeTab, (tab) => { if (tab === 'upscale') upscaleVisited.value = true })
 
 async function onTabKeydown(event: KeyboardEvent, tab: ImageSettingsTab) {
   const direction = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0

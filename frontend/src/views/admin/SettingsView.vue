@@ -6533,6 +6533,7 @@
             ref="settingsImageGenerationRef"
             :object-storage="form.openai_chat_image_object_storage"
             :proxies="settingsProxies"
+            :groups="activeGroups"
             :save-object-storage="saveImageObjectStorageSettings"
           />
         </div>

@@ -2107,6 +2107,40 @@ export async function syncKiroModelList(payload: {
   return data;
 }
 
+export interface ImageUpscaleSettings {
+  service_url: string;
+  api_key_configured: boolean;
+  enabled_group_ids: number[];
+  timeout_seconds: number;
+}
+
+export type UpdateImageUpscaleSettingsRequest = Omit<ImageUpscaleSettings, "api_key_configured"> & {
+  api_key?: string;
+};
+
+export type ImageUpscaleHealthCheck = "healthz" | "readyz";
+export interface ImageUpscaleHealthResult {
+  check: ImageUpscaleHealthCheck;
+  ok: boolean;
+  status_code: number;
+  body: Record<string, boolean>;
+}
+
+export async function getImageUpscaleSettings(): Promise<ImageUpscaleSettings> {
+  const { data } = await apiClient.get<ImageUpscaleSettings>("/admin/settings/image-upscale");
+  return data;
+}
+
+export async function updateImageUpscaleSettings(settings: UpdateImageUpscaleSettingsRequest): Promise<ImageUpscaleSettings> {
+  const { data } = await apiClient.put<ImageUpscaleSettings>("/admin/settings/image-upscale", settings);
+  return data;
+}
+
+export async function checkImageUpscaleHealth(check: ImageUpscaleHealthCheck): Promise<ImageUpscaleHealthResult> {
+  const { data } = await apiClient.post<ImageUpscaleHealthResult>("/admin/settings/image-upscale/health", { check });
+  return data;
+}
+
 // FireFly Settings
 export interface FireFlyModelMapping {
   model_id: string;
@@ -2281,6 +2315,9 @@ export const settingsAPI = {
   syncKiroModelList,
   getFireFlySettings,
   updateFireFlySettings,
+  getImageUpscaleSettings,
+  updateImageUpscaleSettings,
+  checkImageUpscaleHealth,
 };
 
 export default settingsAPI;

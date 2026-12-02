@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import AccountTestModal from '../AccountTestModal.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import Select from '@/components/common/Select.vue'
+import { VueDraggable } from 'vue-draggable-plus'
 vi.mock('@/components/auth/TotpStepUpDialog.vue', () => ({
   default: { template: '<div data-testid="step-up-dialog" />' }
 }))
@@ -460,38 +461,243 @@ describe('AccountTestModal', () => {
   const collageFrame = `data: ${JSON.stringify({ type: 'reference_collage', image_url: collage })}\n`
   const completeFrame = 'data: {"type":"test_complete","success":true}\n'
 
-    const buttons = wrapper.findAll('button')
-    const startButton = buttons.find((button) => button.text().includes('admin.accounts.startTest'))
-    expect(startButton).toBeTruthy()
-
-    await startButton!.trigger('click')
-    await flushPromises()
-    await flushPromises()
-
-    expect(global.fetch).toHaveBeenCalledTimes(1)
-    const [, request] = (global.fetch as any).mock.calls[0]
-    expect(JSON.parse(request.body)).toEqual({
-      model_id: 'gemini-3.1-flash-image',
-      prompt: 'draw a tiny orange cat astronaut'
-    })
-
-    const preview = wrapper.find('img[alt="test-image-1"]')
-    expect(preview.exists()).toBe(true)
-    expect(preview.attributes('src')).toBe('data:image/png;base64,QUJD')
+  it('previews the uploaded reference collage separately from logs and generated images', async () => {
+    const result = 'data:image/png;base64,UkVTVUxU'
+    const wrapper = await runCollageTest([
+      collageFrame,
+      'data: {"type":"test_start","model":"gpt-image-2"}\n',
+      `data: ${JSON.stringify({ type: 'image', image_url: result })}\n`,
+      completeFrame
+    ])
+    const preview = wrapper.get('[data-testid="reference-collage"]')
+    expect(preview.get('img').attributes('src')).toBe(collage)
+    expect(wrapper.get('[data-testid="generated-images"] img').attributes('src')).toBe(result)
+    expect(wrapper.findAll('[data-testid="generated-images"] img')).toHaveLength(1)
+    expect(preview.element.compareDocumentPosition(wrapper.get('[data-testid="generated-images"]').element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    await preview.get('[data-testid="inline-image-stage"]').trigger('click')
+    expect(wrapper.get('img[alt="admin.accounts.imageLightboxAlt"]').attributes('src')).toBe(collage)
+    await wrapper.get('button[title="admin.accounts.copyOutput"]').trigger('click')
+    expect(copyToClipboard.mock.calls[0][0]).not.toContain(collage)
+    expect(copyToClipboard.mock.calls[0][0]).not.toContain('reference_collage')
+    wrapper.unmount()
   })
 
-  it('grok 账号测试默认选择 Grok 模型', async () => {
+  it('shows collage metadata and opens only explicitly paired result images', async () => {
+    const events = [
+      { type: 'image', image_url: 'https://example.test/original.png', mime_type: 'image/png', byte_size: 102400, image_role: 'original', image_pair_id: 'a' },
+      { type: 'image', image_url: 'https://example.test/unrelated.png', mime_type: 'image/png' },
+      { type: 'image', image_url: 'https://example.test/upscaled.png', mime_type: 'image/png', byte_size: 2778726, image_role: 'upscaled', image_pair_id: 'a' }
+    ]
+    const wrapper = await runCollageTest([collageFrame, ...events.map(event => `data: ${JSON.stringify(event)}\n`), completeFrame])
+    const collageImage = wrapper.get('[data-testid="reference-collage"] img')
+    Object.defineProperties(collageImage.element, { naturalWidth: { value: 2048 }, naturalHeight: { value: 1024 } })
+    await collageImage.trigger('load')
+    expect(wrapper.get('[data-testid="reference-collage"]').text()).toContain('image/png')
+    expect(wrapper.get('[data-testid="reference-collage"]').text()).toContain('2048x1024')
+    expect(wrapper.get('[data-testid="reference-collage"]').text()).toContain('7 B')
+    expect(wrapper.get('[data-testid="generated-images"]').text()).toContain('100 KB')
+    expect(wrapper.get('[data-testid="generated-images"]').text()).toContain('2.65 MB')
+    expect(wrapper.get('[data-testid="generated-images"]').text()).toContain('admin.accounts.imageSizeUnknown')
+    await wrapper.findAll('[data-testid="generated-images"] img')[2].trigger('click')
+    expect(wrapper.findAll('[data-testid="image-viewer"] img').map(image => image.attributes('src'))).toEqual([events[0].image_url, events[2].image_url])
+    await wrapper.get('[data-testid="image-viewer-close"]').trigger('click')
+    await wrapper.findAll('[data-testid="generated-images"] img')[1].trigger('click')
+    expect(wrapper.findAll('[data-testid="image-viewer"] img')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('keeps inline pair views shared and independent from collage, other pairs, metadata and fullscreen', async () => {
+    const events = [
+      { type: 'image', image_url: 'original-a.png', image_role: 'original', image_pair_id: 'a' },
+      { type: 'image', image_url: 'upscaled-a.png', image_role: 'upscaled', image_pair_id: 'a' },
+      { type: 'image', image_url: 'original-b.png', image_role: 'original', image_pair_id: 'b' },
+      { type: 'image', image_url: 'upscaled-b.png', image_role: 'upscaled', image_pair_id: 'b' },
+      { type: 'image', image_url: 'standalone.png' }
+    ]
+    const wrapper = await runCollageTest([collageFrame, ...events.map(event => `data: ${JSON.stringify(event)}\n`), completeFrame])
+    try {
+      const stages = wrapper.findAll('[data-testid="generated-images"] [data-testid="inline-image-stage"]')
+      const images = () => wrapper.findAll('[data-testid="generated-images"] img')
+      for (const stage of stages) {
+        vi.spyOn(stage.element, 'getBoundingClientRect').mockReturnValue({ width: 400, height: 400, left: 0, top: 0 } as DOMRect)
+      }
+      stages[0].element.dispatchEvent(new WheelEvent('wheel', { deltaY: -200, clientX: 200, clientY: 200 }))
+      await wrapper.vm.$nextTick()
+      expect(images()[0].attributes('style')).toBe(images()[1].attributes('style'))
+      expect(images()[2].attributes('style')).toContain('scale(1)')
+      expect(images()[3].attributes('style')).toContain('scale(1)')
+      expect(images()[4].attributes('style')).toContain('scale(1)')
+      expect(wrapper.get('[data-testid="reference-collage"] img').attributes('style')).toContain('scale(1)')
+      const metadata = images()[0].element.parentElement!.parentElement!.nextElementSibling as HTMLElement
+      expect(metadata.style.transform).toBe('')
+      const metadataWheel = new WheelEvent('wheel', { deltaY: 100, cancelable: true, bubbles: true })
+      metadata.dispatchEvent(metadataWheel)
+      expect(metadataWheel.defaultPrevented).toBe(false)
+      await stages[4].trigger('pointerdown', { button: 0, pointerId: 1, clientX: 200, clientY: 200 })
+      await stages[4].trigger('pointermove', { pointerId: 1, clientX: 240, clientY: 220 })
+      await stages[4].trigger('pointerup', { pointerId: 1, clientX: 240, clientY: 220 })
+      await stages[4].trigger('click')
+      expect(images()[4].attributes('style')).toContain('translate(10%, 5%)')
+      expect(wrapper.find('[data-testid="image-viewer"]').exists()).toBe(false)
+      await stages[0].trigger('click')
+      expect(wrapper.findAll('[data-testid="image-viewer"] img')).toHaveLength(2)
+      await wrapper.get('[data-testid="image-viewer-close"]').trigger('click')
+      expect(images()[0].attributes('style')).not.toContain('scale(1)')
+      const collageStage = wrapper.get('[data-testid="reference-collage"] [data-testid="inline-image-stage"]')
+      await collageStage.trigger('wheel', { deltaY: -200 })
+      expect(wrapper.get('[data-testid="reference-collage"] img').attributes('style')).not.toContain('scale(1)')
+    } finally { wrapper.unmount() }
+  })
+
+  it('retains inline zoom when a paired upscale arrives later and resets reused pair IDs on retry', async () => {
+    getAvailableModels.mockResolvedValue([{ id: 'gpt-image-2', display_name: 'Image' }])
+    let deliver!: (value: { done: false; value: Uint8Array }) => void
+    const encode = (events: unknown[]) => new TextEncoder().encode(events.map(event => `data: ${JSON.stringify(event)}\n`).join(''))
+    const original = { type: 'image', image_url: 'original.png', image_role: 'original', image_pair_id: 'a' }
+    const upscaled = { type: 'image', image_url: 'upscaled.png', image_role: 'upscaled', image_pair_id: 'a' }
+    const read = vi.fn()
+      .mockResolvedValueOnce({ done: false, value: encode([original]) })
+      .mockImplementationOnce(() => new Promise(resolve => { deliver = resolve }))
+      .mockResolvedValue({ done: true })
+    vi.mocked(fetch).mockResolvedValueOnce({ ok: true, body: { getReader: () => ({ read }) } } as unknown as Response)
+    const wrapper = mountModal({ id: 1, platform: 'openai', type: 'apikey', upstream_protocol: 'excel' }, false, true)
+    try {
+      await wrapper.setProps({ show: true })
+      await flushPromises()
+      await submitTest(wrapper)
+      const images = () => wrapper.findAll('[data-testid="generated-images"] img')
+      await wrapper.get('[data-testid="inline-image-stage"]').trigger('wheel', { deltaY: -200 })
+      const zoomed = images()[0].attributes('style')
+      deliver({ done: false, value: encode([upscaled, { type: 'test_complete', success: true }]) })
+      await flushPromises()
+      expect(images()).toHaveLength(2)
+      expect(images().map(image => image.attributes('style'))).toEqual([zoomed, zoomed])
+      vi.mocked(fetch).mockResolvedValue(createStreamResponse([`data: ${JSON.stringify(original)}\n`, completeFrame]))
+      await submitTest(wrapper)
+      await flushPromises()
+      expect(images()[0].attributes('style')).toContain('translate(0%, 0%) scale(1)')
+      await wrapper.setProps({ show: false })
+      expect(wrapper.find('[data-testid="inline-image-stage"]').exists()).toBe(false)
+    } finally { wrapper.unmount() }
+  })
+
+  it('assembles a 25 MiB encoded reference collage across SSE chunks without truncation', async () => {
+    const largeCollage = `data:image/png;base64,${'A'.repeat(Math.ceil(25 * 1024 * 1024 / 3) * 4)}`
+    const frame = `data: ${JSON.stringify({ type: 'reference_collage', image_url: largeCollage })}\r\n\r\n`
+    const chunks = []
+    for (let offset = 0; offset < frame.length; offset += 65536) chunks.push(frame.slice(offset, offset + 65536))
+    chunks.push(completeFrame.trimEnd())
+    const wrapper = await runCollageTest(chunks)
+    expect(wrapper.get('[data-testid="reference-collage"] img').attributes('src')).toBe(largeCollage)
+    expect(wrapper.find('[data-testid="test-error"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it.each(['retry', 'close', 'model', 'account'])('clears the reference collage and its lightbox on %s', async action => {
+    const wrapper = await runCollageTest([collageFrame, completeFrame])
+    await wrapper.get('[data-testid="reference-collage"] [data-testid="inline-image-stage"]').trigger('click')
+    if (action === 'retry') {
+      vi.mocked(fetch).mockResolvedValue(createStreamResponse([completeFrame]))
+      await submitTest(wrapper)
+    }
+    if (action === 'close') await wrapper.findAll('button').find(button => button.text() === 'common.close')!.trigger('click')
+    if (action === 'model') await wrapper.findAllComponents(Select)[0].vm.$emit('update:modelValue', 'gpt-image-2.5')
+    if (action === 'account') await wrapper.setProps({ account: { id: 2, platform: 'openai', type: 'apikey', upstream_protocol: 'excel' } as any })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="reference-collage"]').exists()).toBe(false)
+    expect(wrapper.find('img[alt="admin.accounts.imageLightboxAlt"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it.each([
+    { ending: ['data: {"type":"error","error":"failed"}\n', completeFrame] },
+    { ending: ['data: {"type":"test_complete","success":false}\n'] },
+    { ending: [] }
+  ])('clears the reference collage on a failed or incomplete stream: %j', async ({ ending }) => {
+    const wrapper = await runCollageTest([collageFrame, ...ending])
+    expect(wrapper.find('[data-testid="reference-collage"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="test-error"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('ignores late collage image load and error events after clearing', async () => {
+    const wrapper = await runCollageTest([collageFrame, completeFrame])
+    const oldImage = wrapper.get('[data-testid="reference-collage"] img')
+    Object.defineProperties(oldImage.element, { naturalWidth: { value: 120 }, naturalHeight: { value: 80 } })
+    const errorHandler = vi.fn()
+    wrapper.vm.$.appContext.config.errorHandler = errorHandler
+    await wrapper.setProps({ show: false })
+    await oldImage.trigger('load')
+    await oldImage.trigger('error')
+    expect(errorHandler).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="reference-collage"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it.each([collage, 'data:image/png;base64,TkVX'])('keeps replacement collage metadata isolated from old DOM events: %s', async nextURL => {
+    const wrapper = await runCollageTest([collageFrame, completeFrame])
+    const oldImage = wrapper.get('[data-testid="reference-collage"] img')
+    Object.defineProperties(oldImage.element, { naturalWidth: { value: 120 }, naturalHeight: { value: 80 } })
+    const errorHandler = vi.fn()
+    wrapper.vm.$.appContext.config.errorHandler = errorHandler
+    vi.mocked(fetch).mockResolvedValue(createStreamResponse([
+      `data: ${JSON.stringify({ type: 'reference_collage', image_url: nextURL })}\n`, completeFrame
+    ]))
+    await submitTest(wrapper)
+    await flushPromises()
+    const nextImage = wrapper.get('[data-testid="reference-collage"] img')
+    expect(nextImage.element).not.toBe(oldImage.element)
+    Object.defineProperties(nextImage.element, { naturalWidth: { value: 2048 }, naturalHeight: { value: 1024 } })
+    await nextImage.trigger('load')
+    await oldImage.trigger('load')
+    expect(wrapper.get('[data-testid="reference-collage"] [data-testid="image-natural-size"]').text()).toContain('2048x1024')
+    await oldImage.trigger('error')
+    expect(wrapper.get('[data-testid="reference-collage"] [data-testid="image-natural-size"]').text()).toContain('2048x1024')
+    expect(errorHandler).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('clears the reference collage when the stream reader fails', async () => {
+    const wrapper = await runCollageTest([collageFrame], new Error('connection lost'))
+    expect(wrapper.find('[data-testid="reference-collage"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="test-error"]').text()).toContain('connection lost')
+    wrapper.unmount()
+  })
+
+  it('keeps the current model collage when an earlier model stream delivers late events', async () => {
+    let resolveRead!: (value: { done: boolean; value: Uint8Array }) => void
+    const cancel = vi.fn()
     getAvailableModels.mockResolvedValue([
       { id: 'gpt-image-2', display_name: 'Image' },
       { id: 'gpt-image-2.5', display_name: 'Image 2.5' }
     ])
-    global.fetch = vi.fn().mockResolvedValue(
-      createStreamResponse([
-        'data: {"type":"test_start","model":"grok-4.3"}\n',
-        'data: {"type":"content","text":"ok"}\n',
-        'data: {"type":"test_complete","success":true}\n'
-      ])
-    ) as any
+    vi.mocked(fetch).mockResolvedValueOnce({
+      ok: true,
+      body: { getReader: () => ({
+        read: vi.fn(() => new Promise(resolve => { resolveRead = resolve })), cancel
+      }) }
+    } as unknown as Response)
+    const wrapper = mountModal({ id: 1, platform: 'openai', type: 'apikey', upstream_protocol: 'excel' })
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+    await submitTest(wrapper)
+    wrapper.findAllComponents(Select).find(select => select.attributes('value-key') === 'id')!.vm.$emit('update:modelValue', 'gpt-image-2.5')
+    await flushPromises()
+    const current = 'data:image/png;base64,Q1VSUkVOVA=='
+    vi.mocked(fetch).mockResolvedValueOnce(createStreamResponse([
+      `data: ${JSON.stringify({ type: 'reference_collage', image_url: current })}\n`,
+      'data: {"type":"test_start","model":"gpt-image-2.5"}\n',
+      completeFrame
+    ]))
+    await submitTest(wrapper)
+    await flushPromises()
+    resolveRead({ done: false, value: new TextEncoder().encode(collageFrame + 'data: {"type":"error","error":"old failure"}\n') })
+    await flushPromises()
+    expect(cancel).toHaveBeenCalledOnce()
+    expect(wrapper.get('[data-testid="reference-collage"] img').attributes('src')).toBe(current)
+    expect(wrapper.find('[data-testid="test-error"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
 
   it('does not show an empty reference collage for streams without a collage', async () => {
     const wrapper = await runCollageTest([completeFrame])

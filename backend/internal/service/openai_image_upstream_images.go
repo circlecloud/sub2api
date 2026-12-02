@@ -429,6 +429,14 @@ func resolveOpenAIImageAPIUpstreamModel(account *Account, requestModel string) s
 	return requestModel
 }
 
+func (s *OpenAIGatewayService) buildOpenAIImageImagesUpstreamBody(ctx context.Context, task *OpenAIImageTask, parsed *OpenAIImagesRequest, upstreamModel string, textAsImage ...bool) ([]byte, string, error) {
+	body, contentType, err := s.buildOpenAIImageImagesUpstreamBodyWithReferences(ctx, task, parsed, upstreamModel, textAsImage...)
+	if err != nil {
+		return nil, "", err
+	}
+	return rewriteOpenAIImageUpstreamPartialBudget(task, body, contentType, false)
+}
+
 func (s *OpenAIGatewayService) buildOpenAIImageImagesUpstreamBodyWithReferences(ctx context.Context, task *OpenAIImageTask, parsed *OpenAIImagesRequest, upstreamModel string, textAsImage ...bool) ([]byte, string, error) {
 	if parsed == nil {
 		return nil, "", fmt.Errorf("images request is required")

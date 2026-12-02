@@ -3,6 +3,7 @@ package middleware
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -210,6 +211,36 @@ func TestCORSPublicMCPOAuthPreflightRejectsUnsupportedMethods(t *testing.T) {
 		assert.Equal(t, http.StatusForbidden, w.Code)
 		assert.Empty(t, w.Header().Get("Access-Control-Allow-Origin"))
 		assert.Empty(t, w.Header().Get("Access-Control-Allow-Credentials"))
+	}
+}
+
+func TestCORS_ImageUpscalePreflightHeaders(t *testing.T) {
+	headers := []string{"X-Image-Upscale", "X-Image-Upscale-Model", "X-Image-Upscale-Quality", "X-Image-Upscale-Size", "X-Image-Upscale-Original", "X-Image-Upscale-Output-Format", "X-Image-Upscale-Output-Compression", "X-Image-Upscale-Background"}
+	middleware := CORS(config.CORSConfig{AllowedOrigins: []string{"https://allowed.example.com"}, AllowCredentials: true})
+	for _, allowed := range []bool{false, true} {
+		origin := "https://blocked.example.com"
+		if allowed {
+			origin = "https://allowed.example.com"
+		}
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodOptions, "/v1/images/generations", nil)
+		c.Request.Header.Set("Origin", origin)
+		c.Request.Header.Set("Access-Control-Request-Method", http.MethodPost)
+		c.Request.Header.Set("Access-Control-Request-Headers", strings.Join(headers, ", "))
+		middleware(c)
+		if !allowed {
+			assert.Equal(t, http.StatusForbidden, w.Code)
+			assert.Empty(t, w.Header().Get("Access-Control-Allow-Headers"))
+			assert.Empty(t, w.Header().Get("Access-Control-Allow-Origin"))
+			continue
+		}
+		assert.Equal(t, http.StatusNoContent, w.Code)
+		for _, header := range headers {
+			assert.Contains(t, strings.Split(w.Header().Get("Access-Control-Allow-Headers"), ", "), header)
+		}
+		assert.Equal(t, origin, w.Header().Get("Access-Control-Allow-Origin"))
+		assert.Equal(t, "true", w.Header().Get("Access-Control-Allow-Credentials"))
 	}
 }
 

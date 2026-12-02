@@ -1670,8 +1670,32 @@ func (h *AccountHandler) Test(c *gin.Context) {
 		return
 	}
 	opts := service.AccountTestOptions{
-		ImageDataURL: req.ImageDataURL,
-		AudioDataURL: req.AudioDataURL,
+		ImageSize:                     imageSize,
+		GeminiAspectRatio:             geminiAspectRatio,
+		GeminiImageSize:               geminiImageSize,
+		ImageUpscale:                  req.ImageUpscale,
+		ImageUpscaleSize:              upscaleSize,
+		ImageUpscaleQuality:           upscaleQuality,
+		ImageUpscaleModel:             req.ImageUpscaleModel,
+		ImageUpscaleTextRestore:       req.ImageUpscaleTextRestore,
+		ImageUpscaleOriginal:          req.ImageUpscaleOriginal,
+		ImageUpscaleOutputFormat:      req.ImageUpscaleOutputFormat,
+		ImageUpscaleOutputCompression: req.ImageUpscaleOutputCompression,
+		ImageUpscaleBackground:        req.ImageUpscaleBackground,
+		Quality:                       quality,
+		OutputFormat:                  outputFormat,
+		FrameCount:                    req.FrameCount,
+		FrameDurationMS:               req.FrameDurationMS,
+		SVG:                           req.SVG,
+		ImageDataURL:                  req.ImageDataURL,
+		ImageDataURLs:                 req.ImageDataURLs,
+		TextFiles:                     req.TextFiles,
+		AudioDataURL:                  req.AudioDataURL,
+	}
+
+	if err := opts.ApplyImageUpscaleEncoding(&service.OpenAIImageTask{}); err != nil {
+		response.BadRequest(c, err.Error())
+		return
 	}
 
 	// Use AccountTestService to test the account with SSE streaming

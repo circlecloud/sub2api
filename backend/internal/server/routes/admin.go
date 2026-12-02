@@ -690,6 +690,9 @@ func registerSettingsRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpA
 		adminSettings.POST("/openai/model-lists/sync", h.Admin.Setting.SyncOpenAIModelList)
 		adminSettings.GET("/openai/excel/model-lists/accounts", h.Admin.Setting.SearchOpenAIExcelModelListAccounts)
 		adminSettings.POST("/openai/excel/model-lists/sync", h.Admin.Setting.SyncOpenAIExcelModelList)
+		adminSettings.GET("/image-upscale", h.Admin.Setting.GetImageUpscaleSettings)
+		adminSettings.PUT("/image-upscale", h.Admin.Setting.UpdateImageUpscaleSettings)
+		adminSettings.POST("/image-upscale/health", h.Admin.Setting.CheckImageUpscaleHealth)
 		// FireFly 原生匿名链路设置（独立的 GET/PUT，与 OpenAI-compatible 配置解耦）
 		adminSettings.GET("/firefly", h.Admin.Setting.GetFireFlySettings)
 		adminSettings.PUT("/firefly", h.Admin.Setting.UpdateFireFlySettings)
