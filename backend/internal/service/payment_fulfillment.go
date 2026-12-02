@@ -141,7 +141,7 @@ func (s *PaymentService) confirmPayment(ctx context.Context, oid int64, tradeNo 
 		s.writeAuditLog(ctx, o.ID, "PAYMENT_AMOUNT_MISMATCH", pk, map[string]any{"expected": o.PayAmount, "paid": paid, "tradeNo": tradeNo})
 		return fmt.Errorf("amount mismatch: expected %s, got %s", strconv.FormatFloat(o.PayAmount, 'f', -1, 64), strconv.FormatFloat(paid, 'f', -1, 64))
 	}
-	return s.toPaid(ctx, o, tradeNo, paid, pk)
+	return s.toPaid(ctx, o, tradeNo, paid, pk, metadata)
 }
 
 func paymentAmountToleranceForCurrency(currency string) float64 {
@@ -175,7 +175,7 @@ func expectedNotificationProviderKey(registry *payment.Registry, orderPaymentTyp
 	return strings.TrimSpace(orderPaymentType)
 }
 
-func (s *PaymentService) toPaid(ctx context.Context, o *dbent.PaymentOrder, tradeNo string, paid float64, pk string) error {
+func (s *PaymentService) toPaid(ctx context.Context, o *dbent.PaymentOrder, tradeNo string, paid float64, pk string, metadata map[string]string) error {
 	previousStatus := o.Status
 	now := time.Now()
 	grace := now.Add(-paymentGraceMinutes * time.Minute)
@@ -210,7 +210,7 @@ func (s *PaymentService) toPaid(ctx context.Context, o *dbent.PaymentOrder, trad
 			"reason":          "webhook payment success received after order " + previousStatus,
 		})
 	}
-	s.writeAuditLog(ctx, o.ID, "ORDER_PAID", pk, map[string]any{"tradeNo": tradeNo, "paidAmount": paid})
+	s.writeAuditLog(ctx, o.ID, "ORDER_PAID", pk, buildOrderPaidAuditDetail(pk, tradeNo, paid, metadata))
 	return s.executeFulfillment(ctx, o.ID)
 }
 
@@ -438,8 +438,19 @@ func (s *PaymentService) doBalance(ctx context.Context, o *dbent.PaymentOrder, l
 		if err := s.applyAffiliateRebateForOrder(ctx, o); err != nil {
 			return err
 		}
-		// Code already created and redeemed — just mark completed
-		return s.markCompleted(ctx, o, lease, "RECHARGE_SUCCESS")
+		if s.hasAuditLog(ctx, o.ID, "RECHARGE_SUCCESS") {
+			return s.completeOrder(ctx, o, lease)
+		}
+		userAfter, err := s.userRepo.GetByID(ctx, o.UserID)
+		if err != nil {
+			return fmt.Errorf("get user after existing redeem: %w", err)
+		}
+		balanceAfter := userAfter.Balance
+		balanceBefore := balanceAfter - o.Amount
+		if balanceBefore < 0 {
+			balanceBefore = 0
+		}
+		return s.markCompleted(ctx, o, lease, "RECHARGE_SUCCESS", buildRechargeSuccessAuditDetail(o, balanceBefore, balanceAfter, true))
 	case redeemActionCreate:
 		rc := &RedeemCode{Code: o.RechargeCode, Type: RedeemTypeBalance, Value: o.Amount, Status: StatusUnused}
 		if err := s.redeemService.CreateCode(ctx, rc); err != nil {
@@ -448,16 +459,24 @@ func (s *PaymentService) doBalance(ctx context.Context, o *dbent.PaymentOrder, l
 	case redeemActionRedeem:
 		// Code exists but unused — skip creation, proceed to redeem
 	}
+	userBefore, err := s.userRepo.GetByID(ctx, o.UserID)
+	if err != nil {
+		return fmt.Errorf("get user before redeem: %w", err)
+	}
 	if _, err := s.redeemService.redeemForPaymentFulfillment(ctx, o.UserID, o.RechargeCode); err != nil {
 		return fmt.Errorf("redeem balance: %w", err)
+	}
+	userAfter, err := s.userRepo.GetByID(ctx, o.UserID)
+	if err != nil {
+		return fmt.Errorf("get user after redeem: %w", err)
 	}
 	if err := s.applyAffiliateRebateForOrder(ctx, o); err != nil {
 		return err
 	}
-	return s.markCompleted(ctx, o, lease, "RECHARGE_SUCCESS")
+	return s.markCompleted(ctx, o, lease, "RECHARGE_SUCCESS", buildRechargeSuccessAuditDetail(o, userBefore.Balance, userAfter.Balance, false))
 }
 
-func (s *PaymentService) markCompleted(ctx context.Context, o *dbent.PaymentOrder, lease *paymentFulfillmentLease, auditAction string) error {
+func (s *PaymentService) completeOrder(ctx context.Context, o *dbent.PaymentOrder, lease *paymentFulfillmentLease) error {
 	if lease == nil {
 		return errors.New("missing payment fulfillment lease")
 	}
@@ -477,12 +496,15 @@ func (s *PaymentService) markCompleted(ctx context.Context, o *dbent.PaymentOrde
 		}
 		return infraerrors.Conflict("CONFLICT", "fulfillment lease was lost before completion")
 	}
+	return nil
+}
+
+func (s *PaymentService) markCompleted(ctx context.Context, o *dbent.PaymentOrder, lease *paymentFulfillmentLease, auditAction string, detail map[string]any) error {
+	if err := s.completeOrder(ctx, o, lease); err != nil {
+		return err
+	}
 	if !s.hasAuditLog(ctx, o.ID, auditAction) {
-		s.writeAuditLog(ctx, o.ID, auditAction, "system", map[string]any{
-			"rechargeCode":   o.RechargeCode,
-			"creditedAmount": o.Amount,
-			"payAmount":      o.PayAmount,
-		})
+		s.writeAuditLog(ctx, o.ID, auditAction, "system", detail)
 		s.dispatchPaymentFulfillmentNotification(o, auditAction)
 	}
 	return nil
@@ -565,6 +587,17 @@ func (s *PaymentService) sendSubscriptionPurchaseSuccessNotification(ctx context
 	})
 }
 
+func (s *PaymentService) loadSubscriptionForAudit(ctx context.Context, userID, groupID int64) *UserSubscription {
+	if s == nil || s.subscriptionSvc == nil || s.subscriptionSvc.userSubRepo == nil || userID <= 0 || groupID <= 0 {
+		return nil
+	}
+	sub, err := s.subscriptionSvc.userSubRepo.GetByUserIDAndGroupID(ctx, userID, groupID)
+	if err != nil {
+		return nil
+	}
+	return sub
+}
+
 func (s *PaymentService) ExecuteSubscriptionFulfillment(ctx context.Context, oid int64) error {
 	o, err := s.entClient.PaymentOrder.Get(ctx, oid)
 	if err != nil {
@@ -603,13 +636,15 @@ func (s *PaymentService) doSub(ctx context.Context, o *dbent.PaymentOrder, lease
 	if err != nil || g.Status != payment.EntityStatusActive {
 		return fmt.Errorf("group %d no longer exists or inactive", gid)
 	}
+	beforeSub := s.loadSubscriptionForAudit(ctx, o.UserID, gid)
 	if err := s.ensurePaymentSubscriptionAssigned(ctx, o, gid, days); err != nil {
 		return err
 	}
+	afterSub := s.loadSubscriptionForAudit(ctx, o.UserID, gid)
 	if err := s.applyAffiliateRebateForOrder(ctx, o); err != nil {
 		return err
 	}
-	return s.markCompleted(ctx, o, lease, "SUBSCRIPTION_SUCCESS")
+	return s.markCompleted(ctx, o, lease, "SUBSCRIPTION_SUCCESS", buildSubscriptionSuccessAuditDetail(o, beforeSub, afterSub))
 }
 
 func (s *PaymentService) ensurePaymentSubscriptionAssigned(ctx context.Context, o *dbent.PaymentOrder, groupID int64, days int) error {
@@ -635,7 +670,7 @@ func (s *PaymentService) ensurePaymentSubscriptionAssigned(ctx context.Context, 
 		orderNote := paymentSubscriptionOrderNote(o.ID)
 		existing, lookupErr := s.subscriptionSvc.userSubRepo.GetByUserIDAndGroupID(txCtx, o.UserID, groupID)
 		switch {
-		case lookupErr == nil && existing != nil && hasPaymentSubscriptionOrderNote(existing.Notes, orderNote):
+		case lookupErr == nil && existing != nil && subscriptionNotesContainExactLine(existing.Notes, orderNote):
 			recoveredFromNote = true
 		case lookupErr != nil && !errors.Is(lookupErr, ErrSubscriptionNotFound):
 			return fmt.Errorf("check existing subscription assignment: %w", lookupErr)
@@ -701,9 +736,12 @@ func paymentSubscriptionOrderNote(orderID int64) string {
 	return fmt.Sprintf("payment order %d", orderID)
 }
 
-func hasPaymentSubscriptionOrderNote(notes string, orderNote string) bool {
-	for _, line := range strings.Split(strings.ReplaceAll(notes, "\r\n", "\n"), "\n") {
-		if strings.TrimSpace(line) == orderNote {
+func subscriptionNotesContainExactLine(notes, line string) bool {
+	if line == "" {
+		return false
+	}
+	for _, part := range strings.Split(strings.ReplaceAll(notes, "\r\n", "\n"), "\n") {
+		if strings.TrimSpace(part) == line {
 			return true
 		}
 	}
