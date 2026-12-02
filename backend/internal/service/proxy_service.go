@@ -16,9 +16,11 @@ var (
 
 type ProxyRepository interface {
 	Create(ctx context.Context, proxy *Proxy) error
+	CreateWithPoolMembers(ctx context.Context, proxy *Proxy, members []ProxyPoolMember) error
 	GetByID(ctx context.Context, id int64) (*Proxy, error)
 	ListByIDs(ctx context.Context, ids []int64) ([]Proxy, error)
 	Update(ctx context.Context, proxy *Proxy) error
+	UpdateWithPoolMembers(ctx context.Context, proxy *Proxy, members []ProxyPoolMember) error
 	Delete(ctx context.Context, id int64) error
 
 	List(ctx context.Context, params pagination.PaginationParams) ([]Proxy, *pagination.PaginationResult, error)

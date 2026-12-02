@@ -843,6 +843,27 @@ func (e *UpstreamFailoverError) ShouldReportAccountScheduleFailure() bool {
 }
 
 
+func (e *UpstreamFailoverError) ProxyPoolStatusCode() int {
+	if e == nil {
+		return 0
+	}
+	return e.StatusCode
+}
+
+func (e *UpstreamFailoverError) ProxyPoolRetryAfter() time.Duration {
+	if e == nil {
+		return 0
+	}
+	return retryAfterDurationFromHeader(e.ResponseHeaders)
+}
+
+func (e *UpstreamFailoverError) ProxyPoolResponseHeaders() http.Header {
+	if e == nil {
+		return nil
+	}
+	return e.ResponseHeaders
+}
+
 // sseStreamErrorEventError 表示上游 SSE 流体内出现 event:error 帧。
 // RawData 是该事件 data: 行的原始 JSON 字符串
 // （Anthropic 标准结构 {"type":"error","error":{"type":"...","message":"..."}}）。

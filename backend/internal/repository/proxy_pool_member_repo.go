@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"strconv"
+	"strings"
 	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
@@ -146,6 +147,140 @@ func (r *proxyPoolMemberRepository) RecordProxyPoolMemberSuccess(ctx context.Con
 	return err
 }
 
+func (r *proxyPoolMemberRepository) ListPersistedReadyMembers(ctx context.Context, input service.ProxyPoolPersistedReadyQuery) ([]service.ProxyPoolMember, error) {
+	now := input.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	limit := input.Limit
+	if limit <= 0 {
+		limit = service.DefaultProxyPoolCandidateScanBatchSize
+	}
+	entryTTLSeconds := input.EntryTTLSeconds
+	if entryTTLSeconds <= 0 {
+		entryTTLSeconds = service.DefaultProxyPoolCandidateEntryTTLSeconds
+	}
+	memberIDs := input.MemberIDs
+	if memberIDs == nil {
+		memberIDs = []int64{}
+	}
+	excludeMemberIDs := input.ExcludeMemberIDs
+	if excludeMemberIDs == nil {
+		excludeMemberIDs = []int64{}
+	}
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT id, proxy_id, raw_url, normalized_url, scheme, name, status, enabled, weight, priority, sort_order,
+		       latency_ms, last_error, last_checked_at, disabled_until, success_count, failure_count, consecutive_failures,
+		       created_at, updated_at, deleted_at
+		FROM proxy_pool_members
+		WHERE proxy_id = $1
+		  AND deleted_at IS NULL
+		  AND status = $2
+		  AND enabled = true
+		  AND (disabled_until IS NULL OR disabled_until <= $3)
+		  AND latency_ms IS NOT NULL
+		  AND last_error IS NULL
+		  AND last_checked_at IS NOT NULL
+		  AND last_checked_at + ($4::text || ' seconds')::interval > $3
+		  AND (cardinality($5::bigint[]) = 0 OR id = ANY($5::bigint[]))
+		  AND (cardinality($6::bigint[]) = 0 OR NOT (id = ANY($6::bigint[])))
+		ORDER BY latency_ms ASC NULLS LAST, last_checked_at DESC, sort_order ASC, id ASC
+		LIMIT $7
+	`, input.PoolID, service.ProxyPoolMemberStatusActive, now, entryTTLSeconds, pq.Array(memberIDs), pq.Array(excludeMemberIDs), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	return scanProxyPoolMembers(rows)
+}
+
+func (r *proxyPoolMemberRepository) ListCandidateProbeMembers(ctx context.Context, input service.ProxyPoolCandidateProbeQuery) ([]service.ProxyPoolMember, error) {
+	now := input.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	limit := input.Limit
+	if limit <= 0 {
+		limit = service.DefaultProxyPoolCandidateScanBatchSize
+	}
+	memberIDs := input.MemberIDs
+	if memberIDs == nil {
+		memberIDs = []int64{}
+	}
+	excludeMemberIDs := input.ExcludeMemberIDs
+	if excludeMemberIDs == nil {
+		excludeMemberIDs = []int64{}
+	}
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT id, proxy_id, raw_url, normalized_url, scheme, name, status, enabled, weight, priority, sort_order,
+		       latency_ms, last_error, last_checked_at, disabled_until, success_count, failure_count, consecutive_failures,
+		       created_at, updated_at, deleted_at
+		FROM proxy_pool_members
+		WHERE proxy_id = $1
+		  AND deleted_at IS NULL
+		  AND status = $2
+		  AND enabled = true
+		  AND (disabled_until IS NULL OR disabled_until <= $3)
+		  AND (cardinality($4::bigint[]) = 0 OR id = ANY($4::bigint[]))
+		  AND (cardinality($5::bigint[]) = 0 OR NOT (id = ANY($5::bigint[])))
+		ORDER BY last_checked_at ASC NULLS FIRST, sort_order ASC, id ASC
+		LIMIT $6
+	`, input.PoolID, service.ProxyPoolMemberStatusActive, now, pq.Array(memberIDs), pq.Array(excludeMemberIDs), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	return scanProxyPoolMembers(rows)
+}
+
+func (r *proxyPoolMemberRepository) RecordProxyPoolMemberProbeSuccess(ctx context.Context, input service.ProxyPoolMemberProbeSuccessInput) error {
+	now := input.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	_, err := r.db.ExecContext(ctx, `
+		UPDATE proxy_pool_members
+		SET latency_ms = $3,
+		    last_error = CASE
+		        WHEN last_error = 'upstream status 429' AND disabled_until > $4 THEN last_error
+		        ELSE NULL
+		    END,
+		    last_checked_at = $4,
+		    disabled_until = CASE
+		        WHEN last_error = 'upstream status 429' AND disabled_until > $4 THEN disabled_until
+		        ELSE NULL
+		    END
+		WHERE id = $1 AND proxy_id = $2 AND deleted_at IS NULL
+	`, input.MemberID, input.PoolID, input.LatencyMs, now)
+	return err
+}
+
+func (r *proxyPoolMemberRepository) RecordProxyPoolMemberProbeFailure(ctx context.Context, input service.ProxyPoolMemberProbeFailureInput) error {
+	cooldownSeconds := input.CooldownSeconds
+	if cooldownSeconds <= 0 {
+		cooldownSeconds = service.DefaultProxyPoolCandidateFailureCooldownSeconds
+	}
+	now := input.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	_, err := r.db.ExecContext(ctx, `
+		UPDATE proxy_pool_members
+		SET latency_ms = NULL,
+		    last_error = CASE
+		        WHEN last_error = 'upstream status 429' AND disabled_until > $4 THEN last_error
+		        ELSE $3
+		    END,
+		    last_checked_at = $4,
+		    disabled_until = CASE
+		        WHEN last_error = 'upstream status 429' AND disabled_until > $4 THEN disabled_until
+		        ELSE $4::timestamptz + ($5::text || ' seconds')::interval
+		    END
+		WHERE id = $1 AND proxy_id = $2 AND deleted_at IS NULL
+	`, input.MemberID, input.PoolID, truncateProxyPoolError(input.Error), now, cooldownSeconds)
+	return err
+}
+
 func (r *proxyPoolMemberRepository) ListAvailableMembers(ctx context.Context, poolID int64, now time.Time) ([]service.ProxyPoolMember, error) {
 	rows, err := r.db.QueryContext(ctx, `
 		SELECT id, proxy_id, raw_url, normalized_url, scheme, name, status, enabled, weight, priority, sort_order,
@@ -270,6 +405,13 @@ func timePtrValue(v *time.Time) any {
 		return nil
 	}
 	return *v
+}
+
+func truncateProxyPoolError(msg string) string {
+	if len(msg) <= 255 {
+		return msg
+	}
+	return msg[:255]
 }
 
 var _ service.ProxyPoolMemberRepository = (*proxyPoolMemberRepository)(nil)

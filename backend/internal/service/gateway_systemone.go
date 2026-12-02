@@ -62,6 +62,7 @@ func (s *GatewayService) ForwardSystemOne(ctx context.Context, c *gin.Context, a
 	if err != nil {
 		return nil, fmt.Errorf("resolve proxy: %w", err)
 	}
+	defer releaseProxy()
 	SetOpsUpstreamModel(c, upstreamModel)
 	resp, err := s.httpUpstream.Do(req, proxyURL, account.ID, account.Concurrency)
 	if err != nil {

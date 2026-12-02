@@ -45,6 +45,26 @@ type Proxy struct {
 	BackupProxyID  *int64
 	ExpiryWarnDays int
 
+	PoolStrategy                        string
+	PoolEngine                          string
+	PoolHealthCheckURL                  string
+	PoolCheckIntervalSeconds            int
+	PoolFailThreshold                   int
+	PoolRecoverySeconds                 int
+	PoolSwitchOnStatus                  bool
+	PoolAutoDisableOnFailure            bool
+	PoolSwitchStatusCodes               []int
+	PoolCandidateEnabled                bool
+	PoolCandidateEnabledSet             bool
+	PoolCandidateSize                   int
+	PoolCandidateRefillBelow            int
+	PoolCandidateEntryTTLSeconds        int
+	PoolCandidateProbeIntervalSeconds   int
+	PoolCandidateProbeTimeoutSeconds    int
+	PoolCandidateProbeConcurrency       int
+	PoolCandidateFailureCooldownSeconds int
+	PoolCandidateScanBatchSize          int
+	PoolLinks                           string
 }
 
 func (p *Proxy) IsActive() bool {

@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openaisentinel"
 	"github.com/stretchr/testify/require"
 )
 
@@ -25,6 +26,83 @@ func TestFinalizeProxyQualityResult_ScoreAndGrade(t *testing.T) {
 	require.Contains(t, result.Summary, "告警 1 项")
 	require.Contains(t, result.Summary, "失败 1 项")
 	require.Contains(t, result.Summary, "挑战 1 项")
+}
+
+func TestProxyQualityTargetsIncludesChatGPTLogin(t *testing.T) {
+	var target *proxyQualityTarget
+	for i := range proxyQualityTargets {
+		if proxyQualityTargets[i].Target == "chatgpt_login" {
+			target = &proxyQualityTargets[i]
+			break
+		}
+	}
+	require.NotNil(t, target)
+	require.Equal(t, "https://chatgpt.com/", target.URL)
+	require.Equal(t, http.MethodGet, target.Method)
+	_, ok := target.AllowedStatuses[http.StatusOK]
+	require.True(t, ok)
+	require.True(t, target.BrowserFingerprint)
+	require.Equal(t, openaisentinel.DefaultUserAgent, target.UserAgent)
+}
+
+func TestRunProxyQualityTarget_ChatGPTLoginUsesOpenAILoginUserAgent(t *testing.T) {
+	userAgents := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		userAgents <- r.Header.Get("User-Agent")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	target := proxyQualityTarget{
+		Target:    "chatgpt_login",
+		URL:       server.URL,
+		Method:    http.MethodGet,
+		UserAgent: openaisentinel.DefaultUserAgent,
+		AllowedStatuses: map[int]struct{}{
+			http.StatusOK: {},
+		},
+		BrowserFingerprint: true,
+	}
+
+	item := runProxyQualityTarget(context.Background(), server.Client(), target)
+	require.Equal(t, "pass", item.Status)
+	require.Equal(t, openaisentinel.DefaultUserAgent, <-userAgents)
+}
+
+func TestRunProxyQualityTarget_ChatGPTLoginPassAndChallenge(t *testing.T) {
+	okServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("<html>ok</html>"))
+	}))
+	defer okServer.Close()
+
+	challengeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.Header().Set("cf-ray", "chatgpt-ray-403")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte("<!DOCTYPE html><title>Just a moment...</title><script>window._cf_chl_opt={};</script>"))
+	}))
+	defer challengeServer.Close()
+
+	target := proxyQualityTarget{
+		Target: "chatgpt_login",
+		URL:    okServer.URL,
+		Method: http.MethodGet,
+		AllowedStatuses: map[int]struct{}{
+			http.StatusOK: {},
+		},
+		BrowserFingerprint: true,
+	}
+
+	pass := runProxyQualityTarget(context.Background(), okServer.Client(), target)
+	require.Equal(t, "pass", pass.Status)
+	require.Equal(t, http.StatusOK, pass.HTTPStatus)
+
+	target.URL = challengeServer.URL
+	challenge := runProxyQualityTarget(context.Background(), challengeServer.Client(), target)
+	require.Equal(t, "challenge", challenge.Status)
+	require.Equal(t, http.StatusForbidden, challenge.HTTPStatus)
+	require.Equal(t, "chatgpt-ray-403", challenge.CFRay)
 }
 
 func TestRunProxyQualityTarget_CloudflareChallenge(t *testing.T) {

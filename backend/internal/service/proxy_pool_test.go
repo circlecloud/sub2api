@@ -3,6 +3,8 @@ package service
 import (
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestProxyPoolDefaultsAndNormalize(t *testing.T) {
@@ -123,6 +125,56 @@ func TestProxyPoolStickyAccountPrefersOneIPPerAccount(t *testing.T) {
 	}
 }
 
+func TestProxyPoolStickyAccountRebalancesSharedAssignmentsWhenNewMemberAvailable(t *testing.T) {
+	t.Parallel()
+
+	selector := NewProxyPoolSelector()
+	initialMembers := []ProxyPoolMember{
+		{ID: 1, ProxyID: 9, NormalizedURL: "socks5://a:1080", Status: ProxyPoolMemberStatusActive, Enabled: true},
+		{ID: 2, ProxyID: 9, NormalizedURL: "socks5://b:1080", Status: ProxyPoolMemberStatusActive, Enabled: true},
+	}
+	fullMembers := []ProxyPoolMember{
+		{ID: 1, ProxyID: 9, NormalizedURL: "socks5://a:1080", Status: ProxyPoolMemberStatusActive, Enabled: true},
+		{ID: 2, ProxyID: 9, NormalizedURL: "socks5://b:1080", Status: ProxyPoolMemberStatusActive, Enabled: true},
+		{ID: 3, ProxyID: 9, NormalizedURL: "socks5://c:1080", Status: ProxyPoolMemberStatusActive, Enabled: true},
+	}
+
+	selectedByAccount := map[int64]int64{}
+	for _, accountID := range []int64{101, 202, 303} {
+		selected, err := selector.Select(PoolStrategyStickyAccount, 9, accountID, "api.openai.com", initialMembers)
+		if err != nil {
+			t.Fatalf("initial select account %d failed: %v", accountID, err)
+		}
+		selectedByAccount[accountID] = selected.ID
+	}
+	owners := map[int64]int{}
+	var sharedAccount int64
+	for accountID, memberID := range selectedByAccount {
+		owners[memberID]++
+		if owners[memberID] > 1 {
+			sharedAccount = accountID
+		}
+	}
+	if sharedAccount == 0 {
+		t.Fatalf("initial two-member pool should force one shared assignment, got %v", selectedByAccount)
+	}
+
+	seenAfterRefill := map[int64]struct{}{}
+	for _, accountID := range []int64{101, 202, 303} {
+		selected, err := selector.Select(PoolStrategyStickyAccount, 9, accountID, "api.openai.com", fullMembers)
+		if err != nil {
+			t.Fatalf("refill select account %d failed: %v", accountID, err)
+		}
+		if _, exists := seenAfterRefill[selected.ID]; exists {
+			t.Fatalf("shared sticky assignments should rebalance when unused member is available: member %d reused after refill", selected.ID)
+		}
+		seenAfterRefill[selected.ID] = struct{}{}
+	}
+	if len(seenAfterRefill) != len(fullMembers) {
+		t.Fatalf("expected all refilled members to be used, got %v", seenAfterRefill)
+	}
+}
+
 func TestProxyPoolStickyAccountReusesLeastOwnedWhenMembersInsufficient(t *testing.T) {
 	t.Parallel()
 
@@ -145,6 +197,69 @@ func TestProxyPoolStickyAccountReusesLeastOwnedWhenMembersInsufficient(t *testin
 	}
 	if diff := owners[1] - owners[2]; diff < -1 || diff > 1 {
 		t.Fatalf("expected least-owned reuse to keep distribution balanced, got owners=%v", owners)
+	}
+}
+
+func TestProxyPoolStickyAccountReservationSurvivesRequestEnd(t *testing.T) {
+	t.Parallel()
+
+	selector := NewProxyPoolSelector()
+	members := []ProxyPoolMember{
+		{ID: 1, ProxyID: 9, NormalizedURL: "socks5://a:1080", Status: ProxyPoolMemberStatusActive, Enabled: true},
+		{ID: 2, ProxyID: 9, NormalizedURL: "socks5://b:1080", Status: ProxyPoolMemberStatusActive, Enabled: true},
+	}
+
+	first, err := selector.Select(PoolStrategyStickyAccount, 9, 101, "api.openai.com", members)
+	if err != nil {
+		t.Fatalf("first select failed: %v", err)
+	}
+	second, err := selector.Select(PoolStrategyStickyAccount, 9, 202, "api.openai.com", members)
+	if err != nil {
+		t.Fatalf("second select failed: %v", err)
+	}
+	if second.ID == first.ID {
+		t.Fatalf("second account reused member %d while first account reservation should survive request end", first.ID)
+	}
+	firstAgain, err := selector.Select(PoolStrategyStickyAccount, 9, 101, "chatgpt.com", members)
+	if err != nil {
+		t.Fatalf("first account reselect failed: %v", err)
+	}
+	if firstAgain.ID != first.ID {
+		t.Fatalf("first account reservation was not stable after request end: got %d want %d", firstAgain.ID, first.ID)
+	}
+}
+
+func TestProxyPoolStickyAccountReservationExpiresAfterTTL(t *testing.T) {
+	t.Parallel()
+
+	base := time.Now()
+	selector := NewProxyPoolSelector()
+	selector.now = func() time.Time { return base }
+	members := []ProxyPoolMember{
+		{ID: 1, ProxyID: 9, NormalizedURL: "socks5://a:1080", Status: ProxyPoolMemberStatusActive, Enabled: true},
+		{ID: 2, ProxyID: 9, NormalizedURL: "socks5://b:1080", Status: ProxyPoolMemberStatusActive, Enabled: true},
+	}
+
+	first, err := selector.Select(PoolStrategyStickyAccount, 9, 101, "api.openai.com", members)
+	if err != nil {
+		t.Fatalf("first select failed: %v", err)
+	}
+	selector.now = func() time.Time { return base.Add(time.Hour) }
+	second, err := selector.Select(PoolStrategyStickyAccount, 9, 202, "api.openai.com", members)
+	if err != nil {
+		t.Fatalf("second select failed: %v", err)
+	}
+	if second.ID == first.ID {
+		t.Fatalf("second account reused member %d before reservation TTL expired", first.ID)
+	}
+
+	selector.now = func() time.Time { return base.Add(DefaultProxyPoolAssignmentTTL + time.Second) }
+	third, err := selector.Select(PoolStrategyStickyAccount, 9, 303, "api.openai.com", members[:1])
+	if err != nil {
+		t.Fatalf("third select failed: %v", err)
+	}
+	if third.ID != first.ID {
+		t.Fatalf("expired reservation did not release member: got %d want %d", third.ID, first.ID)
 	}
 }
 
@@ -205,6 +320,33 @@ func TestProxyPoolStickyAssignmentsSurviveOtherPoolSelection(t *testing.T) {
 	if first.ID == second.ID {
 		t.Fatalf("selecting another pool discarded pool A ownership; reused member %d while another member was available", first.ID)
 	}
+}
+
+func TestProxyPoolSelectorAssignmentSnapshotFiltersExpiresAndSorts(t *testing.T) {
+	t.Parallel()
+
+	base := time.Date(2026, 6, 30, 12, 0, 0, 0, time.UTC)
+	selector := NewProxyPoolSelector()
+	selector.now = func() time.Time { return base }
+	selector.assignments["9:300"] = proxyPoolAssignment{PoolID: 9, AccountID: 300, MemberID: 30, Updated: base}
+	selector.assignments["9:100"] = proxyPoolAssignment{PoolID: 9, AccountID: 100, MemberID: 10, Updated: base}
+	selector.assignments["9:200"] = proxyPoolAssignment{PoolID: 9, AccountID: 200, MemberID: 20, Updated: base}
+	selector.assignments["9:150"] = proxyPoolAssignment{PoolID: 9, AccountID: 150, MemberID: 20, Updated: base}
+	selector.assignments["10:400"] = proxyPoolAssignment{PoolID: 10, AccountID: 400, MemberID: 99, Updated: base}
+	selector.assignments["9:500"] = proxyPoolAssignment{PoolID: 9, AccountID: 500, MemberID: 40, Updated: base.Add(-DefaultProxyPoolAssignmentTTL - time.Second)}
+
+	snapshot := selector.AssignmentSnapshot(9, base.Add(time.Minute))
+	require.Len(t, snapshot, 4)
+	require.Equal(t, []int64{10, 20, 20, 30}, []int64{snapshot[0].MemberID, snapshot[1].MemberID, snapshot[2].MemberID, snapshot[3].MemberID})
+	require.Equal(t, []int64{100, 150, 200, 300}, []int64{snapshot[0].AccountID, snapshot[1].AccountID, snapshot[2].AccountID, snapshot[3].AccountID})
+	for _, item := range snapshot {
+		require.Equal(t, int64(9), item.PoolID)
+		require.Equal(t, base, item.Updated)
+	}
+
+	expired := selector.AssignmentSnapshot(9, base.Add(DefaultProxyPoolAssignmentTTL+time.Second))
+	require.Empty(t, expired)
+	require.Empty(t, selector.AssignmentSnapshot(10, base.Add(DefaultProxyPoolAssignmentTTL+time.Second)))
 }
 
 func TestProxyPoolFailoverSwitchNextWithTargetAdvancesOnce(t *testing.T) {

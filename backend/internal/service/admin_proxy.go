@@ -89,19 +89,47 @@ func (s *adminServiceImpl) CreateProxy(ctx context.Context, input *CreateProxyIn
 	}
 
 	proxy := &Proxy{
-		Name:           input.Name,
-		Protocol:       input.Protocol,
-		Host:           input.Host,
-		Port:           input.Port,
-		Username:       input.Username,
-		Password:       input.Password,
-		Status:         StatusActive,
-		ExpiresAt:      input.ExpiresAt,
-		FallbackMode:   mode,
-		BackupProxyID:  input.BackupProxyID,
-		ExpiryWarnDays: input.ExpiryWarnDays,
+		Name:                                input.Name,
+		Protocol:                            input.Protocol,
+		Host:                                input.Host,
+		Port:                                input.Port,
+		Username:                            input.Username,
+		Password:                            NormalizeProxyPassword(input.Protocol, input.Password),
+		Status:                              StatusActive,
+		ExpiresAt:                           input.ExpiresAt,
+		FallbackMode:                        mode,
+		BackupProxyID:                       input.BackupProxyID,
+		ExpiryWarnDays:                      input.ExpiryWarnDays,
+		PoolLinks:                           input.PoolLinks,
+		PoolStrategy:                        input.PoolStrategy,
+		PoolEngine:                          input.PoolEngine,
+		PoolHealthCheckURL:                  input.PoolHealthCheckURL,
+		PoolCheckIntervalSeconds:            input.PoolCheckIntervalSeconds,
+		PoolFailThreshold:                   input.PoolFailThreshold,
+		PoolRecoverySeconds:                 input.PoolRecoverySeconds,
+		PoolSwitchOnStatus:                  input.PoolSwitchOnStatus,
+		PoolAutoDisableOnFailure:            input.PoolAutoDisableOnFailure,
+		PoolSwitchStatusCodes:               input.PoolSwitchStatusCodes,
+		PoolCandidateSize:                   input.PoolCandidateSize,
+		PoolCandidateRefillBelow:            input.PoolCandidateRefillBelow,
+		PoolCandidateEntryTTLSeconds:        input.PoolCandidateEntryTTLSeconds,
+		PoolCandidateProbeIntervalSeconds:   input.PoolCandidateProbeIntervalSeconds,
+		PoolCandidateProbeTimeoutSeconds:    input.PoolCandidateProbeTimeoutSeconds,
+		PoolCandidateProbeConcurrency:       input.PoolCandidateProbeConcurrency,
+		PoolCandidateFailureCooldownSeconds: input.PoolCandidateFailureCooldownSeconds,
+		PoolCandidateScanBatchSize:          input.PoolCandidateScanBatchSize,
+		PoolAllowSharedAccounts:             true,
+		PoolAllowSharedAccountsSet:          true,
 	}
-	if err := s.proxyRepo.Create(ctx, proxy); err != nil {
+	if input.PoolCandidateEnabled != nil {
+		proxy.PoolCandidateEnabled = *input.PoolCandidateEnabled
+		proxy.PoolCandidateEnabledSet = true
+	}
+	if input.PoolConfig != nil && input.PoolConfig.AccountIPBinding != nil {
+		proxy.PoolAllowSharedAccounts = input.PoolConfig.AccountIPBinding.AllowSharedAccounts
+	}
+	members, err := buildProxyPoolMembersForInput(proxy, input.PoolLinks)
+	if err != nil {
 		return nil, err
 	}
 	proxy.NormalizeSpecialProtocol()
